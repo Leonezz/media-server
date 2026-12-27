@@ -322,15 +322,12 @@ fn overlap_terms_open_different_records_and_return_to_the_pinned_sample() {
     assert!(
         detail.contains(&format!(
             "Current block {}",
-            pcm_level(window.current.value as f32)
+            pcm_level(window.current.value)
         )),
         "{detail}"
     );
     assert!(
-        detail.contains(&format!(
-            "Synthesis history {}",
-            pcm_level(previous.value as f32)
-        )),
+        detail.contains(&format!("Synthesis history {}", pcm_level(previous.value))),
         "{detail}"
     );
     assert_eq!(

@@ -47,6 +47,54 @@ fn spatial_framing_survives_an_unavailable_core_clock() {
     }
 }
 
+#[test]
+fn malformed_spatial_extensions_cannot_hide_behind_an_unknown_output_clock() {
+    use crate::{
+        mpeg4_configuration::{
+            audio_specific_config::{
+                SpecificConfig,
+                sampling_frequency_index::{KnownFrequencyIndex, SamplingFrequency},
+            },
+            eld_specific_config::EldExtData,
+        },
+        raw_data_block::low_delay::FirstElement,
+    };
+
+    for rate in [KnownFrequencyIndex::F24000, KnownFrequencyIndex::F48000] {
+        let mut asc = AudioSpecificConfig::parse(ASC).unwrap();
+        let SpecificConfig::ELD(eld) = &mut asc.specific_config else {
+            unreachable!()
+        };
+        eld.ld_sbr = None;
+        let EldExtData::Surround(config) = &mut eld.eld_ext_data[0] else {
+            unreachable!()
+        };
+        config.bs_sampling_frequency = SamplingFrequency::Indexed(rate);
+        config.additional.other_byte.resize(70_000, 0);
+        assert!(asc.to_bytes().is_err());
+        assert_eq!(asc.output_sample_rate(), None);
+        assert_eq!(FirstElement::from_config(&asc), None);
+        assert!(matches!(
+            RawInspector::try_new(&asc),
+            Err(AacCoreConfigError::LowDelaySurround)
+        ));
+        assert_eq!(
+            AacCoreConfig::try_from(&asc),
+            Err(AacCoreConfigError::LowDelaySurround)
+        );
+    }
+    let mut asc = AudioSpecificConfig::parse(ASC).unwrap();
+    let SpecificConfig::ELD(eld) = &mut asc.specific_config else {
+        unreachable!()
+    };
+    eld.ld_sbr.as_mut().unwrap().ld_sbr_header[0].bs_stop_freq = 16;
+    assert!(matches!(
+        RawInspector::try_new(&asc),
+        Err(AacCoreConfigError::LowDelaySbr)
+    ));
+    assert_eq!(FirstElement::from_config(&asc), None);
+}
+
 fn packet(tail: &[u8]) -> Bytes {
     let mut bytes = FIRST[..10].to_vec();
     bytes[9] &= 0xfe;

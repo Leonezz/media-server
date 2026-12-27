@@ -209,7 +209,7 @@ impl SamplingFrequency {
         }
     }
 
-    pub(in crate::mpeg4_configuration) fn clock_hz(self) -> Option<u32> {
+    pub(crate) fn clock_hz(self) -> Option<u32> {
         self.declared_hz().filter(|&hz| hz != 0)
     }
 

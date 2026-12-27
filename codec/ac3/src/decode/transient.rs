@@ -27,9 +27,12 @@ const DELAY_BLOCKS: usize = (MAX_PN + FADE_IN).div_ceil(BLOCK);
 const LEAD_IN: usize = BLOCK;
 const MAX_LOCATION: usize = ((1 << LOCATION_BITS) - 1) * LOCATION_UNIT;
 
-/// Enough preceding coded blocks to cover the furthest announcement and
-/// the overlap tail feeding its earliest possible source block.
-pub const EAC3_PREROLL_BLOCKS: usize = (MAX_LOCATION + LEAD_IN).div_ceil(BLOCK);
+/// The last corrected sample is one before the exclusive arrival.
+/// Its block index counts predecessors, excluding the target block.
+pub const EAC3_PREROLL_BLOCKS: usize = (MAX_LOCATION + LEAD_IN - 1) / BLOCK;
+// Delayed PCM is unmodified. Even its earliest source still has the
+// preceding block required for IMDCT overlap within this history.
+const _: () = assert!(EAC3_PREROLL_BLOCKS > DELAY_BLOCKS);
 
 /// A physical range within the current decoder input or a preceding one.
 /// A whole multi-syncframe access unit counts as one input.

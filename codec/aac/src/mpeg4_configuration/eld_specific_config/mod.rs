@@ -89,7 +89,7 @@ impl ELDSpecificConfig {
 
     /// Apply reduced-delay downscaling before the LD-SBR clock multiplier.
     /// An invalid ratio cannot define a PCM clock.
-    pub(super) fn output_rate(&self, core: u32) -> Option<u32> {
+    pub(crate) fn output_rate(&self, core: u32) -> Option<u32> {
         let mut rate = core;
         if let Some(info) = self.eld_ext_data.iter().find_map(|data| match data {
             EldExtData::Downscale(info) => Some(info),
@@ -124,12 +124,13 @@ impl ELDSpecificConfig {
     }
 
     pub(crate) fn validate_layout(&self, layout: u8) -> AACCodecResult<()> {
-        if let Some(sbr) = &self.ld_sbr
-            && sbr.ld_sbr_header.len() != LdSbr::header_count(layout)?
-        {
-            return Err(AACCodecError::InvalidSyntax(
-                "LD-SBR header count does not match channelConfiguration",
-            ));
+        if let Some(sbr) = &self.ld_sbr {
+            if sbr.ld_sbr_header.len() != LdSbr::header_count(layout)? {
+                return Err(AACCodecError::InvalidSyntax(
+                    "LD-SBR header count does not match channelConfiguration",
+                ));
+            }
+            sbr.validate()?;
         }
         Ok(())
     }

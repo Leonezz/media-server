@@ -769,6 +769,14 @@ fn an_empty_unit_prefix_preserves_its_typed_verdict_and_diagnostics() {
     let unlocated = initial.with_unit_page(&s, region, detail.clone()).unwrap();
     assert_eq!(unlocated.unit_error(unit.id), Some(&unsupported));
     assert!(format_view_text(&unlocated).contains("does not support"));
+    assert_eq!(unlocated.first_invalid_unit(), None);
+    let mut invalid = detail.clone();
+    invalid.error_message = Some(InspectMessage::Invalid("bad field".into()));
+    let unlocated = initial.with_unit_page(&s, region, invalid).unwrap();
+    assert_eq!(unlocated.first_invalid_unit(), Some("bad field"));
+    let summary = unlocated.coverage_summary().unwrap();
+    assert_eq!(summary.decode, DecodeState::Failed);
+    assert!(summary.coverage.failed_child.is_none());
     detail.tree.nodes[branch.index()].status = NodeStatus::Invalid;
     let span = detail.tree.nodes[branch.index()].span;
     detail
@@ -1837,34 +1845,25 @@ fn eac3_short_packets_keep_the_furthest_announcement_only_while_audible() {
     let s = Inputs::from_bytes("short.eac3", bytes.into(), None).unwrap();
     let control = Inputs::from_bytes("dry.eac3", dry.repeat(19).into(), None).unwrap();
 
-    // One missing 256-sample block after record 0, then exactly 16
-    // contiguous predecessors for record 17 and 17 for record 18.
+    // Skip a block after record 0. The first packet after the gap
+    // announces a correction whose last 252 samples fall in record 17.
     let gap = eac3_recording(
         1_000_000,
         1.,
         (0..19).map(|i| {
             let tick = if i == 0 { 0 } else { ((i + 1) * 16 + 1) / 3 };
-            (tick as u8, dry.as_slice())
+            let packet = if i == 1 { &event } else { &dry };
+            (tick as u8, packet.as_slice())
         }),
     );
     let err = playback()
         .audio()
-        .decode_audio(&gap, FrameId(17))
+        .decode_audio(&gap, FrameId(16))
         .unwrap_err();
     assert_eq!(
         yams_diagnostics::DiagnosticReport::capture(&err).code(),
         "audio.missing_history"
     );
-    let seek = playback().audio().decode_audio(&gap, FrameId(18)).unwrap();
-    assert_eq!(
-        seek.samples,
-        playback()
-            .audio()
-            .decode_audio(&control, FrameId(18))
-            .unwrap()
-            .samples
-    );
-
     let signal = AudioOrigin {
         frame_id: FrameId(1),
         bits: 184 * 8 + 78..184 * 8 + 97,
@@ -1880,6 +1879,8 @@ fn eac3_short_packets_keep_the_furthest_announcement_only_while_audible() {
         let original = cursor.fresh().decode_audio(&control, id).unwrap();
         assert_eq!(hot.samples, seek.samples);
         assert_eq!(seek.samples != original.samples, i == 17);
+        let after_gap = cursor.fresh().decode_audio(&gap, id).unwrap();
+        assert_eq!(after_gap.samples, hot.samples);
         let analysis = seek.analysis();
         assert_eq!(hot.analysis().probe, analysis.probe);
         for sample in [0, 251, 252, 255] {

@@ -168,24 +168,24 @@ pub(crate) fn layout(asc: &AudioSpecificConfig) -> Result<Layout<'_>, AacCoreCon
         return Err(AacCoreConfigError::Channels(layout));
     }
     let spatial = if let SpecificConfig::ELD(eld) = &asc.specific_config {
+        eld.validate_layout(layout)
+            .map_err(|_| AacCoreConfigError::LowDelaySbr)?;
         let spatial = eld.spatial();
         if let Some(config) = spatial {
             if eld.eld_ext_data.len() != 1
                 || config.tree() != SpatialTree::Tree212
-                || config.time_slots() > LdSpatialConfig::MAX_TIME_SLOTS
                 || asc.core_channels() != Some(1)
-                || config.sample_rate().is_none()
-                // With an unavailable core clock the first element is
-                // still known. The indexed-rate check owns that error.
-                || asc.output_sample_rate().is_some_and(|rate| config.sample_rate() != Some(rate))
+                || eld.validate_extensions().is_err()
+                // A missing outer clock alone does not hide the first
+                // element. Validate spatial syntax even in that case.
+                || asc.sampling_frequency.clock_hz()
+                    .is_some_and(|core| eld.output_rate(core) != config.sample_rate())
             {
                 return Err(AacCoreConfigError::LowDelaySurround);
             }
         } else if !eld.eld_ext_data.is_empty() {
             return Err(AacCoreConfigError::EldExtension);
         }
-        eld.validate_layout(layout)
-            .map_err(|_| AacCoreConfigError::LowDelaySbr)?;
         spatial.map(Spatial::from_config).transpose()?
     } else {
         None
