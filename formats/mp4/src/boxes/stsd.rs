@@ -1453,48 +1453,64 @@ impl SampleEntry {
             let mut record = None;
             let mut btrt = None;
             let mut chnl = None;
-            decode_child_boxes(c, f.child_box, f.box_header, f.box_payload, |hdr, sub| {
-                if hdr.box_type == record_type {
-                    if record.is_some() {
+            let mut seen_config = false;
+            decode_list_at(
+                c,
+                (f.child_box, f.box_header, f.box_payload),
+                0,
+                None,
+                |t| {
+                    if t == record_type && std::mem::replace(&mut seen_config, true) {
                         return Err(Mp4FormatError::InvalidField {
                             box_type: format,
                             field: "codec_config",
                             reason: format!("duplicate {record_type} box"),
                         });
                     }
-                    record = Some(match record_type {
-                        FourCC::DFLA => {
-                            Record::Flac(sub.scope(f.dfla, FlacSpecificBox::decode_wire)?)
-                        }
-                        FourCC::DAC3 => Record::Ac3(sub.bytes(f.codec_config, 3)?),
-                        FourCC::DEC3 => Record::Eac3(sub.bytes(f.codec_config, sub.remaining())?),
-                        FourCC::DOPS => Record::Opus(sub.bytes(f.codec_config, sub.remaining())?),
-                        _ => {
-                            return Err(Mp4FormatError::InvalidField {
-                                box_type: format,
-                                field: "codec_config",
-                                reason: format!("unsupported audio configuration {record_type}"),
-                            });
-                        }
-                    });
-                    finish_exact_sub(sub)?;
-                } else if hdr.box_type == FourCC::BTRT && btrt.is_none() {
-                    let parsed = sub.scope(f.btrt, BitRateBox::decode_wire)?;
-                    finish_exact_sub(sub)?;
-                    btrt = Some(parsed);
-                } else if hdr.box_type == FourCC::SRAT {
-                    audio.read_srat(sub)?;
-                } else if hdr.box_type == FourCC::CHNL && chnl.is_none() {
-                    let parsed = sub.scope(f.chnl, |c| {
-                        ChannelLayoutBox::decode_wire_with(c, audio.channel_count)
-                    })?;
-                    finish_exact_sub(sub)?;
-                    chnl = Some(parsed);
-                } else {
-                    sub.advance(f.unknown_box, sub.remaining())?;
-                }
-                Ok(())
-            })?;
+                    Ok(())
+                },
+                |hdr, sub, _| {
+                    if hdr.box_type == record_type {
+                        record = Some(match record_type {
+                            FourCC::DFLA => {
+                                Record::Flac(sub.scope(f.dfla, FlacSpecificBox::decode_wire)?)
+                            }
+                            FourCC::DAC3 => Record::Ac3(sub.bytes(f.codec_config, 3)?),
+                            FourCC::DEC3 => {
+                                Record::Eac3(sub.bytes(f.codec_config, sub.remaining())?)
+                            }
+                            FourCC::DOPS => {
+                                Record::Opus(sub.bytes(f.codec_config, sub.remaining())?)
+                            }
+                            _ => {
+                                return Err(Mp4FormatError::InvalidField {
+                                    box_type: format,
+                                    field: "codec_config",
+                                    reason: format!(
+                                        "unsupported audio configuration {record_type}"
+                                    ),
+                                });
+                            }
+                        });
+                        finish_exact_sub(sub)?;
+                    } else if hdr.box_type == FourCC::BTRT && btrt.is_none() {
+                        let parsed = sub.scope(f.btrt, BitRateBox::decode_wire)?;
+                        finish_exact_sub(sub)?;
+                        btrt = Some(parsed);
+                    } else if hdr.box_type == FourCC::SRAT {
+                        audio.read_srat(sub)?;
+                    } else if hdr.box_type == FourCC::CHNL && chnl.is_none() {
+                        let parsed = sub.scope(f.chnl, |c| {
+                            ChannelLayoutBox::decode_wire_with(c, audio.channel_count)
+                        })?;
+                        finish_exact_sub(sub)?;
+                        chnl = Some(parsed);
+                    } else {
+                        sub.advance(f.unknown_box, sub.remaining())?;
+                    }
+                    Ok(())
+                },
+            )?;
             let record = record.ok_or(Mp4FormatError::MissingRequiredBox {
                 parent: format,
                 child: record_type,
