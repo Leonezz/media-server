@@ -52,9 +52,37 @@ pub fn inspect_lineage_node(
     )
 }
 
+/// A prior declaration actually consulted by one field of this tree.
+/// Projected units use a reader-local order key, never a physical offset.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize)]
+pub struct FieldOrigin {
+    pub frame: crate::FrameId,
+    pub unit: Option<crate::SubUnitId>,
+    pub before: usize,
+}
+
+/// A well-framed field can require unavailable state without a syntax error.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize)]
+#[serde(tag = "status", rename_all = "snake_case")]
+pub enum FieldDependency {
+    Resolved { origin: FieldOrigin },
+    Missing,
+}
+
+pub type FieldDependencies = std::collections::HashMap<NodeId, FieldDependency>;
+
 /// Immutable, on-demand syntax projection. Inspectors get the exact selected
 /// source coordinates and cannot change the indexed records.
 pub trait Inspector {
+    /// Resolve only dependencies in this projection's physical coordinate system.
+    fn field_dependencies(
+        &self,
+        _session: &AnalysisSession,
+        _view: &InspectView,
+        _frame: Option<crate::FrameId>,
+    ) -> FieldDependencies {
+        FieldDependencies::new()
+    }
     fn transport_payload(
         &self,
         _target: InspectTarget,
@@ -194,6 +222,19 @@ impl InspectView {
         self.belongs_to(session)
             || (self.snapshot.source_id == session.source_id
                 && session.extends_revision(self.snapshot.revision))
+    }
+
+    /// Query the current tree after expansion. A replaced subtree can
+    /// renumber arena nodes, so these keys must never enter the index.
+    pub fn field_dependencies(&self, session: &AnalysisSession) -> FieldDependencies {
+        if !self.can_explain_in(session) {
+            return FieldDependencies::new();
+        }
+        session
+            .queries()
+            .inspector()
+            .map(|i| i.field_dependencies(session, self, self.source_frame))
+            .unwrap_or_default()
     }
 
     /// An attached tree already owns its grammar and coordinates. Do not

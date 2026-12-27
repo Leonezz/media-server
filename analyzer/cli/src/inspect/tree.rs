@@ -12,6 +12,12 @@ use wire_codec::{
 use super::Request;
 use crate::{ProbeError, output::Report};
 
+struct Context<'a> {
+    view: &'a InspectView,
+    record: Option<FrameId>,
+    dependencies: analyzer_core::FieldDependencies,
+}
+
 pub(super) struct Output<'a> {
     pub(super) request: &'a Request,
     session: &'a AnalysisSession,
@@ -104,6 +110,28 @@ impl<'a> Output<'a> {
             self.report
                 .partial(json!({"code":"parse_error","layer":layer}));
         }
+        // This command inspects syntax. No picture reconstruction or tone
+        // mapping takes place, even when every metadata field is available.
+        if let Some(rpus) = analyzer_inputs::inspect::dolby_vision_metadata(view) {
+            meta["dolby_vision"] = json!({
+                "metadata":{"readable":rpus.readable,"partial":rpus.partial,"damaged":rpus.damaged},
+                "enhancement_layer_reconstruction":"unsupported",
+                "dynamic_mapping_applied":false
+            });
+        }
+        // A path filter, focus or page must not hide a missing dependency.
+        let dependencies = view.field_dependencies(self.session);
+        let missing = dependencies
+            .values()
+            .filter(|d| matches!(d, analyzer_core::FieldDependency::Missing))
+            .count();
+        if missing != 0 {
+            self.report
+                .partial(json!({"code":"missing_context","layer":layer,"count":missing}));
+        }
+        if !dependencies.is_empty() {
+            meta["dependencies"] = json!({"total":dependencies.len(),"missing":missing});
+        }
         self.layers.push(meta);
         self.tree(
             &view.tree,
@@ -111,7 +139,11 @@ impl<'a> Output<'a> {
             base,
             None,
             focus,
-            node.frame_id.map(|id| (view, id)),
+            Some(Context {
+                view,
+                record: node.frame_id,
+                dependencies,
+            }),
         );
         Ok(())
     }
@@ -123,7 +155,7 @@ impl<'a> Output<'a> {
         base: Option<usize>,
         attachment: Option<Value>,
         focus: Option<BitPos>,
-        context: Option<(&InspectView, FrameId)>,
+        context: Option<Context<'_>>,
     ) {
         let id = self.trees.len();
         let coverage = tree.coverage();
@@ -182,9 +214,20 @@ impl<'a> Output<'a> {
             }
             if self.matched >= cursor && self.rows.len() < limit {
                 let mut row = node_row(tree, id, node, base);
+                if let Some(dependency) =
+                    context.as_ref().and_then(|c| c.dependencies.get(&node_id))
+                {
+                    row["dependency"] = json!(dependency);
+                }
                 if self.request.explain {
                     row["explanation"] = explanation(FieldExplanation::new(node));
-                    if let Some((view, record)) = context {
+                    if let Some(Context {
+                        view,
+                        record: Some(record),
+                        ..
+                    }) = &context
+                    {
+                        let record = *record;
                         if let Some(clock) = view.composition_clock(self.session, record, node.id) {
                             row["explanation"]["clock"] = json!(clock);
                         }

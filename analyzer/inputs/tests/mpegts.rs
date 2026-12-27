@@ -118,7 +118,7 @@ fn mux_h264_aac_ts() -> (Vec<u8>, (u32, u32)) {
     (out.to_vec(), dims)
 }
 
-fn mux_hevc_opus_ts() -> Vec<u8> {
+fn mux_hevc_opus_ts(extra: &[&[u8]]) -> Vec<u8> {
     let dim = NonZeroU32::new(64).unwrap();
     let sps = HevcSps::minimal_main(dim, dim, Default::default());
     let pps = HevcPps {
@@ -138,6 +138,12 @@ fn mux_hevc_opus_ts() -> Vec<u8> {
     .unwrap();
     let mut idr = vec![0x26, 0x01, 0xAF];
     idr.extend(std::iter::repeat_n(0x33, 450));
+    let mut nal_units = vec![HevcNalUnit::decode_exact(Bytes::from(idr)).unwrap()];
+    nal_units.extend(
+        extra
+            .iter()
+            .map(|nal| HevcNalUnit::decode_exact(Bytes::copy_from_slice(nal)).unwrap()),
+    );
     let opus_fmt = AudioFormat {
         sample_rate: SampleRate::Hz48000,
         sample_format: SampleFormat::F32,
@@ -190,9 +196,7 @@ fn mux_hevc_opus_ts() -> Vec<u8> {
                 FrameType::KeyFrame,
                 MediaFrameTimestamp::new(0, 0),
             ),
-            payload: VideoFrameUnit::Hevc {
-                nal_units: vec![HevcNalUnit::decode_exact(Bytes::from(idr)).unwrap()],
-            },
+            payload: VideoFrameUnit::Hevc { nal_units },
         },
         &mut out,
     )
@@ -291,8 +295,89 @@ fn ingest_h264_aac_ts_indexes_psi_pes_multi_packet_nalu_and_audio_reassembly() {
 }
 
 #[test]
+fn dovi_display_reference_uses_the_original_ts_fragments_and_record_order() {
+    use analyzer_inputs::{FieldDependency, FieldOrigin, inspect::inspect_target_bytes};
+    // CRC-checked static and dynamic CM v4.0 updates for display ID 2.
+    // Successive updates force a transport split inside a dynamic RPU.
+    let full: &[u8] = &[
+        0x7c, 0x01, 0x19, 0x08, 0x09, 0x08, 0x40, 0xe4, 0xd9, 0x41, 0xcc, 0xda, 0x80, 0x00, 0xff,
+        0x85, 0x00, 0x01, 0x7f, 0xff, 0x00, 0x00, 0x03, 0x00, 0x02, 0xff, 0xff, 0x00, 0x2a, 0x00,
+        0x6c, 0x80, 0x00, 0x00, 0x03, 0x00, 0xff, 0xff, 0xff, 0xff, 0x00, 0x00, 0x03, 0x00, 0x01,
+        0x25, 0x66, 0x00, 0x00, 0x35, 0xea, 0x25, 0x66, 0xf9, 0xfc, 0xeb, 0x1c, 0x25, 0x66, 0x44,
+        0xca, 0x00, 0x00, 0xff, 0xff, 0x00, 0x00, 0x03, 0x00, 0x00, 0x03, 0x00, 0x00, 0x03, 0x00,
+        0x00, 0x64, 0xc0, 0x0f, 0x80, 0xe1, 0x51, 0xc0, 0x30, 0x08, 0x03, 0xdd, 0xc2, 0x58, 0x00,
+        0xc0, 0x28, 0x21, 0x7d, 0xd7, 0xe0, 0x53, 0xb8, 0x00, 0x80, 0x3f, 0xff, 0x82, 0x02, 0x03,
+        0xd9, 0x8a, 0x88, 0x05, 0x00, 0x08, 0x00, 0x81, 0x68, 0x0b, 0x50, 0x12, 0x0c, 0x07, 0xd0,
+        0x00, 0x02, 0x08, 0xae, 0x01, 0xbc, 0x7f, 0xf0, 0x10, 0x20, 0x30, 0x40, 0x50, 0x60, 0x8f,
+        0x40, 0x07, 0x20, 0x80,
+    ];
+    let dynamic: &[u8] = &[
+        0x7c, 0x01, 0x19, 0x08, 0x09, 0x08, 0x40, 0xe4, 0xd9, 0x45, 0xcc, 0xda, 0x60, 0x30, 0x08,
+        0x03, 0xdd, 0xc2, 0x58, 0x00, 0xc0, 0x28, 0x21, 0x7d, 0xd7, 0xe0, 0x53, 0xb8, 0x00, 0x80,
+        0x3f, 0xff, 0x83, 0x80, 0x30, 0x1c, 0x00, 0x40, 0x13, 0xed, 0x80, 0xd0, 0x8f, 0xf8, 0x14,
+        0x81, 0x57, 0xc3, 0x85, 0x28, 0x66, 0x87, 0xb8, 0x29, 0x00, 0xa0, 0x47, 0xfc, 0x0a, 0x40,
+        0xab, 0xe1, 0xc2, 0x94, 0x33, 0x43, 0xdc, 0x14, 0xbe, 0xdb, 0xeb, 0xf3, 0xfc, 0x04, 0xb4,
+        0x19, 0x42, 0xc0, 0x44, 0xc1, 0xc0, 0x1f, 0xea, 0xaa, 0xab, 0xfe, 0x00, 0x02, 0x7e, 0x05,
+        0x39, 0x5e, 0x80,
+    ];
+    let bytes = mux_hevc_opus_ts(&[full, dynamic, dynamic, dynamic, dynamic]);
+    let session = Inputs::from_bytes("rpu.ts", bytes.into(), None).unwrap();
+    let mut declarations = session.sub_units.iter().filter(|unit| {
+        unit.inspect_target == targets::HEVC_NALU
+            && session.source.as_slice()[unit.byte_range.start] == 0x7c
+    });
+    let origin = declarations.next().unwrap();
+    let mut reconstructed = false;
+    let mut updates = 0;
+    for unit in declarations {
+        assert_eq!(unit.frame_id, origin.frame_id);
+        let lineage = session.resolve_lineage(EntityAnchor::SubUnit(unit.id));
+        let view = inspect_lineage_node(&session, lineage.active_node().unwrap()).unwrap();
+        assert_eq!(&view.raw_bytes[..], dynamic);
+        let evidence = |view: &analyzer_inputs::InspectView| {
+            let field = view.tree.find_by_path("affected_dm_metadata_id").unwrap();
+            view.field_dependencies(&session)[&field.id]
+        };
+        assert_eq!(
+            evidence(&view),
+            FieldDependency::Resolved {
+                origin: FieldOrigin {
+                    frame: origin.frame_id,
+                    unit: Some(origin.id),
+                    before: origin.byte_range.start
+                }
+            }
+        );
+        updates += 1;
+        if let ByteBacking::Reassembled {
+            bytes,
+            mut source_ranges,
+        } = view.backing
+        {
+            assert!(source_ranges.len() > 1);
+            source_ranges.reverse();
+            let forged = inspect_target_bytes(
+                &session,
+                targets::HEVC_NALU,
+                "forged",
+                ByteBacking::Reassembled {
+                    bytes,
+                    source_ranges,
+                },
+                Some(unit.frame_id),
+            )
+            .unwrap();
+            assert_eq!(evidence(&forged), FieldDependency::Missing);
+            reconstructed = true;
+        }
+    }
+    assert_eq!(updates, 4);
+    assert!(reconstructed);
+}
+
+#[test]
 fn ingest_hevc_opus_ts_and_m2ts_and_rtp_mp2t_inspect() {
-    let ts_bytes = mux_hevc_opus_ts();
+    let ts_bytes = mux_hevc_opus_ts(&[]);
     let session = Inputs::from_bytes("hevc_opus.ts", Bytes::from(ts_bytes.clone()), None).unwrap();
     assert_eq!(session.format, formats::MPEG_TS);
     let video_track = session
