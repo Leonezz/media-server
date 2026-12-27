@@ -303,6 +303,53 @@ impl VideoConfigSnapshot {
                     }
                 }
             }
+            VideoConfig::Vvc(vvc) => {
+                let sps = &vvc.sequence().prefix;
+                let ptl = sps.profile_tier_level.as_deref();
+                Self {
+                    codec: "VVC".to_owned(),
+                    profile_idc: ptl.map_or(0, |p| p.general_profile_idc),
+                    profile_name: ptl.map_or_else(String::new, |p| {
+                        format!("Profile {}", p.general_profile_idc)
+                    }),
+                    level_idc: ptl.map_or(0, |p| p.general_level_idc),
+                    level_label: None,
+                    tier: ptl.map(|p| if p.general_tier_flag { "High" } else { "Main" }.to_owned()),
+                    chroma_format: Some(format!("{:?}", sps.sps_chroma_format_idc)),
+                    bit_depth_luma: sps
+                        .sample_format
+                        .as_ref()
+                        .map_or(0, |f| 8 + f.sps_bitdepth_minus8),
+                    width: u64::from(vvc.width()),
+                    height: u64::from(vvc.height()),
+                    fps_from_sps: None,
+                    sps_bits: 0,
+                    vps_present: Some(vvc.vps().is_some()),
+                    pps_present: true,
+                    update_count,
+                }
+            }
+            VideoConfig::Av2(av2) => {
+                let seq = &av2.syntax().prefix;
+                Self {
+                    codec: "AV2".to_owned(),
+                    profile_idc: seq.seq_profile_idc.as_u8(),
+                    profile_name: format!("{:?}", seq.seq_profile_idc),
+                    level_idc: seq.seq_level_idx.as_u8(),
+                    level_label: None,
+                    tier: Some(if seq.seq_tier { "High" } else { "Main" }.to_owned()),
+                    chroma_format: Some(format!("{:?}", seq.chroma_format_idc)),
+                    bit_depth_luma: seq.bit_depth(),
+                    // The sequence declares maxima. Output size is frame-dependent.
+                    width: 0,
+                    height: 0,
+                    fps_from_sps: None,
+                    sps_bits: 0,
+                    vps_present: None,
+                    pps_present: false,
+                    update_count,
+                }
+            }
             VideoConfig::Av1(av1) => {
                 let (w, h) = cfg.dimensions().unwrap_or((0, 0));
                 Self {

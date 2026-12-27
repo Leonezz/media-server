@@ -108,6 +108,7 @@ pub(super) fn issue(
                 | "MP4_UNSUPPORTED_TRACKS"
                 | "MP4_MISSING_INIT"
                 | "MP4_EAC3_PARTIAL_SAMPLE"
+                | "MP4_AV2_UNRESOLVED"
         ) {
             DiagnosticSeverity::Warning
         } else {
@@ -1084,6 +1085,29 @@ impl Mp4Stream {
                 info.capabilities.syntax_inspectable = true;
             }
             match local {
+                description::Local::Av2(desc) => {
+                    let location = reader.record(sample.sample_description_index).ok_or(
+                        crate::AnalyzerError::InvalidSampleSource {
+                            track_id,
+                            init: init.0,
+                        },
+                    )?;
+                    let frame_id = state.index_av2(
+                        draft,
+                        record,
+                        Captured {
+                            raw,
+                            range,
+                            packets,
+                            codec,
+                            kind: FrameKind::Unit,
+                            damaged: false,
+                        },
+                        location,
+                        &desc,
+                    )?;
+                    check_sample(draft, reader, packet, frame_id, item);
+                }
                 description::Local::ProRes => {
                     let frame_id = state.index_record(
                         draft,
@@ -1239,6 +1263,7 @@ fn check_sample(
         );
     } else if matches!(frame.kind, FrameKind::VideoKey | FrameKind::VideoDelta)
         && item.sample.is_sync != (frame.kind == FrameKind::VideoKey)
+        && (frame.codec != crate::codecs::AV2 || super::av2::known_access(draft, frame_id))
     {
         issue(
             draft,

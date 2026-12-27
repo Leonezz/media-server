@@ -86,6 +86,7 @@ impl SessionIndex {
                     recovered_key,
                     configuration,
                 } = index.analyzers.observe(record, presentation)?;
+                configs.video_assembly.project(record, presentation);
                 let time = draft.frame_times.get(&frame.id);
                 if metadata.suppress_output {
                     presentation.suppress_output(frame.id);
@@ -197,7 +198,7 @@ impl crate::SessionQueries for SessionIndex {
         if let Some(parts) = self.container_configs.ogg.fragments(id) {
             return Some(parts);
         }
-        if let Some(ranges) = self.container_configs.mpegts.audio_fragments(id) {
+        if let Some(ranges) = self.container_configs.mpegts.sample_fragments(id) {
             return Some(ranges);
         }
         match &self.container_configs.pcap.audio(id)?.backing {
@@ -211,12 +212,24 @@ impl crate::SessionQueries for SessionIndex {
             .get(&id)
             .map(|r| r.payload.as_slice())
             .or_else(|| self.container_configs.ogg.fragments(id))
+            .or_else(|| {
+                self.container_configs
+                    .mpegts
+                    .vvc
+                    .get(&id)
+                    .map(|au| au.payload.as_slice())
+            })
     }
     fn unit_fragments(&self, unit: &crate::SubUnit) -> Option<&[std::ops::Range<usize>]> {
         self.container_configs
             .mpegps
-            .get(&unit.frame_id)?
-            .unit(unit.id)
+            .get(&unit.frame_id)
+            .and_then(|record| record.unit(unit.id))
+            .or_else(|| {
+                self.container_configs
+                    .mpegts
+                    .vvc_unit(unit.frame_id, unit.id)
+            })
             .map(|spec| spec.ranges.as_slice())
     }
     fn fragmented(&self, frame: &crate::MediaFrame) -> bool {

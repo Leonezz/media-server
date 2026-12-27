@@ -25,7 +25,7 @@ pub(super) const VP8: Binding = Binding {
     common: Some(VideoCodecCommon::VP8),
     install: install::<Producers<Vp8>>,
     create: || Box::new(Reader::new(VpCodec::Vp8)),
-    limit: |_| None,
+    limit: Some(|_| None),
     configuration: Some(config_syntax(|raw, _| config(raw, VpCodec::Vp8))),
     syntax: &[Syntax::new(
         t::VP8_FRAME,
@@ -54,7 +54,7 @@ pub(super) const VP9: Binding = Binding {
     common: Some(VideoCodecCommon::VP9),
     install: install::<Producers<Vp9>>,
     create: || Box::new(Reader::new(VpCodec::Vp9)),
-    limit: |config| {
+    limit: Some(|config| {
         let VideoConfig::Vp9(vp9) = config else {
             return None;
         };
@@ -64,7 +64,7 @@ pub(super) const VP9: Binding = Binding {
                 "Unsupported VP9 profile, bit depth or chroma sampling in vpcC",
             ))
         })
-    },
+    }),
     configuration: Some(config_syntax(|raw, _| config(raw, VpCodec::Vp9))),
     syntax: &[
         Syntax::new(t::VP9_FRAME_HEADER, "VP9", RecordRole::Video, |raw, _| {

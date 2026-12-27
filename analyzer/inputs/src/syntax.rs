@@ -74,6 +74,7 @@ pub mod targets {
     pub const TRICKLE_ICE_SDPFRAG: InspectTarget = InspectTarget::named("TrickleIceSdpFrag");
     pub const ISOBMFF_BOX: InspectTarget = InspectTarget::named("IsobmffBox");
     pub const MP4_SAMPLE: InspectTarget = InspectTarget::named("Mp4Sample");
+    pub const MP4_AV2_CONFIG: InspectTarget = InspectTarget::named("Mp4Av2Config");
     pub const MPEGTS_PACKET: InspectTarget = InspectTarget::named("MpegTsPacket");
     pub const M2TS_PACKET: InspectTarget = InspectTarget::named("M2tsPacket");
     pub const TS204_PACKET: InspectTarget = InspectTarget::named("Ts204Packet");
@@ -183,6 +184,7 @@ pub(crate) fn profile(video: crate::video::Bindings, target: InspectTarget) -> S
         | crate::targets::MATROSKA_RECORD
         | crate::targets::MSF_CATALOG
         | crate::targets::MATROSKA_SAMPLE
+        | crate::targets::MP4_AV2_CONFIG
         | crate::targets::MP4_SAMPLE
         | crate::targets::MPEGTS_PACKET
         | crate::targets::M2TS_PACKET
@@ -215,6 +217,7 @@ pub(crate) fn profile(video: crate::video::Bindings, target: InspectTarget) -> S
     let role = match target {
         crate::targets::FLV_HEADER
         | crate::targets::FLV_PREVIOUS_TAG_SIZE
+        | crate::targets::MP4_AV2_CONFIG
         | crate::targets::IVF_HEADER => RecordRole::Configuration,
         crate::targets::RTSP_REQUEST
         | crate::targets::RTSP_RESPONSE
@@ -283,6 +286,7 @@ pub(crate) fn profile(video: crate::video::Bindings, target: InspectTarget) -> S
     let embeds_units = matches!(
         target,
         crate::targets::FLV_TAG
+            | crate::targets::MP4_AV2_CONFIG
             | crate::targets::MP4_SAMPLE
             | crate::targets::MATROSKA_SAMPLE
             | crate::targets::ANNEX_B
@@ -324,6 +328,7 @@ pub(crate) fn profile(video: crate::video::Bindings, target: InspectTarget) -> S
         crate::targets::ISOBMFF_BOX => "BMFF",
         crate::targets::MATROSKA_RECORD => "EBML",
         crate::targets::MATROSKA_SAMPLE | crate::targets::MP4_SAMPLE => "Sample",
+        crate::targets::MP4_AV2_CONFIG => "AV2 config",
         crate::targets::MPEGTS_PACKET => "TS",
         crate::targets::M2TS_PACKET => "M2TS",
         crate::targets::TS204_PACKET => "TS204",

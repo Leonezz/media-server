@@ -1,4 +1,15 @@
-//! Context-independent frame boundaries and references (AV2 §§5.18–5.19).
+//! Frame boundaries, parameter references and resolved header syntax (AV2 §§5.18–5.19).
+
+mod continuation;
+pub use continuation::Av2Continuation;
+mod info;
+mod intra;
+mod key;
+pub use intra::Av2IntraHeader;
+pub use key::{Av2Deblocking, Av2KeyFrameTail};
+mod parameters;
+pub use info::{Av2FrameContext, Av2FrameInfo, Av2Output};
+pub use parameters::Av2FrameParameters;
 
 use crate::{
     errors::Av2CodecResult,
@@ -46,6 +57,15 @@ impl Av2FrameHeaderPrefix {
                 seq_header_id_in_frame_header: None,
             });
         }
+        Self::references(b, kind, is_first_tile_group)
+    }
+
+    fn references<B: BitCursor>(
+        b: &mut B,
+        kind: Av2ObuType,
+        is_first_tile_group: Option<bool>,
+    ) -> Av2CodecResult<Self> {
+        let f = Self::F;
         let id = if kind == Av2ObuType::BridgeFrame {
             0
         } else {
@@ -62,7 +82,7 @@ impl Av2FrameHeaderPrefix {
         };
         Ok(Self {
             is_first_tile_group,
-            frame_header_present_flag: None,
+            frame_header_present_flag: (is_first_tile_group == Some(false)).then_some(true),
             cur_mfh_id: Some(id),
             seq_header_id_in_frame_header,
         })

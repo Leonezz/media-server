@@ -419,11 +419,15 @@ impl Egress {
         let batch = self.timeline.batch();
         for event in batch.events {
             match &event.content {
-                Delivery::AudioWithdrawn { has_video } => {
+                Delivery::Withdrawn {
+                    kind,
+                    withdraw_catalog,
+                } => {
                     self.tracks.retain(|track| {
                         let retire = event.serial >= track.from
-                            && (track.kind == MoqStandardTrackKind::Audio
-                                || (!has_video && track.kind == MoqStandardTrackKind::Catalog));
+                            && (track.kind == *kind
+                                || (*withdraw_catalog
+                                    && track.kind == MoqStandardTrackKind::Catalog));
                         if retire {
                             moqt.finish_subscription(
                                 track.request_id,

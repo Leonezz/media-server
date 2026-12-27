@@ -488,6 +488,49 @@ const LAYERED: &[u8] = &[
 ];
 
 #[test]
+fn a_single_picture_key_flushes_previous_pictures_without_an_order_hint() {
+    use codec_av2::assembly::{Av2Output, Av2OutputOrder, Av2TemporalAssembler};
+
+    let ivf = include_bytes!("../../../analyzer/inputs/tests/svt-av2.ivf");
+    let mut assembler = Av2TemporalAssembler::default();
+    let mut order = Av2OutputOrder::default();
+    // Retain the key and delayed picture, without the usual third TU.
+    for (id, start, end) in [(0, 44, 286), (1, 298, 530)] {
+        let mut offset = start;
+        for obu in Av2ObuStream::decode_exact(&ivf[start..end]).unwrap().obus {
+            let size = obu.encoded_len();
+            assert!(assembler.push(offset, obu).unwrap().is_none());
+            offset += size;
+        }
+        let unit = assembler.finish().unwrap().unwrap();
+        let releases = order.observe(&unit, id).unwrap();
+        assert!(releases.before.is_empty() && releases.after.is_empty());
+    }
+    // Single-picture CLK prefix with cur_mfh_id = 0 and seq_header_id = 15.
+    let clk = Av2Obu::try_new(
+        Av2ObuHeader::new(Av2ObuType::ClosedLoopKey),
+        Bytes::from_static(&[0xc2, 0, 0, 0, 0, 0, 0x80]),
+    )
+    .unwrap();
+    let mut offset = 530;
+    for obu in [
+        Av2Obu::decode_exact(&ivf[530..532]).unwrap(),
+        Av2Obu::decode_exact(SINGLE).unwrap(),
+        clk,
+    ] {
+        let size = obu.encoded_len();
+        assert!(assembler.push(offset, obu).unwrap().is_none());
+        offset += size;
+    }
+    let key = assembler.finish().unwrap().unwrap();
+    assert_eq!(key.frames()[0].info().order_hint, None);
+    assert_eq!(key.frames()[0].output(), Av2Output::Immediate);
+    let result = order.observe(&key, 2).unwrap();
+    assert_eq!(result.before, [1]);
+    assert!(result.after.is_empty());
+}
+
+#[test]
 fn single_picture_maximum_dimensions_and_signed_segment_feature() {
     use codec_av2::seq::Av2TileLayout;
     let report = Av2Obu::inspect_slice(SINGLE);
@@ -908,4 +951,108 @@ fn stream_limit_and_bad_record_keep_committed_prefixes() {
     )
     .unwrap();
     assert!(!format!("{hidden:?}").contains("PRIVATE-MEDIA"));
+}
+
+#[test]
+fn metadata_unit_headers_and_payloads_are_bounded_by_the_declared_record() {
+    use codec_av2::metadata::{Av2MetadataLayer, Av2MetadataNecessity, Av2MetadataPersistence};
+
+    let group = &[
+        25, 0xa4, 0x1f, // grouped, explicit global layer
+        0x65, 1, // mixed, application 5, two units
+        0x81, 0, 0x14, // non-minimal type 1, ten header bytes
+        4, 0x68, 0x0c, // four payload bytes, explicit layers, no persistence, priority 3
+        0, 0, 0, 5, 1, 2, 0xaa, // layers 0 and 2, embedded maps, extension
+        0, 1, 0, 2, // type 1 payload
+        7, 1, // cancel type 7
+        0x80, 0, // trailing bits
+    ][..];
+    let report = Av2Obu::inspect_slice(group);
+    let parsed = report.parsed.unwrap();
+    assert_eq!(Av2Obu::decode_exact(group).unwrap(), parsed);
+    assert_eq!(parsed.encode_to_vec().unwrap(), group);
+    assert_partition(&report.tree, group.len());
+    let meta = parsed.metadata().unwrap();
+    assert_eq!(meta.metadata_necessity_idc, Av2MetadataNecessity::Mixed);
+    assert_eq!(meta.metadata_application_id, 5);
+    assert_eq!(meta.units.len(), 2);
+    let first = &meta.units[0];
+    assert_eq!(first.metadata_type, 1);
+    assert_eq!(first.muh_header_size, Some(10));
+    assert_eq!(first.muh_layer_idc, Some(Av2MetadataLayer::Values));
+    assert_eq!(
+        first.muh_persistence_idc,
+        Some(Av2MetadataPersistence::None)
+    );
+    assert_eq!(first.muh_priority, Some(3));
+    assert_eq!(first.muh_xlayer_map, Some(5));
+    assert_eq!(first.muh_mlayer_map, [1, 2]);
+    assert_eq!(first.muh_header_extension_byte, Some(14..15));
+    assert_eq!(first.payload, Some(15..19));
+    assert_eq!(meta.units[1].payload, None);
+    assert!(parsed.retained_heap_bytes() > parsed.payload().len());
+    assert_field(
+        &report.tree,
+        "open_bitstream_unit.metadata.metadata_unit[0].metadata_type",
+        40,
+        56,
+        SyntaxValue::UInt(1),
+    );
+    assert_field(
+        &report.tree,
+        "open_bitstream_unit.metadata.metadata_unit[1].descriptor.muh_cancel_flag",
+        191,
+        192,
+        SyntaxValue::Bool(true),
+    );
+    let short = &[6, 0x20, 0x80, 0x83, 0x00, 0x41, 0x80][..];
+    let report = Av2Obu::inspect_slice(short);
+    let parsed = report.parsed.unwrap();
+    assert_eq!(parsed.metadata_is_suffix(), Some(true));
+    assert_eq!(parsed.metadata().unwrap().units[0].payload, Some(3..4));
+    assert_eq!(parsed.encode_to_vec().unwrap(), short);
+    assert_partition(&report.tree, short.len());
+}
+
+#[test]
+fn metadata_flags_alone_or_an_invalid_extent_cannot_borrow_the_next_obu() {
+    for raw in [
+        &[2, 0x20, 0x40][..],
+        &[2, 0x20, 0xc0],
+        &[2, 0x24, 0x40],
+        &[2, 0x24, 0xc0],
+        &[2, 0x20, 0x08],                      // no metadata_type
+        &[3, 0x20, 0x08, 1],                   // no trailing bits
+        &[4, 0x20, 0x38, 1, 0x80],             // explicit layer map unavailable in short form
+        &[4, 0x20, 0x08, 1, 0x81],             // bad padding
+        &[5, 0x24, 0, 0xff, 0x7f, 0x80],       // count greater than the limit
+        &[6, 0x24, 0, 1, 1, 1, 0x80],          // count does not fit
+        &[6, 0x24, 0, 0, 1, 3, 0x80],          // header consumes the stop byte
+        &[8, 0x24, 0, 0, 1, 4, 0, 0, 0x80],    // two bytes too short for full header
+        &[9, 0x24, 0, 0, 1, 6, 4, 0, 0, 0x80], // payload overrun
+        &[9, 0x24, 0, 0, 1, 6, 0, 0, 1, 0x80], // reserved bits
+        &[6, 0x24, 0, 0, 1, 1, 0x40],          // malformed stop
+        &[7, 0x24, 0, 0, 1, 1, 0x80, 1],       // bad whole-byte padding
+    ] {
+        assert_eq!(raw[0] as usize + 1, raw.len());
+        let bytes = Bytes::from([raw, &[1, 0x08]].concat());
+        let mut plain = wire_codec::ByteReader::new(bytes.clone());
+        let error = Av2Obu::decode(&mut plain).unwrap_err();
+        let (report, rest) = Av2Obu::inspect_prefix(bytes);
+        assert_eq!(
+            error.to_string(),
+            report.parsed.unwrap_err().to_string(),
+            "{raw:x?}"
+        );
+        assert_eq!(plain.remaining(), rest.len());
+        assert!(rest.ends_with(&[1, 0x08]));
+        assert!(!report.tree.diagnostics.is_empty());
+        assert!(
+            report
+                .tree
+                .nodes
+                .iter()
+                .all(|n| n.span.end <= BitPos::from_byte(raw.len()))
+        );
+    }
 }

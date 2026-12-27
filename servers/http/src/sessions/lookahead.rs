@@ -153,6 +153,7 @@ impl CodecLookahead {
 pub(super) struct InitialTracks {
     pub has_audio: bool,
     pub has_video: bool,
+    pub check_late_video: bool,
     pub pending: VecDeque<MediaFrame>,
 }
 
@@ -162,6 +163,13 @@ pub(super) enum Fmp4Profile {
 }
 
 impl Fmp4Profile {
+    // Keep the existing fallback for legacy FLV declarations. VVC and AV2
+    // carry real video samples that neither MP4 delivery profile can mux.
+    fn rejects_video(codec: VideoCodecCommon) -> bool {
+        matches!(codec, VideoCodecCommon::VVC | VideoCodecCommon::AV2)
+            && !supports_video_codec(codec)
+    }
+
     // A requested, valid fMP4 track excluded by the selected profile must not
     // silently turn a mixed presentation into video-only playback.
     fn rejects_audio(&self, codec: AudioCodecCommon) -> bool {
@@ -170,11 +178,26 @@ impl Fmp4Profile {
             && !supports_cmaf_audio_codec(codec)
     }
 
-    fn check_audio(&self, probe: &CodecLookahead) -> Result<(), InitialCodecError> {
-        if probe.want_audio && probe.audio.is_some_and(|codec| self.rejects_audio(codec)) {
+    fn check_tracks(&self, probe: &CodecLookahead) -> Result<(), InitialCodecError> {
+        if (probe.want_video && probe.video.is_some_and(Self::rejects_video))
+            || (probe.want_audio && probe.audio.is_some_and(|codec| self.rejects_audio(codec)))
+        {
             return Err(InitialCodecError::NoCompatibleTracks);
         }
         Ok(())
+    }
+
+    pub(super) fn rejects_video_frame(frame: &MediaFrame) -> bool {
+        match frame {
+            MediaFrame::VideoConfig { config, .. } => Self::rejects_video(config.as_ref().into()),
+            MediaFrame::Video {
+                frame_info,
+                payload,
+            } => {
+                Self::rejects_video(frame_info.codec_id) || Self::rejects_video(payload.codec_id())
+            }
+            _ => false,
+        }
     }
 
     pub(super) fn rejects_audio_frame(&self, frame: &MediaFrame) -> bool {
@@ -217,7 +240,7 @@ pub(super) async fn resolve_fmp4_tracks(
 
     tokio::pin!(interrupted);
     loop {
-        profile.check_audio(&probe)?;
+        profile.check_tracks(&probe)?;
         if probe.primary_known(require_video) {
             break;
         }
@@ -248,7 +271,10 @@ pub(super) async fn resolve_fmp4_tracks(
         )
         .await
         .map_err(Probe)?;
-    profile.check_audio(&probe)?;
+    profile.check_tracks(&probe)?;
+    if probe.want_video && probe.pending.iter().any(Fmp4Profile::rejects_video_frame) {
+        return Err(NoCompatibleTracks);
+    }
     let has_audio = probe.want_audio && probe.audio.is_some_and(supports_audio_codec);
     let has_video = probe.want_video && probe.video.is_some_and(supports_video_codec);
     options
@@ -257,6 +283,7 @@ pub(super) async fn resolve_fmp4_tracks(
     Ok(InitialTracks {
         has_audio,
         has_video,
+        check_late_video: probe.want_video && !has_video,
         pending: probe.pending,
     })
 }
