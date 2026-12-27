@@ -2,8 +2,9 @@
 use std::{collections::VecDeque, time::Instant};
 
 use client_utils::{
+    rtp::frame_lineage,
     sink::SequencedMediaFrame,
-    tap::{TapEvent, TapQosEvent, TapSequencer, TapUnitId, WireTap},
+    tap::{TapEvent, TapQosEvent, TapRtxSkip, TapSequencer, TapUnitId, WireTap},
 };
 use rtp_adapter::engine::RtpIngestOutput;
 use rtp_formats::{header::decode_transport_wide_cc, packet::RtpTrivialPacket};
@@ -28,23 +29,9 @@ impl RecvTrack {
     ) {
         yams_diagnostics::log_samples!(out.diagnostics);
         for item in out.frames {
-            let frame = item.frame;
             let frame_seq = tap_seq.next_frame_seq();
-            if T::ENABLED {
-                let (units, missing_fragments) = self
-                    .lineage
-                    .for_frame(item.rtp_timestamp, frame.is_sequence_header());
-                tap.on_event(
-                    now,
-                    TapEvent::Qos(TapQosEvent::FrameLineage {
-                        source: None,
-                        frame_seq,
-                        units,
-                        missing_fragments,
-                        is_keyframe: frame.is_video_key_frame(),
-                    }),
-                );
-            }
+            frame_lineage(now, frame_seq, &item, tap);
+            let frame = item.frame;
             events.push_back(WebRtcClientEvent::MediaFrame(Box::new(
                 SequencedMediaFrame {
                     frame_seq,
@@ -144,31 +131,52 @@ impl<T: WireTap> WebRtcClientEngine<T> {
             let (Some(v), Some(video)) = (&self.negotiated.video, &mut rx.video) else {
                 return Ok(());
             };
-            if let InboundRtxResult::Recovered {
-                original_seq,
-                packet,
-                ..
-            } = self.mux_engine.process_inbound_rtx(
+            let result = self.mux_engine.process_inbound_rtx(
                 v.ssrc,
                 video.remote_ssrc,
                 v.payload_type,
                 &rtp_pkt,
                 now,
-            ) {
-                if T::ENABLED {
-                    self.tap.on_event(
-                        now,
-                        TapEvent::Qos(TapQosEvent::RtxRecovered {
-                            media_ssrc: packet.header.ssrc,
-                            rtx_seq: rtp_pkt.header.sequence_number,
-                            recovered_seq: original_seq,
-                        }),
-                    );
-                    video
-                        .lineage
-                        .record_rtx_repaired_unit(packet.header.timestamp, unit_id);
-                }
-                let out = video.ingest.push_rtp(now, packet)?;
+            );
+            if T::ENABLED {
+                let source = video.lineage.source(unit_id, video.remote_ssrc);
+                let rtx_ssrc = rtp_pkt.header.ssrc;
+                let rtx_seq = rtp_pkt.header.sequence_number;
+                let event = match &result {
+                    InboundRtxResult::Recovered {
+                        original_seq,
+                        repaired_gap,
+                        ..
+                    } => TapQosEvent::RtxRecovered {
+                        source,
+                        rtx_ssrc,
+                        rtx_seq,
+                        recovered_seq: *original_seq,
+                        repaired_gap: *repaired_gap,
+                    },
+                    InboundRtxResult::PaddingProbe | InboundRtxResult::Malformed => {
+                        TapQosEvent::RtxSkipped {
+                            source,
+                            rtx_ssrc,
+                            rtx_seq,
+                            reason: if matches!(result, InboundRtxResult::PaddingProbe) {
+                                TapRtxSkip::PaddingProbe
+                            } else {
+                                TapRtxSkip::Malformed
+                            },
+                        }
+                    }
+                };
+                self.tap.on_event(now, TapEvent::Qos(event));
+            }
+            if let InboundRtxResult::Recovered { packet, .. } = result {
+                let out = video.lineage.push_rtp(
+                    now,
+                    Some(unit_id),
+                    packet,
+                    &mut video.ingest,
+                    &mut self.tap,
+                )?;
                 video.emit(now, out, &mut self.tap, &mut self.tap_seq, &mut self.events);
             }
             return Ok(());
@@ -192,7 +200,13 @@ impl<T: WireTap> WebRtcClientEngine<T> {
                             rec.header.ssrc,
                             rec.header.sequence_number,
                         );
-                        let out = video.ingest.push_rtp(now, rec)?;
+                        let out = video.lineage.push_rtp(
+                            now,
+                            None,
+                            rec,
+                            &mut video.ingest,
+                            &mut self.tap,
+                        )?;
                         video.emit(now, out, &mut self.tap, &mut self.tap_seq, &mut self.events);
                     }
                 }
@@ -258,7 +272,10 @@ impl<T: WireTap> WebRtcClientEngine<T> {
                         rec.header.ssrc,
                         rec.header.sequence_number,
                     );
-                    let out = video.ingest.push_rtp(now, rec)?;
+                    let out =
+                        video
+                            .lineage
+                            .push_rtp(now, None, rec, &mut video.ingest, &mut self.tap)?;
                     video.emit(now, out, &mut self.tap, &mut self.tap_seq, &mut self.events);
                 }
                 return Ok(());
@@ -306,14 +323,23 @@ impl<T: WireTap> WebRtcClientEngine<T> {
                     .record_fec_repaired(a.ssrc, recovered.len() as u64);
             }
             for rec in recovered {
-                let out = audio.ingest.push_rtp(now, rec)?;
+                let out =
+                    audio
+                        .lineage
+                        .push_rtp(now, None, rec, &mut audio.ingest, &mut self.tap)?;
                 audio.emit(now, out, &mut self.tap, &mut self.tap_seq, &mut self.events);
             }
             if let Some(prim) = primary {
                 audio.remote_ssrc = Some(prim.header.ssrc);
                 self.mux_engine
                     .record_remote_rtp_for_receiver(a.ssrc, &prim, now);
-                let out = audio.ingest.push_rtp(now, prim)?;
+                let out = audio.lineage.push_rtp(
+                    now,
+                    Some(unit_id),
+                    prim,
+                    &mut audio.ingest,
+                    &mut self.tap,
+                )?;
                 audio.emit(now, out, &mut self.tap, &mut self.tap_seq, &mut self.events);
             }
             return Ok(());
@@ -360,19 +386,6 @@ impl<T: WireTap> WebRtcClientEngine<T> {
 
         self.mux_engine
             .record_remote_rtp_for_receiver(local_ssrc, &rtp_pkt, now);
-        if T::ENABLED
-            && let Some(track) = self.media.receive_track(is_video)
-        {
-            track.lineage.record_primary_packet(
-                u64::from(remote),
-                rtp_pkt.header.sequence_number,
-                rtp_pkt.header.timestamp,
-                unit_id,
-                now,
-                &mut self.tap,
-            );
-        }
-
         // Abandoned gaps can release older frames. Deliver those before the
         // packet which exposed the gap to the receiver.
         if is_video && self.mux_engine.has_pending_loss(remote) {
@@ -385,10 +398,19 @@ impl<T: WireTap> WebRtcClientEngine<T> {
                     rec.header.ssrc,
                     rec.header.sequence_number,
                 );
-                let out = track.ingest.push_rtp(now, rec)?;
+                let out =
+                    track
+                        .lineage
+                        .push_rtp(now, None, rec, &mut track.ingest, &mut self.tap)?;
                 track.emit(now, out, &mut self.tap, &mut self.tap_seq, &mut self.events);
             }
-            let out = track.ingest.push_rtp(now, rtp_pkt)?;
+            let out = track.lineage.push_rtp(
+                now,
+                Some(unit_id),
+                rtp_pkt,
+                &mut track.ingest,
+                &mut self.tap,
+            )?;
             track.emit(now, out, &mut self.tap, &mut self.tap_seq, &mut self.events);
         }
         Ok(())

@@ -400,6 +400,7 @@ cargo build --release -p analyzer-cli --features tui,deep-analysis
 | `tracks`、`records`、`configs`、`units` | 轨道、记录、配置代次和编码单元。`records` 的 `--where` 与 `--select` 共用桌面端字段注册表。动态语法路径有歧义时用 `syntax.unit[N].字段` 限定。跨页重组的编码单元用 `source_ranges` 列出各段字节，`range` 为 `null` |
 | `framing` | FLV 中 AVC、HEVC 样本的长度字段宽度、配置采纳记录和读取结果。用 `--declared-by` 反查实际使用某次声明的样本 |
 | `packets`、`transport`、`signaling` | 包与记录的关联、传输及信令元数据。传输事件使用独立编号。查询不输出报文正文 |
+| `transport` 中的 `rtp` | RTSP、WHEP 采集按输入单元 `unit` 记录序号跳跃、RTX 解封装和重排窗口的接纳结果。`packet_id` 指向原始输入包。`repaired_gap` 只表示缺口检测器的结果，实际参与组帧的记录见 `records` |
 | `pictures`、`displays` | 分别按重建和显示顺序列出，保留隐藏图像和重显示来源。需要轨道提供显示索引，例如 VP9 超帧。H.264 的参考关系可通过 `inspect` 查看 |
 | `gops`、`timing`、`issues` | 视频 GOP、时间轴与诊断事件。时间窗口命中任一成员就返回整组 GOP。到达时钟只使用真实采集时间，记录取最早关联包 |
 

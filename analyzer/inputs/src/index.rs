@@ -233,7 +233,14 @@ impl crate::SessionQueries for SessionIndex {
         )
     }
     fn related_packet(&self, record: crate::TransportId) -> Option<crate::PacketId> {
-        self.container_configs.loc_packets.get(&record).copied()
+        self.container_configs
+            .loc_packets
+            .get(&record)
+            .copied()
+            .or_else(|| self.rtp_evidence(record)?.packet_id)
+    }
+    fn rtp_evidence(&self, record: crate::TransportId) -> Option<&crate::RtpEvidence> {
+        self.container_configs.rtp_evidence.get(&record)
     }
     fn backlink_width(&self) -> Option<usize> {
         (self.format == crate::formats::FLV).then_some(flv_formats::file::PreviousTagSize::LEN)

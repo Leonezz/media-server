@@ -913,9 +913,16 @@ mod tests {
         tap.on_event(
             now,
             TapEvent::Qos(TapQosEvent::RtxRecovered {
-                media_ssrc: 0x0102_0304,
+                source: client_utils::tap::TapRtpSource {
+                    unit: TapUnitId(22),
+                    track_key: 2,
+                    media_ssrc: Some(0x0102_0304),
+                    generation: Some(TapUnitId(7)),
+                },
+                rtx_ssrc: 0x0506_0708,
                 rtx_seq: 99,
                 recovered_seq: 42,
+                repaired_gap: true,
             }),
         );
         // Reduced-size compound RTCP: Receiver Report + PLI.

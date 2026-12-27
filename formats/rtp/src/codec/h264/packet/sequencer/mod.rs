@@ -68,6 +68,7 @@ impl RtpH264BufferItem {
 
     fn merge(&mut self, other: Self) {
         self.is_idr |= other.is_idr;
+        self.rtp_header.origins.append(&other.rtp_header.origins);
         self.nal_units.extend(other.nal_units);
     }
 }

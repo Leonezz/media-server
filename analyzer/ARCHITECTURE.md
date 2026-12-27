@@ -298,6 +298,12 @@ configuration. A citation alone says nothing about which checks ran.
   to the track analyzer for one record. Configuration order and physical offsets
   are independent. A failed assembly keeps the packet links and blocks decoding
   of the incomplete unit.
+- **RTP receive decisions.** A tap unit identifies the observed input, including
+  an RTX packet before decapsulation. The reorder owner records admission,
+  late arrivals and duplicates. A sequence gap or a repaired detector entry
+  carries no guarantee of frame assembly. Only contributors retained by the
+  depacketizer establish packet-to-frame links. Late links are published in
+  a new snapshot. Unknown contributors never share a timestamp-based guess.
 - **AVC and HEVC Annex B.** Each parameter set has its own entry. An AUD immediately before
   a slice shares its picture. An intervening parameter set leaves the AUD independently
   selectable. [Sample export](inputs/src/export.rs) retains the selected picture's prefix

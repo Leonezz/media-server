@@ -15,6 +15,7 @@ default = ["hyper-client", "media-sink"]
 dtls = ["yams-net/dtls"]
 media-sink = ["dep:media-core", "dep:tracing", "yams-net/media-lineage"]
 ws-client = ["dep:ws-formats", "media-sink"]
+rtp-lineage = ["media-sink", "dep:rtp-adapter", "dep:rtp-formats"]
 hyper-client = [
     "dep:http",
     "dep:http-body",
@@ -46,6 +47,8 @@ url = { workspace = true }
 
 media-core = { workspace = true, optional = true }
 ws-formats = { workspace = true, optional = true }
+rtp-adapter = { workspace = true, optional = true }
+rtp-formats = { workspace = true, optional = true }
 
 [dev-dependencies]
 p256.workspace = true

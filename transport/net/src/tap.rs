@@ -336,23 +336,68 @@ pub struct TapSampleSource {
     pub discontinuity_sequence: Option<u64>,
 }
 
+/// One observed RTP input. A generation starts at the first accepted unit
+/// of a track's reorder window. Retired sources and unbound RTX probes need
+/// not have an identifiable generation. No payload bytes are retained here.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct TapRtpSource {
+    pub unit: TapUnitId,
+    pub track_key: u64,
+    pub media_ssrc: Option<u32>,
+    pub generation: Option<TapUnitId>,
+}
+
+/// A decision at the shared receive window, before payload processing.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TapRtpAdmission {
+    Accepted,
+    Resynchronized,
+    AlreadyBuffered,
+    BehindWindow,
+    RetiredSource,
+    UnexpectedPayloadType,
+    IngestFailed,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TapRtxSkip {
+    PaddingProbe,
+    Malformed,
+}
+
 /// Tier 4: Transport-level QoS & assembled `MediaFrame` lineage correlation events.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum TapQosEvent {
+    /// A forward jump between admitted inputs, not a claim of permanent loss.
     SequenceGap {
-        track_key: u64,
-        expected_seq: u64,
-        actual_seq: u64,
+        source: TapRtpSource,
+        expected_seq: u16,
+        actual_seq: u16,
+    },
+    RtpAdmission {
+        source: TapRtpSource,
+        seq: u16,
+        decision: TapRtpAdmission,
     },
     Feedback {
         kind: &'static str,
         direction: TapDir,
         detail: String,
     },
+    /// RFC 4588 decapsulation succeeded. The loss detector and the reorder
+    /// window can disagree, and neither is a receipt from a media sink.
     RtxRecovered {
-        media_ssrc: u32,
+        source: TapRtpSource,
+        rtx_ssrc: u32,
         rtx_seq: u16,
         recovered_seq: u16,
+        repaired_gap: bool,
+    },
+    RtxSkipped {
+        source: TapRtpSource,
+        rtx_ssrc: u32,
+        rtx_seq: u16,
+        reason: TapRtxSkip,
     },
     FrameLineage {
         frame_seq: u64,
