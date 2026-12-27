@@ -22,7 +22,10 @@ use client_utils::{
     },
 };
 use media_core::MediaFrame;
-use moq_adapter::{errors::MoqAdapterError, ingest::MoqIngestEngine};
+use moq_adapter::{
+    errors::MoqAdapterError,
+    ingest::{MediaSelection, MoqIngestEngine},
+};
 use moq_formats::{
     errors::MoqFormatError,
     loc::{LocProperty, decode_track_properties},
@@ -108,6 +111,16 @@ impl MoqSessionMode {
         matches!(self, Self::PullFetch {
             track_name, range: MoqFetchRange::LatestGroup, ..
         } if track_name == FullTrackName::CATALOG_TRACK_NAME)
+    }
+
+    /// A standalone catalog FETCH owns its requested range, even if it
+    /// starts at a delta. Only dependent media reads use the live catalog.
+    fn uses_live_catalog(&self) -> bool {
+        match self {
+            Self::PullSubscribe { .. } => true,
+            Self::PullFetch { track_name, .. } => track_name != FullTrackName::CATALOG_TRACK_NAME,
+            Self::Push { .. } => false,
+        }
     }
 
     /// The async dialer and Sans-I/O entry point enforce the same constraints.
@@ -328,6 +341,20 @@ impl<T: WireTap> MoqClientEngine<T> {
         let setup_timeout = params.moqt_cfg.setup_timeout;
         let catalog = CatalogSelection::new(setup_timeout, params.namespace.clone());
         let ingest = MoqIngestEngine::new().with_catalog_namespace(params.namespace.clone());
+        let ingest = match &params.mode {
+            MoqSessionMode::PullSubscribe {
+                want_video,
+                want_audio,
+                ..
+            } => ingest.with_media_selection(MediaSelection::Roles {
+                video: *want_video,
+                audio: *want_audio,
+            }),
+            MoqSessionMode::PullFetch { track_name, .. } => ingest.with_media_selection(
+                MediaSelection::Track(FullTrackName::new(params.namespace.clone(), track_name)),
+            ),
+            MoqSessionMode::Push { .. } => ingest,
+        };
         let fetches = Fetches::new(setup_timeout);
         let driver = QuicMoqConnectionDriver::new_client(
             now,
@@ -416,6 +443,7 @@ impl<T: WireTap> MoqClientEngine<T> {
                 .is_none_or(|reason| reason == ConnectionClose::UpstreamEnded)
             && self.protocol_failure.is_none()
             && self.ingest.catalog().is_some()
+            && !self.catalog_blocked()
             && self.catalog.deadline().is_none()
             && !self.catalog.interrupted()
             && !self.fetches.pending()
@@ -466,6 +494,7 @@ impl<T: WireTap> MoqClientEngine<T> {
             .chain(self.publisher.deadline())
             .chain(self.catalog.deadline())
             .chain(self.fetches.deadline())
+            .chain(self.fetches.order.next_deadline())
             .min()
     }
 
@@ -489,6 +518,11 @@ impl<T: WireTap> MoqClientEngine<T> {
         {
             self.expire_accepted_fills(now);
         }
+        for (id, pos) in self.fetches.order.expire(now) {
+            if let Some(name) = self.catalog.track_for(id).cloned() {
+                self.reject_gap(&name, pos);
+            }
+        }
         self.close_reason.is_none() && self.protocol_failure.is_none()
     }
 
@@ -504,6 +538,7 @@ impl<T: WireTap> MoqClientEngine<T> {
         matches!(self.mode, MoqSessionMode::PullSubscribe { .. })
             && self.subscribe_setup_completed
             && self.catalog.finished()
+            && !self.catalog_blocked()
             && !self.fetches.pending()
             && !self.catalog.interrupted()
             && self.protocol_failure.is_none()
@@ -695,6 +730,15 @@ impl<T: WireTap> MoqClientEngine<T> {
                     _ => self.fail_protocol_error(error),
                 }
             }
+            // Drain already-received data first. A later snapshot in the same
+            // batch, or the held live tail of a Fill, can close a catalog gap.
+            if !needs_redrive
+                && poll.close_reason.is_none()
+                && self.protocol_failure.is_none()
+                && self.settle_catalog_recovery(now)
+            {
+                needs_redrive = true;
+            }
             if !self.subscribe_setup_completed
                 && matches!(self.mode, MoqSessionMode::PullSubscribe { .. })
                 && self.setup_completed
@@ -702,7 +746,7 @@ impl<T: WireTap> MoqClientEngine<T> {
                 && self.ingest.catalog().is_some()
                 && !self.catalog.has_missing_selection()
                 && !self.catalog.awaiting_accept()
-                && !self.catalog_fill_pending()
+                && !self.catalog_blocked()
                 && self
                     .driver
                     .moqt()
@@ -732,6 +776,7 @@ impl<T: WireTap> MoqClientEngine<T> {
                 && self.protocol_failure.is_none()
                 && !self.fetches.awaiting_response()
                 && !self.catalog.awaiting_catalog_accept()
+                && !self.catalog_blocked()
             {
                 self.fetch_setup_completed = true;
             }
@@ -866,7 +911,13 @@ impl<T: WireTap> MoqClientEngine<T> {
                 {
                     self.cancel_pull_requests();
                     self.fail_protocol("catalog or FETCH data stream reset");
-                } else if let Some(needs_video_keyframe) = self.catalog.interrupt(subgroup) {
+                } else if let Some(needs_video_keyframe) = self.catalog.interrupt(subgroup.as_ref())
+                {
+                    if let Some((_, _, group, id)) = subgroup {
+                        self.fetches.order.interrupt(id, group);
+                    } else {
+                        self.fetches.order = Default::default();
+                    }
                     self.pending_events
                         .push(MoqClientEngineEvent::MediaInterrupted {
                             code,
@@ -921,7 +972,8 @@ impl<T: WireTap> MoqClientEngine<T> {
                         now,
                         request_id,
                         &track,
-                        fetch::LiveObject {
+                        fetch::SubscriptionObject {
+                            fill: None,
                             alias: track_alias,
                             location,
                             subgroup,
@@ -963,25 +1015,7 @@ impl<T: WireTap> MoqClientEngine<T> {
                 status_code,
                 stream_count,
             } => {
-                if status_code == PublishDoneCode::TrackEnded {
-                    self.end_fills(now, request_id);
-                }
-                if let Some(kind) = self.catalog.end(request_id) {
-                    self.fetches.retire(request_id);
-                    if status_code != PublishDoneCode::TrackEnded {
-                        self.protocol_failure
-                            .get_or_insert("subscription ended with an error");
-                    }
-                    if kind == moq_adapter::egress::MoqStandardTrackKind::Video {
-                        self.pending_events
-                            .push(MoqClientEngineEvent::VideoTrack { active: false });
-                    }
-                    self.pending_events.push(MoqClientEngineEvent::PublishDone {
-                        request_id,
-                        status_code,
-                        stream_count,
-                    });
-                }
+                self.on_publish_done(now, request_id, status_code, stream_count);
             }
             MoqtSessionEvent::RequestCancelled { request_id } => self.publisher.cancel(request_id),
             MoqtSessionEvent::RequestRejected {
@@ -999,7 +1033,9 @@ impl<T: WireTap> MoqClientEngine<T> {
                     // An earlier catalog or control retired this request in the same batch.
                     return;
                 }
-                if matches!(self.mode, MoqSessionMode::PullFetch { .. }) {
+                if matches!(self.mode, MoqSessionMode::PullFetch { .. })
+                    || self.fetches.catalog_recovery == Some(request_id)
+                {
                     self.cancel_pull_requests();
                 } else {
                     self.fetches.retire(request_id);
@@ -1096,6 +1132,17 @@ impl<T: WireTap> MoqClientEngine<T> {
                 }
             }
         }
+    }
+
+    fn reject_gap(&mut self, name: &FullTrackName, position: Location) {
+        self.reject_object(
+            ObjectFailure::ObjectGap {
+                group: position.group.0,
+                object: position.object.0,
+            },
+            name,
+            position.group,
+        );
     }
 
     fn reject_object(&mut self, error: ObjectFailure, name: &FullTrackName, group: GroupId) {
@@ -1294,8 +1341,13 @@ impl<T: WireTap> MoqClientEngine<T> {
                 properties,
                 payload,
             )
+        };
+        // A missing catalog prefix is recoverable. Both ordered subscription
+        // and FETCH drivers treat an ObjectRejected catalog event as terminal.
+        if !standalone && is_catalog && matches!(result, Err(MoqAdapterError::CatalogGap { .. })) {
+            return;
         }
-        .ctx(wrap, |e| {
+        let result = result.ctx(wrap, |e| {
             let context = if let Some(alias) = alias {
                 frame!(
                     "moq.receive",
@@ -1327,8 +1379,8 @@ impl<T: WireTap> MoqClientEngine<T> {
                 if !standalone {
                     self.catalog.mark_delivered(track, location);
                 }
-                if is_catalog {
-                    if T::ENABLED && self.ingest.last_catalog_location() == Some(location) {
+                if is_catalog && self.ingest.last_catalog_location() == Some(location) {
+                    if T::ENABLED {
                         self.emit_catalog_snapshot(
                             now,
                             TapDir::Rx,
@@ -1336,6 +1388,7 @@ impl<T: WireTap> MoqClientEngine<T> {
                         );
                     }
                     if !standalone {
+                        self.reconcile_object_streams();
                         self.catalog_updated(now, unit_id);
                     }
                 }
@@ -1363,6 +1416,13 @@ impl<T: WireTap> MoqClientEngine<T> {
                 if standalone && let Some(batch) = &mut self.fetches.batch {
                     batch.decode_result = Err(Arc::new(error));
                 } else {
+                    if is_catalog {
+                        // A malformed object is not a missing prefix. Preserve
+                        // the original typed cause and never retry corrupt data.
+                        self.protocol_failure
+                            .get_or_insert("invalid MSF catalog object");
+                        self.cancel_pull_requests();
+                    }
                     self.reject_object(error, track, location.group);
                 }
             }

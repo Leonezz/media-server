@@ -1,3 +1,5 @@
+mod catalog_recovery;
+
 use moq_formats::transport::{
     data_streams::{
         FetchHeader, FetchObjectRecord, FetchRangeKind, FetchStreamState, SubgroupHeader,
@@ -115,6 +117,10 @@ impl QuicLink {
     }
 
     fn send_catalog_snapshot(&mut self, group_id: GroupId, payload: Bytes) {
+        self.send_catalog_object(group_id, ObjectId(0), payload);
+    }
+
+    fn send_catalog_object(&mut self, group_id: GroupId, object_id: ObjectId, payload: Bytes) {
         let cat_uni = self.peer.streams().open(Dir::Uni).unwrap();
         let mut cat_wire = UniStreamHeader::Subgroup(SubgroupHeader {
             track_alias: TrackAlias(1),
@@ -130,7 +136,7 @@ impl QuicLink {
         .to_vec();
         cat_wire.extend_from_slice(
             &SubgroupObjectRecord {
-                object_id_delta: 0,
+                object_id_delta: object_id.0,
                 properties: Vec::new(),
                 status: ObjectStatus::Normal,
                 payload,
@@ -265,6 +271,43 @@ impl QuicLink {
 
         vid_uni
     }
+    async fn subscribed_object_video() -> Self {
+        let mut link = Self::subscribed_video().await;
+        link.send_catalog_snapshot(
+            GroupId(1),
+            Bytes::from_static(
+                br#"{"version":"draft-02","tracks":[
+            {"name":"video","isLive":true,"packaging":"loc","codec":"vp8","role":"video",
+             "packagingMetadata":"streamMapping=object","framerate":30,"bitrate":600000}]}"#,
+            ),
+        );
+        link.client.poll_events();
+        link
+    }
+
+    fn send_video_object(&mut self, group: u64, object: u64) {
+        let stream = self.peer.streams().open(Dir::Uni).unwrap();
+        let header = UniStreamHeader::Subgroup(SubgroupHeader {
+            track_alias: TrackAlias(2),
+            group_id: GroupId(group),
+            subgroup_id_mode: SubgroupIdMode::FirstObjectId,
+            publisher_priority: Some(MoqStandardTrackKind::Video.default_publisher_priority()),
+            has_properties: true,
+            end_of_group_on_fin: false,
+            first_object: false,
+        });
+        let record = SubgroupObjectRecord {
+            object_id_delta: object,
+            properties: vec![LocProperty::Timestamp(object * 33_000)],
+            status: ObjectStatus::Normal,
+            payload: make_synthetic_vp8_keyframe(),
+        };
+        self.write(stream, header.encode_to_bytes().unwrap());
+        self.write(stream, record.encode_with_to_bytes(true).unwrap());
+        self.peer.send_stream(stream).finish().unwrap();
+        self.exchange();
+    }
+
     fn send_keyframe(&mut self, group: u64) {
         let stream = self.open_video(group);
         let record = SubgroupObjectRecord {
@@ -281,8 +324,11 @@ impl QuicLink {
     }
 
     fn start_video_fill(&mut self) -> (StreamId, RequestId) {
+        self.start_video_fill_with(LocationFilter::RelativeStart { groups: 1 })
+    }
+
+    fn start_video_fill_with(&mut self, filter: LocationFilter) -> (StreamId, RequestId) {
         let track = FullTrackName::new(self.client.namespace.clone(), "video");
-        let filter = LocationFilter::RelativeStart { groups: 1 };
         let id = self
             .client
             .request_fill(self.now, &track, filter, Some(GroupOrder::Ascending))
@@ -506,6 +552,60 @@ async fn only_the_agreed_success_close_can_finish_a_ready_stream() {
         link.client.poll_events().as_slice(),
         [MoqClientEngineEvent::Closed(ConnectionClose::UpstreamEnded)]
     ));
+}
+
+#[tokio::test]
+async fn upstream_end_cannot_overtake_a_counted_but_unseen_subgroup() {
+    use moq_formats::transport::messages::PublishDoneMessage;
+
+    async fn awaiting_subgroup(status_code: PublishDoneCode) -> QuicLink {
+        let mut link = QuicLink::subscribed_video().await;
+        let stream = link.video_stream.unwrap();
+        let _ = link.client.poll_events();
+        link.write(
+            stream,
+            RequestStreamMessage::PublishDone(PublishDoneMessage {
+                status_code,
+                stream_count: 1,
+                reason_phrase: String::new(),
+            })
+            .encode_to_bytes()
+            .unwrap(),
+        );
+        link.peer.send_stream(stream).finish().unwrap();
+        link.exchange();
+        assert!(link.client.poll_events().is_empty());
+        assert!(!link.client.subscriptions_finished());
+        link
+    }
+
+    // Both a pending failure and an incomplete success must survive the
+    // response FIN, even when no data stream has opened yet.
+    for status in [
+        PublishDoneCode::ExpiredAuthToken,
+        PublishDoneCode::TrackEnded,
+    ] {
+        let mut link = awaiting_subgroup(status).await;
+        link.peer.close(
+            link.now,
+            VarInt::from_u32(0),
+            Bytes::from_static(b"upstream_ended"),
+        );
+        assert!(link.send_to_client());
+        assert!(matches!(
+            link.client.poll_events().as_slice(),
+            [MoqClientEngineEvent::Closed(ConnectionClose::UpstreamEnded)]
+        ));
+        assert!(!link.client.can_accept_clean_upstream_eof(), "{status:?}");
+    }
+
+    // The normal delivery timeout still settles a missing stream.
+    let mut link = awaiting_subgroup(PublishDoneCode::TrackEnded).await;
+    assert!(!link.client.can_accept_clean_upstream_eof());
+    link.now = link.client.driver.moqt().unwrap().next_timeout().unwrap();
+    link.client.handle_timeout(link.now);
+    assert!(link.client.subscriptions_finished());
+    assert!(link.client.can_accept_clean_upstream_eof());
 }
 
 #[tokio::test]
@@ -1242,6 +1342,73 @@ async fn standalone_fetch_keeps_raw_objects_and_stops_decoding_at_the_first_gap(
             "codec=vp8",
         ] {
             assert!(report.to_string().contains(part), "{report}");
+        }
+    }
+}
+
+#[tokio::test]
+async fn history_checks_the_range_even_after_decoding_has_stopped() {
+    let at = |n| Location {
+        group: GroupId(0),
+        object: ObjectId(n),
+    };
+    let indicator = |kind, n| FetchObjectRecord::EndOfRange { kind, end: at(n) };
+    // The accepted interval is (0,1)..=(0,2). Exercise both the requested
+    // upper bound and a tighter bound imposed by the response snapshot.
+    for early in [false, true] {
+        for records in [
+            vec![indicator(FetchRangeKind::NonExistent, 0)],
+            vec![indicator(FetchRangeKind::NonExistent, 3)],
+            vec![
+                indicator(FetchRangeKind::Gone, 1),
+                indicator(FetchRangeKind::TimedOut, 3),
+            ],
+            vec![
+                indicator(FetchRangeKind::Gone, 1),
+                video_record(0, 3, make_synthetic_vp8_keyframe()),
+            ],
+            vec![
+                video_record(0, 1, Bytes::from_static(&[0x51, 0, 0, 0x55])),
+                video_record(0, 3, make_synthetic_vp8_keyframe()),
+            ],
+        ] {
+            let filter = LocationFilter::AbsoluteRange {
+                start: at(1),
+                end: at(if early { 4 } else { 2 }),
+            };
+            let mut link = QuicLink::with_video_catalog_mode(
+                MoqSessionMode::PullFetch {
+                    track_name: "video".into(),
+                    range: MoqFetchRange::Absolute(filter),
+                    group_order: GroupOrder::Ascending,
+                },
+                vec![],
+            )
+            .await;
+            let (request, RequestStreamMessage::Fetch(fetch)) = link.take_request() else {
+                panic!("expected FETCH")
+            };
+            let _ = link.client.poll_events();
+            if !early {
+                link.finish_request_ok(request, None);
+            }
+            let data = link.open_fill(fetch.request_id);
+            link.write(data, fetch_records(&records));
+            link.peer.send_stream(data).finish().unwrap();
+            link.exchange();
+            if early {
+                assert!(link.client.poll_events().is_empty());
+                link.finish_request_ok(request, Some(at(2)));
+            }
+            let events = link.client.poll_events();
+            assert!(
+                matches!(events.as_slice(), [MoqClientEngineEvent::ProtocolError(_)]),
+                "early={early}, records={records:?}, events={events:?}"
+            );
+            assert_eq!(
+                link.client.protocol_failure(),
+                Some("FETCH record outside requested range")
+            );
         }
     }
 }
@@ -2223,4 +2390,130 @@ async fn request_error_preserves_retry_hint_and_omits_private_reason() {
         )), "{events:?}");
         assert!(!format!("{events:?}").contains("PRIVATE_REQUEST_DETAIL"));
     }
+}
+
+#[tokio::test]
+async fn object_streams_restore_media_order_and_keep_each_wire_source() {
+    let mut link = QuicLink::subscribed_object_video().await;
+    link.send_video_object(3, 1);
+    assert!(video_times(&link.client.poll_events()).is_empty());
+    assert!(!link.client.can_accept_clean_upstream_eof());
+    link.send_video_object(3, 0);
+    let events = link.client.poll_events();
+    assert_eq!(video_times(&events), [0, 33_000_000], "{events:?}");
+    assert!(link.client.can_accept_clean_upstream_eof());
+
+    let tap = link.client.tap().snapshot();
+    let sources: Vec<_> = tap
+        .iter()
+        .filter_map(|(_, event)| match event {
+            TapEvent::TransportUnit {
+                id,
+                direction: TapDir::Rx,
+                kind:
+                    TapTransportKind::MoqObject {
+                        delivery:
+                            TapMoqDelivery::Subgroup {
+                                track_alias: 2,
+                                subgroup_id,
+                            },
+                        group_id: 3,
+                        object_id,
+                        ..
+                    },
+                ..
+            } => {
+                assert_eq!(subgroup_id, object_id);
+                Some((*object_id, *id))
+            }
+            _ => None,
+        })
+        .collect();
+    assert_eq!(
+        sources
+            .iter()
+            .map(|(object, _)| *object)
+            .collect::<Vec<_>>(),
+        [1, 0]
+    );
+    for event in &events {
+        if let MoqClientEngineEvent::Frame(item) = event
+            && item.frame.is_video_key_frame()
+        {
+            let (object, unit) = sources
+                .iter()
+                .find(|(object, _)| {
+                    *object * 33_000_000 == item.frame.get_presentation_timestamp_ns()
+                })
+                .unwrap();
+            assert!(
+                tap.iter().any(|(_, event)| matches!(
+                    event, TapEvent::Qos(TapQosEvent::FrameLineage { frame_seq, units, .. })
+                        if *frame_seq == item.frame_seq && units.as_slice() == [*unit]
+                )),
+                "incorrect source for object {object}"
+            );
+        }
+    }
+}
+
+#[tokio::test]
+async fn an_object_gap_precedes_the_next_group_and_a_mapping_change_retires_stale_samples() {
+    for rebound in [false, true] {
+        let mut link = QuicLink::subscribed_object_video().await;
+        link.send_video_object(1, 1);
+        assert!(link.client.poll_events().is_empty());
+        if rebound {
+            link.send_catalog_snapshot(GroupId(2), Bytes::from_static(VIDEO_CATALOG));
+        }
+        link.send_video_object(2, 0);
+        let events = link.client.poll_events();
+        let gap = events.iter().position(|event| matches!(event,
+            MoqClientEngineEvent::ObjectRejected { error, .. }
+                if matches!(error.as_ref(), ObjectFailure::ObjectGap { group: 1, object: 1 })
+        )).unwrap();
+        let frame = events
+            .iter()
+            .position(|event| {
+                matches!(event, MoqClientEngineEvent::Frame(item)
+            if item.frame.is_video_key_frame())
+            })
+            .unwrap();
+        assert!(gap < frame, "{events:?}");
+        assert_eq!(video_times(&events), [0]);
+        assert!(link.client.fetches.order.is_empty());
+    }
+}
+
+#[tokio::test]
+async fn a_narrow_fill_cannot_erase_an_earlier_live_hole() {
+    let mut link = QuicLink::subscribed_object_video().await;
+    link.send_video_object(0, 1);
+    assert!(link.client.poll_events().is_empty());
+    let pos = Location {
+        group: GroupId(0),
+        object: ObjectId(2),
+    };
+    let (stream, update) = link.start_video_fill_with(LocationFilter::AbsoluteRange {
+        start: pos,
+        end: pos,
+    });
+    link.accept_fill(stream, Some(pos));
+    let data = link.open_fill(update);
+    link.write(
+        data,
+        fetch_records(&[video_record(0, 2, make_synthetic_vp8_keyframe())]),
+    );
+    link.peer.send_stream(data).finish().unwrap();
+    link.exchange();
+    assert!(link.client.poll_events().is_empty());
+    assert!(!link.client.can_accept_clean_upstream_eof());
+    link.send_video_object(0, 0);
+    let events = link.client.poll_events();
+    assert_eq!(
+        video_times(&events),
+        [0, 33_000_000, 66_000_000],
+        "{events:?}"
+    );
+    assert!(link.client.can_accept_clean_upstream_eof());
 }

@@ -19,6 +19,7 @@ use moq_formats::{
         FullTrackName, GroupId, Location, RequestId, SubscriberPriority, TrackAlias, TrackNamespace,
     },
     transport::{
+        error_codes::PublishDoneCode,
         kvp::RawKeyValuePair,
         params::{GroupOrder, LocationFilter, MessageParameter},
     },
@@ -36,6 +37,8 @@ enum Admission {
         alias: TrackAlias,
         range: SubscriptionRange,
         dynamic_groups: bool,
+        // Transport has drained, but media may still be waiting for the catalog.
+        deferred_end: Option<u64>,
     },
     Ended,
 }
@@ -185,7 +188,7 @@ impl CatalogSelection {
                 .is_some_and(|s| matches!(s.admission, Admission::Ended))
     }
 
-    pub(super) fn end(&mut self, id: RequestId) -> Option<Kind> {
+    fn end(&mut self, id: RequestId) -> Option<Kind> {
         let s = self.subscriptions.values_mut().find(|s| s.id == id)?;
         s.admission = Admission::Ended;
         s.group_update = None;
@@ -198,18 +201,30 @@ impl CatalogSelection {
         })
     }
 
-    pub(super) fn accepts_object(
+    pub(super) fn live_range(
         &self,
         name: &FullTrackName,
         id: RequestId,
         alias: TrackAlias,
         location: Location,
-    ) -> bool {
-        self.subscriptions.get(name).is_some_and(|s| {
-            s.id == id
-                && matches!(s.admission, Admission::Active { alias: expected, range, .. }
-                if alias == expected && range.permits(location, location))
-        })
+    ) -> Option<SubscriptionRange> {
+        let subscription = self.subscriptions.get(name)?;
+        let Admission::Active {
+            alias: expected,
+            range,
+            ..
+        } = subscription.admission
+        else {
+            return None;
+        };
+        (subscription.id == id && alias == expected && range.permits(location, location))
+            .then_some(range)
+    }
+
+    pub(super) fn track_for(&self, id: RequestId) -> Option<&FullTrackName> {
+        self.subscriptions
+            .iter()
+            .find_map(|(name, sub)| (sub.id == id).then_some(name))
     }
 
     pub(super) fn seen(&self, name: &FullTrackName, location: Location) -> bool {
@@ -258,12 +273,12 @@ impl CatalogSelection {
 
     pub(super) fn interrupt(
         &mut self,
-        subgroup: Option<(FullTrackName, TrackAlias, GroupId, RequestId)>,
+        subgroup: Option<&(FullTrackName, TrackAlias, GroupId, RequestId)>,
     ) -> Option<bool> {
         if let Some((name, alias, group, id)) = subgroup {
-            let track = self.subscriptions.get_mut(&name)?;
-            return (track.id == id && track.active() == Some(alias))
-                .then(|| track.interrupt(Some(group)));
+            let track = self.subscriptions.get_mut(name)?;
+            return (track.id == *id && track.active() == Some(*alias))
+                .then(|| track.interrupt(Some(*group)));
         }
         let mut video = false;
         for track in self
@@ -476,6 +491,7 @@ impl<T: WireTap> MoqClientEngine<T> {
             alias,
             range: SubscriptionRange::new(selected.filter, largest),
             dynamic_groups: summary.dynamic_groups,
+            deferred_end: None,
         };
         selected
             .requested_order
@@ -491,6 +507,63 @@ impl<T: WireTap> MoqClientEngine<T> {
             self.accept_fill(now, id, id, largest);
             self.release_live(now, id, &track);
         }
+    }
+
+    pub(super) fn on_publish_done(
+        &mut self,
+        now: Instant,
+        request_id: RequestId,
+        status_code: PublishDoneCode,
+        stream_count: u64,
+    ) {
+        if status_code == PublishDoneCode::TrackEnded {
+            self.end_fills(now, request_id);
+            // A confirmed Fill or a live object received before PUBLISH_DONE
+            // still belongs to this track while the catalog is being repaired.
+            if self.catalog_blocked()
+                && (self.fetches.has_held(request_id) || self.fetches.has_fill(request_id))
+                && let Some(track) = self
+                    .catalog
+                    .subscriptions
+                    .values_mut()
+                    .find(|track| track.id == request_id && track.kind != Kind::Catalog)
+                && let Admission::Active { deferred_end, .. } = &mut track.admission
+            {
+                track.group_update = None;
+                *deferred_end = Some(stream_count);
+                return;
+            }
+        }
+        self.finish_subscription(request_id, status_code, stream_count);
+    }
+
+    fn finish_subscription(
+        &mut self,
+        request_id: RequestId,
+        status_code: PublishDoneCode,
+        stream_count: u64,
+    ) {
+        let Some(kind) = self.catalog.end(request_id) else {
+            return;
+        };
+        if status_code == PublishDoneCode::TrackEnded && self.fetches.order.has_pending(request_id)
+        {
+            self.fail_protocol("MSF object stream gap at PUBLISH_DONE");
+        }
+        self.fetches.retire(request_id);
+        if status_code != PublishDoneCode::TrackEnded {
+            self.protocol_failure
+                .get_or_insert("subscription ended with an error");
+        }
+        if kind == Kind::Video {
+            self.pending_events
+                .push(MoqClientEngineEvent::VideoTrack { active: false });
+        }
+        self.pending_events.push(MoqClientEngineEvent::PublishDone {
+            request_id,
+            status_code,
+            stream_count,
+        });
     }
 
     pub(super) fn accept_subscription_update(
@@ -533,6 +606,7 @@ impl<T: WireTap> MoqClientEngine<T> {
                     s.admission,
                     Admission::Active {
                         dynamic_groups: true,
+                        deferred_end: None,
                         ..
                     }
                 )
@@ -658,6 +732,9 @@ impl<T: WireTap> MoqClientEngine<T> {
     }
 
     pub(super) fn emit_config_changes(&mut self, now: Instant, unit_id: Option<TapUnitId>) {
+        if self.catalog_blocked() {
+            return;
+        }
         if let Some(cat) = self.ingest.catalog() {
             for frame in self.catalog.config_changes(&self.mode, cat, &self.ingest) {
                 self.emit_pull_frame(now, frame, unit_id);
@@ -665,15 +742,74 @@ impl<T: WireTap> MoqClientEngine<T> {
         }
     }
 
-    pub(super) fn catalog_fill_pending(&self) -> bool {
-        self.fetches.catalog_pending(&self.catalog.catalog)
+    /// Media admission and delivery share a single catalog barrier. A history
+    /// read of the catalog itself must retain its exact requested range.
+    pub(super) fn catalog_blocked(&self) -> bool {
+        self.mode.uses_live_catalog()
+            && (self.ingest.catalog_gap().is_some()
+                || self.fetches.catalog_recovery.is_some()
+                || self.fetches.catalog_pending(&self.catalog.catalog))
+    }
+
+    /// Called once already received events and held catalog objects have run.
+    /// The original subscription remains authoritative for live data, and a
+    /// repair has its own response, stream and deadline like any other Fill.
+    pub(super) fn settle_catalog_recovery(&mut self, now: Instant) -> bool {
+        if !self.mode.uses_live_catalog() || self.fetches.catalog_pending(&self.catalog.catalog) {
+            return false;
+        }
+        if self.ingest.catalog_gap().is_none() {
+            if self.fetches.catalog_recovery.take().is_none() {
+                return false;
+            }
+            self.catalog_updated(now, None);
+            return true;
+        }
+        let error = if self.fetches.catalog_recovery.is_some() {
+            MoqProtoError::Protocol("MSF catalog still incomplete after recovery")
+        } else {
+            let track = self.catalog.catalog.clone();
+            match self.enqueue_fill(
+                now,
+                &track,
+                LocationFilter::RelativeStart { groups: 1 },
+                None,
+            ) {
+                Ok(Some(id)) => {
+                    self.fetches.catalog_recovery = Some(id);
+                    return true;
+                }
+                Ok(None) => MoqProtoError::Protocol("MSF catalog recovery unavailable"),
+                Err(error) => error,
+            }
+        };
+        self.cancel_pull_requests();
+        self.fail_protocol_error(error);
+        true
+    }
+
+    /// Called on each committed revision, including intermediate Fill
+    /// records. Never carry a sample across a decoder replacement.
+    pub(super) fn reconcile_object_streams(&mut self) {
+        let mut gaps = Vec::new();
+        for (name, track) in &self.catalog.subscriptions {
+            if track.kind != Kind::Catalog
+                && !self.ingest.continues_object_streams(name)
+                && let Some(position) = self.fetches.order.retire(track.id)
+            {
+                gaps.push((name.clone(), position));
+            }
+        }
+        for (name, position) in gaps {
+            self.reject_gap(&name, position);
+        }
     }
 
     pub(super) fn catalog_updated(&mut self, now: Instant, unit_id: Option<TapUnitId>) {
         if unit_id.is_some() {
             self.catalog.catalog_source = unit_id;
         }
-        if self.catalog_fill_pending() {
+        if self.catalog_blocked() {
             return;
         }
         let video = self.video_subscribe_request_id();
@@ -687,5 +823,31 @@ impl<T: WireTap> MoqClientEngine<T> {
         }
         self.emit_config_changes(now, self.catalog.catalog_source);
         self.fetch_catalog_ready(now);
+        // Reconciliation retired removed tracks before any held object is
+        // decoded. Streams still waiting for their own Fill stay queued.
+        if matches!(self.mode, MoqSessionMode::PullSubscribe { .. }) {
+            let held: Vec<_> = self
+                .catalog
+                .subscriptions
+                .iter()
+                .filter_map(|(name, track)| {
+                    let Admission::Active { deferred_end, .. } = track.admission else {
+                        return None;
+                    };
+                    (track.kind != Kind::Catalog
+                        && (deferred_end.is_some() || self.fetches.has_held(track.id)))
+                    .then(|| (track.id, name.clone(), deferred_end))
+                })
+                .collect();
+            for (id, name, end) in held {
+                if self.protocol_failure.is_some() {
+                    break;
+                }
+                self.release_live(now, id, &name);
+                if let Some(stream_count) = end {
+                    self.finish_subscription(id, PublishDoneCode::TrackEnded, stream_count);
+                }
+            }
+        }
     }
 }

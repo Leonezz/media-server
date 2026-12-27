@@ -8,7 +8,7 @@ use std::{
 };
 
 use client_utils::tap::{TapMoqDelivery, TapUnitId, WireTap};
-use moq_adapter::egress::SubscriptionRange;
+use moq_adapter::{egress::SubscriptionRange, ingest::ObjectStreamOrder};
 use moq_formats::{
     loc::LocProperty,
     primitives::{
@@ -22,6 +22,7 @@ use moq_formats::{
 };
 use moq_proto::errors::{MoqProtoError, MoqProtoResult};
 use tokio_util::bytes::Bytes;
+use yams_diagnostics::{ResultExt, frame};
 
 use super::{
     FetchedMoqObject, MoqClientEngine, MoqClientEngineEvent, MoqFetchBatch, MoqFetchRange,
@@ -51,10 +52,14 @@ enum ReadKind {
 struct Record {
     record: FetchObjectRecord,
     unit_id: Option<TapUnitId>,
+    property_bytes: usize,
     bytes: usize,
 }
 
-pub(super) struct LiveObject {
+pub(super) struct SubscriptionObject {
+    // Update Fill and live data can share a position. Keep the originating
+    // request for diagnostics even when another stream releases this object.
+    pub(super) fill: Option<RequestId>,
     pub(super) alias: TrackAlias,
     pub(super) location: Location,
     pub(super) subgroup: Option<SubgroupId>,
@@ -62,6 +67,15 @@ pub(super) struct LiveObject {
     pub(super) payload: Bytes,
     pub(super) unit_id: Option<TapUnitId>,
     pub(super) property_bytes: usize,
+}
+
+impl SubscriptionObject {
+    fn retained(&self) -> usize {
+        size_of::<Self>()
+            .saturating_add(self.payload.len())
+            .saturating_add(self.property_bytes)
+            .saturating_add(size_of_val(self.properties.as_slice()))
+    }
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -107,7 +121,7 @@ impl FetchRequest {
 
 #[derive(Default)]
 struct LiveTail {
-    objects: Vec<LiveObject>,
+    objects: Vec<SubscriptionObject>,
     bytes: usize,
 }
 
@@ -129,8 +143,12 @@ pub(super) struct Fetches {
     response_timeout: Duration,
     lookup: Option<GroupLookup>,
     requests: HashMap<RequestId, FetchRequest>,
+    // Keep the one recovery attempt until its Fill and the already-received
+    // live tail have both settled. The same gap must never retry twice.
+    pub(super) catalog_recovery: Option<RequestId>,
     // Held once per subscription, even with several simultaneous fills.
     held: HashMap<RequestId, LiveTail>,
+    pub(super) order: ObjectStreamOrder<SubscriptionObject>,
     pub(super) batch: Option<MoqFetchBatch>,
     batch_bytes: usize,
 }
@@ -141,14 +159,19 @@ impl Fetches {
             response_timeout,
             lookup: None,
             requests: HashMap::new(),
+            catalog_recovery: None,
             held: HashMap::new(),
+            order: ObjectStreamOrder::default(),
             batch: None,
             batch_bytes: 0,
         }
     }
 
     pub(super) fn pending(&self) -> bool {
-        self.lookup.is_some() || !self.requests.is_empty() || !self.held.is_empty()
+        self.lookup.is_some()
+            || !self.requests.is_empty()
+            || !self.held.is_empty()
+            || !self.order.is_empty()
     }
 
     pub(super) fn awaiting_response(&self) -> bool {
@@ -162,6 +185,13 @@ impl Fetches {
     pub(super) fn deadline(&self) -> Option<Instant> {
         self.requests
             .values()
+            // A confirmed Fill that has already ended is waiting only on
+            // catalog repair. It no longer has a transport progress timer.
+            .filter(|request| {
+                request.kind == ReadKind::History
+                    || request.accepted.is_none()
+                    || request.stream == StreamEnd::Receiving
+            })
             .map(|request| request.deadline)
             .chain(self.lookup.as_ref().map(|lookup| lookup.deadline))
             .min()
@@ -169,9 +199,16 @@ impl Fetches {
 
     pub(super) fn required_deadline(&self) -> Option<(Instant, &'static str)> {
         self.requests
-            .values()
-            .filter(|request| request.accepted.is_none() || request.kind == ReadKind::History)
-            .map(|request| (request.deadline, "FETCH response timeout"))
+            .iter()
+            .filter_map(|(&id, request)| {
+                if self.catalog_recovery == Some(id) {
+                    Some((request.deadline, "MSF catalog recovery timeout"))
+                } else if request.accepted.is_none() || request.kind == ReadKind::History {
+                    Some((request.deadline, "FETCH response timeout"))
+                } else {
+                    None
+                }
+            })
             .chain(self.lookup.as_ref().map(|lookup| {
                 let reason = match lookup.stage {
                     LookupStage::Catalog => "FETCH catalog timeout",
@@ -209,6 +246,7 @@ impl Fetches {
 
     pub(super) fn retire(&mut self, subscription: RequestId) {
         self.held.remove(&subscription);
+        self.order.retire(subscription);
         self.requests
             .retain(|_, request| request.kind != ReadKind::Fill { subscription });
     }
@@ -217,17 +255,21 @@ impl Fetches {
         self.held.entry(subscription).or_default();
     }
 
-    fn has_fill(&self, subscription: RequestId) -> bool {
+    pub(super) fn has_held(&self, subscription: RequestId) -> bool {
+        self.held.contains_key(&subscription)
+    }
+
+    pub(super) fn has_fill(&self, subscription: RequestId) -> bool {
         self.requests.values().any(|request| {
-            request.kind == ReadKind::Fill { subscription } && request.stream != StreamEnd::Aborted
+            request.kind == ReadKind::Fill { subscription }
+                && (request.stream != StreamEnd::Aborted || request.accepted.is_some())
         })
     }
 
     pub(super) fn catalog_pending(&self, catalog: &FullTrackName) -> bool {
         self.requests.values().any(|request| {
-            matches!(request.kind, ReadKind::Fill { .. })
-                && request.stream != StreamEnd::Aborted
-                && &request.track == catalog
+            // A reset before REQUEST_OK still needs its advertised Largest.
+            matches!(request.kind, ReadKind::Fill { .. }) && &request.track == catalog
         })
     }
 
@@ -371,30 +413,10 @@ impl<T: WireTap> MoqClientEngine<T> {
         if !self.check_pull_deadlines(now) {
             return None;
         }
-        let Some((subscription, ..)) = self.catalog.active(track) else {
-            self.fail_protocol("fill requires an active subscription for the full track name");
+        if self.catalog.is_catalog(track) && self.fetches.catalog_recovery.is_some() {
             return None;
-        };
-        let result = (|| {
-            self.fetches.check_capacity()?;
-            let deadline = now
-                .checked_add(self.fetches.response_timeout)
-                .ok_or(MoqProtoError::TimeoutOverflow("fill"))?;
-            let mut params = self.auth_params_for(track);
-            params.push(fill_parameter(filter, order));
-            let Some(id) = self
-                .driver
-                .moqt_mut()
-                .ok_or(MoqProtoError::Protocol("MOQT session unavailable"))?
-                .send_request_update(subscription, params)?
-            else {
-                return Ok(None);
-            };
-            self.fetches
-                .open_fill(id, subscription, track.clone(), filter, deadline);
-            Ok(Some(id))
-        })();
-        match result {
+        }
+        match self.enqueue_fill(now, track, filter, order) {
             Ok(None) => None,
             Ok(Some(id)) => {
                 self.drive(now);
@@ -405,6 +427,36 @@ impl<T: WireTap> MoqClientEngine<T> {
                 None
             }
         }
+    }
+
+    /// Queue one update without entering drive again from the event loop.
+    pub(super) fn enqueue_fill(
+        &mut self,
+        now: Instant,
+        track: &FullTrackName,
+        filter: LocationFilter,
+        order: Option<GroupOrder>,
+    ) -> MoqProtoResult<Option<RequestId>> {
+        let (subscription, ..) = self.catalog.active(track).ok_or(MoqProtoError::Protocol(
+            "fill requires an active subscription for the full track name",
+        ))?;
+        self.fetches.check_capacity()?;
+        let deadline = now
+            .checked_add(self.fetches.response_timeout)
+            .ok_or(MoqProtoError::TimeoutOverflow("fill"))?;
+        let mut params = self.auth_params_for(track);
+        params.push(fill_parameter(filter, order));
+        let Some(id) = self
+            .driver
+            .moqt_mut()
+            .ok_or(MoqProtoError::Protocol("MOQT session unavailable"))?
+            .send_request_update(subscription, params)?
+        else {
+            return Ok(None);
+        };
+        self.fetches
+            .open_fill(id, subscription, track.clone(), filter, deadline);
+        Ok(Some(id))
     }
 
     /// A missing REQUEST_OK is an admission failure. After the reply,
@@ -418,7 +470,9 @@ impl<T: WireTap> MoqClientEngine<T> {
                 let ReadKind::Fill { subscription } = request.kind else {
                     return None;
                 };
-                (request.accepted.is_some() && now >= request.deadline)
+                (request.accepted.is_some()
+                    && request.stream == StreamEnd::Receiving
+                    && now >= request.deadline)
                     .then_some((id, subscription))
             })
             .collect();
@@ -436,17 +490,25 @@ impl<T: WireTap> MoqClientEngine<T> {
             .requests
             .iter()
             .filter_map(|(&id, request)| {
-                (request.kind == ReadKind::Fill { subscription }).then_some(id)
+                (request.kind == ReadKind::Fill { subscription }
+                    && (request.accepted.is_none() || request.stream == StreamEnd::Receiving))
+                    .then_some((id, request.accepted.is_some()))
             })
             .collect();
-        for id in ids {
+        for (id, accepted) in ids {
             self.abort_fill(now, id, subscription);
+            // The terminal response rules out a later REQUEST_OK.
+            if !accepted {
+                self.fetches.remove(id);
+            }
         }
     }
 
     pub(super) fn cancel_pull_requests(&mut self) {
         let lookup = self.fetches.lookup.take();
+        self.fetches.catalog_recovery = None;
         self.fetches.held.clear();
+        self.fetches.order = ObjectStreamOrder::default();
         self.fetches.batch = None;
         let requests = self.fetches.requests.drain();
         if let Some(moqt) = self.driver.moqt_mut() {
@@ -481,6 +543,7 @@ impl<T: WireTap> MoqClientEngine<T> {
             self.fail_protocol("unexpected FETCH object");
             return;
         }
+        let property_bytes = raw_properties.len();
         let mut bytes = size_of::<Record>().saturating_add(track.encoded_len());
         let unit_id = if let FetchObjectRecord::Object {
             group_id,
@@ -533,6 +596,7 @@ impl<T: WireTap> MoqClientEngine<T> {
         let entry = Record {
             record,
             unit_id,
+            property_bytes,
             bytes,
         };
         if let Some((range, standalone)) = ready {
@@ -606,10 +670,6 @@ impl<T: WireTap> MoqClientEngine<T> {
             self.fail_protocol("misassociated fill response");
             return;
         }
-        if request.stream == StreamEnd::Aborted {
-            self.complete_read(now, id);
-            return;
-        }
         let Some((start, end)) = SubscriptionRange::fill(request.filter, largest) else {
             // No stream is opened for an empty fill. Discard any unconfirmed
             // data and let the live subscription proceed immediately.
@@ -654,12 +714,14 @@ impl<T: WireTap> MoqClientEngine<T> {
             request_id: id,
             subscription,
         });
+        request.stream = StreamEnd::Aborted;
         if request.accepted.is_some() {
-            self.complete_read(now, id);
+            // Confirmed media received before RESET still awaits catalog
+            // recovery. Release that prefix before the held live tail.
+            self.advance_fetch(now, id);
         } else {
             request.early.clear();
             request.bytes = 0;
-            request.stream = StreamEnd::Aborted;
             let track = request.track.clone();
             self.release_live(now, subscription, &track);
         }
@@ -689,12 +751,22 @@ impl<T: WireTap> MoqClientEngine<T> {
             }
             return;
         }
-        if let Some((&id, _)) = self
+        // Both media FETCH and media Fills can finish while a catalog prefix
+        // is missing. Drain the confirmed records before releasing live tails.
+        let pending: Vec<_> = self
             .fetches
             .requests
             .iter()
-            .find(|(_, r)| r.kind == ReadKind::History)
-        {
+            .filter(|(_, r)| {
+                !self.catalog.is_catalog(&r.track)
+                    && (!r.early.is_empty() || r.stream != StreamEnd::Receiving)
+            })
+            .map(|(&id, _)| id)
+            .collect();
+        for id in pending {
+            if self.protocol_failure.is_some() {
+                break;
+            }
             self.advance_fetch(now, id);
         }
     }
@@ -702,9 +774,8 @@ impl<T: WireTap> MoqClientEngine<T> {
     fn ready_read(&self, id: RequestId) -> Option<(SubscriptionRange, bool)> {
         let request = self.fetches.requests.get(&id)?;
         let range = request.accepted?;
-        if request.kind == ReadKind::History
-            && !self.catalog.is_catalog(&request.track)
-            && (self.ingest.catalog().is_none() || self.catalog_fill_pending())
+        if !self.catalog.is_catalog(&request.track)
+            && (self.ingest.catalog().is_none() || self.catalog_blocked())
         {
             return None;
         }
@@ -717,7 +788,9 @@ impl<T: WireTap> MoqClientEngine<T> {
         };
         let request = self.fetches.requests.get_mut(&id).expect("known read");
         let track = request.track.clone();
-        let finished = request.stream == StreamEnd::Finished;
+        // A reset preceding the reply discarded its early records. The
+        // response still determines whether the catalog tail is missing.
+        let finished = request.stream != StreamEnd::Receiving;
         request.bytes = 0;
         for entry in std::mem::take(&mut request.early) {
             if self.protocol_failure.is_some() {
@@ -736,10 +809,22 @@ impl<T: WireTap> MoqClientEngine<T> {
         };
         match request.kind {
             ReadKind::Fill { subscription } => {
-                if self.catalog.is_catalog(&request.track) && self.ingest.catalog().is_some() {
+                let catalog = self.catalog.is_catalog(&request.track);
+                if catalog && let Some(end) = request.accepted.and_then(|range| range.end()) {
+                    self.ingest.note_catalog_gap(end);
+                }
+                let missing = self.ingest.catalog_gap();
+                self.release_live(now, subscription, &request.track);
+                if self.fetches.catalog_recovery == Some(id)
+                    && self.ingest.last_catalog_location() >= missing
+                {
+                    // The held live tail may already contain an independent
+                    // later gap. Only the unresolved repair itself is fatal.
+                    self.fetches.catalog_recovery = None;
+                }
+                if catalog && self.ingest.catalog().is_some() && self.protocol_failure.is_none() {
                     self.catalog_updated(now, None);
                 }
-                self.release_live(now, subscription, &request.track);
             }
             ReadKind::History => {
                 if let Some(batch) = self.fetches.batch.take() {
@@ -762,6 +847,27 @@ impl<T: WireTap> MoqClientEngine<T> {
         standalone: bool,
         entry: Record,
     ) {
+        // A decode error stops media conversion only. Every raw suffix
+        // record still has to fit the admitted request before it is retained.
+        let position = match entry.record {
+            FetchObjectRecord::Object {
+                group_id,
+                object_id,
+                ..
+            } => Some(Location {
+                group: group_id,
+                object: object_id,
+            }),
+            FetchObjectRecord::EndOfRange { end, .. } => Some(end),
+            // These markers refer to the preceding, already checked object.
+            FetchObjectRecord::EndOfGroup | FetchObjectRecord::EndOfTrack => None,
+        };
+        if position.is_some_and(|at| !range.permits(at, at)) {
+            if standalone {
+                self.fail_protocol("FETCH record outside requested range");
+            }
+            return;
+        }
         if standalone {
             if !self.fetches.charge_history(entry.bytes) {
                 self.fail_protocol("FETCH history limit exceeded");
@@ -791,10 +897,29 @@ impl<T: WireTap> MoqClientEngine<T> {
                     group: group_id,
                     object: object_id,
                 };
-                if !range.permits(location, location) {
-                    if standalone {
-                        self.fail_protocol("FETCH object outside requested range");
-                    }
+                if !standalone
+                    && self.ingest.uses_object_streams(track)
+                    && let Some((subscription, alias, _)) = self.catalog.active(track)
+                    && self
+                        .catalog
+                        .live_range(track, subscription, alias, location)
+                        .is_some()
+                {
+                    self.deliver_live(
+                        now,
+                        subscription,
+                        track,
+                        SubscriptionObject {
+                            fill: Some(id),
+                            alias,
+                            location,
+                            subgroup: subgroup_id,
+                            properties,
+                            payload,
+                            unit_id: entry.unit_id,
+                            property_bytes: entry.property_bytes,
+                        },
+                    );
                     return;
                 }
                 self.deliver_object(
@@ -813,6 +938,11 @@ impl<T: WireTap> MoqClientEngine<T> {
                 );
             }
             FetchObjectRecord::EndOfRange { kind, end } if kind != FetchRangeKind::NonExistent => {
+                if !standalone && self.catalog.is_catalog(track) {
+                    // The accepted Fill end is checked after FIN. A later
+                    // snapshot on this stream can supersede the absent range.
+                    return;
+                }
                 let error = ObjectFailure::IncompleteRange {
                     kind,
                     group: end.group.0,
@@ -835,24 +965,26 @@ impl<T: WireTap> MoqClientEngine<T> {
         now: Instant,
         id: RequestId,
         track: &FullTrackName,
-        object: LiveObject,
+        object: SubscriptionObject,
     ) {
         let admitted = self.catalog.active(track).is_some();
         if admitted {
-            if !self
+            if self
                 .catalog
-                .accepts_object(track, id, object.alias, object.location)
+                .live_range(track, id, object.alias, object.location)
+                .is_none()
                 || self.catalog.seen(track, object.location)
             {
                 return;
             }
             self.catalog.observe_location(track, object.location);
         }
-        if !admitted || self.fetches.has_fill(id) || self.fetches.held.contains_key(&id) {
-            let size = size_of::<LiveObject>()
-                .saturating_add(object.payload.len())
-                .saturating_add(object.property_bytes)
-                .saturating_add(size_of_val(object.properties.as_slice()));
+        if !admitted
+            || self.fetches.has_fill(id)
+            || self.fetches.held.contains_key(&id)
+            || (!self.catalog.is_catalog(track) && self.catalog_blocked())
+        {
+            let size = object.retained();
             if !self.fetches.can_hold(size) {
                 self.fail_protocol("pending FETCH and live object limit exceeded");
                 return;
@@ -869,8 +1001,14 @@ impl<T: WireTap> MoqClientEngine<T> {
         let Some((subscription, _, order)) = self.catalog.active(track) else {
             return;
         };
-        if subscription != id || self.fetches.has_fill(id) {
+        if subscription != id
+            || self.fetches.has_fill(id)
+            || (!self.catalog.is_catalog(track) && self.catalog_blocked())
+        {
             return;
+        }
+        for object in self.fetches.order.after_fill(id) {
+            self.deliver_ordered_live(now, id, track, object);
         }
         let Some(mut held) = self.fetches.held.remove(&id) else {
             return;
@@ -897,18 +1035,67 @@ impl<T: WireTap> MoqClientEngine<T> {
         now: Instant,
         id: RequestId,
         track: &FullTrackName,
-        object: LiveObject,
+        object: SubscriptionObject,
+    ) {
+        let Some(range) = self
+            .catalog
+            .live_range(track, id, object.alias, object.location)
+        else {
+            return;
+        };
+        if (object.subgroup.is_none() && object.fill.is_none())
+            || !self.ingest.uses_object_streams(track)
+        {
+            self.deliver_ordered_live(now, id, track, object);
+            return;
+        }
+        let retained = object.retained();
+        let location = object.location;
+        let order = &mut self.fetches.order;
+        let result = if object.fill.is_some() {
+            order.push_fill(now, id, range, location, object, retained)
+        } else {
+            order.push(now, id, range, location, object, retained)
+        }
+        .ctx(ObjectFailure::Subscription, |e| {
+            frame!(
+                "moq.order",
+                group = location.group.0,
+                object = location.object.0
+            )
+            .with_reason(e.reason())
+        });
+        match result {
+            Ok(batch) => {
+                if let Some(pos) = batch.skipped {
+                    self.reject_gap(track, pos);
+                }
+                for object in batch.ready {
+                    self.deliver_ordered_live(now, id, track, object);
+                }
+            }
+            Err(error) => self.reject_object(error, track, location.group),
+        }
+    }
+
+    fn deliver_ordered_live(
+        &mut self,
+        now: Instant,
+        id: RequestId,
+        track: &FullTrackName,
+        object: SubscriptionObject,
     ) {
         if self
             .catalog
-            .accepts_object(track, id, object.alias, object.location)
+            .live_range(track, id, object.alias, object.location)
+            .is_some()
         {
             self.deliver_object(
                 now,
                 track,
                 ReceivedObject {
-                    request_id: id,
-                    alias: Some(object.alias),
+                    request_id: object.fill.unwrap_or(id),
+                    alias: object.fill.is_none().then_some(object.alias),
                     location: object.location,
                     subgroup: object.subgroup,
                     properties: &object.properties,

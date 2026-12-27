@@ -161,6 +161,14 @@ impl MoqtSessionEngine {
         }
     }
 
+    // The request stream may have closed before a counted subgroup opens.
+    // Only complete_inbound settles this wait, including its deadline.
+    pub(in crate::moqt_engine) fn has_draining_subscriptions(&self) -> bool {
+        self.subscriptions
+            .values()
+            .any(|sub| matches!(sub.phase, Phase::Draining(..)))
+    }
+
     pub(in crate::moqt_engine) fn receive_publish_done(
         &mut self,
         id: RequestId,

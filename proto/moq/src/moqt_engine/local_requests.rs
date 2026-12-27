@@ -298,8 +298,8 @@ impl MoqtSessionEngine {
         )
     }
 
-    /// Returns `true` while any locally initiated `SUBSCRIBE` or `FETCH` is still awaiting
-    /// acceptance or any inbound `Subgroup` / `Fetch` data stream has not yet reached `FIN`.
+    /// Pulls are unsettled while awaiting admission, reading inbound data or
+    /// waiting for streams counted by PUBLISH_DONE that have not arrived yet.
     pub fn has_unsettled_pull_streams(&self) -> bool {
         self.has_pending_subscribe_accept()
             || self
@@ -309,6 +309,7 @@ impl MoqtSessionEngine {
                 .any(|req| matches!(req.state, RequestState::Fetching(_)))
             || !self.inbound_fetches.is_empty()
             || !self.inbound_uni.is_empty()
+            || self.has_draining_subscriptions()
     }
 
     /// Bind a newly allocated QUIC bidirectional stream requested via `OpenBiRequestStream`.

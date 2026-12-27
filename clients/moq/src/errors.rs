@@ -74,6 +74,8 @@ pub enum ObjectFailure {
     TrackProperties,
     #[error("MoQ TRACK_STATUS reported no largest object for the latest group")]
     NoLargestObject,
+    #[error("incomplete MoQ object stream before {group}/{object}")]
+    ObjectGap { group: u64, object: u64 },
     #[error("incomplete MoQ FETCH range ({kind:?}) through {group}/{object}")]
     IncompleteRange {
         kind: moq_formats::transport::data_streams::FetchRangeKind,
@@ -99,6 +101,9 @@ impl Diagnostic for ObjectFailure {
             | Self::Subscription(e)
             | Self::Fetch(e) => e.diagnostic(),
             Self::NoLargestObject => Some(reason!("moq.fetch_no_largest_object")),
+            Self::ObjectGap { group, object } => {
+                Some(reason!("moq.object_gap", group = *group, object = *object))
+            }
             Self::IncompleteRange {
                 kind,
                 group,
