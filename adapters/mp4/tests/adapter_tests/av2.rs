@@ -1,5 +1,7 @@
 //! AV2-ISOBMFF, 2026-12-21 working draft. Two independent SVT-AV2 IVF
 //! records contain three temporal units, including a delayed display.
+#[path = "av2/annex_b.rs"]
+mod annex_b;
 #[path = "av2/content.rs"]
 mod content;
 #[path = "av2/parameters.rs"]
@@ -357,6 +359,15 @@ fn external_multi_frame_header_stays_in_the_sample_and_supplies_display_size() {
             assert_eq!(unit.display_size(), Some((64, 48)));
             assert_eq!(unit.obus().len(), if kind == Av02 { 2 } else { 3 });
             assert_eq!(unit.obus().last().unwrap().obu, key);
+            let reconstructed = annex_b::extract(&bytes);
+            let records = Av2ObuStream::decode_exact(reconstructed[0].clone()).unwrap();
+            let [td, sh, inline, picture] = records.obus.as_slice() else {
+                panic!()
+            };
+            assert_eq!(td.header().obu_type, Av2ObuType::TemporalDelimiter);
+            assert_eq!(sh.encode_to_vec().unwrap(), &IVF[46..68]);
+            assert_eq!(inline, &mfh);
+            assert_eq!(picture, &key);
         }
     }
 }

@@ -24,7 +24,9 @@ use crate::{
     timeline::IndexedSample,
 };
 
+mod annex_b;
 mod tracks;
+pub use annex_b::Av2AnnexBExtractor;
 use tracks::IndexedTracks;
 pub(crate) use tracks::{DemuxTracks, PendingFragment, SampleTrace, validate_cmaf_audio};
 pub use tracks::{InterpretedSample, SampleInterpreter, declared_duration};

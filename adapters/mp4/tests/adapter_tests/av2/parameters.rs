@@ -550,6 +550,14 @@ fn check_headers(bytes: &[u8], kind: Av2SampleEntryKind) -> Vec<MediaFrame> {
         if external { 1 } else { expected.len() + 1 }
     );
     assert_eq!(next.obus().len(), 2);
+    let reconstructed = annex_b::extract(bytes);
+    let first = Av2ObuStream::decode_exact(reconstructed[0].clone()).unwrap();
+    assert_eq!(&first.obus[1..=expected.len()], &expected);
+    assert_eq!(first.obus.last().unwrap(), &obu(&IVF[68..286]));
+    assert_eq!(
+        reconstructed[1],
+        [&IVF[298..300], BRT, &IVF[300..530]].concat()
+    );
     frames
 }
 
@@ -686,6 +694,16 @@ fn global_and_local_metadata_keep_their_origins_across_both_entries() {
                 let bytes = encoded(kind, fragmented, &frames);
                 let decoded = read(&bytes);
                 assert_eq!(decoded.len(), 5);
+                let reconstructed = annex_b::extract(&bytes);
+                assert_eq!(
+                    reconstructed[0],
+                    [&IVF[44..46], GLOBAL_VALUE, &IVF[46..286]].concat()
+                );
+                assert_eq!(reconstructed[1], [&IVF[298..530], SUFFIX].concat());
+                assert_eq!(
+                    reconstructed[2],
+                    [&IVF[530..532], CANCEL, &IVF[532..551]].concat()
+                );
                 let mut first = None;
                 for (index, raw) in [GLOBAL_VALUE, SUFFIX, GLOBAL_VALUE].into_iter().enumerate() {
                     let picture = &unit(&decoded[index + 2]).frames()[0];

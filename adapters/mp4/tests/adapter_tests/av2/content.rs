@@ -5,7 +5,7 @@ use super::*;
 use codec_av2::content::{Av2ChromaPosition, Av2MatrixCoefficients};
 use mp4_formats::boxes::PixelAspectRatioBox;
 
-fn interpreted(payload: &'static [u8]) -> Av2TemporalUnit {
+pub(super) fn interpreted(payload: &'static [u8]) -> Av2TemporalUnit {
     let ci = Av2Obu::try_new(
         Av2ObuHeader::new(Av2ObuType::ContentInterpretation),
         Bytes::from_static(payload),

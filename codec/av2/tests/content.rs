@@ -36,6 +36,48 @@ fn content(raw: &[u8]) -> Av2ContentInterpretation {
     *parsed.content_interpretation().unwrap()
 }
 
+#[test]
+fn canonical_ci_from_container_properties_uses_the_independent_syntax_vectors() {
+    for raw in [
+        ALL,
+        EMPTY,
+        BT709,
+        PQ,
+        CLOCK,
+        &[3, 0x60, 0x60, 0x9a],
+        &[7, 0x60, 0x60, 0xff, 0xff, 0xff, 0xfe, 0xe8],
+        &[5, 0x60, 0x38, 0x56, 0xc3, 0x90],
+    ] {
+        let value = content(raw);
+        let record = value.to_obu(0, None).unwrap();
+        assert_eq!(record.encode_to_vec().unwrap(), raw);
+        let explicit = value.to_obu(2, Some((1, 3))).unwrap();
+        assert_eq!(explicit.payload(), record.payload());
+        assert_eq!(explicit.header().tlayer_id(), 2);
+        assert_eq!(explicit.header().mlayer_id(), 1);
+        assert_eq!(explicit.header().xlayer_id(), 3);
+    }
+    // Constructed records use the shortest length and zero-alignment.
+    let padded = [0x84, 0, 0x60, 0x60, 0x34, 0];
+    assert_eq!(content(&padded).to_obu(0, None).unwrap(), obu(BT709));
+}
+
+#[test]
+fn ci_writer_refuses_unrepresentable_properties_and_invalid_layers() {
+    let mut value = content(ALL);
+    assert!(value.to_obu(4, None).is_err());
+    assert!(value.to_obu(0, Some((0, 31))).is_err());
+    value.aspect_ratio.as_mut().unwrap().ci_sar_width = u32::MAX;
+    assert!(value.to_obu(0, None).is_err());
+    let mut value = content(BT709);
+    value
+        .color_description
+        .as_mut()
+        .unwrap()
+        .ci_color_description_idc = Id::Explicit;
+    assert!(value.to_obu(0, None).is_err());
+}
+
 fn path(name: &str) -> String {
     format!("open_bitstream_unit.content_interpretation_obu.{name}")
 }

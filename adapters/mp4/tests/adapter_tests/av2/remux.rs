@@ -6,7 +6,7 @@ use mp4_adapter::mux::Av2RemuxEntry;
 use mp4_formats::boxes::{Av2SourceEntry, moov::MovieInventory};
 use std::sync::Arc;
 
-fn source(kind: Av2SampleEntryKind, properties: bool) -> Bytes {
+pub(super) fn source(kind: Av2SampleEntryKind, properties: bool) -> Bytes {
     let mut header = VisualSampleEntryHeader::new(128, 96);
     header.compressor_name[..6].copy_from_slice(b"\x05SVT-2");
     let mut body = header.encode_to_vec().unwrap();
@@ -39,7 +39,7 @@ fn source(kind: Av2SampleEntryKind, properties: bool) -> Bytes {
     raw.into()
 }
 
-fn extents(bytes: &[u8]) -> Vec<Bytes> {
+pub(super) fn extents(bytes: &[u8]) -> Vec<Bytes> {
     let (_, moov) = extract_top_level_boxes(bytes)
         .into_iter()
         .find(|(t, _)| *t == FourCC::MOOV)
@@ -222,6 +222,22 @@ fn unselected_global_metadata_cannot_be_removed_or_added_by_a_matching_sequence(
         .find(|(kind, _)| *kind == FourCC::MDAT)
         .unwrap()
         .1;
+    // An earlier match must never authorize a later stripped declaration,
+    // even when the cancelled value is absent from the selected picture.
+    let mut extractor =
+        mp4_adapter::demux::Av2AnnexBExtractor::decode_exact(original.clone()).unwrap();
+    extractor
+        .extract_sample(header, 100, media.clone())
+        .unwrap();
+    let delta = Bytes::from_static(&IVF[300..530]);
+    assert!(matches!(
+        extractor.extract_sample(&av2_frames()[0], 400, delta.clone()),
+        Err(Mp4AdapterError::Av2ConfigurationMismatch)
+    ));
+    assert_eq!(
+        extractor.extract_sample(header, 400, delta).unwrap(),
+        &IVF[298..530]
+    );
     mux.write_sample(
         header,
         RemuxSample {

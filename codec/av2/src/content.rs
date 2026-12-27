@@ -1,6 +1,8 @@
 //! AV2 v1.0.0 §§5.15 and 6.14. Content interpretation describes the
 //! presentation of a decoded picture, independently of pixel reconstruction.
 
+mod write;
+
 use std::{borrow::Cow, num::NonZeroU32};
 
 use wire_codec::{
@@ -303,6 +305,8 @@ pub struct Av2ColorDescription {
 }
 
 impl Av2ColorDescription {
+    const REMAINDER_BITS: u32 = 2;
+
     fn parse<B: BitCursor>(b: &mut B) -> Av2CodecResult<Self> {
         let f = Self::F;
         let ci_color_description_idc = b.scope(f.ci_color_description_idc, Self::read_idc)?;
@@ -318,7 +322,12 @@ impl Av2ColorDescription {
 
     pub(crate) fn read_idc<B: BitCursor>(b: &mut B) -> Av2CodecResult<Av2ColorDescriptionIdc> {
         let f = Self::F;
-        let value = crate::codes::rice_golomb::<2>(b, f.prefix, f.rg_bit, f.remainder)?;
+        let value = crate::codes::rice_golomb::<{ Self::REMAINDER_BITS }>(
+            b,
+            f.prefix,
+            f.rg_bit,
+            f.remainder,
+        )?;
         let idc = Av2ColorDescriptionIdc::try_from(value as u8)?;
         b.computed(f.value, || {
             (SyntaxValue::UInt(value.into()), idc.inspect_label())
