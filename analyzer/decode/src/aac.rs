@@ -2203,6 +2203,63 @@ mod tests {
     }
 
     #[test]
+    fn current_and_previous_windows_skip_transport_headers_at_each_fragment() {
+        // ffmpeg -i analyzer/inputs/src/demo_stereo.aac -map 0:a -c:a copy
+        //   -frames:a 2 -muxdelay 0 -f mpegts analyzer/decode/tests/aac-fragments.ts
+        let bytes = Bytes::from_static(include_bytes!("../tests/aac-fragments.ts"));
+        let session = analyzer_inputs::Inputs::from_bytes("split.ts", bytes, None).unwrap();
+        let frames: Vec<_> = session
+            .frames
+            .iter()
+            .filter(|f| f.kind == FrameKind::Audio)
+            .collect();
+        assert_eq!(frames.len(), 2);
+        // Independent offsets in the 188-byte packets, after stripping
+        // PES and ADTS headers and adaptation fields.
+        let previous = [597..752, 756..940, 944..1128, 1132..1316, 1454..1504];
+        let current = [1537..1692, 1696..1880, 1884..2068, 2122..2256];
+        assert_eq!(session.sample_ranges(frames[0]), previous);
+        assert_eq!(session.sample_ranges(frames[1]), current);
+        let chunk = decode(&session, frames[1].id);
+        let plain = decode(&adts(), FrameId(1));
+        assert_seek_matches(&chunk, &plain);
+        let probe = chunk.probe.unwrap();
+        let mut head_split = false;
+        let mut tail_split = false;
+        for window in &probe.windows {
+            for (term, split) in [
+                (Some(&window.current), &mut head_split),
+                (window.previous.as_ref(), &mut tail_split),
+            ] {
+                let Some(term) = term else { continue };
+                for source in term.sources.iter() {
+                    let ranges = if source.frame_id == frames[0].id {
+                        &previous[..]
+                    } else {
+                        assert_eq!(source.frame_id, frames[1].id);
+                        &current[..]
+                    };
+                    assert!(
+                        ranges
+                            .iter()
+                            .any(|r| source.bits.start >= r.start as u64 * 8
+                                && source.bits.end <= r.end as u64 * 8)
+                    );
+                }
+                *split |= term.sources.windows(2).any(|pair| {
+                    let gap = if pair[0].frame_id == frames[0].id {
+                        752..756
+                    } else {
+                        1692..1696
+                    };
+                    pair[0].bits.end == gap.start * 8 && pair[1].bits.start == gap.end * 8
+                });
+            }
+        }
+        assert!(head_split && tail_split);
+    }
+
+    #[test]
     fn real_stereo_aac_matches_across_adts_flv_and_seeks() {
         let adts = adts();
         let mut continuous = AacDecoder::default();
@@ -2454,8 +2511,11 @@ mod tests {
             0xff, 0xf0, 0x50, 0x40, 0x02, 0xff, 0xfd, 0, 6, 0x25, 0x8d, 1, 0x18, 0x20, 7, 0xd1,
             0x87, 1, 0x18, 0x20, 7, 0xd1, 0x87,
         ]);
-        let session = analyzer_inputs::Inputs::from_bytes("protected.aac", data, None).unwrap();
-        let chunk = decode(&session, FrameId(0));
+        let session =
+            analyzer_inputs::Inputs::from_bytes("protected.aac", data.repeat(2).into(), None)
+                .unwrap();
+        let mut cursor = AacDecoder::default();
+        let chunk = cursor.decode_audio(&session, FrameId(0)).unwrap();
         assert_eq!(chunk.samples, vec![0.; 2048]);
         let analysis = chunk.analysis();
         let second = analysis
@@ -2493,6 +2553,45 @@ mod tests {
                 .flat_map(|r| &r.sources)
                 .all(|src| src.bits.end <= 120 || src.bits.start >= 136 && src.bits.end <= 168)
         );
+
+        // On the next input the first block inherits the final coded
+        // block of the previous record, excluding both of its CRC words.
+        let next = cursor.decode_audio(&session, FrameId(1)).unwrap();
+        let cold = decode(&session, FrameId(1));
+        assert_eq!(
+            next.probe.as_ref().unwrap().windows,
+            cold.probe.unwrap().windows
+        );
+        let first = next
+            .analysis()
+            .region_page(Some(0), Some(0), 0, 1)
+            .window
+            .unwrap();
+        let previous = first.previous.unwrap();
+        assert!(!previous.sources.is_empty());
+        assert!(
+            previous
+                .sources
+                .iter()
+                .all(|s| s.frame_id == FrameId(0) && s.bits.start >= 136 && s.bits.end <= 168)
+        );
+        let selector = analyzer_playback::AudioOrigin {
+            frame_id: FrameId(0),
+            bits: 154..155,
+        };
+        assert!(first.current.sources.contains(&selector));
+        let base = (data.len() * 8) as u64;
+        assert!(
+            first
+                .current
+                .sources
+                .iter()
+                .any(|s| s.frame_id == FrameId(1))
+        );
+        assert!(first.current.sources.iter().all(|s| *s == selector
+            || (s.frame_id == FrameId(1)
+                && s.bits.start >= base + 88
+                && s.bits.end <= base + 120)));
     }
 
     #[test]

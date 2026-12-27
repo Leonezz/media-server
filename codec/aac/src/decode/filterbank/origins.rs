@@ -7,7 +7,7 @@ use std::{ops::Range, sync::Arc};
 use super::{
     ChannelEvidence, Overlap, WindowSequence, WindowShape, low_overlap_ramp, switched_ramp,
 };
-use crate::decode::CouplingEvidence;
+use crate::decode::{CouplingEvidence, PayloadBlock};
 
 /// A nonempty coded range relative to its input payload. All blocks of
 /// an ADTS frame share one payload beginning after the header and its CRC.
@@ -46,12 +46,13 @@ impl Overlap {
         previous: Option<&Self>,
         initial: Option<WindowShape>,
         coupling: &[CouplingEvidence],
-        offset: usize,
+        block: PayloadBlock,
         analyze: bool,
     ) {
         let n = ch.spectrum.len();
         let prior = previous.and_then(|p| p.origins.as_ref());
-        let step = usize::from(offset == 0);
+        let step = usize::from(block.index == 0);
+        let offset = block.bit_offset;
         let inputs = ch.core_inputs(coupling);
         // Independent CCEs mix after this filterbank. The next block
         // still receives this channel's unmixed tail.

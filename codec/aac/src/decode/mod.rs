@@ -272,6 +272,14 @@ enum SynthesisMode {
     Analyze,
 }
 
+/// The block ordinal advances history independently of its physical
+/// offset. One ADTS payload may contain several blocks separated by CRCs.
+#[derive(Clone, Copy)]
+struct PayloadBlock {
+    index: usize,
+    bit_offset: usize,
+}
+
 pub struct Decoder {
     config: AacCoreConfig,
     history: Vec<Overlap>,
@@ -445,7 +453,14 @@ impl Decoder {
         raw: RawDataBlock,
         mode: SynthesisMode,
     ) -> Result<DecodedFrame, DecodeError> {
-        let (next, frame) = self.synthesize(raw, mode, 0)?;
+        let (next, frame) = self.synthesize(
+            raw,
+            mode,
+            PayloadBlock {
+                index: 0,
+                bit_offset: 0,
+            },
+        )?;
         *self = next;
         Ok(frame)
     }
@@ -454,7 +469,7 @@ impl Decoder {
         &self,
         mut raw: RawDataBlock,
         mode: SynthesisMode,
-        payload_bit: usize,
+        block: PayloadBlock,
     ) -> Result<(Self, DecodedFrame), DecodeError> {
         let evidence = mode == SynthesisMode::Analyze;
         // Stage all mutable state so an invalid block or late numerical error
@@ -592,7 +607,7 @@ impl Decoder {
                     self.history.get(index),
                     self.initial_window_shape,
                     &coupling,
-                    payload_bit,
+                    block,
                     evidence,
                 );
             }

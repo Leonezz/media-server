@@ -1143,23 +1143,87 @@ fn real_short_blocks_and_long_stop_match_reference_pcm() {
     assert_eq!(filters, 2);
 }
 
+fn eight_short_windows() -> Bytes {
+    let mut b = MsbBitWriter::new();
+    put(&mut b, 7, 0);
+    put(&mut b, 8, 180);
+    put(&mut b, 4, 0b0100);
+    put(&mut b, 4, 1);
+    put(&mut b, 7, 0x7f);
+    put(&mut b, 4, 1);
+    put(&mut b, 3, 1);
+    put(&mut b, 4, 0);
+    for i in 0..8 {
+        put(&mut b, 5, 16 + (i % 2));
+    }
+    finish(b)
+}
+
+#[test]
+fn transition_windows_cite_only_the_parts_of_the_previous_block_that_reach_the_sum() {
+    use WindowSequence::{EightShort, LongStart, LongStop, OnlyLong};
+
+    for small in [false, true] {
+        let mut decoder = Decoder::tracking_windows(config(1, small));
+        let n = decoder.samples_per_frame();
+        let mut start = SINGLE.to_vec();
+        start[2] |= 0x40; // LONG_START_SEQUENCE
+        let mut stop = SINGLE.to_vec();
+        stop[2] |= 0xc0; // LONG_STOP_SEQUENCE
+        let single = Bytes::from_static(SINGLE);
+        let first = decoder.decode(single.clone()).unwrap();
+        let mut prior = WindowInput {
+            inputs_back: 1,
+            bits: first.channels[0].bits.clone(),
+        };
+        let shape = WindowInput {
+            inputs_back: 1,
+            bits: 18..19,
+        };
+        for (sequence, bytes) in [
+            (LongStart, Bytes::from(start)),
+            (EightShort, eight_short_windows()),
+            (LongStop, Bytes::from(stop)),
+            (OnlyLong, single),
+        ] {
+            let frame = decoder.decode(bytes).unwrap();
+            let channel = &frame.channels[0];
+            assert_eq!(channel.window_sequence, sequence);
+            match channel.windows.as_slice() {
+                [all] if matches!(sequence, LongStart | OnlyLong) => {
+                    assert_eq!(all.samples, 0..n);
+                    assert!(all.current.contains(&shape));
+                    assert!(all.previous.contains(&prior));
+                }
+                [lead, ramp, rest] if matches!(sequence, EightShort | LongStop) => {
+                    assert_eq!(lead.samples, 0..7 * n / 16);
+                    assert_eq!(ramp.samples, 7 * n / 16..9 * n / 16);
+                    assert_eq!(rest.samples, 9 * n / 16..n);
+                    assert_eq!(
+                        lead.current,
+                        [WindowInput {
+                            inputs_back: 0,
+                            bits: 16..18
+                        }]
+                    );
+                    assert!(ramp.current.contains(&shape));
+                    assert!(!rest.current.contains(&shape));
+                    assert_eq!(lead.previous, ramp.previous);
+                    assert!(ramp.previous.contains(&prior));
+                    assert!(rest.previous.is_empty());
+                }
+                spans => panic!("unexpected {sequence:?} support: {spans:?}"),
+            }
+            prior.bits = channel.bits.clone();
+        }
+    }
+}
+
 #[test]
 fn every_short_transform_matches_a_cosine_in_its_own_time_interval() {
     for small in [false, true] {
-        let mut b = MsbBitWriter::new();
-        put(&mut b, 7, 0);
-        put(&mut b, 8, 180);
-        put(&mut b, 4, 0b0100);
-        put(&mut b, 4, 1);
-        put(&mut b, 7, 0x7f);
-        put(&mut b, 4, 1);
-        put(&mut b, 3, 1);
-        put(&mut b, 4, 0);
-        for i in 0..8 {
-            put(&mut b, 5, 16 + (i % 2));
-        }
         let mut decoder = Decoder::tracking_windows(config(1, small));
-        let bytes = finish(b);
+        let bytes = eight_short_windows();
         let out = decoder.decode(bytes.clone()).unwrap();
         let n = decoder.samples_per_frame() / 8;
         let ch = &out.channels[0];

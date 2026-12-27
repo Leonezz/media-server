@@ -10,7 +10,8 @@ use wire_codec::{
 };
 
 use super::{
-    DecodeError, DecodedFrame, Decoder, RawDataBlock, SynthesisMode, checksum::Checksum, sbr,
+    DecodeError, DecodedFrame, Decoder, PayloadBlock, RawDataBlock, SynthesisMode,
+    checksum::Checksum, sbr,
 };
 use crate::{adts::AdtsFrame, errors::AACCodecError};
 
@@ -206,9 +207,13 @@ impl Decoder {
         let mut staged = None;
         let mut cursor = 0;
         let payload = unit.frame.header.payload_offset();
-        for (bytes, raw) in unit.blocks {
+        for (index, (bytes, raw)) in unit.blocks.into_iter().enumerate() {
             let current = staged.as_ref().unwrap_or(self);
-            let (next, frame) = current.synthesize(raw, mode, (bytes.start - payload) * 8)?;
+            let block = PayloadBlock {
+                index,
+                bit_offset: (bytes.start - payload) * 8,
+            };
+            let (next, frame) = current.synthesize(raw, mode, block)?;
             if staged.is_some()
                 && (current.channels() != next.channels()
                     || current.sample_rate() != next.sample_rate())
