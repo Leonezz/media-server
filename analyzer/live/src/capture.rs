@@ -24,8 +24,8 @@ use client_utils::{
     http::{native::NativeHttp1Backend, redact_url_for_debug},
     sink::{ClientControl, SequencedMediaFrame, SessionOptions},
     tap::{
-        HttpBodyKind, ManifestKind, TapBoxPosition, TapEvent, TapHandshakeEvent, TapQosEvent,
-        TapSignalingEvent, TapTransportKind, TapUnitId, WireTap,
+        HttpBodyKind, ManifestKind, TapBoxPosition, TapEvent, TapFrameSource, TapHandshakeEvent,
+        TapQosEvent, TapSignalingEvent, TapTransportKind, TapUnitId, WireTap,
     },
 };
 use dash_client::client::{DashClient, DashClientConfig};
@@ -269,8 +269,21 @@ impl Input {
                 };
                 (payload.len() + extra, 1)
             }
-            Self::Tap(_, TapEvent::Qos(TapQosEvent::FrameLineage { units, .. })) => {
-                (0, 1 + units.len())
+            Self::Tap(_, TapEvent::Qos(TapQosEvent::FrameLineage { units, source, .. })) => {
+                let extra = match source {
+                    Some(TapFrameSource::MpegTsVvc(vvc)) => {
+                        vvc.framed_slices.len()
+                            + vvc.source.nals.len()
+                            + vvc
+                                .source
+                                .pes
+                                .iter()
+                                .map(|pes| 1 + pes.header_slices.len())
+                                .sum::<usize>()
+                    }
+                    _ => 0,
+                };
+                (0, 1 + units.len() + extra)
             }
             Self::Tap(_, TapEvent::Signaling(sig)) => (
                 match sig {

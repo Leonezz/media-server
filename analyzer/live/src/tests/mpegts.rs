@@ -1,6 +1,9 @@
 //! Integration tests for live HTTP-TS capture (`strip_transport` on/off),
 //! live `.ts` HLS capture, and local `.m3u8` + `.ts` recordings.
 
+#[path = "../../../inputs/tests/mpegts/vvc_fixture.rs"]
+mod vvc_fixture;
+
 use std::time::Duration;
 
 use analyzer_inputs::{EntityAnchor, FrameKind, formats, protocols, targets};
@@ -538,4 +541,356 @@ fn p1_6_live_ts_trims_psi_stuffing_and_tracks_duplicate_aac_ranges() {
     assert_eq!(audio_ranges.len(), 3);
     assert_ne!(audio_ranges[0], audio_ranges[1]);
     assert_ne!(audio_ranges[1], audio_ranges[2]);
+}
+
+fn assert_vvc_capture(session: &analyzer_inputs::AnalysisSession) {
+    use analyzer_inputs::{
+        codecs,
+        ingest::{elementary::assemblies, mpegts::vvc_source},
+        inspect_lineage_node,
+    };
+    use vvc_fixture::*;
+    assert_eq!(session.format, formats::MPEG_TS);
+    let track = &session.tracks[0];
+    assert_eq!(track.codec, codecs::VVC);
+    assert_eq!(
+        track.source_track_id,
+        Some(mpegts_adapter::DEFAULT_VIDEO_PID.into())
+    );
+    assert_eq!(track.timescale, 90_000);
+    let caps = session.track_capabilities(track.id).unwrap();
+    assert!(caps.indexed && caps.syntax_inspectable && !caps.preview_compatible);
+    assert_eq!(assemblies(session).unwrap().frames().len(), 3);
+    let mut videos = session
+        .frames
+        .iter()
+        .filter(|f| matches!(f.kind, FrameKind::VideoKey | FrameKind::VideoDelta));
+    for (i, body) in [
+        &VTM[..FIRST_END],
+        &VTM[FIRST_END..SECOND_END],
+        &VTM[SECOND_END..],
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let frame = videos.next().unwrap();
+        assert_eq!(
+            session.sample_bytes(frame, body.len()).unwrap().as_ref(),
+            body
+        );
+        assert_eq!(
+            session.frame_time(frame.id).unwrap().ticks,
+            BASE + i as u64 * 3000
+        );
+        let au = vvc_source(session, frame.id).unwrap();
+        if i == 0 {
+            assert_eq!(au.pes[0].header.ranges.len(), 2);
+            assert_eq!(au.pes[1].pes_range, 0..FIRST_END - CUT);
+            assert_eq!(au.pes[0].dts, Some(BASE - 900));
+            assert_eq!(au.pes[1].dts, Some(BASE + 3450));
+            let stack = session.resolve_lineage(EntityAnchor::Frame(frame.id));
+            let idr = stack.active_node().unwrap();
+            let view = inspect_lineage_node(session, idr).unwrap();
+            assert_eq!(view.target, targets::VVC_NALU);
+            assert_eq!(view.raw_bytes.as_ref(), &VTM[190..306]);
+            assert!(view.error_message.is_none());
+            assert_eq!(
+                session
+                    .unit_ranges(session.sub_unit(idr.sub_unit_id.unwrap()).unwrap())
+                    .len(),
+                2
+            );
+        }
+    }
+    assert!(videos.next().is_none());
+}
+
+#[test]
+fn vvc_http_ts_and_hls_recording_share_the_exact_pes_and_nal_sources() {
+    let bytes = vvc_fixture::crossing();
+    let split = vvc_fixture::second_pes(&bytes);
+    let (head, tail) = bytes.split_at(split);
+    let manifest = "#EXTM3U\n#EXT-X-VERSION:3\n#EXT-X-TARGETDURATION:1\n#EXT-X-DISCONTINUITY-SEQUENCE:17\n#EXTINF:0.05,\nhead.ts\n#EXTINF:0.05,\ntail.ts\n#EXT-X-ENDLIST\n";
+    let base = spawn_http_server(vec![
+        ("/video.ts".to_owned(), "video/mp2t", bytes.clone(), true),
+        ("/head.ts".to_owned(), "video/mp2t", head.to_vec(), true),
+        ("/tail.ts".to_owned(), "video/mp2t", tail.to_vec(), true),
+        (
+            "/index.m3u8".to_owned(),
+            "application/vnd.apple.mpegurl",
+            manifest.as_bytes().to_vec(),
+            false,
+        ),
+    ]);
+    for (name, protocol, strip_transport) in [
+        ("video.ts", protocols::HTTP_TS, false),
+        ("video.ts", protocols::HTTP_TS, true),
+        ("index.m3u8", protocols::HLS, false),
+    ] {
+        let handle = LiveCaptureHandle::start_with_options(
+            format!("{base}/{name}"),
+            CaptureOptions {
+                protocol: Some(protocol),
+                strip_transport,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        wait_until_terminal(&handle);
+        let session = handle.snapshot().unwrap();
+        assert_vvc_capture(&session);
+        let key = session
+            .frames
+            .iter()
+            .find(|f| f.kind == FrameKind::VideoKey)
+            .unwrap();
+        assert_eq!(
+            session.sample_binding(key).discontinuity,
+            Some(if protocol == protocols::HLS { 17 } else { 0 })
+        );
+        assert_eq!(session.packets.len(), bytes.len() / TS_PACKET_LEN);
+        assert_eq!(session.transport.is_empty(), strip_transport);
+    }
+    let dir = tempfile::tempdir().unwrap();
+    let playlist = dir.path().join("index.m3u8");
+    std::fs::write(&playlist, manifest).unwrap();
+    std::fs::write(dir.path().join("head.ts"), head).unwrap();
+    std::fs::write(dir.path().join("tail.ts"), tail).unwrap();
+    let session = open_recording(&playlist).unwrap();
+    assert_vvc_capture(&session);
+    let key = session
+        .frames
+        .iter()
+        .find(|f| f.kind == FrameKind::VideoKey)
+        .unwrap();
+    assert_eq!(session.sample_binding(key).discontinuity, Some(17));
+    assert_eq!(session.source.input_files().count(), 3);
+    let stack = session.resolve_lineage(EntityAnchor::Frame(key.id));
+    let idr = session
+        .sub_unit(stack.active_node().unwrap().sub_unit_id.unwrap())
+        .unwrap();
+    let files = session
+        .unit_ranges(idr)
+        .iter()
+        .map(|range| {
+            let (path, offset) = session.source.file_position(range.start).unwrap();
+            let original = std::fs::read(path).unwrap();
+            let start = offset as usize;
+            assert_eq!(
+                &original[start..start + range.len()],
+                &session.source.as_slice()[range.clone()]
+            );
+            path.file_name().unwrap().to_str().unwrap()
+        })
+        .collect::<Vec<_>>();
+    assert_eq!(files, ["head.ts", "tail.ts"]);
+}
+
+#[test]
+fn vvc_ts_wire_recovery_is_pid_local_and_never_claims_missing_bytes_in_an_intact_picture() {
+    use analyzer_inputs::ingest::elementary::{FrameSyntax, assemblies};
+    use client_utils::tap::{MemoryTap, TapEvent, TapFrameSource, TapQosEvent, TapSequencer};
+    use vvc_fixture::*;
+    let now = std::time::Instant::now();
+    for (raw, epoch) in [(unrelated_pmt_gap(), 0), (recovered(), 1)] {
+        let mut tap = MemoryTap::new();
+        let mut engine = mpegts_client::MpegTsTapDemuxEngine::new(Default::default());
+        let mut seq = TapSequencer::new();
+        let mut frames = vec![];
+        engine
+            .push_bytes_with_sequencer(&raw, now, &mut seq, &mut tap, &mut frames)
+            .unwrap();
+        engine
+            .finish_eof_with_sequencer(now, &mut seq, &mut tap, &mut frames)
+            .unwrap();
+        assert_eq!(frames.len(), 4);
+        let mut acc =
+            crate::accumulator::LiveSessionAccumulator::new("recovery.ts", formats::MPEG_TS);
+        let mut boundaries = 0;
+        for (at, event) in tap.snapshot() {
+            if let TapEvent::Qos(TapQosEvent::FrameLineage {
+                missing_fragments,
+                source,
+                ..
+            }) = &event
+            {
+                assert_eq!(*missing_fragments, 0);
+                if let Some(TapFrameSource::MpegTsVvc(au)) = source {
+                    boundaries += u64::from(au.after_discontinuity);
+                }
+            }
+            acc.push_tap_event(at, event);
+        }
+        assert_eq!(boundaries, epoch);
+        for item in frames {
+            acc.push_media_frame(item);
+        }
+        let session = acc.snapshot_final().unwrap();
+        let pictures = assemblies(&session).unwrap().frames();
+        assert_eq!(pictures.len(), 3);
+        for picture in pictures.iter() {
+            assert!(matches!(
+                picture.syntax,
+                FrameSyntax::Vvc {
+                    parameters: Some(_),
+                    ..
+                }
+            ));
+            let frame = session.frame(picture.record).unwrap();
+            assert_eq!(session.sample_binding(frame).discontinuity, Some(epoch));
+            assert!(!frame.is_corrupted && !frame.is_error_propagated);
+        }
+        let key = session.frame(pictures[0].record).unwrap();
+        assert_eq!(
+            session.sample_bytes(key, FIRST_END).unwrap().as_ref(),
+            &VTM[..FIRST_END]
+        );
+    }
+}
+
+#[test]
+fn vvc_ts_late_source_replay_updates_packet_links_without_changing_earlier_snapshots() {
+    use crate::accumulator::LiveSessionAccumulator;
+    use client_utils::tap::{MemoryTap, TapEvent, TapSequencer};
+    let now = std::time::Instant::now();
+    let raw = vvc_fixture::crossing();
+    let mut engine = mpegts_client::MpegTsTapDemuxEngine::new(Default::default());
+    let mut tap = MemoryTap::new();
+    let mut seq = TapSequencer::new();
+    let mut frames = vec![];
+    for chunk in raw.chunks(91) {
+        engine
+            .push_bytes_with_sequencer(chunk, now, &mut seq, &mut tap, &mut frames)
+            .unwrap();
+    }
+    engine
+        .finish_eof_with_sequencer(now, &mut seq, &mut tap, &mut frames)
+        .unwrap();
+    let mut acc = LiveSessionAccumulator::new("capture.ts", formats::MPEG_TS);
+    let (packets, lineage): (Vec<_>, Vec<_>) = tap
+        .snapshot()
+        .into_iter()
+        .partition(|(_, event)| matches!(event, TapEvent::TransportUnit { .. }));
+    for (at, event) in packets {
+        acc.push_tap_event(at, event);
+    }
+    let before = acc.snapshot().unwrap();
+    assert!(before.frames.is_empty());
+    for item in frames {
+        acc.push_media_frame(item);
+    }
+    for (at, event) in lineage {
+        acc.push_tap_event(at, event);
+    }
+    let after = acc.snapshot_final().unwrap();
+    assert_vvc_capture(&after);
+    assert!(before.packets[2].all_frame_ids().next().is_none());
+    assert!(after.packets[2].all_frame_ids().count() >= 2);
+    assert_eq!(before.source.as_slice(), after.source.as_slice());
+    assert_eq!(after.source.as_slice(), raw);
+}
+
+#[test]
+fn vvc_ts_large_inflight_au_keeps_early_transport_ids_and_charges_lineage_memory() {
+    use client_utils::tap::{
+        BoundedTap, MemoryTap, TapEvent, TapFrameSource, TapQosEvent, TapSequencer, WireTap,
+    };
+    use vvc_fixture::*;
+    let mut payload = VTM[..FIRST_END].to_vec();
+    payload.resize(3 * 1024 * 1024, 0); // legal trailing_zero_8bits beyond the history window
+    let raw = transport(
+        mpegts_formats::stream_type::VVC,
+        &[(&payload, Some(BASE), None)],
+    );
+    let now = std::time::Instant::now();
+    let mut engine = mpegts_client::MpegTsTapDemuxEngine::new(Default::default());
+    let mut tap = MemoryTap::new();
+    let mut seq = TapSequencer::new();
+    let mut frames = vec![];
+    for chunk in raw.chunks(64 * TS_PACKET_LEN) {
+        engine
+            .push_bytes_with_sequencer(chunk, now, &mut seq, &mut tap, &mut frames)
+            .unwrap();
+    }
+    assert!(frames.is_empty());
+    engine
+        .finish_eof_with_sequencer(now, &mut seq, &mut tap, &mut frames)
+        .unwrap();
+    let events = tap.snapshot();
+    let (at, event) = events.last().unwrap();
+    let TapEvent::Qos(TapQosEvent::FrameLineage {
+        units,
+        source: Some(TapFrameSource::MpegTsVvc(vvc)),
+        ..
+    }) = event
+    else {
+        panic!("missing VVC source")
+    };
+    assert_eq!(vvc.packet_seqs.len(), units.len());
+    assert!(units.len() > 16_384);
+    assert_eq!(vvc.packet_seqs[0], 2);
+    assert_eq!(
+        vvc.framed_slices
+            .iter()
+            .map(|s| s.byte_range.len())
+            .sum::<usize>(),
+        payload.len()
+    );
+    let TapEvent::TransportUnit { id, .. } = &events[2].1 else {
+        panic!()
+    };
+    assert_eq!(*id, units[0]);
+    let (mut bounded, receiver) =
+        BoundedTap::capture(std::num::NonZeroUsize::MIN, vvc.retained_bytes() - 1);
+    bounded.on_event(*at, event.clone());
+    assert!(receiver.truncated());
+}
+
+#[test]
+fn vvc_ts_bad_or_missing_source_never_commits_a_partial_au_or_uses_avc_framing() {
+    use crate::accumulator::LiveSessionAccumulator;
+    use client_utils::tap::{MemoryTap, TapEvent, TapFrameSource, TapQosEvent};
+    use vvc_fixture::*;
+    let now = std::time::Instant::now();
+    let raw = transport(
+        mpegts_formats::stream_type::VVC,
+        &[(&VTM[..FIRST_END], Some(BASE), None)],
+    );
+    let mut engine = mpegts_client::MpegTsTapDemuxEngine::new(Default::default());
+    let mut tap = MemoryTap::new();
+    let mut frames = vec![];
+    engine.push_bytes(&raw, now, &mut tap, &mut frames).unwrap();
+    engine.finish_eof(now, &mut tap, &mut frames).unwrap();
+    assert_eq!(frames.len(), 2);
+    for omit in [true, false] {
+        let mut acc = LiveSessionAccumulator::new("bad.ts", formats::MPEG_TS);
+        for (at, mut event) in tap.snapshot() {
+            if let TapEvent::Qos(TapQosEvent::FrameLineage { source, .. }) = &mut event
+                && let Some(TapFrameSource::MpegTsVvc(vvc)) = source
+            {
+                if omit {
+                    *source = None;
+                } else {
+                    // Fail on the last NAL, after indexing both PES and earlier NALs.
+                    vvc.source.nals.last_mut().unwrap().unit_index = Some(usize::MAX);
+                }
+            }
+            acc.push_tap_event(at, event);
+        }
+        for item in frames.iter().cloned() {
+            acc.push_media_frame(item);
+        }
+        let snapshot = acc.snapshot_final().unwrap();
+        assert_eq!(snapshot.frames.len(), 1);
+        assert_eq!(snapshot.frames[0].kind, FrameKind::Config);
+        assert!(snapshot.sub_units.is_empty());
+        assert_eq!(snapshot.indexed_samples(snapshot.tracks[0].id), 0);
+        assert!(
+            !snapshot
+                .track_capabilities(snapshot.tracks[0].id)
+                .unwrap()
+                .indexed
+        );
+        assert!(snapshot.packets.iter().all(|p| p.frame_id.is_none()));
+    }
 }
