@@ -823,6 +823,7 @@ mod tests {
     #[test]
     fn projected_parameter_trial_and_epoch_reset_preserve_historical_users() {
         use crate::index::video::NalVideo;
+        use crate::presentation::{PresentationIndex, Restart};
         use crate::{ByteBacking, RecordContext, SourceUnit, VideoAnalyzer};
         use tokio_util::bytes::Bytes;
 
@@ -846,24 +847,28 @@ mod tests {
             unit: Some(coded(i)),
             ..projected(IDR, 0)
         };
-        let observe =
-            |analyzer: &mut NalVideo, graph: &mut _, i: usize, epoch, projection: &[SourceUnit]| {
-                analyzer
-                    .observe(
-                        RecordContext {
-                            format: crate::formats::RTSP,
-                            source: &session.source,
-                            frame: &session.frames[i],
-                            units: &session.sub_units,
-                            projected: Some(Ok(projection)),
-                            sample: projection.iter().any(|n| n.unit.is_some()),
-                            epoch: Some(epoch),
-                            description: None,
-                        },
-                        graph,
-                    )
-                    .unwrap();
-            };
+        let observe = |analyzer: &mut NalVideo,
+                       graph: &mut PresentationIndex,
+                       i: usize,
+                       epoch,
+                       projection: &[SourceUnit]| {
+            graph.begin(session.frames[i].id, Restart::Unknown);
+            analyzer
+                .observe(
+                    RecordContext {
+                        format: crate::formats::RTSP,
+                        source: &session.source,
+                        frame: &session.frames[i],
+                        units: &session.sub_units,
+                        projected: Some(Ok(projection)),
+                        sample: projection.iter().any(|n| n.unit.is_some()),
+                        epoch: Some(epoch),
+                        description: None,
+                    },
+                    graph,
+                )
+                .unwrap();
+        };
         observe(&mut analyzer, &mut graph, 0, 1, &config);
         observe(&mut analyzer, &mut graph, 1, 1, &[slice(1)]);
         let prefix = analyzer.clone();
@@ -885,6 +890,8 @@ mod tests {
                 .declarations(FrameId(2))
                 .is_none()
         );
+        // The fixture's intervening P picture has no projected IDR.
+        graph.begin(FrameId(3), Restart::Unknown);
         observe(&mut analyzer, &mut graph, 4, 2, &[slice(4)]);
         assert!(analyzer.reference_index().pictures[&FrameId(4)].is_err());
         observe(&mut analyzer, &mut graph, 5, 2, &config);
