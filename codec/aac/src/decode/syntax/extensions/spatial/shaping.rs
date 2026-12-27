@@ -1,7 +1,7 @@
 //! Smoothing, optional temporal shaping and downmix gain follow both OTT
 //! vectors. Their alignment anchor is the first bit of the spatial frame.
 use super::{
-    BandIndices, DecodeError, Input, Kind, LdSpatialConfig, ParameterData, Stride, books,
+    BandIndices, DecodeError, Input, Kind, ParameterData, Spatial, Stride, books,
     parameters::Layout,
 };
 use crate::{
@@ -29,30 +29,48 @@ pub struct FrameTail {
     pub arbitrary_downmix: Option<ParameterData>,
 }
 
+#[derive(Debug, thiserror::Error)]
+pub(super) enum TailError {
+    #[error(transparent)]
+    Missing(#[from] super::MissingSmoothing),
+    #[error(transparent)]
+    Decode(#[from] DecodeError),
+}
+
 impl FrameTail {
     pub(super) fn read(
         b: &mut impl BitCursor,
         r: &mut Input<'_>,
-        config: &LdSpatialConfig,
+        config: &Spatial,
         start: usize,
         layout: Layout,
         gain: &BandIndices,
-    ) -> Result<Self, DecodeError> {
+    ) -> Result<Self, TailError> {
         let f = &Self::F;
         let Layout { count, bands, .. } = layout;
         let mut smoothing = Vec::with_capacity(count);
         for i in 0..count {
+            // AudioToolbox can end the payload before the first or the
+            // second mode. Leave the final zero bit in the spatial payload,
+            // preserve every completed set and never borrow AAC alignment.
+            let remaining = r.limit - r.pos;
+            if remaining == 0 || (remaining == 1 && r.lookahead() >> 31 == 0) {
+                return Err(super::MissingSmoothing {
+                    bit: r.pos,
+                    remaining: remaining as u8,
+                    completed: smoothing,
+                }
+                .into());
+            }
             smoothing
                 .push(b.scope_indexed(f.smoothing, i as u32, |b| Smoothing::read(b, r, bands))?);
         }
-        let stereo = config
-            .stereo()
-            .ok_or(crate::raw_data_block::AacCoreConfigError::LowDelaySurround)?;
+        let stereo = &config.stereo;
         let mode = stereo.bs_temp_shape_config;
         let temporal =
             if mode != TemporalShaping::NoWhitening && r.flag(b, f.bs_temp_shape_enable)? {
                 Some(b.scope(f.temporal, |b| {
-                    TemporalData::read(b, r, mode, config.time_slots())
+                    TemporalData::read(b, r, mode, u32::from(config.slots))
                 })?)
             } else {
                 None

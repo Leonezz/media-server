@@ -1,8 +1,8 @@
 //! @see: Information technology - Coding of audio-visual objects Part 3: Audio
 
 use audio_object_type::AudioObjectType;
+use bytes::{Buf, Bytes};
 use sampling_frequency_index::SamplingFrequencyIndex;
-use tokio_util::bytes::{Buf, Bytes};
 use wire_codec::{
     BitDecode, BitEncode, ByteCursor, ByteReader, ByteWriter, InspectValues, MsbBitReader,
     MsbBitWriter, RefRole, StructSchema, ValueInfo, ValueKey, ValueStatus, ValueTable, WireDecode,
@@ -200,20 +200,6 @@ impl AudioSpecificConfig {
             return (core == 1 && self.sbr_frequency().is_some()).then_some(2);
         }
         Some(core)
-    }
-
-    /// The low-delay QMF synthesis bank produces one slot of latency after
-    /// the coded ELD signal. This is a decoder offset in output samples,
-    /// separate from encoder priming. A spatial renderer has its own delay.
-    pub fn ld_sbr_synthesis_delay(&self) -> Option<u32> {
-        let SpecificConfig::ELD(eld) = &self.specific_config else {
-            return None;
-        };
-        if self.signals_outer_extension() || !eld.eld_ext_data.is_empty() {
-            return None;
-        }
-        let sbr = eld.ld_sbr.as_ref()?;
-        Some(if sbr.ld_sbr_sampling_rate { 64 } else { 32 })
     }
 
     /// Transform length at the core clock, before replication or downscaling.

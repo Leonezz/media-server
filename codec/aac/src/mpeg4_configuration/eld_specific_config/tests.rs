@@ -1,6 +1,6 @@
 use super::*;
 use crate::mpeg4_configuration::audio_specific_config::{AudioSpecificConfig, SpecificConfig};
-use tokio_util::bytes::Bytes;
+use bytes::Bytes;
 use wire_codec::{BitHit, BitPos, NodeStatus, SyntaxValue, ValueStatus, WireDecode, WireInspect};
 
 // AudioToolbox aacf and aacg at 48 kHz. The latter encodes a 24-kHz mono
@@ -155,7 +155,7 @@ fn assert_coverage(tree: &wire_codec::SyntaxTree) {
 
 #[test]
 fn sbr_header_count_follows_coded_elements_and_writes_atomically() {
-    use tokio_util::bytes::BytesMut;
+    use bytes::BytesMut;
     use wire_codec::{BitWrite, ByteWriter, MsbBitWriter, WireEncode};
     for (layout, headers) in [
         (1, 1),
@@ -477,7 +477,6 @@ fn unsupported_framing_precedes_inner_eld_synthesis_limits() {
     // Outer PS, 24-kHz mono ELD, 48-kHz extension, one internal SBR header.
     let asc = AudioSpecificConfig::parse(&[0xeb, 0x09, 0xfc, 0x70, 0x80, 0, 0, 0]).unwrap();
     assert!(eld(&asc).ld_sbr.is_some());
-    assert_eq!(asc.ld_sbr_synthesis_delay(), None);
     assert_eq!(
         AacCoreConfig::try_from(&asc),
         Err(AacCoreConfigError::Profile)
@@ -502,7 +501,6 @@ fn other_extensions_block_synthesis_even_with_an_sbr_header() {
         .eld_ext_data
         .clone_from(&eld(&downscale).eld_ext_data);
     for asc in [downscale, with_sbr] {
-        assert_eq!(asc.ld_sbr_synthesis_delay(), None);
         assert_eq!(
             AacCoreConfig::try_from(&asc),
             Err(AacCoreConfigError::EldExtension)

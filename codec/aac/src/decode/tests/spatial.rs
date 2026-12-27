@@ -34,6 +34,36 @@ fn pos(bit: u32) -> BitPos {
 }
 
 #[test]
+fn replicated_spatial_slots_must_cover_the_output_at_the_signalled_clock() {
+    // 16 slots, 512 core samples. FDK-AAC 2.0.3 accepts the 24 kHz
+    // core at both rates. The last two ASCs fail its out-of-band check.
+    let same = &[
+        0xf8, 0xec, 0x21, 0x34, 0xa0, 0x8c, 0x48, 0xcf, 0x4e, 0x10, 0, 0,
+    ];
+    for (bytes, samples) in [(ASC, 1024), (same, 512)] {
+        let asc = AudioSpecificConfig::parse(bytes).unwrap();
+        let decoder = Decoder::try_new(&asc).unwrap();
+        assert_eq!(decoder.samples_per_frame(), samples);
+        assert_eq!(decoder.channels(), 2);
+    }
+    for bytes in [
+        [
+            0xf8, 0xe6, 0x21, 0x34, 0xa0, 0x8c, 0x48, 0x6f, 0x4e, 0x10, 0, 0,
+        ], // 48 → 48 kHz
+        [
+            0xf8, 0xf2, 0x21, 0xbd, 0x80, 0x9e, 0x48, 0xcf, 0x2e, 0x10, 0, 0,
+        ], // 12 → 24 kHz
+    ] {
+        let asc = AudioSpecificConfig::parse(&bytes).unwrap();
+        assert!(RawInspector::try_new(&asc).is_ok());
+        assert_eq!(
+            AacCoreConfig::try_from(&asc),
+            Err(AacCoreConfigError::LowDelaySurround)
+        );
+    }
+}
+
+#[test]
 fn spatial_payload_keeps_its_unaligned_ancillary_header_and_er_padding_separate() {
     let asc = AudioSpecificConfig::parse(ASC).unwrap();
     let reader = RawInspector::try_new(&asc).unwrap();
@@ -64,7 +94,8 @@ fn spatial_payload_keeps_its_unaligned_ancillary_header_and_er_padding_separate(
         frame.tail,
         Err(MissingSmoothing {
             bit: 102,
-            remaining: 1
+            remaining: 1,
+            completed: vec![],
         })
     );
     assert_eq!(data.spatial_payload, 102..103);
@@ -301,4 +332,98 @@ fn fragments_new_configuration_and_reserved_types_cannot_inherit_the_asc_frame_l
         assert_eq!(data.spatial_payload, 87..103);
         assert!(report.tree.find_by_path("bs_framing_type").is_none());
     }
+}
+
+#[test]
+fn an_incomplete_second_smoothing_mode_keeps_the_first_and_does_not_consume_er_padding() {
+    use crate::decode::spatial::SmoothMode;
+    // AudioToolbox aacg 24 kHz, frame 22. Move the independently delimited
+    // spatial octets after the short bit-79 core to change AAC alignment.
+    let data = [
+        0x93, 0xc3, 0xdf, 0x8d, 0xbf, 0x96, 0x67, 0xbd, 0x53, 0x9c, 0xcb, 0xb7, 0x8b, 0xef, 0x45,
+        0xcc, 0x3e, 0x3b, 0xab, 0xb6, 0xff, 0x80, 0x10, 0xa2, 0x8a, 0x2b, 0x8e, 0x1a, 0xc0,
+    ];
+    let mut cfg = ASC.to_vec();
+    cfg[8] = 0x4e;
+    let asc = AudioSpecificConfig::parse(&cfg).unwrap();
+    let reader = RawInspector::try_new(&asc).unwrap();
+    let bytes = packet(&data);
+    let report = reader.inspect(bytes.clone());
+    let mut plain = ByteReader::from_bytes(bytes.clone());
+    let block = report.parsed.unwrap();
+    assert_eq!(
+        block.extensions,
+        RawDataBlock::decode_wire_with(&mut plain, &reader)
+            .unwrap()
+            .extensions
+    );
+    let spatial = block.extensions[0].ld_spatial.as_ref().unwrap();
+    let frame = spatial.spatial_frame.as_ref().unwrap();
+    assert_eq!(frame.bs_param_slot, [0, 15]);
+    let missing = frame.tail.as_ref().unwrap_err();
+    assert_eq!((missing.bit, missing.remaining), (310, 1));
+    assert_eq!(missing.completed.len(), 1);
+    assert_eq!(missing.completed[0].bs_smooth_mode, SmoothMode::Off);
+    assert_eq!(spatial.spatial_payload, 310..311);
+    check_node_ranges(&report.tree, bytes.len());
+    assert_eq!(report.tree.diagnostics[0].span.start, pos(310));
+    let first = report
+        .tree
+        .find_by_path("tail.smoothing[0].bs_smooth_mode")
+        .unwrap();
+    assert_eq!((first.span.start, first.span.end), (pos(308), pos(310)));
+    assert_eq!(report.tree.node_at_bit(pos(309)), BitHit::Node(first.id));
+    assert_eq!(
+        report
+            .tree
+            .find_by_path("byte_alignment")
+            .unwrap()
+            .span
+            .start,
+        pos(311)
+    );
+    assert!(report.tree.find_by_path("tail.smoothing[1]").is_none());
+    assert_eq!(report.tree.diagnostics.len(), 1);
+    let mut decoder = Decoder::try_new(&asc).unwrap();
+    assert!(matches!(
+        decoder.decode_complete_pcm(bytes.clone()),
+        Err(DecodeError::Spatial(SpatialError::IncompleteSmoothing {
+            bit: 310
+        }))
+    ));
+    assert!(matches!(
+        decoder.decode(bytes.clone()),
+        Err(DecodeError::Spatial(SpatialError::MissingReference {
+            set: 0,
+            ..
+        }))
+    ));
+    // Supply the preceding set as absolute PCM indices. Coarse CLD
+    // [7,-3,-1,7,2,1,-7,1] at stride two and ICC 4 across all bands.
+    decoder
+        .decode_complete_pcm(packet(&[0x93, 0x3a, 0xf9, 0x1b, 0xa6, 0x02, 0x33, 0xc0]))
+        .unwrap();
+    let frame = decoder.decode(bytes).unwrap();
+    assert_eq!(
+        frame.profile,
+        OutputProfile::EldMps(SpatialReconstruction::Unsmoothed { set: 1 })
+    );
+    let mut invalid = data;
+    *invalid.last_mut().unwrap() |= 1;
+    let invalid = packet(&invalid);
+    let error = reader.inspect(invalid.clone()).parsed.unwrap_err();
+    assert!(matches!(
+        error,
+        DecodeError::Invalid {
+            field: "bs_smooth_mode",
+            bit: 310,
+            ..
+        }
+    ));
+    assert_eq!(
+        error.to_string(),
+        RawDataBlock::decode_wire_with(&mut ByteReader::from_bytes(invalid), &reader)
+            .unwrap_err()
+            .to_string()
+    );
 }

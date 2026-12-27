@@ -43,10 +43,14 @@ fn check_tree(tree: &SyntaxTree, len: usize) {
 fn check_physical_coverage(tree: &SyntaxTree, len: usize) {
     assert!(!tree.output_budget_exhausted && !tree.has_omitted_ranges());
     assert!(tree.diagnostics.is_empty(), "{:?}", tree.diagnostics);
+    assert!(tree.nodes.iter().all(|n| n.status == NodeStatus::Ok));
+    check_node_ranges(tree, len);
+}
+
+fn check_node_ranges(tree: &SyntaxTree, len: usize) {
     assert_eq!(tree.root().unwrap().span.byte_range(), 0..len);
     let mut next = vec![None; tree.nodes.len()];
     for node in &tree.nodes {
-        assert_eq!(node.status, NodeStatus::Ok);
         if node.role() == FieldRole::Computed {
             assert_eq!(node.span.wire_bits(), 0);
             continue;
@@ -1282,8 +1286,22 @@ fn eld_pair_header_and_extension_limits_agree_across_entry_points() {
         FirstElement::from_config(&extended),
         Some(FirstElement::EldSingle)
     );
+    let config = AacCoreConfig::try_from(&extended).unwrap();
+    assert_eq!((config.channels(), config.output_channels()), (1, 2));
     assert_eq!(
-        AacCoreConfig::try_from(&extended),
+        (config.sample_rate(), config.output_sample_rate()),
+        (24_000, 48_000)
+    );
+    assert_eq!(config.ld_mps_slots(), Some(16));
+    assert_eq!(config.ld_synthesis_delay(), Some(64));
+    // The syntax reader can inspect arbitrary downmix gain, but this
+    // signal cannot be rendered by the fixed-gain matrix.
+    let mut bytes = extended.to_bytes().unwrap().to_vec();
+    bytes[9] |= 0x40;
+    let unsupported = AudioSpecificConfig::parse(&bytes).unwrap();
+    assert!(RawInspector::try_new(&unsupported).is_ok());
+    assert_eq!(
+        AacCoreConfig::try_from(&unsupported),
         Err(AacCoreConfigError::LowDelaySurround)
     );
 }

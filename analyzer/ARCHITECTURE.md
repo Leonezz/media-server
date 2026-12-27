@@ -1170,9 +1170,10 @@ clock and emits 32 or 64 samples per slot. The LFE passes through the banks
 without a replication payload. Report source bits per coded element.
 
 For a trimmed MP4 track, shift the audible interval into raw PCM coordinates
-by one LD-SBR synthesis slot at the ASC output rate. Keep the original edit
-for compressed export.
-An unedited track retains every decoded sample.
+by one synthesis slot at the ASC output rate when LD-SBR supplies the QMF
+bands. With a standalone LD-MPS analysis and synthesis pair, shift by four
+slots. The accepted core configuration supplies this delay. Keep the original
+edit for compressed export. An unedited track retains every decoded sample.
 
 The ASC owns the LD-SBR header count, output clock and spatial channel
 mapping. Each LD-MPS record is bounded by its own extension length and
@@ -1206,8 +1207,28 @@ values even without SBR. An LD Time/Frequency pair predicts its first
 vector backwards even when the independence flag suppresses the second
 direction bit. An independent initial Keep has no predictor. Resolve
 dependencies before reporting a later syntax error in a damaged block.
-Report missing references explicitly at a run boundary. Reconstructed indices occupy no input bits and do not enable
-stereo playback.
+Report missing references explicitly at a run boundary. Reconstructed
+indices occupy no input bits.
+
+For stereo playback accept a single complete 2-1-2 payload with fine
+quantization, fixed downmix gain, no temporal shaping and a slot grid
+matching the output clock. Feed the replicated complex subbands directly
+to the stereo renderer when LD-SBR is active. Otherwise analyze the ELD
+downmix with the spatial QMF bank. Apply decorrelation, band energy control,
+matrix smoothing and slot interpolation before the two synthesis banks.
+Commit the core overlap, SBR history, spatial predictors and filters together
+after both outputs are finite. Replay all available continuous records within
+the 512-record search for spatial streams, including the filter state.
+A missing frame, a second frame, a fragment or a replacement configuration
+cannot produce standalone downmix PCM.
+
+When the final smoothing mode alone is absent, playback can use the complete
+vectors without smoothing that set. For a single independent set with this
+short tail, an initial CLD Keep without a predictor can use equal levels in
+the renderer. Do not store the fallback as predictor history or present it
+as bitstream data. Report these decisions in the audio probe. Strict decode
+verification rejects the incomplete mode at its original bit. Both output
+waveforms cite the downmix, any replication data and the spatial extension.
 
 Use a sample count and sample rate for each duration. Map presentation edits,
 clipped windows and loss intervals back to the original sample indices.

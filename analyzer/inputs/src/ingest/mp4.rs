@@ -978,12 +978,21 @@ fn decoded_window(window: Range<u128>, config: &AudioConfig, output_rate: u32) -
     let AudioConfig::AAC(asc) = config else {
         return window;
     };
-    let Some(delay) = asc.ld_sbr_synthesis_delay() else {
+    // Only a supported ELD synthesis chain can contribute a QMF delay.
+    // Keep the edit at the original position for unsupported configurations.
+    if !matches!(
+        asc.specific_config,
+        codec_aac::mpeg4_configuration::audio_specific_config::SpecificConfig::ELD(_)
+    ) {
+        return window;
+    }
+    let Ok(core) = codec_aac::raw_data_block::AacCoreConfig::try_from(asc.as_ref()) else {
         return window;
     };
-    // The QMF delay is expressed at the decoder's native output rate.
-    // The edit and sample table can each have their own clock.
-    let Some(rate) = asc.output_sample_rate().and_then(NonZeroU32::new) else {
+    let Some(delay) = core.ld_synthesis_delay() else {
+        return window;
+    };
+    let Some(rate) = NonZeroU32::new(core.output_sample_rate()) else {
         return window;
     };
     let offset = scale_ticks(u128::from(delay), rate, output_rate);
@@ -1355,6 +1364,64 @@ mod tests {
             audible_samples(clock, 48000, None, Some(&config)),
             Some(0..960)
         );
+    }
+
+    #[test]
+    fn spatial_edits_count_the_filter_chain_once_at_the_output_clock() {
+        use codec_aac::mpeg4_configuration::audio_specific_config::AudioSpecificConfig;
+        for (bytes, core_rate, output_rate, delay) in [
+            // LD-SBR supplies the downmix subbands (one output slot).
+            (
+                &[
+                    0xf8, 0xec, 0x21, 0xbd, 0x80, 0x9e, 0x48, 0x6f, 0x2e, 0x10, 0, 0,
+                ][..],
+                24000,
+                48000,
+                64,
+            ),
+            (
+                &[
+                    0xf8, 0xec, 0x21, 0x34, 0xa0, 0x8c, 0x48, 0xcf, 0x4e, 0x10, 0, 0,
+                ],
+                24000,
+                24000,
+                32,
+            ),
+            // Full-width 2-1-2 analysis and synthesis (four slots).
+            (
+                &[0xf8, 0xe6, 0x20, 0x24, 0x33, 0xa7, 8, 0, 0],
+                48000,
+                48000,
+                256,
+            ),
+            (
+                &[0xf8, 0xec, 0x20, 0x24, 0x67, 0xa7, 8, 0, 0],
+                24000,
+                24000,
+                128,
+            ),
+        ] {
+            let config: AudioConfig = AudioSpecificConfig::parse(bytes).unwrap().into();
+            let clock = SampleClock {
+                timescale: NonZeroU32::new(core_rate).unwrap(),
+                dts: 0,
+                duration: 512,
+                composition_offset: 0,
+            };
+            let edit = AudioPresentation {
+                skip_samples: 64,
+                play_samples: 64_u64.try_into().ok(),
+            };
+            let scale = (output_rate / core_rate) as usize;
+            assert_eq!(
+                audible_samples(clock, output_rate, Some((edit, core_rate)), Some(&config)),
+                Some(64 * scale + delay..128 * scale + delay)
+            );
+            assert_eq!(
+                audible_samples(clock, output_rate, None, Some(&config)),
+                Some(0..512 * scale)
+            );
+        }
     }
 
     #[test]

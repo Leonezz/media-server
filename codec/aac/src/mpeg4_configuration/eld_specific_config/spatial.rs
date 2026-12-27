@@ -186,7 +186,7 @@ pub struct LdSpatialConfig {
     pub additional: ExtensionBytes,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, WireSchema)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, WireSchema)]
 #[wire(spec = media_standards::ISO_23003_2_2018, syntax = "Annex B", semantics = "Annex B")]
 pub struct StereoConfig {
     /// Quantization mode for spatial parameters.

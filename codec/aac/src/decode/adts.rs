@@ -3,13 +3,15 @@
 
 use std::ops::Range;
 
-use tokio_util::bytes::Bytes;
+use bytes::Bytes;
 use wire_codec::{
     ByteCursor, ByteReader, InspectOptions, InspectReport, NodeStatus, StructSchema,
     WireCodecError, WireInspectWith,
 };
 
-use super::{DecodeError, DecodedFrame, Decoder, RawDataBlock, checksum::Checksum, sbr};
+use super::{
+    DecodeError, DecodedFrame, Decoder, RawDataBlock, SynthesisMode, checksum::Checksum, sbr,
+};
 use crate::{adts::AdtsFrame, errors::AACCodecError};
 
 /// One independently timed raw_data_block() inside an ADTS frame.
@@ -175,12 +177,12 @@ impl Decoder {
     /// Decode precisely one complete ADTS frame. The full set of blocks,
     /// including the final CRC and synthesis, must succeed to advance state.
     pub fn decode_adts(&mut self, bytes: Bytes) -> Result<Vec<AdtsBlock>, DecodeError> {
-        self.process_adts(bytes, true)
+        self.process_adts(bytes, SynthesisMode::Analyze)
     }
 
     /// Concatenate the interleaved samples from all blocks in an ADTS frame.
     pub fn decode_adts_pcm(&mut self, bytes: Bytes) -> Result<Vec<f32>, DecodeError> {
-        let blocks = self.process_adts(bytes, false)?;
+        let blocks = self.process_adts(bytes, SynthesisMode::Playback)?;
         let mut frames = blocks.into_iter().map(|block| block.frame.pcm);
         let mut pcm = frames.next().expect("ADTS carries at least one block");
         for remainder in frames {
@@ -192,7 +194,7 @@ impl Decoder {
     fn process_adts(
         &mut self,
         bytes: Bytes,
-        evidence: bool,
+        mode: SynthesisMode,
     ) -> Result<Vec<AdtsBlock>, DecodeError> {
         let mut reader = ByteReader::from_bytes(bytes);
         let unit = AccessUnit::decode_wire_with(&mut reader, &*self)?;
@@ -204,7 +206,7 @@ impl Decoder {
         let mut cursor = 0;
         for (bytes, raw) in unit.blocks {
             let current = staged.as_ref().unwrap_or(self);
-            let (next, frame) = current.synthesize(raw, None, evidence)?;
+            let (next, frame) = current.synthesize(raw, mode)?;
             if staged.is_some()
                 && (current.channels() != next.channels()
                     || current.sample_rate() != next.sample_rate())

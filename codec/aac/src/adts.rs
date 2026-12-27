@@ -801,7 +801,7 @@ mod tests {
     fn from_asc_roundtrips_through_encode_parse_and_inspect() {
         let asc = AudioSpecificConfig::parse(&[0x11, 0x90]).unwrap(); // AAC-LC, 48kHz, stereo
         let header = AdtsHeader::from_asc(&asc, 120).unwrap();
-        let mut buf = tokio_util::bytes::BytesMut::new();
+        let mut buf = bytes::BytesMut::new();
         let mut writer = ByteWriter::new(&mut buf);
         header.encode(&mut writer).unwrap();
         assert_eq!(buf.len(), AdtsHeader::LEN);
@@ -827,7 +827,7 @@ mod tests {
         // Buffer fullness overflow does not emit bytes.
         let mut bad = header;
         bad.adts_buffer_fullness = 0x800;
-        let mut out = tokio_util::bytes::BytesMut::from(&[0xaa][..]);
+        let mut out = bytes::BytesMut::from(&[0xaa][..]);
         assert!(bad.encode(&mut ByteWriter::new(&mut out)).is_err());
         assert_eq!(&out[..], &[0xaa]);
     }

@@ -474,7 +474,12 @@ impl AudioIssue {
             Self::AacBackend(source)
                 if matches!(
                     find_source::<codec_aac::decode::DecodeError>(source),
-                    Some(codec_aac::decode::DecodeError::Unsupported { .. })
+                    Some(
+                        codec_aac::decode::DecodeError::Unsupported { .. }
+                            | codec_aac::decode::DecodeError::Spatial(
+                                codec_aac::decode::SpatialError::UnsupportedPayload { .. },
+                            )
+                    )
                 ) =>
             {
                 DecodeError::UnsupportedTrack
@@ -531,8 +536,18 @@ impl Diagnostic for AudioIssue {
 }
 
 fn aac_failure(source: &ContextError) -> &'static str {
-    use codec_aac::decode::DecodeError;
+    use codec_aac::decode::{DecodeError, SpatialError};
     match find_source::<DecodeError>(source) {
+        Some(DecodeError::Spatial(error)) => match error {
+            SpatialError::MissingFrame => "Missing AAC LD-MPS frame",
+            SpatialError::MultipleFrames { .. } => "Multiple AAC LD-MPS frames in one block",
+            SpatialError::UnsupportedPayload { .. } => {
+                "Unsupported AAC LD-MPS fragment or configuration change"
+            }
+            SpatialError::MissingReference { .. } => "Missing previous AAC LD-MPS parameters",
+            SpatialError::IncompleteSmoothing { .. } => "Incomplete AAC LD-MPS smoothing data",
+            SpatialError::Downmix => "AAC downmix does not match the LD-MPS configuration",
+        },
         Some(DecodeError::MissingHeader { .. }) => {
             "Missing previous AAC extension header or envelope"
         }

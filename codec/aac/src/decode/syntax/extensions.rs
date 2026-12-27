@@ -283,7 +283,7 @@ pub(super) fn ordered_tail(
     b: &mut impl BitCursor,
     input: &mut Input<'_>,
     bits: usize,
-    spatial: Option<&spatial::State<'_>>,
+    spatial: Option<spatial::Context<'_>>,
     block: &mut RawDataBlock,
 ) -> Result<(), DecodeError> {
     let count = (bits - input.pos) / 8;
@@ -293,7 +293,7 @@ pub(super) fn ordered_tail(
 #[derive(Clone, Copy)]
 enum Location<'a> {
     Fill(Option<(u8, bool)>),
-    Ordered(Option<&'a spatial::State<'a>>),
+    Ordered(Option<spatial::Context<'a>>),
 }
 
 fn payloads(
