@@ -289,7 +289,7 @@ async fn vvc_http_ts_pipe_publishes_rtsp_and_records_a_replayed_picture() {
             unreachable!()
         };
         let assertions = play.assertions.clone();
-        let pulled = commands::pull::execute(client.global, play).await.unwrap();
+        let pulled = commands::pull::execute(client.global, *play).await.unwrap();
         stream.write_all(&ts[split..]).await.unwrap();
         (pulled, assertions)
     };

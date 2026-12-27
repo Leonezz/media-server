@@ -75,7 +75,7 @@ pub(super) fn invalid_source() -> AnalyzerError {
 }
 
 pub(super) fn register_track(draft: &mut IngestDraft, track: TrackId) {
-    draft.tracks[track.0 as usize].timescale = mpegts_adapter::TS_TIMESCALE as u32;
+    draft.tracks[track.0 as usize].timescale = mpegts_formats::TIMESCALE as u32;
     draft
         .container_configs
         .mpeg_tracks
@@ -414,7 +414,7 @@ impl VvcIndex {
             ..frame_time_90k(pts_ticks_rel)
         };
         draft.frame_times.insert(frame_id, time);
-        let kind = if unit.is_random_access() {
+        let kind = if unit.can_start_stream() {
             FrameKind::VideoKey
         } else {
             FrameKind::VideoDelta
@@ -441,7 +441,7 @@ impl VvcIndex {
             is_error_propagated: false,
             summary: format!(
                 "VVC {} (PID 0x{pid:04x})",
-                if unit.is_random_access() {
+                if unit.can_start_stream() {
                     "Keyframe"
                 } else {
                     "Frame"

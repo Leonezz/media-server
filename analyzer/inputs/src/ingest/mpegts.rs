@@ -134,11 +134,13 @@ fn abs_ranges(
 
 fn frame_time_90k(pts_ticks: u64) -> FrameTime {
     FrameTime {
-        domain: ClockDomain::MediaPts { timescale: 90_000 },
+        domain: ClockDomain::MediaPts {
+            timescale: mpegts_formats::TIMESCALE as u32,
+        },
         ticks: pts_ticks,
         elapsed_ticks: pts_ticks.into(),
         numerator: 1,
-        denominator: 90_000,
+        denominator: mpegts_formats::TIMESCALE as u32,
     }
 }
 
@@ -176,7 +178,7 @@ fn ensure_ts_track(
         kind,
         codec,
         label,
-        timescale: 90_000,
+        timescale: mpegts_formats::TIMESCALE as u32,
         decoder_config: None,
         width: None,
         height: None,
@@ -872,7 +874,8 @@ where
     let dts_ms = (dts_ns / 1_000_000) as i64;
     let pts_ms = (pts_ns / 1_000_000) as i64;
     let cts_ms = pts_ms - dts_ms;
-    let pts_ticks = pts_ns.saturating_mul(90_000) / 1_000_000_000;
+    let pts_ticks =
+        (u128::from(pts_ns) * u128::from(mpegts_formats::TIMESCALE) / 1_000_000_000) as u64;
 
     let mut pkt_origins: HashMap<u64, (usize, usize)> = HashMap::new();
     let mut pkt_map: HashMap<u64, PacketId> = HashMap::new();

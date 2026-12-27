@@ -660,7 +660,7 @@ fn commit_vvc(draft: &mut IngestDraft, au: VvcAccessUnit<SubUnitId>, origins: &m
     assembly.bind_vvc_origins(origins, &au, |i| units[i].1);
     let picture = assembly.frames.last().expect("attached VVC picture");
     let frame = &mut draft.frames[picture.record.0 as usize];
-    frame.kind = if au.is_random_access() {
+    frame.kind = if au.can_start_stream() {
         FrameKind::VideoKey
     } else {
         FrameKind::VideoDelta
