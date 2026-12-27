@@ -213,6 +213,12 @@ flowchart TD
    Inspection and playback gather only that packet's original byte ranges,
    even when other streams occupy intervening pages.
    MP4 and Matroska preserve ProRes and E-AC-3 as file track descriptions.
+   [MP4 file audio](inputs/src/ingest/mp4/file_audio.rs) binds the selected
+   E-AC-3 or FLAC description to a configuration generation and applies
+   presentation edits after the codec establishes the native sample range.
+   [FLAC](inputs/src/ingest/mp4/flac.rs) checks each complete frame against
+   STREAMINFO and the track clock. A gap ends the numbering check. Neither a
+   capture boundary nor a presentation edit proves the last block is short.
    The [MP4 writer](inputs/src/export/mp4.rs) checks whether it can reproduce
    each selected entry before writing a clip. These local descriptions do not
    extend the server transport registry.

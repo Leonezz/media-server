@@ -595,11 +595,7 @@ impl AudioSampleEntryHeader {
         channel_count: u16,
         sampling_rate_hz: u32,
     ) -> Mp4FormatResult<Self> {
-        let mut fixed = u64::from(sampling_rate_hz) << 16;
-        while fixed > u64::from(u32::MAX) {
-            fixed >>= 1;
-        }
-        let sample_rate_fixed = fixed as u32;
+        let sample_rate_fixed = Self::compatible_rate_fixed(sampling_rate_hz);
         SamplingRateBox::check_rate(sample_rate_fixed, sampling_rate_hz)?;
         Ok(Self {
             version: 0,
@@ -609,9 +605,25 @@ impl AudioSampleEntryHeader {
         })
     }
 
+    /// Greatest regular power-of-two division representable as unsigned 16.16.
+    /// The codec or an srat box still supplies the exact native frequency.
+    pub fn compatible_rate_fixed(sampling_rate_hz: u32) -> u32 {
+        let mut fixed = u64::from(sampling_rate_hz) << 16;
+        while fixed > u64::from(u32::MAX) {
+            fixed >>= 1;
+        }
+        fixed as u32
+    }
+
     /// Raw unsigned 16.16 header value, before an srat or QuickTime v2 override.
     pub fn sample_rate_fixed(&self) -> u32 {
         self.sample_rate_fixed
+    }
+
+    /// The effective rate is explicitly signalled in an ISO SamplingRateBox,
+    /// independent of the compatibility value in the 16.16 field.
+    pub const fn has_sampling_rate_box(&self) -> bool {
+        self.has_srat
     }
 
     pub fn is_iso_v1(&self) -> bool {

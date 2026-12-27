@@ -108,6 +108,7 @@ pub(super) fn issue(
                 | "MP4_UNSUPPORTED_TRACKS"
                 | "MP4_MISSING_INIT"
                 | "MP4_EAC3_PARTIAL_SAMPLE"
+                | "MP4_FLAC_BOUNDARY_UNKNOWN"
                 | "MP4_AV2_UNRESOLVED"
         ) {
             DiagnosticSeverity::Warning
@@ -337,9 +338,7 @@ impl Mp4Stream {
                     description::Admission::File(Ok(local)) => {
                         (Mp4DescriptionStatus::Supported, Some(local), None)
                     }
-                    description::Admission::File(Err(error)) => {
-                        (Mp4DescriptionStatus::Invalid, None, Some(error))
-                    }
+                    description::Admission::File(Err(error)) => (error.status(), None, Some(error)),
                 };
                 if status == Mp4DescriptionStatus::NonLocal
                     && let Some(id) = track_id
@@ -477,9 +476,9 @@ impl Mp4Stream {
                         TrackCapabilityReason::EmptyTrack
                     }
                 });
-                if let Some(cfg) = desc.eac3_config() {
-                    track.sample_rate = Some(cfg.streams()[0].sample_rate());
-                    track.channels = Some(cfg.streams()[0].channels().into());
+                if let Some(cfg) = desc.file_audio() {
+                    track.sample_rate = Some(cfg.sample_rate());
+                    track.channels = Some(cfg.channels());
                 }
             }
             draft.tracks.push(track);
@@ -569,12 +568,25 @@ impl Mp4Stream {
                 );
             } else {
                 match index_track_samples(trak, movie.mvhd.timescale) {
-                    Ok(samples) => flat.extend(samples.into_iter().map(|sample| TrackSample {
-                        track_id,
-                        sample,
-                        flags_explicit: table.stss.is_some(),
-                        after_gap: false,
-                    })),
+                    Ok(samples) => {
+                        // Only a complete, single-description table identifies
+                        // the physical end of one FLAC stream. Do this before
+                        // filtering edits, missing mdat ranges or capture gaps.
+                        if !movie.has_mvex()
+                            && let [desc] = draft.container_configs.mp4.descriptions[&id].as_ref()
+                            && desc.flac_config().is_some()
+                            && let Some(last) = samples.last()
+                            && let Some(state) = self.indexer.tracks.get_mut(&(init, track_id))
+                        {
+                            state.flac.flat_tail(last.clock);
+                        }
+                        flat.extend(samples.into_iter().map(|sample| TrackSample {
+                            track_id,
+                            sample,
+                            flags_explicit: table.stss.is_some(),
+                            after_gap: false,
+                        }));
+                    }
                     Err(err) => issue(
                         draft,
                         init,
@@ -1123,14 +1135,14 @@ impl Mp4Stream {
                     );
                     check_sample(draft, reader, packet, frame_id, item);
                 }
-                description::Local::Eac3(config) => {
+                description::Local::Audio(config) => {
                     let location = reader.record(sample.sample_description_index).ok_or(
                         crate::AnalyzerError::InvalidSampleSource {
                             track_id,
                             init: init.0,
                         },
                     )?;
-                    state.index_eac3(
+                    state.index_file_audio(
                         draft,
                         bytes,
                         record,

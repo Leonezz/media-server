@@ -24,6 +24,7 @@ use wire_codec::{SyntaxTree, WireDecode, WireFrame, WireInspect, WireInspectWith
 mod demuxed;
 pub(crate) mod eac3;
 pub(crate) mod elementary;
+mod flac;
 pub(crate) mod recorded;
 pub use demuxed::{DemuxedAudio, DemuxedRecord};
 
@@ -93,6 +94,30 @@ fn index_unit(
     vec![id]
 }
 
+/// Only the inspector needs a borrowed, per-frame codec declaration.
+#[derive(Clone, Copy)]
+pub(crate) enum TraceContext<'a> {
+    Packet(PacketLayout),
+    Flac(&'a codec_flac::StreamInfo),
+}
+impl Default for TraceContext<'_> {
+    fn default() -> Self {
+        Self::Packet(PacketLayout::default())
+    }
+}
+impl<'a> TraceContext<'a> {
+    pub fn for_frame(session: &'a crate::AnalysisSession, id: Option<crate::FrameId>) -> Self {
+        use crate::MovieInventory;
+        if let Some(config) = id
+            .and_then(|id| session.mp4_description(id))
+            .and_then(|d| d.flac_config())
+        {
+            return Self::Flac(config.stream_info());
+        }
+        Self::Packet(PacketLayout::for_frame(session, id))
+    }
+}
+
 pub(crate) struct Syntax {
     pub kind: SubUnitKind,
     pub target: InspectTarget,
@@ -100,7 +125,7 @@ pub(crate) struct Syntax {
     badge: &'static str,
     configuration: bool,
     watches: &'static [&'static str],
-    pub trace: fn(Bytes, PacketLayout) -> Trace,
+    pub trace: fn(Bytes, TraceContext<'_>) -> Trace,
     /// Fields in this syntax that need decoder context for a complete read.
     contextual: Option<fn(&wire_codec::SyntaxNode, &wire_codec::SyntaxNode) -> bool>,
 }
@@ -137,7 +162,7 @@ impl Syntax {
 
 fn trace<T: WireInspect<Error: From<wire_codec::WireCodecError>>>(
     bytes: Bytes,
-    _: PacketLayout,
+    _: TraceContext<'_>,
 ) -> Trace {
     let report = T::inspect_bytes(bytes);
     (report.tree, report.parsed.err().map(|e| e.to_string()))
@@ -211,7 +236,13 @@ const OPUS_PACKET: Syntax = Syntax {
     configuration: false,
     watches: &["config", "c"],
     contextual: Some(|_, node| OpusAccessUnit::is_contextual(node)),
-    trace: |bytes, layout| {
+    trace: |bytes, context| {
+        let TraceContext::Packet(layout) = context else {
+            return (
+                SyntaxTree::default(),
+                Some("Opus packet requires an Opus layout".into()),
+            );
+        };
         let report = OpusAccessUnit::inspect_bytes_with(bytes, layout.streams);
         (report.tree, report.parsed.err().map(|e| e.to_string()))
     },
@@ -523,6 +554,7 @@ fn fixed(providers: &mut TrackAnalyzers, binding: &Binding) {
 
 pub(crate) static BUILTINS: &[Binding] = &[
     eac3::BINDING,
+    flac::BINDING,
     Binding {
         codec: AAC,
         independent: None,

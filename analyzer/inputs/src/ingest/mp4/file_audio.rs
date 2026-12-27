@@ -1,0 +1,213 @@
+//! MP4-only audio. The sample clock locates a packet, the codec determines
+//! its PCM extent, and only the presentation edit may shorten that extent.
+use super::{
+    Captured, Configuration, FlacConfig, FlacSample, Mp4Record, Track, intersect_samples,
+    inventory, span_in, to_pcm,
+};
+use crate::{
+    AnalyzerError, AnalyzerResult, ByteSource, CodecKind, FrameId, FrameKind, codecs,
+    ingest::IngestDraft,
+};
+use codec_ac3::Eac3Config;
+use media_core::sample::{SamplePayload, SourceSpan};
+use std::sync::Arc;
+use yams_diagnostics::ResultExt;
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(super) enum FileAudio {
+    Eac3(Arc<Eac3Config>),
+    Flac(Arc<FlacConfig>),
+}
+impl FileAudio {
+    pub(super) fn sample_rate(&self) -> u32 {
+        match self {
+            Self::Eac3(c) => c.streams()[0].sample_rate(),
+            Self::Flac(c) => c.format().sample_rate().get(),
+        }
+    }
+    pub(super) fn channels(&self) -> u16 {
+        match self {
+            Self::Eac3(c) => c.streams()[0].channels().into(),
+            Self::Flac(c) => c.format().channels().into(),
+        }
+    }
+    fn codec(&self) -> CodecKind {
+        match self {
+            Self::Eac3(_) => codecs::EAC3,
+            Self::Flac(_) => codecs::FLAC,
+        }
+    }
+}
+
+enum Packet {
+    Eac3 { samples: u32, blocks: u8 },
+    Flac(FlacSample),
+    UnconfirmedFlac,
+}
+
+impl Packet {
+    fn samples(&self) -> u64 {
+        match self {
+            Self::Eac3 { samples, .. } => u64::from(*samples),
+            Self::Flac(frame) => frame.count(),
+            Self::UnconfirmedFlac => 0,
+        }
+    }
+
+    fn warning(&self, record: &Mp4Record, offset: usize) -> Option<(&'static str, String)> {
+        // ETSI TS 102 366 Annex F.2. Retain complete primary samples
+        // for inspection and playback even in a short final group.
+        const GROUP_BLOCKS: u8 = 6;
+        let track_id = record.source.track_id;
+        match self {
+            Self::Eac3 { blocks, .. } if *blocks != GROUP_BLOCKS => Some((
+                "MP4_EAC3_PARTIAL_SAMPLE",
+                format!(
+                    "Track {track_id}, {blocks} blocks in an E-AC-3 sample, expected {GROUP_BLOCKS}"
+                ),
+            )),
+            Self::Flac(_) if record.sync.is_some_and(|s| !s.is_sync) => Some((
+                "MP4_SYNC_CONFLICT",
+                format!(
+                    "Track {track_id}, independently decodable FLAC sample at {offset} marked non-sync"
+                ),
+            )),
+            Self::UnconfirmedFlac => Some((
+                "MP4_FLAC_BOUNDARY_UNKNOWN",
+                format!(
+                    "Track {track_id}, cannot confirm that the short FLAC block at {offset} is final"
+                ),
+            )),
+            _ => None,
+        }
+    }
+}
+
+impl Track {
+    fn bind_file_audio(
+        &mut self,
+        draft: &mut IngestDraft,
+        bytes: &ByteSource,
+        sample: &mut Mp4Record,
+        location: SourceSpan,
+        config: &FileAudio,
+    ) -> AnalyzerResult<()> {
+        if let Some(id) = sample.config
+            && matches!(
+                draft.container_configs.mp4.configs.get(&id),
+                Some(Configuration::FileAudio(_))
+            )
+        {
+            return Ok(());
+        }
+        let range = span_in(&draft.packets[sample.init.0 as usize], location)?;
+        let raw = bytes.slice_bytes(range.clone())?;
+        let id = FrameId(draft.frames.len() as u32);
+        // An excursion through another stsd slot activates a fresh decoder.
+        // Configuration records are immutable and distinguish repeated uses
+        // of the same declaration across a switch or discontinuity.
+        let generation = u64::from(id.0) + 1;
+        self.config = Some((generation, id));
+        sample.config = Some(id);
+        sample.source.generation = generation;
+        self.presentation = None;
+        self.flac.interrupt();
+        let track = &mut draft.tracks[self.id.0 as usize];
+        track.decoder_config = Some(raw.clone());
+        track.sample_rate = Some(config.sample_rate());
+        track.channels = Some(config.channels());
+        draft
+            .container_configs
+            .mp4
+            .configs
+            .insert(id, Configuration::FileAudio(config.clone()));
+        let mut declaration = sample.clone();
+        declaration.source.payload = SamplePayload::Description(location);
+        declaration.sync = None;
+        declaration.edited_ns = None;
+        self.index_record(
+            draft,
+            declaration,
+            Captured {
+                raw,
+                range,
+                packets: vec![sample.init],
+                codec: config.codec(),
+                kind: FrameKind::Config,
+                damaged: false,
+            },
+        );
+        Ok(())
+    }
+
+    pub(super) fn index_file_audio(
+        &mut self,
+        draft: &mut IngestDraft,
+        bytes: &ByteSource,
+        mut record: Mp4Record,
+        mut sample: Captured,
+        location: SourceSpan,
+        config: FileAudio,
+    ) -> AnalyzerResult<()> {
+        let init = record.init;
+        let track_id = record.source.track_id;
+        let invalid = || AnalyzerError::InvalidSampleSource {
+            track_id,
+            init: init.0,
+        };
+        let clock = record.clock().ok_or_else(invalid)?;
+        let packet = *sample.packets.last().ok_or_else(invalid)?;
+        let rate = config.sample_rate();
+        let edits = &mut draft.container_configs.mp4.edits;
+        let key = (init, track_id);
+        if !self.seen_audio && clock.dts != 0 {
+            edits.remove(&key);
+        }
+        let edit = edits.get(&key).copied();
+        record.presentation = edit
+            .map(|e| e.audio(rate))
+            .transpose()
+            .diagnose(AnalyzerError::Container)?
+            .flatten();
+        self.bind_file_audio(draft, bytes, &mut record, location, &config)?;
+        self.seen_audio = true;
+        let checked = match &config {
+            FileAudio::Eac3(c) => crate::audio::eac3::packet(sample.raw.clone(), Some(c))
+                .map(|p| Packet::Eac3 {
+                    samples: p.samples_per_channel(),
+                    blocks: p.blocks(),
+                })
+                .map_err(|e| inventory::reason(&e)),
+            FileAudio::Flac(c) => self
+                .flac
+                .check(sample.raw.clone(), c, clock)
+                .map(|p| p.map_or(Packet::UnconfirmedFlac, Packet::Flac))
+                .map_err(|e| inventory::reason(&e)),
+        };
+        let diagnostic = match &checked {
+            Ok(p) => {
+                let start = to_pcm(clock, rate, clock.dts.into());
+                let window = edit.map_or(0..u128::MAX, |e| e.audio_interval(rate));
+                record.audible_samples =
+                    intersect_samples(start, start + u128::from(p.samples()), window);
+                p.warning(&record, sample.range.start)
+            }
+            Err(detail) => {
+                sample.damaged = true;
+                record.audible_samples = Some(0..0);
+                Some((
+                    "MP4_INVALID_SAMPLE",
+                    format!("Track {track_id}, byte {}. {detail}", sample.range.start),
+                ))
+            }
+        };
+        let id = self.index_record(draft, record, sample);
+        if let Ok(Packet::Flac(frame)) = checked {
+            draft.container_configs.mp4.flac_samples.insert(id, frame);
+        }
+        if let Some((code, detail)) = diagnostic {
+            inventory::issue(draft, packet, Some(id), code, detail);
+        }
+        Ok(())
+    }
+}

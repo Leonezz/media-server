@@ -214,6 +214,33 @@ impl FrameHeader {
         Ok(())
     }
 
+    fn coded_span(self, info: &StreamInfo) -> Result<Range<u64>, FlacError> {
+        self.check_format(info.audio_format()?)?;
+        let (min, max) = info.block_sizes().into_inner();
+        let start = match self.coded_number {
+            CodedNumber::Frame(n) if min == max => u64::from(n) * u64::from(max),
+            CodedNumber::Sample(n) if min != max => n,
+            _ => return Err(FlacError::BlockingStrategy { min, max }),
+        };
+        // The 31-bit frame number times 16-bit block size fits in u64.
+        Ok(start..start + u64::from(self.block_size()))
+    }
+
+    /// Evidence from the native sample count alone, independent of a
+    /// container's fragment or edit boundary. Zero means no declared end.
+    pub fn declared_boundary(self, info: &StreamInfo) -> Result<Option<FrameBoundary>, FlacError> {
+        let Some(count) = info.total_samples() else {
+            return Ok(None);
+        };
+        let end = self.coded_span(info)?.end;
+        let total = count.get();
+        match end.cmp(&total) {
+            std::cmp::Ordering::Greater => Err(FlacError::SampleEnd { end, total }),
+            std::cmp::Ordering::Equal => Ok(Some(FrameBoundary::Last)),
+            std::cmp::Ordering::Less => Ok(Some(FrameBoundary::Interior)),
+        }
+    }
+
     /// Zero-based interchannel samples. In a fixed-block stream the final
     /// short frame still starts at frame_number times the nominal block size.
     /// Continuity with other frames must be checked by the stream reader.
@@ -222,13 +249,8 @@ impl FrameHeader {
         info: &StreamInfo,
         boundary: FrameBoundary,
     ) -> Result<Range<u64>, FlacError> {
-        self.check_format(info.audio_format()?)?;
+        let span = self.coded_span(info)?;
         let (min, max) = info.block_sizes().into_inner();
-        let start = match self.coded_number {
-            CodedNumber::Frame(n) if min == max => u64::from(n) * u64::from(max),
-            CodedNumber::Sample(n) if min != max => n,
-            _ => return Err(FlacError::BlockingStrategy { min, max }),
-        };
         let min = if boundary == FrameBoundary::Last {
             1
         } else {
@@ -238,15 +260,14 @@ impl FrameHeader {
         if !(min..=max).contains(&actual) {
             return Err(FlacError::BlockSize { min, max, actual });
         }
-        // 31-bit frame numbers times 16-bit block sizes fit in u64.
-        let end = start + u64::from(actual);
+        let end = span.end;
         if let Some(count) = info.total_samples() {
             let total = count.get();
             if end > total || (end == total) != (boundary == FrameBoundary::Last) {
                 return Err(FlacError::SampleEnd { end, total });
             }
         }
-        Ok(start..end)
+        Ok(span)
     }
 }
 impl WireInspect for FrameHeader {

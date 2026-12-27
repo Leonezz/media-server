@@ -343,7 +343,7 @@ pub(super) fn inspect_sample(
             .map(|syntax| {
                 (syntax.trace)(
                     slice.clone(),
-                    crate::audio::PacketLayout::for_frame(session, Some(frame.id)),
+                    crate::audio::TraceContext::for_frame(session, Some(frame.id)),
                 )
             })
     } else {

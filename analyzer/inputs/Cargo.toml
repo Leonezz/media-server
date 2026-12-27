@@ -61,6 +61,7 @@ codec-aac.workspace = true
 codec-opus.workspace = true
 codec-mp3.workspace = true
 codec-ac3.workspace = true
+codec-flac.workspace = true
 codec-g711.workspace = true
 codec-g722.workspace = true
 rtp-formats = { workspace = true, features = ["codecs"] }
