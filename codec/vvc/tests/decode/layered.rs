@@ -24,6 +24,10 @@ const MIXED_ILRP: &[u8] = include_bytes!("../vtm-mixed-ilrp.vvc");
 // Only the first AU retains the base. Its scaled ILRP motion is not a
 // short-term temporal candidate for the next picture (§8.5.2.12).
 const TMVP_LOCAL: &[u8] = include_bytes!("../vtm-tmvp-local.vvc");
+// VTM 24.0, same input with TMVP and MMVD, both layers at all five
+// temporal levels. QP 36 and SbTMVP off, then QP 31 and SbTMVP on.
+const TMVP_MIXED: &[u8] = include_bytes!("../vtm-tmvp-mixed.vvc");
+const TMVP_SUBBLOCK: &[u8] = include_bytes!("../vtm-tmvp-subblock.vvc");
 // Same VTM configuration with MMVD enabled. Different synthetic motion
 // drives the enhancement CU to select two ILRPs or an ILRP and an STRP.
 const MMVD_ILRP: &[u8] = include_bytes!("../vtm-mmvd-ilrp.vvc");
@@ -119,6 +123,14 @@ fn vtm_native_samples_and_hashes_match_each_pu_including_hidden_layers() {
             ],
         ),
         (
+            TMVP_MIXED,
+            [64, 96],
+            [
+                "758349c61a3c8a7d132b1ec694290a3a263ea7248b190b8b51629f739a474a9d",
+                "2c90634d8722cad0ffeaa77f737f4a03e20feba1035795a33f517f28d3dd821e",
+            ],
+        ),
+        (
             MMVD_ILRP,
             [64, 96],
             [
@@ -208,7 +220,9 @@ fn vtm_native_samples_and_hashes_match_each_pu_including_hidden_layers() {
                 }
             }
         }
-        if data == TMVP_LOCAL {
+        if data == TMVP_MIXED {
+            assert_eq!(pocs, [vec![0, 4, 2, 1, 3], vec![0, 4, 2, 1, 3]]);
+        } else if data == TMVP_LOCAL {
             assert_eq!(pocs, [vec![0], vec![0, 4, 2, 1, 3]]);
         } else if [MIXED_ILRP, MMVD_ILRP, MMVD_MIXED, MMVD_NATIVE, MMVD_HISTORY].contains(&data) {
             assert_eq!(pocs, [vec![0, 4], vec![0, 4, 2, 1, 3]]);
@@ -407,7 +421,7 @@ fn dependent_temporal_prediction_uses_the_bound_colpic_and_resets_on_a_gap() {
 }
 
 #[test]
-fn mixed_lists_still_reject_a_collocated_picture_without_long_term_marking() {
+fn mixed_lists_reject_a_substituted_collocated_slot() {
     let aus = projected(ILRP);
     let mut order = VvcLayeredOutputOrder::default();
     let first = order.observe_au(&aus[0], &[0, 1]).unwrap();
@@ -417,10 +431,88 @@ fn mixed_lists_still_reject_a_collocated_picture_without_long_term_marking() {
     local.source = VvcReferenceSource::Picture { id: 1, poc: 0 };
     let mut support = LayeredDecodeSupport::default();
     support.advance(&aus[0], &first).unwrap();
-    assert!(matches!(
-        support.advance(&aus[1], &next),
-        Err(DecodeError::Unsupported("dependent layer temporal MVP"))
-    ));
+    let err = support.advance(&aus[1], &next).unwrap_err();
+    assert!(matches!(err, DecodeError::MissingReference), "{err:?}");
+}
+
+#[test]
+fn mixed_temporal_merge_and_amvp_use_the_signalled_inter_layer_slots() {
+    let aus = projected(TMVP_MIXED);
+    let mut order = VvcLayeredOutputOrder::default();
+    let mut decoder = LayeredDecoder::with_block_maps(1 << 20);
+    order.observe_au(&aus[0], &[0, 1]).unwrap();
+    decoder.decode_without_block_maps(&aus[0]).unwrap();
+    // D_BLOCK_STATISTICS_ALL. At POC 4 the upper-layer picture at POC 0
+    // supplies a temporal candidate for L1[0] only. At POC 2 the upper
+    // layer at POC 4 supplies that same vector to L0[2] with zero MVD.
+    for (i, poc, list, slot, col, height) in [(1, 4, 1, 0, 0, 8), (2, 2, 0, 2, 4, 32)] {
+        let base = 2 * i;
+        let batches = order.observe_au(&aus[i], &[base, base + 1]).unwrap();
+        let refs = &batches[1].batch.references[0];
+        assert_eq!(
+            refs.collocated,
+            Some(VvcReferenceSource::Picture {
+                id: base - 1,
+                poc: col
+            })
+        );
+        let binding = &refs.lists[list][slot];
+        assert!(
+            matches!(binding.target,VvcReferenceTarget::InterLayer { layer_id, poc: p } if layer_id.get()==0 && p == poc)
+        );
+        assert_eq!(
+            binding.source,
+            VvcReferenceSource::Picture { id: base, poc }
+        );
+        assert!(binding.scale.unwrap().constraints_active);
+        let pictures = decoder.decode(&aus[i]).unwrap();
+        let pic = pictures[1].as_ref().unwrap();
+        let cu = pic.block_map().unwrap().at(0, 0).unwrap();
+        assert_eq!(
+            (cu.rect.width, cu.rect.height, cu.skip, cu.merge),
+            (16, height, i == 1, i == 1)
+        );
+        let mut expected = [None; 2];
+        expected[list] = Some(Translation {
+            ref_idx: slot as u8,
+            reference: VvcReferenceSource::Picture { id: (), poc },
+            dx_16: 28,
+            dy_16: 0,
+        });
+        assert_eq!(cu.motion, InterMotion::Translational(expected));
+    }
+}
+
+#[test]
+fn actual_subblock_merge_rejects_the_whole_au_and_invalidates_the_history() {
+    let bad = projected(TMVP_SUBBLOCK);
+    let good = projected(TMVP_MIXED);
+    for budget in [0, 1 << 20] {
+        let mut decoder = LayeredDecoder::with_block_maps(budget);
+        // The SPS permits SbTMVP in both pictures. Only the next AU
+        // actually selects subblock merge in the enhancement layer.
+        for au in &bad[..2] {
+            assert_eq!(decoder.decode(au).unwrap().len(), 2);
+        }
+        assert!(matches!(
+            failure(decoder.decode(&bad[2]), Some(1)),
+            DecodeError::Unsupported("mixed inter-layer SbTMVP")
+        ));
+        for i in [3, 2] {
+            assert!(matches!(
+                failure(decoder.decode(&bad[i]), None),
+                DecodeError::MissingReference
+            ));
+        }
+        for au in &good[..2] {
+            decoder.decode_without_block_maps(au).unwrap();
+        }
+        let pictures = decoder.decode(&good[2]).unwrap();
+        assert_eq!(
+            native_sha256(pictures[1].as_ref().unwrap()),
+            "5fc8248badb690c7bd9919a44233168111445f16d043ec52441efe71c49c9ff4"
+        );
+    }
 }
 
 #[test]

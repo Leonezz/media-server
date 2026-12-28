@@ -294,7 +294,7 @@ impl Capture {
                     if wpp_edge {
                         s.wavefront_input(walker, info, references)?
                     } else {
-                        s.mmvd_input(walker, info, references)?
+                        s.inter_input(walker, info, references)?
                     }
                 } else {
                     None

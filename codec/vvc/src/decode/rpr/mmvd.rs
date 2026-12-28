@@ -21,7 +21,7 @@ use oxideav_h266::{
 };
 
 impl Sampler<'_> {
-    pub(in crate::decode) fn mmvd_input<R: Copy>(
+    pub(super) fn mmvd_input<R: Copy>(
         &self,
         walker: &CtuWalker<'_, '_>,
         info: &LeafCuInfo,
@@ -45,7 +45,7 @@ impl Sampler<'_> {
         {
             return Ok(None);
         }
-        let mut field = merge_base(walker, info, refs)?;
+        let mut field = merge_base(walker, info, refs, None)?;
         if !field.pred_flag_l0 || !field.pred_flag_l1 {
             return Ok(None);
         }
@@ -66,16 +66,8 @@ impl Sampler<'_> {
             merge.mmvd_direction_idx,
             self.mmvd_fullpel,
         );
-        field.mv_l0 = add_offset(field.mv_l0, delta, ilrp0);
-        field.mv_l1 = add_offset(field.mv_l1, delta, !ilrp0);
-        field.cu_skip_flag = info.inter.cu_skip_flag;
-        // §8.5.2.1 discards L1 after deriving both offsets.
-        if matches!((info.cb_width, info.cb_height), (4, 8) | (8, 4)) {
-            field.pred_flag_l1 = false;
-            field.mv_l1 = MotionVector::ZERO;
-            field.ref_idx_l1 = -1;
-            field.bcw_idx = 0;
-        }
+        mixed_offsets(&mut field, delta, ilrp0);
+        finish_merge(&mut field, info);
         project(
             walker,
             info,
@@ -221,7 +213,7 @@ fn remove_above_right(
     Ok(true)
 }
 
-fn active<R>(
+pub(super) fn active<R>(
     refs: &VvcSliceReferences<R>,
     list: usize,
     idx: i32,
@@ -253,17 +245,31 @@ fn project<R: Copy>(
         };
         difference(walker, info, &ctx, shift, mv, precision)
     };
+    dispatch(info, field, shift, mvd)
+}
+
+pub(super) fn dispatch(
+    info: &LeafCuInfo,
+    field: MvField,
+    shift: AmvrShift,
+    mvd: impl Fn(RefList, i32, MotionVector) -> Result<MotionVector>,
+) -> Result<Option<(LeafCuInfo, MvField)>> {
     let mut dispatch = *info;
     dispatch.inter.general_merge_flag = false;
     dispatch.inter.non_merge = NonMergeInterData {
-        pred_dir: if field.pred_flag_l1 {
-            InterPredDir::PredBi
-        } else {
-            InterPredDir::PredL0
+        pred_dir: match (field.pred_flag_l0, field.pred_flag_l1) {
+            (true, true) => InterPredDir::PredBi,
+            (true, false) => InterPredDir::PredL0,
+            (false, true) => InterPredDir::PredL1,
+            (false, false) => return Err(DecodeError::InconsistentPicture),
         },
         ref_idx_l0: field.ref_idx_l0,
         ref_idx_l1: field.ref_idx_l1,
-        mvd_l0: mvd(RefList::L0, field.ref_idx_l0, field.mv_l0)?,
+        mvd_l0: if field.pred_flag_l0 {
+            mvd(RefList::L0, field.ref_idx_l0, field.mv_l0)?
+        } else {
+            MotionVector::ZERO
+        },
         mvd_l1: if field.pred_flag_l1 {
             mvd(RefList::L1, field.ref_idx_l1, field.mv_l1)?
         } else {
@@ -287,13 +293,13 @@ fn spatial(walker: &CtuWalker<'_, '_>, info: &LeafCuInfo) -> [SpatialMergeCandid
     )
 }
 
-fn merge_base<R>(
+pub(super) fn merge_base<R>(
     walker: &CtuWalker<'_, '_>,
     info: &LeafCuInfo,
     refs: &VvcSliceReferences<R>,
+    temporal: Option<MvField>,
 ) -> Result<MvField> {
-    // The layered plan excludes temporal MVP for mixed lists. Reuse the
-    // walker's checked spatial-neighbour and history candidates before
+    // Reuse the walker's spatial-neighbour and history candidates before
     // reconstructing this leaf. Both lists retain their original order.
     let spatial = spatial(walker, info);
     let [l0, l1] = refs
@@ -303,7 +309,7 @@ fn merge_base<R>(
     let candidates = build_merge_cand_list_b(
         &spatial,
         walker.cu_tool_flags().max_num_merge_cand,
-        None,
+        temporal,
         Some(walker.hmvp_table()),
         l0.min(l1) as u32,
     );
@@ -313,16 +319,39 @@ fn merge_base<R>(
         .ok_or(DecodeError::InconsistentPicture)
 }
 
+pub(super) fn mixed_offsets(field: &mut MvField, delta: MotionVector, ilrp0: bool) {
+    field.mv_l0 = add_offset(field.mv_l0, delta, ilrp0);
+    field.mv_l1 = add_offset(field.mv_l1, delta, !ilrp0);
+}
+
+pub(super) fn finish_merge(field: &mut MvField, info: &LeafCuInfo) {
+    field.cu_skip_flag = info.inter.cu_skip_flag;
+    // §8.5.2.1 discards L1 after deriving both offsets.
+    if field.pred_flag_l0
+        && field.pred_flag_l1
+        && matches!((info.cb_width, info.cb_height), (4, 8) | (8, 4))
+    {
+        field.pred_flag_l1 = false;
+        field.mv_l1 = MotionVector::ZERO;
+        field.ref_idx_l1 = -1;
+        field.bcw_idx = 0;
+    }
+}
+
 // §8.5.2.2 (488)–(491) clips both components to signed 18-bit precision.
 fn add_offset(base: MotionVector, delta: MotionVector, invert: bool) -> MotionVector {
-    const LIMIT: i32 = 1 << 17;
-    let add = |x: i32, d: i32| {
-        x.saturating_add(if invert { -d } else { d })
-            .clamp(-LIMIT, LIMIT - 1)
-    };
-    MotionVector {
+    let add = |x: i32, d: i32| x.saturating_add(if invert { -d } else { d });
+    clip(MotionVector {
         x: add(base.x, delta.x),
         y: add(base.y, delta.y),
+    })
+}
+
+pub(super) fn clip(mv: MotionVector) -> MotionVector {
+    const LIMIT: i32 = 1 << 17;
+    MotionVector {
+        x: mv.x.clamp(-LIMIT, LIMIT - 1),
+        y: mv.y.clamp(-LIMIT, LIMIT - 1),
     }
 }
 
@@ -355,6 +384,15 @@ fn difference(
                 .copied()
         })
         .unwrap_or(MotionVector::ZERO);
+    checked_delta(mv, mvp, shift, precision)
+}
+
+pub(super) fn checked_delta(
+    mv: MotionVector,
+    mvp: MotionVector,
+    shift: AmvrShift,
+    precision: &'static str,
+) -> Result<MotionVector> {
     let delta = MotionVector {
         x: (mv.x - mvp.x) >> shift.value(),
         y: (mv.y - mvp.y) >> shift.value(),

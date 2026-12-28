@@ -27,6 +27,7 @@ mod filters;
 mod mmvd;
 mod predict;
 mod residual;
+mod temporal;
 
 type Result<T> = std::result::Result<T, DecodeError>;
 
@@ -46,6 +47,7 @@ pub(super) struct Sampler<'a> {
     collocated: [bool; 2],
     joint_sign: bool,
     mmvd_fullpel: bool,
+    col_slot: Option<(usize, usize)>,
     chroma_qps: Vec<Vec<i32>>,
     lmcs: Option<Mapping>,
     scaling: Option<&'a ScalingListData>,
@@ -106,6 +108,7 @@ impl<'a> Sampler<'a> {
             ],
             joint_sign: ph.ph_joint_cbcr_sign_flag,
             mmvd_fullpel: ph.ph_mmvd_fullpel_only_flag,
+            col_slot: au.slices()[0].collocated_reference(au.picture_header()),
             chroma_qps,
             lmcs,
             scaling: aps.scaling,

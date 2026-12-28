@@ -8,6 +8,8 @@ const ILRP: &[u8] = include_bytes!("../../../../codec/vvc/tests/vtm-ilrp.vvc");
 const SCALED_ILRP: &[u8] = include_bytes!("../../../../codec/vvc/tests/vtm-scaled-ilrp.vvc");
 const MIXED_ILRP: &[u8] = include_bytes!("../../../../codec/vvc/tests/vtm-mixed-ilrp.vvc");
 const TMVP_LOCAL: &[u8] = include_bytes!("../../../../codec/vvc/tests/vtm-tmvp-local.vvc");
+const TMVP_MIXED: &[u8] = include_bytes!("../../../../codec/vvc/tests/vtm-tmvp-mixed.vvc");
+const TMVP_SUBBLOCK: &[u8] = include_bytes!("../../../../codec/vvc/tests/vtm-tmvp-subblock.vvc");
 const MMVD_ILRP: &[u8] = include_bytes!("../../../../codec/vvc/tests/vtm-mmvd-ilrp.vvc");
 const MMVD_MIXED: &[u8] = include_bytes!("../../../../codec/vvc/tests/vtm-mmvd-mixed.vvc");
 const MMVD_NATIVE: &[u8] = include_bytes!("../../../../codec/vvc/tests/vtm-mmvd-native.vvc");
@@ -235,6 +237,69 @@ fn temporal_prediction_replays_a_fresh_layer_history_after_a_new_cvs() {
             }
         }
     }
+}
+
+#[test]
+fn mixed_tmvp_replays_actual_slots_and_recovers_after_an_upper_layer_subblock() {
+    use codec_vvc::decode::DecodeError;
+    let s = open("temporal-merge.vvc", [TMVP_SUBBLOCK, TMVP_MIXED].concat());
+    let frames = assemblies(&s).unwrap().frames();
+    assert_eq!(frames.len(), 20);
+    let mut cursor = playback().video();
+    // Merely permitting SbTMVP in the SPS is harmless through POC 4.
+    for i in [1, 3] {
+        assert_eq!(
+            ready(&mut cursor, &s, i),
+            ready(&mut playback().video(), &s, i)
+        );
+    }
+    let rejected = |cursor: &mut VideoCursor, i| {
+        let DecodeState::Undecodable { missing_prereq, .. } = select(cursor, &s, i) else {
+            panic!("expected subblock merge refusal for PU {i}");
+        };
+        assert_eq!(missing_prereq.frame_id(), frames[5].record);
+        assert_eq!(missing_prereq.stage(), "picture.decode");
+        assert!(matches!(
+            yams_diagnostics::find_source::<DecodeError>(&missing_prereq),
+            Some(DecodeError::Unsupported("mixed inter-layer SbTMVP"))
+        ));
+    };
+    for i in [5, 7, 9, 5] {
+        rejected(&mut cursor, i);
+        rejected(&mut playback().video(), i);
+    }
+    // A new CVS reuses both POCs. The selected ILRP is always the base
+    // in this AU, not ColPic, a same-layer picture or the old CVS.
+    for i in [11, 13, 15, 17, 19, 15, 13] {
+        let DecodeState::Ready(image) = select(&mut cursor, &s, i) else {
+            panic!("PU {i}");
+        };
+        assert!(image.picture_hash.as_ref().is_some_and(|h| h.is_verified()));
+        assert_eq!(image.planes, ready(&mut playback().video(), &s, i));
+        let (list, slot, poc) = match i {
+            13 => (1, 0, 4),
+            15 => (0, 2, 2),
+            _ => continue,
+        };
+        let first = image
+            .blocks
+            .as_ref()
+            .unwrap()
+            .coding_units()
+            .unwrap()
+            .visible()
+            .next()
+            .unwrap();
+        assert_eq!((first.skip, first.merge), (i == 13, i == 13));
+        let SpatialMotion::Translational(motion) = first.motion else {
+            panic!()
+        };
+        assert!(motion[1 - list].is_none());
+        let mv = motion[list].unwrap();
+        assert_eq!((mv.slot, mv.poc, mv.dx_16, mv.dy_16), (slot, poc, 28, 0));
+        assert_eq!(mv.source, ReferenceSource::Coded(frames[i - 1].record));
+    }
+    rejected(&mut cursor, 9);
 }
 
 #[test]

@@ -169,10 +169,8 @@ fn plan_inter_layer<S, T: Copy + Eq>(
             return Err(DecodeError::InconsistentPicture);
         }
     }
-    if local && pu.picture_header().ph_temporal_mvp_enabled_flag == Some(true) {
-        if selected.is_some() {
-            return Err(DecodeError::Unsupported("dependent layer temporal MVP"));
-        }
+    let temporal = pu.picture_header().ph_temporal_mvp_enabled_flag == Some(true);
+    if local && temporal {
         // §§7.4.8 and 8.3.6. A different slot can name ColPic in each
         // slice. Use the signalled slot and its exact bound source.
         for (slice, refs) in pu.slices().iter().zip(&batch.references) {
@@ -185,6 +183,20 @@ fn plan_inter_layer<S, T: Copy + Eq>(
                 .ok_or(DecodeError::MissingReference)?;
             if col.scale.is_none_or(|s| s.constraints_active) {
                 return Err(DecodeError::InconsistentPicture);
+            }
+            if selected.is_some() {
+                let seq = pu.config().sequence();
+                if !matches!(col.target, VvcReferenceTarget::ShortTerm(_)) {
+                    return Err(DecodeError::Unsupported("inter-layer collocated picture"));
+                }
+                if seq.subpictures.is_some()
+                    || pu.config().picture().tile_count() != 1
+                    || slice.slice_type() != crate::access::VvcSliceType::B
+                {
+                    return Err(DecodeError::Unsupported(
+                        "mixed inter-layer temporal MVP tools",
+                    ));
+                }
             }
             for entry in refs.lists.iter().flatten().filter(|e| e.active) {
                 check_distance(
@@ -201,19 +213,23 @@ fn plan_inter_layer<S, T: Copy + Eq>(
             ));
         }
         if !decode.sampling.resamples()
-            && pu.config().sequence().sps_mmvd_enabled_flag
+            && (temporal || pu.config().sequence().sps_mmvd_enabled_flag)
             && pu
                 .slices()
                 .iter()
                 .any(|s| s.slice_type() == crate::access::VvcSliceType::B)
         {
-            // §8.5.2.7 needs the actual pair chosen by each MMVD CU,
+            // §§8.5.2.7 and 8.5.2.11 need the actual reference slots,
             // including prerequisites decoded without a block map. With
             // native geometry the sampler verifies the corrected motion
             // and leaves the walker's samples intact.
             if !decode.sampling.shifts().is_empty() || pu.config().sequence().subpictures.is_some()
             {
-                return Err(DecodeError::Unsupported("mixed inter-layer MMVD"));
+                return Err(DecodeError::Unsupported(if temporal {
+                    "mixed inter-layer temporal MVP tools"
+                } else {
+                    "mixed inter-layer MMVD"
+                }));
             }
             // Column row syntax is restricted to independent P slices.
             let rows = super::RowSyntax::Walker;
