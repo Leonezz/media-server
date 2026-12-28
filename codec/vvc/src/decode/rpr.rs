@@ -21,7 +21,7 @@ use oxideav_h266::{
     scaling_list::ScalingListData,
 };
 use predict::{LumaFilter, Prediction, Reference};
-pub(super) use predict::{luma_filter, separable, uni_sample};
+pub(super) use predict::{chroma_filter, luma_filter, separable, uni_sample};
 use residual::Residual;
 pub(super) use residual::{Unit as TransformUnit, max_tb_size};
 mod filters;

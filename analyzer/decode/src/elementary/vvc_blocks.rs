@@ -66,11 +66,12 @@ fn area(r: vvc::Rect) -> BlockRect {
 
 impl Observation {
     /// Bind to the same slice list and POC checked while capturing this CU.
-    pub(super) fn skip_luma(
+    pub(super) fn skip_at(
         &self,
+        plane: vvc::SkipPlane,
         (x, y): (u32, u32),
-    ) -> Option<(vvc::LumaSkip, analyzer_core::SubUnitId, FrameId)> {
-        let skip = self.map.skip_luma_at(x, y)?;
+    ) -> Option<(vvc::Skip, analyzer_core::SubUnitId, FrameId)> {
+        let skip = self.map.skip_at(plane, x, y)?;
         let slice = self.slices.get(skip.slice_index)?;
         let reference = slice
             .source(skip.list, usize::from(skip.motion.ref_idx))?

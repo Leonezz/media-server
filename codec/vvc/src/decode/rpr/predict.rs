@@ -126,6 +126,10 @@ pub(in crate::decode) fn luma_filter(phase: usize, alternative: bool) -> &'stati
     }
 }
 
+pub(in crate::decode) fn chroma_filter(phase: usize) -> &'static [i16; 4] {
+    &CHROMA_NORMAL[phase]
+}
+
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(super) enum LumaFilter {
     Normal,
@@ -267,7 +271,7 @@ impl Axis {
         } else if self.scale > FILTER_1_5 {
             &CHROMA_1_5[phase]
         } else {
-            &CHROMA_NORMAL[phase]
+            chroma_filter(phase)
         }
     }
 }

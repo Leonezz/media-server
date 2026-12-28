@@ -281,7 +281,9 @@ fn video_probes(_codec: &CodecKind, decode: Availability, candidates: bool) -> V
                 probes["trace_model"] = if video.probes == VideoProbes::Av2Blocks {
                     "av2_inactive_bru_copy"
                 } else {
-                    "vvc_unfiltered_uni_skip_luma"
+                    probes["trace_chroma_layouts"] =
+                        json!([analyzer_playback::PlaneLayout::Yuv420]);
+                    "vvc_unfiltered_uni_skip"
                 }
                 .into();
                 probes["max_trace_depth"] = analyzer_playback::dependencies::MAX_DEPTH.into();

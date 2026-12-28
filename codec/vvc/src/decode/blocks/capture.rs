@@ -17,6 +17,7 @@ use super::{
     edges::{SubblockEdges, TileEdges},
 };
 use crate::{
+    VvcChromaFormat,
     access::CodedPicture,
     decode::{
         CHROMA_EDGE, DecodeError, MAX_LUMA_SAMPLES, RowSyntax, backend, check_rows, chroma_bdpcm,
@@ -484,9 +485,15 @@ impl Capture {
                         } else if unit.ctu_address != ctu.ctu_addr_rs {
                             return Err(BlockMapError::Inconsistent);
                         }
-                        unit.skip_depth = builder
-                            .skip_depth
-                            .filter(|_| unit.default_skip_luma(references, weights));
+                        if builder.skip_depth.is_some() {
+                            // The backend also gives monochrome placeholder
+                            // planes a 2x2 footprint. Check the coded format.
+                            let single_420 = info.tree == TreeType::SingleTree
+                                && walker.sps().sps_chroma_format_idc
+                                    == VvcChromaFormat::Yuv420 as u8;
+                            unit.skip_planes =
+                                unit.eligible_planes(references, weights, single_420);
+                        }
                         builder.record(unit, walker.motion_field(), references)
                     });
                     if let Err(error) = recorded {
@@ -762,7 +769,7 @@ fn leaf<R: Copy>(
         mtt_depth: u8::try_from(cu.mtt_depth).map_err(|_| BlockMapError::Inconsistent)?,
         motion,
         hpel_if_idx,
-        skip_depth: None,
+        skip_planes: super::skip::Eligible::None,
     })
 }
 

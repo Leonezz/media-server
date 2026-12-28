@@ -44,7 +44,8 @@ pub enum Operation {
     /// Follow verified prediction inputs at --xy. AV2 supports only
     /// whole-picture inactive BRU copies without display grain. VVC
     /// supports unfiltered, unweighted, single-list translational Skip
-    /// luma without scaling, wraparound or subpicture clipping.
+    /// for Y and 4:2:0 Cb/Cr without scaling, wraparound or subpicture
+    /// clipping. --xy always selects a visible luma position.
     Trace,
     /// Measure 64 bins per visible plane at the source and preview scales.
     Histogram,

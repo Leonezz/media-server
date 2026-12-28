@@ -1,32 +1,50 @@
-//! H.266 V4 §§8.5.6.3.2 and 8.5.6.6.2, Table 27. A verified skip CU
-//! has no residual. A single translational list excludes DMVR, BDOF and
-//! PROF. The picture admission proof excludes in-loop sample changes.
+//! H.266 V4 §§8.5.2.13, 8.5.6.3.2, 8.5.6.3.4 and 8.5.6.6.2, Tables 27, 33.
+//! A verified skip CU has no residual. A single translational list excludes
+//! DMVR, BDOF and PROF. The picture admission proof excludes in-loop filters.
 use super::{BlockMap, CodingUnit, InterMotion, Mode, Translation, VvcReferenceSource};
-use crate::{decode::rpr, output::VvcSliceReferences};
+use crate::{VvcChromaFormat, decode::rpr, output::VvcSliceReferences};
 use oxideav_h266::inter::ExplicitWpTables;
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum Eligible {
+    None,
+    Luma,
+    Yuv420,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SkipPlane {
+    Luma,
+    /// Cb and Cr have the same motion and filter. Supply samples from
+    /// the requested component only.
+    Chroma420,
+}
+
 #[derive(Clone, Copy, Debug)]
-pub struct LumaSkip {
+pub struct Skip {
     pub slice_index: usize,
     pub list: usize,
     pub motion: Translation,
     pub bit_depth: u8,
-    pub hpel_if_idx: u8,
+    /// Only luma has an alternative half-sample interpolation filter.
+    pub hpel_if_idx: Option<u8>,
     point: [u32; 2],
     size: [u32; 2],
 }
 
 #[derive(Clone, Copy, Debug)]
-pub struct LumaTap {
-    /// Requested coordinates before picture-edge extension.
+pub struct SkipTap {
+    /// Requested component coordinates before picture-edge extension.
     pub requested: (i32, i32),
     pub at: (u32, u32),
-    /// Horizontal and vertical Table 27 entries, including zero weights.
+    /// Horizontal and vertical Table 27 or 33 entries, including zero weights.
     pub weights: [i16; 2],
 }
 
 #[derive(Clone, Copy, Debug)]
-pub struct LumaPrediction {
+pub struct SkipPrediction {
+    /// Motion and phase precision in the requested component's sample grid.
+    pub denominator: u8,
     pub phase: [u8; 2],
     pub interpolated: i32,
     pub fractional_bits: u32,
@@ -46,50 +64,93 @@ impl CodingUnit {
         matches!(motion.reference, VvcReferenceSource::Picture { .. }).then_some((list, motion))
     }
 
-    pub(super) fn default_skip_luma<R>(
+    pub(super) fn eligible_planes<R>(
         &self,
         references: &VvcSliceReferences<R>,
         weights: Option<&ExplicitWpTables>,
-    ) -> bool {
+        single_420: bool,
+    ) -> Eligible {
         let Some((list, mv)) = self.skip_motion() else {
-            return false;
+            return Eligible::None;
         };
         // §§7.4.9, 8.5.6.3 and 8.5.6.6.1. A shifted window can have
-        // unit ratios. Chroma-only weights do not affect uni-predicted Y.
-        references.lists[list]
+        // unit ratios. Check the effective scaling of the selected slot.
+        if !references.lists[list]
             .get(usize::from(mv.ref_idx))
             .is_some_and(|r| r.active && r.scale.is_some_and(|s| !s.constraints_active))
-            && weights.is_none_or(|w| {
-                w.entry(list, i32::from(mv.ref_idx))
-                    .is_some_and(|e| !e.luma_flag)
-            })
+        {
+            return Eligible::None;
+        }
+        // The decoder uses explicit chroma composition if either weight
+        // is signalled. Chroma-only weights still use the default Y path.
+        if let Some(weights) = weights {
+            let Some(entry) = weights.entry(list, i32::from(mv.ref_idx)) else {
+                return Eligible::None;
+            };
+            if entry.luma_flag {
+                return Eligible::None;
+            }
+            if entry.chroma_flag {
+                return Eligible::Luma;
+            }
+        }
+        if single_420 {
+            Eligible::Yuv420
+        } else {
+            Eligible::Luma
+        }
     }
 }
 
 impl BlockMap {
-    /// Only a physical, single-list, unweighted same-resolution prediction
-    /// with a proved path to the final luma sample is eligible.
-    pub fn skip_luma_at(&self, x: u32, y: u32) -> Option<LumaSkip> {
-        let unit = self.at(x, y)?;
-        let bit_depth = unit.skip_depth?.get();
+    /// Query coded component coordinates. Only a physical, single-list,
+    /// unweighted same-resolution prediction with a proved path to the
+    /// final component sample is eligible.
+    pub fn skip_at(&self, plane: SkipPlane, x: u32, y: u32) -> Option<Skip> {
+        let bit_depth = self.skip_depth?.get();
+        let (sw, sh) = match plane {
+            SkipPlane::Luma => (1, 1),
+            SkipPlane::Chroma420 => VvcChromaFormat::Yuv420.units(),
+        };
+        let unit = self.at(x.checked_mul(sw)?, y.checked_mul(sh)?)?;
+        let hpel = unit.hpel_if_idx.filter(|&index| index <= 1)?;
+        let hpel_if_idx = match (plane, unit.skip_planes) {
+            (SkipPlane::Luma, Eligible::Luma | Eligible::Yuv420) => Some(hpel),
+            (SkipPlane::Chroma420, Eligible::Yuv420) => None,
+            _ => return None,
+        };
         let (list, motion) = unit.skip_motion()?;
-        Some(LumaSkip {
+        Some(Skip {
             slice_index: unit.slice_index,
             list,
             motion,
             bit_depth,
-            hpel_if_idx: unit.hpel_if_idx.filter(|&index| index <= 1)?,
+            hpel_if_idx,
             point: [x, y],
-            size: [self.coded_width, self.coded_height],
+            size: [self.coded_width / sw, self.coded_height / sh],
         })
     }
 }
 
-impl LumaSkip {
-    /// Supply final DPB samples in coded luma coordinates. Identity axes
-    /// load one position, fractional axes all eight, in row-major order.
+impl Skip {
+    /// Supply final DPB samples in coded component coordinates. Identity axes
+    /// load one position, fractional axes all eight (Y) or four (Cb, Cr).
     /// A missing read rejects the whole operation, including edge taps.
-    pub fn predict(&self, mut read: impl FnMut(LumaTap) -> Option<u16>) -> Option<LumaPrediction> {
+    pub fn predict(&self, read: impl FnMut(SkipTap) -> Option<u16>) -> Option<SkipPrediction> {
+        // (606)–(607): in 4:2:0 both subsampling factors are two. The
+        // numerator stays unchanged in units of 1/32 chroma sample.
+        match self.hpel_if_idx {
+            Some(index) => self.filter(16, |p| rpr::luma_filter(p, index == 1), read),
+            None => self.filter(32, rpr::chroma_filter, read),
+        }
+    }
+
+    fn filter<const N: usize>(
+        &self,
+        denominator: u8,
+        coefficients: impl Fn(usize) -> &'static [i16; N],
+        mut read: impl FnMut(SkipTap) -> Option<u16>,
+    ) -> Option<SkipPrediction> {
         if !(8..=16).contains(&self.bit_depth) {
             return None;
         }
@@ -99,20 +160,28 @@ impl LumaSkip {
             i32::try_from(h.checked_sub(1)?).ok()?,
         ];
         let mv = [self.motion.dx_16, self.motion.dy_16];
-        let phase = mv.map(|v| (v & 15) as u8);
-        let [cx, cy] = phase.map(|p| rpr::luma_filter(usize::from(p), self.hpel_if_idx == 1));
-        let range = |d: usize| if phase[d] == 0 { 3..4 } else { 0..8 };
+        let phase = mv.map(|v| v.rem_euclid(i32::from(denominator)) as u8);
+        let integer = mv.map(|v| v.div_euclid(i32::from(denominator)));
+        let [cx, cy] = phase.map(|p| coefficients(usize::from(p)));
+        let origin = N / 2 - 1;
+        let range = |d: usize| {
+            if phase[d] == 0 {
+                origin..origin + 1
+            } else {
+                0..N
+            }
+        };
         let position = |d: usize, i: usize| {
-            let requested = self.point[d] as i32 + (mv[d] >> 4) + i as i32 - 3;
+            let requested = self.point[d] as i32 + integer[d] + i as i32 - origin as i32;
             let at = requested.clamp(0, limits[d]) as u32;
             (requested, at)
         };
-        let mut taps = [[0u16; 8]; 8];
+        let mut taps = [[0u16; N]; N];
         for j in range(1) {
             let (ry, y) = position(1, j);
             for i in range(0) {
                 let (rx, x) = position(0, i);
-                let sample = read(LumaTap {
+                let sample = read(SkipTap {
                     requested: (rx, ry),
                     at: (x, y),
                     weights: [cx[i], cy[j]],
@@ -126,7 +195,8 @@ impl LumaSkip {
         let depth = u32::from(self.bit_depth);
         let interpolated = rpr::separable(cx, cy, (depth - 8).min(4), |i, j| taps[j][i]);
         let (value, fractional_bits) = rpr::uni_sample(interpolated, depth);
-        Some(LumaPrediction {
+        Some(SkipPrediction {
+            denominator,
             phase,
             interpolated,
             fractional_bits,
@@ -139,12 +209,15 @@ impl LumaSkip {
 mod tests {
     use super::*;
     use oxideav_h266::{
-        inter::{MotionVector, predict_luma_block_hpel},
+        inter::{
+            MotionVector, predict_chroma_block, predict_luma_block_hpel, set_chroma_subsampling,
+        },
         reconstruct::PicturePlane,
     };
 
     #[test]
     fn exact_native_samples_across_integer_half_and_fractional_edge_phases() {
+        set_chroma_subsampling(2, 2);
         for depth in [8, 10, 12, 16] {
             let mut src = PicturePlane::filled_bd(9, 7, 0, depth);
             let mut dst = src.clone();
@@ -152,9 +225,12 @@ mod tests {
                 *sample = ((i * 199 + i * i * 23 + 17) % (1 << depth)) as u16;
             }
             for (x, y) in [(0, 0), (8, 6), (4, 3)] {
-                for (dx, dy) in [(-16, 0), (13, 0), (0, -5), (-8, 8), (-1, -1)] {
-                    for alternative in [false, true] {
-                        let op = LumaSkip {
+                let phases = [(-32, 0), (-16, 0), (13, 0), (0, -5), (-8, 8), (-1, -1)]
+                    .into_iter()
+                    .chain((0..32).map(|p| (p - 32, 31 - p)));
+                for (dx, dy) in phases {
+                    for hpel_if_idx in [Some(0), Some(1), None] {
+                        let op = Skip {
                             slice_index: 0,
                             list: 1,
                             motion: Translation {
@@ -164,7 +240,7 @@ mod tests {
                                 dy_16: dy,
                             },
                             bit_depth: depth as u8,
-                            hpel_if_idx: u8::from(alternative),
+                            hpel_if_idx,
                             point: [x, y],
                             size: [9, 7],
                         };
@@ -184,19 +260,25 @@ mod tests {
                                 )
                             })
                             .unwrap();
-                        let count = |m: i32| if m & 15 == 0 { 1 } else { 8 };
+                        let mv = MotionVector { x: dx, y: dy };
+                        let (mask, width) = if let Some(index) = hpel_if_idx {
+                            predict_luma_block_hpel(&mut dst, x, y, 1, 1, &src, mv, index == 1)
+                                .unwrap();
+                            (15, 8)
+                        } else {
+                            predict_chroma_block(&mut dst, x, y, 1, 1, &src, mv).unwrap();
+                            (31, 4)
+                        };
+                        let count = |m: i32| if m & mask == 0 { 1 } else { width };
                         assert_eq!(taps.len(), count(dx) * count(dy));
-                        predict_luma_block_hpel(
-                            &mut dst,
-                            x,
-                            y,
-                            1,
-                            1,
-                            &src,
-                            MotionVector { x: dx, y: dy },
-                            alternative,
-                        )
-                        .unwrap();
+                        assert_eq!(prediction.denominator, (mask + 1) as u8);
+                        assert_eq!(prediction.phase, [dx, dy].map(|v| (v & mask) as u8));
+                        if taps.iter().any(|t| t.weights.contains(&0)) {
+                            assert!(
+                                op.predict(|t| (!t.weights.contains(&0)).then_some(0))
+                                    .is_none()
+                            );
+                        }
                         assert_eq!(
                             prediction.value,
                             dst.samples[y as usize * dst.stride + x as usize]

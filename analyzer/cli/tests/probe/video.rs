@@ -542,7 +542,8 @@ fn local_block_maps_distinguish_direct_references_from_sample_dependencies() {
             assert_eq!(video["coordinate_space"], "visible_luma");
             assert_eq!(video["trace_model"], "av2_inactive_bru_copy");
         } else {
-            assert_eq!(video["trace_model"], "vvc_unfiltered_uni_skip_luma");
+            assert_eq!(video["trace_model"], "vvc_unfiltered_uni_skip");
+            assert_eq!(video["trace_chroma_layouts"], json!(["Yuv420"]));
         }
         assert_eq!(video["trace"], "available");
         assert_eq!(video["max_trace_depth"], 3);
@@ -637,7 +638,7 @@ fn vvc_trace_uses_the_skip_cus_exact_sixteenth_sample_motion() {
     );
 
     for (input, picture, xy, component) in [
-        (file, "1", "12,104", "cb"),
+        (file, "1", "8,0", "cb"),
         (file, "1", "8,0", "y"),
         (file, "1", "0,0", "y"),
         (
@@ -719,43 +720,135 @@ fn vvc_skip_trace_respects_the_selected_weight_window_and_half_pel_filter() {
 
 #[cfg(feature = "deep-analysis")]
 #[test]
+fn vvc_skip_trace_uses_coded_chroma_positions_and_actual_filter_reads() {
+    fn query<'a>(file: &'a str, xy: &'a str, component: &'a str) -> [&'a str; 9] {
+        [
+            "video",
+            "trace",
+            file,
+            "--picture",
+            "1",
+            "--xy",
+            xy,
+            "--component",
+            component,
+        ]
+    }
+    let file = "../../codec/vvc/tests/vtm-skip-420-crop.vvc";
+    for (component, label, internal, value, first) in [
+        ("cb", "Cb", 6248, 391, [392, 392, 391, 391]),
+        ("cr", "Cr", 9087, 568, [569, 569, 570, 571]),
+    ] {
+        let trace = report(&query(file, "23,5", component));
+        let data = &trace["data"];
+        assert_eq!(data["samples"]["component_xy"], json!([11, 2]));
+        assert_eq!(data["samples"]["value"], value);
+        let node = &data["graph"]["nodes"][0];
+        assert_eq!(node["address"]["component"], label);
+        assert_eq!(node["address"]["at"], json!([16, 5]));
+        assert_eq!(node["value"], value);
+        let op = &node["operations"][0];
+        assert_eq!(op["component"], label);
+        assert_eq!(op["delta"], json!([-56, -24]));
+        assert_eq!(op["denominator"], 32);
+        assert_eq!(op["phase"], json!([8, 8]));
+        assert_eq!(op["interpolated"], internal);
+        assert_eq!(op["fractional_bits"], 4);
+        assert!(op.get("hpel_if_idx").is_none());
+        let reads = op["edges"].as_array().unwrap();
+        assert_eq!(reads.len(), 16);
+        for (i, sample) in first.into_iter().enumerate() {
+            assert_eq!(reads[i]["at"], json!([13 + i, 3]));
+            assert_eq!(reads[i]["value"], sample);
+        }
+        assert_eq!(reads[1]["role"]["fir"], json!([54, -4]));
+        assert_eq!(reads[15]["at"], json!([16, 6]));
+        // One chroma row higher needs coded row 2, outside the crop.
+        probe(&query(file, "23,3", component), 4);
+    }
+    let odd = report(&query(
+        "../../codec/vvc/tests/vtm-affine-prof.vvc",
+        "13,105",
+        "cb",
+    ));
+    let op = &odd["data"]["graph"]["nodes"][0]["operations"][0];
+    assert_eq!(op["delta"], json!([-9, 75]));
+    assert_eq!(op["phase"], json!([23, 11]));
+    assert_eq!(op["edges"][0]["at"], json!([4, 53]));
+    assert_eq!(op["edges"][15]["at"], json!([7, 56]));
+
+    // An alternative half-pel filter on Y still uses Table 33 on Cb.
+    let alt = report(&query(file, "83,11", "cb"));
+    let op = &alt["data"]["graph"]["nodes"][0]["operations"][0];
+    assert_eq!(op["phase"], json!([0, 8]));
+    assert!(op.get("hpel_if_idx").is_none());
+    assert_eq!(op["edges"].as_array().unwrap().len(), 4);
+    assert_eq!(op["edges"][0]["role"]["fir"], json!([64, -4]));
+    let edge = report(&query(
+        "../../codec/vvc/tests/vtm-skip-default.vvc",
+        "24,0",
+        "cr",
+    ));
+    let taps = &edge["data"]["graph"]["nodes"][0]["operations"][0]["edges"];
+    assert_eq!(taps[0]["extended_from"], json!([10, -2]));
+    assert_eq!(taps[1]["extended_from"], json!([10, -1]));
+    assert_eq!(taps[0]["at"], json!([10, 0]));
+    assert_eq!(taps[1]["at"], taps[0]["at"]);
+    let weighted = "../../codec/vvc/tests/vtm-skip-420-weight.vvc";
+    probe(&query(weighted, "63,63", "y"), 0);
+    for component in ["cb", "cr"] {
+        probe(&query(weighted, "63,63", component), 4);
+    }
+}
+
+#[cfg(feature = "deep-analysis")]
+#[test]
 fn vvc_skip_trace_follows_each_actual_producer_until_the_depth_limit() {
     let file = "../../codec/vvc/tests/vtm-skip-chain.vvc";
-    let trace = report(&[
-        "video",
-        "trace",
-        file,
-        "--display",
-        "4",
-        "--xy",
-        "63,63",
-        "--depth",
-        "3",
-        "--require-complete",
-    ]);
-    let nodes = trace["data"]["graph"]["nodes"].as_array().unwrap();
-    assert_eq!(nodes.len(), 4);
-    for (i, node) in nodes.iter().enumerate() {
-        assert_eq!(node["address"]["picture"], 4 - i);
-        assert_eq!(
-            node["address"]["stage"],
-            if i == 0 { "display" } else { "reference" }
-        );
-        assert_eq!(node["value"], 336);
-        let op = &node["operations"][0];
-        assert_eq!(op["picture"], 3 - i);
-        assert_eq!(op["poc"], 3 - i);
-        assert_eq!(op["delta"], json!([0, 0]));
-        assert_eq!(op["edges"].as_array().unwrap().len(), 1);
-        let read = &op["edges"][0];
-        assert_eq!(read["role"], "integer_sample");
-        assert_eq!(read["value"], 336);
-        if i < 3 {
-            assert_eq!(read["link"]["node"], i + 1);
-            assert_eq!(op["producer"], nodes[i + 1]["producer"]);
-            assert_eq!(op["record"], nodes[i + 1]["record"]);
-        } else {
-            assert_eq!(read["link"], "depth_limit_reached");
+    for (component, position, value, denominator) in
+        [("y", 63, 336, 16), ("cb", 31, 413, 32), ("cr", 31, 708, 32)]
+    {
+        let trace = report(&[
+            "video",
+            "trace",
+            file,
+            "--display",
+            "4",
+            "--xy",
+            "63,63",
+            "--component",
+            component,
+            "--depth",
+            "3",
+            "--require-complete",
+        ]);
+        let nodes = trace["data"]["graph"]["nodes"].as_array().unwrap();
+        assert_eq!(nodes.len(), 4);
+        for (i, node) in nodes.iter().enumerate() {
+            assert_eq!(node["address"]["picture"], 4 - i);
+            assert_eq!(
+                node["address"]["stage"],
+                if i == 0 { "display" } else { "reference" }
+            );
+            assert_eq!(node["address"]["at"], json!([position, position]));
+            assert_eq!(node["value"], value);
+            let op = &node["operations"][0];
+            assert_eq!(op["denominator"], denominator);
+            assert_eq!(op["picture"], 3 - i);
+            assert_eq!(op["poc"], 3 - i);
+            assert_eq!(op["delta"], json!([0, 0]));
+            assert_eq!(op["edges"].as_array().unwrap().len(), 1);
+            let read = &op["edges"][0];
+            assert_eq!(read["role"], "integer_sample");
+            assert_eq!(read["value"], value);
+            assert_eq!(read["at"], node["address"]["at"]);
+            if i < 3 {
+                assert_eq!(read["link"]["node"], i + 1);
+                assert_eq!(op["producer"], nodes[i + 1]["producer"]);
+                assert_eq!(op["record"], nodes[i + 1]["record"]);
+            } else {
+                assert_eq!(read["link"], "depth_limit_reached");
+            }
         }
     }
 }

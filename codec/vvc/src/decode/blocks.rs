@@ -10,7 +10,7 @@ mod edges;
 mod skip;
 mod subblocks;
 pub(super) use capture::Capture;
-pub use skip::{LumaPrediction, LumaSkip, LumaTap};
+pub use skip::{Skip, SkipPlane, SkipPrediction, SkipTap};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, thiserror::Error)]
 pub enum BlockMapError {
@@ -89,7 +89,7 @@ pub struct CodingUnit {
     pub hpel_if_idx: Option<u8>,
     // The selected slot, its weight table and picture filters were
     // checked while the slice's actual prediction inputs were available.
-    skip_depth: Option<NonZeroU8>,
+    skip_planes: skip::Eligible,
 }
 
 /// The visible image starts at (crop.x, crop.y) in the coded picture.
@@ -100,6 +100,7 @@ pub struct BlockMap {
     pub coded_height: u32,
     pub ctu_size: u32,
     pub crop: Rect,
+    skip_depth: Option<NonZeroU8>,
     index: Arc<Index>,
 }
 
@@ -316,6 +317,7 @@ impl Builder {
             coded_height: self.height,
             ctu_size: self.ctu,
             crop: self.crop,
+            skip_depth: self.skip_depth,
             index: Arc::new(self.index),
         })
     }
@@ -352,7 +354,7 @@ mod tests {
             mtt_depth: 0,
             motion: InterMotion::NotInter,
             hpel_if_idx: None,
-            skip_depth: None,
+            skip_planes: skip::Eligible::None,
         }
     }
 

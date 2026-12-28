@@ -55,8 +55,8 @@ pub enum Operation {
         slot: u8,
         source_unit: SubUnitId,
     },
-    /// H.266 V4 §8.5.6.3.2. Signed spatial MV and exact phases, without
-    /// rounding the MV to quarter-sample display units.
+    /// H.266 V4 §§8.5.6.3.2, 8.5.6.3.4. The signed delta and phase
+    /// use 1/16 luma or 1/32 4:2:0 chroma sample units.
     VvcSkip {
         slice: usize,
         list: usize,
@@ -64,7 +64,8 @@ pub enum Operation {
         poc: i32,
         delta: [i32; 2],
         denominator: u8,
-        hpel_if_idx: u8,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        hpel_if_idx: Option<u8>,
         phase: [u8; 2],
         interpolated: i32,
         fractional_bits: u32,

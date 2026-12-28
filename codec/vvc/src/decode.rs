@@ -32,8 +32,8 @@ mod recovery;
 mod rpr;
 #[cfg(feature = "decode")]
 pub use blocks::{
-    BlockMap, BlockMapError, CodingUnit, InterMotion, LumaPrediction, LumaSkip, LumaTap, Mode,
-    Rect, Translation,
+    BlockMap, BlockMapError, CodingUnit, InterMotion, Mode, Rect, Skip, SkipPlane, SkipPrediction,
+    SkipTap, Translation,
 };
 #[cfg(feature = "decode")]
 pub use hash::{HashCheck, HashError, HashMethod};

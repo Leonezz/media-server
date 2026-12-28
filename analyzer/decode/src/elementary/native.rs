@@ -34,7 +34,7 @@ pub fn native_samples(
     let record = session.frame(target.record).ok_or(Link::MissingIndex)?;
     if record.codec == analyzer_inputs::codecs::AV2 {
         av2_samples(session, request, target, stop)
-    } else if record.codec == analyzer_inputs::codecs::VVC && request.component == Component::Y {
+    } else if record.codec == analyzer_inputs::codecs::VVC {
         vvc::samples(session, request, target, stop)
     } else {
         Err(Link::Unverified)

@@ -4,7 +4,7 @@ use std::collections::BTreeMap;
 
 use analyzer_core::{AnalysisSession, FrameId, SubUnitId, presentation::PictureId};
 use analyzer_playback::{
-    DecodeState,
+    DecodeState, PlaneLayout,
     dependencies::{
         Link, Point, ReadRole, SampleRead,
         native::{Operation, Request, Sample, Samples},
@@ -12,7 +12,7 @@ use analyzer_playback::{
     model::PictureGeometry,
     reconstruction::Component,
 };
-use codec_vvc::decode::LumaSkip;
+use codec_vvc::decode::{Skip, SkipPlane};
 
 use super::{Picture, PictureTarget, Selection, failed, target, verify};
 use crate::elementary::vvc_blocks::Observation;
@@ -66,6 +66,14 @@ pub(super) fn samples(
     if picture != request.picture {
         return Err(Link::InputMismatch);
     }
+    let component = request.component;
+    let plane = match component {
+        Component::Y => SkipPlane::Luma,
+        Component::Cb | Component::Cr if current.frame.layout() == PlaneLayout::Yuv420 => {
+            SkipPlane::Chroma420
+        }
+        _ => return Err(Link::Unverified),
+    };
     let map = current
         .frame
         .blocks
@@ -76,9 +84,9 @@ pub(super) fn samples(
     let mut result = vec![Err(Link::Unverified); points.len()];
     let mut groups = BTreeMap::new();
     for (index, &at) in points.iter().enumerate() {
-        if current.at(Component::Y, at).is_none() {
+        if current.at(component, at).is_none() {
             result[index] = Err(Link::OutsideCrop);
-        } else if let Some((skip, unit, record)) = map.skip_luma(at) {
+        } else if let Some((skip, unit, record)) = map.skip_at(plane, at) {
             groups
                 .entry(record)
                 .or_insert_with(Vec::new)
@@ -102,7 +110,9 @@ pub(super) fn samples(
         });
         for (index, skip, unit) in group {
             result[index] = match &source {
-                Ok((id, source)) => sample(&current, points[index], skip, unit, *id, source),
+                Ok((id, source)) => {
+                    sample(&current, component, points[index], skip, unit, *id, source)
+                }
                 Err(reason) => Err(*reason),
             };
         }
@@ -112,20 +122,21 @@ pub(super) fn samples(
 
 fn sample(
     current: &Picture,
+    component: Component,
     coded: Point,
-    skip: LumaSkip,
+    skip: Skip,
     unit: SubUnitId,
     reference: PictureId,
     source: &Picture,
 ) -> Result<Sample, Link> {
-    let value = current.at(Component::Y, coded).ok_or(Link::OutsideCrop)?;
+    let value = current.at(component, coded).ok_or(Link::OutsideCrop)?;
     if skip.bit_depth != current.frame.source_bit_depth() {
         return Err(Link::InputMismatch);
     }
     let mut reads = Vec::new();
     let result = skip
         .predict(|tap| {
-            let value = source.at(Component::Y, tap.at)?;
+            let value = source.at(component, tap.at)?;
             let role = match tap.weights {
                 [64, 64] => ReadRole::IntegerSample,
                 [0, _] | [_, 0] => ReadRole::LoadedOnly,
@@ -148,7 +159,7 @@ fn sample(
         slot: skip.motion.ref_idx,
         poc: skip.motion.reference.poc().ok_or(Link::MissingReference)?,
         delta: [skip.motion.dx_16, skip.motion.dy_16],
-        denominator: 16,
+        denominator: result.denominator,
         hpel_if_idx: skip.hpel_if_idx,
         phase: result.phase,
         interpolated: result.interpolated,
