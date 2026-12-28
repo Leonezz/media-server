@@ -458,7 +458,6 @@ fn row_controls_supported<S>(
 ) -> bool {
     !au.config().picture().pps_cu_qp_delta_enabled_flag
         && slice.controls.sh_cu_chroma_qp_offset_enabled_flag != Some(true)
-        && au.picture_header().ph_partition_constraints_override_flag != Some(true)
 }
 
 fn inter_row_tools(config: &VvcConfig) -> bool {

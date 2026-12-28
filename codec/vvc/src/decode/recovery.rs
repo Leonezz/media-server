@@ -205,7 +205,7 @@ impl Recovery {
         self.retain(batch);
         let config = au.config();
         let surface = Surface::new(config);
-        let sps = parse_sps(&unescape_ebsp_to_rbsp(config.sps().payload())).map_err(backend)?;
+        let mut sps = parse_sps(&unescape_ebsp_to_rbsp(config.sps().payload())).map_err(backend)?;
         let pps = parse_pps(&headers::rbsp(au, config.pps(), 0)?).map_err(backend)?;
         if (surface.width, surface.height)
             != (
@@ -224,6 +224,12 @@ impl Recovery {
             return Err(DecodeError::InconsistentPicture);
         }
         let (ph, slices) = parse_headers(au, &sps, &pps, &scan)?;
+        if ph.partition_override.is_some()
+            != (au.picture_header().ph_partition_constraints_override_flag == Some(true))
+        {
+            return Err(DecodeError::InconsistentPicture);
+        }
+        picture_partitions(&mut sps, au.picture_header())?;
         let aps = config
             .aps()
             .iter()
@@ -818,6 +824,76 @@ fn filter_boundaries(
     walker.set_virtual_boundaries(cols, rows);
 }
 
+// §7.4.3.8, equations (82)–(84). Apply only signalled PH fields
+// to this picture's private SPS view, after parsing all headers.
+// The walker and the row reader then derive the same §6.4.1–3 splits.
+// In particular a zero MTT depth omits the BT and TT deltas.
+fn picture_partitions(
+    sps: &mut SeqParameterSet,
+    ph: &crate::access::VvcPictureHeader,
+) -> Result<()> {
+    if ph.ph_partition_constraints_override_flag != Some(true) {
+        return Ok(());
+    }
+    let pc = &mut sps.partition_constraints;
+    for (dst, value) in [
+        (
+            &mut pc.log2_diff_min_qt_min_cb_intra_slice_luma,
+            ph.ph_log2_diff_min_qt_min_cb_intra_slice_luma,
+        ),
+        (
+            &mut pc.max_mtt_hierarchy_depth_intra_slice_luma,
+            ph.ph_max_mtt_hierarchy_depth_intra_slice_luma,
+        ),
+        (
+            &mut pc.log2_diff_max_bt_min_qt_intra_slice_luma,
+            ph.ph_log2_diff_max_bt_min_qt_intra_slice_luma,
+        ),
+        (
+            &mut pc.log2_diff_max_tt_min_qt_intra_slice_luma,
+            ph.ph_log2_diff_max_tt_min_qt_intra_slice_luma,
+        ),
+        (
+            &mut pc.log2_diff_min_qt_min_cb_intra_slice_chroma,
+            ph.ph_log2_diff_min_qt_min_cb_intra_slice_chroma,
+        ),
+        (
+            &mut pc.max_mtt_hierarchy_depth_intra_slice_chroma,
+            ph.ph_max_mtt_hierarchy_depth_intra_slice_chroma,
+        ),
+        (
+            &mut pc.log2_diff_max_bt_min_qt_intra_slice_chroma,
+            ph.ph_log2_diff_max_bt_min_qt_intra_slice_chroma,
+        ),
+        (
+            &mut pc.log2_diff_max_tt_min_qt_intra_slice_chroma,
+            ph.ph_log2_diff_max_tt_min_qt_intra_slice_chroma,
+        ),
+        (
+            &mut pc.log2_diff_min_qt_min_cb_inter_slice,
+            ph.ph_log2_diff_min_qt_min_cb_inter_slice,
+        ),
+        (
+            &mut pc.max_mtt_hierarchy_depth_inter_slice,
+            ph.ph_max_mtt_hierarchy_depth_inter_slice,
+        ),
+        (
+            &mut pc.log2_diff_max_bt_min_qt_inter_slice,
+            ph.ph_log2_diff_max_bt_min_qt_inter_slice,
+        ),
+        (
+            &mut pc.log2_diff_max_tt_min_qt_inter_slice,
+            ph.ph_log2_diff_max_tt_min_qt_inter_slice,
+        ),
+    ] {
+        if let Some(value) = value {
+            *dst = value;
+        }
+    }
+    pc.validate(5 + u32::from(sps.sps_log2_ctu_size_minus5))
+        .map_err(backend)
+}
+
 fn configure_picture(
     walker: &mut CtuWalker<'_, '_>,
     sps: &SeqParameterSet,
@@ -825,38 +901,6 @@ fn configure_picture(
     ph: &PictureHeader,
     aps: ResidualAps<'_>,
 ) -> Result<()> {
-    if let Some(o) = &ph.partition_override {
-        let mut pc = sps.partition_constraints.clone();
-        if ph.ph_intra_slice_allowed_flag {
-            pc.log2_diff_min_qt_min_cb_intra_slice_luma =
-                o.log2_diff_min_qt_min_cb_intra_slice_luma;
-            pc.max_mtt_hierarchy_depth_intra_slice_luma =
-                o.max_mtt_hierarchy_depth_intra_slice_luma;
-            pc.log2_diff_max_bt_min_qt_intra_slice_luma =
-                o.log2_diff_max_bt_min_qt_intra_slice_luma;
-            pc.log2_diff_max_tt_min_qt_intra_slice_luma =
-                o.log2_diff_max_tt_min_qt_intra_slice_luma;
-            if pc.qtbtt_dual_tree_intra_flag {
-                pc.log2_diff_min_qt_min_cb_intra_slice_chroma =
-                    o.log2_diff_min_qt_min_cb_intra_slice_chroma;
-                pc.max_mtt_hierarchy_depth_intra_slice_chroma =
-                    o.max_mtt_hierarchy_depth_intra_slice_chroma;
-                pc.log2_diff_max_bt_min_qt_intra_slice_chroma =
-                    o.log2_diff_max_bt_min_qt_intra_slice_chroma;
-                pc.log2_diff_max_tt_min_qt_intra_slice_chroma =
-                    o.log2_diff_max_tt_min_qt_intra_slice_chroma;
-            }
-        }
-        if ph.ph_inter_slice_allowed_flag {
-            pc.log2_diff_min_qt_min_cb_inter_slice = o.log2_diff_min_qt_min_cb_inter_slice;
-            pc.max_mtt_hierarchy_depth_inter_slice = o.max_mtt_hierarchy_depth_inter_slice;
-            pc.log2_diff_max_bt_min_qt_inter_slice = o.log2_diff_max_bt_min_qt_inter_slice;
-            pc.log2_diff_max_tt_min_qt_inter_slice = o.log2_diff_max_tt_min_qt_inter_slice;
-        }
-        pc.validate(5 + u32::from(sps.sps_log2_ctu_size_minus5))
-            .map_err(backend)?;
-        walker.set_partition_constraints(pc);
-    }
     filter_boundaries(walker, sps, ph, None);
     let wrap = if pps.pps_ref_wraparound_enabled_flag {
         let min_cb = 1
@@ -958,6 +1002,35 @@ fn alf_syntax(
         slice_type: sh.sh_slice_type,
         sh_cabac_init_flag: sh.sh_cabac_init_flag,
     })
+}
+
+#[test]
+fn zero_mtt_depth_keeps_the_sps_binary_and_ternary_size_deltas() {
+    use crate::{VvcAccessUnitAssembler, VvcAnnexB};
+    use bytes::Bytes;
+    use wire_codec::WireDecode;
+
+    let stream = VvcAnnexB::decode_exact(Bytes::from_static(include_bytes!(
+        "../../tests/vtm-wpp-partition-ph.vvc"
+    )))
+    .unwrap();
+    let mut input = VvcAccessUnitAssembler::default();
+    let frame = stream
+        .units()
+        .iter()
+        .filter_map(|unit| input.push(unit.nal.clone(), ()).unwrap())
+        .find(|au| au.picture_header().ph_partition_constraints_override_flag == Some(true))
+        .unwrap();
+    let mut sps = parse_sps(&unescape_ebsp_to_rbsp(frame.config().sps().payload())).unwrap();
+    let mut ph = frame.picture_header().clone();
+    ph.ph_max_mtt_hierarchy_depth_inter_slice = Some(0);
+    ph.ph_log2_diff_max_bt_min_qt_inter_slice = None;
+    ph.ph_log2_diff_max_tt_min_qt_inter_slice = None;
+    picture_partitions(&mut sps, &ph).unwrap();
+    let pc = sps.partition_constraints;
+    assert_eq!(pc.max_mtt_hierarchy_depth_inter_slice, 0);
+    assert_eq!(pc.log2_diff_max_bt_min_qt_inter_slice, 3);
+    assert_eq!(pc.log2_diff_max_tt_min_qt_inter_slice, 3);
 }
 
 #[test]

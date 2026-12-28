@@ -1683,6 +1683,147 @@ fn continuous_rows_do_not_collapse_geometric_motion_into_a_single_translation() 
     assert_eq!(map.at(72, 40).unwrap().motion, InterMotion::Geometric);
 }
 
+// VTM 24.0 random access, AMaxBT=1. A 96x96 embedded PH stream
+// with explicit row lengths and 128x96 separate PHs with implicit
+// lengths. Hash the native planes in decoding order for both.
+const PARTITION_EMBEDDED: &[u8] = include_bytes!("../vtm-wpp-partition-embedded.vvc");
+const PARTITION_PH: &[u8] = include_bytes!("../vtm-wpp-partition-ph.vvc");
+
+#[test]
+fn picture_partition_overrides_are_local_to_the_signalled_wavefront_picture() {
+    for (stream, pocs, trace, pixels) in [
+        (
+            PARTITION_EMBEDDED,
+            &[0, 4, 2, 1, 3][..],
+            "332233c0bd94dcffd1e4097a47e64061326023f028332d2cd55bab479be717ba",
+            "9d9aacd8401e12ebac4873384537b5d0578f2ab2510766cd09b622869db8ba68",
+        ),
+        (
+            PARTITION_PH,
+            &[0, 8, 4, 2, 1, 3, 6, 5, 7],
+            "f9dbfc7b0343cb14ba7545b3d86c7db6c5e1cd4ff616a1c6a531e831f9134457",
+            "d2515f6a0bf48d87f98b31ecc2ef9e2400376a2530dab6d4fa2f31413cf21a45",
+        ),
+    ] {
+        let frames = assemble(stream);
+        let pictures = alongside(stream, BUDGET);
+        assert!(pictures.iter().map(Picture::poc).eq(pocs.iter().copied()));
+        assert_eq!(trace_digest(&pictures[1..], true), trace);
+        let mut hash = Sha256::new();
+        let mut replay = Decoder::with_block_maps(BUDGET);
+        for (au, picture) in frames.iter().zip(&pictures) {
+            let ph = au.picture_header();
+            let overridden = matches!(picture.poc(), 3 | 5 | 7);
+            assert_eq!(
+                au.slices()[0].picture_header.is_some(),
+                stream == PARTITION_EMBEDDED
+            );
+            assert_eq!(ph.ph_partition_constraints_override_flag, Some(overridden));
+            assert_eq!(
+                ph.ph_log2_diff_max_bt_min_qt_inter_slice,
+                overridden.then_some(2)
+            );
+            assert_eq!(
+                au.config()
+                    .sequence()
+                    .sps_log2_diff_max_bt_min_qt_inter_slice,
+                Some(3)
+            );
+            let actual = if overridden {
+                let result = replay.decode(au).unwrap().unwrap();
+                assert_eq!(result.block_map(), picture.block_map());
+                result
+            } else {
+                replay.decode_without_block_map(au).unwrap().unwrap()
+            };
+            same_picture(picture, &actual);
+            assert!(picture.hash_checks().eq([HashCheck::Compared {
+                method: HashMethod::Md5,
+                y: true,
+                chroma: Some([true, true])
+            }]));
+            for plane in 0..3 {
+                for sample in picture.rows(plane).flatten() {
+                    hash.update(sample.to_le_bytes());
+                }
+            }
+        }
+        assert_eq!(format!("{:x}", hash.finalize()), pixels);
+        assert_motion(
+            &pictures[if stream == PARTITION_PH { 5 } else { 4 }],
+            (0, 0),
+            1,
+            0,
+            [144, -48],
+        );
+    }
+}
+
+#[test]
+fn changing_only_the_picture_split_limit_invalidates_the_first_cabac_row() {
+    use codec_vvc::{VvcAnnexB, VvcNaluHeader, access::VvcPictureHeader};
+    use wire_codec::{WireDecode, WireInspectWith};
+
+    let frames = assemble(PARTITION_PH);
+    let stream = VvcAnnexB::decode_exact(bytes::Bytes::from_static(PARTITION_PH)).unwrap();
+    let unit = stream
+        .units()
+        .iter()
+        .filter(|u| u.nal.header().nal_unit_type == VvcNaluType::PhNut)
+        .nth(5)
+        .unwrap();
+    let report =
+        VvcPictureHeader::inspect_bytes_with(unit.nal.payload().clone(), frames[5].config());
+    assert_eq!(&report.parsed.unwrap(), frames[5].picture_header());
+    let span = report
+        .tree
+        .find_by_path("rbsp.ph_log2_diff_max_bt_min_qt_inter_slice")
+        .unwrap()
+        .span;
+    assert_eq!(
+        (span.start.to_wire_bits(), span.end.to_wire_bits()),
+        (22, 25)
+    );
+    // Change only the final bit of ue(v) 011 to 010. DecoderApp
+    // rejects the unchanged CABAC data at the end of its first row.
+    let mut damaged = PARTITION_PH.to_vec();
+    let last = span.end.to_wire_bits() as usize - 1;
+    damaged[unit.nal_range.start + VvcNaluHeader::LEN + last / 8] ^= 0x80 >> (last % 8);
+    let broken = assemble(&damaged);
+    assert_eq!(
+        broken[5]
+            .picture_header()
+            .ph_log2_diff_max_bt_min_qt_inter_slice,
+        Some(1)
+    );
+    for mut decoder in [Decoder::default(), Decoder::with_block_maps(BUDGET)] {
+        for frame in &broken[..5] {
+            decoder.decode_without_block_map(frame).unwrap().unwrap();
+        }
+        let Err(DecodeError::Backend(cause)) = decoder.decode(&broken[5]) else {
+            panic!("unexpected result for a mismatched PH")
+        };
+        assert_eq!(
+            cause.to_string(),
+            "VVC CABAC subset 0 at slice data RBSP byte 0, local CTU row 0"
+        );
+        assert!(matches!(
+            cause.source().unwrap().downcast_ref::<DecodeError>(),
+            Some(DecodeError::Syntax(
+                codec_vvc::VvcCodecError::InvalidField {
+                    field: "end_of_subset_one_bit",
+                    ..
+                }
+            ))
+        ));
+        assert!(matches!(
+            decoder.decode(&frames[6]),
+            Err(DecodeError::MissingReference)
+        ));
+        assert!(decoder.decode(&frames[0]).unwrap().is_some());
+    }
+}
+
 #[test]
 fn row_failure_points_at_the_subset_and_invalidates_the_prediction_chain() {
     let entries = explicit_entries();
