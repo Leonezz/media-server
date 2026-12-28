@@ -886,13 +886,16 @@ impl Parameters {
         }
     }
 
-    /// A CMVS boundary invalidates references even for absent extended layers.
-    pub(super) fn end_multistream(&mut self) -> Av2CodecResult<()> {
-        // The first instruction releases every old stream in decoder order.
-        // Check them all before resetting even one of the old clocks.
+    /// Check all streams before resetting even one of their clocks.
+    pub(super) fn validate_pending_outputs(&self) -> Av2CodecResult<()> {
         self.layers
             .values()
-            .try_for_each(super::output::validate_pending)?;
+            .try_for_each(super::output::validate_pending)
+    }
+
+    /// A CMVS boundary invalidates references even for absent extended layers.
+    pub(super) fn end_multistream(&mut self) -> Av2CodecResult<()> {
+        self.validate_pending_outputs()?;
         self.operating_points.begin_sequence(GLOBAL_XLAYER_ID);
         for layer in self.layers.values_mut() {
             layer.references = Default::default();

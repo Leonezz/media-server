@@ -340,6 +340,31 @@ fn a_closed_key_validates_old_implicit_timecodes_before_replacing_the_clock() {
 }
 
 #[test]
+fn complete_bitstream_checks_the_final_tu_before_releasing_its_timecodes() {
+    let mut a = assembler();
+    a.assemble_external_unit(100, vec![obu(CLOCK), timecode(Some(20), 0), key()])
+        .unwrap();
+    let unit = |clock| {
+        let mut a = a.clone();
+        for (offset, obu) in [(498, obu(&IVF[44..46])), (500, clock), (540, hidden())] {
+            assert!(a.push(offset, obu).unwrap().is_none());
+        }
+        a
+    };
+    let mut cut = unit(timecode(Some(19), 0));
+    assert_clock_regression(cut.clone().finish_bitstream().unwrap_err(), 500);
+    assert!(cut.finish().unwrap().is_some());
+    // The final TU can already have been delivered at a trusted boundary.
+    assert_clock_regression(cut.finish_bitstream().unwrap_err(), 500);
+    let last = unit(timecode(Some(20), 2))
+        .finish_bitstream()
+        .unwrap()
+        .unwrap();
+    assert_eq!(last.frames().len(), 1);
+    assert_eq!(last.frames()[0].timecode().unwrap().seconds_value, 20);
+}
+
+#[test]
 fn a_stream_cut_discards_the_old_queue_but_a_real_delimiter_must_validate_it() {
     let mut a = assembler();
     let first = a
@@ -524,6 +549,7 @@ fn equal_hints_in_one_stream_flush_timecodes_in_embedded_layer_order() {
         .unwrap();
     assert_eq!(pending.frames().len(), 2);
     // Each timestamp would be valid against the earlier key on its own.
+    assert_clock_regression(a.clone().finish_bitstream().unwrap_err(), second_offset);
     let error = a
         .assemble_external_unit(900, vec![seq(), key()])
         .unwrap_err();

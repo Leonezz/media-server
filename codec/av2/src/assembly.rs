@@ -603,4 +603,15 @@ impl Av2TemporalAssembler {
         );
         self.commit(result).map(Some)
     }
+
+    /// Close a complete AV2 bitstream (§§7.1, 7.21.5). Commit the last
+    /// byte-stream TU and validate every pending output timecode (§6.16.7),
+    /// including those of layers absent from this TU. For external units
+    /// this check still applies when there is no remaining TU to return.
+    /// Use [`Self::finish`] for a cut recording or an ordinary TU boundary.
+    pub fn finish_bitstream(mut self) -> Av2CodecResult<Option<Av2TemporalUnit>> {
+        let unit = self.finish()?;
+        self.parameters.validate_pending_outputs()?;
+        Ok(unit)
+    }
 }
