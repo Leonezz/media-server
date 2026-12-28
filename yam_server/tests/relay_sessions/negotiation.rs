@@ -188,6 +188,134 @@ async fn cmaf_method_is_visible_in_the_ingest_request() {
     node.tasks.shutdown().await;
 }
 
+#[tokio::test]
+async fn explicit_cmaf_tracks_do_not_wait_for_the_excluded_config_or_eof() {
+    use codec_common::{
+        FrameType, MediaFrameTimestamp,
+        audio::{AudioConfig, AudioFrameInfo},
+        video::{VideoFrameInfo, VideoFrameUnit, reader::parse_to_nal_units},
+    };
+    use stream_types::{PlaybackOptions, TrackSelection};
+
+    let ivf = include_bytes!("../../../analyzer/inputs/tests/svt-av2.ivf");
+    let key = parse_to_nal_units(&ivf[44..286], VideoCodecCommon::AV2, None).unwrap();
+    let VideoFrameUnit::Av2 { unit } = &key else {
+        unreachable!()
+    };
+    let video = unit.config().unwrap().clone();
+    let audio: AudioConfig = AudioSpecificConfig::parse(&[0x11, 0x90]).unwrap().into();
+    let fmt = audio.audio_format().unwrap();
+
+    for tracks in [TrackSelection::VideoOnly, TrackSelection::AudioOnly] {
+        let origin = Node::new();
+        let mut edge = Node::new();
+        let source = origin
+            .center
+            .publish(PublishRequest::new(
+                PublishProtocol::CmafIngest,
+                stream("in"),
+            ))
+            .await
+            .unwrap();
+        let url = edge.serve("cmaf", "out").await;
+        let push = Push::try_with_options(
+            stream("in"),
+            &url,
+            EndpointOptions {
+                protocol: Some(Protocol::Cmaf),
+                ..Default::default()
+            },
+        )
+        .unwrap()
+        .with_playback(
+            PlaybackOptions::new(tracks, Default::default(), Default::default()).unwrap(),
+        );
+        for frame in [
+            MediaFrame::VideoConfig {
+                timestamp_nano: 0,
+                config: Box::new(video.clone().into()),
+                layer_id: None,
+            },
+            MediaFrame::AudioConfig {
+                timestamp_nano: 0,
+                audio_format: fmt,
+                config: Box::new(audio.clone()),
+            },
+            MediaFrame::Video {
+                frame_info: VideoFrameInfo::new(
+                    VideoCodecCommon::AV2,
+                    FrameType::KeyFrame,
+                    MediaFrameTimestamp::with_timestamp_ms(0),
+                ),
+                payload: key.clone(),
+            },
+            MediaFrame::Audio {
+                frame_info: AudioFrameInfo::new(
+                    AudioCodecCommon::AAC,
+                    FrameType::CodedFrames,
+                    fmt.sample_rate,
+                    fmt.sample_format,
+                    fmt.channels,
+                    0,
+                ),
+                payload: bytes::Bytes::from_static(live::AUDIO_PACKET),
+            },
+        ] {
+            source.send(frame).await.unwrap();
+        }
+        // One sample on each input track cannot reach the fallback frame/byte
+        // limits. Require real media at the HTTP ingest before closing the source.
+        let receive = async {
+            let mut viewer = edge
+                .center
+                .subscribe_when_published(
+                    SubscribeRequest::current(
+                        PlayProtocol::HTTPFMP4,
+                        stream("out"),
+                        Default::default(),
+                    ),
+                    &CancellationToken::new(),
+                )
+                .await
+                .unwrap()
+                .unwrap();
+            loop {
+                let frame = viewer
+                    .recv()
+                    .await
+                    .unwrap()
+                    .expect("CMAF closed before media");
+                if frame.is_metadata() || frame.is_sequence_header() {
+                    continue;
+                }
+                assert_eq!(
+                    frame.video_codec_id(),
+                    tracks.video().then_some(VideoCodecCommon::AV2)
+                );
+                assert_eq!(
+                    frame.audio_codec_id(),
+                    tracks.audio().then_some(AudioCodecCommon::AAC)
+                );
+                break;
+            }
+            viewer.close().await.unwrap();
+            source.close().await.unwrap();
+        };
+        let (report, ()) = timeout(Duration::from_secs(4), async {
+            tokio::join!(
+                Box::pin(push.run(&origin.center, CancellationToken::new())),
+                receive
+            )
+        })
+        .await
+        .unwrap_or_else(|_| panic!("{tracks:?} blocked on an excluded track"));
+        let report = report.unwrap();
+        assert_eq!(report.samples, 1);
+        assert_eq!(report.end, SessionEnd::SourceEnded);
+        tokio::join!(origin.tasks.shutdown(), edge.tasks.shutdown());
+    }
+}
+
 // Observe the actual WHEP HTTP exchanges. Forward all bytes unchanged, including
 // any part of the body already read. Never retain or print credentials or SDP.
 #[derive(Debug, PartialEq, Eq)]

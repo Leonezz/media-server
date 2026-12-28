@@ -157,12 +157,17 @@ impl Push {
                     CmafMethod::Post => HttpMethod::Post,
                     CmafMethod::Put => HttpMethod::Put,
                 };
-                CmafClient::<DefaultHttpBackend>::new(CmafClientConfig {
+                let mut config = CmafClientConfig {
                     ingest_method,
                     ..Default::default()
-                })
-                .push(url, &mut rx, Some(&mut controls))
-                .await?;
+                };
+                // A track excluded by the subscription can never supply a config.
+                let tracks = self.playback.tracks();
+                config.mux.expect_video = tracks.video();
+                config.mux.expect_audio = tracks.audio();
+                CmafClient::<DefaultHttpBackend>::new(config)
+                    .push(url, &mut rx, Some(&mut controls))
+                    .await?;
             }
             Destination::Rtmp(target) => {
                 RtmpClient::default()
