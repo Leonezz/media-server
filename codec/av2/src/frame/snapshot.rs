@@ -19,6 +19,7 @@ enum Step {
     Delta {
         previous: Av2ReferenceSnapshot,
         depth: u8,
+        layers: Option<super::ParameterLayers>,
         known: u16,
         clear: u16,
         set: u16,
@@ -76,6 +77,7 @@ impl Av2ReferenceSnapshot {
         *self = Self(Arc::new(Step::Delta {
             previous: self.clone(),
             depth: depth + 1,
+            layers: after.layers,
             known: after.known,
             clear,
             set,
@@ -95,6 +97,7 @@ impl Av2ReferenceSnapshot {
             Step::Full(full) => state.clone_from(full),
             Step::Delta {
                 previous,
+                layers,
                 known,
                 clear,
                 set,
@@ -102,6 +105,7 @@ impl Av2ReferenceSnapshot {
                 ..
             } => {
                 previous.apply(state);
+                state.layers = *layers;
                 state.known = *known;
                 let mut changed = clear | set;
                 while changed != 0 {

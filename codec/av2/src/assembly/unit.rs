@@ -446,6 +446,7 @@ impl Unit {
                 .check_open_references(config.syntax())
                 .map_err(|e| e.at_frame(record.offset))?;
         }
+        layer.references.bind_parameters(h, &config);
         let info = read_info(
             record,
             &config,
@@ -720,10 +721,12 @@ pub(super) fn assemble(
     // before accepting this TU's parameters, independently per extended
     // layer because access points need not be aligned (§7.4.6).
     let mut unit = Unit::default();
-    parameters.routing.begin_temporal_unit(&obus)?;
+    let renamed = parameters.routing.begin_temporal_unit(&obus)?;
     let ends_previous_multistream = parameters.routing.ends_multistream();
     if ends_previous_multistream {
         parameters.end_multistream()?;
+    } else if !renamed.is_empty() {
+        parameters.remap_streams(&renamed);
     }
     let mut started = [false; GLOBAL_XLAYER_ID as usize];
     let mut has_leading = false;

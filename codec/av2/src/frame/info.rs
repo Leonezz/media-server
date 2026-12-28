@@ -1056,7 +1056,8 @@ impl WireInspectWith<Av2FrameContext<'_>> for Av2FrameInfo {
                 })
             })
             .transpose()?;
-        if sequence.header().xlayer_id() != header.xlayer_id()
+        let layers = super::ParameterLayers::new(header, sequence, multi_frame);
+        if !layers.permitted(ctx.references.and_then(|r| r.layers))
             || header.mlayer_id() > seq.prefix.max_mlayer_id
             || header.tlayer_id() > seq.prefix.max_tlayer_id
             || (matches!(kind, Av2ObuType::Switch | Av2ObuType::RasFrame)

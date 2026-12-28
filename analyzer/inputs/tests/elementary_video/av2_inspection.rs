@@ -413,3 +413,34 @@ fn av2_sef_shows_the_original_producer_and_retains_its_encoded_selector() {
     assert_eq!(hint.value, SyntaxValue::Int(4));
     assert_eq!(show.tree.coverage().opaque_ranges, 0);
 }
+
+#[test]
+fn av2_sef_uses_the_streams_own_reference_map_after_msdo_renumbering() {
+    let bytes = include_bytes!("../../../../codec/av2/tests/data/avm-x-sef.obu");
+    let s = Inputs::from_bytes(
+        "swap.obu",
+        Bytes::from_static(bytes),
+        Some(Path::new("swap.obu")),
+    )
+    .unwrap();
+    let index = assemblies(&s).unwrap();
+    // The producer used X=1, the SEF now uses X=0. The former X=0
+    // producer (#7) has the same dimensions and occupied the same slot.
+    let id = SubUnitId(14);
+    assert_eq!(
+        index.av2_sources(id),
+        Some(&Av2FrameSources::ShowExisting(SubUnitId(8)))
+    );
+    let show = view(&s, EntityAnchor::SubUnit(id));
+    assert_eq!(show.error_message, None);
+    assert!(show.tree.diagnostics.is_empty());
+    let slot = show.tree.find_by_path("frame_to_show_map_idx").unwrap();
+    assert_eq!(slot.span.start, BitPos::from_total_bits(0, 18));
+    assert_eq!(slot.span.end, BitPos::from_total_bits(0, 21));
+    assert_eq!(slot.value, SyntaxValue::UInt(1));
+    assert_eq!(
+        show.tree.node_at_bit(slot.span.start),
+        BitHit::Node(slot.id)
+    );
+    assert_eq!(show.tree.coverage().opaque_ranges, 0);
+}

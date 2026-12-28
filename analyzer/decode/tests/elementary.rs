@@ -352,8 +352,18 @@ fn an_ivf_record_can_contain_a_delimiter_and_the_previous_units_padding() {
 
 #[test]
 fn av2_extended_layers_keep_separate_producers_through_local_restart_and_seek() {
-    let data = include_bytes!("../../../codec/av2/tests/data/avm-x-restart.obu");
-    let s = open("mixed.obu", &data[..]);
+    for data in [
+        &include_bytes!("../../../codec/av2/tests/data/avm-x-restart.obu")[..],
+        // Same streams, first stream changes from X0 to X2 at the
+        // second CLK. It must first release its pending X0 picture.
+        &include_bytes!("../../../codec/av2/tests/data/avm-x-renumber.obu")[..],
+    ] {
+        check_extended_streams(data);
+    }
+}
+
+fn check_extended_streams(data: &'static [u8]) {
+    let s = open("mixed.obu", data);
     let graph = s.presentation();
     assert_eq!(graph.pictures().len(), 8);
     assert_eq!(graph.displays().len(), 8);
@@ -387,7 +397,7 @@ fn av2_extended_layers_keep_separate_producers_through_local_restart_and_seek() 
             assert!(!cold.supports_thumbnail(&s, record));
         }
         match x {
-            0 => digest(&mut color, &frame, 8),
+            0 | 2 => digest(&mut color, &frame, 8),
             1 => {
                 assert_eq!(frame.layout(), PlaneLayout::Monochrome);
                 let y = &frame.planes.as_u8().unwrap()[0];
@@ -402,6 +412,43 @@ fn av2_extended_layers_keep_separate_producers_through_local_restart_and_seek() 
         format!("{:x}", color.finalize()),
         "038487df30918cc2723a53ecdcad1b4462b8fb5c3238e90c752661b5965020e7"
     );
+}
+
+#[test]
+fn av2_extended_layers_follow_the_stream_through_swapped_x_ids() {
+    for (bytes, levels) in [
+        (
+            &include_bytes!("../../../codec/av2/tests/data/avm-x-seek.obu")[..],
+            [16, 191, 62, 16, 63, 16, 64],
+        ),
+        (
+            &include_bytes!("../../../codec/av2/tests/data/avm-x-sef.obu")[..],
+            [16, 191, 16, 191, 62, 191, 63],
+        ),
+    ] {
+        let s = open("swapped.obu", bytes);
+        let graph = s.presentation();
+        assert_eq!(graph.displays().len(), levels.len());
+        let first = graph.action(graph.pictures()[0].producer).unwrap().record;
+        let mut cursor = playback().video();
+        for (event, y) in graph.displays().iter().zip(levels) {
+            let record = graph.action(event.trigger).unwrap().record;
+            assert_eq!(s.nearest_restart_before(record), Some(first));
+            let mut seek = playback().video();
+            let selected = VideoSelection::Display(event.id);
+            let live = ready(cursor.decode_selection(&s, record, selected, || false));
+            let cold = ready(seek.decode_selection(&s, record, selected, || false));
+            let thumb = ready(seek.decode_thumbnail(&s, record, || false));
+            for picture in [live, cold, thumb] {
+                assert_eq!(picture.layout(), PlaneLayout::Monochrome);
+                assert!(picture.planes.as_u8().unwrap()[0].iter().all(|&v| v == y));
+            }
+            if graph.is_explicit_redisplay(event.id) {
+                let producer = graph.picture(event.target.unwrap()).unwrap().producer;
+                assert_eq!(graph.action(producer).unwrap().record.0, 8);
+            }
+        }
+    }
 }
 
 #[test]

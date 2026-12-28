@@ -508,21 +508,39 @@ impl Av2LayerContext {
     }
 
     /// Identify independently accessible layers and sequence boundaries
-    /// before processing this TU's first declaration.
-    pub fn begin_temporal_unit(&mut self, records: &[Av2LocatedObu]) -> Av2CodecResult<()> {
+    /// before processing this TU's first declaration. Returned pairs are
+    /// simultaneous old and new X identifiers for continuing §7.6 streams.
+    pub fn begin_temporal_unit(
+        &mut self,
+        records: &[Av2LocatedObu],
+    ) -> Av2CodecResult<Vec<(u8, u8)>> {
         self.serial = self
             .serial
             .checked_add(1)
             .ok_or_else(|| Problem::UnitLimit.at(records.first().map_or(0, |r| r.offset)))?;
         self.unit = Unit::boundaries(records);
-        if self.unit.closed != 0
+        let mut renamed = Vec::new();
+        if self.unit.access != 0
             && let Some(previous) = self.multistream
         {
             let msdo = records
                 .iter()
                 .find_map(|r| r.obu.msdo())
                 .or_else(|| self.external.msdo().map(Av2LayerSource::operation));
-            self.unit.ends_multistream = previous.ends(msdo, || self.closed_uses_global(records));
+            self.unit.ends_multistream =
+                self.unit.closed != 0 && previous.ends(msdo, || self.closed_uses_global(records));
+            // §7.3.2 permits reassignment without ending the CMVS. The
+            // logical decoder is the array index, including when absent
+            // from this TU. The original parameter OBUs keep their X IDs.
+            if !self.unit.ends_multistream
+                && let (Some(old), Some(new)) = (self.live.msdo(), msdo)
+            {
+                for (a, b) in old.operation().sub_streams.iter().zip(&new.sub_streams) {
+                    if a.sub_xlayer_id != b.sub_xlayer_id {
+                        renamed.push((a.sub_xlayer_id, b.sub_xlayer_id));
+                    }
+                }
+            }
         }
         if !self.unit.ends_multistream
             && let Some(previous) = self.multistream
@@ -533,9 +551,24 @@ impl Av2LayerContext {
             && self.unit.leading == 0
             && !self.live.layers.iter().any(|ns| ns.regular.is_some())
         {
-            return Ok(());
+            return Ok(renamed);
         }
         let bank = Arc::make_mut(&mut self.live);
+        if !renamed.is_empty() {
+            // Read from one pre-update image so swaps never alias a slot.
+            let saved = bank.layers.clone();
+            let counts = self.unit.embedded;
+            for &(old, _) in &renamed {
+                let i = usize::from(old);
+                bank.layers[i] = self.external.layers[i].clone();
+                self.unit.embedded[i] = 0;
+            }
+            for &(old, new) in &renamed {
+                let (i, j) = (usize::from(old), usize::from(new));
+                bank.layers[j] = saved[i].clone();
+                self.unit.embedded[j] = counts[i];
+            }
+        }
         if self.unit.ends_multistream {
             for ns in &mut bank.layers {
                 ns.enter(false);
@@ -566,7 +599,7 @@ impl Av2LayerContext {
         if self.unit.access != 0 && (bank.msdo().is_some() || self.external.msdo().is_some()) {
             bank.scope_mut(GLOBAL).msdo = self.external.msdo().cloned();
         }
-        Ok(())
+        Ok(renamed)
     }
 
     /// Apply a declaration at its actual input position. A sequence header

@@ -51,7 +51,7 @@ use wire_codec::{BitCursor, WireSchema};
 
 pub(crate) const MAX_MFH_NUM: u8 = 16;
 
-/// Syntax state for one extended layer. Only a completed picture may replace
+/// Syntax state for one §7.6 stream. Only a completed picture may replace
 /// reference slots. Unknown history (e.g. a mid-stream join) is distinct from
 /// a known, empty reference map at the beginning of a coded video sequence.
 #[derive(Debug, Default, Clone, PartialEq, Eq)]
@@ -59,6 +59,41 @@ pub struct Av2ReferenceState {
     slots: [Option<ReferencePicture>; references::NUM_REF_FRAMES],
     known: u16,
     open_refresh: Option<OpenRefresh>,
+    // Only the assembler can establish that an older physical declaration
+    // still belongs to this stream after the X labels have been reassigned.
+    layers: Option<ParameterLayers>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct ParameterLayers {
+    current: u8,
+    sequence: u8,
+    multi: Option<u8>,
+}
+
+impl ParameterLayers {
+    fn new(
+        h: crate::obu::Av2ObuHeader,
+        seq: &crate::obu::Av2Obu,
+        mfh: Option<&crate::obu::Av2Obu>,
+    ) -> Self {
+        let current = h.xlayer_id();
+        Self {
+            current,
+            sequence: seq.header().xlayer_id(),
+            multi: mfh
+                .map(|m| m.header().xlayer_id())
+                .filter(|&x| x != current),
+        }
+    }
+
+    fn permitted(self, bound: Option<Self>) -> bool {
+        if self.current != self.sequence || self.multi.is_some() {
+            bound == Some(self)
+        } else {
+            bound.is_none_or(|previous| previous.current == self.current)
+        }
+    }
 }
 
 /// While leading frames are being decoded, remember what will still be

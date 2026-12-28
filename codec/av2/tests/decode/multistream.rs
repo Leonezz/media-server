@@ -113,3 +113,94 @@ fn a_later_stream_can_join_without_discarding_the_first_reference_map() {
         assert_eq!(format!("{:x}", Sha256::digest(frames.concat())), expected);
     }
 }
+
+// AVM 1.0.0, 128×96 monochrome lossless. MSDO changes [0, 1] to
+// [1, 0] at a CLK for stream 0. Both original sequence headers are
+// identical, so confusing the two histories silently changes pixels.
+#[test]
+fn a_renumbered_stream_keeps_its_pixels_and_original_declarations() {
+    let data = include_bytes!("../data/avm-x-swap.obu");
+    let units = assemble(data, &[(0, data.len())]);
+    assert_eq!(units.len(), 5);
+    let mut decoder = Decoder::default();
+    let mut pixels = Vec::new();
+    for unit in &units {
+        for i in 0..unit.frames().len() {
+            let picture = decoder.decode_frame(unit, i).unwrap().unwrap();
+            let bytes = grain::visible_bytes(&picture);
+            assert_eq!(bytes, vec![bytes[0]; 128 * 96]);
+            pixels.push(bytes[0]);
+        }
+    }
+    assert_eq!(pixels, [16, 191, 16, 191, 62, 191, 63]);
+    let frame = &units[3].frames()[0];
+    assert_eq!(frame.header().xlayer_id(), 0);
+    assert_eq!(frame.config().sequence_offset(), 52);
+    assert_eq!(frame.config().sequence().header().xlayer_id(), 1);
+    assert_eq!(frame.config().content_offset(), Some(76));
+}
+
+#[test]
+fn repeated_declarations_use_the_stream_identity_and_keep_their_new_offsets() {
+    use codec_av2::{assembly::Av2AssemblyError, errors::Av2CodecError};
+    let data = include_bytes!("../data/avm-x-swap.obu");
+    // Stream 1 is now X=0. Repeat its sequence and the original CI from
+    // X=1 (with the extension byte removed) just before its next picture.
+    let insert = 176;
+    let seq = &data[11..34];
+    let ci = [3, 0x60, 0x60, 0x44];
+    let repeated = [&data[..insert], seq, &ci, &data[insert..]].concat();
+    let units = assemble(&repeated, &[(0, repeated.len())]);
+    let frame = &units[3].frames()[0];
+    assert_eq!(frame.stream_id(), 1);
+    assert_eq!(frame.config().sequence_offset(), insert);
+    assert_eq!(frame.config().content_offset(), Some(insert + seq.len()));
+    let mut decoder = Decoder::default();
+    let mut levels = Vec::new();
+    for unit in &units {
+        for i in 0..unit.frames().len() {
+            let picture = decoder.decode_frame(unit, i).unwrap().unwrap();
+            levels.push(grain::visible_bytes(&picture)[0]);
+        }
+    }
+    assert_eq!(levels, [16, 191, 16, 191, 62, 191, 63]);
+
+    // The previous X=0's CI must not be accepted as a repetition.
+    let invalid = [&data[..insert], &data[34..38], &data[insert..]].concat();
+    let mut parser = Av2TemporalAssembler::default();
+    let mut offset = 0;
+    let result = Av2ObuStream::decode_exact(invalid.as_slice())
+        .unwrap()
+        .obus
+        .into_iter()
+        .try_for_each(|obu| {
+            let n = obu.encoded_len();
+            parser.push(offset, obu)?;
+            offset += n;
+            Ok(())
+        });
+    assert!(
+        matches!(result, Err(Av2CodecError::Assembly {
+        offset, problem: Av2AssemblyError::ContentChange(0), ..
+    }) if offset == insert),
+        "{result:?}"
+    );
+}
+
+#[test]
+fn a_reused_x_id_does_not_make_a_partial_restart_seekable() {
+    let data = include_bytes!("../data/avm-x-seek.obu");
+    let units = assemble(data, &[(0, data.len())]);
+    assert_eq!(units.len(), 5);
+    assert!(units[0].is_closed_random_access());
+    assert!(units[1..].iter().all(|tu| !tu.is_closed_random_access()));
+    let mut decoder = Decoder::default();
+    let mut pixels = Vec::new();
+    for unit in &units {
+        for i in 0..unit.frames().len() {
+            let picture = decoder.decode_frame(unit, i).unwrap().unwrap();
+            pixels.push(grain::visible_bytes(&picture)[0]);
+        }
+    }
+    assert_eq!(pixels, [16, 191, 62, 16, 63, 16, 64]);
+}

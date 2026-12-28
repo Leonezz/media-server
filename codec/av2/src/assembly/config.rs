@@ -297,8 +297,11 @@ impl Av2FrameConfig {
         self.content_interpretation()?.color()
     }
 
-    pub(crate) fn same_sequence(&self, other: &Self) -> bool {
-        same_parameter(&self.sequence, &other.sequence)
+    /// After routing by §7.6, a repeated sequence header may name the
+    /// same stream using a different X identifier. Retain both originals.
+    pub(crate) fn same_stream_sequence(&self, other: &Self) -> bool {
+        Arc::ptr_eq(&self.sequence, &other.sequence)
+            || self.sequence.obu.payload() == other.sequence.obu.payload()
     }
 
     /// Changes to the signalled interpretation also change the media
@@ -312,7 +315,7 @@ impl Av2FrameConfig {
     /// Compare only the sequence and MFH. Container bindings that map CI to
     /// separate properties must check those properties independently.
     pub fn same_coding_parameters(&self, other: &Self) -> bool {
-        self.same_sequence(other)
+        same_parameter(&self.sequence, &other.sequence)
             && match (&self.multi_frame, &other.multi_frame) {
                 (Some(a), Some(b)) => same_parameter(a, b),
                 (None, None) => true,
@@ -835,9 +838,26 @@ impl Parameters {
             .bind(record, seq, info, first, external)
     }
 
+    /// §7.6. Move the complete decoder state, including dormant parameter
+    /// slots and pending outputs. A permutation must read all old entries
+    /// before writing the first destination.
+    pub(super) fn remap_streams(&mut self, renamed: &[(u8, u8)]) {
+        let moved: Vec<_> = renamed
+            .iter()
+            .map(|&(old, new)| (new, self.layers.remove(&old)))
+            .collect();
+        for (new, layer) in moved {
+            if let Some(layer) = layer {
+                self.layers.insert(new, layer);
+            } else {
+                self.layers.remove(&new);
+            }
+        }
+    }
+
     /// A CMVS boundary invalidates references even for absent extended layers.
     pub(super) fn end_multistream(&mut self) -> Av2CodecResult<()> {
-        // The first instruction releases every old stream in X order.
+        // The first instruction releases every old stream in decoder order.
         // Check them all before resetting even one of the old clocks.
         self.layers
             .values()

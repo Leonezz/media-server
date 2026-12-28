@@ -487,11 +487,12 @@ impl Av2SequenceHeader {
         }
     }
 
+    /// M/T dependencies inside an already selected §7.6 decoder context.
+    /// X identifiers on retained sources may predate an MSDO reassignment.
     pub(crate) fn allows_reference(&self, current: Av2ObuHeader, reference: Av2ObuHeader) -> bool {
         let m = current.mlayer_id();
         let t = current.tlayer_id();
-        current.xlayer_id() == reference.xlayer_id()
-            && m <= self.prefix.max_mlayer_id
+        m <= self.prefix.max_mlayer_id
             && t <= self.prefix.max_tlayer_id
             && self.embedded_dependencies(m) & (1 << reference.mlayer_id()) != 0
             && self.temporal_dependencies(m, t) & (1 << reference.tlayer_id()) != 0

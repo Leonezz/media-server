@@ -132,7 +132,7 @@ impl<T> Av2OutputOrder<T> {
     /// empty without dropping another stream's proven releases. Returns None
     /// if no layer of the TU can be tracked and no prior release is known.
     /// At a confirmed §7.3.2 boundary the old sequence's outstanding outputs
-    /// belong to the first instruction's `before`, ordered by extended layer
+    /// belong to the first instruction's `before`, ordered by stream ID
     /// then by its own display positions. These proven releases survive even
     /// if the new sequence cannot be tracked.
     pub fn observe_unit(
@@ -159,10 +159,10 @@ impl<T> Av2OutputOrder<T> {
             .chunk_by(|a, b| a.header().xlayer_id() == b.header().xlayer_id())
         {
             let first = frames.first()?;
-            let x = first.header().xlayer_id();
+            let stream = first.stream_id();
             let start = result.len();
-            if self.layers.contains_key(&x) || starts_interval(first) {
-                let layer = self.layers.entry(x).or_default();
+            if self.layers.contains_key(&stream) || starts_interval(first) {
+                let layer = self.layers.entry(stream).or_default();
                 for (i, frame) in frames.iter().enumerate() {
                     // Conflicts already fail assembly. A partial caller
                     // history cannot establish any additional releases.
@@ -175,7 +175,7 @@ impl<T> Av2OutputOrder<T> {
             if result.len() == start + frames.len() {
                 tracked = true;
             } else {
-                self.layers.remove(&x);
+                self.layers.remove(&stream);
                 result.truncate(start);
                 result.resize_with(start + frames.len(), Av2ImplicitOutputs::empty);
             }

@@ -107,6 +107,15 @@ impl Av2LayerSelection {
         self.msdo.as_ref()
     }
 
+    pub(crate) fn stream_id(&self, x: u8) -> u8 {
+        self.msdo().map_or(x, |source| {
+            source
+                .operation()
+                .stream_index(x)
+                .expect("validated MSDO membership")
+        })
+    }
+
     pub(super) fn sources(&self) -> impl Iterator<Item = &Av2LayerSource> {
         [
             self.global(),
@@ -236,11 +245,10 @@ impl Av2LayerSelection {
             if let Some(g) = self.global_record() {
                 g.validate_msdo(msdo)?;
             }
-            let sub = msdo
-                .sub_streams
-                .iter()
-                .find(|s| s.sub_xlayer_id == x)
+            let index = msdo
+                .stream_index(x)
                 .ok_or_else(|| Av2CodecError::invalid("sub_xlayer_id", x))?;
+            let sub = &msdo.sub_streams[usize::from(index)];
             let p = &seq.prefix;
             if p.seq_profile_idc.as_u8() > sub.sub_stream_max_profile.as_u8() {
                 return Err(Av2CodecError::invalid(

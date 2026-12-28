@@ -87,7 +87,7 @@ pub fn check_unit(unit: &Av2TemporalUnit) -> Result<(), DecodeError> {
 }
 
 /// Feature-independent admission for an entire reconstruction chain. Each
-/// X layer keeps its reservation even in temporal units where it is absent.
+/// §7.6 stream keeps its reservation even in temporal units where it is absent.
 pub struct ReconstructionHistory {
     position: Av2AssemblyPosition,
     reservations: [u64; GLOBAL_XLAYER_ID as usize],
@@ -100,9 +100,9 @@ fn streams(unit: &Av2TemporalUnit) -> impl Iterator<Item = &[Av2CodedFrame]> {
 
 fn restarting_layers(unit: &Av2TemporalUnit) -> u32 {
     streams(unit)
-        .map(|layer| layer[0].header())
-        .filter(|h| h.obu_type == Av2ObuType::ClosedLoopKey)
-        .fold(0, |mask, h| mask | (1 << h.xlayer_id()))
+        .map(|layer| &layer[0])
+        .filter(|f| f.header().obu_type == Av2ObuType::ClosedLoopKey)
+        .fold(0, |mask, f| mask | (1 << f.stream_id()))
 }
 
 impl ReconstructionHistory {
@@ -143,7 +143,7 @@ impl ReconstructionHistory {
         }
         for layer in streams(unit) {
             let first = &layer[0];
-            let x = usize::from(first.header().xlayer_id());
+            let x = usize::from(first.stream_id());
             if require_start
                 && reservations[x] == 0
                 && first.header().obu_type != Av2ObuType::ClosedLoopKey
@@ -152,7 +152,7 @@ impl ReconstructionHistory {
             }
             let other = reservations.iter().sum::<u64>() - reservations[x];
             for frame in layer {
-                if !first.config().same_sequence(frame.config()) {
+                if !first.config().same_stream_sequence(frame.config()) {
                     return Err(DecodeError::Unsupported(
                         "multiple sequences within an extended layer",
                     ));
@@ -727,7 +727,7 @@ impl Decoder {
         {
             return Err(DecodeError::MissingReference);
         }
-        let x = frame.header().xlayer_id();
+        let x = frame.stream_id();
         self.layers
             .entry(x)
             .or_default()
@@ -780,7 +780,7 @@ impl LayerDecoder {
         } else if !self
             .sequence
             .as_ref()
-            .is_some_and(|s| s.same_sequence(frame.config()))
+            .is_some_and(|s| s.same_stream_sequence(frame.config()))
         {
             return Err(DecodeError::Unsupported(
                 "sequence change without a closed key",

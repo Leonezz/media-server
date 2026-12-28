@@ -3,6 +3,47 @@
 use super::*;
 use wire_codec::SyntaxTree;
 
+#[test]
+fn simultaneous_renumbering_and_closed_keys_replace_every_live_stream() {
+    // AVM 1.0.0 --num-streams=2. Stream 0/1 use X 0/1, then X 1/2.
+    // Both restart in TU 2. The old X=0 must not be counted as absent.
+    let data = include_bytes!("../data/avm-x-closed.obu");
+    let units = assemble_records(data, &[(0, data.len())]);
+    assert_eq!(units.len(), 5);
+    for (i, unit) in units.iter().enumerate() {
+        assert_eq!(unit.is_closed_random_access(), matches!(i, 0 | 2));
+        assert!(!unit.ends_previous_multistream());
+        assert_eq!(unit.frames().len(), 2);
+        for (j, frame) in unit.frames().iter().enumerate() {
+            assert_eq!(frame.stream_id(), j as u8);
+            assert_eq!(frame.header().xlayer_id(), j as u8 + u8::from(i >= 2));
+        }
+    }
+}
+
+#[test]
+fn unbound_context_cannot_reuse_another_extended_layers_parameters_or_history() {
+    let units = assemble_fixture();
+    let key = &units[0].frames()[0];
+    let mut state = Av2ReferenceState::default();
+    state.observe(key, true);
+    let other = in_extended_layer(regular(), 1);
+    let seq = seq();
+    let other_seq = in_extended_layer(seq.clone(), 1);
+    for sequence in [&seq, &other_seq] {
+        let ctx = Av2FrameContext {
+            header: other.header(),
+            sequence,
+            multi_frame: None,
+            references: Some(&state),
+            first_picture_in_tu: true,
+        };
+        let report = Av2FrameInfo::inspect_bytes_with(other.payload().clone(), ctx);
+        assert!(report.parsed.is_err());
+        assert!(!report.tree.diagnostics.is_empty());
+    }
+}
+
 fn assert_partition(tree: &SyntaxTree, len: usize) {
     assert_eq!(tree.coverage().opaque_ranges, 0);
     assert!(tree.diagnostics.is_empty() && !tree.output_budget_exhausted);

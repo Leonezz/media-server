@@ -29,7 +29,8 @@ pub enum Av2FrameSources<T> {
 }
 
 /// Associates application IDs with the codec's reference buffers. Keep one
-/// instance per extended layer and reset it on a gap or failed assembly.
+/// instance per `frame.stream_id()` and reset it on a gap, failed assembly
+/// or coded multistream sequence boundary.
 #[derive(Debug, Clone)]
 pub struct Av2ReferenceSources<T> {
     state: Av2ReferenceState,
@@ -48,6 +49,25 @@ impl<T> Default for Av2ReferenceSources<T> {
 }
 
 impl<T> Av2ReferenceSources<T> {
+    /// Like `snapshot`, with the current frame's validated §7.6 mapping.
+    /// The declaration offsets and OBU headers themselves never change.
+    pub fn snapshot_for(&mut self, frame: &Av2CodedFrame) -> Av2ReferenceSnapshot {
+        let layers = super::ParameterLayers::new(
+            frame.header(),
+            frame.config().sequence(),
+            frame.config().multi_frame(),
+        );
+        // A fresh, local frame needs no mapping. Its initial snapshot
+        // still represents the unknown history before the first picture.
+        if self.state.layers != Some(layers)
+            && (self.state.layers.is_some() || !layers.permitted(None))
+        {
+            self.state.layers = Some(layers);
+            self.snapshot = None;
+        }
+        self.snapshot()
+    }
+
     pub fn reset(&mut self) {
         *self = Self::default();
     }
@@ -189,6 +209,18 @@ pub(crate) struct BridgeSource {
 }
 
 impl Av2ReferenceState {
+    pub(crate) fn bind_parameters(
+        &mut self,
+        header: Av2ObuHeader,
+        config: &crate::assembly::Av2FrameConfig,
+    ) {
+        self.layers = Some(super::ParameterLayers::new(
+            header,
+            config.sequence(),
+            config.multi_frame(),
+        ));
+    }
+
     /// §7.4.4 checks which pictures survive until the first regular frame
     /// in a *later* TU, before prepare() invalidates the old reference map.
     pub(crate) fn check_open_references(&self, seq: &Av2SequenceHeader) -> Av2CodecResult<()> {
@@ -279,7 +311,7 @@ impl Av2ReferenceState {
     }
 
     /// Track a completed assembler frame for a subsequent contextual inspection.
-    /// Each extended layer uses a separate state. Discard it on discontinuity.
+    /// Use one state per `frame.stream_id()`. Discard it on discontinuity.
     pub fn observe(&mut self, frame: &Av2CodedFrame, first_picture_in_tu: bool) {
         self.prepare_frame(frame, first_picture_in_tu);
         self.commit_frame(frame, first_picture_in_tu);
@@ -370,6 +402,7 @@ impl Av2ReferenceState {
     }
 
     fn prepare_frame(&mut self, frame: &Av2CodedFrame, first_picture_in_tu: bool) -> u16 {
+        self.bind_parameters(frame.header(), frame.config());
         self.prepare(
             frame.config().syntax(),
             frame.header(),

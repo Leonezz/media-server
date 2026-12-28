@@ -828,10 +828,11 @@ impl AssemblyIndex {
             if i == 0 {
                 history.last = Some((tu.position(), producer));
             }
-            let layer = frame.header().xlayer_id();
-            let state = history.sources.entry(layer).or_default();
-            self.av2_snapshots.insert(producer, state.snapshot());
-            let mask = 1u32 << layer;
+            let stream = frame.stream_id();
+            let state = history.sources.entry(stream).or_default();
+            self.av2_snapshots
+                .insert(producer, state.snapshot_for(frame));
+            let mask = 1u32 << stream;
             if let Some(sources) = state.observe(frame, layers & mask == 0, producer) {
                 self.av2_sources.insert(producer, sources);
             }

@@ -185,6 +185,14 @@ impl Av2CodedFrame {
         self.header
     }
 
+    /// §7.6 decoder context within this coded multistream video sequence.
+    /// An MSDO can reassign the on-wire X identifiers at a random access
+    /// point. Its sub-stream indices, including absent streams, stay stable.
+    pub fn stream_id(&self) -> u8 {
+        let x = self.header.xlayer_id();
+        self.layer_selection().map_or(x, |s| s.stream_id(x))
+    }
+
     /// Indices in the owning TU from first frame-bearing OBU through the last
     /// continuation, including any interleaved padding. Source ranges stay separate.
     pub fn obu_range(&self) -> Range<usize> {
