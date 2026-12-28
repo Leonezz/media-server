@@ -88,12 +88,21 @@ impl References<'_> {
         let direction = source.direction;
         let result = match (*self, direction) {
             (Self::Previous(past), Direction::Forward) => past,
-            (Self::FirstOnly(parity), Direction::Forward) => {
-                if !first(parity) {
-                    return Err(crate::error::invalid("I/P field prediction", parity as u8));
+            (Self::FirstOnly(allowed), Direction::Forward) => match source.scan {
+                Scan::Field(requested) if requested == allowed => Some(current),
+                Scan::Field(requested) => {
+                    return Err(crate::error::invalid(
+                        "I/P field prediction",
+                        requested as u8,
+                    ));
                 }
-                Some(current)
-            }
+                Scan::Frame => {
+                    return Err(crate::error::invalid(
+                        "I/P picture_structure",
+                        u8::from(crate::h262::codes::PictureStructure::Frame),
+                    ));
+                }
+            },
             (Self::Second { parity, previous }, Direction::Forward) => {
                 if first(parity) {
                     Some(current)

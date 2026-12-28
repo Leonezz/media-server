@@ -74,6 +74,33 @@ fn closed_or_broken_groups_drop_past_predictions_but_open_repeats_keep_them() {
     }
 }
 
+// §6.1.1.6 requires the same display extension at every repeat when
+// initially present. Do not carry metadata or references across a change.
+#[test]
+fn repeated_display_extension_must_match_including_its_presence() {
+    let cfg = config(16, 16, true, 1);
+    let display = |w| bits(0xb5, &[(4, 2), (3, 5), (1, 0), (14, w), (1, 1), (14, 16)]);
+    let original = display(16);
+    let mut d = Decoder::default();
+    let i = decode(&mut d, &[&cfg, &original, I, IC, FIRST]).unwrap();
+    let copy = payload(1, "00001 0 1 001 1 1");
+    for replacement in [&[][..], &display(14)] {
+        missing(
+            decode(&mut d, &[&cfg, replacement, P, PC, &copy]),
+            "mpeg_video.missing_reference",
+        );
+    }
+    let p = decode(&mut d, &[&cfg, &original, P, PC, &copy]).unwrap();
+    same_picture(&i, &p);
+    assert_eq!(p.display().unwrap().display_horizontal_size, 16);
+    let reset = decode(&mut d, &[&cfg, I, IC, FIRST]).unwrap();
+    assert!(reset.display().is_none());
+    missing(
+        decode(&mut d, &[&cfg, &original, P, PC, &copy]),
+        "mpeg_video.missing_reference",
+    );
+}
+
 #[test]
 fn reference_updates_are_atomic_with_format_changes_cancellation_and_picture_errors() {
     let mut d = Decoder::default();
@@ -129,10 +156,21 @@ fn mixed_i_p_pair_references_only_the_just_reconstructed_field() {
     let predicted = p_field(2);
     for words in ["01 1 1 1", "10 0 1 1 1 1 1", "11 1 0 1 11"] {
         let v = payload(1, &format!("00001 0 1 001 {words}"));
-        missing(
-            decode(&mut d, &[I, &t, FIRST, &p, &predicted, &v]),
-            "mpeg_video.invalid",
+        let err = decode(&mut d, &[I, &t, FIRST, &p, &predicted, &v]).unwrap_err();
+        let reason = err.diagnostic().unwrap();
+        assert_eq!(reason.code(), "mpeg_video.invalid");
+        assert_eq!(
+            reason.fields(),
+            VideoError::Invalid {
+                field: "I/P field prediction",
+                value: 1
+            }
+            .diagnostic()
+            .unwrap()
+            .fields(),
+            "{words}"
         );
+        assert!(err.source().is_some());
     }
     let f = decode(
         &mut d,
