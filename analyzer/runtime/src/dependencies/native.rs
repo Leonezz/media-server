@@ -836,6 +836,174 @@ mod tests {
     }
 
     #[test]
+    fn av2_difference_mask_requires_both_inputs_and_exact_luma_weights() {
+        use analyzer_playback::dependencies::{
+            ReadRole,
+            native::{Av2DifferenceMask, Blend},
+        };
+        let bytes = include_bytes!("../../../../codec/av2/tests/data/avm-difference-444-8.obu");
+        let (s, request, frame) = av2_probe(bytes.to_vec(), PictureId(3), (7, 0));
+        // A zero coefficient in either footprint still needs its source.
+        // The third probe lacks a contributing tap, the fourth has
+        // residuals. All four failures must leave the last point intact.
+        let batch = native_samples(
+            &s,
+            Request {
+                positions: Positions::Coded(&[(0, 56), (0, 57), (32, 58), (8, 0), (7, 0)]),
+                ..request
+            },
+            &mut || false,
+        )
+        .unwrap();
+        assert!(
+            batch[..3]
+                .iter()
+                .all(|item| matches!(item, Err(Link::OutsideCrop)))
+        );
+        assert!(matches!(batch[3], Err(Link::Unverified)));
+        let sample = batch[4].as_ref().unwrap();
+        let limits = Limits {
+            depth: 1,
+            probes: 1,
+            ..Limits::default()
+        };
+        let graph = trace_native(&s, request, &frame, limits, native_samples, || false).unwrap();
+        let root = &graph.nodes[0];
+        assert_eq!(root.value, 119);
+        assert!(matches!(root.blend, Some(Blend::DifferenceMask)));
+        for input in &root.operations {
+            assert!(input.edges.iter().any(|e| e.link == Link::ProbeLimit));
+            assert!(
+                input
+                    .edges
+                    .iter()
+                    .all(|e| (e.read.role == ReadRole::LoadedOnly) == (e.link == Link::LoadedOnly))
+            );
+        }
+        let reject = |weights| {
+            let mut invalid = sample.clone();
+            let Sources::Average(pair) = &mut invalid.sources else {
+                panic!()
+            };
+            for (leg, weight) in pair.iter_mut().zip(weights) {
+                let Operation::Av2CompoundTranslation { weighting, .. } = &mut leg.operation else {
+                    panic!()
+                };
+                *weighting = weight;
+            }
+            assert!(matches!(
+                Graph::from_native(&s, request, &frame, invalid, limits),
+                Err(DependencyError::Region {
+                    reason: Link::InputMismatch,
+                    ..
+                })
+            ));
+        };
+        let mask = |weight, denominator, inverted| {
+            Some(Av2CompoundWeight::DifferenceMask(Av2DifferenceMask {
+                weight,
+                denominator,
+                inverted,
+            }))
+        };
+        let first = mask(40, 64, false);
+        // 41:23 gives the same rounded 119 for Q4 inputs 1694 and 2272.
+        reject([mask(41, 64, false), mask(23, 64, false)]);
+        reject([first, None]);
+        reject([first, mask(24, 32, false)]);
+        reject([first, mask(24, 64, true)]);
+        reject([first, mask(23, 64, false)]);
+        reject([mask(255, 64, false), mask(65, 64, false)]);
+        let mut chroma = sample.clone();
+        let Sources::Average(pair) = &mut chroma.sources else {
+            panic!()
+        };
+        for leg in pair {
+            let Operation::Av2CompoundTranslation { prediction, .. } = &mut leg.operation else {
+                panic!()
+            };
+            prediction.component_denominators = Some([8, 8]);
+        }
+        // 4:4:4 has identical geometry but still needs a luma-derived mask.
+        assert!(matches!(
+            Node::observe(
+                &s,
+                RegionAddress {
+                    component: Component::Cb,
+                    ..root.address
+                },
+                None,
+                chroma,
+                0
+            ),
+            Err(Link::InputMismatch)
+        ));
+        let bounded = Limits {
+            bytes: graph.json().unwrap().len() / 2,
+            ..limits
+        };
+        assert!(matches!(
+            Graph::from_native(&s, request, &frame, sample.clone(), bounded),
+            Err(DependencyError::ByteLimit { .. })
+        ));
+    }
+
+    #[test]
+    fn saturated_difference_mask_keeps_the_zero_weight_source() {
+        use analyzer_playback::dependencies::ReadRole;
+        let bytes = include_bytes!("../../../../codec/av2/tests/data/avm-difference-420-10.obu");
+        let (s, request, _) = av2_probe(bytes.to_vec(), PictureId(4), (6, 6));
+        let mut sample = native_samples(&s, request, &mut || false)
+            .unwrap()
+            .remove(0)
+            .unwrap();
+        let Sources::Average(pair) = &mut sample.sources else {
+            panic!()
+        };
+        // Synthetic high-contrast inputs on the two measured grids. At
+        // (6,6) neither kernel uses extension. Feeding these values to
+        // SamplePlan::prepare gives the signed Q4 pair below. The inverted
+        // mask saturates and the second prediction clips to zero.
+        for (i, leg) in pair.iter_mut().enumerate() {
+            let Operation::Av2CompoundTranslation {
+                weighting: Some(Av2CompoundWeight::DifferenceMask(mask)),
+                prediction,
+                ..
+            } = &mut leg.operation
+            else {
+                panic!()
+            };
+            assert!(mask.inverted);
+            mask.weight = [0, 64][i];
+            prediction.interpolated = [23657, -8727][i];
+            for read in &mut leg.reads {
+                assert!(read.extended_from.is_none());
+                read.value = match read.role {
+                    ReadRole::Fir([x, y]) if (x * y > 0) == (i == 0) => 1023,
+                    _ => 0,
+                };
+            }
+        }
+        sample.value = 0;
+        let at = RegionAddress {
+            picture: request.picture,
+            component: Component::Y,
+            at: sample.coded,
+            stage: Boundary::Reference,
+        };
+        let node = Node::observe(&s, at, None, sample, 0).unwrap();
+        for input in &node.operations {
+            assert!(input.edges.iter().any(|e| e.link == Link::DepthLimit));
+            assert!(
+                input
+                    .edges
+                    .iter()
+                    .all(|e| (e.read.role == ReadRole::LoadedOnly) == (e.link == Link::LoadedOnly))
+            );
+        }
+    }
+
+    #[test]
     fn scaled_compound_requires_two_consistent_grids_and_all_prefetched_samples() {
         use analyzer_playback::dependencies::native::{Av2ImplicitMask, Blend, Contribution};
         let bytes =

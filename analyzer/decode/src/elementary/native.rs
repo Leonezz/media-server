@@ -11,7 +11,7 @@ use analyzer_playback::{
     dependencies::{
         Link, MAX_PROBES, Point, ReadRole, SampleRead,
         native::{
-            Av2CompoundWeight, Av2Cwp, Av2CwpSource, Av2Filter, Av2ImplicitMask,
+            Av2CompoundWeight, Av2Cwp, Av2CwpSource, Av2DifferenceMask, Av2Filter, Av2ImplicitMask,
             Av2SamplePrediction, Av2ScaledGrid, Contribution, MAX_INPUT_READS, Operation,
             Positions, Request, Sample, Samples, Sources,
         },
@@ -215,17 +215,18 @@ impl<T> Probe<T> {
         coded: Point,
         bit_depth: u8,
         layout: PlaneLayout,
-        combine: fn(T, T) -> Option<u16>,
+        combine: fn(T, T, &mut [Contribution; 2]) -> Option<u16>,
     ) -> Result<Sample, Link> {
         let [l0, l1] = self.legs;
         let (sources, predicted) = match (l0.transpose()?, l1.transpose()?) {
             (Some(Leg::Single(input, value)), None) | (None, Some(Leg::Single(input, value))) => {
                 (Sources::Single(input), value)
             }
-            (Some(Leg::Average(a, x)), Some(Leg::Average(b, y))) => (
-                Sources::Average([a, b]),
-                combine(x, y).ok_or(Link::InputMismatch)?,
-            ),
+            (Some(Leg::Average(a, x)), Some(Leg::Average(b, y))) => {
+                let mut inputs = [a, b];
+                let value = combine(x, y, &mut inputs).ok_or(Link::InputMismatch)?;
+                (Sources::Average(inputs), value)
+            }
             _ => return Err(Link::InputMismatch),
         };
         if predicted != self.value {
@@ -348,31 +349,13 @@ impl Av2Read {
             reference_extent: plan.reference_extent(),
             interpolated,
         };
-        if let Some((ref_list, blend)) = plan.compound_input() {
+        if let Some(ref_list) = plan.ref_list() {
             let prepared = plan.prepare(read).ok_or(failure)?;
             let operation = Operation::Av2CompoundTranslation {
                 ref_list,
                 scale,
-                weighting: match blend {
-                    CompoundBlend::EqualAverage => None,
-                    CompoundBlend::ImplicitMask { weight } => {
-                        Some(Av2CompoundWeight::ImplicitMask(Av2ImplicitMask {
-                            weight,
-                            denominator: Av2ImplicitMask::DENOMINATOR,
-                        }))
-                    }
-                    CompoundBlend::Cwp { weight, inherited } => {
-                        Some(Av2CompoundWeight::Cwp(Av2Cwp {
-                            weight,
-                            denominator: Av2Cwp::DENOMINATOR,
-                            source: if inherited {
-                                Av2CwpSource::SkipCandidate
-                            } else {
-                                Av2CwpSource::Explicit
-                            },
-                        }))
-                    }
-                },
+                // Only the joint operation can resolve a difference mask.
+                weighting: None,
                 fractional_bits: prepared.fractional_bits(),
                 prediction: prediction(prepared.interpolated()),
             };
@@ -398,6 +381,45 @@ impl Av2Read {
         };
         Ok(Leg::Single(input(operation, reads), predicted))
     }
+}
+
+fn combine_av2(
+    a: PreparedSample,
+    b: PreparedSample,
+    inputs: &mut [Contribution; 2],
+) -> Option<u16> {
+    let result = a.combine(b)?;
+    for (input, blend) in inputs.iter_mut().zip(result.inputs) {
+        let Operation::Av2CompoundTranslation { weighting, .. } = &mut input.operation else {
+            return None;
+        };
+        *weighting = match blend {
+            CompoundBlend::EqualAverage => None,
+            CompoundBlend::ImplicitMask { weight } => {
+                Some(Av2CompoundWeight::ImplicitMask(Av2ImplicitMask {
+                    weight,
+                    denominator: Av2ImplicitMask::DENOMINATOR,
+                }))
+            }
+            CompoundBlend::DifferenceMask { weight, inverted } => {
+                Some(Av2CompoundWeight::DifferenceMask(Av2DifferenceMask {
+                    weight,
+                    denominator: Av2DifferenceMask::DENOMINATOR,
+                    inverted,
+                }))
+            }
+            CompoundBlend::Cwp { weight, inherited } => Some(Av2CompoundWeight::Cwp(Av2Cwp {
+                weight,
+                denominator: Av2Cwp::DENOMINATOR,
+                source: if inherited {
+                    Av2CwpSource::SkipCandidate
+                } else {
+                    Av2CwpSource::Explicit
+                },
+            })),
+        };
+    }
+    Some(result.value)
 }
 
 fn av2_reads(
@@ -524,6 +546,6 @@ fn av2_samples(
     Ok(probes
         .into_iter()
         .zip(points.iter().copied())
-        .map(|(probe, coded)| probe?.finish(coded, bit_depth, layout, PreparedSample::combine))
+        .map(|(probe, coded)| probe?.finish(coded, bit_depth, layout, combine_av2))
         .collect())
 }

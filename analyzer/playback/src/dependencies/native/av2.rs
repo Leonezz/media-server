@@ -28,6 +28,18 @@ impl Av2ImplicitMask {
     pub const DENOMINATOR: u8 = 2;
 }
 
+/// One luma difference weight. Both inputs carry the same mask_type flag.
+#[derive(Clone, Copy, Debug, Serialize)]
+pub struct Av2DifferenceMask {
+    pub weight: u8,
+    pub denominator: u8,
+    pub inverted: bool,
+}
+
+impl Av2DifferenceMask {
+    pub const DENOMINATOR: u8 = 64;
+}
+
 /// A skip candidate supplies an already resolved weight. It does not
 /// imply that the transform was skipped.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
@@ -54,6 +66,7 @@ impl Av2Cwp {
 #[serde(rename_all = "snake_case")]
 pub enum Av2CompoundWeight {
     ImplicitMask(Av2ImplicitMask),
+    DifferenceMask(Av2DifferenceMask),
     Cwp(Av2Cwp),
 }
 
@@ -215,7 +228,7 @@ impl Av2SamplePrediction {
         {
             return None;
         }
-        use Av2CompoundWeight::{Cwp, ImplicitMask};
+        use Av2CompoundWeight::{Cwp, DifferenceMask, ImplicitMask};
         let (blend, weights, denominator) = match inputs.map(|(weight, _)| weight) {
             [None, None] => (Blend::EqualAverage, [1, 1], 2),
             [Some(ImplicitMask(a)), Some(ImplicitMask(b))]
@@ -241,6 +254,30 @@ impl Av2SamplePrediction {
                     Blend::ImplicitMask,
                     weights.map(i64::from),
                     Av2ImplicitMask::DENOMINATOR,
+                )
+            }
+            [Some(DifferenceMask(a)), Some(DifferenceMask(b))]
+                if a.inverted == b.inverted
+                    && a.denominator == Av2DifferenceMask::DENOMINATOR
+                    && b.denominator == Av2DifferenceMask::DENOMINATOR =>
+            {
+                // §7.13.3.28 rounds the absolute difference once, before
+                // dividing by 16. Check the observed mask even if another
+                // weighting would happen to give the same output value.
+                let diff = (i64::from(self.interpolated) - i64::from(other.interpolated)).abs();
+                let shift = bit_depth - 8 + Self::COMPOUND_BITS;
+                let rounded = (diff + (1 << (shift - 1))) >> shift;
+                let unit = i64::from(Av2DifferenceMask::DENOMINATOR);
+                let m = (38 + rounded / 16).min(unit);
+                let first = if a.inverted { unit - m } else { m };
+                let weights = [a.weight, b.weight].map(i64::from);
+                if weights != [first, unit - first] {
+                    return None;
+                }
+                (
+                    Blend::DifferenceMask,
+                    weights,
+                    Av2DifferenceMask::DENOMINATOR,
                 )
             }
             [Some(Cwp(a)), Some(Cwp(b))]

@@ -43,11 +43,12 @@ pub enum Operation {
     Pixel,
     /// Follow verified prediction inputs at --xy. AV2 supports whole-picture
     /// inactive BRU copies and translation with one or two references.
-    /// Single prediction, plain average and signed CWP (explicit or inherited
-    /// from a skip candidate) allow resampling on any input. An implicit border
-    /// mask requires two unscaled references. Negative weights contribute.
-    /// Zero-weight inputs keep their reads but end the chain. Excludes wedge
-    /// and difference masks, refinement, residuals and loop filters
+    /// Single prediction, plain average, signed CWP (explicit or inherited
+    /// from a skip candidate) and luma difference masks allow resampling on
+    /// any input. Difference masks need both predictors even at zero weight.
+    /// Negative CWP weights contribute. An implicit border mask requires two
+    /// unscaled references. Its zero-weight input keeps its reads and ends
+    /// the chain. Excludes wedge, refinement, residuals and loop filters
     /// (8- or 10-bit Y and 4:2:0, 4:2:2 or 4:4:4
     /// Cb/Cr). Chroma needs a single owning luma block. Fractional and scaled
     /// translation use regular, smooth, sharp or bilinear filters. Scaling

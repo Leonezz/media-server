@@ -8,8 +8,8 @@ use serde::Serialize;
 
 mod av2;
 pub use av2::{
-    Av2CompoundWeight, Av2Cwp, Av2CwpSource, Av2Filter, Av2ImplicitMask, Av2SamplePrediction,
-    Av2ScaledGrid,
+    Av2CompoundWeight, Av2Cwp, Av2CwpSource, Av2DifferenceMask, Av2Filter, Av2ImplicitMask,
+    Av2SamplePrediction, Av2ScaledGrid,
 };
 
 /// Maximum logical samples in one separable prediction kernel.
@@ -61,8 +61,7 @@ pub struct Sample {
 #[derive(Clone, Debug)]
 pub enum Sources {
     Single(Contribution),
-    /// Two inputs for H.266 bi-prediction or AV2 COMPOUND_AVERAGE,
-    /// including CWP or an implicit border mask on the traced plane.
+    /// Two inputs for H.266 bi-prediction or AV2 compound prediction.
     Average([Contribution; 2]),
 }
 
@@ -162,6 +161,8 @@ pub enum Blend {
     EqualAverage,
     /// AV2 §7.13.3.14. The effective weights can also be equal.
     ImplicitMask,
+    /// AV2 §7.13.3.28. A luma mask derived from both unrounded inputs.
+    DifferenceMask,
     /// AV2 §7.13.3.14, unequal signed weights in sixteenths.
     Cwp,
     /// H.266 §8.5.6.6.2 (980), applied before rounding and clipping.
@@ -316,8 +317,8 @@ impl Node {
                     _ => return Err(Link::InputMismatch),
                 }
             }
-            // A zero mask weight suppresses the entire input only after
-            // interpolation. Keep its original tap roles and coefficients.
+            // Only a zero border-mask weight excludes a whole input.
+            // A difference mask depends on both predictions, even at 0/64.
             let excluded = matches!(
                 leg.operation,
                 Operation::Av2CompoundTranslation {
@@ -387,6 +388,9 @@ impl Node {
                         sample.value,
                     )
                     .ok_or(Link::InputMismatch)?;
+                if matches!(blend, Blend::DifferenceMask) && address.component != Component::Y {
+                    return Err(Link::InputMismatch);
+                }
                 (Some(blend), vec![input(a)?, input(b)?])
             }
             Sources::Average([a, b]) => {

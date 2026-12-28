@@ -1062,6 +1062,143 @@ fn scaled_average_retains_the_full_zero_phase_read_window() {
 }
 
 #[test]
+fn difference_masks_use_unrounded_luma_with_independent_reference_grids() {
+    // AVM 1.0.0. Use the signed CWP signal above with t=[-4,-1,0,1,4].
+    // Same avmenc flags as SCALED_PAIR except --enable-cwp=0,
+    // --enable-masked-comp=1 and --enable-diff-wtd-comp=1.
+    // 10-bit I420, 56x56, qp=142, at (j,i). avmdec rawvideo SHA-256
+    // da2465db3f57df7ddee606faee256779b38603a8a91ca146ae46875e164eb72f.
+    // 8-bit I444, 60x60, profile=4, both subsampling axes 0, qp=126,
+    // resize-mode=0. Clamp x=j+2(f-2)/8 and y=i-3(f-2)/8 to [0,59].
+    // ba27e67c51502efc34dd99ee62ac11d3773da5771c1e06d1745ac7eecd678add.
+    let high = "../../codec/av2/tests/data/avm-difference-420-10.obu";
+    let low = "../../codec/av2/tests/data/avm-difference-444-8.obu";
+    for (file, picture, xy, values, first, output, sources, local, steps, reads) in [
+        (
+            high,
+            "4",
+            "0,0",
+            [13232, 9699],
+            23,
+            686,
+            [1, 3],
+            [1, 2],
+            [830, 941],
+            [64, 64],
+        ),
+        // Rounding first changes the mask to 25/39. Even with the actual
+        // 26/38 weights the rounded inputs would give 685 instead of 684.
+        (
+            high,
+            "4",
+            "3,3",
+            [10364, 11352],
+            26,
+            684,
+            [1, 3],
+            [1, 2],
+            [830, 941],
+            [64, 64],
+        ),
+        (
+            high,
+            "4",
+            "32,18",
+            [12860, 6992],
+            43,
+            683,
+            [1, 0],
+            [1, 3],
+            [830, 0],
+            [64, 1],
+        ),
+        (
+            low,
+            "3",
+            "0,0",
+            [1836, 3333],
+            43,
+            145,
+            [0, 1],
+            [0, 2],
+            [0, 0],
+            [8, 8],
+        ),
+        (
+            low,
+            "3",
+            "38,1",
+            [2729, 2228],
+            39,
+            158,
+            [0, 1],
+            [0, 2],
+            [0, 0],
+            [8, 8],
+        ),
+    ] {
+        let r = report(&[
+            "video",
+            "trace",
+            file,
+            "--picture",
+            picture,
+            "--xy",
+            xy,
+            "--require-complete",
+        ]);
+        let root = &r["data"]["graph"]["nodes"][0];
+        assert_eq!(root["blend"], "difference_mask");
+        assert_eq!(root["value"], output);
+        assert_eq!(root["value"], r["data"]["samples"]["value"]);
+        assert_eq!(root["bit_depth"], if file == high { 10 } else { 8 });
+        let ops = root["operations"].as_array().unwrap();
+        assert_eq!(ops.len(), 2);
+        for (i, op) in ops.iter().enumerate() {
+            assert_eq!(op["operation"], "av2_compound_translation");
+            assert_eq!(op["ref_list"], i);
+            assert_eq!(op["ref_idx"], local[i]);
+            assert_eq!(op["slot"], sources[i]);
+            assert_eq!(op["picture"], sources[i]);
+            assert_eq!(op["interpolated"], values[i]);
+            assert_eq!(op["fractional_bits"], 4);
+            let weight = [first, 64 - first][i];
+            assert_eq!(
+                op["difference_mask"],
+                json!({"weight":weight,"denominator":64,"inverted":first < 32})
+            );
+            assert!(op.get("implicit_mask").is_none() && op.get("cwp").is_none());
+            assert_eq!(op["edges"].as_array().unwrap().len(), reads[i]);
+            if steps[i] == 0 {
+                assert!(op.get("scale").is_none());
+            } else {
+                assert_eq!(op["scale"]["step_1024"], json!([steps[i], steps[i]]));
+            }
+        }
+    }
+    for (file, picture) in [(high, "4"), (low, "3")] {
+        // Chroma reuses a luma mask even on 4:4:4. The adjacent luma
+        // leaf also uses a difference mask, but carries coded residuals.
+        for (xy, component) in [("0,0", "cb"), ("0,0", "cr"), ("8,0", "y")] {
+            probe(
+                &[
+                    "video",
+                    "trace",
+                    file,
+                    "--picture",
+                    picture,
+                    "--xy",
+                    xy,
+                    "--component",
+                    component,
+                ],
+                4,
+            );
+        }
+    }
+}
+
+#[test]
 fn fractional_recursion_follows_only_the_four_active_chroma_taps() {
     // AVM 1.0.0 display 6 Cb(48,40)=90. Display 4 supplies four
     // nonzero taps that cross a later block boundary on display 1.

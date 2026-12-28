@@ -143,7 +143,7 @@ pub(super) fn samples(
                 coded,
                 current.frame.source_bit_depth(),
                 current.frame.layout(),
-                FilteredSample::average,
+                |a, b, _| FilteredSample::average(a, b),
             )
         })
         .collect())
