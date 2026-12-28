@@ -254,6 +254,10 @@ pub(crate) fn resolve_selected_samples<'a>(
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct TrackSample {
     pub track_id: u32,
+    /// Zero-based row before sorting. Within a fragment this counts every
+    /// observed layout result, including errors, but not unselected tracks.
+    /// For a flat track it is the original sample table index.
+    pub source_row: usize,
     pub sample: IndexedSample,
     pub flags_explicit: bool,
     pub after_gap: bool,
@@ -355,6 +359,7 @@ fn resolve_layout<'a>(
 ) -> Mp4AdapterResult<Layout> {
     let mut prev_traf_end = Some(moof_offset);
     let mut layout = Layout::default();
+    let mut observed_rows = 0;
     for (traf_index, traf) in moof.trafs.iter().enumerate() {
         let header = &traf.tfhd;
         let track_id = header.track_id;
@@ -485,6 +490,7 @@ fn resolve_layout<'a>(
                     decision(state),
                     Ok(&TrackSample {
                         track_id,
+                        source_row: observed_rows + sample_in_traf,
                         sample: IndexedSample {
                             clock,
                             file_offset: start.expect("checked data offset"),
@@ -503,6 +509,9 @@ fn resolve_layout<'a>(
                 );
             }
             run_start += trun.samples.len();
+        }
+        if state.is_some() {
+            observed_rows += run_start;
         }
         if clock.is_some() {
             layout.advances.insert(track_id, dts);

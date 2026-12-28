@@ -206,6 +206,62 @@ fn malformed_webtransport_data_and_unknown_alpn_are_safe() {
 }
 
 #[test]
+fn close_capsule_terminates_immediately_across_data_frames_and_reads() {
+    // An unknown capsule, then WT_CLOSE_SESSION split over two DATA frames.
+    let wire = [
+        0, 7, 0x21, 2, 0x68, 0x43, 0x68, 0x43, 6, 0, 6, 0, 0, 0, 42, b'o', b'k',
+    ];
+    for split in 0..wire.len() {
+        let mut peer = client();
+        open_client(&mut peer, bi(0));
+        assert_ready(&peer.handle_stream_data(bi(0), &accepted(), false));
+        let before = peer.handle_stream_data(bi(0), &wire[..split], false);
+        assert!(before.events.is_empty() && before.failure.is_none());
+        let closed = peer.handle_stream_data(bi(0), &wire[split..], false);
+        assert!(
+            matches!(
+                closed.events.as_slice(),
+                [UnderlayEvent::SessionClosed { reason, .. }] if reason == "ok"
+            ),
+            "{closed:?} at byte {split}"
+        );
+        assert!(
+            peer.handle_datagram(Bytes::from_static(&[0, b'z']))
+                .events
+                .is_empty()
+        );
+        assert!(peer.encode_local_stream_open_prefix(Dir::Uni).is_err());
+        assert!(peer.wrap_outgoing_datagram(Bytes::new()).is_err());
+        assert!(peer.handle_stream_data(bi(0), &[], true).events.is_empty());
+    }
+}
+
+#[test]
+fn malformed_or_trailing_close_capsule_resets_only_connect() {
+    for wire in [
+        &[0, 8, 0x68, 0x43, 5, 0, 0, 0, 42, 0xff][..], // invalid UTF-8
+        &[0, 6, 0x68, 0x43, 3, 0, 0, 0],               // short application error code
+        &[0, 4, 0x68, 0x43, 0x44, 5],                  // 1025-byte reason
+        &[0, 3, 0x68, 0x43, 4],                        // truncated capsule at FIN
+        &[0, 8, 0x68, 0x43, 4, 0, 0, 0, 42, 0],        // extra capsule bytes
+        &[0, 7, 0x68, 0x43, 4, 0, 0, 0, 42, 0, 1, 0],  // next DATA
+    ] {
+        let mut peer = server();
+        establish_server(&mut peer);
+        let failed = peer.handle_stream_data(bi(0), wire, true);
+        assert!(
+            matches!(
+                failed.actions.as_slice(),
+                [UnderlayAction::RejectStream { stream_id, code: H3_MESSAGE_ERROR }] if *stream_id == bi(0)
+            ),
+            "{failed:?}"
+        );
+        assert!(failed.failure.is_some() && failed.events.is_empty());
+        assert!(peer.wrap_outgoing_datagram(Bytes::new()).is_err());
+    }
+}
+
+#[test]
 fn client_waits_for_complete_settings_and_server_defers_early_connect() {
     let mut client = client();
     let mut server = server();
@@ -814,7 +870,7 @@ fn early_webtransport_child_streams_preserve_fin_until_connect_completes() {
         [1, b'd']
     );
     assert_ready(&client.handle_stream_data(bi(1), &accepted(), false));
-    client.register_local_app_bi_stream(bi(2));
+    client.register_local_app_stream(bi(2));
     assert!(
         matches!(client.handle_stream_data(bi(2), b"response", true).events.as_slice(),
         [UnderlayEvent::AppBiStreamData { data, fin: true, .. }] if data.as_ref() == b"response")
@@ -930,4 +986,70 @@ fn invalid_associations_duplicate_sessions_and_misplaced_signals_never_rebind() 
         H3_FRAME_UNEXPECTED,
     );
     assert!(peer.wrap_outgoing_datagram(Bytes::new()).is_err());
+}
+
+#[test]
+fn close_coalesced_with_headers_never_releases_early_data() {
+    for wire in [&[][..], &[0, 7, 0x68, 0x43, 4, 0, 0, 0, 0]] {
+        let mut peer = client();
+        open_client(&mut peer, bi(0));
+        peer.handle_datagram(Bytes::from_static(&[0, b'a']));
+        let data = [accepted().as_ref(), wire].concat();
+        let poll = peer.handle_stream_data(bi(0), &data, true);
+        assert!(
+            matches!(poll.events.as_slice(), [UnderlayEvent::SessionClosed { code: 0, reason, .. }] if reason.is_empty())
+        );
+        assert!(poll.failure.is_none() && poll.actions.is_empty());
+        assert!(peer.negotiated_version().is_none());
+    }
+}
+
+#[test]
+fn a_later_connect_byte_is_invalid_even_before_its_frame_is_complete() {
+    let mut peer = server();
+    establish_server(&mut peer);
+    let data = [0, 7, 0x68, 0x43, 4, 1, 2, 3, 4];
+    for b in &data[..data.len() - 1] {
+        let poll = peer.handle_stream_data(bi(0), &[*b], false);
+        assert!(poll.events.is_empty() && poll.failure.is_none());
+    }
+    let closed = peer.handle_stream_data(bi(0), &[4], false);
+    assert!(matches!(
+        closed.events.as_slice(),
+        [UnderlayEvent::SessionClosed {
+            code: 0x01020304,
+            ..
+        }]
+    ));
+    let poll = peer.handle_stream_data(bi(0), &[0], false);
+    assert!(matches!(
+        poll.actions.as_slice(),
+        [UnderlayAction::RejectStream {
+            code: H3_MESSAGE_ERROR,
+            ..
+        }]
+    ));
+    assert!(poll.failure.is_some() && poll.events.is_empty());
+}
+
+#[test]
+fn large_unknown_capsule_does_not_exhaust_the_connect_framing_buffer() {
+    let mut peer = server();
+    establish_server(&mut peer);
+    // Split the non-minimal DATA header before a full receive batch. One
+    // unknown capsule spans the buffer and precedes a final close capsule.
+    let prefix = [0x40, 0x00, 0x80, 1, 0, 12, 0x21, 0x80, 1, 0, 0];
+    let mut body = vec![0; MAX_H3_BUFFER];
+    body.extend_from_slice(&[0x68, 0x43, 4, 0, 0, 0, 7]);
+    let poll = peer.handle_stream_data(bi(0), &prefix[..1], false);
+    assert!(poll.failure.is_none() && poll.events.is_empty());
+    let rest = [&prefix[1..], &body].concat();
+    let poll = peer.handle_stream_data(bi(0), &rest, true);
+    assert!(
+        matches!(
+            poll.events.as_slice(),
+            [UnderlayEvent::SessionClosed { code: 7, .. }]
+        ),
+        "{poll:?}"
+    );
 }

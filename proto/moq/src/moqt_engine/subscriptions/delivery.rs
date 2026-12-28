@@ -256,7 +256,13 @@ impl MoqtSessionEngine {
         let Phase::Draining(alias, status_code, stream_count, deadline) = sub.phase else {
             return;
         };
-        if !sub.open.is_empty() || (sub.seen < stream_count && self.now < deadline) {
+        // §12.1 invalidates the remaining data immediately. Retire this
+        // subscription before cancelling siblings so its own request still
+        // follows the normal PUBLISH_DONE half-close in both directions.
+        let malformed = (status_code == PublishDoneCode::MalformedTrack).then(|| sub.track.clone());
+        if malformed.is_none()
+            && (!sub.open.is_empty() || (sub.seen < stream_count && self.now < deadline))
+        {
             return;
         }
         self.subscriptions.remove(&id);
@@ -267,6 +273,9 @@ impl MoqtSessionEngine {
             status_code,
             stream_count,
         });
+        if let Some(track) = malformed {
+            self.cancel_malformed_track(&track);
+        }
     }
 
     pub(in crate::moqt_engine) fn expire_subscriptions(&mut self) {

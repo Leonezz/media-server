@@ -224,6 +224,8 @@ fn failed_capture(raw: Vec<u8>) -> Value {
             .any(
                 |row| row["explanation"]["key"] == framing["binding"]["value"]["field"]
                     && row["explanation"]["quantity"] == "PayloadBytes"
+                    && row["explanation"]["length_bound"]["progress"]
+                        == json!({"kind":"short_by","bytes":60})
             )
     );
     field["data"]["evidence"].clone()
