@@ -30,6 +30,16 @@ pub enum Alpha {
     Sixteen,
 }
 
+impl Alpha {
+    pub const fn bit_depth(self) -> Option<u8> {
+        match self {
+            Self::None => None,
+            Self::Eight => Some(8),
+            Self::Sixteen => Some(16),
+        }
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, WireSchema)]
 #[wire(spec = media_standards::SMPTE_RDD_36_2015, syntax = "5.1.1", semantics = "6.1.1")]
 #[wire_transient(reserved, doc = "Reserved octet preceding the bitstream version.")]

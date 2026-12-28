@@ -3,7 +3,7 @@
 use bytes::Bytes;
 use wire_codec::WireDecodeWith;
 
-use super::{BlockLayout, Coefficients, Plane, Transform, partition};
+use super::{AlphaLayout, AlphaTrace, BlockLayout, Coefficients, MB, Plane, Transform, partition};
 use crate::{
     Chroma, Component, Field, FrameHeader, ProResError, ProResFrame, Slice, error::invalid,
 };
@@ -52,6 +52,7 @@ pub struct SliceAt<'a> {
     /// Slice number across all pictures in encoded order.
     pub index: usize,
     header: &'a FrameHeader,
+    picture_height: u16,
 }
 
 impl ProResFrame {
@@ -76,7 +77,7 @@ impl ProResFrame {
             if row >= u32::from(picture.height) {
                 return None;
             }
-            let pos = ((row / 16) as u16, (x / 16) as u16);
+            let pos = ((row / MB as u32) as u16, (x / MB as u32) as u16);
             let index = picture
                 .slices
                 .partition_point(|s| (s.mb_y, s.mb_x) <= pos)
@@ -91,6 +92,7 @@ impl ProResFrame {
                 field_point: (x, row),
                 index: base + index,
                 header: &self.header,
+                picture_height: picture.height,
             });
         }
         None
@@ -114,6 +116,34 @@ pub struct BlockTrace {
 }
 
 impl SliceAt<'_> {
+    /// Supply exactly this slice's alpha partition. Rows use the coded
+    /// stride, including columns beyond the right edge of the picture.
+    pub fn alpha(&self, raw: Bytes) -> Result<AlphaTrace, ProResError> {
+        let part = self
+            .slice
+            .alpha
+            .ok_or_else(|| invalid("alpha_channel_type", 0u8))?;
+        if raw.len() != part.range().len() {
+            return Err(invalid("component bytes", raw.len() as u64));
+        }
+        let layout =
+            AlphaLayout::for_slice(self.header.alpha, self.slice, self.picture_height.into())?;
+        let x = self.field_point.0 as usize;
+        let y = self.field_point.1 as usize;
+        let stride = usize::from(self.slice.width_in_mb) * MB;
+        let col = x
+            .checked_sub(usize::from(self.slice.mb_x) * MB)
+            .filter(|&v| v < stride && x < usize::from(self.header.horizontal_size))
+            .ok_or_else(|| invalid("alpha_column", self.field_point.0))?;
+        let row = y
+            .checked_sub(usize::from(self.slice.mb_y) * MB)
+            .filter(|&v| v < MB && y < usize::from(self.picture_height))
+            .ok_or_else(|| invalid("alpha_row", self.field_point.1))?;
+        layout
+            .trace(raw, row * stride + col)
+            .map_err(|e| partition(part, e))
+    }
+
     /// Supply exactly the bytes at `plane.partition(at.slice).range()`.
     pub fn block(&self, plane: ColorPlane, raw: Bytes) -> Result<BlockTrace, ProResError> {
         let part = plane.partition(self.slice);

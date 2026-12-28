@@ -4,7 +4,9 @@ use codec_prores::{
     Alpha, Field, ProResError,
     decode::{AlphaLayout, AlphaSamples, BlockLayout, Coefficients, ColorPlane, decode},
 };
-use wire_codec::{BitHit, BitPos, SyntaxTree, SyntaxValue, WireDecodeWith, WireInspectWith};
+use wire_codec::{
+    BitHit, BitPos, SyntaxTree, SyntaxValue, WireDecodeWith, WireInspect, WireInspectWith,
+};
 
 // A default-matrix, one-macroblock 4:2:2 picture. The entropy partitions
 // consist solely of 100000 (DC 0), 1000 (delta 0), and any remaining
@@ -74,7 +76,7 @@ fn ramp_and_scan_order_are_in_the_entropy_partition() {
 #[test]
 fn lossless_alpha_uses_modulo_and_signed_deltas() {
     // -1 + 0 (mod 256), single, -3, single.
-    let ctx = AlphaLayout::exact(Alpha::Eight, 2);
+    let ctx = AlphaLayout::exact(Alpha::Eight, 2).unwrap();
     let raw = [0x80, 0x4b];
     let r = AlphaSamples::inspect_slice_with(&raw, ctx);
     let v = r.parsed.unwrap();
@@ -83,10 +85,293 @@ fn lossless_alpha_uses_modulo_and_signed_deltas() {
     cover(&r.tree, 16);
     check(&r.tree, "data.entry[0].delta", 1, 8, 0);
     check(&r.tree, "data.entry[1].abs_minus_one", 11, 3, 2);
+    for (i, (difference, single)) in [(0..9, 9..10), (10..15, 15..16)].into_iter().enumerate() {
+        let trace = ctx.trace(Bytes::copy_from_slice(&raw), i).unwrap();
+        assert_eq!(trace.value, v.samples[i]);
+        assert_eq!(trace.run.count(), 1);
+        assert_eq!(trace.run_field(), single);
+        assert_eq!(
+            (trace.difference_bits, trace.run_bits),
+            (difference, single)
+        );
+    }
     // A one-sample context cannot silently accept another sample.
     assert!(
-        AlphaSamples::decode_with_exact(&raw[..], AlphaLayout::exact(Alpha::Eight, 1)).is_err()
+        AlphaSamples::decode_with_exact(&raw[..], AlphaLayout::exact(Alpha::Eight, 1).unwrap())
+            .is_err()
     );
+}
+
+#[test]
+fn selected_alpha_run_crosses_a_row_and_matches_the_physical_syntax() {
+    use codec_prores::decode::{AlphaDifference, AlphaRun, LongRun, ShortRun};
+    // Modulo +12 for 15 samples, short -3 for 17 more. The second
+    // run begins at column 15 and spans the entire next row.
+    let raw = Bytes::from(pack("1 00001100 0 1110 0 010 1 0 0000 00000010000"));
+    let layout = AlphaLayout::slice(Alpha::Eight, 1, 2).unwrap();
+    let report = AlphaSamples::inspect_bytes_with(raw.clone(), layout);
+    let decoded = report.parsed.unwrap();
+    cover(&report.tree, 40);
+    check(&report.tree, "data.entry[0].short_run", 10, 4, 14);
+    check(&report.tree, "data.entry[1].abs_minus_one", 15, 3, 2);
+    check(&report.tree, "data.entry[1].long_run", 24, 11, 16);
+    assert_eq!(
+        report
+            .tree
+            .find_by_path("data.entry[0].short_run")
+            .unwrap()
+            .desc,
+        ShortRun::F.short_run.descriptor()
+    );
+    assert_eq!(
+        report
+            .tree
+            .find_by_path("data.entry[1].long_run")
+            .unwrap()
+            .desc,
+        LongRun::F.long_run.descriptor()
+    );
+    for (i, &sample) in decoded.samples.iter().enumerate() {
+        let trace = layout.trace(raw.clone(), i).unwrap();
+        assert_eq!((trace.selected, trace.value), (i, sample));
+        if i < 15 {
+            assert_eq!((trace.entry, trace.first, trace.run.count()), (0, 0, 15));
+            assert_eq!(
+                (trace.previous, trace.difference.value(), sample),
+                (None, 12, 11)
+            );
+            assert!(matches!(trace.run, AlphaRun::Short(_)));
+            assert!(matches!(trace.difference, AlphaDifference::Modulo(_)));
+            assert_eq!(
+                (trace.difference_field(), trace.run_field()),
+                (1..9, 10..14)
+            );
+            assert_eq!((trace.difference_bits, trace.run_bits), (0..9, 9..14));
+        } else {
+            assert_eq!((trace.entry, trace.first, trace.run.count()), (1, 15, 17));
+            assert_eq!(
+                (trace.previous, trace.difference.value(), sample),
+                (Some(11), -3, 8)
+            );
+            assert!(matches!(trace.run, AlphaRun::Long(_)));
+            assert!(matches!(trace.difference, AlphaDifference::Short(_)));
+            assert_eq!(
+                (trace.difference_field(), trace.run_field()),
+                (15..18, 24..35)
+            );
+            assert_eq!((trace.difference_bits, trace.run_bits), (14..19, 19..35));
+        }
+    }
+    for cut in 0..raw.len() {
+        let mut split = std::collections::VecDeque::with_capacity(raw.len());
+        let prefix = split.capacity() - cut;
+        split.resize(prefix, 0);
+        split.extend(&raw[..cut]);
+        split.drain(..prefix);
+        split.extend(&raw[cut..]);
+        assert_eq!(
+            split.as_slices().1.len(),
+            if cut == 0 { 0 } else { raw.len() - cut }
+        );
+        assert_eq!(
+            AlphaSamples::decode_with_exact(split, layout).unwrap(),
+            decoded
+        );
+        // Even the first entry may not escape a later truncation.
+        let bytes = raw.slice(..cut);
+        let error = layout.trace(bytes.clone(), 0).unwrap_err();
+        let inspection = AlphaSamples::inspect_bytes_with(bytes.clone(), layout);
+        assert!(!inspection.tree.diagnostics.is_empty());
+        assert_eq!(
+            inspection.parsed.unwrap_err().to_string(),
+            error.to_string()
+        );
+        assert_eq!(
+            AlphaSamples::decode_with_exact(bytes, layout)
+                .unwrap_err()
+                .to_string(),
+            error.to_string()
+        );
+    }
+    let mut trailing = raw.to_vec();
+    trailing.push(0);
+    assert!(layout.trace(trailing.into(), 0).is_err());
+    assert!(layout.trace(raw, 32).is_err());
+}
+
+#[test]
+fn sixteen_bit_negative_differences_and_modulo_wrap_keep_the_full_precision() {
+    // -1 - 64, +65 modulo 65536, -1, then +2 modulo 65536.
+    let raw = Bytes::from(pack(
+        "0 111111 1 1 1 0000000001000001 1 0 000000 1 1 1 0000000000000010 1",
+    ));
+    let layout = AlphaLayout::exact(Alpha::Sixteen, 4).unwrap();
+    let report = AlphaSamples::inspect_bytes_with(raw.clone(), layout);
+    let expected = [65471, 0, 65535, 1];
+    assert_eq!(report.parsed.unwrap().samples, expected);
+    cover(&report.tree, 56);
+    for (i, value) in expected.into_iter().enumerate() {
+        let run = layout.trace(raw.clone(), i).unwrap();
+        assert_eq!(run.value, value);
+        assert_eq!(run.previous, i.checked_sub(1).map(|p| expected[p]));
+        assert_eq!(run.difference.value(), [-64, 65, -1, 2][i]);
+    }
+}
+
+#[test]
+fn invalid_alpha_lengths_are_rejected_even_in_a_later_padding_run() {
+    use wire_codec::NodeStatus;
+    let layout = AlphaLayout::slice(Alpha::Eight, 1, 1).unwrap();
+    for (ctx, text, path) in [
+        (
+            AlphaLayout::exact(Alpha::Eight, 2).unwrap(),
+            "00000 0 0010",
+            "data.entry[0].short_run",
+        ),
+        (layout, "00000 0 0000 00000001111", "data.entry[0].long_run"),
+        // The first run fills the only visible row. The 241 remaining
+        // samples would overrun the padded 16x16 raster by one.
+        (
+            layout,
+            "00000 0 1111 00000 0 0000 00011110000",
+            "data.entry[1].long_run",
+        ),
+    ] {
+        let raw = Bytes::from(pack(text));
+        let report = AlphaSamples::inspect_bytes_with(raw.clone(), ctx);
+        let node = report.tree.find_by_path(path).unwrap();
+        assert_eq!(node.status, NodeStatus::Invalid);
+        assert!(report.tree.diagnostics.iter().any(|d| d.span == node.span));
+        for error in [
+            report.parsed.unwrap_err(),
+            AlphaSamples::decode_with_exact(raw.clone(), ctx).unwrap_err(),
+            ctx.trace(raw, 0).unwrap_err(),
+        ] {
+            assert!(matches!(
+                error,
+                ProResError::Invalid {
+                    field: "alpha_run",
+                    ..
+                }
+            ));
+        }
+    }
+}
+
+#[test]
+fn alpha_selection_is_bounded_and_never_addresses_bottom_padding() {
+    let all = Bytes::from(pack("0 111111 0 0 0000 11111111111"));
+    let layout = AlphaLayout::slice(Alpha::Sixteen, 8, 1).unwrap();
+    let trace = layout.trace(all.clone(), 127).unwrap();
+    assert_eq!((trace.value, trace.run.count()), (63, 2048));
+    assert_eq!((trace.difference_bits, trace.run_bits), (0..8, 8..24));
+    assert!(layout.trace(all.clone(), 128).is_err());
+    assert!(matches!(
+        AlphaLayout::exact(Alpha::Eight, 2049),
+        Err(ProResError::Limit {
+            resource: "alpha samples",
+            ..
+        })
+    ));
+    assert!(matches!(
+        AlphaLayout::exact(Alpha::Sixteen, 1)
+            .unwrap()
+            .trace(vec![0; 65536].into(), 0),
+        Err(ProResError::Limit {
+            resource: "component bytes",
+            ..
+        })
+    ));
+    assert!(AlphaLayout::exact(Alpha::None, 1).is_err());
+    assert!(AlphaLayout::slice(Alpha::None, 1, 1).is_err());
+    assert!(AlphaLayout::exact(Alpha::Eight, 0).is_err());
+    let frame = decode(Bytes::from_static(FLAT), &mut || false)
+        .unwrap()
+        .frame;
+    assert!(frame.slice_at(0, 0).unwrap().alpha(Bytes::new()).is_err());
+}
+
+#[test]
+fn alpha_at_the_right_crop_is_relative_to_the_last_slice() {
+    // 9 macroblocks form an 8+1 row. The last slice stores 16
+    // columns per line even though only 12 are visible.
+    let mut raw = FLAT[..28].to_vec();
+    raw[11] = 1;
+    raw[17] = 140;
+    raw[19] = 9;
+    raw[20] = 0xc0;
+    raw[25] = 1;
+    raw.extend([0x40, 0, 0, 0, 40, 0, 2, 0x30, 0, 14, 0, 14]);
+    for bits in ["00000 0 0000 11111111111", "00010 0 0000 00011111111"] {
+        raw.extend([0x40, 1, 0, 1, 0, 1, 0, 1, 0x80, 0x81, 0x82]);
+        raw.extend(pack(bits));
+    }
+    raw[3] = raw.len() as u8;
+    let raw = Bytes::from(raw);
+    let frame = codec_prores::ProResFrame::inspect_slice(&raw)
+        .parsed
+        .unwrap();
+    for (x, slice, selected, value) in [(127, 0, 1151, 0), (128, 1, 128, 1), (139, 1, 139, 1)] {
+        let at = frame.slice_at(x, 8).unwrap();
+        let run = at
+            .alpha(raw.slice(at.slice.alpha.unwrap().range()))
+            .unwrap();
+        assert_eq!(
+            (at.index, run.selected, run.value),
+            (slice, selected, value)
+        );
+    }
+    assert!(frame.slice_at(140, 8).is_none());
+}
+
+#[test]
+fn alpha_coordinates_keep_field_parity_and_coded_stride_at_the_crop() {
+    for mode in [0xc4, 0xc8] {
+        let mut raw = FLAT[..28].to_vec();
+        raw[11] = 1;
+        raw[17] = 15;
+        raw[19] = 17;
+        raw[20] = mode;
+        raw[25] = 2;
+        for delta in [0x40, 0x60] {
+            let start = raw.len();
+            raw.extend_from_slice(&FLAT[28..38]);
+            raw.extend_from_slice(&[
+                0x40, 5, 0, 2, 0, 2, 0, 2, 0x82, 0x30, 0x82, 0x30, 0x82, 0x30,
+            ]);
+            raw.extend_from_slice(&[0x80 | delta >> 1, 0, 0, 0x7f, 0x80]);
+            raw[start + 4] = (raw.len() - start) as u8;
+            raw[start + 9] = (raw.len() - start - 10) as u8;
+        }
+        raw[3] = raw.len() as u8;
+        let raw = Bytes::from(raw);
+        let picture = decode(raw.clone(), &mut || false).unwrap();
+        let alpha = picture.alpha.unwrap();
+        assert!(picture.frame.slice_at(15, 0).is_none());
+        for y in 0..17 {
+            let at = picture.frame.slice_at(14, y).unwrap();
+            let first = (y % 2 == 0) == (mode == 0xc4);
+            assert_eq!(at.index, usize::from(!first));
+            let part = at.slice.alpha.unwrap().range();
+            let trace = at.alpha(raw.slice(part.clone())).unwrap();
+            assert_eq!(trace.selected, (y as usize / 2) * 16 + 14);
+            assert_eq!(trace.value, if first { 0x3fff } else { 0x5fff });
+            assert_eq!(trace.value, alpha[15 * y as usize + 14]);
+            assert_eq!(trace.run.count(), 256);
+            assert_eq!((trace.difference_bits, trace.run_bits), (0..17, 17..33));
+            assert!(at.alpha(raw.clone()).is_err());
+            let mut hidden = at;
+            hidden.field_point.1 = if y % 2 == 0 { 9 } else { 8 };
+            assert!(hidden.alpha(raw.slice(part.clone())).is_err());
+            hidden.field_point = (15, at.field_point.1);
+            assert!(hidden.alpha(raw.slice(part.clone())).is_err());
+            let mut corrupt = raw.slice(part.clone()).to_vec();
+            corrupt[4] |= 1; // Selected value intact, nonzero alignment after the run.
+            assert!(
+                matches!(at.alpha(corrupt.into()), Err(ProResError::Partition { offset, .. }) if offset == part.start)
+            );
+        }
+    }
 }
 
 #[test]
@@ -249,7 +534,8 @@ fn alpha_accepts_only_visible_rows_or_a_complete_padded_slice() {
     }
     let wrap = pack("1 00000000 1 0 011 0 1");
     let a =
-        AlphaSamples::decode_with_exact(&wrap[..], AlphaLayout::exact(Alpha::Eight, 2)).unwrap();
+        AlphaSamples::decode_with_exact(&wrap[..], AlphaLayout::exact(Alpha::Eight, 2).unwrap())
+            .unwrap();
     assert_eq!(a.samples, [255, 3]);
 }
 
@@ -285,7 +571,7 @@ fn malformed_runs_never_extend_the_current_partition() {
     assert!(std::error::Error::source(&err).is_some());
 
     let bits = pack("00000 0 0000 11111111111");
-    let a = AlphaLayout::exact(Alpha::Eight, 8);
+    let a = AlphaLayout::exact(Alpha::Eight, 8).unwrap();
     let r = AlphaSamples::inspect_slice_with(&bits, a);
     assert!(r.parsed.is_err());
     assert!(AlphaSamples::decode_with_exact(&bits[..], a).is_err());
