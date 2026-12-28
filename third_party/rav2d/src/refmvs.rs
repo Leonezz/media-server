@@ -12,13 +12,10 @@ static DIV_MULT: [u16; 32] = [
 ];
 
 pub fn mv_projection(mv: Mv, num: i32, den: i32, min: i32, max: i32) -> Mv {
-    // For valid streams num (a clamped POC delta) is in [-31, 31] and den (an
-    // abs POC delta / reference index) is in [1, 31]; the temporal-MV grid only
-    // ever stores values in range. A malformed stream can leave out-of-range
-    // values in that grid, so clamp here to keep the DIV_MULT index valid and
-    // avoid overflow. No-op for valid input.
+    // AV2 §7.9.4: a co-located reference has a valid denominator of zero.
+    // DIV_MULT[0] projects even a nonzero vector to zero.
     let num = num.clamp(-31, 31);
-    let den = den.clamp(1, 31);
+    let den = den.clamp(0, 31);
     let (y, x) = unsafe { (mv.c.y, mv.c.x) };
     let frac = num as i64 * DIV_MULT[den as usize] as i64;
     let py = y as i64 * frac;
@@ -2816,7 +2813,11 @@ pub fn load_tmvs(
                 }
 
                 let ref2ref = rf.mfmv_ref2ref[n][b_ref as usize];
-                if ref2ref == 0 || (ref2ref < 0) != (ref_sign != 0) {
+                // §7.9.3 allows offset zero on either side. It still fills
+                // the projected position and can block a subsequent candidate.
+                if ref2ref == INVALID_REF2CUR
+                    || (ref2ref != 0 && (ref2ref < 0) != (ref_sign != 0))
+                {
                     continue;
                 }
                 let mv1 = scale_mv(b_mv, -rf.mfmv_ref2sf[n][b_ref as usize][0]);
@@ -2899,7 +2900,7 @@ pub fn load_tmvs(
                 }
 
                 let mut final_mv = b_mv;
-                if ref2ref < 0 {
+                if ref_sign != 0 {
                     unsafe {
                         final_mv.c.y = -final_mv.c.y;
                         final_mv.c.x = -final_mv.c.x;
@@ -3361,16 +3362,14 @@ pub fn init_frame(
                         rf.mfmv_ref2ref[n][m] = if ((diff2 + 31) as u32) < 63 {
                             diff2 as i8
                         } else {
-                            0
+                            INVALID_REF2CUR
                         };
-                        let mut l = 0usize;
-                        while l < 7 {
-                            if rrpoc == ref_poc[l] as i32 {
-                                break;
-                            }
-                            l += 1;
-                        }
-                        rf.mfmv_ref2idx[n][m] = if l == 7 { -1 } else { l as i8 };
+                        // startRefMap excludes the source hint and any
+                        // padding outside the current reference list.
+                        rf.mfmv_ref2idx[n][m] = ref_poc[..n_refs]
+                            .iter()
+                            .position(|&hint| rrpoc != rpoc && i32::from(hint) == rrpoc)
+                            .map_or(-1, |i| i as i8);
                         let d1 = rf.mfmv_ref2cur[n] as i32;
                         let d2 = rf.mfmv_ref2ref[n][m] as i32;
                         let dv = DIV_MULT[imin(d2.abs(), 31) as usize] as i32;
@@ -3825,6 +3824,15 @@ mod tests {
         let (y, x) = unsafe { (p.c.y, p.c.x) };
         assert_eq!(y, 100);
         assert_eq!(x, 200);
+    }
+
+    #[test]
+    fn test_mv_projection_coincident_reference() {
+        let mv = Mv {
+            c: MvXY { y: 64, x: -32 },
+        };
+        let projected = mv_projection(mv, 2, 0, -2047, 2047);
+        assert_eq!(unsafe { (projected.c.y, projected.c.x) }, (0, 0));
     }
 
     #[test]

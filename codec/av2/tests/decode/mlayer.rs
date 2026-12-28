@@ -137,6 +137,24 @@ fn reordered_tip() -> Vec<u8> {
     .concat()
 }
 
+fn coincident_tip() -> Vec<u8> {
+    // Nine frames of lookahead move both hidden hints from 5 to 4.
+    // The final M1 TIP projects from a picture whose saved offset is zero.
+    [
+        &reordered_tip()[..88],
+        &[
+            1, 8, 0x1e, 0x1c, 0xf4, 0x10, 0x99, 0x0d, 0x21, 0xf8, 0xaf, 0xf0, 0x30, 0xf2, 0x83,
+            0xeb, 0xfe, 0x42, 0x23, 0x25, 0xb3, 0x50, 0x1a, 7, 0x94, 0xf7, 0x65, 0x6b, 0xb0, 0x6b,
+            0x1c, 0xbd, 0xa4, 1, 8, 4, 0x38, 0xd0, 0x25, 0x7d, 1, 8, 4, 0x38, 0xe0, 0x2b, 0xed, 1,
+            8, 6, 0xb8, 0x20, 0xd0, 0x46, 0x73, 0xe0, 1, 8, 5, 0xb8, 0x20, 0xd0, 0x26, 0xff, 1, 8,
+            5, 0xb8, 0x20, 0xe0, 0x2e, 0xe5, 1, 8, 4, 0x38, 0xe0, 0x6d, 0xed, 1, 8, 5, 0xb8, 0x20,
+            0xe0, 0x6f, 0xfa, 1, 8, 6, 0x38, 0xe0, 0xac, 0xd9, 0x5e, 0x28, 1, 8, 7, 0xb8, 0x20,
+            0xe0, 0xab, 0xe2, 0xfc, 0x28,
+        ],
+    ]
+    .concat()
+}
+
 fn rendered(stream: &[Av2TemporalUnit], mode: OutputMode) -> (Vec<usize>, Vec<u8>) {
     let mut decoder = Decoder::new(mode);
     let mut sources = Av2ReferenceSources::default();
@@ -396,6 +414,20 @@ fn reordered_tip_skips_overlay_edges_and_keeps_coincident_motion_unrefined() {
 }
 
 #[test]
+fn a_valid_zero_offset_must_prevent_replacement_by_later_motion() {
+    let stream = units(&coincident_tip());
+    let info = stream[11].frames()[0].info();
+    assert_eq!(info.reference_slots(), Some(&[4, 1, 7, 5, 2, 6, 3][..]));
+    assert_eq!(info.prediction.unwrap().tip_reference_pair, Some([1, 2]));
+    let (ids, samples) = rendered(&stream, OutputMode::Reconstruction);
+    assert_eq!(ids, [0, 1, 4, 7, 3, 6, 8, 9, 2, 5, 10, 11]);
+    assert_eq!(
+        format!("{:x}", Sha256::digest(samples)),
+        "5ac660ec39b23efb39ea255ffdaadd85a3133f2139499e9acbc1396e6546bb56"
+    );
+}
+
+#[test]
 fn reduced_producers_and_their_selected_references_require_independent_proof() {
     let stream = units(SCALED);
     assert!(stream[0].is_closed_random_access());
@@ -525,6 +557,7 @@ fn every_embedded_layer_matches_the_independent_decoder() {
     for data in [
         TIP.to_vec(),
         reordered_tip(),
+        coincident_tip(),
         SCALED.to_vec(),
         three_keys(),
         explicit_slot(),
