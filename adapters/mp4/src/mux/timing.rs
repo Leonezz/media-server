@@ -1,4 +1,4 @@
-use std::num::{NonZeroU32, NonZeroU64};
+use std::num::{NonZeroU32, NonZeroU64, NonZeroU128};
 
 use codec_common::audio::{AudioConfig, AudioPresentation};
 use media_core::sample::SampleClock;
@@ -17,63 +17,95 @@ pub(super) fn gcd(mut a: u64, mut b: u64) -> u64 {
     a
 }
 
-/// Project a rational source clock into nanoseconds while preserving the
-/// MP4 video ticks of each boundary. The track starts at the first source
-/// timestamp, even when a reader restarts its decoder on every repetition.
+/// Project a rational source clock into nanoseconds. The track starts at
+/// the first source timestamp, even if playback restarts on each loop.
+/// Source records have u64 timestamps. A duration or repeat offset can
+/// move the next boundary past u64::MAX while the media time still fits.
 #[derive(Clone, Copy)]
 pub struct VideoSourceClock {
     numerator: NonZeroU32,
     denominator: NonZeroU32,
     first: u64,
     origin_ns: u64,
-    phase_stride: u64,
-    varying_boundaries: bool,
+    tick_stride: u64,
+    ns_stride: u64,
 }
 
 impl VideoSourceClock {
+    const NS_PER_SECOND: u32 = 1_000_000_000;
+
     pub fn new(
         numerator: NonZeroU32,
         denominator: NonZeroU32,
         first: u64,
-        repeat: Option<NonZeroU64>,
+        repeat: Option<NonZeroU128>,
     ) -> Mp4AdapterResult<Self> {
         let divisor = u64::from(denominator.get());
-        let phase_stride = repeat.map_or(divisor, |period| {
-            // The reachable rounding phases form one residue class. Using
-            // the gcd avoids enumerating an arbitrarily long phase cycle.
-            let step = u128::from(period.get())
-                * u128::from(numerator.get())
-                * u128::from(VIDEO_TIMESCALE);
-            gcd(divisor, (step % u128::from(divisor)) as u64)
-        });
-        let varying_boundaries = phase_stride != divisor
-            || repeat.is_some_and(|period| {
-                let ns = u128::from(period.get()) * u128::from(numerator.get()) * 1_000_000_000;
-                !ns.is_multiple_of(u128::from(divisor))
-            });
+        // Reachable phases form one residue class in each output clock.
+        // Reduce before multiplication so even a wide period is safe.
+        let stride = |rate: u32| {
+            repeat.map_or(divisor, |period| {
+                let step = (period.get() % u128::from(divisor))
+                    * u128::from(numerator.get())
+                    * u128::from(rate);
+                gcd(divisor, (step % u128::from(divisor)) as u64)
+            })
+        };
         Ok(Self {
             numerator,
             denominator,
             first,
-            origin_ns: Self::nanos(first, numerator, denominator)?,
-            phase_stride,
-            varying_boundaries,
+            origin_ns: Self::nanos(u128::from(first), numerator, denominator)?,
+            tick_stride: stride(VIDEO_TIMESCALE),
+            ns_stride: stride(Self::NS_PER_SECOND),
         })
     }
 
-    fn nanos(ticks: u64, n: NonZeroU32, d: NonZeroU32) -> Mp4AdapterResult<u64> {
-        // 64 bits of ticks, 32 of numerator and 30 of nanoseconds per second.
-        u64::try_from(crate::timeline::ticks_to_ns(
-            i128::from(ticks) * i128::from(n.get()),
-            d,
+    fn nanos(ticks: u128, n: NonZeroU32, d: NonZeroU32) -> Mp4AdapterResult<u64> {
+        // An overflowing product cannot fit in u64 after division by u32.
+        ticks
+            .checked_mul(u128::from(n.get()) * u128::from(Self::NS_PER_SECOND))
+            .and_then(|value| u64::try_from(value / u128::from(d.get())).ok())
+            .ok_or_else(|| {
+                Mp4AdapterError::InvalidSampleTable("video timestamp exceeds nanoseconds".into())
+            })
+    }
+
+    fn endpoints(&self, start: u128, end: u128) -> Mp4AdapterResult<(u64, u64)> {
+        if start < u128::from(self.first) || start >= end {
+            return Err(Mp4AdapterError::InvalidSampleTable(
+                "invalid video source interval".into(),
+            ));
+        }
+        Ok((
+            Self::nanos(start, self.numerator, self.denominator)?,
+            Self::nanos(end, self.numerator, self.denominator)?,
         ))
-        .map_err(|_| {
-            Mp4AdapterError::InvalidSampleTable("video timestamp exceeds nanoseconds".into())
-        })
     }
 
-    fn boundary(&self, ticks: u64, rounded: u128) -> Mp4AdapterResult<u64> {
-        let ns = Self::nanos(ticks, self.numerator, self.denominator)?;
+    /// Plain media delivery truncates absolute endpoints, with no MP4
+    /// timescale or sample_delta constraint. Even the smallest reachable
+    /// fractional start must advance by at least one nanosecond.
+    pub fn nanosecond_interval(
+        &self,
+        start: u128,
+        end: u128,
+    ) -> Mp4AdapterResult<(u64, NonZeroU64)> {
+        let (from, until) = self.endpoints(start, end)?;
+        let rate = u128::from(self.numerator.get()) * u128::from(Self::NS_PER_SECOND);
+        let phase = (start * rate) % u128::from(self.ns_stride);
+        if phase + (end - start) * rate < u128::from(self.denominator.get()) {
+            return Err(Mp4AdapterError::InvalidSampleTable(
+                "video duration collapses to zero".into(),
+            ));
+        }
+        Ok((
+            from,
+            NonZeroU64::new(until - from).expect("all phases advance"),
+        ))
+    }
+
+    fn boundary(&self, ns: u64, rounded: u128) -> Mp4AdapterResult<u64> {
         let projected = rescale_ns_to_ticks(ns - self.origin_ns, VIDEO_TIMESCALE);
         // Subtracting two truncated endpoints can be on the opposite
         // side of a half tick. Move by at most one nanosecond, only at
@@ -88,36 +120,41 @@ impl VideoSourceClock {
 
     /// Return the absolute DTS and duration. ISO/IEC 14496-12 §8.6.1.1
     /// requires a positive, representable sample_delta at every phase.
-    pub fn interval(&self, start: u64, end: u64) -> Mp4AdapterResult<(u64, NonZeroU64)> {
+    pub fn interval(&self, start: u128, end: u128) -> Mp4AdapterResult<(u64, NonZeroU64)> {
         let invalid = || {
             Mp4AdapterError::InvalidSampleTable(
                 "video interval cannot maintain positive u32 stts steps".into(),
             )
         };
+        // Checking both nanosecond endpoints first also bounds all scaled
+        // numerators below 2^96, including the original (unrounded) step.
+        let (from, until) = self.endpoints(start, end)?;
         let rate = u128::from(self.numerator.get()) * u128::from(VIDEO_TIMESCALE);
         let divisor = u128::from(self.denominator.get());
-        let base =
-            u128::from(start.checked_sub(self.first).ok_or_else(invalid)?) * rate + divisor / 2;
-        let step = u128::from(end.checked_sub(start).ok_or_else(invalid)?) * rate;
-        let stride = u128::from(self.phase_stride);
+        let base = (start - u128::from(self.first)) * rate + divisor / 2;
+        let step = (end - start) * rate;
+        let stride = u128::from(self.tick_stride);
         let min = base % stride;
         let max = min + divisor - stride;
         if min + step < divisor || (max + step) / divisor > u128::from(u32::MAX) {
             return Err(invalid());
         }
-        // The recording path also validates the duration in nanoseconds,
-        // before rounding it to ticks. At the u32 limit a later repetition
-        // can exceed that ceiling even with an unchanged tick delta. Each
-        // projected boundary is strictly within 1 ns of its relative time.
-        if self.varying_boundaries {
-            let ns = u128::from(end - start) * u128::from(self.numerator.get()) * 1_000_000_000;
-            let longest = ns.div_ceil(divisor) + 1;
+        if stride != divisor || u128::from(self.ns_stride) != divisor {
+            // Each projected endpoint is strictly within 1 ns of its
+            // relative time. A whole-ns endpoint is exact on every pass
+            // when the period is also an integral number of nanoseconds.
+            let rate = u128::from(self.numerator.get()) * u128::from(Self::NS_PER_SECOND);
+            let integral =
+                |point: u128| ((point - u128::from(self.first)) * rate).is_multiple_of(divisor);
+            let exact_endpoint =
+                u128::from(self.ns_stride) == divisor && (integral(start) || integral(end));
+            let longest = ((end - start) * rate).div_ceil(divisor) + u128::from(!exact_endpoint);
             if longest > VideoDuration::MAX_NS {
                 return Err(invalid());
             }
         }
-        let start_ns = self.boundary(start, base / divisor)?;
-        let end_ns = self.boundary(end, (base + step) / divisor)?;
+        let start_ns = self.boundary(from, base / divisor)?;
+        let end_ns = self.boundary(until, (base + step) / divisor)?;
         let duration = NonZeroU64::new(end_ns - start_ns).ok_or_else(invalid)?;
         VideoDuration::checked(start_ns, Some(duration))?;
         Ok((start_ns, duration))
@@ -655,7 +692,7 @@ mod source_clock_tests {
                         NonZeroU32::new(p).unwrap(),
                         NonZeroU32::new(VIDEO_TIMESCALE * q).unwrap(),
                         origin,
-                        NonZeroU64::new(period),
+                        NonZeroU128::new(period.into()),
                     )
                     .unwrap();
                     let tick = |t: u64| (t * u64::from(p) + u64::from(q / 2)) / u64::from(q);
@@ -667,7 +704,8 @@ mod source_clock_tests {
                                 .all(|phase| tick(phase + end) > tick(phase + start));
                             for phase in phases {
                                 let (a, b) = (phase + start, phase + end);
-                                let interval = clock.interval(origin + a, origin + b);
+                                let interval =
+                                    clock.interval((origin + a).into(), (origin + b).into());
                                 assert_eq!(
                                     interval.is_ok(),
                                     safe,
@@ -683,7 +721,7 @@ mod source_clock_tests {
                                         assert!(
                                             actual.abs_diff(
                                                 VideoSourceClock::nanos(
-                                                    origin + point,
+                                                    (origin + point).into(),
                                                     clock.numerator,
                                                     clock.denominator
                                                 )
@@ -701,10 +739,48 @@ mod source_clock_tests {
     }
 
     #[test]
+    fn truncated_source_intervals_advance_at_every_reachable_phase() {
+        for q in 10u32..=32 {
+            let denominator = NonZeroU32::new(100_000_000 * q).unwrap();
+            let nanos = |t: u64| t * 10 / u64::from(q);
+            for first in 0u64..4 {
+                for period in 1u64..=10 {
+                    let clock = VideoSourceClock::new(
+                        NonZeroU32::MIN,
+                        denominator,
+                        first,
+                        NonZeroU128::new(period.into()),
+                    )
+                    .unwrap();
+                    for start in first..first + period {
+                        for end in start + 1..=first + period {
+                            let advances = (0..u64::from(q))
+                                .all(|i| nanos(end + i * period) > nanos(start + i * period));
+                            let got = clock.nanosecond_interval(start.into(), end.into());
+                            assert_eq!(
+                                got.is_ok(),
+                                advances,
+                                "q={q} period={period} [{start}, {end})"
+                            );
+                            if let Ok((ns, len)) = got {
+                                assert_eq!((ns, ns + len.get()), (nanos(start), nanos(end)));
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
     fn large_denominators_and_clock_overflow_are_checked_before_handoff() {
         let n = NonZeroU32::MIN;
         let d = NonZeroU32::MAX;
-        let clock = VideoSourceClock::new(n, d, 7, NonZeroU64::new(100_003)).unwrap();
+        let wide = VideoSourceClock::new(n, d, 0, Some(NonZeroU128::MAX)).unwrap();
+        assert!(wide.nanosecond_interval(0, u128::MAX).is_err());
+        assert!(wide.interval(0, u128::MAX).is_err());
+        assert!(wide.nanosecond_interval(0, 5).is_ok());
+        let clock = VideoSourceClock::new(n, d, 7, NonZeroU128::new(100_003)).unwrap();
         assert!(clock.interval(7, 47_728).is_err());
         assert!(clock.interval(7, 47_729).is_ok());
         assert!(clock.interval(6, 8).is_err());
@@ -713,16 +789,16 @@ mod source_clock_tests {
         assert!(VideoSourceClock::new(d, n, u64::MAX, None).is_err());
         let clock =
             VideoSourceClock::new(n, NonZeroU32::new(VIDEO_TIMESCALE).unwrap(), 0, None).unwrap();
-        let maximum = u64::from(u32::MAX);
+        let maximum = u128::from(u32::MAX);
         assert!(clock.interval(0, maximum).is_ok());
         assert!(clock.interval(0, maximum + 1).is_err());
-        assert!(clock.interval(0, u64::MAX).is_err());
+        assert!(clock.interval(0, u128::MAX).is_err());
         // The first two truncated durations fit. The third is 1 ns longer.
         let repeated = VideoSourceClock::new(
             n,
             NonZeroU32::new(VIDEO_TIMESCALE).unwrap(),
             0,
-            NonZeroU64::new(maximum),
+            NonZeroU128::new(maximum),
         )
         .unwrap();
         assert!(repeated.interval(0, maximum).is_err());
@@ -731,7 +807,7 @@ mod source_clock_tests {
             n,
             NonZeroU32::new(VIDEO_TIMESCALE).unwrap(),
             0,
-            NonZeroU64::new(maximum * 3),
+            NonZeroU128::new(maximum * 3),
         )
         .unwrap();
         assert!(fixed.interval(0, maximum).is_ok());

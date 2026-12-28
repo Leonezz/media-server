@@ -3,7 +3,7 @@
 use std::{
     fs::{self, File},
     io::{BufReader, Read, Seek, SeekFrom},
-    num::NonZeroU64,
+    num::{NonZeroU64, NonZeroU128},
     time::SystemTime,
 };
 
@@ -22,7 +22,6 @@ use media_core::MediaFrame;
 use mp4_adapter::{
     live::{Fmp4StreamMuxConfig, Fmp4StreamMuxEngine},
     mux::{Av2VideoValidator, VideoSourceClock},
-    timeline::ticks_to_ns,
 };
 use mp4_formats::boxes::Av2SampleEntryKind;
 use tokio_util::sync::CancellationToken;
@@ -54,6 +53,15 @@ pub(crate) enum IvfInput {
 }
 
 impl IvfInput {
+    fn last_duration(self) -> NonZeroU64 {
+        match self {
+            Self::Inspect(ticks)
+            | Self::File(ticks)
+            | Self::Fragmented(ticks)
+            | Self::Cmaf { ticks, .. } => ticks,
+        }
+    }
+
     /// The suffix only guards against silently publishing a synthetic or
     /// FLV source. Enabling the IVF clock always needs explicit options.
     pub(crate) fn has_extension(path: &str) -> bool {
@@ -74,18 +82,16 @@ pub(super) async fn spawn_ivf_source(
     let path = input.clone();
     // Check the entire stream before starting any output. A later record
     // can invalidate the presumed one-to-one timeline or the MP4 mapping.
-    let (mut source, span, count) = join_result(
+    let (mut source, playback, span, count) = join_result(
         tokio::task::spawn_blocking(move || {
             let config = Fmp4StreamMuxConfig {
                 expect_audio: false,
                 ..Default::default()
             };
-            let (last_duration, mut mux) = match plan {
-                IvfInput::Inspect(ticks) | IvfInput::File(ticks) => (ticks, None),
-                IvfInput::Fragmented(ticks) => (ticks, Some(Fmp4StreamMuxEngine::new(config)?)),
-                IvfInput::Cmaf { ticks, .. } => {
-                    (ticks, Some(Fmp4StreamMuxEngine::new_cmaf(config)?))
-                }
+            let mut mux = match plan {
+                IvfInput::Inspect(_) | IvfInput::File(_) => None,
+                IvfInput::Fragmented(_) => Some(Fmp4StreamMuxEngine::new(config)?),
+                IvfInput::Cmaf { .. } => Some(Fmp4StreamMuxEngine::new_cmaf(config)?),
             };
             let recording = matches!(
                 plan,
@@ -98,11 +104,9 @@ pub(super) async fn spawn_ivf_source(
             );
             let mut file = matches!(plan, IvfInput::File(_))
                 .then(|| Av2VideoValidator::new(Av2SampleEntryKind::Av02));
-            let mut source = IvfFile::open(&path, last_duration)?;
-            if !matches!(plan, IvfInput::Inspect(_)) {
-                source.prepare_clock(loop_input, &stop)?;
-            }
-            let Some((span, count)) = source.pass(0, loop_input, &stop, |frame| {
+            let mut source = IvfFile::open(&path)?;
+            let playback = source.prepare_clock(loop_input, plan, &stop)?;
+            let Some((span, count)) = source.pass(0, playback, &stop, |frame| {
                 if recording {
                     crate::pipeline::output::check_recording_frame(&frame)?;
                 }
@@ -137,7 +141,7 @@ pub(super) async fn spawn_ivf_source(
                     return Err(invalid("not all AV2 IVF pictures are representable in MP4"));
                 }
             }
-            Ok((source, span, count))
+            Ok((source, playback, span, count))
         })
         .await,
     )?;
@@ -149,10 +153,10 @@ pub(super) async fn spawn_ivf_source(
     let mut handle = spawn_reader(input, pace, cancel, 1, move |tx, stop| {
         let mut offset = 0;
         while !stop.is_cancelled() {
-            let pass = source.pass(offset, loop_input, &stop, |frame| {
+            let pass = source.pass(offset, playback, &stop, |frame| {
                 Ok(tx.blocking_send(frame).is_ok())
             })?;
-            if pass.is_none() || !loop_input {
+            if pass.is_none() || !playback.looping {
                 break;
             }
             offset = offset.checked_add(span).ok_or_else(clock_error)?;
@@ -168,7 +172,7 @@ pub(super) async fn spawn_ivf_source(
                 "timebase_numerator": source.base.numerator.get(),
                 "timebase_denominator": source.base.denominator.get(),
                 "ivf_pts_as_dts": true,
-                "last_duration_ticks": source.last_duration.get(),
+                "last_duration_ticks": playback.plan.last_duration().get(),
             }),
         })
     });
@@ -182,12 +186,17 @@ struct IvfFile {
     modified: Option<SystemTime>,
     header: IvfHeader,
     base: IvfTimeBase,
-    last_duration: NonZeroU64,
-    clock: Option<VideoSourceClock>,
+}
+
+#[derive(Clone, Copy)]
+struct Playback {
+    clock: VideoSourceClock,
+    plan: IvfInput,
+    looping: bool,
 }
 
 impl IvfFile {
-    fn open(path: &str, last_duration: NonZeroU64) -> ClientResult<Self> {
+    fn open(path: &str) -> ClientResult<Self> {
         let required =
             || invalid("AV2 IVF input requires a regular file for validation and replay");
         if path == "-" || path.contains("://") || !fs::metadata(path)?.is_file() {
@@ -224,8 +233,6 @@ impl IvfFile {
             modified: metadata.modified().ok(),
             header,
             base,
-            last_duration,
-            clock: None,
         })
     }
 
@@ -261,7 +268,12 @@ impl IvfFile {
 
     // A loop needs its period before the first sample can be checked.
     // Walk only record headers and keep a fixed amount of state.
-    fn prepare_clock(&mut self, looping: bool, stop: &CancellationToken) -> ClientResult<()> {
+    fn prepare_clock(
+        &mut self,
+        looping: bool,
+        plan: IvfInput,
+        stop: &CancellationToken,
+    ) -> ClientResult<Playback> {
         let mut at = self.header.header_size();
         let mut first = None;
         let mut last = 0;
@@ -280,38 +292,38 @@ impl IvfFile {
         }
         let first = first.ok_or_else(|| invalid("empty AV2 IVF file"))?;
         let repeat = if looping {
-            Some(
-                last.checked_sub(first)
-                    .and_then(|span| span.checked_add(self.last_duration.get()))
-                    .and_then(NonZeroU64::new)
-                    .ok_or_else(clock_error)?,
-            )
+            let distance = last.checked_sub(first).ok_or_else(clock_error)?;
+            NonZeroU128::new(u128::from(distance) + u128::from(plan.last_duration().get()))
         } else {
             None
         };
-        self.clock = Some(VideoSourceClock::new(
-            self.base.numerator,
-            self.base.denominator,
-            first,
-            repeat,
-        )?);
-        Ok(())
+        let clock =
+            VideoSourceClock::new(self.base.numerator, self.base.denominator, first, repeat)?;
+        Ok(Playback {
+            clock,
+            plan,
+            looping,
+        })
     }
 
     /// Return the repeat interval in the original clock and the number of
     /// pictures. A cancelled read must never flush a partial unit as EOF.
     fn pass(
         &mut self,
-        offset_ticks: u64,
-        looping: bool,
+        offset_ticks: u128,
+        playback: Playback,
         stop: &CancellationToken,
         mut emit: impl FnMut(MediaFrame) -> ClientResult<bool>,
-    ) -> ClientResult<Option<(u64, u64)>> {
+    ) -> ClientResult<Option<(u128, u64)>> {
         self.check_file()?;
         let mut at = self.header.header_size();
         self.reader.seek(SeekFrom::Start(at as u64))?;
         let mut assembler = Av2TemporalAssembler::default();
-        let mut pictures = Pictures::default();
+        let mut pictures = Pictures {
+            playback,
+            order: Av2OutputOrder::default(),
+            config: None,
+        };
         let mut previous = None;
         let mut first = None;
         let mut count = 0;
@@ -323,7 +335,7 @@ impl IvfFile {
             at += IVF_FRAME_HEADER_LEN;
             let size = record.frame_size as usize;
             let pts = offset_ticks
-                .checked_add(record.timestamp)
+                .checked_add(u128::from(record.timestamp))
                 .ok_or_else(clock_error)?;
             if previous.is_some_and(|last| pts <= last) {
                 return Err(invalid("AV2 IVF requires strictly increasing PTS"));
@@ -379,9 +391,9 @@ impl IvfFile {
             })?
             .ok_or_else(|| invalid("incomplete AV2 IVF temporal unit"))?;
         let end = last
-            .checked_add(self.last_duration.get())
+            .checked_add(u128::from(playback.plan.last_duration().get()))
             .ok_or_else(clock_error)?;
-        let boundary = if looping {
+        let boundary = if playback.looping {
             Boundary::NextPicture(end)
         } else {
             Boundary::EndOfFile(end)
@@ -394,27 +406,17 @@ impl IvfFile {
         }
         Ok(Some((end - first, count)))
     }
-
-    fn nanos(&self, ticks: u64) -> ClientResult<u64> {
-        // 64-bit ticks * 32-bit numerator * 1e9 fits i128. Scale both
-        // endpoints from the fixed origin, including across loop boundaries.
-        u64::try_from(ticks_to_ns(
-            i128::from(ticks) * i128::from(self.base.numerator.get()),
-            self.base.denominator,
-        ))
-        .map_err(|_| clock_error())
-    }
 }
 
 // AV2 §6.4.12 constrains the distance to the next displayed picture.
 // A user-supplied tail defines that distance only when playback repeats.
 enum Boundary {
-    NextPicture(u64),
-    EndOfFile(u64),
+    NextPicture(u128),
+    EndOfFile(u128),
 }
 
-#[derive(Default)]
 struct Pictures {
+    playback: Playback,
     order: Av2OutputOrder<()>,
     config: Option<Av2FrameConfig>,
 }
@@ -424,7 +426,7 @@ impl Pictures {
         &mut self,
         source: &IvfFile,
         unit: Av2TemporalUnit,
-        start: u64,
+        start: u128,
         boundary: Boundary,
         emit: &mut impl FnMut(MediaFrame) -> ClientResult<bool>,
     ) -> ClientResult<bool> {
@@ -465,7 +467,13 @@ impl Pictures {
                 "AV2 IVF requires one immediate output and no reordered or hidden pictures",
             ));
         }
-        if seq.decoder_model.is_some() || !picture.removal_timings().is_empty() {
+        if seq.decoder_model.is_some()
+            || !picture.removal_timings().is_empty()
+            || unit
+                .obus()
+                .iter()
+                .any(|record| record.obu.has_ops_decoder_model())
+        {
             return Err(invalid(
                 "cannot override the AV2 decoder model with IVF PTS",
             ));
@@ -476,20 +484,21 @@ impl Pictures {
                     .content_interpretation()
                     .and_then(|ci| ci.timing_info)
                 {
-                    validate_interval(source.base, next - start, timing)?;
+                    let duration = u64::try_from(next - start).map_err(|_| clock_error())?;
+                    validate_interval(source.base, duration, timing)?;
                 }
                 next
             }
             Boundary::EndOfFile(end) => end,
         };
-        let (dts, duration) = if let Some(clock) = source.clock {
-            clock.interval(start, end)?
-        } else {
-            let dts = source.nanos(start)?;
-            let until = source.nanos(end)?;
-            let duration = NonZeroU64::new(until - dts)
-                .ok_or_else(|| invalid("AV2 IVF duration collapses to zero"))?;
-            (dts, duration)
+        let clock = self.playback.clock;
+        let (dts, duration) = match self.playback.plan {
+            IvfInput::Inspect(_) => clock.nanosecond_interval(start, end).map_err(|_| {
+                invalid("AV2 IVF duration collapses to zero or exceeds the nanosecond clock")
+            })?,
+            IvfInput::Cmaf { .. } | IvfInput::File(_) | IvfInput::Fragmented(_) => {
+                clock.interval(start, end)?
+            }
         };
         if self
             .config
@@ -611,9 +620,13 @@ mod tests {
             .concat(),
         )
         .unwrap();
-        let mut source = IvfFile::open(path.to_str().unwrap(), NonZeroU64::MIN).unwrap();
-        source
-            .prepare_clock(true, &CancellationToken::new())
+        let mut source = IvfFile::open(path.to_str().unwrap()).unwrap();
+        let playback = source
+            .prepare_clock(
+                true,
+                IvfInput::File(NonZeroU64::MIN),
+                &CancellationToken::new(),
+            )
             .unwrap();
         let mut offset = 0;
         for (start, end) in [
@@ -623,7 +636,7 @@ mod tests {
         ] {
             let mut configured = false;
             let (span, count) = source
-                .pass(offset, true, &CancellationToken::new(), |frame| {
+                .pass(offset, playback, &CancellationToken::new(), |frame| {
                     match frame {
                         MediaFrame::VideoConfig { timestamp_nano, .. } => {
                             assert_eq!(timestamp_nano, start);

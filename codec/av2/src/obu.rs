@@ -293,6 +293,15 @@ impl Av2Obu {
             None
         }
     }
+    /// §6.10.5. An operating point can signal a decoder model even
+    /// when the sequence header itself carries no model parameters.
+    pub fn has_ops_decoder_model(&self) -> bool {
+        self.operating_point_set().is_some_and(|set| {
+            set.operating_points()
+                .iter()
+                .any(|point| point.ops_decoder_model_info.is_some())
+        })
+    }
     pub const fn buffer_removal_timing(&self) -> Option<&Av2BufferRemovalTiming> {
         if let PayloadInfo::BufferRemovalTiming(value) = &self.syntax {
             Some(value)

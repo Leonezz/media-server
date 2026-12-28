@@ -7,7 +7,6 @@ use codec_av2::{
     assembly::{Av2CodedFrame, Av2FrameConfig, Av2Output, Av2TemporalUnit},
     content::Av2TimingInfo,
     metadata::Av2MetadataPayload as Metadata,
-    obu::Av2Obu,
 };
 use codec_common::MediaFrameTimestamp;
 
@@ -18,14 +17,6 @@ use crate::{
 
 pub(super) fn timing(config: &Av2FrameConfig) -> Option<Av2TimingInfo> {
     config.content_interpretation()?.timing_info
-}
-
-fn has_decoder_model(obu: &Av2Obu) -> bool {
-    obu.operating_point_set().is_some_and(|set| {
-        set.operating_points()
-            .iter()
-            .any(|op| op.ops_decoder_model_info.is_some())
-    })
 }
 
 fn needs_tick_units(frame: &Av2CodedFrame) -> bool {
@@ -59,7 +50,7 @@ pub(super) fn validate_config(config: &Av2FrameConfig) -> Mp4AdapterResult<()> {
     if seq.decoder_model.is_some()
         || config
             .external_parameters()
-            .any(|(_, obu)| has_decoder_model(obu))
+            .any(|(_, obu)| obu.has_ops_decoder_model())
     {
         return Err(Mp4AdapterError::UnsupportedCodec(
             "AV2 decoder model requires the original CI clock".into(),
@@ -106,7 +97,7 @@ impl Clock {
         };
         // §§6.4.1, 6.11, 6.16.7, 6.16.11 and E.4.2. A sample timeline
         // cannot recover the original tick units used by these records.
-        if unit.obus().iter().any(|r| has_decoder_model(&r.obu))
+        if unit.obus().iter().any(|r| r.obu.has_ops_decoder_model())
             || unit.frames().iter().any(needs_tick_units)
         {
             return Err(Mp4AdapterError::UnsupportedCodec(

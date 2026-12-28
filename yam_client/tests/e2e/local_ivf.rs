@@ -290,6 +290,133 @@ async fn ivf_loop_checks_every_reachable_phase_before_starting_any_sink() {
 }
 
 #[tokio::test]
+async fn wide_ivf_ticks_are_limited_by_the_destination_clock() {
+    let dir = tempfile::tempdir().unwrap();
+    let input = dir.path().join("wide.ivf");
+    let (mut header, mut frames) = unpack(TEN_BIT);
+    header.timebase_numerator = 1;
+    header.timebase_denominator = 2_000_000_000;
+    // The final boundary can exceed the on-wire u64 even in the first
+    // pass. The timestamp in nanoseconds and every sample_delta still fit.
+    for (first, tail) in [
+        (u64::MAX, 33_333_333_u64),
+        (u64::MAX - 33_333_333, 33_333_333),
+        (0, 95_443_717_666_666), // the longest representable whole-ns duration
+    ] {
+        frames[0].timestamp = first;
+        fs::write(&input, pack(&header, &frames)).unwrap();
+        let length = tail.to_string();
+        let opts = [
+            "--in-format",
+            "ivf",
+            "--ivf-pts-as-dts",
+            &length,
+            "--loop",
+            "--max-frames",
+            "3",
+        ];
+        let tick =
+            |i: u128| ((i * u128::from(tail) * 90_000 + 1_000_000_000) / 2_000_000_000) as u64;
+        let expected: Vec<_> = (0..3)
+            .map(|i| (1, tick(i), (tick(i + 1) - tick(i)) as u32))
+            .collect();
+        pipe(&input, Path::new("discard"), &opts).await.unwrap();
+        for ext in ["mp4", "m4s"] {
+            let output = dir.path().join(format!("wide.{ext}"));
+            pipe(&input, &output, &opts).await.unwrap();
+            assert_eq!(sample_table(&output), expected);
+        }
+    }
+}
+
+#[tokio::test]
+async fn a_half_tick_boundary_can_advance_the_mp4_clock_when_absolute_nanos_collapse() {
+    let dir = tempfile::tempdir().unwrap();
+    let input = dir.path().join("half-tick.ivf");
+    let (mut header, mut frames) = unpack(&key_sequence(2));
+    header.timebase_numerator = 1;
+    header.timebase_denominator = 1_800_000_000;
+    frames[1].timestamp = 29_999;
+    fs::write(&input, pack(&header, &frames)).unwrap();
+    let opts = ["--in-format", "ivf", "--ivf-pts-as-dts", "1"];
+    // Both 29,999 and 30,000 truncate to 16,666 ns. Only the latter
+    // rounds to two ticks at 90 kHz. The next loop loses this step.
+    assert!(pipe(&input, Path::new("discard"), &opts).await.is_err());
+    for ext in ["mp4", "m4s"] {
+        let output = dir.path().join(format!("half-tick.{ext}"));
+        pipe(&input, &output, &opts).await.unwrap();
+        assert_eq!(sample_table(&output), [(1, 0, 1), (1, 1, 1)]);
+        let looping = [&opts[..], &["--loop", "--max-frames", "1"]].concat();
+        let invalid = dir.path().join(format!("loop.{ext}"));
+        assert!(pipe(&input, &invalid, &looping).await.is_err());
+        assert!(!invalid.exists());
+    }
+}
+
+#[tokio::test]
+async fn inspection_checks_subnanosecond_steps_at_every_reachable_loop_phase() {
+    let dir = tempfile::tempdir().unwrap();
+    let input = dir.path().join("phase.ivf");
+    let (mut header, mut frames) = unpack(&key_sequence(2));
+    header.timebase_numerator = 1;
+    let opts = ["--in-format", "ivf", "--ivf-pts-as-dts", "1"];
+    let sink = Path::new("discard");
+    for (rate, pts, safe) in [(1_200_000_000, 3, true), (1_500_000_000, 4, false)] {
+        header.timebase_denominator = rate;
+        frames[1].timestamp = pts;
+        fs::write(&input, pack(&header, &frames)).unwrap();
+        pipe(&input, sink, &opts).await.unwrap();
+        // The first pass is valid for both. In the second case the next
+        // pass would truncate its last record to zero. Reject up front.
+        let run = [
+            &opts[..],
+            &["--loop", "--max-frames", if safe { "13" } else { "1" }],
+        ]
+        .concat();
+        let result = pipe(&input, sink, &run).await;
+        if safe {
+            assert_eq!(result.unwrap().frames_forwarded, 13);
+        } else {
+            assert!(
+                result
+                    .unwrap_err()
+                    .public_message()
+                    .contains("collapses to zero")
+            );
+        }
+    }
+}
+
+#[tokio::test]
+async fn operating_point_decoder_models_cannot_be_retimed_even_without_ci() {
+    use codec_av2::obu::Av2Obu;
+
+    let dir = tempfile::tempdir().unwrap();
+    let input = dir.path().join("model.ivf");
+    let (mut header, frames) = unpack(include_bytes!("../../../analyzer/inputs/tests/svt-av2.ivf"));
+    header.frame_count = 1;
+    let mut key = frames[0].clone();
+    let td = Av2Obu::decode(&mut ByteReader::from_slice(&key.payload))
+        .unwrap()
+        .encoded_len();
+    // §6.10.5. An OPS with a decoder model for its only operating point.
+    let ops = [0x0a, 0x48, 9, 0, 0, 4, 0x94, 0x90, 8, 0x80, 0x40];
+    key.payload = [&key.payload[..td], &ops, &key.payload[td..]]
+        .concat()
+        .into();
+    fs::write(&input, pack(&header, &[key])).unwrap();
+    for output in [
+        "discard".into(),
+        dir.path().join("a.mp4"),
+        dir.path().join("a.m4s"),
+    ] {
+        let error = pipe(&input, &output, CLOCK).await.unwrap_err();
+        assert!(error.public_message().contains("decoder model"));
+        assert!(!output.exists());
+    }
+}
+
+#[tokio::test]
 async fn fixed_interval_applies_to_the_loop_seam_and_not_to_the_end_of_a_file() {
     let dir = tempfile::tempdir().unwrap();
     let input = dir.path().join("fixed.ivf");
