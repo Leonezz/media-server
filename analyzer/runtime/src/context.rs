@@ -167,6 +167,33 @@ impl Stamp {
         }
     }
 
+    // Use the declared clock only to plan the window. The actual decoder
+    // output and the edit in its rate determine which samples are measured.
+    // Empty priming packets occupy no presentation time. Keep damage visible.
+    fn audible_start(self, session: &AnalysisSession) -> Option<i64> {
+        let Some(projection) = session.queries().container() else {
+            return Some(self.us);
+        };
+        let Some(rate) = session
+            .audio_properties(self.id)
+            .and_then(|p| p.sample_rate)
+            .filter(|&r| r != 0)
+        else {
+            return Some(self.us);
+        };
+        match projection.audible_samples(self.id, rate) {
+            Some(r) if r.is_empty() && !session.frame(self.id)?.is_corrupted => None,
+            Some(r) => Some(self.sample_time(r.start, rate)),
+            None => Some(self.us),
+        }
+    }
+
+    fn sample_time(self, sample: usize, rate: u32) -> i64 {
+        let offset = sample as u128 * 1_000_000 / u128::from(rate);
+        self.us
+            .saturating_add_unsigned(u64::try_from(offset).unwrap_or(u64::MAX))
+    }
+
     // A neighbouring timestamp may be quantized by one source tick.
     // Never bridge a longer clock hole or extrapolate packet duration.
     fn offset(self, origin: i64, rate: u32, written: usize, prior_length: usize) -> i64 {
@@ -275,7 +302,18 @@ fn window(
     // Near the start or end of a recording, borrow time from the other side
     // so a 5 s request still shows 5 s when the track is long enough.
     let mut start = match &selection {
-        Window::Centered(_) => center.us.saturating_sub(width / 2).max(stamps[0].us),
+        Window::Centered(_) => {
+            let anchor = center.audible_start(session).unwrap_or(center.us);
+            let mut left = stamps[0].us;
+            for &stamp in &stamps {
+                check_cancelled(cancelled)?;
+                if let Some(first) = stamp.audible_start(session) {
+                    left = first;
+                    break;
+                }
+            }
+            anchor.saturating_sub(width / 2).max(left)
+        }
         Window::Interval(range) => range.start,
     };
     let limit = start.saturating_add(width);
@@ -322,8 +360,7 @@ fn window(
                 .container()
                 .and_then(|projection| projection.audible_samples(last.id, chunk.sample_rate))
                 .map_or(samples, |r| r.end.min(samples));
-            let duration = (end as i64 * 1_000_000) / i64::from(chunk.sample_rate);
-            let end = last.us.saturating_add(duration).min(limit);
+            let end = last.sample_time(end, chunk.sample_rate).min(limit);
             start = end.saturating_sub(width).max(stamps[0].us);
         }
     }
@@ -464,9 +501,7 @@ fn decode_window(
             continue;
         }
         if audible.is_some() && pcm.samples.is_empty() && last_gap.is_none() {
-            let first_us = stamp
-                .us
-                .saturating_add(first_sample as i64 * 1_000_000 / i64::from(rate));
+            let first_us = stamp.sample_time(first_sample, rate);
             start_us = first_us.max(start_us).min(bounds.end);
         }
         let max_samples = sample_offset(bounds.end, start_us, rate).max(0) as usize;

@@ -157,8 +157,7 @@ fn flac_cancel_and_crc_failure_cannot_publish_a_stale_measurement() {
     assert_eq!(worker.decode_audio(&s, ids[0]).unwrap(), good);
 }
 
-#[test]
-fn flac_a_single_block_can_cover_an_interval_more_than_one_second_after_its_pts() {
+fn long_block(edit: Option<(u32, u32)>) -> AnalysisSession {
     // FFmpeg -ar 48000 -ac 1 -c:a flac -frame_size 57600. One block of
     // constant signed 16-bit samples (1357). The two pieces are the dfLa
     // payload and the complete frame, including both CRCs.
@@ -170,7 +169,12 @@ fn flac_a_single_block_can_cover_an_interval_more_than_one_second_after_its_pts(
     let packet = &[
         0xff, 0xf8, 0x7a, 0x08, 0x00, 0xe0, 0xff, 0x77, 0x00, 0x05, 0x4d, 0xd6, 0xc4,
     ];
-    let s = single_audio_chunk(b"fLaC", 1, (b"dfLa", config), 57600, &[packet], None);
+    single_audio_chunk(b"fLaC", 1, (b"dfLa", config), 57_600, &[packet], edit)
+}
+
+#[test]
+fn flac_a_single_block_can_cover_an_interval_more_than_one_second_after_its_pts() {
+    let s = long_block(None);
     let id = track(&s, 1)[0];
     assert_eq!(s.audio_duration_us(id), Some(1_200_000));
     let read = |interval| {
@@ -195,9 +199,8 @@ fn flac_a_single_block_can_cover_an_interval_more_than_one_second_after_its_pts(
     ));
 }
 
-#[test]
-fn flac_damaged_long_tail_remains_visible_without_a_measured_span() {
-    // Two blocks encoded as above, with the second CRC-16 damaged.
+fn long_pair(edit: Option<(u32, u32)>, damage_tail: bool) -> AnalysisSession {
+    // Two blocks encoded as above, optionally damaging the second CRC-16.
     let config = &[
         0x00, 0x00, 0x00, 0x00, 0x80, 0x00, 0x00, 0x22, 0xe1, 0x00, 0xe1, 0x00, 0x00, 0x00, 0x0d,
         0x00, 0x00, 0x0d, 0x0b, 0xb8, 0x00, 0xf0, 0x00, 0x01, 0xc2, 0x00, 0x21, 0xa3, 0xd6, 0xf3,
@@ -206,17 +209,90 @@ fn flac_damaged_long_tail_remains_visible_without_a_measured_span() {
     let first = &[
         0xff, 0xf8, 0x7a, 0x08, 0x00, 0xe0, 0xff, 0x77, 0x00, 0x05, 0x4d, 0xd6, 0xc4,
     ];
-    let second = &[
-        0xff, 0xf8, 0x7a, 0x08, 0x01, 0xe0, 0xff, 0x1c, 0x00, 0x05, 0x4d, 0x4b, 0xc4,
+    let mut second = [
+        0xff, 0xf8, 0x7a, 0x08, 0x01, 0xe0, 0xff, 0x1c, 0x00, 0x05, 0x4d, 0x4b, 0xc5,
     ];
-    let s = single_audio_chunk(
+    if damage_tail {
+        *second.last_mut().unwrap() ^= 1;
+    }
+    single_audio_chunk(
         b"fLaC",
         1,
         (b"dfLa", config),
         57_600,
-        &[first, second],
-        None,
-    );
+        &[first, &second],
+        edit,
+    )
+}
+
+#[test]
+fn flac_centered_context_begins_at_the_first_audible_sample_of_a_long_edit() {
+    let stop = AtomicBool::new(false);
+    for (s, index, source, first, count) in [
+        (long_block(Some((52_800, 4_800))), 0, 0, 52_800, 4_800),
+        (
+            long_pair(Some((96_000, 19_200)), false),
+            1,
+            1,
+            38_400,
+            19_200,
+        ),
+        (
+            long_pair(Some((33_600, 81_600)), false),
+            0,
+            0,
+            33_600,
+            48_000,
+        ),
+        (
+            long_pair(Some((33_600, 81_600)), false),
+            1,
+            0,
+            33_600,
+            48_000,
+        ),
+    ] {
+        let ids = track(&s, 1);
+        let id = ids[index];
+        assert_eq!(
+            s.mp4_record(ids[source]).unwrap().audible_samples,
+            Some(first..57_600)
+        );
+        let start = (source * 57_600 + first) as i64 * 1_000_000 / 48_000;
+        let c = analyze_audio_context(playback().audio(), &s, id, 1, &stop).unwrap();
+        assert_eq!(c.start_us, start);
+        assert_eq!(c.samples(), count);
+        assert_eq!(c.frame_sample(0), Some((ids[source], first)));
+        assert!(c.span(id).is_some());
+        assert_eq!(c.skipped, 0);
+        let interval = start..start + (count as i64 * 1_000_000 / 48_000);
+        let clip =
+            decode_audio_interval(playback().audio(), &s, ids[source], interval, &stop).unwrap();
+        assert_eq!(clip.samples, c.pcm.samples);
+    }
+}
+
+#[test]
+fn flac_in_an_unsupported_container_is_distinct_from_a_damaged_block() {
+    let movie = long_block(None);
+    let frame = movie.frame(track(&movie, 1)[0]).unwrap();
+    let payload = movie.source.slice(frame.payload_range.clone()).unwrap();
+    assert_eq!(payload.len(), 13);
+    let mut bytes = b"FLV\x01\x04\0\0\0\x09\0\0\0\0\x08\0\0\x12\0\0\0\0\0\0\0\x91fLaC".to_vec();
+    bytes.extend_from_slice(payload);
+    bytes.extend_from_slice(&29u32.to_be_bytes());
+    let s = Inputs::from_bytes("capture.flv", bytes.into(), None).unwrap();
+    let id = s.packets[0].frame_id.unwrap();
+    assert!(!s.frame(id).unwrap().is_corrupted);
+    assert!(matches!(
+        playback().audio().decode_audio(&s, id),
+        Err(DecodeError::UnsupportedTrack(_))
+    ));
+}
+
+#[test]
+fn flac_damaged_long_tail_remains_visible_without_a_measured_span() {
+    let s = long_pair(None, true);
     let ids = track(&s, 1);
     assert!(s.frame(ids[1]).unwrap().is_corrupted);
     let stop = AtomicBool::new(false);

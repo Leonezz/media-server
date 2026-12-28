@@ -32,6 +32,11 @@ impl AudioDecoder for FlacDecoder {
         let mut run = || -> Result<_, AudioIssue> {
             check(cancelled)?;
             let access = Access::new(session, record, FLAC_ID)?;
+            if session.format != analyzer_inputs::formats::MP4 {
+                return Err(AudioIssue::Unsupported(
+                    "FLAC decoding requires an MP4 sample description",
+                ));
+            }
             let raw = access.bounded_bytes(DEFAULT_MAX_WIRE_FRAME_LEN)?;
             let config = session
                 .mp4_description(id)
