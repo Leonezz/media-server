@@ -52,7 +52,7 @@ impl TrackIndex {
                 frame.kind,
                 FrameKind::VideoKey | FrameKind::VideoDelta | FrameKind::Audio
             )
-            || record.is_none_or(|r| r.config.is_none() || r.clock().is_none())
+            || record.is_none_or(|r| r.inspection_only || r.config.is_none() || r.clock().is_none())
         {
             self.invalid.push(frame.id);
         }

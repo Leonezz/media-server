@@ -1202,10 +1202,11 @@ fn enhanced_ac3_config_changes_and_edits_follow_the_primary_pcm_clock() {
         assert_eq!(pcm.sample_rate, 48_000);
     }
     let almost = single_audio_chunk(b"ec-3", 1, (b"dec3", dec3), 1535, &packets, None);
+    let mut local = playback().audio();
     for id in track(&almost, 1) {
-        assert_eq!(
-            almost.mp4_record(id).unwrap().audible_samples,
-            Some(0..1536)
-        );
+        let record = almost.mp4_record(id).unwrap();
+        assert_eq!(record.audible_samples, Some(0..1536));
+        assert!(!record.delivered);
+        assert_eq!(local.decode_audio(&almost, id).unwrap().samples.len(), 1536);
     }
 }

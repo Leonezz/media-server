@@ -3875,12 +3875,24 @@ fn eac3_rejected_sample_clock_is_not_hidden_by_a_valid_packet() {
     });
     let frames = s.track_frames(TrackId(2));
     let sample = frames[1];
-    assert!(s.frame(sample).unwrap().is_corrupted);
+    // The clock is invalid, the physical packet is intact. It can be
+    // inspected and decoded, but the original row cannot be remuxed.
+    assert!(!s.frame(sample).unwrap().is_corrupted);
     let record = s.mp4_record(sample).unwrap();
+    assert!(!record.delivered);
     assert_eq!(record.source.generation, 0);
     assert_eq!(record.config, Some(frames[0]));
     assert_eq!(record.clock().unwrap().duration, 1024);
-    assert_eq!(record.audible_samples, Some(0..0));
+    assert_eq!(record.audible_samples, Some(0..1536));
+    let frame = sample.0 as usize;
+    assert!(
+        s.export_plan(analyzer_inputs::ExportRange {
+            start_frame: frame,
+            end_frame: frame,
+            snap_to_gop_idr: false,
+        })
+        .is_err()
+    );
     assert!(
         s.frame_diagnostics(sample).any(
             |d| d.code == "MP4_INVALID_SAMPLE" && d.detail.contains("mp4.invalid_sample_table")

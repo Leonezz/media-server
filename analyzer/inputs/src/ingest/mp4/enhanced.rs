@@ -99,37 +99,35 @@ impl Track {
             .flatten();
         self.bind_eac3(draft, bytes, &mut record, location, config)?;
         self.seen_audio = true;
-        // Annex F.2 requires six blocks. A verified short group can still
-        // be decoded locally. A complete packet never overrides a rejected
-        // sample clock or another container constraint.
-        let (code, detail) = match crate::audio::eac3::packet(sample.raw.clone(), Some(config)) {
-            Ok(p) if p.blocks() != Eac3Packet::ISO_BLOCKS => {
-                let count = p.samples_per_channel();
-                let start = to_pcm(clock, rate, clock.dts.into());
-                let window = edit.map_or(0..u128::MAX, |e| e.audio_interval(rate));
-                record.audible_samples =
-                    intersect_samples(start, start + u128::from(count), window);
-                (
-                    "MP4_EAC3_PARTIAL_SAMPLE",
-                    format!(
-                        "Track {track_id}, {} blocks in an E-AC-3 sample, expected {}",
-                        p.blocks(),
-                        Eac3Packet::ISO_BLOCKS
-                    ),
-                )
-            }
-            _ => {
-                sample.damaged = true;
-                record.audible_samples = Some(0..0);
-                (
-                    "MP4_INVALID_SAMPLE",
-                    format!(
-                        "Track {track_id}, byte {}. {}",
-                        sample.range.start,
-                        inventory::reason(rejection)
-                    ),
-                )
-            }
+        // Rejection prevents delivery and remux. A bad sample-table clock
+        // does not change the PCM produced by a verified primary service.
+        let checked = crate::audio::eac3::packet(sample.raw.clone(), Some(config));
+        if let Ok(p) = &checked {
+            let start = to_pcm(clock, rate, clock.dts.into());
+            let end = start + u128::from(p.samples_per_channel());
+            let window = edit.map_or(0..u128::MAX, |e| e.audio_interval(rate));
+            record.audible_samples = intersect_samples(start, end, window);
+        } else {
+            sample.damaged = true;
+            record.audible_samples = Some(0..0);
+        }
+        let (code, detail) = match checked {
+            Ok(p) if p.blocks() != Eac3Packet::ISO_BLOCKS => (
+                "MP4_EAC3_PARTIAL_SAMPLE",
+                format!(
+                    "Track {track_id}, {} blocks in an E-AC-3 sample, expected {}",
+                    p.blocks(),
+                    Eac3Packet::ISO_BLOCKS
+                ),
+            ),
+            _ => (
+                "MP4_INVALID_SAMPLE",
+                format!(
+                    "Track {track_id}, byte {}. {}",
+                    sample.range.start,
+                    inventory::reason(rejection)
+                ),
+            ),
         };
         let id = self.index_record(draft, record, sample);
         inventory::issue(draft, packet, Some(id), code, detail);
