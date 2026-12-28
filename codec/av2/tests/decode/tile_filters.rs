@@ -155,6 +155,15 @@ const EQUAL_CLASSES: [u8; 15] = [
 
 fn accepted() -> Vec<(Vec<u8>, &'static str)> {
     let plain = "ca75153e0f1e11d14ab5f6166648a158eafd0640c229c53f14064f2a1afd4c0a";
+    let rows = "9e608e1452ddc035d327e6cf50c3307489d8ca63549b7ce2c90a1591c1564646";
+    let color = "dfae2c37c406111e330dd49c3fc655f620e3112508427996af6e9cbf9539a98f";
+    let isolated_chroma = |plane| {
+        let mut bytes = change(COLOR, 19, 0x81);
+        bytes[20] = plane;
+        bytes
+    };
+    let mut unequal = EQUAL_CLASSES;
+    unequal[13..].copy_from_slice(&[0x44, 0x92]); // different offsets for the last class
     vec![
         (
             change(COLUMNS, 12, 0x81),
@@ -162,13 +171,41 @@ fn accepted() -> Vec<(Vec<u8>, &'static str)> {
         ), // filtering across tiles allowed
         (change(COLUMNS, 18, 0x80), plain), // both Y passes off
         (change(COLUMNS, 18, 0x81), plain), // horizontal edges only
+        (COLUMNS.to_vec(), plain),
+        (change(COLUMNS, 18, 0x82), plain), // vertical edges only
+        (change(ROWS, 18, 0x82), rows),
+        (change(ROWS, 18, 0x81), rows),
+        (COLOR.to_vec(), color),
+        (GROUPS.to_vec(), color),
+        (isolated_chroma(0x40), color),
+        (isolated_chroma(0x80), color),
         (
-            change(ROWS, 18, 0x82),
-            "9e608e1452ddc035d327e6cf50c3307489d8ca63549b7ce2c90a1591c1564646",
-        ), // vertical edges only
+            CDEF.to_vec(),
+            "ad4868462af1f699aca511064aa5e14f5fe81e50a2f0af2c0d8f7027d43a14d0",
+        ),
         (
-            COLOR.to_vec(),
-            "dfae2c37c406111e330dd49c3fc655f620e3112508427996af6e9cbf9539a98f",
+            CCSO.to_vec(),
+            "9cd3b76b0c3d5f0ee32f7eed97a41ff3c0b345ccc97487197297241b5b76f637",
+        ),
+        (
+            diagonal_ccso(unequal),
+            "70258a2e59560f4c5e9eb07684af6acbdf3fa36095b44bb9934ec60ee3e7d6eb",
+        ),
+        (
+            mixed_references(0),
+            "6cf5ea0a68052a0ab04a0c7941cdda0bf22543231bbb4bcdc9c7bdfac9b56c10",
+        ),
+        (
+            mixed_references(1),
+            "94e3e3eb333cb6248c8ee9b030f6e6ccad01db3d93bb401b839f718e67c45708",
+        ),
+        (
+            tip_chain(false),
+            "3ae59dbb84a833c50e0a0660527881352ea85c024cd812a487d0c30db77d8f23",
+        ),
+        (
+            tip_chain(true),
+            "26d0636ef926f1ec4a84e4cae469273c8edb91b18752eaed0016d6567e5d2898",
         ),
         (
             SINGLE.to_vec(),
@@ -215,28 +252,39 @@ fn accepted() -> Vec<(Vec<u8>, &'static str)> {
     ]
 }
 
+// Five §7.16 pictures use the earlier key and inter after ordinary
+// isolated CDEF (8-bit) or deblocking (10-bit, explicit TIP Q).
+fn tip_chain(ten_bit: bool) -> Vec<u8> {
+    let (mut bytes, suffix): (_, &[u8]) = if ten_bit {
+        let mut b = include_bytes!("../data/avm-tip-explicit-q.obu")[..134].to_vec();
+        b[23] |= 4;
+        (b, &[0x8a, 0x9f, 0xff, 0x40, 0x70])
+    } else {
+        let mut b = include_bytes!("../data/avm-tip-chroma-deltas.obu")[..135].to_vec();
+        b[25] |= 0x10;
+        (b, &[0x9b, 0xc0])
+    };
+    for order_hint in 2..=6 {
+        bytes.extend([
+            1,
+            8,
+            4 + suffix.len() as u8,
+            0x38,
+            0xe0,
+            (order_hint << 5) | 5,
+            3,
+        ]);
+        bytes.extend_from_slice(suffix);
+    }
+    bytes
+}
+
 fn unsupported() -> Vec<(Vec<u8>, &'static str)> {
-    let deblock = "tile-independent deblocking";
-    let mut cases = vec![
-        (COLUMNS.to_vec(), deblock),
-        (change(COLUMNS, 18, 0x82), deblock),
-        (change(ROWS, 18, 0x81), deblock),
-        (GROUPS.to_vec(), deblock),
-        (CDEF.to_vec(), "tile-independent CDEF"),
+    vec![
         (GDF.to_vec(), "tile-independent GDF"),
         (RESTORE.to_vec(), "tile-independent loop restoration"),
         (MONO_NONSEP.to_vec(), "tile-independent loop restoration"),
-        (CCSO.to_vec(), "tile-independent CCSO"),
-    ];
-    let mut unequal = EQUAL_CLASSES;
-    unequal[13..].copy_from_slice(&[0x44, 0x92]); // different offsets for the last class
-    cases.push((diagonal_ccso(unequal), "tile-independent CCSO"));
-    for chroma in [0x40, 0x80] {
-        let mut bytes = change(COLOR, 19, 0x81); // harmless horizontal Y pass
-        bytes[20] = chroma;
-        cases.push((bytes, deblock));
-    }
-    cases
+    ]
 }
 
 fn units(bytes: &[u8]) -> Vec<Av2TemporalUnit> {
@@ -251,7 +299,7 @@ fn pixels(units: &[Av2TemporalUnit]) -> Vec<u8> {
 }
 
 #[test]
-fn only_filters_that_can_cross_an_internal_edge_require_tile_isolation() {
+fn tile_isolation_uses_the_current_grid_and_the_configured_passes() {
     for (bytes, digest) in accepted() {
         let stream = units(&bytes);
         for unit in &stream {
@@ -259,6 +307,16 @@ fn only_filters_that_can_cross_an_internal_edge_require_tile_isolation() {
         }
         assert_eq!(format!("{:x}", Sha256::digest(pixels(&stream))), digest);
     }
+    // Changing just disable_loopfilters_across_tiles changes 106 samples.
+    let across = pixels(&units(&change(COLUMNS, 12, 0x81)));
+    assert_eq!(
+        pixels(&units(COLUMNS))
+            .iter()
+            .zip(across)
+            .filter(|(a, b)| **a != *b)
+            .count(),
+        106
+    );
     for (bytes, reason) in unsupported() {
         let stream = units(&bytes);
         let unit = &stream[0];
@@ -380,25 +438,22 @@ fn ccso_reuse_follows_the_selected_reference_and_keeps_the_wire_syntax() {
                 );
             }
             refs.observe(frame, true, i).unwrap();
-            if i == 1 || (i == 2 && index == 1) {
-                assert!(matches!(
-                    check_unit(unit),
-                    Err(DecodeError::Unsupported("tile-independent CCSO"))
-                ));
-            } else {
-                check_unit(unit).unwrap();
-            }
+            check_unit(unit).unwrap();
         }
         decoder.decode_frame(&stream[0], 0).unwrap().unwrap();
-        assert!(matches!(
-            decoder.decode_frame(&stream[1], 0),
-            Err(DecodeError::Unsupported("tile-independent CCSO"))
-        ));
+        // A skipped producer invalidates both inherited parameters and
+        // references. Replaying the key must restore the complete chain.
         assert!(matches!(
             decoder.decode_frame(&stream[2], 0),
             Err(DecodeError::MissingReference)
         ));
-        decoder.decode_frame(&stream[0], 0).unwrap().unwrap();
+        let mut replayed = Vec::new();
+        for unit in &stream {
+            replayed.extend(grain::visible_bytes(
+                &decoder.decode_frame(unit, 0).unwrap().unwrap(),
+            ));
+        }
+        assert_eq!(replayed, pixels(&stream));
     }
 }
 
@@ -417,34 +472,8 @@ fn tile_filter_samples_match_avm_and_rejected_inputs_are_decodable() {
             grain::avm_output(&stream, OutputMode::Reconstruction)
         );
     }
-    for (index, digest) in [
-        (
-            0,
-            "6cf5ea0a68052a0ab04a0c7941cdda0bf22543231bbb4bcdc9c7bdfac9b56c10",
-        ),
-        (
-            1,
-            "94e3e3eb333cb6248c8ee9b030f6e6ccad01db3d93bb401b839f718e67c45708",
-        ),
-    ] {
-        let stream = units(&mixed_references(index));
-        let reference = grain::avm_output(&stream, OutputMode::Reconstruction);
-        assert_eq!(format!("{:x}", Sha256::digest(reference)), digest);
-    }
     for (bytes, _) in unsupported() {
         let reference = grain::avm_output(&units(&bytes), OutputMode::Reconstruction);
         assert!(!reference.is_empty());
-        if bytes == COLUMNS {
-            // Ignoring the flag used to silently return the cross-tile result.
-            let ignored = pixels(&units(&change(COLUMNS, 12, 0x81)));
-            assert_eq!(
-                reference
-                    .iter()
-                    .zip(ignored)
-                    .filter(|(a, b)| **a != *b)
-                    .count(),
-                106
-            );
-        }
     }
 }

@@ -364,6 +364,43 @@ use crate::headers::{FrameHeader, PixelLayout, SequenceHeader};
 use crate::levels::{Av2Block, BlockSize, CompInterPredMode, CompInterType, TIP_FRAME, TxfmSize};
 use crate::tables::{BLOCK_DIMENSIONS, MAX_TXFM_SIZE_FOR_BS, TX_PART_TBL, TXFM_DIMENSIONS};
 
+/// §§7.16–7.19. Interior tile edges, addressed in luma 4x4 units.
+/// With cross-tile filtering enabled a vertical tile edge still limits
+/// the negative side of the deblocking kernel.
+#[derive(Clone, Copy)]
+pub(crate) struct FilterTiles<'a> {
+    columns: &'a [u16],
+    rows: &'a [u16],
+    sb4: i32,
+    pub isolated: bool,
+}
+
+impl<'a> FilterTiles<'a> {
+    pub fn new(seq: &SequenceHeader, frame: &'a FrameHeader) -> Self {
+        let t = &frame.tiling.t;
+        Self {
+            columns: &t.col_start_sb[1..usize::from(t.cols.max(1))],
+            rows: &t.row_start_sb[1..usize::from(t.rows.max(1))],
+            sb4: 16 << frame.sb128,
+            isolated: seq.disable_loopfilters_across_tiles,
+        }
+    }
+
+    fn contains(self, starts: &[u16], pos4: i32) -> bool {
+        !starts.is_empty()
+            && pos4 % self.sb4 == 0
+            && starts.binary_search(&((pos4 / self.sb4) as u16)).is_ok()
+    }
+
+    pub fn vertical(self, x4: i32) -> bool {
+        self.contains(self.columns, x4)
+    }
+
+    pub fn horizontal(self, y4: i32) -> bool {
+        self.contains(self.rows, y4)
+    }
+}
+
 const FILTER_8TAP_SHARP: u8 = 2;
 
 fn subpu_flt_lvl(
@@ -822,6 +859,31 @@ mod tests {
         let mut masks = [[[[0u16; 4]; 5]; 64]; 2];
         mask_subpu_edges(&mut masks, 0, 0, 8, 4, 1, 1, 4, 0, 0);
         assert_eq!(masks[0][4][4][0], 0);
+    }
+
+    #[test]
+    fn filter_boundaries_use_the_current_superblock_size_and_actual_starts() {
+        let mut seq = SequenceHeader::default();
+        let mut hdr = FrameHeader::default();
+        hdr.sb128 = 1;
+        let t = &mut hdr.tiling.t;
+        t.cols = 3;
+        t.rows = 2;
+        t.col_start_sb[..4].copy_from_slice(&[0, 1, 3, 4]);
+        t.row_start_sb[..3].copy_from_slice(&[0, 2, 4]);
+
+        for isolated in [false, true] {
+            seq.disable_loopfilters_across_tiles = isolated;
+            let grid = FilterTiles::new(&seq, &hdr);
+            assert_eq!(grid.isolated, isolated);
+            for i in 0..=128 {
+                assert_eq!(grid.vertical(i), i == 32 || i == 96);
+                assert_eq!(grid.horizontal(i), i == 64);
+            }
+        }
+        hdr.sb128 = 0;
+        let grid = FilterTiles::new(&seq, &hdr);
+        assert!(grid.vertical(16) && grid.vertical(48) && grid.horizontal(32));
     }
 
     #[test]

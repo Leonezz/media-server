@@ -3856,6 +3856,7 @@ fn filter_sbrow<BD: crate::pixel::BitDepth + crate::internal::LfPixelBufs>(
         INLOOPFILTER_WIENER,
     };
 
+    let tiles = crate::lf_mask::FilterTiles::new(seq_hdr, frame_hdr);
     let deblock_on = inloop & INLOOPFILTER_DEBLOCK != 0
         && (fp.deblock.level_y[0] != 0 || fp.deblock.level_y[1] != 0);
 
@@ -3869,8 +3870,6 @@ fn filter_sbrow<BD: crate::pixel::BitDepth + crate::internal::LfPixelBufs>(
 
     // (1) + (2): deblock cols then rows (Av2Filter-driven, db_apply_tmpl.c).
     if deblock_on {
-        let start_of_tile_row =
-            (lf.start_of_tile_row.get(sby as usize).copied().unwrap_or(0) & 1) != 0;
         // Bottom-of-frame tx-edge crop must run before the rows pass; it mutates
         // the mask, so it is driven here while we hold `&mut lf.mask`.
         crate::deblock::deblock_crop_bottom_edge(
@@ -3883,6 +3882,7 @@ fn filter_sbrow<BD: crate::pixel::BitDepth + crate::internal::LfPixelBufs>(
             sby,
         );
         let mut dctx = crate::deblock::DeblockCtx {
+            tiles,
             frame_hdr,
             mask: &lf.mask,
             mask_row,
@@ -3911,7 +3911,6 @@ fn filter_sbrow<BD: crate::pixel::BitDepth + crate::internal::LfPixelBufs>(
             dst_v,
             uv_off0 as usize,
             sby,
-            start_of_tile_row,
         );
         crate::deblock::deblock_sbrow_rows(
             bd,
@@ -4035,6 +4034,7 @@ fn filter_sbrow<BD: crate::pixel::BitDepth + crate::internal::LfPixelBufs>(
         // superblock-row frame (the M2 clip) sby is always 0 so this is skipped.
         if let Some((p_cdef_idx, p_noskip, p_ll_y, p_ll_uv, p_ccso)) = &prev_masks {
             let bp = crate::cdef::CdefBrowParams {
+                tiles,
                 bw,
                 bh,
                 damping: fp.cdef_damping,
@@ -4076,6 +4076,7 @@ fn filter_sbrow<BD: crate::pixel::BitDepth + crate::internal::LfPixelBufs>(
         let n_blks = sb_step - 2 * ((sby + 1 < sbh) as i32);
         let end = (start + n_blks).min(bh);
         let bp = crate::cdef::CdefBrowParams {
+            tiles,
             bw,
             bh,
             damping: fp.cdef_damping,

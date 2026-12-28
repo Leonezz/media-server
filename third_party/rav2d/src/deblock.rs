@@ -1,6 +1,6 @@
 use crate::headers::{FilterMode, FrameHeader, SequenceHeader};
 use crate::intops::{iclip, imin};
-use crate::lf_mask::{deblock_quant_thr, deblock_side_thr};
+use crate::lf_mask::{FilterTiles, deblock_quant_thr, deblock_side_thr};
 use crate::pixel::{BitDepth, BitDepth8, Pixel};
 
 pub static MAX_WIDTH_Y: [i8; 4] = [1, 3, 6, 8];
@@ -759,7 +759,7 @@ pub fn deblock_tip<BD: BitDepth>(
     let hbd = i32::from(seq.hbd);
     let sharp = seq.tip_refine_mv && frame.tip.subpel_filter == FilterMode::Sharp8Tap as u8;
     let block = if sharp { 8 } else { 16 };
-    let tiles = &frame.tiling.t;
+    let tiles = FilterTiles::new(seq, frame);
     let [_, _, u, _, v] = frame.quant.effective_deltas(seq);
     for (plane, (dst, delta)) in planes.into_iter().zip([0, u, v]).enumerate() {
         let chroma = plane != 0;
@@ -782,24 +782,10 @@ pub fn deblock_tip<BD: BitDepth>(
             params.y_stride
         };
         for horizontal in [false, true] {
-            let (extent, length, shift, normal, along, boundaries) = if horizontal {
-                (
-                    h,
-                    w,
-                    sy,
-                    stride,
-                    1,
-                    &tiles.row_start_sb[1..tiles.rows as usize],
-                )
+            let (extent, length, shift, normal, along) = if horizontal {
+                (h, w, sy, stride, 1)
             } else {
-                (
-                    w,
-                    h,
-                    sx,
-                    1,
-                    stride,
-                    &tiles.col_start_sb[1..tiles.cols as usize],
-                )
+                (w, h, sx, 1, stride)
             };
             let step = block >> shift;
             let positive = match step {
@@ -808,14 +794,15 @@ pub fn deblock_tip<BD: BitDepth>(
                 _ if chroma => 4,
                 _ => 6,
             };
-            let mut starts = boundaries
-                .iter()
-                .map(|&sb| usize::from(sb) << (6 + frame.sb128))
-                .peekable();
             for edge in (step..extent).step_by(step) {
                 let luma = edge << shift;
-                let tile_edge = starts.next_if_eq(&luma).is_some();
-                if tile_edge && seq.disable_loopfilters_across_tiles {
+                let pos4 = (luma >> 2) as i32;
+                let tile_edge = if horizontal {
+                    tiles.horizontal(pos4)
+                } else {
+                    tiles.vertical(pos4)
+                };
+                if tile_edge && tiles.isolated {
                     continue;
                 }
                 let boundary = if horizontal {
@@ -1530,7 +1517,7 @@ fn filter_plane_rows_uv_8bpc(
 }
 
 // ===========================================================================
-// Av2Filter-driven deblock (faithful port of db_apply_tmpl.c, single-tile)
+// Av2Filter-driven deblock (db_apply_tmpl.c)
 // ===========================================================================
 
 use crate::headers::PixelLayout;
@@ -1539,6 +1526,7 @@ use crate::lf_mask::{Av2Filter, transpose_lossless_mask as lf_transpose_lossless
 /// Bundled per-frame inputs for the deblock pass, mirroring the fields
 /// `dav2d_deblock_sbrow_*` reads from `Dav2dFrameContext`.
 pub struct DeblockCtx<'a> {
+    pub tiles: FilterTiles<'a>,
     pub frame_hdr: &'a FrameHeader,
     pub mask: &'a [Av2Filter],
     pub mask_row: usize,
@@ -1716,7 +1704,7 @@ fn init_lut_uv(ctx: &DeblockCtx, qidx: i32) -> [[[u32; 16]; 2]; 2] {
     lut
 }
 
-/// Port of `deblock_sbrow64_cols` (single-tile). `p_*` are whole planes; the
+/// Port of `deblock_sbrow64_cols`. `p_*` are whole planes; the
 /// `*_off` are byte offsets to this 64-row band's first pixel.
 #[allow(clippy::too_many_arguments)]
 fn deblock64_cols<BD: BitDepth>(
@@ -1756,8 +1744,8 @@ fn deblock64_cols<BD: BitDepth>(
         let mut ll_mask = [0u16; 17];
         let n64 = (ctx.bw + 15) >> 4;
         for x64 in 0..n64 {
-            let have_left = x64 > 0;
-            let tile_edge = is_tile_col_edge(ctx.frame_hdr, x64);
+            let tile_edge = ctx.tiles.vertical(x64 * 16);
+            let have_left = x64 > 0 && !(ctx.tiles.isolated && tile_edge);
             let col = lflvl_row + (x64 >> 2) as usize;
             if col >= ctx.mask.len() {
                 break;
@@ -1865,8 +1853,8 @@ fn deblock64_cols<BD: BitDepth>(
     let apply_u = ctx.frame_hdr.deblock.level_u != 0;
     let apply_v = ctx.frame_hdr.deblock.level_v != 0;
     for x64 in 0..n64 {
-        let have_left = x64 > 0;
-        let tile_edge = is_tile_col_edge(ctx.frame_hdr, x64);
+        let tile_edge = ctx.tiles.vertical(x64 * 16);
+        let have_left = x64 > 0 && !(ctx.tiles.isolated && tile_edge);
         let col = lflvl_row + (x64 >> 2) as usize;
         if col >= ctx.mask.len() {
             break;
@@ -1960,15 +1948,7 @@ fn deblock64_cols<BD: BitDepth>(
     }
 }
 
-/// Whether the 64px column `x64` starts a tile other than the first (dav2d
-/// `tile_end == x64 * 16`, db_apply_tmpl.c).
-fn is_tile_col_edge(hdr: &FrameHeader, x64: i32) -> bool {
-    let t = &hdr.tiling.t;
-    let sbl2 = 4 + hdr.sb128 as i32;
-    (1..t.cols as usize).any(|i| (t.col_start_sb[i] as i32) << sbl2 == x64 * 16)
-}
-
-/// Port of `deblock_sbrow64_rows` (single-tile).
+/// Port of `deblock_sbrow64_rows`.
 #[allow(clippy::too_many_arguments)]
 fn deblock64_rows<BD: BitDepth>(
     bd: BD,
@@ -1981,7 +1961,7 @@ fn deblock64_rows<BD: BitDepth>(
     y64: i32,
 ) {
     let lflvl_row = ctx.mask_row;
-    let have_top = y64 > 0;
+    let have_top = y64 > 0 && !(ctx.tiles.isolated && ctx.tiles.horizontal(y64 * 16));
     let starty4 = ((y64 * 16) & 0x30) as usize;
     let h4 = imin(ctx.bh - y64 * 16, 16);
     let uv_h4 = h4 >> ctx.ss_ver;
@@ -2246,7 +2226,7 @@ fn deblock64_rows<BD: BitDepth>(
     }
 }
 
-/// Faithful `dav2d_deblock_sbrow_cols` (single-tile). `p_*` whole planes; the
+/// Faithful `dav2d_deblock_sbrow_cols`. `p_*` whole planes; the
 /// sbrow's first pixel is at `y_off`/`uv_off`.
 #[allow(clippy::too_many_arguments)]
 pub fn deblock_sbrow_cols<BD: BitDepth>(
@@ -2258,7 +2238,6 @@ pub fn deblock_sbrow_cols<BD: BitDepth>(
     p_v: &mut [BD::Pixel],
     uv_off0: usize,
     sby: i32,
-    _start_of_tile_row: bool,
 ) {
     let y64_start = sby << ctx.sb128;
     let y64_end = imin((sby + 1) << ctx.sb128, (ctx.bh + 15) >> 4);
@@ -2273,7 +2252,7 @@ pub fn deblock_sbrow_cols<BD: BitDepth>(
     }
 }
 
-/// Faithful `dav2d_deblock_sbrow_rows` (single-tile).
+/// Faithful `dav2d_deblock_sbrow_rows`.
 #[allow(clippy::too_many_arguments)]
 pub fn deblock_sbrow_rows<BD: BitDepth>(
     bd: BD,

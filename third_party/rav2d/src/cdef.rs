@@ -582,6 +582,7 @@ pub struct CcsoCfg<'a> {
 }
 
 pub struct CdefBrowParams<'a> {
+    pub tiles: crate::lf_mask::FilterTiles<'a>,
     pub bw: i32,
     pub bh: i32,
     pub damping: i32,
@@ -734,15 +735,18 @@ pub fn cdef_brow<BD: BitDepth>(
     let mut row_y = by_start as usize * 4 * y_ls;
     let mut row_uv = ((by_start as usize * 4) >> ss_ver) * uv_ls;
 
-    let mut edge_top = if by_start > 0 { CDEF_HAVE_TOP } else { 0 };
-
     let mut by = by_start;
     while by < by_end {
         let tf = *toggle;
         let by_idx = ((by & 0x3e) >> 1) as usize;
-        let mut edges = edge_top | CDEF_HAVE_BOTTOM;
-        if by + 2 >= p.bh {
-            edges &= !CDEF_HAVE_BOTTOM;
+        // CDEF uses unavailable neighbours while CCSO replicates the
+        // nearest in-tile luma sample. Both use the same availability bits.
+        let mut vertical = 0;
+        if by > 0 && !(p.tiles.isolated && p.tiles.horizontal(by)) {
+            vertical |= CDEF_HAVE_TOP;
+        }
+        if by + 2 < p.bh && !(p.tiles.isolated && p.tiles.horizontal(by + 2)) {
+            vertical |= CDEF_HAVE_BOTTOM;
         }
 
         // Back up pre-filter bottom 2 rows of this band for the next band's top.
@@ -751,7 +755,7 @@ pub fn cdef_brow<BD: BitDepth>(
         // every band with HAVE_BOTTOM backs up (needed so the next superblock-
         // row's CDEF seam re-filter reads the correct top line).
         let _ = (sbrow_start, by_end);
-        if (edges & CDEF_HAVE_BOTTOM) != 0 {
+        if (vertical & CDEF_HAVE_BOTTOM) != 0 {
             let other = 1 - tf;
             cdef_backup2lines_bank(
                 &mut cdef_line[other],
@@ -769,8 +773,6 @@ pub fn cdef_brow<BD: BitDepth>(
         // Left 2x8 backups (toggled `bit`), one per plane, pre-CDEF.
         let mut lr_bak: [[[[BD::Pixel; 2]; 8]; 3]; 2] = [[[[BD::Pixel::default(); 2]; 8]; 3]; 2];
         let mut bit = 0usize;
-        edges &= !CDEF_HAVE_LEFT;
-        edges |= CDEF_HAVE_RIGHT;
         // `prev_flag` persists across superblocks within a band (dav2d
         // cdef_apply_tmpl.c:145): the last block's backup state carries over so
         // the next SB's first block can reuse / skip the left-column backup.
@@ -785,6 +787,14 @@ pub fn cdef_brow<BD: BitDepth>(
         let mut ccso_lut_idx: [[u8; 64 * 8]; 3] = [[0u8; 64 * 8]; 3];
 
         for sbx in 0..sb64w {
+            let mut edges = vertical | CDEF_HAVE_RIGHT;
+            if sbx > 0 && !(p.tiles.isolated && p.tiles.vertical(sbx * sbsz)) {
+                edges |= CDEF_HAVE_LEFT;
+            } else {
+                prev_flag = 0;
+            }
+            let end = (sbx + 1) * sbsz;
+            let have_right = end < p.bw && !(p.tiles.isolated && p.tiles.vertical(end));
             let sb256x = (sbx >> 2) as usize;
             let sb64x_idx = (sbx & 3) as usize;
             let sb64_idx = (((by & 0x30) >> 2) + (sbx & 3)) as usize;
@@ -823,7 +833,7 @@ pub fn cdef_brow<BD: BitDepth>(
                     let pl_ss_hor = if pl != 0 { ss_hor } else { 0 };
                     let pl_ss_ver = if pl != 0 { ss_ver } else { 0 };
                     let mut sb_edges = edges;
-                    if (sbx + 1) * sbsz >= p.bw {
+                    if !have_right {
                         sb_edges &= !CDEF_HAVE_RIGHT;
                     }
                     let w_full = imin(sbsz, p.bw - sbx * sbsz) * 4;
@@ -919,9 +929,9 @@ pub fn cdef_brow<BD: BitDepth>(
                 let mut b_y = sb_y;
                 let mut b_uv = sb_uv;
                 let mut bx = sbx * sbsz;
-                let sb_bx_end = imin((sbx + 1) * sbsz, p.bw);
+                let sb_bx_end = imin(end, p.bw);
                 while bx < sb_bx_end {
-                    if bx + 2 >= p.bw {
+                    if !have_right && bx + 2 >= sb_bx_end {
                         edges &= !CDEF_HAVE_RIGHT;
                     }
 
@@ -1086,7 +1096,6 @@ pub fn cdef_brow<BD: BitDepth>(
                 // CDEF skipped for this SB (dav2d `goto next_sb` after resetting
                 // prev_flag); CCSO add still runs below.
                 prev_flag = 0;
-                edges |= CDEF_HAVE_LEFT;
             }
 
             // --- CCSO add (next_sb) -------------------------------------------
@@ -1099,7 +1108,7 @@ pub fn cdef_brow<BD: BitDepth>(
                     .map_or([0; 3], |m| [m[0][sb64_idx], m[1][sb64_idx], m[2][sb64_idx]]);
                 let flag = ccm[0] | ((ccm[1] | ccm[2]) << 1);
                 let do_right = flag & !prev_flag;
-                if do_right != 0 && (sbx + 1) * sbsz < p.bw {
+                if do_right != 0 && have_right {
                     if do_right & BACKUP_2X8_Y != 0 {
                         cdef_backup2x8(&mut lr_bak[bit][0], y, sb_y, y_ls, sbsz as usize * 4, 8);
                     }
@@ -1184,7 +1193,6 @@ pub fn cdef_brow<BD: BitDepth>(
         row_y += 8 * y_ls;
         row_uv += (8 * uv_ls) >> ss_ver;
         *toggle ^= 1;
-        edge_top = CDEF_HAVE_TOP;
         let _ = by_idx;
         by += 2;
     }

@@ -209,7 +209,7 @@ fn check_frame(frame: &Av2CodedFrame, other: u64) -> Result<u64, DecodeError> {
         return Err(DecodeError::InconsistentPicture);
     }
     if seq.sequence_filter_config.disable_loopfilters_across_tiles {
-        tile_filters::check(info, s.bit_depth())?;
+        tile_filters::check(info)?;
     }
     mfh::check(frame)?;
     let (width, height) = (s.max_frame_width(), s.max_frame_height());

@@ -127,7 +127,7 @@ struct ReferencePicture {
     // reference hints (§7.23 SavedOrderHints). Never include older edges.
     reference_hint_range: [i32; 2],
     filter_classes: [u8; 3],
-    ccso: [Option<filters::SavedCcsoPlane>; 3],
+    ccso_sizes: [Option<u8>; 3],
 }
 
 struct FrameToolsInput<'a> {
