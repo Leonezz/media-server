@@ -1,6 +1,6 @@
 //! Shared SCE, LFE and CPE syntax. Parameters precede all low bits,
 //! which precede the per-channel adaptive residual streams.
-use std::num::NonZeroU32;
+use std::{num::NonZeroU32, ops::Range};
 
 use wire_codec::{BitCursor, InspectLabel, WireSchema};
 
@@ -88,6 +88,8 @@ pub struct Predictor {
     factor: u8,
     /// Coefficients in transmission order.
     coefficients: Vec<i16>,
+    #[wire(skip)]
+    bits: Range<u32>,
 }
 
 impl Predictor {
@@ -103,7 +105,12 @@ impl Predictor {
     pub fn coefficients(&self) -> &[i16] {
         &self.coefficients
     }
-    fn read(b: &mut impl BitCursor) -> Result<Self, AlacError> {
+    /// Original predictor header and coefficient bits in the complete packet.
+    pub fn bit_range(&self) -> Range<u32> {
+        self.bits.clone()
+    }
+    fn read(b: &mut impl BitCursor, packet: Boundary) -> Result<Self, AlacError> {
+        let start = packet.position(b);
         let f = Self::F;
         let mode = b.try_map_bits(f.mode, MODE_BITS, |v| PredictionMode::try_from(v as u8))?;
         let quantization = b.u8_bits(f.quantization, QUANTIZATION_BITS)?;
@@ -123,6 +130,7 @@ impl Predictor {
             quantization,
             factor,
             coefficients,
+            bits: start..packet.position(b),
         })
     }
 }
@@ -181,7 +189,28 @@ pub struct Compressed {
     precision: u8,
 }
 
+/// Structural dependencies of the high-bit matrix before the original
+/// channels recover their individual shifted bytes.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ChannelMix {
+    Independent,
+    /// L = U, R = U - V. Only the right output needs the difference V.
+    LeftDifference,
+    /// Both outputs need both U and V.
+    WeightedDifference,
+}
+
 impl Compressed {
+    pub fn channel_mix(&self) -> ChannelMix {
+        if self.predictors.len() == 1 || self.mix_weight == 0 {
+            ChannelMix::Independent
+        } else if i64::from(self.mix_weight) == 1i64 << self.mix_shift {
+            ChannelMix::LeftDifference
+        } else {
+            ChannelMix::WeightedDifference
+        }
+    }
+
     pub const fn mix_shift(&self) -> u8 {
         self.mix_shift
     }
@@ -222,7 +251,7 @@ impl Compressed {
         }
         let mut predictors = Vec::with_capacity(usize::from(channels));
         for i in 0..u32::from(channels) {
-            predictors.push(b.scope_indexed(f.predictors, i, Predictor::read)?);
+            predictors.push(b.scope_indexed(f.predictors, i, |b| Predictor::read(b, packet))?);
         }
         let low_start = packet.position(b);
         let mut low_bits = Vec::new();

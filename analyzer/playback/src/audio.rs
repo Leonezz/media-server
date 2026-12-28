@@ -701,6 +701,53 @@ mod tests {
     }
 
     #[test]
+    fn fixed_width_lanes_project_only_the_measured_field_across_fragments() {
+        let parts = vec![
+            AudioOrigin {
+                frame_id: FrameId(1),
+                bits: 35..48,
+            },
+            AudioOrigin {
+                frame_id: FrameId(7),
+                bits: 80..99,
+            },
+        ];
+        let low = AudioSampleKind::LowBits;
+        let make = |samples, lanes, lane, width| {
+            AudioSampleCodes::try_interleaved(low, samples, lanes, lane, width, &parts)
+        };
+        let codes = make(2, 2, 1, 8).unwrap();
+        let mut r = region(AudioChannels::Output(1));
+        r.samples = 1..3;
+        r.sources = parts.clone();
+        assert!(codes.valid_for(&r));
+        let first = codes.at(&r, 1).unwrap();
+        assert_eq!(first.samples, 1..2);
+        assert_eq!(first.kind, low);
+        assert_eq!(first.sources[0].bits, 43..48);
+        assert_eq!(first.sources[1].bits, 80..83);
+        assert_eq!(codes.at(&r, 2).unwrap().sources[0].bits, 91..99);
+        assert!(codes.at(&r, 0).is_none());
+        assert!(codes.at(&r, 3).is_none());
+        r.sources[1].bits.end += 1;
+        assert!(!codes.valid_for(&r));
+        for (n, lanes, lane, bits) in [
+            (0, 2, 0, 8),
+            (1, 2, 1, 8),
+            (2, 2, 2, 8),
+            (2, 0, 0, 8),
+            (2, 2, 0, 0),
+            (u32::MAX, 2, 0, 8),
+        ] {
+            assert!(make(n, lanes, lane, bits).is_err());
+        }
+        assert!(
+            AudioSampleCodes::try_interleaved(AudioSampleKind::RiceResidual, 2, 2, 0, 8, &parts)
+                .is_err()
+        );
+    }
+
+    #[test]
     fn direct_codes_use_logical_offsets_without_merging_physical_fragments() {
         let part = |id, bits| AudioOrigin {
             frame_id: FrameId(id),

@@ -93,29 +93,43 @@ fn restore_low_bits_after_unmixing_including_a_negative_odd_side() {
         [7, 8, 9, 10, -245, -244, 525, 526]
     );
 
-    let mut b = MsbBitWriter::new();
-    append(
-        &mut b,
-        &[
-            (3, 1),
-            (4, 0),
-            (12, 0),
-            (4, 4),
-            (8, 1),
-            (8, 1),
-            (16, 0x0780),
-            (16, 0x0780),
-            (16, 0x1357),
-            (16, 0xfedc),
-        ],
-    );
-    escape(&mut b, 17, 6);
-    escape(&mut b, 17, -3);
-    append(&mut b, &[(3, 7)]);
-    let pcm = packet(&b.into_bytes(), config(32, 2, 1))
-        .decode_pcm()
-        .unwrap();
-    assert_eq!(pcm, [0x0005_1357, 0x0008_fedc]);
+    use crate::{AudioData, ChannelMix};
+    // U = 6, V = -3. A weight of 2 at shift 1 makes V independent
+    // of L, even though R still needs both coded planes.
+    for (weight, expected, high) in [
+        (0, ChannelMix::Independent, [6, -3]),
+        (1, ChannelMix::WeightedDifference, [5, 8]),
+        (2, ChannelMix::LeftDifference, [6, 9]),
+    ] {
+        let mut b = MsbBitWriter::new();
+        append(
+            &mut b,
+            &[
+                (3, 1),
+                (4, 0),
+                (12, 0),
+                (4, 4),
+                (8, 1),
+                (8, weight),
+                (16, 0x0780),
+                (16, 0x0780),
+                (16, 0x1357),
+                (16, 0xfedc),
+            ],
+        );
+        escape(&mut b, 17, 6);
+        escape(&mut b, 17, -3);
+        append(&mut b, &[(3, 7)]);
+        let pair = packet(&b.into_bytes(), config(32, 2, 1));
+        let AudioData::Compressed(data) = super::audio(&pair, 0).data() else {
+            panic!()
+        };
+        assert_eq!(data.channel_mix(), expected);
+        assert_eq!(
+            pair.decode_pcm().unwrap(),
+            [(high[0] << 16) | 0x1357, (high[1] << 16) | 0xfedc]
+        );
+    }
 }
 
 #[test]

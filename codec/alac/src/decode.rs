@@ -1,7 +1,7 @@
 //! Reconstruct exactly one independent ALAC packet. Predictor coefficients
 //! adapt within one coded channel and never survive into the next packet.
 use crate::{
-    AlacError, AudioData, Compressed, ElementBody, Packet, PredictionMode, Predictor,
+    AlacError, AudioData, ChannelMix, Compressed, ElementBody, Packet, PredictionMode, Predictor,
     audio::DIFFERENCE_ORDER,
 };
 
@@ -96,8 +96,10 @@ impl Compressed {
             return [first, 0];
         }
         let second = i64::from(planes[1][sample]);
-        if self.mix_weight() == 0 {
-            return [first, second];
+        match self.channel_mix() {
+            ChannelMix::Independent => return [first, second],
+            ChannelMix::LeftDifference => return [first, first - second],
+            ChannelMix::WeightedDifference => {}
         }
         // Apple matrix_dec.c. The side channel may be negative. Undo
         // the matrix before restoring the original channels' low bits.

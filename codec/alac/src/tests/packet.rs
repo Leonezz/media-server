@@ -171,6 +171,8 @@ fn compressed_silence_retains_one_escape_run_for_all_remaining_samples() {
         panic!()
     };
     assert_eq!(c.predictors()[0].coefficients(), &[128, 0, 0, 0]);
+    assert_eq!(c.channel_mix(), crate::ChannelMix::Independent);
+    assert_eq!(c.predictors()[0].bit_range(), 39..119);
     let stream = &c.residuals()[0];
     assert_eq!(stream.errors().count(), 4096);
     assert!(stream.errors().all(|n| n == 0));
@@ -247,6 +249,14 @@ fn low_plane_is_interleaved_but_residual_history_restarts_per_channel() {
     };
     assert_eq!((c.mix_shift(), c.mix_weight(), c.precision()), (1, 1, 17));
     assert_eq!(c.low_start_bit(), 71);
+    assert_eq!(c.channel_mix(), crate::ChannelMix::WeightedDifference);
+    for (i, predictor) in c.predictors().iter().enumerate() {
+        let path = format!("encoded.body.elements[0].body.data.predictors[{i}]");
+        let span = tree.find_by_path(&path).unwrap().span;
+        let bits = predictor.bit_range();
+        assert_eq!(bits, 39 + i as u32 * 16..55 + i as u32 * 16);
+        assert_eq!(span.wire_bits(), u64::from(bits.end - bits.start));
+    }
     assert_eq!(c.low_bits(), &[7, 8, 9, 10, 11, 12, 13, 14]);
     assert_eq!(c.residuals()[0].errors().collect::<Vec<_>>(), [0, 0, -1, 2]);
     assert_eq!(c.residuals()[1].errors().collect::<Vec<_>>(), [0, 0, 0, 0]);
@@ -403,6 +413,13 @@ fn invalid_headers_and_run_lengths_pin_the_original_fields() {
 
 #[test]
 fn packet_limits_precede_sample_storage_and_do_not_restrict_cookie_inspection() {
+    assert!(
+        config(16, 9, 4096)
+            .check_packet_channels()
+            .unwrap_err()
+            .is_unsupported()
+    );
+    assert!(!AlacError::MixShift(32).is_unsupported());
     assert!(matches!(
         Packet::decode_with_exact(QUIET, &config(16, 9, 4096)),
         Err(AlacError::PacketChannelLimit(9))

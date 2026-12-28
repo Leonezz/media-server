@@ -225,6 +225,18 @@ impl fmt::Debug for Packet {
     }
 }
 
+impl SpecificConfig {
+    /// Check the channel budget at description binding and again for callers
+    /// that supply a configuration directly. The sample budget applies to
+    /// the actual count, which a short packet can override.
+    pub fn check_packet_channels(&self) -> Result<(), AlacError> {
+        if self.num_channels.get() > MAX_CHANNELS {
+            return Err(AlacError::PacketChannelLimit(self.num_channels.get()));
+        }
+        Ok(())
+    }
+}
+
 impl Packet {
     pub const fn config(&self) -> &SpecificConfig {
         &self.config
@@ -326,9 +338,7 @@ impl WireInspectWith<&SpecificConfig> for Packet {
             }
             .into());
         }
-        if config.num_channels.get() > MAX_CHANNELS {
-            return Err(AlacError::PacketChannelLimit(config.num_channels.get()));
-        }
+        config.check_packet_channels()?;
         let f = Self::F;
         let (encoded, (elements, samples)) = c.sub_bytes_with_raw(f.encoded, len, |c| {
             c.msb_bits(f.body, len, |b| {

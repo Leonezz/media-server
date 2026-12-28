@@ -71,6 +71,25 @@ pub enum AlacError {
     PcmRange { channel: u8, sample: u32, depth: u8 },
 }
 
+impl AlacError {
+    /// Recognized syntax outside this implementation's capabilities.
+    /// An unsupported configuration must not be diagnosed as damaged data.
+    pub const fn is_unsupported(&self) -> bool {
+        matches!(
+            self,
+            Self::Version(_)
+                | Self::LayoutVersionFlags(_)
+                | Self::LayoutTag(_)
+                | Self::PacketChannelLimit(_)
+                | Self::PacketSampleLimit(_)
+                | Self::ElementLimit
+                | Self::UnsupportedElement(_)
+                | Self::UnsupportedPrediction(_)
+                | Self::ResidualWidth { .. }
+        )
+    }
+}
+
 impl Diagnostic for AlacError {
     fn diagnostic(&self) -> Option<Reason> {
         Some(match *self {
