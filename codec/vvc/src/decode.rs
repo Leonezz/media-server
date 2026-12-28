@@ -764,11 +764,22 @@ fn check_independent_references<S, T>(
     au: &CodedPicture<'_, S>,
     batch: &VvcOutputBatch<T>,
 ) -> Result<(), DecodeError> {
-    let [refs] = batch.references.as_slice() else {
+    if au.slices().len() != batch.references.len() {
         return Err(DecodeError::InconsistentPicture);
-    };
-    let slice = &au.slices()[0];
-    let slot = slice.collocated_reference(au.picture_header());
+    }
+    for (slice, refs) in au.slices().iter().zip(&batch.references) {
+        let slot = slice.collocated_reference(au.picture_header());
+        check_collocated_reference(slice, slot, refs, batch.poc)?;
+    }
+    Ok(())
+}
+
+fn check_collocated_reference<T>(
+    slice: &crate::access::VvcSliceHeader,
+    slot: Option<(usize, usize)>,
+    refs: &crate::output::VvcSliceReferences<T>,
+    poc: i32,
+) -> Result<(), DecodeError> {
     let (list, index) = match (slot, &refs.collocated) {
         (None, None) => return Ok(()),
         (Some(slot), Some(_)) => slot,
@@ -794,7 +805,7 @@ fn check_independent_references<S, T>(
     }
     for (bindings, count) in refs.lists.iter().zip(slice.active_counts()) {
         for binding in active_bindings(bindings, count)? {
-            short_term_poc(batch.poc, binding)?;
+            short_term_poc(poc, binding)?;
         }
     }
     Ok(())
@@ -864,21 +875,27 @@ fn native_tile_plan<S, T>(
     au: &CodedPicture<'_, S>,
     batch: &VvcOutputBatch<T>,
 ) -> Result<Option<FilterPlan>, DecodeError> {
-    let [slice] = au.slices() else {
-        return Ok(None);
-    };
     let config = au.config();
     let seq = config.sequence();
-    let intra = slice.slice_type() == crate::access::VvcSliceType::I;
     if config.picture().tile_count() == 1
         || walker_sequence(config).is_err()
         || !native_row_layout(config)
         || seq.sps_act_enabled_flag == Some(true)
-        || !supports_tile_filters(au)
-        || (!intra
-            && (!native_inter_tools(au)
-                || (!bdof_and_dmvr_disabled(au) && !one_sided_references(slice, batch))))
+        || !supports_local_filters(au)
     {
+        return Ok(None);
+    }
+    let first = &au.slices()[0];
+    let intra = first.slice_type() == crate::access::VvcSliceType::I;
+    if let [slice] = au.slices() {
+        if !supports_tile_filters(au)
+            || (!intra
+                && (!native_inter_tools(au)
+                    || (!bdof_and_dmvr_disabled(au) && !one_sided_references(slice, batch))))
+        {
+            return Ok(None);
+        }
+    } else if !native_slice_tiles(au, batch) {
         return Ok(None);
     }
     match separate_tiles(config) {
@@ -888,6 +905,84 @@ fn native_tile_plan<S, T>(
         Err(DecodeError::Limit) if !intra || !tiled_transforms(config) => Ok(None),
         Err(err) => Err(err),
     }
+}
+
+// §§6.5.1, 7.3.11.1. In tile raster order, each slice owns exactly
+// one complete one-CTU-wide tile. WPP synchronizes only within it.
+// Do not project multiple slice-specific filters onto one picture.
+fn native_slice_tiles<S, T>(au: &CodedPicture<'_, S>, batch: &VvcOutputBatch<T>) -> bool {
+    let config = au.config();
+    let Some(grid) = &config.picture().grid else {
+        return false;
+    };
+    let ph = au.picture_header();
+    let slices = au.slices();
+    let first = &slices[0];
+    let rectangles = grid.rectangular_slices();
+    if slices.len() != config.picture().tile_count() as usize
+        || rectangles.len() != slices.len()
+        || batch.references.len() != slices.len()
+        || !config
+            .sequence()
+            .prefix
+            .sample_format
+            .is_some_and(|f| f.sps_entropy_coding_sync_enabled_flag)
+        || !rectangles.iter().any(|r| r.height_in_ctus > 1)
+        || grid.pps_tile_column_width_minus1.iter().any(|&v| v != 0)
+        || !native_inter_tools(au)
+        || !bdof_and_dmvr_disabled(au)
+        || !matches!(
+            first.slice_type(),
+            crate::access::VvcSliceType::I | crate::access::VvcSliceType::P
+        )
+    {
+        return false;
+    }
+    let filter = deblocking::effective(au, first);
+    if filter.is_some()
+        && !deblocking::independent(au)
+        && !deblocking::within_cu_limit(config.reference_geometry().coded_size())
+    {
+        // Keep the native picture pass above the edge-record bound.
+        // Only its per-slice final CABAC position is observable.
+        return false;
+    }
+    for (i, ((slice, rect), refs)) in slices
+        .iter()
+        .zip(rectangles)
+        .zip(&batch.references)
+        .enumerate()
+    {
+        if rect.first_tile != i as u32
+            || rect.width_in_tiles != 1
+            || rect.height_in_tiles != 1
+            || slice.picture_address() != rect.first_tile
+            || slice.slice_type() != first.slice_type()
+            || slice.collocated_reference(ph).is_some()
+            || refs.collocated.is_some()
+            || slice
+                .sh_lmcs_used_flag
+                .unwrap_or(ph.ph_lmcs_aps_id.is_some())
+            || slice_sao(au, slice)
+            || slice_alf(au, slice)
+            || deblocking::effective(au, slice) != filter
+        {
+            return false;
+        }
+        for (list, count) in refs.lists.iter().zip(slice.active_counts()) {
+            let Ok(active) = active_bindings(list, count) else {
+                return false;
+            };
+            if active.iter().any(|entry| {
+                !matches!(entry.source, VvcReferenceSource::Picture { .. })
+                    || entry.scale.is_none_or(|s| s.constraints_active)
+                    || short_term_poc(batch.poc, entry).is_err()
+            }) {
+                return false;
+            }
+        }
+    }
+    true
 }
 
 fn supports_tile_filters<S>(au: &CodedPicture<'_, S>) -> bool {

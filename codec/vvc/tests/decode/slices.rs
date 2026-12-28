@@ -8,6 +8,9 @@ use codec_vvc::{access::VvcPictureParameters, decode::CodingUnit};
 use sha2::{Digest, Sha256};
 use wire_codec::{BitHit, WireInspectWith};
 
+#[path = "slices/wpp.rs"]
+mod wpp;
+
 // Same synthetic source, low-delay settings and DPH as vtm-dbf-wpp.
 // VTM 24.0 EnablePicPartitioning=1, EnablePictureHeaderInSliceHeader=0.
 // ROWS splits one tile horizontally, RectSlicePositions="0 1 2 3".
@@ -403,11 +406,12 @@ fn check_bad_tail(
         } else {
             assert!(matches!(cause, Some(DecodeError::InconsistentPicture)));
         }
-        let dependent = broken.get(picture + 1).unwrap_or(&broken[1]);
-        assert!(matches!(
-            decoder.decode(dependent),
-            Err(DecodeError::MissingReference)
-        ));
+        if let Some(dependent) = broken.get(picture + 1).or_else(|| broken.get(1)) {
+            assert!(matches!(
+                decoder.decode(dependent),
+                Err(DecodeError::MissingReference)
+            ));
+        }
         let expected = new_decoder().decode(&valid[0]).unwrap().unwrap();
         let recovered = decoder.decode(&valid[0]).unwrap().unwrap();
         assert_eq!(
@@ -573,6 +577,7 @@ fn out_of_band_pps_uses_the_same_two_slice_layout_on_cold_replay() {
     }
     restored.extend(assembler.finish().unwrap());
     assert_eq!(restored.len(), original.len());
+    let mut pictures = Vec::new();
     for (au, external) in original.iter().zip(&restored) {
         assert_eq!(external.slices(), au.slices());
         let a = plain.decode(au).unwrap().unwrap();
@@ -580,8 +585,12 @@ fn out_of_band_pps_uses_the_same_two_slice_layout_on_cold_replay() {
         for c in 0..3 {
             assert!(a.rows(c).eq(b.rows(c)));
         }
-        assert!(matches!(b.block_map(), Err(BlockMapError::Unsupported(_))));
+        pictures.push(b);
     }
+    assert_eq!(
+        trace_digest(&pictures, true),
+        "bf4b30aae847b9b1ff13c38dec362edbf98c0db86002e1c38cad0bd6efc32e19"
+    );
 }
 
 #[test]

@@ -21,11 +21,11 @@ use crate::decode::{
     rpr::{Sampler, max_tb_size},
 };
 
-// Independent of the optional CU map. Keep at most 64K coded
-// leaves. The motion grid allocated after the tile scratch is dropped
-// is bounded by the tile work limit at half the maximum picture area.
-pub(super) const MAX_CUS: usize = 1 << 16;
+pub(super) use crate::decode::deblocking::MAX_CUS;
 
+// Independent of the optional CU map. The motion grid allocated
+// after the tile scratch is dropped is bounded by the tile work
+// limit at half the maximum picture area.
 #[derive(Default)]
 pub(super) struct ProjectedTiles {
     cus: Vec<DeblockCu>,

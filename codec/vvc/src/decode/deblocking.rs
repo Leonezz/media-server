@@ -132,6 +132,16 @@ pub(super) fn independent<T>(au: &CodedPicture<'_, T>) -> bool {
                     .all(Vec::is_empty)))
 }
 
+// The picture-wide postpass retains one record per coded leaf.
+// Bound both luma and chroma trees before selecting a new slice
+// traversal. Even separate trees fit two records per 4x4 luma cell.
+pub(super) const MAX_CUS: usize = 1 << 16;
+
+pub(super) fn within_cu_limit((width, height): (u32, u32)) -> bool {
+    let cells = u64::from(width.div_ceil(4)) * u64::from(height.div_ceil(4));
+    cells * 2 <= MAX_CUS as u64
+}
+
 // The native dispatcher and the reconstruction walker use full
 // coordinates even for a single region. Bound the sum of their
 // picture-wide passes, independently of the peak allocation check.
@@ -222,6 +232,13 @@ pub(super) fn plan<S, T>(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn independent_trees_and_partial_cells_share_the_projection_limit() {
+        assert!(within_cu_limit((512, 1024)));
+        assert!(!within_cu_limit((512, 1025)));
+        assert!(!within_cu_limit((u32::MAX, u32::MAX)));
+    }
 
     #[test]
     fn repeated_full_picture_passes_share_one_work_limit() {

@@ -96,7 +96,7 @@ pub(super) fn local_views<T>(
     // Check crossing deblocking edges during reconstruction and defer
     // SAO to the assembled picture.
     let crossing = !deblocking::independent(au);
-    if (crossing && (!require_tiles || !tiled))
+    if (crossing && !require_tiles)
         || !deblocking::within_work_limit(config.reference_geometry().coded_size(), count)
         || decode::walker_sequence(config).is_err()
         || seq.sps_ibc_enabled_flag

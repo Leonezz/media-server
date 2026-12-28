@@ -305,8 +305,32 @@ impl Recovery {
             && slices.len() == 1
             && config.picture().tile_count() == 1
             && (!sps.sps_entropy_coding_sync_enabled_flag || layout.pic_height_in_ctbs_y == 1);
+        // One source NAL per slice. A WPP entry never counts the
+        // previous slice's payload, even when its last CTU is adjacent.
+        let mut vcl = au
+            .units()
+            .iter()
+            .filter(|(n, _)| n.header().nal_unit_type.is_vcl());
+        let per_slice = subsets && slices.len() > 1;
+        let mut open_subsets = |i: usize| {
+            let (nal, _) = vcl.next().ok_or(DecodeError::InconsistentPicture)?;
+            let count = if per_slice {
+                local.as_ref().ok_or(DecodeError::InconsistentPicture)?[i]
+                    .layout
+                    .pic_height_in_ctbs_y as usize
+            } else {
+                count
+            };
+            tiles::Subsets::new(
+                nal,
+                &au.slices()[i],
+                per_slice.then_some(i),
+                &slices[i],
+                count,
+            )
+        };
         let mut tiles = (tiled || subsets || single)
-            .then(|| tiles::Subsets::new(au, first, count))
+            .then(|| open_subsets(0))
             .transpose()?;
         let open = |step: usize, syntax: Option<std::ops::Range<usize>>| -> Result<_> {
             let sh = &slices[slice_index(step)];
@@ -401,6 +425,9 @@ impl Recovery {
         for step in 0..steps {
             let i = slice_index(step);
             let sh = &slices[i];
+            if i != 0 && per_slice {
+                tiles = Some(open_subsets(i)?);
+            }
             if step != 0 && separate {
                 drop(walker);
                 walker = open(step, None)?;
@@ -494,8 +521,7 @@ impl Recovery {
             )?;
             if let Some(data) = &mut tiles {
                 let last_row = row_layout.unwrap_or(layout).pic_height_in_ctbs_y - 1;
-                data.finish(consumed)
-                    .map_err(|cause| data.failure(last_row, cause))?;
+                data.finish_region(last_row, consumed)?;
             } else if plan.path == super::DecodePath::REQUIRED_WALKER {
                 tiles::finish_slice(i, sh, consumed)?;
             }

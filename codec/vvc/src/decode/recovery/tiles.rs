@@ -8,19 +8,33 @@ use wire_codec::{
     inspect::{OwnedRbspBitReader, TracedBitSource},
 };
 
-use super::{CodedPicture, DecodeError, Result, StatefulSliceHeader};
-use crate::{VvcCodecError, VvcCodecResult};
+use super::{DecodeError, Result, StatefulSliceHeader};
+use crate::{VvcCodecError, VvcCodecResult, VvcNalUnit, access::VvcSliceHeader};
 
 // All byte offsets below are relative to slice_data() after removal
 // of emulation-prevention bytes, including when there are several slices.
 #[derive(Debug, thiserror::Error)]
-#[error("VVC CABAC subset {index} at slice data RBSP byte {start}, local CTU row {row}")]
 struct SubsetFailure {
+    slice: Option<usize>,
     index: usize,
     start: usize,
     row: u32,
     #[source]
     cause: DecodeError,
+}
+
+impl std::fmt::Display for SubsetFailure {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "VVC ")?;
+        if let Some(index) = self.slice {
+            write!(f, "slice {index}, ")?;
+        }
+        write!(
+            f,
+            "CABAC subset {} at slice data RBSP byte {}, local CTU row {}",
+            self.index, self.start, self.row
+        )
+    }
 }
 
 #[derive(Debug, thiserror::Error)]
@@ -76,16 +90,18 @@ pub(super) struct Subsets<'a> {
     start: usize,
     count: usize,
     index: usize,
+    slice: Option<usize>,
 }
 
 // §7.4.8 counts entry offsets in the original EBSP, including
 // emulation-prevention bytes. The SH and each subset end with a
 // nonzero alignment byte. No escape straddles these boundaries.
-fn entry_ends<T>(au: &CodedPicture<'_, T>, count: usize) -> VvcCodecResult<Vec<usize>> {
+fn entry_ends(
+    nal: &VvcNalUnit,
+    slice: &VvcSliceHeader,
+    count: usize,
+) -> VvcCodecResult<Vec<usize>> {
     let invalid = || VvcCodecError::picture("inconsistent entropy subset boundaries");
-    let [slice] = au.slices() else {
-        return Err(invalid());
-    };
     let offsets = &slice.controls.sh_entry_point_offset_minus1;
     if offsets.is_empty() {
         return Ok(Vec::new());
@@ -93,11 +109,6 @@ fn entry_ends<T>(au: &CodedPicture<'_, T>, count: usize) -> VvcCodecResult<Vec<u
     if offsets.len() + 1 != count {
         return Err(invalid());
     }
-    let (nal, _) = au
-        .units()
-        .iter()
-        .find(|(n, _)| n.header().nal_unit_type.is_vcl())
-        .ok_or_else(invalid)?;
     let ebsp = nal.payload().as_ref();
     let mut source = OwnedRbspBitReader::new(ebsp);
     let head = source
@@ -120,14 +131,17 @@ fn entry_ends<T>(au: &CodedPicture<'_, T>, count: usize) -> VvcCodecResult<Vec<u
 }
 
 impl<'a> Subsets<'a> {
-    pub(super) fn new<T>(
-        au: &CodedPicture<'_, T>,
+    pub(super) fn new(
+        nal: &VvcNalUnit,
+        slice: &VvcSliceHeader,
+        slice_index: Option<usize>,
         sh: &'a StatefulSliceHeader,
         count: usize,
     ) -> Result<Self> {
         Ok(Self {
             payload: &sh.trailing_bits,
-            ends: entry_ends(au, count)?,
+            ends: entry_ends(nal, slice, count)?,
+            slice: slice_index,
             start: 0,
             count,
             index: 0,
@@ -151,6 +165,7 @@ impl<'a> Subsets<'a> {
         match cause {
             DecodeError::Limit | DecodeError::Unsupported(_) => cause,
             _ => super::backend(SubsetFailure {
+                slice: self.slice,
                 index: self.index,
                 start: self.start,
                 row,
@@ -163,6 +178,24 @@ impl<'a> Subsets<'a> {
         self.payload
             .get(self.range())
             .ok_or(DecodeError::InconsistentPicture)
+    }
+
+    pub(super) fn finish_region(&mut self, row: u32, consumed: u64) -> Result<()> {
+        if let Some(index) = self.slice {
+            if !self.is_last() {
+                return Err(DecodeError::InconsistentPicture);
+            }
+            let byte = self.start as u64
+                + consumed
+                    .checked_sub(1)
+                    .ok_or(DecodeError::InconsistentPicture)?
+                    / 8;
+            self.finish(consumed)
+                .map_err(|cause| super::backend(SliceEndFailure { index, byte, cause }))
+        } else {
+            self.finish(consumed)
+                .map_err(|cause| self.failure(row, cause))
+        }
     }
 
     pub(super) fn finish(&mut self, consumed: u64) -> Result<()> {
@@ -206,11 +239,16 @@ mod tests {
             first.slices()[0].controls.sh_entry_point_offset_minus1,
             [647, 647, 646]
         );
+        let (nal, _) = first
+            .units()
+            .iter()
+            .find(|(n, _)| n.header().nal_unit_type.is_vcl())
+            .unwrap();
         assert_eq!(
-            entry_ends(&first.coded_picture(), 4).unwrap(),
+            entry_ends(nal, &first.slices()[0], 4).unwrap(),
             [647, 1294, 1940]
         );
-        assert!(entry_ends(&first.coded_picture(), 3).is_err());
+        assert!(entry_ends(nal, &first.slices()[0], 3).is_err());
     }
 
     #[test]
@@ -222,6 +260,7 @@ mod tests {
                 start: 0,
                 count: 2,
                 index: 0,
+                slice: None,
             };
             data.finish(9)?;
             data.finish(11)
