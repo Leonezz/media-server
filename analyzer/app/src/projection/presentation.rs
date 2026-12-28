@@ -77,10 +77,8 @@ fn display_duration(
     if first_us <= 0 || frame.kind == FrameKind::Audio {
         return None;
     }
-    let companion = session.presentation_companion(frame.id)?;
-    let last = companion.record();
-    let next = session.frame(last)?;
-    let second = session.frame_time(last)?;
+    let (companion, second) = session.timed_presentation_companion(frame.id)?;
+    let next = session.frame(companion.record())?;
     let offset = second
         .checked_micros()?
         .checked_sub(start.checked_micros()?)?;
@@ -95,7 +93,7 @@ fn display_duration(
     } else {
         (0..=first_us).contains(&offset)
     };
-    if start.domain != second.domain || !continuous {
+    if !continuous {
         return None;
     }
     let end = offset.checked_add(declared_duration(session, next)?)?;
@@ -141,6 +139,9 @@ pub struct PresentationTrack {
     /// Without a common sender clock, RTP tracks have independent time origins.
     pub local_clock: bool,
     points: Vec<PresentationPoint>,
+    /// Additional seek times for displays spanning multiple records. Keep
+    /// the canonical display key without adding duplicate timeline points.
+    companion_starts: BTreeMap<i64, (i64, FrameId)>,
     /// A future B picture can move this boundary back into the prior batch.
     ordered: usize,
     end: i64,
@@ -183,13 +184,24 @@ impl PresentationTrack {
         &points[first..]
     }
     pub fn nearest(&self, at: i64) -> Option<PresentationPoint> {
-        let i = self.points.partition_point(|p| p.at < at);
-        let left = i.checked_sub(1).and_then(|j| self.points.get(j));
-        let right = self.points.get(i);
-        left.into_iter()
-            .chain(right)
-            .min_by_key(|p| (p.at.abs_diff(at), p.id))
-            .copied()
+        let starts = self.neighbors(at).into_iter().flatten().map(|p| (p.at, p));
+        let others = self
+            .companion_starts
+            .range(..at)
+            .next_back()
+            .into_iter()
+            .chain(self.companion_starts.range(at..).next())
+            .filter_map(|(&time, key)| {
+                let i = self
+                    .points
+                    .binary_search_by_key(key, PresentationPoint::key)
+                    .ok()?;
+                Some((time, self.points[i]))
+            });
+        starts
+            .chain(others)
+            .min_by_key(|(time, point)| (time.abs_diff(at), *time, point.id))
+            .map(|(_, point)| point)
     }
     pub fn neighbors(&self, at: i64) -> [Option<PresentationPoint>; 2] {
         let next = self.points.partition_point(|p| p.at < at);
@@ -274,6 +286,7 @@ impl PresentationIndex {
                 },
                 local_clock: matches!(time.domain, ClockDomain::RtpClock { .. }),
                 points: Vec::new(),
+                companion_starts: BTreeMap::new(),
                 ordered: 0,
                 end: i64::MIN,
                 longest: 0,
@@ -286,6 +299,20 @@ impl PresentationIndex {
         }
         track.longest = track.longest.max(point.duration);
         track.end = track.end.max(point.end());
+        if let Some((_, other)) = session.timed_presentation_companion(frame.id)
+            && let Some(at) = other.checked_micros()
+            && at != point.at
+        {
+            track
+                .companion_starts
+                .entry(at)
+                .and_modify(|key| {
+                    if point.id < key.1 {
+                        *key = point.key();
+                    }
+                })
+                .or_insert_with(|| point.key());
+        }
         track.points.push(point);
         point.at
     }
@@ -316,6 +343,7 @@ impl PresentationLanes<'_> {
     /// covering all matching records, including reordered B frames.
     pub(crate) fn records(
         &self,
+        session: &AnalysisSession,
         first: i64,
         last: i64,
         visible: impl Fn(FrameId) -> bool,
@@ -328,8 +356,8 @@ impl PresentationLanes<'_> {
             // Durations can differ across a configuration boundary. A short
             // audio frame can have ended even if an earlier one overlaps.
             .filter(|p| (p.at >= lo || p.end() > lo) && visible(p.id))
-            .map(|p| p.id.0 as usize)
-            .map(|id| (id, id))
+            .map(|p| session.presentation_bounds(p.id))
+            .map(|(a, b)| (a.0 as usize, b.0 as usize))
             .reduce(|a, b| (a.0.min(b.0), a.1.max(b.1)))
     }
 }
@@ -438,6 +466,9 @@ mod tests {
         assert_eq!(model.frame_items[2].duration_us, Some(20_000));
         assert_eq!(lane.points().len(), 7);
         assert_eq!(lane.covering(25_000).unwrap().id, first.id);
+        assert_eq!(lane.hit(25_000).unwrap().id, first.id);
+        assert_eq!(lane.hit(30_000).unwrap().id, first.id);
+        assert_eq!(lane.hit(31_000).unwrap().id, FrameId(3));
         assert_eq!(
             session.nearest_presentation(first.track_id, 25),
             Some(first.id)
@@ -479,6 +510,15 @@ mod tests {
             let model = super::super::build_timeline_model(&session);
             let track = session.frame(FrameId(1)).unwrap().track_id;
             let lane = model.presentation.track(track).unwrap();
+            for (at, id) in [
+                (125_000, 1),
+                (145_833, 1),
+                (145_834, 3),
+                (375_000, 5),
+                (395_833, 5),
+            ] {
+                assert_eq!(lane.hit(at).unwrap().id, FrameId(id), "hit at {at}");
+            }
             let pairs = [(1, 4), (3, 2), (7, 6), (5, 10), (9, 8), (12, 11)];
             assert_eq!(lane.points().len(), pairs.len(), "{:?}", lane.points());
             for (i, (first, second)) in pairs.into_iter().enumerate() {
@@ -515,6 +555,7 @@ mod tests {
                         assert_eq!(session.step_presentation(id, step, |_| true), expected);
                     }
                 }
+                assert_eq!(lane.hit(other).unwrap().id, first);
                 assert_eq!(lane.covering(at).unwrap().id, first);
                 assert_eq!(lane.covering(other).unwrap().id, first);
                 // A nanosecond clock can truncate a field duration to 41666
@@ -599,27 +640,34 @@ mod tests {
             .map(|p| p.id.0)
             .collect::<Vec<_>>();
         assert_eq!(ids, [9, 7]);
+        assert_eq!(video.nearest(60_000).unwrap().id, FrameId(9));
         let lanes = PresentationLanes {
             video: Some(video),
             audio: vec![track],
         };
         // Audio #6 starts before the drag but still plays at 54 ms.
         assert_eq!(track.hit(54_000).unwrap().id, FrameId(6));
-        assert_eq!(lanes.records(66_000, 54_000, |_| true), Some((6, 9)));
+        assert_eq!(
+            lanes.records(&session, 66_000, 54_000, |_| true),
+            Some((6, 9))
+        );
         assert_eq!(
             PresentationLanes {
                 video: Some(video),
                 audio: Vec::new()
             }
-            .records(66_000, 54_000, |_| true),
+            .records(&session, 66_000, 54_000, |_| true),
             Some((7, 9))
         );
         assert_eq!(
-            lanes.records(66_000, 54_000, |id| id == FrameId(9)),
+            lanes.records(&session, 66_000, 54_000, |id| id == FrameId(9)),
             Some((9, 9))
         );
-        assert_eq!(lanes.records(1_000, 4_000, |_| true), Some((4, 4)));
-        assert_eq!(lanes.records(1_000, 4_000, |_| false), None);
-        assert_eq!(lanes.records(126_000, 140_000, |_| true), None);
+        assert_eq!(
+            lanes.records(&session, 1_000, 4_000, |_| true),
+            Some((4, 4))
+        );
+        assert_eq!(lanes.records(&session, 1_000, 4_000, |_| false), None);
+        assert_eq!(lanes.records(&session, 126_000, 140_000, |_| true), None);
     }
 }
