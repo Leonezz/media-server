@@ -228,6 +228,20 @@ impl Recovery {
             return Err(DecodeError::InconsistentPicture);
         }
         let (ph, slices) = parse_headers(au, &sps, &pps, &scan)?;
+        // Do not bypass the backend filter pass if its resolved headers
+        // disagree with the effective PPS, PH or SH used for admission.
+        let unfiltered = plan.filters == FilterPlan::UnfilteredColumns;
+        if unfiltered
+            && slices.iter().any(|sh| {
+                sh.sh_lmcs_used_flag
+                    || !sh.sh_deblocking_filter_disabled_flag
+                    || sh.sh_sao_luma_used_flag
+                    || sh.sh_sao_chroma_used_flag
+                    || sh.sh_alf_enabled_flag
+            })
+        {
+            return Err(DecodeError::InconsistentPicture);
+        }
         if ph.partition_override.is_some()
             != (au.picture_header().ph_partition_constraints_override_flag == Some(true))
         {
@@ -552,7 +566,9 @@ impl Recovery {
                     Some((_, rect)) => rect,
                     None => region::bounds(au, &layout, &scan, sh.pic_level_slice_idx)?,
                 };
-                if !capture.deferred_deblocking() {
+                // Even an identity pass would rebuild the full 4x4 motion
+                // grid per tile. Copy the reconstructed region directly.
+                if !unfiltered && !capture.deferred_deblocking() {
                     filter_boundaries(&mut walker, &sps, &ph, Some(rect));
                     walker
                         .apply_in_loop_filters_with_alf(work, &filters)

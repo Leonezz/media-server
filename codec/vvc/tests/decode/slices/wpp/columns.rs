@@ -1588,10 +1588,167 @@ fn closed_window_retains_isp_edges_even_in_the_eight_sample_tail() {
 }
 
 #[test]
+fn unfiltered_columns_use_effective_slice_flags_even_with_virtual_boundaries() {
+    // VTM 24.0, 16 full-height columns. The same unfiltered samples
+    // result from PPS inheritance, an SH override in every slice or
+    // enabling ALF in the SPS but leaving it off in every SH.
+    let pps = include_bytes!("../../../vtm-wpp-slices-joint128-closed-unfiltered.vvc");
+    let overrides = include_bytes!("../../../vtm-slices-joint128-disable-sh.vvc");
+    let idle = include_bytes!("../../../vtm-wpp-slices-joint128-idle-alf.vvc");
+    let f = &assemble(overrides)[0];
+    assert_eq!(
+        f.config().picture().pps_deblocking_filter_disabled_flag,
+        Some(false)
+    );
+    assert!(
+        f.slices()
+            .iter()
+            .all(|s| s.controls.sh_deblocking_filter_disabled_flag == Some(true))
+    );
+    let f = &assemble(idle)[0];
+    assert!(f.config().sequence().sps_alf_enabled_flag);
+    assert!(
+        f.slices()
+            .iter()
+            .all(|s| s.sh_alf_enabled_flag == Some(false))
+    );
+    // SPS vertical x=64, or standalone PH horizontal y=80 without
+    // the suffix DPH. Verified independently with VTM DecoderApp.
+    let sps = [&pps[..113], &[0xd0, 0x88, 0x40], &pps[114..]].concat();
+    let ph = [
+        &pps[..113],
+        &[0x82],
+        &pps[114..145],
+        &[0x88, 6, 0x85, 0x30],
+        &pps[147..2839],
+    ]
+    .concat();
+    assert!(
+        assemble(&sps)[0]
+            .config()
+            .sequence()
+            .virtual_boundaries_present()
+    );
+    assert_eq!(
+        assemble(&ph)[0]
+            .picture_header()
+            .ph_virtual_boundary_pos_y_minus1,
+        [9]
+    );
+    for stream in [&pps[..], &overrides[..], &idle[..], &sps, &ph] {
+        let frame = &assemble(stream)[0];
+        let batch = VvcOutputOrder::default().observe(frame, ()).unwrap();
+        DecodeSupport::default().advance(frame, &batch).unwrap();
+        let pictures = alongside(stream, 4 * BUDGET);
+        let pic = &pictures[0];
+        assert_eq!(
+            native_sha256(pic),
+            "47907dab26dc0f5e4fe26c65db5878edbed4f0fa25b7eb92b95bda02242b3e61"
+        );
+        let map = pic.block_map().unwrap();
+        assert_eq!(map.units().len(), 547);
+        let last = map.at(1927, 1159).unwrap();
+        assert_eq!(
+            (
+                last.slice_index,
+                last.ctu_address,
+                last.rect.width,
+                last.rect.height
+            ),
+            (15, 159, 8, 8)
+        );
+        for (plane, offset, edge) in [
+            (0, 62, [480, 480, 500, 500]),
+            (1, 30, [492, 492, 512, 512]),
+            (2, 30, [504, 504, 524, 524]),
+        ] {
+            assert_eq!(pic.rows(plane).next().unwrap()[offset..offset + 4], edge);
+        }
+    }
+}
+
+#[test]
+fn unfiltered_columns_retain_reference_samples_after_a_failed_map_request() {
+    let stream = include_bytes!("../../../vtm-wpp-slices-joint128-unfiltered-p.vvc");
+    let pictures = alongside(stream, BUDGET);
+    assert_eq!(
+        trace_digest(&pictures, true),
+        "5e322b0c914e2c9bd65c866e90d09c9ddc06d412d62ccf2960bfcc8f6be7e8c6"
+    );
+    assert_motion(&pictures[1], (0, 0), 0, 0, [64, 32]);
+    let mut tiny = Decoder::with_block_maps(1);
+    let mut replay = Decoder::with_block_maps(BUDGET);
+    let frames = assemble(stream);
+    assert_eq!(frames.len(), 4);
+    for (i, frame) in frames.iter().enumerate() {
+        let a = tiny.decode(frame).unwrap().unwrap();
+        assert_eq!(a.block_map(), Err(BlockMapError::BudgetExceeded));
+        let b = if i == 0 {
+            replay.decode_without_block_map(frame)
+        } else {
+            replay.decode(frame)
+        }
+        .unwrap()
+        .unwrap();
+        if i != 0 {
+            assert_eq!(b.block_map(), pictures[i].block_map());
+        }
+        for pic in [&a, &b, &pictures[i]] {
+            assert_eq!(
+                pic.hash_checks().collect::<Vec<_>>(),
+                [HashCheck::Compared {
+                    method: HashMethod::Md5,
+                    y: true,
+                    chroma: Some([true, true]),
+                }]
+            );
+        }
+    }
+    check_termination(
+        stream,
+        0,
+        391,
+        "VVC slice 3, CABAC subset 1 at slice data RBSP byte 23, local CTU row 1",
+        "byte_alignment_bit_equal_to_zero",
+    );
+}
+
+#[test]
+fn active_filters_never_fall_back_to_broken_joint_intra_prediction() {
+    use codec_vvc::decode::DecodeError;
+    // Real DBF with SPS x=64 and no suffix DPH. The native fallback
+    // differs from VTM at 1,256,441 Y, 72,309 Cb and 91,955 Cr samples.
+    let dbf = include_bytes!("../../../vtm-wpp-slices-joint128-closed.vvc");
+    let bounded = [&dbf[..113], &[0xd0, 0x88, 0x40], &dbf[114..2843]].concat();
+    let lmcs = include_bytes!("../../../vtm-wpp-slices-joint128-only-lmcs.vvc");
+    for (stream, reason) in [
+        (&bounded[..], "virtual boundaries in intra tile columns"),
+        (&lmcs[..], "LMCS in intra tile columns"),
+    ] {
+        let frame = &assemble(stream)[0];
+        let batch = VvcOutputOrder::default().observe(frame, ()).unwrap();
+        assert!(matches!(
+            DecodeSupport::default().advance(frame, &batch),
+            Err(DecodeError::Unsupported(r)) if r == reason
+        ));
+        for mut decoder in [Decoder::default(), Decoder::with_block_maps(4 * BUDGET)] {
+            assert!(
+                matches!(decoder.decode(frame), Err(DecodeError::Unsupported(r)) if r == reason)
+            );
+        }
+    }
+}
+
+#[test]
 fn isolated_columns_cannot_bypass_other_filter_or_height_limits() {
     use codec_vvc::decode::DecodeError;
+    // Restore PPS deblocking in just the last SH. Omit the stale DPH.
+    let overrides = include_bytes!("../../../vtm-slices-joint128-disable-sh.vvc");
+    let mixed = [&overrides[..2500], &[0x6b], &overrides[2502..2552]].concat();
     for stream in [
-        &include_bytes!("../../../vtm-wpp-slices-joint128-closed-unfiltered.vvc")[..],
+        &mixed[..],
+        &include_bytes!("../../../vtm-wpp-slices-joint128-only-sao.vvc")[..],
+        &include_bytes!("../../../vtm-slices-joint128-unfiltered-tall.vvc")[..],
         &include_bytes!("../../../vtm-wpp-slices-joint128-closed-sao.vvc")[..],
         &include_bytes!("../../../vtm-wpp-slices-joint128-closed-alf.vvc")[..],
         &include_bytes!("../../../vtm-slices-joint128-closed-tall.vvc")[..],

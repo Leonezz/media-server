@@ -923,7 +923,6 @@ fn native_tile_plan<S, T>(
         || walker_sequence(config).is_err()
         || !native_row_tools(config)
         || seq.sps_act_enabled_flag == Some(true)
-        || !supports_local_filters(au)
     {
         return Ok(None);
     }
@@ -949,8 +948,8 @@ fn native_tile_plan<S, T>(
     } else {
         return Ok(None);
     };
-    // Only the direct intra window avoids retaining the original CU
-    // records and projecting them again for every neighbouring pair.
+    // Direct intra columns do not retain picture-wide records or build
+    // a motion grid per slice, including when all filters are disabled.
     let capacity = if intra
         && deblocking::within_intra_column_work_limit(
             plan,
@@ -1026,7 +1025,6 @@ fn native_slice_tiles<S, T>(
             || slice.slice_type() != first.slice_type()
             || slice.collocated_reference(ph).is_some()
             || refs.collocated.is_some()
-            || slice_lmcs(au, slice)
             || (!joint && (slice_sao(au, slice) || slice_alf(au, slice)))
             || deblocking::effective(au, slice) != filter
         {
@@ -1050,6 +1048,38 @@ fn native_slice_tiles<S, T>(
     // records, even when the picture dimensions and bit count cannot
     // prove a sparse projection. On overflow only independently proven
     // zero-strength tile boundaries may skip picture-wide filtering.
+    let isolated = deblocking::independent(au);
+    let postfilters = || {
+        slices
+            .iter()
+            .any(|slice| slice_sao(au, slice) || slice_alf(au, slice))
+    };
+    // One-CTU-wide tiles are full-height only if the last explicit
+    // tile row height did not repeat (§6.5.1).
+    let (width, _) = config.reference_geometry().coded_size();
+    let ctu = 1 << (5 + seq.prefix.sps_log2_ctu_size_minus5);
+    let columns =
+        joint && intra && isolated && config.picture().tile_count() == width.div_ceil(ctu);
+    let direct = columns && filter.is_none() && !postfilters();
+    if slices.iter().any(|slice| slice_lmcs(au, slice)) {
+        if direct {
+            return Err(DecodeError::Unsupported("LMCS in intra tile columns"));
+        }
+        return Ok(None);
+    }
+    if direct {
+        return Ok(Some(FilterPlan::UnfilteredColumns));
+    }
+    // §§7.4.3.4 and 7.4.3.8. A signalled virtual boundary has no
+    // effect when all three loop filters are disabled in every slice.
+    if !supports_local_filters(au) {
+        if columns {
+            return Err(DecodeError::Unsupported(
+                "virtual boundaries in intra tile columns",
+            ));
+        }
+        return Ok(None);
+    }
     if (joint && !intra) || filter.is_none() {
         return Ok(Some(FilterPlan::Separate));
     }
@@ -1058,12 +1088,7 @@ fn native_slice_tiles<S, T>(
     // For isolated tiles the native filter pass builds a full-picture
     // motion grid per slice. Only replace it when the column window
     // can perform every required step without an SAO or ALF pass.
-    if deblocking::independent(au)
-        && (!needs_window
-            || slices
-                .iter()
-                .any(|slice| slice_sao(au, slice) || slice_alf(au, slice)))
-    {
+    if isolated && (!needs_window || postfilters()) {
         return Ok(Some(FilterPlan::Separate));
     }
     // A sparse bitstream only bounds the CU storage. Full-picture

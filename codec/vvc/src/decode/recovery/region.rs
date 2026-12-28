@@ -104,7 +104,7 @@ pub(super) fn local_views<T>(
         || !allowed
         || decode::walker_sequence(config).is_err()
         || seq.sps_ibc_enabled_flag
-        || !decode::supports_local_filters(au)
+        || (plan.filters != FilterPlan::UnfilteredColumns && !decode::supports_local_filters(au))
         || slices.iter().any(|sh| {
             (!subsets
                 && sh.sh_slice_type == SliceType::I

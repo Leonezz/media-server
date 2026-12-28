@@ -114,13 +114,18 @@ pub(super) enum FilterPlan {
     // list. The picture-wide filter and temporal export need both.
     Rebind([usize; 2]),
     Separate,
+    // Full-height independent intra columns with no §8.8 stages.
+    UnfilteredColumns,
     Strips,
     Columns(ColumnLimits),
 }
 
 impl FilterPlan {
     pub(super) fn separate(self) -> bool {
-        matches!(self, Self::Separate | Self::Strips | Self::Columns(_))
+        matches!(
+            self,
+            Self::Separate | Self::UnfilteredColumns | Self::Strips | Self::Columns(_)
+        )
     }
 }
 
@@ -405,8 +410,10 @@ pub(super) fn within_intra_column_work_limit(
     const MAX_WIDTH: u32 = 3840;
     const MAX_HEIGHT: u32 = 2160;
     const MAX_PASSES: usize = 30;
-    matches!(plan, FilterPlan::Columns(ColumnLimits::Intra { .. }))
-        && (1..=MAX_WIDTH).contains(&width)
+    matches!(
+        plan,
+        FilterPlan::Columns(ColumnLimits::Intra { .. }) | FilterPlan::UnfilteredColumns
+    ) && (1..=MAX_WIDTH).contains(&width)
         && (1..=MAX_HEIGHT).contains(&height)
         && (2..=MAX_PASSES).contains(&columns)
 }
@@ -773,6 +780,11 @@ mod tests {
             isp: 0,
         });
         assert!(within_intra_column_work_limit(plan, uhd, 30));
+        assert!(within_intra_column_work_limit(
+            FilterPlan::UnfilteredColumns,
+            uhd,
+            30
+        ));
         for other in [
             FilterPlan::Separate,
             FilterPlan::Picture,
@@ -801,6 +813,11 @@ mod tests {
             ((u32::MAX, u32::MAX), usize::MAX),
         ] {
             assert!(!within_intra_column_work_limit(plan, size, passes));
+            assert!(!within_intra_column_work_limit(
+                FilterPlan::UnfilteredColumns,
+                size,
+                passes
+            ));
         }
     }
 
