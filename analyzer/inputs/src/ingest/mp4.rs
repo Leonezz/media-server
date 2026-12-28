@@ -237,7 +237,7 @@ impl Mp4Records {
             .map_or(0..u128::MAX, |edit| edit.audio_interval(output_rate));
         // Even when a sample has no duration, the end of its edit may
         // bound the gap or prove the packet is outside the presentation.
-        clip_samples(sample.clock()?, output_rate, window)
+        clip_samples(sample.clock()?, output_rate, window, None)
     }
 
     pub(crate) fn audible_samples_at(&self, id: FrameId, output_rate: u32) -> Option<Range<usize>> {
@@ -256,24 +256,13 @@ impl Mp4Records {
         if rate == output_rate || rate == 0 {
             return Some(indexed);
         }
-        if let Some(edit) = self
+        let edit = self
             .edits
             .get(&(sample.init, sample.source.track_id))
-            .and_then(|e| e.for_audio(config.into()))
-        {
-            // The index already resolved whether this is an effective trim.
-            // A full-length identity elst still has an interval, but must
-            // not acquire a synthesis delay when the caller changes clocks.
-            let interval = edit.audio_interval(output_rate);
-            let window = if sample.presentation.is_some() {
-                decoded_window(interval, config, output_rate)
-            } else {
-                interval
-            };
-            return clip_samples(sample.clock()?, output_rate, window);
-        }
+            .and_then(|e| e.for_audio(config.into()));
         audible_samples(
             sample.clock()?,
+            edit,
             output_rate,
             sample.presentation.map(|edit| (edit, rate)),
             Some(config),
@@ -824,16 +813,17 @@ impl Mp4Indexer {
                     state.presentation = None;
                 }
                 state.seen_audio = true;
-                record.presentation = if let Some(edit) = edits
+                let edit = edits
                     .get(&key)
-                    .and_then(|e| e.for_audio(frame_info.codec_id))
-                {
+                    .and_then(|e| e.for_audio(frame_info.codec_id));
+                record.presentation = if let Some(edit) = edit {
                     edit.audio(rate).diagnose(AnalyzerError::Container)?
                 } else {
                     state.presentation
                 };
                 record.audio_samples = audible_samples(
                     clock,
+                    edit,
                     rate,
                     record.presentation.map(|edit| (edit, rate)),
                     draft
@@ -1029,25 +1019,31 @@ fn scale_ticks(ticks: u128, from: NonZeroU32, to: u32) -> u128 {
 /// waveforms clip the PCM. Convert absolute boundaries, never sums of rounded durations.
 fn audible_samples(
     clock: SampleClock,
+    edit: Option<mp4_adapter::timeline::PresentationEdit>,
     rate: u32,
     presentation: Option<(AudioPresentation, u32)>,
     config: Option<&AudioConfig>,
 ) -> Option<Range<usize>> {
-    let (skip, stop) = if let Some((edit, edit_rate)) = presentation {
+    // Even an identity edit can trim a packet whose zero stts duration
+    // excluded it from the declared track length. Reuse the original ticks
+    // on every clock. Only an effective trim introduces synthesis delay.
+    let interval = if let Some(edit) = edit {
+        edit.audio_interval(rate)
+    } else if let Some((edit, edit_rate)) = presentation {
         let edit_rate = NonZeroU32::new(edit_rate)?;
         let first = u128::from(edit.skip_samples);
         let stop = edit.play_samples.map_or(u128::MAX, |length| {
             scale_ticks(first + u128::from(length.get()), edit_rate, rate)
         });
-        (scale_ticks(first, edit_rate, rate), stop)
+        scale_ticks(first, edit_rate, rate)..stop
     } else {
-        (0, u128::MAX)
+        0..u128::MAX
     };
     let window = match (config, presentation) {
-        (Some(config), Some(_)) => decoded_window(skip..stop, config, rate),
-        _ => skip..stop,
+        (Some(config), Some(_)) => decoded_window(interval, config, rate),
+        _ => interval,
     };
-    clip_samples(clock, rate, window)
+    clip_samples(clock, rate, window, config)
 }
 
 // Translate an actual edit to the raw decoder's sample coordinates. Keep the
@@ -1078,7 +1074,25 @@ fn decoded_window(window: Range<u128>, config: &AudioConfig, output_rate: u32) -
     window.start + offset..window.end.saturating_add(offset)
 }
 
-fn clip_samples(clock: SampleClock, rate: u32, window: Range<u128>) -> Option<Range<usize>> {
+// A single MP4 AAC access unit carries one raw data block. The adapter
+// verifies MP3 and AC-3 as one complete in-band frame per sample. Opus
+// needs the packet TOC and cannot infer a duration from its config alone.
+fn packet_clock(config: &AudioConfig) -> Option<(u32, NonZeroU32)> {
+    let (samples, hz) = match config {
+        AudioConfig::AAC(asc) => (asc.output_samples_per_frame()?, asc.output_sample_rate()?),
+        AudioConfig::Mp3(mp3) => (mp3.samples_per_frame(), mp3.sample_rate()),
+        AudioConfig::Ac3(ac3) => (ac3.samples_per_frame(), ac3.sample_rate()),
+        AudioConfig::Opus(_) | AudioConfig::G711(_) | AudioConfig::G722(_) => return None,
+    };
+    Some((samples, NonZeroU32::new(hz)?))
+}
+
+fn clip_samples(
+    clock: SampleClock,
+    rate: u32,
+    window: Range<u128>,
+    config: Option<&AudioConfig>,
+) -> Option<Range<usize>> {
     let start = to_pcm(clock, rate, clock.dts.into());
     let end = if clock.duration > 0 {
         to_pcm(
@@ -1086,6 +1100,9 @@ fn clip_samples(clock: SampleClock, rate: u32, window: Range<u128>) -> Option<Ra
             rate,
             u128::from(clock.dts) + u128::from(clock.duration),
         )
+    } else if let Some((samples, hz)) = config.and_then(packet_clock) {
+        // The rate discovered during decoding may differ from the declaration.
+        start + scale_ticks(u128::from(samples), hz, rate)
     } else {
         u128::MAX
     };
@@ -1432,16 +1449,77 @@ mod tests {
         };
         // Sixty-four samples at the 48 kHz SBR output rate are one slot.
         assert_eq!(
-            audible_samples(clock, 48000, Some((edit, 24000)), Some(&config)),
+            audible_samples(clock, None, 48000, Some((edit, 24000)), Some(&config)),
             Some(192..320)
         );
         assert_eq!(
-            audible_samples(clock, 24000, Some((edit, 24000)), Some(&config)),
+            audible_samples(clock, None, 24000, Some((edit, 24000)), Some(&config)),
             Some(96..160)
         );
         assert_eq!(
-            audible_samples(clock, 48000, None, Some(&config)),
+            audible_samples(clock, None, 48000, None, Some(&config)),
             Some(0..960)
+        );
+        // A real stts duration takes precedence. Without one use the ASC
+        // before intersecting the edit, including delay and complete trims.
+        let unknown = SampleClock {
+            duration: 0,
+            ..clock
+        };
+        assert_eq!(
+            audible_samples(unknown, None, 48_000, None, Some(&config)),
+            Some(0..960)
+        );
+        let after = AudioPresentation {
+            skip_samples: 480,
+            play_samples: 240_u64.try_into().ok(),
+        };
+        assert_eq!(
+            audible_samples(unknown, None, 48_000, Some((after, 24_000)), Some(&config)),
+            Some(0..0)
+        );
+        assert_eq!(
+            audible_samples(
+                SampleClock {
+                    duration: 959,
+                    ..clock
+                },
+                None,
+                48_000,
+                None,
+                Some(&config)
+            ),
+            Some(0..1_918)
+        );
+    }
+
+    #[test]
+    fn zero_duration_lc_intersects_priming_in_the_output_clock() {
+        use codec_aac::mpeg4_configuration::audio_specific_config::AudioSpecificConfig;
+        let config: AudioConfig = AudioSpecificConfig::parse(&[0x12, 0x10]).unwrap().into();
+        let clock = SampleClock {
+            timescale: 90_000_u32.try_into().unwrap(),
+            dts: 90_001,
+            duration: 0,
+            composition_offset: 0,
+        };
+        for (skip_samples, length, expected) in [
+            (45_124, 511_u64, 0..0),
+            (44_611, 1_024, 511..1_024),
+            (44_000, 999, 0..899),
+        ] {
+            let edit = AudioPresentation {
+                skip_samples,
+                play_samples: length.try_into().ok(),
+            };
+            assert_eq!(
+                audible_samples(clock, None, 44_100, Some((edit, 44_100)), Some(&config)),
+                Some(expected)
+            );
+        }
+        assert_eq!(
+            audible_samples(clock, None, 1_000_000, None, Some(&config)),
+            Some(0..23_220)
         );
     }
 
@@ -1493,11 +1571,17 @@ mod tests {
             };
             let scale = (output_rate / core_rate) as usize;
             assert_eq!(
-                audible_samples(clock, output_rate, Some((edit, core_rate)), Some(&config)),
+                audible_samples(
+                    clock,
+                    None,
+                    output_rate,
+                    Some((edit, core_rate)),
+                    Some(&config)
+                ),
                 Some(64 * scale + delay..128 * scale + delay)
             );
             assert_eq!(
-                audible_samples(clock, output_rate, None, Some(&config)),
+                audible_samples(clock, None, output_rate, None, Some(&config)),
                 Some(0..512 * scale)
             );
         }
@@ -1516,28 +1600,28 @@ mod tests {
             composition_offset: 0,
         };
         assert_eq!(
-            audible_samples(clock(0), 48000, Some((edit, 48000)), None),
+            audible_samples(clock(0), None, 48000, Some((edit, 48000)), None),
             Some(0..0)
         );
         assert_eq!(
-            audible_samples(clock(2048), 48000, Some((edit, 48000)), None),
+            audible_samples(clock(2048), None, 48000, Some((edit, 48000)), None),
             Some(0..640)
         );
         assert_eq!(
-            audible_samples(clock(4096), 48000, Some((edit, 48000)), None),
+            audible_samples(clock(4096), None, 48000, Some((edit, 48000)), None),
             Some(0..0)
         );
         assert_eq!(
-            audible_samples(clock(2048), 48000, None, None),
+            audible_samples(clock(2048), None, 48000, None, None),
             Some(0..1024)
         );
         // An edit specified at 24 kHz covers twice as many output samples.
         assert_eq!(
-            audible_samples(clock(4096), 48000, Some((edit, 24000)), None),
+            audible_samples(clock(4096), None, 48000, Some((edit, 24000)), None),
             Some(0..1024)
         );
         assert_eq!(
-            audible_samples(clock(6144), 48000, Some((edit, 24000)), None),
+            audible_samples(clock(6144), None, 48000, Some((edit, 24000)), None),
             Some(0..256)
         );
     }
