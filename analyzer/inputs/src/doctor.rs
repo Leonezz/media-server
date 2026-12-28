@@ -645,11 +645,12 @@ impl StreamDoctor {
                         (_, FrameKind::Config) => {
                             state.seen_anchor = true;
                         }
-                        (Some(Restart::Candidate), _) | (None, FrameKind::VideoKey) => {
+                        (Some(Restart::Candidate), _)
+                        | (None | Some(Restart::Damaged), FrameKind::VideoKey) => {
                             state.seen_anchor = true;
                             state.broken_gop = frame.is_corrupted;
                         }
-                        (Some(Restart::Dependent), _) | (None, FrameKind::VideoDelta) => {
+                        (Some(Restart::Dependent), _) | (_, FrameKind::VideoDelta) => {
                             if !state.seen_anchor {
                                 state.broken_gop = true;
                                 frame.is_error_propagated = true;
@@ -3332,6 +3333,71 @@ mod tests {
         assert_eq!(final_missing[1].severity, DiagnosticSeverity::Info);
         assert_eq!(final_missing[2].severity, DiagnosticSeverity::Error);
         assert_eq!(final_missing[2].frame_id, Some(finalized.frames[0].id));
+    }
+
+    #[test]
+    fn physical_corruption_keeps_the_same_anchor_rules_with_an_index() {
+        let (video, _, key) = test_video_and_audio_tracks();
+        for kind in [FrameKind::VideoKey, FrameKind::VideoDelta] {
+            let mut damaged = mk_frame(&key, 0, video.id, kind, 0, 0, Some(33));
+            damaged.is_corrupted = true;
+            let next = mk_frame(&key, 1, video.id, FrameKind::VideoDelta, 33, 33, Some(33));
+            let mut frames = [damaged, next];
+            let mut draft = crate::ingest::IngestDraft {
+                tracks: vec![video.clone()],
+                ..Default::default()
+            };
+            for frame in frames.iter().cloned() {
+                draft.frames.push(frame);
+            }
+            let offline =
+                StreamDoctor::analyze(&draft.tracks, &mut frames, &DoctorConfig::default());
+            let source = crate::ByteSource::from_bytes("rec.flv", tokio_util::bytes::Bytes::new());
+            let session = crate::SessionBuilder::new(crate::formats::FLV, SessionOrigin::Recording)
+                .finish(source, draft)
+                .unwrap();
+            assert_eq!(session.presentation().restart(FrameId(0)), Restart::Damaged);
+            let identity = |d: &DiagnosticIssue| (d.code.clone(), d.frame_id);
+            assert_eq!(
+                session.diagnostics.iter().map(identity).collect::<Vec<_>>(),
+                offline.iter().map(identity).collect::<Vec<_>>(),
+                "{kind:?}",
+            );
+            for frame in frames {
+                assert_eq!(
+                    session.frame(frame.id).unwrap().is_error_propagated,
+                    frame.is_error_propagated
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn a_pending_delta_field_does_not_hide_an_earlier_loss() {
+        let source = crate::ByteSource::from_bytes(
+            "fields.mp4",
+            tokio_util::bytes::Bytes::from_static(include_bytes!(
+                "../../decode/tests/paff-samples.mp4"
+            )),
+        );
+        let mut draft = crate::ingest::ingest_source(&source, crate::formats::MP4).unwrap();
+        // Configuration, a complementary pair with a damaged second field,
+        // then the first field of the next picture with no mate at EOF.
+        draft.frames = draft
+            .frames
+            .iter()
+            .take(4)
+            .cloned()
+            .collect::<Vec<_>>()
+            .into();
+        draft.frames.tail_mut(2).next().unwrap().is_corrupted = true;
+        let session = crate::SessionBuilder::new(crate::formats::MP4, SessionOrigin::Recording)
+            .finish(source, draft)
+            .unwrap();
+        let tail = session.frame(FrameId(3)).unwrap();
+        assert_eq!(tail.kind, FrameKind::VideoDelta);
+        assert_eq!(session.presentation().restart(tail.id), Restart::Unknown);
+        assert!(tail.is_error_propagated);
     }
 
     #[test]
