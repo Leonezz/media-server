@@ -855,7 +855,7 @@ impl SessionState {
     pub fn select_time_range(&mut self, from: i64, to: i64) {
         if let Some(range) = self
             .presentation_lanes()
-            .records(from, to, |id| self.frame_visible(id))
+            .records(&self.session, from, to, |id| self.frame_visible(id))
         {
             self.set_frame_range(range);
             self.navigation.selected_times = Some((from.min(to), from.max(to)));
@@ -906,6 +906,43 @@ mod tests {
             analyzer_inputs::Inputs::from_bytes("test.flv", demo::build_demo_flv_bytes(), None)
                 .unwrap();
         WorkspaceEngine::new(vec![("test.flv".into(), None, session)]).0
+    }
+
+    #[test]
+    fn time_selection_keeps_the_source_records_of_both_fields() {
+        for data in [
+            include_bytes!("../../../decode/tests/field-tff.mp4").as_slice(),
+            include_bytes!("../../../decode/tests/field-bff.mp4").as_slice(),
+        ] {
+            let session =
+                analyzer_inputs::Inputs::from_bytes("fields.mp4", data.into(), None).unwrap();
+            let track = session.frame(FrameId(1)).unwrap().track_id;
+            let mut engine = WorkspaceEngine::new(vec![("fields.mp4".into(), None, session)]).0;
+            let tab = engine.active_tab_mut();
+            tab.select_time_range(83_333, 130_000);
+            assert_eq!(tab.frame_range(), Some((1, 4)));
+            tab.select_time_range(220_000, 166_666);
+            assert_eq!(tab.frame_range(), Some((2, 3)));
+            assert_eq!(
+                tab.resolve_time(crate::TimeTarget { track, pts_ms: 125 }),
+                crate::TimeMatch::Nearest(FrameId(1))
+            );
+        }
+        let data = include_bytes!("../../../decode/tests/paff-samples.mp4");
+        let session =
+            analyzer_inputs::Inputs::from_bytes("fields.mp4", data.as_slice().into(), None)
+                .unwrap();
+        let track = session.frame(FrameId(1)).unwrap().track_id;
+        let mut engine = WorkspaceEngine::new(vec![("fields.mp4".into(), None, session)]).0;
+        let tab = engine.active_tab_mut();
+        tab.select_time_range(0, 279_999);
+        assert_eq!(tab.frame_range(), Some((1, 14)));
+        assert_eq!(
+            tab.resolve_time(crate::TimeTarget { track, pts_ms: 25 }),
+            crate::TimeMatch::Nearest(FrameId(1))
+        );
+        tab.set_frame_range((1, 1));
+        assert_eq!(tab.frame_range(), Some((1, 1)));
     }
 
     #[test]

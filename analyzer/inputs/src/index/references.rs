@@ -120,6 +120,12 @@ impl ReferenceIndex {
         self.pictures.get(&id)?.as_deref().ok()
     }
 
+    /// Still in the same coded sequence after observing this record.
+    /// Metadata and repeated configuration need not carry a picture.
+    pub(super) fn tracking(&self, track: TrackId) -> bool {
+        self.tracks.contains_key(&track)
+    }
+
     pub(super) fn interrupt(&mut self, track: TrackId) {
         self.tracks.remove(&track);
     }
@@ -959,6 +965,7 @@ mod tests {
                         projected: Some(Ok(units)),
                         sample: true,
                         epoch: Some(1),
+                        output: crate::RecordOutput::Unclocked,
                         description: None,
                     },
                     units,
@@ -1104,14 +1111,17 @@ mod tests {
 
     #[test]
     fn projected_parameter_trial_and_epoch_reset_preserve_historical_users() {
-        use crate::index::video::NalVideo;
+        use crate::index::SessionIndex;
         use crate::presentation::{PresentationIndex, Restart};
-        use crate::{ByteBacking, RecordContext, SourceUnit, VideoAnalyzer};
+        use crate::{ByteBacking, RecordContext, RecordOutput, SourceUnit};
         use tokio_util::bytes::Bytes;
 
         let session = repeated_config(&[&[IDR], &[IDR], &[IDR], &[IDR]]);
         let track = session.frames[0].track_id;
-        let mut analyzer = NalVideo::default();
+        let mut analyzer = SessionIndex {
+            analyzers: crate::index::analyzers(),
+            ..Default::default()
+        };
         let mut graph = Default::default();
         let projected = |bytes: &'static [u8], i| SourceUnit {
             unit: None,
@@ -1129,13 +1139,13 @@ mod tests {
             unit: Some(coded(i)),
             ..projected(IDR, 0)
         };
-        let observe = |analyzer: &mut NalVideo,
+        let observe = |analyzer: &mut SessionIndex,
                        graph: &mut PresentationIndex,
                        i: usize,
                        epoch,
                        projection: &[SourceUnit]| {
-            graph.begin(session.frames[i].id, Restart::Unknown);
             analyzer
+                .analyzers
                 .observe(
                     RecordContext {
                         format: crate::formats::RTSP,
@@ -1145,6 +1155,7 @@ mod tests {
                         projected: Some(Ok(projection)),
                         sample: projection.iter().any(|n| n.unit.is_some()),
                         epoch: Some(epoch),
+                        output: RecordOutput::Unclocked,
                         description: None,
                     },
                     graph,
@@ -1153,7 +1164,7 @@ mod tests {
         };
         observe(&mut analyzer, &mut graph, 0, 1, &config);
         observe(&mut analyzer, &mut graph, 1, 1, &[slice(1)]);
-        let prefix = analyzer.clone();
+        let prefix = analyzer.video(crate::codecs::AVC_ID).unwrap().clone();
         let initial = &prefix.reference_index().selections;
         let old = initial.activation(coded(1)).unwrap().pps.unwrap();
         assert_eq!((old.frame, old.unit, old.ordinal), (FrameId(0), None, 1));
@@ -1168,20 +1179,32 @@ mod tests {
         );
         assert!(
             analyzer
+                .video(crate::codecs::AVC_ID)
+                .unwrap()
                 .parameters(track)
                 .unwrap()
                 .declarations(FrameId(2))
                 .is_none()
         );
         // The fixture's intervening P picture has no projected IDR.
-        graph.begin(FrameId(3), Restart::Unknown);
+        graph.begin_sample(FrameId(3), track, Restart::Unknown, Some(2), None);
         observe(&mut analyzer, &mut graph, 4, 2, &[slice(4)]);
-        assert!(analyzer.reference_index().pictures[&FrameId(4)].is_err());
+        assert!(
+            analyzer
+                .video(crate::codecs::AVC_ID)
+                .unwrap()
+                .reference_index()
+                .pictures[&FrameId(4)]
+                .is_err()
+        );
         observe(&mut analyzer, &mut graph, 5, 2, &config);
         observe(&mut analyzer, &mut graph, 6, 2, &[slice(6)]);
         // A later epoch without a declaration cannot inherit the old chain.
         observe(&mut analyzer, &mut graph, 7, 3, &[slice(7)]);
-        let links = analyzer.reference_index();
+        let links = analyzer
+            .video(crate::codecs::AVC_ID)
+            .unwrap()
+            .reference_index();
         assert!(links.pictures[&FrameId(7)].is_err());
         let selections = &links.selections;
         let new = selections.activation(coded(6)).unwrap().pps.unwrap();

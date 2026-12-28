@@ -322,6 +322,13 @@ mod tests {
                             projected: None,
                             sample: m.sample,
                             epoch: m.binding.and_then(|b| b.discontinuity),
+                            output: session.frame_time(frame.id).map_or(
+                                crate::RecordOutput::Unclocked,
+                                |start| crate::RecordOutput::Timed {
+                                    start,
+                                    duration_us: configs.sample_duration_us(frame.id),
+                                },
+                            ),
                             description: m.description,
                         },
                         &mut graph,

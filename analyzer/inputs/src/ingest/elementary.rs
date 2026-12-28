@@ -980,6 +980,38 @@ mod tests {
     use super::*;
 
     #[test]
+    fn av2_display_actions_preserve_container_suppression() {
+        use crate::{
+            SessionBuilder, SessionOrigin,
+            formats::IVF,
+            ingest::{RecordMetadata, ingest_source},
+        };
+        let bytes = include_bytes!("../../tests/svt-av2.ivf");
+        let source = ByteSource::from_bytes("source.ivf", bytes.as_slice().into());
+        let mut draft = ingest_source(&source, IVF).unwrap();
+        // Project a container restriction over the existing temporal units.
+        // The second one releases both immediate and deferred displays.
+        draft.container_configs.project = Some(|_, _| {
+            Some(RecordMetadata {
+                sample: true,
+                suppress_output: true,
+                ..Default::default()
+            })
+        });
+        let session = SessionBuilder::new(IVF, SessionOrigin::Recording)
+            .finish(source, draft)
+            .unwrap();
+        let graph = session.presentation();
+        for (id, count) in [(FrameId(0), 1), (FrameId(1), 2)] {
+            assert_eq!(graph.displays_for_record(id).count(), count);
+            assert_eq!(graph.has_display(id), Some(false));
+        }
+        let track = session.frames[0].track_id;
+        assert_eq!(session.presentation_at_or_before(track, i64::MAX), None);
+        assert_eq!(session.presentation_at_or_after(track, i64::MIN), None);
+    }
+
+    #[test]
     fn external_tu_uses_only_the_real_sample_and_the_selected_parameter_origin() {
         const IVF: &[u8] = include_bytes!("../../tests/svt-av2.ivf");
         // A file may put the configuration after the coded sample on disk

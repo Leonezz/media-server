@@ -374,6 +374,16 @@ fn vvc_requires_a_complete_slice_grid_and_only_marks_the_proven_idr() {
         assert_eq!(action.record, FrameId(3));
         assert_eq!(action.units, [SubUnitId(2), SubUnitId(3), SubUnitId(4)]);
         assert_eq!(s.picture_continuation(FrameId(3)), Some(FrameId(4)));
+        assert_eq!(graph.has_display(FrameId(3)), None);
+        assert_eq!(
+            graph.presentation_owner(s.frame(FrameId(4)).unwrap()),
+            Some(FrameId(3))
+        );
+        assert_eq!(
+            s.presentation_companion(FrameId(3))
+                .map(|part| part.record()),
+            Some(FrameId(4))
+        );
         let key = access == VvcRandomAccess::Idr;
         assert_eq!(s.frames[3].kind == FrameKind::VideoKey, key);
         assert_eq!(

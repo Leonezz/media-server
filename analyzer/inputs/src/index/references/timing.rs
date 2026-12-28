@@ -351,6 +351,7 @@ mod tests {
                 units: &units,
                 projected: Some(Ok(projection)),
                 sample: true,
+                output: crate::RecordOutput::Unclocked,
                 epoch: None,
                 description: None,
             };

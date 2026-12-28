@@ -8,6 +8,23 @@ use crate::{
     AnalysisSession, AnalyzerError, AnalyzerResult, FrameKind, SessionOrigin, index::SessionIndex,
 };
 
+fn uses_block_index(format: crate::InputFormat) -> bool {
+    matches!(
+        format,
+        crate::formats::FLV
+            | crate::formats::AVC_ANNEX_B
+            | crate::formats::HEVC_ANNEX_B
+            | crate::formats::VVC_ANNEX_B
+            | crate::formats::AV1_OBU
+            | crate::formats::AV2_OBU
+            | crate::formats::IVF
+            | crate::formats::ADTS
+            | crate::formats::MP3
+            | crate::formats::AC3
+            | crate::formats::EAC3
+    )
+}
+
 impl ClipExporter for SessionIndex {
     fn supports_keyframe_alignment(&self) -> bool {
         // A bare VVC/AV2 key marks the first coded NAL/OBU. Rewinding to
@@ -21,20 +38,7 @@ impl ClipExporter for SessionIndex {
     fn capability(&self, session: &AnalysisSession) -> ExportCapability {
         use ExportCapability::*;
         match (session.origin, session.format) {
-            (
-                SessionOrigin::Recording,
-                crate::formats::FLV
-                | crate::formats::AVC_ANNEX_B
-                | crate::formats::HEVC_ANNEX_B
-                | crate::formats::VVC_ANNEX_B
-                | crate::formats::AV1_OBU
-                | crate::formats::AV2_OBU
-                | crate::formats::IVF
-                | crate::formats::ADTS
-                | crate::formats::MP3
-                | crate::formats::AC3
-                | crate::formats::EAC3,
-            ) => Original,
+            (SessionOrigin::Recording, format) if uses_block_index(format) => Original,
             (SessionOrigin::Reconstructed, crate::formats::FLV) => Reconstructed,
             (_, crate::formats::MP4) if self.container_configs.mp4.has_samples() => Remux,
             _ => Unavailable,

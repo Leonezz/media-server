@@ -1,6 +1,9 @@
 //! Source-local identities. An encoded record, a reconstruction target and
 //! the occurrence that presents it have different lifetimes. No decoded
 //! pixels, decoder handles or codec-specific state live in this index.
+mod fields;
+pub use fields::{FieldMismatch, FieldPair, Pairing};
+
 use std::ops::Range;
 
 use crate::{AnalysisSession, FrameId, FrameTime, SnapshotVec, SourceSpan, SubUnitId, TrackId};
@@ -28,6 +31,18 @@ pub struct Sample {
     /// Active at the beginning of the record. An action can activate an
     /// in-band replacement inside this same record.
     pub configuration: Option<ConfigurationId>,
+}
+
+impl Sample {
+    /// For codecs resolving parameter sets at each unit, two configuration
+    /// records may name the same active sets. The codec still checks those
+    /// sets. A transition into or out of a configured stream is a boundary.
+    pub fn same_decode_timeline(&self, other: &Self) -> bool {
+        self.track == other.track
+            && self.epoch == other.epoch
+            && self.description == other.description
+            && self.configuration.is_some() == other.configuration.is_some()
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -146,12 +161,37 @@ pub enum Restart {
     Candidate,
 }
 
-#[derive(Debug, Clone, Default)]
+#[derive(Debug, Clone, Copy)]
+enum RecordSource {
+    Unit(TrackId),
+    Sample(SampleId),
+}
+
+impl RecordSource {
+    fn sample(self) -> Option<SampleId> {
+        match self {
+            Self::Unit(_) => None,
+            Self::Sample(id) => Some(id),
+        }
+    }
+}
+
+/// Several codec actions can share a record. A visible action supersedes
+/// a hidden one, but can never lift an explicit output restriction.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Visibility {
+    Unknown,
+    Hidden,
+    Visible,
+    Suppressed,
+}
+
+#[derive(Debug, Clone)]
 struct RecordLinks {
-    sample: Option<SampleId>,
+    source: RecordSource,
     actions: Range<usize>,
     restart: Restart,
-    has_display: Option<bool>,
+    visibility: Visibility,
     // A container may timestamp a group without identifying the presentation
     // instant of any individual picture in it.
     unbound_display_time: bool,
@@ -166,6 +206,8 @@ pub struct PresentationIndex {
     actions: SnapshotVec<DecodeAction>,
     pictures: SnapshotVec<Picture>,
     displays: SnapshotVec<DisplayEvent>,
+    field_decisions: SnapshotVec<fields::FieldDecision>,
+    field_by_source: imbl::HashMap<FrameId, usize>,
     // Only actions that release other pictures need a range. An ordinary
     // action already identifies its sole event.
     display_groups: imbl::HashMap<DecodeActionId, Range<usize>>,
@@ -239,7 +281,28 @@ impl PresentationIndex {
     }
 
     pub fn sample_for_record(&self, record: FrameId) -> Option<&Sample> {
-        self.sample(self.records.get(record.0 as usize)?.sample?)
+        self.sample(self.records.get(record.0 as usize)?.source.sample()?)
+    }
+
+    /// Configuration in force at the first coded action. NAL samples can
+    /// activate a replacement without emitting a reconstruction action.
+    /// The physical sample itself retains its state at entry.
+    pub fn sample_for_decode(&self, record: FrameId) -> Option<Sample> {
+        let mut sample = *self.sample_for_record(record)?;
+        for action in self.actions_for_record(record) {
+            match action.kind {
+                ActionKind::Configure(id) => sample.configuration = Some(id),
+                _ => {
+                    sample.configuration = action.configuration;
+                    break;
+                }
+            }
+        }
+        Some(sample)
+    }
+
+    pub fn record_count(&self) -> usize {
+        self.records.len()
     }
 
     pub fn restart(&self, record: FrameId) -> Restart {
@@ -249,11 +312,15 @@ impl PresentationIndex {
     }
 
     /// Some(false) means that the bitstream or the enclosing container
-    /// explicitly suppresses output at this record.
+    /// explicitly suppresses output at this record, or another field owns its display.
     /// Unknown formats still have navigable container timestamps. A display
     /// with a missing picture remains an occurrence at its own time.
     pub fn has_display(&self, record: FrameId) -> Option<bool> {
-        self.records.get(record.0 as usize)?.has_display
+        match self.records.get(record.0 as usize)?.visibility {
+            Visibility::Unknown => None,
+            Visibility::Hidden | Visibility::Suppressed => Some(false),
+            Visibility::Visible => Some(true),
+        }
     }
 
     pub fn displays_for_record(&self, record: FrameId) -> impl Iterator<Item = &DisplayEvent> {
@@ -261,18 +328,24 @@ impl PresentationIndex {
             .flat_map(|a| self.displays_for_action(a.id))
     }
 
-    /// Apply a container constraint after observing every codec action in
-    /// the sample. Preserve the coded display events for inspection and
-    /// keep reconstructions in the reference graph for future pictures.
+    /// Keep all coded displays for inspection, including actions completed
+    /// after the container constraint or field ownership became known.
     pub fn suppress_output(&mut self, record: FrameId) {
-        self.records[record.0 as usize].has_display = Some(false);
+        self.records[record.0 as usize].visibility = Visibility::Suppressed;
     }
 
     pub fn no_display(&mut self, record: FrameId) {
-        // Multiple pictures can belong to one record. Any display wins.
-        self.records[record.0 as usize]
-            .has_display
-            .get_or_insert(false);
+        let visibility = &mut self.records[record.0 as usize].visibility;
+        if *visibility == Visibility::Unknown {
+            *visibility = Visibility::Hidden;
+        }
+    }
+
+    fn note_display(&mut self, record: FrameId) {
+        let visibility = &mut self.records[record.0 as usize].visibility;
+        if *visibility != Visibility::Suppressed {
+            *visibility = Visibility::Visible;
+        }
     }
 
     /// Preserve the source record's clock without assigning it to the
@@ -316,6 +389,18 @@ impl PresentationIndex {
         .then_some(first.record)
     }
 
+    /// Resolve a source timestamp to its displayed picture. Suppression of
+    /// the owner also applies to every sample supplying that picture.
+    /// Container timestamps remain navigable without a codec index.
+    pub fn presentation_owner(&self, frame: &crate::MediaFrame) -> Option<FrameId> {
+        let owner = self
+            .field_pair(frame.id)
+            .map(|pair| pair.first())
+            .or_else(|| self.continuation_of(frame))
+            .unwrap_or(frame.id);
+        (self.has_display(owner) != Some(false)).then_some(owner)
+    }
+
     /// Actions triggered by this record. A continuation unit can instead
     /// belong to an earlier action, reachable through action_for_unit.
     pub fn actions_for_record(
@@ -329,13 +414,17 @@ impl PresentationIndex {
         self.actions.range(range)
     }
 
-    pub fn begin(&mut self, record: FrameId, restart: Restart) {
+    pub(crate) fn begin_unit(&mut self, record: FrameId, track: TrackId, restart: Restart) {
+        self.begin(record, RecordSource::Unit(track), restart);
+    }
+
+    fn begin(&mut self, record: FrameId, source: RecordSource, restart: Restart) {
         debug_assert_eq!(record.0 as usize, self.records.len());
         self.records.push(RecordLinks {
-            sample: None,
+            source,
             actions: self.actions.len()..self.actions.len(),
             restart,
-            has_display: None,
+            visibility: Visibility::Unknown,
             unbound_display_time: false,
         });
     }
@@ -351,13 +440,13 @@ impl PresentationIndex {
         *current = value;
     }
 
-    pub fn add_sample(
+    pub fn begin_sample(
         &mut self,
         record: FrameId,
         track: TrackId,
+        restart: Restart,
         epoch: Option<u64>,
         description: Option<u32>,
-        configuration: Option<ConfigurationId>,
     ) {
         let id = SampleId(self.samples.len() as u32);
         self.samples.push(Sample {
@@ -366,9 +455,9 @@ impl PresentationIndex {
             track,
             epoch,
             description,
-            configuration,
+            configuration: None,
         });
-        self.records[record.0 as usize].sample = Some(id);
+        self.begin(record, RecordSource::Sample(id), restart);
     }
 
     /// A sample exists before its first action, even if the codec is unknown.
@@ -377,7 +466,11 @@ impl PresentationIndex {
         record: FrameId,
         configuration: Option<ConfigurationId>,
     ) {
-        if let Some(sample) = self.records.get(record.0 as usize).and_then(|r| r.sample) {
+        if let Some(sample) = self
+            .records
+            .get(record.0 as usize)
+            .and_then(|r| r.source.sample())
+        {
             self.samples[sample.0 as usize].configuration = configuration;
         }
     }
@@ -412,7 +505,7 @@ impl PresentationIndex {
             track,
             configuration,
             kind,
-            sample: links.sample,
+            sample: links.source.sample(),
             units,
             display: None,
         });
@@ -543,13 +636,30 @@ impl PresentationIndex {
             self.repeats.entry(picture).or_default().push(id);
         }
         let record = self.actions[trigger.0 as usize].record;
-        self.records[record.0 as usize].has_display = Some(true);
+        self.note_display(record);
         self.displays.push(DisplayEvent {
             id,
             trigger,
             target,
         });
         id
+    }
+}
+
+/// The additional source of a display, independent of its decode order.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PresentationCompanion {
+    /// A separately decoded field woven into the display.
+    PairedField(FrameId),
+    /// The last sample contributing to the same reconstruction action.
+    Continuation(FrameId),
+}
+
+impl PresentationCompanion {
+    pub fn record(self) -> FrameId {
+        match self {
+            Self::PairedField(id) | Self::Continuation(id) => id,
+        }
     }
 }
 
@@ -583,6 +693,42 @@ impl AnalysisSession {
     pub fn action_last_record(&self, id: DecodeActionId) -> Option<FrameId> {
         let action = self.presentation().action(id)?;
         Some(self.sub_unit(*action.units.last()?)?.frame_id)
+    }
+
+    /// Source extent for an actual display start. A second field is a
+    /// valid seek target but does not open a second display interval.
+    pub fn presentation_companion(&self, owner: FrameId) -> Option<PresentationCompanion> {
+        let graph = self.presentation();
+        if graph.has_display(owner) == Some(false) {
+            return None;
+        }
+        if let Some(pair) = graph.field_pair(owner) {
+            return (pair.first() == owner)
+                .then_some(PresentationCompanion::PairedField(pair.second()));
+        }
+        self.picture_continuation(owner)
+            .map(PresentationCompanion::Continuation)
+    }
+
+    /// Inclusive physical record bounds of one display start. A paired
+    /// field can precede the owner in decode order.
+    pub fn presentation_bounds(&self, owner: FrameId) -> (FrameId, FrameId) {
+        let other = self
+            .presentation_companion(owner)
+            .map_or(owner, |part| part.record());
+        (owner.min(other), owner.max(other))
+    }
+
+    /// Only comparable source timestamps can participate in a time lookup.
+    /// An untimed continuation still contributes to the physical extent.
+    pub fn timed_presentation_companion(
+        &self,
+        owner: FrameId,
+    ) -> Option<(PresentationCompanion, FrameTime)> {
+        let part = self.presentation_companion(owner)?;
+        let time = self.frame_time(part.record())?;
+        (time.domain == self.frame_time(owner)?.domain && self.format.has_pts(Some(&time)))
+            .then_some((part, time))
     }
 
     /// The last continuation supplying a picture owned by this record.

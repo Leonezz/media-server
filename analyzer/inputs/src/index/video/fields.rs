@@ -47,7 +47,6 @@ fn layout(
     let frame = record.frame;
     if !record.sample
         || frame.is_corrupted
-        || frame.is_error_propagated
         || !matches!(frame.kind, FrameKind::VideoKey | FrameKind::VideoDelta)
         || record.description.is_some_and(|d| !d.supported)
     {
@@ -193,13 +192,7 @@ impl Pending {
             graph.extend(self.action, slice);
         }
         graph.no_display(second);
-        // A container can suppress presentation while retaining the picture
-        // and its two sets of original slice locations.
-        let visible = graph.has_display(first) != Some(false);
         graph.complete(self.action, None, true);
-        if !visible {
-            graph.suppress_output(first);
-        }
         if self.frame.kind == FrameKind::VideoKey && self.header.idr_pic_id.is_some() {
             graph.set_restart(first, Restart::Candidate);
             return Some(first);
@@ -242,33 +235,19 @@ impl Fields {
             && !record.sample
             && frame.sub_units.is_empty()
             && !frame.is_corrupted
-            && !frame.is_error_propagated
             && record.description.is_some_and(|d| d.supported && d.in_band)
         {
             return None;
         }
         let previous = self.0.remove(&track);
-        let current =
-            layout(record, parameters, references).zip(graph.sample_for_record(frame.id).copied());
-        let Some((coding, mut sample)) = current else {
+        let current = layout(record, parameters, references).zip(graph.sample_for_decode(frame.id));
+        let Some((coding, sample)) = current else {
             if let Some(open) = previous {
                 open.reject(references, graph);
             }
             references.observe(frame, None, record.units, record.source, None, parameters);
             return None;
         };
-        // The physical sample names the configuration at entry. A prior
-        // in-band action in this same sample can already have replaced it.
-        if let Some(config) = graph
-            .actions_for_record(frame.id)
-            .rev()
-            .find_map(|a| match a.kind {
-                ActionKind::Configure(id) => Some(id),
-                _ => None,
-            })
-        {
-            sample.configuration = Some(config);
-        }
         let generation = record.description.map(|d| d.generation);
         if let Some(open) = previous {
             if let Coding::Field(next) = &coding
@@ -368,6 +347,7 @@ mod tests {
             projected: None,
             sample: frame.kind != FrameKind::Config,
             epoch: Some(2),
+            output: analyzer_core::RecordOutput::Unclocked,
             description: Some(SampleDescription {
                 index: 1,
                 generation: 4,
@@ -445,6 +425,8 @@ mod tests {
         assert_eq!(graph.has_display(second), Some(false));
         assert_eq!(graph.continuation_of(s.frame(first).unwrap()), None);
         assert_eq!(graph.continuation_of(s.frame(second).unwrap()), Some(first));
+        assert_eq!(graph.presentation_owner(s.frame(first).unwrap()), None);
+        assert_eq!(graph.presentation_owner(s.frame(second).unwrap()), None);
         assert!(lists(&index).picture(first).unwrap().field_pair());
         assert_eq!(graph.pictures().len(), 1);
         let incomplete = old.clone();
@@ -455,6 +437,17 @@ mod tests {
         assert_unpaired(&old, &before);
         index.finish(&mut graph);
         assert!(lists(&index).failure(first).is_none());
+    }
+
+    #[test]
+    fn a_previous_diagnosis_does_not_split_an_intact_avc_pair() {
+        let (s, mut index, mut graph) = pending();
+        let mut second = s.frame(FrameId(2)).unwrap().clone();
+        second.is_error_propagated = true;
+        let result = index.observe(record(&s, &second), &mut graph).unwrap();
+        assert_eq!(result.recovered_key, Some(FrameId(1)));
+        assert_eq!(graph.continuation_of(&second), Some(FrameId(1)));
+        assert!(lists(&index).picture(FrameId(1)).unwrap().field_pair());
     }
 
     #[test]

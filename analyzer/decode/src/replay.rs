@@ -11,31 +11,17 @@ use wire_codec::{InspectFocus, InspectOptions, WireCodecError, WireDecodeWith, W
 
 pub(super) mod region;
 
-fn same_timeline(a: &Sample, b: &Sample) -> bool {
-    a.track == b.track && a.description == b.description && a.epoch == b.epoch
-}
-
 pub(super) fn same_stream(a: &Sample, b: &Sample) -> bool {
-    same_timeline(a, b) && a.configuration == b.configuration
+    a.same_decode_timeline(b) && a.configuration == b.configuration
 }
 
 pub(super) fn start(session: &AnalysisSession, id: FrameId) -> Option<FrameId> {
     let key = session.nearest_restart_before(id)?;
-    continuous(sample(session, key), sample(session, id)).then_some(key)
-}
-
-// A sample starts with the preceding configuration. A sequence header in
-// that same sample can replace it before the first picture is decoded.
-fn sample(session: &AnalysisSession, id: FrameId) -> Option<Sample> {
-    let graph = session.presentation();
-    let mut sample = *graph.sample_for_record(id)?;
-    if let Some(first) = graph
-        .actions_for_record(id)
-        .find(|a| !matches!(a.kind, ActionKind::Configure(_)))
-    {
-        sample.configuration = first.configuration;
-    }
-    Some(sample)
+    continuous(
+        session.presentation().sample_for_decode(key),
+        session.presentation().sample_for_decode(id),
+    )
+    .then_some(key)
 }
 
 fn video_metadata(session: &AnalysisSession, record: &MediaFrame) -> bool {
@@ -165,11 +151,7 @@ pub(super) enum Configuration {
 impl Configuration {
     fn accepts(self, a: Option<Sample>, b: Option<Sample>) -> bool {
         match (self, a, b) {
-            (Self::PerUnit, Some(a), Some(b))
-                if a.configuration.is_some() && b.configuration.is_some() =>
-            {
-                same_timeline(&a, &b)
-            }
+            (Self::PerUnit, Some(a), Some(b)) => a.same_decode_timeline(&b),
             _ => continuous(a, b),
         }
     }
@@ -239,10 +221,12 @@ impl Seek<'_> {
         let syntax = matches!(goal, ReplayGoal::UnitSyntax { .. });
         let best_effort = matches!(goal, ReplayGoal::BestEffortPreview);
         let fail = |msg| VideoIssue::Invalid(msg).at(target.id, "picture.seek");
-        let target_sample = sample(session, target.id);
+        let target_sample = session.presentation().sample_for_decode(target.id);
         let candidate = session
             .nearest_restart_before(anchor.unwrap_or(target.id))
-            .filter(|&id| configuration.accepts(sample(session, id), target_sample));
+            .filter(|&id| {
+                configuration.accepts(session.presentation().sample_for_decode(id), target_sample)
+            });
         if let Some(anchor) = anchor
             && (anchor > observe_from
                 || candidate != Some(anchor)
@@ -268,7 +252,7 @@ impl Seek<'_> {
                 "Reconstruction is outside the current replay interval",
             ));
         }
-        let key_sample = sample(session, key);
+        let key_sample = session.presentation().sample_for_decode(key);
         let checkpoint = !syntax && !best_effort && continuous(key_sample, target_sample);
         let track = session.track_frames(target.track_id);
         let first = track.partition_point(|&id| id < key);
@@ -315,7 +299,10 @@ impl Seek<'_> {
             // interval again for leading pictures. Keep a continuous cursor
             // across that restart, retaining its true original anchor. A
             // cursor started later cannot supply the earlier dependencies.
-            if anchor.is_none() || r.key > key || !continuous(sample(session, r.last), key_sample) {
+            if anchor.is_none()
+                || r.key > key
+                || !continuous(session.presentation().sample_for_decode(r.last), key_sample)
+            {
                 return false;
             }
             let next = track.partition_point(|&id| id <= r.last);
@@ -337,7 +324,7 @@ impl Seek<'_> {
                             analyzer_core::FrameKind::Config | analyzer_core::FrameKind::Signaling
                         )
                         && {
-                            let current = sample(session, id);
+                            let current = session.presentation().sample_for_decode(id);
                             video_metadata(session, f)
                                 || (f.kind == analyzer_core::FrameKind::Config && current.is_none())
                                 || continuous(current, key_sample)
@@ -385,7 +372,7 @@ impl Seek<'_> {
                 // A standalone sequence header is a record, not a sample.
                 // It still consumes the replay budget. The next coded unit
                 // resolves the replacement before the codec can use it.
-                let current = sample(session, id);
+                let current = session.presentation().sample_for_decode(id);
                 let header = configuration == Configuration::PerUnit
                     && record.kind == analyzer_core::FrameKind::Config
                     && current.is_none();

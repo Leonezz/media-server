@@ -357,6 +357,25 @@ fn picture_timing(timing: &analyzer_core::PictureTiming) -> Value {
     value
 }
 
+pub(crate) fn field_presentation(s: &AnalysisSession, id: analyzer_core::FrameId) -> Value {
+    let graph = s.presentation();
+    if let Some(pair) = graph.field_pair(id) {
+        return json!({
+            "status":"paired","basis":pair.basis(),
+            "first":pair.first(),"first_parity":pair.first_parity(),
+            "first_pts_us":s.presentation_time_us(pair.first()),
+            "second":pair.second(),"second_pts_us":s.presentation_time_us(pair.second())
+        });
+    }
+    if let Some(reason) = graph.field_mismatch(id) {
+        return json!({"status":"separate","reason":reason});
+    }
+    if graph.has_display(id) == Some(false) {
+        return json!({"status":"suppressed"});
+    }
+    json!({"status":"unresolved"})
+}
+
 fn record_capabilities(s: &AnalysisSession, f: &MediaFrame) -> Value {
     let deep = record_status(s, f, Operation::DeepSyntax);
     let mut record = json!({
@@ -393,6 +412,9 @@ fn record_capabilities(s: &AnalysisSession, f: &MediaFrame) -> Value {
     {
         record["pic_output_flag"] = json!(output);
         record["picture_timing"] = picture_timing(timing);
+        if timing.field_sequence {
+            record["field_presentation"] = field_presentation(s, f.id);
+        }
     }
     record
 }

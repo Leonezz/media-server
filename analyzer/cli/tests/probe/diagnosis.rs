@@ -379,6 +379,71 @@ fn extract_time_bounds_and_damaged_record_policy_are_explicit() {
     );
 }
 
+#[test]
+fn hevc_paired_fields_expand_both_ends_of_a_pts_clip_in_decode_order() {
+    for path in [
+        "../decode/tests/field-tff.mp4",
+        "../decode/tests/field-bff.mp4",
+    ] {
+        // A display occupies two records. In the second pair, picture 2
+        // precedes its display owner 3 in the container.
+        for (from, to, start, end, matches) in [
+            ("83ms", "130ms", 1, 4, 1),
+            ("166666us", "166667us", 2, 3, 1),
+            ("166ms", "220ms", 2, 3, 1),
+            ("0ms", "350ms", 1, 10, 4),
+        ] {
+            let clip = report(&[
+                "extract",
+                path,
+                "--from",
+                from,
+                "--to",
+                to,
+                "--clock",
+                "pts",
+                "--no-snap-idr",
+                "--dry-run",
+            ]);
+            let data = &clip["data"];
+            assert_eq!(data["matched_timed_records"], matches);
+            assert_eq!(data["output"]["start"], start);
+            assert_eq!(data["output"]["end_inclusive"], end);
+            assert_eq!(data["additional_records"], end - start + 1 - matches);
+        }
+        // The second source timestamp is a seek target, not another display start.
+        probe(
+            &[
+                "extract",
+                path,
+                "--from",
+                "120ms",
+                "--to",
+                "130ms",
+                "--clock",
+                "pts",
+                "--no-snap-idr",
+                "--dry-run",
+            ],
+            4,
+        );
+        let coded = report(&[
+            "extract",
+            path,
+            "--from",
+            "83ms",
+            "--to",
+            "84ms",
+            "--clock",
+            "dts",
+            "--no-snap-idr",
+            "--dry-run",
+        ]);
+        assert_eq!(coded["data"]["output"]["start"], 3);
+        assert_eq!(coded["data"]["output"]["end_inclusive"], 3);
+    }
+}
+
 #[cfg(feature = "deep-analysis")]
 #[test]
 fn pts_clips_include_the_last_displayed_pictures_continuation() {

@@ -955,7 +955,66 @@ fn hevc_field_timing_preserves_the_prefix_location_and_output_flag() {
         assert_eq!(timing["structure"]["parity"], parity);
         assert_eq!(timing["structure"]["association"], "unspecified");
         assert!(timing["unit_id"].is_u64());
+        let pair = &record["field_presentation"];
+        assert_eq!(
+            pair,
+            &json!({
+                "status":"paired", "basis":"consecutive",
+                "first":1, "first_parity":parity, "first_pts_us":83333,
+                "second":4, "second_pts_us":125000
+            })
+        );
+        let second = report(&["capabilities", path, "--record", "4"]);
+        assert_eq!(second["data"]["record"]["field_presentation"], *pair);
         assert_eq!(timing["unit_bits"], serde_json::json!([32, 39]));
+    }
+}
+
+#[cfg(feature = "deep-analysis")]
+#[test]
+fn avc_paired_fields_select_the_display_without_rewriting_coded_time() {
+    let path = "../decode/tests/paff-samples.mp4";
+    for (time, first) in [
+        ("20ms", 1),
+        ("25ms", 1),
+        ("30ms", 1),
+        ("40ms", 3),
+        ("65ms", 3),
+    ] {
+        let frame = report(&["video", "frame", path, "--time", time, "--clock", "pts"]);
+        assert_eq!(frame["selection"]["record"], first, "{path} at {time}");
+    }
+    let coded = report(&["inspect", path, "--time", "20ms", "--clock", "dts"]);
+    assert_eq!(coded["selection"]["anchor"]["Frame"], 2);
+    probe(
+        &["video", "frame", path, "--time", "20ms", "--clock", "dts"],
+        4,
+    );
+}
+
+#[cfg(feature = "deep-analysis")]
+#[test]
+fn hevc_paired_fields_select_the_display_at_either_timestamp() {
+    for path in [
+        "../decode/tests/field-tff.mp4",
+        "../decode/tests/field-bff.mp4",
+    ] {
+        for (time, first) in [
+            ("83333us", 1),
+            ("125ms", 1),
+            ("145833us", 1),
+            ("208333us", 3),
+            ("291666us", 7),
+            ("375ms", 5),
+            ("395833us", 5),
+            ("458333us", 9),
+            ("541666us", 12),
+        ] {
+            let frame = report(&["video", "frame", path, "--time", time, "--clock", "pts"]);
+            assert_eq!(frame["selection"]["record"], first, "{path} at {time}");
+        }
+        let coded = report(&["video", "frame", path, "--time", "125ms", "--clock", "dts"]);
+        assert_eq!(coded["selection"]["record"], 4);
     }
 }
 
