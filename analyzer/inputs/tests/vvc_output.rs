@@ -676,27 +676,27 @@ fn bidirectional_resampling_keeps_active_slots_and_their_replay_path() {
 }
 
 #[test]
-fn weighted_rpr_keeps_each_window_and_blocks_preview_only_at_unsupported_tiles() {
-    for (bytes, kind, supported) in [
-        (rpr::WEIGHTED_P, SliceKind::P, 3),
-        (rpr::WEIGHTED_B, SliceKind::B, 3),
-        (rpr::WEIGHTED_TILES, SliceKind::P, 1),
+fn weighted_rpr_preserves_preview_and_windows_across_tiles() {
+    for (bytes, kind) in [
+        (rpr::WEIGHTED_P, SliceKind::P),
+        (rpr::WEIGHTED_B, SliceKind::B),
+        (rpr::WEIGHTED_TILES, SliceKind::P),
     ] {
         let s = raw(bytes.to_vec());
         let index = assemblies(&s).unwrap();
         let frames = index.frames();
         assert_eq!(frames.len(), 3);
         for (i, frame) in frames.iter().enumerate() {
-            assert_eq!(frame.reconstruction_supported, i < supported);
-            assert_eq!(
-                record_preview_compatible(&s, s.frame(frame.record).unwrap()),
-                i < supported
-            );
+            assert!(frame.reconstruction_supported);
+            assert!(record_preview_compatible(
+                &s,
+                s.frame(frame.record).unwrap()
+            ));
             assert_eq!(
                 s.reference_lists(frame.record)
                     .unwrap()
                     .replay_start(&s, frame.record),
-                (i < supported).then_some(frames[0].record)
+                Some(frames[0].record)
             );
             if i == 0 {
                 continue;

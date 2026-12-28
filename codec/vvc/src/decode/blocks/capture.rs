@@ -10,12 +10,12 @@ use oxideav_h266::{
 
 use super::{
     BlockMap, BlockMapError, Builder, CELL, CodingUnit, InterMotion, Mode, Rect, Result,
-    Translation,
+    Translation, edges::TileEdges,
 };
 use crate::{
     access::CodedPicture,
     decode::{
-        CHROMA_EDGE, DecodeError, MAX_LUMA_SAMPLES, backend, check_rows, chroma_bdpcm,
+        CHROMA_EDGE, DecodeError, MAX_LUMA_SAMPLES, backend, check_rows, chroma_bdpcm, deblocking,
         may_need_chroma_proof, recovery::Rows, requires_inter_mts_check, rpr::Sampler,
         walker_sequence,
     },
@@ -137,6 +137,7 @@ pub(in crate::decode) struct Capture {
     map: Result<Builder>,
     deblocking: Option<ChromaDeblocking>,
     inter_mts: bool,
+    edges: Option<TileEdges>,
 }
 
 impl Capture {
@@ -170,6 +171,10 @@ impl Capture {
             map,
             deblocking,
             inter_mts,
+            edges: (local
+                && !deblocking::independent(au)
+                && deblocking::enabled(au, &au.slices()[0]))
+            .then(|| TileEdges::new(layout.pic_width_luma, layout.pic_height_luma)),
         })
     }
 
@@ -247,6 +252,7 @@ impl Capture {
                 if let Some((_, rect)) = placement {
                     if cu.ctu_addr_rs != ctu.ctu_addr_rs
                         || (cu.cu.x, cu.cu.y) != (info.x0, info.y0)
+                        || (cu.cu.w, cu.cu.h) != (info.cb_width, info.cb_height)
                         || cu.cu.x + cu.cu.w > rect.width
                         || cu.cu.y + cu.cu.h > rect.height
                     {
@@ -262,6 +268,10 @@ impl Capture {
                     cu.cu.y += rect.y;
                     info.x0 = cu.cu.x;
                     info.y0 = cu.cu.y;
+                }
+                if let Some(edges) = &self.edges {
+                    let (_, tile) = placement.ok_or(DecodeError::InconsistentPicture)?;
+                    edges.check_leaf(tile, info, residual)?;
                 }
                 if self.inter_mts && has_inter_mts_idx(info, &residual.luma_levels)? {
                     return Err(DecodeError::Unsupported("explicit inter MTS syntax"));
@@ -303,6 +313,10 @@ impl Capture {
         // §9.3.4.3.5. A tile and the final slice both use the same
         // terminating bin of one. Only the syntax walker consumes it.
         rows.syntax.finish_slice().map_err(backend)?;
+        if let Some(edges) = &mut self.edges {
+            let (_, tile) = placement.ok_or(DecodeError::InconsistentPicture)?;
+            edges.finish_tile(tile, walker.motion_field(), references)?;
+        }
         if let Some((_, rect)) = placement
             && (walker.slice_header().sh_sao_luma_used_flag
                 || walker.slice_header().sh_sao_chroma_used_flag)
@@ -503,6 +517,13 @@ fn motion<R: Copy>(
     }
 
     let first = Capture::uniform_motion(field, rect)?;
+    translations(first, references).map(InterMotion::Translational)
+}
+
+pub(super) fn translations<R: Copy>(
+    first: MvField,
+    references: &VvcSliceReferences<R>,
+) -> Result<[Option<Translation>; 2]> {
     let select = |list: usize, used: bool, idx: i32, mv: MotionVector| {
         if !used {
             return Ok(None);
@@ -525,10 +546,10 @@ fn motion<R: Copy>(
             dy_16: mv.y,
         }))
     };
-    Ok(InterMotion::Translational([
+    Ok([
         select(0, first.pred_flag_l0, first.ref_idx_l0, first.mv_l0)?,
         select(1, first.pred_flag_l1, first.ref_idx_l1, first.mv_l1)?,
-    ]))
+    ])
 }
 
 #[cfg(test)]

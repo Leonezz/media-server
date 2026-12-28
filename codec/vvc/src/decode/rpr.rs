@@ -72,7 +72,6 @@ impl<'a> Sampler<'a> {
                 && (sh.sh_sao_luma_used_flag
                     || sh.sh_sao_chroma_used_flag
                     || walker.sps().sps_entropy_coding_sync_enabled_flag))
-            || config.picture().tile_count() != 1
         {
             return Err(DecodeError::InconsistentPicture);
         }

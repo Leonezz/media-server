@@ -417,6 +417,9 @@ impl DecodePath {
                     return Err(DecodeError::Unsupported(reason));
                 }
                 check_inter_traversal(au, reason)?;
+                if au.config().picture().tile_count() != 1 {
+                    return Err(DecodeError::Unsupported(reason));
+                }
             }
             for entry in entries().filter(|e| e.active) {
                 match entry.source {
@@ -463,7 +466,7 @@ impl DecodePath {
             }
             match &sampling {
                 Sampling::Uniform(shifts) => check_buffers(au.config(), shifts, filters)?,
-                Sampling::PerSample => check_resampling(au)?,
+                Sampling::PerSample => filters = check_resampling(au)?,
             }
         } else if filters == FilterPlan::Separate {
             check_buffers(au.config(), &[], filters)?;
@@ -476,10 +479,12 @@ impl DecodePath {
     }
 }
 
+// The extra SAO constraint depends on whether a tiled picture can
+// cross region boundaries. Return the effective SH or PH selection.
 fn check_inter_traversal<S>(
     au: &CodedPicture<'_, S>,
     reason: &'static str,
-) -> Result<(), DecodeError> {
+) -> Result<bool, DecodeError> {
     let config = au.config();
     let ph = au.picture_header();
     let [slice] = au.slices() else {
@@ -487,38 +492,67 @@ fn check_inter_traversal<S>(
             "multi-slice coding-unit traversal",
         ));
     };
-    check_rows(
-        au,
-        slice
+    let sao = slice
+        .controls
+        .sh_sao_luma_used_flag
+        .or(ph.ph_sao_luma_enabled_flag)
+        == Some(true)
+        || slice
             .controls
-            .sh_sao_luma_used_flag
-            .or(ph.ph_sao_luma_enabled_flag)
-            == Some(true)
-            || slice
-                .controls
-                .sh_sao_chroma_used_flag
-                .or(ph.ph_sao_chroma_enabled_flag)
-                == Some(true),
-    )?;
+            .sh_sao_chroma_used_flag
+            .or(ph.ph_sao_chroma_enabled_flag)
+            == Some(true);
+    check_rows(au, sao)?;
     if walker_sequence(config).is_err()
-        || config.picture().tile_count() != 1
         || slice.slice_type() == crate::access::VvcSliceType::I
         || slice.sh_alf_enabled_flag.or(ph.ph_alf_enabled_flag) == Some(true)
     {
         return Err(DecodeError::Unsupported(reason));
     }
-    Ok(())
+    Ok(sao)
 }
 
-fn check_resampling<S>(au: &CodedPicture<'_, S>) -> Result<(), DecodeError> {
+fn supports_local_filters<S>(au: &CodedPicture<'_, S>) -> bool {
+    let ph = au.picture_header();
+    !may_need_chroma_proof(au)
+        && !au.config().sequence().virtual_boundaries_present()
+        && ph.ph_virtual_boundary_pos_x_minus1.is_empty()
+        && ph.ph_virtual_boundary_pos_y_minus1.is_empty()
+}
+
+fn check_resampling<S>(au: &CodedPicture<'_, S>) -> Result<FilterPlan, DecodeError> {
     let config = au.config();
-    check_inter_traversal(au, "reference picture resampling")?;
-    if config.sequence().sps_ibc_enabled_flag
-        || config.sequence().sps_act_enabled_flag == Some(true)
-    {
+    let seq = config.sequence();
+    let ph = au.picture_header();
+    let sao = check_inter_traversal(au, "reference picture resampling")?;
+    if seq.sps_ibc_enabled_flag || seq.sps_act_enabled_flag == Some(true) {
         return Err(DecodeError::Unsupported("reference picture resampling"));
     }
-    Ok(())
+    let count = config.picture().tile_count() as usize;
+    if count == 1 {
+        return Ok(FilterPlan::Picture);
+    }
+    // One syntax walker per tile and one full-picture scratch surface.
+    // The cross-tile DBF case additionally requires a per-edge proof
+    // from the reconstructed motion and coded flags (§8.8.3.5).
+    if config
+        .picture()
+        .grid
+        .as_ref()
+        .is_none_or(|grid| grid.rectangular_slices().len() != 1)
+        || (sao && !deblocking::independent(au))
+        || au.slices()[0]
+            .sh_lmcs_used_flag
+            .unwrap_or(ph.ph_lmcs_aps_id.is_some())
+        || !supports_local_filters(au)
+    {
+        return Err(DecodeError::Unsupported("RPR tile filters or layout"));
+    }
+    if !deblocking::within_work_limit(config.reference_geometry().coded_size(), count) {
+        return Err(DecodeError::Limit);
+    }
+    check_buffers(config, &[], FilterPlan::Separate)?;
+    Ok(FilterPlan::Separate)
 }
 
 fn mixed_references_supported<S>(au: &CodedPicture<'_, S>) -> bool {

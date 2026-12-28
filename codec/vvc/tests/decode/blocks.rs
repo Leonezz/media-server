@@ -775,44 +775,127 @@ fn resampled_residuals_share_the_selected_scaling_and_lmcs_sets() {
     }
 }
 
+// Same VTM 24.0 setup and PPS windows as WEIGHTED_TILES. Invert
+// a luma patch spanning x=64 on both P pictures to introduce nonzero
+// motion and residuals. Disable loop filtering across the two tiles.
+const RPR_EDGES: &[u8] = include_bytes!("../vtm-rpr-wp-edges.vvc");
+
 #[test]
-fn a_rectangular_slice_can_still_need_multiple_tile_decoders() {
-    let mut plain = Decoder::default();
-    let mut observed = Decoder::with_block_maps(BUDGET);
-    let units = assemble(rpr::WEIGHTED_TILES);
-    assert_eq!(units.len(), 3);
-    for (i, au) in units.iter().enumerate() {
-        assert_eq!(au.slices().len(), 1);
+fn tiled_resampling_uses_one_slice_and_two_real_cabac_subsets() {
+    for (stream, trace, inter) in [
+        (
+            rpr::WEIGHTED_TILES,
+            "684915b794053834067ac28b20edde6780f920bfa1072cbfe7c67f1e3d18c351",
+            [
+                "fe2f041478dd4c300643e5e648de2deb0d5e00dd42b66d567d5a23f8edb721dd",
+                "d9eb2cb34a7e70d87ebe42ac302f61f806ece5e1c01a2e19fe660c81269bdf30",
+            ],
+        ),
+        (
+            RPR_EDGES,
+            "bc898eb74f0a9281b8c485e9f07d65067e157aeea638d694c55e7bcc4651cb1c",
+            [
+                "c962e0526ce482f7c37c5198f9466e55361d88449b623c694279fc8d05cee03d",
+                "47b858ec324e9c922cfbb9fce917fcf1b43b78d022a8adfb16ca221c91296edb",
+            ],
+        ),
+    ] {
+        let pictures = alongside(stream, BUDGET);
+        assert_eq!(pictures.len(), 3);
         assert_eq!(
-            au.slices()[0].controls.sh_entry_point_offset_minus1.len(),
-            1
+            pictures[0].block_map(),
+            Err(BlockMapError::Unsupported("tile or slice partitions"))
         );
-        let a = plain.decode(au);
-        let b = observed.decode(au);
-        if i == 0 {
-            let pic = b.unwrap().unwrap();
-            same_picture(&a.unwrap().unwrap(), &pic);
+        assert_eq!(trace_digest(&pictures[1..], true), trace);
+        let mut order = super::VvcOutputOrder::default();
+        let mut support = super::DecodeSupport::default();
+        let mut zero = Decoder::with_block_maps(0);
+        let idr = "69233642a0e75b82b462e82532b16ba05dd1ac6cc28ab2bd1cfd65b6b80e74ca";
+        for ((au, pic), hash) in assemble(stream)
+            .iter()
+            .zip(&pictures)
+            .zip([idr, inter[0], inter[1]])
+        {
+            assert_eq!(au.slices().len(), 1);
             assert_eq!(
-                native_sha256(&pic),
-                "69233642a0e75b82b462e82532b16ba05dd1ac6cc28ab2bd1cfd65b6b80e74ca"
+                au.slices()[0].controls.sh_entry_point_offset_minus1.len(),
+                1
             );
-            assert_eq!(
-                pic.block_map(),
-                Err(BlockMapError::Unsupported("tile or slice partitions"))
-            );
-        } else {
-            for err in [a.err(), b.err()] {
-                if i == 1 {
-                    assert!(matches!(
-                        err,
-                        Some(DecodeError::Unsupported("reference picture resampling"))
-                    ));
-                } else {
-                    assert!(matches!(err, Some(DecodeError::MissingReference)));
-                }
-            }
+            support
+                .advance(au, &order.observe(au, ()).unwrap())
+                .unwrap();
+            assert!(pic.hash_checks().eq([HashCheck::Compared {
+                method: HashMethod::Md5,
+                y: true,
+                chroma: Some([true, true]),
+            }]));
+            assert_eq!(native_sha256(pic), hash);
+            let other = zero.decode(au).unwrap().unwrap();
+            assert_eq!(other.block_map(), Err(BlockMapError::BudgetExceeded));
+            same_picture(pic, &other);
         }
     }
+}
+
+fn reject_crossing(units: &[VvcAccessUnit], first_bad: usize) {
+    for mut decoder in [
+        Decoder::default(),
+        Decoder::with_block_maps(0),
+        Decoder::with_block_maps(BUDGET),
+    ] {
+        assert_eq!(units.len(), 3);
+        for (i, au) in units.iter().enumerate() {
+            let result = decoder.decode(au);
+            if i < first_bad {
+                assert!(result.unwrap().is_some());
+            } else if i == first_bad {
+                assert!(matches!(
+                    result,
+                    Err(DecodeError::Unsupported("RPR cross-tile deblocking"))
+                ));
+            } else {
+                assert!(matches!(result, Err(DecodeError::MissingReference)));
+            }
+        }
+        assert!(
+            decoder
+                .decode_without_block_map(&units[0])
+                .unwrap()
+                .is_some()
+        );
+    }
+}
+
+#[test]
+fn crossing_tile_filter_rejects_residuals_before_retaining_the_picture() {
+    let mut filtered = RPR_EDGES.to_vec();
+    filtered[1337] |= 8; // POC 1 pps_loop_filter_across_tiles_enabled_flag
+    // DecoderApp changes 135 Y, 15 Cb and 8 Cr samples on POC 1.
+    reject_crossing(&without_suffix_sei_from(&filtered, 1), 1);
+}
+
+#[test]
+fn crossing_tile_filter_uses_the_selected_picture_even_for_zero_motion_skip() {
+    // Replace the final tile with VTM's two-byte skip subset for a
+    // repeat of POC 1. Omit the old suffix DPH. The left tile references
+    // POC 0 and the right tile POC 1. All four MVs are still zero.
+    let mut switched = [&rpr::WEIGHTED_TILES[..1496], &[0x46, 0x84]].concat();
+    reject_crossing(&assemble(&switched), 2);
+    // Disable cross-tile filtering on both P pictures. DecoderApp
+    // changes exactly 84 samples on POC 2 and none on POC 1.
+    switched[1337] &= !8;
+    switched[1450] &= !0x20;
+    let pictures = alongside(&switched, BUDGET);
+    let last = &pictures[2];
+    let leaves = last.block_map().unwrap().units();
+    assert_eq!(leaves.len(), 4);
+    assert!(leaves.iter().all(|cu| cu.skip));
+    assert_motion(last, (0, 0), 1, 0, [0, 0]);
+    assert_motion(last, (64, 0), 0, 1, [0, 0]);
+    assert_eq!(
+        native_sha256(last),
+        "d0b72d1e0645acd0a23a72c100a4c9bed83a8f1d76f916f5ac66e52c419b72db"
+    );
 }
 
 #[test]

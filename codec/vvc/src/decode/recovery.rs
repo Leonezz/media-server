@@ -175,11 +175,16 @@ impl Recovery {
         let first = &slices[0];
         let sampling = &plan.sampling;
         let shifts = sampling.shifts();
-        let local = if budget.is_some_and(|n| n > 0) {
-            region::local_views(au, &layout, &scan, &slices, shifts)?
+        let require_tiles =
+            matches!(sampling, Sampling::PerSample) && au.config().picture().tile_count() > 1;
+        let local = if require_tiles || budget.is_some_and(|n| n > 0) {
+            region::local_views(au, &layout, &scan, &slices, shifts, require_tiles)?
         } else {
             None
         };
+        if require_tiles && (plan.filters != FilterPlan::Separate || local.is_none()) {
+            return Err(DecodeError::InconsistentPicture);
+        }
         let separate = plan.filters == FilterPlan::Separate || local.is_some();
         let steps = local.as_ref().map_or(slices.len(), Vec::len);
         let tiled = steps > slices.len();

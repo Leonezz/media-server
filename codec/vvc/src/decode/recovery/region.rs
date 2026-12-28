@@ -29,10 +29,10 @@ pub(super) fn local_views<T>(
     scan: &TileScan,
     slices: &[StatefulSliceHeader],
     shifts: &[ReferenceShift],
+    require_tiles: bool,
 ) -> Result<Option<Vec<Local>>> {
     let config = au.config();
     let seq = config.sequence();
-    let ph = au.picture_header();
     let Some(grid) = &config.picture().grid else {
         return Ok(None);
     };
@@ -42,16 +42,17 @@ pub(super) fn local_views<T>(
     } else {
         slices.len()
     };
-    if !deblocking::independent(au)
+    // Only the RPR path checks crossing deblocking edges during
+    // reconstruction. SAO would also need samples from adjacent tiles.
+    let crossing = !deblocking::independent(au);
+    if (crossing && (!require_tiles || !tiled))
         || !deblocking::within_work_limit(config.reference_geometry().coded_size(), count)
         || decode::walker_sequence(config).is_err()
         || seq.sps_ibc_enabled_flag
-        || decode::may_need_chroma_proof(au)
-        || seq.virtual_boundaries_present()
-        || !ph.ph_virtual_boundary_pos_x_minus1.is_empty()
-        || !ph.ph_virtual_boundary_pos_y_minus1.is_empty()
+        || !decode::supports_local_filters(au)
         || slices.iter().any(|sh| {
             (sh.sh_slice_type == SliceType::I && seq.sps_qtbtt_dual_tree_intra_flag == Some(true))
+                || (crossing && (sh.sh_sao_luma_used_flag || sh.sh_sao_chroma_used_flag))
                 || sh.sh_alf_enabled_flag
                 || sh.sh_lmcs_used_flag
         })

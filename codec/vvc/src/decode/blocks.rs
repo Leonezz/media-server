@@ -6,6 +6,7 @@ use std::{fmt, sync::Arc};
 use crate::output::VvcReferenceSource;
 
 mod capture;
+mod edges;
 pub(super) use capture::Capture;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, thiserror::Error)]
