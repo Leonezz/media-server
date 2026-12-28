@@ -120,17 +120,19 @@ impl Av2StreamPlan {
                     frame.id.0
                 )));
             }
-            let bytes = extractor
-                .extract_sample(
-                    session.mp4_config(frame.id).ok_or_else(missing)?,
-                    frame.payload_range.start as u64,
-                    session
-                        .mp4_record(frame.id)
-                        .and_then(|record| record.clock())
-                        .ok_or_else(missing)?,
-                    session.source.slice_bytes(frame.payload_range.clone())?,
-                )
-                .diagnose(AnalyzerError::Container)?;
+            let offset = frame.payload_range.start as u64;
+            let clock = session
+                .mp4_record(frame.id)
+                .and_then(|record| record.clock())
+                .ok_or_else(missing)?;
+            let payload = session.source.slice_bytes(frame.payload_range.clone())?;
+            // A file may carry several coded layers in a single sample.
+            // Only the transport representation has one active configuration.
+            let bytes = match session.mp4_config(frame.id) {
+                Some(config) => extractor.extract_sample(config, offset, clock, payload),
+                None => extractor.extract_file_sample(offset, clock, payload),
+            }
+            .diagnose(AnalyzerError::Container)?;
             written = written.checked_add(bytes.len()).ok_or_else(|| {
                 AnalyzerError::InvalidRange("AV2 output exceeds platform limits".into())
             })?;

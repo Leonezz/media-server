@@ -165,3 +165,102 @@ fn closed_keys_retain_in_band_operating_point_sources_even_with_identical_nclx()
         }
     }
 }
+
+#[test]
+fn annex_b_extracts_all_layers_without_requiring_a_single_transport_configuration() {
+    use analyzer_inputs::MovieInventory;
+    use mp4_formats::boxes::{Av2PixelInformationBox, SyncSampleBox};
+
+    const TIP: &[u8] = include_bytes!("../../../../codec/av2/tests/data/avm-mlayer-tip.obu");
+    const CLOSED: &[u8] = include_bytes!("../../../../codec/av2/tests/data/avm-x-closed.obu");
+    for (kind, raw, spans, sync) in [
+        (Au02, CLOSED, &[0, 89, 112, 203, 234, 260][..], &[1, 3][..]),
+        (Au02, TIP, &[0, 86, 113, 130], &[1]),
+        (Av02, TIP, &[0, 86, 113, 130], &[1]),
+    ] {
+        let mut entry = av2_entry(
+            kind,
+            match kind {
+                Au02 => vec![7, 255],
+                Av02 => [&[0, 2][..], &TIP[2..42]].concat(),
+            },
+        );
+        let SampleEntry::Av2 {
+            visual,
+            visual_ext,
+            pixi,
+            ..
+        } = &mut entry
+        else {
+            unreachable!()
+        };
+        if raw == CLOSED {
+            *visual = VisualSampleEntryHeader::new(128, 96);
+        }
+        if kind == Av02 {
+            *pixi = Some(
+                Av2PixelInformationBox::decode_exact(Bytes::from_static(&[
+                    0, 0, 0, 1, 3, 8, 8, 8, 0x40, 0x60, 0x80,
+                ]))
+                .unwrap(),
+            );
+            visual_ext.colr = Some(ColourInformationBox {
+                colour_type: ColourType::Nclx {
+                    colour_primaries: 2,
+                    transfer_characteristics: 2,
+                    matrix_coefficients: 2,
+                    full_range_flag: false,
+                },
+            });
+        }
+        // Sample payloads omit TD. av02 also keeps the first SH out of band.
+        let samples: Vec<_> = spans
+            .windows(2)
+            .map(|w| {
+                let start = if w[0] == 0 && kind == Av02 {
+                    42
+                } else {
+                    w[0] + 2
+                };
+                &raw[start..w[1]]
+            })
+            .collect();
+        let s = video_file(entry, &samples, |stbl| {
+            stbl.stss = Some(SyncSampleBox {
+                full_header: FullBoxHeader::new(0, 0),
+                sample_numbers: sync
+                    .iter()
+                    .copied()
+                    .map(|i| NonZeroU32::new(i).unwrap())
+                    .collect(),
+            })
+        });
+        let track = s.mp4_av2_tracks().next().unwrap().id;
+        let full = ExportRange {
+            start_frame: 0,
+            end_frame: s.frames.len() - 1,
+            snap_to_gop_idr: true,
+        };
+        let request = full.av2_annex_b(track);
+        let plan = s.export_plan(request).unwrap();
+        assert_eq!(plan.config_count, 1);
+        assert_eq!(plan.total_bytes, raw.len());
+        assert_eq!(export_sample_bytes(&s, request).unwrap(), raw);
+        assert!(s.export_plan(full).is_err());
+        let last = ExportRange {
+            start_frame: full.end_frame,
+            snap_to_gop_idr: false,
+            ..full
+        };
+        assert!(s.export_plan(last.av2_annex_b(track)).is_err());
+        let snapped = ExportRange {
+            snap_to_gop_idr: true,
+            ..last
+        };
+        let start = spans[*sync.last().unwrap() as usize - 1];
+        assert_eq!(
+            export_sample_bytes(&s, snapped.av2_annex_b(track)).unwrap(),
+            &raw[start..]
+        );
+    }
+}
