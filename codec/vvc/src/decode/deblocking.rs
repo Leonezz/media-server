@@ -4,7 +4,7 @@
 //! unconditionally disables the filter if the PPS disabled it.
 //! It also leaves PH chroma offsets at zero when they should inherit
 //! the signalled luma offsets. The PPS inheritance path handles both.
-use super::{DecodeError, MAX_LUMA_SAMPLES};
+use super::{DecodeError, MAX_LUMA_SAMPLES, VvcChromaFormat, VvcConfig};
 use crate::{access::CodedPicture, access::VvcSliceHeader, output::VvcOutputBatch};
 
 pub(super) type Offsets = [i32; 6];
@@ -135,6 +135,13 @@ pub(super) fn independent<T>(au: &CodedPicture<'_, T>) -> bool {
 // The picture-wide postpass retains one record per coded leaf.
 pub(super) const MAX_CUS: usize = 1 << 16;
 
+pub(super) fn within_cu_limit(config: &VvcConfig) -> bool {
+    fits_projection(
+        config.reference_geometry().coded_size(),
+        config.sequence().prefix.sps_chroma_format_idc,
+    )
+}
+
 // §§6.3, 6.4.1–3, 7.3.11.4 and 7.4.12.4. A single-tree or luma
 // leaf covers at least one 4x4 cell. In a local dual tree the
 // additional chroma leaf covers the parent of a split, at least
@@ -142,9 +149,14 @@ pub(super) const MAX_CUS: usize = 1 << 16;
 // A global 4:2:0 chroma tree needs at least 16 chroma samples per
 // leaf, i.e. four luma cells. Partial CTUs still partition exactly
 // the coded picture, before conformance cropping.
-pub(super) fn within_420_cu_limit((width, height): (u32, u32)) -> bool {
+fn fits_projection((width, height): (u32, u32), format: VvcChromaFormat) -> bool {
     let cells = u64::from(width.div_ceil(4)) * u64::from(height.div_ceil(4));
-    cells + cells.div_ceil(2) <= MAX_CUS as u64
+    let chroma = match format {
+        VvcChromaFormat::Monochrome => 0,
+        VvcChromaFormat::Yuv420 => cells.div_ceil(2),
+        VvcChromaFormat::Yuv422 | VvcChromaFormat::Yuv444 => return false,
+    };
+    cells + chroma <= MAX_CUS as u64
 }
 
 // The native dispatcher and the reconstruction walker use full
@@ -241,9 +253,15 @@ mod tests {
     #[test]
     fn independent_trees_and_partial_cells_share_the_projection_limit() {
         // 43,648 luma cells plus up to 21,824 local chroma leaves.
-        assert!(within_420_cu_limit((512, 1364)));
-        assert!(!within_420_cu_limit((512, 1365)));
-        assert!(!within_420_cu_limit((u32::MAX, u32::MAX)));
+        use VvcChromaFormat::*;
+        assert!(fits_projection((512, 1364), Yuv420));
+        assert!(!fits_projection((512, 1365), Yuv420));
+        assert!(!fits_projection((u32::MAX, u32::MAX), Yuv420));
+        assert!(fits_projection((512, 2048), Monochrome));
+        assert!(!fits_projection((512, 2049), Monochrome));
+        for format in [Yuv422, Yuv444] {
+            assert!(!fits_projection((64, 64), format));
+        }
     }
 
     #[test]

@@ -24,6 +24,7 @@ use oxideav_h266::{
 };
 
 use super::{DecodeError, Leaves, QpSubdivisions, Rect, Result, backend, tiles::Subsets};
+use crate::VvcChromaFormat;
 
 // Keep only this CTU and the previous CTU row's bottom edge. The first
 // row and column are availability sentinels at a slice or tile edge.
@@ -453,10 +454,15 @@ impl<'a, 's> Reader<'a, 's> {
     }
 
     fn child_modes(&mut self, cu: Cu, split: Split, parent: Modes) -> Result<Modes> {
-        if parent != Modes::All {
+        // §7.4.12.4. Monochrome infers ModeTypeCondition = 0
+        // even for the smallest splits. There is no non_inter_flag
+        // or deferred chroma subtree.
+        if parent != Modes::All
+            || self.tools.chroma_format_idc == VvcChromaFormat::Monochrome as u32
+        {
             return Ok(parent);
         }
-        // §7.4.12.4 ModeTypeCondition for single-tree 4:2:0.
+        // ModeTypeCondition for single-tree 4:2:0.
         let area = cu.w * cu.h;
         match split {
             Split::Qt | Split::Tt(_) if area == 64 => return Ok(Modes::Intra),

@@ -1,10 +1,10 @@
-//! VTM 24.0, 10-bit 4:2:0, CTU 64, one tile per rectangular slice.
+//! VTM 24.0, 10-bit 4:2:0 or monochrome, CTU 64, one tile per rectangular slice.
 //! These use the same low-delay P configuration as COLUMNS. No SAO,
 //! ALF or TMVP. Each WPP context handoff stays inside one VCL NAL.
 use super::super::{assert_motion, native_sha256};
 use super::{
-    BlockMapError, COLUMNS, DecodeSupport, Decoder, VvcOutputOrder, alongside, assemble,
-    check_bad_tail, check_termination, trace_digest, verify,
+    BlockMapError, COLUMNS, DecodeSupport, Decoder, HashCheck, HashMethod, VvcOutputOrder,
+    alongside, assemble, check_bad_tail, check_termination, trace_digest, verify,
 };
 
 // 120x240 moving checkerboard and gradients. Each tile spans two
@@ -229,5 +229,107 @@ fn the_edge_record_limit_preserves_the_native_picture_and_slice_tail() {
         0,
         "VVC slice 7, CABAC end in slice data RBSP byte 44",
         None,
+    );
+}
+
+#[test]
+fn monochrome_splits_and_reference_history_do_not_require_chroma() {
+    // VTM 24.0. A changing ramp with a checkerboard in one corner.
+    // 120x240 with four slices and implicit offsets, then 128x192
+    // with two slices, explicit offsets and a 32-sample transform limit.
+    let implicit = include_bytes!("../../vtm-wpp-slices-gray-p.vvc");
+    let tb32 = include_bytes!("../../vtm-wpp-slices-gray-tb32.vvc");
+    for (stream, trace, hashes, mv) in [
+        (
+            &implicit[..],
+            "8cc094c6a7486f9b3c9dc8fc36621ca5533cb603ad526bfad8a13681e4e3fafb",
+            [
+                "9a9b4a4b83409f1c159e1663969ff30eb4ea017eb4698b599d427c727eacc987",
+                "08f3d085d3b745ea11c29eb98cbbf85c01ecfb3b69001c9c0079d640bc010faa",
+                "17d6d580c699db2691cc5c7213deb61672af3a34e6c930502a935129b6482add",
+            ],
+            [64, 1920],
+        ),
+        (
+            tb32,
+            "7dcad05265caa043a524dfcc1a6e58af9e48c030487f062757360e6a42e8732a",
+            [
+                "80676f3a027a6c9fcf29912e4fbdf1a1f3deae18b626ecf10b499f69dff2b99e",
+                "85fbcff271c29f4fb14c1fab0df5ff0738d55b06ae334c8cf0c7204e5dcbf5bb",
+                "2f712dffcec0fea600c8493fad6da5efad0c9507f48ed07e3237a22d359d62f7",
+            ],
+            [1024, 512],
+        ),
+    ] {
+        let pictures = alongside(stream, BUDGET);
+        assert_eq!(pictures.len(), hashes.len());
+        assert_eq!(trace_digest(&pictures, true), trace);
+        let first = pictures[0].block_map().unwrap().at(8, 0).unwrap();
+        assert_eq!((first.rect.width, first.rect.height), (4, 4));
+        assert_motion(&pictures[2], (0, 0), 1, 0, mv);
+        let mut support = DecodeSupport::default();
+        let mut order = VvcOutputOrder::default();
+        let mut replay = Decoder::with_block_maps(BUDGET);
+        for (i, frame) in assemble(stream).iter().enumerate() {
+            support
+                .advance(frame, &order.observe(frame, ()).unwrap())
+                .unwrap();
+            let pic = if i < 2 {
+                replay.decode_without_block_map(frame)
+            } else {
+                replay.decode(frame)
+            }
+            .unwrap()
+            .unwrap();
+            assert_eq!(pic.chroma_format(), codec_vvc::VvcChromaFormat::Monochrome);
+            assert_eq!((pic.rows(1).len(), pic.rows(2).len()), (0, 0));
+            assert_eq!(native_sha256(&pic), hashes[i]);
+            assert!(pic.hash_checks().eq([HashCheck::Compared {
+                method: HashMethod::Md5,
+                y: true,
+                chroma: None,
+            }]));
+            if i == 2 {
+                assert_eq!(pic.block_map(), pictures[i].block_map());
+            }
+        }
+    }
+    check_termination(
+        implicit,
+        1,
+        517,
+        "VVC slice 3, CABAC subset 0 at slice data RBSP byte 0, local CTU row 0",
+        "byte_alignment_bit_equal_to_zero",
+    );
+    check_termination(
+        tb32,
+        1,
+        442,
+        "VVC slice 1, CABAC subset 1 at slice data RBSP byte 9, local CTU row 1",
+        "byte_alignment_bit_equal_to_zero",
+    );
+}
+
+#[test]
+fn monochrome_alignment_is_checked_even_without_a_picture_hash() {
+    // Eight one-column slices, 512x1032 with a partial last CTU.
+    let stream = include_bytes!("../../vtm-wpp-slices-gray-large.vvc");
+    let pictures = alongside(stream, BUDGET);
+    assert_eq!(
+        native_sha256(&pictures[0]),
+        "4bc086b49d98be1c6782aef23e6df0d90bcf499f297351f716f24dc8e986eedd"
+    );
+    assert_eq!(
+        trace_digest(&pictures, true),
+        "f60e20407bbae87d049ae51458fc8b7eb504c897c867caf78c35efffe8093a48"
+    );
+    // Omit suffix DPH. The native reader would miss this bad bit
+    // even with a matching luma hash.
+    check_termination(
+        &stream[..506],
+        0,
+        151,
+        "VVC slice 0, CABAC subset 0 at slice data RBSP byte 0, local CTU row 0",
+        "byte_alignment_bit_equal_to_zero",
     );
 }

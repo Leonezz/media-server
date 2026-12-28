@@ -454,12 +454,8 @@ fn tiled_transforms(config: &VvcConfig) -> bool {
     config.sequence().sps_max_luma_transform_size_64_flag == Some(false)
 }
 
-fn row_layout_supported(config: &VvcConfig) -> bool {
-    let seq = config.sequence();
-    config.is_independent_layer()
-        && seq.prefix.sps_chroma_format_idc == VvcChromaFormat::Yuv420
-        && (!tiled_transforms(config) || !chroma_bdpcm(config))
-        && !seq.sps_palette_enabled_flag
+fn row_tools_supported(config: &VvcConfig) -> bool {
+    config.is_independent_layer() && !config.sequence().sps_palette_enabled_flag
 }
 
 // Fix the DPB owner at refresh. A later PPS or slice can change the
@@ -479,7 +475,15 @@ fn intra_row_sequence(config: &VvcConfig) -> bool {
 }
 
 fn native_row_layout(config: &VvcConfig) -> bool {
-    row_layout_supported(config) && !config.sequence().sps_ibc_enabled_flag && !chroma_bdpcm(config)
+    config.sequence().prefix.sps_chroma_format_idc == VvcChromaFormat::Yuv420
+        && native_row_tools(config)
+}
+
+fn native_row_tools(config: &VvcConfig) -> bool {
+    let seq = config.sequence();
+    row_tools_supported(config)
+        && !seq.sps_ibc_enabled_flag
+        && seq.sps_bdpcm_enabled_flag != Some(true)
 }
 
 fn inter_row_tools(config: &VvcConfig) -> bool {
@@ -502,7 +506,9 @@ fn multirow_syntax<S>(au: &CodedPicture<'_, S>, slice: &crate::access::VvcSliceH
 fn use_subset_reader<S>(au: &CodedPicture<'_, S>) -> bool {
     let [slice] = au.slices() else { return false };
     let config = au.config();
-    row_layout_supported(config)
+    config.sequence().prefix.sps_chroma_format_idc == VvcChromaFormat::Yuv420
+        && row_tools_supported(config)
+        && (!tiled_transforms(config) || !chroma_bdpcm(config))
         && inter_row_tools(config)
         && (multirow_syntax(au, slice) || tiled_transforms(config))
 }
@@ -893,7 +899,7 @@ fn native_tile_plan<S, T>(
     let seq = config.sequence();
     if config.picture().tile_count() == 1
         || walker_sequence(config).is_err()
-        || !native_row_layout(config)
+        || !native_row_tools(config)
         || seq.sps_act_enabled_flag == Some(true)
         || !supports_local_filters(au)
     {
@@ -902,7 +908,8 @@ fn native_tile_plan<S, T>(
     let first = &au.slices()[0];
     let intra = first.slice_type() == crate::access::VvcSliceType::I;
     if let [slice] = au.slices() {
-        if !supports_tile_filters(au)
+        if seq.prefix.sps_chroma_format_idc != VvcChromaFormat::Yuv420
+            || !supports_tile_filters(au)
             || (!intra
                 && (!native_inter_tools(au)
                     || (!bdof_and_dmvr_disabled(au)
@@ -934,7 +941,10 @@ fn native_slice_tiles<S, T>(au: &CodedPicture<'_, S>, batch: &VvcOutputBatch<T>)
     let slices = au.slices();
     let first = &slices[0];
     let rectangles = grid.rectangular_slices();
-    if slices.len() != config.picture().tile_count() as usize
+    if !matches!(
+        config.sequence().prefix.sps_chroma_format_idc,
+        VvcChromaFormat::Monochrome | VvcChromaFormat::Yuv420
+    ) || slices.len() != config.picture().tile_count() as usize
         || rectangles.len() != slices.len()
         || batch.references.len() != slices.len()
         || !config
@@ -954,10 +964,7 @@ fn native_slice_tiles<S, T>(au: &CodedPicture<'_, S>, batch: &VvcOutputBatch<T>)
         return false;
     }
     let filter = deblocking::effective(au, first);
-    if filter.is_some()
-        && !deblocking::independent(au)
-        && !deblocking::within_420_cu_limit(config.reference_geometry().coded_size())
-    {
+    if filter.is_some() && !deblocking::independent(au) && !deblocking::within_cu_limit(config) {
         // Keep the native picture pass above the edge-record bound.
         // Only its per-slice final CABAC position is observable.
         return false;
@@ -1104,7 +1111,7 @@ fn native_tile_refinements<T>(
                 .grid
                 .as_ref()
                 .is_some_and(|grid| grid.pps_tile_column_width_minus1.iter().all(|&w| w == 0))
-            && deblocking::within_420_cu_limit(config.reference_geometry().coded_size()))
+            && deblocking::within_cu_limit(config))
 }
 
 fn check_walker_reference<T>(
