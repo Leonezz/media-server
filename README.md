@@ -138,6 +138,7 @@ Run the [CLI](https://yams.zhuwenq.cc/en/#download-probe) beside the original sa
 ```sh
 ./yams-probe doctor train-passage.mp4 --format json
 ./yams-probe inspect train-passage.mp4 --frame 453
+./yams-probe query units train-passage.mp4 --record 453 --format json
 ./yams-probe extract train-passage.mp4 --start 428 --end 570 --output train-clip.mp4
 ```
 

@@ -149,6 +149,52 @@ fn mp4_framing_can_reverse_the_exact_sample_description() {
 }
 
 #[test]
+fn parameter_changes_and_reverse_links_keep_the_mp4_description_source() {
+    let file = "../decode/tests/nclx-hevc.mp4";
+    let changes = report(&["query", "parameter-changes", file]);
+    let change = changes["data"]["rows"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|row| {
+            row["change"]["phase"] == "description"
+                && row["change"]["kind"] == "pps"
+                && row["change"]["outcome"] == "installed"
+        })
+        .unwrap();
+    let source = &change["description"];
+    assert!(source["init"].is_u64());
+    assert_eq!(source["description_index"], 1);
+    assert_eq!(source["ordinal"], change["change"]["ordinal"]);
+    assert!(
+        source["record_range"]["start"].as_u64().unwrap()
+            < source["record_range"]["end"].as_u64().unwrap()
+    );
+    let record = change["record"].as_u64().unwrap().to_string();
+    let configs = report(&["query", "configs", file, "--record", &record]);
+    assert_eq!(
+        configs["coverage"]["parameters"],
+        changes["coverage"]["parameters"]
+    );
+    assert!(configs["source"]["snapshot"]["source_id"].is_u64());
+    let config = &configs["data"]["rows"][0];
+    assert_eq!(config["unit_ids"], json!([change["change"]["unit"]]));
+    assert_eq!(config["source_ranges"], json!([source["record_range"]]));
+    for selector in ["--record", "--declared-by"] {
+        let params = report(&["query", "parameters", file, selector, &record]);
+        assert!(
+            params["data"]["rows"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|row| {
+                    row["declaration"]["kind"] == "pps" && row["description"] == *source
+                })
+        );
+    }
+}
+
+#[test]
 fn framing_users_page_by_actual_declaration_before_filtering_and_projection() {
     let all = report(&["query", "framing", "--demo", "--declared-by", "1"]);
     let rows = all["data"]["rows"].as_array().unwrap();
@@ -260,29 +306,40 @@ fn info_exposes_matroska_track_identity_without_a_codec_provider() {
     assert_eq!(row["capabilities"]["reason"]["kind"], "no_preview_decoder");
 }
 
+const AVC_SPS: &[u8] = &[
+    0x67, 0x64, 0, 0x0a, 0xac, 0xd3, 8, 0x36, 0xc0, 0x44, 0, 0, 3, 0, 4, 0, 0, 3, 0, 0xc8, 0x3c,
+    0x48, 0x94, 0xe0,
+];
+const AVC_PPS: &[u8] = &[0x68, 0xea, 0xa3, 0xcb, 0x22, 0xc0];
+
+fn write_avc(path: &std::path::Path, nalus: &[&[u8]]) {
+    let mut bytes = Vec::new();
+    for nal in nalus {
+        bytes.extend_from_slice(&[0, 0, 0, 1]);
+        bytes.extend_from_slice(nal);
+    }
+    std::fs::write(path, bytes).unwrap();
+}
+
 #[test]
 fn parameter_users_identify_the_exact_avc_declaration_after_id_reuse() {
     // Exact in-band repeats keep the existing declarations. Change level_idc
     // and constrained_intra_pred_flag while keeping both parameter IDs at 0.
-    let sps: &[u8] = &[
-        0x67, 0x64, 0, 0x0a, 0xac, 0xd3, 8, 0x36, 0xc0, 0x44, 0, 0, 3, 0, 4, 0, 0, 3, 0, 0xc8,
-        0x3c, 0x48, 0x94, 0xe0,
-    ];
-    let pps: &[u8] = &[0x68, 0xea, 0xa3, 0xcb, 0x22, 0xc0];
     let idr: &[u8] = &[0x65, 0x88, 0x84, 0x00, 0xcf, 0xcc];
-    let mut next_sps = sps.to_vec();
+    let mut next_sps = AVC_SPS.to_vec();
     next_sps[3] = 0x0b;
     let next_pps: &[u8] = &[0x68, 0xea, 0xa3, 0xcb, 0xa2, 0xc0];
-    let mut bytes = Vec::new();
-    for nal in [sps, pps, idr, &next_sps, next_pps, idr] {
-        bytes.extend_from_slice(&[0, 0, 0, 1]);
-        bytes.extend_from_slice(nal);
-    }
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("reuse.264");
-    std::fs::write(&path, bytes).unwrap();
+    write_avc(&path, &[AVC_SPS, AVC_PPS, idr, &next_sps, next_pps, idr]);
     let file = path.to_str().unwrap();
     let declarations = report(&["query", "parameters", file]);
+    assert_eq!(declarations["coverage"]["complete"], true);
+    assert_eq!(
+        declarations["source"]["snapshot"]["revision"],
+        declarations["source"]["revision"]
+    );
+    assert!(declarations["source"]["analyzer_version"].is_string());
     let rows = declarations["data"]["rows"].as_array().unwrap();
     assert_eq!(rows.len(), 4);
     assert!(rows.iter().all(|row| row["users"] == 1));
@@ -293,6 +350,7 @@ fn parameter_users_identify_the_exact_avc_declaration_after_id_reuse() {
     }
     let slices = report(&["query", "units", file, "--record", "5"]);
     let slice = &slices["data"]["rows"][0];
+    assert!(slice.get("selection").is_none());
     assert_eq!(slice["activation"]["pps"], rows[3]["declaration"]);
     assert_eq!(slice["activation"]["sps"], rows[2]["declaration"]);
     assert!(slice["activation"]["vps"].is_null());
@@ -318,6 +376,64 @@ fn parameter_users_identify_the_exact_avc_declaration_after_id_reuse() {
     );
     assert!(used["data"]["next_cursor"].is_null());
     probe(&["query", "parameters", file, "--declared-by", "5"], 2);
+}
+
+#[test]
+fn local_slice_selection_is_not_an_activation_or_proof_of_zero_users() {
+    // A P header resolves correctly, but has no preceding IDR. An exact PPS
+    // repeat and a malformed PPS between it and the first installation
+    // leave the original binding in place.
+    let p = &[0x41, 0x9a, 0x26, 0xc8, 0x4b, 0xff];
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("partial.264");
+    write_avc(&path, &[AVC_SPS, AVC_PPS, AVC_PPS, &[0x68, 0x80], p]);
+    let file = path.to_str().unwrap();
+    let changes = report(&["query", "parameter-changes", file]);
+    let rows = changes["data"]["rows"].as_array().unwrap();
+    assert_eq!(rows.len(), 4);
+    assert_eq!(rows[1]["change"]["outcome"], "installed");
+    assert_eq!(rows[2]["change"]["outcome"], "unchanged");
+    assert_eq!(rows[3]["change"]["outcome"], "rejected");
+    assert_eq!(rows[3]["change"]["phase"], "in_band");
+    assert_eq!(changes["coverage"]["complete"], true);
+    let declarations = json_status(&["query", "parameters", file, "--require-complete"], 5);
+    assert_eq!(declarations["status"], "partial");
+    assert_eq!(
+        declarations["coverage"]["parameters"]["local_selections"],
+        1
+    );
+    assert_eq!(declarations["coverage"]["parameters"]["failed_pictures"], 1);
+    let declarations = declarations["data"]["rows"].as_array().unwrap();
+    assert_eq!(declarations.len(), 2);
+    assert!(
+        declarations
+            .iter()
+            .all(|d| d["users"].is_null() && d["known_users"] == 0)
+    );
+    let units = report(&["query", "units", file, "--record", "4"]);
+    assert_eq!(units["coverage"]["complete"], false);
+    let unit = &units["data"]["rows"][0];
+    assert_eq!(unit["selection"]["pps"], declarations[1]["declaration"]);
+    assert!(unit.get("activation").is_none());
+    let reverse = report(&[
+        "query",
+        "parameters",
+        file,
+        "--declared-by",
+        "1",
+        "--limit",
+        "1",
+    ]);
+    assert_eq!(reverse["data"]["rows"], json!([]));
+    assert_eq!(reverse["coverage"]["complete"], false);
+    assert_eq!(
+        reverse["coverage"]["parameters"],
+        units["coverage"]["parameters"]
+    );
+    assert_eq!(
+        reverse["diagnostics"][0]["code"],
+        "parameter_evidence_incomplete"
+    );
 }
 
 #[test]

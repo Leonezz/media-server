@@ -1,8 +1,10 @@
 //! Project codec-owned picture state into stable session IDs in decoding
 //! order. Appended snapshots share completed pictures and fork each track's DPB.
 
+mod selections;
+
 pub use super::parameters::{ParameterActivation, ParameterDeclaration, ParameterKind};
-use super::parameters::{ParameterTimeline, VideoParameters};
+use super::parameters::{ParameterChange, ParameterSnapshot, ParameterTimeline, VideoParameters};
 use crate::index::{BuiltinSession, parameters::ParameterQuery};
 use crate::{
     AnalysisSession, ByteSource, CodecKind, FrameId, MediaFrame, SnapshotVec, SubUnit, SubUnitId,
@@ -18,6 +20,8 @@ use codec_hevc::{
     picture as hevc,
 };
 use imbl::HashMap;
+pub use selections::ParameterCoverage;
+use selections::Selections;
 use std::sync::Arc;
 use yams_diagnostics::Diagnostic;
 
@@ -81,8 +85,7 @@ pub(crate) struct ReferenceIndex {
     tracks: HashMap<TrackId, Tracker>,
     pictures: HashMap<FrameId, Result<Arc<PictureReferences>, Arc<ReferenceError>>>,
     dependents: HashMap<FrameId, SnapshotVec<FrameId>>,
-    activations: HashMap<SubUnitId, ParameterActivation>,
-    users: HashMap<ParameterDeclaration, SnapshotVec<SubUnitId>>,
+    selections: Selections,
 }
 
 impl ReferenceIndex {
@@ -94,7 +97,25 @@ impl ReferenceIndex {
         self.tracks.remove(&track);
     }
 
+    pub(super) fn note_unindexed_record(&mut self) {
+        let count = &mut self.selections.coverage.unindexed_records;
+        *count = count.saturating_add(1);
+    }
+
+    /// The layout parser can resolve a field before its partner is available.
+    pub(super) fn select_avc(
+        &mut self,
+        unit: SubUnitId,
+        snapshot: &ParameterSnapshot,
+        pps: u8,
+        sps: u8,
+    ) {
+        self.selections.resolve(unit, snapshot, pps, sps, None);
+    }
+
     pub(super) fn reject(&mut self, frame: &MediaFrame, error: ReferenceError) {
+        let count = &mut self.selections.coverage.failed_pictures;
+        *count = count.saturating_add(1);
         self.interrupt(frame.track_id);
         self.pictures.insert(frame.id, Err(Arc::new(error)));
     }
@@ -179,26 +200,26 @@ impl ReferenceIndex {
                 .tracks
                 .entry(track)
                 .or_insert_with(|| Tracker::new(&frame.codec));
-            // Slice parsing is lazy. A later read or picture failure discards
-            // every provisional link, including a paired field's first slice.
-            let mut selected = Vec::with_capacity(slices.len());
-            let result = tracker.push(frame, &slices, source, projected, parameters, &mut selected);
-            if result.is_ok() {
-                for (unit, activation) in selected {
-                    for declaration in [activation.pps, activation.sps, activation.vps]
-                        .into_iter()
-                        .flatten()
-                    {
-                        self.users.entry(declaration).or_default().push(unit);
-                    }
-                    self.activations.insert(unit, activation);
+            // The lazy iterator records exactly the headers that parsed.
+            // Only the completed picture can promote them to actual users.
+            let picture = match tracker.push(
+                frame,
+                &slices,
+                source,
+                projected,
+                parameters,
+                &mut self.selections,
+            ) {
+                Ok(picture) => picture,
+                Err(error) => {
+                    self.reject(frame, error);
+                    return;
                 }
-            } else {
-                self.tracks.remove(&track);
+            };
+            for slice in &picture.slices {
+                self.selections.activate(slice.sub_unit_id);
             }
-            if let Ok(picture) = &result
-                && !picture.skipped_rasl()
-            {
+            if !picture.skipped_rasl() {
                 // Each frame is indexed once in decoding order. Multiple slots
                 // and slices can name the same picture, so only append it once.
                 for &candidate in picture.slots().flatten() {
@@ -213,8 +234,7 @@ impl ReferenceIndex {
                     }
                 }
             }
-            self.pictures
-                .insert(frame.id, result.map(Arc::new).map_err(Arc::new));
+            self.pictures.insert(frame.id, Ok(Arc::new(picture)));
         }
         if sequence_end {
             self.tracks.remove(&track);
@@ -279,7 +299,7 @@ impl Tracker {
         source: &ByteSource,
         projected: Option<&[crate::SourceUnit]>,
         parameters: Option<&ParameterTimeline>,
-        selected: &mut Vec<(SubUnitId, ParameterActivation)>,
+        selections: &mut Selections,
     ) -> Result<PictureReferences, ReferenceError> {
         if matches!(self, Self::Hevc(..)) != (frame.codec == crate::codecs::HEVC) {
             *self = Self::new(&frame.codec);
@@ -323,14 +343,13 @@ impl Tracker {
                         .parse_slice(&bytes)
                         .inspect(|(header, sps)| {
                             if let Some(snapshot) = snapshot {
-                                selected.push((
+                                selections.resolve(
                                     unit,
-                                    snapshot.activation(
-                                        header.pic_parameter_set_id,
-                                        sps.seq_parameter_set_id,
-                                        None,
-                                    ),
-                                ));
+                                    snapshot,
+                                    header.pic_parameter_set_id,
+                                    sps.seq_parameter_set_id,
+                                    None,
+                                );
                             }
                         })
                         .inspect_err(|_| failed_slice = Some(unit))
@@ -392,15 +411,13 @@ impl Tracker {
                             if let Some(snapshot) = snapshot
                                 && let Some(chain) = params.hevc().decoder_parameters(header.pps_id)
                             {
-                                let vps = chain.vps.map(|_| chain.sequence.vps_id.get());
-                                selected.push((
+                                selections.resolve(
                                     unit,
-                                    snapshot.activation(
-                                        header.pps_id,
-                                        chain.sequence.sps_id.get(),
-                                        vps,
-                                    ),
-                                ));
+                                    snapshot,
+                                    header.pps_id,
+                                    chain.sequence.sps_id.get(),
+                                    chain.vps.map(|_| chain.sequence.vps_id.get()),
+                                );
                             }
                         })
                         .inspect_err(|_| failed_slice = Some(unit))
@@ -516,16 +533,36 @@ pub(super) fn selected_hevc<'a>(
     sets(picture.slices.first()?.sub_unit_id)?.decoder_parameters(pps_id)
 }
 
+fn slice_index(session: &AnalysisSession, unit: SubUnitId) -> Option<&Selections> {
+    let frame = session.frame(session.sub_unit(unit)?.frame_id)?;
+    Some(
+        &session
+            .builtin()?
+            .video(frame.codec.id()?)?
+            .reference_index()
+            .selections,
+    )
+}
+
 pub trait DecoderParameters {
+    /// Change attempts and their codec-owned outcomes in observation order.
+    fn parameter_changes(&self, frame: FrameId) -> &[ParameterChange];
+    /// Gaps across the snapshot, independent of the current page or filter.
+    fn parameter_coverage(&self) -> ParameterCoverage;
     /// Successfully installed parameter sets, in commit order within a record.
     fn parameter_declarations(&self, frame: FrameId) -> Option<&SnapshotVec<ParameterDeclaration>>;
+    /// Successfully parsed slice headers, including those from incomplete pictures.
+    /// Use `parameter_activation` to require a completed picture.
+    fn parameter_selection(&self, unit: SubUnitId) -> Option<&ParameterActivation>;
     /// The exact parameter chain used by this slice of a successfully indexed picture.
     fn parameter_activation(&self, unit: SubUnitId) -> Option<&ParameterActivation>;
-    /// VCL consumers of this particular declaration, independent of later ID reuse.
+    /// Completed VCL consumers of this declaration, independent of later ID
+    /// reuse. Check `parameter_coverage` before treating the count as exact.
     fn parameter_users(&self, declaration: ParameterDeclaration)
     -> Option<&SnapshotVec<SubUnitId>>;
-    /// Resolve at the start of this NAL. An in-band update only affects
-    /// subsequent units, even when several updates occupy the same record.
+    /// Resolve the snapshot at this NAL's position. An individual NAL takes
+    /// effect at its end. A sample interpreter may instead commit prefix and
+    /// tail batches on opposite sides of the coded picture.
     fn avc_parameter_sets(&self, unit: SubUnitId) -> Option<&codec_h264::slice::AvcParameterSets>;
     fn hevc_parameter_sets(&self, unit: SubUnitId)
     -> Option<&codec_hevc::slice::HevcParameterSets>;
@@ -540,6 +577,45 @@ pub trait DecoderParameters {
 }
 
 impl DecoderParameters for AnalysisSession {
+    fn parameter_changes(&self, id: FrameId) -> &[ParameterChange] {
+        let timeline = self.frame(id).and_then(|frame| {
+            self.builtin()?
+                .video(frame.codec.id()?)?
+                .parameters(frame.track_id)
+        });
+        timeline.map_or(&[], |timeline| timeline.changes_for(id))
+    }
+
+    fn parameter_coverage(&self) -> ParameterCoverage {
+        use crate::CaptureEnd;
+        let mut coverage = ParameterCoverage {
+            capture_incomplete: self.capture.is_some_and(|boundary| {
+                boundary.first_rejected.is_some()
+                    || matches!(
+                        boundary.end,
+                        Some(CaptureEnd::Limit | CaptureEnd::Failed | CaptureEnd::ForcedStop)
+                    )
+            }),
+            ..Default::default()
+        };
+        for codec in [crate::codecs::AVC_ID, crate::codecs::HEVC_ID] {
+            if let Some(video) = self.builtin().and_then(|index| index.video(codec)) {
+                coverage.include(ParameterCoverage {
+                    omitted_changes: video.omitted_parameter_changes(),
+                    first_omitted_change: video.first_omitted_change(),
+                    ..video.reference_index().selections.coverage
+                });
+            } else if self
+                .tracks
+                .iter()
+                .any(|track| track.codec.id() == Some(codec))
+            {
+                coverage.unavailable = true;
+            }
+        }
+        coverage
+    }
+
     fn parameter_declarations(&self, id: FrameId) -> Option<&SnapshotVec<ParameterDeclaration>> {
         let frame = self.frame(id)?;
         self.builtin()?
@@ -548,13 +624,12 @@ impl DecoderParameters for AnalysisSession {
             .declarations(id)
     }
 
+    fn parameter_selection(&self, unit: SubUnitId) -> Option<&ParameterActivation> {
+        slice_index(self, unit)?.selection(unit)
+    }
+
     fn parameter_activation(&self, unit: SubUnitId) -> Option<&ParameterActivation> {
-        let frame = self.frame(self.sub_unit(unit)?.frame_id)?;
-        self.builtin()?
-            .video(frame.codec.id()?)?
-            .reference_index()
-            .activations
-            .get(&unit)
+        slice_index(self, unit)?.activation(unit)
     }
 
     fn parameter_users(
@@ -565,8 +640,8 @@ impl DecoderParameters for AnalysisSession {
         self.builtin()?
             .video(frame.codec.id()?)?
             .reference_index()
-            .users
-            .get(&declaration)
+            .selections
+            .users(declaration)
     }
 
     fn avc_parameter_sets(&self, id: SubUnitId) -> Option<&codec_h264::slice::AvcParameterSets> {
@@ -670,6 +745,55 @@ mod tests {
     }
 
     #[test]
+    fn a_clipped_selection_index_cannot_change_the_picture_graph_or_parameter_history() {
+        let session =
+            crate::Inputs::from_source(source(&[SPS, PPS, IDR, P, B]), crate::formats::AVC_ANNEX_B)
+                .unwrap();
+        let video = session
+            .builtin()
+            .unwrap()
+            .video(crate::codecs::AVC_ID)
+            .unwrap();
+        let mut limited = ReferenceIndex {
+            selections: Selections::with_selection_limit(1),
+            ..Default::default()
+        };
+        for frame in &session.frames {
+            limited.observe(
+                frame,
+                None,
+                &session.sub_units,
+                &session.source,
+                None,
+                video.parameters(frame.track_id),
+            );
+            assert_eq!(
+                limited.picture(frame.id),
+                session.picture_references(frame.id)
+            );
+        }
+        assert_eq!(limited.dependents, video.reference_index().dependents);
+        let slice =
+            |frame| session.picture_references(FrameId(frame)).unwrap().slices[0].sub_unit_id;
+        let first = slice(2);
+        let retained = &limited.selections;
+        let chain = session.parameter_activation(first).unwrap();
+        assert_eq!(retained.activation(first), Some(chain));
+        for frame in [3, 4] {
+            assert!(retained.selection(slice(frame)).is_none());
+            assert_eq!(session.parameter_activation(slice(frame)), Some(chain));
+            assert!(session.avc_parameter_sets(slice(frame)).is_some());
+        }
+        assert_eq!(retained.coverage.omitted_selections, 2);
+        assert_eq!(retained.coverage.local_selections, 0);
+        assert_eq!(
+            retained.users(chain.pps.unwrap()).unwrap(),
+            &SnapshotVec::from(vec![first])
+        );
+        assert!(session.parameter_coverage().is_complete());
+    }
+
+    #[test]
     fn unreadable_slice_rejects_partial_picture_and_respects_first_failure() {
         use codec_h264::errors::H264CodecError;
         use yams_diagnostics::{DiagnosticReport, find_source};
@@ -691,13 +815,27 @@ mod tests {
             .video(frame.codec.id().unwrap())
             .unwrap()
             .parameters(frame.track_id);
-        let observe = |units: &SnapshotVec<SubUnit>| {
+        let observe = |units: &SnapshotVec<SubUnit>, parsed_first: bool| {
             let mut index = ReferenceIndex::default();
             index.observe(&frame, None, units, &session.source, None, parameters);
             assert!(!index.tracks.contains_key(&frame.track_id));
             assert!(index.picture(frame.id).is_none());
-            assert!(index.activations.is_empty());
-            assert!(index.users.is_empty());
+            let selected = &index.selections;
+            assert_eq!(selected.coverage.failed_pictures, 1);
+            assert_eq!(
+                selected.coverage.local_selections,
+                usize::from(parsed_first)
+            );
+            assert!(selected.activation(first).is_none());
+            assert!(
+                selected
+                    .selection(*frame.sub_units.last().unwrap())
+                    .is_none()
+            );
+            let chain = session.parameter_activation(first).unwrap();
+            assert_eq!(selected.selection(first), parsed_first.then_some(chain));
+            assert!(selected.users(chain.pps.unwrap()).is_none());
+            assert!(selected.users(chain.sps.unwrap()).is_none());
             index
                 .pictures
                 .get(&frame.id)
@@ -708,7 +846,7 @@ mod tests {
                 .clone()
         };
 
-        let failure = observe(&units);
+        let failure = observe(&units, true);
         assert!(matches!(
             find_source::<crate::AnalyzerError>(&failure),
             Some(crate::AnalyzerError::InvalidRange(_))
@@ -718,12 +856,12 @@ mod tests {
             "analyzer.invalid_range"
         );
         assert!(!format!("{failure} {failure:?}").contains("out of bounds"));
-        assert_eq!(failure, observe(&units));
+        assert_eq!(failure, observe(&units, true));
 
         // An earlier codec error must stop iteration before the invalid range.
         let first = &mut units[first.0 as usize];
         first.byte_range.end = first.byte_range.start + 1;
-        let header = observe(&units);
+        let header = observe(&units, false);
         assert!(find_source::<H264CodecError>(&header).is_some());
         assert!(find_source::<crate::AnalyzerError>(&header).is_none());
         assert_ne!(failure, header);
@@ -757,6 +895,30 @@ mod tests {
             tag(66 + i as u8, &sample(0x17, units));
         }
         crate::Inputs::from_bytes("again.flv", bytes.into(), None).unwrap()
+    }
+
+    #[test]
+    fn malformed_second_slice_keeps_only_the_successfully_parsed_prefix() {
+        let session = repeated_config(&[&[IDR, &[0x65], IDR]]);
+        let failed = &session.frames[4];
+        let [first, bad, skipped] = failed.sub_units.as_slice() else {
+            panic!("expected three physical VCL units");
+        };
+        assert!(session.reference_error(failed.id).is_some());
+        assert!(session.picture_references(failed.id).is_none());
+        let selected = session.parameter_selection(*first).unwrap();
+        let previous = session.picture_references(FrameId(3)).unwrap().slices[0].sub_unit_id;
+        assert_eq!(session.parameter_activation(previous), Some(selected));
+        assert!(session.parameter_activation(*first).is_none());
+        assert!(session.parameter_selection(*bad).is_none());
+        assert!(session.parameter_selection(*skipped).is_none());
+        assert_eq!(session.parameter_coverage().local_selections, 1);
+        for owner in [selected.pps.unwrap(), selected.sps.unwrap()] {
+            assert_eq!(
+                session.parameter_users(owner).unwrap(),
+                &SnapshotVec::from(vec![previous])
+            );
+        }
     }
 
     #[test]
@@ -872,7 +1034,8 @@ mod tests {
         observe(&mut analyzer, &mut graph, 0, 1, &config);
         observe(&mut analyzer, &mut graph, 1, 1, &[slice(1)]);
         let prefix = analyzer.clone();
-        let old = prefix.reference_index().activations[&coded(1)].pps.unwrap();
+        let initial = &prefix.reference_index().selections;
+        let old = initial.activation(coded(1)).unwrap().pps.unwrap();
         assert_eq!((old.frame, old.unit, old.ordinal), (FrameId(0), None, 1));
         // The new epoch clears slots. Its valid SPS must not survive a
         // malformed PPS later in the very same projected update.
@@ -900,12 +1063,19 @@ mod tests {
         observe(&mut analyzer, &mut graph, 7, 3, &[slice(7)]);
         let links = analyzer.reference_index();
         assert!(links.pictures[&FrameId(7)].is_err());
-        let new = links.activations[&coded(6)].pps.unwrap();
+        let selections = &links.selections;
+        let new = selections.activation(coded(6)).unwrap().pps.unwrap();
         assert_eq!(new.frame, FrameId(5));
-        assert_eq!(links.users[&old], SnapshotVec::from(vec![coded(1)]));
-        assert_eq!(links.users[&new], SnapshotVec::from(vec![coded(6)]));
-        assert_eq!(prefix.reference_index().users[&old], links.users[&old]);
-        assert!(!prefix.reference_index().users.contains_key(&new));
+        assert_eq!(
+            selections.users(old).unwrap(),
+            &SnapshotVec::from(vec![coded(1)])
+        );
+        assert_eq!(
+            selections.users(new).unwrap(),
+            &SnapshotVec::from(vec![coded(6)])
+        );
+        assert_eq!(initial.users(old), selections.users(old));
+        assert!(initial.users(new).is_none());
     }
 
     #[test]
@@ -1303,6 +1473,13 @@ mod tests {
         assert!(appended.picture_references(FrameId(8)).is_some());
         let changed = appended.picture_references(FrameId(8)).unwrap().slices[0].sub_unit_id;
         assert!(replay.parameter_activation(changed).is_none());
+        assert_eq!(
+            replay.parameter_selection(changed),
+            appended.parameter_activation(changed)
+        );
+        assert!(!replay.parameter_coverage().is_complete());
+        assert!(appended.parameter_coverage().is_complete());
+        assert!(prefix.parameter_coverage().is_complete());
         let pps = appended.parameter_activation(changed).unwrap().pps.unwrap();
         assert_eq!(appended.parameter_users(pps).unwrap().len(), 3);
         assert_eq!(replay.parameter_users(pps).unwrap().len(), 1);

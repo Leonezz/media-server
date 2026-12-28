@@ -283,6 +283,14 @@ impl TrackAnalyzers {
             _ => None,
         }
     }
+    /// Install a container's already committed state on a matching provider
+    /// before linking the new records in a snapshot.
+    pub fn video_mut(&mut self, id: CodecId) -> Option<&mut dyn VideoAnalyzer> {
+        match self.0.iter_mut().find(|(key, _)| *key == id)?.1 {
+            Provider::Video(ref mut video) => Some(&mut **video),
+            Provider::Audio(_) => None,
+        }
+    }
     pub fn audio(&self, id: CodecId) -> Option<&dyn AudioAnalyzer> {
         match self.get(id)? {
             Provider::Audio(a) => Some(&**a),

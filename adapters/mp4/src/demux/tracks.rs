@@ -1,6 +1,8 @@
 //! One selection and description state for indexed files and both streaming readers.
 mod inventory;
-pub use inventory::{InterpretedSample, SampleInterpreter};
+pub use inventory::{
+    InterpretedSample, ParameterChange, ParameterSnapshot, SampleInterpreter, SampleParameters,
+};
 
 use std::{
     collections::{HashMap, VecDeque},
@@ -13,7 +15,7 @@ use codec_common::{
     FrameType, MediaFrameTimestamp,
     audio::{AudioCodecCommon, AudioConfig, AudioFrameInfo},
     errors::CodecCommonError,
-    video::{InbandParameterSets, VideoCodecCommon, VideoConfig, VideoFrameInfo},
+    video::{InbandParameterSets, ParameterEvent, VideoCodecCommon, VideoConfig, VideoFrameInfo},
 };
 use media_core::{
     MediaFrame,
@@ -47,6 +49,16 @@ use crate::{
         supports_cmaf_audio_codec,
     },
 };
+
+/// Inputs specific to the reader. Only the inventory interpreter stages
+/// parameter evidence, in a local slot discarded on any sample failure.
+#[derive(Default)]
+struct SampleContext<'a> {
+    flags_explicit: bool,
+    from_fragment: bool,
+    senc_entry: Option<&'a SampleEncryptionEntry>,
+    parameter_output: Option<&'a mut Option<SampleParameters>>,
+}
 
 // Description tables are shared with a pending fragment. Confirming the first
 // self-describing audio sample uses copy-on-write so rejection can roll back.
@@ -393,10 +405,8 @@ impl SelectedTrack {
         &mut self,
         mut raw: Bytes,
         sample: IndexedSample,
-        flags_explicit: bool,
         timeline_shift_ns: i128,
-        senc_entry: Option<&SampleEncryptionEntry>,
-        from_fragment: bool,
+        context: SampleContext<'_>,
     ) -> Mp4AdapterResult<(Option<MediaFrame>, Vec<MediaFrame>)> {
         let slot = self
             .frag
@@ -418,15 +428,15 @@ impl SelectedTrack {
                     kid: info.kid,
                 },
             )?;
-            let owned_entry = if !from_fragment
-                && senc_entry.is_none()
+            let owned_entry = if !context.from_fragment
+                && context.senc_entry.is_none()
                 && let Some(ref table) = self.stbl_senc
             {
                 let e = table.get(self.stbl_senc_cursor);
                 self.stbl_senc_cursor += 1;
                 e
             } else {
-                senc_entry
+                context.senc_entry
             };
             if owned_entry.is_none() && (info.per_sample_iv_size > 0 || is_video) {
                 return Err(Mp4AdapterError::CencError(format!(
@@ -509,12 +519,24 @@ impl SelectedTrack {
                     self.parameters = None;
                 }
                 if *inband_parameter_sets {
+                    let mut output = context.parameter_output.map(|slot| {
+                        slot.insert(SampleParameters {
+                            reset: changed,
+                            ..Default::default()
+                        })
+                    });
+                    let mut record = |event: ParameterEvent<'_>| {
+                        if let Some(batch) = output.as_deref_mut() {
+                            batch.record(event);
+                        }
+                    };
                     if self.parameters.is_none() {
-                        self.parameters = InbandParameterSets::from_config(config);
+                        self.parameters =
+                            InbandParameterSets::from_config_with(config, &mut record);
                     }
                     if let Some(sets) = &mut self.parameters
                         && let Some(updated) = sets
-                            .observe(config, &unit)
+                            .observe_with(config, &unit, record)
                             .ctx(Mp4AdapterError::DecodeVideoSample, sample_context)?
                         && !self
                             .inband_config
@@ -524,13 +546,16 @@ impl SelectedTrack {
                     {
                         self.inband_config = Some(Arc::new(updated));
                         emit_config = true;
+                        if let Some(batch) = output {
+                            batch.published = true;
+                        }
                     }
                 }
                 // A sync flag is a container claim. Inter pictures and
                 // show-existing instructions cannot become restart points.
                 let is_key = unit.is_random_access_with_hint(
                     sample.is_sync
-                        && flags_explicit
+                        && context.flags_explicit
                         && matches!(codec, VideoCodecCommon::AVC | VideoCodecCommon::HEVC),
                 );
                 let frame_type = if is_key {
@@ -1134,10 +1159,13 @@ impl DemuxTracks {
         let frames = track.build_frame(
             raw,
             fs.sample,
-            fs.flags_explicit,
             self.timeline_shift_ns.unwrap_or_default(),
-            senc_entry,
-            from_fragment,
+            SampleContext {
+                flags_explicit: fs.flags_explicit,
+                from_fragment,
+                senc_entry,
+                parameter_output: None,
+            },
         )?;
         if let Some(alternates) = alternates
             && !alternates.is_empty()

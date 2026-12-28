@@ -27,7 +27,10 @@ use crate::{
 mod tracks;
 use tracks::IndexedTracks;
 pub(crate) use tracks::{DemuxTracks, PendingFragment, SampleTrace, validate_cmaf_audio};
-pub use tracks::{InterpretedSample, SampleInterpreter, declared_duration};
+pub use tracks::{
+    InterpretedSample, ParameterChange, ParameterSnapshot, SampleInterpreter, SampleParameters,
+    declared_duration,
+};
 
 pub(crate) const MAX_IN_MEMORY_BOX_BYTES: u64 = 512 * 1024 * 1024;
 

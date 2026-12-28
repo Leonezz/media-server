@@ -36,8 +36,9 @@ pub mod model;
 #[path = "lineage.rs"]
 mod resolve;
 pub use index::analyzers;
+pub use index::parameters::{ParameterChange, ParameterOutcome, ParameterPhase};
 pub use index::references::{
-    DecoderParameters, ParameterActivation, ParameterDeclaration, ParameterKind,
+    DecoderParameters, ParameterActivation, ParameterCoverage, ParameterDeclaration, ParameterKind,
 };
 pub use index::video::record_preview_compatible;
 pub use ingest::SampleFraming;

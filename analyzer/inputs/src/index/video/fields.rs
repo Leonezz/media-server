@@ -39,7 +39,11 @@ struct Field {
 
 /// An access unit containing exactly one coded field can start or finish
 /// a pair. A complete frame or a pair in one sample takes the ordinary path.
-fn layout(record: RecordContext<'_>, parameters: Option<&ParameterTimeline>) -> Option<Coding> {
+fn layout(
+    record: RecordContext<'_>,
+    parameters: Option<&ParameterTimeline>,
+    references: &mut ReferenceIndex,
+) -> Option<Coding> {
     let frame = record.frame;
     if !record.sample
         || frame.is_corrupted
@@ -68,9 +72,8 @@ fn layout(record: RecordContext<'_>, parameters: Option<&ParameterTimeline>) -> 
             kind if kind.is_vcl() => return None,
             _ => continue,
         }
-        let sets = parameters
-            .at_frame(unit.frame_id, unit.byte_range.start)
-            .avc();
+        let snapshot = parameters.snapshot(unit.frame_id, unit.byte_range.start)?;
+        let sets = snapshot.sets.avc();
         if !sets.may_contain_fields() {
             return None;
         }
@@ -79,12 +82,20 @@ fn layout(record: RecordContext<'_>, parameters: Option<&ParameterTimeline>) -> 
         let Ok(bytes) = record.source.slice_bytes(unit.byte_range.clone()) else {
             return None;
         };
-        let Ok((header, _)) = sets.parse_slice(&bytes) else {
+        let Ok((header, sps)) = sets.parse_slice(&bytes) else {
             return None;
         };
         if header.field_pic_flag != Some(true) {
             return Some(Coding::Complete);
         }
+        // A successfully parsed field remains a local selection even if
+        // the complementary field never arrives or the picture later fails.
+        references.select_avc(
+            unit.id,
+            snapshot,
+            header.pic_parameter_set_id,
+            sps.seq_parameter_set_id,
+        );
         if let Some(first) = &mut field {
             if first.ends_sequence {
                 return None;
@@ -136,7 +147,8 @@ impl Pending {
         }
         // avc3 can publish a derived configuration just before this field.
         // Require the link back to the first field, not merely the same
-        // sample description or a newer generation number.
+        // sample description or a newer generation number. Source units
+        // are optional evidence and never a condition for pairing.
         sample
             .configuration
             .and_then(|id| graph.configuration(id))
@@ -145,7 +157,6 @@ impl Pending {
                     && c.record == sample.record
                     && c.previous.is_some()
                     && c.previous == self.sample.configuration
-                    && !c.units.is_empty()
                     && Some(c.generation) == generation
                     && c.generation
                         .checked_sub(1)
@@ -237,7 +248,8 @@ impl Fields {
             return None;
         }
         let previous = self.0.remove(&track);
-        let current = layout(record, parameters).zip(graph.sample_for_record(frame.id).copied());
+        let current =
+            layout(record, parameters, references).zip(graph.sample_for_record(frame.id).copied());
         let Some((coding, mut sample)) = current else {
             if let Some(open) = previous {
                 open.reject(references, graph);

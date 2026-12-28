@@ -583,6 +583,7 @@ impl Mp4Stream {
                         packets: vec![init],
                         frame,
                     },
+                    None,
                 )?;
             }
             let table = &trak.mdia.minf.stbl;
@@ -1049,6 +1050,7 @@ impl Mp4Stream {
                                 frame,
                                 packets: packets.clone(),
                             },
+                            None,
                         )?;
                     }
                     let frame_id = self.indexer.push(
@@ -1061,6 +1063,7 @@ impl Mp4Stream {
                             frame: parsed.frame,
                             packets,
                         },
+                        parsed.parameters,
                     )?;
                     let record = draft
                         .container_configs

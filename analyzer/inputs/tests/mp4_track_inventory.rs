@@ -531,11 +531,7 @@ fn single_video_file(entry: SampleEntry, samples: &[&[u8]]) -> analyzer_inputs::
     video_file(entry, samples, |_| {})
 }
 
-#[test]
-fn rejected_avc3_samples_keep_syntax_without_installing_their_sps() {
-    use analyzer_inputs::{DecoderParameters, ParameterKind, SampleFraming};
-    use codec_common::video::VideoConfig;
-
+fn avc3_fixture() -> (SampleEntry, Sps, Pps, Bytes) {
     // Reference resolution needs a complete slice header and its matching sets.
     let units = wire_codec::nalu::split_annexb_nalus(Bytes::from_static(include_bytes!(
         "../../decode/tests/avc_cavlc.h264"
@@ -543,9 +539,9 @@ fn rejected_avc3_samples_keep_syntax_without_installing_their_sps() {
     let [sps, pps, idr_nal, ..] = units.as_slice() else {
         panic!("expected SPS, PPS and IDR")
     };
-    let mut sps = Sps::try_from(&NalUnit::decode_exact(sps.clone()).unwrap()).unwrap();
+    let sps = Sps::try_from(&NalUnit::decode_exact(sps.clone()).unwrap()).unwrap();
     let pps = NalUnit::decode_exact(pps.clone()).unwrap();
-    let mut pps = Pps::try_from((ChromaFormatIdc::Chroma420, &pps)).unwrap();
+    let pps = Pps::try_from((ChromaFormatIdc::Chroma420, &pps)).unwrap();
     let entry = SampleEntry::Avc {
         kind: AvcSampleEntryKind::Avc3,
         visual: VisualSampleEntryHeader::new(64, 64),
@@ -557,13 +553,25 @@ fn rejected_avc3_samples_keep_syntax_without_installing_their_sps() {
         btrt: None,
         visual_ext: Default::default(),
     };
+    (entry, sps, pps, idr_nal.clone())
+}
+
+fn prefixed(nal: &[u8]) -> Vec<u8> {
+    [(nal.len() as u32).to_be_bytes().as_slice(), nal].concat()
+}
+
+#[test]
+fn rejected_avc3_samples_keep_syntax_without_installing_their_sps() {
+    use analyzer_inputs::{DecoderParameters, ParameterKind, SampleFraming};
+    use codec_common::video::VideoConfig;
+
+    let (entry, mut sps, mut pps, idr_nal) = avc3_fixture();
     let original_level = sps.level_idc;
     sps.level_idc += 1;
     let replacement = sps.try_to_nalu().unwrap().encode_to_bytes().unwrap();
     pps.pic_init_qp_minus26 += 1;
     let update = pps.try_to_nalu().unwrap().encode_to_bytes().unwrap();
-    let prefixed = |nal: &[u8]| [(nal.len() as u32).to_be_bytes().as_slice(), nal].concat();
-    let idr = prefixed(idr_nal);
+    let idr = prefixed(&idr_nal);
     let next = [prefixed(&update), idr.clone()].concat();
     // One truncated length and one fully delimited but invalid PPS. Neither
     // sample commits the complete SPS that precedes the error.
@@ -633,7 +641,7 @@ fn rejected_avc3_samples_keep_syntax_without_installing_their_sps() {
         let (_, indexed) = session
             .avc_decoder_parameters(restored.id)
             .unwrap()
-            .parse_slice(idr_nal)
+            .parse_slice(&idr_nal)
             .unwrap();
         assert_eq!(active.level_idc, original_level);
         assert_eq!(indexed.level_idc, active.level_idc);
@@ -656,9 +664,8 @@ fn rejected_avc3_samples_keep_syntax_without_installing_their_sps() {
     );
 }
 
-#[test]
-fn rejected_hev1_sps_is_inspectable_and_only_the_retry_installs_it() {
-    use analyzer_inputs::{DecoderParameters, Inputs, ParameterKind, SampleFraming};
+fn hev1_fixture() -> (SampleEntry, Bytes, Bytes) {
+    use analyzer_inputs::{Inputs, SampleFraming};
     use codec_hevc::params::{HevcSps, HevcSpsId};
     use mp4_formats::boxes::HevcSampleEntryKind;
 
@@ -689,7 +696,19 @@ fn rejected_hev1_sps_is_inspectable_and_only_the_retry_installs_it() {
     .encode_to_bytes()
     .unwrap();
     assert_eq!(source.sample_nalu_length_size(source.frames[1].id), Some(4));
-    let valid = [(sps.len() as u32).to_be_bytes().as_slice(), &sps].concat();
+    let idr = source
+        .source
+        .slice_bytes(source.frames[1].payload_range.clone())
+        .unwrap();
+    (entry, sps, idr)
+}
+
+#[test]
+fn rejected_hev1_sps_is_inspectable_and_only_the_retry_installs_it() {
+    use analyzer_inputs::{DecoderParameters, ParameterKind};
+
+    let (entry, sps, _) = hev1_fixture();
+    let valid = prefixed(&sps);
     let failed = [valid.as_slice(), &[0, 0]].concat();
     let session = single_video_file(entry, &[&failed, &valid]);
     let mut samples = session
@@ -719,6 +738,15 @@ fn video_file(
     samples: &[&[u8]],
     edit: impl FnOnce(&mut SampleTableBox),
 ) -> analyzer_inputs::AnalysisSession {
+    let (movie, payload) = video_layout(entry, samples, edit);
+    analyzer_inputs::Inputs::from_bytes("video.mp4", build_mp4(&movie, &payload), None).unwrap()
+}
+
+fn video_layout(
+    entry: SampleEntry,
+    samples: &[&[u8]],
+    edit: impl FnOnce(&mut SampleTableBox),
+) -> (MovieBox, Vec<u8>) {
     let duration = samples.len() as u64 * 40;
     let payload = samples.concat();
     let mut movie = MovieBox {
@@ -750,7 +778,533 @@ fn video_file(
     for pos in &mut movie.tracks[0].mdia.minf.stbl.stco.offsets {
         *pos += offset as u64;
     }
-    analyzer_inputs::Inputs::from_bytes("video.mp4", build_mp4(&movie, &payload), None).unwrap()
+    (movie, payload)
+}
+
+mod parameter_batches {
+    use analyzer_inputs::{
+        AnalysisSession, DecoderParameters, FrameId, Inputs, MediaFrame, ParameterKind,
+        ParameterOutcome, ParameterPhase, SampleFraming,
+    };
+    use codec_common::video::VideoConfig;
+    use codec_hevc::{hvcc::HevcDecoderConfigurationRecord, slice::HevcParameterSets};
+    use media_core::sample::SamplePayload;
+
+    use super::*;
+
+    fn samples(session: &AnalysisSession) -> Vec<&MediaFrame> {
+        session
+            .frames
+            .iter()
+            .filter(|frame| {
+                session
+                    .mp4_record(frame.id)
+                    .is_some_and(|r| r.clock().is_some())
+            })
+            .collect()
+    }
+
+    fn config(session: &AnalysisSession, frame: FrameId) -> &VideoConfig {
+        let media_core::MediaFrame::VideoConfig { config, .. } = session.mp4_config(frame).unwrap()
+        else {
+            panic!("expected a video configuration");
+        };
+        config
+    }
+
+    // Width stays constant. The new description and an in-band update
+    // together produce just one decoder configuration on the second sample.
+    fn switched(
+        first: SampleEntry,
+        second: SampleEntry,
+        idr: &[u8],
+        prefix: &[u8],
+    ) -> AnalysisSession {
+        let combined = [prefixed(prefix).as_slice(), idr].concat();
+        let session = video_file(first, &[idr, &combined, idr], |table| {
+            table.stsd.entries.push(second);
+            table.stsc.entries = [1, 2]
+                .map(|n| StscEntry {
+                    first_chunk: NonZeroU32::new(n).unwrap(),
+                    samples_per_chunk: 1,
+                    sample_description_index: NonZeroU32::new(n).unwrap(),
+                })
+                .into();
+            table.stco.offsets = vec![0, idr.len() as u64, (idr.len() + combined.len()) as u64];
+        });
+        let frames = samples(&session);
+        assert_eq!(frames.len(), 3);
+        for (frame, expected) in frames.iter().zip([1, 2, 2]) {
+            assert_eq!(session.sample_nalu_length_size(frame.id), Some(4));
+            let record = session.mp4_record(frame.id).unwrap();
+            assert_eq!(record.source.description_index, expected);
+            if expected == 2 {
+                let selected = session.mp4_record(record.config.unwrap()).unwrap();
+                assert_eq!(selected.source.payload, SamplePayload::InBand);
+                assert_eq!(selected.source.description_index, expected);
+            }
+        }
+        session
+    }
+
+    #[test]
+    fn avc3_switch_combines_the_selected_sps_with_the_inband_pps() {
+        let (entry, mut sps, mut pps, idr) = avc3_fixture();
+        let mut second = entry.clone();
+        let SampleEntry::Avc { avcc, .. } = &mut second else {
+            unreachable!()
+        };
+        let initial = sps.level_idc;
+        sps.level_idc += 1;
+        *avcc = AvcDecoderConfigurationRecord::try_from((&sps, &pps))
+            .unwrap()
+            .encode_to_bytes()
+            .unwrap();
+        pps.pic_init_qp_minus26 += 1;
+        let update = pps.try_to_nalu().unwrap().encode_to_bytes().unwrap();
+        let session = switched(entry, second, &prefixed(&idr), &update);
+        let frames = samples(&session);
+        // The replacement starts from stsd[2], so no part of the previous
+        // description can be reached through the configuration chain.
+        let configs = session.presentation().configurations();
+        assert_eq!(configs.len(), 2);
+        assert_eq!(configs[1].previous, None);
+        let record = session
+            .mp4_description(frames[1].id)
+            .unwrap()
+            .record
+            .clone()
+            .unwrap();
+        let pps = session.sub_unit(frames[1].sub_units[0]).unwrap();
+        let spans: Vec<_> = session
+            .configuration_spans(configs[1].id)
+            .map(|s| s.range)
+            .collect();
+        assert_eq!(spans, [record, pps.byte_range.clone()]);
+        for (frame, level) in frames.iter().zip([initial, sps.level_idc, sps.level_idc]) {
+            let VideoConfig::H264(actual) = config(&session, frame.id) else {
+                unreachable!()
+            };
+            let record = actual.avc_decoder_configuration_record.as_ref().unwrap();
+            assert_eq!(
+                record.sequence_parameter_sets[0].parameter_set.level_idc,
+                level
+            );
+            let sets = session.avc_decoder_parameters(frame.id).unwrap();
+            assert_eq!(sets.parse_slice(&idr).unwrap().1.level_idc, level);
+            let slice = session.picture_references(frame.id).unwrap().slices[0].sub_unit_id;
+            let selected = session.parameter_activation(slice).unwrap();
+            let description = selected.sps.unwrap();
+            assert_eq!(
+                description.frame,
+                session.mp4_record(frame.id).unwrap().config.unwrap()
+            );
+            assert_eq!(description.ordinal, 0);
+            if frame.id != frames[0].id {
+                assert_eq!(selected.pps.unwrap().unit, Some(frames[1].sub_units[0]));
+                assert_eq!(sets.decoder_ebsp(0).unwrap().1, &update[1..]);
+            }
+        }
+    }
+
+    #[test]
+    fn hev1_switch_uses_the_selected_base_layer_even_with_an_unrelated_prefix_sps() {
+        let (entry, update, idr) = hev1_fixture();
+        let mut second = entry.clone();
+        let SampleEntry::Hevc { hvcc, .. } = &mut second else {
+            unreachable!()
+        };
+        let mut cfg = HevcDecoderConfigurationRecord::decode_exact(hvcc.clone()).unwrap();
+        // Change only base_layer_internal_flag in the source VPS, retaining
+        // all extension bytes beyond the fields exposed by the typed header.
+        let mut vps = cfg.arrays[0].nalus[0].to_vec();
+        vps[2] ^= 0x08;
+        cfg.arrays[0].nalus[0] = vps.into();
+        *hvcc = cfg.encode_to_bytes().unwrap();
+        let session = switched(entry, second, &idr, &update);
+        for (frame, internal) in samples(&session).iter().zip([true, false, false]) {
+            let VideoConfig::Hevc(actual) = config(&session, frame.id) else {
+                unreachable!()
+            };
+            let sets = HevcParameterSets::from_hvcc(actual.hvcc.as_ref().unwrap());
+            let active = sets.decoder_parameters(0).unwrap();
+            let indexed = session.hevc_decoder_parameters(frame.id).unwrap();
+            assert_eq!(active.base_layer.present(), internal);
+            assert_eq!(indexed.vps, active.vps);
+            assert_eq!(indexed.base_layer, active.base_layer);
+            let slice = session.picture_references(frame.id).unwrap().slices[0].sub_unit_id;
+            let vps = session.parameter_activation(slice).unwrap().vps.unwrap();
+            assert_eq!(
+                vps.frame,
+                session.mp4_record(frame.id).unwrap().config.unwrap()
+            );
+            assert_eq!(vps.ordinal, 0);
+        }
+    }
+
+    #[test]
+    fn avc3_dependencies_follow_install_order_but_retain_the_original_nal_indices() {
+        let (entry, mut sps, mut pps, idr) = avc3_fixture();
+        sps.seq_parameter_set_id = 1;
+        pps.pic_parameter_set_id = 1;
+        pps.seq_parameter_set_id = 1;
+        let sps = sps.try_to_nalu().unwrap().encode_to_bytes().unwrap();
+        let pps = pps.try_to_nalu().unwrap().encode_to_bytes().unwrap();
+        let idr = prefixed(&idr);
+        for (first, second, sps_index) in [(&sps, &pps, 0), (&pps, &sps, 1)] {
+            let update = [prefixed(first), prefixed(second), idr.clone()].concat();
+            let session = single_video_file(entry.clone(), &[&idr, &update, &idr]);
+            let frames = samples(&session);
+            let changed = frames[1];
+            let installed = session.parameter_declarations(changed.id).unwrap();
+            assert_eq!(installed.len(), 2);
+            for (declaration, (kind, index)) in installed.iter().zip([
+                (ParameterKind::Sps, sps_index),
+                (ParameterKind::Pps, 1 - sps_index),
+            ]) {
+                assert_eq!((declaration.kind, declaration.id), (kind, 1));
+                assert_eq!(declaration.ordinal, index);
+                assert_eq!(declaration.unit, Some(changed.sub_units[index]));
+            }
+            for frame in &frames[1..] {
+                let sets = session.avc_decoder_parameters(frame.id).unwrap();
+                assert_eq!(sets.decoder_ebsp(1), Some((&sps[1..], &pps[1..])));
+            }
+        }
+    }
+
+    #[test]
+    fn avc1_keeps_an_inband_pps_inspectable_without_installing_it() {
+        let (mut entry, _, mut pps, idr) = avc3_fixture();
+        let SampleEntry::Avc { kind, .. } = &mut entry else {
+            unreachable!()
+        };
+        *kind = AvcSampleEntryKind::Avc1;
+        let original = pps.try_to_nalu().unwrap().encode_to_bytes().unwrap();
+        pps.pic_init_qp_minus26 += 1;
+        let replacement = pps.try_to_nalu().unwrap().encode_to_bytes().unwrap();
+        let idr = prefixed(&idr);
+        let sample = [prefixed(&replacement), idr.clone()].concat();
+        let session = single_video_file(entry, &[&idr, &sample, &idr]);
+        let frames = samples(&session);
+        let physical = session.sub_unit(frames[1].sub_units[0]).unwrap();
+        assert_eq!(
+            session.source.slice(physical.byte_range.clone()).unwrap(),
+            replacement.as_ref()
+        );
+        assert!(session.parameter_declarations(frames[1].id).is_none());
+        assert!(
+            !session
+                .parameter_changes(frames[1].id)
+                .iter()
+                .any(|c| c.outcome == ParameterOutcome::Installed)
+        );
+        let config_id = session.mp4_record(frames[0].id).unwrap().config.unwrap();
+        for frame in frames {
+            assert_eq!(
+                session.mp4_record(frame.id).unwrap().config,
+                Some(config_id)
+            );
+            let slice = session.picture_references(frame.id).unwrap().slices[0].sub_unit_id;
+            let owner = session.parameter_activation(slice).unwrap().pps.unwrap();
+            assert_eq!(owner.frame, config_id);
+            let sets = session.avc_decoder_parameters(frame.id).unwrap();
+            assert_eq!(sets.decoder_ebsp(0).unwrap().1, &original[1..]);
+        }
+    }
+
+    #[test]
+    fn omitted_pps_changes_keep_decoder_state_without_reusing_a_stale_declaration() {
+        use mp4_adapter::demux::SampleParameters;
+
+        let (entry, _, mut pps, idr) = avc3_fixture();
+        let idr = prefixed(&idr);
+        let original = pps.try_to_nalu().unwrap().encode_to_bytes().unwrap();
+        pps.pic_init_qp_minus26 += 1;
+        let replacement = pps.try_to_nalu().unwrap().encode_to_bytes().unwrap();
+        let mut sample = prefixed(&original).repeat(SampleParameters::MAX_CHANGES);
+        sample.extend(prefixed(&replacement));
+        sample.extend_from_slice(&idr);
+        let session = single_video_file(entry, &[&idr, &sample, &idr]);
+        let frames = samples(&session);
+        let changes = session.parameter_changes(frames[1].id);
+        assert_eq!(changes.len(), SampleParameters::MAX_CHANGES);
+        assert!(
+            changes
+                .iter()
+                .all(|c| c.outcome == ParameterOutcome::Unchanged)
+        );
+        let coverage = session.parameter_coverage();
+        assert_eq!(coverage.omitted_changes, 1);
+        assert_eq!(coverage.first_omitted_change, Some(frames[1].id));
+        assert!(!coverage.changes_complete());
+        assert_eq!(coverage.omitted_selections, 0);
+        assert_eq!(coverage.unresolved_selections, 2);
+
+        let old_slice = frames[0].sub_units[0];
+        let old_pps = session
+            .parameter_activation(old_slice)
+            .unwrap()
+            .pps
+            .unwrap();
+        let users = session.parameter_users(old_pps).unwrap();
+        assert_eq!(users.len(), 1);
+        assert_eq!(users[0], old_slice);
+        for frame in &frames[1..] {
+            let slice = session.picture_references(frame.id).unwrap().slices[0].sub_unit_id;
+            let selected = session.parameter_selection(slice).unwrap();
+            assert!(selected.pps.is_none());
+            assert_eq!(session.parameter_activation(slice), Some(selected));
+            let sets = session.avc_decoder_parameters(frame.id).unwrap();
+            assert_eq!(sets.decoder_ebsp(0).unwrap().1, &replacement[1..]);
+        }
+    }
+
+    #[test]
+    fn omitted_tail_preserves_the_prefix_owner_of_the_current_picture() {
+        use mp4_adapter::demux::SampleParameters;
+
+        let (entry, _, mut pps, idr) = avc3_fixture();
+        let idr = prefixed(&idr);
+        pps.pic_init_qp_minus26 += 1;
+        let prefix = pps.try_to_nalu().unwrap().encode_to_bytes().unwrap();
+        pps.pic_init_qp_minus26 += 1;
+        let tail = pps.try_to_nalu().unwrap().encode_to_bytes().unwrap();
+        let mut sample = prefixed(&prefix).repeat(SampleParameters::MAX_CHANGES);
+        sample.extend_from_slice(&idr);
+        sample.extend(prefixed(&tail));
+        let session = single_video_file(entry, &[&idr, &sample, &idr]);
+        let frames = samples(&session);
+        let coverage = session.parameter_coverage();
+        assert_eq!(coverage.omitted_changes, 1);
+        assert_eq!(coverage.first_omitted_change, Some(frames[1].id));
+        assert_eq!(coverage.unresolved_selections, 1);
+        let prefix_unit = frames[1].sub_units[0];
+        let configs = session.presentation().configurations();
+        assert_eq!(configs.len(), 3);
+        assert_eq!(configs[1].units, [prefix_unit]);
+        assert!(configs[2].units.is_empty());
+        for (frame, pps, unit) in [
+            (frames[1], prefix, Some(prefix_unit)),
+            (frames[2], tail, None),
+        ] {
+            let slice = session.picture_references(frame.id).unwrap().slices[0].sub_unit_id;
+            let active = session.parameter_activation(slice).unwrap();
+            if let Some(unit) = unit {
+                assert_eq!(active.pps.unwrap().unit, Some(unit));
+            } else {
+                assert!(active.pps.is_none());
+            }
+            let sets = session.avc_decoder_parameters(frame.id).unwrap();
+            assert_eq!(sets.decoder_ebsp(0).unwrap().1, &pps[1..]);
+        }
+    }
+
+    #[test]
+    fn restored_pps_is_selected_without_publishing_a_spurious_configuration() {
+        let (entry, _, mut pps, idr) = avc3_fixture();
+        let idr = prefixed(&idr);
+        let encode = |pps: &Pps| prefixed(&pps.try_to_nalu().unwrap().encode_to_bytes().unwrap());
+        let a = encode(&pps);
+        pps.pic_init_qp_minus26 += 1;
+        let b = encode(&pps);
+        pps.pic_init_qp_minus26 += 1;
+        let c = encode(&pps);
+        let restored = [b, a, idr.clone()].concat();
+        let replaced = [c, idr.clone()].concat();
+        let session = single_video_file(entry, &[&idr, &restored, &replaced]);
+        let frames = samples(&session);
+        let config_id = |i: usize| session.mp4_record(frames[i].id).unwrap().config.unwrap();
+        assert_eq!(config_id(0), config_id(1));
+        assert_ne!(config_id(1), config_id(2));
+        let changes = session.parameter_changes(frames[1].id);
+        assert_eq!(changes.len(), 2);
+        assert!(
+            changes
+                .iter()
+                .all(|c| c.outcome == ParameterOutcome::Installed)
+        );
+        for (frame, index) in [(frames[1], 1), (frames[2], 0)] {
+            let slice = session.picture_references(frame.id).unwrap().slices[0].sub_unit_id;
+            let selected = session.parameter_activation(slice).unwrap().pps.unwrap();
+            assert_eq!(selected.unit, Some(frame.sub_units[index]));
+        }
+        let configs = session.presentation().configurations();
+        assert_eq!(configs.len(), 2);
+        assert_eq!(configs[1].units, [frames[2].sub_units[0]]);
+        assert!(session.parameter_coverage().changes_complete());
+    }
+
+    #[test]
+    fn a_later_mdat_can_claim_a_tail_without_rewriting_the_published_snapshot() {
+        use analyzer_inputs::{
+            ByteSource, SessionBuilder, SessionOrigin, formats,
+            ingest::{
+                IngestDraft,
+                mp4::{Mp4Stream, push_box},
+            },
+        };
+        use mp4_formats::header::parse_child_boxes;
+
+        let (entry, _, mut pps, idr) = avc3_fixture();
+        let idr = prefixed(&idr);
+        pps.pic_init_qp_minus26 += 1;
+        let pps = prefixed(&pps.try_to_nalu().unwrap().encode_to_bytes().unwrap());
+        let first = [idr.clone(), pps].concat();
+        let first_box = encode_raw_box(FourCC::MDAT, &first).unwrap();
+        let (movie, _) = video_layout(entry, &[&first, &idr], |table| {
+            table.stsc.entries[0].samples_per_chunk = 1;
+            table.stco.offsets = vec![0, first_box.len() as u64];
+        });
+        let mut wire = build_mp4(&movie, &first).to_vec();
+        wire.extend(encode_raw_box(FourCC::MDAT, &idr).unwrap());
+        let wire = Bytes::from(wire);
+        let full = Inputs::from_bytes("whole.mp4", wire.clone(), None).unwrap();
+        let mut builder = SessionBuilder::new(formats::MP4, SessionOrigin::LiveTransport);
+        let mut stream = Mp4Stream::default();
+        let mut draft = IngestDraft::default();
+        let mut snapshots = Vec::new();
+        let mut start = 0;
+        for child in parse_child_boxes(wire.clone()).unwrap() {
+            let end = start + child.encode_to_bytes().unwrap().len();
+            let source = ByteSource::from_bytes("live", wire.slice(..end));
+            let kind = child.header.box_type;
+            let id = push_box(&mut draft, kind.0, start..end, 0);
+            stream
+                .index_box(&mut draft, &source, id, None, &mut ())
+                .unwrap();
+            if kind == FourCC::MDAT {
+                snapshots.push(builder.snapshot_appended(source, &mut draft).unwrap());
+            }
+            start = end;
+        }
+        let [before, after] = snapshots.as_slice() else {
+            panic!("expected two mdats")
+        };
+        let earlier = samples(before);
+        assert_eq!(earlier.len(), 1);
+        let tail = earlier[0].sub_units[1];
+        let declaration = before.parameter_declarations(earlier[0].id).unwrap()[0];
+        assert_eq!(declaration.unit, Some(tail));
+        assert!(before.parameter_users(declaration).is_none());
+        assert!(before.presentation().action_for_unit(tail).is_none());
+        assert_eq!(before.presentation().configurations().len(), 1);
+        let second = samples(after)[1];
+        let slice = second.sub_units[0];
+        assert_eq!(
+            after.parameter_activation(slice).unwrap().pps,
+            Some(declaration)
+        );
+        assert_eq!(
+            after.parameter_activation(slice),
+            full.parameter_activation(slice)
+        );
+        assert!(
+            after
+                .parameter_users(declaration)
+                .unwrap()
+                .iter()
+                .copied()
+                .eq([slice])
+        );
+        assert_eq!(
+            after.presentation().action_for_unit(tail).unwrap().record,
+            second.id
+        );
+        assert!(
+            after
+                .presentation()
+                .configurations()
+                .iter()
+                .eq(full.presentation().configurations().iter())
+        );
+    }
+
+    #[test]
+    fn consecutive_tails_resolve_to_the_pps_from_the_previous_sample() {
+        let (entry, _, mut pps, idr) = avc3_fixture();
+        let idr = prefixed(&idr);
+        let mut tail = || {
+            pps.pic_init_qp_minus26 += 1;
+            let nal = pps.try_to_nalu().unwrap().encode_to_bytes().unwrap();
+            [idr.clone(), prefixed(&nal)].concat()
+        };
+        let session = single_video_file(entry, &[&idr, &tail(), &tail(), &idr]);
+        let frames = samples(&session);
+        let configs = session.presentation().configurations();
+        assert_eq!(configs.len(), 3);
+        for i in [1, 2] {
+            let pps = session.sub_unit(frames[i].sub_units[1]).unwrap();
+            let [change] = session.parameter_changes(frames[i].id) else {
+                panic!("one tail change expected")
+            };
+            assert_eq!(change.phase, ParameterPhase::Tail);
+            assert_eq!(change.outcome, ParameterOutcome::Installed);
+            assert_eq!(change.unit, Some(pps.id));
+            assert_eq!(change.ordinal, 1);
+            let slice = frames[i + 1].sub_units[0];
+            let active = session.parameter_activation(slice).unwrap();
+            assert_eq!(active.pps.unwrap().unit, Some(pps.id));
+            let spans: Vec<_> = session
+                .configuration_spans(configs[i].id)
+                .map(|s| s.range)
+                .collect();
+            assert_eq!(spans, std::slice::from_ref(&pps.byte_range));
+        }
+    }
+
+    #[test]
+    fn moving_a_pps_across_the_sample_boundary_preserves_the_complementary_fields() {
+        let bytes = Bytes::from_static(include_bytes!("../../decode/tests/paff-pps.mp4"));
+        let before = Inputs::from_bytes("prefix.mp4", bytes.clone(), None).unwrap();
+        let fields = samples(&before);
+        let pps = before.sub_unit(fields[1].sub_units[0]).unwrap();
+        let moved = u32::try_from(pps.byte_range.end - fields[1].payload_range.start).unwrap();
+        assert_eq!(moved, 10);
+        // Keep every byte in mdat intact. Move the leading length-prefixed
+        // PPS of field two to the end of field one using only two stsz rows.
+        let at = bytes
+            .windows(4)
+            .position(|tag| tag == FourCC::STSZ.0)
+            .unwrap()
+            + 4;
+        let (mut table, _) = SampleSizeBox::decode_prefix(bytes.slice(at..)).unwrap();
+        let SampleSizeMode::Variable(sizes) = &mut table.mode else {
+            unreachable!()
+        };
+        sizes[0] += moved;
+        sizes[1] -= moved;
+        let table = table.encode_to_bytes().unwrap();
+        let mut modified = bytes.to_vec();
+        modified[at..at + table.len()].copy_from_slice(&table);
+        let after = Inputs::from_bytes("tail.mp4", modified.into(), None).unwrap();
+        let shifted = samples(&after);
+        assert_eq!(shifted.len(), fields.len());
+        for (old, new) in fields.iter().zip(&shifted) {
+            assert_eq!(
+                before.mp4_record(old.id).unwrap().source.generation,
+                after.mp4_record(new.id).unwrap().source.generation
+            );
+            assert!(config(&before, old.id).same_decoder_config(config(&after, new.id)));
+        }
+        let graph = after.presentation();
+        assert_eq!(graph.pictures().len(), 2);
+        assert_eq!(graph.displays().len(), 2);
+        let (pairs, unpaired) = shifted.as_chunks::<2>();
+        assert!(unpaired.is_empty());
+        for pair in pairs {
+            assert_eq!(graph.continuation_of(pair[1]), Some(pair[0].id));
+            assert_eq!(
+                after.picture_references(pair[0].id).unwrap().slices.len(),
+                2
+            );
+        }
+        let spans: Vec<_> = after
+            .configuration_spans(graph.configurations()[1].id)
+            .map(|s| s.range)
+            .collect();
+        assert_eq!(spans, std::slice::from_ref(&pps.byte_range));
+    }
 }
 
 #[test]

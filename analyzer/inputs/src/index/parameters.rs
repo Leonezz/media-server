@@ -1,10 +1,13 @@
-//! Slice context in decoding order. An in-band parameter set becomes visible
-//! at its end, including to following NALs in the same access unit. Container
-//! sequence headers replace a track's set of IDs. RTP updates only the supplied IDs.
+//! Slice context in decoding order. Ordinary NALs change state at the end
+//! of their bytes. For interpreted MP4 samples the codec supplies both
+//! the processing order and the current/deferred boundaries.
+
+pub(crate) mod mp4;
 
 use crate::index::BuiltinSession;
 use std::sync::{Arc, LazyLock};
 
+use codec_common::video::{ParameterEffect, ParameterKey, ParameterKind as SlotKind};
 use codec_h264::{
     avc_decoder_configuration_record::AvcDecoderConfigurationRecord, nalu_type::NALUType,
     slice::AvcParameterSets,
@@ -53,12 +56,7 @@ pub(crate) fn is_parameter_unit(kind: &SubUnitKind) -> bool {
         SubUnitKind::Tagged {
             schema: crate::units::H264_NALU,
             code: nal_type,
-        } => {
-            matches!(
-                NALUType::try_from(nal_type),
-                Ok(NALUType::SPS | NALUType::PPS)
-            )
-        }
+        } => NALUType::try_from(nal_type).is_ok_and(|kind| kind.parameter_kind().is_some()),
         SubUnitKind::Tagged {
             schema: crate::units::HEVC_NALU,
             code: nal_type,
@@ -75,23 +73,50 @@ pub enum ParameterKind {
     Pps,
 }
 
-impl ParameterKind {
-    fn avc(kind: NALUType) -> Self {
+impl From<SlotKind> for ParameterKind {
+    fn from(kind: SlotKind) -> Self {
         match kind {
-            NALUType::SPS => Self::Sps,
-            NALUType::PPS => Self::Pps,
-            _ => unreachable!("only a stored parameter set can be committed"),
+            SlotKind::Vps => Self::Vps,
+            SlotKind::Sps => Self::Sps,
+            SlotKind::Pps => Self::Pps,
         }
     }
+}
 
-    fn hevc(kind: HevcNaluType) -> Self {
-        match kind {
-            HevcNaluType::VpsNut => Self::Vps,
-            HevcNaluType::SpsNut => Self::Sps,
-            HevcNaluType::PpsNut => Self::Pps,
-            _ => unreachable!("only a stored parameter set can be committed"),
-        }
-    }
+/// The owner determines when an attempted change can affect a picture.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ParameterPhase {
+    Configuration,
+    Description,
+    /// An individual NAL, effective after its bytes.
+    InBand,
+    /// A batch applied before the current picture.
+    Prefix,
+    /// A batch applied after the current picture.
+    Tail,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ParameterOutcome {
+    Installed,
+    Unchanged,
+    Invalidated,
+    Rejected,
+    Ignored,
+}
+
+/// One decision in processing order. An invalidation names the slot it
+/// removed and the ordinal of the input that caused the removal.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+pub struct ParameterChange {
+    pub unit: Option<SubUnitId>,
+    pub ordinal: u32,
+    pub phase: ParameterPhase,
+    pub kind: ParameterKind,
+    pub id: Option<u8>,
+    pub outcome: ParameterOutcome,
 }
 
 /// A successful parameter installation within one session. A projected
@@ -103,34 +128,36 @@ pub struct ParameterDeclaration {
     pub unit: Option<SubUnitId>,
     pub kind: ParameterKind,
     pub id: u8,
-    /// Zero for an individual NAL, otherwise its zero-based position in the
-    /// projected list or configuration's NALs (SPS then PPS for avcC).
+    /// Zero for an individual NAL, otherwise its original position in the
+    /// sample, projected list or configuration (SPS then PPS for avcC).
     pub ordinal: usize,
 }
 
 /// Only the chain selected by this VCL. Never infer a VPS from an SPS ID.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize)]
 pub struct ParameterActivation {
     pub pps: Option<ParameterDeclaration>,
     pub sps: Option<ParameterDeclaration>,
     pub vps: Option<ParameterDeclaration>,
 }
 
+type Owners = imbl::HashMap<ParameterKey, ParameterDeclaration>;
+
 #[derive(Clone, Debug, Default)]
 pub(super) struct ParameterSnapshot {
     pub(super) sets: VideoParameters,
     // Copy-on-write slots travel with the codec snapshot. A selection may
     // only request IDs resolved by the parser using this exact snapshot.
-    slots: imbl::HashMap<(ParameterKind, u8), ParameterDeclaration>,
+    slots: Owners,
 }
 
 impl ParameterSnapshot {
     pub(super) fn activation(&self, pps: u8, sps: u8, vps: Option<u8>) -> ParameterActivation {
-        let owner = |kind, id| self.slots.get(&(kind, id)).copied();
+        let owner = |kind, id| self.slots.get(&ParameterKey::new(kind, id)).copied();
         ParameterActivation {
-            pps: owner(ParameterKind::Pps, pps),
-            sps: owner(ParameterKind::Sps, sps),
-            vps: vps.and_then(|id| owner(ParameterKind::Vps, id)),
+            pps: owner(SlotKind::Pps, pps),
+            sps: owner(SlotKind::Sps, sps),
+            vps: vps.and_then(|id| owner(SlotKind::Vps, id)),
         }
     }
 }
@@ -149,9 +176,36 @@ struct Position {
 pub(crate) struct ParameterTimeline {
     changes: imbl::OrdMap<(FrameId, usize), ParameterSnapshot>,
     declarations: imbl::HashMap<FrameId, SnapshotVec<ParameterDeclaration>>,
+    attempts: imbl::HashMap<FrameId, Arc<Vec<ParameterChange>>>,
+    retained: usize,
+    omitted: usize,
+    first_omitted: Option<FrameId>,
 }
 
+// Independent of the essential decoder snapshots. After exhaustion a
+// replaced slot loses its owner, never inheriting the previous version.
+const MAX_PARAMETER_CHANGES: usize = 65_536;
+
 impl ParameterTimeline {
+    pub(super) fn changes_for(&self, frame: FrameId) -> &[ParameterChange] {
+        self.attempts.get(&frame).map_or(&[], |v| v.as_slice())
+    }
+
+    pub(super) fn omitted(&self) -> usize {
+        self.omitted
+    }
+
+    pub(super) fn first_omitted(&self) -> Option<FrameId> {
+        self.first_omitted
+    }
+
+    fn omit(&mut self, frame: FrameId, count: usize) {
+        if count > 0 {
+            self.omitted = self.omitted.saturating_add(count);
+            self.first_omitted = Some(self.first_omitted.map_or(frame, |id| id.min(frame)));
+        }
+    }
+
     pub(super) fn declarations(
         &self,
         frame: FrameId,
@@ -208,25 +262,56 @@ impl ParameterTimeline {
         self.record_frame(frame, 0, ParameterSnapshot::default());
     }
 
-    fn install(
+    fn apply(
         &mut self,
         snapshot: &mut ParameterSnapshot,
         at: Position,
-        kind: ParameterKind,
-        id: u8,
+        phase: ParameterPhase,
+        effect: ParameterEffect,
     ) {
-        let declaration = ParameterDeclaration {
-            frame: at.frame,
-            unit: at.unit,
-            ordinal: at.ordinal,
-            kind,
-            id,
+        use ParameterEffect as E;
+        use ParameterOutcome as O;
+        let (kind, id, outcome) = match effect {
+            E::Installed(k) => (k.kind, Some(k.id), O::Installed),
+            E::Unchanged(k) => (k.kind, Some(k.id), O::Unchanged),
+            E::Invalidated(k) => (k.kind, Some(k.id), O::Invalidated),
+            E::Rejected { kind, id } => (kind, id, O::Rejected),
+            E::Ignored(kind) => (kind, None, O::Ignored),
         };
-        snapshot.slots.insert((kind, id), declaration);
-        self.declarations
-            .entry(at.frame)
-            .or_default()
-            .push(declaration);
+        let kind = ParameterKind::from(kind);
+        let ordinal = u32::try_from(at.ordinal).ok();
+        if let Some(ordinal) = ordinal.filter(|_| self.retained < MAX_PARAMETER_CHANGES) {
+            let changes = self.attempts.entry(at.frame).or_default();
+            Arc::make_mut(changes).push(ParameterChange {
+                unit: at.unit,
+                ordinal,
+                phase,
+                kind,
+                id,
+                outcome,
+            });
+            self.retained += 1;
+            if let E::Installed(key) = effect {
+                let declaration = ParameterDeclaration {
+                    frame: at.frame,
+                    unit: at.unit,
+                    ordinal: at.ordinal,
+                    kind,
+                    id: key.id,
+                };
+                snapshot.slots.insert(key, declaration);
+                self.declarations
+                    .entry(at.frame)
+                    .or_default()
+                    .push(declaration);
+                return;
+            }
+        } else {
+            self.omit(at.frame, 1);
+        }
+        if let E::Invalidated(key) | E::Installed(key) = effect {
+            snapshot.slots.remove(&key);
+        }
     }
 
     fn observe_avc(
@@ -240,8 +325,8 @@ impl ParameterTimeline {
             .cloned()
             .unwrap_or_default();
         let mut sets = next.sets.avc().clone();
-        if sets.try_observe_with(&nalu, |kind, id| {
-            self.install(&mut next, at, ParameterKind::avc(kind), id);
+        if sets.try_observe_with(&nalu, |effect| {
+            self.apply(&mut next, at, ParameterPhase::InBand, effect);
         })? {
             next.sets = VideoParameters::Avc(Arc::new(sets));
             self.record_frame(at.frame, at.after, next);
@@ -258,8 +343,8 @@ impl ParameterTimeline {
             .cloned()
             .unwrap_or_default();
         let mut sets = next.sets.hevc().clone();
-        if sets.observe_with(&nalu, |kind, id| {
-            self.install(&mut next, at, ParameterKind::hevc(kind), id);
+        if sets.observe_with(&nalu, |effect| {
+            self.apply(&mut next, at, ParameterPhase::InBand, effect);
         }) {
             next.sets = VideoParameters::Hevc(Arc::new(sets));
             self.record_frame(at.frame, at.after, next);
@@ -302,10 +387,10 @@ impl ParameterTimeline {
                 )
             })?;
             if is_avc {
-                if !matches!(
-                    bytes.first().map(|&b| NALUType::from_header_byte(b)),
-                    Some(NALUType::SPS | NALUType::PPS)
-                ) {
+                if !bytes
+                    .first()
+                    .is_some_and(|&b| NALUType::from_header_byte(b).parameter_kind().is_some())
+                {
                     continue;
                 }
                 trial.observe_avc(at, bytes).map_err(|error| {
@@ -376,12 +461,12 @@ impl ParameterTimeline {
             crate::units::AVC_DECODER_CONFIG => {
                 if let Ok(cfg) = AvcDecoderConfigurationRecord::decode_exact(bytes) {
                     let mut sets = next.sets.avc().clone();
-                    sets.update_from_avcc_with(&cfg, |kind, id, ordinal| {
-                        self.install(
+                    sets.update_from_avcc_with(&cfg, |ordinal, effect| {
+                        self.apply(
                             &mut next,
                             Position { ordinal, ..at },
-                            ParameterKind::avc(kind),
-                            id,
+                            ParameterPhase::Configuration,
+                            effect,
                         );
                     });
                     next.sets = VideoParameters::Avc(Arc::new(sets));
@@ -392,12 +477,12 @@ impl ParameterTimeline {
             crate::units::HEVC_DECODER_CONFIG => {
                 if let Ok(cfg) = HevcDecoderConfigurationRecord::decode_exact(bytes) {
                     let mut sets = next.sets.hevc().clone();
-                    sets.update_from_hvcc_with(&cfg, |kind, id, ordinal| {
-                        self.install(
+                    sets.update_from_hvcc_with(&cfg, |ordinal, effect| {
+                        self.apply(
                             &mut next,
                             Position { ordinal, ..at },
-                            ParameterKind::hevc(kind),
-                            id,
+                            ParameterPhase::Configuration,
+                            effect,
                         );
                     });
                     next.sets = VideoParameters::Hevc(Arc::new(sets));
@@ -522,6 +607,62 @@ mod tests {
                 assert!(chain.vps.is_none());
             }
         }
+    }
+
+    #[test]
+    fn exhausted_history_keeps_decoder_state_and_never_reuses_a_replaced_owner() {
+        let sps = [0x67, 0x42, 0, 0x1e, 0xda, 5, 7, 0xe4];
+        let pps = [0x68, 0xce, 0x3c, 0x80];
+        let mut timeline = ParameterTimeline {
+            retained: MAX_PARAMETER_CHANGES - 2,
+            ..Default::default()
+        };
+        let position = |id| Position {
+            frame: FrameId(id),
+            unit: Some(SubUnitId(id)),
+            ordinal: 0,
+            before: 0,
+            after: 1,
+        };
+        for (id, bytes) in [(0, &sps[..]), (1, &pps[..]), (2, &pps[..])] {
+            timeline
+                .observe_avc(position(id), Bytes::copy_from_slice(bytes))
+                .unwrap();
+        }
+        let prefix = timeline.clone();
+        let unchanged = prefix
+            .snapshot(FrameId(2), 1)
+            .unwrap()
+            .activation(0, 0, None);
+        assert_eq!(unchanged.pps.unwrap().frame, FrameId(1));
+        assert_eq!(unchanged.sps.unwrap().frame, FrameId(0));
+        let mut replacement = sps;
+        replacement[3] += 1;
+        timeline
+            .observe_avc(position(3), Bytes::copy_from_slice(&replacement))
+            .unwrap();
+        let current = timeline.snapshot(FrameId(3), 1).unwrap();
+        let chain = current.activation(0, 0, None);
+        assert_eq!(chain.pps, unchanged.pps);
+        assert_eq!(chain.sps, None);
+        assert_eq!(
+            current.sets.avc().decoder_ebsp(0).unwrap().0,
+            &replacement[1..]
+        );
+        assert_eq!(
+            prefix
+                .at_frame(FrameId(3), 1)
+                .avc()
+                .decoder_ebsp(0)
+                .unwrap()
+                .0,
+            &sps[1..]
+        );
+        assert_eq!(timeline.first_omitted(), Some(FrameId(2)));
+        assert_eq!(timeline.omitted(), 2);
+        assert_eq!(prefix.omitted(), 1);
+        assert!(timeline.declarations(FrameId(3)).is_none());
+        assert!(timeline.changes_for(FrameId(3)).is_empty());
     }
 
     #[test]
