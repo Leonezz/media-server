@@ -181,11 +181,11 @@ impl Av2FileValidator {
                 "AV2 file copy requires continuous video samples in one source clock".into(),
             ));
         }
-        let duration_ns =
-            crate::timeline::u_ticks_to_ns(u64::from(source.duration), source.timescale);
-        let duration = timing::video_duration(duration_ns)?.ok_or_else(|| {
-            Mp4AdapterError::InvalidSampleTable("AV2 video duration rounds to zero".into())
-        })?;
+        let duration = timing::VideoDuration::checked(
+            sample.dts_ns,
+            crate::timeline::video_duration_ns(source),
+        )?
+        .expect("nonzero source duration checked above");
         let size = u32::try_from(sample.payload.len()).map_err(|_| {
             Mp4AdapterError::InvalidSampleTable("video sample exceeds 4 GiB".into())
         })?;
@@ -282,6 +282,8 @@ impl Av2FileValidator {
             .as_ref()
             .map(|p| p.clock.clone())
             .unwrap_or_default();
+        let origin = clock.previous.map_or(sample.dts_ns, |p| p.0);
+        let duration = duration.ticks(origin, sample.dts_ns);
         let (dts_ticks, pts_ticks) = clock.advance(monotonic, sample.dts_ns, sample.pts_ns)?;
         Ok(PreparedFile {
             slot,

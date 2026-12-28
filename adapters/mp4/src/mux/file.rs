@@ -615,11 +615,13 @@ impl<W: Write + Seek> Mp4Muxer<W> {
         &mut self,
         info: &VideoFrameInfo,
         payload: &Bytes,
-        duration: Option<u32>,
         description: NonZeroU32,
     ) -> Mp4AdapterResult<()> {
         let dts_ns = info.timestamp.dts();
         let track_start_ns = self.video_first_dts_ns.unwrap_or(dts_ns);
+        let duration =
+            super::timing::VideoDuration::checked(dts_ns, info.timestamp.decode_duration_ns())?
+                .map(|duration| duration.ticks(track_start_ns, dts_ns));
         let pts_ticks = video_composition_tick(track_start_ns, info.timestamp.pts());
         let (dts_ticks, av2_clock) = if info.codec_id == VideoCodecCommon::AV2 {
             let dts = video_decode_tick(
@@ -670,7 +672,7 @@ impl<W: Write + Seek> Mp4Muxer<W> {
         self.writer.write_all(payload)?;
         self.video_first_dts_ns.get_or_insert(dts_ns);
         self.video_last_dts_ticks = record.dts_ticks;
-        self.video_cadence = self.video_cadence.after(dts_ns).0;
+        self.video_cadence = self.video_cadence.after(dts_ns, None).0;
         self.mdat_payload_bytes += u64::from(record.size);
         self.bytes_written = end;
         self.video_samples.push(record);
@@ -693,7 +695,6 @@ impl<W: Write + Seek> Mp4Muxer<W> {
         &mut self,
         info: &VideoFrameInfo,
         prepared: Prepared,
-        duration: Option<u32>,
     ) -> Mp4AdapterResult<()> {
         let Prepared {
             payload,
@@ -712,7 +713,7 @@ impl<W: Write + Seek> Mp4Muxer<W> {
         } else {
             self.video_active_desc_index
         };
-        self.write_video_sample(info, &payload, duration, index)?;
+        self.write_video_sample(info, &payload, index)?;
         if let Some(cfg) = description {
             if index.get() as usize > self.video_entries.len() {
                 self.av2.commit_file_slot(self.video_entries.len());
@@ -854,7 +855,7 @@ impl<W: Write + Seek> Mp4Muxer<W> {
         self.video_samples.push(colour);
         self.video_first_dts_ns.get_or_insert(pair.colour.dts_ns);
         self.video_last_dts_ticks = dts_ticks;
-        self.video_cadence = self.video_cadence.after(pair.colour.dts_ns).0;
+        self.video_cadence = self.video_cadence.after(pair.colour.dts_ns, None).0;
         self.mdat_payload_bytes += total;
         self.bytes_written = end;
 
@@ -963,10 +964,6 @@ impl<W: Write + Seek> Mp4Muxer<W> {
             .check(matches!(config, MediaFrame::VideoConfig { .. }))?;
         let missing =
             || Mp4AdapterError::InvalidSampleTable("missing active sample description".into());
-        let duration = crate::timeline::u_ticks_to_ns(
-            u64::from(sample.clock.duration),
-            sample.clock.timescale,
-        );
         match config {
             MediaFrame::VideoConfig {
                 config, layer_id, ..
@@ -980,9 +977,9 @@ impl<W: Write + Seek> Mp4Muxer<W> {
                 let info = VideoFrameInfo::new(
                     codec,
                     frame_type,
-                    MediaFrameTimestamp::new(sample.pts_ns, sample.dts_ns),
+                    MediaFrameTimestamp::new(sample.pts_ns, sample.dts_ns)
+                        .with_decode_duration_ns(crate::timeline::video_duration_ns(sample.clock)),
                 );
-                let duration_ticks = super::timing::video_duration(duration)?;
                 if let VideoConfig::Av2(expected) = config.as_ref() {
                     if self.av2.other_layer(layer_id.as_deref()) {
                         return Err(missing());
@@ -994,7 +991,7 @@ impl<W: Write + Seek> Mp4Muxer<W> {
                         &info,
                         self.video_cfg.as_ref(),
                     )?;
-                    return self.write_av2_sample(&info, prepared, duration_ticks);
+                    return self.write_av2_sample(&info, prepared);
                 }
                 let active = self
                     .video_cfg
@@ -1016,12 +1013,7 @@ impl<W: Write + Seek> Mp4Muxer<W> {
                     }
                     _ => sample.payload,
                 };
-                self.write_video_sample(
-                    &info,
-                    &payload,
-                    duration_ticks,
-                    self.video_active_desc_index,
-                )
+                self.write_video_sample(&info, &payload, self.video_active_desc_index)
             }
             MediaFrame::AudioConfig {
                 config,
@@ -1038,7 +1030,10 @@ impl<W: Write + Seek> Mp4Muxer<W> {
                     audio_format.channels,
                     sample.dts_ns,
                 );
-                info.duration_nano = NonZeroU64::new(duration);
+                info.duration_nano = NonZeroU64::new(crate::timeline::u_ticks_to_ns(
+                    u64::from(sample.clock.duration),
+                    sample.clock.timescale,
+                ));
                 info.presentation = sample.presentation;
                 self.write_audio_sample(&info, &sample.payload)
             }
@@ -1093,12 +1088,7 @@ impl<W: Write + Seek> Mp4Muxer<W> {
                     });
                     while let Some((info, payload)) = self.pending_video.pop_front() {
                         self.pending_bytes -= payload.len();
-                        self.write_video_sample(
-                            &info,
-                            &payload,
-                            None,
-                            self.video_active_desc_index,
-                        )?;
+                        self.write_video_sample(&info, &payload, self.video_active_desc_index)?;
                     }
                 } else {
                     if let Some(existing) = &self.video_cfg {
@@ -1174,7 +1164,7 @@ impl<W: Write + Seek> Mp4Muxer<W> {
                     let prepared = self
                         .av2
                         .prepare(unit, frame_info, self.video_cfg.as_ref())?;
-                    return self.write_av2_sample(frame_info, prepared, None);
+                    return self.write_av2_sample(frame_info, prepared);
                 }
                 if let Some(cfg) = &self.video_cfg {
                     if cfg.selected_layer != frame_info.layer_id {
@@ -1186,12 +1176,7 @@ impl<W: Write + Seek> Mp4Muxer<W> {
                 }
                 let payload = encode_video_sample_payload(frame_info.codec_id, payload)?;
                 if self.video_cfg.is_some() {
-                    self.write_video_sample(
-                        frame_info,
-                        &payload,
-                        None,
-                        self.video_active_desc_index,
-                    )?;
+                    self.write_video_sample(frame_info, &payload, self.video_active_desc_index)?;
                 } else {
                     self.reserve_pending(self.pending_video.len(), 128, payload.len())?;
                     self.pending_video.push_back((frame_info.clone(), payload));

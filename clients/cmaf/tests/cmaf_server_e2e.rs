@@ -313,7 +313,10 @@ fn av2_source() -> Vec<MediaFrame> {
                 } else {
                     FrameType::CodedFrames
                 },
-                MediaFrameTimestamp::new([0, 80, 40][i] * 1_000_000, i as u64 * 40_000_000),
+                MediaFrameTimestamp::new([0, 80, 40][i] * 1_000_000, i as u64 * 40_000_000)
+                    .with_decode_duration_ns(std::num::NonZeroU64::new(
+                        [40, 40, 10][i] * 1_000_000,
+                    )),
             ),
             payload: VideoFrameUnit::Av2 {
                 unit: Box::new(unit),
@@ -381,9 +384,12 @@ async fn av2_ingest_and_pull<B: HttpClientBackend>(entry: Av2SampleEntryKind) {
     let upload_tap = MemoryTap::new();
     let client = av2_client::<B>(entry).with_tap(upload_tap.clone());
     let upload = tokio::spawn(async move { client.push(&ingest, &mut rx, None).await });
-    for frame in av2_source() {
+    let mut frames = av2_source();
+    let last = frames.pop().unwrap();
+    for frame in frames {
         tx.send(frame).await.unwrap();
     }
+    let mut tail = Some((tx, last));
     let sid = StreamIdentifier::new("live".into(), "av2".into()).unwrap();
     while env.center.describe(&sid).await.is_err() {
         assert!(
@@ -435,16 +441,21 @@ async fn av2_ingest_and_pull<B: HttpClientBackend>(entry: Av2SampleEntryKind) {
                     assert!(unit.follows(before));
                 }
                 previous = Some(unit.position());
-                delivered.push((frame_info.timestamp.dts(), frame_info.timestamp.pts()));
-                if delivered.len() == samples.len() {
-                    break;
+                delivered.push((
+                    frame_info.timestamp.dts(),
+                    frame_info.timestamp.pts(),
+                    frame_info.timestamp.decode_duration_ns().unwrap().get(),
+                ));
+                if let Some((tx, last)) = tail.take() {
+                    // Close the upstream as soon as the final TU is queued,
+                    // while the downstream still has to drain both muxers.
+                    tx.send(last).await.unwrap();
                 }
             }
             MediaFrame::Metadata { .. } => {}
             _ => panic!("unexpected track"),
         }
     }
-    drop(tx);
     let sent = upload.await.unwrap().unwrap();
     assert_eq!((sent.response_head.status, sent.frames_published), (200, 3));
     verify_av2_upload(&upload_tap, entry);
@@ -457,7 +468,11 @@ async fn av2_ingest_and_pull<B: HttpClientBackend>(entry: Av2SampleEntryKind) {
     );
     assert_eq!(
         delivered,
-        [(0, 0), (40_000_000, 80_000_000), (80_000_000, 40_000_000)]
+        [
+            (0, 0, 40_000_000),
+            (40_000_000, 80_000_000, 40_000_000),
+            (80_000_000, 40_000_000, 10_000_000)
+        ]
     );
     let events = tap.snapshot();
     let sources: Vec<_> = events

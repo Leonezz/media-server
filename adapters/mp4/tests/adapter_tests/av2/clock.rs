@@ -507,3 +507,193 @@ fn a_fragment_offset_must_not_quantize_to_the_non_output_marker() {
     mux.write_frame(&video(key, at, ns(1))).unwrap();
     assert_eq!(mux.finish().unwrap().video_frames, 1);
 }
+
+// Decode clocks are in the muxer's 90 kHz track timebase. The last TU
+// decoded is not necessarily the last one shown.
+fn sample_clocks(bytes: &[u8]) -> Vec<(u64, i128, u32)> {
+    let mut demux = Mp4Demuxer::open(Cursor::new(bytes), Default::default()).unwrap();
+    let mut clocks = Vec::new();
+    while let Some(item) = demux.next_frame_with_source().unwrap() {
+        if let MediaFrame::Video { .. } = item.frame {
+            let SamplePayload::Data { clock, .. } = item.source.unwrap().payload else {
+                panic!()
+            };
+            assert_eq!(clock.timescale.get(), 90_000);
+            clocks.push((clock.dts, clock.pts(), clock.duration));
+        }
+    }
+    clocks
+}
+
+#[test]
+fn a_declared_svt_tail_survives_playback_recording_and_fragment_delivery() {
+    for (count, ticks) in [(1, 9000), (3, 900), (3, 9000)] {
+        // Give the last sample an independent duration. Earlier DTS gaps
+        // are 40 ms. With one sample there is no cadence to infer at all.
+        let mut input = encoded(Av02, true, &av2_frames()[..=count]);
+        let demux = Mp4Demuxer::open(Cursor::new(&input), Default::default()).unwrap();
+        let moof = *demux
+            .boxes()
+            .iter()
+            .rfind(|b| b.box_type == FourCC::MOOF)
+            .unwrap();
+        let mut movie =
+            MovieFragmentBox::decode_exact(&input[moof.payload_start as usize..moof.end as usize])
+                .unwrap();
+        movie.trafs[0]
+            .truns
+            .last_mut()
+            .unwrap()
+            .samples
+            .last_mut()
+            .unwrap()
+            .duration = Some(ticks);
+        input[moof.start as usize..moof.end as usize]
+            .copy_from_slice(&encode_box(FourCC::MOOF, &movie).unwrap());
+        let expected = sample_clocks(&input);
+        assert_eq!(expected.len(), count);
+        assert_eq!(expected.last().unwrap().2, ticks);
+        let mut demux = Mp4Demuxer::open(Cursor::new(&input), Default::default()).unwrap();
+        let frames: Vec<_> = std::iter::from_fn(|| demux.next_frame().unwrap()).collect();
+        let mut segmenter = CmafSegmenter::new(CmafSegmenterConfig {
+            expect_audio: false,
+            ..Default::default()
+        })
+        .unwrap();
+        let mut events = Vec::new();
+        for frame in &frames {
+            events.extend(segmenter.push_frame(frame).unwrap());
+        }
+        events.extend(segmenter.finish().unwrap());
+        let mut cmaf = Vec::new();
+        for event in events {
+            match event {
+                CmafEvent::Init(init) => cmaf.extend_from_slice(&init.bytes),
+                CmafEvent::Segment(segment) => {
+                    assert_eq!(
+                        segment.duration_ns,
+                        (count as u64 - 1) * STEP + ns(ticks.into())
+                    );
+                    cmaf.extend_from_slice(&segment.bytes);
+                }
+                CmafEvent::Part(_) => {}
+            }
+        }
+        let flat = encoded(Av02, false, &frames);
+        let mut reader = Mp4Demuxer::open(Cursor::new(&flat), Default::default()).unwrap();
+        let replay: Vec<_> = std::iter::from_fn(|| reader.next_frame().unwrap()).collect();
+        for output in [flat, encoded(Au02, true, &replay), cmaf] {
+            assert_eq!(sample_clocks(&output), expected);
+            assert_eq!(annex_b::extract(&output), annex_b::extract(&input));
+        }
+    }
+}
+
+fn duration(frame: &mut MediaFrame, ns: u64) {
+    let MediaFrame::Video { frame_info, .. } = frame else {
+        panic!()
+    };
+    frame_info.timestamp = frame_info
+        .timestamp
+        .with_decode_duration_ns(std::num::NonZeroU64::new(ns));
+}
+
+#[test]
+fn source_clock_end_is_converted_before_quantizing_a_terminal_delta() {
+    let [key, sef] = monotonic();
+    let mut frames = [
+        configuration(&key),
+        video(key, 0, 0),
+        video(sef, ns(2), ns(2)),
+    ];
+    duration(&mut frames[2], ns(1));
+    let mut input = encoded(Av02, false, &frames);
+    assert_eq!(sample_clocks(&input), [(0, 0, 2), (2, 2, 1)]);
+    let moov = *Mp4Demuxer::open(Cursor::new(&input), Default::default())
+        .unwrap()
+        .boxes()
+        .iter()
+        .find(|b| b.box_type == FourCC::MOOV)
+        .unwrap();
+    let mut movie = init(&input).1;
+    movie.tracks[0].mdia.mdhd.timescale = NonZeroU32::new(60_000).unwrap();
+    input[moov.start as usize..moov.end as usize]
+        .copy_from_slice(&encode_box(FourCC::MOOV, &movie).unwrap());
+    // End = 3 / 60000 = 50000 ns. Truncating 2 and 1 independently
+    // gives 49999 ns, turning the fifth target tick into the fourth.
+    let mut demux = Mp4Demuxer::open(Cursor::new(input), Default::default()).unwrap();
+    let frames: Vec<_> = std::iter::from_fn(|| demux.next_frame().unwrap()).collect();
+    for fragmented in [false, true] {
+        assert_eq!(
+            sample_clocks(&encoded(Av02, fragmented, &frames)),
+            [(0, 0, 3), (3, 3, 2)]
+        );
+    }
+}
+
+#[test]
+fn successor_wins_before_a_cut_and_the_tail_rounds_against_the_track_origin() {
+    let mut frames = av2_frames();
+    duration(&mut frames[1], 100_000_000);
+    // 1.5 ticks from 3600 rounds to 3602. Its 1.5 tick duration
+    // ends at 3603, so the last delta is one tick, not two.
+    frames[3].set_decode_timestamp_ns(STEP + 16_668);
+    duration(&mut frames[3], 16_668);
+    for fragmented in [false, true] {
+        let output = encoded(Av02, fragmented, &frames);
+        assert_eq!(
+            sample_clocks(&output),
+            [(0, 0, 3600), (3600, 7200, 2), (3602, 3600, 1)]
+        );
+        duration(&mut frames[3], 1);
+        assert_eq!(sample_clocks(&encoded(Av02, fragmented, &frames))[2].2, 1);
+        duration(&mut frames[3], 16_668);
+        let mut single = av2_frames();
+        duration(&mut single[1], 0);
+        assert_eq!(
+            sample_clocks(&encoded(Av02, fragmented, &single[..2])),
+            [(0, 0, 3000)]
+        );
+    }
+}
+
+#[test]
+fn a_timer_committed_tail_rejects_overlap_without_consuming_the_retried_tu() {
+    let mut frames = av2_frames();
+    duration(&mut frames[1], 100_000_000);
+    let mut mux = Fmp4StreamMuxEngine::new_cmaf(Fmp4StreamMuxConfig {
+        expect_audio: false,
+        ..Default::default()
+    })
+    .unwrap();
+    let mut output = Vec::new();
+    for frame in &frames[..2] {
+        output.extend(mux.push_frame(frame).unwrap().unwrap_or_default());
+    }
+    output.extend(mux.poll_timeout().unwrap().unwrap());
+    assert_eq!(sample_clocks(&output), [(0, 0, 9000)]);
+    assert!(mux.push_frame(&frames[2]).is_err());
+    frames[2].set_decode_timestamp_ns(100_000_000);
+    frames[2].set_presentation_timestamp_ns(140_000_000);
+    for invalid in [u64::MAX, ns(u64::from(u32::MAX) + 1)] {
+        let mut bad = frames[2].clone();
+        duration(&mut bad, invalid);
+        assert!(mux.push_frame(&bad).is_err());
+    }
+    frames[3].set_decode_timestamp_ns(140_000_000);
+    frames[3].set_presentation_timestamp_ns(100_000_000);
+    duration(&mut frames[3], 10_000_000);
+    for frame in &frames[2..] {
+        output.extend(mux.push_frame(frame).unwrap().unwrap_or_default());
+    }
+    output.extend(mux.finish_eof().unwrap().unwrap());
+    assert!(mux.finish_eof().unwrap().is_none());
+    assert_eq!(
+        sample_clocks(&output),
+        [(0, 0, 9000), (9000, 12600, 3600), (12600, 9000, 900)]
+    );
+    assert_eq!(
+        annex_b::extract(&output),
+        [&IVF[44..286], &IVF[298..530], &IVF[530..551]]
+    );
+}

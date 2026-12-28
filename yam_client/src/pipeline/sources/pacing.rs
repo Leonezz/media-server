@@ -21,7 +21,7 @@ pub fn shift_frame_timestamp(frame: &mut MediaFrame, delta_ns: u64) {
         MediaFrame::Video { frame_info, .. } => {
             let pts = frame_info.timestamp.pts().saturating_add(delta_ns);
             let dts = frame_info.timestamp.dts().saturating_add(delta_ns);
-            frame_info.timestamp.set_pts(pts).set_dts(dts);
+            frame_info.timestamp.set_timestamps(pts, dts);
         }
         MediaFrame::Audio { frame_info, .. } => {
             frame_info.timestamp_nano = frame_info.timestamp_nano.saturating_add(delta_ns);

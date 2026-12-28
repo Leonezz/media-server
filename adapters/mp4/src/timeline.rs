@@ -33,6 +33,21 @@ pub fn u_ticks_to_ns(ticks: u64, timescale: NonZeroU32) -> u64 {
     ((u128::from(ticks) * 1_000_000_000) / u128::from(timescale.get())) as u64
 }
 
+/// A declared video sample must reach the same instant as a continuous
+/// successor. Converting the delta separately can lose a nanosecond at a
+/// rounding boundary in the destination clock.
+pub(crate) fn video_duration_ns(clock: SampleClock) -> Option<NonZeroU64> {
+    if clock.duration == 0 {
+        return None;
+    }
+    let dts = i128::from(clock.dts);
+    let end = ticks_to_ns(dts + i128::from(clock.duration), clock.timescale);
+    let duration = end - ticks_to_ns(dts, clock.timescale);
+    // Even at 1 Hz a u32 duration fits in u64 nanoseconds.
+    let ns = u64::try_from(duration).expect("u32 media duration");
+    NonZeroU64::new(ns.max(1))
+}
+
 /// Expand all ISO BMFF sample tables (`stts`, `ctts`, `stsc`, `stsz`, `stco`/`co64`, `stss`, `elst`)
 /// for a single `trak` into an ordered list of [`IndexedSample`] entries.
 pub fn expand_track_samples(

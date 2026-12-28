@@ -403,7 +403,7 @@ impl CmafSegmenter {
                 if cut == (Cut::Segment { gap: true }) && !next.sample.gap_before {
                     next.sample.gap_before = true;
                     if let Track::Video { cadence, .. } = &mut next.track {
-                        *cadence = self.mux.video_cadence;
+                        cadence.keep_rate_from(self.mux.video_cadence);
                         cadence.last_ns = Some(next.sample.dts_ns);
                     }
                 }

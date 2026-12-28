@@ -344,6 +344,18 @@ impl<'a> SegmentContinuation<'a> {
             self.timestamp_shift_ns,
         )?;
         let is_keyframe = frame.is_video_key_frame();
+        let MediaFrame::Video { frame_info, .. } = frame else {
+            unreachable!("video sample selected by map_sample_with_gate")
+        };
+        let mut emit_times = |emitted_pts, emitted_dts| {
+            // Clipping both clocks to zero may look like a translation.
+            if pts < 0 || dts < 0 {
+                frame_info.timestamp = frame_info.timestamp.with_decode_duration_ns(None);
+            }
+            frame_info
+                .timestamp
+                .set_timestamps(emitted_pts, emitted_dts);
+        };
 
         let Some(after_v) = self.after.video else {
             let initial_min_pts = -SUB_SAMPLE_TOLERANCE_NS - 1;
@@ -363,10 +375,7 @@ impl<'a> SegmentContinuation<'a> {
             }
             let emitted_dts = u64::try_from(dts.max(0)).map_err(|_| timestamp_out_of_range())?;
             let emitted_pts = u64::try_from(pts.max(0)).map_err(|_| timestamp_out_of_range())?;
-            if self.timestamp_shift_ns != 0 || dts < 0 || pts < 0 {
-                frame.set_decode_timestamp_ns(emitted_dts);
-                frame.set_presentation_timestamp_ns(emitted_pts);
-            }
+            emit_times(emitted_pts, emitted_dts);
             self.pending.video = Some(match self.pending.video {
                 Some(prev) => VideoProgress {
                     source_dts: prev.source_dts.max(dts),
@@ -409,10 +418,7 @@ impl<'a> SegmentContinuation<'a> {
                 // so the probe rejects immediately without committing switch state.
                 let unentered_dts =
                     u64::try_from(dts.max(0)).map_err(|_| timestamp_out_of_range())?;
-                if self.timestamp_shift_ns != 0 || dts < 0 || pts < 0 {
-                    frame.set_decode_timestamp_ns(unentered_dts);
-                    frame.set_presentation_timestamp_ns(emitted_pts);
-                }
+                emit_times(emitted_pts, unentered_dts);
                 return Ok(true);
             }
 
@@ -426,10 +432,7 @@ impl<'a> SegmentContinuation<'a> {
                     emitted_pts,
                 ),
             };
-            if self.timestamp_shift_ns != 0 || i128::from(emitted_dts) != dts || pts < 0 {
-                frame.set_decode_timestamp_ns(emitted_dts);
-                frame.set_presentation_timestamp_ns(emitted_pts);
-            }
+            emit_times(emitted_pts, emitted_dts);
             self.switch_entered = true;
             self.switch_entry_source_dts = dts;
             self.pending.video = Some(VideoProgress {
@@ -475,10 +478,7 @@ impl<'a> SegmentContinuation<'a> {
             let clamped = u64::try_from(dts.max(0)).map_err(|_| timestamp_out_of_range())?;
             (clamped, None)
         };
-        if self.timestamp_shift_ns != 0 || i128::from(emitted_dts) != dts || pts < 0 {
-            frame.set_decode_timestamp_ns(emitted_dts);
-            frame.set_presentation_timestamp_ns(emitted_pts);
-        }
+        emit_times(emitted_pts, emitted_dts);
         self.pending.video = Some(VideoProgress {
             source_dts: cur.source_dts.max(dts),
             emitted_dts: cur.emitted_dts.max(emitted_dts),
@@ -799,6 +799,31 @@ impl TrackInput<'_> {
 mod tests {
     use super::*;
     use crate::segmented::tests::build_240_frame_4s_60fps_batch;
+
+    #[test]
+    fn a_period_translation_keeps_the_video_duration_but_clipping_discards_it() {
+        let duration = std::num::NonZeroU64::new(20_000_000);
+        for (dts, shift, expected) in [
+            (100, 90, duration),
+            (100, -90, None),
+            (80, -80, duration),
+            (80, -90, None),
+        ] {
+            let mut frame = build_240_frame_4s_60fps_batch().remove(1).frame;
+            let MediaFrame::Video { frame_info, .. } = &mut frame else {
+                panic!()
+            };
+            frame_info.timestamp.set_timestamps(80, dts);
+            frame_info.timestamp = frame_info.timestamp.with_decode_duration_ns(duration);
+            let mut progress = MediaProgress::default();
+            let mut input = SegmentContinuation::resume_at(&mut progress, shift);
+            assert!(input.map_sample(&mut frame).unwrap());
+            let MediaFrame::Video { frame_info, .. } = frame else {
+                panic!()
+            };
+            assert_eq!(frame_info.timestamp.decode_duration_ns(), expected);
+        }
+    }
 
     #[test]
     fn signed_composition_offsets_survive_the_shift_and_failures_do_not_retime_half_a_sample() {

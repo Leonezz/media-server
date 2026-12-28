@@ -14,10 +14,13 @@ use crate::{
 };
 
 use super::{
-    BufferedSample, FragmentMux, InitKind, MuxVideoConfig, VIDEO_TIMESCALE,
+    BufferedDuration, BufferedSample, FragmentMux, InitKind, MuxVideoConfig, VIDEO_TIMESCALE,
     av2::Continuation,
     build_mux_audio_config, encode_video_sample_payload, require_codec,
-    timing::{AudioEdit, Cadence, rescale_signed_ns_to_ticks, rescale_ticks_to_ns},
+    timing::{
+        AudioEdit, Cadence, VideoDuration, rescale_ns_to_ticks, rescale_signed_ns_to_ticks,
+        rescale_ticks_to_ns,
+    },
     validate_video_sample_codec,
 };
 
@@ -213,7 +216,20 @@ impl FragmentMux {
                 "video composition offset {cts_ticks} does not fit ISO BMFF trun"
             )));
         }
-        let (cadence, gap) = self.video_cadence.after(dts_ns);
+        // A timer may have committed the preceding interval without
+        // lookahead. It is now too late to shorten it for a new DTS.
+        if self.video.samples.is_empty()
+            && self.video_cadence.duration.is_some()
+            && let Some(base) = self.base_ns
+            && rescale_ns_to_ticks(dts_ns.saturating_sub(base), VIDEO_TIMESCALE)
+                < self.video.next_dts_ticks
+        {
+            return Err(Mp4AdapterError::InvalidFragment(
+                "video DTS overlaps a committed sample duration".into(),
+            ));
+        }
+        let duration = VideoDuration::checked(dts_ns, frame_info.timestamp.decode_duration_ns())?;
+        let (cadence, gap) = self.video_cadence.after(dts_ns, duration);
         Ok(PendingSample {
             clock,
             av2: None,
@@ -224,7 +240,7 @@ impl FragmentMux {
                 pts_ns,
                 is_sync: frame_info.frame_type == FrameType::KeyFrame,
                 gap_before: gap,
-                intrinsic_duration_ticks: None,
+                duration: BufferedDuration::Video(duration),
                 payload: encode()?,
             },
         })
@@ -434,7 +450,7 @@ impl FragmentMux {
                         pts_ns: i128::from(dts_ns),
                         is_sync: true,
                         gap_before: gap,
-                        intrinsic_duration_ticks: Some(ticks),
+                        duration: BufferedDuration::Audio(ticks),
                         payload: payload.clone(),
                     },
                 }))

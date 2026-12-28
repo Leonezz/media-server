@@ -171,6 +171,14 @@ impl MuxAudioConfig {
     }
 }
 
+#[derive(Debug, Clone, Copy)]
+enum BufferedDuration {
+    /// Only the last sample of a continuous run can use this hint.
+    Video(Option<timing::VideoDuration>),
+    /// An audio packet occupies its native ticks even with lookahead.
+    Audio(u32),
+}
+
 #[derive(Debug, Clone)]
 pub(crate) struct BufferedSample {
     pub(crate) ingested_at: std::time::Instant,
@@ -180,7 +188,7 @@ pub(crate) struct BufferedSample {
     pub(crate) is_sync: bool,
     /// A missing interval cannot be expressed by stretching the previous trun.
     pub(crate) gap_before: bool,
-    pub(crate) intrinsic_duration_ticks: Option<u32>,
+    duration: BufferedDuration,
     pub(crate) payload: Bytes,
 }
 

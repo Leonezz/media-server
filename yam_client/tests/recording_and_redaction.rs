@@ -172,13 +172,17 @@ fn av2_clip() -> (Bytes, mp4_adapter::cmaf::CmafSegment) {
             layer_id: None,
         })
         .unwrap();
-    for ms in [0, 40, 80] {
+    // A long middle sample is continuous, and the last duration must
+    // survive recording even though it differs from the previous step.
+    for (ms, duration_ms) in [(0, 20), (20, 80), (100, 20)] {
         events.extend(
             mux.push_frame(&MediaFrame::Video {
                 frame_info: VideoFrameInfo::new(
                     VideoCodecCommon::AV2,
                     FrameType::KeyFrame,
-                    MediaFrameTimestamp::with_timestamp_ms(ms),
+                    MediaFrameTimestamp::with_timestamp_ms(ms).with_decode_duration_ns(
+                        std::num::NonZeroU64::new(duration_ms * 1_000_000),
+                    ),
                 ),
                 payload: key.clone(),
             })
@@ -216,14 +220,15 @@ fn verify_av2_recording(bytes: &[u8], fragmented: bool) {
     };
     assert!(config.sequence_is_external());
     assert_eq!(&bytes[config.sequence_offset()..][..22], &AV2_IVF[46..68]);
-    for ns in [0, 40_000_000, 80_000_000] {
+    for (ns, ticks) in [(0, 1800), (20_000_000, 7200), (100_000_000, 1800)] {
         let record = demux.next_frame_with_source().unwrap().unwrap();
         assert!(record.frame.is_video_key_frame());
         assert_eq!(record.frame.get_decode_timestamp_ns(), ns);
         assert_eq!(record.frame.get_presentation_timestamp_ns(), ns);
-        let SamplePayload::Data { span, .. } = record.source.unwrap().payload else {
+        let SamplePayload::Data { span, clock } = record.source.unwrap().payload else {
             panic!("missing AV2 sample location");
         };
+        assert_eq!((clock.timescale.get(), clock.duration), (90_000, ticks));
         let offset = (demux.boxes()[record.media_box.unwrap()].start + span.offset) as usize;
         assert_eq!(&bytes[offset..][..span.size as usize], &AV2_IVF[68..286]);
     }

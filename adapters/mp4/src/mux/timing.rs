@@ -37,13 +37,37 @@ pub(super) fn video_composition_tick(origin_ns: u64, pts_ns: u64) -> i64 {
     rescale_signed_ns_to_ticks(i128::from(pts_ns) - i128::from(origin_ns), VIDEO_TIMESCALE)
 }
 
-pub(super) fn video_duration(ns: u64) -> Mp4AdapterResult<Option<u32>> {
-    if ns == 0 {
-        return Ok(None);
+/// The fragment origin can still move while waiting for the first audio
+/// packet. Check the interval before accepting it and quantize both ends
+/// against the same final origin as the sample's DTS.
+#[derive(Debug, Clone, Copy)]
+pub(super) struct VideoDuration(NonZeroU64);
+
+impl VideoDuration {
+    pub(super) fn checked(
+        dts_ns: u64,
+        duration: Option<NonZeroU64>,
+    ) -> Mp4AdapterResult<Option<Self>> {
+        let Some(duration) = duration else {
+            return Ok(None);
+        };
+        if dts_ns.checked_add(duration.get()).is_none()
+            || u128::from(duration.get()) * u128::from(VIDEO_TIMESCALE)
+                > u128::from(u32::MAX) * 1_000_000_000
+        {
+            return Err(Mp4AdapterError::InvalidSampleTable(
+                "video duration exceeds the decode clock or u32 ticks".into(),
+            ));
+        }
+        Ok(Some(Self(duration)))
     }
-    u32::try_from(rescale_ns_to_ticks(ns, VIDEO_TIMESCALE).max(1))
-        .map(Some)
-        .map_err(|_| Mp4AdapterError::InvalidSampleTable("video duration exceeds u32 ticks".into()))
+
+    pub(super) fn ticks(self, origin_ns: u64, dts_ns: u64) -> u32 {
+        let start = dts_ns.saturating_sub(origin_ns);
+        let tick = |ns| rescale_ns_to_ticks(ns, VIDEO_TIMESCALE);
+        let delta = tick(start + self.0.get()) - tick(start);
+        u32::try_from(delta.max(1)).expect("checked video duration")
+    }
 }
 
 /// First selected audio packet after adapting its sample description.
@@ -317,31 +341,49 @@ const MAX_SAMPLE_STEP_NS: u64 = 10_000_000_000;
 #[derive(Debug, Default, Clone, Copy)]
 pub(crate) struct Cadence {
     pub(crate) last_ns: Option<u64>,
+    pub(super) duration: Option<VideoDuration>,
     step_ns: Option<u64>,
     slow_interval_ns: Option<u64>,
 }
 
 impl Cadence {
     pub(crate) fn step_ns(self) -> u64 {
-        self.step_ns.unwrap_or(DEFAULT_VIDEO_STEP_NS)
+        self.duration.map_or_else(
+            || self.step_ns.unwrap_or(DEFAULT_VIDEO_STEP_NS),
+            |d| d.0.get(),
+        )
     }
 
-    pub(super) fn after(self, dts_ns: u64) -> (Self, bool) {
+    /// A forced discontinuity cannot establish a new frame rate. Keep
+    /// the incoming sample's own duration and reset just the estimate.
+    pub(crate) fn keep_rate_from(&mut self, previous: Self) {
+        self.step_ns = previous.step_ns;
+        self.slow_interval_ns = previous.slow_interval_ns;
+    }
+
+    pub(super) fn after(self, dts_ns: u64, duration: Option<VideoDuration>) -> (Self, bool) {
         let mut next = Self {
             last_ns: Some(dts_ns),
+            duration,
             ..self
         };
         let Some(previous) = self.last_ns else {
             return (next, false);
         };
         let Some(delta) = dts_ns.checked_sub(previous).filter(|d| *d > 0) else {
-            return (self, false);
+            return (Self { duration, ..self }, false);
         };
         next.slow_interval_ns = None;
+        // A long VFR sample need not imply missing media. Conversion
+        // of adjacent source tick positions may differ by one ns.
+        let covered = self
+            .duration
+            .is_some_and(|d| delta <= d.0.get().saturating_add(1));
         if delta > MAX_SAMPLE_STEP_NS {
-            return (next, true);
+            return (next, !covered);
         }
-        if self.step_ns.is_some_and(|step| delta >= step * 2)
+        if !covered
+            && self.step_ns.is_some_and(|step| delta >= step * 2)
             && !self
                 .slow_interval_ns
                 .is_some_and(|prev| prev.abs_diff(delta) <= prev.min(delta) / 4)
@@ -354,7 +396,9 @@ impl Cadence {
     }
 
     pub(super) fn step_ticks(self, timescale: u32) -> u32 {
-        rescale_ns_to_ticks(self.step_ns(), timescale).max(1) as u32
+        // A flushed prefix can end before the most recently observed
+        // sample. Its own explicit duration is attached to the sample.
+        rescale_ns_to_ticks(self.step_ns.unwrap_or(DEFAULT_VIDEO_STEP_NS), timescale).max(1) as u32
     }
 }
 

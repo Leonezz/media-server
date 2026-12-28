@@ -531,6 +531,15 @@ impl SelectedTrack {
                 self.frag.track_id, sample.sample_description_index
             ))
         })?;
+        let video_timestamp = |pts_ns| {
+            // Do not carry a clipped timestamp into a new timeline.
+            let duration = if sample.dts_ns >= 0 && sample.pts_ns >= 0 {
+                crate::timeline::video_duration_ns(sample.clock)
+            } else {
+                None
+            };
+            MediaFrameTimestamp::new(pts_ns, dts_ns).with_decode_duration_ns(duration)
+        };
         let mut emit_config = changed && !matches!(desc, DecodedTrackConfig::Subtitle { .. });
         let frames = match desc {
             DecodedTrackConfig::Av2 {
@@ -624,7 +633,7 @@ impl SelectedTrack {
                     frame_info: VideoFrameInfo::new(
                         VideoCodecCommon::AV2,
                         frame_type,
-                        MediaFrameTimestamp::new(pts_ns, dts_ns),
+                        video_timestamp(pts_ns),
                     ),
                     payload: VideoFrameUnit::Av2 {
                         unit: Box::new(unit),
@@ -705,11 +714,7 @@ impl SelectedTrack {
                     FrameType::CodedFrames
                 };
                 vec![MediaFrame::Video {
-                    frame_info: VideoFrameInfo::new(
-                        *codec,
-                        frame_type,
-                        MediaFrameTimestamp::new(pts_ns, dts_ns),
-                    ),
+                    frame_info: VideoFrameInfo::new(*codec, frame_type, video_timestamp(pts_ns)),
                     payload: unit,
                 }]
             }

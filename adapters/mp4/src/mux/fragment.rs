@@ -18,8 +18,8 @@ use mp4_formats::{
 };
 
 use super::{
-    BufferedSample, Mp4MuxStats, MuxAudioConfig, MuxVideoConfig, PendingSample, Track,
-    TrackSelection, VIDEO_TIMESCALE,
+    BufferedDuration, BufferedSample, Mp4MuxStats, MuxAudioConfig, MuxVideoConfig, PendingSample,
+    Track, TrackSelection, VIDEO_TIMESCALE,
     boxes::{InitEdits, PreparedTraf, build_fragmented_init_segment, encode_fmp4_fragment},
     timing::{
         AudioEdit, Cadence, SampleTimings, compute_sample_timings, edit_box, presentation_delay,
@@ -632,10 +632,16 @@ fn prepare_track_fragment(
             .ok_or_else(|| {
                 Mp4AdapterError::InvalidFragment("presentation timestamp overflow".into())
             })?;
+        let (minimum, intrinsic) = match sample.duration {
+            BufferedDuration::Audio(ticks) => (ticks, Some(ticks)),
+            BufferedDuration::Video(duration) => {
+                (1, duration.map(|d| d.ticks(base_ns, sample.dts_ns)))
+            }
+        };
         cursor = dts
-            .checked_add(u64::from(sample.intrinsic_duration_ticks.unwrap_or(1)))
+            .checked_add(u64::from(minimum))
             .ok_or_else(|| Mp4AdapterError::InvalidFragment("decode timestamp overflow".into()))?;
-        sample_points.push((dts, pts, sample.intrinsic_duration_ticks));
+        sample_points.push((dts, pts, intrinsic));
     }
 
     let tfdt_base_ticks = sample_points[0].0;
