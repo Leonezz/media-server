@@ -249,7 +249,8 @@ impl Recovery {
         let slice_index = |step| if tiled { 0 } else { step };
         let subsets = sampling.rows() == super::RowSyntax::Subsets;
         let count = if subsets && sps.sps_entropy_coding_sync_enabled_flag {
-            (layout.pic_width_in_ctbs_y * layout.pic_height_in_ctbs_y) as usize
+            // One subset per CTU row in each tile column (§7.3.11.1).
+            (scan.num_tile_columns * layout.pic_height_in_ctbs_y) as usize
         } else {
             steps
         };

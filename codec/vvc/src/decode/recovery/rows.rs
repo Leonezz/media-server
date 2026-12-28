@@ -1,6 +1,6 @@
-//! H.266 V4 §§7.3.11.1–4, 9.3.2.3–4. With one CTU per row, the
-//! context bundle at the end of a WPP subset is exactly the bundle
-//! needed for the next row. Only the arithmetic engine restarts.
+//! H.266 V4 §§7.3.11.1–4, 9.3.2.3–4. Each WPP row starts a new
+//! arithmetic engine with the contexts after the preceding row's first
+//! CTU. In one-column tiles those contexts are still current.
 //! Non-WPP SAO keeps the engine and reads both left and upper neighbours.
 //! Both use the same public leaf reader as ordinary reconstruction.
 
@@ -121,6 +121,13 @@ impl Neighbours {
     }
 }
 
+#[derive(Clone)]
+struct Contexts {
+    sao: SaoCtxs,
+    tree: TreeCtxs,
+    leaf: LeafCuCtxs,
+}
+
 pub(super) struct Reader<'a, 's> {
     data: &'s mut Subsets<'a>,
     arith: ArithDecoder<'a>,
@@ -129,11 +136,10 @@ pub(super) struct Reader<'a, 's> {
     row: u32,
     sao: SaoPicture,
     cfg: SaoSyntaxConfig,
-    sao_ctx: SaoCtxs,
+    ctx: Contexts,
+    sync: Option<Box<Contexts>>,
     splits: SplitConstraints,
-    tree: TreeCtxs,
     neighbours: Neighbours,
-    leaf: LeafCuCtxs,
     tools: CuToolFlags,
 }
 
@@ -143,9 +149,7 @@ impl<'a, 's> Reader<'a, 's> {
         layout: CtuLayout,
         data: &'s mut Subsets<'a>,
     ) -> Result<Self> {
-        if (walker.sps().sps_entropy_coding_sync_enabled_flag && layout.pic_width_in_ctbs_y != 1)
-            || !matches!(layout.ctb_size_y, 64 | 128)
-        {
+        if !matches!(layout.ctb_size_y, 64 | 128) {
             return Err(DecodeError::InconsistentPicture);
         }
         let sps = walker.sps();
@@ -168,11 +172,14 @@ impl<'a, 's> Reader<'a, 's> {
             wpp: sps.sps_entropy_coding_sync_enabled_flag,
             sao: SaoPicture::empty(layout.pic_width_in_ctbs_y, layout.pic_height_in_ctbs_y),
             cfg,
-            sao_ctx: SaoCtxs::init(qp),
+            ctx: Contexts {
+                sao: SaoCtxs::init(qp),
+                tree: TreeCtxs::init_with_init_type(qp, init),
+                leaf: LeafCuCtxs::init_with_init_type(qp, init),
+            },
+            sync: None,
             splits: SplitConstraints::inter(sps, layout.pic_width_luma, layout.pic_height_luma),
-            tree: TreeCtxs::init_with_init_type(qp, init),
             neighbours: Neighbours::new(layout.ctb_size_y, layout.pic_width_in_ctbs_y),
-            leaf: LeafCuCtxs::init_with_init_type(qp, init),
             tools: walker.cu_tool_flags(),
         })
     }
@@ -184,22 +191,32 @@ impl<'a, 's> Reader<'a, 's> {
     }
 
     pub(super) fn decode(&mut self, ctu: &CtuPos) -> Result<Leaves> {
-        if ctu.y_ctb != 0 && self.wpp {
+        let first = self.wpp && ctu.x_ctb == 0;
+        let wide = self.splits.pic_w > self.size;
+        if first && ctu.y_ctb != 0 {
             let consumed = self.terminate("end_of_subset_one_bit")?;
             self.data
                 .finish(consumed)
                 .map_err(|cause| self.data.failure(self.row, cause))?;
             self.arith = Self::engine(self.data, ctu.y_ctb)?;
+            if wide {
+                self.ctx = *self.sync.take().ok_or(DecodeError::InconsistentPicture)?;
+            }
         }
         self.row = ctu.y_ctb;
-        self.read(ctu)
-            .map_err(|cause| self.data.failure(self.row, cause))
+        let leaves = self
+            .read(ctu)
+            .map_err(|cause| self.data.failure(self.row, cause))?;
+        if first && wide && ctu.y0 + self.size < self.splits.pic_h {
+            self.sync = Some(Box::new(self.ctx.clone()));
+        }
+        Ok(leaves)
     }
 
     fn read(&mut self, ctu: &CtuPos) -> Result<Leaves> {
         let params = decode_sao_ctb(
             &mut self.arith,
-            &mut self.sao_ctx,
+            &mut self.ctx.sao,
             &self.cfg,
             &self.sao,
             ctu.x_ctb,
@@ -326,6 +343,7 @@ impl<'a, 's> Reader<'a, 's> {
             n.above_intra,
         );
         let context = self
+            .ctx
             .tree
             .non_inter
             .get_mut(index as usize)
@@ -348,7 +366,7 @@ impl<'a, 's> Reader<'a, 's> {
             ..LeafCuInfo::default()
         };
         let mut residual = LeafCuResidual::default();
-        let mut reader = LeafCuReader::new(&mut self.arith, &mut self.leaf, self.tools)
+        let mut reader = LeafCuReader::new(&mut self.arith, &mut self.ctx.leaf, self.tools)
             .with_tree_type(tree)
             .with_mode_type(modes as u8);
         if tree == TreeType::DualTreeChroma {
@@ -443,7 +461,7 @@ impl<'a, 's> Reader<'a, 's> {
         let th = u32::from(a.tt_hor);
         if inside
             && !read(
-                &mut self.tree.split_cu,
+                &mut self.ctx.tree.split_cu,
                 ctx::ctx_inc_split_cu_flag(
                     left,
                     above,
@@ -464,7 +482,7 @@ impl<'a, 's> Reader<'a, 's> {
         if a.qt
             && (!a.any_mtt()
                 || read(
-                    &mut self.tree.split_qt,
+                    &mut self.ctx.tree.split_qt,
                     ctx::ctx_inc_split_qt_flag(left, above, l.depth, u.depth, cu.cqt_depth),
                 )?)
         {
@@ -473,7 +491,7 @@ impl<'a, 's> Reader<'a, 's> {
         let vertical = (a.bt_ver || a.tt_ver)
             && (!(a.bt_hor || a.tt_hor)
                 || read(
-                    &mut self.tree.mtt_split_vertical,
+                    &mut self.ctx.tree.mtt_split_vertical,
                     ctx::ctx_inc_mtt_split_cu_vertical_flag(
                         left, above, l.height, u.width, cu.w, cu.h, bv, bh, tv, th,
                     ),
@@ -486,7 +504,7 @@ impl<'a, 's> Reader<'a, 's> {
         let binary = bt
             && (!tt
                 || read(
-                    &mut self.tree.mtt_split_binary,
+                    &mut self.ctx.tree.mtt_split_binary,
                     ctx::ctx_inc_mtt_split_cu_binary_flag(u32::from(vertical), cu.mtt_depth),
                 )?);
         Ok(Some(if binary {

@@ -371,25 +371,16 @@ fn use_subset_reader<S>(au: &CodedPicture<'_, S>) -> bool {
     let seq = config.sequence();
     let pps = config.picture();
     let ph = au.picture_header();
-    let (width, height) = config.reference_geometry().coded_size();
+    let (_, height) = config.reference_geometry().coded_size();
     let ctu = 1 << (5 + seq.prefix.sps_log2_ctu_size_minus5);
     let wpp = seq
         .prefix
         .sample_format
         .is_some_and(|f| f.sps_entropy_coding_sync_enabled_flag);
     let sao = slice_sao(au, slice);
-    // A wider WPP tile additionally caps prediction availability at
-    // the end of the current CTU column (§6.4.4).
     (wpp || sao)
         && height > ctu
         && !single_row_tiles(config)
-        && (!wpp
-            || width <= ctu
-            || pps.grid.as_ref().is_some_and(|grid| {
-                grid.pps_tile_column_width_minus1
-                    .iter()
-                    .all(|&width| width == 0)
-            }))
         && slice.slice_type() == crate::access::VvcSliceType::P
         && seq.prefix.sps_chroma_format_idc == VvcChromaFormat::Yuv420
         && seq.sps_max_luma_transform_size_64_flag == Some(true)

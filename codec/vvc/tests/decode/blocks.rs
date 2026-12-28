@@ -1018,36 +1018,41 @@ fn cabac_rows_preserve_local_dual_trees_and_merge_sao_before_reference_reuse() {
             ],
         ),
     ] {
-        let frames = assemble(stream);
-        let pictures = alongside(stream, BUDGET);
-        assert_eq!(frames.len(), 3);
-        assert_eq!(
-            frames[1].slices()[0].controls.sh_entry_point_offset_minus1,
-            offsets
-        );
-        assert_eq!(trace_digest(&pictures[1..], true), trace);
-        let mut order = super::VvcOutputOrder::default();
-        let mut support = super::DecodeSupport::default();
-        let mut tiny = Decoder::with_block_maps(1);
-        for (i, (au, pic)) in frames.iter().zip(&pictures).enumerate() {
-            support
-                .advance(au, &order.observe(au, ()).unwrap())
-                .unwrap();
-            assert_eq!(native_sha256(pic), pixels[i]);
-            if i == 0 || stream != WPP_TILES {
-                assert!(pic.hash_checks().eq([HashCheck::Compared {
-                    method: HashMethod::Md5,
-                    y: true,
-                    chroma: Some([true, true])
-                }]));
-            }
-            let bare = tiny.decode(au).unwrap().unwrap();
-            if i > 0 {
-                assert_eq!(bare.block_map(), Err(BlockMapError::BudgetExceeded));
-            }
-            same_picture(pic, &bare);
-        }
+        check_rows(stream, offsets, trace, pixels);
     }
+}
+
+fn check_rows(stream: &[u8], offsets: &[u32], trace: &str, pixels: [&str; 3]) -> Vec<Picture> {
+    let frames = assemble(stream);
+    let pictures = alongside(stream, BUDGET);
+    assert_eq!(frames.len(), 3);
+    assert_eq!(
+        frames[1].slices()[0].controls.sh_entry_point_offset_minus1,
+        offsets
+    );
+    assert_eq!(trace_digest(&pictures[1..], true), trace);
+    let mut order = super::VvcOutputOrder::default();
+    let mut support = super::DecodeSupport::default();
+    let mut tiny = Decoder::with_block_maps(1);
+    for (i, (au, pic)) in frames.iter().zip(&pictures).enumerate() {
+        support
+            .advance(au, &order.observe(au, ()).unwrap())
+            .unwrap();
+        assert_eq!(native_sha256(pic), pixels[i]);
+        if i == 0 || stream != WPP_TILES {
+            assert!(pic.hash_checks().eq([HashCheck::Compared {
+                method: HashMethod::Md5,
+                y: true,
+                chroma: Some([true, true])
+            }]));
+        }
+        let bare = tiny.decode(au).unwrap().unwrap();
+        if i > 0 {
+            assert_eq!(bare.block_map(), Err(BlockMapError::BudgetExceeded));
+        }
+        same_picture(pic, &bare);
+    }
+    pictures
 }
 
 #[test]
@@ -1067,6 +1072,8 @@ fn row_failure_points_at_the_subset_and_invalidates_the_prediction_chain() {
         (WPP_DENSE, 1691, 1, 0, 0, 0),       // CTU row ends before tile
         (WPP_DENSE, 1944, 1, 1, 505, 1),     // bottom of first tile
         (SAO_WIDE, 1403, 1, 0, 0, 1),        // row 1, same subset as row 0
+        (WPP_GRID, 4773, 1, 2, 34, 2),       // last row of two-column tile
+        (WPP_GRID, 4788, 1, 3, 55, 0),       // first row of one-column tile
     ] {
         let mut damaged = stream.to_vec();
         damaged[byte] ^= mask;
@@ -1089,7 +1096,7 @@ fn row_failure_points_at_the_subset_and_invalidates_the_prediction_chain() {
                 1944 => Some("end_of_tile_one_bit"),
                 1403 => Some("end_of_slice_one_bit"),
                 1458 => Some("byte_alignment_bit_equal_to_one"),
-                1466 | 1473 => Some("byte_alignment_bit_equal_to_zero"),
+                1466 | 1473 | 4773 | 4788 => Some("byte_alignment_bit_equal_to_zero"),
                 1476 => Some("rbsp_alignment_zero_bit"),
                 _ => None,
             } {
@@ -1106,29 +1113,149 @@ fn row_failure_points_at_the_subset_and_invalidates_the_prediction_chain() {
     }
 }
 
+// VTM 24.0. Repeat the 96x96 source in a 192x192 frame. CTUSize=64,
+// TileColumnWidthArray=2 and TileRowHeightArray=3, two unequal tiles.
+const WPP_GRID: &[u8] = include_bytes!("../vtm-rpr-wpp-grid.vvc");
+
 #[test]
-fn wide_wpp_tiles_are_rejected_before_reconstruction() {
-    // SAO_WIDE with WPP additionally restricts above-right prediction.
-    let frames = assemble(include_bytes!("../vtm-rpr-wpp-wide.vvc"));
-    let mut order = super::VvcOutputOrder::default();
-    let mut support = super::DecodeSupport::default();
-    support
-        .advance(&frames[0], &order.observe(&frames[0], ()).unwrap())
-        .unwrap();
-    assert!(matches!(
-        support.advance(&frames[1], &order.observe(&frames[1], ()).unwrap()),
-        Err(DecodeError::Unsupported("wavefront parallel processing"))
-    ));
-    for mut decoder in [Decoder::default(), Decoder::with_block_maps(BUDGET)] {
-        decoder.decode(&frames[0]).unwrap().unwrap();
-        assert!(matches!(
-            decoder.decode(&frames[1]),
-            Err(DecodeError::Unsupported("wavefront parallel processing"))
-        ));
-        assert!(matches!(
-            decoder.decode(&frames[2]),
-            Err(DecodeError::MissingReference)
-        ));
+fn each_tile_starts_new_contexts_and_has_one_subset_per_row() {
+    // Reproduce the independent EntryPointsPresent=0 control. Only the
+    // SPS and three slice headers differ, with identical VTM output.
+    let b = WPP_GRID;
+    let implicit = [
+        &b[..16],
+        &[0x8e],
+        &b[17..164],
+        &[0xfc],
+        &b[172..4714],
+        &[0x78],
+        &b[4719..4918],
+        &[0x3c],
+        &b[4924..],
+    ]
+    .concat();
+    for (stream, offsets) in [(b, &[21, 11, 20, 14, 8][..]), (&implicit[..], &[][..])] {
+        check_rows(
+            stream,
+            offsets,
+            "53ba8de52a5b358918c02baaa4a745f1d33895ec00cea0230e7430900b4acf16",
+            [
+                "1b1b78388466d8d3ad8a0f13b87997a7c9b659689fbc7e828481d8060b79b690",
+                "e067d76615d9324336ea2bd032f9f0781d33ce2f3ea3a168b38414ce398bcc95",
+                "9b6e51fd3fbbc2222a8f342714d2be4e03ee0bd0b8efbbb6a1ab0d714d3db8c3",
+            ],
+        );
+    }
+}
+
+// VTM 24.0, same 96x96 source and two-row tile as SAO_WIDE with
+// WPP and explicit entries. The two top CTUs in POC 1 move by 2
+// and 6 luma samples. The lower-left CTU must ignore the latter.
+// TMVPMode=2 uses POC 1 as the unscaled ColPic for POC 2 only.
+const WPP_MMVD: &[u8] = include_bytes!("../vtm-rpr-wpp-mmvd.vvc");
+const WPP_MERGE: &[u8] = include_bytes!("../vtm-rpr-wpp-merge.vvc");
+const WPP_PREFIX: &[u8] = include_bytes!("../vtm-rpr-wpp-tmvp-prefix.vvc");
+
+#[test]
+fn wide_wpp_restores_first_ctu_contexts_and_excludes_above_right_motion() {
+    const IDR: &str = "fa2a0dda5e18d6e539d04edfc80b10969c6f5af1a21daf7f9b1c8e3bbacbfb7d";
+    const FIRST: &str = "6caa42ac7d0410ce069b0be222d59d1d8aa1458c20e1ea5fe21e0b29ff99112a";
+    for (stream, trace, pixels, above_right, current) in [
+        (
+            &include_bytes!("../vtm-rpr-wpp-wide.vvc")[..],
+            "fa359d21846838b25239a759dcb0e27307333f164e90a0a714a6d2d6b592dcc0",
+            [
+                IDR,
+                "dc2c7bb0b22cb0a7dd1ddefbe36171adbb6e638e01fe4da2cdd2940db30f5013",
+                "79d022736011d8c9aac85831fd0ce150953643ab418f5fe6a9a4868b516a9e6c",
+            ],
+            32,
+            -32,
+        ),
+        (
+            WPP_MMVD,
+            "7345fe421e1b147705cbef2f81403d6f266ea2156cfb6d39ca3462e7082d5ade",
+            [
+                IDR,
+                FIRST,
+                "cb3bc417a5f0010b4851d3b8da398a1e4dbc64c7f7602308297040a188b6a067",
+            ],
+            96,
+            -32,
+        ),
+        (
+            WPP_MERGE,
+            "dcaa96050b9ed5fac2cb66452288ae0071b2d99add508580a5c5ed45c1354931",
+            [
+                IDR,
+                "be5f32f5e712994779c93106d5fb178747946a709ac1e692b952c3c9351eedb0",
+                "bf8d75bdedb172e11a88c16121912dcc8099d3fb47318d229c55cc226e313033",
+            ],
+            96,
+            0,
+        ),
+        (
+            WPP_PREFIX,
+            "fcd9b8f9f02ff2e7e719a0d2e91245db0c33718f6e3d72cdef46479db6c37669",
+            [
+                IDR,
+                FIRST,
+                "737d57f3291979e20f8830a13c4f7aa237fdfe98f68937f6a16aad3948e78db3",
+            ],
+            96,
+            -32,
+        ),
+    ] {
+        let pictures = check_rows(stream, &[18], trace, pixels);
+        let p = &pictures[1];
+        assert_motion(p, (63, 63), 0, 0, [0, 32]);
+        assert_motion(p, (64, 63), 0, 0, [0, above_right]);
+        assert_motion(p, (0, 64), 0, 0, [0, current]);
+        let syntax = p.block_map().unwrap().at(0, 64).unwrap();
+        assert!(syntax.merge);
+        if stream == WPP_PREFIX {
+            // POC 2 chooses A1 before B0 and the temporal candidate.
+            assert_motion(&pictures[2], (48, 64), 1, 0, [0, -32]);
+        }
+    }
+}
+
+#[test]
+fn unverified_wavefront_prediction_never_commits_to_the_dpb() {
+    for (stream, index, reason) in [
+        (
+            &include_bytes!("../vtm-rpr-wpp-intra.vvc")[..],
+            1,
+            "WPP above-right intra samples",
+        ),
+        (
+            &include_bytes!("../vtm-rpr-wpp-tmvp-col.vvc")[..],
+            2,
+            "WPP temporal merge candidate",
+        ),
+    ] {
+        let frames = assemble(stream);
+        let mut order = super::VvcOutputOrder::default();
+        let mut support = super::DecodeSupport::default();
+        for (i, au) in frames.iter().enumerate().take(index + 1) {
+            let batch = order.observe(au, ()).unwrap();
+            assert_eq!(batch.references[0].collocated.is_some(), i == 2);
+            // The restriction depends on a decoded CU.
+            support.advance(au, &batch).unwrap();
+        }
+        for mut decoder in [Decoder::default(), Decoder::with_block_maps(BUDGET)] {
+            for frame in &frames[..index] {
+                decoder.decode(frame).unwrap().unwrap();
+            }
+            assert!(
+                matches!(decoder.decode(&frames[index]),Err(DecodeError::Unsupported(r)) if r==reason)
+            );
+            assert!(matches!(
+                decoder.decode(frames.get(index + 1).unwrap_or(&frames[index])),
+                Err(DecodeError::MissingReference)
+            ));
+            decoder.decode(&frames[0]).unwrap().unwrap();
+        }
     }
 }
 

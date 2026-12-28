@@ -258,6 +258,9 @@ impl Capture {
             if cus.len() != infos.len() || cus.len() != residuals.len() {
                 return Err(DecodeError::InconsistentPicture);
             }
+            let wpp_edge = ctu.y_ctb != 0
+                && ctu.x_ctb + 1 < layout.pic_width_in_ctbs_y
+                && walker.sps().sps_entropy_coding_sync_enabled_flag;
             for ((cu, info), residual) in cus.iter_mut().zip(&mut infos).zip(&residuals) {
                 if let Some((_, rect)) = placement {
                     if cu.ctu_addr_rs != ctu.ctu_addr_rs
@@ -288,7 +291,11 @@ impl Capture {
                     return Err(DecodeError::Unsupported("explicit inter MTS syntax"));
                 }
                 let projected = if let Some(s) = sampler.as_deref() {
-                    s.mmvd_input(walker, info, references)?
+                    if wpp_edge {
+                        s.wavefront_input(walker, info, references)?
+                    } else {
+                        s.mmvd_input(walker, info, references)?
+                    }
                 } else {
                     None
                 };

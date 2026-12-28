@@ -1,7 +1,8 @@
-//! H.266 V4 §§8.3.3 and 8.5.2.7. An ILRP is long-term and has zero
-//! POC distance. The walker lacks this marking. Derive the actual MMVD
-//! motion before it updates the motion field, HMVP and deblocking.
+//! H.266 V4 §§6.4.4, 8.3.3 and 8.5.2.2–7. The public prediction walker
+//! lacks both the WPP upper-right boundary and long-term ILRP marking.
+//! Derive the actual motion before updating the motion field, HMVP and DBF.
 use super::{DecodeError, Result, Sampler, VvcReferenceTarget, VvcSliceReferences};
+use crate::output::VvcReferenceBinding;
 use oxideav_h266::{
     amvp::{
         AmvpRefContext, RefList, derive_final_mv, derive_hmvp_mvp_candidates,
@@ -11,8 +12,8 @@ use oxideav_h266::{
     coding_tree::TreeType,
     ctu::CtuWalker,
     inter::{
-        MotionVector, MvField, NonMergeInterData, build_merge_cand_list_b, derive_mmvd_offset,
-        derive_spatial_merge_candidates,
+        MotionVector, MvField, NonMergeInterData, SpatialMergeCandidate, build_merge_cand_list,
+        build_merge_cand_list_b, derive_mmvd_offset, derive_spatial_merge_candidates,
     },
     leaf_cu::{CuPredMode, InterPredDir, LeafCuInfo},
     slice_header::SliceType,
@@ -47,13 +48,8 @@ impl Sampler<'_> {
         if !field.pred_flag_l0 || !field.pred_flag_l1 {
             return Ok(None);
         }
-        let active = |list: usize, idx: i32| {
-            refs.lists[list]
-                .get(usize::try_from(idx).ok()?)
-                .filter(|r| r.active)
-        };
         let target = |list, idx| {
-            active(list, idx)
+            active(refs, list, idx)
                 .map(|r| r.target)
                 .ok_or(DecodeError::MissingReference)
         };
@@ -79,43 +75,167 @@ impl Sampler<'_> {
             field.ref_idx_l1 = -1;
             field.bcw_idx = 0;
         }
-        // Match the walker's shared translational reconstruction step.
-        // Only this dispatch changes. Keep the true syntax for every
-        // other operation, including the residual and block map.
-        let shift = AmvrShift::for_inter(field.hpel_if_idx == 1, 0);
-        let mvd = |list: RefList, index: i32, mv| {
-            let poc = |list, idx| active(list, idx)?.source.poc();
-            let ctx = AmvpRefContext {
-                list,
-                current_ref_poc: poc(usize::from(list == RefList::L1), index)
-                    .ok_or(DecodeError::MissingReference)?,
-                poc_of_l0_ref: &|i| poc(0, i),
-                poc_of_l1_ref: &|i| poc(1, i),
-            };
-            difference(walker, info, &ctx, shift, mv)
-        };
-        let mut dispatch = *info;
-        dispatch.inter.general_merge_flag = false;
-        dispatch.inter.non_merge = NonMergeInterData {
-            pred_dir: if field.pred_flag_l1 {
-                InterPredDir::PredBi
-            } else {
-                InterPredDir::PredL0
-            },
-            ref_idx_l0: field.ref_idx_l0,
-            ref_idx_l1: field.ref_idx_l1,
-            mvd_l0: mvd(RefList::L0, field.ref_idx_l0, field.mv_l0)?,
-            mvd_l1: if field.pred_flag_l1 {
-                mvd(RefList::L1, field.ref_idx_l1, field.mv_l1)?
-            } else {
-                MotionVector::ZERO
-            },
-            amvr_shift: shift,
-            bcw_idx: field.bcw_idx,
-            ..Default::default()
-        };
-        Ok(Some((dispatch, field)))
+        project(
+            walker,
+            info,
+            refs,
+            field,
+            "mixed inter-layer MMVD precision",
+        )
     }
+
+    // §6.4.4. Only B0 can lie beyond this WPP column for a translational
+    // merge. Its position (xCb + cbWidth, yCb - 1) reaches an already
+    // decoded neighbour exactly at the CTU's top-right corner.
+    pub(in crate::decode) fn wavefront_input<R: Copy>(
+        &self,
+        walker: &CtuWalker<'_, '_>,
+        info: &LeafCuInfo,
+        refs: &VvcSliceReferences<R>,
+    ) -> Result<Option<(LeafCuInfo, MvField)>> {
+        if walker.slice_header().sh_slice_type != SliceType::P {
+            return Err(DecodeError::Unsupported("WPP row prediction"));
+        }
+        if info.pred_mode != CuPredMode::Inter {
+            return Err(DecodeError::Unsupported("WPP above-right intra samples"));
+        }
+        let size = walker.layout().ctb_size_y;
+        if !info.y0.is_multiple_of(size) || !(info.x0 + info.cb_width).is_multiple_of(size) {
+            return Ok(None);
+        }
+        if !info.inter.general_merge_flag {
+            return Err(DecodeError::Unsupported("WPP above-right AMVP"));
+        }
+        let merge = &info.inter.merge_data;
+        if info.tree != TreeType::SingleTree
+            || merge.ciip_flag
+            || merge.gpm_flag
+            || merge.merge_subblock_flag
+        {
+            return Err(DecodeError::Unsupported("WPP above-right merge mode"));
+        }
+        let mut candidates = spatial(walker, info);
+        if !remove_above_right(&mut candidates, merge.merge_idx, refs.collocated.is_some())? {
+            return Ok(None);
+        }
+        let active = refs.lists[0].iter().filter(|r| r.active).count();
+        let list = build_merge_cand_list(
+            &candidates,
+            walker.cu_tool_flags().max_num_merge_cand,
+            None,
+            Some(walker.hmvp_table()),
+            active as u32,
+        );
+        let mut field = *list
+            .get(merge.merge_idx as usize)
+            .ok_or(DecodeError::InconsistentPicture)?;
+        if !field.pred_flag_l0 || field.pred_flag_l1 {
+            return Err(DecodeError::InconsistentPicture);
+        }
+        // §8.5.2.7 (581–584). A unidirectional base gets the raw offset.
+        if merge.mmvd_merge_flag {
+            let delta = derive_mmvd_offset(
+                merge.mmvd_distance_idx,
+                merge.mmvd_direction_idx,
+                self.mmvd_fullpel,
+            );
+            field.mv_l0 = add_offset(field.mv_l0, delta, false);
+        }
+        field.cu_skip_flag = info.inter.cu_skip_flag;
+        field.ref_idx_l1 = -1;
+        project(walker, info, refs, field, "WPP merge precision")
+    }
+}
+
+// Equation (481) orders the spatial candidates B1, A1, B0, A0, B2.
+// Removing B0 leaves the initial prefix and its selected index intact.
+// Four available neighbours can have suppressed B2 under §8.5.2.3.
+fn remove_above_right(
+    candidates: &mut [SpatialMergeCandidate; 5],
+    index: u32,
+    temporal: bool,
+) -> Result<bool> {
+    let [b1, a1, b0, a0, _] = candidates;
+    if !b0.available || index < u32::from(b1.available) + u32::from(a1.available) {
+        return Ok(false);
+    }
+    if b1.available && a1.available && a0.available {
+        return Err(DecodeError::Unsupported("WPP upper-left merge candidate"));
+    }
+    if temporal {
+        return Err(DecodeError::Unsupported("WPP temporal merge candidate"));
+    }
+    *b0 = SpatialMergeCandidate {
+        available: false,
+        field: MvField::UNAVAILABLE,
+    };
+    Ok(true)
+}
+
+fn active<R>(
+    refs: &VvcSliceReferences<R>,
+    list: usize,
+    idx: i32,
+) -> Option<&VvcReferenceBinding<R>> {
+    refs.lists[list]
+        .get(usize::try_from(idx).ok()?)
+        .filter(|r| r.active)
+}
+
+fn project<R: Copy>(
+    walker: &CtuWalker<'_, '_>,
+    info: &LeafCuInfo,
+    refs: &VvcSliceReferences<R>,
+    field: MvField,
+    precision: &'static str,
+) -> Result<Option<(LeafCuInfo, MvField)>> {
+    // Match the walker's shared translational reconstruction step.
+    // Only this dispatch changes. Keep the true syntax for every
+    // other operation, including the residual and block map.
+    let shift = AmvrShift::for_inter(field.hpel_if_idx == 1, 0);
+    let mvd = |list: RefList, index: i32, mv| {
+        let poc = |list, idx| active(refs, list, idx)?.source.poc();
+        let ctx = AmvpRefContext {
+            list,
+            current_ref_poc: poc(usize::from(list == RefList::L1), index)
+                .ok_or(DecodeError::MissingReference)?,
+            poc_of_l0_ref: &|i| poc(0, i),
+            poc_of_l1_ref: &|i| poc(1, i),
+        };
+        difference(walker, info, &ctx, shift, mv, precision)
+    };
+    let mut dispatch = *info;
+    dispatch.inter.general_merge_flag = false;
+    dispatch.inter.non_merge = NonMergeInterData {
+        pred_dir: if field.pred_flag_l1 {
+            InterPredDir::PredBi
+        } else {
+            InterPredDir::PredL0
+        },
+        ref_idx_l0: field.ref_idx_l0,
+        ref_idx_l1: field.ref_idx_l1,
+        mvd_l0: mvd(RefList::L0, field.ref_idx_l0, field.mv_l0)?,
+        mvd_l1: if field.pred_flag_l1 {
+            mvd(RefList::L1, field.ref_idx_l1, field.mv_l1)?
+        } else {
+            MotionVector::ZERO
+        },
+        amvr_shift: shift,
+        bcw_idx: field.bcw_idx,
+        ..Default::default()
+    };
+    Ok(Some((dispatch, field)))
+}
+
+fn spatial(walker: &CtuWalker<'_, '_>, info: &LeafCuInfo) -> [SpatialMergeCandidate; 5] {
+    derive_spatial_merge_candidates(
+        info.x0 as i32,
+        info.y0 as i32,
+        info.cb_width as i32,
+        info.cb_height as i32,
+        walker.motion_field(),
+        walker.sps().tool_flags.log2_parallel_merge_level_minus2 + 2,
+    )
 }
 
 fn merge_base<R>(
@@ -126,14 +246,7 @@ fn merge_base<R>(
     // The layered plan excludes temporal MVP for mixed lists. Reuse the
     // walker's checked spatial-neighbour and history candidates before
     // reconstructing this leaf. Both lists retain their original order.
-    let spatial = derive_spatial_merge_candidates(
-        info.x0 as i32,
-        info.y0 as i32,
-        info.cb_width as i32,
-        info.cb_height as i32,
-        walker.motion_field(),
-        walker.sps().tool_flags.log2_parallel_merge_level_minus2 + 2,
-    );
+    let spatial = spatial(walker, info);
     let [l0, l1] = refs
         .lists
         .each_ref()
@@ -173,6 +286,7 @@ fn difference(
     ctx: &AmvpRefContext<'_>,
     shift: AmvrShift,
     mv: MotionVector,
+    precision: &'static str,
 ) -> Result<MotionVector> {
     let spatial = derive_spatial_mvp_candidates(
         info.x0 as i32,
@@ -197,7 +311,7 @@ fn difference(
         y: (mv.y - mvp.y) >> shift.value(),
     };
     if derive_final_mv(mvp, delta, shift) != mv {
-        return Err(DecodeError::Unsupported("mixed inter-layer MMVD precision"));
+        return Err(DecodeError::Unsupported(precision));
     }
     Ok(delta)
 }
@@ -205,6 +319,64 @@ fn difference(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn wavefront_preserves_the_prefix_and_checks_whether_b2_would_reappear() {
+        use oxideav_h266::inter::MotionField;
+        let mut motion = MotionField::new(96, 96);
+        let points = [(60, 60), (44, 76), (64, 60), (44, 80), (44, 60)]; // B1, A1, B0, A0, B2
+        for (i, (x, y)) in points.into_iter().enumerate() {
+            motion.write_block(
+                x,
+                y,
+                4,
+                4,
+                MvField {
+                    available: true,
+                    mode_inter: true,
+                    pred_flag_l0: true,
+                    ref_idx_l0: 0,
+                    mv_l0: MotionVector {
+                        x: 4 * (i as i32 + 1),
+                        y: 0,
+                    },
+                    ..MvField::UNAVAILABLE
+                },
+            );
+        }
+        let derive =
+            |field: &MotionField| derive_spatial_merge_candidates(48, 64, 16, 16, field, 2);
+        let mut all = derive(&motion);
+        motion.set_region(0, 0, 96, 96, 64);
+        assert_eq!(all.map(|c| c.available), [true, true, true, true, false]);
+        assert_eq!(
+            derive(&motion).map(|c| c.available),
+            [true, true, false, true, true]
+        );
+        for idx in 0..2 {
+            assert!(!remove_above_right(&mut all, idx, true).unwrap());
+        }
+        assert!(matches!(
+            remove_above_right(&mut all, 2, false),
+            Err(DecodeError::Unsupported("WPP upper-left merge candidate"))
+        ));
+
+        motion.clear_region();
+        motion.write_block(44, 80, 4, 4, MvField::UNAVAILABLE);
+        let mut three = derive(&motion);
+        assert!(matches!(
+            remove_above_right(&mut three, 2, true),
+            Err(DecodeError::Unsupported("WPP temporal merge candidate"))
+        ));
+        assert!(remove_above_right(&mut three, 2, false).unwrap());
+        motion.set_region(0, 0, 96, 96, 64);
+        for (actual, expected) in three.into_iter().zip(derive(&motion)) {
+            assert_eq!(
+                (actual.available, actual.field),
+                (expected.available, expected.field)
+            );
+        }
+    }
 
     #[test]
     fn mixed_offsets_clip_both_polarities_at_the_motion_limits() {

@@ -75,9 +75,7 @@ pub(super) fn local_views<T>(
     let mut push = |rect: Rect, sh: &StatefulSliceHeader| {
         if rect.height > layout.ctb_size_y
             && (wpp || sh.sh_sao_luma_used_flag || sh.sh_sao_chroma_used_flag)
-            && !(require_tiles
-                && sampling.rows() == decode::RowSyntax::Subsets
-                && (!wpp || rect.width <= layout.ctb_size_y))
+            && !(require_tiles && sampling.rows() == decode::RowSyntax::Subsets)
         {
             return false;
         }
