@@ -19,9 +19,27 @@ pub(super) enum Layout {
 }
 
 impl Layout {
-    pub(super) fn derive(info: &LeafCuInfo, residual: &LeafCuResidual, max: u32) -> Result<Self> {
-        if info.pred_mode == CuPredMode::Intra {
-            return Ok(isp_layout(info, residual)?.map_or(Self::Single, Self::Split));
+    pub(super) fn derive(
+        info: &LeafCuInfo,
+        residual: &LeafCuResidual,
+        max: u32,
+        tiled: bool,
+    ) -> Result<Option<Self>> {
+        let oversized = info.cb_width.max(info.cb_height) > max;
+        match (info.pred_mode, info.tree) {
+            (CuPredMode::Intra, _) if !oversized && residual.inter_tus.is_empty() => {
+                return Ok(Some(
+                    isp_layout(info, residual)?.map_or(Self::Single, Self::Split),
+                ));
+            }
+            // §§7.3.11.9 and 8.4.5.1. Across RPR tiles, intra
+            // predictions above MaxTbSizeY use the same grid as inter.
+            // Require the complete transform leaves used by intra_tiles.
+            // The single-tile SbTMVP pass keeps its own admission limit.
+            (CuPredMode::Intra, TreeType::SingleTree)
+                if tiled && oversized && max == 32 && !residual.inter_tus.is_empty() => {}
+            (CuPredMode::Inter, TreeType::SingleTree) => {}
+            _ => return Ok(None),
         }
         if info.isp_split != IspSplitType::NoSplit || !residual.luma_subparts.is_empty() {
             return Err(DecodeError::InconsistentPicture);
@@ -32,9 +50,8 @@ impl Layout {
             width: info.cb_width,
             height: info.cb_height,
         };
-        if !info.cu_sbt_flag && rect.width.max(rect.height) <= max && residual.inter_tus.is_empty()
-        {
-            return Ok(Self::Single);
+        if !info.cu_sbt_flag && !oversized && residual.inter_tus.is_empty() {
+            return Ok(Some(Self::Single));
         }
         let mut units = TransformUnit::layout(rect, max, info, residual)?;
         if info.cu_sbt_flag {
@@ -65,7 +82,7 @@ impl Layout {
                     split.jc2[i],
                 ] = flags(&unit);
             }
-            return Ok(Self::Split(split));
+            return Ok(Some(Self::Split(split)));
         }
         // §7.3.11.9 still partitions a skipped CU above MaxTbSizeY.
         // Missing TU records in that case mean every CBF is zero.
@@ -81,7 +98,7 @@ impl Layout {
             }
             [map.y[y][x], map.cb[y][x], map.cr[y][x], map.jc2[y][x]] = flags(&unit);
         }
-        Ok(Self::Tiled(map))
+        Ok(Some(Self::Tiled(map)))
     }
 }
 
@@ -170,7 +187,7 @@ mod tests {
                 .collect(),
             ..Default::default()
         };
-        let Layout::Split(split) = Layout::derive(&info, &levels, 64).unwrap() else {
+        let Some(Layout::Split(split)) = Layout::derive(&info, &levels, 64, false).unwrap() else {
             panic!("ISP")
         };
         assert!(split.luma_only && !split.vertical);
@@ -178,7 +195,7 @@ mod tests {
         assert_eq!(split.y_coded, [true, false, true, false]);
         levels.luma_subparts[2].y_offset = 2;
         assert!(matches!(
-            Layout::derive(&info, &levels, 64),
+            Layout::derive(&info, &levels, 64, false),
             Err(DecodeError::InconsistentPicture)
         ));
     }
@@ -199,7 +216,8 @@ mod tests {
             tu_c_res_mode: TuCResMode::CbCrCoded.raw(),
             ..Default::default()
         };
-        let Layout::Split(split) = Layout::derive(&info, &LeafCuResidual::default(), 64).unwrap()
+        let Some(Layout::Split(split)) =
+            Layout::derive(&info, &LeafCuResidual::default(), 64, false).unwrap()
         else {
             panic!("SBT")
         };
@@ -209,6 +227,70 @@ mod tests {
         for flags in [split.y_coded, split.cb_coded, split.cr_coded, split.jc2] {
             assert_eq!(flags, [false, true, false, false]);
         }
+    }
+
+    #[test]
+    fn tiled_intra_requires_the_actual_single_tree_grid() {
+        let info = LeafCuInfo {
+            x0: 128,
+            y0: 64,
+            cb_width: 16,
+            cb_height: 64,
+            pred_mode: CuPredMode::Intra,
+            ..Default::default()
+        };
+        let mut levels = LeafCuResidual {
+            inter_tus: vec![
+                InterTu {
+                    w: 16,
+                    h: 32,
+                    tu_y_coded: true,
+                    ..Default::default()
+                },
+                InterTu {
+                    w: 16,
+                    h: 32,
+                    y: 32,
+                    tu_cb_coded: true,
+                    tu_cr_coded: true,
+                    joint_cbcr: true,
+                    tu_c_res_mode: TuCResMode::CbCrCoded.raw(),
+                    ..Default::default()
+                },
+            ],
+            ..Default::default()
+        };
+        let Some(Layout::Tiled(map)) = Layout::derive(&info, &levels, 32, true).unwrap() else {
+            panic!("missing intra transform grid")
+        };
+        assert_eq!(map.tile(), 32);
+        assert!(map.y[0][0] && !map.y[1][0]);
+        for component in [map.cb, map.cr, map.jc2] {
+            assert!(!component[0][0] && component[1][0]);
+        }
+        assert!(Layout::derive(&info, &levels, 32, false).unwrap().is_none());
+        assert!(
+            Layout::derive(&info, &LeafCuResidual::default(), 32, true)
+                .unwrap()
+                .is_none()
+        );
+        for tree in [TreeType::DualTreeLuma, TreeType::DualTreeChroma] {
+            let dual = LeafCuInfo { tree, ..info };
+            assert!(Layout::derive(&dual, &levels, 32, true).unwrap().is_none());
+        }
+        let isp = LeafCuInfo {
+            isp_split: IspSplitType::HorSplit,
+            ..info
+        };
+        assert!(matches!(
+            Layout::derive(&isp, &levels, 32, true),
+            Err(DecodeError::InconsistentPicture)
+        ));
+        levels.inter_tus.pop();
+        assert!(matches!(
+            Layout::derive(&info, &levels, 32, true),
+            Err(DecodeError::InconsistentPicture)
+        ));
     }
 
     #[test]
@@ -245,7 +327,7 @@ mod tests {
             ],
             ..Default::default()
         };
-        let Layout::Tiled(map) = Layout::derive(&info, &levels, 64).unwrap() else {
+        let Some(Layout::Tiled(map)) = Layout::derive(&info, &levels, 64, false).unwrap() else {
             panic!("implicit split")
         };
         assert_eq!(map.tile(), 64);
@@ -255,7 +337,7 @@ mod tests {
         assert_eq!(map.jc2[0], [false, true, false, false]);
         levels.inter_tus[1].x = 0;
         assert!(matches!(
-            Layout::derive(&info, &levels, 64),
+            Layout::derive(&info, &levels, 64, false),
             Err(DecodeError::InconsistentPicture)
         ));
     }

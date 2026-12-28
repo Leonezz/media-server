@@ -1166,10 +1166,15 @@ fn cabac_rows_preserve_local_dual_trees_and_merge_sao_before_reference_reuse() {
     }
 }
 
-fn check_rows(stream: &[u8], offsets: &[u32], trace: &str, pixels: [&str; 3]) -> Vec<Picture> {
+fn check_rows<const N: usize>(
+    stream: &[u8],
+    offsets: &[u32],
+    trace: &str,
+    pixels: [&str; N],
+) -> Vec<Picture> {
     let frames = assemble(stream);
     let pictures = alongside(stream, BUDGET);
-    assert_eq!(frames.len(), 3);
+    assert_eq!(frames.len(), N);
     assert_eq!(
         frames[1].slices()[0].controls.sh_entry_point_offset_minus1,
         offsets
@@ -3305,6 +3310,179 @@ fn clipped_ctus_infer_quad_splits_below_min_qt_without_reading_a_bin() {
             assert_eq!((last.qt_depth, last.mtt_depth), (depth, 0));
         }
         replay_last_with_map(&frames, &pictures);
+    }
+}
+
+// VTM 24.0, CTU64, Log2MaxTbSize=5. Replace a 16x16 checkerboard
+// with a ramp or vertical stripes at POC 2. Alternate full and half
+// resolutions. Only the full pictures have a tile grid. Each picture
+// uses the previous one as its only active reference in each list.
+const RPR_INTRA_COLS: &[u8] = include_bytes!("../vtm-rpr-tb32-cols-b.vvc");
+const RPR_INTRA_TALL: &[u8] = include_bytes!("../vtm-rpr-tb32-tall-p.vvc");
+
+#[test]
+fn large_intra_tus_cross_tile_edges_before_the_next_resampling_step() {
+    for (stream, offsets, flag, [x, y, width, height], trace, pixels, changes) in [
+        // Four tile columns (B) and four tile rows (P), with no SAO.
+        (
+            RPR_INTRA_COLS,
+            &[][..],
+            165,
+            [192, 64, 64, 64],
+            "81d2935ff3c77010febe88fc9ac1cb096bba4ea73aaf1ed53b4cb2f5059f80fb",
+            [
+                "a47d79326a39a63dab5237869e571be0d46a9603fcf0513dcaa2a850e99c5ff4",
+                "4063697e17078b47cb770f321c97da3ca961c1158e208dbbbf79096c749450fb",
+                "daa36473f67a75a41f2e5db884cd83aeefe27dd6eae59919e401264644b445b4",
+                "1b8f022f91ab3f36f962370d56e3b998f0a70ec97a271ebf777f9f43864b3725",
+            ],
+            [[1597, 400, 384], [593, 93, 84]],
+        ),
+        (
+            include_bytes!("../vtm-rpr-tb32-rows-p.vvc").as_slice(),
+            &[1][..],
+            123,
+            [64, 192, 64, 64],
+            "40a2e542ed7f5110e16882836665f737a7c307ed7808227f9a68020d8e7df736",
+            [
+                "62dd3d06e3aeaf65ac5b93d66d3726529b6ae438afc1f67f727434e595e39289",
+                "e4e93274669a23bfd5e01fb2db684b5125f711fa24e64cd5b9b578839ab2c73e",
+                "14013ef4475aeba3fabe436bd1706ba06ec44e7c6758612ed767d532d76a4a2a",
+                "b677dc9a98123b3d2c78e9319cc2090830168c53ed43d75a99f77005c8ed1093",
+            ],
+            [[1611, 384, 366], [599, 50, 54]],
+        ),
+        // A 2x2 grid with short edge tiles. WPP, MIP and implicit
+        // lengths on B. No WPP on P, which includes 8x64 CUs and
+        // joint chroma residuals. SAO follows the deblocking pass.
+        (
+            include_bytes!("../vtm-rpr-tb32-wide-b.vvc").as_slice(),
+            &[][..],
+            166,
+            [128, 144, 64, 32],
+            "85bc52e21d4fd05c0d301b1cd4a19bdb08e164424347e94dfc03f26bbac1ea15",
+            [
+                "6d3ec777c2eb8c51308bab43a35ce74fe65effccf8ebb6dc4be9702ffef9d241",
+                "391b1afe7e783a365880d632597a70e2899b17ab57b921fc7050cb85d441060c",
+                "01d1e7aca04880a87ad9cbcd92b498d66113e6c23de6dba40e721e75076a61cb",
+                "e9a9d8cdc24dfc59422eba566bb7ab99fe3619a1cf0e483b19a5a032f8639d5e",
+            ],
+            [[1602, 421, 376], [636, 69, 58]],
+        ),
+        (
+            RPR_INTRA_TALL,
+            &[][..],
+            125,
+            [128, 64, 16, 64],
+            "6efb148a9f3e6f794126984a5e38eac9f6f94f0e2f41901bb73ec69284fbe860",
+            [
+                "ed2d2695c4ba8aa1ab80d9b48866222e74ccf732fbf6dc74ec45c2192ea7128b",
+                "dfdd46a56420f0950d1243da0f0d5541d5333dd7bf8428d6c38be0019d81a4a7",
+                "6eeb692681163e33e7923c25a2eb2a5ab0be3cd2158e275055858a771945aa6c",
+                "2da93b7989ab33f2c2120fcbbd4478ebae6e1e7085d41bb46a08bb3dfe9e60eb",
+            ],
+            [[1386, 417, 424], [574, 172, 165]],
+        ),
+    ] {
+        let pictures = check_rows(stream, offsets, trace, pixels);
+        let frames = assemble(stream);
+        let leaf = pictures[2]
+            .block_map()
+            .unwrap()
+            .at(x + width - 1, y + height - 1)
+            .unwrap();
+        assert_eq!(leaf.mode, Mode::Intra);
+        assert_eq!(
+            leaf.rect,
+            Rect {
+                x,
+                y,
+                width,
+                height
+            }
+        );
+        let grid = frames[2].config().picture().grid.as_ref().unwrap();
+        assert_eq!(grid.pps_loop_filter_across_tiles_enabled_flag, Some(true));
+        assert!(frames[3].config().picture().grid.is_none());
+        let InterMotion::Translational(lists) =
+            pictures[3].block_map().unwrap().at(0, 0).unwrap().motion
+        else {
+            panic!("expected a resampled reference")
+        };
+        assert_eq!(lists[0].unwrap().reference.poc(), Some(2));
+
+        // Only change pps_loop_filter_across_tiles_enabled_flag.
+        // DecoderApp gives identical POC 0 and 1. The POC 3 changes
+        // are entirely due to reuse of the differently filtered POC 2.
+        let mut isolated = stream.to_vec();
+        isolated[flag] ^= 0x80;
+        let control = without_suffix_sei_from(&isolated, 2);
+        let grid = control[2].config().picture().grid.as_ref().unwrap();
+        assert_eq!(grid.pps_loop_filter_across_tiles_enabled_flag, Some(false));
+        let mut local = Decoder::default();
+        let mut replay = Decoder::with_block_maps(BUDGET);
+        for (i, au) in frames.iter().enumerate() {
+            let other = local.decode(&control[i]).unwrap().unwrap();
+            if i < 2 {
+                same_picture(&pictures[i], &other);
+            } else {
+                assert_eq!(changed_samples(&pictures[i], &other), changes[i - 2]);
+            }
+            let replayed = if i == 3 {
+                replay.decode(au).unwrap().unwrap()
+            } else {
+                replay.decode_without_block_map(au).unwrap().unwrap()
+            };
+            same_picture(&pictures[i], &replayed);
+            if i == 3 {
+                assert_eq!(pictures[i].block_map(), replayed.block_map());
+            }
+        }
+    }
+}
+
+#[test]
+fn incomplete_resampled_tiles_cannot_enter_the_next_picture() {
+    // The eighth WPP subset and the fourth single-stream tile.
+    // VTM rejects each altered last byte at BinDecoder::finish.
+    for (stream, byte, subset, start, row) in [
+        (RPR_INTRA_COLS, 1697, 7, 861, 1),
+        (RPR_INTRA_TALL, 822, 3, 247, 0),
+    ] {
+        let mut damaged = stream.to_vec();
+        damaged[byte] ^= 1;
+        let broken = assemble(&damaged);
+        for mut decoder in [
+            Decoder::default(),
+            Decoder::with_block_maps(1),
+            Decoder::with_block_maps(BUDGET),
+        ] {
+            for au in &broken[..2] {
+                decoder.decode_without_block_map(au).unwrap().unwrap();
+            }
+            let Err(DecodeError::Backend(cause)) = decoder.decode(&broken[2]) else {
+                panic!("expected an invalid tile tail")
+            };
+            assert_eq!(
+                cause.to_string(),
+                format!(
+                    "VVC CABAC subset {subset} at slice data RBSP byte {start}, local CTU row {row}"
+                )
+            );
+            assert!(matches!(
+                cause.source().unwrap().downcast_ref::<DecodeError>(),
+                Some(DecodeError::Syntax(
+                    codec_vvc::VvcCodecError::InvalidField {
+                        field: "rbsp_alignment_zero_bit",
+                        ..
+                    }
+                ))
+            ));
+            assert!(matches!(
+                decoder.decode(&broken[3]),
+                Err(DecodeError::MissingReference)
+            ));
+        }
     }
 }
 

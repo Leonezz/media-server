@@ -176,21 +176,21 @@ pub(super) fn coded_leaf(
     tus: &LeafCuResidual,
     sampler: &Sampler<'_>,
 ) -> Result<Option<DeblockCu>> {
-    let max = max_tb_size(walker);
-    if !matches!(cu.pred_mode, CuPredMode::Inter | CuPredMode::Intra)
-        || (cu.tree != TreeType::SingleTree && cu.pred_mode != CuPredMode::Intra)
-        || (cu.pred_mode == CuPredMode::Intra
-            && (cu.cb_width.max(cu.cb_height) > max || !tus.inter_tus.is_empty()))
-    {
+    let tiled = walker
+        .pps()
+        .partition
+        .as_ref()
+        .is_some_and(|p| p.num_tiles_in_pic > 1);
+    let Some(layout) = Layout::derive(cu, tus, max_tb_size(walker), tiled)? else {
         return Ok(None);
-    }
+    };
     let (_, qp_y) =
         Capture::quantizers(walker, cu).map_err(|_| DecodeError::InconsistentPicture)?;
     Ok(Some(record(
         cu,
         qp_y,
         sampler.deblock_qps(walker, cu, tus, qp_y)?,
-        Layout::derive(cu, tus, max)?,
+        layout,
     )))
 }
 
