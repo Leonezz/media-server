@@ -159,6 +159,37 @@ fn fits_projection((width, height): (u32, u32), format: VvcChromaFormat) -> bool
     cells + chroma <= MAX_CUS as u64
 }
 
+// §§9.3.2.5 and 9.3.4.3.2–5. Each subset starts with 9 bits and
+// range 510. Every decision shrinks the range by at least 4 (1592).
+// Each renormalization bit restores at most 255 and each bypass bin
+// takes one bit. Before the final terminate bin the range is at least
+// 256. Thus a B-bit subset can contain at most 64 * (B - 8) decision
+// and bypass bins, including the initial credit of 510 - 256.
+//
+// §§7.3.11.5 and 7.3.11.10. In the supported I slices each luma or
+// joint leaf needs two mode bins (MIP and transpose, MRL and index,
+// or MPM and planar/remainder) and at least the first luma CBF, even
+// for ISP. A chroma leaf needs its mode and both chroma CBFs. Count
+// all RBSP bits, including alignment and zero words, conservatively.
+pub(super) fn fits_intra_subsets(slices: impl Iterator<Item = (u32, u32)>) -> bool {
+    const MIN_BINS_PER_LEAF: u64 = 3;
+    const MAX_BINS_PER_BIT: u64 = 64;
+    let mut remaining = MAX_CUS as u64 * MIN_BINS_PER_LEAF / MAX_BINS_PER_BIT;
+    for (bits, subsets) in slices {
+        let bits = u64::from(bits);
+        let prefix = u64::from(subsets) * u64::from(u8::BITS);
+        // A byte-aligned subset needs at least two bytes to initialize.
+        if subsets == 0 || bits < 2 * prefix {
+            return false;
+        }
+        let Some(left) = remaining.checked_sub(bits - prefix) else {
+            return false;
+        };
+        remaining = left;
+    }
+    true
+}
+
 // The native dispatcher and the reconstruction walker use full
 // coordinates even for a single region. Bound the sum of their
 // picture-wide passes, independently of the peak allocation check.
@@ -262,6 +293,22 @@ mod tests {
         for format in [Yuv422, Yuv444] {
             assert!(!fits_projection((64, 64), format));
         }
+    }
+
+    #[test]
+    fn sparse_intra_budgets_include_every_arithmetic_restart() {
+        let fits = |bits, subsets| fits_intra_subsets([(bits, subsets)].into_iter());
+        // 384 two-byte subsets can spend at most 196608 bins.
+        assert!(fits(384 * 16, 384));
+        assert!(!fits(385 * 16, 385));
+        assert!(fits_intra_subsets([(192 * 16, 192); 2].into_iter()));
+        assert!(!fits_intra_subsets(
+            [(192 * 16, 192), (192 * 16 + 8, 192)].into_iter()
+        ));
+        assert!(!fits(16, 0));
+        assert!(!fits(16, 2));
+        assert!(!fits(u32::MAX, u32::MAX));
+        assert!(!fits(u32::MAX, 1));
     }
 
     #[test]

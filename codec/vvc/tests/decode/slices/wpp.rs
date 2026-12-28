@@ -157,7 +157,7 @@ fn an_alignment_error_identifies_the_picture_slice_and_local_subset() {
 }
 
 #[test]
-fn the_edge_record_limit_preserves_the_native_picture_and_slice_tail() {
+fn the_geometric_limit_can_be_refined_without_losing_the_slice_tail() {
     // VTM 24.0, eight vertical slices of flat input. The first pair
     // has a joint tree at 512x1024 and 512x1032. The second pair
     // has global dual trees. From 512x1360 to 512x1368 the extra
@@ -196,6 +196,13 @@ fn the_edge_record_limit_preserves_the_native_picture_and_slice_tail() {
             245,
             20,
         ),
+        (
+            above,
+            "b62a9181309570a176d381f5d27e6790bde6e6bcb708a5c6b6c661c9145049ad",
+            "8f32bf4ed4e11802df03c3353dddb155dcd96a8a51fd02222b7437cc49e92dec",
+            245,
+            20,
+        ),
     ] {
         let pictures = alongside(bytes, BUDGET);
         assert_eq!(native_sha256(&pictures[0]), pixels);
@@ -211,17 +218,6 @@ fn the_edge_record_limit_preserves_the_native_picture_and_slice_tail() {
             "byte_alignment_bit_equal_to_zero",
         );
     }
-    // Above the limit the native API exposes only each slice's
-    // final position. DPH cannot verify intermediate alignment.
-    let pictures = alongside(above, BUDGET);
-    assert_eq!(
-        native_sha256(&pictures[0]),
-        "b62a9181309570a176d381f5d27e6790bde6e6bcb708a5c6b6c661c9145049ad"
-    );
-    assert_eq!(
-        pictures[0].block_map(),
-        Err(BlockMapError::Unsupported("tile or slice partitions"))
-    );
     let extra = [&above[..655], &[1], &above[655..]].concat();
     check_bad_tail(
         above,
@@ -332,4 +328,130 @@ fn monochrome_alignment_is_checked_even_without_a_picture_hash() {
         "VVC slice 0, CABAC subset 0 at slice data RBSP byte 0, local CTU row 0",
         "byte_alignment_bit_equal_to_zero",
     );
+}
+
+#[test]
+fn sparse_intra_subsets_check_modes_and_implicit_termination() {
+    // VTM 24.0. At 512x1408 the patterned corner uses 2 MIP, 1 MRL,
+    // 9 ISP and 17 coded luma TBs. At 512x1616 the 64x64 luma CUs
+    // and the dual chroma tree require MaxTbSizeY=32 tiling.
+    let modes = include_bytes!("../../vtm-wpp-slices-sparse-intra.vvc");
+    let tiled = include_bytes!("../../vtm-wpp-slices-sparse-tb32.vvc");
+    for (stream, pixels, trace) in [
+        (
+            &modes[..],
+            "8ae76c6d2afd99dfe3b0b93a4c31d027288553886192e29770cc9316fc603114",
+            "95ee46169d545f3c362bad97c8c86520947d6a644e537d29ff53ea92d31ac867",
+        ),
+        (
+            tiled,
+            "98befbb7a2c5fdf20c5dc0c3cf85323766ef4495f526651719a3167e35ab5b51",
+            "9fd6dc1a049349ae68b785a2414c81b0a20c059635ca414acb0baca8c0165959",
+        ),
+    ] {
+        let pictures = alongside(stream, BUDGET);
+        assert_eq!(native_sha256(&pictures[0]), pixels);
+        assert_eq!(trace_digest(&pictures, true), trace);
+    }
+    check_termination(
+        modes,
+        0,
+        369,
+        "VVC slice 0, CABAC subset 1 at slice data RBSP byte 191, local CTU row 1",
+        "byte_alignment_bit_equal_to_zero",
+    );
+    check_termination(
+        tiled,
+        0,
+        201,
+        "VVC slice 0, CABAC subset 1 at slice data RBSP byte 3, local CTU row 1",
+        "end_of_subset_one_bit",
+    );
+}
+
+#[test]
+fn every_wpp_row_counts_towards_the_intra_bin_bound() {
+    // VTM 24.0, flat 10-bit pictures. The 512x2056 monochrome
+    // slices have explicit offsets. At 512x3072 and 512x3080 the
+    // 4:2:0 slices contain 48 or 49 implicit two-byte subsets each.
+    let gray = include_bytes!("../../vtm-wpp-slices-sparse-gray.vvc");
+    let at = include_bytes!("../../vtm-wpp-slices-sparse-limit.vvc");
+    for (stream, pixels, leaves, edit, row) in [
+        (
+            &gray[..],
+            "c9e68c5fefcaba99f8094765de6689410c7eec79333c03ddf8644cb6762b36c7",
+            272,
+            216,
+            30,
+        ),
+        (
+            at,
+            "960c9734f9a7d611b0f91e2c0df7965de9355984a0a9e35607046b843c477ecf",
+            384,
+            248,
+            46,
+        ),
+    ] {
+        let pictures = alongside(stream, BUDGET * 2);
+        assert_eq!(native_sha256(&pictures[0]), pixels);
+        let map = pictures[0].block_map().unwrap();
+        assert_eq!(map.units().len(), leaves);
+        assert!(map.retained_bytes() <= BUDGET * 2);
+        check_termination(
+            stream,
+            0,
+            edit,
+            &format!(
+                "VVC slice 0, CABAC subset {row} at slice data RBSP byte {}, local CTU row {row}",
+                row * 2
+            ),
+            "byte_alignment_bit_equal_to_zero",
+        );
+    }
+
+    // Beyond both proofs only the native final position is visible.
+    let over = include_bytes!("../../vtm-wpp-slices-sparse-over.vvc");
+    let pictures = alongside(over, BUDGET * 2);
+    assert_eq!(
+        native_sha256(&pictures[0]),
+        "b88b58dd4240cea6d1b7ccec98d64978f19082258b9a751e41ce0f3bded8e707"
+    );
+    assert_eq!(
+        pictures[0].block_map(),
+        Err(BlockMapError::Unsupported("tile or slice partitions"))
+    );
+    let extra = [&over[..988], &[1], &over[988..]].concat();
+    check_bad_tail(
+        over,
+        &extra,
+        0,
+        "VVC slice 7, CABAC end in slice data RBSP byte 97",
+        None,
+    );
+}
+
+#[test]
+fn skip_pictures_cannot_use_an_intra_leaf_bound() {
+    // VTM 24.0, flat 512x2048. All three pictures have the same
+    // slice lengths, but the P slices may signal only a skip bin.
+    let stream = include_bytes!("../../vtm-wpp-slices-sparse-p.vvc");
+    for au in assemble(stream) {
+        assert!(au.slices().iter().all(|s| s.unparsed_rbsp_bits == 512));
+    }
+    let pictures = alongside(stream, BUDGET * 2);
+    assert_eq!(pictures.len(), 3);
+    for (i, picture) in pictures.iter().enumerate() {
+        assert_eq!(
+            native_sha256(picture),
+            "14a5bc6b7a99b94d2822f9fa2da13e5e0cb0ec869b45ffd3e808ee0434b57e2f"
+        );
+        if i == 0 {
+            assert_eq!(picture.block_map().unwrap().units().len(), 256);
+        } else {
+            assert_eq!(
+                picture.block_map(),
+                Err(BlockMapError::Unsupported("tile or slice partitions"))
+            );
+        }
+    }
 }
