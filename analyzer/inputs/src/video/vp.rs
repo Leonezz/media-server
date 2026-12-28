@@ -196,6 +196,25 @@ pub fn indexed_vp9_picture(
         .format(producer.track, picture)
 }
 
+impl Vp9PictureFormat {
+    /// The sample reader reports a key only after validating every header
+    /// and checking that the first member of the superframe is a key.
+    pub fn from_keyframe(session: &AnalysisSession, id: analyzer_core::FrameId) -> Option<Self> {
+        use analyzer_core::presentation::ActionKind;
+        if session.frame(id)?.kind != FrameKind::VideoKey {
+            return None;
+        }
+        let action = session
+            .presentation()
+            .actions_for_record(id)
+            .find(|a| !matches!(a.kind, ActionKind::Configure(_)))?;
+        let ActionKind::Reconstruct(picture) = action.kind else {
+            return None;
+        };
+        indexed_vp9_picture(session, picture)
+    }
+}
+
 /// A VP9 keyframe can initialize a decoder without an out-of-band codec
 /// record. This synthesized record is only for decoder startup. It is not
 /// a configuration frame and has no source coordinates in the recording.
@@ -206,16 +225,23 @@ pub struct Vp9Restart {
 }
 
 impl Vp9Restart {
-    pub fn from_keyframe(raw: &Bytes) -> Option<Self> {
-        use codec_vp9::config::{VpcCFullBox, inspect_vp9_sample, vpcc_from_vp9_intra_info};
+    pub fn from_keyframe(session: &AnalysisSession, id: analyzer_core::FrameId) -> Option<Self> {
+        use codec_vp9::{
+            config::{VpcCFullBox, vpcc_from_vp9_intra_info},
+            header::Vp9IntraFrameInfo,
+        };
         use wire_codec::WireEncode;
 
-        let header = inspect_vp9_sample(raw).ok()?;
-        if !header.is_keyframe() {
-            return None;
-        }
-        let intra = header.intra_info()?;
-        let config = vpcc_from_vp9_intra_info(header.profile, intra, None).ok()?;
+        let format = Vp9PictureFormat::from_keyframe(session, id)?;
+        let size = format.size?;
+        let intra = Vp9IntraFrameInfo {
+            color_config: format.color?,
+            width: size.coded[0],
+            height: size.coded[1],
+            render_width: size.render[0],
+            render_height: size.render[1],
+        };
+        let config = vpcc_from_vp9_intra_info(format.profile, &intra, None).ok()?;
         Some(Self {
             width: intra.width.get(),
             height: intra.height.get(),

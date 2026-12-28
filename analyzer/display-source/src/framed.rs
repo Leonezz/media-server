@@ -5,7 +5,7 @@ use analyzer_core::{
     AnalysisSession, FrameId, SubUnitKind,
     presentation::{ActionKind, ConfigurationId, DecodeAction, DisplayEventId, PictureId},
 };
-use analyzer_inputs::{ingest::av1, units};
+use analyzer_inputs::{Vp9PictureFormat, indexed_vp9_picture, ingest::av1, units};
 use analyzer_playback::{MAX_ANALYSIS_RECORDS, PlaneLayout};
 use bytes::{Bytes, BytesMut};
 use codec_av1::{
@@ -15,8 +15,9 @@ use codec_av1::{
 };
 use codec_vp9::{
     config::{VpBitDepth, VpCodec, VpCodecConfigurationRecord},
-    header::{Vp9FrameHeader, Vp9Profile},
+    header::{Vp9ColorSpace, Vp9Profile},
 };
+use wire_codec::cicp::CicpMatrixCoefficients;
 
 use super::{
     Description, Initialization, MAX_SAMPLE, Request, RequiredOutput, Sample, Submission,
@@ -99,12 +100,42 @@ impl SequenceStart {
     }
 }
 
+fn unscaled_size(decoded: [usize; 2], render: [usize; 2]) -> Option<[u16; 2]> {
+    let [w, h] = decoded;
+    let [width, height]: [u16; 2] = [w.try_into().ok()?, h.try_into().ok()?];
+    (render == decoded && valid_size(width.into(), height.into())).then_some([width, height])
+}
+
 fn av1_size(session: &AnalysisSession, picture: PictureId) -> Option<[u16; 2]> {
     let size = av1::picture_size(session, picture)?;
-    let [w, h] = size.decoded;
-    let [width, height]: [u16; 2] = [w.try_into().ok()?, h.try_into().ok()?];
-    (size.render == size.decoded && valid_size(width.into(), height.into()))
-        .then_some([width, height])
+    unscaled_size(size.decoded, size.render)
+}
+
+pub(super) fn vp9_output(format: Vp9PictureFormat) -> Option<RequiredOutput> {
+    let color = format.color?;
+    // VP9 sRGB uses identity-matrix GBR. Identical plane sizes do
+    // not make it interchangeable with a YUV 4:4:4 surface.
+    if color.color_space == Vp9ColorSpace::Srgb {
+        return None;
+    }
+    let size = format.size?;
+    Some(RequiredOutput::CodedYuv {
+        size: unscaled_size(
+            size.coded.map(|n| n.get() as usize),
+            size.render.map(|n| n.get() as usize),
+        )?,
+        sampling: PlaneLayout::from_subsampling(false, color.subsampling_x, color.subsampling_y),
+        depth: color.bit_depth.as_u8(),
+    })
+}
+
+fn vp9_matches_config(format: Vp9PictureFormat, config: &VpCodecConfigurationRecord) -> bool {
+    config.matrix_coefficients != CicpMatrixCoefficients::Identity
+        && format.profile.as_u8() == config.profile.as_u8()
+        && format.color.is_some_and(|color| {
+            color.bit_depth == config.bit_depth
+                && color.matches_vpcc_sampling(config.chroma_subsampling)
+        })
 }
 
 pub(super) fn av1_target(
@@ -142,12 +173,16 @@ impl Request<'_> {
         }
     }
 
-    fn vp9_layout(&self, first: &Sample) -> Option<Framed420> {
+    fn vp9_anchor(&self) -> Option<Vp9PictureFormat> {
+        Vp9PictureFormat::from_keyframe(self.session, self.anchor)
+    }
+
+    pub(super) fn check_vp9_start(&self) -> Option<()> {
+        let anchor = self.vp9_anchor()?;
         let config =
             VpCodecConfigurationRecord::decode_vpcc_flexible(&self.codec_record()?, VpCodec::Vp9)
                 .ok()?;
-        let header = Vp9FrameHeader::inspect(&first.bytes).ok()?;
-        Framed420::vp9(&config, &header)
+        vp9_matches_config(anchor, &config).then_some(())
     }
 
     pub(super) fn av1_start(
@@ -252,27 +287,29 @@ impl Request<'_> {
         })
     }
 
-    pub(super) fn check_av1_record(
+    pub(super) fn check_framed_record(
         &self,
         id: FrameId,
         cancelled: &mut dyn FnMut() -> bool,
     ) -> Option<()> {
-        let Initialization::Av1(config) = self.key.initialization else {
-            return None;
+        let sequence = match self.key.initialization {
+            Initialization::Av1(config) => Some(config),
+            _ if &self.key.format == b"vp09" => None,
+            _ => return None,
         };
         let RequiredOutput::CodedYuv { size, .. } = self.required_output() else {
             return None;
         };
-        // At most one effective sequence change, before the first
-        // picture of the anchor. Other Configure actions cannot be
-        // passed through, even after the last visible picture.
+        // Only AV1 can carry a sequence change here, before the first
+        // picture of the anchor. Never submit an unexpected Configure
+        // action, even after the last visible picture.
         let mut actions = self
             .session
             .presentation()
             .actions_for_record(id)
             .peekable();
         if let ActionKind::Configure(next) = actions.peek()?.kind {
-            if id != self.anchor || next != config {
+            if id != self.anchor || Some(next) != sequence {
                 return None;
             }
             actions.next();
@@ -281,12 +318,22 @@ impl Request<'_> {
         let mut displayed = false;
         for action in actions {
             if cancelled()
-                || action.configuration != Some(config)
                 || (action.display.is_some() && displayed)
                 || self.session.action_last_record(action.id)? != id
-                || av1_size(self.session, self.replay_picture(action)?)? != size
             {
                 return None;
+            }
+            let picture = self.replay_picture(action)?;
+            if let Some(config) = sequence {
+                if action.configuration != Some(config) || av1_size(self.session, picture)? != size
+                {
+                    return None;
+                }
+            } else {
+                let format = indexed_vp9_picture(self.session, picture)?;
+                if vp9_output(format)? != self.required_output() {
+                    return None;
+                }
             }
             displayed |= action.display.is_some();
         }
@@ -352,12 +399,8 @@ impl Request<'_> {
             FrameProfile::Vp9Profile0
             | FrameProfile::Vp9Profile2Ten
             | FrameProfile::Vp9Profile2Twelve => {
-                let header = Vp9FrameHeader::inspect(&sample.bytes[start..end]).ok()?;
-                (start == offset
-                    && first.kind == units::VP9_FRAME
-                    && header.shown() == action.display.is_some()
-                    && layout.matches_vp9(&header))
-                .then_some(end)
+                (start == offset && first.kind == units::VP9_FRAME && action.units.len() == 1)
+                    .then_some(end)
             }
             FrameProfile::Av1Main8 | FrameProfile::Av1Main10 => Some(if final_action {
                 sample.bytes.len()
@@ -374,23 +417,22 @@ impl Request<'_> {
         cancelled: &mut dyn FnMut() -> bool,
     ) -> Option<(Framed420, Vec<FrameSample>)> {
         // Reject layouts known to be unsupported before reading the GOP.
-        // VP9 additionally needs the restart header from the first sample.
-        let prepared = match &self.key.format {
+        let layout = match &self.key.format {
             b"vp08" => {
                 let Description::Bare { width, height } = self.description else {
                     return None;
                 };
-                Some(Framed420 {
+                Framed420 {
                     profile: FrameProfile::Vp8,
                     size: [width as u32, height as u32],
-                })
+                }
             }
-            b"vp09" => None,
+            b"vp09" => Framed420::vp9(self.vp9_anchor()?)?,
             b"av01" => {
                 let Initialization::Av1(config) = self.key.initialization else {
                     return None;
                 };
-                Some(self.av1_layout(config)?)
+                self.av1_layout(config)?
             }
             _ => return None,
         };
@@ -398,10 +440,6 @@ impl Request<'_> {
             self.batch_with_sequence(Submission::FrameUnits, following, cancelled)?;
         let first = samples.first()?;
         let configuration = self.frame_actions(first.id).next()?.configuration;
-        let layout = match prepared {
-            Some(layout) => layout,
-            None => self.vp9_layout(first)?,
-        };
         let [w, h] = layout.size;
         if !valid_size(w.try_into().ok()?, h.try_into().ok()?) {
             return None;
@@ -456,19 +494,16 @@ impl Request<'_> {
 }
 
 impl Framed420 {
-    fn vp9(config: &VpCodecConfigurationRecord, header: &Vp9FrameHeader) -> Option<Self> {
-        let intra = header.intra_info()?;
-        let color = intra.color_config;
-        if !header.is_keyframe()
-            || header.profile.as_u8() != config.profile.as_u8()
-            || color.bit_depth != config.bit_depth
-            || !color.matches_vpcc_sampling(config.chroma_subsampling)
-            || !color.subsampling_x
-            || !color.subsampling_y
-        {
+    fn vp9(format: Vp9PictureFormat) -> Option<Self> {
+        let RequiredOutput::CodedYuv {
+            size,
+            sampling: PlaneLayout::Yuv420,
+            ..
+        } = vp9_output(format)?
+        else {
             return None;
-        }
-        let profile = match (header.profile, color.bit_depth) {
+        };
+        let profile = match (format.profile, format.color?.bit_depth) {
             (Vp9Profile::Profile0, VpBitDepth::Bit8) => FrameProfile::Vp9Profile0,
             (Vp9Profile::Profile2, VpBitDepth::Bit10) => FrameProfile::Vp9Profile2Ten,
             (Vp9Profile::Profile2, VpBitDepth::Bit12) => FrameProfile::Vp9Profile2Twelve,
@@ -476,23 +511,7 @@ impl Framed420 {
         };
         Some(Self {
             profile,
-            size: [intra.width.get(), intra.height.get()],
-        })
-    }
-
-    fn matches_vp9(&self, header: &Vp9FrameHeader) -> bool {
-        matches!(
-            (self.profile, header.profile),
-            (FrameProfile::Vp9Profile0, Vp9Profile::Profile0)
-                | (
-                    FrameProfile::Vp9Profile2Ten | FrameProfile::Vp9Profile2Twelve,
-                    Vp9Profile::Profile2
-                )
-        ) && header.intra_info().is_none_or(|intra| {
-            intra.width == intra.render_width
-                && intra.height == intra.render_height
-                && self.size == [intra.width.get(), intra.height.get()]
-                && intra.color_config.bit_depth.as_u8() == self.profile.depth()
+            size: size.map(u32::from),
         })
     }
 }
@@ -501,7 +520,10 @@ impl Framed420 {
 mod tests {
     use super::*;
     use analyzer_inputs::Inputs;
-    use codec_vp9::{config::vpcc_from_vp9_intra_info, header::Vp9FrameHeaderKind};
+    use codec_vp9::{
+        config::vpcc_from_vp9_intra_info,
+        header::{Vp9FrameHeader, Vp9FrameHeaderKind},
+    };
 
     #[test]
     fn av1_prefix_is_reserved_before_reading_and_never_partially_charged() {
@@ -527,6 +549,7 @@ mod tests {
         let session = Inputs::from_bytes("ref.ivf", ivf.into(), None).unwrap();
         let mut key =
             Vp9FrameHeader::inspect(&ivf[session.frames[0].payload_range.clone()]).unwrap();
+        let mut format = indexed_vp9_picture(&session, PictureId(0)).unwrap();
         for (depth, changed) in [
             (VpBitDepth::Bit12, VpBitDepth::Bit10),
             (VpBitDepth::Bit10, VpBitDepth::Bit12),
@@ -536,23 +559,16 @@ mod tests {
             };
             info.color_config.bit_depth = depth;
             let mut config = vpcc_from_vp9_intra_info(key.profile, info, None).unwrap();
-            let mut info = *info;
-            let layout = Framed420::vp9(&config, &key).unwrap();
+            format.color = Some(info.color_config);
+            assert!(vp9_matches_config(format, &config));
+            let layout = Framed420::vp9(format).unwrap();
             assert_eq!(layout.profile.depth(), depth.as_u8());
             config.bit_depth = changed;
-            assert!(Framed420::vp9(&config, &key).is_none());
+            assert!(!vp9_matches_config(format, &config));
 
-            let update = |info| Vp9FrameHeader {
-                profile: key.profile,
-                kind: Vp9FrameHeaderKind::IntraOnly {
-                    error_resilient_mode: true,
-                    refresh_frame_flags: 1,
-                    info,
-                },
-            };
-            assert!(layout.matches_vp9(&update(info)));
-            info.color_config.bit_depth = changed;
-            assert!(!layout.matches_vp9(&update(info)));
+            let output = vp9_output(format).unwrap();
+            format.color.as_mut().unwrap().bit_depth = changed;
+            assert_ne!(vp9_output(format).unwrap(), output);
         }
     }
 }

@@ -120,3 +120,42 @@ pub fn prores_with_matrix(
     }
     Inputs::from_bytes("frame.mkv", data.into(), None).unwrap()
 }
+
+pub fn ivf_frames(ivf: &'static [u8]) -> Vec<&'static [u8]> {
+    let session = Inputs::from_bytes("ref.ivf", ivf.into(), None).unwrap();
+    session
+        .frames
+        .iter()
+        .map(|f| &ivf[f.payload_range.clone()])
+        .collect()
+}
+
+pub fn webm(
+    codec: &[u8],
+    [w, h]: [u8; 2],
+    private: &[u8],
+    packets: &[&[u8]],
+) -> analyzer_core::AnalysisSession {
+    let mut entry = b"\xd7\x81\x01\x73\xc5\x81\x01\x83\x81\x01".to_vec();
+    entry.extend(element(&[0x86], codec));
+    if !private.is_empty() {
+        entry.extend(element(&[0x63, 0xa2], private));
+    }
+    entry.extend(element(&[0xe0], &[0xb0, 0x81, w, 0xba, 0x81, h]));
+    let mut data = b"\x1a\x45\xdf\xa3\x87\x42\x82\x84webm\x18\x53\x80\x67\xff".to_vec();
+    data.extend(element(b"\x16\x54\xae\x6b", &element(&[0xae], &entry)));
+    data.extend(b"\x1f\x43\xb6\x75\xff\xe7\x81\0");
+    for (i, packet) in packets.iter().enumerate() {
+        let [hi, lo] = i16::try_from(i).unwrap().to_be_bytes();
+        let flags = if i == 0 || *packet == packets[0] {
+            0x80
+        } else {
+            0
+        };
+        data.extend(element(
+            &[0xa3],
+            &[&[0x81, hi, lo, flags][..], *packet].concat(),
+        ));
+    }
+    Inputs::from_bytes("clip.webm", data.into(), None).unwrap()
+}

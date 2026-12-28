@@ -3,7 +3,7 @@ use analyzer_display_source::{Description, FrameProfile, FrameScan, Request, Req
 use analyzer_inputs::Inputs;
 
 mod support;
-use support::{element, matroska_hevc, matroska_hevc_with_tail, prores_samples};
+use support::{element, ivf_frames, matroska_hevc, matroska_hevc_with_tail, prores_samples, webm};
 
 #[test]
 fn chunked_replay_shares_local_ranges_and_joins_only_split_samples() {
@@ -107,6 +107,15 @@ fn only_intact_indexed_samples_are_eligible() {
         .id;
     let request = Request::new(&session, key).unwrap();
     assert_eq!(request.anchor(), key);
+    assert_eq!(
+        request.required_output(),
+        RequiredOutput::CodedYuv {
+            size: [35, 29],
+            sampling: analyzer_playback::PlaneLayout::Yuv422,
+            depth: 8,
+        }
+    );
+    assert!(request.framed_batch_420(0, &mut || false).is_none());
     let Description::Iso(entry) = request.description() else {
         panic!()
     };
@@ -185,45 +194,6 @@ fn matroska_keeps_container_color_and_restarts_at_a_codec_state_record() {
     assert_eq!(after.samples[0].pts, 45_000_000);
 }
 
-fn ivf_frames(ivf: &'static [u8]) -> Vec<&'static [u8]> {
-    let session = Inputs::from_bytes("ref.ivf", ivf.into(), None).unwrap();
-    session
-        .frames
-        .iter()
-        .map(|f| &ivf[f.payload_range.clone()])
-        .collect()
-}
-
-fn webm(
-    codec: &[u8],
-    [w, h]: [u8; 2],
-    private: &[u8],
-    packets: &[&[u8]],
-) -> analyzer_core::AnalysisSession {
-    let mut entry = b"\xd7\x81\x01\x73\xc5\x81\x01\x83\x81\x01".to_vec();
-    entry.extend(element(&[0x86], codec));
-    if !private.is_empty() {
-        entry.extend(element(&[0x63, 0xa2], private));
-    }
-    entry.extend(element(&[0xe0], &[0xb0, 0x81, w, 0xba, 0x81, h]));
-    let mut data = b"\x1a\x45\xdf\xa3\x87\x42\x82\x84webm\x18\x53\x80\x67\xff".to_vec();
-    data.extend(element(b"\x16\x54\xae\x6b", &element(&[0xae], &entry)));
-    data.extend(b"\x1f\x43\xb6\x75\xff\xe7\x81\0");
-    for (i, packet) in packets.iter().enumerate() {
-        let [hi, lo] = i16::try_from(i).unwrap().to_be_bytes();
-        let flags = if i == 0 || *packet == packets[0] {
-            0x80
-        } else {
-            0
-        };
-        data.extend(element(
-            &[0xa3],
-            &[&[0x81, hi, lo, flags][..], *packet].concat(),
-        ));
-    }
-    Inputs::from_bytes("clip.webm", data.into(), None).unwrap()
-}
-
 #[test]
 fn vp8_replay_keeps_a_hidden_update_and_validates_the_restart() {
     let p = ivf_frames(include_bytes!("../../decode/tests/vp8.ivf"));
@@ -247,6 +217,272 @@ fn vp8_replay_keeps_a_hidden_update_and_validates_the_restart() {
     scaled[7] |= 0x40;
     let zoom = webm(b"V_VP8", [50, 34], &[], &[&scaled]);
     assert!(Request::new(&zoom, FrameId(0)).is_none());
+}
+
+#[test]
+fn vp9_output_follows_the_indexed_picture_even_without_an_accessible_key_payload() {
+    use analyzer_core::ByteSource;
+    use analyzer_playback::PlaneLayout;
+
+    for (ivf, size, depth, sampling) in [
+        (
+            include_bytes!("../../decode/tests/vp9.ivf").as_slice(),
+            [66, 50],
+            8,
+            PlaneLayout::Yuv420,
+        ),
+        (
+            include_bytes!("../../decode/tests/vp9-10.ivf").as_slice(),
+            [66, 50],
+            10,
+            PlaneLayout::Yuv420,
+        ),
+        (
+            include_bytes!("../../decode/tests/vp9-12.ivf").as_slice(),
+            [66, 50],
+            12,
+            PlaneLayout::Yuv420,
+        ),
+    ] {
+        let key = ivf_frames(ivf)[0];
+        // show_existing_frame must repeat the producer's profile.
+        let repeat = if depth == 8 { [0x88] } else { [0x98] };
+        let mut session = webm(b"V_VP9", size, &[], &[key, &repeat]);
+        session.source = ByteSource::from_bytes("unavailable", Default::default());
+        let request = Request::new(&session, FrameId(1))
+            .unwrap_or_else(|| panic!("missing {depth}-bit request"));
+        assert_eq!(
+            request.required_output(),
+            RequiredOutput::CodedYuv {
+                size: size.map(u16::from),
+                sampling,
+                depth,
+            }
+        );
+        assert!(request.plan(None, &mut || false).is_none());
+    }
+}
+
+#[test]
+fn vp9_hidden_inter_sizes_gate_whole_and_split_replay_and_stop_only_optional_prefetch() {
+    let key = [0x82, 0x49, 0x83, 0x42, 0x20, 0, 0xf0, 0, 0xf6, 0];
+    // Slot 0 is replaced by a hidden inter picture with explicit dimensions.
+    // The display trigger still points at the original 16x16 picture in slot 1.
+    let stable = [0x84, 0x00, 0x20, 0x48, 0x00, 0x03, 0xc0, 0x03, 0xc0];
+    let resized = [0x84, 0x00, 0x20, 0x48, 0x00, 0x07, 0xc0, 0x03, 0xc0];
+    let render = [
+        0x84, 0x00, 0x20, 0x48, 0x00, 0x03, 0xc0, 0x03, 0xe0, 0x03, 0xe0, 0x01, 0xe0,
+    ];
+    for (hidden, compatible) in [
+        (&stable[..], true),
+        (&resized[..], false),
+        (&render[..], false),
+    ] {
+        let packet = [hidden, &[0x89, 0xc1, hidden.len() as u8, 1, 0xc1]].concat();
+        let s = webm(b"V_VP9", [16, 16], &[], &[&key, &packet, &[0x88]]);
+        let first = Request::new(&s, FrameId(0)).unwrap();
+        let next = Request::new(&s, FrameId(1)).unwrap();
+        assert_eq!(first.key(), next.key());
+        let warm = first.plan(None, &mut || false).unwrap().position;
+        assert_eq!(next.plan(None, &mut || false).is_some(), compatible);
+        assert_eq!(next.plan(Some(warm), &mut || false).is_some(), compatible);
+        assert_eq!(
+            next.framed_batch_420(0, &mut || false).is_some(),
+            compatible
+        );
+        assert_eq!(
+            first.batch(1, &mut || false).unwrap().len(),
+            if compatible { 2 } else { 1 }
+        );
+        assert_eq!(
+            first.framed_batch_420(1, &mut || false).unwrap().1.len(),
+            if compatible { 3 } else { 1 }
+        );
+        let updated = Request::new(&s, FrameId(2));
+        if compatible {
+            assert_eq!(updated.unwrap().key(), first.key());
+        } else {
+            assert!(updated.is_none_or(|r| r.plan(None, &mut || false).is_none()));
+        }
+    }
+}
+
+#[test]
+fn vp9_hidden_intra_must_keep_depth_sampling_and_component_order() {
+    use codec_vp9::{
+        config::VpBitDepth,
+        header::{Vp9ColorRange, Vp9ColorSpace, Vp9FrameHeader, Vp9FrameHeaderKind},
+        superframe::pack_superframe,
+    };
+    // Slot 0 changes. The display repeats the original picture in slot 1,
+    // so checking only the displayed format would miss the hidden update.
+    for (ivf, size) in [
+        (
+            include_bytes!("../../decode/tests/vp9-p1.ivf").as_slice(),
+            [34, 26],
+        ),
+        (
+            include_bytes!("../../decode/tests/vp9-10.ivf").as_slice(),
+            [66, 50],
+        ),
+    ] {
+        let header = Vp9FrameHeader::inspect(ivf_frames(ivf)[0]).unwrap();
+        let mut yuv = *header.intra_info().unwrap();
+        yuv.color_config.color_space = Vp9ColorSpace::Bt709;
+        yuv.color_config.color_range = Vp9ColorRange::FullSwing;
+        let mut changed = yuv;
+        let split = yuv.color_config.bit_depth == VpBitDepth::Bit10;
+        if split {
+            changed.color_config.bit_depth = VpBitDepth::Bit12;
+        } else {
+            changed.color_config.subsampling_x = true;
+        }
+        let encode = |kind| {
+            Vp9FrameHeader {
+                profile: header.profile,
+                kind,
+            }
+            .encode_prefix_with_tail(&[])
+            .unwrap()
+        };
+        let key = |info| {
+            encode(Vp9FrameHeaderKind::KeyFrame {
+                show_frame: true,
+                error_resilient_mode: false,
+                info,
+            })
+        };
+        let packet = |info, slot| {
+            let mut update = encode(Vp9FrameHeaderKind::IntraOnly {
+                error_resilient_mode: false,
+                refresh_frame_flags: 1,
+                info,
+            });
+            // The frame reader also consumes context control below the
+            // intra prefix. The sRGB header leaves fewer than four bits.
+            update.push(0);
+            let show = encode(Vp9FrameHeaderKind::ShowExistingFrame {
+                frame_to_show_map_idx: slot,
+            });
+            pack_superframe(&[update.into(), show.into()]).unwrap()
+        };
+        let mut updates = vec![yuv, changed];
+        if !split {
+            let mut rgb = yuv;
+            rgb.color_config.color_space = Vp9ColorSpace::Srgb;
+            updates.push(rgb);
+            // A non-GBR target does not make an sRGB startup record safe.
+            let s = webm(b"V_VP9", size, &[], &[&key(rgb), &packet(yuv, 0)]);
+            let next = Request::new(&s, FrameId(1)).unwrap();
+            assert_eq!(next.anchor(), FrameId(0));
+            assert!(next.plan(None, &mut || false).is_none());
+        }
+        for update in updates {
+            let s = webm(b"V_VP9", size, &[], &[&key(yuv), &packet(update, 1)]);
+            let first = Request::new(&s, FrameId(0)).unwrap();
+            let next = Request::new(&s, FrameId(1)).unwrap();
+            let warm = first.plan(None, &mut || false).unwrap().position;
+            let compatible = update == yuv;
+            assert_eq!(next.plan(None, &mut || false).is_some(), compatible);
+            assert_eq!(next.plan(Some(warm), &mut || false).is_some(), compatible);
+            assert_eq!(
+                first.batch(1, &mut || false).unwrap().len(),
+                if compatible { 2 } else { 1 }
+            );
+            if split {
+                assert_eq!(
+                    next.framed_batch_420(0, &mut || false).is_some(),
+                    compatible
+                );
+                assert_eq!(
+                    first.framed_batch_420(1, &mut || false).unwrap().1.len(),
+                    if compatible { 3 } else { 1 }
+                );
+            }
+        }
+    }
+}
+
+#[test]
+fn vp9_iso_start_checks_the_indexed_key_against_the_actual_vpcc() {
+    use codec_vp9::{
+        config::{VpBitDepth, VpChromaSubsampling, VpcCFullBox},
+        header::{Vp9ColorSpace, Vp9FrameHeader, Vp9FrameHeaderKind},
+    };
+    use wire_codec::{WireDecode, WireEncode, cicp::CicpMatrixCoefficients};
+    let id = FrameId(1);
+    for (raw, split) in [
+        (
+            include_bytes!("../../decode/tests/pq-vp9.mp4").as_slice(),
+            true,
+        ),
+        (
+            include_bytes!("../../decode/tests/vp9-422.mp4").as_slice(),
+            false,
+        ),
+    ] {
+        let base = Inputs::from_bytes("vp9.mp4", raw.into(), None).unwrap();
+        let config = base.frames[0].payload_range.clone();
+        let sample = base.frames[1].payload_range.clone();
+        let mut vpcc = VpcCFullBox::decode_exact(&raw[config.clone()]).unwrap();
+        let mut bytes = raw.to_vec();
+        if !split {
+            // Make both declarations 4:4:4. An identity matrix is legal
+            // in vpcC only with that sampling. The coded key stays YUV.
+            let mut header = Vp9FrameHeader::inspect(&bytes[sample.clone()]).unwrap();
+            let Vp9FrameHeaderKind::KeyFrame { ref mut info, .. } = header.kind else {
+                panic!()
+            };
+            info.color_config.subsampling_x = false;
+            info.color_config.subsampling_y = false;
+            info.color_config.color_space = Vp9ColorSpace::Bt709;
+            let prefix = header.encode_prefix_with_tail(&[]).unwrap();
+            bytes[sample.start..][..prefix.len()].copy_from_slice(&prefix);
+            vpcc.record.chroma_subsampling = VpChromaSubsampling::Yuv444;
+        }
+        for consistent in [true, false] {
+            if !consistent {
+                if split {
+                    vpcc.record.bit_depth = VpBitDepth::Bit12;
+                } else {
+                    vpcc.record.matrix_coefficients = CicpMatrixCoefficients::Identity;
+                }
+            }
+            bytes[config.clone()].copy_from_slice(&vpcc.encode_to_vec().unwrap());
+            let session = Inputs::from_bytes("vp9.mp4", bytes.clone().into(), None).unwrap();
+            let request = Request::new(&session, id).unwrap();
+            assert_eq!(request.plan(None, &mut || false).is_some(), consistent);
+            assert_eq!(
+                request.framed_batch_420(0, &mut || false).is_some(),
+                consistent && split
+            );
+        }
+    }
+}
+
+#[test]
+fn vp9_render_override_is_not_treated_as_an_unscaled_picture() {
+    let key = [0x82, 0x49, 0x83, 0x42, 0x20, 0, 0xf0, 0, 0xf6, 0];
+    let render = [
+        0x86, 0x00, 0x40, 0x90, 0x00, 0x07, 0x80, 0x07, 0xc0, 0x07, 0xc0, 0x03, 0xc0, 0,
+    ];
+    let s = webm(b"V_VP9", [16, 16], &[], &[&key, &render, &[0x88]]);
+    for id in [FrameId(1), FrameId(2)] {
+        let picture = s
+            .presentation()
+            .displays_for_record(id)
+            .next()
+            .unwrap()
+            .target
+            .unwrap();
+        let size = analyzer_inputs::indexed_vp9_picture(&s, picture)
+            .unwrap()
+            .size
+            .unwrap();
+        assert_eq!(size.coded.map(|v| v.get()), [16, 16]);
+        assert_eq!(size.render.map(|v| v.get()), [32, 16]);
+        assert!(Request::new(&s, id).is_none());
+    }
 }
 
 #[test]

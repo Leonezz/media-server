@@ -415,6 +415,10 @@ impl<'a> Request<'a> {
             (Initialization::Av1(config), None) => {
                 self.av1_start(config, submission, &mut remaining)?
             }
+            (_, None) if &self.key.format == b"vp09" => {
+                self.check_vp9_start()?;
+                framed::SequenceStart::Original
+            }
             _ => framed::SequenceStart::Original,
         };
         let mut samples = Vec::with_capacity(count);
@@ -464,7 +468,7 @@ impl<'a> Request<'a> {
                         return None;
                     }
                 }
-                b"av01" => self.check_av1_record(id, cancelled)?,
+                b"av01" | b"vp09" => self.check_framed_record(id, cancelled)?,
                 _ => {
                     if session
                         .presentation()

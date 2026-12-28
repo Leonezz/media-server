@@ -51,6 +51,16 @@ impl Description {
                 Some((initialization, super::h26x::yuv_output(session, frame.id)?))
             }
             codecs::AV1_ID => super::framed::av1_target(session, frame.id),
+            codecs::VP9_ID => {
+                let picture = session
+                    .presentation()
+                    .displays_for_record(frame.id)
+                    .next()?
+                    .target
+                    .ok()?;
+                let format = analyzer_inputs::indexed_vp9_picture(session, picture)?;
+                Some((initialization, super::framed::vp9_output(format)?))
+            }
             _ => Some((initialization, output)),
         }
     }
@@ -214,9 +224,9 @@ impl Description {
             {
                 return None;
             }
-            let bytes = session.sample_bytes(key, super::MAX_SAMPLE).ok()?;
             if frame.codec == codecs::VP8 {
                 use codec_vp8::frame::{Vp8FrameHeader, Vp8UpscaleFactor};
+                let bytes = session.sample_bytes(key, super::MAX_SAMPLE).ok()?;
                 let header = Vp8FrameHeader::inspect(&bytes).ok()?;
                 let key = header.keyframe()?;
                 return (key.horizontal_scale == Vp8UpscaleFactor::None
@@ -225,7 +235,7 @@ impl Description {
                     && i32::from(key.height.get()) == height)
                     .then_some((*b"vp08", Self::Bare { width, height }));
             }
-            let init = analyzer_inputs::Vp9Restart::from_keyframe(&bytes)?;
+            let init = analyzer_inputs::Vp9Restart::from_keyframe(session, anchor)?;
             if init.width != width as u32 || init.height != height as u32 {
                 return None;
             }
