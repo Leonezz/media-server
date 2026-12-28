@@ -66,12 +66,15 @@ impl Components {
             (Color::JfifYCbCr | Color::ConventionalYCbCr | Color::AdobeYCbCr, [y, cb, cr])
                 if cb.horizontal == cr.horizontal && cb.vertical == cr.vertical =>
             {
-                let sx = half(y.horizontal, cb.horizontal)?;
-                let sy = half(y.vertical, cb.vertical)?;
-                Ok(Self::YCbCr(
-                    [y.id, cb.id, cr.id],
-                    PlaneLayout::from_subsampling(false, sx, sy),
-                ))
+                let layout =
+                    if y.horizontal.get() == 4 * cb.horizontal.get() && y.vertical == cb.vertical {
+                        PlaneLayout::Yuv411
+                    } else {
+                        let sx = half(y.horizontal, cb.horizontal)?;
+                        let sy = half(y.vertical, cb.vertical)?;
+                        PlaneLayout::from_subsampling(false, sx, sy)
+                    };
+                Ok(Self::YCbCr([y.id, cb.id, cr.id], layout))
             }
             (Color::AdobeRgb | Color::RgbIdentifiers, [r, g, b])
                 if [g, b]

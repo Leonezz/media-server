@@ -52,10 +52,21 @@ fn visible_planes_match_the_raw_reference_across_non_monotonic_seeks() {
         (vector!("split_444"), (19, 11), 8, PlaneLayout::Yuv444),
         (vector!("gray12"), (11, 7), 12, PlaneLayout::Monochrome),
         (vector!("rgb"), (11, 7), 8, PlaneLayout::Yuv444),
+        // Independent libjpeg-turbo 3.2.1 ISLOW vectors. P6 23x17 with
+        // Python Random(457+23+17+depth), one randrange(1<<depth) per channel.
+        // cjpeg -quality 78 -optimize -progressive -restart 1B, sampling
+        // 4x1,1x1,1x1 at 12 bits and 1x2,1x1,1x1 at 8 bits, respectively.
+        (
+            vector!("progressive_411"),
+            (23, 17),
+            12,
+            PlaneLayout::Yuv411,
+        ),
+        (vector!("progressive_440"), (23, 17), 8, PlaneLayout::Yuv440),
     ];
     let s = open(&vectors.map(|((jpeg, _), ..)| jpeg));
     let mut cursor = analyzer_decode::playback().video();
-    for i in [4, 1, 3, 0, 2, 1] {
+    for i in [4, 1, 3, 5, 6, 0, 2, 1] {
         let ((jpeg, reference), size, depth, layout) = vectors[i];
         let id = FrameId(i as u32);
         assert!(cursor.supports_thumbnail(&s, id));
@@ -80,6 +91,22 @@ fn visible_planes_match_the_raw_reference_across_non_monotonic_seeks() {
         let (samples, tail) = reference.as_chunks::<2>();
         assert!(tail.is_empty());
         let mut values = samples.iter().copied().map(u16::from_le_bytes);
+        if layout == PlaneLayout::Yuv411 {
+            assert_eq!(layout.dimensions(Cb, size), Some((6, 17)));
+            assert_eq!(p.component_point(Cb, (3, 16)), Some((0, 16)));
+            assert_eq!(p.component_point(Cb, (4, 16)), Some((1, 16)));
+            assert_eq!(p.component_point(Cr, point), Some((5, 16)));
+            for x in [3, 4, 20, 22] {
+                let evidence = replay(&s, id, p, (x, 16), Cb, &mut || false).unwrap();
+                let at = (x / 4) as usize;
+                assert_eq!(evidence.selected, at);
+                assert_eq!(evidence.block.rect.y, 16);
+                assert_eq!(
+                    evidence.block.pre_filter[at],
+                    p.component_at(Cb, x, 16).unwrap()
+                );
+            }
+        }
         let order: &[Component] = match i {
             3 => {
                 assert!(p.component_at(Cb, 0, 0).is_none());
@@ -140,7 +167,7 @@ fn visible_planes_match_the_raw_reference_across_non_monotonic_seeks() {
             assert_eq!(tx.dequantized.as_ref().unwrap().len(), 64);
             assert!(trace.fields.iter().any(|(k, _)| *k == "DQT image bytes"));
             let scans = trace.fields.iter().filter(|(k, _)| *k == "scan").count();
-            assert_eq!(scans > 1, i == 1);
+            assert_eq!(scans > 1, matches!(i, 1 | 5 | 6));
             if i == 4 {
                 assert_eq!(
                     trace.fields[0].1,
@@ -150,7 +177,17 @@ fn visible_planes_match_the_raw_reference_across_non_monotonic_seeks() {
         }
         assert!(values.next().is_none());
         assert!(replay(&s, id, p, point, Y, &mut || true).is_err());
-        assert!(replay(&s, FrameId((i as u32 + 1) % 5), p, point, Y, &mut || false).is_err());
+        assert!(
+            replay(
+                &s,
+                FrameId(((i + 1) % vectors.len()) as u32),
+                p,
+                point,
+                Y,
+                &mut || false
+            )
+            .is_err()
+        );
         assert!(replay(&open(&[jpeg]), id, p, point, Y, &mut || false).is_err());
         assert!(replay(&s, id, p, size, Y, &mut || false).is_err());
         let thumb = cursor.decode_thumbnail(&s, id, || false);
@@ -189,7 +226,7 @@ fn unsupported_and_damaged_records_keep_independent_diagnostics() {
     let s = open(&[
         &abbreviated(0, &four),
         &abbreviated(2, &four),
-        &abbreviated(1, &[0x41, 0x11, 0x11]),
+        &abbreviated(1, &[0x31, 0x11, 0x11]),
         &abbreviated(1, &[0x22, 0x11, 0x12]),
         &abbreviated(0, &[0x21, 0x11, 0x11]),
         &conflict,
