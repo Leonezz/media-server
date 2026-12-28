@@ -2,7 +2,7 @@ use std::path::PathBuf;
 
 use analyzer_core::{FrameId, FrameKind};
 use analyzer_inputs::Inputs;
-use analyzer_playback::{Playback, display::DisplayBounds};
+use analyzer_playback::{Playback, VideoDecoder, display::DisplayBounds};
 
 use analyzer_display_source::Request;
 
@@ -347,5 +347,222 @@ fn metal_preserves_full_range_gbr_on_seek_and_resize() {
             }
         }
         assert!(cursor.render(&session, ids[1], bounds, || true).is_none());
+    }
+}
+
+/// Two closed GOPs, with a crop that leaves nontrivial plane strides.
+/// Set both the container and the encoder range for full-range HEVC.
+fn h26x_sample(
+    encoder: &str,
+    grid: &str,
+    depth: u8,
+    range: &str,
+) -> analyzer_core::AnalysisSession {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("crop.mp4");
+    let suffix = if depth == 8 {
+        String::new()
+    } else {
+        format!("{depth}le")
+    };
+    let source = format!("testsrc2=size=258x162:rate=8:duration=1,format=yuv{grid}p{suffix}");
+    let mut cmd = std::process::Command::new("ffmpeg");
+    cmd.args([
+        "-v",
+        "error",
+        "-nostdin",
+        "-filter_threads",
+        "1",
+        "-f",
+        "lavfi",
+        "-i",
+        &source,
+        "-c:v",
+        encoder,
+        "-colorspace",
+        "bt709",
+        "-color_primaries",
+        "bt709",
+        "-color_trc",
+        "bt709",
+        "-color_range",
+        range,
+        "-g",
+        "4",
+        "-bf",
+        "0",
+    ]);
+    if encoder == "libx265" {
+        let signal = if range == "pc" { "full" } else { "limited" };
+        cmd.args([
+            "-tag:v",
+            "hvc1",
+            "-x265-params",
+            &format!(
+                "open-gop=0:scenecut=0:log-level=error:pools=1:frame-threads=1:range={signal}"
+            ),
+        ]);
+    } else {
+        cmd.args(["-x264-params", "scenecut=0:threads=1"]);
+    }
+    assert!(cmd.arg(&path).status().unwrap().success(), "{cmd:?}");
+    Inputs::open_file(path).unwrap()
+}
+
+#[test]
+#[ignore = "requires ffmpeg and multilib libx265"]
+fn hevc_twelve_bit_never_negotiates_a_ten_bit_surface() {
+    use analyzer_display_source::RequiredOutput;
+    use analyzer_playback::{PlaneLayout, display::DisplayBackend};
+
+    let session = h26x_sample("libx265", "420", 12, "tv");
+    let id = session
+        .frames
+        .iter()
+        .filter(|f| matches!(f.kind, FrameKind::VideoKey | FrameKind::VideoDelta))
+        .nth(3)
+        .unwrap()
+        .id;
+    let request = Request::for_active_parameters(&session, id).unwrap();
+    assert_eq!(
+        request.required_output(),
+        RequiredOutput::CodedYuv {
+            size: [258, 162],
+            sampling: PlaneLayout::Yuv420,
+            depth: 12
+        }
+    );
+    assert!(matches!(
+        super::Decoder::open(&request),
+        Err(super::Failure::UnsupportedOutput)
+    ));
+    let bounds = DisplayBounds::new(258, 162);
+    let mut renderer = super::Renderer::default();
+    let mut checks = 0;
+    assert!(
+        renderer
+            .render(&session, id, bounds, &mut || {
+                checks += 1;
+                false
+            })
+            .is_none()
+    );
+    // Only the initial cancellation check. Each preroll sample would
+    // invoke it again, including when the input spans multiple chunks.
+    assert_eq!(checks, 1);
+    assert!(
+        renderer
+            .cooldown
+            .blocked(request.key(), super::Instant::now())
+    );
+    let mut native = analyzer_decode::playback().video();
+    assert!(matches!(
+        native.decode_frame(&session, id),
+        analyzer_playback::DecodeState::Ready(_)
+    ));
+}
+
+#[test]
+#[ignore = "requires ffmpeg, 12-bit libx265 and hardware AVC"]
+fn unsupported_depth_preserves_an_unrelated_warm_decoder() {
+    use analyzer_playback::display::DisplayBackend;
+
+    let bytes = include_bytes!("../../display-source/tests/support/avc3-changes.mp4").as_slice();
+    let avc = Inputs::from_bytes("warm.mp4", bytes.into(), None).unwrap();
+    let mut video = avc
+        .frames
+        .iter()
+        .filter(|f| matches!(f.kind, FrameKind::VideoKey | FrameKind::VideoDelta));
+    let key = video.next().unwrap().id;
+    let next = video.next().unwrap().id;
+    let hevc = h26x_sample("libx265", "420", 12, "tv");
+    let unsupported = hevc
+        .frames
+        .iter()
+        .find(|f| f.kind == FrameKind::VideoKey)
+        .unwrap()
+        .id;
+    let mut renderer = super::Renderer::default();
+    let bounds = DisplayBounds::new(258, 162);
+    assert!(renderer.render(&avc, key, bounds, &mut || false).is_some());
+    assert!(
+        renderer
+            .render(&hevc, unsupported, bounds, &mut || false)
+            .is_none()
+    );
+    let previous = renderer.active.as_ref().map(|(p, _)| *p);
+    let request = Request::for_active_parameters(&avc, next).unwrap();
+    assert!(request.plan(previous, &mut || false).unwrap().resume);
+    assert!(renderer.render(&avc, next, bounds, &mut || false).is_some());
+}
+
+#[test]
+#[ignore = "requires ffmpeg, multilib libx264/libx265 and Metal with 8/10-bit AVC and HEVC 4:2:0/4:2:2/4:4:4"]
+fn metal_h26x_matches_native_at_the_coded_sampling_and_depth() {
+    use analyzer_playback::PlaneLayout::*;
+    for encoder in ["libx264", "libx265"] {
+        for (grid, sampling) in [("420", Yuv420), ("422", Yuv422), ("444", Yuv444)] {
+            for depth in [8, 10] {
+                for range in ["tv", "pc"] {
+                    eprintln!("{encoder} {grid} {depth} {range}");
+                    let session = h26x_sample(encoder, grid, depth, range);
+                    check_coded_yuv(&session, sampling, depth);
+                }
+            }
+        }
+    }
+}
+
+fn check_coded_yuv(
+    session: &analyzer_core::AnalysisSession,
+    sampling: analyzer_playback::PlaneLayout,
+    depth: u8,
+) {
+    use analyzer_display_source::RequiredOutput;
+    use analyzer_playback::{ChannelView, DecodeState};
+    let mut native = analyzer_decode::playback().video();
+    // Drive VideoToolbox directly so software fallback cannot satisfy the test.
+    let mut hardware = create();
+    let ids: Vec<_> = session
+        .frames
+        .iter()
+        .filter(|f| matches!(f.kind, FrameKind::VideoKey | FrameKind::VideoDelta))
+        .map(|f| f.id)
+        .collect();
+    assert_eq!(ids.len(), 8);
+    for (i, limit) in (0..8)
+        .map(|i| (i, 258))
+        .chain([(7, 113), (1, 113), (5, 113), (0, 113)])
+    {
+        let id = ids[i];
+        let bounds = DisplayBounds::new(limit, limit);
+        let request = Request::for_active_parameters(session, id).unwrap();
+        assert_eq!(
+            request.required_output(),
+            RequiredOutput::CodedYuv {
+                size: [258, 162],
+                sampling,
+                depth
+            }
+        );
+        if limit == 113 {
+            assert!(hardware.render(session, id, bounds, &mut || true).is_none());
+        }
+        let (width, height, bgra) = hardware
+            .render(session, id, bounds, &mut || false)
+            .unwrap_or_else(|| panic!("missing hardware output at {id:?}"))
+            .into_bgra();
+        assert_eq!(Some((width, height)), bounds.fit(258, 162));
+        let DecodeState::Ready(frame) = native.decode_frame(session, id) else {
+            panic!("missing reference at {id:?}");
+        };
+        let expected = frame.to_bgra(ChannelView::Rgb);
+        let (width, height) = (width as usize, height as usize);
+        for (index, pixel) in bgra.as_chunks::<4>().0.iter().enumerate() {
+            let x = (2 * (index % width) + 1) * 258 / (2 * width);
+            let y = (2 * (index / width) + 1) * 162 / (2 * height);
+            let start = 4 * (y * 258 + x);
+            assert_eq!(pixel, &expected[start..start + 4], "{id:?} at {x},{y}");
+        }
     }
 }

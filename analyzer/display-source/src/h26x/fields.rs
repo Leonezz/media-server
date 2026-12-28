@@ -64,7 +64,9 @@ impl<'a> Request<'a> {
             return None;
         }
         let layout = Picture::at(session, self.target)?;
-        let (PlaneLayout::Yuv420, _, FrameScan::AvcFieldPair(_)) = layout.planar? else {
+        let ((PlaneLayout::Yuv420, _), FrameScan::AvcFieldPair(_)) =
+            (layout.components?, layout.scan?)
+        else {
             return None;
         };
         let ids = session.track_frames(self.key.track);
@@ -117,7 +119,8 @@ impl<'a> Request<'a> {
         let session = self.session;
         let current = Picture::at(session, owner)?;
         let graph = session.presentation();
-        if current.planar != layout.planar
+        if current.components != layout.components
+            || current.scan != layout.scan
             || current.profile != layout.profile
             || current.size != layout.size
             || (owner == self.anchor && !current.independent)

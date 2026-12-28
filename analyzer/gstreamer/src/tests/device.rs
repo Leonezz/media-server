@@ -616,6 +616,39 @@ fn nvdec_vp9_12() {
     exercise(FrameProfile::Vp9Profile2Twelve, true);
 }
 
+#[test]
+#[ignore = "requires ffmpeg, libx264 and libx265"]
+fn unsupported_sampling_declines_before_reading_any_preroll_or_prefetch() {
+    let dir = tempfile::tempdir().unwrap();
+    let check = |session: AnalysisSession| {
+        let target = session
+            .frames
+            .iter()
+            .find(|f| f.kind == FrameKind::VideoDelta)
+            .unwrap()
+            .id;
+        let request = Request::new(&session, target).unwrap();
+        assert!(request.h26x_layout().is_some());
+        assert!(
+            Batch::prepare(&session, &request, target, &mut || {
+                panic!("entered the sample loop for an unsupported grid")
+            })
+            .is_none()
+        );
+    };
+    check(hevc_clip(dir.path(), "yuv422p10le", "256x160"));
+    for pixel in ["yuv422p", "yuv444p"] {
+        let source = format!("testsrc2=size=256x160:rate=4:duration=1,format={pixel}");
+        ffmpeg(
+            dir.path(),
+            &[
+                "-f", "lavfi", "-i", &source, "-c:v", "libx264", "-threads", "1", "avc.mp4",
+            ],
+        );
+        check(Inputs::open_file(dir.path().join("avc.mp4")).unwrap());
+    }
+}
+
 fn hevc_clip(dir: &Path, pixel: &str, size: &str) -> AnalysisSession {
     let source = format!("testsrc2=size={size}:rate=12:duration=1,format={pixel}");
     ffmpeg(

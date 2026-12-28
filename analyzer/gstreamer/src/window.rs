@@ -131,6 +131,11 @@ impl Input {
 
     pub(super) fn output(&self) -> Option<PlaneFormat> {
         let (sampling, depth) = match self {
+            Self::Nalu(NalFormat::Avc | NalFormat::Avc3, shape)
+                if shape.sampling != PlaneLayout::Yuv420 =>
+            {
+                return None;
+            }
             Self::Nalu(_, shape) => (shape.sampling, shape.depth),
             Self::Frame(shape) => (PlaneLayout::Yuv420, shape.profile.depth()),
         };
@@ -178,7 +183,12 @@ impl Batch {
         let (input, samples): (_, Vec<_>) = if let Some(format) = NalFormat::parse(request.format())
         {
             let shape = request.h26x_layout()?;
-            let samples = match shape.scan {
+            let scan = shape.scan;
+            let input = Input::Nalu(format, shape);
+            // Check static plane support before materializing a potentially
+            // cross-chunk replay. Factory/driver failures remain diagnostic.
+            input.output()?;
+            let samples = match scan {
                 FrameScan::AvcFieldPair(_) => request
                     .avc_field_batch(following, cancelled)?
                     .into_iter()
@@ -190,7 +200,7 @@ impl Batch {
                     .map(|s| (s, Output::Picture))
                     .collect(),
             };
-            (Input::Nalu(format, shape), samples)
+            (input, samples)
         } else {
             let (shape, frames) = request.framed_batch_420(following, cancelled)?;
             let samples = frames

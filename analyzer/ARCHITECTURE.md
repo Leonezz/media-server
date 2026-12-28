@@ -964,8 +964,14 @@ record. Compare the selected chain across snapshots before replaying a
 prefix. An unnumbered CMAF init can acquire the first HLS media sequence.
 Keep the media sequence in the replay key and reject mismatched generations.
 GStreamer continues to use the declared codec record and stream format.
-The backend accepts 8- or 10-bit bi-planar images for AVC, HEVC,
-AV1 and VP9. For progressive 8-bit AVC 4:4:4 with full-range Identity
+VideoToolbox accepts 8- or 10-bit bi-planar images for AVC, HEVC,
+AV1 and VP9. For AVC and HEVC, bind the visible size, chroma sampling
+and component depth from the active SPS to the replay key. Check all
+submitted pictures against this layout. Use the same set of matching
+4:2:0, 4:2:2 or 4:4:4 formats in the session attributes and at output.
+Validate each plane and the effective range before Metal conversion.
+If no format preserves the layout (for example, 12-bit HEVC), decline
+before creating the session. For progressive 8-bit AVC 4:4:4 with full-range Identity
 signalled in the picture, require matching dimensions and a full-range
 `444f` surface. Plane zero carries G and plane one carries B and R.
 A generic `444f` surface or a container tag alone cannot prove this layout.

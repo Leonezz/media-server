@@ -4,7 +4,7 @@ use analyzer_core::{AnalysisSession, FrameId, FrameKind, MediaFrame, SampleBindi
 use analyzer_inputs::{
     MatroskaSession, Movie, MovieInventory, codecs, ingest::mp4::Mp4DescriptionStatus,
 };
-
+use analyzer_playback::PlaneLayout;
 use bytes::Bytes;
 use codec_prores::{Alpha, Chroma, Framing, ProResFrame};
 use wire_codec::cicp::CicpMatrixCoefficients;
@@ -16,6 +16,12 @@ use super::ActiveParameters;
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum RequiredOutput {
     Native,
+    /// The active picture, including its visible crop, fixes the sample grid.
+    CodedYuv {
+        size: [u16; 2],
+        sampling: PlaneLayout,
+        depth: u8,
+    },
     /// Eight-bit full-range G and interleaved B, R at the coded sampling.
     Gbr8([u16; 2]),
     Yuv422([u16; 2]),
@@ -32,7 +38,10 @@ impl RequiredOutput {
     ) -> Option<Self> {
         let output = prores.map_or(Self::Native, |p| p.output);
         if output.accepts_color(color) {
-            return Some(output);
+            return match frame.codec.id()? {
+                codecs::AVC_ID | codecs::HEVC_ID => super::h26x::yuv_output(session, frame.id),
+                _ => Some(output),
+            };
         }
         if frame.codec != codecs::AVC {
             return None;

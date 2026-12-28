@@ -438,6 +438,14 @@ impl<'a> Request<'a> {
                     }
                 }
             }
+            // A warm cursor and discarded preroll must obey the same
+            // output contract as the picture that will be shown.
+            if id != self.target
+                && matches!(self.key.output, RequiredOutput::CodedYuv { .. })
+                && h26x::yuv_output(session, id)? != self.key.output
+            {
+                return None;
+            }
             samples.push(
                 self.plan_sample(frame, (pts, dts), &mut remaining)?
                     .read()?,

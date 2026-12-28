@@ -49,6 +49,8 @@ enum Failure {
         #[source]
         source: objc2::rc::Retained<objc2_foundation::NSError>,
     },
+    #[error("No hardware output can preserve the coded sample layout")]
+    UnsupportedOutput,
     #[error("Unexpected pixel format")]
     PixelFormat,
     #[error("The output could not be tied to one input sample")]
@@ -87,6 +89,7 @@ impl Diagnostic for Failure {
                 api = *operation,
                 status = source.code() as i64
             ),
+            Self::UnsupportedOutput => reason!("video.hardware.unsupported_output"),
             Self::PixelFormat => reason!("video.hardware.pixel_format"),
             Self::Callback => reason!("video.hardware.callback"),
             Self::Dropped => reason!("video.hardware.dropped"),
@@ -115,18 +118,27 @@ impl DisplayBackend for Renderer {
         bounds: DisplayBounds,
         cancelled: &mut dyn FnMut() -> bool,
     ) -> Option<DisplaySurface> {
+        if cancelled() {
+            return None;
+        }
         let request = Request::for_active_parameters(session, record)?;
         let now = Instant::now();
         // VP8 replay is available for GStreamer, outside this backend's formats.
         if &request.format() == b"vp08" || self.cooldown.blocked(request.key(), now) {
             return None;
         }
-        let replay = request.plan(
-            self.active.as_ref().map(|(position, _)| *position),
-            cancelled,
-        )?;
-        let deadline = now + REPLAY_TIMEOUT;
-        match self.replay(&request, replay, bounds, deadline, cancelled) {
+        // Refuse an unrepresentable layout before reading a GOP or
+        // taking ownership of a different, still reusable session.
+        let result = if surface::Output::from(request.required_output()).supported() {
+            let replay = request.plan(
+                self.active.as_ref().map(|(position, _)| *position),
+                cancelled,
+            )?;
+            self.replay(&request, replay, bounds, now + REPLAY_TIMEOUT, cancelled)
+        } else {
+            Err(Failure::UnsupportedOutput)
+        };
+        match result {
             Ok(surface) => {
                 self.cooldown.succeeded(request.key());
                 Some(surface)
