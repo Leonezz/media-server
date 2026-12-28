@@ -489,6 +489,54 @@ fn vvc_layer_selection_decodes_only_its_own_physical_picture() {
 
 #[cfg(feature = "deep-analysis")]
 #[test]
+fn vvc_pixel_and_block_queries_expose_the_actual_colour_and_transform_choices() {
+    let file = "../../codec/vvc/tests/vtm-act-palette-inter.vvc";
+    for (index, enabled) in [("0", false), ("1", true)] {
+        let pixel = report(&[
+            "video",
+            "pixel",
+            file,
+            "--picture",
+            index,
+            "--xy",
+            "0,0",
+            "--require-complete",
+        ]);
+        let cu = &pixel["data"]["coding_unit"];
+        assert_eq!(cu["cu_act_enabled_flag"], enabled);
+        assert_eq!(cu["mts_idx"], 0);
+        assert_eq!(pixel["data"]["frame"]["picture_hash"]["status"], "verified");
+        let blocks = report(&[
+            "video",
+            "blocks",
+            file,
+            "--picture",
+            index,
+            "--require-complete",
+        ]);
+        assert_eq!(blocks["data"]["rows"][0], *cu);
+    }
+
+    // Four explicit pairs per CTU, with every other CU carrying the inferred index.
+    let blocks = report(&[
+        "video",
+        "blocks",
+        "../../codec/vvc/tests/vtm-wpp-inter-mts.vvc",
+        "--picture",
+        "1",
+        "--require-complete",
+    ]);
+    let rows = blocks["data"]["rows"].as_array().unwrap();
+    assert!(rows.iter().all(|row| row["cu_act_enabled_flag"] == false));
+    let explicit = rows
+        .iter()
+        .map(|row| row["mts_idx"].as_u64().unwrap())
+        .filter(|&index| index != 0);
+    assert!(explicit.eq([1, 2, 3, 4].repeat(4)));
+}
+
+#[cfg(feature = "deep-analysis")]
+#[test]
 fn vvc_native_samples_belong_to_the_selected_producer() {
     let file = "../inputs/tests/vtm.vvc";
     for (picture, record, codes) in [

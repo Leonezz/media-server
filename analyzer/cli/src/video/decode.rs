@@ -293,6 +293,7 @@ pub(super) fn coding_unit(cu: CodingUnit, cell: Option<SpatialSubblock>) -> Valu
         "grid":cu.ctu,"address":cu.ctu_address,"unit_id":cu.unit_id,"slice":cu.slice_index,
         "mode":cu.mode.label(),"qp_y":cu.qp_y,"slice_qp_y":cu.slice_qp_y,
         "skip":cu.skip,"merge":cu.merge,"intra_mode":cu.intra_mode,
+        "cu_act_enabled_flag":cu.cu_act_enabled_flag,"mts_idx":cu.mts_idx,
         "qt_depth":cu.qt_depth,"mtt_depth":cu.mtt_depth,
         "motion":kind,"motion_stage":"spatial_pre_dmvr",
         "l0":vectors[0].map(spatial),"l1":vectors[1].map(spatial)});

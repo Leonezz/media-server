@@ -259,6 +259,11 @@ impl Probe {
             "CU {}×{} at ({},{}) · QT {} · MTT {}",
             rect.width, rect.height, rect.x, rect.y, cu.qt_depth, cu.mtt_depth
         )));
+        self.lines.push(Line::from(format!(
+            "ACT {} · mts_idx {}",
+            u8::from(cu.cu_act_enabled_flag),
+            cu.mts_idx
+        )));
         if let Some(mode) = cu.intra_mode {
             self.lines
                 .push(Line::from(format!("IntraPredModeY {mode}")));

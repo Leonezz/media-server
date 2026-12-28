@@ -212,6 +212,8 @@ impl Observation {
             },
             skip: cu.skip,
             merge: cu.merge,
+            cu_act_enabled_flag: cu.cu_act_enabled_flag,
+            mts_idx: cu.mts_idx,
             qp_y: cu.qp_y,
             slice_qp_y: cu.slice_qp_y,
             intra_mode: cu.intra_mode,

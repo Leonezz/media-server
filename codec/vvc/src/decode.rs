@@ -441,11 +441,7 @@ fn intra_row_sequence(config: &VvcConfig) -> bool {
         || seq.sps_alf_enabled_flag
         || ((wpp || seq.sps_sao_enabled_flag)
             && seq.prefix.sps_pic_height_max_in_luma_samples > ctu))
-        && native_row_layout(config)
-}
-
-fn native_row_layout(config: &VvcConfig) -> bool {
-    native_row_tools(config) && config.sequence().sps_act_enabled_flag != Some(true)
+        && native_row_tools(config)
 }
 
 fn native_row_tools(config: &VvcConfig) -> bool {
@@ -495,7 +491,7 @@ fn native_filter_rows<S>(au: &CodedPicture<'_, S>) -> bool {
     let multirow = multirow_syntax(au, slice);
     let tiled = tiled_transforms(config);
     config.picture().tile_count() == 1
-        && (native_row_layout(config) || subset_layout(config))
+        && row_tools_supported(config)
         && (intra || walker_sequence(config).is_ok())
         && (tiled
             || slice_alf(au, slice)
@@ -510,7 +506,6 @@ fn native_inter_tools<S>(au: &CodedPicture<'_, S>) -> bool {
 fn native_motion_tools<S>(au: &CodedPicture<'_, S>) -> bool {
     let seq = au.config().sequence();
     inter_row_tools(au.config())
-        && seq.sps_act_enabled_flag != Some(true)
         && seq.sps_gpm_enabled_flag != Some(true)
         && wraparound_and_prof_disabled(au)
 }
@@ -589,7 +584,7 @@ impl DecodePath {
                 // implicit or an explicit tile without resetting the DPB.
                 // Keep the CABAC owner even for the initial single subset.
                 || (au.config().picture().tile_count() == 1
-                    && (native_row_layout(au.config()) || large_intra_tree(au.config())))
+                    && (native_row_tools(au.config()) || large_intra_tree(au.config())))
                 || parallel_sbtmvp(au.config())
                 || au.slices().len() > 1
                 || chroma_bdpcm(au.config())

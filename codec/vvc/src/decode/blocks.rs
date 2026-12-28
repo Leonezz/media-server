@@ -75,6 +75,10 @@ pub struct CodingUnit {
     pub skip: bool,
     /// Effective general_merge_flag. Inferred true for skip (§7.4.12.5).
     pub merge: bool,
+    /// Effective cu_act_enabled_flag for the entire coding unit.
+    pub cu_act_enabled_flag: bool,
+    /// Explicit mts_idx, or zero when inferred. Zero permits implicit MTS.
+    pub mts_idx: u8,
     /// QpY used for this CU, before adding the bit-depth offset.
     pub qp_y: i8,
     pub slice_qp_y: i8,
@@ -358,6 +362,8 @@ mod tests {
             mode: Mode::Intra,
             skip: false,
             merge: false,
+            cu_act_enabled_flag: false,
+            mts_idx: 0,
             qp_y: -2,
             slice_qp_y: 0,
             intra_mode: Some(1),

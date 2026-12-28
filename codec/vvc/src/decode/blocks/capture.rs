@@ -664,6 +664,8 @@ fn leaf<R: Copy>(
         mode,
         skip: info.inter.cu_skip_flag,
         merge: info.inter.general_merge_flag,
+        cu_act_enabled_flag: info.cu_act_enabled_flag,
+        mts_idx: info.mts_idx,
         qp_y: qp as i8,
         slice_qp_y: slice_qp as i8,
         intra_mode,

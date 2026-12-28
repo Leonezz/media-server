@@ -81,6 +81,10 @@ pub struct CodingUnit {
     pub mode: CodingMode,
     pub skip: bool,
     pub merge: bool,
+    /// Effective VVC adaptive colour transform at this CU.
+    pub cu_act_enabled_flag: bool,
+    /// Explicit transform selection. Zero does not preclude implicit MTS.
+    pub mts_idx: u8,
     pub qp_y: i8,
     pub slice_qp_y: i8,
     pub intra_mode: Option<u8>,

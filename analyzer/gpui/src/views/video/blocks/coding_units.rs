@@ -89,6 +89,10 @@ pub(in crate::views::video) fn inspect(cu: CodingUnit, cell: Option<SpatialSubbl
         .child(value(
             "Skip / Merge",
             format!("{} / {}", u8::from(cu.skip), u8::from(cu.merge)),
+        ))
+        .child(value(
+            "ACT / mts_idx",
+            format!("{} / {}", u8::from(cu.cu_act_enabled_flag), cu.mts_idx),
         ));
     if let Some(mode) = cu.intra_mode {
         panel = panel.child(value("IntraPredModeY", mode.to_string()));

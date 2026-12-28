@@ -9,6 +9,8 @@ use codec_vvc::{
 };
 use sha2::{Digest, Sha256};
 
+#[path = "blocks/act.rs"]
+mod act;
 #[path = "blocks/native_tiles.rs"]
 mod native_tiles;
 
@@ -2005,6 +2007,13 @@ fn inter_mts_follows_the_coded_transform_and_preserves_reference_samples() {
             "4694fa31a5cb9fbffc24c341add7d5be0a975c54946a4f91f08e88c86489ef00",
         ],
     );
+    let explicit = pictures[1]
+        .block_map()
+        .unwrap()
+        .units()
+        .iter()
+        .filter_map(|cu| (cu.mts_idx != 0).then_some(cu.mts_idx));
+    assert!(explicit.eq([1, 2, 3, 4].repeat(4)));
     let last = pictures[2].block_map().unwrap().units();
     assert_eq!(last.len(), 4);
     assert!(

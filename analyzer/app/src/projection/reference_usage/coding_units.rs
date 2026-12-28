@@ -320,6 +320,8 @@ mod tests {
             mode: CodingMode::Inter,
             skip: true,
             merge: true,
+            cu_act_enabled_flag: false,
+            mts_idx: 0,
             qp_y: 0,
             slice_qp_y: 0,
             intra_mode: None,
