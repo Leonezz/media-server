@@ -167,7 +167,7 @@ openh264 = "0.9.10"
 openh264-sys2 = "0.9.10"
 oxideav-h266 = "=0.0.14"
 # AV2 conformance fixes on top of stukenov/rav2d 88a632e.
-rav2d = { git = "https://github.com/Leonezz/rav2d.git", rev = "ac394aabb67d1cc5343f2ba82d50c5c0b0b6622b" }
+rav2d = { git = "https://github.com/Leonezz/rav2d.git", rev = "3462a4aef2f82adae89e4c8bcccb8127192577c2" }
 symphonia-core = "0.6.1"
 opus = "0.4.0"
 rodio = { version = "0.23.0", default-features = false, features = ["playback"] }
