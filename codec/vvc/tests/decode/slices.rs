@@ -269,7 +269,6 @@ fn each_slice_checks_its_own_last_cabac_byte_before_committing_any_region() {
     // aligned SH (D_HEADER) and escapes. It includes any WPP subsets.
     const STOP: &str = "rbsp_stop_one_bit";
     const ZERO: &str = "rbsp_alignment_zero_bit";
-    let refined = include_bytes!("../vtm-tile-refine-b.vvc");
     for (stream, picture, edit, index, byte, field) in [
         (ROWS, 1, 4573, 0, 51, ZERO),
         (COLUMNS, 0, 4420, 1, 2119, STOP),
@@ -277,9 +276,6 @@ fn each_slice_checks_its_own_last_cabac_byte_before_committing_any_region() {
         (GRID, 1, 3262, 3, 211, ZERO),
         (EDGES, 0, 2193, 1, 1076, STOP),
         (MIXED, 1, 4386, 1, 37, ZERO),
-        // The native B dispatcher retains optical flow and walks
-        // all six tile/row subsets inside a single slice.
-        (refined.as_slice(), 1, 358, 0, 11, ZERO),
     ] {
         check_termination(
             stream,
@@ -289,6 +285,32 @@ fn each_slice_checks_its_own_last_cabac_byte_before_committing_any_region() {
             field,
         );
     }
+}
+
+#[test]
+fn low_delay_tiles_check_internal_wpp_alignment_and_the_slice_stop() {
+    let stream = include_bytes!("../vtm-tile-refine-b.vvc");
+    check_termination(
+        stream,
+        1,
+        352,
+        "VVC CABAC subset 2 at slice data RBSP byte 4, local CTU row 0",
+        "byte_alignment_bit_equal_to_zero",
+    );
+    check_termination(
+        stream,
+        1,
+        358,
+        "VVC CABAC subset 5 at slice data RBSP byte 10, local CTU row 0",
+        "rbsp_alignment_zero_bit",
+    );
+    check_termination(
+        stream,
+        2,
+        445,
+        "VVC CABAC subset 3 at slice data RBSP byte 9, local CTU row 1",
+        "byte_alignment_bit_equal_to_one",
+    );
 }
 
 #[test]
@@ -339,7 +361,17 @@ fn check_termination(
 ) {
     let mut damaged = stream.to_vec();
     damaged[edit] ^= 1;
-    let broken = assemble(&damaged);
+    check_bad_tail(stream, &damaged, picture, expected_location, Some(field));
+}
+
+fn check_bad_tail(
+    stream: &[u8],
+    damaged: &[u8],
+    picture: usize,
+    expected_location: &str,
+    field: Option<&str>,
+) {
+    let broken = assemble(damaged);
     let valid = assemble(stream);
     let budget = 256 * 1024;
     for (limit, map) in [
@@ -362,12 +394,18 @@ fn check_termination(
             panic!("expected a bad slice tail");
         };
         assert_eq!(error.to_string(), expected_location);
+        let cause = error.source().unwrap().downcast_ref::<DecodeError>();
+        if let Some(field) = field {
+            assert!(matches!(
+                cause,
+                Some(DecodeError::Syntax(codec_vvc::VvcCodecError::InvalidField { field: actual, .. })) if *actual == field
+            ));
+        } else {
+            assert!(matches!(cause, Some(DecodeError::InconsistentPicture)));
+        }
+        let dependent = broken.get(picture + 1).unwrap_or(&broken[1]);
         assert!(matches!(
-            error.source().unwrap().downcast_ref::<DecodeError>(),
-            Some(DecodeError::Syntax(codec_vvc::VvcCodecError::InvalidField { field: actual, .. })) if *actual == field
-        ));
-        assert!(matches!(
-            decoder.decode(&broken[picture + 1]),
+            decoder.decode(dependent),
             Err(DecodeError::MissingReference)
         ));
         let expected = new_decoder().decode(&valid[0]).unwrap().unwrap();
@@ -386,24 +424,27 @@ fn a_wpp_slice_cannot_borrow_its_trailing_bytes_from_the_next_slice() {
     // rejects any nonzero data after the first slice's aligned stop.
     let insert = |extra: &[u8]| [&COLUMNS[..2288], extra, &COLUMNS[2288..]].concat();
     verify(&insert(&[0, 0, 3]), true, COLUMNS_HASH);
-    let broken = assemble(&insert(&[0, 0, 3, 3]));
-    for mut decoder in [Decoder::default(), Decoder::with_block_maps(256 * 1024)] {
-        let Err(DecodeError::Backend(error)) = decoder.decode(&broken[0]) else {
-            panic!("expected a trailing byte error");
-        };
-        assert_eq!(
-            error.to_string(),
-            "VVC slice 0, CABAC end in slice data RBSP byte 2131"
-        );
-        assert!(matches!(
-            error.source().unwrap().downcast_ref::<DecodeError>(),
-            Some(DecodeError::InconsistentPicture)
-        ));
-        assert!(matches!(
-            decoder.decode(&broken[1]),
-            Err(DecodeError::MissingReference)
-        ));
-    }
+    check_bad_tail(
+        COLUMNS,
+        &insert(&[0, 0, 3, 3]),
+        0,
+        "VVC slice 0, CABAC end in slice data RBSP byte 2131",
+        None,
+    );
+}
+
+#[test]
+fn symmetric_references_keep_the_native_cabac_end_check() {
+    // VTM 24.0 rejects this byte after the final slice in remaining_bytes.
+    let stream = include_bytes!("../vtm-tile-symmetric-refine-b.vvc");
+    let extra = [&stream[..1218], &[1], &stream[1218..]].concat();
+    check_bad_tail(
+        stream,
+        &extra,
+        2,
+        "VVC slice 0, CABAC end in slice data RBSP byte 21",
+        None,
+    );
 }
 
 #[test]

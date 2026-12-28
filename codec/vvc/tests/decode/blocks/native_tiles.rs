@@ -1,4 +1,4 @@
-//! VTM 24.0 low-delay, 10-bit 4:2:0, one rectangular slice.
+//! VTM 24.0, 10-bit 4:2:0, one rectangular slice.
 //! Reference samples can straddle the current tile's bounds even with
 //! the loop filters disabled across the tile edge.
 
@@ -264,25 +264,105 @@ fn native_tiles_keep_the_actual_reference_slots_after_an_unobserved_idr() {
 }
 
 #[test]
-fn native_tiles_with_optical_flow_retain_native_prediction() {
-    // VTM enabled both refinements in the B picture headers.
+fn one_sided_references_cannot_activate_optical_refinements() {
+    // Low-delay B, 104x88, CTU 32. Both tools are enabled in the PH
+    // but even the bi-predicted blocks refer only to earlier pictures.
     let bytes = include_bytes!("../../vtm-tile-refine-b.vvc");
     let frames = assemble(bytes);
-    let pictures = alongside(bytes, BUDGET);
-    for i in 1..=2 {
-        let header = frames[i].picture_header();
-        assert_eq!(header.ph_bdof_disabled_flag, Some(false));
-        assert_eq!(header.ph_dmvr_disabled_flag, Some(false));
-        assert_eq!(
-            pictures[i].block_map(),
-            Err(BlockMapError::Unsupported("tile or slice partitions"))
-        );
-    }
-    let last = replay_last_with_map(&frames, &pictures);
-    assert_eq!(
-        native_sha256(&last),
-        "616db223d955bc12448053437daf628148d2b099ac9d7d55a9e167877f0e247a"
+    let pictures = check_rows(
+        bytes,
+        &[1; 5],
+        "a132f1163d8a3ed00f539713c34e758fdd6a435e27502592cf86f1568fceb935",
+        [
+            "96971da5067bcf604659dc6063aa3c98bc3abfe39c359726abf56595b34a9c22",
+            "96971da5067bcf604659dc6063aa3c98bc3abfe39c359726abf56595b34a9c22",
+            "616db223d955bc12448053437daf628148d2b099ac9d7d55a9e167877f0e247a",
+        ],
     );
+    let mut order = codec_vvc::output::VvcOutputOrder::default();
+    for (i, frame) in frames.iter().enumerate() {
+        let batch = order.observe(frame, ()).unwrap();
+        if i > 0 {
+            let header = frame.picture_header();
+            assert_eq!(header.ph_bdof_disabled_flag, Some(false));
+            assert_eq!(header.ph_dmvr_disabled_flag, Some(false));
+            for list in &batch.references[0].lists {
+                let mut active = list.iter().filter(|r| r.active).peekable();
+                assert!(active.peek().is_some());
+                assert!(active.all(|r| r.source.poc().unwrap() < batch.poc));
+            }
+        }
+    }
+    replay_last_with_map(&frames, &pictures);
+}
+
+#[test]
+fn a_later_picture_with_symmetric_references_keeps_both_refinements() {
+    // VTM 24.0 random access, 64x64, four tiles, WPP. Two distinct
+    // luma ramps at POC 0 and 2 and their rounded average at POC 1.
+    // In the final PH switch off only BDOF, only DMVR, then both.
+    let bytes = include_bytes!("../../vtm-tile-symmetric-refine-b.vvc");
+    let pictures = alongside(bytes, BUDGET);
+    assert_eq!(pictures[1].poc(), 2);
+    assert_eq!(pictures[1].block_map().unwrap().units().len(), 59);
+    assert_eq!(pictures[2].poc(), 1);
+    assert_eq!(
+        native_sha256(&pictures[2]),
+        "a0c22a269b9b153056cdb8be26cb05b87df02c3e7aba24f5ece0db3731c0a598"
+    );
+    let unsupported = BlockMapError::Unsupported("tile or slice partitions");
+    assert_eq!(pictures[2].block_map(), Err(unsupported));
+    replay_last_with_map(&assemble(bytes), &pictures);
+    for (mask, changed, digest) in [
+        (
+            0x80,
+            229,
+            "f6de3535c2482568c1c0a8f8f0c85342828cf726e0ce4748fb5453b4771af6d8",
+        ),
+        (
+            0x40,
+            127,
+            "488b9788a192e8088bc12cf89754a1f47d03db262eca037be5b5a01a76a2fb60",
+        ),
+        (
+            0xc0,
+            232,
+            "e64b4c8ccf938319bb88da20f8095da56a043fe52309869898d9b9d231e63703",
+        ),
+    ] {
+        let mut variant = *bytes;
+        variant[1185] |= mask;
+        let frames = without_suffix_sei_from(&variant, 2);
+        let ph = frames[2].picture_header();
+        assert_eq!(ph.ph_bdof_disabled_flag, Some(mask & 0x80 != 0));
+        assert_eq!(ph.ph_dmvr_disabled_flag, Some(mask & 0x40 != 0));
+        let mut support = codec_vvc::decode::DecodeSupport::default();
+        let mut order = codec_vvc::output::VvcOutputOrder::default();
+        let mut plain = Decoder::default();
+        let mut observed = Decoder::with_block_maps(BUDGET);
+        let mut tiny = Decoder::with_block_maps(1);
+        for (i, frame) in frames.iter().enumerate() {
+            let batch = order.observe(frame, ()).unwrap();
+            support.advance(frame, &batch).unwrap();
+            let pic = observed.decode(frame).unwrap().unwrap();
+            same_picture(&pic, &plain.decode(frame).unwrap().unwrap());
+            let limited = tiny.decode(frame).unwrap().unwrap();
+            same_picture(&pic, &limited);
+            if i == 2 {
+                let lists = &batch.references[0].lists;
+                assert_eq!(lists[0][0].source.poc(), Some(0));
+                assert_eq!(lists[1][0].source.poc(), Some(2));
+                assert_eq!(changed_samples(&pictures[2], &pic), [changed, 0, 0]);
+                assert_eq!(native_sha256(&pic), digest);
+                if mask == 0xc0 {
+                    assert_eq!(pic.block_map().unwrap().units().len(), 31);
+                    assert_eq!(limited.block_map(), Err(BlockMapError::BudgetExceeded));
+                } else {
+                    assert_eq!(pic.block_map(), Err(unsupported));
+                }
+            }
+        }
+    }
 }
 
 #[test]

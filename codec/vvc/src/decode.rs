@@ -534,6 +534,7 @@ fn native_wavefront<S>(au: &CodedPicture<'_, S>) -> bool {
         && intra_row_sequence(config)
         && multirow_syntax(au, slice)
         && native_inter_tools(au)
+        && bdof_and_dmvr_disabled(au)
 }
 
 fn native_inter_tools<S>(au: &CodedPicture<'_, S>) -> bool {
@@ -542,7 +543,7 @@ fn native_inter_tools<S>(au: &CodedPicture<'_, S>) -> bool {
         && seq.sps_act_enabled_flag != Some(true)
         && !seq.sps_ciip_enabled_flag
         && seq.sps_gpm_enabled_flag != Some(true)
-        && mixed_references_supported(au)
+        && wraparound_and_prof_disabled(au)
 }
 
 fn check_rows<S>(au: &CodedPicture<'_, S>, sao: bool, rows: RowSyntax) -> Result<(), DecodeError> {
@@ -590,7 +591,7 @@ impl DecodePath {
         };
         let tiles =
             if !batch.skipped_rasl && (batch.reset || previous == Some(Self::REQUIRED_WALKER)) {
-                native_tile_plan(au)?
+                native_tile_plan(au, batch)?
             } else {
                 None
             };
@@ -792,32 +793,38 @@ fn check_independent_references<S, T>(
         _ => return Err(DecodeError::MissingReference),
     }
     for (bindings, count) in refs.lists.iter().zip(slice.active_counts()) {
-        let count = usize::from(count);
-        if bindings.len() < count {
-            return Err(DecodeError::MissingReference);
-        }
-        for (i, binding) in bindings.iter().enumerate() {
-            if binding.active != (i < count) {
-                return Err(DecodeError::MissingReference);
-            }
-            if !binding.active {
-                continue;
-            }
-            let poc = match binding.source {
-                VvcReferenceSource::Picture { poc, .. } | VvcReferenceSource::Generated { poc } => {
-                    poc
-                }
-                VvcReferenceSource::Missing => return Err(DecodeError::MissingReference),
-            };
-            if binding.target != VvcReferenceTarget::ShortTerm(poc) || poc == batch.poc {
-                return Err(DecodeError::MissingReference);
-            }
-            // NoBackwardPredFlag and currPocDiff have opposite signs.
-            diff_pic_order_cnt(poc, batch.poc)?;
-            diff_pic_order_cnt(batch.poc, poc)?;
+        for binding in active_bindings(bindings, count)? {
+            short_term_poc(batch.poc, binding)?;
         }
     }
     Ok(())
+}
+
+fn active_bindings<T>(
+    list: &[VvcReferenceBinding<T>],
+    count: u8,
+) -> Result<&[VvcReferenceBinding<T>], DecodeError> {
+    let (active, inactive) = list
+        .split_at_checked(usize::from(count))
+        .ok_or(DecodeError::MissingReference)?;
+    if active.iter().any(|r| !r.active) || inactive.iter().any(|r| r.active) {
+        return Err(DecodeError::MissingReference);
+    }
+    Ok(active)
+}
+
+fn short_term_poc<T>(current: i32, binding: &VvcReferenceBinding<T>) -> Result<i32, DecodeError> {
+    let poc = match binding.source {
+        VvcReferenceSource::Picture { poc, .. } | VvcReferenceSource::Generated { poc } => poc,
+        VvcReferenceSource::Missing => return Err(DecodeError::MissingReference),
+    };
+    if binding.target != VvcReferenceTarget::ShortTerm(poc) || poc == current {
+        return Err(DecodeError::MissingReference);
+    }
+    // NoBackwardPredFlag and currPocDiff have opposite signs.
+    diff_pic_order_cnt(poc, current)?;
+    diff_pic_order_cnt(current, poc)?;
+    Ok(poc)
 }
 
 fn check_inter_traversal<S>(
@@ -853,7 +860,10 @@ fn supports_local_filters<S>(au: &CodedPicture<'_, S>) -> bool {
 // §§7.3.11.1, 7.3.11.9. Tile boundaries restart entropy decoding
 // independently of the transform limit. Select the same subset reader
 // even without a block map, for sequences with a shared DPB owner.
-fn native_tile_plan<S>(au: &CodedPicture<'_, S>) -> Result<Option<FilterPlan>, DecodeError> {
+fn native_tile_plan<S, T>(
+    au: &CodedPicture<'_, S>,
+    batch: &VvcOutputBatch<T>,
+) -> Result<Option<FilterPlan>, DecodeError> {
     let [slice] = au.slices() else {
         return Ok(None);
     };
@@ -865,7 +875,9 @@ fn native_tile_plan<S>(au: &CodedPicture<'_, S>) -> Result<Option<FilterPlan>, D
         || !native_row_layout(config)
         || seq.sps_act_enabled_flag == Some(true)
         || !supports_tile_filters(au)
-        || (!intra && !native_inter_tools(au))
+        || (!intra
+            && (!native_inter_tools(au)
+                || (!bdof_and_dmvr_disabled(au) && !one_sided_references(slice, batch))))
     {
         return Ok(None);
     }
@@ -922,13 +934,60 @@ fn separate_tiles(config: &VvcConfig) -> Result<FilterPlan, DecodeError> {
 }
 
 fn mixed_references_supported<S>(au: &CodedPicture<'_, S>) -> bool {
+    wraparound_and_prof_disabled(au) && bdof_and_dmvr_disabled(au)
+}
+
+fn wraparound_and_prof_disabled<S>(au: &CodedPicture<'_, S>) -> bool {
+    !au.config().picture().pps_ref_wraparound_enabled_flag
+        && (au.config().sequence().sps_affine_prof_enabled_flag != Some(true)
+            || au.picture_header().ph_prof_disabled_flag == Some(true))
+}
+
+fn bdof_and_dmvr_disabled<S>(au: &CodedPicture<'_, S>) -> bool {
     let sps = au.config().sequence();
     let ph = au.picture_header();
-    !au.config().picture().pps_ref_wraparound_enabled_flag
-        && (!sps.sps_bdof_enabled_flag || ph.ph_bdof_disabled_flag == Some(true))
+    (!sps.sps_bdof_enabled_flag || ph.ph_bdof_disabled_flag == Some(true))
         && (!sps.sps_dmvr_enabled_flag || ph.ph_dmvr_disabled_flag == Some(true))
-        && (sps.sps_affine_prof_enabled_flag != Some(true)
-            || ph.ph_prof_disabled_flag == Some(true))
+}
+
+// §§8.5.1 and 8.5.6.1. Both DMVR and BDOF need equidistant short-term
+// pictures on opposite sides of the current POC. With all active slots
+// strictly on one side the PH flags cannot change any prediction.
+fn one_sided_references<T>(
+    slice: &crate::access::VvcSliceHeader,
+    batch: &VvcOutputBatch<T>,
+) -> bool {
+    let [refs] = batch.references.as_slice() else {
+        return false;
+    };
+    if slice.slice_type() != crate::access::VvcSliceType::B {
+        return false;
+    }
+    let mut past = None;
+    for (list, count) in refs.lists.iter().zip(slice.active_counts()) {
+        let Ok(active) = active_bindings(list, count) else {
+            return false;
+        };
+        if active.is_empty() {
+            return false;
+        }
+        for entry in active {
+            if !matches!(entry.source, VvcReferenceSource::Picture { .. })
+                || entry.scale.is_none_or(|s| s.constraints_active)
+            {
+                return false;
+            }
+            let Ok(poc) = short_term_poc(batch.poc, entry) else {
+                return false;
+            };
+            let before = poc < batch.poc;
+            if past.is_some_and(|v| v != before) {
+                return false;
+            }
+            past = Some(before);
+        }
+    }
+    true
 }
 
 fn check_walker_reference<T>(
