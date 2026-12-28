@@ -15,7 +15,7 @@ pub(super) const MJPEG: Binding = Binding {
     common: None,
     install: install::<Producers<IntraVideo>>,
     create: create::<Reader>,
-    limit: None,
+    limit: Some(|_| None),
     configuration: None,
     syntax: &[Syntax::new(
         t::JPEG_IMAGE,
@@ -56,4 +56,34 @@ impl AccessUnits for Reader {
             Err(_) => Outcome::new(FrameKind::VideoDelta, true),
         }
     }
+}
+
+/// The file adapter owns the exact sample extent. A differently framed or
+/// split record cannot be submitted as a single JPEG image.
+pub fn indexed_jpeg_unit(
+    session: &crate::AnalysisSession,
+    id: crate::FrameId,
+) -> Option<&crate::SubUnit> {
+    let frame = session.frame(id)?;
+    let units = session.sub_units_of(id);
+    let [unit] = units.as_slice() else {
+        return None;
+    };
+    (frame.codec == codecs::MJPEG
+        && unit.frame_id == id
+        && unit.kind == u::JPEG_IMAGE
+        && unit.inspect_target == t::JPEG_IMAGE
+        && unit.byte_range == frame.payload_range)
+        .then_some(*unit)
+}
+
+/// Only inspect the indexed extent. Never search adjacent records for
+/// missing tables or EOI when determining colour or preview eligibility.
+pub fn indexed_jpeg_image(
+    session: &crate::AnalysisSession,
+    id: crate::FrameId,
+) -> Option<JpegImage> {
+    let unit = indexed_jpeg_unit(session, id)?;
+    let bytes = session.source.slice_bytes(unit.byte_range.clone()).ok()?;
+    JpegImage::decode_exact(bytes).ok()
 }

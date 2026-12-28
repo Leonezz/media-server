@@ -106,7 +106,7 @@
 | MPEG-TS | Client 从 HTTP(S)、UDP、RTP 接收，协议名为 `httpts`、`udpts`、`rtpts` | Analyzer 的 HTTP-TS 直播输入用 `--protocol httpts`，也可直接打开 TS 文件 |
 | GB/T 28181 / ONVIF | 平台接收 SIP 注册并邀请设备发送 PS over RTP。Client 可模拟设备推流，或通过 ONVIF 获取摄像机媒体地址后拉 RTSP | 抓取可播放的 RTSP 地址，或离线打开 MPEG-PS 录制文件 |
 | TLS 和 HTTP/3（H3） | RTMPS、RTSPS 与 HTTPS 分别监听。HTTP/3 通过 QUIC 进入共享 HTTP 路由。WS / WSS 支持 FLV 与分片 MP4 播放 | HTTP(S) 抓取必须明确选择协议。RTMPS 与 RTSPS 可从地址识别 |
-| 文件与编码 | Matroska（MKV/WebM）、Ogg、MPEG-TS 与 MPEG-PS 分别有容器读取器。G.711 A 律 / μ 律、G.722、ProRes 由各自的 codec 库处理 | 文件结构、轨道、样本语法与实际解码分层提供。按具体轨道核对解码支持 |
+| 文件与编码 | Matroska（MKV/WebM）、Ogg、MPEG-TS 与 MPEG-PS 分别有容器读取器。G.711 A 律 / μ 律、G.722、Motion JPEG、ProRes 由各自的 codec 库处理 | 文件结构、轨道、样本语法与实际解码分层提供。按具体轨道核对解码支持 |
 | SFrame / CENC | `sframe-formats` 的 `crypto` 特性提供帧保护原语。CMAF 封装可启用 CENC。Client 的 `--cenc-key` 接收本次会话的密钥配置 | Analyzer 能检查 SFrame 包头。包头可见不代表加密载荷已解码 |
 | Relay / VOD | Relay 可持续拉流、按需回源或主动转推。VOD 从归档目录提供 GET、HEAD 和单字节范围请求 | 归档内容可作为本地文件分析，直播抓取沿用实际分发协议 |
 
@@ -605,7 +605,7 @@ HE-AAC 在首次收到 SBR 头之前可以先播放核心音频。此时 `doctor
 
 | 输入 | 范围 |
 | --- | --- |
-| [本地文件](../analyzer/inputs/src/ingest/mod.rs) | MP4、含 ProRes 的 MOV、fMP4、CMAF、FLV、MPEG-PS、H.264 / HEVC / VVC Annex B、AV1 / AV2 OBU、IVF、Matroska / WebM、Ogg Opus、AAC ADTS、MP3、AC-3、E-AC-3、PCAP / PCAPNG、RTSP、SDP |
+| [本地文件](../analyzer/inputs/src/ingest/mod.rs) | MP4、含 ProRes 或 Motion JPEG 的 MOV、fMP4、CMAF、FLV、MPEG-PS、H.264 / HEVC / VVC Annex B、AV1 / AV2 OBU、IVF、Matroska / WebM、Ogg Opus、AAC ADTS、MP3、AC-3、E-AC-3、PCAP / PCAPNG、RTSP、SDP |
 | [分片录制](https://github.com/Leonezz/media-server/pull/157) | 可直接打开本地 HLS 或 DASH 点播清单（`.m3u8` / `.mpd`），引用的文件须在清单所在目录或其子目录内。检查不含初始化信息的媒体分片时，同时打开对应的初始化文件，例如 `./yams-probe doctor segment.m4s --init init.mp4` |
 | [本地 MPEG-TS](../analyzer/inputs/src/ingest/mpegts.rs) | 按传输包检查节目和轨道，沿 PES 分片追溯媒体帧的来源 |
 | [直播地址](../analyzer/live/src/capture.rs) | HTTP-FLV、HTTP-fMP4、HTTP-TS、HLS、DASH、RTMP、RTSP、MoQ、SRT、RIST、WHEP。直播抓取与本地文件解析的输入范围不同 |
@@ -617,7 +617,7 @@ HE-AAC 在首次收到 SBR 头之前可以先播放核心音频。此时 `doctor
 
 [MPEG-PS](../analyzer/inputs/src/ingest/mpegps.rs) 优先采用当前节目流映射表（PSM）的编码声明。没有声明时，在重组视频访问单元后按流 ID 确认 AVC 或 HEVC。声明的编码不受支持或缺少可靠依据时，保留视频轨道和原始包，不生成视频样本。`yams-probe info recording.ps --verbose --format json` 可查看流 ID 和限制原因。
 
-[Matroska / WebM](../analyzer/inputs/src/ingest/matroska.rs) 按轨道和块建立索引，支持 AVC、HEVC、VP8、VP9、AV1、ProRes、AAC、Opus、MP3、AC-3 和 E-AC-3 的原始样本。实际预览还取决于配置、样本和解码器能力。用 `yams-probe info recording.mkv --verbose --format json` 可查看轨道号、CodecID、配置状态和预览限制。字幕、未知编码和带内容变换的轨道保留声明及字节范围，可继续检查其他轨道。隐藏帧和负时间视频帧保留在记录中，按时间播放时跳过。
+[Matroska / WebM](../analyzer/inputs/src/ingest/matroska.rs) 按轨道和块建立索引，支持 AVC、HEVC、VP8、VP9、AV1、Motion JPEG、ProRes、AAC、Opus、MP3、AC-3 和 E-AC-3 的原始样本。实际预览还取决于配置、样本和解码器能力。用 `yams-probe info recording.mkv --verbose --format json` 可查看轨道号、CodecID、配置状态和预览限制。字幕、未知编码和带内容变换的轨道保留声明及字节范围，可继续检查其他轨道。隐藏帧和负时间视频帧保留在记录中，按时间播放时跳过。
 
 [Ogg](../analyzer/inputs/src/ingest/ogg.rs) 可以查看页、跨页包、逻辑流和 Opus 头，按 48 kHz 的采样位置裁掉预跳过和尾部填充。链式文件的每一段都建立独立轨道。Vorbis、FLAC 等其他映射只提供包和轨道信息。记录必须从逻辑流起始页开始。校验失败、缺页、续包不完整或包超过 16 MiB 时会报错。缺少结束标记但包完整时可打开，`info --verbose --format json` 中的 `eos_page` 为空。
 
@@ -635,7 +635,7 @@ HE-AAC 在首次收到 SBR 头之前可以先播放核心音频。此时 `doctor
 - AV2 的 MP4 文件检查采用 [AV2-ISOBMFF 草案 5e2d7a3](https://github.com/AOMediaCodec/av2-isobmff/blob/5e2d7a346571ab0474b4a8a72ceb4d7378e876a2/index.bs)。`av02` 从 `av2C` 读取外带配置，`au02` 配合 `au2C` 使用带内参数。每个样本定界一个时间单元，样本中不应再插入时间分隔符。未实现的外带参数组合会报告 `MP4_AV2_UNRESOLVED`，无法确认起播条件的样本不会标为关键帧。
 - 两种编码都没有原生预览解码器，不能用通用 MP4 写入器转封装。画面和切片的结构检查不验证熵编码内容或重建像素。
 
-本地读取和裁剪导出有各自的格式限制。ProRes 和 E-AC-3 轨道可在分析器中查看和解码，暂不支持写回 MP4 裁剪片段或通过服务器转推。
+本地读取和裁剪导出有各自的格式限制。Motion JPEG、ProRes 和 E-AC-3 轨道可在分析器中查看和解码，暂不支持写回 MP4 裁剪片段或通过服务器转推。
 
 各编码的预览与下钻范围如下。
 
@@ -649,6 +649,8 @@ HE-AAC 在首次收到 SBR 头之前可以先播放核心音频。此时 `doctor
 - [HEVC 画面与滤波](../analyzer/decode/src/hevc.rs)　支持基础层 8 至 16 位单色以及各分量等位深的 4:2:0、4:2:2 和 4:4:4，支持 4:4:4 跨分量预测，可检查 CTU、CU、预测候选、变换、残差和各滤波阶段的原位深样本。屏幕内容编码（SCC）按当前参数集判断，支持帧内边界滤波开关、切片级整像素运动向量和 4:4:4 自适应颜色变换（ACT）。可分别查看 ACT 逆变换前和加到预测值上的残差，未编码本地系数的分量不显示系数矩阵。调色板编码可查看表项复用、扫描方向和各分量的表项索引或转义值。帧内块复制（IBC）使用当前图像已重建的滤波前样本，可沿块向量查看亮度来源和色度插值输入。锁定像素可定位到所属切片段和已记录的语法。边界强度描述滤波输入，实际变化由样本对照确认。
 
 - [HEVC 多层码流](../codec/hevc/src/slice/sets.rs)　SHVC 和多视角视频可解码内嵌且可独立重建的基础层。MP4 和 Matroska 的配置保留各层原始参数，重建只选择基础层的参数链。其他层保留原始字节和位置，不参与基础层时间线或参考关系。容器的同步标记仍可检查，增强层的随机访问帧不会单独触发基础层跳转。缺少必需的 VPS、基础层由外部提供、需要跨层预测或 POC 重置时不提供重建。混层样本交给原生解码器，不承诺增强层或其他视角的画面。
+
+- [Motion JPEG](../analyzer/decode/src/mjpeg.rs)　MOV 的 `jpeg` 样本和 Matroska 未经内容变换的 `V_MJPEG` 分帧各自包含一张 JPEG，独立校验图像边界和所需码表。原生解码支持 8 位基线、8/12 位扩展顺序与渐进 Huffman DCT。预览支持单色、4:2:0 / 4:2:2 / 4:4:0 / 4:4:4 YCbCr 及等采样 RGB。锁定像素可核对量化表、各次扫描的物理位范围、反量化输入和 IDCT 残差。颜色声明冲突、CMYK、YCCK 和其他采样布局仅供检查。双场 `mjpa` / `mjpb`、JPEG 2000 和依赖外部码表的样本不走此解码路径。
 
 - [ProRes](../analyzer/decode/src/prores.rs)　支持常规 Proxy、LT、422、HQ、4444 和 4444 XQ，不含 RAW。可查看 10 位 4:2:2、12 位 4:4:4 和独立位深的透明度，按帧或场定位切片与分量块。MOV 保留完整帧，Matroska 按 `V_PRORES` 规定从帧体开始定位。
 

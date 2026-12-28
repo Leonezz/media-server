@@ -480,7 +480,7 @@
           <h3 data-en="Streaming protocols">协议支持</h3>
           <p data-en="Each example points to the same local stream, live/demo. Your player must support the chosen codecs. RTMP and FLV use enhanced formats for video beyond H.264 or for Opus audio.">以下地址指向本机的同一路流 live/demo。播放器需支持源流编码。使用 H.264 以外的视频或 Opus 音频时，请选用支持增强封装的 RTMP 或 FLV 客户端。</p>
           <p data-en="Optional TLS listeners support RTMPS, RTSPS and HTTPS. HTTP/3 (H3) shares the HTTPS port over UDP. Relay pulls from origins or pushes to another server. VOD serves archived CMAF files with byte ranges.">可选的 TLS 监听支持 RTMPS、RTSPS 和 HTTPS。HTTP/3（H3）使用同端口的 UDP。Relay 可拉流回源或主动转推，VOD 支持按字节范围读取 CMAF 归档。</p>
-          <p data-en="Analyzer captures WHEP and HTTP-TS, and reads MPEG-TS, MPEG-PS, MKV/WebM and Ogg files. Codec libraries include G.711, G.722 and ProRes.">Analyzer 支持抓取 WHEP 和 HTTP-TS，读取 MPEG-TS、MPEG-PS、MKV/WebM 和 Ogg 文件。编解码库覆盖 G.711、G.722 和 ProRes。</p>
+          <p data-en="Analyzer captures WHEP and HTTP-TS, and reads MPEG-TS, MPEG-PS, MKV/WebM and Ogg files. Codec libraries include G.711, G.722, ProRes and Motion JPEG.">Analyzer 支持抓取 WHEP 和 HTTP-TS，读取 MPEG-TS、MPEG-PS、MKV/WebM 和 Ogg 文件。编解码库覆盖 G.711、G.722、ProRes 和 Motion JPEG。</p>
           <p data-en="The WebRTC client exposes DataChannel messages. SFrame provides frame protection in the library. CMAF output supports CENC encryption.">WebRTC 客户端提供 DataChannel 消息接口。SFrame 库提供帧保护能力，CMAF 输出支持 CENC 加密。</p>
           <a class="text-link" href="https://github.com/Leonezz/media-server/blob/master/config/config.example.ini" target="_blank" rel="noopener"><span data-en="View sample configuration">查看示例配置</span><svg aria-hidden="true"><use href="#external"/></svg></a>
         </div>
@@ -675,7 +675,7 @@
         </details>
         <details id="analyzer-inputs">
           <summary><strong data-en="What can Analyzer open?">Analyzer 能打开什么？</strong><i></i></summary>
-          <p data-en="Open MP4, MOV with ProRes, fMP4, CMAF, FLV, MPEG-TS, MPEG-PS, Matroska (MKV/WebM), Ogg, IVF and local HLS or DASH recordings. For a media-only fragment, open the matching initialization file with it.">本地可以打开 MP4、含 ProRes 的 MOV、fMP4、CMAF、FLV、MPEG-TS、MPEG-PS、Matroska（MKV/WebM）、Ogg、IVF，以及 HLS 和 DASH 点播录制。单独检查媒体分片时，请同时打开对应的初始化文件。</p>
+          <p data-en="Open MP4, MOV with ProRes or Motion JPEG, fMP4, CMAF, FLV, MPEG-TS, MPEG-PS, Matroska (MKV/WebM), Ogg, IVF and local HLS or DASH recordings. For a media-only fragment, open the matching initialization file with it.">本地可以打开 MP4、含 ProRes 或 Motion JPEG 的 MOV、fMP4、CMAF、FLV、MPEG-TS、MPEG-PS、Matroska（MKV/WebM）、Ogg、IVF，以及 HLS 和 DASH 点播录制。单独检查媒体分片时，请同时打开对应的初始化文件。</p>
           <p data-en="Analyzer also reads H.264 or HEVC Annex B, AV1 OBU, AAC ADTS, MP3, AC-3 and E-AC-3.">Analyzer 也能读取 H.264 或 HEVC 的 Annex B 码流、AV1 OBU、AAC ADTS、MP3、AC-3 和 E-AC-3。</p>
           <p data-en="Inspect VVC pictures in Annex B and MPEG-TS, and AV2 temporal units in OBU, IVF and experimental MP4 files. Native playback is unavailable for both codecs.">可检查 Annex B 和 MPEG-TS 中的 VVC 画面，以及 OBU、IVF 和实验性 MP4 文件中的 AV2 时间单元。两种编码均未接入原生播放。</p>
           <p data-en="For network diagnostics, open PCAP or PCAPNG captures, RTSP messages or SDP files.">排查网络问题时，可以打开 PCAP 或 PCAPNG 抓包文件、RTSP 报文和 SDP 文件。</p>

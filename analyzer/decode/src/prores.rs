@@ -15,7 +15,7 @@ use codec_prores::{Alpha, Chroma, FieldOrder, ProResError, decode::decode_with_f
 
 use crate::{
     errors::VideoIssue,
-    replay::PictureTarget,
+    intra,
     video::{DecodePurpose, PictureDecoder},
 };
 
@@ -24,9 +24,7 @@ pub(super) struct ProResDecoder;
 
 impl PictureDecoder for ProResDecoder {
     fn supports_thumbnail(&self, s: &AnalysisSession, id: FrameId) -> bool {
-        s.presentation().has_display(id) == Some(true)
-            && s.frame(id)
-                .is_some_and(|f| !f.is_corrupted && !f.is_error_propagated)
+        intra::supports_thumbnail(s, id)
     }
 
     fn decode(
@@ -59,18 +57,7 @@ fn reconstruct(
     if cancelled() {
         return Err(VideoIssue::Cancelled);
     }
-    let picture = if !target.is_corrupted || matches!(purpose, DecodePurpose::Preview(Some(_))) {
-        let display = PictureTarget::display(session, target.id, purpose)?;
-        if display.record != target.id {
-            return Err(VideoIssue::Invalid(
-                "ProRes display belongs to another record",
-            ));
-        }
-        (purpose != DecodePurpose::Thumbnail && !target.is_corrupted && !target.is_error_propagated)
-            .then_some(display.picture)
-    } else {
-        None
-    };
+    let picture = intra::picture(session, target, purpose)?;
     let units = session.sub_units_of(target.id);
     let [unit] = units.as_slice() else {
         return Err(VideoIssue::Invalid("Expected one ProRes frame"));

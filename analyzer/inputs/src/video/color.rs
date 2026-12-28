@@ -12,6 +12,25 @@ use media_core::MediaFrame;
 
 use crate::{Movie, codecs};
 
+/// Keep the full-range JFIF matrix distinct from an untagged YCbCr
+/// record. Identity means native planes are in G, B, R order.
+pub fn jpeg_signal(color: codec_jpeg::ColorInterpretation) -> Option<VideoColor> {
+    use codec_jpeg::ColorInterpretation as Color;
+    use wire_codec::cicp::CicpMatrixCoefficients as Matrix;
+
+    let matrix = match color {
+        Color::Grayscale | Color::ConventionalYCbCr | Color::AdobeYCbCr => None,
+        Color::JfifYCbCr => Some(Matrix::Bt601),
+        Color::RgbIdentifiers | Color::AdobeRgb => Some(Matrix::Identity),
+        Color::AdobeCmyk | Color::AdobeYcck => return None,
+    };
+    Some(VideoColor {
+        matrix: matrix.map(|m| u16::from(m.as_u8())),
+        full_range: Some(true),
+        ..VideoColor::default()
+    })
+}
+
 pub fn prores_signal(h: &codec_prores::FrameHeader) -> VideoColor {
     // RDD 36 reserves both 0 and 2 for unspecified values in all three
     // fields. Matrix 0 does not establish a GBR identity transform here.
@@ -82,6 +101,7 @@ pub fn vp9_signal(
 pub fn indexed_video_color(session: &AnalysisSession, id: FrameId) -> Option<VideoColor> {
     match session.frame(id)?.codec.id()? {
         codecs::AVC_ID | codecs::HEVC_ID => session.picture_references(id)?.color,
+        codecs::MJPEG_ID => jpeg_signal(super::indexed_jpeg_image(session, id)?.color()?),
         codecs::PRORES_ID => {
             let (_, header) = super::indexed_prores_header(session, id)?;
             Some(prores_signal(&header))

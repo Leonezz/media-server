@@ -58,6 +58,15 @@ pub(crate) enum VideoIssue {
     #[context(from = wire_codec::GraftError, diagnostic)]
     #[error("Could not attach video partition syntax")]
     Partition,
+    #[context(from = codec_jpeg::decode::DecodeError, diagnostic)]
+    #[error("Could not reconstruct JPEG image")]
+    Jpeg,
+    #[error("JPEG component colours are ambiguous or conflicting")]
+    JpegColor,
+    #[error("No JPEG preview for {0:?} colour components")]
+    JpegInk(codec_jpeg::ColorInterpretation),
+    #[error("JPEG sampling is not representable by native preview planes")]
+    JpegSampling,
     #[context(from = codec_prores::ProResError, diagnostic)]
     #[error("Could not reconstruct ProRes frame")]
     ProRes,
@@ -190,6 +199,10 @@ impl Diagnostic for VideoIssue {
             Self::HevcSuffixLimit(source) => source.diagnostic_or("hevc.suffix_limit"),
             Self::Hevc(source) => source.diagnostic_or("hevc.decoder"),
             Self::Partition(source) => source.diagnostic_or("video.partition"),
+            Self::Jpeg(source) => source.diagnostic_or("jpeg.decoder"),
+            Self::JpegColor => reason!("jpeg.ambiguous_color"),
+            Self::JpegInk(_) => reason!("jpeg.unsupported_color"),
+            Self::JpegSampling => reason!("jpeg.unsupported_sampling"),
             Self::ProRes(source) => source.diagnostic_or("prores.decoder"),
         })
     }
