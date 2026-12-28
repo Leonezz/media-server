@@ -1,3 +1,4 @@
+mod support;
 use bytes::Bytes;
 use codec_mpeg_video::h262::{
     ExtensionData, Header, Headers, ProfileLevel, StartCode,
@@ -6,10 +7,9 @@ use codec_mpeg_video::h262::{
         Level, MatrixCoefficients, PictureStructure, PictureType, Profile, TransferCharacteristics,
     },
 };
-use std::collections::VecDeque;
+use support::{cover, field, split_at};
 use wire_codec::{
-    BitHit, BitPos, BitWrite, MsbBitWriter, NodeStatus, SyntaxTree, SyntaxValue, WireDecode,
-    WireInspect,
+    BitHit, BitPos, BitWrite, MsbBitWriter, NodeStatus, SyntaxTree, WireDecode, WireInspect,
 };
 use yams_diagnostics::Diagnostic;
 
@@ -24,34 +24,6 @@ const B: &[u8] = b"\0\0\x01\0\0\x5f\xff\xfb\xb8";
 const IC: &[u8] = b"\0\0\x01\xb5\x8f\xff\xf3\x41\x80";
 const PC: &[u8] = b"\0\0\x01\xb5\x82\x2f\xf3\x41\x80";
 const BC: &[u8] = b"\0\0\x01\xb5\x81\x12\x23\x41\x80";
-
-fn cover(tree: &SyntaxTree, n: usize) {
-    assert!(tree.diagnostics.is_empty(), "{tree}");
-    assert_eq!(tree.root().unwrap().span.wire_bits(), n as u64 * 8);
-    for parent in &tree.nodes {
-        let mut pos = parent.span.start;
-        let mut any = false;
-        for child in tree.nodes.iter().filter(|c| c.parent == Some(parent.id)) {
-            assert_eq!(child.span.start, pos, "{child:?}");
-            assert!(child.span.end <= parent.span.end);
-            pos = child.span.end;
-            any = true;
-        }
-        if any {
-            assert_eq!(pos, parent.span.end);
-        }
-    }
-}
-
-fn field(tree: &SyntaxTree, path: &str, offset: usize, len: u64, value: u64) {
-    let node = tree
-        .find_by_path(path)
-        .unwrap_or_else(|| panic!("{path}: {tree}"));
-    assert_eq!(node.value, SyntaxValue::UInt(value));
-    assert_eq!(node.span.start, BitPos::from_total_bits(0, offset));
-    assert_eq!(node.span.wire_bits(), len);
-    assert_eq!(tree.node_at_bit(node.span.start), BitHit::Node(node.id));
-}
 
 fn check(raw: &[u8]) -> (Headers, SyntaxTree) {
     let parsed = Headers::decode_exact(raw).unwrap();
@@ -207,13 +179,7 @@ fn physical_headers_expose_sequence_group_and_decode_order() {
         3,
     );
     for split in 1..raw.len() {
-        let mut segmented = VecDeque::with_capacity(raw.len() + 1);
-        let lead = segmented.capacity() - split;
-        segmented.resize(lead, 0);
-        segmented.extend(&raw[..split]);
-        segmented.drain(..lead);
-        segmented.extend(&raw[split..]);
-        assert_eq!(segmented.as_slices().0.len(), split);
+        let segmented = split_at(&raw, split);
         assert_eq!(Headers::decode_exact(segmented).unwrap(), packet);
     }
 }

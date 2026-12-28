@@ -1,4 +1,4 @@
-//! ITU-T H.262 §6.2.1. A start-code prefix always has three octets.
+//! ITU-T H.262 §6.2.1 and ISO/IEC 14496-2 §6.2.1. A start-code prefix always has three octets.
 //! In a longer zero run only the last two zeroes belong to the prefix.
 //! No RBSP unescaping or Annex B trailing-zero removal is appropriate.
 use wire_codec::{BitCursor, ByteCursor, FieldSpec, ScopeSpec};
@@ -105,11 +105,28 @@ pub(crate) fn literal(
     })
 }
 
-/// next_start_code() permits only zero bits after a known header.
+/// H.262 next_start_code() permits only zero bits after a known header.
 pub(crate) fn padding(b: &mut impl BitCursor, field: FieldSpec) -> VideoResult<()> {
     while b.has_bits(1) {
         let bits = b.available_bits_up_to(64) as u32;
         literal(b, field, bits, 0, "zero_bit")?;
     }
     Ok(())
+}
+
+/// A fixed-width quantity with a smaller exclusive upper bound.
+pub(crate) fn bounded(
+    b: &mut impl BitCursor,
+    field: FieldSpec,
+    width: u32,
+    end: u8,
+    name: &'static str,
+) -> VideoResult<u8> {
+    b.try_map_bits(field, width, |n| {
+        if n < u64::from(end) {
+            Ok(n as u8)
+        } else {
+            Err(invalid(name, n))
+        }
+    })
 }

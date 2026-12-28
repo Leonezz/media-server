@@ -1,6 +1,6 @@
 [package]
 name = "codec-mpeg-video"
-description = "Byte-aligned MPEG video start codes and H.262 syntax"
+description = "MPEG video start codes, H.262 and MPEG-4 Visual syntax"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
