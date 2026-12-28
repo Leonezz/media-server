@@ -26,6 +26,23 @@ mod tests {
         superframe::{Vp9Superframe, pack_superframe, split_superframe},
     };
 
+    pub(super) fn check_coverage(tree: &wire_codec::SyntaxTree, len: usize) {
+        assert!(tree.diagnostics.is_empty());
+        assert_eq!(tree.nodes[0].span.byte_range(), 0..len);
+        let mut ends = vec![None; tree.nodes.len()];
+        for node in &tree.nodes[1..] {
+            let parent = node.parent.unwrap().index();
+            let cursor = ends[parent].get_or_insert(tree.nodes[parent].span.start);
+            assert_eq!(*cursor, node.span.start, "{}", tree.node_path(node.id));
+            *cursor = node.span.end;
+        }
+        for (node, end) in tree.nodes.iter().zip(ends) {
+            if let Some(end) = end {
+                assert_eq!(node.span.end, end, "{}", tree.node_path(node.id));
+            }
+        }
+    }
+
     #[test]
     fn vp09_fields_preserve_declared_levels_and_distinguish_invalid_values() {
         use wire_codec::{BitHit, NodeStatus, SyntaxValue, TextInspect};
@@ -326,13 +343,151 @@ mod tests {
         }
     }
 
+    // Independently packed profile-0 inter headers. Refresh slot 2, bind
+    // LAST/GOLDEN/ALTREF to slots 5/7/2, and set only GOLDEN's sign bias.
+    #[test]
+    fn reference_sizes_follow_the_selected_binding_and_preserve_render_overrides() {
+        use super::header::{Vp9Frame, Vp9PictureSize, Vp9SizeSource};
+        use std::collections::VecDeque;
+        use wire_codec::{BitHit, BitPos, ByteReader, SyntaxValue, WireDecode, WireInspect};
+        const EXPLICIT: &[u8] = &[
+            0x86, 0x01, 0x2b, 0xd0, 0, 0x17, 0, 0x19, 0x40, 0x3f, 0xc0, 0x23, 0xc0,
+        ];
+        let size = |w, h| [w, h].map(|v| NonZeroU32::new(v).unwrap());
+        for (input, source, slot, tests) in [
+            (
+                &[0x86, 0x01, 0x2b, 0xd2][..],
+                Vp9SizeSource::Last,
+                Some(5),
+                1,
+            ),
+            (
+                &[0x86, 0x01, 0x2b, 0xd1, 0x80, 0x7f, 0x80, 0x47, 0x80][..],
+                Vp9SizeSource::Golden,
+                Some(7),
+                2,
+            ),
+            (
+                &[0x86, 0x01, 0x2b, 0xd0, 0xc0, 0x3f, 0xc0, 0x23, 0xc0][..],
+                Vp9SizeSource::AltRef,
+                Some(2),
+                3,
+            ),
+            (EXPLICIT, Vp9SizeSource::Explicit(size(47, 51)), None, 3),
+        ] {
+            let report = Vp9Frame::inspect_slice(input);
+            let header = report.parsed.unwrap().header;
+            check_coverage(&report.tree, input.len());
+            assert_eq!(Vp9FrameHeader::inspect(input).unwrap(), header);
+            let prediction = header.prediction().unwrap();
+            assert_eq!(prediction.size, source);
+            assert_eq!(prediction.references.map(|r| r.slot()), [5, 7, 2]);
+            assert_eq!(
+                prediction.references.map(|r| r.ref_frame_sign_bias),
+                [false, true, false]
+            );
+            assert_eq!(header.refresh_frame_flags(), 4);
+            let mut queried = None;
+            let resolved = header
+                .picture_size(|index| {
+                    queried = Some(index);
+                    Some(Vp9PictureSize {
+                        coded: size(35, 29),
+                        render: size(17, 15),
+                    })
+                })
+                .unwrap();
+            assert_eq!(queried, slot);
+            assert_eq!(
+                resolved.coded,
+                if slot.is_some() {
+                    size(35, 29)
+                } else {
+                    size(47, 51)
+                }
+            );
+            assert_eq!(
+                resolved.render,
+                if tests == 1 {
+                    size(35, 29)
+                } else {
+                    size(256, 144)
+                }
+            );
+            assert_eq!(header.picture_size(|_| None).is_none(), slot.is_some());
+            assert_eq!(header.encode_prefix_with_tail(&[]).unwrap(), input);
+            let bytes = header.encode_prefix_with_tail(&[0x91, 0x4c]).unwrap();
+            let (prefix, rest) = Vp9FrameHeader::inspect_prefix(Bytes::copy_from_slice(&bytes));
+            assert_eq!(prefix.parsed.unwrap(), header);
+            assert_eq!(&rest[..], &[0x91, 0x4c]);
+            let mut segments = VecDeque::with_capacity(bytes.len());
+            segments.push_front(bytes[0]);
+            segments.extend(&bytes[1..]);
+            assert!(!segments.as_slices().1.is_empty());
+            let mut reader = ByteReader::new(segments);
+            assert_eq!(Vp9FrameHeader::decode_wire(&mut reader).unwrap(), header);
+            assert_eq!(reader.remaining(), rest.len());
+            for (i, index) in [5, 7, 2].into_iter().enumerate() {
+                let node = report
+                    .tree
+                    .find_by_path(&format!("reference[{i}].ref_frame_idx"))
+                    .unwrap();
+                assert_eq!(node.value, SyntaxValue::UInt(index));
+                assert_eq!(node.span.start, BitPos::from_total_bits(0, 18 + 4 * i));
+                assert_eq!(node.span.wire_bits(), 3);
+                assert_eq!(
+                    report.tree.node_at_bit(node.span.start),
+                    BitHit::Node(node.id)
+                );
+            }
+            for i in 0..tests {
+                let node = report
+                    .tree
+                    .find_by_path(&format!("size_reference[{i}].found_ref"))
+                    .unwrap();
+                assert_eq!(node.span.start, BitPos::from_total_bits(0, 30 + i));
+                assert_eq!(node.span.wire_bits(), 1);
+                assert_eq!(
+                    report.tree.node_at_bit(node.span.start),
+                    BitHit::Node(node.id)
+                );
+            }
+            assert!(
+                report
+                    .tree
+                    .find_by_path(&format!("size_reference[{tests}].found_ref"))
+                    .is_none()
+            );
+            for end in 1..input.len() {
+                let short = Vp9Frame::inspect_slice(&input[..end]);
+                for failure in [short.parsed, Vp9Frame::decode_exact(&input[..end])] {
+                    assert!(matches!(
+                        failure,
+                        Err(Vp9CodecError::Wire(
+                            wire_codec::WireCodecError::UnexpectedEof { .. }
+                        ))
+                    ));
+                }
+                let diag = &short.tree.diagnostics[0];
+                assert_eq!(
+                    short.tree.nodes[diag.node_id.index()].status,
+                    wire_codec::NodeStatus::Truncated
+                );
+                assert_eq!(diag.span.end, BitPos::from_byte(end));
+                if end >= 3 {
+                    assert!(short.tree.find_by_path("refresh_frame_flags").is_some());
+                }
+            }
+        }
+    }
+
     #[test]
     fn frame_probe_preserves_the_coded_range_and_shared_prefix() {
         use crate::header::Vp9Frame;
         use std::collections::VecDeque;
         use wire_codec::{BitHit, SyntaxValue, WireDecode, WireInspect};
 
-        let raw = Bytes::from_static(&[0x86, 0x00, 0x40, 0x55]);
+        let raw = Bytes::from_static(&[0x86, 0x00, 0x40, 0x92, 0x55]);
         let report = Vp9Frame::inspect_bytes(raw.clone());
         let frame = report.parsed.unwrap();
         assert_eq!(frame.header, Vp9FrameHeader::inspect(&raw).unwrap());
@@ -343,7 +498,7 @@ mod tests {
         assert_eq!(frame, Vp9Frame::decode_exact(segments).unwrap());
         let tree = report.tree;
         let group = tree.find_by_path("coded_frame").unwrap();
-        assert_eq!(group.span.byte_range(), 1..4);
+        assert_eq!(group.span.byte_range(), 1..5);
         let refresh = tree
             .find_by_path("coded_frame.uncompressed_header.refresh_frame_flags")
             .unwrap();
@@ -354,7 +509,7 @@ mod tests {
             BitHit::Node(refresh.id)
         );
         let tail = tree.find_by_path("coded_frame.frame_data").unwrap();
-        assert_eq!(tail.span.byte_range(), 3..4);
+        assert_eq!(tail.span.byte_range(), 4..5);
     }
 
     #[test]
@@ -486,7 +641,7 @@ mod tests {
         let raw = Bytes::from_static(&[0x84, 0, 0x80, 0x49, 0x7a, 0x18]);
         let (report, rest) = Vp9FrameHeader::inspect_prefix(raw.clone());
         let header = report.parsed.unwrap();
-        assert_eq!(rest.as_ref(), &raw[3..]);
+        assert_eq!(rest.as_ref(), &raw[5..]);
         assert!(matches!(
             header.kind,
             Vp9FrameHeaderKind::InterFrame {

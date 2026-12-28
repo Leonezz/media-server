@@ -275,7 +275,12 @@ mod tests {
     fn presentation_navigation_skips_hidden_pictures_but_keeps_their_sample_clocks() {
         let vp9 = ivf(
             *b"VP90",
-            &[&[0x84, 0, 0x80], &[0x8a], &[0x84, 0, 0x80], &[0x8a]],
+            &[
+                &[0x84, 0, 0x80, 1, 0],
+                &[0x8a],
+                &[0x84, 0, 0x80, 1, 0],
+                &[0x8a],
+            ],
         );
         // The VP8 interframe tags differ only in show_frame (bit 4).
         let hidden = [0x21, 0, 0, 0];
@@ -443,7 +448,7 @@ mod tests {
     #[test]
     fn vp9_index_is_navigable_and_damage_invalidates_only_future_references() {
         // The hidden inter frame refreshes slot 2. Two instructions present it.
-        let group = [0x84, 0, 0x80, 0x8a, 0xc1, 3, 1, 0xc1];
+        let group = [0x84, 0, 0x80, 1, 0, 0x8a, 0xc1, 5, 1, 0xc1];
         let bad = [0x8a, 0, 0xc1, 1, 1, 0xc1];
         let session = ivf(*b"VP90", &[&group, &[0x8a], &bad, &[0x8a]]);
         let g = session.presentation();

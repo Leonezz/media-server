@@ -177,7 +177,7 @@ impl Picture<'_> {
             neighbors,
             previous: self.previous.get(y * self.cols + x),
             offsets,
-            sign: self.h.sign_bias,
+            sign: self.h.sign_bias(),
             min: Mv {
                 row: -(y as i32) * 64,
                 col: -(x as i32) * 64,
@@ -192,7 +192,7 @@ impl Picture<'_> {
         let mut best = [[Mv::default(); 2]; 2];
         for (i, dst) in best.iter_mut().enumerate().take(lists) {
             let r = mi.ref_frame[i];
-            let slot = self.h.ref_frame_idx[usize::from(r - 1)];
+            let slot = self.h.ref_frame_idx()[usize::from(r - 1)];
             self.used_slots |= 1 << slot;
             if !self.refs[usize::from(r - 1)]
                 .as_ref()
