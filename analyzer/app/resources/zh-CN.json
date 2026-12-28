@@ -2143,6 +2143,7 @@
   "video_av2_prediction_hint": "按 AV2 块的实际预测模式着色。精化预测单独标出，AVM 基础模式编号可在块详情中查看。",
   "video_av2_qindex_hint": "蓝色到红色表示经过分段调整的 QIndex 由低到高。",
   "video_av2_scaled_no_translation": "参考需缩放 · 无单一平移量",
+  "video_av2_tip_sources": "该块使用合成的 TIP 参考图。当前块图无法核实它的来源图像。",
   "video_av2_visible": "可见块",
   "video_blocks": "块",
   "video_blocks_help": "悬停读取编码块，放大查看完整网格",

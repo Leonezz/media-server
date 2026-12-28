@@ -315,8 +315,14 @@ pub enum VideoProbes {
 }
 
 impl VideoProbes {
+    /// The interactive comparison overlay also needs prediction lookups.
     pub fn supports_references(self) -> bool {
         matches!(self, Self::MotionGrid | Self::Regions)
+    }
+
+    /// Direct selected references can be measured without a sample trace.
+    pub fn supports_reference_scan(self) -> bool {
+        matches!(self, Self::MotionGrid | Self::Regions | Self::Av2Blocks)
     }
 }
 

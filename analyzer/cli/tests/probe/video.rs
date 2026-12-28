@@ -41,6 +41,18 @@ fn av2_blocks_require_a_decoder_build() {
             4,
         );
     }
+    probe(
+        &[
+            "video",
+            "refs",
+            "../inputs/tests/svt-av2.ivf",
+            "--picture",
+            "0",
+            "--mode",
+            "used",
+        ],
+        4,
+    );
 }
 
 #[test]
@@ -80,6 +92,23 @@ fn av2_embedded_alpha_keeps_masks_queryable_but_only_times_colour_presentations(
         let mask_obu = &mask["data"]["av2_block"]["unit_id"];
         assert!(texture_obu.is_number() && mask_obu.is_number());
         assert_ne!(texture_obu, mask_obu);
+        // The mask predicts from the current texture. Its alpha association
+        // does not create a reference in the opposite direction.
+        for (selector, index, source) in [("--display", "2", 0), ("--picture", "3", 2)] {
+            let inputs = report(&[
+                "video",
+                "refs",
+                file,
+                selector,
+                index,
+                "--mode",
+                "used",
+                "--require-complete",
+            ]);
+            let rows = inputs["data"]["rows"].as_array().unwrap();
+            assert_eq!(rows.len(), 1);
+            assert_eq!(rows[0]["reference_picture"], source);
+        }
     }
 }
 
@@ -502,7 +531,7 @@ fn vvc_native_samples_belong_to_the_selected_producer() {
 
 #[cfg(feature = "deep-analysis")]
 #[test]
-fn local_block_maps_do_not_claim_unmeasured_reference_usage() {
+fn local_block_maps_distinguish_direct_references_from_sample_dependencies() {
     for (codec, file) in [
         ("vvc", "../inputs/tests/vtm.vvc"),
         ("av2", "../inputs/tests/svt-av2.ivf"),
@@ -519,9 +548,15 @@ fn local_block_maps_do_not_claim_unmeasured_reference_usage() {
             assert_eq!(video["coordinate_space"], "visible_luma");
             assert!(video.get("max_trace_depth").is_none());
         }
-        for operation in ["trace", "verified_references"] {
-            assert_eq!(video[operation], "not_implemented");
-        }
+        assert_eq!(video["trace"], "not_implemented");
+        assert_eq!(
+            video["verified_references"],
+            if codec == "av2" {
+                "available"
+            } else {
+                "not_implemented"
+            }
+        );
         for operation in ["blocks", "motion"] {
             assert_eq!(video[operation], "available");
             probe(
@@ -535,7 +570,7 @@ fn local_block_maps_do_not_claim_unmeasured_reference_usage() {
         );
         probe(
             &["video", "refs", file, "--picture", "0", "--mode", "used"],
-            4,
+            if codec == "av2" { 0 } else { 4 },
         );
     }
 }

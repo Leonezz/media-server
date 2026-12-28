@@ -429,13 +429,16 @@ fn scan_pictures(
                 row.status = ScanStatus::ReplayLimit;
                 continue;
             }
-            Err(_) => {
+            Err(error) => {
                 row.status = if key.is_none() {
                     ScanStatus::MissingReferences
                 } else {
                     ScanStatus::Unavailable
                 };
-                blocked = key;
+                // An optional observation can fail after the decoder has
+                // committed this picture. Only a failed prerequisite in the
+                // same replay interval can prevent later scans.
+                blocked = key.filter(|&start| (start..id).contains(&error.frame_id()));
                 continue;
             }
         };
@@ -461,7 +464,11 @@ fn scan_pictures(
             ScanStatus::Verified
         };
         for target in targets {
-            scan.users.entry(target).or_default().push(id);
+            // Two pictures in one sample still have distinct picture IDs.
+            // Their dependency must not make the sample a user of itself.
+            if target != id {
+                scan.users.entry(target).or_default().push(id);
+            }
         }
     }
     Some(scan)
@@ -666,6 +673,77 @@ mod tests {
         assert!(scan.picture_users(PictureId(4)).contains(&PictureId(6)));
         assert_eq!(scan.frames[2].status, ScanStatus::NoReferences);
         assert!(!scan.users(FrameId(1)).contains(&FrameId(2)));
+    }
+
+    #[test]
+    fn av2_keeps_both_reconstructions_of_one_sample_and_their_actual_sources() {
+        // AVM 1.0.0: picture 1 uses slot 0. The left and right leaves of
+        // picture 2 use slots 0 and 1, both before the refresh of picture 2.
+        let s = stream(
+            include_bytes!("../../inputs/tests/svt-av2.ivf"),
+            analyzer_inputs::formats::IVF,
+        );
+        let scan = scan_references(analyzer_decode::playback(), &s, FrameId(1), None, || false);
+        assert_eq!(
+            scan.frame(FrameId(0)).unwrap().status,
+            ScanStatus::NoReferences
+        );
+        assert_eq!(scan.frame(FrameId(1)).unwrap().status, ScanStatus::Verified);
+        assert_eq!(
+            scan.picture_users(PictureId(0)),
+            [PictureId(1), PictureId(2)]
+        );
+        assert_eq!(scan.picture_users(PictureId(1)), [PictureId(2)]);
+        assert_eq!(scan.users(FrameId(0)), [FrameId(1)]);
+        assert!(scan.users(FrameId(1)).is_empty());
+        assert!(scan.frame(FrameId(1)).unwrap().edges.is_empty());
+    }
+
+    #[test]
+    fn av2_a_failed_sibling_discards_the_entire_records_provisional_edges() {
+        // Collect all four AVM temporal units under one IVF timestamp. The
+        // first four pictures have maps, but the fifth is synthesized TIP.
+        let payload = include_bytes!("../../../codec/av2/tests/data/avm-mlayer-edge.obu");
+        let mut file = include_bytes!("../../inputs/tests/svt-av2.ivf")[..32].to_vec();
+        file[24..28].copy_from_slice(&1u32.to_le_bytes());
+        file.extend_from_slice(&(payload.len() as u32).to_le_bytes());
+        file.extend_from_slice(&0u64.to_le_bytes());
+        file.extend_from_slice(payload);
+        let s = analyzer_inputs::Inputs::from_bytes("one.ivf", file.into(), None).unwrap();
+        assert_eq!(s.presentation().pictures().len(), 8);
+        let scan = scan_references(analyzer_decode::playback(), &s, FrameId(0), None, || false);
+        assert_eq!(
+            scan.frame(FrameId(0)).unwrap().status,
+            ScanStatus::Unavailable
+        );
+        assert!(scan.picture_users.is_empty() && scan.users.is_empty());
+    }
+
+    #[test]
+    fn av2_tip_observation_failure_keeps_the_next_layers_reference_history() {
+        let s = stream(
+            include_bytes!("../../../codec/av2/tests/data/avm-mlayer-edge.obu"),
+            analyzer_inputs::formats::AV2_OBU,
+        );
+        let graph = s.presentation();
+        let producer = |i: usize| graph.action(graph.pictures()[i].producer).unwrap().record;
+        let scan = scan_references(analyzer_decode::playback(), &s, producer(0), None, || false);
+        for i in [4, 6] {
+            assert_eq!(
+                scan.frame(producer(i)).unwrap().status,
+                ScanStatus::Unavailable
+            );
+            assert_eq!(
+                scan.frame(producer(i + 1)).unwrap().status,
+                ScanStatus::Verified
+            );
+            // A verified user can refer to a decoded picture whose own
+            // prediction sources were unavailable.
+            assert_eq!(
+                scan.picture_users(PictureId(i as u32)),
+                [PictureId(i as u32 + 1)]
+            );
+        }
     }
 
     #[test]

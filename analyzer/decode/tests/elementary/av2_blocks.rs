@@ -152,6 +152,19 @@ fn show_existing_and_implicit_release_keep_the_hidden_producers_own_blocks() {
     let source = decode_picture(&s, 1);
     let expected = leaves(&source).visible().collect::<Vec<_>>();
     let mut cursor = playback().video();
+    let hidden = graph.action(graph.pictures()[1].producer).unwrap().record;
+    let uses = cursor.scan_pictures(&s, hidden, || false).unwrap().unwrap();
+    assert_eq!(uses.len(), 1);
+    assert_eq!(uses[0].picture, graph.pictures()[1].id);
+    assert_eq!(uses[0].references, [graph.pictures()[0].id]);
+    let release = graph.action(graph.displays()[2].trigger).unwrap().record;
+    assert!(
+        cursor
+            .scan_pictures(&s, release, || false)
+            .unwrap()
+            .unwrap()
+            .is_empty()
+    );
     for i in [2, 1, 2] {
         let event = &graph.displays()[i];
         let trigger = graph.action(event.trigger).unwrap().record;

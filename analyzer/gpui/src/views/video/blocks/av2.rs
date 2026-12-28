@@ -150,6 +150,9 @@ pub(in crate::views::video) fn inspect(
     if let Some(mode) = b.inter_mode {
         panel = panel.child(value(t!("video_av2_inter_base"), mode.to_string()));
     }
+    if matches!(b.prediction, Av2Prediction::Tip) {
+        panel = panel.child(note(t!("video_av2_tip_sources")));
+    }
     for (index, reference) in b.references.into_iter().enumerate() {
         if let Some(reference) = reference {
             panel = panel

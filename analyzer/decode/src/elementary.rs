@@ -3,6 +3,7 @@
 //! record would use the wrong picture for a reordered stream.
 
 mod av2_blocks;
+mod av2_references;
 mod vvc_blocks;
 mod vvc_layered;
 
@@ -608,6 +609,11 @@ struct PendingAv2 {
     next: usize,
 }
 
+struct Av2Reconstruction {
+    picture: av2::Picture,
+    blocks: Option<Result<av2_blocks::Observation, BlockError>>,
+}
+
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Inspection {
     Thumbnail,
@@ -753,13 +759,12 @@ impl Av2 {
         }
     }
 
-    fn push(
+    fn advance(
         &mut self,
-        input: Record<'_>,
-        selected: Option<Av2Render<'_>>,
-        inspection: Inspection,
+        input: &Record<'_>,
+        observe: bool,
         stop: &mut dyn FnMut() -> bool,
-    ) -> Result<Option<Image>, VideoIssue> {
+    ) -> Result<Option<Av2Reconstruction>, VideoIssue> {
         // Multiple producers may share an IVF/MP4 record or occupy separate
         // raw OBU records. Commit the assembler exactly once, and advance
         // the pixel decoder once for each physical instruction in that TU.
@@ -768,7 +773,7 @@ impl Av2 {
             Some(pending) => pending,
             None => PendingAv2 {
                 start,
-                unit: self.assemble(&input, stop)?,
+                unit: self.assemble(input, stop)?,
                 next: 0,
             },
         };
@@ -782,16 +787,25 @@ impl Av2 {
         {
             return Err(av2::DecodeError::MissingReference.into());
         }
-        let verify = inspection != Inspection::Thumbnail;
-        let (pic, blocks) = if selected.is_some() && inspection == Inspection::BlocksAndHashes {
-            let observed = self
-                .decoder
+        let reconstruction = if observe {
+            self.decoder
                 .decode_frame_with_blocks(tu, index, MAX_BLOCK_BYTES)?
-                .ok_or("An AV2 show-existing action has no new reconstruction")?;
-            let blocks = av2_blocks::capture(&input, frame, &observed.picture, observed.blocks);
-            (Some(observed.picture), Some(blocks))
+                .map(|observed| Av2Reconstruction {
+                    blocks: Some(av2_blocks::capture(
+                        input,
+                        frame,
+                        &observed.picture,
+                        observed.blocks,
+                    )),
+                    picture: observed.picture,
+                })
         } else {
-            (self.decoder.decode_frame(tu, index)?, None)
+            self.decoder
+                .decode_frame(tu, index)?
+                .map(|picture| Av2Reconstruction {
+                    picture,
+                    blocks: None,
+                })
         };
         if index + 1 == tu.frames().len() {
             self.last = Some(SubUnitId((start + tu.frames()[0].obu_range().start) as u32));
@@ -799,10 +813,27 @@ impl Av2 {
             pending.next += 1;
             self.pending = Some(pending);
         }
+        Ok(reconstruction)
+    }
+
+    fn push(
+        &mut self,
+        input: Record<'_>,
+        selected: Option<Av2Render<'_>>,
+        inspection: Inspection,
+        stop: &mut dyn FnMut() -> bool,
+    ) -> Result<Option<Image>, VideoIssue> {
+        let verify = inspection != Inspection::Thumbnail;
+        let observe = selected.is_some() && inspection == Inspection::BlocksAndHashes;
+        let decoded = self.advance(&input, observe, stop)?;
         let Some(selected) = selected else {
             return Ok(None);
         };
-        let pic = pic.ok_or("An AV2 show-existing action has no new reconstruction")?;
+        let Av2Reconstruction {
+            picture: pic,
+            blocks,
+        } = decoded.ok_or("An AV2 show-existing action has no new reconstruction")?;
+        let blocks = blocks.map(|b| b.map(BlockMap::new));
         let (output, display, require_raw) = match selected {
             Av2Render::Reconstruction => (input.assembly, false, false),
             Av2Render::Display => (input.assembly, true, false),
@@ -1029,6 +1060,20 @@ fn opacity<'a>(
 }
 
 impl PictureDecoder for Av2Decoder {
+    fn scan_pictures(
+        &mut self,
+        s: &AnalysisSession,
+        id: FrameId,
+        cancelled: &mut dyn FnMut() -> bool,
+    ) -> Option<analyzer_playback::regions::PictureUses> {
+        Some(av2_references::scan(
+            s,
+            s.frame(id)?,
+            &mut self.colour,
+            cancelled,
+        ))
+    }
+
     fn accepts_separate_alpha(
         &self,
         s: &AnalysisSession,

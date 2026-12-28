@@ -344,11 +344,9 @@ impl Request {
             Some(
                 analyzer_playback::VideoProbes::CodingUnits
                 | analyzer_playback::VideoProbes::Av2Blocks,
-            ) if self.operation == Operation::Trace
-                || (self.operation == Operation::Refs && self.mode == Some(Mode::Used)) =>
-            {
+            ) if self.operation == Operation::Trace => {
                 return Err(ProbeError::Unavailable(
-                    "local block evidence cannot verify sample dependencies or reference coverage",
+                    "local block evidence cannot verify sample dependencies",
                 ));
             }
             Some(analyzer_playback::VideoProbes::Intra)
@@ -362,10 +360,19 @@ impl Request {
                 if matches!(
                     self.operation,
                     Operation::Blocks | Operation::Motion | Operation::Trace
-                ) || (self.operation == Operation::Refs && self.mode == Some(Mode::Used)) =>
+                ) =>
             {
                 return Err(ProbeError::Unavailable(
                     "this decoder supplies pixels and histograms without block or reference probes",
+                ));
+            }
+            Some(probes)
+                if self.operation == Operation::Refs
+                    && self.mode == Some(Mode::Used)
+                    && !probes.supports_reference_scan() =>
+            {
+                return Err(ProbeError::Unavailable(
+                    "this decoder cannot verify selected reference pictures",
                 ));
             }
             _ => {}

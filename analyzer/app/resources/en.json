@@ -2143,6 +2143,7 @@
   "video_av2_prediction_hint": "Color each AV2 block by its decoded prediction mode. Refined prediction is shown separately from the AVM base mode number.",
   "video_av2_qindex_hint": "Blue to red shows increasing QIndex after segment adjustments.",
   "video_av2_scaled_no_translation": "Scaled · No single translation",
+  "video_av2_tip_sources": "This block uses a synthesized TIP picture. Its source pictures cannot be verified from the block map.",
   "video_av2_visible": "Visible block",
   "video_blocks": "Blocks",
   "video_blocks_help": "Hover to inspect a coding block. Zoom in for the full grid.",

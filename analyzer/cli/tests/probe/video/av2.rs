@@ -3,6 +3,68 @@
 use super::*;
 
 #[test]
+fn used_references_keep_picture_identity_and_never_imply_sample_coverage() {
+    let file = "../inputs/tests/svt-av2.ivf";
+    let used = |selector, id, direction| {
+        report(&[
+            "video",
+            "refs",
+            file,
+            selector,
+            id,
+            "--mode",
+            "used",
+            "--direction",
+            direction,
+            "--require-complete",
+        ])
+    };
+    let same_record = json!({"record":1, "picture":2, "reference":1, "reference_picture":1});
+    let rows = used("--picture", "2", "inputs");
+    assert_eq!(
+        rows["data"]["rows"],
+        json!([
+            {"record":1, "picture":2, "reference":0, "reference_picture":0},
+            same_record
+        ])
+    );
+    assert_eq!(used("--display", "1", "inputs")["data"], rows["data"]);
+    assert_eq!(
+        used("--picture", "1", "users")["data"]["rows"],
+        json!([same_record])
+    );
+    assert_eq!(used("--picture", "0", "inputs")["data"]["rows"], json!([]));
+}
+
+#[test]
+fn synthesized_av2_prediction_is_unverified_and_does_not_hide_later_users() {
+    let file = "../../codec/av2/tests/data/avm-mlayer-edge.obu";
+    let args = ["video", "refs", file, "--mode", "used", "--picture", "4"];
+    let scan = report(&args);
+    assert_eq!(scan["status"], "partial");
+    assert_eq!(scan["coverage"]["scan"]["selected"], "Unavailable");
+    assert_eq!(scan["diagnostics"][0]["code"], "unverified_reference_usage");
+    assert_eq!(scan["data"]["rows"], json!([]));
+    let mut strict = args.to_vec();
+    strict.push("--require-complete");
+    probe(&strict, 5);
+    let users = report(&[
+        "video",
+        "refs",
+        file,
+        "--mode",
+        "used",
+        "--picture",
+        "4",
+        "--direction",
+        "users",
+    ]);
+    assert_eq!(users["status"], "partial");
+    assert_eq!(users["data"]["rows"][0]["picture"], 5);
+    assert_eq!(users["data"]["rows"][0]["reference_picture"], 4);
+}
+
+#[test]
 fn tile_groups_identify_the_containing_obu_even_on_the_same_picture() {
     let file = "../../codec/av2/tests/data/avm-tile-groups.ivf";
     let pictures = report(&["query", "pictures", file]);
@@ -258,6 +320,23 @@ fn bru_ndjson_preserves_the_pre_refresh_slot_and_a_real_zero_vector() {
     let pictures = pictures["data"]["rows"].as_array().unwrap();
     assert_eq!(r["source_unit_id"], pictures[1]["unit_ids"][0]);
     assert_eq!(leaf["unit_id"], pictures[3]["unit_ids"][0]);
+    let inputs = report(&[
+        "video",
+        "refs",
+        file,
+        "--mode",
+        "used",
+        "--picture",
+        "3",
+        "--require-complete",
+    ]);
+    assert!(
+        inputs["data"]["rows"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|row| row["reference_picture"] == 1)
+    );
     let end = events.next().unwrap();
     assert_eq!(end["event"], "end");
     assert_eq!(end["status"], "ok");
@@ -278,6 +357,22 @@ fn a_hidden_producer_supplies_blocks_only_through_its_explicit_display() {
     assert_ne!(shown["selection"]["record"], hidden["record"]);
     assert_eq!(shown["selection"]["picture"], hidden["picture"]);
     assert_eq!(shown["data"]["rows"][0]["unit_id"], hidden["unit_ids"][0]);
+    let inputs = |flag, id| {
+        report(&[
+            "video",
+            "refs",
+            file,
+            flag,
+            id,
+            "--mode",
+            "used",
+            "--require-complete",
+        ])
+    };
+    let used = inputs("--picture", "3");
+    assert_eq!(inputs("--display", "2")["data"], used["data"]);
+    assert_eq!(used["coverage"]["scan"]["anchor"], hidden["record"]);
+    assert!(!used["data"]["rows"].as_array().unwrap().is_empty());
 }
 
 #[test]
@@ -330,6 +425,25 @@ fn only_the_motion_page_containing_the_refined_leaf_is_partial() {
         "--require-complete",
     ]);
     assert_eq!(&pixel["data"]["av2_block"], leaf);
+    // Optical-flow refinement removes the single-vector observation but
+    // preserves both selected slots. Other leaves also select slot 0.
+    let inputs = report(&[
+        "video",
+        "refs",
+        file,
+        "--mode",
+        "used",
+        "--picture",
+        "3",
+        "--require-complete",
+    ]);
+    let references: Vec<_> = inputs["data"]["rows"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|row| row["reference_picture"].as_u64().unwrap())
+        .collect();
+    assert_eq!(references, [0, 1, 2]);
 }
 
 #[test]
@@ -350,6 +464,21 @@ fn no_local_vector_is_distinct_from_no_block_map() {
     );
     assert_eq!(tip["data"]["rows"][0]["prediction"], "TIP");
     assert_eq!(tip["data"]["rows"][0]["references"], json!([null, null]));
+    let unresolved = json_status(
+        &[
+            "video",
+            "refs",
+            file,
+            "--mode",
+            "used",
+            "--picture",
+            "2",
+            "--require-complete",
+        ],
+        5,
+    );
+    assert_eq!(unresolved["coverage"]["scan"]["selected"], "Unavailable");
+    assert_eq!(unresolved["data"]["rows"], json!([]));
 
     // A full TIP output or an entirely inactive update can have usable
     // samples without a coding-block traversal of its own.

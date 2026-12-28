@@ -2,7 +2,7 @@
 //! reference list. An SEF releases that picture without supplying new blocks.
 use analyzer_core::SubUnitId;
 use analyzer_playback::{
-    Av2Blocks, BlockError, BlockMap, BlockProbe, CodingRegion,
+    Av2Blocks, BlockError, BlockProbe, CodingRegion,
     model::{
         Av2Block, Av2BlockReference, Av2Prediction, Av2Translation, BlockRect, PictureGeometry,
     },
@@ -19,6 +19,7 @@ use yams_diagnostics::{Diagnostic, Reason, reason};
 
 use super::{MAX_BLOCK_BYTES, Record};
 use crate::blocks::{visible_rect, visible_square};
+use crate::errors::VideoIssue;
 
 #[derive(Debug, thiserror::Error)]
 #[error(transparent)]
@@ -39,10 +40,9 @@ pub(super) fn capture(
     frame: &Av2CodedFrame,
     picture: &Picture,
     blocks: Result<native::BlockMap, BlockMapError>,
-) -> Result<BlockMap, BlockError> {
+) -> Result<Observation, BlockError> {
     blocks
         .and_then(|map| Observation::bind(input, frame, picture, map))
-        .map(BlockMap::new)
         .map_err(|error| {
             let message = match error {
                 BlockMapError::Unsupported => "No coding blocks for this AV2 producer",
@@ -61,7 +61,7 @@ pub(super) fn capture(
 }
 
 #[derive(Debug, PartialEq, Eq)]
-struct Observation {
+pub(super) struct Observation {
     map: native::BlockMap,
     crop: BlockRect,
     tiles: Box<[SubUnitId]>,
@@ -155,6 +155,42 @@ impl Observation {
             tiles: tiles.into_boxed_slice(),
             sources: sources.into(),
         })
+    }
+
+    /// A graph edge describes a selected reference of the coded picture,
+    /// including leaves entirely outside the display window. Neither the
+    /// presence of a translation nor a non-zero displacement is required.
+    pub(super) fn selected_sources(
+        &self,
+        stop: &mut dyn FnMut() -> bool,
+    ) -> Result<Vec<SubUnitId>, VideoIssue> {
+        use native::Prediction::*;
+        let mut selected = Vec::new();
+        for chunk in self.map.blocks().chunks(256) {
+            if stop() {
+                return Err(VideoIssue::Cancelled);
+            }
+            for block in chunk {
+                match (block.prediction, block.references) {
+                    (Intra | Palette | IntraBlockCopy, [None, None]) => continue,
+                    (Inter | Warp, [Some(_), _])
+                    | (InterIntra | BruCopy, [Some(_), None])
+                    | (Masked | Refined, [Some(_), Some(_)]) => {}
+                    // The derived TIP picture is not an ordinary local slot.
+                    (Tip, _) => return Err("Unresolved AV2 TIP prediction sources".into()),
+                    _ => return Err("Inconsistent AV2 block reference selection".into()),
+                }
+                for r in block.references.into_iter().flatten() {
+                    // bind checked the local index and its pre-refresh slot.
+                    let source = self.sources[usize::from(r.ref_idx)]
+                        .ok_or("Missing AV2 prediction source")?;
+                    if !selected.contains(&source) {
+                        selected.push(source);
+                    }
+                }
+            }
+        }
+        Ok(selected)
     }
 
     fn project(&self, block: &native::Block) -> Option<Av2Block> {
