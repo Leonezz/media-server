@@ -636,7 +636,9 @@ impl StreamDoctor {
                         measured_ms: None,
                         threshold_ms: None,
                     });
-                } else if track_kind == TrackKind::Video && !invalid_header {
+                } else if track_kind == TrackKind::Video && restart != Some(Restart::Damaged) {
+                    // Damaged inputs may have lost their sync classification.
+                    // Only a known dependent frame proves a missing anchor.
                     match frame.kind {
                         FrameKind::Config => {
                             state.seen_anchor = true;

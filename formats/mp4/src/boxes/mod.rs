@@ -70,8 +70,8 @@ pub use streaming::{
 };
 pub use stsd::{
     AudioSampleEntryHeader, AvcSampleEntryKind, BitRateBox, HevcSampleEntryKind,
-    PixelAspectRatioBox, ProResSampleEntryKind, QuickTimeImageDescription, SampleDescriptionBox,
-    SampleEntry, VisualSampleEntryHeader, VvcSampleEntryKind,
+    PixelAspectRatioBox, ProResSampleEntryKind, QuickTimeImageDescription, QuickTimeVideoKind,
+    SampleDescriptionBox, SampleEntry, VisualSampleEntryHeader, VvcSampleEntryKind,
 };
 #[cfg(feature = "av2")]
 pub use stsd::{

@@ -18,7 +18,7 @@ pub use error::MatroskaError;
 pub use fields::ExtraElement;
 pub use reader::{Located, ReadError, Reader};
 pub use record::{ClusterTimestamp, Frames, Record, Value};
-pub use track::{Audio, Colour, Track, VVC_CODEC_ID, Video};
+pub use track::{Audio, Colour, MJPEG_CODEC_ID, Track, VVC_CODEC_ID, Video};
 pub use wrappers::{
     Addition, CipherMode, Compression, CompressionAlgorithm, ContentEncoding, ContentEncodings,
     EncodingScope, EncodingType, Encryption, EncryptionAlgorithm,

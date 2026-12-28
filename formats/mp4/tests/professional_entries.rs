@@ -1,7 +1,7 @@
 use bytes::Bytes;
 use mp4_formats::{
     box_type::BoxType,
-    boxes::{ColourType, SampleDescriptionBox, SampleEntry},
+    boxes::{ColourType, QuickTimeVideoKind, SampleDescriptionBox, SampleEntry},
     errors::Mp4FormatError,
     fourcc::FourCC,
 };
@@ -61,8 +61,10 @@ fn visual(code: &[u8; 4]) -> Vec<u8> {
 }
 
 #[test]
-fn prores_entries_preserve_image_descriptions_without_a_decoder_box() {
-    for code in [b"apco", b"apcs", b"apcn", b"apch", b"ap4h", b"ap4x"] {
+fn quicktime_video_entries_preserve_image_descriptions_without_a_decoder_box() {
+    for code in [
+        b"jpeg", b"apco", b"apcs", b"apcn", b"apch", b"ap4h", b"ap4x",
+    ] {
         let input = Bytes::from(visual(code));
         let r = SampleDescriptionBox::inspect_bytes(input.clone());
         let v = r.parsed.unwrap();
@@ -71,7 +73,7 @@ fn prores_entries_preserve_image_descriptions_without_a_decoder_box() {
             SampleDescriptionBox::decode_exact(input.clone()).unwrap()
         );
         coverage(&r.tree, input.len());
-        let SampleEntry::ProRes {
+        let SampleEntry::QuickTimeVideo {
             kind,
             visual,
             quicktime,
@@ -82,6 +84,7 @@ fn prores_entries_preserve_image_descriptions_without_a_decoder_box() {
             panic!()
         };
         let cc = FourCC::new(*code);
+        assert_eq!(matches!(kind, QuickTimeVideoKind::Jpeg), code == b"jpeg");
         assert_eq!(kind.fourcc(), cc);
         assert!(!matches!(BoxType::from_fourcc(cc), BoxType::Unknown(_)));
         assert_eq!(v.entries[0].format(), cc);
@@ -129,8 +132,10 @@ fn prores_entries_preserve_image_descriptions_without_a_decoder_box() {
         );
         assert_eq!(v.encode_to_bytes().unwrap(), input);
     }
-    let raw = SampleDescriptionBox::decode_exact(Bytes::from(visual(b"aprn"))).unwrap();
-    assert!(matches!(raw.entries[0], SampleEntry::Unknown { .. }));
+    for code in [b"aprn", b"mjpa", b"mjpb", b"mjp2"] {
+        let raw = SampleDescriptionBox::decode_exact(Bytes::from(visual(code))).unwrap();
+        assert!(matches!(raw.entries[0], SampleEntry::Unknown { .. }));
+    }
 }
 
 const EAC3: &[u8] = &[
@@ -173,7 +178,7 @@ fn ec3_record_is_variable_length_and_separate_from_dac3() {
 
 #[test]
 fn truncated_children_missing_and_duplicate_decoder_records_are_rejected() {
-    for data in [EAC3.to_vec(), visual(b"apch")] {
+    for data in [EAC3.to_vec(), visual(b"apch"), visual(b"jpeg")] {
         for end in 0..data.len() {
             let plain = SampleDescriptionBox::decode_exact(&data[..end]).unwrap_err();
             let report = SampleDescriptionBox::inspect_slice(&data[..end]);
@@ -232,7 +237,7 @@ fn a_global_header_ending_in_zero_does_not_imply_a_terminator() {
     input[11] = 102;
     let bytes = Bytes::from(input);
     let v = SampleDescriptionBox::decode_exact(bytes.clone()).unwrap();
-    let SampleEntry::ProRes { quicktime, .. } = &v.entries[0] else {
+    let SampleEntry::QuickTimeVideo { quicktime, .. } = &v.entries[0] else {
         panic!()
     };
     assert!(!quicktime.terminated);

@@ -6,14 +6,14 @@ use wire_codec::{WireDecodeWith, WireInspectWith};
 use super::*;
 use crate::{
     codecs,
-    ingest::presentation::{ProRes, Producers},
+    ingest::presentation::{IntraVideo, Producers},
     targets as t, units as u,
 };
 
 pub(super) const PRORES: Binding = Binding {
     codec: codecs::PRORES,
     common: None,
-    install: install::<Producers<ProRes>>,
+    install: install::<Producers<IntraVideo>>,
     create: create::<Reader>,
     limit: Some(|_| None),
     configuration: None,

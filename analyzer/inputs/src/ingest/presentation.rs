@@ -46,15 +46,20 @@ pub(crate) trait Algorithm:
     }
 }
 
+/// A bounded sample is one independently decodable display frame.
 #[derive(Debug, Clone, Default)]
-pub(crate) struct ProRes;
+pub(crate) struct IntraVideo;
 
-impl Algorithm for ProRes {
+impl Algorithm for IntraVideo {
     fn process(p: &mut RecordProducer<'_, Self>, record: RecordContext<'_>) -> AnalyzerResult<()> {
-        if let Some(unit) = record
-            .children()
-            .find(|u| u.kind == crate::units::PRORES_FRAME)
-        {
+        // Require the whole picture. Metadata and uninspected tails
+        // cannot provide the source of a reconstruction.
+        if let Some(unit) = record.children().find(|u| {
+            matches!(
+                u.kind,
+                crate::units::PRORES_FRAME | crate::units::JPEG_IMAGE
+            ) && u.byte_range == p.frame.payload_range
+        }) {
             p.graph
                 .reconstruct(p.frame.id, p.frame.track_id, None, unit.id, None, true);
         }

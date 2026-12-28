@@ -42,7 +42,7 @@ pub struct Mp4Description {
 /// handler checks. A parsed dec3 is shared across all uses of that slot.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(super) enum Local {
-    ProRes,
+    IntraVideo,
     Eac3(Arc<Eac3Config>),
     Av2(Arc<super::av2::Description>),
 }
@@ -56,7 +56,7 @@ impl Mp4Description {
     pub fn eac3_config(&self) -> Option<&Eac3Config> {
         match self.local.as_ref()? {
             Local::Eac3(config) => Some(config),
-            Local::ProRes | Local::Av2(_) => None,
+            Local::IntraVideo | Local::Av2(_) => None,
         }
     }
 
@@ -100,6 +100,7 @@ pub(super) fn map_inventory_codec(codec: &Mp4TrackCodec, video: Bindings) -> Cod
         Mp4TrackCodec::MpegAudio => CodecKind::Unknown("MPEG Audio".to_owned()),
         Mp4TrackCodec::Ac3 => super::audio_codec(AudioCodecCommon::AC3),
         Mp4TrackCodec::Eac3 => codecs::EAC3,
+        Mp4TrackCodec::Mjpeg => codecs::MJPEG,
         Mp4TrackCodec::ProRes => codecs::PRORES,
         Mp4TrackCodec::Encrypted { original_format } => {
             CodecKind::Unknown(format!("Encrypted ({original_format})"))
@@ -130,7 +131,7 @@ pub(super) enum LocalDescriptionError {
     Rate { entry_hz: u32, dec3_hz: u32 },
     #[error("Invalid visual sample entry")]
     Visual {
-        codec: &'static str,
+        format: FourCC,
         width: u16,
         height: u16,
         frame_count: u16,
@@ -154,13 +155,13 @@ impl Diagnostic for LocalDescriptionError {
                 }
             }
             Self::Visual {
-                codec,
+                format,
                 width,
                 height,
                 frame_count,
             } => reason!(
                 "mp4.visual_entry",
-                codec = *codec,
+                format = u32::from_be_bytes(format.0),
                 width = *width,
                 height = *height,
                 frame_count = *frame_count
@@ -197,13 +198,13 @@ fn eac3(
 fn check_visual(
     handler: Option<HandlerType>,
     visual: &mp4_formats::boxes::VisualSampleEntryHeader,
-    codec: &'static str,
+    format: FourCC,
 ) -> Result<(), LocalDescriptionError> {
     check_handler(handler, HandlerType::Video)?;
     let (width, height, frame_count) = (visual.width, visual.height, visual.frame_count);
     if width == 0 || height == 0 || frame_count != 1 {
         return Err(LocalDescriptionError::Visual {
-            codec,
+            format,
             width,
             height,
             frame_count,
@@ -223,7 +224,9 @@ pub(super) fn classify(
     use Mp4DescriptionStatus as Status;
     let codec = match (entry, decoded) {
         (Some(SampleEntry::Eac3 { .. }), _) => codecs::EAC3,
-        (Some(SampleEntry::ProRes { .. }), _) => codecs::PRORES,
+        (Some(SampleEntry::QuickTimeVideo { kind, .. }), _) => {
+            map_inventory_codec(&(*kind).into(), video)
+        }
         (Some(SampleEntry::Vvc { .. }), _) => codecs::VVC,
         (Some(SampleEntry::Av2 { .. }), _) => codecs::AV2,
         (_, Some(DecodedTrackConfig::Video { codec, .. })) => video.identify(*codec),
@@ -252,8 +255,8 @@ pub(super) fn classify(
                 Admission::File(eac3(handler, audio.sample_rate_hz, dec3.clone())),
             );
         }
-        Some(SampleEntry::ProRes { visual, .. }) => {
-            let result = check_visual(handler, visual, "ProRes").map(|()| Local::ProRes);
+        Some(SampleEntry::QuickTimeVideo { visual, .. }) => {
+            let result = check_visual(handler, visual, extent.format).map(|()| Local::IntraVideo);
             if result.is_ok() && video.get(&codec).is_none() {
                 Status::Unsupported
             } else {
@@ -266,7 +269,7 @@ pub(super) fn classify(
             pixi,
             ..
         }) if video.get(&codec).is_some() => {
-            let result = check_visual(handler, visual, "AV2").map(|()| {
+            let result = check_visual(handler, visual, extent.format).map(|()| {
                 Local::Av2(Arc::new(super::av2::Description {
                     config: config.clone(),
                     pixi: pixi.clone(),
@@ -293,7 +296,7 @@ pub(super) fn classify(
 
 pub(super) fn color(entry: &SampleEntry) -> Option<VideoColor> {
     let extensions = match entry {
-        SampleEntry::ProRes { visual_ext, .. }
+        SampleEntry::QuickTimeVideo { visual_ext, .. }
         | SampleEntry::Avc { visual_ext, .. }
         | SampleEntry::Hevc { visual_ext, .. }
         | SampleEntry::Vvc { visual_ext, .. }

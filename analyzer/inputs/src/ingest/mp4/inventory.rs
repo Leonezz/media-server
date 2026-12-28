@@ -1194,7 +1194,7 @@ impl Mp4Stream {
                     check_sample(draft, reader, packet, frame_id, item);
                     Ok(frame_id)
                 }
-                description::Local::ProRes => {
+                description::Local::IntraVideo => {
                     let frame_id = state.index_record(
                         draft,
                         record,

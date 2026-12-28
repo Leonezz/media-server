@@ -10,6 +10,7 @@ mod demuxed;
 mod elementary;
 pub use demuxed::{DemuxedVideo, VideoInput, VideoRecord};
 pub(crate) use elementary::av2_unit_len;
+mod mjpeg;
 mod nal;
 mod prores;
 pub use nal::{AvcUnit, avc_units, hevc_unit_bytes, supports_avc_preview_format};
@@ -168,6 +169,7 @@ impl Default for Bindings {
             vp::VP9,
             av1::AV1,
             elementary::AV2,
+            mjpeg::MJPEG,
             prores::PRORES,
         ];
         Self(BUILTINS)

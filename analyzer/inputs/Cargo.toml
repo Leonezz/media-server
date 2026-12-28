@@ -54,6 +54,7 @@ codec-hevc.workspace = true
 codec-vvc.workspace = true
 codec-av1.workspace = true
 codec-av2.workspace = true
+codec-jpeg.workspace = true
 codec-prores.workspace = true
 codec-vp8.workspace = true
 codec-vp9.workspace = true

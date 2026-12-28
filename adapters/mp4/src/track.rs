@@ -317,7 +317,7 @@ pub fn decode_sample_entry(entry: &SampleEntry) -> Mp4AdapterResult<DecodedTrack
                 bitrate_bps: btrt.map(|b| b.avg_bitrate).filter(|&br| br > 0),
             })
         }
-        SampleEntry::ProRes { .. }
+        SampleEntry::QuickTimeVideo { .. }
         | SampleEntry::Vvc { .. }
         | SampleEntry::Av2 { .. }
         | SampleEntry::Eac3 { .. }

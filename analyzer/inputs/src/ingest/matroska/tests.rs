@@ -747,3 +747,74 @@ fn multitrack_presentation_duration_spans_all_tracks() {
     let s = open_mkv(&[&metadata, CLUSTER, b"\xe7\x81\x64", &key, &aud, &end]);
     assert_eq!(s.summary.duration_ms, 2000);
 }
+
+#[test]
+fn mjpeg_laces_do_not_share_end_markers_or_require_private_tables() {
+    use crate::{EntityAnchor, TrackCapabilityReason, inspect_lineage_node};
+    let raw = include_bytes!("../../../../../codec/jpeg/tests/data/progressive_420.jpg").as_slice();
+    let compressed = element(&[0x62, 0x40], b"\x50\x34\x88\x42\x54\x81\x03\x42\x55\x81!");
+    let transformed = element(&[0x6d, 0x80], &compressed);
+    let tracks = tracks(
+        &[
+            entry(1, 1, b"V_MJPEG", &[]),
+            entry(2, 1, b"V_MJPEG", &transformed),
+            entry(3, 1, b"V_JPEG2000", &[]),
+            entry(4, 2, b"V_MJPEG", &[]),
+        ]
+        .concat(),
+    );
+    let mut damaged = raw.to_vec();
+    damaged.truncate(damaged.len() - 2);
+    damaged.extend([0, 0]);
+    // Two equal laces. The first image has no EOI. There is no sync hint.
+    let pair = block(&[&b"\x81\0\0\x04\x01"[..], &damaged, raw].concat());
+    let s = open_mkv(&[&tracks, CLUSTER, b"\xe7\x80", &pair]);
+    assert_eq!(s.tracks[0].codec, codecs::MJPEG);
+    assert!(s.tracks[0].decoder_config.is_none());
+    let caps = s.track_capabilities(s.tracks[0].id).unwrap();
+    assert!(caps.indexed && caps.demux_supported && caps.syntax_inspectable);
+    assert!(!caps.preview_compatible);
+    assert!(matches!(
+        caps.reason,
+        Some(TrackCapabilityReason::NoPreviewDecoder { .. })
+    ));
+    for t in &s.tracks[1..] {
+        assert!(t.codec.id().is_none());
+        assert!(!s.track_capabilities(t.id).unwrap().syntax_inspectable);
+    }
+    assert_eq!(s.frames.len(), 2);
+    assert_eq!(s.frames[0].packet_ids, s.frames[1].packet_ids);
+    assert_eq!(
+        s.frames[0].payload_range.end,
+        s.frames[1].payload_range.start
+    );
+    for (i, bytes) in [damaged.as_slice(), raw].into_iter().enumerate() {
+        let f = &s.frames[i];
+        assert_eq!(f.is_corrupted, i == 0);
+        let units = s.sub_units_of(f.id);
+        assert_eq!(units.len(), 1);
+        let u = units[0];
+        assert_eq!(u.inspect_target, targets::JPEG_IMAGE);
+        assert_eq!(s.source.slice(u.byte_range.clone()).unwrap(), bytes);
+        let stack = s.resolve_lineage(EntityAnchor::SubUnit(u.id));
+        let inspect = inspect_lineage_node(&s, stack.active_node().unwrap()).unwrap();
+        assert_eq!(inspect.error_message.is_some(), i == 0);
+        assert_eq!(
+            inspect
+                .tree
+                .find_by_path("segment[2].body.table[0].element[0].values")
+                .unwrap()
+                .span
+                .byte_range(),
+            25..26
+        );
+        assert_eq!(s.presentation().displays_for_record(f.id).count(), i);
+    }
+    assert_eq!(s.frames[1].kind, FrameKind::VideoKey);
+    assert!(!s.frames[1].is_error_propagated);
+    assert!(
+        !s.diagnostics
+            .iter()
+            .any(|d| d.code == "MISSING_DECODER_CONFIG")
+    );
+}

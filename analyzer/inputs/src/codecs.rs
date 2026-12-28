@@ -28,6 +28,8 @@ pub const AV2_ID: analyzer_core::CodecId = analyzer_core::CodecId::literal("Av2"
 pub const AV2: CodecKind = CodecKind::known(AV2_ID, "AV2");
 pub const VP9_ID: analyzer_core::CodecId = analyzer_core::CodecId::literal("Vp9");
 pub const VP9: CodecKind = CodecKind::known(VP9_ID, "VP9");
+pub const MJPEG_ID: analyzer_core::CodecId = analyzer_core::CodecId::literal("Mjpeg");
+pub const MJPEG: CodecKind = CodecKind::known(MJPEG_ID, "Motion JPEG");
 pub const PRORES_ID: analyzer_core::CodecId = analyzer_core::CodecId::literal("ProRes");
 pub const PRORES: CodecKind = CodecKind::known(PRORES_ID, "ProRes");
 pub const VP8_ID: analyzer_core::CodecId = analyzer_core::CodecId::literal("Vp8");
@@ -190,6 +192,7 @@ mod tests {
             (AVC, "H264"),
             (HEVC, "Hevc"),
             (AV1, "Av1"),
+            (MJPEG, "Mjpeg"),
             (PRORES, "ProRes"),
             (VP8, "Vp8"),
             (VP9, "Vp9"),
