@@ -180,8 +180,8 @@ impl<'a, 's> Reader<'a, 's> {
         let init = cfg.init_type() as u8;
         let qp = walker.slice_qp_y().as_init_qp();
         let mut tools = walker.cu_tool_flags();
-        // The backend defaults to 64 even when the SPS omits the flag.
-        tools.max_tb_size_y = layout.ctb_size_y.min(64);
+        // The backend defaults to 64 for both absent and zero flags.
+        tools.max_tb_size_y = crate::decode::rpr::max_tb_size(walker);
         let splits = if tools.slice_is_inter {
             SplitConstraints::inter(sps, layout.pic_width_luma, layout.pic_height_luma)
         } else {
@@ -508,6 +508,17 @@ impl<'a, 's> Reader<'a, 's> {
             reader
                 .decode(&mut info, &mut residual, &self.neighbours.leaf(cu))
                 .map_err(backend)?;
+        }
+        // §7.3.11.10. The tiled reader in 0.0.14 omits the luma
+        // transform_skip_flag even when MaxTsSize == MaxTbSizeY == 32.
+        // The first affected Y CBF precedes that bin. Its TU persists
+        // in inter_tus on success, even if later CBFs were misread.
+        // On failure propagate the original CABAC error above.
+        if tools.transform_skip_enabled
+            && tools.max_ts_size >= tools.max_tb_size_y
+            && residual.inter_tus.iter().any(|tu| tu.tu_y_coded)
+        {
+            return Err(DecodeError::Unsupported("tiled luma transform skip syntax"));
         }
         if let Some(qp) = &mut self.qp {
             qp.commit(&mut info)?;

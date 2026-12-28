@@ -1973,6 +1973,213 @@ fn chroma_group_limits_follow_the_active_resampled_picture() {
     }
 }
 
+// VTM 24.0 low-delay, synthetic moving gradients. Log2MaxTbSize=5,
+// DualITree=0. The statistics digest counts original CUs, including
+// those with no coded Y, and never the transform partitions.
+fn check_tb32(
+    stream: &[u8],
+    offsets: &[u32],
+    intra: &str,
+    inter: &str,
+    pixels: [&str; 3],
+) -> Vec<Picture> {
+    let frames = assemble(stream);
+    let seq = frames[0].config().sequence();
+    assert_eq!(seq.sps_max_luma_transform_size_64_flag, Some(false));
+    let pictures = check_rows(stream, offsets, inter, pixels);
+    assert_eq!(trace_digest(&pictures[..1], true), intra);
+    replay_last_with_map(&frames, &pictures);
+    pictures
+}
+
+#[test]
+fn transform_splits_preserve_intra_modes_and_inter_motion_across_wavefront_rows() {
+    // 144x144 CTU64, checkerboard in the bottom right. MIP at
+    // (0,0), ISP, adaptive QP and four SBT splits on smaller CUs.
+    let p = check_tb32(
+        include_bytes!("../vtm-wpp-tb32-p.vvc"),
+        &[39, 126],
+        "2b222e35c6a2d54d03dc7b0b31568edcf23baa95631f1a5bb5973150f3784f7e",
+        "4d85d76922af44f80d70df1601382f7fc93cc6dcbb54c7b84f22888971d5552b",
+        [
+            "8b2925cf24a564c97b8d44f520c15daac557b01d3224db3c496d17791f5bab84",
+            "2cbce3351501d779a7af524e3514abd1e9528a6eca79ef260b726cd9f0ceb13e",
+            "e89db0a920ff36529a90fe2c297f78ac95208a87120ec9acddd3e0e6de62e388",
+        ],
+    );
+    let mip = p[0].block_map().unwrap().at(63, 63).unwrap();
+    assert_eq!(mip.mode, Mode::Intra);
+    assert_eq!(mip.intra_mode, None);
+    assert_eq!((mip.rect.width, mip.rect.height), (64, 64));
+    // 160x152 CTU128, implicit row lengths, MaxTsSize=16. VTM
+    // records both zero and nonzero luma CBFs in this 16-TU CU.
+    let b = check_tb32(
+        include_bytes!("../vtm-wpp-tb32-b.vvc"),
+        &[],
+        "985fd3f2a1931c9169f3a5e548dbdb8261b906a80348526959ebd7315d659513",
+        "c0cbef78e747c762f58f7274a7c3132ae0f52e1e20b1f2b19e6d21d456b6b58d",
+        [
+            "5ff91888aef90c86a8782376de74b88c48f7dc0344ac83357dfa71413b13840e",
+            "f96edd443215f717535bf165f2f9aa74127162628d16188bf81df2e4f49d1dbb",
+            "62778b413b164932e73af3a79f3f03afe919bbc5f7ad03a0a29dd5ed1d1a535a",
+        ],
+    );
+    let large = b[1].block_map().unwrap().at(127, 127).unwrap();
+    assert_eq!(large.mode, Mode::Inter);
+    assert!(!large.skip);
+    assert_eq!((large.rect.width, large.rect.height), (128, 128));
+}
+
+#[test]
+fn transform_splits_follow_resampled_and_single_row_pictures() {
+    // 144x144 → 72x72 → 144x144. The P slice also uses SBT at (32,32).
+    let scaled = check_tb32(
+        include_bytes!("../vtm-wpp-tb32-rpr.vvc"),
+        &[70],
+        "ac90f0d40d67f99379fa4fb2cc980e0dbb7ae69e07a2f8f255254309d3ea5e0c",
+        "1b11dc9a2a3f9483e8f6f95934c5ac2f8254d1b7ff66a766c9aa3617982c9dc8",
+        [
+            "97d56446da9cf212defca39dc333cf079fd05be448d0970df2aa932a85c4a117",
+            "aae2d598c00dc46268f5ad6558051c1227d8dbf49cb388846e6183c1142bb31e",
+            "bd19836fbf80b03fc792d197242357076cf93b541b209212d072f6193c4cdbc5",
+        ],
+    );
+    assert_eq!(scaled[1].size(), (72, 72));
+    assert_eq!(scaled[2].size(), (144, 144));
+    // 144x64, WPP signalled but no row transition or ALF.
+    let single = check_tb32(
+        include_bytes!("../vtm-row-tb32-b.vvc"),
+        &[],
+        "055e6252207987e2487ff13c5a49fe6a783eea0b587dfc3c57262191376bde08",
+        "2d61fc51af68dd97e509cc899bf1364e877dd31f0f1719a66216a64e712815fc",
+        [
+            "9efc28814fc71c14b426f65e0aa25e30264dd328f3eb47cb746ef8140595e014",
+            "79d1d6666e421ce9a44fb5eccd245b1b3e98e74ea7e37b467ffadf032d14cb9b",
+            "aa28a34609688d3738c33a89bfbd726f5811970f7fafb7c6187a54228997a772",
+        ],
+    );
+    assert_eq!(
+        single[1]
+            .block_map()
+            .unwrap()
+            .at(63, 63)
+            .unwrap()
+            .rect
+            .width,
+        64
+    );
+}
+
+#[test]
+fn transform_skip_presence_depends_on_the_coded_luma_tu() {
+    // 128x96 CTU64, no WPP or loop filters except deblocking.
+    // MaxTsSize=16: the only coded Y in POC 1 is the last 32x32
+    // TU of the 64x32 CU at (64,64). No luma TS flag is present.
+    let luma = check_tb32(
+        include_bytes!("../vtm-tb32-luma.vvc"),
+        &[],
+        "48fd8e71f054aaa632950b1e6cb11ca1f15190dfa3dcb711274d3d2c524b12bc",
+        "54a3a463add57a5606eba9ebb78dabbadbfe6a4c17544f265a9fdc81367cde0d",
+        [
+            "5068e267d545c8c5a9f0e570d309d7b7644fdc14d73ebfdc6ce6b46a02254ce0",
+            "72b97172e98835e97c641b5cdc2c1b986516be3c007662784a5c5630040441e2",
+            "4ae2d25882e2f557007f508abe8a38ed901ecf7c6a87e4d0e253cd5c031c2fdc",
+        ],
+    );
+    // MaxTsSize=32, same partition and coded Cb/Cr, but no coded
+    // luma in POC 1. Chroma TS flags remain independently present.
+    let chroma = check_tb32(
+        include_bytes!("../vtm-tb32-chroma.vvc"),
+        &[],
+        "48fd8e71f054aaa632950b1e6cb11ca1f15190dfa3dcb711274d3d2c524b12bc",
+        "8c2447dc025fc977e706db1a9945f0c5ebc1bce41f0b4642c1a210c60d8227b0",
+        [
+            "5068e267d545c8c5a9f0e570d309d7b7644fdc14d73ebfdc6ce6b46a02254ce0",
+            "542b64dc607e2a427dc7d61972d2a59434df68b22727ee99d85df648e3690256",
+            "c605877426242c9af92797afe903524b549f9986cc97f7964e944a2d7075e0b2",
+        ],
+    );
+    for pic in [&luma[1], &chroma[1]] {
+        let map = pic.block_map().unwrap();
+        assert_eq!(map.units().len(), 4);
+        let last = map.at(96, 64).unwrap();
+        assert_eq!(
+            last.rect,
+            Rect {
+                x: 64,
+                y: 64,
+                width: 64,
+                height: 32
+            }
+        );
+        assert!(!last.skip);
+    }
+}
+
+#[test]
+fn omitted_tiled_luma_flag_cannot_commit_a_picture_even_without_a_hash() {
+    // Both streams reconstruct byte-identically to vtm-tb32-luma
+    // in VTM. At MaxTsSize=32 the Y flag at (96,64) must be read,
+    // even though its value is zero. The no-filter variant exhausts
+    // CABAC before the backend can return the affected CU.
+    for (stream, early) in [
+        (include_bytes!("../vtm-tb32-ts32.vvc").as_slice(), false),
+        (
+            include_bytes!("../vtm-tb32-ts32-no-filters.vvc").as_slice(),
+            true,
+        ),
+    ] {
+        for frames in [assemble(stream), without_suffix_sei_from(stream, 0)] {
+            assert_eq!(
+                frames[0]
+                    .config()
+                    .sequence()
+                    .sps_log2_transform_skip_max_size_minus2,
+                Some(3)
+            );
+            for mut decoder in [
+                Decoder::default(),
+                Decoder::with_block_maps(0),
+                Decoder::with_block_maps(BUDGET),
+            ] {
+                let first = decoder
+                    .decode_without_block_map(&frames[0])
+                    .unwrap()
+                    .unwrap();
+                assert_eq!(
+                    native_sha256(&first),
+                    "5068e267d545c8c5a9f0e570d309d7b7644fdc14d73ebfdc6ce6b46a02254ce0"
+                );
+                let err = decoder.decode(&frames[1]).err().unwrap();
+                if early {
+                    let DecodeError::Backend(cause) = err else {
+                        panic!("expected the original CABAC failure")
+                    };
+                    assert_eq!(
+                        cause.to_string(),
+                        "VVC CABAC subset 0 at slice data RBSP byte 0, local CTU row 1"
+                    );
+                    assert!(matches!(
+                        cause.source().unwrap().downcast_ref::<DecodeError>(),
+                        Some(DecodeError::Backend(_))
+                    ));
+                } else {
+                    assert!(matches!(
+                        err,
+                        DecodeError::Unsupported("tiled luma transform skip syntax")
+                    ));
+                }
+                assert!(matches!(
+                    decoder.decode(&frames[2]),
+                    Err(DecodeError::MissingReference)
+                ));
+                let fresh = decoder.decode(&frames[0]).unwrap().unwrap();
+                same_picture(&first, &fresh);
+            }
+        }
+    }
+}
+
 fn flip_row_control(
     bytes: &'static [u8],
     index: usize,

@@ -423,15 +423,20 @@ fn slice_sao<S>(au: &CodedPicture<'_, S>, slice: &crate::access::VvcSliceHeader)
             == Some(true)
 }
 
-// H.266 §§7.3.2.4, 7.4.3.4 (54)–(56). For CTU size 32 the
-// SPS omits the transform flag and MaxTbSizeY is 32. No CU can
-// exceed that limit. Larger CTUs currently require MaxTbSizeY 64.
+// H.266 §§7.3.2.4, 7.4.3.4 (54)–(56). At CTU size 32 the
+// transform flag is absent and no CU can exceed MaxTbSizeY. For
+// larger CTUs, an explicit zero requires 32-sample transform splits
+// even for a single CABAC subset without SAO or ALF.
+fn tiled_transforms(config: &VvcConfig) -> bool {
+    config.sequence().sps_max_luma_transform_size_64_flag == Some(false)
+}
+
 fn row_layout_supported(config: &VvcConfig) -> bool {
     let seq = config.sequence();
     config.is_independent_layer()
         && seq.prefix.sps_chroma_format_idc == VvcChromaFormat::Yuv420
-        && (seq.prefix.sps_log2_ctu_size_minus5 == 0
-            || seq.sps_max_luma_transform_size_64_flag == Some(true))
+        && (!tiled_transforms(config)
+            || (seq.sps_qtbtt_dual_tree_intra_flag != Some(true) && !chroma_bdpcm(config)))
         && !seq.sps_palette_enabled_flag
 }
 
@@ -444,7 +449,8 @@ fn intra_row_sequence(config: &VvcConfig) -> bool {
         .prefix
         .sample_format
         .is_some_and(|f| f.sps_entropy_coding_sync_enabled_flag);
-    (seq.sps_alf_enabled_flag
+    (tiled_transforms(config)
+        || seq.sps_alf_enabled_flag
         || ((wpp || seq.sps_sao_enabled_flag)
             && seq.prefix.sps_pic_height_max_in_luma_samples > ctu))
         && row_layout_supported(config)
@@ -472,7 +478,10 @@ fn multirow_syntax<S>(au: &CodedPicture<'_, S>, slice: &crate::access::VvcSliceH
 fn use_subset_reader<S>(au: &CodedPicture<'_, S>) -> bool {
     let [slice] = au.slices() else { return false };
     let config = au.config();
-    row_layout_supported(config) && inter_row_tools(config) && multirow_syntax(au, slice)
+    row_layout_supported(config)
+        && inter_row_tools(config)
+        && (multirow_syntax(au, slice)
+            || (config.picture().tile_count() == 1 && tiled_transforms(config)))
 }
 
 // With no row synchronization the CABAC reader still owns every
@@ -488,16 +497,22 @@ fn native_filter_rows<S>(au: &CodedPicture<'_, S>) -> bool {
         .prefix
         .sample_format
         .is_some_and(|f| f.sps_entropy_coding_sync_enabled_flag);
+    let multirow = multirow_syntax(au, slice);
+    let tiled = tiled_transforms(config);
     config.picture().tile_count() == 1
         && intra_row_sequence(config)
-        && (intra || (!wpp && inter_row_tools(config) && walker_sequence(config).is_ok()))
-        && (slice_alf(au, slice) || multirow_syntax(au, slice))
+        && (intra
+            || ((!wpp || (tiled && !multirow))
+                && inter_row_tools(config)
+                && walker_sequence(config).is_ok()))
+        && (tiled || slice_alf(au, slice) || multirow)
 }
 
 // At native resolution the sampler verifies the §6.4.4 prediction
 // boundary, then retains the walker's samples. Select it only when
 // disabling the scaled-reference tools has no effect on this picture.
 fn native_wavefront<S>(au: &CodedPicture<'_, S>) -> bool {
+    let [slice] = au.slices() else { return false };
     let config = au.config();
     let seq = config.sequence();
     config.picture().tile_count() == 1
@@ -507,7 +522,8 @@ fn native_wavefront<S>(au: &CodedPicture<'_, S>) -> bool {
             .is_some_and(|f| f.sps_entropy_coding_sync_enabled_flag)
         && walker_sequence(config).is_ok()
         && intra_row_sequence(config)
-        && use_subset_reader(au)
+        && inter_row_tools(config)
+        && multirow_syntax(au, slice)
         && seq.sps_act_enabled_flag != Some(true)
         && !seq.sps_ciip_enabled_flag
         && seq.sps_gpm_enabled_flag != Some(true)

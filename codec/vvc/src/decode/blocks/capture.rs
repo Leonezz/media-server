@@ -20,11 +20,72 @@ use crate::{
         deblocking, may_need_chroma_proof,
         recovery::{Rows, decode_ctu},
         requires_inter_mts_check,
-        rpr::{Projection, Sampler},
+        rpr::{Projection, Sampler, TransformUnit, max_tb_size},
         walker_sequence,
     },
     output::{VvcReferenceSource, VvcSliceReferences},
 };
+
+// §§7.3.11.9 and 8.4.5.1 (245)–(250). For a 32-sample
+// transform limit the native intra entry checks against 64. Feed it
+// the decoded TBs in recursion order so each successive prediction
+// sees its reconstructed neighbours. The original CU stays intact for
+// motion, edge validation and block evidence.
+fn intra_tiles(
+    walker: &mut CtuWalker<'_, '_>,
+    cu: &CtuCu,
+    info: &LeafCuInfo,
+    residual: &LeafCuResidual,
+    frame: &mut PictureBuffer,
+) -> std::result::Result<(), DecodeError> {
+    if info.tree != TreeType::SingleTree
+        || info.isp_split != IspSplitType::NoSplit
+        || info.cu_sbt_flag
+        || info.lfnst_idx != 0
+        || info.mts_idx != 0
+        || info.transform_skip_luma
+        || info.intra_bdpcm_luma
+        || info.intra_bdpcm_chroma
+    {
+        return Err(DecodeError::Unsupported("32-sample intra transform tree"));
+    }
+    let rect = Rect {
+        x: cu.cu.x,
+        y: cu.cu.y,
+        width: cu.cu.w,
+        height: cu.cu.h,
+    };
+    let units = TransformUnit::layout(rect, max_tb_size(walker), info, residual)?;
+    let mut levels = LeafCuResidual::default();
+    for (unit, tu) in units.zip(&residual.inter_tus) {
+        let mut local = *cu;
+        local.cu.x = unit.rect.x;
+        local.cu.y = unit.rect.y;
+        local.cu.w = unit.rect.width;
+        local.cu.h = unit.rect.height;
+        let dispatch = LeafCuInfo {
+            x0: local.cu.x,
+            y0: local.cu.y,
+            cb_width: local.cu.w,
+            cb_height: local.cu.h,
+            tu_y_coded_flag: tu.tu_y_coded,
+            tu_cb_coded_flag: tu.tu_cb_coded,
+            tu_cr_coded_flag: tu.tu_cr_coded,
+            tu_joint_cbcr_residual_flag: tu.joint_cbcr,
+            tu_c_res_mode: tu.tu_c_res_mode,
+            transform_skip_cb: tu.transform_skip_cb,
+            transform_skip_cr: tu.transform_skip_cr,
+            ..*info
+        };
+        levels.luma_levels.clone_from(&tu.luma_levels);
+        levels.cb_levels.clone_from(&tu.cb_levels);
+        levels.cr_levels.clone_from(&tu.cr_levels);
+        walker
+            .reconstruct_leaf_cu(&local, &dispatch, &levels, frame)
+            .map_err(backend)?;
+    }
+    Ok(())
+}
 
 /// The backend's native tile, ALF and global dual-tree dispatchers are private.
 /// Never skip syntax or decode a slice a second time to recover it.
@@ -346,7 +407,12 @@ impl Capture {
                     None
                 };
                 let mut reconstruct = |dispatch: &LeafCuInfo, frame: &mut PictureBuffer| {
-                    if let Some(deblocking) = &mut self.deblocking {
+                    if dispatch.pred_mode == CuPredMode::Intra
+                        && !residual.inter_tus.is_empty()
+                        && max_tb_size(walker) == 32
+                    {
+                        intra_tiles(walker, cu, dispatch, residual, frame)
+                    } else if let Some(deblocking) = &mut self.deblocking {
                         deblocking.reconstruct(walker, cu, dispatch, residual, frame)
                     } else {
                         walker
