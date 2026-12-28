@@ -19,7 +19,7 @@ use crate::{
         deblocking, may_need_chroma_proof,
         recovery::{Rows, decode_ctu},
         requires_inter_mts_check,
-        rpr::Sampler,
+        rpr::{Expected, Sampler},
         walker_sequence,
     },
     output::{VvcReferenceSource, VvcSliceReferences},
@@ -334,6 +334,7 @@ impl Capture {
                     if wpp_edge {
                         let poc = rows.as_ref().ok_or(DecodeError::InconsistentPicture)?.poc;
                         s.wavefront_input(walker, info, references, poc)?
+                            .map(Expected::translation)
                     } else {
                         s.inter_input(walker, info, references)?
                     }

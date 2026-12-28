@@ -20,7 +20,7 @@ use oxideav_h266::{
     reconstruct::{PictureBuffer, PicturePlane},
     scaling_list::ScalingListData,
 };
-use predict::{Prediction, Reference};
+use predict::{LumaFilter, Prediction, Reference};
 use residual::Residual;
 pub(super) use residual::{Unit as TransformUnit, max_tb_size};
 mod filters;
@@ -31,6 +31,17 @@ mod subblock;
 mod temporal;
 
 type Result<T> = std::result::Result<T, DecodeError>;
+
+pub(in crate::decode) enum Expected {
+    Translation(MvField),
+    Subblocks(subblock::Grid),
+}
+
+impl Expected {
+    pub(in crate::decode) fn translation((view, mv): (LeafCuInfo, MvField)) -> (LeafCuInfo, Self) {
+        (view, Self::Translation(mv))
+    }
+}
 
 struct Mapping {
     map: LmcsDerived,
@@ -162,6 +173,7 @@ impl<'a> Sampler<'a> {
         &self,
         refs: &VvcSliceReferences<R>,
         mv: MvField,
+        filter: LumaFilter,
     ) -> Result<[Option<Reference<'a>>; 2]> {
         let (sw, sh) = self.chroma.units();
         let resolve = |list: usize, index: i32, motion: MotionVector| -> Result<Reference<'a>> {
@@ -191,7 +203,7 @@ impl<'a> Sampler<'a> {
                     collocated: self.collocated,
                     subsampling: [sw, sh],
                     motion,
-                    half_pel: mv.hpel_if_idx == 1,
+                    filter,
                 },
             })
         };
@@ -212,7 +224,7 @@ impl<'a> Sampler<'a> {
         levels: &LeafCuResidual,
         frame: &mut PictureBuffer,
         refs: &VvcSliceReferences<R>,
-        expected: Option<MvField>,
+        expected: Option<Expected>,
     ) -> Result<()> {
         let rect = Rect {
             x: info.x0,
@@ -233,12 +245,42 @@ impl<'a> Sampler<'a> {
             return Ok(());
         }
         let inter = &info.inter;
-        if inter.merge_data.merge_subblock_flag && self.mixed_temporal_poc(refs).is_some() {
-            // The two reference slots were checked before dispatch. No
-            // subblock needs resampling. Validate the entire field before
-            // any neighbour, filter or retained picture can use it.
-            return subblock::verify_grid(walker.motion_field(), rect);
-        }
+        let expected = match expected {
+            Some(Expected::Subblocks(grid)) => {
+                grid.verify(walker.motion_field(), &walker.hmvp_table().entries, rect)?;
+                let Some(filter) = grid.prediction else {
+                    return Ok(());
+                };
+                return self.reconstruct_samples(
+                    walker,
+                    info,
+                    levels,
+                    frame,
+                    rect,
+                    |component, dst| {
+                        let (sx, sy) = if component == 0 {
+                            (1, 1)
+                        } else {
+                            self.chroma.units()
+                        };
+                        for (block, mv) in grid.predictions(rect, [sx, sy]) {
+                            let lists = self.selected(refs, mv, filter)?;
+                            predict::write(
+                                &lists,
+                                mv.bcw_idx,
+                                block,
+                                component,
+                                self.weights,
+                                dst,
+                            )?;
+                        }
+                        Ok(())
+                    },
+                );
+            }
+            Some(Expected::Translation(mv)) => Some(mv),
+            None => None,
+        };
         if inter.merge_data.gpm_flag
             || inter.merge_data.merge_subblock_flag
             || inter.non_merge.inter_affine_flag
@@ -250,7 +292,12 @@ impl<'a> Sampler<'a> {
         }
         let mv = Capture::uniform_motion(walker.motion_field(), rect)
             .map_err(|_| DecodeError::InconsistentPicture)?;
-        let lists = self.selected(refs, mv)?;
+        let filter = if mv.hpel_if_idx == 1 {
+            LumaFilter::HalfPel
+        } else {
+            LumaFilter::Normal
+        };
+        let lists = self.selected(refs, mv, filter)?;
         if let Some(expected) = expected {
             // §8.5.2.1 updates history only when this CU completes a
             // parallel merge region in both directions. Check the result
@@ -290,6 +337,20 @@ impl<'a> Sampler<'a> {
         {
             return Ok(());
         }
+        self.reconstruct_samples(walker, info, levels, frame, rect, |component, dst| {
+            predict::write(&lists, mv.bcw_idx, rect, component, self.weights, dst)
+        })
+    }
+
+    fn reconstruct_samples(
+        &self,
+        walker: &CtuWalker<'_, '_>,
+        info: &LeafCuInfo,
+        levels: &LeafCuResidual,
+        frame: &mut PictureBuffer,
+        rect: Rect,
+        predict: impl Fn(u32, &mut PicturePlane) -> Result<()>,
+    ) -> Result<()> {
         if info.mts_idx != 0 || info.lfnst_idx != 0 {
             return Err(DecodeError::Unsupported(
                 "RPR transform partition or kernel",
@@ -316,7 +377,7 @@ impl<'a> Sampler<'a> {
                 1 => (&mut frame.cb, Some(&frame.luma)),
                 _ => (&mut frame.cr, Some(&frame.luma)),
             };
-            predict::write(&lists, mv.bcw_idx, rect, c, self.weights, dst)?;
+            predict(c, dst)?;
             let chroma = luma.is_some();
             let [sx, sy] = if chroma { [sw, sh] } else { [1; 2] };
             let max = (1i64 << dst.bit_depth) - 1;

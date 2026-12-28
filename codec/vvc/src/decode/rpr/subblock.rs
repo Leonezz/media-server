@@ -1,63 +1,155 @@
-//! H.266 V4 §§8.5.5.2–4. The walker can use a mixed RPL for SbTMVP
-//! when both zero slots are native short-term pictures. Its per-cell
-//! zero-distance exclusion then discards long-term ILRPs in ColPic.
+//! H.266 V4 §§8.5.5.2–4. Resolve SbCol using the actual zero slots.
+//! Keep this grid for one CU only, including with block maps disabled.
 use super::{
-    Capture, DecodeError, Rect, Result, VvcReferenceSource, VvcReferenceTarget, VvcSliceReferences,
+    Capture, DecodeError, Expected, Rect, Result, VvcReferenceSource, VvcReferenceTarget,
+    VvcSliceReferences, mmvd, predict::LumaFilter, temporal::temporal_merge,
 };
 use oxideav_h266::{
-    inter::{MotionField, MotionVector},
-    sbtmvp::{SBCOL_REF_IDX, SBTMVP_SUBBLOCK_SIZE, SbTmvpTempMvInputs, derive_temp_mv},
+    affine::{AFFINE_SB_SIZE, AffineCpmvs},
+    affine_amvp::{
+        AffineMvpListInputs, AffineMvpRefContext, NeighbourAffineQuery, RefList,
+        build_affine_mvp_cand_list, derive_constructed_affine_mvp_candidate,
+        pick_constructed_corner,
+    },
+    amvp,
+    amvr::AmvrShift,
+    ctu::CtuWalker,
+    inter::{
+        MotionField, MotionVector, MvField, TemporalMergeInputs, compress_temporal_mv,
+        derive_temporal_merge_candidate,
+    },
+    leaf_cu::LeafCuInfo,
+    sbtmvp::{
+        ColBlockMotion, PictureBoundary, SBCOL_REF_IDX, SBTMVP_SUBBLOCK_SIZE, SbTmvpCenterLoc,
+        SbTmvpFuseInputs, SbTmvpGrid, SbTmvpTempMvInputs, clip_col_subblock_location,
+        derive_collocated_mv_subblock_pub, derive_temp_mv,
+    },
     slice_header::SliceType,
 };
 
-// Equation (719) fixes both reference indices before the subblock's
-// direction is known. A zero-motion padding candidate also uses slot 0.
-// Neither an ILRP nor a translated STRP here can use native prediction.
-pub(super) fn check_slots<R: Copy>(refs: &VvcSliceReferences<R>) -> Result<()> {
-    for (list, entries) in refs.lists.iter().enumerate() {
-        let slot = entries
-            .first()
-            .filter(|r| r.active)
-            .ok_or(DecodeError::MissingReference)?;
-        if !matches!(
-            (slot.target, slot.source),
-            (VvcReferenceTarget::ShortTerm(target), VvcReferenceSource::Picture { poc, .. })
-                if target == poc
-        ) || slot.scale.is_none_or(|s| s.constraints_active)
-        {
-            return Err(DecodeError::Unsupported(if list == 0 {
-                "mixed SbTMVP requires an unscaled STRP in L0[0]"
-            } else {
-                "mixed SbTMVP requires an unscaled STRP in L1[0]"
-            }));
-        }
-    }
-    Ok(())
+const SIDE: u32 = SBTMVP_SUBBLOCK_SIZE as u32;
+const PROJECTION: &str = "mixed SbTMVP motion projection";
+
+pub(in crate::decode) struct Grid {
+    fields: Vec<MvField>,
+    history: Vec<MvField>,
+    pub(super) prediction: Option<LumaFilter>,
 }
 
-// §8.5.5.2 excludes A1 in the current parallel merge region. The
-// walker reads the motion cell directly. In this case it must yield
-// the same integer-sample displacement as an unavailable A1 (727–728).
-pub(super) fn check_a1<R: Copy>(
+impl Grid {
+    fn blocks(
+        &self,
+        rect: Rect,
+        [width, height]: [u32; 2],
+    ) -> impl Iterator<Item = (Rect, MvField)> + '_ {
+        let cols = rect.width / SIDE;
+        (0..rect.height)
+            .step_by(height as usize)
+            .flat_map(move |dy| {
+                (0..rect.width).step_by(width as usize).map(move |dx| {
+                    let block = Rect {
+                        x: rect.x + dx,
+                        y: rect.y + dy,
+                        width,
+                        height,
+                    };
+                    let index = dy / SIDE * cols + dx / SIDE;
+                    (block, self.fields[index as usize])
+                })
+            })
+    }
+
+    // (697–698), §8.5.6.1. SbCol uses 8×8 luma blocks. Zero padding
+    // uses 4×4 in each plane, grouping adjacent luma cells for chroma.
+    pub(super) fn predictions(
+        &self,
+        rect: Rect,
+        units: [u32; 2],
+    ) -> impl Iterator<Item = (Rect, MvField)> + '_ {
+        let size = if self.prediction == Some(LumaFilter::Affine) {
+            units.map(|s| s * AFFINE_SB_SIZE)
+        } else {
+            [SIDE; 2]
+        };
+        self.blocks(rect, size)
+    }
+
+    pub(super) fn verify(
+        &self,
+        field: &MotionField,
+        history: &[MvField],
+        rect: Rect,
+    ) -> Result<()> {
+        // §8.5.2.16 excludes subblock merge from history updates.
+        if self.history != history
+            || rect.width == 0
+            || rect.height == 0
+            || !rect.width.is_multiple_of(SIDE)
+            || !rect.height.is_multiple_of(SIDE)
+            || self.fields.len() != (rect.width / SIDE * (rect.height / SIDE)) as usize
+        {
+            return Err(DecodeError::InconsistentPicture);
+        }
+        for (sb, expected) in self.blocks(rect, [SIDE; 2]) {
+            if Capture::uniform_motion(field, sb).ok() != Some(expected) {
+                return Err(DecodeError::Unsupported(PROJECTION));
+            }
+        }
+        Ok(())
+    }
+}
+
+#[derive(Clone, Copy)]
+struct Slot {
+    poc: i32,
+    long_term: bool,
+    scaled: bool,
+}
+
+// (719) fixes both reference indices before the prediction direction
+// is known. The affine zero candidate also uses index zero.
+fn slots<R: Copy>(refs: &VvcSliceReferences<R>, poc: i32) -> Result<[Slot; 2]> {
+    let slot = |list| {
+        let entry = mmvd::active(refs, list, SBCOL_REF_IDX).ok_or(DecodeError::MissingReference)?;
+        let VvcReferenceSource::Picture { poc: source, .. } = entry.source else {
+            return Err(DecodeError::MissingReference);
+        };
+        let long_term = match entry.target {
+            VvcReferenceTarget::ShortTerm(target) if target == source && source != poc => false,
+            VvcReferenceTarget::InterLayer { poc: target, .. }
+                if target == source && source == poc =>
+            {
+                true
+            }
+            _ => return Err(DecodeError::InconsistentPicture),
+        };
+        Ok(Slot {
+            poc: source,
+            long_term,
+            scaled: entry
+                .scale
+                .ok_or(DecodeError::MissingReference)?
+                .constraints_active,
+        })
+    };
+    Ok([slot(0)?, slot(1)?])
+}
+
+// §8.5.5.2 excludes A1 in the same parallel merge region. Retain
+// the walker's raw shift to check whether its actual grid changes.
+fn shifts<R: Copy>(
     field: &MotionField,
     refs: &VvcSliceReferences<R>,
-    col_pic_poc: i32,
-    [x, y]: [u32; 2],
-    height: u32,
+    col_poc: i32,
+    [x0, y0]: [i32; 2],
+    height: i32,
     par: u32,
-) -> Result<()> {
-    let bottom = y + height - 1;
-    if x == 0 || x >> par != (x - 1) >> par || y >> par != bottom >> par {
-        return Ok(());
-    }
-    let a1 = field.get_at_luma((x - 1) as i32, bottom as i32);
-    let poc = |list: usize, idx: i32| {
-        refs.lists[list]
-            .get(usize::try_from(idx).ok()?)?
-            .source
-            .poc()
-    };
-    let shift = derive_temp_mv(SbTmvpTempMvInputs {
+) -> [MotionVector; 2] {
+    let x = x0 - 1;
+    let y = y0 + height - 1;
+    let a1 = field.get_at_luma(x, y);
+    let poc = |list, idx| mmvd::active(refs, list, idx)?.source.poc();
+    let raw = derive_temp_mv(SbTmvpTempMvInputs {
         available_a1: a1.available,
         pred_flag_l0_a1: a1.pred_flag_l0,
         pred_flag_l1_a1: a1.pred_flag_l1,
@@ -66,56 +158,286 @@ pub(super) fn check_a1<R: Copy>(
         mv_l0_a1: a1.mv_l0,
         mv_l1_a1: a1.mv_l1,
         slice_type: SliceType::B,
-        col_pic_poc,
+        col_pic_poc: col_poc,
         poc_of_l0_ref: &|idx| poc(0, idx),
         poc_of_l1_ref: &|idx| poc(1, idx),
     });
-    if shift != MotionVector::ZERO {
-        return Err(DecodeError::Unsupported(
-            "mixed SbTMVP A1 in parallel merge region",
-        ));
-    }
-    Ok(())
+    let excluded = x >> par == x0 >> par && y >> par == y0 >> par;
+    [raw, if excluded { MotionVector::ZERO } else { raw }]
 }
 
-pub(super) fn verify_grid(field: &MotionField, rect: Rect) -> Result<()> {
-    // Equations (715)–(718). Check every 4×4 cell within each 8×8
-    // subblock. Different subblocks can use different vectors or lists.
-    const SIDE: u32 = SBTMVP_SUBBLOCK_SIZE as u32;
-    if rect.width == 0
-        || rect.height == 0
-        || !rect.width.is_multiple_of(SIDE)
-        || !rect.height.is_multiple_of(SIDE)
+// §8.5.2.12, sbFlag=1. Test the requested list first. An LT
+// mismatch cannot trigger the opposite-list fallback. The dependent
+// ColPic has neither LTRPs nor same-layer self-references. Only its
+// ILRPs have zero distance in the validated per-cell POC export.
+fn long_term(
+    col: ColBlockMotion,
+    list: usize,
+    col_poc: i32,
+    no_backward: bool,
+) -> Option<MotionVector> {
+    let entries = [
+        (col.pred_flag_l0, col.poc_l0, col.mv_l0),
+        (col.pred_flag_l1, col.poc_l1, col.mv_l1),
+    ];
+    let (used, poc, mv) = if entries[list].0 {
+        entries[list]
+    } else if no_backward {
+        entries[1 - list]
+    } else {
+        return None;
+    };
+    (used && poc == col_poc).then(|| mmvd::clip(compress_temporal_mv(mv)))
+}
+
+struct Collocated<'a> {
+    field: &'a MotionField,
+    centre: SbTmvpCenterLoc,
+    fuse: SbTmvpFuseInputs<'a>,
+    slots: [Slot; 2],
+}
+
+impl Collocated<'_> {
+    fn at(
+        &self,
+        (x, y): (i32, i32),
+        shift: MotionVector,
+        mark_ilrp: bool,
+    ) -> Result<Option<MvField>> {
+        let f = &self.fuse;
+        let (x, y) = clip_col_subblock_location(
+            self.centre.x_ctb,
+            self.centre.y_ctb,
+            f.ctb_log2_size_y,
+            f.boundary,
+            x,
+            y,
+            shift,
+        );
+        let mask = !(SBTMVP_SUBBLOCK_SIZE - 1);
+        let (x, y) = (x & mask, y & mask);
+        let m = self.field.get_at_luma(x, y);
+        if !m.available || !m.mode_inter {
+            return Ok(None);
+        }
+        let (poc_l0, poc_l1) = self
+            .field
+            .ref_pocs_at_luma(x, y)
+            .ok_or(DecodeError::MissingReference)?;
+        let col = ColBlockMotion {
+            mode_inter: true,
+            pred_flag_l0: m.pred_flag_l0,
+            pred_flag_l1: m.pred_flag_l1,
+            mv_l0: m.mv_l0,
+            mv_l1: m.mv_l1,
+            ref_idx_l0: m.ref_idx_l0,
+            ref_idx_l1: m.ref_idx_l1,
+            poc_l0,
+            poc_l1,
+        };
+        let derive = |list: usize| {
+            let slot = self.slots[list];
+            if mark_ilrp && slot.long_term {
+                return long_term(col, list, f.col_pic_poc, f.no_backward_pred);
+            }
+            let (mv, available) = derive_collocated_mv_subblock_pub(col, list as i32, slot.poc, f);
+            available.then_some(mv)
+        };
+        Ok(temporal_merge(derive(0), derive(1)))
+    }
+}
+
+pub(super) fn prepare<R: Copy>(
+    walker: &CtuWalker<'_, '_>,
+    refs: &VvcSliceReferences<R>,
+    info: &LeafCuInfo,
+    i: &TemporalMergeInputs<'_>,
+) -> Result<(LeafCuInfo, Expected)> {
+    let slots = slots(refs, i.current_poc)?;
+    let centre = SbTmvpCenterLoc::derive(i.xcb, i.ycb, i.cb_w, i.cb_h, i.ctb_log2_size_y);
+    if [info.cb_width, info.cb_height]
+        .iter()
+        .any(|&n| !(SIDE..=walker.layout().ctb_size_y).contains(&n) || !n.is_multiple_of(SIDE))
     {
         return Err(DecodeError::InconsistentPicture);
     }
-    for dy in (0..rect.height).step_by(SIDE as usize) {
-        for dx in (0..rect.width).step_by(SIDE as usize) {
-            let sb = Rect {
-                x: rect.x + dx,
-                y: rect.y + dy,
-                width: SIDE,
-                height: SIDE,
-            };
-            let mv =
-                Capture::uniform_motion(field, sb).map_err(|_| DecodeError::InconsistentPicture)?;
-            if (mv.pred_flag_l0 && mv.ref_idx_l0 != SBCOL_REF_IDX)
-                || (mv.pred_flag_l1 && mv.ref_idx_l1 != SBCOL_REF_IDX)
-                || mv.bcw_idx != 0
-                || mv.hpel_if_idx != 0
-            {
-                return Err(DecodeError::InconsistentPicture);
+    let grid = SbTmvpGrid::derive(i.cb_w, i.cb_h);
+    let col = Collocated {
+        field: i
+            .col_pic
+            .motion_field
+            .as_ref()
+            .ok_or(DecodeError::MissingReference)?,
+        centre,
+        slots,
+        fuse: SbTmvpFuseInputs {
+            xcb: i.xcb,
+            ycb: i.ycb,
+            ctb_log2_size_y: i.ctb_log2_size_y,
+            boundary: PictureBoundary::Picture {
+                pic_width_luma: i.pic_w,
+                pic_height_luma: i.pic_h,
+            },
+            slice_type: SliceType::B,
+            no_backward_pred: i.no_backward_pred,
+            col_pic_poc: i.col_pic.poc,
+            curr_pic_poc: i.current_poc,
+            curr_ref_poc_l0: slots[0].poc,
+            curr_ref_poc_l1: slots[1].poc,
+            poc_of_col_ref: &|_, _| None,
+        },
+    };
+    let field = walker.motion_field();
+    let [raw, shift] = shifts(
+        field,
+        refs,
+        i.col_pic.poc,
+        [i.xcb, i.ycb],
+        i.cb_h,
+        walker.sps().tool_flags.log2_parallel_merge_level_minus2 + 2,
+    );
+    let pos = (centre.x_ctr_cb, centre.y_ctr_cb);
+    let central = col.at(pos, shift, true)?;
+    let same = raw == shift && slots.iter().all(|slot| !slot.long_term);
+    let native = if same {
+        central
+    } else {
+        col.at(pos, raw, false)?
+    };
+    let mut fields = Vec::with_capacity((grid.num_sb_x * grid.num_sb_y) as usize);
+    let mut changed = central.is_some() != native.is_some();
+    let mut scaled = false;
+    // With affine disabled there is only SbCol or the zero padding
+    // candidate. (725–726) substitute the centre only if both lists fail.
+    let zero = temporal_merge(Some(MotionVector::ZERO), Some(MotionVector::ZERO))
+        .ok_or(DecodeError::InconsistentPicture)?;
+    let field_at = |pos, offset, mark_ilrp, centre: Option<MvField>| -> Result<MvField> {
+        Ok(match centre {
+            Some(c) => col.at(pos, offset, mark_ilrp)?.unwrap_or(c),
+            None => zero,
+        })
+    };
+    for y in 0..grid.num_sb_y {
+        for x in 0..grid.num_sb_x {
+            let pos = grid.subblock_centre(i.xcb, i.ycb, x, y);
+            let m = field_at(pos, shift, true, central)?;
+            if !same && !changed {
+                changed = m != field_at(pos, raw, false, native)?;
             }
+            scaled |= (m.pred_flag_l0 && slots[0].scaled) || (m.pred_flag_l1 && slots[1].scaled);
+            fields.push(m);
         }
     }
-    Ok(())
+    let prediction = (changed || scaled).then_some(if central.is_some() {
+        LumaFilter::Normal
+    } else {
+        LumaFilter::Affine
+    });
+    let view = if changed {
+        let mv = fields[0];
+        if fields.iter().any(|m| *m != mv) {
+            return Err(DecodeError::Unsupported(
+                "mixed SbTMVP nonuniform motion projection",
+            ));
+        }
+        project(field, refs, info, i, slots, mv)?
+    } else {
+        *info
+    };
+    Ok((
+        view,
+        Expected::Subblocks(Grid {
+            fields,
+            history: walker.hmvp_table().entries.clone(),
+            prediction,
+        }),
+    ))
+}
+
+// The walker exposes no mutation of its motion field. Use two identical
+// control points solely for reconstruction, preserving the original
+// skip and subblock flags. This writes every 4×4 cell without changing
+// HMVP. The neighbour context ORs the affine and subblock flags. Affine
+// syntax is disabled, so a later coded CU cannot inherit these CPs.
+// §8.8.3.4 uses max(8, nCb / numSb) on both grids with identical edges.
+// For nCb == 8 the boundary filter length is already at most three.
+fn project<R: Copy>(
+    field: &MotionField,
+    refs: &VvcSliceReferences<R>,
+    info: &LeafCuInfo,
+    input: &TemporalMergeInputs<'_>,
+    slots: [Slot; 2],
+    wanted: MvField,
+) -> Result<LeafCuInfo> {
+    let shift = AmvrShift::for_affine(true, 0);
+    let mut predictors = [[MotionVector::ZERO; 2]; 2];
+    for (list, used) in [wanted.pred_flag_l0, wanted.pred_flag_l1]
+        .into_iter()
+        .enumerate()
+    {
+        if !used {
+            continue;
+        }
+        let poc = |n, idx| mmvd::active(refs, n, idx)?.source.poc();
+        let ctx = AffineMvpRefContext {
+            list: if list == 0 { RefList::L0 } else { RefList::L1 },
+            current_ref_poc: slots[list].poc,
+            poc_of_l0_ref: &|idx| poc(0, idx),
+            poc_of_l1_ref: &|idx| poc(1, idx),
+        };
+        // §§8.5.5.7–8. Use only publicly observable predictors. An
+        // inherited CP record in the walker's private store may precede
+        // these; verify every cell before accepting the result.
+        let at = |x, y| {
+            let m = field.get_at_luma(x, y);
+            NeighbourAffineQuery {
+                available: m.available && m.mode_inter,
+                pred_flag_l0: m.pred_flag_l0,
+                pred_flag_l1: m.pred_flag_l1,
+                ref_idx_l0: m.ref_idx_l0,
+                ref_idx_l1: m.ref_idx_l1,
+                cpmvs_l0: AffineCpmvs::new_4param(m.mv_l0, m.mv_l0),
+                cpmvs_l1: AffineCpmvs::new_4param(m.mv_l1, m.mv_l1),
+                ..NeighbourAffineQuery::UNAVAILABLE
+            }
+        };
+        let (x, y) = (input.xcb, input.ycb);
+        let (right, bottom) = (x + input.cb_w, y + input.cb_h);
+        let tl = pick_constructed_corner(&[at(x - 1, y - 1), at(x, y - 1), at(x - 1, y)], &ctx);
+        let tr = pick_constructed_corner(&[at(right - 1, y - 1), at(right, y - 1)], &ctx);
+        let bl = pick_constructed_corner(&[at(x - 1, bottom - 1), at(x - 1, bottom)], &ctx);
+        let candidates = build_affine_mvp_cand_list(AffineMvpListInputs {
+            constructed_corners: [tl, tr, bl],
+            constructed_full: derive_constructed_affine_mvp_candidate(tl, tr, bl, 2, shift),
+            temporal_col: derive_temporal_merge_candidate(&TemporalMergeInputs {
+                x: list as u32,
+                current_ref_poc: ctx.current_ref_poc,
+                ..input.clone()
+            })
+            .map(|m| m.mv_l0),
+            ..Default::default()
+        });
+        let [a, b, _] = candidates[0].cp_mvs;
+        predictors[list] = [a, b];
+    }
+    let (mut view, _) = mmvd::dispatch(info, wanted, shift, |list, _, mv| {
+        let [a, _] = predictors[usize::from(list == amvp::RefList::L1)];
+        mmvd::checked_delta(mv, a, shift, PROJECTION)
+    })?
+    .ok_or(DecodeError::InconsistentPicture)?;
+    // (662–667) accumulate the first difference into the second.
+    let second = |[a, b]: [MotionVector; 2]| mmvd::checked_delta(a, b, shift, PROJECTION);
+    let cp = &mut view.inter.non_merge;
+    cp.inter_affine_flag = true;
+    cp.mvd_cp1_l0 = second(predictors[0])?;
+    cp.mvd_cp1_l1 = second(predictors[1])?;
+    Ok(view)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::{VvcLayerId, access::VvcReferenceScale, output::VvcReferenceBinding};
-    use oxideav_h266::inter::MvField;
 
     fn mixed() -> VvcSliceReferences<()> {
         let st = VvcReferenceBinding {
@@ -144,31 +466,68 @@ mod tests {
     }
 
     #[test]
-    fn only_the_zero_slots_must_be_native_short_term_references() {
-        let refs = mixed();
-        check_slots(&refs).unwrap();
-        for (list, reason) in [
-            "mixed SbTMVP requires an unscaled STRP in L0[0]",
-            "mixed SbTMVP requires an unscaled STRP in L1[0]",
-        ]
-        .into_iter()
-        .enumerate()
-        {
-            let mut bad = refs.clone();
-            bad.lists[list].swap(0, 1);
-            assert!(matches!(check_slots(&bad), Err(DecodeError::Unsupported(r)) if r == reason));
-            let slot = &mut bad.lists[list][0];
-            *slot = refs.lists[list][0];
-            let scale = slot.scale.as_mut().unwrap();
-            scale.constraints_active = true;
-            scale.translation = Some([2, 0]);
-            assert!(matches!(check_slots(&bad), Err(DecodeError::Unsupported(r)) if r == reason));
-            bad.lists[list][0].active = false;
+    fn zero_slots_must_resolve_to_their_own_active_pictures() {
+        for list in 0..2 {
+            let mut refs = mixed();
+            refs.lists[list].swap(0, 1);
+            refs.lists[list][0]
+                .scale
+                .as_mut()
+                .unwrap()
+                .constraints_active = true;
+            let pair = slots(&refs, 4).unwrap();
+            assert!(pair[list].long_term && pair[list].scaled);
+            assert!(!pair[1 - list].long_term && !pair[1 - list].scaled);
             assert!(matches!(
-                check_slots(&bad),
+                slots(&refs, 0),
+                Err(DecodeError::InconsistentPicture)
+            ));
+            let slot = refs.lists[list][0];
+            refs.lists[list][0].active = false;
+            assert!(matches!(
+                slots(&refs, 4),
+                Err(DecodeError::MissingReference)
+            ));
+            for source in [
+                VvcReferenceSource::Missing,
+                VvcReferenceSource::Generated { poc: 4 },
+            ] {
+                refs.lists[list][0] = VvcReferenceBinding { source, ..slot };
+                assert!(matches!(
+                    slots(&refs, 4),
+                    Err(DecodeError::MissingReference)
+                ));
+            }
+            refs.lists[list][0] = VvcReferenceBinding {
+                scale: None,
+                ..slot
+            };
+            assert!(matches!(
+                slots(&refs, 4),
                 Err(DecodeError::MissingReference)
             ));
         }
+    }
+
+    #[test]
+    fn opposite_list_fallback_requires_an_absent_direction_and_no_backward_prediction() {
+        let mv = MotionVector { x: 24, y: -12 };
+        let mut col = ColBlockMotion {
+            mode_inter: true,
+            pred_flag_l0: true,
+            poc_l0: 4,
+            mv_l0: mv,
+            ..Default::default()
+        };
+        assert_eq!(long_term(col, 0, 4, false), Some(mv));
+        assert_eq!(long_term(col, 1, 4, false), None);
+        assert_eq!(long_term(col, 1, 4, true), Some(mv));
+        // An available STRP on the requested list ends the search.
+        col.pred_flag_l1 = true;
+        col.poc_l1 = 0;
+        assert_eq!(long_term(col, 1, 4, true), None);
+        col.poc_l1 = 4;
+        assert_eq!(long_term(col, 1, 4, false), Some(MotionVector::ZERO));
     }
 
     #[test]
@@ -184,13 +543,12 @@ mod tests {
             ..Default::default()
         };
         field.write_block(0, 0, 8, 8, left);
-        check_a1(&field, &refs, 0, [8, 0], 8, 3).unwrap();
-        assert!(matches!(
-            check_a1(&field, &refs, 0, [8, 0], 8, 4),
-            Err(DecodeError::Unsupported(
-                "mixed SbTMVP A1 in parallel merge region"
-            ))
-        ));
+        let moved = MotionVector { x: 2, y: 0 };
+        assert_eq!(shifts(&field, &refs, 0, [8, 0], 8, 3), [moved; 2]);
+        assert_eq!(
+            shifts(&field, &refs, 0, [8, 0], 8, 5),
+            [moved, MotionVector::ZERO]
+        );
         // Identical motion pointing to the ILRP cannot affect ColPic.
         field.write_block(
             0,
@@ -202,7 +560,10 @@ mod tests {
                 ..left
             },
         );
-        check_a1(&field, &refs, 0, [8, 0], 8, 4).unwrap();
+        assert_eq!(
+            shifts(&field, &refs, 0, [8, 0], 8, 5),
+            [MotionVector::ZERO; 2]
+        );
     }
 
     #[test]
@@ -233,11 +594,21 @@ mod tests {
         };
         field.write_block(64, 16, 32, 8, top);
         field.write_block(64, 24, 32, 8, bottom);
-        verify_grid(&field, rect).unwrap();
+        let grid = Grid {
+            fields: vec![top, top, top, top, bottom, bottom, bottom, bottom],
+            history: vec![bottom, top],
+            prediction: None,
+        };
+        let history = [bottom, top];
+        grid.verify(&field, &history, rect).unwrap();
+        assert!(matches!(
+            grid.verify(&field, &[top, bottom], rect),
+            Err(DecodeError::InconsistentPicture)
+        ));
         field.write_block(92, 28, 4, 4, top);
         assert!(matches!(
-            verify_grid(&field, rect),
-            Err(DecodeError::InconsistentPicture)
+            grid.verify(&field, &history, rect),
+            Err(DecodeError::Unsupported(PROJECTION))
         ));
         field.write_block(
             88,
@@ -250,8 +621,8 @@ mod tests {
             },
         );
         assert!(matches!(
-            verify_grid(&field, rect),
-            Err(DecodeError::InconsistentPicture)
+            grid.verify(&field, &history, rect),
+            Err(DecodeError::Unsupported(PROJECTION))
         ));
     }
 }

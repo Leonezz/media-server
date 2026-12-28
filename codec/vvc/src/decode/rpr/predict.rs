@@ -1,10 +1,11 @@
-//! H.266 V4 §8.5.6.3.1–4, translational motion. Compute the integer
+//! H.266 V4 §8.5.6.3.1–4. Compute the integer
 //! coordinates and phase of each tap relative to the subblock origin.
 //! Rounding the scaled origin per sample would lose the specified step.
 use super::filters::*;
 use super::{DecodeError, Result, backend};
 use crate::{access::VvcReferenceScale, decode::Rect};
 use oxideav_h266::{
+    affine::AffineLumaFilterSet,
     inter::{
         BCW_W_LUT, ExplicitWpTables, MotionVector, blend_bi_hp_into, explicit_weighted_sample_pred,
     },
@@ -110,6 +111,13 @@ pub(super) fn write(
     Ok(())
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) enum LumaFilter {
+    Normal,
+    HalfPel,
+    Affine,
+}
+
 pub(super) struct Prediction {
     pub current: [i64; 2],
     pub reference: [i64; 2],
@@ -117,7 +125,7 @@ pub(super) struct Prediction {
     pub collocated: [bool; 2],
     pub subsampling: [u32; 2],
     pub motion: MotionVector,
-    pub half_pel: bool,
+    pub filter: LumaFilter,
 }
 
 struct Axis {
@@ -155,7 +163,7 @@ impl Prediction {
             step: (q + 8) >> 4,
             fraction,
             scale: ratio,
-            alternative: self.half_pel && q == UNITY,
+            alternative: self.filter == LumaFilter::HalfPel && q == UNITY,
         }
     }
 
@@ -170,6 +178,12 @@ impl Prediction {
                 x.taps(w, src.width, Axis::chroma),
                 y.taps(h, src.height, Axis::chroma),
             )
+        } else if self.filter == LumaFilter::Affine {
+            filter(
+                src,
+                x.taps(w, src.width, Axis::affine),
+                y.taps(h, src.height, Axis::affine),
+            )
         } else {
             filter(
                 src,
@@ -180,18 +194,18 @@ impl Prediction {
     }
 }
 
-struct Taps<const N: usize> {
+struct Taps<const N: usize, C: 'static> {
     indices: [usize; N],
-    coefficients: &'static [i16; N],
+    coefficients: &'static [C; N],
 }
 
 impl Axis {
-    fn taps<const N: usize>(
+    fn taps<const N: usize, C: 'static>(
         &self,
         length: u32,
         limit: usize,
-        coefficients: fn(&Self, usize) -> &'static [i16; N],
-    ) -> Vec<Taps<N>> {
+        coefficients: fn(&Self, usize) -> &'static [C; N],
+    ) -> Vec<Taps<N, C>> {
         let shift = 10 - self.fraction;
         (0..length)
             .map(|i| {
@@ -221,6 +235,19 @@ impl Axis {
         }
     }
 
+    // Tables 30–32. Zero padding in the subblock merge list has
+    // MotionModelIdc == 1 even with affine prediction disabled.
+    fn affine(&self, phase: usize) -> &'static [i32; 8] {
+        let set = if self.scale > FILTER_2 {
+            AffineLumaFilterSet::Set2
+        } else if self.scale > FILTER_1_5 {
+            AffineLumaFilterSet::Set1
+        } else {
+            AffineLumaFilterSet::Set0
+        };
+        &set.table()[phase]
+    }
+
     fn chroma(&self, phase: usize) -> &'static [i16; 4] {
         if self.scale > FILTER_2 {
             &CHROMA_2[phase]
@@ -234,20 +261,28 @@ impl Axis {
 
 // (932)–(936) and (950)–(954). An identity phase computes the
 // same shift as the one-dimensional path even when the depth exceeds 12.
-fn filter<const N: usize>(src: &PicturePlane, cols: Vec<Taps<N>>, rows: Vec<Taps<N>>) -> Vec<i32> {
+fn filter<const N: usize, C: Copy>(
+    src: &PicturePlane,
+    cols: Vec<Taps<N, C>>,
+    rows: Vec<Taps<N, C>>,
+) -> Vec<i32>
+where
+    i64: From<C>,
+{
     let mut samples = Vec::with_capacity(rows.len() * cols.len());
     let shift = (src.bit_depth - 8).min(4);
     for y in rows {
         for x in &cols {
             let mut sum = 0i64;
             for (j, &c) in y.coefficients.iter().enumerate() {
-                if c == 0 {
+                if i64::from(c) == 0 {
                     continue;
                 }
                 let start = y.indices[j] * src.stride;
                 let mut horizontal = 0i64;
                 for (k, &b) in x.coefficients.iter().enumerate() {
-                    horizontal += i64::from(b) * i64::from(src.samples[start + x.indices[k]]);
+                    let sample: i64 = src.samples[start + x.indices[k]].into();
+                    horizontal += i64::from(b) * sample;
                 }
                 sum += (horizontal >> shift) * i64::from(c);
             }
@@ -275,8 +310,41 @@ mod tests {
             collocated: [true, false],
             subsampling: [2, 2],
             motion: MotionVector::ZERO,
-            half_pel: true,
+            filter: LumaFilter::HalfPel,
         }
+    }
+
+    #[test]
+    fn affine_padding_uses_tables_30_to_32_per_axis() {
+        for (scale, expected) in [
+            (20_480, [0, 3, -11, 40, 40, -11, 3, 0]),
+            (20_481, [0, -3, 2, 33, 33, 2, -3, 0]),
+            (28_672, [0, -3, 2, 33, 33, 2, -3, 0]),
+            (28_673, [0, -6, 11, 27, 27, 11, -6, 0]),
+        ] {
+            let p = prediction(scale, 16_384);
+            assert_eq!(*p.axis(0, 0, false).affine(8), expected);
+            assert_eq!(
+                *p.axis(1, 0, false).affine(8),
+                [0, 3, -11, 40, 40, -11, 3, 0]
+            );
+        }
+
+        // At x = 4 a 2/3 ratio selects phase 11. An impulse in the
+        // last tap distinguishes affine padding from an 8×8 SbCol.
+        let mut source = PicturePlane::filled(12, 4, 0);
+        source.samples[6] = 128;
+        let rect = Rect {
+            x: 4,
+            y: 0,
+            width: 4,
+            height: 4,
+        };
+        let mut p = prediction(10_923, 16_384);
+        p.filter = LumaFilter::Normal;
+        assert_eq!(p.plane(&source, rect, false)[0], -128);
+        p.filter = LumaFilter::Affine;
+        assert_eq!(p.plane(&source, rect, false)[0], 0);
     }
 
     #[test]
@@ -318,7 +386,7 @@ mod tests {
             height: 4,
         };
         let mut first = prediction(16_384, 16_384);
-        first.half_pel = false;
+        first.filter = LumaFilter::Normal;
         first.motion.x = 8;
         // Table 27 phase 8, tap 2. A clipped first list would give 64
         // instead of 42 when combined with the constant second list.

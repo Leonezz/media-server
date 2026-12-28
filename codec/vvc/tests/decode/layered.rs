@@ -33,6 +33,12 @@ const TMVP_SUBBLOCK: &[u8] = include_bytes!("../vtm-tmvp-subblock.vvc");
 // motion and selects a scaled ILRP for subblock prediction at POC 4.
 const TMVP_GRID: &[u8] = include_bytes!("../vtm-tmvp-grid.vvc");
 const TMVP_SB_ILRP: &[u8] = include_bytes!("../vtm-tmvp-sb-ilrp.vvc");
+// VTM 24.0 explicit ILRP GOP16. QP 19 puts the ILRP first on
+// L0 only. QP 31 uses the alternating bands with a 32×32 parallel
+// merge region. QP 46 puts the ILRP first on L1.
+const TMVP_SB_L0: &[u8] = include_bytes!("../vtm-tmvp-sb-l0.vvc");
+const TMVP_SB_MER: &[u8] = include_bytes!("../vtm-tmvp-sb-mer.vvc");
+const TMVP_SB_SPLIT: &[u8] = include_bytes!("../vtm-tmvp-sb-split.vvc");
 // Same VTM configuration with MMVD enabled. Different synthetic motion
 // drives the enhancement CU to select two ILRPs or an ILRP and an STRP.
 const MMVD_ILRP: &[u8] = include_bytes!("../vtm-mmvd-ilrp.vvc");
@@ -152,6 +158,30 @@ fn vtm_native_samples_and_hashes_match_each_pu_including_hidden_layers() {
             ],
         ),
         (
+            TMVP_SB_ILRP,
+            [64, 96],
+            [
+                "5eb0ed0482ec327c0728dc8289f7499f7278b6f6329041645ef445c3c8cdd375",
+                "aa59235d5088f399edcb9a43a68567d595fe8d31eb47b1e8fc1160c2f926348f",
+            ],
+        ),
+        (
+            TMVP_SB_L0,
+            [64, 96],
+            [
+                "e02f568a0404ee0ee1b5e2e2926bc6cd524213333707ebcd5bf98d0c9bf268bd",
+                "42a756cc9cde958b615ff4d297edffa7ed91945389647195e32669aa190108f3",
+            ],
+        ),
+        (
+            TMVP_SB_MER,
+            [64, 96],
+            [
+                "a5ca682b2ebae581814eef7626e019f10dcf098140b7e7e9fe7b9581b3c49291",
+                "72ddb8b01f54500593fb954a4304047c7d1742a61358a9fa3d8913176d698c35",
+            ],
+        ),
+        (
             MMVD_ILRP,
             [64, 96],
             [
@@ -241,7 +271,16 @@ fn vtm_native_samples_and_hashes_match_each_pu_including_hidden_layers() {
                 }
             }
         }
-        if [TMVP_MIXED, TMVP_SUBBLOCK, TMVP_GRID].contains(&data) {
+        if [
+            TMVP_MIXED,
+            TMVP_SUBBLOCK,
+            TMVP_GRID,
+            TMVP_SB_ILRP,
+            TMVP_SB_L0,
+            TMVP_SB_MER,
+        ]
+        .contains(&data)
+        {
             assert_eq!(pocs, [vec![0, 4, 2, 1, 3], vec![0, 4, 2, 1, 3]]);
         } else if data == TMVP_LOCAL {
             assert_eq!(pocs, [vec![0], vec![0, 4, 2, 1, 3]]);
@@ -551,12 +590,81 @@ fn subblock_merge_checks_both_zero_slots_and_preserves_nonuniform_motion() {
 }
 
 #[test]
-fn a_scaled_subblock_slot_rejects_the_whole_au_and_invalidates_the_history() {
-    let bad = projected(TMVP_SB_ILRP);
+fn scaled_zero_slots_preserve_subblock_syntax_and_the_next_picture() {
+    // VTM 24.0 D_BLOCK_STATISTICS_ALL, motion in 1/16 luma units.
+    // POC 4 (32,0) uses only L1 (+24) or only L0 (+28). QP 19 POC 1
+    // has no SbCol centre; (72,0) is bi-predicted affine zero padding
+    // with residual. QP 31 POC 2 removes L0, keeps L1 (-64) and has
+    // a nonzero neighbouring predictor (+128) in a 32×32 merge region.
+    for (data, at, list, x, width, height, skip) in [
+        (TMVP_SB_ILRP, 1, 1, 32, 16, 8, false),
+        (TMVP_SB_L0, 1, 0, 32, 16, 8, false),
+        (TMVP_SB_L0, 3, 0, 72, 8, 32, false),
+        (TMVP_SB_MER, 2, 0, 16, 16, 8, true),
+    ] {
+        let aus = projected(data);
+        let mut order = VvcLayeredOutputOrder::default();
+        let mut decoder = LayeredDecoder::with_block_maps(1 << 20);
+        for (i, au) in aus.iter().enumerate() {
+            let base = 2 * i;
+            let batches = order.observe_au(au, &[base, base + 1]).unwrap();
+            if i < at {
+                decoder.decode_without_block_maps(au).unwrap();
+                continue;
+            }
+            let decoded = decoder.decode(au).unwrap();
+            let pic = decoded[1].as_ref().unwrap();
+            assert!(matches!(
+                pic.hash_checks().next(),
+                Some(HashCheck::Compared {
+                    y: true,
+                    chroma: Some([true, true]),
+                    ..
+                })
+            ));
+            if i != at {
+                continue;
+            }
+            let refs = &batches[1].batch.references[0];
+            let ilrp = refs.lists[list][0];
+            assert!(ilrp.active && ilrp.scale.unwrap().constraints_active);
+            assert_eq!(
+                ilrp.source,
+                VvcReferenceSource::Picture {
+                    id: base,
+                    poc: pic.poc()
+                }
+            );
+            assert!(
+                matches!(ilrp.target, VvcReferenceTarget::InterLayer{layer_id,poc} if layer_id.get()==0 && poc==pic.poc())
+            );
+            let local = refs.lists[1 - list][0];
+            assert_eq!(refs.collocated, Some(local.source));
+            assert_eq!(local.source.id(), Some(base - 1));
+            assert!(local.active && matches!(local.target, VvcReferenceTarget::ShortTerm(_)));
+            let map = pic.block_map().unwrap();
+            let cu = map.at(x, 0).unwrap();
+            assert_eq!(
+                (cu.rect.x, cu.rect.y, cu.rect.width, cu.rect.height),
+                (x, 0, width, height)
+            );
+            assert_eq!(
+                (cu.motion, cu.skip, cu.merge),
+                (InterMotion::Subblock, skip, true)
+            );
+            assert_eq!(map.at(x + width - 1, height - 1).unwrap().rect, cu.rect);
+        }
+    }
+}
+
+#[test]
+fn a_changed_nonuniform_grid_rejects_the_whole_au_and_invalidates_the_history() {
+    let bad = projected(TMVP_SB_SPLIT);
     let good = projected(TMVP_GRID);
     let mut order = VvcLayeredOutputOrder::default();
     order.observe_au(&bad[0], &[0, 1]).unwrap();
-    let next = order.observe_au(&bad[1], &[2, 3]).unwrap();
+    order.observe_au(&bad[1], &[2, 3]).unwrap();
+    let next = order.observe_au(&bad[2], &[4, 5]).unwrap();
     let lists = &next[1].batch.references[0].lists;
     assert!(matches!(
         lists[0][0].target,
@@ -564,19 +672,21 @@ fn a_scaled_subblock_slot_rejects_the_whole_au_and_invalidates_the_history() {
     ));
     assert!(matches!(
         lists[1][0].target,
-        VvcReferenceTarget::InterLayer { poc: 4, .. }
+        VvcReferenceTarget::InterLayer { poc: 2, .. }
     ));
     assert!(lists[1][0].scale.unwrap().constraints_active);
     for budget in [0, 1 << 20] {
         let mut decoder = LayeredDecoder::with_block_maps(budget);
-        assert_eq!(decoder.decode(&bad[0]).unwrap().len(), 2);
-        // VTM POC 4 at (32,0), 16×8, uses L1 alone with horizontal
-        // motion +24/16. The native walker would use two zero vectors.
+        for au in &bad[..2] {
+            assert_eq!(decoder.decode(au).unwrap().len(), 2);
+        }
+        // VTM POC 2 at (0,0), 64×64, selects L1 in every subblock
+        // (-24 or -16) and L0 (-144) in only half of them.
         assert!(matches!(
-            failure(decoder.decode(&bad[1]), Some(1)),
-            DecodeError::Unsupported("mixed SbTMVP requires an unscaled STRP in L1[0]")
+            failure(decoder.decode(&bad[2]), Some(1)),
+            DecodeError::Unsupported("mixed SbTMVP nonuniform motion projection")
         ));
-        for i in [2, 1] {
+        for i in [3, 2] {
             assert!(matches!(
                 failure(decoder.decode(&bad[i]), None),
                 DecodeError::MissingReference

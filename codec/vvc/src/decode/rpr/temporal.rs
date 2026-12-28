@@ -1,7 +1,8 @@
 //! H.266 V4 §§8.5.2.9–12. Resolve the selected collocated picture and
 //! preserve its reference POCs for WPP and long-term inter-layer marking.
 use super::{
-    DecodeError, Result, Sampler, VvcReferenceSource, VvcReferenceTarget, VvcSliceReferences, mmvd,
+    DecodeError, Expected, Result, Sampler, VvcReferenceSource, VvcReferenceTarget,
+    VvcSliceReferences, mmvd,
 };
 use oxideav_h266::{
     amvp::{
@@ -21,7 +22,7 @@ use oxideav_h266::{
 const MIXED_PRECISION: &str = "mixed inter-layer temporal MVP precision";
 
 impl Sampler<'_> {
-    pub(super) fn mixed_temporal_poc<R>(&self, refs: &VvcSliceReferences<R>) -> Option<i32> {
+    fn mixed_temporal_poc<R>(&self, refs: &VvcSliceReferences<R>) -> Option<i32> {
         self.col_slot?;
         let mut active = refs.lists.iter().flatten().filter(|r| r.active);
         let poc = active.clone().find_map(|r| match r.target {
@@ -38,9 +39,11 @@ impl Sampler<'_> {
         walker: &CtuWalker<'_, '_>,
         info: &LeafCuInfo,
         refs: &VvcSliceReferences<R>,
-    ) -> Result<Option<(LeafCuInfo, MvField)>> {
+    ) -> Result<Option<(LeafCuInfo, Expected)>> {
         let Some((list, index)) = self.col_slot else {
-            return self.mmvd_input(walker, info, refs);
+            return Ok(self
+                .mmvd_input(walker, info, refs)?
+                .map(Expected::translation));
         };
         if info.pred_mode != CuPredMode::Inter {
             return Ok(None);
@@ -66,6 +69,7 @@ impl Sampler<'_> {
             binding.target,
             binding.source.poc().ok_or(DecodeError::MissingReference)?,
         )?;
+        let t = Temporal::new(walker, info, refs, poc, list, &col.picture);
         if merge.merge_subblock_flag {
             let tools = &walker.sps().tool_flags;
             if !tools.sbtmvp_enabled_flag
@@ -75,23 +79,14 @@ impl Sampler<'_> {
             {
                 return Err(DecodeError::Unsupported("mixed inter-layer subblock merge"));
             }
-            super::subblock::check_slots(refs)?;
-            super::subblock::check_a1(
-                walker.motion_field(),
-                refs,
-                col.picture.poc,
-                [info.x0, info.y0],
-                info.cb_height,
-                tools.log2_parallel_merge_level_minus2 + 2,
-            )?;
-            return Ok(None);
+            return super::subblock::prepare(walker, refs, info, &t.input).map(Some);
         }
-        let t = Temporal::new(walker, info, refs, poc, list, &col.picture);
-        if info.inter.general_merge_flag {
+        let projected = if info.inter.general_merge_flag {
             t.merge(walker, info, self.mmvd_fullpel)
         } else {
             t.amvp(walker, info, [None; 2], MIXED_PRECISION)
-        }
+        }?;
+        Ok(projected.map(Expected::translation))
     }
 
     // The subset reader processes one independent layer and one slice.
@@ -312,7 +307,10 @@ impl<'a, R: Copy> Temporal<'a, R> {
     }
 }
 
-fn temporal_merge(l0: Option<MotionVector>, l1: Option<MotionVector>) -> Option<MvField> {
+pub(super) fn temporal_merge(
+    l0: Option<MotionVector>,
+    l1: Option<MotionVector>,
+) -> Option<MvField> {
     (l0.is_some() || l1.is_some()).then_some(MvField {
         available: true,
         mode_inter: true,
