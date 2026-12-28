@@ -2,6 +2,8 @@
 //! can finish N−1, including the shared boundary. Later vertical edges
 //! cannot reach back into N−1. Its horizontal pass is then independent:
 //! every sample it reads and writes lies in the same column.
+use oxideav_h266::leaf_cu::InterTu;
+
 use super::{
     super::TileEdges, CELL, CtuWalker, DeblockCu, DeblockMvCell, DecodeError, PictureBuffer,
     ProjectedTiles, Result, TreeType, apply_excluding, motion_grid,
@@ -19,6 +21,50 @@ const _: () = assert!(
 pub(super) struct Window {
     pub(super) limits: ColumnLimits,
     origin: u32,
+}
+
+impl ProjectedTiles {
+    // §§8.8.3.3–5. Directional exclusions act on leading edges only.
+    // An intra transform boundary has bS 2 with the adjacent TB sizes
+    // on both sides. Use the validated TU records as filter geometry,
+    // retaining CU quantizers, component flags and per-TU joint mode.
+    // The original prediction, motion and observation keep CU geometry.
+    pub(super) fn push_intra_transforms(
+        &mut self,
+        tree: TreeType,
+        cu: DeblockCu,
+        tus: &[InterTu],
+    ) -> Result<()> {
+        let Some(window) = &self.columns else {
+            return Err(DecodeError::InconsistentPicture);
+        };
+        if !cu.intra || cu.tu64.is_none_or(|map| map.tile() != 32) || tus.is_empty() {
+            return Err(DecodeError::InconsistentPicture);
+        }
+        if tus.len() > window.limits.raw.saturating_sub(self.cus.len()) {
+            return Err(DecodeError::Limit);
+        }
+        // Layout::derive checked these exact rectangles against the
+        // implicit transform tree before producing the per-TB map.
+        for tu in tus {
+            self.push(
+                tree,
+                DeblockCu {
+                    x: cu.x + tu.x,
+                    y: cu.y + tu.y,
+                    w: tu.w,
+                    h: tu.h,
+                    tu_y_coded: tu.tu_y_coded,
+                    tu_cb_coded: tu.tu_cb_coded,
+                    tu_cr_coded: tu.tu_cr_coded,
+                    tu_c_res_mode: tu.tu_c_res_mode,
+                    tu64: None,
+                    ..cu
+                },
+            );
+        }
+        Ok(())
+    }
 }
 
 impl TileEdges {

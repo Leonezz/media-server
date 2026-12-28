@@ -150,3 +150,71 @@ fn the_window_limit_still_leaves_native_reconstruction_and_final_tail_checks() {
         None,
     );
 }
+
+#[test]
+fn intra_transform_windows_keep_cu_geometry_and_the_quantizers_of_each_tree() {
+    // VTM 24.0, 504x1680, 32-sample steps in each 64x64 CU, dQP
+    // and two local Cb/Cr/joint offset entries. The interior transform
+    // edges change samples in both passes. Slice seams are filtered.
+    let joint = include_bytes!("../../../vtm-wpp-slices-rolling-tb32-joint.vvc");
+    let dual = include_bytes!("../../../vtm-wpp-slices-rolling-tb32-dual.vvc");
+    for (bytes, separate, pixels, trace) in [
+        (
+            &joint[..],
+            false,
+            "5c86c3b90ed40f8628bcb7199bc21d3092f35c621daad63dd27a51865d77049e",
+            "4964344f823288524fb8698b4e83379552d5e9a2ae31bb67b84e58c3d8114017",
+        ),
+        (
+            dual,
+            true,
+            "e956a9a318c4db9c8f9b9f69da83ed548a0aa5acda71aa2b1e54c0514a0dd72c",
+            "4828e12d7bae9a1504783fa659267b046a21df9c3bb2d3c2332f8239c1ba56c3",
+        ),
+    ] {
+        let frames = assemble(bytes);
+        let frame = &frames[0];
+        let sps = frame.config().sequence();
+        let pps = frame.config().picture();
+        assert_eq!(sps.sps_max_luma_transform_size_64_flag, Some(false));
+        assert_eq!(sps.sps_qtbtt_dual_tree_intra_flag, Some(separate));
+        assert!(pps.pps_cu_qp_delta_enabled_flag);
+        assert_eq!(pps.pps_cb_qp_offset_list, [2, -3]);
+        assert_eq!(pps.pps_cr_qp_offset_list, [-1, 3]);
+        assert_eq!(pps.pps_joint_cbcr_qp_offset_list, [1, 2]);
+        assert!(
+            frame
+                .slices()
+                .iter()
+                .all(|s| s.controls.sh_cu_chroma_qp_offset_enabled_flag == Some(true))
+        );
+        let pictures = alongside(bytes, BUDGET);
+        assert_eq!(native_sha256(&pictures[0]), pixels);
+        assert_eq!(trace_digest(&pictures, true), trace);
+        let map = pictures[0].block_map().unwrap();
+        let first = map.at(0, 0).unwrap();
+        assert_eq!((first.rect.width, first.rect.height), (64, 64));
+        assert!(std::ptr::eq(first, map.at(63, 63).unwrap()));
+        let next = map.at(0, 64).unwrap();
+        assert_eq!((next.slice_qp_y, next.qp_y), (29, 28));
+        let last = map.at(503, 1679).unwrap();
+        assert_eq!(
+            (last.slice_index, last.ctu_address, last.qp_y),
+            (7, 215, 30)
+        );
+    }
+    check_termination(
+        joint,
+        0,
+        1714,
+        "VVC slice 5, CABAC subset 18 at slice data RBSP byte 171, local CTU row 18",
+        "byte_alignment_bit_equal_to_zero",
+    );
+    check_termination(
+        dual,
+        0,
+        2012,
+        "VVC slice 6, CABAC subset 23 at slice data RBSP byte 226, local CTU row 23",
+        "end_of_subset_one_bit",
+    );
+}

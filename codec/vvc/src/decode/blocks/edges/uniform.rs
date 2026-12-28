@@ -69,7 +69,11 @@ impl ProjectedTiles {
             return Ok(());
         }
         if let Some(leaf) = coded_leaf(walker, cu, tus, sampler)? {
-            self.push(cu.tree, leaf);
+            if self.columns.is_some() && leaf.tu64.is_some() {
+                self.push_intra_transforms(cu.tree, leaf, &tus.inter_tus)?;
+            } else {
+                self.push(cu.tree, leaf);
+            }
         } else {
             self.stop(DecodeError::Unsupported(FILTER));
         }
@@ -354,6 +358,43 @@ mod tests {
             regions(records.chroma.as_ref().unwrap()),
             [(0, 8), (8, 8), (16, 8)]
         );
+    }
+
+    #[test]
+    fn a_transform_group_never_partially_fills_the_window() {
+        use super::super::TileEdges;
+        use crate::decode::deblocking::ColumnLimits;
+        use oxideav_h266::{deblock::Tu64CbfMap, leaf_cu::InterTu};
+
+        let mut edges = TileEdges::new(128, 64);
+        edges.start_columns(ColumnLimits {
+            raw: 3,
+            projected: 6,
+        });
+        let tiles = &mut edges.projected;
+        let cu = LeafCuInfo {
+            cb_width: 64,
+            cb_height: 32,
+            ..Default::default()
+        };
+        let layout = Layout::Tiled(Tu64CbfMap {
+            tile_log2: 5,
+            ..Default::default()
+        });
+        let leaf = record(&cu, 30, [31, 32, 33], layout);
+        let first = InterTu {
+            w: 32,
+            h: 32,
+            ..Default::default()
+        };
+        let units = [first.clone(), InterTu { x: 32, ..first }];
+        tiles.push_intra_transforms(cu.tree, leaf, &units).unwrap();
+        assert_eq!(tiles.cus.len(), 2);
+        assert!(matches!(
+            tiles.push_intra_transforms(cu.tree, DeblockCu { y: 32, ..leaf }, &units),
+            Err(DecodeError::Limit)
+        ));
+        assert_eq!((tiles.cus.len(), tiles.trees.len()), (2, 2));
     }
 
     #[test]

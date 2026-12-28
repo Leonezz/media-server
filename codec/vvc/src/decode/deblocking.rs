@@ -210,28 +210,28 @@ fn leaf_bound(
 
 // §§7.3.11.3, 7.3.11.9 and 8.8.3.1. For full-height tile columns
 // keep only adjacent columns. The directional exclusions cover CU
-// edges, so the SPS must also rule out any interior transform edges.
-// Global dual trees first divide 128x128 CTUs into 64x64 quadrants.
+// edges. Global dual trees first divide 128x128 CTUs into 64x64
+// quadrants. For smaller transform limits a tiled intra CU supplies
+// one filter record per transform unit (§7.3.11.9).
 pub(super) fn columns(config: &VvcConfig, kind: VvcSliceType) -> Option<FilterPlan> {
     let sps = config.sequence();
     let ctu = 1 << (5 + sps.prefix.sps_log2_ctu_size_minus5);
     let dual = kind == VvcSliceType::I && sps.sps_qtbtt_dual_tree_intra_flag == Some(true);
     let (width, height) = config.reference_geometry().coded_size();
+    let format = sps.prefix.sps_chroma_format_idc;
+    let tiled = super::tiled_transforms(config);
     if sps.sps_isp_enabled_flag
         || (kind != VvcSliceType::I && sps.sps_sbt_enabled_flag)
         || (ctu > 64 && !dual)
-        || (ctu > 32 && sps.sps_max_luma_transform_size_64_flag != Some(true))
+        || (tiled && (kind != VvcSliceType::I || format != VvcChromaFormat::Yuv420))
         || config.picture().tile_count() != width.div_ceil(ctu)
     {
         return None;
     }
-    column_limits(
-        (2 * ctu, height),
-        sps.prefix.sps_chroma_format_idc,
-        1 << (2 + sps.sps_log2_min_luma_coding_block_size_minus2),
-        dual,
-    )
-    .map(FilterPlan::Columns)
+    // An implicit 32x32 TU may be smaller than MinCbSizeY.
+    let min_cb = 1 << (2 + sps.sps_log2_min_luma_coding_block_size_minus2);
+    let min_record = if tiled { min_cb.min(32) } else { min_cb };
+    column_limits((2 * ctu, height), format, min_record, dual).map(FilterPlan::Columns)
 }
 
 fn column_limits(
