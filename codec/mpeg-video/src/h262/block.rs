@@ -15,13 +15,43 @@ use crate::{VideoError, VideoResult, error::invalid};
 pub const BLOCK_SIZE: usize = 64;
 const RUN_BITS: u32 = 6;
 const LEVEL_BITS: u32 = 12;
-const RESERVED_LEVEL: i16 = -(1 << (LEVEL_BITS - 1));
+pub(super) const RESERVED_LEVEL: i16 = -(1 << (LEVEL_BITS - 1));
 
 /// DC codebook selected by the block's colour component.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Component {
     Luma,
     Chroma,
+}
+
+/// Colour component of one block, per H.262 Table 7-1.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Plane {
+    Luma,
+    Cb,
+    Cr,
+}
+
+impl Plane {
+    pub(super) fn for_block(index: u8) -> Self {
+        const LUMA_BLOCKS: u8 = 4;
+        if index < LUMA_BLOCKS {
+            Self::Luma
+        } else if index.is_multiple_of(2) {
+            Self::Cb
+        } else {
+            Self::Cr
+        }
+    }
+}
+
+impl From<Plane> for Component {
+    fn from(plane: Plane) -> Self {
+        match plane {
+            Plane::Luma => Self::Luma,
+            Plane::Cb | Plane::Cr => Self::Chroma,
+        }
+    }
 }
 
 /// AC codebook selected by intra_vlc_format (Table 7-3).

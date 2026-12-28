@@ -4,7 +4,7 @@ use crate::{
     VideoResult,
     error::{invalid, unsupported},
     h262::{
-        block::{Block, Coding, Component, IntraVlc},
+        block::{Block, Coding, IntraVlc, Plane},
         codes::{ChromaFormat, PictureStructure, PictureType},
     },
     start,
@@ -95,7 +95,6 @@ impl InspectLabel for Pattern {
 const BASE: u8 = 6;
 const EXTRA_422: u8 = 2;
 const EXTRA_444: u8 = 6;
-const LUMA: u8 = 4;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, WireSchema)]
 #[wire(spec=media_standards::H262_2012, syntax="6.2.5.3",semantics="6.3.17.4")]
@@ -365,11 +364,7 @@ impl Macroblock {
         let mut blocks = Vec::with_capacity(coded.clone().count());
         for i in coded {
             let coding = if intra {
-                let component = if i < LUMA {
-                    Component::Luma
-                } else {
-                    Component::Chroma
-                };
+                let component = Plane::for_block(i).into();
                 Coding::Intra { component, table }
             } else {
                 Coding::NonIntra

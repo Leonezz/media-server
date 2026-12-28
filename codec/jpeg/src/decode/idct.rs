@@ -3,7 +3,7 @@
 //! transform. Mirroring an output changes only odd-frequency signs.
 use crate::{Precision, QuantizationTable, tables::BLOCK_LEN};
 
-pub(super) const SIDE: usize = 8;
+use codec_dct::{SIDE, ZIG_ZAG};
 const FRACTION_BITS: usize = 13;
 const NORMALIZATION_BITS: usize = 3;
 const BASIS: [[i64; SIDE]; SIDE / 2] = [
@@ -11,13 +11,6 @@ const BASIS: [[i64; SIDE]; SIDE / 2] = [
     [8192, 9633, 4433, -2259, -8192, -11362, -10704, -6436],
     [8192, 6437, -4433, -11362, -8192, 2261, 10704, 9633],
     [8192, 2260, -10703, -6436, 8192, 9633, -4433, -11363],
-];
-
-// T.81 Figure A.6. Tables and coded coefficients have matching zig-zag order.
-pub(super) const RASTER: [usize; BLOCK_LEN] = [
-    0, 1, 8, 16, 9, 2, 3, 10, 17, 24, 32, 25, 18, 11, 4, 5, 12, 19, 26, 33, 40, 48, 41, 34, 27, 20,
-    13, 6, 7, 14, 21, 28, 35, 42, 49, 56, 57, 50, 43, 36, 29, 22, 15, 23, 30, 37, 44, 51, 58, 59,
-    52, 45, 38, 31, 39, 46, 53, 60, 61, 54, 47, 55, 62, 63,
 ];
 
 pub(super) type Block = [i16; BLOCK_LEN];
@@ -75,7 +68,7 @@ pub(super) fn inverse(
     // Signed 16-bit coefficients times unsigned 16-bit quantizers fit
     // below 2^31. Even the second unrounded Q13 sum fits in i64.
     let mut columns = [[0; SIDE]; SIDE];
-    for (z, &i) in RASTER.iter().enumerate() {
+    for (z, &i) in ZIG_ZAG.iter().enumerate() {
         columns[i % SIDE][i / SIDE] = i64::from(dequantize(coefficients[z], table.values[z]));
     }
     let columns = columns.map(|column| pass(column, FRACTION_BITS - retained));
@@ -100,8 +93,5 @@ mod tests {
                 assert!((weight as f64 - exact).abs() < 2.0, "{x} {k}");
             }
         }
-        let mut order = RASTER;
-        order.sort_unstable();
-        assert_eq!(order, std::array::from_fn(|i| i));
     }
 }

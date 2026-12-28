@@ -2,7 +2,8 @@
 //! rectangles. Single-component scans visit only non-dummy data units.
 use crate::{FrameComponent, JpegImage};
 
-use super::{DecodeResult, error::bounded, idct::SIDE};
+use super::{DecodeResult, error::bounded};
+use codec_dct::SIDE;
 
 pub(super) const MAX_COMPONENTS: usize = 4;
 const MAX_PIXELS: usize = 8192 * 4320;

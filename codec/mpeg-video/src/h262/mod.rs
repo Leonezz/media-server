@@ -3,6 +3,8 @@
 //! A lone sequence_header is shared with MPEG-1 and does not prove H.262.
 pub mod block;
 pub mod codes;
+#[cfg(feature = "decode")]
+pub mod decode;
 mod picture;
 mod sequence;
 pub mod slice;

@@ -15,6 +15,11 @@ pub enum VideoError {
     #[context]
     #[error("MPEG-2 video macroblock")]
     Macroblock,
+    #[context]
+    #[error("MPEG-2 video block reconstruction")]
+    Block,
+    #[error("MPEG-2 intra DC {value} exceeds the range for intra_dc_precision {precision}")]
+    DcPrediction { value: i16, precision: u8 },
     #[error("unsupported MPEG video {field} value {value}")]
     Unsupported { field: &'static str, value: u64 },
     #[error("invalid MPEG video {field} value {value}")]
@@ -31,7 +36,14 @@ pub enum VideoError {
 impl Diagnostic for VideoError {
     fn diagnostic(&self) -> Option<Reason> {
         Some(match self {
-            Self::Wire(err) | Self::Unit(err) | Self::Macroblock(err) => return err.diagnostic(),
+            Self::Wire(err) | Self::Unit(err) | Self::Macroblock(err) | Self::Block(err) => {
+                return err.diagnostic();
+            }
+            Self::DcPrediction { value, precision } => reason!(
+                "mpeg_video.dc_prediction",
+                value = *value,
+                precision = *precision
+            ),
             Self::Unsupported { field, value } => {
                 reason!("mpeg_video.unsupported", field = *field, value = *value)
             }
