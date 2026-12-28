@@ -19,6 +19,7 @@ use oxideav_h266::{
     picture_header::PictureHeader,
     reconstruct::{PictureBuffer, PicturePlane},
     scaling_list::ScalingListData,
+    slice_header::SliceType,
 };
 use predict::{LumaFilter, Prediction, Reference};
 pub(super) use predict::{chroma_filter, luma_filter, separable, uni_precision, uni_sample};
@@ -138,7 +139,13 @@ impl<'a> Sampler<'a> {
             scaling: aps.scaling,
             size,
             cols,
-            origins: vec![None; (rows * cols) as usize],
+            // Only inter reconstruction can look up a mapped origin.
+            // Pure I slices still use this sampler for deblocking QPs.
+            origins: if sh.sh_slice_type == SliceType::I {
+                Vec::new()
+            } else {
+                vec![None; (rows * cols) as usize]
+            },
             affine: subblock::Footprint::default(),
         })
     }
@@ -253,6 +260,13 @@ impl<'a> Sampler<'a> {
             || rect.y.saturating_add(rect.height) > layout.pic_height_luma
         {
             return Err(DecodeError::InconsistentPicture);
+        }
+        if self.origins.is_empty() {
+            return if info.pred_mode == CuPredMode::Inter {
+                Err(DecodeError::InconsistentPicture)
+            } else {
+                Ok(())
+            };
         }
         self.record(rect);
         if info.pred_mode != CuPredMode::Inter {

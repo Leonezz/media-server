@@ -1068,6 +1068,13 @@ fn native_slice_tiles<S, T>(
         // Native intra prediction across implicit TBs can silently
         // corrupt samples before the inverse map and loop filters.
         if columns {
+            if filter.is_some() && !postfilters() && supports_local_filters(au) {
+                let plan =
+                    deblocking::columns(config, first.slice_type()).ok_or(DecodeError::Limit)?;
+                if plan.intra_columns() {
+                    return Ok(Some(plan));
+                }
+            }
             return Err(DecodeError::Unsupported("filtered intra LMCS columns"));
         }
         return Ok(None);

@@ -235,10 +235,11 @@ impl Recovery {
         // Do not bypass the backend filter pass if its resolved headers
         // disagree with the effective PPS, PH or SH used for admission.
         let direct = plan.filters == FilterPlan::DirectColumns;
-        if direct
+        let local_aps = plan.filters.local_aps(au);
+        if local_aps
             && slices.iter().any(|sh| {
                 sh.sh_slice_type != SliceType::I
-                    || !sh.sh_deblocking_filter_disabled_flag
+                    || sh.sh_deblocking_filter_disabled_flag != direct
                     || sh.sh_sao_luma_used_flag
                     || sh.sh_sao_chroma_used_flag
                     || sh.sh_alf_enabled_flag
@@ -262,7 +263,7 @@ impl Recovery {
             .map(|set| parse_aps(&unescape_ebsp_to_rbsp(set.payload())).map_err(backend))
             .collect::<Result<Vec<_>>>()?;
         let residual_aps = ResidualAps::bind(&aps, &ph, &slices)?;
-        let inverse = if direct {
+        let inverse = if local_aps {
             Mapping::derive(residual_aps, &ph, sps.bit_depth_y())?
         } else {
             None
@@ -301,8 +302,8 @@ impl Recovery {
         // Native subblock verification needs CU traversal but preserves
         // the signalled optical-flow tools for all other predictions.
         let subblocks = sampling.native_subblocks(au);
-        // The I-only column path has its own four LMCS alignment
-        // points. It needs neither inter sampling nor a full origin grid.
+        // A deblocking window still needs the per-CU chroma QPs,
+        // including when a column binds its LMCS alignment points.
         let sample_cus = !direct && (sampling.per_cu() || subblocks);
         // §§8.5.2.11–12, 8.5.5.2. Excluding WPP B0 or same-region A1
         // can change the temporal candidate. Validate the actual ColPic
@@ -368,6 +369,20 @@ impl Recovery {
         let mut tiles = (tiled || subsets || single)
             .then(|| open_subsets(0))
             .transpose()?;
+        // A column has its own walker. Bind only the two APS types
+        // actually selected by that SH, even when their numeric IDs match.
+        let slice_aps = |sh: &StatefulSliceHeader| {
+            if local_aps {
+                ResidualAps {
+                    lmcs: residual_aps.lmcs.filter(|_| sh.sh_lmcs_used_flag),
+                    scaling: residual_aps
+                        .scaling
+                        .filter(|_| sh.sh_explicit_scaling_list_used_flag),
+                }
+            } else {
+                residual_aps
+            }
+        };
         let open = |step: usize, syntax: Option<std::ops::Range<usize>>| -> Result<_> {
             let sh = &slices[slice_index(step)];
             let (view, bytes) = match &syntax {
@@ -384,7 +399,7 @@ impl Recovery {
             if syntax.is_none() {
                 walker.set_tile_scan(Arc::clone(&scan));
             }
-            configure_picture(&mut walker, &sps, &pps, &ph, residual_aps)?;
+            configure_picture(&mut walker, &sps, &pps, &ph, slice_aps(sh))?;
             if inter_layer.is_some() {
                 // §§8.5.1 and 8.5.6.1 require two STRPs. In mixed
                 // lists preflight already required these tools to be off.
@@ -560,7 +575,7 @@ impl Recovery {
                     self.unavailable.as_deref(),
                     weights.as_ref(),
                     &ph,
-                    residual_aps,
+                    slice_aps(sh),
                 )?)
             } else {
                 None
@@ -587,7 +602,9 @@ impl Recovery {
                 };
                 // Even an identity pass would rebuild the full 4x4 motion
                 // grid per tile. Copy the reconstructed region directly.
-                if direct && sh.sh_lmcs_used_flag {
+                // §8.8.1. The first pass maps only this slice's luma. A
+                // deblocking window must see both sides in the output domain.
+                if local_aps && sh.sh_lmcs_used_flag {
                     walker
                         .set_lmcs(
                             residual_aps.lmcs.ok_or(DecodeError::MissingReference)?,
@@ -598,7 +615,7 @@ impl Recovery {
                         .as_ref()
                         .ok_or(DecodeError::MissingReference)?
                         .inverse_luma(&mut work.luma, rect);
-                } else if !direct && !capture.deferred_deblocking() {
+                } else if !local_aps && !capture.deferred_deblocking() {
                     filter_boundaries(&mut walker, &sps, &ph, Some(rect));
                     walker
                         .apply_in_loop_filters_with_alf(work, &filters)

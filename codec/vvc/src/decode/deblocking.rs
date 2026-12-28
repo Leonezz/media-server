@@ -93,7 +93,7 @@ pub(super) fn replacement<T>(
 // All slices share the PPS and PH. Values routed through either one
 // are already common, so only compare the effective SH overrides.
 // LMCS can genuinely vary per slice and is deliberately excluded.
-fn same_picture_tools(a: &VvcSliceHeader, b: &VvcSliceHeader, tiles: Option<FilterPlan>) -> bool {
+fn same_picture_tools(a: &VvcSliceHeader, b: &VvcSliceHeader, local_aps: bool) -> bool {
     let (x, y) = (&a.controls, &b.controls);
     a.sh_alf_enabled_flag == b.sh_alf_enabled_flag
         && a.sh_alf_aps_id_luma == b.sh_alf_aps_id_luma
@@ -102,9 +102,9 @@ fn same_picture_tools(a: &VvcSliceHeader, b: &VvcSliceHeader, tiles: Option<Filt
         && a.sh_alf_aps_id_chroma == b.sh_alf_aps_id_chroma
         && a.sh_alf_cc_cb_aps_id == b.sh_alf_cc_cb_aps_id
         && a.sh_alf_cc_cr_aps_id == b.sh_alf_cc_cr_aps_id
-        // §7.4.8. A direct column starts a fresh walker with the
+        // §7.4.8. Each column starts a fresh walker with the
         // common APS and its own sh_explicit_scaling_list_used_flag.
-        && (tiles == Some(FilterPlan::DirectColumns)
+        && (local_aps
             || a.sh_explicit_scaling_list_used_flag == b.sh_explicit_scaling_list_used_flag)
         && x.sh_cb_qp_offset.unwrap_or(0) == y.sh_cb_qp_offset.unwrap_or(0)
         && x.sh_cr_qp_offset.unwrap_or(0) == y.sh_cr_qp_offset.unwrap_or(0)
@@ -125,6 +125,20 @@ pub(super) enum FilterPlan {
 }
 
 impl FilterPlan {
+    pub(super) fn intra_columns(self) -> bool {
+        matches!(
+            self,
+            Self::Columns(ColumnLimits::Intra { .. }) | Self::DirectColumns
+        )
+    }
+
+    // Only these pure I columns can bind the inverse map before
+    // committing a region. A window then deblocks the assembled luma.
+    pub(super) fn local_aps<S>(self, au: &CodedPicture<'_, S>) -> bool {
+        self == Self::DirectColumns
+            || (self.intra_columns() && au.slices().iter().any(|s| super::slice_lmcs(au, s)))
+    }
+
     pub(super) fn separate(self) -> bool {
         matches!(
             self,
@@ -414,10 +428,8 @@ pub(super) fn within_intra_column_work_limit(
     const MAX_WIDTH: u32 = 3840;
     const MAX_HEIGHT: u32 = 2160;
     const MAX_PASSES: usize = 30;
-    matches!(
-        plan,
-        FilterPlan::Columns(ColumnLimits::Intra { .. }) | FilterPlan::DirectColumns
-    ) && (1..=MAX_WIDTH).contains(&width)
+    plan.intra_columns()
+        && (1..=MAX_WIDTH).contains(&width)
         && (1..=MAX_HEIGHT).contains(&height)
         && (2..=MAX_PASSES).contains(&columns)
 }
@@ -501,9 +513,10 @@ pub(super) fn plan<S, T>(
     }
     let first = &au.slices()[0];
     let common = effective(au, first);
+    let local_aps = tiles.is_some_and(|plan| plan.local_aps(au));
     let mut reason = None;
     for slice in &au.slices()[1..] {
-        if !same_picture_tools(first, slice, tiles) {
+        if !same_picture_tools(first, slice, local_aps) {
             return Err(DecodeError::Unsupported("per-slice loop-filter parameters"));
         }
         let (x, y) = (&first.controls, &slice.controls);

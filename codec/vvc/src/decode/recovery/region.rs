@@ -100,6 +100,7 @@ pub(super) fn local_views<T>(
     // Check crossing deblocking edges during reconstruction and defer
     // SAO to the assembled picture.
     let crossing = !deblocking::independent(au);
+    let local_aps = plan.filters.local_aps(au);
     if (crossing && !require_tiles)
         || !allowed
         || decode::walker_sequence(config).is_err()
@@ -110,7 +111,7 @@ pub(super) fn local_views<T>(
                 && sh.sh_slice_type == SliceType::I
                 && seq.sps_qtbtt_dual_tree_intra_flag == Some(true))
                 || (!subsets && sh.sh_alf_enabled_flag)
-                || (plan.filters != FilterPlan::DirectColumns && sh.sh_lmcs_used_flag)
+                || (!local_aps && sh.sh_lmcs_used_flag)
         })
         || decode::check_buffers(config, sampling.shifts(), FilterPlan::Separate).is_err()
     {

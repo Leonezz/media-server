@@ -297,13 +297,191 @@ fn direct_columns_select_same_numbered_aps_by_type_and_slice() {
     );
 }
 
+// Replace the disabled DBF syntax with VTM's active PPS fields,
+// including its explicit luma and chroma beta and tC offsets.
+fn enable_dbf(stream: &mut Vec<u8>, offset: usize) {
+    assert_eq!(stream[offset..offset + 2], [0x80, 0x80]);
+    stream.splice(offset..offset + 2, [0x0c, 0x10, 0x59, 0x60, 0x20]);
+}
+
 #[test]
-fn active_deblocking_cannot_take_the_unfiltered_lmcs_path() {
-    for across in [false, true] {
-        // VTM's PPS with DBF enabled and explicit beta and tC offsets.
-        let mut stream = slice_tools(across, [true; 4], [true; 4]);
-        stream.splice(133..135, [0x0c, 0x10, 0x59, 0x60, 0x20]);
+fn columns_map_before_deblocking_with_the_current_slices_qp() {
+    // The four VTM encodes have identical parameter sets and PH.
+    // Combine one complete VCL from each IntraQPOffset setting.
+    // DecoderApp verifies all variants without a picture hash.
+    let source = include_bytes!("../../../../vtm-wpp-slices-joint128-lmcs-qp.vvc");
+    for (dbf, across, expected) in [
+        (
+            false,
+            false,
+            "9c95785bb937350a8566597a4e615b91e3e321fbe2fd50e623d0865b69565808",
+        ),
+        (
+            true,
+            false,
+            "dec24f35c75d97d5329cd76f66988825da3de539a994715607d50d89dae15b13",
+        ),
+        (
+            true,
+            true,
+            "7a9442e10e98a7ccd6d2af592c9ba07e8dde64c6e3cfbacf8fbd48a4a4745092",
+        ),
+    ] {
+        let mut stream = source.to_vec();
+        if across {
+            stream[128] ^= 0x10;
+        }
+        if !dbf {
+            stream.splice(133..138, [0x80, 0x80]);
+        }
         let frame = &assemble(&stream)[0];
+        let batch = VvcOutputOrder::default().observe(frame, ()).unwrap();
+        DecodeSupport::default().advance(frame, &batch).unwrap();
+        let pictures = alongside(&stream, BUDGET);
+        let pic = &pictures[0];
+        assert_eq!(native_sha256(pic), expected);
+        assert_eq!(
+            trace_digest(&pictures, true),
+            "42875d4f790717ba6755e4b008da6972cea123f96028fa4d5c1774e7707efd13"
+        );
+        for cu in pic.block_map().unwrap().units() {
+            let qp = [25, 27, 31, 33][cu.slice_index];
+            assert_eq!((cu.slice_qp_y, cu.qp_y), (qp, qp));
+        }
+    }
+}
+
+#[test]
+fn filtered_columns_keep_distinct_scaling_and_lmcs_selections() {
+    let all = [true; 4];
+    for (across, lmcs, lists, hash) in [
+        (
+            false,
+            all,
+            all,
+            "995908f8e8a0a75bf6ced7a2634016365c3b9abb680ff3311632a70f1c065814",
+        ),
+        (
+            true,
+            all,
+            all,
+            "4e6f934f61e0bc6348f4aadc86606471180518f3052d9e86321e5d6da4344edc",
+        ),
+        (
+            true,
+            [false, true, false, true],
+            [true, false, true, false],
+            "01cc6764f1be754bd07c3e82678d506a67943b2a95db7bf9d988e1ecd0ddd7cb",
+        ),
+    ] {
+        let mut stream = slice_tools(across, lmcs, lists);
+        enable_dbf(&mut stream, 133);
+        let pictures = alongside(&stream, BUDGET);
+        assert_eq!(native_sha256(&pictures[0]), hash);
+        assert_eq!(
+            trace_digest(&pictures, true),
+            "31f17cecaf49a26d8440aa0ee949a53683dea97fe501753dc1eb9ed1b9d0a4e7"
+        );
+    }
+    // The DBF window alone cannot execute active SAO and ALF.
+    let stream = include_bytes!("../../../../vtm-wpp-slices-joint128-lmcs-filters.vvc");
+    for bytes in [&stream[..], &stream[..486]] {
+        let frame = &assemble(bytes)[0];
         super::super::super::unsupported(frame, "filtered intra LMCS columns");
     }
+}
+
+#[test]
+fn mapped_edges_keep_isp_chroma_and_partial_columns() {
+    // Same CABAC payloads as the unfiltered tests. Use VTM's
+    // corresponding PPS with active DBF and remove the old DPH.
+    let mut tb32 =
+        include_bytes!("../../../../vtm-wpp-slices-joint128-lmcs-tb32.vvc")[..4615].to_vec();
+    tb32.splice(132..134, [0xc8, 0x30, 0x41, 0x65, 0x80, 0x80]);
+    let mut eight =
+        include_bytes!("../../../../vtm-wpp-slices-joint128-lmcs8.vvc")[..2204].to_vec();
+    eight.splice(130..132, [0x41, 0x82, 0x0b, 0x2c, 4]);
+    let mut small =
+        include_bytes!("../../../../vtm-wpp-slices-joint128-lmcs-small.vvc")[..226].to_vec();
+    small.splice(131..133, [0x41, 0x82, 0x0b, 0x2c, 4]);
+    for (bytes, count, hash) in [
+        (
+            &tb32,
+            525,
+            "2cdce5434d2190fc150d21aa4d1c0cb6103c1be97591494c4ae9e1890c6d4578",
+        ),
+        (
+            &eight,
+            207,
+            "6b4d0385692b4dae9012a2692983cb0f8b39b80b83c4e942e8d4cd3e4c573ab9",
+        ),
+        (
+            &small,
+            12,
+            "ae8cbdd351e514c0aac739a5288bb943d5b10f2090fe869340e68a577d447d63",
+        ),
+    ] {
+        let pictures = alongside(bytes, BUDGET);
+        assert_eq!(native_sha256(&pictures[0]), hash);
+        assert_eq!(pictures[0].block_map().unwrap().units().len(), count);
+    }
+    // VTM changes 9517 bytes when permitting the cross-column edges.
+    tb32[128] ^= 0x40;
+    assert_eq!(
+        native_sha256(&alongside(&tb32, BUDGET)[0]),
+        "0fb0f1fae352cb569d1c7f11beb9c4c6ae67328de1fc60cfb9de398fcf18e0aa"
+    );
+}
+
+#[test]
+fn only_the_completed_mapped_and_filtered_picture_becomes_a_reference() {
+    let mut stream = BINS.to_vec();
+    stream[128] ^= 0x10;
+    for i in [240, 372] {
+        stream[i] ^= 8;
+    }
+    enable_dbf(&mut stream, 133);
+    let pictures = alongside(&stream, BUDGET);
+    let mut tiny = Decoder::with_block_maps(1);
+    let mut replay = Decoder::with_block_maps(BUDGET);
+    let expected = [
+        "0d4d078b00edf1a1ebf080b86b840a1ac34f5a0b51ba4a74a8874ab89c5c2c36",
+        "6161a0e7f4e732cc7985a63be9172cf3e851b2f93db5e44b5b6e2e48cece8e90",
+        "58cbe793b4f7ccdedbc1e48317706ef63ee93c0729af8ac7e49e3c798fbf5f9a",
+        "bc4f8b553c8107fb41ad0b619bf2d6c770c4b44583fb882b7274a5176bca921c",
+    ];
+    assert_eq!(pictures.len(), expected.len());
+    for (i, frame) in assemble(&stream).iter().enumerate() {
+        let a = tiny.decode(frame).unwrap().unwrap();
+        let b = replay.decode_without_block_map(frame).unwrap().unwrap();
+        if i == 0 {
+            assert_eq!(a.block_map(), Err(BlockMapError::BudgetExceeded));
+        }
+        for pic in [&pictures[i], &a, &b] {
+            assert_eq!(native_sha256(pic), expected[i]);
+        }
+    }
+    check_termination(
+        &stream,
+        0,
+        422,
+        "VVC slice 3, CABAC subset 1 at slice data RBSP byte 24, local CTU row 1",
+        "byte_alignment_bit_equal_to_zero",
+    );
+}
+
+#[test]
+fn mapped_columns_keep_the_uhd_work_bound_with_real_deblocking() {
+    let mut stream = include_bytes!("../../../../vtm-wpp-slices-joint128-lmcs-uhd.vvc").to_vec();
+    stream[140] ^= 0x10;
+    enable_dbf(&mut stream, 145);
+    let frame = &assemble(&stream)[0];
+    let batch = VvcOutputOrder::default().observe(frame, ()).unwrap();
+    DecodeSupport::default().advance(frame, &batch).unwrap();
+    let pic = &alongside(&stream, 16 * BUDGET)[0];
+    assert_eq!(
+        native_sha256(pic),
+        "bc20d5f8b49ba6da11e62d2f08b62dce76c939ce4ed4168b4e90acc3266a1917"
+    );
+    assert_eq!(pic.block_map().unwrap().units().len(), 1965);
 }
