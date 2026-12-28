@@ -139,6 +139,8 @@ documents! {
         None),
     (BDMV_PART_3, Other("Blu-ray Disc Association"), Specification, "BD-ROM Part 3", "Audio Visual Basic Specifications", "System Description Blu-ray Disc Read-Only Format — Part 3: Audio Visual Basic Specifications",
         None),
+    (ALAC_COOKIE, Apple, Specification, "Apple Lossless Magic Cookie", "c38887c5", "Apple Lossless Magic Cookie Description",
+        Some("https://github.com/macosforge/alac/blob/c38887c5c5e64a4b31108733bd79ca9b2496d987/ALACMagicCookieDescription.txt")),
     (QUICKTIME, Apple, TechnicalNote, "Apple TN2162", "1999-12-14", "Uncompressed Y´CbCr Video in QuickTime Files",
         Some("https://developer.apple.com/library/archive/technotes/tn2162/_index.html")),
     (QTFF, Apple, Specification, "QuickTime File Format", "2016-09-13", "QuickTime File Format",
