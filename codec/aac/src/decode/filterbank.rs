@@ -1,6 +1,9 @@
 //! ISO/IEC 14496-3 §4.6.11. The synthesis transform and both symmetric
 //! half-windows depend on the coefficient count, never on a particular stream.
 
+mod eld;
+pub(super) mod origins;
+
 use std::{f64::consts::PI, sync::OnceLock};
 
 use num::complex::Complex64;
@@ -8,16 +11,29 @@ use num::complex::Complex64;
 use super::{ChannelEvidence, WindowSequence, WindowShape};
 
 pub(super) struct Overlap {
-    pub tag: u8,
+    pub tag: Option<u8>,
     pub samples: Vec<f32>,
     shape: WindowShape,
+    origins: Option<origins::History>,
+}
+
+// Both the synthesis kernel and its support intervals use the same
+// centred ramps (ISO/IEC 14496-3 §4.6.11).
+fn switched_ramp(n: usize) -> std::ops::Range<usize> {
+    let short = n / 8;
+    (n - short) / 2..(n + short) / 2
+}
+
+fn low_overlap_ramp(n: usize) -> std::ops::Range<usize> {
+    let ramp = n / 4;
+    (n - ramp) / 2..(n + ramp) / 2
 }
 
 struct Transform {
     rotations: Vec<Complex64>,
     fft: Fourier,
     sine: Vec<f32>,
-    kbd: Vec<f32>,
+    alternate: Vec<f32>,
 }
 
 impl Transform {
@@ -26,11 +42,15 @@ impl Transform {
         static SHORT: OnceLock<Transform> = OnceLock::new();
         static LONG_960: OnceLock<Transform> = OnceLock::new();
         static SHORT_120: OnceLock<Transform> = OnceLock::new();
+        static LD_512: OnceLock<Transform> = OnceLock::new();
+        static LD_480: OnceLock<Transform> = OnceLock::new();
         let plan = match n {
             1024 => &LONG,
             128 => &SHORT,
             960 => &LONG_960,
             120 => &SHORT_120,
+            512 => &LD_512,
+            480 => &LD_480,
             _ => unreachable!("validated transform size"),
         };
         plan.get_or_init(|| Self::new(n))
@@ -44,6 +64,23 @@ impl Transform {
         let sine = (0..n)
             .map(|i| ((i as f64 + 0.5) * unit * 0.5).sin() as f32)
             .collect();
+        Self {
+            rotations,
+            fft: Fourier::new(n / 2),
+            sine,
+            alternate: Self::alternate_window(n),
+        }
+    }
+
+    fn alternate_window(n: usize) -> Vec<f32> {
+        if matches!(n, 512 | 480) {
+            // AAC-LD: flat tails around a quarter-length sine ramp.
+            let ramp = low_overlap_ramp(n);
+            let mut window = vec![0.; n];
+            window[ramp.clone()].copy_from_slice(&Self::for_size(ramp.len()).sine);
+            window[ramp.end..].fill(1.);
+            return window;
+        }
         let alpha = if n <= 128 { 6. } else { 4. };
         let mut prefix = Vec::with_capacity(n);
         let mut sum = 0.;
@@ -54,30 +91,42 @@ impl Transform {
                 prefix.push(sum);
             }
         }
-        let kbd = prefix
+        prefix
             .into_iter()
             .map(|v| (v / sum).sqrt() as f32)
-            .collect();
-        Self {
-            rotations,
-            fft: Fourier::new(n / 2),
-            sine,
-            kbd,
-        }
+            .collect()
     }
 
     fn window(&self, shape: WindowShape) -> &[f32] {
         match shape {
             WindowShape::Sine => &self.sine,
-            WindowShape::KaiserBessel => &self.kbd,
+            WindowShape::KaiserBessel | WindowShape::LowOverlap => &self.alternate,
+            WindowShape::Eld => unreachable!("ELD uses the asymmetric filterbank"),
         }
+    }
+
+    fn inverse(&self, spectrum: &[f32], out: &mut [f32], scratch: &mut [Complex64]) {
+        let h = spectrum.len() / 2;
+        self.dct_iv(spectrum, scratch, |k, v| {
+            out[3 * h - 1 - k] = -v;
+            if k < h {
+                out[3 * h + k] = -v;
+            } else {
+                out[k - h] = v;
+            }
+        });
     }
 
     /// Fold the cosine transform into n/2 complex bins. Pairing input
     /// coefficient 2j with n-1-2j turns the second cosine into a sine.
     /// The same rotations then yield DCT-IV outputs 2k and n-1-2k as
-    /// the real and imaginary components. Unfold with the IMDCT shift.
-    fn inverse(&self, spectrum: &[f32], out: &mut [f32], scratch: &mut [Complex64]) {
+    /// the real and imaginary components. Each filterbank unfolds its own shift.
+    fn dct_iv(
+        &self,
+        spectrum: &[f32],
+        scratch: &mut [Complex64],
+        mut emit: impl FnMut(usize, f32),
+    ) {
         let n = spectrum.len();
         let h = n / 2;
         let (input, bins) = scratch.split_at_mut(h);
@@ -92,14 +141,8 @@ impl Transform {
         let scale = 1. / (n as f64 * 32768.);
         for (j, &bin) in bins.iter().enumerate() {
             let pair = bin * self.rotations[j] * scale;
-            for (k, v) in [(2 * j, pair.re as f32), (n - 1 - 2 * j, pair.im as f32)] {
-                out[3 * h - 1 - k] = -v;
-                if k < h {
-                    out[3 * h + k] = -v;
-                } else {
-                    out[k - h] = v;
-                }
-            }
+            emit(2 * j, pair.re as f32);
+            emit(n - 1 - 2 * j, pair.im as f32);
         }
     }
 }
@@ -123,7 +166,7 @@ impl Fourier {
         self.fft(input, out, 1);
     }
 
-    /// Unscaled, positive-sign mixed-radix DFT. The two LC frame lengths
+    /// Unscaled, positive-sign mixed-radix DFT. All supported frame lengths
     /// need only factors of 2, 3 and 5. Recursion writes into disjoint bins.
     fn fft(&self, input: &[Complex64], out: &mut [Complex64], stride: usize) {
         if out.len() == 1 {
@@ -183,16 +226,61 @@ pub(super) fn synthesize(
     evidence: bool,
 ) -> Overlap {
     let n = ch.spectrum.len();
-    let short = n / 8;
-    let inset = (n - short) / 2;
-    let previous_shape = previous
+    let (imdct, mut windowed) = if ch.window_shape == WindowShape::Eld {
+        eld::synthesize(&ch.spectrum, evidence)
+    } else {
+        symmetric(ch, previous, initial)
+    };
+    if evidence {
+        ch.imdct = imdct;
+        ch.overlap = previous.map_or_else(|| vec![0.; n], |s| s.samples[..n].to_vec());
+    }
+    let mut samples = if evidence {
+        windowed[n..].to_vec()
+    } else {
+        windowed.split_off(n)
+    };
+    // ELD has more than one future period. Carry the prior contributions
+    // forward without altering either the current evidence or the old state.
+    if let Some(previous) = previous {
+        for (next, older) in samples.iter_mut().zip(&previous.samples[n..]) {
+            *next += older;
+        }
+    }
+    ch.windowed = windowed;
+    Overlap {
+        tag: ch.tag,
+        samples,
+        shape: ch.window_shape,
+        origins: None,
+    }
+}
+
+fn left_shape(
+    ch: &ChannelEvidence,
+    previous: Option<&Overlap>,
+    initial: Option<WindowShape>,
+) -> WindowShape {
+    previous
         .map(|s| s.shape)
         .or(initial)
-        .unwrap_or(ch.window_shape);
-    let short_plan = Transform::for_size(short);
+        .unwrap_or(ch.window_shape)
+}
+
+fn symmetric(
+    ch: &ChannelEvidence,
+    previous: Option<&Overlap>,
+    initial: Option<WindowShape>,
+) -> (Vec<f32>, Vec<f32>) {
+    let n = ch.spectrum.len();
+    let ramp = switched_ramp(n);
+    let short = ramp.len();
+    let inset = ramp.start;
+    let previous_shape = left_shape(ch, previous, initial);
     let mut windowed = vec![0.; 2 * n];
     let mut imdct = vec![0.; 2 * n];
     if ch.window_sequence == WindowSequence::EightShort {
+        let short_plan = Transform::for_size(short);
         let mut scratch = vec![Complex64::default(); short];
         for (i, (spectrum, raw)) in ch
             .spectrum
@@ -222,7 +310,7 @@ pub(super) fn synthesize(
             } else if i < inset {
                 0.
             } else if i < inset + short {
-                short_plan.window(shape)[i - inset]
+                Transform::for_size(short).window(shape)[i - inset]
             } else {
                 1.
             }
@@ -243,19 +331,5 @@ pub(super) fn synthesize(
                 );
         }
     }
-    if evidence {
-        ch.imdct = imdct;
-        ch.overlap = previous.map_or_else(|| vec![0.; n], |s| s.samples.clone());
-    }
-    let samples = if evidence {
-        windowed[n..].to_vec()
-    } else {
-        windowed.split_off(n)
-    };
-    ch.windowed = windowed;
-    Overlap {
-        tag: ch.tag,
-        samples,
-        shape: ch.window_shape,
-    }
+    (imdct, windowed)
 }

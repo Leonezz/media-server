@@ -12,7 +12,7 @@ use yams_diagnostics::DiagnosticReport;
 pub(super) const BINDING: Binding = Binding {
     codec: FLAC,
     common: &[AudioCodecCommon::FLAC],
-    packet_layout: |_| Some(PacketLayout::default()),
+    grammar: PacketGrammar::Mp4Only,
     sample: Some(&FRAME),
     mp4_config: Some(&METADATA),
     framing: None,
@@ -100,6 +100,7 @@ impl AudioAnalyzer for Flac {
         }
         let config = s.mp4_description(frame.id)?.flac_config()?;
         Some(AudioProperties {
+            programs: Vec::new(),
             sample_rate: Some(config.format().sample_rate().get()),
             channels: Some(config.format().channels().into()),
             bit_rate: None,

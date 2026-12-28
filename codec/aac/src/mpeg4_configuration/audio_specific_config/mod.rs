@@ -171,17 +171,7 @@ impl AudioSpecificConfig {
             SpecificConfig::Ga(ga) => ga.program_config_element.as_ref().map_or(0, pce_bytes),
             SpecificConfig::SLS(sls) => sls.program_config_element.as_ref().map_or(0, pce_bytes),
             SpecificConfig::StructuredAudio(sa) => sa.retained_heap_bytes(),
-            SpecificConfig::ELD(eld) => {
-                size_of_val(eld.eld_ext_data.as_slice())
-                    + eld
-                        .eld_ext_data
-                        .iter()
-                        .map(|ext| ext.other_byte.len())
-                        .sum::<usize>()
-                    + eld.ld_sbr.as_ref().map_or(0, |sbr| {
-                        size_of_val(sbr.ld_sbr_header.sbr_headers.as_slice())
-                    })
-            }
+            SpecificConfig::ELD(eld) => eld.retained_heap_bytes(),
             SpecificConfig::ALS { config, .. } => {
                 config
                     .chan_pos
@@ -226,15 +216,32 @@ impl AudioSpecificConfig {
         specific.saturating_add(ep)
     }
 
+    /// Project and write only the ELD grammar selected by this ASC.
+    fn checked_eld(&self) -> AACCodecResult<Option<&ELDSpecificConfig>> {
+        match (&self.specific_config, self.audio_object_type) {
+            (SpecificConfig::ELD(config), AudioObjectType::ERAACELD) => {
+                config.validate_layout(self.channel_configuration)?;
+                config.validate_extensions()?;
+                Ok(Some(config))
+            }
+            (SpecificConfig::ELD(_), _) | (_, AudioObjectType::ERAACELD) => {
+                Err(AACCodecError::InvalidSyntax("mismatched ELD configuration"))
+            }
+            _ => Ok(None),
+        }
+    }
+
     /// Output clock signalled by the ASC, independent of decoder support.
     /// Implicit extensions cannot be inferred until the media is decoded.
     pub fn output_sample_rate(&self) -> Option<u32> {
         let core = self.sampling_frequency.clock_hz()?;
-        let extension = self.sbr_frequency().ok()?;
-        if let SpecificConfig::ELD(eld) = &self.specific_config {
-            return core.checked_mul(eld.sampling_rate_factor());
+        if let Some(eld) = self.checked_eld().ok()? {
+            if self.signals_outer_extension() {
+                return None;
+            }
+            return eld.output_rate(core);
         }
-        let Some(rate) = extension else {
+        let Some(rate) = self.sbr_frequency().ok()? else {
             return Some(core);
         };
         let output = rate.clock_hz()?;
@@ -311,29 +318,58 @@ impl AudioSpecificConfig {
         }
     }
 
-    /// Channel count after explicitly signalled parametric stereo.
+    /// Hierarchical and sync extensions of the general audio syntax
+    /// cannot be applied to a low-delay core.
+    pub(crate) fn signals_outer_extension(&self) -> bool {
+        !matches!(self.sbr_frequency(), Ok(None)) || self.signals_ps() == Some(true)
+    }
+
+    /// Declared output channels after parametric stereo or low-delay MPEG Surround.
     pub fn output_channels(&self) -> Option<u8> {
         let core = self.core_channels()?;
+        if let Some(eld) = self.checked_eld().ok()? {
+            if self.signals_outer_extension() {
+                return None;
+            }
+            let Some(spatial) = eld.spatial() else {
+                return Some(core);
+            };
+            let (downmix, output) = spatial.tree().channels()?;
+            return (downmix == core && spatial.sample_rate()? == self.output_sample_rate()?)
+                .then_some(output);
+        }
         if self.signals_ps() == Some(true) {
             return (core == 1 && self.sbr_frequency().ok()?.is_some()).then_some(2);
         }
         Some(core)
     }
 
-    /// Duration of one raw data block in ticks of the declared output clock.
-    /// Implicit extensions keep the core clock until the payload is decoded.
-    /// Explicit SBR can double the sample count without changing wall time.
-    pub fn output_samples_per_frame(&self) -> Option<u32> {
+    /// Transform length at the core clock, before replication or downscaling.
+    pub(crate) fn core_samples_per_frame(&self) -> Option<u32> {
         let low_delay = |short| if short { 480 } else { 512 };
-        let samples = match (&self.specific_config, self.audio_object_type) {
+        Some(match (&self.specific_config, self.audio_object_type) {
             (SpecificConfig::Ga(ga), AudioObjectType::ERAACLD) => low_delay(ga.frame_length_flag),
             (SpecificConfig::ELD(eld), AudioObjectType::ERAACELD) => {
                 low_delay(eld.frame_length_flag)
             }
             (SpecificConfig::Ga(ga), aot) if aot.is_aac_core() => ga.aac_core_samples(),
             _ => return None,
-        };
-        samples.checked_mul(self.output_sample_rate()? / self.sampling_frequency.clock_hz()?)
+        })
+    }
+
+    /// Duration of one raw data block in ticks of the declared output clock.
+    /// Implicit extensions keep the core clock until the payload is decoded.
+    /// Explicit SBR can double the sample count without changing wall time.
+    pub fn output_samples_per_frame(&self) -> Option<u32> {
+        let samples = self.core_samples_per_frame()?;
+        // ELD downscaling can reduce the sample count. Divide only
+        // after multiplying to preserve an exact fractional clock ratio.
+        let ticks = u64::from(samples) * u64::from(self.output_sample_rate()?);
+        let core = u64::from(self.sampling_frequency.clock_hz()?);
+        if !ticks.is_multiple_of(core) {
+            return None;
+        }
+        u32::try_from(ticks / core).ok()
     }
 
     /// Coded channels before extensions such as parametric stereo. Returns

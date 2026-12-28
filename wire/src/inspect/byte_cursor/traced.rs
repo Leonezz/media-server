@@ -275,7 +275,7 @@ impl InspectByteReader {
         let scope_end = BitPos::from_byte(self.pos);
         let eff = self.logical_bits.saturating_sub(before_logical);
         let failed = if let Err(ref err) = res {
-            if self.builder.diagnostics_len() == diags_before {
+            if !self.builder.has_error_since(diags_before) {
                 self.builder.push_diagnostic(
                     scope_id,
                     BitSpan::empty(scope_end, BitOrder::Msb0),
@@ -363,7 +363,7 @@ impl InspectByteReader {
             )
         };
         if let Err(ref err) = res
-            && self.builder.diagnostics_len() == diags_before
+            && !self.builder.has_error_since(diags_before)
         {
             self.builder.push_diagnostic(
                 scope_id,
@@ -497,4 +497,57 @@ fn optional_subtrees_stop_building_when_the_parent_omits_output() {
     let report = traced.finish(Ok::<_, WireCodecError>(()));
     assert!(report.parsed.is_ok());
     assert!(report.tree.coverage().budget_exhausted);
+}
+
+#[test]
+fn deferred_error_after_omission_marks_only_the_exact_field() {
+    use crate::{BitCursor, ChildFailure};
+
+    struct HiddenDiagnostic;
+    impl fmt::Display for HiddenDiagnostic {
+        fn fmt(&self, _: &mut fmt::Formatter<'_>) -> fmt::Result {
+            panic!("a suppressed diagnostic must not be formatted")
+        }
+    }
+
+    #[derive(crate::WireSchema)]
+    #[wire(local, doc = "Delayed validation after truncating the trace.")]
+    #[wire_scope(group, local, doc = "Completed bit scope.")]
+    #[wire_transient(byte, local, doc = "Fixed byte in a test group.")]
+    struct Record;
+
+    for index in [0, 1] {
+        let mut c =
+            InspectByteReader::new_root(Record::SCHEMA.root, Bytes::from_static(&[7, 8, 9]));
+        for n in 0..2 {
+            if n == 1 {
+                c.builder.omit_output();
+            }
+            let byte = c
+                .msb_fields::<1, _, _, WireCodecError, _>(Record::F.group, |bits| {
+                    bits.u8_bits(Record::F.byte, 8)
+                })
+                .unwrap();
+            assert_eq!(byte, 7 + n);
+        }
+        let HiddenDiagnostic =
+            c.field_error_at(Record::F.byte, BitPos::from_byte(index), HiddenDiagnostic);
+        // The parent recovers and retains its unread suffix.
+        let (r, tail) = c.finish_prefix(Ok::<_, WireCodecError>(()));
+        assert_eq!(&tail[..], &[9]);
+        let tree = r.tree;
+        assert!(r.parsed.is_ok() && tree.coverage().budget_exhausted);
+        let status = if index == 0 {
+            NodeStatus::Invalid
+        } else {
+            NodeStatus::Ok
+        };
+        assert_eq!(tree.find_by_path("group.byte").unwrap().status, status);
+        assert_eq!(tree.find_by_path("group").unwrap().status, status);
+        if index == 1 {
+            assert_eq!(tree.coverage().failed_child, Some(ChildFailure::Omitted));
+        } else {
+            assert!(tree.coverage().failed_child.is_some());
+        }
+    }
 }

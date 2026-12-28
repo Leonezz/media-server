@@ -6,8 +6,8 @@ use crossterm::event::KeyCode;
 use ratatui::{Frame, layout::Rect, style::Style, text::Line, widgets::Paragraph};
 
 use analyzer_app::{AppCommand, SessionState, SyntaxRow, SyntaxScope};
-use analyzer_core::{ByteBacking, InspectView, PayloadKind};
-use wire_codec::{BitPos, Coverage, NodeId, NodeStatus, SyntaxNode, SyntaxValue};
+use analyzer_core::{ByteBacking, CoverageSummary, DecodeState, InspectView, PayloadKind};
+use wire_codec::{BitPos, NodeId, NodeStatus, SyntaxNode, SyntaxValue};
 
 use crate::ui::{ACCENT, DIM, SELECTED, WARNING, clean, panel};
 
@@ -74,7 +74,7 @@ struct Outline {
     cursor: Option<usize>,
     first: usize,
     page: usize,
-    coverage: Coverage,
+    summary: Option<CoverageSummary>,
     attachment: usize,
 }
 
@@ -104,7 +104,7 @@ impl Outline {
             || self.pending.is_some_and(|id| !tab.unit_loading(id))
         {
             if changed {
-                self.coverage = view.tree.coverage();
+                self.summary = Some(view.inspection_summary());
             }
             self.owner = owner;
             self.scope = tab.syntax_scope;
@@ -217,18 +217,20 @@ impl Outline {
             self.cursor.map_or(0, |i| i + 1),
             self.rows.len()
         );
-        if let Some(view) = &tab.inspect_view {
-            if tab.inspect_error.is_some() || !view.tree.diagnostics.is_empty() {
-                title += " ! damaged";
+        if let (Some(view), Some(summary)) = (&tab.inspect_view, self.summary) {
+            match summary.decode {
+                DecodeState::Failed => title += " ! damaged",
+                DecodeState::Unsupported => title += " · unsupported",
+                DecodeState::Ok => {}
             }
-            if view.tree.output_budget_exhausted || view.expansion_limited() {
+            if summary.coverage.budget_exhausted || view.expansion_limited() {
                 title += " · limited";
             }
-            if self.coverage.omitted_entries != 0 {
-                title += &format!(" · {} omitted", self.coverage.omitted_entries);
+            if summary.coverage.omitted_entries != 0 {
+                title += &format!(" · {} omitted", summary.coverage.omitted_entries);
             }
-            if self.coverage.opaque_ranges != 0 {
-                title += &format!(" · {} opaque", self.coverage.opaque_ranges);
+            if summary.coverage.opaque_ranges != 0 {
+                title += &format!(" · {} opaque", summary.coverage.opaque_ranges);
             }
         }
         let area = panel(frame, area, &title, focused);
@@ -238,7 +240,7 @@ impl Outline {
         if self.rows.is_empty() {
             let message = if self.folded {
                 "Folded · Right to open"
-            } else if tab.inspect_error.is_some() {
+            } else if tab.inspection_failure().is_some() {
                 "Unable to inspect this record"
             } else {
                 "No syntax for this selection"

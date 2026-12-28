@@ -67,11 +67,15 @@ impl Inputs {
 /// Use the same checked configuration as the optional decoder. Indexing
 /// compressed samples and resolving their syntax never installs a decoder.
 pub fn aac_preview_limit(asc: &AudioSpecificConfig) -> Option<TrackCapabilityReason> {
-    use codec_aac::raw_data_block::{LcConfig, LcConfigError};
-    LcConfig::try_from(asc).err().map(|error| match error {
-        LcConfigError::Profile => crate::codecs::aac_profile(),
-        LcConfigError::Channels(channels) => crate::codecs::aac_channels(channels),
-        LcConfigError::SampleRate => crate::codecs::aac_sample_rate(),
-        LcConfigError::CoreCoder => crate::codecs::aac_core_coder(),
+    use codec_aac::raw_data_block::{AacCoreConfig, AacCoreConfigError};
+    AacCoreConfig::try_from(asc).err().map(|error| match error {
+        AacCoreConfigError::Profile => crate::codecs::aac_profile(),
+        AacCoreConfigError::Channels(channels) => crate::codecs::aac_channels(channels),
+        AacCoreConfigError::SampleRate => crate::codecs::aac_sample_rate(),
+        AacCoreConfigError::CoreCoder => crate::codecs::aac_core_coder(),
+        AacCoreConfigError::ErrorProtection => crate::codecs::aac_error_protection(),
+        AacCoreConfigError::LowDelaySbr => crate::codecs::aac_ld_sbr(),
+        AacCoreConfigError::LowDelaySurround => crate::codecs::aac_ld_mps(),
+        AacCoreConfigError::EldExtension => crate::codecs::aac_eld_extension(),
     })
 }

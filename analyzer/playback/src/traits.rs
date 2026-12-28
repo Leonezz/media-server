@@ -59,3 +59,14 @@ pub trait AudioDecoder {
         self.decode_request(session, frame_id, AudioPurpose::Analysis, &mut || false)
     }
 }
+
+/// A decoder dedicated to monitoring. Its return type cannot enter
+/// measurement, spectrum analysis, coverage checks or PCM export.
+pub trait AudioPlayout: Send {
+    fn play_packet(
+        &mut self,
+        session: &AnalysisSession,
+        frame: FrameId,
+        cancelled: &mut dyn FnMut() -> bool,
+    ) -> DecodeResult<crate::PlayoutChunk>;
+}

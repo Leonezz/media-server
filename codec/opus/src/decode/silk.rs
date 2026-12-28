@@ -1,6 +1,7 @@
 //! LP layer of SILK-only and Hybrid frames, RFC 6716 §4.2 and RFC 8251.
-//! Regular frames and redundancy use the same syntax. Only regular frames
-//! advance the prediction and interpolation history for the next packet.
+//! Regular frames and redundancy share the syntax and synthesis kernels.
+//! Only explicit playout after a confirmed loss can advance an LP history
+//! with a complete layer of redundant audio.
 
 mod excitation;
 mod parameters;
@@ -11,8 +12,8 @@ mod tables;
 
 use std::ops::Range;
 
-use super::{DecodeError, range::RangeDecoder};
-use crate::toc::{OpusMode, OpusTocConfig};
+use super::{DecodeError, FrameMode, range::RangeDecoder};
+use crate::toc::{OpusFrameDuration, OpusMode, OpusTocConfig};
 use excitation::MAX_SAMPLES;
 use parameters::{Frame, Header, History};
 use resample::Resampler;
@@ -390,6 +391,30 @@ impl Flags {
         Ok(flags)
     }
 
+    // Side coverage is known only after reading the mid-only flag.
+    fn complete_mid(&self, layout: Layout) -> bool {
+        self.lbrr[0][..layout.intervals].iter().all(|&bit| bit)
+    }
+
+    // Only called after complete_mid. A side without LBRR is usable
+    // only when the encoder explicitly requested zero side residual.
+    fn protected_channels(
+        &self,
+        layout: Layout,
+        index: usize,
+        mid_only: bool,
+    ) -> Option<LbrrChannels> {
+        if layout.channels == 1 {
+            Some(LbrrChannels::Mono)
+        } else if mid_only {
+            Some(LbrrChannels::MidOnly)
+        } else if self.lbrr[1][index] {
+            Some(LbrrChannels::MidSide)
+        } else {
+            None
+        }
+    }
+
     fn trace(&self, layout: Layout) -> SilkTrace {
         let rows = |bits: &[[bool; 3]; 2]| {
             bits[..layout.channels]
@@ -444,6 +469,33 @@ pub(super) struct SilkDecoder {
     resamplers: [Resampler; 2],
 }
 
+/// Components actually encoded for one protected SILK interval. A
+/// mid-only interval still has stereo weights, but no side residual.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum LbrrChannels {
+    Mono,
+    MidOnly,
+    MidSide,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct LbrrInterval {
+    /// Per-channel positions within the lost packet at 48 kHz.
+    pub samples: Range<usize>,
+    pub channels: LbrrChannels,
+}
+
+pub(super) struct RedundantAudio {
+    pub samples: Vec<f32>,
+    pub intervals: Vec<LbrrInterval>,
+}
+
+pub(super) struct SilkAudio {
+    pub pcm: Vec<f32>,
+    pub trace: Option<SilkTrace>,
+    pub recovered: Option<RedundantAudio>,
+}
+
 impl SilkDecoder {
     pub(super) fn decode_to(
         &mut self,
@@ -451,29 +503,40 @@ impl SilkDecoder {
         config: OpusTocConfig,
         channels: usize,
         output_channels: usize,
-        trace: bool,
-    ) -> Result<(Vec<f32>, Option<SilkTrace>), DecodeError> {
+        request: FrameMode,
+    ) -> Result<SilkAudio, DecodeError> {
         let layout = Layout::new(config, channels)?;
         if !matches!(output_channels, 1 | 2) {
             return Err(DecodeError::Invalid("invalid SILK output channels"));
         }
         let flags = Flags::read(rd, layout)?;
+        let trace = matches!(request, FrameMode::Evidence);
+        let after_loss = matches!(request, FrameMode::AfterLoss(_));
+        let recover = after_loss && flags.complete_mid(layout);
         let mut evidence = trace.then(|| flags.trace(layout));
         // The access-unit decoder commits all stream states together.
-        if self.rate_khz != layout.khz {
+        if self.rate_khz != layout.khz || (after_loss && !recover) {
             *self = Self::default();
             self.rate_khz = layout.khz;
         }
-        let prior_channels = self.channels;
+        let mut prior_channels = self.channels;
         if prior_channels == 1 && channels == 2 {
             self.resamplers[1] = self.resamplers[0].clone();
         }
         self.channels = channels;
-        let step = layout.subframes * 240 * output_channels;
-        let mut output = vec![0.; layout.intervals * step];
+        let span = layout.subframes * OpusFrameDuration::Ms5.samples_48k() as usize;
+        let step = span * output_channels;
+        let mut current = vec![0.; layout.intervals * step];
+        let mut recovered = recover.then(|| vec![0.; current.len()]);
+        let mut intervals = Vec::new();
         let mut redundant: [History; 2] = Default::default();
 
         for lbrr in [true, false] {
+            let mut output = if lbrr {
+                recovered.as_mut()
+            } else {
+                Some(&mut current)
+            };
             let mut prior_coded = [false; 2];
             for index in 0..layout.intervals {
                 let mut plane = [[0i16; MAX_SAMPLES]; 2];
@@ -487,9 +550,11 @@ impl SilkDecoder {
                     };
                     if !present {
                         prior_coded[channel] = false;
-                        if lbrr {
+                        if output.is_none() {
                             redundant[channel] = History::default();
                         } else {
+                            // RFC 6716 §4.2.7.2. Mid-only feeds a zero side
+                            // residual into the stereo unmixing process.
                             self.history[channel] = History::default();
                             self.synthesis[channel] = Synthesis::default();
                         }
@@ -523,7 +588,7 @@ impl SilkDecoder {
                         conditional: prior_coded[channel],
                         weights: if stereo { weights } else { None },
                     };
-                    let history = if lbrr {
+                    let history = if output.is_none() {
                         &mut redundant[channel]
                     } else {
                         &mut self.history[channel]
@@ -532,7 +597,7 @@ impl SilkDecoder {
                     // SILK-only arithmetic termination can omit trailing zeros
                     // (RFC 6716 §§4.1.2 and 5.1.5). The entropy estimate can
                     // exceed the number of physical bits in a valid frame.
-                    if !lbrr {
+                    if output.is_some() {
                         self.synthesis[channel]
                             .render(&frame, &mut plane[channel][..layout.samples()]);
                     }
@@ -541,7 +606,15 @@ impl SilkDecoder {
                     }
                     prior_coded[channel] = true;
                 }
-                if !lbrr {
+                if let Some(output) = output.as_deref_mut() {
+                    if lbrr
+                        && let Some(channels) = flags.protected_channels(layout, index, mid_only)
+                    {
+                        intervals.push(LbrrInterval {
+                            samples: index * span..(index + 1) * span,
+                            channels,
+                        });
+                    }
                     let [mid, side] = &mut plane;
                     let n = layout.samples();
                     self.render_interval(
@@ -554,12 +627,32 @@ impl SilkDecoder {
                     );
                 }
             }
+            if lbrr && output.is_some() {
+                // Implicit termination zeros are legal at the end of a
+                // SILK frame. The LBRR prefix must still fit *before* the
+                // primary layer for us to certify a redundant signal.
+                if intervals.len() != layout.intervals || rd.tell() > rd.storage() as u32 * 8 {
+                    *self = Self {
+                        rate_khz: layout.khz,
+                        channels,
+                        ..Self::default()
+                    };
+                    recovered = None;
+                    prior_channels = 0;
+                } else {
+                    prior_channels = channels;
+                }
+            }
         }
         if channels == 1 {
             self.history[1] = History::default();
             self.synthesis[1] = Synthesis::default();
         }
-        Ok((output, evidence))
+        Ok(SilkAudio {
+            pcm: current,
+            trace: evidence,
+            recovered: recovered.map(|samples| RedundantAudio { samples, intervals }),
+        })
     }
 
     fn render_interval(

@@ -14,16 +14,19 @@ use model::{PictureGeometry, PredictionCell, VideoBlock};
 
 mod audio;
 pub use audio::{
-    AudioOrigin, AudioProbe, AudioRegion, AudioSeries, ChannelLayout, Speaker,
-    audio_clock_tolerance_us,
+    AudioChannels, AudioOrigin, AudioProbe, AudioRegion, AudioRegionPage, AudioSeries,
+    AudioSharing, AudioSynthesis, AudioTerm, AudioWindow, AudioWindowKind, AudioWindowValues,
+    ChannelLayout, SharedOutputs, Speaker, audio_clock_tolerance_us,
 };
 mod context;
-pub use context::{AudioChannelPlot, AudioContext, AudioSpan, SpanLevels};
+pub use context::{
+    AudioChannelPlot, AudioContext, AudioSpan, GapSource, PlayoutChunk, PlayoutGap, SpanLevels,
+};
 mod providers;
 pub use providers::{
-    AudioCursor, AudioProvider, DecodePurpose, DuplicateProvider, MAX_ANALYSIS_RECORDS, Playback,
-    UnitInspector, UnitPageError, VideoBackend, VideoCursor, VideoProbes, VideoProvider,
-    read_unit_page,
+    AudioBackend, AudioCursor, AudioFactory, AudioProgram, AudioProvider, DecodePurpose,
+    DuplicateProvider, MAX_ANALYSIS_RECORDS, Playback, UnitInspector, UnitPageError, VideoBackend,
+    VideoCursor, VideoProbes, VideoProvider, read_unit_page,
 };
 
 pub mod errors;
@@ -37,7 +40,7 @@ pub use frame::{
     YuvHistogram, YuvMatrix, yuv_bt709_to_rgb,
 };
 pub use spectrum::Spectrum;
-pub use traits::{AudioDecoder, AudioPurpose, DecodeState, VideoDecoder};
+pub use traits::{AudioDecoder, AudioPlayout, AudioPurpose, DecodeState, VideoDecoder};
 
 /// A region in visible luma coordinates. Providers can name and locate a
 /// coding region without describing a slice, reference list or motion field.

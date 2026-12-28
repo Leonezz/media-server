@@ -97,6 +97,38 @@ fn protected_blocks_share_transport_scopes_and_preserve_sample_and_wire_offsets(
 }
 
 #[test]
+fn the_first_block_advances_history_even_after_a_nonzero_prefix() {
+    let mut decoder = Decoder::tracking_windows(config(1, false));
+    let packet = Bytes::from_static(TWO);
+    let first = decoder.decode_adts(packet.clone()).unwrap();
+    let second = decoder.decode_adts(packet).unwrap();
+    let previous = |block: &AdtsBlock| block.frame.channels[0].windows[0].previous[0].clone();
+    // The second block follows the first block and its CRC, all within
+    // one physical input. The next header starts a new input.
+    assert_eq!(previous(&first[1]).inputs_back, 0);
+    assert_eq!(previous(&second[0]).inputs_back, 1);
+    assert_eq!(previous(&second[1]).inputs_back, 0);
+    let raw = decoder.inspect(Bytes::from_static(SINGLE)).parsed.unwrap();
+    let pos = PayloadBlock {
+        index: 0,
+        bit_offset: 24,
+    };
+    let (_, prefixed) = decoder
+        .synthesize(raw, SynthesisMode::Analyze, pos)
+        .unwrap();
+    let window = &prefixed.channels[0].windows[0];
+    assert_eq!(
+        window.previous,
+        second[0].frame.channels[0].windows[0].previous
+    );
+    let bits = &prefixed.channels[0].bits;
+    assert!(window.current.contains(&WindowInput {
+        inputs_back: 0,
+        bits: 24 + bits.start..24 + bits.end,
+    }));
+}
+
+#[test]
 fn crc_failures_keep_the_prefix_and_identify_the_offending_word() {
     for (bytes, corrupt, crc) in [(ONE, 8, 7), (TWO, 9, 9), (TWO, 17, 17), (TWO, 27, 29)] {
         let mut packet = bytes.to_vec();

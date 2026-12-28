@@ -1,20 +1,27 @@
 //! SBR frequency grids and patch construction. ISO/IEC 14496-3
 //! §§4.6.18.3.2, 4.6.18.6.3. Every grid includes both outside borders.
 
-use crate::mpeg4_configuration::sbr_header::SbrHeader;
+use super::SbrHeader;
 
-#[derive(Clone, Debug)]
-pub(super) struct Bands {
-    pub high: Vec<u8>,
-    pub low: Vec<u8>,
-    pub noise: Vec<u8>,
-    pub limiter: Vec<u8>,
+/// Validated SBR grids for a particular header and core clock. All band
+/// tables contain both outer boundaries, in increasing QMF frequency order.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct SbrBands {
+    high: Vec<u8>,
+    low: Vec<u8>,
+    noise: Vec<u8>,
+    limiter: Vec<u8>,
     /// Contiguous source runs, in ascending target frequency.
-    pub patches: Vec<std::ops::Range<usize>>,
+    patches: Vec<std::ops::Range<usize>>,
 }
 
-impl Bands {
-    pub fn new(h: &SbrHeader, rate: u32) -> Option<Self> {
+impl SbrHeader {
+    /// Derive the same tables for configuration checks and in-band updates.
+    /// Single-rate SBR downsamples only at synthesis.
+    pub fn frequency_bands(&self, core_rate: u32) -> Option<SbrBands> {
+        let h = self;
+        let rate = core_rate.checked_mul(2)?;
+        self.validate().ok()?;
         let offset = match rate {
             16000 => [-8, -7, -6, -5, -4, -3, -2, -1, 0, 1, 2, 3, 4, 5, 6, 7],
             22050 => [-5, -4, -3, -2, -1, 0, 1, 2, 3, 4, 5, 6, 7, 9, 11, 13],
@@ -79,7 +86,7 @@ impl Bands {
         }
         let patches = patches(&master, kx, rate)?;
         let limiter = limiter(&low, &patches, h.extra2.map_or(2, |s| s.bs_limiter_bands));
-        Some(Self {
+        Some(SbrBands {
             high,
             low,
             noise,
@@ -87,11 +94,26 @@ impl Bands {
             patches,
         })
     }
+}
 
+impl SbrBands {
+    /// Borders of an envelope at the selected frequency resolution.
     pub fn grid(&self, high: bool) -> &[u8] {
         if high { &self.high } else { &self.low }
     }
 
+    pub fn noise_borders(&self) -> &[u8] {
+        &self.noise
+    }
+    pub fn limiter_borders(&self) -> &[u8] {
+        &self.limiter
+    }
+    /// Contiguous source runs in ascending target order.
+    pub fn patches(&self) -> &[std::ops::Range<usize>] {
+        &self.patches
+    }
+
+    /// Region reconstructed from lower frequencies.
     pub fn range(&self) -> std::ops::Range<usize> {
         self.high[0] as usize..self.high[self.high.len() - 1] as usize
     }

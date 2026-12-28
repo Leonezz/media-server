@@ -9,14 +9,15 @@ use yams_diagnostics::{Diagnostic, Reason, reason};
 pub enum Eac3Feature {
     DependentSubstream,
     AdditionalService,
-    TransientProcessing,
-    AdaptiveHybridTransform,
-    SpectralExtension,
-    EnhancedCoupling,
+    TransientLookbehind,
+    OverlappingTransients,
 }
 
 #[derive(Debug, Error)]
 pub enum Ac3Error {
+    #[cfg(feature = "decode")]
+    #[error("Enhanced AC-3 block inspection cancelled")]
+    Cancelled,
     #[cfg(feature = "decode")]
     #[error("unsupported Enhanced AC-3 coding tool {0:?}")]
     UnsupportedEac3(Eac3Feature),
@@ -38,6 +39,24 @@ pub enum Ac3Error {
         "Enhanced AC-3 channel map {map:#06x} describes {actual} channels, expected {expected}"
     )]
     ChannelMap { map: u16, actual: u8, expected: u8 },
+    #[error("Enhanced AC-3 programme ID {id} exceeds {max}")]
+    ProgramId { id: u8, max: u8 },
+    #[error("Enhanced AC-3 programme {} is absent ({available} available)", .id.get())]
+    MissingProgram {
+        id: crate::Eac3ProgramId,
+        available: u8,
+    },
+    #[error("Enhanced AC-3 dependent frames {first} and {second} both supply {}", .channel.symbol())]
+    ConflictingChannel {
+        first: usize,
+        second: usize,
+        channel: crate::Channel,
+    },
+    #[error("Enhanced AC-3 programme {} exceeds {max} output channels", .id.get())]
+    ProgramChannels {
+        id: crate::Eac3ProgramId,
+        max: usize,
+    },
     #[error("Enhanced AC-3 frame {frame}: {field} is {actual}, expected {expected}")]
     Packet {
         frame: usize,
@@ -68,14 +87,14 @@ impl Diagnostic for Ac3Error {
     fn diagnostic(&self) -> Option<Reason> {
         Some(match *self {
             #[cfg(feature = "decode")]
+            Self::Cancelled => reason!("eac3.cancelled"),
+            #[cfg(feature = "decode")]
             Self::UnsupportedEac3(tool) => {
                 let feature = match tool {
                     Eac3Feature::DependentSubstream => "dependent_substream",
                     Eac3Feature::AdditionalService => "additional_service",
-                    Eac3Feature::TransientProcessing => "transient_processing",
-                    Eac3Feature::AdaptiveHybridTransform => "adaptive_hybrid_transform",
-                    Eac3Feature::SpectralExtension => "spectral_extension",
-                    Eac3Feature::EnhancedCoupling => "enhanced_coupling",
+                    Eac3Feature::TransientLookbehind => "transient_lookbehind",
+                    Eac3Feature::OverlappingTransients => "overlapping_transients",
                 };
                 reason!("eac3.unsupported_tool", feature)
             }
@@ -92,6 +111,23 @@ impl Diagnostic for Ac3Error {
                 actual,
                 expected,
             } => reason!("eac3.channel_map", map, actual, expected),
+            Self::ProgramId { id, max } => reason!("eac3.program_id", id, max),
+            Self::MissingProgram { id, available } => {
+                reason!("eac3.missing_program", id = id.get(), available)
+            }
+            Self::ConflictingChannel {
+                first,
+                second,
+                channel,
+            } => reason!(
+                "eac3.conflicting_channel",
+                first,
+                second,
+                speaker = channel.symbol()
+            ),
+            Self::ProgramChannels { id, max } => {
+                reason!("eac3.program_channels", id = id.get(), max)
+            }
             Self::Packet {
                 frame,
                 field,

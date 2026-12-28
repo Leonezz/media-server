@@ -366,11 +366,19 @@ pub(super) fn transport(
     } else {
         t!("audio_select_hint").into_owned()
     };
-    let status = if covered == 0 {
-        t!("audio_empty_hint").into_owned()
-    } else if covered < range.len() {
+    let listening = plot.playout.as_ref().and_then(|mode| mode.active());
+    let status = if covered < range.len() {
         let gap = (range.len() - covered) as f64 * 1000. / rate;
-        t!("audio_gap_hint", duration = gap : {:.2}).into_owned()
+        let filled = plot.synthesized_samples() as f64 * 1000. / rate;
+        if filled > 0. {
+            t!("audio_conceal_active", gap = gap : {:.2}, filled = filled : {:.2}).into_owned()
+        } else if listening.is_some_and(|audio| audio.has_replacement(range.clone())) {
+            t!("audio_conceal_partial", gap = gap : {:.2}).into_owned()
+        } else if covered == 0 {
+            t!("audio_empty_hint").into_owned()
+        } else {
+            t!("audio_gap_hint", duration = gap : {:.2}).into_owned()
+        }
     } else {
         String::new()
     };
@@ -395,7 +403,7 @@ pub(super) fn transport(
     let play = playback_controls(
         services,
         context,
-        covered > 0 && context.channel.is_some(),
+        plot.can_listen() && context.channel.is_some(),
         selected,
         single_keys,
         tools,
@@ -452,6 +460,25 @@ pub(super) fn transport(
         .whitespace_nowrap()
         .when(tools.narrow(), |row| row.flex_wrap())
         .child(play)
+        .when_some(plot.playout.as_ref(), |row, mode| {
+            let owner = Arc::downgrade(data);
+            let label = if mode.preparing() {
+                t!("audio_conceal_cancel")
+            } else {
+                t!("audio_conceal")
+            };
+            row.child(crate::components::toggle(
+                context_button(services, "context-conceal", move |state, cx| {
+                    if state.owns_window(&owner, cx) {
+                        state.toggle_concealment(cx);
+                    }
+                })
+                .label(label)
+                .tooltip(t!("audio_conceal_hint"))
+                .ghost(),
+                listening.is_some(),
+            ))
+        })
         .when(!tools.narrow(), |row| row.child(divider()))
         .child(regions)
         .child(div().flex_1())
@@ -520,6 +547,26 @@ pub(super) fn transport(
                         )
                     }),
             )
+            .when_some(
+                plot.playout.as_ref().and_then(|mode| mode.error()),
+                |el, error| {
+                    el.child(
+                        div().text_color(colors::danger()).child(
+                            t!("audio_conceal_failed", reason = error.to_string()).into_owned(),
+                        ),
+                    )
+                },
+            )
+            .when_some(
+                listening.and_then(|data| data.first_failure()),
+                |el, (id, _)| {
+                    el.child(
+                        div()
+                            .text_color(colors::warning())
+                            .child(t!("audio_conceal_skipped", id = id.0).into_owned()),
+                    )
+                },
+            )
             .when_some(context.playback_error.as_ref(), |el, error| {
                 el.child(
                     div()
@@ -539,9 +586,14 @@ mod tests {
     fn playback_regions_never_cross_a_missing_packet_or_hidden_edge() {
         let session =
             analyzer_inputs::Inputs::from_bytes("test.aac", DEMO_AAC_ADTS.into(), None).unwrap();
-        let mut data =
-            analyze_audio_context(crate::playback(), &session, FrameId(1), 1, &false.into())
-                .unwrap();
+        let mut data = analyze_audio_context(
+            crate::playback().audio(),
+            &session,
+            FrameId(1),
+            1,
+            &false.into(),
+        )
+        .unwrap();
         assert_eq!(
             nearby(&data, FrameId(1), 0..data.samples(), false),
             Some(1024..2048)

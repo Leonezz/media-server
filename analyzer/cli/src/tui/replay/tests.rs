@@ -384,6 +384,36 @@ fn audio_sample_and_spectrum_bin_are_distinct_channel_scoped_requests() {
 
 #[cfg(feature = "deep-analysis")]
 #[test]
+fn programme_and_dependents_survive_shell_and_plan_replay() {
+    use analyzer_playback::AudioProgram;
+    let path = Path::new("../decode/tests/programs.eac3");
+    let session = Inputs::open_file(path).unwrap();
+    let (mut engine, _) = WorkspaceEngine::new(vec![(
+        "programs.eac3".into(),
+        Some(path.to_owned()),
+        session,
+    )]);
+    engine.reduce(AppCommand::OpenInView {
+        view: AnalysisView::Audio,
+        anchor: Anchor::Frame(FrameId(0)),
+    });
+    engine.reduce(AppCommand::SetAudioProgram(Some(AudioProgram::Complete(1))));
+    let (recipe, sample) = check(Replay {
+        audio: Some(analyzer_tui::AudioCursor {
+            channel: 2,
+            sample: Some(398),
+            bin: None,
+        }),
+        ..replay(engine.active_tab())
+    });
+    assert!(recipe.command.contains("--with-dependents"));
+    assert_eq!(sample["data"]["pcm_scope"]["independent_substream"], 1);
+    assert_eq!(sample["data"]["channels"][0]["speaker"], "BR");
+    assert!((sample["data"]["value"].as_f64().unwrap() - 0.1246376).abs() < 0.0004);
+}
+
+#[cfg(feature = "deep-analysis")]
+#[test]
 fn shorter_audio_frames_do_not_reuse_hidden_samples_or_bins() {
     let mut engine = engine().with_playback(analyzer_decode::playback());
     engine.reduce(AppCommand::OpenInView {

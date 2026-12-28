@@ -4,8 +4,13 @@
 mod channel;
 mod coupling;
 mod extensions;
+mod inspection;
+
+use inspection::BlockConfig;
+pub use inspection::RawInspector;
 
 pub use coupling::{CouplingEvidence, CouplingPoint, CouplingTarget};
+pub use extensions::{ExtensionPayload, ExtensionType, spatial};
 
 use std::ops::Range;
 
@@ -17,7 +22,7 @@ use super::{ChannelEvidence, DecodeError, Decoder, checksum::Checksum, sbr};
 use crate::{
     errors::AACCodecError,
     mpeg4_configuration::program_config_element::ProgramConfigElement,
-    raw_data_block::{LcConfig, RawDataBlockUnit},
+    raw_data_block::{AacCoreConfig, ElementKind as Kind, LowDelayProfile, RawDataBlockUnit},
 };
 use channel::WindowInfo;
 
@@ -26,7 +31,7 @@ use channel::WindowInfo;
 pub(super) struct Input<'a> {
     pub(super) pos: usize,
     pub(super) limit: usize,
-    pub(super) config: LcConfig,
+    pub(super) config: AacCoreConfig,
     pub(super) history: sbr::History<'a>,
     pub(super) data: &'a [u8],
 }
@@ -34,11 +39,20 @@ pub(super) struct Input<'a> {
 impl Input<'_> {
     pub(super) fn lookahead(&self) -> u32 {
         let offset = self.pos / 8;
-        u32::from_be_bytes(
+        let word = u32::from_be_bytes(
             self.data[offset..offset + 4]
                 .try_into()
                 .expect("padded input"),
-        ) << (self.pos % 8)
+        ) << (self.pos % 8);
+        // A short prefix must give the same diagnostic regardless of the
+        // following extension or ER alignment. Actual reads still reserve
+        // the full codeword within the current bound.
+        let remaining = self.limit.saturating_sub(self.pos);
+        if remaining >= u32::BITS as usize {
+            word
+        } else {
+            word & !(u32::MAX >> remaining)
+        }
     }
 
     pub(super) fn bits(
@@ -96,6 +110,7 @@ impl Input<'_> {
         labels: &[T],
     ) -> Result<T, DecodeError> {
         debug_assert_eq!(labels.len(), 1 << width);
+        self.reserve(b, field, width as usize)?;
         let value = b.try_map_bits(field, width, |v| Ok::<_, DecodeError>(labels[v as usize]))?;
         self.pos += width as usize;
         Ok(value)
@@ -127,71 +142,11 @@ impl Input<'_> {
     }
 }
 
-/// 3-bit syntactic element identifier (id_syn_ele) in raw_data_block().
-#[derive(Clone, Copy, Debug, PartialEq, Eq, InspectLabel)]
-#[inspect(
-    table = "aac.id_syn_ele",
-    spec = media_standards::ISO_14496_3_2019,
-    clause = "4.4.2.1"
-)]
-enum Kind {
-    /// Single channel element (ID_SCE).
-    #[inspect(value = 0, label = "SCE")]
-    Single,
-    /// Channel pair element (ID_CPE).
-    #[inspect(value = 1, label = "CPE")]
-    Pair,
-    /// Coupling channel element (ID_CCE).
-    #[inspect(value = 2, label = "CCE")]
-    Coupling,
-    /// Low-frequency enhancement channel element (ID_LFE).
-    #[inspect(value = 3, label = "LFE")]
-    LowFrequency,
-    /// Data stream element (ID_DSE).
-    #[inspect(value = 4, label = "DSE")]
-    Data,
-    /// Program config element (ID_PCE).
-    #[inspect(value = 5, label = "PCE")]
-    ProgramConfig,
-    /// Fill element (ID_FIL).
-    #[inspect(value = 6, label = "FIL")]
-    Fill,
-    /// Raw data block terminator (ID_END).
-    #[inspect(value = 7, label = "END")]
-    End,
-}
-
 use Kind::{LowFrequency, Pair, Single};
-
-impl Kind {
-    const ALL: [Self; 8] = [
-        Single,
-        Pair,
-        Self::Coupling,
-        LowFrequency,
-        Self::Data,
-        Self::ProgramConfig,
-        Self::Fill,
-        Self::End,
-    ];
-
-    fn name(self) -> &'static str {
-        match self {
-            Single => "SCE",
-            Pair => "CPE",
-            LowFrequency => "LFE",
-            Self::Coupling => "CCE",
-            Self::Data => "DSE",
-            Self::ProgramConfig => "PCE",
-            Self::Fill => "FIL",
-            Self::End => "END",
-        }
-    }
-}
 
 struct Element {
     kind: Kind,
-    tag: u8,
+    tag: Option<u8>,
     header: Range<usize>,
     shared: Option<WindowInfo>,
 }
@@ -206,7 +161,7 @@ struct Element {
 )]
 #[wire_scope(
     element,
-    doc = "One syntactic element (id_syn_ele and its body) in raw_data_block()."
+    doc = "One syntactic element. Its kind is signalled by id_syn_ele or implied by the ER configuration."
 )]
 #[wire_scope(
     single_channel_element,
@@ -255,21 +210,27 @@ struct Element {
     common_window,
     doc = "1-bit CPE flag indicating both channels share one ics_info() and optional M/S stereo mask."
 )]
+#[wire_scope(
+    ld_sbr_data,
+    doc = "One low-delay SBR payload following the ordered core elements."
+)]
 #[wire_transient(
     byte_alignment,
     binary,
-    doc = "Zero-to-seven alignment bits padding raw_data_block() to an octet boundary after ID_END."
+    doc = "Zero-to-seven alignment bits after the final element or ID_END."
 )]
 #[wire_transient(
     trailing_data,
     hex,
     constraint = "4.4.2.1",
-    note = "An exact raw_data_block() must end after ID_END and byte_alignment.",
-    doc = "Unexpected trailing byte detected past ID_END byte alignment in an exact raw_data_block()."
+    note = "An exact raw_data_block() must end after byte_alignment.",
+    doc = "Unexpected trailing byte detected past byte alignment in an exact raw_data_block()."
 )]
 pub struct RawDataBlock {
     #[wire(skip)]
     pub first_element: &'static str,
+    #[wire(skip)]
+    pub extensions: Vec<ExtensionPayload>,
     #[wire(skip)]
     pub(super) channels: Vec<ChannelEvidence>,
     #[wire(skip)]
@@ -280,14 +241,17 @@ pub struct RawDataBlock {
     pub pending_sbr: Vec<sbr::PendingSbr>,
 }
 
-impl WireInspectWith<LcConfig> for RawDataBlock {
+impl WireInspectWith<AacCoreConfig> for RawDataBlock {
     type Error = DecodeError;
     const SCHEMA: &'static StructSchema = &RawDataBlockUnit::SCHEMA;
 
-    fn decode_wire_with<C: ByteCursor>(c: &mut C, config: LcConfig) -> Result<Self, DecodeError> {
+    fn decode_wire_with<C: ByteCursor>(
+        c: &mut C,
+        config: AacCoreConfig,
+    ) -> Result<Self, DecodeError> {
         Self::parse(
             c,
-            config,
+            config.into(),
             sbr::History::Rendered(&[], sbr::SbrStartup::UseCore),
             None,
         )
@@ -301,7 +265,10 @@ impl WireInspectWith<&Decoder> for RawDataBlock {
     fn decode_wire_with<C: ByteCursor>(c: &mut C, decoder: &Decoder) -> Result<Self, DecodeError> {
         Self::parse(
             c,
-            decoder.config,
+            BlockConfig {
+                core: decoder.config,
+                spatial: decoder.spatial.as_ref().map(|state| &state.history),
+            },
             sbr::History::Rendered(&decoder.sbr, decoder.sbr_startup),
             None,
         )
@@ -309,13 +276,23 @@ impl WireInspectWith<&Decoder> for RawDataBlock {
 }
 
 impl RawDataBlock {
+    /// Whether earlier packets could supply missing LD-MPS indices.
+    /// The transmitted syntax remains inspectable even at a run boundary.
+    pub(in crate::decode) fn needs_spatial_history(&self) -> bool {
+        self.extensions
+            .iter()
+            .filter_map(|e| e.ld_spatial.as_ref()?.spatial_frame.as_ref())
+            .any(spatial::SpatialFrame::needs_history)
+    }
+
     pub(super) fn parse(
         c: &mut impl ByteCursor,
-        config: LcConfig,
+        frame: BlockConfig<'_>,
         history: sbr::History<'_>,
         crc: Option<&mut Checksum>,
     ) -> Result<Self, DecodeError> {
         let bytes = c.remaining();
+        let config = frame.core;
         // ISO/IEC 14496-3 §4.5.3. A decoder buffer can hold 6144 bits
         // per channel. Bound the lookahead copy and all element loops.
         let limit = 768 * config.channels();
@@ -325,7 +302,7 @@ impl RawDataBlock {
         let mut probe = vec![0u8; bytes + 4];
         c.peek_up_to(&mut probe[..bytes]);
         c.msb_bits(RawDataBlockUnit::F.elements, bytes, |b| {
-            Self::parse_bits(b, config, history, &probe, true, crc)
+            Self::parse_bits(b, frame, history, &probe, true, crc)
         })
     }
 
@@ -333,7 +310,7 @@ impl RawDataBlock {
     /// integral number of bytes ending at ID_END and its alignment.
     pub(super) fn parse_adts_prefix(
         c: &mut impl ByteCursor,
-        config: LcConfig,
+        config: AacCoreConfig,
         history: sbr::History<'_>,
     ) -> Result<Self, DecodeError> {
         // aac_frame_length is a 13-bit count, including the ADTS header.
@@ -342,18 +319,19 @@ impl RawDataBlock {
         let mut probe = vec![0u8; bytes + 4];
         c.peek_up_to(&mut probe[..bytes]);
         c.msb_prefix::<MAX, _, _, _, _>(RawDataBlockUnit::F.elements, |b| {
-            Self::parse_bits(b, config, history, &probe, false, None)
+            Self::parse_bits(b, config.into(), history, &probe, false, None)
         })
     }
 
     fn parse_bits(
         b: &mut impl BitCursor,
-        config: LcConfig,
+        frame: BlockConfig<'_>,
         history: sbr::History<'_>,
         probe: &[u8],
         exact: bool,
         mut crc: Option<&mut Checksum>,
     ) -> Result<Self, DecodeError> {
+        let config = frame.core;
         let bytes = probe.len() - 4;
         let mut input = Input {
             pos: 0,
@@ -364,6 +342,7 @@ impl RawDataBlock {
         };
         let mut block = Self {
             first_element: "",
+            extensions: Vec::new(),
             channels: Vec::with_capacity(config.channels()),
             coupling: Vec::new(),
             sbr: Vec::new(),
@@ -373,10 +352,24 @@ impl RawDataBlock {
         let mut preceding = None;
         let f = &Self::F;
         for index in 0.. {
+            // An ER raw data block has neither id_syn_ele nor ID_END.
+            // Its validated configuration supplies exactly one ordered
+            // element for each channel group (ISO/IEC 14496-3 §4.4.2).
+            let implied = if config.low_delay().is_some() {
+                let Some(kind) = config.ordered_element(index as usize) else {
+                    break;
+                };
+                Some(kind)
+            } else {
+                None
+            };
             let done = b.scope_indexed(f.element, index, |b| {
                 let start = input.pos;
                 let last = preceding.take();
-                let kind = input.labeled(b, f.id_syn_ele, 3, &Kind::ALL)?;
+                let kind = match implied {
+                    Some(kind) => kind,
+                    None => input.labeled(b, f.id_syn_ele, 3, &Kind::ALL)?,
+                };
                 if index == 0 {
                     block.first_element = kind.name();
                 }
@@ -481,6 +474,21 @@ impl RawDataBlock {
                 break;
             }
         }
+        if config.low_delay().is_some() {
+            // ER AAC-ELD has no FIL wrapper. Complete the entire ordered
+            // core first, then read one SBR payload per non-LFE element.
+            for (index, element) in config.ld_sbr_elements().enumerate() {
+                let packets = b.scope_indexed(f.ld_sbr_data, index as u32, |b| {
+                    sbr::read_low_delay(b, &mut input, element)
+                })?;
+                block.sbr.extend(packets);
+            }
+            let spatial = config.spatial().map(|config| spatial::Context {
+                config,
+                history: frame.spatial,
+            });
+            extensions::ordered_tail(b, &mut input, bytes * 8, spatial, &mut block)?;
+        }
         input.align(b)?;
         let limit = 768 * config.channels();
         if input.pos / 8 > limit {
@@ -509,9 +517,15 @@ impl RawDataBlock {
     ) -> Result<u8, DecodeError> {
         let f = &Self::F;
         let config = input.config;
-        let tag = input.read(b, f.element_instance_tag, 4)?;
-        let Some(first) = config.channel(audio_index, kind as u8, tag) else {
-            let field = if config.layout() == 0 {
+        let tag_start = input.pos;
+        let eld = config.low_delay() == Some(LowDelayProfile::Eld);
+        let tag = if eld {
+            None
+        } else {
+            Some(input.read(b, f.element_instance_tag, 4)?)
+        };
+        let Some(first) = config.channel(audio_index, kind, tag) else {
+            let field = if config.layout() == 0 || config.low_delay().is_some() {
                 f.element_instance_tag
             } else {
                 f.id_syn_ele
@@ -524,14 +538,16 @@ impl RawDataBlock {
                 },
             ));
         };
-        if self
-            .channels
-            .iter()
-            .any(|ch| ch.element == kind.name() && ch.tag == tag)
+        if let Some(tag) = tag
+            && self
+                .channels
+                .iter()
+                .any(|ch| ch.element == kind.name() && ch.tag == Some(tag))
         {
-            return Err(input.invalid(b, f.element_instance_tag, start + 3, tag));
+            return Err(input.invalid(b, f.element_instance_tag, tag_start, tag));
         }
-        let shared = if kind == Pair && input.flag(b, f.common_window)? {
+        // The ELD pair always starts with shared ICS information.
+        let shared = if kind == Pair && (eld || input.flag(b, f.common_window)?) {
             Some(WindowInfo::read_shared(b, input, config)?)
         } else {
             None

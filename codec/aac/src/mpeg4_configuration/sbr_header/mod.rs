@@ -1,3 +1,5 @@
+mod bands;
+pub use bands::SbrBands;
 pub mod reader;
 pub mod writer;
 
@@ -8,8 +10,17 @@ pub mod writer;
     syntax = "4.4.2.8",
     semantics = "4.5.2.8"
 )]
+#[wire_transient(
+    bs_header_extra_1,
+    doc = "Presence of the frequency-scale and noise overrides."
+)]
+#[wire_transient(
+    bs_header_extra_2,
+    doc = "Presence of the limiter and smoothing overrides."
+)]
 pub struct SbrHeader {
-    /// 1-bit envelope amplitude resolution selector: 1 for 1.5 dB steps, 0 for 3.0 dB steps (overridden to 1.5 dB for single-envelope FIXFIX frames).
+    /// True selects coarse 3 dB envelopes. A single FIXFIX envelope
+    /// uses 1.5 dB steps in ordinary SBR and signals its own choice in ELD.
     pub bs_amp_res: bool, // 1 bit
     /// 4-bit index into the sampling-rate-dependent SBR start frequency offset table (k0).
     #[wire(clause = "4.6.18.3")]
@@ -22,18 +33,10 @@ pub struct SbrHeader {
     pub bs_xover_band: u8, // 3 bits
     /// 2-bit reserved field in sbr_header().
     pub bs_reserved: u8, // 2 bits
-    /// 1-bit flag indicating that frequency-scale and noise-band overrides (extra1) follow.
-    bs_header_extra_1: bool, // 1 bit
-    /// 1-bit flag indicating that limiter, interpolation, and smoothing overrides (extra2) follow.
-    bs_header_extra_2: bool, // 1 bit
-    // if bs_header_extra_1 {
-    /// Optional frequency-scale and noise-band header parameters (present when bs_header_extra_1 is 1).
+    /// Frequency-scale and noise-band header parameters.
     pub extra1: Option<BsHeaderExtra1>,
-    // }
-    // if bs_header_extra_2 {
-    /// Optional limiter, interpolation, and smoothing header parameters (present when bs_header_extra_2 is 1).
+    /// Limiter, interpolation and smoothing parameters.
     pub extra2: Option<BsHeaderExtra2>,
-    // }
 }
 
 /// Optional first extension block of sbr_header() overriding frequency-table scaling and noise-floor resolution.
@@ -71,4 +74,27 @@ pub struct BsHeaderExtra2 {
     pub bs_interpol_freq: bool, // 1 bit
     /// 1-bit flag disabling (1) or enabling 4-tap (0) temporal smoothing of SBR gain and noise.
     pub bs_smoothing_mode: bool, // 1 bit
+}
+
+impl SbrHeader {
+    /// Public fields may also come from in-memory edits. Share the wire
+    /// limits with the synthesis tables before indexing or writing.
+    pub(super) fn validate(&self) -> crate::errors::AACCodecResult<()> {
+        if self.bs_start_freq > 15
+            || self.bs_stop_freq > 15
+            || self.bs_xover_band > 7
+            || self.bs_reserved > 3
+            || self
+                .extra1
+                .is_some_and(|v| v.bs_freq_scale > 3 || v.bs_noise_bands > 3)
+            || self
+                .extra2
+                .is_some_and(|v| v.bs_limiter_bands > 3 || v.bs_limiter_gains > 3)
+        {
+            return Err(crate::errors::AACCodecError::InvalidSyntax(
+                "SBR header field exceeds its bit width",
+            ));
+        }
+        Ok(())
+    }
 }

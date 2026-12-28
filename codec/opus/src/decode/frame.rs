@@ -4,7 +4,10 @@ use std::{f32::consts::FRAC_PI_2, ops::Range};
 use wire_codec::{ArithmeticTrace, WireSchema};
 
 use super::{
-    CeltTrace, DecodeError, SilkTrace, celt::CeltDecoder, range::RangeDecoder, silk::SilkDecoder,
+    CeltTrace, DecodeError, FrameMode, SilkTrace,
+    celt::CeltDecoder,
+    range::RangeDecoder,
+    silk::{RedundantAudio, SilkDecoder},
 };
 use crate::toc::{OpusBandwidth, OpusFrameDuration, OpusMode, OpusToc, OpusTocConfig};
 
@@ -105,6 +108,7 @@ pub struct FrameEvidence {
 }
 
 pub(super) struct Frame {
+    pub recovered: Option<RedundantAudio>,
     pub pcm: Vec<f32>,
     pub entropy: Entropy,
     pub silk: Option<SilkTrace>,
@@ -179,7 +183,7 @@ impl Stream {
         config: OpusTocConfig,
         coded: usize,
         channels: usize,
-        evidence: bool,
+        mut request: FrameMode,
         trace: Option<&mut ArithmeticTrace>,
     ) -> Result<Frame, DecodeError> {
         if bytes.len() <= 1 {
@@ -188,25 +192,65 @@ impl Stream {
             return Err(DecodeError::NoAudio);
         }
         let mode = config.mode();
-        let mut rd = RangeDecoder::new(bytes);
-        if trace.is_some() {
-            rd.trace();
+        if let FrameMode::AfterLoss(duration) = request {
+            // RFC 6716 §4.2.5. The LBRR clock is the *carrier frame's*
+            // clock. A duration switch can leave a hole or cover earlier
+            // audio. Never reuse high-band overlap across a missing packet.
+            if mode != OpusMode::SilkOnly
+                || config.frame_duration().samples_48k() != duration.samples_48k()
+                || self.previous.is_some_and(|m| m != OpusMode::SilkOnly)
+                || self.trailing_redundancy
+            {
+                *self = Self::default();
+                request = FrameMode::Pcm;
+            } else {
+                self.celt = CeltDecoder::default();
+                self.previous = None;
+            }
         }
+        let evidence = matches!(request, FrameMode::Evidence);
+        let start_range = || {
+            let mut rd = RangeDecoder::new(bytes);
+            if trace.is_some() {
+                rd.trace();
+            }
+            rd
+        };
+        let mut rd = start_range();
         let mut redundant = None;
         let result = (|| {
             let mut silk = None;
+            let mut recovered = None;
             let mut celt = None;
             let mut pcm = Vec::new();
             if mode != OpusMode::CeltOnly {
                 if self.previous == Some(OpusMode::CeltOnly) {
                     self.silk = SilkDecoder::default();
                 }
-                let (low, info) = self
+                let mut low = self
                     .silk
-                    .decode_to(&mut rd, config, coded, channels, evidence)?;
-                pcm = low;
-                silk = info;
+                    .decode_to(&mut rd, config, coded, channels, request)?;
                 redundant = redundancy(&mut rd, mode)?;
+                if low.recovered.is_some()
+                    && redundant
+                        .as_ref()
+                        .is_some_and(|r| r.position == TransitionPosition::Beginning)
+                {
+                    // RFC 6716 §4.5.1 signals a preceding CELT-only frame
+                    // *after* the LP data. Discard the speculative history
+                    // and run that layer once from the same cold state as
+                    // lost() + decode(). A trailing switch protects no
+                    // part of the preceding packet and needs no replay.
+                    self.silk = SilkDecoder::default();
+                    rd = start_range();
+                    low = self
+                        .silk
+                        .decode_to(&mut rd, config, coded, channels, FrameMode::Pcm)?;
+                    redundant = redundancy(&mut rd, mode)?;
+                }
+                pcm = low.pcm;
+                silk = low.trace;
+                recovered = low.recovered;
             }
 
             // The leading redundant frame uses the *old* CELT state. The
@@ -280,6 +324,7 @@ impl Stream {
             }
             self.previous = Some(mode);
             Ok(Frame {
+                recovered,
                 pcm,
                 silk,
                 celt,

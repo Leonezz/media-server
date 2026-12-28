@@ -1,17 +1,20 @@
 //! A Layer III access unit borrows bytes from earlier physical frames. The
 //! reservoir and the synthesis filter bank have distinct seek requirements.
+mod history;
+
 use std::{ops::Range, sync::Arc};
 
 use analyzer_core::{AnalysisSession, FrameId, InspectView, SubUnit};
 use analyzer_inputs::{codecs::MP3_ID, effective_audio_config, units};
 use analyzer_playback::{
-    AudioDecoder, AudioOrigin, AudioProbe, AudioPurpose, AudioRegion, AudioSeries, ChannelLayout,
-    DecodeError, DecodeResult, DecodedAudioChunk, FrameError, Speaker,
+    AudioChannels, AudioDecoder, AudioOrigin, AudioProbe, AudioPurpose, AudioRegion, AudioSeries,
+    AudioSynthesis, ChannelLayout, DecodeError, DecodeResult, DecodedAudioChunk, FrameError,
+    Speaker,
 };
 use codec_common::audio::AudioConfig;
 use codec_mp3::{
     BlockType, ChannelMode, Mp3Config, Mp3Frame, Window,
-    decode::{BandEvidence, DecodedFrame, Decoder, SourceSegment},
+    decode::{BandEvidence, ChannelEvidence, DecodedFrame, Decoder, GranuleWindow, SourceSegment},
 };
 use wire_codec::{InspectFocus, WireDecode, WireInspect};
 
@@ -22,7 +25,13 @@ use crate::{
 
 #[derive(Default)]
 pub struct Mp3Decoder {
-    active: Option<(Position, Mp3Config, Box<Decoder>)>,
+    active: Option<(Position, Mp3Config, Stream)>,
+}
+
+#[derive(Default)]
+struct Stream {
+    decoder: Box<Decoder>,
+    history: history::History,
 }
 
 fn read(access: &Access<'_>) -> Result<Mp3Frame, AudioIssue> {
@@ -40,12 +49,12 @@ fn start(
     access: &Access<'_>,
     target: &Mp3Frame,
     cancelled: &mut dyn FnMut() -> bool,
-) -> Result<Box<Decoder>, AudioIssue> {
-    let mut decoder = Box::<Decoder>::default();
+) -> Result<Stream, AudioIssue> {
+    let mut stream = Stream::default();
     // Two granules cover hybrid overlap and all synthesis delay lines. The
     // earliest granule can itself borrow data. Extend the scan by the actual
     // byte deficit, including VBR frames with only a few usable bytes.
-    let warm = 1152 / target.config().samples_per_frame() as usize;
+    let warm = history::warmup(target.config());
     let mut needed = usize::from(target.side_info.main_data_begin);
     let mut history = Vec::new();
     while history.len() < warm || needed > 0 {
@@ -67,12 +76,15 @@ fn start(
         check(cancelled)?;
         let failed = |e| AudioIssue::from(e).preroll(record, "mp3.preroll");
         if i >= warm {
-            decoder.prime(frame).map_err(failed)?;
+            stream.decoder.prime(frame).map_err(failed)?;
         } else {
-            decoder.decode(frame).map_err(failed)?;
+            let output = stream.decoder.decode(frame).map_err(failed)?;
+            stream
+                .history
+                .remember(record.id, frame.config(), output.channels, output.sources);
         }
     }
-    Ok(decoder)
+    Ok(stream)
 }
 
 fn speakers(mode: ChannelMode) -> ChannelLayout {
@@ -135,7 +147,11 @@ fn probe(
     frame: &Mp3Frame,
     output: &DecodedFrame,
     layout: &ChannelLayout,
+    history: &history::History,
+    windows: &[GranuleWindow],
 ) -> Result<AudioProbe, AudioIssue> {
+    let channel_origins =
+        |ch: &ChannelEvidence| history::channel_origins(access, &output.sources, ch);
     let mut regions = Vec::with_capacity(output.channels.len());
     let mut end = 0;
     for ch in &output.channels {
@@ -153,7 +169,7 @@ fn probe(
             },
         };
         let bands = &ch.bands;
-        let start = usize::from(ch.granule) * 576;
+        let start = usize::from(ch.granule) * GranuleWindow::SAMPLES;
         end = end.max(ch.main_data_bits.end);
         let mut plots = vec![
             series("Scalefactor", "index", bands, |b| f32::from(b.scalefactor)),
@@ -178,28 +194,67 @@ fn probe(
                 u8::from(b.intensity).into()
             }));
         }
+        let (sources, reused) = channel_origins(ch)?;
         regions.push(AudioRegion {
+            channels: AudioChannels::Output(usize::from(ch.channel)),
             label: format!(
                 "Granule {} · {}",
                 ch.granule,
                 layout.label(usize::from(ch.channel))
             ),
-            samples: start..start + 576,
+            samples: start..start + GranuleWindow::SAMPLES,
             fields: vec![
                 ("Window", window.into()),
                 ("part2_3_length", format!("{} bits", g.part2_3_length)),
                 ("Scalefactors", format!("{} bits", ch.part2_bits)),
+                ("Reused scalefactors", format!("{reused} bits")),
                 ("Huffman data", format!("{} bits", ch.huffman_bits)),
                 ("Stuffing", format!("{} bits", ch.stuffing_bits)),
                 ("global_gain", g.global_gain.to_string()),
                 ("big_values", g.big_values.to_string()),
                 ("Nonzero lines", ch.nonzero_lines.to_string()),
             ],
-            sources: origins(access, &output.sources, ch.main_data_bits.clone())?,
+            sources,
             series: plots,
         });
     }
+    // The two coded spectra may also contribute to both outputs. Keep the
+    // original per-channel plots and reservoir fragments independently
+    // addressable. Do not join physical ranges across a reservoir boundary.
+    if layout.len() == 2 {
+        for pair in output.channels.as_chunks::<2>().0 {
+            let Some(reason) = history::sharing(pair) else {
+                continue;
+            };
+            let start = usize::from(pair[0].granule) * GranuleWindow::SAMPLES;
+            let mut sources = Vec::new();
+            for ch in pair {
+                let (origins, _) = channel_origins(ch)?;
+                sources.extend(origins);
+            }
+            regions.push(AudioRegion {
+                channels: AudioChannels::routed(
+                    pair.iter().map(|ch| usize::from(ch.channel)),
+                    reason,
+                ),
+                samples: start..start + GranuleWindow::SAMPLES,
+                label: format!("Granule {} · {}", pair[0].granule, reason.label()),
+                fields: vec![(
+                    "Contribution",
+                    "Both coded channels contribute to stereo reconstruction".into(),
+                )],
+                sources,
+                series: Vec::new(),
+            });
+        }
+    }
     Ok(AudioProbe {
+        truncated: false,
+        windows: history.windows(access, output, windows, layout.len())?,
+        synthesis: Some(AudioSynthesis {
+            transform: "Hybrid IMDCT, overlap-add and polyphase synthesis",
+            history: "The first 480 samples of a granule can use two prior granules, the last 96 use at most one. Each includes its own reservoir fragments.",
+        }),
         title: "MPEG Audio Layer III",
         fields: vec![
             (
@@ -244,20 +299,25 @@ impl AudioDecoder for Mp3Decoder {
             check(cancelled)?;
             let access = Access::new(session, record, MP3_ID)?;
             let frame = read(&access)?;
-            let mut decoder = match previous {
-                Some((pos, cfg, decoder)) if cfg == frame.config() && access.follows(pos) => {
-                    decoder
-                }
+            let mut stream = match previous {
+                Some((pos, cfg, stream)) if cfg == frame.config() && access.follows(pos) => stream,
                 _ => start(&access, &frame, cancelled)?,
             };
             check(cancelled)?;
-            let output = decoder.decode(&frame)?;
             let layout = speakers(frame.header.channel_mode);
-            let probe = (purpose == AudioPurpose::Analysis)
-                .then(|| probe(&access, &frame, &output, &layout).map(Arc::new))
-                .transpose()?;
+            let (output, probe) = if purpose == AudioPurpose::Analysis {
+                let (output, windows) = stream.decoder.decode_measured(&frame)?;
+                check(cancelled)?;
+                let detail = probe(&access, &frame, &output, &layout, &stream.history, &windows)?;
+                (output, Some(Arc::new(detail)))
+            } else {
+                (stream.decoder.decode(&frame)?, None)
+            };
             check(cancelled)?;
-            self.active = Some((access.position, frame.config(), decoder));
+            stream
+                .history
+                .remember(id, frame.config(), output.channels, output.sources);
+            self.active = Some((access.position, frame.config(), stream));
             Ok(DecodedAudioChunk {
                 gaps: Vec::new(),
                 layout,
@@ -290,9 +350,9 @@ pub(super) fn inspect_unit(
             let report = Mp3Frame::inspect_bytes(bytes);
             let frame = report.parsed?;
             let mut tree = report.tree;
-            let mut decoder = start(access, &frame, stop)?;
+            let mut stream = start(access, &frame, stop)?;
             check(stop)?;
-            let output = decoder.decode_inspected(&frame)?;
+            let output = stream.decoder.decode_inspected(&frame)?;
             let parent = tree
                 .find_by_path("main_data.main_data_and_ancillary")
                 .ok_or(AudioIssue::InvalidUnit)?

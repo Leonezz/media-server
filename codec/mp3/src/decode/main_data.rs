@@ -100,6 +100,9 @@ impl MainData {
             granule: gr as u8,
             channel: ch as u8,
             info,
+            side_info_bits: frame
+                .channel_side_bits(gr, ch)
+                .ok_or(DecodeError::InvalidFrame)?,
             part2_bits: 0,
             huffman_bits: 0,
             stuffing_bits: 0,

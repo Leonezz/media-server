@@ -44,6 +44,15 @@ impl<T, const LIMIT: usize, K> Default for Visible<T, LIMIT, K> {
 }
 
 impl<T, const LIMIT: usize, K: Copy + Eq + std::hash::Hash> Visible<T, LIMIT, K> {
+    /// A changed measurement mode invalidates both cached and in-flight
+    /// results. Keep the running request until its own completion arrives.
+    pub(crate) fn invalidate(&mut self) {
+        self.source = None;
+        if let Some(job) = &self.request {
+            job.stop.store(true, Ordering::Relaxed);
+        }
+    }
+
     /// Keep cached measurements across verified appends, including an
     /// in-flight decode, but never accept a result after a repair.
     pub(crate) fn missing(
