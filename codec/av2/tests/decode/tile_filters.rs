@@ -9,6 +9,23 @@ use codec_av2::{
 };
 use wire_codec::{BitHit, BitPos, SyntaxValue, WireEncode, WireInspect, WireInspectWith};
 
+// 96x96 ramp, --tile-rows=1 --num-tile-groups=2. Both axes end in a
+// partial 64x64 superblock. One group per row, two tiles per group.
+const PARTIAL_GROUPS: &[u8] = &[
+    0x01, 0x08, 0x0d, 0x04, 0x82, 0x0a, 0x66, 0xbf, 0x7c, 0x70, 0xe7, 0x77, 0x91, 0xba, 0x08, 0x80,
+    0x1f, 0x10, 0xf1, 0xf8, 0xc0, 0x08, 0x80, 0x0a, 0x00, 0x00, 0x00, 0x02, 0x93, 0xbf, 0xef, 0xc9,
+    0x02, 0xd7, 0x7d, 0x92, 0xf9, 0xc0, 0x02, 0x54, 0xcd, 0x03, 0x0d, 0xe9, 0xb6, 0xc0, 0x19, 0xe8,
+    0x1a, 0x10, 0x36, 0x0a, 0x00, 0x00, 0x00, 0x02, 0x56, 0x1d, 0x7b, 0x15, 0x09, 0x3b, 0x32, 0xfb,
+    0xf1, 0xc0, 0x02, 0xf7, 0xbd, 0xd9, 0x48, 0x96, 0x46, 0xbe, 0x38,
+];
+
+fn explicit_partial_groups() -> Vec<u8> {
+    let mut bytes = PARTIAL_GROUPS.to_vec();
+    // uniform_tile_spacing_flag=0 and two ns(2) codes for 1+1 SB.
+    bytes[18..20].copy_from_slice(&[0xf0, 0x38]);
+    bytes
+}
+
 // Monochrome, one group, two columns. The last two bits of byte 18 are the Y passes.
 const COLUMNS: &[u8] = &[
     0x01, 0x08, 0x0b, 0x04, 0x82, 0x04, 0x98, 0xff, 0xf8, 0xc3, 0xf7, 0x78, 0xc1, 0x10, 0x12, 0x10,
@@ -177,6 +194,14 @@ fn accepted() -> Vec<(Vec<u8>, &'static str)> {
         (change(ROWS, 18, 0x81), rows),
         (COLOR.to_vec(), color),
         (GROUPS.to_vec(), color),
+        (
+            PARTIAL_GROUPS.to_vec(),
+            "88a472be53d3dbb1b40f70bea11a250702496d8452ca98e766695bf6590ca679",
+        ),
+        (
+            explicit_partial_groups(),
+            "88a472be53d3dbb1b40f70bea11a250702496d8452ca98e766695bf6590ca679",
+        ),
         (isolated_chroma(0x40), color),
         (isolated_chroma(0x80), color),
         (
@@ -296,6 +321,48 @@ fn pixels(units: &[Av2TemporalUnit]) -> Vec<u8> {
         .iter()
         .flat_map(grain::visible_bytes)
         .collect()
+}
+
+#[test]
+fn partial_superblocks_keep_both_rows_and_columns_across_groups() {
+    use codec_av2::{assembly::Av2AssemblyError, errors::Av2CodecError, seq::Av2TileLayout};
+
+    let mut parser = Av2TemporalAssembler::default();
+    let mut feed = |bytes: &[u8]| {
+        let mut offset = 0;
+        for obu in Av2ObuStream::decode_exact(bytes).unwrap().obus {
+            let len = obu.encoded_len();
+            assert!(parser.push(offset, obu).unwrap().is_none());
+            offset += len;
+        }
+        parser.finish()
+    };
+    assert!(matches!(
+        feed(&PARTIAL_GROUPS[..48]),
+        Err(Av2CodecError::Assembly {
+            offset: 16,
+            problem: Av2AssemblyError::TileRange,
+        })
+    ));
+    for (bytes, uniform) in [
+        (PARTIAL_GROUPS.to_vec(), true),
+        (explicit_partial_groups(), false),
+    ] {
+        let unit = feed(&bytes).unwrap().unwrap();
+        let info = unit.frames()[0].info();
+        let tiles = info.tile_info.as_ref().unwrap();
+        assert_eq!((tiles.grid().columns(), tiles.grid().rows()), (2, 2));
+        assert_eq!(
+            matches!(tiles.layout, Some(Av2TileLayout::Uniform(_))),
+            uniform
+        );
+        assert_eq!(info.tile_groups.len(), 2);
+        for (group, start) in info.tile_groups.iter().zip([0, 2]) {
+            assert_eq!((group.tg_start, group.tg_end), (start, start + 1));
+            assert_eq!(group.tiles.len(), 2);
+        }
+        assert!(info.has_all_tiles());
+    }
 }
 
 #[test]

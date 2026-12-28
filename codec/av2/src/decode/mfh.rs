@@ -33,16 +33,14 @@ pub(super) fn inherited_size(frame: &Av2CodedFrame) -> Option<(u32, u32)> {
         .filter(|&s| s != (seq.prefix.max_frame_width(), seq.prefix.max_frame_height()))
 }
 
-/// §5.18.7.4 recalculates inherited uniform boundaries at the frame size.
-/// rav2d instead copies the starts at sequence maxima. A later frame may
-/// choose different dimensions, so make a split grid local from the first
-/// picture. A resized still also changes the sequence tile syntax itself.
-pub(super) fn local_tiles(frame: &Av2CodedFrame) -> Result<bool, DecodeError> {
+/// A still whose MFH size replaces the sequence maximum also changes
+/// the syntax of its sequence tile table. Only this case needs a copy
+/// of the original resolved layout in the projected frame header.
+pub(super) fn resized_still_tiles(frame: &Av2CodedFrame) -> bool {
     let seq = frame.config().syntax();
-    if seq.prefix.single_picture_header_flag {
-        return Ok(seq.sequence_tile_config.is_some() && inherited_size(frame).is_some());
-    }
-    Ok(seq.has_sequence_tile_splits()?)
+    seq.prefix.single_picture_header_flag
+        && seq.sequence_tile_config.is_some()
+        && inherited_size(frame).is_some()
 }
 
 fn frame_layout(
@@ -59,18 +57,10 @@ fn frame_layout(
         .coded_size(seq, selected(frame))
         .ok_or(DecodeError::MissingReference)?;
     let intra = info.prediction.is_none();
-    // rav2d forms uniform starts from whole sequence superblocks only.
-    // Use explicit frame widths for a last partial block that starts a
-    // tile of its own, or for a nonuniform layout.
-    let sb = seq.sequence_partition_config.superblock_size();
-    let whole = |length: u32| (length.next_multiple_of(8) / sb).max(1);
-    let grid = tiles.grid();
     if seq
         .sequence_tile_config
         .as_ref()
         .is_some_and(|cfg| matches!(cfg.layout, Av2TileLayout::Uniform(_)))
-        && u32::from(grid.columns()) <= whole(size.0)
-        && u32::from(grid.rows()) <= whole(size.1)
         && let Some(flags) = tiles.uniform_increments(seq, size, intra)?
     {
         if let Some(out) = output {
@@ -104,7 +94,7 @@ pub(super) fn check(frame: &Av2CodedFrame) -> Result<(), DecodeError> {
             .tile_info
             .as_ref()
             .is_some_and(|tiles| tiles.layout.is_none())
-        && local_tiles(frame)?
+        && resized_still_tiles(frame)
     {
         frame_layout(frame, None)?;
     }
@@ -127,10 +117,10 @@ pub(super) fn check(frame: &Av2CodedFrame) -> Result<(), DecodeError> {
 pub(super) fn verify(frame: &Av2CodedFrame, raw: &rav2d::Picture) -> Result<(), DecodeError> {
     use DecodeError::MultiFrameMismatch;
     let mfh = selected(frame);
-    if mfh.is_none() && !rewrite_segments(frame) && !local_tiles(frame)? {
+    let info = frame.info();
+    if mfh.is_none() && !rewrite_segments(frame) && info.tile_info.is_none() {
         return Ok(());
     }
-    let info = frame.info();
     let seq = frame.config().syntax();
     let hdr = raw
         .frame_hdr
@@ -266,13 +256,11 @@ fn rewrite_segments(frame: &Av2CodedFrame) -> bool {
 }
 
 #[cfg(feature = "decode")]
-pub(super) fn needs_reframe(frame: &Av2CodedFrame) -> Result<bool, DecodeError> {
-    Ok(
-        (frame.info().mfh_size_bit.is_some() && inherited_size(frame).is_some())
-            || frame.info().deblocking_from_end.is_some()
-            || rewrite_segments(frame)
-            || (frame.info().tile_reuse_from_end.is_some() && local_tiles(frame)?),
-    )
+pub(super) fn needs_reframe(frame: &Av2CodedFrame) -> bool {
+    (frame.info().mfh_size_bit.is_some() && inherited_size(frame).is_some())
+        || frame.info().deblocking_from_end.is_some()
+        || rewrite_segments(frame)
+        || (frame.info().tile_reuse_from_end.is_some() && resized_still_tiles(frame))
 }
 
 #[cfg(feature = "decode")]
@@ -286,7 +274,7 @@ pub(super) fn write_tiles(
     let Some(distance) = info.tile_reuse_from_end else {
         return Ok(());
     };
-    if !local_tiles(frame)? {
+    if !resized_still_tiles(frame) {
         return Ok(());
     }
     let position = end

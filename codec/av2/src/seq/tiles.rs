@@ -316,13 +316,6 @@ impl super::Av2SequenceHeader {
         TileParams::new(&self.prefix, size, sb, sb)
     }
 
-    pub(crate) fn has_sequence_tile_splits(&self) -> Av2CodecResult<bool> {
-        let Some(config) = &self.sequence_tile_config else {
-            return Ok(false);
-        };
-        Ok(self.sequence_tiles()?.grid(&config.layout).tile_count() > 1)
-    }
-
     fn reusable_tiles(&self, frame: TileParams) -> Av2CodecResult<Option<Av2TileGrid>> {
         let Some(config) = &self.sequence_tile_config else {
             return Ok(None);

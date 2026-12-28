@@ -102,7 +102,7 @@ fn backend_sequence(frame: &Av2CodedFrame) -> Result<Option<mlayer::Sequence>, D
     let hint_width = needs_hint_width(seq);
     let single_size = mfh::inherited_size(frame).filter(|_| seq.prefix.single_picture_header_flag);
     let fixed_table = mfh::fixed_table(seq);
-    let local_tiles = mfh::local_tiles(frame)?;
+    let local_tiles = mfh::resized_still_tiles(frame);
     let mono_restoration = seq.sequence_filter_config.lr_tools_disable.filter(|tools| {
         seq.prefix.chroma_format_idc == Av2ChromaFormat::Monochrome && !tools.chroma_nonsep_disabled
     });
@@ -566,7 +566,7 @@ pub(super) fn annex_b(
     });
     let joined = (frame.info().tile_groups.len() > 1
         || frame.info().open_import_bits.is_some()
-        || mfh::needs_reframe(frame)?
+        || mfh::needs_reframe(frame)
         || needs_hint_change(frame, hint)
         || frame
             .info()
@@ -635,7 +635,7 @@ pub(super) fn check_backend_references(
         && seq.prefix.max_mlayer_id == 0
         && tip.is_none()
         && info.open_import_bits.is_none()
-        && !mfh::needs_reframe(frame)?
+        && !mfh::needs_reframe(frame)
         && !needs_hint_change(frame, hint)
         && info.global_motion.is_none()
         && info.switch_header.is_none()

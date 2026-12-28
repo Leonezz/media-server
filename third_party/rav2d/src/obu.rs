@@ -72,10 +72,31 @@ fn parse_seg_info(seg: &mut SegmentationDataSet, gb: &mut GetBits, n_seg: usize)
     }
 }
 
+/// §§5.18.7.3–5. Complete sequence superblocks determine each base
+/// width. The final partial superblock can constitute a tile on its own
+/// when the base width is zero. Store starts in frame superblocks.
+fn uniform_axis(starts: &mut [u16], log2: u8, pixels: i32, sb128: u8, seq_sb128: u8) -> (u8, u8) {
+    let seq_sb = 64 << seq_sb128;
+    let total = (pixels + seq_sb - 1) / seq_sb;
+    let full = (pixels + 7) / seq_sb;
+    let count = total.min(1 << log2);
+    let base = full >> log2;
+    let extra = if base == 0 {
+        total
+    } else {
+        full - (base << log2)
+    };
+    let scale = seq_sb128 - sb128;
+    for i in 0..count {
+        starts[i as usize] = ((i * base + i.min(extra)) << scale) as u16;
+    }
+    starts[count as usize] = ((pixels + (64 << sb128) - 1) >> (6 + sb128)) as u16;
+    (count as u8, tile_log2(1, count) as u8)
+}
+
 fn parse_tile_info(
     thdr: &mut TileInfo,
     gb: &mut GetBits,
-    sbmul: i32,
     sb128: u8,
     seq_sb128: u8,
     w: i32,
@@ -89,10 +110,17 @@ fn parse_tile_info(
     let sbsz_min1 = (64 << sb128) - 1;
     let sbw = (w + sbsz_min1) >> sbsz_log2;
     let sbh = (h + sbsz_min1) >> sbsz_log2;
-    let w_adj = (level >= 18) as i32 + ((level >= 14 && tier != 0) as i32);
-    let max_tile_width_sb = 4096 >> (sbsz_log2 - w_adj);
-    let sz_adj = (level >= 14) as i32 + (level >= 18) as i32 + ((level >= 14 && tier != 0) as i32);
-    let max_tile_area_sb = (4096 * 2304) >> (2 * sbsz_log2 - sz_adj);
+    const LEVEL_MAX_PARAMETERS: u8 = 31;
+    let (max_tile_width_sb, max_tile_area_sb) = if level == LEVEL_MAX_PARAMETERS {
+        (sbw, sbw * sbh)
+    } else {
+        let w_adj = (level >= 18) as i32 + ((level >= 14 && tier != 0) as i32);
+        let sz_adj = w_adj + (level >= 14) as i32;
+        (
+            4096 >> (sbsz_log2 - w_adj),
+            (4096 * 2304) >> (2 * sbsz_log2 - sz_adj),
+        )
+    };
     thdr.min_log2_cols = tile_log2(max_tile_width_sb, sbw) as u8;
     thdr.max_log2_cols = tile_log2(1, imin(sbw, MAX_TILE_COLS as i32)) as u8;
     thdr.max_log2_rows = tile_log2(1, imin(sbh, MAX_TILE_ROWS as i32)) as u8;
@@ -102,45 +130,30 @@ fn parse_tile_info(
     );
 
     if thdr.uniform {
-        let seq_sbsz_log2 = 6 + seq_sb128 as i32;
-        let fsbw = imax(1, (w + 7) >> seq_sbsz_log2);
-        let fsbh = imax(1, (h + 7) >> seq_sbsz_log2);
-
         thdr.log2_cols = thdr.min_log2_cols;
         while thdr.log2_cols < thdr.max_log2_cols && gb.get_bit() != 0 {
             thdr.log2_cols += 1;
         }
-        let tile_w = imax(1, fsbw >> thdr.log2_cols);
-        let mut extra = imax(0, fsbw - (tile_w << thdr.log2_cols));
-        thdr.cols = 0;
-        let mut sbx = 0;
-        // log2_cols is capped at max_log2_cols so this is already bounded for
-        // valid streams; the explicit MAX_TILE_COLS guard protects against any
-        // residual overflow of col_start_sb on malformed input.
-        while sbx < fsbw && (thdr.cols as usize) < crate::headers::MAX_TILE_COLS {
-            thdr.col_start_sb[thdr.cols as usize] = (sbx * sbmul) as u16;
-            let add = tile_w + if extra > 0 { 1 } else { 0 };
-            sbx += add;
-            thdr.cols += 1;
-            extra -= 1;
-        }
+        (thdr.cols, thdr.log2_cols) = uniform_axis(
+            &mut thdr.col_start_sb[..],
+            thdr.log2_cols,
+            w,
+            sb128,
+            seq_sb128,
+        );
 
         thdr.min_log2_rows = imax(min_log2_tiles - thdr.log2_cols as i32, 0) as u8;
         thdr.log2_rows = thdr.min_log2_rows;
         while thdr.log2_rows < thdr.max_log2_rows && gb.get_bit() != 0 {
             thdr.log2_rows += 1;
         }
-        let tile_h = imax(1, fsbh >> thdr.log2_rows);
-        let mut extra = imax(0, fsbh - (tile_h << thdr.log2_rows));
-        thdr.rows = 0;
-        let mut sby = 0;
-        while sby < fsbh && (thdr.rows as usize) < crate::headers::MAX_TILE_ROWS {
-            thdr.row_start_sb[thdr.rows as usize] = (sby * sbmul) as u16;
-            let add = tile_h + if extra > 0 { 1 } else { 0 };
-            sby += add;
-            thdr.rows += 1;
-            extra -= 1;
-        }
+        (thdr.rows, thdr.log2_rows) = uniform_axis(
+            &mut thdr.row_start_sb[..],
+            thdr.log2_rows,
+            h,
+            sb128,
+            seq_sb128,
+        );
     } else {
         let mut widest_tile = 0;
         thdr.cols = 0;
@@ -183,9 +196,9 @@ fn parse_tile_info(
             thdr.rows += 1;
         }
         thdr.log2_rows = tile_log2(1, thdr.rows as i32) as u8;
+        thdr.col_start_sb[thdr.cols as usize] = sbw as u16;
+        thdr.row_start_sb[thdr.rows as usize] = sbh as u16;
     }
-    thdr.col_start_sb[thdr.cols as usize] = sbw as u16;
-    thdr.row_start_sb[thdr.rows as usize] = sbh as u16;
 }
 
 /// Number of GDF units in the frame, as avm's `init_gdf` counts them: units
@@ -241,54 +254,48 @@ pub fn parse_tile_info_frmhdr(hdr: &mut FrameHeader, seqhdr: &SequenceHeader, gb
         if seqhdr.sb128 != 0 { 1 } else { 0 }
     };
 
-    let mut reuse_allowed = false;
-    if seqhdr.tiling.present != AdaptiveBoolean::Off {
-        let sbsz_min1 = (64i32 << hdr.sb128) - 1;
-        let sbsz_log2 = 6 + hdr.sb128 as i32;
-        let sbw = (hdr.width + sbsz_min1) >> sbsz_log2;
-        let sbh = (hdr.height + sbsz_min1) >> sbsz_log2;
-        if !seqhdr.tiling.t.uniform {
-            let seq_sbsz_min1 = (64i32 << seqhdr.sb128) - 1;
-            let seq_sbsz_log2 = 6 + seqhdr.sb128 as i32;
-            let seq_sbw = (seqhdr.max_width + seq_sbsz_min1) >> seq_sbsz_log2;
-            let seq_sbh = (seqhdr.max_height + seq_sbsz_min1) >> seq_sbsz_log2;
-            reuse_allowed = seq_sbw == sbw && seq_sbh == sbh;
-        } else {
-            let tile_w = (sbw + seqhdr.tiling.t.cols as i32 - 1) >> seqhdr.tiling.t.log2_cols;
-            let tile_h = (sbh + seqhdr.tiling.t.rows as i32 - 1) >> seqhdr.tiling.t.log2_rows;
-            reuse_allowed = tile_w * (seqhdr.tiling.t.cols as i32 - 1) < sbw
-                && tile_h * (seqhdr.tiling.t.rows as i32 - 1) < sbh;
-        }
-    }
-
-    let sbmul;
-    if reuse_allowed
+    let blocks = |pixels: i32, sb: u8| (pixels + (64 << sb) - 1) >> (6 + sb);
+    let sbw = blocks(hdr.width, hdr.sb128);
+    let sbh = blocks(hdr.height, hdr.sb128);
+    let seq_tiles = &seqhdr.tiling.t;
+    let eligible = |n: i32, log2: u8| {
+        let count = 1 << log2;
+        n > (count - 1) * ((n + count - 1) >> log2)
+    };
+    let allowed = if seq_tiles.uniform {
+        eligible(sbw, seq_tiles.log2_cols) && eligible(sbh, seq_tiles.log2_rows)
+    } else {
+        blocks(seqhdr.max_width, seqhdr.sb128) == sbw
+            && blocks(seqhdr.max_height, seqhdr.sb128) == sbh
+    };
+    let tiles = &mut hdr.tiling.t;
+    if allowed
         && (seqhdr.tiling.present == AdaptiveBoolean::On
             || (seqhdr.tiling.present == AdaptiveBoolean::Adaptive && gb.get_bit() != 0))
     {
-        hdr.tiling.t = seqhdr.tiling.t.clone();
-        if hdr.sb128 != seqhdr.sb128 {
-            debug_assert!(hdr.sb128 == 1 && seqhdr.sb128 == 2 && hdr.is_key_or_intra());
-            sbmul = 2;
-            for n in 0..hdr.tiling.t.rows as usize {
-                hdr.tiling.t.row_start_sb[n] *= 2;
-            }
-            for n in 0..hdr.tiling.t.cols as usize {
-                hdr.tiling.t.col_start_sb[n] *= 2;
-            }
-        } else {
-            sbmul = 1;
+        // §5.18.7.4. Only explicit widths and heights can be copied.
+        // Uniform boundaries are derived at the current frame size.
+        tiles.clone_from(seq_tiles);
+        if tiles.uniform {
+            (tiles.cols, tiles.log2_cols) = uniform_axis(
+                &mut tiles.col_start_sb[..],
+                seq_tiles.log2_cols,
+                hdr.width,
+                hdr.sb128,
+                seqhdr.sb128,
+            );
+            (tiles.rows, tiles.log2_rows) = uniform_axis(
+                &mut tiles.row_start_sb[..],
+                seq_tiles.log2_rows,
+                hdr.height,
+                hdr.sb128,
+                seqhdr.sb128,
+            );
         }
     } else {
-        sbmul = if seqhdr.sb128 == 2 && hdr.is_key_or_intra() {
-            2
-        } else {
-            1
-        };
         parse_tile_info(
-            &mut hdr.tiling.t,
+            tiles,
             gb,
-            sbmul,
             hdr.sb128,
             seqhdr.sb128,
             hdr.width,
@@ -296,11 +303,6 @@ pub fn parse_tile_info_frmhdr(hdr: &mut FrameHeader, seqhdr: &SequenceHeader, gb
             seqhdr.level,
             seqhdr.tier,
         );
-    }
-
-    if sbmul == 2 {
-        hdr.tiling.t.row_start_sb[hdr.tiling.t.rows as usize] = ((hdr.height + 127) >> 7) as u16;
-        hdr.tiling.t.col_start_sb[hdr.tiling.t.cols as usize] = ((hdr.width + 127) >> 7) as u16;
     }
 }
 
@@ -778,7 +780,6 @@ pub fn parse_seq_hdr(gb: &mut GetBits, strict: bool) -> Result<SequenceHeader> {
         parse_tile_info(
             &mut hdr.tiling.t,
             gb,
-            1,
             hdr.sb128,
             hdr.sb128,
             hdr.max_width,
@@ -3133,6 +3134,56 @@ mod tests {
         parse_tile_info_frmhdr(&mut hdr, &seqhdr, &mut gb);
         assert_eq!(hdr.sb128, 0); // !!0 = 0
         assert!(hdr.tiling.t.cols >= 1);
+    }
+
+    #[test]
+    fn uniform_tiles_include_partial_superblocks_and_use_frame_coordinates() {
+        let mut starts = [0u16; MAX_TILE_COLS + 1];
+        for (pixels, log2, frame, seq, expected) in [
+            (32, 0, 0, 0, &[0, 1][..]),
+            (96, 1, 0, 0, &[0, 1, 2]),
+            (120, 1, 0, 0, &[0, 1, 2]),
+            (288, 1, 0, 0, &[0, 2, 5]),
+            (352, 1, 0, 0, &[0, 3, 6]),
+            (640, 2, 1, 2, &[0, 2, 4, 5]),
+            (256, 1, 1, 2, &[0, 2]),
+        ] {
+            let (count, bits) = uniform_axis(&mut starts, log2, pixels, frame, seq);
+            assert_eq!(usize::from(count) + 1, expected.len());
+            assert_eq!(bits as i32, tile_log2(1, i32::from(count)));
+            assert_eq!(&starts[..expected.len()], expected);
+        }
+    }
+
+    #[test]
+    fn reused_uniform_tiles_recompute_current_starts_and_consume_only_eligible_flags() {
+        let mut seq = SequenceHeader::default();
+        seq.max_width = 768;
+        seq.max_height = 128;
+        seq.tiling.present = AdaptiveBoolean::Adaptive;
+        let grid = &mut seq.tiling.t;
+        grid.uniform = true;
+        grid.cols = 2;
+        grid.log2_cols = 1;
+        grid.rows = 1;
+        grid.col_start_sb[..3].copy_from_slice(&[0, 6, 12]);
+        grid.row_start_sb[..2].copy_from_slice(&[0, 2]);
+        for (width, coded, expected_bits, expected) in [
+            (512, 0x80, 1, &[0u16, 4, 8][..]), // reuse
+            (96, 0x80, 1, &[0, 1, 2]),
+            (512, 0x40, 4, &[0, 8]), // override with one uniform tile
+            (64, 0x80, 2, &[0, 1]),  // ineligible, no reuse flag
+        ] {
+            let mut frame = FrameHeader::default();
+            frame.width = width;
+            frame.height = 128;
+            let data = [coded];
+            let mut gb = GetBits::new(&data);
+            parse_tile_info_frmhdr(&mut frame, &seq, &mut gb);
+            assert_eq!(gb.pos(), expected_bits);
+            assert_eq!(&frame.tiling.t.col_start_sb[..expected.len()], expected);
+            assert_eq!(usize::from(frame.tiling.t.cols) + 1, expected.len());
+        }
     }
 
     #[test]
