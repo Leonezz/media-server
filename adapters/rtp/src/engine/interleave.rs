@@ -139,7 +139,9 @@ impl<M: Default> RtpAvInterleave<M> {
         if self.layout != Layout::Paired {
             return emit(now, frame, source);
         }
-        self.queue.offer(now, lane, frame, source, heap, emit);
+        if let Some(blocked) = self.queue.offer(now, lane, frame, source, heap, emit) {
+            blocked.pause_peer(emit);
+        }
     }
 
     pub fn poll_timeout(&self) -> Option<Instant> {

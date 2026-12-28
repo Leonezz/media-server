@@ -164,9 +164,8 @@ impl TsSource {
             // Until a split header is complete no queued audio is known to
             // precede that picture. A timeout must not commit the partial AU.
             let assembling = demux
-                .pending_vvc_dts_ns()
-                .or_else(|| demux.pending_vvc_packet_seqs().next().map(|_| 0))
-                .map(|dts| (Lane::Video, dts));
+                .has_pending_vvc()
+                .then(|| (Lane::Video, demux.pending_vvc_dts_ns().unwrap_or(0)));
             let remaining = order
                 .queue
                 .poll_timeout(assembling)
@@ -284,18 +283,33 @@ impl TsOrder {
         })
     }
 
-    fn offer(&mut self, now: Instant, frame: MediaFrame, batch: &mut Vec<MediaFrame>) {
+    fn offer(
+        &mut self,
+        now: Instant,
+        frame: MediaFrame,
+        video_pending: bool,
+        batch: &mut Vec<MediaFrame>,
+    ) -> ClientResult<()> {
         if self.vvc.is_none() {
             batch.push(frame);
-            return;
+            return Ok(());
         }
         let lane = if frame.is_video() {
             Lane::Video
         } else {
             Lane::Audio
         };
-        self.queue
-            .offer(now, lane, frame, (), 0, &mut |_, f, ()| batch.push(f));
+        let mut emit = |_, f, ()| batch.push(f);
+        if let Some(blocked) = self.queue.offer(now, lane, frame, (), 0, &mut emit) {
+            if lane == Lane::Audio && video_pending {
+                return Err(ClientError::InvalidArgument(
+                    "MPEG-TS audio exceeds the interleave window while a VVC picture is pending"
+                        .into(),
+                ));
+            }
+            blocked.pause_peer(&mut emit);
+        }
+        Ok(())
     }
 
     fn decode(
@@ -313,17 +327,25 @@ impl TsOrder {
             // the committed selection, never a guessed PID or future PMT.
             let (step, rest) = input.split_at(input.len().min(TS_PACKET_LEN));
             let mut psi = false;
+            // A timeout may have released the previous audio prefix while
+            // video was silent. Its first PES fragment resumes the wait,
+            // even if the following audio arrives in this same read.
+            let video_pending = demux.has_pending_vvc();
+            if video_pending {
+                self.queue.resume(Lane::Video);
+            }
+            let mut delivery = Ok(());
             let emit = |event: DemuxTraceEvent<'_>| match event {
                 DemuxTraceEvent::Psi(_) => psi = true,
                 DemuxTraceEvent::Frame(frame) => {
                     retained = retained.saturating_add(frame.frame.retained_bytes());
-                    if retained <= max_bytes {
+                    if retained <= max_bytes && delivery.is_ok() {
                         // PMT replacement may first release old pictures.
                         // Initial stride detection may then emit new ones.
                         if psi {
                             after_psi.push(frame.frame);
                         } else {
-                            self.offer(now, frame.frame, batch);
+                            delivery = self.offer(now, frame.frame, video_pending, batch);
                         }
                     }
                 }
@@ -334,6 +356,7 @@ impl TsOrder {
             } else {
                 demux.push_bytes_traced(step, emit)
             };
+            delivery?;
             if psi {
                 if let Some(hint) = self.select(demux.stream_info(), batch) {
                     retained = retained.saturating_add(hint.retained_bytes());
@@ -344,7 +367,7 @@ impl TsOrder {
                     }
                 }
                 for frame in after_psi.drain(..) {
-                    self.offer(now, frame, batch);
+                    self.offer(now, frame, demux.has_pending_vvc(), batch)?;
                 }
             }
             decoded.ctx(ClientError::TsInput, |e| {
@@ -519,6 +542,52 @@ mod tests {
         assert!(matches!(rx.try_recv(), Ok(MediaFrame::Audio { .. })));
         assert!(rx.try_recv().is_err());
         assert_eq!(source.pacer.frames_emitted(), 1);
+    }
+
+    #[test]
+    fn the_first_video_fragment_after_silence_restores_the_wait_within_one_read() {
+        let mut demux = MpegTsStreamDemuxEngine::new(Default::default());
+        let mut order = TsOrder::default();
+        let mut batch = Vec::new();
+        let now = Instant::now();
+        let packets = |a, b| &MIXED[a * TS_PACKET_LEN..b * TS_PACKET_LEN];
+        let silent = [packets(0, 2), packets(7, 9)].concat();
+        order
+            .decode(&mut demux, &silent, now, usize::MAX, &mut batch)
+            .unwrap();
+        assert!(!demux.has_pending_vvc());
+        let deadline = order.queue.poll_timeout(None).unwrap();
+        batch.clear();
+        order.queue.expire(deadline, None, |_, f, ()| batch.push(f));
+        assert_eq!(batch.len(), 2);
+        let mut audio = batch.pop().unwrap();
+        batch.clear();
+
+        // No AU delimiter yet. The same read contains both the first
+        // video PES and the next two AAC samples.
+        let resumed = [packets(2, 7), packets(12, 14)].concat();
+        order
+            .decode(&mut demux, &resumed, deadline, usize::MAX, &mut batch)
+            .unwrap();
+        assert!(demux.has_pending_vvc());
+        assert!(batch.is_empty());
+        // Neither an expired timer nor the hard queue limit may publish
+        // the waiting audio ahead of the incomplete picture.
+        let pending = Some((Lane::Video, demux.pending_vvc_dts_ns().unwrap_or(0)));
+        assert!(order.queue.poll_timeout(pending).is_none());
+        order
+            .queue
+            .expire(deadline + Duration::from_secs(2), pending, |_, f, ()| {
+                batch.push(f)
+            });
+        assert!(batch.is_empty());
+        // Two AAC samples are already in the 128-frame window.
+        for number in 3..=129 {
+            shift_frame_timestamp(&mut audio, 32_000_000);
+            let offered = order.offer(deadline, audio.clone(), true, &mut batch);
+            assert_eq!(offered.is_err(), number == 129);
+        }
+        assert!(batch.is_empty());
     }
 
     #[test]

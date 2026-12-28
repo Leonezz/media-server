@@ -35,6 +35,23 @@ struct Pending<M> {
     bytes: usize,
 }
 
+/// One sample that did not fit in the interleave window. A live source
+/// can stop waiting for a silent peer. A reader with an unfinished peer
+/// sample must report the limit instead of crossing that sample's DTS.
+pub struct Blocked<'a, M> {
+    queue: &'a mut AvInterleave<M>,
+    item: Pending<M>,
+}
+
+impl<M> Blocked<'_, M> {
+    pub fn pause_peer(self, emit: &mut impl FnMut(Instant, MediaFrame, M)) {
+        let Self { queue, item } = self;
+        queue.pause(item.lane.other(), emit);
+        queue.accept(item.lane, &item.frame);
+        emit(item.received_at, item.frame, item.source);
+    }
+}
+
 /// Holds two tracks on one decode clock while one waits for assembly.
 /// A single FIFO suffices: at most one track can be ahead of the other.
 /// `M` holds any resolved packet provenance needed when a frame is released.
@@ -69,7 +86,16 @@ impl<M> AvInterleave<M> {
         self.waiting[lane as usize] = true;
     }
 
+    fn accept(&mut self, lane: Lane, frame: &MediaFrame) {
+        if !frame.is_sequence_header() && !frame.is_metadata() {
+            let progress = &mut self.through[lane as usize];
+            *progress = Some(progress.unwrap_or(0).max(frame.get_decode_timestamp_ns()));
+            self.resume(lane);
+        }
+    }
+
     /// Preserve provenance and charge any separately allocated bytes to the queue.
+    #[must_use = "handle a full interleave window before accepting another sample"]
     pub fn offer(
         &mut self,
         now: Instant,
@@ -78,16 +104,13 @@ impl<M> AvInterleave<M> {
         source: M,
         heap: usize,
         emit: &mut impl FnMut(Instant, MediaFrame, M),
-    ) {
+    ) -> Option<Blocked<'_, M>> {
         // Configurations and metadata are FIFO barriers within their own
         // track. Neither announces progress of the decode clock.
         let sample = !frame.is_sequence_header() && !frame.is_metadata();
         let dts = frame.get_decode_timestamp_ns();
         let peer = lane.other();
         if sample {
-            let progress = &mut self.through[lane as usize];
-            *progress = Some(progress.unwrap_or(0).max(dts));
-            self.resume(lane);
             self.release_peer(peer, |t| precedes(peer, t, dts), emit);
         }
         if self.pending.front().map_or(
@@ -96,32 +119,33 @@ impl<M> AvInterleave<M> {
                 || !self.waiting[peer as usize],
             |head| head.lane == peer,
         ) {
+            self.accept(lane, &frame);
             emit(now, frame, source);
             if sample && lane == Lane::Video {
                 self.release_peer(peer, |t| t == dts, emit);
             }
-            return;
+            return None;
         }
         let bytes = frame
             .retained_bytes()
             .saturating_add(size_of::<Pending<M>>() - size_of::<MediaFrame>())
             .saturating_add(heap);
-        if self.pending.len() >= self.limits.max_frames()
-            || bytes > self.limits.max_bytes() - self.bytes
-        {
-            // Give up waiting without dropping media or manufacturing a
-            // new timestamp. A resumed track can rejoin on its next sample.
-            self.pause(peer, emit);
-            return emit(now, frame, source);
-        }
-        self.bytes += bytes;
-        self.pending.push_back(Pending {
+        let item = Pending {
             lane,
             received_at: now,
             frame,
             source,
             bytes,
-        });
+        };
+        if self.pending.len() >= self.limits.max_frames()
+            || bytes > self.limits.max_bytes() - self.bytes
+        {
+            return Some(Blocked { queue: self, item });
+        }
+        self.accept(lane, &item.frame);
+        self.bytes += bytes;
+        self.pending.push_back(item);
+        None
     }
 
     fn release_peer(
@@ -227,7 +251,11 @@ mod tests {
         let mut sent = Vec::new();
         let mut emit = |_, _: MediaFrame, tag| sent.push(tag);
         for t in 1..=3 {
-            queue.offer(now, Lane::Audio, audio(t), t, 0, &mut emit);
+            assert!(
+                queue
+                    .offer(now, Lane::Audio, audio(t), t, 0, &mut emit)
+                    .is_none()
+            );
         }
         let video = Some((Lane::Video, 2));
         let deadline = queue.poll_timeout(video).unwrap();
@@ -254,13 +282,27 @@ mod tests {
             let mut emit =
                 |_, frame: MediaFrame, tag| delivered.push((frame.get_decode_timestamp_ns(), tag));
             for i in 1..=2 {
-                q.offer(now, Lane::Audio, audio(i), i + 10, extra, &mut emit);
+                assert!(
+                    q.offer(now, Lane::Audio, audio(i), i + 10, extra, &mut emit)
+                        .is_none()
+                );
             }
             assert_eq!(q.bytes, 2 * cost);
             assert_eq!(q.pending.len(), 2);
-            for i in 3..=4 {
-                q.offer(now, Lane::Audio, audio(i), i + 10, extra, &mut emit);
-            }
+            let blocked = q
+                .offer(now, Lane::Audio, audio(3), 13, extra, &mut emit)
+                .unwrap();
+            assert!(blocked.queue.waiting[Lane::Video as usize]);
+            assert_eq!(blocked.queue.through[Lane::Audio as usize], Some(2));
+            assert_eq!(blocked.queue.pending.len(), 2);
+            assert_eq!(blocked.queue.bytes, cost * 2);
+            blocked.pause_peer(&mut emit);
+            assert_eq!(q.through[Lane::Audio as usize], Some(3));
+            assert!(!q.waiting[Lane::Video as usize]);
+            assert!(
+                q.offer(now, Lane::Audio, audio(4), 14, extra, &mut emit)
+                    .is_none()
+            );
             assert!(q.poll_timeout(None).is_none());
             assert_eq!(q.bytes, 0);
             q.finish(emit);

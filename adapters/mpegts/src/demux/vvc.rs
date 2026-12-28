@@ -700,6 +700,14 @@ impl VvcStream {
         })
     }
 
+    pub(super) fn has_pending(&self, pes: &HashMap<u16, PesBuffer>) -> bool {
+        self.elements.iter().any(|e| {
+            !e.ready.is_empty()
+                || !e.pending.packet_seqs.is_empty()
+                || pes.contains_key(&e.pid().get())
+        })
+    }
+
     pub(super) fn pending_dts_ns(
         &self,
         active_pes: &HashMap<u16, PesBuffer>,

@@ -740,6 +740,14 @@ impl MpegTsStreamDemuxEngine {
             .flat_map(|stream| stream.pending_packet_seqs(&self.pes_buffers))
     }
 
+    /// Is there any VVC input awaiting delivery, including a split PES header?
+    /// Does not build the packet history merge used to resolve lineage.
+    pub fn has_pending_vvc(&self) -> bool {
+        self.vvc
+            .as_ref()
+            .is_some_and(|stream| stream.has_pending(&self.pes_buffers))
+    }
+
     /// Earliest buffered VVC decode timestamp on the current media timeline,
     /// in nanoseconds. A parsed PES header can announce a deadline before the
     /// picture is complete. Reading it does not commit a frame or advance time.
