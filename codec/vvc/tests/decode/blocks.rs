@@ -786,6 +786,14 @@ const RPR_EDGES: &[u8] = include_bytes!("../vtm-rpr-wp-edges.vvc");
 // differ from the final POC 1 on 4819 Y, 1114 Cb and 1110 Cr samples.
 const RPR_WPP_SAO: &[u8] = include_bytes!("../vtm-rpr-wpp-sao.vvc");
 
+// RPR_WPP_SAO with DeblockingFilterDisable=1 and filtering across tiles.
+const RPR_SAO_ACROSS: &[u8] = include_bytes!("../vtm-rpr-sao-across.vvc");
+// VTM 24.0 QP 31. Shift the reconstructed IDR up/down two samples
+// across y=64 and attenuate vertical edges before encoding the P frames.
+// Both inter PPSs enable cross-tile filtering. POC 1 has four uncoded
+// leaves with vertical MVs +32 and -32, followed by EO on luma.
+const RPR_DBF_SAO: &[u8] = include_bytes!("../vtm-rpr-dbf-sao.vvc");
+
 #[test]
 fn tiled_resampling_uses_one_slice_and_two_real_cabac_subsets() {
     const IDR: &str = "69233642a0e75b82b462e82532b16ba05dd1ac6cc28ab2bd1cfd65b6b80e74ca";
@@ -815,6 +823,24 @@ fn tiled_resampling_uses_one_slice_and_two_real_cabac_subsets() {
                 "874ee1d734de22f52d6e049d6e00f04635ebfc1a804d62c42452c3c9fb605c62",
                 "8932c77037d591edd6d4d170c5df7d338a283d8676d3bca4d9b35a021048ecd2",
                 "4ca4cca68cd80815f125b37ef3fb6e7e4fb358f5be61f4951b76a8e7859d445a",
+            ],
+        ),
+        (
+            RPR_SAO_ACROSS,
+            "2c1799d54f1057833ff38c0e0f914ac51a658b210cd13d3ab066dc0fe4ae59f5",
+            [
+                "f3bbaa46274206f1937cdca03d06f7f7078002bf8016706b32b04db04dc194a3",
+                "86ada469014070b2a17da59af3310a44a01c4b773a1989f158218646016d3e9f",
+                "0468403e295bf0ca2eca9966f25d72e1965c382c3beced1f101e9170ea5ac4ab",
+            ],
+        ),
+        (
+            RPR_DBF_SAO,
+            "5b1b349fac191a917d003be9b027ad55deb7c4306f4fe4686532c58f1dcb27d5",
+            [
+                "adb6005925a19e5fcb73b37b7ec194d45c0bdd07d2da6aa75af3b3b5d63a0620",
+                "1b3e28e0443a0e9b1897e4cb306409b7f45d7813bcb585ba6d0808d8dae93072",
+                "159fe1f0b9ab41aedd5a2e9fc749f0d933ec40119ac2b1d4faac73000280d2af",
             ],
         ),
     ] {
@@ -851,54 +877,88 @@ fn tiled_resampling_uses_one_slice_and_two_real_cabac_subsets() {
 }
 
 #[test]
-fn rpr_with_wpp_needs_independent_sao_and_a_single_ctu_row_per_tile() {
-    // Keep the same two CTU rows, but partition the picture vertically
-    // as in WEIGHTED_TILES. Each tile now has two real WPP subsets.
-    let tall = include_bytes!("../vtm-rpr-wpp-rows.vvc");
-    for au in assemble(RPR_WPP_SAO) {
-        let sh = &au.slices()[0].controls;
-        assert_eq!(sh.sh_sao_luma_used_flag, Some(true));
-        assert_eq!(sh.sh_sao_chroma_used_flag, Some(true));
-    }
-    let mut crossing = RPR_WPP_SAO.to_vec();
-    crossing[1774] |= 8; // POC 1 pps_loop_filter_across_tiles_enabled_flag
-    for (stream, offsets, reason) in [
-        (&tall[..], 3, "wavefront parallel processing"),
-        (&crossing[..], 1, "RPR tile filters or layout"),
-    ] {
-        let units = without_suffix_sei_from(stream, 1);
-        assert!(
-            units[0]
-                .config()
-                .sequence()
-                .prefix
-                .sample_format
-                .is_some_and(|f| f.sps_entropy_coding_sync_enabled_flag)
+fn rpr_with_wpp_needs_a_single_ctu_row_per_tile() {
+    // Both vertical tiles have two real WPP subsets.
+    let units = assemble(include_bytes!("../vtm-rpr-wpp-rows.vvc"));
+    assert_eq!(units.len(), 3);
+    assert!(
+        units[0]
+            .config()
+            .sequence()
+            .prefix
+            .sample_format
+            .is_some_and(|f| f.sps_entropy_coding_sync_enabled_flag)
+    );
+    let mut order = super::VvcOutputOrder::default();
+    let mut support = super::DecodeSupport::default();
+    let mut decoder = Decoder::default();
+    for (i, au) in units.iter().enumerate() {
+        assert_eq!(
+            au.slices()[0].controls.sh_entry_point_offset_minus1.len(),
+            3
         );
-        let mut order = super::VvcOutputOrder::default();
-        let mut support = super::DecodeSupport::default();
-        let mut decoder = Decoder::default();
-        assert_eq!(units.len(), 3);
-        for (i, au) in units.iter().enumerate() {
-            assert_eq!(
-                au.slices()[0].controls.sh_entry_point_offset_minus1.len(),
-                offsets
-            );
-            let check = support.advance(au, &order.observe(au, ()).unwrap());
-            let pixels = decoder.decode(au);
-            if i == 0 {
-                check.unwrap();
-                assert!(pixels.unwrap().is_some());
-            } else {
-                for failure in [check.err(), pixels.err()] {
-                    if i == 1 {
-                        assert!(
-                            matches!(failure, Some(DecodeError::Unsupported(msg)) if msg == reason)
-                        );
-                    } else {
-                        assert!(matches!(failure, Some(DecodeError::MissingReference)));
-                    }
+        let check = support.advance(au, &order.observe(au, ()).unwrap());
+        let pixels = decoder.decode(au);
+        if i == 0 {
+            check.unwrap();
+            assert!(pixels.unwrap().is_some());
+        } else {
+            for failure in [check.err(), pixels.err()] {
+                if i == 1 {
+                    assert!(matches!(
+                        failure,
+                        Some(DecodeError::Unsupported("wavefront parallel processing"))
+                    ));
+                } else {
+                    assert!(matches!(failure, Some(DecodeError::MissingReference)));
                 }
+            }
+        }
+    }
+}
+
+#[test]
+fn cross_tile_sao_reads_all_deblocked_neighbours_before_reference_reuse() {
+    // VTM D_REC_CB_LUMA_LF on RPR_DBF_SAO shows 132 differences
+    // before SAO. SAO changes 3484 Y samples, 20 of them on this edge.
+    for (stream, [first, second], changes) in [
+        (
+            RPR_SAO_ACROSS,
+            [1790, 4491],
+            [[47, 44, 51], [158, 138, 157]],
+        ),
+        (RPR_DBF_SAO, [1308, 1419], [[192, 0, 0], [630, 0, 0]]),
+    ] {
+        let mut isolated = stream.to_vec();
+        isolated[first] &= !8;
+        isolated[second] &= !0x20;
+        let control = without_suffix_sei_from(&isolated, 1);
+        let units = assemble(stream);
+        let mut decoder = Decoder::with_block_maps(BUDGET);
+        let mut local = Decoder::default();
+        for (i, au) in units.iter().enumerate() {
+            let sh = &au.slices()[0].controls;
+            assert_eq!(sh.sh_sao_luma_used_flag, Some(true));
+            assert_eq!(sh.sh_sao_chroma_used_flag, Some(true));
+            let pic = decoder.decode(au).unwrap().unwrap();
+            let other = local.decode(&control[i]).unwrap().unwrap();
+            if i > 0 {
+                assert_eq!(changed_samples(&pic, &other), changes[i - 1]);
+            }
+            if i == 1 {
+                decoder.reset();
+                assert!(matches!(
+                    decoder.decode(&units[2]),
+                    Err(DecodeError::MissingReference)
+                ));
+                decoder
+                    .decode_without_block_map(&units[0])
+                    .unwrap()
+                    .unwrap();
+                same_picture(
+                    &pic,
+                    &decoder.decode_without_block_map(au).unwrap().unwrap(),
+                );
             }
         }
     }
@@ -932,6 +992,11 @@ fn crossing_tile_filter_rejects_residuals_before_retaining_the_picture() {
     filtered[1337] |= 8; // POC 1 pps_loop_filter_across_tiles_enabled_flag
     // DecoderApp changes 135 Y, 15 Cb and 8 Cr samples on POC 1.
     reject_crossing(&without_suffix_sei_from(&filtered, 1));
+    // Even with SAO deferred to the whole picture, the actual coded
+    // flags must still rule out a double deblocking pass.
+    let mut crossing = RPR_WPP_SAO.to_vec();
+    crossing[1774] |= 8;
+    reject_crossing(&without_suffix_sei_from(&crossing, 1));
 }
 
 #[test]

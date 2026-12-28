@@ -4,7 +4,7 @@ use oxideav_h266::{
     inter::{MotionField, MotionVector, MvField, set_chroma_subsampling, set_ref_subpic_clip},
     leaf_cu::{CuPredMode, IspSplitType, LeafCuInfo, LeafCuResidual},
     reconstruct::{PictureBuffer, chroma_subsampling},
-    sao::SaoPicture,
+    sao::{SaoConfig, SaoPicture, apply_sao},
     slice_header::SliceType,
 };
 
@@ -138,6 +138,7 @@ pub(in crate::decode) struct Capture {
     deblocking: Option<ChromaDeblocking>,
     inter_mts: bool,
     edges: Option<TileEdges>,
+    crossing_sao: Option<SaoPicture>,
 }
 
 impl Capture {
@@ -167,14 +168,18 @@ impl Capture {
                 Builder::new(width, height, layout.ctb_size_y, crop, budget)
             }),
         };
+        let crossing = local && !deblocking::independent(au);
+        let sh = walker.slice_header();
         Ok(Self {
             map,
             deblocking,
             inter_mts,
-            edges: (local
-                && !deblocking::independent(au)
-                && deblocking::enabled(au, &au.slices()[0]))
-            .then(|| TileEdges::new(layout.pic_width_luma, layout.pic_height_luma)),
+            crossing_sao: (crossing && (sh.sh_sao_luma_used_flag || sh.sh_sao_chroma_used_flag))
+                .then(|| {
+                    SaoPicture::empty(layout.pic_width_in_ctbs_y, layout.pic_height_in_ctbs_y)
+                }),
+            edges: (crossing && deblocking::enabled(au, &au.slices()[0]))
+                .then(|| TileEdges::new(layout.pic_width_luma, layout.pic_height_luma)),
         })
     }
 
@@ -322,8 +327,17 @@ impl Capture {
                 || walker.slice_header().sh_sao_chroma_used_flag)
         {
             let source = rows.syntax.sao_picture();
-            let mut full_sao =
-                SaoPicture::empty(full.pic_width_in_ctbs_y, full.pic_height_in_ctbs_y);
+            // §8.8.4.2. EO classification may need the unfiltered
+            // neighbour samples across this tile. Accumulate the CTU
+            // parameters while the prediction walker retains an empty
+            // SAO picture in that case.
+            let mut local = None;
+            let full_sao = self.crossing_sao.as_mut().unwrap_or_else(|| {
+                local.insert(SaoPicture::empty(
+                    full.pic_width_in_ctbs_y,
+                    full.pic_height_in_ctbs_y,
+                ))
+            });
             for y in 0..layout.pic_height_in_ctbs_y {
                 for x in 0..layout.pic_width_in_ctbs_y {
                     full_sao.set(
@@ -333,7 +347,11 @@ impl Capture {
                     );
                 }
             }
-            walker.set_sao_picture(full_sao).map_err(backend)?;
+            if let Some(local) = local {
+                walker.set_sao_picture(local).map_err(backend)?;
+            } else if !walker.sao_picture().is_all_not_applied() {
+                return Err(DecodeError::InconsistentPicture);
+            }
         }
         Ok(rows.syntax.arith_bits_consumed())
     }
@@ -347,6 +365,20 @@ impl Capture {
     ) -> std::result::Result<Result<BlockMap>, DecodeError> {
         if let Some(edges) = self.edges {
             edges.filter(walker, frame)?;
+        }
+        if let Some(sao) = self.crossing_sao {
+            let sh = walker.slice_header();
+            apply_sao(
+                frame,
+                &sao,
+                &SaoConfig {
+                    luma_used: sh.sh_sao_luma_used_flag,
+                    chroma_used: sh.sh_sao_chroma_used_flag,
+                    bit_depth: walker.sps().bit_depth_y(),
+                    ctb_log2_size_y: walker.layout().ctb_log2_size_y,
+                    chroma_format_idc: u32::from(walker.sps().sps_chroma_format_idc),
+                },
+            );
         }
         Ok(self.map.and_then(Builder::finish))
     }

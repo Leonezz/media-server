@@ -42,8 +42,8 @@ pub(super) fn local_views<T>(
     } else {
         slices.len()
     };
-    // Only the RPR path checks crossing deblocking edges during
-    // reconstruction. SAO would also need samples from adjacent tiles.
+    // RPR checks crossing deblocking edges during reconstruction
+    // and defers SAO to the assembled picture.
     let crossing = !deblocking::independent(au);
     if (crossing && (!require_tiles || !tiled))
         || !deblocking::within_work_limit(config.reference_geometry().coded_size(), count)
@@ -52,7 +52,6 @@ pub(super) fn local_views<T>(
         || !decode::supports_local_filters(au)
         || slices.iter().any(|sh| {
             (sh.sh_slice_type == SliceType::I && seq.sps_qtbtt_dual_tree_intra_flag == Some(true))
-                || (crossing && (sh.sh_sao_luma_used_flag || sh.sh_sao_chroma_used_flag))
                 || sh.sh_alf_enabled_flag
                 || sh.sh_lmcs_used_flag
         })

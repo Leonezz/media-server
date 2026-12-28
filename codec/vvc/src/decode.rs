@@ -490,12 +490,10 @@ impl DecodePath {
     }
 }
 
-// The extra SAO constraint depends on whether a tiled picture can
-// cross region boundaries. Return the effective SH or PH selection.
 fn check_inter_traversal<S>(
     au: &CodedPicture<'_, S>,
     reason: &'static str,
-) -> Result<bool, DecodeError> {
+) -> Result<(), DecodeError> {
     let config = au.config();
     let ph = au.picture_header();
     let [slice] = au.slices() else {
@@ -520,7 +518,7 @@ fn check_inter_traversal<S>(
     {
         return Err(DecodeError::Unsupported(reason));
     }
-    Ok(sao)
+    Ok(())
 }
 
 fn supports_local_filters<S>(au: &CodedPicture<'_, S>) -> bool {
@@ -535,7 +533,7 @@ fn check_resampling<S>(au: &CodedPicture<'_, S>) -> Result<FilterPlan, DecodeErr
     let config = au.config();
     let seq = config.sequence();
     let ph = au.picture_header();
-    let sao = check_inter_traversal(au, "reference picture resampling")?;
+    check_inter_traversal(au, "reference picture resampling")?;
     if seq.sps_ibc_enabled_flag || seq.sps_act_enabled_flag == Some(true) {
         return Err(DecodeError::Unsupported("reference picture resampling"));
     }
@@ -551,7 +549,6 @@ fn check_resampling<S>(au: &CodedPicture<'_, S>) -> Result<FilterPlan, DecodeErr
         .grid
         .as_ref()
         .is_none_or(|grid| grid.rectangular_slices().len() != 1)
-        || (sao && !deblocking::independent(au))
         || au.slices()[0]
             .sh_lmcs_used_flag
             .unwrap_or(ph.ph_lmcs_aps_id.is_some())

@@ -906,3 +906,48 @@ fn vvc_replay_reaches_the_original_suffix_aps_even_when_an_idr_skips_it() {
         }
     }
 }
+
+#[test]
+fn cancelling_filtered_vvc_tile_replay_preserves_a_cold_retry_and_its_next_picture() {
+    for stream in [
+        &include_bytes!("../../../codec/vvc/tests/vtm-rpr-sao-across.vvc")[..],
+        &include_bytes!("../../../codec/vvc/tests/vtm-rpr-dbf-sao.vvc")[..],
+    ] {
+        let session = open("crossing.vvc", stream.to_vec());
+        let expected = sequential(stream);
+        let frames = assemblies(&session).unwrap().frames();
+        assert_eq!(frames.len(), 3);
+        assert!(frames.iter().all(|f| f.reconstruction_supported));
+        let target = frames[1].record;
+        let selection = VideoSelection::Picture(session.presentation().pictures()[1].id);
+
+        // Measure an identical cold replay. Cancel at its final poll,
+        // after reconstructing the filtered target, before committing
+        // the cursor. This avoids tying the test to NAL or plane counts.
+        let mut total = 0;
+        let reference = playback()
+            .video()
+            .decode_selection(&session, target, selection, || {
+                total += 1;
+                false
+            });
+        assert!(matches!(reference, DecodeState::Ready(_)));
+        assert!(total > 1);
+        let mut cursor = playback().video();
+        let mut polls = 0;
+        let interrupted = cursor.decode_selection(&session, target, selection, || {
+            polls += 1;
+            polls >= total
+        });
+        assert!(matches!(interrupted, DecodeState::Undecodable { .. }));
+        assert!(polls >= total);
+        for i in [1, 2, 1] {
+            let DecodeState::Ready(frame) = select(&mut cursor, &session, i) else {
+                panic!("filtered picture {i} unavailable on retry")
+            };
+            assert_eq!(frame.planes, expected[i]);
+            assert!(frame.picture_hash.as_ref().is_some_and(|h| h.is_verified()));
+            assert!(frame.blocks.as_ref().unwrap().coding_units().is_some());
+        }
+    }
+}
