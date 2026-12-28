@@ -1,6 +1,8 @@
 //! A single FLAC frame in a caller-established byte range. The checksum
 //! covers the actual encoded frame, including any subframe alignment bits.
-use crate::{FlacError, FrameBoundary, FrameHeader, StreamInfo, Subframe};
+use crate::{
+    FlacError, FrameBoundary, FrameHeader, SampleIndex, StreamInfo, Subframe, samples::Recorder,
+};
 use bytes::{Buf, Bytes};
 use std::{fmt, ops::Range};
 use wire_codec::{
@@ -79,6 +81,16 @@ impl WireInspectWith<&StreamInfo> for Frame {
     type Error = FlacError;
     const SCHEMA: &'static StructSchema = &Self::SCHEMA;
     fn decode_wire_with<C: ByteCursor>(c: &mut C, info: &StreamInfo) -> Result<Self, FlacError> {
+        Self::read(c, info, None)
+    }
+}
+
+impl Frame {
+    pub(crate) fn read<C: ByteCursor>(
+        c: &mut C,
+        info: &StreamInfo,
+        mut index: Option<&mut SampleIndex>,
+    ) -> Result<Self, FlacError> {
         let f = Self::F;
         let start = c.current_byte_offset();
         let len = c.remaining();
@@ -98,7 +110,14 @@ impl WireInspectWith<&StreamInfo> for Frame {
                 for channel in 0..assignment.channels() {
                     let width = assignment.channel_bits(channel, precision);
                     let subframe = b.scope_indexed(f.subframes, channel.into(), |b| {
-                        Subframe::read(b, header.block_size(), width, len * 8)
+                        let block = header.block_size();
+                        let Some(index) = index.as_deref_mut() else {
+                            return Subframe::read(b, block, width, len * 8, ());
+                        };
+                        let mut recorder = Recorder::new(len * 8);
+                        let value = Subframe::read(b, block, width, len * 8, Some(&mut recorder))?;
+                        index.push(recorder, block);
+                        Ok(value)
                     })?;
                     subframes.push(subframe);
                 }

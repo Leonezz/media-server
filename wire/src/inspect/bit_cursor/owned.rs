@@ -101,6 +101,11 @@ impl<B: AsRef<[u8]>> BitRead for OwnedMsbBitReader<B> {
         self.remaining_bits() >= count
     }
 
+    #[inline]
+    fn available_bits_up_to(&self, limit: usize) -> usize {
+        self.remaining_bits().min(limit)
+    }
+
     fn read_bytes_vec(&mut self, len: usize) -> WireCodecResult<Vec<u8>> {
         let needed_bits = len.checked_mul(8).ok_or(WireCodecError::LengthOverflow {
             value: len,
@@ -198,6 +203,11 @@ impl<B: AsRef<[u8]>> BitRead for OwnedLsbBitReader<B> {
     #[inline]
     fn has_bits(&self, count: usize) -> bool {
         self.remaining_bits() >= count
+    }
+
+    #[inline]
+    fn available_bits_up_to(&self, limit: usize) -> usize {
+        self.remaining_bits().min(limit)
     }
 }
 

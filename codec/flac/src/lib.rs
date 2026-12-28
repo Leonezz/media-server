@@ -12,6 +12,7 @@ mod layout;
 mod metadata;
 mod picture;
 mod residual;
+mod samples;
 mod streaminfo;
 mod subframe;
 
@@ -27,6 +28,7 @@ pub use metadata::{
 };
 pub use picture::{Picture, PictureMedia, PictureType, ReservedPictureType};
 pub use residual::{Partition, Residual, ResidualCoding};
+pub use samples::{IndexedFrame, SampleCode, SampleField, SampleIndex};
 pub use streaminfo::{AudioFormat, StreamInfo};
 pub use subframe::{LinearPrediction, Prediction, Samples, Subframe};
 
