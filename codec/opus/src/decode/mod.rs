@@ -2,6 +2,7 @@
 //! consecutive run. Packet framing and channel mapping belong to the codec.
 mod celt;
 mod frame;
+mod playout;
 mod range;
 mod silk;
 #[cfg(test)]
@@ -9,6 +10,9 @@ mod tests;
 
 pub use celt::{CeltBand, CeltPartition, CeltPostFilter, CeltTrace};
 pub use frame::{Entropy, FrameEvidence, Transition, TransitionPosition};
+pub use playout::{
+    Concealment, GapSource, LostDuration, PlayoutDecoder, PlayoutGap, PlayoutPacket,
+};
 pub use silk::{SilkFrameTrace, SilkSignal, SilkSubframeTrace, SilkTrace};
 
 use std::ops::Range;
@@ -196,9 +200,25 @@ impl Decoder {
         mode: DecodeMode,
         cancelled: &mut dyn FnMut() -> bool,
     ) -> Result<DecodedPacket, DecodeError> {
+        let (streams, packet) = self.prepare(bytes, mode, cancelled)?;
+        let packet = packet.mix(self, cancelled)?;
+        check(cancelled)?;
+        self.streams = streams;
+        Ok(packet)
+    }
+
+    // Keep the elementary signals separate through the final framing
+    // and duration checks. Only the caller that successfully mixes them
+    // can commit the predictors for the next access unit.
+    fn prepare(
+        &self,
+        bytes: Bytes,
+        mode: DecodeMode,
+        cancelled: &mut dyn FnMut() -> bool,
+    ) -> Result<(Vec<Stream>, ElementaryPacket), DecodeError> {
         check(cancelled)?;
         let mut candidates = self.streams.clone();
-        let packet = DecodedPacket::decode_wire_with(
+        let packet = ElementaryPacket::decode_wire_with(
             &mut ByteReader::from_bytes(bytes),
             Context {
                 decoder: self,
@@ -208,8 +228,7 @@ impl Decoder {
             },
         )?;
         check(cancelled)?;
-        self.streams = candidates;
-        Ok(packet)
+        Ok((candidates, packet))
     }
 
     /// Inspect the next access unit without advancing playback state.
@@ -218,7 +237,7 @@ impl Decoder {
         bytes: Bytes,
         options: InspectOptions,
     ) -> InspectReport<DecodedPacket, DecodeError> {
-        DecodedPacket::inspect_bytes_with_options(
+        let report = ElementaryPacket::inspect_bytes_with_options(
             bytes,
             Context {
                 decoder: self,
@@ -229,7 +248,11 @@ impl Decoder {
                 cancelled: &mut || false,
             },
             options,
-        )
+        );
+        InspectReport {
+            parsed: report.parsed.and_then(|p| p.mix(self, &mut || false)),
+            tree: report.tree,
+        }
     }
 
     /// Request only the paged syntax tree. No sample mixing or parallel
@@ -240,7 +263,7 @@ impl Decoder {
         options: InspectOptions,
         cancelled: &mut dyn FnMut() -> bool,
     ) -> InspectReport<(), DecodeError> {
-        let report = DecodedPacket::inspect_bytes_with_options(
+        let report = ElementaryPacket::inspect_bytes_with_options(
             bytes,
             Context {
                 decoder: self,
@@ -385,7 +408,39 @@ struct Context<'a> {
     cancelled: &'a mut dyn FnMut() -> bool,
 }
 
-impl WireInspectWith<Context<'_>> for DecodedPacket {
+// Physical gaps are attached to these unmixed stream signals. Optional
+// playout can repair one stream without replacing any of the others.
+struct ElementaryPacket {
+    blocks: Vec<Vec<f32>>,
+    duration: usize,
+    frames: Vec<FrameEvidence>,
+    missing: Vec<MissingFrame>,
+    final_range: u32,
+    omitted_frames: usize,
+}
+
+impl ElementaryPacket {
+    fn mix(
+        self,
+        decoder: &Decoder,
+        cancelled: &mut dyn FnMut() -> bool,
+    ) -> Result<DecodedPacket, DecodeError> {
+        let samples = if self.blocks.is_empty() {
+            Vec::new() // History only.
+        } else {
+            decoder.render(self.blocks, self.duration, cancelled)?
+        };
+        Ok(DecodedPacket {
+            samples,
+            frames: self.frames,
+            missing: self.missing,
+            final_range: self.final_range,
+            omitted_frames: self.omitted_frames,
+        })
+    }
+}
+
+impl WireInspectWith<Context<'_>> for ElementaryPacket {
     type Error = DecodeError;
     const SCHEMA: &'static StructSchema = &OpusAccessUnit::SCHEMA;
 
@@ -505,13 +560,9 @@ impl WireInspectWith<Context<'_>> for DecodedPacket {
                 Ok(n)
             },
         )?;
-        let samples = if render {
-            decoder.render(blocks, duration as usize, cancelled)?
-        } else {
-            Vec::new()
-        };
         Ok(Self {
-            samples,
+            blocks,
+            duration: duration as usize,
             frames,
             missing,
             final_range,
