@@ -38,7 +38,7 @@ use crate::{
 pub(super) struct Av2Track {
     kind: Av2SampleEntryKind,
     clock: display::Clock,
-    plan: Option<Box<Plan>>,
+    selection: Option<Selection>,
 }
 
 /// Preflight a single typed video track without retaining the file's
@@ -167,6 +167,34 @@ impl Av2FileClock {
     }
 }
 
+/// Keep the activated description and decoder together. A different
+/// declaration is authoritative for the next input, but cannot displace
+/// the last accepted sample until its own first sample commits.
+struct Selection {
+    base: Box<Plan>,
+    candidate: Option<Box<Plan>>,
+}
+
+impl Selection {
+    fn new(plan: Plan) -> Self {
+        Self {
+            base: Box::new(plan),
+            candidate: None,
+        }
+    }
+
+    fn selected(&self) -> &Plan {
+        self.candidate.as_deref().unwrap_or(&self.base)
+    }
+
+    fn commit(&mut self, decoder: Decoder) {
+        if let Some(candidate) = self.candidate.take() {
+            self.base = candidate;
+        }
+        self.base.active = Some(decoder);
+    }
+}
+
 struct Plan {
     layer: Option<String>,
     expected: Av2FrameConfig,
@@ -216,7 +244,7 @@ impl super::FragmentMux {
     /// maxima. MFH selection, the CI clock carried by sample timestamps and
     /// subsequent configuration changes also depend on media.
     pub(crate) fn av2_config_requires_sample(&self) -> bool {
-        self.av2.plan.as_ref().is_some_and(|plan| {
+        self.av2.selected().is_some_and(|plan| {
             self.av2.kind == Av2SampleEntryKind::Au02
                 || plan.expected.multi_frame().is_some()
                 || display::timing(&plan.expected).is_some()
@@ -230,18 +258,20 @@ impl Av2Track {
         Self {
             kind,
             clock: display::Clock::Empty,
-            plan: None,
+            selection: None,
         }
     }
 
     pub fn other_layer(&self, layer: Option<&str>) -> bool {
-        self.plan
-            .as_ref()
-            .is_some_and(|p| p.layer.as_deref() != layer)
+        self.selected().is_some_and(|p| p.layer.as_deref() != layer)
     }
 
     pub fn configured(&self) -> bool {
-        self.plan.is_some()
+        self.selection.is_some()
+    }
+
+    fn selected(&self) -> Option<&Plan> {
+        self.selection.as_ref().map(Selection::selected)
     }
 
     pub fn configure(
@@ -250,7 +280,7 @@ impl Av2Track {
         layer: Option<String>,
         frozen: bool,
     ) -> Mp4AdapterResult<bool> {
-        if let Some(plan) = &self.plan {
+        if let Some(plan) = self.selected() {
             plan.target.projected()?;
             if !matches!(self.clock, display::Clock::Empty)
                 && display::timing(&plan.expected) != display::timing(config)
@@ -260,7 +290,7 @@ impl Av2Track {
         }
         display::validate_config(config)?;
         let presentation = av2::Presentation::from_config(config)?;
-        if let Some(p) = &self.plan
+        if let Some(p) = self.selected()
             && p.expected.same_coding_parameters(config)
             && p.expected.same_external_parameters(config)
             && display::timing(&p.expected) == display::timing(config)
@@ -271,9 +301,11 @@ impl Av2Track {
         let seq = &config.syntax().prefix;
         // §3.2.2.2: MFH records must stay in the sample for both entries.
         let binding = match self.kind {
-            Av2SampleEntryKind::Av02 => {
-                projection::out_of_band(config, &[], self.plan.as_ref().map(|p| &p.binding))?
-            }
+            Av2SampleEntryKind::Av02 => projection::out_of_band(
+                config,
+                &[],
+                self.selection.as_ref().map(|s| &s.base.binding),
+            )?,
             Av2SampleEntryKind::Au02 => {
                 av2::single_layer(config.sequence())?;
                 for (_, obu) in config.external_parameters() {
@@ -319,30 +351,37 @@ impl Av2Track {
                 })
                 .collect(),
         )?;
-        if let Some(previous) = self.plan.as_mut()
-            && previous.binding == binding
-            && previous.presentation == presentation
-            && previous.target.projected()? == &pixels
+        if let Some(selection) = self.selection.as_mut()
+            && selection.base.binding == binding
+            && selection.base.presentation == presentation
+            && selection.base.target.projected()? == &pixels
         {
-            previous.expected = config.clone();
+            selection.base.expected = config.clone();
+            selection.candidate = None;
             return Ok(true);
         }
         if frozen {
             return Err(Mp4AdapterError::VideoConfigurationChanged);
         }
-        self.plan = Some(Box::new(Plan {
+        let next = Plan {
             layer,
             expected: config.clone(),
             binding,
             presentation,
             target: Target::Projected(pixels),
             active: None,
-        }));
+        };
+        match &mut self.selection {
+            Some(selection) if selection.base.active.is_some() => {
+                selection.candidate = Some(Box::new(next));
+            }
+            _ => self.selection = Some(Selection::new(next)),
+        }
         Ok(true)
     }
 
     fn current(&self) -> Mp4AdapterResult<&Plan> {
-        self.plan.as_deref().ok_or_else(|| {
+        self.selected().ok_or_else(|| {
             Mp4AdapterError::UnsupportedCodec(
                 "AV2 sample requires an active video configuration".into(),
             )
@@ -480,7 +519,10 @@ impl Av2Track {
 
     pub fn commit(&mut self, continuation: Continuation) {
         self.clock = continuation.clock;
-        self.plan.as_mut().expect("prepared AV2 track").active = Some(continuation.decoder);
+        self.selection
+            .as_mut()
+            .expect("prepared AV2 track")
+            .commit(continuation.decoder);
     }
 }
 

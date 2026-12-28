@@ -21,7 +21,7 @@ use mp4_formats::boxes::{
 };
 use wire_codec::WireDecode;
 
-use super::{Av2FileClock, Av2Track, MuxVideoConfig, Plan, Target, projection};
+use super::{Av2FileClock, Av2Track, MuxVideoConfig, Plan, Selection, Target, projection};
 use crate::{
     av2,
     errors::{Mp4AdapterError, Mp4AdapterResult},
@@ -388,7 +388,8 @@ impl Av2Track {
         layer: Option<&str>,
     ) -> Mp4AdapterResult<()> {
         let presentation = av2::Presentation::from_config(config)?;
-        if let Some(prior) = self.plan.as_mut() {
+        if let Some(selection) = self.selection.as_mut() {
+            let prior = &mut selection.base;
             let Target::Source(source) = &mut prior.target else {
                 return Err(Mp4AdapterError::Av2ConfigurationMismatch);
             };
@@ -400,7 +401,7 @@ impl Av2Track {
             prior.presentation = presentation;
             return Ok(());
         }
-        self.plan = Some(Box::new(Plan {
+        self.selection = Some(Selection::new(Plan {
             layer: layer.map(str::to_owned),
             expected: config.clone(),
             binding: entry.binding.clone(),
@@ -415,7 +416,7 @@ impl Av2Track {
     }
 
     pub(in crate::mux) fn file_slot(&self, entries: &[SampleEntry], entry: &SampleEntry) -> usize {
-        let plan = self.plan.as_ref().expect("prepared AV2 track");
+        let plan = self.selected().expect("prepared AV2 track");
         match &plan.target {
             Target::Source(source) => source
                 .committed
@@ -427,7 +428,7 @@ impl Av2Track {
     }
 
     pub(in crate::mux) fn commit_file_slot(&mut self, slot: usize) {
-        let plan = self.plan.as_mut().expect("prepared AV2 track");
+        let plan = &mut self.selection.as_mut().expect("prepared AV2 track").base;
         if let Target::Source(source) = &mut plan.target {
             let entry = &source.entry;
             source

@@ -434,6 +434,10 @@ fn raw_copy_validates_the_selected_plan_and_rolls_back_bad_candidates() {
             Err(Mp4AdapterError::Av2ConfigurationMismatch)
         ));
         mux.write_sample(config, raw(key, 0, true)).unwrap();
+        // Tentative descriptions must not discard the raw sample's
+        // committed parameter bank, even with no typed assembly position.
+        mux.write_frame(&configuration(&gray())).unwrap();
+        mux.write_frame(config).unwrap();
         assert!(
             mux.write_sample(config, raw(&IVF[300..530], 1, true))
                 .is_err()
@@ -567,6 +571,72 @@ fn typed_mux_rejects_missing_and_unrelated_units_without_advancing_the_source() 
         mux.write_frame(&frames[3]).unwrap();
         assert_eq!(mux.finish().unwrap().video_frames, 3);
         verify_physical_samples(out.get_ref(), kind, false);
+    }
+}
+
+#[test]
+fn uncommitted_description_does_not_replace_the_typed_decoder() {
+    use mp4_adapter::mux::Av2VideoValidator;
+
+    let frames = av2_frames();
+    let branch = av2_frames();
+    let alternative = gray();
+    let other = configuration(&alternative);
+    // Reject the new key after assembly, when its DTS rounds to zero.
+    let bad = video(alternative, 1, 1);
+    for kind in [Av02, Au02] {
+        let mut file = Cursor::new(Vec::new());
+        let mut mux = Mp4Muxer::new_with_av2_entry(&mut file, kind);
+        let mut check = Av2VideoValidator::new(kind);
+        let mut submit = |frame: &MediaFrame| {
+            let written = mux.write_frame(frame);
+            let checked = match frame {
+                MediaFrame::VideoConfig { config, .. } => {
+                    let VideoConfig::Av2(config) = config.as_ref() else {
+                        panic!()
+                    };
+                    check.configure(config)
+                }
+                MediaFrame::Video {
+                    frame_info,
+                    payload: VideoFrameUnit::Av2 { unit },
+                } => check.sample(frame_info, unit),
+                _ => panic!(),
+            };
+            [written, checked]
+        };
+        for frame in [&frames[0], &frames[1], &other] {
+            for result in submit(frame) {
+                result.unwrap();
+            }
+        }
+        for result in submit(&frames[2]) {
+            assert!(matches!(
+                result,
+                Err(Mp4AdapterError::Av2ConfigurationMismatch)
+            ));
+        }
+        for result in submit(&bad) {
+            assert!(matches!(
+                result,
+                Err(Mp4AdapterError::InvalidSampleTable(_))
+            ));
+        }
+        for result in submit(&frames[0]) {
+            result.unwrap();
+        }
+        for result in submit(&branch[2]) {
+            assert!(matches!(result, Err(Mp4AdapterError::Av2Discontinuity)));
+        }
+        // A second announcement with no sample must also be reversible.
+        for frame in [&frames[2], &other, &frames[0], &frames[3]] {
+            for result in submit(frame) {
+                result.unwrap();
+            }
+        }
+        check.finish().unwrap();
+        assert_eq!(mux.finish().unwrap().video_frames, 3);
+        verify_physical_samples(file.get_ref(), kind, false);
     }
 }
 
