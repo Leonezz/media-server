@@ -247,8 +247,17 @@ impl Sampling {
                 .any(|s| s.slice_type() == crate::access::VvcSliceType::B)
     }
 
+    fn syntax_for<S>(&self, au: &CodedPicture<'_, S>) -> RowSyntax {
+        match self {
+            Self::Uniform(shifts) if shifts.is_empty() && native_filter_rows(au) => {
+                RowSyntax::Subsets
+            }
+            _ => self.rows(),
+        }
+    }
+
     fn wavefront<S>(&self, au: &CodedPicture<'_, S>) -> bool {
-        self.rows() == RowSyntax::Subsets
+        self.syntax_for(au) == RowSyntax::Subsets
             && au
                 .config()
                 .sequence()
@@ -330,11 +339,6 @@ fn parallel_sbtmvp(config: &VvcConfig) -> bool {
         // A1 is on the bottom row of a CU at least eight samples
         // high. A 4×4 region can never contain it and the CU origin.
         && seq.sps_log2_parallel_merge_level_minus2 != 0
-}
-
-fn needs_row_history<S>(au: &CodedPicture<'_, S>) -> bool {
-    au.slices()[0].slice_type() != crate::access::VvcSliceType::I
-        || au.config().sequence().sps_ibc_enabled_flag
 }
 
 fn chroma_bdpcm(config: &VvcConfig) -> bool {
@@ -491,46 +495,22 @@ fn use_subset_reader<S>(au: &CodedPicture<'_, S>) -> bool {
         && (multirow_syntax(au, slice) || tiled_transforms(config))
 }
 
-// With no row synchronization the CABAC reader still owns every
-// SAO/ALF decision. Prediction stays native, including DMVR and BDOF.
-// §6.4.4 corrections for inter WPP require the per-sample path.
-#[cfg(feature = "decode")]
+// The subset reader owns the entropy and filter syntax. Native prediction
+// applies the same §6.4.4 availability limits for intra, merge and AMVP.
 fn native_filter_rows<S>(au: &CodedPicture<'_, S>) -> bool {
     let [slice] = au.slices() else { return false };
     let config = au.config();
     let seq = config.sequence();
     let intra = slice.slice_type() == crate::access::VvcSliceType::I;
-    let wpp = seq
-        .prefix
-        .sample_format
-        .is_some_and(|f| f.sps_entropy_coding_sync_enabled_flag);
     let multirow = multirow_syntax(au, slice);
     let tiled = tiled_transforms(config);
     config.picture().tile_count() == 1
-        && (native_row_layout(config) || ((intra || !wpp) && subset_layout(config)))
-        && (intra || ((!wpp || (tiled && !multirow)) && walker_sequence(config).is_ok()))
+        && (native_row_layout(config) || subset_layout(config))
+        && (intra || walker_sequence(config).is_ok())
         && (tiled
             || slice_alf(au, slice)
             || multirow
             || (intra && seq.sps_qtbtt_dual_tree_intra_flag == Some(true)))
-}
-
-// At native resolution the sampler verifies the §6.4.4 prediction
-// boundary and keeps native motion refinement. A change to a
-// bidirectional predictor is checked at the CU before reconstruction.
-fn native_wavefront<S>(au: &CodedPicture<'_, S>) -> bool {
-    let [slice] = au.slices() else { return false };
-    let config = au.config();
-    let seq = config.sequence();
-    config.picture().tile_count() == 1
-        && seq
-            .prefix
-            .sample_format
-            .is_some_and(|f| f.sps_entropy_coding_sync_enabled_flag)
-        && walker_sequence(config).is_ok()
-        && subset_layout(config)
-        && multirow_syntax(au, slice)
-        && native_inter_tools(au)
 }
 
 fn native_inter_tools<S>(au: &CodedPicture<'_, S>) -> bool {
@@ -547,7 +527,7 @@ fn native_motion_tools<S>(au: &CodedPicture<'_, S>) -> bool {
 
 fn check_rows<S>(au: &CodedPicture<'_, S>, sao: bool, rows: RowSyntax) -> Result<(), DecodeError> {
     let config = au.config();
-    let (width, height) = config.reference_geometry().coded_size();
+    let (_, height) = config.reference_geometry().coded_size();
     let ctu = 1 << (5 + config.sequence().prefix.sps_log2_ctu_size_minus5);
     if height <= ctu || single_row_tiles(config) || rows == RowSyntax::Subsets {
         return Ok(());
@@ -565,10 +545,6 @@ fn check_rows<S>(au: &CodedPicture<'_, S>, sao: bool, rows: RowSyntax) -> Result
     // The backend's CTU-at-a-time entry cannot clear FirstCtbRowInSlice.
     if sao {
         return Err(DecodeError::Unsupported("multi-row SAO CTU syntax"));
-    }
-    // Account both independent walker states against the same image bound.
-    if needs_row_history(au) && u64::from(width) * u64::from(height) > MAX_LUMA_SAMPLES / 2 {
-        return Err(DecodeError::Limit);
     }
     Ok(())
 }
@@ -646,16 +622,6 @@ impl DecodePath {
         let mut filters = FilterPlan::Picture;
         if !batch.skipped_rasl {
             filters = deblocking::plan(au, batch, path != Self::Stream, tiles)?;
-            if requires_inter_mts_check(au) {
-                let reason = "explicit inter MTS outside coding-unit traversal";
-                if path == Self::Stream {
-                    return Err(DecodeError::Unsupported(reason));
-                }
-                check_inter_traversal(au, reason, RowSyntax::Walker)?;
-                if au.config().picture().tile_count() != 1 {
-                    return Err(DecodeError::Unsupported(reason));
-                }
-            }
             for entry in entries().filter(|e| e.active) {
                 match entry.source {
                     VvcReferenceSource::Picture { .. } => {}
@@ -700,6 +666,13 @@ impl DecodePath {
                     }
                 }
             }
+            if requires_inter_mts_check(au) {
+                let reason = "explicit inter MTS outside coding-unit traversal";
+                if path == Self::Stream || au.config().picture().tile_count() != 1 {
+                    return Err(DecodeError::Unsupported(reason));
+                }
+                check_inter_traversal(au, reason, sampling.syntax_for(au))?;
+            }
         }
         let subblocks = !batch.skipped_rasl && sampling.native_subblocks(au);
         if subblocks {
@@ -713,7 +686,7 @@ impl DecodePath {
             {
                 return Err(DecodeError::Unsupported(reason));
             }
-            check_inter_traversal(au, reason, RowSyntax::Walker)?;
+            check_inter_traversal(au, reason, sampling.syntax_for(au))?;
         }
         if !matches!(&sampling, Sampling::Uniform(shifts) if shifts.is_empty()) {
             // The walker's wraparound and optical-flow gates apply to
@@ -738,10 +711,8 @@ impl DecodePath {
             sampling = Sampling::NativeSubsets;
         } else if filters.separate() {
             check_buffers(au.config(), &[], filters)?;
-        } else if native && native_wavefront(au) {
-            sampling = Sampling::NativeSubsets;
         }
-        if sampling.wavefront(au) || subblocks {
+        if !batch.skipped_rasl && (sampling.wavefront(au) || subblocks) {
             check_independent_references(au, batch)?;
         }
         Ok(DecodePlan {

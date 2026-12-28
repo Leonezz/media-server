@@ -1,19 +1,18 @@
-//! H.266 V4 §§6.4.4, 8.3.3 and 8.5.2.2–7 and 8.5.2.9–10. The public prediction walker
-//! lacks both the WPP upper-right boundary and long-term ILRP marking.
+//! H.266 V4 §§8.3.3, 8.5.2.2–7 and 8.5.2.9–10. The prediction walker
+//! treats inter-layer pictures as short-term references.
 //! Derive the actual motion before updating the motion field, HMVP and DBF.
 use super::{DecodeError, Result, Sampler, VvcReferenceTarget, VvcSliceReferences};
 use crate::{decode::diff_pic_order_cnt, output::VvcReferenceBinding};
 use oxideav_h266::{
     amvp::{
-        AmvpRefContext, MAX_MVP_CAND, RefList, SpatialMvpCandidate, build_mvp_cand_list,
-        derive_final_mv, derive_hmvp_mvp_candidates, derive_spatial_mvp_candidates, round_mv_amvr,
-        select_mvp,
+        AmvpRefContext, RefList, SpatialMvpCandidate, build_mvp_cand_list, derive_final_mv,
+        derive_hmvp_mvp_candidates, derive_spatial_mvp_candidates, round_mv_amvr, select_mvp,
     },
     amvr::AmvrShift,
     coding_tree::TreeType,
     ctu::CtuWalker,
     inter::{
-        MotionField, MotionVector, MvField, NonMergeInterData, SpatialMergeCandidate,
+        MotionVector, MvField, NonMergeInterData, SpatialMergeCandidate,
         apply_mmvd_to_base_with_poc, build_merge_cand_list, build_merge_cand_list_b,
         derive_mmvd_offset, derive_spatial_merge_candidates,
     },
@@ -77,225 +76,26 @@ impl Sampler<'_> {
             "mixed inter-layer MMVD precision",
         )
     }
-
-    // §6.4.4. Only B0 can lie beyond this WPP column for a translational
-    // CU. Its position (xCb + cbWidth, yCb - 1) reaches an already
-    // decoded neighbour exactly at the CTU's top-right corner.
-    pub(in crate::decode) fn wavefront_input<R: Copy>(
-        &self,
-        walker: &CtuWalker<'_, '_>,
-        info: &LeafCuInfo,
-        refs: &VvcSliceReferences<R>,
-        current_poc: i32,
-    ) -> Result<Option<(LeafCuInfo, MvField)>> {
-        if walker.slice_header().sh_slice_type == SliceType::I {
-            return Err(DecodeError::Unsupported("WPP row prediction"));
-        }
-        match info.pred_mode {
-            CuPredMode::Intra => return Ok(None),
-            CuPredMode::Inter => {}
-            // §8.6.2.2 uses A1, B1 and row-local block-vector history.
-            // IBC never consults the excluded above-right candidate B0.
-            CuPredMode::Ibc => return Ok(None),
-            CuPredMode::Plt => {
-                return Err(DecodeError::Unsupported("WPP prediction mode"));
-            }
-        }
-        let size = walker.layout().ctb_size_y;
-        if !info.y0.is_multiple_of(size) || !(info.x0 + info.cb_width).is_multiple_of(size) {
-            return Ok(None);
-        }
-        let temporal = || self.wavefront_temporal(walker, info, refs, current_poc);
-        if !info.inter.general_merge_flag {
-            let corrections = above_right_changes(
-                walker.motion_field(),
-                info,
-                refs,
-                walker.slice_header().sh_slice_type,
-            )?;
-            if corrections == [None; 2] {
-                return Ok(None);
-            }
-            return match temporal()? {
-                Some(t) => t.amvp(walker, info, corrections, "WPP AMVP precision"),
-                None => wavefront_amvp(walker, info, refs, corrections),
-            };
-        }
-        let merge = &info.inter.merge_data;
-        if info.tree != TreeType::SingleTree
-            || merge.ciip_flag
-            || merge.gpm_flag
-            || merge.merge_subblock_flag
-        {
-            return Err(DecodeError::Unsupported("WPP above-right merge mode"));
-        }
-        let mut candidates = spatial(walker, info);
-        if !remove_above_right(
-            &mut candidates,
-            merge.merge_idx,
-            walker.motion_field(),
-            (info.x0, info.y0),
-        ) {
-            return Ok(None);
-        }
-        let temporal = temporal()?;
-        let col = match &temporal {
-            Some(t) => t.wavefront_merge(walker.slice_header().sh_slice_type == SliceType::B)?,
-            None => None,
-        };
-        let mut field = choose_merge(walker, info, refs, &candidates, col)?;
-        if walker.slice_header().sh_slice_type == SliceType::P {
-            if !field.pred_flag_l0 || field.pred_flag_l1 {
-                return Err(DecodeError::InconsistentPicture);
-            }
-            // The backend's P-slice zero padding leaves this slot at 0.
-            field.ref_idx_l1 = -1;
-        }
-        if merge.mmvd_merge_flag {
-            let delta = derive_mmvd_offset(
-                merge.mmvd_distance_idx,
-                merge.mmvd_direction_idx,
-                self.mmvd_fullpel,
-            );
-            field = refine_mmvd(refs, current_poc, field, delta, false)?
-                .ok_or(DecodeError::InconsistentPicture)?;
-        }
-        finish_merge(&mut field, info);
-        match temporal {
-            Some(t) => t.dispatch(walker, info, field, "WPP merge precision"),
-            None => project(walker, info, refs, field, "WPP merge precision"),
-        }
-    }
-}
-
-fn wavefront_amvp<R: Copy>(
-    walker: &CtuWalker<'_, '_>,
-    info: &LeafCuInfo,
-    refs: &VvcSliceReferences<R>,
-    corrections: [Option<SpatialMvpCandidate>; 2],
-) -> Result<Option<(LeafCuInfo, MvField)>> {
-    let poc = |list, index| active(refs, list, index)?.source.poc();
-    let field = amvp_field(info, |list, index, shift, flag| {
-        let ctx = AmvpRefContext {
-            list: if list == 0 { RefList::L0 } else { RefList::L1 },
-            current_ref_poc: poc(list, index).ok_or(DecodeError::MissingReference)?,
-            poc_of_l0_ref: &|i| poc(0, i),
-            poc_of_l1_ref: &|i| poc(1, i),
-        };
-        let spatial = derive_spatial_mvp_candidates(
-            info.x0 as i32,
-            info.y0 as i32,
-            info.cb_width as i32,
-            info.cb_height as i32,
-            walker.motion_field(),
-            &ctx,
-        );
-        let history = derive_hmvp_mvp_candidates(walker.hmvp_table(), &ctx, shift, MAX_MVP_CAND);
-        Ok(select_pair(
-            spatial,
-            corrections[list],
-            [None; 2],
-            &history,
-            shift,
-            flag,
-        ))
-    })?;
-    let Some(field) = field else { return Ok(None) };
-    project(walker, info, refs, field, "WPP AMVP precision")
-}
-
-// §§8.5.2.9–10. For each list, return a replacement B candidate
-// only when excluding B0 changes the group. A missing B1 and B2
-// yields an unavailable candidate, distinct from an unchanged one.
-fn above_right_changes<R: Copy>(
-    motion: &MotionField,
-    info: &LeafCuInfo,
-    refs: &VvcSliceReferences<R>,
-    slice: SliceType,
-) -> Result<[Option<SpatialMvpCandidate>; 2]> {
-    let mode = &info.inter.non_merge;
-    let bi = slice == SliceType::B;
-    if info.tree != TreeType::SingleTree
-        || (!bi && mode.pred_dir != InterPredDir::PredL0)
-        || mode.inter_affine_flag
-    {
-        return Err(DecodeError::Unsupported("WPP above-right AMVP"));
-    }
-    let poc = |list, idx| {
-        active(refs, list, idx)
-            .and_then(|r| r.source.poc())
-            .ok_or(DecodeError::MissingReference)
-    };
-    let x = info.x0 as i32;
-    let right = x + info.cb_width as i32;
-    let y = info.y0 as i32 - 1;
-    let check = |list: usize, index| -> Result<Option<SpatialMvpCandidate>> {
-        let target = poc(list, index)?;
-        let at = |x| -> Result<Option<MotionVector>> {
-            let n = motion.get_at_luma(x, y);
-            if !n.available || !n.mode_inter {
-                return Ok(None);
-            }
-            if !(n.pred_flag_l0 || n.pred_flag_l1) || (!bi && n.pred_flag_l1) {
-                return Err(DecodeError::InconsistentPicture);
-            }
-            let entries = [
-                (n.pred_flag_l0, n.ref_idx_l0, n.mv_l0),
-                (n.pred_flag_l1, n.ref_idx_l1, n.mv_l1),
-            ];
-            for candidate in [list, 1 - list] {
-                let (used, idx, mv) = entries[candidate];
-                if used && poc(candidate, idx)? == target {
-                    return Ok(Some(mv));
-                }
-            }
-            Ok(None)
-        };
-        let Some(b0) = at(right)? else {
-            return Ok(None);
-        };
-        let surviving = match at(right - 1)? {
-            Some(b1) => Some(b1),
-            None => at(x - 1)?,
-        };
-        Ok((surviving != Some(b0)).then_some(SpatialMvpCandidate {
-            available: surviving.is_some(),
-            mv: surviving.unwrap_or(MotionVector::ZERO),
-        }))
-    };
-    let mut changes = [None; 2];
-    if mode.pred_dir != InterPredDir::PredL1 {
-        changes[0] = check(0, mode.ref_idx_l0)?;
-    }
-    if mode.pred_dir != InterPredDir::PredL0 {
-        changes[1] = check(1, mode.ref_idx_l1)?;
-    }
-    Ok(changes)
 }
 
 // §§8.5.2.9–10. Redo both lists from the same unmodified motion and
 // HMVP state. The A/B test after AMVR rounding determines whether a
 // temporal candidate may enter and how many history slots remain.
 pub(super) fn select_pair(
-    [a, b]: [SpatialMvpCandidate; 2],
-    above: Option<SpatialMvpCandidate>,
+    spatial: [SpatialMvpCandidate; 2],
     temporal: [Option<MotionVector>; 2],
     history: &[MotionVector],
     shift: AmvrShift,
     flag: u32,
 ) -> [MotionVector; 2] {
-    let select = |upper, col: Option<MotionVector>| {
-        let spatial = [a, upper].map(|mut e| {
-            e.mv = round_mv_amvr(e.mv, shift);
-            e
-        });
+    let spatial = spatial.map(|mut e| {
+        e.mv = round_mv_amvr(e.mv, shift);
+        e
+    });
+    temporal.map(|col| {
         let col = col.map(|v| round_mv_amvr(v, shift));
         select_mvp(&build_mvp_cand_list(spatial, col, history), flag)
-    };
-    [
-        select(b, temporal[0]),
-        select(above.unwrap_or(b), temporal[1]),
-    ]
+    })
 }
 
 // §§8.5.2.1, 8.5.2.8. Fold the actual selected predictor and the
@@ -335,49 +135,6 @@ pub(super) fn amvp_field(
         field.ref_idx_l1 = -1;
     }
     Ok(changed.then_some(field))
-}
-
-// Equation (481) orders the spatial candidates B1, A1, B0, A0, B2.
-// Removing B0 leaves the initial prefix and its selected index intact.
-fn remove_above_right(
-    candidates: &mut [SpatialMergeCandidate; 5],
-    index: u32,
-    motion: &MotionField,
-    (x, y): (u32, u32),
-) -> bool {
-    let [b1, a1, b0, a0, b2] = candidates;
-    if !b0.available || index < u32::from(b1.available) + u32::from(a1.available) {
-        return false;
-    }
-    if b1.available && a1.available && a0.available {
-        // §8.5.2.3 suppresses B2 when all four earlier candidates
-        // survived. Recheck the original neighbour after excluding B0.
-        // At the CTU top edge B2 is in the previous row, necessarily
-        // outside this parallel merge region (Log2ParMrgLevel <=
-        // CtbLog2SizeY). A1 and B1 both retain their raw motion.
-        let field = motion.get_at_luma(x as i32 - 1, y as i32 - 1);
-        let used = |m: MvField| {
-            [
-                m.pred_flag_l0.then_some((m.ref_idx_l0, m.mv_l0)),
-                m.pred_flag_l1.then_some((m.ref_idx_l1, m.mv_l1)),
-            ]
-        };
-        if field.available
-            && field.mode_inter
-            && used(field) != used(a1.field)
-            && used(field) != used(b1.field)
-        {
-            *b2 = SpatialMergeCandidate {
-                available: true,
-                field,
-            };
-        }
-    }
-    *b0 = SpatialMergeCandidate {
-        available: false,
-        field: MvField::UNAVAILABLE,
-    };
-    true
 }
 
 pub(super) fn active<R>(
@@ -476,17 +233,7 @@ pub(super) fn merge_base<R>(
 ) -> Result<MvField> {
     // Reuse the walker's spatial-neighbour and history candidates before
     // reconstructing this leaf. Both lists retain their original order.
-    choose_merge(walker, info, refs, &spatial(walker, info), temporal)
-}
-
-fn choose_merge<R>(
-    walker: &CtuWalker<'_, '_>,
-    info: &LeafCuInfo,
-    refs: &VvcSliceReferences<R>,
-    spatial: &[SpatialMergeCandidate; 5],
-    temporal: Option<MvField>,
-) -> Result<MvField> {
-    merge_candidates(walker, refs, spatial, temporal)
+    merge_candidates(walker, refs, &spatial(walker, info), temporal)
         .get(info.inter.merge_data.merge_idx as usize)
         .copied()
         .ok_or(DecodeError::InconsistentPicture)
@@ -706,87 +453,6 @@ mod tests {
     }
 
     #[test]
-    fn wavefront_amvp_matches_pictures_and_preserves_history_slots() {
-        use oxideav_h266::inter::HmvpTable;
-        let refs = VvcSliceReferences {
-            lists: [vec![reference(4), reference(5), reference(4)], vec![]],
-            collocated: None,
-        };
-        let mut info = LeafCuInfo {
-            x0: 48,
-            y0: 64,
-            cb_width: 16,
-            cb_height: 8,
-            tree: TreeType::SingleTree,
-            pred_mode: CuPredMode::Inter,
-            ..Default::default()
-        };
-        info.inter.non_merge.pred_dir = InterPredDir::PredL0;
-        info.inter.non_merge.ref_idx_l0 = 0;
-        info.inter.non_merge.mvp_l0_flag = 1;
-        let mv = |x| MotionVector { x, y: 0 };
-        let source = |i, v| MvField {
-            available: true,
-            mode_inter: true,
-            pred_flag_l0: true,
-            ref_idx_l0: i,
-            mv_l0: mv(v),
-            ..MvField::UNAVAILABLE
-        };
-        let mut history = HmvpTable::new();
-        // Only the first four HMVP entries participate. The fifth
-        // would match the target, but cannot fill a vacant slot.
-        for (i, v) in [(1, 4), (2, 12), (1, 16), (1, 20), (0, 28)] {
-            history.update_with(source(i, v));
-        }
-        let poc = |idx| active(&refs, 0, idx)?.source.poc();
-        let ctx = AmvpRefContext {
-            list: RefList::L0,
-            current_ref_poc: 4,
-            poc_of_l0_ref: &poc,
-            poc_of_l1_ref: &|_| None,
-        };
-        let list = |field: &MotionField| {
-            let [a, b] = derive_spatial_mvp_candidates(48, 64, 16, 8, field, &ctx);
-            assert!(!a.available);
-            let rest = derive_hmvp_mvp_candidates(
-                &history,
-                &ctx,
-                AmvrShift::for_inter(false, 0),
-                2 - usize::from(b.available),
-            );
-            build_mvp_cand_list([a, b], None, &rest)
-        };
-        let mut field = MotionField::new(96, 96);
-        for (b0, b1, b2, unchanged, expected) in [
-            (2, 0, 1, true, [mv(24), mv(12)]), // B0 and B1 alias the same POC
-            (2, 1, 0, true, [mv(24), mv(12)]), // B1 excluded, B2 matches
-            (2, 1, 1, false, [mv(12), mv(0)]), // Same motion, other POC
-            (1, 1, 1, true, [mv(12), mv(0)]),  // B0 never enters the list
-        ] {
-            field.clear_region();
-            for (x, index) in [(64, b0), (60, b1), (44, b2)] {
-                field.write_block(x, 60, 4, 4, source(index, 24));
-            }
-            let raw = list(&field);
-            let changes = above_right_changes(&field, &info, &refs, SliceType::P).unwrap();
-            assert_eq!(changes == [None; 2], unchanged);
-            let spatial = derive_spatial_mvp_candidates(48, 64, 16, 8, &field, &ctx);
-            let shift = AmvrShift::for_inter(false, 0);
-            let hmvp = derive_hmvp_mvp_candidates(&history, &ctx, shift, MAX_MVP_CAND);
-            for flag in [0, 1] {
-                assert_eq!(
-                    select_pair(spatial, changes[0], [None; 2], &hmvp, shift, flag),
-                    [raw[flag as usize], expected[flag as usize]]
-                );
-            }
-            field.set_region(0, 0, 96, 96, 64);
-            assert_eq!(list(&field), expected);
-            assert_eq!(raw == expected, unchanged);
-        }
-    }
-
-    #[test]
     fn amvr_can_free_the_second_slot_for_temporal_or_history() {
         let mv = |x| MotionVector { x, y: 0 };
         let candidate = |x| SpatialMvpCandidate {
@@ -796,85 +462,10 @@ mod tests {
         let shift = AmvrShift::for_inter(true, 2);
         // A and B1 differ before rounding. Once rounded, the duplicate
         // is removed, admitting Col if available and HMVP otherwise.
-        let spatial = [candidate(64), candidate(-96)];
-        let replacement = Some(candidate(96));
-        for (temporal, expected) in [(Some(mv(160)), mv(128)), (None, mv(192))] {
-            let select =
-                |flag| select_pair(spatial, replacement, [temporal; 2], &[mv(192)], shift, flag);
-            assert_eq!(select(0), [mv(64), mv(64)]);
-            assert_eq!(select(1), [mv(-64), expected]);
-        }
-    }
-
-    #[test]
-    fn b_amvp_prefers_the_requested_list_before_matching_the_opposite_list() {
-        let refs = VvcSliceReferences {
-            lists: [vec![reference(4)], vec![reference(4), reference(5)]],
-            collocated: None,
-        };
-        let mut info = LeafCuInfo {
-            x0: 0,
-            y0: 64,
-            cb_width: 64,
-            cb_height: 16,
-            tree: TreeType::SingleTree,
-            pred_mode: CuPredMode::Inter,
-            ..Default::default()
-        };
-        info.inter.non_merge.ref_idx_l0 = 0;
-        info.inter.non_merge.ref_idx_l1 = 0;
-        let mut field = MotionField::new(96, 96);
-        let neighbour = MvField {
-            available: true,
-            mode_inter: true,
-            pred_flag_l0: true,
-            ref_idx_l0: 0,
-            mv_l0: MotionVector { x: 8, y: 0 },
-            pred_flag_l1: true,
-            ref_idx_l1: 0,
-            mv_l1: MotionVector { x: -8, y: 0 },
-            ..MvField::UNAVAILABLE
-        };
-        field.write_block(64, 60, 4, 4, neighbour);
-        field.write_block(
-            60,
-            60,
-            4,
-            4,
-            MvField {
-                ref_idx_l1: 1,
-                ..neighbour
-            },
-        );
-        // L1 at B1 names a different POC. Its fallback is L0, which
-        // matches B0 for PredL0, but changes the predictor for PredL1.
-        for dir in [
-            InterPredDir::PredL0,
-            InterPredDir::PredL1,
-            InterPredDir::PredBi,
-        ] {
-            info.inter.non_merge.pred_dir = dir;
-            assert_eq!(
-                above_right_changes(&field, &info, &refs, SliceType::B).unwrap() == [None; 2],
-                dir == InterPredDir::PredL0
-            );
-        }
-        field.write_block(
-            64,
-            60,
-            4,
-            4,
-            MvField {
-                pred_flag_l1: false,
-                ref_idx_l1: -1,
-                mv_l1: MotionVector::ZERO,
-                ..neighbour
-            },
-        );
-        assert_eq!(
-            above_right_changes(&field, &info, &refs, SliceType::B).unwrap(),
-            [None; 2]
-        );
+        let spatial = [candidate(64), candidate(96)];
+        let select = |flag| select_pair(spatial, [Some(mv(160)), None], &[mv(192)], shift, flag);
+        assert_eq!(select(0), [mv(64); 2]);
+        assert_eq!(select(1), [mv(128), mv(192)]);
     }
 
     #[test]
@@ -913,106 +504,6 @@ mod tests {
             refine_mmvd(&refs, 2, uni, delta, false),
             Err(DecodeError::MissingReference)
         ));
-    }
-
-    #[test]
-    fn wavefront_preserves_the_prefix_and_checks_whether_b2_would_reappear() {
-        let mut motion = MotionField::new(96, 96);
-        let points = [(60, 60), (44, 76), (64, 60), (44, 80), (44, 60)]; // B1, A1, B0, A0, B2
-        for (i, (x, y)) in points.into_iter().enumerate() {
-            motion.write_block(
-                x,
-                y,
-                4,
-                4,
-                MvField {
-                    available: true,
-                    mode_inter: true,
-                    pred_flag_l0: true,
-                    ref_idx_l0: 0,
-                    mv_l0: MotionVector {
-                        x: 4 * (i as i32 + 1),
-                        y: 0,
-                    },
-                    ..MvField::UNAVAILABLE
-                },
-            );
-        }
-        let derive =
-            |field: &MotionField| derive_spatial_merge_candidates(48, 64, 16, 16, field, 2);
-        let original = motion.get_at_luma(44, 60);
-        let b1 = motion.get_at_luma(60, 60);
-        let a1 = motion.get_at_luma(44, 76);
-        let l1 = MvField {
-            pred_flag_l1: true,
-            ref_idx_l1: 0,
-            mv_l1: MotionVector { x: -8, y: 16 },
-            ..b1
-        };
-        // Compare the complete candidate records against an independent
-        // derivation with the actual WPP column cap applied to the grid.
-        for (upper_left, returns) in [
-            (original, true),
-            (MvField::UNAVAILABLE, false),
-            (
-                MvField {
-                    mode_inter: false,
-                    ..original
-                },
-                false,
-            ),
-            (
-                MvField {
-                    mv_l1: l1.mv_l1,
-                    ..b1
-                },
-                false,
-            ),
-            (
-                MvField {
-                    hpel_if_idx: 1,
-                    ..a1
-                },
-                false,
-            ),
-            (
-                MvField {
-                    ref_idx_l0: 1,
-                    ..a1
-                },
-                true,
-            ),
-            (l1, true),
-        ] {
-            motion.clear_region();
-            motion.write_block(44, 60, 4, 4, upper_left);
-            let mut all = derive(&motion);
-            assert_eq!(all.map(|c| c.available), [true, true, true, true, false]);
-            for idx in 0..2 {
-                assert!(!remove_above_right(&mut all, idx, &motion, (48, 64)));
-            }
-            assert!(remove_above_right(&mut all, 3, &motion, (48, 64)));
-            motion.set_region(0, 0, 96, 96, 64);
-            assert_eq!(all[4].available, returns);
-            for (actual, expected) in all.into_iter().zip(derive(&motion)) {
-                assert_eq!(
-                    (actual.available, actual.field),
-                    (expected.available, expected.field)
-                );
-            }
-        }
-
-        motion.clear_region();
-        motion.write_block(44, 80, 4, 4, MvField::UNAVAILABLE);
-        let mut three = derive(&motion);
-        assert!(remove_above_right(&mut three, 2, &motion, (48, 64)));
-        motion.set_region(0, 0, 96, 96, 64);
-        for (actual, expected) in three.into_iter().zip(derive(&motion)) {
-            assert_eq!(
-                (actual.available, actual.field),
-                (expected.available, expected.field)
-            );
-        }
     }
 
     #[test]

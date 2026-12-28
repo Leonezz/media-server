@@ -162,47 +162,6 @@ fn check_traversal<T>(
     Ok(())
 }
 
-/// The pinned OxideAV decoder matches luma rectangles against separate chroma
-/// records with a linear search. Bound the extra work from component
-/// dispatch to four probes per sample of a maximum-size picture.
-struct IntraColumn<'a> {
-    frame: &'a mut PictureBuffer,
-    widths: [usize; 3],
-}
-
-impl<'a> IntraColumn<'a> {
-    fn clip(
-        frame: &'a mut PictureBuffer,
-        right: u32,
-        sub_width: usize,
-    ) -> std::result::Result<Self, DecodeError> {
-        let right = right as usize;
-        let widths = [frame.luma.width, frame.cb.width, frame.cr.width];
-        // Use the allocation geometry of the native planes, including
-        // the placeholder chroma planes of a monochrome buffer.
-        if right == 0
-            || !right.is_multiple_of(sub_width)
-            || right >= widths[0]
-            || widths[1..] != [widths[0] / sub_width; 2]
-        {
-            return Err(DecodeError::InconsistentPicture);
-        }
-        [frame.luma.width, frame.cb.width, frame.cr.width] =
-            [right, right / sub_width, right / sub_width];
-        Ok(Self { frame, widths })
-    }
-}
-
-impl Drop for IntraColumn<'_> {
-    fn drop(&mut self) {
-        [
-            self.frame.luma.width,
-            self.frame.cb.width,
-            self.frame.cr.width,
-        ] = self.widths;
-    }
-}
-
 /// One pass only. Any collection failure drops the complete observation
 /// while the walker still finishes every CU, slice and loop filter.
 pub(in crate::decode) struct Capture {
@@ -296,7 +255,7 @@ impl Capture {
         })
     }
 
-    pub(in crate::decode) fn walks_cus(&self, resampling: bool) -> bool {
+    fn walks_cus(&self, resampling: bool) -> bool {
         self.inter_mts || self.large_intra || self.map.is_ok() || resampling
     }
 
@@ -321,14 +280,23 @@ impl Capture {
         set_ref_subpic_clip(None);
         let (sw, sh) = chroma_subsampling(u32::from(walker.sps().sps_chroma_format_idc));
         set_chroma_subsampling(sw as u32, sh as u32);
-        let full = *walker.layout();
-        let layout = rows.as_ref().map_or(full, |r| r.layout);
+        let layout = rows.as_ref().map_or(*walker.layout(), |r| r.layout);
         let prediction_start = rows.as_ref().map(|_| walker.arith_bits_consumed());
+        let first_ctu = rows.as_ref().map_or(0, |r| r.first_ctu);
+        let (x, y) = placement.map_or((0, 0), |(_, rect)| (rect.x, rect.y));
         for ctu in CtuIter::raster(&layout) {
+            // The prediction walker owns the full picture. Check the tile's
+            // syntax coordinates against its actual position in slice order.
+            let index = first_ctu
+                .checked_add(ctu.ctu_addr_rs)
+                .ok_or(DecodeError::Limit)?;
+            let pos = walker.begin_reconstruction_ctu(index).map_err(backend)?;
+            if (pos.x0, pos.y0, pos.width_luma, pos.height_luma)
+                != (x + ctu.x0, y + ctu.y0, ctu.width_luma, ctu.height_luma)
+            {
+                return Err(DecodeError::InconsistentPicture);
+            }
             let (mut cus, mut infos, residuals) = if let Some(rows) = &mut rows {
-                if ctu.x_ctb == 0 && ctu.y_ctb != 0 {
-                    rows.restart_prediction(walker)?;
-                }
                 rows.decode(&ctu)?
             } else {
                 decode_ctu(walker, &ctu)?
@@ -336,9 +304,6 @@ impl Capture {
             if cus.len() != infos.len() || cus.len() != residuals.len() {
                 return Err(DecodeError::InconsistentPicture);
             }
-            let wpp_edge = ctu.y_ctb != 0
-                && ctu.x_ctb + 1 < layout.pic_width_in_ctbs_y
-                && walker.sps().sps_entropy_coding_sync_enabled_flag;
             for ((cu, info), residual) in cus.iter_mut().zip(&mut infos).zip(&residuals) {
                 if let Some((_, rect)) = placement {
                     if cu.ctu_addr_rs != ctu.ctu_addr_rs
@@ -351,10 +316,7 @@ impl Capture {
                     }
                     // All transform subpart offsets, motion differences
                     // and levels remain relative to their original CU.
-                    cu.ctu_addr_rs = (rect.y / full.ctb_size_y + ctu.y_ctb)
-                        * full.pic_width_in_ctbs_y
-                        + rect.x / full.ctb_size_y
-                        + ctu.x_ctb;
+                    cu.ctu_addr_rs = pos.ctu_addr_rs;
                     cu.cu.x += rect.x;
                     cu.cu.y += rect.y;
                     info.x0 = cu.cu.x;
@@ -372,24 +334,6 @@ impl Capture {
                     self.subblocks.record(walker, info, residual, s)?;
                     if walker.slice_header().sh_slice_type == SliceType::I {
                         None
-                    } else if wpp_edge {
-                        let poc = rows.as_ref().ok_or(DecodeError::InconsistentPicture)?.poc;
-                        let corrected = s.wavefront_input(walker, info, references, poc)?;
-                        // §§8.5.1 and 8.5.6.1. Projecting a merge candidate
-                        // as explicit motion can change native refinement.
-                        if let Some((_, mv)) = &corrected
-                            && mv.pred_flag_l0
-                            && mv.pred_flag_l1
-                            && (self.bdof || self.dmvr)
-                            && !references
-                                .lists
-                                .iter()
-                                .flatten()
-                                .any(|r| r.active && r.scale.is_some_and(|s| s.constraints_active))
-                        {
-                            return Err(DecodeError::Unsupported("WPP bidirectional refinement"));
-                        }
-                        corrected.map(Projection::translation)
                     } else {
                         s.inter_input(walker, info, references)?
                     }
@@ -428,14 +372,7 @@ impl Capture {
                         Some(expected)
                     }
                     None => {
-                        if wpp_edge && info.pred_mode == CuPredMode::Intra {
-                            let right = placement.map_or(0, |(_, tile)| tile.x)
-                                + (ctu.x_ctb + 1) * layout.ctb_size_y;
-                            let view = IntraColumn::clip(frame, right, sw)?;
-                            reconstruct(info, view.frame)?;
-                        } else {
-                            reconstruct(info, frame)?;
-                        }
+                        reconstruct(info, frame)?;
                         None
                     }
                 };
@@ -835,36 +772,6 @@ pub(super) fn translations<R: Copy>(
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[test]
-    fn intra_column_hides_only_the_next_column_and_restores_the_view_on_error() {
-        let mut frame = PictureBuffer::yuv420_filled(160, 96, 0);
-        frame.luma.set(127, 63, 7).unwrap();
-        frame.cb.set(63, 31, 8).unwrap();
-        frame.cr.set(63, 31, 9).unwrap();
-        let rejected = |frame: &mut PictureBuffer| {
-            let view = IntraColumn::clip(frame, 128, 2)?;
-            for (plane, x, y, value) in [
-                (&view.frame.luma, 127, 63, 7),
-                (&view.frame.cb, 63, 31, 8),
-                (&view.frame.cr, 63, 31, 9),
-            ] {
-                assert_eq!(plane.get(x, y), Some(value));
-                assert_eq!(plane.get(x + 1, y), None);
-            }
-            Err::<(), _>(DecodeError::Limit)
-        };
-        assert!(matches!(rejected(&mut frame), Err(DecodeError::Limit)));
-        for right in [0, 63, 160] {
-            assert!(matches!(
-                IntraColumn::clip(&mut frame, right, 2),
-                Err(DecodeError::InconsistentPicture)
-            ));
-        }
-        for plane in [&frame.luma, &frame.cb, &frame.cr] {
-            assert_eq!(plane.width, plane.stride);
-        }
-    }
 
     #[test]
     fn amvp_requires_absence_of_the_whole_transform_tree() {

@@ -77,17 +77,13 @@ impl<'a> PredictionSources<'a> {
     }
 }
 
-// §7.3.11.1 clears both HMVP tables and resets the IBC virtual buffer at
-// each row. The only public reset preserving reconstructed neighbours
-// also reinitializes CABAC. Keep the single real CABAC / QG state here,
-// outside the prediction walker, for the duration of this one slice.
+// The syntax reader owns CABAC and QP state. Prediction follows the slice's
+// actual CTU order for spatial availability, HMVP and IBC row resets.
 pub(super) struct Rows<'a, 's> {
-    pub(super) poc: i32,
+    pub(super) first_ctu: u32,
     pub(super) column_scale: Option<ColumnScale<'s>>,
     pub(super) layout: CtuLayout,
     syntax: RowReader<'a, 's>,
-    header: &'a StatefulSliceHeader,
-    qp_delta: i32,
 }
 
 enum RowReader<'a, 's> {
@@ -113,15 +109,6 @@ impl<'a> Rows<'a, '_> {
             }
             RowReader::Subsets(reader) => reader.finish(walker),
         }
-    }
-
-    pub(super) fn restart_prediction(&self, walker: &mut CtuWalker<'a, 'a>) -> Result<()> {
-        // No bin is read on this walker, including the terminate bin.
-        // The unchanged header keeps prediction and all in-loop filters
-        // on the same picture. No additional slice is decoded or indexed.
-        walker
-            .continue_slice(self.header, self.qp_delta, &self.header.trailing_bits)
-            .map_err(backend)
     }
 }
 
@@ -294,11 +281,7 @@ impl Recovery {
         let slice_index = |step| if tiled { 0 } else { step };
         // The same CABAC reader owns all accepted subsets, including
         // thumbnails and requests whose map cannot fit the budget.
-        let rows = if !sampling.per_cu() && shifts.is_empty() && super::native_filter_rows(au) {
-            RowSyntax::Subsets
-        } else {
-            sampling.rows()
-        };
+        let rows = sampling.syntax_for(au);
         // Native subblock verification needs CU traversal but preserves
         // the signalled optical-flow tools for all other predictions.
         let subblocks = sampling.native_subblocks(au);
@@ -487,6 +470,7 @@ impl Recovery {
         let mut frame = surface.allocate(0);
         let retain = !au.picture_header().prefix.ph_non_ref_pic_flag;
         let mut temporal = None;
+        let mut next_ctu = 0u32;
         for step in 0..steps {
             let i = slice_index(step);
             let sh = &slices[i];
@@ -502,16 +486,10 @@ impl Recovery {
                     .map_err(backend)?;
             }
             let placement = local.as_ref().map(|views| (i, views[step].rect));
-            let row_layout = if placement.is_some()
-                || subsets
-                || (capture.walks_cus(sample_cus)
-                    && layout.pic_height_in_ctbs_y > 1
-                    && super::needs_row_history(au))
-            {
-                Some(local.as_ref().map_or(layout, |views| views[step].layout))
-            } else {
-                None
-            };
+            let row_layout = local
+                .as_ref()
+                .map(|views| views[step].layout)
+                .or_else(|| subsets.then_some(layout));
             let mut syntax = if row_layout.is_some() && !subsets {
                 let range = tiles
                     .as_ref()
@@ -552,8 +530,14 @@ impl Recovery {
                         qp_subdiv,
                     )?)),
                 };
+                let first_ctu = next_ctu;
+                if tiled {
+                    next_ctu = next_ctu
+                        .checked_add(layout.pic_size_in_ctbs_y())
+                        .ok_or(DecodeError::Limit)?;
+                }
                 Some(Rows {
-                    poc: batch.poc,
+                    first_ctu,
                     column_scale: inverse
                         .as_ref()
                         .filter(|_| sh.sh_lmcs_used_flag)
@@ -561,8 +545,6 @@ impl Recovery {
                         .and_then(|(map, (_, rect))| map.column(rect)),
                     syntax,
                     layout,
-                    header: sh,
-                    qp_delta: ph.ph_qp_delta,
                 })
             } else {
                 None

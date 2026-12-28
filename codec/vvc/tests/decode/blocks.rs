@@ -1991,39 +1991,20 @@ fn inter_mts_rejects_the_first_coded_index_without_relying_on_a_hash() {
 }
 
 #[test]
-fn explicit_inter_mts_requires_observable_cus_only_for_inter_slices() {
+fn wavefront_checks_explicit_inter_mts_at_the_coded_transform() {
     // VTM 24.0 low-delay P, synthetic flat 128x128, QP 32, CTUSize=64,
     // MTS=2, WaveFrontSynchro=EntryPointsPresent=1, SAO=ALF=RPR=0.
-    let units = assemble(include_bytes!("../vtm-mts-wpp.vvc"));
-    let mut order = codec_vvc::output::VvcOutputOrder::default();
-    let mut support = codec_vvc::decode::DecodeSupport::default();
-    let mut decoder = Decoder::default();
-    assert_eq!(units.len(), 3);
-    for (i, au) in units.iter().enumerate() {
-        let batch = order.observe(au, ()).unwrap();
-        let check = support.advance(au, &batch);
-        let decoded = decoder.decode(au);
-        if i == 0 {
-            check.unwrap();
-            let pic = decoded.unwrap().unwrap();
-            assert!(pic.hash_checks().eq([HashCheck::Compared {
-                method: HashMethod::Md5,
-                y: true,
-                chroma: Some([true, true]),
-            }]));
-        } else {
-            for err in [check.err(), decoded.err()] {
-                if i == 1 {
-                    assert!(matches!(
-                        err,
-                        Some(DecodeError::Unsupported("wavefront parallel processing"))
-                    ));
-                } else {
-                    assert!(matches!(err, Some(DecodeError::MissingReference)));
-                }
-            }
-        }
-    }
+    // Every CU is 64x64. No mts_idx is present in either P picture.
+    check_rows(
+        include_bytes!("../vtm-mts-wpp.vvc"),
+        &[9],
+        "5a80eafbfd8e35d7ab4bec6d1204cf7d5c0261892edd72c067951d7fc92e08d1",
+        [
+            "049f0dbad32e785bf6fdae8ef9bc9c1ae23ac0bdfe8fc662a15fafc3bf5f0f52",
+            "23f02bb636c7b77029cb9a6f6118edae32e1b6eaffab53fe17523966e7356394",
+            "96a3ad72d3bf75d50e7c8a6e2da959157601af5be54e5dbf421b0a21689fcd7f",
+        ],
+    );
 }
 
 #[test]
@@ -2638,11 +2619,14 @@ fn check_rows<const N: usize>(
         }
         assert_eq!(native_sha256(pic), pixels[i]);
         if i == 0 || stream != WPP_TILES {
-            assert!(pic.hash_checks().eq([HashCheck::Compared {
-                method: HashMethod::Md5,
-                y: true,
-                chroma: Some([true, true])
-            }]));
+            assert!(
+                pic.hash_checks().eq([HashCheck::Compared {
+                    method: HashMethod::Md5,
+                    y: true,
+                    chroma: (pic.chroma_format() != codec_vvc::VvcChromaFormat::Monochrome)
+                        .then_some([true, true])
+                }])
+            );
         }
         let bare = tiny.decode(au).unwrap().unwrap();
         if i > 0 {
@@ -3613,6 +3597,42 @@ fn replay_last_with_map(frames: &[VvcAccessUnit], pictures: &[Picture]) -> Pictu
 // in PH. B: implicit lengths, TMVP and ALF in SH with collocated L1.
 const WPP_CC_P: &[u8] = include_bytes!("../vtm-wpp-ccalf-p.vvc");
 const WPP_CC_B: &[u8] = include_bytes!("../vtm-wpp-ccalf-b.vvc");
+
+#[test]
+fn native_wavefront_preserves_monochrome_and_high_chroma_predictions() {
+    // VTM 24.0, synthetic 192x136 low-delay P and 192x160 random access.
+    // Exercise monochrome 12-bit, 4:2:2 12-bit with bi-prediction and GPM,
+    // and 4:4:4 10-bit. Check VTM's row entries, motion grids and planar output.
+    check_rows(
+        include_bytes!("../vtm-wpp-mono12-p.vvc"),
+        &[11],
+        "ece415a7279d394e99578c2043c6a0bd327ed5eb83857e77286beac967765ada",
+        [
+            "5a9956b48b4435e7f796c35d67ff9d77fd6efbc21b83192c3a57db78b6fafa8a",
+            "c67e64cae599a0d31022493001dba6308b7c9c1d6cd6c049cd8f8e75fe162ef1",
+        ],
+    );
+    check_rows(
+        include_bytes!("../vtm-wpp-422-b.vvc"),
+        &[344],
+        "3198e2d355b4502fd71348315e7115c6caf138a4ddcfa4f07024af2ef6d95ee1",
+        [
+            "c86974b4b74fb27f43fef901e026c2faed462a7209d68ff49b977c4bc1c7356d",
+            "b3c1a8e178286dabbd97221c4cb353f5d737045957ff82a22dbab52977d15d55",
+            "dedae2ac3bb6236c5aa913f0398c0524881ee0558ae7e282ace1bc42114e5d6c",
+            "13883fbe9cd6d444154e969ab0932849b895079e3166fc3caaa8780e17b9ccf0",
+        ],
+    );
+    check_rows(
+        include_bytes!("../vtm-wpp-444-p.vvc"),
+        &[8],
+        "3b7c61374d03e581a60fd7c2e87d5c377e9a2a496d88009bf014a585563d8afe",
+        [
+            "4b774f8a58dea5b5d30c563c9a5e8935c8165d4efe87a77ab198c89c8f6d0407",
+            "131536cbece3312a5d20db1aa060e26414e5acd32b3118f0024536ea51cd18f0",
+        ],
+    );
+}
 
 #[test]
 fn native_wavefront_keeps_aps_and_motion_when_only_the_last_picture_is_observed() {
