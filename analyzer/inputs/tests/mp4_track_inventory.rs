@@ -1222,6 +1222,336 @@ fn audio_fragment(entry: SampleEntry) -> Vec<u8> {
     result
 }
 
+mod duration_evidence {
+    use super::*;
+    use analyzer_inputs::{
+        ByteSource, SessionBuilder, SessionOrigin, formats,
+        ingest::{
+            IngestDraft,
+            mp4::{Mp4DurationSource, Mp4Stream, push_box},
+        },
+    };
+    use mp4_formats::{
+        boxes::{MovieFragmentBox, TrackRunBox, TrunSample},
+        header::parse_child_boxes,
+    };
+
+    fn fixture(default: Option<u32>) -> (Vec<u8>, MovieFragmentBox) {
+        let wire = audio_fragment(aac_entry(2, &[0x11, 0x90]));
+        let boxes = parse_child_boxes(wire.into()).unwrap();
+        let payload = |kind| {
+            boxes
+                .iter()
+                .find(|b| b.header.box_type == kind)
+                .unwrap()
+                .payload
+                .clone()
+        };
+        let mut movie = MovieBox::decode_exact(payload(FourCC::MOOV)).unwrap();
+        let trex = &mut movie.mvex.as_mut().unwrap().trexs;
+        if let Some(ticks) = default {
+            trex[0].default_sample_duration = ticks;
+        } else {
+            trex.clear();
+        }
+        let moof = MovieFragmentBox::decode_exact(payload(FourCC::MOOF)).unwrap();
+        (build_mp4(&movie, &[]).to_vec(), moof)
+    }
+
+    fn run(offset: i32, durations: &[Option<u32>]) -> TrackRunBox {
+        TrackRunBox {
+            full_header: FullBoxHeader::new(0, 0),
+            data_offset: Some(offset),
+            first_sample_flags: None,
+            sample_count: durations.len() as u32,
+            samples: durations
+                .iter()
+                .map(|&duration| TrunSample {
+                    duration,
+                    size: Some(4),
+                    ..Default::default()
+                })
+                .collect(),
+        }
+    }
+
+    fn append(bytes: &mut Vec<u8>, mut moof: MovieFragmentBox, count: usize) {
+        // Test vectors specify offsets relative to the mdat payload.
+        let base = encode_box(FourCC::MOOF, &moof).unwrap().len() as i32 + 8;
+        for traf in &mut moof.trafs {
+            for run in &mut traf.truns {
+                *run.data_offset.as_mut().unwrap() += base;
+            }
+        }
+        bytes.extend(encode_box(FourCC::MOOF, &moof).unwrap());
+        bytes
+            .extend(encode_raw_box(FourCC::MDAT, &[0x21, 0x10, 0x04, 0x60].repeat(count)).unwrap());
+    }
+
+    #[test]
+    fn equal_values_keep_the_actual_declaration_across_sorting_skips_and_reinitialization() {
+        use Mp4DurationSource::{Tfhd, Trex, Trun};
+        let (init, mut moof) = fixture(Some(1024));
+        let mut wire = init.clone();
+        let mut inherited = moof.trafs[0].clone();
+        inherited.truns = vec![run(16, &[None])];
+        let mut skipped = inherited.clone();
+        skipped.tfhd.track_id += 10;
+        skipped.truns = vec![run(0, &[Some(1024)])];
+        let mut later = inherited.clone();
+        later.tfdt.as_mut().unwrap().base_media_decode_time = 2048;
+        later.tfhd.default_sample_duration = Some(1024);
+        later.truns = vec![
+            run(4, &[None]),
+            run(8, &[Some(0), Some(1024)]),
+            run(-1, &[None]), // Starts inside the mdat header and never becomes a frame.
+        ];
+        moof.trafs = vec![skipped, later, inherited.clone()];
+        append(&mut wire, moof.clone(), 5);
+        inherited.truns = vec![run(0, &[None])];
+        moof.trafs = vec![inherited];
+        append(&mut wire, moof.clone(), 1);
+        wire.extend(init);
+        append(&mut wire, moof, 1);
+        let session =
+            analyzer_inputs::Inputs::from_bytes("choices.mp4", wire.into(), None).unwrap();
+        let index = session.mp4_durations().unwrap();
+        assert_eq!(index.omitted(), 0);
+        let rows: Vec<_> = index.rows().collect();
+        assert_eq!(rows.len(), 7);
+        let moof = rows[0].moof;
+        assert_eq!(index.fragment(moof).len(), 5);
+        assert!(index.row(moof, 0, 0, 0).is_none());
+        let tfhd = Tfhd { moof, traf: 1 };
+        let trex = Trex {
+            init: rows[0].init,
+            trex: 0,
+        };
+        assert_eq!(rows[0].source, Some(tfhd));
+        assert_eq!(rows[0].ticks, Some(1024));
+        assert_eq!(rows[1].ticks, Some(0));
+        assert_eq!(rows[1].dts_ticks, rows[2].dts_ticks);
+        assert_eq!(rows[2].ticks, Some(1024));
+        for sample in 0..2 {
+            let source = Trun {
+                moof,
+                traf: 1,
+                run: 1,
+                sample,
+            };
+            assert_eq!(index.uses(source).collect::<Vec<_>>(), [rows[sample + 1]]);
+        }
+        assert_eq!(
+            index
+                .uses(Trun {
+                    moof,
+                    traf: 1,
+                    run: 0,
+                    sample: 0
+                })
+                .count(),
+            0
+        );
+        assert_eq!(index.uses(tfhd).collect::<Vec<_>>(), [rows[0], rows[3]]);
+        assert_eq!(
+            index.users(tfhd).collect::<Vec<_>>(),
+            [rows[0].frame.unwrap()]
+        );
+        assert_eq!(rows[3].layout_error, None);
+        assert_eq!(rows[3].frame, None);
+        assert_eq!(rows[4].ticks, Some(1024));
+        assert!(rows[4].frame.unwrap() < rows[0].frame.unwrap());
+        assert_ne!(rows[4].moof, rows[5].moof);
+        assert_eq!(index.uses(trex).collect::<Vec<_>>(), [rows[4], rows[5]]);
+        assert_ne!(rows[6].init, rows[5].init);
+        assert_eq!(
+            index.uses(rows[6].source.unwrap()).collect::<Vec<_>>(),
+            [rows[6]]
+        );
+        for row in rows {
+            assert_eq!(
+                index.row(row.moof, row.traf, row.run, row.sample),
+                Some(row)
+            );
+            if let Some(id) = row.frame {
+                assert_eq!(index.sample(id), Some(row));
+                let record = session.mp4_record(id).unwrap();
+                assert_eq!(record.init, row.init);
+                assert_eq!(record.clock().unwrap().duration, row.ticks.unwrap());
+                assert_eq!(
+                    session.frame(id).unwrap().payload_range.start as u64,
+                    row.file_offset.unwrap()
+                );
+            }
+        }
+        for frame in session
+            .frames
+            .iter()
+            .filter(|f| f.kind == FrameKind::Config)
+        {
+            assert!(index.sample(frame.id).is_none());
+        }
+    }
+
+    #[test]
+    fn non_local_rows_and_reversed_mdat_arrivals_keep_their_original_positions() {
+        use mp4_formats::boxes::{DataEntryUrlBox, DataInformationBox, DataReferenceEntry};
+        let (init, mut moof) = fixture(Some(1024));
+        let moov = parse_child_boxes(init.into()).unwrap().pop().unwrap();
+        let mut movie = MovieBox::decode_exact(moov.payload).unwrap();
+        let minf = &mut movie.tracks[0].mdia.minf;
+        let mut refs = DataInformationBox::self_contained();
+        refs.dref
+            .entries
+            .push(DataReferenceEntry::Url(DataEntryUrlBox {
+                full_header: FullBoxHeader::new(0, 0),
+                location: "alternate.m4a".into(),
+            }));
+        minf.dinf = Some(refs);
+        let mut external = minf.stbl.stsd.entries[0].clone();
+        let SampleEntry::Mp4a { audio, .. } = &mut external else {
+            unreachable!()
+        };
+        audio.data_reference_index = 2;
+        minf.stbl.stsd.entries.push(external);
+
+        let mut wire = build_mp4(&movie, &[]).to_vec();
+        let mut remote = moof.trafs[0].clone();
+        remote.tfhd.sample_description_index = Some(2);
+        remote.truns = vec![run(0, &[None])];
+        // The first local sample belongs to the second mdat. The second
+        // shares a byte coordinate with the excluded external sample.
+        moof.trafs[0].truns = vec![run(12, &[None]), run(0, &[None])];
+        moof.trafs.insert(0, remote);
+        append(&mut wire, moof, 1);
+        wire.extend(encode_raw_box(FourCC::MDAT, &[0x21, 0x10, 0x04, 0x60]).unwrap());
+        let session = analyzer_inputs::Inputs::from_bytes("split.mp4", wire.into(), None).unwrap();
+        let index = session.mp4_durations().unwrap();
+        let rows: Vec<_> = index.rows().collect();
+        assert_eq!(rows.len(), 3);
+        assert_eq!(rows[0].file_offset, rows[2].file_offset);
+        assert_eq!(rows[0].layout_error, None);
+        assert_eq!(rows[0].frame, None);
+        let first = rows[1].frame.unwrap();
+        let second = rows[2].frame.unwrap();
+        assert!(second < first);
+        assert_eq!(index.sample(first), Some(rows[1]));
+        assert_eq!(index.sample(second), Some(rows[2]));
+        let source = rows[0].source.unwrap();
+        assert_eq!(index.uses(source).count(), 3);
+        assert_eq!(index.users(source).collect::<Vec<_>>(), [first, second]);
+    }
+
+    #[test]
+    fn missing_duration_and_lost_clock_retain_distinct_rows_until_tfdt_recovers() {
+        let (mut wire, mut moof) = fixture(None);
+        let first = &mut moof.trafs[0];
+        first.truns = vec![run(0, &[None]), run(4, &[Some(0)])];
+        let mut recovered = first.clone();
+        recovered.tfdt.as_mut().unwrap().base_media_decode_time = 200;
+        recovered.tfhd.default_sample_duration = Some(0);
+        recovered.truns = vec![run(8, &[None])];
+        moof.trafs.push(recovered);
+        append(&mut wire, moof, 3);
+        let session = analyzer_inputs::Inputs::from_bytes("lost.mp4", wire.into(), None).unwrap();
+        let index = session.mp4_durations().unwrap();
+        let rows: Vec<_> = index.rows().collect();
+        assert_eq!(rows.len(), 3);
+        assert_eq!(rows[0].source, None);
+        assert_eq!(rows[0].ticks, None);
+        assert_eq!(rows[0].layout_error, Some("missing sample duration"));
+        assert_eq!(rows[1].ticks, Some(0));
+        assert_eq!(rows[1].dts_ticks, None);
+        assert_eq!(
+            rows[1].layout_error,
+            Some("unresolved or overflowing decode time")
+        );
+        let source = rows[1].source.unwrap();
+        assert_eq!(index.uses(source).collect::<Vec<_>>(), [rows[1]]);
+        assert_eq!(index.users(source).count(), 0);
+        assert!(rows[..2].iter().all(|row| row.frame.is_none()));
+        assert_eq!(rows[2].dts_ticks, Some(200));
+        assert_eq!(rows[2].ticks, Some(0));
+        assert_eq!(index.sample(rows[2].frame.unwrap()), Some(rows[2]));
+    }
+
+    #[test]
+    fn a_late_file_only_configuration_is_never_the_duration_consumer() {
+        // The AAC payload is invalid for this dec3, but a physical sample
+        // still exists and gets a separate record after the configuration.
+        let session = analyzer_inputs::Inputs::from_bytes(
+            "damaged.mp4",
+            audio_fragment(eac3_entry()).into(),
+            None,
+        )
+        .unwrap();
+        let index = session.mp4_durations().unwrap();
+        let frames = session.track_frames(TrackId(0));
+        assert_eq!(frames.len(), 2);
+        let (config, sample) = (frames[0], frames[1]);
+        assert_eq!(session.frame(config).unwrap().kind, FrameKind::Config);
+        assert!(session.frame(sample).unwrap().is_corrupted);
+        assert!(index.sample(config).is_none());
+        assert_eq!(index.rows().len(), 1);
+        let row = index.sample(sample).unwrap();
+        assert_eq!(row.frame, Some(sample));
+        assert_eq!(row.layout_error, None);
+        assert_eq!(
+            index.users(row.source.unwrap()).collect::<Vec<_>>(),
+            [sample]
+        );
+    }
+
+    #[test]
+    fn appending_mdat_and_another_moof_preserves_previously_published_evidence() {
+        let (mut wire, mut moof) = fixture(Some(1024));
+        moof.trafs[0].truns = vec![run(0, &[None])];
+        append(&mut wire, moof.clone(), 1);
+        append(&mut wire, moof, 1);
+        let bytes = Bytes::from(wire);
+        let mut stream = Mp4Stream::default();
+        let mut builder = SessionBuilder::new(formats::MP4, SessionOrigin::LiveTransport);
+        let mut snapshots = Vec::new();
+        let mut draft = IngestDraft::default();
+        let mut start = 0;
+        for child in parse_child_boxes(bytes.clone()).unwrap() {
+            let kind = child.header.box_type;
+            let end = start + child.encode_to_bytes().unwrap().len();
+            let source = ByteSource::from_bytes("live", bytes.slice(..end));
+            let id = push_box(&mut draft, kind.0, start..end, 0);
+            stream
+                .index_box(&mut draft, &source, id, None, &mut ())
+                .unwrap();
+            start = end;
+            if kind == FourCC::MDAT {
+                // The new frame also links back to an already published moof.
+                builder.mark_prefix_changed();
+            }
+            snapshots.push(builder.snapshot_appended(source, &mut draft).unwrap());
+        }
+        let [_, init, before, first, second, complete] = snapshots.as_slice() else {
+            panic!()
+        };
+        assert!(init.mp4_durations().is_none());
+        let pending = before.mp4_durations().unwrap().rows().next().unwrap();
+        let source = pending.source.unwrap();
+        assert_eq!(pending.frame, None);
+        assert_eq!(before.mp4_durations().unwrap().users(source).count(), 0);
+        let first = first.mp4_durations().unwrap();
+        let second = second.mp4_durations().unwrap();
+        let complete = complete.mp4_durations().unwrap();
+        assert_eq!(first.uses(source).count(), 1);
+        assert_eq!(first.users(source).count(), 1);
+        assert_eq!(second.uses(source).count(), 2);
+        assert_eq!(second.users(source).count(), 1);
+        assert_eq!(complete.users(source).count(), 2);
+        let new = complete.users(source).last().unwrap();
+        assert!(first.sample(new).is_none());
+        assert!(second.sample(new).is_none());
+        assert_eq!(complete.sample(new), complete.rows().last());
+    }
+}
+
 #[test]
 fn essential_sample_tables_do_not_feed_the_indexer_or_hide_an_alternate_track() {
     use mp4_formats::boxes::SampleGroupDescriptionBox;
