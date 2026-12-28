@@ -1,5 +1,6 @@
 use std::num::NonZeroU64;
 
+use bytes::Bytes;
 use codec_aac::mpeg4_configuration::audio_specific_config::AudioSpecificConfig;
 use codec_common::audio::{
     AudioCodecCommon, AudioConfig, AudioFormat, AudioFrameInfo, ChannelLayout, OpusConfig,
@@ -19,7 +20,6 @@ use flv_formats::tag::{
 };
 use media_core::MediaFrame;
 use smallvec::{SmallVec, smallvec};
-use tokio_util::bytes::Bytes;
 use wire_codec::WireDecode;
 use yams_diagnostics::{Diagnostic, ResultExt, frame};
 

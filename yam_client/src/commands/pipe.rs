@@ -95,10 +95,10 @@ pub async fn execute(global: GlobalOpts, args: PipeArgs) -> ClientResult<Pipelin
             ice_restart_after: None,
             ice_restart_rebind: false,
             moq_underlay: args.moq_underlay,
-            moq_fetch: None,
+            moq: Default::default(),
             ordered: outputs.iter().any(|o| matches!(o, Output::Recording(_))),
         };
-        spawn_protocol_pull_source(cfg, tap.clone(), cancel.clone())?
+        spawn_protocol_pull_source(cfg, tap.producer(), cancel.clone())?
     } else {
         let use_mp4 = match args.in_format {
             Some(FileInputFormat::Mp4) => true,
@@ -151,11 +151,12 @@ pub async fn execute(global: GlobalOpts, args: PipeArgs) -> ClientResult<Pipelin
                     moq_publish_mode: args.moq_publish_mode,
                     keyframe_tx: source.keyframe_tx.clone(),
                 };
-                spawn_protocol_push_sink(push_cfg, tap.clone(), cancel.clone())
+                spawn_protocol_push_sink(push_cfg, tap.producer(), cancel.clone())
             }
         })
         .collect::<ClientResult<Vec<_>>>()?;
 
+    let tap = tap.start()?;
     let _ = setup_guard.disarm();
     let pipeline = run_with_tap(
         source,

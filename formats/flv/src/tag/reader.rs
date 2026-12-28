@@ -1,11 +1,11 @@
-use tokio_util::bytes::Buf;
+use bytes::Buf;
 use wire_codec::{
     ByteCursor, ByteReader, StructSchema, WireDecode, WireFrame, WireInspect, WireInspectWith,
 };
 
 use crate::errors::FLVError;
 
-use super::{FLVTag, FLVTagBodyWithFilter, FLVTagHeader, flv_tag_header::FLVTagType};
+use super::{FLVTag, FLVTagBodyWithFilter, FLVTagHeader};
 
 impl WireInspect for FLVTag {
     type Error = FLVError;
@@ -34,11 +34,6 @@ impl WireDecode for FLVTag {
 
 impl WireFrame for FLVTag {
     fn peek_frame_len(buf: &[u8]) -> Result<Option<usize>, Self::Error> {
-        if buf.len() < FLVTagHeader::LEN {
-            return Ok(None);
-        }
-        let _tag_type: FLVTagType = (buf[0] & 0b1_1111).try_into()?;
-        let data_size = ((buf[1] as usize) << 16) | ((buf[2] as usize) << 8) | (buf[3] as usize);
-        Ok(Some(FLVTagHeader::LEN + data_size))
+        Ok(FLVTagHeader::peek(buf)?.map(|prefix| prefix.tag_len() as usize))
     }
 }

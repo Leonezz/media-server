@@ -12,8 +12,8 @@ use crate::{
     },
     payload_types::rtp_payload_type::{audio_get_rtp_clockrate, get_audio_rtp_payload_type},
 };
+use bytes::{Bytes, BytesMut};
 use codec_common::audio::AudioCodecCommon;
-use tokio_util::bytes::{Bytes, BytesMut};
 use utils::random;
 use wire_codec::{ByteWriter, WireEncodeWith};
 use yams_diagnostics::{ContextError, Diagnostic, frame};
@@ -214,7 +214,7 @@ impl RtpTrivialPacketPacketizer for RtpMpeg4GenericPacketPacketizer {
 mod tests {
     use super::*;
     use crate::codec::mpeg4_generic::packet::RtpMpeg4GenericPacket;
-    use tokio_util::either::Either;
+    use either::Either;
     use wire_codec::{WireDecode, WireEncode};
 
     #[test]

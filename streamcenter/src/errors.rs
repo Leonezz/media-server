@@ -12,6 +12,8 @@ pub enum StreamCenterError {
     InvalidLimits,
     #[error("request exceeds the command payload budget")]
     RequestTooLarge,
+    #[error("matching publications exceed the observation limit")]
+    ObservationLimitExceeded,
     #[error("delivery budget exhausted: {0}")]
     Delivery(#[from] DeliveryError),
     #[error("requested replay exceeds its budget")]
@@ -21,7 +23,7 @@ pub enum StreamCenterError {
     #[error("stream not found")]
     StreamNotFound(StreamIdentifier),
     #[error("subscriber not found: {0}")]
-    SubscriberNotFound(crate::events::SubscriptionId),
+    SubscriberNotFound(stream_types::SubscriptionId),
     #[error("stream control queue is busy")]
     Busy,
     #[error("stream center or subscription is closed")]
@@ -73,9 +75,13 @@ impl StreamCenterError {
         match self {
             Self::InvalidLimits => reason!("stream.invalid_limits"),
             Self::RequestTooLarge => reason!("stream.request_too_large"),
+            Self::ObservationLimitExceeded => reason!("stream.observation_limit_exceeded"),
             Self::Delivery(DeliveryError::FrameTooLarge) => reason!("stream.frame_too_large"),
             Self::Delivery(DeliveryError::RecoveryTimeout) => reason!("stream.recovery_timeout"),
             Self::Delivery(DeliveryError::Overloaded) => reason!("stream.overloaded"),
+            Self::Delivery(DeliveryError::MissingVideoDependency) => {
+                reason!("stream.missing_video_dependency")
+            }
             Self::ReplayTooLarge => reason!("stream.replay_too_large"),
             Self::DuplicateStream(_) => reason!("stream.duplicate"),
             Self::StreamNotFound(_) => reason!("stream.not_found"),

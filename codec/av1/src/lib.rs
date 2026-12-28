@@ -17,7 +17,7 @@ pub mod seq;
 mod tests {
     use std::num::NonZeroU32;
 
-    use tokio_util::bytes::Bytes;
+    use bytes::Bytes;
     use wire_codec::{
         BitHit, BitPos, ByteReader, WireDecode, WireEncode, WireInspect,
         cicp::{CicpColorPrimaries, CicpMatrixCoefficients, CicpTransferCharacteristics},

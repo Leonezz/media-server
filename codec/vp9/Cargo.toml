@@ -17,7 +17,7 @@ decode = []
 media-standards = { workspace = true }
 yams-diagnostics = { workspace = true }
 thiserror = { workspace = true }
-tokio-util = { workspace = true }
+bytes = { workspace = true }
 
 codec-vp8 = { workspace = true }
 wire-codec = { workspace = true }

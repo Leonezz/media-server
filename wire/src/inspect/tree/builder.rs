@@ -5,7 +5,8 @@ use bytes::Bytes;
 
 use super::{
     BitCoding, BitOrder, BitPos, BitSpan, FieldDescriptor, FieldSpec, InspectLabel, InspectReport,
-    NodeId, NodeStatus, ScopeSpec, SyntaxDiagnostic, SyntaxNode, SyntaxTree, SyntaxValue,
+    LengthBound, NodeId, NodeStatus, ScopeSpec, SyntaxDiagnostic, SyntaxNode, SyntaxTree,
+    SyntaxValue,
 };
 
 // Diagnostic output is best effort. Hitting its budget must not change the
@@ -177,6 +178,16 @@ impl SyntaxTreeBuilder {
         start: BitPos,
         error: &impl fmt::Display,
     ) {
+        self.invalidate_field_at(field, start, error, |coding| coding == BitCoding::Text);
+    }
+
+    pub(in crate::inspect) fn invalidate_field_at(
+        &mut self,
+        field: FieldSpec,
+        start: BitPos,
+        error: &impl fmt::Display,
+        accepts: impl Fn(BitCoding) -> bool,
+    ) {
         let Some(parent) = self.current_parent() else {
             return;
         };
@@ -185,7 +196,7 @@ impl SyntaxTreeBuilder {
             .rev()
             .find(|node| {
                 node.span.start == start
-                    && node.coding == BitCoding::Text
+                    && accepts(node.coding)
                     && std::ptr::eq(node.desc, field.descriptor())
             })
         else {
@@ -299,6 +310,21 @@ impl SyntaxTreeBuilder {
 
     pub(in crate::inspect) fn node_count(&self) -> usize {
         self.usage.nodes
+    }
+
+    /// Capture a local arena position before an operation. Usage also counts
+    /// attachments, whose nodes live in separate arenas.
+    pub(in crate::inspect) fn next_node_id(&self) -> NodeId {
+        NodeId(self.tree.nodes.len() as u32)
+    }
+
+    pub(in crate::inspect) fn record_length_bound(&mut self, bound: LengthBound) {
+        // An omitted field or scope may not claim an unrelated existing node.
+        if bound.prefix.index() < bound.payload.index()
+            && bound.payload.index() < self.tree.nodes.len()
+        {
+            self.tree.length_bounds.push(bound);
+        }
     }
 
     pub(in crate::inspect) fn omit_output(&mut self) {
@@ -460,6 +486,8 @@ impl SyntaxTreeBuilder {
         let clipped = tree.nodes.len() > free;
         if clipped {
             tree.nodes.truncate(free);
+            tree.length_bounds
+                .retain(|b| b.prefix.index() < free && b.payload.index() < free);
             tree.diagnostics.retain(|d| d.node_id.index() < free);
         }
         if !tree.ebsp_escapes.is_empty() {
@@ -478,7 +506,27 @@ impl SyntaxTreeBuilder {
         let Some(parent) = self.current_parent() else {
             return 0;
         };
-        self.mount_at_node(parent, base_byte_offset, before_byte, subtree)
+        let first = self.tree.nodes.len();
+        let inserted = self.mount_at_node(parent, base_byte_offset, before_byte, subtree);
+        // A byte cursor can record the raw field before interpreting its
+        // entire EBSP. The field is already closed when we learn its escapes.
+        if inserted != 0 {
+            let mounted = self.tree.nodes[first].span;
+            let raw = &mut self.tree.nodes[first - 1];
+            if raw.parent == Some(parent)
+                && raw.coding == BitCoding::Blob
+                && matches!(raw.value, SyntaxValue::BytesRange { .. })
+                && raw.span.start == mounted.start
+                && raw.span.end == mounted.end
+            {
+                crate::inspect::arithmetic::account_escapes(
+                    &mut raw.span,
+                    &self.tree.ebsp_escapes,
+                    false,
+                );
+            }
+        }
+        inserted
     }
 
     pub(in crate::inspect) fn mount_at_node(

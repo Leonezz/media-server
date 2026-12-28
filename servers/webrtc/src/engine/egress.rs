@@ -1,13 +1,11 @@
 //! WHEP packetization, layer switching and per-packet header extensions.
 use std::time::{Instant, SystemTime};
 use webrtc_signaling::WebRtcSelectLayerResponse;
-use yams_diagnostics::{FailureCount, log_failure, reason};
+use yams_diagnostics::{FailureCount, reason};
 
 use codec_common::video::VideoCodecCommon;
 use rtp_adapter::{RtpEgressTrackEngine, sdp::RtpTrackSpec};
-use rtp_formats::{
-    codec::telephone_event::RtpDtmfPacketizer, header::PayloadType, packet::RtpTrivialPacket,
-};
+use rtp_formats::{codec::telephone_event::RtpDtmfPacketizer, packet::RtpTrivialPacket};
 use rtp_session::fec::{AudioRedSender, VideoFecMode, VideoFecSender};
 use stream_center::{
     events::LayerSelectionResult,
@@ -96,8 +94,7 @@ impl WhepEgress {
                 Some(NegotiatedVideoFec::FlexFec {
                     payload_type, ssrc, ..
                 }) => {
-                    let pt = PayloadType::try_from(payload_type)
-                        .map_err(webrtc_proto::errors::WebRtcProtoError::from)?;
+                    let pt = webrtc_proto::negotiate::fec_payload_type(payload_type)?;
                     Some(VideoFecSender::new(
                         VideoFecMode::FlexFec {
                             payload_type: pt,
@@ -108,10 +105,8 @@ impl WhepEgress {
                     ))
                 }
                 Some(NegotiatedVideoFec::RedUlpFec { red_pt, ulpfec_pt }) => {
-                    let red_pt = PayloadType::try_from(red_pt)
-                        .map_err(webrtc_proto::errors::WebRtcProtoError::from)?;
-                    let ulpfec_pt = PayloadType::try_from(ulpfec_pt)
-                        .map_err(webrtc_proto::errors::WebRtcProtoError::from)?;
+                    let red_pt = webrtc_proto::negotiate::fec_payload_type(red_pt)?;
+                    let ulpfec_pt = webrtc_proto::negotiate::fec_payload_type(ulpfec_pt)?;
                     Some(VideoFecSender::new(
                         VideoFecMode::RedUlpFec { red_pt, ulpfec_pt },
                         DEFAULT_VIDEO_FEC_GROUP,
@@ -143,8 +138,7 @@ impl WhepEgress {
                     )?,
             );
             egress.audio_red_tx = if let Some(af) = negotiated.audio_fec {
-                let pt = PayloadType::try_from(af.red_pt)
-                    .map_err(webrtc_proto::errors::WebRtcProtoError::from)?;
+                let pt = webrtc_proto::negotiate::fec_payload_type(af.red_pt)?;
                 let red_mtu = negotiated
                     .extmap
                     .packetizer_mtu(WEBRTC_MTU, &a.mid, None, false)?;
@@ -187,12 +181,34 @@ impl WhepEgress {
             self.target_layer = None;
             self.layer_switches = 0;
             self.observe_layers(obs, false);
+        } else if negotiated.video_fec.is_none() {
+            self.video_fec_tx = None;
         }
         if negotiated.audio.is_none() {
             self.audio_packetizer = None;
             self.audio_red_tx = None;
             self.audio_dtmf = None;
+        } else {
+            if negotiated.audio_fec.is_none() {
+                self.audio_red_tx = None;
+            }
+            if negotiated
+                .audio
+                .as_ref()
+                .is_none_or(|a| a.telephone_event.is_none())
+            {
+                self.audio_dtmf = None;
+            }
         }
+    }
+
+    #[cfg(test)]
+    pub(super) fn has_extension_tx(&self) -> (bool, bool, bool) {
+        (
+            self.video_fec_tx.is_some(),
+            self.audio_red_tx.is_some(),
+            self.audio_dtmf.is_some(),
+        )
     }
 
     fn observe_layers(&self, obs: &WebRtcSessionObs, switched: bool) {
@@ -401,14 +417,11 @@ impl WebRtcPeerEngine {
                     }
                     Err(err) => {
                         if let Some(count) = self.egress.fec_failures.record() {
-                            log_failure!(
-                                WARN,
-                                "webrtc.egress.audio_red",
-                                &err,
-                                reason!("webrtc.fec_wrap"),
-                                "failed to wrap outbound audio RED packet",
-                                count = count
-                            );
+                            self.diagnostics.push(super::PeerDiagnostic::AudioRed {
+                                report: yams_diagnostics::DiagnosticReport::capture(&err)
+                                    .with_fallback(reason!("webrtc.fec_wrap")),
+                                count,
+                            });
                         }
                     }
                 }
@@ -449,28 +462,23 @@ impl WebRtcPeerEngine {
                             }
                             Err(err) => {
                                 if let Some(count) = self.egress.fec_failures.record() {
-                                    log_failure!(
-                                        WARN,
-                                        "webrtc.egress.video_fec_send",
-                                        &err,
-                                        reason!("webrtc.fec_send"),
-                                        "failed to send outbound video FEC repair packet",
-                                        count = count
-                                    );
+                                    self.diagnostics.push(super::PeerDiagnostic::VideoFecSend {
+                                        report: yams_diagnostics::DiagnosticReport::capture(&err)
+                                            .with_fallback(reason!("webrtc.fec_send")),
+                                        count,
+                                    });
                                 }
                             }
                         }
                     }
                     Some(Err(err)) => {
                         if let Some(count) = self.egress.fec_failures.record() {
-                            log_failure!(
-                                WARN,
-                                "webrtc.egress.video_fec_gen",
-                                &err,
-                                reason!("webrtc.fec_generate"),
-                                "failed to generate outbound video FEC repair packet",
-                                count = count
-                            );
+                            self.diagnostics
+                                .push(super::PeerDiagnostic::VideoFecGenerate {
+                                    report: yams_diagnostics::DiagnosticReport::capture(&err)
+                                        .with_fallback(reason!("webrtc.fec_generate")),
+                                    count,
+                                });
                         }
                     }
                     Some(Ok(None)) | None => {}

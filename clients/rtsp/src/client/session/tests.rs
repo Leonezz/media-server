@@ -190,7 +190,9 @@ async fn teardown_skipped_when_outbound_pending_or_transport_error() {
         RtspClientError::ReadIdleTimeout(Duration::from_secs(1)),
         RtspClientError::UnexpectedEof("eof"),
         RtspClientError::Io(std::io::ErrorKind::BrokenPipe.into()),
-        RtspClientError::ClientUtils(ClientUtilsError::DialTimeout(DialStage::Protocol)),
+        RtspClientError::ClientUtils(ClientUtilsError::Network(
+            client_utils::errors::NetworkError::DialTimeout(DialStage::Protocol),
+        )),
         RtspClientError::ClientUtils(ClientUtilsError::Cancelled),
     ] {
         session.tcp_unclean = false;
@@ -220,7 +222,7 @@ async fn publish_eof_surfaces_flush_error_and_teardown_bounds_wait_honors_stop_a
         .with_max_level(tracing::Level::DEBUG)
         .with_writer(logs.writer())
         .finish();
-    let _guard = tracing::subscriber::set_default(subscriber);
+    let _guard = yams_diagnostics::testing::set_default!(subscriber);
     let config = RtspClientConfig {
         connect_timeout: Duration::from_secs(5),
         engine: RtspClientEngineConfig {
@@ -360,7 +362,9 @@ async fn pull_enforces_setup_deadline_before_play_starts() {
         .expect("stalled RTSP pull setup must time out");
     assert!(matches!(
         err,
-        RtspClientError::ClientUtils(ClientUtilsError::DialTimeout(DialStage::Protocol))
+        RtspClientError::ClientUtils(ClientUtilsError::Network(
+            client_utils::errors::NetworkError::DialTimeout(DialStage::Protocol)
+        ))
     ));
     assert_eq!(start.elapsed(), Duration::from_millis(800));
 }
@@ -571,7 +575,7 @@ async fn teardown_exits_immediately_on_non_200_response_without_waiting_for_slee
         .with_max_level(tracing::Level::DEBUG)
         .with_writer(logs.writer())
         .finish();
-    let _guard = tracing::subscriber::set_default(subscriber);
+    let _guard = yams_diagnostics::testing::set_default!(subscriber);
     let config = RtspClientConfig {
         connect_timeout: Duration::from_secs(5),
         engine: RtspClientEngineConfig {
@@ -630,7 +634,7 @@ async fn keepalive_rejections_are_sampled_without_ending_the_stream_or_logging_p
         .with_max_level(tracing::Level::DEBUG)
         .with_writer(logs.writer())
         .finish();
-    let _guard = tracing::subscriber::set_default(subscriber);
+    let _guard = yams_diagnostics::testing::set_default!(subscriber);
     let config = RtspClientConfig {
         engine: RtspClientEngineConfig {
             send_options: false,

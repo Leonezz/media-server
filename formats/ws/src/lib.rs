@@ -44,7 +44,13 @@ mod tests {
         let rep = WsFrame::inspect_bytes(raw.clone());
         let parsed = rep.parsed.unwrap();
         assert_eq!(parsed.header.opcode, WsOpcode::Binary);
-        assert!(parsed.header.masked);
+        assert!(parsed.header.masking_key.is_some());
+        let mask_bit = rep.tree.find_by_path("header.byte1.masked").unwrap();
+        assert_eq!(
+            rep.tree.node_at_bit(BitPos::from_total_bits(0, 8)),
+            BitHit::Node(mask_bit.id)
+        );
+        assert_eq!(mask_bit.span.byte_range(), 1..2);
         assert_eq!(parsed.unmasked_payload().as_ref(), b"FLV\x01");
         assert!(!format!("{:?}", rep.tree).contains("12345678"));
         let fin_node = rep.tree.find_by_path("header.byte0.fin").unwrap();

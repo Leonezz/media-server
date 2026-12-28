@@ -4,6 +4,7 @@ mod video;
 use codec_common::video::VideoCodecCommon;
 use std::collections::{HashMap, HashSet};
 
+use bytes::Bytes;
 use codec_common::audio::{AudioCodecCommon, AudioConfig, AudioFormat};
 use flv_formats::tag::{
     FLVTag,
@@ -17,7 +18,6 @@ use flv_formats::tag::{
 };
 use media_core::MediaFrame;
 use smallvec::{SmallVec, smallvec};
-use tokio_util::bytes::Bytes;
 use wire_codec::WireDecodeWith;
 use yams_diagnostics::{Diagnostic, ResultExt, frame};
 

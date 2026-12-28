@@ -28,9 +28,9 @@ use webrtc_proto::{
         negotiate_whep_server_offer_as_client,
     },
     peer::CloseReason,
-    transport::WriteError,
 };
-use yams_diagnostics::{Diagnostic, ResultExt, frame, log_failure, reason};
+use webrtc_transport::WriteError;
+use yams_diagnostics::{Diagnostic, FailureCount, ResultExt, frame, log_failure, reason};
 
 use super::{
     WebRtcClient, WebRtcControl, WebRtcSessionReport, WhepSignalingMode, WhipPublishSpec,
@@ -272,7 +272,7 @@ impl<B: HttpClientBackend, T: WireTap> WebRtcClient<B, T> {
             self.configure_ice_servers(&mut ice, options_servers, ice_servers)
                 .await;
             let tunnels = if !ice.ice_servers().is_empty() {
-                let pool = webrtc_proto::transport::IceTunnelPool::connect(
+                let pool = webrtc_transport::IceTunnelPool::connect(
                     ice.ice_servers(),
                     &self.config.http.tls,
                 )
@@ -282,7 +282,7 @@ impl<B: HttpClientBackend, T: WireTap> WebRtcClient<B, T> {
                 }
                 pool
             } else {
-                webrtc_proto::transport::IceTunnelPool::empty()
+                webrtc_transport::IceTunnelPool::empty()
             };
             Ok((
                 WebRtcClientEngine::new(
@@ -399,6 +399,10 @@ impl<T: WireTap, M: Media, C: Into<WebRtcControl> + Send> Session<T, M, C> {
             .ok_or(WebRtcClientError::Timeout(WebRtcTimeout::DtlsHandshake))?
             .into_std();
         let mut queue = ControlQueue::default();
+        // These counters belong to the session, not a PATCH exchange. A
+        // closed consumer must still be visible after a burst of queue drops.
+        let mut rx_full = FailureCount::default();
+        let mut rx_closed = FailureCount::default();
         loop {
             // One HTTP request owns the ETag until completion. Re-entering the
             // inner loop must never recreate a pending PATCH or rebind twice.
@@ -431,15 +435,29 @@ impl<T: WireTap, M: Media, C: Into<WebRtcControl> + Send> Session<T, M, C> {
                             if let Some(tx) = &client.config.data_message_tx
                                 && let Err(err) = tx.try_send(msg)
                             {
-                                tracing::warn!(
-                                    operation = "webrtc.datachannel.rx_deliver",
-                                    full = matches!(
-                                        err,
-                                        tokio::sync::mpsc::error::TrySendError::Full(_)
-                                    ),
-                                    "dropped inbound DataChannel message"
-                                );
+                                let (failures, full) = match err {
+                                    mpsc::error::TrySendError::Full(_) => (&mut rx_full, true),
+                                    mpsc::error::TrySendError::Closed(_) => (&mut rx_closed, false),
+                                };
+                                if let Some(count) =
+                                    failures.record_at(time::Instant::now().into_std())
+                                {
+                                    tracing::warn!(
+                                        operation = "webrtc.datachannel.rx_deliver",
+                                        full,
+                                        count,
+                                        "dropped inbound DataChannel message"
+                                    );
+                                }
                             }
+                        }
+                        WebRtcClientEvent::AppDataDropped { dropped, limit } => {
+                            tracing::warn!(
+                                operation = "webrtc.dtls.app_data",
+                                dropped,
+                                limit,
+                                "dropping DTLS app_data because pending queue is full"
+                            );
                         }
                         WebRtcClientEvent::Closed(reason) => {
                             return Ok(DriveEnd::EngineClosed(Some(reason)));
@@ -901,7 +919,7 @@ mod tests {
                 .with_ansi(false)
                 .with_writer(logs.writer())
                 .finish();
-            let _guard = tracing::subscriber::set_default(subscriber);
+            let _guard = yams_diagnostics::testing::set_default!(subscriber);
             let client = WebRtcClient::<MockHttpBackend>::with_backend(WebRtcClientConfig {
                 transport_policy: IceTransportPolicy::TcpOnly,
                 trickle_ice: false,

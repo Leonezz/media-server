@@ -489,7 +489,7 @@ pub(crate) fn decode_atom_list<C: ByteCursor>(
     )
 }
 
-fn decode_list_at<C: ByteCursor>(
+pub(crate) fn decode_list_at<C: ByteCursor>(
     c: &mut C,
     (box_scope, header_scope, payload_scope): (
         impl ScopeTarget,

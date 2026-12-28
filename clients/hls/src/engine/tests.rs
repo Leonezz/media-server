@@ -17,7 +17,7 @@ fn rejected_layer_resolution_keeps_the_queue_and_samples_safe_reasons() {
         .with_max_level(tracing::Level::DEBUG)
         .with_writer(logs.writer())
         .finish();
-    let _guard = tracing::subscriber::set_default(subscriber);
+    let _guard = yams_diagnostics::testing::set_default!(subscriber);
     let mut engine = HlsPullEngine::new(
         HlsPullMode::StandardSegments,
         Some("low".into()),
@@ -166,6 +166,86 @@ seg_11.m4s\n";
                 .unwrap(),
         }
     );
+}
+
+#[test]
+fn external_ac3_correction_is_logged_once_and_retained_in_the_combined_report() {
+    use client_utils::tap::NoopTap;
+    use codec_common::{
+        FrameType,
+        audio::{AudioCodecCommon, AudioConfig, AudioFrameInfo},
+    };
+    use mp4_adapter::mux::Fmp4Muxer;
+    use std::time::Instant;
+
+    let logs = yams_diagnostics::testing::LogBuffer::default();
+    let subscriber = tracing_subscriber::fmt()
+        .without_time()
+        .with_ansi(false)
+        .with_writer(logs.writer())
+        .finish();
+    let _guard = tracing::subscriber::set_default(subscriber);
+    let mut engine = HlsPullEngine::new(HlsPullMode::StandardSegments, None, Default::default());
+    let (_, (init, _), _) = fixtures::build_av_fmp4_fixtures();
+    let now = Instant::now();
+    let mut out = Vec::new();
+    engine
+        .primary
+        .demux
+        .push_bytes(&init, now, &mut NoopTap, &mut out)
+        .unwrap();
+    let payload = Bytes::from_static(include_bytes!("../../../../codec/ac3/tests/surround.ac3"));
+    let codec = AudioCodecCommon::AC3;
+    let config = AudioConfig::from_inband_frame(codec, payload.clone()).unwrap();
+    let format = config.audio_format().unwrap();
+    let mut wire = Vec::new();
+    let mut mux = Fmp4Muxer::new(&mut wire, Default::default());
+    mux.write_frame(&MediaFrame::audio_config(0, config).unwrap())
+        .unwrap();
+    mux.write_frame(&MediaFrame::Audio {
+        frame_info: AudioFrameInfo::new(
+            codec,
+            FrameType::CodedFrames,
+            format.sample_rate,
+            format.sample_format,
+            format.channels,
+            0,
+        ),
+        payload,
+    })
+    .unwrap();
+    mux.finish().unwrap();
+    let dac3 = wire.windows(4).position(|w| w == b"dac3").unwrap() + 4;
+    wire[dac3 + 2] = 0;
+    let mut audio = HlsTrackState::new(
+        HlsTrackRole::Audio,
+        HttpFmp4DemuxEngine::new_cmaf(Default::default()),
+    );
+    for chunk in wire.chunks(41) {
+        audio
+            .demux
+            .push_bytes(chunk, now, &mut NoopTap, &mut out)
+            .unwrap();
+    }
+    let correction = audio
+        .demux
+        .file_info()
+        .unwrap()
+        .last_ac3_correction
+        .unwrap();
+    engine.audio = Some(audio);
+    for _ in 0..2 {
+        let info = engine.combined_file_info().unwrap();
+        assert_eq!(info.audio_codec, Some(codec));
+        assert_eq!(info.last_ac3_correction, Some(correction));
+    }
+    let output = logs.contents();
+    assert_eq!(
+        output.matches("operation=\"mp4.confirm_audio\"").count(),
+        1,
+        "{output}"
+    );
+    assert!(output.contains("actual_bps=96000"));
 }
 
 #[test]
@@ -562,7 +642,6 @@ fn encrypted_hls_playlists_fail_fast_without_keys_and_deduplicate_scte35_dateran
             splice_event_cancel_indicator: false,
             out_of_network_indicator: true,
             program_splice_flag: true,
-            duration_flag: false,
             splice_immediate_flag: true,
             splice_time: None,
             components: Vec::new(),
@@ -632,10 +711,8 @@ fn hls_rejects_aes128_even_with_cenc_keys_derives_event_timestamps_and_forwards_
             splice_event_cancel_indicator: false,
             out_of_network_indicator: true,
             program_splice_flag: true,
-            duration_flag: false,
             splice_immediate_flag: false,
             splice_time: Some(scte35_formats::SpliceTime {
-                time_specified_flag: true,
                 pts_time: Some(180_000),
             }),
             components: Vec::new(),
@@ -828,4 +905,30 @@ fn hls_binds_key_kid_and_iv_per_segment_across_rotation_and_rejects_encrypted_su
             );
         }
     }
+}
+
+#[test]
+fn subtitle_reload_keeps_the_ordered_prefix_beyond_the_cue_cache() {
+    let mut engine = HlsPullEngine::new(HlsPullMode::StandardSegments, None, Default::default())
+        .with_pull_subtitles(true);
+    let url = Url::parse("https://example.org/subtitles.m3u8").unwrap();
+    let mut playlist = String::from("#EXTM3U\n#EXT-X-TARGETDURATION:1\n#EXT-X-MEDIA-SEQUENCE:0\n");
+    for i in 0..1025 {
+        playlist.push_str(&format!("#EXTINF:1,\n{i}.vtt\n"));
+    }
+    engine.schedule_subtitle_playlist(&url, &playlist).unwrap();
+    engine.schedule_subtitle_playlist(&url, &playlist).unwrap();
+    for expected in 0..1025 {
+        let (seq, _) = engine.take_pending_subtitle_segment().unwrap();
+        assert_eq!(seq, expected);
+        engine.schedule_subtitle_vtt(seq, "WEBVTT\n\n").unwrap();
+    }
+    for _ in 0..2 {
+        engine.schedule_subtitle_playlist(&url, &playlist).unwrap();
+        assert!(engine.take_pending_subtitle_segment().is_none());
+    }
+    playlist.push_str("#EXTINF:1,\n1025.vtt\n");
+    engine.schedule_subtitle_playlist(&url, &playlist).unwrap();
+    assert_eq!(engine.take_pending_subtitle_segment().unwrap().0, 1025);
+    assert!(engine.take_pending_subtitle_segment().is_none());
 }

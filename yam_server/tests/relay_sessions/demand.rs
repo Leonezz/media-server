@@ -10,16 +10,19 @@ use tokio::{task::JoinSet, time::Instant};
 use super::*;
 
 pub(super) fn service(edge: &Node, url: &str, idle_ms: u64) -> RelayService {
+    RelayService::new(edge.center.clone(), demand_plan(url, idle_ms))
+}
+
+fn demand_plan(url: &str, idle_ms: u64) -> RelayPlan {
     let pull = Pull::try_new(url, stream("out")).unwrap();
-    let plan = RelayPlan::try_with_activation(vec![(
+    RelayPlan::try_with_activation(vec![(
         "source".into(),
         Transfer::Pull(pull),
         Activation::OnDemand,
     )])
     .unwrap()
     .try_with_idle_timeout(Duration::from_millis(idle_ms))
-    .unwrap();
-    RelayService::new(edge.center.clone(), plan)
+    .unwrap()
 }
 
 #[tokio::test]
@@ -104,7 +107,7 @@ async fn an_interrupted_live_pull_reports_its_cause_once_without_redialing() {
         .with_ansi(false)
         .with_writer(logs.writer())
         .finish();
-    let _guard = tracing::subscriber::set_default(subscriber);
+    let _guard = yams_diagnostics::testing::set_default!(subscriber);
     for truncated in [true, false] {
         let edge = Node::new();
         let origin = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
@@ -234,7 +237,15 @@ async fn first_viewers_share_one_dial_and_idle_reentry_pins_the_right_generation
     let edge = Node::new();
     let url = origin.serve("rtmp", "in").await;
     let source = origin.publish("in").await;
-    let service = service(&edge, &url, 250);
+    use media_events::{EventKind, MediaEvent};
+    let mut dispatch = media_event_dispatch::Dispatch::new();
+    let (tx, mut inbox) = tokio::sync::mpsc::channel(16);
+    let loss = dispatch.register([EventKind::Relay], tx);
+    let service = RelayService::with_media_events(
+        edge.center.clone(),
+        demand_plan(&url, 250),
+        dispatch.into_reporter(),
+    );
     let demand = service.demand();
     let handle = service.handle();
     let mut monitor = service.watch("source").unwrap();
@@ -319,6 +330,28 @@ async fn first_viewers_share_one_dial_and_idle_reentry_pins_the_right_generation
                 edge.center.describe(&stream("out")).await,
                 Err(StreamCenterError::StreamNotFound(_))
             ));
+            // A hundred interests share one delivery. The idle transition
+            // must clear both the attempt and its generation from the view.
+            let mut transitions = Vec::new();
+            while let Ok(event) = inbox.try_recv() {
+                let MediaEvent::RelayChanged { job, state, .. } = &*event else {
+                    panic!("configured job removed");
+                };
+                assert_eq!(job.revision, monitor.revision);
+                if state.phase == JobPhase::Dormant {
+                    assert_eq!((state.session_id, state.publication), (None, None));
+                    transitions.push(JobPhase::Dormant);
+                } else if state.phase == JobPhase::Delivering {
+                    assert_eq!(state.publication, Some(first.id));
+                    assert!(state.session_id.is_some());
+                    transitions.push(JobPhase::Delivering);
+                }
+            }
+            assert_eq!(
+                transitions,
+                [JobPhase::Dormant, JobPhase::Delivering, JobPhase::Dormant]
+            );
+            assert_eq!(loss.pending(), 0);
             let fresh = demand
                 .acquire(&stream("out"), TrackSelection::VideoOnly)
                 .await
@@ -1095,7 +1128,8 @@ async fn moq_underlays_share_one_pull_and_count_sessions_not_track_aliases() {
     options.protocol = Some(Protocol::MoqWt);
     let wt = Pull::try_with_options(&wt_url, stream("out"), options).unwrap();
     let publisher = origin.publish("in").await;
-    let stop = CancellationToken::new();
+    let quic_stop = CancellationToken::new();
+    let wt_stop = CancellationToken::new();
     super::supervised::feed_until(&publisher, async {
         origin.ready("in").await;
         let verify = async {
@@ -1103,17 +1137,24 @@ async fn moq_underlays_share_one_pull_and_count_sessions_not_track_aliases() {
             assert_eq!(monitor.snapshot().attempts, 1);
             assert_eq!(monitor.demand(), Some(2));
             assert_eq!(origin.ready("in").await.subscriber_count, 1);
-            assert_eq!(edge.ready("out").await.subscriber_count, 2);
-            stop.cancel();
+            // Both sessions read one MoQ timeline, but each holds its own demand lease.
+            assert_eq!(edge.ready("out").await.subscriber_count, 1);
+            quic_stop.cancel();
+            while monitor.demand() != Some(1) {
+                sleep(Duration::from_millis(10)).await;
+            }
+            assert_eq!(monitor.snapshot().attempts, 1);
+            assert_eq!(edge.ready("out").await.subscriber_count, 1);
+            wt_stop.cancel();
         };
         let (a, b, ()) = tokio::join!(
             Box::pin(async {
-                quic.run(&quic_view.center, stop.clone())
+                quic.run(&quic_view.center, quic_stop.clone())
                     .await
                     .expect("MoQ QUIC")
             }),
             Box::pin(async {
-                wt.run(&wt_view.center, stop.clone())
+                wt.run(&wt_view.center, wt_stop.clone())
                     .await
                     .expect("MoQ WebTransport")
             }),

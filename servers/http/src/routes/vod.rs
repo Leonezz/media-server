@@ -1,6 +1,6 @@
 //! Local VOD file serving with admission control, symlink containment, and RFC 9110 Range support.
 
-use std::io::SeekFrom;
+use std::io::{self, SeekFrom};
 
 use axum::{
     Extension,
@@ -9,8 +9,9 @@ use axum::{
     http::{Method, StatusCode, header, request::Parts},
     response::{IntoResponse, Response},
 };
-use tokio::io::{AsyncReadExt, AsyncSeekExt};
+use tokio::io::{AsyncRead, AsyncReadExt, AsyncSeekExt, Take};
 use tokio_util::bytes::Bytes;
+use yams_diagnostics::{Diagnostic, ResultExt, frame};
 
 use server_utils::{
     auth::{AuthProtocol, AuthorizedRequest, PlayIntent},
@@ -21,7 +22,7 @@ use stream_types::StreamIdentifier;
 use crate::{
     errors::{HttpServerError, HttpServerResult},
     server::HttpServerContext,
-    sessions::{PlaybackLifetime, vod::is_safe_vod_name},
+    sessions::{GrantDeadline, PlaybackLifetime, vod::is_safe_vod_name},
 };
 
 use super::media::{admit, single_header};
@@ -168,6 +169,75 @@ fn vod_content_type(file: &str) -> &'static str {
     }
 }
 
+// Let the filesystem enforce its own name limits. Keep other disk failures
+// on the typed HTTP error path, without exposing user-supplied file names.
+#[track_caller]
+fn lookup<T>(result: io::Result<T>, stage: &'static str) -> HttpServerResult<T> {
+    match result {
+        Err(e)
+            if matches!(
+                e.kind(),
+                io::ErrorKind::NotFound | io::ErrorKind::NotADirectory
+            ) =>
+        {
+            Err(StatusCode::NOT_FOUND.into())
+        }
+        Err(e) if e.kind() == io::ErrorKind::InvalidFilename => Err(StatusCode::BAD_REQUEST.into()),
+        other => other.ctx(HttpServerError::VodFile, |e| {
+            frame!("vod.lookup", stage).with_reason(e.diagnostic())
+        }),
+    }
+}
+
+async fn read_chunk<R: AsyncRead + Unpin>(reader: &mut Take<R>) -> io::Result<Option<Bytes>> {
+    if reader.limit() == 0 {
+        return Ok(None);
+    }
+    let mut buf = vec![0u8; reader.limit().min(VOD_CHUNK_BYTES as u64) as usize];
+    let n = reader.read(&mut buf).await?;
+    if n == 0 {
+        // A short file cannot fulfill the representation or byte range
+        // announced in Content-Length, even though the underlying read succeeded.
+        return Err(io::ErrorKind::UnexpectedEof.into());
+    }
+    buf.truncate(n);
+    Ok(Some(Bytes::from(buf)))
+}
+
+// Headers have already been accepted when the body is polled. Disk errors
+// cannot reach HttpServerError::into_response from here, so report them once
+// at the read boundary and let the transport terminate the incomplete body.
+fn vod_body<R: AsyncRead + Unpin + Send + 'static>(
+    limited: Take<R>,
+    expires_at: Option<tokio::time::Instant>,
+) -> Body {
+    Body::from_stream(futures::stream::try_unfold(
+        (limited, GrantDeadline::new(expires_at)),
+        |(mut reader, mut expiry)| async move {
+            if reader.limit() == 0 {
+                return Ok::<_, HttpServerError>(None);
+            }
+            let chunk = expiry
+                .run(read_chunk(&mut reader))
+                .await
+                .ok_or(StatusCode::FORBIDDEN)?
+                .ctx(HttpServerError::VodFile, |e| {
+                    frame!("vod.read", remaining = reader.limit()).with_reason(e.diagnostic())
+                })
+                .inspect_err(|error| {
+                    yams_diagnostics::log_failure!(
+                        ERROR,
+                        "http.vod_body",
+                        error,
+                        error.reason(),
+                        "VOD response body terminated"
+                    );
+                })?;
+            Ok(chunk.map(|chunk| (chunk, (reader, expiry))))
+        },
+    ))
+}
+
 pub(crate) async fn serve(
     State(ctx): State<HttpServerContext>,
     vod_req: VodRequest,
@@ -182,22 +252,16 @@ pub(crate) async fn serve(
         .join(intent.stream.stream_name())
         .join(&vod_req.file);
 
-    let canonical = match tokio::fs::canonicalize(&candidate).await {
-        Ok(p) => p,
-        Err(_) => return Err(StatusCode::NOT_FOUND.into()),
-    };
+    let canonical = lookup(tokio::fs::canonicalize(&candidate).await, "canonicalize")?;
     if !canonical.starts_with(manager.canonical_root()) {
         return Err(StatusCode::NOT_FOUND.into());
     }
 
-    let mut file = match tokio::fs::File::open(&canonical).await {
-        Ok(f) => f,
-        Err(_) => return Err(StatusCode::NOT_FOUND.into()),
-    };
-    let meta = match file.metadata().await {
-        Ok(m) if m.is_file() => m,
-        _ => return Err(StatusCode::NOT_FOUND.into()),
-    };
+    let mut file = lookup(tokio::fs::File::open(&canonical).await, "open")?;
+    let meta = lookup(file.metadata().await, "metadata")?;
+    if !meta.is_file() {
+        return Err(StatusCode::NOT_FOUND.into());
+    }
     let total_len = meta.len();
     let content_type = vod_content_type(&vod_req.file);
 
@@ -247,45 +311,135 @@ pub(crate) async fn serve(
     if start > 0 {
         file.seek(SeekFrom::Start(start))
             .await
-            .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
+            .ctx(HttpServerError::VodFile, |e| {
+                frame!("vod.seek").with_reason(e.diagnostic())
+            })?;
     }
     let expires_at = vod_req.request.grant().expires_at;
-    let limited = file.take(len);
-    let stream =
-        futures::stream::try_unfold((limited, expires_at), |(mut reader, deadline)| async move {
-            let mut buf = vec![0u8; VOD_CHUNK_BYTES];
-            let read_res = if let Some(at) = deadline {
-                tokio::select! {
-                    biased;
-                    _ = tokio::time::sleep_until(at) => {
-                        return Err(std::io::Error::new(
-                            std::io::ErrorKind::TimedOut,
-                            "VOD playback authorization expired mid-transfer",
-                        ));
-                    }
-                    res = reader.read(&mut buf) => res,
-                }
-            } else {
-                reader.read(&mut buf).await
-            };
-            let n = read_res?;
-            if n == 0 {
-                return Ok::<_, std::io::Error>(None);
-            }
-            buf.truncate(n);
-            Ok(Some((Bytes::from(buf), (reader, deadline))))
-        });
+    let body = vod_body(file.take(len), expires_at);
     let lifetime = PlaybackLifetime {
         expires_at,
         shutdown: None,
     };
-    let body = Body::from_stream(stream);
     Ok((status, Extension(lifetime), resp_headers, body).into_response())
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn lookup_distinguishes_missing_and_invalid_paths_from_disk_errors() {
+        use yams_diagnostics::{DiagnosticReport, find_source};
+        for kind in [io::ErrorKind::NotFound, io::ErrorKind::NotADirectory] {
+            let e = lookup::<()>(Err(kind.into()), "open").unwrap_err();
+            assert_eq!(e.status(), StatusCode::NOT_FOUND);
+        }
+        let e =
+            lookup::<()>(Err(io::ErrorKind::InvalidFilename.into()), "canonicalize").unwrap_err();
+        assert_eq!(e.status(), StatusCode::BAD_REQUEST);
+        for kind in [io::ErrorKind::PermissionDenied, io::ErrorKind::InvalidInput] {
+            let e = lookup::<()>(Err(kind.into()), "open").unwrap_err();
+            assert_eq!(e.status(), StatusCode::INTERNAL_SERVER_ERROR);
+            assert_eq!(find_source::<io::Error>(&e).unwrap().kind(), kind);
+        }
+        let e = lookup::<()>(Err(io::Error::other("PRIVATE_VOD_PATH")), "metadata").unwrap_err();
+        assert_eq!(e.status(), StatusCode::INTERNAL_SERVER_ERROR);
+        assert!(find_source::<io::Error>(&e).is_some());
+        let report = DiagnosticReport::capture(&e).to_string();
+        assert!(report.contains("vod.lookup"));
+        assert!(report.contains("metadata"));
+        assert!(!report.contains("PRIVATE_VOD_PATH"));
+    }
+
+    #[tokio::test]
+    async fn advertised_range_must_end_exactly_even_when_file_shrinks() {
+        let mut reader = b"abcdef".as_slice().take(3);
+        assert_eq!(read_chunk(&mut reader).await.unwrap().unwrap(), &b"abc"[..]);
+        assert!(read_chunk(&mut reader).await.unwrap().is_none());
+        let mut short = b"ab".as_slice().take(3);
+        assert_eq!(read_chunk(&mut short).await.unwrap().unwrap(), &b"ab"[..]);
+        assert_eq!(
+            read_chunk(&mut short).await.unwrap_err().kind(),
+            io::ErrorKind::UnexpectedEof
+        );
+    }
+
+    #[tokio::test]
+    async fn committed_body_reports_a_truncated_file_once_and_distinguishes_expiry() {
+        use http_body_util::BodyExt;
+
+        let logs = yams_diagnostics::testing::LogBuffer::default();
+        let subscriber = tracing_subscriber::fmt()
+            .without_time()
+            .with_ansi(false)
+            .with_writer(logs.writer())
+            .finish();
+        let _guard = yams_diagnostics::testing::set_default!(subscriber);
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("PRIVATE_VOD_FILE");
+        std::fs::write(&path, b"abc").unwrap();
+        let file = tokio::fs::File::open(&path).await.unwrap();
+        let response = Response::new(vod_body(file.take(3), None));
+        std::fs::OpenOptions::new()
+            .write(true)
+            .open(&path)
+            .unwrap()
+            .set_len(1)
+            .unwrap();
+        let mut body = response.into_body();
+        assert_eq!(
+            body.frame().await.unwrap().unwrap().into_data().unwrap(),
+            &b"a"[..]
+        );
+        let error = body.frame().await.unwrap().unwrap_err();
+        let source = yams_diagnostics::find_source::<io::Error>(&error).unwrap();
+        assert_eq!(source.kind(), io::ErrorKind::UnexpectedEof);
+        let mut expired = vod_body(b"abc".as_slice().take(3), Some(tokio::time::Instant::now()));
+        let err = expired.frame().await.unwrap().unwrap_err();
+        assert_eq!(
+            yams_diagnostics::find_source::<HttpServerError>(&err)
+                .unwrap()
+                .status(),
+            StatusCode::FORBIDDEN
+        );
+        let report = logs.contents();
+        assert_eq!(
+            report.matches("VOD response body terminated").count(),
+            1,
+            "{report}"
+        );
+        assert!(
+            report.contains("io.unexpected_eof") && report.contains("remaining"),
+            "{report}"
+        );
+        assert!(!report.contains("PRIVATE_VOD_FILE"));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn body_keeps_the_original_grant_deadline_after_the_first_chunk() {
+        use http_body_util::BodyExt;
+        use tokio::io::AsyncWriteExt;
+
+        let (mut tx, rx) = tokio::io::duplex(8);
+        let expiry = tokio::time::Instant::now() + std::time::Duration::from_secs(5);
+        let mut body = vod_body(rx.take(2), Some(expiry));
+        tx.write_all(b"a").await.unwrap();
+        assert_eq!(
+            body.frame().await.unwrap().unwrap().into_data().unwrap(),
+            &b"a"[..]
+        );
+        // The file is still open but the next read is pending.
+        let error = body.frame().await.unwrap().unwrap_err();
+        assert!(tokio::time::Instant::now() >= expiry);
+        assert_eq!(
+            yams_diagnostics::find_source::<HttpServerError>(&error)
+                .unwrap()
+                .status(),
+            StatusCode::FORBIDDEN
+        );
+        assert!(body.frame().await.is_none());
+    }
 
     #[test]
     fn vod_range_ignores_unknown_unit_and_multirange_per_rfc9110() {

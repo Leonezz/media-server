@@ -3,7 +3,7 @@
 
 use std::{fmt, str::FromStr};
 
-use tokio_util::bytes::Bytes;
+use bytes::Bytes;
 
 pub use codec_vp8::vpcc::{
     VPCC_FULLBOX_VERSION_1, VpBitDepth, VpChromaSubsampling, VpCodec, VpCodecConfigurationRecord,
@@ -208,7 +208,7 @@ where
         if token.len() != 2 {
             return Err(TextFieldError::invalid(field, root, token).into());
         }
-        T::try_from(v).map_err(Vp9CodecError::from)
+        Ok(T::try_from(v)?)
     })
 }
 

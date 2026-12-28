@@ -8,9 +8,8 @@ use yams_diagnostics::{ResultExt, frame};
 use crate::{
     cli::{
         AudioCodecExpect, GlobalOpts, IcePolicyChoice, MatrixArgs, MatrixEgress, MatrixIngest,
-        MoqFetchModeChoice, MoqPublishModeChoice, MoqUnderlayChoice, PullAssertions,
-        RtspTransportMode, SimulcastSpec, SyntheticArgs, TimedLayerSwitch, VideoCodecExpect,
-        WhepModeChoice,
+        MoqPublishModeChoice, MoqPullPlan, MoqUnderlayChoice, PullAssertions, RtspTransportMode,
+        SimulcastSpec, SyntheticArgs, TimedLayerSwitch, VideoCodecExpect, WhepModeChoice,
     },
     errors::{ClientError, ClientResult},
     pipeline::{
@@ -338,7 +337,7 @@ async fn run_ingest_group(
             ice_restart_after: None,
             ice_restart_rebind: false,
             moq_underlay: MoqUnderlayChoice::Auto,
-            moq_fetch: None,
+            moq: Default::default(),
             ordered: false,
         };
 
@@ -550,7 +549,7 @@ async fn run_simulcast_case(
         ice_restart_after: None,
         ice_restart_rebind: false,
         moq_underlay: MoqUnderlayChoice::Auto,
-        moq_fetch: None,
+        moq: Default::default(),
         ordered: false,
     };
     let pull_res =
@@ -744,7 +743,7 @@ async fn run_whep_control_advanced_case(
         ice_restart_after,
         ice_restart_rebind,
         moq_underlay: MoqUnderlayChoice::Auto,
-        moq_fetch: None,
+        moq: Default::default(),
         ordered: false,
     };
     let pull_res =
@@ -879,10 +878,11 @@ async fn run_moq_fetch_case(
         None,
         push_cancel.clone(),
     ));
-    let activation = StreamCheck::Active
+    // TRACK_STATUS reports the retained timeline. Input counters can advance
+    // while the first keyframe is still waiting in the source's mix queue.
+    let activation = StreamCheck::VideoReplay
         .wait(http_base, stream, global, Duration::from_secs(6))
         .await;
-    tokio::time::sleep(Duration::from_millis(800)).await;
 
     let pull_cancel = CancellationToken::new();
     let pull_cfg = ProtocolPullConfig {
@@ -899,7 +899,11 @@ async fn run_moq_fetch_case(
         ice_restart_after: None,
         ice_restart_rebind: false,
         moq_underlay: MoqUnderlayChoice::Webtransport,
-        moq_fetch: Some(MoqFetchModeChoice::Standalone),
+        moq: MoqPullPlan::Standalone {
+            track: moq_formats::primitives::FullTrackName::VIDEO_TRACK_NAME.into(),
+            range: moq_client::engine::MoqFetchRange::LatestGroup,
+            order: moq_formats::transport::params::GroupOrder::Ascending,
+        },
         ordered: false,
     };
     let pull_res =
@@ -1138,6 +1142,7 @@ fn egress_endpoint(
 #[derive(Clone, Copy)]
 enum StreamCheck {
     Active,
+    VideoReplay,
     Removed,
 }
 
@@ -1159,13 +1164,26 @@ impl StreamCheck {
         struct Frames {
             video_frames_total: u64,
             audio_frames_total: u64,
+            gop_and_sync: Option<Gop>,
+        }
+        #[derive(Deserialize)]
+        struct Gop {
+            buffered_video_frames: u64,
         }
         let snapshot = serde_json::from_value::<Stream>(value)
             .at(ClientError::DiscoveryJson)?
             .snapshot;
-        Ok(matches!(self, Self::Active)
-            && snapshot.video_frames_total > 0
-            && snapshot.audio_frames_total > 0)
+        let active = snapshot.video_frames_total > 0 && snapshot.audio_frames_total > 0;
+        Ok(match self {
+            Self::Active => active,
+            Self::VideoReplay => {
+                active
+                    && snapshot
+                        .gop_and_sync
+                        .is_some_and(|gop| gop.buffered_video_frames > 0)
+            }
+            Self::Removed => false,
+        })
     }
 
     async fn wait(
@@ -1209,6 +1227,7 @@ impl StreamCheck {
         result.ctx(ClientError::MatrixProbe, |err| {
             let stage = match self {
                 Self::Active => "active",
+                Self::VideoReplay => "video_replay",
                 Self::Removed => "removed",
             };
             frame!(
@@ -1219,6 +1238,29 @@ impl StreamCheck {
             )
             .with_reason(err.reason())
         })
+    }
+}
+
+#[test]
+fn matrix_fetch_waits_for_retained_video_after_ingest_starts() {
+    let mut response = serde_json::json!({
+        "snapshot": {"video_frames_total": 1, "audio_frames_total": 1}
+    });
+    assert!(StreamCheck::Active.satisfied(Ok(response.clone())).unwrap());
+    assert!(
+        !StreamCheck::VideoReplay
+            .satisfied(Ok(response.clone()))
+            .unwrap()
+    );
+    for buffered in [0, 1] {
+        response["snapshot"]["gop_and_sync"] =
+            serde_json::json!({"buffered_video_frames": buffered});
+        assert_eq!(
+            StreamCheck::VideoReplay
+                .satisfied(Ok(response.clone()))
+                .unwrap(),
+            buffered > 0
+        );
     }
 }
 

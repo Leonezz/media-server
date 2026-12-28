@@ -93,6 +93,7 @@ impl SelectionState {
             selected_frame,
             selected_packet: match anchor {
                 EntityAnchor::Packet(id) => Some(id),
+                EntityAnchor::Transport(_) => active.and_then(|node| node.packet_id),
                 EntityAnchor::SubUnit(_) if session.format.uses_start_codes() => {
                     active.and_then(|n| n.packet_id)
                 }

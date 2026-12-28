@@ -1,10 +1,10 @@
-use codec_h26x::annexb::{AnnexB, find_annexb_nalu_ranges};
+use bytes::Bytes;
 use codec_h264::{nalu_header::NaluHeader, nalu_type::NALUType, sps::Sps};
 use codec_hevc::{
     nalu::{HevcNaluHeader, HevcNaluType},
     params::HevcSps,
 };
-use tokio_util::bytes::Bytes;
+use wire_codec::nalu::{find_annexb_nalu_ranges, has_annexb_prefix};
 use wire_codec::{
     ByteReader, NaluPackaging, WireDecode,
     nalu::{split_annexb_nalus, split_length_prefixed_nalus},
@@ -32,7 +32,7 @@ impl AnnexBCodec {
     /// random access points. Never infer a new codec from a slice header alone.
     pub fn accepts_continuation(self, bytes: &[u8]) -> bool {
         let head = &bytes[..bytes.len().min(Self::PROBE_BYTES)];
-        if !AnnexB::has_prefix(head) {
+        if !has_annexb_prefix(head) {
             return false;
         }
         let mut matched = false;
@@ -86,7 +86,7 @@ impl AnnexBCodec {
     /// SPS parser. This is a bounded format hint, not a decodability check.
     pub fn has_sequence_header(self, bytes: &[u8]) -> bool {
         let head = &bytes[..bytes.len().min(Self::PROBE_BYTES)];
-        if !AnnexB::has_prefix(head) {
+        if !has_annexb_prefix(head) {
             return false;
         }
         for (packet, range) in find_annexb_nalu_ranges(head).take(Self::PROBE_UNITS) {
@@ -184,6 +184,68 @@ fn split_nalu_payload(bytes: Bytes, packaging: NaluPackaging) -> CodecCommonResu
     }
 }
 
+/// Stateless input must contain one independently resolvable picture. Stateful
+/// consumers feed the per-stream assembler instead, retaining its parameters.
+fn vvc_picture(bytes: Bytes, packaging: NaluPackaging) -> CodecCommonResult<VideoFrameUnit> {
+    use codec_vvc::{VvcAccessUnitAssembler, VvcAnnexB, VvcNalUnit};
+
+    let mut assembler = VvcAccessUnitAssembler::default();
+    let mut push = |nal| -> CodecCommonResult<()> {
+        if assembler.push(nal, ())?.is_some() {
+            return Err(CodecCommonError::ExpectedSingleVideoUnit("VVC access"));
+        }
+        Ok(())
+    };
+    match packaging {
+        NaluPackaging::AnnexB { .. } => {
+            for record in VvcAnnexB::decode_exact(bytes)?.units() {
+                push(record.nal.clone())?;
+            }
+        }
+        NaluPackaging::LengthPrefixed { len_bytes } => {
+            if !matches!(len_bytes, 1 | 2 | 4) {
+                return Err(CodecCommonError::InvalidNaluSizeLengthMinueOne(
+                    len_bytes.wrapping_sub(1),
+                ));
+            }
+            let mut reader = ByteReader::from_bytes(bytes);
+            while !reader.is_empty() {
+                let len = wire_codec::nalu::read_nalu_length(&mut reader, len_bytes)?;
+                push(VvcNalUnit::decode_exact(reader.read_bytes(len)?)?)?;
+            }
+        }
+    }
+    let unit = assembler
+        .finish()?
+        .ok_or(CodecCommonError::ExpectedSingleVideoUnit("VVC access"))?;
+    Ok(VideoFrameUnit::Vvc {
+        unit: Box::new(unit),
+    })
+}
+
+fn av2_temporal_unit(bytes: Bytes) -> CodecCommonResult<VideoFrameUnit> {
+    use codec_av2::{assembly::Av2TemporalAssembler, obu::Av2Obu};
+
+    let mut assembler = Av2TemporalAssembler::default();
+    let total = bytes.len();
+    let mut reader = ByteReader::from_bytes(bytes);
+    while !reader.is_empty() {
+        let offset = total - reader.remaining();
+        if assembler
+            .push(offset, Av2Obu::decode(&mut reader)?)?
+            .is_some()
+        {
+            return Err(CodecCommonError::ExpectedSingleVideoUnit("AV2 temporal"));
+        }
+    }
+    let unit = assembler
+        .finish()?
+        .ok_or(CodecCommonError::ExpectedSingleVideoUnit("AV2 temporal"))?;
+    Ok(VideoFrameUnit::Av2 {
+        unit: Box::new(unit),
+    })
+}
+
 /// Zero-copy parse of [`Bytes`] payload into a [`VideoFrameUnit`] according to [`NaluPackaging`].
 pub fn parse_nal_units_zero_copy(
     bytes: Bytes,
@@ -201,6 +263,8 @@ pub fn parse_nal_units_zero_copy(
             let nal_units = parse_to_hevc_nal_units(nalu_bytes)?;
             Ok(VideoFrameUnit::Hevc { nal_units })
         }
+        VideoCodecCommon::VVC => vvc_picture(bytes, packaging),
+        VideoCodecCommon::AV2 => av2_temporal_unit(bytes),
         VideoCodecCommon::VP8 => {
             codec_vp8::frame::Vp8Frame::decode_exact(bytes.clone()).ctx(
                 CodecCommonError::Vp8Codec,

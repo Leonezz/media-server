@@ -3,6 +3,7 @@ use std::time::{Duration, Instant};
 use client_utils::{
     http::{DefaultHttpBackend, redact_url_for_debug},
     sink::{ClientControl, SessionOptions, TokioMpscMediaSink},
+    tap::WireTap,
 };
 use dash_client::client::{DashClient, DashClientConfig};
 use hls_client::client::{HlsClient, HlsClientConfig};
@@ -14,10 +15,6 @@ use moq_client::{
     engine::MoqFetchBatch,
     errors::MoqClientError,
 };
-use moq_formats::{
-    primitives::{GroupId, Location, ObjectId},
-    transport::params::SubscriptionFilter,
-};
 use mpegts_client::{HttpTsClient, HttpTsClientConfig, UdpTsClient, UdpTsClientConfig, UdpTsMode};
 use rtmp_client::client::{RtmpClient, RtmpClientConfig};
 use rtsp_client::client::{RtspClient, RtspClientConfig};
@@ -28,7 +25,7 @@ use yams_diagnostics::{Diagnostic, ResultExt, frame};
 
 use crate::{
     cli::{
-        GlobalOpts, IcePolicyChoice, MoqFetchModeChoice, MoqUnderlayChoice, RtspTransportMode,
+        GlobalOpts, IcePolicyChoice, MoqPullPlan, MoqUnderlayChoice, RtspTransportMode,
         TimedLayerSwitch, WhepModeChoice,
     },
     errors::{ClientError, ClientResult},
@@ -68,13 +65,24 @@ pub struct ProtocolPullConfig {
     pub ice_restart_after: Option<Duration>,
     pub ice_restart_rebind: bool,
     pub moq_underlay: MoqUnderlayChoice,
-    pub moq_fetch: Option<MoqFetchModeChoice>,
+    pub moq: MoqPullPlan,
     pub ordered: bool,
 }
 
 pub fn spawn_protocol_pull_source(
     cfg: ProtocolPullConfig,
     tap: ClientTap,
+    cancel: CancellationToken,
+) -> ClientResult<MediaSourceHandle> {
+    match tap {
+        ClientTap::Noop(tap) => spawn_pull_source(cfg, tap, cancel),
+        ClientTap::Jsonl(tap) => spawn_pull_source(cfg, tap, cancel),
+    }
+}
+
+fn spawn_pull_source<T: WireTap + Clone + Sync>(
+    cfg: ProtocolPullConfig,
+    tap: T,
     cancel: CancellationToken,
 ) -> ClientResult<MediaSourceHandle> {
     validate_timeout("connect_timeout", cfg.global.connect_timeout)?;
@@ -97,7 +105,7 @@ pub fn spawn_protocol_pull_source(
             .idle_timeout
             .max(DeliveryPolicy::DEFAULT_ORDERED_STALL_TIMEOUT);
         DeliveryPolicy::try_ordered(timeout)
-            .map_err(client_utils::errors::ClientUtilsError::from)?
+            .map_err(client_utils::errors::ClientUtilsError::Limits)?
     } else {
         DeliveryPolicy::live()
     };
@@ -177,11 +185,14 @@ pub fn spawn_protocol_pull_source(
                     frames_emitted: report.frames_emitted,
                     bytes_received: Some(report.bytes_received),
                     elapsed_ms: started.elapsed().as_millis() as u64,
-                    detail: Some(serde_json::json!({
-                        "status": report.response_head.status,
-                        "boxes_received": report.boxes_received,
-                        "final_url": redact_url_for_debug(&report.final_url),
-                    })),
+                    detail: Some(super::mp4::with_demux_diagnostics(
+                        serde_json::json!({
+                            "status": report.response_head.status,
+                            "boxes_received": report.boxes_received,
+                            "final_url": redact_url_for_debug(&report.final_url),
+                        }),
+                        report.file_info.as_ref(),
+                    )),
                 })
             }
             Endpoint::HttpTs(ref url) => {
@@ -260,6 +271,7 @@ pub fn spawn_protocol_pull_source(
             Endpoint::Srt(ref target) => {
                 let client_cfg = srt_client::SrtClientConfig {
                     session,
+                    connect_timeout: cfg.global.connect_timeout,
                     read_idle_timeout: cfg.global.idle_timeout,
                     ..Default::default()
                 };
@@ -292,6 +304,7 @@ pub fn spawn_protocol_pull_source(
             Endpoint::Rist(ref target) => {
                 let client_cfg = rist_client::RistClientConfig {
                     session,
+                    connect_timeout: cfg.global.connect_timeout,
                     read_idle_timeout: cfg.global.idle_timeout,
                     ..Default::default()
                 };
@@ -359,13 +372,16 @@ pub fn spawn_protocol_pull_source(
                     frames_emitted: report.frames_emitted,
                     bytes_received: Some(report.bytes_received),
                     elapsed_ms: started.elapsed().as_millis() as u64,
-                    detail: Some(serde_json::json!({
-                        "playlists_fetched": report.playlists_fetched,
-                        "segments_fetched": report.segments_fetched,
-                        "parts_fetched": report.parts_fetched,
-                        "boxes_received": report.boxes_received,
-                        "final_url": redact_url_for_debug(&report.final_url),
-                    })),
+                    detail: Some(super::mp4::with_demux_diagnostics(
+                        serde_json::json!({
+                            "playlists_fetched": report.playlists_fetched,
+                            "segments_fetched": report.segments_fetched,
+                            "parts_fetched": report.parts_fetched,
+                            "boxes_received": report.boxes_received,
+                            "final_url": redact_url_for_debug(&report.final_url),
+                        }),
+                        report.file_info.as_ref(),
+                    )),
                 })
             }
             Endpoint::Dash(ref url) => {
@@ -407,13 +423,16 @@ pub fn spawn_protocol_pull_source(
                     frames_emitted: report.frames_emitted,
                     bytes_received: Some(report.bytes_received),
                     elapsed_ms: started.elapsed().as_millis() as u64,
-                    detail: Some(serde_json::json!({
-                        "manifests_fetched": report.manifests_fetched,
-                        "segments_fetched": report.segments_fetched,
-                        "chunks_received": report.chunks_received,
-                        "boxes_received": report.boxes_received,
-                        "final_url": redact_url_for_debug(&report.final_url),
-                    })),
+                    detail: Some(super::mp4::with_demux_diagnostics(
+                        serde_json::json!({
+                            "manifests_fetched": report.manifests_fetched,
+                            "segments_fetched": report.segments_fetched,
+                            "chunks_received": report.chunks_received,
+                            "boxes_received": report.boxes_received,
+                            "final_url": redact_url_for_debug(&report.final_url),
+                        }),
+                        report.file_info.as_ref(),
+                    )),
                 })
             }
             Endpoint::Rtmp(ref url) => {
@@ -538,15 +557,9 @@ pub fn spawn_protocol_pull_source(
                     result = discover_moq_hashes(&cfg.global) => result?,
                 };
                 let cert_verification = build_moq_cert_verification(&cfg.global, &discovered)?;
-                let subscription_filter = match cfg.moq_fetch {
-                    Some(MoqFetchModeChoice::Absolute) => SubscriptionFilter::AbsoluteStart {
-                        start: Location::ZERO,
-                    },
-                    _ => SubscriptionFilter::LatestObject,
-                };
                 let (underlay, kind) =
                     moq_underlay_and_report_kind(cfg.moq_underlay, &target, Direction::Pull);
-                let client_cfg = MoqClientConfig {
+                let mut client_cfg = MoqClientConfig {
                     session,
                     underlay,
                     cert_verification,
@@ -558,11 +571,19 @@ pub fn spawn_protocol_pull_source(
                     }),
                     setup_timeout: cfg.global.connect_timeout,
                     idle_timeout: cfg.global.idle_timeout,
-                    subscription_filter,
                     ..Default::default()
                 };
+                if let MoqPullPlan::Live { fill, order } = &cfg.moq {
+                    client_cfg.fill = *fill;
+                    client_cfg.group_order = *order;
+                }
                 let client = MoqClient::new(client_cfg).with_tap(tap);
-                if matches!(cfg.moq_fetch, Some(MoqFetchModeChoice::Standalone)) {
+                if let MoqPullPlan::Standalone {
+                    track,
+                    range,
+                    order,
+                } = cfg.moq
+                {
                     let cancel_fetch = cancel.clone();
                     let hard_cancel_fetch = hard_cancel.clone();
                     let stopper =
@@ -570,20 +591,12 @@ pub fn spawn_protocol_pull_source(
                             cancel_fetch.cancelled().await;
                             hard_cancel_fetch.cancel();
                         }));
-                    let end = Location {
-                        group: GroupId(10),
-                        object: ObjectId(1000),
-                    };
                     let batch = client
-                        .fetch_target(target, "video", Location::ZERO, end)
+                        .fetch_target(target, &track, range, order)
                         .await
                         .ctx(ClientError::MoqFetch, |e| {
-                            frame!(
-                                "client.moq_fetch",
-                                end_group = end.group.0,
-                                end_object = end.object.0
-                            )
-                            .with_reason(e.diagnostic())
+                            frame!("client.moq_fetch", track_bytes = track.len())
+                                .with_reason(e.diagnostic())
                         })?;
                     drop(stopper);
                     let objects_len = batch.objects.len();
@@ -631,6 +644,7 @@ pub fn spawn_protocol_pull_source(
                 let tls = build_tls_config(&cfg.global)?;
                 let mut onvif_cfg = onvif_client::OnvifClientConfig::new(url);
                 onvif_cfg.connect_timeout = cfg.global.connect_timeout;
+                onvif_cfg.soap_timeout = cfg.global.idle_timeout;
                 onvif_cfg.tls = tls.clone();
                 if let Some(basic) = &cfg.global.basic
                     && let Some((u, p)) = basic.split_once(':')
@@ -640,9 +654,8 @@ pub fn spawn_protocol_pull_source(
                 }
                 let mut onvif =
                     onvif_client::OnvifClient::<DefaultHttpBackend>::try_new(onvif_cfg)?
-                        .with_tap(tap.clone());
+                        .with_tap(tap);
                 let rtsp_url = onvif.resolve_rtsp_uri(None).await?;
-                let target = rtsp_client::url::RtspTargetUrl::parse(rtsp_url.as_str())?;
                 let mut client_cfg = RtspClientConfig {
                     session,
                     connect_timeout: cfg.global.connect_timeout,
@@ -661,9 +674,7 @@ pub fn spawn_protocol_pull_source(
                     ClientControl::Stop,
                 );
                 let report = onvif
-                    .build_rtsp_client(client_cfg)
-                    .with_tap(tap)
-                    .pull_target(target, &mut sink, Some(&mut ctrl_rx))
+                    .pull_rtsp(&rtsp_url, client_cfg, &mut sink, Some(&mut ctrl_rx))
                     .await?;
                 Ok(SourceReport {
                     kind: "onvif".into(),
@@ -711,7 +722,7 @@ async fn deliver_fetch(
     }
     batch
         .decode_result
-        .map_err(MoqClientError::from)
+        .map_err(MoqClientError::Object)
         .ctx(ClientError::MoqFetch, |e| {
             frame!("client.deliver_moq_fetch", objects, delivered).with_reason(e.diagnostic())
         })?;

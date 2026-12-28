@@ -67,8 +67,8 @@ pub enum ByteBacking {
     },
     /// A codec or field transformation has a distinct local address space.
     Decoded { bytes: Bytes },
-    /// UTF-8 bytes of a sanitized control transcript. Offsets are local to this
-    /// text and have no mapping to the wire or the exported media source.
+    /// A sanitized text or binary control record. Offsets are local to the
+    /// projection and have no mapping to the wire or exported media source.
     Redacted { bytes: Bytes },
     /// Exact bytes of this part, with offsets relative to the part itself.
     Transport {

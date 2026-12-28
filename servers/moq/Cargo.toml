@@ -14,7 +14,7 @@ yams-diagnostics = { workspace = true, features = ["macros"] }
 stream-types = { workspace = true }
 arc-swap = { workspace = true }
 p256 = { workspace = true }
-quinn-proto = { workspace = true }
+moq-quinn-proto = { workspace = true }
 rand = { workspace = true }
 rcgen = { workspace = true }
 rustls = { workspace = true }
@@ -25,7 +25,7 @@ thiserror = { workspace = true }
 time = { workspace = true }
 x509-cert = { workspace = true }
 tokio = { workspace = true, features = ["full"] }
-tokio-util = { workspace = true, features = ["codec"] }
+tokio-util = { workspace = true, features = ["codec", "rt"] }
 tracing = { workspace = true }
 uuid = { workspace = true, features = ["v4"] }
 

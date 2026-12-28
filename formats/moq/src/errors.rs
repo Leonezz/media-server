@@ -4,7 +4,7 @@ use thiserror::Error;
 use wire_codec::WireCodecError;
 use yams_diagnostics::{Diagnostic, Reason, reason};
 
-use crate::transport::error_codes::SessionErrorCode;
+use crate::{primitives::TrackAlias, transport::error_codes::SessionErrorCode};
 
 #[derive(Error)]
 pub enum MoqFormatError {
@@ -32,7 +32,13 @@ pub enum MoqFormatError {
         block_offset: usize,
         source: WireCodecError,
     },
-    #[error("control message payload exceeds 16-bit length limit: {0} bytes")]
+    #[error("truncated parameter {key:#x} at block byte {block_offset}")]
+    TruncatedParameter {
+        key: u64,
+        block_offset: usize,
+        source: WireCodecError,
+    },
+    #[error("control message payload exceeds size limit: {0} bytes")]
     MessageTooLarge(usize),
     #[error("invalid utf-8 in {field}: {source}")]
     InvalidUtf8 {
@@ -58,12 +64,30 @@ pub enum MoqFormatError {
         properties: bool,
         payload: bool,
     },
-    #[error("invalid FETCH object status {code:#x} (extensions: {properties}, payload: {payload})")]
-    InvalidFetchStatus {
-        code: u64,
-        properties: bool,
-        payload: bool,
+    #[error("unexpected end of MOQT object")]
+    TruncatedObject,
+    #[error("malformed MOQT object: {0}")]
+    MalformedObject(&'static str),
+    /// A track-local failure (§12.1). A datagram supplies its alias here;
+    /// SUBGROUP and FETCH are identified by the enclosing stream header.
+    #[error("malformed MOQT object property {key:#x}: {reason}")]
+    MalformedObjectProperty {
+        key: u64,
+        reason: &'static str,
+        track_alias: Option<TrackAlias>,
+        #[source]
+        source: Option<Box<MoqFormatError>>,
     },
+    #[error("malformed MOQT message: {0}")]
+    MalformedMessage(&'static str),
+    #[error("unexpected MOQT message type {0:#x}")]
+    UnexpectedMessage(u64),
+    #[error("invalid MOQT field {0}")]
+    InvalidField(&'static str),
+    #[error("invalid MOQT message parameter {0:#x}")]
+    InvalidParameter(u64),
+    #[error("invalid MOQT range filter")]
+    InvalidFilter,
     #[error("MOQT delta {delta} overflows base {base}")]
     DeltaEncodingOverflow { base: u64, delta: u64 },
     #[error("key-value pair formatting error: {0}")]
@@ -84,16 +108,16 @@ pub enum MoqFormatError {
     InvalidLocProperty { property_id: u64, reason: String },
     #[error("invalid MSF catalog JSON at line {}, column {}", .0.line(), .0.column())]
     InvalidCatalogJson(#[from] serde_json::Error),
-    #[error("unsupported MSF catalog version {0}")]
-    CatalogVersion(u32),
-    #[error("unsupported SFrame cipher suite {0:#06x}")]
-    UnsupportedSFrameCipherSuite(u16),
-    #[error("deltaUpdate flag must be true")]
-    NotDelta,
+    #[error("unsupported MSF catalog version")]
+    CatalogVersion,
+    #[error("invalid MSF catalog: {0}")]
+    InvalidCatalog(&'static str),
     #[error("missing MSF track for {action} at index {index}")]
     MissingTrack { action: &'static str, index: usize },
     #[error("invalid base64 initData")]
     InvalidBase64(#[from] base64::DecodeError),
+    #[error("required WebTransport setting {id:#x} was not enabled")]
+    RequiredWebTransportSetting { id: u64, advertised: bool },
     #[error("invalid HTTP/3 or WebTransport framing: {0}")]
     WebTransportFraming(String),
 }
@@ -123,6 +147,14 @@ impl Diagnostic for MoqFormatError {
                 .field("field", *field)
                 .field("key", *key)
                 .field("block_offset", *block_offset),
+            Self::TruncatedParameter {
+                key,
+                block_offset,
+                source,
+            } => source
+                .diagnostic_or("moq.parameter")
+                .field("key", *key)
+                .field("block_offset", *block_offset),
             Self::MessageTooLarge(bytes) => reason!("moq.message_too_large", bytes = *bytes),
             Self::InvalidUtf8 { field, source } => reason!(
                 "moq.invalid_utf8",
@@ -144,11 +176,6 @@ impl Diagnostic for MoqFormatError {
                 code,
                 properties,
                 payload,
-            }
-            | Self::InvalidFetchStatus {
-                code,
-                properties,
-                payload,
             } => reason!(
                 "moq.object_status",
                 status = *code,
@@ -159,6 +186,20 @@ impl Diagnostic for MoqFormatError {
                 reason!("moq.delta_overflow", base = *base, delta = *delta)
             }
             Self::KeyValueFormatting(_) => reason!("moq.key_value"),
+            Self::TruncatedObject => reason!("moq.truncated_object"),
+            Self::MalformedObject(field) => reason!("moq.malformed_object", field = *field),
+            Self::MalformedObjectProperty { key, reason, .. } => {
+                reason!(
+                    "moq.malformed_object_property",
+                    key = *key,
+                    reason = *reason
+                )
+            }
+            Self::MalformedMessage(field) => reason!("moq.malformed_message", field = *field),
+            Self::UnexpectedMessage(kind) => reason!("moq.unexpected_message", kind = *kind),
+            Self::InvalidField(field) => reason!("moq.invalid_field", field = *field),
+            Self::InvalidParameter(key) => reason!("moq.invalid_parameter", key = *key),
+            Self::InvalidFilter => reason!("moq.invalid_filter"),
             Self::ProtocolViolation(_) => reason!("moq.protocol_violation"),
             Self::MalformedPath(_) => reason!("moq.path"),
             Self::MalformedAuthority(_) => reason!("moq.authority"),
@@ -171,15 +212,17 @@ impl Diagnostic for MoqFormatError {
             Self::InvalidCatalogJson(e) => {
                 reason!("moq.catalog_json", line = e.line(), column = e.column())
             }
-            Self::CatalogVersion(version) => reason!("moq.catalog_version", version = *version),
-            Self::UnsupportedSFrameCipherSuite(id) => {
-                reason!("moq.sframe_cipher_suite", cipher_suite = *id)
-            }
-            Self::NotDelta => reason!("moq.not_delta"),
+            Self::CatalogVersion => reason!("moq.catalog_version"),
+            Self::InvalidCatalog(field) => reason!("moq.invalid_catalog", field = *field),
             Self::MissingTrack { action, index } => {
                 reason!("moq.missing_track", action = *action, index = *index)
             }
             Self::InvalidBase64(_) => reason!("moq.init_base64"),
+            Self::RequiredWebTransportSetting { id, advertised } => reason!(
+                "moq.webtransport_setting_required",
+                setting = *id,
+                advertised = *advertised
+            ),
             Self::WebTransportFraming(_) => reason!("moq.webtransport"),
         })
     }
@@ -199,12 +242,19 @@ impl MoqFormatError {
             other => other,
         }
     }
-    /// Map wire-format decoding failures to the normative MOQT [`SessionErrorCode`].
+    /// Object property violations in §§8.4 and 10 invalidate the affected track
+    /// only. Handle these before passing session failures to `session_error_code`.
+    pub fn is_malformed_track(&self) -> bool {
+        matches!(self, Self::MalformedObjectProperty { .. })
+    }
+
+    /// Map session-level wire-format failures to the normative MOQT [`SessionErrorCode`].
+    /// This mapping is not applicable to track-local errors (see `is_malformed_track`).
     pub fn session_error_code(&self) -> SessionErrorCode {
         match self {
             Self::KeyValueFormatting(_)
             | Self::TruncatedDeltaKey { .. }
-            | Self::TruncatedKeyValue { .. } => SessionErrorCode::KeyValueFormattingError,
+            | Self::TruncatedKeyValue { .. } => SessionErrorCode::MalformedKeyValue,
             Self::MalformedPath(_) | Self::PathEncoding(_) => SessionErrorCode::MalformedPath,
             Self::MalformedAuthority(_) | Self::AuthorityEncoding(_) => {
                 SessionErrorCode::MalformedAuthority
@@ -214,12 +264,23 @@ impl MoqFormatError {
                 SessionErrorCode::InvalidTrackNamespace
             }
             Self::DeltaEncodingOverflow { .. } => SessionErrorCode::DeltaEncodingOverflow,
-            Self::FieldLengthExceeded { .. } => SessionErrorCode::FieldLengthExceeded,
+            Self::FieldLengthExceeded { .. } | Self::MessageTooLarge(_) => {
+                SessionErrorCode::FieldLengthExceeded
+            }
+            Self::InvalidParameter(_) | Self::InvalidFilter => SessionErrorCode::InvalidParameter,
+            Self::InvalidField(_) => SessionErrorCode::InvalidField,
+            Self::UnexpectedMessage(_) => SessionErrorCode::UnexpectedMessage,
+            Self::MalformedObject(_) => SessionErrorCode::MalformedObject,
+            Self::TruncatedObject => SessionErrorCode::TruncatedObject,
+            Self::TruncatedParameter { .. }
+            | Self::MalformedMessage(_)
+            | Self::UnexpectedEof { .. }
+            | Self::Wire(WireCodecError::UnexpectedEof { .. }) => {
+                SessionErrorCode::MalformedMessage
+            }
             Self::InvalidObjectStatus { .. } => SessionErrorCode::InvalidObjectStatus,
             Self::InvalidStreamHeader(_) => SessionErrorCode::InvalidStreamHeader,
             Self::ProtocolViolation(_)
-            | Self::InvalidFetchStatus { .. }
-            | Self::MessageTooLarge(_)
             | Self::VarIntOverflow(_)
             | Self::Wire(_)
             | Self::InvalidUtf8 { .. } => SessionErrorCode::ProtocolViolation,

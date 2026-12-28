@@ -2,7 +2,7 @@
 //! program and playback selection. Old TrackIds remain immutable snapshots.
 use std::collections::HashMap;
 
-use mpegts_adapter::{MpegTsStreamInfo, PsiEvent, StreamCodec, TS_TIMESCALE};
+use mpegts_adapter::{MpegTsStreamInfo, PsiEvent, StreamCodec};
 use mpegts_formats::{Pid, PmtStream, stream_type};
 
 use crate::{
@@ -63,6 +63,7 @@ impl Declaration {
         match codec {
             StreamCodec::H264 => (TrackKind::Video, codecs::AVC),
             StreamCodec::Hevc => (TrackKind::Video, codecs::HEVC),
+            StreamCodec::Vvc => (TrackKind::Video, codecs::VVC),
             StreamCodec::Aac => (TrackKind::Audio, codecs::AAC),
             StreamCodec::Mp3 => (TrackKind::Audio, codecs::MP3),
             StreamCodec::Ac3 => (TrackKind::Audio, codecs::AC3),
@@ -78,7 +79,7 @@ impl Declaration {
             kind,
             label: format!("{kind:?} ({}, PID 0x{:04x})", codec.short_name(), pid.get()),
             codec,
-            timescale: TS_TIMESCALE as u32,
+            timescale: mpegts_formats::TIMESCALE as u32,
             decoder_config: None,
             width: None,
             height: None,

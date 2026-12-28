@@ -33,12 +33,12 @@ export interface ActiveBrowserPublishState {
   previewStream: MediaStream | null;
   localStats: LocalWhipStatsSnapshot | null;
   setMaxBitrateFn: ((kbps: number) => Promise<void>) | null;
-  stopFn: (() => Promise<void>) | null;
   setPublish: (next: Partial<ActiveBrowserPublishState>) => void;
+  finishCurrent: () => Promise<void>;
   stopCurrent: (readersStopped?: Promise<void>) => Promise<void>;
 }
 
-export const useBrowserPublishStore = create<ActiveBrowserPublishState>((set, get) => ({
+export const useBrowserPublishStore = create<ActiveBrowserPublishState>((set) => ({
   active: false,
   connecting: false,
   ownerGeneration: null,
@@ -49,14 +49,30 @@ export const useBrowserPublishStore = create<ActiveBrowserPublishState>((set, ge
   previewStream: null,
   localStats: null,
   setMaxBitrateFn: null,
-  stopFn: null,
   setPublish: (next) => set((s) => ({ ...s, ...next })),
-  stopCurrent: async (readersStopped) => {
-    const fn = get().stopFn;
-    const old = activeAttempt;
-    activeAttempt = null;
-    old?.abort();
-    set({
+  finishCurrent: () => releasePublish('finish'),
+  stopCurrent: readersStopped => releasePublish('cancel', readersStopped),
+}));
+
+interface PublishAttempt {
+  controller: AbortController;
+  handle?: PublishHandle;
+}
+
+let activeAttempt: PublishAttempt | null = null;
+
+async function releasePublish(mode: 'finish' | 'cancel', readersStopped?: Promise<void>) {
+  const old = activeAttempt;
+  activeAttempt = null;
+  const handle = old?.handle;
+  let drain: Promise<void> | undefined;
+  try {
+    // Only an explicit user stop may transfer an established publication to
+    // its bounded drain. Target changes and in-flight setup cancel immediately.
+    if (mode === 'finish' && handle?.drainOnStop) drain = handle.stop();
+  } finally {
+    old?.controller.abort();
+    useBrowserPublishStore.setState({
       active: false,
       connecting: false,
       ownerGeneration: null,
@@ -65,18 +81,15 @@ export const useBrowserPublishStore = create<ActiveBrowserPublishState>((set, ge
       previewStream: null,
       localStats: null,
       setMaxBitrateFn: null,
-      stopFn: null,
     });
-    if (fn) {
-      // Capture is already stopped. Closing the publication first would make
-      // the server reap its WHEP subscribers before their DELETE arrives.
-      try { if (readersStopped) await readersStopped; }
-      finally { await fn(); }
-    }
-  },
-}));
-
-let activeAttempt: AbortController | null = null;
+  }
+  if (drain) return drain;
+  if (handle) {
+    // Closing WHIP before the WHEP readers settle would race their DELETEs.
+    try { if (readersStopped) await readersStopped; }
+    finally { await handle.stop(); }
+  }
+}
 
 useStudioStore.subscribe((view, previous) => {
   if (view.generation !== previous.generation || view.discoveryRevision !== previous.discoveryRevision) {
@@ -87,6 +100,7 @@ useStudioStore.subscribe((view, previous) => {
 interface PublishHandle {
   sessionId?: string;
   setMaxBitrateKbps?: (kbps: number) => Promise<void>;
+  drainOnStop?: true;
   stop: () => Promise<void>;
 }
 
@@ -100,8 +114,9 @@ export async function publishFromBrowser(
   const pub = useBrowserPublishStore.getState();
   const generation = useStudioStore.getState().generation;
   const stopping = pub.stopCurrent();
-  const controller = activeAttempt = new AbortController();
-  const { signal } = controller;
+  const attempt: PublishAttempt = { controller: new AbortController() };
+  activeAttempt = attempt;
+  const { signal } = attempt.controller;
   pub.setPublish({ connecting: true, ownerGeneration: generation,
     app: input.app, stream: input.stream, stateLabel: '申请媒体源' });
   const status = (stateLabel: string) => {
@@ -112,7 +127,6 @@ export async function publishFromBrowser(
     void pub.stopCurrent().catch(() => {});
     pub.setPublish({ stateLabel });
   };
-  let owned = false;
   try {
     await stopping;
     if (signal.aborted) return false;
@@ -121,18 +135,17 @@ export async function publishFromBrowser(
     signal.addEventListener('abort', () => source.stop(), { once: true });
     const handle = await connect(source.stream, status, signal, fail);
     if (signal.aborted) { await handle.stop(); return false; }
+    attempt.handle = handle;
     pub.setPublish({
       active: true, connecting: false, sessionId: handle.sessionId ?? null,
       previewStream: source.stream, stateLabel: input.label,
       setMaxBitrateFn: handle.setMaxBitrateKbps ?? null,
-      stopFn: handle.stop,
     });
-    owned = true;
     return true;
   } catch (error) {
     if (signal.aborted) return false;
     throw error;
   } finally {
-    if (!owned && activeAttempt === controller) await pub.stopCurrent();
+    if (!attempt.handle && activeAttempt === attempt) await pub.stopCurrent();
   }
 }

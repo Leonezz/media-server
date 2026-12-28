@@ -11,33 +11,137 @@ use wire_codec::{
 use crate::{HttpPartKind, InspectTarget};
 
 #[derive(WireSchema)]
-#[wire(name = "http")]
-#[wire_scope(request_line)]
-#[wire_scope(status_line)]
-#[wire_scope(header)]
-#[wire_scope(trailer)]
-#[wire_scope(extension)]
-#[wire_transient(method)]
-#[wire_transient(target)]
-#[wire_transient(version)]
-#[wire_transient(status_code)]
-#[wire_transient(reason_phrase)]
-#[wire_transient(space)]
-#[wire_transient(name)]
-#[wire_transient(colon)]
-#[wire_transient(whitespace)]
-#[wire_transient(value)]
-#[wire_transient(crlf)]
-#[wire_transient(headers_end)]
-#[wire_transient(trailers_end)]
-#[wire_transient(chunk_size, hex)]
-#[wire_transient(semicolon)]
-#[wire_transient(equals)]
-#[wire_transient(chunk_data)]
-#[wire_transient(chunk_delimiter)]
-#[wire_transient(body)]
-#[wire_transient(packet)]
-#[wire_transient(unparsed)]
+#[wire(name = "http", spec = media_standards::RFC9112, syntax = "2.1")]
+#[wire_scope(
+    request_line,
+    syntax = "3",
+    doc = "Request start line containing the method, request target and HTTP version."
+)]
+#[wire_scope(
+    status_line,
+    syntax = "4",
+    doc = "Response start line containing the HTTP version, status code and optional reason phrase."
+)]
+#[wire_scope(
+    header,
+    syntax = "5",
+    doc = "A field line in the header section before the message body."
+)]
+#[wire_scope(
+    trailer,
+    syntax = "7.1.2",
+    doc = "A field line in the trailer section after the last chunk."
+)]
+#[wire_scope(
+    extension,
+    syntax = "7.1.1",
+    doc = "A named chunk extension with an optional token or quoted-string value."
+)]
+#[wire_transient(
+    method,
+    syntax = "3.1",
+    doc = "Case-sensitive token identifying the operation requested on the target resource."
+)]
+#[wire_transient(
+    target,
+    syntax = "3.2",
+    doc = "Request target in origin, absolute, authority or asterisk form."
+)]
+#[wire_transient(
+    version,
+    syntax = "2.3",
+    doc = "Protocol name and major and minor HTTP version numbers in the start line."
+)]
+#[wire_transient(
+    status_code,
+    syntax = "4",
+    doc = "Three-digit code describing the result of the request."
+)]
+#[wire_transient(
+    reason_phrase,
+    syntax = "4",
+    doc = "Optional human-readable text following the status code."
+)]
+#[wire_transient(
+    space,
+    syntax = "3",
+    syntax = "4",
+    doc = "Separator between components of a request line or status line."
+)]
+#[wire_transient(
+    name,
+    syntax = "5",
+    syntax = "7.1.1",
+    doc = "Token naming a field or a chunk extension."
+)]
+#[wire_transient(
+    colon,
+    syntax = "5",
+    doc = "Delimiter separating a field name from its value."
+)]
+#[wire_transient(
+    whitespace,
+    syntax = "5",
+    syntax = "7.1.1",
+    doc = "Space or horizontal tab characters around a field value or chunk extension delimiter."
+)]
+#[wire_transient(
+    value,
+    syntax = "5",
+    syntax = "7.1.1",
+    doc = "Field value or chunk extension value associated with the preceding name."
+)]
+#[wire_transient(crlf, doc = "Carriage return and line feed terminating an HTTP line.")]
+#[wire_transient(
+    headers_end,
+    syntax = "2.1",
+    doc = "Empty line terminating the header section."
+)]
+#[wire_transient(
+    trailers_end,
+    syntax = "7.1",
+    doc = "Empty line terminating the trailer section and the chunked body."
+)]
+#[wire_transient(
+    chunk_size, hex, quantity = PayloadBytes, unit = "bytes", syntax = "7.1",
+    doc = "Hexadecimal number of chunk data octets, excluding the size line, extensions and delimiters.",
+    note = "Zero ends the chunk sequence. Trailers can follow."
+)]
+#[wire_transient(
+    semicolon,
+    syntax = "7.1.1",
+    doc = "Delimiter introducing a chunk extension."
+)]
+#[wire_transient(
+    equals,
+    syntax = "7.1.1",
+    doc = "Delimiter introducing the value of a chunk extension."
+)]
+#[wire_transient(
+    chunk_data,
+    syntax = "7.1",
+    doc = "Chunk data, independent of media packet boundaries."
+)]
+#[wire_transient(
+    chunk_delimiter,
+    syntax = "7.1",
+    doc = "CRLF following the chunk data, outside the payload."
+)]
+#[wire_transient(
+    body,
+    syntax = "6",
+    doc = "Octets of the message body after the header section."
+)]
+#[wire_transient(
+    packet,
+    local,
+    doc = "Part of an indexed media packet mapped to these HTTP payload bytes."
+)]
+#[wire_transient(
+    unparsed,
+    local,
+    doc = "Retained suffix outside the successfully inspected HTTP fields."
+)]
 struct Http;
 
 pub fn inspect(kind: HttpPartKind, bytes: &Bytes) -> (Bytes, SyntaxTree, Option<String>) {

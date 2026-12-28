@@ -67,6 +67,10 @@ pub enum ClientError {
     #[context]
     #[error("could not write packet capture")]
     TapWrite,
+    #[error("packet capture queue full, recording abandoned")]
+    TapOverflow,
+    #[error("packet capture writer stopped unexpectedly")]
+    TapWriterStopped,
     #[context]
     #[error("could not finalize packet capture")]
     TapFinish,
@@ -171,6 +175,8 @@ pub enum ClientError {
     },
     #[error("no compatible FLV media frames")]
     NoFlvMedia { filtered: u64 },
+    #[error("no compatible MPEG-TS media frames")]
+    NoTsMedia,
 
     #[context]
     #[error("local MP4 input failed")]
@@ -331,6 +337,8 @@ impl ClientError {
             return error.diagnostic_or("client.io");
         }
         match self {
+            Self::TapOverflow => reason!("client.tap_overflow"),
+            Self::TapWriterStopped => reason!("client.tap_writer_stopped"),
             Self::Rtmp(rtmp_client::errors::RtmpClientError::ReadIdleTimeout(_)) => {
                 reason!("client.read_timeout")
             }
@@ -392,6 +400,7 @@ impl ClientError {
                 required_bytes = *required_bytes,
                 limit_bytes = *limit_bytes
             ),
+            Self::NoTsMedia => reason!("recording.ts_no_media"),
             Self::NoFlvMedia { filtered } => {
                 reason!("recording.flv_no_media", filtered = *filtered)
             }
@@ -544,9 +553,11 @@ mod tests {
 
     #[test]
     fn cancellation_survives_an_io_payload_and_dial_wrapper() {
-        let inner = ClientUtilsError::Dial {
+        let inner = client_utils::errors::NetworkError::Dial {
             stage: client_utils::dial::DialStage::Connect,
-            source: Box::new(ClientUtilsError::Cancelled),
+            source: Box::new(client_utils::errors::NetworkError::Io(io::Error::other(
+                ClientUtilsError::Cancelled,
+            ))),
         };
         assert!(ClientError::Io(io::Error::other(inner)).is_cancelled());
         assert!(!ClientError::Io(io::Error::other("cancelled")).is_cancelled());
