@@ -1,7 +1,10 @@
 //! Resolve a field on demand. Only schema text can leave the reader here.
 //! A parser annotation, diagnostic, or even a successful text-table lookup
 //! could disclose input that the structured inspector deliberately redacts.
-use wire_codec::{FieldQuantity, NodeId, NodeSemantics, NodeStatus, SyntaxNode, SyntaxValue};
+use wire_codec::{
+    FieldQuantity, LengthBound, NodeId, NodeSemantics, NodeStatus, PayloadProgress, SyntaxNode,
+    SyntaxTree, SyntaxValue,
+};
 
 use super::InspectView;
 use crate::{AnalysisSession, BoundState, ByteBacking, FrameId, LengthEvidence};
@@ -20,6 +23,57 @@ pub struct CompositionClock {
     pub dts_ms: i64,
     pub offset_ms: i64,
     pub pts_ms: i64,
+}
+
+/// One bounded read, resolved only against the tree that recorded it.
+/// The child's span can stop at a failed field before the end of its input.
+/// Its status and consumption are independent of how many bytes were available.
+#[derive(Debug, Clone, Copy)]
+pub struct LengthRead<'a> {
+    pub prefix: &'a SyntaxNode,
+    pub payload: &'a SyntaxNode,
+    pub declared_bytes: u32,
+    pub available_bytes: u32,
+    pub progress: PayloadProgress,
+}
+
+impl<'a> LengthRead<'a> {
+    /// Resolve either endpoint. A cropped pair or an incomplete prefix has no read.
+    pub fn at(tree: &'a SyntaxTree, endpoint: NodeId) -> Option<Self> {
+        Self::resolve(tree, tree.length_bound(endpoint)?)
+    }
+
+    /// Visit every retained pair once, including nested reads and failed children.
+    pub fn in_tree(tree: &'a SyntaxTree) -> impl Iterator<Item = Self> {
+        tree.length_bounds
+            .iter()
+            .filter_map(|b| Self::resolve(tree, b))
+    }
+
+    fn resolve(tree: &'a SyntaxTree, bound: &LengthBound) -> Option<Self> {
+        let prefix = tree.get(bound.prefix)?;
+        let payload = tree.get(bound.payload)?;
+        if prefix.id != bound.prefix || payload.id != bound.payload || prefix.id == payload.id {
+            return None;
+        }
+        let (NodeStatus::Ok, SyntaxValue::UInt(n)) = (prefix.status, &prefix.value) else {
+            return None;
+        };
+        let declared_bytes = u32::try_from(*n).ok()?;
+        let available_bytes = match bound.progress {
+            PayloadProgress::ShortBy(0) => return None,
+            PayloadProgress::ShortBy(missing) => declared_bytes.checked_sub(missing)?,
+            PayloadProgress::Consumed(n) if n <= declared_bytes => declared_bytes,
+            PayloadProgress::Consumed(_) => return None,
+        };
+        Some(Self {
+            prefix,
+            payload,
+            declared_bytes,
+            available_bytes,
+            progress: bound.progress,
+        })
+    }
 }
 
 impl InspectView {
@@ -125,6 +179,16 @@ impl InspectView {
                     == Some(FieldMeasurement::PayloadBytes(declared))
                 && self.media_occurrence(session, id, node).as_ref() == Some(&prefix)
         })?;
+        // Some views only retain the indexed prefix. When the actual read is
+        // present, a failing child inside a complete slice is not a short payload.
+        if let Some(bound) = self.tree.length_bound(node.id) {
+            let read = LengthRead::resolve(&self.tree, bound)?;
+            if read.prefix.id != node.id
+                || !matches!(read.progress, PayloadProgress::ShortBy(n) if n as usize == lengths.missing_bytes.value)
+            {
+                return None;
+            }
+        }
         Some((node.id, lengths))
     }
 }
@@ -241,6 +305,47 @@ mod tests {
             meaning: Some("reader detail".into()),
             status: NodeStatus::Ok,
         }
+    }
+
+    #[test]
+    fn a_child_failure_and_an_unavailable_slice_have_distinct_progress() {
+        let mut tree = SyntaxTree::default();
+        for (progress, status) in [
+            (PayloadProgress::Consumed(1), NodeStatus::Invalid),
+            (PayloadProgress::ShortBy(3), NodeStatus::Truncated),
+        ] {
+            let mut prefix = field(Block::F.count, SyntaxValue::UInt(4));
+            let mut payload = field(Other::F.count, SyntaxValue::Incomplete);
+            prefix.id = NodeId(tree.nodes.len() as u32);
+            payload.id = NodeId(prefix.id.0 + 1);
+            payload.status = status;
+            payload.span = BitSpan::from_byte_range(1, 2);
+            tree.length_bounds.push(LengthBound {
+                prefix: prefix.id,
+                payload: payload.id,
+                progress,
+            });
+            tree.nodes.extend([prefix, payload]);
+        }
+        let reads: Vec<_> = LengthRead::in_tree(&tree).collect();
+        assert_eq!(reads.len(), 2);
+        assert_eq!(reads[0].available_bytes, 4);
+        assert_eq!(reads[1].available_bytes, 1);
+        for read in reads {
+            assert_eq!(
+                LengthRead::at(&tree, read.payload.id).unwrap().prefix.id,
+                read.prefix.id
+            );
+            assert_eq!(
+                LengthRead::at(&tree, read.prefix.id).unwrap().payload.id,
+                read.payload.id
+            );
+        }
+        tree.nodes[0].status = NodeStatus::Truncated;
+        tree.nodes.pop();
+        assert!(LengthRead::at(&tree, NodeId(1)).is_none());
+        assert!(LengthRead::at(&tree, NodeId(2)).is_none());
+        assert_eq!(LengthRead::in_tree(&tree).count(), 0);
     }
 
     #[test]

@@ -43,7 +43,6 @@ use yams_diagnostics::{Diagnostic, FailureCount, ResultExt, frame, log_failure};
 use crate::errors::{WebRtcClientError, WebRtcClientResult};
 
 mod feedback;
-mod lineage;
 mod tracks;
 mod whep;
 mod whip;

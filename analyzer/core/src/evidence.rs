@@ -12,7 +12,7 @@ pub use fields::{
 
 use crate::{
     AnalysisSession, BoundState, FrameId, LengthFailure, LengthFailures, StateBinding, StateChange,
-    WireSegment,
+    StateOrigin, WidthDeclaration, WireSegment,
 };
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
@@ -75,6 +75,8 @@ pub enum FramingEvidence<'a> {
         payload_media: Range<usize>,
         binding: Fact<&'a StateBinding<u8>>,
         declaration: Option<&'a StateChange<u8>>,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        description: Option<&'a WidthDeclaration>,
         last_rejection: Option<&'a StateChange<u8>>,
         /// Raw failure ranges stay in the local sample payload domain.
         failures: Option<&'a LengthFailures>,
@@ -103,6 +105,10 @@ impl AnalysisSession {
                 value: binding,
             },
             declaration,
+            description: match binding.state.origin {
+                StateOrigin::Description { id } => index.description(id),
+                _ => None,
+            },
             last_rejection,
             failures: index.failures(record),
             shortfall: self.payload_shortfall(record),
@@ -118,7 +124,9 @@ impl AnalysisSession {
         if self.queries().sample_fragments(record).is_some() {
             return None;
         }
-        let (relative, declared, available) = if let Some(index) = self.framing() {
+        let (relative, declared, available) = if let Some(index) = self.framing()
+            && index.widths.binding(record).is_some()
+        {
             let LengthFailure::ShortPayload {
                 prefix,
                 declared,
