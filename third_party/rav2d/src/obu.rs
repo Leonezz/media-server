@@ -5,7 +5,7 @@ use crate::error::Rav2dError;
 use crate::getbits::GetBits;
 use crate::headers::*;
 use crate::internal::{DecoderContext, RefState, TileGroup};
-use crate::intops::{iclip, iclip_u8, imax, imin, ulog2};
+use crate::intops::{iclip, imax, imin, ulog2};
 use crate::warpmv::resolve_divisor_32;
 
 type Result<T> = std::result::Result<T, Rav2dError>;
@@ -523,11 +523,8 @@ pub fn parse_seq_hdr(gb: &mut GetBits, strict: bool) -> Result<SequenceHeader> {
     hdr.segmentation.info_present = gb.get_bit() != 0;
     if hdr.segmentation.info_present {
         hdr.segmentation.adaptive = gb.get_bit() != 0;
-        parse_seg_info(
-            &mut hdr.segmentation.d,
-            gb,
-            8 << (hdr.segmentation.ext as usize),
-        );
+        let count = hdr.segmentation.max_segments();
+        parse_seg_info(&mut hdr.segmentation.d, gb, count);
     }
 
     hdr.intra_dip = gb.get_bit() != 0;
@@ -715,10 +712,10 @@ pub fn parse_seq_hdr(gb: &mut GetBits, strict: bool) -> Result<SequenceHeader> {
     }
     if hdr.layout != PixelLayout::I400 {
         if !hdr.equal_ac_dc_q {
-            hdr.base_uvdc_dq = (gb.get_bits(5) as i32 - 23) as u8;
+            hdr.base_uvdc_dq = gb.get_bits(5) as i8 - 23;
             hdr.uvdc_dq_enabled = gb.get_bit() != 0;
         }
-        hdr.base_uvac_dq = (gb.get_bits(5) as i32 - 23) as u8;
+        hdr.base_uvac_dq = gb.get_bits(5) as i8 - 23;
         hdr.uvac_dq_enabled = gb.get_bit() != 0;
         if hdr.equal_ac_dc_q {
             hdr.base_uvdc_dq = hdr.base_uvac_dq;
@@ -808,6 +805,53 @@ pub fn parse_sequence_header(data: &[u8]) -> Result<SequenceHeader> {
 
 /// dav2d DAV2D_MAX_MFH_NUM: multi-frame header ids are 1..16.
 pub const MAX_MFH_NUM: usize = 16;
+
+/// §5.18.6.1. Output TIPs signal only the base index and chroma AC offsets.
+fn parse_quantization(gb: &mut GetBits, seq: &SequenceHeader, tip: bool) -> FhQuant {
+    fn delta(gb: &mut GetBits) -> i8 {
+        if gb.get_bit() != 0 {
+            gb.get_sbits(7) as i8
+        } else {
+            0
+        }
+    }
+
+    let mut q = FhQuant {
+        yac: gb.get_bits(8 + (seq.hbd != 0) as i32) as u16,
+        ..Default::default()
+    };
+    if !tip && seq.ydc_dq_enabled {
+        q.ydc_delta = delta(gb);
+    }
+    let dc = !tip && seq.uvdc_dq_enabled;
+    if seq.layout != PixelLayout::I400 && (dc || seq.uvac_dq_enabled) {
+        let separate = seq.separate_uv_delta_q && gb.get_bit() != 0;
+        let mut chroma = || {
+            let dc = if dc { delta(gb) } else { 0 };
+            let ac = if seq.uvac_dq_enabled { delta(gb) } else { 0 };
+            [if seq.equal_ac_dc_q { ac } else { dc }, ac]
+        };
+        [q.udc_delta, q.uac_delta] = chroma();
+        [q.vdc_delta, q.vac_delta] = if separate {
+            chroma()
+        } else {
+            [q.udc_delta, q.uac_delta]
+        };
+    }
+    q
+}
+
+/// §5.18.2 uses Round2, including for negative odd sums. The sequence
+/// offset is added later, once, when computing the deblocking level.
+fn tip_quantization(a: &FhQuant, b: &FhQuant) -> FhQuant {
+    let mean = |x: i8, y: i8| ((i16::from(x) + i16::from(y) + 1) >> 1) as i8;
+    FhQuant {
+        yac: (a.yac + b.yac + 1) >> 1,
+        uac_delta: mean(a.uac_delta, b.uac_delta),
+        vac_delta: mean(a.vac_delta, b.vac_delta),
+        ..Default::default()
+    }
+}
 
 pub fn parse_frame_hdr(
     seqhdr: &SequenceHeader,
@@ -1089,25 +1133,8 @@ pub fn parse_frame_hdr(
             find_motion_field_refs(&mut hdr, seqhdr, refs)?;
         }
         if hdr.tip.frame_mode == 2 {
-            if seqhdr.db_sub_pu {
-                hdr.deblock.sub_pu = gb.get_bit() as u8;
-                if hdr.deblock.sub_pu != 0 {
-                    hdr.tip.apply_filter = gb.get_bit() as u8;
-                    if hdr.tip.apply_filter != 0 {
-                        hdr.deblock.level_y[0] = 1;
-                        hdr.deblock.level_y[1] = 1;
-                        hdr.deblock.level_u = 1;
-                        hdr.deblock.level_v = 1;
-                    }
-                }
-            }
             if seqhdr.tip_explicit_qp {
-                // TIP explicit QP: yac_delta and (sometimes) u/v ac delta (AV2
-                // §5.9.17). The reference decoder dav2d does not parse these yet
-                // (obu.c:1302-1303 `// FIXME yac and (sometimes) u/v ac delta`).
-                // No bits are consumed by the reference here; match it. When
-                // tip_explicit_qp is unset, quant.yac is derived from the two TIP
-                // reference frames (the branch below), as in dav2d.
+                hdr.quant = parse_quantization(gb, seqhdr, true);
             } else {
                 let tip_ref0 = *hdr
                     .refidx
@@ -1127,7 +1154,13 @@ pub fn parse_frame_hdr(
                     .frame_hdr
                     .as_ref()
                     .ok_or(Rav2dError::InvalidData)?;
-                hdr.quant.yac = (ref1hdr.quant.yac + ref2hdr.quant.yac + 1) >> 1;
+                hdr.quant = tip_quantization(&ref1hdr.quant, &ref2hdr.quant);
+            }
+            if seqhdr.db_sub_pu {
+                hdr.deblock.sub_pu = gb.get_bit() as u8;
+                if hdr.deblock.sub_pu != 0 {
+                    hdr.tip.apply_filter = gb.get_bit() as u8;
+                }
             }
 
             if hdr.tip.apply_filter != 0 {
@@ -1148,9 +1181,7 @@ pub fn parse_frame_hdr(
             }
 
             hdr.disable_cdf_update = 1;
-            let pri_sec = derive_pri_sec_ref(&hdr, seqhdr, refs);
-            hdr.primary_ref_frame = pri_sec[0] as u8;
-            hdr.secondary_ref_frame = pri_sec[1] as u8;
+            select_primary_refs(&mut hdr, seqhdr, refs);
             tip_output_frame = true;
         }
     }
@@ -1241,47 +1272,10 @@ pub fn parse_frame_hdr(
             hdr.tiling.n_bytes = gb.get_bits(2) as u8 + 1;
         }
 
-        // quant
-        hdr.quant.yac = gb.get_bits(8 + (seqhdr.hbd != 0) as i32) as u16;
-        if seqhdr.ydc_dq_enabled && gb.get_bit() != 0 {
-            hdr.quant.ydc_delta = gb.get_sbits(7) as i8;
-        }
-        if seqhdr.layout != PixelLayout::I400 && (seqhdr.uvdc_dq_enabled || seqhdr.uvac_dq_enabled)
-        {
-            let diff_uv_delta = if seqhdr.separate_uv_delta_q {
-                gb.get_bit() != 0
-            } else {
-                false
-            };
-            if seqhdr.uvdc_dq_enabled && gb.get_bit() != 0 {
-                hdr.quant.udc_delta = gb.get_sbits(7) as i8;
-            }
-            if seqhdr.uvac_dq_enabled && gb.get_bit() != 0 {
-                hdr.quant.uac_delta = gb.get_sbits(7) as i8;
-            }
-            if diff_uv_delta {
-                if seqhdr.uvdc_dq_enabled && gb.get_bit() != 0 {
-                    hdr.quant.vdc_delta = gb.get_sbits(7) as i8;
-                }
-                if seqhdr.uvac_dq_enabled && gb.get_bit() != 0 {
-                    hdr.quant.vac_delta = gb.get_sbits(7) as i8;
-                }
-            } else {
-                hdr.quant.vdc_delta = hdr.quant.udc_delta;
-                hdr.quant.vac_delta = hdr.quant.uac_delta;
-            }
-        }
-
+        hdr.quant = parse_quantization(gb, seqhdr, false);
         hdr.secondary_ref_frame = PRIMARY_REF_NONE;
         if hdr.is_inter_or_switch() {
-            let pri_sec = derive_pri_sec_ref(&hdr, seqhdr, refs);
-            if hdr.primary_ref_signaled == 0 {
-                hdr.primary_ref_frame = pri_sec[0] as u8;
-            }
-            if hdr.primary_ref_frame != PRIMARY_REF_NONE {
-                hdr.secondary_ref_frame =
-                    pri_sec[(pri_sec[1] != hdr.primary_ref_frame as i32) as usize] as u8;
-            }
+            select_primary_refs(&mut hdr, seqhdr, refs);
         }
 
         // segmentation
@@ -1295,7 +1289,7 @@ pub fn parse_frame_hdr(
                 parse_seg_info(
                     &mut hdr.segmentation.d,
                     gb,
-                    8 << seqhdr.segmentation.ext as u32,
+                    seqhdr.segmentation.max_segments(),
                 );
             }
             if hdr.primary_ref_frame == PRIMARY_REF_NONE {
@@ -1347,19 +1341,15 @@ pub fn parse_frame_hdr(
         }
 
         // lossless
-        let delta_lossless = hdr.quant.ydc_delta == 0
-            && hdr.quant.udc_delta == 0
-            && hdr.quant.uac_delta == 0
-            && hdr.quant.vdc_delta == 0
-            && hdr.quant.vac_delta == 0;
+        let delta_lossless =
+            hdr.delta.q.present == 0 && hdr.quant.effective_deltas(seqhdr).iter().all(|&v| v <= 0);
         hdr.all_lossless = 1;
         hdr.any_lossless = 0;
-        for i in 0..MAX_SEGMENTS {
-            hdr.segmentation.qidx[i] = if hdr.segmentation.enabled != 0 {
-                iclip_u8(hdr.quant.yac as i32 + hdr.segmentation.d.delta_q[i] as i32) as u8
-            } else {
-                hdr.quant.yac as u8
-            };
+        for i in 0..seqhdr.segmentation.max_segments() {
+            hdr.segmentation.qidx[i] =
+                hdr.segmentation
+                    .q_index(i32::from(hdr.quant.yac), i, i32::from(seqhdr.hbd))
+                    as u16;
             hdr.segmentation.lossless[i] = (hdr.segmentation.qidx[i] == 0 && delta_lossless) as u8;
             hdr.all_lossless &= hdr.segmentation.lossless[i];
             hdr.any_lossless |= hdr.segmentation.lossless[i];
@@ -2579,6 +2569,25 @@ fn find_motion_field_refs(
     Ok(())
 }
 
+fn select_primary_refs(
+    hdr: &mut FrameHeader,
+    seqhdr: &SequenceHeader,
+    refs: &[RefState; crate::headers::NUM_REF_FRAMES],
+) {
+    let [primary, secondary] = derive_pri_sec_ref(hdr, seqhdr, refs).map(|v| v as u8);
+    if hdr.primary_ref_signaled == 0 {
+        hdr.primary_ref_frame = primary;
+    }
+    let selected = hdr.primary_ref_frame;
+    hdr.secondary_ref_frame = if selected == PRIMARY_REF_NONE {
+        PRIMARY_REF_NONE
+    } else if selected != primary && (secondary == PRIMARY_REF_NONE || selected == secondary) {
+        primary
+    } else {
+        secondary
+    };
+}
+
 pub fn derive_pri_sec_ref(
     hdr: &FrameHeader,
     seqhdr: &SequenceHeader,
@@ -3366,6 +3375,29 @@ mod tests {
         // ref 1 (tlayer=2) should be filtered out since dep mask only allows layer 0
         assert_eq!(n, 1);
         assert_eq!(hdr.refidx[0], 0);
+    }
+
+    #[test]
+    fn tip_mean_keeps_signed_ac_deltas_before_sequence_offsets() {
+        let a = FhQuant {
+            yac: 302,
+            uac_delta: -64,
+            vac_delta: -1,
+            ..Default::default()
+        };
+        let b = FhQuant {
+            yac: 303,
+            uac_delta: -63,
+            vac_delta: 0,
+            ..Default::default()
+        };
+        let q = tip_quantization(&a, &b);
+        assert_eq!((q.yac, q.uac_delta, q.vac_delta), (303, -63, 0));
+        let seq = SequenceHeader {
+            base_uvac_dq: -23,
+            ..Default::default()
+        };
+        assert_eq!(q.effective_deltas(&seq), [0, 0, -86, 0, -23]);
     }
 
     #[test]

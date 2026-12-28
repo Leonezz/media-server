@@ -199,7 +199,6 @@ impl Av2SequenceInterConfig {
         let enable_cwp = !single && b.bit(f.enable_cwp)?;
         let enable_imp_msk_bld = !single && b.bit(f.enable_imp_msk_bld)?;
         let enable_df_sub_pu = !single && b.bit(f.enable_df_sub_pu)?;
-        mark(super::SequenceBoundary::TipExplicitQp, b);
         let enable_tip_explicit_qp = enable_tip
             && !disable_tip_output
             && enable_df_sub_pu
@@ -363,12 +362,7 @@ impl Av2SequenceTransformQuantEntropyConfig {
         raw.map_or(0, |v| i16::from(v) - i16::from(Self::ZERO_BASE))
     }
 
-    pub(super) fn parse<B: BitCursor>(
-        b: &mut B,
-        mono: bool,
-        single: bool,
-        mut mark: impl FnMut(super::SequenceBoundary, &B),
-    ) -> Av2CodecResult<Self> {
+    pub(super) fn parse<B: BitCursor>(b: &mut B, mono: bool, single: bool) -> Av2CodecResult<Self> {
         let f = Self::F;
         let enable_fsc = b.bit(f.enable_fsc)?;
         let enable_idtx_intra = enable_fsc || b.bit(f.enable_idtx_intra)?;
@@ -385,7 +379,6 @@ impl Av2SequenceTransformQuantEntropyConfig {
         let enable_avg_cdf = single || b.bit(f.enable_avg_cdf)?;
         let avg_cdf_type = single || (enable_avg_cdf && b.bit(f.avg_cdf_type)?);
         let separate_uv_delta_q = !mono && b.bit(f.separate_uv_delta_q)?;
-        mark(super::SequenceBoundary::QuantizationStart, b);
         let equal_ac_dc_q = b.bit(f.equal_ac_dc_q)?;
         let base_y_dc_delta_q = if equal_ac_dc_q {
             None
@@ -405,7 +398,6 @@ impl Av2SequenceTransformQuantEntropyConfig {
             Some(b.u8_bits(f.base_uv_ac_delta_q, Self::BASE_BITS)?)
         };
         let uv_ac_delta_q_enabled = !mono && b.bit(f.uv_ac_delta_q_enabled)?;
-        mark(super::SequenceBoundary::QuantizationEnd, b);
         Ok(Self {
             enable_fsc,
             enable_idtx_intra,

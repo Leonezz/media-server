@@ -195,29 +195,7 @@ fn check_frame(frame: &Av2CodedFrame, other: u64) -> Result<u64, DecodeError> {
     {
         return Err(DecodeError::Unsupported("custom quantization matrix"));
     }
-    quantization::deltas(frame)?;
     let info = frame.info();
-    // rav2d derives only the rounded base index for TIP outputs.
-    let local_tip = quantization::local_tip(frame);
-    let tip_matches = local_tip || quantization::tip_matches(frame, [0; 2]);
-    // §5.18.2 still selects a primary before returning from a TIP output.
-    // A different base can be local only when the same primary is selected
-    // and no reference slot will retain that base for later pictures.
-    if let Some(explicit) = info.explicit_tip_q
-        && (info.primary_reference() != explicit.inferred_primary
-            || !tip_matches
-            || (info.base_q_idx() != Some(explicit.inferred_base_q_idx)
-                && !quantization::output_only(frame)))
-    {
-        return Err(DecodeError::Unsupported("explicit TIP quantization"));
-    }
-    // §7.16 uses the inherited chroma deltas only when deblocking. The
-    // assembler keeps both deltas even across unfiltered TIP outputs.
-    if !tip_matches {
-        return Err(DecodeError::Unsupported(
-            "TIP deblocking with chroma quantizer deltas",
-        ));
-    }
     mlayer::check(frame)?;
     if info
         .tile_groups
@@ -230,7 +208,7 @@ fn check_frame(frame: &Av2CodedFrame, other: u64) -> Result<u64, DecodeError> {
     {
         return Err(DecodeError::InconsistentPicture);
     }
-    if seq.sequence_filter_config.disable_loopfilters_across_tiles && !local_tip {
+    if seq.sequence_filter_config.disable_loopfilters_across_tiles {
         tile_filters::check(info, s.bit_depth())?;
     }
     mfh::check(frame)?;
@@ -321,23 +299,7 @@ fn check_frame(frame: &Av2CodedFrame, other: u64) -> Result<u64, DecodeError> {
         0
     };
     let reservation = samples * retained + extra;
-    // A local TIP pass copies the unfiltered interpolation once. This
-    // non-reference copy is charged here, never in the next layer's DPB.
-    let scratch = if local_tip {
-        let (w, h) = info
-            .coded_size(seq, mfh::selected(frame))
-            .ok_or(DecodeError::MissingReference)?;
-        if w % 8 != 0 || h % 8 != 0 {
-            // The backend does not expose padding up to 4 * MiCols/MiRows.
-            return Err(DecodeError::Unsupported(
-                "TIP filter requires unavailable reference padding",
-            ));
-        }
-        reference_samples(seq, w, h)
-    } else {
-        0
-    };
-    if (other != 0 || local_tip) && other + reservation + scratch > MAX_REFERENCE_SAMPLES {
+    if other != 0 && other + reservation > MAX_REFERENCE_SAMPLES {
         return Err(DecodeError::Limit);
     }
     Ok(reservation)
@@ -361,12 +323,13 @@ fn assembled_units(input: &[u8]) -> Vec<Av2TemporalUnit> {
 }
 
 #[test]
-fn unrefreshed_tip_charges_a_temporary_copy_but_keeps_no_new_slot() {
+fn unrefreshed_tip_filters_in_place_without_retaining_an_extra_slot() {
     let units = assembled_units(include_bytes!("../tests/data/avm-tip-local-grid.obu"));
     let frame = &units[2].frames()[0];
-    assert!(quantization::local_tip(frame));
+    assert_eq!(frame.info().refresh_mask(), Some(0));
+    assert!(frame.info().tip_filter.unwrap().apply_deblocking_filter_tip);
     let reserved = check_frame(&units[1].frames()[0], 0).unwrap();
-    let other = MAX_REFERENCE_SAMPLES - reserved - 128 * 128;
+    let other = MAX_REFERENCE_SAMPLES - reserved;
     assert_eq!(check_frame(frame, other).unwrap(), reserved);
     assert!(matches!(
         check_frame(frame, other + 1),
@@ -402,11 +365,10 @@ mod mfh;
 mod mlayer;
 #[cfg(feature = "decode")]
 mod projection;
+#[cfg(feature = "decode")]
 mod quantization;
 mod switch;
 mod tile_filters;
-#[cfg(feature = "decode")]
-mod tip;
 
 #[cfg(feature = "decode")]
 mod grain;
@@ -499,9 +461,7 @@ impl Picture {
             return Err(DecodeError::InconsistentPicture);
         }
         let expected = chroma::required(frame)?;
-        let samples = if quantization::local_tip(frame) {
-            tip::filter(frame, raw)?
-        } else if expected.is_some() {
+        let samples = if expected.is_some() {
             Reconstruction::Backend(raw)
         } else {
             bridges.observe(frame, raw)?

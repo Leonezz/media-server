@@ -1,5 +1,5 @@
 //! §6.4.10. The pinned rav2d parses disable_loopfilters_across_tiles
-//! but its filters still have access to adjacent tiles. Check the actual
+//! but its ordinary picture filters still have access to adjacent tiles. Check the actual
 //! picture grid and effective controls before any references are updated.
 
 use super::DecodeError;
@@ -14,14 +14,8 @@ pub(super) fn check(info: &Av2FrameInfo, bit_depth: u8) -> Result<(), DecodeErro
         return Ok(());
     }
 
-    // §7.16 applies both passes to output-only TIP pictures. They have
-    // no entropy-coded tile groups or ordinary frame tools.
-    if info
-        .tip_filter
-        .is_some_and(|t| t.apply_deblocking_filter_tip)
-    {
-        return Err(DecodeError::Unsupported("tile-independent TIP deblocking"));
-    }
+    // §7.16 TIP reconstruction applies both passes with the native tile
+    // grid. Only regular coded-picture filters need the following gates.
     let Some(tools) = &info.tools else {
         return Ok(());
     };

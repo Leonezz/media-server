@@ -1,4 +1,4 @@
-use crate::headers::FrameHeader;
+use crate::headers::{FilterMode, FrameHeader, SequenceHeader};
 use crate::intops::{iclip, imin};
 use crate::lf_mask::{deblock_quant_thr, deblock_side_thr};
 use crate::pixel::{BitDepth, BitDepth8, Pixel};
@@ -17,15 +17,14 @@ pub fn init_deblock_thr_lut_y(
     qidx: i32,
     lut: &mut [[u32; 16]; 2],
 ) {
-    let qmax = 255 + 48 * hbd;
     let seg = &frame_hdr.segmentation;
-    let n = if seg.enabled != 0 { 8 } else { 1 };
+    let n = if seg.enabled != 0 {
+        crate::headers::MAX_SEGMENTS
+    } else {
+        1
+    };
     for i in 0..n {
-        let yac = if seg.enabled != 0 {
-            iclip(qidx + seg.d.delta_q[i] as i32, 0, qmax)
-        } else {
-            qidx
-        };
+        let yac = seg.q_index(qidx, i, hbd);
         let dir_yac = yac + 8 * frame_hdr.deblock.delta_q_y[dir] as i32;
         lut[0][i] = deblock_quant_thr(hbd, dir_yac);
         lut[1][i] = deblock_side_thr(hbd, dir_yac);
@@ -34,23 +33,28 @@ pub fn init_deblock_thr_lut_y(
 
 pub fn init_deblock_thr_lut_uv(
     frame_hdr: &FrameHeader,
+    base_uvac_dq: i8,
     hbd: i32,
     qidx: i32,
     lut: &mut [[[u32; 16]; 2]; 2],
 ) {
-    let qmax = 255 + 48 * hbd;
     let seg = &frame_hdr.segmentation;
-    let n = if seg.enabled != 0 { 8 } else { 1 };
+    let n = if seg.enabled != 0 {
+        crate::headers::MAX_SEGMENTS
+    } else {
+        1
+    };
     for i in 0..n {
-        let yac = if seg.enabled != 0 {
-            iclip(qidx + seg.d.delta_q[i] as i32, 0, qmax)
-        } else {
-            qidx
+        let yac = seg.q_index(qidx, i, hbd);
+        // §7.17.6 clips the plane quantizer before adding the filter adjustment.
+        let level = |delta: i8, filter: i8| {
+            crate::quantizer::q_clamped(yac, i32::from(delta) + i32::from(base_uvac_dq), hbd)
+                + 8 * i32::from(filter)
         };
-        let uac = yac + frame_hdr.quant.uac_delta as i32 + 8 * frame_hdr.deblock.delta_q_u as i32;
+        let uac = level(frame_hdr.quant.uac_delta, frame_hdr.deblock.delta_q_u);
         lut[0][0][i] = deblock_quant_thr(hbd, uac);
         lut[0][1][i] = deblock_side_thr(hbd, uac);
-        let vac = yac + frame_hdr.quant.vac_delta as i32 + 8 * frame_hdr.deblock.delta_q_v as i32;
+        let vac = level(frame_hdr.quant.vac_delta, frame_hdr.deblock.delta_q_v);
         lut[1][0][i] = deblock_quant_thr(hbd, vac);
         lut[1][1][i] = deblock_side_thr(hbd, vac);
     }
@@ -740,6 +744,100 @@ pub struct DeblockApplyParams {
     pub level_u: i32,
     pub level_v: i32,
     pub have_chroma: bool,
+}
+
+/// §7.16. Apply the two TIP passes directly to the reconstructed picture
+/// before its reference slots are refreshed. The valid padded area is
+/// 4 * MiCols by 4 * MiRows, even for a partial right or bottom block.
+pub fn deblock_tip<BD: BitDepth>(
+    bd: BD,
+    seq: &SequenceHeader,
+    frame: &FrameHeader,
+    params: &DeblockApplyParams,
+    planes: [&mut [BD::Pixel]; 3],
+) {
+    let hbd = i32::from(seq.hbd);
+    let sharp = seq.tip_refine_mv && frame.tip.subpel_filter == FilterMode::Sharp8Tap as u8;
+    let block = if sharp { 8 } else { 16 };
+    let tiles = &frame.tiling.t;
+    let [_, _, u, _, v] = frame.quant.effective_deltas(seq);
+    for (plane, (dst, delta)) in planes.into_iter().zip([0, u, v]).enumerate() {
+        let chroma = plane != 0;
+        if chroma && !params.have_chroma {
+            break;
+        }
+        let level = i32::from(frame.quant.yac) + delta;
+        let q_thr = deblock_quant_thr(hbd, level);
+        let side_thr = deblock_side_thr(hbd, level);
+        if q_thr == 0 || side_thr == 0 {
+            continue;
+        }
+        let sx = usize::from(chroma && params.ss_hor);
+        let sy = usize::from(chroma && params.ss_ver);
+        let w = (params.bw * 4) >> sx;
+        let h = (params.bh * 4) >> sy;
+        let stride = if chroma {
+            params.uv_stride
+        } else {
+            params.y_stride
+        };
+        for horizontal in [false, true] {
+            let (extent, length, shift, normal, along, boundaries) = if horizontal {
+                (
+                    h,
+                    w,
+                    sy,
+                    stride,
+                    1,
+                    &tiles.row_start_sb[1..tiles.rows as usize],
+                )
+            } else {
+                (
+                    w,
+                    h,
+                    sx,
+                    1,
+                    stride,
+                    &tiles.col_start_sb[1..tiles.cols as usize],
+                )
+            };
+            let step = block >> shift;
+            let positive = match step {
+                4 => 1,
+                8 => 3,
+                _ if chroma => 4,
+                _ => 6,
+            };
+            let mut starts = boundaries
+                .iter()
+                .map(|&sb| usize::from(sb) << (6 + frame.sb128))
+                .peekable();
+            for edge in (step..extent).step_by(step) {
+                let luma = edge << shift;
+                let tile_edge = starts.next_if_eq(&luma).is_some();
+                if tile_edge && seq.disable_loopfilters_across_tiles {
+                    continue;
+                }
+                let boundary = if horizontal {
+                    luma.is_multiple_of(64)
+                } else {
+                    tile_edge
+                };
+                let negative = if chroma && boundary {
+                    positive.min(2)
+                } else {
+                    positive
+                };
+                for pos in (0..length).step_by(4) {
+                    let off = edge as isize * normal + pos as isize * along;
+                    deblock_bd(
+                        bd, dst, off, q_thr, side_thr, along, normal, positive, negative, false,
+                        false,
+                    );
+                }
+            }
+        }
+    }
 }
 
 pub fn deblock_sbrow_cols_8bpc(
@@ -1450,6 +1548,7 @@ pub struct DeblockCtx<'a> {
     pub segmap_uv: &'a [u8],
     pub uv_segmap_stride: isize,
     pub hbd: i32,
+    pub base_uvac_dq: i8,
     pub ss_hor: i32,
     pub ss_ver: i32,
     pub bw: i32,
@@ -1613,7 +1712,7 @@ fn init_lut_y(ctx: &DeblockCtx, dir: usize, qidx: i32) -> [[u32; 16]; 2] {
 
 fn init_lut_uv(ctx: &DeblockCtx, qidx: i32) -> [[[u32; 16]; 2]; 2] {
     let mut lut = [[[0u32; 16]; 2]; 2];
-    init_deblock_thr_lut_uv(ctx.frame_hdr, ctx.hbd, qidx, &mut lut);
+    init_deblock_thr_lut_uv(ctx.frame_hdr, ctx.base_uvac_dq, ctx.hbd, qidx, &mut lut);
     lut
 }
 
@@ -2364,7 +2463,7 @@ mod tests {
     fn test_init_deblock_thr_lut_uv_no_seg() {
         let hdr = make_frame_hdr();
         let mut lut = [[[0u32; 16]; 2]; 2];
-        init_deblock_thr_lut_uv(&hdr, 0, 128, &mut lut);
+        init_deblock_thr_lut_uv(&hdr, 0, 0, 128, &mut lut);
         assert_eq!(lut[0][0][0], lut[1][0][0]);
     }
 
@@ -2374,20 +2473,28 @@ mod tests {
         hdr.quant.uac_delta = 5;
         hdr.quant.vac_delta = -5;
         let mut lut = [[[0u32; 16]; 2]; 2];
-        init_deblock_thr_lut_uv(&hdr, 0, 128, &mut lut);
+        init_deblock_thr_lut_uv(&hdr, 0, 0, 128, &mut lut);
         assert_ne!(lut[0][0][0], lut[1][0][0]);
     }
 
     #[test]
-    fn test_init_deblock_thr_lut_y_clamps() {
+    fn test_extended_segments_clip_before_plane_and_filter_offsets() {
         let mut hdr = make_frame_hdr();
         hdr.segmentation.enabled = 1;
-        hdr.segmentation.d.delta_q[0] = 500;
-        let mut lut = [[0u32; 16]; 2];
-        init_deblock_thr_lut_y(&hdr, 0, 0, 200, &mut lut);
-        let mut lut_max = [[0u32; 16]; 2];
-        init_deblock_thr_lut_y(&hdr, 0, 0, 255, &mut lut_max);
-        assert!(lut[0][0] <= lut_max[0][0] || lut[0][0] >= lut_max[0][0]);
+        hdr.segmentation.d.delta_q[15] = 63;
+        hdr.quant.uac_delta = -1;
+        hdr.quant.vac_delta = 9;
+        hdr.deblock.delta_q_y[0] = -3;
+        hdr.deblock.delta_q_u = -1;
+        hdr.deblock.delta_q_v = -2;
+        let mut y = [[0u32; 16]; 2];
+        let mut uv = [[[0u32; 16]; 2]; 2];
+        init_deblock_thr_lut_y(&hdr, 1, 0, 290, &mut y);
+        init_deblock_thr_lut_uv(&hdr, -5, 1, 290, &mut uv);
+        for (lut, q) in [(&y, 303 - 24), (&uv[0], 303 - 6 - 8), (&uv[1], 303 - 16)] {
+            assert_eq!(lut[0][15], deblock_quant_thr(1, q));
+            assert_eq!(lut[1][15], deblock_side_thr(1, q));
+        }
     }
 
     #[test]

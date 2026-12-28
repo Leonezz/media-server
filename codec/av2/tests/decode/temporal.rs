@@ -513,72 +513,61 @@ fn coincident_tip_display_sequences_match_avm() {
     }
 }
 
-#[test]
-fn refreshed_explicit_tip_requires_exact_base_and_equivalent_chroma_thresholds() {
+fn explicit_mono_tip(base: u8) -> Vec<u8> {
     let mut bytes = include_bytes!("../data/avm-tip-past-mono.obu")[..78].to_vec();
     bytes[19] |= 4; // enable_tip_explicit_qp
-    bytes.extend_from_slice(&[6, 0x38, 0xe0, 0x4a, 0xc5, 64, 0x40]);
-    let units = assemble(&bytes, &[(0, bytes.len())]);
-    let frame = &units[2].frames()[0];
-    assert_eq!(frame.info().quantization.unwrap().base_q_idx, 64);
-    assert_eq!(
-        frame.info().prediction.unwrap().tip_reference_pair,
-        Some([1, 0])
-    );
-    let mut decoder = Decoder::default();
-    for unit in &units[..2] {
-        decoder.decode_frame(unit, 0).unwrap().unwrap();
-    }
-    for result in [
-        check_unit(&units[2]),
-        decoder.decode_frame(&units[2], 0).map(|_| ()),
-    ] {
-        assert!(matches!(
-            result,
-            Err(DecodeError::Unsupported("explicit TIP quantization"))
-        ));
-    }
-    // 88 is the rounded mean of 35 and 140. An 8-bit override with this
-    // value gives the same AVM output as the original implicit stream.
-    bytes[83] = 88;
-    let units = assemble(&bytes, &[(0, bytes.len())]);
-    assert_eq!(
-        units[2].frames()[0].info().quantization.unwrap().base_q_idx,
-        88
-    );
+    bytes.extend_from_slice(&[6, 0x38, 0xe0, 0x4a, 0xc5, base, 0x40]);
+    bytes
+}
+
+#[test]
+fn refreshed_explicit_tip_keeps_its_signalled_base_and_primary() {
     let plain = include_bytes!("../data/avm-tip-past-mono.obu");
     let implicit = assemble(plain, &[(0, 84)]);
-    assert_eq!(
-        grain::visible_bytes(&decode(&units)[2]),
-        grain::visible_bytes(&decode(&implicit)[2]),
-    );
-    // At 159 the thresholds are (7, 8). Raising U or V by 2 changes
-    // only the first threshold. Changing the base affects later ranks
-    // even when the resulting filter thresholds are the same.
-    for (offset, mask) in [(143, 0x20), (144, 0x20), (145, 0x20)] {
-        let mut bytes = include_bytes!("../data/avm-tip-explicit-q.obu").to_vec();
-        bytes[offset] ^= mask;
+    let expected = grain::visible_bytes(&decode(&implicit)[2]);
+    // The two predictors imply 88. Their unfiltered interpolation is
+    // unchanged even when the refreshed base index is different.
+    for base in [0, 1, 64, 88, 255] {
+        let bytes = explicit_mono_tip(base);
         let units = assemble(&bytes, &[(0, bytes.len())]);
-        assert!(matches!(
-            check_unit(&units[2]),
-            Err(DecodeError::Unsupported("explicit TIP quantization"))
-        ));
+        let info = units[2].frames()[0].info();
+        assert_eq!(info.quantization.unwrap().base_q_idx, u16::from(base));
+        assert_eq!(info.prediction.unwrap().tip_reference_pair, Some([1, 0]));
+        assert_ne!(info.refresh_mask(), Some(0));
+        check_unit(&units[2]).unwrap();
+        assert_eq!(grain::visible_bytes(&decode(&units)[2]), expected);
+    }
+    // The implied base would be 174. A true override affects primary
+    // selection even on an immediate output with no slot refresh.
+    for (last, q, primary) in [(0x45, 170, 0), (0xe5, 175, 2)] {
+        let bytes = unrefreshed_primary(last);
+        let units = assemble(&bytes, &[(0, bytes.len())]);
+        let info = units[3].frames()[0].info();
+        assert_eq!(info.base_q_idx(), Some(q));
+        assert_eq!(info.primary_reference(), Some(primary));
+        assert_eq!(info.refresh_mask(), Some(0));
+        assert_eq!(decode(&units).len(), 4);
     }
 }
 
 #[test]
-fn projected_quantizers_match_avm_without_rewriting_the_assembled_stream() {
+fn native_quantizers_match_avm_without_rewriting_the_assembled_stream() {
     for (bytes, expected) in quantizer_streams()
         .into_iter()
         .chain(direct_minimum_streams())
-        .chain(local_tip_streams())
+        .chain(tiled_and_unreferenced_tips())
+        .chain(extended_quantizers())
     {
         let units = assemble(&bytes, &[(0, bytes.len())]);
         for unit in &units {
             check_unit(unit).unwrap();
         }
         for mode in [OutputMode::Reconstruction, OutputMode::Display] {
-            assert_eq!(pixel_hash(&decode_mode(&units, mode)), expected);
+            let mut hash = Sha256::new();
+            for picture in decode_mode(&units, mode) {
+                hash.update(grain::visible_bytes(&picture));
+            }
+            assert_eq!(format!("{:x}", hash.finalize()), expected);
         }
         let original: Vec<_> = units
             .iter()
@@ -601,7 +590,7 @@ fn unrefreshed_primary(last: u8) -> Vec<u8> {
     bytes
 }
 
-fn local_tip_streams() -> [(Vec<u8>, &'static str); 8] {
+fn tiled_and_unreferenced_tips() -> [(Vec<u8>, &'static str); 8] {
     // AVM v1.0.0 10-bit 128x128 ramp, two columns, explicit U/V +63/-63.
     // The interpolation is not retained. Only §7.16 sees the original base.
     let grid = include_bytes!("../data/avm-tip-local-grid.obu");
@@ -673,7 +662,7 @@ const LOCAL_HASHES: [(OutputMode, &str); 2] = [
 ];
 
 #[test]
-fn local_tip_respects_horizontal_tile_boundaries_before_grain() {
+fn native_tip_respects_horizontal_tile_boundaries_before_grain() {
     let units = assemble(LOCAL_ROW, &[(0, LOCAL_ROW.len())]);
     let frame = &units[2].frames()[0];
     assert_eq!(frame.info().refresh_mask(), Some(0));
@@ -792,12 +781,12 @@ fn quantizer_streams() -> [(Vec<u8>, &'static str); 16] {
             include_bytes!("../data/avm-q-lossless.obu").to_vec(),
             "fb302d52f8d5ac2824811b0e4a9de4145d73866ff3f4bee9c82bb9dcf8bf25b2",
         ),
-        // 10-bit 253 + 2 is the last representable dequantizer index.
+        // 10-bit 253 + 2 reaches 255 without saturating.
         (
             MAX_Q.to_vec(),
             "b9b7bf88ac1849f183940b6a286450ebbf702f392a9f8fd3f3927cdf49ac573f",
         ),
-        // No projection, both the base alone and a direct AC delta reach 255.
+        // The base alone and a direct AC delta both reach 255.
         (
             base_255,
             "429af989fc99de127a00f249a32896b61e6047b6d0f1d1a5e9aa904b8b8c337a",
@@ -823,9 +812,34 @@ fn quantizer_streams() -> [(Vec<u8>, &'static str); 16] {
     ]
 }
 
-fn unsupported_quantizers() -> [(Vec<u8>, usize, &'static str, &'static str); 12] {
-    const RANGE: &str = "effective quantizer delta outside signed field";
-    const INDEX: &str = "quantizer index above backend range";
+fn explicit_primary(byte: u8) -> Vec<u8> {
+    // Replace the first TIP with signal_primary_ref_frame and its three bits.
+    let mut bytes = include_bytes!("../data/avm-tip-explicit-q.obu").to_vec();
+    bytes.splice(
+        136..146,
+        [10, 0x38, 0xe0, byte, 0x54, 0x0e, 0x2a, 0x7f, 1, 1, 0xc0],
+    );
+    bytes
+}
+
+#[test]
+fn tip_primary_override_survives_explicit_quantization_and_refresh() {
+    for (byte, expected) in [(0x51, Some(0)), (0x53, Some(1)), (0x5f, None)] {
+        let bytes = explicit_primary(byte);
+        let units = assemble(&bytes, &[(0, bytes.len())]);
+        let frame = units[2].frames()[0].info();
+        assert_eq!(frame.base_q_idx(), Some(159));
+        assert_eq!(frame.primary_reference(), expected);
+        assert_ne!(frame.refresh_mask(), Some(0));
+        assert_eq!(decode(&units).len(), 6);
+    }
+}
+
+fn extended_quantizers() -> [(Vec<u8>, &'static str); 19] {
+    // The base and both AC deltas are explicit on the first TIP.
+    let mut raised_base = include_bytes!("../data/avm-tip-explicit-q.obu").to_vec();
+    raised_base[143] ^= 0x20;
+    const UNCHANGED: &str = "03cdae3090a13cc6f9d8c3cad957038869f1060006a10d186e6b79834b9f76c8";
     // Both references have raw zero deltas. The sequence's +5 remains
     // visible to the first filtered TIP and cannot be dropped.
     let mut filtered = SHARED_Q.to_vec();
@@ -843,112 +857,90 @@ fn unsupported_quantizers() -> [(Vec<u8>, usize, &'static str, &'static str); 12
     inherited[32] = 0x80;
     inherited[122] = 0xc0; // +1 preserves the first TIP, changes the second
     [
+        (raised_base, UNCHANGED),
+        (explicit_primary(0x51), UNCHANGED),
+        (explicit_primary(0x53), UNCHANGED),
+        (explicit_primary(0x5f), UNCHANGED),
+        (tip_delta(144, 2), UNCHANGED),
+        (tip_delta(145, 2), UNCHANGED),
+        // Unmodified 10-bit AVM 1.0.0 ramp, --qp=255 --deltaq-mode=0,
+        // base_q_idx = 303. This exercises actual coefficient decoding.
+        (
+            vec![
+                0x01, 0x08, 0x0c, 0x04, 0x82, 0x0d, 0x8f, 0xff, 0x8e, 0x1c, 0xee, 0xf2, 0x37, 0x01,
+                0x10, 0x0d, 0x10, 0xe2, 0x97, 0x8f, 0, 5, 0x2e, 0x56, 0x69, 0xca, 0x10, 0x93, 0x10,
+            ],
+            "a83882fb21cf4ff398d5b381ab4997a66398266b2b060b15900cf84e16f93260",
+        ),
         // -2 changes only the side threshold, from 8 to 7. AVM produces
         // a different digest for each plane, including later references.
         (
             tip_delta(144, -2),
-            2,
-            "explicit TIP quantization",
             "90c5939b0b8b816ea2779051aa4deb1c68c418181b4acb4d8aad09d47daa3397",
         ),
         (
             tip_delta(145, -2),
-            2,
-            "explicit TIP quantization",
             "1a10253136c4f01a355955586a177f104d80d3fd3c55a4c6c0979a7fba5f6df5",
         ),
         // A non-refreshing TIP with base 170 selects primary 0.
         // Projecting to the implied base 174 would instead select 2.
         (
             unrefreshed_primary(0x45),
-            3,
-            "explicit TIP quantization",
             "8a7e5338acc8aa0d8e312328eda3c956bd9885601abf5c7d3678910c3e188c22",
         ),
         (
             partial,
-            2,
-            "TIP filter requires unavailable reference padding",
             "ca91468a757f1ffa62dfa3c733bc85df22f22e4c8535acb8b1970335dced7426",
         ),
         (
             inherited,
-            3,
-            "TIP deblocking with chroma quantizer deltas",
             "8d88cf0a104ea6a2ca59975998555541e4a0cbcc7e81b03d5cc402891e8663c7",
         ),
         (
             above_max,
-            0,
-            INDEX,
             "d6a2432bfe6760e5f08b584bb3b487c437cc2913038c3a330d3db8eb14f9ccc2",
         ),
         (
             direct,
-            0,
-            INDEX,
             "6d3ff2b2462d39fa48f509dd3ee135a3315fe5f73c806d32a7b6c559780b3a21",
         ),
         // Unmodified AVM --qp=210 --deltaq-mode=0, base_q_idx = 258.
         (
             include_bytes!("../data/avm-q-258.obu").to_vec(),
-            0,
-            INDEX,
             "9409a75853a2f66e90b4dbd5da01dbdb3964dba04d779a401c95b50886531cfa",
         ),
         (
             negative,
-            0,
-            "variable quantizer clipping",
             "8821e3f7b07383394e2d231d932830f9ab2a2e8d9475767aca565fbd6175130f",
         ),
         (
             key_delta(0xbb, [0x1d, 0xe7]),
-            0,
-            RANGE,
             "8b61ba7bf39798174c2c4edfdd24f6693d5f6d72003e314dec0860cd0ed74bfb",
         ),
         (
             key_delta(0x6b, [0x1e, 0x07]),
-            0,
-            RANGE,
             "9efa46579587c887d815c722e6feb2d1de097467d37c96493c2e85b6d1afbe93",
         ),
         (
             filtered,
-            2,
-            "TIP deblocking with chroma quantizer deltas",
             "e969ce4736976fa22dfc61196f90266baf0a60bf0b35c9274d86d7eefc90aea1",
         ),
     ]
 }
 
 #[test]
-fn out_of_range_offsets_and_different_tip_filters_fail_before_submission() {
-    for (bytes, index, why, _) in unsupported_quantizers() {
-        let units = assemble(&bytes, &[(0, bytes.len())]);
-        let mut decoder = Decoder::default();
-        for unit in &units[..index] {
-            decoder.decode_frame(unit, 0).unwrap().unwrap();
-        }
-        for result in [
-            check_unit(&units[index]),
-            decoder.decode_frame(&units[index], 0).map(|_| ()),
-        ] {
-            assert!(matches!(result, Err(DecodeError::Unsupported(reason)) if reason == why));
-        }
-        if let Some(next) = units.get(index + 1) {
-            assert!(matches!(
-                decoder.decode_frame(next, 0),
-                Err(DecodeError::MissingReference)
-            ));
-        }
-    }
-}
-
-#[test]
 #[ignore = "requires the AVM v1.0.0 avmdec reference decoder on PATH"]
-fn original_quantizer_streams_match_avm_including_backend_limits() {
+fn original_quantizer_streams_match_avm() {
+    for base in [0, 1, 64, 88, 255] {
+        let bytes = explicit_mono_tip(base);
+        let units = assemble(&bytes, &[(0, bytes.len())]);
+        let raw = grain::avm_output(&units, OutputMode::Reconstruction);
+        let reconstructed = decode(&units)
+            .iter()
+            .flat_map(grain::visible_bytes)
+            .collect::<Vec<_>>();
+        assert_eq!(reconstructed, raw);
+    }
     let rows = assemble(LOCAL_ROW, &[(0, LOCAL_ROW.len())]);
     for (mode, expected) in LOCAL_HASHES {
         let raw = grain::avm_output(&rows, mode);
@@ -957,8 +949,8 @@ fn original_quantizer_streams_match_avm_including_backend_limits() {
     for (bytes, expected) in quantizer_streams()
         .into_iter()
         .chain(direct_minimum_streams())
-        .chain(local_tip_streams())
-        .chain(unsupported_quantizers().map(|(bytes, _, _, hash)| (bytes, hash)))
+        .chain(tiled_and_unreferenced_tips())
+        .chain(extended_quantizers())
     {
         let units = assemble(&bytes, &[(0, bytes.len())]);
         let raw = grain::avm_output(&units, OutputMode::Reconstruction);
@@ -973,22 +965,14 @@ fn tip_deblocking_uses_the_deltas_of_both_selected_pictures() {
     // inherited deltas as zero changes 10 and 5 samples respectively.
     let bytes = include_bytes!("../data/avm-tip-chroma-deltas.obu");
     let units = assemble(bytes, &[(0, bytes.len())]);
-    let mut decoder = Decoder::default();
-    for unit in &units[..4] {
-        decoder.decode_frame(unit, 0).unwrap().unwrap();
+    for unit in &units {
+        check_unit(unit).unwrap();
     }
-    for result in [
-        check_unit(&units[4]),
-        check_unit(&units[5]),
-        decoder.decode_frame(&units[4], 0).map(|_| ()),
-    ] {
-        assert!(matches!(
-            result,
-            Err(DecodeError::Unsupported(
-                "TIP deblocking with chroma quantizer deltas"
-            ))
-        ));
-    }
+    assert_eq!(units[5].frames()[0].info().delta_q_uv_ac(), Some([44, -43]));
+    assert_eq!(
+        pixel_hash(&decode(&units)),
+        "7b5bce43a94e2cfd15e36f769aca6c70776d436b6d4055ed2bd62f74a5dec9a7"
+    );
     // Disable just the two TIP filters, preserving all reference deltas.
     let mut unfiltered = *bytes;
     unfiltered[162] = 0x40;
@@ -1000,7 +984,7 @@ fn tip_deblocking_uses_the_deltas_of_both_selected_pictures() {
         "18f71205f02228e2c1f4176ed49bbe9b8a0a857242903c76cbaeb992848f44a4"
     );
 
-    // -1 and 0 round to 0 under Round2. Filtering is representable again.
+    // -1 and 0 round to 0 under Round2.
     let mut rounded = *bytes;
     rounded[122..127].copy_from_slice(&[0xcf, 0xff, 0xff, 0xff, 0xf8]);
     let units = assemble(&rounded, &[(0, rounded.len())]);

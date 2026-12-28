@@ -100,7 +100,6 @@ fn frame_layout(
 pub(super) fn check(frame: &Av2CodedFrame) -> Result<(), DecodeError> {
     let info = frame.info();
     if info.tile_reuse_from_end.is_some()
-        && !super::quantization::local_tip(frame)
         && info
             .tile_info
             .as_ref()
@@ -146,9 +145,7 @@ pub(super) fn verify(frame: &Av2CodedFrame, raw: &rav2d::Picture) -> Result<(), 
     if Some(dimensions) != u32::try_from(raw.p.w).ok().zip(u32::try_from(raw.p.h).ok()) {
         return Err(MultiFrameMismatch("frame dimensions"));
     }
-    if let Some(tiles) = &info.tile_info
-        && !super::quantization::local_tip(frame)
-    {
+    if let Some(tiles) = &info.tile_info {
         let actual = &hdr.tiling.t;
         let grid = tiles.grid();
         if grid.columns() != u16::from(actual.cols) || grid.rows() != u16::from(actual.rows) {

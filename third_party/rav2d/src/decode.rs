@@ -154,60 +154,27 @@ pub fn neg_deinterleave(diff: i32, r: i32, max: i32) -> i32 {
     }
 }
 
+/// §7.14.2. Frame defaults and per-superblock delta-q updates use the
+/// same segment clipping, followed by the plane-specific adjustment.
 pub fn init_quant_tables(
     frame_hdr: &FrameHeader,
+    seq_hdr: &crate::headers::SequenceHeader,
     qidx: i32,
     dq: &mut [[[u32; 2]; 3]; MAX_SEGMENTS],
 ) {
-    let n = if frame_hdr.segmentation.enabled != 0 {
-        8
+    use crate::quantizer::q_clamped;
+    let hbd = seq_hdr.hbd as i32;
+    let [ydc, udc, uac, vdc, vac] = frame_hdr.quant.effective_deltas(seq_hdr);
+    let seg = &frame_hdr.segmentation;
+    let n = if seg.enabled != 0 {
+        seq_hdr.segmentation.max_segments()
     } else {
         1
     };
-    for i in 0..n {
-        let yac = if frame_hdr.segmentation.enabled != 0 {
-            qidx + frame_hdr.segmentation.d.delta_q[i] as i32
-        } else {
-            qidx
-        };
-        let ydc = yac + frame_hdr.quant.ydc_delta as i32;
-        let uac = yac + frame_hdr.quant.uac_delta as i32;
-        let udc = yac + frame_hdr.quant.udc_delta as i32;
-        let vac = yac + frame_hdr.quant.vac_delta as i32;
-        let vdc = yac + frame_hdr.quant.vdc_delta as i32;
-
-        dq[i][0][0] = dq_lookup(ydc) as u32;
-        dq[i][0][1] = dq_lookup(yac) as u32;
-        dq[i][1][0] = dq_lookup(udc) as u32;
-        dq[i][1][1] = dq_lookup(uac) as u32;
-        dq[i][2][0] = dq_lookup(vdc) as u32;
-        dq[i][2][1] = dq_lookup(vac) as u32;
-    }
-}
-
-/// Recompute the per-segment dequant tables for a single qindex (used by the
-/// per-superblock delta-q path; mirrors `init_quant_tables` with state pulled
-/// from `SbFrameInfo` instead of `FrameHeader`).
-pub fn init_quant_tables_fi(fi: &SbFrameInfo, qidx: i32, dq: &mut [[[u32; 2]; 3]; MAX_SEGMENTS]) {
-    let n = if fi.seg_enabled { 8 } else { 1 };
-    for i in 0..n {
-        let yac = if fi.seg_enabled {
-            qidx + fi.seg_delta_q[i] as i32
-        } else {
-            qidx
-        };
-        let ydc = yac + fi.q_ydc_delta;
-        let uac = yac + fi.q_uac_delta;
-        let udc = yac + fi.q_udc_delta;
-        let vac = yac + fi.q_vac_delta;
-        let vdc = yac + fi.q_vdc_delta;
-
-        dq[i][0][0] = dq_lookup(ydc) as u32;
-        dq[i][0][1] = dq_lookup(yac) as u32;
-        dq[i][1][0] = dq_lookup(udc) as u32;
-        dq[i][1][1] = dq_lookup(uac) as u32;
-        dq[i][2][0] = dq_lookup(vdc) as u32;
-        dq[i][2][1] = dq_lookup(vac) as u32;
+    for (i, table) in dq[..n].iter_mut().enumerate() {
+        let index = seg.q_index(qidx, i, hbd);
+        let lookup = |delta| dq_lookup(q_clamped(index, delta, hbd)) as u32;
+        *table = [[ydc, 0], [udc, uac], [vdc, vac]].map(|plane| plane.map(lookup));
     }
 }
 
@@ -356,7 +323,7 @@ pub fn decode_frame_init(
     let re_sz = sb256h * frame_hdr.tiling.t.cols as i32;
     lf.re_sz = re_sz;
 
-    init_quant_tables(frame_hdr, frame_hdr.quant.yac as i32, dq);
+    init_quant_tables(frame_hdr, seq_hdr, frame_hdr.quant.yac as i32, dq);
 
     if frame_hdr.quant.qm.enabled == 0 {
         *qm = Default::default();
@@ -2056,13 +2023,6 @@ pub struct SbFrameInfo {
     pub quant_yac: i32,
     pub sb128: i32,
     pub b4_stride: isize,
-    // Quantizer deltas, needed to recompute per-SB dequant tables on delta-q.
-    pub q_ydc_delta: i32,
-    pub q_uac_delta: i32,
-    pub q_udc_delta: i32,
-    pub q_vac_delta: i32,
-    pub q_vdc_delta: i32,
-    pub seg_delta_q: [i16; crate::headers::MAX_SEGMENTS],
     // GDF / CDEF-index / CCSO (read at SB / 64x64 boundaries, before delta-q)
     pub gdf_enabled: crate::headers::AdaptiveBoolean,
     pub gdf_b64size: i32,
@@ -2196,12 +2156,6 @@ impl SbFrameInfo {
             quant_yac: frame_hdr.quant.yac as i32,
             sb128: frame_hdr.sb128 as i32,
             b4_stride: (((bw + 63) & !63) as isize),
-            q_ydc_delta: frame_hdr.quant.ydc_delta as i32,
-            q_uac_delta: frame_hdr.quant.uac_delta as i32,
-            q_udc_delta: frame_hdr.quant.udc_delta as i32,
-            q_vac_delta: frame_hdr.quant.vac_delta as i32,
-            q_vdc_delta: frame_hdr.quant.vdc_delta as i32,
-            seg_delta_q: frame_hdr.segmentation.d.delta_q,
             gdf_enabled: frame_hdr.gdf.enabled,
             gdf_b64size: frame_hdr.gdf.b64size as i32,
             ccso_b64size: frame_hdr.ccso.b64size as i32,
@@ -3739,6 +3693,10 @@ pub fn decode_frame_main(fc: &mut crate::internal::FrameContext, n_passes: i32) 
                     ts[ts_base + tc].msac_buf = buf;
                 }
 
+                // §7.16 is a whole-picture pass after all TIP tiles are ready.
+                if is_tip {
+                    continue;
+                }
                 // PHASE B: deferred per-superblock-row filter pass over the whole tile
                 // row (deblock cols -> deblock rows + copy_db -> CDEF(+CCSO) -> LR).
                 let mut by = row_rs;
@@ -3767,6 +3725,18 @@ pub fn decode_frame_main(fc: &mut crate::internal::FrameContext, n_passes: i32) 
                     );
                     by += sb_step;
                 }
+            }
+            if is_tip
+                && frame_hdr.tip.apply_filter != 0
+                && fc_inloop_filters & crate::looprestoration::INLOOPFILTER_DEBLOCK != 0
+            {
+                crate::deblock::deblock_tip(
+                    bd_local,
+                    seq_hdr,
+                    frame_hdr,
+                    &filter_params.deblock,
+                    [dst_y, dst_u, dst_v],
+                );
             }
         }};
     }
@@ -3922,6 +3892,7 @@ fn filter_sbrow<BD: crate::pixel::BitDepth + crate::internal::LfPixelBufs>(
             segmap_uv: &lf.segmap_uv,
             uv_segmap_stride: lf.uv_segmap_stride,
             hbd,
+            base_uvac_dq: seq_hdr.base_uvac_dq,
             ss_hor: fp.ss_hor as i32,
             ss_ver: fp.ss_ver as i32,
             bw,
@@ -5948,7 +5919,11 @@ fn decode_b<BD: crate::pixel::BitDepth>(
                 }
                 delta_q *= 1 << fi.delta_q_res_log2;
             }
-            recon.last_qidx = iclip(recon.last_qidx + delta_q, 1, 255);
+            recon.last_qidx = iclip(
+                recon.last_qidx + delta_q,
+                1,
+                crate::quantizer::max_q(recon.seq_hdr.hbd as i32),
+            );
             if trace_blk {
                 eprintln!(
                     "  CK delta_q d={} last_qidx={} rng={}",
@@ -5962,7 +5937,7 @@ fn decode_b<BD: crate::pixel::BitDepth>(
         if new_qidx == fi.quant_yac {
             recon.dq_active = *recon.frame.dq;
         } else if new_qidx != prev_qidx {
-            init_quant_tables_fi(fi, new_qidx, &mut recon.dqmem);
+            init_quant_tables(recon.frm_hdr, recon.seq_hdr, new_qidx, &mut recon.dqmem);
             recon.dq_active = recon.dqmem;
         }
 
@@ -13534,66 +13509,6 @@ fn tip_frame_recon_sb<BD: crate::pixel::BitDepth>(
     let has_luma = true;
     let has_chroma = cbs != BlockSize::Invalid;
 
-    // In-loop filter mask for the synthesized TIP block (decode.c:4411-4431).
-    // frame_mode==2 superblocks are not entropy decoded, so the deblock /
-    // qidx mask must be built here (mirroring the normal decode_b path) or
-    // the filter pass sees an all-zero mask for these frames.
-    if recon.frm_hdr.tip.apply_filter != 0 {
-        let layout = recon.frame.layout;
-        let ss_hor = recon.frame.ss_hor;
-        let ss_ver = recon.frame.ss_ver;
-        let bx4 = (bx & 63) as usize;
-        let by4 = (by & 63) as usize;
-        {
-            let m = &mut recon.lf_mask[recon.lf_idx];
-            crate::lf_mask::create_db_mask(
-                &mut m.filter_y,
-                &b,
-                bs,
-                bx,
-                by,
-                fi.bw,
-                fi.bh,
-                layout,
-                false,
-                &mut a.tx_lpf_y[bx4..],
-                &mut l.tx_lpf_y[by4..],
-                recon.frm_hdr,
-                recon.seq_hdr,
-            );
-        }
-        if has_chroma {
-            let m = &mut recon.lf_mask[recon.lf_idx];
-            crate::lf_mask::create_db_mask(
-                &mut m.filter_uv,
-                &b,
-                cbs,
-                bx,
-                by,
-                fi.bw,
-                fi.bh,
-                layout,
-                true,
-                &mut a.tx_lpf_uv[bx4 >> ss_hor..],
-                &mut l.tx_lpf_uv[by4 >> ss_ver..],
-                recon.frm_hdr,
-                recon.seq_hdr,
-            );
-        }
-        // Splat the frame quant index into the loop-filter mask qidx grid.
-        let qidx = recon.frm_hdr.quant.yac as u16;
-        let qbase = (bx4 >> 4) + ((by4 & 0x30) >> 2);
-        let sbsz64 = (fi.sb_step >> 4) as usize;
-        let m = &mut recon.lf_mask[recon.lf_idx];
-        let mut qoff = qbase;
-        for _ in 0..sbsz64 {
-            for x64 in 0..sbsz64 {
-                m.qidx[qoff + x64] = qidx;
-            }
-            qoff += 4;
-        }
-    }
-
     recon_b_inter_tip(
         recon,
         msac,
@@ -19417,13 +19332,33 @@ mod tests {
         hdr.segmentation.enabled = 0;
 
         let mut dq = [[[0u32; 2]; 3]; MAX_SEGMENTS];
-        init_quant_tables(&hdr, 100, &mut dq);
+        init_quant_tables(&hdr, &Default::default(), 100, &mut dq);
 
         assert!(dq[0][0][0] > 0);
         assert!(dq[0][0][1] > 0);
         assert_eq!(dq[0][0][0], dq[0][0][1]);
         // segments 1+ should be untouched
         assert_eq!(dq[1][0][0], 0);
+    }
+
+    #[test]
+    fn test_extended_segment_clips_before_plane_offsets() {
+        let mut seq = crate::headers::SequenceHeader::default();
+        seq.hbd = 1;
+        seq.segmentation.ext = true;
+        seq.base_uvac_dq = -5;
+        let mut hdr = FrameHeader::default();
+        hdr.segmentation.enabled = 1;
+        hdr.segmentation.d.delta_q[14] = -350;
+        hdr.segmentation.d.delta_q[15] = 63;
+        hdr.quant.uac_delta = -1;
+        hdr.quant.vac_delta = 9;
+        let mut dq = [[[0u32; 2]; 3]; MAX_SEGMENTS];
+        init_quant_tables(&hdr, &seq, 303, &mut dq);
+        assert_eq!(dq[14][1][1], 64);
+        assert_eq!(dq[14][2][1], dq_lookup(4) as u32);
+        assert_eq!(dq[15][1][1], dq_lookup(297) as u32);
+        assert_eq!(dq[15][2][1], dq_lookup(303) as u32);
     }
 
     #[test]

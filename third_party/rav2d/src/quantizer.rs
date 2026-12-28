@@ -25,14 +25,24 @@
 
 use crate::levels::{RectTxfmSize, TxfmSize};
 
-/// Dequantization lookup function.
-///
-/// Maps a quantizer index to a dequantization value.
+/// MaxQ increases by 24 per bit beyond 8. hbd counts pairs of bits.
+pub fn max_q(hbd: i32) -> i32 {
+    255 + 48 * hbd
+}
+
+/// §§7.14.2, 7.17.6. Zero is reserved for a zero segment index and
+/// a non-positive adjustment. A nonzero index never falls below one.
+pub fn q_clamped(qindex: i32, delta: i32, hbd: i32) -> i32 {
+    if qindex == 0 && delta <= 0 {
+        0
+    } else {
+        (qindex + delta).clamp(1, max_q(hbd))
+    }
+}
+
+/// §7.14.2 qlookup, after bit-depth-specific clipping by the caller.
 pub fn dq_lookup(qidx: i32) -> i32 {
-    // Valid AV2 quantizer indices are in [0, 255] (dav2d clamps qindex to u8).
-    // Clamp defensively so malformed streams can't index out of range; this is
-    // a no-op for valid input.
-    let qidx = qidx.clamp(0, 255);
+    let qidx = qidx.clamp(0, max_q(2));
     if qidx == 0 {
         return 64;
     }
@@ -1914,6 +1924,18 @@ pub fn init_qm_tables() -> QmTables {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn test_segment_and_plane_clipping() {
+        assert_eq!(q_clamped(0, -64, 0), 0);
+        assert_eq!(q_clamped(0, 1, 0), 1);
+        assert_eq!(q_clamped(1, -1, 0), 1);
+        assert_eq!(q_clamped(255, 1, 0), 255);
+        assert_eq!(q_clamped(255, 1, 1), 256);
+        assert_eq!(q_clamped(300, 7, 1), 303);
+        assert_eq!(dq_lookup(256), 62 << 10);
+        assert_eq!(dq_lookup(303), 60 << 12);
+    }
 
     #[test]
     fn test_dq_lookup_zero() {

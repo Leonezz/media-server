@@ -331,7 +331,7 @@ pub fn mask_subpu_edges(
 }
 
 pub fn deblock_quant_thr(hbd: i32, qidx: i32) -> u32 {
-    let qmax = 255 + 48 * hbd;
+    let qmax = crate::quantizer::max_q(hbd);
     ((dq_lookup(iclip(qidx, 0, qmax)) + 4) >> (3 + 6)) as u32
 }
 
@@ -822,6 +822,23 @@ mod tests {
         let mut masks = [[[[0u16; 4]; 5]; 64]; 2];
         mask_subpu_edges(&mut masks, 0, 0, 8, 4, 1, 1, 4, 0, 0);
         assert_eq!(masks[0][4][4][0], 0);
+    }
+
+    #[test]
+    fn test_tip_thresholds_at_depth_and_quantizer_boundaries() {
+        for (hbd, index, quant, side) in [
+            (0, 88, 0, 1),
+            (0, 89, 1, 1),
+            (1, 119, 2, 1),
+            (1, 157, 7, 7),
+            (1, 158, 7, 8),
+            (1, 160, 7, 8),
+            (1, 161, 8, 8),
+            (1, 303, 480, 160),
+        ] {
+            assert_eq!(deblock_quant_thr(hbd, index), quant, "{hbd} {index}");
+            assert_eq!(deblock_side_thr(hbd, index), side, "{hbd} {index}");
+        }
     }
 
     #[test]

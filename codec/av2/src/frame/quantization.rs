@@ -20,7 +20,7 @@ pub struct Av2DeltaQ {
 }
 
 impl Av2DeltaQ {
-    pub(crate) const BITS: u32 = 7;
+    const BITS: u32 = 7;
 
     fn parse<B: BitCursor>(b: &mut B) -> Av2CodecResult<Self> {
         let f = Self::F;
@@ -91,7 +91,7 @@ impl ReferenceQuantization {
 }
 
 impl Av2Quantization {
-    pub(crate) fn base_bits(seq: &Av2SequenceHeader) -> u32 {
+    fn base_bits(seq: &Av2SequenceHeader) -> u32 {
         match seq.prefix.bit_depth_idc {
             Av2BitDepth::Eight => 8,
             Av2BitDepth::Ten => 9,
@@ -291,10 +291,6 @@ pub struct Av2SegmentQuantization {
     pub allow_parity_hiding: bool,
     #[wire(skip)]
     coded_lossless: bool,
-    // Extremes before clipping, for checking the backend's per-segment
-    // quantizer arithmetic without selecting a second feature table.
-    #[wire(skip)]
-    pub(crate) qindex_bounds: (i16, i16),
 }
 
 impl Av2SegmentQuantization {
@@ -346,7 +342,6 @@ impl Av2SegmentQuantization {
         let eligible =
             delta_q_res.is_none() && q.effective_deltas(modes).into_iter().all(|d| d <= 0);
         let mut coded_lossless = true;
-        let (mut min, mut max) = (i16::MAX, i16::MIN);
         let mut qm_index = Vec::new();
         let count = matrices.len();
         if count != 0 {
@@ -355,8 +350,6 @@ impl Av2SegmentQuantization {
         for i in 0..cfg.max_segments() {
             let delta = rows.get(i).map_or(0, Av2Segment::delta_q);
             let qindex = q.base_q_idx as i16 + delta;
-            min = min.min(qindex);
-            max = max.max(qindex);
             let lossless = eligible && qindex <= 0;
             coded_lossless &= lossless;
             if count != 0 {
@@ -396,7 +389,6 @@ impl Av2SegmentQuantization {
             allow_tcq,
             allow_parity_hiding,
             coded_lossless,
-            qindex_bounds: (min, max),
         })
     }
 

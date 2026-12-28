@@ -478,9 +478,9 @@ pub struct SequenceHeader {
     pub equal_ac_dc_q: bool,
     pub base_ydc_dq: i8,
     pub ydc_dq_enabled: bool,
-    pub base_uvdc_dq: u8,
+    pub base_uvdc_dq: i8,
     pub uvdc_dq_enabled: bool,
-    pub base_uvac_dq: u8,
+    pub base_uvac_dq: i8,
     pub uvac_dq_enabled: bool,
 
     pub tiling: SeqTiling,
@@ -502,6 +502,16 @@ pub struct SeqSegmentation {
     pub info_present: bool,
     pub adaptive: bool,
     pub d: SegmentationDataSet,
+}
+
+impl SeqSegmentation {
+    pub(crate) fn max_segments(&self) -> usize {
+        if self.ext {
+            MAX_SEGMENTS
+        } else {
+            MAX_SEGMENTS / 2
+        }
+    }
 }
 
 #[derive(Debug, Clone, Default, PartialEq)]
@@ -568,6 +578,19 @@ pub struct FhQuant {
     pub qm: FhQuantQm,
 }
 
+impl FhQuant {
+    /// §7.14.2. Keep raw frame offsets for reference refresh and TIP inheritance.
+    pub fn effective_deltas(&self, seq: &SequenceHeader) -> [i32; 5] {
+        [
+            i32::from(self.ydc_delta) + i32::from(seq.base_ydc_dq),
+            i32::from(self.udc_delta) + i32::from(seq.base_uvdc_dq),
+            i32::from(self.uac_delta) + i32::from(seq.base_uvac_dq),
+            i32::from(self.vdc_delta) + i32::from(seq.base_uvdc_dq),
+            i32::from(self.vac_delta) + i32::from(seq.base_uvac_dq),
+        ]
+    }
+}
+
 #[derive(Debug, Clone, Copy, Default)]
 pub struct FhSegmentation {
     pub enabled: u8,
@@ -577,7 +600,19 @@ pub struct FhSegmentation {
     pub preskip: u8,
     pub last_active_segid: i8,
     pub lossless: [u8; MAX_SEGMENTS],
-    pub qidx: [u8; MAX_SEGMENTS],
+    pub qidx: [u16; MAX_SEGMENTS],
+}
+
+impl FhSegmentation {
+    /// Clip the segment before applying any plane or loop-filter adjustment.
+    pub(crate) fn q_index(&self, base: i32, segment: usize, hbd: i32) -> i32 {
+        let delta = if self.enabled != 0 {
+            i32::from(self.d.delta_q[segment])
+        } else {
+            0
+        };
+        (base + delta).clamp(0, crate::quantizer::max_q(hbd))
+    }
 }
 
 #[derive(Debug, Clone, Copy, Default)]

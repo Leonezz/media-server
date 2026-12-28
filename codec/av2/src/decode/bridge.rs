@@ -40,14 +40,14 @@ pub(super) enum Reconstruction {
     Planar(Arc<Planar>),
 }
 
-/// Ungrained samples from a bridge or an output-only TIP filter pass.
+/// Ungrained samples from a bridge.
 pub(super) struct Planar {
-    pub(super) size: (u32, u32),
-    pub(super) chroma: Av2ChromaFormat,
-    pub(super) pixels: Pixels,
+    size: (u32, u32),
+    chroma: Av2ChromaFormat,
+    pixels: Pixels,
 }
 
-pub(super) enum Pixels {
+enum Pixels {
     Eight([Vec<u8>; 3]),
     Ten([Vec<u16>; 3]),
 }
