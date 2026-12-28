@@ -17,9 +17,15 @@ pub fn codec_name(codec: &CodecKind) -> Option<String> {
 pub fn presentation_available(s: &AnalysisSession, t: &MediaTrack) -> bool {
     // Some providers establish picture identity only for samples that
     // require it, such as AVC sequences with picture-adaptive fields.
+    // The container may identify a codec but leave its sample framing
+    // opaque. Installed views alone cannot supply an index for that track.
     let graph = s.presentation();
     t.codec
         .id()
+        .filter(|_| {
+            s.track_capabilities(t.id)
+                .is_none_or(|c| c.syntax_inspectable)
+        })
         .zip(s.queries().analyzers())
         .is_some_and(|(id, providers)| {
             providers

@@ -88,6 +88,57 @@ fn info_exposes_opaque_ogg_packets_and_their_logical_stream() {
 }
 
 #[test]
+fn opaque_vvc_tracks_expose_records_without_claiming_picture_or_display_indexes() {
+    use analyzer_inputs::demo::{Av2SampleEntryKind, build_av2_mp4};
+
+    let dir = tempfile::tempdir().unwrap();
+    let check = |name: &str, bytes: &[u8], records: usize| {
+        let path = dir.path().join(name);
+        std::fs::write(&path, bytes).unwrap();
+        let path = path.to_str().unwrap();
+        let info = report(&["info", path, "--verbose"]);
+        let track = &info["data"]["tracks"][0];
+        assert_eq!(track["codec"], "vvc");
+        assert_eq!(track["capabilities"]["discovered"], true);
+        assert_eq!(track["capabilities"]["syntax_inspectable"], false);
+        assert_eq!(track["presentation_index"], false);
+        let rows = report(&["query", "records", path]);
+        assert_eq!(rows["data"]["rows"].as_array().unwrap().len(), records);
+        for entity in ["pictures", "displays"] {
+            probe(
+                &[
+                    "query",
+                    entity,
+                    path,
+                    "--format",
+                    "json",
+                    "--require-complete",
+                ],
+                4,
+            );
+        }
+    };
+    // Retain a real visual entry and its sample table. Only the labels
+    // identify VVC. Neither the configuration nor the samples are NALs.
+    let mut movie = build_av2_mp4(Av2SampleEntryKind::Au02, false).to_vec();
+    let pos = |tag: &[u8]| movie.windows(4).rposition(|b| b == tag).unwrap();
+    let (entry, config) = (pos(b"au02"), pos(b"au2C"));
+    movie[config..config + 4].copy_from_slice(b"vvcC");
+    for kind in [b"vvc1", b"vvi1"] {
+        movie[entry..entry + 4].copy_from_slice(kind);
+        check("opaque.mp4", &movie, 3);
+    }
+    // A demuxable Matroska block is still opaque, even with a sync flag.
+    check(
+        "opaque.mkv",
+        b"\x1a\x45\xdf\xa3\x8b\x42\x82\x88matroska\x18\x53\x80\x67\xff\
+        \x16\x54\xae\x6b\x9d\xae\x9b\xd7\x81\x07\x73\xc5\x81\x2a\x83\x81\x01\x86\x8fV_MPEGI/ISO/VVC\
+        \x1f\x43\xb6\x75\xff\xe7\x81\0\xa3\x87\x87\0\0\x80\0\xa1\x80",
+        1,
+    );
+}
+
+#[test]
 fn info_exposes_matroska_track_identity_without_a_codec_provider() {
     // A single UTF-8 subtitle in a Block carried by track number 7, UID 42.
     let bytes = [
