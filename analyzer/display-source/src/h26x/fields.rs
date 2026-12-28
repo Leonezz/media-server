@@ -3,7 +3,7 @@
 //! that returns an interleaved surface for both fields can use this plan.
 use analyzer_core::{AnalysisSession, FrameId, PictureReferences, model::SampleRows};
 use analyzer_inputs::Movie;
-use analyzer_playback::MAX_ANALYSIS_RECORDS;
+use analyzer_playback::{MAX_ANALYSIS_RECORDS, PlaneLayout};
 
 use super::{FrameScan, Picture};
 use crate::{Description, MAX_REPLAY_BYTES, Request, Sample, SamplePlan};
@@ -64,7 +64,7 @@ impl<'a> Request<'a> {
             return None;
         }
         let layout = Picture::at(session, self.target)?;
-        let (_, FrameScan::AvcFieldPair(_)) = layout.planar? else {
+        let (PlaneLayout::Yuv420, _, FrameScan::AvcFieldPair(_)) = layout.planar? else {
             return None;
         };
         let ids = session.track_frames(self.key.track);

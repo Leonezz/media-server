@@ -4,7 +4,7 @@ use analyzer_core::FrameId;
 use analyzer_display_source::FrameScan;
 use analyzer_playback::{
     ColorConversion,
-    display::{BiPlanar420, DisplayBounds, DisplaySurface, PlaneFormat},
+    display::{DisplayBounds, DisplaySurface, MappedYuv, PlaneFormat},
 };
 use gstreamer as gst;
 use gstreamer_video::{self as video, prelude::*};
@@ -20,6 +20,8 @@ pub(super) fn pixel_format(format: PlaneFormat) -> video::VideoFormat {
         PlaneFormat::Nv12 => video::VideoFormat::Nv12,
         PlaneFormat::P010Le => video::VideoFormat::P01010le,
         PlaneFormat::P012Le => video::VideoFormat::P012Le,
+        PlaneFormat::Y444 => video::VideoFormat::Y444,
+        PlaneFormat::Y444TenLe | PlaneFormat::Y444TwelveLe => video::VideoFormat::Y44416le,
     }
 }
 
@@ -81,13 +83,14 @@ fn empty_luma(
             .get(offset..)
             .and_then(|bytes| bytes.get(..width))
             .ok_or(Failure::Layout)?;
-        let nonzero = match format {
-            PlaneFormat::Nv12 => pixels.iter().any(|&x| x != 0),
-            PlaneFormat::P010Le | PlaneFormat::P012Le => pixels
+        let nonzero = if format.bytes_per_code() == 1 {
+            pixels.iter().any(|&x| x != 0)
+        } else {
+            pixels
                 .as_chunks::<2>()
                 .0
                 .iter()
-                .any(|&code| u16::from_le_bytes(code) >> format.padding_bits() != 0),
+                .any(|&code| u16::from_le_bytes(code) >> format.padding_bits() != 0)
         };
         if nonzero {
             return Ok(false);
@@ -102,6 +105,9 @@ fn va_readback_checks_visible_rows_not_stride_padding() {
         (PlaneFormat::Nv12, 2),
         (PlaneFormat::P010Le, 4),
         (PlaneFormat::P012Le, 4),
+        (PlaneFormat::Y444, 2),
+        (PlaneFormat::Y444TenLe, 4),
+        (PlaneFormat::Y444TwelveLe, 4),
     ] {
         let size = [2, 2];
         let mut cancelled = || false;
@@ -112,7 +118,7 @@ fn va_readback_checks_visible_rows_not_stride_padding() {
         assert!(empty_luma(&data, stride, size, format, &mut limit).unwrap());
         assert!(empty_luma(&data[..data.len() - 1], stride, size, format, &mut limit).is_err());
         assert!(empty_luma(&data, row - 1, size, format, &mut limit).is_err());
-        if format != PlaneFormat::Nv12 {
+        if format.bytes_per_code() == 2 {
             data[0] = (1 << format.padding_bits()) - 1;
             assert!(empty_luma(&data, stride, size, format, &mut limit).unwrap());
             data[0] = 1 << format.padding_bits();
@@ -160,7 +166,7 @@ pub(super) fn convert(
         || [info.width(), info.height()] != size
         || flags.intersects(video::VideoBufferFlags::ONEFIELD | video::VideoBufferFlags::RFF)
         || !accepts(flags.contains(video::VideoBufferFlags::INTERLACED))
-        || info.n_planes() != 2
+        || info.n_planes() != output.plane_count()
         || buffer
             .meta::<video::VideoCropMeta>()
             .is_some_and(|m| m.rect() != (0, 0, size[0], size[1]))
@@ -176,7 +182,7 @@ pub(super) fn convert(
             || frame.is_rff()
             || [frame.width(), frame.height()] != size
             || frame.format() != expected
-            || frame.n_planes() != 2
+            || frame.n_planes() != output.plane_count()
         {
             return Err(Failure::Layout);
         }
@@ -211,9 +217,13 @@ pub(super) fn convert(
         video::VideoColorRange::Range16_235 => Some(false),
         _ => None,
     };
-    let frame = BiPlanar420::new(output, size, plane(0)?, plane(1)?)
-        .ok_or(Failure::Layout)?
-        .with_range(full);
+    let frame = match output.plane_count() {
+        2 => MappedYuv::new(output, size, &[plane(0)?, plane(1)?]),
+        3 => MappedYuv::new(output, size, &[plane(0)?, plane(1)?, plane(2)?]),
+        _ => None,
+    }
+    .ok_or(Failure::Layout)?
+    .with_range(full);
     let frame = match scan {
         FrameScan::AvcFieldPair(_) => frame.with_interleaved_fields().ok_or(Failure::Layout)?,
         _ => frame,

@@ -2,8 +2,8 @@
 //! A successful display carries no decoded planes, block map or other evidence.
 use analyzer_core::{AnalysisSession, FrameId, FrameKind};
 
-mod biplanar;
-pub use biplanar::{BiPlanar420, PlaneFormat};
+mod mapped;
+pub use mapped::{MappedYuv, PlaneFormat};
 
 const MAX_DISPLAY_PIXELS: u32 = 1920 * 1080;
 

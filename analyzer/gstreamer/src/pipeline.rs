@@ -3,7 +3,10 @@
 use std::time::Instant;
 
 use analyzer_display_source::{FrameProfile, MAX_REPLAY_BYTES, REPLAY_TIMEOUT};
-use analyzer_playback::{MAX_ANALYSIS_RECORDS, display::DisplayBounds};
+use analyzer_playback::{
+    MAX_ANALYSIS_RECORDS,
+    display::{DisplayBounds, PlaneFormat},
+};
 use gstreamer::{self as gst, prelude::*};
 use gstreamer_app::{AppSink, AppSrc};
 use yams_diagnostics::{Diagnostic, log_failure};
@@ -15,11 +18,10 @@ use super::{
 
 const POLL: gst::ClockTime = gst::ClockTime::from_mseconds(5);
 
-fn nal_factory(os: &str, codec: NalFormat, depth: u8) -> Option<&'static str> {
+fn nal_factory(os: &str, codec: NalFormat, output: PlaneFormat) -> Option<&'static str> {
     use NalFormat::*;
-    // Select NVDEC explicitly for the verified 12-bit path. Never ask a
-    // different decoder to return a reduced-precision substitute.
-    if depth == 12 {
+    // NVDEC preserves these additional surfaces on verified hardware.
+    if !matches!(output, PlaneFormat::Nv12 | PlaneFormat::P010Le) {
         return matches!((os, codec), ("windows", Hvc1 | Hev1)).then_some("nvh265dec");
     }
     Some(match (os, codec) {
@@ -51,10 +53,11 @@ pub(super) fn factory(input: &Input) -> Option<&'static str> {
     let os = std::env::consts::OS;
     match input {
         Input::Nalu(format, shape) => {
-            if !super::caps::matches_depth(shape.profile, shape.depth) {
+            let output = input.output()?;
+            if !super::caps::matches_output(shape.profile, output) {
                 return None;
             }
-            nal_factory(os, *format, shape.depth)
+            nal_factory(os, *format, output)
         }
         Input::Frame(shape) => frame_factory(os, shape.profile),
     }
@@ -323,16 +326,24 @@ mod tests {
             ),
         ] {
             assert_eq!(codec.stream(), stream);
-            for depth in [8, 10] {
-                assert_eq!(nal_factory("linux", codec, depth), Some(linux));
-                assert_eq!(nal_factory("windows", codec, depth), Some(windows));
-                assert_eq!(nal_factory("macos", codec, depth), Some("vtdec_hw"));
-                assert_eq!(nal_factory("other", codec, depth), None);
+            for output in [PlaneFormat::Nv12, PlaneFormat::P010Le] {
+                assert_eq!(nal_factory("linux", codec, output), Some(linux));
+                assert_eq!(nal_factory("windows", codec, output), Some(windows));
+                assert_eq!(nal_factory("macos", codec, output), Some("vtdec_hw"));
+                assert_eq!(nal_factory("other", codec, output), None);
             }
             let expected =
                 matches!(codec, NalFormat::Hvc1 | NalFormat::Hev1).then_some("nvh265dec");
-            assert_eq!(nal_factory("windows", codec, 12), expected);
-            assert_eq!(nal_factory("linux", codec, 12), None);
+            for output in [
+                PlaneFormat::P012Le,
+                PlaneFormat::Y444,
+                PlaneFormat::Y444TenLe,
+                PlaneFormat::Y444TwelveLe,
+            ] {
+                assert_eq!(nal_factory("windows", codec, output), expected);
+                assert_eq!(nal_factory("linux", codec, output), None);
+                assert_eq!(nal_factory("macos", codec, output), None);
+            }
         }
     }
 

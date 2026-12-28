@@ -4,13 +4,14 @@ use analyzer_core::{
     AnalysisSession, FieldParity, FrameId, FrameKind, PictureDetails, PictureReferences,
 };
 use analyzer_inputs::{DecoderParameters, Movie, codecs};
-
+use analyzer_playback::PlaneLayout;
 use bytes::Bytes;
 use codec_h264::{
     nalu::NalUnit,
     slice::AvcParameterSets,
     sps::{Sps, chroma_format_idc::ChromaFormatIdc},
 };
+use codec_hevc::params::HevcChromaFormatIdc;
 use wire_codec::WireEncode;
 
 use crate::{Request, description::MAX_ENTRY, valid_size};
@@ -25,7 +26,7 @@ pub enum H26xProfile {
     Hevc(codec_hevc::ptl::HevcProfileTierLevel),
 }
 
-/// How the coded picture maps to the rows of a full-size 4:2:0 surface.
+/// How the coded picture maps to the rows of a full-size surface.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum FrameScan {
     Progressive,
@@ -37,12 +38,13 @@ pub enum FrameScan {
     AvcFieldPair(FieldParity),
 }
 
-/// Original avcC or hvcC record and the visible 4:2:0 sample layout.
+/// Original avcC or hvcC record and the visible sample layout.
 #[derive(Debug, Clone, PartialEq, Eq)]
 #[non_exhaustive]
-pub struct H26x420 {
+pub struct H26xLayout {
     pub initialization: Bytes,
     pub size: [u32; 2],
+    pub sampling: PlaneLayout,
     pub depth: u8,
     pub profile: H26xProfile,
     pub scan: FrameScan,
@@ -250,7 +252,7 @@ impl ActiveParameters {
 struct Picture {
     size: [u32; 2],
     independent: bool,
-    planar: Option<(u8, FrameScan)>,
+    planar: Option<(PlaneLayout, u8, FrameScan)>,
     profile: H26xProfile,
 }
 
@@ -286,7 +288,7 @@ impl Picture {
                         .filter(|_| {
                             luma == chroma && sps.get_chroma_format_idc().map_or(1, u8::from) == 1
                         })
-                        .map(|scan| (depth, scan)),
+                        .map(|scan| (PlaneLayout::Yuv420, depth, scan)),
                 })
             }
             codecs::HEVC_ID => {
@@ -298,9 +300,15 @@ impl Picture {
                     size: [sps.cropped_width(), sps.cropped_height()],
                     independent: decode_start == Some(id),
                     profile: H26xProfile::Hevc(sps.profile_tier_level.general),
-                    planar: (sps.chroma_format_idc.as_u8() == 1
-                        && sps.bit_depth_luma == sps.bit_depth_chroma)
-                        .then_some((sps.bit_depth_luma.get(), FrameScan::Progressive)),
+                    planar: match sps.chroma_format_idc {
+                        HevcChromaFormatIdc::Chroma420 => Some(PlaneLayout::Yuv420),
+                        HevcChromaFormatIdc::Chroma444 if !sps.separate_colour_plane_flag => {
+                            Some(PlaneLayout::Yuv444)
+                        }
+                        _ => None,
+                    }
+                    .filter(|_| sps.bit_depth_luma == sps.bit_depth_chroma)
+                    .map(|sampling| (sampling, sps.bit_depth_luma.get(), FrameScan::Progressive)),
                 })
             }
             _ => None,
@@ -324,10 +332,22 @@ pub fn prefer_native_cold_still(session: &AnalysisSession, id: FrameId) -> bool 
     })
 }
 
+impl H26xLayout {
+    /// Check the active slice parameters of a replayed record without
+    /// reading its payload or materializing another codec record.
+    pub fn matches_picture(&self, session: &AnalysisSession, id: FrameId) -> bool {
+        Picture::at(session, id).is_some_and(|p| {
+            p.size == self.size
+                && p.profile == self.profile
+                && p.planar == Some((self.sampling, self.depth, self.scan))
+        })
+    }
+}
+
 impl Request<'_> {
     /// A decoder accepting a complete sample entry can use `description`
     /// directly. A decoder accepting codec data must use the bound record.
-    pub fn h26x_420(&self) -> Option<H26x420> {
+    pub fn h26x_layout(&self) -> Option<H26xLayout> {
         // This accessor promises the original codec record. An in-band
         // request can be newer than that record even with the same binding.
         if matches!(self.description(), crate::Description::Parameters(_)) {
@@ -337,13 +357,14 @@ impl Request<'_> {
         let initialization = self.session.sample_bytes(config, MAX_ENTRY).ok()?;
         let picture = Picture::at(self.session, self.target)?;
         let [w, h] = picture.size;
-        let (depth, scan) = picture.planar?;
+        let (sampling, depth, scan) = picture.planar?;
         if initialization.is_empty() || !valid_size(w.try_into().ok()?, h.try_into().ok()?) {
             return None;
         }
-        Some(H26x420 {
+        Some(H26xLayout {
             initialization,
             size: picture.size,
+            sampling,
             depth,
             profile: picture.profile,
             scan,
@@ -398,10 +419,72 @@ mod tests {
                 let shape = Picture::at(&session, f.id).unwrap();
                 assert_eq!(
                     shape.planar,
-                    depth_420.map(|d| (d, FrameScan::AvcFrameInFieldSequence))
+                    depth_420.map(|d| (PlaneLayout::Yuv420, d, FrameScan::AvcFrameInFieldSequence))
                 );
                 assert_eq!(check_avc_frame(&session, picture).is_some(), frame);
                 count += 1;
+            }
+            assert!(count > 1);
+        }
+    }
+
+    #[test]
+    fn hevc_replay_checks_the_active_chroma_grid_and_depth_on_every_picture() {
+        use analyzer_core::ByteSource;
+        for (input, depth) in [
+            (
+                include_bytes!("../../../codec/hevc/tests/fixtures/444-8.h265").as_slice(),
+                Some(8),
+            ),
+            (
+                include_bytes!("../../../codec/hevc/tests/fixtures/444-10.h265").as_slice(),
+                Some(10),
+            ),
+            (
+                include_bytes!("../../../codec/hevc/tests/fixtures/444-12.h265").as_slice(),
+                Some(12),
+            ),
+            (
+                include_bytes!("../../../codec/hevc/tests/fixtures/422-12.h265").as_slice(),
+                None,
+            ),
+            (
+                include_bytes!("../../../codec/hevc/tests/fixtures/mono10.h265").as_slice(),
+                None,
+            ),
+        ] {
+            let source = ByteSource::from_bytes("sample.h265", input.into());
+            let mut session =
+                Inputs::from_source(source, analyzer_inputs::formats::HEVC_ANNEX_B).unwrap();
+            session.source = ByteSource::from_bytes("absent", Bytes::new());
+            let mut count = 0;
+            for f in session
+                .frames
+                .iter()
+                .filter(|f| matches!(f.kind, FrameKind::VideoKey | FrameKind::VideoDelta))
+            {
+                let picture = Picture::at(&session, f.id).unwrap();
+                assert_eq!(
+                    picture.planar,
+                    depth.map(|d| (PlaneLayout::Yuv444, d, FrameScan::Progressive))
+                );
+                count += 1;
+                if let Some(depth) = depth {
+                    let mut layout = H26xLayout {
+                        initialization: Bytes::new(),
+                        size: picture.size,
+                        sampling: PlaneLayout::Yuv444,
+                        depth,
+                        profile: picture.profile,
+                        scan: FrameScan::Progressive,
+                    };
+                    assert!(layout.matches_picture(&session, f.id));
+                    layout.sampling = PlaneLayout::Yuv420;
+                    assert!(!layout.matches_picture(&session, f.id));
+                    layout.sampling = PlaneLayout::Yuv444;
+                    layout.depth = if depth == 8 { 10 } else { 8 };
+                    assert!(!layout.matches_picture(&session, f.id));
+                }
             }
             assert!(count > 1);
         }
