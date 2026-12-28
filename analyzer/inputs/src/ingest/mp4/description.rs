@@ -10,7 +10,10 @@ use yams_diagnostics::{Diagnostic, Reason, reason, with_context};
 use codec_common::audio::AudioCodecCommon;
 use codec_common::video::VideoCodecCommon;
 use mp4_adapter::{errors::Mp4AdapterError, inventory::Mp4TrackCodec, track::DecodedTrackConfig};
-use mp4_formats::boxes::{ColourType, HandlerType, SampleEntry, moov::DescriptionExtent};
+use mp4_formats::{
+    boxes::{ColourType, HandlerType, SampleEntry, moov::DescriptionExtent},
+    fourcc::FourCC,
+};
 
 use crate::{CodecKind, VideoColor, codecs, video::Bindings};
 
@@ -64,6 +67,23 @@ impl Mp4Description {
             _ => None,
         }
     }
+}
+
+/// A protected entry identifies the original format even when its bytes
+/// cannot be interpreted. Never promote this hint to an admitted codec.
+pub(super) fn is_avc_or_hevc(format: FourCC, entry: Option<&SampleEntry>) -> bool {
+    let format = match entry {
+        Some(SampleEntry::Encrypted {
+            format: FourCC::ENCV,
+            sinf,
+            ..
+        }) => sinf.frma.data_format,
+        _ => format,
+    };
+    matches!(
+        format,
+        FourCC::AVC1 | FourCC::AVC3 | FourCC::HVC1 | FourCC::HEV1
+    )
 }
 
 pub(super) fn map_inventory_codec(codec: &Mp4TrackCodec, video: Bindings) -> CodecKind {
