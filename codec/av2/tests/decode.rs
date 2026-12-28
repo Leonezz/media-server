@@ -88,6 +88,9 @@ mod hash;
 #[path = "decode/mfh.rs"]
 mod mfh;
 
+#[path = "decode/multistream.rs"]
+mod multistream;
+
 #[path = "decode/switch.rs"]
 mod switch;
 

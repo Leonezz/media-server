@@ -321,6 +321,9 @@ impl Plan<'_> {
                     "track":a.track,"config":a.configuration.map(|c|c.0),"unit_ids":a.units,
                     "display":display.map(|v| v.0),"output":p.output,"temporal":p.layer.map(|l|l.temporal),
                     "spatial":p.layer.map(|l|l.spatial)});
+                if let Some(x) = p.layer.and_then(|l| l.extended) {
+                    row["extended"] = json!(x);
+                }
                 // The actual point may change at a CVS boundary even when
                 // the reader wasn't given an explicit override.
                 if s.frame(a.record)?.codec == analyzer_inputs::codecs::VVC

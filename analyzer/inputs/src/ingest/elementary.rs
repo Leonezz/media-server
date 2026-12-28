@@ -147,7 +147,7 @@ pub struct AssemblyIndex {
 #[derive(Default)]
 pub(super) struct Av2History {
     order: Av2OutputOrder<SubUnitId>,
-    reconstructible: bool,
+    reconstruction: Option<codec_av2::decode::ReconstructionHistory>,
     last: Option<(Av2AssemblyPosition, SubUnitId)>,
     sources: std::collections::BTreeMap<u8, Av2ReferenceSources<SubUnitId>>,
 }
@@ -382,6 +382,7 @@ impl AssemblyIndex {
                 layer: PictureLayer {
                     temporal: au.temporal_id(),
                     spatial: au.layer_id().get(),
+                    extended: None,
                 },
                 poc_lsb: ph.ph_pic_order_cnt_lsb,
                 poc: None,
@@ -663,9 +664,9 @@ impl AssemblyIndex {
             .last
             .as_ref()
             .and_then(|(position, id)| tu.follows(position).then_some(*id));
-        let reconstructible = (tu.is_closed_random_access()
-            || (previous.is_some() && history.reconstructible))
-            && codec_av2::decode::check_unit(tu).is_ok();
+        let reconstruction =
+            codec_av2::decode::ReconstructionHistory::advance(history.reconstruction.as_ref(), tu)
+                .ok();
         let begin = self.frames.len();
         let mut bindings = Vec::new();
         let mut metadata = Vec::new();
@@ -769,7 +770,7 @@ impl AssemblyIndex {
                 group: group.clone(),
                 coded,
                 display_size: frame.display_size(),
-                reconstruction_supported: reconstructible,
+                reconstruction_supported: reconstruction.is_some(),
                 syntax: FrameSyntax::Av2 {
                     access: tu.random_access(),
                     previous,
@@ -796,7 +797,7 @@ impl AssemblyIndex {
             // Output order still needs the pending pictures from the old CMVS.
             history.sources.clear();
         }
-        history.reconstructible = reconstructible;
+        history.reconstruction = reconstruction;
         let mut layers = 0u32;
         for (i, frame) in tu.frames().iter().enumerate() {
             let producer = units[self.frames[begin + i].coded.start].id;
@@ -913,6 +914,7 @@ impl AssemblyIndex {
                     let layer = PictureLayer {
                         temporal: header.tlayer_id(),
                         spatial: header.mlayer_id(),
+                        extended: Some(header.xlayer_id()),
                     };
                     let output = match output {
                         Av2Output::Immediate => PictureOutput::Immediate,

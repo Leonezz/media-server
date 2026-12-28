@@ -1,6 +1,19 @@
 use super::*;
 
 #[test]
+fn av2_pictures_retain_independent_extended_layers_with_the_same_embedded_id() {
+    let file = "../../codec/av2/tests/data/avm-x-restart.obu";
+    let pictures = report(&["query", "pictures", file]);
+    let rows = pictures["data"]["rows"].as_array().unwrap();
+    assert_eq!(rows.len(), 8);
+    for (row, x) in rows.iter().zip([0, 1, 0, 1, 0, 0, 1, 0]) {
+        assert_eq!(row["extended"], x);
+        assert_eq!(row["spatial"], 0);
+        assert_eq!(row["temporal"], 0);
+    }
+}
+
+#[test]
 fn vvc_operating_point_selects_pictures_without_renumbering_source_records() {
     let file = "../../codec/vvc/tests/vtm-ols.vvc";
     assert!(

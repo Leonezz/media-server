@@ -61,6 +61,8 @@ pub struct Configuration {
 pub struct PictureLayer {
     pub temporal: u8,
     pub spatial: u8,
+    /// AV2 extended layer (X), independent of its embedded layer (M).
+    pub extended: Option<u8>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]

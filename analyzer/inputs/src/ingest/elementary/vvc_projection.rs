@@ -444,6 +444,7 @@ impl AssemblyIndex {
                     layer: PictureLayer {
                         temporal: pu.temporal_id(),
                         spatial: pu.layer_id().get(),
+                        extended: None,
                     },
                     poc_lsb: ph.ph_pic_order_cnt_lsb,
                     poc: None,

@@ -173,6 +173,8 @@ pub(crate) struct OutputTransition {
     pub bridge_slots: u16,
     /// Original reference dimensions, before the minimum in §5.18.4.2.
     pub bridge_source: Option<BridgeSource>,
+    /// Distinct key and bridge samples still referenced after this instruction.
+    pub retained_luma: u64,
     /// A derived SEF orders the selected picture using its original M layer.
     pub output_mlayer: u8,
 }
@@ -304,26 +306,10 @@ impl Av2ReferenceState {
         let info = frame.info();
         let bridge_source = info.bridge_frame_ref_idx.and_then(|index| {
             let source = self.slots[usize::from(index)]?;
-            let mut seen = 0u32;
-            let mut retained_luma = 0;
-            for p in self.slots.iter().flatten() {
-                if seen & (1 << p.identity) != 0 {
-                    continue;
-                }
-                seen |= 1 << p.identity;
-                let (w, h) = p.size;
-                retained_luma += match p.header.obu_type {
-                    Kind::BridgeFrame => {
-                        u64::from(w.next_multiple_of(8)) * u64::from(h.next_multiple_of(8))
-                    }
-                    Kind::ClosedLoopKey | Kind::OpenLoopKey => u64::from(w) * u64::from(h),
-                    _ => 0,
-                };
-            }
             Some(BridgeSource {
                 size: source.size,
                 kind: source.header.obu_type,
-                retained_luma,
+                retained_luma: self.retained_luma(),
             })
         });
         // §6.17.2 constrains ref_frame_idx, including derived and bridge
@@ -356,8 +342,31 @@ impl Av2ReferenceState {
             stored,
             bridge_slots,
             bridge_source,
+            retained_luma: self.retained_luma(),
             output_mlayer,
         }))
+    }
+
+    // Count identities rather than aliases. The reconstruction backend
+    // retains native keys separately and may pad each bridge to an 8x8 grid.
+    fn retained_luma(&self) -> u64 {
+        let mut seen = 0u32;
+        let mut retained_luma = 0;
+        for p in self.slots.iter().flatten() {
+            if seen & (1 << p.identity) != 0 {
+                continue;
+            }
+            seen |= 1 << p.identity;
+            let (w, h) = p.size;
+            retained_luma += match p.header.obu_type {
+                Kind::BridgeFrame => {
+                    u64::from(w.next_multiple_of(8)) * u64::from(h.next_multiple_of(8))
+                }
+                Kind::ClosedLoopKey | Kind::OpenLoopKey => u64::from(w) * u64::from(h),
+                _ => 0,
+            };
+        }
+        retained_luma
     }
 
     fn prepare_frame(&mut self, frame: &Av2CodedFrame, first_picture_in_tu: bool) -> u16 {

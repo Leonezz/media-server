@@ -6,26 +6,26 @@ use std::panic::{AssertUnwindSafe, catch_unwind};
 
 #[cfg(feature = "decode")]
 use {
-    crate::{
-        assembly::{Av2AssemblyPosition, Av2FrameConfig},
-        film_grain::Av2FilmGrainObu,
-        obu::Av2Obu,
-    },
+    crate::{assembly::Av2FrameConfig, film_grain::Av2FilmGrainObu, obu::Av2Obu},
     bridge::Reconstruction,
     projection::{annex_b, check_backend_references},
     rav2d::{Data, PixelLayout, Rav2dError, Settings},
 };
 
 use crate::{
-    assembly::{Av2CodedFrame, Av2TemporalUnit},
+    assembly::{Av2AssemblyPosition, Av2CodedFrame, Av2TemporalUnit},
     errors::Av2CodecError,
-    obu::Av2ObuType,
+    obu::{Av2ObuType, GLOBAL_XLAYER_ID},
     seq::{Av2ChromaFormat, Av2Profile, Av2SequenceHeader},
 };
 
 const MAX_LUMA_SAMPLES: u32 = 35_651_584;
 const MAX_SIDE: u32 = 16_888;
 const MAX_REFERENCE_SAMPLES: u64 = 6 * MAX_LUMA_SAMPLES as u64;
+
+fn reference_samples(_seq: &Av2SequenceHeader, width: u32, height: u32) -> u64 {
+    u64::from(width) * u64::from(height)
+}
 
 // A closed key replaces the whole map. Open keys may coexist in every
 // slot. Admission of ordinary pictures never depends on this extra cache.
@@ -36,8 +36,11 @@ fn can_keep_key(seq: &Av2SequenceHeader, kind: Av2ObuType) -> bool {
         Av2ObuType::OpenLoopKey => slots,
         _ => return false,
     };
-    let samples =
-        u64::from(seq.prefix.max_frame_width()) * u64::from(seq.prefix.max_frame_height());
+    let samples = reference_samples(
+        seq,
+        seq.prefix.max_frame_width(),
+        seq.prefix.max_frame_height(),
+    );
     !seq.prefix.single_picture_header_flag
         && samples * (slots + 1 + copies) <= MAX_REFERENCE_SAMPLES
 }
@@ -67,26 +70,103 @@ pub enum DecodeError {
 /// Check reconstruction limits without linking a pixel decoder. The caller
 /// must independently establish continuity from a valid restart point.
 pub fn check_unit(unit: &Av2TemporalUnit) -> Result<(), DecodeError> {
-    let first = unit
-        .frames()
-        .first()
-        .ok_or(DecodeError::InconsistentPicture)?;
-    for frame in unit.frames() {
-        if !first.config().same_sequence(frame.config()) {
-            return Err(DecodeError::Unsupported(
-                "multiple sequences within a temporal unit",
-            ));
-        }
-        check_frame(frame)?;
-    }
-    Ok(())
+    ReconstructionHistory::check(None, unit, false).map(|_| ())
 }
 
-fn check_frame(frame: &Av2CodedFrame) -> Result<(), DecodeError> {
+/// Feature-independent admission for an entire reconstruction chain. Each
+/// X layer keeps its reservation even in temporal units where it is absent.
+pub struct ReconstructionHistory {
+    position: Av2AssemblyPosition,
+    reservations: [u64; GLOBAL_XLAYER_ID as usize],
+}
+
+fn streams(unit: &Av2TemporalUnit) -> impl Iterator<Item = &[Av2CodedFrame]> {
+    unit.frames()
+        .chunk_by(|a, b| a.header().xlayer_id() == b.header().xlayer_id())
+}
+
+fn restarting_layers(unit: &Av2TemporalUnit) -> u32 {
+    streams(unit)
+        .map(|layer| layer[0].header())
+        .filter(|h| h.obu_type == Av2ObuType::ClosedLoopKey)
+        .fold(0, |mask, h| mask | (1 << h.xlayer_id()))
+}
+
+impl ReconstructionHistory {
+    /// Plan the next complete unit. On a discontinuity or an error discard
+    /// the old history and start again at a closed access point.
+    pub fn advance(previous: Option<&Self>, unit: &Av2TemporalUnit) -> Result<Self, DecodeError> {
+        let previous = if unit.is_closed_random_access() {
+            None
+        } else {
+            Some(
+                previous
+                    .filter(|h| unit.follows(&h.position))
+                    .ok_or(DecodeError::MissingReference)?,
+            )
+        };
+        Self::check(previous, unit, true)
+    }
+
+    fn check(
+        previous: Option<&Self>,
+        unit: &Av2TemporalUnit,
+        require_start: bool,
+    ) -> Result<Self, DecodeError> {
+        let mut reservations = previous
+            .filter(|_| !unit.ends_previous_multistream())
+            .map(|h| h.reservations)
+            .unwrap_or_default();
+        if unit.frames().is_empty() {
+            return Err(DecodeError::InconsistentPicture);
+        }
+        // The decoder releases every restarting layer before allocating
+        // the first picture, even if a later layer shrinks considerably.
+        let restart = restarting_layers(unit);
+        for (x, reservation) in reservations.iter_mut().enumerate() {
+            if restart & (1 << x) != 0 {
+                *reservation = 0;
+            }
+        }
+        for layer in streams(unit) {
+            let first = &layer[0];
+            let x = usize::from(first.header().xlayer_id());
+            if require_start
+                && reservations[x] == 0
+                && first.header().obu_type != Av2ObuType::ClosedLoopKey
+            {
+                return Err(DecodeError::MissingReference);
+            }
+            let other = reservations.iter().sum::<u64>() - reservations[x];
+            for frame in layer {
+                if !first.config().same_sequence(frame.config()) {
+                    return Err(DecodeError::Unsupported(
+                        "multiple sequences within an extended layer",
+                    ));
+                }
+                reservations[x] = check_frame(frame, other)?;
+            }
+        }
+        if reservations.iter().filter(|&&n| n != 0).count() > 1
+            && unit.frames().iter().any(|f| {
+                f.layer_selection()
+                    .is_none_or(|s| s.msdo().is_none() && s.global().is_none())
+            })
+        {
+            return Err(DecodeError::Unsupported("undeclared multistream"));
+        }
+        Ok(Self {
+            position: unit.position(),
+            reservations,
+        })
+    }
+}
+
+fn check_frame(frame: &Av2CodedFrame, other: u64) -> Result<u64, DecodeError> {
     let config = frame.config();
     let seq = config.syntax();
     let s = &seq.prefix;
-    if frame.header().xlayer_id() != 0 || s.max_mlayer_id != 0 {
+    if s.max_mlayer_id != 0 {
         return Err(DecodeError::Unsupported("dependent layers"));
     }
     if matches!(s.seq_profile_idc, Av2Profile::Reserved(_)) {
@@ -171,12 +251,12 @@ fn check_frame(frame: &Av2CodedFrame) -> Result<(), DecodeError> {
     }
     mfh::check(frame)?;
     let (width, height) = (s.max_frame_width(), s.max_frame_height());
-    let samples = u64::from(width) * u64::from(height);
+    let samples = reference_samples(seq, width, height);
     let retained = u64::from(seq.reference_slots()) + 1;
     if width > MAX_SIDE
         || height > MAX_SIDE
-        || samples > u64::from(MAX_LUMA_SAMPLES)
-        || samples * retained > MAX_REFERENCE_SAMPLES
+        || u64::from(width) * u64::from(height) > u64::from(MAX_LUMA_SAMPLES)
+        || other + samples * retained > MAX_REFERENCE_SAMPLES
     {
         return Err(DecodeError::Limit);
     }
@@ -220,7 +300,7 @@ fn check_frame(frame: &Av2CodedFrame) -> Result<(), DecodeError> {
             .coded_size(seq, None)
             .ok_or(DecodeError::MissingReference)?;
         let extra = u64::from(w.next_multiple_of(8)) * u64::from(h.next_multiple_of(8));
-        if samples * retained + source.retained_luma + extra > MAX_REFERENCE_SAMPLES {
+        if other + samples * retained + source.retained_luma + extra > MAX_REFERENCE_SAMPLES {
             return Err(DecodeError::Limit);
         }
     } else if let Some(transition) = frame.output_transition
@@ -252,7 +332,45 @@ fn check_frame(frame: &Av2CodedFrame) -> Result<(), DecodeError> {
             ));
         }
     }
-    Ok(())
+    // Reserve the native map at the declared maximum. Separate key and
+    // bridge copies are charged only for distinct live producers. A sole
+    // stream can elect not to cache keys (can_keep_key).
+    let extra = frame.output_transition.map_or(0, |t| t.retained_luma);
+    let reservation = samples * retained + extra;
+    if other != 0 && other + reservation > MAX_REFERENCE_SAMPLES {
+        return Err(DecodeError::Limit);
+    }
+    Ok(reservation)
+}
+
+#[test]
+fn reservations_charge_absent_layers_but_count_shared_keys_only_once() {
+    use crate::{assembly::Av2TemporalAssembler, obu::Av2ObuStream};
+    use wire_codec::WireDecode;
+
+    let input: &[u8] = include_bytes!("../tests/data/avm-x-restart.obu");
+    let mut parser = Av2TemporalAssembler::default();
+    let mut offset = 0;
+    let mut units = Vec::new();
+    for obu in Av2ObuStream::decode_exact(input).unwrap().obus {
+        let size = obu.encoded_len();
+        units.extend(parser.push(offset, obu).unwrap());
+        offset += size;
+    }
+    let mut history = ReconstructionHistory::advance(None, &units[0]).unwrap();
+    let first = &units[0].frames()[0];
+    let seq = first.config().syntax();
+    let key = u64::from(seq.prefix.max_frame_width()) * u64::from(seq.prefix.max_frame_height());
+    assert_eq!(first.output_transition.unwrap().retained_luma, key);
+    let next = ReconstructionHistory::advance(Some(&history), &units[1]).unwrap();
+    assert_eq!(next.reservations[1], history.reservations[1]);
+    history.reservations[1] = MAX_REFERENCE_SAMPLES - next.reservations[0];
+    ReconstructionHistory::advance(Some(&history), &units[1]).unwrap();
+    history.reservations[1] += 1;
+    assert!(matches!(
+        ReconstructionHistory::advance(Some(&history), &units[1]),
+        Err(DecodeError::Limit)
+    ));
 }
 
 #[cfg(feature = "decode")]
@@ -325,6 +443,10 @@ impl Picture {
         };
         if raw.p.w <= 0
             || raw.p.h <= 0
+            || raw
+                .frame_hdr
+                .as_ref()
+                .is_none_or(|h| h.xlayer_id != frame.header().xlayer_id())
             || raw.p.bpc != i32::from(seq.bit_depth())
             || chroma != seq.chroma_format_idc
         {
@@ -484,22 +606,22 @@ impl Picture {
 #[cfg(feature = "decode")]
 #[derive(Default)]
 pub struct Decoder {
+    layers: std::collections::BTreeMap<u8, LayerDecoder>,
+    history: Option<ReconstructionHistory>,
+    next: usize,
+    output_mode: OutputMode,
+}
+
+// Each extracted stream is independently decodable (§7.3.1). A local
+// CLK discards only this stream's native DPB and projected history.
+#[cfg(feature = "decode")]
+#[derive(Default)]
+struct LayerDecoder {
     active: Option<Box<rav2d::Decoder>>,
     sequence: Option<Av2FrameConfig>,
-    cursor: Option<Cursor>,
-    output_mode: OutputMode,
     motion: Option<Box<global_motion::History>>,
     hints: projection::OrderHints,
     bridges: bridge::References,
-}
-
-#[cfg(feature = "decode")]
-enum Cursor {
-    Complete(Av2AssemblyPosition),
-    Inside {
-        unit: Av2AssemblyPosition,
-        next: usize,
-    },
 }
 
 #[cfg(feature = "decode")]
@@ -533,14 +655,11 @@ impl Decoder {
             .unwrap_or(Err(DecodeError::BackendFailure));
         match result {
             Ok(pic) => {
-                self.cursor = Some(if index + 1 == unit.frames().len() {
-                    Cursor::Complete(unit.position())
+                self.next = if index + 1 == unit.frames().len() {
+                    0
                 } else {
-                    Cursor::Inside {
-                        unit: unit.position(),
-                        next: index + 1,
-                    }
-                });
+                    index + 1
+                };
                 Ok(pic)
             }
             Err(error) => {
@@ -559,23 +678,53 @@ impl Decoder {
             .frames()
             .get(index)
             .ok_or(DecodeError::InconsistentPicture)?;
-        match (&self.cursor, index) {
-            (_, 0) if unit.is_closed_random_access() => self.reset(),
-            (Some(Cursor::Complete(last)), 0) if unit.follows(last) => {}
-            (
-                Some(Cursor::Inside {
-                    unit: current,
-                    next,
-                }),
-                i,
-            ) if *next == i && current == &unit.position() => {}
-            _ => return Err(DecodeError::MissingReference),
-        }
         if index == 0 {
-            check_unit(unit)?;
+            if unit.is_closed_random_access() {
+                self.reset();
+            } else if self.next != 0 {
+                return Err(DecodeError::MissingReference);
+            }
+            self.history = Some(ReconstructionHistory::advance(self.history.as_ref(), unit)?);
+            if unit.ends_previous_multistream() {
+                self.layers.clear();
+            } else {
+                let restart = restarting_layers(unit);
+                self.layers.retain(|&x, _| restart & (1 << x) == 0);
+            }
+        } else if self.next != index
+            || self
+                .history
+                .as_ref()
+                .is_none_or(|h| h.position != unit.position())
+        {
+            return Err(DecodeError::MissingReference);
         }
+        let x = frame.header().xlayer_id();
+        self.layers
+            .entry(x)
+            .or_default()
+            .reconstruct(unit, index, frame, self.output_mode)
+    }
+}
+
+#[cfg(feature = "decode")]
+fn starts_stream(unit: &Av2TemporalUnit, index: usize) -> bool {
+    index == 0
+        || unit.frames()[index - 1].header().xlayer_id()
+            != unit.frames()[index].header().xlayer_id()
+}
+
+#[cfg(feature = "decode")]
+impl LayerDecoder {
+    fn reconstruct(
+        &mut self,
+        unit: &Av2TemporalUnit,
+        index: usize,
+        frame: &Av2CodedFrame,
+        output_mode: OutputMode,
+    ) -> Result<Option<Picture>, DecodeError> {
         if self.active.is_none() {
-            if !unit.is_closed_random_access() {
+            if frame.header().obu_type != Av2ObuType::ClosedLoopKey {
                 return Err(DecodeError::MissingReference);
             }
             let settings = Settings {
@@ -626,7 +775,7 @@ impl Decoder {
                 .ok_or(DecodeError::MissingReference)?;
             return self
                 .bridges
-                .reconstruct(decoder, frame, slot, self.output_mode)
+                .reconstruct(decoder, frame, slot, output_mode)
                 .map(Some);
         }
         let motion = self
@@ -643,7 +792,7 @@ impl Decoder {
         if let Some(prepared) = motion {
             prepared.verify(&picture)?;
         }
-        let result = Picture::checked(picture, frame, hint, self.output_mode, &mut self.bridges)?;
+        let result = Picture::checked(picture, frame, hint, output_mode, &mut self.bridges)?;
         self.hints = hints;
         Ok(Some(result))
     }

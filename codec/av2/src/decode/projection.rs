@@ -502,8 +502,8 @@ pub(super) fn annex_b(
     adjustments: Adjustments,
 ) -> Result<Vec<u8>, DecodeError> {
     let config = frame.config();
-    // Only the first coded frame begins a new TU. Subsequent producers
-    // consume their own prefix and frame OBUs in decoding order (§7.3.6).
+    // Each extracted stream has its own first producer and delimiter.
+    // Prefix and suffix OBUs in another stream must not leak across it.
     let start = match index.checked_sub(1) {
         Some(prev) => unit.frames()[prev].obu_range().end,
         None => usize::from(unit.has_explicit_delimiter()),
@@ -513,9 +513,10 @@ pub(super) fn annex_b(
         .get(start..frame.obu_range().end)
         .ok_or(DecodeError::InconsistentPicture)?
         .iter()
-        .map(|r| &r.obu);
+        .map(|r| &r.obu)
+        .filter(|o| o.header().xlayer_id() == frame.header().xlayer_id());
     let delimiter;
-    let first = if index != 0 {
+    let first = if !super::starts_stream(unit, index) {
         None
     } else if unit.has_explicit_delimiter() {
         Some(&unit.obus()[0].obu)
@@ -531,7 +532,7 @@ pub(super) fn annex_b(
     // their definitions precede the restart. rav2d checks FGM layout eagerly,
     // but §6.17.10.1 only constrains the selected model. CI belongs to the
     // display conversion.
-    let restart = index == 0 && unit.is_closed_random_access();
+    let restart = first.is_some() && frame.header().obu_type == Av2ObuType::ClosedLoopKey;
     let projected = if restart {
         backend_sequence(frame)?
     } else {

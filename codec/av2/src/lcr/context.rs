@@ -492,6 +492,21 @@ impl Av2LayerContext {
         self.unit.ends_multistream
     }
 
+    /// §7.4.6. A stream absent from this TU keeps its references. A
+    /// declared stream which has not started yet has no history to lose.
+    pub(crate) fn all_active_streams_restart(&self) -> bool {
+        self.unit.present == self.unit.closed
+            && self
+                .unit
+                .embedded
+                .iter()
+                .enumerate()
+                .all(|(x, &count)| count == 0 || self.unit.closed & (1 << x) != 0)
+            && (self.unit.present.count_ones() == 1
+                || self.live.msdo().is_some()
+                || self.unit.first.as_ref().is_some_and(|f| f.global.is_some()))
+    }
+
     /// Identify independently accessible layers and sequence boundaries
     /// before processing this TU's first declaration.
     pub fn begin_temporal_unit(&mut self, records: &[Av2LocatedObu]) -> Av2CodecResult<()> {

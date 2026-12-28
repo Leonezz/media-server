@@ -361,6 +361,7 @@ fn multistream_with_pending(a: &mut Av2TemporalAssembler, order: &mut Av2OutputO
     )
     .unwrap();
     assert!(!start.ends_previous_multistream());
+    assert!(start.is_closed_random_access());
     let releases = order.observe_unit(&start, |i| i).unwrap();
     assert!(
         releases
@@ -426,6 +427,7 @@ fn local_clk_and_absent_stream_do_not_flush_other_streams() {
     multistream_with_pending(&mut a, &mut order);
     let restart = assemble(&mut a, vec![td(), operation(false), seq(), clk()]).unwrap();
     assert!(!restart.ends_previous_multistream());
+    assert!(!restart.is_closed_random_access());
     assert_eq!(one_output(&mut order, &restart, 22).unwrap().before, [2, 4]);
     // X1 skipped that TU. Its own order and references must have survived.
     let trigger = picture_at(Kind::RegularTileGroup, 0, Av2Output::Immediate, None, 1, 1);

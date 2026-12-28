@@ -648,7 +648,11 @@ fn random_access_kind(kind: Kind) -> bool {
     )
 }
 
-fn classify(obus: &[Av2LocatedObu], frames: &[Av2CodedFrame]) -> Av2RandomAccess {
+fn classify(
+    obus: &[Av2LocatedObu],
+    frames: &[Av2CodedFrame],
+    all_streams_restart: bool,
+) -> Av2RandomAccess {
     let first = &frames[0];
     if !frames
         .iter()
@@ -679,13 +683,18 @@ fn classify(obus: &[Av2LocatedObu], frames: &[Av2CodedFrame]) -> Av2RandomAccess
     }
     match first.header.obu_type {
         Kind::ClosedLoopKey
-            if first.info.has_all_tiles()
-                && frames.iter().all(|frame| {
-                    frame.header.xlayer_id() == 0
-                        && frame.config.syntax().prefix.max_mlayer_id == 0
-                        && frame.info.header_bits().is_some()
-                        && !frame.info.missing_reference_history()
-                }) =>
+            if all_streams_restart
+                && frames
+                    .chunk_by(|a, b| a.header.xlayer_id() == b.header.xlayer_id())
+                    .all(|layer| {
+                        layer[0].header.obu_type == Kind::ClosedLoopKey
+                            && layer[0].info.has_all_tiles()
+                            && layer.iter().all(|frame| {
+                                frame.config.syntax().prefix.max_mlayer_id == 0
+                                    && frame.info.header_bits().is_some()
+                                    && !frame.info.missing_reference_history()
+                            })
+                    }) =>
         {
             Av2RandomAccess::Closed
         }
@@ -766,6 +775,7 @@ pub(super) fn assemble(
     parameters
         .operating_points
         .activate_external_models(checked)?;
+    let all_streams_restart = parameters.routing.all_active_streams_restart();
     parameters.routing.finish_temporal_unit()?;
     parameters.finish_metadata(unit.frame_layers, &unit.global_metadata, metadata_updates)?;
     // Each OPS header precedes the pictures it governs. Snapshot the
@@ -778,7 +788,7 @@ pub(super) fn assemble(
         colors.push(color);
     }
     let frames = unit.frames;
-    let random_access = classify(&obus, &frames);
+    let random_access = classify(&obus, &frames, all_streams_restart);
     Ok(Av2TemporalUnit {
         previous: None,
         ends_previous_multistream,

@@ -348,6 +348,60 @@ fn an_ivf_record_can_contain_a_delimiter_and_the_previous_units_padding() {
 }
 
 #[test]
+fn av2_extended_layers_keep_separate_producers_through_local_restart_and_seek() {
+    let data = include_bytes!("../../../codec/av2/tests/data/avm-x-restart.obu");
+    let s = open("mixed.obu", &data[..]);
+    let graph = s.presentation();
+    assert_eq!(graph.pictures().len(), 8);
+    assert_eq!(graph.displays().len(), 8);
+    let mut cursor = playback().video();
+    let mut color = Sha256::new();
+    let mut mono = Vec::new();
+    let first = graph.action(graph.pictures()[0].producer).unwrap().record;
+    for event in graph.displays().iter() {
+        let target = graph.picture(event.target.unwrap()).unwrap();
+        let x = target.layer.unwrap().extended.unwrap();
+        let record = graph.action(target.producer).unwrap().record;
+        assert_eq!(s.nearest_restart_before(record), Some(first));
+        let trigger = graph.action(event.trigger).unwrap().record;
+        let frame =
+            ready(
+                cursor.decode_selection(&s, trigger, VideoSelection::Display(event.id), || false),
+            );
+        let mut cold = playback().video();
+        let seek =
+            ready(cold.decode_selection(&s, record, VideoSelection::Picture(target.id), || false));
+        assert_eq!(frame.layout(), seek.layout());
+        assert_eq!(frame.planes.as_u8(), seek.planes.as_u8());
+        // The record thumbnail follows the last display it triggers, which
+        // can be a different producer or even a different extended layer.
+        if graph.displays_for_record(trigger).last().unwrap().id == event.id {
+            assert!(cold.supports_thumbnail(&s, trigger));
+            let thumbnail = ready(cold.decode_thumbnail(&s, trigger, || false));
+            assert_eq!(thumbnail.planes.as_u8(), frame.planes.as_u8());
+        }
+        if graph.displays_for_record(record).next().is_none() {
+            assert!(!cold.supports_thumbnail(&s, record));
+        }
+        match x {
+            0 => digest(&mut color, &frame, 8),
+            1 => {
+                assert_eq!(frame.layout(), PlaneLayout::Monochrome);
+                let y = &frame.planes.as_u8().unwrap()[0];
+                assert!(y.iter().all(|&v| v == y[0]));
+                mono.push(y[0]);
+            }
+            _ => panic!("unexpected extended layer"),
+        }
+    }
+    assert_eq!(mono, [0, 85, 170]);
+    assert_eq!(
+        format!("{:x}", color.finalize()),
+        "038487df30918cc2723a53ecdcad1b4462b8fb5c3238e90c752661b5965020e7"
+    );
+}
+
+#[test]
 fn dropped_tu_breaks_both_checkpoint_and_cold_replay_until_a_key() {
     let input = [
         &IVF[44..286],

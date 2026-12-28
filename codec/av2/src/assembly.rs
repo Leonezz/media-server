@@ -217,8 +217,8 @@ impl Av2CodedFrame {
 /// §7.4 random-access signalling, independent of tile or decoder validation.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Av2RandomAccess {
-    /// Single-stream CLK with the sequence, selected MFH and grain models in this TU
-    /// or explicitly available through external means (§7.3.8.1).
+    /// Every active extended layer starts with a CLK and has its required
+    /// headers available in this TU or externally (§§7.3.8.1, 7.4.6).
     Closed,
     /// OLK or RAS can require long-term reference pictures and leading-frame handling.
     OpenOrSwitch,

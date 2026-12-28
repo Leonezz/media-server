@@ -119,7 +119,11 @@ pub fn project_presentation(
         )
         .into_owned();
         if let Some(layer) = picture.layer {
-            name.push_str(&format!(" · T{} S{}", layer.temporal, layer.spatial));
+            if let Some(x) = layer.extended {
+                name.push_str(&format!(" · T{} M{} X{x}", layer.temporal, layer.spatial));
+            } else {
+                name.push_str(&format!(" · T{} S{}", layer.temporal, layer.spatial));
+            }
         }
         link(AnalysisEntity::Picture(id), name)
     };
