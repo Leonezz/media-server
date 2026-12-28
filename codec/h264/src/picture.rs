@@ -18,6 +18,39 @@ use crate::{
 use dpb::Dpb;
 pub use dpb::Slot as ReferenceSlot;
 
+/// One retained storage unit. A partially marked frame still occupies
+/// one slot, but can only be used for prediction of coded fields.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct RetainedReference {
+    pub id: u32,
+    pub slot: ReferenceSlot,
+    pub only_field: Option<Parity>,
+}
+
+/// Reference marking in decoding order, including operations applied
+/// between the two access units of a complementary pair.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum PictureMarking {
+    Frame(RefMarking),
+    Fields {
+        first: Parity,
+        markings: [RefMarking; 2],
+    },
+}
+
+impl PictureMarking {
+    pub fn first(&self) -> &RefMarking {
+        match self {
+            Self::Frame(marking) => marking,
+            Self::Fields { markings, .. } => &markings[0],
+        }
+    }
+}
+
+fn marked_fields(fields: [i64; 2], before: i64, after: i64) -> [i64; 2] {
+    fields.map(|value| value - before + after)
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Picture {
     pub frame_num: u16,
@@ -31,10 +64,16 @@ pub struct Picture {
     /// VUI of the SPS used by this picture's first slice.
     pub video_signal: Option<codec_h26x::VideoSignal>,
     pub is_reference: bool,
-    /// Applied once for the whole picture, after construction of every list.
-    pub marking: RefMarking,
+    pub marking: PictureMarking,
     /// In NAL order. Two slices of a picture may reorder their lists differently.
     pub slices: Vec<SliceReferences>,
+}
+
+#[cfg(feature = "decode")]
+impl Picture {
+    pub(crate) fn marked_fields(&self) -> [i64; 2] {
+        marked_fields(self.prediction_fields, self.prediction_poc, self.poc)
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -181,7 +220,7 @@ pub struct PictureTracker {
 impl PictureTracker {
     /// Retained frame IDs and their stored FrameNum or LongTermFrameIdx.
     /// Iteration order is independent of the active reference lists.
-    pub fn retained_references(&self) -> impl Iterator<Item = (u32, ReferenceSlot)> + '_ {
+    pub fn retained_references(&self) -> impl Iterator<Item = RetainedReference> + '_ {
         self.dpb.entries()
     }
 
@@ -243,6 +282,9 @@ impl PictureTracker {
             if !same_sequence(previous, sps) {
                 return Err(invalid("AVC sequence changed without IDR"));
             }
+            if self.dpb.entries().any(|r| r.id == id) {
+                return Err(invalid("duplicate AVC reference identity"));
+            }
             if self.order.fill_gap(first.frame_num, sps, &mut self.dpb)? {
                 on_gap(self);
             }
@@ -281,7 +323,12 @@ impl PictureTracker {
             return Err(invalid("missing AVC slice containing macroblock zero"));
         }
         // Every slice must see the same pre-picture DPB. Apply MMCO only once.
-        self.dpb.mark(&first, sps, poc, id)?;
+        self.dpb.mark(
+            &first,
+            sps,
+            marked_fields(order.fields, prediction_poc, poc),
+            id,
+        )?;
         Ok(Picture {
             video_signal: sps.video_signal(),
             frame_num: first.frame_num,
@@ -289,7 +336,7 @@ impl PictureTracker {
             prediction_fields: order.fields,
             poc,
             is_reference: first.nal_ref_idc != 0,
-            marking: first.marking,
+            marking: PictureMarking::Frame(first.marking),
             slices: lists,
         })
     }
@@ -307,13 +354,16 @@ impl PictureTracker {
         if sps.frame_mbs_only() {
             return Err(invalid("field in frame-only AVC sequence"));
         }
+        if !first.marking.supported_field_marking() {
+            return Err(invalid("unsupported AVC reference field marking"));
+        }
         let reference = first.nal_ref_idc != 0;
         let mut header = first;
         let mut fields = [0; 2];
         let mut parity = Parity::of(&header)?;
         let mut poc = self.order.next(&header, sps)?.marked;
         fields[parity as usize] = poc;
-        let mut lists = vec![self.dpb.field_lists(&header, sps, poc, parity, None)?];
+        let mut lists = vec![self.dpb.field_lists(&header, sps, poc, parity)?];
         let mut origins = SliceOrigins::new(sps);
         origins.observe(&header)?;
         let mut original_marking = None;
@@ -335,17 +385,12 @@ impl PictureTracker {
                     || !origins.complete()
                     || !header.complementary_field(&slice)
                     || slice.redundant_pic_cnt != 0
-                    || !(matches!(slice.marking, RefMarking::Sliding | RefMarking::None)
-                        || matches!(&slice.marking,RefMarking::Adaptive(ops) if ops.is_empty()))
+                    || !slice.marking.supported_field_marking()
                 {
                     return Err(invalid("inconsistent complementary AVC fields"));
                 }
-                let marking = header
-                    .marking
-                    .paired()
-                    .ok_or_else(|| invalid("unsupported AVC reference field marking"))?;
-                original_marking = Some(std::mem::replace(&mut header.marking, marking));
-                self.dpb.mark(&header, sps, poc, id)?;
+                self.dpb.mark(&header, sps, fields, id)?;
+                original_marking = Some(header.marking);
                 parity = parity.other();
                 poc = self.order.advance(&slice, sps, true)?.marked;
                 fields[parity as usize] = poc;
@@ -354,21 +399,15 @@ impl PictureTracker {
                 &header
             };
             origins.observe(slice)?;
-            lists.push(self.dpb.field_lists(
-                slice,
-                sps,
-                poc,
-                parity,
-                (original_marking.is_some() && reference).then_some(id),
-            )?);
+            lists.push(self.dpb.field_lists(slice, sps, poc, parity)?);
         }
         if !origins.complete() {
             return Err(invalid("incomplete complementary AVC fields"));
         }
-        let marking = original_marking.ok_or_else(|| invalid("missing second AVC field"))?;
+        let first_marking = original_marking.ok_or_else(|| invalid("missing second AVC field"))?;
         let poc = fields[0].min(fields[1]);
         if reference {
-            self.dpb.finish_pair(id, poc)?
+            self.dpb.finish_pair(&header, sps, fields, id)?;
         }
         Ok(Picture {
             video_signal: sps.video_signal(),
@@ -377,7 +416,10 @@ impl PictureTracker {
             prediction_fields: fields,
             poc,
             is_reference: reference,
-            marking,
+            marking: PictureMarking::Fields {
+                first: parity.other(),
+                markings: [first_marking, header.marking],
+            },
             slices: lists,
         })
     }
@@ -455,15 +497,18 @@ impl OrderState {
         if u32::from(current) >= modulus {
             return Err(invalid("AVC frame_num exceeds SPS width"));
         }
+        if current == self.previous_reference {
+            return Ok(false);
+        }
         let first = (u32::from(self.previous_reference) + 1) % modulus;
-        if u32::from(current) == first || current == self.previous_reference {
+        let count = (u32::from(current) + modulus - first) % modulus;
+        dpb.check_frame_numbers(first, count, modulus)?;
+        if count == 0 {
             return Ok(false);
         }
         if !sps.gaps_in_frame_num_value_allowed_flag {
             return Err(invalid("unexpected AVC frame_num gap"));
         }
-        let count = (u32::from(current) + modulus - first) % modulus;
-        dpb.check_gap(first, count, modulus)?;
         let mut start = self.frame_offset + i64::from(first);
         if u32::from(self.previous_frame) > first {
             start += i64::from(modulus);
@@ -476,20 +521,20 @@ impl OrderState {
         let tail = keep.min(count.saturating_sub(period));
         for i in (0..period.min(tail)).chain(tail..count) {
             let number = i128::from(start) + i128::from(i);
-            let poc = match sps.pic_order_cnt_type {
+            let fields = match sps.pic_order_cnt_type {
                 0 => None,
                 1 => {
                     let (top, bottom) = Self::type_one(sps, number, true, [0, 0])?;
-                    Some(Self::field(top)?.min(Self::field(bottom)?))
+                    Some([Self::field(top)?, Self::field(bottom)?])
                 }
-                2 => Some(Self::field(2 * number)?),
+                2 => Some([Self::field(2 * number)?; 2]),
                 _ => return Err(invalid("invalid AVC pic_order_cnt_type")),
             };
-            if let Some(poc) = poc {
-                self.highest_poc = self.highest_poc.max(poc);
+            if let Some([top, bottom]) = fields {
+                self.highest_poc = self.highest_poc.max(top.min(bottom));
             }
             if i >= keep {
-                dpb.infer(((first + i) % modulus) as u16, sps, poc)?;
+                dpb.infer(((first + i) % modulus) as u16, sps, fields)?;
             }
         }
         let last = start + i64::from(count) - 1;
@@ -705,6 +750,93 @@ mod tests {
         assert_eq!(p.slices[0].lists[0], [Some(4)]);
     }
 
+    fn retained_frame(id: u32, slot: ReferenceSlot) -> RetainedReference {
+        RetainedReference {
+            id,
+            slot,
+            only_field: None,
+        }
+    }
+
+    #[test]
+    fn wrap_cannot_reuse_the_number_of_a_retained_field() {
+        use Mmco::ForgetShort;
+        use RefMarking::{Adaptive, Sliding};
+        let bytes = Bytes::from_static(include_bytes!("../tests/fixtures/paff-forget-top-tff.264"));
+        let mut nals =
+            wire_codec::nalu::find_annexb_nalu_ranges(&bytes).map(|(_, range)| bytes.slice(range));
+        let mut sets = AvcParameterSets::default();
+        for nal in nals.by_ref().take(2) {
+            assert!(sets.observe_bytes(nal));
+        }
+        let (mut h, sps) = sets.parse_slice(&nals.next().unwrap()).unwrap();
+        let mut s = sps.clone();
+        s.max_num_ref_frames = 2;
+        s.pic_order_cnt_type = 2;
+        s.log2_max_pic_order_cnt_lsb_minus4 = None;
+        h.pic_order_cnt_lsb = None;
+        h.field_pic_flag = Some(false);
+        h.bottom_field_flag = None;
+        let mut tracker = PictureTracker::default();
+        tracker.push(10, [Ok((h.clone(), &s))]).unwrap();
+        h.idr_pic_id = None;
+        h.slice_type = SliceType::P;
+        h.active_refs = [1, 0];
+        h.frame_num = 1;
+        h.field_pic_flag = Some(true);
+        h.bottom_field_flag = Some(false);
+        h.marking = Adaptive(vec![ForgetShort(2)]);
+        let mut second = h.clone();
+        second.bottom_field_flag = Some(true);
+        second.marking = Sliding;
+        tracker
+            .push(11, [Ok((h.clone(), &s)), Ok((second.clone(), &s))])
+            .unwrap();
+        let mut frame = h.clone();
+        frame.field_pic_flag = Some(false);
+        frame.bottom_field_flag = None;
+        frame.marking = Adaptive(vec![ForgetShort(1)]);
+        for n in 2..16 {
+            frame.frame_num = n;
+            tracker
+                .push(10 + u32::from(n), [Ok((frame.clone(), &s))])
+                .unwrap();
+        }
+        assert!(
+            tracker
+                .retained_references()
+                .any(|r| r.id == 10 && r.only_field == Some(Parity::Bottom))
+        );
+        h.frame_num = 0;
+        h.marking = Adaptive(vec![ForgetShort(1)]);
+        second.frame_num = 0;
+        assert!(
+            tracker
+                .clone()
+                .push(26, [Ok((h, &s)), Ok((second, &s))])
+                .is_err()
+        );
+        frame.frame_num = 0;
+        frame.nal_ref_idc = 0;
+        frame.marking = RefMarking::None;
+        assert!(tracker.push(26, [Ok((frame, &s))]).is_err());
+        assert!(tracker.retained_references().next().is_none());
+    }
+
+    #[test]
+    fn duplicate_identity_cannot_merge_unrelated_reference_fields() {
+        let (mut h, mut sps) = fixture();
+        sps.max_num_ref_frames = 2;
+        let mut tracker = PictureTracker::default();
+        tracker.push(10, [Ok((h.clone(), &sps))]).unwrap();
+        h.idr_pic_id = None;
+        h.frame_num = 1;
+        h.pic_order_cnt_lsb = Some(2);
+        h.marking = RefMarking::Sliding;
+        assert!(tracker.push(10, [Ok((h, &sps))]).is_err());
+        assert!(tracker.retained_references().next().is_none());
+    }
+
     #[test]
     fn retained_references_report_a_promotion_after_list_construction() {
         let (mut h, mut sps) = fixture();
@@ -713,7 +845,7 @@ mod tests {
         tracker.push(10, [Ok((h.clone(), &sps))]).unwrap();
         assert_eq!(
             tracker.retained_references().collect::<Vec<_>>(),
-            [(10, ReferenceSlot::Short(0))]
+            [retained_frame(10, ReferenceSlot::Short(0))]
         );
         h.idr_pic_id = None;
         h.frame_num = 1;
@@ -730,10 +862,13 @@ mod tests {
         let picture = tracker.push(11, [Ok((h, &sps))]).unwrap();
         assert_eq!(picture.slices[0].lists[0], [Some(10)]);
         let mut retained = tracker.retained_references().collect::<Vec<_>>();
-        retained.sort_unstable_by_key(|&(id, _)| id);
+        retained.sort_unstable_by_key(|r| r.id);
         assert_eq!(
             retained,
-            [(10, ReferenceSlot::Long(1)), (11, ReferenceSlot::Short(1))]
+            [
+                retained_frame(10, ReferenceSlot::Long(1)),
+                retained_frame(11, ReferenceSlot::Short(1))
+            ]
         );
     }
 
@@ -829,7 +964,7 @@ mod tests {
             assert_eq!(b.slices[0].lists, expected);
             assert_eq!(
                 tracker.retained_references().collect::<Vec<_>>(),
-                [(id, ReferenceSlot::Short(0))]
+                [retained_frame(id, ReferenceSlot::Short(0))]
             );
 
             h.nal_ref_idc = 1;
@@ -900,10 +1035,13 @@ mod tests {
         assert_eq!(p.poc, 196_610);
         assert_eq!(p.slices[0].lists[0], [None, None, Some(20), Some(10)]);
         let mut retained = tracker.retained_references().collect::<Vec<_>>();
-        retained.sort_unstable_by_key(|&(id, _)| id);
+        retained.sort_unstable_by_key(|r| r.id);
         assert_eq!(
             retained,
-            [(10, ReferenceSlot::Long(0)), (30, ReferenceSlot::Short(1))]
+            [
+                retained_frame(10, ReferenceSlot::Long(0)),
+                retained_frame(30, ReferenceSlot::Short(1))
+            ]
         );
     }
 

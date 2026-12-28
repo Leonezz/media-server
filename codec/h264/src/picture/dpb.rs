@@ -8,7 +8,7 @@ use crate::{
     sps::Sps,
 };
 
-use super::{FieldLists, Parity, SliceReferences, invalid, max_frame_num};
+use super::{FieldLists, Parity, RetainedReference, SliceReferences, invalid, max_frame_num};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Slot {
@@ -16,13 +16,44 @@ pub enum Slot {
     Long(u64),  // LongTermFrameIdx
 }
 
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Origin {
+    Coded { id: u32, fields: [i64; 2] },
+    // §8.2.5.2. A gap has no captured identity and POC type 0 has no
+    // inferred order counts. B lists exclude such entries.
+    Inferred(Option<[i64; 2]>),
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 struct Reference {
     slot: Slot,
-    // §8.2.5.2 inferred frames have no captured identity. For POC type
-    // zero they have no order count either, so B lists exclude them.
-    poc: Option<i64>,
-    id: Option<u32>,
+    origin: Origin,
+    // None denotes a full frame or complementary reference field pair.
+    only_field: Option<Parity>,
+}
+
+impl Reference {
+    fn id(&self) -> Option<u32> {
+        match self.origin {
+            Origin::Coded { id, .. } => Some(id),
+            Origin::Inferred(_) => None,
+        }
+    }
+
+    fn poc(&self) -> Option<i64> {
+        let fields = match self.origin {
+            Origin::Coded { fields, .. } => fields,
+            Origin::Inferred(fields) => fields?,
+        };
+        Some(match self.only_field {
+            Some(parity) => fields[parity as usize],
+            None => fields[0].min(fields[1]),
+        })
+    }
+
+    fn available(&self, target: Option<Parity>) -> bool {
+        self.only_field.is_none() || self.only_field == target
+    }
 }
 
 #[derive(Default, Debug, Clone)]
@@ -43,9 +74,8 @@ fn pic_num(frame_num: u16, current: u16, max: u32) -> i64 {
 
 // Each ordered list has a short-term prefix and a long-term suffix.
 // Field parity changes only the subsequent expansion and list editing.
-#[derive(Default)]
-struct Initial {
-    lists: [Vec<Option<u32>>; 2],
+struct Initial<T> {
+    lists: [Vec<T>; 2],
     short_count: usize,
     swap: bool,
 }
@@ -101,10 +131,14 @@ fn active(h: &SliceHeader, list: usize, max: usize) -> H264CodecResult<usize> {
 }
 
 impl Dpb {
-    pub(super) fn entries(&self) -> impl Iterator<Item = (u32, Slot)> + '_ {
-        self.refs
-            .iter()
-            .filter_map(|entry| Some((entry.id?, entry.slot)))
+    pub(super) fn entries(&self) -> impl Iterator<Item = RetainedReference> + '_ {
+        self.refs.iter().filter_map(|entry| {
+            Some(RetainedReference {
+                id: entry.id()?,
+                slot: entry.slot,
+                only_field: entry.only_field,
+            })
+        })
     }
 
     #[cfg(feature = "decode")]
@@ -112,14 +146,19 @@ impl Dpb {
         self.refs.len()
     }
 
-    /// §7.4.3 checks the whole gap against the original short-term set,
-    /// even if an entry would be evicted before reaching its frame number.
-    pub(super) fn check_gap(&self, first: u32, count: u32, modulus: u32) -> H264CodecResult<()> {
+    /// §7.4.3 (7-26) checks every missing number and the current number
+    /// against the original short-term set, before sliding or adaptive marking.
+    pub(super) fn check_frame_numbers(
+        &self,
+        first: u32,
+        missing: u32,
+        modulus: u32,
+    ) -> H264CodecResult<()> {
         if self.refs.iter().any(|r| {
             matches!(r.slot, Slot::Short(n) if
-            (u32::from(n) + modulus - first) % modulus < count)
+            (u32::from(n) + modulus - first) % modulus <= missing)
         }) {
-            return Err(invalid("AVC frame_num gap overlaps a short-term reference"));
+            return Err(invalid("AVC frame_num overlaps a short-term reference"));
         }
         Ok(())
     }
@@ -128,42 +167,57 @@ impl Dpb {
         &mut self,
         frame_num: u16,
         sps: &Sps,
-        poc: Option<i64>,
+        fields: Option<[i64; 2]>,
     ) -> H264CodecResult<()> {
         self.slide(frame_num, sps)?;
         self.refs.push(Reference {
             slot: Slot::Short(frame_num),
-            poc,
-            id: None,
+            origin: Origin::Inferred(fields),
+            only_field: None,
         });
         Ok(())
     }
 
-    fn initial(&self, header: &SliceHeader, sps: &Sps, poc: i64) -> H264CodecResult<Initial> {
+    fn initial<'a, T: Copy>(
+        &'a self,
+        header: &SliceHeader,
+        sps: &Sps,
+        poc: i64,
+        project: impl Fn(&'a Reference) -> T,
+    ) -> H264CodecResult<Initial<T>> {
         let mut lists = [Vec::new(), Vec::new()];
         let bi = match header.slice_type {
-            SliceType::I | SliceType::SI => return Ok(Initial::default()),
+            SliceType::I | SliceType::SI => {
+                return Ok(Initial {
+                    lists,
+                    short_count: 0,
+                    swap: false,
+                });
+            }
             SliceType::P | SliceType::SP => false,
             SliceType::B => true,
         };
-        if self.refs.iter().all(|entry| entry.id.is_none()) {
+        // §8.2.4.2. A non-paired field never predicts a frame, even in MBAFF.
+        let fields = header.field_pic_flag == Some(true);
+        let eligible = self.refs.iter().filter(|r| fields || r.available(None));
+        if eligible.clone().all(|entry| entry.id().is_none()) {
             return Err(invalid("no existing H.264 inter prediction reference"));
         }
         let max = max_frame_num(sps)?;
         let mut short = Vec::new();
         let mut long = Vec::new();
-        for entry in &self.refs {
+        for entry in eligible {
             match entry.slot {
                 Slot::Short(n) => {
                     let key = if bi {
-                        let Some(poc) = entry.poc else { continue };
+                        let Some(poc) = entry.poc() else { continue };
                         poc
                     } else {
                         pic_num(n, header.frame_num, max)
                     };
-                    short.push((key, entry.id));
+                    short.push((key, project(entry)));
                 }
-                Slot::Long(idx) => long.push((idx, entry.id)),
+                Slot::Long(idx) => long.push((idx, project(entry))),
             }
         }
         short.sort_unstable_by_key(|&(key, _)| key);
@@ -172,10 +226,12 @@ impl Dpb {
         // then concatenate past (descending) and future (ascending) in the
         // order appropriate to each list. Long-term references always follow.
         let split = if bi {
-            if short.windows(2).any(|w| w[0].0 == w[1].0) || short.iter().any(|&(p, _)| p == poc) {
+            if short.windows(2).any(|w| w[0].0 == w[1].0)
+                || !fields && short.iter().any(|&(p, _)| p == poc)
+            {
                 return Err(invalid("ambiguous H.264 reference picture order count"));
             }
-            short.partition_point(|&(p, _)| p < poc)
+            short.partition_point(|&(p, _)| p <= poc)
         } else {
             short.len()
         };
@@ -194,12 +250,19 @@ impl Dpb {
         })
     }
 
-    fn lookup(&self, slot: Slot) -> H264CodecResult<Option<u32>> {
-        match self.refs.iter().find(|r| r.slot == slot) {
-            Some(Reference { id: None, .. }) => Err(invalid(
+    fn lookup(&self, slot: Slot, field: Option<Parity>) -> H264CodecResult<Option<&Reference>> {
+        match self
+            .refs
+            .iter()
+            .find(|r| r.slot == slot && r.available(field))
+        {
+            Some(Reference {
+                origin: Origin::Inferred(_),
+                ..
+            }) => Err(invalid(
                 "H.264 list modification selects a non-existing frame",
             )),
-            entry => Ok(entry.and_then(|r| r.id)),
+            entry => Ok(entry),
         }
     }
 
@@ -211,7 +274,7 @@ impl Dpb {
     ) -> H264CodecResult<[Vec<Option<u32>>; 2]> {
         let Initial {
             mut lists, swap, ..
-        } = self.initial(header, sps, poc)?;
+        } = self.initial(header, sps, poc, Reference::id)?;
         if swap && lists[1].len() > 1 {
             lists[1].swap(0, 1)
         }
@@ -225,11 +288,15 @@ impl Dpb {
                 u64::from(header.frame_num),
                 max,
                 |long, n| {
-                    self.lookup(if long {
-                        Slot::Long(n)
-                    } else {
-                        Slot::Short(n as u16)
-                    })
+                    self.lookup(
+                        if long {
+                            Slot::Long(n)
+                        } else {
+                            Slot::Short(n as u16)
+                        },
+                        None,
+                    )
+                    .map(|r| r.and_then(Reference::id))
                 },
             )?;
         }
@@ -245,33 +312,40 @@ impl Dpb {
         sps: &Sps,
         poc: i64,
         current: Parity,
-        unpaired: Option<u32>,
     ) -> H264CodecResult<SliceReferences> {
-        let initial = self.initial(h, sps, poc)?;
+        let initial = self.initial(h, sps, poc, |r| r)?;
         let mut lists: [Vec<_>; 2] = Default::default();
         let mut targets: [Vec<_>; 2] = Default::default();
         let max = u64::from(max_frame_num(sps)?) * 2;
-        for (i, frames) in initial.lists.iter().enumerate().take(list_count(h)) {
-            let count = active(h, i, 32)?;
+        let mut expanded = initial.lists.map(|frames| {
             let mut list = Vec::with_capacity(frames.len() * 2);
+            if frames.is_empty() {
+                return list;
+            }
             let (short, long) = frames.split_at(initial.short_count);
             for part in [short, long] {
-                let same = part
-                    .iter()
-                    .copied()
-                    .filter(|&id| unpaired.is_none() || id != unpaired);
-                let mut other = part.iter().copied();
-                for id in same {
-                    list.push(id.map(|v| (v, current)));
-                    if let Some(id) = other.next() {
-                        list.push(id.map(|v| (v, current.other())))
-                    }
+                let matching = |parity| {
+                    part.iter()
+                        .copied()
+                        .filter(move |r| r.available(Some(parity)))
+                        .map(move |r| Some((r, parity)))
+                };
+                let mut other = matching(current.other());
+                for entry in matching(current) {
+                    list.push(entry);
+                    list.extend(other.next());
                 }
-                list.extend(other.map(|id| id.map(|v| (v, current.other()))));
+                list.extend(other);
             }
-            if i == 1 && initial.swap && list.len() > 1 {
-                list.swap(0, 1)
-            }
+            list
+        });
+        // §8.2.4.2.4 compares the full lists after parity expansion,
+        // before trimming or applying either list's modifications.
+        if expanded[1].len() > 1 && expanded[0] == expanded[1] {
+            expanded[1].swap(0, 1);
+        }
+        for (i, mut list) in expanded.into_iter().enumerate().take(list_count(h)) {
+            let count = active(h, i, 32)?;
             list.resize(count, None);
             edit_list(
                 &mut list,
@@ -285,15 +359,13 @@ impl Dpb {
                         Slot::Short((n / 2) as u16)
                     };
                     let parity = if n & 1 == 1 { current } else { current.other() };
-                    Ok(self
-                        .lookup(slot)?
-                        .filter(|&id| parity != current || Some(id) != unpaired)
-                        .map(|id| (id, parity)))
+                    Ok(self.lookup(slot, Some(parity))?.map(|r| (r, parity)))
                 },
             )?;
             for entry in list {
-                lists[i].push(entry.map(|(id, _)| id));
-                targets[i].push(entry.map(|(_, target)| target));
+                let resolved = entry.and_then(|(r, parity)| Some((r.id()?, parity)));
+                lists[i].push(resolved.map(|(id, _)| id));
+                targets[i].push(resolved.map(|(_, target)| target));
             }
         }
         Ok(SliceReferences {
@@ -304,13 +376,43 @@ impl Dpb {
         })
     }
 
-    pub(super) fn finish_pair(&mut self, id: u32, poc: i64) -> H264CodecResult<()> {
-        let first = self
+    /// Mark the second field after constructing every one of its lists.
+    /// Sliding never evicts another picture to complete the current pair.
+    pub(super) fn finish_pair(
+        &mut self,
+        header: &SliceHeader,
+        sps: &Sps,
+        fields: [i64; 2],
+        id: u32,
+    ) -> H264CodecResult<()> {
+        let parity = Parity::of(header)?;
+        let slot = Slot::Short(header.frame_num);
+        if !self
             .refs
-            .iter_mut()
-            .find(|r| r.id == Some(id))
-            .ok_or_else(|| invalid("unpaired H.264 field reference"))?;
-        first.poc = Some(poc);
+            .iter()
+            .any(|r| r.id() == Some(id) && r.slot == slot && r.only_field == Some(parity.other()))
+        {
+            return Err(invalid("missing first H.264 field reference"));
+        }
+        match &header.marking {
+            RefMarking::Sliding => {}
+            RefMarking::Adaptive(ops) => {
+                self.adaptive(ops, header.frame_num, sps, Some(parity))?;
+            }
+            _ => return Err(invalid("invalid second H.264 field marking")),
+        }
+        let origin = Origin::Coded { id, fields };
+        if let Some(first) = self.refs.iter_mut().find(|r| r.id() == Some(id)) {
+            first.origin = origin;
+            first.only_field = None;
+        } else {
+            // MMCO 1 with difference 1 can release the first field itself.
+            self.refs.push(Reference {
+                slot,
+                origin,
+                only_field: Some(parity),
+            });
+        }
         Ok(())
     }
 
@@ -318,12 +420,15 @@ impl Dpb {
         &mut self,
         header: &SliceHeader,
         sps: &Sps,
-        poc: i64,
+        fields: [i64; 2],
         id: u32,
     ) -> H264CodecResult<()> {
         if header.nal_ref_idc == 0 {
             return Ok(());
         }
+        let only_field = (header.field_pic_flag == Some(true))
+            .then(|| Parity::of(header))
+            .transpose()?;
         let capacity = sps.max_num_ref_frames.max(1) as usize;
         let slot = match &header.marking {
             RefMarking::None => return Err(invalid("missing H.264 reference picture marking")),
@@ -343,7 +448,7 @@ impl Dpb {
                 self.slide(header.frame_num, sps)?;
                 Slot::Short(header.frame_num)
             }
-            RefMarking::Adaptive(ops) => self.adaptive(ops, header.frame_num, sps)?,
+            RefMarking::Adaptive(ops) => self.adaptive(ops, header.frame_num, sps, only_field)?,
         };
         if self.refs.len() >= capacity {
             return Err(invalid(
@@ -355,8 +460,8 @@ impl Dpb {
         }
         self.refs.push(Reference {
             slot,
-            poc: Some(poc),
-            id: Some(id),
+            origin: Origin::Coded { id, fields },
+            only_field,
         });
         Ok(())
     }
@@ -380,7 +485,13 @@ impl Dpb {
         Ok(())
     }
 
-    fn adaptive(&mut self, ops: &[Mmco], frame_num: u16, sps: &Sps) -> H264CodecResult<Slot> {
+    fn adaptive(
+        &mut self,
+        ops: &[Mmco],
+        frame_num: u16,
+        sps: &Sps,
+        field: Option<Parity>,
+    ) -> H264CodecResult<Slot> {
         use Mmco::*;
         let max = max_frame_num(sps)?;
         let mut current = Slot::Short(frame_num);
@@ -399,21 +510,26 @@ impl Dpb {
                 | AssignLong {
                     difference: diff, ..
                 } => {
-                    if diff == 0 || diff >= u64::from(max) {
+                    // CurrPicNum = 2*frame_num+1 for a field. Even differences
+                    // select the same parity, odd differences the other one.
+                    let units = if field.is_some() { 2 } else { 1 };
+                    if diff == 0 || diff >= u64::from(max) * units {
                         return Err(invalid("invalid H.264 MMCO picture number difference"));
                     }
-                    let target = i64::from(frame_num) - diff as i64;
-                    let index = self
-                        .refs
-                        .iter()
-                        .position(|r| match r.slot {
-                            Slot::Short(n) => pic_num(n, frame_num, max) == target,
-                            Slot::Long(_) => false,
-                        })
+                    let target = i64::from(frame_num) - (diff / units) as i64;
+                    let parity = field.map(|p| if diff.is_multiple_of(2) { p } else { p.other() });
+                    let index = self.refs.iter().position(|r| r.available(parity)
+                        && matches!(r.slot, Slot::Short(n) if pic_num(n, frame_num,max) == target))
                         .ok_or_else(|| invalid("missing H.264 short-term MMCO target"))?;
+                    if let Some(parity) = parity
+                        && self.refs[index].only_field.is_none()
+                    {
+                        self.refs[index].only_field = Some(parity.other());
+                        continue;
+                    }
                     let old = self.refs.swap_remove(index);
                     if let AssignLong { index, .. } = op {
-                        if old.id.is_none() {
+                        if old.id().is_none() {
                             return Err(invalid("H.264 MMCO 3 selects a non-existing frame"));
                         }
                         self.release_long(index, current)?;
@@ -427,7 +543,7 @@ impl Dpb {
                     let i = self
                         .refs
                         .iter()
-                        .position(|r| r.slot == Slot::Long(index))
+                        .position(|r| r.available(None) && r.slot == Slot::Long(index))
                         .ok_or_else(|| invalid("missing H.264 long-term MMCO target"))?;
                     self.refs.swap_remove(i);
                 }
@@ -492,7 +608,7 @@ mod tests {
         sps.max_num_ref_frames = capacity;
         h.marking = Idr { long_term };
         let mut dpb = Dpb::default();
-        dpb.mark(&h, &sps, 0, 10).unwrap();
+        dpb.mark(&h, &sps, [0; 2], 10).unwrap();
         h.idr_pic_id = None;
         h.slice_type = SliceType::P;
         h.marking = Sliding;
@@ -504,10 +620,83 @@ mod tests {
         let (mut dpb, mut h, sps) = start(3, true);
         for id in [14, 15, 16] {
             h.frame_num = (id % 16) as u16;
-            dpb.mark(&h, &sps, i64::from(id), id).unwrap();
+            dpb.mark(&h, &sps, [i64::from(id); 2], id).unwrap();
         }
         h.frame_num = 1;
         (dpb, h, sps)
+    }
+
+    #[test]
+    fn field_mmco_uses_wrapped_pic_num_and_never_exposes_a_half_frame() {
+        let (mut dpb, mut h, sps) = start(3, false);
+        dpb.refs[0].slot = Slot::Short(14);
+        // An ordinary reference frame can subsequently lose a single field.
+        h.frame_num = 15;
+        dpb.mark(&h, &sps, [3, 9], 11).unwrap();
+        h.frame_num = 0;
+        h.field_pic_flag = Some(true);
+        h.bottom_field_flag = Some(false);
+        // Drop the previous top field, wrapping through FrameNum 0.
+        dpb.adaptive(&[ForgetShort(2)], h.frame_num, &sps, Some(Parity::Top))
+            .unwrap();
+        assert!(
+            dpb.adaptive(&[ForgetShort(2)], 0, &sps, Some(Parity::Top))
+                .is_err()
+        );
+        assert!(dpb.adaptive(&[ForgetShort(1)], 0, &sps, None).is_err());
+        assert_eq!(dpb.lookup(Slot::Short(15), None).unwrap(), None);
+        assert_eq!(
+            dpb.lookup(Slot::Short(15), Some(Parity::Top)).unwrap(),
+            None
+        );
+        let bottom = dpb
+            .lookup(Slot::Short(15), Some(Parity::Bottom))
+            .unwrap()
+            .unwrap();
+        assert_eq!((bottom.id(), bottom.poc()), (Some(11), Some(9)));
+        h.slice_type = SliceType::B;
+        h.active_refs = [3, 3];
+        let b = dpb.field_lists(&h, &sps, 6, Parity::Top).unwrap();
+        assert_eq!(b.lists[0], [Some(10), Some(10), Some(11)]);
+        assert_eq!(b.lists[1], [Some(10), Some(11), Some(10)]);
+        assert_eq!(b.target_field(1, 1), Some(Parity::Bottom));
+        h.slice_type = SliceType::P;
+        h.field_pic_flag = Some(false);
+        h.bottom_field_flag = None;
+        assert_eq!(dpb.lists(&h, &sps, 6).unwrap()[0], [Some(10), None, None]);
+        h.modifications[0] = vec![Subtract(1)];
+        assert_eq!(dpb.lists(&h, &sps, 6).unwrap()[0], [None, Some(10), None]);
+        dpb.adaptive(&[ForgetShort(3)], 0, &sps, Some(Parity::Top))
+            .unwrap();
+        assert_eq!(dpb.entries().count(), 1);
+    }
+
+    #[test]
+    fn second_field_can_release_the_first_without_allocating_an_extra_slot() {
+        let (mut dpb, mut h, sps) = start(2, false);
+        h.field_pic_flag = Some(true);
+        h.bottom_field_flag = Some(true);
+        h.frame_num = 1;
+        dpb.mark(&h, &sps, [0, 2], 11).unwrap();
+        h.bottom_field_flag = Some(false);
+        h.marking = Adaptive(vec![ForgetShort(1)]);
+        dpb.finish_pair(&h, &sps, [3, 2], 11).unwrap();
+        assert_eq!(dpb.entries().count(), 2);
+        assert_eq!(
+            dpb.entries().find(|r| r.id == 11).unwrap().only_field,
+            Some(Parity::Top)
+        );
+        h.frame_num = 2;
+        h.marking = Sliding;
+        dpb.mark(&h, &sps, [4, 0], 12).unwrap();
+        h.bottom_field_flag = Some(true);
+        dpb.finish_pair(&h, &sps, [4, 5], 12).unwrap();
+        assert_eq!(dpb.entries().count(), 2);
+        assert!(dpb.entries().all(|r| r.id != 10));
+        assert_eq!(
+            dpb.field_lists(&h, &sps, 6, Parity::Bottom).unwrap().lists[0],
+            [Some(12), Some(12)]
+        );
     }
 
     #[test]
@@ -516,7 +705,7 @@ mod tests {
         h.active_refs = [4, 0];
         h.nal_ref_idc = 0;
         h.marking = RefMarking::None;
-        dpb.mark(&h, &sps, 17, 17).unwrap();
+        dpb.mark(&h, &sps, [17; 2], 17).unwrap();
         for kind in [SliceType::P, SliceType::SP] {
             h.slice_type = kind;
             let [l0, l1] = dpb.lists(&h, &sps, 17).unwrap();
@@ -534,7 +723,7 @@ mod tests {
         let (mut dpb, mut h, sps) = start(5, true);
         for (id, poc) in [(1, 8), (2, 2), (3, 10), (4, 4)] {
             h.frame_num = id as u16;
-            dpb.mark(&h, &sps, poc, id).unwrap();
+            dpb.mark(&h, &sps, [poc; 2], id).unwrap();
         }
         h.frame_num = 5;
         h.slice_type = SliceType::B;
@@ -601,7 +790,7 @@ mod tests {
         ] {
             h.frame_num = n;
             h.marking = Adaptive(ops);
-            dpb.mark(&h, &sps, i64::from(n), u32::from(n)).unwrap();
+            dpb.mark(&h, &sps, [i64::from(n); 2], u32::from(n)).unwrap();
         }
         h.frame_num = 4;
         assert_eq!(
@@ -609,21 +798,21 @@ mod tests {
             [Some(3), Some(2), Some(1), None]
         );
         h.marking = Adaptive(vec![ForgetShort(1), ForgetLong(1)]);
-        dpb.mark(&h, &sps, 4, 4).unwrap();
+        dpb.mark(&h, &sps, [4; 2], 4).unwrap();
         h.frame_num = 5;
         assert_eq!(
             dpb.lists(&h, &sps, 5).unwrap()[0],
             [Some(4), Some(1), None, None]
         );
         h.marking = Adaptive(vec![SetMaxLongPlusOne(1)]);
-        dpb.mark(&h, &sps, 5, 5).unwrap();
+        dpb.mark(&h, &sps, [5; 2], 5).unwrap();
         h.frame_num = 6;
         assert_eq!(
             dpb.lists(&h, &sps, 6).unwrap()[0],
             [Some(5), Some(4), None, None]
         );
         h.marking = Adaptive(vec![Reset]);
-        dpb.mark(&h, &sps, 0, 6).unwrap();
+        dpb.mark(&h, &sps, [0; 2], 6).unwrap();
         h.frame_num = 1;
         h.modifications[0] = vec![Subtract(1)];
         assert_eq!(
@@ -643,14 +832,14 @@ mod tests {
             },
             ForgetShort(1),
         ]);
-        dpb.mark(&h, &sps, 17, 17).unwrap();
+        dpb.mark(&h, &sps, [17; 2], 17).unwrap();
         h.frame_num = 2;
         assert_eq!(
             dpb.lists(&h, &sps, 18).unwrap()[0],
             [Some(17), Some(15), None]
         );
         h.marking = Adaptive(vec![MarkLong(0)]);
-        dpb.mark(&h, &sps, 18, 18).unwrap();
+        dpb.mark(&h, &sps, [18; 2], 18).unwrap();
         h.frame_num = 3;
         assert_eq!(
             dpb.lists(&h, &sps, 19).unwrap()[0],
@@ -662,7 +851,7 @@ mod tests {
     fn invalid_or_missing_marking_targets_cannot_produce_a_new_dpb() {
         let (mut dpb, mut h, sps) = start(2, true);
         h.frame_num = 1;
-        dpb.mark(&h, &sps, 1, 1).unwrap();
+        dpb.mark(&h, &sps, [1; 2], 1).unwrap();
         h.frame_num = 2;
         for ops in [
             vec![],               // full without eviction
@@ -682,10 +871,14 @@ mod tests {
             vec![ForgetShort(1), Reset],
         ] {
             h.marking = Adaptive(ops);
-            assert!(dpb.clone().mark(&h, &sps, 2, 2).is_err(), "{:?}", h.marking);
+            assert!(
+                dpb.clone().mark(&h, &sps, [2; 2], 2).is_err(),
+                "{:?}",
+                h.marking
+            );
         }
         let (mut dpb, mut h, sps) = start(1, true);
         h.frame_num = 1;
-        assert!(dpb.mark(&h, &sps, 1, 1).is_err());
+        assert!(dpb.mark(&h, &sps, [1; 2], 1).is_err());
     }
 }

@@ -3,6 +3,7 @@
 
 use super::parameters::{ParameterTimeline, VideoParameters};
 use crate::index::parameters::ParameterQuery;
+use crate::model::SampleRows;
 use crate::{
     AnalysisSession, ByteSource, CodecKind, FrameId, MediaFrame, SnapshotVec, SubUnit, SubUnitId,
     SubUnitKind, TrackId,
@@ -335,14 +336,29 @@ impl Tracker {
                     poc: picture.poc,
                     dpb: DpbTransition::capture(
                         previous,
-                        DpbMarking::MemoryManagement(marking(picture.marking)),
-                        tracker.retained_references().map(|(id, slot)| DpbEntry {
-                            frame: FrameId(id),
-                            slot: match slot {
-                                avc::ReferenceSlot::Short(n) => DpbSlot::NumberedShort(n),
-                                // Validated against max_num_ref_frames (at most 16).
-                                avc::ReferenceSlot::Long(n) => DpbSlot::NumberedLong(n as u8),
+                        match picture.marking {
+                            avc::PictureMarking::Frame(value) => {
+                                DpbMarking::MemoryManagement(marking(value))
+                            }
+                            avc::PictureMarking::Fields { first, markings } => match first {
+                                avc::Parity::Top => DpbMarking::TopFirst(markings.map(marking)),
+                                avc::Parity::Bottom => {
+                                    DpbMarking::BottomFirst(markings.map(marking))
+                                }
                             },
+                        },
+                        tracker.retained_references().map(|entry| {
+                            let rows = entry.only_field.map_or(SampleRows::Frame, field_rows);
+                            DpbEntry {
+                                frame: FrameId(entry.id),
+                                slot: match entry.slot {
+                                    avc::ReferenceSlot::Short(n) => DpbSlot::NumberedShort(n, rows),
+                                    // Validated against max_num_ref_frames (at most 16).
+                                    avc::ReferenceSlot::Long(n) => {
+                                        DpbSlot::NumberedLong(n as u8, rows)
+                                    }
+                                },
+                            }
                         }),
                     ),
                     details: PictureDetails::FrameNumber {
@@ -436,23 +452,25 @@ impl Tracker {
     }
 }
 
+fn field_rows(field: avc::Parity) -> SampleRows {
+    match field {
+        avc::Parity::Top => SampleRows::TopField,
+        avc::Parity::Bottom => SampleRows::BottomField,
+    }
+}
+
 fn field_references(
     slice: &avc::SliceReferences,
     pocs: [i64; 2],
 ) -> Option<Box<crate::FieldReferences>> {
-    use crate::model::SampleRows;
     let field = slice.field()?;
-    let rows = |p| match p {
-        avc::Parity::Top => SampleRows::TopField,
-        avc::Parity::Bottom => SampleRows::BottomField,
-    };
     let targets = std::array::from_fn(|list| {
         (0..slice.lists[list].len())
-            .map(|index| slice.target_field(list, index).map(rows))
+            .map(|index| slice.target_field(list, index).map(field_rows))
             .collect()
     });
     Some(Box::new(crate::FieldReferences {
-        rows: rows(field),
+        rows: field_rows(field),
         poc: pocs[field as usize],
         targets,
     }))

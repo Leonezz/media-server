@@ -82,8 +82,8 @@ impl Output {
         let mut discarded = Vec::new();
         if discard {
             discarded = self.drain();
-        } else if matches!(picture.marking, RefMarking::Idr { .. })
-            || matches!(&picture.marking,RefMarking::Adaptive(ops) if ops.contains(&Mmco::Reset))
+        } else if matches!(picture.marking.first(), RefMarking::Idr { .. })
+            || matches!(picture.marking.first(),RefMarking::Adaptive(ops) if ops.contains(&Mmco::Reset))
         {
             ready.extend(self.drain());
         }
@@ -102,7 +102,7 @@ impl Output {
             // appear in the pending output queue.
             let shared = tracker
                 .retained_references()
-                .filter(|(id, _)| self.pending.iter().any(|(_, x)| x == id))
+                .filter(|r| self.pending.iter().any(|(_, x)| *x == r.id))
                 .count();
             let reference_only = tracker.reference_count() - shared;
             if self.pending.len() <= limits.reorder

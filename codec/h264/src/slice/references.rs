@@ -40,35 +40,13 @@ pub enum RefMarking {
 }
 
 impl RefMarking {
-    /// §8.2.5.4. The DPB stores complete frames. An MMCO 1 pair can
-    /// remove both fields of one short-term reference without leaving a
-    /// partially retained frame. CurrPicNum equals 2*frame_num+1.
-    pub(crate) fn paired(&self) -> Option<Self> {
+    /// Field MMCO uses parity-relative PicNum, including when only one
+    /// field of an older pair is released (§8.2.5.4.1).
+    pub(crate) fn supported_field_marking(&self) -> bool {
         match self {
-            Self::Idr { long_term: true } => None,
-            Self::Adaptive(ops) => {
-                let mut fields = Vec::new();
-                for op in ops {
-                    let &Mmco::ForgetShort(diff) = op else {
-                        return None;
-                    };
-                    if diff < 2 {
-                        return None;
-                    }
-                    fields.push(diff);
-                }
-                fields.sort_unstable();
-                let (pairs, tail) = fields.as_chunks::<2>();
-                let mut frames = Vec::with_capacity(pairs.len());
-                for pair in pairs {
-                    if !pair[0].is_multiple_of(2) || pair[1] != pair[0] + 1 {
-                        return None;
-                    }
-                    frames.push(Mmco::ForgetShort(pair[0] / 2));
-                }
-                tail.is_empty().then_some(Self::Adaptive(frames))
-            }
-            other => Some(other.clone()),
+            Self::Idr { long_term } => !long_term,
+            Self::Adaptive(ops) => ops.iter().all(|op| matches!(op, Mmco::ForgetShort(_))),
+            Self::Sliding | Self::None => true,
         }
     }
 }
