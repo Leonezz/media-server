@@ -435,6 +435,80 @@ fn explicit_tip_quantization_preserves_each_chroma_delta_and_the_following_flags
 }
 
 #[test]
+fn equal_quantizers_keep_only_signalled_ac_fields_and_refresh_raw_deltas() {
+    // 10-bit AVM 1.0.0 ramp. The sequence contributes +4 to both
+    // components, but §7.23 stores the original per-frame deltas.
+    let bytes = include_bytes!("../data/avm-q-distinct.obu");
+    let units = assemble_records(bytes, &[(0, bytes.len())]);
+    let seq = units[0].frames()[0].config().sequence();
+    let raw = &bytes[2..26];
+    let report = Av2Obu::inspect_slice(raw);
+    assert_eq!(&report.parsed.unwrap(), seq);
+    assert_partition(&report.tree, raw.len());
+    let prefix = "open_bitstream_unit.sequence_header_obu.sequence_transform_quant_entropy_config";
+    for (field, bit, bits, value) in [
+        ("equal_ac_dc_q", 166, 1, SyntaxValue::Bool(true)),
+        ("base_uv_ac_delta_q", 167, 5, SyntaxValue::UInt(27)),
+        ("uv_ac_delta_q_enabled", 172, 1, SyntaxValue::Bool(true)),
+    ] {
+        let node = report
+            .tree
+            .find_by_path(&format!("{prefix}.{field}"))
+            .unwrap();
+        assert_eq!(node.span.start, BitPos::from_total_bits(0, bit));
+        assert_eq!(node.span.end, BitPos::from_total_bits(0, bit + bits));
+        assert_eq!(node.value, value);
+        assert_eq!(
+            report.tree.node_at_bit(node.span.start),
+            BitHit::Node(node.id)
+        );
+    }
+    assert!(
+        report
+            .tree
+            .find_by_path(&format!("{prefix}.base_uv_dc_delta_q"))
+            .is_none()
+    );
+    let expected = [[7, -9], [11, 3], [9, -3], [10, 0], [10, -1], [10, 0]];
+    assert_eq!(units.len(), expected.len());
+    let mut state = Av2ReferenceState::default();
+    for (i, unit) in units.iter().enumerate() {
+        let frame = &unit.frames()[0];
+        let info = frame.info();
+        assert_eq!(info.delta_q_uv_ac(), Some(expected[i]));
+        let payload = unit.obus()[frame.obu_range().start].obu.payload();
+        let ctx = Av2FrameContext {
+            header: frame.header(),
+            sequence: seq,
+            multi_frame: None,
+            references: Some(&state),
+            first_picture_in_tu: true,
+        };
+        let report = Av2FrameInfo::inspect_bytes_with(payload.clone(), ctx);
+        assert_eq!(&report.parsed.unwrap(), info);
+        assert_partition(&report.tree, payload.len());
+        if i < 2 {
+            let q = info.quantization.unwrap();
+            assert!(q.diff_uv_delta && q.delta_q_u_dc.is_none() && q.delta_q_v_dc.is_none());
+            for (j, plane) in ["u", "v"].into_iter().enumerate() {
+                let name = format!("frame_header_info.quantization.delta_q_{plane}");
+                assert!(report.tree.find_by_path(&format!("{name}_dc")).is_none());
+                let ac = report
+                    .tree
+                    .find_by_path(&format!("{name}_ac.delta_q"))
+                    .unwrap();
+                let start = [30, 47][i] + 8 * j;
+                assert_eq!(ac.span.start, BitPos::from_total_bits(0, start));
+                assert_eq!(ac.span.end, BitPos::from_total_bits(0, start + 7));
+                assert_eq!(ac.value, SyntaxValue::Int(expected[i][j].into()));
+                assert_eq!(report.tree.node_at_bit(ac.span.start), BitHit::Node(ac.id));
+            }
+        }
+        state.observe(frame, true);
+    }
+}
+
+#[test]
 fn tip_chroma_deltas_use_the_signed_mean_and_survive_reference_refreshes() {
     use codec_av2::frame::Av2ReferenceSources;
 

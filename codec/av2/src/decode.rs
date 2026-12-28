@@ -197,11 +197,12 @@ fn check_frame(frame: &Av2CodedFrame, other: u64) -> Result<u64, DecodeError> {
     {
         return Err(DecodeError::Unsupported("custom quantization matrix"));
     }
+    quantization::deltas(frame)?;
     let info = frame.info();
     // rav2d derives only the rounded base index for TIP outputs.
     if let Some(explicit) = info.explicit_tip_q
         && (info.base_q_idx() != Some(explicit.inferred_base_q_idx)
-            || info.delta_q_uv_ac() != Some([0; 2]))
+            || quantization::tip_chroma(frame) != Some([0; 2]))
     {
         return Err(DecodeError::Unsupported("explicit TIP quantization"));
     }
@@ -210,7 +211,7 @@ fn check_frame(frame: &Av2CodedFrame, other: u64) -> Result<u64, DecodeError> {
     if info
         .tip_filter
         .is_some_and(|f| f.apply_deblocking_filter_tip)
-        && info.delta_q_uv_ac() != Some([0; 2])
+        && quantization::tip_chroma(frame) != Some([0; 2])
     {
         return Err(DecodeError::Unsupported(
             "TIP deblocking with chroma quantizer deltas",
@@ -398,6 +399,7 @@ mod global_motion;
 mod mfh;
 #[cfg(feature = "decode")]
 mod projection;
+mod quantization;
 mod switch;
 mod tile_filters;
 

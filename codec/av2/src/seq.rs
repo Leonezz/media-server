@@ -458,6 +458,8 @@ pub(crate) enum SequenceBoundary {
     OrderHintBits,
     ExplicitFlag,
     TipExplicitQp,
+    QuantizationStart,
+    QuantizationEnd,
     RestorationChroma,
     TileConfigStart,
     TileConfigEnd,
@@ -637,7 +639,7 @@ impl Av2SequenceHeader {
         })?;
         let sequence_transform_quant_entropy_config = b
             .scope(f.sequence_transform_quant_entropy_config, |b| {
-                Av2SequenceTransformQuantEntropyConfig::parse(b, mono, single)
+                Av2SequenceTransformQuantEntropyConfig::parse(b, mono, single, &mut mark)
             })?;
         let sequence_filter_config = b.scope(f.sequence_filter_config, |b| {
             Av2SequenceFilterConfig::parse(b, single, sb, &mut mark)

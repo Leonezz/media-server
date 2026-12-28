@@ -474,6 +474,175 @@ fn explicit_tip_quantization_requires_the_exact_base_index_and_both_ac_deltas() 
 }
 
 #[test]
+fn projected_quantizers_match_avm_without_rewriting_the_assembled_stream() {
+    for (bytes, expected) in quantizer_streams() {
+        let units = assemble(&bytes, &[(0, bytes.len())]);
+        for unit in &units {
+            check_unit(unit).unwrap();
+        }
+        for mode in [OutputMode::Reconstruction, OutputMode::Display] {
+            assert_eq!(pixel_hash(&decode_mode(&units, mode)), expected);
+        }
+        let original: Vec<_> = units
+            .iter()
+            .flat_map(|u| u.obus())
+            .flat_map(|r| r.obu.encode_to_vec().unwrap())
+            .collect();
+        assert_eq!(original, bytes);
+    }
+}
+
+const DISTINCT_Q: &[u8] = include_bytes!("../data/avm-q-distinct.obu");
+const SHARED_Q: &[u8] = include_bytes!("../data/avm-q-shared.obu");
+const MAX_Q: &[u8] = include_bytes!("../data/avm-q-max.obu");
+const BLOCK_Q: &[u8] = include_bytes!("../data/avm-q-block.obu");
+
+// AVM 1.0.0 two-tile 128x16 ramps. Only the sequence offsets, frame
+// quantizer syntax and alignment changed. The tile bytes are untouched.
+fn key_delta(base: u8, coded: [u8; 2]) -> Vec<u8> {
+    let mut bytes = DISTINCT_Q.to_vec();
+    bytes[23] = base;
+    bytes[31..33].copy_from_slice(&coded);
+    bytes
+}
+
+fn quantizer_streams() -> [(Vec<u8>, &'static str); 10] {
+    // Both implicit and explicit filtered TIP outputs have a raw AC
+    // delta of -5 and a sequence offset of +5, giving zero in §7.16.
+    let mut explicit = SHARED_Q[..131].to_vec();
+    explicit[19] |= 1;
+    explicit.extend([1, 8, 8, 0x38, 0xe0, 0x4a, 0xa0, 0x73, 0x5b, 0xfe, 0xf8]);
+    [
+        (
+            DISTINCT_Q.to_vec(),
+            "d5956980ff24ec30463654e0e3c68fc0e105322db01b9cb74d2df96b1ad4f55e",
+        ),
+        (
+            SHARED_Q.to_vec(),
+            "defb85ee881f73bf9141601ef30c0b70008f02344161fdb645a84c2b19149584",
+        ),
+        (
+            explicit,
+            "faa56f2e039f11d63e8b284d27b4c126a9a072f6ffa07559a2d814db33c123ac",
+        ),
+        // Independent Y DC, UV DC and UV AC bases of +3, -8 and +1.
+        (
+            include_bytes!("../data/avm-q-bases.obu").to_vec(),
+            "affd45fcad0d36e68eefbe54011edba41b8826ca23d8a97ca6e4fb7ef865eafa",
+        ),
+        // 40 - 64 clips to index 1. A lossless index with -5 stays 0.
+        (
+            include_bytes!("../data/avm-q-min.obu").to_vec(),
+            "4c9d530f3259d36857668edaca24d808cbd6272da60719b3fffb9ad4bfc74d47",
+        ),
+        (
+            include_bytes!("../data/avm-q-lossless.obu").to_vec(),
+            "fb302d52f8d5ac2824811b0e4a9de4145d73866ff3f4bee9c82bb9dcf8bf25b2",
+        ),
+        // 10-bit 253 + 2 is the last representable dequantizer index.
+        (
+            MAX_Q.to_vec(),
+            "b9b7bf88ac1849f183940b6a286450ebbf702f392a9f8fd3f3927cdf49ac573f",
+        ),
+        // Per-block delta Q with +2 and no chroma deblocking.
+        (
+            BLOCK_Q.to_vec(),
+            "7f07146dd9652d07e655304ee16e03ba1f32d34e1a185abe23c8d00807c9df95",
+        ),
+        // The signed field endpoints +4 + 59 and -1 - 63.
+        (
+            key_delta(0xbb, [0x1d, 0xdf]),
+            "8b61ba7bf39798174c2c4edfdd24f6693d5f6d72003e314dec0860cd0ed74bfb",
+        ),
+        (
+            key_delta(0x6b, [0x1e, 0x0f]),
+            "ba6b7ecebd063717207efea28546d4de312187dc1dfdecdce39ceff21032e7a9",
+        ),
+    ]
+}
+
+fn unsupported_quantizers() -> [(Vec<u8>, usize, &'static str, &'static str); 5] {
+    const RANGE: &str = "effective quantizer delta outside signed field";
+    // Both references have raw zero deltas. The sequence's +5 remains
+    // visible to the first filtered TIP and cannot be dropped.
+    let mut filtered = SHARED_Q.to_vec();
+    filtered[31..33].copy_from_slice(&[0x30, 0]);
+    filtered[121..123].copy_from_slice(&[0xc8, 0]);
+    let mut above_max = MAX_Q.to_vec();
+    above_max[12] = 0x3a; // 253 + 3 = 256
+    let mut negative = BLOCK_Q.to_vec();
+    negative[12..14].copy_from_slice(&[0x8c, 0x80]); // -5 may cross index 1
+    [
+        (
+            above_max,
+            0,
+            "quantizer index above backend range",
+            "d6a2432bfe6760e5f08b584bb3b487c437cc2913038c3a330d3db8eb14f9ccc2",
+        ),
+        (
+            negative,
+            0,
+            "variable quantizer clipping",
+            "8821e3f7b07383394e2d231d932830f9ab2a2e8d9475767aca565fbd6175130f",
+        ),
+        (
+            key_delta(0xbb, [0x1d, 0xe7]),
+            0,
+            RANGE,
+            "8b61ba7bf39798174c2c4edfdd24f6693d5f6d72003e314dec0860cd0ed74bfb",
+        ),
+        (
+            key_delta(0x6b, [0x1e, 0x07]),
+            0,
+            RANGE,
+            "9efa46579587c887d815c722e6feb2d1de097467d37c96493c2e85b6d1afbe93",
+        ),
+        (
+            filtered,
+            2,
+            "TIP deblocking with chroma quantizer deltas",
+            "e969ce4736976fa22dfc61196f90266baf0a60bf0b35c9274d86d7eefc90aea1",
+        ),
+    ]
+}
+
+#[test]
+fn out_of_range_offsets_and_nonzero_tip_filters_fail_before_submission() {
+    for (bytes, index, why, _) in unsupported_quantizers() {
+        let units = assemble(&bytes, &[(0, bytes.len())]);
+        let mut decoder = Decoder::default();
+        for unit in &units[..index] {
+            decoder.decode_frame(unit, 0).unwrap().unwrap();
+        }
+        for result in [
+            check_unit(&units[index]),
+            decoder.decode_frame(&units[index], 0).map(|_| ()),
+        ] {
+            assert!(matches!(result, Err(DecodeError::Unsupported(reason)) if reason == why));
+        }
+        if let Some(next) = units.get(index + 1) {
+            assert!(matches!(
+                decoder.decode_frame(next, 0),
+                Err(DecodeError::MissingReference)
+            ));
+        }
+    }
+}
+
+#[test]
+#[ignore = "requires the AVM v1.0.0 avmdec reference decoder on PATH"]
+fn original_quantizer_streams_match_avm_including_backend_limits() {
+    for (bytes, expected) in quantizer_streams()
+        .into_iter()
+        .chain(unsupported_quantizers().map(|(bytes, _, _, hash)| (bytes, hash)))
+    {
+        let units = assemble(&bytes, &[(0, bytes.len())]);
+        let raw = grain::avm_output(&units, OutputMode::Reconstruction);
+        assert_eq!(format!("{:x}", Sha256::digest(raw)), expected);
+    }
+}
+
+#[test]
 fn tip_deblocking_uses_the_deltas_of_both_selected_pictures() {
     // AVM v1.0.0 4:2:0 ramp with U/V deltas +63 and -63 on the inter
     // picture. Only the last two TIPs apply the filter. Treating their

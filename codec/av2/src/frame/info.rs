@@ -190,10 +190,10 @@ pub struct Av2FrameInfo {
     pub tile_groups: Vec<Av2TileGroup>,
     #[wire(skip)]
     header_bits: Option<u32>,
-    // Distance from the end of tile_info() to the end of frame_header().
-    // The tile length width is the last field of a multi-tile tile_info().
+    // Distance from the end of tile_info() to the end of frame_header()
+    // and width of the immediately following quantization_params().
     #[wire(skip)]
-    post_tile_info_bits: Option<u32>,
+    pub(crate) coded_quantization_bits: Option<(u16, u16)>,
     // Origin of reuse_tile_info, including when inferred by a fixed grid.
     // Ineligible grids have no reuse decision at this position.
     #[wire(skip)]
@@ -427,7 +427,7 @@ impl Av2FrameInfo {
             missing_history: false,
             tile_groups: Vec::new(),
             header_bits: None,
-            post_tile_info_bits: None,
+            coded_quantization_bits: None,
             tile_reuse_from_end: None,
             explicit_tip_q: None,
             global_motion_bits: [0; 1 + super::references::REFS_PER_FRAME as usize],
@@ -886,7 +886,10 @@ impl Av2FrameInfo {
         }
         self.grain(b, seq)?;
         let end = b.available_bits_up_to(MAX_HEADER_BYTES * 8);
-        self.post_tile_info_bits = Some((after_tiles - end) as u32);
+        self.coded_quantization_bits = Some((
+            Self::header_distance(after_tiles, end)?,
+            Self::header_distance(after_tiles, before_segments)?,
+        ));
         if eligible {
             self.tile_reuse_from_end = Some(Self::header_distance(before_tiles, end)?);
         }
@@ -994,7 +997,8 @@ impl Av2FrameInfo {
     /// Offset of tile_size_bytes_minus_1 from the start of frame_header().
     pub fn tile_size_field_bit(&self) -> Option<u32> {
         self.tile_info.as_ref()?.tile_size_bytes_minus_1?;
-        self.header_bits?.checked_sub(self.post_tile_info_bits? + 2)
+        let (distance, _) = self.coded_quantization_bits?;
+        self.header_bits?.checked_sub(u32::from(distance) + 2)
     }
 
     pub(super) fn uses_bru(&self) -> bool {

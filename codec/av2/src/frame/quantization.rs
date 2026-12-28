@@ -4,7 +4,10 @@ use wire_codec::{BitCursor, WireSchema};
 use super::Av2MultiFrameHeader;
 use crate::{
     errors::{Av2CodecError, Av2CodecResult},
-    seq::{Av2BitDepth, Av2ChromaFormat, Av2Segment, Av2SequenceHeader},
+    seq::{
+        Av2BitDepth, Av2ChromaFormat, Av2Segment, Av2SequenceHeader,
+        Av2SequenceTransformQuantEntropyConfig as Modes,
+    },
 };
 
 /// Optional frame delta, including the distinction between zero and omitted.
@@ -17,10 +20,12 @@ pub struct Av2DeltaQ {
 }
 
 impl Av2DeltaQ {
+    pub(crate) const BITS: u32 = 7;
+
     fn parse<B: BitCursor>(b: &mut B) -> Av2CodecResult<Self> {
         let f = Self::F;
         let delta_q = if b.bit(f.delta_coded)? {
-            Some(b.su(f.delta_q, 7)? as i8)
+            Some(b.su(f.delta_q, Self::BITS)? as i8)
         } else {
             None
         };
@@ -86,6 +91,13 @@ impl ReferenceQuantization {
 }
 
 impl Av2Quantization {
+    pub(crate) fn base_bits(seq: &Av2SequenceHeader) -> u32 {
+        match seq.prefix.bit_depth_idc {
+            Av2BitDepth::Eight => 8,
+            Av2BitDepth::Ten => 9,
+        }
+    }
+
     pub(super) fn parse<B: BitCursor>(
         b: &mut B,
         seq: &Av2SequenceHeader,
@@ -93,11 +105,7 @@ impl Av2Quantization {
     ) -> Av2CodecResult<Self> {
         let f = Self::F;
         let modes = &seq.sequence_transform_quant_entropy_config;
-        let width = match seq.prefix.bit_depth_idc {
-            Av2BitDepth::Eight => 8,
-            Av2BitDepth::Ten => 9,
-        };
-        let base_q_idx = b.u16_bits(f.base_q_idx, width)?;
+        let base_q_idx = b.u16_bits(f.base_q_idx, Self::base_bits(seq))?;
         let delta_q_y_dc = (!tip && modes.y_dc_delta_q_enabled)
             .then(|| b.scope(f.delta_q_y_dc, Av2DeltaQ::parse))
             .transpose()?;
@@ -127,21 +135,28 @@ impl Av2Quantization {
         })
     }
 
-    fn allows_lossless(&self, seq: &Av2SequenceHeader) -> bool {
-        // §5.4.8 DELTA_DCQUANT_MIN = 2^(5-2) - 2^5 + 1.
-        const DELTA_DCQUANT_MIN: i16 = -23;
-        let modes = &seq.sequence_transform_quant_entropy_config;
-        let base = |raw: Option<u8>| raw.map_or(0, |v| i16::from(v) + DELTA_DCQUANT_MIN);
+    /// §5.18.6.1 and §7.14.2, in the order Y DC, U DC/AC, V DC/AC.
+    /// Keep the original deltas for reference refreshes (§7.23).
+    pub(crate) fn effective_deltas(&self, modes: &Modes) -> [i16; 5] {
         let delta = |q: Option<Av2DeltaQ>| i16::from(q.and_then(|v| v.delta_q).unwrap_or(0));
-        if base(modes.base_y_dc_delta_q) + delta(self.delta_q_y_dc) > 0 {
-            return false;
-        }
-        let chroma = |dc, ac| {
-            base(modes.base_uv_ac_delta_q) + delta(ac) <= 0
-                && (modes.equal_ac_dc_q || base(modes.base_uv_dc_delta_q) + delta(dc) <= 0)
+        let ydc = Modes::base_delta(modes.base_y_dc_delta_q) + delta(self.delta_q_y_dc);
+        let [uac, vac] = ReferenceQuantization::from(*self)
+            .delta_q_uv_ac
+            .map(|v| Modes::base_delta(modes.base_uv_ac_delta_q) + i16::from(v));
+        let dc = |raw, ac| {
+            if modes.equal_ac_dc_q {
+                ac
+            } else {
+                Modes::base_delta(modes.base_uv_dc_delta_q) + delta(raw)
+            }
         };
-        chroma(self.delta_q_u_dc, self.delta_q_u_ac)
-            && (!self.diff_uv_delta || chroma(self.delta_q_v_dc, self.delta_q_v_ac))
+        let udc = dc(self.delta_q_u_dc, uac);
+        let vdc = if self.diff_uv_delta {
+            dc(self.delta_q_v_dc, vac)
+        } else {
+            udc
+        };
+        [ydc, udc, uac, vdc, vac]
     }
 }
 
@@ -276,6 +291,10 @@ pub struct Av2SegmentQuantization {
     pub allow_parity_hiding: bool,
     #[wire(skip)]
     coded_lossless: bool,
+    // Extremes before clipping, for checking the backend's per-segment
+    // quantizer arithmetic without selecting a second feature table.
+    #[wire(skip)]
+    pub(crate) qindex_bounds: (i16, i16),
 }
 
 impl Av2SegmentQuantization {
@@ -323,8 +342,11 @@ impl Av2SegmentQuantization {
             Some(Av2SegmentSource::Frame(rows)) => rows.as_slice(),
             None => &[],
         };
-        let eligible = delta_q_res.is_none() && q.allows_lossless(seq);
+        let modes = &seq.sequence_transform_quant_entropy_config;
+        let eligible =
+            delta_q_res.is_none() && q.effective_deltas(modes).into_iter().all(|d| d <= 0);
         let mut coded_lossless = true;
+        let (mut min, mut max) = (i16::MAX, i16::MIN);
         let mut qm_index = Vec::new();
         let count = matrices.len();
         if count != 0 {
@@ -332,7 +354,10 @@ impl Av2SegmentQuantization {
         }
         for i in 0..cfg.max_segments() {
             let delta = rows.get(i).map_or(0, Av2Segment::delta_q);
-            let lossless = eligible && (q.base_q_idx as i16 + delta <= 0);
+            let qindex = q.base_q_idx as i16 + delta;
+            min = min.min(qindex);
+            max = max.max(qindex);
+            let lossless = eligible && qindex <= 0;
             coded_lossless &= lossless;
             if count != 0 {
                 let index = if lossless {
@@ -353,7 +378,6 @@ impl Av2SegmentQuantization {
                 qm_index.push(index);
             }
         }
-        let modes = &seq.sequence_transform_quant_entropy_config;
         let allow_tcq = !coded_lossless
             && if modes.choose_tcq_per_frame {
                 b.bit(f.allow_tcq)?
@@ -372,6 +396,7 @@ impl Av2SegmentQuantization {
             allow_tcq,
             allow_parity_hiding,
             coded_lossless,
+            qindex_bounds: (min, max),
         })
     }
 

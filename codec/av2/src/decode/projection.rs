@@ -1,7 +1,7 @@
 //! Private projection into the pinned rav2d backend's supported framing and syntax.
 //! Original OBUs, inspected positions and assembly decisions stay intact.
 
-use super::{DecodeError, global_motion::Adjustments, mfh, switch};
+use super::{DecodeError, global_motion::Adjustments, mfh, quantization, switch};
 use crate::{
     assembly::{Av2CodedFrame, Av2TemporalAssembler, Av2TemporalUnit},
     errors::Av2CodecError,
@@ -100,6 +100,7 @@ fn backend_sequence(frame: &Av2CodedFrame) -> Result<Option<Av2Obu>, DecodeError
         !seq.prefix.single_picture_header_flag && !seq.sequence_inter_config.explicit_ref_frame_map;
     let hint_width = needs_hint_width(seq);
     let tip_q = seq.sequence_inter_config.enable_tip_explicit_qp;
+    let quant = quantization::needs_projection(&seq.sequence_transform_quant_entropy_config);
     let single_size = mfh::inherited_size(frame).filter(|_| seq.prefix.single_picture_header_flag);
     let fixed_table = mfh::fixed_table(seq);
     let local_tiles = mfh::local_tiles(frame)?;
@@ -110,6 +111,7 @@ fn backend_sequence(frame: &Av2CodedFrame) -> Result<Option<Av2Obu>, DecodeError
         && !explicit
         && !hint_width
         && !tip_q
+        && !quant
         && single_size.is_none()
         && !fixed_table
         && !local_tiles
@@ -125,6 +127,7 @@ fn backend_sequence(frame: &Av2CodedFrame) -> Result<Option<Av2Obu>, DecodeError
     let mut hint_bit = 0;
     let mut explicit_bit = 0;
     let mut tip_q_bit = 0;
+    let mut quant_bits = 0..0;
     let mut restoration_chroma_bit = 0;
     let mut expected = Av2SequenceHeader::parse_with_boundaries(
         &mut MsbBitReader::new(original.payload()),
@@ -136,6 +139,8 @@ fn backend_sequence(frame: &Av2CodedFrame) -> Result<Option<Av2Obu>, DecodeError
             SequenceBoundary::OrderHintBits => hint_bit = b.position_bits(),
             SequenceBoundary::ExplicitFlag => explicit_bit = b.position_bits(),
             SequenceBoundary::TipExplicitQp => tip_q_bit = b.position_bits(),
+            SequenceBoundary::QuantizationStart => quant_bits.start = b.position_bits(),
+            SequenceBoundary::QuantizationEnd => quant_bits.end = b.position_bits(),
             SequenceBoundary::RestorationChroma => restoration_chroma_bit = b.position_bits(),
             SequenceBoundary::TileConfigStart => tiles.start = b.position_bits(),
             SequenceBoundary::TileConfigEnd => tiles.end = b.position_bits(),
@@ -200,6 +205,16 @@ fn backend_sequence(frame: &Av2CodedFrame) -> Result<Option<Av2Obu>, DecodeError
         input.skip_bits(1).map_err(Av2CodecError::from)?;
         output.write_bit(false);
         expected.sequence_inter_config.enable_tip_explicit_qp = false;
+    }
+    if quant {
+        copy_to(&mut input, &mut output, quant_bits.start)?;
+        input
+            .skip_bits(u32::try_from(quant_bits.len()).map_err(|_| DecodeError::Limit)?)
+            .map_err(Av2CodecError::from)?;
+        quantization::write_sequence(
+            &mut expected.sequence_transform_quant_entropy_config,
+            &mut output,
+        )?;
     }
     if let Some(mut tools) = mono_restoration {
         // §5.18.7.11 signals restoration only for NumPlanes. rav2d reads
@@ -464,6 +479,7 @@ fn reframed_tiles(
             .write_bits(2, (width - 1) as u64)
             .map_err(Av2CodecError::from)?;
     }
+    quantization::write_frame(frame, end, &mut input, &mut output)?;
     mfh::write_tools(frame, end, &mut input, &mut output)?;
     switch::write_tools(frame, end, &mut input, &mut output)?;
     if adjustments != Adjustments::default() {
@@ -541,6 +557,7 @@ pub(super) fn annex_b(
     let sequence = restart.then(|| projected.as_ref().unwrap_or_else(|| config.sequence()));
     let joined = (frame.info().tile_groups.len() > 1
         || frame.info().explicit_tip_q.is_some()
+        || quantization::deltas(frame)?.is_some()
         || mfh::needs_reframe(frame)?
         || needs_hint_change(frame, hint)
         || needs_reference_map(frame)
@@ -594,6 +611,7 @@ pub(super) fn check_backend_references(
     let seq = frame.config().syntax();
     let info = frame.info();
     let tip = info.prediction.filter(|p| p.tip_reference_pair.is_some());
+    quantization::verify(frame, raw)?;
     if seq.prefix.max_tlayer_id == 0
         && tip.is_none()
         && !mfh::needs_reframe(frame)?
@@ -628,8 +646,9 @@ pub(super) fn check_backend_references(
             || info.tip_filter.is_some_and(|filter| {
                 (hdr.deblock.sub_pu != 0) != filter.allow_df_sub_pu
                     || (hdr.tip.apply_filter != 0) != filter.apply_deblocking_filter_tip
-                    || ((info.explicit_tip_q.is_some() || filter.apply_deblocking_filter_tip)
-                        && Some([hdr.quant.uac_delta, hdr.quant.vac_delta]) != info.delta_q_uv_ac())
+                    || quantization::tip_chroma(frame).is_some_and(|expected| {
+                        [hdr.quant.uac_delta, hdr.quant.vac_delta].map(i16::from) != expected
+                    })
             })
         {
             return Err(DecodeError::InconsistentPicture);

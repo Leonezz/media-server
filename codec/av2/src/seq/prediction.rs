@@ -354,7 +354,20 @@ pub struct Av2SequenceTransformQuantEntropyConfig {
 }
 
 impl Av2SequenceTransformQuantEntropyConfig {
-    pub(super) fn parse<B: BitCursor>(b: &mut B, mono: bool, single: bool) -> Av2CodecResult<Self> {
+    pub(crate) const BASE_BITS: u32 = 5;
+    // §5.4.8 DELTA_DCQUANT_MIN = 2^(5-2) - 2^5 + 1.
+    pub(crate) const ZERO_BASE: u8 = 23;
+
+    pub(crate) fn base_delta(raw: Option<u8>) -> i16 {
+        raw.map_or(0, |v| i16::from(v) - i16::from(Self::ZERO_BASE))
+    }
+
+    pub(super) fn parse<B: BitCursor>(
+        b: &mut B,
+        mono: bool,
+        single: bool,
+        mut mark: impl FnMut(super::SequenceBoundary, &B),
+    ) -> Av2CodecResult<Self> {
         let f = Self::F;
         let enable_fsc = b.bit(f.enable_fsc)?;
         let enable_idtx_intra = enable_fsc || b.bit(f.enable_idtx_intra)?;
@@ -371,25 +384,27 @@ impl Av2SequenceTransformQuantEntropyConfig {
         let enable_avg_cdf = single || b.bit(f.enable_avg_cdf)?;
         let avg_cdf_type = single || (enable_avg_cdf && b.bit(f.avg_cdf_type)?);
         let separate_uv_delta_q = !mono && b.bit(f.separate_uv_delta_q)?;
+        mark(super::SequenceBoundary::QuantizationStart, b);
         let equal_ac_dc_q = b.bit(f.equal_ac_dc_q)?;
         let base_y_dc_delta_q = if equal_ac_dc_q {
             None
         } else {
-            Some(b.u8_bits(f.base_y_dc_delta_q, 5)?)
+            Some(b.u8_bits(f.base_y_dc_delta_q, Self::BASE_BITS)?)
         };
         let y_dc_delta_q_enabled = !equal_ac_dc_q && b.bit(f.y_dc_delta_q_enabled)?;
         let base_uv_dc_delta_q = if mono || equal_ac_dc_q {
             None
         } else {
-            Some(b.u8_bits(f.base_uv_dc_delta_q, 5)?)
+            Some(b.u8_bits(f.base_uv_dc_delta_q, Self::BASE_BITS)?)
         };
         let uv_dc_delta_q_enabled = !mono && !equal_ac_dc_q && b.bit(f.uv_dc_delta_q_enabled)?;
         let base_uv_ac_delta_q = if mono {
             None
         } else {
-            Some(b.u8_bits(f.base_uv_ac_delta_q, 5)?)
+            Some(b.u8_bits(f.base_uv_ac_delta_q, Self::BASE_BITS)?)
         };
         let uv_ac_delta_q_enabled = !mono && b.bit(f.uv_ac_delta_q_enabled)?;
+        mark(super::SequenceBoundary::QuantizationEnd, b);
         Ok(Self {
             enable_fsc,
             enable_idtx_intra,
