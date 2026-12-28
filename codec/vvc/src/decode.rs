@@ -930,6 +930,10 @@ fn native_tile_plan<S, T>(
     }
     let first = &au.slices()[0];
     let intra = first.slice_type() == crate::access::VvcSliceType::I;
+    // A joint 128x128 intra CU is legal even in P and B slices.
+    let joint = seq.prefix.sps_chroma_format_idc == VvcChromaFormat::Yuv420
+        && seq.prefix.sps_log2_ctu_size_minus5 == 2
+        && (!intra || seq.sps_qtbtt_dual_tree_intra_flag != Some(true));
     let plan = if let [slice] = au.slices() {
         if seq.prefix.sps_chroma_format_idc != VvcChromaFormat::Yuv420
             || !supports_tile_filters(au)
@@ -941,7 +945,7 @@ fn native_tile_plan<S, T>(
             return Ok(None);
         }
         FilterPlan::Separate
-    } else if let Some(plan) = native_slice_tiles(au, batch)? {
+    } else if let Some(plan) = native_slice_tiles(au, batch, joint)? {
         plan
     } else {
         return Ok(None);
@@ -958,9 +962,8 @@ fn native_tile_plan<S, T>(
     } else {
         separate_tiles(config).map(|_| ())
     };
-    let needs_intra_transforms = intra
-        && (tiled_transforms(config)
-            || (large_intra_tree(config) && seq.sps_qtbtt_dual_tree_intra_flag != Some(true)));
+    let needs_intra_transforms =
+        (intra && tiled_transforms(config)) || (joint && (intra || au.slices().len() > 1));
     match capacity {
         Ok(()) => Ok(Some(plan)),
         // The native path cannot preserve the reconstructed neighbours
@@ -978,6 +981,7 @@ fn native_tile_plan<S, T>(
 fn native_slice_tiles<S, T>(
     au: &CodedPicture<'_, S>,
     batch: &VvcOutputBatch<T>,
+    joint: bool,
 ) -> Result<Option<FilterPlan>, DecodeError> {
     let config = au.config();
     let Some(grid) = &config.picture().grid else {
@@ -993,12 +997,7 @@ fn native_slice_tiles<S, T>(
         .sample_format
         .ok_or(DecodeError::InconsistentPicture)?
         .sps_entropy_coding_sync_enabled_flag;
-    // A joint 128x128 intra CU can appear in any slice type.
-    // Expose its transform blocks even without a row restart.
     let intra = first.slice_type() == crate::access::VvcSliceType::I;
-    let joint = seq.prefix.sps_chroma_format_idc == VvcChromaFormat::Yuv420
-        && seq.prefix.sps_log2_ctu_size_minus5 == 2
-        && (!intra || seq.sps_qtbtt_dual_tree_intra_flag != Some(true));
     if !matches!(
         seq.prefix.sps_chroma_format_idc,
         VvcChromaFormat::Monochrome | VvcChromaFormat::Yuv420
@@ -1047,10 +1046,16 @@ fn native_slice_tiles<S, T>(
             }
         }
     }
-    if filter.is_none()
+    // The native reconstruction path cannot carry intra predictors
+    // between implicit TBs. For joint P/B use the actual bounded CU
+    // records, even when the picture dimensions and bit count cannot
+    // prove a sparse projection. On overflow only independently proven
+    // zero-strength tile boundaries may skip picture-wide filtering.
+    if (joint && !intra)
+        || filter.is_none()
         || deblocking::independent(au)
         || deblocking::fits_subsets(
-            first.slice_type(),
+            intra,
             config,
             slices.iter().zip(rectangles).map(|(slice, rect)| {
                 (

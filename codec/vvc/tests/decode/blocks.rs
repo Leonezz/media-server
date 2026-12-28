@@ -1682,7 +1682,7 @@ fn chroma_bdpcm_keeps_both_sides_of_a_single_tree_edge_unfiltered() {
     }
 }
 
-fn without_suffix_sei_from(stream: &[u8], start: usize) -> Vec<VvcAccessUnit> {
+pub(super) fn without_suffix_sei_from(stream: &[u8], start: usize) -> Vec<VvcAccessUnit> {
     let mut assembler = VvcAccessUnitAssembler::default();
     let mut stripped = Vec::new();
     for (i, au) in assemble(stream).into_iter().enumerate() {

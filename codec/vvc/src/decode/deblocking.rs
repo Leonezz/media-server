@@ -331,13 +331,11 @@ fn column_limits(
 // §§7.3.11.5, 7.3.11.7 and 7.4.12.5. Inferred skip flags on 4x4
 // and intra-only leaves still lead to the intra case. Every inter CU
 // signals cu_skip_flag. A non-skip also signals general_merge_flag.
-// On skip, a signalled merge_subblock_flag or regular_merge_flag
-// supplies the second bin, including the GPM branch of a B slice.
-// Otherwise they are inferred as 0 and 1 respectively (§7.4.12.7).
-// Then mmvd_merge_flag or the first merge_idx bin is present unless
-// MMVD is off and (58) gives only one candidate.
+// On skip the second bin is mmvd_merge_flag or the first merge_idx
+// bin, unless MMVD is off and (58) gives only one candidate.
+// Joint 128 inter slices use actual records instead of this bound.
 pub(super) fn fits_subsets(
-    kind: VvcSliceType,
+    intra: bool,
     config: &VvcConfig,
     slices: impl Iterator<Item = (u32, u32)>,
 ) -> bool {
@@ -347,16 +345,15 @@ pub(super) fn fits_subsets(
         config.reference_geometry().coded_size(),
         sequence.prefix.sps_chroma_format_idc,
         1 << (sequence.sps_log2_min_luma_coding_block_size_minus2 + 2),
-        kind == VvcSliceType::I && sequence.sps_qtbtt_dual_tree_intra_flag == Some(true),
+        intra && sequence.sps_qtbtt_dual_tree_intra_flag == Some(true),
     ) {
         return true;
     }
-    let max_merge = MAX_MERGE_CANDIDATES - sequence.sps_six_minus_max_num_merge_cand;
-    let min_bins = match kind {
-        VvcSliceType::I => 3,
-        VvcSliceType::P | VvcSliceType::B => {
-            1 + u64::from(sequence.sps_mmvd_enabled_flag || max_merge > 1)
-        }
+    let min_bins = if intra {
+        3
+    } else {
+        let max_merge = MAX_MERGE_CANDIDATES - sequence.sps_six_minus_max_num_merge_cand;
+        1 + u64::from(sequence.sps_mmvd_enabled_flag || max_merge > 1)
     };
     fits_bin_budget(min_bins, slices)
 }

@@ -1249,13 +1249,12 @@ fn sparse_b_slices_retain_the_joint_intra_transform_grid_across_references() {
 }
 
 #[test]
-fn mmvd_supplies_a_second_bin_with_one_regular_merge_candidate() {
+fn mmvd_retains_joint_intra_predictions_with_one_regular_merge_candidate() {
     let stream = include_bytes!("../../../vtm-slices-joint128-mmvd-b.vvc");
     let frames = assemble(stream);
     let sequence = frames[2].config().sequence();
     assert_eq!(sequence.sps_six_minus_max_num_merge_cand, 5);
     assert!(sequence.sps_mmvd_enabled_flag);
-    // B2's 1,264 coded bits no longer prove admission at one bin per CU.
     verify_joint_b(
         stream,
         false,
@@ -1266,4 +1265,161 @@ fn mmvd_supplies_a_second_bin_with_one_regular_merge_candidate() {
             "b28f2c3d11584f354d5156f63d55bdd6afed1f0e976db8a2b2a99483a6bb47b9",
         ],
     );
+}
+
+#[test]
+fn one_bin_skips_and_joint_intra_blocks_share_the_b_picture_projection() {
+    let stream = include_bytes!("../../../vtm-slices-joint128-one-merge-b.vvc");
+    let frames = assemble(stream);
+    let sequence = frames[2].config().sequence();
+    assert_eq!(sequence.sps_six_minus_max_num_merge_cand, 5);
+    assert!(!sequence.sps_mmvd_enabled_flag);
+    // With MMVD off, one candidate allows one-bin skips. B2's
+    // 1,216 bits give a conservative bound of 75,776 bins. The
+    // projector instead charges its 92 actual luma CUs and any
+    // separate chroma leaves.
+    assert_eq!(
+        frames[2]
+            .slices()
+            .iter()
+            .map(|s| s.unparsed_rbsp_bits)
+            .sum::<u32>(),
+        1_216
+    );
+    verify_joint_b(
+        stream,
+        false,
+        "a9a9c9dba4f254bbadb8cfb58fda60e6fc33f8feafa7b4fb5826962769aaccdc",
+        [
+            "8c46d970625c534e7aa344c02abd1139c3ce80eec74d45cfd3818e1dbe6a2374",
+            "324a186dba5fe11b5c8168bb1a3498a36d944f3d18024fc525ff44095ad2af7a",
+            "411a231978acbc29c7b32564392c687c9f70f3da84643899b12dedf379da6aa8",
+        ],
+    );
+}
+
+#[test]
+fn textured_b_slices_charge_actual_leaves_even_without_a_picture_hash() {
+    // Same four VTM columns as the sparse case, with moving textured
+    // bands. B2 has just 147 luma CUs despite its 6,192 bits without
+    // WPP. VTM reports 1,080 leaves, 264 bi-predicted, and 220 with
+    // fractional motion. Native reconstruction used to differ in
+    // 175,315 luma samples of B2 and propagate the errors to B3/B4.
+    let plain = include_bytes!("../../../vtm-slices-joint128-textured-b.vvc");
+    let wpp = include_bytes!("../../../vtm-wpp-slices-joint128-textured-b.vvc");
+    let hashes = [
+        "d047e73b205441121721152cfd0e81039bf1346fcdc5ae8203a0e56c737cf161",
+        "6aeb2306518a823ee76b71e2d0a4185eba0a9f025a738bddda2d469717dd4b4e",
+        "fdbee493a8b300af62661ef0aa6c67ed3946a46c54315f8f73b903d15a5d3c82",
+    ];
+    for (stream, wavefront) in [(&plain[..], false), (&wpp[..], true)] {
+        let pictures = verify_joint_b(
+            stream,
+            wavefront,
+            "3927cff402a793ef38e87ed86f184ef0bad90fac8b893444951c1233cc071287",
+            hashes,
+        );
+        assert_eq!(pictures[2].block_map().unwrap().units().len(), 147);
+    }
+    let mut tiny = Decoder::with_block_maps(1);
+    for (i, au) in crate::blocks::without_suffix_sei_from(plain, 0)
+        .iter()
+        .enumerate()
+    {
+        let pic = tiny.decode(au).unwrap().unwrap();
+        assert_eq!(pic.block_map(), Err(BlockMapError::BudgetExceeded));
+        assert_eq!(pic.hash_checks().count(), 0);
+        if i >= 2 {
+            assert_eq!(native_sha256(&pic), hashes[i - 2]);
+        }
+    }
+    check_termination(
+        wpp,
+        2,
+        7638,
+        "VVC slice 2, CABAC subset 10 at slice data RBSP byte 214, local CTU row 10",
+        "byte_alignment_bit_equal_to_zero",
+    );
+}
+
+const DENSE_BUDGET: usize = 8 * 1024 * 1024;
+
+fn check_joint_limit(stream: &[u8], preflight: bool) {
+    use codec_vvc::decode::DecodeError;
+    let frames = assemble(stream);
+    let mut support = DecodeSupport::default();
+    let mut order = VvcOutputOrder::default();
+    for (i, frame) in frames[..2].iter().enumerate() {
+        let batch = order.observe(frame, ()).unwrap();
+        let check = support.advance(frame, &batch);
+        if i == 1 && preflight {
+            assert!(matches!(check, Err(DecodeError::Limit)));
+        } else {
+            check.unwrap();
+        }
+    }
+    let stripped = crate::blocks::without_suffix_sei_from(stream, 0);
+    let reset = &assemble(&SPARSE[..3915])[0];
+    for (mut decoder, collect, input) in [
+        (Decoder::default(), true, &stripped),
+        (Decoder::with_block_maps(1), true, &frames),
+        (Decoder::with_block_maps(DENSE_BUDGET), true, &frames),
+        (Decoder::with_block_maps(DENSE_BUDGET), false, &stripped),
+    ] {
+        decoder
+            .decode_without_block_map(&input[0])
+            .unwrap()
+            .unwrap();
+        let failure = if collect {
+            decoder.decode(&input[1])
+        } else {
+            decoder.decode_without_block_map(&input[1])
+        };
+        assert!(matches!(failure, Err(DecodeError::Limit)));
+        assert!(matches!(
+            decoder.decode(input.get(2).unwrap_or(&input[1])),
+            Err(DecodeError::MissingReference)
+        ));
+        let recovered = decoder.decode(reset).unwrap().unwrap();
+        assert_eq!(native_sha256(&recovered), SPARSE_HASH);
+    }
+}
+
+#[test]
+fn joint_projection_counts_chroma_leaves_independently_of_the_block_map() {
+    // VTM 24.0, MinQTNonISlice 4, no MTT, B1 QP 20. A flat I
+    // picture is followed by a 4x4 checkerboard. At 264x3176 B1
+    // contains 52,404 luma plus 13,101 local chroma leaves. At
+    // 264x3184 the same partition requires 65,670 records. Both
+    // boundaries touch intra blocks and need picture-wide filtering.
+    let fit = include_bytes!("../../../vtm-wpp-slices-joint128-dense-fit-b.vvc");
+    let over = include_bytes!("../../../vtm-wpp-slices-joint128-dense-limit-b.vvc");
+    let pictures = alongside(fit, DENSE_BUDGET);
+    let pic = &pictures[1];
+    let map = pic.block_map().unwrap();
+    assert_eq!(map.units().len(), 52_404);
+    assert!(map.retained_bytes() <= DENSE_BUDGET);
+    assert_eq!(
+        native_sha256(pic),
+        "d49b56b23d76e783f1e93735b0f57a914a551e1187667903bfe125a747c3bd93"
+    );
+    check_joint_limit(over, false);
+}
+
+#[test]
+fn joint_b_slices_cannot_bypass_the_work_limit_by_returning_to_native_reconstruction() {
+    // 15 columns, 1920x1232 (35,481,600 samples) vs 1920x1240
+    // (35,712,000). The short B1 is followed by a B2 with joint
+    // intra transforms. Native fallback lost 539,628 luma samples in
+    // B2 at both sizes. Check the known work bound before reading B1.
+    let fit = include_bytes!("../../../vtm-slices-joint128-work-fit-b.vvc");
+    let over = include_bytes!("../../../vtm-slices-joint128-work-limit-b.vvc");
+    let pictures = alongside(fit, 4 * BUDGET);
+    let pic = &pictures[2];
+    assert_eq!(pic.block_map().unwrap().units().len(), 385);
+    assert_eq!(
+        native_sha256(pic),
+        "ad80422a05b264613bad0335d76b66a7be292a636e093b0aea7c0d7ff5d1dbe3"
+    );
+    check_joint_limit(over, true);
 }
