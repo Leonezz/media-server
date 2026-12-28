@@ -935,7 +935,7 @@ fn native_tile_plan<S, T>(
             return Ok(None);
         }
         FilterPlan::Separate
-    } else if let Some(plan) = native_slice_tiles(au, batch) {
+    } else if let Some(plan) = native_slice_tiles(au, batch)? {
         plan
     } else {
         return Ok(None);
@@ -952,11 +952,15 @@ fn native_tile_plan<S, T>(
     } else {
         separate_tiles(config).map(|_| ())
     };
+    let needs_intra_transforms = intra
+        && (tiled_transforms(config)
+            || (large_intra_tree(config) && seq.sps_qtbtt_dual_tree_intra_flag != Some(true)));
     match capacity {
         Ok(()) => Ok(Some(plan)),
-        // Preserve the native path above the extra work or scratch
-        // budget unless large intra CUs require 32-sample TU splits.
-        Err(DecodeError::Limit) if !intra || !tiled_transforms(config) => Ok(None),
+        // The native path cannot preserve the reconstructed neighbours
+        // between implicit intra transforms. Never route an oversized
+        // joint 128 tree there when a work or surface limit is reached.
+        Err(DecodeError::Limit) if !needs_intra_transforms => Ok(None),
         Err(err) => Err(err),
     }
 }
@@ -968,10 +972,10 @@ fn native_tile_plan<S, T>(
 fn native_slice_tiles<S, T>(
     au: &CodedPicture<'_, S>,
     batch: &VvcOutputBatch<T>,
-) -> Option<FilterPlan> {
+) -> Result<Option<FilterPlan>, DecodeError> {
     let config = au.config();
     let Some(grid) = &config.picture().grid else {
-        return None;
+        return Ok(None);
     };
     let ph = au.picture_header();
     let slices = au.slices();
@@ -980,7 +984,8 @@ fn native_slice_tiles<S, T>(
     let seq = config.sequence();
     let wpp = seq
         .prefix
-        .sample_format?
+        .sample_format
+        .ok_or(DecodeError::InconsistentPicture)?
         .sps_entropy_coding_sync_enabled_flag;
     // A joint 128x128 intra CU can appear in any slice type.
     // Expose its transform blocks even without a row restart.
@@ -1001,7 +1006,7 @@ fn native_slice_tiles<S, T>(
                 || first.slice_type() == crate::access::VvcSliceType::B))
         || ((!intra || !joint) && (!native_inter_tools(au) || !bdof_and_dmvr_disabled(au)))
     {
-        return None;
+        return Ok(None);
     }
     let filter = deblocking::effective(au, first);
     for (i, ((slice, rect), refs)) in slices
@@ -1021,18 +1026,18 @@ fn native_slice_tiles<S, T>(
             || (!joint && (slice_sao(au, slice) || slice_alf(au, slice)))
             || deblocking::effective(au, slice) != filter
         {
-            return None;
+            return Ok(None);
         }
         for (list, count) in refs.lists.iter().zip(slice.active_counts()) {
             let Ok(active) = active_bindings(list, count) else {
-                return None;
+                return Ok(None);
             };
             if active.iter().any(|entry| {
                 !matches!(entry.source, VvcReferenceSource::Picture { .. })
                     || entry.scale.is_none_or(|s| s.constraints_active)
                     || short_term_poc(batch.poc, entry).is_err()
             }) {
-                return None;
+                return Ok(None);
             }
         }
     }
@@ -1049,9 +1054,13 @@ fn native_slice_tiles<S, T>(
             }),
         )
     {
-        return Some(FilterPlan::Separate);
+        return Ok(Some(FilterPlan::Separate));
     }
-    deblocking::columns(config, first.slice_type())
+    let plan = deblocking::columns(config, first.slice_type());
+    if joint && intra && plan.is_none() {
+        return Err(DecodeError::Limit);
+    }
+    Ok(plan)
 }
 
 fn supports_tile_filters<S>(au: &CodedPicture<'_, S>) -> bool {

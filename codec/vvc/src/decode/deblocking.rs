@@ -125,8 +125,9 @@ impl FilterPlan {
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum ColumnLimits {
-    // Direct component records. ISP views share the luma allocation.
+    // Y, C and any preserved ISP views share a single allocation.
     Intra {
+        capacity: usize,
         luma: usize,
         chroma: usize,
         isp: usize,
@@ -296,7 +297,18 @@ fn column_limits(
         // second view fits in the luma cell left free by the split.
         // The lookup-grid allowance also covers the u16 view indices.
         let splits = if isp { cells / 2 } else { 0 };
-        return (raw + grids <= MAX_CUS as u64).then_some(ColumnLimits::Intra {
+        let remaining = (MAX_CUS as u64).checked_sub(grids)?;
+        // At CTU size 128 each rolling pair spans 256 samples. The
+        // native joint-tree path cannot reconstruct an intra CU spanning
+        // multiple 64x64 transforms. Admit sparse pictures by charging
+        // the actual component groups, never exceeding the remaining
+        // slots. Other layouts retain their worst-case admission test.
+        const JOINT_PAIR_WIDTH: u32 = 2 * 128;
+        if remaining == 0 || (raw > remaining && (dual || size.0 != JOINT_PAIR_WIDTH)) {
+            return None;
+        }
+        return Some(ColumnLimits::Intra {
+            capacity: raw.min(remaining) as usize,
             luma: cells as usize,
             chroma: extra as usize,
             isp: splits as usize,
@@ -523,6 +535,7 @@ mod tests {
         assert_eq!(
             fit,
             ColumnLimits::Intra {
+                capacity: 61_440,
                 luma: 40_960,
                 chroma: 20_480,
                 isp: 0
@@ -537,6 +550,7 @@ mod tests {
         assert_eq!(
             fit,
             ColumnLimits::Intra {
+                capacity: 60_640,
                 luma: 48_512,
                 chroma: 12_128,
                 isp: 0
@@ -555,6 +569,7 @@ mod tests {
         assert_eq!(
             fit,
             ColumnLimits::Intra {
+                capacity: 61_440,
                 luma: 40_960,
                 chroma: 20_480,
                 isp: 20_480
@@ -562,7 +577,20 @@ mod tests {
         );
         assert!(column_limits((128, 5128), Yuv420, 4, isp).is_none());
         assert_eq!(column_limits((256, 2560), Yuv420, 4, isp), Some(fit));
-        assert!(column_limits((256, 2568), Yuv420, 4, isp).is_none());
+        // A taller joint picture reserves 4,109 slots for the
+        // grids first. Only 61,427 of the 61,632 possible component
+        // records including ISP originals may coexist.
+        assert_eq!(
+            column_limits((256, 2568), Yuv420, 4, isp),
+            Some(ColumnLimits::Intra {
+                capacity: 61_427,
+                luma: 41_088,
+                chroma: 20_544,
+                isp: 20_544,
+            })
+        );
+        assert!(column_limits((256, 40_960), Yuv420, 4, isp).is_none());
+        assert!(column_limits((256, u32::MAX), Yuv420, 4, isp).is_none());
         let dual_isp = Intra {
             dual: true,
             isp: true,
@@ -571,6 +599,7 @@ mod tests {
         assert_eq!(
             fit,
             ColumnLimits::Intra {
+                capacity: 43_200,
                 luma: 34_560,
                 chroma: 8_640,
                 isp: 17_280
@@ -664,6 +693,7 @@ mod tests {
     fn direct_intra_columns_have_a_separate_uhd_work_limit() {
         let uhd = (3840, 2160);
         let plan = FilterPlan::Columns(ColumnLimits::Intra {
+            capacity: 43_200,
             luma: 34_560,
             chroma: 8_640,
             isp: 0,

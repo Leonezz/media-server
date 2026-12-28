@@ -2,6 +2,8 @@
 //! can finish N−1, including the shared boundary. Later vertical edges
 //! cannot reach back into N−1. Its horizontal pass is then independent:
 //! every sample it reads and writes lies in the same column.
+use std::collections::VecDeque;
+
 use oxideav_h266::leaf_cu::InterTu;
 
 use super::{
@@ -30,26 +32,54 @@ struct Components {
     chroma: Vec<DeblockCu>,
 }
 
-impl Components {
-    // The previous right column becomes the next left one. Translate
-    // just the retained filter records, never the observed CU geometry.
-    fn advance(&mut self, join: u32) {
-        for plane in [&mut self.luma, &mut self.chroma] {
-            plane.retain_mut(|cu| {
-                if cu.x < join {
-                    return false;
-                }
-                cu.x -= join;
-                true
-            });
+// One typed allocation. Chroma grows at the front (in reverse coding
+// order), luma at the back. Every ISP leaf also reserves a back slot
+// for its second directional view. Never grow this buffer on demand.
+#[derive(Default)]
+struct Direct {
+    records: VecDeque<DeblockCu>,
+    chroma: usize,
+    splits: usize,
+}
+
+impl Direct {
+    fn push(&mut self, leaf: DeblockCu, luma: bool, chroma: bool) {
+        if luma {
+            self.records.push_back(leaf);
+            self.splits += usize::from(leaf.tb_split.is_some());
         }
+        if chroma {
+            self.records.push_front(DeblockCu {
+                tb_split: None,
+                ..leaf
+            });
+            self.chroma += 1;
+        }
+    }
+
+    // The previous right column becomes the next left one. Discard
+    // the saved ISP views, then return the retained chroma prefix to
+    // reverse order for insertion of the next column.
+    fn advance(&mut self, join: u32) {
+        self.records.truncate(self.records.len() - self.splits);
+        let chroma = &self.records.make_contiguous()[..self.chroma];
+        self.chroma -= chroma.partition_point(|cu| cu.x < join);
+        self.records.retain_mut(|cu| {
+            if cu.x < join {
+                self.splits -= usize::from(cu.tb_split.is_some());
+                return false;
+            }
+            cu.x -= join;
+            true
+        });
+        self.records.make_contiguous()[..self.chroma].reverse();
     }
 }
 
 pub(super) struct Window {
     limits: ColumnLimits,
     origin: u32,
-    direct: Components,
+    direct: Direct,
 }
 
 impl ProjectedTiles {
@@ -81,6 +111,7 @@ impl ProjectedTiles {
                 luma: y,
                 chroma: c,
                 isp,
+                capacity,
             } => {
                 if !cu.intra
                     || cu.num_sb.is_some()
@@ -92,8 +123,16 @@ impl ProjectedTiles {
                 {
                     return Err(DecodeError::InconsistentPicture);
                 }
-                if (luma && count > y.saturating_sub(window.direct.luma.len()))
-                    || (chroma && count > c.saturating_sub(window.direct.chroma.len()))
+                let direct = &window.direct;
+                let slots = direct.records.len() + direct.splits;
+                let per_tu =
+                    usize::from(luma) + usize::from(chroma) + usize::from(cu.tb_split.is_some());
+                let used_y = slots - direct.chroma;
+                if count > capacity.saturating_sub(slots) / per_tu
+                    || (luma
+                        && count > y.saturating_sub(used_y + usize::from(cu.tb_split.is_some())))
+                    || (chroma && count > c.saturating_sub(direct.chroma))
+                    || (cu.tb_split.is_some() && direct.splits >= isp)
                 {
                     return Err(DecodeError::Limit);
                 }
@@ -108,17 +147,7 @@ impl ProjectedTiles {
             }
         }
         let mut append = |leaf| match window.limits {
-            ColumnLimits::Intra { .. } => {
-                if luma {
-                    window.direct.luma.push(leaf);
-                }
-                if chroma {
-                    window.direct.chroma.push(DeblockCu {
-                        tb_split: None,
-                        ..leaf
-                    });
-                }
-            }
+            ColumnLimits::Intra { .. } => window.direct.push(leaf, luma, chroma),
             ColumnLimits::Projected { .. } => {
                 self.trees.push(tree);
                 self.cus.push(leaf);
@@ -250,44 +279,46 @@ fn vertical_luma(mut cu: DeblockCu, completed: u32) -> Result<DeblockCu> {
     Ok(cu)
 }
 
-// Each ISP CU covers at least two 4x4 luma cells. Stage its second
-// view in the unused tail of the same cell allocation. A u16 index
-// suffices even at MAX_CUS. Validate all views before swapping any.
-fn direct_isp(
-    luma: &mut Vec<DeblockCu>,
-    completed: u32,
-    cells: usize,
-    limit: usize,
-) -> Result<Vec<u16>> {
-    if limit == 0 {
-        return Ok(Vec::new());
-    }
-    let split = luma
-        .iter()
-        .enumerate()
-        .filter(|(_, cu)| cu.tb_split.is_some());
-    let count = split.clone().count();
-    let visible = luma.len();
-    if count > limit || count > cells.min(luma.capacity()).saturating_sub(visible) {
+// Use only the tail slots reserved by actual ISP leaves. A u16
+// index suffices even at MAX_CUS. Validate all views before swapping
+// any live record. make_contiguous never allocates a second buffer.
+fn direct_isp(direct: &mut Direct, completed: u32) -> Result<Vec<u16>> {
+    let visible = direct.records.len();
+    if visible > crate::decode::deblocking::MAX_CUS
+        || direct.splits > direct.records.capacity() - visible
+    {
         return Err(DecodeError::Limit);
     }
-    let mut indices = Vec::with_capacity(count);
-    for (index, _) in split {
-        indices.push(u16::try_from(index).map_err(|_| DecodeError::Limit)?);
-    }
-    for &index in &indices {
-        match vertical_luma(luma[usize::from(index)], completed) {
-            Ok(cu) => luma.push(cu),
+    let mut indices = Vec::with_capacity(direct.splits);
+    for index in direct.chroma..visible {
+        let cu = direct.records[index];
+        if cu.tb_split.is_none() {
+            continue;
+        }
+        if indices.len() == direct.splits {
+            direct.records.truncate(visible);
+            return Err(DecodeError::InconsistentPicture);
+        }
+        let view = match vertical_luma(cu, completed) {
+            Ok(cu) => cu,
             Err(error) => {
-                luma.truncate(visible);
+                direct.records.truncate(visible);
                 return Err(error);
             }
-        }
+        };
+        indices.push((index - direct.chroma) as u16);
+        direct.records.push_back(view);
     }
-    let (active, saved) = luma.split_at_mut(visible);
+    if indices.len() != direct.splits {
+        direct.records.truncate(visible);
+        return Err(DecodeError::InconsistentPicture);
+    }
+    let (active, saved) = direct.records.make_contiguous().split_at_mut(visible);
+    let (chroma, luma) = active.split_at_mut(direct.chroma);
     for (&index, cu) in indices.iter().zip(saved) {
-        std::mem::swap(&mut active[usize::from(index)], cu);
+        std::mem::swap(&mut luma[usize::from(index)], cu);
     }
+    chroma.reverse();
     Ok(indices)
 }
 
@@ -307,14 +338,14 @@ impl TileEdges {
         self.above = Vec::new();
         self.needs_filter = true;
         let (raw, direct) = match limits {
-            ColumnLimits::Intra { luma, chroma, .. } => (
+            ColumnLimits::Intra { capacity, .. } => (
                 0,
-                Components {
-                    luma: Vec::with_capacity(luma),
-                    chroma: Vec::with_capacity(chroma),
+                Direct {
+                    records: VecDeque::with_capacity(capacity),
+                    ..Direct::default()
                 },
             ),
-            ColumnLimits::Projected { raw, .. } => (raw, Components::default()),
+            ColumnLimits::Projected { raw, .. } => (raw, Direct::default()),
         };
         self.projected = ProjectedTiles {
             cus: Vec::with_capacity(raw),
@@ -372,22 +403,23 @@ impl TileEdges {
         let mut rows = vec![0; (self.height / CELL) as usize];
         let mut temporary;
         let mut indices = Vec::new();
-        let (planes, grid, isp) = match window.limits {
-            ColumnLimits::Intra {
-                luma: cells, isp, ..
-            } => {
-                let planes = &mut window.direct;
-                if planes.luma.is_empty() || planes.chroma.is_empty() || !records.cus.is_empty() {
+        let (luma, chroma, saved, grid, isp) = match window.limits {
+            ColumnLimits::Intra { .. } => {
+                let direct = &mut window.direct;
+                let visible = direct.records.len();
+                if direct.chroma == 0 || direct.chroma >= visible || !records.cus.is_empty() {
                     return Err(DecodeError::InconsistentPicture);
                 }
-                for cu in planes.luma.iter().chain(&planes.chroma) {
+                for cu in &direct.records {
                     if cu.x + cu.w > width || cu.y + cu.h > self.height {
                         return Err(DecodeError::InconsistentPicture);
                     }
                     rows[(cu.y / CELL) as usize] = cu.y;
                 }
-                indices = direct_isp(&mut planes.luma, completed, cells, isp)?;
-                (planes, None, !indices.is_empty())
+                indices = direct_isp(direct, completed)?;
+                let (active, saved) = direct.records.make_contiguous().split_at_mut(visible);
+                let (chroma, luma) = active.split_at_mut(direct.chroma);
+                (luma, &*chroma, &*saved, None, !indices.is_empty())
             }
             ColumnLimits::Projected {
                 projected, motion, ..
@@ -400,16 +432,20 @@ impl TileEdges {
                 let (views, grid, isp) =
                     records.project_pair(pair, completed, projected, motion, &mut rows)?;
                 temporary = views;
-                (&mut temporary, grid, isp)
+                (
+                    temporary.luma.as_mut_slice(),
+                    temporary.chroma.as_slice(),
+                    &[][..],
+                    grid,
+                    isp,
+                )
             }
         };
-        let visible = planes.luma.len() - indices.len();
-        let (luma, saved) = planes.luma.split_at_mut(visible);
         let originals = indices
             .iter()
             .map(|&index| usize::from(index))
             .zip(saved.iter().copied());
-        let chroma = (!planes.chroma.is_empty()).then_some(planes.chroma.as_slice());
+        let chroma = (!chroma.is_empty()).then_some(chroma);
         // The exposed P-side transform may be narrower than one
         // 4x4 cell. Its leading edge also belongs to the completed
         // column. Keep the original chroma blocks on their own grid.
@@ -476,7 +512,6 @@ impl TileEdges {
         for (index, cu) in originals {
             luma[index] = cu;
         }
-        planes.luma.truncate(visible);
         scratch.luma.width = frame.luma.width;
         scratch.cb.width = frame.cb.width;
         scratch.cr.width = frame.cr.width;
@@ -580,8 +615,9 @@ mod tests {
         };
         let mut edges = TileEdges::new(128, 64);
         edges.start_columns(ColumnLimits::Intra {
+            capacity: 6,
             luma: 4,
-            chroma: 2,
+            chroma: 3,
             isp: 2,
         });
         let records = &mut edges.projected;
@@ -596,40 +632,68 @@ mod tests {
         for cu in [left, right] {
             records.push_column(TreeType::SingleTree, cu, &[]).unwrap();
         }
+        // Both backup slots are already charged. A chroma leaf fits
+        // the component limit, but cannot take either reserved slot.
+        assert!(matches!(
+            records.push_column(
+                TreeType::DualTreeChroma,
+                DeblockCu {
+                    tb_split: None,
+                    ..left
+                },
+                &[]
+            ),
+            Err(DecodeError::Limit)
+        ));
         let direct = &mut records.columns.as_mut().unwrap().direct;
-        assert!(direct.chroma.iter().all(|cu| cu.tb_split.is_none()));
-        let luma = &mut direct.luma;
-        let capacity = luma.capacity();
-        assert!(matches!(
-            direct_isp(luma, 64, 4, 1),
-            Err(DecodeError::Limit)
-        ));
-        assert!(matches!(
-            direct_isp(luma, 64, 3, 2),
-            Err(DecodeError::Limit)
-        ));
-        luma[1].tb_split = Some(TbSplit {
+        let capacity = direct.records.capacity();
+        assert_eq!(
+            (direct.records.len(), direct.chroma, direct.splits),
+            (4, 2, 2)
+        );
+        assert!(
+            direct
+                .records
+                .iter()
+                .take(2)
+                .all(|cu| cu.tb_split.is_none())
+        );
+        direct.records[3].tb_split = Some(TbSplit {
             luma_only: false,
             ..split
         });
         assert!(matches!(
-            direct_isp(luma, 64, 4, 2),
+            direct_isp(direct, 64),
             Err(DecodeError::InconsistentPicture)
         ));
+        assert_eq!(direct.records.len(), 4);
         assert_eq!(
-            (luma[0].x, luma[0].w, luma[0].tb_split),
+            (
+                direct.records[2].x,
+                direct.records[2].w,
+                direct.records[2].tb_split
+            ),
             (56, 8, Some(split))
         );
-        luma[1] = right;
-        assert_eq!(luma.len(), 2);
-        let indices = direct_isp(luma, 64, 4, 2).unwrap();
-        assert_eq!(luma.capacity(), capacity);
+        direct.records[3] = right;
+        let indices = direct_isp(direct, 64).unwrap();
+        assert_eq!(direct.records.capacity(), capacity);
         assert_eq!(indices, [0, 1]);
-        let (luma, saved) = luma.split_at(2);
+        let (active, saved) = direct.records.make_contiguous().split_at_mut(4);
+        let (chroma, luma) = active.split_at_mut(2);
+        assert_eq!((chroma[0].x, chroma[1].x), (56, 64));
         assert_eq!((luma[0].x, luma[0].w, luma[0].tu_y_coded), (60, 4, true));
         assert!(luma.iter().all(|cu| cu.tb_split.is_none()));
         assert_eq!(saved[0].tb_split, Some(split));
         assert_eq!(horizontal_luma(saved[1]).tb_split, right.tb_split);
+        luma.copy_from_slice(saved);
+        direct.advance(64);
+        assert_eq!(
+            (direct.records.len(), direct.chroma, direct.splits),
+            (2, 1, 1)
+        );
+        assert!(direct.records.iter().all(|cu| cu.x == 0));
+        assert_eq!(direct.records[1].tb_split, right.tb_split);
     }
 
     #[test]
@@ -654,9 +718,10 @@ mod tests {
             ..Default::default()
         };
         let units = [first.clone(), InterTu { x: 32, ..first }];
-        for (luma, chroma) in [(3, 4), (4, 3)] {
+        for (luma, chroma, capacity) in [(3, 4, 7), (4, 3, 7), (4, 4, 7)] {
             let mut edges = TileEdges::new(128, 64);
             edges.start_columns(ColumnLimits::Intra {
+                capacity,
                 luma,
                 chroma,
                 isp: 0,
@@ -691,10 +756,11 @@ mod tests {
                 (0, 0, 0)
             );
             let direct = &records.columns.as_ref().unwrap().direct;
-            for plane in [&direct.luma, &direct.chroma] {
-                assert_eq!(plane.len(), 2);
-                assert_eq!((plane[0].x, plane[1].x), (0, 32));
-            }
+            assert_eq!(direct.chroma, 2);
+            assert_eq!(
+                direct.records.iter().map(|cu| cu.x).collect::<Vec<_>>(),
+                [32, 0, 0, 32]
+            );
         }
     }
 }

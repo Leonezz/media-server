@@ -1094,3 +1094,66 @@ fn split_and_unsplit_luma_share_the_same_column_storage() {
         "byte_alignment_bit_equal_to_zero",
     );
 }
+
+const SPARSE: &[u8] = include_bytes!("../../../vtm-wpp-slices-joint128-sparse.vvc");
+const SPARSE_HASH: &str = "0bf36f580e9db55487df7ffbfd0c1bda68df7ffaec0fcac19c4206c21cf012c1";
+
+#[test]
+fn sparse_joint_columns_over_the_worst_case_limit_use_their_actual_records() {
+    // VTM 24.0, 280x2568. The native fallback lost reconstructed
+    // neighbours inside 128x128 CUs in the middle column. Remove the
+    // suffix DPH as well: the same traversal must prove the result.
+    assert_eq!(&SPARSE[3915..3920], &[0, 0, 1, 0, 0xc1]);
+    for stream in [SPARSE, &SPARSE[..3915]] {
+        let frame = &assemble(stream)[0];
+        let batch = VvcOutputOrder::default().observe(frame, ()).unwrap();
+        DecodeSupport::default().advance(frame, &batch).unwrap();
+        let pictures = alongside(stream, BUDGET);
+        let pic = &pictures[0];
+        assert_eq!(native_sha256(pic), SPARSE_HASH);
+        assert_eq!(
+            pic.hash_checks().count(),
+            usize::from(stream.len() == SPARSE.len())
+        );
+        assert_eq!(
+            trace_digest(&pictures, true),
+            "7f2b93f6a1291893e6ae32b16bf59ece70941f4259bcd5c7d22991cfeb1a220d"
+        );
+        let map = pic.block_map().unwrap();
+        assert_eq!(map.units().len(), 499);
+        assert_eq!(map.at(279, 2567).unwrap().ctu_address, 62);
+        let large = map.at(128, 128).unwrap();
+        assert_eq!((large.rect.width, large.rect.height), (128, 128));
+    }
+    check_termination(
+        SPARSE,
+        0,
+        3888,
+        "VVC slice 2, CABAC subset 19 at slice data RBSP byte 398, local CTU row 19",
+        "byte_alignment_bit_equal_to_one",
+    );
+}
+
+#[test]
+fn a_dense_window_stops_before_allocating_an_extra_record_and_can_restart() {
+    // VTM 24.0, 264x3136, QP 22, MinQTISlice 4. The first pair of
+    // columns exceeds the 60,518 remaining slots after grid charges.
+    let dense = include_bytes!("../../../vtm-wpp-slices-joint128-dense.vvc");
+    let frame = &assemble(dense)[0];
+    let restart = &assemble(&SPARSE[..3915])[0];
+    for (mut decoder, collect) in [
+        (Decoder::default(), true),
+        (Decoder::with_block_maps(1), true),
+        (Decoder::with_block_maps(4 * BUDGET), true),
+        (Decoder::with_block_maps(BUDGET), false),
+    ] {
+        let failed = if collect {
+            decoder.decode(frame)
+        } else {
+            decoder.decode_without_block_map(frame)
+        };
+        assert!(matches!(failed, Err(codec_vvc::decode::DecodeError::Limit)));
+        let pic = decoder.decode(restart).unwrap().unwrap();
+        assert_eq!(native_sha256(&pic), SPARSE_HASH);
+    }
+}
