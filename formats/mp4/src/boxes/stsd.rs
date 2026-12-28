@@ -2,7 +2,7 @@ use std::borrow::Cow;
 
 #[cfg(feature = "av2")]
 mod av2;
-mod prores;
+mod quicktime;
 mod wave;
 
 #[cfg(feature = "av2")]
@@ -11,7 +11,7 @@ pub use av2::{
     CmafAv2Sequence, InBandAv2CodecConfigurationBox, OutOfBandAv2CodecConfigurationBox,
     PixelChannelId, PixelSubsampling,
 };
-pub use prores::{ProResSampleEntryKind, QuickTimeImageDescription};
+pub use quicktime::{ProResSampleEntryKind, QuickTimeImageDescription, QuickTimeVideoKind};
 
 use bytes::{Buf, Bytes, BytesMut};
 use wire_codec::{
@@ -1035,8 +1035,8 @@ impl VvcSampleEntryKind {
     doc = "Optional null-terminated list of auxiliary MIME types inside an `stpp` subtitle sample entry."
 )]
 pub enum SampleEntry {
-    ProRes {
-        kind: ProResSampleEntryKind,
+    QuickTimeVideo {
+        kind: QuickTimeVideoKind,
         visual: VisualSampleEntryHeader,
         quicktime: QuickTimeImageDescription,
         pasp: Option<PixelAspectRatioBox>,
@@ -1186,14 +1186,14 @@ impl SampleEntry {
         entry_header_size: u64,
     ) -> Mp4FormatResult<Self> {
         let f = &Self::F;
-        if let Some(kind) = ProResSampleEntryKind::from_fourcc(format) {
+        if let Some(kind) = QuickTimeVideoKind::from_fourcc(format) {
             let mut quicktime = QuickTimeImageDescription::default();
             let visual = c.scope(f.visual, |c| {
                 VisualSampleEntryHeader::read_visual(c, Some(&mut quicktime))
             })?;
             let mut children = VisualChildren::default();
             children.read(c, format, VisualEntry::QuickTime(&mut quicktime))?;
-            return Ok(Self::ProRes {
+            return Ok(Self::QuickTimeVideo {
                 kind,
                 visual,
                 quicktime,
@@ -1584,7 +1584,7 @@ impl SampleEntry {
     /// One-based index into the owning track's data reference table.
     pub fn data_reference_index(&self) -> u16 {
         match self {
-            Self::ProRes { visual, .. }
+            Self::QuickTimeVideo { visual, .. }
             | Self::Avc { visual, .. }
             | Self::Hevc { visual, .. }
             | Self::Vvc { visual, .. }
@@ -1646,7 +1646,7 @@ impl SampleEntry {
     pub fn format(&self) -> FourCC {
         match self {
             Self::Avc { kind, .. } => kind.fourcc(),
-            Self::ProRes { kind, .. } => kind.fourcc(),
+            Self::QuickTimeVideo { kind, .. } => kind.fourcc(),
             Self::Eac3 { .. } => FourCC::EC_3,
             Self::Hevc { kind, .. } => kind.fourcc(),
             Self::Vvc { kind, .. } => kind.fourcc(),
@@ -1694,7 +1694,7 @@ impl SampleEntry {
         self.validate_sampling_rate()?;
         let mut body = BytesMut::with_capacity(128);
         match self {
-            Self::ProRes {
+            Self::QuickTimeVideo {
                 visual,
                 quicktime,
                 pasp,

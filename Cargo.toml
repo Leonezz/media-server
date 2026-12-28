@@ -213,6 +213,7 @@ codec-h264 = { path = "codec/h264" }
 codec-h26x = { path = "codec/h26x" }
 codec-video-metadata = { path = "codec/video-metadata" }
 codec-opus = { path = "codec/opus" }
+codec-jpeg = { path = "codec/jpeg" }
 codec-prores = { path = "codec/prores" }
 codec-vp8 = { path = "codec/vp8" }
 codec-vp9 = { path = "codec/vp9" }

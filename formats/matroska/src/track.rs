@@ -10,6 +10,9 @@ use crate::{Result, fields::*};
 /// the NAL length field in a stored frame.
 pub const VVC_CODEC_ID: &str = "V_MPEGI/ISO/VVC";
 
+/// draft-ietf-cellar-codec-22 §3.3.8. JPEG pictures require no CodecPrivate.
+pub const MJPEG_CODEC_ID: &str = "V_MJPEG";
+
 const TRACK_NUMBER: u32 = 0xd7;
 const TRACK_UID: u32 = 0x73c5;
 const TRACK_TYPE: u32 = 0x83;

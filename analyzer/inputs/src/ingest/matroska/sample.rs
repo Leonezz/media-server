@@ -60,6 +60,7 @@ fn codec(track: &Track, prores: Option<ProResSampleEntryKind>) -> CodecKind {
         (1, "V_MPEGH/ISO/HEVC") => HEVC,
         (1, matroska_formats::VVC_CODEC_ID) => VVC,
         (1, "V_AV1") => AV1,
+        (1, matroska_formats::MJPEG_CODEC_ID) => MJPEG,
         (1, "V_PRORES") if prores.is_some() => PRORES,
         (1, "V_VP8") => VP8,
         (1, "V_VP9") => VP9,
@@ -184,6 +185,8 @@ pub(super) fn prepare(
                     "Preview requires a separate alpha bitstream",
                 ),
             ))
+        } else if let Some(binding) = draft.container_configs.video.get(&codec) {
+            binding.preview_limit(None)
         } else {
             None
         };

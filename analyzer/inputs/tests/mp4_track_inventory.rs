@@ -3717,16 +3717,128 @@ fn hevc_preview_follows_the_slice_pps_instead_of_the_first_array_entry() {
     }
 }
 
+fn quicktime_movie(
+    entry: SampleEntry,
+    handler: HandlerType,
+    samples: &[&[u8]],
+) -> analyzer_inputs::AnalysisSession {
+    let SampleEntry::QuickTimeVideo { visual, .. } = &entry else {
+        panic!()
+    };
+    let payload = samples.concat();
+    let sizes = samples.iter().map(|s| s.len() as u32).collect();
+    let duration = 40 * samples.len() as u64;
+    let mut movie = MovieBox {
+        mvhd: MovieHeaderBox {
+            next_track_id: 2,
+            ..Default::default()
+        },
+        tracks: vec![make_track(
+            TrackHeaderBox::default_video(1, visual.width, visual.height, duration),
+            handler,
+            "QuickTime Video",
+            *b"und",
+            1000,
+            duration,
+            single_stbl(entry, sizes, 40, 0),
+        )],
+        mvex: None,
+        udta: None,
+        meta: None,
+        pssh: Vec::new(),
+    };
+    let start = build_mp4(&movie, &payload).len() - payload.len();
+    movie.tracks[0].mdia.minf.stbl.stco.offsets[0] = start as u64;
+    analyzer_inputs::Inputs::from_bytes("movie.mov", build_mp4(&movie, &payload), None).unwrap()
+}
+
+#[test]
+fn mjpeg_samples_keep_their_own_extent_through_truncation_and_extra_images() {
+    use mp4_formats::boxes::QuickTimeVideoKind;
+    let sample = include_bytes!("../../../codec/jpeg/tests/data/sequential_422.jpg").as_slice();
+    let entry = SampleEntry::QuickTimeVideo {
+        kind: QuickTimeVideoKind::Jpeg,
+        visual: VisualSampleEntryHeader::new(19, 11),
+        quicktime: Default::default(),
+        pasp: None,
+        btrt: None,
+        visual_ext: Default::default(),
+    };
+    let double = [sample, sample].concat();
+    let samples = [&sample[..sample.len() - 2], double.as_slice(), sample];
+    let s = quicktime_movie(entry.clone(), HandlerType::Video, &samples);
+    let t = &s.tracks[0];
+    assert_eq!(t.codec, analyzer_inputs::codecs::MJPEG);
+    assert!(t.decoder_config.is_none());
+    assert_eq!(s.frames.len(), 3);
+    let caps = s.track_capabilities(t.id).unwrap();
+    assert!(
+        caps.demux_supported && caps.indexed && caps.syntax_inspectable,
+        "{caps:?}"
+    );
+    assert!(!caps.preview_compatible);
+    assert!(matches!(
+        caps.reason,
+        Some(TrackCapabilityReason::NoPreviewDecoder { .. })
+    ));
+    for (i, raw) in samples.into_iter().enumerate() {
+        let f = &s.frames[i];
+        assert_eq!(f.is_corrupted, i != 2);
+        assert_eq!(f.pts_ms, (i * 40) as i64);
+        assert_eq!(s.source.slice(f.payload_range.clone()).unwrap(), raw);
+        assert_eq!(
+            s.presentation().displays_for_record(f.id).count(),
+            usize::from(i == 2)
+        );
+        let desc = s.mp4_description(f.id).unwrap();
+        assert_eq!(desc.status, Mp4DescriptionStatus::Supported);
+        assert_eq!(desc.format, *b"jpeg");
+        assert!(desc.record.is_none());
+        let units = s.sub_units_of(f.id);
+        assert_eq!(units.len(), 1);
+        let unit = units[0];
+        assert_eq!(unit.byte_range, f.payload_range);
+        let stack = s.resolve_lineage(EntityAnchor::SubUnit(unit.id));
+        let inspect = inspect_lineage_node(&s, stack.active_node().unwrap()).unwrap();
+        assert_eq!(inspect.error_message.is_some(), i != 2);
+        let width = inspect.tree.find_by_path("segment[4].body.width").unwrap();
+        assert_eq!(width.span.byte_range(), 165..167);
+        assert_eq!(width.value, wire_codec::SyntaxValue::UInt(19));
+    }
+    assert_eq!(s.frames[2].kind, FrameKind::VideoKey);
+    assert!(!s.frames[2].is_error_propagated);
+    assert!(
+        !s.diagnostics
+            .iter()
+            .any(|d| d.code == "MISSING_DECODER_CONFIG")
+    );
+    let wrong = quicktime_movie(entry.clone(), HandlerType::Audio, &[sample]);
+    assert!(wrong.frames.iter().all(|f| f.kind == FrameKind::Unit));
+    let mut foreign = entry;
+    let SampleEntry::QuickTimeVideo { visual, .. } = &mut foreign else {
+        panic!()
+    };
+    visual.data_reference_index = 2;
+    let remote = quicktime_movie(foreign, HandlerType::Video, &[sample]);
+    assert_eq!(
+        remote.mp4_descriptions(TrackId(0))[0].status,
+        Mp4DescriptionStatus::NonLocal
+    );
+    assert!(remote.frames.is_empty());
+}
+
 #[test]
 fn prores_uses_frame_headers_without_synthesizing_a_configuration_or_hiding_a_damaged_picture() {
-    use mp4_formats::boxes::{ColourInformationBox, ColourType, ProResSampleEntryKind};
+    use mp4_formats::boxes::{
+        ColourInformationBox, ColourType, ProResSampleEntryKind, QuickTimeVideoKind,
+    };
     let sample: &[u8] = &[
         0, 0, 0, 50, b'i', b'c', b'p', b'f', 0, 20, 0, 0, b't', b'e', b's', b't', 0, 16, 0, 16,
         0x80, 0x13, 1, 1, 1, 0, 0, 0, 0x40, 0, 0, 0, 22, 0, 1, 0x30, 0, 12, 0x30, 5, 0, 2, 0, 2,
         0x82, 0x30, 0x82, 0, 0x82, 0,
     ];
-    let entry = SampleEntry::ProRes {
-        kind: ProResSampleEntryKind::Apcn,
+    let entry = SampleEntry::QuickTimeVideo {
+        kind: QuickTimeVideoKind::ProRes(ProResSampleEntryKind::Apcn),
         visual: VisualSampleEntryHeader::new(16, 16),
         quicktime: Default::default(),
         pasp: None,
@@ -3742,31 +3854,7 @@ fn prores_uses_frame_headers_without_synthesizing_a_configuration_or_hiding_a_da
             ..Default::default()
         },
     };
-    let create = |entry, handler| {
-        let payload = [sample, &sample[..20], sample].concat();
-        let mut movie = MovieBox {
-            mvhd: MovieHeaderBox {
-                next_track_id: 2,
-                ..Default::default()
-            },
-            tracks: vec![make_track(
-                TrackHeaderBox::default_video(1, 16, 16, 120),
-                handler,
-                "ProRes",
-                *b"und",
-                1000,
-                120,
-                single_stbl(entry, vec![50, 20, 50], 40, 0),
-            )],
-            mvex: None,
-            udta: None,
-            meta: None,
-            pssh: Vec::new(),
-        };
-        let start = build_mp4(&movie, &payload).len() - payload.len();
-        movie.tracks[0].mdia.minf.stbl.stco.offsets[0] = start as u64;
-        analyzer_inputs::Inputs::from_bytes("movie.mov", build_mp4(&movie, &payload), None).unwrap()
-    };
+    let create = |entry, handler| quicktime_movie(entry, handler, &[sample, &sample[..20], sample]);
     let s = create(entry.clone(), HandlerType::Video);
     let t = &s.tracks[0];
     assert_eq!(t.codec.short_name(), "ProRes");
@@ -3811,7 +3899,7 @@ fn prores_uses_frame_headers_without_synthesizing_a_configuration_or_hiding_a_da
     let wrong = create(entry.clone(), HandlerType::Audio);
     assert!(wrong.frames.iter().all(|f| f.kind == FrameKind::Unit));
     let mut foreign = entry;
-    let SampleEntry::ProRes { visual, .. } = &mut foreign else {
+    let SampleEntry::QuickTimeVideo { visual, .. } = &mut foreign else {
         unreachable!()
     };
     visual.data_reference_index = 2;

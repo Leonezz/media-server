@@ -114,6 +114,7 @@ impl FourCC {
     pub const DAC3: Self = Self(*b"dac3");
     pub const EC_3: Self = Self(*b"ec-3");
     pub const DEC3: Self = Self(*b"dec3");
+    pub const JPEG: Self = Self(*b"jpeg");
     pub const APCO: Self = Self(*b"apco");
     pub const APCS: Self = Self(*b"apcs");
     pub const APCN: Self = Self(*b"apcn");

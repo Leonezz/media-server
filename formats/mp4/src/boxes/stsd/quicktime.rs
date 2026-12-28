@@ -1,5 +1,5 @@
-//! QuickTime image descriptions carried by the six conventional ProRes
-//! sample entries. ProRes RAW has a different bitstream and remains opaque.
+//! QuickTime image descriptions for JPEG and the six conventional ProRes
+//! formats. Motion JPEG A/B and ProRes RAW have different sample layouts.
 use crate::{
     errors::{Mp4FormatError, Mp4FormatResult},
     fourcc::FourCC,
@@ -7,6 +7,29 @@ use crate::{
 };
 use bytes::Bytes;
 use wire_codec::{ByteCursor, ByteWriter, InspectLabel, WireSchema};
+
+/// Entries with an ImageDescription and no required decoder-record box.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum QuickTimeVideoKind {
+    Jpeg,
+    ProRes(ProResSampleEntryKind),
+}
+
+impl QuickTimeVideoKind {
+    pub fn from_fourcc(format: FourCC) -> Option<Self> {
+        match format {
+            FourCC::JPEG => Some(Self::Jpeg),
+            _ => ProResSampleEntryKind::from_fourcc(format).map(Self::ProRes),
+        }
+    }
+
+    pub const fn fourcc(self) -> FourCC {
+        match self {
+            Self::Jpeg => FourCC::JPEG,
+            Self::ProRes(kind) => kind.fourcc(),
+        }
+    }
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, InspectLabel)]
 pub enum ProResSampleEntryKind {
@@ -45,7 +68,7 @@ impl ProResSampleEntryKind {
 
 /// Supplementary fields in a QuickTime image description. ISO visual
 /// sample entries reserve the same header positions. The optional global
-/// header is encoder-specific and is not a ProRes decoder configuration.
+/// header is preserved without assuming a particular codec grammar.
 #[derive(Debug, Clone, PartialEq, Eq, WireSchema)]
 #[wire(spec = media_standards::QTFF)]
 pub struct QuickTimeImageDescription {

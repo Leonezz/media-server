@@ -33,6 +33,7 @@ pub mod targets {
     pub const AV1_OBU: InspectTarget = InspectTarget::named("Av1Obu");
     pub const AV2_OBU: InspectTarget = InspectTarget::named("Av2Obu");
     pub const AV1_SEQUENCE_HEADER: InspectTarget = InspectTarget::named("Av1SequenceHeader");
+    pub const JPEG_IMAGE: InspectTarget = InspectTarget::named("JpegImage");
     pub const PRORES_FRAME: InspectTarget = InspectTarget::named("ProResFrame");
     pub const PRORES_BODY: InspectTarget = InspectTarget::named("ProResBody");
     pub const VP8_FRAME: InspectTarget = InspectTarget::named("Vp8Frame");
@@ -111,6 +112,7 @@ pub mod units {
     /// Bytes retained after reaching the per-record unit inspection limit.
     pub const UNINSPECTED_TAIL: SubUnitKind = SubUnitKind::named("UninspectedTail");
     pub const AV1_SEQUENCE_HEADER: SubUnitKind = SubUnitKind::named("Av1SequenceHeader");
+    pub const JPEG_IMAGE: SubUnitKind = SubUnitKind::named("JpegImage");
     pub const PRORES_FRAME: SubUnitKind = SubUnitKind::named("ProResFrame");
     pub const VP8_FRAME: SubUnitKind = SubUnitKind::named("Vp8Frame");
     pub const VP9_FRAME: SubUnitKind = SubUnitKind::named("Vp9Frame");

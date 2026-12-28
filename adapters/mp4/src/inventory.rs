@@ -5,8 +5,8 @@ use std::ops::Range;
 use bytes::Bytes;
 use mp4_formats::{
     boxes::{
-        HandlerType, MovieBox, SampleEntry, SampleGroupDescriptionBox, TrackBox, TrackFragmentBox,
-        TrackHeaderFlags, VisualSampleEntryHeader,
+        HandlerType, MovieBox, QuickTimeVideoKind, SampleEntry, SampleGroupDescriptionBox,
+        TrackBox, TrackFragmentBox, TrackHeaderFlags, VisualSampleEntryHeader,
     },
     descriptors::ObjectTypeIndication,
     errors::{Mp4FormatError, Mp4FormatResult},
@@ -66,6 +66,7 @@ impl Mp4TrackFlags {
 /// Identified codec or sample entry classification without falsely inferring AAC from `mp4a`.
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub enum Mp4TrackCodec {
+    Mjpeg,
     ProRes,
     H264,
     Hevc,
@@ -84,6 +85,15 @@ pub enum Mp4TrackCodec {
         original_format: FourCC,
     },
     Unknown(String),
+}
+
+impl From<QuickTimeVideoKind> for Mp4TrackCodec {
+    fn from(kind: QuickTimeVideoKind) -> Self {
+        match kind {
+            QuickTimeVideoKind::Jpeg => Self::Mjpeg,
+            QuickTimeVideoKind::ProRes(_) => Self::ProRes,
+        }
+    }
 }
 
 /// Why a discovered MP4 track has no indexed media samples or cannot be played.
@@ -516,7 +526,7 @@ fn classify_sample_entry_codec(
     decoded: Option<&crate::errors::Mp4AdapterResult<DecodedTrackConfig>>,
 ) -> Mp4TrackCodec {
     match entry {
-        SampleEntry::ProRes { .. } => Mp4TrackCodec::ProRes,
+        SampleEntry::QuickTimeVideo { kind, .. } => (*kind).into(),
         SampleEntry::Eac3 { .. } => Mp4TrackCodec::Eac3,
         SampleEntry::Avc { .. } => Mp4TrackCodec::H264,
         SampleEntry::Hevc { .. } => Mp4TrackCodec::Hevc,
@@ -603,7 +613,7 @@ fn declared_track_duration_ticks(trak: &TrackBox, sample_count: u32) -> Option<u
 
 fn visual_header(entry: &SampleEntry) -> Option<&VisualSampleEntryHeader> {
     match entry {
-        SampleEntry::ProRes { visual, .. }
+        SampleEntry::QuickTimeVideo { visual, .. }
         | SampleEntry::Avc { visual, .. }
         | SampleEntry::Hevc { visual, .. }
         | SampleEntry::Vvc { visual, .. }
@@ -710,7 +720,7 @@ fn reason_for_entry_error(
                 fourcc: entry.format(),
             }
         }
-        SampleEntry::ProRes { .. }
+        SampleEntry::QuickTimeVideo { .. }
         | SampleEntry::Eac3 { .. }
         | SampleEntry::Vvc { .. }
         | SampleEntry::Av2 { .. }
