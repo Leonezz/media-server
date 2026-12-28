@@ -64,8 +64,8 @@ pub fn trace_native(
             break;
         }
         let mut batches = Batches::new();
-        for node in first..end {
-            let op = &graph.nodes[node].operations[0];
+        for (node, entry) in graph.nodes.iter().enumerate().skip(first) {
+            let op = &entry.operations[0];
             for (edge, read) in op.edges.iter().enumerate() {
                 if read.link == Link::DepthLimit {
                     batches.push(
