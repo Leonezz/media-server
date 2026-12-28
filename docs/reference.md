@@ -410,6 +410,7 @@ cargo build --release -p analyzer-cli --features tui,deep-analysis
 | `framing` | FLV 中 AVC、HEVC 样本的长度字段宽度、配置采纳记录和读取结果。用 `--declared-by` 反查实际使用某次声明的样本 |
 | `packets`、`transport`、`signaling` | 包与记录的关联、传输及信令元数据。传输事件使用独立编号。查询不输出报文正文 |
 | `transport` 中的 `rtp` | RTSP、WHEP 采集按输入单元 `unit` 记录序号跳跃、RTX 解封装和重排窗口的接纳结果。`packet_id` 指向原始输入包。`repaired_gap` 只表示缺口检测器的结果，实际参与组帧的记录见 `records` |
+| `transport` 中的 `delivery` | RTSP、WHEP 拉流以 `frame_seq` 关联帧来源和交付。每次 `submitted` 有独立 `submission`，与对应的 `flushed`、`flush_failed`、`flush_timed_out` 或 `flush_cancelled` 共用编号。`records` 的 `delivery_events` 可反查采集端实际接收的提交和刷新。仅 `offered` 不能证明已发送，仅 `submitted` 不能证明已刷新，`flushed` 只确认本地接收端 |
 | `pictures`、`displays` | 分别按重建和显示顺序列出，保留隐藏图像和重显示来源。需要轨道提供显示索引，例如 VP9 超帧。H.264 的参考关系可通过 `inspect` 查看 |
 | `gops`、`timing`、`issues` | 视频 GOP、时间轴与诊断事件。时间窗口命中任一成员就返回整组 GOP。到达时钟只使用真实采集时间，记录取最早关联包 |
 

@@ -656,6 +656,10 @@ impl<W: WireTap> WireTap for WhepCaptureTap<W> {
         self.0.wants_keylog()
     }
 
+    fn try_on_flush_cancelled(&mut self, now: Instant, frame_seq: u64, submission: u64) {
+        self.0.try_on_flush_cancelled(now, frame_seq, submission);
+    }
+
     fn on_event(&mut self, now: Instant, event: TapEvent) {
         let sanitized = match event {
             TapEvent::Signaling(TapSignalingEvent::HttpRawHead {

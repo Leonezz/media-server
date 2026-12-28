@@ -119,6 +119,40 @@ pub enum RtxSkip {
     Malformed,
 }
 
+/// A sink operation in one capture. A replay can have the same frame sequence
+/// and a different submission. Only a successful local flush confirms delivery.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
+pub struct DeliveryEvidence {
+    pub frame_seq: u64,
+    pub submission: Option<u64>,
+    pub step: DeliveryStep,
+    /// Actual media accepted by the capture sink for this submission.
+    pub record: Option<FrameId>,
+    /// Original contributors at offer time, even for a rejected offer.
+    /// A later replay can use the same frame sequence without another offer.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub source: Option<DeliverySource>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
+pub struct DeliverySource {
+    pub units: Vec<u64>,
+    pub missing_fragments: u16,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum DeliveryStep {
+    Offered,
+    OfferRejected,
+    SubmitFailed,
+    Submitted,
+    Flushed,
+    FlushFailed,
+    FlushTimedOut,
+    FlushCancelled,
+}
+
 /// Immutable queries belonging to exactly one published revision. Readers
 /// opt in to independent capabilities. No optional service is a prerequisite
 /// for navigating a track, its timestamps, diagnostics or original bytes.
@@ -182,6 +216,13 @@ pub trait SessionQueries: Any + Debug + Send + Sync {
     /// Runtime observations are absent from recordings without a receive tap.
     /// A packet can have several independent records and zero or more frames.
     fn rtp_evidence(&self, _record: TransportId) -> Option<&RtpEvidence> {
+        None
+    }
+    fn delivery_evidence(&self, _event: TransportId) -> Option<&DeliveryEvidence> {
+        None
+    }
+    /// Includes the submission and its observed flush outcome, if present.
+    fn delivery_events(&self, _record: FrameId) -> Option<&crate::SnapshotVec<TransportId>> {
         None
     }
     fn backlink_width(&self) -> Option<usize> {

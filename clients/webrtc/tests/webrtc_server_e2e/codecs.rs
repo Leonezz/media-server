@@ -7,8 +7,8 @@ use client_utils::{
     http::{HttpClientBackend, HttpClientConfig},
     sink::{ClientControl, SequencedMediaFrame, frame_channel},
     tap::{
-        MemoryTap, NoopTap, TapDir, TapEvent, TapHandshakeEvent, TapQosEvent, TapSignalingEvent,
-        TapTransportKind,
+        MemoryTap, NoopTap, TapDeliveryStep, TapDir, TapEvent, TapHandshakeEvent, TapQosEvent,
+        TapSignalingEvent, TapTransportKind,
     },
 };
 use codec_common::{audio::AudioCodecCommon, video::VideoCodecCommon};
@@ -150,17 +150,37 @@ pub(super) async fn run_multicodec_suite_on_backend<B: HttpClientBackend>(tag: &
             }
         )));
 
+        let vf = got_video.unwrap();
+        let (lineage, rx_units) = play_events
+            .iter()
+            .enumerate()
+            .find_map(|(index, (_, ev))| match ev {
+                TapEvent::Qos(TapQosEvent::FrameLineage {
+                    frame_seq, units, ..
+                }) if *frame_seq == vf.frame_seq => Some((index, units.len())),
+                _ => None,
+            })
+            .expect("lineage for the first received video frame");
+        let receipts: Vec<_> = play_events[lineage + 1..]
+            .iter()
+            .filter_map(|(_, event)| match event {
+                TapEvent::Qos(TapQosEvent::FrameDelivery {
+                    frame_seq,
+                    submission,
+                    step,
+                }) if *frame_seq == vf.frame_seq => Some((*step, *submission)),
+                _ => None,
+            })
+            .collect();
+        assert!(matches!(
+            receipts.as_slice(),
+            [
+                (TapDeliveryStep::Offered, None),
+                (TapDeliveryStep::Submitted, Some(id)),
+                (TapDeliveryStep::Flushed, Some(done))
+            ] if *id > 0 && id == done
+        ));
         if codec == VideoCodecCommon::AVC {
-            let vf = got_video.unwrap();
-            let rx_units = play_events
-                .iter()
-                .find_map(|(_, ev)| match ev {
-                    TapEvent::Qos(TapQosEvent::FrameLineage {
-                        frame_seq, units, ..
-                    }) if *frame_seq == vf.frame_seq => Some(units.len()),
-                    _ => None,
-                })
-                .expect("FrameLineage for fragmented H.264 IDR");
             assert!(rx_units > 32, "WHEP lost a batch of the 48 KiB IDR");
             assert!(
                 pub_events.iter().any(|(_, event)| matches!(

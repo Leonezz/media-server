@@ -435,8 +435,21 @@ impl Feed {
             }
             _ => input.cost(),
         };
-        let attempted_records = count.checked_add(samples);
-        let mut inbox = self.inbox.lock().unwrap();
+        self.push_locked(
+            &mut self.inbox.lock().unwrap(),
+            input,
+            bytes,
+            count.checked_add(samples),
+        )
+    }
+
+    fn push_locked(
+        &self,
+        inbox: &mut Inbox,
+        input: Input,
+        bytes: usize,
+        attempted_records: Option<usize>,
+    ) -> bool {
         if inbox.first_rejected.is_some() || inbox.outcome.is_some() {
             return false;
         }
@@ -528,6 +541,16 @@ impl WireTap for CaptureWriter {
         self.0.try_push(Input::HttpBody(now, kind, raw));
     }
 
+    fn try_on_flush_cancelled(&mut self, now: Instant, frame_seq: u64, submission: u64) {
+        if self.0.format != analyzer_inputs::formats::FLV
+            && let Ok(mut inbox) = self.0.inbox.try_lock()
+        {
+            let input = Input::Tap(now, TapEvent::flush_cancelled(frame_seq, submission));
+            let (bytes, count) = input.cost();
+            self.0.push_locked(&mut inbox, input, bytes, Some(count));
+        }
+    }
+
     fn on_event(&mut self, now: Instant, event: TapEvent) {
         // In a reconstructed FLV, the core's container index establishes exact
         // tag/frame links. Other clients need the separate correlation events.
@@ -536,6 +559,7 @@ impl WireTap for CaptureWriter {
                 || !matches!(
                     qos,
                     TapQosEvent::FrameLineage { .. }
+                        | TapQosEvent::FrameDelivery { .. }
                         | TapQosEvent::SequenceGap { .. }
                         | TapQosEvent::RtxRecovered { .. }
                         | TapQosEvent::RtxSkipped { .. }
@@ -1074,6 +1098,84 @@ where
 mod tests {
     use super::*;
     use media_core::MediaFrame;
+
+    #[test]
+    fn cancellation_skips_a_busy_inbox_and_respects_the_capture_budget() {
+        let limits = CaptureLimits {
+            max_bytes: 0,
+            max_records: 2,
+        };
+        let feed = Arc::new(Feed::new(analyzer_inputs::formats::RTSP, limits, 0));
+        let mut tap = CaptureWriter(feed.clone());
+        let now = Instant::now();
+        let held = feed.inbox.lock().unwrap();
+        let (tx, rx) = std::sync::mpsc::channel();
+        let worker = std::thread::spawn(move || {
+            tap.try_on_flush_cancelled(now, 7, 1);
+            tx.send(tap).unwrap();
+        });
+        let result = rx.recv_timeout(std::time::Duration::from_secs(5));
+        drop(held);
+        worker.join().unwrap();
+        let mut tap = result.expect("cancellation waited for the capture inbox");
+        tap.try_on_flush_cancelled(now, 8, 2);
+        tap.try_on_flush_cancelled(now, 9, 3);
+        let inbox = feed.inbox.lock().unwrap();
+        assert!(matches!(
+            inbox.pending.as_slice(),
+            [Input::Tap(
+                _,
+                TapEvent::Qos(TapQosEvent::FrameDelivery {
+                    frame_seq: 8,
+                    submission: Some(2),
+                    step: client_utils::tap::TapDeliveryStep::FlushCancelled,
+                })
+            )]
+        ));
+        assert_eq!(inbox.records, 2);
+        assert_eq!(
+            inbox.first_rejected.as_ref().unwrap().input,
+            CaptureInput::Qos
+        );
+    }
+
+    #[test]
+    fn a_capture_limit_after_submission_leaves_the_flush_unconfirmed() {
+        use client_utils::tap::TapDeliveryStep;
+        let limits = CaptureLimits {
+            max_bytes: 0,
+            max_records: 2,
+        };
+        let feed = Arc::new(Feed::new(analyzer_inputs::formats::RTSP, limits, 0));
+        let mut tap = CaptureWriter(feed.clone());
+        let now = Instant::now();
+        for step in [TapDeliveryStep::Submitted, TapDeliveryStep::Flushed] {
+            tap.on_event(
+                now,
+                TapEvent::Qos(TapQosEvent::FrameDelivery {
+                    frame_seq: 8,
+                    submission: Some(1),
+                    step,
+                }),
+            );
+        }
+        let mut inbox = feed.inbox.lock().unwrap();
+        let boundary = inbox.boundary(limits);
+        assert_eq!(boundary.accepted_inputs, 1);
+        assert_eq!(boundary.first_rejected.unwrap().input, CaptureInput::Qos);
+        let mut acc = LiveSessionAccumulator::new("rtp", analyzer_inputs::formats::RTSP);
+        for input in std::mem::take(&mut inbox.pending) {
+            input.apply(&mut acc, Some(now));
+        }
+        let session = acc.snapshot().unwrap();
+        assert_eq!(session.transport.len(), 1);
+        let event = session
+            .queries()
+            .delivery_evidence(session.transport[0].id)
+            .unwrap();
+        assert_eq!(event.step, analyzer_core::DeliveryStep::Submitted);
+        assert_eq!(event.record, None);
+    }
 
     #[test]
     fn rtp_evidence_charges_each_input_link_before_admission_and_omits_feedback_text() {
