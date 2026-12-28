@@ -36,6 +36,7 @@ type Result<T> = std::result::Result<T, DecodeError>;
 pub(in crate::decode) enum Expected {
     Translation(MvField),
     Subblocks(subblock::Grid),
+    Geometric(temporal::Geometric),
 }
 
 pub(in crate::decode) enum Projection<'a> {
@@ -273,6 +274,7 @@ impl<'a> Sampler<'a> {
             return Ok(());
         }
         let expected = match expected {
+            Some(Expected::Geometric(geometry)) => return geometry.verify(walker, info),
             Some(Expected::Subblocks(grid)) => {
                 grid.verify(walker.motion_field(), &walker.hmvp_table().entries, rect)?;
                 let Some(filter) = grid.prediction else {

@@ -6,7 +6,7 @@ use codec_vvc::{
         VvcAccessUnitSplitter, VvcLayerSurvey, VvcLayeredAccessUnit, VvcLayeredAccessUnitAssembler,
         VvcOlsSelection,
     },
-    decode::{LayeredDecodeError, LayeredDecodeSupport, LayeredDecoder},
+    decode::{BlockMap, LayeredDecodeError, LayeredDecodeSupport, LayeredDecoder},
     output::VvcLayeredOutputOrder,
 };
 
@@ -19,6 +19,15 @@ const ILRP: &[u8] = include_bytes!("../vtm-ilrp.vvc");
 const CHAIN: &[u8] = include_bytes!("../vtm-ilrp-chain.vvc");
 const CHAIN_MULTI: &[u8] = include_bytes!("../vtm-ilrp-chain-multi.vvc");
 const CHAIN_COL: &[u8] = include_bytes!("../vtm-ilrp-chain-col.vvc");
+// Same OLS. QP 34, phase-shifted quadrants, 64² merge regions on
+// layer 3. The middle layer's pairwise averages include −5/16 and
+// 9/16. QP 27 uses a vertical shear and allows affine and SbTMVP.
+const CHAIN_SBCOL: &[u8] = include_bytes!("../vtm-ilrp-chain-sbcol.vvc");
+const CHAIN_AFFINE: &[u8] = include_bytes!("../vtm-ilrp-chain-affine.vvc");
+const CHAIN_LOWER: [&str; 2] = [
+    "0db981f9b4189d89761da697204be77b29a4fc85cb9936e9f6c7c9ecf83ee25b",
+    "f6960ad7f48ae23fb5c7e88ef29d61137f7180043f2c5c4c4467efdbba434e04",
+];
 // VTM 24.0, same OLS, QP 36. With affine, SbTMVP, CIIP, GPM,
 // MMVD, DMVR, BDOF and ALF off, layer 3 selects L1[0]. At POC > 0
 // that slot is local in the first stream. The second uses an explicit
@@ -626,8 +635,8 @@ fn a_dependent_ilrp_reads_the_middle_picture_in_this_au_on_both_lists() {
     assert_eq!(
         hashes.map(|h| format!("{:x}", h.finalize())),
         [
-            "0db981f9b4189d89761da697204be77b29a4fc85cb9936e9f6c7c9ecf83ee25b",
-            "f6960ad7f48ae23fb5c7e88ef29d61137f7180043f2c5c4c4467efdbba434e04",
+            CHAIN_LOWER[0],
+            CHAIN_LOWER[1],
             "cdc829ca5a5dbb2723e953bf5c7302d2644dcb8e32cabbd97e3c0c6a65020771",
         ]
     );
@@ -635,7 +644,7 @@ fn a_dependent_ilrp_reads_the_middle_picture_in_this_au_on_both_lists() {
 
 #[test]
 fn dependent_colpic_uses_the_signalled_slot_and_both_direct_layer_bindings() {
-    for data in [CHAIN_TMVP, CHAIN_LISTS] {
+    for data in [CHAIN_TMVP, CHAIN_LISTS, CHAIN_COL, CHAIN_SBCOL] {
         let aus = projected(data);
         let mut order = VvcLayeredOutputOrder::default();
         let mut support = LayeredDecodeSupport::default();
@@ -655,11 +664,28 @@ fn dependent_colpic_uses_the_signalled_slot_and_both_direct_layer_bindings() {
                 refs.collocated.unwrap().id(),
                 Some(if local { ids[2] - 3 } else { ids[1] })
             );
+            let all_ilrp = data == CHAIN_COL || data == CHAIN_SBCOL;
             assert_eq!(
-                middle.lists[0][usize::from(i > 0)].source.id(),
+                middle.lists[0][usize::from(!all_ilrp && i > 0)].source.id(),
                 Some(ids[0])
             );
-            if i == 1 {
+            if all_ilrp {
+                // Both upper slots point to the same middle PU. Its own
+                // zero-distance ILRP has a different physical identity.
+                for list in &refs.lists {
+                    assert_eq!(list.len(), 1);
+                    assert!(list[0].active);
+                    assert_eq!(list[0].source.id(), Some(ids[1]));
+                }
+                let mut wrong = batches.clone();
+                let r = &mut wrong[2].batch.references[0];
+                r.collocated = Some(middle.lists[0][0].source);
+                r.lists[1][0].source = r.collocated.unwrap();
+                assert!(matches!(
+                    support.clone().advance(au, &wrong),
+                    Err(DecodeError::MissingReference)
+                ));
+            } else if i == 1 {
                 // L0[0] and L1[0] differ only in the explicit RPL. Both
                 // local and inter-layer sources are active in both streams.
                 assert_eq!(refs.lists[0][0].source.id(), Some(ids[2] - 3));
@@ -702,14 +728,33 @@ fn without_suffix_sei(data: &[u8]) -> Vec<VvcLayeredAccessUnit> {
 
 #[test]
 fn dependent_temporal_motion_matches_vtm_with_or_without_the_collocated_map() {
-    for (data, upper_hash) in [
+    let mixed = [
+        "8ed91eb9c14b03068440e0b240711a4a39e973860bf89717e02f058c03f369f7",
+        "27bcfc48bf6a2e0c848fc6d12acb12e2da79e67041a68a1fa42a95e0cf7d24c5",
+    ];
+    for (data, [base_hash, middle_hash], upper_hash) in [
         (
             CHAIN_TMVP,
+            mixed,
             "5a1ec2a8cf91f033b185d07dc0a14e906d5868ed9a39eb98a305cd5abdc4672b",
         ),
         (
             CHAIN_LISTS,
+            mixed,
             "a6bb957eb7b475a9398b95b142211028c0b51109441dc9e529a607fe98ac5648",
+        ),
+        (
+            CHAIN_COL,
+            CHAIN_LOWER,
+            "2e6ecbd9099bfc9365fbeb530635b41a608c7dd75690ef11b68940367753cd08",
+        ),
+        (
+            CHAIN_SBCOL,
+            [
+                "82895998e01ba4051f320ad3fcbd1848ae9665ffff5089245ce91f984fd9e15f",
+                "c5dbeea0fbdb860dd02b2b2ca4848492fc2d3e19bf3307f084028feb627f6595",
+            ],
+            "6f4bbad31b89e00b727a40aa75bde405e2c8e2284a8c7d8be327d4ad381cebab",
         ),
     ] {
         let aus = projected(data);
@@ -736,6 +781,21 @@ fn dependent_temporal_motion_matches_vtm_with_or_without_the_collocated_map() {
                     hash_samples(hash, pic.as_ref().unwrap());
                 }
                 let upper = pictures[2].as_ref().unwrap();
+                // VTM D_REC_CB_LUMA_LF. At (24,8) the GPM edge changes
+                // 359/353 to 354/358. At (32,48) the edge inside the
+                // nonuniform SbCol changes 371/362 to 367/366. These
+                // samples survive the remaining filters unchanged.
+                if data == CHAIN_COL {
+                    let (x, y, pair) = [
+                        (24, 8, [354, 358]),
+                        (32, 48, [367, 366]),
+                        (8, 16, [210, 302]),
+                    ][i];
+                    assert_eq!(upper.rows(0).nth(y).unwrap()[x - 1..=x], pair);
+                } else if data == CHAIN_SBCOL {
+                    let pair = [[736, 758], [746, 729], [728, 566]][i];
+                    assert_eq!(upper.rows(0).nth(32).unwrap()[39..=40], pair);
+                }
                 if i < first_map {
                     assert_eq!(upper.block_map(), Err(BlockMapError::Disabled));
                 } else if budget == 0 {
@@ -751,10 +811,12 @@ fn dependent_temporal_motion_matches_vtm_with_or_without_the_collocated_map() {
                             dy_16: 0,
                         })
                     };
-                    // VTM D_BLOCK_STATISTICS_ALL. At (12,0) the bottom-right
-                    // candidate is intra. The centre's L0[0] supplies both
-                    // long-term vectors, without scaling by a zero distance.
-                    if i == 0 {
+                    if data == CHAIN_COL || data == CHAIN_SBCOL {
+                        check_sbcol(top, i, data == CHAIN_SBCOL);
+                    } else if i == 0 {
+                        // VTM D_BLOCK_STATISTICS_ALL. At (12,0) the bottom-right
+                        // candidate is intra. The centre's L0[0] supplies both
+                        // long-term vectors, without scaling by a zero distance.
                         assert_eq!(middle.at(16, 32).unwrap().motion, InterMotion::NotInter);
                         assert_eq!(
                             middle.at(16, 16).unwrap().motion,
@@ -799,23 +861,82 @@ fn dependent_temporal_motion_matches_vtm_with_or_without_the_collocated_map() {
             // DecoderApp -p 0 and -p 2, every little-endian 10-bit sample.
             assert_eq!(
                 hashes.map(|hash| format!("{:x}", hash.finalize())),
-                [
-                    "8ed91eb9c14b03068440e0b240711a4a39e973860bf89717e02f058c03f369f7",
-                    "27bcfc48bf6a2e0c848fc6d12acb12e2da79e67041a68a1fa42a95e0cf7d24c5",
-                    upper_hash,
-                ]
+                [base_hash, middle_hash, upper_hash]
             );
         }
     }
 }
 
+// VTM D_BLOCK_STATISTICS_ALL, MotionBufL0/L1 in sixteenths, before DBF.
+fn check_sbcol(top: &BlockMap, i: usize, fine: bool) {
+    let mut cells = 0;
+    for cu in top
+        .units()
+        .iter()
+        .filter(|cu| cu.motion == InterMotion::Subblock)
+    {
+        let r = cu.rect;
+        assert!(cu.merge);
+        assert_eq!(cu.skip, fine && !(i == 0 && r.x == 32 && r.y == 0));
+        for y in (r.y..r.y + r.height).step_by(4) {
+            for x in (r.x..r.x + r.width).step_by(4) {
+                let (dx_16, dy_16) = if fine {
+                    let dx = [
+                        [0, 0, -12, -12],
+                        [0, 0, -12, -12],
+                        [16, 16, 2, -5],
+                        [16, 16, 9, 2],
+                    ];
+                    (dx[(y / 16) as usize][(x / 16) as usize], 0)
+                } else if i == 0 || x >= 32 {
+                    (16, 0)
+                } else if y >= 40 {
+                    (16, 128)
+                } else {
+                    (-16, 0)
+                };
+                let mv = Translation {
+                    ref_idx: 0,
+                    reference: VvcReferenceSource::Picture {
+                        id: (),
+                        poc: i as i32,
+                    },
+                    dx_16,
+                    dy_16,
+                };
+                assert_eq!(
+                    top.subblock_at(x, y),
+                    Some([Some(mv); 2]),
+                    "POC {i} at {x},{y}"
+                );
+                cells += 1;
+            }
+        }
+    }
+    let counts = if fine { [240, 256, 256] } else { [80, 224, 0] };
+    assert_eq!(cells, counts[i]);
+    if !fine && i != 1 {
+        // At POC 0 the two GPM partitions use L0[0], +16 and −16.
+        // Inserting the LT candidate shifts the second merge index.
+        let (x, y, w, h) = if i == 0 {
+            (24, 0, 8, 32)
+        } else {
+            (0, 16, 16, 32)
+        };
+        let cu = top.at(x, y).unwrap();
+        assert_eq!(cu.motion, InterMotion::Geometric);
+        assert_eq!((cu.rect.width, cu.rect.height), (w, h));
+        assert!(top.subblock_at(x, y).is_none());
+    }
+}
+
 #[test]
-fn multiple_ilrps_and_actual_inter_layer_subblock_merge_discard_the_entire_au() {
+fn multiple_ilrps_and_affine_instead_of_sbcol_discard_the_entire_au() {
     let good = projected(CHAIN);
     let mut decoder = LayeredDecoder::with_block_maps(1 << 20);
     for (data, reason) in [
         (CHAIN_MULTI, "multiple inter-layer reference pictures"),
-        (CHAIN_COL, "subblock merge with inter-layer ColPic"),
+        (CHAIN_AFFINE, "unavailable SbCol with affine enabled"),
     ] {
         let bad = projected(data);
         let mut order = VvcLayeredOutputOrder::default();
@@ -832,8 +953,9 @@ fn multiple_ilrps_and_actual_inter_layer_subblock_merge_discard_the_entire_au() 
                 );
             }
         } else {
-            // The header alone cannot prove whether the slice will
-            // select subblock merge (VTM MergeType 1 at (12,0)).
+            // VTM POC 0. (32,32) and (44,32) both use index 0. Only
+            // the former is SbCol. The latter is six-parameter affine
+            // with L0 vertical motion 30/16 and 42/16 in adjacent cells.
             LayeredDecodeSupport::default()
                 .advance(&bad[0], &batches)
                 .unwrap();

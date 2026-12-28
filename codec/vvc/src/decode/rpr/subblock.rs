@@ -337,6 +337,14 @@ pub(super) fn prepare<'a, R: Copy>(
     );
     let pos = (centre.x_ctr_cb, centre.y_ctr_cb);
     let central = col.at(pos, shift, true)?;
+    // §8.5.5.2 (685). Only an available SbCol precedes every inherited
+    // and constructed affine candidate. With affine enabled, index zero
+    // alone does not identify SbCol or imply zero padding.
+    if central.is_none() && walker.sps().tool_flags.affine_enabled_flag {
+        return Err(DecodeError::Unsupported(
+            "unavailable SbCol with affine enabled",
+        ));
+    }
     let same = raw == shift && slots.iter().all(|slot| !slot.long_term);
     let native = if same {
         central
@@ -469,7 +477,8 @@ impl Split<'_> {
 // control points solely for reconstruction, preserving the original
 // skip and subblock flags. This writes every 4×4 cell without changing
 // HMVP. The neighbour context ORs the affine and subblock flags. Affine
-// syntax is disabled, so a later coded CU cannot inherit these CPs.
+// syntax is either disabled or limited to a verified first SbCol.
+// No later coded CU may select an inherited control point.
 // For a single view §8.8.3.4 uses max(8, nCb / numSb) on both grids
 // with identical edges and the same length cap. With split views,
 // Capture uses the coded CU and TU edges for the entire filter pass.

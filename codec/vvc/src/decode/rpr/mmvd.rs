@@ -457,7 +457,7 @@ pub(super) fn dispatch(
     Ok(Some((dispatch, field)))
 }
 
-fn spatial(walker: &CtuWalker<'_, '_>, info: &LeafCuInfo) -> [SpatialMergeCandidate; 5] {
+pub(super) fn spatial(walker: &CtuWalker<'_, '_>, info: &LeafCuInfo) -> [SpatialMergeCandidate; 5] {
     derive_spatial_merge_candidates(
         info.x0 as i32,
         info.y0 as i32,
@@ -486,6 +486,18 @@ fn choose_merge<R>(
     spatial: &[SpatialMergeCandidate; 5],
     temporal: Option<MvField>,
 ) -> Result<MvField> {
+    merge_candidates(walker, refs, spatial, temporal)
+        .get(info.inter.merge_data.merge_idx as usize)
+        .copied()
+        .ok_or(DecodeError::InconsistentPicture)
+}
+
+pub(super) fn merge_candidates<R>(
+    walker: &CtuWalker<'_, '_>,
+    refs: &VvcSliceReferences<R>,
+    spatial: &[SpatialMergeCandidate; 5],
+    temporal: Option<MvField>,
+) -> Vec<MvField> {
     let [l0, l1] = refs
         .lists
         .each_ref()
@@ -497,17 +509,13 @@ fn choose_merge<R>(
         build_merge_cand_list
     };
     let count = if bi { l0.min(l1) } else { l0 };
-    let candidates = build(
+    build(
         spatial,
         walker.cu_tool_flags().max_num_merge_cand,
         temporal,
         Some(walker.hmvp_table()),
         count as u32,
-    );
-    candidates
-        .get(info.inter.merge_data.merge_idx as usize)
-        .copied()
-        .ok_or(DecodeError::InconsistentPicture)
+    )
 }
 
 // §§8.3.1 (208), 8.5.2.7. Use the selected slots and the full POC.

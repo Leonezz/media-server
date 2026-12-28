@@ -20,6 +20,9 @@ use oxideav_h266::{
     leaf_cu::{CuPredMode, LeafCuInfo},
 };
 
+mod geometric;
+pub(in crate::decode) use geometric::Geometric;
+
 const MIXED_PRECISION: &str = "mixed inter-layer temporal MVP precision";
 
 impl Sampler<'_> {
@@ -52,7 +55,6 @@ impl Sampler<'_> {
         };
         if info.tree != TreeType::SingleTree
             || merge.ciip_flag
-            || merge.gpm_flag
             || info.inter.non_merge.inter_affine_flag
         {
             return Err(DecodeError::Unsupported(match scope {
@@ -72,19 +74,30 @@ impl Sampler<'_> {
             return Err(DecodeError::MissingReference);
         }
         let t = Temporal::new(walker, info, refs, poc, list, &col.picture);
+        let inter_layer_col = matches!(
+            (scope, binding.target),
+            (Scope::Mixed, VvcReferenceTarget::InterLayer { .. })
+        );
+        if merge.gpm_flag {
+            if !inter_layer_col {
+                return Err(DecodeError::Unsupported(
+                    "mixed inter-layer temporal MVP mode",
+                ));
+            }
+            return t.geometric(walker, info).map(Some);
+        }
         if merge.merge_subblock_flag {
             let tools = &walker.sps().tool_flags;
+            let local = matches!(binding.target, VvcReferenceTarget::ShortTerm(_))
+                && !tools.affine_enabled_flag;
             if !tools.sbtmvp_enabled_flag
-                || tools.affine_enabled_flag
                 || merge.merge_subblock_idx != 0
-                || !matches!(binding.target, VvcReferenceTarget::ShortTerm(_))
+                || !(local || inter_layer_col)
             {
                 return Err(DecodeError::Unsupported(match scope {
                     Scope::Independent => "independent SbTMVP candidate",
-                    Scope::Mixed
-                        if matches!(binding.target, VvcReferenceTarget::InterLayer { .. }) =>
-                    {
-                        "subblock merge with inter-layer ColPic"
+                    Scope::Mixed if inter_layer_col => {
+                        "non-SbCol candidate with inter-layer ColPic"
                     }
                     Scope::Mixed => "mixed inter-layer subblock merge",
                 }));

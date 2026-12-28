@@ -10,6 +10,8 @@ const ILRP: &[u8] = include_bytes!("../../../../codec/vvc/tests/vtm-ilrp.vvc");
 const CHAIN: &[u8] = include_bytes!("../../../../codec/vvc/tests/vtm-ilrp-chain.vvc");
 const CHAIN_MULTI: &[u8] = include_bytes!("../../../../codec/vvc/tests/vtm-ilrp-chain-multi.vvc");
 const CHAIN_COL: &[u8] = include_bytes!("../../../../codec/vvc/tests/vtm-ilrp-chain-col.vvc");
+const CHAIN_SBCOL: &[u8] = include_bytes!("../../../../codec/vvc/tests/vtm-ilrp-chain-sbcol.vvc");
+const CHAIN_AFFINE: &[u8] = include_bytes!("../../../../codec/vvc/tests/vtm-ilrp-chain-affine.vvc");
 const CHAIN_TMVP: &[u8] = include_bytes!("../../../../codec/vvc/tests/vtm-ilrp-chain-tmvp.vvc");
 const CHAIN_LISTS: &[u8] = include_bytes!("../../../../codec/vvc/tests/vtm-ilrp-chain-lists.vvc");
 const SCALED_ILRP: &[u8] = include_bytes!("../../../../codec/vvc/tests/vtm-scaled-ilrp.vvc");
@@ -694,11 +696,18 @@ fn a_chained_ols_keeps_the_three_layers_and_two_output_obligations_distinct() {
 
 #[test]
 fn a_dependent_colpic_keeps_the_real_list_order_and_a_candidate_until_cu_decode() {
-    for data in [CHAIN_MULTI, CHAIN_COL, CHAIN_TMVP, CHAIN_LISTS] {
+    for data in [
+        CHAIN_MULTI,
+        CHAIN_COL,
+        CHAIN_SBCOL,
+        CHAIN_AFFINE,
+        CHAIN_TMVP,
+        CHAIN_LISTS,
+    ] {
         let session = raw(with_eob(data));
         let caps = session.track_capabilities(session.tracks[0].id).unwrap();
-        // Two ILRPs in one picture are known at indexing time. Actual
-        // subblock merge in CHAIN_COL requires a CU walk during replay.
+        // Two ILRPs in one picture are known at indexing time. Telling
+        // the first SbCol from the first affine candidate needs a CU walk.
         let candidate = data != CHAIN_MULTI;
         assert!(caps.indexed && caps.syntax_inspectable);
         assert_eq!(caps.preview_compatible, candidate);

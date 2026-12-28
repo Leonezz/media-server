@@ -33,9 +33,17 @@ impl SubblockEdges {
         let [sh] = au.slices() else {
             return Self::Native(DecodeError::Unsupported(FILTER));
         };
+        // With affine enabled, only the inter-layer ColPic path proves
+        // that every selected subblock merge is the first available SbCol.
+        let inter_layer_col = || {
+            let ph = au.picture_header();
+            let (list, index) = sh.collocated_reference(ph)?;
+            let selection = sh.reference_lists(ph).get(list)?;
+            selection.selected(seq, list)?.entries.get(index)?.ilrp_idx
+        };
         if !sample_cus
             || seq.sps_sbtmvp_enabled_flag != Some(true)
-            || seq.sps_affine_enabled_flag
+            || (seq.sps_affine_enabled_flag && inter_layer_col().is_none())
             || au.picture_header().ph_temporal_mvp_enabled_flag != Some(true)
             || sh.slice_type() != VvcSliceType::B
             || !deblocking::enabled(au, sh)

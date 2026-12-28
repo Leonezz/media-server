@@ -1,7 +1,7 @@
 //! VTM 24.0, actual dual-output and hidden-base OLSs with equal POCs.
 use super::*;
 use analyzer_core::ReferenceSource;
-use analyzer_playback::model::SpatialMotion;
+use analyzer_playback::model::{SpatialMotion, SpatialTranslation};
 
 #[path = "../../../../codec/vvc/tests/support/layered_suffix.rs"]
 mod suffix;
@@ -11,6 +11,8 @@ const ILRP: &[u8] = include_bytes!("../../../../codec/vvc/tests/vtm-ilrp.vvc");
 const CHAIN: &[u8] = include_bytes!("../../../../codec/vvc/tests/vtm-ilrp-chain.vvc");
 const CHAIN_MULTI: &[u8] = include_bytes!("../../../../codec/vvc/tests/vtm-ilrp-chain-multi.vvc");
 const CHAIN_COL: &[u8] = include_bytes!("../../../../codec/vvc/tests/vtm-ilrp-chain-col.vvc");
+const CHAIN_SBCOL: &[u8] = include_bytes!("../../../../codec/vvc/tests/vtm-ilrp-chain-sbcol.vvc");
+const CHAIN_AFFINE: &[u8] = include_bytes!("../../../../codec/vvc/tests/vtm-ilrp-chain-affine.vvc");
 const CHAIN_TMVP: &[u8] = include_bytes!("../../../../codec/vvc/tests/vtm-ilrp-chain-tmvp.vvc");
 const CHAIN_LISTS: &[u8] = include_bytes!("../../../../codec/vvc/tests/vtm-ilrp-chain-lists.vvc");
 const SCALED_ILRP: &[u8] = include_bytes!("../../../../codec/vvc/tests/vtm-scaled-ilrp.vvc");
@@ -165,7 +167,7 @@ fn each_output_is_selectable_in_the_middle_of_an_au_or_at_its_delayed_display() 
 
 #[test]
 fn a_chain_replays_both_outputs_with_their_own_motion_sources() {
-    for data in [CHAIN, CHAIN_TMVP, CHAIN_LISTS] {
+    for data in [CHAIN, CHAIN_TMVP, CHAIN_LISTS, CHAIN_COL, CHAIN_SBCOL] {
         replay_chain(data);
     }
 }
@@ -184,23 +186,54 @@ fn replay_chain(data: &[u8]) {
         let map = image.blocks.as_ref().unwrap();
         let refs = session.picture_references(frames[i].record).unwrap();
         let mut vectors = 0;
-        for cu in map.coding_units().unwrap().visible() {
-            assert_eq!(cu.unit_id, SubUnitId(frames[i].coded.start as u32));
-            if let SpatialMotion::Translational(list) = cu.motion {
-                for (l, mv) in list.into_iter().enumerate() {
-                    let Some(mv) = mv else { continue };
-                    let source = refs.slices[0].lists[l][usize::from(mv.slot)].unwrap();
-                    assert_eq!(mv.source, ReferenceSource::Coded(source));
-                    let local = i >= 3 && source == frames[i - 3].record;
-                    if data == CHAIN || !local {
-                        assert_eq!(source, frames[i - 1].record);
-                    }
-                    assert_eq!(mv.poc, (i / 3) as i32 - i32::from(local));
-                    vectors += 1;
+        let mut check = |list: [Option<SpatialTranslation>; 2]| {
+            for (l, mv) in list.into_iter().enumerate() {
+                let Some(mv) = mv else { continue };
+                let source = refs.slices[0].lists[l][usize::from(mv.slot)].unwrap();
+                assert_eq!(mv.source, ReferenceSource::Coded(source));
+                let local = i >= 3 && source == frames[i - 3].record;
+                if (data != CHAIN_TMVP && data != CHAIN_LISTS) || !local {
+                    assert_eq!(source, frames[i - 1].record);
                 }
+                assert_eq!(mv.poc, (i / 3) as i32 - i32::from(local));
+                vectors += 1;
+            }
+        };
+        let units = map.coding_units().unwrap();
+        for cu in units.visible() {
+            assert_eq!(cu.unit_id, SubUnitId(frames[i].coded.start as u32));
+            match cu.motion {
+                SpatialMotion::Translational(list) => check(list),
+                SpatialMotion::Subblock => {
+                    let r = cu.coded_rect;
+                    for y in (r.y..r.y + r.height).step_by(4) {
+                        for x in (r.x..r.x + r.width).step_by(4) {
+                            let cell = units.subblock_at(x, y).unwrap();
+                            assert_eq!(cell.unit_id, cu.unit_id);
+                            assert!(cell.vectors.iter().all(Option::is_some));
+                            check(cell.vectors);
+                        }
+                    }
+                }
+                SpatialMotion::Geometric | SpatialMotion::NotInter => {}
             }
         }
         assert!(vectors > 0);
+        if data == CHAIN_SBCOL && i % 3 == 2 {
+            for (x, y, dx) in [(48, 32, -5), (32, 48, 9)] {
+                let cell = units.subblock_at(x, y).unwrap();
+                assert_eq!(cell.vectors.map(|v| v.unwrap().dx_16), [dx; 2]);
+            }
+        }
+        if data == CHAIN_COL && (i == 2 || i == 8) {
+            let pos = if i == 2 { (24, 0) } else { (0, 16) };
+            assert!(
+                units
+                    .visible()
+                    .any(|cu| cu.motion == SpatialMotion::Geometric
+                        && (cu.coded_rect.x, cu.coded_rect.y) == pos)
+            );
+        }
         // VTM D_BLOCK_STATISTICS_ALL. The middle layer supplies ColPic
         // at all three POCs. At POC 1 only the same-layer STRP survives,
         // then at POC 2 only the ILRP in the opposite list survives.
@@ -255,7 +288,7 @@ fn a_rejected_top_layer_or_a_damaged_middle_layer_cannot_publish_a_partial_chain
     let mut cursor = playback().video();
     let first = ready(&mut cursor, &baseline, 1);
     let last = ready(&mut cursor, &baseline, 8);
-    for bad in [CHAIN_COL, CHAIN_MULTI] {
+    for bad in [CHAIN_AFFINE, CHAIN_MULTI] {
         let session = open("limits.vvc", ended(&[bad, CHAIN].concat()));
         let frames = assemblies(&session).unwrap().frames();
         for i in [1, 2, 8] {
@@ -263,7 +296,7 @@ fn a_rejected_top_layer_or_a_damaged_middle_layer_cannot_publish_a_partial_chain
             else {
                 panic!("leaked a partial output at PU {i}")
             };
-            if bad == CHAIN_COL {
+            if bad == CHAIN_AFFINE {
                 assert_eq!(missing_prereq.frame_id(), frames[2].record);
                 assert_eq!(missing_prereq.stage(), "picture.decode");
                 assert!(matches!(
@@ -271,12 +304,12 @@ fn a_rejected_top_layer_or_a_damaged_middle_layer_cannot_publish_a_partial_chain
                         &missing_prereq
                     ),
                     Some(codec_vvc::decode::DecodeError::Unsupported(
-                        "subblock merge with inter-layer ColPic"
+                        "unavailable SbCol with affine enabled"
                     ))
                 ));
             }
         }
-        if bad == CHAIN_COL {
+        if bad == CHAIN_AFFINE {
             // The first delayed display targets the middle layer and
             // is triggered by a later AU. The failed PU remains the cause.
             let graph = session.presentation();
