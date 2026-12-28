@@ -119,12 +119,16 @@ impl Av2DirectLayer {
         Ok(direct)
     }
 
+    pub(crate) fn identity(self) -> av2::Av2EmbeddedLayer {
+        av2::Av2EmbeddedLayer {
+            stream_id: self.stream,
+            mlayer_id: self.embedded,
+        }
+    }
+
     /// Physical (X, M) in this TU. A sparse TU may omit this layer.
     pub fn physical(self, unit: &Av2TemporalUnit) -> Option<(u8, u8)> {
-        unit.frames()
-            .iter()
-            .find(|f| Self::of(f) == self)
-            .map(|f| (f.header().xlayer_id(), self.embedded))
+        self.identity().physical(unit)
     }
 
     /// Match nclx against each represented T's selected LCR and OPS.

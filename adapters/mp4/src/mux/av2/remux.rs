@@ -142,6 +142,8 @@ impl Av2RemuxEntry {
         let SampleEntry::Av2 {
             visual,
             additional_colr,
+            config,
+            pixi,
             ..
         } = source.entry()
         else {
@@ -159,6 +161,19 @@ impl Av2RemuxEntry {
         )) {
             return Err(Mp4AdapterError::UnsupportedCodec(
                 "unsupported additional AV2 colour description".into(),
+            ));
+        }
+        // §3.5.1.2 permits reading this av2C but the ninth edition cannot
+        // write the required per-layer pixi and codec-agnostic association.
+        // Keep this restriction on file output, away from raw extraction.
+        if role == Av2AlphaRole::Colour
+            && config.kind() == mp4_formats::boxes::Av2SampleEntryKind::Av02
+            && !av2::Av2EmbeddedAlpha::new(config, pixi.as_ref())?
+                .pairs()
+                .is_empty()
+        {
+            return Err(Mp4AdapterError::UnsupportedCodec(
+                "av02 embedded alpha requires per-layer pixi and a container association".into(),
             ));
         }
         let DecodedTrackConfig::Av2 {

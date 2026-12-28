@@ -107,13 +107,19 @@ impl Av2LayerSelection {
         self.msdo.as_ref()
     }
 
+    /// Logical sub-stream for a physical extended-layer ID (AV2 §7.6).
+    /// Unlike a coded frame, an atlas input or a sparse layer may not
+    /// belong to the selected MSDO.
+    pub fn stream_index(&self, x: u8) -> Option<u8> {
+        if x >= crate::obu::GLOBAL_XLAYER_ID {
+            return None;
+        }
+        self.msdo()
+            .map_or(Some(x), |source| source.operation().stream_index(x))
+    }
+
     pub(crate) fn stream_id(&self, x: u8) -> u8 {
-        self.msdo().map_or(x, |source| {
-            source
-                .operation()
-                .stream_index(x)
-                .expect("validated MSDO membership")
-        })
+        self.stream_index(x).expect("validated MSDO membership")
     }
 
     pub(super) fn sources(&self) -> impl Iterator<Item = &Av2LayerSource> {

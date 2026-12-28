@@ -1,7 +1,9 @@
 //! AV2 file binding. The selected description supplies the
 //! external parameter bank. Each physical sample supplies exactly one TU.
 
+mod embedded;
 mod pair;
+pub use embedded::{Av2EmbeddedAlpha, Av2EmbeddedAlphaPair, Av2EmbeddedLayer};
 pub use pair::{Av2PairLayout, Av2PairTimeline, Av2PlaneTime};
 
 use bytes::Bytes;

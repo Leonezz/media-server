@@ -6,6 +6,8 @@ mod annex_b;
 mod clock;
 #[path = "av2/content.rs"]
 mod content;
+#[path = "av2/embedded_alpha.rs"]
+mod embedded_alpha;
 #[path = "av2/manifest.rs"]
 mod manifest;
 #[path = "av2/pair.rs"]
