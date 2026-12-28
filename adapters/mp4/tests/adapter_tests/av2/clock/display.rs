@@ -416,25 +416,74 @@ fn show_existing_occupies_one_interval_and_an_overflow_cannot_advance_the_clock(
 
 #[test]
 fn fragment_clocks_reject_collapsed_steps_and_overlap_without_retiming() {
-    let key = content::interpreted(VARIABLE);
-    for cmaf in [false, true] {
-        let mut mux = live(Av02, cmaf);
-        mux.push_frame(&configuration(&key)).unwrap();
-        mux.push_frame(&video(key.clone(), 0, 0)).unwrap();
-        for dts in [0, 1] {
-            assert!(mux.push_frame(&video(key.clone(), dts, dts)).is_err());
+    for key in [content::interpreted(VARIABLE), parse_gray(&IVF[44..286])] {
+        for cmaf in [false, true] {
+            let mut mux = live(Av02, cmaf);
+            mux.push_frame(&configuration(&key)).unwrap();
+            mux.push_frame(&video(key.clone(), 0, 0)).unwrap();
+            for dts in [0, 1] {
+                assert!(mux.push_frame(&video(key.clone(), dts, dts)).is_err());
+            }
+            let mut wire = mux.poll_timeout().unwrap().unwrap().to_vec();
+            let first = sample_clocks(&wire)[0];
+            assert!(first.2 > 1);
+            assert!(mux.push_frame(&video(key.clone(), 12_000, 12_000)).is_err());
+            // A new tfdt may cross a hole wider than a single u32 trun step.
+            let dts = 50_000_000_000_000;
+            mux.push_frame(&video(key.clone(), dts, dts)).unwrap();
+            wire.extend(mux.finish_eof().unwrap().unwrap());
+            let clocks = sample_clocks(&wire);
+            assert_eq!(clocks.len(), 2);
+            assert_eq!(clocks[1].0, 4_500_000_000);
         }
-        let mut wire = mux.poll_timeout().unwrap().unwrap().to_vec();
-        let first = sample_clocks(&wire)[0];
-        assert!(first.2 > 1);
-        assert!(mux.push_frame(&video(key.clone(), 12_000, 12_000)).is_err());
-        // A new tfdt may cross a hole wider than a single u32 trun step.
-        let dts = 50_000_000_000_000;
-        mux.push_frame(&video(key.clone(), dts, dts)).unwrap();
-        wire.extend(mux.finish_eof().unwrap().unwrap());
-        let clocks = sample_clocks(&wire);
-        assert_eq!(clocks.len(), 2);
-        assert_eq!(clocks[1].0, 4_500_000_000);
+    }
+}
+
+#[test]
+fn reordered_av2_without_ci_rejects_a_collapsed_dts_before_cutting() {
+    // SVT declares no CI clock. The second and rejected third DTS both
+    // round to 3601, even though the nanosecond timestamps advance.
+    let mut frames = av2_frames();
+    frames[2].set_decode_timestamp_ns(40_006_000);
+    frames[2].set_presentation_timestamp_ns(80_006_000);
+    frames[3].set_presentation_timestamp_ns(40_006_000);
+    frames[3].set_decode_timestamp_ns(40_016_700);
+    duration(&mut frames[3], 120_000_000 - 40_016_700);
+    let mut collapsed = frames[3].clone();
+    collapsed.set_decode_timestamp_ns(40_015_000);
+    for kind in [Av02, Au02] {
+        let mut wire = Vec::new();
+        let mut file = Fmp4Muxer::new_with_av2_entry(&mut wire, Default::default(), kind);
+        let mut segmenter = CmafSegmenter::new(CmafSegmenterConfig {
+            expect_audio: false,
+            av2_entry: kind,
+            part_target_duration_ns: 1,
+            ..Default::default()
+        })
+        .unwrap();
+        let mut events = Vec::new();
+        for frame in &frames[..3] {
+            file.write_frame(frame).unwrap();
+            events.extend(segmenter.push_frame(frame).unwrap());
+        }
+        assert!(matches!(
+            file.write_frame(&collapsed),
+            Err(Mp4AdapterError::InvalidSampleTable(_))
+        ));
+        assert!(matches!(
+            segmenter.push_frame(&collapsed),
+            Err(Mp4AdapterError::InvalidSampleTable(_))
+        ));
+        file.write_frame(&frames[3]).unwrap();
+        events.extend(segmenter.push_frame(&frames[3]).unwrap());
+        assert_eq!(file.finish().unwrap().video_frames, 3);
+        events.extend(segmenter.finish().unwrap());
+        for output in [wire, segment_bytes(&events)] {
+            assert_eq!(
+                sample_clocks(&output),
+                [(0, 0, 3601), (3601, 7201, 1), (3602, 3601, 7198)]
+            );
+        }
     }
 }
 
@@ -535,23 +584,24 @@ fn a_hidden_key_and_its_immediate_overlay_share_one_display_instant() {
 fn an_earlier_audio_start_cannot_collapse_two_buffered_video_timestamps() {
     // With the first video DTS as origin these round to ticks 0 and 1.
     // After the audio track joins both would be tick 1.
-    let key = content::interpreted(VARIABLE);
-    let mut mux = Fmp4StreamMuxEngine::new(Default::default()).unwrap();
-    for frame in [
-        configuration(&key),
-        video(key.clone(), 6000, 6000),
-        video(key, 12000, 12000),
-        aac_config(),
-        aac_frame(0, ChannelLayout::Stereo),
-    ] {
-        assert!(mux.push_frame(&frame).unwrap().is_none());
+    for key in [content::interpreted(VARIABLE), parse_gray(&IVF[44..286])] {
+        let mut mux = Fmp4StreamMuxEngine::new(Default::default()).unwrap();
+        for frame in [
+            configuration(&key),
+            video(key.clone(), 6000, 6000),
+            video(key, 12000, 12000),
+            aac_config(),
+            aac_frame(0, ChannelLayout::Stereo),
+        ] {
+            assert!(mux.push_frame(&frame).unwrap().is_none());
+        }
+        assert!(matches!(
+            mux.poll_timeout(),
+            Err(Mp4AdapterError::InvalidFragment(_))
+        ));
+        assert_eq!(mux.pending_samples(), 3);
+        assert!(!mux.init_emitted());
     }
-    assert!(matches!(
-        mux.poll_timeout(),
-        Err(Mp4AdapterError::InvalidFragment(_))
-    ));
-    assert_eq!(mux.pending_samples(), 3);
-    assert!(!mux.init_emitted());
 }
 
 #[test]
@@ -671,12 +721,29 @@ fn cmaf_hard_cut_honours_a_known_video_successor_but_preserves_a_real_gap() {
 fn an_audio_cut_cannot_shorten_an_already_published_video_tail() {
     // Once published, a one-ns discrepancy can neither excuse a
     // one-tick overlap nor lengthen a previously emitted duration.
-    for (tail, overlap, next, emitted, tick) in [
-        (STEP, 33_333_333, STEP, 3600, 3600u32),
-        (40_005_556, 40_005_555, 40_005_556, 3601, 3601),
-        (40_005_555, 39_000_000, 40_005_556, 3600, 3601),
+    let variable = content::interpreted(VARIABLE);
+    for (key, tail, overlap, next, emitted, tick) in [
+        (variable.clone(), STEP, 33_333_333, STEP, 3600, 3600u32),
+        (
+            variable.clone(),
+            40_005_556,
+            40_005_555,
+            40_005_556,
+            3601,
+            3601,
+        ),
+        (variable, 40_005_555, 39_000_000, 40_005_556, 3600, 3601),
+        // Without CI or a supplied duration the first cut commits the
+        // estimated step. Later samples cannot shorten that interval.
+        (
+            parse_gray(&IVF[44..286]),
+            0,
+            30_000_000,
+            33_333_333,
+            3000,
+            3000,
+        ),
     ] {
-        let key = content::interpreted(VARIABLE);
         let mut first = video(key.clone(), 0, 0);
         duration(&mut first, tail);
         let mut mux = CmafSegmenter::new(short_segments()).unwrap();

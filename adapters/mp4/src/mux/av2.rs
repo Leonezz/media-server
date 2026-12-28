@@ -244,12 +244,6 @@ impl Av2Track {
         self.plan.is_some()
     }
 
-    pub(super) fn has_display_clock(&self) -> bool {
-        self.plan
-            .as_ref()
-            .is_some_and(|p| display::timing(&p.expected).is_some())
-    }
-
     pub fn configure(
         &mut self,
         config: &Av2FrameConfig,

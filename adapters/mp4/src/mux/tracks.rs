@@ -203,10 +203,11 @@ impl FragmentMux {
         VideoComposition::new(frame_info.codec_id, base).checked_offset(dts_ns, pts_ns)?;
         let duration = VideoDuration::checked(dts_ns, duration_ns)?;
         let (cadence, gap) = self.video_cadence.after(dts_ns, duration);
-        let timed = self.av2.has_display_clock();
+        // AV2 sample timestamps carry the decode clock even without CI.
+        let av2 = frame_info.codec_id == VideoCodecCommon::AV2;
         // A gap starts a new tfdt. Only a continuous step has to fit one
         // sample_duration, with no rounding to the previous sample's DTS.
-        if timed
+        if av2
             && !gap
             && let Some(last) = self.video_cadence.last_ns
         {
@@ -216,7 +217,7 @@ impl FragmentMux {
         // A timer may have committed the preceding interval without
         // lookahead. It is now too late to shorten it for a new DTS.
         if self.video.samples.is_empty()
-            && (timed || self.video_cadence.duration.is_some())
+            && (av2 || self.video_cadence.duration.is_some())
             && let Some(base) = self.base_ns
             && rescale_ns_to_ticks(dts_ns.saturating_sub(base), VIDEO_TIMESCALE)
                 < self.video.next_dts_ticks

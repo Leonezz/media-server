@@ -589,7 +589,6 @@ impl FragmentMux {
                         decode_offset: offsets.video,
                         default_step_ticks: self.video_cadence.step_ticks(VIDEO_TIMESCALE),
                         video_codec,
-                        strict_dts: self.av2.has_display_clock(),
                         video_cenc_params,
                     },
                     base,
@@ -621,7 +620,6 @@ impl FragmentMux {
                         decode_offset: offsets.audio,
                         default_step_ticks: cfg.default_sample_ticks,
                         video_codec: None,
-                        strict_dts: false,
                         video_cenc_params: None,
                     },
                     base,
@@ -687,7 +685,6 @@ struct TrackSpec<'a> {
     decode_offset: i64,
     default_step_ticks: u32,
     video_codec: Option<VideoCodecCommon>,
-    strict_dts: bool,
     video_cenc_params: Option<&'a CencVideoParams>,
 }
 
@@ -708,14 +705,14 @@ fn prepare_track_fragment(
         decode_offset,
         default_step_ticks,
         video_codec,
-        strict_dts,
         video_cenc_params,
     } = spec;
     // The audio track can move the common origin before initialization.
-    // Recheck the final phase rather than silently shifting timed AV2.
+    // Recheck the final phase for every AV2 sample, including streams
+    // with no content interpretation timing declaration.
     let decode = |ns: u64, cursor: u64| {
         let tick = rescale_ns_to_ticks(ns.saturating_sub(base_ns), timescale);
-        if strict_dts && (ns < base_ns || tick < cursor) {
+        if video_codec == Some(VideoCodecCommon::AV2) && (ns < base_ns || tick < cursor) {
             return Err(Mp4AdapterError::InvalidFragment(
                 "AV2 sample timing would require shifting the declared DTS".into(),
             ));
