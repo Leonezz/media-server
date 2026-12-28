@@ -27,6 +27,8 @@ documents! {
         Some("https://github.com/libjpeg-turbo/libjpeg-turbo/blob/3.1.2/src/jdapimin.c#L126-L188")),
     (H222_0_V9, ItuT, Specification, "ITU-T H.222.0", "2023-08", "Generic coding of moving pictures and associated audio information — Systems",
         Some("https://www.itu.int/rec/T-REC-H.222.0-202308-S/en")),
+    (H262_2012, ItuT, Specification, "ITU-T H.262", "2012-02", "Generic coding of moving pictures and associated audio information — Video",
+        Some("https://www.itu.int/rec/T-REC-H.262-201202-I/en")),
     (H264_V15, ItuT, Specification, "ITU-T H.264", "2024-08", "Advanced video coding for generic audiovisual services",
         Some("https://www.itu.int/rec/T-REC-H.264-202408-I/en")),
     (H264_2026, ItuT, Specification, "ITU-T H.264", "2026-06", "Advanced video coding for generic audiovisual services",
