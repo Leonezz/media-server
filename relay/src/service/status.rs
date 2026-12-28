@@ -4,9 +4,11 @@
 
 use std::sync::Arc;
 
-use media_event_dispatch::Reporter;
-use media_events::relay::{Direction, Job, State};
-use tokio::sync::watch;
+use media_event_dispatch::{Reporter, StateReader, StateWriter};
+use media_events::{
+    StateRevision,
+    relay::{Direction, Job, State},
+};
 use uuid::Uuid;
 
 use super::JobStatus;
@@ -14,26 +16,30 @@ use crate::Transfer;
 
 pub(crate) struct StatusWriter {
     pub(super) identity: Job,
-    events: Reporter,
-    view: watch::Sender<JobStatus>,
+    view: StateWriter<JobStatus>,
 }
 
 impl StatusWriter {
-    pub(super) fn new(id: String, transfer: &Transfer, events: Reporter) -> Arc<Self> {
+    pub(super) fn new(
+        id: String,
+        transfer: &Transfer,
+        admitted_at: StateRevision,
+        events: Reporter,
+    ) -> Arc<Self> {
         let (direction, protocol) = match transfer {
             Transfer::Pull(pull) => (Direction::Pull, pull.protocol()),
             Transfer::Push(push) => (Direction::Push, push.protocol()),
         };
         Arc::new(Self {
             identity: Job {
+                admitted_at,
                 id,
                 revision: Uuid::now_v7(),
                 local: transfer.local().clone(),
                 direction,
                 protocol,
             },
-            events,
-            view: watch::Sender::new(JobStatus::default()),
+            view: StateWriter::new(JobStatus::default(), events),
         })
     }
 
@@ -41,37 +47,31 @@ impl StatusWriter {
         self.identity.revision
     }
 
-    pub(super) fn subscribe(&self) -> watch::Receiver<JobStatus> {
-        self.view.subscribe()
+    pub(super) fn subscribe(&self) -> StateReader<JobStatus> {
+        self.view.reader()
     }
 
     pub(super) fn launched(&self) {
-        self.events.relay_changed(&self.identity, State::default());
-    }
-
-    pub(super) fn removed(&self) {
-        self.events
-            .relay_removed(&self.identity.id, self.identity.revision);
+        self.view.commit(
+            |view| project(view),
+            |commit, state| commit.relay_changed(&self.identity, state),
+        );
     }
 
     pub(crate) fn update(&self, update: impl FnOnce(&mut JobStatus)) {
-        let mut changed = None;
-        self.view.send_modify(|view| {
-            let before = project(view);
-            update(view);
-            let after = project(view);
-            if before != after {
-                changed = Some(after);
-            }
-        });
-        // No watch write lock while reserving subscriber slots or waking readers.
-        if let Some(state) = changed {
-            self.events.relay_changed(&self.identity, state);
-        }
+        self.view.update(
+            |view| {
+                let before = project(view);
+                update(view);
+                let after = project(view);
+                (before != after).then_some(after)
+            },
+            |commit, state| commit.relay_changed(&self.identity, state),
+        );
     }
 }
 
-fn project(status: &JobStatus) -> State {
+pub(super) fn project(status: &JobStatus) -> State {
     State {
         phase: status.phase,
         session_id: status.session_id,
@@ -101,7 +101,12 @@ mod tests {
         let transfer = Transfer::Pull(
             Pull::try_new("rtmp://localhost/live/private?token=secret", local).unwrap(),
         );
-        let status = StatusWriter::new("edge".into(), &transfer, dispatch.into_reporter());
+        let status = StatusWriter::new(
+            "edge".into(),
+            &transfer,
+            StateRevision::default(),
+            dispatch.into_reporter(),
+        );
         let monitor = status.subscribe();
         status.launched();
         let mut first = Attempt::monitored(&status);
@@ -110,9 +115,11 @@ mod tests {
         let publication = PublicationId::from(Uuid::now_v7());
         first.bound(publication, None);
         first.accepted();
+        let delivering = monitor.snapshot().revision;
         advance(Duration::from_secs(2)).await;
         first.accepted();
-        assert_eq!(monitor.borrow().samples, 2);
+        assert_eq!(monitor.snapshot().value.samples, 2);
+        assert_eq!(monitor.snapshot().revision, delivering);
         status.update(|s| {
             s.phase = JobPhase::Backoff;
             s.last_error = Some("relay.interrupted");
@@ -123,16 +130,23 @@ mod tests {
 
         let mut changes = Vec::new();
         while let Ok(event) = inbox.try_recv() {
-            let MediaEvent::RelayChanged { job, state } = &*event else {
+            let MediaEvent::RelayChanged {
+                job,
+                state,
+                state_revision,
+            } = &*event
+            else {
                 panic!("unexpected removal");
             };
             assert_eq!(job, &status.identity);
+            assert_eq!(state_revision.0, changes.len() as u64 + 1);
             let safe = format!("{event:?}");
             for private in ["rtmp://", "private", "token", "secret"] {
                 assert!(!safe.contains(private));
             }
             changes.push((state.phase, state.session_id, state.publication));
         }
+        assert_eq!(monitor.snapshot().revision.0, changes.len() as u64);
         use JobPhase::*;
         assert_eq!(
             changes,

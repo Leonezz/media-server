@@ -5,7 +5,7 @@ use server_utils::auth::{
     AuthCredential, AuthError, AuthProtocol, Grant, PlayIntent, PublishIntent, RequestMeta,
     authorize,
 };
-use server_utils::playback::LiveSubscription;
+use server_utils::playback::{FLV_COMPANION_WAIT, LiveSubscription};
 use stream_center::{
     errors::{StreamCenterError, StreamCenterResult},
     events::{Publication, PublishError, PublishRequest},
@@ -21,7 +21,7 @@ use crate::{
     engine::{
         PlayRejection, PublishRejection, RtmpEngineEvent, RtmpPublishReply, RtmpSessionEngine,
     },
-    errors::RtmpServerResult,
+    errors::{RtmpServerError, RtmpServerResult},
 };
 
 #[derive(Debug)]
@@ -305,6 +305,7 @@ impl<IO: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin + Send> RtmpSessio
         if grant.is_expired() {
             return Err(AuthError::forbidden("expired grant").into());
         }
+        let options = intent.options.clone();
         let subscribe = self.playback.subscribe(
             &self.center,
             PlayProtocol::RTMP,
@@ -323,17 +324,67 @@ impl<IO: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin + Send> RtmpSessio
         )
         .await?
         {
-            Ok(subscription) => {
+            Ok(mut subscription) => {
                 if grant.is_expired() {
                     return Err(server_utils::auth::AuthError::forbidden("expired grant").into());
                 }
+                // Use the snapshot bound to this registration. A separate
+                // describe could belong to a previous publication or RID.
+                let mux = self.engine.mux_options();
+                let snapshot = subscription.snapshot();
+                let audio = options.tracks().audio() && subscription.has_audio();
+                let video = options.tracks().video() && subscription.has_video();
+                let unsupported = snapshot
+                    .video
+                    .codec()
+                    .filter(|&codec| video && !mux.supports_video(codec));
+                let mut audio_codec = snapshot.audio.codec();
+                if unsupported.is_some()
+                    && options.preferred_layer().is_none()
+                    && audio
+                    && audio_codec.is_none()
+                {
+                    // Watch only this publication. Keep all queued media for
+                    // normal delivery and keep driving the peer and grant.
+                    let confirm = subscription.wait_for_codecs(|codecs| codecs.audio.is_some());
+                    audio_codec = Self::drive_external(
+                        &mut self.reader,
+                        &mut self.writer,
+                        &mut self.engine,
+                        &mut self.obs,
+                        grant.expires_at,
+                        "confirm_audio",
+                        tokio::time::timeout(FLV_COMPANION_WAIT, confirm),
+                    )
+                    .await?
+                    .ok()
+                    .flatten()
+                    .and_then(|codecs| codecs.audio);
+                }
+                let known_audio =
+                    audio && audio_codec.is_some_and(|codec| mux.supports_audio(codec));
+                if let Some(codec) = unsupported
+                    && (options.preferred_layer().is_some() || !known_audio)
+                {
+                    self.engine
+                        .reject_play(Instant::now(), PlayRejection::UnsupportedVideo)?;
+                    return Err(RtmpServerError::UnsupportedPlaybackVideo(codec));
+                }
+                let video = video && unsupported.is_none();
+                let Ok(selected) = options.negotiate(audio, video) else {
+                    return self
+                        .engine
+                        .reject_play(Instant::now(), PlayRejection::Rejected);
+                };
+                subscription.restrict_tracks(audio, video);
                 self.grant = Some(grant);
                 self.obs.on_play_started(
                     &subscription.publication().stream_id.to_string(),
                     subscription.id(),
                 );
                 self.role = ActiveStreamRole::Playing(subscription);
-                self.engine.accept_play(Instant::now())
+                self.engine
+                    .accept_play(Instant::now(), selected.options(), known_audio)
             }
             Err(err) => {
                 self.record_rejection("subscribe", &err);

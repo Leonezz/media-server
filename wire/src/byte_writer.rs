@@ -5,7 +5,7 @@ use crate::{
     errors::{WireCodecError, WireCodecResult},
 };
 
-/// Single-pass binary writer backed by [`BytesMut`] with O(1) in-place length backpatching.
+/// Single-pass binary writer backed by [`BytesMut`] with in-place length backpatching.
 #[derive(Debug)]
 pub struct ByteWriter<'a> {
     buf: &'a mut BytesMut,
@@ -204,15 +204,7 @@ impl<'a> ByteWriter<'a> {
 
     /// Encode a MOQT vi64 in its shortest form, including the nine-octet escape.
     pub fn write_vi64(&mut self, value: u64) {
-        let width = crate::vi64_len(value);
-        if width == 9 {
-            self.buf.put_u8(0xff);
-            self.buf.put_u64(value);
-        } else {
-            let mut bytes = value.to_be_bytes();
-            bytes[8 - width] |= !(0xffu8 >> (width - 1));
-            self.buf.put_slice(&bytes[8 - width..]);
-        }
+        self.buf.put_slice(vi64_bytes(value, &mut [0; 9]));
     }
 
     /// Write an RFC 9000 §16 62-bit QUIC variable-length integer (`1`, `2`, `4`, or `8` bytes).
@@ -303,6 +295,36 @@ impl<'a> ByteWriter<'a> {
         })
     }
 
+    /// Write a vi64 byte length and its body atomically (MOQT draft-23 §8.1).
+    ///
+    /// The closure runs once. Short bodies need no move. For a wider prefix the
+    /// body slides right once, after the length has passed the caller's limit.
+    pub fn try_with_vi64_len<E: From<WireCodecError>>(
+        &mut self,
+        max: usize,
+        f: impl FnOnce(&mut ByteWriter<'_>) -> Result<(), E>,
+    ) -> Result<usize, E> {
+        self.transaction(|writer| {
+            let slot = writer.len();
+            writer.write_u8(0);
+            f(writer)?;
+            let end = writer.len();
+            let length = end - slot - 1;
+            if length > max {
+                return Err(WireCodecError::LengthOverflow { value: length, max }.into());
+            }
+            let mut storage = [0; 9];
+            let prefix = vi64_bytes(length as u64, &mut storage);
+            let start = slot + prefix.len();
+            if prefix.len() > 1 {
+                writer.buf.resize(end + (prefix.len() - 1), 0);
+                writer.buf.copy_within(slot + 1..end, start);
+            }
+            writer.buf[slot..start].copy_from_slice(prefix);
+            Ok(length)
+        })
+    }
+
     /// Exclude the fixed header between the length and its payload from the byte count.
     pub fn try_with_u24_be_len_excluding<E: From<WireCodecError>>(
         &mut self,
@@ -362,6 +384,19 @@ impl<'a> ByteWriter<'a> {
     ) -> Result<usize, E> {
         self.try_with_length(4, 0, f)
     }
+}
+
+#[inline]
+fn vi64_bytes(value: u64, storage: &mut [u8; 9]) -> &[u8] {
+    let width = crate::vi64_len(value);
+    storage[1..].copy_from_slice(&value.to_be_bytes());
+    let bytes = &mut storage[9 - width..];
+    if width == 9 {
+        bytes[0] = 0xff;
+    } else {
+        bytes[0] |= !(0xffu8 >> (width - 1));
+    }
+    bytes
 }
 
 impl std::fmt::Write for ByteWriter<'_> {

@@ -1,4 +1,5 @@
 pub mod builder;
+#[cfg(feature = "framed")]
 pub mod framed;
 pub mod reader;
 #[cfg(test)]
@@ -7,7 +8,7 @@ use std::fmt;
 
 use crate::errors::RtspMessageResult;
 use builder::RtspResponseBuilder;
-use tokio_util::bytes::Bytes;
+use bytes::Bytes;
 use wire_codec::WireSchema;
 
 use crate::{

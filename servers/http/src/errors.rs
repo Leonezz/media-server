@@ -22,6 +22,9 @@ pub enum HttpServerError {
     #[context(from = std::io::Error, diagnostic)]
     #[error("HTTP listener failed")]
     Serve,
+    #[context]
+    #[error("VOD file operation failed")]
+    VodFile,
     #[error("HTTP-FLV session failed")]
     Flv(#[from] HttpFlvSessionError),
     #[error("HTTP-fMP4 session failed")]
@@ -206,9 +209,10 @@ impl HttpServerError {
             Self::Authorization(AuthError::Unavailable { .. }) => StatusCode::SERVICE_UNAVAILABLE,
             Self::Parameters(_) => StatusCode::BAD_REQUEST,
             Self::DiscoveryClosed(_) => StatusCode::SERVICE_UNAVAILABLE,
-            Self::Serve(_) | Self::SignalingHeader(_) | Self::DashManifest(_) => {
-                StatusCode::INTERNAL_SERVER_ERROR
-            }
+            Self::Serve(_)
+            | Self::VodFile(_)
+            | Self::SignalingHeader(_)
+            | Self::DashManifest(_) => StatusCode::INTERNAL_SERVER_ERROR,
             Self::Request(status) => *status,
             Self::Flv(error) => flv_status(error),
             Self::Fmp4(error) => fmp4_status(error),
@@ -277,6 +281,7 @@ impl HttpServerError {
             Self::SignalingHeader(_) => reason!("signaling.invalid_header"),
             Self::Signaling(error) => error.diagnostic_or("signaling.failure"),
             Self::Serve(e) => e.diagnostic_or("http.serve"),
+            Self::VodFile(e) => e.diagnostic_or("http.vod_file"),
             Self::Request(status) => reason!("http.request", status = status.as_u16()),
             Self::Authorization(error) => error.reason(),
             Self::Parameters(error) => error.diagnostic_or("http.invalid_parameters"),

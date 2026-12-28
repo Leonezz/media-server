@@ -8,6 +8,7 @@ use syn::{
 use super::{
     RenameRule, extract_first_doc_line, extract_str_lit,
     references::{References, option},
+    ungroup,
 };
 
 fn attributes(attrs: &[Attribute]) -> syn::Result<Vec<Meta>> {
@@ -26,7 +27,7 @@ enum Key {
 
 impl Key {
     fn exact(expr: &Expr) -> syn::Result<Self> {
-        if let Expr::Lit(lit) = expr
+        if let Expr::Lit(lit) = ungroup(expr)
             && let Lit::Str(s) = &lit.lit
         {
             return Ok(Self::Text(s.value()));
@@ -36,7 +37,7 @@ impl Key {
     }
 
     fn range(expr: &Expr) -> syn::Result<Self> {
-        if let Expr::Range(r) = expr
+        if let Expr::Range(r) = ungroup(expr)
             && let (Some(start), RangeLimits::Closed(_), Some(end)) = (&r.start, &r.limits, &r.end)
         {
             let (a, b) = (number(start)?, number(end)?);
@@ -60,7 +61,7 @@ impl Key {
 }
 
 fn number(expr: &Expr) -> syn::Result<u64> {
-    if let Expr::Lit(el) = expr
+    if let Expr::Lit(el) = ungroup(expr)
         && let Lit::Int(n) = &el.lit
     {
         return n.base10_parse();
@@ -72,7 +73,7 @@ fn number(expr: &Expr) -> syn::Result<u64> {
 }
 
 fn status(expr: &Expr) -> syn::Result<Ident> {
-    if let Expr::Path(p) = expr {
+    if let Expr::Path(p) = ungroup(expr) {
         let id = p.path.require_ident()?;
         let kind = match id.to_string().as_str() {
             "assigned" => "Assigned",

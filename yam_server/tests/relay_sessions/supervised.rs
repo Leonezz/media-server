@@ -285,7 +285,7 @@ async fn authorization_failure_is_terminal_and_does_not_end_the_service() {
         .with_ansi(false)
         .with_writer(logs.writer())
         .finish();
-    let _guard = tracing::subscriber::set_default(subscriber);
+    let _guard = yams_diagnostics::testing::set_default!(subscriber);
     let node = Node::new();
     let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
     let url = format!(

@@ -324,7 +324,7 @@ impl RtspClientEngine {
                         }),
                     );
                 }
-                let base_url = extract_content_base(&response, &uri);
+                let base_url = extract_content_base(&response, &self.target.request_uri, &uri);
                 let plan = parse_describe_presentation(sdp_text, &base_url)?;
                 self.presentation = Some(plan);
                 self.begin_track_setup(now, 0, tap)
@@ -394,14 +394,16 @@ impl RtspClientEngine {
     }
 }
 
-fn extract_content_base(response: &RtspResponse, fallback: &Url) -> Url {
+fn extract_content_base(response: &RtspResponse, target_uri: &Url, fallback: &Url) -> Url {
     if let Some(cb) = response.headers().get_unique(RtspHeader::ContentBase)
         && let Ok(parsed) = Url::parse(cb.trim())
+        && crate::url::is_same_rtsp_origin(target_uri, &parsed)
     {
         return parsed;
     }
     if let Some(cl) = response.headers().get_unique(RtspHeader::ContentLocation)
         && let Ok(parsed) = Url::parse(cl.trim())
+        && crate::url::is_same_rtsp_origin(target_uri, &parsed)
     {
         return parsed;
     }

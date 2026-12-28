@@ -1,6 +1,39 @@
-use wire_codec::InspectTextReader;
+use wire_codec::{FieldSpec, InspectTextReader, TextCursor};
 
 use crate::{attributes::SDPAttribute, errors::SDPError};
+
+/// Read a required value from a typed SDP extension attribute.
+pub fn attribute_value<'a>(
+    attr: &'a SDPAttribute,
+    name: &'static str,
+) -> Result<&'a str, SDPError> {
+    match attr {
+        SDPAttribute::Trivial(t) if t.name == name => t
+            .value
+            .as_deref()
+            .ok_or(SDPError::MissingAttributeValue(name)),
+        _ => Err(SDPError::UnexpectedAttribute(name)),
+    }
+}
+
+/// A missing token has a zero-width span at the end of this attribute, even
+/// when the cursor is nested in a larger SDP document.
+pub fn required_token<'a>(
+    cursor: &mut impl TextCursor<'a>,
+    field: FieldSpec,
+    token: Option<&'a str>,
+    name: &'static str,
+) -> Result<&'a str, SDPError> {
+    if let Some(token) = token
+        && !token.is_empty()
+    {
+        return Ok(token);
+    }
+    let input = cursor.remaining_str();
+    cursor.try_map_str(field, &input[input.len()..], |_| {
+        Err(SDPError::MissingAttributeValue(name))
+    })
+}
 
 pub trait SdpAttributeExtension: Sized {
     fn attr_name() -> &'static str;

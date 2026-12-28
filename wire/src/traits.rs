@@ -122,7 +122,7 @@ pub trait WireFrame: WireDecode {
     fn peek_frame_len(buf: &[u8]) -> Result<Option<usize>, Self::Error>;
 }
 
-/// Generic `tokio_util::codec::{Decoder, Encoder}` adapter for any [`WireFrame`] type.
+/// Bounded incremental framing. The optional framed feature adds Tokio adapters.
 #[derive(Debug)]
 pub struct FramedWireCodec<T> {
     max_frame_len: usize,
@@ -166,16 +166,12 @@ impl<T> FramedWireCodec<T> {
     }
 }
 
-#[cfg(feature = "framed")]
-impl<T> Decoder for FramedWireCodec<T>
+impl<T: WireFrame> FramedWireCodec<T>
 where
-    T: WireFrame,
-    <T as WireDecode>::Error: From<std::io::Error> + From<WireCodecError>,
+    T::Error: From<WireCodecError>,
 {
-    type Item = T;
-    type Error = <T as WireDecode>::Error;
-
-    fn decode(&mut self, src: &mut BytesMut) -> Result<Option<Self::Item>, Self::Error> {
+    /// Wait for a complete record, rejecting over-limit lengths before reserving.
+    pub fn decode_frame(&self, src: &mut BytesMut) -> Result<Option<T>, T::Error> {
         if src.is_empty() {
             return Ok(None);
         }
@@ -205,6 +201,43 @@ where
     }
 }
 
+impl<T: WireEncode> FramedWireCodec<T>
+where
+    T::Error: From<WireCodecError>,
+{
+    /// Append one complete frame or restore the existing prefix on failure.
+    pub fn encode_frame(&self, item: &T, dst: &mut BytesMut) -> Result<(), T::Error> {
+        dst.reserve(item.encoded_size_hint().min(self.max_frame_len));
+        ByteWriter::new(dst).transaction(|writer| {
+            let start = writer.len();
+            item.encode(writer)?;
+            let value = writer.len() - start;
+            if value == 0 || value > self.max_frame_len {
+                return Err(WireCodecError::LengthOverflow {
+                    value,
+                    max: self.max_frame_len,
+                }
+                .into());
+            }
+            Ok(())
+        })
+    }
+}
+
+#[cfg(feature = "framed")]
+impl<T> Decoder for FramedWireCodec<T>
+where
+    T: WireFrame,
+    <T as WireDecode>::Error: From<std::io::Error> + From<WireCodecError>,
+{
+    type Item = T;
+    type Error = <T as WireDecode>::Error;
+
+    fn decode(&mut self, src: &mut BytesMut) -> Result<Option<Self::Item>, Self::Error> {
+        self.decode_frame(src)
+    }
+}
+
 #[cfg(feature = "framed")]
 impl<T> Encoder<T> for FramedWireCodec<T>
 where
@@ -227,20 +260,7 @@ where
     type Error = T::Error;
 
     fn encode(&mut self, item: &'a T, dst: &mut BytesMut) -> Result<(), Self::Error> {
-        dst.reserve(item.encoded_size_hint().min(self.max_frame_len));
-        ByteWriter::new(dst).transaction(|writer| {
-            let start = writer.len();
-            item.encode(writer)?;
-            let value = writer.len() - start;
-            if value == 0 || value > self.max_frame_len {
-                return Err(WireCodecError::LengthOverflow {
-                    value,
-                    max: self.max_frame_len,
-                }
-                .into());
-            }
-            Ok(())
-        })
+        self.encode_frame(item, dst)
     }
 }
 

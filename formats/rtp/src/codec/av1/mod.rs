@@ -5,6 +5,7 @@
 
 pub mod parameters;
 
+use bytes::{Bytes, BytesMut};
 use codec_av1::{
     obu::{
         Av1Obu, Av1ObuStream, Av1ObuType, encode_av1_obus, read_av1_leb128, split_av1_obus,
@@ -12,7 +13,6 @@ use codec_av1::{
     },
     seq::{Av1SequenceHeader, inspect_av1_obus},
 };
-use tokio_util::bytes::{Bytes, BytesMut};
 use utils::random::{random_u16, random_u32};
 use wire_codec::{ByteReader, ByteWriter, WireDecode};
 

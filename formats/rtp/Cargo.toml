@@ -10,12 +10,14 @@ authors.workspace = true
 crate-type = ["lib"]
 
 [features]
+framed = ["dep:tokio-util"]
 # Keep the standalone crate's API. Packet-only workspace consumers opt out.
 default = ["codecs"]
 media-types = ["dep:codec-common"]
 codecs = [
+    "dep:either",
     "media-types", "yams-diagnostics/macros",
-    "dep:codec-h264", "dep:codec-hevc", "dep:codec-aac", "dep:codec-opus",
+    "dep:codec-h264", "dep:codec-hevc", "dep:codec-vvc", "dep:codec-aac", "dep:codec-opus",
     "dep:codec-vp8", "dep:codec-vp9", "dep:codec-av1",
     "dep:tracing", "dep:utils", "dep:itertools", "dep:base64", "dep:mpegts-formats", "dep:sdp-formats",
 ]
@@ -24,13 +26,16 @@ codecs = [
 media-standards = { workspace = true }
 yams-diagnostics = { workspace = true }
 thiserror = { workspace = true }
-tokio-util = { workspace = true, features = ["codec"] }
+bytes = { workspace = true }
+either = { workspace = true, optional = true }
+tokio-util = { workspace = true, features = ["codec"], optional = true }
 tracing = { workspace = true, optional = true }
 num = { workspace = true }
 utils = { workspace = true, optional = true }
 wire-codec = { workspace = true }
 codec-h264 = { workspace = true, optional = true }
 codec-hevc = { workspace = true, optional = true }
+codec-vvc = { workspace = true, optional = true }
 codec-aac = { workspace = true, optional = true }
 codec-opus = { workspace = true, optional = true }
 codec-vp8 = { workspace = true, optional = true }

@@ -1,8 +1,8 @@
 //! @see: Information technology - Coding of audio-visual objects Part 3: Audio
 
 use audio_object_type::AudioObjectType;
-use sampling_frequency_index::SamplingFrequencyIndex;
-use tokio_util::bytes::{Buf, Bytes};
+use bytes::{Buf, Bytes};
+use sampling_frequency_index::{SamplingFrequency, SamplingFrequencyIndex};
 use wire_codec::{
     BitDecode, BitEncode, ByteCursor, ByteReader, ByteWriter, InspectValues, MsbBitReader,
     MsbBitWriter, RefRole, StructSchema, ValueInfo, ValueKey, ValueStatus, ValueTable, WireDecode,
@@ -24,9 +24,37 @@ use super::{
 };
 
 pub mod audio_object_type;
+#[cfg(test)]
+mod frequency_tests;
 pub mod reader;
 pub mod sampling_frequency_index;
 pub mod writer;
+
+const SYNC_MARKER_BITS: u32 = 11;
+const SYNC_EXTENSION_TYPE: u16 = 0x2b7;
+const PS_SYNC_EXTENSION_TYPE: u16 = 0x548;
+
+/// Hierarchical signalling requires an extension rate before the inner object type.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum HierarchicalExtension {
+    Sbr(SamplingFrequency),
+    Ps(SamplingFrequency),
+}
+
+impl HierarchicalExtension {
+    pub const fn object_type(self) -> AudioObjectType {
+        match self {
+            Self::Sbr(_) => AudioObjectType::SBR,
+            Self::Ps(_) => AudioObjectType::PS,
+        }
+    }
+
+    pub const fn frequency(self) -> SamplingFrequency {
+        match self {
+            Self::Sbr(rate) | Self::Ps(rate) => rate,
+        }
+    }
+}
 
 /// MPEG-4 AudioSpecificConfig() decoder initialization record.
 #[derive(Debug, Clone, WireSchema)]
@@ -58,31 +86,37 @@ pub mod writer;
     semantics = "1.6.3.15",
     doc = "5-bit fillBits field preceding ALSSpecificConfig() for Audio Lossless Coding (AOT 36)."
 )]
+#[wire_transient(
+    sampling_frequency_index,
+    semantics = "1.6.3.4",
+    values = SamplingFrequencyIndex,
+    doc = "4-bit index selecting the core sampling rate, or 0xF when an explicit 24-bit rate follows."
+)]
+#[wire_transient(
+    extension_sampling_frequency_index,
+    semantics = "1.6.3.8",
+    clause = "1.6.5",
+    values = SamplingFrequencyIndex,
+    doc = "4-bit extension output sampling rate index for explicit hierarchical SBR/PS signalling (AOT 5 or 29)."
+)]
 pub struct AudioSpecificConfig {
     /// Base (or initial extension) MPEG-4 Audio Object Type from GetAudioObjectType().
     #[wire(syntax = "Table 1.20", semantics = "1.6.3.1", values = AudioObjectType)]
     pub audio_object_type: AudioObjectType,
-    /// 4-bit index selecting the core sampling rate, or 0xF when an explicit 24-bit rate follows.
-    #[wire(semantics = "1.6.3.4", values = SamplingFrequencyIndex)]
-    pub sampling_frequency_index: SamplingFrequencyIndex, // 4 bits
-    /// Explicit 24-bit core sampling frequency in Hz, present when sampling_frequency_index is 0xF.
+    /// Core sampling frequency. The explicit 24-bit field is present only after index 0xF.
     #[wire(unit = "Hz", semantics = "1.6.3.3")]
-    pub sampling_frequency: Option<u32>, // 24 bits
+    pub sampling_frequency: SamplingFrequency,
     /// 4-bit predefined channel layout index (1..=7, 11..=14), or 0 when channels are signalled in specific_config.
     #[wire(semantics = "1.6.3.5", table = "Table 1.23")]
     pub channel_configuration: u8, // 4 bits
-    #[wire(skip)]
-    pub sbr_present_flag: i32,
-    #[wire(skip)]
-    pub ps_present_flag: i32,
-    #[wire(skip)]
-    pub extension_audio_object_type: AudioObjectType,
-    /// 4-bit extension output sampling rate index for explicit hierarchical SBR/PS signalling (AOT 5 or 29).
-    #[wire(semantics = "1.6.3.8", clause = "1.6.5", values = SamplingFrequencyIndex)]
-    pub extension_sampling_frequency_index: Option<SamplingFrequencyIndex>, // 4 bits
-    /// Explicit 24-bit extension sampling frequency in Hz when extension_sampling_frequency_index is 0xF.
-    #[wire(unit = "Hz", semantics = "1.6.3.9", clause = "1.6.5")]
-    pub extension_sampling_frequency: Option<u32>, // 24 bits
+    /// Hierarchical SBR/PS output rate. The explicit 24-bit field follows extension index 0xF.
+    #[wire(
+        rename = "extension_sampling_frequency",
+        unit = "Hz",
+        semantics = "1.6.3.9",
+        clause = "1.6.5"
+    )]
+    pub hierarchical_extension: Option<HierarchicalExtension>,
     /// 4-bit channel configuration override when the inner object type after explicit SBR/PS is ER BSAC (AOT 22).
     #[wire(semantics = "1.6.3.16")]
     pub extension_channel_configuration: Option<u8>, // 4 bits
@@ -122,51 +156,155 @@ pub(crate) const fn indexed_channels(index: u8) -> Option<u8> {
 }
 
 impl AudioSpecificConfig {
+    /// Logical storage owned by this configuration, excluding the inline struct.
+    pub fn retained_heap_bytes(&self) -> usize {
+        fn pce_bytes(pce: &super::program_config_element::ProgramConfigElement) -> usize {
+            size_of_val(pce.front_channel_elements.as_slice())
+                + size_of_val(pce.side_channel_elements.as_slice())
+                + size_of_val(pce.back_channel_elements.as_slice())
+                + size_of_val(pce.lfe_element_tag_select.as_slice())
+                + size_of_val(pce.assoc_data_element_tag_select.as_slice())
+                + size_of_val(pce.valid_cc_elements.as_slice())
+                + pce.comment_field_data.len()
+        }
+        let specific = match &self.specific_config {
+            SpecificConfig::Ga(ga) => ga.program_config_element.as_ref().map_or(0, pce_bytes),
+            SpecificConfig::SLS(sls) => sls.program_config_element.as_ref().map_or(0, pce_bytes),
+            SpecificConfig::StructuredAudio(sa) => sa.retained_heap_bytes(),
+            SpecificConfig::ELD(eld) => {
+                size_of_val(eld.eld_ext_data.as_slice())
+                    + eld
+                        .eld_ext_data
+                        .iter()
+                        .map(|ext| ext.other_byte.len())
+                        .sum::<usize>()
+                    + eld.ld_sbr.as_ref().map_or(0, |sbr| {
+                        size_of_val(sbr.ld_sbr_header.sbr_headers.as_slice())
+                    })
+            }
+            SpecificConfig::ALS { config, .. } => {
+                config
+                    .chan_pos
+                    .as_ref()
+                    .map_or(0, |v| size_of_val(v.as_slice()))
+                    + config.orig_header.len()
+                    + config.orig_trailer.len()
+                    + config
+                        .ra_unit_size
+                        .as_ref()
+                        .map_or(0, |v| size_of_val(v.as_slice()))
+                    + config.aux_data.as_ref().map_or(0, |a| a.aux_data.len())
+            }
+            SpecificConfig::Celp(_)
+            | SpecificConfig::Hvxc(_)
+            | SpecificConfig::TTS(_)
+            | SpecificConfig::ErrorResilientCelp(_)
+            | SpecificConfig::ErrorResilientHvxc(_)
+            | SpecificConfig::Parametric()
+            | SpecificConfig::SSC(_)
+            | SpecificConfig::Spatial {}
+            | SpecificConfig::Mpeg1_2 { .. }
+            | SpecificConfig::DST(_)
+            | SpecificConfig::SymbolicMusic()
+            | SpecificConfig::Reserved => 0,
+        };
+        let ep = self
+            .ep_config
+            .as_ref()
+            .and_then(|e| e.error_protection_specific_config.as_ref())
+            .map_or(0, |epc| {
+                size_of_val(epc.predefined_sets.as_slice())
+                    + epc
+                        .predefined_sets
+                        .iter()
+                        .map(|set| {
+                            size_of_val(set.class.as_slice())
+                                + set.class_output_order.as_ref().map_or(0, Vec::len)
+                        })
+                        .sum::<usize>()
+            });
+        specific.saturating_add(ep)
+    }
+
     /// Output clock signalled by the ASC, independent of decoder support.
     /// Implicit extensions cannot be inferred until the media is decoded.
     pub fn output_sample_rate(&self) -> Option<u32> {
-        let core = self.core_sample_rate()?;
+        let core = self.sampling_frequency.clock_hz()?;
+        let extension = self.sbr_frequency().ok()?;
         if let SpecificConfig::ELD(eld) = &self.specific_config {
             return core.checked_mul(eld.sampling_rate_factor());
         }
-        let Some((index, explicit)) = self.sbr_frequency() else {
+        let Some(rate) = extension else {
             return Some(core);
         };
-        let output = index?.resolve(explicit)?;
+        let output = rate.clock_hz()?;
         (output == core || core.checked_mul(2) == Some(output)).then_some(output)
     }
 
-    pub(crate) fn core_sample_rate(&self) -> Option<u32> {
-        self.sampling_frequency_index
-            .resolve(self.sampling_frequency)
-    }
+    // Validate the enclosing selectors before using or emitting a rate. An
+    // inconsistent declaration must never silently fall back to the core.
+    pub(crate) fn sbr_frequency(&self) -> AACCodecResult<Option<SamplingFrequency>> {
+        let hierarchical = self.hierarchical_extension;
+        if hierarchical.is_none()
+            && matches!(
+                self.audio_object_type,
+                AudioObjectType::SBR | AudioObjectType::PS
+            )
+        {
+            return Err(AACCodecError::InvalidSyntax(
+                "hierarchical object type requires an extension rate and inner object type",
+            ));
+        }
+        let needs_channels =
+            hierarchical.is_some() && self.audio_object_type == AudioObjectType::ERBSAC;
+        if self.extension_channel_configuration.is_some() != needs_channels
+            || self
+                .extension_channel_configuration
+                .is_some_and(|ch| ch > 0xf)
+        {
+            return Err(AACCodecError::InvalidSyntax(
+                "inconsistent hierarchical ER BSAC channel configuration",
+            ));
+        }
 
-    // Keep absent SBR distinct from an advertised extension with no usable rate.
-    pub(crate) fn sbr_frequency(&self) -> Option<(Option<SamplingFrequencyIndex>, Option<u32>)> {
-        if self.sbr_present_flag == 1 {
-            Some((
-                self.extension_sampling_frequency_index,
-                self.extension_sampling_frequency,
-            ))
-        } else if let Some(ext) = &self.sync_extension_audio_object_type5 {
-            ext.sbr_present_flag.then_some((
-                ext.extension_sampling_frequency_index,
-                ext.extension_sampling_frequency,
-            ))
-        } else {
-            let ext = self.sync_extension_audio_object_type22.as_ref()?;
-            ext.sbr_present_flag.then_some((
-                ext.extension_sampling_frequency_index,
-                ext.extension_sampling_frequency,
-            ))
+        let marker = self.sync_extension_type;
+        if marker.is_some_and(|m| hierarchical.is_some() || m >= 1 << SYNC_MARKER_BITS)
+            || (marker == Some(SYNC_EXTENSION_TYPE))
+                != self.sync_extension_audio_object_type.is_some()
+        {
+            return Err(AACCodecError::InvalidSyntax(
+                "inconsistent ASC sync extension marker",
+            ));
+        }
+        match (
+            self.sync_extension_audio_object_type,
+            &self.sync_extension_audio_object_type5,
+            &self.sync_extension_audio_object_type22,
+        ) {
+            (Some(AudioObjectType::SBR), Some(ext), None) => {
+                ext.validate()?;
+                Ok(ext.extension_sampling_frequency)
+            }
+            (Some(AudioObjectType::ERBSAC), None, Some(ext)) => {
+                ext.validate()?;
+                Ok(ext.extension_sampling_frequency)
+            }
+            (aot, None, None)
+                if !matches!(aot, Some(AudioObjectType::SBR | AudioObjectType::ERBSAC)) =>
+            {
+                Ok(hierarchical.map(HierarchicalExtension::frequency))
+            }
+            _ => Err(AACCodecError::InvalidSyntax(
+                "sync extension payload does not match object type",
+            )),
         }
     }
 
     pub(crate) fn signals_ps(&self) -> Option<bool> {
-        match self.ps_present_flag {
-            1 => Some(true),
-            0 => Some(false),
-            _ => self
+        match self.hierarchical_extension {
+            Some(HierarchicalExtension::Ps(_)) => Some(true),
+            Some(HierarchicalExtension::Sbr(_)) => None,
+            None => self
                 .sync_extension_audio_object_type5
                 .as_ref()
                 .and_then(|ext| ext.ps_present_flag),
@@ -177,7 +315,7 @@ impl AudioSpecificConfig {
     pub fn output_channels(&self) -> Option<u8> {
         let core = self.core_channels()?;
         if self.signals_ps() == Some(true) {
-            return (core == 1 && self.sbr_frequency().is_some()).then_some(2);
+            return (core == 1 && self.sbr_frequency().ok()?.is_some()).then_some(2);
         }
         Some(core)
     }
@@ -195,7 +333,7 @@ impl AudioSpecificConfig {
             (SpecificConfig::Ga(ga), aot) if aot.is_aac_core() => ga.aac_core_samples(),
             _ => return None,
         };
-        samples.checked_mul(self.output_sample_rate()? / self.core_sample_rate()?)
+        samples.checked_mul(self.output_sample_rate()? / self.sampling_frequency.clock_hz()?)
     }
 
     /// Coded channels before extensions such as parametric stereo. Returns
@@ -374,16 +512,21 @@ impl EpConfig {
     syntax = "1.6.2.1",
     semantics = "1.6.5"
 )]
+#[wire_transient(
+    sbr_present_flag,
+    semantics = "1.6.3.12",
+    doc = "1-bit flag indicating that SBR tool data is present in the stream."
+)]
+#[wire_transient(
+    extension_sampling_frequency_index,
+    semantics = "1.6.3.8",
+    values = SamplingFrequencyIndex,
+    doc = "4-bit SBR output sampling frequency index, present when sbr_present_flag is 1."
+)]
 pub struct SyncExtensionAudioObjectType5 {
-    /// 1-bit flag indicating that SBR tool data is present in the stream.
-    #[wire(semantics = "1.6.3.12")]
-    pub sbr_present_flag: bool, // 1 bit
-    /// 4-bit SBR output sampling frequency index, present when sbr_present_flag is 1.
-    #[wire(semantics = "1.6.3.8", values = SamplingFrequencyIndex)]
-    pub extension_sampling_frequency_index: Option<SamplingFrequencyIndex>, // 4 bits
-    /// Explicit 24-bit SBR output sampling frequency in Hz when extension_sampling_frequency_index is 0xF.
+    /// SBR output rate when present. The explicit 24-bit field follows extension index 0xF.
     #[wire(unit = "Hz", semantics = "1.6.3.9")]
-    pub extension_sampling_frequency: Option<u32>, // 24 bits
+    pub extension_sampling_frequency: Option<SamplingFrequency>,
     /// Optional 11-bit nested syncExtensionType following SBR extension fields.
     #[wire(
         hex,
@@ -403,16 +546,50 @@ pub struct SyncExtensionAudioObjectType5 {
     syntax = "1.6.2.1",
     semantics = "1.6.5"
 )]
+#[wire_transient(
+    sbr_present_flag,
+    semantics = "1.6.3.12",
+    doc = "1-bit flag indicating that SBR tool data is present in the stream."
+)]
+#[wire_transient(
+    extension_sampling_frequency_index,
+    semantics = "1.6.3.8",
+    values = SamplingFrequencyIndex,
+    doc = "4-bit SBR output sampling frequency index, present when sbr_present_flag is 1."
+)]
 pub struct SyncExtensionAudioObjectType22 {
-    /// 1-bit flag indicating that SBR tool data is present for the ER BSAC stream.
-    pub sbr_present_flag: bool, // 1 bit
-    /// 4-bit SBR output sampling frequency index, present when sbr_present_flag is 1.
-    #[wire(semantics = "1.6.3.8", values = SamplingFrequencyIndex)]
-    pub extension_sampling_frequency_index: Option<SamplingFrequencyIndex>, // 4 bits
-    /// Explicit 24-bit SBR output sampling frequency in Hz when extension_sampling_frequency_index is 0xF.
+    /// SBR output rate when present. The explicit 24-bit field follows extension index 0xF.
     #[wire(unit = "Hz", semantics = "1.6.3.9")]
-    pub extension_sampling_frequency: Option<u32>, // 24 bits
+    pub extension_sampling_frequency: Option<SamplingFrequency>,
     /// 4-bit extended channel configuration for ER BSAC.
     #[wire(semantics = "1.6.3.16")]
     pub extension_channel_configuration: u8, // 4 bits
+}
+
+impl SyncExtensionAudioObjectType5 {
+    fn validate(&self) -> AACCodecResult<()> {
+        if (self.extension_sampling_frequency.is_none() && self.sync_extension_type.is_some())
+            || self
+                .sync_extension_type
+                .is_some_and(|marker| marker >= 1 << SYNC_MARKER_BITS)
+            || (self.sync_extension_type == Some(PS_SYNC_EXTENSION_TYPE))
+                != self.ps_present_flag.is_some()
+        {
+            return Err(AACCodecError::InvalidSyntax(
+                "inconsistent SBR/PS sync extension",
+            ));
+        }
+        Ok(())
+    }
+}
+
+impl SyncExtensionAudioObjectType22 {
+    fn validate(&self) -> AACCodecResult<()> {
+        if self.extension_channel_configuration > 0xf {
+            return Err(AACCodecError::InvalidSyntax(
+                "ER BSAC extension channel configuration exceeds 4 bits",
+            ));
+        }
+        Ok(())
+    }
 }

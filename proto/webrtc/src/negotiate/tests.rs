@@ -45,6 +45,57 @@ a=rtpmap:111 opus/48000/2\r\n\
 a=fmtp:111 minptime=10;useinbandfec=1\r\n";
 
 #[test]
+fn rtsp_h266_never_becomes_a_webrtc_candidate_or_preference() {
+    use crate::errors::WebRtcProtoError;
+
+    for codec in [VideoCodecCommon::VVC, VideoCodecCommon::AV2] {
+        assert!(matches!(
+            webrtc_video_codec(codec),
+            Err(WebRtcProtoError::UnsupportedVideo(id)) if id == codec
+        ));
+    }
+    let fp = "11:22:33:44:55:66:77:88:99:AA:BB:CC:DD:EE:FF:00:11:22:33:44:55:66:77:88:99:AA:BB:CC:DD:EE:FF:00";
+    let explicit = build_whip_client_offer(WhipClientOfferParams {
+        local_ufrag: "cliUfrag",
+        local_pwd: "cliPassword1234567890123",
+        cert_fingerprint: fp,
+        local_candidates: &[],
+        stream_id: "camera",
+        video_codec: Some(RtpVideoCodec::H266),
+        video_fmtp: None,
+        enable_video_rtx: false,
+        simulcast_layers: &[],
+        audio_codec: None,
+        enable_trickle: false,
+    });
+    assert!(matches!(
+        explicit,
+        Err(WebRtcProtoError::UnsupportedVideo(VideoCodecCommon::VVC))
+    ));
+    let offer = SAMPLE_OFFER.replace("96 VP8/90000", "96 H266/90000");
+    let negotiated = negotiate_sdp(NegotiateParams {
+        role: SessionRole::WhipPublish,
+        offer_sdp: &offer,
+        local_ufrag: "srvUfrag",
+        local_pwd: "srvPassword1234567890123",
+        cert_fingerprint: fp,
+        candidate_ips: &[],
+        udp_port: 8000,
+        tcp_port: None,
+        ice_mode: IceMode::Lite,
+        has_video: true,
+        has_audio: true,
+        whep_msid: WhepMsidConfig::default(),
+    })
+    .unwrap();
+    let track = negotiated.video.unwrap();
+    assert_eq!(
+        (track.payload_type, track.codec),
+        (102, RtpVideoCodec::H264)
+    );
+}
+
+#[test]
 fn whip_rejects_unsupported_audio_with_video_and_accepts_an_opus_alternative() {
     use crate::errors::WebRtcProtoError;
     use codec_common::audio::AudioCodecCommon;
@@ -423,22 +474,25 @@ a=rid:m send max-width=640;max-height=360;max-br=800000\r\n\
 a=rid:l send max-width=320;max-height=180;max-br=250000\r\n\
 a=simulcast:send h;m;~l\r\n";
 
-    let whip = negotiate_sdp(NegotiateParams {
-        role: SessionRole::WhipPublish,
-        offer_sdp: sim_offer,
-        local_ufrag: "srvU",
-        local_pwd: "srvPassword1234567890123",
-        cert_fingerprint: fp,
-        candidate_ips: &ips,
-        udp_port: 8000,
-        tcp_port: None,
-        ice_mode: IceMode::Lite,
-        has_video: true,
-        has_audio: true,
-        whep_msid: WhepMsidConfig::default(),
-    })
-    .unwrap();
+    let negotiate = |offer_sdp: &str| {
+        negotiate_sdp(NegotiateParams {
+            role: SessionRole::WhipPublish,
+            offer_sdp,
+            local_ufrag: "srvU",
+            local_pwd: "srvPassword1234567890123",
+            cert_fingerprint: fp,
+            candidate_ips: &ips,
+            udp_port: 8000,
+            tcp_port: None,
+            ice_mode: IceMode::Lite,
+            has_video: true,
+            has_audio: true,
+            whep_msid: WhepMsidConfig::default(),
+        })
+        .unwrap()
+    };
 
+    let whip = negotiate(sim_offer);
     assert_eq!(whip.extmap.rtp_stream_id, Some(10));
     assert_eq!(whip.extmap.repaired_rtp_stream_id, Some(11));
     assert!(
@@ -461,6 +515,38 @@ a=simulcast:send h;m;~l\r\n";
     assert!(!layers[0].paused);
     assert_eq!(layers[2].rid, "l");
     assert!(layers[2].paused);
+
+    let (prefix, _) = sim_offer.split_once("a=rid:").unwrap();
+    let ids: Vec<_> = (0..=MAX_SIMULCAST_LAYERS)
+        .map(|i| format!("r{i}"))
+        .collect();
+    let declarations: String = ids
+        .iter()
+        .map(|id| format!("a=rid:{id} send\r\n"))
+        .collect();
+    let offer = format!(
+        "{prefix}{declarations}a=simulcast:send {}\r\n",
+        ids.join(";")
+    );
+    let bounded = negotiate(&offer);
+    let video = bounded.video.unwrap();
+    assert_eq!(video.simulcast_layers.len(), MAX_SIMULCAST_LAYERS);
+    assert_eq!(video.rids.len(), MAX_SIMULCAST_LAYERS);
+    assert_eq!(video.simulcast.unwrap().send.len(), MAX_SIMULCAST_LAYERS);
+    assert!(
+        !bounded
+            .answer_sdp
+            .contains(&format!("a=rid:r{MAX_SIMULCAST_LAYERS} "))
+    );
+
+    let sources = (1..=MAX_SIMULCAST_LAYERS + 1)
+        .map(|n| n.to_string())
+        .collect::<Vec<_>>()
+        .join(" ");
+    let fallback = negotiate(&format!("{prefix}a=ssrc-group:SIM {sources}\r\n"));
+    let video = fallback.video.unwrap();
+    assert_eq!(video.simulcast_layers.len(), MAX_SIMULCAST_LAYERS);
+    assert!(video.rids.is_empty());
 }
 
 #[test]
@@ -591,6 +677,120 @@ a=fmtp:99 apt=98\r\n";
             .answer_sdp
             .contains("a=fmtp:106 level-idx=8;profile=0;tier=0\r\n")
     );
+}
+
+#[test]
+fn whip_simulcast_answer_rejects_inconsistent_layers_before_commit() {
+    use crate::errors::WebRtcProtoError;
+
+    let fp = "AA:BB:CC:DD:EE:FF:00:11:22:33:44:55:66:77:88:99:AA:BB:CC:DD:EE:FF:00:11:22:33:44:55:66:77:88:99";
+    let layers = [
+        WhipSimulcastLayerSpec::new("l", 1001, Some(1002)),
+        WhipSimulcastLayerSpec::new("h", 2001, Some(2002)).with_resolution(1280, 720, None),
+    ];
+    let mut offer = build_whip_client_offer_with_extensions(
+        WhipClientOfferParams {
+            local_ufrag: "cliU",
+            local_pwd: "cliPassword12345678901234",
+            cert_fingerprint: fp,
+            local_candidates: &[],
+            stream_id: "sim",
+            video_codec: Some(RtpVideoCodec::H264),
+            video_fmtp: None,
+            enable_video_rtx: true,
+            simulcast_layers: &layers,
+            audio_codec: None,
+            enable_trickle: true,
+        },
+        OfferExtensions {
+            video_fec: true,
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    let server = negotiate_sdp(NegotiateParams {
+        role: SessionRole::WhipPublish,
+        offer_sdp: &offer.local_sdp,
+        local_ufrag: "srvU",
+        local_pwd: "srvPassword12345678901234",
+        cert_fingerprint: fp,
+        candidate_ips: &[IpAddr::V4(Ipv4Addr::LOCALHOST)],
+        udp_port: 8000,
+        tcp_port: None,
+        ice_mode: IceMode::Lite,
+        has_video: true,
+        has_audio: false,
+        whep_msid: WhepMsidConfig::default(),
+    })
+    .unwrap();
+    let answer = &server.answer_sdp;
+    let offered = offer.video.as_ref().unwrap().simulcast_layers.clone();
+    let rid = "a=rid:l recv\r\n";
+    let sim = "a=simulcast:recv l;h\r\n";
+    assert!(answer.contains(rid) && answer.contains(sim));
+    for malformed in [
+        answer.replace(rid, ""),
+        answer.replace(rid, "a=rid:l send\r\n"),
+        answer.replace(rid, "a=rid:l recv max-width=320\r\n"),
+        answer.replace(
+            "a=extmap:10 urn:ietf:params:rtp-hdrext:sdes:rtp-stream-id\r\n",
+            "",
+        ),
+        answer.replace(rid, &rid.repeat(2)),
+        answer.replace(rid, "a=rid:x recv\r\n"),
+        answer
+            .replace(rid, "a=rid:x recv\r\n")
+            .replace(sim, "a=simulcast:recv x;h\r\n"),
+        answer.replace(sim, ""),
+        answer
+            .replace(sim, "")
+            .replace(rid, "")
+            .replace("a=rid:h recv\r\n", ""),
+        answer.replace(sim, &sim.repeat(2)),
+        answer.replace(sim, "a=simulcast:send l;h\r\n"),
+        answer.replace(sim, "a=simulcast:recv l;l\r\n"),
+        answer.replace(sim, "a=simulcast:recv l,h;h\r\n"),
+        answer.replace(sim, "a=simulcast:recv ~l;~h\r\n"),
+        answer.replace(sim, "a=simulcast:recv h\r\n"),
+    ] {
+        assert!(matches!(
+            apply_client_offer_answer(&mut offer, &malformed),
+            Err(WebRtcProtoError::Negotiation(_))
+        ));
+        assert!(offer.remote_ufrag.is_empty());
+        assert_eq!(offer.video.as_ref().unwrap().simulcast_layers, offered);
+    }
+
+    let mut reordered = offer.clone();
+    apply_client_offer_answer(
+        &mut reordered,
+        &answer.replace(sim, "a=simulcast:recv h;l\r\n"),
+    )
+    .unwrap();
+    let video = reordered.video.unwrap();
+    assert_eq!(video.ssrc, 2001);
+    assert_eq!(
+        video.simulcast_layers,
+        [offered[1].clone(), offered[0].clone()]
+    );
+    assert_eq!(video.rids[0].id, "h");
+
+    let only_high = answer
+        .replace(rid, "")
+        .replace(sim, "a=simulcast:recv h\r\n");
+    apply_client_offer_answer(&mut offer, &only_high).unwrap();
+    let video = offer.video.unwrap();
+    assert_eq!(video.simulcast_layers, offered[1..]);
+    assert_eq!(video.ssrc, 2001);
+    assert_eq!(video.rtx.unwrap().ssrc, 2002);
+    assert_eq!(video.rids.len(), 1);
+    assert_eq!(video.rids[0].id, "h");
+    assert_eq!(video.rids[0].max_width(), Some(1280));
+    assert_eq!(video.simulcast.unwrap().send[0].alternatives[0].rid, "h");
+    let Some(NegotiatedVideoFec::FlexFec { ssrc, .. }) = offer.video_fec else {
+        panic!("FlexFEC missing")
+    };
+    assert_eq!(Some(ssrc), offered[1].fec_ssrc);
 }
 
 #[test]

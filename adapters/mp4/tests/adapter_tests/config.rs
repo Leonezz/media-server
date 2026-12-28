@@ -1,5 +1,105 @@
 use super::*;
 
+fn unsupported_video_samples() -> [MediaFrame; 2] {
+    use codec_common::video::reader::parse_to_nal_units;
+    let vtm = include_bytes!("../../../../analyzer/inputs/tests/vtm.vvc");
+    let ivf = include_bytes!("../../../../analyzer/inputs/tests/svt-av2.ivf");
+    // First complete VTM picture and the first IVF temporal unit.
+    [
+        (VideoCodecCommon::VVC, &vtm[..364]),
+        (VideoCodecCommon::AV2, &ivf[44..286]),
+    ]
+    .map(|(codec, bytes)| MediaFrame::Video {
+        frame_info: VideoFrameInfo::new(
+            codec,
+            FrameType::KeyFrame,
+            MediaFrameTimestamp::with_timestamp_ms(0),
+        ),
+        payload: parse_to_nal_units(bytes, codec, None).unwrap(),
+    })
+}
+
+#[test]
+fn muxers_reject_vvc_and_av2_before_video_config_without_pinning_the_track() {
+    use mp4_adapter::errors::Mp4AdapterError;
+    let unsupported = unsupported_video_samples();
+    let valid = build_h264_and_opus_test_frames();
+    let exercise = |push: &mut dyn FnMut(&MediaFrame) -> Result<(), Mp4AdapterError>| {
+        for frame in &unsupported {
+            let mut disguised = frame.clone();
+            let MediaFrame::Video { frame_info, .. } = &mut disguised else {
+                unreachable!()
+            };
+            frame_info.codec_id = VideoCodecCommon::AVC;
+            for bad in [frame, &disguised] {
+                assert!(matches!(
+                    push(bad),
+                    Err(Mp4AdapterError::UnsupportedCodec(_))
+                ));
+            }
+        }
+        for frame in &valid {
+            push(frame).unwrap();
+        }
+    };
+    let mut file = Mp4Muxer::new(Cursor::new(Vec::new()));
+    exercise(&mut |f| file.write_frame(f));
+    let mut fmp4 = Fmp4Muxer::new(Vec::new(), Default::default());
+    exercise(&mut |f| fmp4.write_frame(f));
+    let mut live = Fmp4StreamMuxEngine::new(Default::default()).unwrap();
+    exercise(&mut |f| live.push_frame(f).map(drop));
+    live.finish_eof().unwrap();
+    let mut ingest = Fmp4StreamMuxEngine::new_cmaf(Default::default()).unwrap();
+    exercise(&mut |f| ingest.push_frame(f).map(drop));
+    ingest.finish_eof().unwrap();
+    let mut cmaf = CmafSegmenter::new(Default::default()).unwrap();
+    exercise(&mut |f| cmaf.push_frame(f).map(drop));
+    cmaf.finish().unwrap();
+    for stats in [
+        file.finish().unwrap(),
+        fmp4.finish().unwrap(),
+        live.stats(),
+        ingest.stats(),
+        cmaf.stats(),
+    ] {
+        assert_eq!((stats.video_frames, stats.audio_frames), (4, 4));
+    }
+}
+
+#[test]
+fn fragment_mux_ignores_disabled_video_other_layers_and_supported_samples_awaiting_config() {
+    let mut audio = Fmp4StreamMuxEngine::new(Fmp4StreamMuxConfig {
+        expect_video: false,
+        ..Default::default()
+    })
+    .unwrap();
+    let mut cmaf = CmafSegmenter::new(CmafSegmenterConfig {
+        expect_video: false,
+        ..Default::default()
+    })
+    .unwrap();
+    let mut video = Fmp4StreamMuxEngine::new(Default::default()).unwrap();
+    let valid = build_h264_and_opus_test_frames();
+    assert!(!video.push_frame_traced(&valid[2]).unwrap().accepted);
+    assert!(video.push_frame_traced(&valid[0]).unwrap().accepted);
+    for sample in unsupported_video_samples() {
+        assert!(!audio.push_frame_traced(&sample).unwrap().accepted);
+        assert!(cmaf.push_frame(&sample).unwrap().is_empty());
+        let sample = sample.with_video_layer(Some("other".into()));
+        assert!(!video.push_frame_traced(&sample).unwrap().accepted);
+    }
+    assert_eq!(video.pending_samples(), 0);
+    for frame in [&valid[1], &valid[3]] {
+        assert!(audio.push_frame_traced(frame).unwrap().accepted);
+        cmaf.push_frame(frame).unwrap();
+    }
+    audio.finish_eof().unwrap();
+    cmaf.finish().unwrap();
+    for stats in [audio.stats(), cmaf.stats()] {
+        assert_eq!((stats.video_frames, stats.audio_frames), (0, 1));
+    }
+}
+
 #[test]
 fn assigned_extended_audio_object_keeps_its_codec_identity_without_a_decoder() {
     use mp4_adapter::{

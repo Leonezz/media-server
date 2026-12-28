@@ -134,7 +134,7 @@ where
                 )
                 .await?
                 .handle;
-            prepare(handle, authorized).await
+            Ok::<_, HttpServerError>(prepare(handle, authorized).await?)
         }
     };
 
@@ -157,7 +157,7 @@ where
             }
             Err(err) => return Err(err.into()),
         };
-        match load(authorized).await.map_err(HttpServerError::from) {
+        match load(authorized).await {
             Ok(item) => prepared.push(item),
             // A missing layer must not hide a more specific failure from another layer.
             Err(error) if error.status() == StatusCode::NOT_FOUND && failure.is_some() => {}
@@ -256,6 +256,7 @@ mod tests {
             protocols_info: watch::channel(ServerProtocolsInfo::from_http_port(0)).1,
             moq_cert_hashes_getter: None,
             relays: None,
+            node: None,
             playback: Default::default(),
             stream_center: _center.handle(),
             signaling: None,
@@ -291,7 +292,7 @@ mod tests {
             .with_max_level(tracing::Level::WARN)
             .with_writer(logs.writer())
             .finish();
-        let _guard = tracing::subscriber::set_default(subscriber);
+        let _guard = yams_diagnostics::testing::set_default!(subscriber);
 
         let err = select_publication(&ctx, &auth, ManifestScope::AllLayers)
             .await

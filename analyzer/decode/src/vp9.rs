@@ -4,7 +4,7 @@ use std::sync::Arc;
 
 use analyzer_core::{
     AnalysisSession, FrameId, MediaFrame, SubUnitId,
-    presentation::{ActionKind, DecodeAction, PictureId},
+    presentation::{ActionKind, DecodeAction, DecodeActionId, PictureId},
 };
 use analyzer_playback::{
     BlockMap, ColorConversion, DecodedVideoFrame, DefaultMatrix, FrameError, PlaneLayout,
@@ -19,9 +19,12 @@ use codec_vp9::{
         Capture, Decoded, Decoder, Frame, FrameRequest, Inspection, ParsedFrame, SyntaxReader,
         SyntaxRequest,
     },
-    header::{Vp9ColorConfig, Vp9FrameHeader, Vp9FrameHeaderKind},
+    header::{
+        Vp9ColorConfig, Vp9ColorSpace, Vp9Frame, Vp9FrameHeader, Vp9FrameHeaderKind, Vp9Restart,
+    },
+    superframe::split_superframe,
 };
-use wire_codec::WireDecodeWith;
+use wire_codec::{WireDecode, WireDecodeWith};
 
 use crate::{
     errors::VideoIssue,
@@ -31,13 +34,16 @@ use crate::{
         start,
     },
     video::{DecodePurpose, PictureDecoder},
+    vpx,
 };
 
 mod blocks;
 
+type Streams = vpx::Streams<Decoder<PictureId>, Decoder<()>>;
+
 #[derive(Default)]
 pub(crate) struct Vp9Decoder {
-    replay: Option<Box<Replay<Decoder<PictureId>>>>,
+    replay: Option<Box<Replay<Streams>>>,
 }
 
 type Slots = [Option<PictureId>; 8];
@@ -136,9 +142,10 @@ impl PictureDecoder for Vp9Decoder {
         let (Some(restart), Ok(config)) = (start(s, id), configuration(s, id)) else {
             return false;
         };
-        if !s
-            .frame(id)
-            .is_some_and(|f| !f.is_corrupted && !f.is_error_propagated)
+        if !vpx::available(s, id)
+            || !s
+                .frame(id)
+                .is_some_and(|f| !f.is_corrupted && !f.is_error_propagated)
             || PictureTarget::display(s, id, DecodePurpose::Thumbnail).is_err()
         {
             return false;
@@ -228,12 +235,31 @@ impl Vp9Decoder {
         };
         let mut output = Output::default();
         let mut observation = None;
-        seek.run(
+        let plan = vpx::plan(&seek, self.replay.as_deref(), blocked, cancelled, |bytes| {
+            let first = split_superframe(bytes)
+                .map_err(codec_vp9::decode::DecodeError::from)?
+                .into_iter()
+                .next()
+                .ok_or("Empty VP9 alpha superframe")?;
+            let frame =
+                Vp9Frame::decode_exact(first).map_err(codec_vp9::decode::DecodeError::from)?;
+            Ok(frame.restart == Vp9Restart::Independent)
+        })?;
+        seek.run_from(
+            plan,
             &mut self.replay,
             cancelled,
             blocked,
-            |decoder, record, stop| {
+            |streams, record, stop| {
                 let graph = s.presentation();
+                let mut alpha = alpha_displays(
+                    streams,
+                    s,
+                    record.id,
+                    selected.and_then(|d| d.trigger),
+                    stop,
+                )?;
+                let decoder = &mut streams.color;
                 let mut actions = graph
                     .actions_for_record(record.id)
                     .filter(|a| !matches!(a.kind, ActionKind::Configure(_)))
@@ -268,6 +294,15 @@ impl Vp9Decoder {
                     }
                     if h.shown() != a.display.is_some() {
                         return Err("VP9 display disagrees with the action index".into());
+                    }
+                    if let Some(opacity) = &mut alpha
+                        && h.shown()
+                        && opacity.sizes.next() != Some((read.frame.width, read.frame.height))
+                    {
+                        return Err(VideoIssue::Invalid(
+                            "VP9 alpha dimensions disagree with the color picture",
+                        )
+                        .alpha());
                     }
                     let repeated = match h.kind {
                         Vp9FrameHeaderKind::ShowExistingFrame {
@@ -342,6 +377,7 @@ impl Vp9Decoder {
                         output.frame = Some(preview(
                             record,
                             &read.frame,
+                            alpha.as_ref().map(AlphaDisplays::selected).transpose()?,
                             config.as_ref(),
                             observation.take(),
                             stop,
@@ -423,9 +459,73 @@ impl PointReplay for Map {
     }
 }
 
+struct AlphaDisplays {
+    sizes: std::vec::IntoIter<(usize, usize)>,
+    selected: Option<Arc<Frame>>,
+}
+
+impl AlphaDisplays {
+    fn selected(&self) -> Result<&Frame, VideoIssue> {
+        self.selected
+            .as_deref()
+            .ok_or_else(|| VideoIssue::Invalid("Missing selected VP9 alpha display").alpha())
+    }
+}
+
+/// Pair visible outputs by their ordinal in this block. The alpha encoder
+/// chooses its own hidden frames and slots, including show-existing triggers.
+/// Only the selected surface survives the packet, even for a superframe.
+fn alpha_displays(
+    streams: &mut Streams,
+    s: &AnalysisSession,
+    id: FrameId,
+    trigger: Option<DecodeActionId>,
+    stop: &mut dyn FnMut() -> bool,
+) -> Result<Option<AlphaDisplays>, VideoIssue> {
+    streams.alpha(s, id, |decoder, bytes| {
+        let mut displays = s
+            .presentation()
+            .actions_for_record(id)
+            .filter(|a| a.display.is_some());
+        let mut selected = None;
+        let mut sizes = Vec::new();
+        for raw in split_superframe(bytes).map_err(codec_vp9::decode::DecodeError::from)? {
+            let read = Decoded::decode_with_exact(
+                raw,
+                FrameRequest {
+                    decoder,
+                    origin: (),
+                    capture: Capture::Off,
+                    cancelled: stop,
+                },
+            )?;
+            if read.frame.color.bit_depth.as_u8() != 8
+                || read.frame.color.color_space == Vp9ColorSpace::Srgb
+            {
+                return Err("VP9 alpha requires an 8-bit luma plane".into());
+            }
+            if read.header.shown() {
+                let action = displays.next().ok_or("Extra VP9 alpha display")?;
+                sizes.push((read.frame.width, read.frame.height));
+                if Some(action.id) == trigger {
+                    selected = Some(read.frame);
+                }
+            }
+        }
+        if displays.next().is_some() {
+            return Err("Missing VP9 alpha display".into());
+        }
+        Ok(AlphaDisplays {
+            sizes: sizes.into_iter(),
+            selected,
+        })
+    })
+}
+
 fn preview(
     record: &MediaFrame,
     frame: &Frame,
+    alpha: Option<&Frame>,
     config: Option<&VpCodecConfigurationRecord>,
     map: Option<Map>,
     cancelled: &mut dyn FnMut() -> bool,
@@ -433,14 +533,19 @@ fn preview(
     let color = frame.color;
     let depth = color.bit_depth.as_u8();
     let signal = analyzer_inputs::vp9_signal(color, config);
+    let planes = VideoPlanes::try_from_rows(
+        (frame.width as u32, frame.height as u32),
+        plane_layout(color),
+        depth,
+        |c| frame.planes[c as usize].visible(),
+        &mut *cancelled,
+    )?;
+    let planes = match alpha {
+        Some(a) => vpx::attach(planes, a.planes[0].visible(), cancelled)?,
+        None => planes,
+    };
     Ok(DecodedVideoFrame {
-        planes: VideoPlanes::try_from_rows(
-            (frame.width as u32, frame.height as u32),
-            plane_layout(color),
-            depth,
-            |c| frame.planes[c as usize].visible(),
-            cancelled,
-        )?,
+        planes,
         blocks: map.map(BlockMap::new),
         block_error: None,
         picture_hash: None,

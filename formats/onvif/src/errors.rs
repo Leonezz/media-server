@@ -2,13 +2,13 @@ use thiserror::Error;
 use yams_diagnostics::{Diagnostic, Reason, reason, with_context};
 
 #[with_context]
-#[derive(Debug, Error)]
+#[derive(Error)]
 pub enum OnvifFormatError {
     #[error("wire error: {0}")]
     Wire(#[from] wire_codec::WireCodecError),
     #[error("XML error: {0}")]
     Xml(#[from] wire_codec::xml::XmlError),
-    #[error("SOAP 1.2 fault ({code}): {reason}")]
+    #[error("SOAP 1.2 fault")]
     SoapFault {
         code: String,
         subcode: Option<String>,
@@ -18,6 +18,14 @@ pub enum OnvifFormatError {
     InvalidXml(&'static str),
     #[error("invalid WS-Security UsernameToken: {0}")]
     InvalidSecurity(&'static str),
+}
+
+// Remote fault text and identifiers are available to the caller for
+// protocol handling, but must not enter a log, diagnostic or inspection tree.
+impl std::fmt::Debug for OnvifFormatError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        std::fmt::Display::fmt(self, f)
+    }
 }
 
 impl Diagnostic for OnvifFormatError {

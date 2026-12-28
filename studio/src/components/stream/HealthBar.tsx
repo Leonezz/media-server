@@ -4,7 +4,7 @@ import { Button } from '@/components/ui/primitives';
 import { useStudioStore } from '@/core/store';
 import { cn } from '@/lib/utils';
 import type { NodeReport, StreamSnapshot } from '@/types/observability';
-import { downstreamHealth, projectNode } from '@/domains/telemetry';
+import { downstreamHealth, projectNode, videoSize } from '@/domains/telemetry';
 import { subscriptionCounts } from '@/domains/association';
 
 type HealthLevel = 'ok' | 'warn' | 'err' | 'idle';
@@ -145,7 +145,7 @@ export function HealthBar({
         </span>
         {vc && (
           <span className="text-xs text-zinc-400 mono-num hidden xl:inline">
-            {vc.codec} {vc.width}×{vc.height}
+            {vc.codec} {videoSize(vc)}
             {ac ? ` · ${ac.codec}` : ''}
           </span>
         )}

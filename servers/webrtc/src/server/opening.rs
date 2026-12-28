@@ -40,8 +40,8 @@ use crate::{
     },
     obs::WebRtcSessionObs,
     session::{SessionCommand, SessionNotify, StreamHandle, WebRtcSession},
-    transport::BoundUdpSockets,
 };
+use webrtc_transport::BoundUdpSockets;
 
 const MAX_PENDING_OPENS: usize = 64;
 const SESSION_QUEUE_CAPACITY: usize = 512;
@@ -393,9 +393,9 @@ impl SessionFactory<'_> {
         // WHEP cannot change the advertised codecs after the offer. Restrict the
         // plan to observed or signaled tracks and let an early caller retry.
         let has_video = options.tracks().video()
-            && video.codec().is_some_and(|codec| {
-                rtp_formats::payload_types::RtpVideoCodec::try_from(codec).is_ok()
-            });
+            && video
+                .codec()
+                .is_some_and(|codec| webrtc_proto::negotiate::webrtc_video_codec(codec).is_ok());
         if options.tracks().audio()
             && let Some(codec) = audio.codec()
         {
@@ -508,7 +508,7 @@ impl SessionFactory<'_> {
                         .is_some_and(webrtc_proto::negotiate::is_webrtc_audio_codec))
                     || (unknown_video
                         && codecs.video.is_some_and(|codec| {
-                            rtp_formats::payload_types::RtpVideoCodec::try_from(codec).is_ok()
+                            webrtc_proto::negotiate::webrtc_video_codec(codec).is_ok()
                         }))
             })
         });

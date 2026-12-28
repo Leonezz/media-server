@@ -16,6 +16,7 @@ media-core = { workspace = true }
 mpegps-adapter = { workspace = true }
 observability = { workspace = true }
 rtp-formats = { workspace = true }
+serde = { workspace = true }
 server-utils = { workspace = true }
 sip-formats = { workspace = true }
 sip-proto = { workspace = true }
@@ -23,10 +24,12 @@ stream-center = { workspace = true }
 stream-types = { workspace = true }
 thiserror = { workspace = true }
 tokio = { workspace = true, features = ["io-util", "macros", "net", "rt", "sync", "time"] }
-tokio-util = { workspace = true }
+tokio-util = { workspace = true, features = ["rt"] }
 tracing = { workspace = true }
 wire-codec = { workspace = true }
 yams-diagnostics = { workspace = true, features = ["macros"] }
 
 [dev-dependencies]
+tokio = { workspace = true, features = ["test-util"] }
+tracing-subscriber = { workspace = true }
 yams-diagnostics = { workspace = true, features = ["test-support"] }

@@ -77,15 +77,8 @@ impl Mp3Frame {
 }
 
 fn crc16(header: &[u8], side: &[u8]) -> u16 {
-    // MSB first, x^16 + x^15 + x^2 + 1, all-ones initial register.
-    let mut crc = 0xffffu16;
-    for &byte in header.iter().chain(side) {
-        crc ^= u16::from(byte) << 8;
-        for _ in 0..8 {
-            crc = (crc << 1) ^ if crc & 0x8000 != 0 { 0x8005 } else { 0 };
-        }
-    }
-    crc
+    use wire_codec::crc::crc16_8005;
+    crc16_8005(crc16_8005(u16::MAX, header), side)
 }
 
 impl WireFrame for Mp3Frame {

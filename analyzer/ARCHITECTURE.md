@@ -200,7 +200,13 @@ flowchart TD
    lookup agree even when PTS precedes DTS.
    The [Matroska reader](inputs/src/ingest/matroska.rs) inventories elements and
    tracks before indexing blocks. Each packet in a lace has its own source
-   range and configuration. A block's signed PTS may precede zero and supplies
+   range and configuration. For WebM VP8 and VP9, only AlphaMode 1 and
+   the codec-defined BlockAddID 1 bind an additional byte range to a single
+   color packet. The [VPx replay](decode/src/vpx.rs) checkpoints independent
+   color and alpha decoders together. Pair VP9 outputs by visible action in
+   each block, allowing different hidden pictures and reference slots. A
+   missing or ambiguous alpha binding leaves the original packet inspectable.
+   A block's signed PTS may precede zero and supplies
    no DTS. The [block clock](inputs/src/ingest/matroska/time.rs) uses audio
    sample counts to locate successive packets and carries fractional
    nanoseconds across boundaries. BlockDuration supplies the end of the block.
@@ -233,6 +239,40 @@ flowchart TD
    lineage. An unqualified path must identify a unique field. Use
    `syntax.unit[1].nal_unit_type` to select a particular unit when a record contains several.
 
+### Field definitions and decision evidence
+
+The CLI, TUI and desktop ask [`FieldExplanation`](core/src/inspect/explanation.rs)
+for the declaring schema, applicable value entry and versioned citations. A
+quantity is explicit grammar metadata. The same name, unit or numeric value
+does not establish a relationship. Only the reader can bind a record to a
+configuration. A citation alone says nothing about which checks ran.
+
+- [`StateHistory`](core/src/context.rs) records accepted, repeated, replaced
+  and rejected declarations. A binding is appended only when a consumer
+  reads the value. The FLV reader tracks AVC and HEVC sample prefix widths
+  independently of decoder readiness. A fallback has no declaration record.
+  Reverse lookups use immutable lists of actual consumers. Inspecting a
+  declaration follows its `before.origin` once to fingerprint the previous
+  effective input, even across rejected attempts. Inspecting a sample follows
+  only the binding and the last rejection relevant to that read.
+- The collector freezes [admission costs and the first rejection](core/src/capture.rs)
+  under the same lock as the accepted batch. Publication and indexing happen
+  after that lock is released. A terminal update can advance the revision even
+  when no new bytes were accepted. The boundary carries no raw event data.
+- [`EvidenceFields`](core/src/evidence/fields.rs) follows typed diagnostic
+  inputs and the reader's `RecordSyntax` handles. It reuses matching views,
+  inspecting only missing direct dependencies on demand. It retains evidence
+  for missing or ambiguous fields and hashes only inspected media records.
+  Record fingerprints do not identify an entire input or transport session.
+  A length shortfall needs a complete prefix and a bounded payload. Wire
+  coverage is independent and uses verified intersections in receive order.
+  Decode order uses the two records compared by the rule, even with audio
+  or configuration changes interleaved. The FLV reader also records any
+  nanosecond modifier and the preceding access units that advance a sample's
+  clock inside a tag. A composition offset receives a presentation clock
+  only when the reader identified the exact input field for that record.
+  Neither check diagnoses network loss.
+
 ### Identity, byte ranges and time
 
 - **Identity.** Each builder assigns one `SourceId` to all its snapshots. A revision
@@ -264,11 +304,44 @@ flowchart TD
   to the track analyzer for one record. Configuration order and physical offsets
   are independent. A failed assembly keeps the packet links and blocks decoding
   of the incomplete unit.
-- **Annex B.** Each parameter set has its own entry. An AUD immediately before
+- **AVC and HEVC Annex B.** Each parameter set has its own entry. An AUD immediately before
   a slice shares its picture. An intervening parameter set leaves the AUD independently
   selectable. [Sample export](inputs/src/export.rs) retains the selected picture's prefix
   and the parameter sets needed for decoding. The first resolved picture supplies
   the track's visible dimensions. Trailing zero bytes belong to the packet.
+- **VVC and AV2.** The [elementary readers](inputs/src/ingest/elementary.rs)
+  keep one untimed record per VVC Annex B NAL or length-prefixed AV2 OBU.
+  The assembly index binds each resolved picture to its coded units and the
+  parameter records it used. A record can contribute to more than one picture.
+  IVF with FourCC `AV02` keeps its own timestamps. A single IVF record can carry
+  multiple AV2 temporal units. Output instructions distinguish immediate,
+  implicit, hidden and unknown presentation. From a closed-loop key, the
+  [AV2 output tracker](../codec/av2/src/assembly/output.rs) can resolve implicit
+  output for a single layer with one coded picture per temporal unit and at most
+  one refreshed slot per regular frame. A single action can trigger several
+  displays. The picture still points to the original coded bytes. A gap or
+  unsupported dependency invalidates the pending order, and a cut recording
+  does not establish a decoder flush. Neither codec has a preview decoder.
+  [MP4 input](inputs/src/ingest/mp4/av2.rs) uses the active AV2 sample description
+  and the physical sample boundary, retaining separate offsets for out-of-band
+  parameters. An implicit display uses the coded sample's composition time.
+  IVF record times are never assigned to individual AV2 displays.
+  VVC tracks in MP4 and Matroska keep opaque samples. The
+  [MPEG-TS reader](inputs/src/ingest/mpegts/vvc.rs) joins VVC pictures to
+  individual PES and transport packet fragments, including across PES boundaries.
+  For RTSP, [demuxed video](inputs/src/video/demuxed.rs) keeps each validated
+  VVC access unit with its reconstructed NALs. The capture associates RTP
+  packets with the whole record. Only in-band parameter bytes can supply
+  physical configuration spans in this reconstructed stream. A changed PPS or
+  a suffix APS keeps the origins of unchanged sets across consecutive pictures.
+  The assembler records adjacency at commit time, so a gap followed by an
+  identical SDP configuration cannot revive earlier byte locations.
+  AV2 recovery advances past a terminated zero length by its exact encoded
+  width. If the record exceeds `Av2ObuStream::MAX_OBUS`, the index retains
+  the remaining bytes as one `UninspectedTail`. Packet inspection uses the
+  same boundary and reports partial coverage. The `IVF_UNIT_LIMIT` warning
+  is independent of any syntax errors in the inspected prefix.
+  Raw export copies the requested units without adding configuration records.
 - **Clocks.** `FrameTime` retains the source ticks, `ClockDomain` and rational time base.
   `checked_micros()` converts elapsed presentation ticks and reports overflow. Choose presentation time for display
   alignment, DTS for decode order and packet `arrival_us` for transport timing.
@@ -292,14 +365,29 @@ zero is a valid first instant. A recording with no arrival clock leaves that
 instant unknown. Signaling holds protocol control messages. The shared [byte projection](app/src/projection/bytes.rs)
 maps a local syntax offset to display coordinates and back. A four-byte length
 split across chunks highlights two disjoint wire spans, leaving the framing intact.
+For a complete packet mounted in a chunk, the inspector follows the field's
+verified packet ancestor back to the selected record and maps its local span
+to media bytes. A split packet already opens in media coordinates. Both paths
+use the same field bindings. Decoded attachments keep their own byte domains.
 
 [PacketBranch](app/src/session_state/inspection.rs) keeps the enclosing tree
 while opening the complete packet under its payload fragment. The child has
 its own syntax node IDs and local offsets. Use `inspected_frame()` and
 `inspected_packet()` when an action concerns this child. A switch to media
 bytes hides transport framing without deleting captured records. Unmapped bytes
-remain selectable via `SourceBytes`. The [framing inspector](inputs/src/inspect/framing.rs)
-recognizes the FLV file header and previous-tag sizes independently of media tags.
+remain selectable via `SourceBytes`. The [FLV file grammar](../formats/flv/src/file.rs)
+supplies the header extent, tag boundaries and back-pointer checks for both
+offline indexing and HTTP-FLV. The default streaming reader commits a tag
+only after validating its pointer. The file index retains a complete tag
+even if the pointer is wrong or missing. It follows the declared tag length
+and never uses the pointer to resynchronize.
+
+Container findings carry a source range and inspection target without a
+frame or packet ID. The [lineage resolver](inputs/src/lineage.rs) can reopen
+even an empty range at EOF. A partial tag header stops indexing at the last
+known boundary. An unreadable audio or video body remains a damaged
+`Unit` on its identified track. It supplies no picture dependency to the
+doctor. File indexing publishes these findings once across progressive snapshots.
 
 [Selection](app/src/session_state/selection.rs) keeps the transport row distinct
 from its expanded tag. Going back to the row selects the row itself. Going
@@ -939,6 +1027,15 @@ own failure status even when some records were indexed successfully.
 - HTTP-FLV shares [`FlvTagIndexer`](inputs/src/ingest/flv.rs) with file ingest. It reconstructs
   the FLV header and `PreviousTagSize` around accepted tags. RTMP, RTSP and MoQ join
   transport units to media by `TapUnitId` and frame sequence, in either arrival order.
+  The opt-in MOQT-23 tap records control and request stream IDs with the original
+  encoded bytes, including non-minimal vi64 values. The analyzer masks sensitive
+  fields in place and withholds frames it cannot safely classify. Object records
+  carry the request ID, optional track alias, group, optional subgroup, object ID,
+  status and encoded properties. The tap distinguishes live subgroups, datagrams,
+  standalone FETCH and Fill. Fill identifies both its owning subscription and the
+  request that opened the stream, including a later update. Catalog objects omit
+  the payload. A separate allowlisted snapshot
+  describes the committed MSF catalog without carrying tokens or keys.
   [`ExportCapability`](core/src/export.rs) distinguishes supported recordings,
   reconstructed FLV and inputs without a playable sample export, including raw live transport.
 - The [parameter timeline](inputs/src/index/parameters.rs) starts each RTSP track
@@ -962,6 +1059,7 @@ already on screen. Each layer checks what it can reuse.
 | [Core publication](inputs/src/builder.rs) | The producer calls `mark_prefix_changed()` for late links and `reset_diagnostics()` to replay rules after late loss. A new issue linked to an old row also invalidates the projection prefix. Replacing or evicting history requires a new builder. |
 | [Tab preparation](app/src/session_state/live.rs) | `LiveSnapshotBase` uses the last **applied** snapshot and current query. An inline append requires the same source, `append_base_revision() == Some(12)` and at most 1,024 new records across frames, packets, sub-units, signaling and issues. Otherwise the worker prepares a full projection for the new revision. |
 | [Tab application](app/src/session_state/live.rs) | The adapter checks the capture handle. The tab rejects foreign sources, stale revisions and mismatched append bases. On append, [`TimelineModel`](app/src/projection/timeline.rs) finalizes provisional durations and `FilterState` evaluates the new frames. If the query changed during a full rebuild, the current query wins. `LiveEnded` can finalize the tab even with no new bytes. |
+| [Pinned inspection](core/src/inspect.rs) | A tree can read field context from a later revision of the same source when the producer certifies the intervening prefix as stable. A replay rebuilds the tree and restores the selected field by position. Background results and evidence exports still require an exact snapshot match. |
 | [View caches](gpui/src/stores/mod.rs) | `PanelCache<T>` retains entries by tab and prunes closed tabs. `ViewRevision` checks source, snapshot and filter history. A panel can reuse rows across several updates if the prefix stayed stable. Timeline reuse also requires the same dimension and categories. |
 
 ## GPUI composition

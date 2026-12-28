@@ -3,6 +3,7 @@ use axum::{
     http::{HeaderValue, StatusCode, header},
     response::{IntoResponse, Response},
 };
+use cluster_types::node::HttpMediaCapabilities;
 use observability::{ObservabilityCapabilities, ObservabilityError};
 use serde::{Deserialize, Serialize};
 use yams_diagnostics::{Diagnostic, log_failure};
@@ -39,14 +40,7 @@ struct ServerInfoResponse {
     #[serde(flatten)]
     protocols: crate::config::ServerProtocolsInfo,
     capabilities: ObservabilityCapabilities,
-    http_media: HttpMediaCapabilities,
-}
-
-/// Route availability, independent of the caller's playback grants.
-#[derive(Serialize, Default)]
-struct HttpMediaCapabilities {
-    playback: Vec<&'static str>,
-    publish: Vec<&'static str>,
+    http_media: HttpMediaCapabilities<&'static str>,
 }
 
 fn refresh_moq_pins(ctx: &HttpServerContext, endpoint: &mut crate::config::MoqEndpointInfo) {
@@ -61,6 +55,7 @@ fn refresh_moq_pins(ctx: &HttpServerContext, endpoint: &mut crate::config::MoqEn
 pub(crate) async fn serve_moq_endpoint(State(ctx): State<HttpServerContext>) -> Response {
     let mut endpoint = ctx.protocols_info.borrow().moq.clone();
     refresh_moq_pins(&ctx, &mut endpoint);
+    endpoint.object_relay_port = None;
     let mut response = json_response(StatusCode::OK, endpoint);
     response
         .headers_mut()
@@ -73,7 +68,7 @@ pub(crate) async fn serve_server_info(State(ctx): State<HttpServerContext>) -> R
     let mut protocols = ctx.protocols_info.borrow().clone();
     refresh_moq_pins(&ctx, &mut protocols.moq);
     let mut http_media = HttpMediaCapabilities::default();
-    if protocols.http.enabled {
+    if protocols.has_http_media() {
         http_media
             .playback
             .extend(Protocol::PLAYBACK.map(Protocol::name));

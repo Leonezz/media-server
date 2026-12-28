@@ -84,7 +84,7 @@ impl Request<'_> {
                 let config = self.session.frame(self.key.binding.configuration?)?;
                 self.session.sample_bytes(config, MAX_ENTRY).ok()
             }
-            Description::Bare { .. } => None,
+            Description::Bare { .. } | Description::Parameters(_) => None,
         }
     }
 

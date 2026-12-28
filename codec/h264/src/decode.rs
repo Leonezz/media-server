@@ -25,7 +25,7 @@ pub use model::*;
 pub use probe::*;
 
 use thiserror::Error;
-use wire_codec::{BitCursor, WireCodecError, inspect::OwnedRbspBitReader};
+use wire_codec::{BitCursor, WireCodecError, ebsp::invalid_escape, inspect::OwnedRbspBitReader};
 
 use self::{
     entropy::Syntax,
@@ -40,7 +40,7 @@ use crate::{
     nalu_header::NaluHeader,
     picture::PictureTracker,
     pps::Pps,
-    slice::{SliceHeader, SliceType, invalid_escape},
+    slice::{SliceHeader, SliceType},
     sps::Sps,
 };
 

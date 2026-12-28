@@ -2,7 +2,7 @@
 
 use std::num::{NonZeroU8, NonZeroU16};
 
-use tokio_util::bytes::Buf;
+use bytes::Buf;
 use wire_codec::{
     BitCursor, ByteCursor, ByteReader, ByteWriter, StructSchema, WireDecode, WireEncode,
     WireInspect, WireSchema,

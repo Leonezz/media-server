@@ -141,14 +141,15 @@ impl<T: WireTap> RtmpClient<T> {
             peer_addr,
             setup_deadline,
         } = session
-            .setup(
-                &mut control_rx,
+            .setup(&mut control_rx, async {
                 Dialer::new(
                     self.config.connect_timeout,
                     target.is_tls.then_some(&self.config.tls),
                 )
-                .connect(&target.host, target.port, &mut self.tap),
-            )
+                .connect(&target.host, target.port, &mut self.tap)
+                .await
+                .map_err(ClientUtilsError::Network)
+            })
             .await?;
         let (mut reader, mut transport) = tokio::io::split(stream);
         let mut flush = PendingWrite::default();
@@ -352,14 +353,15 @@ impl<T: WireTap> RtmpClient<T> {
             peer_addr,
             setup_deadline,
         } = session
-            .setup(
-                &mut control_rx,
+            .setup(&mut control_rx, async {
                 Dialer::new(
                     self.config.connect_timeout,
                     target.is_tls.then_some(&self.config.tls),
                 )
-                .connect(&target.host, target.port, &mut self.tap),
-            )
+                .connect(&target.host, target.port, &mut self.tap)
+                .await
+                .map_err(ClientUtilsError::Network)
+            })
             .await?;
         let (mut reader, mut transport) = tokio::io::split(stream);
         let mut flush = PendingWrite::default();
@@ -624,7 +626,7 @@ mod tests {
             .with_max_level(tracing::Level::DEBUG)
             .with_writer(logs.writer())
             .finish();
-        (logs, tracing::subscriber::set_default(subscriber))
+        (logs, yams_diagnostics::testing::set_default!(subscriber))
     }
 
     // Zero tags uses an ordinary audio message and a truncated next chunk.

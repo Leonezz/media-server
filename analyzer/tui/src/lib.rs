@@ -89,17 +89,19 @@ pub fn run(
     let mut app = Workspace::new(source, record, view, playback)?;
     app.make_recipe = Some(make_recipe);
     let result = drive(&mut screen, &mut app);
-    let restored = screen.restore().map_err(Error::from);
+    let restored = screen.restore();
     let closed = app.close();
     if result.is_err()
         && let Err(error) = &restored
     {
-        tracing::error!(%error, "terminal recovery failed after session error");
+        tracing::error!(kind = ?error.kind(), "terminal recovery failed after session error");
     }
     if (result.is_err() || restored.is_err()) && closed.is_err() {
         tracing::error!("background cleanup failed during shutdown");
     }
-    result.and(restored).and(closed)?;
+    result?;
+    restored?;
+    closed?;
     if let Some(text) = app.print_on_exit {
         use std::io::Write;
         writeln!(io::stdout().lock(), "{text}")?;

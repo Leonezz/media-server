@@ -2,6 +2,7 @@
 //! Viewers only own interest in that worker, never a socket or a stop token.
 use std::{collections::HashMap, sync::Arc, time::Duration};
 
+use media_event_dispatch::StateReader;
 use stream_center::{
     errors::StreamCenterError, events::PublicationTracks, stream_center::StreamCenterHandle,
 };
@@ -62,7 +63,7 @@ pub struct DemandCoordinator {
 
 struct Route {
     demand: Arc<Demand>,
-    status: watch::Receiver<JobStatus>,
+    status: StateReader<JobStatus>,
 }
 
 impl DemandCoordinator {
@@ -122,7 +123,7 @@ impl DemandCoordinator {
             .map_err(|_| StreamCenterError::Closed)?;
         let mut result = Ok(None);
         route.demand.usage.send_if_modified(|usage| {
-            let view = route.status.borrow();
+            let view = route.status.snapshot().value;
             // The center can expose a new publication just before the worker
             // receives its publish reply. Do not classify it as an unrelated
             // publisher and leave a live consumer without an interest.
@@ -240,13 +241,13 @@ impl Route {
         &self,
         center: &StreamCenterHandle,
         stream: &StreamIdentifier,
-        status: &mut watch::Receiver<JobStatus>,
+        status: &mut StateReader<JobStatus>,
     ) -> Result<Option<DemandLease>, DemandError> {
         // A local query can itself queue behind other center commands.
         // Until it misses it must neither cancel idle expiry nor invite a
         // retry. Recheck the worker after awaiting: it may now own the name.
         loop {
-            let view = status.borrow_and_update().clone();
+            let view = status.snapshot_and_update().value;
             status.has_changed().map_err(|_| DemandError::Closed)?;
             let probe = match view.phase {
                 JobPhase::Pending | JobPhase::Dormant => self.demand.usage.borrow().count() == 0,
@@ -283,7 +284,7 @@ impl Route {
             self.demand.enter()
         };
         loop {
-            let view = status.borrow_and_update().clone();
+            let view = status.snapshot_and_update().value;
             let retiring = self.demand.usage.borrow().retiring;
             match view.phase {
                 JobPhase::Failed => return self.after_failure(center, stream, &view).await,
@@ -408,12 +409,12 @@ struct Interest {
 impl Interest {
     fn bind(
         &mut self,
-        status: &watch::Receiver<JobStatus>,
+        status: &StateReader<JobStatus>,
         id: PublicationId,
         tracks: TrackSelection,
     ) -> bool {
         self.owner.usage.send_if_modified(|usage| {
-            let view = status.borrow();
+            let view = status.snapshot().value;
             if usage.retiring
                 || view.phase != JobPhase::Delivering
                 || view.publication != Some(id)
@@ -582,23 +583,35 @@ mod tests {
     use tokio_util::{bytes::Bytes, task::AbortOnDropHandle};
 
     use super::*;
+    use crate::service::StatusWriter;
 
     fn setup() -> (
         DemandCoordinator,
-        watch::Sender<JobStatus>,
+        Arc<StatusWriter>,
         Arc<Demand>,
         StreamIdentifier,
     ) {
         let stream = StreamIdentifier::new("live".into(), "cam".into()).unwrap();
-        let (tx, status) = watch::channel(JobStatus {
-            phase: JobPhase::Connecting,
-            claiming: true,
-            ..Default::default()
+        let transfer = crate::Transfer::Pull(
+            crate::Pull::try_new("rtmp://localhost/live/origin", stream.clone()).unwrap(),
+        );
+        let tx = StatusWriter::new(
+            "edge".into(),
+            &transfer,
+            Default::default(),
+            Default::default(),
+        );
+        tx.update(|s| {
+            *s = JobStatus {
+                phase: JobPhase::Connecting,
+                claiming: true,
+                ..Default::default()
+            }
         });
         let demand = Arc::new(Demand::new(Duration::from_millis(100)));
         let route = Route {
             demand: demand.clone(),
-            status,
+            status: tx.subscribe(),
         };
         let coordinator = DemandCoordinator {
             center: StreamCenter::new().handle(),
@@ -621,7 +634,7 @@ mod tests {
             .publish(PublishRequest::new(PublishProtocol::RTMP, stream.clone()))
             .await
             .unwrap();
-        status.send_modify(|s| {
+        status.update(|s| {
             s.phase = JobPhase::Dormant;
             s.claiming = false;
         });
@@ -696,9 +709,9 @@ mod tests {
             coordinator.retain(&key),
             Err(StreamCenterError::Busy)
         ));
-        status.send_modify(|s| s.claiming = false);
+        status.update(|s| s.claiming = false);
         assert!(coordinator.retain(&key).unwrap().is_none());
-        status.send_modify(|s| s.publication = Some(key.id));
+        status.update(|s| s.publication = Some(key.id));
         drop(status);
         assert!(matches!(
             coordinator.retain(&key),
@@ -743,7 +756,7 @@ mod tests {
         drop(demand.enter());
         let idle_at = demand.usage.borrow().idle_at;
         for phase in [JobPhase::Connecting, JobPhase::Backoff, JobPhase::Failed] {
-            status.send_modify(|s| {
+            status.update(|s| {
                 s.phase = phase;
                 s.claiming = false;
             });
@@ -766,7 +779,7 @@ mod tests {
 
     async fn delivering(
         coordinator: &DemandCoordinator,
-        status: &watch::Sender<JobStatus>,
+        status: &StatusWriter,
         stream: &StreamIdentifier,
         tracks: TrackSelection,
     ) -> Publication {
@@ -775,7 +788,7 @@ mod tests {
             .publish(PublishRequest::new(PublishProtocol::RTMP, stream.clone()))
             .await
             .unwrap();
-        status.send_modify(|s| {
+        status.update(|s| {
             s.phase = JobPhase::Delivering;
             s.claiming = false;
             s.publication = Some(publication.id());
@@ -883,7 +896,7 @@ mod tests {
         tokio::pin!(video);
         assert!(poll!(&mut video).is_pending());
         assert_eq!(demand.usage.borrow().count(), 2);
-        status.send_modify(|s| s.phase = JobPhase::Releasing);
+        status.update(|s| s.phase = JobPhase::Releasing);
         demand.end_generation();
         drop(audio);
         assert!(demand.has_waiters());
@@ -927,11 +940,11 @@ mod tests {
         let next = coordinator.acquire(&stream, TrackSelection::VideoOnly);
         tokio::pin!(next);
         assert!(poll!(&mut next).is_pending());
-        status.send_modify(|s| s.phase = JobPhase::Stopped);
+        status.update(|s| s.phase = JobPhase::Stopped);
         assert!(poll!(&mut next).is_pending());
         first.close().await.unwrap();
         demand.end_generation();
-        status.send_modify(|s| {
+        status.update(|s| {
             *s = JobStatus {
                 phase: JobPhase::Dormant,
                 ..Default::default()

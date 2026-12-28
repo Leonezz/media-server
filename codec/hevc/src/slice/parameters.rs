@@ -322,7 +322,7 @@ pub(crate) struct SliceSps {
     #[wire(skip)]
     pub(super) rps: ReferenceSets,
     #[wire(skip)]
-    pub(crate) vui: Vui,
+    pub(crate) vui: Option<Vui>,
     #[wire(skip)]
     pub(crate) min_cb_log2: u8,
     #[wire(skip)]
@@ -397,7 +397,7 @@ impl SliceSps {
             Ok(v as u32 + 4)
         })?;
         let all = b.bit(f.sps_sub_layer_ordering_info_present_flag)?;
-        let max = u32::from(sps.max_sub_layers_minus1.get());
+        let max = u32::from(sps.max_sub_layers_minus1().get());
         let mut max_dec_pic_buffering = 0;
         for layer in (if all { 0 } else { max })..=max {
             max_dec_pic_buffering = b.scope_indexed(f.sub_layer_ordering, layer, |r| {
@@ -493,9 +493,9 @@ impl SliceSps {
         let sps_temporal_mvp_enabled_flag = b.bit(f.sps_temporal_mvp_enabled_flag)?;
         let strong_intra_smoothing_enabled_flag = b.bit(f.strong_intra_smoothing_enabled_flag)?;
         let vui = if b.bit(f.vui_parameters_present_flag)? {
-            b.scope(f.vui_parameters, |b| Vui::decode(b, max))?
+            Some(b.scope(f.vui_parameters, |b| Vui::decode(b, max))?)
         } else {
-            Vui::default()
+            None
         };
         // Read the extension selector even when profile_idc is unspecified.
         // The range extension precedes any other extension payloads.
@@ -942,7 +942,7 @@ mod tests {
     use wire_codec::{BitWrite, MsbBitWriter, NodeStatus, RbspBitReader, inspect_rbsp};
 
     use super::*;
-    use crate::ptl::{HevcProfileTierLevel, HevcSubLayerCountMinus1};
+    use crate::ptl::HevcRbspProfileTierLevel;
 
     fn write_scaling_list(w: &mut MsbBitWriter) {
         // 16 explicit deltas in the first matrix and 64 plus DC in the last.
@@ -1020,7 +1020,7 @@ mod tests {
     fn sps_scaling_pcm_and_reference_flags_stay_aligned() {
         let mut w = MsbBitWriter::new();
         w.write_bits(8, 1).unwrap(); // VPS 0, one sub-layer, temporal ID nesting
-        HevcProfileTierLevel::default().encode_rbsp(&mut w, HevcSubLayerCountMinus1::ZERO);
+        HevcRbspProfileTierLevel::default().write_rbsp(&mut w);
         for v in [0, 1, 640, 360] {
             w.write_ue(v).unwrap();
         }

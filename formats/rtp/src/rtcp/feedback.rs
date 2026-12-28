@@ -7,7 +7,7 @@ mod remb;
 mod tests;
 mod twcc;
 
-use tokio_util::bytes::{Buf, Bytes};
+use bytes::{Buf, Bytes};
 use wire_codec::{
     ByteCursor, ByteReader, ByteWriter, StructSchema, WireDecodeWith, WireEncode, WireInspectWith,
     WireSchema,

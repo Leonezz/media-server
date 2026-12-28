@@ -18,12 +18,14 @@ use client_utils::{
 };
 use flv_adapter::FlvDemuxState;
 use flv_formats::{
+    errors::FLVError,
+    file::{self, PreviousTagSize, RecordEnd},
     header::FLVHeader,
-    tag::{FLVTag, flv_tag_header::FLVTagHeader},
+    tag::FLVTag,
 };
 use smallvec::smallvec;
-use tokio_util::bytes::BytesMut;
-use wire_codec::{WireDecode, WireFrame};
+use tokio_util::bytes::{Buf, BytesMut};
+use wire_codec::WireDecode;
 use yams_diagnostics::{Diagnostic, ResultExt, frame};
 
 use crate::errors::{HttpFlvClientError, HttpFlvClientResult};
@@ -54,7 +56,7 @@ impl Default for FlvStreamDemuxConfig {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum DemuxPhase {
     WaitingFlvHeader,
-    StreamingTags,
+    StreamingTags(FLVHeader),
 }
 
 #[derive(Debug)]
@@ -62,7 +64,6 @@ pub struct FlvStreamDemuxEngine {
     config: FlvStreamDemuxConfig,
     phase: DemuxPhase,
     buf: BytesMut,
-    flv_header: Option<FLVHeader>,
     adapter_state: FlvDemuxState,
     sequencer: TapSequencer,
     tags_received: u64,
@@ -83,7 +84,6 @@ impl FlvStreamDemuxEngine {
             config,
             phase: DemuxPhase::WaitingFlvHeader,
             buf: BytesMut::with_capacity(8 * 1024),
-            flv_header: None,
             sequencer: TapSequencer::new(),
             tags_received: 0,
             frames_emitted: 0,
@@ -98,7 +98,10 @@ impl FlvStreamDemuxEngine {
 
     #[inline]
     pub fn flv_header(&self) -> Option<FLVHeader> {
-        self.flv_header
+        match self.phase {
+            DemuxPhase::WaitingFlvHeader => None,
+            DemuxPhase::StreamingTags(header) => Some(header),
+        }
     }
 
     #[inline]
@@ -121,6 +124,17 @@ impl FlvStreamDemuxEngine {
         self.bytes_received
     }
 
+    /// Leniency applies to the value only. A split pointer never commits a tag.
+    fn ready(&self, end: RecordEnd) -> HttpFlvClientResult<bool> {
+        match end {
+            RecordEnd::IncompleteContent | RecordEnd::IncompletePointer { .. } => Ok(false),
+            RecordEnd::Mismatch { expected, actual } if self.config.strict_prev_tag_size => {
+                Err(HttpFlvClientError::InvalidPreviousTagSize { expected, actual })
+            }
+            RecordEnd::Complete | RecordEnd::Mismatch { .. } => Ok(true),
+        }
+    }
+
     /// Feed raw FLV byte stream chunks at `now`, emitting raw [`TapTransportKind::FlvTag`] units
     /// and [`TapQosEvent::FrameLineage`] correlations to `tap` when `T::ENABLED` is `true`, and
     /// appending assembled [`SequencedMediaFrame`]s to `out`.
@@ -138,87 +152,57 @@ impl FlvStreamDemuxEngine {
         self.buf.extend_from_slice(chunk);
 
         if self.phase == DemuxPhase::WaitingFlvHeader {
-            if self.buf.len() < FLVHeader::LEN {
-                return Ok(());
-            }
-            let header = FLVHeader::decode_exact(&self.buf[..FLVHeader::LEN])
-                .ctx(HttpFlvClientError::FlvFormat, |e| {
+            let max = self.config.max_header_data_offset;
+            let record = match file::preamble(&self.buf) {
+                Err(FLVError::InvalidDataOffset(actual)) => {
+                    return Err(HttpFlvClientError::InvalidHeaderDataOffset { actual, max });
+                }
+                result => result.ctx(HttpFlvClientError::FlvFormat, |e| {
                     frame!("httpflv.decode_header", offset = 0u64).with_reason(e.diagnostic())
-                })?;
-            let data_offset = header.data_offset();
-            if data_offset < FLVHeader::LEN as u32
-                || data_offset > self.config.max_header_data_offset
-            {
-                return Err(HttpFlvClientError::InvalidHeaderDataOffset {
-                    actual: data_offset,
-                    max: self.config.max_header_data_offset,
-                });
+                })?,
+            };
+            let Some(record) = record else {
+                return Ok(());
+            };
+            let actual = record.prefix.data_offset();
+            if actual > max {
+                return Err(HttpFlvClientError::InvalidHeaderDataOffset { actual, max });
             }
-            let preamble_len = (data_offset as usize).checked_add(4).ok_or(
-                HttpFlvClientError::InvalidHeaderDataOffset {
-                    actual: data_offset,
-                    max: self.config.max_header_data_offset,
-                },
-            )?;
-            if self.buf.len() < preamble_len {
+            if !self.ready(record.end)? {
                 return Ok(());
             }
-
-            let preamble = self.buf.split_to(preamble_len);
-            let p0_bytes = &preamble[preamble_len - 4..];
-            let prev_tag_size_0 =
-                u32::from_be_bytes([p0_bytes[0], p0_bytes[1], p0_bytes[2], p0_bytes[3]]);
-            if self.config.strict_prev_tag_size && prev_tag_size_0 != 0 {
-                return Err(HttpFlvClientError::InvalidPreviousTagSize {
-                    expected: 0,
-                    actual: prev_tag_size_0,
-                });
-            }
-
-            self.flv_header = Some(header);
-            self.phase = DemuxPhase::StreamingTags;
+            self.buf.advance(record.wire_len());
+            self.phase = DemuxPhase::StreamingTags(record.prefix);
         }
 
-        while self.buf.len() >= FLVTagHeader::LEN {
+        while !self.buf.is_empty() {
             let offset = self.bytes_received - self.buf.len() as u64;
-            let Some(tag_len) =
-                FLVTag::peek_frame_len(&self.buf).ctx(HttpFlvClientError::FlvFormat, |e| {
-                    frame!(
-                        "httpflv.tag_header",
-                        tag_number = self.tags_received + 1,
-                        offset,
-                    )
-                    .with_reason(e.diagnostic())
-                })?
+            let Some(record) = file::tag(&self.buf).ctx(HttpFlvClientError::FlvFormat, |e| {
+                frame!(
+                    "httpflv.tag_header",
+                    tag_number = self.tags_received + 1,
+                    offset
+                )
+                .with_reason(e.diagnostic())
+            })?
             else {
                 break;
             };
-            let data_size = (tag_len - FLVTagHeader::LEN) as u32;
+            let data_size = record.prefix.header.data_size;
             if data_size > self.config.max_tag_data_size {
                 return Err(HttpFlvClientError::TagTooLarge {
                     data_size,
                     max: self.config.max_tag_data_size,
                 });
             }
-            let record_len = tag_len + 4;
-            if self.buf.len() < record_len {
+            if !self.ready(record.end)? {
                 break;
             }
 
-            let raw_tag = self.buf.split_to(tag_len).freeze();
-            let prev_bytes = self.buf.split_to(4);
-            let actual_prev =
-                u32::from_be_bytes([prev_bytes[0], prev_bytes[1], prev_bytes[2], prev_bytes[3]]);
-            if self.config.strict_prev_tag_size && actual_prev != tag_len as u32 {
-                return Err(HttpFlvClientError::InvalidPreviousTagSize {
-                    expected: tag_len as u32,
-                    actual: actual_prev,
-                });
-            }
-
-            let raw_tag_type = raw_tag[0] & 0x1F;
-            let raw_stream_id =
-                ((raw_tag[8] as u32) << 16) | ((raw_tag[9] as u32) << 8) | (raw_tag[10] as u32);
+            let raw_tag = self.buf.split_to(record.content_len).freeze();
+            self.buf.advance(PreviousTagSize::LEN);
+            let raw_tag_type = u8::from(record.prefix.header.tag_type);
+            let raw_stream_id = record.prefix.stream_id;
             let tap_payload = if T::ENABLED {
                 Some(raw_tag.clone())
             } else {
@@ -306,8 +290,8 @@ impl FlvStreamDemuxEngine {
     pub fn finish_eof(&self) -> HttpFlvClientResult<()> {
         let stage = match self.phase {
             DemuxPhase::WaitingFlvHeader => "header",
-            DemuxPhase::StreamingTags if self.buf.is_empty() => return Ok(()),
-            DemuxPhase::StreamingTags => "tag",
+            DemuxPhase::StreamingTags(_) if self.buf.is_empty() => return Ok(()),
+            DemuxPhase::StreamingTags(_) => "tag",
         };
         Err(HttpFlvClientError::UnexpectedEof {
             stage,
@@ -948,6 +932,84 @@ mod tests {
             assert_eq!(rx.next().await.unwrap().frame_seq, 0);
             assert!(rx.next().await.is_none());
         }
+    }
+
+    #[test]
+    fn split_extended_header_and_tag_commit_only_at_their_back_pointers() {
+        let tag = flv_adapter::media_frame_to_flv_tag(
+            &MediaFrame::Metadata {
+                timestamp_nano: 0,
+                metadata: Box::new(StreamMetadata::default()),
+            },
+            4,
+        )
+        .unwrap();
+        let mut wire = encode_flv_stream(false, false, &[tag]).to_vec();
+        wire[8] = 11;
+        wire.splice(9..9, [1, 2]);
+        let now = Instant::now();
+        for strict in [true, false] {
+            let config = FlvStreamDemuxConfig {
+                strict_prev_tag_size: strict,
+                ..Default::default()
+            };
+            for cut in 0..=wire.len() {
+                let mut engine = FlvStreamDemuxEngine::new(config);
+                let mut frames = Vec::new();
+                engine
+                    .push_bytes(&wire[..cut], now, &mut NoopTap, &mut frames)
+                    .unwrap();
+                assert_eq!(engine.flv_header().is_some(), cut >= 15);
+                assert_eq!(engine.tags_received(), u64::from(cut == wire.len()));
+                assert_eq!(
+                    engine.finish_eof().is_ok(),
+                    cut == 15 || cut == wire.len(),
+                    "cut {cut}"
+                );
+                engine
+                    .push_bytes(&wire[cut..], now, &mut NoopTap, &mut frames)
+                    .unwrap();
+                engine.finish_eof().unwrap();
+                assert_eq!(engine.tags_received(), 1);
+                assert_eq!(frames.len(), 1);
+            }
+            let mut bad = wire.clone();
+            bad[14] = 1;
+            let mut frames = Vec::new();
+            let mut engine = FlvStreamDemuxEngine::new(config);
+            let result = engine.push_bytes(&bad, now, &mut NoopTap, &mut frames);
+            if strict {
+                assert!(matches!(
+                    result,
+                    Err(HttpFlvClientError::InvalidPreviousTagSize {
+                        expected: 0,
+                        actual: 1
+                    })
+                ));
+                assert!(engine.flv_header().is_none());
+                assert!(frames.is_empty());
+            } else {
+                result.unwrap();
+                assert_eq!(frames.len(), 1);
+            }
+        }
+        let config = FlvStreamDemuxConfig {
+            max_header_data_offset: 10,
+            ..Default::default()
+        };
+        let result = FlvStreamDemuxEngine::new(config).push_bytes(
+            &wire[..9],
+            now,
+            &mut NoopTap,
+            &mut vec![],
+        );
+        assert!(matches!(
+            result,
+            Err(HttpFlvClientError::InvalidHeaderDataOffset {
+                actual: 11,
+                max: 10
+            })
+        ));
     }
 
     #[test]

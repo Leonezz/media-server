@@ -5,7 +5,8 @@ use wire_codec::{
 };
 
 use super::EnhancedBitStreamInfo;
-use crate::{Ac3Error, config::checked, frame::crc16, trailer::read_aux};
+use crate::{Ac3Error, config::checked, trailer::read_aux};
+use wire_codec::crc::crc16_8005 as crc16;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 #[repr(u8)]

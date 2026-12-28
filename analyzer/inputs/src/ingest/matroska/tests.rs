@@ -242,6 +242,55 @@ fn open_mkv(data: &[&[u8]]) -> crate::AnalysisSession {
 }
 
 #[test]
+fn vvc_identity_does_not_turn_opaque_laces_into_elementary_nals() {
+    use crate::TrackCapabilityReason;
+
+    let private = element(&[0x63, 0xa2], b"\xff");
+    let tracks = tracks(
+        &[
+            entry(1, 1, b"V_MPEGI/ISO/VVC", &private),
+            entry(2, 1, b"V_MPEGI/ISO/VVC", &[]),
+            entry(3, 2, b"V_MPEGI/ISO/VVC", &[]),
+        ]
+        .concat(),
+    );
+    // Fixed lacing with two plausible VVC NAL headers and a sync flag.
+    let laces = block(b"\x81\0\x21\x84\x01\x00\xa1\x80\x00\xa1\x80");
+    let no_private = block(b"\x82\0\x43\x80\x00\xa1\x80");
+    let s = open_mkv(&[&tracks, CLUSTER, b"\xe7\x80", &laces, &no_private]);
+    assert_eq!(s.frames.len(), 3);
+    assert!(s.sub_units.is_empty());
+    for track in &s.tracks[..2] {
+        assert_eq!(track.codec, codecs::VVC);
+        let caps = s.track_capabilities(track.id).unwrap();
+        assert!(caps.discovered && caps.demux_supported && caps.indexed);
+        assert!(!caps.syntax_inspectable && !caps.preview_compatible);
+        assert!(matches!(
+            caps.reason,
+            Some(TrackCapabilityReason::PreviewLimit(_))
+        ));
+        assert_eq!(s.indexed_samples(track.id), 0);
+    }
+    assert!(s.tracks[2].codec.id().is_none());
+    assert!(
+        s.matroska_track(s.tracks[0].id)
+            .unwrap()
+            .codec_private
+            .is_some()
+    );
+    assert_eq!(s.frame_time(FrameId(0)).unwrap().elapsed_ticks, 33_000_000);
+    assert_eq!(s.frame_time(FrameId(2)).unwrap().elapsed_ticks, 67_000_000);
+    for f in &s.frames {
+        assert_eq!(f.kind, FrameKind::Unit);
+        assert!(!f.is_corrupted);
+        assert_eq!(
+            s.source.slice(f.payload_range.clone()).unwrap(),
+            b"\x00\xa1\x80"
+        );
+    }
+}
+
+#[test]
 fn hevc_preview_ignores_the_description_of_an_enhancement_only_block() {
     use crate::DecoderParameters;
     use codec_hevc::hvcc::HevcDecoderConfigurationRecord;
@@ -453,6 +502,58 @@ fn preroll_and_invisible_blocks_stay_decodable_but_are_skipped_on_the_presentati
     }
     assert_eq!(s.presentation_at_or_before(track, 0), None);
     assert_eq!(s.presentation_at_or_after(track, -10), Some(FrameId(3)));
+}
+
+#[test]
+fn vpx_codec_id_on_a_non_video_track_does_not_enable_alpha() {
+    let video = element(
+        &[0xe0],
+        &[0xb0, 0x81, 64, 0xba, 0x81, 64, 0x53, 0xc0, 0x81, 1],
+    );
+    let t = tracks(&entry(1, 2, b"V_VP9", &video));
+    let sample = block(b"\x81\0\0\0opaque");
+    let s = open(&[&t, CLUSTER, b"\xe7\x80", &sample]).unwrap();
+    let frame = &s.frames[0];
+    assert!(frame.codec.id().is_none());
+    assert_eq!(s.matroska_sample(frame.id).unwrap().vpx_alpha(), Ok(None));
+}
+
+#[test]
+fn vpx_alpha_binding_is_per_block_and_does_not_change_the_color_access_unit() {
+    use crate::VpxAlphaError;
+    let more = element(&[0xa6], b"\xa5\x81!");
+    let duplicate = element(&[0xa6], b"\xee\x81\x01\xa5\x81?");
+    let additions = element(&[0x75, 0xa1], &[more, duplicate].concat());
+    let color = element(&[0xa1], b"\x81\0\0\0picture");
+    let group = element(&[0xa0], &[color, additions].concat());
+    let lace = block(b"\x81\0\x02\x84\x01ABCDEF");
+    for (mode, expected) in [
+        (0, Ok(None)),
+        (1, Err(VpxAlphaError::Duplicate)),
+        (2, Err(VpxAlphaError::Mode(2))),
+    ] {
+        let video = element(
+            &[0xe0],
+            &[0xb0, 0x81, 64, 0xba, 0x81, 64, 0x53, 0xc0, 0x81, mode],
+        );
+        let t = tracks(&entry(1, 1, b"V_VP9", &video));
+        let s = open(&[&t, CLUSTER, b"\xe7\x80", &group, &lace]).unwrap();
+        assert_eq!(s.frames.len(), 3);
+        let first = &s.frames[0];
+        assert_eq!(
+            s.source.slice(first.payload_range.clone()).unwrap(),
+            b"picture"
+        );
+        assert_eq!(s.matroska_sample(first.id).unwrap().vpx_alpha(), expected);
+        if mode == 1 {
+            for id in [FrameId(1), FrameId(2)] {
+                assert_eq!(
+                    s.matroska_sample(id).unwrap().vpx_alpha(),
+                    Err(VpxAlphaError::Laced)
+                );
+            }
+        }
+    }
 }
 
 #[test]

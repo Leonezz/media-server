@@ -1,4 +1,5 @@
 use bytes::Buf;
+use wire_codec::crc::crc16_8005 as crc16;
 use wire_codec::{
     BitCursor, ByteCursor, ByteReader, MsbBitReader, StructSchema, SyntaxValue, WireDecode,
     WireFrame, WireInspect, WireSchema,
@@ -364,27 +365,4 @@ impl Ac3Frame {
             value,
         ))
     }
-}
-
-/// MSB-first polynomial x^16 + x^15 + x^2 + 1.
-pub(crate) fn crc16(mut crc: u16, data: &[u8]) -> u16 {
-    const TABLE: [u16; 256] = {
-        let mut table = [0; 256];
-        let mut i = 0;
-        while i < table.len() {
-            let mut v = (i as u16) << 8;
-            let mut n = 0;
-            while n < 8 {
-                v = (v << 1) ^ if v & 0x8000 != 0 { 0x8005 } else { 0 };
-                n += 1;
-            }
-            table[i] = v;
-            i += 1;
-        }
-        table
-    };
-    for &byte in data {
-        crc = (crc << 8) ^ TABLE[usize::from((crc >> 8) as u8 ^ byte)];
-    }
-    crc
 }

@@ -41,7 +41,7 @@ pub use index::references::DecoderParameters;
 pub use index::video::record_preview_compatible;
 pub use ingest::SampleFraming;
 pub use ingest::ivf::IvfSession;
-pub use ingest::matroska::{MatroskaSample, MatroskaSession, requires_separate_alpha};
+pub use ingest::matroska::{MatroskaSample, MatroskaSession, VpxAlphaError};
 pub use ingest::mp4::{Movie, MovieInventory};
 pub use ingest::ogg::{OggSession, OggStream};
 pub use model::Inputs;
@@ -94,7 +94,7 @@ mod tests {
             failed(crate::formats::FLV, b"FLV"),
             AnalyzerError::ShortHeader {
                 format: "FLV",
-                needed: 13,
+                needed: 9,
                 available: 3
             }
         ));
@@ -902,18 +902,17 @@ mod tests {
 
     #[test]
     fn repeated_hvcc_before_a_cra_keeps_the_previous_gop_available_to_rasl() {
-        use codec_h26x::annexb::find_annexb_nalu_ranges;
         use codec_hevc::{
             hvcc::HevcDecoderConfigurationRecord, nalu::HevcNalUnit, params::HevcSps,
         };
         use tokio_util::bytes::Bytes;
+        use wire_codec::nalu::find_annexb_nalu_ranges;
         use wire_codec::{WireDecode, WireEncode};
 
         // Two five-picture x265 GOPs with two slices per picture. Publish
         // the same sequence header before both the IDR and the CRA.
         let sample = Bytes::from_static(include_bytes!("../../decode/tests/open_gop.h265"));
         let units: Vec<_> = find_annexb_nalu_ranges(&sample)
-            .into_iter()
             .map(|(_, range)| sample.slice(range))
             .collect();
         let sps =

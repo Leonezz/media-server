@@ -2,7 +2,8 @@ use amf_formats::{
     amf0::{Amf0DecodeContext, Value},
     errors::AmfResult,
 };
-use tokio_util::{bytes::Buf, either::Either};
+use bytes::Buf;
+use either::Either;
 use wire_codec::{
     ByteCursor, ByteReader, StructSchema, WireDecode, WireDecodeWith, WireInspect, WireInspectWith,
 };
@@ -148,7 +149,7 @@ impl WireDecodeWith<&FLVTagHeader> for FLVTagBodyWithFilter {
 
 #[cfg(test)]
 mod tests {
-    use tokio_util::bytes::Bytes;
+    use bytes::Bytes;
     use wire_codec::{BitHit, BitPos, NodeStatus, SyntaxValue};
 
     use super::*;

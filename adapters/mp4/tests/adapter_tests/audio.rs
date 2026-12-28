@@ -548,11 +548,43 @@ fn layer_and_layout_mismatches_do_not_publish_a_false_configuration() {
         Some(MediaFrame::AudioConfig { config, .. })
             if matches!(*config, AudioConfig::Ac3(ac3) if ac3.bit_rate() == 96_000)
     ));
+    let correction = demux.file_info().last_ac3_correction.unwrap();
+    assert_eq!(Some(correction.track_id), demux.file_info().audio_track_id);
+    assert_eq!(correction.actual_bps, 96_000);
+    assert_ne!(correction.declared_bps, correction.actual_bps);
     wire[payload + 1] ^= 4; // flip lfeon
     assert!(matches!(
         Mp4Demuxer::open(Cursor::new(wire), Default::default()),
         Err(Mp4AdapterError::AudioConfigMismatch { codec: "AC3" })
     ));
+}
+
+#[test]
+fn ac3_correction_is_reported_only_after_the_whole_mdat_commits() {
+    let [config, first] = frames(AudioCodecCommon::AC3, Bytes::from_static(AC3));
+    let mut second = first.clone();
+    second.set_decode_timestamp_ns(32_000_000);
+    let mut wire = mux(&[config, first, second], true);
+    let dac3 = wire.windows(4).position(|w| w == b"dac3").unwrap() + 4;
+    wire[dac3 + 2] = 0;
+    let mut bad = wire.clone();
+    let second = bad.windows(AC3.len()).rposition(|w| w == AC3).unwrap();
+    bad[second] ^= 1;
+
+    let mut live = Fmp4StreamDemuxEngine::new_cmaf(Default::default());
+    let mut out = vec![];
+    assert!(live.push_bytes(&bad, &mut out).is_err());
+    assert!(live.file_info().unwrap().last_ac3_correction.is_none());
+    assert!(live.take_diagnostics().samples().is_empty());
+    live.push_bytes(&wire, &mut out).unwrap();
+    let warnings = live.take_diagnostics();
+    assert_eq!(warnings.samples().len(), 1);
+    assert_eq!(
+        warnings.samples()[0].report.code(),
+        "mp4.ac3_bitrate_corrected"
+    );
+    assert_eq!(warnings.samples()[0].count, 1);
+    assert!(live.take_diagnostics().samples().is_empty());
 }
 
 #[test]
