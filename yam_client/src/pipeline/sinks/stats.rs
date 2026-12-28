@@ -52,14 +52,15 @@ pub fn evaluate_assertions(
                 }
             }
             specific => {
-                let expected_name = match specific {
-                    VideoCodecExpect::H264 => "H264",
-                    VideoCodecExpect::Hevc => "HEVC",
-                    VideoCodecExpect::Vp8 => "VP8",
-                    VideoCodecExpect::Vp9 => "VP9",
-                    VideoCodecExpect::Av1 => "AV1",
+                let expected_name = video_codec_name(match specific {
+                    VideoCodecExpect::H264 => VideoCodecCommon::AVC,
+                    VideoCodecExpect::Hevc => VideoCodecCommon::HEVC,
+                    VideoCodecExpect::Vvc => VideoCodecCommon::VVC,
+                    VideoCodecExpect::Vp8 => VideoCodecCommon::VP8,
+                    VideoCodecExpect::Vp9 => VideoCodecCommon::VP9,
+                    VideoCodecExpect::Av1 => VideoCodecCommon::AV1,
                     VideoCodecExpect::Any | VideoCodecExpect::None => unreachable!(),
-                };
+                });
                 if stats.video_codec.as_deref() != Some(expected_name) {
                     failures.push(format!(
                         "expected video codec {expected_name}, got {:?}",
@@ -247,10 +248,6 @@ pub fn spawn_stats_sink(kind: &'static str) -> MediaSinkHandle {
 fn video_codec_name(codec: VideoCodecCommon) -> &'static str {
     match codec {
         VideoCodecCommon::AVC => "H264",
-        VideoCodecCommon::HEVC => "HEVC",
-        VideoCodecCommon::VP8 => "VP8",
-        VideoCodecCommon::VP9 => "VP9",
-        VideoCodecCommon::AV1 => "AV1",
         _ => codec.get_codec_name(),
     }
 }

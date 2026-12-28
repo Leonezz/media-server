@@ -28,6 +28,9 @@ use mpegts_adapter::{
 use mpegts_formats::{M2tsPacket, TS_PACKET_LEN, TsPacket};
 use wire_codec::{ByteWriter, WireDecode, WireEncode};
 
+#[path = "roundtrip_and_edge_cases/vvc.rs"]
+mod vvc;
+
 const H264_SPS_A: &[u8] = &[
     0x67, 0x42, 0xC0, 0x1E, 0xD9, 0x01, 0x01, 0xFB, 0x01, 0x10, 0x00, 0x00, 0x03, 0x00, 0x10, 0x00,
     0x00, 0x03, 0x03, 0xC0, 0xF1, 0x42, 0x99, 0x60,
@@ -747,6 +750,52 @@ fn p1_1_streaming_m2ts_lock_resync_window_and_edge_sync_losses() {
         demux.push_bytes(p, &mut Vec::new()).unwrap();
     }
     assert_eq!(demux.sync_losses(), 1);
+}
+
+#[test]
+fn transport_gap_commits_short_psi_prefix_and_discards_partial_packet_bytes() {
+    use mpegts_adapter::DemuxTraceEvent;
+    let mut mux = MpegTsMuxer::new(MpegTsMuxConfig::default()).unwrap();
+    let mut stream = BytesMut::new();
+    mux.push_frame(&h264_config(0).0, &mut stream).unwrap();
+    mux.push_frame(&h264_video(0, 0, true), &mut stream)
+        .unwrap();
+    let mut demux = MpegTsStreamDemuxEngine::new(Default::default());
+    let mut frames = Vec::new();
+    let (tables, video) = stream.split_at(2 * TS_PACKET_LEN);
+
+    demux.push_bytes(tables, &mut frames).unwrap();
+    assert!(demux.stride().is_none());
+    demux.notify_discontinuity(&mut frames).unwrap();
+    assert_eq!(
+        demux.stream_info().unwrap().video_codec,
+        Some(VideoCodecCommon::AVC)
+    );
+    let partial = &video[..TS_PACKET_LEN / 2];
+    demux.push_bytes(partial, &mut frames).unwrap();
+    demux.notify_discontinuity(&mut frames).unwrap();
+    assert!(frames.is_empty());
+    assert_eq!(demux.buffered_bytes(), 0);
+
+    let mut offset = None;
+    demux
+        .push_bytes_traced(video, |event| match event {
+            DemuxTraceEvent::Packet(pkt) => {
+                offset.get_or_insert(pkt.stream_offset);
+            }
+            DemuxTraceEvent::Frame(df) => frames.push(df.frame),
+            DemuxTraceEvent::Psi(_) => {}
+        })
+        .unwrap();
+    demux.finish_eof(&mut frames).unwrap();
+    assert_eq!(offset, Some((tables.len() + partial.len()) as u64));
+    assert_eq!(
+        frames
+            .iter()
+            .filter(|frame| frame.is_video_key_frame())
+            .count(),
+        1
+    );
 }
 
 #[test]

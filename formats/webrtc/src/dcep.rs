@@ -1,7 +1,7 @@
 //! Pure Sans-I/O RFC 8832 Data Channel Establishment Protocol (DCEP) syntax and `WireInspect`.
 
+use bytes::{Buf, Bytes, BytesMut};
 use thiserror::Error;
-use tokio_util::bytes::{Buf, Bytes, BytesMut};
 use wire_codec::{
     ByteCursor, ByteReader, ByteWriter, InspectLabel, StructSchema, WireCodecError, WireDecode,
     WireEncode, WireInspect, WireSchema,

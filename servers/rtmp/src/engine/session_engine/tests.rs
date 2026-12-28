@@ -283,22 +283,24 @@ fn playback_encodes_the_viewed_streams_nalu_length_independently_of_ingress() {
             video(b"\x17\x00\x00\x00\x00\x01\x42\x00\x1e\xfc\xe0\x00"),
         )
         .unwrap();
-    let frames = engine
+    let mut frames = engine
         .demux_rtmp_media(
             &test_media_header(10),
             video(b"\x17\x01\x00\x00\x00\x04\x65\x01\x02\x03"),
         )
         .unwrap();
-    let config = FlvDemuxState::default()
+    let mut config = FlvDemuxState::default()
         .demux_body(
             FLVTagType::Video,
             0,
             Bytes::from_static(b"\x17\x00\x00\x00\x00\x01\x42\x00\x1e\xfd\xe0\x00"),
         )
         .unwrap();
-    engine.accept_play(now).unwrap();
-    engine.push_egress_frame(now, &config[0]).unwrap();
-    engine.push_egress_frame(now, &frames[0]).unwrap();
+    engine
+        .accept_play(now, PlaybackOptions::default(), false)
+        .unwrap();
+    engine.push_egress_frame(now, &mut config[0]).unwrap();
+    engine.push_egress_frame(now, &mut frames[0]).unwrap();
     assert_eq!(engine.ingress_demux.video_nalu_length_for(0), 1);
     let messages = decode_all_s2c(&mut Reader::new(), engine.take_outbound(now));
     assert!(messages.iter().any(|m| matches!(&m.chunk_message_body,
@@ -351,13 +353,15 @@ fn unnegotiated_ac3_is_a_playback_rejection_without_a_media_chunk() {
 
     let now = Instant::now();
     let mut engine = RtmpSessionEngine::new(test_config(), now);
-    engine.accept_play(now).unwrap();
+    engine
+        .accept_play(now, PlaybackOptions::default(), false)
+        .unwrap();
     let pending = engine.pending_outbound_len();
     let input = include_bytes!("../../../../../codec/ac3/tests/surround.ac3");
     let config =
         AudioConfig::from_inband_frame(AudioCodecCommon::AC3, Bytes::from_static(input)).unwrap();
-    let frame = MediaFrame::audio_config(0, config).unwrap();
-    let error = engine.push_egress_frame(now, &frame).unwrap_err();
+    let mut frame = MediaFrame::audio_config(0, config).unwrap();
+    let error = engine.push_egress_frame(now, &mut frame).unwrap_err();
     assert!(matches!(
         error,
         RtmpServerError::UnsupportedPlaybackAudio(_)
@@ -417,7 +421,7 @@ fn fractional_aac_egress_requires_modex_nano_and_fourcc_support() {
 
     let now = Instant::now();
     let source = b"\x97\x02\x07\xa1\x20\x01mp4a\x01";
-    let frames = FlvDemuxState::default()
+    let mut frames = FlvDemuxState::default()
         .demux_body(FLVTagType::Audio, 12, Bytes::from_static(source))
         .unwrap();
     let both = caps_ex_mask::MOD_EX | caps_ex_mask::TIMESTAMP_NANO_OFFSET;
@@ -435,10 +439,12 @@ fn fractional_aac_egress_requires_modex_nano_and_fourcc_support() {
         engine
             .handle_c2s_command(RtmpC2SCommands::Connect(connect), &test_media_header(0))
             .unwrap();
-        engine.accept_play(now).unwrap();
+        engine
+            .accept_play(now, PlaybackOptions::default(), false)
+            .unwrap();
         let mut reader = Reader::new();
         decode_all_s2c(&mut reader, engine.take_outbound(now));
-        assert!(engine.push_egress_frame(now, &frames[0]).unwrap());
+        assert!(engine.push_egress_frame(now, &mut frames[0]).unwrap());
         let messages = decode_all_s2c(&mut reader, engine.take_outbound(now));
         let [message] = messages.as_slice() else {
             panic!("expected one audio message")
@@ -457,12 +463,14 @@ fn fractional_aac_egress_requires_modex_nano_and_fourcc_support() {
 fn egress_wraps_unsigned_video_time_across_both_boundaries() {
     let now = Instant::now();
     let mut engine = RtmpSessionEngine::new(test_config(), now);
-    engine.accept_play(now).unwrap();
+    engine
+        .accept_play(now, PlaybackOptions::default(), false)
+        .unwrap();
     let mut reader = Reader::new();
     decode_all_s2c(&mut reader, engine.take_outbound(now));
     for ms in [0x7fff_ffff, 0x8000_0000, 0xffff_fffe, 0x1_0000_0001] {
-        let frame = sample_vp8_keyframe(ms);
-        assert!(engine.push_egress_frame(now, &frame).unwrap());
+        let mut frame = sample_vp8_keyframe(ms);
+        assert!(engine.push_egress_frame(now, &mut frame).unwrap());
         let messages = decode_all_s2c(&mut reader, engine.take_outbound(now));
         let [message] = messages.as_slice() else {
             panic!("expected one video message");
@@ -499,7 +507,10 @@ fn aggregate_prefix_precedes_one_failure_and_any_later_input() {
         bytes
     };
     let prefix = sub_tag(valid, false);
+    let mut wrong_size = prefix.clone();
+    *wrong_size.last_mut().unwrap() = 1;
     for (bad, code) in [
+        (wrong_size, "flv.previous_tag_size"),
         (sub_tag(b"PRIVATE", true), "flv.filtered_aggregate_tag"),
         (sub_tag(b"\x17", false), "wire.unexpected_eof"),
         (BytesMut::from(&b"\x09"[..]), "wire.unexpected_eof"),
@@ -562,6 +573,11 @@ fn aggregate_prefix_precedes_one_failure_and_any_later_input() {
                     find_source::<FlvAdapterError>(&error),
                     Some(FlvAdapterError::FilteredAggregateTag {offset, ..})
                         if *offset == if with_prefix {prefix.len()} else {0}
+                ));
+            } else if code == "flv.previous_tag_size" {
+                assert!(matches!(
+                    find_source::<flv_formats::errors::FLVError>(&error),
+                    Some(flv_formats::errors::FLVError::InvalidPreviousTagSize { actual: 1, .. })
                 ));
             } else {
                 assert!(matches!(
@@ -725,13 +741,15 @@ fn play_session_processes_inbound_ping_ack_mute_and_pause_during_playback() {
         }) if intent.stream.stream_name() == "room42"
     ));
 
-    engine.accept_play(t0).unwrap();
+    engine
+        .accept_play(t0, PlaybackOptions::default(), false)
+        .unwrap();
     let _ = decode_all_s2c(&mut s2c_reader, engine.take_outbound(t0));
     assert!(engine.is_playing());
 
     // Push a VP8 video frame -> delivered (`Ok(true)`)
-    let video_frame = sample_vp8_keyframe(33);
-    assert!(engine.push_egress_frame(t0, &video_frame).unwrap());
+    let mut video_frame = sample_vp8_keyframe(33);
+    assert!(engine.push_egress_frame(t0, &mut video_frame).unwrap());
     let _ = decode_all_s2c(&mut s2c_reader, engine.take_outbound(t0));
 
     // While actively playing, viewer sends `Ack(4096)`, `PingRequest(7777)`, and `ReceiveVideo(false)`!
@@ -762,7 +780,7 @@ fn play_session_processes_inbound_ping_ack_mute_and_pause_during_playback() {
     )));
 
     // Coded video frame is now filtered out (`Ok(false)`), without blocking or panicking!
-    assert!(!engine.push_egress_frame(t0, &video_frame).unwrap());
+    assert!(!engine.push_egress_frame(t0, &mut video_frame).unwrap());
 
     // Viewer sends Pause(true) -> Pause.Notify, then Pause(false) + ReceiveVideo(true) -> video resumes!
     c2s.write_pause_request(PauseCommand::new(true, 0)).unwrap();
@@ -783,7 +801,7 @@ fn play_session_processes_inbound_ping_ack_mute_and_pause_during_playback() {
     engine.feed_inbound(t0, &c2s.take_bytes());
     let _ = engine.step(t0, 0, &[0; 1528], &[0; 1528]).unwrap();
     let _ = engine.take_outbound(t0);
-    assert!(engine.push_egress_frame(t0, &video_frame).unwrap());
+    assert!(engine.push_egress_frame(t0, &mut video_frame).unwrap());
 }
 
 fn fc_unpublish(target: Option<&str>) -> RtmpC2SCommands {
@@ -792,7 +810,7 @@ fn fc_unpublish(target: Option<&str>) -> RtmpC2SCommands {
         transaction_id: 6.0,
         command_object: None,
         optional_arguments: target.map(|name| {
-            tokio_util::either::Either::Left(amf_formats::string(
+            either::Either::Left(amf_formats::string(
                 name.to_owned(),
                 amf_formats::Version::Amf0,
             ))
@@ -868,7 +886,9 @@ fn connect_and_target_credentials_are_scoped_and_never_projected() {
     assert_eq!(intent.options.tracks(), TrackSelection::VideoOnly);
     assert_eq!(intent.options.replay(), ReplayPolicy::LiveOnly);
     assert_eq!(intent.options.preferred_layer(), Some("Auto"));
-    engine.accept_play(Instant::now()).unwrap();
+    engine
+        .accept_play(Instant::now(), intent.options, false)
+        .unwrap();
     let command = RtmpC2SCommands::Publish(PublishCommand::new("other", "live"));
     engine.handle_c2s_command(command, &header).unwrap();
     let Some(RtmpEngineEvent::PublishRequested { credential, .. }) = engine.events.pop_front()

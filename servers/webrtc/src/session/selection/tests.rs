@@ -22,8 +22,8 @@ use crate::{
     ice::{IceAgent, IceAgentConfig, IceRole},
     obs::WebRtcSessionObs,
     session::{SessionCommand, StreamHandle, WebRtcSession, tests::assert_patch_responds},
-    transport::BoundUdpSockets,
 };
+use webrtc_transport::BoundUdpSockets;
 
 struct WhepFixture {
     session: WebRtcSession,

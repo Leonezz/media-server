@@ -42,11 +42,13 @@ use turn_formats::{
 use yams_diagnostics::{Diagnostic, FailureCount, ResultExt, frame};
 
 use crate::{
-    engine::{
-        TurnClientConfig, TurnClientEngine, TurnClientEvent, TurnClientPoll, TurnControlTransport,
-    },
-    errors::{TurnClientError, TurnClientResult, TurnOperation},
+    config::{TurnClientConfig, TurnControlTransport},
+    errors::{TurnClientError, TurnClientResult},
     obs::TurnClientObs,
+};
+use turn_proto::{
+    engine::{TurnClientEngine, TurnClientEvent, TurnClientPoll},
+    errors::{TurnFailure, TurnOperation},
 };
 
 /// A raw peer TCP stream returned by RFC 6062 `CONNECTION-BIND`, preserving any
@@ -332,7 +334,7 @@ impl TurnClientHandle {
                 })?;
             let resp = tokio::time::timeout(self.connect_timeout, framed.next())
                 .await
-                .map_err(|_| TurnClientError::Timeout {
+                .map_err(|_| TurnFailure::Timeout {
                     operation: TurnOperation::ConnectionBind,
                 })?
                 .ok_or(TurnClientError::Closed)?
@@ -376,10 +378,11 @@ impl TurnClientHandle {
                             (realm.clone(), nonce.clone());
                         continue;
                     }
-                    return Err(TurnClientError::Rejected {
+                    return Err(TurnFailure::Rejected {
                         operation: TurnOperation::ConnectionBind,
                         status: code,
-                    });
+                    }
+                    .into());
                 }
                 _ => return Err(TurnClientError::Closed),
             }
@@ -449,25 +452,24 @@ impl<T: WireTap> TurnClientSession<T> {
     /// Like [`Self::allocate_with_tap`], reporting lifecycle, RTT, and byte counters to `obs`.
     pub async fn allocate_with_tap_and_obs(
         local_bind: SocketAddr,
-        mut config: TurnClientConfig,
+        config: TurnClientConfig,
         mut tap: T,
         mut obs: TurnClientObs,
     ) -> TurnClientResult<(TurnClientHandle, mpsc::Receiver<RelayedPeerDatagram>, Self)> {
-        if config.control_transport == TurnControlTransport::Udp && config.reliable_transport {
-            config.control_transport = TurnControlTransport::Tcp;
-        }
-        let reliable = config.is_reliable();
+        let TurnClientConfig {
+            parameters: config,
+            control_transport,
+            server_name,
+            tls,
+        } = config;
+        let reliable = control_transport.is_reliable();
         if !config.tx_config.is_representable(reliable) {
             return Err(TurnClientError::InvalidTimeout);
         }
-        config.reliable_transport = reliable;
         let server_addr = config.server_addr;
         let connect_timeout = config.tx_config.reliable_timeout;
-        let control_transport = config.control_transport;
         let username = config.username.clone();
         let password = config.password.clone();
-        let server_name = config.server_name.clone();
-        let tls = config.tls.clone();
 
         let mut control = match control_transport {
             TurnControlTransport::Udp => {
@@ -521,7 +523,7 @@ impl<T: WireTap> TurnClientSession<T> {
                     tokio::select! {
                         _ = tokio::time::sleep_until(step) => {
                             if tokio::time::Instant::now() >= deadline {
-                                return Err(TurnClientError::Timeout { operation: TurnOperation::Allocate });
+                                return Err(TurnFailure::Timeout { operation: TurnOperation::Allocate }.into());
                             }
                             for pkt in dtls.handle_timeout(Instant::now(), &mut tap)?.packets_to_send {
                                 let _ = socket.send(&pkt).await;
@@ -560,7 +562,7 @@ impl<T: WireTap> TurnClientSession<T> {
             }
         };
 
-        let mut engine = TurnClientEngine::new(config);
+        let mut engine = TurnClientEngine::new(config, reliable);
         let seq = TapSequencer::new();
 
         let initial_pkt = engine
@@ -627,7 +629,7 @@ impl<T: WireTap> TurnClientSession<T> {
                     }
                     TurnClientEvent::Failed { error } => {
                         obs.close("turn.client_failed");
-                        return Err(error);
+                        return Err(error.into());
                     }
                     _ => {}
                 }
@@ -909,21 +911,21 @@ impl<T: WireTap> TurnClientSession<T> {
                         .position(|(addr, _)| *addr == peer_addr)
                         && let Some((_, reply)) = self.pending_connects.remove(pos)
                     {
-                        let _ = reply.send(Err(error));
+                        let _ = reply.send(Err(error.into()));
                         continue;
                     }
-                    return Err(error);
+                    return Err(error.into());
                 }
                 TurnClientEvent::PermissionFailed { peer_ip, error } => {
                     if let Some(pos) = self.pending_perms.iter().position(|(ip, _)| *ip == peer_ip)
                         && let Some((_, reply)) = self.pending_perms.remove(pos)
                     {
-                        let _ = reply.send(Err(error));
+                        let _ = reply.send(Err(error.into()));
                         continue;
                     }
-                    return Err(error);
+                    return Err(error.into());
                 }
-                TurnClientEvent::Failed { error } => return Err(error),
+                TurnClientEvent::Failed { error } => return Err(error.into()),
                 _ => {}
             }
         }
@@ -1130,7 +1132,7 @@ mod tests {
             },
         ] {
             let mut cfg = TurnClientConfig::new("127.0.0.1:3478".parse().unwrap(), "u", "p");
-            cfg.tx_config = tx_config;
+            cfg.parameters.tx_config = tx_config;
             let Err(err) = TurnClientSession::allocate(occupied.local_addr().unwrap(), cfg).await
             else {
                 panic!("expected InvalidTimeout");
@@ -1154,7 +1156,10 @@ mod tests {
         let sock = UdpSocket::bind("127.0.0.1:0").await.unwrap();
         let mut session = TurnClientSession {
             control: ControlIo::Udp(sock),
-            engine: TurnClientEngine::new(TurnClientConfig::new(server_addr, "u", "p")),
+            engine: TurnClientEngine::new(
+                turn_proto::engine::TurnParameters::new(server_addr, "u", "p"),
+                false,
+            ),
             cmd_rx,
             inbound_tx,
             attempts_tx: None,
@@ -1173,14 +1178,14 @@ mod tests {
             events: vec![
                 TurnClientEvent::ConnectFailed {
                     peer_addr: peer_b,
-                    error: TurnClientError::Rejected {
+                    error: TurnFailure::Rejected {
                         operation: TurnOperation::Connect,
                         status: 403,
                     },
                 },
                 TurnClientEvent::PermissionFailed {
                     peer_ip: peer_b.ip(),
-                    error: TurnClientError::Rejected {
+                    error: TurnFailure::Rejected {
                         operation: TurnOperation::CreatePermission,
                         status: 403,
                     },
@@ -1194,12 +1199,18 @@ mod tests {
             .unwrap();
         assert!(matches!(
             rx_b.await.unwrap(),
-            Err(TurnClientError::Rejected { status: 403, .. })
+            Err(TurnClientError::Protocol(TurnFailure::Rejected {
+                status: 403,
+                ..
+            }))
         ));
         assert!(rx_a.try_recv().is_err());
         assert!(matches!(
             p_rx_b.await.unwrap(),
-            Err(TurnClientError::Rejected { status: 403, .. })
+            Err(TurnClientError::Protocol(TurnFailure::Rejected {
+                status: 403,
+                ..
+            }))
         ));
         assert!(p_rx_a.try_recv().is_err());
     }

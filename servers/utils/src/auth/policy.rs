@@ -1,7 +1,7 @@
 //! Rules evaluate an exact, borrowed action and never receive credentials.
 use super::{
-    Action, AuthError, AuthProtocol, ManagementAction, MoqOperation, PlayIntent, RequestMeta,
-    ResourceAction, Subject,
+    Action, AuthError, AuthProtocol, ManagementAction, MoqLocationFilter, MoqOperation, PlayIntent,
+    RequestMeta, ResourceAction, Subject,
 };
 use std::{fmt, sync::Arc};
 use stream_types::{LayerSelection, PublicAttributes};
@@ -82,10 +82,19 @@ impl AccessPolicy for PublicPlayback {
                 Decision::Allow(Approval::default())
             }
             Action::Play(_)
-                if matches!(
-                    input.meta.moq.as_ref().map(|m| &m.operation),
-                    Some(MoqOperation::Fetch { .. })
-                ) =>
+                if match input.meta.moq.as_ref().map(|m| &m.operation) {
+                    // A public playback URL grants neither discovery nor
+                    // enumeration of tracks and past publications.
+                    Some(
+                        MoqOperation::Fetch { .. }
+                        | MoqOperation::SubscribeNamespace
+                        | MoqOperation::SubscribeTracks,
+                    ) => true,
+                    Some(MoqOperation::Fill { filter, .. }) => {
+                        !matches!(filter, MoqLocationFilter::RelativeStart { groups: 1 })
+                    }
+                    _ => false,
+                } =>
             {
                 Decision::NotApplicable
             }

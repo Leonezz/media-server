@@ -2,7 +2,7 @@
 
 use wire_codec::{
     StructSchema, TextCursor, TextInspect, WireSchema,
-    xml::{XmlReader, write_escaped},
+    xml::{StartTag, XmlReader, write_escaped},
 };
 
 use crate::errors::{OnvifFormatError, OnvifFormatResult};
@@ -11,12 +11,27 @@ pub const ONVIF_XML_MAX_DEPTH: usize = 12;
 pub const WS_DISCOVERY_MULTICAST_ADDR: &str = "239.255.255.250";
 pub const WS_DISCOVERY_PORT: u16 = 3702;
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Default, Clone, PartialEq, Eq, WireSchema)]
+#[wire(spec=media_standards::WS_DISCOVERY_1_1,syntax="5.3")]
 pub struct ProbeMatch {
+    /// Address of the discovered endpoint reference.
     pub endpoint_address: String,
+    /// Space-separated endpoint type names.
     pub types: Vec<String>,
+    /// Advertised scopes, in discovery order.
     pub scopes: Vec<String>,
+    /// Advertised transport addresses, in discovery order.
     pub xaddrs: Vec<String>,
+}
+
+impl std::fmt::Debug for ProbeMatch {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("ProbeMatch")
+            .field("types", &self.types.len())
+            .field("scopes", &self.scopes.len())
+            .field("xaddrs", &self.xaddrs.len())
+            .finish_non_exhaustive()
+    }
 }
 
 /// Parsed WS-Discovery `ProbeMatches` SOAP envelope.
@@ -29,11 +44,12 @@ pub struct ProbeMatch {
     envelope,
     doc = "SOAP 1.2 envelope enclosing WS-Discovery ProbeMatches."
 )]
-#[wire_scope(probe_match, doc = "Individual WS-Discovery ProbeMatch entry.")]
+#[wire_opaque(extension, doc = "Uninterpreted WS-Discovery extension element.")]
 pub struct ProbeMatchesDocument {
-    #[wire(skip)]
+    /// Message ID that this response refers to.
     pub relates_to: Option<String>,
-    #[wire(skip)]
+    /// Individual WS-Discovery ProbeMatch entries.
+    #[wire(rename = "probe_match")]
     pub matches: Vec<ProbeMatch>,
 }
 
@@ -110,106 +126,112 @@ impl TextInspect for ProbeMatchesDocument {
         let root = xml
             .next_child(c, f.token)?
             .ok_or(OnvifFormatError::InvalidXml("empty WS-Discovery message"))?;
-        let mut relates_to = None;
-        let mut matches = Vec::new();
-        xml.element(c, f.envelope, None, root, |ec, reader, _| {
-            while let Some(section) = reader.next_child(ec, f.token)? {
-                match section.local_name() {
-                    "Header" => {
-                        while let Some(h) = reader.next_child(ec, f.token)? {
-                            if h.local_name() == "RelatesTo" {
-                                relates_to = Some(reader.text(ec, f.token)?.1);
-                            } else {
-                                let _ = reader.skip(ec, &h, f.token)?;
-                            }
-                        }
-                    }
-                    "Body" => {
-                        while let Some(b) = reader.next_child(ec, f.token)? {
-                            if b.local_name() == "ProbeMatches" {
-                                while let Some(pm) = reader.next_child(ec, f.token)? {
-                                    if pm.local_name() == "ProbeMatch" {
-                                        let idx = matches.len() as u32;
-                                        let mut item = ProbeMatch {
-                                            endpoint_address: String::new(),
-                                            types: Vec::new(),
-                                            scopes: Vec::new(),
-                                            xaddrs: Vec::new(),
-                                        };
-                                        reader.element(
-                                            ec,
-                                            f.probe_match,
-                                            Some(idx),
-                                            pm,
-                                            |mc, mr, _| {
-                                                while let Some(ch) = mr.next_child(mc, f.token)? {
-                                                    match ch.local_name() {
-                                                        "EndpointReference" => {
-                                                            while let Some(er) =
-                                                                mr.next_child(mc, f.token)?
-                                                            {
-                                                                if er.local_name() == "Address" {
-                                                                    item.endpoint_address =
-                                                                        mr.text(mc, f.token)?.1;
-                                                                } else {
-                                                                    let _ =
-                                                                        mr.skip(mc, &er, f.token)?;
-                                                                }
-                                                            }
-                                                        }
-                                                        "Types" => {
-                                                            item.types = mr
-                                                                .text(mc, f.token)?
-                                                                .1
-                                                                .split_whitespace()
-                                                                .map(ToOwned::to_owned)
-                                                                .collect();
-                                                        }
-                                                        "Scopes" => {
-                                                            item.scopes = mr
-                                                                .text(mc, f.token)?
-                                                                .1
-                                                                .split_whitespace()
-                                                                .map(ToOwned::to_owned)
-                                                                .collect();
-                                                        }
-                                                        "XAddrs" => {
-                                                            item.xaddrs = mr
-                                                                .text(mc, f.token)?
-                                                                .1
-                                                                .split_whitespace()
-                                                                .map(ToOwned::to_owned)
-                                                                .collect();
-                                                        }
-                                                        _ => {
-                                                            let _ = mr.skip(mc, &ch, f.token)?;
-                                                        }
-                                                    }
-                                                }
-                                                Ok::<_, OnvifFormatError>(())
-                                            },
-                                        )?;
-                                        matches.push(item);
-                                    } else {
-                                        let _ = reader.skip(ec, &pm, f.token)?;
-                                    }
+
+        let mut document = Self {
+            relates_to: None,
+            matches: Vec::new(),
+        };
+        xml.element(c, f.envelope, None, root, |c, r, root| {
+            r.children(
+                c,
+                &root,
+                f.token,
+                |c, r, section| -> OnvifFormatResult<()> {
+                    match section.local_name() {
+                        "Header" => {
+                            r.children(c, &section, f.token, |c, r, h| -> OnvifFormatResult<()> {
+                                if h.local_name() == "RelatesTo" {
+                                    document.relates_to =
+                                        Some(r.text_field(c, &h, f.relates_to)?);
+                                } else {
+                                    r.extension(c, h, f.extension)?;
                                 }
-                            } else {
-                                let _ = reader.skip(ec, &b, f.token)?;
-                            }
+                                Ok(())
+                            })?
                         }
+                        "Body" => r.children(
+                            c,
+                            &section,
+                            f.token,
+                            |c, r, body| -> OnvifFormatResult<()> {
+                                if body.local_name() == "ProbeMatches" {
+                                    document.read_matches(c, r, &body)?;
+                                } else {
+                                    r.extension(c, body, f.extension)?;
+                                }
+                                Ok(())
+                            },
+                        )?,
+                        _ => r.extension(c, section, f.extension)?,
                     }
-                    _ => {
-                        let _ = reader.skip(ec, &section, f.token)?;
-                    }
-                }
-            }
-            Ok::<_, OnvifFormatError>(())
+                    Ok(())
+                },
+            )
         })?;
         xml.finish(c, f.token)?;
-        Ok(Self {
-            relates_to,
-            matches,
+        Ok(document)
+    }
+}
+
+impl ProbeMatchesDocument {
+    fn read_matches<'a>(
+        &mut self,
+        c: &mut impl TextCursor<'a>,
+        r: &mut XmlReader<'a>,
+        body: &StartTag<'a>,
+    ) -> OnvifFormatResult<()> {
+        let f = Self::F;
+        r.children(c, body, f.token, |c, r, tag| {
+            if tag.local_name() == "ProbeMatch" {
+                self.matches.push(r.element(
+                    c,
+                    f.matches,
+                    Some(self.matches.len() as u32),
+                    tag,
+                    ProbeMatch::read,
+                )?);
+            } else {
+                r.extension(c, tag, f.extension)?;
+            }
+            Ok(())
         })
     }
+}
+
+impl ProbeMatch {
+    fn read<'a>(
+        c: &mut impl TextCursor<'a>,
+        r: &mut XmlReader<'a>,
+        tag: StartTag<'a>,
+    ) -> OnvifFormatResult<Self> {
+        let f = Self::F;
+        let doc = ProbeMatchesDocument::F;
+        let mut item = Self::default();
+        r.children(c, &tag, doc.token, |c, r, child| -> OnvifFormatResult<()> {
+            match child.local_name() {
+                "EndpointReference" => {
+                    r.children(c, &child, doc.token, |c, r, er| -> OnvifFormatResult<()> {
+                        if er.local_name() == "Address" {
+                            item.endpoint_address = r.redacted_field(c, &er, f.endpoint_address)?;
+                        } else {
+                            r.extension(c, er, doc.extension)?;
+                        }
+                        Ok(())
+                    })?
+                }
+                "Types" => item.types = words(&r.text_field(c, &child, f.types)?),
+                "Scopes" => item.scopes = words(&r.redacted_field(c, &child, f.scopes)?),
+                "XAddrs" => item.xaddrs = words(&r.redacted_field(c, &child, f.xaddrs)?),
+                _ => r.extension(c, child, doc.extension)?,
+            }
+            Ok(())
+        })?;
+        Ok(item)
+    }
+}
+
+// XML character references may themselves encode whitespace. Keep the source
+// span for the complete list and split only the normalized value.
+fn words(value: &str) -> Vec<String> {
+    value.split_whitespace().map(ToOwned::to_owned).collect()
 }

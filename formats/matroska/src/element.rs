@@ -11,16 +11,14 @@ pub(crate) const CLUSTER: u32 = 0x1f43b675;
 #[derive(Debug, Clone, Copy, PartialEq, Eq, WireSchema)]
 #[wire(spec = media_standards::RFC8794, syntax = "5", syntax = "6")]
 #[wire(name = "matroska_element_header")]
-#[wire_scope(element_id, reference(spec = media_standards::RFC9559, role = constraint, clause = "4.2"), doc = "Element type identifier, including its variable-size integer marker bit.")]
-#[wire_scope(
-    data_size,
-    semantics = "6.2",
-    doc = "Byte length of the element data, with all data bits set denoting an unknown length where permitted."
-)]
 pub struct ElementHeader {
-    #[wire(skip)]
+    #[wire(rename="element_id", reference(spec = media_standards::RFC9559, role = constraint, clause = "4.2"), doc = "Element type identifier, including its variable-size integer marker bit.")]
     pub id: u32,
-    #[wire(skip)]
+    #[wire(
+        rename = "data_size",
+        semantics = "6.2",
+        doc = "Byte length of the element data, with all data bits set denoting an unknown length where permitted."
+    )]
     pub size: Option<u64>,
 }
 
@@ -45,7 +43,9 @@ impl WireInspect for ElementHeader {
 impl ElementHeader {
     pub(crate) fn read<C: ByteCursor>(c: &mut C, max_size_width: u8) -> Result<Self> {
         let f = Self::F;
-        let id = vint::read(c, f.element_id, 4, |v, bits| {
+        let id = vint::read(c, f.id, 4, |integer| {
+            let bits = integer.data_bits();
+            let v = integer.data;
             let marker = 1u64 << bits;
             let id = marker | v;
             // One-byte ID 0x80 is legal. All-ones data is reserved at
@@ -56,8 +56,9 @@ impl ElementHeader {
             Ok(id)
         })? as u32;
         let mut unknown = false;
-        let size = vint::read(c, f.data_size, max_size_width, |v, bits| {
-            unknown = v == (1u64 << bits) - 1;
+        let size = vint::read(c, f.size, max_size_width, |integer| {
+            let v = integer.data;
+            unknown = v == (1u64 << integer.data_bits()) - 1;
             if unknown && !matches!(id, SEGMENT | CLUSTER) {
                 return Err(MatroskaError::UnknownSize { id });
             }

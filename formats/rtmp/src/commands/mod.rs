@@ -1,8 +1,8 @@
 use std::collections::HashMap;
 
 use amf_formats::AmfComplexObject;
+use either::Either;
 use num::ToPrimitive;
-use tokio_util::either::Either;
 use wire_codec::WireSchema;
 
 use crate::chunk::errors::ChunkMessageError;

@@ -1,0 +1,1223 @@
+use super::*;
+use crate::{
+    errors::{ReassemblyError, RtpError},
+    header::{RtpHeader, RtpHeaderBuilder, RtpHeaderExtension},
+    packet::{
+        RtpTrivialPacket,
+        packetizer::{
+            RtpPacketizerItem, RtpPacketizerVideoItem, RtpTrivialPacketPacketizer,
+            RtpTrivialPacketizerVvcItem,
+        },
+        sequencer::{ReassemblyBudget, RtpBufferItem, RtpBufferVideoItem, RtpBufferedSequencer},
+    },
+    payload_types::{RTP_ENCODING_H266, RtpVideoCodec},
+};
+use bytes::{Bytes, BytesMut};
+use codec_vvc::{VvcNalUnit, VvcNaluHeader, VvcNaluType};
+use wire_codec::{
+    BitHit, BitPos, ByteReader, ByteWriter, NodeStatus, PayloadProgress, SyntaxTree, SyntaxValue,
+    TextInspect, WireDecode, WireDecodeWith, WireEncode, WireInspectWith,
+};
+
+const AUD: &[u8] = &[0, 0xa1, 0x98];
+const IDR: &[u8] = &[0, 0x39, 0xc1, 0xa6, 0x60];
+const EOS: &[u8] = &[0, 0xa9];
+const IN_ORDER: VvcDonMode = VvcDonMode::InOrder;
+const DONL: VvcDonMode = VvcDonMode::Donl;
+
+fn header() -> RtpHeader {
+    RtpHeaderBuilder::new(96.try_into().unwrap())
+        .ssrc(42)
+        .sequence_number(u16::MAX)
+        .timestamp(90_000)
+        .marker(true)
+        .build()
+}
+
+fn nal(raw: &[u8]) -> VvcNalUnit {
+    VvcNalUnit::decode_exact(raw).unwrap()
+}
+
+fn filler(size: usize) -> VvcNalUnit {
+    let mut raw = vec![0xff; size];
+    raw[size - 1] = 0x80;
+    VvcNalUnit::try_new(VvcNaluHeader::new(VvcNaluType::FdNut), raw.into()).unwrap()
+}
+
+fn assert_coverage(tree: &SyntaxTree, len: usize) {
+    assert!(tree.diagnostics.is_empty(), "{tree}");
+    assert!(!tree.output_budget_exhausted);
+    assert_eq!(tree.root().unwrap().span.byte_range(), 0..len);
+    for node in &tree.nodes {
+        assert_eq!(node.status, NodeStatus::Ok, "{tree}");
+        let mut next = node.span.start;
+        let mut children = tree
+            .nodes
+            .iter()
+            .filter(|n| n.parent == Some(node.id) && n.span.effective_bits != 0)
+            .peekable();
+        if children.peek().is_some() {
+            for child in children {
+                assert_eq!(child.span.start, next, "{tree}");
+                next = child.span.end;
+            }
+            assert_eq!(next, node.span.end, "{tree}");
+        }
+    }
+}
+
+fn roundtrip(raw: &[u8], mode: VvcDonMode) -> (VvcRtpPacket, SyntaxTree) {
+    let report = VvcRtpPacket::inspect_slice_with(raw, mode);
+    let value = report.parsed.unwrap();
+    assert_coverage(&report.tree, raw.len());
+    assert_eq!(value.encode_to_bytes().unwrap(), raw);
+    for i in 1..raw.len() {
+        let mut split = std::collections::VecDeque::with_capacity(raw.len());
+        let pad = split.capacity() - i;
+        split.resize(pad, 0);
+        split.extend(&raw[..i]);
+        split.drain(..pad);
+        split.extend(&raw[i..]);
+        assert_eq!(split.as_slices(), raw.split_at(i));
+        assert_eq!(VvcRtpPacket::decode_with_exact(split, mode).unwrap(), value);
+    }
+    (value, report.tree)
+}
+
+fn assert_invalid(raw: &[u8], mode: VvcDonMode) -> SyntaxTree {
+    let input = Bytes::copy_from_slice(raw);
+    let (report, rest) = VvcRtpPacket::inspect_prefix_with(input.clone(), mode);
+    let mut plain = ByteReader::from_bytes(input);
+    let error = VvcRtpPacket::decode_with(&mut plain, mode).unwrap_err();
+    assert_eq!(report.parsed.unwrap_err().to_string(), error.to_string());
+    assert_eq!(plain.into_inner(), rest, "{raw:?}");
+    assert!(!report.tree.diagnostics.is_empty(), "{raw:?}");
+    report.tree
+}
+
+#[test]
+fn single_and_ap_use_one_donl_and_keep_physical_nal_positions() {
+    let (single, tree) = roundtrip(&[0, 0xa1, 0x12, 0x34, 0x98], DONL);
+    assert_eq!(single.payload, VvcRtpPayload::Single(nal(AUD)));
+    assert_eq!(single.decoding_order_number(0), Some(0x1234));
+    assert_eq!(single.decoding_order_number(1), None);
+    let don = tree.find_by_path("donl").unwrap();
+    assert_eq!(don.span.byte_range(), 2..4);
+    assert_eq!(tree.node_at_bit(BitPos::new(3, 7)), BitHit::Node(don.id));
+    assert_eq!(
+        tree.find_by_path("ebsp_payload").unwrap().span.byte_range(),
+        4..5
+    );
+    assert_eq!(roundtrip(AUD, IN_ORDER).0.donl, None);
+    roundtrip(EOS, IN_ORDER);
+
+    // Layer 4 at TID 2 followed by layer 0 at TID 1. The AP header uses
+    // the two minima. The second size immediately follows the first NAL.
+    let raw = &[0, 0xe1, 0xff, 0xff, 0, 3, 4, 0xa2, 0x98, 0, 2, 0, 0xa9];
+    let (ap, tree) = roundtrip(raw, DONL);
+    assert_eq!(ap.decoding_order_number(0), Some(u16::MAX));
+    assert_eq!(ap.decoding_order_number(1), Some(0));
+    assert_eq!(ap.decoding_order_number(2), None);
+    let size = tree.find_by_path("aggregation_unit[1].nalu_size").unwrap();
+    assert_eq!(size.span.byte_range(), 9..11);
+    assert_eq!(size.value, SyntaxValue::UInt(2));
+    assert_eq!(tree.node_at_bit(BitPos::new(10, 0)), BitHit::Node(size.id));
+    let payload = tree.find_by_path("aggregation_unit[1].vvc_nalu").unwrap();
+    let bound = tree.length_bound(size.id).unwrap();
+    assert_eq!(tree.length_bounds.len(), 2);
+    assert_eq!(bound.payload, payload.id);
+    assert_eq!(tree.length_bound(payload.id), Some(bound));
+    assert_eq!(bound.progress, PayloadProgress::Consumed(2));
+    let embedded = tree
+        .find_by_path("aggregation_unit[0].vvc_nalu.nalu_header.nuh_layer_id")
+        .unwrap();
+    assert_eq!(embedded.span.start, BitPos::new(6, 2));
+    assert_eq!(embedded.span.end, BitPos::new(7, 0));
+    assert_eq!(embedded.value, SyntaxValue::UInt(4));
+    for end in 0..raw.len() {
+        assert_invalid(&raw[..end], DONL);
+    }
+}
+
+#[test]
+fn ap_length_rejects_short_headers_before_attempting_the_payload() {
+    for raw in [&[0, 0xe1, 0, 0][..], &[0, 0xe1, 0, 1], &[0, 0xe1, 0, 1, 0]] {
+        let tree = assert_invalid(raw, IN_ORDER);
+        let node = tree.find_by_path("aggregation_unit[0].nalu_size").unwrap();
+        assert_eq!(node.status, NodeStatus::Invalid);
+        assert_eq!(node.span.byte_range(), 2..4);
+        assert_eq!(tree.diagnostics.len(), 1);
+        assert_eq!(tree.diagnostics[0].node_id, node.id);
+        assert!(tree.length_bounds.is_empty());
+        assert!(tree.find_by_path("aggregation_unit[0].vvc_nalu").is_none());
+    }
+    let tree = assert_invalid(&[0, 0xe1, 0, 3, 0, 0xa1], IN_ORDER);
+    let payload = tree.find_by_path("aggregation_unit[0].vvc_nalu").unwrap();
+    assert_eq!(payload.status, NodeStatus::Truncated);
+    assert_eq!(payload.span.byte_range(), 4..6);
+    let bound = tree.length_bound(payload.id).unwrap();
+    assert_eq!(bound.progress, PayloadProgress::ShortBy(1));
+    let tree = assert_invalid(&[0, 0xe1, 0, 2, 0, 0xe1], IN_ORDER);
+    let kind = tree
+        .find_by_path("aggregation_unit[0].vvc_nalu.nalu_header.nal_unit_type")
+        .unwrap();
+    assert_eq!(kind.status, NodeStatus::Invalid);
+    assert_eq!(tree.diagnostics[0].node_id, kind.id);
+    assert_eq!(tree.length_bounds[0].progress, PayloadProgress::Consumed(2));
+}
+
+#[test]
+fn fu_has_five_type_bits_and_donl_only_at_start() {
+    let (start, tree) = roundtrip(&[3, 0xe9, 0x87, 0x12, 0x34, 0xc1], DONL);
+    assert_eq!(start.donl, Some(0x1234));
+    let kind = tree.find_by_path("fu_header.fu_type").unwrap();
+    assert_eq!(kind.value, SyntaxValue::UInt(7));
+    assert_eq!(kind.span.start, BitPos::new(2, 3));
+    assert_eq!(kind.span.end, BitPos::new(3, 0));
+    assert_eq!(tree.node_at_bit(kind.span.start), BitHit::Node(kind.id));
+    let (end, tree) = roundtrip(&[3, 0xe9, 0x67, 0xa6, 0x60], DONL);
+    assert!(tree.find_by_path("donl").is_none());
+    let VvcRtpPayload::Fragment(fu) = end.payload else {
+        panic!()
+    };
+    assert!(!fu.start && fu.end && fu.picture_end);
+    assert_eq!(fu.data, &IDR[3..]);
+    assert_eq!(fu.fu_type, VvcNaluType::IdrWRadl);
+    assert_eq!(fu.layer_id.get(), 3);
+    assert_eq!(
+        tree.find_by_path("fu_header.picture_end")
+            .unwrap()
+            .span
+            .start,
+        BitPos::new(2, 2)
+    );
+    for end in 0..6 {
+        assert_invalid(&[3, 0xe9, 0x87, 0x12, 0x34, 0xc1][..end], DONL);
+    }
+}
+
+#[test]
+fn rejects_malformed_types_sizes_flags_and_nested_packets() {
+    for raw in [
+        &[0x80, 0xa1, 0x98][..],
+        &[0x40, 0xa1, 0x98],
+        &[0, 0xf1],
+        &[0, 0xf9],
+        &[0, 0xe1],
+        &[0, 0xe1, 0, 1, 0],
+        &[0, 0xe1, 0, 2, 0, 0xa9],
+        &[0, 0xe1, 0, 2, 0, 0xe1, 0, 2, 0, 0xa9],
+        &[0, 0xe1, 0, 2, 0, 0xe9, 0, 2, 0, 0xa9],
+        &[1, 0xe1, 0, 2, 0, 0xa9, 0, 2, 0, 0xb1],
+        &[0, 0xe2, 0, 2, 0, 0xa9, 0, 2, 0, 0xb1],
+        &[0, 0xe9, 0xc7, 1],
+        &[0, 0xe9, 0x27, 1],
+        &[0, 0xe9, 0x79, 1],
+        &[0, 0xe9, 0x9c, 1],
+        &[0, 0xe9, 0x9d, 1],
+        &[0, 0xe9, 0x9e, 1],
+        &[0, 0xe9, 0x87],
+        &[0, 0xea, 0x87, 1],
+    ] {
+        assert_invalid(raw, IN_ORDER);
+    }
+    let bad = assert_invalid(&[0, 0xe9, 0xc7, 1], IN_ORDER);
+    assert_eq!(
+        bad.find_by_path("fu_header.end").unwrap().status,
+        NodeStatus::Invalid
+    );
+    let short = assert_invalid(&[0, 0xe9, 0x87, 1], DONL);
+    assert_eq!(
+        short.find_by_path("donl").unwrap().status,
+        NodeStatus::Truncated
+    );
+    let mut dst = BytesMut::from(&b"prefix"[..]);
+    let packet = VvcRtpPacket {
+        donl: None,
+        payload: VvcRtpPayload::Aggregation(vec![nal(AUD), filler(u16::MAX as usize)]),
+    };
+    assert!(packet.encode(&mut ByteWriter::new(&mut dst)).is_err());
+    assert_eq!(&dst[..], b"prefix");
+}
+
+#[test]
+fn deferred_payload_errors_mark_the_outer_header_bit_not_an_embedded_copy() {
+    for (raw, field, start, end) in [
+        (
+            &[1, 0xe1, 0, 2, 0, 0xa9, 0, 2, 0, 0xb1][..],
+            "nuh_layer_id",
+            BitPos::new(0, 2),
+            BitPos::new(1, 0),
+        ),
+        (
+            &[0, 0xe2, 0, 2, 0, 0xa9, 0, 2, 0, 0xb1],
+            "nuh_temporal_id_plus1",
+            BitPos::new(1, 5),
+            BitPos::new(2, 0),
+        ),
+        (
+            &[0x40, 0xa1, 0x98],
+            "nuh_reserved_zero_bit",
+            BitPos::new(0, 1),
+            BitPos::new(0, 2),
+        ),
+        (
+            &[0, 0xf1],
+            "nal_unit_type",
+            BitPos::new(1, 0),
+            BitPos::new(1, 5),
+        ),
+    ] {
+        let tree = assert_invalid(raw, IN_ORDER);
+        let node = tree.find_by_path(&format!("nalu_header.{field}")).unwrap();
+        assert_eq!(node.status, NodeStatus::Invalid, "{tree}");
+        assert_eq!((node.span.start, node.span.end), (start, end));
+        assert_eq!(tree.node_at_bit(start), BitHit::Node(node.id));
+        assert_eq!(tree.diagnostics.len(), 1, "{tree}");
+        assert_eq!(tree.diagnostics[0].node_id, node.id);
+        assert_eq!(tree.diagnostics[0].span, node.span);
+        if let Some(embedded) =
+            tree.find_by_path(&format!("aggregation_unit[0].vvc_nalu.nalu_header.{field}"))
+        {
+            assert_eq!(embedded.status, NodeStatus::Ok);
+        }
+    }
+}
+
+#[test]
+fn packetizes_mtu_exactly_with_csrc_extension_wrap_and_marker() {
+    let ext = RtpHeaderExtension::try_new(0x4321, Bytes::from_static(&[1, 2, 3, 4])).unwrap();
+    let h = RtpHeaderBuilder::new(96.try_into().unwrap())
+        .sequence_number(u16::MAX)
+        .marker(true)
+        .timestamp(42)
+        .csrc(7)
+        .unwrap()
+        .extension(ext)
+        .build();
+    let units = [nal(AUD), nal(EOS), filler(35), nal(IDR)];
+    let tx = VvcPacketizer::try_new(IN_ORDER).unwrap();
+    let mut rx = VvcDepacketizer::try_new(IN_ORDER).unwrap();
+    let mtu = h.encoded_len() + 11;
+    let packets = tx.packetize(&h, mtu, &units).unwrap();
+    assert_eq!(packets.len(), 7);
+    assert_eq!(packets[0].encoded_len(), mtu);
+    assert_eq!(
+        packets[0].payload,
+        &[0, 0xe1, 0, 3, 0, 0xa1, 0x98, 0, 2, 0, 0xa9][..]
+    );
+    assert_eq!(packets[1].header.sequence_number, 0);
+    for (i, packet) in packets.iter().enumerate() {
+        let bytes = packet.encode_to_bytes().unwrap();
+        assert!(bytes.len() <= mtu);
+        let parsed = RtpTrivialPacket::decode_exact(bytes).unwrap();
+        assert_eq!(parsed.header.timestamp, 42);
+        assert_eq!(parsed.header.csrcs(), &[7]);
+        assert_eq!(parsed.header.extension(), h.extension());
+        assert_eq!(parsed.header.marker, i + 1 == packets.len());
+        let actual = rx.push(&parsed).unwrap();
+        if parsed.header.marker {
+            assert_eq!(actual.unwrap(), units);
+        } else {
+            assert!(actual.is_none());
+        }
+    }
+    assert!(matches!(
+        tx.packetize(&h, h.encoded_len() + 3, &units),
+        Err(RtpError::MTUTooSmall(_))
+    ));
+    assert_eq!(
+        tx.packetize(&h, h.encoded_len() + 3, &units[..1]).unwrap()[0].payload,
+        AUD
+    );
+    assert!(tx.packetize(&h, mtu, &[]).is_err());
+}
+
+#[test]
+fn picture_end_is_not_marker_and_loss_rejects_the_suffix() {
+    let tx = VvcPacketizer::try_new(IN_ORDER).unwrap();
+    let mut rx = VvcDepacketizer::try_new(IN_ORDER).unwrap();
+    let units = [nal(IDR), nal(EOS)];
+    let h = header();
+    let packets = tx.packetize(&h, h.encoded_len() + 4, &units).unwrap();
+    assert_eq!(packets.len(), 4);
+    assert_eq!(packets[0].payload, &[0, 0xe9, 0x87, 0xc1][..]);
+    assert_eq!(packets[1].payload, &[0, 0xe9, 0x07, 0xa6][..]);
+    assert_eq!(packets[2].payload, &[0, 0xe9, 0x67, 0x60][..]);
+    assert!(!packets[2].header.marker && packets[3].header.marker);
+    for packet in &packets[..3] {
+        assert!(rx.push(packet).unwrap().is_none());
+    }
+    assert_eq!(rx.push(&packets[3]).unwrap().unwrap(), units);
+    rx.push(&packets[0]).unwrap();
+    for packet in &packets[2..] {
+        assert!(matches!(
+            rx.push(packet),
+            Err(RtpError::IncompleteAccessUnit(
+                ReassemblyError::SequenceGap {
+                    expected: 0,
+                    received: 1
+                }
+            ))
+        ));
+    }
+    let next = tx.packetize(&h, h.encoded_len() + 5, &units[..1]).unwrap();
+    assert_eq!(rx.push(&next[0]).unwrap().unwrap(), units[..1]);
+}
+
+#[test]
+fn fragmented_nals_cannot_cross_boundaries_or_budget() {
+    let tx = VvcPacketizer::try_new(IN_ORDER).unwrap();
+    let h = header();
+    let packets = tx
+        .packetize(&h, h.encoded_len() + 4, &[nal(IDR), nal(AUD)])
+        .unwrap();
+    for failure in 0..6 {
+        let mut rx = VvcDepacketizer::try_new(IN_ORDER).unwrap();
+        rx.push(&packets[0]).unwrap();
+        let mut middle = packets[1].clone();
+        match failure {
+            0 => middle.header.marker = true,
+            1 => middle.header.ssrc += 1,
+            2 => middle.header.timestamp += 1,
+            3 => middle.payload = Bytes::from_static(&[1, 0xe9, 7, 1]),
+            4 => middle.payload = Bytes::from_static(AUD),
+            _ => middle.payload = packets[0].payload.clone(),
+        }
+        assert!(rx.push(&middle).is_err());
+        assert!(rx.push(&packets[2]).is_err());
+        assert!(rx.push(&packets[3]).is_err());
+    }
+    let large = filler(ReassemblyBudget::MAX_PACKETS + 1);
+    assert!(matches!(
+        tx.packetize(&h, h.encoded_len() + 4, &[large]),
+        Err(RtpError::IncompleteAccessUnit(
+            ReassemblyError::PacketLimit { .. }
+        ))
+    ));
+}
+
+#[test]
+fn fmtp_uses_vvc_defaults_ranges_parameter_sets_and_separate_don_mode() {
+    assert_eq!(RTP_ENCODING_H266, "H266");
+    assert_eq!(
+        "h266".parse::<RtpVideoCodec>().unwrap(),
+        RtpVideoCodec::H266
+    );
+    assert!("VVC".parse::<RtpVideoCodec>().is_err());
+    assert_eq!(RtpVideoCodec::H266.clock_rate(), 90_000);
+    let default: RtpVvcFmtp = "future=1".parse().unwrap();
+    assert_eq!(default.effective_profile_id(), 1);
+    assert_eq!(default.effective_level_id(), 51);
+    assert!(!default.effective_tier_flag());
+    assert_eq!(default.don_mode(), IN_ORDER);
+    let text = "profile-id=127;tier-flag=1;sub-profile-id=AQIDBA,/////w;interop-constraints=gA==;level-id=51;sprop-sublayer-id=6;sprop-ols-id=256;recv-sublayer-id=5;recv-ols-id=255;max-recv-level-id=52;sprop-pps=AIEUwAeBACIKoA==;max-lsr=4294967296;max-fps=3000;sprop-max-don-diff=32767;sprop-depack-buf-bytes=4294967295;depack-buf-cap=1";
+    let report = RtpVvcFmtp::inspect_text(text);
+    let parsed = report.parsed.unwrap();
+    assert_eq!(parsed, text.parse().unwrap());
+    assert_eq!(parsed.to_string(), text);
+    assert_eq!(parsed.sub_profile_id, [0x01020304, u32::MAX]);
+    assert_eq!(
+        parsed.sprop_pps[0].header().nal_unit_type,
+        VvcNaluType::PpsNut
+    );
+    assert!(parsed.interop_constraints.as_ref().unwrap().frame_only());
+    let max = report.tree.find_by_path("sprop-max-don-diff").unwrap();
+    assert_eq!(&text[max.span.byte_range()], "32767");
+    assert_eq!(
+        report.tree.node_at_bit(max.span.start),
+        BitHit::Node(max.id)
+    );
+    assert_eq!(parsed.don_mode(), DONL);
+    assert!(matches!(
+        VvcPacketizer::try_new(DONL),
+        Err(RtpError::VvcInterleavingUnsupported)
+    ));
+    assert!(matches!(
+        VvcDepacketizer::try_new(DONL),
+        Err(RtpError::VvcInterleavingUnsupported)
+    ));
+    assert!(!format!("{parsed:?}").contains("AIEUwAeBACIKoA=="));
+}
+
+#[test]
+fn fmtp_rejects_duplicates_invalid_nals_missing_buffer_and_overflow() {
+    for text in [
+        "profile-id=128",
+        "tier-flag=2",
+        "level-id=256",
+        "sprop-max-don-diff=32768",
+        "sprop-max-don-diff=1",
+        "sprop-depack-buf-bytes=0;sprop-max-don-diff=1",
+        "sprop-depack-buf-bytes=4294967296",
+        "depack-buf-cap=0",
+        "recv-ols-id=257",
+        "sprop-sublayer-id=7",
+        "recv-sublayer-id=7",
+        "max-recv-level-id=256",
+        "level-id=51;Level-ID=51",
+        "interop-constraints=gQA=",
+        "interop-constraints=gAA=",
+        "sub-profile-id=AQIDBA==",
+        "sprop-pps=AKE=",
+        "sprop-pps=AKEy",
+        "sprop-sps=AIEUwAeBACIKoA==",
+        "sprop-pps=AIEUwAeBACIKoA==,",
+        "sprop-pps=PRIVATE_BAD",
+        "sprop-vps=",
+        "sprop-dci",
+        "max-lsr=0",
+        "max-fps=0",
+    ] {
+        let err = text.parse::<RtpVvcFmtp>().unwrap_err();
+        let report = RtpVvcFmtp::inspect_text(text);
+        assert_eq!(
+            report.parsed.unwrap_err().to_string(),
+            err.to_string(),
+            "{text}"
+        );
+        assert!(!report.tree.diagnostics.is_empty(), "{text}");
+        assert!(!format!("{err:?}").contains("PRIVATE_BAD"));
+    }
+}
+
+#[test]
+fn rtsp_declarations_preserve_receiver_fields_without_negotiating_them() {
+    use crate::codec::RtpFmtpSdpInspector;
+    use sdp_formats::session::Sdp;
+    use wire_codec::TextInspectWith;
+
+    let minimal = "profile-id=1;level-id=51;max-fps=3000";
+    let sdp = format!(
+        "v=0\r\no=- 1 1 IN IP4 127.0.0.1\r\ns=test\r\nt=0 0\r\n\
+         m=video 0 RTP/AVP 117\r\na=rtpmap:117 H266/90000\r\na=fmtp:117 {minimal}\r\n"
+    );
+    let inspected = Sdp::inspect_text_with(&sdp, &RtpFmtpSdpInspector);
+    inspected.parsed.unwrap();
+    assert!(inspected.tree.diagnostics.is_empty());
+    let fps = inspected
+        .tree
+        .find_by_path("media_description[0].attributes[1].fmtp.vvc_fmtp.max-fps")
+        .unwrap();
+    assert_eq!(&sdp[fps.span.byte_range()], "3000");
+    assert_eq!(
+        inspected.tree.node_at_bit(fps.span.start),
+        BitHit::Node(fps.id)
+    );
+
+    let receiver = "recv-sublayer-id=1;recv-ols-id=2;max-recv-level-id=51;max-lsr=4294967296;max-fps=3000;depack-buf-cap=1";
+    let all = format!("profile-id=1;level-id=51;{receiver}");
+    for text in [minimal, all.as_str()] {
+        let params = text.parse::<RtpVvcFmtp>().unwrap();
+        assert_eq!(params.to_declarative_video_config().unwrap(), None);
+        assert!(params.to_video_config().is_err());
+        assert_eq!(params.to_string(), text);
+    }
+    let report = RtpVvcFmtp::inspect_text(&all);
+    assert_eq!(report.parsed.unwrap(), all.parse().unwrap());
+    for mapping in receiver.split(';') {
+        let (field, token) = mapping.split_once('=').unwrap();
+        let node = report.tree.find_by_path(field).unwrap();
+        assert_eq!(&all[node.span.byte_range()], token);
+        assert_eq!(
+            report.tree.node_at_bit(node.span.start),
+            BitHit::Node(node.id)
+        );
+    }
+    let params = RtpVvcFmtp::try_from(vtm_pictures()[0].config()).unwrap();
+    let with_sets = format!("{params};{receiver}")
+        .parse::<RtpVvcFmtp>()
+        .unwrap();
+    assert_eq!(
+        with_sets.to_declarative_video_config().unwrap(),
+        params.to_video_config().unwrap()
+    );
+    for declaration in [
+        "sprop-max-don-diff=1;sprop-depack-buf-bytes=16",
+        "sprop-ols-id=1",
+        "sprop-sublayer-id=1",
+        "interop-constraints=wA==",
+    ] {
+        let parsed = format!("{all};{declaration}")
+            .parse::<RtpVvcFmtp>()
+            .unwrap();
+        assert!(parsed.to_declarative_video_config().is_err());
+    }
+}
+
+fn vvc_item(item: RtpTrivialPacketizerVvcItem) -> RtpPacketizerItem {
+    RtpPacketizerItem::Video(RtpPacketizerVideoItem::Vvc(item))
+}
+
+fn vtm_pictures() -> Vec<codec_vvc::VvcAccessUnit<()>> {
+    use codec_vvc::{VvcAccessUnitAssembler, VvcAnnexB};
+    let sample = Bytes::from_static(include_bytes!(
+        "../../../../../analyzer/inputs/tests/vtm.vvc"
+    ));
+    let stream = VvcAnnexB::decode_exact(sample).unwrap();
+    let mut assembler = VvcAccessUnitAssembler::default();
+    let mut pictures = Vec::new();
+    for unit in stream.units() {
+        pictures.extend(assembler.push(unit.nal.clone(), ()).unwrap());
+    }
+    pictures.extend(assembler.finish().unwrap());
+    assert_eq!(pictures.len(), 3);
+    pictures
+}
+
+#[test]
+fn runtime_vtm_sdp_and_inband_roundtrip_keep_order_config_and_clock() {
+    let pictures = vtm_pictures();
+    let config = pictures[0].config();
+    let params = RtpVvcFmtp::try_from(config).unwrap();
+    let text = params.to_string();
+    let inspected = RtpVvcFmtp::inspect_text(&text);
+    assert_eq!(inspected.parsed.unwrap(), params);
+    let sdp = params.to_video_config().unwrap().unwrap();
+    assert_eq!(sdp.sps(), config.sps());
+    assert_eq!(sdp.pps(), config.pps());
+    assert!(sdp.aps().is_empty());
+    assert!(!config.aps().is_empty());
+
+    let mtu = 96;
+    let mut tx = RtpVvcPacketizer::new(mtu, 42, 96.try_into().unwrap());
+    let mut rx = RtpVvcSequencer::new_passthru(Some(sdp));
+    let mut inband = RtpVvcSequencer::new_passthru(None);
+    let h = header();
+    tx.set_rtp_header(h.clone());
+    assert_eq!(tx.get_rtp_clockrate(), 90_000);
+    tx.set_frame_timestamp_ns(0);
+    tx.packetize(vvc_item(RtpTrivialPacketizerVvcItem::Config(Box::new(
+        config.clone(),
+    ))))
+    .unwrap();
+    assert_eq!(tx.rtp_header().sequence_number, h.sequence_number);
+    assert!(tx.build().unwrap().is_empty());
+
+    let mut next = h.sequence_number;
+    let mut saw_fu = false;
+    let mut saw_ap = false;
+    for (index, picture) in pictures.iter().enumerate() {
+        tx.set_frame_timestamp_ns(1_000_000_000 + index as u64 * 33_333_333);
+        tx.packetize(vvc_item(RtpTrivialPacketizerVvcItem::AccessUnit(Box::new(
+            picture.clone(),
+        ))))
+        .unwrap();
+        let packets = tx.build().unwrap();
+        let first = next;
+        for (i, packet) in packets.iter().enumerate() {
+            assert_eq!(packet.header.sequence_number, next);
+            next = next.wrapping_add(1);
+            assert_eq!(packet.header.timestamp, h.timestamp + index as u32 * 3_000);
+            assert_eq!(packet.header.marker, i + 1 == packets.len());
+            let raw = packet.encode_to_bytes().unwrap();
+            assert!(raw.len() <= mtu);
+            let parsed = RtpTrivialPacket::decode_exact(raw).unwrap();
+            match VvcRtpPacket::decode_with_exact(parsed.payload.clone(), IN_ORDER)
+                .unwrap()
+                .payload
+            {
+                VvcRtpPayload::Fragment(_) => saw_fu = true,
+                VvcRtpPayload::Aggregation(_) => saw_ap = true,
+                _ => (),
+            }
+            rx.enqueue(parsed.clone()).unwrap();
+            inband.enqueue(parsed).unwrap();
+        }
+        assert_eq!(tx.rtp_header().sequence_number, next);
+        for receiver in [&mut rx, &mut inband] {
+            let items = receiver.try_dump();
+            assert_eq!(items.len(), 1);
+            let item = &items[0];
+            assert_eq!(item.get_sequence_number(), first);
+            assert_eq!(item.packet_timestamp(), h.timestamp + index as u32 * 3_000);
+            let RtpBufferItem::Video(RtpBufferVideoItem::Vvc(vvc)) = item else {
+                panic!()
+            };
+            assert_eq!(vvc.unit.as_ref(), picture);
+            assert_eq!(vvc.unit.is_random_access(), index == 0);
+            let (sig, cfg) = vvc.inband_config().unwrap();
+            assert!(!sig.is_empty());
+            assert!(
+                cfg.same_decoder_config(&codec_common::video::VideoConfig::from(
+                    picture.config().clone()
+                ))
+            );
+        }
+    }
+    assert!(saw_fu && saw_ap);
+}
+
+#[test]
+fn late_join_replays_missing_sets_in_dependency_order_on_each_idr() {
+    let key = vtm_pictures().remove(0);
+    let mut tx = RtpVvcPacketizer::new(96, 42, 96.try_into().unwrap());
+    for keep_sps in [false, true] {
+        let mut units = key.clone().into_nals();
+        units.retain(|nal| {
+            let kind = nal.header().nal_unit_type;
+            !kind.is_parameter_set() || (keep_sps && kind == VvcNaluType::SpsNut)
+        });
+        let idr = codec_vvc::VvcAccessUnit::try_new(Some(key.config().clone()), units).unwrap();
+        tx.packetize(vvc_item(RtpTrivialPacketizerVvcItem::AccessUnit(Box::new(
+            idr,
+        ))))
+        .unwrap();
+        // A new reader must receive the complete configuration on either refresh.
+        let mut rx = RtpVvcSequencer::new_passthru(None);
+        for packet in tx.build().unwrap() {
+            rx.enqueue(packet).unwrap();
+        }
+        let mut frames = rx.try_dump();
+        assert_eq!(frames.len(), 1);
+        let RtpBufferItem::Video(RtpBufferVideoItem::Vvc(item)) = frames.remove(0) else {
+            panic!()
+        };
+        assert_eq!(item.unit.config(), key.config());
+        let units = item.unit.into_nals();
+        assert_eq!(units[0].header().nal_unit_type, VvcNaluType::AudNut);
+        assert_eq!(&units[1], key.config().sps());
+        assert_eq!(&units[2], key.config().pps());
+        assert_eq!(units.len(), key.units().len());
+    }
+}
+
+fn vtm_with_suffix_aps(change_sign: bool) -> [codec_vvc::VvcAccessUnit; 2] {
+    let mut pictures = vtm_pictures();
+    let mut first = pictures.remove(0).into_nals();
+    let second = pictures.remove(0).into_nals();
+    let mut payload = first[3].payload().to_vec();
+    if change_sign {
+        *payload.last_mut().unwrap() ^= 4; // lmcs_delta_sign_crs_flag
+    }
+    let suffix = VvcNalUnit::try_new(
+        VvcNaluHeader::new(VvcNaluType::SuffixApsNut),
+        payload.into(),
+    )
+    .unwrap();
+    first.push(suffix.clone());
+    let mut assembler = codec_vvc::VvcAccessUnitAssembler::default();
+    let pair = [first, second].map(|nals| {
+        for nal in nals {
+            assert!(assembler.push(nal, ()).unwrap().is_none());
+        }
+        assembler.finish().unwrap().unwrap()
+    });
+    assert!(!pair[0].config().aps().contains(&suffix));
+    assert!(pair[1].config().aps().contains(&suffix));
+    pair
+}
+
+fn dump_picture(rx: &mut RtpVvcSequencer) -> RtpVvcBufferItem {
+    let mut frames = rx.try_dump();
+    assert_eq!(frames.len(), 1);
+    let RtpBufferItem::Video(RtpBufferVideoItem::Vvc(item)) = frames.remove(0) else {
+        panic!()
+    };
+    item
+}
+
+#[test]
+fn sender_only_reuses_suffix_aps_after_committing_the_preceding_picture() {
+    let [first, second] = vtm_with_suffix_aps(false);
+    let frame = |au: &codec_vvc::VvcAccessUnit| {
+        vvc_item(RtpTrivialPacketizerVvcItem::AccessUnit(Box::new(
+            au.clone(),
+        )))
+    };
+    let mut tx = RtpVvcPacketizer::new(96, 42, 96.try_into().unwrap());
+    let initial = tx.rtp_header().clone();
+    let oversized = RtpHeaderBuilder::new(initial.payload_type().try_into().unwrap())
+        .ssrc(initial.ssrc)
+        .sequence_number(initial.sequence_number)
+        .extension(RtpHeaderExtension::try_new(0x4321, Bytes::from_static(&[0; 96])).unwrap())
+        .build();
+    tx.set_rtp_header(oversized);
+    assert!(matches!(
+        tx.packetize(frame(&first)),
+        Err(RtpError::MTUTooSmall(_))
+    ));
+    tx.set_rtp_header(initial.clone());
+    assert!(matches!(
+        tx.packetize(frame(&second)),
+        Err(RtpError::VvcConfiguration(_))
+    ));
+    assert_eq!(tx.rtp_header().sequence_number, initial.sequence_number);
+    assert!(tx.build().unwrap().is_empty());
+    let mut rx = RtpVvcSequencer::new_passthru(None);
+    for (i, au) in [&first, &second].into_iter().enumerate() {
+        tx.set_frame_timestamp_ns(i as u64 * 33_333_333);
+        tx.packetize(vvc_item(RtpTrivialPacketizerVvcItem::Config(Box::new(
+            au.config().clone(),
+        ))))
+        .unwrap();
+        tx.packetize(frame(au)).unwrap();
+        for packet in tx.build().unwrap() {
+            rx.enqueue(packet).unwrap();
+        }
+        assert_eq!(dump_picture(&mut rx).unit.as_ref(), au);
+    }
+    let mut other = tx.rtp_header().clone();
+    other.ssrc += 1;
+    tx.set_rtp_header(other);
+    assert!(matches!(
+        tx.packetize(frame(&second)),
+        Err(RtpError::VvcConfiguration(_))
+    ));
+    assert!(tx.build().unwrap().is_empty());
+}
+
+#[test]
+fn refresh_skips_unused_suffix_history_without_claiming_it_was_sent() {
+    use codec_vvc::{
+        VvcAccessUnit,
+        access::{VvcSliceContext, VvcSliceHeader},
+    };
+
+    let key = vtm_pictures().remove(0);
+    let mut first = key.clone().into_nals();
+    let mut lmcs = first[3].payload().to_vec();
+    assert_eq!(lmcs[0], 0x20);
+    lmcs[0] = 0x21; // LMCS APS id 1. VTM's original PH uses id 0.
+    let suffix =
+        VvcNalUnit::try_new(VvcNaluHeader::new(VvcNaluType::SuffixApsNut), lmcs.into()).unwrap();
+    first.push(suffix.clone());
+    let first = VvcAccessUnit::try_new(None, first).unwrap();
+    let inherited = first.config_after_picture().unwrap();
+    let refresh = VvcAccessUnit::try_new(Some(inherited.clone()), key.clone().into_nals()).unwrap();
+    assert!(refresh.config().aps().contains(&suffix));
+    assert!(!refresh.references_aps(&suffix));
+
+    // Change the actual two-bit PH reference, not the inherited slot table.
+    let mut dependent = key.into_nals();
+    let slice = &mut dependent[5];
+    let report = VvcSliceHeader::inspect_bytes_with(
+        slice.payload().clone(),
+        VvcSliceContext {
+            config: &inherited,
+            kind: slice.header().nal_unit_type,
+            temporal_id: slice.header().temporal_id(),
+            picture_header: None,
+        },
+    );
+    report.parsed.unwrap();
+    let id = report
+        .tree
+        .find_by_path("ebsp.rbsp.picture_header_rbsp.ph_lmcs_aps_id")
+        .unwrap();
+    assert_eq!(id.value, SyntaxValue::UInt(0));
+    let low_bit = id.span.end.to_wire_bits() as usize - 1;
+    let mut bytes = slice.payload().to_vec();
+    bytes[low_bit / 8] |= 0x80 >> (low_bit % 8);
+    *slice = VvcNalUnit::try_new(slice.header(), bytes.into()).unwrap();
+    let dependent = VvcAccessUnit::try_new(Some(inherited), dependent).unwrap();
+    assert_eq!(dependent.picture_header().ph_lmcs_aps_id, Some(1));
+    assert!(dependent.references_aps(&suffix));
+
+    let item = |au: &VvcAccessUnit| {
+        vvc_item(RtpTrivialPacketizerVvcItem::AccessUnit(Box::new(
+            au.clone(),
+        )))
+    };
+    for joined_late in [false, true] {
+        let mut tx = RtpVvcPacketizer::new(96, 42, 96.try_into().unwrap());
+        let mut rx = RtpVvcSequencer::new_passthru(None);
+        let pictures = [if joined_late { &refresh } else { &first }, &refresh];
+        for (i, picture) in pictures.into_iter().enumerate() {
+            tx.set_frame_timestamp_ns(i as u64 * 33_333_333);
+            tx.packetize(item(picture)).unwrap();
+            for packet in tx.build().unwrap() {
+                rx.enqueue(packet).unwrap();
+            }
+            let received = dump_picture(&mut rx);
+            assert_eq!(received.unit.units(), picture.units());
+            assert!(received.unit.is_random_access());
+        }
+        tx.set_frame_timestamp_ns(66_666_666);
+        let seq = tx.rtp_header().sequence_number;
+        let result = tx.packetize(item(&dependent));
+        if joined_late {
+            assert!(matches!(result, Err(RtpError::VvcConfiguration(_))));
+            assert_eq!(tx.rtp_header().sequence_number, seq);
+            assert!(tx.build().unwrap().is_empty());
+        } else {
+            result.unwrap();
+            for packet in tx.build().unwrap() {
+                rx.enqueue(packet).unwrap();
+            }
+            assert_eq!(dump_picture(&mut rx).unit.as_ref(), &dependent);
+        }
+    }
+}
+
+#[test]
+fn cancelled_built_sample_does_not_establish_a_new_suffix_aps() {
+    let [update, dependent] = vtm_with_suffix_aps(true);
+    let frame = |au| vvc_item(RtpTrivialPacketizerVvcItem::AccessUnit(Box::new(au)));
+    let mut tx = RtpVvcPacketizer::new(96, 42, 96.try_into().unwrap());
+    tx.packetize(frame(vtm_pictures().remove(0))).unwrap();
+    assert!(!tx.build().unwrap().is_empty());
+    tx.packetize(frame(update.clone())).unwrap();
+    assert!(tx.build().unwrap().len() > 1);
+    tx.discard_built();
+    let seq = tx.rtp_header().sequence_number;
+    assert!(matches!(
+        tx.packetize(frame(dependent.clone())),
+        Err(RtpError::VvcConfiguration(_))
+    ));
+    assert_eq!(tx.rtp_header().sequence_number, seq);
+    assert!(tx.build().unwrap().is_empty());
+    tx.packetize(frame(update)).unwrap();
+    assert!(!tx.build().unwrap().is_empty());
+    tx.packetize(frame(dependent)).unwrap();
+    assert!(!tx.build().unwrap().is_empty());
+}
+
+#[test]
+fn lost_prefix_across_a_marker_requires_a_self_contained_refresh() {
+    let mut pictures = vtm_pictures();
+    let first = pictures.remove(0);
+    let mut second = pictures.remove(0).into_nals();
+    assert_eq!(second.remove(0).header().nal_unit_type, VvcNaluType::AudNut);
+    let tx = VvcPacketizer::default();
+    let mut rx = RtpVvcSequencer::new_passthru(None);
+    let mut h = header();
+    h.sequence_number = 1;
+    h.timestamp = 3000;
+    let mut packets = tx.packetize(&h, 1200, &first.clone().into_nals()).unwrap();
+    assert_eq!(packets.len(), 1);
+    rx.enqueue(packets.pop().unwrap()).unwrap();
+    assert_eq!(dump_picture(&mut rx).unit.as_ref(), &first);
+    // Packet 2 could have contained an AUD and a replacement prefix APS.
+    // Packet 3 is itself a syntactically complete TRAIL + suffix SEI AP.
+    for seq in [3, 4] {
+        h.sequence_number = seq;
+        h.timestamp += 3000;
+        let mut packets = tx.packetize(&h, 1200, &second).unwrap();
+        assert_eq!(packets.len(), 1);
+        assert!(matches!(
+            rx.enqueue(packets.pop().unwrap()),
+            Err(RtpError::IncompleteAccessUnit(
+                ReassemblyError::SequenceGap {
+                    expected: 2,
+                    received: 3
+                }
+            ))
+        ));
+        assert!(rx.try_dump().is_empty());
+    }
+    h.sequence_number = 5;
+    h.timestamp += 3000;
+    let mut bare = first.clone().into_nals();
+    bare.retain(|n| !n.header().nal_unit_type.is_parameter_set());
+    let mut packets = tx.packetize(&h, 1200, &bare).unwrap();
+    assert_eq!(packets.len(), 1);
+    assert!(rx.enqueue(packets.pop().unwrap()).is_err());
+    assert!(rx.try_dump().is_empty());
+    h.sequence_number = 6;
+    h.timestamp += 3000;
+    for packet in tx.packetize(&h, 96, &first.clone().into_nals()).unwrap() {
+        rx.enqueue(packet).unwrap();
+    }
+    assert_eq!(dump_picture(&mut rx).unit.as_ref(), &first);
+}
+
+#[test]
+fn gap_recovery_accepts_sdp_sets_but_requires_fresh_inband_aps() {
+    let first = vtm_pictures().remove(0);
+    let baseline = RtpVvcFmtp::try_from(first.config())
+        .unwrap()
+        .to_declarative_video_config()
+        .unwrap()
+        .unwrap();
+    assert!(baseline.aps().is_empty());
+    let mut units = first.clone().into_nals();
+    units.retain(|n| {
+        !matches!(
+            n.header().nal_unit_type,
+            VvcNaluType::VpsNut | VvcNaluType::SpsNut | VvcNaluType::PpsNut
+        )
+    });
+    let mut bare = units.clone();
+    bare.retain(|n| !n.header().nal_unit_type.is_parameter_set());
+    let packet = |seq: u16, nals: &[VvcNalUnit]| {
+        let mut h = header();
+        h.sequence_number = seq;
+        h.timestamp = u32::from(seq) * 3000;
+        let mut packets = VvcPacketizer::default().packetize(&h, 1200, nals).unwrap();
+        assert_eq!(packets.len(), 1);
+        packets.pop().unwrap()
+    };
+    for skip_aps in [false, true] {
+        let mut rx = RtpVvcSequencer::new_passthru(Some(baseline.clone()));
+        rx.enqueue(packet(1, &units)).unwrap();
+        assert_eq!(dump_picture(&mut rx).unit.config(), first.config());
+        if skip_aps {
+            assert!(rx.enqueue(packet(3, &bare)).is_err());
+            assert!(rx.try_dump().is_empty());
+        }
+        rx.enqueue(packet(if skip_aps { 4 } else { 3 }, &units))
+            .unwrap();
+        assert_eq!(dump_picture(&mut rx).unit.config(), first.config());
+    }
+
+    // Do not resurrect a stale SDP SPS after an in-band replacement.
+    let mut updated = first.into_nals();
+    let sps = updated
+        .iter_mut()
+        .find(|n| n.header().nal_unit_type == VvcNaluType::SpsNut)
+        .unwrap();
+    let mut ebsp = sps.payload().to_vec();
+    ebsp[3] = 48; // Level 3.0, below the negotiated ceiling.
+    *sps = VvcNalUnit::try_new(sps.header(), ebsp.into()).unwrap();
+    let mut rx = RtpVvcSequencer::new_passthru(Some(baseline));
+    rx.enqueue(packet(1, &updated)).unwrap();
+    dump_picture(&mut rx);
+    assert!(rx.enqueue(packet(3, &units)).is_err());
+    assert!(rx.try_dump().is_empty());
+    rx.enqueue(packet(4, &updated)).unwrap();
+    assert!(dump_picture(&mut rx).unit.is_random_access());
+}
+
+#[test]
+fn rejected_au_preserves_suffix_slots_and_end_of_sequence() {
+    let [first, second] = vtm_with_suffix_aps(false);
+    let tx = VvcPacketizer::default();
+    for eos in [false, true] {
+        let mut rx = RtpVvcSequencer::new_passthru(None);
+        let mut h = header();
+        let mut units = first.clone().into_nals();
+        if eos {
+            units.push(nal(EOS));
+        }
+        for packet in tx.packetize(&h, 1200, &units).unwrap() {
+            h.sequence_number = packet.header.sequence_number.wrapping_add(1);
+            rx.enqueue(packet).unwrap();
+        }
+        let before = dump_picture(&mut rx);
+        assert_eq!(before.unit.config(), first.config());
+        h.timestamp += 1500;
+        let bad = RtpTrivialPacket::new(h.clone(), Bytes::from_static(AUD));
+        assert!(rx.enqueue(bad).is_err());
+        assert!(rx.try_dump().is_empty());
+        h.timestamp += 1500;
+        h.sequence_number = h.sequence_number.wrapping_add(1);
+        let result = tx
+            .packetize(&h, 1200, &second.clone().into_nals())
+            .unwrap()
+            .into_iter()
+            .try_for_each(|packet| rx.enqueue(packet));
+        if eos {
+            // No non-refresh picture can follow EOS, even after a failed AU.
+            assert!(result.is_err());
+            assert!(rx.try_dump().is_empty());
+        } else {
+            result.unwrap();
+            let after = dump_picture(&mut rx);
+            assert_eq!(after.unit.as_ref(), &second);
+            assert_ne!(
+                before.inband_config().unwrap().0,
+                after.inband_config().unwrap().0
+            );
+        }
+    }
+}
+
+#[test]
+fn runtime_rejects_ambiguous_au_and_recovers_without_a_partial_configuration() {
+    let mut pictures = vtm_pictures();
+    let picture = pictures.remove(0);
+    let h = header();
+    let mut tx = RtpVvcPacketizer::new(h.encoded_len() + 3, 42, 96.try_into().unwrap());
+    tx.set_rtp_header(h.clone());
+    let frame = RtpPacketizerItem::Video(RtpPacketizerVideoItem::Vvc(
+        RtpTrivialPacketizerVvcItem::AccessUnit(Box::new(picture.clone())),
+    ));
+    assert!(matches!(tx.packetize(frame), Err(RtpError::MTUTooSmall(_))));
+    assert_eq!(tx.rtp_header().sequence_number, h.sequence_number);
+    assert!(tx.build().unwrap().is_empty());
+
+    let tx = VvcPacketizer::default();
+    let mut rx = RtpVvcSequencer::new_passthru(None);
+    let units = picture.into_nals();
+    let mut mixed = units.clone();
+    mixed.extend(pictures.remove(0).into_nals());
+    let packets = tx.packetize(&h, 1200, &mixed).unwrap();
+    let (last, rest) = packets.split_last().unwrap();
+    for packet in rest {
+        rx.enqueue(packet.clone()).unwrap();
+    }
+    assert!(rx.enqueue(last.clone()).is_err());
+    assert!(rx.try_dump().is_empty());
+    let bare: Vec<_> = units
+        .iter()
+        .filter(|n| !n.header().nal_unit_type.is_parameter_set())
+        .cloned()
+        .collect();
+    let packets = tx.packetize(&h, 1200, &bare).unwrap();
+    assert!(
+        packets
+            .into_iter()
+            .any(|packet| rx.enqueue(packet).is_err())
+    );
+    assert!(rx.try_dump().is_empty());
+    for packet in tx.packetize(&h, 1200, &units).unwrap() {
+        rx.enqueue(packet).unwrap();
+    }
+    assert_eq!(rx.try_dump().len(), 1);
+}
+
+#[test]
+fn runtime_fmtp_rejects_unsupported_modes_and_conflicting_sets() {
+    let pictures = vtm_pictures();
+    let config = pictures[0].config();
+    let mut params = RtpVvcFmtp::try_from(config).unwrap();
+    for extra in [
+        "sprop-max-don-diff=1;sprop-depack-buf-bytes=1",
+        "sprop-ols-id=1",
+        "recv-ols-id=2",
+        "recv-sublayer-id=1",
+        "sprop-sublayer-id=1",
+    ] {
+        let text = format!("{params};{extra}");
+        assert!(
+            text.parse::<RtpVvcFmtp>()
+                .unwrap()
+                .to_video_config()
+                .is_err()
+        );
+    }
+    params.sprop_pps.push(config.pps().clone());
+    assert!(params.to_video_config().is_err());
+    params.sprop_pps.pop();
+    params.level_id = Some(params.effective_level_id() ^ 1);
+    assert!(params.to_video_config().is_err());
+    assert_eq!(RtpVvcFmtp::default().to_video_config().unwrap(), None);
+}
+
+#[test]
+fn transport_rejects_multilayer_while_wire_inspection_preserves_it() {
+    let layers = vec![nal(IDR), nal(&[1, 0x39, 0xc1, 0xa6, 0x60])];
+    let h = header();
+    assert!(matches!(
+        VvcPacketizer::default().packetize(&h, 1200, &layers),
+        Err(RtpError::VvcConfiguration(_))
+    ));
+    let packet = VvcRtpPacket {
+        donl: None,
+        payload: VvcRtpPayload::Aggregation(layers),
+    };
+    let bytes = packet.encode_to_bytes().unwrap();
+    assert_eq!(
+        VvcRtpPacket::inspect_bytes_with(bytes.clone(), IN_ORDER)
+            .parsed
+            .unwrap(),
+        packet
+    );
+    let mut rx = VvcDepacketizer::default();
+    assert!(matches!(
+        rx.push(&RtpTrivialPacket::new(h, bytes)),
+        Err(RtpError::VvcConfiguration(_))
+    ));
+}
+
+#[test]
+fn no_out_of_band_sets_can_only_negotiate_the_default_operating_point() {
+    for text in [
+        "profile-id=2",
+        "tier-flag=1",
+        "level-id=67",
+        "sub-profile-id=AQIDBA",
+        "interop-constraints=wA==",
+        "interop-constraints=AA==",
+        "sprop-sublayer-id=1",
+        "max-recv-level-id=67",
+        "max-lsr=4294967296",
+        "max-fps=3000",
+    ] {
+        let params = text.parse::<RtpVvcFmtp>().unwrap();
+        assert!(
+            matches!(params.to_video_config(), Err(RtpError::VvcConfiguration(_))),
+            "{text}"
+        );
+    }
+    let text = "profile-id=1;tier-flag=0;level-id=51;interop-constraints=gA==;sprop-max-don-diff=0;sprop-sublayer-id=6";
+    assert!(
+        text.parse::<RtpVvcFmtp>()
+            .unwrap()
+            .to_video_config()
+            .unwrap()
+            .is_none()
+    );
+}
+
+#[test]
+fn inband_sps_cannot_widen_the_negotiated_operating_point() {
+    let key = vtm_pictures().remove(0);
+    let mut nals = key.clone().into_nals();
+    let sps = nals
+        .iter_mut()
+        .find(|nal| nal.header().nal_unit_type == VvcNaluType::SpsNut)
+        .unwrap();
+    // VTM sample has two bytes of SPS prefix, one profile/tier byte,
+    // then general_level_idc. Raise Level 3.1 to 4.1.
+    let mut bytes = sps.payload().to_vec();
+    assert_eq!(bytes[3], 51);
+    bytes[3] = 67;
+    *sps = VvcNalUnit::try_new(sps.header(), bytes.into()).unwrap();
+    let raised = codec_vvc::VvcAccessUnit::try_new(None, nals.clone()).unwrap();
+    let tx = VvcPacketizer::default();
+    let mut packets = tx.packetize(&header(), 1200, &nals).unwrap();
+    assert_eq!(packets.len(), 1);
+    let altered = packets.pop().unwrap();
+    let stage = || {
+        vvc_item(RtpTrivialPacketizerVvcItem::Config(Box::new(
+            raised.config().clone(),
+        )))
+    };
+    let frame = || {
+        vvc_item(RtpTrivialPacketizerVvcItem::AccessUnit(Box::new(
+            raised.clone(),
+        )))
+    };
+    for config in [None, Some(key.config().clone())] {
+        let mut sender = RtpVvcPacketizer::new(1200, 42, 96.try_into().unwrap())
+            .with_negotiated_config(config.clone());
+        let seq = sender.rtp_header().sequence_number;
+        assert!(matches!(
+            sender.packetize(stage()),
+            Err(RtpError::VvcConfiguration(_))
+        ));
+        assert!(matches!(
+            sender.packetize(frame()),
+            Err(RtpError::VvcConfiguration(_))
+        ));
+        assert_eq!(sender.rtp_header().sequence_number, seq);
+        assert!(sender.build().unwrap().is_empty());
+        let mut rx = RtpVvcSequencer::new_passthru(config);
+        assert!(matches!(
+            rx.enqueue(altered.clone()),
+            Err(RtpError::VvcConfiguration(_))
+        ));
+        assert!(rx.try_dump().is_empty());
+        for packet in tx
+            .packetize(&header(), 1200, &key.clone().into_nals())
+            .unwrap()
+        {
+            rx.enqueue(packet).unwrap();
+        }
+        assert_eq!(rx.try_dump().len(), 1);
+    }
+    let bound = RtpVvcFmtp::try_from(raised.config())
+        .unwrap()
+        .to_video_config()
+        .unwrap();
+    let mut sender = RtpVvcPacketizer::new(1200, 42, 96.try_into().unwrap())
+        .with_negotiated_config(bound.clone());
+    sender.packetize(stage()).unwrap();
+    sender.packetize(frame()).unwrap();
+    assert!(!sender.build().unwrap().is_empty());
+    let mut rx = RtpVvcSequencer::new_passthru(bound);
+    rx.enqueue(altered).unwrap();
+    assert_eq!(rx.try_dump().len(), 1);
+}

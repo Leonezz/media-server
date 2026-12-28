@@ -80,8 +80,8 @@ use tokio::{
 use tokio_util::bytes::{Bytes, BytesMut};
 use tokio_util::sync::CancellationToken;
 use turn_client::{
-    engine::{TurnClientConfig, TurnControlTransport},
-    errors::TurnClientError,
+    config::{TurnClientConfig, TurnControlTransport},
+    errors::{TurnClientError, TurnFailure},
     session::TurnClientSession,
 };
 use turn_server::server::TurnServer;
@@ -898,6 +898,7 @@ async fn https_h1_h2_and_http3_live_delivery() {
         moq: Default::default(),
         srt: Default::default(),
         rist: Default::default(),
+        gb28181: Default::default(),
         monitoring: None,
     };
     let http_srv =
@@ -981,6 +982,12 @@ async fn https_h1_h2_and_http3_live_delivery() {
     let json: serde_json::Value = serde_json::from_slice(&body).unwrap();
     assert_eq!(json["https"]["enabled"], true);
     assert_eq!(json["http3"]["enabled"], true);
+    assert_eq!(json["http"]["enabled"], false);
+    assert_eq!(
+        json["http_media"]["playback"],
+        serde_json::json!(["httpflv", "httpfmp4", "hls", "dash"])
+    );
+    assert_eq!(json["http_media"]["publish"], serde_json::json!(["cmaf"]));
 
     // 3. HTTP-FLV & HLS live playback over HTTPS/H2.
     let (mut flv_sink, mut flv_rx) = frame_channel(64);
@@ -1173,8 +1180,7 @@ async fn stuns_turns_tls_dtls_and_rfc6062_relay_semantics() {
 
     let mut tcp_cfg = TurnClientConfig::new(turn_tcp_addr, "alice", "secret");
     tcp_cfg.control_transport = TurnControlTransport::Tls;
-    tcp_cfg.reliable_transport = true;
-    tcp_cfg.requested_transport = TCP::PROTOCOL;
+    tcp_cfg.parameters.requested_transport = TCP::PROTOCOL;
     tcp_cfg.server_name = Some("localhost".into());
     tcp_cfg.tls = pki.client_tls();
     let (handle, mut attempts_rx, session) =
@@ -1193,7 +1199,10 @@ async fn stuns_turns_tls_dtls_and_rfc6062_relay_semantics() {
         .err()
         .expect("expected 403");
     assert!(
-        matches!(err, TurnClientError::Rejected { status: 403, .. }),
+        matches!(
+            err,
+            TurnClientError::Protocol(TurnFailure::Rejected { status: 403, .. })
+        ),
         "unexpected error: {err:?}"
     );
 
@@ -1219,7 +1228,10 @@ async fn stuns_turns_tls_dtls_and_rfc6062_relay_semantics() {
         .err()
         .expect("expected 446");
     assert!(
-        matches!(dup_err, TurnClientError::Rejected { status: 446, .. }),
+        matches!(
+            dup_err,
+            TurnClientError::Protocol(TurnFailure::Rejected { status: 446, .. })
+        ),
         "unexpected duplicate error: {dup_err:?}"
     );
     drop(outbound);

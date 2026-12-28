@@ -334,7 +334,7 @@ async fn first_viewers_share_one_dial_and_idle_reentry_pins_the_right_generation
             // must clear both the attempt and its generation from the view.
             let mut transitions = Vec::new();
             while let Ok(event) = inbox.try_recv() {
-                let MediaEvent::RelayChanged { job, state } = &*event else {
+                let MediaEvent::RelayChanged { job, state, .. } = &*event else {
                     panic!("configured job removed");
                 };
                 assert_eq!(job.revision, monitor.revision);
@@ -1128,7 +1128,8 @@ async fn moq_underlays_share_one_pull_and_count_sessions_not_track_aliases() {
     options.protocol = Some(Protocol::MoqWt);
     let wt = Pull::try_with_options(&wt_url, stream("out"), options).unwrap();
     let publisher = origin.publish("in").await;
-    let stop = CancellationToken::new();
+    let quic_stop = CancellationToken::new();
+    let wt_stop = CancellationToken::new();
     super::supervised::feed_until(&publisher, async {
         origin.ready("in").await;
         let verify = async {
@@ -1136,17 +1137,24 @@ async fn moq_underlays_share_one_pull_and_count_sessions_not_track_aliases() {
             assert_eq!(monitor.snapshot().attempts, 1);
             assert_eq!(monitor.demand(), Some(2));
             assert_eq!(origin.ready("in").await.subscriber_count, 1);
-            assert_eq!(edge.ready("out").await.subscriber_count, 2);
-            stop.cancel();
+            // Both sessions read one MoQ timeline, but each holds its own demand lease.
+            assert_eq!(edge.ready("out").await.subscriber_count, 1);
+            quic_stop.cancel();
+            while monitor.demand() != Some(1) {
+                sleep(Duration::from_millis(10)).await;
+            }
+            assert_eq!(monitor.snapshot().attempts, 1);
+            assert_eq!(edge.ready("out").await.subscriber_count, 1);
+            wt_stop.cancel();
         };
         let (a, b, ()) = tokio::join!(
             Box::pin(async {
-                quic.run(&quic_view.center, stop.clone())
+                quic.run(&quic_view.center, quic_stop.clone())
                     .await
                     .expect("MoQ QUIC")
             }),
             Box::pin(async {
-                wt.run(&wt_view.center, stop.clone())
+                wt.run(&wt_view.center, wt_stop.clone())
                     .await
                     .expect("MoQ WebTransport")
             }),

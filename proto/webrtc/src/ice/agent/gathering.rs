@@ -5,12 +5,12 @@ use std::{
     time::Instant,
 };
 
+use bytes::Bytes;
 use stun_formats::{builder::Signing, message::Message as StunMessage, methods::StunMethod};
 use stun_proto::tx_pool::StunTxConfig;
-use tokio_util::bytes::Bytes;
-use turn_client::{
-    engine::{TurnClientConfig, TurnClientEngine, TurnClientEvent, TurnClientState},
-    errors::TurnClientError,
+use turn_proto::{
+    engine::{TurnClientEngine, TurnClientEvent, TurnClientState, TurnParameters},
+    errors::TurnFailure,
 };
 use webrtc_formats::sdp_extension::rfc8445::{Candidate, CandidateTcpType};
 use yams_diagnostics::{ContextError, Diagnostic, ResultExt, frame};
@@ -43,7 +43,7 @@ impl IcePoll {
             TurnClientEvent::Failed { error }
             | TurnClientEvent::ConnectFailed { error, .. }
             | TurnClientEvent::PermissionFailed { error, .. } => error,
-            TurnClientEvent::Closed => TurnClientError::Closed,
+            TurnClientEvent::Closed => TurnFailure::Closed,
             _ => return,
         };
         let frame = frame!("ice.turn", relay).with_reason(error.diagnostic());
@@ -296,16 +296,15 @@ impl IceAgent {
                 {
                     continue;
                 }
-                let mut cfg = TurnClientConfig::new(
+                let mut cfg = TurnParameters::new(
                     server_addr,
                     server.username.clone().unwrap_or_default(),
                     server.credential.clone().unwrap_or_default(),
                 );
                 cfg.requested_lifetime_secs = 600;
-                cfg.reliable_transport = reliable;
                 cfg.session_tag = Some(self.session_tag);
                 cfg.tx_config = StunTxConfig::default();
-                let mut turn_cli = TurnClientEngine::new(cfg);
+                let mut turn_cli = TurnClientEngine::new(cfg, reliable);
                 let alloc_bytes = match turn_cli.start_allocate(now).ctx(IceFailure::Gather, |e| {
                     frame!("ice.turn.allocate", endpoint_index).with_reason(e.diagnostic())
                 }) {

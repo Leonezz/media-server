@@ -1,19 +1,28 @@
 //! One publication owns the depackager and the set of announced or requested tracks.
 
-use std::{collections::HashMap, time::Instant};
+use std::{
+    collections::{HashMap, HashSet},
+    time::Instant,
+};
 
 use moq_adapter::{
     egress::MoqStandardTrackKind,
     errors::MoqAdapterError,
-    ingest::{DEFAULT_MAX_EXPECTED_TRACKS, MoqIngestEngine},
+    ingest::{DEFAULT_MAX_EXPECTED_TRACKS, MoqIngestEngine, MoqIngestItem, ObjectStreamOrder},
 };
 use moq_formats::{
     codec_id::WebCodecsCodec,
-    loc::LocProperty,
+    loc::{LocProperty, decode_track_properties},
     primitives::{
-        FullTrackName, GroupId, ObjectId, RequestId, SubscriberPriority, TrackAlias, TrackNamespace,
+        FullTrackName, GroupId, Location, ObjectId, RequestId, SubscriberPriority, TrackAlias,
+        TrackNamespace,
     },
-    transport::{messages::PublishRequest, params::MessageParameter},
+    transport::{
+        error_codes::RequestErrorCode,
+        kvp::RawKeyValuePair,
+        messages::PublishRequest,
+        params::{MessageParameter, TrackPropertySummary},
+    },
 };
 use moq_proto::moqt_engine::MoqtSessionEngine;
 use server_utils::auth::Grant;
@@ -24,10 +33,17 @@ use yams_diagnostics::{Diagnostic, FailureCount, log_failure, typed_causes};
 
 use crate::obs::MoqTrackSnapshot;
 
+mod delivery;
+use delivery::{CatalogWait, Track};
+
+pub(super) struct TrackProperties {
+    dynamic_groups: bool,
+    loc: Vec<LocProperty>,
+}
+
 #[derive(Default)]
 struct IngestTrackStats {
     alias: u64,
-    codec: Option<String>,
     last_group: Option<GroupId>,
     groups_rx: u64,
     objects_rx: u64,
@@ -76,30 +92,32 @@ pub(super) struct Ingest {
     pub(super) grant: Grant,
     pub(super) publication: Publication,
     depackager: IngestDepackager,
-    published_tracks: HashMap<RequestId, String>,
-    // Only a server-initiated SUBSCRIBE can carry REQUEST_UPDATE.
-    // Peer-initiated PUBLISH tracks reserve their name without a local ID.
-    subscriptions: HashMap<String, Option<RequestId>>,
+    namespace_owners: HashSet<RequestId>,
+    tracks: HashMap<RequestId, Track>,
+    catalog_wait: Option<CatalogWait>,
+    order: ObjectStreamOrder<delivery::Object>,
     failed_keyframes: FailureCount,
     failed_subscriptions: FailureCount,
     expired_objects: FailureCount,
     discarded_tracks: FailureCount,
-    track_stats: HashMap<String, IngestTrackStats>,
+    track_stats: HashMap<FullTrackName, IngestTrackStats>,
 }
 
 impl Ingest {
     pub(super) fn new(namespace: TrackNamespace, publication: Publication, grant: Grant) -> Self {
         let publication_id = publication.id();
         Self {
-            namespace,
+            namespace: namespace.clone(),
             grant,
             publication,
             depackager: IngestDepackager {
-                engine: MoqIngestEngine::new(),
+                engine: MoqIngestEngine::new().with_catalog_namespace(namespace),
                 publication_id,
             },
-            published_tracks: HashMap::new(),
-            subscriptions: HashMap::new(),
+            namespace_owners: HashSet::new(),
+            tracks: HashMap::new(),
+            catalog_wait: None,
+            order: ObjectStreamOrder::default(),
             failed_keyframes: FailureCount::default(),
             failed_subscriptions: FailureCount::default(),
             expired_objects: FailureCount::default(),
@@ -108,46 +126,137 @@ impl Ingest {
         }
     }
 
+    pub(super) fn accept_namespace(
+        &mut self,
+        moqt: &mut MoqtSessionEngine,
+        id: RequestId,
+    ) -> Result<(), RequestErrorCode> {
+        // §4.1. Each request has its own lifetime. The namespace and the
+        // upstream catalog subscription belong to their union.
+        if self.namespace_owners.len() >= super::MAX_NAMESPACE_REQUESTS {
+            return Err(RequestErrorCode::ExcessiveLoad);
+        }
+        self.namespace_owners.insert(id);
+        moqt.accept_publish_namespace(id);
+        if self.namespace_owners.len() == 1 {
+            self.subscribe_catalog(moqt);
+        }
+        Ok(())
+    }
+
+    pub(super) fn finished(&self) -> bool {
+        self.namespace_owners.is_empty() && self.tracks.is_empty()
+    }
+
+    pub(super) fn cancel(&mut self, moqt: &mut MoqtSessionEngine, id: RequestId) {
+        if self.cancel_repair(moqt, id) {
+            return;
+        }
+        if !self.namespace_owners.remove(&id) {
+            self.cancel_track(id);
+            return;
+        }
+        if !self.namespace_owners.is_empty() {
+            return;
+        }
+        let catalog_pending = self.catalog_wait.is_some();
+        let derived: Vec<_> = self
+            .tracks
+            .iter()
+            .filter_map(|(&id, track)| track.is_subscribed().then_some(id))
+            .collect();
+        for request in derived {
+            moqt.cancel_request(request);
+            self.cancel_track(request);
+        }
+        // A separate direct publisher cannot continue under the partial
+        // state of a namespace whose catalog grant has just been withdrawn.
+        if !self.tracks.is_empty() && catalog_pending && self.catalog_wait.is_none() {
+            moqt.close_session("MSF catalog revoked during repair");
+        }
+    }
+
+    pub(super) fn validate_properties(
+        pairs: &[RawKeyValuePair],
+    ) -> Result<TrackProperties, RequestErrorCode> {
+        let properties =
+            TrackPropertySummary::parse(pairs).map_err(|_| RequestErrorCode::MalformedTrack)?;
+        if !properties.mandatory_types.is_empty() {
+            return Err(RequestErrorCode::UnsupportedExtension);
+        }
+        let loc = decode_track_properties(pairs).map_err(|_| RequestErrorCode::MalformedTrack)?;
+        Ok(TrackProperties {
+            dynamic_groups: properties.dynamic_groups,
+            loc,
+        })
+    }
+
     pub(super) fn accept_track(
         &mut self,
         moqt: &mut MoqtSessionEngine,
         now: Instant,
         request: PublishRequest,
-    ) -> bool {
-        let Some(name) = request.track.name_str() else {
-            return false;
-        };
-        if self.published_tracks.len() >= MAX_PUBLISHED_TRACKS
-            || !self.depackager.expect_track_at(name, now)
-        {
-            return false;
+        properties: TrackProperties,
+    ) -> Result<(), RequestErrorCode> {
+        if request.track.namespace != self.namespace {
+            return Err(RequestErrorCode::Unauthorized);
         }
-        self.published_tracks
-            .insert(request.request_id, name.to_owned());
-        self.subscriptions.entry(name.to_owned()).or_insert(None);
+        if self
+            .tracks
+            .values()
+            .any(|track| track.name == request.track)
+        {
+            return Err(RequestErrorCode::NotSupported);
+        }
+        if self.tracks.values().filter(|t| !t.is_subscribed()).count() >= MAX_PUBLISHED_TRACKS
+            || !self.depackager.expect_track_at(&request.track, now)
+        {
+            return Err(RequestErrorCode::ExcessiveLoad);
+        }
+        let mut items = self
+            .depackager
+            .set_track_properties(&request.track, &properties.loc)
+            .map_err(|_| {
+                self.depackager.discard_pending_track(&request.track);
+                RequestErrorCode::MalformedTrack
+            })?;
+        // The catalog may have arrived under a grant for the catalog alone.
+        // Deliver a previously withheld configuration only after the named
+        // track now has its own accepted PUBLISH.
+        if self.namespace_owners.is_empty()
+            && items.is_empty()
+            && let Some(config) = self.depackager.track_config(&request.track)
+        {
+            items.push(MoqIngestItem {
+                track_name: Some(request.track.clone()),
+                frame: config.as_ref().clone(),
+                inferred_timestamp: false,
+            });
+        }
+        let track = Track::published(&request, now, properties.dynamic_groups);
+        if let Some(end) = track.catalog_fill_end() {
+            self.begin_catalog_fill(end);
+        }
+        self.tracks.insert(request.request_id, track);
         moqt.accept_publish(request.request_id, request.track, request.track_alias);
-        true
+        self.publish_items(moqt, request.track_alias, items);
+        Ok(())
     }
 
     pub(super) fn cancel_track(&mut self, request_id: RequestId) {
-        let Some(track_name) = self.published_tracks.remove(&request_id) else {
+        let Some(track) = self.tracks.remove(&request_id) else {
             return;
         };
-        if self
-            .published_tracks
-            .values()
-            .any(|name| name == &track_name)
-        {
-            return;
+        if track.name.name == FullTrackName::CATALOG_TRACK_NAME {
+            self.catalog_wait = None;
+        } else if let Some(wait) = &mut self.catalog_wait {
+            wait.discard(request_id, &track.name);
         }
-        let dropped = self.depackager.discard_pending_track(&track_name);
-        // A declared track keeps its statistics and blocks a redundant server
-        // SUBSCRIBE. An undeclared one leaves no per-name state behind, so
-        // repeated PUBLISH/cancel cycles cannot grow these tables.
-        if !self.depackager.is_declared(&track_name) {
-            self.subscriptions.remove(&track_name);
-            self.track_stats.remove(&track_name);
+        if let Some(position) = self.order.retire(request_id) {
+            self.report_gap(request_id, position);
         }
+        let dropped = self.depackager.discard_pending_track(&track.name);
+        self.track_stats.remove(&track.name);
         if dropped > 0
             && let Some(count) = self.discarded_tracks.record()
         {
@@ -164,10 +273,34 @@ impl Ingest {
     }
 
     pub(super) fn next_expiry_deadline(&self) -> Option<Instant> {
-        self.depackager.next_expiry_deadline()
+        self.depackager
+            .next_expiry_deadline()
+            .into_iter()
+            .chain(self.next_fill_deadline())
+            .chain(self.order.next_deadline())
+            .min()
+    }
+
+    fn report_gap(&mut self, id: RequestId, position: Location) {
+        if let Some(count) = self.discarded_tracks.record() {
+            tracing::warn!(
+                operation = "moq.ingest.object_order",
+                code = "moq.object_gap",
+                publication_id = %self.publication.id(),
+                request_id = id.0,
+                group_id = position.group.0,
+                object_id = position.object.0,
+                occurrences = count,
+                "discarded incomplete MoQ object stream prefix"
+            );
+        }
     }
 
     pub(super) fn expire_pending(&mut self, now: Instant) -> usize {
+        let before = self.order.pending_objects();
+        for (id, position) in self.order.expire(now) {
+            self.report_gap(id, position);
+        }
         let expired = self.depackager.expire_pending(now);
         if expired > 0
             && let Some(count) = self.expired_objects.record()
@@ -181,48 +314,54 @@ impl Ingest {
                 "expired buffered MoQ objects for undeclared tracks"
             );
         }
-        expired
+        expired + (before - self.order.pending_objects())
     }
 
     #[cfg(test)]
     pub(super) fn pending_objects(&self) -> usize {
-        self.depackager.pending_objects()
+        self.depackager.pending_objects() + self.order.pending_objects()
     }
 
     pub(super) fn subscribe_catalog(&mut self, moqt: &mut MoqtSessionEngine) {
         self.subscribe(
             moqt,
-            FullTrackName::CATALOG_TRACK_NAME.to_owned(),
+            FullTrackName::new(self.namespace.clone(), FullTrackName::CATALOG_TRACK_NAME),
             SubscriberPriority(0),
         );
     }
 
     pub(super) fn request_keyframe(&mut self, moqt: &mut MoqtSessionEngine) {
-        let Some(catalog) = self.depackager.catalog() else {
+        if self.catalog_wait.is_some() {
             return;
-        };
-        for track in &catalog.tracks {
-            if !track.codec.as_ref().is_some_and(WebCodecsCodec::is_video) {
+        }
+        for (&id, channel) in &mut self.tracks {
+            if !self
+                .depackager
+                .declared_track_codec(&channel.name)
+                .is_some_and(WebCodecsCodec::is_video)
+            {
                 continue;
             }
-            let Some(&Some(id)) = self.subscriptions.get(&track.name) else {
+            let Some(next) = channel.new_group_request() else {
                 continue;
             };
-            // The engine checks that the original request stream is still active.
-            if let Err(error) =
-                moqt.send_request_update(id, vec![MessageParameter::NewGroupRequest(1)])
-                && let Some(count) = self.failed_keyframes.record()
-            {
-                log_failure!(
-                    WARN,
-                    "moq.ingest.keyframe",
-                    &error,
-                    error.diagnostic_or("moq.keyframe"),
-                    "MoQ keyframe request could not be queued",
-                    publication_id = tracing::field::display(self.publication.id()),
-                    request_id = id.0,
-                    count = count
-                );
+            match moqt.send_request_update(id, vec![MessageParameter::NewGroupRequest(next)]) {
+                Ok(Some(_)) => channel.requested_group(next),
+                Ok(None) => {}
+                Err(error) => {
+                    if let Some(count) = self.failed_keyframes.record() {
+                        log_failure!(
+                            WARN,
+                            "moq.ingest.keyframe",
+                            &error,
+                            error.diagnostic_or("moq.keyframe"),
+                            "MoQ keyframe request could not be queued",
+                            publication_id = tracing::field::display(self.publication.id()),
+                            request_id = id.0,
+                            count = count
+                        );
+                    }
+                }
             }
         }
     }
@@ -230,18 +369,28 @@ impl Ingest {
     fn subscribe(
         &mut self,
         moqt: &mut MoqtSessionEngine,
-        name: String,
+        name: FullTrackName,
         priority: SubscriberPriority,
     ) {
-        if self.subscriptions.contains_key(&name) {
+        if self.namespace_owners.is_empty()
+            || name.namespace != self.namespace
+            || self.tracks.values().any(|track| track.name == name)
+        {
             return;
         }
-        match moqt.send_server_subscribe(
-            FullTrackName::new(self.namespace.clone(), name.clone()),
-            priority,
-        ) {
+        if self
+            .tracks
+            .values()
+            .filter(|track| track.is_subscribed())
+            .count()
+            >= MAX_PUBLISHED_TRACKS
+        {
+            moqt.close_session("too many MSF tracks");
+            return;
+        }
+        match moqt.send_server_subscribe(name.clone(), priority) {
             Ok(id) => {
-                self.subscriptions.insert(name, Some(id));
+                self.tracks.insert(id, Track::subscribing(name));
             }
             Err(error) => {
                 if let Some(count) = self.failed_subscriptions.record() {
@@ -252,7 +401,7 @@ impl Ingest {
                         error.diagnostic_or("moq.subscribe"),
                         "MoQ upstream subscription could not be queued",
                         publication_id = tracing::field::display(self.publication.id()),
-                        catalog = name == FullTrackName::CATALOG_TRACK_NAME,
+                        catalog = name.name == FullTrackName::CATALOG_TRACK_NAME,
                         failures = count
                     );
                 }
@@ -275,11 +424,11 @@ impl Ingest {
         if moqt.is_closed() {
             return;
         }
-        let Some(name) = track.name_str() else {
-            moqt.close_session("non-text track on MSF publication");
+        if track.namespace != self.namespace || track.name_str().is_none() {
+            moqt.close_session("invalid MSF track name");
             return;
-        };
-        let stat = self.track_stats.entry(name.to_owned()).or_default();
+        }
+        let stat = self.track_stats.entry(track.clone()).or_default();
         stat.alias = alias.0;
         if stat.last_group != Some(group_id) {
             stat.last_group = Some(group_id);
@@ -292,9 +441,21 @@ impl Ingest {
         if !is_catalog {
             self.expire_pending(now);
         }
+        let previous_catalog = self.depackager.last_catalog_location();
+        let provisional = if is_catalog {
+            self.tracks
+                .iter()
+                .filter_map(|(&id, channel)| {
+                    self.depackager.awaits_catalog(&channel.name).then_some(id)
+                })
+                .collect::<HashSet<_>>()
+        } else {
+            HashSet::new()
+        };
         let result = self
             .depackager
-            .on_media_object_at(now, name, group_id, object_id, properties, payload);
+            .on_media_object_at(now, &track, group_id, object_id, properties, payload);
+        yams_diagnostics::log_samples!(self.depackager.take_diagnostics());
         if is_catalog {
             self.expire_pending(now);
         }
@@ -322,7 +483,7 @@ impl Ingest {
             Err(error) => {
                 if let Some(count) = self
                     .track_stats
-                    .get_mut(name)
+                    .get_mut(&track)
                     .and_then(|stat| stat.dropped_objects.record())
                 {
                     log_failure!(
@@ -341,23 +502,88 @@ impl Ingest {
                 return;
             }
         };
-        if let Some(catalog) = self.depackager.catalog() {
-            for entry in &catalog.tracks {
-                if let Some(stat) = self.track_stats.get_mut(&entry.name) {
-                    stat.codec = entry.codec.as_ref().map(|codec| match codec {
-                        WebCodecsCodec::Custom(_) => "other".to_owned(),
-                        known => known.to_string(),
-                    });
-                }
+        let catalog_changed =
+            is_catalog && self.depackager.last_catalog_location() != previous_catalog;
+        if catalog_changed {
+            let names = self.depackager.declared_media_track_names();
+            if names.iter().any(|name| name.namespace != self.namespace) {
+                // A PUBLISH_NAMESPACE grant is scoped to this YAMS stream.
+                moqt.close_session("catalog references an unauthorized namespace");
+                return;
+            }
+            if self.catalog_wait.is_none() {
+                self.reconcile_catalog(moqt, names);
             }
         }
-        if is_catalog {
-            for name in self.depackager.declared_media_track_names() {
-                let priority = SubscriberPriority(if name.contains("audio") { 32 } else { 64 });
-                self.subscribe(moqt, name, priority);
-            }
+        self.publish_items(moqt, alias, frames);
+        if catalog_changed && !moqt.is_closed() {
+            self.reconcile_object_streams(moqt, now, &provisional);
+        }
+    }
+
+    fn reconcile_catalog(&mut self, moqt: &mut MoqtSessionEngine, names: Vec<FullTrackName>) {
+        let retired: Vec<_> = self
+            .tracks
+            .iter()
+            .filter(|(_, t)| {
+                t.is_subscribed()
+                    && t.name.name != FullTrackName::CATALOG_TRACK_NAME
+                    && !names.contains(&t.name)
+            })
+            .map(|(&id, _)| id)
+            .collect();
+        for id in retired {
+            moqt.cancel_request(id);
+            self.cancel_track(id);
+        }
+        for name in names {
+            let is_video = self
+                .depackager
+                .declared_track_codec(&name)
+                .is_some_and(WebCodecsCodec::is_video);
+            let priority = SubscriberPriority(if is_video { 64 } else { 32 });
+            self.subscribe(moqt, name, priority);
+        }
+    }
+
+    fn publish_items(
+        &mut self,
+        moqt: &mut MoqtSessionEngine,
+        alias: TrackAlias,
+        frames: Vec<MoqIngestItem>,
+    ) {
+        if moqt.is_closed() || frames.is_empty() {
+            return;
+        }
+        if self.catalog_wait.is_some() {
+            self.hold_items(moqt, frames);
+            return;
         }
         for item in frames {
+            if item
+                .track_name
+                .as_ref()
+                .is_some_and(|track| track.namespace != self.namespace)
+            {
+                moqt.close_session("unauthorized MSF track");
+                break;
+            }
+            if self.namespace_owners.is_empty() {
+                let authorized =
+                    |name: &FullTrackName| self.tracks.values().any(|track| &track.name == name);
+                // A catalog's aggregate metadata can also announce codecs of
+                // tracks not yet authorized to publish into the center.
+                if !match &item.track_name {
+                    Some(name) => authorized(name),
+                    None => self
+                        .depackager
+                        .declared_media_track_names()
+                        .iter()
+                        .all(authorized),
+                } {
+                    continue;
+                }
+            }
             if self.grant.is_expired() {
                 moqt.close_session("publication grant expired");
                 break;
@@ -371,9 +597,7 @@ impl Ingest {
                     error.reason(),
                     "MoQ publication rejected a frame",
                     publication_id = tracing::field::display(self.publication.id()),
-                    alias = alias.0,
-                    group_id = group_id.0,
-                    object_id = object_id.0
+                    alias = alias.0
                 );
                 moqt.close_session(match error {
                     PublishError::Full(_) => "publication congested",
@@ -389,12 +613,20 @@ impl Ingest {
         self.track_stats
             .iter()
             .map(|(name, stat)| MoqTrackSnapshot {
-                name: MoqStandardTrackKind::from_track_name(name)
+                name: name
+                    .name_str()
+                    .and_then(MoqStandardTrackKind::from_track_name)
                     .map_or("other", MoqStandardTrackKind::track_name)
                     .to_owned(),
                 direction: "inbound".to_owned(),
                 alias: stat.alias,
-                codec: stat.codec.clone(),
+                codec: self
+                    .depackager
+                    .declared_track_codec(name)
+                    .map(|codec| match codec {
+                        WebCodecsCodec::Custom(_) => "other".to_owned(),
+                        known => known.to_string(),
+                    }),
                 groups_total: stat.groups_rx,
                 objects_total: stat.objects_rx,
                 bytes_total: stat.bytes_rx,

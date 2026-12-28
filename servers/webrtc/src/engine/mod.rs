@@ -33,6 +33,8 @@ use crate::{
     transport::TransportId,
 };
 
+mod diagnostics;
+pub(crate) use diagnostics::{PeerDiagnostic, PeerDiagnostics};
 mod egress;
 mod ingress;
 mod rtcp;
@@ -64,6 +66,10 @@ pub enum WebRtcPeerEvent {
     /// Previous `ice-ufrag` grace window expired (`SessionNotify::UfragRetired`).
     UfragRetired(String),
     /// Peer session terminated internally (ICE timeout, consent expiry, DTLS `close_notify` or mismatch).
+    AppDataDropped {
+        dropped: u64,
+        limit: usize,
+    },
     Closed(CloseReason),
 }
 
@@ -76,6 +82,7 @@ impl std::fmt::Debug for WebRtcPeerEvent {
             Self::PeerAddrBound(_) => "PeerAddrBound(..)",
             Self::UfragRotated(_) => "UfragRotated(..)",
             Self::UfragRetired(_) => "UfragRetired(..)",
+            Self::AppDataDropped { .. } => "AppDataDropped",
             Self::Closed(_) => "Closed(..)",
         })
     }
@@ -94,6 +101,7 @@ pub struct WebRtcPeerEngine {
     mux_engine: RtpMuxedEngine,
     sctp: Option<SctpDataChannelEngine>,
     sctp_drain_pending: Option<Instant>,
+    diagnostics: PeerDiagnostics,
     sctp_failures: yams_diagnostics::FailureCount,
     ingress: WhipIngress,
     egress: WhepEgress,
@@ -151,6 +159,9 @@ impl WebRtcPeerEngine {
         whep_initial_layers: (Vec<String>, Option<String>),
         obs: WebRtcSessionObs,
     ) -> WebRtcServerResult<Self> {
+        if let Some(track) = &negotiated.video {
+            webrtc_proto::negotiate::webrtc_video_codec(track.codec.into())?;
+        }
         let now = clock_anchor.mono;
         let dtls = match negotiated.dtls_setup {
             SetupRole::Active => DtlsSession::new_client(cert.clone(), now)?,
@@ -194,6 +205,7 @@ impl WebRtcPeerEngine {
             mux_engine,
             sctp,
             sctp_drain_pending: None,
+            diagnostics: PeerDiagnostics::default(),
             sctp_failures: yams_diagnostics::FailureCount::default(),
 
             ingress,
@@ -267,6 +279,10 @@ impl WebRtcPeerEngine {
         self.mux_engine.on_outgoing_rtp(packet, now);
     }
 
+    pub(crate) fn diagnostics(&mut self) -> &mut PeerDiagnostics {
+        &mut self.diagnostics
+    }
+
     pub fn pop_ice_failure(&mut self) -> Option<(u64, webrtc_proto::ice::IceFailure)> {
         self.transport.pop_ice_failure()
     }
@@ -326,14 +342,11 @@ impl WebRtcPeerEngine {
             && let Err(err) = sctp.handle_timeout(now)
             && let Some(count) = self.sctp_failures.record()
         {
-            yams_diagnostics::log_failure!(
-                WARN,
-                "webrtc.sctp.timeout",
-                &err,
-                reason!("webrtc.sctp_timeout"),
-                "SCTP timer handling failed",
-                count = count
-            );
+            self.diagnostics.push(PeerDiagnostic::SctpTimeout {
+                report: yams_diagnostics::DiagnosticReport::capture(&err)
+                    .with_fallback(reason!("webrtc.sctp_timeout")),
+                count,
+            });
         }
         self.drain_sctp_events(now);
         self.drain_sctp_outbound(now)?;
@@ -380,14 +393,11 @@ impl WebRtcPeerEngine {
                 && let Err(err) = sctp.handle_packet(now, &app_data)
                 && let Some(count) = self.sctp_failures.record()
             {
-                yams_diagnostics::log_failure!(
-                    WARN,
-                    "webrtc.sctp.rx",
-                    &err,
-                    reason!("webrtc.sctp_rx"),
-                    "SCTP packet handling failed",
-                    count = count
-                );
+                self.diagnostics.push(PeerDiagnostic::SctpReceive {
+                    report: yams_diagnostics::DiagnosticReport::capture(&err)
+                        .with_fallback(reason!("webrtc.sctp_rx")),
+                    count,
+                });
             }
         }
         self.drain_sctp_events(now);
@@ -534,6 +544,10 @@ impl WebRtcPeerEngine {
                 );
                 self.next_maintenance_at = now + MAINTENANCE_INTERVAL;
                 self.next_rtcp_report_at = now + RTCP_REPORT_INTERVAL;
+            }
+            TransportEvent::AppDataDropped { dropped, limit } => {
+                self.events
+                    .push_back(WebRtcPeerEvent::AppDataDropped { dropped, limit });
             }
             TransportEvent::Closed(reason) => {
                 if reason == CloseReason::CloseNotify {

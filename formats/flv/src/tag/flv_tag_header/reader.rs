@@ -1,17 +1,21 @@
-use tokio_util::bytes::Buf;
+use bytes::Buf;
 use wire_codec::{
     BitCursor, ByteCursor, ByteReader, StructSchema, SyntaxValue, WireDecode, WireInspect,
 };
 
 use crate::errors::FLVError;
 
-use super::{FLVTagHeader, FLVTagType};
+use super::{FLVTagHeader, FLVTagType, TagPrefix};
 
-impl WireInspect for FLVTagHeader {
-    type Error = FLVError;
-    const SCHEMA: &'static StructSchema = &Self::SCHEMA;
+impl FLVTagHeader {
+    pub(crate) fn peek(bytes: &[u8]) -> Result<Option<TagPrefix>, FLVError> {
+        bytes
+            .get(..Self::LEN)
+            .map(|bytes| Self::read_prefix(&mut ByteReader::new(bytes)))
+            .transpose()
+    }
 
-    fn decode_wire<C: ByteCursor>(c: &mut C) -> Result<Self, Self::Error> {
+    fn read_prefix<C: ByteCursor>(c: &mut C) -> Result<TagPrefix, FLVError> {
         let f = &Self::F;
         let (filter_enabled, tag_type) =
             c.msb_fields::<1, _, _, FLVError, _>(f.tag_flags, |b| {
@@ -24,7 +28,7 @@ impl WireInspect for FLVTagHeader {
         let timestamp_low = c.u24_be(f.timestamp_low24)?;
         let timestamp_extended = c.u8(f.timestamp_extended)?;
         let timestamp = (u32::from(timestamp_extended) << 24) | timestamp_low;
-        let _stream_id = c.u24_be(f.stream_id)?;
+        let stream_id = c.u24_be(f.stream_id)?;
 
         let header = FLVTagHeader {
             tag_type,
@@ -38,7 +42,16 @@ impl WireInspect for FLVTagHeader {
                 None,
             )
         });
-        Ok(header)
+        Ok(TagPrefix { header, stream_id })
+    }
+}
+
+impl WireInspect for FLVTagHeader {
+    type Error = FLVError;
+    const SCHEMA: &'static StructSchema = &Self::SCHEMA;
+
+    fn decode_wire<C: ByteCursor>(c: &mut C) -> Result<Self, Self::Error> {
+        Ok(Self::read_prefix(c)?.header)
     }
 }
 

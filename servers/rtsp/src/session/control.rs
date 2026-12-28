@@ -3,6 +3,7 @@ use std::time::Duration;
 
 use chrono::TimeDelta;
 use iana_formats::media_types::{MIME_APPLICATION_SDP, mime_matches};
+use rtp_formats::errors::RtpError;
 use rtsp_formats::{
     consts::{methods::RtspMethod, status::RtspStatus},
     header::RtspHeader,
@@ -25,7 +26,7 @@ use stream_center::{
     stream_source::{PlayProtocol, PublishProtocol},
 };
 use stream_types::EndpointInfo;
-use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
+use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite};
 use tracing::Instrument;
 use utils::random::{random_u32, uniform_random_f64};
 use uuid::Uuid;
@@ -121,6 +122,14 @@ impl<IO: AsyncRead + AsyncWrite + Unpin + Send> RtspSession<IO> {
             ) => RtspStatus::ServiceUnavailable,
             E::SetupRejected(status) => *status,
             E::SelectTrack(_) => RtspStatus::UnsupportedMediaType,
+            E::BuildDescription(_)
+                if matches!(
+                    yams_diagnostics::find_source::<RtpError>(error),
+                    Some(RtpError::UnsupportedVideoCodec(_) | RtpError::VvcConfiguration(_))
+                ) =>
+            {
+                RtspStatus::NotAcceptable
+            }
             E::ConflictingPayloads(_) | E::Parameters(_) | E::InvalidAnnouncement(_) => {
                 RtspStatus::BadRequest
             }
@@ -287,7 +296,7 @@ impl<IO: AsyncRead + AsyncWrite + Unpin + Send> RtspSession<IO> {
                             n => self.engine.feed_inbound(&scratch[..n]),
                         }
                     }
-                    written = self.writer.write(self.engine.out_buf()), if self.engine.has_pending_outbound() => {
+                    written = self.writer.commit_prefix(self.engine.out_buf()), if self.engine.has_pending_outbound() => {
                         super::advance_tcp_write(&mut self.engine, written?)?;
                     }
                 }
@@ -583,7 +592,10 @@ impl<IO: AsyncRead + AsyncWrite + Unpin + Send> RtspSession<IO> {
                     RtspStatus::MethodNotValidInThisState,
                 ));
             }
-            let ActiveRtspRole::Described { multicast, .. } = &mut self.role else {
+            let ActiveRtspRole::Described {
+                multicast, source, ..
+            } = &mut self.role
+            else {
                 return Ok(rtsp_server_simple_response(
                     RtspStatus::MethodNotValidInThisState,
                 ));
@@ -598,7 +610,10 @@ impl<IO: AsyncRead + AsyncWrite + Unpin + Send> RtspSession<IO> {
             for lease in &mut leases {
                 lease.activate();
             }
-            self.role = ActiveRtspRole::PlayingMulticast(leases);
+            self.role = ActiveRtspRole::PlayingMulticast {
+                leases,
+                _source: source.take(),
+            };
             self.engine
                 .mark_playing(effective.options().tracks().video());
             return Ok(rtsp_server_simple_response(RtspStatus::OK));

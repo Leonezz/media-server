@@ -10,6 +10,7 @@ authors.workspace = true
 crate-type = ["lib"]
 
 [dependencies]
+either = { workspace = true }
 yams-diagnostics = { workspace = true, features = ["macros"] }
 rand = { workspace = true }
 smallvec = { workspace = true }

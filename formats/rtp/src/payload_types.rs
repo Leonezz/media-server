@@ -5,9 +5,9 @@ use codec_common::{audio::AudioCodecCommon, video::VideoCodecCommon};
 use iana_formats::media_types::{
     AUDIO_AC3, AUDIO_G722, AUDIO_MPA, AUDIO_MPEG4_GENERIC, AUDIO_OPUS, AUDIO_PCMA, AUDIO_PCMU,
     MediaTypeInfo, MediaTypeStatic, SUBTYPE_AC3, SUBTYPE_AV1, SUBTYPE_FLEXFEC, SUBTYPE_G722,
-    SUBTYPE_H264, SUBTYPE_H265, SUBTYPE_MPA, SUBTYPE_MPEG4_GENERIC, SUBTYPE_OPUS, SUBTYPE_PCMA,
-    SUBTYPE_PCMU, SUBTYPE_RED, SUBTYPE_RTX, SUBTYPE_ULPFEC, SUBTYPE_VP8, SUBTYPE_VP9, VIDEO_AV1,
-    VIDEO_H264, VIDEO_H265, VIDEO_VP8, VIDEO_VP9,
+    SUBTYPE_H264, SUBTYPE_H265, SUBTYPE_H266, SUBTYPE_MPA, SUBTYPE_MPEG4_GENERIC, SUBTYPE_OPUS,
+    SUBTYPE_PCMA, SUBTYPE_PCMU, SUBTYPE_RED, SUBTYPE_RTX, SUBTYPE_ULPFEC, SUBTYPE_VP8, SUBTYPE_VP9,
+    VIDEO_AV1, VIDEO_H264, VIDEO_H265, VIDEO_H266, VIDEO_VP8, VIDEO_VP9,
 };
 
 use crate::{errors::RtpError, rtcp::payload_types::RtcpPayloadType};
@@ -16,6 +16,8 @@ use crate::{errors::RtpError, rtcp::payload_types::RtcpPayloadType};
 pub const RTP_ENCODING_H264: &str = SUBTYPE_H264;
 /// RFC 7798 H.265 / HEVC canonical IANA RTP media subtype (`"H265"`).
 pub const RTP_ENCODING_H265: &str = SUBTYPE_H265;
+/// RFC 9328 §7.1 VVC IANA RTP media subtype.
+pub const RTP_ENCODING_H266: &str = SUBTYPE_H266;
 /// Non-IANA legacy HEVC SDP alias (`"HEVC"`) accepted from non-conformant endpoints.
 pub const RTP_ENCODING_HEVC_ALIAS: &str = "HEVC";
 /// RFC 7741 VP8 IANA RTP media subtype (`"VP8"`).
@@ -59,6 +61,7 @@ pub enum PayloadType {
 pub enum RtpVideoCodec {
     H264,
     H265,
+    H266,
     Vp8,
     Vp9,
     Av1,
@@ -69,6 +72,7 @@ impl RtpVideoCodec {
         match self {
             Self::H264 => &VIDEO_H264::INFO,
             Self::H265 => &VIDEO_H265::INFO,
+            Self::H266 => &VIDEO_H266::INFO,
             Self::Vp8 => &VIDEO_VP8::INFO,
             Self::Vp9 => &VIDEO_VP9::INFO,
             Self::Av1 => &VIDEO_AV1::INFO,
@@ -83,6 +87,7 @@ impl RtpVideoCodec {
         match self {
             Self::H264 => rtp_payload_type::H264_VIDEO,
             Self::H265 => rtp_payload_type::HEVC_VIDEO,
+            Self::H266 => rtp_payload_type::VVC_VIDEO,
             Self::Vp8 => rtp_payload_type::VP8_VIDEO,
             Self::Vp9 => rtp_payload_type::VP9_VIDEO,
             Self::Av1 => rtp_payload_type::AV1_VIDEO,
@@ -113,6 +118,8 @@ impl RtpVideoCodec {
             || s.eq_ignore_ascii_case(RTP_ENCODING_HEVC_ALIAS)
         {
             Some(Self::H265)
+        } else if s.eq_ignore_ascii_case(SUBTYPE_H266) {
+            Some(Self::H266)
         } else if s.eq_ignore_ascii_case(SUBTYPE_VP8) {
             Some(Self::Vp8)
         } else if s.eq_ignore_ascii_case(SUBTYPE_VP9) {
@@ -145,6 +152,7 @@ impl From<RtpVideoCodec> for VideoCodecCommon {
         match codec {
             RtpVideoCodec::H264 => Self::AVC,
             RtpVideoCodec::H265 => Self::HEVC,
+            RtpVideoCodec::H266 => Self::VVC,
             RtpVideoCodec::Vp8 => Self::VP8,
             RtpVideoCodec::Vp9 => Self::VP9,
             RtpVideoCodec::Av1 => Self::AV1,
@@ -160,6 +168,7 @@ impl TryFrom<VideoCodecCommon> for RtpVideoCodec {
         match codec {
             VideoCodecCommon::AVC => Ok(Self::H264),
             VideoCodecCommon::HEVC => Ok(Self::H265),
+            VideoCodecCommon::VVC => Ok(Self::H266),
             VideoCodecCommon::VP8 => Ok(Self::Vp8),
             VideoCodecCommon::VP9 => Ok(Self::Vp9),
             VideoCodecCommon::AV1 => Ok(Self::Av1),
@@ -382,6 +391,8 @@ pub mod rtp_payload_type {
     pub const VP9_VIDEO: u8 = 100;
     pub const HEVC_VIDEO: u8 = 104;
     pub const AV1_VIDEO: u8 = 106;
+    /// Local dynamic preference only. RFC 9328 §4.1 leaves PT assignment to signalling.
+    pub const VVC_VIDEO: u8 = 108;
     pub const OPUS_AUDIO: u8 = 111;
     pub const MPA_AUDIO: u8 = 14;
     pub const AC3_AUDIO: u8 = 112;
@@ -494,6 +505,7 @@ mod tests {
         for vc in [
             RtpVideoCodec::H264,
             RtpVideoCodec::H265,
+            RtpVideoCodec::H266,
             RtpVideoCodec::Vp8,
             RtpVideoCodec::Vp9,
             RtpVideoCodec::Av1,

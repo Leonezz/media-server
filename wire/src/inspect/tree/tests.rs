@@ -89,6 +89,35 @@ fn rbsp_prefix_preserves_partial_bytes_and_escapes_across_the_boundary() {
 }
 
 #[test]
+fn mounting_an_entire_rbsp_accounts_for_escapes_in_the_matching_blob_once() {
+    let field = FieldSpec::from_static(&PAYLOAD_DESC);
+    let root = ScopeSpec::from_static(&ROOT_DESC);
+    let inner = ScopeSpec::from_static(&CHILD_ROOT_DESC);
+    let bytes = Bytes::from_static(&[0xff, 0, 0, 3, 0, 0, 3, 1]);
+    for entire in [true, false] {
+        let mut reader = InspectByteReader::new_root(root, bytes.clone());
+        if entire {
+            reader.u8(FieldSpec::from_static(&TAIL_DESC)).unwrap();
+        }
+        reader.remaining_bytes(field);
+        for _ in 0..2 {
+            let report = inspect_rbsp(inner, &bytes[1..], |bits| bits.bits(field, 40));
+            assert_eq!(report.parsed.unwrap(), 1);
+            reader.mount_subtree_here(1, report.tree);
+        }
+        let tree = reader.finish_exact(Ok::<_, WireCodecError>(())).tree;
+        assert_eq!(tree.ebsp_escapes, [3, 6]);
+        assert_eq!(tree.root().unwrap().span.effective_bits, 48);
+        let raw = tree.find_by_path("payload").unwrap();
+        assert_eq!(raw.span.effective_bits, if entire { 40 } else { 64 });
+        if entire {
+            assert_eq!(raw.span, tree.find_by_path("inner").unwrap().span);
+            assert_eq!(raw.value, SyntaxValue::BytesRange { start: 1, len: 7 });
+        }
+    }
+}
+
+#[test]
 fn invalid_byte_mapping_preserves_wire_value_and_diagnostic_when_mounted() {
     let mut reader = InspectByteReader::new_root(
         ScopeSpec::from_static(&CHILD_ROOT_DESC),
@@ -276,8 +305,9 @@ fn mount_subtree_preserves_preorder_ancestors_and_shifted_offsets() {
 #[test]
 fn opaque_ranges_preserve_physical_ownership_without_claiming_interpretation() {
     #[derive(crate::WireSchema)]
-    #[wire_transient(identifier)]
-    #[wire_opaque(extension)]
+    #[wire(local, doc = "Envelope used to test opaque fields.")]
+    #[wire_transient(identifier, local, doc = "Envelope identifier.")]
+    #[wire_opaque(extension, local, doc = "Uninterpreted extension of the envelope.")]
     struct Envelope;
     for (raw, count) in [(b"A".as_slice(), 0), (b"ABC", 1)] {
         let mut c = InspectByteReader::new_root(Envelope::SCHEMA.root, Bytes::from_static(raw));

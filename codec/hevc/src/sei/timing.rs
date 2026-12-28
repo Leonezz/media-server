@@ -8,13 +8,13 @@ use wire_codec::{
 };
 
 use super::{
-    ACTIVE_PARAMETER_SETS, BUFFERING_PERIOD, PICTURE_TIMING, PictureTiming, UNIT_BUDGET,
+    ACTIVE_PARAMETER_SETS, BUFFERING_PERIOD, PICTURE_TIMING, TimingLayout, UNIT_BUDGET,
     active_parameter_sets, buffering_period, buffering_sps, pic_timing,
 };
 use crate::{
     params::{HevcSpsId, HevcVps, HevcVpsId},
     slice::SliceSps,
-    vui::Hrd,
+    vui::SeiHrd,
 };
 
 /// Display structure. Previous and next refer to output order, not bitstream order.
@@ -179,7 +179,7 @@ pub struct TimingContext {
     vps_id: HevcVpsId,
     sps_id: HevcSpsId,
     frame_info: bool,
-    hrd: Option<Hrd>,
+    hrd: Option<SeiHrd>,
     pic_size_in_ctbs: u64,
 }
 
@@ -208,11 +208,14 @@ impl TimingContext {
     pub(crate) fn from_sps(sps: &SliceSps, layers: Option<Layers>) -> Self {
         Self {
             layers,
-            field_sequence: sps.vui.field_seq_flag,
+            field_sequence: sps.vui.as_ref().is_some_and(|vui| vui.field_seq_flag),
             vps_id: sps.sps.vps_id,
             sps_id: sps.sps.sps_id,
-            frame_info: sps.vui.frame_field_info_present_flag,
-            hrd: sps.vui.hrd,
+            frame_info: sps
+                .vui
+                .as_ref()
+                .is_some_and(|vui| vui.frame_field_info_present_flag),
+            hrd: sps.vui.as_ref().and_then(crate::vui::Vui::sei_hrd),
             pic_size_in_ctbs: sps.pic_size_in_ctbs,
         }
     }
@@ -225,16 +228,8 @@ impl TimingContext {
         self.frame_info
     }
 
-    pub(super) fn layout(self) -> Option<PictureTiming> {
-        let delays = self.hrd.map(|hrd| hrd.delays);
-        let du_info = delays
-            .and_then(|d| d.sub_pic)
-            .is_some_and(|s| s.in_pic_timing);
-        (self.frame_info || delays.is_some()).then_some(PictureTiming {
-            frame_info: self.frame_info,
-            delays,
-            max_units: if du_info { self.pic_size_in_ctbs } else { 0 },
-        })
+    pub(super) fn layout(self) -> Option<TimingLayout> {
+        TimingLayout::new(self.frame_info, self.hrd, self.pic_size_in_ctbs)
     }
 
     /// Visit a complete base-layer prefix EBSP. A malformed tail or a
@@ -252,7 +247,7 @@ impl TimingContext {
         codec_h26x::visit_sei(ebsp, cancelled, |b, payload| {
             match payload.kind {
                 BUFFERING_PERIOD => {
-                    if buffering_sps(b)? != self.sps_id.get() {
+                    if buffering_sps(b)? != self.sps_id {
                         return Err(WireCodecError::InvalidData(
                             "buffering period disagrees with the slice SPS",
                         ));
@@ -273,7 +268,7 @@ impl TimingContext {
                     }
                 }
                 PICTURE_TIMING => {
-                    if let Some(next) = pic_timing(b, layout, &mut units)? {
+                    if let Some(next) = pic_timing(b, layout, &mut units)?.frame_field_info {
                         if found.is_some_and(|old| old.info != next.info) {
                             return Err(WireCodecError::InvalidData(
                                 "conflicting HEVC picture timing",

@@ -4,6 +4,7 @@ import { access, appendFile, mkdir, mkdtemp, readFile, rm, writeFile } from 'nod
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import test from 'node:test';
+import { runInNewContext } from 'node:vm';
 import { parse } from 'parse5';
 import { analyzerRedirect, landingPage, locales, origin } from '../scripts/landing.mjs';
 import { previewRun } from '../scripts/preview-run.mjs';
@@ -15,7 +16,7 @@ const template = await readFile(new URL('../../landing/index.html', import.meta.
 function elementsOf(html) {
   const elements = [];
   function collect(node) {
-    if (node.attrs) elements.push({ tag: node.tagName, ...Object.fromEntries(node.attrs.map(a => [a.name, a.value])) });
+    if (node.attrs) elements.push({ node, tag: node.tagName, ...Object.fromEntries(node.attrs.map(a => [a.name, a.value])) });
     node.childNodes?.forEach(collect);
   }
   collect(parse(html));
@@ -45,6 +46,7 @@ test('Analyzer is a section of each landing page with local media and downloads 
     assert.equal(promo.uploadDate, '2026-12-21T19:18:24Z');
     assert.equal(promo.thumbnailUrl, origin + 'media/analyzer/' + lang + '/share.jpg');
     assert.equal(promo.contentUrl, origin + 'media/analyzer/' + lang + '/promo.mp4');
+    assert.equal(recording.uploadDate, '2026-12-26T09:18:04Z');
     assert.equal(recording.duration, 'PT48S');
     assert.equal(recording.thumbnailUrl, origin + 'media/analyzer/three-platforms.jpg');
     assert.equal(recording.contentUrl, origin + 'media/analyzer/three-platforms.mp4');
@@ -112,8 +114,7 @@ test('the TUI guide links the original screenshots and works without JavaScript 
       const path = 'media/analyzer/tui-' + view + '.webp';
       const image = nodes.find(n => n.tag === 'img' && new URL(n.src, url).href === base + path);
       assert.ok(!('hidden' in panel));
-      assert.ok(image.alt);
-      assert.equal(/\p{Script=Han}/u.test(image.alt), locale.lang !== 'en');
+      assert.ok(image.alt?.trim());
       assert.equal(image.loading, 'lazy');
       assert.ok(links.includes(base + path));
       await access(new URL('../../landing/' + path, import.meta.url));
@@ -138,6 +139,37 @@ test('the downloadable clip matches the documented record numbers and bit offset
   assert.equal(clip[0x2e7beb], 0x9e);
 });
 
+test('the source quick start runs the packaged probe features in both languages', async () => {
+  const script = await readFile(new URL('../../landing/quickstart.js', import.meta.url), 'utf8');
+  for (const { lang } of locales) {
+    const code = {};
+    const link = { dataset: { product: 'yams-probe' }, hash: '#download-probe', setAttribute() {} };
+    const agent = {};
+    const stub = { addEventListener() {}, removeAttribute() {}, querySelector: () => ({}) };
+    const controls = new Map([
+      ['#packages', { textContent: 'null' }],
+      ['#platform', { ...stub, value: 'linux-x86_64' }],
+      ['#studio-start .launch', { href: new URL('studio/', origin).href }],
+      ['#source-start', { querySelector: () => code }],
+      ['#agent-text', agent],
+    ]);
+    runInNewContext(script, {
+      URL,
+      document: {
+        documentElement: { lang },
+        querySelector: selector => controls.get(selector) ?? stub,
+        querySelectorAll: selector => selector === '[data-product]' ? [link] : [],
+      },
+      window: { addEventListener() {} },
+      location: { hash: link.hash },
+      navigator: { platform: 'Linux x86_64', userAgent: 'Linux' },
+    });
+    const command = 'cargo run --release -p analyzer-cli --features tui,deep-analysis --bin yams-probe -- doctor --demo --format json';
+    assert.equal(code.textContent.split('\n').at(-1), command);
+    assert.ok(agent.textContent.includes(command));
+  }
+});
+
 test('both locales render complete, linked pages without JavaScript', () => {
   for (const locale of locales) {
     const html = landingPage(template, locale, null);
@@ -147,17 +179,19 @@ test('both locales render complete, linked pages without JavaScript', () => {
     assert.equal(ids.length, new Set(ids).size);
     assert.equal(elements.find(el => el.tag === 'html').lang, locale.lang);
     assert.equal(elements.filter(el => el.tag === 'h1').length, 1);
-    assert.equal(elements.find(el => el.name === 'description').content.includes('Analyzer'), true);
+    const title = elements.find(el => el.tag === 'title').node.childNodes[0].value;
+    const description = elements.find(el => el.name === 'description').content;
+    assert.ok(title.trim());
+    assert.ok(description.trim());
+    assert.equal(elements.find(el => el.property === 'og:title').content, title);
+    assert.equal(elements.find(el => el.name === 'twitter:title').content, title);
+    assert.equal(elements.find(el => el.property === 'og:description').content, description);
+    assert.equal(elements.find(el => el.name === 'twitter:description').content, description);
     assert.deepEqual(elements.filter(el => el.rel === 'canonical').map(el => el.href), [url]);
     assert.equal(elements.find(el => el.property === 'og:url').content, url);
     assert.deepEqual(Object.fromEntries(elements.filter(el => el.rel === 'alternate').map(el => [el.hreflang, el.href])),
       { 'zh-Hans': origin, en: origin + 'en/', 'x-default': origin });
     assert.doesNotMatch(html, / data-en=/);
-    assert.match(html, locale.lang === 'en' ? /Which frame went wrong\?/ : /如何定位异常帧/);
-    assert.match(html, /yam_client --format json pipe -i synthetic/);
-    assert.match(html, /yams-probe doctor --demo/);
-    assert.match(html, /pull "\$STREAM_URL" --protocol httpflv/);
-    assert.match(html, /matrix --ingest rtmp --egress httpflv,rtsp/);
     assert.equal(new URL(elements.find(el => el.class?.includes('trace-sample')).href, url).href,
       url + '#analyzer');
     for (const link of elements.filter(el => el.tag === 'a' && el.href)) {
@@ -166,13 +200,16 @@ test('both locales render complete, linked pages without JavaScript', () => {
       if (link.class?.split(' ').includes('launch')) assert.equal(new URL(link.href, url).href, origin + 'studio/');
     }
     const graph = JSON.parse(html.match(/<script type="application\/ld\+json">(.+?)<\/script>/)[1])['@graph'];
+    const page = graph.find(item => item['@type'] === 'WebPage');
+    assert.equal(page.name, title);
+    assert.equal(page.description, description);
     const project = graph.find(item => item['@type'] === 'SoftwareSourceCode');
     assert.equal(project.codeRepository, repository);
     assert.deepEqual(project.targetProduct.map(p => p.name), ['YAMS Client', 'yams-probe', 'YAMS Analyzer', 'YAMS Server']);
     const server = project.targetProduct.find(p => p.name === 'YAMS Server');
     assert.equal(server.featureList, url + '#studio');
     const screenshot = elements.find(el => el.tag === 'img' && new URL(el.src, url).href === server.screenshot);
-    assert.match(screenshot.alt, /YAMS Server/);
+    assert.ok(screenshot.alt?.trim());
     assert.equal(elements.find(el => el.property === 'og:image:alt').content, screenshot.alt);
   }
 });

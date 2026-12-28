@@ -1,6 +1,47 @@
 use super::*;
 
 #[test]
+fn framing_users_page_by_actual_declaration_before_filtering_and_projection() {
+    let all = report(&["query", "framing", "--demo", "--declared-by", "1"]);
+    let rows = all["data"]["rows"].as_array().unwrap();
+    assert!(rows.len() >= 2);
+    assert!(
+        rows.iter()
+            .all(|row| row["framing"]["binding"]["value"]["state"]["origin"]["record"] == 1)
+    );
+    let declaration = report(&["query", "framing", "--demo", "--record", "1"]);
+    let declaration = &declaration["data"]["rows"][0]["framing"];
+    assert_eq!(declaration["change"]["decision"], "declared");
+    assert_eq!(declaration["users"], rows.len());
+    let second = report(&[
+        "query",
+        "framing",
+        "--demo",
+        "--declared-by",
+        "1",
+        "--cursor",
+        "1",
+        "--limit",
+        "1",
+    ]);
+    assert_eq!(second["data"]["rows"][0], rows[1]);
+    let selected = report(&[
+        "query",
+        "framing",
+        "--demo",
+        "--declared-by",
+        "1",
+        "--record",
+        "11",
+    ]);
+    assert_eq!(selected["data"]["rows"].as_array().unwrap().len(), 1);
+    assert_eq!(selected["data"]["rows"][0]["record"], 11);
+    probe(&["query", "framing", "--demo", "--declared-by", "11"], 2);
+    probe(&["query", "records", "--demo", "--declared-by", "1"], 2);
+    probe(&["query", "framing", VP9], 4);
+}
+
+#[test]
 fn units_report_only_the_source_bytes_of_a_split_ogg_packet() {
     // OpusHead, OpusTags, then one 258-byte packet split 255 + 3.
     // Fixed page checksums include the zero padding below.

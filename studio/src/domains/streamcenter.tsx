@@ -4,7 +4,7 @@ import { InteractiveSeriesChart, StallBar } from '@/components/shared/TelemetryW
 import { ringSeriesStore } from '@/core/ring-series';
 import { useStudioStore } from '@/core/store';
 import { isPackager, nodeKey, subscriberFor, subscriptionCounts } from './association';
-import { audioFormat } from './telemetry';
+import { audioFormat, videoFormat } from './telemetry';
 import { frameAudioCodec } from '@/core/media/audio-codec';
 
 export function StreamCenterInspector({ report }: { report: NodeReport<StreamSnapshot> }) {
@@ -13,6 +13,7 @@ export function StreamCenterInspector({ report }: { report: NodeReport<StreamSna
   const sessions = useStudioStore((st) => st.sessions);
 
   const vc = s.video_config;
+  const video = vc && videoFormat(vc);
   const ac = s.audio_config;
   const gs = s.gop_and_sync;
   const skew = gs.av_skew_ms ?? 0;
@@ -28,8 +29,8 @@ export function StreamCenterInspector({ report }: { report: NodeReport<StreamSna
   const metaMismatch =
     s.metadata &&
     vc &&
-    ((s.metadata.width && vc.width > 0 && s.metadata.width !== vc.width) ||
-      (s.metadata.height && vc.height > 0 && s.metadata.height !== vc.height));
+    (((s.metadata.width ?? 0) > 0 && vc.width > 0 && s.metadata.width !== vc.width) ||
+      ((s.metadata.height ?? 0) > 0 && vc.height > 0 && s.metadata.height !== vc.height));
 
   const { players, windows } = subscriptionCounts(s.topology.subscribers);
   const jumpToSession = (sub: SubscriberEndpointSnapshot) => {
@@ -48,38 +49,24 @@ export function StreamCenterInspector({ report }: { report: NodeReport<StreamSna
               配置帧更新: {vc?.update_count ?? 0}
             </span>
           </div>
-          {vc ? (
+          {video ? (
             <div className="grid grid-cols-3 gap-2 mono-num">
               <div>
                 <div className="text-[11px] text-zinc-500">编码 / Profile</div>
                 <div className="text-zinc-100 mt-0.5">
-                  {vc.codec} · {vc.profile_name}
+                  {video.name}
                 </div>
               </div>
               <div>
                 <div className="text-[11px] text-zinc-500">分辨率 / Level</div>
                 <div className="text-zinc-100 mt-0.5">
-                  {vc.width}×{vc.height}
-                  {vc.level_label
-                    ? ` · L${vc.level_label}${vc.tier === 'High' ? ' (High)' : ''}`
-                    : vc.codec === 'H264' && vc.level_idc > 0
-                      ? ` · L${(vc.level_idc / 10).toFixed(1)}`
-                      : ''}
+                  {video.dimensions}{video.level && ` · ${video.level}`}
                 </div>
               </div>
               <div>
-                <div className="text-[11px] text-zinc-500">参数集 / 位深</div>
+                <div className="text-[11px] text-zinc-500">配置内容 / 位深</div>
                 <div className="text-zinc-200 mt-0.5">
-                  {vc.codec === 'HEVC'
-                    ? `${vc.vps_present ? 'VPS ✓' : 'VPS ✗'} · ${vc.pps_present ? 'PPS ✓' : 'PPS ✗'}`
-                    : vc.codec === 'H264'
-                      ? vc.pps_present
-                        ? 'PPS ✓'
-                        : 'PPS ✗'
-                      : vc.codec === 'AV1'
-                        ? 'av1C ✓'
-                        : 'vpcC ✓'}{' '}
-                  · {vc.bit_depth_luma}-bit
+                  {video.parameters} · {video.depth}
                 </div>
               </div>
             </div>
@@ -122,8 +109,8 @@ export function StreamCenterInspector({ report }: { report: NodeReport<StreamSna
 
       {metaMismatch && (
         <div className="px-3 py-1.5 rounded bg-amber-500/10 border border-amber-500/30 text-amber-300 text-[11px] mono-num">
-          Metadata 声明分辨率 ({s.metadata?.width}×{s.metadata?.height}) 与码流头实测 ({vc?.width}×
-          {vc?.height}) 不一致，系统以码流头实测为准
+          Metadata 声明分辨率 ({s.metadata?.width || '?'}×{s.metadata?.height || '?'}) 与码流头实测
+          ({video?.dimensions}) 不一致，系统以码流头实测为准
         </div>
       )}
 

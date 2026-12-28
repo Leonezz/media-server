@@ -15,7 +15,7 @@ stream-types = { workspace = true }
 thiserror = { workspace = true }
 serde = { workspace = true, features = ["derive"] }
 tokio = { workspace = true, features = ["full"] }
-tokio-util = { workspace = true, features = ["codec"] }
+tokio-util = { workspace = true, features = ["codec", "rt"] }
 socket2 = { workspace = true }
 tracing = { workspace = true }
 uuid = { workspace = true, features = ["v7", "fast-rng", "macro-diagnostics"] }
@@ -28,7 +28,7 @@ observability = { workspace = true }
 rtp-adapter = { workspace = true }
 rtp-formats = { workspace = true }
 rtp-session = { workspace = true }
-rtsp-formats = { workspace = true }
+rtsp-formats = { workspace = true, features = ["framed"] }
 sdp-formats = { workspace = true }
 server-utils = { workspace = true, features = ["tcp-server", "playback", "tls-server"] }
 stream-center = { workspace = true }

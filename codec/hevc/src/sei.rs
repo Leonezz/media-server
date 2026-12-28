@@ -10,99 +10,119 @@ const ACTIVE_PARAMETER_SETS: u32 = 129;
 const TIME_CODE: u32 = 136;
 const UNIT_BUDGET: u64 = 4096;
 
-use codec_h26x::{SeiReader, SeiRemainder};
+use codec_h26x::{ClockTime, Sei, SeiError, SeiPayload, SeiReader, SeiSyntax};
 use wire_codec::{
-    BitCursor, FieldSpec, RbspBitCursor, SyntaxTree, WireCodecError, WireCodecResult, WireSchema,
+    BitCursor, FieldSpec, InspectReport, RbspBitCursor, WireCodecError, WireCodecResult, WireSchema,
 };
 
 use crate::{
     params::{HevcSpsId, HevcVpsId},
     slice::{HevcParameterSets, SliceSps, se, ue},
-    vui::{Delays, Hrd},
+    vui::SeiHrd,
 };
 
-#[derive(WireSchema)]
+/// Syntax selected by a base-layer HEVC prefix SEI message.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Payload {
+    BufferingPeriod(BufferingPeriod),
+    PictureTiming(PictureTiming),
+    RecoveryPoint(RecoveryPoint),
+    ActiveParameterSets(ActiveParameterSets),
+    TimeCode(TimeCode),
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, WireSchema)]
 #[wire(spec = media_standards::H265_V10, syntax = "Annex D.2", semantics = "Annex D.3")]
-#[wire_transient(
-    bp_seq_parameter_set_id,
-    doc = "SPS ID (0..15) selecting the HRD parameters for this buffering period and subsequent timing/recovery SEIs in the same NAL unit."
-)]
+pub struct BufferingPeriod {
+    #[wire(
+        doc = "SPS ID (0..15) selecting the HRD parameters for this buffering period and subsequent timing/recovery SEIs in the same NAL unit."
+    )]
+    pub bp_seq_parameter_set_id: HevcSpsId,
+    /// Missing when the selected SPS or its HRD parameters are unavailable.
+    pub parameters: Option<PeriodParameters>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, WireSchema)]
+#[wire(spec = media_standards::H265_V10, syntax = "Annex D.2", semantics = "Annex D.3")]
 #[wire_transient(
     irap_cpb_params_present_flag,
     doc = "When sub-picture HRD is absent, signals IRAP delay offsets and alternate initial CPB parameters."
 )]
-#[wire_transient(
-    cpb_delay_offset,
-    doc = "Unsigned offset in clock ticks (au_cpb_removal_delay_length_minus1 + 1 bits) adjusting CPB removal delays after an IRAP picture."
-)]
-#[wire_transient(
-    dpb_delay_offset,
-    doc = "Clock-tick offset adjusting the DPB output time of the associated CRA or BLA picture when its leading RASL pictures are absent."
-)]
-#[wire_transient(
-    concatenation_flag,
-    doc = "After the first picture, selects the previous buffering period (0) or the preceding non-discardable picture (1) as the nominal CPB removal time reference."
-)]
-#[wire_transient(
-    au_cpb_removal_delay_delta_minus1,
-    doc = "CPB removal delay increment in clock ticks minus one, measured from the preceding non-discardable picture for splicing."
-)]
-#[wire_scope(
-    nal_cpb,
-    doc = "Initial NAL HRD CPB removal delay and offset entries (plus alternate pair when IRAP or sub-picture HRD applies), indexed by SchedSelIdx."
-)]
-#[wire_transient(
-    nal_initial_cpb_removal_delay,
-    doc = "Nonzero default initial NAL CPB removal delay in 90 kHz ticks (initial_cpb_removal_delay_length_minus1 + 1 bits) for this schedule."
-)]
-#[wire_transient(
-    nal_initial_cpb_removal_offset,
-    doc = "Default initial NAL CPB removal delay offset in 90 kHz ticks (initial_cpb_removal_delay_length_minus1 + 1 bits) for this schedule."
-)]
-#[wire_transient(
-    nal_initial_alt_cpb_removal_delay,
-    doc = "Nonzero alternate initial NAL CPB removal delay in 90 kHz ticks (initial_cpb_removal_delay_length_minus1 + 1 bits) when IRAP or sub-picture HRD applies."
-)]
-#[wire_transient(
-    nal_initial_alt_cpb_removal_offset,
-    doc = "Alternate initial NAL CPB removal delay offset in 90 kHz ticks (initial_cpb_removal_delay_length_minus1 + 1 bits) when IRAP or sub-picture HRD applies."
-)]
-#[wire_scope(
-    vcl_cpb,
-    doc = "Initial VCL HRD CPB removal delay and offset entries (plus alternate pair when IRAP or sub-picture HRD applies), indexed by SchedSelIdx."
-)]
-#[wire_transient(
-    vcl_initial_cpb_removal_delay,
-    doc = "Nonzero default initial VCL CPB removal delay in 90 kHz ticks (initial_cpb_removal_delay_length_minus1 + 1 bits) for this schedule."
-)]
-#[wire_transient(
-    vcl_initial_cpb_removal_offset,
-    doc = "Default initial VCL CPB removal delay offset in 90 kHz ticks (initial_cpb_removal_delay_length_minus1 + 1 bits) for this schedule."
-)]
-#[wire_transient(
-    vcl_initial_alt_cpb_removal_delay,
-    doc = "Nonzero alternate initial VCL CPB removal delay in 90 kHz ticks (initial_cpb_removal_delay_length_minus1 + 1 bits) when IRAP or sub-picture HRD applies."
-)]
-#[wire_transient(
-    vcl_initial_alt_cpb_removal_offset,
-    doc = "Alternate initial VCL CPB removal delay offset in 90 kHz ticks (initial_cpb_removal_delay_length_minus1 + 1 bits) when IRAP or sub-picture HRD applies."
-)]
-#[wire_transient(
-    use_alt_cpb_params_flag,
-    doc = "Optional trailing flag (when more payload bits remain) selecting alternate (1) vs default (0) initial CPB parameters."
-)]
-#[wire_transient(
-    au_cpb_removal_delay_minus1,
-    doc = "Access-unit CPB removal delay minus 1 in clock ticks (au_cpb_removal_delay_length_minus1 + 1 bits) from the buffering period."
-)]
-#[wire_transient(
-    pic_dpb_output_delay,
-    doc = "DPB output delay in clock ticks (dpb_output_delay_length_minus1 + 1 bits) after CPB removal of the access unit."
-)]
-#[wire_transient(
-    pic_dpb_output_du_delay,
-    doc = "DPB output delay in clock sub-ticks (dpb_output_delay_du_length_minus1 + 1 bits) when sub-picture HRD parameters are present."
-)]
+pub struct PeriodParameters {
+    #[wire(
+        doc = "Unsigned offset in clock ticks (au_cpb_removal_delay_length_minus1 + 1 bits) adjusting CPB removal delays after an IRAP picture."
+    )]
+    pub cpb_delay_offset: Option<u32>,
+    #[wire(
+        doc = "Clock-tick offset adjusting the DPB output time of the associated CRA or BLA picture when its leading RASL pictures are absent."
+    )]
+    pub dpb_delay_offset: Option<u32>,
+    #[wire(
+        doc = "After the first picture, selects the previous buffering period (0) or the preceding non-discardable picture (1) as the nominal CPB removal time reference."
+    )]
+    pub concatenation_flag: bool,
+    #[wire(
+        doc = "CPB removal delay increment in clock ticks minus one, measured from the preceding non-discardable picture for splicing."
+    )]
+    pub au_cpb_removal_delay_delta_minus1: u32,
+    #[wire(
+        doc = "Initial NAL HRD CPB removal delay and offset entries (plus alternate pair when IRAP or sub-picture HRD applies), indexed by SchedSelIdx."
+    )]
+    pub nal_cpb: Vec<NalCpb>,
+    #[wire(
+        doc = "Initial VCL HRD CPB removal delay and offset entries (plus alternate pair when IRAP or sub-picture HRD applies), indexed by SchedSelIdx."
+    )]
+    pub vcl_cpb: Vec<VclCpb>,
+    #[wire(
+        doc = "Optional trailing flag (when more payload bits remain) selecting alternate (1) vs default (0) initial CPB parameters."
+    )]
+    pub use_alt_cpb_params_flag: Option<bool>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, WireSchema)]
+#[wire(spec = media_standards::H265_V10, syntax = "Annex D.2", semantics = "Annex D.3")]
+pub struct NalCpb {
+    #[wire(
+        doc = "Nonzero default initial NAL CPB removal delay in 90 kHz ticks (initial_cpb_removal_delay_length_minus1 + 1 bits) for this schedule."
+    )]
+    pub nal_initial_cpb_removal_delay: u32,
+    #[wire(
+        doc = "Default initial NAL CPB removal delay offset in 90 kHz ticks (initial_cpb_removal_delay_length_minus1 + 1 bits) for this schedule."
+    )]
+    pub nal_initial_cpb_removal_offset: u32,
+    #[wire(
+        doc = "Nonzero alternate initial NAL CPB removal delay in 90 kHz ticks (initial_cpb_removal_delay_length_minus1 + 1 bits) when IRAP or sub-picture HRD applies."
+    )]
+    pub nal_initial_alt_cpb_removal_delay: Option<u32>,
+    #[wire(
+        doc = "Alternate initial NAL CPB removal delay offset in 90 kHz ticks (initial_cpb_removal_delay_length_minus1 + 1 bits) when IRAP or sub-picture HRD applies."
+    )]
+    pub nal_initial_alt_cpb_removal_offset: Option<u32>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, WireSchema)]
+#[wire(spec = media_standards::H265_V10, syntax = "Annex D.2", semantics = "Annex D.3")]
+pub struct VclCpb {
+    #[wire(
+        doc = "Nonzero default initial VCL CPB removal delay in 90 kHz ticks (initial_cpb_removal_delay_length_minus1 + 1 bits) for this schedule."
+    )]
+    pub vcl_initial_cpb_removal_delay: u32,
+    #[wire(
+        doc = "Default initial VCL CPB removal delay offset in 90 kHz ticks (initial_cpb_removal_delay_length_minus1 + 1 bits) for this schedule."
+    )]
+    pub vcl_initial_cpb_removal_offset: u32,
+    #[wire(
+        doc = "Nonzero alternate initial VCL CPB removal delay in 90 kHz ticks (initial_cpb_removal_delay_length_minus1 + 1 bits) when IRAP or sub-picture HRD applies."
+    )]
+    pub vcl_initial_alt_cpb_removal_delay: Option<u32>,
+    #[wire(
+        doc = "Alternate initial VCL CPB removal delay offset in 90 kHz ticks (initial_cpb_removal_delay_length_minus1 + 1 bits) when IRAP or sub-picture HRD applies."
+    )]
+    pub vcl_initial_alt_cpb_removal_offset: Option<u32>,
+}
+
+#[derive(Default, Debug, Clone, PartialEq, Eq, WireSchema)]
+#[wire(spec = media_standards::H265_V10, syntax = "Annex D.2", semantics = "Annex D.3")]
 #[wire_transient(
     num_decoding_units_minus1,
     doc = "Number of decoding units in the access unit minus 1 (bounded by picture CTB count), present when sub-picture CPB info is in pic_timing."
@@ -111,114 +131,174 @@ use crate::{
     du_common_cpb_removal_delay_flag,
     doc = "Selects a single shared decoding-unit CPB removal delay increment (1) vs per-decoding-unit increments (0)."
 )]
+pub struct PictureTiming {
+    /// Present together when the active SPS signals frame/field information.
+    pub frame_field_info: Option<timing::LocatedInfo>,
+    #[wire(
+        doc = "Access-unit CPB removal delay minus 1 in clock ticks (au_cpb_removal_delay_length_minus1 + 1 bits) from the buffering period."
+    )]
+    pub au_cpb_removal_delay_minus1: Option<u32>,
+    #[wire(
+        doc = "DPB output delay in clock ticks (dpb_output_delay_length_minus1 + 1 bits) after CPB removal of the access unit."
+    )]
+    pub pic_dpb_output_delay: Option<u32>,
+    #[wire(
+        doc = "DPB output delay in clock sub-ticks (dpb_output_delay_du_length_minus1 + 1 bits) when sub-picture HRD parameters are present."
+    )]
+    pub pic_dpb_output_du_delay: Option<u32>,
+    #[wire(
+        doc = "Shared decoding-unit CPB removal delay increment minus 1 in clock sub-ticks (du_cpb_removal_delay_increment_length_minus1 + 1 bits)."
+    )]
+    pub du_common_cpb_removal_delay_increment_minus1: Option<u32>,
+    #[wire(
+        doc = "Per-decoding-unit NALU count and optional CPB removal delay increment (omitted for the last unit or with common delay), indexed by decoding unit."
+    )]
+    pub decoding_unit: Vec<PictureDecodingUnit>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, WireSchema)]
+#[wire(spec = media_standards::H265_V10, syntax = "Annex D.2", semantics = "Annex D.3")]
+pub struct PictureDecodingUnit {
+    #[wire(doc = "Number of NAL units belonging to this decoding unit minus 1.")]
+    pub num_nalus_in_du_minus1: u32,
+    #[wire(
+        doc = "CPB removal delay increment minus 1 in clock sub-ticks (du_cpb_removal_delay_increment_length_minus1 + 1 bits) to the next decoding unit, present on non-final units when common delay is 0."
+    )]
+    pub du_cpb_removal_delay_increment_minus1: Option<u32>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, WireSchema)]
+#[wire(spec = media_standards::H265_V10, syntax = "Annex D.2", semantics = "Annex D.3")]
+pub struct RecoveryPoint {
+    #[wire(
+        doc = "Signed POC offset to the recovery point picture in output order, bounded by the active SPS POC LSB range (or 16-bit signed range when unknown)."
+    )]
+    pub recovery_poc_cnt: i32,
+    #[wire(
+        doc = "Indicates whether pictures from the recovery point onward exactly match (1) or approximate (0) decoding from an earlier IRAP."
+    )]
+    pub exact_match_flag: bool,
+    #[wire(
+        doc = "Indicates a broken bitstream link at this access unit (1), warning that pictures before the recovery point may contain artifacts."
+    )]
+    pub broken_link_flag: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, WireSchema)]
+#[wire(spec = media_standards::H265_V10, syntax = "Annex D.2", semantics = "Annex D.3")]
 #[wire_transient(
-    du_common_cpb_removal_delay_increment_minus1,
-    doc = "Shared decoding-unit CPB removal delay increment minus 1 in clock sub-ticks (du_cpb_removal_delay_increment_length_minus1 + 1 bits)."
+    num_sps_ids_minus1,
+    doc = "Number of active_sps entries minus 1 (0..15), bounded by the available VPS layers."
 )]
-#[wire_scope(
-    decoding_unit,
-    doc = "Per-decoding-unit NALU count and optional CPB removal delay increment (omitted for the last unit or with common delay), indexed by decoding unit."
-)]
-#[wire_transient(
-    num_nalus_in_du_minus1,
-    doc = "Number of NAL units belonging to this decoding unit minus 1."
-)]
-#[wire_transient(
-    du_cpb_removal_delay_increment_minus1,
-    doc = "CPB removal delay increment minus 1 in clock sub-ticks (du_cpb_removal_delay_increment_length_minus1 + 1 bits) to the next decoding unit, present on non-final units when common delay is 0."
-)]
-#[wire_transient(
-    recovery_poc_cnt,
-    doc = "Signed POC offset to the recovery point picture in output order, bounded by the active SPS POC LSB range (or 16-bit signed range when unknown)."
-)]
-#[wire_transient(
-    exact_match_flag,
-    doc = "Indicates whether pictures from the recovery point onward exactly match (1) or approximate (0) decoding from an earlier IRAP."
-)]
-#[wire_transient(
-    broken_link_flag,
-    doc = "Indicates a broken bitstream link at this access unit (1), warning that pictures before the recovery point may contain artifacts."
-)]
+#[wire_scope(layer, doc = "Association indexed by the VPS layer index.")]
+pub struct ActiveParameterSets {
+    #[wire(
+        doc = "4-bit active VPS ID (0..15) for the coded video sequence containing this SEI message."
+    )]
+    pub active_video_parameter_set_id: HevcVpsId,
+    #[wire(
+        doc = "Indicates whether all parameter sets needed by the CVS are contained within the CVS (1) or may reside outside it (0)."
+    )]
+    pub self_contained_cvs_flag: bool,
+    #[wire(
+        doc = "Indicates that no VPS, SPS, or PPS parameter sets are updated within the CVS (1)."
+    )]
+    pub no_parameter_set_update_flag: bool,
+    #[wire(
+        doc = "Indexed entry carrying one active_seq_parameter_set_id, from 0 to num_sps_ids_minus1."
+    )]
+    pub active_sps: Vec<ActiveSequence>,
+    /// Explicit layer to active_sps indices. Empty without the VPS, with
+    /// no explicit index for an internal base layer.
+    pub layer_sps_idx: Vec<Option<u8>>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, WireSchema)]
+#[wire(spec = media_standards::H265_V10, syntax = "Annex D.2", semantics = "Annex D.3")]
+pub struct ActiveSequence {
+    #[wire(doc = "Active SPS ID (0..15) declared for the CVS with the active VPS.")]
+    pub active_seq_parameter_set_id: HevcSpsId,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, WireSchema)]
+#[wire(spec = media_standards::H265_V10, syntax = "Annex D.2", semantics = "Annex D.3")]
 #[wire_transient(
     num_clock_ts,
     doc = "2-bit count (1..3, 0 invalid) of clock_timestamp slots in this time_code SEI message."
-)]
-#[wire_scope(
-    clock_timestamp,
-    doc = "One clock timestamp slot (presence flag and optional time-code fields), indexed from 0 to num_clock_ts - 1."
 )]
 #[wire_transient(
     clock_timestamp_flag,
     doc = "Indicates whether time-code fields follow in this clock_timestamp slot (1) or the slot is omitted (0)."
 )]
-#[wire_transient(
-    units_field_based_flag,
-    doc = "Indicates whether n_frames counts fields (1) or frames (0) in the clock timestamp calculation."
-)]
-#[wire_transient(
-    counting_type,
-    doc = "5-bit n_frames counting and drop-frame rule (0..6, values 7..31 are invalid)."
-)]
-#[wire_transient(
-    full_timestamp_flag,
-    doc = "When 1, seconds, minutes, and hours values follow unconditionally. When 0, each component is gated by its presence flag."
-)]
-#[wire_transient(
-    discontinuity_flag,
-    doc = "Indicates whether this clock timestamp is discontinuous (1) or continuous (0) relative to the previous one in output order."
-)]
-#[wire_transient(
-    cnt_dropped_flag,
-    doc = "Indicates that frame count values were skipped per counting_type (1)."
-)]
-#[wire_transient(
-    n_frames,
-    doc = "9-bit frame or field count component (0..511) of the clock timestamp."
-)]
-#[wire_transient(
-    seconds_flag,
-    doc = "Present when full_timestamp_flag is 0. 1 indicates seconds_value and minutes_flag follow."
-)]
-#[wire_transient(
-    seconds_value,
-    doc = "6-bit seconds component (0..59) of the clock timestamp, present when full_timestamp_flag or seconds_flag is 1."
-)]
-#[wire_transient(
-    minutes_flag,
-    doc = "Present when full_timestamp_flag is 0 and seconds_flag is 1. 1 indicates minutes_value and hours_flag follow."
-)]
-#[wire_transient(
-    minutes_value,
-    doc = "6-bit minutes component (0..59) of the clock timestamp, present when full_timestamp_flag or minutes_flag is 1."
-)]
-#[wire_transient(
-    hours_flag,
-    doc = "Present when full_timestamp_flag is 0 and minutes_flag is 1. 1 indicates hours_value follows."
-)]
-#[wire_transient(
-    hours_value,
-    doc = "5-bit hours component (0..23) of the clock timestamp, present when full_timestamp_flag or hours_flag is 1."
-)]
-#[wire_transient(
-    time_offset_length,
-    doc = "5-bit bit width (0..31) of the following signed time_offset_value field. 0 omits time_offset_value."
-)]
-#[wire_transient(
-    time_offset_value,
-    doc = "Signed offset in units of 1/vui_time_scale seconds, encoded in two's complement when time_offset_length is nonzero."
-)]
-struct Sei;
+pub struct TimeCode {
+    #[wire(
+        doc = "One clock timestamp slot (presence flag and optional time-code fields), indexed from 0 to num_clock_ts - 1."
+    )]
+    pub clock_timestamp: Vec<Option<ClockTimestamp>>,
+}
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-struct PictureTiming {
+#[derive(Debug, Clone, Copy, PartialEq, Eq, WireSchema)]
+#[wire(spec = media_standards::H265_V10, syntax = "Annex D.2", semantics = "Annex D.3")]
+pub struct ClockTimestamp {
+    #[wire(
+        doc = "Indicates whether n_frames counts fields (1) or frames (0) in the clock timestamp calculation."
+    )]
+    pub units_field_based_flag: bool,
+    #[wire(doc = "Clock counting method, frame count and full or partial wall-clock components.")]
+    pub time: ClockTime,
+    #[wire(
+        doc = "5-bit bit width (0..31) of the following signed time_offset_value field. 0 omits time_offset_value."
+    )]
+    pub time_offset_length: u8,
+    #[wire(
+        doc = "Signed offset in units of 1/vui_time_scale seconds, encoded in two's complement when time_offset_length is nonzero."
+    )]
+    pub time_offset_value: Option<i32>,
+}
+
+// Only compare the syntax and bounds consumed by pic_timing(). The HRD
+// clock divisor gives delays their units but never changes their encoding.
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct TimingLayout {
     frame_info: bool,
-    delays: Option<Delays>,
+    delays: Option<DelayLayout>,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct DelayLayout {
+    au_bits: u32,
+    dpb_bits: u32,
+    dpb_delay_du_bits: Option<u32>,
+    decoding_units: Option<DecodingUnitLayout>,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct DecodingUnitLayout {
+    increment_bits: u32,
     max_units: u64,
 }
 
-impl PictureTiming {
+impl TimingLayout {
     fn from_sps(sps: &SliceSps) -> Option<Self> {
         timing::TimingContext::from_sps(sps, None).layout()
+    }
+
+    fn new(frame_info: bool, hrd: Option<SeiHrd>, pic_size_in_ctbs: u64) -> Option<Self> {
+        let delays = hrd.map(|hrd| {
+            let d = hrd.delays;
+            DelayLayout {
+                au_bits: d.au_bits,
+                dpb_bits: d.dpb_bits,
+                dpb_delay_du_bits: d.sub_pic.map(|sub| sub.dpb_delay_du_bits),
+                decoding_units: d.sub_pic.filter(|sub| sub.in_pic_timing).map(|sub| {
+                    DecodingUnitLayout {
+                        increment_bits: sub.du_increment_bits,
+                        max_units: pic_size_in_ctbs,
+                    }
+                }),
+            }
+        });
+        (frame_info || delays.is_some()).then_some(Self { frame_info, delays })
     }
 }
 
@@ -230,114 +310,103 @@ fn common<T: Eq>(sets: &HevcParameterSets, select: impl Fn(&SliceSps) -> T) -> O
     values.all(|value| value == first).then_some(first)
 }
 
-pub(crate) fn inspect(ebsp: &[u8], sets: &HevcParameterSets) -> SyntaxTree {
-    let f = Sei::F;
-    let mut timing = common(sets, PictureTiming::from_sps).flatten();
-    let mut poc_bits = common(sets, |sps| sps.poc_lsb_bits);
-    // Bound total tree growth across many CPB and decoding-unit lists in a NAL.
-    let mut unit_budget = UNIT_BUDGET;
+/// Decode one escaped prefix SEI NAL body (without the HEVC header).
+pub fn decode(ebsp: &[u8], sets: &HevcParameterSets) -> Result<Sei<Payload>, SeiError> {
+    codec_h26x::decode_sei_with(ebsp, decoder(sets))
+}
+
+pub fn inspect(ebsp: &[u8], sets: &HevcParameterSets) -> InspectReport<Sei<Payload>, SeiError> {
     codec_h26x::inspect_sei_with(
         ebsp,
         &[
             (ACTIVE_PARAMETER_SETS, "active_parameter_sets"),
             (TIME_CODE, "time_code"),
         ],
-        |b, message| {
-            let kind = message.kind;
-            match kind {
-                BUFFERING_PERIOD => {
-                    // Discard any earlier selection before reading a new message.
-                    timing = None;
-                    poc_bits = None;
-                    let id = buffering_sps(b)?;
-                    let Some(sps) = sets.sequences().find(|s| s.sps.sps_id.get() == id) else {
-                        return Ok(SeiRemainder::Opaque);
-                    };
-                    let Some(hrd) = sps.vui.hrd else {
-                        return Ok(SeiRemainder::Opaque);
-                    };
-                    buffering_period(b, hrd, &mut unit_budget)?;
-                    timing = PictureTiming::from_sps(sps);
-                    poc_bits = Some(sps.poc_lsb_bits);
-                }
-                PICTURE_TIMING => {
-                    let Some(layout) = timing else {
-                        return Ok(SeiRemainder::Opaque);
-                    };
-                    pic_timing(b, layout, &mut unit_budget)?;
-                }
-                RECOVERY_POINT => {
-                    // Without a known SPS only the widest legal POC range applies.
-                    let limit = 1i64 << (poc_bits.unwrap_or(16) - 1);
-                    se(b, f.recovery_poc_cnt, -limit, limit - 1)?;
-                    b.bit(f.exact_match_flag)?;
-                    b.bit(f.broken_link_flag)?;
-                }
-                ACTIVE_PARAMETER_SETS => {
-                    timing = None;
-                    poc_bits = None;
-                    let (active, layers) =
-                        active_parameter_sets(b, |id| sets.video(id).map(Into::into))?;
-                    if let Some((vps_id, sps_id)) = active.base(layers)
-                        && let Some(sps) = sets
-                            .sequences()
-                            .find(|s| s.sps.sps_id == sps_id && s.sps.vps_id == vps_id)
-                    {
-                        timing = PictureTiming::from_sps(sps);
-                        poc_bits = Some(sps.poc_lsb_bits);
-                    }
-                    if layers.is_none() && active.active_seq_parameter_set_id[1].is_some() {
-                        // No VPS to delimit the layer-dependent tail.
-                        return Ok(SeiRemainder::Opaque);
-                    }
-                }
-                TIME_CODE => time_code(b)?,
-                _ => return Ok(SeiRemainder::Opaque),
-            }
-            Ok(SeiRemainder::Extension)
-        },
+        decoder(sets),
     )
 }
 
-// ITU-T H.265 D.2.21. Fixed bounds keep every list on the stack even for
-// a NAL containing many active-parameter-sets messages.
-const MAX_ACTIVE_SPS: usize = 16;
-
-#[derive(Debug, PartialEq, Eq, WireSchema)]
-#[wire(spec=media_standards::H265_V10,syntax="Annex D.2.21",semantics="Annex D.3.21")]
-#[wire_transient(
-    num_sps_ids_minus1,
-    doc = "Number of active SPS identifiers minus one."
-)]
-#[wire_scope(
-    active_sps,
-    doc = "An SPS potentially used by a layer of this access unit."
-)]
-#[wire_scope(layer, doc = "Association indexed by the VPS layer index.")]
-struct ActiveParameterSets {
-    /// Active VPS for the coded video sequence.
-    active_video_parameter_set_id: HevcVpsId,
-    /// All parameter sets needed for the CVS are contained in it.
-    self_contained_cvs_flag: bool,
-    /// No parameter sets are updated within the CVS.
-    no_parameter_set_update_flag: bool,
-    /// SPS IDs in the signalled order, starting with the internal base if present.
-    active_seq_parameter_set_id: [Option<HevcSpsId>; MAX_ACTIVE_SPS],
-    /// Index into the list for each explicitly mapped layer.
-    layer_sps_idx: [Option<u8>; timing::MAX_LAYERS],
+fn decoder(
+    sets: &HevcParameterSets,
+) -> impl FnMut(&mut SeiReader<'_>, SeiPayload) -> WireCodecResult<SeiSyntax<Payload>> + '_ {
+    let mut timing = common(sets, TimingLayout::from_sps).flatten();
+    let mut poc_bits = common(sets, |sps| sps.poc_lsb_bits);
+    // Bound total retained CPB and decoding-unit entries within this NAL.
+    let mut unit_budget = UNIT_BUDGET;
+    move |b, message| {
+        let payload = match message.kind {
+            BUFFERING_PERIOD => {
+                timing = None;
+                poc_bits = None;
+                let id = buffering_sps(b)?;
+                let mut period = BufferingPeriod {
+                    bp_seq_parameter_set_id: id,
+                    parameters: None,
+                };
+                let selected = sets.sequences().find(|s| s.sps.sps_id == id);
+                let Some((sps, hrd)) =
+                    selected.and_then(|sps| Some((sps, sps.vui.as_ref()?.sei_hrd()?)))
+                else {
+                    return Ok(SeiSyntax::Prefix(Payload::BufferingPeriod(period)));
+                };
+                period.parameters = Some(buffering_period(b, hrd, &mut unit_budget)?);
+                timing = TimingLayout::from_sps(sps);
+                poc_bits = Some(sps.poc_lsb_bits);
+                Payload::BufferingPeriod(period)
+            }
+            PICTURE_TIMING => {
+                let Some(layout) = timing else {
+                    return Ok(SeiSyntax::Opaque);
+                };
+                Payload::PictureTiming(pic_timing(b, layout, &mut unit_budget)?)
+            }
+            RECOVERY_POINT => {
+                let f = RecoveryPoint::F;
+                // Without an SPS only the widest legal POC range applies.
+                let limit = 1i64 << (poc_bits.unwrap_or(16) - 1);
+                Payload::RecoveryPoint(RecoveryPoint {
+                    recovery_poc_cnt: se(b, f.recovery_poc_cnt, -limit, limit - 1)? as i32,
+                    exact_match_flag: b.bit(f.exact_match_flag)?,
+                    broken_link_flag: b.bit(f.broken_link_flag)?,
+                })
+            }
+            ACTIVE_PARAMETER_SETS => {
+                timing = None;
+                poc_bits = None;
+                let (active, layers) =
+                    active_parameter_sets(b, |id| sets.video(id).map(Into::into))?;
+                if let Some((vps_id, sps_id)) = active.base(layers)
+                    && let Some(sps) = sets
+                        .sequences()
+                        .find(|s| s.sps.sps_id == sps_id && s.sps.vps_id == vps_id)
+                {
+                    timing = TimingLayout::from_sps(sps);
+                    poc_bits = Some(sps.poc_lsb_bits);
+                }
+                if layers.is_none() && active.active_sps.len() > 1 {
+                    // A VPS is needed to delimit the layer-dependent tail.
+                    return Ok(SeiSyntax::Prefix(Payload::ActiveParameterSets(active)));
+                }
+                Payload::ActiveParameterSets(active)
+            }
+            TIME_CODE => Payload::TimeCode(time_code(b)?),
+            _ => return Ok(SeiSyntax::Opaque),
+        };
+        Ok(SeiSyntax::Known(payload))
+    }
 }
 
 impl ActiveParameterSets {
     fn base(&self, layers: Option<timing::Layers>) -> Option<(HevcVpsId, HevcSpsId)> {
-        // D.3.21 binds entry zero only to an internal, available base. For
-        // a standalone SPS/PPS capture keep the single-entry inference.
+        // D.3.21 binds the first entry to an internal, available base. An
+        // isolated SPS/PPS capture can only infer a single-entry selection.
         let usable = match layers {
             Some(l) => l.internal && l.available,
-            None => self.active_seq_parameter_set_id[1].is_none(),
+            None => self.active_sps.len() == 1,
         };
         usable.then_some((
             self.active_video_parameter_set_id,
-            self.active_seq_parameter_set_id[0]?,
+            self.active_sps.first()?.active_seq_parameter_set_id,
         ))
     }
 }
@@ -349,173 +418,231 @@ fn active_parameter_sets(
     let f = ActiveParameterSets::F;
     let vps = HevcVpsId::from_4bits(b.u8_bits(f.active_video_parameter_set_id, 4)?);
     let layers = lookup(vps);
-    let mut active = ActiveParameterSets {
-        active_video_parameter_set_id: vps,
-        self_contained_cvs_flag: b.bit(f.self_contained_cvs_flag)?,
-        no_parameter_set_update_flag: b.bit(f.no_parameter_set_update_flag)?,
-        active_seq_parameter_set_id: [None; MAX_ACTIVE_SPS],
-        layer_sps_idx: [None; timing::MAX_LAYERS],
-    };
+    let self_contained_cvs_flag = b.bit(f.self_contained_cvs_flag)?;
+    let no_parameter_set_update_flag = b.bit(f.no_parameter_set_update_flag)?;
     // D.3.21 also caps the list by the SPSs referenced by this AU.
     // F.3.1 allows at most one picture per layer, and §7.4.7.1 requires
     // one slice_pic_parameter_set_id across that picture. The VPS layer
     // count (§7.4.3.1) is therefore an upper bound, not a required count.
-    let limit = (MAX_ACTIVE_SPS - 1) as u64;
+    const MAX_SPS_ID: u64 = 15;
     let last = ue(
         b,
         f.num_sps_ids_minus1,
-        layers.map_or(limit, |l| limit.min(l.last.into())),
+        layers.map_or(MAX_SPS_ID, |l| MAX_SPS_ID.min(l.last.into())),
     )?;
+    let mut active_sps = Vec::with_capacity(last as usize + 1);
     for i in 0..=last {
-        let id = b.scope_indexed(f.active_sps, i as u32, |b| {
-            b.try_map_ue(f.active_seq_parameter_set_id, |v| {
-                HevcSpsId::try_from_u64(v)
-                    .map_err(|_| WireCodecError::InvalidData("HEVC active SPS ID out of range"))
-            })
-        })?;
-        active.active_seq_parameter_set_id[i as usize] = Some(id);
+        active_sps.push(
+            b.scope_indexed(f.active_sps, i as u32, |b| -> WireCodecResult<_> {
+                let active_seq_parameter_set_id =
+                    sps_id(b, ActiveSequence::F.active_seq_parameter_set_id)?;
+                Ok(ActiveSequence {
+                    active_seq_parameter_set_id,
+                })
+            })?,
+        );
     }
+    let mut layer_sps_idx = Vec::new();
     if let Some(layers) = layers {
+        if layers.internal {
+            layer_sps_idx.push(None);
+        }
         for i in u8::from(layers.internal)..=layers.last {
             let index = b.scope_indexed(f.layer, i.into(), |b| ue(b, f.layer_sps_idx, last))?;
-            active.layer_sps_idx[usize::from(i)] = Some(index as u8);
+            layer_sps_idx.push(Some(index as u8));
         }
     }
-    Ok((active, layers))
+    Ok((
+        ActiveParameterSets {
+            active_video_parameter_set_id: vps,
+            self_contained_cvs_flag,
+            no_parameter_set_update_flag,
+            active_sps,
+            layer_sps_idx,
+        },
+        layers,
+    ))
 }
 
-fn bounded(b: &mut SeiReader<'_>, field: FieldSpec, width: u32, max: u64) -> WireCodecResult<()> {
-    b.try_map_bits(field, width, |v| {
-        (v <= max)
-            .then_some(())
-            .ok_or(WireCodecError::InvalidData("HEVC SEI field out of range"))
-    })
-}
-
-fn time_code(b: &mut SeiReader<'_>) -> WireCodecResult<()> {
-    let f = Sei::F;
+fn time_code(b: &mut SeiReader<'_>) -> WireCodecResult<TimeCode> {
+    let f = TimeCode::F;
     let count = b.try_map_bits(f.num_clock_ts, 2, |n| {
         (n != 0)
             .then_some(n as u32)
             .ok_or(WireCodecError::InvalidData("zero HEVC clock count"))
     })?;
+    let mut clock_timestamp = Vec::with_capacity(count as usize);
     for i in 0..count {
-        b.scope_indexed(f.clock_timestamp, i, |b| -> WireCodecResult<()> {
-            if !b.bit(f.clock_timestamp_flag)? {
-                return Ok(());
-            }
-            b.bit(f.units_field_based_flag)?;
-            bounded(b, f.counting_type, 5, 6)?;
-            let full = b.bit(f.full_timestamp_flag)?;
-            b.bit(f.discontinuity_flag)?;
-            b.bit(f.cnt_dropped_flag)?;
-            b.bits(f.n_frames, 9)?;
-            if full || b.bit(f.seconds_flag)? {
-                bounded(b, f.seconds_value, 6, 59)?;
-                if full || b.bit(f.minutes_flag)? {
-                    bounded(b, f.minutes_value, 6, 59)?;
-                    if full || b.bit(f.hours_flag)? {
-                        bounded(b, f.hours_value, 5, 23)?;
-                    }
+        clock_timestamp.push(
+            b.scope_indexed(f.clock_timestamp, i, |b| -> WireCodecResult<_> {
+                if !b.bit(f.clock_timestamp_flag)? {
+                    return Ok(None);
                 }
-            }
-            let bits = b.u32_bits(f.time_offset_length, 5)?;
-            if bits > 0 {
-                b.signed_bits(f.time_offset_value, bits)?;
-            }
-            Ok(())
-        })?;
+                let entry = ClockTimestamp::F;
+                let units_field_based_flag = b.bit(entry.units_field_based_flag)?;
+                let time = ClockTime::read_hevc(b)?;
+                let time_offset_length = b.u8_bits(entry.time_offset_length, 5)?;
+                let time_offset_value = if time_offset_length > 0 {
+                    Some(b.signed_bits(entry.time_offset_value, time_offset_length.into())? as i32)
+                } else {
+                    None
+                };
+                Ok(Some(ClockTimestamp {
+                    units_field_based_flag,
+                    time,
+                    time_offset_length,
+                    time_offset_value,
+                }))
+            })?,
+        );
     }
-    Ok(())
+    Ok(TimeCode { clock_timestamp })
 }
 
-fn buffering_sps(b: &mut SeiReader<'_>) -> WireCodecResult<u8> {
-    Ok(ue(b, Sei::F.bp_seq_parameter_set_id, 15)? as u8)
+fn nonzero_delay(b: &mut SeiReader<'_>, field: FieldSpec, width: u32) -> WireCodecResult<u32> {
+    b.try_map_bits(field, width, |n| {
+        (n != 0)
+            .then_some(n as u32)
+            .ok_or(WireCodecError::InvalidData(
+                "zero initial CPB removal delay",
+            ))
+    })
 }
 
-fn buffering_period(b: &mut SeiReader<'_>, hrd: Hrd, budget: &mut u64) -> WireCodecResult<()> {
+fn sps_id(b: &mut SeiReader<'_>, field: FieldSpec) -> WireCodecResult<HevcSpsId> {
+    b.try_map_ue(field, |v| {
+        HevcSpsId::try_from_u64(v)
+            .map_err(|_| WireCodecError::InvalidData("HEVC SEI SPS ID out of range"))
+    })
+}
+
+fn buffering_sps(b: &mut SeiReader<'_>) -> WireCodecResult<HevcSpsId> {
+    sps_id(b, BufferingPeriod::F.bp_seq_parameter_set_id)
+}
+
+fn buffering_period(
+    b: &mut SeiReader<'_>,
+    hrd: SeiHrd,
+    unit_budget: &mut u64,
+) -> WireCodecResult<PeriodParameters> {
     let schedules = u64::from(hrd.cpb_count)
         * (u64::from(hrd.nal_hrd_parameters_present_flag)
             + u64::from(hrd.vcl_hrd_parameters_present_flag));
-    *budget = budget
-        .checked_sub(schedules)
-        .ok_or(WireCodecError::InvalidData(
+    if schedules > *unit_budget {
+        return Err(WireCodecError::InvalidData(
             "HEVC CPB inspection limit exceeded",
-        ))?;
-    let f = Sei::F;
+        ));
+    }
+    *unit_budget -= schedules;
+    let f = PeriodParameters::F;
     let sub_pic = hrd.delays.sub_pic.is_some();
     let irap = !sub_pic && b.bit(f.irap_cpb_params_present_flag)?;
-    if irap {
-        b.bits(f.cpb_delay_offset, hrd.delays.au_bits)?;
-        b.bits(f.dpb_delay_offset, hrd.delays.dpb_bits)?;
-    }
-    b.bit(f.concatenation_flag)?;
-    b.bits(f.au_cpb_removal_delay_delta_minus1, hrd.delays.au_bits)?;
-    for (present, scope, delay, offset, alt_delay, alt_offset) in [
+    let (cpb_delay_offset, dpb_delay_offset) = if irap {
         (
-            hrd.nal_hrd_parameters_present_flag,
-            f.nal_cpb,
-            f.nal_initial_cpb_removal_delay,
-            f.nal_initial_cpb_removal_offset,
-            f.nal_initial_alt_cpb_removal_delay,
-            f.nal_initial_alt_cpb_removal_offset,
-        ),
-        (
-            hrd.vcl_hrd_parameters_present_flag,
-            f.vcl_cpb,
-            f.vcl_initial_cpb_removal_delay,
-            f.vcl_initial_cpb_removal_offset,
-            f.vcl_initial_alt_cpb_removal_delay,
-            f.vcl_initial_alt_cpb_removal_offset,
-        ),
-    ] {
-        if present {
-            for i in 0..hrd.cpb_count {
-                b.scope_indexed(scope, i, |b| -> WireCodecResult<()> {
-                    for (delay, offset) in [(delay, offset), (alt_delay, alt_offset)]
-                        .into_iter()
-                        .take(if irap || sub_pic { 2 } else { 1 })
-                    {
-                        b.try_map_bits(delay, hrd.initial_bits, |n| {
-                            (n != 0).then_some(n).ok_or(WireCodecError::InvalidData(
-                                "zero initial CPB removal delay",
-                            ))
-                        })?;
-                        b.bits(offset, hrd.initial_bits)?;
-                    }
-                    Ok(())
-                })?;
-            }
-        }
-    }
-    if b.more_rbsp_data() {
-        b.bit(f.use_alt_cpb_params_flag)?;
-    }
-    Ok(())
+            Some(b.u32_bits(f.cpb_delay_offset, hrd.delays.au_bits)?),
+            Some(b.u32_bits(f.dpb_delay_offset, hrd.delays.dpb_bits)?),
+        )
+    } else {
+        (None, None)
+    };
+    let concatenation_flag = b.bit(f.concatenation_flag)?;
+    let au_cpb_removal_delay_delta_minus1 =
+        b.u32_bits(f.au_cpb_removal_delay_delta_minus1, hrd.delays.au_bits)?;
+    let alt = irap || sub_pic;
+    let width = hrd.initial_bits;
+    let nal_cpb = if hrd.nal_hrd_parameters_present_flag {
+        let entry = NalCpb::F;
+        (0..hrd.cpb_count)
+            .map(|i| {
+                b.scope_indexed(f.nal_cpb, i, |b| -> WireCodecResult<_> {
+                    Ok(NalCpb {
+                        nal_initial_cpb_removal_delay: nonzero_delay(
+                            b,
+                            entry.nal_initial_cpb_removal_delay,
+                            width,
+                        )?,
+                        nal_initial_cpb_removal_offset: b
+                            .u32_bits(entry.nal_initial_cpb_removal_offset, width)?,
+                        nal_initial_alt_cpb_removal_delay: alt
+                            .then(|| {
+                                nonzero_delay(b, entry.nal_initial_alt_cpb_removal_delay, width)
+                            })
+                            .transpose()?,
+                        nal_initial_alt_cpb_removal_offset: alt
+                            .then(|| b.u32_bits(entry.nal_initial_alt_cpb_removal_offset, width))
+                            .transpose()?,
+                    })
+                })
+            })
+            .collect::<WireCodecResult<Vec<_>>>()?
+    } else {
+        Vec::new()
+    };
+    let vcl_cpb = if hrd.vcl_hrd_parameters_present_flag {
+        let entry = VclCpb::F;
+        (0..hrd.cpb_count)
+            .map(|i| {
+                b.scope_indexed(f.vcl_cpb, i, |b| -> WireCodecResult<_> {
+                    Ok(VclCpb {
+                        vcl_initial_cpb_removal_delay: nonzero_delay(
+                            b,
+                            entry.vcl_initial_cpb_removal_delay,
+                            width,
+                        )?,
+                        vcl_initial_cpb_removal_offset: b
+                            .u32_bits(entry.vcl_initial_cpb_removal_offset, width)?,
+                        vcl_initial_alt_cpb_removal_delay: alt
+                            .then(|| {
+                                nonzero_delay(b, entry.vcl_initial_alt_cpb_removal_delay, width)
+                            })
+                            .transpose()?,
+                        vcl_initial_alt_cpb_removal_offset: alt
+                            .then(|| b.u32_bits(entry.vcl_initial_alt_cpb_removal_offset, width))
+                            .transpose()?,
+                    })
+                })
+            })
+            .collect::<WireCodecResult<Vec<_>>>()?
+    } else {
+        Vec::new()
+    };
+    let use_alt_cpb_params_flag = b
+        .more_rbsp_data()
+        .then(|| b.bit(f.use_alt_cpb_params_flag))
+        .transpose()?;
+    Ok(PeriodParameters {
+        cpb_delay_offset,
+        dpb_delay_offset,
+        concatenation_flag,
+        au_cpb_removal_delay_delta_minus1,
+        nal_cpb,
+        vcl_cpb,
+        use_alt_cpb_params_flag,
+    })
 }
 
 fn pic_timing(
     b: &mut SeiReader<'_>,
-    layout: PictureTiming,
+    layout: TimingLayout,
     unit_budget: &mut u64,
-) -> WireCodecResult<Option<timing::LocatedInfo>> {
-    let f = Sei::F;
-    let info = layout
-        .frame_info
-        .then(|| timing::LocatedInfo::read(b))
-        .transpose()?;
+) -> WireCodecResult<PictureTiming> {
+    let f = PictureTiming::F;
+    let mut out = PictureTiming::default();
+    if layout.frame_info {
+        out.frame_field_info = Some(timing::LocatedInfo::read(b)?);
+    }
     let Some(delays) = layout.delays else {
-        return Ok(info);
+        return Ok(out);
     };
-    b.bits(f.au_cpb_removal_delay_minus1, delays.au_bits)?;
-    b.bits(f.pic_dpb_output_delay, delays.dpb_bits)?;
-    let Some(sub) = delays.sub_pic else {
-        return Ok(info);
-    };
-    b.bits(f.pic_dpb_output_du_delay, sub.dpb_delay_du_bits)?;
-    if sub.in_pic_timing {
+    out.au_cpb_removal_delay_minus1 =
+        Some(b.u32_bits(f.au_cpb_removal_delay_minus1, delays.au_bits)?);
+    out.pic_dpb_output_delay = Some(b.u32_bits(f.pic_dpb_output_delay, delays.dpb_bits)?);
+    if let Some(bits) = delays.dpb_delay_du_bits {
+        out.pic_dpb_output_du_delay = Some(b.u32_bits(f.pic_dpb_output_du_delay, bits)?);
+    }
+    if let Some(units) = delays.decoding_units {
         let last = b.try_map_ue(f.num_decoding_units_minus1, |v| {
-            if v >= layout.max_units || v >= *unit_budget {
+            if v >= units.max_units || v >= *unit_budget {
                 return Err(WireCodecError::InvalidData(
                     "HEVC decoding unit count exceeds picture or inspection limit",
                 ));
@@ -525,30 +652,43 @@ fn pic_timing(
         *unit_budget -= u64::from(last) + 1;
         let common_delay = b.bit(f.du_common_cpb_removal_delay_flag)?;
         if common_delay {
-            b.bits(
+            out.du_common_cpb_removal_delay_increment_minus1 = Some(b.u32_bits(
                 f.du_common_cpb_removal_delay_increment_minus1,
-                sub.du_increment_bits,
-            )?;
+                units.increment_bits,
+            )?);
         }
+        let entry = PictureDecodingUnit::F;
         for i in 0..=last {
-            b.scope_indexed(f.decoding_unit, i, |b| -> WireCodecResult<()> {
-                ue(b, f.num_nalus_in_du_minus1, u64::from(u32::MAX) - 1)?;
-                if !common_delay && i < last {
-                    b.bits(
-                        f.du_cpb_removal_delay_increment_minus1,
-                        sub.du_increment_bits,
-                    )?;
-                }
-                Ok(())
-            })?;
+            out.decoding_unit.push(b.scope_indexed(
+                f.decoding_unit,
+                i,
+                |b| -> WireCodecResult<_> {
+                    let num_nalus_in_du_minus1 =
+                        ue(b, entry.num_nalus_in_du_minus1, u64::from(u32::MAX) - 1)? as u32;
+                    let du_cpb_removal_delay_increment_minus1 = if !common_delay && i < last {
+                        Some(b.u32_bits(
+                            entry.du_cpb_removal_delay_increment_minus1,
+                            units.increment_bits,
+                        )?)
+                    } else {
+                        None
+                    };
+                    Ok(PictureDecodingUnit {
+                        num_nalus_in_du_minus1,
+                        du_cpb_removal_delay_increment_minus1,
+                    })
+                },
+            )?);
         }
     }
-    Ok(info)
+    Ok(out)
 }
 
 #[cfg(test)]
 mod tests {
-    use tokio_util::bytes::Bytes;
+    use bytes::Bytes;
+    use codec_h26x::SeiData;
+    use wire_codec::SyntaxTree;
     use wire_codec::{
         BitPos, BitWrite, MsbBitWriter, NodeStatus, SyntaxNode, SyntaxValue, WireInspect,
         WireInspectWith, ebsp::rbsp_vec_to_ebsp_bytes,
@@ -557,7 +697,8 @@ mod tests {
     use super::*;
     use crate::{
         nalu::HevcNalUnit,
-        ptl::{HevcProfileTierLevel, HevcSubLayerCountMinus1},
+        ptl::{HevcProfileTierLevel, HevcRbspProfileTierLevel, HevcSubLayer},
+        vui::SubPicture,
     };
 
     fn field<'a>(tree: &'a SyntaxTree, path: &str) -> &'a SyntaxNode {
@@ -565,20 +706,44 @@ mod tests {
             .unwrap_or_else(|| panic!("missing {path} in {tree}"))
     }
 
-    // Two temporal layers. The first has two schedules per HRD, the second
-    // infers one from low_delay_hrd_flag. Toggling the AU delay width lets
-    // this fixture exercise ambiguous SPS selections.
+    const SUB_PIC: SubPicture = SubPicture {
+        tick_divisor_minus2: 2,
+        du_increment_bits: 3,
+        in_pic_timing: true,
+        dpb_delay_du_bits: 4,
+    };
+
     fn sps(id: u64, au_bits: u64, count_minus1: u64) -> Bytes {
-        sequence(id, false, Some((au_bits, count_minus1)))
+        sps_with_sub_pic(id, au_bits, count_minus1, 64, SUB_PIC)
     }
 
-    fn sequence(id: u64, field_sequence: bool, hrd: Option<(u64, u64)>) -> Bytes {
+    // Two temporal layers. The first has two schedules per HRD, the second
+    // infers one from low_delay_hrd_flag.
+    fn sps_with_sub_pic(
+        id: u64,
+        au_bits: u64,
+        count_minus1: u64,
+        width: u64,
+        sub: SubPicture,
+    ) -> Bytes {
+        synthetic_sps(id, width, false, Some((au_bits, count_minus1, sub)))
+    }
+
+    fn synthetic_sps(
+        id: u64,
+        width: u64,
+        field_sequence: bool,
+        hrd: Option<(u64, u64, SubPicture)>,
+    ) -> Bytes {
         let mut b = MsbBitWriter::new();
         b.write_bits(8, 3).unwrap(); // VPS 0, two temporal layers, nested
-        HevcProfileTierLevel::default()
-            .write_rbsp(&mut b, HevcSubLayerCountMinus1::try_new(1).unwrap())
-            .unwrap();
-        for value in [id, 1, 64, 64] {
+        HevcRbspProfileTierLevel::try_new(
+            HevcProfileTierLevel::default(),
+            vec![HevcSubLayer::default()],
+        )
+        .unwrap()
+        .write_rbsp(&mut b);
+        for value in [id, 1, width, 64] {
             b.write_ue(value).unwrap();
         }
         b.write_bit(false); // no crop
@@ -597,15 +762,17 @@ mod tests {
         b.write_bit(true); // frame info
         b.write_bit(false); // no default display window
         b.write_bit(hrd.is_some());
-        if let Some((au_bits, count_minus1)) = hrd {
+        if let Some((au_bits, count_minus1, sub)) = hrd {
             b.write_bits(32, 1001).unwrap();
             b.write_bits(32, 30000).unwrap();
             b.write_bits(2, 1).unwrap(); // no POC timing, HRD present
             b.write_bits(3, 7).unwrap(); // NAL and VCL HRD, sub-picture
-            b.write_bits(8, 2).unwrap();
-            b.write_bits(5, 2).unwrap(); // 3-bit DU increment
-            b.write_bit(true); // DU info in pic_timing
-            b.write_bits(5, 3).unwrap(); // 4-bit DU delay
+            b.write_bits(8, u64::from(sub.tick_divisor_minus2)).unwrap();
+            b.write_bits(5, u64::from(sub.du_increment_bits - 1))
+                .unwrap();
+            b.write_bit(sub.in_pic_timing);
+            b.write_bits(5, u64::from(sub.dpb_delay_du_bits - 1))
+                .unwrap();
             b.write_bits(12, 0).unwrap(); // three scales
             for bits in [6, au_bits, 5] {
                 b.write_bits(5, bits - 1).unwrap();
@@ -656,20 +823,39 @@ mod tests {
         b.into_vec()
     }
 
-    fn prefix_body(messages: &[(u8, &[u8])]) -> Bytes {
+    fn body(messages: &[(u8, &[u8])]) -> Vec<u8> {
         let mut body = Vec::new();
         for &(kind, payload) in messages {
             body.extend([kind, payload.len() as u8]);
             body.extend_from_slice(payload);
         }
         body.push(0x80);
-        rbsp_vec_to_ebsp_bytes(body)
+        rbsp_vec_to_ebsp_bytes(body).to_vec()
     }
 
     fn prefix(sets: &HevcParameterSets, messages: &[(u8, &[u8])]) -> SyntaxTree {
+        let bytes = body(messages);
         let mut raw = vec![0x4e, 1];
-        raw.extend_from_slice(&prefix_body(messages));
+        raw.extend_from_slice(&bytes);
+        let traced = inspect(&bytes, sets);
+        let plain = decode(&bytes, sets);
+        match (plain, traced.parsed) {
+            (Ok(a), Ok(b)) => assert_eq!(a, b),
+            (Err(a), Err(b)) => assert_eq!(a.to_string(), b.to_string()),
+            other => panic!("inconsistent prefix parsing: {other:?}"),
+        }
         HevcNalUnit::inspect_slice_with(&raw, sets).tree
+    }
+
+    fn check_selected_sps(sets: &HevcParameterSets, raw: &[u8]) {
+        for sps in sets.sequences() {
+            let read = timing::TimingContext::from_sps(sps, None).read_prefix(raw, &mut || false);
+            if sps.sps.sps_id.get() == 1 {
+                assert!(read.unwrap().is_some());
+            } else {
+                assert!(read.is_err());
+            }
+        }
     }
 
     #[test]
@@ -677,7 +863,7 @@ mod tests {
         use timing::{FrameFieldInfo, PictureStructure, SourceScanType, TimingContext};
         use wire_codec::{BitHit, FieldRole};
 
-        let config = sequence(0, true, Some((8, 1)));
+        let config = synthetic_sps(0, 64, true, Some((8, 1, SUB_PIC)));
         let sps_tree = HevcNalUnit::inspect_bytes(config.clone()).tree;
         let flag = field(&sps_tree, "field_seq_flag");
         assert_eq!(flag.role(), FieldRole::Stored);
@@ -703,6 +889,11 @@ mod tests {
                 duplicate_flag: true,
             }
         );
+        let plain = decode(&ebsp, &sets).unwrap();
+        let SeiData::Codec(Payload::PictureTiming(parsed)) = &plain.messages[1].data else {
+            panic!()
+        };
+        assert_eq!(parsed.frame_field_info, Some(found));
         assert_eq!(found.span.start, BitPos::from_byte(9));
         assert_eq!(found.span.end, BitPos::new(9, 7));
         let tree = prefix(&sets, &[(200, &[0, 0, 1, 0x55]), (1, &payload)]);
@@ -743,7 +934,7 @@ mod tests {
         use timing::{PictureStructure, SourceScanType, TimingContext};
 
         let mut sets = HevcParameterSets::default();
-        assert!(sets.observe_bytes(sequence(0, false, None)));
+        assert!(sets.observe_bytes(synthetic_sps(0, 64, false, None)));
         let context = TimingContext::from_sps(sets.sequences().next().unwrap(), None);
         assert!(!context.field_sequence());
         let read = |data: &[u8]| context.read_prefix(data, &mut || false);
@@ -786,8 +977,101 @@ mod tests {
     }
 
     #[test]
+    fn active_sets_use_the_embedded_base_and_consume_layer_indices() {
+        use crate::params::{HevcMaxLayersMinus1, HevcVps};
+        use wire_codec::WireEncode;
+
+        let vps = HevcVps {
+            max_layers_minus1: HevcMaxLayersMinus1::try_new(1).unwrap(),
+            ..Default::default()
+        };
+        let mut sets = HevcParameterSets::default();
+        assert!(sets.observe_bytes(vps.to_nalu().encode_to_bytes().unwrap()));
+        assert!(sets.observe_bytes(synthetic_sps(0, 64, true, None)));
+        assert!(sets.observe_bytes(sps(1, 8, 1)));
+        // VPS 0, both flags, two entries (0, 1), layer_sps_idx[1] = 1.
+        // The last ue(v) ends on the byte boundary without a padding bit.
+        let messages = [(129, [0x0d, 0x52].as_slice()), (1, [0x11].as_slice())];
+        let raw = body(&messages);
+        let parsed = decode(&raw, &sets).unwrap();
+        let SeiData::Codec(Payload::ActiveParameterSets(active)) = &parsed.messages[0].data else {
+            panic!()
+        };
+        assert_eq!(active.layer_sps_idx, [None, Some(1)]);
+        let tree = prefix(&sets, &messages);
+        assert!(tree.diagnostics.is_empty(), "{tree}");
+        let map = field(&tree, "layer[1].layer_sps_idx");
+        assert_eq!(map.value, SyntaxValue::UInt(1));
+        assert_eq!(map.span.start, BitPos::new(5, 5));
+        assert_eq!(map.span.effective_bits, 3);
+        assert_eq!(field(&tree, "pic_struct").value, SyntaxValue::UInt(1));
+        for sequence in sets.sequences() {
+            let context = timing::TimingContext::from_sps(sequence, Some((&vps).into()));
+            let read = context.read_prefix(&raw, &mut || false);
+            if sequence.sps.sps_id == HevcSpsId::ZERO {
+                assert_eq!(
+                    read.unwrap().unwrap().info.pic_struct,
+                    timing::PictureStructure::Top
+                );
+                // Three IDs [0, 1, 2] cannot be referenced by the two
+                // pictures at most in this VPS. layer_sps_idx[1] = 2 is
+                // otherwise a valid index into that list.
+                let over = [(129, [0x0d, 0xd3, 0x70].as_slice()), (1, [0x11].as_slice())];
+                assert!(context.read_prefix(&body(&over), &mut || false).is_err());
+                assert_eq!(
+                    field(&prefix(&sets, &over), "num_sps_ids_minus1").status,
+                    NodeStatus::Invalid
+                );
+                // 011 is index two, outside the signalled list.
+                let invalid = [(129, [0x0d, 0x53].as_slice()), (1, [0x11].as_slice())];
+                assert!(context.read_prefix(&body(&invalid), &mut || false).is_err());
+                assert!(!prefix(&sets, &invalid).diagnostics.is_empty());
+                assert!(
+                    context
+                        .read_prefix(&body(&[(129, &[0x0d])]), &mut || false)
+                        .is_err()
+                );
+            } else {
+                assert!(read.is_err());
+            }
+        }
+    }
+
+    #[test]
     fn vui_traces_both_hrds_and_bounds_schedule_counts() {
-        let tree = HevcNalUnit::inspect_bytes(sps(0, 8, 1)).tree;
+        let bytes = sps(0, 8, 1);
+        let mut sets = HevcParameterSets::default();
+        assert!(sets.observe_bytes(bytes.clone()));
+        let vui = sets.vui(crate::params::HevcSpsId::ZERO).unwrap();
+        let hrd = vui
+            .timing
+            .as_ref()
+            .unwrap()
+            .hrd_parameters
+            .as_ref()
+            .unwrap();
+        assert_eq!(vui.sei_hrd().unwrap().cpb_count, 2);
+        assert_eq!(hrd.sub_layer.len(), 2);
+        assert_eq!(
+            hrd.common
+                .unwrap()
+                .delays
+                .sub_pic
+                .unwrap()
+                .tick_divisor_minus2,
+            2
+        );
+        assert_eq!(
+            hrd.sub_layer[0].vcl_sub_layer_hrd_parameters[1]
+                .decoding_unit
+                .unwrap()
+                .bit_rate_du_value_minus1,
+            1
+        );
+        assert_eq!(hrd.sub_layer[1].nal_sub_layer_hrd_parameters.len(), 1);
+        assert!(hrd.sub_layer[1].nal_sub_layer_hrd_parameters[0].cbr_flag);
+        assert_eq!(hrd.sub_layer[1].low_delay_hrd_flag, Some(true));
+        let tree = HevcNalUnit::inspect_bytes(bytes).tree;
         assert!(tree.diagnostics.is_empty(), "{tree}");
         assert_eq!(
             field(&tree, "vui_parameters.vui_time_scale").value,
@@ -814,6 +1098,99 @@ mod tests {
         assert!(!HevcParameterSets::default().observe_bytes(invalid.clone()));
         let bad = HevcNalUnit::inspect_bytes(invalid).tree;
         assert_eq!(field(&bad, "cpb_cnt_minus1").status, NodeStatus::Invalid);
+    }
+
+    #[test]
+    fn picture_timing_ignores_the_clock_divisor_and_inactive_du_fields() {
+        let pt = picture(1, false);
+        for in_pic_timing in [true, false] {
+            let mut sets = HevcParameterSets::default();
+            for id in [0u8, 1] {
+                // A different DU increment width and CTB bound matter only
+                // when the decoding-unit table is present in this SEI.
+                let inactive = !in_pic_timing && id == 1;
+                let sub = SubPicture {
+                    tick_divisor_minus2: 2 + id,
+                    du_increment_bits: if inactive { 5 } else { 3 },
+                    in_pic_timing,
+                    ..SUB_PIC
+                };
+                let width = if inactive { 96 } else { 64 };
+                assert!(sets.observe_bytes(sps_with_sub_pic(id.into(), 8, 1, width, sub)));
+                let vui = sets
+                    .vui(crate::params::HevcSpsId::try_new(id).unwrap())
+                    .unwrap();
+                assert_eq!(vui.sei_hrd().unwrap().delays.sub_pic, Some(sub));
+            }
+            // 7 frame-info bits and 8 + 5 + 4 delay bits precede the DU table.
+            let payload = if in_pic_timing { &pt[..] } else { &pt[..3] };
+            let raw = body(&[(1, payload)]);
+            let parsed = decode(&raw, &sets).unwrap();
+            let report = inspect(&raw, &sets);
+            assert_eq!(report.parsed.unwrap(), parsed);
+            assert!(report.tree.diagnostics.is_empty(), "{}", report.tree);
+            let SeiData::Codec(Payload::PictureTiming(timing)) = &parsed.messages[0].data else {
+                panic!("identical picture timing syntax must be decoded")
+            };
+            assert_eq!(timing.pic_dpb_output_du_delay, Some(9));
+            assert_eq!(
+                timing.decoding_unit.len(),
+                if in_pic_timing { 2 } else { 0 }
+            );
+            let delay = field(&report.tree, "pic_dpb_output_du_delay");
+            assert_eq!(delay.value, SyntaxValue::UInt(9));
+            assert_eq!(delay.span.start, BitPos::new(4, 4));
+            assert_eq!(delay.span.effective_bits, 4);
+            assert_eq!(
+                report.tree.node_at_bit(BitPos::new(4, 7)),
+                wire_codec::BitHit::Node(delay.id)
+            );
+        }
+    }
+
+    #[test]
+    fn picture_timing_stays_opaque_for_ambiguous_du_syntax_or_bounds() {
+        let raw = body(&[(1, &picture(1, false))]);
+        let mut sets = HevcParameterSets::default();
+        assert!(sets.observe_bytes(sps(0, 8, 1)));
+        for (width, sub) in [
+            (
+                64,
+                SubPicture {
+                    du_increment_bits: 5,
+                    ..SUB_PIC
+                },
+            ),
+            (
+                64,
+                SubPicture {
+                    dpb_delay_du_bits: 5,
+                    ..SUB_PIC
+                },
+            ),
+            (
+                64,
+                SubPicture {
+                    in_pic_timing: false,
+                    ..SUB_PIC
+                },
+            ),
+            (96, SUB_PIC),
+        ] {
+            assert!(sets.observe_bytes(sps_with_sub_pic(1, 8, 1, width, sub)));
+            let parsed = decode(&raw, &sets).unwrap();
+            let report = inspect(&raw, &sets);
+            assert_eq!(report.parsed.unwrap(), parsed);
+            assert!(matches!(parsed.messages[0].data, SeiData::Opaque));
+            assert_eq!(parsed.messages[0].interpreted_bits, 0);
+            assert!(report.tree.find_by_path("payload_bytes").is_some());
+            assert!(
+                report
+                    .tree
+                    .find_by_path("pic_dpb_output_du_delay")
+                    .is_none()
+            );
+        }
     }
 
     #[test]
@@ -855,19 +1232,33 @@ mod tests {
         }
         bp.write_bit(true); // use_alt_cpb_params_flag
         bp.write_rbsp_trailing_bits();
-        let bp = bp.into_vec();
-        let pt = picture(1, true);
-        let messages = [(0, bp.as_slice()), (1, pt.as_slice())];
+        let period = bp.into_vec();
+        let common = picture(1, true);
+        let messages = [(0, period.as_slice()), (1, &common)];
+        let raw = body(&messages);
+        check_selected_sps(&sets, &raw);
+        let parsed = decode(&raw, &sets).unwrap();
+        let SeiData::Codec(Payload::BufferingPeriod(bp)) = &parsed.messages[0].data else {
+            panic!()
+        };
+        assert_eq!(bp.bp_seq_parameter_set_id.get(), 1);
+        let cpb = bp.parameters.as_ref().unwrap();
+        assert_eq!(cpb.nal_cpb.len(), 2);
+        assert_eq!(cpb.nal_cpb[1].nal_initial_alt_cpb_removal_delay, Some(7));
+        assert_eq!(cpb.vcl_cpb[1].vcl_initial_alt_cpb_removal_offset, Some(16));
+        assert_eq!(cpb.use_alt_cpb_params_flag, Some(true));
+        let SeiData::Codec(Payload::PictureTiming(timing)) = &parsed.messages[1].data else {
+            panic!()
+        };
+        assert_eq!(timing.du_common_cpb_removal_delay_increment_minus1, Some(5));
+        assert_eq!(timing.decoding_unit[1].num_nalus_in_du_minus1, 2);
+        assert!(
+            timing
+                .decoding_unit
+                .iter()
+                .all(|du| du.du_cpb_removal_delay_increment_minus1.is_none())
+        );
         let tree = prefix(&sets, &messages);
-        let body = prefix_body(&messages);
-        for sps in sets.sequences() {
-            let read = timing::TimingContext::from_sps(sps, None).read_prefix(&body, &mut || false);
-            if sps.sps.sps_id.get() == 1 {
-                assert!(read.unwrap().is_some());
-            } else {
-                assert!(read.is_err());
-            }
-        }
         assert!(tree.diagnostics.is_empty(), "{tree}");
         assert_eq!(
             field(&tree, "vcl_cpb[1].vcl_initial_alt_cpb_removal_offset").value,
@@ -940,87 +1331,33 @@ mod tests {
     }
 
     #[test]
-    fn active_sets_use_the_embedded_base_and_consume_layer_indices() {
-        use crate::params::{HevcMaxLayersMinus1, HevcVps};
-        use wire_codec::WireEncode;
-
-        let vps = HevcVps {
-            max_layers_minus1: HevcMaxLayersMinus1::try_new(1).unwrap(),
-            ..Default::default()
-        };
-        let mut sets = HevcParameterSets::default();
-        assert!(sets.observe_bytes(vps.to_nalu().encode_to_bytes().unwrap()));
-        assert!(sets.observe_bytes(sequence(0, true, None)));
-        assert!(sets.observe_bytes(sps(1, 8, 1)));
-        // VPS 0, both flags, two entries (0, 1), layer_sps_idx[1] = 1.
-        // The last ue(v) ends on the byte boundary without a padding bit.
-        let messages = [(129, [0x0d, 0x52].as_slice()), (1, [0x11].as_slice())];
-        let body = prefix_body(&messages);
-        let tree = prefix(&sets, &messages);
-        assert!(tree.diagnostics.is_empty(), "{tree}");
-        let map = field(&tree, "layer[1].layer_sps_idx");
-        assert_eq!(map.value, SyntaxValue::UInt(1));
-        assert_eq!(map.span.start, BitPos::new(5, 5));
-        assert_eq!(map.span.effective_bits, 3);
-        assert_eq!(field(&tree, "pic_struct").value, SyntaxValue::UInt(1));
-        for sequence in sets.sequences() {
-            let context = timing::TimingContext::from_sps(sequence, Some((&vps).into()));
-            let read = context.read_prefix(&body, &mut || false);
-            if sequence.sps.sps_id == HevcSpsId::ZERO {
-                assert_eq!(
-                    read.unwrap().unwrap().info.pic_struct,
-                    timing::PictureStructure::Top
-                );
-                // Three IDs [0, 1, 2] cannot be referenced by the two
-                // pictures at most in this VPS. layer_sps_idx[1] = 2 is
-                // otherwise a valid index into that list.
-                let over = [(129, [0x0d, 0xd3, 0x70].as_slice()), (1, [0x11].as_slice())];
-                assert!(
-                    context
-                        .read_prefix(&prefix_body(&over), &mut || false)
-                        .is_err()
-                );
-                assert_eq!(
-                    field(&prefix(&sets, &over), "num_sps_ids_minus1").status,
-                    NodeStatus::Invalid
-                );
-                // 011 is index two, outside the signalled list.
-                let invalid = [(129, [0x0d, 0x53].as_slice()), (1, [0x11].as_slice())];
-                assert!(
-                    context
-                        .read_prefix(&prefix_body(&invalid), &mut || false)
-                        .is_err()
-                );
-                assert!(!prefix(&sets, &invalid).diagnostics.is_empty());
-                assert!(
-                    context
-                        .read_prefix(&prefix_body(&[(129, &[0x0d])]), &mut || false)
-                        .is_err()
-                );
-            } else {
-                assert!(read.is_err());
-            }
-        }
-    }
-
-    #[test]
     fn active_sets_only_select_one_matching_sequence_within_the_same_prefix() {
         let mut sets = HevcParameterSets::default();
         assert!(sets.observe_bytes(sps(0, 7, 1)));
         assert!(sets.observe_bytes(sps(1, 8, 1)));
         let pt = picture(1, false);
         let selected = [0x0e, 0xa0]; // VPS 0, both flags, SPS 1
-        let messages = [(129, selected.as_slice()), (1, pt.as_slice())];
-        let tree = prefix(&sets, &messages);
-        let body = prefix_body(&messages);
-        for sps in sets.sequences() {
-            let read = timing::TimingContext::from_sps(sps, None).read_prefix(&body, &mut || false);
-            if sps.sps.sps_id.get() == 1 {
-                assert!(read.unwrap().is_some());
-            } else {
-                assert!(read.is_err());
-            }
-        }
+        let raw = body(&[(129, &selected), (1, &pt)]);
+        check_selected_sps(&sets, &raw);
+        let values = decode(&raw, &sets).unwrap();
+        let SeiData::Codec(Payload::ActiveParameterSets(active)) = &values.messages[0].data else {
+            panic!()
+        };
+        assert_eq!(active.active_sps[0].active_seq_parameter_set_id.get(), 1);
+        assert!(active.no_parameter_set_update_flag && active.self_contained_cvs_flag);
+        let SeiData::Codec(Payload::PictureTiming(picture)) = &values.messages[1].data else {
+            panic!()
+        };
+        assert_eq!(picture.du_common_cpb_removal_delay_increment_minus1, None);
+        assert_eq!(
+            picture.decoding_unit[0].du_cpb_removal_delay_increment_minus1,
+            Some(6)
+        );
+        assert_eq!(
+            picture.decoding_unit[1].du_cpb_removal_delay_increment_minus1,
+            None
+        );
+        let tree = prefix(&sets, &[(129, &selected), (1, &pt)]);
         assert!(tree.diagnostics.is_empty(), "{tree}");
         assert_eq!(
             field(&tree, "message[0].payload_type").meaning.as_deref(),
@@ -1071,6 +1408,28 @@ mod tests {
             0xf2, 0x59, 0x67, 0x76, 0xdc, 0xfd, 0xd0, 0, 0x36, 0x60, 0x10,
         ];
         let sets = HevcParameterSets::default();
+        let raw = body(&[(136, &payload)]);
+        let parsed = decode(&raw, &sets).unwrap();
+        let SeiData::Codec(Payload::TimeCode(code)) = &parsed.messages[0].data else {
+            panic!()
+        };
+        let [Some(first), None, Some(last)] = code.clock_timestamp.as_slice() else {
+            panic!()
+        };
+        assert_eq!(first.time.n_frames, 300);
+        assert_eq!(first.time.hours_value, Some(23));
+        assert_eq!(first.time_offset_length, 7);
+        assert_eq!(first.time_offset_value, Some(-9));
+        assert_eq!(last.time.seconds_value, Some(12));
+        assert_eq!(last.time_offset_value, None);
+        for end in 0..raw.len() {
+            let prefix = &raw[..end];
+            let err = decode(prefix, &sets).unwrap_err();
+            assert_eq!(
+                err.to_string(),
+                inspect(prefix, &sets).parsed.unwrap_err().to_string()
+            );
+        }
         let tree = prefix(&sets, &[(136, &payload)]);
         assert!(tree.diagnostics.is_empty(), "{tree}");
         assert_eq!(

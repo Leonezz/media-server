@@ -229,8 +229,19 @@ impl Timeline {
         if audio_sample.is_some() || video_key.is_some() {
             self.applied.first_sample_at.get_or_insert(now);
         }
-        self.tracks.send_replace(self.applied.clone());
         true
+    }
+
+    /// The source installs its versioned view before waking playback waiters.
+    /// A non-primary layer change alone must not wake them.
+    pub(super) fn notify_primary(&self) {
+        self.tracks.send_if_modified(|previous| {
+            if *previous == self.applied {
+                return false;
+            }
+            previous.clone_from(&self.applied);
+            true
+        });
     }
 
     pub(super) fn synthesize_metadata(&mut self) -> Option<&StreamMetadata> {
@@ -323,6 +334,8 @@ mod tests {
         assert!(!rx.has_changed().unwrap());
         let update = timeline.record(&frame(FrameType::KeyFrame), now).unwrap();
         assert!(timeline.commit(update, now));
+        assert!(!rx.has_changed().unwrap());
+        timeline.notify_primary();
         assert!(rx.has_changed().unwrap());
         assert_eq!(
             rx.borrow_and_update().codecs.video,
@@ -330,6 +343,7 @@ mod tests {
         );
         let update = timeline.record(&frame(FrameType::KeyFrame), now).unwrap();
         assert!(!timeline.commit(update, now));
+        timeline.notify_primary();
         assert!(!rx.has_changed().unwrap());
         drop(timeline);
         assert!(rx.has_changed().is_err());

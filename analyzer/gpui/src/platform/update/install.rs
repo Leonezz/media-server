@@ -149,9 +149,11 @@ fn replace_at(exe: &Path, reader: impl Read, checksum: &str, version: &Version) 
 }
 
 fn exchange(staged: &Path, destination: &Path) -> Result<()> {
-    renameat_with(CWD, staged, CWD, destination, RenameFlags::EXCHANGE)
-        .map_err(io::Error::from)
-        .ctx(UpdateError::File, file_context("update.exchange"))?;
+    let exchange = || -> io::Result<()> {
+        renameat_with(CWD, staged, CWD, destination, RenameFlags::EXCHANGE)?;
+        Ok(())
+    };
+    exchange().ctx(UpdateError::File, file_context("update.exchange"))?;
     // The temp directory now owns the old version. The process keeps its
     // mapped executable, and existing analysis sessions continue uninterrupted.
     Ok(())

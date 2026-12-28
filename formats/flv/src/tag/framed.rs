@@ -1,7 +1,6 @@
-use tokio_util::{
-    bytes::BytesMut,
-    codec::{Decoder, Encoder},
-};
+use bytes::BytesMut;
+#[cfg(feature = "framed")]
+use tokio_util::codec::{Decoder, Encoder};
 use wire_codec::FramedWireCodec;
 
 use crate::errors::FLVError;

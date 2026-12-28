@@ -15,7 +15,7 @@ pub(super) const PRORES: Binding = Binding {
     common: None,
     install: install::<Producers<ProRes>>,
     create: create::<Reader>,
-    limit: |_| None,
+    limit: Some(|_| None),
     configuration: None,
     syntax: &[
         Syntax::new(t::PRORES_FRAME, "ProRes", RecordRole::Video, |raw, _| {

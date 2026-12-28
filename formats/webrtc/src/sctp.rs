@@ -2,8 +2,8 @@
 
 use std::borrow::Cow;
 
+use bytes::{Buf, Bytes, BytesMut};
 use thiserror::Error;
-use tokio_util::bytes::{Buf, Bytes, BytesMut};
 use wire_codec::{
     BitCursor, ByteCursor, ByteReader, ByteWriter, InspectLabel, StructSchema, WireCodecError,
     WireDecode, WireEncode, WireInspect, WireSchema,
@@ -56,31 +56,13 @@ pub enum SctpError {
     ChunkTooShort { actual: usize, min: usize },
 }
 
-/// Pure-Rust Castagnoli CRC-32C (RFC 9260 Appendix B, reflected polynomial `0x82F63B78`).
-pub fn crc32c(bytes: &[u8]) -> u32 {
-    let mut crc = !0u32;
-    for &b in bytes {
-        crc ^= u32::from(b);
-        for _ in 0..8 {
-            let mask = (crc & 1).wrapping_neg();
-            crc = (crc >> 1) ^ (0x82F6_3B78 & mask);
-        }
-    }
-    !crc
-}
-
-/// Compute SCTP packet CRC-32C over `raw` with checksum bytes `8..12` treated as zero.
+/// Compute SCTP CRC-32C with the common header checksum treated as zero.
 pub fn compute_sctp_crc32c(raw: &[u8]) -> u32 {
-    let mut crc = !0u32;
-    for (i, &b) in raw.iter().enumerate() {
-        let byte = if (8..12).contains(&i) { 0 } else { b };
-        crc ^= u32::from(byte);
-        for _ in 0..8 {
-            let mask = (crc & 1).wrapping_neg();
-            crc = (crc >> 1) ^ (0x82F6_3B78 & mask);
-        }
-    }
-    !crc
+    const CHECKSUM_LEN: usize = size_of::<u32>();
+    const CHECKSUM_START: usize = SCTP_COMMON_HEADER_LEN - CHECKSUM_LEN;
+    let (prefix, remaining) = raw.split_at(raw.len().min(CHECKSUM_START));
+    let covered = remaining.len().min(CHECKSUM_LEN);
+    wire_codec::crc::crc32c(&[prefix, &[0; CHECKSUM_LEN][..covered], &remaining[covered..]])
 }
 
 /// Redacted wrapper for SCTP state cookies so raw secret MAC bytes never leak in logs or Inspect trees.
@@ -375,6 +357,31 @@ struct SctpChunkFrame {
 }
 
 impl SctpChunk {
+    /// RFC 9260 §§3.3.10.1, 6.5. The cause value is the SID followed by 16 reserved bits.
+    pub fn invalid_stream_error(stream_id: u16) -> Self {
+        const INVALID_STREAM_IDENTIFIER: u16 = 1;
+        Self::Error(Self::fixed_cause(
+            INVALID_STREAM_IDENTIFIER,
+            u32::from(stream_id) << 16,
+        ))
+    }
+
+    /// RFC 9260 §§3.3.10.9, 6.2. A DATA without user bytes aborts the association.
+    pub fn no_user_data_abort(tsn: u32) -> Self {
+        const NO_USER_DATA: u16 = 9;
+        Self::Abort(Self::fixed_cause(NO_USER_DATA, tsn))
+    }
+
+    fn fixed_cause(code: u16, value: u32) -> Bytes {
+        const CAUSE_LENGTH: u16 = 8;
+        let mut buf = BytesMut::with_capacity(usize::from(CAUSE_LENGTH));
+        let mut writer = ByteWriter::new(&mut buf);
+        writer.write_u16_be(code);
+        writer.write_u16_be(CAUSE_LENGTH);
+        writer.write_u32_be(value);
+        buf.freeze()
+    }
+
     fn type_and_flags(&self) -> (u8, u8) {
         match self {
             Self::Data(d) => {

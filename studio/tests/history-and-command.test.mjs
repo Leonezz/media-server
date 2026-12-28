@@ -1,10 +1,37 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { protocolActivity } from '../src/components/drawer/connection-status.ts';
+import { prometheusScrapeConfig } from '../src/pages/history/prom-utils.ts';
 import { archiveHref, diagnosticsSnapshot, selectArchive } from '../src/pages/history/diagnostics.ts';
 import { AccessError, YamsApiClient, fetchJaegerTraces, fetchPrometheusRange } from '../src/core/api-client.ts';
 import { HttpError, RequestError, noJaegerTraces, requestErrorText } from '../src/core/request-error.ts';
 import messages from '../src/core/request-error.zh-CN.json' with { type: 'json' };
+
+test('Prometheus from Compose reaches the host while native scraping retains loopback', () => {
+  for (const host of ['127.0.0.1', '127.0.0.2', 'localhost', '[::1]']) {
+    const address = `http://${host}:8000`;
+    const compose = prometheusScrapeConfig(address, 'compose');
+    assert.ok(compose.includes('targets: ["host.docker.internal:8000"]'));
+    assert.ok(compose.includes('metrics_path: "/metrics"'));
+    const native = prometheusScrapeConfig(address, 'native');
+    assert.ok(native.includes(`targets: ["${host}:8000"]`));
+  }
+});
+
+test('Prometheus preserves remote authorities and proxy prefixes without copying credentials', () => {
+  for (const host of ['metrics.example', 'localhost.example', '127.0.0.1.example', '[2001:db8::1]']) {
+    const address = `https://admin:secret@${host}:9443/edge/yams///?token=private#details`;
+    const config = prometheusScrapeConfig(address, 'compose');
+    assert.equal(config, prometheusScrapeConfig(address, 'native'));
+    assert.ok(config.includes(`targets: ["${host}:9443"]`));
+    assert.ok(config.includes('scheme: https'));
+    assert.ok(config.includes('metrics_path: "/edge/yams/metrics"'));
+    assert.doesNotMatch(config, /admin|secret|token|private|details/);
+  }
+  for (const bad of ['', '/local', 'http:///missing', 'file:///etc/hosts']) {
+    assert.equal(prometheusScrapeConfig(bad, 'compose'), null);
+  }
+});
 
 const key = 'live/Cam';
 const node = (kind, id, snapshot, state = 'active') => ({
