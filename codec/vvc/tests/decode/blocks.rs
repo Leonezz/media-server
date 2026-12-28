@@ -3448,7 +3448,17 @@ fn invalid_intra_row_tail_never_commits_a_reference_even_without_a_map() {
 fn check_intra_row_tail<const N: usize>(
     stream: &[u8],
     offset: usize,
+    location: [usize; 3],
+    digests: [&str; N],
+) {
+    check_intra_alignment(stream, offset, location, "rbsp_alignment_zero_bit", digests);
+}
+
+fn check_intra_alignment<const N: usize>(
+    stream: &[u8],
+    offset: usize,
     [subset, start, row]: [usize; 3],
+    expected: &str,
     digests: [&str; N],
 ) {
     let mut damaged = stream.to_vec();
@@ -3479,10 +3489,10 @@ fn check_intra_row_tail<const N: usize>(
             cause.source().unwrap().downcast_ref::<DecodeError>(),
             Some(DecodeError::Syntax(
                 codec_vvc::VvcCodecError::InvalidField {
-                    field: "rbsp_alignment_zero_bit",
-                    ..
+                    field,
+                    value: 1,
                 }
-            ))
+            )) if *field == expected
         ));
         assert!(matches!(
             decoder.decode(&broken[1]),
@@ -4122,6 +4132,71 @@ fn transform_splits_preserve_intra_modes_and_inter_motion_across_wavefront_rows(
     assert_eq!(large.mode, Mode::Inter);
     assert!(!large.skip);
     assert_eq!((large.rect.width, large.rect.height), (128, 128));
+}
+
+#[test]
+fn wavefront_bdpcm_keeps_single_tree_transforms_and_motion_in_both_rows() {
+    // VTM 24.0, MaxTbSizeY=MaxTsSize=32, repeated luma bars and
+    // chroma impulses. POC 0 uses vertical BDPCM on both left
+    // chroma CUs. POC 2 uses it on Y, Cb and Cr at (96,8).
+    let p = include_bytes!("../vtm-wpp-tb32-bdpcm-p.vvc").as_slice();
+    let p_pixels = [
+        "c380c3fd96a12860495f904452fa65851664467bc5a86c313aa44dd0b0c47cab",
+        "cdc52135b0e2bfa335f21c53dcdba9d91078f0b6c326b8c3bf61c513ac1fdb5e",
+        "225d513aeb2345027adcada7a61088d52028bbc742c962cb4fe77695938e9cf0",
+    ];
+    let pics = check_tb32(
+        p,
+        &[3],
+        "c95c67fc07d01dc8c4bfda1ecd7b357bad47e80e07d433dcb6535d0a8dff9360",
+        "6d4deb4a83bd0fa380bfd29da868b1bd6aaa5d7cc50b5c2f53780be71e04fdc2",
+        p_pixels,
+    );
+    assert_motion(&pics[1], (0, 0), 0, 0, [-32, 0]);
+    let intra = pics[2].block_map().unwrap().at(96, 8).unwrap();
+    assert_eq!(
+        (intra.mode, intra.intra_mode, intra.qp_y),
+        (Mode::Intra, Some(50), 27)
+    );
+
+    // 264x136, CTU128. Both chroma blocks at luma (128,64) and
+    // (192,64) use BDPCM. Ignoring their flags changes 72 samples
+    // in each chroma plane. The first B uses a 128x128 bi-predicted CU.
+    let b = include_bytes!("../vtm-wpp-tb32-bdpcm-b.vvc").as_slice();
+    let b_pixels = [
+        "b7a8e874c370b23a638e454747f2d2c7763eba7a466d9f3bba99ee8d90ff2802",
+        "8fefe632099868fa6868dc1536ae86de5aa12feccbb58ed5babec9bd09465c92",
+        "87b1ca839090015fc60be18c1c072ba0bb720db2e1f00077cbb6732b5a90da0e",
+    ];
+    let pics = check_tb32(
+        b,
+        &[27],
+        "28f2b2ab89fb95f1042fd9fe20aef6ebdb8d3cb3b9af5bab154e1b445cb3c281",
+        "42ade7ba4c8710234e53ffc706ff9abf9d2fd0ece860a550a5ec24a5b04d48da",
+        b_pixels,
+    );
+    let first = pics[1].block_map().unwrap().at(0, 0).unwrap();
+    assert_eq!((first.rect.width, first.rect.height), (128, 128));
+    assert_eq!(
+        first.motion,
+        InterMotion::Translational([Some(coded(0, 0, 0, 0)); 2])
+    );
+
+    // DecoderApp rejects both kinds of padding before the IDR can
+    // become a reference. All VCL lengths and DPH values stay intact.
+    for (stream, [row_end, slice_end, next], [_, a, b]) in [
+        (p, [177, 189, 30], p_pixels),
+        (b, [509, 555, 318], b_pixels),
+    ] {
+        check_intra_alignment(
+            stream,
+            row_end,
+            [0, 0, 0],
+            "byte_alignment_bit_equal_to_zero",
+            [a, b],
+        );
+        check_intra_row_tail(stream, slice_end, [1, next, 1], [a, b]);
+    }
 }
 
 #[test]
