@@ -134,22 +134,9 @@ impl Input {
         Some(next.color())
     }
 
-    fn output(&self) -> Option<PlaneFormat> {
-        use analyzer_display_source::H26xProfile;
-        use codec_hevc::ptl::HevcRangeProfile;
-
+    pub(super) fn output(&self) -> Option<PlaneFormat> {
         let depth = match self {
-            Self::Nalu(_, shape) => {
-                if shape.depth == 12 {
-                    let H26xProfile::Hevc(ptl) = shape.profile else {
-                        return None;
-                    };
-                    if ptl.range_profile() != Some(HevcRangeProfile::Main12) {
-                        return None;
-                    }
-                }
-                shape.depth
-            }
+            Self::Nalu(_, shape) => shape.depth,
             Self::Frame(shape) => shape.profile.depth(),
         };
         match depth {
@@ -330,33 +317,6 @@ mod tests {
     use analyzer_core::FrameKind;
     use analyzer_inputs::Inputs;
     use std::path::PathBuf;
-
-    #[test]
-    fn twelve_bit_words_require_a_matching_declared_hevc_range_profile() {
-        use analyzer_display_source::H26xProfile;
-        use codec_hevc::ptl::{HevcConstraintFlags, HevcProfileIdc, HevcProfileTierLevel};
-        let data = include_bytes!("../../display-source/tests/support/hlg-main10.mp4").as_slice();
-        let s = Inputs::from_bytes("main10.mp4", data.into(), None).unwrap();
-        let request = Request::new(&s, FrameId(1)).unwrap();
-        let mut shape = request.h26x_420().unwrap();
-        shape.depth = 12;
-        let output = |shape| Input::Nalu(NalFormat::Hvc1, shape).output();
-        assert!(output(shape.clone()).is_none());
-        for (flags, expected) in [
-            (0x9988_0000_0000, Some(PlaneFormat::P012Le)),
-            (0x99a8_0000_0000, None), // Main 12 Intra
-            (0x9808_0000_0000, None), // Main 4:4:4 12
-            (0x9980_0000_0000, None), // reserved constraint pattern
-        ] {
-            shape.profile = H26xProfile::Hevc(HevcProfileTierLevel {
-                general_profile_idc: HevcProfileIdc::FormatRangeExtensions,
-                general_profile_compatibility_flags: 0x0800_0000,
-                general_constraint_indicator_flags: HevcConstraintFlags::from_u48(flags),
-                ..Default::default()
-            });
-            assert_eq!(output(shape.clone()), expected);
-        }
-    }
 
     #[test]
     fn avc_frame_grid_reaches_the_output_and_bounds_prefetch() {

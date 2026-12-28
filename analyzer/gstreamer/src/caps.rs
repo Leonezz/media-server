@@ -1,10 +1,66 @@
 //! Negotiate access units against the hardware decoder's sink template.
 //! Codec data and coded geometry come from the same indexed description.
 use analyzer_display_source::{FrameProfile, H26xProfile};
-use codec_hevc::ptl::{HevcProfileIdc, HevcProfileSpace, HevcRangeProfile};
+use codec_hevc::ptl::{HevcProfileIdc, HevcProfileSpace, HevcProfileTierLevel, HevcRangeProfile};
 use gstreamer as gst;
 
 use crate::window::{Batch, Input};
+
+// Resolve the declared profile before any compatible profile, and prefer
+// the base profiles over range extensions when both are signalled. Keep
+// sink caps and preflight on the same profile even for ambiguous PTLs.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum HevcProfile {
+    Main,
+    Main10,
+    MainStillPicture,
+    Main12,
+}
+
+impl HevcProfile {
+    fn resolve(ptl: HevcProfileTierLevel) -> Option<Self> {
+        use HevcProfileIdc::{Main, Main10, MainStillPicture};
+        if ptl.general_profile_space != HevcProfileSpace::General {
+            return None;
+        }
+        let base = [
+            (Main, Self::Main),
+            (Main10, Self::Main10),
+            (MainStillPicture, Self::MainStillPicture),
+        ];
+        base.iter()
+            .find(|(idc, _)| *idc == ptl.general_profile_idc)
+            .or_else(|| base.iter().find(|(idc, _)| ptl.indicates(*idc)))
+            .map(|&(_, profile)| profile)
+            .or_else(|| match ptl.range_profile()? {
+                HevcRangeProfile::Main12 => Some(Self::Main12),
+                _ => None,
+            })
+    }
+
+    fn name(self) -> &'static str {
+        match self {
+            Self::Main => "main",
+            Self::Main10 => "main-10",
+            Self::MainStillPicture => "main-still-picture",
+            Self::Main12 => "main-12",
+        }
+    }
+}
+
+/// This NVDEC route has been verified only for true 12-bit Main 12.
+/// A shallower Main 12 stream is legal, but must not reach VA or D3D11
+/// as Main/Main 10. Other 8/10-bit extensions keep their existing caps probe.
+pub(super) fn matches_depth(value: H26xProfile, depth: u8) -> bool {
+    match value {
+        H26xProfile::Avc { .. } => matches!(depth, 8 | 10),
+        H26xProfile::Hevc(ptl) => match HevcProfile::resolve(ptl) {
+            Some(HevcProfile::Main12) => depth == 12,
+            Some(HevcProfile::Main | HevcProfile::MainStillPicture) => depth == 8,
+            Some(HevcProfile::Main10) | None => matches!(depth, 8 | 10),
+        },
+    }
+}
 
 // GstVideoDecoder may require input caps to be a subset of the decoder's
 // template. D3D11 restricts the profile even for complete codec_data. Do not
@@ -27,25 +83,7 @@ fn profile(value: H26xProfile) -> Option<&'static str> {
             110 => "high-10",
             _ => return None,
         }),
-        H26xProfile::Hevc(ptl) => {
-            use HevcProfileIdc::{Main, Main10, MainStillPicture};
-            if ptl.general_profile_space != HevcProfileSpace::General {
-                return None;
-            }
-            if ptl.range_profile() == Some(HevcRangeProfile::Main12) {
-                return Some("main-12");
-            }
-            let candidates = [
-                (Main, "main"),
-                (Main10, "main-10"),
-                (MainStillPicture, "main-still-picture"),
-            ];
-            candidates
-                .iter()
-                .find(|(idc, _)| *idc == ptl.general_profile_idc)
-                .or_else(|| candidates.iter().find(|(idc, _)| ptl.indicates(*idc)))
-                .map(|&(_, name)| name)
-        }
+        H26xProfile::Hevc(ptl) => HevcProfile::resolve(ptl).map(HevcProfile::name),
     }
 }
 
@@ -149,7 +187,7 @@ mod tests {
             idc,
             constraints: std::array::from_fn(|i| constraint_bits & (0x80 >> i) != 0),
         };
-        use codec_hevc::ptl::{HevcConstraintFlags, HevcProfileTierLevel};
+        use codec_hevc::ptl::HevcConstraintFlags;
         let hevc = |idc, compatibility| {
             H26xProfile::Hevc(HevcProfileTierLevel {
                 general_profile_idc: HevcProfileIdc::from_5bits(idc),
@@ -173,6 +211,34 @@ mod tests {
             ..Default::default()
         };
         assert_eq!(profile(H26xProfile::Hevc(main12)), Some("main-12"));
+        for (idc, flags, name, depth) in [
+            (HevcProfileIdc::Main, 0x4800_0000, "main", 8),
+            (HevcProfileIdc::Main10, 0x2800_0000, "main-10", 10),
+            (
+                HevcProfileIdc::MainStillPicture,
+                0x1800_0000,
+                "main-still-picture",
+                8,
+            ),
+            (
+                HevcProfileIdc::FormatRangeExtensions,
+                0x2800_0000,
+                "main-10",
+                10,
+            ),
+        ] {
+            let profile_value = H26xProfile::Hevc(HevcProfileTierLevel {
+                general_profile_idc: idc,
+                general_profile_compatibility_flags: flags,
+                ..main12
+            });
+            assert_eq!(profile(profile_value), Some(name));
+            assert!(matches_depth(profile_value, depth));
+            assert!(!matches_depth(profile_value, 12));
+        }
+        for depth in [8, 10] {
+            assert!(!matches_depth(H26xProfile::Hevc(main12), depth));
+        }
         assert_eq!(
             profile(H26xProfile::Hevc(HevcProfileTierLevel {
                 general_profile_space: HevcProfileSpace::A,

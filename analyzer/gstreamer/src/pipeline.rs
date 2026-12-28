@@ -50,7 +50,12 @@ fn frame_factory(os: &str, profile: FrameProfile) -> Option<&'static str> {
 pub(super) fn factory(input: &Input) -> Option<&'static str> {
     let os = std::env::consts::OS;
     match input {
-        Input::Nalu(format, shape) => nal_factory(os, *format, shape.depth),
+        Input::Nalu(format, shape) => {
+            if !super::caps::matches_depth(shape.profile, shape.depth) {
+                return None;
+            }
+            nal_factory(os, *format, shape.depth)
+        }
         Input::Frame(shape) => frame_factory(os, shape.profile),
     }
 }
@@ -350,6 +355,48 @@ mod tests {
             assert_eq!(frame_factory("windows", profile), Some(windows));
             assert_eq!(frame_factory("macos", profile), None);
             assert_eq!(frame_factory("other", profile), None);
+        }
+    }
+
+    #[test]
+    fn unsupported_profiles_fail_before_plugin_startup() {
+        use analyzer_display_source::H26xProfile;
+        use analyzer_inputs::Inputs;
+        use codec_hevc::ptl::{HevcConstraintFlags, HevcProfileIdc, HevcProfileTierLevel};
+
+        let data = include_bytes!("../../display-source/tests/support/hlg-main10.mp4").as_slice();
+        let session = Inputs::from_bytes("main10.mp4", data.into(), None).unwrap();
+        let id = FrameId(1);
+        let request = Request::new(&session, id).unwrap();
+        for (depth, flags, compat) in [
+            (8, 0x9988_0000_0000, 0x0800_0000), // Main 12 tools, 8-bit samples
+            (10, 0x9988_0000_0000, 0x0800_0000),
+            (12, 0x9988_0000_0000, 0x2800_0000), // contradicts Main 10 compatibility
+            (12, 0x99a8_0000_0000, 0x0800_0000), // Main 12 Intra
+            (12, 0x9808_0000_0000, 0x0800_0000), // Main 4:4:4 12
+            (12, 0x9980_0000_0000, 0x0800_0000), // reserved constraints
+        ] {
+            let mut batch = Batch::prepare(&session, &request, id, &mut || false).unwrap();
+            let Input::Nalu(_, shape) = &mut batch.input else {
+                unreachable!()
+            };
+            shape.depth = depth;
+            shape.profile = H26xProfile::Hevc(HevcProfileTierLevel {
+                general_profile_idc: HevcProfileIdc::FormatRangeExtensions,
+                general_profile_compatibility_flags: compat,
+                general_constraint_indicator_flags: HevcConstraintFlags::from_u48(flags),
+                ..Default::default()
+            });
+            batch.output = batch.input.output().unwrap();
+            let Err(failure @ Failure::UnsupportedProfile) =
+                decode(batch, DisplayBounds::new(96, 54), &mut || false)
+            else {
+                panic!("unexpected decoder for {depth} bits, {flags:x}, {compat:x}")
+            };
+            assert_eq!(
+                failure.diagnostic().unwrap().code(),
+                "video.gstreamer.unsupported_profile"
+            );
         }
     }
 

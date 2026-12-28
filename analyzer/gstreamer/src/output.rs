@@ -115,6 +115,9 @@ fn va_readback_checks_visible_rows_not_stride_padding() {
         if format != PlaneFormat::Nv12 {
             data[0] = (1 << format.padding_bits()) - 1;
             assert!(empty_luma(&data, stride, size, format, &mut limit).unwrap());
+            data[0] = 1 << format.padding_bits();
+            assert!(!empty_luma(&data, stride, size, format, &mut limit).unwrap());
+            data[0] = 0;
         }
         *data.last_mut().unwrap() = 0x10;
         assert!(!empty_luma(&data, stride, size, format, &mut limit).unwrap());

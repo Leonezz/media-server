@@ -95,27 +95,7 @@ impl Request<'_> {
             VpCodecConfigurationRecord::decode_vpcc_flexible(&self.codec_record()?, VpCodec::Vp9)
                 .ok()?;
         let header = Vp9FrameHeader::inspect(&first.bytes).ok()?;
-        let intra = header.intra_info()?;
-        let color = intra.color_config;
-        if !header.is_keyframe()
-            || header.profile.as_u8() != config.profile.as_u8()
-            || color.bit_depth != config.bit_depth
-            || !color.matches_vpcc_sampling(config.chroma_subsampling)
-            || !color.subsampling_x
-            || !color.subsampling_y
-        {
-            return None;
-        }
-        let profile = match (header.profile, color.bit_depth) {
-            (Vp9Profile::Profile0, VpBitDepth::Bit8) => FrameProfile::Vp9Profile0,
-            (Vp9Profile::Profile2, VpBitDepth::Bit10) => FrameProfile::Vp9Profile2Ten,
-            (Vp9Profile::Profile2, VpBitDepth::Bit12) => FrameProfile::Vp9Profile2Twelve,
-            _ => return None,
-        };
-        Some(Framed420 {
-            profile,
-            size: [intra.width.get(), intra.height.get()],
-        })
+        Framed420::vp9(&config, &header)
     }
 
     fn av1_layout(&self, config: ConfigurationId) -> Option<(Framed420, Option<SequencePrefix>)> {
@@ -367,6 +347,30 @@ impl Request<'_> {
 }
 
 impl Framed420 {
+    fn vp9(config: &VpCodecConfigurationRecord, header: &Vp9FrameHeader) -> Option<Self> {
+        let intra = header.intra_info()?;
+        let color = intra.color_config;
+        if !header.is_keyframe()
+            || header.profile.as_u8() != config.profile.as_u8()
+            || color.bit_depth != config.bit_depth
+            || !color.matches_vpcc_sampling(config.chroma_subsampling)
+            || !color.subsampling_x
+            || !color.subsampling_y
+        {
+            return None;
+        }
+        let profile = match (header.profile, color.bit_depth) {
+            (Vp9Profile::Profile0, VpBitDepth::Bit8) => FrameProfile::Vp9Profile0,
+            (Vp9Profile::Profile2, VpBitDepth::Bit10) => FrameProfile::Vp9Profile2Ten,
+            (Vp9Profile::Profile2, VpBitDepth::Bit12) => FrameProfile::Vp9Profile2Twelve,
+            _ => return None,
+        };
+        Some(Self {
+            profile,
+            size: [intra.width.get(), intra.height.get()],
+        })
+    }
+
     fn matches_vp9(&self, header: &Vp9FrameHeader) -> bool {
         matches!(
             (self.profile, header.profile),
@@ -381,5 +385,47 @@ impl Framed420 {
                 && self.size == [intra.width.get(), intra.height.get()]
                 && intra.color_config.bit_depth.as_u8() == self.profile.depth()
         })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use analyzer_inputs::Inputs;
+    use codec_vp9::{config::vpcc_from_vp9_intra_info, header::Vp9FrameHeaderKind};
+
+    #[test]
+    fn vp9_profile_two_requires_a_stable_depth_from_configuration_through_hidden_updates() {
+        let ivf = include_bytes!("../../decode/tests/vp9-12.ivf").as_slice();
+        let session = Inputs::from_bytes("ref.ivf", ivf.into(), None).unwrap();
+        let mut key =
+            Vp9FrameHeader::inspect(&ivf[session.frames[0].payload_range.clone()]).unwrap();
+        for (depth, changed) in [
+            (VpBitDepth::Bit12, VpBitDepth::Bit10),
+            (VpBitDepth::Bit10, VpBitDepth::Bit12),
+        ] {
+            let Vp9FrameHeaderKind::KeyFrame { ref mut info, .. } = key.kind else {
+                panic!("expected a Profile 2 key frame");
+            };
+            info.color_config.bit_depth = depth;
+            let mut config = vpcc_from_vp9_intra_info(key.profile, info, None).unwrap();
+            let mut info = *info;
+            let layout = Framed420::vp9(&config, &key).unwrap();
+            assert_eq!(layout.profile.depth(), depth.as_u8());
+            config.bit_depth = changed;
+            assert!(Framed420::vp9(&config, &key).is_none());
+
+            let update = |info| Vp9FrameHeader {
+                profile: key.profile,
+                kind: Vp9FrameHeaderKind::IntraOnly {
+                    error_resilient_mode: true,
+                    refresh_frame_flags: 1,
+                    info,
+                },
+            };
+            assert!(layout.matches_vp9(&update(info)));
+            info.color_config.bit_depth = changed;
+            assert!(!layout.matches_vp9(&update(info)));
+        }
     }
 }
