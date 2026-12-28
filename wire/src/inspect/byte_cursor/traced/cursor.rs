@@ -9,7 +9,7 @@ use crate::{
         bit_cursor::{InspectBitReader, OwnedLsbBitReader, OwnedMsbBitReader, OwnedRbspBitReader},
         byte_cursor::LengthPrefix,
         tree::{
-            BitCoding, BitOrder, BitPos, BitSpan, ComputedSpec, FieldSpec, InspectLabel,
+            BitCoding, BitOrder, BitPos, BitSpan, ComputedSpec, FieldRole, FieldSpec, InspectLabel,
             LengthBound, NodeStatus, PayloadProgress, ScopeTarget, SyntaxTree, SyntaxTreeBuilder,
             SyntaxValue,
         },
@@ -432,7 +432,11 @@ impl ByteCursor for InspectByteReader {
     }
 
     fn advance(&mut self, field: FieldSpec, len: usize) -> WireCodecResult<()> {
-        self.read_blob(field, None, len, Some(Cow::Borrowed("padding/skipped")))?;
+        // An opaque field has an owner even when the caller only needs
+        // its byte range. It has no inferred padding semantics.
+        let meaning = (!matches!(field.descriptor().role, FieldRole::Opaque))
+            .then_some(Cow::Borrowed("padding/skipped"));
+        self.read_blob(field, None, len, meaning)?;
         Ok(())
     }
 

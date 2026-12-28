@@ -1,0 +1,8 @@
+//! MPEG elementary video syntax. The caller supplies a bounded sample
+//! or configuration record and chooses the syntax from stream evidence.
+//! Start-code values are local to that syntax.
+mod error;
+pub mod h262;
+mod start;
+
+pub use error::{VideoError, VideoResult};

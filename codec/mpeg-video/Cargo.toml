@@ -1,0 +1,14 @@
+[package]
+name = "codec-mpeg-video"
+description = "Byte-aligned MPEG video start codes and H.262 syntax"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+authors.workspace = true
+
+[dependencies]
+bytes.workspace = true
+media-standards.workspace = true
+thiserror.workspace = true
+wire-codec.workspace = true
+yams-diagnostics = { workspace = true, features = ["macros"] }

@@ -330,4 +330,16 @@ fn opaque_ranges_preserve_physical_ownership_without_claiming_interpretation() {
             assert!(matches!(tree.node_at_bit(BitPos::new(2,7)), BitHit::Node(id) if id == n.id));
         }
     }
+
+    let mut c = InspectByteReader::new_root(Envelope::SCHEMA.root, Bytes::from_static(b"ABC"));
+    c.advance(Envelope::F.identifier, 1).unwrap();
+    c.advance(Envelope::F.extension, 2).unwrap();
+    let tree = c.finish(Ok::<_, WireCodecError>(())).tree;
+    let extension = tree.find_by_path("extension").unwrap();
+    assert!(extension.is_opaque());
+    assert_eq!(extension.meaning, None);
+    assert_eq!(
+        tree.find_by_path("identifier").unwrap().meaning.as_deref(),
+        Some("padding/skipped")
+    );
 }
