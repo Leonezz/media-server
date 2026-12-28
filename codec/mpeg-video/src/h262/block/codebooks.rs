@@ -3,14 +3,9 @@
 use super::{Code, DcSize};
 use wire_codec::VlcTable;
 
-const fn checked<T: Copy, const N: usize>(codes: &[(&str, T)]) -> VlcTable<T, N> {
-    match VlcTable::try_new(codes) {
-        Ok(book) => book,
-        Err(_) => panic!("invalid H.262 codebook"),
-    }
-}
+use super::super::codebook;
 
-pub(super) static LUMA: VlcTable<DcSize, 11> = checked(&[
+pub(super) static LUMA: VlcTable<DcSize, 11> = codebook(&[
     ("100", DcSize(0)),
     ("00", DcSize(1)),
     ("01", DcSize(2)),
@@ -25,7 +20,7 @@ pub(super) static LUMA: VlcTable<DcSize, 11> = checked(&[
     ("111111111", DcSize(11)),
 ]);
 
-pub(super) static CHROMA: VlcTable<DcSize, 11> = checked(&[
+pub(super) static CHROMA: VlcTable<DcSize, 11> = codebook(&[
     ("00", DcSize(0)),
     ("01", DcSize(1)),
     ("10", DcSize(2)),
@@ -182,17 +177,17 @@ const fn coefficients(alphabet: Alphabet) -> Book {
     match alphabet {
         Alphabet::First => {
             codes[i] = ("1", unit);
-            checked(codes.split_at(i + 1).0)
+            codebook(codes.split_at(i + 1).0)
         }
         Alphabet::Zero => {
             codes[i] = ("11", unit);
             codes[i + 1] = ("10", Code::End);
-            checked(&codes)
+            codebook(&codes)
         }
         Alphabet::One => {
             codes[i] = ("10", unit);
             codes[i + 1] = ("0110", Code::End);
-            checked(&codes)
+            codebook(&codes)
         }
     }
 }

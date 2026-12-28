@@ -227,7 +227,7 @@ impl Unit {
         let f = Self::F;
         start::prefix(c, f.start_code_prefix)?;
         let code = c.try_map_u8(f.start_code, StartCode::try_from)?;
-        let size = start::payload_bytes(c);
+        let size = start::payload_bytes(c)?;
         let body = offset + start::HEADER_BYTES;
         let end = body + size;
         let bit_end = end * 8;

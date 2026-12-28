@@ -607,6 +607,12 @@ impl<S: TracedBitSource> BitCursor for InspectBitReader<S> {
     }
 }
 
+impl<S: TracedBitSource + super::MsbLookahead> super::MsbLookahead for InspectBitReader<S> {
+    fn peek_bits(&self, count: u32) -> WireCodecResult<u64> {
+        self.source.peek_bits(count)
+    }
+}
+
 impl<B: AsRef<[u8]>> RbspBitCursor for InspectBitReader<OwnedRbspBitReader<B>> {
     #[inline]
     fn more_rbsp_data(&self) -> bool {

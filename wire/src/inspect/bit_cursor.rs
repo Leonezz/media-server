@@ -257,6 +257,18 @@ pub trait RbspBitCursor: BitCursor {
 }
 
 impl BitCursor for MsbBitReader<'_> {}
+
+/// Non-consuming lookahead on an MSB-first bit window. Only committed
+/// syntax owns input ranges. A failed peek leaves no diagnostic or node.
+pub trait MsbLookahead: BitCursor {
+    fn peek_bits(&self, count: u32) -> WireCodecResult<u64>;
+}
+
+impl MsbLookahead for MsbBitReader<'_> {
+    fn peek_bits(&self, count: u32) -> WireCodecResult<u64> {
+        MsbBitReader::peek_bits(self, count)
+    }
+}
 impl BitCursor for LsbBitReader<'_> {}
 impl BitCursor for RbspBitReader<'_> {}
 

@@ -11,6 +11,8 @@ use media_standards::H262_2012;
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct SlicePosition(u8);
 
+impl InspectLabel for SlicePosition {}
+
 impl From<SlicePosition> for u64 {
     fn from(v: SlicePosition) -> Self {
         v.0.into()
@@ -154,6 +156,18 @@ codes!(H262_2012, PictureStructure, "h262.picture_structure", "Table 6-14", 2, "
     1 => TopField,
     2 => BottomField,
     3 => Frame,
+} reserved [0] []);
+
+codes!(H262_2012, FrameMotionType, "h262.frame_motion_type", "Table 6-17", 2, "frame_motion_type", {
+    1 => Field,
+    2 => Frame,
+    3 => DualPrime,
+} reserved [0] []);
+
+codes!(H262_2012, FieldMotionType, "h262.field_motion_type", "Table 6-18", 2, "field_motion_type", {
+    1 => Field,
+    2 => Split,
+    3 => DualPrime,
 } reserved [0] []);
 
 codes!(H262_2012, Profile, "h262.profile_identification", "Table 8-2", 3, "profile_identification", {
