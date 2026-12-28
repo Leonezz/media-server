@@ -446,6 +446,100 @@ mod tests {
     }
 
     #[test]
+    fn vp9_size_follows_the_producer_before_a_slot_is_replaced() {
+        // 16x16 profile-0 key; explicit 47x51 inter picture with a 96x64
+        // render override; hidden update inheriting GOLDEN (slot 2) and
+        // refreshing slot 2. The redisplay belongs to that new producer.
+        let key = [0x82, 0x49, 0x83, 0x42, 0, 0, 0xf0, 0, 0xf6, 0];
+        let explicit = [
+            0x86, 0x01, 0x00, 0x90, 0x00, 0x17, 0x00, 0x19, 0x40, 0x17, 0xc0, 0x0f, 0xc0, 0,
+        ];
+        let group = [0x84, 0, 0x80, 0x90, 0x80, 0x8a, 0xc1, 5, 1, 0xc1];
+        let update = [0x84, 0, 0x80, 0x48, 0, 0x05, 0x80, 0x06, 0];
+        let inherit = [0x86, 0, 0x40, 0x90, 0x80];
+        let mut session = ivf(
+            *b"VP90",
+            &[
+                &key,
+                &explicit,
+                &group,
+                &update,
+                &inherit,
+                &[0x8a],
+                &[0],
+                &inherit,
+                &key,
+            ],
+        );
+        session.source = ByteSource::from_bytes("unavailable", Bytes::new());
+        let graph = session.presentation();
+        let event = |id| {
+            graph
+                .displays_for_record(FrameId(id))
+                .next()
+                .unwrap_or_else(|| panic!("no display for record {id}"))
+                .target
+                .unwrap()
+        };
+        let format = |picture| indexed_vp9_picture(&session, picture).unwrap();
+        let size = |picture| {
+            let s = format(picture).size.unwrap();
+            [s.coded, s.render].map(|pair| pair.map(|v| v.get()))
+        };
+        assert_eq!(size(event(0)), [[16, 16]; 2]);
+        assert_eq!(size(event(1)), [[47, 51], [96, 64]]);
+        assert_eq!(size(event(2)), [[47, 51]; 2]);
+        assert_eq!(
+            graph.picture(event(2)).unwrap().output,
+            PictureOutput::Hidden
+        );
+        assert_eq!(size(event(4)), [[23, 25]; 2]);
+        assert_eq!(size(event(5)), [[23, 25]; 2]);
+        assert_ne!(event(4), event(5));
+        assert_eq!(graph.restart(FrameId(6)), Restart::Damaged);
+        assert!(format(event(7)).size.is_none());
+        assert!(format(event(7)).color.is_none());
+        assert_eq!(format(event(8)), format(event(0)));
+        assert_eq!(
+            indexed_video_color(&session, FrameId(5)),
+            indexed_video_color(&session, FrameId(0))
+        );
+        assert!(indexed_video_color(&session, FrameId(0)).is_some());
+        assert!(indexed_vp9_picture(&session, PictureId(u32::MAX)).is_none());
+    }
+
+    #[test]
+    fn vp9_scaled_reference_and_inter_picture_have_independent_sizes() {
+        for (bytes, depth, sampling) in [
+            (
+                include_bytes!("../../../codec/vp9/tests/data/scaled-422-10.ivf").as_slice(),
+                10,
+                (true, false),
+            ),
+            (
+                include_bytes!("../../../codec/vp9/tests/data/scaled-440-12.ivf").as_slice(),
+                12,
+                (false, true),
+            ),
+        ] {
+            let session = Inputs::from_bytes("scaled.ivf", bytes.into(), None).unwrap();
+            let graph = session.presentation();
+            assert_eq!(graph.pictures().len(), 2);
+            assert_eq!(graph.displays().len(), 1);
+            for (i, dimensions) in [[35, 29], [47, 51]].into_iter().enumerate() {
+                let picture = graph.pictures()[i];
+                let format = indexed_vp9_picture(&session, picture.id).unwrap();
+                let size = format.size.unwrap();
+                assert_eq!(size.coded.map(|v| v.get()), dimensions);
+                assert_eq!(size.render, size.coded);
+                let color = format.color.unwrap();
+                assert_eq!(color.bit_depth.as_u8(), depth);
+                assert_eq!((color.subsampling_x, color.subsampling_y), sampling);
+            }
+        }
+    }
+
+    #[test]
     fn vp9_index_is_navigable_and_damage_invalidates_only_future_references() {
         // The hidden inter frame refreshes slot 2. Two instructions present it.
         let group = [0x84, 0, 0x80, 1, 0, 0x8a, 0xc1, 5, 1, 0xc1];

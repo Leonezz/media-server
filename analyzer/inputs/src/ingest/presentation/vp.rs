@@ -1,7 +1,7 @@
 //! VP8 has no numbered display slots. VP9 slots identify reconstructed
 //! pictures, including hidden pictures and siblings within one superframe.
 use super::*;
-use crate::{SubUnit, presentation::PictureId};
+use crate::{SubUnit, presentation::PictureId, video::Vp9PictureFormat};
 use codec_vp8::frame::Vp8FrameHeader;
 use codec_vp9::header::{Vp9ColorConfig, Vp9Frame, Vp9FrameHeaderKind, Vp9Restart};
 use wire_codec::WireDecode;
@@ -47,19 +47,20 @@ pub(crate) struct Vp9 {
     started: bool,
     slots: [Option<PictureId>; 8],
     active_color: Option<Vp9ColorConfig>,
-    // Inter frames inherit the last coded colour. Show-existing displays
-    // inherit the colour of the selected picture, not the trigger record.
-    colors: imbl::OrdMap<PictureId, Option<Vp9ColorConfig>>,
+    // Store changes only. An unresolved size after a reset must also
+    // terminate the previous interval. Old pictures remain navigable.
+    formats: imbl::OrdMap<PictureId, Vp9PictureFormat>,
+}
+
+impl Vp9 {
+    fn format(&self, picture: PictureId) -> Option<Vp9PictureFormat> {
+        self.formats.get_prev(&picture).map(|(_, format)| *format)
+    }
 }
 
 impl Producers<Vp9> {
-    pub(crate) fn color(&self, track: TrackId, picture: PictureId) -> Option<Vp9ColorConfig> {
-        self.tracks
-            .get(&track)?
-            .algorithm
-            .colors
-            .get_prev(&picture)
-            .and_then(|(_, color)| *color)
+    pub(crate) fn format(&self, track: TrackId, picture: PictureId) -> Option<Vp9PictureFormat> {
+        self.tracks.get(&track)?.algorithm.format(picture)
     }
 }
 
@@ -140,11 +141,25 @@ impl RecordProducer<'_, Vp9> {
         if let Some(intra) = header.intra_info() {
             self.state.active_color = Some(intra.color_config);
         }
-        let previous = self.state.colors.get_max().and_then(|(_, color)| *color);
-        if previous != self.state.active_color {
-            self.state
-                .colors
-                .insert(picture.id, self.state.active_color);
+        // Inter colour follows the last coded picture. Dimensions can
+        // select any one of the three bindings, including a slot about
+        // to be replaced by this very picture.
+        let size = header.picture_size(|slot| {
+            let id = self.state.slots[usize::from(slot)]?;
+            self.state.format(id)?.size
+        });
+        let format = Vp9PictureFormat {
+            profile: header.profile,
+            color: self.state.active_color,
+            size,
+        };
+        if self
+            .state
+            .formats
+            .get_max()
+            .is_none_or(|(_, last)| last != &format)
+        {
+            self.state.formats.insert(picture.id, format);
         }
         for (i, slot) in self.state.slots.iter_mut().enumerate() {
             if header.refresh_frame_flags() & (1 << i) != 0 {

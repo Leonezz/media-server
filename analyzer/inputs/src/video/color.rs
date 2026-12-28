@@ -99,20 +99,13 @@ pub fn indexed_video_color(session: &AnalysisSession, id: FrameId) -> Option<Vid
             ))
         }
         codecs::VP9_ID => {
-            use crate::{
-                index::BuiltinSession,
-                ingest::presentation::{Producers, Vp9},
-            };
             let graph = session.presentation();
             let mut displays = graph.displays_for_record(id);
             let picture = displays.next()?.target.ok()?;
             if displays.next().is_some() {
                 return None;
             }
-            let analyzer = session.builtin()?.analyzers.video(codecs::VP9_ID)?;
-            let color = (analyzer as &dyn std::any::Any)
-                .downcast_ref::<Producers<Vp9>>()?
-                .color(session.frame(id)?.track_id, picture)?;
+            let color = super::indexed_vp9_picture(session, picture)?.color?;
             let config = match session.mp4_config(id) {
                 Some(MediaFrame::VideoConfig { config, .. }) => match config.as_ref() {
                     VideoConfig::Vp9(vp9) => Some(&vp9.vpcc),
