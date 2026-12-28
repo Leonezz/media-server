@@ -394,7 +394,7 @@ impl<'a> Sampler<'a> {
         rect: Rect,
         predict: impl Fn(u32, &mut PicturePlane) -> Result<()>,
     ) -> Result<()> {
-        if info.mts_idx != 0 || info.lfnst_idx != 0 {
+        if info.lfnst_idx != 0 {
             return Err(DecodeError::Unsupported(
                 "RPR transform partition or kernel",
             ));

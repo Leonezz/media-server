@@ -11,8 +11,8 @@ use oxideav_h266::{
     scaling_list::ScalingListData,
     sps::ChromaQpTable,
     transform::{
-        CodedTransform, TrType, TuCResMode, derive_coded_c_idx, sbt_num_fourths_tb0, sbt_tr_types,
-        scaling_and_transformation, transform_tree_tiles,
+        CodedTransform, TrType, TuCResMode, derive_coded_c_idx, mts_idx_to_tr_types,
+        sbt_num_fourths_tb0, sbt_tr_types, scaling_and_transformation, transform_tree_tiles,
     },
 };
 
@@ -202,14 +202,16 @@ impl<'a> Residual<'a, '_, '_> {
         let transform = if skip {
             CodedTransform::Skip
         } else {
-            // §8.7.4.1, Table 40 and (1171)–(1172). Chroma always
-            // uses DCT-II even with implicit MTS on the luma block.
+            // §8.7.4.1, Tables 39–40. A resampled prediction changes
+            // neither the coded luma kernel pair nor chroma's DCT-II.
             let (tr_type_hor, tr_type_ver) = if component == 0
                 && info.cu_sbt_flag
                 && sps.tool_flags.mts_enabled_flag
                 && w.max(h) <= 32
             {
                 sbt_tr_types(info.cu_sbt_horizontal_flag, info.cu_sbt_pos_flag)
+            } else if component == 0 {
+                mts_idx_to_tr_types(info.mts_idx).ok_or(DecodeError::InconsistentPicture)?
             } else {
                 (TrType::DctII, TrType::DctII)
             };

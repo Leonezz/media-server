@@ -358,16 +358,6 @@ fn picture_hashes<T>(au: &CodedPicture<'_, T>) -> codec_h26x::VvcPictureHashes {
     )
 }
 
-// The explicit inter MTS flag allows mts_idx, but only the decoded
-// luma coefficients can establish its presence (§7.3.11.5).
-fn requires_inter_mts_check<S>(au: &CodedPicture<'_, S>) -> bool {
-    au.config().sequence().sps_explicit_mts_inter_enabled_flag == Some(true)
-        && au
-            .slices()
-            .iter()
-            .any(|s| s.slice_type() != crate::access::VvcSliceType::I)
-}
-
 // §6.5.1 repeats the final explicit tile height up to the picture
 // boundary. One CTU row per tile means no WPP context restoration
 // and no above-row SAO merge, even in a taller coded picture.
@@ -665,13 +655,6 @@ impl DecodePath {
                         }
                     }
                 }
-            }
-            if requires_inter_mts_check(au) {
-                let reason = "explicit inter MTS outside coding-unit traversal";
-                if path == Self::Stream || au.config().picture().tile_count() != 1 {
-                    return Err(DecodeError::Unsupported(reason));
-                }
-                check_inter_traversal(au, reason, sampling.syntax_for(au))?;
             }
         }
         let subblocks = !batch.skipped_rasl && sampling.native_subblocks(au);

@@ -1945,49 +1945,148 @@ fn wpp_reports_each_hash_independently_after_reconstructing_chroma_edges() {
     }
 }
 
+const WPP_INTER_MTS: &[u8] = include_bytes!("../vtm-wpp-inter-mts.vvc");
+const WPP_TS_INTER: &[u8] = include_bytes!("../vtm-wpp-ts-inter-rrc.vvc");
+
+fn check_inter_mts(stream: &[u8], offsets: &[u32], trace: &str, pixels: [&str; 3]) -> Vec<Picture> {
+    let frames = assemble(stream);
+    assert_eq!(
+        frames[0]
+            .config()
+            .sequence()
+            .sps_explicit_mts_inter_enabled_flag,
+        Some(true)
+    );
+    let pictures = check_rows(stream, offsets, trace, pixels);
+    replay_last_with_map(&frames, &pictures);
+    let stripped = without_suffix_sei_from(stream, 0);
+    assert_eq!(stripped.len(), pixels.len());
+    for mut decoder in [
+        Decoder::default(),
+        Decoder::with_block_maps(0),
+        Decoder::with_block_maps(BUDGET),
+    ] {
+        for (frame, expected) in stripped.iter().zip(pixels) {
+            let pic = decoder.decode(frame).unwrap().unwrap();
+            assert_eq!(native_sha256(&pic), expected);
+            assert!(pic.hash_checks().next().is_none());
+        }
+    }
+    pictures
+}
+
 #[test]
-fn inter_mts_rejects_the_first_coded_index_without_relying_on_a_hash() {
+fn inter_mts_follows_the_coded_transform_and_preserves_reference_samples() {
     // VTM 24.0 low-delay P, 64x64 synthetic checkerboards with an
     // increasing sinusoidal residual. QP 24, MTS=2, RPR=SBT=SAO=ALF=0.
     // POC 1 has two coded 32x64 inter CUs and no mts_idx. POC 2 starts
     // with an 8x8 inter CU using DST-VII in both directions.
-    let stream = include_bytes!("../vtm-mts-inter.vvc");
-    for (units, dph) in [
-        (assemble(stream), true),
-        (without_suffix_sei_from(stream, 0), false),
-    ] {
-        assert_eq!(units.len(), 3);
-        let seq = units[0].config().sequence();
-        assert_eq!(seq.sps_explicit_mts_inter_enabled_flag, Some(true));
-        assert!(!seq.prefix.sps_ref_pic_resampling_enabled_flag);
-        for mut decoder in [
-            Decoder::default(),
-            Decoder::with_block_maps(0),
-            Decoder::with_block_maps(BUDGET),
-        ] {
-            for (au, expected) in units.iter().zip([
-                "4da7b0ce71abb761af39f25315789dd2e54cdd9792753e80a9709c5f4b6b7361",
-                "42c7ee8419b795cac236aec4d6b2f3ff89fca750aefac6f6d47a83ac6ce20e32",
-            ]) {
-                let picture = decoder.decode(au).unwrap().unwrap();
-                assert_eq!(native_sha256(&picture), expected);
-                assert!(picture.hash_checks().eq(dph.then_some(HashCheck::Compared {
-                    method: HashMethod::Md5,
-                    y: true,
-                    chroma: Some([true, true]),
-                })));
-            }
-            assert!(matches!(
-                decoder.decode(&units[2]),
-                Err(DecodeError::Unsupported("explicit inter MTS syntax"))
-            ));
-            assert!(matches!(
-                decoder.decode(&units[2]),
-                Err(DecodeError::MissingReference)
-            ));
-            assert!(decoder.decode(&units[0]).unwrap().is_some());
-        }
+    check_inter_mts(
+        include_bytes!("../vtm-mts-inter.vvc"),
+        &[],
+        "3f304922cdcaef67b05c944893941df57414dbbaadd542d35295fa6ac39409e7",
+        [
+            "4da7b0ce71abb761af39f25315789dd2e54cdd9792753e80a9709c5f4b6b7361",
+            "42c7ee8419b795cac236aec4d6b2f3ff89fca750aefac6f6d47a83ac6ce20e32",
+            "36a9f284a441c90dd5ace5a18fa4dc847032c036a5284b96e8dff53df565829d",
+        ],
+    );
+
+    // VTM 24.0, 128x128 low-delay P at QP 24. Each CTU has four
+    // 16x16 sinusoidal residuals with mts_idx 1, 2, 3, 4 in raster
+    // order. Twelve also code chroma. All four POC 2 skips use POC 1.
+    let pictures = check_inter_mts(
+        WPP_INTER_MTS,
+        &[40],
+        "4442f084741cf6f7003de4edf8da3558aab57a078e485dfeed8f92d8218317e3",
+        [
+            "cde10c035ef3d5015bb5f020304e74a822a1a72a60b3f09fa77c91c297eacfb9",
+            "4694fa31a5cb9fbffc24c341add7d5be0a975c54946a4f91f08e88c86489ef00",
+            "4694fa31a5cb9fbffc24c341add7d5be0a975c54946a4f91f08e88c86489ef00",
+        ],
+    );
+    let last = pictures[2].block_map().unwrap().units();
+    assert_eq!(last.len(), 4);
+    assert!(
+        last.iter().all(|cu| cu.skip
+            && cu.motion == InterMotion::Translational([Some(coded(0, 1, 0, 0)), None]))
+    );
+}
+
+#[test]
+fn inter_mts_keeps_the_signalled_kernel_pair_after_resampling() {
+    // VTM 24.0, QP 23/30/29, switching 128 -> 64 -> 128 each
+    // picture. The first two 32x16 CUs at POC 1 use mts_idx 2 and 3
+    // with chroma residuals. POC 2 samples the first one at half scale.
+    let pictures = check_inter_mts(
+        include_bytes!("../vtm-rpr-inter-mts.vvc"),
+        &[],
+        "8e13d69e58f793f3b9cf8cdb5411abeecf7a90e966a6bd18b4bfb2a6240d6d01",
+        [
+            "64469ce34b02bc28bb62f711ca4b467623dd0247d8e8ecf1339c170e5b24a297",
+            "1ca1d6f1018d5820db6d87adfa5f208e583a08f410039949801e251e5564780a",
+            "dfe2e35b12ce5cde02115ade942ec24fbeb541baae34fb648afb9b274c3185d7",
+        ],
+    );
+    assert_eq!(pictures[1].size(), (64, 64));
+    assert_eq!(pictures[2].size(), (128, 128));
+    for y in [0, 16] {
+        let cu = pictures[1].block_map().unwrap().at(0, y).unwrap();
+        assert_eq!((cu.rect.width, cu.rect.height), (32, 16));
+        assert_eq!(
+            cu.motion,
+            InterMotion::Translational([Some(coded(0, 0, 0, 0)), None])
+        );
     }
+    assert_eq!(
+        pictures[2].block_map().unwrap().at(0, 0).unwrap().motion,
+        InterMotion::Translational([Some(coded(0, 1, -16, 0)), None])
+    );
+}
+
+#[test]
+fn regular_residual_coding_with_transform_skip_never_consumes_mts_bins() {
+    // VTM 24.0, lossless 64x64 WPP. The first 16x4 intra CU and
+    // four 32x32 inter CUs have non-DC coefficients coded by regular
+    // residual_coding(). Luma transform skip still suppresses mts_idx.
+    let intra = include_bytes!("../vtm-wpp-ts-intra-rrc.vvc");
+    let unit = &assemble(intra)[0];
+    assert_eq!(
+        unit.config().sequence().sps_explicit_mts_intra_enabled_flag,
+        Some(true)
+    );
+    assert_eq!(
+        unit.slices()[0]
+            .controls
+            .sh_ts_residual_coding_disabled_flag,
+        Some(true)
+    );
+    let picture = alongside(intra, BUDGET);
+    assert_eq!(
+        native_sha256(&picture[0]),
+        "024f7f83a411aaddd406ab7420e034f7c52fa22166af66a1b9a473f79d85b1b0"
+    );
+    assert_eq!(
+        trace_digest(&picture, true),
+        "b02ddc2a07475e8754da8f8a4e50012d9fc72ea2f08ffb53d480aa23cbff6e12"
+    );
+
+    assert_eq!(
+        assemble(WPP_TS_INTER)[1].slices()[0]
+            .controls
+            .sh_ts_residual_coding_disabled_flag,
+        Some(true)
+    );
+    check_inter_mts(
+        WPP_TS_INTER,
+        &[155],
+        "edb0f6d0d94d677ae5bcdd729a0594dd83a633ee620653e62d63658f874a31b6",
+        [
+            "6dbe569b84a1d89ce7b64b7dcb3d3746b2f40b2cc1572267bfa1c33f3d1ebc65",
+            "0633dbbbdf31c7cc9daec1dcd30fbfc4d67fdfb851ad12561a0a902e6d29dc6f",
+            "0633dbbbdf31c7cc9daec1dcd30fbfc4d67fdfb851ad12561a0a902e6d29dc6f",
+        ],
+    );
 }
 
 #[test]
@@ -4711,31 +4810,35 @@ fn row_failure_points_at_the_subset_and_invalidates_the_prediction_chain() {
     // WPP_IMPLICIT POC 1 lengths are 14, 8, 7 and 3 bytes. Keep every
     // declared offset in bounds. VTM rejects all these mutations.
     for (stream, byte, mask, subset, start, row) in [
-        (&entries[..], 1450, 8, 0, 0, 0),      // first entry one byte early
-        (&entries[..], 1451, 8, 2, 22, 0),     // third entry one byte late
-        (WPP_EDGE_QT, 323, 1, 1, 24, 1),       // after inferred dual-tree splits
-        (ROW_EDGE_QT, 434, 1, 0, 0, 1),        // stop bit after a partial CTU
+        (&entries[..], 1450, 8, 0, 0, 0),  // first entry one byte early
+        (&entries[..], 1451, 8, 2, 22, 0), // third entry one byte late
+        (WPP_INTER_MTS, 1859, 1, 0, 0, 0), // after explicit transform indices
+        (WPP_INTER_MTS, 1892, 1, 1, 41, 1),
+        (WPP_TS_INTER, 438, 1, 0, 0, 0), // regular coding with transform skip
+        (WPP_TS_INTER, 592, 1, 1, 156, 1),
+        (WPP_EDGE_QT, 323, 1, 1, 24, 1), // after inferred dual-tree splits
+        (ROW_EDGE_QT, 434, 1, 0, 0, 1),  // stop bit after a partial CTU
         (RPR_TILE_SPLIT32, 1893, 1, 1, 25, 0), // final tile after 32x32 TUs
-        (WPP_IMPLICIT, 1445, 1, 0, 0, 0),      // invalid first offset register
-        (WPP_IMPLICIT, 1458, 2, 0, 0, 0),      // alignment one after first row
-        (WPP_IMPLICIT, 1466, 1, 1, 14, 1),     // padding after first tile
-        (WPP_IMPLICIT, 1473, 1, 2, 22, 0),     // padding after third subset
-        (WPP_IMPLICIT, 1474, 128, 3, 29, 1),   // invalid final offset register
-        (WPP_IMPLICIT, 1476, 1, 3, 29, 1),     // rbsp_trailing_bits()
-        (WPP_INTRA_CCLM, 1505, 1, 1, 14, 1),   // after the top-only CCLM CU
-        (ROW_FILTERS_P, 4620, 1, 0, 0, 2),     // SAO and CCALF in PH
-        (ROW_ALF_B, 5589, 1, 0, 0, 2),         // CCALF without SAO
-        (WPP_B32, 2085, 1, 2, 210, 2),         // third row at CTU size 32
-        (WPP_RPR_P32, 1651, 1, 1, 53, 1),      // 40x40 reference
-        (WPP_CC_P, 4882, 1, 2, 506, 2),        // PH, missing stop bit
-        (WPP_CC_B, 5520, 1, 2, 355, 2),        // SH, malformed trailing bits
-        (RPR_CC_P, 6170, 1, 1, 205, 1),        // Cr CCALF, explicit entry
-        (RPR_CC_B, 5302, 1, 1, 144, 1),        // luma ALF, implicit entry
-        (WPP_DENSE, 1691, 1, 0, 0, 0),         // CTU row ends before tile
-        (WPP_DENSE, 1944, 1, 1, 505, 1),       // bottom of first tile
-        (SAO_WIDE, 1403, 1, 0, 0, 1),          // row 1, same subset as row 0
-        (WPP_GRID, 4773, 1, 2, 34, 2),         // last row of two-column tile
-        (WPP_GRID, 4788, 1, 3, 55, 0),         // first row of one-column tile
+        (WPP_IMPLICIT, 1445, 1, 0, 0, 0), // invalid first offset register
+        (WPP_IMPLICIT, 1458, 2, 0, 0, 0), // alignment one after first row
+        (WPP_IMPLICIT, 1466, 1, 1, 14, 1), // padding after first tile
+        (WPP_IMPLICIT, 1473, 1, 2, 22, 0), // padding after third subset
+        (WPP_IMPLICIT, 1474, 128, 3, 29, 1), // invalid final offset register
+        (WPP_IMPLICIT, 1476, 1, 3, 29, 1), // rbsp_trailing_bits()
+        (WPP_INTRA_CCLM, 1505, 1, 1, 14, 1), // after the top-only CCLM CU
+        (ROW_FILTERS_P, 4620, 1, 0, 0, 2), // SAO and CCALF in PH
+        (ROW_ALF_B, 5589, 1, 0, 0, 2),   // CCALF without SAO
+        (WPP_B32, 2085, 1, 2, 210, 2),   // third row at CTU size 32
+        (WPP_RPR_P32, 1651, 1, 1, 53, 1), // 40x40 reference
+        (WPP_CC_P, 4882, 1, 2, 506, 2),  // PH, missing stop bit
+        (WPP_CC_B, 5520, 1, 2, 355, 2),  // SH, malformed trailing bits
+        (RPR_CC_P, 6170, 1, 1, 205, 1),  // Cr CCALF, explicit entry
+        (RPR_CC_B, 5302, 1, 1, 144, 1),  // luma ALF, implicit entry
+        (WPP_DENSE, 1691, 1, 0, 0, 0),   // CTU row ends before tile
+        (WPP_DENSE, 1944, 1, 1, 505, 1), // bottom of first tile
+        (SAO_WIDE, 1403, 1, 0, 0, 1),    // row 1, same subset as row 0
+        (WPP_GRID, 4773, 1, 2, 34, 2),   // last row of two-column tile
+        (WPP_GRID, 4788, 1, 3, 55, 0),   // first row of one-column tile
     ] {
         let mut damaged = stream.to_vec();
         damaged[byte] ^= mask;
@@ -4767,16 +4870,17 @@ fn row_failure_points_at_the_subset_and_invalidates_the_prediction_chain() {
                 1944 => Some("end_of_tile_one_bit"),
                 1403 => Some("end_of_slice_one_bit"),
                 1458 => Some("byte_alignment_bit_equal_to_one"),
-                1466 | 1473 | 4773 | 4788 => Some("byte_alignment_bit_equal_to_zero"),
-                434 | 4882 | 2085 => Some("rbsp_stop_one_bit"),
-                323 | 1476 | 1505 | 1651 | 1893 | 4620 | 5302 | 5520 | 5589 | 6170 => {
+                438 | 1466 | 1473 | 1859 | 4773 | 4788 => Some("byte_alignment_bit_equal_to_zero"),
+                434 | 1892 | 4882 | 2085 => Some("rbsp_stop_one_bit"),
+                323 | 592 | 1476 | 1505 | 1651 | 1893 | 4620 | 5302 | 5520 | 5589 | 6170 => {
                     Some("rbsp_alignment_zero_bit")
                 }
                 _ => None,
             } {
                 let error = source.downcast_ref::<DecodeError>().unwrap();
                 assert!(
-                    matches!(error,DecodeError::Syntax(codec_vvc::VvcCodecError::InvalidField{field,..}) if *field == expected)
+                    matches!(error,DecodeError::Syntax(codec_vvc::VvcCodecError::InvalidField{field,..}) if *field == expected),
+                    "byte {byte}, expected {expected}, got {error:?}"
                 );
             }
             assert!(matches!(

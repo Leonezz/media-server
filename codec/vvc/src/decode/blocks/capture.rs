@@ -21,7 +21,6 @@ use crate::{
     decode::{
         DecodeError, RowSyntax, backend, check_rows, deblocking, large_intra_tree,
         recovery::{Rows, decode_ctu},
-        requires_inter_mts_check,
         rpr::{ColumnScale, Projection, Sampler, TransformUnit, max_tb_size},
         slice_alf, slice_lmcs, slice_sao, walker_sequence,
     },
@@ -168,7 +167,6 @@ pub(in crate::decode) struct Capture {
     map: Result<Builder>,
     dmvr: bool,
     bdof: bool,
-    inter_mts: bool,
     large_intra: bool,
     edges: Option<TileEdges>,
     subblocks: SubblockEdges,
@@ -187,8 +185,7 @@ impl Capture {
     ) -> std::result::Result<Self, DecodeError> {
         let local = filters.is_some();
         let traversal = check_traversal(walker, au, local, rows);
-        let inter_mts = requires_inter_mts_check(au);
-        if (inter_mts || resampling || rows == RowSyntax::Subsets) && traversal.is_err() {
+        if (resampling || rows == RowSyntax::Subsets) && traversal.is_err() {
             return Err(DecodeError::InconsistentPicture);
         }
         let layout = walker.layout();
@@ -244,7 +241,6 @@ impl Capture {
                 && au.picture_header().ph_dmvr_disabled_flag != Some(true),
             bdof: walker.sps().tool_flags.bdof_enabled_flag
                 && au.picture_header().ph_bdof_disabled_flag != Some(true),
-            inter_mts,
             large_intra,
             deferred_sao: (defer_sao && au.slices().iter().any(|s| slice_sao(au, s))).then(|| {
                 SaoPicture::empty(layout.pic_width_in_ctbs_y, layout.pic_height_in_ctbs_y)
@@ -256,7 +252,7 @@ impl Capture {
     }
 
     fn walks_cus(&self, resampling: bool) -> bool {
-        self.inter_mts || self.large_intra || self.map.is_ok() || resampling
+        self.large_intra || self.map.is_ok() || resampling
     }
 
     pub(in crate::decode) fn decode_slice<'a, R: Copy>(
@@ -326,9 +322,6 @@ impl Capture {
                     let (_, tile) = placement.ok_or(DecodeError::InconsistentPicture)?;
                     let sampler = sampler.as_deref().ok_or(DecodeError::InconsistentPicture)?;
                     edges.check_leaf(tile, info, residual, walker, sampler)?;
-                }
-                if self.inter_mts && has_inter_mts_idx(info, &residual.luma_levels)? {
-                    return Err(DecodeError::Unsupported("explicit inter MTS syntax"));
                 }
                 let projected = if let Some(s) = sampler.as_deref() {
                     self.subblocks.record(walker, info, residual, s)?;
@@ -601,37 +594,6 @@ impl Capture {
     }
 }
 
-fn has_inter_mts_idx(info: &LeafCuInfo, levels: &[i32]) -> std::result::Result<bool, DecodeError> {
-    if info.pred_mode != CuPredMode::Inter
-        || info.tree == TreeType::DualTreeChroma
-        || !info.tu_y_coded_flag
-        || info.lfnst_idx != 0
-        || info.transform_skip_luma
-        || info.cb_width.max(info.cb_height) > 32
-        || info.isp_split != IspSplitType::NoSplit
-        || info.cu_sbt_flag
-    {
-        return Ok(false);
-    }
-    let w = info.cb_width as usize;
-    if w < 4 || info.cb_height < 4 || levels.len() != w * info.cb_height as usize {
-        return Err(DecodeError::InconsistentPicture);
-    }
-    // §§7.3.11.5 and 7.3.11.11. Luma coefficient groups in these
-    // unsplit TBs are 4x4. MtsZeroOutSigCoeffFlag excludes any group
-    // outside the top-left 4x4 groups, MtsDcOnly excludes DC alone.
-    let mut ac = false;
-    for (i, &level) in levels.iter().enumerate().skip(1) {
-        if level != 0 {
-            if i % w >= 16 || i / w >= 16 {
-                return Ok(false);
-            }
-            ac = true;
-        }
-    }
-    Ok(ac)
-}
-
 // H.266 V4 §§7.3.11.5, 7.3.11.10 and 7.4.12.10. For non-merge
 // inter, the walker reads cu_coded_flag. If set, an oversized CU
 // records every TU, SBT sets its own flag, and a single ordinary TU
@@ -819,51 +781,5 @@ mod tests {
         residual.inter_tus.clear();
         residual.luma_levels.resize(256, 0);
         assert!(!uncoded_amvp(&info, &residual));
-    }
-
-    #[test]
-    fn inter_mts_presence_depends_on_significant_luma_groups() {
-        let info = LeafCuInfo {
-            pred_mode: CuPredMode::Inter,
-            cb_width: 32,
-            cb_height: 32,
-            tu_y_coded_flag: true,
-            ..Default::default()
-        };
-        let mut coeffs = [0; 32 * 32];
-        coeffs[0] = 3;
-        assert!(!has_inter_mts_idx(&info, &coeffs).unwrap());
-        coeffs[15 * 32 + 15] = -4;
-        assert!(has_inter_mts_idx(&info, &coeffs).unwrap());
-        for i in [16, 16 * 32] {
-            coeffs[i] = 1;
-            assert!(!has_inter_mts_idx(&info, &coeffs).unwrap());
-            coeffs[i] = 0;
-        }
-        assert!(has_inter_mts_idx(&info, &coeffs[1..]).is_err());
-        for absent in [
-            LeafCuInfo {
-                cu_sbt_flag: true,
-                ..info
-            },
-            LeafCuInfo {
-                transform_skip_luma: true,
-                ..info
-            },
-            LeafCuInfo {
-                cb_width: 64,
-                ..info
-            },
-            LeafCuInfo {
-                pred_mode: CuPredMode::Intra,
-                ..info
-            },
-            LeafCuInfo {
-                tree: TreeType::DualTreeChroma,
-                ..info
-            },
-        ] {
-            assert!(!has_inter_mts_idx(&absent, &coeffs).unwrap());
-        }
     }
 }
