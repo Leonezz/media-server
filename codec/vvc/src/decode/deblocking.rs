@@ -143,6 +143,7 @@ pub(super) fn within_cu_limit(config: &VvcConfig) -> bool {
         config.reference_geometry().coded_size(),
         config.sequence().prefix.sps_chroma_format_idc,
         4,
+        false,
     )
 }
 
@@ -159,13 +160,23 @@ pub(super) fn within_cu_limit(config: &VvcConfig) -> bool {
 // MinQtSize is at least MinCbSizeY, BT needs > MinCbSizeY and
 // TT needs > 2 * MinCbSizeY in the split dimension. Picture edges
 // are aligned to that grid, including inferred boundary splits.
-// With an 8x8 or larger floor charge a full second tree for 4:2:0.
-fn fits_projection((width, height): (u32, u32), format: VvcChromaFormat, min_cb: u32) -> bool {
+//
+// With an 8x8 or larger floor no split can start a local dual
+// tree. Every nonzero ModeTypeCondition (§7.4.12.4) would produce
+// a child of area at most 32 or width 4. Only a global dual-tree
+// I slice can then have a second leaf for a minimum cell.
+fn fits_projection(
+    (width, height): (u32, u32),
+    format: VvcChromaFormat,
+    min_cb: u32,
+    dual_intra: bool,
+) -> bool {
     let cells = u64::from(width.div_ceil(min_cb)) * u64::from(height.div_ceil(min_cb));
     let chroma = match format {
         VvcChromaFormat::Monochrome => 0,
         VvcChromaFormat::Yuv420 if min_cb == 4 => cells.div_ceil(2),
-        VvcChromaFormat::Yuv420 => cells,
+        VvcChromaFormat::Yuv420 if dual_intra => cells,
+        VvcChromaFormat::Yuv420 => 0,
         VvcChromaFormat::Yuv422 | VvcChromaFormat::Yuv444 => return false,
     };
     cells + chroma <= MAX_CUS as u64
@@ -198,6 +209,7 @@ pub(super) fn fits_subsets(
         config.reference_geometry().coded_size(),
         sequence.prefix.sps_chroma_format_idc,
         1 << (sequence.sps_log2_min_luma_coding_block_size_minus2 + 2),
+        kind == VvcSliceType::I && sequence.sps_qtbtt_dual_tree_intra_flag == Some(true),
     ) || fits_bin_budget(min_bins, slices)
 }
 
@@ -321,13 +333,13 @@ mod tests {
     fn independent_trees_and_partial_cells_share_the_projection_limit() {
         // 43,648 luma cells plus up to 21,824 local chroma leaves.
         use VvcChromaFormat::*;
-        assert!(fits_projection((512, 1364), Yuv420, 4));
-        assert!(!fits_projection((512, 1365), Yuv420, 4));
-        assert!(!fits_projection((u32::MAX, u32::MAX), Yuv420, 4));
-        assert!(fits_projection((512, 2048), Monochrome, 4));
-        assert!(!fits_projection((512, 2049), Monochrome, 4));
+        assert!(fits_projection((512, 1364), Yuv420, 4, false));
+        assert!(!fits_projection((512, 1365), Yuv420, 4, false));
+        assert!(!fits_projection((u32::MAX, u32::MAX), Yuv420, 4, false));
+        assert!(fits_projection((512, 2048), Monochrome, 4, false));
+        assert!(!fits_projection((512, 2049), Monochrome, 4, false));
         for format in [Yuv422, Yuv444] {
-            assert!(!fits_projection((64, 64), format, 4));
+            assert!(!fits_projection((64, 64), format, 4, false));
         }
     }
 
@@ -337,20 +349,33 @@ mod tests {
         for side in [8, 16, 32, 64] {
             let width = 64 * side;
             let height = 512 * side;
-            assert!(fits_projection((width, height), Yuv420, side));
-            assert!(!fits_projection((width, height + side), Yuv420, side));
-            assert!(fits_projection((width, 2 * height), Monochrome, side));
+            assert!(fits_projection((width, height), Yuv420, side, true));
+            assert!(!fits_projection((width, height + side), Yuv420, side, true));
+            assert!(fits_projection((width, 2 * height), Yuv420, side, false));
+            assert!(!fits_projection(
+                (width, 2 * height + side),
+                Yuv420,
+                side,
+                false
+            ));
+            assert!(fits_projection(
+                (width, 2 * height),
+                Monochrome,
+                side,
+                false
+            ));
             assert!(!fits_projection(
                 (width, 2 * height + side),
                 Monochrome,
-                side
+                side,
+                false
             ));
-            assert!(!fits_projection((u32::MAX, u32::MAX), Yuv420, side));
+            assert!(!fits_projection((u32::MAX, u32::MAX), Yuv420, side, true));
             for format in [Yuv422, Yuv444] {
-                assert!(!fits_projection((width, height), format, side));
+                assert!(!fits_projection((width, height), format, side, true));
             }
         }
-        assert!(fits_projection((1920, 1080), Yuv420, 8));
+        assert!(fits_projection((1920, 1080), Yuv420, 8, true));
     }
 
     #[test]

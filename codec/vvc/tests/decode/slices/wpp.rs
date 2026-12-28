@@ -503,7 +503,7 @@ fn a_skipped_cu_may_have_only_one_coded_bin() {
 #[test]
 fn minimum_blocks_bound_every_slice_including_partial_ctus() {
     // VTM 24.0, constant 128 input, Log2MinCuSize=3, MMVD=0 and
-    // MaxNumMergeCand=1. 512x4096 fits exactly at two 8x8 trees.
+    // MaxNumMergeCand=1. 512x4096 would fit even at two 8x8 trees.
     // 1920x1080 has a partial final row of CTU 128 and 15 slices.
     let limit = include_bytes!("../../vtm-wpp-slices-min8-limit.vvc");
     let hd = include_bytes!("../../vtm-wpp-slices-min8-hd.vvc");
@@ -567,6 +567,60 @@ fn minimum_blocks_and_inferred_splits_keep_the_actual_dual_tree_and_motion() {
         1,
         2364,
         "VVC slice 2, CABAC subset 17 at slice data RBSP byte 34, local CTU row 17",
+        "byte_alignment_bit_equal_to_zero",
+    );
+}
+
+#[test]
+fn a_global_dual_tree_applies_to_the_intra_picture_only() {
+    // VTM 24.0, 504x4184, Log2MinCuSize=3, 48x48 moving corners.
+    // 63*523 minimum blocks fit one tree but exceed the limit at two.
+    let joint = include_bytes!("../../vtm-wpp-slices-min8-joint.vvc");
+    let mixed = include_bytes!("../../vtm-wpp-slices-min8-mixed.vvc");
+    for (stream, dual, inter_count, intra_pixels, inter_pixels) in [
+        (
+            &joint[..],
+            false,
+            760,
+            "fcccfdfc3679759c3b01f63df30430e0b8ff5094b36ff76d8d7b928a18f5f3e1",
+            "e9c1203fd2eecb29ac77b969ed98417c45387819584ae75b0b3b3755bac72502",
+        ),
+        (
+            mixed,
+            true,
+            753,
+            "a991e24c53a0689e4be900a4c57da0c21383629f96b838d607c9817d1eb01c03",
+            "fa72991a907654bd406f543f0af8e3f1483391dd1ea99ab6461b21ce3cd11070",
+        ),
+    ] {
+        let frames = assemble(stream);
+        let seq = frames[0].config().sequence();
+        assert_eq!(seq.sps_qtbtt_dual_tree_intra_flag, Some(dual));
+        assert_eq!(seq.sps_log2_min_luma_coding_block_size_minus2, 1);
+        let pictures = alongside(stream, 4 * BUDGET);
+        assert_eq!(native_sha256(&pictures[0]), intra_pixels);
+        assert_eq!(native_sha256(&pictures[1]), inter_pixels);
+        if dual {
+            assert_eq!(
+                pictures[0].block_map(),
+                Err(BlockMapError::Unsupported("tile or slice partitions"))
+            );
+        } else {
+            assert_eq!(pictures[0].block_map().unwrap().units().len(), 979);
+        }
+        let map = pictures[1].block_map().unwrap();
+        assert_eq!(map.units().len(), inter_count);
+        let last = map.at(503, 4183).unwrap();
+        assert_eq!((last.rect.width, last.rect.height), (8, 8));
+        assert_eq!((last.slice_index, last.ctu_address), (7, 527));
+        assert_motion(&pictures[1], (0, 24), 0, 0, [20, 16]);
+        assert_motion(&pictures[1], (503, 4183), 0, 0, [0, 0]);
+    }
+    check_termination(
+        mixed,
+        1,
+        3532,
+        "VVC slice 2, CABAC subset 43 at slice data RBSP byte 86, local CTU row 43",
         "byte_alignment_bit_equal_to_zero",
     );
 }
