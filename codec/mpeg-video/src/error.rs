@@ -46,6 +46,9 @@ pub enum VideoError {
         resource: &'static str,
         limit: usize,
     },
+    /// No sequence was supplied by this sample or its decoding context.
+    #[error("missing active MPEG-2 sequence")]
+    MissingSequence,
     #[error("missing MPEG video {syntax}")]
     Missing { syntax: &'static str },
 }
@@ -92,6 +95,7 @@ impl Diagnostic for VideoError {
             Self::Limit { resource, limit } => {
                 reason!("mpeg_video.limit", resource = *resource, limit = *limit)
             }
+            Self::MissingSequence => reason!("mpeg_video.missing_sequence"),
             Self::Missing { syntax } => reason!("mpeg_video.missing", syntax = *syntax),
         })
     }

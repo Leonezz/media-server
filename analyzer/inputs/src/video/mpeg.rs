@@ -1,10 +1,12 @@
-//! File-only MPEG video header inspection. A record may contain multiple
-//! start codes. Keep its physical boundary intact so adjacent headers and
-//! layer changes are interpreted by the codec in transmission order.
+//! File-only MPEG video records. Keep the sample boundary intact so the codec
+//! can interpret headers and configuration changes in transmission order.
+mod picture;
 use super::*;
+use crate::ingest::presentation::{H262 as H262Pictures, Producers};
 use crate::{codecs, targets as t, units as u};
 use analyzer_core::{AnalyzerResult, RecordContext, presentation::PresentationIndex};
 use codec_mpeg_video::{VideoError, VideoResult, h262, visual};
+pub use picture::{H262Sample, indexed_h262_sample};
 use wire_codec::{InspectReport, WireDecode, WireDecodeWith, WireInspect, WireInspectWith};
 use yams_diagnostics::{Diagnostic, DiagnosticReport};
 
@@ -18,9 +20,9 @@ pub(crate) fn mpeg_headers(codec: &CodecKind) -> bool {
 pub(super) const H262: Binding = Binding {
     codec: codecs::MPEG2_VIDEO,
     common: None,
-    install: install::<HeadersOnly>,
-    create: create::<H262Reader>,
-    limit: None,
+    install: install::<Producers<H262Pictures>>,
+    create: create::<picture::Reader>,
+    limit: Some(|_| None),
     configuration: None,
     syntax: &[Syntax {
         watches: &[
@@ -115,18 +117,16 @@ fn outcome(kind: FrameKind, result: VideoResult<()>) -> Outcome {
     };
     Outcome {
         diagnosis: result.as_ref().err().map(|error| Box::new(report(error))),
-        ..Outcome::new(kind, result.is_err())
-    }
-}
-
-#[derive(Debug, Default)]
-struct H262Reader;
-impl AccessUnits for H262Reader {
-    fn read(&mut self, mut packet: Packet<'_>) -> Outcome {
-        packet.append(u::MPEG2_HEADERS, t::MPEG2_HEADERS, "H.262");
-        outcome(
-            packet.kind,
-            h262::Headers::decode_exact(packet.bytes).map(|_| ()),
+        // A valid stream may require unsupported tools or a preceding sequence.
+        // Neither is evidence of malformed bytes in this record.
+        ..Outcome::new(
+            kind,
+            result.is_err_and(|e| {
+                !matches!(
+                    e,
+                    VideoError::Unsupported { .. } | VideoError::MissingSequence
+                )
+            }),
         )
     }
 }
