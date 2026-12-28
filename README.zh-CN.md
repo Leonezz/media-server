@@ -200,7 +200,7 @@ MoQ 使用 MOQT-23、MSF-02 轨道目录和 LOC-05 媒体对象。原生 QUIC �
 
 项目尚未取得 ISO/IEC 14496-15:2024 正文，暂不支持将 VVC 封装到 MP4 或从 MP4 解码 VVC。YAMS 尚未采用 AV2 的 RTP 载荷标准。
 
-桌面 Analyzer 和启用 `deep-analysis` 的 `yams-probe` 均可用原生 Rust 解码器重建这两种视频。命令行用 `--picture` 选编码画面，用 `--display` 选某次显示。对本地 VVC Annex B 文件，可在 `yams-probe` 命令或 `yams-analyzer` 启动时加上 `--vvc-operating-point OLS:HTID`，指定输出层集和最高时间层。可检查层间参考，预览符合条件的多层画面，包括引用低分辨率层的画面。两种编码都能查看像素值和直方图、核对受支持的画面哈希。还可检查受支持 VVC 画面的亮度编码单元和解码端细化前的运动矢量。如果所选 MP4 片段只使用一个样本项、未加密且没有关联透明度轨，可用桌面导出对话框或 [`yams-probe extract --av2-annex-b`](docs/reference.md#av2-annex-b) 提取 AV2 裸流。
+桌面 Analyzer 和启用 `deep-analysis` 的 `yams-probe` 均可用原生 Rust 解码器重建这两种视频。命令行用 `--picture` 选编码画面，用 `--display` 选某次显示。对本地 VVC Annex B 文件，可在 `yams-probe` 命令或 `yams-analyzer` 启动时加上 `--vvc-operating-point OLS:HTID`，指定输出层集和最高时间层。可检查层间参考，预览符合条件的多层画面，包括引用低分辨率层的画面。两种编码都能查看像素值和直方图、核对受支持的画面哈希。还可检查受支持 AV2 和 VVC 画面的亮度块与运动矢量。AV2 显示刷新前的参考槽位和缩放前的矢量，VVC 显示编码单元和解码端细化前的矢量。如果所选 MP4 片段只使用一个样本项、未加密且没有关联透明度轨，可用桌面导出对话框或 [`yams-probe extract --av2-annex-b`](docs/reference.md#av2-annex-b) 提取 AV2 裸流。
 
 [查看端点](https://yams.zhuwenq.cc/#protocols) · [各协议的编码限制](docs/reference.md#跨协议实时互转支持矩阵) · [Analyzer 输入与示例](docs/reference.md#vvc-av2)
 

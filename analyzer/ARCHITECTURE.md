@@ -1016,11 +1016,16 @@ prediction traces or measured reference usage.
   [Wavefront decoding](../codec/vvc/src/decode/recovery/rows.rs) transfers
   entropy contexts at row boundaries. A picture-local view applies signalled
   partition overrides to the row reader and reconstruction walker together.
+  Row decoding preserves luma and chroma quantization group boundaries.
+  With a 32-sample transform limit, supported single-tree intra blocks are
+  reconstructed in transform order while capture retains the coded partition.
   Dual-tree intra coding keeps separate
   split neighbours for luma and chroma. The decoder reads each CTU's ALF
   controls once before either tree. [Subblock motion](../codec/vvc/src/decode/rpr/subblock.rs)
   checks the reconstructed motion field against the selected collocated
   picture and inter-layer slots before a picture can become a reference.
+  The deblocking pass uses the original coding and transform boundaries
+  and the reconstructed subblock motion field.
   [Coding unit capture](decode/src/elementary/vvc_blocks.rs) maps luma leaves
   to the visible crop, with a 32 MiB budget per retained picture. Translational
   units expose each selected reference slot and the spatial vector before
@@ -1037,7 +1042,14 @@ prediction traces or measured reference usage.
   parameters. Switch
   and RAS pictures require a backend representation that preserves reference
   distances and the active prediction and restoration tools. The decoder
-  joins complete tile groups without changing the source index. Multi-frame
+  joins complete tile groups without changing the source index.
+  [Block inspection](decode/src/elementary/av2_blocks.rs) binds each luma
+  leaf to its coded tile group, including continuations, and resolves ranked
+  references through the pre-refresh map to the originating unit. Translations
+  use eighths of a luma sample before scaling. A model without a uniform
+  translation retains its known references. Redisplays inspect the producer.
+  Map capture has a separate byte budget and can fail without losing pixels.
+  Multi-frame
   headers can change the coded dimensions, segmentation table or tile grid.
   The backend copy must preserve each effective boundary. [Bridge pictures](../codec/av2/src/decode/bridge.rs)
   use ungrained references, including coded edges, and can feed ordinary inter

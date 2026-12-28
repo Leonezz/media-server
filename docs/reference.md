@@ -652,7 +652,7 @@ AV2 长度前缀完整但值为零时，只标记该前缀损坏并继续检查�
 **VVC 的参考与输出。** [解码图像缓冲区（DPB）](../codec/vvc/src/output.rs) 依据画面顺序计数（POC）、每个切片的长短期参考列表和重排限制确定显示顺序。码流结束单元（EOB）可触发剩余输出。单独的序列结束单元（EOS）或文件读完都不会触发剩余画面显示。
 
 - 独立起播标记要求配置齐全且不依赖更早后缀 APS 的 IDR。解码器还可从满足刷新条件的 CRA 或 GDR 重放。从 CRA 冷启动时跳过关联的 RASL。GDR 恢复期间按 H.266 §8.3.4 为允许生成的短期参考图填充中性样本，恢复前的画面不显示。需生成长期、层间或重采样参考图时拒绝重建。若依赖先前的后缀 APS，须从提供它的访问单元开始重放。
-- [原生解码样本](../codec/vvc/tests/decode.rs)覆盖 8 位和 10 位 4:2:0、10 位单色。PPS 启用图内混合 NAL 类型、预测需要不可用的参考像素或历史不完整时，重建会中断，直到出现新的有效刷新点。[参考图像重采样](../codec/vvc/src/decode/rpr.rs)支持部分缩放窗口、分辨率变化、双向预测和显式加权组合。需要生成的缺失参考图不参与重采样。[波前解码](../codec/vvc/src/decode/recovery/rows.rs)支持部分单片、单瓦片的 I、P 和 B 画面。支持按图覆盖分区约束、I 片亮度与色度双树，以及部分 I、P、B 片的自适应环路滤波（ALF）和跨分量 ALF。子块时域运动预测（SbTMVP）会核对并行合并区域的邻块可用性和实际运动场。若层间参考要求修正同一编码单元内不同的子块运动，目前只在关闭去块滤波且能准确表达各子块时重建。码流含解码图像哈希 SEI 时，`doctor --decode` 可对裁剪前的分量平面核对 MD5、CRC 或校验和。结果见 `coverage.decode.picture_hashes`，不一致时报告 `PICTURE_HASH_MISMATCH`。
+- [原生解码样本](../codec/vvc/tests/decode.rs)覆盖 8 位和 10 位 4:2:0、10 位单色。PPS 启用图内混合 NAL 类型、预测需要不可用的参考像素或历史不完整时，重建会中断，直到出现新的有效刷新点。[参考图像重采样](../codec/vvc/src/decode/rpr.rs)支持部分缩放窗口、分辨率变化、双向预测和显式加权组合。需要生成的缺失参考图不参与重采样。[波前解码](../codec/vvc/src/decode/recovery/rows.rs)支持部分单片、单瓦片的 I、P 和 B 画面。支持按图覆盖分区约束、亮度和色度量化组、I 片亮度与色度双树，以及部分 I、P、B 片的自适应环路滤波（ALF）和跨分量 ALF。单树画面在最大亮度变换尺寸为 32 时，可按变换单元顺序重建部分较大的编码单元，块图仍记录原始编码单元。子块时域运动预测（SbTMVP）会核对并行合并区域的邻块可用性和实际运动场。若层间参考要求修正同一编码单元内不同的子块运动，解码器会核对运动场，去块滤波使用原始分区边界。无法精确表示的运动仍会中断重建。码流含解码图像哈希 SEI 时，`doctor --decode` 可对裁剪前的分量平面核对 MD5、CRC 或校验和。结果见 `coverage.decode.picture_hashes`，不一致时报告 `PICTURE_HASH_MISMATCH`。
 
 **AV2 的参考与输出。** [帧头解析](../codec/av2/src/frame/info.rs)跟踪预测和全局运动、量化与分段、变换和滤波参数、分块布局及后续分块组。一个时间单元可包含多幅编码画面，一幅画面可同时刷新多个参考槽。[输出跟踪](../codec/av2/src/assembly/output.rs)从闭环关键帧开始，对每个独立扩展层分别维护参考槽和待显示队列。时间层依赖决定可见参考槽，展开后的顺序提示值和嵌入层编号共同决定层内输出次序。层配置、操作点和图集声明均保留原始位置。
 
@@ -662,7 +662,7 @@ AV2 长度前缀完整但值为零时，只标记该前缀损坏并继续检查�
 - 用 `--picture` 检查合成胶片颗粒前的重建样本。用 `--display` 查看显示事件时，Analyzer 先裁剪，再按显示指令选用的模型和种子在副本上合成颗粒。SEF 可添加、替换或移除颗粒，参考图像保持原样。
 - [帧元数据](../analyzer/inputs/src/ingest/elementary/av2_metadata.rs)记录声明、更新、取消和继承的来源。时间码的时、分、秒可分别追溯到不同的 OBU。码流携带解码帧哈希时，`doctor --decode` 会按声明核对重建或显示时的整帧、分量 MD5。显示已有帧时单独核验本次显示。整帧通过但某个分量不符时仍报告 `PICTURE_HASH_MISMATCH`。
 
-**验证像素。** 桌面 Analyzer 和启用 `deep-analysis` 的 `yams-probe` 使用[原生 Rust 解码器](../analyzer/decode/src/elementary.rs)。两种编码都可预览、导出 PNG、读取原位深分量和直方图。VVC 可用 `video blocks` 检查受支持画面的亮度叶编码单元，用 `video motion` 查看平移预测的 L0/L1 参考槽和运动矢量。分量以 1/16 亮度样本为单位，取自解码端细化前的运动场。几何分区和子块运动只标出模式。某些画面可重建像素但无法生成块图，具体原因见 `block_error`。AV2 暂无块图。两者均不提供逐像素预测追踪或 `refs --mode used`。序列声明的最大宽高每边不得超过 16,888，亮度样本数不得超过 35,651,584，参考缓存另有总量限制。轻量构建仍可查索引、语法和 VVC 候选参考。
+**验证像素。** 桌面 Analyzer 和启用 `deep-analysis` 的 `yams-probe` 使用[原生 Rust 解码器](../analyzer/decode/src/elementary.rs)。两种编码都可预览、导出 PNG、读取原位深分量和直方图。VVC 可用 `video blocks` 检查受支持画面的亮度叶编码单元，用 `video motion` 查看平移预测的 L0/L1 参考槽和运动矢量。分量以 1/16 亮度样本为单位，取自解码端细化前的运动场。几何分区和子块运动只标出模式。某些画面可重建像素但无法生成块图，具体原因见 `block_error`。AV2 的 `video blocks` 和 `video motion` 按原始生产帧返回亮度叶块，重显沿用生产帧的块图。可查看裁剪前后的范围、超级块、瓦片及其所在 OBU、分段、量化索引和预测模式。参考项保留排名、刷新前的槽号和来源单元。平移量以缩放前的 1/8 亮度样本为单位。无法用单一平移表示时，`translation` 为 `null`，不等同于零运动。整图 TIP 等没有编码叶块的画面仍可预览。两者均不提供逐像素预测追踪或 `refs --mode used`。序列声明的最大宽高每边不得超过 16,888，亮度样本数不得超过 35,651,584，参考缓存另有总量限制。轻量构建仍可查索引、语法和 VVC 候选参考。
 
 以下示例在仓库根目录执行。前三条只读取索引和参考列表，其余命令需要启用解码器。
 
@@ -671,6 +671,8 @@ AV2 长度前缀完整但值为零时，只标记该前缀损坏并继续检查�
 ./target/release/yams-probe query pictures codec/vvc/tests/vtm-ols.vvc --vvc-operating-point 1:0 --format json
 ./target/release/yams-probe video refs codec/vvc/tests/vvenc-b.vvc --display 0 --mode candidates
 ./target/release/yams-probe video pixel analyzer/inputs/tests/svt-av2.ivf --display 2 --xy 0,0 --format json
+./target/release/yams-probe video blocks analyzer/inputs/tests/svt-av2.ivf --picture 0 --xy 64,0 --format json
+./target/release/yams-probe video motion analyzer/inputs/tests/svt-av2.ivf --display 2 --format json
 ./target/release/yams-probe video pixel analyzer/inputs/tests/vtm.vvc --picture 0 --xy 8,8 --format json
 ./target/release/yams-probe video blocks analyzer/inputs/tests/vtm.vvc --picture 1 --require-complete
 ./target/release/yams-probe video motion analyzer/inputs/tests/vtm.vvc --display 1 --xy 0,0
