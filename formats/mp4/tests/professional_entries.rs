@@ -283,6 +283,55 @@ fn quicktime_alac_wave_is_bounded_and_writes_the_same_direct_configuration() {
     }
 }
 
+fn check_sound_child(raw: &[u8], child: &str, start: usize, expected: (FourCC, &str)) {
+    let report = SampleDescriptionBox::inspect_slice(raw);
+    let path = format!("entries[0].box_payload.{child}.box_header.box_type");
+    let node = report
+        .tree
+        .find_by_path(&path)
+        .unwrap_or_else(|| panic!("{path}: {}", report.tree));
+    assert_eq!(node.status, wire_codec::NodeStatus::Invalid, "{path}");
+    assert_eq!(node.span.byte_range(), start..start + 4, "{path}");
+    for err in [
+        SampleDescriptionBox::decode_exact(raw).unwrap_err(),
+        report.parsed.unwrap_err(),
+    ] {
+        assert!(
+            matches!(err, Mp4FormatError::InvalidField { box_type, field, .. }
+            if (box_type, field) == expected),
+            "{path}: {err:?}"
+        );
+    }
+}
+
+#[test]
+fn quicktime_sound_child_type_rejects_conflicts_before_payload_framing() {
+    let inner = &ALAC[44..80];
+    let layout = &ALAC[80..];
+    let wave = (FourCC::WAVE, "sound_description");
+    let chan = (FourCC::ALAC, "chan");
+    let inside =
+        |outer: u8, index: u8| format!("child_box[{outer}].box_payload.wave.child_box[{index}]");
+    for next in [layout, &layout[..8]] {
+        let outer = [&alac_wave(&ALAC[44..])[..], next].concat();
+        check_sound_child(&alac_entry(&outer), "child_box[1]", 136, chan);
+        let nested = [layout, &alac_wave(&[inner, next].concat())].concat();
+        check_sound_child(&alac_entry(&nested), &inside(1, 2), 128, chan);
+        let repeated = alac_wave(&[layout, next].concat());
+        check_sound_child(&alac_entry(&repeated), &inside(0, 2), 92, chan);
+        let mut after = alac_wave(inner);
+        after.extend(next);
+        after[3] += next.len() as u8;
+        check_sound_child(&alac_entry(&after), &inside(0, 3), 112, wave);
+    }
+    for next in [inner, &inner[..8], b"\0\0\0\x1cwave"] {
+        let children = alac_wave(&[inner, next].concat());
+        check_sound_child(&alac_entry(&children), &inside(0, 2), 104, wave);
+    }
+    let repeated = alac_wave(b"\0\0\0\x0cfrma");
+    check_sound_child(&alac_entry(&repeated), &inside(0, 1), 68, wave);
+}
+
 #[test]
 fn alac_duplicate_missing_and_malformed_children_never_consume_a_sibling() {
     use mp4_formats::boxes::AlacSpecificBox;
@@ -756,6 +805,14 @@ fn quicktime_mp4a_configuration_inside_wave_stays_in_its_own_child() {
         .unwrap_or_else(|| panic!("{}", r.tree));
     assert_eq!(desc.span.byte_range(), 100..131);
     coverage(&r.tree, input.len());
+    let mut duplicate = input.clone();
+    duplicate[131..].copy_from_slice(b"\0\0\0\x27esds");
+    check_sound_child(
+        &duplicate,
+        "child_box[0].box_payload.wave.child_box[3]",
+        135,
+        (FourCC::WAVE, "sound_description"),
+    );
     input[79] = b'v';
     assert!(SampleDescriptionBox::decode_exact(Bytes::from(input)).is_err());
 }

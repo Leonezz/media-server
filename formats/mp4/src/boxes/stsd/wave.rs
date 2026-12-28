@@ -1,5 +1,7 @@
 //! QuickTime sound descriptions can carry one codec configuration inside
 //! a wave atom. The canonical writer emits the configuration directly.
+use std::cell::OnceCell;
+
 use wire_codec::{ByteCursor, WireInspect, WireSchema};
 
 use super::{AlacSpecificBox, QuickTimeChannelLayout, apple};
@@ -8,7 +10,7 @@ use crate::{
     descriptors::EsdsBox,
     errors::{Mp4FormatError, Mp4FormatResult},
     fourcc::FourCC,
-    header::{decode_child_boxes, finish_exact_sub},
+    header::{decode_child_boxes_checked, finish_exact_sub},
 };
 
 #[derive(WireSchema)]
@@ -43,21 +45,29 @@ struct Wave {}
 pub(super) fn read_mp4a(c: &mut impl ByteCursor) -> Mp4FormatResult<EsdsBox> {
     let f = &Wave::F;
     let mut esds = None;
-    read_children(c, FourCC::MP4A, |kind, sub| {
-        match kind {
-            FourCC::MP4A => {
-                sub.u32_be(f.mp4a_reserved)?;
+    let mut seen_esds = false;
+    read_children(
+        c,
+        FourCC::MP4A,
+        |kind| {
+            if kind == FourCC::ESDS && std::mem::replace(&mut seen_esds, true) {
+                return Err(invalid("duplicate esds box"));
             }
-            FourCC::ESDS => {
-                if esds.is_some() {
-                    return Err(invalid("duplicate esds box"));
+            Ok(())
+        },
+        |kind, sub| {
+            match kind {
+                FourCC::MP4A => {
+                    sub.u32_be(f.mp4a_reserved)?;
                 }
-                esds = Some(sub.scope(f.esds, EsdsBox::decode_wire)?);
+                FourCC::ESDS => {
+                    esds = Some(sub.scope(f.esds, EsdsBox::decode_wire)?);
+                }
+                _ => sub.advance(f.unknown_box, sub.remaining())?,
             }
-            _ => sub.advance(f.unknown_box, sub.remaining())?,
-        }
-        Ok(())
-    })?;
+            Ok(())
+        },
+    )?;
     esds.ok_or(Mp4FormatError::MissingRequiredBox {
         parent: FourCC::WAVE,
         child: FourCC::ESDS,
@@ -66,29 +76,36 @@ pub(super) fn read_mp4a(c: &mut impl ByteCursor) -> Mp4FormatResult<EsdsBox> {
 
 pub(super) fn read_alac(
     c: &mut impl ByteCursor,
-    chan: &mut Option<QuickTimeChannelLayout>,
+    chan: &OnceCell<QuickTimeChannelLayout>,
 ) -> Mp4FormatResult<AlacSpecificBox> {
     let f = &Wave::F;
     let mut alac = None;
-    read_children(c, FourCC::ALAC, |kind, sub| {
-        match kind {
-            FourCC::ALAC => {
-                if alac.is_some() {
-                    return Err(invalid("duplicate alac box"));
-                }
-                alac = Some(sub.scope(f.alac, AlacSpecificBox::decode_wire)?);
+    let mut seen_alac = false;
+    read_children(
+        c,
+        FourCC::ALAC,
+        |kind| match kind {
+            FourCC::ALAC if std::mem::replace(&mut seen_alac, true) => {
+                Err(invalid("duplicate alac box"))
             }
-            FourCC::CHAN => {
-                if chan.is_some() {
-                    return Err(apple::duplicate_layout());
+            FourCC::CHAN if chan.get().is_some() => Err(apple::duplicate_layout()),
+            FourCC::WAVE => Err(invalid("nested wave atom")),
+            _ => Ok(()),
+        },
+        |kind, sub| {
+            match kind {
+                FourCC::ALAC => {
+                    alac = Some(sub.scope(f.alac, AlacSpecificBox::decode_wire)?);
                 }
-                *chan = Some(sub.scope(f.chan, QuickTimeChannelLayout::decode_wire)?);
+                FourCC::CHAN => {
+                    chan.set(sub.scope(f.chan, QuickTimeChannelLayout::decode_wire)?)
+                        .map_err(|_| apple::duplicate_layout())?;
+                }
+                _ => sub.advance(f.unknown_box, sub.remaining())?,
             }
-            FourCC::WAVE => return Err(invalid("nested wave atom")),
-            _ => sub.advance(f.unknown_box, sub.remaining())?,
-        }
-        Ok(())
-    })?;
+            Ok(())
+        },
+    )?;
     alac.ok_or(Mp4FormatError::MissingRequiredBox {
         parent: FourCC::WAVE,
         child: FourCC::ALAC,
@@ -98,30 +115,47 @@ pub(super) fn read_alac(
 fn read_children<C: ByteCursor>(
     c: &mut C,
     format: FourCC,
+    mut check: impl FnMut(FourCC) -> Mp4FormatResult<()>,
     mut read: impl FnMut(FourCC, &mut C::Sub) -> Mp4FormatResult<()>,
 ) -> Mp4FormatResult<()> {
     let f = &Wave::F;
     let mut declared = false;
     let mut ended = false;
-    decode_child_boxes(c, f.child_box, f.box_header, f.box_payload, |hdr, sub| {
-        if ended {
-            return Err(invalid(
-                "unexpected child after sound description terminator",
-            ));
-        }
-        match hdr.box_type {
-            FourCC::FRMA => {
-                let frma = sub.scope(f.frma, OriginalFormatBox::decode_wire)?;
-                if declared || frma.data_format != format {
+    decode_child_boxes_checked(
+        c,
+        f.child_box,
+        f.box_header,
+        f.box_payload,
+        0,
+        |kind| {
+            if ended {
+                return Err(invalid(
+                    "unexpected child after sound description terminator",
+                ));
+            }
+            match kind {
+                FourCC::FRMA if std::mem::replace(&mut declared, true) => {
                     return Err(invalid("duplicate or inconsistent audio format"));
                 }
-                declared = true;
+                t if t.0 == [0; 4] => ended = true,
+                t => check(t)?,
             }
-            t if t.0 == [0; 4] => ended = true,
-            t => read(t, sub)?,
-        }
-        finish_exact_sub(sub)
-    })
+            Ok(())
+        },
+        |hdr, sub, _| {
+            match hdr.box_type {
+                FourCC::FRMA => {
+                    let frma = sub.scope(f.frma, OriginalFormatBox::decode_wire)?;
+                    if frma.data_format != format {
+                        return Err(invalid("duplicate or inconsistent audio format"));
+                    }
+                }
+                t if t.0 == [0; 4] => {}
+                t => read(t, sub)?,
+            }
+            finish_exact_sub(sub)
+        },
+    )
 }
 
 fn invalid(reason: &'static str) -> Mp4FormatError {

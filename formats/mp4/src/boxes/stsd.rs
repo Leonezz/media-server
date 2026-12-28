@@ -1,4 +1,4 @@
-use std::borrow::Cow;
+use std::{borrow::Cow, cell::OnceCell};
 
 mod apple;
 #[cfg(feature = "av2")]
@@ -1468,19 +1468,16 @@ impl SampleEntry {
             let mut record = None;
             let mut btrt = None;
             let mut chnl = None;
-            let mut chan = None;
+            // Direct children and wave share the same single layout slot.
+            let chan = OnceCell::new();
             let mut seen_config = false;
-            let mut seen_chan = false;
             decode_list_at(
                 c,
                 (f.child_box, f.box_header, f.box_payload),
                 0,
                 None,
                 |t| {
-                    if format == FourCC::ALAC
-                        && t == FourCC::CHAN
-                        && std::mem::replace(&mut seen_chan, true)
-                    {
+                    if format == FourCC::ALAC && t == FourCC::CHAN && chan.get().is_some() {
                         return Err(apple::duplicate_layout());
                     }
                     let carries_record =
@@ -1497,14 +1494,12 @@ impl SampleEntry {
                 |hdr, sub, _| {
                     if format == FourCC::ALAC && hdr.box_type == FourCC::WAVE {
                         record = Some(Record::Alac(
-                            sub.scope(f.wave, |c| wave::read_alac(c, &mut chan))?,
+                            sub.scope(f.wave, |c| wave::read_alac(c, &chan))?,
                         ));
                         finish_exact_sub(sub)?;
                     } else if format == FourCC::ALAC && hdr.box_type == FourCC::CHAN {
-                        if chan.is_some() {
-                            return Err(apple::duplicate_layout());
-                        }
-                        chan = Some(sub.scope(f.chan, QuickTimeChannelLayout::decode_wire)?);
+                        chan.set(sub.scope(f.chan, QuickTimeChannelLayout::decode_wire)?)
+                            .map_err(|_| apple::duplicate_layout())?;
                         finish_exact_sub(sub)?;
                     } else if hdr.box_type == record_type {
                         record = Some(match record_type {
@@ -1558,7 +1553,7 @@ impl SampleEntry {
                 Record::Alac(alac) => Self::Alac {
                     audio,
                     alac,
-                    chan,
+                    chan: chan.into_inner(),
                     btrt,
                     chnl,
                 },
