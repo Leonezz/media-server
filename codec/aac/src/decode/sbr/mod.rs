@@ -1,31 +1,34 @@
 //! Spectral band replication, ISO/IEC 14496-3 subpart 4 §4.6.18.
-//! The extension is attached to its immediately preceding channel element.
+//! FIL binds the preceding element. ELD binds each payload in the ordered tail.
 //! Coupling is resolved before any per-channel synthesis.
 
-mod bands;
 mod grid;
 mod hf;
 mod ps;
-mod qmf;
 mod syntax;
 mod tables;
 
 use std::ops::Range;
 
-use crate::mpeg4_configuration::sbr_header::SbrHeader;
+use crate::mpeg4_configuration::sbr_header::{SbrBands, SbrHeader};
 
-use super::{DecodeError, syntax::Input};
-use bands::Bands;
+use super::{DecodeError, qmf, syntax::Input};
 use grid::Grid;
+pub use grid::LowDelayGrid;
 pub use ps::{PsEnvelope, PsEvidence};
-pub(super) use syntax::read;
+pub(super) use syntax::{read, read_low_delay};
 
 /// A seek needs an independent starting point. A continuous decoder can
 /// already render the LC core when the ASC specifies the output rate.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum SbrStartup {
+    /// At a known start, accept the ASC or render unresolved HE-AAC as core.
     UseCore,
+    /// Verify actual extension data, including valid ASC-supplied LD tables.
     RequireHeader,
+    /// Probe a random entry point. An earlier ELD packet may have replaced
+    /// individual ASC headers. Do not assume they still describe this packet.
+    RequireInBand,
 }
 
 /// Source element whose SBR tables have not arrived. No high-band or PS
@@ -52,12 +55,21 @@ pub struct Envelope {
     pub noise: Vec<f32>,
 }
 
+/// Origin of the frequency tables actually used for this element.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SbrHeaderSource {
+    Configuration,
+    InBand,
+    PreviousFrame,
+}
+
 #[derive(Debug, Clone, PartialEq)]
 pub struct SbrEvidence {
     pub channel: u8,
     pub bits: Range<usize>,
-    pub header: bool,
+    pub header: SbrHeaderSource,
     pub coupled: bool,
+    pub low_delay_grid: Option<LowDelayGrid>,
     pub kx: u8,
     pub high_bands: Vec<u8>,
     pub low_bands: Vec<u8>,
@@ -72,10 +84,10 @@ pub struct SbrEvidence {
 pub(super) struct Packet {
     channel: u8,
     bits: Range<usize>,
-    header: bool,
+    header: SbrHeaderSource,
     coupled: bool,
     settings: SbrHeader,
-    bands: Bands,
+    bands: SbrBands,
     grid: Grid,
     invf: Vec<u8>,
     harmonics: Vec<bool>,
@@ -89,16 +101,17 @@ pub(super) struct Packet {
 }
 
 impl Packet {
-    fn evidence(&self) -> SbrEvidence {
+    pub(super) fn evidence(&self) -> SbrEvidence {
         SbrEvidence {
             channel: self.channel,
             bits: self.bits.clone(),
             header: self.header,
             coupled: self.coupled,
-            kx: self.bands.high[0],
-            high_bands: self.bands.high.clone(),
-            low_bands: self.bands.low.clone(),
-            noise_bands: self.bands.noise.clone(),
+            low_delay_grid: self.grid.ld,
+            kx: self.bands.grid(true)[0],
+            high_bands: self.bands.grid(true).to_vec(),
+            low_bands: self.bands.grid(false).to_vec(),
+            noise_bands: self.bands.noise_borders().to_vec(),
             envelopes: self
                 .energy
                 .iter()
@@ -195,6 +208,71 @@ impl<'a> History<'a> {
 }
 
 impl Channel {
+    fn stage(previous: Option<&Self>, packet: Option<Packet>, ps_active: bool) -> Self {
+        if let Some(old) = previous {
+            Channel {
+                last: packet,
+                analysis: old.analysis.clone(),
+                synthesis: old.synthesis.clone(),
+                adjustment: old.adjustment.clone(),
+                stereo: old.stereo.clone(),
+                ps_active,
+            }
+        } else {
+            Channel {
+                last: packet,
+                ps_active,
+                ..Default::default()
+            }
+        }
+    }
+
+    /// A completed grid can feed ordinary synthesis, PS or the external
+    /// LD-MPS renderer. All three consume the same replicated bands.
+    fn subbands(
+        &mut self,
+        previous: Option<&Self>,
+        core: &[f32],
+        channels: usize,
+        i: usize,
+        bank: qmf::Bank,
+        frame_index: u64,
+    ) -> Vec<qmf::Row> {
+        let slots = core.len() / channels / 32;
+        let kx = self.last.as_ref().map_or(32, |p| p.bands.range().start);
+        let low = self.analysis.split(core, channels, i, kx, bank);
+        if let Some(p) = &self.last {
+            self.adjustment.process(
+                &low,
+                slots,
+                p,
+                previous.and_then(|c| c.last.as_ref()),
+                frame_index,
+            )
+        } else {
+            // LFE and channels awaiting a header use the low bands only.
+            // Advance the filterbanks at the same cadence as normal SBR.
+            low[2..].to_vec()
+        }
+    }
+
+    pub(super) fn downmix(
+        previous: Option<&Self>,
+        packet: Packet,
+        core: &[f32],
+        frame_index: u64,
+    ) -> (Self, Vec<qmf::Row>) {
+        let mut next = Self::stage(previous, Some(packet), false);
+        let mut rows = next.subbands(previous, core, 1, 0, qmf::Bank::Spatial, frame_index);
+        rows.truncate(core.len() / 32);
+        (next, rows)
+    }
+
+    pub(super) fn discard_filterbanks(&mut self) {
+        self.analysis = qmf::Analysis::default();
+        self.synthesis = qmf::Synthesis::default();
+    }
+
     pub(super) fn has_ps(&self) -> bool {
         self.ps_active
     }
@@ -210,15 +288,65 @@ pub(super) struct Output {
     pub pcm: Vec<f32>,
 }
 
+/// Match the transmitted packets to PCM channels. LFE, an absent FIL and
+/// a channel waiting for its first header have no valid predictor here.
+fn channel_packets(
+    mut packets: Vec<Packet>,
+    channels: usize,
+) -> impl Iterator<Item = Option<Packet>> {
+    packets.sort_unstable_by_key(|p| std::cmp::Reverse(p.channel));
+    (0..channels).map(move |i| {
+        if packets.last().is_some_and(|p| p.channel as usize == i) {
+            packets.pop()
+        } else {
+            None
+        }
+    })
+}
+
+/// Advance the state that can survive beyond the filter warm-up. Only
+/// ordered ELD and multi-element HE-AAC can enter this path. Neither
+/// profile admits a mono PS decorrelator.
+pub(super) fn advance_predictors(
+    channels: &mut Vec<Channel>,
+    packets: Vec<Packet>,
+    config: super::AacCoreConfig,
+    frame_index: u64,
+) {
+    debug_assert!(config.needs_ordered_replay());
+    let slots = config.samples_per_frame() / 32;
+    channels.resize_with(config.channels(), Channel::default);
+    for (channel, packet) in channels
+        .iter_mut()
+        .zip(channel_packets(packets, config.channels()))
+    {
+        if let Some(current) = &packet {
+            channel.adjustment.advance_predictors(
+                slots,
+                current,
+                channel.last.as_ref(),
+                frame_index,
+            );
+        }
+        channel.last = packet;
+    }
+}
+
 pub(super) fn render(
     previous: &[Channel],
-    mut packets: Vec<Packet>,
+    packets: Vec<Packet>,
     core: &[f32],
-    config: super::LcConfig,
+    config: super::AacCoreConfig,
+    frame_index: u64,
     pending_header: bool,
     evidence: bool,
 ) -> Result<Output, DecodeError> {
     let channels = config.channels();
+    let bank = if config.low_delay().is_some() {
+        qmf::Bank::LowDelay
+    } else {
+        qmf::Bank::Standard
+    };
     let double = !config.has_sbr() || config.output_sample_rate() > config.sample_rate();
     let ps_active = config.has_ps()
         || previous.first().is_some_and(Channel::has_ps)
@@ -233,42 +361,13 @@ pub(super) fn render(
         evidence: Vec::new(),
         pcm: vec![0.; slots * width * if double { 64 } else { 32 }],
     };
-    packets.sort_unstable_by_key(|p| std::cmp::Reverse(p.channel));
-    for i in 0..channels {
-        let packet = if packets.last().is_some_and(|p| p.channel as usize == i) {
-            packets.pop()
-        } else {
-            None
-        };
-        let mut next = if let Some(old) = previous.get(i) {
-            Channel {
-                last: packet,
-                analysis: old.analysis.clone(),
-                synthesis: old.synthesis.clone(),
-                adjustment: old.adjustment.clone(),
-                stereo: old.stereo.clone(),
-                ps_active,
-            }
-        } else {
-            Channel {
-                last: packet,
-                ps_active,
-                ..Default::default()
-            }
-        };
-        let kx = next.last.as_ref().map_or(32, |p| p.bands.range().start);
-        let low = next.analysis.split(core, channels, i, kx);
-        let rows = if let Some(p) = &next.last {
-            if evidence {
-                output.evidence.push(p.evidence());
-            }
-            next.adjustment
-                .process(&low, p, previous.get(i).and_then(|c| c.last.as_ref()))
-        } else {
-            // LFE and channels awaiting a header use the low bands only.
-            // Advance the filterbanks at the same cadence as normal SBR.
-            low[2..].to_vec()
-        };
+    for (i, packet) in channel_packets(packets, channels).enumerate() {
+        let old = previous.get(i);
+        let mut next = Channel::stage(old, packet, ps_active);
+        if evidence && let Some(p) = &next.last {
+            output.evidence.push(p.evidence());
+        }
+        let rows = next.subbands(old, core, channels, i, bank, frame_index);
         let mut write = |index: usize, samples: Vec<f32>| {
             for (j, sample) in samples.into_iter().enumerate() {
                 if !sample.is_finite() {
@@ -288,20 +387,20 @@ pub(super) fn render(
                 .and_then(|p| p.ps.as_ref().map(|ps| (ps, p.bands.range().end)))
             {
                 let (left, right) = state.stereo(&rows, ps, upper);
-                write(0, next.synthesis.join(&left, double))?;
-                write(1, state.right.join(&right, double))?;
+                write(0, next.synthesis.join(&left, double, bank))?;
+                write(1, state.right.join(&right, double, bank))?;
             } else {
                 // A missing PS element resets decorrelation while the
                 // two output filterbanks retain their own delayed samples.
                 let mut right = std::mem::take(&mut state.right);
-                write(0, next.synthesis.join(&rows[..slots], double))?;
-                write(1, right.join(&rows[..slots], double))?;
+                write(0, next.synthesis.join(&rows[..slots], double, bank))?;
+                write(1, right.join(&rows[..slots], double, bank))?;
                 *state = ps::State::default();
                 state.right = right;
             }
         } else {
             next.stereo = None;
-            write(i, next.synthesis.join(&rows[..slots], double))?;
+            write(i, next.synthesis.join(&rows[..slots], double, bank))?;
         }
         output.channels.push(next);
     }

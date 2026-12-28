@@ -1073,6 +1073,95 @@ fn contextual_reads_follow_all_registered_backends_and_reuse_the_page() {
 
 #[cfg(feature = "deep-analysis")]
 #[test]
+fn ld_mps_keeps_original_bit_coordinates_and_reports_incomplete_smoothing() {
+    let file = "../decode/tests/aac-eld-ld-mps.mp4";
+    let read = |record: &str| {
+        json_status(
+            &[
+                "inspect",
+                file,
+                "--record",
+                record,
+                "--layer",
+                "unit",
+                "--deep",
+                "--require-complete",
+            ],
+            5,
+        )
+    };
+    let first = read("1");
+    assert_eq!(first["diagnostics"][0]["code"], "syntax_diagnostic");
+    let tree = &first["data"]["trees"][0];
+    assert_eq!(tree["opaque_ranges"], 1);
+    assert_eq!(tree["omitted_ranges"], 0);
+    let rows = first["data"]["rows"].as_array().unwrap();
+    let segment = rows.iter().find(|r| r["name"] == "anc_start_stop").unwrap();
+    assert_eq!(segment["value"], 3);
+    assert_eq!(segment["span"]["bits"], json!([85, 87]));
+    assert_eq!(segment["span"]["media_bits"], json!([32853, 32855]));
+    let raw = rows.iter().find(|r| r["opaque"] == true).unwrap();
+    assert_eq!(raw["name"], "spatial_payload");
+    assert_eq!(raw["span"]["bits"], json!([102, 103]));
+    // With zero remaining bits no opaque range can stand in for the diagnostic.
+    let empty = read("13");
+    assert_eq!(empty["diagnostics"][0]["code"], "syntax_diagnostic");
+    assert_eq!(empty["data"]["trees"][0]["opaque_ranges"], 0);
+    let modes = rows
+        .iter()
+        .filter(|r| r["name"] == "bs_data_mode")
+        .collect::<Vec<_>>();
+    assert_eq!(modes.len(), 2);
+    assert_eq!(modes[0]["span"]["bits"], json!([90, 92]));
+    assert_eq!(modes[1]["span"]["bits"], json!([92, 94]));
+    let variable = json_status(
+        &[
+            "inspect",
+            file,
+            "--record",
+            "2",
+            "--layer",
+            "unit",
+            "--deep",
+            "--path",
+            "bs_param_slot",
+            "--require-complete",
+        ],
+        0,
+    );
+    let slots = variable["data"]["rows"].as_array().unwrap();
+    assert_eq!(slots.len(), 2);
+    assert_eq!(slots[0]["value"], 1);
+    assert_eq!(slots[1]["value"], 15);
+    assert_eq!(slots[1]["span"]["media_bits"], json!([36638, 36642]));
+    assert!(
+        rows.iter()
+            .any(|r| r["name"] == "missing_reference" && r["value"] == true)
+    );
+    let dependent = json_status(
+        &[
+            "inspect",
+            file,
+            "--record",
+            "3",
+            "--layer",
+            "unit",
+            "--deep",
+            "--path",
+            "ott_cld.resolved_set[0].band[2].index",
+            "--require-complete",
+        ],
+        0,
+    );
+    let index = &dependent["data"]["rows"][0];
+    assert_eq!(index["value"], -14);
+    assert_eq!(index["coding"], "Computed");
+    assert_eq!(index["span"]["effective_bits"], 0);
+    assert_eq!(index["span"]["bits"], json!([897, 897]));
+}
+
+#[cfg(feature = "deep-analysis")]
+#[test]
 fn mp3_reservoir_attachment_keeps_a_local_coordinate_system() {
     let file = "../decode/tests/audio.mp4";
     let result = report(&[
@@ -1097,6 +1186,42 @@ fn mp3_reservoir_attachment_keeps_a_local_coordinate_system() {
     ]);
     assert_eq!(rows["data"]["rows"][0]["tree"], 1);
     assert!(rows["data"]["rows"][0]["span"]["media_bits"].is_null());
+}
+
+#[cfg(feature = "deep-analysis")]
+#[test]
+fn deep_eac3_paths_resolve_the_selected_programmes_dependent_block() {
+    let file = "../decode/tests/programs.eac3";
+    let path = "substreams.frame[3].syncframe.body.bits.audblk[1]";
+    let out = report(&[
+        "inspect", file, "--record", "0", "--layer", "unit", "--deep", "--path", path, "--depth",
+        "0",
+    ]);
+    let row = &out["data"]["rows"][0];
+    assert_eq!(row["name"], "audblk");
+    assert_eq!(row["span"]["bits"], json!([7422, 7881]));
+    assert_eq!(out["coverage"]["unit_reads"], 1);
+    let sample = report(&[
+        "audio",
+        "sample",
+        file,
+        "--record",
+        "0",
+        "--program",
+        "1",
+        "--with-dependents",
+        "--channel",
+        "2",
+        "--sample",
+        "398",
+    ]);
+    let source = &sample["data"]["rows"][0]["sources"][0];
+    assert_eq!(source["record"], 0);
+    let bits = &source["media_bits"];
+    assert_eq!(
+        row["span"]["media_bits"],
+        json!([bits["start"], bits["end"]])
+    );
 }
 
 #[cfg(feature = "deep-analysis")]

@@ -25,7 +25,7 @@ fn engine(
         session_id: tab.id,
         decode_gen: tab.decode_gen,
         frame_id,
-        mode: DecodeMode::Audio,
+        mode: DecodeMode::Audio(tab.decode_program),
         action: tab.decode_action,
     };
     (
@@ -79,6 +79,34 @@ fn screen(
         .map(|row| row.iter().map(|c| c.symbol()).collect::<String>())
         .collect::<Vec<_>>()
         .join("\n")
+}
+
+#[test]
+fn right_channel_only_offers_its_own_or_shared_regions() {
+    let (mut engine, result) = aac();
+    let mut ui = Audio::default();
+    let command = ui
+        .locate(engine.active_tab(), Some(&result), 512, Some(1))
+        .unwrap();
+    engine.reduce(command);
+    let Ok(view) = ui.view(engine.active_tab(), Some(&result)) else {
+        panic!("AAC")
+    };
+    let evidence = Evidence::new(&view);
+    assert!(evidence.partial);
+    let page = view.audio.region_page(Some(1), Some(512), 0, MAX_REGIONS);
+    let probe = view.audio.probe.as_ref().unwrap();
+    assert_eq!(evidence.regions.len(), page.indices.len());
+    assert!(
+        evidence
+            .regions
+            .iter()
+            .any(|r| r.channels == analyzer_playback::AudioChannels::Output(1))
+    );
+    for (region, index) in evidence.regions.iter().zip(page.indices) {
+        assert!(std::ptr::eq(*region, &probe.regions[index]));
+        assert_ne!(region.channels, analyzer_playback::AudioChannels::Output(0));
+    }
 }
 
 #[test]
@@ -142,9 +170,10 @@ fn real_aac_uses_independent_channel_sample_and_fft_axes() {
 }
 
 #[test]
-fn gaps_have_neither_a_fake_zero_nor_an_origin() {
+fn gaps_retain_frame_origins_without_a_fake_zero_or_sample_regions() {
     assert_eq!(pcm_level(0.), "+0.0000000");
     assert_eq!(pcm_level(-1e-9), "-1.00000e-9");
+    assert_eq!(pcm_level(-1e-60_f64), "-1.00000e-60");
     let (mut engine, mut result) = aac();
     let mut ui = Audio::default();
     let pcm = DecodedAudioChunk {
@@ -166,7 +195,21 @@ fn gaps_have_neither_a_fake_zero_nor_an_origin() {
     let detail = screen(&mut ui, tab, Some(&result), true, 40, 24);
     assert!(detail.contains("PCM[1] — gap"), "{detail}");
     assert!(detail.contains("No continuous run for FFT"), "{detail}");
-    assert_eq!(ui.key(Enter, tab, Some(&result), false), None);
+    let Ok(view) = ui.view(tab, Some(&result)) else {
+        panic!("AAC")
+    };
+    let evidence = Evidence::new(&view);
+    assert!(evidence.partial && evidence.regions.is_empty());
+    assert!(view.audio.probe.as_ref().unwrap().synthesis.is_some());
+    assert!(evidence.synthesis.is_none());
+    assert!(!evidence.origins.is_empty());
+    assert!(evidence.origins.iter().all(|item| item.kind == "Frame"));
+    assert_eq!(
+        ui.key(Enter, tab, Some(&result), false),
+        Some(AppCommand::RevealAudioSource(
+            evidence.origins[0].origin.clone()
+        ))
+    );
 }
 
 #[test]
@@ -221,6 +264,96 @@ fn long_pcm_is_windowed_and_a_page_can_follow_the_pinned_sample() {
 }
 
 #[test]
+fn time_scaling_distinguishes_delayed_pcm_from_an_overlap_tail() {
+    let bytes = include_bytes!("../../../decode/tests/transient.eac3").repeat(3);
+    let session = Inputs::from_bytes("transient.eac3", bytes.into(), None).unwrap();
+    let frame = FrameId(2);
+    let analysis = analyzer_decode::playback()
+        .audio()
+        .decode_audio(&session, frame)
+        .unwrap()
+        .analysis();
+    let (mut engine, result) = engine(session, frame, analysis);
+    engine.reduce(AppCommand::SetAudioSample(Some(428)));
+    let tab = engine.active_tab();
+    let mut ui = Audio::default();
+    let detail = screen(&mut ui, tab, Some(&result), true, 100, 64);
+    assert!(detail.contains("Original PCM +0.0000000"), "{detail}");
+    assert!(detail.contains("Delayed PCM -0.0044984"), "{detail}");
+    assert!(!detail.contains("Previous block"));
+    let Ok(view) = ui.view(tab, Some(&result)) else {
+        panic!("E-AC-3")
+    };
+    let evidence = Evidence::new(&view);
+    assert_eq!(evidence.origins[0].kind, "Original PCM");
+    assert_eq!(evidence.origins[1].kind, "Delayed PCM");
+    for original in &evidence.origins[..3] {
+        assert!(
+            !evidence
+                .origins
+                .iter()
+                .any(|other| other.kind == "Region" && other.origin == original.origin)
+        );
+    }
+    assert_eq!(evidence.origins[2].origin.bits, 931..1184);
+    assert_eq!(evidence.origins[2].origin.frame_id, FrameId(1));
+}
+
+#[test]
+fn overlap_terms_open_different_records_and_return_to_the_pinned_sample() {
+    let bytes = include_bytes!("../../../decode/tests/programs.eac3").as_slice();
+    let session = Inputs::from_bytes("programs.eac3", bytes.into(), None).unwrap();
+    let frame = FrameId(1);
+    let analysis = analyzer_decode::playback()
+        .audio()
+        .decode_audio(&session, frame)
+        .unwrap()
+        .analysis();
+    let window = analysis
+        .region_page(Some(0), Some(16), 0, 1)
+        .window
+        .unwrap();
+    let previous = window.previous.unwrap();
+    let (mut engine, result) = engine(session, frame, analysis);
+    engine.reduce(AppCommand::SetAudioSample(Some(16)));
+    let tab = engine.active_tab();
+    let mut ui = Audio::default();
+    let detail = screen(&mut ui, tab, Some(&result), true, 100, 64);
+    assert!(
+        detail.contains(&format!(
+            "Current block {}",
+            pcm_level(window.current.value)
+        )),
+        "{detail}"
+    );
+    assert!(
+        detail.contains(&format!("Synthesis history {}", pcm_level(previous.value))),
+        "{detail}"
+    );
+    assert_eq!(
+        ui.key(Enter, tab, Some(&result), true),
+        Some(AppCommand::RevealAudioSource(
+            window.current.sources[0].clone()
+        ))
+    );
+    assert_eq!(ui.key(Right, tab, Some(&result), true), None);
+    let jump = ui.key(Enter, tab, Some(&result), true).unwrap();
+    assert_eq!(
+        jump,
+        AppCommand::RevealAudioSource(previous.sources[0].clone())
+    );
+    engine.reduce(jump);
+    assert_eq!(
+        engine.active_tab().selection.selected_frame,
+        Some(FrameId(0))
+    );
+    assert_eq!(engine.active_tab().analysis_view, AnalysisView::Bitstream);
+    engine.reduce(AppCommand::NavigateBack);
+    assert_eq!(engine.active_tab().selection.selected_frame, Some(frame));
+    assert_eq!(engine.active_tab().audio_focus.sample, Some(16));
+}
+
+#[test]
 fn mp3_reservoir_sources_reveal_the_actual_earlier_record_and_back_restores_the_sample() {
     let bytes = include_bytes!("../../../decode/tests/audio.mp4").as_slice();
     let session = Inputs::from_bytes("audio.mp4", bytes.into(), None).unwrap();
@@ -251,6 +384,20 @@ fn mp3_reservoir_sources_reveal_the_actual_earlier_record_and_back_restores_the_
         panic!("decoded MP3")
     };
     let evidence = Evidence::new(&view);
+    let window = evidence.window.as_ref().unwrap();
+    assert_eq!(window.first_sample, 480);
+    assert!(!evidence.origins.iter().any(|part| part.kind == "Region"));
+    assert_eq!(window.current.sources[0].frame_id, frame_id);
+    let history = &window.previous.as_ref().unwrap().sources;
+    assert!(history[0].frame_id < frame_id);
+    assert!(
+        evidence
+            .origins
+            .iter()
+            .filter(|part| part.kind == "Synthesis history")
+            .map(|part| &part.origin)
+            .eq(history.iter())
+    );
     let (index, part) = evidence
         .origins
         .iter()

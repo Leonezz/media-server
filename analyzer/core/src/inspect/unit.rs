@@ -3,7 +3,7 @@
 //! and the original coordinate system survive each new page.
 use wire_codec::{Graft, NodeId, SyntaxValue};
 
-use super::{ExpansionError, InspectView};
+use super::{DecodeState, ExpansionError, InspectMessage, InspectView, UnitOutcome, UnitPages};
 use crate::{AnalysisSession, ByteBacking, EntityAnchor, SubUnitId};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -126,15 +126,39 @@ impl InspectView {
     }
 
     pub fn has_unit_pages(&self) -> bool {
-        !self.unit_pages.is_empty()
+        self.unit_pages.is_some()
     }
 
     pub fn unit_loaded(&self, id: SubUnitId) -> bool {
-        self.unit_pages.contains_key(&id)
+        self.unit_pages
+            .as_ref()
+            .is_some_and(|pages| pages.by_unit.contains_key(&id))
     }
 
-    pub fn unit_error(&self, id: SubUnitId) -> Option<&str> {
-        self.unit_pages.get(&id)?.as_deref()
+    /// Only explicitly reported inspection issues. A recovered syntax
+    /// diagnostic stays on its wire node and in the aggregate summary.
+    pub fn unit_error(&self, id: SubUnitId) -> Option<&InspectMessage> {
+        match self.unit_pages.as_ref()?.by_unit.get(&id)? {
+            UnitOutcome::Reported(issue) => Some(issue),
+            UnitOutcome::Complete | UnitOutcome::SyntaxFailure => None,
+        }
+    }
+
+    /// The first invalid expanded unit in source order, even if its
+    /// decoder failed before consuming a single syntax field.
+    pub fn first_invalid_unit(&self) -> Option<&str> {
+        self.unit_pages
+            .as_ref()?
+            .by_unit
+            .iter()
+            .filter_map(|(id, outcome)| match outcome {
+                UnitOutcome::Reported(InspectMessage::Invalid(message)) => {
+                    Some((id.0, message.as_str()))
+                }
+                _ => None,
+            })
+            .min_by_key(|&(id, _)| id)
+            .map(|(_, message)| message)
     }
 
     /// Build a candidate off the UI thread. A failed join leaves the original
@@ -247,7 +271,15 @@ impl InspectView {
                     .map(|node| node.id),
             );
         }
-        if roots.is_empty() {
+        // A failure or a budget limit can precede the first child.
+        // Preserve the matching wrapper's own diagnostics and typed cause.
+        if roots.is_empty()
+            && branch.status == wire_codec::NodeStatus::Ok
+            && detail.error_message.is_none()
+            && !source.output_budget_exhausted
+            && !source.omitted_child_failure
+            && !source.diagnostics.iter().any(|d| d.node_id == branch.id)
+        {
             return Err(ExpansionError::NoMatch);
         }
         let mut next = self.clone();
@@ -269,17 +301,12 @@ impl InspectView {
         let mounted = &mut next.tree.nodes[region.branch.index()];
         mounted.value = SyntaxValue::Group;
         mounted.status = branch.status;
-        for d in source.diagnostics.iter().filter(|d| d.node_id == branch.id) {
-            let mut diag = d.clone();
-            diag.node_id = region.branch;
-            diag.span = diag.span.shifted_bytes(region.start);
-            next.tree.diagnostics.push(diag);
-        }
         next.tree
             .try_graft(
                 region.branch,
-                Graft::Selected {
+                Graft::Unwrapped {
                     tree: source,
+                    wrapper: branch.id,
                     roots: &roots,
                     byte_shift: region.start,
                 },
@@ -315,7 +342,18 @@ impl InspectView {
                 .map_err(reject)?;
         }
         next.snapshot = session.snapshot_ref();
-        next.unit_pages.insert(region.unit, detail.error_message);
+        let pages = next.unit_pages.get_or_insert_with(|| UnitPages {
+            record: self.inspection_summary().decode,
+            by_unit: Default::default(),
+        });
+        let outcome = match detail.error_message {
+            Some(issue) => UnitOutcome::Reported(issue),
+            None if detail.inspection_summary().decode == DecodeState::Failed => {
+                UnitOutcome::SyntaxFailure
+            }
+            None => UnitOutcome::Complete,
+        };
+        pages.by_unit.insert(region.unit, outcome);
         Ok(next)
     }
 }

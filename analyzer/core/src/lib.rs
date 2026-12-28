@@ -1,8 +1,8 @@
 pub mod analysis;
 pub use analysis::{
-    AnalysisEntity, AnalysisKey, AudioAnalyzer, AudioProperties, AudioTiming, RecordAnalysis,
-    RecordContext, SampleDescription, SourceUnit, TrackAnalyzers, VideoAnalyzer, VideoColor,
-    ViewDescriptor, ViewKind,
+    AnalysisEntity, AnalysisKey, AudioAnalyzer, AudioProgramInfo, AudioProperties, AudioTiming,
+    RecordAnalysis, RecordContext, SampleDescription, SourceUnit, TrackAnalyzers, VideoAnalyzer,
+    VideoColor, ViewDescriptor, ViewKind,
 };
 mod session;
 pub use session::*;
@@ -59,8 +59,8 @@ pub use export::{
 pub use filter::{FilterExpr, FilterMode, QuickFilter};
 pub use inspect::{
     CompositionClock, CoverageSummary, DecodeState, Expansion, ExpansionError, FieldExplanation,
-    FieldMeasurement, InspectView, LengthRead, RecordRole, SyntaxProfile, UnitProfile, UnitRole,
-    format_syntax_tree_text, format_view_text, inspect_lineage_node,
+    FieldMeasurement, InspectMessage, InspectView, LengthRead, RecordRole, SyntaxProfile,
+    UnitProfile, UnitRole, format_syntax_tree_text, format_view_text, inspect_lineage_node,
 };
 pub use lineage::{
     ByteBacking, EntityAnchor, LayerRole, LineageNode, LineageSlot, LineageStack, PayloadKind,

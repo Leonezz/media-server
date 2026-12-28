@@ -30,7 +30,7 @@ macro_rules! decode_span {
     ($target:literal, $name:literal, $key:ident $(, $field:ident = $value:expr)*) => {
         tracing::trace_span!(target: $target, $name,
             session = $key.session_id.0, frame = $key.frame_id.0, generation = $key.decode_gen.0,
-            audio = matches!($key.mode, DecodeMode::Audio),
+            audio = matches!($key.mode, DecodeMode::Audio(_)),
             $($field = $value),*)
     };
 }
@@ -38,7 +38,7 @@ macro_rules! decode_span {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum DecodeMode {
     Video(ChannelView),
-    Audio,
+    Audio(Option<analyzer_playback::AudioProgram>),
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -242,26 +242,31 @@ impl DecodeJob {
             if cancelled() {
                 return None;
             }
-            let DecodeMode::Video(channel) = key.mode else {
-                let chunk = {
+            let channel = match key.mode {
+                DecodeMode::Video(channel) => channel,
+                DecodeMode::Audio(program) => {
+                    self.decoders.audio.select_program(program);
+                    let chunk = {
+                        #[cfg(feature = "diagnostics")]
+                        let _decode =
+                            tracing::trace_span!(target: "analyzer::perf", "Audio decode")
+                                .entered();
+                        self.decoders.audio.decode_request(
+                            &session,
+                            key.frame_id,
+                            analyzer_playback::AudioPurpose::Analysis,
+                            &mut || cancelled(),
+                        )
+                    };
+                    if cancelled() {
+                        return None;
+                    }
                     #[cfg(feature = "diagnostics")]
-                    let _decode =
-                        tracing::trace_span!(target: "analyzer::perf", "Audio decode").entered();
-                    self.decoders.audio.decode_request(
-                        &session,
-                        key.frame_id,
-                        analyzer_playback::AudioPurpose::Analysis,
-                        &mut || cancelled(),
-                    )
-                };
-                if cancelled() {
-                    return None;
+                    let _analysis =
+                        tracing::trace_span!(target: "analyzer::perf", "Audio analysis").entered();
+                    let analysis = chunk.map(|chunk| chunk.analysis());
+                    return Some(DecodeOutput::Audio(AnalyzedAudio { key, analysis }));
                 }
-                #[cfg(feature = "diagnostics")]
-                let _analysis =
-                    tracing::trace_span!(target: "analyzer::perf", "Audio analysis").entered();
-                let analysis = chunk.map(|chunk| chunk.analysis());
-                return Some(DecodeOutput::Audio(AnalyzedAudio { key, analysis }));
             };
             let mut picture = if let Some(mut picture) = cached {
                 // Advance the validated prefix for the next channel change.
@@ -539,7 +544,7 @@ mod tests {
             .unwrap();
         frame.is_corrupted = true;
         key.frame_id = frame.id;
-        key.mode = DecodeMode::Audio;
+        key.mode = DecodeMode::Audio(None);
         let mut queue = DecodeQueue::new(analyzer_decode::playback());
         queue.enqueue(key, session, None);
         let completed = queue.next_job(key.session_id).unwrap().run();
@@ -725,7 +730,7 @@ mod tests {
     fn audio_analysis_is_session_local_and_superseded_by_video() {
         let (session, mut video) = fixture();
         let audio = DecodeKey {
-            mode: DecodeMode::Audio,
+            mode: DecodeMode::Audio(None),
             frame_id: session
                 .frames
                 .iter()

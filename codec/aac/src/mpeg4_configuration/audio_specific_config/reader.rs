@@ -1,4 +1,4 @@
-use wire_codec::{BitCursor, BitDecode, BitDecodeWith, BitRead, BitReadCursor};
+use wire_codec::{BitCursor, BitDecode, BitDecodeWith, BitInspectWith, BitRead, BitReadCursor};
 
 use crate::{
     errors::AACCodecError,
@@ -197,7 +197,7 @@ impl SpecificConfig {
                     ),
                 )?))
             }
-            AudioObjectType::ERAACELD => Ok(Self::ELD(ELDSpecificConfig::decode_bits_with(
+            AudioObjectType::ERAACELD => Ok(Self::ELD(ELDSpecificConfig::decode_traced_bits_with(
                 cursor,
                 channel_configuration,
             )?)),

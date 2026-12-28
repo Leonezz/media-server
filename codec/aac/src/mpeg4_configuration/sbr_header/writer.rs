@@ -31,6 +31,16 @@ impl BitEncode for SbrHeader {
     type Error = AACCodecError;
 
     fn encode_bits<W: BitWrite + ?Sized>(&self, writer: &mut W) -> Result<(), Self::Error> {
+        self.validate()?;
+        self.write_validated(writer)
+    }
+}
+
+impl SbrHeader {
+    pub(in crate::mpeg4_configuration) fn write_validated<W: BitWrite + ?Sized>(
+        &self,
+        writer: &mut W,
+    ) -> Result<(), AACCodecError> {
         writer.write_bit(self.bs_amp_res);
         writer.write_bits(4, self.bs_start_freq as u64)?;
         writer.write_bits(4, self.bs_stop_freq as u64)?;

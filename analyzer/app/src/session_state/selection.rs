@@ -399,13 +399,16 @@ impl SessionState {
     pub(super) fn restore_position(&mut self, entry: &NavEntry) -> Vec<AppEffect> {
         self.close_attachments();
         self.live.pin();
+        // Anchor resolution may immediately schedule a decode. Restore the
+        // programme before it chooses the generation, including same-frame history.
+        self.audio_focus = entry.audio;
         let effects = if self.selection.anchor == entry.anchor
             && self.selection.selected_frame == entry.frame
             && self.selection.preferred_role == entry.role
             && self.selection.active_codec_unit() == entry.codec_unit
             && self.selection.active_layer() == entry.layer
         {
-            Vec::new()
+            self.request_selected_decode()
         } else {
             self.resolve_anchor(
                 entry.anchor,
@@ -419,7 +422,6 @@ impl SessionState {
         self.navigation.audio_track = entry.audio_track;
         self.navigation.video_track = entry.video_track;
         self.video_focus = entry.video;
-        self.audio_focus = entry.audio;
         self.aligned_from = entry.aligned_from;
         self.inspector_tab = entry.inspector_tab;
         self.inspector_data_mode = entry.data_mode;
@@ -654,6 +656,7 @@ impl SessionState {
     }
 
     pub fn refresh_inspect_view(&mut self) {
+        self.inspection_failure = None;
         self.close_attachments();
         self.cancel_unit_request();
         self.unit_failure = None;
@@ -665,7 +668,6 @@ impl SessionState {
         self.selection.clear_field();
         let Some(active_node) = self.selection.lineage_stack.active_node().cloned() else {
             self.inspect_view = None;
-            self.inspect_error = None;
             return;
         };
 
@@ -713,7 +715,6 @@ impl SessionState {
                     }
                 }
                 self.selection.selected_node_id = picked;
-                self.inspect_error = view.error_message.clone();
                 if self
                     .inspect_view
                     .as_ref()
@@ -732,7 +733,7 @@ impl SessionState {
             }
             Err(err) => {
                 self.inspect_view = None;
-                self.inspect_error = Some(err.to_string());
+                self.inspection_failure = Some(err);
             }
         }
     }

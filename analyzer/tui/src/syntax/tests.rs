@@ -49,6 +49,46 @@ fn press(ui: &mut Syntax, engine: &mut WorkspaceEngine, key: KeyCode, bytes: boo
 }
 
 #[test]
+fn a_dropped_parse_error_marks_the_tree_as_both_damaged_and_limited() {
+    for failed in [false, true] {
+        let mut engine = flv();
+        let view = Arc::make_mut(engine.active_tab_mut().inspect_view.as_mut().unwrap());
+        view.tree.output_budget_exhausted = true;
+        view.tree.omitted_child_failure = failed;
+        let summary = view.coverage_summary().unwrap();
+        assert_eq!(summary.decode == analyzer_core::DecodeState::Failed, failed);
+        let screen = screen(&mut Syntax::default(), engine.active_tab(), false, 100, 12);
+        let title = screen.lines().next().unwrap();
+        assert!(title.contains("limited"), "{title}");
+        assert_eq!(title.contains("! damaged"), failed, "{title}");
+    }
+}
+
+#[test]
+fn unsupported_tools_are_not_reported_as_damaged_input() {
+    let mut engine = flv();
+    let tab = engine.active_tab_mut();
+    let view = Arc::make_mut(tab.inspect_view.as_mut().unwrap());
+    view.error_message = Some(analyzer_core::InspectMessage::Unsupported {
+        summary: "unsupported tool".into(),
+        cause: yams_diagnostics::Reason::new("test.unsupported"),
+    });
+    view.tree.nodes[0].status = wire_codec::NodeStatus::Invalid;
+    let text = screen(&mut Syntax::default(), tab, false, 90, 8);
+    assert!(
+        text.contains("unsupported") && !text.contains("damaged"),
+        "{text}"
+    );
+    let view = Arc::make_mut(tab.inspect_view.as_mut().unwrap());
+    view.error_message = None;
+    let text = screen(&mut Syntax::default(), tab, false, 90, 8);
+    assert!(
+        text.contains("damaged") && !text.contains("unsupported"),
+        "{text}"
+    );
+}
+
+#[test]
 fn folding_paging_and_external_picks_share_the_apps_visible_rows() {
     let mut engine = flv();
     let mut ui = Syntax::default();

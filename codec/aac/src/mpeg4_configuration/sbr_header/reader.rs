@@ -81,8 +81,6 @@ impl SbrHeader {
             bs_stop_freq,
             bs_xover_band,
             bs_reserved,
-            bs_header_extra_1,
-            bs_header_extra_2,
             extra1,
             extra2,
         })

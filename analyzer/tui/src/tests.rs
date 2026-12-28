@@ -110,6 +110,57 @@ fn probes_align_by_presentation_time_and_keep_failed_selections_recoverable() {
 }
 
 #[test]
+fn audio_programme_cycle_redecodes_the_selected_record_and_recovers_from_missing_ids() {
+    use analyzer_playback::AudioProgram::{Complete, Independent};
+    let temp = tempfile::tempdir().unwrap();
+    let path = temp.path().join("programs.eac3");
+    let bytes = include_bytes!("../../decode/tests/programs.eac3");
+    // The last selected record contains only the first programme.
+    std::fs::write(&path, &bytes[..1152 + 512]).unwrap();
+    let mut app = Workspace::new(
+        Source::File { path, init: None },
+        Some(0),
+        Some(AnalysisView::Audio),
+        analyzer_decode::playback(),
+    )
+    .unwrap();
+    settle(&mut app);
+    assert!(screen(&mut app, 150, 32).contains("P0 · p next"));
+    for (program, channels) in [(Complete(0), 2), (Independent(1), 1), (Complete(1), 3)] {
+        press(&mut app, &[Char('p')]);
+        settle(&mut app);
+        let tab = app.engine.active_tab();
+        let decoded = app.media.audio(tab).unwrap();
+        assert_eq!(tab.decode_program, Some(program));
+        assert_eq!(decoded.analysis.as_ref().unwrap().layout.len(), channels);
+    }
+    assert!(screen(&mut app, 150, 32).contains("P1 + dependents"));
+    app.engine.reduce(analyzer_app::AppCommand::SelectAnchor(
+        analyzer_core::EntityAnchor::Frame(analyzer_core::FrameId(1)),
+    ));
+    settle(&mut app);
+    let tab = app.engine.active_tab();
+    assert_eq!(tab.decode_program, Some(Complete(1)));
+    assert!(app.media.audio(tab).unwrap().analysis.is_err());
+    press(&mut app, &[Char('p')]);
+    settle(&mut app);
+    let tab = app.engine.active_tab();
+    assert_eq!(tab.decode_program, None);
+    assert_eq!(
+        app.media
+            .audio(tab)
+            .unwrap()
+            .analysis
+            .as_ref()
+            .unwrap()
+            .layout
+            .len(),
+        1
+    );
+    app.close().unwrap();
+}
+
+#[test]
 fn a_position_mark_keeps_its_channel_and_sample_across_source_navigation() {
     let mut app = Workspace::new(
         Source::Demo,

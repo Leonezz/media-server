@@ -32,6 +32,38 @@ fn stereo(back: u16, first: u16, table: u8) -> Mp3Frame {
 }
 
 #[test]
+fn scfsi_references_only_transmitted_partitions_in_the_main_data_domain() {
+    // MPEG-1 mono. With scalefac_compress 5 each long band is one bit.
+    // Reuse groups 0 and 2 and transmit 1 and 3 again with a different width.
+    let mut side = MsbBitWriter::new();
+    side.write_bits(14, 0).unwrap();
+    side.write_bits(4, 0b1010).unwrap();
+    for (length, compress) in [(21, 5), (20, 9)] {
+        side.write_bits(12, length).unwrap();
+        side.write_bits(17, 0).unwrap();
+        side.write_bits(4, compress).unwrap();
+        side.write_bits(26, 0).unwrap();
+    }
+    let mut raw = vec![0xff, 0xfb, 0xa4, 0xc4];
+    raw.extend(side.into_vec());
+    raw.resize(480, 0);
+    let frame = Mp3Frame::decode_exact(raw.as_slice()).unwrap();
+    let plain = Decoder::new().decode(&frame).unwrap();
+    let traced = Decoder::new().decode_inspected(&frame).unwrap();
+    assert_eq!(plain.channels, traced.channels);
+    let [first, second] = &plain.channels[..] else {
+        panic!("two mono granules")
+    };
+    assert!(first.reused_scalefactor_bits().is_empty());
+    assert_eq!(second.main_data_bits, 21..41);
+    assert_eq!(second.reused_scalefactor_bits(), [0..6, 11..16]);
+    assert_eq!(second.bands[6].scalefactor_bits, 21..23);
+    assert_eq!(second.bands[11].scalefactor_bits, 11..12);
+    assert!(second.bands[21].scalefactor_bits.is_empty());
+    check_coverage(&traced.tree.unwrap(), traced.main_data.len());
+}
+
+#[test]
 fn unaligned_channel_boundaries_and_cross_frame_huffman_codes() {
     let mut decoder = Decoder::new();
     let prev = stereo(0, 4, 1);
@@ -104,6 +136,33 @@ fn unaligned_channel_boundaries_and_cross_frame_huffman_codes() {
         assert_eq!(node.span.end.to_wire_bits(), end);
         assert_eq!(tree.node_at_bit(node.span.start), BitHit::Node(node.id));
     }
+}
+
+#[test]
+fn measured_overlap_stops_after_fifteen_old_filter_slots() {
+    use super::GranuleWindow;
+    let input = stereo(0, 4, 1);
+    let mut decoder = Decoder::new();
+    let (out, terms) = decoder.decode_measured(&input).unwrap();
+    assert_eq!(terms.len(), 4);
+    for (info, part) in out.channels.iter().zip(&terms) {
+        for n in 0..GranuleWindow::SAMPLES {
+            let i = (usize::from(info.granule) * GranuleWindow::SAMPLES + n) * 2
+                + usize::from(info.channel);
+            assert_eq!((part.current[n] + part.history[n]) as f32, out.pcm[i]);
+        }
+    }
+    // Granule 1 of this fixture has no coded spectrum, so only the
+    // granule 0 tail can still occupy the filter at the next frame.
+    assert!(terms[2].current.iter().all(|&v| v == 0.));
+    let (_, next) = decoder.decode_measured(&input).unwrap();
+    assert_eq!(terms[0].current, next[0].current);
+    assert!(next[0].history[..480].iter().any(|&v| v != 0.));
+    assert!(next[0].history[480..].iter().all(|&v| v == 0.));
+    decoder.reset();
+    decoder.prime(&input).unwrap();
+    let (_, primed) = decoder.decode_measured(&input).unwrap();
+    assert_eq!(primed, terms);
 }
 
 #[test]
@@ -288,6 +347,7 @@ fn low_rate_window_switching_matches_reference_and_independent_seek() {
         .map(|s| Mp3Frame::decode_exact(s.as_slice()).unwrap())
         .collect();
     let mut sequential = Decoder::new();
+    let mut measured = Decoder::new();
     let mut last = vec![];
     let offsets = [0, 65, 172, 235, 318, 446, 514, 575];
     #[rustfmt::skip]
@@ -299,7 +359,18 @@ fn low_rate_window_switching_matches_reference_and_independent_seek() {
     ];
     for (i, frame) in frames.iter().enumerate() {
         let decoded = sequential.decode_inspected(frame).unwrap();
+        let (observed, terms) = measured.decode_measured(frame).unwrap();
+        assert_eq!(observed.pcm, decoded.pcm);
+        assert_eq!(terms.len(), 1);
         assert_eq!(decoded.pcm.len(), 576);
+        for (n, &pcm) in decoded.pcm.iter().enumerate() {
+            assert_eq!(
+                (terms[0].current[n] + terms[0].history[n]) as f32,
+                pcm,
+                "frame {i}, sample {n}"
+            );
+        }
+        assert_eq!(terms[0].history.iter().all(|&v| v == 0.), i == 0);
         assert_eq!(decoded.channels.len(), 1);
         let e = &decoded.channels[0];
         assert_eq!(

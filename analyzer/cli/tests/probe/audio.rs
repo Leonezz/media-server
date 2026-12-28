@@ -67,7 +67,11 @@ fn native_audio_sample_regions_retain_untrimmed_coordinates_and_bit_ranges() {
         assert!(row["samples"]["end"].as_u64().unwrap() > 512);
         let bits = &row["sources"][0]["media_bits"];
         assert!(bits["start"].as_u64().unwrap() < bits["end"].as_u64().unwrap());
-        assert_eq!(r["data"]["next_cursor"], 1);
+        let full = report(&["audio", "sample", file, "--record", id, "--sample", "512"]);
+        let more = full["data"]["rows"].as_array().unwrap().len() > 1;
+        assert_eq!(r["data"]["next_cursor"], json!(more.then_some(1)));
+        assert_eq!(r["status"], "partial");
+        assert!(r["data"]["probe"]["synthesis"]["history"].is_string());
         for series in row["series"].as_array().unwrap() {
             assert_eq!(
                 series["values"].as_array().unwrap().len() as u64,
@@ -75,6 +79,116 @@ fn native_audio_sample_regions_retain_untrimmed_coordinates_and_bit_ranges() {
             );
         }
     }
+}
+
+#[cfg(feature = "deep-analysis")]
+#[test]
+fn opus_gap_has_no_synthesized_sample_in_a_partially_decodable_packet() {
+    let dir = tempfile::tempdir().unwrap();
+    let input = dir.path().join("gap.flv");
+    let flv = include_bytes!("../../../decode/src/test_opus.flv");
+    // Keep the sequence header and the first enhanced audio tag. Switch
+    // that packet to two VBR frames, with an empty frame before the original.
+    let mut packet = flv[..308].to_vec();
+    assert_eq!(&packet[64..69], b"Opus\xfc");
+    packet[68] = 0xfe;
+    packet.insert(69, 0);
+    packet[55] += 1;
+    packet.extend_from_slice(&257u32.to_be_bytes());
+    std::fs::write(&input, packet).unwrap();
+    for (index, measured) in [("0", false), ("960", true)] {
+        let r = report(&[
+            "audio",
+            "sample",
+            input.to_str().unwrap(),
+            "--record",
+            "1",
+            "--channel",
+            "0",
+            "--sample",
+            index,
+        ]);
+        assert_eq!(r["data"]["samples_per_channel"], 1920, "{r}");
+        assert_eq!(r["data"]["value"].is_number(), measured);
+        assert_eq!(r["data"]["probe"]["synthesis"].is_object(), measured);
+        assert_eq!(r["data"]["rows"].as_array().unwrap().is_empty(), !measured);
+        let diagnostics = r["diagnostics"].as_array().unwrap();
+        assert!(diagnostics.iter().any(|d| d["code"] == "missing_samples"));
+        let attribution = diagnostics
+            .iter()
+            .find(|d| d["code"] == "partial_audio_attribution")
+            .unwrap();
+        assert_eq!(attribution["synthesized"], measured, "{r}");
+    }
+}
+
+#[cfg(feature = "deep-analysis")]
+#[test]
+fn sample_pages_keep_the_output_shared_contributions_and_physical_indices() {
+    let sample = |id: &str, channel: &str, cursor: &str, limit: &str| {
+        report(&[
+            "audio",
+            "sample",
+            "../decode/tests/audio.mp4",
+            "--record",
+            id,
+            "--sample",
+            "512",
+            "--channel",
+            channel,
+            "--series",
+            "--cursor",
+            cursor,
+            "--limit",
+            limit,
+        ])
+    };
+    for (channel, row) in [("0", 0), ("1", 1)] {
+        let mp3 = sample("1", channel, "0", "1");
+        let rows = mp3["data"]["rows"].as_array().unwrap();
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0]["index"], row);
+        assert_eq!(
+            rows[0]["channels"],
+            json!({"kind":"output","outputs":[row]})
+        );
+        assert!(mp3["data"]["next_cursor"].is_null());
+        let window = &mp3["data"]["probe"]["synthesis"]["overlap"];
+        assert_eq!(window["channel"], row);
+        assert_eq!(window["first_sample"], 0);
+        assert!(window["previous"].is_null());
+        let current = &window["current"];
+        assert_eq!(
+            current["value"].as_f64().unwrap() as f32,
+            mp3["data"]["value"].as_f64().unwrap() as f32
+        );
+        let start = 436 + 59 * row;
+        assert_eq!(
+            current["sources"][0],
+            json!({"record":1, "media_bits":{"start":start,"end":start + 59}})
+        );
+        assert_eq!(current["sources"][1], rows[0]["sources"][0]);
+        let ac3 = sample("3", channel, "0", "2");
+        assert_eq!(ac3["data"]["next_cursor"], 2);
+        let rows = ac3["data"]["rows"].as_array().unwrap();
+        assert_eq!(rows[0]["channels"]["kind"], "global");
+        let coupling = &rows[1]["channels"];
+        assert_eq!(coupling["kind"], "shared");
+        assert_eq!(coupling["reason"], "Channel coupling");
+        let participants = coupling["outputs"].as_array().unwrap();
+        assert!(participants.contains(&json!(row)));
+        assert!(!participants.contains(&json!(3)));
+        let next = sample("3", channel, "2", "2");
+        assert_eq!(next["data"]["rows"][0]["index"], 18 + row);
+        assert_eq!(next["data"]["rows"][0]["channels"]["outputs"], json!([row]));
+        assert!(next["data"]["next_cursor"].is_null());
+    }
+    let lfe = sample("3", "3", "0", "20");
+    let rows = lfe["data"]["rows"].as_array().unwrap();
+    assert_eq!(rows.len(), 2);
+    assert_eq!(rows[0]["channels"]["kind"], "global");
+    assert_eq!(rows[1]["channels"]["outputs"], json!([3]));
+    assert_eq!(rows[1]["series"][0]["count"], 7);
 }
 
 #[cfg(feature = "deep-analysis")]
@@ -129,6 +243,121 @@ fn spectrum_and_channel_plots_share_the_native_sample_clock() {
         spectrum["data"]["rows"][0]["level"],
         column["data"]["rows"][0]["levels"][1]
     );
+}
+
+#[cfg(feature = "deep-analysis")]
+#[test]
+fn aac_low_delay_wav_uses_the_audible_pts_interval_and_keeps_raw_sample_coordinates() {
+    let dir = tempfile::tempdir().unwrap();
+    for (file, n, priming, start, end, left, right) in [
+        (
+            "aac-ld.mp4",
+            512,
+            512,
+            "10666us",
+            "510666us",
+            0.2333107,
+            -0.0831186,
+        ),
+        (
+            "aac-ld-480.mp4",
+            480,
+            480,
+            "10000us",
+            "510000us",
+            0.239372,
+            -0.0926147,
+        ),
+        (
+            "aac-eld-512.mp4",
+            512,
+            289,
+            "6020us",
+            "506020us",
+            0.2141915,
+            -0.0912065,
+        ),
+        (
+            "aac-eld-480.mp4",
+            480,
+            273,
+            "5687us",
+            "505687us",
+            0.200169,
+            -0.0760491,
+        ),
+        (
+            "aac-eld-sbr-512.mp4",
+            512,
+            288,
+            "6000us",
+            "506000us",
+            0.218574,
+            -0.0870252,
+        ),
+        (
+            "aac-eld-sbr-480.mp4",
+            480,
+            272,
+            "5666us",
+            "505666us",
+            0.226134,
+            -0.0898613,
+        ),
+        (
+            "aac-eld-ld-mps.mp4",
+            1024,
+            792,
+            "16500us",
+            "516500us",
+            0.1712036,
+            -0.0190125,
+        ),
+    ] {
+        let input = format!("../decode/tests/{file}");
+        let path = dir.path().join(format!("{file}.wav"));
+        let wav = report(&[
+            "audio",
+            "wav",
+            &input,
+            "--track",
+            "0",
+            "--from",
+            start,
+            "--to",
+            end,
+            "-o",
+            path.to_str().unwrap(),
+        ]);
+        assert_eq!(wav["data"]["samples_per_channel"], 24_000);
+        let bytes = std::fs::read(path).unwrap();
+        assert_eq!(bytes.len(), 58 + 24_000 * 2 * 4);
+        for (channel, expected) in [left, right].into_iter().enumerate() {
+            let offset = 58 + (2 * 13177 + channel) * 4;
+            let value = f32::from_le_bytes(bytes[offset..offset + 4].try_into().unwrap());
+            let tolerance = if file.contains("-ld-mps") {
+                9e-5
+            } else if file.contains("-sbr-") {
+                5e-5
+            } else {
+                2e-6
+            };
+            assert!((value - expected).abs() < tolerance);
+            let sample = report(&[
+                "audio",
+                "sample",
+                &input,
+                "--record",
+                &(1 + (priming + 13177) / n).to_string(),
+                "--channel",
+                &channel.to_string(),
+                "--sample",
+                &((priming + 13177) % n).to_string(),
+            ]);
+            assert_eq!(sample["data"]["samples_per_channel"], n);
+            assert_eq!(sample["data"]["value"].as_f64().unwrap() as f32, value);
+        }
+    }
 }
 
 #[cfg(feature = "deep-analysis")]
@@ -259,6 +488,14 @@ fn enhanced_audio_reports_the_decoded_programme_on_each_pcm_path() {
     for op in ["frame", "waveform", "spectrogram"] {
         let r = report(&["audio", op, path, "--record", "0", "--limit", "1"]);
         assert_eq!(r["data"]["pcm_scope"], primary);
+        if op == "frame" {
+            let fields = r["data"]["probe"]["fields"].as_array().unwrap();
+            for id in 0..=1 {
+                let layout =
+                    format!("ID {id} · independent channels 1 · dependent substreams 0 · C");
+                assert!(fields.contains(&json!(["Programme layout", layout])));
+            }
+        }
     }
     let r = report(&[
         "audio", "wav", path, "--record", "0", "--from", "0s", "--to", "0.032s", "-o", output,
@@ -272,4 +509,347 @@ fn enhanced_audio_reports_the_decoded_programme_on_each_pcm_path() {
     assert_eq!(r["data"]["left_pcm_scope"], primary);
     assert_eq!(r["data"]["right_pcm_scope"], primary);
     assert_eq!(r["data"]["rows"][0]["difference"]["changed"], 0);
+}
+
+#[cfg(feature = "deep-analysis")]
+#[test]
+fn audio_overlap_distinguishes_cold_start_from_a_previous_physical_record() {
+    let read = |record, cursor| {
+        report(&[
+            "audio",
+            "sample",
+            "../decode/tests/programs.eac3",
+            "--record",
+            record,
+            "--program",
+            "1",
+            "--with-dependents",
+            "--channel",
+            "2",
+            "--sample",
+            "16",
+            "--limit",
+            "1",
+            "--cursor",
+            cursor,
+        ])
+    };
+    let cold = read("0", "0");
+    let first = read("1", "0");
+    let next = read("1", "1");
+    let parts = &first["data"]["probe"]["synthesis"]["overlap"];
+    assert_eq!(parts, &next["data"]["probe"]["synthesis"]["overlap"]);
+    assert_eq!(parts["kind"], "overlap_add");
+    assert_eq!(parts["current"]["sources"][0]["record"], 1);
+    assert_eq!(parts["previous"]["sources"][0]["record"], 0);
+    assert_eq!(parts["first_sample"], 0);
+    assert!(cold["data"]["probe"]["synthesis"]["overlap"]["previous"].is_null());
+    assert_eq!(
+        cold["data"]["probe"]["synthesis"]["overlap"]["current"]["value"],
+        cold["data"]["value"]
+    );
+    assert_eq!(first["status"], "partial");
+}
+
+#[cfg(feature = "deep-analysis")]
+#[test]
+fn transient_mix_labels_apply_only_to_the_corrected_sample_interval() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("transient.eac3");
+    std::fs::write(
+        &path,
+        include_bytes!("../../../decode/tests/transient.eac3").repeat(3),
+    )
+    .unwrap();
+    let read = |sample| {
+        report(&[
+            "audio",
+            "sample",
+            path.to_str().unwrap(),
+            "--record",
+            "2",
+            "--channel",
+            "0",
+            "--sample",
+            sample,
+            "--limit",
+            "1",
+        ])
+    };
+    for (sample, kind) in [
+        ("151", "overlap_add"),
+        ("152", "time_scaling"),
+        ("895", "time_scaling"),
+        ("896", "overlap_add"),
+    ] {
+        assert_eq!(
+            read(sample)["data"]["probe"]["synthesis"]["overlap"]["kind"],
+            kind
+        );
+    }
+    let r = read("428");
+    let mix = &r["data"]["probe"]["synthesis"]["overlap"];
+    assert_eq!(mix["current"]["value"], 0.);
+    assert_eq!(mix["previous"]["value"], r["data"]["value"]);
+    assert_eq!(mix["current"]["sources"][0]["record"], 1);
+    assert_eq!(
+        mix["previous"]["sources"][1]["media_bits"],
+        json!({"start":931,"end":1184})
+    );
+}
+
+#[cfg(feature = "deep-analysis")]
+#[test]
+fn enhanced_audio_programme_routes_the_same_channels_to_probe_windows_and_wav() {
+    let path = "../decode/tests/programs.eac3";
+    let scope = json!({"independent_substream":1,"other_substreams":"associated_dependents"});
+    let r = report(&[
+        "audio",
+        "frame",
+        path,
+        "--record",
+        "0",
+        "--program",
+        "1",
+        "--with-dependents",
+    ]);
+    assert_eq!(r["data"]["pcm_scope"], scope);
+    assert_eq!(r["data"]["samples_per_channel"], 1536);
+    let channels = r["data"]["channels"].as_array().unwrap();
+    assert_eq!(
+        channels
+            .iter()
+            .map(|c| c["speaker"].as_str().unwrap())
+            .collect::<Vec<_>>(),
+        ["FC", "BL", "BR"]
+    );
+    assert_eq!(
+        r["data"]["probe"]["sources"],
+        json!([
+            {"record":0,"media_bits":{"start":4096,"end":6144}},
+            {"record":0,"media_bits":{"start":6144,"end":9216}}
+        ])
+    );
+    // Independent FFmpeg PCM reference at the same native sample; the two
+    // rear channels share a coded block, not the front block's bit range.
+    for (channel, reference, sync, start, end) in [
+        ("0", -0.1247239, "2", 5004, 5449),
+        ("1", -0.1036242, "3", 7422, 7881),
+        ("2", 0.1246376, "3", 7422, 7881),
+    ] {
+        let r = report(&[
+            "audio",
+            "sample",
+            path,
+            "--record",
+            "0",
+            "--program",
+            "1",
+            "--with-dependents",
+            "--channel",
+            channel,
+            "--sample",
+            "398",
+        ]);
+        assert!((r["data"]["value"].as_f64().unwrap() - reference).abs() < 0.0004);
+        let rows = r["data"]["rows"].as_array().unwrap();
+        assert_eq!(r["status"], "partial");
+        let output: usize = channel.parse().unwrap();
+        let parts = &r["data"]["probe"]["synthesis"]["overlap"];
+        assert_eq!(parts["channel"], output);
+        assert_eq!(parts["first_sample"], 256);
+        assert_eq!(parts["current"]["sources"], rows[0]["sources"]);
+        let prior = &parts["previous"]["sources"][0];
+        assert_eq!(prior["record"], 0);
+        assert_eq!(prior["media_bits"]["end"], start);
+        let sum = parts["current"]["value"].as_f64().unwrap() as f32
+            + parts["previous"]["value"].as_f64().unwrap() as f32;
+        assert_eq!(sum, r["data"]["value"].as_f64().unwrap() as f32);
+        // Only the selected syncframe contributes a header. The stereo
+        // dependency's coupling must address BL/BR, not coded slots 0/1.
+        assert_eq!(rows.len(), if output == 0 { 2 } else { 3 });
+        for row in rows {
+            assert!(
+                row["fields"]
+                    .as_array()
+                    .unwrap()
+                    .contains(&json!(["Sync frame", sync]))
+            );
+            assert_eq!(row["samples"], json!({"start":256,"end":512}));
+            assert_eq!(
+                row["sources"],
+                json!([{"record":0,"media_bits":{"start":start,"end":end}}])
+            );
+        }
+        assert_eq!(
+            rows.last().unwrap()["channels"],
+            json!({"kind":"output","outputs":[output]})
+        );
+        if output == 0 {
+            assert_eq!(rows[0]["channels"], json!({"kind":"output","outputs":[0]}));
+        } else {
+            assert_eq!(
+                rows[0]["channels"],
+                json!({"kind":"shared","outputs":[1,2],"reason":"Shared audio block header"})
+            );
+            assert_eq!(
+                rows[1]["channels"],
+                json!({"kind":"shared","outputs":[1,2],"reason":"Channel coupling"})
+            );
+        }
+    }
+    for op in ["waveform", "spectrogram"] {
+        let r = report(&[
+            "audio",
+            op,
+            path,
+            "--record",
+            "1",
+            "--channel",
+            "2",
+            "--program",
+            "1",
+            "--with-dependents",
+            "--limit",
+            "1",
+        ]);
+        let window = &r["data"]["window"];
+        assert_eq!(r["data"]["pcm_scope"], scope);
+        assert_eq!(window["samples_per_channel"], 4608);
+        assert_eq!(window["speaker"], "BR");
+        assert_eq!(window["selected_samples"], json!({"start":1536,"end":3072}));
+    }
+    let dir = tempfile::tempdir().unwrap();
+    let out = dir.path().join("alternate.wav");
+    let r = report(&[
+        "audio",
+        "wav",
+        path,
+        "--from",
+        "0s",
+        "--to",
+        "32ms",
+        "-o",
+        out.to_str().unwrap(),
+        "--program",
+        "1",
+        "--with-dependents",
+    ]);
+    assert_eq!(r["data"]["pcm_scope"], scope);
+    let wav = std::fs::read(out).unwrap();
+    assert_eq!(wav.len(), 80 + 1536 * 3 * 4);
+    assert_eq!(&wav[40..44], &0x34u32.to_le_bytes()); // FC | BL | BR
+    let bytes = 80 + (398 * 3 + 2) * 4;
+    assert!(
+        (f32::from_le_bytes(wav[bytes..bytes + 4].try_into().unwrap()) - 0.1246376).abs() < 0.0004
+    );
+}
+
+#[cfg(feature = "deep-analysis")]
+#[test]
+fn enhanced_audio_comparison_and_errors_respect_each_programme_request() {
+    let path = "../decode/tests/programs.eac3";
+    let r = report(&[
+        "compare",
+        "audio",
+        path,
+        "--left-program",
+        "0",
+        "--right-program",
+        "1",
+        "--from",
+        "0s",
+        "--to",
+        "32ms",
+    ]);
+    for (side, id) in [("left_pcm_scope", 0), ("right_pcm_scope", 1)] {
+        assert_eq!(
+            r["data"][side],
+            json!({"independent_substream":id, "other_substreams":"excluded"})
+        );
+    }
+    assert!(
+        r["data"]["rows"][0]["difference"]["changed"]
+            .as_u64()
+            .unwrap()
+            > 1400
+    );
+    let r = report(&[
+        "compare",
+        "audio",
+        path,
+        "--left-program",
+        "1",
+        "--left-with-dependents",
+        "--right-program",
+        "1",
+        "--right-with-dependents",
+        "--from",
+        "0s",
+        "--to",
+        "96ms",
+    ]);
+    let rows = r["data"]["rows"].as_array().unwrap();
+    assert_eq!(rows.len(), 3);
+    assert!(rows.iter().all(|row| row["difference"]["changed"] == 0));
+    probe(
+        &[
+            "compare",
+            "audio",
+            path,
+            "--left-program",
+            "0",
+            "--right-program",
+            "1",
+            "--right-with-dependents",
+            "--from",
+            "0s",
+            "--to",
+            "32ms",
+        ],
+        4,
+    );
+    probe(
+        &["audio", "frame", path, "--record", "0", "--with-dependents"],
+        2,
+    );
+    probe(
+        &["audio", "frame", path, "--record", "0", "--program", "8"],
+        4,
+    );
+    probe(
+        &["audio", "waveform", path, "--record", "1", "--program", "2"],
+        4,
+    );
+    probe(
+        &[
+            "audio",
+            "frame",
+            "../decode/tests/audio.mp4",
+            "--record",
+            "3",
+            "--program",
+            "0",
+        ],
+        4,
+    );
+    let dir = tempfile::tempdir().unwrap();
+    let out = dir.path().join("missing.wav");
+    probe(
+        &[
+            "audio",
+            "wav",
+            path,
+            "--program",
+            "2",
+            "--from",
+            "0s",
+            "--to",
+            "32ms",
+            "-o",
+            out.to_str().unwrap(),
+        ],
+        4,
+    );
+    assert!(!out.exists());
 }

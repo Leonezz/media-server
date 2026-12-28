@@ -3,7 +3,8 @@
 use bytes::Bytes;
 use codec_ac3::{
     Ac3Config, Ac3Error, Ac3Frame,
-    decode::{Channel::*, Decoder, channel_layout},
+    Channel::*,
+    decode::{Decoder, channel_layout},
 };
 use wire_codec::{
     BitHit, BitPos, NodeStatus, SyntaxTree, SyntaxValue, WireCodecError, WireInspect,
@@ -134,7 +135,7 @@ fn expansion_replaces_only_the_frame_body_and_explains_every_bit() {
         assert_eq!(&front.bit_allocation[..5], &[8, 6, 6, 3, 1]);
         assert_eq!(front.mantissa_bits, 60);
         let lfe = &block.channels[3];
-        assert!(!lfe.coupled && !lfe.dither);
+        assert!(lfe.coupling.is_none() && !lfe.dither);
         assert_eq!(lfe.spectrum.end_bin, 7);
     }
     assert!(output.samples.iter().all(|&x| x.abs() < 0.000002));
@@ -403,6 +404,53 @@ fn dual_mono_dynamic_range_skip_delta_and_non_byte_aligned_auxiliary_data() {
         .zip(drc.samples.as_chunks::<2>().0)
     {
         assert_eq!(*adjusted, [pair[0] * 2., pair[1] * 0.5]);
+    }
+}
+
+#[test]
+fn measured_window_terms_follow_the_same_history_as_pcm_only_preroll() {
+    for input in [&SWITCH[..], &TONES[..1536], &dual_mono()[..]] {
+        let mut decoder = Decoder::new()
+            .with_dynamic_range(true)
+            .with_unclipped_output(true);
+        let mut measured = decoder.clone();
+        let first = measured.decode(input).unwrap();
+        decoder.decode_pcm(input).unwrap();
+        let next = decoder.decode(input).unwrap();
+        assert_eq!(next, measured.decode(input).unwrap());
+        let mut previous = None;
+        for frame in [&first, &next] {
+            let width = frame.channels.len();
+            for (i, block) in frame.blocks.iter().enumerate() {
+                assert_eq!(block.previous, previous);
+                for (ch, info) in block.channels.iter().enumerate() {
+                    let window = &info.window;
+                    for j in 0..256 {
+                        if previous.is_none() {
+                            assert_eq!(window.previous[j], 0.);
+                        }
+                        let sample = frame.samples[(i * 256 + j) * width + ch];
+                        assert_eq!(window.current[j] + window.previous[j], sample);
+                    }
+                }
+                previous = Some(block.start_bit..block.end_bit);
+            }
+        }
+        // The current window is the same with and without history. This
+        // also rules out reporting all of the PCM as the current term.
+        assert_eq!(
+            first.blocks[0].channels[0].window.current,
+            next.blocks[0].channels[0].window.current
+        );
+        assert!(
+            next.blocks[0].channels[0]
+                .window
+                .previous
+                .iter()
+                .any(|&v| v != 0.)
+        );
+        decoder.reset();
+        assert_eq!(decoder.decode(input).unwrap(), first);
     }
 }
 

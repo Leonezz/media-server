@@ -13,6 +13,7 @@ pub type Envelope = [Option<f32>; BINS];
 pub fn measure(
     playback: analyzer_playback::Playback,
     session: &AnalysisSession,
+    program: Option<analyzer_app::AudioTrackProgram>,
     frames: &[FrameId],
     cancel: &AtomicBool,
 ) -> Vec<(FrameId, Option<Envelope>)> {
@@ -22,6 +23,7 @@ pub fn measure(
         .copied()
         .take_while(|_| !cancel.load(Ordering::Relaxed))
         .map(|id| {
+            decoder.select_program(program.and_then(|p| p.for_track(session.frame(id)?.track_id)));
             let waveform = decoder
                 .decode_request(
                     session,
@@ -47,6 +49,31 @@ mod tests {
     use analyzer_inputs::{FrameKind, demo};
 
     #[test]
+    fn filmstrip_uses_the_selected_programme_only_on_its_own_track() {
+        let bytes: &[u8] = include_bytes!("../../decode/tests/programs.eac3");
+        let s = analyzer_inputs::Inputs::from_bytes("programs.eac3", bytes.into(), None).unwrap();
+        let ids = [FrameId(0), FrameId(1)];
+        let active = AtomicBool::new(false);
+        let capture =
+            |selection| measure(analyzer_decode::playback(), &s, selection, &ids, &active);
+        let primary = capture(None);
+        let choice = analyzer_app::AudioTrackProgram {
+            track: s.frames[0].track_id,
+            program: analyzer_playback::AudioProgram::Complete(1),
+        };
+        let alternate = capture(Some(choice));
+        assert!(alternate.iter().all(|(_, data)| data.is_some()));
+        assert_ne!(primary, alternate);
+        assert_eq!(
+            primary,
+            capture(Some(analyzer_app::AudioTrackProgram {
+                track: analyzer_core::TrackId(42),
+                ..choice
+            }))
+        );
+    }
+
+    #[test]
     fn filmstrip_tracks_real_pcm_and_never_substitutes_size_or_silence() {
         let s = analyzer_inputs::Inputs::from_bytes("demo.flv", demo::build_demo_flv_bytes(), None)
             .unwrap();
@@ -57,7 +84,7 @@ mod tests {
             .map(|f| f.id)
             .collect::<Vec<_>>();
         let off = AtomicBool::new(false);
-        let result = measure(analyzer_decode::playback(), &s, &ids, &off);
+        let result = measure(analyzer_decode::playback(), &s, None, &ids, &off);
         assert!(result.len() > 2);
         assert!(result.iter().all(|(_, peaks)| peaks.is_some()));
         assert!(result.windows(2).any(|w| w[0].1 != w[1].1));
@@ -71,13 +98,14 @@ mod tests {
             );
         }
         assert_eq!(
-            measure(analyzer_decode::playback(), &s, &[FrameId(0)], &off)[0].1,
+            measure(analyzer_decode::playback(), &s, None, &[FrameId(0)], &off)[0].1,
             None
         );
         assert!(
             measure(
                 analyzer_decode::playback(),
                 &s,
+                None,
                 &ids,
                 &AtomicBool::new(true)
             )

@@ -180,6 +180,39 @@ fn low_sampling_frequency_has_one_granule_and_no_scfsi_or_preflag() {
 }
 
 #[test]
+fn channel_side_bits_follow_the_trace_across_versions_and_crc_words() {
+    for raw in [stereo(), Bytes::copy_from_slice(&LSF)] {
+        let report = Mp3Frame::inspect_bytes(raw.clone());
+        let frame = report.parsed.unwrap();
+        for gr in 0..=2 {
+            for ch in 0..=2 {
+                let range = frame.channel_side_bits(gr, ch);
+                let field = report
+                    .tree
+                    .find_by_path(&format!("side_info.granule[{gr}].channel[{ch}]"));
+                assert_eq!(
+                    range,
+                    field.map(|n| n.span.start.to_wire_bits() as usize
+                        ..n.span.end.to_wire_bits() as usize)
+                );
+                if let Some(node) = field {
+                    let part = report
+                        .tree
+                        .find_by_path(&format!(
+                            "side_info.granule[{gr}].channel[{ch}].part2_3_length"
+                        ))
+                        .unwrap();
+                    assert_eq!(
+                        report.tree.node_at_bit(node.span.start),
+                        BitHit::Node(part.id)
+                    );
+                }
+            }
+        }
+    }
+}
+
+#[test]
 fn all_rates_bitrates_and_padding_preserve_decoder_identity_and_header_bytes() {
     for (version, rates, samples) in [
         (MpegVersion::Mpeg1, [44_100, 48_000, 32_000], 1152),

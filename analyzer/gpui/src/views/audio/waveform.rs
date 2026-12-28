@@ -26,7 +26,8 @@ fn sample_center(index: usize, count: usize) -> f32 {
     (index as f32 + 0.5) / count as f32
 }
 
-pub(super) fn pcm_level(value: f32) -> String {
+pub(super) fn pcm_level(value: impl Into<f64>) -> String {
+    let value = value.into();
     if value == 0. {
         return "0".to_owned();
     }
@@ -175,6 +176,7 @@ mod tests {
         assert_eq!(sample_at(0.4, 0), None);
         assert_eq!(sample_at(f32::NAN, 100), None);
         assert_eq!(pcm_level(0.), "0");
+        assert_eq!(pcm_level(-1e-60_f64), "-1.000e-60");
         assert_eq!(pcm_level(-0.125), "-0.125000");
         assert_eq!(pcm_level(0.5), "+0.500000");
         assert!(pcm_level(-0.0000001).starts_with("-1.000e"));

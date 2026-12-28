@@ -436,6 +436,13 @@ fn audio(input: &Replay<'_>) -> Result<Step> {
         Step::new("audio.frame")
             .note("Reports access-unit measurements. The CLI waveform uses a multi-record window.")
     };
+    let step = match tab.decode_program {
+        Some(analyzer_playback::AudioProgram::Independent(id)) => step.arg("program", id),
+        Some(analyzer_playback::AudioProgram::Complete(id)) => {
+            step.arg("program", id).arg("with_dependents", true)
+        }
+        None => step,
+    };
     Ok(step
         .arg("record", frame_id.0)
         .arg("channel", cursor.channel))

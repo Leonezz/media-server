@@ -16,6 +16,31 @@ use wire_codec::{
 };
 use yams_diagnostics::{Diagnostic, Reason, reason};
 
+/// A displayable inspection failure. The cause of an unsupported coding
+/// tool survives grafting even when its original field is outside the page.
+/// The message is for people. Consumers must not infer a cause from its text.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum InspectMessage {
+    Invalid(String),
+    Unsupported { summary: String, cause: Reason },
+}
+
+impl std::ops::Deref for InspectMessage {
+    type Target = str;
+
+    fn deref(&self) -> &str {
+        match self {
+            Self::Invalid(summary) | Self::Unsupported { summary, .. } => summary,
+        }
+    }
+}
+
+impl std::fmt::Display for InspectMessage {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(self)
+    }
+}
+
 /// Result of running on-demand [`WireInspect`] / [`TextInspect`] on a single [`LineageNode`].
 #[derive(Debug, Clone)]
 pub struct InspectView {
@@ -27,14 +52,31 @@ pub struct InspectView {
     /// Exact byte buffer matching `tree`'s [`wire_codec::BitSpan`] coordinates 1:1.
     pub raw_bytes: Bytes,
     pub tree: SyntaxTree,
-    pub error_message: Option<String>,
+    pub error_message: Option<InspectMessage>,
     snapshot: crate::SnapshotRef,
     source_frame: Option<crate::FrameId>,
     expansion: Option<&'static dyn NodeExpansion>,
     transport: Option<TransportPayload>,
-    // A completed page belongs to the indexed unit, independent of arena ids.
-    unit_pages: std::collections::HashMap<crate::SubUnitId, Option<String>>,
+    unit_pages: Option<UnitPages>,
     blocked_ranges: std::collections::HashSet<NodeId>,
+}
+
+/// After a graft, the wire tree includes diagnostics from the expanded
+/// units. Keep the enclosing record's original outcome separately so a
+/// unit's own failed root cannot be counted again as damage to its parent.
+#[derive(Debug, Clone)]
+struct UnitPages {
+    record: DecodeState,
+    by_unit: std::collections::HashMap<crate::SubUnitId, UnitOutcome>,
+}
+
+// A recovered wire error still affects the record summary, but it is
+// not a decoder verdict on the whole unit. Only the backend can give one.
+#[derive(Debug, Clone)]
+enum UnitOutcome {
+    Complete,
+    SyntaxFailure,
+    Reported(InspectMessage),
 }
 
 /// Inspect a specific [`LineageNode`] from a [`crate::lineage::LineageStack`], preserving outer
@@ -131,7 +173,7 @@ pub fn inspect_raw(
         backing,
         bytes,
         tree,
-        error,
+        error.map(InspectMessage::Invalid),
     ))
 }
 
@@ -232,7 +274,7 @@ impl InspectView {
         backing: ByteBacking,
         raw_bytes: Bytes,
         tree: SyntaxTree,
-        error_message: Option<String>,
+        error_message: Option<InspectMessage>,
     ) -> Self {
         let profile = session.syntax_profile(target);
         let mut payload_kind = session
@@ -307,13 +349,45 @@ fn from_report<T, E: std::fmt::Display>(
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum DecodeState {
     Ok,
+    Unsupported,
     Failed,
+}
+
+impl DecodeState {
+    // A page can explain its own unsupported tool, never a failure of
+    // the enclosing record. The page map has no meaningful iteration order.
+    fn resolve<'a>(
+        record: Option<&InspectMessage>,
+        inferred: Self,
+        pages: impl Iterator<Item = &'a UnitOutcome>,
+    ) -> Self {
+        let mut state = match record {
+            Some(InspectMessage::Invalid(_)) => Self::Failed,
+            Some(InspectMessage::Unsupported { .. }) => Self::Unsupported,
+            None => inferred,
+        };
+        if state == Self::Failed {
+            return state;
+        }
+        for issue in pages {
+            match issue {
+                UnitOutcome::Complete => {}
+                UnitOutcome::SyntaxFailure | UnitOutcome::Reported(InspectMessage::Invalid(_)) => {
+                    return Self::Failed;
+                }
+                UnitOutcome::Reported(InspectMessage::Unsupported { .. }) => {
+                    state = Self::Unsupported
+                }
+            }
+        }
+        state
+    }
 }
 
 /// The one summary every view renders partial coverage from.
 ///
 /// Wording that claims validation or rules out media corruption is only allowed when
-/// [`DecodeState::Ok`]; omitted ranges in a failed record only cover the prefix before the error.
+/// [`DecodeState::Ok`]; an expanded unit may fail before or after a folded range.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct CoverageSummary {
     pub coverage: Coverage,
@@ -321,18 +395,25 @@ pub struct CoverageSummary {
 }
 
 impl CoverageSummary {
-    /// Summarize `tree`, treating any root failure or reported `error` as a failed decode.
+    /// Account for failed child scopes even when the outer record succeeded.
     /// Returns `None` when the tree shows everything it decoded.
     pub fn new(tree: &SyntaxTree, error: Option<&str>) -> Option<Self> {
+        let summary = Self::for_tree(tree, error);
+        summary.coverage.is_partial().then_some(summary)
+    }
+
+    /// Classify a standalone tree, including complete trees and decoded attachments.
+    pub fn for_tree(tree: &SyntaxTree, error: Option<&str>) -> Self {
         let coverage = tree.coverage();
-        coverage.is_partial().then_some(Self {
+        let failed = !coverage.root_ok || coverage.failed_child.is_some() || error.is_some();
+        Self {
             coverage,
-            decode: if coverage.root_ok && error.is_none() {
-                DecodeState::Ok
-            } else {
+            decode: if failed {
                 DecodeState::Failed
+            } else {
+                DecodeState::Ok
             },
-        })
+        }
     }
 
     /// Single-line plain text used by the CLI and text reports.
@@ -348,39 +429,62 @@ impl CoverageSummary {
             .then(|| format!("{omitted_entries} entries omitted across {omitted_ranges} range(s)"));
         let budget = budget_exhausted.then_some("inspection output budget exhausted");
         let opaque = (opaque_ranges > 0).then(|| format!("{opaque_ranges} uninterpreted range(s)"));
-        let facts = [omitted.as_deref(), opaque.as_deref(), budget]
-            .into_iter()
-            .flatten()
-            .collect::<Vec<_>>()
-            .join("; ");
         let verdict = match (self.decode, budget_exhausted) {
+            (DecodeState::Failed, _) if self.coverage.failed_child.is_some() => {
+                "nested syntax has a parse error"
+            }
             (DecodeState::Ok, _) if opaque_ranges > 0 => {
                 "raw data retained without validating its internal syntax"
             }
+            (DecodeState::Unsupported, _) => "the decoder does not support this configuration",
             (DecodeState::Failed, _) if opaque_ranges > 0 => {
                 "some data is uninterpreted and the record has a parse error"
             }
             (DecodeState::Ok, false) => "all entries decoded and validated; expand on demand",
             (DecodeState::Ok, true) => "decode succeeded, not media corruption",
-            (DecodeState::Failed, _) if omitted_ranges > 0 => {
-                "omitted entries precede the parse error and were validated; see the parse error"
-            }
-            (DecodeState::Failed, _) => {
+            (DecodeState::Failed, true) => {
                 "trailing syntax nodes omitted; the record failed to parse, see the diagnostics"
             }
+            (DecodeState::Failed, false) => "the record has a parse error",
         };
-        format!("Coverage: partial ({facts}; {verdict})")
+        let facts = [omitted.as_deref(), opaque.as_deref(), budget, Some(verdict)]
+            .into_iter()
+            .flatten()
+            .collect::<Vec<_>>()
+            .join("; ");
+        format!("Coverage: partial ({facts})")
     }
 }
 
 impl InspectView {
-    /// Coverage summary that accounts for both the tree and the reported parse error.
+    /// Classify the record and its expanded units together, even if all
+    /// bytes are already visible. Callers can cache this with the view.
+    pub fn inspection_summary(&self) -> CoverageSummary {
+        let mut summary = CoverageSummary::for_tree(&self.tree, None);
+        summary.decode = match &self.unit_pages {
+            // The original record message was resolved when the first
+            // unit was attached. It cannot explain a later record failure.
+            Some(pages) if summary.coverage.root_ok => {
+                DecodeState::resolve(None, pages.record, pages.by_unit.values())
+            }
+            _ => DecodeState::resolve(
+                self.error_message.as_ref(),
+                summary.decode,
+                self.unit_pages
+                    .iter()
+                    .flat_map(|pages| pages.by_unit.values()),
+            ),
+        };
+        summary
+    }
+
     pub fn coverage_summary(&self) -> Option<CoverageSummary> {
-        let error = self
-            .error_message
-            .as_deref()
-            .or_else(|| self.unit_pages.values().find_map(Option::as_deref));
-        CoverageSummary::new(&self.tree, error)
+        let summary = self.inspection_summary();
+        // A backend can report a unit before the first syntax node. Its
+        // verdict is still part of the containing record's coverage.
+        (summary.coverage.is_partial()
+            || (self.has_unit_pages() && summary.decode != DecodeState::Ok))
+            .then_some(summary)
     }
 }
 
@@ -578,6 +682,42 @@ impl InspectView {
         self.expansion.is_some_and(|p| p.can_expand(self, request))
     }
 
+    // A table page or transport packet appends record syntax outside the
+    // unit verdicts. Check only that suffix, even when a later step of the
+    // request fails. A unit's existing diagnostic must not be counted twice.
+    fn append_record_syntax<T>(&mut self, expand: impl FnOnce(&mut Self) -> T) -> T {
+        if self.unit_pages.is_none() {
+            return expand(self);
+        }
+        let first_node = self.tree.nodes.len();
+        let first_issue = self.tree.diagnostics.len();
+        // An earlier unit can already have lost its failed child. Track
+        // omissions from this expansion independently, then restore the
+        // aggregate even if no record nodes survived the budget.
+        let previous = std::mem::take(&mut self.tree.omitted_child_failure);
+        let result = expand(self);
+        let omitted = self.tree.omitted_child_failure;
+        self.tree.omitted_child_failure |= previous;
+        if let Some(pages) = &mut self.unit_pages
+            && (omitted
+                || self
+                    .tree
+                    .nodes
+                    .iter()
+                    .skip(first_node)
+                    .any(|n| n.status != wire_codec::NodeStatus::Ok)
+                || self
+                    .tree
+                    .diagnostics
+                    .iter()
+                    .skip(first_issue)
+                    .any(|d| !d.is_budget_notice()))
+        {
+            pages.record = DecodeState::Failed;
+        }
+        result
+    }
+
     /// Resolve an explicit request even if no work is pending. A path which
     /// already exists is valid, while an unknown path must still be rejected.
     pub fn expand(
@@ -596,7 +736,7 @@ impl InspectView {
             }
             return Ok(false);
         };
-        let result = provider.expand(self, session, request);
+        let result = self.append_record_syntax(|view| provider.expand(view, session, request));
         if let Err(ExpansionError::Rejected {
             blocked: Some(node),
             ..
@@ -710,12 +850,122 @@ mod tests {
     use super::*;
 
     #[test]
+    fn an_unsupported_page_cannot_downgrade_a_damaged_record() {
+        let unit = crate::SubUnitId(11);
+        let mut tree = Raw::inspect_bytes(Bytes::from_static(&[0])).tree;
+        tree.output_budget_exhausted = true;
+        let issue = InspectMessage::Unsupported {
+            summary: "tool".into(),
+            cause: reason!("test.unsupported"),
+        };
+        let mut view = InspectView {
+            target: InspectTarget::RawBytes,
+            profile: SyntaxProfile::default(),
+            label: String::new(),
+            backing: ByteBacking::Decoded {
+                bytes: Bytes::from_static(&[0]),
+            },
+            payload_kind: PayloadKind::Binary,
+            raw_bytes: Bytes::from_static(&[0]),
+            tree,
+            error_message: None,
+            snapshot: crate::SnapshotRef {
+                source_id: crate::SourceId::allocate(),
+                revision: 0,
+            },
+            source_frame: None,
+            expansion: None,
+            transport: None,
+            unit_pages: Some(UnitPages {
+                record: DecodeState::Ok,
+                by_unit: [(unit, UnitOutcome::Reported(issue))].into(),
+            }),
+            blocked_ranges: Default::default(),
+        };
+        let state = |v: &InspectView| v.coverage_summary().unwrap().decode;
+        assert_eq!(state(&view), DecodeState::Unsupported);
+        assert_eq!(view.first_invalid_unit(), None);
+        let mut invalid = view.clone();
+        for (id, text) in [(31, "later"), (22, "earlier")] {
+            invalid.unit_pages.as_mut().unwrap().by_unit.insert(
+                crate::SubUnitId(id),
+                UnitOutcome::Reported(InspectMessage::Invalid(text.into())),
+            );
+        }
+        assert_eq!(invalid.first_invalid_unit(), Some("earlier"));
+        assert_eq!(state(&invalid), DecodeState::Failed);
+        let mut clipped = view.clone();
+        clipped.tree.omitted_child_failure = true;
+        clipped.append_record_syntax(|_| ());
+        assert!(clipped.tree.omitted_child_failure);
+        assert_eq!(state(&clipped), DecodeState::Unsupported);
+        clipped.append_record_syntax(|v| v.tree.omitted_child_failure = true);
+        assert!(clipped.tree.omitted_child_failure);
+        assert_eq!(state(&clipped), DecodeState::Failed);
+        // Lazy table/sample expansion appends record syntax. It can fail
+        // after an unsupported unit has been mounted, even at a good root.
+        let mut failed = view.clone();
+        failed.append_record_syntax(|v| {
+            let root = v.tree.root().unwrap();
+            v.tree.diagnostics.push(wire_codec::SyntaxDiagnostic::error(
+                root.id,
+                root.span,
+                "table".into(),
+            ));
+        });
+        assert_eq!(state(&failed), DecodeState::Failed);
+        assert!(format_view_text(&failed).contains("parse error"));
+        let mut damaged = view.clone();
+        damaged.append_record_syntax(|v| {
+            let mut child = Raw::inspect_bytes(Bytes::from_static(&[0])).tree;
+            child.nodes[0].status = wire_codec::NodeStatus::Invalid;
+            v.tree.mount_subtree(NodeId(0), 0, child).unwrap();
+        });
+        assert_eq!(state(&damaged), DecodeState::Failed);
+        view.tree.nodes[0].status = wire_codec::NodeStatus::Invalid;
+        assert_eq!(state(&view), DecodeState::Failed);
+        view.tree.nodes[0].status = wire_codec::NodeStatus::Ok;
+        view.unit_pages.as_mut().unwrap().record = DecodeState::Failed;
+        assert_eq!(state(&view), DecodeState::Failed);
+        let pages = view.unit_pages.as_mut().unwrap();
+        pages.record = DecodeState::Ok;
+        pages.by_unit.insert(unit, UnitOutcome::SyntaxFailure);
+        assert!(view.unit_loaded(unit));
+        assert!(view.unit_error(unit).is_none());
+        assert_eq!(state(&view), DecodeState::Failed);
+        view.unit_pages
+            .as_mut()
+            .unwrap()
+            .by_unit
+            .insert(unit, UnitOutcome::Complete);
+        assert_eq!(state(&view), DecodeState::Ok);
+    }
+
+    #[test]
+    fn output_limits_do_not_hide_diagnostics_on_a_recovered_root() {
+        let mut tree = Raw::inspect_bytes(Bytes::from_static(&[0])).tree;
+        tree.output_budget_exhausted = true;
+        let state = |tree: &SyntaxTree| CoverageSummary::new(tree, None).unwrap().decode;
+        assert_eq!(state(&tree), DecodeState::Ok);
+        let root = tree.root().unwrap();
+        tree.diagnostics.push(wire_codec::SyntaxDiagnostic::error(
+            root.id,
+            root.span,
+            "inspection output budget exhausted".into(),
+        ));
+        assert_eq!(state(&tree), DecodeState::Failed);
+        tree.diagnostics[0].message.clear();
+        assert_eq!(state(&tree), DecodeState::Failed);
+    }
+
+    #[test]
     fn coverage_line_never_claims_validation_for_failed_records() {
         let partial = |omitted_ranges, budget_exhausted| Coverage {
             omitted_entries: if omitted_ranges > 0 { 100 } else { 0 },
             omitted_ranges,
             budget_exhausted,
             root_ok: true,
+            failed_child: None,
             opaque_ranges: 0,
         };
         let mixed = CoverageSummary {
@@ -736,7 +986,10 @@ mod tests {
             .line();
             assert!(!failed.contains("not media corruption"), "{failed}");
             assert!(!failed.contains("decode succeeded"), "{failed}");
-            assert!(!failed.contains("all entries decoded"), "{failed}");
+            assert!(
+                !failed.contains("validated") && !failed.contains("precede"),
+                "{failed}"
+            );
             let ok = CoverageSummary {
                 coverage: partial(ranges, budget),
                 decode: DecodeState::Ok,
@@ -744,6 +997,67 @@ mod tests {
             .line();
             assert!(ok.starts_with("Coverage: partial ("), "{ok}");
         }
+
+        let unsupported = InspectMessage::Unsupported {
+            summary: "tool".into(),
+            cause: reason!("test.unsupported"),
+        };
+        let invalid = UnitOutcome::Reported(InspectMessage::Invalid("invalid".into()));
+        let limited = UnitOutcome::Reported(unsupported.clone());
+        assert_eq!(
+            DecodeState::resolve(None, DecodeState::Ok, [&limited].into_iter()),
+            DecodeState::Unsupported
+        );
+        // The wire reader also sets an unsupported unit's own root to
+        // Invalid. Only a report for that same root may explain the status.
+        assert_eq!(
+            DecodeState::resolve(Some(&unsupported), DecodeState::Failed, std::iter::empty()),
+            DecodeState::Unsupported
+        );
+        assert_eq!(
+            DecodeState::resolve(None, DecodeState::Failed, [&limited].into_iter()),
+            DecodeState::Failed
+        );
+        assert_eq!(
+            DecodeState::resolve(
+                Some(&unsupported),
+                DecodeState::Failed,
+                [&invalid].into_iter()
+            ),
+            DecodeState::Failed
+        );
+        for messages in [
+            [&invalid, &limited],
+            [&limited, &invalid],
+            [&UnitOutcome::SyntaxFailure, &limited],
+            [&limited, &UnitOutcome::SyntaxFailure],
+        ] {
+            assert_eq!(
+                DecodeState::resolve(None, DecodeState::Ok, messages.into_iter()),
+                DecodeState::Failed
+            );
+        }
+        let line = CoverageSummary {
+            coverage: partial(1, true),
+            decode: DecodeState::Unsupported,
+        }
+        .line();
+        assert!(line.contains("does not support"), "{line}");
+        assert!(
+            !line.contains("parse error") && !line.contains("validated"),
+            "{line}"
+        );
+
+        let mut only_child = partial(0, false);
+        only_child.failed_child = Some(wire_codec::ChildFailure::Node(NodeId(1)));
+        let summary = CoverageSummary {
+            coverage: only_child,
+            decode: DecodeState::Unsupported,
+        };
+        assert_eq!(
+            summary.line(),
+            "Coverage: partial (the decoder does not support this configuration)"
+        );
 
         // A root failure or a reported error both count as a failed decode.
         let tree = SyntaxTree {

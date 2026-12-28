@@ -28,7 +28,7 @@ impl Request {
                 (DecodeMode::Video(ChannelView::LumaY), *frame_id)
             }
             (StageDataKind::Audio { frame_id, .. }, AnalysisView::Audio) => {
-                (DecodeMode::Audio, *frame_id)
+                (DecodeMode::Audio(tab.decode_program), *frame_id)
             }
             _ => return None,
         };

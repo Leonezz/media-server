@@ -2,6 +2,7 @@
 //! The frame parser exposes BSI and integrity information without decoding PCM.
 
 mod bsi;
+mod channel;
 mod config;
 #[cfg(feature = "decode")]
 pub mod decode;
@@ -11,9 +12,11 @@ mod frame;
 mod trailer;
 
 pub use bsi::{BitStreamInfo, ProgramInfo};
+pub use channel::{Channel, Eac3ChannelLocations, Eac3ChannelMap};
 pub use config::Ac3Config;
 pub use eac3::{
-    Eac3Config, Eac3Frame, Eac3Packet, Eac3StreamType, EnhancedBitStreamInfo, IndependentSubstream,
+    Eac3Config, Eac3Frame, Eac3Packet, Eac3Program, Eac3ProgramId, Eac3Route, Eac3StreamType,
+    EnhancedBitStreamInfo, IndependentSubstream,
 };
 pub use error::Ac3Error;
 #[cfg(feature = "decode")]

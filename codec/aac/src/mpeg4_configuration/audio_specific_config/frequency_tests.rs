@@ -3,7 +3,7 @@ use wire_codec::{
     ValueStatus, WireCodecError,
 };
 
-use crate::{adts::AdtsHeader, raw_data_block::LcConfig};
+use crate::{adts::AdtsHeader, raw_data_block::AacCoreConfig};
 
 use super::{sampling_frequency_index::KnownFrequencyIndex, *};
 
@@ -92,7 +92,7 @@ fn frequency_table_agrees_with_every_index_and_both_encodings() {
             assert_eq!(indexed.declared_hz(), None);
             assert_eq!(asc.output_sample_rate(), None);
             assert!(AdtsHeader::from_asc(&asc, 1).is_err());
-            assert!(LcConfig::try_from(&asc).is_err());
+            assert!(AacCoreConfig::try_from(&asc).is_err());
         }
     }
 }
@@ -240,7 +240,7 @@ fn reserved_extension_never_falls_back_to_the_core_clock() {
             Some(SamplingFrequency::Reserved(_))
         ));
         assert_eq!(asc.output_sample_rate(), None);
-        assert!(LcConfig::try_from(&asc).is_err());
+        assert!(AacCoreConfig::try_from(&asc).is_err());
         assert_eq!(&asc.to_bytes().unwrap()[..], raw);
     }
     for raw in [[0x13, 0x10, 0x56, 0xe5, 0], [0x13, 0x10, 0x56, 0xf6, 0x10]] {
@@ -261,7 +261,7 @@ fn reject_before_write(asc: AudioSpecificConfig) {
     assert_eq!(writer.bits_written(), 1);
     assert_eq!(asc.output_sample_rate(), None);
     assert!(AdtsHeader::from_asc(&asc, 1).is_err());
-    assert!(LcConfig::try_from(&asc).is_err());
+    assert!(AacCoreConfig::try_from(&asc).is_err());
 }
 
 #[test]

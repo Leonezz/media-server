@@ -1,20 +1,25 @@
 //! Native AC-3 and Enhanced AC-3 synthesis (TS 102 366, clauses 4–6 and Annex E).
 //!
 //! One decoder belongs to one consecutive run of complete sync frames. Feed one
-//! prior frame after seeking to restore the 256-sample overlap. Exponent,
+//! prior AC-3 frame to restore the 256-sample overlap. For Enhanced AC-3,
+//! replay up to [EAC3_PREROLL_BLOCKS] to include transient corrections. Exponent,
 //! allocation and coupling reuse never crosses a sync-frame boundary.
 
+mod aht;
 mod allocation;
 mod block;
 mod coupling;
 mod enhanced;
 mod plan;
-mod primary;
+mod program;
 mod spectrum;
+mod spx;
 mod transform;
+mod transient;
 
 use crate::trailer::{read_aux, remaining};
 use bytes::{Buf, Bytes};
+use std::ops::Range;
 use wire_codec::{
     BitCursor, ByteCursor, ByteReader, InspectOptions, InspectReport, StructSchema, WireDecodeWith,
     WireInspectWith, WireSchema,
@@ -22,49 +27,36 @@ use wire_codec::{
 
 use self::{block::Blocks, plan::FramePlan};
 use crate::{Ac3Config, Ac3Error, Ac3Frame, BitStreamInfo, config::DecoderConfig};
-pub use enhanced::{DecodedEac3Frame, eac3_channel_layout};
-pub use primary::DecodedEac3Primary;
+pub use aht::{AdaptiveHybridInfo, GaqGain, GaqMode};
+pub use coupling::{Amplitude as EnhancedCouplingAmplitude, EnhancedCouplingInfo};
+pub use enhanced::{DecodedEac3Frame, Eac3BlockScan, eac3_channel_layout};
+pub use program::{DecodedEac3Packet, Eac3Decoder, Eac3FrameBlocks, Eac3Selection};
+pub use spx::{SpectralExtensionInfo, SpxBand};
+pub use transient::{EAC3_PREROLL_BLOCKS, TransientPhase, TransientSegment, TransientSource};
 
-/// PCM order. The two programmes in 1+1 mode are not a stereo pair.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
-pub enum Channel {
-    DualMono1,
-    DualMono2,
-    FrontLeft,
-    FrontRight,
-    FrontCenter,
-    LowFrequency,
-    BackCenter,
-    SideLeft,
-    SideRight,
+use crate::{Channel, channel::coded_order};
+
+// The decoder adds the packet offset only once, when taking a snapshot.
+// Both production and inspecting cursors share the same bounded frame end.
+#[derive(Clone, Copy)]
+struct Span {
+    before: usize,
+    after: usize,
 }
 
-fn coded_order(acmod: u8, lfeon: bool) -> Vec<Channel> {
-    use Channel::*;
-    let mut channels = match acmod {
-        0 => vec![DualMono1, DualMono2],
-        1 => vec![FrontCenter],
-        2 => vec![FrontLeft, FrontRight],
-        3 => vec![FrontLeft, FrontCenter, FrontRight],
-        4 => vec![FrontLeft, FrontRight, BackCenter],
-        5 => vec![FrontLeft, FrontCenter, FrontRight, BackCenter],
-        6 => vec![FrontLeft, FrontRight, SideLeft, SideRight],
-        7 => vec![FrontLeft, FrontCenter, FrontRight, SideLeft, SideRight],
-        _ => unreachable!("validated channel mode"),
-    };
-    if lfeon {
-        channels.push(LowFrequency);
+impl Span {
+    fn bits(self, frame_end: usize) -> Range<usize> {
+        frame_end - self.before..frame_end - self.after
     }
-    channels
 }
 
 /// The output layout is knowable before PCM is available.
 pub fn channel_layout(config: Ac3Config) -> Vec<Channel> {
-    ordered(config.acmod(), config.lfeon())
+    ordered(config.acmod(), config.lfeon(), None)
 }
 
-fn ordered(acmod: u8, lfeon: bool) -> Vec<Channel> {
-    let mut channels = coded_order(acmod, lfeon);
+fn ordered(acmod: u8, lfeon: bool, custom: Option<crate::Eac3ChannelMap>) -> Vec<Channel> {
+    let mut channels = coded_order(acmod, lfeon, custom);
     channels.sort_unstable();
     channels
 }
@@ -76,9 +68,11 @@ pub struct SpectrumInfo {
     pub end_bin: u16,
     /// 0 = reuse, 1 = D15, 2 = D25, 3 = D45 (table 6.4).
     pub exponent_strategy: u8,
-    /// Effective, expanded exponents and BAP values, starting at start_bin.
+    /// Effective, expanded exponents and BAP (or HEBAP) values, starting at start_bin.
     pub exponents: Vec<u8>,
     pub bit_allocation: Vec<u8>,
+    /// Six-block transform and physical source shared by this spectrum.
+    pub adaptive_hybrid: Option<AdaptiveHybridInfo>,
     /// Physical bits, counting a packed group once, where it is transmitted.
     pub mantissa_bits: usize,
     /// Combined coarse and fine SNR offset in 3/64 dB units.
@@ -86,32 +80,80 @@ pub struct SpectrumInfo {
     pub fast_gain_code: u8,
 }
 
-#[derive(Clone, Debug, PartialEq, Eq)]
+/// The two weighted terms at the actual overlap-add operation, after
+/// rematrixing, coupling and any requested dynamic range gain, before clipping.
+/// A cold decoder contributes zero from its previous window.
+#[derive(Clone, PartialEq)]
+pub struct Window {
+    pub current: Box<[f32; 256]>,
+    pub previous: Box<[f32; 256]>,
+    /// Additional intervals outside this block needed to reconstruct its
+    /// window. In particular AHT mantissas are all carried in block zero.
+    pub current_dependencies: Vec<Range<usize>>,
+    /// Intervals in the same input as BlockInfo::previous, even after a
+    /// PCM-only preroll. Empty for a cold window.
+    pub previous_dependencies: Vec<Range<usize>>,
+}
+
+impl std::fmt::Debug for Window {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Window").finish_non_exhaustive()
+    }
+}
+
+/// The coded slot determines which tools apply. A dependent stream can
+/// assign its slots to other speakers and PCM output is speaker-sorted.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ChannelCoding {
+    FullBand,
+    LowFrequency,
+}
+
+#[derive(Clone, Debug, PartialEq)]
 pub struct ChannelInfo {
     pub channel: Channel,
+    pub coding: ChannelCoding,
     pub block_switch: bool,
     pub dither: bool,
-    pub coupled: bool,
+    pub coupling: Option<ChannelCoupling>,
     pub gain_range: u8,
     /// Independent coefficients. Coupled bins belong to the shared spectrum.
     pub spectrum: SpectrumInfo,
+    /// Synthesized upper bands and their signalled parameters, if present.
+    pub spectral_extension: Option<SpectralExtensionInfo>,
+    /// Raw overlap-add terms, before any time-domain correction.
+    pub window: Window,
+    /// Final pre-noise corrections in ascending sample order.
+    pub transient: Vec<TransientSegment>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum ChannelCoupling {
+    Standard,
+    Enhanced(EnhancedCouplingInfo),
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct CouplingInfo {
     /// Exclusive end of each merged coupling band, in transform bins.
     pub band_ends: Vec<u16>,
+    /// Empty for enhanced coupling, which does not use stereo phase flags.
     pub phase_flags: Vec<bool>,
     pub spectrum: SpectrumInfo,
 }
 
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq)]
 pub struct BlockInfo {
     /// Physical [start, end) relative to the input frame or packet, including side information.
     pub start_bit: usize,
     pub end_bit: usize,
+    /// Coded range of the block that supplied the previous window for this
+    /// substream. For the first temporal block it refers to the preceding
+    /// input, otherwise to this input. None means the history was reset.
+    pub previous: Option<Range<usize>>,
     /// Last signalled gain word per programme, or None for implicit unity.
     pub dynamic_range: [Option<u8>; 2],
+    /// Effective bands with at least one pair of independent bins in this block.
     pub rematrix: [bool; 4],
     pub coupling: Option<CouplingInfo>,
     /// Same order as the interleaved samples.
@@ -147,12 +189,29 @@ impl DecodedFrame {
     }
 }
 
-/// Cross-frame history consists solely of the previous window tails.
+/// Physical inputs of one set of overlap tails. AHT and enhanced coupling can refer to earlier
+/// intervals, in the same speaker order as the synthesis buffers.
+#[derive(Clone, Debug)]
+struct BlockOrigin {
+    inputs_back: usize,
+    coded: Range<usize>,
+    dependencies: Vec<Vec<Range<usize>>>,
+}
+
+impl BlockOrigin {
+    fn for_slot(&self, slot: usize) -> Vec<Range<usize>> {
+        self.dependencies.get(slot).cloned().unwrap_or_default()
+    }
+}
+
+/// Cross-frame history includes window tails and pending E-AC-3 time scaling.
 /// A failed CRC, malformed block, short frame or trailing bytes never changes it.
 #[derive(Clone, Debug, Default)]
 pub struct Decoder {
     config: Option<DecoderConfig>,
     overlap: Vec<[f32; 256]>,
+    previous: Option<BlockOrigin>,
+    transients: transient::History,
     drc: bool,
     unclipped: bool,
 }
@@ -180,6 +239,15 @@ impl Decoder {
     pub fn reset(&mut self) {
         self.config = None;
         self.overlap.clear();
+        self.previous = None;
+        self.transients = transient::History::default();
+    }
+
+    fn next_input(&mut self) {
+        if let Some(previous) = &mut self.previous {
+            previous.inputs_back += 1;
+        }
+        self.transients.next_input();
     }
 
     pub fn decode(&mut self, input: &[u8]) -> Result<DecodedFrame, Ac3Error> {
@@ -293,6 +361,8 @@ impl Pending<'_> {
             self.decoder.config = Some(config);
         }
         let mut state = Blocks::new(config, seed, plan);
+        let frame_end = self.offset + end_bit;
+        state.announce_transients(self.decoder, frame_end);
         let stride = channels * 256;
         let mut samples = vec![0.; stride * n];
         if let Some(blocks) = &mut self.blocks {
@@ -300,12 +370,25 @@ impl Pending<'_> {
         }
         for (idx, pcm) in samples.chunks_exact_mut(stride).enumerate() {
             let start = self.offset + end_bit - remaining(b);
-            b.scope_indexed(Syntax::F.audblk, idx as u32, |b| {
-                state.read(b, idx as u8, self.decoder, pcm)
-            })?;
-            if let Some(blocks) = &mut self.blocks {
-                blocks.push(state.info(start, self.offset + end_bit - remaining(b)));
+            state.read(b, idx as u8)?;
+            let end = self.offset + end_bit - remaining(b);
+            // PCM preroll keeps origins only for outgoing tails and
+            // unmodified blocks that a pending transient can still read.
+            if self.blocks.is_none() && idx + 1 < n && !self.decoder.transients.active() {
+                state.synthesize(self.decoder, pcm, None);
+                continue;
             }
+            let current = state.origin(start..end, frame_end);
+            let previous = self.decoder.previous.take();
+            let mut info = self.blocks.as_mut().and_then(|blocks| {
+                blocks.push(state.info(&current, previous.as_ref(), frame_end));
+                blocks.last_mut()
+            });
+            state.synthesize(self.decoder, pcm, info.as_deref_mut());
+            self.decoder
+                .transients
+                .apply(pcm, &current, previous.as_ref(), info);
+            self.decoder.previous = Some(current);
         }
         Ok(samples)
     }

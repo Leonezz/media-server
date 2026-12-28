@@ -39,7 +39,7 @@ fn dec3_covers_each_stream_and_preserves_unassigned_extension_bytes() {
             assert_eq!(cfg.data_rate_kbps(), 640);
             assert_eq!(cfg.streams().len(), 2);
             assert_eq!(cfg.streams()[0].dependent_substreams, 1);
-            assert_eq!(cfg.streams()[0].channel_locations, Some(0x105));
+            assert_eq!(cfg.streams()[0].channel_locations.unwrap().bits(), 0x105);
             assert_eq!(cfg.streams()[0].channels(), 6);
             assert!(cfg.streams()[1].associated_service);
             assert_eq!(cfg.streams()[1].sample_rate(), 48_000);
@@ -183,11 +183,7 @@ fn enhanced_framing_is_distinct_from_ac3_and_complete_at_each_bit() {
         assert_eq!(probe, (n >= 6).then_some(256));
     }
     truncated::<Eac3Frame>(ENHANCED);
-    let mut split = VecDeque::with_capacity(raw.len() + 1);
-    split.extend(std::iter::repeat_n(0, raw.len() / 2));
-    split.extend(raw[..128].iter().copied());
-    split.drain(..raw.len() / 2);
-    split.extend(raw[128..].iter().copied());
+    let split = crate::split_buffer(&raw, 128);
     assert!(!split.as_slices().1.is_empty());
     assert_eq!(Eac3Frame::decode_exact(split).unwrap(), frame);
     let extended = [ENHANCED, MONO].concat();
@@ -220,12 +216,34 @@ fn metadata_frame(
     mode: u8,
     fill: impl FnOnce(&mut MsbBitWriter),
 ) -> Vec<u8> {
+    sized_frame(64, kind, id, blocks, mode, fill)
+}
+
+fn sized_frame(
+    size: usize,
+    kind: u8,
+    id: u8,
+    blocks: u8,
+    mode: u8,
+    fill: impl FnOnce(&mut MsbBitWriter),
+) -> Vec<u8> {
+    sized_frame_with_layout(size, kind, id, blocks, (mode, false), fill)
+}
+
+fn sized_frame_with_layout(
+    size: usize,
+    kind: u8,
+    id: u8,
+    blocks: u8,
+    (mode, lfe): (u8, bool),
+    fill: impl FnOnce(&mut MsbBitWriter),
+) -> Vec<u8> {
     let mut b = MsbBitWriter::new();
     for (bits, value) in [
         (2, 0),
         (2, blocks),
         (3, mode),
-        (1, 0),
+        (1, u8::from(lfe)),
         (5, 16),
         (5, 31),
         (1, 0),
@@ -233,10 +251,17 @@ fn metadata_frame(
         b.write_bits(bits, value.into()).unwrap();
     }
     fill(&mut b);
-    let mut raw = vec![0x0b, 0x77, kind << 6 | id << 3, 31];
+    assert!(size.is_multiple_of(2) && (8..=4096).contains(&size));
+    let words = (size / 2 - 1) as u16;
+    let mut raw = vec![
+        0x0b,
+        0x77,
+        kind << 6 | id << 3 | (words >> 8) as u8,
+        words as u8,
+    ];
     raw.extend(b.into_vec());
-    assert!(raw.len() <= 60);
-    raw.resize(62, 0);
+    assert!(raw.len() <= size - 4);
+    raw.resize(size - 2, 0);
     let mut check = 0u16;
     for &v in &raw[2..] {
         check ^= u16::from(v) << 8;
@@ -334,7 +359,10 @@ fn dependent_and_converted_frames_keep_their_own_conditional_metadata() {
             }
         );
         assert_eq!(frame.substream_id(), 2);
-        assert_eq!(frame.bsi().chanmap, (kind == 1).then_some(0xa000));
+        assert_eq!(
+            frame.bsi().chanmap.map(|map| map.bits()),
+            (kind == 1).then_some(0xa000)
+        );
         assert_eq!(
             report
                 .tree

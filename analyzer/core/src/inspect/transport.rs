@@ -191,6 +191,10 @@ impl InspectView {
     /// Use the same demux and codec context as standalone packet inspection,
     /// then translate the entire tree into this record's wire coordinates.
     pub fn expand_transport_packet(&mut self, session: &AnalysisSession, node: NodeId) -> bool {
+        self.append_record_syntax(|view| view.mount_transport_packet(session, node))
+    }
+
+    fn mount_transport_packet(&mut self, session: &AnalysisSession, node: NodeId) -> bool {
         let Some((id, true)) = self.transport_packet(node) else {
             return false;
         };

@@ -1,7 +1,7 @@
 //! ISO/IEC 14496-3 Tables 4.73–4.85 and 4.103. Band starts are in
 //! spectral lines. A shortened transform ends at line 960 or 120.
 
-use crate::raw_data_block::LcConfig;
+use crate::raw_data_block::AacCoreConfig;
 
 #[derive(Clone, Copy)]
 pub(super) struct Bands {
@@ -11,7 +11,29 @@ pub(super) struct Bands {
 }
 
 impl Bands {
-    pub(super) fn new(config: LcConfig, short: bool) -> Self {
+    pub(super) fn new(config: AacCoreConfig, short: bool) -> Self {
+        if config.low_delay().is_some() {
+            debug_assert!(!short);
+            let lines = config.samples_per_frame();
+            let (starts, tns_limit) = match (lines, config.sample_rate()) {
+                (512, 96000 | 88200 | 64000 | 48000) => (LD_512_48, 31),
+                (512, 44100) => (LD_512_48, 32),
+                (512, 32000) => (LD_512_32, 37),
+                (512, 24000 | 22050 | 16000 | 12000 | 11025 | 8000 | 7350) => (LD_24, 31),
+                (480, 96000 | 88200 | 64000 | 48000) => (LD_480_48, 31),
+                (480, 44100) => (LD_480_48, 32),
+                (480, 32000) => (LD_480_32, 37),
+                (480, 24000 | 22050 | 16000 | 12000 | 11025 | 8000 | 7350) => {
+                    (LD_24.split_at(30).0, 30)
+                }
+                _ => unreachable!("validated low-delay configuration"),
+            };
+            return Self {
+                starts,
+                lines,
+                tns_limit,
+            };
+        }
         let (long_starts, short_starts, tns_long, tns_short) = match config.sample_rate() {
             96000 | 88200 => (LONG_96, SHORT_96, 31, 9),
             64000 => (LONG_64, SHORT_96, 34, 10),
@@ -44,6 +66,29 @@ impl Bands {
         self.starts.get(band).copied().unwrap_or(self.lines)
     }
 }
+
+// Low-delay long windows, ISO/IEC 14496-3:2019 §4.5.4. Endpoints
+// are supplied by lines. The 480-line 24 kHz table ends one band earlier.
+const LD_512_48: &[usize] = &[
+    0, 4, 8, 12, 16, 20, 24, 28, 32, 36, 40, 44, 48, 52, 56, 60, 68, 76, 84, 92, 100, 112, 124,
+    136, 148, 164, 184, 208, 236, 268, 300, 332, 364, 396, 428, 460,
+];
+const LD_480_48: &[usize] = &[
+    0, 4, 8, 12, 16, 20, 24, 28, 32, 36, 40, 44, 48, 52, 56, 64, 72, 80, 88, 96, 108, 120, 132,
+    144, 156, 172, 188, 212, 240, 272, 304, 336, 368, 400, 432,
+];
+const LD_512_32: &[usize] = &[
+    0, 4, 8, 12, 16, 20, 24, 28, 32, 36, 40, 44, 48, 52, 56, 64, 72, 80, 88, 96, 108, 120, 132,
+    144, 160, 176, 192, 212, 236, 260, 288, 320, 352, 384, 416, 448, 480,
+];
+const LD_480_32: &[usize] = &[
+    0, 4, 8, 12, 16, 20, 24, 28, 32, 36, 40, 44, 48, 52, 56, 60, 64, 72, 80, 88, 96, 104, 112, 124,
+    136, 148, 164, 180, 200, 224, 256, 288, 320, 352, 384, 416, 448,
+];
+const LD_24: &[usize] = &[
+    0, 4, 8, 12, 16, 20, 24, 28, 32, 36, 40, 44, 52, 60, 68, 80, 92, 104, 120, 140, 164, 192, 224,
+    256, 288, 320, 352, 384, 416, 448, 480,
+];
 
 const LONG_96: &[usize] = &[
     0, 4, 8, 12, 16, 20, 24, 28, 32, 36, 40, 44, 48, 52, 56, 64, 72, 80, 88, 96, 108, 120, 132,

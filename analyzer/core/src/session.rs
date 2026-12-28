@@ -270,6 +270,7 @@ impl AnalysisSession {
         }
         let track = self.track(frame.track_id)?;
         Some(crate::AudioProperties {
+            programs: Vec::new(),
             sample_rate: track.sample_rate,
             channels: track.channels,
             bit_rate: None,

@@ -775,24 +775,38 @@ mod tests {
     fn length_binding_never_reuses_an_id_when_only_the_prefix_fits_the_node_budget() {
         // One root plus two nodes per complete empty record leaves room for one prefix.
         let count = SyntaxTree::MAX_NODES / 2;
-        let mut c = InspectByteReader::new_root(Packet::SCHEMA.root, Bytes::from(vec![0; count]));
-        for _ in 0..count {
-            c.length_prefixed(Packet::F.byte, LengthPrefix::U8, Packet::F.group, |child| {
-                assert!(!child.has_remaining());
-                Ok::<_, WireCodecError>(())
-            })
-            .unwrap();
+        for invalid in [false, true] {
+            let mut c =
+                InspectByteReader::new_root(Packet::SCHEMA.root, Bytes::from(vec![0; count]));
+            for i in 0..count {
+                let rejected = invalid && i == count - 1;
+                let result =
+                    c.length_prefixed(Packet::F.byte, LengthPrefix::U8, Packet::F.group, |child| {
+                        assert!(!child.has_remaining());
+                        if rejected {
+                            return Err(WireCodecError::InvalidData("invalid empty payload"));
+                        }
+                        Ok(())
+                    });
+                assert_eq!(result.is_err(), rejected);
+            }
+            // The outer record recovers. The last prefix has no visible
+            // payload, but a suppressed child failure must still be reported.
+            let (report, tail) = c.finish_prefix(Ok::<_, WireCodecError>(()));
+            assert!(report.parsed.is_ok());
+            assert!(tail.is_empty());
+            let tree = report.tree;
+            assert!(tree.output_budget_exhausted);
+            assert_eq!(
+                tree.coverage().failed_child,
+                invalid.then_some(crate::ChildFailure::Omitted)
+            );
+            assert_eq!(tree.length_bounds.len(), count - 1);
+            let last = tree.nodes.last().unwrap();
+            assert_eq!(last.span.byte_range(), count - 1..count);
+            assert_eq!(last.value, SyntaxValue::UInt(0));
+            assert!(tree.length_bound(last.id).is_none());
         }
-        let (report, tail) = c.finish_prefix(Ok::<_, WireCodecError>(()));
-        assert!(report.parsed.is_ok());
-        assert!(tail.is_empty());
-        let tree = report.tree;
-        assert!(tree.output_budget_exhausted);
-        assert_eq!(tree.length_bounds.len(), count - 1);
-        let last = tree.nodes.last().unwrap();
-        assert_eq!(last.span.byte_range(), count - 1..count);
-        assert_eq!(last.value, SyntaxValue::UInt(0));
-        assert!(tree.length_bound(last.id).is_none());
     }
 
     #[test]
@@ -1024,6 +1038,56 @@ mod tests {
         assert_eq!(tree.diagnostics.len(), 1);
         assert_eq!(tree.diagnostics[0].node_id, bad.id);
         assert_eq!(tree.diagnostics[0].span, bad.span);
+    }
+
+    #[test]
+    fn deferred_field_error_survives_the_node_budget_even_if_the_parent_recovers() {
+        use crate::{ChildFailure, NodeStatus};
+
+        fn parse(c: &mut impl ByteCursor, kept: bool) -> WireCodecResult<()> {
+            let f = Packet::F;
+            c.scope(f.group, |sub| sub.u8(f.byte))?;
+            for _ in 1..SyntaxTree::MAX_NODES {
+                c.u8(f.other)?;
+            }
+            let last = c.current_byte_offset();
+            c.u8(f.byte)?;
+            // A later constraint rejects either the closed first field or
+            // its omitted repeat. The enclosing record recovers in both cases.
+            let pos = BitPos::from_byte(if kept { 0 } else { last });
+            c.field_error_at(f.byte, pos, "inconsistent field");
+            Ok(())
+        }
+
+        for kept in [false, true] {
+            let data = Bytes::from(vec![0; SyntaxTree::MAX_NODES + 2]);
+            let mut plain = ByteReader::from_bytes(data.clone());
+            let mut traced = InspectByteReader::new_root(Packet::SCHEMA.root, data);
+            parse(&mut plain, kept).unwrap();
+            let result = parse(&mut traced, kept);
+            let (report, rest) = traced.finish_prefix(result);
+            assert!(report.parsed.is_ok());
+            assert_eq!(rest, plain.into_inner());
+            assert_eq!(rest.len(), 1);
+            let tree = report.tree;
+            assert!(tree.output_budget_exhausted);
+            let group = tree.find_by_path("group").unwrap();
+            let field = tree.find_by_path("group.byte").unwrap();
+            let status = if kept {
+                NodeStatus::Invalid
+            } else {
+                NodeStatus::Ok
+            };
+            assert_eq!(group.status, status);
+            assert_eq!(field.status, status);
+            assert_eq!(field.span.byte_range(), 0..1);
+            let failure = if kept {
+                ChildFailure::Node(group.id)
+            } else {
+                ChildFailure::Omitted
+            };
+            assert_eq!(tree.coverage().failed_child, Some(failure));
+        }
     }
 
     #[test]
