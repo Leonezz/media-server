@@ -26,23 +26,96 @@ pub(super) fn needs_projection(m: &Modes) -> bool {
         .any(|raw| Modes::base_delta(raw) != 0)
 }
 
-pub(super) fn tip_chroma(frame: &Av2CodedFrame) -> Option<[i16; 2]> {
+/// §7.16 consumes the chroma offsets only through these two thresholds.
+/// Per §7.17.7.2 either zero threshold makes the pass a no-op.
+fn tip_thresholds(depth: Av2BitDepth, level: i16) -> Option<(u32, i16)> {
+    // §7.14.2 Ac_Qlookup and the Side_Thresholds table in §9.2.
+    const AC: [u8; 25] = [
+        64, 40, 41, 43, 44, 45, 47, 48, 49, 51, 52, 54, 55, 57, 59, 60, 62, 64, 66, 68, 70, 72, 74,
+        76, 78,
+    ];
+    const SIDE: [i16; 296] = [
+        -16, -16, -16, -16, -16, -16, -16, -16, -16, -16, -16, -16, -16, -16, -16, -16, -16, -16,
+        -16, -16, -16, -16, -16, -16, -16, -16, -16, -16, -16, -16, -16, -16, -16, -16, -16, -16,
+        -16, -16, -16, -16, -16, -16, -16, -16, -16, -16, -16, -16, -16, -16, -16, -16, -16, -16,
+        -16, -16, -16, -14, -13, -11, -10, -9, -7, -6, -4, -3, -2, 0, 0, 2, 3, 5, 6, 7, 9, 10, 12,
+        13, 15, 16, 17, 19, 20, 22, 23, 24, 26, 27, 29, 30, 32, 33, 34, 36, 37, 39, 40, 42, 43, 44,
+        46, 47, 49, 50, 51, 53, 54, 56, 57, 59, 60, 61, 63, 64, 66, 67, 69, 70, 71, 73, 74, 76, 77,
+        78, 80, 81, 83, 84, 86, 87, 88, 90, 91, 93, 94, 96, 101, 111, 120, 130, 140, 150, 160, 170,
+        180, 190, 200, 210, 220, 230, 240, 249, 259, 269, 279, 289, 299, 309, 319, 329, 339, 349,
+        359, 368, 378, 388, 398, 408, 418, 428, 438, 448, 458, 468, 478, 488, 497, 507, 517, 527,
+        537, 547, 557, 567, 577, 587, 597, 607, 616, 626, 636, 646, 656, 666, 676, 686, 696, 706,
+        716, 726, 736, 745, 755, 765, 775, 785, 795, 805, 815, 825, 835, 845, 855, 864, 874, 884,
+        894, 904, 914, 924, 934, 944, 954, 964, 974, 984, 993, 1003, 1013, 1023, 1033, 1043, 1053,
+        1063, 1073, 1083, 1093, 1103, 1112, 1122, 1132, 1142, 1152, 1162, 1172, 1182, 1192, 1202,
+        1212, 1222, 1232, 1241, 1251, 1261, 1271, 1281, 1291, 1301, 1311, 1321, 1331, 1341, 1351,
+        1360, 1370, 1380, 1390, 1400, 1410, 1420, 1430, 1440, 1450, 1460, 1470, 1480, 1489, 1499,
+        1509, 1519, 1529, 1539, 1549, 1559, 1569, 1579, 1589, 1599, 1608, 1618, 1628, 1638, 1648,
+        1658, 1668, 1678,
+    ];
+    const MAXQ_OFFSET: i16 = 24;
+    const QUANT_TABLE_BITS: u32 = 3;
+    let depth = depth.bits();
+    let shift = MAXQ_OFFSET * i16::from(depth - 8);
+    let q = level.clamp(1, i16::from(u8::MAX) + shift) - 1;
+    let value = if level == 0 {
+        u32::from(AC[0])
+    } else {
+        u32::from(AC[(q % MAXQ_OFFSET + 1) as usize]) << (q / MAXQ_OFFSET)
+    };
+    let quant = (value + (1 << (QUANT_TABLE_BITS - 1))) >> (QUANT_TABLE_BITS + 6);
+    let index = (level - shift).clamp(0, SIDE.len() as i16 - 1) as usize;
+    let side = (SIDE[index] + (1 << (12 - depth))).max(0) >> (13 - depth);
+    (quant != 0 && side != 0).then_some((quant, side))
+}
+
+#[test]
+fn tip_thresholds_distinguish_filter_strength_side_and_bit_depth() {
+    use Av2BitDepth::{Eight, Ten};
+    assert_eq!(tip_thresholds(Eight, -1), None);
+    assert_eq!(tip_thresholds(Eight, 88), None);
+    assert_eq!(tip_thresholds(Eight, 89), Some((1, 1)));
+    assert_eq!(tip_thresholds(Ten, 118), None);
+    assert_eq!(tip_thresholds(Ten, 119), Some((2, 1)));
+    assert_eq!(tip_thresholds(Ten, 157), Some((7, 7)));
+    for index in 158..=160 {
+        assert_eq!(tip_thresholds(Ten, index), Some((7, 8)));
+    }
+    assert_eq!(tip_thresholds(Ten, 161), Some((8, 8)));
+    assert_eq!(tip_thresholds(Ten, 303), Some((480, 160)));
+}
+
+/// The original deltas survive in the assembler even when a backend TIP
+/// output uses zero. Every later filtered output is checked independently.
+pub(super) fn tip_matches(frame: &Av2CodedFrame, actual: [i8; 2]) -> bool {
     let info = frame.info();
-    let deltas = info.delta_q_uv_ac()?.map(i16::from);
-    if info
+    if !info
         .tip_filter
         .is_some_and(|filter| filter.apply_deblocking_filter_tip)
     {
-        // §7.16 adds the sequence offset once, after §5.18.2's signed mean.
-        let seq = frame.config().syntax();
-        let base = Modes::base_delta(
-            seq.sequence_transform_quant_entropy_config
-                .base_uv_ac_delta_q,
-        );
-        Some(deltas.map(|d| d + base))
-    } else {
-        info.explicit_tip_q.map(|_| deltas)
+        return true;
     }
+    let (Some(base), Some(deltas)) = (info.base_q_idx(), info.delta_q_uv_ac()) else {
+        return false;
+    };
+    // The luma index must also round-trip through the backend's dq_lookup.
+    if base > u16::from(u8::MAX) {
+        return false;
+    }
+    let seq = frame.config().syntax();
+    let depth = seq.prefix.bit_depth_idc;
+    let offset = Modes::base_delta(
+        seq.sequence_transform_quant_entropy_config
+            .base_uv_ac_delta_q,
+    );
+    deltas.into_iter().zip(actual).all(|(raw, backend)| {
+        // §7.16 adds the sequence offset once, after §5.18.2's signed mean.
+        let expected = base as i16 + i16::from(raw) + offset;
+        let observed = base as i16 + i16::from(backend);
+        observed <= i16::from(u8::MAX)
+            && (expected == observed
+                || tip_thresholds(depth, expected) == tip_thresholds(depth, observed))
+    })
 }
 
 /// Check the same values on admission, when writing, and on backend output.

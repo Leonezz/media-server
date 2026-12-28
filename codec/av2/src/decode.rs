@@ -200,19 +200,15 @@ fn check_frame(frame: &Av2CodedFrame, other: u64) -> Result<u64, DecodeError> {
     quantization::deltas(frame)?;
     let info = frame.info();
     // rav2d derives only the rounded base index for TIP outputs.
+    let tip_matches = quantization::tip_matches(frame, [0; 2]);
     if let Some(explicit) = info.explicit_tip_q
-        && (info.base_q_idx() != Some(explicit.inferred_base_q_idx)
-            || quantization::tip_chroma(frame) != Some([0; 2]))
+        && (info.base_q_idx() != Some(explicit.inferred_base_q_idx) || !tip_matches)
     {
         return Err(DecodeError::Unsupported("explicit TIP quantization"));
     }
     // §7.16 uses the inherited chroma deltas only when deblocking. The
     // assembler keeps both deltas even across unfiltered TIP outputs.
-    if info
-        .tip_filter
-        .is_some_and(|f| f.apply_deblocking_filter_tip)
-        && quantization::tip_chroma(frame) != Some([0; 2])
-    {
+    if !tip_matches {
         return Err(DecodeError::Unsupported(
             "TIP deblocking with chroma quantizer deltas",
         ));

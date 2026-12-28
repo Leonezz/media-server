@@ -422,7 +422,7 @@ fn a_coincident_hidden_tip_must_not_replace_the_second_past_picture() {
 }
 
 #[test]
-fn explicit_tip_quantization_requires_the_exact_base_index_and_both_ac_deltas() {
+fn explicit_tip_requires_the_exact_base_and_equivalent_chroma_filter_thresholds() {
     let mut bytes = include_bytes!("../data/avm-tip-past-mono.obu")[..78].to_vec();
     bytes[19] |= 4; // enable_tip_explicit_qp
     bytes.extend_from_slice(&[6, 0x38, 0xe0, 0x4a, 0xc5, 64, 0x40]);
@@ -460,9 +460,10 @@ fn explicit_tip_quantization_requires_the_exact_base_index_and_both_ac_deltas() 
         grain::visible_bytes(&decode(&units)[2]),
         grain::visible_bytes(&decode(&implicit)[2]),
     );
-    // The first 10-bit output codes separate U and V AC deltas. Flip
-    // just the low bit of the base, U or V without moving the filter.
-    for (offset, mask) in [(143, 0x20), (144, 0x10), (145, 0x10)] {
+    // At 159 the thresholds are (7, 8). Raising U or V by 2 changes
+    // only the first threshold. Changing the base affects later ranks
+    // even when the resulting filter thresholds are the same.
+    for (offset, mask) in [(143, 0x20), (144, 0x20), (145, 0x20)] {
         let mut bytes = include_bytes!("../data/avm-tip-explicit-q.obu").to_vec();
         bytes[offset] ^= mask;
         let units = assemble(&bytes, &[(0, bytes.len())]);
@@ -507,7 +508,15 @@ fn key_delta(base: u8, coded: [u8; 2]) -> Vec<u8> {
     bytes
 }
 
-fn quantizer_streams() -> [(Vec<u8>, &'static str); 12] {
+fn tip_delta(low_byte: usize, value: i8) -> Vec<u8> {
+    let mut bytes = include_bytes!("../data/avm-tip-explicit-q.obu").to_vec();
+    let [high, low] = ((u16::from(value as u8) & 0x7f) << 4).to_be_bytes();
+    bytes[low_byte - 1] |= high;
+    bytes[low_byte] |= low;
+    bytes
+}
+
+fn quantizer_streams() -> [(Vec<u8>, &'static str); 16] {
     // Both implicit and explicit filtered TIP outputs have a raw AC
     // delta of -5 and a sequence offset of +5, giving zero in §7.16.
     let mut explicit = SHARED_Q[..131].to_vec();
@@ -516,7 +525,24 @@ fn quantizer_streams() -> [(Vec<u8>, &'static str); 12] {
     let mut base_255 = MAX_Q.to_vec();
     base_255[12] = 0x37; // zero sequence offset
     base_255[19] = 0xe3; // base_q_idx = 255
+    let mut unfiltered = tip_delta(144, -2);
+    unfiltered[145] ^= 4; // apply_deblocking_filter_tip
+    let mut inherited = SHARED_Q.to_vec();
+    inherited[32] = 0x40;
+    inherited[122] = 0xa0; // -6 + 5 = -1, equivalent at all four outputs
+    const UNCHANGED: &str = "03cdae3090a13cc6f9d8c3cad957038869f1060006a10d186e6b79834b9f76c8";
     [
+        // At 159 both 158 and 160 preserve the two 10-bit thresholds.
+        (tip_delta(144, -1), UNCHANGED),
+        (tip_delta(145, 1), UNCHANGED),
+        (
+            unfiltered,
+            "1adab241930f691d026c8322465caf4b02828d9cfa0607e54ee207919d0169be",
+        ),
+        (
+            inherited,
+            "7cbbc40b931eefec1800795500e6084f906c89d2f3f101935d86f2508933a362",
+        ),
         (
             DISTINCT_Q.to_vec(),
             "d5956980ff24ec30463654e0e3c68fc0e105322db01b9cb74d2df96b1ad4f55e",
@@ -574,7 +600,7 @@ fn quantizer_streams() -> [(Vec<u8>, &'static str); 12] {
     ]
 }
 
-fn unsupported_quantizers() -> [(Vec<u8>, usize, &'static str, &'static str); 7] {
+fn unsupported_quantizers() -> [(Vec<u8>, usize, &'static str, &'static str); 10] {
     const RANGE: &str = "effective quantizer delta outside signed field";
     const INDEX: &str = "quantizer index above backend range";
     // Both references have raw zero deltas. The sequence's +5 remains
@@ -588,7 +614,30 @@ fn unsupported_quantizers() -> [(Vec<u8>, usize, &'static str, &'static str); 7]
     direct[21] = 0x63; // frame AC delta +3 without any sequence offset
     let mut negative = BLOCK_Q.to_vec();
     negative[12..14].copy_from_slice(&[0x8c, 0x80]); // -5 may cross index 1
+    let mut inherited = SHARED_Q.to_vec();
+    inherited[32] = 0x80;
+    inherited[122] = 0xc0; // +1 preserves the first TIP, changes the second
     [
+        // -2 changes only the side threshold, from 8 to 7. AVM produces
+        // a different digest for each plane, including later references.
+        (
+            tip_delta(144, -2),
+            2,
+            "explicit TIP quantization",
+            "90c5939b0b8b816ea2779051aa4deb1c68c418181b4acb4d8aad09d47daa3397",
+        ),
+        (
+            tip_delta(145, -2),
+            2,
+            "explicit TIP quantization",
+            "1a10253136c4f01a355955586a177f104d80d3fd3c55a4c6c0979a7fba5f6df5",
+        ),
+        (
+            inherited,
+            3,
+            "TIP deblocking with chroma quantizer deltas",
+            "8d88cf0a104ea6a2ca59975998555541e4a0cbcc7e81b03d5cc402891e8663c7",
+        ),
         (
             above_max,
             0,
@@ -636,7 +685,7 @@ fn unsupported_quantizers() -> [(Vec<u8>, usize, &'static str, &'static str); 7]
 }
 
 #[test]
-fn out_of_range_offsets_and_nonzero_tip_filters_fail_before_submission() {
+fn out_of_range_offsets_and_different_tip_filters_fail_before_submission() {
     for (bytes, index, why, _) in unsupported_quantizers() {
         let units = assemble(&bytes, &[(0, bytes.len())]);
         let mut decoder = Decoder::default();

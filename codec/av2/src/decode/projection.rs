@@ -646,9 +646,7 @@ pub(super) fn check_backend_references(
             || info.tip_filter.is_some_and(|filter| {
                 (hdr.deblock.sub_pu != 0) != filter.allow_df_sub_pu
                     || (hdr.tip.apply_filter != 0) != filter.apply_deblocking_filter_tip
-                    || quantization::tip_chroma(frame).is_some_and(|expected| {
-                        [hdr.quant.uac_delta, hdr.quant.vac_delta].map(i16::from) != expected
-                    })
+                    || !quantization::tip_matches(frame, [hdr.quant.uac_delta, hdr.quant.vac_delta])
             })
         {
             return Err(DecodeError::InconsistentPicture);
