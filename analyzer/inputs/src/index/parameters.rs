@@ -9,11 +9,13 @@ use std::sync::{Arc, LazyLock};
 
 use codec_common::video::{ParameterEffect, ParameterKey, ParameterKind as SlotKind};
 use codec_h264::{
-    avc_decoder_configuration_record::AvcDecoderConfigurationRecord, nalu_type::NALUType,
-    slice::AvcParameterSets,
+    avc_decoder_configuration_record::AvcDecoderConfigurationRecord, nalu::NalUnit,
+    nalu_type::NALUType, slice::AvcParameterSets,
 };
 use codec_hevc::{
-    hvcc::HevcDecoderConfigurationRecord, nalu::HevcNaluType, slice::HevcParameterSets,
+    hvcc::HevcDecoderConfigurationRecord,
+    nalu::{HevcNalUnit, HevcNaluType},
+    slice::HevcParameterSets,
 };
 use serde::Serialize;
 use tokio_util::bytes::Bytes;
@@ -314,16 +316,44 @@ impl ParameterTimeline {
         }
     }
 
+    // The first byte identifies the parameter kind even if the complete
+    // header is invalid. Once decoded, only the table reports body failures.
+    fn decode_in_band<N: WireDecode>(
+        &mut self,
+        at: Position,
+        kind: SlotKind,
+        bytes: Bytes,
+    ) -> Result<(N, ParameterSnapshot), N::Error>
+    where
+        N::Error: From<wire_codec::WireCodecError>,
+    {
+        let mut next = self
+            .snapshot(at.frame, at.before)
+            .cloned()
+            .unwrap_or_default();
+        let nalu = N::decode_exact(bytes).inspect_err(|_| {
+            self.apply(
+                &mut next,
+                at,
+                ParameterPhase::InBand,
+                ParameterEffect::Rejected { kind, id: None },
+            );
+        })?;
+        Ok((nalu, next))
+    }
+
     fn observe_avc(
         &mut self,
         at: Position,
         bytes: Bytes,
     ) -> codec_h264::errors::H264CodecResult<()> {
-        let nalu = codec_h264::nalu::NalUnit::decode_exact(bytes)?;
-        let mut next = self
-            .snapshot(at.frame, at.before)
-            .cloned()
-            .unwrap_or_default();
+        let Some(kind) = bytes
+            .first()
+            .and_then(|&b| NALUType::from_header_byte(b).parameter_kind())
+        else {
+            return Ok(());
+        };
+        let (nalu, mut next) = self.decode_in_band::<NalUnit>(at, kind, bytes)?;
         let mut sets = next.sets.avc().clone();
         if sets.try_observe_with(&nalu, |effect| {
             self.apply(&mut next, at, ParameterPhase::InBand, effect);
@@ -335,13 +365,15 @@ impl ParameterTimeline {
     }
 
     fn observe_hevc(&mut self, at: Position, bytes: Bytes) {
-        let Ok(nalu) = codec_hevc::nalu::HevcNalUnit::decode_exact(bytes) else {
+        let Some(kind) = bytes
+            .first()
+            .and_then(|&b| HevcNaluType::from_header_byte(b).parameter_kind())
+        else {
             return;
         };
-        let mut next = self
-            .snapshot(at.frame, at.before)
-            .cloned()
-            .unwrap_or_default();
+        let Ok((nalu, mut next)) = self.decode_in_band::<HevcNalUnit>(at, kind, bytes) else {
+            return;
+        };
         let mut sets = next.sets.hevc().clone();
         if sets.observe_with(&nalu, |effect| {
             self.apply(&mut next, at, ParameterPhase::InBand, effect);
@@ -387,12 +419,6 @@ impl ParameterTimeline {
                 )
             })?;
             if is_avc {
-                if !bytes
-                    .first()
-                    .is_some_and(|&b| NALUType::from_header_byte(b).parameter_kind().is_some())
-                {
-                    continue;
-                }
                 trial.observe_avc(at, bytes).map_err(|error| {
                     ReferenceError::at(
                         frame,
@@ -402,10 +428,7 @@ impl ParameterTimeline {
                         error,
                     )
                 })?;
-            } else if bytes
-                .first()
-                .is_some_and(|&b| HevcNaluType::from_header_byte(b).is_parameter_set())
-            {
+            } else {
                 trial.observe_hevc(at, bytes);
             }
         }

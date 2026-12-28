@@ -379,6 +379,93 @@ fn parameter_users_identify_the_exact_avc_declaration_after_id_reuse() {
 }
 
 #[test]
+fn malformed_parameter_headers_keep_their_unit_without_replacing_a_slot() {
+    fn check(name: &str, seed: &[u8], malformed: &[(&[u8], Option<&str>)]) {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join(name);
+        let mut bytes = seed.to_vec();
+        let mut expected = Vec::new();
+        for &(nal, kind) in malformed {
+            bytes.extend_from_slice(&[0, 0, 0, 1]);
+            let start = bytes.len();
+            bytes.extend_from_slice(nal);
+            if let Some(kind) = kind {
+                expected.push((kind, start..bytes.len()));
+            }
+        }
+        // Repeating the original sets must leave the first installation in use.
+        let repeat = bytes.len();
+        bytes.extend_from_slice(seed);
+        std::fs::write(&path, bytes).unwrap();
+        let file = path.to_str().unwrap();
+        let units = report(&["query", "units", file]);
+        let units = units["data"]["rows"].as_array().unwrap();
+        let changes = report(&["query", "parameter-changes", file]);
+        assert_eq!(changes["coverage"]["complete"], true);
+        let mut expected = expected.into_iter();
+        for row in changes["data"]["rows"].as_array().unwrap() {
+            let change = &row["change"];
+            let unit = units
+                .iter()
+                .find(|u| u["unit_id"] == change["unit"])
+                .unwrap();
+            let start = unit["range"]["start"].as_u64().unwrap() as usize;
+            if start < seed.len() {
+                continue;
+            }
+            if start >= repeat {
+                assert_eq!(change["outcome"], "unchanged");
+                continue;
+            }
+            let (kind, range) = expected.next().unwrap();
+            assert_eq!(row["record"], unit["record"]);
+            assert_eq!(unit["range"], json!(range));
+            assert_eq!(change["kind"], kind);
+            assert_eq!(change["ordinal"], 0);
+            assert_eq!(change["phase"], "in_band");
+            assert_eq!(change["outcome"], "rejected");
+            assert_eq!(change.get("id"), Some(&Value::Null));
+        }
+        assert_eq!(expected.next(), None);
+        let activation = units
+            .iter()
+            .take_while(|u| u["range"]["start"].as_u64().unwrap() < seed.len() as u64)
+            .find_map(|u| u.get("activation"))
+            .unwrap();
+        assert!(units.iter().any(|u| {
+            u["range"]["start"].as_u64().unwrap() as usize >= repeat
+                && u.get("activation") == Some(activation)
+        }));
+    }
+
+    check(
+        "broken.h264",
+        include_bytes!("../../../decode/tests/avc_cavlc.h264"),
+        &[
+            (&[0xe7, 0x12, 0x34], Some("sps")),
+            (&[0xe8, 0xc0], Some("pps")),
+            (&[0x67], Some("sps")), // valid header, missing body
+            (&[0x86], None),        // SEI
+            (&[0xff], None),        // unspecified
+        ],
+    );
+    check(
+        "broken.h265",
+        include_bytes!("../../../decode/tests/translation.h265"),
+        &[
+            (&[0xc0, 0x01, 0x12], Some("vps")),
+            (&[0x42, 0x00, 0x01], Some("sps")), // temporal_id_plus1 == 0
+            (&[0x42], Some("sps")),             // truncated header
+            (&[0x44], Some("pps")),
+            (&[0x42, 0x01], Some("sps")), // valid header, missing body
+            (&[0x4e], None),              // prefix SEI
+            (&[0x7e], None),              // unspecified
+            (&[], None),                  // missing header
+        ],
+    );
+}
+
+#[test]
 fn local_slice_selection_is_not_an_activation_or_proof_of_zero_users() {
     // A P header resolves correctly, but has no preceding IDR. An exact PPS
     // repeat and a malformed PPS between it and the first installation
