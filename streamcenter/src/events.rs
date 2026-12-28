@@ -1,7 +1,10 @@
-use std::{collections::HashMap, fmt, time::SystemTime};
+use std::{collections::HashMap, time::SystemTime};
+use stream_types::{
+    EndpointInfo, LayerId, PublicAttributes, PublicationId, PublicationKey, StreamIdentifier,
+    TrackRevision, TrackState,
+};
 #[cfg(any(test, feature = "test-support"))]
-use stream_types::PlaybackOptions;
-use stream_types::{EndpointInfo, PublicAttributes, StreamIdentifier};
+use stream_types::{PlaybackOptions, SubscriptionId};
 
 use codec_common::{
     audio::{AudioCodecCommon, AudioConfig},
@@ -81,39 +84,6 @@ pub use ownership::{
     SubscriptionEvent, TryRecvError,
 };
 
-#[derive(Debug, Copy, Clone, PartialEq, Eq, Hash, Default)]
-pub struct PublicationId(Uuid);
-
-#[derive(Debug, Copy, Clone, PartialEq, Eq, Hash)]
-pub struct SubscriptionId(Uuid);
-
-impl SubscriptionId {
-    pub(crate) fn new() -> Self {
-        Self(Uuid::now_v7())
-    }
-}
-
-impl fmt::Display for SubscriptionId {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        self.0.fmt(f)
-    }
-}
-
-impl fmt::Display for PublicationId {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        self.0.fmt(f)
-    }
-}
-
-#[derive(Debug, Clone, PartialEq, Eq, Hash)]
-pub struct PublicationKey {
-    pub stream_id: StreamIdentifier,
-    pub id: PublicationId,
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct TrackRevision(pub u64);
-
 #[cfg(any(test, feature = "test-support"))]
 #[derive(Debug)]
 pub struct SubscriberInfo {
@@ -136,6 +106,47 @@ impl From<&SubscribeHandler> for SubscriberInfo {
             options: value.options.clone(),
             play_stat: value.stat.clone(),
         }
+    }
+}
+
+/// Session ownership is fixed when the center registers this generation,
+/// before its publisher receives the successful admission reply.
+#[derive(Clone)]
+pub(crate) struct PublisherSession(pub(crate) std::sync::Arc<str>);
+
+impl std::fmt::Debug for PublisherSession {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("PublisherSession(..)")
+    }
+}
+
+/// A read-only view of one publication generation. Clones observe that
+/// generation through shutdown and never follow a replacement of the name.
+/// Neither handle holds the source, its media queues or a cleanup permit.
+#[derive(Clone)]
+pub struct PublicationObservation {
+    pub key: PublicationKey,
+    pub tracks: PublicationTracks,
+    pub lifetime: ResourceLifetime,
+    pub(crate) publisher: Option<PublisherSession>,
+}
+
+impl PublicationObservation {
+    /// Suppress reflection to the publishing session without opening an
+    /// additional description request that could observe a replacement.
+    pub fn is_published_by(&self, session_id: &str) -> bool {
+        self.publisher
+            .as_ref()
+            .is_some_and(|id| id.0.as_ref() == session_id)
+    }
+}
+
+impl std::fmt::Debug for PublicationObservation {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("PublicationObservation")
+            .field("publication_id", &self.key.id)
+            .field("active", &self.lifetime.is_active())
+            .finish_non_exhaustive()
     }
 }
 
@@ -167,42 +178,6 @@ impl StreamDescription {
     }
 }
 
-/// Unknown is distinct from an explicitly absent track (e.g. a video-only offer).
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
-pub enum TrackState<C> {
-    #[default]
-    Unknown,
-    Absent,
-    Present {
-        codec: C,
-        revision: TrackRevision,
-    },
-}
-
-impl<C: Copy> TrackState<C> {
-    pub fn codec(&self) -> Option<C> {
-        match self {
-            Self::Present { codec, .. } => Some(*codec),
-            _ => None,
-        }
-    }
-
-    pub(crate) fn revision(&self) -> Option<TrackRevision> {
-        match self {
-            Self::Present { revision, .. } => Some(*revision),
-            _ => None,
-        }
-    }
-
-    pub(crate) fn observe(&mut self, codec: C, changed: bool) {
-        let revision = self.revision().map_or(0, |revision| revision.0);
-        *self = Self::Present {
-            codec,
-            revision: TrackRevision(revision + u64::from(changed)),
-        };
-    }
-}
-
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct TrackSnapshot {
     pub publication_id: PublicationId,
@@ -221,8 +196,10 @@ pub struct PrimaryCodecs {
 
 /// Timeline facts for one publication. Signaling and sequence headers can
 /// establish a codec before a usable sample reaches its decoder revision.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct AppliedTracks {
+    /// Scope of the primary video codec and keyframe revision.
+    pub primary_rid: Option<LayerId>,
     pub codecs: PrimaryCodecs,
     /// First usable sample on this timeline, independent of later track changes.
     pub first_sample_at: Option<std::time::Instant>,
@@ -231,7 +208,7 @@ pub struct AppliedTracks {
 }
 
 impl AppliedTracks {
-    pub fn ready_for(self, tracks: stream_types::TrackSelection) -> bool {
+    pub fn ready_for(&self, tracks: stream_types::TrackSelection) -> bool {
         (tracks.audio() && self.audio_sample.is_some())
             || (tracks.video() && self.video_key.is_some())
     }
@@ -265,7 +242,7 @@ impl TrackSnapshot {
         }
         let video = initial(ids.announced_video_codec, ids.complete);
         Self {
-            publication_id: PublicationId(Uuid::now_v7()),
+            publication_id: PublicationId::from(Uuid::now_v7()),
             audio: initial(ids.announced_audio_codec, ids.complete),
             video,
             layers: ids

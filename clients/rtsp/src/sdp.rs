@@ -10,7 +10,8 @@ use rtp_session::srtp::SrtpProfile;
 use rtsp_formats::sdp_extension::{control::RtspSDPControl, presentation_sdp};
 use sdp_formats::{
     attributes::{
-        SDPAttribute, crypto::SdpCryptoAttribute, fmtp::FormatParameters, rtpmap::RtpMap,
+        SDPAttribute, crypto::SdpCryptoAttribute, fmtp::FormatParameters, rfc5576::Ssrc,
+        rtpmap::RtpMap,
     },
     session::{
         SDPAttrManager, SDPBandwidthType, SDPMediaDescription, SDPMediaProtocol, SDPMediaType, Sdp,
@@ -308,8 +309,7 @@ fn extract_media_ssrcs(media: &SDPMediaDescription) -> Vec<u32> {
             continue;
         }
         if let Some(value) = trivial.value.as_deref()
-            && let Some(id_str) = value.split_whitespace().next()
-            && let Ok(ssrc) = id_str.parse::<u32>()
+            && let Ok(ssrc) = Ssrc::source_id(value)
             && !ssrcs.contains(&ssrc)
         {
             ssrcs.push(ssrc);
@@ -358,9 +358,7 @@ fn extract_bandwidth_kbps(media: &SDPMediaDescription) -> Option<u64> {
 mod tests {
     use std::time::{Duration, Instant, SystemTime};
 
-    use codec_aac::mpeg4_configuration::audio_specific_config::{
-        AudioSpecificConfig, sampling_frequency_index::SamplingFrequencyIndex,
-    };
+    use codec_aac::mpeg4_configuration::audio_specific_config::AudioSpecificConfig;
     use codec_common::{
         FrameType,
         audio::{AudioCodecCommon, AudioFrameInfo, ChannelLayout, OpusConfig},
@@ -464,6 +462,41 @@ mod tests {
             DiagnosticReport::capture(&error).code(),
             "sdp.payload_conflict"
         );
+    }
+
+    #[test]
+    fn describe_rejects_unavailable_video_bindings_without_losing_a_playable_sibling() {
+        use yams_diagnostics::DiagnosticReport;
+
+        let base = Url::parse("rtsp://host/live?token=PRIVATE_TOKEN").unwrap();
+        for (binding, code) in [
+            ("AV2/90000", "rtp.unsupported_video"),
+            (
+                "H266/90000\r\na=fmtp:96 sprop-max-don-diff=1;sprop-depack-buf-bytes=512",
+                "rtp.vvc_interleaving_unsupported",
+            ),
+            (
+                "H266/90000\r\na=ssrc:7 fmtp:96 sprop-sps=PRIVATE_SET;sprop-pps=PRIVATE_PPS",
+                "rtp.vvc_configuration",
+            ),
+        ] {
+            let description = format!(
+                "v=0\r\no=- 1 1 IN IP4 127.0.0.1\r\ns=live\r\nt=0 0\r\n\
+                 m=video 0 RTP/AVP 96\r\na=rtpmap:96 {binding}\r\na=control:bad?token=PRIVATE_VIDEO\r\n"
+            );
+            let err = parse_describe_presentation(&description, &base).unwrap_err();
+            assert!(matches!(err, RtspClientError::SelectTrack(_)));
+            let report = DiagnosticReport::capture(&err);
+            assert_eq!(report.code(), code);
+            assert!(!format!("{report} {err:?}").contains("PRIVATE_"));
+            let playable = format!(
+                "{description}m=video 0 RTP/AVP 120\r\na=rtpmap:120 H266/90000\r\na=control:good\r\n"
+            );
+            let plan = parse_describe_presentation(&playable, &base).unwrap();
+            assert_eq!(plan.tracks.len(), 1);
+            assert_eq!(plan.tracks[0].rtpmap.payload_type, 120);
+            assert!(plan.tracks[0].fmtp.is_none());
+        }
     }
 
     #[test]
@@ -735,9 +768,8 @@ mod tests {
     #[test]
     fn invalid_asc_is_rejected_and_mono_opus_keeps_the_fixed_rtp_mapping() {
         let url: Url = "rtsp://127.0.0.1:8554/live/audio".parse().unwrap();
-        let mut asc = AudioSpecificConfig::parse(&[0x11, 0x90]).unwrap();
-        asc.sampling_frequency_index = SamplingFrequencyIndex::Escape;
-        asc.sampling_frequency = None;
+        // A complete ASC with a reserved rate index cannot establish an RTP clock.
+        let asc = AudioSpecificConfig::parse(&[0x16, 0x90]).unwrap();
         let invalid = AudioConfig::from(asc);
         assert!(build_describe_sdp(&audio_source(invalid.clone())).is_err());
         assert!(

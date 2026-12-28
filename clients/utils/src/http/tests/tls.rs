@@ -165,10 +165,10 @@ async fn run_tls_backend_suite<B: HttpClientBackend>() {
     assert!(
         matches!(
             &bad_cert_err,
-            crate::errors::ClientUtilsError::Dial {
+            crate::errors::ClientUtilsError::Network(crate::errors::NetworkError::Dial {
                 stage: crate::dial::DialStage::Tls,
                 source,
-            } if matches!(source.as_ref(), crate::errors::ClientUtilsError::TlsHandshake(_))
+            }) if matches!(source.as_ref(), crate::errors::NetworkError::TlsHandshake(_))
         ),
         "expected Dial(Tls -> TlsHandshake), got {bad_cert_err:?}"
     );

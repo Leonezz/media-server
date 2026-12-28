@@ -1,10 +1,14 @@
 use super::{FrameSink, SequencedMediaFrame};
-use crate::errors::{ClientUtilsError, ClientUtilsResult};
+use crate::{
+    errors::{ClientUtilsError, ClientUtilsResult},
+    tap::{NoopTap, TapDeliveryStep, TapEvent, TapQosEvent, WireTap},
+};
 use media_core::delivery::{DeliveryError, DeliveryPolicy, LiveBacklog, Offer};
 use std::{
     collections::VecDeque,
     future::poll_fn,
     pin::Pin,
+    sync::{Arc, Mutex},
     task::{Context, Poll},
     time::Instant,
 };
@@ -126,9 +130,72 @@ enum Queue {
     },
     Live(Box<LiveBacklog<SequencedMediaFrame>>),
 }
+
+// The observation outlives individual progress and drain futures. Retain one
+// frame identity only after start_send has transferred the frame to the sink.
+struct DeliveryTrace<T: WireTap> {
+    tap: Option<Arc<Mutex<T>>>,
+    pending: Option<(u64, u64)>,
+}
+
+impl<T: WireTap> DeliveryTrace<T> {
+    fn emit(&self, frame_seq: u64, submission: Option<u64>, step: TapDeliveryStep) {
+        if !T::ENABLED {
+            return;
+        }
+        let Some(tap) = &self.tap else { return };
+        let Ok(mut guard) = tap.lock() else { return };
+        // Keep the guard outside the unwind boundary. An observer failure
+        // must neither poison the shared tap nor replace the sink's result.
+        let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            guard.on_event(
+                tokio::time::Instant::now().into_std(),
+                TapEvent::Qos(TapQosEvent::FrameDelivery {
+                    frame_seq,
+                    submission,
+                    step,
+                }),
+            );
+        }));
+    }
+
+    fn submitted(&mut self, frame_seq: u64, submission: u64) {
+        if T::ENABLED {
+            self.pending = Some((frame_seq, submission));
+            self.emit(frame_seq, Some(submission), TapDeliveryStep::Submitted);
+        }
+    }
+
+    fn settle(&mut self, step: TapDeliveryStep) {
+        if T::ENABLED
+            && let Some((frame_seq, submission)) = self.pending.take()
+        {
+            self.emit(frame_seq, Some(submission), step);
+        }
+    }
+}
+
+impl<T: WireTap> Drop for DeliveryTrace<T> {
+    fn drop(&mut self) {
+        // The caller can supply another shared tap inside the driver's lock.
+        // Only invoke the nonblocking hook, all the way down to the recorder.
+        if T::ENABLED
+            && let Some((frame_seq, submission)) = self.pending.take()
+            && let Some(tap) = &mut self.tap
+        {
+            tap.try_on_flush_cancelled(
+                tokio::time::Instant::now().into_std(),
+                frame_seq,
+                submission,
+            );
+        }
+    }
+}
+
 /// Keep the sole in-flight operation in the Sink. Dropping progress() only
 /// cancels the wait. Never submit an item twice after start_send succeeds.
-pub struct DeliveryDriver<S> {
+pub struct DeliveryDriver<S, T: WireTap = NoopTap> {
+    trace: DeliveryTrace<T>,
     sink: S,
     queue: Queue,
     policy: DeliveryPolicy,
@@ -145,6 +212,28 @@ impl<S: FrameSink> DeliveryDriver<S> {
     /// `video` enables decoder recovery. The caller confirms the track once
     /// playback starts, since a requested video track may be negotiated away.
     pub fn new(sink: S, policy: DeliveryPolicy, video: bool) -> ClientUtilsResult<Self> {
+        Self::prepare(sink, policy, video, None)
+    }
+}
+
+impl<S: FrameSink, T: WireTap> DeliveryDriver<S, T> {
+    /// Share the session's existing tap and use the incoming frame sequence
+    /// unchanged. Disabled taps require no allocation, lock or callback.
+    pub fn new_with_tap(
+        sink: S,
+        policy: DeliveryPolicy,
+        video: bool,
+        tap: &Arc<Mutex<T>>,
+    ) -> ClientUtilsResult<Self> {
+        Self::prepare(sink, policy, video, T::ENABLED.then(|| Arc::clone(tap)))
+    }
+
+    fn prepare(
+        sink: S,
+        policy: DeliveryPolicy,
+        video: bool,
+        tap: Option<Arc<Mutex<T>>>,
+    ) -> ClientUtilsResult<Self> {
         policy.validate()?;
         let queue = match policy {
             DeliveryPolicy::Ordered { .. } => Queue::Ordered {
@@ -157,6 +246,7 @@ impl<S: FrameSink> DeliveryDriver<S> {
             } => Queue::Live(Box::new(LiveBacklog::new(limits, recovery_timeout, video)?)),
         };
         Ok(Self {
+            trace: DeliveryTrace { tap, pending: None },
             sink,
             queue,
             policy,
@@ -186,6 +276,21 @@ impl<S: FrameSink> DeliveryDriver<S> {
     }
 
     pub fn offer(&mut self, item: SequencedMediaFrame) -> ClientUtilsResult<()> {
+        let frame_seq = item.frame_seq;
+        let result = self.offer_to_queue(item);
+        self.trace.emit(
+            frame_seq,
+            None,
+            if result.is_ok() {
+                TapDeliveryStep::Offered
+            } else {
+                TapDeliveryStep::OfferRejected
+            },
+        );
+        result
+    }
+
+    fn offer_to_queue(&mut self, item: SequencedMediaFrame) -> ClientUtilsResult<()> {
         if self.terminated {
             return Err(ClientUtilsError::SinkClosed);
         }
@@ -242,6 +347,23 @@ impl<S: FrameSink> DeliveryDriver<S> {
     pub fn delivered(&self) -> u64 {
         self.delivered
     }
+    // Both the normal progress path and non-blocking stop observe this same
+    // flush. Pending keeps its original deadline and frame identity.
+    fn poll_flush(&mut self, cx: &mut Context<'_>) -> Poll<ClientUtilsResult<()>> {
+        match std::task::ready!(Pin::new(&mut self.sink).poll_flush(cx)) {
+            Ok(()) => {
+                self.flush_due = None;
+                self.delivered += 1;
+                self.trace.settle(TapDeliveryStep::Flushed);
+                Poll::Ready(Ok(()))
+            }
+            Err(error) => {
+                self.trace.settle(TapDeliveryStep::FlushFailed);
+                Poll::Ready(Err(error.into()))
+            }
+        }
+    }
+
     /// Settle an already-completed in-flight flush without waiting on a blocked [`FrameSink`].
     ///
     /// Returns `Ok(())` when no flush is pending, when the flush is still `Poll::Pending`, when it
@@ -252,22 +374,38 @@ impl<S: FrameSink> DeliveryDriver<S> {
             return Ok(());
         }
         let mut cx = Context::from_waker(std::task::Waker::noop());
-        match Pin::new(&mut self.sink).poll_flush(&mut cx) {
-            Poll::Ready(Ok(())) => {
-                self.flush_due = None;
-                self.delivered += 1;
-                Ok(())
-            }
+        match self.poll_flush(&mut cx) {
+            Poll::Ready(Ok(())) | Poll::Pending => Ok(()),
             Poll::Ready(Err(err)) => {
                 self.terminated = true;
-                match err.into() {
+                match err {
                     ClientUtilsError::SinkClosed => Ok(()),
                     other => Err(other),
                 }
             }
-            Poll::Pending => Ok(()),
         }
     }
+    /// Explicit Stop with a borrowed sink: commit the immediately writable
+    /// prefix, including the last flush, without waiting for future readiness.
+    /// Do not close a sink owned by the caller.
+    pub fn drain_ready(&mut self) -> ClientUtilsResult<()> {
+        let mut cx = Context::from_waker(std::task::Waker::noop());
+        while !self.terminated && !self.is_idle() {
+            match self.poll_sink(&mut cx) {
+                Poll::Ready(Ok(_)) => {}
+                Poll::Ready(Err(error)) => {
+                    self.terminated = true;
+                    return match error {
+                        ClientUtilsError::SinkClosed => Ok(()),
+                        error => Err(error),
+                    };
+                }
+                Poll::Pending => break,
+            }
+        }
+        Ok(())
+    }
+
     /// A terminal Sink no longer accepts work, even if a prefix remains queued.
     pub fn is_terminated(&self) -> bool {
         self.terminated
@@ -296,9 +434,11 @@ impl<S: FrameSink> DeliveryDriver<S> {
     }
     fn poll_sink(&mut self, cx: &mut Context<'_>) -> Poll<ClientUtilsResult<DeliveryProgress>> {
         let now = tokio::time::Instant::now().into_std();
-        if self.flush_due.is_some_and(|due| due <= now)
-            || self.ready_due.is_some_and(|due| due <= now)
-        {
+        if self.flush_due.is_some_and(|due| due <= now) {
+            self.trace.settle(TapDeliveryStep::FlushTimedOut);
+            return Poll::Ready(Err(ClientUtilsError::DeliveryTimeout));
+        }
+        if self.ready_due.is_some_and(|due| due <= now) {
             return Poll::Ready(Err(ClientUtilsError::DeliveryTimeout));
         }
         if self.deadline().is_some_and(|due| due <= now) {
@@ -311,9 +451,7 @@ impl<S: FrameSink> DeliveryDriver<S> {
             return Poll::Ready(Ok(DeliveryProgress::RequestKeyframe));
         }
         if self.flush_due.is_some() {
-            std::task::ready!(Pin::new(&mut self.sink).poll_flush(cx)).map_err(Into::into)?;
-            self.flush_due = None;
-            self.delivered += 1;
+            std::task::ready!(self.poll_flush(cx))?;
             return Poll::Ready(Ok(DeliveryProgress::Advanced));
         }
         if self.empty() {
@@ -329,9 +467,12 @@ impl<S: FrameSink> DeliveryDriver<S> {
                 item
             }
         };
-        Pin::new(&mut self.sink)
-            .start_send(item)
-            .map_err(Into::into)?;
+        let frame_seq = item.frame_seq;
+        if let Err(error) = Pin::new(&mut self.sink).start_send(item) {
+            self.trace
+                .emit(frame_seq, None, TapDeliveryStep::SubmitFailed);
+            return Poll::Ready(Err(error.into()));
+        }
         self.submitted += 1;
         self.flush_due = Some(
             now + match self.policy {
@@ -341,6 +482,7 @@ impl<S: FrameSink> DeliveryDriver<S> {
                 } => recovery_timeout,
             },
         );
+        self.trace.submitted(frame_seq, self.submitted);
         Poll::Ready(Ok(DeliveryProgress::Advanced))
     }
     pub async fn progress(&mut self) -> ClientUtilsResult<DeliveryProgress> {
@@ -394,7 +536,10 @@ impl<S: FrameSink> DeliveryDriver<S> {
             Ok(())
         })
         .await
-        .unwrap_or(Err(ClientUtilsError::DeliveryTimeout));
+        .unwrap_or_else(|_| {
+            self.trace.settle(TapDeliveryStep::FlushTimedOut);
+            Err(ClientUtilsError::DeliveryTimeout)
+        });
         self.terminated |= owned || result.is_err();
         result
     }
@@ -403,17 +548,45 @@ impl<S: FrameSink> DeliveryDriver<S> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::tap::{MemoryTap, TapDeliveryStep::*};
     use futures::{pin_mut, poll};
     use media_core::delivery::QueueLimits;
     use media_core::{MediaFrame, StreamMetadata};
     use std::time::Duration;
     use tokio::sync::oneshot;
+
+    fn traced<S: FrameSink>(
+        sink: S,
+        policy: DeliveryPolicy,
+    ) -> (DeliveryDriver<S, MemoryTap>, MemoryTap) {
+        let tap = MemoryTap::new();
+        let shared = Arc::new(Mutex::new(tap.clone()));
+        (
+            DeliveryDriver::new_with_tap(sink, policy, false, &shared).unwrap(),
+            tap,
+        )
+    }
+
+    fn steps(tap: &MemoryTap) -> Vec<(u64, Option<u64>, TapDeliveryStep)> {
+        tap.snapshot()
+            .into_iter()
+            .map(|(_, event)| match event {
+                TapEvent::Qos(TapQosEvent::FrameDelivery {
+                    frame_seq,
+                    submission,
+                    step,
+                }) => (frame_seq, submission, step),
+                other => panic!("unexpected tap event: {other:?}"),
+            })
+            .collect()
+    }
+
     fn frame(seq: u64) -> SequencedMediaFrame {
         SequencedMediaFrame {
             frame_seq: seq,
             received_at: Instant::now(),
             frame: MediaFrame::Metadata {
-                timestamp_nano: 0,
+                timestamp_nano: seq,
                 metadata: Box::new(StreamMetadata::default()),
             },
         }
@@ -429,7 +602,7 @@ mod tests {
             .with_max_level(tracing::Level::DEBUG)
             .with_writer(logs.writer())
             .finish();
-        (logs, tracing::subscriber::set_default(subscriber))
+        (logs, yams_diagnostics::testing::set_default!(subscriber))
     }
 
     #[test]
@@ -531,7 +704,7 @@ mod tests {
             limits: QueueLimits::new(1, 4096, Duration::from_secs(2)).unwrap(),
             stall_timeout: Duration::from_secs(2),
         };
-        let mut driver = DeliveryDriver::new(sink, policy, false).unwrap();
+        let (mut driver, tap) = traced(sink, policy);
         driver.offer(frame(1)).unwrap();
         assert!(matches!(
             driver.offer(frame(2)),
@@ -541,6 +714,15 @@ mod tests {
         driver.drain(true).await.unwrap();
         assert_eq!(driver.submitted(), 1);
         drop(driver);
+        assert_eq!(
+            steps(&tap),
+            [
+                (1, None, Offered),
+                (2, None, OfferRejected),
+                (1, Some(1), Submitted),
+                (1, Some(1), Flushed)
+            ]
+        );
         assert_eq!(rx.next().await.unwrap().frame_seq, 1);
         assert!(rx.next().await.is_none());
     }
@@ -557,8 +739,7 @@ mod tests {
                 Ok::<_, ClientUtilsError>((start, done))
             },
         ));
-        let mut driver =
-            DeliveryDriver::new(sink, SessionOptions::ordered().delivery, false).unwrap();
+        let (mut driver, tap) = traced(sink, SessionOptions::ordered().delivery);
         driver.offer(frame(42)).unwrap();
         assert_eq!(driver.progress().await.unwrap(), DeliveryProgress::Advanced);
         for _ in 0..10 {
@@ -567,10 +748,20 @@ mod tests {
             assert!(poll!(progress).is_pending());
         }
         assert_eq!(started.try_recv().unwrap(), 42);
+        assert_eq!(steps(&tap), [(42, None, Offered), (42, Some(1), Submitted)]);
         finish.send(()).unwrap();
         driver.drain(true).await.unwrap();
         assert_eq!(driver.submitted(), 1);
         assert!(driver.is_idle());
+        drop(driver);
+        assert_eq!(
+            steps(&tap),
+            [
+                (42, None, Offered),
+                (42, Some(1), Submitted),
+                (42, Some(1), Flushed)
+            ]
+        );
     }
     #[tokio::test]
     async fn sink_failure_remains_distinct_from_consumer_close() {
@@ -585,8 +776,7 @@ mod tests {
                     })
                 },
             ));
-            let mut driver =
-                DeliveryDriver::new(sink, SessionOptions::ordered().delivery, false).unwrap();
+            let (mut driver, tap) = traced(sink, SessionOptions::ordered().delivery);
             driver.offer(frame(1)).unwrap();
             driver.progress().await.unwrap();
             let outcome = driver.progress().await;
@@ -608,6 +798,16 @@ mod tests {
             );
             assert_eq!(driver.submitted(), 1);
             assert_eq!(driver.delivered(), 0);
+            drop(driver);
+            assert_eq!(
+                steps(&tap),
+                [
+                    (1, None, Offered),
+                    (1, Some(1), Submitted),
+                    (1, Some(1), FlushFailed),
+                    (2, None, OfferRejected)
+                ]
+            );
         }
     }
     #[tokio::test]
@@ -619,7 +819,7 @@ mod tests {
             limits: QueueLimits::new(1, 4096, Duration::from_secs(2)).unwrap(),
             stall_timeout: Duration::from_millis(20),
         };
-        let mut driver = DeliveryDriver::new(sink, policy, false).unwrap();
+        let (mut driver, tap) = traced(sink, policy);
         driver.offer(frame(1)).unwrap();
         assert!(!driver.can_accept(&frame(2)));
         assert!(matches!(
@@ -627,6 +827,8 @@ mod tests {
             Err(ClientUtilsError::DeliveryTimeout)
         ));
         assert_eq!(driver.submitted(), 0);
+        drop(driver);
+        assert_eq!(steps(&tap), [(1, None, Offered)]);
     }
 
     #[tokio::test]
@@ -638,7 +840,7 @@ mod tests {
             limits: QueueLimits::new(2, 4096, Duration::from_secs(1)).unwrap(),
             stall_timeout: Duration::from_millis(20),
         };
-        let mut driver = DeliveryDriver::new(sink, policy, false).unwrap();
+        let (mut driver, tap) = traced(sink, policy);
         driver.offer(frame(1)).unwrap();
         driver.progress().await.unwrap();
         assert!(matches!(
@@ -647,6 +849,245 @@ mod tests {
         ));
         assert_eq!(driver.submitted(), 1);
         assert_eq!(driver.delivered(), 0);
+        drop(driver);
+        assert_eq!(
+            steps(&tap),
+            [
+                (1, None, Offered),
+                (1, Some(1), Submitted),
+                (1, Some(1), FlushTimedOut)
+            ]
+        );
+    }
+
+    #[tokio::test]
+    async fn abandoning_the_owner_only_cancels_the_outstanding_flush() {
+        let sink = Box::pin(futures::sink::unfold((), |(), _: SequencedMediaFrame| {
+            std::future::pending::<Result<(), ClientUtilsError>>()
+        }));
+        let (mut driver, tap) = traced(sink, SessionOptions::ordered().delivery);
+        driver.offer(frame(9)).unwrap();
+        driver.offer(frame(11)).unwrap();
+        driver.progress().await.unwrap();
+        {
+            let drain = driver.drain(false);
+            pin_mut!(drain);
+            assert!(poll!(drain).is_pending());
+        }
+        driver.flush_ready().unwrap();
+        assert_eq!(
+            steps(&tap),
+            [
+                (9, None, Offered),
+                (11, None, Offered),
+                (9, Some(1), Submitted)
+            ]
+        );
+        drop(driver);
+        assert_eq!(
+            steps(&tap),
+            [
+                (9, None, Offered),
+                (11, None, Offered),
+                (9, Some(1), Submitted),
+                (9, Some(1), FlushCancelled)
+            ]
+        );
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn outer_drain_timeout_settles_the_last_submission_exactly_once() {
+        let sink = Box::pin(futures::sink::unfold(
+            (),
+            |(), item: SequencedMediaFrame| async move {
+                tokio::time::sleep(Duration::from_millis(if item.frame_seq == 1 {
+                    10
+                } else {
+                    30
+                }))
+                .await;
+                Ok::<_, ClientUtilsError>(())
+            },
+        ));
+        let policy = DeliveryPolicy::Ordered {
+            limits: QueueLimits::new(2, 4096, Duration::from_secs(1)).unwrap(),
+            stall_timeout: Duration::from_millis(20),
+        };
+        let (mut driver, tap) = traced(sink, policy);
+        driver.offer(frame(1)).unwrap();
+        driver.offer(frame(2)).unwrap();
+        assert!(matches!(
+            driver.drain(false).await,
+            Err(ClientUtilsError::DeliveryTimeout)
+        ));
+        assert_eq!((driver.submitted(), driver.delivered()), (2, 1));
+        drop(driver);
+        assert_eq!(
+            steps(&tap),
+            [
+                (1, None, Offered),
+                (2, None, Offered),
+                (1, Some(1), Submitted),
+                (1, Some(1), Flushed),
+                (2, Some(2), Submitted),
+                (2, Some(2), FlushTimedOut)
+            ]
+        );
+    }
+
+    struct RejectOnSubmit;
+
+    impl futures::Sink<SequencedMediaFrame> for RejectOnSubmit {
+        type Error = ClientUtilsError;
+
+        fn poll_ready(self: Pin<&mut Self>, _: &mut Context<'_>) -> Poll<ClientUtilsResult<()>> {
+            Poll::Ready(Ok(()))
+        }
+
+        fn start_send(self: Pin<&mut Self>, _: SequencedMediaFrame) -> ClientUtilsResult<()> {
+            Err(std::io::Error::from(std::io::ErrorKind::BrokenPipe).into())
+        }
+
+        fn poll_flush(self: Pin<&mut Self>, _: &mut Context<'_>) -> Poll<ClientUtilsResult<()>> {
+            panic!("failed submission cannot be flushed")
+        }
+
+        fn poll_close(self: Pin<&mut Self>, _: &mut Context<'_>) -> Poll<ClientUtilsResult<()>> {
+            panic!("failed sink cannot be closed")
+        }
+    }
+
+    #[tokio::test]
+    async fn ready_does_not_commit_a_rejected_submission() {
+        let (mut driver, tap) = traced(RejectOnSubmit, SessionOptions::ordered().delivery);
+        driver.offer(frame(42)).unwrap();
+        assert!(matches!(
+            driver.progress().await,
+            Err(ClientUtilsError::Io(_))
+        ));
+        assert_eq!((driver.submitted(), driver.delivered()), (0, 0));
+        drop(driver);
+        assert_eq!(steps(&tap), [(42, None, Offered), (42, None, SubmitFailed)]);
+    }
+
+    #[tokio::test]
+    async fn dropping_a_driver_never_waits_for_a_nested_shared_tap() {
+        for busy in [false, true] {
+            let tap = MemoryTap::new();
+            let inner = Arc::new(Mutex::new(tap.clone()));
+            let outer = Arc::new(Mutex::new(inner.clone()));
+            let (sink, _rx) = crate::sink::frame_channel(1);
+            let mut driver = DeliveryDriver::new_with_tap(
+                sink,
+                SessionOptions::ordered().delivery,
+                false,
+                &outer,
+            )
+            .unwrap();
+            driver.offer(frame(8)).unwrap();
+            driver.progress().await.unwrap();
+            assert_eq!((driver.submitted(), driver.delivered()), (1, 0));
+
+            // Release the lock even on regression so a blocking destructor
+            // yields a test failure instead of hanging the entire process.
+            let held = busy.then(|| inner.lock().unwrap());
+            let (tx, rx) = std::sync::mpsc::channel();
+            let worker = std::thread::spawn(move || {
+                drop(driver);
+                tx.send(()).unwrap();
+            });
+            let dropped = rx.recv_timeout(Duration::from_secs(5));
+            drop(held);
+            worker.join().unwrap();
+            dropped.expect("driver waited for the inner tap");
+            let mut expected = vec![(8, None, Offered), (8, Some(1), Submitted)];
+            if !busy {
+                expected.push((8, Some(1), FlushCancelled));
+            }
+            assert_eq!(steps(&tap), expected);
+        }
+    }
+
+    #[tokio::test]
+    async fn destruction_never_invokes_the_ordinary_observer() {
+        struct OrdinaryTap(MemoryTap);
+        impl WireTap for OrdinaryTap {
+            const ENABLED: bool = true;
+            fn on_event(&mut self, now: Instant, event: TapEvent) {
+                self.0.on_event(now, event);
+            }
+        }
+        let tap = MemoryTap::new();
+        let shared = Arc::new(Mutex::new(OrdinaryTap(tap.clone())));
+        let (sink, _rx) = crate::sink::frame_channel(1);
+        let mut driver =
+            DeliveryDriver::new_with_tap(sink, SessionOptions::ordered().delivery, false, &shared)
+                .unwrap();
+        driver.offer(frame(4)).unwrap();
+        driver.progress().await.unwrap();
+        drop(driver);
+        assert_eq!(steps(&tap), [(4, None, Offered), (4, Some(1), Submitted)]);
+    }
+
+    #[tokio::test]
+    async fn observer_failure_does_not_replace_an_error_or_panic_during_drop() {
+        struct FailingTap;
+        impl WireTap for FailingTap {
+            const ENABLED: bool = true;
+            fn try_on_flush_cancelled(&mut self, _: Instant, _: u64, _: u64) {
+                panic!("observer failed during cancellation");
+            }
+            fn on_event(&mut self, _: Instant, event: TapEvent) {
+                if let TapEvent::Qos(TapQosEvent::FrameDelivery {
+                    step: SubmitFailed, ..
+                }) = event
+                {
+                    panic!("observer failed");
+                }
+            }
+        }
+
+        let tap = Arc::new(Mutex::new(FailingTap));
+        let policy = SessionOptions::ordered().delivery;
+        let mut driver = DeliveryDriver::new_with_tap(RejectOnSubmit, policy, false, &tap).unwrap();
+        driver.offer(frame(1)).unwrap();
+        assert!(matches!(
+            driver.progress().await,
+            Err(ClientUtilsError::Io(_))
+        ));
+        drop(driver);
+        assert!(!tap.is_poisoned());
+
+        let (sink, _rx) = crate::sink::frame_channel(1);
+        let outer = Arc::new(Mutex::new(tap.clone()));
+        let mut driver = DeliveryDriver::new_with_tap(sink, policy, false, &outer).unwrap();
+        driver.offer(frame(2)).unwrap();
+        driver.progress().await.unwrap();
+        drop(driver);
+        assert!(!outer.is_poisoned());
+        assert!(!tap.is_poisoned());
+
+        // A synchronous teardown can run with the observer already borrowed.
+        let (sink, _rx) = crate::sink::frame_channel(1);
+        let mut driver = DeliveryDriver::new_with_tap(sink, policy, false, &tap).unwrap();
+        driver.offer(frame(3)).unwrap();
+        driver.progress().await.unwrap();
+        let _guard = tap.lock().unwrap();
+        drop(driver);
+    }
+
+    #[tokio::test]
+    async fn disabled_observation_does_not_retain_the_tap_or_change_submit_errors() {
+        let noop = Arc::new(Mutex::new(NoopTap));
+        let policy = SessionOptions::ordered().delivery;
+        let mut disabled =
+            DeliveryDriver::new_with_tap(RejectOnSubmit, policy, false, &noop).unwrap();
+        assert_eq!(Arc::strong_count(&noop), 1);
+        disabled.offer(frame(3)).unwrap();
+        assert!(matches!(
+            disabled.progress().await,
+            Err(ClientUtilsError::Io(_))
+        ));
     }
 
     #[tokio::test]
@@ -672,12 +1113,10 @@ mod tests {
         assert_eq!(driver.delivered(), 1);
 
         let (tx, mut rx) = tokio::sync::mpsc::channel(2);
-        let mut immediate = DeliveryDriver::new(
+        let (mut immediate, tap) = traced(
             crate::sink::TokioMpscMediaSink::new(tx),
             SessionOptions::ordered().delivery,
-            false,
-        )
-        .unwrap();
+        );
         immediate.offer(frame(7)).unwrap();
         assert_eq!(
             immediate.progress().await.unwrap(),
@@ -688,6 +1127,38 @@ mod tests {
         immediate.flush_ready().unwrap();
         assert_eq!(immediate.delivered(), 1);
         assert!(rx.recv().await.is_some());
+        drop(immediate);
+        assert_eq!(
+            steps(&tap),
+            [
+                (7, None, Offered),
+                (7, Some(1), Submitted),
+                (7, Some(1), Flushed)
+            ]
+        );
+    }
+
+    #[tokio::test]
+    async fn stop_drains_the_ready_prefix_and_does_not_block_on_the_next_slot() {
+        let (tx, mut rx) = tokio::sync::mpsc::channel(1);
+        let mut sink = crate::sink::TokioMpscMediaSink::new(tx);
+        let mut driver =
+            DeliveryDriver::new(&mut sink, SessionOptions::ordered().delivery, false).unwrap();
+        driver.offer(frame(1)).unwrap();
+        driver.offer(frame(2)).unwrap();
+        driver.drain_ready().unwrap();
+        assert_eq!(driver.delivered(), 1);
+        assert!(!driver.is_idle());
+        assert_eq!(rx.try_recv().unwrap().get_presentation_timestamp_ns(), 1);
+        driver.drain_ready().unwrap();
+        assert_eq!(driver.delivered(), 2);
+        assert!(driver.is_idle());
+        assert_eq!(rx.try_recv().unwrap().get_presentation_timestamp_ns(), 2);
+        drop(driver);
+        assert!(matches!(
+            rx.try_recv(),
+            Err(tokio::sync::mpsc::error::TryRecvError::Empty)
+        ));
     }
 
     #[tokio::test]
@@ -742,15 +1213,13 @@ mod tests {
 
         for closed in [true, false] {
             let flushes = Arc::new(AtomicUsize::new(0));
-            let mut driver = DeliveryDriver::new(
+            let (mut driver, tap) = traced(
                 OneShotFlushSink {
                     closed,
                     flushes: flushes.clone(),
                 },
                 SessionOptions::ordered().delivery,
-                false,
-            )
-            .unwrap();
+            );
             driver.offer(frame(1)).unwrap();
             assert_eq!(driver.progress().await.unwrap(), DeliveryProgress::Advanced);
             let res = driver.flush_ready();
@@ -764,6 +1233,15 @@ mod tests {
             assert!(driver.flush_ready().is_ok());
             assert!(driver.drain(true).await.is_ok());
             assert_eq!(flushes.load(Ordering::Relaxed), 1);
+            drop(driver);
+            assert_eq!(
+                steps(&tap),
+                [
+                    (1, None, Offered),
+                    (1, Some(1), Submitted),
+                    (1, Some(1), FlushFailed)
+                ]
+            );
         }
     }
 }

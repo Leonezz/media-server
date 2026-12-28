@@ -4,30 +4,7 @@ use mpegps_formats::{TIMESTAMP_33_MAX, Timestamp33};
 
 use crate::errors::{MpegPsAdapterError, MpegPsAdapterResult};
 
-pub const PS_TIMESCALE: u64 = 90_000;
-pub const MODULO_33: i128 = 1i128 << 33;
-pub const HALF_MODULO_33: i128 = 1i128 << 32;
-
-/// Signed difference `(a - b)` modulo `2^33`, mapped into `[-2^32, 2^32)`.
-#[inline]
-pub fn signed_mod33_diff(a: u64, b: u64) -> i128 {
-    let a = i128::from(a & TIMESTAMP_33_MAX);
-    let b = i128::from(b & TIMESTAMP_33_MAX);
-    let mut delta = a - b;
-    if delta >= HALF_MODULO_33 {
-        delta -= MODULO_33;
-    } else if delta < -HALF_MODULO_33 {
-        delta += MODULO_33;
-    }
-    delta
-}
-
-/// Convert nanoseconds to a wrapped 33-bit 90 kHz [`Timestamp33`].
-#[inline]
-pub fn ns_to_ps_ticks(ns: u64, base_ticks: u64) -> Timestamp33 {
-    let ticks = (u128::from(ns) * u128::from(PS_TIMESCALE)) / 1_000_000_000;
-    Timestamp33::new_masked(ticks.wrapping_add(u128::from(base_ticks)) as u64)
-}
+use mpeg2_formats::{MODULO_33, signed_mod33_diff};
 
 /// Convert relative 90 kHz ticks to nanoseconds (`ticks * 100_000 / 9`).
 #[inline]
@@ -35,11 +12,7 @@ pub fn ticks_to_ns_u64(rel_ticks: i128) -> MpegPsAdapterResult<u64> {
     if rel_ticks <= 0 {
         return Ok(0);
     }
-    let ns = rel_ticks
-        .checked_mul(100_000)
-        .ok_or(MpegPsAdapterError::TimestampOutOfRange)?
-        / 9;
-    u64::try_from(ns).map_err(|_| MpegPsAdapterError::TimestampOutOfRange)
+    mpeg2_formats::nonnegative_ticks_to_ns(rel_ticks).ok_or(MpegPsAdapterError::TimestampOutOfRange)
 }
 
 /// Shared 33-bit 90 kHz timeline unwrapper anchored to the first observed media timestamp.

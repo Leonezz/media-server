@@ -63,6 +63,72 @@ impl SequencerGapWatchdog {
     }
 }
 
+/// Maximum packet count of a supported access unit.
+const MAX_ACCESS_UNIT_PACKETS: usize = 8192;
+
+/// Opaque session-local input identities carried through reordering and
+/// depacketization. A single input stays inline. Cloned aggregates share their
+/// immutable lists. Missing input identities never become guessed references.
+#[derive(Clone, Debug, Default)]
+pub struct PacketOrigins(Origins);
+
+#[derive(Clone, Debug, Default)]
+enum Origins {
+    #[default]
+    Unavailable,
+    Single(u64),
+    Many(std::sync::Arc<Vec<u64>>),
+}
+
+impl PacketOrigins {
+    pub fn single(unit: u64) -> Self {
+        Self(Origins::Single(unit))
+    }
+
+    /// Empty if unobserved, incomplete, or over budget. This has no bearing
+    /// on the validity or completeness of the coded frame.
+    pub fn units(&self) -> &[u64] {
+        match &self.0 {
+            Origins::Unavailable => &[],
+            Origins::Single(unit) => std::slice::from_ref(unit),
+            Origins::Many(units) => units,
+        }
+    }
+
+    /// Join only when the payload reader actually joins the contributions.
+    /// Adjacent NALs from an aggregate share the same input unit.
+    pub fn append(&mut self, next: &Self) {
+        if matches!(self.0, Origins::Unavailable) {
+            return;
+        }
+        let mut more = next.units();
+        if more.is_empty() {
+            self.0 = Origins::Unavailable;
+            return;
+        }
+        if self.units().last() == more.first() {
+            more = &more[1..];
+        }
+        if more.is_empty() {
+            return;
+        }
+        if self.units().len() + more.len() > MAX_ACCESS_UNIT_PACKETS {
+            self.0 = Origins::Unavailable;
+            return;
+        }
+        match &mut self.0 {
+            Origins::Single(first) => {
+                let mut units = Vec::with_capacity(1 + more.len());
+                units.push(*first);
+                units.extend_from_slice(more);
+                self.0 = Origins::Many(std::sync::Arc::new(units));
+            }
+            Origins::Many(units) => std::sync::Arc::make_mut(units).extend_from_slice(more),
+            Origins::Unavailable => unreachable!(),
+        }
+    }
+}
+
 /// Track one access unit in wire order. Count the original payload bytes before
 /// any descriptor parsing or fragment expansion. A failed unit stays rejected
 /// until a new timestamp or a marker, so a suffix cannot be emitted as a frame.
@@ -79,7 +145,7 @@ pub(crate) struct ReassemblyBudget {
 #[cfg(feature = "codecs")]
 impl ReassemblyBudget {
     pub(crate) const MAX_BYTES: usize = 8 * 1024 * 1024;
-    pub(crate) const MAX_PACKETS: usize = 8192;
+    pub(crate) const MAX_PACKETS: usize = MAX_ACCESS_UNIT_PACKETS;
 
     /// An invalid packet before the marker also invalidates later packets
     /// belonging to this unit. The caller returns the original typed error.
@@ -128,13 +194,14 @@ impl ReassemblyBudget {
 pub use media::*;
 #[cfg(feature = "codecs")]
 mod media {
+    use super::PacketOrigins;
     use crate::packet::RtpTrivialPacket;
     use crate::{
         codec::{
             av1::RtpAv1BufferItem, h264::packet::sequencer::RtpH264BufferItem,
             hevc::RtpHevcBufferItem, mpeg4_generic::packet::sequencer::RtpMpeg4GenericBufferItem,
             opus::RtpOpusBufferItem, sample_audio::SampleAudioKind, vp8::RtpVp8BufferItem,
-            vp9::RtpVp9BufferItem,
+            vp9::RtpVp9BufferItem, vvc::RtpVvcBufferItem,
         },
         errors::RtpError,
     };
@@ -142,6 +209,7 @@ mod media {
     pub enum RtpBufferVideoItem {
         H264(RtpH264BufferItem),
         Hevc(RtpHevcBufferItem),
+        Vvc(RtpVvcBufferItem),
         Av1(RtpAv1BufferItem),
         Vp8(RtpVp8BufferItem),
         Vp9(RtpVp9BufferItem),
@@ -158,16 +226,18 @@ mod media {
             /// Original RTP header timestamp shared by every unit in the packet.
             packet_timestamp: u32,
             sequence_number: u16,
+            origins: PacketOrigins,
             config: codec_common::audio::AudioConfig,
             format: codec_common::audio::AudioFormat,
-            payload: tokio_util::bytes::Bytes,
+            payload: bytes::Bytes,
         },
         /// Sample-based audio (`PCMU`, `PCMA`, `G722`).
         SampleAudio {
             kind: SampleAudioKind,
             timestamp: u32,
             sequence_number: u16,
-            payload: tokio_util::bytes::Bytes,
+            origins: PacketOrigins,
+            payload: bytes::Bytes,
         },
     }
 
@@ -178,6 +248,24 @@ mod media {
     }
 
     impl RtpBufferItem {
+        /// Contributors supplied by the payload reader, in assembly order.
+        pub fn origins(&self) -> &PacketOrigins {
+            match self {
+                Self::Audio(RtpBufferAudioItem::AAC(item)) => &item.rtp_header.origins,
+                Self::Audio(RtpBufferAudioItem::Opus(item)) => &item.rtp_header.origins,
+                Self::Audio(
+                    RtpBufferAudioItem::Inband { origins, .. }
+                    | RtpBufferAudioItem::SampleAudio { origins, .. },
+                ) => origins,
+                Self::Video(RtpBufferVideoItem::H264(item)) => &item.rtp_header.origins,
+                Self::Video(RtpBufferVideoItem::Hevc(item)) => &item.rtp_header.origins,
+                Self::Video(RtpBufferVideoItem::Vvc(item)) => &item.rtp_header.origins,
+                Self::Video(RtpBufferVideoItem::Av1(item)) => &item.rtp_header.origins,
+                Self::Video(RtpBufferVideoItem::Vp8(item)) => &item.rtp_header.origins,
+                Self::Video(RtpBufferVideoItem::Vp9(item)) => &item.rtp_header.origins,
+            }
+        }
+
         /// Presentation position in RTP clock ticks.
         pub fn rtp_timestamp(&self) -> u32 {
             match self {
@@ -205,6 +293,7 @@ mod media {
                 Self::Video(video) => match video {
                     RtpBufferVideoItem::H264(h264) => h264.rtp_header.timestamp,
                     RtpBufferVideoItem::Hevc(hevc) => hevc.rtp_header.timestamp,
+                    RtpBufferVideoItem::Vvc(vvc) => vvc.rtp_header.timestamp,
                     RtpBufferVideoItem::Av1(av1) => av1.rtp_header.timestamp,
                     RtpBufferVideoItem::Vp8(vp8) => vp8.rtp_header.timestamp,
                     RtpBufferVideoItem::Vp9(vp9) => vp9.rtp_header.timestamp,
@@ -226,6 +315,7 @@ mod media {
                 Self::Video(video) => match video {
                     RtpBufferVideoItem::H264(h264) => h264.rtp_header.sequence_number,
                     RtpBufferVideoItem::Hevc(hevc) => hevc.rtp_header.sequence_number,
+                    RtpBufferVideoItem::Vvc(vvc) => vvc.rtp_header.sequence_number,
                     RtpBufferVideoItem::Av1(av1) => av1.rtp_header.sequence_number,
                     RtpBufferVideoItem::Vp8(vp8) => vp8.rtp_header.sequence_number,
                     RtpBufferVideoItem::Vp9(vp9) => vp9.rtp_header.sequence_number,
@@ -303,6 +393,22 @@ enum SequencerSlot {
     Packet(RtpTrivialPacket),
     /// Sequence number explicitly abandoned by an upper-layer retransmission controller.
     Skipped,
+}
+
+/// Outcome at the reorder window. Behind the head we cannot distinguish
+/// a late repair from a second copy of an already released packet.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ReorderDecision {
+    Accepted,
+    Resynchronized,
+    AlreadyBuffered,
+    BehindWindow,
+}
+
+impl ReorderDecision {
+    pub fn accepted(self) -> bool {
+        matches!(self, Self::Accepted | Self::Resynchronized)
+    }
 }
 
 /// Pure RFC 3550 modular `u16` sequence-space RTP packet sequencer (time-free).
@@ -516,15 +622,17 @@ impl RtpTrivialSequencer {
     /// duplicate packet must not replace the source of an accepted one.
     pub fn enqueue_if_new(&mut self, packet: RtpTrivialPacket) -> Result<bool, RtpError> {
         self.enqueue_with_reserved_bytes(packet, 0)
+            .map(ReorderDecision::accepted)
     }
 
+    /// Return the actual decision taken by this window.
     /// Packets released in order but still waiting to be decoded share
     /// the transport's byte budget with packets waiting for repair.
     pub fn enqueue_with_reserved_bytes(
         &mut self,
         packet: RtpTrivialPacket,
         reserved_bytes: usize,
-    ) -> Result<bool, RtpError> {
+    ) -> Result<ReorderDecision, RtpError> {
         let seq = packet.header.sequence_number;
         let size = packet.encoded_len();
         if self
@@ -545,7 +653,7 @@ impl RtpTrivialSequencer {
             self.expected_seq = seq;
             self.retained_bytes += size;
             self.pending.insert(0, SequencerSlot::Packet(packet));
-            return Ok(true);
+            return Ok(ReorderDecision::Accepted);
         }
 
         let delta = seq.wrapping_sub(self.expected_seq) as i16;
@@ -560,7 +668,7 @@ impl RtpTrivialSequencer {
             }
             self.retained_bytes += size;
             self.pending.insert(0, SequencerSlot::Packet(packet));
-            return Ok(true);
+            return Ok(ReorderDecision::Accepted);
         }
 
         if (delta.unsigned_abs() as usize) > max_window {
@@ -569,21 +677,21 @@ impl RtpTrivialSequencer {
             self.expected_seq = seq;
             self.retained_bytes += size;
             self.pending.insert(0, SequencerSlot::Packet(packet));
-            return Ok(true);
+            return Ok(ReorderDecision::Resynchronized);
         }
 
         if delta < 0 {
             // Duplicate or late packet behind `expected_seq`; ignore to preserve downstream order.
-            return Ok(false);
+            return Ok(ReorderDecision::BehindWindow);
         }
 
         let offset = delta as u16;
         if matches!(self.pending.get(&offset), Some(SequencerSlot::Packet(_))) {
-            return Ok(false);
+            return Ok(ReorderDecision::AlreadyBuffered);
         }
         self.retained_bytes += size;
         self.pending.insert(offset, SequencerSlot::Packet(packet));
-        Ok(true)
+        Ok(ReorderDecision::Accepted)
     }
 
     /// End a finite recording. Emit the initial window and the packets
@@ -621,7 +729,7 @@ impl RtpTrivialSequencer {
 mod tests {
     use super::*;
     use crate::header::RtpHeaderBuilder;
-    use tokio_util::bytes::Bytes;
+    use bytes::Bytes;
 
     fn pkt(seq: u16) -> RtpTrivialPacket {
         let hdr = RtpHeaderBuilder::new(Default::default())
@@ -629,6 +737,61 @@ mod tests {
             .timestamp(seq as u32 * 3000)
             .build();
         RtpTrivialPacket::new(hdr, Bytes::from_static(&[0xAA]))
+    }
+
+    #[test]
+    fn packet_origins_stay_local_bounded_and_immutable_across_aggregate_clones() {
+        use wire_codec::{WireDecode, WireEncode};
+
+        let mut original = pkt(10);
+        let raw = original.encode_to_bytes().unwrap();
+        original.header.origins = PacketOrigins::single(80);
+        assert_eq!(original.encode_to_bytes().unwrap(), raw);
+        assert!(
+            RtpTrivialPacket::decode_exact(raw)
+                .unwrap()
+                .header
+                .origins
+                .units()
+                .is_empty()
+        );
+        let mut joined = original.header.origins.clone();
+        joined.append(&original.header.origins);
+        joined.append(&PacketOrigins::single(70));
+        let frozen = joined.clone();
+        joined.append(&PacketOrigins::single(90));
+        assert_eq!(frozen.units(), &[80, 70]);
+        assert_eq!(joined.units(), &[80, 70, 90]);
+        joined.append(&PacketOrigins::default());
+        joined.append(&PacketOrigins::single(91));
+        assert!(joined.units().is_empty());
+        let mut bounded = PacketOrigins::single(0);
+        for unit in 1..MAX_ACCESS_UNIT_PACKETS {
+            bounded.append(&PacketOrigins::single(unit as u64));
+        }
+        assert_eq!(bounded.units().len(), MAX_ACCESS_UNIT_PACKETS);
+        bounded.append(&PacketOrigins::single(u64::MAX));
+        assert!(bounded.units().is_empty());
+    }
+
+    #[test]
+    fn rtp_receive_window_reports_the_committed_branch() {
+        use ReorderDecision::{Accepted, AlreadyBuffered, BehindWindow, Resynchronized};
+        let mut order = RtpTrivialSequencer::new_realtime(16);
+        for (seq, expected) in [
+            (10, Accepted),
+            (12, Accepted),
+            (12, AlreadyBuffered),
+            (11, Accepted),
+            (11, BehindWindow),
+            (2000, Resynchronized),
+        ] {
+            assert_eq!(
+                order.enqueue_with_reserved_bytes(pkt(seq), 0).unwrap(),
+                expected
+            );
+            let _ = order.try_dump();
+        }
     }
 
     #[test]
@@ -662,13 +825,19 @@ mod tests {
     fn decoding_backlog_shares_the_reorder_byte_limit() {
         let mut seq = RtpTrivialSequencer::new_realtime(8);
         let reserved = RtpTrivialSequencer::MAX_REORDER_BYTES - pkt(1).encoded_len();
-        assert!(seq.enqueue_with_reserved_bytes(pkt(1), reserved).unwrap());
+        assert_eq!(
+            seq.enqueue_with_reserved_bytes(pkt(1), reserved).unwrap(),
+            ReorderDecision::Accepted
+        );
         assert!(matches!(
             seq.enqueue_with_reserved_bytes(pkt(2), reserved),
             Err(RtpError::ReorderCapacity)
         ));
         assert_eq!(seq.try_dump().len(), 1);
-        assert!(seq.enqueue_with_reserved_bytes(pkt(2), reserved).unwrap());
+        assert_eq!(
+            seq.enqueue_with_reserved_bytes(pkt(2), reserved).unwrap(),
+            ReorderDecision::Accepted
+        );
         assert_eq!(seq.try_dump()[0].header.sequence_number, 2);
     }
 

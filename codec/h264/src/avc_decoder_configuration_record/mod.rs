@@ -72,6 +72,7 @@ impl ParameterSetInAvcDecoderConfigurationRecord<Pps> {
 )]
 #[wire_transient(
     nalu_length,
+    quantity = PayloadBytes,
     unit = "bytes",
     doc = "Length of a parameter-set NAL unit, encoded as a fixed 16-bit integer."
 )]
@@ -80,7 +81,8 @@ impl ParameterSetInAvcDecoderConfigurationRecord<Pps> {
     doc = "Raw NAL unit bytes of one sequence parameter set extension, sized by the preceding 16-bit length."
 )]
 pub struct SpsExtRelated {
-    /// Chroma subsampling format indicator (0 = monochrome, 1 = 4:2:0, 2 = 4:2:2, 3 = 4:4:4).
+    /// Two-bit chroma format indicator using the SPS chroma_format_idc code points.
+    #[wire(values = ChromaFormatIdc)]
     pub chroma_format_idc: ChromaFormatIdc,
     /// Luma sample bit depth minus 8, encoded in 3 bits (actual luma bit depth is value + 8).
     bit_depth_luma_minus8: u8,
@@ -159,6 +161,7 @@ impl SpsExtRelated {
 )]
 #[wire_transient(
     nalu_length,
+    quantity = PayloadBytes,
     unit = "bytes",
     doc = "Length of a parameter-set NAL unit, encoded as a fixed 16-bit integer."
 )]
@@ -320,7 +323,7 @@ impl TryFrom<(&Sps, &Pps)> for AvcDecoderConfigurationRecord {
 
 #[cfg(test)]
 mod tests {
-    use tokio_util::bytes::Bytes;
+    use bytes::Bytes;
     use wire_codec::{NodeStatus, WireCodecError, WireDecode, WireEncode, WireInspect};
 
     use super::*;
@@ -474,8 +477,67 @@ mod tests {
         assert_eq!(decoded.encode_to_bytes().unwrap(), wire);
     }
 
+    const CHROMA_PATH: &str = "sps_ext_related.chroma_format_byte.chroma_format_idc";
+
+    #[test]
+    fn avcc_chroma_format_uses_sps_values_at_the_packed_wire_bits() {
+        use ChromaFormatIdc::*;
+        use wire_codec::{BitHit, BitPos, InspectLabel, RefOrigin, RefRole, ValueKey};
+
+        // High 4:4:4 Predictive profile with empty SPS and PPS arrays.
+        for (packed, expected) in [
+            (0xfc, Monochrome),
+            (0xfd, Chroma420),
+            (0xfe, Chroma422),
+            (0xff, Chroma444),
+        ] {
+            let data = [1, 244, 0, 31, 0xff, 0xe0, 0, packed, 0xf8, 0xf8, 0];
+            let plain = AvcDecoderConfigurationRecord::decode_exact(&data[..]).unwrap();
+            let report = AvcDecoderConfigurationRecord::inspect_slice(&data);
+            for record in [plain, report.parsed.unwrap()] {
+                assert_eq!(
+                    record.sps_ext_related.as_ref().unwrap().chroma_format_idc,
+                    expected
+                );
+                assert_eq!(record.encode_to_bytes().unwrap().as_ref(), &data);
+            }
+
+            let node = report.tree.find_by_path(CHROMA_PATH).unwrap();
+            assert_eq!(node.span.start, BitPos::new(7, 6));
+            assert_eq!(node.span.end, BitPos::new(8, 0));
+            assert_eq!(node.span.effective_bits, 2);
+            assert_eq!(&data[node.span.byte_range()], &[packed]);
+            for bit in [6, 7] {
+                assert_eq!(
+                    report.tree.node_at_bit(BitPos::new(7, bit)),
+                    BitHit::Node(node.id)
+                );
+            }
+            assert_eq!(node.value_info(), expected.value_info());
+            assert_eq!(
+                node.value_info().unwrap().key,
+                ValueKey::Exact(u64::from(packed & 3))
+            );
+            let semantics = node.semantics();
+            assert!(semantics.sources().any(|(origin, source)| {
+                origin == RefOrigin::Schema
+                    && *source
+                        == media_standards::ISO_14496_15_2022
+                            .reference(RefRole::Syntax, Some("5.3.3.1"))
+            }));
+            assert!(semantics.sources().any(|(origin, source)| {
+                origin == RefOrigin::Table
+                    && *source
+                        == media_standards::H264_V15
+                            .reference(RefRole::ValueTable, Some("Table 6-1"))
+            }));
+        }
+    }
+
     #[test]
     fn high_profile_tail_truncation_and_non_high_profile_encode_validation() {
+        use wire_codec::InspectLabel;
+
         let full_wire: &[u8] = &[
             0x01, 0x64, 0x00, 0x1f, 0xff, 0xe0, 0x00, // High profile (100), 0 SPS, 0 PPS
             0xfd, 0xf8, 0xf8, 0x00, // 4-byte SpsExtRelated
@@ -487,6 +549,7 @@ mod tests {
         assert!(decoded.sps_ext_related.is_none());
         let report_ok = AvcDecoderConfigurationRecord::inspect_bytes(omitted);
         assert!(report_ok.is_ok());
+        assert!(report_ok.tree.find_by_path(CHROMA_PATH).is_none());
 
         // 1..=3 trailing bytes -> enters SpsExtRelated::decode_wire and fails with UnexpectedEof.
         for tail_len in 1..=3 {
@@ -500,7 +563,12 @@ mod tests {
                 "expected UnexpectedEof for tail_len={tail_len}, got {err:?}"
             );
             let report = AvcDecoderConfigurationRecord::inspect_bytes(truncated);
-            assert!(report.parsed.is_err());
+            assert!(matches!(
+                report.parsed,
+                Err(H264CodecError::Wire(WireCodecError::UnexpectedEof { .. }))
+            ));
+            let chroma = report.tree.find_by_path(CHROMA_PATH).unwrap();
+            assert_eq!(chroma.value_info(), ChromaFormatIdc::Chroma420.value_info());
             assert!(
                 report
                     .tree
@@ -524,7 +592,7 @@ mod tests {
 
     #[test]
     fn avcc_encode_failure_preserves_caller_buffer_prefix() {
-        use tokio_util::bytes::BytesMut;
+        use bytes::BytesMut;
         use wire_codec::ByteWriter;
 
         use crate::sps_ext::AuxFormatIdcRelated;

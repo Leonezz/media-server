@@ -24,7 +24,7 @@ use rtp_session::{
 };
 use stream_center::gop::MediaFrame;
 use wire_codec::{WireDecode, WireEncode};
-use yams_diagnostics::{Diagnostic, FailureCount, log_failure};
+use yams_diagnostics::{Diagnostic, FailureCount};
 
 use super::{WebRtcPeerEngine, WebRtcPeerEvent, tracks::InboundVideoLayer};
 use crate::{
@@ -67,6 +67,7 @@ fn depacketize(
     packet: RtpTrivialPacket,
     failures: &mut FailureCount,
     video_layer: Option<usize>,
+    diagnostics: &mut super::PeerDiagnostics,
 ) -> Depacketized {
     let sequence = packet.header.sequence_number;
     let ssrc = packet.header.ssrc;
@@ -76,19 +77,16 @@ fn depacketize(
     if let Err(error) = &result
         && let Some(count) = failures.record()
     {
-        log_failure!(
-            DEBUG,
-            "whip.depacketize",
-            error,
-            error.diagnostic_or("rtp.rejected"),
-            "WHIP depacketizer rejected a packet",
-            ssrc = ssrc,
-            pt = pt,
-            trigger_sequence = sequence,
-            trigger_timestamp = timestamp,
-            video_layer = video_layer,
-            count = count
-        );
+        diagnostics.push(super::PeerDiagnostic::Depacketize {
+            report: yams_diagnostics::DiagnosticReport::capture(error)
+                .with_fallback(error.diagnostic_or("rtp.rejected")),
+            ssrc,
+            pt,
+            trigger_sequence: sequence,
+            trigger_timestamp: timestamp,
+            video_layer,
+            count,
+        });
     }
     Depacketized {
         ready: sequencer.try_dump(),
@@ -250,6 +248,7 @@ impl WhipIngress {
         now: Instant,
         packet: RtpTrivialPacket,
         events: &mut VecDeque<WebRtcPeerEvent>,
+        diagnostics: &mut super::PeerDiagnostics,
     ) {
         let ssrc = packet.header.ssrc;
         let (clock, ready) = if let Some((sequencer, clock)) = self
@@ -259,7 +258,14 @@ impl WhipIngress {
         {
             (
                 clock,
-                depacketize(sequencer.as_mut(), packet, &mut self.rejected_audio, None).ready,
+                depacketize(
+                    sequencer.as_mut(),
+                    packet,
+                    &mut self.rejected_audio,
+                    None,
+                    diagnostics,
+                )
+                .ready,
             )
         } else {
             // A padding probe or a corrupt first packet must not set the media
@@ -278,8 +284,14 @@ impl WhipIngress {
                 }
                 _ => Box::new(RtpOpusSequencer::new(256, 1)),
             };
-            let ready =
-                depacketize(sequencer.as_mut(), packet, &mut self.rejected_audio, None).ready;
+            let ready = depacketize(
+                sequencer.as_mut(),
+                packet,
+                &mut self.rejected_audio,
+                None,
+                diagnostics,
+            )
+            .ready;
             let Some(first) = ready.first() else {
                 return;
             };
@@ -306,6 +318,7 @@ impl WhipIngress {
         now: Instant,
         packet: RtpTrivialPacket,
         events: &mut VecDeque<WebRtcPeerEvent>,
+        diagnostics: &mut super::PeerDiagnostics,
     ) {
         let Some((_, seq)) = self.dtmf.as_mut() else {
             return;
@@ -314,14 +327,11 @@ impl WhipIngress {
             && packet.header.ssrc != expected_ssrc
         {
             if let Some(count) = self.rejected_audio.record() {
-                tracing::debug!(
-                    operation = "whip.dtmf",
-                    code = "rtp.ssrc_mismatch",
-                    ssrc = packet.header.ssrc,
+                diagnostics.push(super::PeerDiagnostic::DtmfSsrc {
+                    ssrc: packet.header.ssrc,
                     expected_ssrc,
                     count,
-                    "WHIP rejected RFC 4733 DTMF packet with mismatched SSRC"
-                );
+                });
             }
             return;
         }
@@ -337,14 +347,11 @@ impl WhipIngress {
             Ok(None) => {}
             Err(error) => {
                 if let Some(count) = self.rejected_audio.record() {
-                    log_failure!(
-                        DEBUG,
-                        "whip.dtmf",
-                        &error,
-                        error.diagnostic_or("rtp.dtmf"),
-                        "WHIP rejected invalid RFC 4733 DTMF packet",
-                        count = count
-                    );
+                    diagnostics.push(super::PeerDiagnostic::Dtmf {
+                        report: yams_diagnostics::DiagnosticReport::capture(&error)
+                            .with_fallback(error.diagnostic_or("rtp.dtmf")),
+                        count,
+                    });
                 }
             }
         }
@@ -386,6 +393,18 @@ impl WebRtcPeerEngine {
         }
     }
 
+    fn negotiated_rid_index(&self, rid: &str) -> Option<usize> {
+        // Internal names ("main" or SIM fallback labels) are not wire RIDs.
+        let video = self.negotiated.video.as_ref()?;
+        if !video.rids.iter().any(|declared| declared.id == rid) {
+            return None;
+        }
+        self.ingress
+            .video_layers
+            .iter()
+            .position(|layer| layer.layer_id.as_deref() == Some(rid))
+    }
+
     fn resolve_rtx_layer_index(
         &mut self,
         ssrc: u32,
@@ -398,11 +417,12 @@ impl WebRtcPeerEngine {
             .iter()
             .position(|l| l.rtx_ssrc == Some(ssrc))
         {
-            return Some(idx);
+            return repaired_rid
+                .is_none_or(|rid| self.negotiated_rid_index(rid) == Some(idx))
+                .then_some(idx);
         }
-        if let Some(rid) = repaired_rid
-            && let Some(idx) = self.ingress.video_layers.iter().position(|l| l.rid == rid)
-        {
+        if let Some(rid) = repaired_rid {
+            let idx = self.negotiated_rid_index(rid)?;
             let local_rx_ssrc = self.ingress.video_layers[idx].local_rx_ssrc;
             self.ingress.video_layers[idx].rtx_ssrc = Some(ssrc);
             self.mux_engine
@@ -442,33 +462,23 @@ impl WebRtcPeerEngine {
         Some(idx)
     }
 
-    fn resolve_primary_layer_index(&mut self, ssrc: u32, rid_ext: Option<&str>) -> Option<usize> {
+    pub(super) fn resolve_primary_layer_index(
+        &mut self,
+        ssrc: u32,
+        rid_ext: Option<&str>,
+    ) -> Option<usize> {
         if let Some(idx) = self
             .ingress
             .video_layers
             .iter()
             .position(|l| l.primary_ssrc == Some(ssrc))
         {
-            return Some(idx);
+            return rid_ext
+                .is_none_or(|rid| self.negotiated_rid_index(rid) == Some(idx))
+                .then_some(idx);
         }
         if let Some(rid) = rid_ext {
-            if let Some(idx) = self.ingress.video_layers.iter().position(|l| l.rid == rid) {
-                return self.bind_primary(idx, ssrc);
-            }
-            if let Some(ref v) = self.negotiated.video {
-                let new_idx = self.ingress.video_layers.len();
-
-                self.ingress.video_layers.push(InboundVideoLayer::register(
-                    &mut self.mux_engine,
-                    v,
-                    new_idx,
-                    Some(rid.to_owned()),
-                    Some(ssrc),
-                    None,
-                    self.ingress.has_video_fec,
-                ));
-                return Some(new_idx);
-            }
+            return self.bind_primary(self.negotiated_rid_index(rid)?, ssrc);
         }
         if self.ingress.video_layers.len() == 1 && self.ingress.video_layers[0].layer_id.is_none() {
             return self.bind_primary(0, ssrc);
@@ -537,17 +547,14 @@ impl WebRtcPeerEngine {
                 Ok(fec) => fec,
                 Err(error) => {
                     if let Some(count) = self.ingress.fec_failures.record() {
-                        log_failure!(
-                            WARN,
-                            "whip.fec",
-                            &error,
-                            error.diagnostic_or("rtp.fec_packet"),
-                            "WHIP dropped malformed FlexFEC packet",
-                            ssrc = pkt.header.ssrc,
-                            pt = pt,
-                            sequence = pkt.header.sequence_number,
-                            count = count
-                        );
+                        self.diagnostics.push(super::PeerDiagnostic::FlexFec {
+                            report: yams_diagnostics::DiagnosticReport::capture(&error)
+                                .with_fallback(error.diagnostic_or("rtp.fec_packet")),
+                            ssrc: pkt.header.ssrc,
+                            pt,
+                            sequence: pkt.header.sequence_number,
+                            count,
+                        });
                     }
                     return;
                 }
@@ -565,15 +572,13 @@ impl WebRtcPeerEngine {
                     .iter()
                     .any(|l| l.primary_ssrc.is_some());
                 if any_bound && let Some(count) = self.ingress.fec_failures.record() {
-                    tracing::warn!(
-                        operation = "whip.fec",
-                        code = "rtp.fec_unknown_ssrc",
-                        protected_ssrc,
-                        pt,
-                        sequence = pkt.header.sequence_number,
-                        count,
-                        "WHIP dropped FlexFEC packet for unknown media SSRC"
-                    );
+                    self.diagnostics
+                        .push(super::PeerDiagnostic::UnknownMediaSsrc {
+                            protected_ssrc,
+                            pt,
+                            sequence: pkt.header.sequence_number,
+                            count,
+                        });
                 }
                 return;
             };
@@ -597,18 +602,16 @@ impl WebRtcPeerEngine {
                 }
                 Err(error) => {
                     if let Some(count) = self.ingress.fec_failures.record() {
-                        log_failure!(
-                            WARN,
-                            "whip.fec",
-                            &error,
-                            error.diagnostic_or("rtp.fec_packet"),
-                            "WHIP rejected FlexFEC packet",
-                            ssrc = pkt.header.ssrc,
-                            protected_ssrc = protected_ssrc,
-                            pt = pt,
-                            sequence = pkt.header.sequence_number,
-                            count = count
-                        );
+                        self.diagnostics
+                            .push(super::PeerDiagnostic::RejectedFlexFec {
+                                report: yams_diagnostics::DiagnosticReport::capture(&error)
+                                    .with_fallback(error.diagnostic_or("rtp.fec_packet")),
+                                ssrc: pkt.header.ssrc,
+                                protected_ssrc,
+                                pt,
+                                sequence: pkt.header.sequence_number,
+                                count,
+                            });
                     }
                 }
             }
@@ -628,22 +631,27 @@ impl WebRtcPeerEngine {
                 .iter()
                 .position(|l| l.primary_ssrc == Some(pkt.header.ssrc))
             {
-                Some(idx) => idx,
+                Some(idx) => {
+                    if header_rid
+                        .as_deref()
+                        .is_some_and(|rid| self.negotiated_rid_index(rid) != Some(idx))
+                    {
+                        return;
+                    }
+                    idx
+                }
                 None => {
                     // Validate RED syntax before binding an unknown SSRC to a layer.
                     if let Err(error) = unwrap_red_packet(&pkt) {
                         if let Some(count) = self.ingress.fec_failures.record() {
-                            log_failure!(
-                                WARN,
-                                "whip.fec",
-                                &error,
-                                error.diagnostic_or("rtp.fec_packet"),
-                                "WHIP dropped malformed video RED packet",
-                                ssrc = pkt.header.ssrc,
-                                pt = pt,
-                                sequence = pkt.header.sequence_number,
-                                count = count
-                            );
+                            self.diagnostics.push(super::PeerDiagnostic::VideoRed {
+                                report: yams_diagnostics::DiagnosticReport::capture(&error)
+                                    .with_fallback(error.diagnostic_or("rtp.fec_packet")),
+                                ssrc: pkt.header.ssrc,
+                                pt,
+                                sequence: pkt.header.sequence_number,
+                                count,
+                            });
                         }
                         return;
                     }
@@ -685,17 +693,14 @@ impl WebRtcPeerEngine {
                 }
                 Err(error) => {
                     if let Some(count) = self.ingress.fec_failures.record() {
-                        log_failure!(
-                            WARN,
-                            "whip.fec",
-                            &error,
-                            error.diagnostic_or("rtp.fec_packet"),
-                            "WHIP dropped malformed video RED/ULPFEC packet",
-                            ssrc = pkt.header.ssrc,
-                            pt = pt,
-                            sequence = pkt.header.sequence_number,
-                            count = count
-                        );
+                        self.diagnostics.push(super::PeerDiagnostic::Ulpfec {
+                            report: yams_diagnostics::DiagnosticReport::capture(&error)
+                                .with_fallback(error.diagnostic_or("rtp.fec_packet")),
+                            ssrc: pkt.header.ssrc,
+                            pt,
+                            sequence: pkt.header.sequence_number,
+                            count,
+                        });
                     }
                     return;
                 }
@@ -714,17 +719,15 @@ impl WebRtcPeerEngine {
                 Ok(out) => out,
                 Err(error) => {
                     if let Some(count) = self.ingress.fec_failures.record() {
-                        log_failure!(
-                            WARN,
-                            "whip.fec",
-                            &error,
-                            error.diagnostic_or("rtp.fec_packet"),
-                            "WHIP dropped malformed audio RED packet",
-                            ssrc = pkt.header.ssrc,
-                            pt = pkt.header.payload_type(),
-                            sequence = pkt.header.sequence_number,
-                            count = count
-                        );
+                        self.diagnostics
+                            .push(super::PeerDiagnostic::AudioRedPacket {
+                                report: yams_diagnostics::DiagnosticReport::capture(&error)
+                                    .with_fallback(error.diagnostic_or("rtp.fec_packet")),
+                                ssrc: pkt.header.ssrc,
+                                pt: pkt.header.payload_type(),
+                                sequence: pkt.header.sequence_number,
+                                count,
+                            });
                     }
                     return;
                 }
@@ -743,12 +746,14 @@ impl WebRtcPeerEngine {
                     self.obs.on_fec_recovered(count);
                 }
                 for rec in recovered {
-                    self.ingress.receive_audio(now, rec, &mut self.events);
+                    self.ingress
+                        .receive_audio(now, rec, &mut self.events, &mut self.diagnostics);
                 }
                 if let Some(prim) = primary {
                     self.mux_engine
                         .record_remote_rtp_for_receiver(local_a_ssrc, &prim, now);
-                    self.ingress.receive_audio(now, prim, &mut self.events);
+                    self.ingress
+                        .receive_audio(now, prim, &mut self.events, &mut self.diagnostics);
                 }
             }
             return;
@@ -865,18 +870,20 @@ impl WebRtcPeerEngine {
             }
             self.push_layer_rtp_packet(now, layer_idx, pkt);
         } else if is_dtmf {
-            self.ingress.receive_dtmf(now, pkt, &mut self.events);
+            self.ingress
+                .receive_dtmf(now, pkt, &mut self.events, &mut self.diagnostics);
         } else if is_audio
             && let Some(local_a_ssrc) = self.negotiated.audio.as_ref().map(|a| a.ssrc)
         {
             self.mux_engine
                 .record_remote_rtp_for_receiver(local_a_ssrc, &pkt, now);
-            self.ingress.receive_audio(now, pkt, &mut self.events);
+            self.ingress
+                .receive_audio(now, pkt, &mut self.events, &mut self.diagnostics);
         }
     }
 
     fn push_layer_rtp_packet(&mut self, now: Instant, layer_idx: usize, pkt: RtpTrivialPacket) {
-        let ordered = self.ingress.video_layers[layer_idx].enqueue(now, pkt);
+        let ordered = self.ingress.video_layers[layer_idx].enqueue(now, pkt, &mut self.diagnostics);
         self.feed_layer_sequencer(now, layer_idx, ordered);
     }
 
@@ -904,6 +911,7 @@ impl WebRtcPeerEngine {
                     pkt,
                     &mut layer.rejected_packets,
                     Some(layer_idx),
+                    &mut self.diagnostics,
                 );
                 layer.first_fragment = (pending && !drain.rejected).then_some((timestamp, started));
                 (drain.ready, started)
@@ -920,16 +928,13 @@ impl WebRtcPeerEngine {
                         if let Some(count) =
                             self.ingress.video_layers[layer_idx].rejected_units.record()
                         {
-                            log_failure!(
-                                WARN,
-                                "whip.read_configuration",
-                                &error,
-                                error.diagnostic_or("rtp.configuration"),
-                                "WHIP discarded an access unit with invalid video configuration",
-                                video_layer = layer_idx,
-                                rtp_timestamp = item.rtp_timestamp(),
-                                count = count
-                            );
+                            self.diagnostics.push(super::PeerDiagnostic::Configuration {
+                                report: yams_diagnostics::DiagnosticReport::capture(&error)
+                                    .with_fallback(error.diagnostic_or("rtp.configuration")),
+                                video_layer: layer_idx,
+                                rtp_timestamp: item.rtp_timestamp(),
+                                count,
+                            });
                         }
                         continue;
                     }
@@ -982,7 +987,7 @@ mod tests {
             .with_max_level(tracing::Level::DEBUG)
             .with_writer(logs.writer())
             .finish();
-        let _guard = tracing::subscriber::set_default(subscriber);
+        let _guard = yams_diagnostics::testing::set_default!(subscriber);
         let now = Instant::now();
         let mut ingress = WhipIngress {
             video_layers: vec![],
@@ -1002,6 +1007,7 @@ mod tests {
             initial_remb_sent: false,
         };
         let mut events = VecDeque::new();
+        let mut diagnostics = crate::engine::PeerDiagnostics::default();
         let packet = |ssrc, sequence, timestamp, payload| {
             RtpTrivialPacket::new(
                 RtpHeaderBuilder::new(111u8.try_into().unwrap())
@@ -1012,18 +1018,44 @@ mod tests {
                 Bytes::from_static(payload),
             )
         };
-        ingress.receive_audio(now, packet(42, 1, 48_000, &[0x03]), &mut events);
-        ingress.receive_audio(now, packet(42, 2, 48_960, &[]), &mut events);
+        ingress.receive_audio(
+            now,
+            packet(42, 1, 48_000, &[0x03]),
+            &mut events,
+            &mut diagnostics,
+        );
+        ingress.receive_audio(
+            now,
+            packet(42, 2, 48_960, &[]),
+            &mut events,
+            &mut diagnostics,
+        );
         assert!(ingress.session_media_epoch.is_none());
         assert!(events.is_empty());
-        ingress.receive_audio(now, packet(42, 8, 0, &[0xfc, 1]), &mut events);
-        ingress.receive_audio(now, packet(7, 1, 48_000, &[0x03]), &mut events);
+        ingress.receive_audio(
+            now,
+            packet(42, 8, 0, &[0xfc, 1]),
+            &mut events,
+            &mut diagnostics,
+        );
+        ingress.receive_audio(
+            now,
+            packet(7, 1, 48_000, &[0x03]),
+            &mut events,
+            &mut diagnostics,
+        );
         assert_eq!(ingress.remote_audio_ssrc, Some(42));
-        ingress.receive_audio(now, packet(42, 9, 960, &[0xfc, 2]), &mut events);
+        ingress.receive_audio(
+            now,
+            packet(42, 9, 960, &[0xfc, 2]),
+            &mut events,
+            &mut diagnostics,
+        );
         ingress.receive_audio(
             now + std::time::Duration::from_millis(55),
             packet(7, 2, 59_000, &[0xfc, 3]),
             &mut events,
+            &mut diagnostics,
         );
         assert_eq!(ingress.remote_audio_ssrc, Some(7));
         let pts: Vec<_> = events
@@ -1037,6 +1069,8 @@ mod tests {
             .collect();
         assert_eq!(pts, [0, 20_000_000, 55_000_000]);
         assert_eq!(ingress.rejected_audio.total(), 2);
+        assert!(!logs.contents().contains("whip.depacketize"));
+        crate::session::report_peer_diagnostics(&mut diagnostics);
         let output = logs.contents();
         assert_eq!(output.matches("whip.depacketize").count(), 2, "{output}");
         for expected in [
@@ -1067,16 +1101,28 @@ mod tests {
                 Bytes::from_static(payload),
             )
         };
+        let mut diagnostics = crate::engine::PeerDiagnostics::default();
         let bad = packet(5, &[0x80]);
         let good = packet(6, &[0x10, 0x31, 0, 0, 0x55]);
         assert!(
-            depacketize(&mut sequencer, bad, &mut failures, Some(0))
-                .ready
-                .is_empty()
+            depacketize(
+                &mut sequencer,
+                bad,
+                &mut failures,
+                Some(0),
+                &mut diagnostics
+            )
+            .ready
+            .is_empty()
         );
         assert_eq!(failures.total(), 0);
-        let Depacketized { ready, rejected } =
-            depacketize(&mut sequencer, good, &mut failures, Some(0));
+        let Depacketized { ready, rejected } = depacketize(
+            &mut sequencer,
+            good,
+            &mut failures,
+            Some(0),
+            &mut diagnostics,
+        );
         assert!(rejected);
         assert_eq!(failures.total(), 1);
         assert_eq!(ready.len(), 1);
@@ -1115,7 +1161,7 @@ mod tests {
             .with_max_level(tracing::Level::WARN)
             .with_writer(logs.writer())
             .finish();
-        let _guard = tracing::subscriber::set_default(subscriber);
+        let _guard = yams_diagnostics::testing::set_default!(subscriber);
 
         let vp8_key = |tag: u8| {
             Bytes::from(vec![
@@ -1327,6 +1373,8 @@ mod tests {
                 recovered_by_layer.contains(&(Some("h".into()), 0x22)),
                 "layer h failed to recover exact payload (flex={use_flex}): {recovered_by_layer:?}"
             );
+
+            crate::session::report_peer_diagnostics(engine.diagnostics());
 
             // Verify zero double-counting: 1 parity packet rx and 1 repaired packet per layer!
             for layer in &engine.ingress.video_layers {

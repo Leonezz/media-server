@@ -1,4 +1,4 @@
-use std::collections::HashMap;
+use std::{borrow::Cow, collections::HashMap};
 
 use serde::{Deserialize, Serialize};
 
@@ -7,10 +7,9 @@ use codec_common::{
     video::VideoConfig,
 };
 use observability::StallStats;
-use stream_types::EndpointInfo;
+use stream_types::{EndpointInfo, SubscriptionId};
 
 use crate::{
-    events::SubscriptionId,
     metadata::StreamMetadata,
     stream_source::{PlayProtocol, PublishProtocol, SubscribeHandler},
 };
@@ -63,7 +62,7 @@ impl StreamTopologySnapshot {
                 let backlog = cap.saturating_sub(h.data_sender.capacity());
                 SubscriberEndpointSnapshot {
                     subscribe_id: h.id.to_string(),
-                    protocol: play_protocol_label(&h.play_protocol).to_owned(),
+                    protocol: play_protocol_label(&h.play_protocol).into_owned(),
                     session_id: h.endpoint.session_id.clone(),
                     peer_addr: h.endpoint.peer_addr.map(|a| a.to_string()),
                     video_frames_sent: h.stat.video_frames_sent,
@@ -83,7 +82,7 @@ impl StreamTopologySnapshot {
 
         Self {
             publisher: PublisherEndpointSnapshot {
-                protocol: publish_protocol_label(pub_proto).to_owned(),
+                protocol: publish_protocol_label(pub_proto).into_owned(),
                 session_id: pub_ep.session_id.clone(),
                 peer_addr: pub_ep.peer_addr.map(|a| a.to_string()),
             },
@@ -92,8 +91,8 @@ impl StreamTopologySnapshot {
     }
 }
 
-pub fn publish_protocol_label(p: &PublishProtocol) -> &str {
-    match p {
+pub fn publish_protocol_label(p: &PublishProtocol) -> Cow<'_, str> {
+    Cow::Borrowed(match p {
         PublishProtocol::RTMP => "rtmp",
         PublishProtocol::RTSP => "rtsp",
         PublishProtocol::WebRTC => "webrtc",
@@ -102,12 +101,15 @@ pub fn publish_protocol_label(p: &PublishProtocol) -> &str {
         PublishProtocol::SRT => "srt",
         PublishProtocol::RIST => "rist",
         PublishProtocol::Gb28181 => "gb28181",
+        PublishProtocol::Relay(session) => {
+            return Cow::Owned(format!("relay-{}", session.protocol.as_str()));
+        }
         PublishProtocol::Custom(s) => s.as_str(),
-    }
+    })
 }
 
-pub fn play_protocol_label(p: &PlayProtocol) -> &str {
-    match p {
+pub fn play_protocol_label(p: &PlayProtocol) -> Cow<'_, str> {
+    Cow::Borrowed(match p {
         PlayProtocol::RTMP => "rtmp",
         PlayProtocol::HTTPFLV => "httpflv",
         PlayProtocol::HTTPFMP4 => "httpfmp4",
@@ -117,8 +119,11 @@ pub fn play_protocol_label(p: &PlayProtocol) -> &str {
         PlayProtocol::MoQ => "moq",
         PlayProtocol::SRT => "srt",
         PlayProtocol::RIST => "rist",
+        PlayProtocol::Relay(session) => {
+            return Cow::Owned(format!("relay-{}", session.protocol.as_str()));
+        }
         PlayProtocol::Custom(s) => s.as_str(),
-    }
+    })
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -227,7 +232,7 @@ impl VideoConfigSnapshot {
                 let vps_present = Some(hevc_cfg.has_vps());
                 let pps_present = hevc_cfg.has_pps();
                 if let Some(sps) = &hevc_cfg.sps {
-                    let ptl = &sps.profile_tier_level;
+                    let ptl = &sps.profile_tier_level.general;
                     Self {
                         codec: "HEVC".to_owned(),
                         profile_idc: ptl.general_profile_idc.as_u8(),
@@ -296,6 +301,53 @@ impl VideoConfigSnapshot {
                         pps_present,
                         update_count,
                     }
+                }
+            }
+            VideoConfig::Vvc(vvc) => {
+                let sps = &vvc.sequence().prefix;
+                let ptl = sps.profile_tier_level.as_deref();
+                Self {
+                    codec: "VVC".to_owned(),
+                    profile_idc: ptl.map_or(0, |p| p.general_profile_idc),
+                    profile_name: ptl.map_or_else(String::new, |p| {
+                        format!("Profile {}", p.general_profile_idc)
+                    }),
+                    level_idc: ptl.map_or(0, |p| p.general_level_idc),
+                    level_label: None,
+                    tier: ptl.map(|p| if p.general_tier_flag { "High" } else { "Main" }.to_owned()),
+                    chroma_format: Some(format!("{:?}", sps.sps_chroma_format_idc)),
+                    bit_depth_luma: sps
+                        .sample_format
+                        .as_ref()
+                        .map_or(0, |f| 8 + f.sps_bitdepth_minus8),
+                    width: u64::from(vvc.width()),
+                    height: u64::from(vvc.height()),
+                    fps_from_sps: None,
+                    sps_bits: 0,
+                    vps_present: Some(vvc.vps().is_some()),
+                    pps_present: true,
+                    update_count,
+                }
+            }
+            VideoConfig::Av2(av2) => {
+                let seq = &av2.syntax().prefix;
+                Self {
+                    codec: "AV2".to_owned(),
+                    profile_idc: seq.seq_profile_idc.as_u8(),
+                    profile_name: format!("{:?}", seq.seq_profile_idc),
+                    level_idc: seq.seq_level_idx.as_u8(),
+                    level_label: None,
+                    tier: Some(if seq.seq_tier { "High" } else { "Main" }.to_owned()),
+                    chroma_format: Some(format!("{:?}", seq.chroma_format_idc)),
+                    bit_depth_luma: seq.bit_depth(),
+                    // The sequence declares maxima. Output size is frame-dependent.
+                    width: 0,
+                    height: 0,
+                    fps_from_sps: None,
+                    sps_bits: 0,
+                    vps_present: None,
+                    pps_present: false,
+                    update_count,
                 }
             }
             VideoConfig::Av1(av1) => {

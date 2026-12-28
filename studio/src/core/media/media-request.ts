@@ -1,3 +1,4 @@
+import { hasHttpListener } from '../hosted.ts';
 import { MediaFailure } from './media-error.ts';
 import type { MoqEndpointInfo, ServerProtocolsInfo } from '../../types/common';
 
@@ -22,7 +23,13 @@ export function availablePlayback(proto: PlayProto, info: ServerProtocolsInfo | 
   if (!info) return true; // An unavailable management endpoint does not preclude media access.
   if (proto === 'moq') return info.moq?.enabled === true;
   return info.http_media?.playback.includes(proto)
-    ?? (proto === 'whep' ? info.webrtc_udp.enabled : info.http.enabled);
+    ?? (hasHttpListener(info) && (proto !== 'whep' || info.webrtc_udp?.enabled === true));
+}
+
+export function availablePublish(proto: 'cmaf' | 'whip', info: ServerProtocolsInfo | null) {
+  if (!info) return true;
+  return info.http_media?.publish.includes(proto)
+    ?? (hasHttpListener(info) && (proto !== 'whip' || info.webrtc_udp?.enabled === true));
 }
 export const MAX_REPLAY_GOPS = 100;
 

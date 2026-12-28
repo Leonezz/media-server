@@ -4,7 +4,7 @@
 
 use std::{fmt, num::NonZeroU8};
 
-use tokio_util::bytes::Buf;
+use bytes::Buf;
 use wire_codec::{
     ByteCursor, ByteReader, StructSchema, SyntaxNode, WireDecodeWith, WireInspectWith, WireSchema,
 };
@@ -136,7 +136,7 @@ impl WireDecodeWith<NonZeroU8> for OpusAccessUnit {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use tokio_util::bytes::Bytes;
+    use bytes::Bytes;
     use wire_codec::{
         BitHit, BitPos, NodeStatus, SyntaxValue, WireCodecError, WireDecode, WireInspect,
     };

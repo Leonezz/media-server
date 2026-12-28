@@ -30,7 +30,7 @@ pub(super) struct State {
     id: TrackId,
     codec: CodecKind,
     configuration: Option<FrameId>,
-    length_size: Option<u8>,
+    length: Option<analyzer_core::StateVersion<u8>>,
     prores: Option<ProResSampleEntryKind>,
     invalid: bool,
     limit: Option<TrackCapabilityReason>,
@@ -58,6 +58,7 @@ fn codec(track: &Track, prores: Option<ProResSampleEntryKind>) -> CodecKind {
     match (track.track_type, track.codec_id.as_str()) {
         (1, "V_MPEG4/ISO/AVC") => AVC,
         (1, "V_MPEGH/ISO/HEVC") => HEVC,
+        (1, matroska_formats::VVC_CODEC_ID) => VVC,
         (1, "V_AV1") => AV1,
         (1, "V_PRORES") if prores.is_some() => PRORES,
         (1, "V_VP8") => VP8,
@@ -91,6 +92,13 @@ fn has_config(codec: &CodecKind) -> bool {
         codec.id(),
         Some(AVC_ID | HEVC_ID | AV1_ID | AAC_ID | OPUS_ID)
     )
+}
+
+// VVC CodecPrivate and CodecState carry a VVCDecoderConfigurationRecord.
+// Until that record is parsed, even a lace that resembles an elementary
+// NAL must remain an opaque container record.
+fn has_sample_syntax(codec: &CodecKind) -> bool {
+    codec.id().is_some() && codec != &VVC
 }
 
 fn separate_alpha(track: &Track) -> bool {
@@ -150,12 +158,19 @@ pub(super) fn prepare(
             .and_then(prores_tag);
         let codec = codec(track, prores);
         draft.tracks.push(describe(id, codec.clone(), track));
-        let known = codec.id().is_some();
+        let known = has_sample_syntax(&codec);
         let reason = if track.content_encodings.is_some() {
             Some(TrackCapabilityReason::PreviewLimit(
                 analyzer_core::model::PreviewLimit::new(
                     crate::Key::literal("matroska_content_encoding"),
                     "Matroska content encoding",
+                ),
+            ))
+        } else if codec == VVC {
+            Some(TrackCapabilityReason::PreviewLimit(
+                analyzer_core::model::PreviewLimit::new(
+                    crate::Key::literal("vvc_sample_framing"),
+                    "VVC sample framing requires a parsed VVCDecoderConfigurationRecord",
                 ),
             ))
         } else if !known {
@@ -185,7 +200,7 @@ pub(super) fn prepare(
             id,
             codec,
             configuration: None,
-            length_size: None,
+            length: None,
             prores,
             invalid: required,
             limit: None,
@@ -282,7 +297,7 @@ impl State {
         let keyframe = data.is_keyframe();
         let track = &draft.tracks[self.id.0 as usize];
         let kind = match track.kind {
-            TrackKind::Video if self.codec.id().is_some() => {
+            TrackKind::Video if has_sample_syntax(&self.codec) => {
                 if keyframe {
                     FrameKind::VideoKey
                 } else {
@@ -334,7 +349,7 @@ impl State {
                 discardable: data.block.discardable,
                 duration_ns: stamp.duration_ns,
                 discard_padding_ns: data.discard_padding_ns,
-                length_size: self.length_size,
+                length_size: self.length.map(|state| state.value),
                 prores: self.prores,
             };
             if let Some(time) = stamp.time {
@@ -394,8 +409,11 @@ impl State {
             limit: None,
             diagnosis: None,
         };
+        if !has_sample_syntax(&self.codec) {
+            return unit;
+        }
         if let Some(binding) = draft.container_configs.video.get(&self.codec) {
-            let framing = video_framing(&self.codec, &raw, self.length_size);
+            let framing = video_framing(&self.codec, &raw, self.length.map(|state| state.value));
             let outcome = self.video.index(
                 Some(binding),
                 video::Packet {
@@ -409,8 +427,28 @@ impl State {
                     children: &mut unit.children,
                 },
             );
-            if kind == FrameKind::Config {
-                self.length_size = outcome.length_size;
+            match outcome.prefix {
+                Some(video::PrefixRead::Declaration { field, width }) => {
+                    // CodecState replaces CodecPrivate. An invalid replacement
+                    // leaves no active width for the following laces.
+                    draft
+                        .container_configs
+                        .framing
+                        .get_or_insert_default()
+                        .widths
+                        .replace(id, field, &mut self.length, width);
+                }
+                Some(video::PrefixRead::Sample { field, failures }) => {
+                    if let Some(active) = self.length {
+                        draft
+                            .container_configs
+                            .framing
+                            .get_or_insert_default()
+                            .record_sample(id, field, active, failures);
+                    }
+                }
+                None if kind == FrameKind::Config => self.length = None,
+                None => {}
             }
             unit.kind = outcome.kind;
             unit.limit = outcome.preview_limit;

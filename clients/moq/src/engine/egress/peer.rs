@@ -1,193 +1,335 @@
-//! Peer SUBSCRIBE and FETCH requests against the publisher's cache.
+//! Serve SUBSCRIBE, FETCH and TRACK_STATUS from the same bounded track cache.
+//! Resolve the snapshot once per message, before acknowledging the request.
 use std::time::Instant;
 
 use client_utils::tap::WireTap;
-use moq_adapter::egress::{MoqStandardTrackKind, SubscriptionRange};
+use moq_adapter::egress::{
+    FetchWindow, FillSettings, MoqStandardTrackKind as Kind, PackagedMoqObject, SubscriptionRange,
+    SubscriptionSettings,
+};
 use moq_formats::{
-    primitives::Location,
+    primitives::{FullTrackName, Location, RequestId},
     transport::{
         error_codes::RequestErrorCode,
-        messages::{FetchMode, FetchRequest, SubscribeRequest},
-        params::SubscriptionFilter,
+        messages::{FetchRequest, RequestUpdateMessage, SubscribeRequest, TrackStatusRequest},
+        params::{GroupOrder, MessageParameter},
     },
 };
 
-use super::{MoqClientEngine, MoqPublishMode, MoqSessionMode, PeerTrackSubscription};
+use super::{
+    MoqClientEngine, MoqClientEngineEvent, MoqPublishMode, MoqSessionMode, PeerTrackSubscription,
+    PublishTrackState, Publisher, Transmission,
+};
+
+struct Fill {
+    order: GroupOrder,
+    window: FetchWindow,
+}
+
+impl Publisher {
+    fn subscription_mut(&mut self, id: RequestId) -> Option<&mut PeerTrackSubscription> {
+        self.subscribers
+            .iter_mut()
+            .find(|s| s.request_id == id)
+            .or_else(|| {
+                self.tracks.values_mut().find_map(|track| match track {
+                    PublishTrackState::Accepted { subscription }
+                        if subscription.request_id == id =>
+                    {
+                        Some(subscription)
+                    }
+                    _ => None,
+                })
+            })
+    }
+}
 
 impl<T: WireTap> MoqClientEngine<T> {
+    fn fetch_window(&self, kind: Kind, start: Location, end: Location) -> FetchWindow {
+        let mut window = self.publisher.packager.fetch_window(kind, start, end);
+        if self.publisher.drain.is_some()
+            && let Some(last) = self.publisher.packager.largest_location(kind)
+        {
+            window = window.with_track_end(last);
+        }
+        window
+    }
+
+    fn prepare_fill(
+        &self,
+        kind: Kind,
+        settings: Option<FillSettings>,
+        largest: Option<Location>,
+    ) -> Option<Fill> {
+        let settings = settings?;
+        let (start, end) = SubscriptionRange::fill(settings.filter, largest)?;
+        Some(Fill {
+            order: settings.order,
+            window: self.fetch_window(kind, start, end),
+        })
+    }
+
+    pub(in crate::engine) fn reject_peer(
+        &mut self,
+        id: RequestId,
+        code: RequestErrorCode,
+        reason: &'static str,
+    ) {
+        if let Some(moqt) = self.driver.moqt_mut() {
+            moqt.reject_request(id, code, reason);
+        }
+    }
+
+    fn peer_track(&mut self, id: RequestId, track: &FullTrackName) -> Option<Kind> {
+        if self.publisher.sealed() {
+            self.reject_peer(id, RequestErrorCode::GoingAway, "publication ended");
+            return None;
+        }
+        if !matches!(self.mode, MoqSessionMode::Push { .. }) {
+            self.reject_peer(
+                id,
+                RequestErrorCode::NotSupported,
+                "endpoint is not publishing",
+            );
+            return None;
+        }
+        let kind = track
+            .name_str()
+            .and_then(Kind::from_track_name)
+            .filter(|_| track.namespace == self.namespace);
+        if kind.is_none() {
+            self.reject_peer(id, RequestErrorCode::DoesNotExist, "unknown track");
+        }
+        kind
+    }
+
     pub(in crate::engine) fn on_peer_subscribe_requested(
         &mut self,
         now: Instant,
         req: SubscribeRequest,
     ) {
-        if self.publisher.sealed() {
-            if let Some(moqt) = self.driver.moqt_mut() {
-                moqt.reject_request(
-                    req.request_id,
-                    RequestErrorCode::GoingAway,
-                    "publication ended",
-                );
-            }
-            return;
-        }
-        let MoqSessionMode::Push {
-            publish_mode: MoqPublishMode::PublishNamespace,
-            ..
-        } = self.mode
-        else {
-            if let Some(moqt) = self.driver.moqt_mut() {
-                moqt.reject_request(
-                    req.request_id,
-                    RequestErrorCode::NotSupported,
-                    "endpoint is not publishing namespace",
-                );
-            }
+        let id = req.request_id;
+        let Some(kind) = self.peer_track(id, &req.track) else {
             return;
         };
-
-        if req.track.namespace != self.namespace {
-            if let Some(moqt) = self.driver.moqt_mut() {
-                moqt.reject_request(
-                    req.request_id,
-                    RequestErrorCode::TrackDoesNotExist,
-                    "namespace mismatch",
-                );
+        if !matches!(
+            self.mode,
+            MoqSessionMode::Push {
+                publish_mode: MoqPublishMode::PublishNamespace,
+                ..
             }
+        ) {
+            self.reject_peer(
+                id,
+                RequestErrorCode::NotSupported,
+                "endpoint is not publishing a namespace",
+            );
+            return;
+        }
+        if self.publisher.drain.is_some() && self.publisher.submitted_tail(kind) {
+            self.reject_peer(id, RequestErrorCode::GoingAway, "track drained");
             return;
         }
 
-        let Some(track_kind) = req
-            .track
-            .name_str()
-            .and_then(MoqStandardTrackKind::from_track_name)
-        else {
-            if let Some(moqt) = self.driver.moqt_mut() {
-                moqt.reject_request(
-                    req.request_id,
-                    RequestErrorCode::TrackDoesNotExist,
-                    "unknown track",
-                );
-            }
+        let largest = self.publisher.packager.largest_location(kind);
+        let settings = SubscriptionSettings::new(&req);
+        let fill = self.prepare_fill(kind, settings.fill(req.fill_parameters()), largest);
+        let Some(alias) = self.driver.moqt_mut().and_then(|moqt| {
+            moqt.accept_subscribe(
+                id,
+                &req.track,
+                largest,
+                kind.track_properties(req.include_properties()),
+            )
+        }) else {
             return;
         };
-
-        // Repeating a drained subscription cannot replay the same objects
-        // or keep renewing the idle timer with data already acknowledged.
-        if self.publisher.drain.is_some() && self.publisher.submitted_tail(track_kind) {
-            if let Some(moqt) = self.driver.moqt_mut() {
-                moqt.reject_request(req.request_id, RequestErrorCode::GoingAway, "track drained");
-            }
-            return;
-        }
-
-        let group_order = req.group_order();
-        let filter = req.filter();
-        let Some(alias) = self
-            .driver
-            .moqt_mut()
-            .and_then(|moqt| moqt.accept_subscribe(req.request_id, &req.track, track_kind))
-        else {
-            return;
-        };
-
-        let range =
-            SubscriptionRange::new(filter, self.publisher.packager.largest_location(track_kind));
         let sub = PeerTrackSubscription {
-            request_id: req.request_id,
-            range,
-            track_kind,
+            request_id: id,
+            track_kind: kind,
             track_alias: alias,
-            group_order,
+            settings,
+            range: SubscriptionRange::new(settings.filter, largest),
+            live_after: largest,
         };
         self.publisher.subscribers.push(sub);
-        if filter != SubscriptionFilter::NextGroupStart {
-            self.bootstrap_subscription(now, sub);
+        self.send_fill(now, sub, id, fill);
+        self.maybe_request_group(kind, largest, &req.parameters);
+    }
+
+    pub(in crate::engine) fn on_peer_update(
+        &mut self,
+        now: Instant,
+        id: RequestId,
+        update: RequestUpdateMessage,
+    ) {
+        // A cancellation may have arrived in the same transport batch.
+        if !self
+            .driver
+            .moqt()
+            .is_some_and(|moqt| moqt.update_active(id, update.request_id))
+        {
+            return;
+        }
+        let result = self.prepare_update(id, &update);
+        let Some(moqt) = self.driver.moqt_mut() else {
+            return;
+        };
+        match result {
+            Ok((sub, largest, fill)) => {
+                moqt.accept_update(id, update.request_id, largest);
+                self.send_fill(now, sub, update.request_id, fill);
+                self.maybe_request_group(sub.track_kind, largest, &update.parameters);
+            }
+            Err(code) => {
+                moqt.reject_update(id, update.request_id, code);
+                self.publisher.cancel(id);
+            }
         }
     }
 
-    pub(super) fn bootstrap_subscription(&mut self, now: Instant, sub: PeerTrackSubscription) {
-        let objects = if self.publisher.drain.is_some() {
-            self.publisher.packager.final_cached_group(sub.track_kind)
-        } else {
-            self.publisher.packager.latest_cached_group(sub.track_kind)
+    fn prepare_update(
+        &mut self,
+        id: RequestId,
+        update: &RequestUpdateMessage,
+    ) -> Result<(PeerTrackSubscription, Option<Location>, Option<Fill>), RequestErrorCode> {
+        if self.publisher.sealed() {
+            return Err(RequestErrorCode::GoingAway);
+        }
+        let mut sub = self
+            .publisher
+            .subscription_mut(id)
+            .copied()
+            .ok_or(RequestErrorCode::DoesNotExist)?;
+        let largest = self.publisher.packager.largest_location(sub.track_kind);
+        let settings = sub.settings.updated(update);
+        if update
+            .parameters
+            .iter()
+            .any(|p| matches!(p, MessageParameter::LocationFilter(_)))
+        {
+            let range = SubscriptionRange::new(settings.filter, largest);
+            if !range.is_subset_of(&sub.range) {
+                return Err(RequestErrorCode::Unauthorized);
+            }
+            sub.range = range;
+        }
+        let fill = self.prepare_fill(
+            sub.track_kind,
+            settings.fill(update.fill_parameters()),
+            largest,
+        );
+        if sub.settings.paused || fill.is_some() {
+            sub.live_after = largest;
+        }
+        sub.settings = settings;
+        *self
+            .publisher
+            .subscription_mut(id)
+            .ok_or(RequestErrorCode::DoesNotExist)? = sub;
+        Ok((sub, largest, fill))
+    }
+
+    fn maybe_request_group(
+        &mut self,
+        kind: Kind,
+        largest: Option<Location>,
+        params: &[MessageParameter],
+    ) {
+        if kind == Kind::Video && self.publisher.drain.is_none() && params.iter().any(|param| {
+            matches!(param, MessageParameter::NewGroupRequest(next) if *next == 0 || largest.is_none_or(|loc| *next > loc.group.0))
+        }) {
+            self.pending_events.push(MoqClientEngineEvent::KeyframeRequested);
+        }
+    }
+
+    fn send_fill(
+        &mut self,
+        now: Instant,
+        sub: PeerTrackSubscription,
+        id: RequestId,
+        fill: Option<Fill>,
+    ) {
+        let Some(Fill { order, window }) = fill else {
+            return;
         };
-        for obj in objects {
-            if sub.range.includes(&obj) {
-                self.transmit_packaged_object(now, sub.track_alias, sub.group_order, &obj);
+        if self
+            .driver
+            .moqt_mut()
+            .is_some_and(|moqt| moqt.fulfill_fill(id, order, &window))
+        {
+            self.record_read(
+                now,
+                id,
+                Transmission::Fill {
+                    owner: sub.track_alias,
+                    subscription: sub.request_id,
+                },
+                order,
+                window.objects(),
+            );
+        }
+    }
+
+    fn record_read(
+        &mut self,
+        now: Instant,
+        id: RequestId,
+        transmission: Transmission,
+        order: GroupOrder,
+        objects: &[PackagedMoqObject],
+    ) {
+        // The cache is ascending. FETCH reverses only the group order.
+        let mut groups = objects.chunk_by(|a, b| a.group_id == b.group_id);
+        while let Some(group) = match order {
+            GroupOrder::Ascending => groups.next(),
+            GroupOrder::Descending => groups.next_back(),
+        } {
+            for obj in group {
+                self.record_transmission(now, id, transmission, obj);
             }
         }
     }
 
-    pub(in crate::engine) fn on_peer_fetch_requested(&mut self, req: FetchRequest) {
-        let (track_kind, start, end) = match &req.mode {
-            FetchMode::Standalone { track, start, end } => {
-                let Some(kind) = track
-                    .name_str()
-                    .and_then(MoqStandardTrackKind::from_track_name)
-                    .filter(|_| track.namespace == self.namespace)
-                else {
-                    if let Some(moqt) = self.driver.moqt_mut() {
-                        moqt.reject_request(
-                            req.request_id,
-                            RequestErrorCode::TrackDoesNotExist,
-                            "unknown track",
-                        );
-                    }
-                    return;
-                };
-                (kind, *start, *end)
-            }
-            mode => {
-                let mut parent = None;
-                let Some(range) = self.publisher.packager.joining_range(mode, |id| {
-                    parent = self
-                        .publisher
-                        .subscribers
-                        .iter()
-                        .find(|sub| sub.request_id == id);
-                    parent.map(|sub| sub.track_kind)
-                }) else {
-                    if let Some(moqt) = self.driver.moqt_mut() {
-                        moqt.reject_request(
-                            req.request_id,
-                            RequestErrorCode::InvalidJoiningRequestId,
-                            "unknown joining_request_id",
-                        );
-                    }
-                    return;
-                };
-                if !parent.is_some_and(|sub| sub.range.permits(range.1, range.2)) {
-                    if let Some(moqt) = self.driver.moqt_mut() {
-                        moqt.reject_request(
-                            req.request_id,
-                            RequestErrorCode::InvalidRange,
-                            "FETCH outside parent range",
-                        );
-                    }
-                    return;
-                }
-                range
-            }
+    pub(in crate::engine) fn on_peer_fetch_requested(&mut self, now: Instant, req: FetchRequest) {
+        let id = req.request_id;
+        let Some(kind) = self.peer_track(id, &req.track) else {
+            return;
         };
+        let largest = self.publisher.packager.largest_location(kind);
+        let Some((start, end)) = SubscriptionRange::fetch(req.filter(), largest) else {
+            self.reject_peer(id, RequestErrorCode::InvalidRange, "invalid FETCH range");
+            return;
+        };
+        let window = self.fetch_window(kind, start, end);
+        let largest = largest.filter(|last| *last <= end);
+        if self.driver.moqt_mut().is_some_and(|moqt| {
+            moqt.fulfill_fetch(
+                id,
+                req.group_order(),
+                largest,
+                kind.track_properties(req.include_properties()),
+                &window,
+            )
+        }) {
+            self.record_read(
+                now,
+                id,
+                Transmission::Fetch,
+                req.group_order(),
+                window.objects(),
+            );
+        }
+    }
 
-        let objs = self.publisher.packager.fetch_range(track_kind, start, end);
-        let end_loc = objs.last().map_or(end, |o| Location {
-            group: o.group_id,
-            object: o.object_id,
-        });
-        let sent = self.driver.moqt_mut().is_some_and(|moqt| {
-            moqt.fulfill_fetch(req.request_id, req.group_order, end_loc, &objs)
-        });
-        if sent {
-            for obj in &objs {
-                self.publisher.record_published_media(
-                    obj.track,
-                    Location {
-                        group: obj.group_id,
-                        object: obj.object_id,
-                    },
-                );
-            }
+    pub(in crate::engine) fn on_peer_track_status(&mut self, req: TrackStatusRequest) {
+        let id = req.request_id;
+        let Some(kind) = self.peer_track(id, &req.track) else {
+            return;
+        };
+        let largest = self.publisher.packager.largest_location(kind);
+        if let Some(moqt) = self.driver.moqt_mut() {
+            moqt.accept_track_status(id, largest, kind.track_properties(req.include_properties()));
         }
     }
 }

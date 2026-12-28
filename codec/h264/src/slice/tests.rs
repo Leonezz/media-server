@@ -1,6 +1,6 @@
 use std::sync::Arc;
 
-use tokio_util::bytes::Bytes;
+use bytes::Bytes;
 use wire_codec::{
     BitEncode, BitHit, BitPos, BitWrite, MsbBitWriter, NodeStatus, WireDecode, WireEncode,
     WireInspect, WireInspectWith,
@@ -101,6 +101,90 @@ fn coded(kind: u64) -> (Bytes, usize) {
         _ => 0x01,
     };
     (Bytes::from([&[h][..], &w.into_ebsp_bytes()].concat()), end)
+}
+
+#[test]
+fn slice_type_aliases_retain_their_picture_constraint_and_exp_golomb_span() {
+    use SliceType::*;
+    use wire_codec::{RefOrigin, RefRole, ValueKey};
+
+    // Non-reference slices with PPS 0, four-bit zero frame_num and POC, and
+    // no weighting, CABAC or deblocking syntax. Each header starts at bit 8.
+    let (sps, mut pps) = params();
+    pps.entropy_coding_mode_flag = false;
+    pps.weighted_bipred_idc = 0;
+    pps.deblocking_filter_control_present_flag = false;
+    let sets = AvcParameterSets::from_avcc(&avcc(&sps, &pps));
+    for (code, expected, width, raw) in [
+        (0, P, 1, &[0x01, 0xe0, 0x06][..]),
+        (1, B, 3, &[0x01, 0xa8, 0x00, 0x60]),
+        (2, I, 3, &[0x01, 0xb8, 0x06]),
+        (3, SP, 5, &[0x01, 0x92, 0x00, 0x58]),
+        (4, SI, 5, &[0x01, 0x96, 0x01, 0xc0]),
+        (5, P, 5, &[0x01, 0x9a, 0x00, 0x60]),
+        (6, B, 5, &[0x01, 0x9e, 0x00, 0x18]),
+        (7, I, 7, &[0x01, 0x88, 0x80, 0x60]),
+        (8, SP, 7, &[0x01, 0x89, 0x80, 0x16]),
+        (9, SI, 7, &[0x01, 0x8a, 0x80, 0x70]),
+    ] {
+        let (parsed, _) = sets.parse_slice(raw).unwrap();
+        let traced = SliceHeader::inspect_ebsp(
+            NaluHeader::try_from(raw[0]).unwrap(),
+            &raw[1..],
+            Some(&sets),
+        );
+        assert_eq!(traced.parsed.unwrap(), parsed);
+        assert_eq!(parsed.slice_type, expected);
+        assert_eq!(parsed.requires_uniform_slice_type, code >= 5);
+        assert_eq!(parsed.slice_type_code(), code);
+        let report = NalUnit::inspect_slice_with(raw, &sets);
+        assert!(report.is_ok());
+        let node = report.tree.find_by_path("slice_header.slice_type").unwrap();
+        assert_eq!(node.span.start.to_wire_bits(), 9);
+        assert_eq!(node.span.effective_bits, width);
+        assert_eq!(
+            report.tree.node_at_bit(node.span.start),
+            BitHit::Node(node.id)
+        );
+        let info = node.value_info().unwrap();
+        assert_eq!(info.key, ValueKey::Exact(code.into()));
+        assert_eq!(info.label, expected.inspect_label().unwrap());
+        assert_eq!(info.summary.unwrap().contains("other slices"), code >= 5);
+        assert!(
+            node.semantics()
+                .sources()
+                .any(|(origin, source)| origin == RefOrigin::Table
+                    && *source
+                        == media_standards::H264_V15
+                            .reference(RefRole::ValueTable, Some("Table 7-6")))
+        );
+    }
+}
+
+#[test]
+fn invalid_and_truncated_slice_type_do_not_resolve_to_a_valid_alias() {
+    let sets = sets();
+    for (body, expected) in [(0x8b, NodeStatus::Invalid), (0x80, NodeStatus::Truncated)] {
+        let raw = [0x01, body];
+        let plain = sets.parse_slice(&raw).unwrap_err();
+        let report = SliceHeader::inspect_ebsp(
+            NaluHeader::try_from(raw[0]).unwrap(),
+            &raw[1..],
+            Some(&sets),
+        );
+        let error = report.parsed.unwrap_err();
+        assert_eq!(
+            std::mem::discriminant(&plain),
+            std::mem::discriminant(&error)
+        );
+        let node = report.tree.find_by_path("slice_type").unwrap();
+        assert_eq!(node.status, expected);
+        assert_eq!(node.span.start.to_wire_bits(), 1);
+        assert!(node.value_info().is_none());
+        if expected == NodeStatus::Invalid {
+            assert_eq!(node.value, SyntaxValue::UInt(10));
+        }
+    }
 }
 
 #[test]
@@ -642,10 +726,10 @@ fn escaped_prefix_maps_back_to_physical_byte_and_rejects_bad_escape() {
         report.tree.node_at_bit(BitPos::new(2, 0)),
         BitHit::EmulationPreventionByte { .. }
     ));
-    assert_eq!(
-        report.tree.find_by_path("slice_type").unwrap().value,
-        SyntaxValue::UInt(2)
-    );
+    let node = report.tree.find_by_path("slice_type").unwrap();
+    assert_eq!(node.value, SyntaxValue::UInt(2));
+    assert_eq!(node.span.start.to_wire_bits(), 45 + 8);
+    assert_eq!(node.value_info().unwrap().label, "I");
     let bad = SliceHeader::inspect_ebsp(header, &[0, 0, 3, 8, 0xff], None);
     assert!(bad.tree.diagnostics[0].message.contains("EBSP"));
 }

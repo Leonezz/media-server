@@ -144,6 +144,33 @@ fn individual_bits_reverse_select_two_fields_of_the_same_real_byte() {
 }
 
 #[test]
+fn truncated_prefix_shows_the_reader_width_without_a_declared_length() {
+    // One FLV AVC tag, with only three bytes of the four-byte NAL length.
+    let bytes = b"FLV\x01\x01\0\0\0\x09\0\0\0\0\
+                  \x09\0\0\x08\0\0\x64\0\0\0\0\
+                  \x27\x01\0\0\0\0\0\x01\0\0\0\x13";
+    let session = Inputs::from_bytes("short.flv", bytes.as_slice().into(), None).unwrap();
+    let packet = session.packets[0].id;
+    let mut engine = engine(session);
+    engine.reduce(AppCommand::SelectAnchor(EntityAnchor::Packet(packet)));
+    let view = engine.active_tab().inspect_view.clone().unwrap();
+    let prefix = view.tree.find_by_path("nalu_length").unwrap();
+    assert_eq!(prefix.value, wire_codec::SyntaxValue::Incomplete);
+    assert_eq!(prefix.span.effective_bits, 24);
+    engine.reduce(AppCommand::SelectSyntaxNode(prefix.id));
+    let tab = engine.active_tab();
+    let width = tab.prefix_context(prefix.id).unwrap();
+    assert!(width.contains("4 B"), "{width}");
+    assert!(tab.length_context(prefix.id).is_none());
+    let text = screen(&mut Syntax::default(), tab, false, 100, 16);
+    assert!(
+        text.contains(&width) && text.contains("<truncated>"),
+        "{text}"
+    );
+    assert!(!text.contains("Sample NAL unit length"), "{text}");
+}
+
+#[test]
 fn split_length_field_keeps_media_and_http_addresses_separate() {
     let bytes = demo::build_demo_flv_bytes();
     let start = bytes
@@ -157,6 +184,20 @@ fn split_length_field_keeps_media_and_http_addresses_separate() {
         .session
         .wire_media_spans(start..start + 4);
     assert_eq!(parts.len(), 2);
+    let session = &engine.active_tab().session;
+    let record = session
+        .frames
+        .iter()
+        .find(|frame| frame.payload_range.contains(&start))
+        .unwrap();
+    let observed = session.payload_shortfall(record.id).unwrap();
+    assert_eq!(observed.prefix.media, start..start + 4);
+    assert_eq!(
+        observed.prefix.wire_coverage,
+        analyzer_core::MappingCoverage::Exact
+    );
+    assert_eq!(observed.prefix.wire_rx, parts);
+    assert!(parts[0].wire.end < parts[1].wire.start);
     engine.reduce(AppCommand::SelectAnchor(EntityAnchor::Transport(
         parts[0].record,
     )));
@@ -173,6 +214,8 @@ fn split_length_field_keeps_media_and_http_addresses_separate() {
     assert!(text.contains("**"), "{text}");
     let text = screen(&mut ui, tab, false, 53, 16);
     assert!(text.contains("Transport > Packet"), "{text}");
+    assert!(text.contains("Sample NAL unit length"), "{text}");
+    assert!(text.contains("14496-15") && text.contains("2022"), "{text}");
     press(&mut ui, &mut engine, Char('b'), true);
     assert_eq!(
         engine.active_tab().navigation_bytes().domain,

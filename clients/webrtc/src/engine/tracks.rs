@@ -8,7 +8,7 @@ use rtp_adapter::{
     engine::{RtpEgressTrackEngine, RtpIngestTrackEngine},
     sdp::RtpTrackSpec,
 };
-use rtp_formats::{header::PayloadType, payload_types::RtpCodec};
+use rtp_formats::payload_types::RtpCodec;
 use rtp_session::{
     fec::{AudioRedSender, FecReceiver, VideoFecMode, VideoFecSender},
     mux::RtpMuxedEngine,
@@ -19,8 +19,8 @@ use webrtc_proto::negotiate::{
     ClientNegotiatedSession, NegotiatedTrack, NegotiatedVideoFec, SessionRole,
 };
 
-use super::lineage::TrackLineageRing;
 use crate::errors::WebRtcClientResult;
+use client_utils::rtp::RtpReceiveTap;
 
 const FLEXFEC_HEADER_OVERHEAD: usize = 32;
 const RED_ULPFEC_HEADER_OVERHEAD: usize = 20;
@@ -45,7 +45,7 @@ pub(super) struct RecvTrack {
     pub(super) remote_ssrc: Option<u32>,
     pub(super) fec_rx: Option<FecReceiver>,
     pub(super) ingest: RtpIngestTrackEngine,
-    pub(super) lineage: TrackLineageRing,
+    pub(super) lineage: RtpReceiveTap,
 }
 
 pub(super) struct Publisher {
@@ -173,7 +173,7 @@ impl TrackSetup<'_> {
             fec_rx: has_fec
                 .then(|| FecReceiver::new(track.remote_ssrc).with_media_pt(track.payload_type)),
             ingest,
-            lineage: TrackLineageRing::default(),
+            lineage: RtpReceiveTap::new(u64::from(track.ssrc)),
         })
     }
 
@@ -195,8 +195,7 @@ impl TrackSetup<'_> {
                         Some(NegotiatedVideoFec::FlexFec {
                             payload_type, ssrc, ..
                         }) => {
-                            let pt = PayloadType::try_from(payload_type)
-                                .map_err(webrtc_proto::errors::WebRtcProtoError::from)?;
+                            let pt = webrtc_proto::negotiate::fec_payload_type(payload_type)?;
                             let mut fec_ssrc = preferred_fec_ssrc
                                 .unwrap_or_else(|| ssrc.wrapping_add(layer_idx as u32));
                             while fec_ssrc == 0 || used_ssrcs.contains(&fec_ssrc) {
@@ -215,10 +214,8 @@ impl TrackSetup<'_> {
                             ))
                         }
                         Some(NegotiatedVideoFec::RedUlpFec { red_pt, ulpfec_pt }) => {
-                            let red_pt = PayloadType::try_from(red_pt)
-                                .map_err(webrtc_proto::errors::WebRtcProtoError::from)?;
-                            let ulpfec_pt = PayloadType::try_from(ulpfec_pt)
-                                .map_err(webrtc_proto::errors::WebRtcProtoError::from)?;
+                            let red_pt = webrtc_proto::negotiate::fec_payload_type(red_pt)?;
+                            let ulpfec_pt = webrtc_proto::negotiate::fec_payload_type(ulpfec_pt)?;
                             Ok((
                                 Some(VideoFecSender::new(
                                     VideoFecMode::RedUlpFec { red_pt, ulpfec_pt },
@@ -303,9 +300,11 @@ impl TrackSetup<'_> {
                 });
                 Ok(())
             };
-            if v.simulcast_layers.len() >= 2 {
+            if !v.simulcast_layers.is_empty() {
                 for layer in &v.simulcast_layers {
-                    if let Some(ssrc) = layer.ssrc {
+                    if !layer.paused
+                        && let Some(ssrc) = layer.ssrc
+                    {
                         add_layer(
                             Some(layer.rid.clone()),
                             ssrc,
@@ -355,8 +354,7 @@ impl TrackSetup<'_> {
         };
         let audio_red_tx =
             if let (Some(af), Some(track)) = (negotiated.audio_fec, &negotiated.audio) {
-                let pt = PayloadType::try_from(af.red_pt)
-                    .map_err(webrtc_proto::errors::WebRtcProtoError::from)?;
+                let pt = webrtc_proto::negotiate::fec_payload_type(af.red_pt)?;
                 let red_mtu = negotiated
                     .extmap
                     .packetizer_mtu(mtu, &track.mid, None, false)?;

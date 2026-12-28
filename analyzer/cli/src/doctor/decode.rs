@@ -248,6 +248,7 @@ pub(super) fn check(
                     "failed_record":at,"stage":stage,"reason":reason}),
                 );
                 diagnostics.push(DiagnosticIssue {
+                    evidence: None,
                     id,
                     code: kind.code().into(),
                     severity: DiagnosticSeverity::Error,

@@ -2,8 +2,9 @@
 
 use bytes::{Buf, Bytes, BytesMut};
 use wire_codec::{
-    BitCursor, ByteCursor, ByteReader, ByteWriter, InspectLabel, StructSchema, WireCodecError,
-    WireDecode, WireEncode, WireInspect, WireSchema,
+    BitCursor, ByteCursor, ByteReader, ByteWriter, InspectLabel, InspectValues, RefRole,
+    StructSchema, ValueInfo, ValueKey, ValueStatus, ValueTable, WireCodecError, WireDecode,
+    WireEncode, WireInspect, WireSchema,
 };
 
 use crate::errors::{MpegTsFormatError, MpegTsFormatResult};
@@ -30,6 +31,13 @@ impl Pid {
     pub const TSDT: Self = Self(0x0002);
     pub const NULL: Self = Self(0x1FFF);
     pub const MAX: u16 = 0x1FFF;
+    /// H.222.0 V9 Table 2-3. The first PID assignable to a PMT or an elementary stream.
+    pub const FIRST_ASSIGNABLE: Self = Self(0x0010);
+
+    #[inline]
+    pub const fn is_assignable(self) -> bool {
+        self.0 >= Self::FIRST_ASSIGNABLE.0 && !self.is_null()
+    }
 
     #[inline]
     pub const fn new(raw: u16) -> MpegTsFormatResult<Self> {
@@ -70,29 +78,42 @@ impl TryFrom<u16> for Pid {
     }
 }
 
+/// ISO/IEC 13818-1 leaves all three nonzero scrambling codes to the user.
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq, Hash, InspectLabel)]
 #[repr(u8)]
+#[inspect(
+    table = "mpegts.transport_scrambling_control",
+    spec = media_standards::ISO_13818_1_2022,
+    clause = "Table 2-4"
+)]
 pub enum ScramblingControl {
+    /// The transport stream packet payload is not scrambled.
     #[default]
-    NotScrambled = 0,
-    Reserved = 1,
-    EvenKey = 2,
-    OddKey = 3,
+    NotScrambled = 0b00,
+    /// The scrambling mode for this payload is user-defined.
+    #[inspect(label = "User-defined", status = private)]
+    UserDefined01 = 0b01,
+    /// The scrambling mode for this payload is user-defined.
+    #[inspect(label = "User-defined", status = private)]
+    UserDefined10 = 0b10,
+    /// The scrambling mode for this payload is user-defined.
+    #[inspect(label = "User-defined", status = private)]
+    UserDefined11 = 0b11,
 }
 
 impl ScramblingControl {
     #[inline]
     pub const fn from_bits(bits: u8) -> Self {
-        match bits & 0x03 {
-            0 => Self::NotScrambled,
-            1 => Self::Reserved,
-            2 => Self::EvenKey,
-            _ => Self::OddKey,
+        match bits & 0b11 {
+            b if b == Self::NotScrambled as u8 => Self::NotScrambled,
+            b if b == Self::UserDefined01 as u8 => Self::UserDefined01,
+            b if b == Self::UserDefined10 as u8 => Self::UserDefined10,
+            _ => Self::UserDefined11,
         }
     }
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, InspectLabel)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 #[repr(u8)]
 pub enum AdaptationFieldControl {
     PayloadOnly = 0b01,
@@ -114,11 +135,62 @@ impl AdaptationFieldControl {
     #[inline]
     pub fn try_from_bits(bits: u8) -> MpegTsFormatResult<Self> {
         match bits {
-            0b01 => Ok(Self::PayloadOnly),
-            0b10 => Ok(Self::AdaptationOnly),
-            0b11 => Ok(Self::AdaptationAndPayload),
+            b if b == Self::PayloadOnly as u8 => Ok(Self::PayloadOnly),
+            b if b == Self::AdaptationOnly as u8 => Ok(Self::AdaptationOnly),
+            b if b == Self::AdaptationAndPayload as u8 => Ok(Self::AdaptationAndPayload),
             _ => Err(MpegTsFormatError::ForbiddenAdaptationControl),
         }
+    }
+
+    const fn row(self, label: &'static str, summary: &'static str) -> ValueInfo {
+        ValueInfo {
+            key: ValueKey::Exact(self as u64),
+            label,
+            summary: Some(summary),
+            status: ValueStatus::Assigned,
+            refs: &[],
+        }
+    }
+}
+
+// A rejected packet still has an observable 00 code. Keep that row out of
+// the type accepted by TsPacket's writer.
+impl InspectValues for AdaptationFieldControl {
+    const TABLE: &'static ValueTable = {
+        static TABLE: ValueTable = ValueTable::new(
+            "mpegts.adaptation_field_control",
+            &[media_standards::ISO_13818_1_2022.reference(RefRole::ValueTable, Some("Table 2-5"))],
+            &[
+                ValueInfo {
+                    key: ValueKey::Exact(0b00),
+                    label: "Reserved",
+                    summary: Some("Decoders shall discard the transport stream packet."),
+                    status: ValueStatus::Reserved,
+                    refs: &[],
+                },
+                AdaptationFieldControl::PayloadOnly
+                    .row("PayloadOnly", "Only a payload follows the packet header."),
+                AdaptationFieldControl::AdaptationOnly.row(
+                    "AdaptationOnly",
+                    "Only an adaptation field follows the packet header.",
+                ),
+                AdaptationFieldControl::AdaptationAndPayload.row(
+                    "AdaptationAndPayload",
+                    "An adaptation field precedes the payload.",
+                ),
+            ],
+        );
+        &TABLE
+    };
+}
+
+impl InspectLabel for AdaptationFieldControl {
+    fn inspect_label(&self) -> Option<std::borrow::Cow<'static, str>> {
+        self.value_info().map(|row| row.label.into())
+    }
+
+    fn value_info(&self) -> Option<&'static ValueInfo> {
+        Self::TABLE.lookup(*self as u64)
     }
 }
 
@@ -243,6 +315,20 @@ impl Pcr {
     unit = "bytes",
     doc = "Trailing 0xFF stuffing bytes filling the remainder of the adaptation field."
 )]
+#[wire_transient(pcr_flag, doc = "Signals presence of the 48-bit PCR field.")]
+#[wire_transient(opcr_flag, doc = "Signals presence of the 48-bit OPCR field.")]
+#[wire_transient(
+    splicing_point_flag,
+    doc = "Signals presence of the 8-bit splice_countdown field."
+)]
+#[wire_transient(
+    transport_private_data_flag,
+    doc = "Signals presence of length-prefixed transport private data bytes."
+)]
+#[wire_transient(
+    adaptation_field_extension_flag,
+    doc = "Signals presence of a length-prefixed adaptation field extension."
+)]
 pub struct AdaptationField {
     /// Indicates a discontinuity state for the transport stream packet.
     pub discontinuity_indicator: bool,
@@ -250,16 +336,6 @@ pub struct AdaptationField {
     pub random_access_indicator: bool,
     /// Prioritizes the elementary stream data carried in this packet.
     pub elementary_stream_priority_indicator: bool,
-    /// Signals presence of the 48-bit PCR field.
-    pub pcr_flag: bool,
-    /// Signals presence of the 48-bit OPCR field.
-    pub opcr_flag: bool,
-    /// Signals presence of the 8-bit splice_countdown field.
-    pub splicing_point_flag: bool,
-    /// Signals presence of length-prefixed transport private data bytes.
-    pub transport_private_data_flag: bool,
-    /// Signals presence of a length-prefixed adaptation field extension.
-    pub adaptation_field_extension_flag: bool,
     /// Program clock reference value derived from the 27 MHz system clock.
     pub pcr: Option<Pcr>,
     /// Original program clock reference value copied during re-multiplexing.
@@ -366,20 +442,26 @@ impl AdaptationField {
                     force_flags_byte: af_len_usize == 1,
                     ..AdaptationField::default()
                 };
-                sub.msb_fields::<1, _, _, _, _>(f.flags, |b| {
+                let (
+                    pcr_flag,
+                    opcr_flag,
+                    splicing_point_flag,
+                    transport_private_data_flag,
+                    adaptation_field_extension_flag,
+                ) = sub.msb_fields::<1, _, _, _, _>(f.flags, |b| {
                     af.discontinuity_indicator = b.bit(f.discontinuity_indicator)?;
                     af.random_access_indicator = b.bit(f.random_access_indicator)?;
                     af.elementary_stream_priority_indicator =
                         b.bit(f.elementary_stream_priority_indicator)?;
-                    af.pcr_flag = b.bit(f.pcr_flag)?;
-                    af.opcr_flag = b.bit(f.opcr_flag)?;
-                    af.splicing_point_flag = b.bit(f.splicing_point_flag)?;
-                    af.transport_private_data_flag = b.bit(f.transport_private_data_flag)?;
-                    af.adaptation_field_extension_flag =
-                        b.bit(f.adaptation_field_extension_flag)?;
-                    Ok::<_, MpegTsFormatError>(())
+                    Ok::<_, MpegTsFormatError>((
+                        b.bit(f.pcr_flag)?,
+                        b.bit(f.opcr_flag)?,
+                        b.bit(f.splicing_point_flag)?,
+                        b.bit(f.transport_private_data_flag)?,
+                        b.bit(f.adaptation_field_extension_flag)?,
+                    ))
                 })?;
-                if af.pcr_flag {
+                if pcr_flag {
                     if sub.remaining() < Pcr::LEN {
                         return Err(MpegTsFormatError::AdaptationFieldBodyTooShort {
                             flag: "pcr",
@@ -389,7 +471,7 @@ impl AdaptationField {
                     }
                     af.pcr = Some(Pcr::decode_field(sub, f.pcr)?);
                 }
-                if af.opcr_flag {
+                if opcr_flag {
                     if sub.remaining() < Pcr::LEN {
                         return Err(MpegTsFormatError::AdaptationFieldBodyTooShort {
                             flag: "opcr",
@@ -399,7 +481,7 @@ impl AdaptationField {
                     }
                     af.opcr = Some(Pcr::decode_field(sub, f.opcr)?);
                 }
-                if af.splicing_point_flag {
+                if splicing_point_flag {
                     if sub.remaining() < 1 {
                         return Err(MpegTsFormatError::AdaptationFieldBodyTooShort {
                             flag: "splice_countdown",
@@ -409,7 +491,7 @@ impl AdaptationField {
                     }
                     af.splice_countdown = Some(sub.i8(f.splice_countdown)?);
                 }
-                if af.transport_private_data_flag {
+                if transport_private_data_flag {
                     if sub.remaining() < 1 {
                         return Err(MpegTsFormatError::AdaptationFieldBodyTooShort {
                             flag: "transport_private_data_length",
@@ -431,7 +513,7 @@ impl AdaptationField {
                     af.transport_private_data =
                         Some(sub.bytes(f.transport_private_data, usize::from(priv_len))?);
                 }
-                if af.adaptation_field_extension_flag {
+                if adaptation_field_extension_flag {
                     if sub.remaining() < 1 {
                         return Err(MpegTsFormatError::AdaptationFieldBodyTooShort {
                             flag: "adaptation_field_extension_length",
@@ -533,8 +615,10 @@ pub struct TsPacket {
     #[wire(hex)]
     pub pid: Pid,
     /// 2-bit scrambling mode applied to the packet payload.
+    #[wire(values = ScramblingControl)]
     pub transport_scrambling_control: ScramblingControl,
     /// 2-bit indicator specifying whether an adaptation field and/or payload follows.
+    #[wire(values = AdaptationFieldControl)]
     pub adaptation_field_control: AdaptationFieldControl,
     /// 4-bit counter incrementing modulo 16 with each packet carrying payload on the same PID.
     pub continuity_counter: u8,

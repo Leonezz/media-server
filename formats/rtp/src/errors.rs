@@ -215,6 +215,19 @@ pub enum RtpError {
     HevcFmtpError,
     #[cfg(feature = "codecs")]
     #[context]
+    #[error("invalid VVC SDP parameters")]
+    VvcFmtpError,
+    #[cfg(feature = "codecs")]
+    #[error("invalid VVC NAL unit: {0}")]
+    Vvc(#[from] codec_vvc::VvcCodecError),
+    #[cfg(feature = "codecs")]
+    #[error("VVC RTP interleaving requires a depacketization buffer")]
+    VvcInterleavingUnsupported,
+    #[cfg(feature = "codecs")]
+    #[error("unsupported VVC RTP configuration: {0}")]
+    VvcConfiguration(&'static str),
+    #[cfg(feature = "codecs")]
+    #[context]
     #[error("AV1 RTP sequence failed")]
     Av1SequenceFailed,
     #[cfg(feature = "codecs")]
@@ -396,6 +409,14 @@ impl Diagnostic for RtpError {
             Self::UnsupportedHevcPayload { kind } => reason!("rtp.hevc_unsupported_payload", kind),
             #[cfg(feature = "codecs")]
             Self::HevcFmtpError(ref e) => e.diagnostic_or("rtp.hevc_fmtp"),
+            #[cfg(feature = "codecs")]
+            Self::VvcFmtpError(ref e) => e.diagnostic_or("rtp.vvc_fmtp"),
+            #[cfg(feature = "codecs")]
+            Self::Vvc(ref e) => return e.diagnostic(),
+            #[cfg(feature = "codecs")]
+            Self::VvcInterleavingUnsupported => reason!("rtp.vvc_interleaving_unsupported"),
+            #[cfg(feature = "codecs")]
+            Self::VvcConfiguration(feature) => reason!("rtp.vvc_configuration", feature),
             #[cfg(feature = "codecs")]
             Self::Av1SequenceFailed(ref e) => e.diagnostic_or("rtp.av1_sequence"),
             #[cfg(feature = "codecs")]

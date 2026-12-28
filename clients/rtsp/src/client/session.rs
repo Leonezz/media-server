@@ -67,7 +67,7 @@ pub(super) enum MediaProgress {
     Keyframe,
     End,
 }
-impl<S: FrameSink> Media for DeliveryDriver<S> {
+impl<S: FrameSink, T: WireTap> Media for DeliveryDriver<S, T> {
     fn set_video_track(&mut self, active: bool) {
         DeliveryDriver::set_video_track(self, active);
     }
@@ -192,6 +192,9 @@ impl Session<TransportStream> {
         tracks: Option<&RtspPublishTracks>,
         tap: &mut T,
     ) -> RtspClientResult<Self> {
+        let publish_plan = tracks
+            .map(|tracks| RtspClientEngine::prepare_publish(target, tracks, &config.engine))
+            .transpose()?;
         let ConnectedStream {
             stream: tcp,
             local_addr,
@@ -202,23 +205,14 @@ impl Session<TransportStream> {
             .await?;
         let now = now_std();
         let anchor = ClockAnchor::now();
-        let engine = match tracks {
-            Some(tracks) => RtspClientEngine::new_publish(
-                target.clone(),
-                peer_addr.ip(),
-                tracks,
-                config.engine.clone(),
-                anchor,
-                now,
-            )?,
-            None => RtspClientEngine::new_play(
-                target.clone(),
-                peer_addr.ip(),
-                config.engine.clone(),
-                anchor,
-                now,
-            ),
-        };
+        let engine = RtspClientEngine::from_publish_plan(
+            target.clone(),
+            peer_addr.ip(),
+            publish_plan,
+            config.engine.clone(),
+            anchor,
+            now,
+        );
         let (reader, tcp) = tokio::io::split(tcp);
         Ok(Self {
             engine,
@@ -584,9 +578,10 @@ impl<S: AsyncRead + AsyncWrite + Unpin> Session<S> {
                     | RtspClientError::RtspMessage(_)
                     | RtspClientError::Protocol(_)
                     | RtspClientError::ClientUtils(
-                        ClientUtilsError::DialTimeout(_)
-                            | ClientUtilsError::Dial { .. }
-                            | ClientUtilsError::Cancelled
+                        ClientUtilsError::Network(
+                            client_utils::errors::NetworkError::DialTimeout(_)
+                                | client_utils::errors::NetworkError::Dial { .. }
+                        ) | ClientUtilsError::Cancelled
                     )
             )
     }

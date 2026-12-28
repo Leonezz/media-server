@@ -3,8 +3,8 @@
 pub mod descriptor;
 pub mod parameters;
 
+use bytes::{Bytes, BytesMut};
 use codec_vp8::frame::{Vp8Frame, Vp8KeyFrameHeader};
-use tokio_util::bytes::{Bytes, BytesMut};
 use wire_codec::{ByteReader, WireDecode};
 use yams_diagnostics::{Diagnostic, ResultExt, frame};
 
@@ -208,6 +208,7 @@ impl RtpVp8Sequencer {
             return Ok(());
         }
 
+        state.first_header.origins.append(&pkt.header.origins);
         state.buf.extend_from_slice(&vp8_slice);
         state.expected_next_seq = pkt.header.sequence_number.wrapping_add(1);
 

@@ -21,6 +21,22 @@ pub enum SessionOrigin {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, serde::Serialize)]
 pub struct SourceId(u64);
 
+/// Exact in-process identity. A source ID is not a content fingerprint.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, serde::Serialize)]
+pub struct SnapshotRef {
+    pub source_id: SourceId,
+    pub revision: u64,
+}
+
+impl AnalysisSession {
+    pub fn snapshot_ref(&self) -> SnapshotRef {
+        SnapshotRef {
+            source_id: self.source_id,
+            revision: self.revision,
+        }
+    }
+}
+
 impl SourceId {
     pub fn allocate() -> Self {
         static NEXT_SOURCE: AtomicU64 = AtomicU64::new(1);
@@ -30,6 +46,7 @@ impl SourceId {
 
 #[derive(Debug, Clone, Default)]
 pub struct Records<C = ()> {
+    pub capture: Option<CaptureBoundary>,
     pub container_configs: C,
     pub frame_times: imbl::HashMap<crate::FrameId, crate::FrameTime>,
     pub container_header_range: Option<Range<usize>>,
@@ -39,6 +56,101 @@ pub struct Records<C = ()> {
     pub packets: crate::SnapshotVec<PacketRecord>,
     pub transport: crate::SnapshotVec<TransportEvent>,
     pub signaling: crate::SnapshotVec<SignalingEvent>,
+}
+
+/// Receive-side evidence from one concrete RTP input, scoped to this
+/// session. The unit is a capture identity, independent of RTP sequence
+/// numbers. Its optional packet link refers to the observed datagram, never
+/// to synthetic bytes reconstructed by a loss detector.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize)]
+pub struct RtpEvidence {
+    pub unit: u64,
+    pub packet_id: Option<PacketId>,
+    pub track_key: u64,
+    pub media_ssrc: Option<u32>,
+    /// First observed accepted unit of this reorder window, when known.
+    pub generation: Option<u64>,
+    pub decision: RtpDecision,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum RtpDecision {
+    /// The triggering packet advanced a high-water mark. Loss is not final.
+    SequenceGap {
+        expected_seq: u16,
+        actual_seq: u16,
+    },
+    /// A recovered OSN is a decapsulation result. The flag describes only
+    /// the loss detector. Admission and media contribution are separate.
+    RtxRecovered {
+        rtx_ssrc: u32,
+        rtx_seq: u16,
+        recovered_seq: u16,
+        repaired_gap: bool,
+    },
+    RtxSkipped {
+        rtx_ssrc: u32,
+        rtx_seq: u16,
+        reason: RtxSkip,
+    },
+    Admission {
+        seq: u16,
+        outcome: RtpAdmission,
+    },
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum RtpAdmission {
+    Accepted,
+    Resynchronized,
+    AlreadyBuffered,
+    BehindWindow,
+    RetiredSource,
+    UnexpectedPayloadType,
+    IngestFailed,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum RtxSkip {
+    PaddingProbe,
+    Malformed,
+}
+
+/// A sink operation in one capture. A replay can have the same frame sequence
+/// and a different submission. Only a successful local flush confirms delivery.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
+pub struct DeliveryEvidence {
+    pub frame_seq: u64,
+    pub submission: Option<u64>,
+    pub step: DeliveryStep,
+    /// Actual media accepted by the capture sink for this submission.
+    pub record: Option<FrameId>,
+    /// Original contributors at offer time, even for a rejected offer.
+    /// A later replay can use the same frame sequence without another offer.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub source: Option<DeliverySource>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
+pub struct DeliverySource {
+    pub units: Vec<u64>,
+    pub missing_fragments: u16,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum DeliveryStep {
+    Offered,
+    OfferRejected,
+    SubmitFailed,
+    Submitted,
+    Flushed,
+    FlushFailed,
+    FlushTimedOut,
+    FlushCancelled,
 }
 
 /// Immutable queries belonging to exactly one published revision. Readers
@@ -81,6 +193,10 @@ pub trait SessionQueries: Any + Debug + Send + Sync {
     fn sample_fragments(&self, _id: FrameId) -> Option<&[Range<usize>]> {
         None
     }
+    /// A nested syntax unit may itself cross disjoint transport fragments.
+    fn unit_fragments(&self, _unit: &SubUnit) -> Option<&[Range<usize>]> {
+        None
+    }
     /// Shared container pages can carry fragments of different records.
     /// When present, these extents are more specific than the owning packets.
     fn frame_fragments(&self, _id: FrameId) -> Option<&[Range<usize>]> {
@@ -92,11 +208,25 @@ pub trait SessionQueries: Any + Debug + Send + Sync {
     fn maps_transport_bytes(&self, _origin: SessionOrigin) -> bool {
         false
     }
-    fn is_text_event(&self, _event: &SignalingEvent) -> bool {
-        false
+    /// A separate metadata record may belong to exactly one packet even
+    /// when none of its bytes are present in the packet's payload.
+    fn related_packet(&self, _record: TransportId) -> Option<PacketId> {
+        None
     }
-    fn has_backlinks(&self) -> bool {
-        false
+    /// Runtime observations are absent from recordings without a receive tap.
+    /// A packet can have several independent records and zero or more frames.
+    fn rtp_evidence(&self, _record: TransportId) -> Option<&RtpEvidence> {
+        None
+    }
+    fn delivery_evidence(&self, _event: TransportId) -> Option<&DeliveryEvidence> {
+        None
+    }
+    /// Includes the submission and its observed flush outcome, if present.
+    fn delivery_events(&self, _record: FrameId) -> Option<&crate::SnapshotVec<TransportId>> {
+        None
+    }
+    fn backlink_width(&self) -> Option<usize> {
+        None
     }
     fn backlink_packet(&self, _packet: &PacketRecord) -> bool {
         false
@@ -207,6 +337,7 @@ impl Publication {
             source_id: self.source_id,
             revision: self.revision,
             origin: self.origin,
+            capture: draft.capture,
             has_packet_arrivals: self.has_packet_arrivals,
             name: source.display_name().to_owned(),
             source,
@@ -236,6 +367,47 @@ pub struct SampleBinding {
     pub discontinuity: Option<u64>,
 }
 
+/// The definition and exclusive media-byte end of the composition field
+/// selected by the reader. The wire occurrence supplies its start and width.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct CompositionInput {
+    pub record: FrameId,
+    pub track: TrackId,
+    pub field: wire_codec::FieldSpec,
+    pub media_end: usize,
+}
+
+/// A physical modifier selected by the reader, including an explicit zero.
+/// The corresponding field evidence carries its identity and coordinates.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize)]
+#[serde(transparent)]
+pub struct ClockModifier {
+    #[serde(skip)]
+    pub field: wire_codec::FieldSpec,
+    pub value: u32,
+}
+
+/// Preceding access units within one record and their cumulative sample clock.
+/// The offset is the one used by the demuxer, before conversion to microseconds.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
+pub struct SampleOffset {
+    pub media: Range<usize>,
+    pub elapsed_samples: u64,
+    pub sample_rate_hz: u32,
+    pub offset_ns: u64,
+}
+
+/// Additional inputs when the record timestamp alone did not determine DTS.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
+pub struct ClockAdjustment {
+    pub record: FrameId,
+    pub base_ms: i64,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub modifier_ns: Option<ClockModifier>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub sample_offset: Option<SampleOffset>,
+}
+
 /// Optional per-sample facts. Presence means a reader has evidence for
 /// the value. An unknown duration stays unknown even for a known codec.
 pub trait ContainerProjection {
@@ -249,6 +421,13 @@ pub trait ContainerProjection {
         false
     }
     fn sample_binding(&self, _id: FrameId) -> Option<SampleBinding> {
+        None
+    }
+    /// The exact physical field consumed to compute this frame's presentation time.
+    fn composition_input(&self, _id: FrameId) -> Option<CompositionInput> {
+        None
+    }
+    fn clock_adjustment(&self, _id: FrameId) -> Option<&ClockAdjustment> {
         None
     }
     fn presentations(&self) -> usize {
@@ -277,6 +456,9 @@ pub trait ContainerProjection {
     ) -> Option<(PacketId, &'static str)> {
         None
     }
+    fn framing(&self) -> Option<&FramingIndex> {
+        None
+    }
     fn length_width(&self, _s: &AnalysisSession, _id: FrameId) -> Option<u8> {
         None
     }
@@ -295,6 +477,9 @@ impl AnalysisSession {
     /// Only a whole-sample unit inherits every packet fragment. A nested
     /// syntax element keeps its own original extent.
     pub fn unit_ranges<'a>(&'a self, unit: &'a SubUnit) -> &'a [Range<usize>] {
+        if let Some(ranges) = self.queries().unit_fragments(unit) {
+            return ranges;
+        }
         self.frame(unit.frame_id)
             .filter(|frame| frame.payload_range == unit.byte_range)
             .map(|frame| self.sample_ranges(frame))
@@ -357,6 +542,9 @@ impl AnalysisSession {
 
     pub fn enclosing_packet(&self, frame: &MediaFrame) -> Option<(PacketId, &'static str)> {
         self.queries().container()?.enclosing_packet(self, frame)
+    }
+    pub fn framing(&self) -> Option<&FramingIndex> {
+        self.queries().container()?.framing()
     }
     pub fn sample_length_width(&self, id: FrameId) -> Option<u8> {
         self.queries().container()?.length_width(self, id)

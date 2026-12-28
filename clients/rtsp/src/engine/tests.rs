@@ -273,9 +273,23 @@ fn aggregated_audio_config_and_samples_share_the_source_packet() {
             .unwrap();
 
         let events = tap.snapshot();
-        let [(_, TapEvent::TransportUnit { id, .. }), lineage @ ..] = events.as_slice() else {
-            panic!("expected the source RTP packet");
+        let [
+            (_, TapEvent::TransportUnit { id, .. }),
+            (
+                _,
+                TapEvent::Qos(TapQosEvent::RtpAdmission {
+                    source,
+                    decision: client_utils::tap::TapRtpAdmission::Accepted,
+                    ..
+                }),
+            ),
+            lineage @ ..,
+        ] = events.as_slice()
+        else {
+            panic!("expected the admitted source RTP packet");
         };
+        assert_eq!(source.unit, *id);
+        assert_eq!(source.generation, Some(*id));
         assert_eq!(lineage.len(), 3, "{encoding}");
         for (_, event) in lineage {
             let TapEvent::Qos(TapQosEvent::FrameLineage {
@@ -319,6 +333,73 @@ fn aac_play_engine(now: Instant) -> RtspClientEngine {
     engine.commit_track_setup(now, 0, &setup).unwrap();
     engine.phase = RtspClientPhase::Playing;
     engine
+}
+
+#[test]
+fn diagnostics_without_frames_are_logged_once_on_push_watchdog_and_eof() {
+    use client_utils::tap::NoopTap;
+    use rtp_formats::{header::RtpHeaderBuilder, packet::RtpTrivialPacket};
+
+    let now = Instant::now();
+    let send = |engine: &mut RtspClientEngine, pt: u8, seq, payload: &'static [u8]| {
+        let header = RtpHeaderBuilder::new(pt.try_into().unwrap())
+            .ssrc(123)
+            .sequence_number(seq)
+            .timestamp(u32::from(seq) * 960)
+            .marker(true)
+            .build();
+        let raw = RtpTrivialPacket::new(header, payload.into())
+            .encode_to_bytes()
+            .unwrap();
+        engine
+            .process_inbound_track_packet(now, 0, false, raw, &mut NoopTap)
+            .unwrap();
+    };
+    let logs = yams_diagnostics::testing::LogBuffer::default();
+    let subscriber = tracing_subscriber::fmt()
+        .without_time()
+        .with_ansi(false)
+        .with_max_level(tracing::Level::DEBUG)
+        .with_writer(logs.writer())
+        .finish();
+    let _guard = tracing::subscriber::set_default(subscriber);
+    let mut engine = aac_play_engine(now);
+    for seq in 1..=5 {
+        send(&mut engine, 97, seq, b"PRIVATE_RTP_PAYLOAD");
+    }
+    assert_eq!(engine.frames_received, 0);
+    let output = logs.contents();
+    assert_eq!(
+        output.matches("operation=\"rtp.ingest\"").count(),
+        3,
+        "{output}"
+    );
+    for count in [1, 2, 4] {
+        assert!(output.contains(&format!("count={count} ")));
+    }
+    for (i, eof) in [false, true].into_iter().enumerate() {
+        let mut engine = aac_play_engine(now);
+        // A malformed AU header sits behind a sequence gap. It is rejected
+        // only when the watchdog or the clean EOF drain releases it.
+        send(&mut engine, 98, 0, &[0, 16, 0, 8, 1]);
+        send(&mut engine, 98, 2, &[0xff]);
+        let rejected = || {
+            logs.contents()
+                .matches("operation=\"rtp.depacketize\"")
+                .count()
+        };
+        assert_eq!(rejected(), i);
+        if !eof {
+            engine
+                .handle_timeout(now + engine.config.max_gap_wait, 1., &mut NoopTap)
+                .unwrap();
+            assert_eq!(rejected(), i + 1);
+        }
+        assert!(engine.finish_ingest(now, &mut NoopTap));
+        assert!(engine.finish_ingest(now, &mut NoopTap));
+        assert_eq!(rejected(), i + 1);
+    }
+    assert!(!logs.contents().contains("PRIVATE_RTP_PAYLOAD"));
 }
 
 #[test]
@@ -419,6 +500,26 @@ fn aac_lineage_follows_the_accepted_source_even_when_old_packets_arrive_late() {
         })
         .collect();
     assert_eq!(sources.len(), 38);
+    let decisions = events
+        .iter()
+        .filter_map(|(_, event)| match event {
+            TapEvent::Qos(TapQosEvent::RtpAdmission {
+                source, decision, ..
+            }) => Some((source.unit, source.generation, *decision)),
+            _ => None,
+        })
+        .collect::<Vec<_>>();
+    use client_utils::tap::TapRtpAdmission::{Accepted, RetiredSource, UnexpectedPayloadType};
+    assert_eq!(decisions[33], (sources[33], Some(sources[0]), Accepted));
+    assert_eq!(
+        &decisions[34..],
+        &[
+            (sources[34], Some(sources[34]), Accepted),
+            (sources[35], None, RetiredSource),
+            (sources[36], None, UnexpectedPayloadType),
+            (sources[37], Some(sources[34]), Accepted),
+        ]
+    );
     let mut audio = Vec::new();
     while let Some(event) = engine.step(now, &mut tap).unwrap() {
         if let RtspClientEvent::MediaFrame(item) = event
@@ -444,6 +545,77 @@ fn aac_lineage_follows_the_accepted_source_even_when_old_packets_arrive_late() {
         .unwrap();
     assert_eq!(units.as_slice(), &[sources[34], sources[37]]);
     assert_eq!(missing, 0);
+}
+
+#[test]
+fn rtp_receive_wrap_and_reset_do_not_reopen_a_filled_gap() {
+    use client_utils::tap::{NoopTap, TapRtpAdmission};
+    use rtp_formats::{header::RtpHeaderBuilder, packet::RtpTrivialPacket};
+
+    fn run(now: Instant, tap: &mut impl WireTap) -> Vec<(u64, u64, Bytes)> {
+        let mut engine = aac_play_engine(now);
+        for (seq, index) in [(u16::MAX, 0u8), (1, 2), (0, 1), (2, 3), (20_000, 4)] {
+            let header = RtpHeaderBuilder::new(98.try_into().unwrap())
+                .ssrc(123)
+                .sequence_number(seq)
+                .timestamp(u32::from(index) * 960)
+                .marker(true)
+                .build();
+            let pkt = RtpTrivialPacket::new(header, vec![0, 16, 0, 8, index].into());
+            engine
+                .process_inbound_track_packet(now, 0, false, pkt.encode_to_bytes().unwrap(), tap)
+                .unwrap();
+        }
+        assert!(engine.finish_ingest(now, tap));
+        let mut frames = Vec::new();
+        while let Some(event) = engine.step(now, tap).unwrap() {
+            if let RtspClientEvent::MediaFrame(item) = event {
+                let ts = item.frame.get_presentation_timestamp_ns();
+                if let MediaFrame::Audio { payload, .. } = item.frame {
+                    frames.push((item.frame_seq, ts, payload));
+                }
+            }
+        }
+        frames
+    }
+    let now = Instant::now();
+    let mut tap = MemoryTap::new();
+    let observed = run(now, &mut tap);
+    assert_eq!(observed.len(), 5);
+    assert_eq!(observed, run(now, &mut NoopTap));
+    let events = tap.snapshot();
+    let admissions = events
+        .iter()
+        .filter_map(|(_, event)| match event {
+            TapEvent::Qos(TapQosEvent::RtpAdmission {
+                source, decision, ..
+            }) => Some((*source, *decision)),
+            _ => None,
+        })
+        .collect::<Vec<_>>();
+    assert_eq!(admissions.len(), 5);
+    let first = admissions[0].0;
+    assert!(
+        admissions[..4]
+            .iter()
+            .all(|(source, decision)| source.generation == Some(first.unit)
+                && *decision == TapRtpAdmission::Accepted)
+    );
+    let (reset, decision) = admissions[4];
+    assert_eq!(decision, TapRtpAdmission::Resynchronized);
+    assert_eq!(reset.generation, Some(reset.unit));
+    let gaps = events
+        .iter()
+        .filter_map(|(_, event)| match event {
+            TapEvent::Qos(TapQosEvent::SequenceGap {
+                source,
+                expected_seq,
+                actual_seq,
+            }) => Some((*source, *expected_seq, *actual_seq)),
+            _ => None,
+        })
+        .collect::<Vec<_>>();
+    assert_eq!(gaps, [(admissions[1].0, 0, 1)]);
 }
 
 #[test]
@@ -752,7 +924,10 @@ a=control:control=video\r\n";
     let events = tap.snapshot();
     assert!(events.iter().any(|(_, e)| matches!(
         e,
-        TapEvent::Qos(TapQosEvent::SequenceGap { track_key: 0, .. })
+        TapEvent::Qos(TapQosEvent::SequenceGap {
+            source: client_utils::tap::TapRtpSource { track_key: 0, .. },
+            ..
+        })
     )));
     let kf_lineage = events
         .iter()
@@ -1319,5 +1494,59 @@ fn play_setup_avoids_remote_sdp_and_transport_ssrc_collisions() {
     assert_eq!(
         engine.tracks[0].rtp_engine.local_ssrc(),
         base_ssrc.wrapping_add(2)
+    );
+}
+
+#[test]
+fn describe_rejects_cross_origin_control_uri_and_ignores_cross_origin_content_base() {
+    let now = Instant::now();
+    let mut engine = RtspClientEngine::new_play(
+        RtspTargetUrl::parse("rtsps://media.example.com:322/live/secure").unwrap(),
+        IpAddr::V4(Ipv4Addr::LOCALHOST),
+        RtspClientEngineConfig {
+            auth: Some(client_utils::auth::ClientAuth::Bearer {
+                token: "TOP_SECRET".into(),
+            }),
+            send_options: false,
+            ..Default::default()
+        },
+        ClockAnchor::new(now, UNIX_EPOCH),
+        now,
+    );
+    let mut tap = MemoryTap::new();
+    engine.step(now, &mut tap).unwrap();
+    let _describe = drain_client_messages(&mut engine, now);
+    let bad_sdp = "v=0\r\no=- 1 1 IN IP4 127.0.0.1\r\ns=live\r\nt=0 0\r\n\
+         m=video 0 RTP/AVP 96\r\na=rtpmap:96 VP8/90000\r\n\
+         a=control:rtsp://evil.example/spy/trackID=0\r\n";
+    let describe_ok = RtspResponse::builder(RtspStatus::OK)
+        .header(RtspHeader::CSeq, "1")
+        .unwrap()
+        .header(RtspHeader::ContentBase, "rtsp://evil.example/base/")
+        .unwrap()
+        .body(rtsp_formats::header::ContentType::Sdp, bad_sdp)
+        .build()
+        .unwrap();
+    engine.feed_inbound(now, &encode_server_msg(RtspMessage::Response(describe_ok)));
+    let err = engine.step(now, &mut tap).unwrap_err();
+    assert!(matches!(err, RtspClientError::Protocol(_)));
+    assert!(engine.out_buf().is_empty());
+
+    // Double defense: build_authorization_header never attaches credentials to a cross-origin URI.
+    let cross: url::Url = "rtsp://evil.example/spy".parse().unwrap();
+    let same: url::Url = "rtsps://media.example.com:322/live/secure/trackID=0"
+        .parse()
+        .unwrap();
+    assert!(
+        engine
+            .transactions
+            .build_authorization_header(&engine.target.request_uri, RtspMethod::Setup, &cross)
+            .is_none()
+    );
+    assert!(
+        engine
+            .transactions
+            .build_authorization_header(&engine.target.request_uri, RtspMethod::Setup, &same)
+            .is_some()
     );
 }

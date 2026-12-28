@@ -16,21 +16,24 @@ tracing = { workspace = true }
 tokio = { workspace = true, features = ["full"] }
 tokio-util = { workspace = true, features = ["codec", "rt"] }
 socket2 = { workspace = true }
-pnet = { workspace = true }
 futures = { workspace = true }
 
 dimpl = { workspace = true }
 stun-formats = { workspace = true }
-turn-formats = { workspace = true }
+turn-formats = { workspace = true, features = ["framed"] }
 iana-formats = { workspace = true }
 stun-server = { workspace = true }
 server-utils = { workspace = true, features = ["tcp-server", "tls-server"] }
 utils = { workspace = true }
 observability = { workspace = true }
 serde = { workspace = true, features = ["derive"] }
-uuid = { workspace = true }
+uuid = { workspace = true, features = ["v7"] }
+
+[target.'cfg(unix)'.dependencies]
+pnet = { workspace = true }
 
 [dev-dependencies]
+pnet = { workspace = true }
 metrics.workspace = true
 metrics-exporter-prometheus.workspace = true
 tracing-subscriber = { workspace = true }

@@ -16,7 +16,20 @@ use codec_hevc::{
     hvcc::{HevcDecoderConfigurationRecord, HvccNaluStream},
     nalu::{HevcLayerId, HevcNalUnit, HevcNaluHeader},
 };
-use wire_codec::{WireDecode, WireInspect, WireInspectWith};
+use wire_codec::{FieldSpec, WireDecode, WireInspect, WireInspectWith};
+
+const AVC_WIDTH: FieldSpec = AvcDecoderConfigurationRecord::F.length_size_minus_one;
+const HEVC_WIDTH: FieldSpec = HevcDecoderConfigurationRecord::F.length_size;
+
+/// The length declaration belongs to the configuration grammar, regardless
+/// of whether it was supplied as a media record or a sample description.
+pub(crate) fn length_width_field(codec: VideoCodecCommon) -> Option<FieldSpec> {
+    match codec {
+        VideoCodecCommon::AVC => Some(AVC_WIDTH),
+        VideoCodecCommon::HEVC => Some(HEVC_WIDTH),
+        _ => None,
+    }
+}
 
 /// An AVC NAL with exactly the parameter sets in force at its start.
 /// A reconstructed NAL has no contiguous indexed unit to navigate to.
@@ -143,7 +156,7 @@ pub(super) const AVC: Binding = Binding {
     common: Some(VideoCodecCommon::AVC),
     install: install::<NalVideo>,
     create: create::<Avc>,
-    limit: avc_limit,
+    limit: Some(avc_limit),
     configuration: Some(Syntax {
         embeds_units: true,
         watches: &["AVCProfileIndication"],
@@ -229,7 +242,7 @@ pub(super) const HEVC: Binding = Binding {
     common: Some(VideoCodecCommon::HEVC),
     install: install::<NalVideo>,
     create: create::<Hevc>,
-    limit: hevc_limit,
+    limit: Some(hevc_limit),
     configuration: Some(Syntax {
         embeds_units: true,
         ..Syntax::new(
@@ -345,7 +358,16 @@ fn index_sample(packet: Packet<'_>, hevc: bool) -> Outcome {
             } else {
                 FrameKind::VideoDelta
             };
-            Outcome::new(kind, sample.damaged)
+            let mut result = Outcome::new(kind, sample.damaged);
+            result.prefix = Some(PrefixRead::Sample {
+                field: if hevc {
+                    HvccNaluStream::F.nalu_length
+                } else {
+                    AvccNaluStream::F.nalu_length
+                },
+                failures: sample.failures,
+            });
+            result
         }
         Framing::Unit | Framing::Sample(None) => Outcome::new(packet.kind, true),
     }
@@ -366,9 +388,16 @@ impl AccessUnits for Avc {
             packet.children,
         );
         let mut result = Outcome::new(packet.kind, false);
-        match AvcDecoderConfigurationRecord::decode_exact(packet.bytes) {
+        let decoded = AvcDecoderConfigurationRecord::decode_exact(packet.bytes);
+        result.prefix = Some(PrefixRead::Declaration {
+            field: AVC_WIDTH,
+            width: decoded
+                .as_ref()
+                .ok()
+                .map(|cfg| cfg.length_size_minus_one + 1),
+        });
+        match decoded {
             Ok(cfg) => {
-                result.length_size = Some(cfg.length_size_minus_one + 1);
                 result.dimensions = cfg
                     .primary_sps()
                     .map(|sps| (sps.get_video_width() as u32, sps.get_video_height() as u32));
@@ -388,9 +417,13 @@ impl AccessUnits for Hevc {
         }
         packet.append(u::HEVC_DECODER_CONFIG, t::HEVC_HVCC_CONFIG, "hvcC");
         let mut result = Outcome::new(packet.kind, false);
-        match HevcDecoderConfigurationRecord::decode_exact(packet.bytes) {
+        let decoded = HevcDecoderConfigurationRecord::decode_exact(packet.bytes);
+        result.prefix = Some(PrefixRead::Declaration {
+            field: HEVC_WIDTH,
+            width: decoded.as_ref().ok().map(|cfg| cfg.length_size.byte_len()),
+        });
+        match decoded {
             Ok(cfg) => {
-                result.length_size = Some(cfg.length_size.byte_len());
                 result.preview_limit = match VideoConfig::try_from(cfg) {
                     Ok(config) => hevc_limit(&config),
                     Err(_) => Some(TrackCapabilityReason::InvalidDecoderConfig {

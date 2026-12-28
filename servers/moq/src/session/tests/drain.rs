@@ -1,7 +1,7 @@
 use super::*;
 
 #[tokio::test]
-async fn overlapping_video_subscriptions_replay_separately_and_finish_after_cancellation() {
+async fn overlapping_video_subscriptions_fill_on_fetch_and_cancel_independently() {
     let mut session = Session::new().await;
     let id = StreamIdentifier::new("live".to_owned(), "a".to_owned()).unwrap();
     let publisher = session
@@ -9,48 +9,74 @@ async fn overlapping_video_subscriptions_replay_separately_and_finish_after_canc
         .publish(CenterPublish::new(PublishProtocol::RTMP, id))
         .await
         .unwrap();
-    let mut aliases = Vec::new();
-    let mut streams = Vec::new();
-    for request_id in [0, 2] {
-        let (reply, mut actions) = session.request(subscribe(request_id, "a", "video")).await;
-        let Message::SubscribeOk(ok) = reply else {
-            panic!("expected subscription")
-        };
-        if request_id == 0 {
-            session
-                .bindings
-                .dispatch_batch(&mut session.engine, vp8(0, b"first"))
-                .unwrap();
-            actions.extend(session.engine.poll().actions);
-        }
-        let [
-            Action::OpenUniDataStream {
-                context,
-                initial_bytes,
-                ..
-            },
-        ] = actions.as_slice()
-        else {
-            panic!("expected one independent replay: {actions:?}");
-        };
-        let (UniStreamHeader::Subgroup(header), _) =
-            UniStreamHeader::decode_prefix(initial_bytes.clone()).unwrap()
-        else {
-            panic!("expected subgroup")
-        };
-        assert_eq!(header.track_alias, ok.track_alias);
-        assert_eq!(header.group_id, GroupId(0));
-        aliases.push(header.track_alias);
-        let stream = StreamId::new(Side::Server, Dir::Uni, request_id / 2);
-        session.engine.register_opened_uni_stream(context, stream);
-        streams.push(stream);
-    }
-    assert_ne!(aliases[0], aliases[1]);
-    let (reply, actions) = session.request(subscribe(4, "a", "video")).await;
-    assert!(
-        matches!(reply, Message::RequestError(err) if err.error_code == RequestErrorCode::NotSupported)
+    let (Message::SubscribeOk(first), empty) = session.request(subscribe(0, "a", "video")).await
+    else {
+        panic!("expected first subscription")
+    };
+    assert!(empty.is_empty());
+    assert_eq!(first.largest_object(), None);
+    session.inject(vp8(0, b"first"));
+    let actions = session.engine.poll().actions;
+    let [
+        Action::OpenUniDataStream {
+            context,
+            initial_bytes,
+            ..
+        },
+    ] = actions.as_slice()
+    else {
+        panic!("expected a live object {actions:?}");
+    };
+    let (UniStreamHeader::Subgroup(header), _) =
+        UniStreamHeader::decode_prefix(initial_bytes.clone()).unwrap()
+    else {
+        panic!("missing live subgroup")
+    };
+    assert_eq!(header.track_alias, first.track_alias);
+    let stream = StreamId::new(Side::Server, Dir::Uni, 1);
+    session.engine.register_opened_uni_stream(context, stream);
+    let (Message::SubscribeOk(second), actions) = session.request(subscribe(2, "a", "video")).await
+    else {
+        panic!("expected second subscription")
+    };
+    assert_ne!(first.track_alias, second.track_alias);
+    let cut = Location {
+        group: header.group_id,
+        object: ObjectId(0),
+    };
+    assert_eq!(second.largest_object(), Some(cut));
+    assert_eq!(
+        fetched(&actions, RequestId(2)),
+        [(cut, vp8_sample(b"first"))]
     );
-    assert!(actions.is_empty());
+    assert_eq!(
+        actions.len(),
+        1,
+        "history must never also be sent on SUBGROUP"
+    );
+
+    // Per-alias video group retention does not cap the number of subscribers.
+    let (Message::SubscribeOk(third), actions) = session.request(subscribe(4, "a", "video")).await
+    else {
+        panic!("expected a third independent alias")
+    };
+    assert_ne!(third.track_alias, first.track_alias);
+    assert_ne!(third.track_alias, second.track_alias);
+    assert_eq!(third.largest_object(), Some(cut));
+    assert_eq!(
+        fetched(&actions, RequestId(4)),
+        [(cut, vp8_sample(b"first"))]
+    );
+    session.engine.handle_stream_reset(
+        request_stream(RequestId(4)),
+        StreamResetErrorCode::Cancelled,
+    );
+    for event in session.engine.poll().events {
+        session
+            .bindings
+            .handle_event(&mut session.engine, Instant::now(), event)
+            .await;
+    }
     assert!(
         !session
             .bindings
@@ -58,11 +84,25 @@ async fn overlapping_video_subscriptions_replay_separately_and_finish_after_canc
             .unwrap()
             .is_subscribed(RequestId(4))
     );
+    assert!(
+        session
+            .bindings
+            .egress()
+            .unwrap()
+            .is_subscribed(RequestId(2))
+    );
 
-    session
-        .engine
-        .handle_bi_stream_data(StreamId::new(Side::Client, Dir::Bi, 1), &[], true);
-    for event in session.engine.poll().events {
+    session.engine.handle_stream_reset(
+        request_stream(RequestId(0)),
+        StreamResetErrorCode::Cancelled,
+    );
+    let poll = session.engine.poll();
+    assert!(
+        poll.actions
+            .iter()
+            .any(|a| matches!(a, Action::ResetStream {stream_id, ..} if *stream_id == stream))
+    );
+    for event in poll.events {
         session
             .bindings
             .handle_event(&mut session.engine, Instant::now(), event)
@@ -72,28 +112,78 @@ async fn overlapping_video_subscriptions_replay_separately_and_finish_after_canc
         unreachable!()
     };
     frame_info.frame_type = FrameType::CodedFrames;
-    let delta = MediaFrame::Video {
+    session.inject(MediaFrame::Video {
         frame_info,
         payload: VideoFrameUnit::Vp8 {
             frame: Bytes::from_static(&[0x11, 0, 0, 0xaa, 0xbb]),
         },
+    });
+    let actions = session.engine.poll().actions;
+    let [
+        Action::OpenUniDataStream {
+            context: context @ OutboundUniContext::Subgroup { key, .. },
+            ..
+        },
+    ] = actions.as_slice()
+    else {
+        panic!("expected a new live subgroup on the remaining alias: {actions:?}")
     };
+    assert_eq!(key.track_alias, second.track_alias);
+    assert_eq!(key.group_id, cut.group);
+    let next = StreamId::new(Side::Server, Dir::Uni, 3);
+    session.engine.register_opened_uni_stream(context, next);
     session
         .bindings
-        .dispatch_batch(&mut session.engine, delta)
-        .unwrap();
-    assert!(matches!(session.engine.poll().actions.as_slice(),
-        [Action::WriteStream { stream_id, bytes, fin: false }] if *stream_id == streams[1] && !bytes.is_empty()));
-    session.bindings.mark_egress_ended(&mut session.engine);
-    let fins = session.engine.poll().actions;
-    for stream in streams {
-        assert!(fins.iter().any(|action| matches!(action,
-            Action::WriteStream { stream_id, fin: true, .. } if *stream_id == stream)));
-        session.engine.notify_uni_stream_flushed(stream);
-    }
+        .finish_egress(&mut session.engine, PublishDoneCode::TrackEnded);
+    assert!(
+        session
+            .engine
+            .poll()
+            .actions
+            .iter()
+            .any(|action| matches!(action,
+        Action::WriteStream { stream_id, fin: true, .. } if *stream_id == next))
+    );
+    session.engine.notify_uni_stream_flushed(next);
     assert!(!session.engine.has_unfinished_subgroups());
     session.bindings.close().await;
     publisher.close().await.unwrap();
+}
+
+#[tokio::test]
+async fn requester_fin_keeps_subscription_until_publisher_finishes() {
+    let mut session = Session::new().await;
+    let id = StreamIdentifier::new("live".to_owned(), "a".to_owned()).unwrap();
+    let publisher = session
+        .center
+        .publish(CenterPublish::new(PublishProtocol::RTMP, id))
+        .await
+        .unwrap();
+    let sid = request_stream(RequestId(0));
+    let (reply, actions) = session
+        .exchange(Instant::now(), sid, subscribe(0, "a", "video"), true)
+        .await;
+    assert!(matches!(reply, Message::SubscribeOk(_)));
+    assert!(
+        actions.is_empty()
+            && session
+                .bindings
+                .egress()
+                .unwrap()
+                .is_subscribed(RequestId(0))
+    );
+    publisher.close().await.unwrap();
+    session.drain_source().await;
+    let poll = session.engine.poll();
+    assert!(
+        poll.actions.iter().any(|action| matches!(action,
+            Action::WriteStream { stream_id, bytes, fin: true } if *stream_id == sid &&
+                matches!(Message::decode_exact(bytes.clone()).unwrap(), Message::PublishDone(done)
+                    if done.status_code == PublishDoneCode::TrackEnded && done.stream_count == 0)
+        )),
+        "{poll:?}"
+    );
+    session.bindings.close().await;
 }
 
 #[tokio::test]
@@ -119,29 +209,26 @@ async fn ended_egress_bootstraps_the_last_audio_group_when_video_closed_it() {
         payload: Bytes::from_static(b"\x84\xff\xfe"),
     };
     for frame in [audio, vp8(0, b"gop0")] {
-        session
-            .bindings
-            .dispatch_batch(&mut session.engine, frame)
-            .unwrap();
+        session.inject(frame);
     }
     publisher.close().await.unwrap();
-    session.bindings.mark_egress_ended(&mut session.engine);
+    session
+        .bindings
+        .finish_egress(&mut session.engine, PublishDoneCode::TrackEnded);
     let _ = session.engine.poll();
     let (reply, actions) = session.request(subscribe(2, "a", "audio")).await;
     assert!(matches!(reply, Message::SubscribeOk(_)));
-    assert!(
-        actions.iter().any(|action| matches!(
-            action,
-            Action::OpenUniDataStream {
-                context: OutboundUniContext::Subgroup {
-                    track_kind: MoqStandardTrackKind::Audio,
-                    ..
-                },
-                ..
-            }
-        )),
-        "{actions:?}"
+    assert_eq!(
+        fetched(&actions, RequestId(2))[0].1,
+        Bytes::from_static(b"\x84\xff\xfe")
     );
+    assert!(!actions.iter().any(|action| matches!(
+        action,
+        Action::OpenUniDataStream {
+            context: OutboundUniContext::Subgroup { .. },
+            ..
+        }
+    )));
     session.bindings.close().await;
 }
 
@@ -198,58 +285,37 @@ async fn draining_egress_serves_second_rtt_media_subscribes_and_rejects_new_bind
         if let Action::OpenUniDataStream { context, .. } = action {
             session
                 .engine
-                .register_opened_uni_stream(&context, StreamId::new(Side::Server, Dir::Uni, 0));
+                .register_opened_uni_stream(&context, StreamId::new(Side::Server, Dir::Uni, 1));
         }
     }
 
     // Upstream closes immediately after the single GOP; drain buffered frames into Egress and mark ended.
     publisher.close().await.unwrap();
-    while let Some(frame) = session
-        .bindings
-        .receivers()
-        .1
-        .and_then(|rx| rx.subscription.try_recv().ok().flatten())
-    {
-        session
-            .bindings
-            .dispatch_batch(&mut session.engine, frame)
-            .unwrap();
-    }
-    session.bindings.mark_egress_ended(&mut session.engine);
+    session.drain_source().await;
     assert!(session.bindings.is_egress_draining());
-    let _ = session.engine.poll();
+    session.engine.poll();
 
-    // RTT 2: "video" and "audio" SUBSCRIBEs against the draining egress must be served from
-    // cached GOPs and immediately have their subgroup streams finished with FIN!
-    for (req_id, track_name, expected_kind, uni_index) in [
-        (2, "video", MoqStandardTrackKind::Video, 1),
-        (4, "audio", MoqStandardTrackKind::Audio, 2),
+    // Each late reader gets a finite fill cut from the same sealed timeline.
+    for (req_id, track_name, expected) in [
+        (2, "video", vp8_sample(b"gop0")),
+        (4, "audio", Bytes::from_static(b"\x84\xff\xfe")),
     ] {
         let (reply, actions) = session.request(subscribe(req_id, "a", track_name)).await;
-        assert!(matches!(reply, Message::SubscribeOk(_)), "{reply:?}");
-        let mut opened_fin = false;
-        let sid = StreamId::new(Side::Server, Dir::Uni, uni_index);
-        for action in actions {
-            if let Action::OpenUniDataStream {
-                context,
-                fin,
-                initial_bytes,
-            } = action
-                && let OutboundUniContext::Subgroup { track_kind, .. } = &context
-            {
-                assert_eq!(*track_kind, expected_kind);
-                assert!(!initial_bytes.is_empty());
-                opened_fin = fin;
-                session.engine.register_opened_uni_stream(&context, sid);
+        let Message::SubscribeOk(ok) = reply else {
+            panic!("unexpected response {reply:?}")
+        };
+        let objects = fetched(&actions, RequestId(req_id));
+        assert_eq!(
+            objects.last().unwrap(),
+            &(ok.largest_object().unwrap(), expected)
+        );
+        assert!(!actions.iter().any(|action| matches!(
+            action,
+            Action::OpenUniDataStream {
+                context: OutboundUniContext::Subgroup { .. },
+                ..
             }
-        }
-        let follow_up_fin = session.engine.poll().actions.into_iter().any(
-            |a| matches!(a, Action::WriteStream { stream_id, fin: true, .. } if stream_id == sid),
-        );
-        assert!(
-            opened_fin || follow_up_fin,
-            "2nd-RTT {track_name} subgroup on draining egress must immediately carry FIN"
-        );
+        )));
     }
 
     // New stream or publish bindings while draining must be rejected with GoingAway.

@@ -97,10 +97,7 @@ impl InspectView {
             })
         };
         let unit = self
-            .tree
-            .ancestors_and_self(root.id)
-            .into_iter()
-            .find_map(|id| self.sample_at(id))
+            .enclosing_sample(root.id)
             .or(self.source_frame)
             .and_then(owner)
             .or_else(|| {
@@ -148,10 +145,10 @@ impl InspectView {
         region: UnitRegion,
         detail: InspectView,
     ) -> Result<Self, ExpansionError> {
-        if self.source != session.source_id
+        if self.snapshot.source_id != session.source_id
             || (self.has_unit_pages()
-                && self.revision != session.revision
-                && !session.extends_revision(self.revision))
+                && self.snapshot.revision != session.revision
+                && !session.extends_revision(self.snapshot.revision))
             || !detail.belongs_to(session)
             || self.unit_region(session, region.branch) != Some(region)
         {
@@ -317,7 +314,7 @@ impl InspectView {
                 )
                 .map_err(reject)?;
         }
-        next.revision = session.revision;
+        next.snapshot = session.snapshot_ref();
         next.unit_pages.insert(region.unit, detail.error_message);
         Ok(next)
     }

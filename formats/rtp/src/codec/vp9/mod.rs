@@ -3,11 +3,11 @@
 pub mod descriptor;
 pub mod parameters;
 
+use bytes::{Bytes, BytesMut};
 use codec_vp9::{
     config::inspect_vp9_sample,
     header::{Vp9IntraFrameInfo, Vp9Profile},
 };
-use tokio_util::bytes::{Bytes, BytesMut};
 use wire_codec::{ByteReader, WireDecode};
 use yams_diagnostics::{Diagnostic, ResultExt, frame};
 
@@ -212,6 +212,7 @@ impl RtpVp9Sequencer {
             return Ok(());
         }
 
+        state.first_header.origins.append(&pkt.header.origins);
         state.buf.extend_from_slice(&vp9_slice);
         state.expected_next_seq = pkt.header.sequence_number.wrapping_add(1);
 

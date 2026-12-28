@@ -73,7 +73,7 @@ impl Diagnostic for ObservabilityError {
     }
 }
 
-#[cfg(any(feature = "cpu-profiling", feature = "otlp"))]
+#[cfg(feature = "cpu-profiling")]
 pub(crate) fn worker_reason(error: &tokio::task::JoinError) -> Reason {
     if error.is_cancelled() {
         reason!("task.cancelled")

@@ -3,8 +3,8 @@
 <head>
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
-  <meta name="description" content="YAMS 是开源 Rust 流媒体工具箱。用 Server 分发直播并在服务端控制台对比播放，用 Client 验证推拉流，再用 Analyzer 和 yams-probe 逐帧排查。" data-en="Stream over RTMP, RTSP, WebRTC, HLS and DASH with YAMS Server. Test delivery with Client and inspect frames with Analyzer or yams-probe.">
-  <title data-en="YAMS — Rust media server, stream testing and frame analysis">YAMS — 开源流媒体服务器、推拉流测试与逐帧分析</title>
+  <meta name="description" content="YAMS 是开源 Rust 流媒体工具箱。Server 支持 RTMP、RTSP、WebRTC、HLS 和 DASH 直播分发。用 Studio 对比播放，用 Client 验证推拉流，再用 Analyzer 或 yams-probe 逐帧排查。" data-en="YAMS is an open-source Rust streaming toolkit. Server streams over RTMP, RTSP, WebRTC, HLS and DASH. Compare playback in Studio, test push and pull with Client and inspect frames with Analyzer or yams-probe.">
+  <title data-en="YAMS — Open-source Rust media server, stream testing and frame analysis">YAMS — 开源 Rust 流媒体服务器、推拉流测试与逐帧分析</title>
   <link rel="icon" href="./yams.svg" type="image/svg+xml">
   <link rel="stylesheet" href="./style.css">
   <link rel="stylesheet" href="./analyzer.css">
@@ -116,8 +116,9 @@
           <div class="command"><pre><code>./yams-probe doctor --demo --format json</code></pre></div>
           <details>
             <summary data-en="Inspect a timestamp error in the CLI test sample">用命令行测试样本检查时间戳错误</summary>
-            <p data-en="In the CLI sample, video DTS falls from 99 to 90 ms. The report flags DTS_ROLLBACK. Inspect the AVC configuration in frame 1 below.">命令行样本中的视频 DTS 从 99 毫秒退到 90 毫秒，报告中会出现 DTS_ROLLBACK。用以下命令查看第 1 号帧的 AVC 配置。</p>
-            <div class="command"><pre><code>./yams-probe inspect --demo --frame 1 --layer 1</code></pre></div>
+            <p data-en="Video DTS falls from 99 to 90 ms. Record #11 also declares 64 bytes of NAL data but has only four. Inspect the length field and its source, then list the samples using the configuration from record #1.">视频 DTS 从 99 毫秒退到 90 毫秒。记录 #11 还声明了 64 字节的 NAL 数据，正文却只剩 4 字节。先核对长度字段和来源，再反查使用记录 #1 配置的样本。</p>
+            <div class="command"><pre><code>./yams-probe inspect --demo --record 11 --layer frame --path nalu_length --explain --format json
+./yams-probe query framing --demo --declared-by 1 --limit 5</code></pre></div>
           </details>
           <div class="tool-links">
             <a class="text-link" href="#download-probe"><span data-en="Get yams-probe">下载 yams-probe</span><svg aria-hidden="true"><use href="#arrow"/></svg></a>
@@ -201,6 +202,7 @@
 
         <div class="analyzer-tabs" aria-labelledby="analyzer-heading" hidden>
           <button type="button" id="tab-film" aria-controls="analyzer-film" data-en="Film · 0:36">短片 · 0:36</button>
+          <button type="button" id="tab-three-platforms" aria-controls="analyzer-three-platforms" data-en="Three platforms · 0:48">三端实测 · 0:48</button>
           <button type="button" id="tab-reference" aria-controls="analyzer-reference" data-en="References">参考帧</button>
           <button type="button" id="tab-timing" aria-controls="analyzer-timing" data-en="Timing">时序</button>
           <button type="button" id="tab-bitstream" aria-controls="analyzer-bitstream" data-en="Bits">码流</button>
@@ -227,6 +229,30 @@
               <summary data-en="Film transcript">影片文字版</summary>
               <p data-en="Wheels roll and music begins. A train freezes in Analyzer. Motion vectors appear over the cab. A point on the windshield in #453 leads to a matching location in #451.">车轮声和音乐响起，列车定格在 Analyzer 窗口中。运动矢量叠在车头。选中 #453 挡风玻璃上的一个像素，在 #451 上找到对应的预测位置。</p>
               <p data-en="Lines connect decode and display positions. Selecting slice_type highlights five bits. The music dips as a selection from the waveform plays. Export extends #428–570 back to a keyframe. The train passes and the music fades.">连线对应解码顺序和显示顺序。选中 slice_type，原始字节中有 5 位高亮。拖选波形，音乐减弱，列车声响起。导出时，#428 到 #570 的选区向前对齐关键帧。列车驶过，音乐淡出。</p>
+            </details>
+          </figcaption>
+        </figure>
+        <figure id="analyzer-three-platforms">
+          <div class="analyzer-player">
+            <video controls playsinline preload="none" loading="lazy" width="2560" height="1440" poster="./media/analyzer/three-platforms.jpg"
+                   src="./media/analyzer/three-platforms.mp4" aria-labelledby="three-platforms-name">
+              <track kind="subtitles" src="./media/analyzer/en/three-platforms.vtt" srclang="en" label="English">
+              <a href="./media/analyzer/three-platforms.mp4" data-en="Open the MP4">打开 MP4 视频</a>
+            </video>
+            <button class="play" type="button" hidden>
+              <svg width="17" height="18" viewBox="0 0 17 18" fill="currentColor" aria-hidden="true"><path d="M1 1.6a1 1 0 0 1 1.5-.9l13 7.4a1 1 0 0 1 0 1.8l-13 7.4a1 1 0 0 1-1.5-.9Z"/></svg>
+              <span data-en="Watch the test">观看实测</span><span>0:48</span>
+            </button>
+          </div>
+          <figcaption>
+            <small>train.flv &nbsp;/&nbsp; #464</small>
+            <h3 id="three-platforms-name" data-en="Can three systems find the same bad timestamp?">改了一个字节，三端都能找到吗？</h3>
+            <p id="three-platforms-description" data-en="We changed one byte in a test FLV. On macOS, Windows 11 and Ubuntu, Analyzer flags the same 50 ms jump backwards at record #464. The Windows recording uses a test build.">我们在测试用的 FLV 文件里改了时间戳的一个字节。macOS、Windows 11 和 Ubuntu 都在记录 #464 发现解码时间回退了 50 毫秒。片中的 Windows 版为测试构建。</p>
+            <a class="text-link" href="./media/analyzer/three-platforms.mp4" download="YAMS-Analyzer-Three-Platforms.mp4"><span data-en="Download the film · MP4">下载实测短片 · MP4</span><svg aria-hidden="true"><use href="#download-icon"/></svg></a>
+            <details class="transcript">
+              <summary data-en="Film transcript">影片文字版</summary>
+              <p data-en="A train approaches. On Windows the warning opens record #464. Ubuntu shows decode time falling from 5,972 to 5,922 ms. The last byte of the timestamp changed from 76 to 22 in hex.">列车驶近。点击 Windows 上的告警，定位到 #464。Ubuntu 的时序视图显示解码时间从 5972 毫秒退到 5922 毫秒。时间戳的最后一个字节从十六进制的 76 变成了 22。</p>
+              <p data-en="Motion vectors point to a reference picture. A 3.41-second waveform selection plays the passing train. The report on macOS and the results on both other systems all point to #464.">运动矢量指向参考帧。拖选波形，听到选区里 3.41 秒的列车声。画面切到 macOS 的报告导出菜单，三端的诊断结果都指向 #464。</p>
             </details>
           </figcaption>
         </figure>
@@ -297,7 +323,7 @@
         </figure>
 
         <div class="analyzer-resources">
-          <a class="text-link" href="./media/analyzer/train-passage.mp4" download><svg aria-hidden="true"><use href="#download-icon"/></svg><span data-en="Try the same MP4 · 7.1 MiB">下载同一份样片 · 7.1 MiB</span></a>
+          <a class="text-link" href="./media/analyzer/train-passage.mp4" download><svg aria-hidden="true"><use href="#download-icon"/></svg><span data-en="Original MP4 for #453 · 7.1 MiB">下载 #453 原始样片 · 7.1 MiB</span></a>
           <details id="analyzer-try">
             <summary data-en="Follow along with record #453">跟着记录 #453 操作</summary>
             <p data-en="Open the original MP4 in Analyzer. Press G, enter 453 and press Return. Use keys 2–5 to switch views. Record numbers and byte offsets are specific to this file.">用 Analyzer 打开原始 MP4。按 G，输入 453 后回车，按数字键 2 到 5 切换视图。记录号和字节偏移只对应这份文件。</p>
@@ -312,11 +338,12 @@
           </details>
           <details id="analyzer-press">
             <summary data-en="Press kit and film downloads">媒体素材与短片下载</summary>
-            <p><span data-en="Recorded on macOS with">录自 macOS 版</span>
+            <p><span data-en="The 36-second film was recorded on macOS with">36 秒短片录自 macOS 版</span>
               <a href="https://github.com/Leonezz/media-server/releases/tag/v0.1.0-alpha.2">YAMS Analyzer v0.1.0-alpha.2</a> ·
-              <span data-en="The kit includes both films, captions, screenshots, icons and credits.">媒体包包含中英文影片、字幕、截图、图标和素材署名。</span>
+              <span data-en="The kit includes both languages of that film, captions, screenshots, icons and credits.">媒体包包含该短片的中英文版本、字幕、截图、图标和素材署名。</span>
             </p>
             <div class="analyzer-press-links">
+              <a href="./media/analyzer/three-platforms.mp4" download="YAMS-Analyzer-Three-Platforms.mp4" data-en="48 s cross-platform test · MP4">48 秒三端实测 · MP4</a>
               <a href="./media/analyzer/zh/promo.mp4" download="YAMS-Analyzer.mp4" data-en="36 s film · MP4">36 秒短片 · MP4</a>
               <a href="./media/analyzer/gallery.mp4" download="YAMS-Analyzer-15s.mp4" data-en="15 s silent cut · MP4">15 秒静音短片 · MP4</a>
               <a href="./media/analyzer/press.zip" download="YAMS-Analyzer-Press.zip" data-en="Press kit · ZIP">下载媒体包 · ZIP</a>
@@ -452,6 +479,9 @@
           <p class="eyebrow">Protocols</p>
           <h3 data-en="Streaming protocols">协议支持</h3>
           <p data-en="Each example points to the same local stream, live/demo. Your player must support the chosen codecs. RTMP and FLV use enhanced formats for video beyond H.264 or for Opus audio.">以下地址指向本机的同一路流 live/demo。播放器需支持源流编码。使用 H.264 以外的视频或 Opus 音频时，请选用支持增强封装的 RTMP 或 FLV 客户端。</p>
+          <p data-en="Optional TLS listeners support RTMPS, RTSPS and HTTPS. HTTP/3 (H3) shares the HTTPS port over UDP. Relay pulls from origins or pushes to another server. VOD serves archived CMAF files with byte ranges.">可选的 TLS 监听支持 RTMPS、RTSPS 和 HTTPS。HTTP/3（H3）使用同端口的 UDP。Relay 可拉流回源或主动转推，VOD 支持按字节范围读取 CMAF 归档。</p>
+          <p data-en="Analyzer captures WHEP and HTTP-TS, and reads MPEG-TS, MPEG-PS, MKV/WebM and Ogg files. Codec libraries include G.711, G.722 and ProRes.">Analyzer 支持抓取 WHEP 和 HTTP-TS，读取 MPEG-TS、MPEG-PS、MKV/WebM 和 Ogg 文件。编解码库覆盖 G.711、G.722 和 ProRes。</p>
+          <p data-en="The WebRTC client exposes DataChannel messages. SFrame provides frame protection in the library. CMAF output supports CENC encryption.">WebRTC 客户端提供 DataChannel 消息接口。SFrame 库提供帧保护能力，CMAF 输出支持 CENC 加密。</p>
           <a class="text-link" href="https://github.com/Leonezz/media-server/blob/master/config/config.example.ini" target="_blank" rel="noopener"><span data-en="View sample configuration">查看示例配置</span><svg aria-hidden="true"><use href="#external"/></svg></a>
         </div>
         <div class="protocol-list">
@@ -496,9 +526,19 @@
             <p data-en="Open the live MPD. DASH and HLS share the same CMAF segment window.">从动态 MPD 清单开始播放。DASH 与 HLS 复用同一个 CMAF 分片窗口。</p>
             <div class="endpoint"><code>http://127.0.0.1:8000/dash/v1/live/demo/manifest.mpd</code></div>
           </details>
+          <details id="contribution" name="protocol">
+            <summary><strong>SRT / RIST</strong><span data-en="Publish &amp; play">推流 / 拉流</span><i></i></summary>
+            <p data-en="Carry MPEG-TS over SRT or RIST. Enable the listener first. Each RIST listener ingests or serves one stream. Analyzer can capture both protocols.">通过 SRT 或 RIST 传输 MPEG-TS。请先启用监听。每个 RIST 监听端选择接收或分发一路流。Analyzer 支持抓取这两种协议。</p>
+          </details>
+          <details id="cameras" name="protocol">
+            <summary><strong>GB/T 28181 / ONVIF</strong><span data-en="Camera input">摄像机接入</span><i></i></summary>
+            <p data-en="Register GB/T 28181 devices and invite PS over RTP. Client can also query an ONVIF camera for its RTSP address and pull the stream.">注册 GB/T 28181 设备并邀请推送 PS over RTP。Client 也能向 ONVIF 摄像机查询 RTSP 地址，再拉取媒体流。</p>
+          </details>
           <details id="moq" name="protocol">
             <summary><strong>MoQ</strong><span data-en="Publish &amp; play">推流 / 拉流</span><i></i></summary>
-            <p data-en="Connect over native QUIC or WebTransport. Studio connects to the WebTransport endpoint below and selects the namespace [‘yams’, ‘live’, ‘demo’].">支持原生 QUIC 和 WebTransport。Studio 连接下方 WebTransport 地址后，通过命名空间 [“yams”, “live”, “demo”] 选择媒体流。</p>
+            <p data-en="YAMS uses MOQT-23 with MSF-02 catalogs and LOC-05 media objects. Native QUIC accepts only the moqt-23 ALPN. WebTransport must select moqt-23. The Rust client uses draft 17 with reliable resets. The server also accepts draft 02 or 07 from browsers with an allowed origin.">YAMS 使用 MOQT-23、MSF-02 轨道目录和 LOC-05 媒体对象。原生 QUIC 只接受 ALPN moqt-23。WebTransport 必须选定 moqt-23 作为应用协议。Rust 客户端使用要求可靠重置的草案 17。服务端也接受来源获准、明确声明草案 02 或 07 的浏览器。</p>
+            <p data-en="Studio connects to the WebTransport endpoint below and selects the namespace [‘yams’, ‘live’, ‘demo’]. Your browser must also support the stream’s codecs through WebCodecs.">Studio 连接下方 WebTransport 地址，通过命名空间 [“yams”, “live”, “demo”] 选择媒体流。浏览器还需通过 WebCodecs 支持该流使用的编解码器。</p>
+            <p data-en="An optional experimental relay forwards binary MOQT objects on a separate UDP port. Studio continues to use the media port.">实验性的对象中继可在独立 UDP 端口转发二进制 MOQT 对象。Studio 继续使用媒体端口。</p>
             <div class="endpoint"><code>https://127.0.0.1:4443/moq</code></div>
           </details>
         </div>
@@ -633,13 +673,22 @@
           <p><a href="#client" data-en="Run the two-protocol matrix">运行两种拉流协议的测试</a><span data-en=" with the sample server. Look for two passed cases and zero failures. Check the audio and video frame counts, time to first media frame and cleanup status for each output.">，使用示例服务配置。先核对报告中是否有两项通过、零项失败。再分别查看两条拉流路径的音视频帧数、首个媒体帧耗时和清理状态。</span></p>
           <p data-en="If only RTSP fails, compare its first frame and codecs with the HTTP-FLV result for the same input. If both pass but the player shows a blank picture, check the video frame count and the player’s codec support. Receiving audio alone can produce a first-frame time.">如果只有 RTSP 失败，先用同一推流的 HTTP-FLV 结果对照首帧和编码。如果两项都通过但播放器黑屏，检查视频帧数和播放器支持的编码。只收到音频也可能有首个媒体帧耗时。</p>
         </details>
-        <details>
+        <details id="analyzer-inputs">
           <summary><strong data-en="What can Analyzer open?">Analyzer 能打开什么？</strong><i></i></summary>
-          <p data-en="Open MP4, fMP4, CMAF, FLV, IVF, H.264 or HEVC Annex B, AV1 OBU, AAC ADTS, MP3, AC-3 and local HLS or DASH recordings. For a media-only fragment, open the matching initialization file with it. Live capture supports RTMP, RTSP, HTTP-FLV, HTTP-fMP4, HLS, DASH and MoQ.">本地可以打开 MP4、fMP4、CMAF、FLV、IVF、H.264 或 HEVC 的 Annex B 码流、AV1 OBU、AAC ADTS、MP3、AC-3，以及 HLS 和 DASH 点播录制。单独检查媒体分片时，请同时打开对应的初始化文件。直播抓取支持 RTMP、RTSP、HTTP-FLV、HTTP-fMP4、HLS、DASH 和 MoQ。</p>
+          <p data-en="Open MP4, MOV with ProRes, fMP4, CMAF, FLV, MPEG-TS, MPEG-PS, Matroska (MKV/WebM), Ogg, IVF and local HLS or DASH recordings. For a media-only fragment, open the matching initialization file with it.">本地可以打开 MP4、含 ProRes 的 MOV、fMP4、CMAF、FLV、MPEG-TS、MPEG-PS、Matroska（MKV/WebM）、Ogg、IVF，以及 HLS 和 DASH 点播录制。单独检查媒体分片时，请同时打开对应的初始化文件。</p>
+          <p data-en="Analyzer also reads H.264 or HEVC Annex B, AV1 OBU, AAC ADTS, MP3, AC-3 and E-AC-3.">Analyzer 也能读取 H.264 或 HEVC 的 Annex B 码流、AV1 OBU、AAC ADTS、MP3、AC-3 和 E-AC-3。</p>
+          <p data-en="Inspect VVC pictures in Annex B and MPEG-TS, and AV2 temporal units in OBU, IVF and experimental MP4 files. Native playback is unavailable for both codecs.">可检查 Annex B 和 MPEG-TS 中的 VVC 画面，以及 OBU、IVF 和实验性 MP4 文件中的 AV2 时间单元。两种编码均未接入原生播放。</p>
+          <p data-en="For network diagnostics, open PCAP or PCAPNG captures, RTSP messages or SDP files.">排查网络问题时，可以打开 PCAP 或 PCAPNG 抓包文件、RTSP 报文和 SDP 文件。</p>
+          <p data-en="Live capture supports RTMP, RTSP, WHEP, HTTP-FLV, HTTP-fMP4, HTTP-TS, HLS, DASH, MoQ, SRT and RIST.">直播抓取支持 RTMP、RTSP、WHEP、HTTP-FLV、HTTP-fMP4、HTTP-TS、HLS、DASH、MoQ、SRT 和 RIST。</p>
         </details>
         <details>
           <summary><strong data-en="Does the media server transcode?">跨协议分发会转码吗？</strong><i></i></summary>
           <p data-en="YAMS Server repackages encoded frames without transcoding. The output container, protocol and player must support the source codecs.">YAMS Server 重新封装已编码的音视频帧，不做转码。能否播放取决于目标协议、封装格式和播放器是否支持源编码。</p>
+        </details>
+        <details>
+          <summary><strong data-en="How can a local agent track live streams?">本机 Agent 怎样跟踪开播和下线？</strong><i></i></summary>
+          <p data-en="Read the current node state at GET /rest/v1/node. For live updates, GET /rest/v1/node/watch sends a snapshot followed by changes over SSE. The agent can reconnect to get a fresh snapshot.">通过 GET /rest/v1/node 读取节点当前状态。需要实时跟踪时，GET /rest/v1/node/watch 会通过 SSE 先发送快照，再推送变化。断线重连后会收到新快照。</p>
+          <p data-en="Build yam_agent and yam_scheduler from source to try RTMP publishing and HTTP-FLV playback across nodes. The scheduler returns a direct media URL. Use this unauthenticated demo only on a trusted test network.">从源码构建 yam_agent 和 yam_scheduler，即可在多个节点间验证 RTMP 推流和 HTTP-FLV 播放调度。调度器返回媒体直连地址。演示服务没有鉴权，仅限可信测试网络。</p>
         </details>
         <details>
           <summary><strong data-en="Can I host the server console myself?">可以自己部署服务端控制台吗？</strong><i></i></summary>

@@ -1,5 +1,5 @@
+use either::Either;
 use num::ToPrimitive;
-use tokio_util::either::Either;
 use wire_codec::{ByteWriter, WireEncode, WireEncodeWith};
 
 use crate::chunk::errors::ChunkMessageError;

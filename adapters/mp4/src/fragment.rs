@@ -5,10 +5,12 @@ use std::{
 
 use bytes::Bytes;
 
-use mp4_formats::{fourcc::FourCC, mp4_box::Mp4Box};
+use mp4_formats::{
+    boxes::{MovieFragmentBox, TrackExtendsBox, TrackFragmentHeaderBox, TrunSample},
+    fourcc::FourCC,
+    mp4_box::Mp4Box,
+};
 use wire_codec::WireDecode;
-
-use mp4_formats::boxes::{MovieFragmentBox, TrackExtendsBox};
 
 use crate::{
     errors::{Mp4AdapterError, Mp4AdapterResult},
@@ -54,6 +56,79 @@ pub struct FragmentSample {
     pub flags_explicit: bool,
 }
 
+/// The duration selected for one sample, in the track's media timescale.
+/// A present zero wins just like any other value.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SampleDuration {
+    /// The sample's own `trun` entry.
+    Sample(u32),
+    /// The enclosing `traf`'s `tfhd.default_sample_duration`.
+    Fragment(u32),
+    /// The matching `trex.default_sample_duration`. The index is zero-based
+    /// in the initialization's `all_trex` slice supplied to this resolution.
+    Track { trex: usize, ticks: u32 },
+    /// Neither the sample nor its fragment declares a duration, and the
+    /// supplied initialization has no matching track default.
+    Missing,
+}
+
+impl SampleDuration {
+    // Resolve the inherited value once per traf, even for large runs.
+    fn inherited(
+        header: &TrackFragmentHeaderBox,
+        track: Option<(usize, &TrackExtendsBox)>,
+    ) -> Self {
+        if let Some(ticks) = header.default_sample_duration {
+            Self::Fragment(ticks)
+        } else if let Some((trex, defaults)) = track {
+            Self::Track {
+                trex,
+                ticks: defaults.default_sample_duration,
+            }
+        } else {
+            Self::Missing
+        }
+    }
+
+    fn resolve(self, sample: &TrunSample) -> Self {
+        sample.duration.map_or(self, Self::Sample)
+    }
+
+    /// The effective duration. Zero is distinct from an absent declaration.
+    pub fn ticks(self) -> Option<u32> {
+        match self {
+            Self::Sample(ticks) | Self::Fragment(ticks) | Self::Track { ticks, .. } => Some(ticks),
+            Self::Missing => None,
+        }
+    }
+}
+
+/// One duration use in the caller's input and initialization. The zero-based
+/// indices address the original `moof.trafs[traf].truns[run].samples[sample]`,
+/// before filtering and DTS sorting. A failed layout can still locate the
+/// sample's bytes, decode time, or duration independently.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct DurationBinding {
+    pub moof_offset: u64,
+    pub track_id: u32,
+    pub traf: usize,
+    pub run: usize,
+    pub sample: usize,
+    pub timescale: NonZeroU32,
+    /// Decode time before this row advances the clock. A lost clock stays
+    /// unknown even if this row has an explicit duration.
+    pub dts_ticks: Option<u64>,
+    pub duration: SampleDuration,
+    /// Start of the sample when known, even if its end overflows.
+    pub file_offset: Option<u64>,
+    /// Declared size in bytes, independent of whether its start is known.
+    pub size: Option<u32>,
+}
+
+/// Layout outcome for the same sample as a [`DurationBinding`]. Success
+/// describes this row only and does not imply commitment of the fragment.
+pub type FragmentRowResult<'a> = Result<&'a TrackSample, &'a FragmentIssue>;
+
 // A constraint in a later traf applies to the entire track, including earlier
 // runs in this moof. Record it before resolving offsets or advancing clocks.
 pub(crate) fn essential_groups(moof: &MovieFragmentBox) -> impl Iterator<Item = (u32, FourCC)> {
@@ -73,36 +148,22 @@ pub fn resolve_moof_samples(
     audio: Option<&mut TrackFragmentDefaults>,
     all_trex: &[TrackExtendsBox],
 ) -> Mp4AdapterResult<Vec<FragmentSample>> {
-    resolve_moof_samples_with_subtitle(moof, moof_offset, video, audio, None, all_trex)
+    resolve_moof_samples_with_durations(moof, moof_offset, video, audio, all_trex, |_, _| {})
 }
 
-pub(crate) fn resolve_moof_samples_with_subtitle(
+/// Observe each selected sample's duration together with the actual layout
+/// result, in syntax order. These are local decisions, including the first
+/// failing row. A later error still rolls back all decode clock advances.
+/// The observer borrows the result and controls how much evidence to retain.
+pub fn resolve_moof_samples_with_durations(
     moof: &MovieFragmentBox,
     moof_offset: u64,
     video: Option<&mut TrackFragmentDefaults>,
     audio: Option<&mut TrackFragmentDefaults>,
-    subtitle: Option<&mut TrackFragmentDefaults>,
     all_trex: &[TrackExtendsBox],
+    on_duration: impl FnMut(DurationBinding, FragmentRowResult<'_>),
 ) -> Mp4AdapterResult<Vec<FragmentSample>> {
-    Ok(
-        resolve_moof_samples_indexed(moof, moof_offset, video, audio, subtitle, all_trex)?
-            .into_iter()
-            .map(|(fs, _, _)| fs)
-            .collect(),
-    )
-}
-
-/// Same as [`resolve_moof_samples_with_subtitle`], preserving each sample's originating
-/// `(traf_index, sample_in_traf)` across `dts_ns` sorting so `senc` entries bind 1:1.
-pub(crate) fn resolve_moof_samples_indexed(
-    moof: &MovieFragmentBox,
-    moof_offset: u64,
-    video: Option<&mut TrackFragmentDefaults>,
-    audio: Option<&mut TrackFragmentDefaults>,
-    subtitle: Option<&mut TrackFragmentDefaults>,
-    all_trex: &[TrackExtendsBox],
-) -> Mp4AdapterResult<Vec<(FragmentSample, usize, usize)>> {
-    let mut selected = [video, audio, subtitle];
+    let mut selected = [video, audio, None];
     for (id, kind) in essential_groups(moof) {
         if let Some(track) = selected.iter_mut().flatten().find(|t| t.track_id == id) {
             track.unsupported_essential_group.get_or_insert(kind);
@@ -118,7 +179,15 @@ pub(crate) fn resolve_moof_samples_indexed(
             grouping_type,
         });
     }
-    resolve_selected_samples(moof, moof_offset, selected, std::iter::empty(), all_trex)
+    let resolved = resolve_selected_samples(
+        moof,
+        moof_offset,
+        selected,
+        std::iter::empty(),
+        all_trex,
+        on_duration,
+    )?;
+    Ok(resolved.into_iter().map(|(sample, _, _)| sample).collect())
 }
 
 /// Track selection must account for all essential groups before resolving runs,
@@ -129,6 +198,7 @@ pub(crate) fn resolve_selected_samples<'a>(
     selected: [Option<&'a mut TrackFragmentDefaults>; 3],
     alternates: impl Iterator<Item = &'a mut TrackFragmentDefaults>,
     all_trex: &[TrackExtendsBox],
+    mut on_duration: impl FnMut(DurationBinding, FragmentRowResult<'_>),
 ) -> Mp4AdapterResult<Vec<(FragmentSample, usize, usize)>> {
     let alternates: HashMap<_, _> = alternates.map(|track| (track.track_id, track)).collect();
     let tracks = || selected.iter().filter_map(Option::as_deref);
@@ -143,7 +213,10 @@ pub(crate) fn resolve_selected_samples<'a>(
         |id| tracks().find(|t| t.track_id == id),
         |id| alternates.get(&id).map(|t| &**t),
         true,
-        |record, traf_index, sample_in_traf| {
+        |binding, row, sample_in_traf| {
+            on_duration(binding, row);
+            let Ok(record) = row else { return };
+
             let kind = if video_id == Some(record.track_id) {
                 FragmentTrackKind::Video
             } else if audio_id == Some(record.track_id) {
@@ -158,7 +231,7 @@ pub(crate) fn resolve_selected_samples<'a>(
                     sample: record.sample,
                     flags_explicit: record.flags_explicit,
                 },
-                traf_index,
+                binding.traf,
                 sample_in_traf,
             ));
         },
@@ -181,6 +254,10 @@ pub(crate) fn resolve_selected_samples<'a>(
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct TrackSample {
     pub track_id: u32,
+    /// Zero-based row before sorting. Within a fragment this counts every
+    /// observed layout result, including errors, but not unselected tracks.
+    /// For a flat track it is the original sample table index.
+    pub source_row: usize,
     pub sample: IndexedSample,
     pub flags_explicit: bool,
     pub after_gap: bool,
@@ -215,6 +292,20 @@ pub fn index_fragment(
     tracks: &mut HashMap<u32, TrackFragmentDefaults>,
     all_trex: &[TrackExtendsBox],
 ) -> Mp4AdapterResult<FragmentIndex> {
+    index_fragment_with_durations(payload, moof_offset, tracks, all_trex, |_, _| {})
+}
+
+/// Observe every tracked sample in syntax order, including failures beyond
+/// the first per `traf` retained by [`FragmentIndex::issues`]. No observation
+/// is made for an unselected track or if the fragment cannot be decoded.
+/// The observer can retain just the rows it needs, without expanding the index.
+pub fn index_fragment_with_durations(
+    payload: Bytes,
+    moof_offset: u64,
+    tracks: &mut HashMap<u32, TrackFragmentDefaults>,
+    all_trex: &[TrackExtendsBox],
+    mut on_duration: impl FnMut(DurationBinding, FragmentRowResult<'_>),
+) -> Mp4AdapterResult<FragmentIndex> {
     let moof = decode_moof(payload, MAX_FILE_FRAGMENT_SAMPLES)?;
     for (id, kind) in essential_groups(&moof) {
         if let Some(track) = tracks.get_mut(&id) {
@@ -229,7 +320,12 @@ pub fn index_fragment(
         |id| tracks.get(&id),
         |_| None,
         false,
-        |item, _, _| samples.push(item),
+        |binding, row, _| {
+            on_duration(binding, row);
+            if let Ok(item) = row {
+                samples.push(*item);
+            }
+        },
     )?;
     for (id, ticks) in resolved.advances {
         if let Some(track) = tracks.get_mut(&id) {
@@ -259,10 +355,11 @@ fn resolve_layout<'a>(
     track: impl Fn(u32) -> Option<&'a TrackFragmentDefaults>,
     alternate: impl Fn(u32) -> Option<&'a TrackFragmentDefaults>,
     strict: bool,
-    mut emit: impl FnMut(TrackSample, usize, usize),
+    mut visit: impl FnMut(DurationBinding, FragmentRowResult<'_>, usize),
 ) -> Mp4AdapterResult<Layout> {
     let mut prev_traf_end = Some(moof_offset);
     let mut layout = Layout::default();
+    let mut observed_rows = 0;
     for (traf_index, traf) in moof.trafs.iter().enumerate() {
         let header = &traf.tfhd;
         let track_id = header.track_id;
@@ -271,15 +368,17 @@ fn resolve_layout<'a>(
         // A pending fallback needs its own implicit clock, even after an empty
         // traf with just tfdt. It does not emit samples or gate playback.
         let clock = state.or_else(|| alternate(track_id));
-        let trex = all_trex.iter().find(|t| t.track_id == track_id);
+        let track_defaults = all_trex
+            .iter()
+            .enumerate()
+            .find(|(_, t)| t.track_id == track_id);
+        let trex = track_defaults.map(|(_, t)| t);
         let base = header
             .base_data_offset
             .or_else(|| header.default_base_is_moof().then_some(moof_offset))
             .or(prev_traf_end);
         let mut cursor = base;
-        let default_duration = header
-            .default_sample_duration
-            .or_else(|| trex.map(|t| t.default_sample_duration));
+        let default_duration = SampleDuration::inherited(header, track_defaults);
         let default_size = header
             .default_sample_size
             .or_else(|| trex.map(|t| t.default_sample_size));
@@ -310,12 +409,13 @@ fn resolve_layout<'a>(
                 .copied()
                 .unwrap_or_else(|| clock.and_then(|t| t.next_dts_ticks))
         });
-        let mut sample_in_traf = 0usize;
+        let mut run_start = 0usize;
         for (run_index, trun) in traf.truns.iter().enumerate() {
             if let Some(rel) = trun.data_offset {
                 cursor = base.and_then(|n| n.checked_add_signed(i64::from(rel)));
             }
             for (idx, s) in trun.samples.iter().enumerate() {
+                let sample_in_traf = run_start + idx;
                 // Offset and clock can fail and recover independently. An
                 // unselected traf still supplies the next implicit base.
                 let start = cursor;
@@ -324,15 +424,27 @@ fn resolve_layout<'a>(
                     .zip(size)
                     .and_then(|(n, len)| n.checked_add(u64::from(len)));
                 let current = dts;
-                let duration = s.duration.or(default_duration);
+                let duration = default_duration.resolve(s);
                 dts = current
-                    .zip(duration)
+                    .zip(duration.ticks())
                     .and_then(|(t, n)| t.checked_add(u64::from(n)));
+                let decision = |state: &TrackFragmentDefaults| DurationBinding {
+                    moof_offset,
+                    track_id,
+                    traf: traf_index,
+                    run: run_index,
+                    sample: idx,
+                    timescale: state.timescale,
+                    dts_ticks: current,
+                    duration,
+                    file_offset: start,
+                    size,
+                };
                 let problem = if size.is_none() {
                     Some("missing sample size")
                 } else if cursor.is_none() {
                     Some("unresolved or overflowing data offset")
-                } else if state.is_some() && duration.is_none() {
+                } else if state.is_some() && duration == SampleDuration::Missing {
                     Some("missing sample duration")
                 } else if state.is_some() && dts.is_none() {
                     Some("unresolved or overflowing decode time")
@@ -347,8 +459,11 @@ fn resolve_layout<'a>(
                         sample: idx,
                         reason,
                     };
-                    if strict && state.is_some() {
-                        return Err(Mp4AdapterError::FragmentLayout(issue));
+                    if let Some(state) = state {
+                        visit(decision(state), Err(&issue), sample_in_traf);
+                        if strict {
+                            return Err(Mp4AdapterError::FragmentLayout(issue));
+                        }
                     }
                     if layout.issues.last().is_none_or(|e| e.traf != traf_index) {
                         layout.issues.push(issue);
@@ -369,11 +484,13 @@ fn resolve_layout<'a>(
                     timescale: state.timescale,
                     dts: current.expect("checked decode time"),
                     composition_offset: s.composition_time_offset.unwrap_or(0),
-                    duration: duration.expect("checked duration"),
+                    duration: duration.ticks().expect("checked duration"),
                 };
-                emit(
-                    TrackSample {
+                visit(
+                    decision(state),
+                    Ok(&TrackSample {
                         track_id,
+                        source_row: observed_rows + sample_in_traf,
                         sample: IndexedSample {
                             clock,
                             file_offset: start.expect("checked data offset"),
@@ -387,12 +504,14 @@ fn resolve_layout<'a>(
                         },
                         flags_explicit: flags.is_some(),
                         after_gap: layout.gaps.remove(&track_id),
-                    },
-                    traf_index,
+                    }),
                     sample_in_traf,
                 );
-                sample_in_traf += 1;
             }
+            run_start += trun.samples.len();
+        }
+        if state.is_some() {
+            observed_rows += run_start;
         }
         if clock.is_some() {
             layout.advances.insert(track_id, dts);

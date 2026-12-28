@@ -1,10 +1,10 @@
 //! Drive the client against a raw QUIC peer so a test can withhold individual
-//! packets, choose the initial MOQT credit, or stop a partially received stream.
+//! packets, negotiate a REQUEST_UPDATE limit, or stop a partially received stream.
 use moq_formats::transport::{
     messages::{ControlStreamMessage, SetupMessage},
     params::SetupOption,
 };
-use quinn_proto::{Connection, Dir, ReadError, StreamId, VarInt};
+use moq_quinn_proto::{Connection, Dir, ReadError, StreamId, VarInt};
 use wire_codec::WireEncode;
 
 use super::*;
@@ -15,6 +15,7 @@ pub(super) struct QuicLink {
     endpoint: Endpoint,
     handle: ConnectionHandle,
     pub(super) peer: Connection,
+    pub(super) video_stream: Option<StreamId>,
 }
 
 impl QuicLink {
@@ -26,7 +27,7 @@ impl QuicLink {
         Self::connect(
             MoqSessionMode::Push {
                 publish_mode: MoqPublishMode::PublishTracks,
-                audio_over_datagram: false,
+                started_at: SystemTime::UNIX_EPOCH,
             },
             true,
             None,
@@ -51,15 +52,15 @@ impl QuicLink {
         )
         .unwrap();
         if block_uni {
-            let mut quic = quinn_proto::TransportConfig::default();
-            quic.max_concurrent_uni_streams(VarInt::from_u32(0));
+            let mut quic = moq_quinn_proto::TransportConfig::default();
+            // Reserve the single control stream while blocking media streams.
+            quic.max_concurrent_uni_streams(VarInt::from_u32(1));
             quic_server_cfg.transport_config(Arc::new(quic));
         }
         let mut endpoint = Endpoint::new(
             Arc::new(EndpointConfig::default()),
             Some(Arc::new(quic_server_cfg)),
             true,
-            None,
         );
         let local = SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 51020);
         let remote = SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 4443);
@@ -97,6 +98,7 @@ impl QuicLink {
             endpoint,
             handle,
             peer,
+            video_stream: None,
         };
         link.exchange();
         assert!(!link.client.is_setup_completed());
@@ -106,16 +108,20 @@ impl QuicLink {
     pub(super) async fn before_setup(mode: MoqPublishMode) -> Self {
         Self::before_setup_mode(MoqSessionMode::Push {
             publish_mode: mode,
-            audio_over_datagram: false,
+            started_at: SystemTime::UNIX_EPOCH,
         })
         .await
     }
 
-    pub(super) fn complete_setup(&mut self, credit: RequestId) {
-        let control = self.peer.streams().accept(Dir::Bi).unwrap();
-        let setup = ControlStreamMessage::Setup(SetupMessage {
-            options: vec![SetupOption::MaxRequestId(credit)],
-        });
+    pub(super) fn complete_setup(&mut self) {
+        self.setup_with_options(Vec::new());
+    }
+
+    pub(super) fn setup_with_options(&mut self, options: Vec<SetupOption>) {
+        // SETUP owns one long-lived unidirectional stream in each direction.
+        self.peer.streams().accept(Dir::Uni).unwrap();
+        let control = self.peer.streams().open(Dir::Uni).unwrap();
+        let setup = ControlStreamMessage::Setup(SetupMessage { options });
         self.write(control, setup.encode_to_bytes().unwrap());
         self.exchange();
         assert!(self.client.is_setup_completed());

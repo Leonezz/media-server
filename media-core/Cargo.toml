@@ -11,4 +11,9 @@ bytes = { workspace = true }
 codec-common = { workspace = true }
 codec-h264 = { workspace = true }
 codec-opus = { workspace = true }
+codec-vvc = { workspace = true }
 thiserror = { workspace = true }
+
+[dev-dependencies]
+codec-aac = { workspace = true }
+wire-codec = { workspace = true }

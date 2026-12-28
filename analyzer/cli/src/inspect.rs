@@ -54,6 +54,14 @@ pub enum Domain {
     Local,
 }
 
+/// A physical unit can trigger several displays. Keep the requested entity
+/// alongside its byte anchor when rendering the classic text report.
+#[derive(Clone, Copy)]
+pub(super) enum Focus {
+    SubUnit(usize),
+    Presentation(AnalysisEntity),
+}
+
 #[derive(Args, Default)]
 pub struct Request {
     /// Global record ID (defaults to 0).
@@ -109,6 +117,9 @@ pub struct Request {
     /// Read contextual syntax. An indexed --path can load a folded arithmetic group.
     #[arg(long)]
     pub deep: bool,
+    /// Include field definitions, code-table matches and versioned sources for this page.
+    #[arg(long)]
+    pub explain: bool,
     /// Maximum depth below the selected field or tree root.
     #[arg(long)]
     pub depth: Option<u16>,
@@ -153,6 +164,7 @@ impl Request {
     pub fn classic(&self) -> bool {
         matches!(self.layer, None | Some(Layer::Index(_)))
             && !self.deep
+            && !self.explain
             && self.path.is_none()
             && self.offset.is_none()
             && self.bit.is_none()
@@ -165,6 +177,18 @@ impl Request {
         match self.layer {
             Some(Layer::Index(i)) => Some(i),
             _ => None,
+        }
+    }
+
+    pub(super) fn focus(&self) -> Option<Focus> {
+        if let Some(id) = self.picture {
+            Some(Focus::Presentation(AnalysisEntity::Picture(PictureId(id))))
+        } else if let Some(id) = self.display {
+            Some(Focus::Presentation(AnalysisEntity::Display(
+                DisplayEventId(id),
+            )))
+        } else {
+            self.sub_unit.map(Focus::SubUnit)
         }
     }
 
@@ -186,12 +210,8 @@ impl Request {
             EntityAnchor::Issue(DiagnosticId(id))
         } else if let Some(id) = self.transport {
             EntityAnchor::Transport(TransportId(id))
-        } else if let Some(id) = self.picture {
-            s.entity_anchor(AnalysisEntity::Picture(PictureId(id)))
-                .ok_or(missing)?
-        } else if let Some(id) = self.display {
-            s.entity_anchor(AnalysisEntity::Display(DisplayEventId(id)))
-                .ok_or(missing)?
+        } else if let Some(Focus::Presentation(entity)) = self.focus() {
+            s.entity_anchor(entity).ok_or(missing)?
         } else if let Some(byte) = self.offset {
             match self.domain.unwrap_or_default() {
                 Domain::Media => s.media_byte_anchor(byte).ok_or(missing)?,

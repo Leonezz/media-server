@@ -7,6 +7,7 @@ import { downloadBlob } from '@/components/shared/profiler/firefox-bridge';
 import { resolveEndpoints } from '@/core/api-client';
 import { hosted } from '@/core/hosted';
 import { requestErrorText } from '@/core/request-error';
+import { monitoringUrl } from '@/core/url-safety';
 import { useStudioStore } from '@/core/store';
 import { useActiveApiClient } from '@/core/telemetry-poller';
 import { ClosedArchiveTab } from './history/ClosedArchiveTab';
@@ -22,6 +23,24 @@ export function HistoryPage() {
   // A token change or server restart may keep the same URL. Drop all local
   // reports, chart selections and pending captures before showing this scope.
   return <HistoryView key={`${generation}:${revision}`} />;
+}
+
+function useMonitoringUrl(key: string, configured: string | undefined, fallback: string) {
+  // An explicit local edit wins over late discovery updates. Keep rejected
+  // settings distinct from the empty string without exposing the original URL.
+  const [draft, setDraft] = useState<string | null | undefined>(() => {
+    if (hosted) return '';
+    const stored = localStorage.getItem(key);
+    return stored === null ? undefined : monitoringUrl(stored);
+  });
+  const value = draft === undefined ? monitoringUrl(configured ?? fallback) : draft;
+  const clean = value === null ? null : monitoringUrl(value);
+  function save() {
+    if (hosted || clean === null) return;
+    localStorage.setItem(key, clean);
+    setDraft(clean);
+  }
+  return { value, setDraft, valid: clean !== null, save };
 }
 
 function HistoryView() {
@@ -55,56 +74,21 @@ function HistoryView() {
   const [promRefresh, setPromRefresh] = useState(0);
   const [savedFlag, setSavedFlag] = useState(false);
 
-  const [extPromUrl, setExtPromUrl] = useState(
-    () => hosted ? '' :
-      localStorage.getItem('yams_ext_prom_url') ||
-      serverInfo?.monitoring?.prometheus_url ||
-      (import.meta as any).env?.VITE_PROMETHEUS_URL ||
-      'http://127.0.0.1:9090',
-  );
-  const [extGrafanaUrl, setExtGrafanaUrl] = useState(
-    () => hosted ? '' :
-      localStorage.getItem('yams_ext_grafana_url') ||
-      serverInfo?.monitoring?.grafana_url ||
-      (import.meta as any).env?.VITE_GRAFANA_URL ||
-      'http://127.0.0.1:3000',
-  );
-  const [extGrafanaEmbedUrl, setExtGrafanaEmbedUrl] = useState(
-    () => hosted ? '' :
-      localStorage.getItem('yams_ext_grafana_embed') ||
-      serverInfo?.monitoring?.grafana_embed_url ||
-      '',
-  );
-  const [extJaegerUrl, setExtJaegerUrl] = useState(
-    () => hosted ? '' :
-      localStorage.getItem('yams_ext_jaeger_url') ||
-      serverInfo?.monitoring?.jaeger_url ||
-      (import.meta as any).env?.VITE_JAEGER_URL ||
-      'http://127.0.0.1:16686',
-  );
+  const mon = serverInfo?.monitoring;
+  const prom = useMonitoringUrl('yams_ext_prom_url', mon?.prometheus_url,
+    import.meta.env.VITE_PROMETHEUS_URL || 'http://127.0.0.1:9090');
+  const grafana = useMonitoringUrl('yams_ext_grafana_url', mon?.grafana_url,
+    import.meta.env.VITE_GRAFANA_URL || 'http://127.0.0.1:3000');
+  const embed = useMonitoringUrl('yams_ext_grafana_embed', mon?.grafana_embed_url, '');
+  const jaeger = useMonitoringUrl('yams_ext_jaeger_url', mon?.jaeger_url,
+    import.meta.env.VITE_JAEGER_URL || 'http://127.0.0.1:16686');
   const [otelService, setOtelService] = useState(
     () => serverInfo?.monitoring?.service_name || 'yam_server',
   );
 
   useEffect(() => {
-    const mon = serverInfo?.monitoring;
-    if (hosted || !mon) return;
-    if (!localStorage.getItem('yams_ext_prom_url') && mon.prometheus_url) {
-      setExtPromUrl(mon.prometheus_url);
-    }
-    if (!localStorage.getItem('yams_ext_grafana_url') && mon.grafana_url) {
-      setExtGrafanaUrl(mon.grafana_url);
-    }
-    if (!localStorage.getItem('yams_ext_grafana_embed') && mon.grafana_embed_url) {
-      setExtGrafanaEmbedUrl(mon.grafana_embed_url);
-    }
-    if (!localStorage.getItem('yams_ext_jaeger_url') && mon.jaeger_url) {
-      setExtJaegerUrl(mon.jaeger_url);
-    }
-    if (mon.service_name) {
-      setOtelService(mon.service_name);
-    }
-  }, [serverInfo?.monitoring]);
+    if (!hosted && mon?.service_name) setOtelService(mon.service_name);
+  }, [mon?.service_name]);
 
   const closedNodes = useMemo(() => {
     const all = [...streams, ...sessions].filter((n) => n.lifecycle.state === 'closed');
@@ -141,11 +125,10 @@ function HistoryView() {
     );
   }, [promFilter, promText]);
 
-  const saveExternalUrls = () => {
-    localStorage.setItem('yams_ext_prom_url', extPromUrl.trim());
-    localStorage.setItem('yams_ext_grafana_url', extGrafanaUrl.trim());
-    localStorage.setItem('yams_ext_grafana_embed', extGrafanaEmbedUrl.trim());
-    localStorage.setItem('yams_ext_jaeger_url', extJaegerUrl.trim());
+  const saveGrafana = () => {
+    if (!grafana.valid || !embed.valid) return;
+    grafana.save();
+    embed.save();
     setSavedFlag(true);
     window.setTimeout(() => setSavedFlag(false), 1500);
   };
@@ -193,12 +176,12 @@ function HistoryView() {
 
       <TabsContent value="grafana" className="flex-1 flex flex-col min-h-0 focus:outline-none">
         <GrafanaTab
-          extGrafanaUrl={extGrafanaUrl}
-          setExtGrafanaUrl={setExtGrafanaUrl}
-          extGrafanaEmbedUrl={extGrafanaEmbedUrl}
-          setExtGrafanaEmbedUrl={setExtGrafanaEmbedUrl}
+          extGrafanaUrl={grafana.value ?? ''}
+          setExtGrafanaUrl={grafana.setDraft}
+          extGrafanaEmbedUrl={embed.value}
+          setExtGrafanaEmbedUrl={embed.setDraft}
           savedFlag={savedFlag}
-          onSaveUrls={saveExternalUrls}
+          onSaveUrls={saveGrafana}
         />
       </TabsContent>
 
@@ -206,8 +189,9 @@ function HistoryView() {
         <OpenTelemetryTab
           active={activeTab === 'otel'}
           otlpCompiled={Boolean(serverInfo?.capabilities?.otlp)}
-          extJaegerUrl={extJaegerUrl}
-          setExtJaegerUrl={setExtJaegerUrl}
+          extJaegerUrl={jaeger.value ?? ''}
+          setExtJaegerUrl={jaeger.setDraft}
+          onSaveUrls={jaeger.save}
           otelService={otelService}
           setOtelService={setOtelService}
         />
@@ -222,10 +206,10 @@ function HistoryView() {
           promLoading={promLoading}
           onReloadPrometheus={() => setPromRefresh(n => n + 1)}
           onExportDiagnostics={exportDiagnostics}
-          extPromUrl={extPromUrl}
-          setExtPromUrl={setExtPromUrl}
-          onSaveUrls={saveExternalUrls}
-          httpPort={endpoints.httpPort}
+          extPromUrl={prom.value ?? ''}
+          setExtPromUrl={prom.setDraft}
+          onSaveUrls={prom.save}
+          httpBaseUrl={endpoints.httpBaseUrl}
         />
       </TabsContent>
 

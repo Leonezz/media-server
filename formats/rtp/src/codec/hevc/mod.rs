@@ -12,6 +12,7 @@ use codec_common::{
     video::VideoConfig,
 };
 
+use bytes::{Bytes, BytesMut};
 use codec_hevc::nalu::{
     HevcAccessUnitHeaders, HevcLayerId, HevcNalUnit, HevcNaluHeader, HevcNaluType,
     HevcTemporalIdPlus1,
@@ -20,7 +21,6 @@ use codec_hevc::{
     errors::HevcCodecResult,
     params::{HevcPps, HevcSps, HevcVps},
 };
-use tokio_util::bytes::{Bytes, BytesMut};
 use utils::random::{random_u16, random_u32};
 use wire_codec::{ByteReader, ByteWriter, WireDecode, WireEncode};
 
@@ -777,6 +777,9 @@ impl RtpHevcSequencer {
             .ctx(RtpError::HevcSequenceFailed, |error| {
                 frame!("rtp.hevc_payload", sequence, bytes).with_reason(error.diagnostic())
             })?;
+        if let Some(current) = &mut self.current_au {
+            current.first_header.origins.append(&pkt.header.origins);
+        }
         let au = self
             .current_au
             .get_or_insert_with(|| InProgressHevcAccessUnit {
@@ -833,7 +836,7 @@ mod tests {
     fn sample_hevc_config() -> (HevcVps, HevcSps, HevcPps, HevcVideoConfig) {
         let ptl = HevcProfileTierLevel::default();
         let vps = HevcVps {
-            profile_tier_level: ptl,
+            profile_tier_level: ptl.into(),
             ..Default::default()
         };
         let sps = HevcSps::minimal_main(
@@ -843,8 +846,8 @@ mod tests {
         );
         let pps = HevcPps::default();
         let cfg = HevcVideoConfig {
-            vps: Some(vps),
-            sps: Some(sps),
+            vps: Some(vps.clone()),
+            sps: Some(sps.clone()),
             pps: Some(pps),
             hvcc: None,
         };
@@ -1116,7 +1119,7 @@ mod tests {
             let (_, VideoConfig::Hevc(cfg)) = item.inband_config().unwrap() else {
                 panic!()
             };
-            assert_eq!(cfg.sps.unwrap().to_nalu(), prefix[1]);
+            assert_eq!(cfg.sps.as_ref().unwrap().to_nalu(), prefix[1]);
         }
     }
 
@@ -1364,15 +1367,15 @@ mod tests {
         assert!(params.to_video_config().is_err());
         params
             .sprop_sps
-            .push(HevcNalUnit::from(sps).encode_to_bytes().unwrap());
+            .push(HevcNalUnit::from(&sps).encode_to_bytes().unwrap());
         assert!(params.to_video_config().is_err());
         params
             .sprop_vps
-            .push(HevcNalUnit::from(vps).encode_to_bytes().unwrap());
+            .push(HevcNalUnit::from(&vps).encode_to_bytes().unwrap());
         let config = params.to_video_config().unwrap().unwrap();
         assert_eq!(
-            (config.vps, config.sps, config.pps),
-            (Some(vps), Some(sps), Some(pps))
+            (config.vps.as_ref(), config.sps.as_ref(), config.pps),
+            (Some(&vps), Some(&sps), Some(pps))
         );
         config.validate_parameter_sets().unwrap();
         assert_eq!(RtpHevcFmtp::try_from(&config).unwrap(), params);

@@ -2,13 +2,18 @@ use bytes::{Buf, Bytes, BytesMut};
 use mpegts_formats::{
     AdaptationField, AdaptationFieldControl, M2tsPacket, MpegTsFormatError, OpusAudioHeader,
     PCR_BASE_MASK_33, PatProgram, PatSection, Pcr, PesHeader, PesPacket, Pid, PmtSection,
-    PmtStream, TS_204_PACKET_LEN, TS_PACKET_LEN, TS_SYNC_BYTE, Timestamp33, Ts204Packet,
-    TsDescriptor, TsPacket, TsPacketStride, crc32_mpeg2, detect_ts_stride,
+    PmtStream, ScramblingControl, TS_204_PACKET_LEN, TS_PACKET_LEN, TS_SYNC_BYTE, Timestamp33,
+    Ts204Packet, TsDescriptor, TsPacket, TsPacketStride, detect_ts_stride,
     detect_ts_stride_streaming, find_sync_offset, stream_id, stream_type,
 };
+use wire_codec::crc::crc32_mpeg2;
 use wire_codec::{
-    BitHit, ByteWriter, NodeStatus, SyntaxNode, SyntaxTree, WireDecode, WireEncode, WireInspect,
+    BitHit, ByteWriter, InspectLabel, InspectValues, NodeStatus, RefOrigin, RefRole, SyntaxNode,
+    SyntaxTree, ValueKey, ValueStatus, WireDecode, WireEncode, WireInspect,
 };
+
+#[path = "inspect_and_wire/vvc.rs"]
+mod vvc;
 
 fn encode_bytes<T: WireEncode>(value: &T) -> Bytes
 where
@@ -66,17 +71,112 @@ fn assert_children_cover(tree: &SyntaxTree, parent: &SyntaxNode) {
 }
 
 #[test]
+fn ts_header_controls_preserve_all_assigned_and_user_defined_codes() {
+    for (scrambling, mode) in [
+        (0x00, ScramblingControl::NotScrambled),
+        (0x40, ScramblingControl::UserDefined01),
+        (0x80, ScramblingControl::UserDefined10),
+        (0xc0, ScramblingControl::UserDefined11),
+    ] {
+        for (adaptation, layout) in [
+            (0x10, AdaptationFieldControl::PayloadOnly),
+            (0x20, AdaptationFieldControl::AdaptationOnly),
+            (0x30, AdaptationFieldControl::AdaptationAndPayload),
+        ] {
+            let mut raw = [0xff; 188];
+            raw[..4].copy_from_slice(&[0x47, 0x01, 0x00, scrambling | adaptation]);
+            match adaptation {
+                0x20 => raw[4..6].copy_from_slice(&[183, 0]),
+                0x30 => raw[4] = 0,
+                _ => {}
+            }
+            let packet = TsPacket::decode_exact(&raw[..]).unwrap();
+            let report = TsPacket::inspect_slice(&raw);
+            assert_eq!(report.parsed.unwrap(), packet);
+            assert_eq!(packet.transport_scrambling_control, mode);
+            assert_eq!(packet.adaptation_field_control, layout);
+            assert_eq!(&encode_bytes(&packet)[..], &raw);
+            assert_contiguous_coverage(&report.tree);
+
+            for (path, start, code, expected, clause) in [
+                (
+                    "header.header_bits.transport_scrambling_control",
+                    24,
+                    scrambling >> 6,
+                    mode.value_info(),
+                    "Table 2-4",
+                ),
+                (
+                    "header.header_bits.adaptation_field_control",
+                    26,
+                    adaptation >> 4,
+                    layout.value_info(),
+                    "Table 2-5",
+                ),
+            ] {
+                let node = report.tree.find_by_path(path).unwrap();
+                assert_eq!(node.span.start.to_wire_bits(), start);
+                assert_eq!(node.span.effective_bits, 2);
+                assert_eq!(
+                    report.tree.node_at_bit(node.span.start),
+                    BitHit::Node(node.id)
+                );
+                let info = node.value_info().unwrap();
+                assert_eq!(Some(info), expected);
+                assert_eq!(info.key, ValueKey::Exact(u64::from(code)));
+                assert!(info.summary.is_some());
+                assert_eq!(
+                    info.status,
+                    if start == 24 && scrambling != 0 {
+                        assert_eq!(info.label, "User-defined");
+                        ValueStatus::Private
+                    } else {
+                        ValueStatus::Assigned
+                    }
+                );
+                assert!(node.semantics().sources().any(|(origin, source)| {
+                    origin == RefOrigin::Table
+                        && *source
+                            == media_standards::ISO_13818_1_2022
+                                .reference(RefRole::ValueTable, Some(clause))
+                }));
+            }
+        }
+    }
+    assert!(ScramblingControl::TABLE.lookup(4).is_none());
+    assert!(AdaptationFieldControl::TABLE.lookup(4).is_none());
+    assert!(AdaptationFieldControl::try_from_bits(4).is_err());
+}
+
+#[test]
+fn truncated_ts_header_cannot_supply_scrambling_or_adaptation_codes() {
+    let prefix = [0x47, 0x01, 0x00];
+    let report = TsPacket::inspect_slice(&prefix);
+    assert!(
+        TsPacket::decode_exact(&prefix[..])
+            .unwrap_err()
+            .is_truncated()
+    );
+    assert!(report.parsed.unwrap_err().is_truncated());
+    let bits = report.tree.find_by_path("header.header_bits").unwrap();
+    assert_eq!(bits.status, NodeStatus::Truncated);
+    assert!(
+        report
+            .tree
+            .nodes
+            .iter()
+            .all(|node| node.value_info().is_none())
+    );
+}
+
+#[test]
 fn ts_packet_with_adaptation_pcr_and_stuffing_has_contiguous_inspect_tree() {
     let af = AdaptationField {
         discontinuity_indicator: true,
         random_access_indicator: true,
-        pcr_flag: true,
         pcr: Some(Pcr::new(12_345_678, 123).unwrap()),
-        opcr_flag: true,
         opcr: Some(Pcr::new(500, 45).unwrap()),
-        splicing_point_flag: true,
         splice_countdown: Some(-5),
-        transport_private_data_flag: true,
         transport_private_data: Some(Bytes::from_static(&[0xDE, 0xAD])),
         ..AdaptationField::default()
     };
@@ -338,18 +438,83 @@ fn pes_header_and_opus_control_header_inspect_and_prefix_equivalence() {
 }
 
 #[test]
+fn pes_rejects_a_decoding_timestamp_without_a_presentation_timestamp() {
+    let dts = Some(Timestamp33::new_masked(10));
+    assert!(matches!(
+        PesHeader::with_timestamps(stream_id::VIDEO_MIN, 1, None, dts, false),
+        Err(MpegTsFormatError::ForbiddenPtsDtsFlags)
+    ));
+    let mut header = PesHeader::with_timestamps(stream_id::VIDEO_MIN, 1, dts, dts, false).unwrap();
+    header.pts = None;
+    let mut buffer = BytesMut::from(&[0xee][..]);
+    assert!(matches!(
+        header.encode(&mut ByteWriter::new(&mut buffer)),
+        Err(MpegTsFormatError::ForbiddenPtsDtsFlags)
+    ));
+    assert_eq!(buffer.as_ref(), &[0xee]);
+}
+
+#[test]
+fn pes_timestamp_fields_share_a_checked_incremental_wire_boundary() {
+    let raw = [0, 0, 1, 0xe0, 0, 8, 0x80, 0x80, 5, 0x21, 0, 1, 0, 1];
+    let report = PesHeader::inspect_slice(&raw);
+    let plain = PesHeader::decode_exact(&raw[..]).unwrap();
+    assert_eq!(report.parsed.unwrap(), plain);
+    assert_eq!(plain.pts.unwrap().get(), 0);
+    assert_eq!(&encode_bytes(&plain)[..], raw);
+    assert_contiguous_coverage(&report.tree);
+    for cut in 0..raw.len() {
+        assert!(PesHeader::decode_exact(&raw[..cut]).is_err(), "cut {cut}");
+        assert!(PesHeader::inspect_slice(&raw[..cut]).parsed.is_err());
+    }
+    for (offset, mask, path) in [
+        (9, 0x10, "optional_fields.pts.guard"),
+        (9, 1, "optional_fields.pts.marker_1"),
+        (11, 1, "optional_fields.pts.marker_2"),
+        (13, 1, "optional_fields.pts.marker_3"),
+    ] {
+        let mut broken = raw;
+        broken[offset] ^= mask;
+        let report = PesHeader::inspect_slice(&broken);
+        assert!(matches!(
+            report.parsed,
+            Err(MpegTsFormatError::PesMarkerBits)
+        ));
+        assert!(matches!(
+            PesHeader::decode_exact(&broken[..]),
+            Err(MpegTsFormatError::PesMarkerBits)
+        ));
+        let field = report.tree.find_by_path(path).unwrap();
+        assert_eq!(field.status, NodeStatus::Invalid);
+        assert_eq!(field.span.byte_range(), offset..offset + 1);
+    }
+}
+
+#[test]
 fn forbidden_values_and_writer_rollback_preserve_existing_prefix() {
     // Forbidden adaptation_field_control == 0b00
     let mut raw = [0u8; TS_PACKET_LEN];
     raw[0] = TS_SYNC_BYTE;
     raw[3] = 0x00;
     let rep = TsPacket::inspect_slice(&raw);
-    assert!(rep.parsed.is_err());
+    for result in [rep.parsed, TsPacket::decode_exact(&raw[..])] {
+        assert!(matches!(
+            result,
+            Err(MpegTsFormatError::ForbiddenAdaptationControl)
+        ));
+    }
     let afc_node = rep
         .tree
         .find_by_path("header.header_bits.adaptation_field_control")
         .unwrap();
     assert_eq!(afc_node.status, NodeStatus::Invalid);
+    assert_eq!(afc_node.span.start.to_wire_bits(), 26);
+    assert_eq!(afc_node.span.effective_bits, 2);
+    assert_eq!(
+        afc_node.value_info(),
+        AdaptationFieldControl::TABLE.lookup(0)
+    );
+    assert_eq!(afc_node.value_info().unwrap().status, ValueStatus::Reserved);
 
     // Forbidden pts_dts_flags == 0b01
     let bad_pes = [0x00, 0x00, 0x01, 0xE0, 0x00, 0x08, 0x80, 0x40, 0x00];
@@ -367,7 +532,7 @@ fn forbidden_values_and_writer_rollback_preserve_existing_prefix() {
         payload_unit_start_indicator: false,
         transport_priority: false,
         pid: Pid::new(0x0100).unwrap(),
-        transport_scrambling_control: mpegts_formats::ScramblingControl::NotScrambled,
+        transport_scrambling_control: ScramblingControl::NotScrambled,
         adaptation_field_control: AdaptationFieldControl::PayloadOnly,
         continuity_counter: 0,
         adaptation_field: None,
@@ -383,7 +548,7 @@ fn forbidden_values_and_writer_rollback_preserve_existing_prefix() {
         payload_unit_start_indicator: false,
         transport_priority: false,
         pid: Pid::new(0x0100).unwrap(),
-        transport_scrambling_control: mpegts_formats::ScramblingControl::NotScrambled,
+        transport_scrambling_control: ScramblingControl::NotScrambled,
         adaptation_field_control: AdaptationFieldControl::AdaptationAndPayload,
         continuity_counter: 0,
         adaptation_field: Some(AdaptationField {

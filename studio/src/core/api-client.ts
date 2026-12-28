@@ -24,6 +24,8 @@ export interface ResolvedEndpoints {
   host: string;
   httpBaseUrl: string;
   httpPort: number;
+  httpOrigin: string;
+  listeners: { label: string; port: number }[];
   rtmpPort: number;
   rtspPort: number;
   webrtcUdpPort: number;
@@ -41,10 +43,12 @@ export function resolveEndpoints(
   info: ServerProtocolsInfo | null,
 ): ResolvedEndpoints {
   let parsedHost = '';
+  let httpOrigin = '';
   let parsedHttpPort = 0;
   try {
     const u = new URL(target.httpBaseUrl);
     parsedHost = u.hostname;
+    httpOrigin = u.origin;
     parsedHttpPort = u.port ? Number(u.port) : u.protocol === 'https:' ? 443 : 80;
   } catch {
     // Invalid targets have no discoverable ports.
@@ -64,7 +68,23 @@ export function resolveEndpoints(
   return {
     host,
     httpBaseUrl: target.httpBaseUrl.replace(/\/+$/, ''),
-    httpPort: info?.http.port || parsedHttpPort,
+    // The management target may be a reverse proxy with a different port.
+    httpPort: parsedHttpPort,
+    httpOrigin,
+    listeners: [
+      { label: 'HTTP', port: port(info?.http) },
+      { label: 'HTTPS', port: port(info?.https) },
+      { label: 'HTTP/3', port: port(info?.http3) },
+      { label: 'WebRTC UDP', port: webrtcUdpPort },
+      { label: 'RTMP', port: rtmpPort },
+      { label: 'RTMPS', port: port(info?.rtmps) },
+      { label: 'RTSP', port: rtspPort },
+      { label: 'RTSPS', port: port(info?.rtsps) },
+      { label: 'MoQ', port: moq?.port ?? 0 },
+      { label: 'SRT', port: port(info?.srt) },
+      { label: 'RIST', port: port(info?.rist) },
+      { label: 'GB28181 SIP', port: port(info?.gb28181) },
+    ].filter(item => item.port > 0),
     rtmpPort,
     rtspPort,
     webrtcUdpPort,

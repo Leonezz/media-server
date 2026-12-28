@@ -5,6 +5,7 @@ use crate::{
         sinks::{mp4::spawn_mp4_file_sink, stats::spawn_stats_sink},
         sources::synthetic::spawn_synthetic_source,
     },
+    tap::ClientTap,
 };
 
 #[tokio::test(start_paused = true)]
@@ -44,12 +45,20 @@ async fn scheduled_controls_stay_with_the_session_on_error_backpressure_and_drop
 }
 
 fn capture_gap(tap: &mut ClientTap) {
-    use client_utils::tap::{TapEvent, TapQosEvent, WireTap};
+    let ClientTap::Jsonl(tap) = tap else {
+        panic!("missing capture")
+    };
+    use client_utils::tap::{TapEvent, TapQosEvent, TapRtpSource, TapUnitId, WireTap};
 
     tap.on_event(
         std::time::Instant::now(),
         TapEvent::Qos(TapQosEvent::SequenceGap {
-            track_key: 8,
+            source: TapRtpSource {
+                unit: TapUnitId(12),
+                track_key: 8,
+                media_ssrc: Some(17),
+                generation: Some(TapUnitId(10)),
+            },
             expected_seq: 1,
             actual_seq: 2,
         }),
@@ -61,8 +70,8 @@ async fn capture_write_failure_stops_a_live_source_and_keeps_the_original_record
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("PRIVATE.jsonl");
     std::fs::write(&path, b"old").unwrap();
-    let mut tap = ClientTap::read_only(&path, 1);
-    let supervisor = tap.clone();
+    let supervisor = TapRecording::read_only(&path, 1);
+    let mut tap = supervisor.producer();
     let cancel = CancellationToken::new();
     let stop = cancel.child_token();
     let worker_stop = stop.clone();
@@ -118,13 +127,13 @@ async fn capture_flush_failure_is_reported_once_and_never_masks_the_source_error
         .with_max_level(tracing::Level::DEBUG)
         .with_writer(logs.writer())
         .finish();
-    let _guard = tracing::subscriber::set_default(subscriber);
+    let _guard = yams_diagnostics::testing::set_default!(subscriber);
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("PRIVATE.jsonl");
     std::fs::write(&path, b"old").unwrap();
     for fail_source in [false, true] {
-        let mut tap = ClientTap::read_only(&path, 4096);
-        capture_gap(&mut tap);
+        let tap = TapRecording::read_only(&path, 4096);
+        capture_gap(&mut tap.producer());
         let cancel = CancellationToken::new();
         let (tx, rx) = mpsc::channel(1);
         drop(tx);
@@ -228,8 +237,12 @@ fn queued_recordings_and_capture_require_a_live_commit_owner() {
             staged.writer.write_all(b"new media").unwrap();
             let recording =
                 SinkCompletion::Prepared(staged.finish().unwrap(), SinkReport::default());
-            let mut tap = ClientTap::stage(Some(&capture)).unwrap();
-            capture_gap(&mut tap);
+            let tap = crate::tap::PreparedTap::stage(Some(&capture))
+                .unwrap()
+                .start()
+                .unwrap();
+            capture_gap(&mut tap.producer());
+            let tap = tap.finish().await.unwrap();
 
             // Occupy the only blocking thread so the commit is definitely
             // queued when we drop the future or choose to keep waiting.
@@ -256,6 +269,10 @@ fn queued_recordings_and_capture_require_a_live_commit_owner() {
                 let record: serde_json::Value =
                     serde_json::from_slice(&fs::read(&capture).unwrap()).unwrap();
                 assert!(record["event"].as_str().unwrap().contains("SequenceGap"));
+                assert_eq!(record["unit"], 12);
+                assert_eq!(record["generation"], 10);
+                assert_eq!(record["track_key"], 8);
+                assert_eq!(record["media_ssrc"], 17);
             }
             blocker.await.unwrap();
             assert!(!caller.is_cancelled());
@@ -761,7 +778,7 @@ async fn cleanup_timeout_should_not_hide_first_failure() {
         .with_max_level(tracing::Level::DEBUG)
         .with_writer(logs.writer())
         .finish();
-    let _guard = tracing::subscriber::set_default(subscriber);
+    let _guard = yams_diagnostics::testing::set_default!(subscriber);
     let cancel = CancellationToken::new();
     let (src_tx, src_rx) = mpsc::channel(1);
     drop(src_tx);
@@ -960,7 +977,7 @@ fn protocol_pull_and_push_reject_invalid_timeouts_upfront() {
                 ice_restart_after: None,
                 ice_restart_rebind: false,
                 moq_underlay: MoqUnderlayChoice::Auto,
-                moq_fetch: None,
+                moq: Default::default(),
                 ordered,
             };
             let err =
@@ -1129,7 +1146,7 @@ async fn command_entrypoints_and_pump_reject_invalid_durations_without_leaking_r
                     ice_restart_after: None,
                     ice_restart_rebind: false,
                     moq_underlay: MoqUnderlayChoice::Auto,
-                    moq_fetch: None,
+                    moq: Default::default(),
                     assertions: PullAssertions::default(),
                 },
             )

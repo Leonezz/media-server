@@ -1,0 +1,104 @@
+//! Structural and semantic errors for the AV2 elementary stream.
+
+use thiserror::Error;
+use wire_codec::WireCodecError;
+use yams_diagnostics::{Diagnostic, Reason, reason, with_context};
+
+#[with_context]
+#[derive(Debug, Error)]
+pub enum Av2CodecError {
+    #[error("AV2 wire error: {0}")]
+    Wire(#[from] WireCodecError),
+    #[error("invalid AV2 num_bytes_in_obu {0}, expected a nonzero 32-bit length")]
+    InvalidObuSize(u64),
+    #[error("invalid AV2 {field} value {value}")]
+    InvalidField { field: &'static str, value: u64 },
+    #[error("AV2 stream exceeds the limit of {max} OBUs")]
+    ObuLimit { max: u32 },
+    #[error("AV2 stream exceeds the limit of {max} metadata units")]
+    MetadataLimit { max: usize },
+    #[error("AV2 assembly at byte {offset}: {problem}")]
+    Assembly {
+        offset: usize,
+        problem: crate::assembly::Av2AssemblyError,
+    },
+    #[error("invalid contextual AV2 frame header at byte {offset}: {source}")]
+    FrameHeader {
+        offset: usize,
+        #[source]
+        source: Box<Av2CodecError>,
+    },
+    #[context]
+    #[error("invalid OBU in AV2 stream")]
+    StreamObu,
+}
+
+impl Av2CodecError {
+    /// Original record that failed assembly. The OBU which triggered a deferred
+    /// commit may be a later temporal delimiter in a different container record.
+    pub fn assembly_offset(&self) -> Option<usize> {
+        match self {
+            Self::Assembly { offset, .. } | Self::FrameHeader { offset, .. } => Some(*offset),
+            _ => None,
+        }
+    }
+
+    pub(crate) fn at_frame(self, offset: usize) -> Self {
+        Self::FrameHeader {
+            offset,
+            source: Box::new(self),
+        }
+    }
+
+    pub(crate) fn invalid(field: &'static str, value: impl Into<u64>) -> Self {
+        Self::InvalidField {
+            field,
+            value: value.into(),
+        }
+    }
+}
+
+impl Diagnostic for Av2CodecError {
+    fn diagnostic(&self) -> Option<Reason> {
+        Some(match *self {
+            Self::Wire(ref error) => return error.diagnostic(),
+            Self::InvalidObuSize(bytes) => reason!("av2.obu_size", bytes),
+            Self::InvalidField { field, value } => reason!("av2.invalid_field", field, value),
+            Self::ObuLimit { max } => reason!("av2.obu_limit", max),
+            Self::MetadataLimit { max } => reason!("av2.metadata_limit", max),
+            Self::Assembly { offset, problem } => {
+                use crate::assembly::Av2AssemblyError as Problem;
+                match problem {
+                    Problem::MissingSequence(id) => reason!("av2.missing_sequence", offset, id),
+                    Problem::MissingMultiFrame(id) => reason!("av2.missing_mfh", offset, id),
+                    Problem::UnresolvedLayerConfig(id) => reason!("av2.unresolved_lcr", offset, id),
+                    Problem::UnexpectedDelimiter => reason!("av2.unexpected_delimiter", offset),
+                    Problem::PendingUnit => reason!("av2.pending_unit", offset),
+                    Problem::UnsupportedExternalParameter(obu_type) => reason!(
+                        "av2.unsupported_external_parameter",
+                        offset,
+                        obu_type = obu_type.as_u8()
+                    ),
+                    Problem::MissingDelimiter => reason!("av2.missing_delimiter", offset),
+                    Problem::InvalidExtent => reason!("av2.invalid_extent", offset),
+                    Problem::UnitLimit => reason!("av2.unit_limit", offset),
+                    Problem::ParameterLimit => reason!("av2.parameter_limit", offset),
+                    Problem::MissingOutput => reason!("av2.missing_output", offset),
+                    Problem::ObuOrder => reason!("av2.obu_order", offset),
+                    Problem::FrameOrder => reason!("av2.frame_order", offset),
+                    Problem::OrphanContinuation => reason!("av2.orphan_continuation", offset),
+                    Problem::HeaderCopyMismatch => reason!("av2.header_copy_mismatch", offset),
+                    Problem::TileRange => reason!("av2.tile_range", offset),
+                    Problem::SequenceChange => reason!("av2.sequence_change", offset),
+                    Problem::MultiFrameSize => reason!("av2.mfh_size", offset),
+                    Problem::LayerDependency => reason!("av2.layer_dependency", offset),
+                    Problem::InvalidCrop => reason!("av2.invalid_crop", offset),
+                }
+            }
+            Self::FrameHeader { offset, .. } => reason!("av2.frame_header", offset),
+            Self::StreamObu(ref error) => return error.diagnostic(),
+        })
+    }
+}
+
+pub type Av2CodecResult<T> = Result<T, Av2CodecError>;

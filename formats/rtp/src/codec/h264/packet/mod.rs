@@ -3,12 +3,12 @@ pub mod sequencer;
 
 use std::sync::Arc;
 
+use bytes::Buf;
 use codec_common::{
     errors::{CodecCommonError, CodecCommonResult},
     video::{InbandAvcParameterSets, VideoConfig},
 };
 use codec_h264::nalu::NalUnit;
-use tokio_util::bytes::Buf;
 use wire_codec::{
     ByteCursor, ByteReader, ByteWriter, StructSchema, WireDecode, WireDecodeWith, WireEncode,
     WireInspect, WireInspectWith, WireSchema,
@@ -179,7 +179,7 @@ impl TryInto<RtpTrivialPacket> for RtpH264Packet {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use tokio_util::bytes::Bytes;
+    use bytes::Bytes;
 
     #[test]
     fn padded_h264_keeps_the_payload_inspection_tree_and_excludes_the_trailer() {

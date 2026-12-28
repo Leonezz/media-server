@@ -1,6 +1,6 @@
 //! RFC 5109 ULPFEC (`ulpfec`) wire syntax, `WireInspect`, XOR parity generation, and recovery.
 
-use tokio_util::bytes::{Buf, Bytes, BytesMut};
+use bytes::{Buf, Bytes, BytesMut};
 use wire_codec::{
     BitCursor, ByteCursor, ByteReader, ByteWriter, StructSchema, WireDecode, WireEncode,
     WireInspect, WireSchema,

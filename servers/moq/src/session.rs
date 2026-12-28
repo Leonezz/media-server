@@ -3,6 +3,12 @@
 mod binding;
 mod egress;
 mod ingest;
+mod media;
+mod objects;
+use media::MediaSession;
+pub(crate) use objects::Router as ObjectRouter;
+mod timeline;
+pub(crate) use timeline::Timelines;
 #[cfg(test)]
 mod tests;
 
@@ -12,15 +18,14 @@ use std::{
     time::{Duration, Instant},
 };
 
+use moq_formats::transport::error_codes::PublishDoneCode;
+use moq_proto::errors::MoqProtoError;
+use moq_quinn_proto::{Connection, ConnectionEvent, ConnectionHandle, EndpointEvent};
 use observability::ObservabilityHub;
-use quinn_proto::{Connection, ConnectionEvent, ConnectionHandle, EndpointEvent};
 use server_utils::{auth::AdmissionService, playback::Playback};
-use stream_center::{
-    control::StreamControl, errors::StreamCenterResult, gop::MediaFrame,
-    stream_center::StreamCenterHandle,
-};
+use stream_center::{control::StreamControl, stream_center::StreamCenterHandle};
 use tokio::{sync::mpsc, time};
-use yams_diagnostics::{FailureCount, log_failure, log_task_exit};
+use yams_diagnostics::{Diagnostic, FailureCount, log_failure, log_task_exit};
 
 use self::{binding::SessionBindings, egress::Egress, ingest::Ingest};
 use crate::{
@@ -35,6 +40,8 @@ use crate::{
 // Bound the final QUIC acknowledgement wait even if unrelated control
 // traffic keeps the connection alive after the publication has ended.
 const SUBSCRIPTION_DRAIN_TIMEOUT: Duration = Duration::from_secs(5);
+const MAX_NAMESPACE_REQUESTS: usize = 32;
+const MAX_DERIVED_SUBSCRIPTIONS: usize = 32;
 const UNSUPPORTED_AUDIO: &str = "unsupported audio codec";
 
 pub enum SessionInput {
@@ -48,17 +55,74 @@ pub struct EndpointFeedback {
 }
 
 pub struct MoqSessionTask {
+    driver: QuicMoqConnectionDriver,
+    io: SessionIo,
+    obs_hub: ObservabilityHub,
+    application: Application,
+}
+
+// Transport ownership may outlive the media grant while CONNECT is closing.
+struct SessionIo {
     handle: ConnectionHandle,
     sockets: BoundMoqSockets,
     send_failures: FailureCount,
-    driver: QuicMoqConnectionDriver,
     rx: mpsc::Receiver<SessionInput>,
     control: mpsc::Receiver<ConnectionEvent>,
     ep_tx: mpsc::Sender<EndpointFeedback>,
-    obs_hub: ObservabilityHub,
-    bindings: SessionBindings,
-    admissions: binding::Admissions,
-    drain_until: Option<time::Instant>,
+}
+
+enum Application {
+    Media(Box<MediaSession>),
+    Objects(Box<objects::Session>),
+}
+
+// Only grant expiry takes precedence. Keep the data, control, application
+// and protocol timer branches inside the normal unbiased selection.
+async fn before_grant_expiry(
+    expiry: Option<time::Instant>,
+    progress: impl Future<Output = ControlFlow<&'static str>>,
+) -> ControlFlow<&'static str> {
+    let Some(deadline) = expiry else {
+        return progress.await;
+    };
+    tokio::select! {
+        biased;
+        () = time::sleep_until(deadline) => Break("grant_expired"),
+        result = progress => result,
+    }
+}
+
+impl Application {
+    fn session_id(&self) -> &str {
+        match self {
+            Self::Media(media) => &media.bindings.session_id,
+            Self::Objects(relay) => &relay.session_id,
+        }
+    }
+
+    fn peer_addr(&self) -> SocketAddr {
+        match self {
+            Self::Media(media) => media.bindings.peer_addr,
+            Self::Objects(relay) => relay.peer_addr,
+        }
+    }
+
+    fn observation(&mut self) -> &mut Option<MoqSessionObs> {
+        match self {
+            Self::Media(media) => &mut media.bindings.obs,
+            Self::Objects(relay) => &mut relay.obs,
+        }
+    }
+
+    async fn progress(
+        &mut self,
+        moqt: Option<&mut moq_proto::moqt_engine::MoqtSessionEngine>,
+    ) -> ControlFlow<&'static str> {
+        match self {
+            Self::Media(media) => media.progress(moqt).await,
+            Self::Objects(relay) => relay.progress(moqt).await,
+        }
+    }
 }
 
 impl MoqSessionTask {
@@ -69,7 +133,7 @@ impl MoqSessionTask {
         peer_addr: SocketAddr,
         conn: Connection,
         wt_path_prefix: String,
-        moqt_cfg: MoqtEngineConfig,
+        mut moqt_cfg: MoqtEngineConfig,
         sockets: BoundMoqSockets,
         rx: mpsc::Receiver<SessionInput>,
         control: mpsc::Receiver<ConnectionEvent>,
@@ -77,21 +141,33 @@ impl MoqSessionTask {
         center: StreamCenterHandle,
         auth: AdmissionService,
         playback: Playback,
+        timelines: Timelines,
         obs_hub: ObservabilityHub,
+        relay: Option<objects::Session>,
     ) -> Self {
+        let origins = auth.browser_origins().clone();
+        let application = match relay {
+            Some(session) => {
+                moqt_cfg.object_mode = moq_proto::moqt_engine::ObjectMode::Opaque;
+                Application::Objects(Box::new(session))
+            }
+            None => Application::Media(Box::new(MediaSession::new(SessionBindings::new(
+                peer_addr, center, auth, playback, timelines,
+            )))),
+        };
         Self {
-            handle,
-            sockets,
-            send_failures: FailureCount::default(),
+            io: SessionIo {
+                handle,
+                sockets,
+                send_failures: FailureCount::default(),
+                rx,
+                control,
+                ep_tx,
+            },
             driver: QuicMoqConnectionDriver::new(now, conn, wt_path_prefix, moqt_cfg)
-                .with_browser_origins(auth.browser_origins().clone()),
-            rx,
-            control,
-            ep_tx,
+                .with_browser_origins(origins),
             obs_hub,
-            bindings: SessionBindings::new(peer_addr, center, auth, playback),
-            admissions: binding::Admissions::default(),
-            drain_until: None,
+            application,
         }
     }
 
@@ -100,151 +176,94 @@ impl MoqSessionTask {
         let mut stats_tick = time::interval(Duration::from_millis(250));
         stats_tick.set_missed_tick_behavior(time::MissedTickBehavior::Skip);
 
-        let mut handoff_until = None;
-
         // Initial drive for server handshake flight
         let mut next_deadline = match self.step_and_flush(&mut tx_buf).await {
-            Break(reason) => return self.cleanup(reason.label()).await,
+            Break(reason) => return self.cleanup(reason.label(), &mut tx_buf).await,
             Continue(dl) => dl,
         };
 
         let close_reason = loop {
-            let expiry = self.bindings.expires_at();
-            if expiry.is_some_and(|deadline| time::Instant::now() >= deadline) {
-                break "grant_expired";
-            }
-            if let Some(deadline) = self.drain_until {
-                let now = time::Instant::now();
-                if !self.driver.has_pending_subgroups() && self.admissions.is_idle() {
-                    // A catalog ACK can precede the track requests it enabled.
-                    // Give the peer one bounded opportunity to claim the
-                    // remaining tracks. Repeated requests cannot restart it.
-                    let until = *handoff_until.get_or_insert_with(|| {
-                        now.checked_add(self.driver.subscription_handoff_window())
-                            .unwrap_or(deadline)
-                            .min(deadline)
-                    });
-                    if now >= until
-                        || !self
-                            .bindings
-                            .egress()
-                            .is_some_and(Egress::has_unclaimed_media)
-                    {
-                        break "upstream_ended";
+            let expiry = match &mut self.application {
+                Application::Media(media) => {
+                    match media.prepare(&self.driver, &mut next_deadline).await {
+                        Break(reason) => break reason,
+                        Continue(expiry) => expiry,
                     }
-                    next_deadline =
-                        Some(next_deadline.map_or(until.into_std(), |dl| dl.min(until.into_std())));
                 }
-                if now >= deadline {
-                    tracing::warn!(operation = "moq.drain", code = "moq.drain_timeout", session = %self.bindings.session_id,
-                        timeout_ms = SUBSCRIPTION_DRAIN_TIMEOUT.as_millis() as u64, "MoQ final delivery was not acknowledged");
-                    break "upstream_failed";
-                }
-            }
-            let sleep_fut = async {
-                match next_deadline {
-                    Some(dl) => time::sleep_until(time::Instant::from_std(dl)).await,
-                    None => std::future::pending::<()>().await,
-                }
+                Application::Objects(_) => None,
             };
-
-            let (mut ingest, egress) = self.bindings.receivers();
-            tokio::select! {
-                _ = async { time::sleep_until(expiry.unwrap()).await }, if expiry.is_some() => {
-                    break "grant_expired";
-                }
-                event = self.control.recv() => {
-                    let Some(event) = event else {
-                        break "server_shutdown";
-                    };
-                    self.driver.handle_connection_event(Instant::now(), event);
-                }
-                result = self.admissions.next() => {
-                    if let Some(moqt)=self.driver.moqt_mut(){
-                        self.admissions.complete(&mut self.bindings, moqt, Instant::now(), result);
-                    }
-                }
-                maybe_in = self.rx.recv() => {
-                    match maybe_in {
-                        Some(SessionInput::ConnectionEvent(ev)) => {
-                            self.driver.handle_connection_event(Instant::now(), *ev);
-                            for _ in 0..32 {
-                                let Ok(SessionInput::ConnectionEvent(next_ev)) = self.rx.try_recv()
-                                else {
-                                    break;
-                                };
-                                self.driver.handle_connection_event(Instant::now(), *next_ev);
-                            }
-                        }
-                        None => {
-                            break "server_shutdown";
-                        }
-                    }
-                }
-                maybe_frame = recv_egress_frame(egress), if self.drain_until.is_none() => {
-                    match maybe_frame {
-                        Ok(Some(frame)) => {
-                            if let Some(moqt) = self.driver.moqt_mut()
-                                && let Err(error) = self.bindings.dispatch_batch(moqt, frame)
-                            {
-                                log_failure!(WARN, "moq.dispatch", &error, error.reason(), "MoQ delivery failed", session = self.bindings.session_id.as_str());
-                                break "upstream_failed";
-                            }
-                        }
-                        Ok(None) => {
-                            // CONNECTION_CLOSE is not ordered after stream data.
-                            // Only signal clean EOF after the peer ACKs the tail.
-                            if let Some(moqt) = self.driver.moqt_mut() {
-                                self.bindings.mark_egress_ended(moqt);
-                            }
-                            self.drain_until = Some(time::Instant::now() + SUBSCRIPTION_DRAIN_TIMEOUT);
-                        }
-                        Err(error) => {
-                            log_failure!(WARN, "moq.receive", &error, error.reason(), "MoQ subscription failed", session = self.bindings.session_id.as_str());
-                            break "upstream_failed";
-                        }
-                    }
-                }
-                maybe_ctrl = recv_ingest_control(ingest.as_deref_mut()) => {
-                    match maybe_ctrl {
-                        Some(StreamControl::RequestKeyFrame) => {
-                            if let (Some(ingest), Some(moqt)) = (ingest, self.driver.moqt_mut()) {
-                                ingest.request_keyframe(moqt);
-                            }
-                        }
-                        Some(_) => {}
-                        None => {
-                            break "publication_ended";
-                        }
-                    }
-                }
-                () = sleep_fut => {
-                    let now = Instant::now();
-                    self.driver.handle_timeout(now);
-                    self.bindings.expire_pending_ingest(now);
-                }
-                _ = stats_tick.tick() => {
-                    self.sample_telemetry(Instant::now(), false);
-                }
+            let progress = self.wait_for_input(next_deadline, &mut stats_tick);
+            if let Break(reason) = before_grant_expiry(expiry, progress).await {
+                break reason;
             }
 
-            let dl = match self.step_and_flush(&mut tx_buf).await {
-                Break(reason) => return self.cleanup(reason.label()).await,
+            next_deadline = match self.step_and_flush(&mut tx_buf).await {
+                Break(reason) => return self.cleanup(reason.label(), &mut tx_buf).await,
                 Continue(dl) => dl,
             };
-            next_deadline = dl
-                .into_iter()
-                .chain(self.drain_until.map(time::Instant::into_std))
-                .chain(self.bindings.next_ingest_expiry())
-                .min();
         };
 
-        // Local lifecycle exits (grant expiry, publication end, server shutdown)
-        // must emit CONNECTION_CLOSE before dropping the endpoint's session.
+        if close_reason == "grant_expired"
+            && let Application::Media(media) = &mut self.application
+            && let Some(moqt) = self.driver.moqt_mut()
+        {
+            media
+                .bindings
+                .finish_egress(moqt, PublishDoneCode::ExpiredAuthToken);
+            let _ = self.step_and_flush(&mut tx_buf).await;
+        }
+
+        // Send the first flight even when shutdown closed the session channels.
         let now = Instant::now();
         self.driver.close(now, 0, close_reason);
-        self.flush_udp_transmits(now, &mut tx_buf).await;
-        self.cleanup(close_reason).await;
+        self.io.flush(&mut self.driver, now, &mut tx_buf).await;
+        self.cleanup(close_reason, &mut tx_buf).await;
+    }
+
+    async fn wait_for_input(
+        &mut self,
+        next_deadline: Option<Instant>,
+        stats_tick: &mut time::Interval,
+    ) -> ControlFlow<&'static str> {
+        let sleep_fut = async {
+            match next_deadline {
+                Some(dl) => time::sleep_until(time::Instant::from_std(dl)).await,
+                None => std::future::pending::<()>().await,
+            }
+        };
+        let active = self.driver.close_deadline().is_none();
+        tokio::select! {
+            result = self.application.progress(self.driver.moqt_mut()), if active => return result,
+            event = self.io.control.recv() => {
+                let Some(event) = event else {
+                    return Break("server_shutdown");
+                };
+                self.driver.handle_connection_event(Instant::now(), event);
+            }
+            input = self.io.rx.recv() => {
+                let Some(SessionInput::ConnectionEvent(event)) = input else {
+                    return Break("server_shutdown");
+                };
+                self.driver.handle_connection_event(Instant::now(), *event);
+                for _ in 0..32 {
+                    let Ok(SessionInput::ConnectionEvent(event)) = self.io.rx.try_recv() else {
+                        break;
+                    };
+                    self.driver.handle_connection_event(Instant::now(), *event);
+                }
+            }
+            () = sleep_fut => {
+                let now = Instant::now();
+                self.driver.handle_timeout(now);
+                if let Application::Media(media) = &mut self.application
+                    && let Some(moqt) = self.driver.moqt_mut()
+                {
+                    media.bindings.expire_pending_ingest(moqt, now);
+                }
+            }
+            _ = stats_tick.tick() => self.sample_telemetry(Instant::now(), false),
+        }
+        Continue(())
     }
 
     /// Drive Sans-I/O engines, process high-level MOQT events, and transmit outgoing UDP datagrams.
@@ -255,97 +274,63 @@ impl MoqSessionTask {
         for _ in 0..16 {
             let now = Instant::now();
             let poll = self.driver.drive(now);
+            if let Some(status) = poll.server_connect_status {
+                tracing::debug!(
+                    operation = "moq.webtransport_connect",
+                    status,
+                    session = %self.application.session_id(),
+                    "WebTransport CONNECT response queued"
+                );
+            }
 
-            // Register observability node as soon as TLS ALPN negotiation completes
-            if self.bindings.obs.is_none()
+            // HTTP/3 alone has no MOQT version. Wait for WT-Protocol selection.
+            if self.application.observation().is_none()
                 && let Some(ul_kind) = self.driver.underlay_kind()
+                && let Some(version) = self.driver.negotiated_version()
             {
-                let ver = self
-                    .driver
-                    .negotiated_version()
-                    .map_or_else(|| "unknown".to_owned(), |v| v.to_string());
-                self.bindings.obs = Some(MoqSessionObs::register(
+                let ver = version.to_string();
+                *self.application.observation() = Some(MoqSessionObs::register(
                     &self.obs_hub,
-                    self.bindings.session_id.clone(),
+                    self.application.session_id().to_owned(),
                     ul_kind,
                     self.driver.alpn().to_owned(),
                     ver,
-                    self.bindings.peer_addr,
+                    self.application.peer_addr(),
                 ));
             }
 
             // Drained can accompany ConnectionLost in the same poll. Observe
             // the cause before handing ownership of the handle back.
             if let Some(close) = poll.close_reason {
-                let session = self.bindings.session_id.as_str();
-                if let Some(error) = &poll.failure {
-                    log_failure!(
-                        DEBUG,
-                        "moq.session",
-                        error,
-                        close.reason(),
-                        "MoQ framing failed",
-                        session = session,
-                        close = close.label()
-                    );
-                } else if matches!(
-                    close,
-                    ConnectionClose::SendBudget | ConnectionClose::ConnectionIdLimit
-                ) {
-                    log_failure!(
-                        WARN,
-                        "moq.session",
-                        &close,
-                        close.reason(),
-                        "MoQ connection limit reached",
-                        session = session
-                    );
-                } else if !matches!(
-                    close,
-                    ConnectionClose::Local(0) | ConnectionClose::PeerApplication(0)
-                ) {
-                    log_failure!(
-                        DEBUG,
-                        "moq.session",
-                        &close,
-                        close.reason(),
-                        "MoQ connection closed",
-                        session = session
-                    );
-                }
+                let session = self.application.session_id();
+                report_close(session, close, poll.failure.as_ref());
             }
 
-            for ep_ev in poll.endpoint_events {
-                let is_drained = ep_ev.is_drained();
-                let sent = self
-                    .ep_tx
-                    .send(EndpointFeedback {
-                        handle: self.handle,
-                        generation: tokio::task::id(),
-                        event: ep_ev,
-                    })
-                    .await;
-                if is_drained || sent.is_err() {
-                    return Break(poll.close_reason.unwrap_or(if is_drained {
-                        ConnectionClose::Local(0)
-                    } else {
-                        ConnectionClose::ServerShutdown
-                    }));
-                }
+            if let Break(reason) = self.io.feedback(poll.endpoint_events).await {
+                return Break(poll.close_reason.unwrap_or(reason));
             }
 
             let had_moqt_events = !poll.moqt_events.is_empty();
             if had_moqt_events && let Some(moqt) = self.driver.moqt_mut() {
                 for event in poll.moqt_events {
-                    self.admissions
-                        .dispatch(&mut self.bindings, moqt, now, event);
+                    match &mut self.application {
+                        Application::Media(media) => {
+                            media
+                                .admissions
+                                .dispatch(&mut media.bindings, moqt, now, event)
+                        }
+                        Application::Objects(relay) => relay.dispatch(moqt, now, event),
+                    }
                 }
             }
             if had_moqt_events {
                 self.sample_telemetry(now, false);
             }
 
-            let budget_exhausted = self.flush_udp_transmits(Instant::now(), tx_buf).await;
+            let budget_exhausted = self
+                .io
+                .flush(&mut self.driver, Instant::now(), tx_buf)
+                .await;
 
             if let Some(reason) = poll.close_reason {
                 return Break(reason);
@@ -361,22 +346,10 @@ impl MoqSessionTask {
         Continue(Some(Instant::now()))
     }
 
-    async fn flush_udp_transmits(&mut self, now: Instant, tx_buf: &mut Vec<u8>) -> bool {
-        for _ in 0..64 {
-            let Some(transmit) = self.driver.poll_transmit(now, 1, tx_buf) else {
-                return false;
-            };
-            self.sockets
-                .send(&transmit, tx_buf, &mut self.send_failures)
-                .await;
-        }
-        true
-    }
-
     fn sample_telemetry(&mut self, now: Instant, force: bool) {
         if !self
-            .bindings
-            .obs
+            .application
+            .observation()
             .as_ref()
             .is_some_and(|obs| obs.should_sample(now, force))
         {
@@ -390,19 +363,27 @@ impl MoqSessionTask {
 
         let mut tracks = Vec::new();
         let mut namespaces = Vec::new();
-        let mut active_subs = 0usize;
-        let mut active_pubs = 0usize;
-
-        if let Some(egress) = self.bindings.egress() {
-            tracks.extend(egress.snapshots());
-            active_subs = tracks.len();
-        }
-        if let Some(ingest) = self.bindings.ingest() {
-            namespaces.push(ingest.namespace.to_string());
-            tracks.extend(ingest.snapshots());
-            active_pubs = tracks.len() - active_subs;
-        }
-        let Some(obs) = &mut self.bindings.obs else {
+        let (active_subs, active_pubs) = match &self.application {
+            Application::Media(media) => {
+                for reader in media
+                    .bindings
+                    .egress()
+                    .into_iter()
+                    .chain(media.bindings.derived_readers())
+                {
+                    tracks.extend(reader.snapshots());
+                }
+                let subs = tracks.len();
+                if let Some(ingest) = media.bindings.ingest() {
+                    namespaces.push(ingest.namespace.to_string());
+                    tracks.extend(ingest.snapshots());
+                }
+                (subs, tracks.len() - subs)
+            }
+            // Binary names can be private. Only report counts on this listener.
+            Application::Objects(relay) => relay.counts(),
+        };
+        let Some(obs) = self.application.observation() else {
             return;
         };
         obs.sample_quic_and_tracks(
@@ -419,34 +400,135 @@ impl MoqSessionTask {
         );
     }
 
-    async fn cleanup(mut self, reason: &str) {
+    async fn cleanup(mut self, reason: &str, tx_buf: &mut Vec<u8>) {
         self.sample_telemetry(Instant::now(), true);
-        let obs = self.bindings.obs.take();
-        self.admissions.tasks.abort_all();
-        while let Some(result) = self.admissions.tasks.join_next().await {
-            if let Err(error) = result
-                && !error.is_cancelled()
-            {
-                log_task_exit!("moq.admission", &error);
+        let obs = self.application.observation().take();
+        // A stalled CONNECT must not retain a publication or an authorization
+        // task. The session still owns both operations and joins them here.
+        let release = async {
+            match self.application {
+                Application::Media(media) => media.close().await,
+                Application::Objects(relay) => drop(relay),
+            }
+            if let Some(obs) = obs {
+                obs.close(reason);
+            }
+        };
+        tokio::join!(release, self.io.drain_close(&mut self.driver, tx_buf));
+    }
+}
+
+impl SessionIo {
+    async fn feedback(&self, events: Vec<EndpointEvent>) -> ControlFlow<ConnectionClose> {
+        for event in events {
+            let drained = event.is_drained();
+            let sent = self
+                .ep_tx
+                .send(EndpointFeedback {
+                    handle: self.handle,
+                    generation: tokio::task::id(),
+                    event,
+                })
+                .await;
+            if drained {
+                return Break(ConnectionClose::Local(0));
+            }
+            if sent.is_err() {
+                return Break(ConnectionClose::ServerShutdown);
             }
         }
-        self.bindings.close().await;
-        if let Some(obs) = obs {
-            obs.close(reason);
+        Continue(())
+    }
+
+    async fn flush(
+        &mut self,
+        driver: &mut QuicMoqConnectionDriver,
+        now: Instant,
+        tx_buf: &mut Vec<u8>,
+    ) -> bool {
+        for _ in 0..64 {
+            let Some(transmit) = driver.poll_transmit(now, 1, tx_buf) else {
+                return false;
+            };
+            self.sockets
+                .send(&transmit, tx_buf, &mut self.send_failures)
+                .await;
         }
+        true
+    }
+
+    async fn drain_close(&mut self, driver: &mut QuicMoqConnectionDriver, tx_buf: &mut Vec<u8>) {
+        let Some(deadline) = driver.close_deadline() else {
+            return;
+        };
+        let _ = time::timeout_at(deadline.into(), async {
+            loop {
+                let poll = driver.drive(Instant::now());
+                if self.feedback(poll.endpoint_events).await.is_break() {
+                    return;
+                }
+                if self.flush(driver, Instant::now(), tx_buf).await {
+                    tokio::task::yield_now().await;
+                    continue;
+                }
+                if driver.close_deadline().is_none() {
+                    return;
+                }
+                // Poll after the last transmit so pacing and recovery timers
+                // include this flight, including a retried final FIN.
+                let next = driver.next_timeout().unwrap_or(deadline);
+                tokio::select! {
+                    event = self.control.recv() => {
+                        let Some(event) = event else { return };
+                        driver.handle_connection_event(Instant::now(), event);
+                    }
+                    input = self.rx.recv() => {
+                        let Some(SessionInput::ConnectionEvent(event)) = input else { return };
+                        driver.handle_connection_event(Instant::now(), *event);
+                    }
+                    () = time::sleep_until(next.into()) => driver.handle_timeout(Instant::now()),
+                }
+            }
+        })
+        .await;
     }
 }
 
-async fn recv_egress_frame(egress: Option<&mut Egress>) -> StreamCenterResult<Option<MediaFrame>> {
-    match egress {
-        Some(eg) => eg.subscription.recv().await,
-        None => std::future::pending().await,
-    }
-}
-
-async fn recv_ingest_control(ingest: Option<&mut Ingest>) -> Option<StreamControl> {
-    match ingest {
-        Some(ing) => ing.publication.recv_control().await,
-        None => std::future::pending().await,
+fn report_close(session: &str, close: ConnectionClose, failure: Option<&MoqProtoError>) {
+    if let Some(error) = failure {
+        log_failure!(
+            DEBUG,
+            "moq.session",
+            error,
+            error.diagnostic_or(close.label()),
+            "MoQ negotiation or framing failed",
+            session = session,
+            close = close.label(),
+            status = close.status()
+        );
+    } else if matches!(
+        close,
+        ConnectionClose::SendBudget | ConnectionClose::ConnectionIdLimit
+    ) {
+        log_failure!(
+            WARN,
+            "moq.session",
+            &close,
+            close.reason(),
+            "MoQ connection limit reached",
+            session = session
+        );
+    } else if !matches!(
+        close,
+        ConnectionClose::Local(0) | ConnectionClose::PeerApplication(0)
+    ) {
+        log_failure!(
+            DEBUG,
+            "moq.session",
+            &close,
+            close.reason(),
+            "MoQ connection closed",
+            session = session
+        );
     }
 }

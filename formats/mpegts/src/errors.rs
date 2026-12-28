@@ -1,5 +1,5 @@
 use thiserror::Error;
-use wire_codec::WireCodecError;
+use wire_codec::{FieldSpec, WireCodecError};
 use yams_diagnostics::{Diagnostic, Reason, reason};
 
 #[derive(Debug, Error)]
@@ -62,6 +62,13 @@ pub enum MpegTsFormatError {
     #[error("PSI descriptor_length {declared} exceeds remaining {remaining} bytes")]
     DescriptorLengthOutOfBounds { declared: u8, remaining: usize },
 
+    #[error("invalid PSI descriptor {field} value {value}: {reason}")]
+    InvalidDescriptorField {
+        field: &'static str,
+        value: u64,
+        reason: &'static str,
+    },
+
     #[error("PSI program_info_length {declared} exceeds available {available} bytes")]
     ProgramInfoLengthOutOfBounds { declared: u16, available: usize },
 
@@ -110,6 +117,18 @@ pub enum MpegTsFormatError {
 pub type MpegTsFormatResult<T> = Result<T, MpegTsFormatError>;
 
 impl MpegTsFormatError {
+    pub(crate) fn descriptor_field(
+        field: FieldSpec,
+        value: impl Into<u64>,
+        reason: &'static str,
+    ) -> Self {
+        Self::InvalidDescriptorField {
+            field: field.descriptor().name,
+            value: value.into(),
+            reason,
+        }
+    }
+
     #[inline]
     pub fn is_truncated(&self) -> bool {
         matches!(self, Self::Wire(WireCodecError::UnexpectedEof { .. }))
@@ -166,6 +185,9 @@ impl Diagnostic for MpegTsFormatError {
                 declared,
                 remaining,
             } => reason!("mpegts.descriptor_length", declared, remaining),
+            Self::InvalidDescriptorField { field, value, .. } => {
+                reason!("mpegts.descriptor_field", field, value)
+            }
             Self::ProgramInfoLengthOutOfBounds {
                 declared,
                 available,
@@ -198,5 +220,14 @@ impl Diagnostic for MpegTsFormatError {
             }
             Self::FieldOutOfRange(_) => reason!("mpegts.field_out_of_range"),
         })
+    }
+}
+
+impl From<mpeg2_formats::TimestampError> for MpegTsFormatError {
+    fn from(error: mpeg2_formats::TimestampError) -> Self {
+        match error {
+            mpeg2_formats::TimestampError::Wire(error) => Self::Wire(error),
+            mpeg2_formats::TimestampError::InvalidMarker { .. } => Self::PesMarkerBits,
+        }
     }
 }

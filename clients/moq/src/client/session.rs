@@ -12,7 +12,7 @@ use std::{
 };
 
 use client_utils::tap::WireTap;
-use moq_formats::primitives::{ALPN_H3, ALPN_MOQT, ALPN_MOQT_DRAFT23};
+use moq_formats::primitives::{ALPN_H3, ALPN_MOQT};
 use moq_proto::{
     moqt_engine::MoqtEngineConfig, tls::build_quic_client_config, underlay_engine::MoqUnderlayKind,
 };
@@ -50,18 +50,18 @@ impl<T: WireTap> MoqClient<T> {
         &self,
         target: MoqTargetUrl,
         mode: MoqSessionMode,
-        cert_verification: moq_proto::tls::MoqCertVerification,
         setup_deadline: Instant,
     ) -> MoqClientResult<Session<'_, T>> {
+        mode.validate(&target.namespace, self.config.auth.as_ref())?;
         let resolved_underlay = self.config.underlay.resolve(target.default_underlay);
         let alpns = match resolved_underlay {
-            MoqUnderlayKind::RawQuic => vec![ALPN_MOQT.to_vec(), ALPN_MOQT_DRAFT23.to_vec()],
+            MoqUnderlayKind::RawQuic => vec![ALPN_MOQT.to_vec()],
             MoqUnderlayKind::WebTransport => vec![ALPN_H3.to_vec()],
         };
 
         let quic_cfg = build_quic_client_config(
             &alpns,
-            cert_verification,
+            self.config.cert_verification.resolve()?,
             if matches!(mode, MoqSessionMode::Push { .. }) {
                 // QUIC transport parameters cover the handshake too. The
                 // publication drain below owns the shorter media idle limit.
@@ -241,8 +241,33 @@ impl<T: WireTap> Session<'_, T> {
         Ok(Some(clock_now()))
     }
 
+    /// WT-17 §6. Keep the socket for CONNECT credit, retransmissions and the
+    /// peer's FIN, without extending any business operation or its outcome.
+    async fn flush_close(&mut self) -> MoqClientResult<()> {
+        let Some(deadline) = self.engine.close_deadline() else {
+            return self.flush_datagrams().await.map(drop);
+        };
+        time::timeout_at(time::Instant::from_std(deadline), async {
+            loop {
+                // A terminal application event is already accounted for. It
+                // must not force an immediate-wakeup loop while waiting on QUIC.
+                self.engine.poll_events();
+                let next = self.flush_datagrams().await?;
+                if self.engine.close_deadline().is_none() {
+                    return Ok(());
+                }
+                tokio::select! {
+                    result = self.receive() => result?,
+                    () = sleep_until_optional(next) => self.engine.handle_timeout(clock_now()),
+                }
+            }
+        })
+        .await
+        .unwrap_or(Ok(()))
+    }
+
     /// Media completion is decided by the protocol before this point. A
-    /// best-effort CONNECTION_CLOSE must never replace that terminal result.
+    /// best-effort transport close must never replace that terminal result.
     pub(in crate::client) async fn finish_io<R>(
         mut self,
         result: MoqClientResult<R>,
@@ -257,7 +282,7 @@ impl<T: WireTap> Session<'_, T> {
         };
         self.engine.close(clock_now(), reason);
         // A setup timeout must still send its CONNECTION_CLOSE.
-        if let Err(error) = self.flush_datagrams().await
+        if let Err(error) = self.flush_close().await
             && !matches!(
                 error,
                 MoqClientError::ClientUtils(client_utils::errors::ClientUtilsError::Cancelled)

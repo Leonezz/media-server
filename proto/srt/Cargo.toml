@@ -8,6 +8,7 @@ authors.workspace = true
 repository.workspace = true
 
 [dependencies]
+zeroize = { workspace = true }
 aes = { workspace = true }
 aes-gcm = { workspace = true }
 bytes = { workspace = true }

@@ -78,9 +78,10 @@ impl StageContributor for PictureFlowContributor {
             return Vec::new();
         };
         let services = ctx.services.clone();
+        let selected = tab.selection.analysis.and_then(|key| panel.row_for(key));
         let trigger = tool("video-presentation-button")
             .label(t!(panel.title).into_owned())
-            .when_some(panel.rows.first(), |button, row| {
+            .when_some(selected.or_else(|| panel.rows.first()), |button, row| {
                 button.tooltip(row.note.clone())
             });
         let menu = Popover::new(("video-presentation", frame_id.0 as usize))

@@ -135,7 +135,12 @@ async fn publish_short_gop(audio_first: bool, delayed_audio: bool) {
                         )
                         .unwrap();
                     }
-                    MoqtSessionEvent::InboundObject { track, .. } => {
+                    MoqtSessionEvent::InboundObject { track, .. }
+                    | MoqtSessionEvent::InboundFetchObject {
+                        track,
+                        record: FetchObjectRecord::Object { .. },
+                        ..
+                    } => {
                         received.push(track.name_str().unwrap().to_owned());
                     }
                     _ => {}
@@ -166,7 +171,7 @@ async fn publish_short_gop(audio_first: bool, delayed_audio: bool) {
 
         // Once "catalog" has arrived AND its FIN ACK has reached the client, verify
         // the client has NOT prematurely sealed subgroups before RTT 2 media SUBSCRIBEs!
-        if received == ["catalog"] && !cli.driver.has_pending_subgroups() && !video_subscribed {
+        if received == ["catalog"] && !cli.driver.has_pending_delivery() && !video_subscribed {
             catalog_acked_before_media = true;
             assert!(
                 !cli.is_push_drain_complete(),
@@ -185,7 +190,7 @@ async fn publish_short_gop(audio_first: bool, delayed_audio: bool) {
         if video_subscribed
             && !audio_subscribed
             && (!delayed_audio
-                || (received == ["catalog", "video"] && !cli.driver.has_pending_subgroups()))
+                || (received == ["catalog", "video"] && !cli.driver.has_pending_delivery()))
         {
             assert!(
                 !cli.is_push_drain_complete(),
@@ -207,6 +212,13 @@ async fn publish_short_gop(audio_first: bool, delayed_audio: bool) {
     assert!(catalog_acked_before_media);
     assert!(video_subscribed);
     assert!(audio_subscribed);
-    assert_eq!(received, ["catalog", "video", "audio"]);
+    if delayed_audio {
+        // The audio request was sent only after the video FIN was acknowledged.
+        assert_eq!(received, ["catalog", "video", "audio"]);
+    } else {
+        // In the same flight, the audio Fill (priority 16) precedes video (32)
+        // regardless of which frame the publisher received first.
+        assert_eq!(received, ["catalog", "audio", "video"]);
+    }
     assert!(cli.is_push_drain_complete());
 }

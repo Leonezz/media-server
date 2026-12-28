@@ -5,7 +5,8 @@ import type {
   AudioConfigSnapshot, CmafIngestSessionSnapshot, CmafPackagerSnapshot, DeliverySnapshot,
   HttpFlvSessionSnapshot, HttpFmp4SessionSnapshot, LatencyStats, MoqSessionSnapshot,
   NodeReport, OverviewReport, RtmpSessionSnapshot, RtspSessionSnapshot, StallStats, StreamSnapshot,
-  StunServerSnapshot, TurnAllocationSnapshot, TurnClientSnapshot, WebRtcSessionSnapshot,
+  SrtSessionSnapshot, RistSessionSnapshot, Gb28181SessionSnapshot,
+  StunServerSnapshot, TurnAllocationSnapshot, TurnClientSnapshot, VideoConfigSnapshot, WebRtcSessionSnapshot,
 } from '../types/observability';
 
 export interface Snapshots {
@@ -13,6 +14,9 @@ export interface Snapshots {
   webrtc_session: WebRtcSessionSnapshot;
   moq_session: MoqSessionSnapshot;
   rtsp_session: RtspSessionSnapshot;
+  srt_session: SrtSessionSnapshot;
+  rist_session: RistSessionSnapshot;
+  gb28181_session: Gb28181SessionSnapshot;
   rtmp_session: RtmpSessionSnapshot;
   httpflv_session: HttpFlvSessionSnapshot;
   httpfmp4_session: HttpFmp4SessionSnapshot;
@@ -72,6 +76,43 @@ function httpPull(s: HttpFlvSessionSnapshot | HttpFmp4SessionSnapshot) {
   return p;
 }
 
+export function videoSize({ width = 0, height = 0 }: { width?: number; height?: number }) {
+  return width > 0 && height > 0 ? `${width}×${height}` : '分辨率待定';
+}
+
+function videoParameters(config: VideoConfigSnapshot) {
+  const pps = config.pps_present ? 'PPS ✓' : 'PPS ✗';
+  switch (config.codec) {
+    case 'H264': return pps;
+    case 'HEVC': return `${config.vps_present ? 'VPS ✓' : 'VPS ✗'} · ${pps}`;
+    // The active VVC config binds SPS and PPS, but can omit VPS.
+    case 'VVC': return `${config.vps_present ? 'VPS ✓ · ' : ''}SPS ✓ · ${pps}`;
+    case 'AV1': return 'av1C ✓';
+    case 'AV2': return '序列头 ✓';
+    case 'VP8':
+    case 'VP9': return 'vpcC ✓';
+    default: return '已收到配置';
+  }
+}
+
+export function videoFormat(config: VideoConfigSnapshot) {
+  const { codec, level_idc, level_label, tier } = config;
+  // AV1/AV2 carry an index (including zero). Only H.264 uses decimal tenths.
+  const field = codec === 'AV2' ? 'seq_level_idx' : codec === 'AV1' ? 'seq_level_idx_0' : 'level_idc';
+  const raw = level_idc > 0 || codec === 'AV2' || codec === 'AV1' ? `${field}=${level_idc}` : '';
+  const label = level_label || (codec === 'H264' && level_idc > 0 ? (level_idc / 10).toFixed(1) : '');
+  const level = [label ? `L${label}` : raw, tier].filter(Boolean).join(' ');
+  const name = [codec, config.profile_name].filter(Boolean).join(' ');
+  const dimensions = videoSize(config);
+  return {
+    name, dimensions, level,
+    levelDetail: label && raw ? `${level} (${raw})` : level || '未声明',
+    summary: `${name} · ${dimensions}`,
+    parameters: videoParameters(config),
+    depth: config.bit_depth_luma > 0 ? `${config.bit_depth_luma}-bit` : '位深待定',
+  };
+}
+
 export function audioFormat(config: AudioConfigSnapshot) {
   const { sample_rate, channels, channel_layout, samples_per_frame } = config;
   const parts = [`${sample_rate} Hz`, `${channels}ch`];
@@ -96,6 +137,46 @@ export function flvAudioHeader(s: HttpFlvSessionSnapshot) {
 
 export function deliveryFailures(d: DeliverySnapshot) {
   return d.failed + d.timed_out;
+}
+
+const packetTimeline = [
+  { key: 'packets_rx', label: '累计接收', unit: '包', color: '#22d3ee' },
+  { key: 'packets_tx', label: '累计发送', unit: '包', color: '#a78bfa' },
+];
+
+// Counter values have no sampling interval. They cannot establish a bitrate,
+// packet loss percentage, or receipt of the first decodable frame.
+export function transportSummary(node: NodeReport) {
+  if (!node.snapshot) return undefined;
+  switch (node.meta.kind) {
+    case 'srt_session': {
+      const s = node.snapshot as SrtSessionSnapshot;
+      return {
+        label: 'SRT', peer: s.peer_addr, stream: s.stream_id, role: s.role,
+        detail: [s.encrypted ? '已加密' : '未加密', '协商延迟 ' + s.latency_ms + ' ms'].join(' · '),
+        activity: '接收 ' + s.packets_rx + ' · 发送 ' + s.packets_tx,
+        quality: '超时丢弃 ' + s.dropped_too_late, warning: s.dropped_too_late > 0,
+      };
+    }
+    case 'rist_session': {
+      const s = node.snapshot as RistSessionSnapshot;
+      return {
+        label: 'RIST', peer: s.peer_addr, stream: s.stream_id, role: s.role,
+        detail: s.profile.toUpperCase(),
+        activity: '接收 ' + s.packets_rx + ' · 发送 ' + s.packets_tx,
+        quality: '重传 ' + s.packets_rexmit + ' · 修复 ' + s.packets_repaired, warning: false,
+      };
+    }
+    case 'gb28181_session': {
+      const s = node.snapshot as Gb28181SessionSnapshot;
+      return {
+        label: 'GB28181', peer: s.peer_addr, stream: s.stream_id, role: s.role,
+        detail: 'PS/RTP · ' + s.transport.toUpperCase(),
+        activity: s.established ? '媒体已协商' : '等待媒体协商',
+        quality: s.ssrc == null ? 'SSRC 未指定' : 'SSRC ' + s.ssrc, warning: false,
+      };
+    }
+  }
 }
 
 const domains: { [K in keyof Snapshots]: Domain<Snapshots[K]> } = {
@@ -149,6 +230,32 @@ const domains: { [K in keyof Snapshots]: Domain<Snapshots[K]> } = {
       p.metrics.rtt_ms = s.transport.rtt_ms;
       return p;
     },
+  },
+  srt_session: {
+    category: 'session', label: 'SRT', color: '#22d3ee',
+    timeline: [
+      ...packetTimeline,
+      { key: 'dropped_too_late', label: '超时丢弃', unit: '包', color: '#fb7185' },
+    ],
+    project: s => ({ role: s.role, metrics: {
+      packets_rx: s.packets_rx, packets_tx: s.packets_tx, dropped_too_late: s.dropped_too_late,
+    } }),
+  },
+  rist_session: {
+    category: 'session', label: 'RIST', color: '#2dd4bf',
+    timeline: [
+      ...packetTimeline,
+      { key: 'packets_rexmit', label: '重传', unit: '包', color: '#fbbf24' },
+      { key: 'packets_repaired', label: '修复', unit: '包', color: '#34d399' },
+    ],
+    project: s => ({ role: s.role, metrics: {
+      packets_rx: s.packets_rx, packets_tx: s.packets_tx,
+      packets_rexmit: s.packets_rexmit, packets_repaired: s.packets_repaired,
+    } }),
+  },
+  gb28181_session: {
+    category: 'session', label: 'GB28181', color: '#f59e0b',
+    project: s => ({ role: s.role, metrics: { established: Number(s.established) } }),
   },
   rtsp_session: {
     category: 'session', label: 'RTSP', color: '#a78bfa',

@@ -2,13 +2,15 @@ import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
   Background,
   ReactFlow,
+  type Dimensions,
   type Edge,
   type Node,
+  type NodeChange,
   type ReactFlowInstance,
 } from '@xyflow/react';
 import { useStudioStore } from '@/core/store';
 import { downstreamNodes, nodeKey, subscriptionCounts } from '@/domains/association';
-import { domainFor, projectNode } from '@/domains/telemetry';
+import { domainFor, projectNode, videoFormat } from '@/domains/telemetry';
 import { formatKbps, shortId } from '@/lib/utils';
 import type {
   NodeReport,
@@ -26,9 +28,9 @@ import {
   getRatchetDims,
   streamRatchetStore,
   type CardNodeData,
-  type ColumnRole,
   type MetricCell,
-  type TopologyRatchetDims,
+  type TopologyLayout,
+  updateTopologyLayout,
 } from './topology/types';
 
 export function StreamTopology({
@@ -55,33 +57,13 @@ export function StreamTopology({
   const flowHostRef = useRef<HTMLDivElement | null>(null);
 
   const streamKey = `${app}/${stream}`;
-  const [dims, setDims] = useState<TopologyRatchetDims>(() => getRatchetDims(streamKey));
-
+  const [{ dims, measured }, setLayout] = useState<TopologyLayout>(() => ({
+    dims: getRatchetDims(streamKey),
+    measured: new Map(),
+  }));
   useEffect(() => {
-    setDims(getRatchetDims(streamKey));
-  }, [streamKey]);
-
-  const handleCardMeasure = useCallback(
-    (role: ColumnRole, widthPx: number, heightPx: number) => {
-      setDims((prev) => {
-        const wKey = role === 'pub' ? 'pubW' : role === 'hub' ? 'hubW' : 'subW';
-        const hKey = role === 'pub' ? 'pubH' : role === 'hub' ? 'hubH' : 'subH';
-        const nextW = Math.max(prev[wKey], widthPx);
-        const nextH = Math.max(prev[hKey], heightPx);
-        if (nextW <= prev[wKey] + 1 && nextH <= prev[hKey] + 1) {
-          return prev;
-        }
-        const updated: TopologyRatchetDims = {
-          ...prev,
-          [wKey]: nextW,
-          [hKey]: nextH,
-        };
-        streamRatchetStore.set(streamKey, updated);
-        return updated;
-      });
-    },
-    [streamKey],
-  );
+    streamRatchetStore.set(streamKey, dims);
+  }, [streamKey, dims]);
 
   const latestPli = events.find((event) =>
     event.kind === 'stream.keyframe_requested' && event.instance_id &&
@@ -170,7 +152,6 @@ export function StreamTopology({
         nodeKey: pubNodeKey,
         columnRole: 'pub',
         minWidthPx: dims.pubW,
-        onMeasure: handleCardMeasure,
         selected: selectedNodeKey === pubNodeKey && pubNodeKey !== hubKey,
         badge: `${pubInfo.protocol.toUpperCase()} 推流`,
         title: `#${shortId(pubInfo.session_id)}`,
@@ -201,7 +182,7 @@ export function StreamTopology({
     const qWarn = inQ >= 16 || mixQ >= 24 || subMaxQ >= 16;
 
     const codecLine = vc
-      ? `${vc.codec} ${vc.profile_name} ${vc.width}×${vc.height}${
+      ? `${videoFormat(vc).summary}${
           ac ? ` · ${ac.codec} ${ac.sample_rate / 1000}kHz ${ac.channels}ch` : ' · 单视频轨'
         }`
       : '等待视频编码配置帧';
@@ -214,7 +195,6 @@ export function StreamTopology({
         nodeKey: hubKey,
         columnRole: 'hub',
         minWidthPx: dims.hubW,
-        onMeasure: handleCardMeasure,
         selected: !selectedNodeKey || selectedNodeKey === hubKey,
         badge: 'StreamCenter',
         title: streamKey,
@@ -275,7 +255,6 @@ export function StreamTopology({
           nodeKey: nKey,
           columnRole: 'sub',
           minWidthPx: dims.subW,
-          onMeasure: handleCardMeasure,
           selected: selectedNodeKey === nKey && nKey !== hubKey,
           badge: sum.badge,
           title: `#${title}`,
@@ -316,7 +295,6 @@ export function StreamTopology({
           nodeKey: nKey,
           columnRole: 'sub',
           minWidthPx: dims.subW,
-          onMeasure: handleCardMeasure,
           selected: selectedNodeKey === nKey,
           badge: domainFor(cNode.meta.kind)?.label ?? cNode.meta.kind,
           title: `#${shortId(cNode.meta.key)}`,
@@ -338,10 +316,11 @@ export function StreamTopology({
       });
     });
 
+    for (const node of ns) node.measured = measured.get(node.id);
     return { nodes: ns, edges: es };
   }, [
     dims,
-    handleCardMeasure,
+    measured,
     pliFlash,
     selectedNodeKey,
     showClosed,
@@ -350,6 +329,32 @@ export function StreamTopology({
     streamSessions,
     turnRelayAddrs,
   ]);
+
+  // A dimension event comes from React Flow's ResizeObserver. Do not
+  // resize cards or their siblings inside the same observer delivery.
+  const pending = useRef(new Map<string, Dimensions>());
+  const frame = useRef<number | null>(null);
+  const onNodesChange = useCallback((changes: NodeChange[]) => {
+    for (const change of changes) {
+      if (change.type === 'dimensions' && change.dimensions) {
+        pending.current.set(change.id, change.dimensions);
+      }
+    }
+    if (!pending.current.size) return;
+    if (frame.current !== null) window.cancelAnimationFrame(frame.current);
+    frame.current = window.requestAnimationFrame(() => {
+      frame.current = null;
+      const batch = pending.current;
+      pending.current = new Map();
+      setLayout(previous => updateTopologyLayout(previous, nodes, batch));
+    });
+  }, [nodes]);
+
+  useEffect(() => () => {
+    if (frame.current !== null) window.cancelAnimationFrame(frame.current);
+    frame.current = null;
+    pending.current.clear();
+  }, []);
 
   useEffect(() => {
     if (!rfInstance || nodes.length === 0) return;
@@ -419,6 +424,7 @@ export function StreamTopology({
               nodes={nodes}
               edges={edges}
               nodeTypes={topologyNodeTypes}
+              onNodesChange={onNodesChange}
               onInit={setRfInstance}
               fitView
               fitViewOptions={{ padding: 0.12 }}

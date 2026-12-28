@@ -1,5 +1,6 @@
 //! Sync-frame audio after the shared RTP reorder window. A single incomplete
 //! frame can span packets. Aggregates are validated atomically before delivery.
+use bytes::{Bytes, BytesMut};
 use codec_common::audio::{AudioCodecCommon, AudioConfig, AudioFormat, MpegVersion};
 use codec_mp3::Mp3Header;
 use media_core::MediaFrame;
@@ -9,10 +10,9 @@ use rtp_formats::{
     header::RtpHeader,
     packet::{
         RtpTrivialPacket,
-        sequencer::{RtpBufferAudioItem, RtpBufferItem, RtpBufferedSequencer},
+        sequencer::{PacketOrigins, RtpBufferAudioItem, RtpBufferItem, RtpBufferedSequencer},
     },
 };
-use tokio_util::bytes::{Bytes, BytesMut};
 use wire_codec::WireDecode;
 use yams_diagnostics::{Diagnostic, ResultExt, frame};
 
@@ -119,6 +119,7 @@ impl AudioSpec {
 }
 
 struct Fragment {
+    origins: PacketOrigins,
     timestamp: u32,
     next_sequence: u16,
     bytes: BytesMut,
@@ -178,6 +179,7 @@ impl AudioSequencer {
         }
         let bytes = part.bytes.len() + data.len();
         self.check_size(bytes)?;
+        part.origins.append(&header.origins);
         part.bytes.extend_from_slice(data);
         part.next_sequence = header.sequence_number.wrapping_add(1);
         Ok(part)
@@ -195,9 +197,9 @@ impl AudioSequencer {
         // MPA has no final-fragment flag. Read the four-byte MPEG header
         // once the prefix is present, then wait for exactly its declared size.
         let offset = usize::from(payload.frag_offset);
-        let (data, length) = if offset == 0 {
+        let (data, length, origins) = if offset == 0 {
             self.fragment = None;
-            (payload.data, None)
+            (payload.data, None, header.origins.clone())
         } else {
             let part = self.append(header, &payload.data)?;
             let FragmentKind::Mpa { length } = part.kind else {
@@ -212,7 +214,7 @@ impl AudioSequencer {
                     expected,
                 ));
             }
-            (part.bytes.freeze(), length)
+            (part.bytes.freeze(), length, part.origins)
         };
         let length = if length.is_none() && data.len() >= Mp3Header::LEN {
             let (hdr, _) =
@@ -236,6 +238,7 @@ impl AudioSequencer {
                 BytesMut::from(data)
             };
             self.fragment = Some(Fragment {
+                origins,
                 timestamp: header.timestamp,
                 next_sequence: header.sequence_number.wrapping_add(1),
                 bytes,
@@ -243,7 +246,7 @@ impl AudioSequencer {
             });
             return Ok(());
         }
-        self.complete(header, data, (offset != 0).then_some(1))
+        self.complete(header, data, (offset != 0).then_some(1), &origins)
     }
 
     fn ac3(&mut self, header: &RtpHeader, payload: Ac3Payload) -> RtpResult<()> {
@@ -254,7 +257,7 @@ impl AudioSequencer {
                 if !header.marker {
                     return Err(self.mismatch(header));
                 }
-                self.complete(header, data, Some(nf))
+                self.complete(header, data, Some(nf), &header.origins)
             }
             Ac3FrameType::InitialWithFiveEighths | Ac3FrameType::InitialShort => {
                 if header.marker {
@@ -262,6 +265,7 @@ impl AudioSequencer {
                 }
                 self.check_size(data.len())?;
                 self.fragment = Some(Fragment {
+                    origins: header.origins.clone(),
                     timestamp: header.timestamp,
                     next_sequence: header.sequence_number.wrapping_add(1),
                     kind: FragmentKind::Ac3 {
@@ -304,7 +308,7 @@ impl AudioSequencer {
                 if Ac3FrameType::initial(part.bytes.len(), *first_bytes) != *first {
                     return Err(self.mismatch(header));
                 }
-                self.complete(header, part.bytes.freeze(), Some(1))
+                self.complete(header, part.bytes.freeze(), Some(1), &part.origins)
             }
         }
     }
@@ -314,6 +318,7 @@ impl AudioSequencer {
         header: &RtpHeader,
         mut data: Bytes,
         count: Option<u8>,
+        origins: &PacketOrigins,
     ) -> RtpResult<()> {
         let mut index = 0usize;
         let mut samples = 0u64;
@@ -358,6 +363,7 @@ impl AudioSequencer {
                     config,
                     format,
                     sequence_number: header.sequence_number,
+                    origins: origins.clone(),
                     packet_timestamp: header.timestamp,
                     timestamp: header.timestamp.wrapping_add(ticks as u32),
                     payload: data.slice(..data.len() - rest.len()),

@@ -1,10 +1,10 @@
 use std::{
-    collections::{BTreeMap, HashSet, VecDeque},
     net::{IpAddr, Ipv4Addr, SocketAddr},
     time::Instant,
 };
 
 use client_utils::{
+    rtp::{RtpReceiveTap, frame_lineage},
     sink::SequencedMediaFrame,
     tap::{RtpWireTransport, TapDir, TapEvent, TapQosEvent, TapTransportKind, TapUnitId, WireTap},
 };
@@ -38,88 +38,9 @@ use crate::{
     sdp::RtspTrackDescriptor,
 };
 
-const LINEAGE_TIMESTAMP_RING_CAP: usize = 32;
-
 enum ClientTrackPipeline {
     Ingest(Box<RtpIngestTrackEngine>),
     Egress(RtpEgressTrackEngine),
-}
-
-type LineagePackets = SmallVec<[(u16, TapUnitId); 4]>;
-
-/// Keep recent packet groups for frame assembly, plus the sources of units
-/// still held by the transport or codec. Only consulted with WireTap enabled.
-#[derive(Debug, Default)]
-struct TrackLineageRing {
-    highest_rx_seq: Option<u16>,
-    entries: BTreeMap<u32, LineagePackets>,
-    recent: VecDeque<u32>,
-    prune_at: usize,
-}
-
-impl TrackLineageRing {
-    /// Report the first missing sequence only when advancing the high water mark.
-    fn observe_sequence(&mut self, seq: u16) -> Option<u16> {
-        let highest = self.highest_rx_seq.get_or_insert(seq);
-        let delta = seq.wrapping_sub(*highest);
-        if delta >= 0x8000 {
-            return None;
-        }
-        let expected = highest.wrapping_add(1);
-        *highest = seq;
-        (delta > 1).then_some(expected)
-    }
-
-    /// Snapshot before a packet can release a whole batch of pending AUs.
-    /// Geometric pruning amortizes scans of large AAC reorder windows.
-    fn prune(&mut self, ingest: &RtpIngestTrackEngine) {
-        if self.entries.len() > self.prune_at.max(LINEAGE_TIMESTAMP_RING_CAP) {
-            let mut keep: HashSet<_> = self.recent.iter().copied().collect();
-            ingest.visit_pending_packet_timestamps(|ts| {
-                keep.insert(ts);
-            });
-            self.entries.retain(|ts, _| keep.contains(ts));
-            self.prune_at = self.entries.len() * 2;
-        }
-    }
-
-    fn record(&mut self, rtp_ts: u32, seq: u16, unit_id: TapUnitId) {
-        if let Some(list) = self.entries.get_mut(&rtp_ts) {
-            if !list.iter().any(|(s, _)| *s == seq) {
-                list.push((seq, unit_id));
-            }
-            return;
-        }
-        if self.recent.len() == LINEAGE_TIMESTAMP_RING_CAP {
-            self.recent.pop_front();
-        }
-        self.recent.push_back(rtp_ts);
-        self.entries
-            .insert(rtp_ts, smallvec::smallvec![(seq, unit_id)]);
-    }
-
-    fn resolve(&self, rtp_ts: u32) -> (SmallVec<[TapUnitId; 4]>, u16) {
-        let Some(raw_list) = self.entries.get(&rtp_ts) else {
-            return (SmallVec::new(), 0);
-        };
-        if raw_list.len() <= 1 {
-            let units = raw_list.iter().map(|(_, id)| *id).collect();
-            return (units, 0);
-        }
-        let mut sorted = raw_list.clone();
-        let anchor_seq = sorted[0].0;
-        sorted.sort_by_key(|(seq, _)| seq.wrapping_sub(anchor_seq) as i16);
-
-        let mut missing_fragments = 0u16;
-        for pair in sorted.windows(2) {
-            let gap = pair[1].0.wrapping_sub(pair[0].0).saturating_sub(1);
-            if gap < 0x8000 {
-                missing_fragments = missing_fragments.saturating_add(gap);
-            }
-        }
-        let units = sorted.into_iter().map(|(_, id)| id).collect();
-        (units, missing_fragments)
-    }
 }
 
 /// The packetizer owns the remaining payload. Keep just the frame metadata
@@ -139,10 +60,32 @@ pub(super) struct ClientTrackState {
     drops: rtp_session::errors::PacketDrops,
     pipeline: ClientTrackPipeline,
     remote_ssrc: Option<u32>,
-    lineage: TrackLineageRing,
+    lineage: RtpReceiveTap,
 }
 
 impl ClientTrackState {
+    fn malformed(
+        &mut self,
+        track_index: usize,
+        rtcp: bool,
+        bytes: usize,
+        error: &rtp_session::errors::RtpSessionError,
+    ) {
+        if let Some(count) = self.drops.record(rtcp) {
+            yams_diagnostics::log_failure!(
+                DEBUG,
+                "rtp.decode",
+                error,
+                yams_diagnostics::Diagnostic::diagnostic_or(error, "rtp.malformed"),
+                "Discarding malformed RTSP client track packet",
+                track_index = track_index,
+                rtcp = rtcp,
+                bytes = bytes,
+                count = count
+            );
+        }
+    }
+
     pub(super) fn deadline(&self, sink_ready: bool) -> Instant {
         let rtcp = self.rtp_engine.poll_timeout();
         match &self.pipeline {
@@ -222,10 +165,8 @@ impl RtspClientEngine {
                 }
                 _ => None,
             };
-            if let Some(out) = flushed
-                && (!out.frames.is_empty() || !out.dtmf_events.is_empty())
-            {
-                self.emit_ingested_frames(now, idx, out, tap);
+            if let Some(out) = flushed {
+                self.handle_ingest_output(now, out, tap);
             }
         }
 
@@ -240,7 +181,7 @@ impl RtspClientEngine {
             if let ClientTrackPipeline::Ingest(ingest) = &mut self.tracks[idx].pipeline {
                 let out = ingest.finish();
                 finished &= !out.more;
-                self.emit_ingested_frames(now, idx, out, tap);
+                self.handle_ingest_output(now, out, tap);
             }
         }
         finished
@@ -658,7 +599,7 @@ impl RtspClientEngine {
             drops: Default::default(),
             pipeline,
             remote_ssrc,
-            lineage: TrackLineageRing::default(),
+            lineage: RtpReceiveTap::new(committed_idx as u64),
         });
         Ok(())
     }
@@ -685,9 +626,7 @@ impl RtspClientEngine {
                 Ok(plain) => Bytes::from(plain),
                 Err(error) => {
                     let error = rtp_session::errors::RtpSessionError::from(error);
-                    track
-                        .drops
-                        .malformed(track_index, is_rtcp, payload.len(), &error);
+                    track.malformed(track_index, is_rtcp, payload.len(), &error);
                     return Ok(());
                 }
             }
@@ -714,9 +653,7 @@ impl RtspClientEngine {
             let (_, feedback_events) = match track.rtp_engine.on_inbound_rtcp_bytes(now, &payload) {
                 Ok(packet) => packet,
                 Err(error) => {
-                    track
-                        .drops
-                        .malformed(track_index, is_rtcp, payload.len(), &error);
+                    track.malformed(track_index, is_rtcp, payload.len(), &error);
                     return Ok(());
                 }
             };
@@ -789,15 +726,12 @@ impl RtspClientEngine {
         let pkt = match track.rtp_engine.on_inbound_rtp_bytes(now, &payload) {
             Ok(packet) => packet,
             Err(error) => {
-                track
-                    .drops
-                    .malformed(track_index, is_rtcp, payload.len(), &error);
+                track.malformed(track_index, is_rtcp, payload.len(), &error);
                 return Ok(());
             }
         };
         self.rtp_packets_received = self.rtp_packets_received.saturating_add(1);
         let seq = pkt.header.sequence_number;
-        let timestamp = pkt.header.timestamp;
         // Report every received unit, including packets the transport
         // discards. Only accepted packets can contribute to a frame.
         let unit_id = T::ENABLED.then(|| {
@@ -825,62 +759,26 @@ impl RtspClientEngine {
         let ClientTrackPipeline::Ingest(ingest) = &mut track.pipeline else {
             return Ok(());
         };
-        if T::ENABLED {
-            track.lineage.prune(ingest);
+        let out = track.lineage.push_rtp(now, unit_id, pkt, ingest, tap)?;
+        if let Some(ssrc) = out.accepted_ssrc() {
+            track.remote_ssrc = Some(ssrc);
         }
-        let out = ingest.push_rtp(now, pkt)?;
-        if let Some(ssrc) = out.accepted_ssrc {
-            if track.remote_ssrc != Some(ssrc) {
-                track.remote_ssrc = Some(ssrc);
-                track.lineage = TrackLineageRing::default();
-            }
-            if let Some(unit_id) = unit_id {
-                if let Some(expected) = track.lineage.observe_sequence(seq) {
-                    tap.on_event(
-                        now,
-                        TapEvent::Qos(TapQosEvent::SequenceGap {
-                            track_key: track_index as u64,
-                            expected_seq: u64::from(expected),
-                            actual_seq: u64::from(seq),
-                        }),
-                    );
-                }
-                track.lineage.record(timestamp, seq, unit_id);
-            }
-        }
-        if !out.frames.is_empty() || !out.dtmf_events.is_empty() {
-            self.emit_ingested_frames(now, track_index, out, tap);
-        }
+        self.handle_ingest_output(now, out, tap);
         Ok(())
     }
 
-    fn emit_ingested_frames<T: WireTap>(
+    // A rejected packet can produce a diagnostic without any media or DTMF.
+    fn handle_ingest_output<T: WireTap>(
         &mut self,
         now: Instant,
-        track_index: usize,
         out: RtpIngestOutput,
         tap: &mut T,
     ) {
+        yams_diagnostics::log_samples!(out.diagnostics);
         for item in out.frames {
-            let frame = item.frame;
             let frame_seq = self.tap_seq.next_frame_seq();
-            let is_keyframe = frame.is_video_key_frame();
-            if T::ENABLED {
-                let (units, missing_fragments) = match item.packet_timestamp {
-                    Some(rtp_ts) => self.tracks[track_index].lineage.resolve(rtp_ts),
-                    None => (SmallVec::new(), 0),
-                };
-                tap.on_event(
-                    now,
-                    TapEvent::Qos(TapQosEvent::FrameLineage {
-                        source: None,
-                        frame_seq,
-                        units,
-                        missing_fragments,
-                        is_keyframe,
-                    }),
-                );
-            }
+            frame_lineage(now, frame_seq, &item, tap);
+            let frame = item.frame;
             self.frames_received = self.frames_received.saturating_add(1);
             self.events
                 .push_back(RtspClientEvent::MediaFrame(SequencedMediaFrame {

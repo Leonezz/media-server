@@ -86,6 +86,7 @@ impl SessionIndex {
                     recovered_key,
                     configuration,
                 } = index.analyzers.observe(record, presentation)?;
+                configs.video_assembly.project(record, presentation);
                 let time = draft.frame_times.get(&frame.id);
                 if metadata.suppress_output {
                     presentation.suppress_output(frame.id);
@@ -191,10 +192,13 @@ impl crate::SessionQueries for SessionIndex {
         })
     }
     fn sample_fragments(&self, id: FrameId) -> Option<&[std::ops::Range<usize>]> {
+        if let Some(record) = self.container_configs.mpegps.get(&id) {
+            return Some(&record.payload);
+        }
         if let Some(parts) = self.container_configs.ogg.fragments(id) {
             return Some(parts);
         }
-        if let Some(ranges) = self.container_configs.mpegts.audio_fragments(id) {
+        if let Some(ranges) = self.container_configs.mpegts.sample_fragments(id) {
             return Some(ranges);
         }
         match &self.container_configs.pcap.audio(id)?.backing {
@@ -203,7 +207,30 @@ impl crate::SessionQueries for SessionIndex {
         }
     }
     fn frame_fragments(&self, id: FrameId) -> Option<&[std::ops::Range<usize>]> {
-        self.container_configs.ogg.fragments(id)
+        self.container_configs
+            .mpegps
+            .get(&id)
+            .map(|r| r.payload.as_slice())
+            .or_else(|| self.container_configs.ogg.fragments(id))
+            .or_else(|| {
+                self.container_configs
+                    .mpegts
+                    .vvc
+                    .get(&id)
+                    .map(|au| au.payload.as_slice())
+            })
+    }
+    fn unit_fragments(&self, unit: &crate::SubUnit) -> Option<&[std::ops::Range<usize>]> {
+        self.container_configs
+            .mpegps
+            .get(&unit.frame_id)
+            .and_then(|record| record.unit(unit.id))
+            .or_else(|| {
+                self.container_configs
+                    .mpegts
+                    .vvc_unit(unit.frame_id, unit.id)
+            })
+            .map(|spec| spec.ranges.as_slice())
     }
     fn fragmented(&self, frame: &crate::MediaFrame) -> bool {
         fragmented(self.format, frame)
@@ -218,11 +245,24 @@ impl crate::SessionQueries for SessionIndex {
                 )
         )
     }
-    fn is_text_event(&self, event: &crate::SignalingEvent) -> bool {
-        event.protocol == "MSF"
+    fn related_packet(&self, record: crate::TransportId) -> Option<crate::PacketId> {
+        self.container_configs
+            .loc_packets
+            .get(&record)
+            .copied()
+            .or_else(|| self.rtp_evidence(record)?.packet_id)
     }
-    fn has_backlinks(&self) -> bool {
-        self.format == crate::formats::FLV
+    fn rtp_evidence(&self, record: crate::TransportId) -> Option<&crate::RtpEvidence> {
+        self.container_configs.rtp_evidence.get(&record)
+    }
+    fn delivery_evidence(&self, event: crate::TransportId) -> Option<&crate::DeliveryEvidence> {
+        self.container_configs.deliveries.get(&event)
+    }
+    fn delivery_events(&self, record: FrameId) -> Option<&crate::SnapshotVec<crate::TransportId>> {
+        self.container_configs.delivery_events.get(&record)
+    }
+    fn backlink_width(&self) -> Option<usize> {
+        (self.format == crate::formats::FLV).then_some(flv_formats::file::PreviousTagSize::LEN)
     }
     fn backlink_packet(&self, packet: &crate::PacketRecord) -> bool {
         packet.inspect_target == crate::targets::FLV_TAG
@@ -235,9 +275,10 @@ impl crate::ContainerProjection for SessionIndex {
             .matroska
             .capabilities(id)
             .or_else(|| self.container_configs.ogg.capabilities(id))
+            .or_else(|| self.container_configs.mpeg_tracks.get(&id))
             .or_else(|| {
                 self.container_configs
-                    .annex_b
+                    .video_track
                     .as_deref()
                     .filter(|_| id.0 == 0)
             })
@@ -247,6 +288,12 @@ impl crate::ContainerProjection for SessionIndex {
     }
     fn sample_binding(&self, id: FrameId) -> Option<analyzer_core::SampleBinding> {
         self.container_configs.metadata(id).binding
+    }
+    fn composition_input(&self, id: FrameId) -> Option<crate::CompositionInput> {
+        self.container_configs.flv.composition_input(id)
+    }
+    fn clock_adjustment(&self, id: FrameId) -> Option<&crate::ClockAdjustment> {
+        self.container_configs.flv.clock_adjustment(id)
     }
     fn presentations(&self) -> usize {
         self.container_configs.mp4.presentation_spans.len()
@@ -286,6 +333,9 @@ impl crate::ContainerProjection for SessionIndex {
         f: &crate::MediaFrame,
     ) -> Option<(crate::PacketId, &'static str)> {
         crate::Movie::mp4_sample_box(s, f)
+    }
+    fn framing(&self) -> Option<&analyzer_core::FramingIndex> {
+        self.container_configs.framing.as_ref()
     }
     fn length_width(&self, s: &AnalysisSession, id: FrameId) -> Option<u8> {
         crate::SampleFraming::sample_nalu_length_size(s, id)

@@ -7,9 +7,9 @@
 //!    W3C `serverCertificateHashes` SHA-256 pinning and full `WireTap` telemetry (`QuicEstablished`,
 //!    `MoqtControl`, `MsfCatalog`, `MoqObject`, and 1:1 `FrameLineage`).
 //! 2. `MoqPublishMode::PublishNamespace` (`PUBLISH_NAMESPACE` -> server-initiated odd-`RequestId`
-//!    `SUBSCRIBE`s) + unreliable `OBJECT_DATAGRAM` audio delivery (`subgroup_id == None`) +
+//!    `SUBSCRIBE`s) + MSF group-mapped audio subgroups +
 //!    subscriber `ClientControl::RequestKeyFrame` (`REQUEST_UPDATE` `NewGroupRequest`).
-//! 3. Standalone historical GOP range `MoqClient::fetch` (`FETCH` -> `FETCH_OK` -> `FETCH_HEADER`)
+//! 3. Absolute and latest-group history (`TRACK_STATUS`, `FETCH`, `REQUEST_OK` and `FETCH_HEADER`)
 //!    and MOQT `AuthToken` authentication (`RequestErrorCode::Unauthorized` rejection
 //!    without token for both `PUBLISH` and `FETCH`, success with `AuthToken::UseValue`).
 
@@ -26,8 +26,8 @@ use client_utils::{
     errors::ClientUtilsError,
     sink::{ClientControl, SequencedMediaFrame, frame_channel},
     tap::{
-        MemoryTap, TapDir, TapEvent, TapHandshakeEvent, TapQosEvent, TapSignalingEvent,
-        TapTransportKind,
+        MemoryTap, TapDir, TapEvent, TapHandshakeEvent, TapMoqDelivery, TapQosEvent,
+        TapSignalingEvent, TapTransportKind,
     },
 };
 use codec_aac::mpeg4_configuration::audio_specific_config::AudioSpecificConfig;
@@ -68,9 +68,9 @@ use moq_client::{
     engine::MoqPublishMode,
     errors::{MoqClientError, TimeoutStage},
 };
-use moq_formats::{
-    primitives::{GroupId, Location, ObjectId},
-    transport::{error_codes::RequestErrorCode, params::AuthToken},
+use moq_formats::transport::{
+    error_codes::RequestErrorCode,
+    params::{AuthToken, GroupOrder, LocationFilter},
 };
 use moq_proto::connection_driver::ConnectionClose;
 use moq_server::{config::MoqServerConfig, server::MoqServer};
@@ -545,18 +545,23 @@ async fn test_moq_multicodec_push_and_pull_dual_underlay_with_wire_tap() {
             TapEvent::Handshake(TapHandshakeEvent::QuicEstablished { underlay, .. })
                 if *underlay == expected_sub_underlay
         )));
-        assert!(
-            sub_events.iter().any(|(_, e)| matches!(
-                e,
-                TapEvent::Signaling(TapSignalingEvent::MsfCatalog { .. })
-            ))
-        );
+        assert!(sub_events.iter().any(|(_, e)| matches!(
+            e,
+            TapEvent::Signaling(TapSignalingEvent::MsfCatalog {
+                direction: TapDir::Rx,
+                ..
+            })
+        )));
         assert!(sub_events.iter().any(|(_, e)| matches!(
             e,
             TapEvent::TransportUnit {
                 direction: TapDir::Rx,
                 kind: TapTransportKind::MoqObject {
-                    subgroup_id: Some(0),
+                    delivery: TapMoqDelivery::Subgroup { subgroup_id: 0, .. }
+                        | TapMoqDelivery::Fill {
+                            subgroup_id: Some(0),
+                            ..
+                        },
                     ..
                 },
                 ..
@@ -573,10 +578,9 @@ async fn test_moq_multicodec_push_and_pull_dual_underlay_with_wire_tap() {
 }
 
 #[tokio::test]
-async fn queued_oversized_audio_datagram_fails_push_on_both_transports() {
+async fn queued_audio_above_path_mtu_drains_on_both_transports() {
     let env = TestMoqEnv::start(None).await;
-    let mut config = MoqClientConfig::default().with_pinned_sha256_hashes(env.cert_hashes.clone());
-    config.audio_over_datagram = true;
+    let config = MoqClientConfig::default().with_pinned_sha256_hashes(env.cert_hashes.clone());
     let client = MoqClient::new(config);
     for (underlay, url) in [
         ("raw_quic", env.raw_quic_url("live", "oversized_quic")),
@@ -592,27 +596,22 @@ async fn queued_oversized_audio_datagram_fails_push_on_both_transports() {
         tx.send(config).await.unwrap();
         tx.send(audio).await.unwrap();
         drop(tx);
-        // EOF may arrive before PUBLISH_OK releases the queued object.
-        let error = timeout(Duration::from_secs(10), client.push(&url, rx, None))
+        // EOF may arrive before REQUEST_OK releases the queued object.
+        let report = timeout(Duration::from_secs(10), client.push(&url, rx, None))
             .await
             .expect("publication did not terminate")
-            .unwrap_err();
-        assert_eq!(
-            yams_diagnostics::find_source::<quinn_proto::SendDatagramError>(&error),
-            Some(&quinn_proto::SendDatagramError::TooLarge)
-        );
-        let report = yams_diagnostics::DiagnosticReport::capture(&error);
-        assert_eq!(report.code(), "quic.datagram_too_large");
-        assert!(report.to_string().contains(&format!("underlay={underlay}")));
+            .unwrap();
+        assert_eq!(report.frames_published, 1, "{underlay}");
+        assert!(report.bytes_sent > 4096, "{underlay}");
     }
     env.tasks.shutdown().await;
 }
 
 #[tokio::test]
-async fn test_moq_publish_namespace_audio_datagrams_and_keyframe_request() {
+async fn test_moq_publish_namespace_audio_subgroups_and_keyframe_request() {
     let env = TestMoqEnv::start(None).await;
-    let push_url = env.raw_quic_url("live", "pub_ns_dgram");
-    let pull_url = env.webtransport_url("live", "pub_ns_dgram");
+    let push_url = env.raw_quic_url("live", "pub_ns_subgroup");
+    let pull_url = env.webtransport_url("live", "pub_ns_subgroup");
 
     let (vcfg, make_vf) = build_video_generator(VideoCodecCommon::AVC);
     let (acfg_frame, make_af) = build_audio_generator(AudioCodecCommon::OPUS);
@@ -620,7 +619,6 @@ async fn test_moq_publish_namespace_audio_datagrams_and_keyframe_request() {
     let pub_tap = MemoryTap::new();
     let mut pub_cfg = MoqClientConfig::default().with_pinned_sha256_hashes(env.cert_hashes.clone());
     pub_cfg.publish_mode = MoqPublishMode::PublishNamespace;
-    pub_cfg.audio_over_datagram = true;
     let pub_client = MoqClient::new(pub_cfg).with_tap(pub_tap.clone());
 
     let (pub_frame_tx, pub_frame_rx) = mpsc::channel(64);
@@ -638,7 +636,7 @@ async fn test_moq_publish_namespace_audio_datagrams_and_keyframe_request() {
     pub_frame_tx.send(acfg_frame).await.unwrap();
     pub_frame_tx.send(make_vf(0)).await.unwrap();
     pub_frame_tx.send(make_af(0, 10)).await.unwrap();
-    env.wait_stream_ready("live", "pub_ns_dgram").await;
+    env.wait_stream_ready("live", "pub_ns_subgroup").await;
 
     let sub_tap = MemoryTap::new();
     let sub_client = MoqClient::new(
@@ -665,7 +663,19 @@ async fn test_moq_publish_namespace_audio_datagrams_and_keyframe_request() {
                 let Some(item) = maybe_item else { break; };
                 match item.frame {
                     MediaFrame::Video { .. } => got_video = true,
-                    MediaFrame::Audio { .. } => got_audio = true,
+                    MediaFrame::Audio { payload, .. } => {
+                        // Wait for an actual live subgroup after any initial Fill.
+                        got_audio |= pub_tap.snapshot().iter().any(|(_, event)| matches!(
+                            event,
+                            TapEvent::TransportUnit {
+                                direction: TapDir::Tx,
+                                kind: TapTransportKind::MoqObject {
+                                    delivery: TapMoqDelivery::Subgroup { subgroup_id: 0, .. }, ..
+                                },
+                                payload: bytes, ..
+                            } if *bytes == payload
+                        ));
+                    }
                     _ => {}
                 }
             }
@@ -680,7 +690,7 @@ async fn test_moq_publish_namespace_audio_datagrams_and_keyframe_request() {
     assert!(got_video, "missing video over PUBLISH_NAMESPACE");
     assert!(
         got_audio,
-        "missing audio delivered via OBJECT_DATAGRAM over PUBLISH_NAMESPACE"
+        "missing live audio subgroup over PUBLISH_NAMESPACE"
     );
 
     // Issue ClientControl::RequestKeyFrame -> verifies subscriber transmits REQUEST_UPDATE(NewGroupRequest)
@@ -703,7 +713,7 @@ async fn test_moq_publish_namespace_audio_datagrams_and_keyframe_request() {
         .unwrap()
         .unwrap();
 
-    // Verify publisher emitted PUBLISH_NAMESPACE + OBJECT_DATAGRAM (`subgroup_id: None`)
+    // Verify publisher emitted PUBLISH_NAMESPACE.
     let pub_events = pub_tap.snapshot();
     assert!(pub_events.iter().any(|(_, e)| matches!(
         e,
@@ -712,17 +722,6 @@ async fn test_moq_publish_namespace_audio_datagrams_and_keyframe_request() {
             msg_kind: "PUBLISH_NAMESPACE",
             ..
         })
-    )));
-    assert!(pub_events.iter().any(|(_, e)| matches!(
-        e,
-        TapEvent::TransportUnit {
-            direction: TapDir::Tx,
-            kind: TapTransportKind::MoqObject {
-                subgroup_id: None,
-                ..
-            },
-            ..
-        }
     )));
 
     // Verify subscriber transmitted REQUEST_UPDATE on RequestKeyFrame
@@ -759,8 +758,243 @@ impl Authenticator for StaticMoqAuth {
     }
 }
 
+fn assert_latest_group_wire(
+    tap: &MemoryTap,
+    name: &str,
+    credential: &AuthToken,
+) -> moq_formats::primitives::Location {
+    use moq_formats::{
+        primitives::{Location, ObjectId},
+        transport::{messages::RequestStreamMessage as Message, params::MessageParameter},
+    };
+
+    let events = tap.snapshot();
+    let controls: Vec<_> = events
+        .iter()
+        .enumerate()
+        .filter_map(|(index, (_, event))| {
+            let TapEvent::Signaling(TapSignalingEvent::MoqtControl {
+                direction,
+                stream_id,
+                msg_kind,
+                raw_bytes,
+            }) = event
+            else {
+                return None;
+            };
+            if *msg_kind == "SETUP" {
+                return None;
+            }
+            let message = Message::decode_exact(raw_bytes.clone()).unwrap();
+            assert_eq!(message.message_name(), *msg_kind);
+            Some((index, *direction, *stream_id, message))
+        })
+        .collect();
+    let [
+        (_, TapDir::Tx, sub_stream, Message::Subscribe(sub)),
+        (_, TapDir::Rx, sub_reply, Message::SubscribeOk(_)),
+        (status_index, TapDir::Tx, status_stream, Message::TrackStatus(status)),
+        (_, TapDir::Rx, status_reply, Message::RequestOk(snapshot)),
+        (fetch_index, TapDir::Tx, fetch_stream, Message::Fetch(fetch)),
+        (_, TapDir::Rx, fetch_reply, Message::RequestOk(_)),
+    ] = controls.as_slice()
+    else {
+        panic!(
+            "unexpected request sequence: {:?}",
+            controls
+                .iter()
+                .map(|(_, d, id, m)| (d, id, m.message_name()))
+                .collect::<Vec<_>>()
+        );
+    };
+    assert_eq!(
+        (sub_stream, status_stream, fetch_stream),
+        (sub_reply, status_reply, fetch_reply)
+    );
+    assert!(sub.request_id != status.request_id && status.request_id != fetch.request_id);
+    assert_eq!(sub.track.name_str(), Some("catalog"));
+    assert_eq!(sub.track.namespace, status.track.namespace);
+    assert_eq!(status.track.name_str(), Some(name));
+    assert_eq!(status.track, fetch.track);
+    assert_eq!(sub.filter(), LocationFilter::NextObject);
+    assert_eq!(sub.fill_parameters().is_none(), name == "catalog");
+    for params in [&sub.parameters, &status.parameters, &fetch.parameters] {
+        assert!(params.iter().any(
+            |p| matches!(p, MessageParameter::AuthorizationToken(token) if token == credential)
+        ));
+    }
+    let catalog_index = events
+        .iter()
+        .position(|(_, event)| {
+            matches!(
+                event,
+                TapEvent::Signaling(TapSignalingEvent::MsfCatalog {
+                    direction: TapDir::Rx,
+                    ..
+                })
+            )
+        })
+        .expect("decoded MSF catalog");
+    if name == "catalog" {
+        assert!(catalog_index > *fetch_index);
+    } else {
+        assert!(catalog_index < *status_index);
+    }
+    let end = snapshot.largest_object().unwrap();
+    assert!(end.group.0 > 0);
+    let start = Location {
+        group: end.group,
+        object: ObjectId(0),
+    };
+    assert_eq!(fetch.filter(), LocationFilter::AbsoluteRange { start, end });
+    assert!(
+        events
+            .iter()
+            .any(|(_, event)| matches!(event, TapEvent::TransportUnit {
+        direction: TapDir::Rx,
+        kind: TapTransportKind::MoqObject {
+            request_id, delivery: TapMoqDelivery::Fetch { .. }, group_id, object_id, ..
+        }, payload, ..
+    } if *request_id == fetch.request_id.0 && *group_id == end.group.0 && *object_id == end.object.0
+        && payload.is_empty() == (name == "catalog")))
+    );
+    end
+}
+
+#[tokio::test]
+async fn latest_group_fetch_pins_a_cold_timeline_on_both_transports() {
+    use moq_client::{engine::MoqFetchRange, url::MoqTargetUrl};
+    use moq_formats::transport::data_streams::FetchObjectRecord;
+
+    let token = b"\xfflatest-group";
+    let env = TestMoqEnv::start(Some(AdmissionService::new(
+        Arc::new(StaticMoqAuth {
+            expected_token: token,
+        }),
+        Arc::new(server_utils::auth::RequireIdentity),
+    )))
+    .await;
+    let credential = AuthToken::UseValue {
+        token_type: 37,
+        token_value: Bytes::from_static(token),
+    };
+    let mut config = MoqClientConfig::default().with_pinned_sha256_hashes(env.cert_hashes.clone());
+    config.auth = Some(credential.clone());
+    for (stream, name, webtransport) in [
+        ("raw_video", "video", false),
+        ("wt_video", "video", true),
+        ("raw_catalog", "catalog", false),
+        ("wt_catalog", "catalog", true),
+    ] {
+        // Each source has cached media but no existing MoQ reader or object clock.
+        let publication = env
+            .center
+            .publish(PublishRequest::new(
+                PublishProtocol::MoQ,
+                StreamIdentifier::new("live".into(), stream.into()).unwrap(),
+            ))
+            .await
+            .unwrap();
+        let (cfg, make_video) = build_video_generator(VideoCodecCommon::AVC);
+        publication
+            .send(MediaFrame::VideoConfig {
+                timestamp_nano: 0,
+                config: Box::new(cfg),
+                layer_id: None,
+            })
+            .await
+            .unwrap();
+        // Configuration readiness alone does not establish that the first
+        // sample has reached the center. Release this observer before dialing.
+        let mut observer = env
+            .center
+            .subscribe(SubscribeRequest::same_publication(
+                PlayProtocol::MoQ,
+                publication.key().clone(),
+                PlaybackOptions::default(),
+            ))
+            .await
+            .unwrap();
+        publication.send(make_video(0)).await.unwrap();
+        timeout(Duration::from_secs(4), async {
+            while !observer.recv().await.unwrap().unwrap().is_video_key_frame() {}
+        })
+        .await
+        .expect("center did not commit the keyframe");
+        observer.close().await.unwrap();
+
+        let url = if webtransport {
+            env.webtransport_url("live", stream)
+        } else {
+            env.raw_quic_url("live", stream)
+        };
+        let tap = MemoryTap::new();
+        let client = MoqClient::new(config.clone()).with_tap(tap.clone());
+        let batch = timeout(
+            Duration::from_secs(4),
+            client.fetch_target(
+                MoqTargetUrl::parse(&url).unwrap(),
+                name,
+                MoqFetchRange::LatestGroup,
+                GroupOrder::Ascending,
+            ),
+        )
+        .await
+        .unwrap_or_else(|_| panic!("{stream}: latest group timed out"))
+        .unwrap_or_else(|error| panic!("{stream}: latest group failed: {error:?}"));
+        assert!(batch.decode_result.is_ok(), "{:?}", batch.decode_result);
+        let end = assert_latest_group_wire(&tap, name, &credential);
+        assert!(batch.bytes_received > 0 && batch.bytes_sent > 0);
+        assert!(
+            batch
+                .objects
+                .iter()
+                .all(|item| item.track_name.name_str() == Some(name))
+        );
+        let mut objects = batch.objects.iter().filter_map(|item| match &item.record {
+            FetchObjectRecord::Object {
+                group_id,
+                object_id,
+                payload,
+                ..
+            } => Some((*group_id, *object_id, payload)),
+            _ => None,
+        });
+        let (group, object, payload) = objects.next().expect("a retained snapshot or keyframe");
+        assert_eq!((group, object), (end.group, end.object));
+        assert!(objects.next().is_none());
+        if name == "catalog" {
+            assert!(batch.frame_prefix.is_empty());
+            moq_formats::msf::MsfCatalogDocument::from_json_slice(payload).unwrap();
+        } else {
+            assert!(
+                batch
+                    .frame_prefix
+                    .iter()
+                    .any(|item| matches!(item.frame, MediaFrame::VideoConfig { .. }))
+            );
+            assert_eq!(
+                batch
+                    .frame_prefix
+                    .iter()
+                    .filter(|item| item.frame.is_video_key_frame())
+                    .count(),
+                1
+            );
+        }
+        publication.close().await.unwrap();
+    }
+    env.tasks.shutdown().await;
+}
+
 #[tokio::test]
 async fn test_moq_standalone_fetch_and_binary_token_auth() {
+    use moq_client::errors::ObjectFailure;
+    use moq_formats::{
+        primitives::Location,
+        transport::data_streams::{FetchObjectRecord, FetchRangeKind},
+    };
+
     let auth_mw = AdmissionService::new(
         Arc::new(StaticMoqAuth {
             expected_token: b"\xffmoq-secret-2026",
@@ -801,7 +1035,7 @@ async fn test_moq_standalone_fetch_and_binary_token_auth() {
             unauth_pub_err,
             MoqClientError::RequestRejected {
                 code: RequestErrorCode::Unauthorized,
-                ..
+                retry_after: None,
             }
         ),
         "expected Unauthorized on unauthenticated publish, got {unauth_pub_err:?}"
@@ -831,36 +1065,39 @@ async fn test_moq_standalone_fetch_and_binary_token_auth() {
         .await
         .unwrap();
     pub_tx.send(acfg_frame).await.unwrap();
-    env.wait_stream_ready("live", "auth_fetch_stream").await;
-
-    // Config can arrive before the mix queue releases any coded video. The source
-    // caches frames before forwarding them, so this is a barrier for GOP replay.
-    let mut probe = env
-        .center
-        .subscribe(SubscribeRequest::current(
-            PlayProtocol::MoQ,
-            StreamIdentifier::new("live".into(), "auth_fetch_stream".into()).unwrap(),
-            PlaybackOptions::default(),
-        ))
-        .await
-        .unwrap();
+    // The catalog references the LOC initialization on the first object.
+    // Send it before waiting for a decoded configuration in StreamCenter.
     pub_tx.send(make_vf(0)).await.unwrap();
     pub_tx.send(make_af(0, 1)).await.unwrap();
+    env.wait_stream_ready("live", "auth_fetch_stream").await;
+
+    // Keep the same MoQ timeline alive across independent FETCH sessions.
+    // The server can allocate a fresh range of group IDs once its last
+    // reader leaves, even when StreamCenter is still serving this source.
+    let viewer = MoqClient::new(MoqClientConfig {
+        want_audio: false,
+        ..auth_cfg.clone()
+    });
+    let (frames, mut rx) = mpsc::channel(16);
+    let (stop, commands) = mpsc::channel(1);
+    let live = viewer.pull(&wt_url, frames, Some(commands));
+    tokio::pin!(live);
     pub_tx.send(make_vf(40)).await.unwrap();
     pub_tx.send(make_af(20, 2)).await.unwrap();
     pub_tx.send(make_vf(80)).await.unwrap();
     pub_tx.send(make_af(40, 3)).await.unwrap();
     timeout(Duration::from_secs(4), async {
-        while let Some(frame) = probe.recv().await.unwrap() {
-            if frame.is_video_key_frame() {
-                return;
+        loop {
+            tokio::select! {
+                result = &mut live => panic!("authenticated subscription ended early: {result:?}"),
+                frame = rx.recv() => if frame.expect("subscription closed").is_video_key_frame() {
+                    break;
+                },
             }
         }
-        panic!("publication ended before the first keyframe");
     })
     .await
-    .expect("StreamCenter did not cache a video GOP");
-    probe.close().await.unwrap();
+    .expect("the subscribed timeline did not deliver a video GOP");
 
     // 3. Unauthenticated standalone FETCH over WebTransport must be rejected with `Unauthorized`
     let unauth_fetch_client = MoqClient::new(
@@ -871,14 +1108,8 @@ async fn test_moq_standalone_fetch_and_binary_token_auth() {
         unauth_fetch_client.fetch(
             &wt_url,
             "video",
-            Location {
-                group: GroupId(0),
-                object: ObjectId(0),
-            },
-            Location {
-                group: GroupId(2),
-                object: ObjectId(10),
-            },
+            LocationFilter::None,
+            GroupOrder::Ascending,
         ),
     )
     .await
@@ -889,35 +1120,88 @@ async fn test_moq_standalone_fetch_and_binary_token_auth() {
             unauth_fetch_err,
             MoqClientError::RequestRejected {
                 code: RequestErrorCode::Unauthorized,
-                ..
+                retry_after: None,
             }
         ),
         "expected Unauthorized on unauthenticated FETCH, got {unauth_fetch_err:?}"
     );
 
-    // 4. Authenticated standalone FETCH over WebTransport retrieves cached video GOP objects + depackaged frames
+    // 4. A read from zero starts before the current publication's reserved
+    // group IDs. Keep all raw records, but never decode past the first gap.
     let fetch_tap = MemoryTap::new();
     let auth_fetch_client = MoqClient::new(auth_cfg).with_tap(fetch_tap.clone());
-    let batch = timeout(
+    let all = timeout(
         Duration::from_secs(4),
         auth_fetch_client.fetch(
             &wt_url,
             "video",
-            Location {
-                group: GroupId(0),
-                object: ObjectId(0),
-            },
-            Location {
-                group: GroupId(2),
-                object: ObjectId(10),
-            },
+            LocationFilter::None,
+            GroupOrder::Ascending,
         ),
     )
     .await
     .unwrap()
     .unwrap();
+    assert!(
+        matches!(
+            all.decode_result.as_ref().map_err(Arc::as_ref),
+            Err(ObjectFailure::IncompleteRange {
+                kind: FetchRangeKind::Gone,
+                ..
+            })
+        ),
+        "{:?}",
+        all.decode_result
+    );
+    assert!(matches!(
+        all.objects.first().map(|item| &item.record),
+        Some(FetchObjectRecord::EndOfRange {
+            kind: FetchRangeKind::Gone,
+            ..
+        })
+    ));
+    assert!(
+        !all.frame_prefix
+            .iter()
+            .any(|item| item.frame.is_video_key_frame())
+    );
+    let retained = all
+        .objects
+        .iter()
+        .rev()
+        .find_map(|item| match &item.record {
+            FetchObjectRecord::Object {
+                group_id,
+                object_id,
+                ..
+            } => Some(Location {
+                group: *group_id,
+                object: *object_id,
+            }),
+            _ => None,
+        })
+        .expect("the retained GOP must follow the Gone prefix");
 
-    assert!(batch.decode_result.is_ok());
+    // 5. Request precisely the retained AVC keyframe in this generation.
+    let batch = timeout(
+        Duration::from_secs(4),
+        auth_fetch_client.fetch(
+            &wt_url,
+            "video",
+            LocationFilter::AbsoluteRange {
+                start: retained,
+                end: retained,
+            },
+            GroupOrder::Ascending,
+        ),
+    )
+    .await
+    .unwrap()
+    .unwrap();
+    assert!(batch.decode_result.is_ok(), "{:?}", batch.decode_result);
+    assert!(matches!(batch.objects.first().map(|item| &item.record),
+        Some(FetchObjectRecord::Object { group_id, object_id, .. })
+        if *group_id == retained.group && *object_id == retained.object));
     assert!(batch.bytes_received > 0);
     assert!(batch.bytes_sent > 0);
     assert!(
@@ -929,7 +1213,7 @@ async fn test_moq_standalone_fetch_and_binary_token_auth() {
             .frame_prefix
             .iter()
             .any(|f| matches!(f.frame, MediaFrame::VideoConfig { .. })),
-        "expected standalone FETCH batch to include VideoConfig from MSF catalog"
+        "expected the MSF initialization reference to resolve on the fetched AVC keyframe"
     );
     assert!(
         batch
@@ -939,6 +1223,11 @@ async fn test_moq_standalone_fetch_and_binary_token_auth() {
         "expected standalone FETCH batch to include depackaged H.264 Video frames"
     );
 
+    stop.send(ClientControl::Stop).await.unwrap();
+    timeout(Duration::from_secs(3), live)
+        .await
+        .unwrap()
+        .unwrap();
     let _ = pub_ctrl_tx.send(ClientControl::Stop).await;
     drop(pub_tx);
     timeout(Duration::from_secs(3), push_task)
@@ -1086,7 +1375,8 @@ async fn pull_until_upstream_eof(
     env.wait_stream_ready("live", stream).await;
 
     let (sink, mut ready, mut close_rx) = EofSink::probe(close_error);
-    let subscriber = MoqClient::new(config);
+    let tap = MemoryTap::new();
+    let subscriber = MoqClient::new(config).with_tap(tap.clone());
     let pull = subscriber.pull_into_sink(&pull_url, sink, None);
     tokio::pin!(pull);
     let mut tick = interval(Duration::from_millis(33));
@@ -1119,6 +1409,23 @@ async fn pull_until_upstream_eof(
     close_rx
         .try_recv()
         .expect("an owned sink must be closed on EOF");
+    let controls: Vec<_> = tap
+        .snapshot()
+        .into_iter()
+        .filter_map(|(_, event)| match event {
+            TapEvent::Signaling(TapSignalingEvent::MoqtControl {
+                direction,
+                stream_id,
+                msg_kind,
+                ..
+            }) => Some((direction, stream_id, msg_kind)),
+            _ => None,
+        })
+        .collect();
+    assert!(
+        !matches!(pulled, Err(MoqClientError::RequestRejected { .. })),
+        "unexpected rejection at EOF for {stream}: {pulled:?}, control sequence {controls:?}"
+    );
     let pull_report = pulled?;
     assert!(pull_report.frames_delivered > 0);
     assert!(pull_report.bytes_received > 0);
@@ -1170,7 +1477,7 @@ async fn server_shutdown_is_not_upstream_eof_and_preserves_the_primary_error() {
         .with_max_level(tracing::Level::DEBUG)
         .with_writer(logs.writer())
         .finish();
-    let _guard = tracing::subscriber::set_default(subscriber);
+    let _guard = yams_diagnostics::testing::set_default!(subscriber);
     let env = TestMoqEnv::start(None).await;
     let url = env.raw_quic_url("live", "shutdown");
     // Keep the publication independent of the MoQ server so shutdown cannot
@@ -1326,7 +1633,9 @@ async fn empty_input_push_reports_zero_frames_and_nonzero_quic_bytes_on_both_und
         let pub_cfg = config.clone();
         let pub_task =
             tokio::spawn(async move { MoqClient::new(pub_cfg).push(&push_url, rx, None).await });
-        let (vcfg, _) = build_video_generator(VideoCodecCommon::AVC);
+        // Default VP8 needs no object-scoped initialization. With zero
+        // samples, the catalog must independently describe the decoder.
+        let (vcfg, _) = build_video_generator(VideoCodecCommon::VP8);
         tx.send(MediaFrame::VideoConfig {
             timestamp_nano: 0,
             config: Box::new(vcfg),

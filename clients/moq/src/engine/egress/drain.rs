@@ -4,6 +4,7 @@ use std::time::{Duration, Instant};
 
 use client_utils::tap::WireTap;
 use moq_adapter::egress::MoqStandardTrackKind;
+use moq_formats::{primitives::RequestId, transport::error_codes::PublishDoneCode};
 use moq_proto::connection_driver::StreamProgress;
 
 use super::{
@@ -30,7 +31,7 @@ impl PublishDrain {
         progress: StreamProgress,
         idle: Duration,
     ) -> MoqClientResult<Instant> {
-        // All three counters belong exclusively to this client's subgroup streams.
+        // Only confirmed delivery progress extends the idle deadline.
         if progress != self.progress {
             self.progress = progress;
             self.last_change = now;
@@ -62,17 +63,45 @@ impl Publisher {
         )
     }
 
-    pub(in crate::engine) fn handoff_deadline(&self) -> Option<Instant> {
+    pub(super) fn handoff_deadline(&self) -> Option<Instant> {
         match &self.drain.as_ref()?.phase {
             Phase::Handoff(until) if self.failure.is_none() => *until,
             _ => None,
         }
     }
 
+    fn active_requests(&self) -> impl Iterator<Item = RequestId> + '_ {
+        let published = self.tracks.values().filter_map(|state| match state {
+            PublishTrackState::Accepted { subscription } => Some(subscription.request_id),
+            PublishTrackState::PendingAccept { .. } | PublishTrackState::Ended => None,
+        });
+        self.subscribers
+            .iter()
+            .map(|sub| sub.request_id)
+            .chain(published)
+    }
+
+    fn settled_tail(&self, kind: MoqStandardTrackKind) -> bool {
+        if self.submitted_tail(kind) {
+            return true;
+        }
+        // An admitted subscriber can intentionally select no more objects.
+        // A paused or future-only subscription still needs a PUBLISH_DONE.
+        let Some(tail) = self.packager.largest_location(kind) else {
+            return false;
+        };
+        let mut selected = self
+            .subscribers
+            .iter()
+            .filter(|sub| sub.track_kind == kind)
+            .peekable();
+        selected.peek().is_some() && selected.all(|sub| !sub.permits(tail))
+    }
+
     fn ready_to_finish(
         &mut self,
         publish_mode: MoqPublishMode,
-        has_pending_subgroups: bool,
+        has_pending_delivery: bool,
         now: Instant,
         handoff_window: Duration,
     ) -> bool {
@@ -87,7 +116,7 @@ impl Publisher {
             return self.produced.iter().all(|tk| {
                 matches!(
                     self.tracks.get(tk),
-                    Some(PublishTrackState::Accepted { .. })
+                    Some(PublishTrackState::Accepted { .. } | PublishTrackState::Ended)
                 )
             });
         }
@@ -95,23 +124,23 @@ impl Publisher {
             return false;
         }
         let mut produced = 0;
-        let mut submitted = 0;
+        let mut settled = 0;
         for &kind in &self.produced {
             if kind != MoqStandardTrackKind::Catalog {
                 produced += 1;
-                submitted += usize::from(self.submitted_tail(kind));
+                settled += usize::from(self.settled_tail(kind));
             }
         }
         if produced == 0 {
-            return self.produced.is_empty() || self.submitted_tail(MoqStandardTrackKind::Catalog);
+            return self.produced.is_empty() || self.settled_tail(MoqStandardTrackKind::Catalog);
         }
-        if submitted == produced {
+        if settled == produced {
             return true;
         }
         // There is no "last SUBSCRIBE" signal. An ACK for only the first
         // track does not settle the peer's other choices. Arm exactly once
-        // after actual media has drained, never on a catalog or control ACK.
-        if submitted == 0 || has_pending_subgroups {
+        // after a media selection settles, never on a catalog or control ACK.
+        if settled == 0 || has_pending_delivery {
             return false;
         }
         let Some(Drain {
@@ -139,14 +168,6 @@ impl<T: WireTap> MoqClientEngine<T> {
                 progress: PublishDrain::new(now, self.driver.stream_progress()),
                 phase: Phase::Handoff(None),
             });
-            // A track may have been requested just after its final live group
-            // closed. No later object will bootstrap that subscriber now.
-            for i in 0..self.publisher.subscribers.len() {
-                let sub = self.publisher.subscribers[i];
-                if !self.publisher.submitted.contains_key(&sub.track_alias) {
-                    self.bootstrap_subscription(now, sub);
-                }
-            }
         }
         self.drive(now);
     }
@@ -168,13 +189,13 @@ impl<T: WireTap> MoqClientEngine<T> {
     }
 
     /// True only after publisher admission, media handoff and all reliable
-    /// subgroup FINs have been acknowledged by the peer.
+    /// subgroup, FETCH, fill and PUBLISH_DONE FINs have been acknowledged by the peer.
     pub fn is_push_drain_complete(&self) -> bool {
         self.close_reason.is_none()
             && self.protocol_failure.is_none()
             && self.publisher.failure.is_none()
             && self.publisher.sealed()
-            && !self.driver.has_pending_subgroups()
+            && !self.driver.has_pending_delivery()
     }
 
     pub(in crate::engine) fn check_and_advance_push_drain(&mut self, now: Instant) -> bool {
@@ -200,18 +221,31 @@ impl<T: WireTap> MoqClientEngine<T> {
             flushed_open_fins = true;
         }
 
-        let has_pending_subgroups = self.driver.has_pending_subgroups();
+        let has_pending_delivery = self.driver.has_pending_delivery();
         if !self.publisher.ready_to_finish(
             publish_mode,
-            has_pending_subgroups,
+            has_pending_delivery,
             now,
             self.driver.subscription_handoff_window(),
         ) {
             return flushed_open_fins;
         }
 
-        if let Some(moqt) = self.driver.moqt_mut() {
-            moqt.finish_all_subgroups();
+        let Some(moqt) = self.driver.moqt_mut() else {
+            return flushed_open_fins;
+        };
+        // PUBLISH_DONE is terminal. A pipelined update behind the current
+        // response still owns a reply on this same bidirectional stream.
+        if self
+            .publisher
+            .active_requests()
+            .any(|id| moqt.has_pending_update(id))
+        {
+            return flushed_open_fins;
+        }
+        moqt.finish_all_subgroups();
+        for id in self.publisher.active_requests() {
+            moqt.finish_subscription(id, PublishDoneCode::TrackEnded);
         }
         if let Some(drain) = &mut self.publisher.drain {
             drain.phase = Phase::AwaitingAcks;

@@ -21,8 +21,7 @@ pub(crate) fn aac_output(asc: &AudioSpecificConfig) -> (Option<u32>, Option<u16>
             Some(format.channels.count().into()),
         ),
         Err(_) => (
-            asc.sampling_frequency
-                .or_else(|| asc.sampling_frequency_index.get_sampling_frequency()),
+            asc.sampling_frequency.declared_hz(),
             asc.core_channels().map(u16::from),
         ),
     }
@@ -118,7 +117,7 @@ impl AudioAnalyzer for Aac {
             )
             .ok()?;
             return Some(crate::AudioProperties {
-                sample_rate: Some(header.sample_rate),
+                sample_rate: Some(header.sampling_frequency_index.hz()),
                 channels: header.channels().or_else(|| {
                     let codec_common::audio::AudioConfig::AAC(asc) =
                         crate::effective_audio_config(session, frame.id)?
@@ -213,7 +212,10 @@ impl AudioAnalyzer for Aac {
                     source.slice(frame.byte_range.clone()).ok()?,
                 )
                 .ok()?;
-                samples(1024 * header.block_count() as u64, header.sample_rate)
+                samples(
+                    1024 * header.block_count() as u64,
+                    header.sampling_frequency_index.hz(),
+                )
             }
             _ => fallback_us,
         }

@@ -1040,10 +1040,91 @@ fn numeric_xml_whitespace_never_erases_internal_space_or_masks_overflow() {
 }
 
 #[test]
+fn presentation_type_uses_xml_characters_for_lookup_and_source_bytes_for_positions() {
+    use std::fmt::Write;
+
+    use wire_codec::{BitHit, BitPos, InspectLabel, RefRole, SyntaxValue};
+
+    // Each character is literal, decimal or hexadecimal. Put a second copy
+    // in a different attribute so searching the input cannot recover the span.
+    for (token, kind) in [("static", MpdType::Static), ("dynamic", MpdType::Dynamic)] {
+        for mut choices in 0..3usize.pow(token.len() as u32) {
+            let mut raw = String::new();
+            for ch in token.bytes() {
+                match choices % 3 {
+                    0 => raw.push(char::from(ch)),
+                    1 => write!(raw, "&#{ch};").unwrap(),
+                    _ => write!(raw, "&#x{ch:x};").unwrap(),
+                }
+                choices /= 3;
+            }
+            let prefix = format!("<MPD profiles='中文-{raw}' minBufferTime='PT1S' type='");
+            let xml = format!("{prefix}{raw}'><Period/></MPD>");
+            let parsed = parse_mpd(&xml).unwrap();
+            let report = Mpd::inspect_text(&xml);
+            assert_eq!(parsed.mpd_type, kind);
+            assert_eq!(report.parsed.unwrap(), parsed);
+            let node = report.tree.find_by_path("mpd_type").unwrap();
+            assert_eq!(
+                node.span.byte_range(),
+                prefix.len()..prefix.len() + raw.len()
+            );
+            assert_eq!(&xml[node.span.byte_range()], raw);
+            assert_eq!(node.value, SyntaxValue::Text(token.into()));
+            assert_eq!(node.value_info().unwrap(), kind.value_info().unwrap());
+            assert_eq!(
+                report
+                    .tree
+                    .node_at_bit(BitPos::from_byte(prefix.len() + raw.len() - 1)),
+                BitHit::Node(node.id)
+            );
+            assert!(node.semantics().refs().any(|r| {
+                r.spec == &media_standards::DASH_MPD_XSD_6
+                    && r.role == RefRole::Syntax
+                    && r.clause == Some("XSD PresentationType")
+            }));
+        }
+    }
+}
+
+#[test]
+fn presentation_type_preserves_whitespace_and_distinguishes_an_omitted_default() {
+    use wire_codec::SyntaxValue;
+
+    let prefix = "<MPD profiles='中文' minBufferTime='PT1S'";
+    let absent = Mpd::inspect_text(&format!("{prefix}><Period/></MPD>"));
+    assert_eq!(absent.parsed.unwrap().mpd_type, MpdType::Static);
+    assert!(absent.tree.find_by_path("mpd_type").is_none());
+    let prefix = format!("{prefix} type='");
+    for raw in [
+        " static",
+        "dynamic ",
+        "&#x9;static",
+        "dynamic&#32;",
+        "sta&#32;tic",
+        "dynam&#73;c",
+    ] {
+        let xml = format!("{prefix}{raw}'><Period/></MPD>");
+        let report = Mpd::inspect_text(&xml);
+        for err in [parse_mpd(&xml).unwrap_err(), report.parsed.unwrap_err()] {
+            assert!(matches!(err, DashFormatError::InvalidAttribute {
+                name: "type", byte_offset: Some(at), ..
+            } if at == prefix.len()));
+        }
+        let node = report.tree.find_by_path("mpd_type").unwrap();
+        assert_eq!(node.status, NodeStatus::Invalid);
+        assert_eq!(&xml[node.span.byte_range()], raw);
+        assert_eq!(node.value, SyntaxValue::Text(raw.into()));
+        assert!(node.value_info().is_none());
+        assert_eq!(report.tree.diagnostics[0].node_id, node.id);
+    }
+}
+
+#[test]
 fn xml_attribute_references_decode_typed_values_and_keep_their_source_ranges() {
     let xml = r#"<MPD profiles="p" type="st&#97;tic" minBufferTime="PT&#49;S">
       <Period start="PT&#48;S">
-        <AdaptationSet id="&#55;" segmentAlignment="tr&#117;e" startWithSAP="&#49;">
+        <AdaptationSet id="&#55;" contentType="v&#105;deo" segmentAlignment="tr&#117;e" startWithSAP="&#49;">
           <Representation id="X" bandwidth="&#49;000000" width="&#54;40">
             <SegmentTemplate timescale="&#49;000" startNumber="&#50;" media="$Number$.m4s"
                 availabilityTimeComplete="&#49;" availabilityTimeOffset="&#48;.25">
@@ -1060,6 +1141,13 @@ fn xml_attribute_references_decode_typed_values_and_keep_their_source_ranges() {
     assert_eq!(plain.min_buffer_time.as_secs_f64(), Some(1.0));
     let aset = &plain.periods[0].adaptation_sets[0];
     assert_eq!(aset.id, Some(7));
+    assert_eq!(aset.content_type, Some(ContentType::Video));
+    let content = report
+        .tree
+        .find_by_path("period[0].adaptation_sets[0].content_type")
+        .unwrap();
+    assert_eq!(&xml[content.span.byte_range()], "v&#105;deo");
+    assert_eq!(content.value, wire_codec::SyntaxValue::Text("video".into()));
     assert_eq!(aset.segment_alignment, Some(true));
     assert_eq!(aset.start_with_sap, Some(1));
     let rep = &aset.representations[0];

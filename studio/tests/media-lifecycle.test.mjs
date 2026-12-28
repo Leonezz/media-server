@@ -241,6 +241,16 @@ test('FFmpeg examples enforce muxer restrictions and let AC-3 packets populate d
   assert.match(flvPlay({}, 'AVC'), /flv=standard/);
   assert.match(flvPlay({ tracks: 'audio' }), /tracks=audio.*flv=standard/);
   assert.throws(() => flvPlay({ flv: 'standard' }), { code: 'standardFlvVideo' });
+  const playVideo = (cliKind, videoCodec, tracks = 'auto') => buildMediaCommand({
+    ...options, cliKind, cliAudio: 'none', media: { videoCodec, audioCodec: 'AAC' }, playback: { tracks },
+  });
+  for (const kind of ['rtmp_play', 'rtsp_play', 'httpflv_play', 'httpfmp4_play', 'hls_play', 'dash_play']) {
+    assert.throws(() => playVideo(kind, 'AV2'), { code: 'playbackAv2' });
+    if (kind === 'rtsp_play') assert.match(playVideo(kind, 'VVC'), /-rtsp_transport tcp/);
+    else assert.throws(() => playVideo(kind, 'VVC', 'video'), { code: 'playbackVvc' });
+    for (const codec of ['VVC', 'AV2']) assert.match(playVideo(kind, codec, 'audio'), /tracks=audio/);
+    assert.match(playVideo(kind, undefined), /ffplay/);
+  }
   assert.throws(() => command('cmaf_pub', 'mp3_128k'), { code: 'cmafMp3' });
   for (const kind of ['rtsp_tcp', 'rtsp_udp']) {
     assert.throws(() => command(kind, 'ac3_192k'), { code: 'ffmpegRtpAc3' });
@@ -294,7 +304,7 @@ test('disconnect stops capture immediately and closes only the old publisher aft
   await closing;
   assert.deepEqual(log, ['capture', 'old']);
   assert.equal(useBrowserPublishStore.getState().active, true);
-  await useBrowserPublishStore.getState().stopCurrent();
+  await useBrowserPublishStore.getState().finishCurrent();
   assert.deepEqual(log, ['capture', 'old', 'capture', 'new']);
 });
 

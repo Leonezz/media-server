@@ -315,6 +315,26 @@ fn length_prefixed_nalus(nalus: &[&[u8]]) -> Bytes {
 /// Only the demo uses generated framing. The split falls inside the actual
 /// damaged AVC length field even if the encoder produces different GOP sizes.
 pub fn http_flv_demo(bytes: Bytes) -> crate::AnalyzerResult<crate::AnalysisSession> {
+    let split = bytes
+        .windows(8)
+        .position(|prefix| prefix == [0, 0, 0, 64, 65, 154, 238, 255])
+        .map(|offset| offset + 2)
+        .unwrap_or(bytes.len() / 2);
+    let chunks = [0..split, split..bytes.len()];
+    http_flv_chunks(bytes, chunks)
+}
+
+/// The same exchange with every packet contained in a single HTTP chunk.
+#[cfg(any(test, feature = "test-support"))]
+pub fn http_flv_demo_unsplit(bytes: Bytes) -> crate::AnalyzerResult<crate::AnalysisSession> {
+    let end = bytes.len();
+    http_flv_chunks(bytes, std::iter::once(0..end))
+}
+
+fn http_flv_chunks(
+    bytes: Bytes,
+    chunks: impl IntoIterator<Item = std::ops::Range<usize>>,
+) -> crate::AnalyzerResult<crate::AnalysisSession> {
     use crate::{
         ByteSource, HttpPartKind, SessionBuilder, SessionOrigin, TransportEvent, TransportId,
         WireRecord, ingest,
@@ -322,11 +342,6 @@ pub fn http_flv_demo(bytes: Bytes) -> crate::AnalyzerResult<crate::AnalysisSessi
 
     let source = ByteSource::from_bytes("demo.flv", bytes.clone());
     let mut draft = ingest::ingest_source(&source, crate::formats::FLV)?;
-    let split = bytes
-        .windows(8)
-        .position(|prefix| prefix == [0, 0, 0, 64, 65, 154, 238, 255])
-        .map(|offset| offset + 2)
-        .unwrap_or(bytes.len() / 2);
     let mut next_chunk = 1;
     let mut push = |kind: HttpPartKind,
                     summary: String,
@@ -376,7 +391,7 @@ pub fn http_flv_demo(bytes: Bytes) -> crate::AnalyzerResult<crate::AnalysisSessi
     );
     push(HttpPartKind::Response, "200 OK".into(), Bytes::from_static(
         b"HTTP/1.1 200 OK\r\nContent-Type: video/x-flv\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\n"), 0..0, None);
-    for (index, range) in [0..split, split..bytes.len()].into_iter().enumerate() {
+    for (index, range) in chunks.into_iter().enumerate() {
         let size = range.len();
         let head = format!("{size:X};sample=demo\r\n");
         let data = head.len()..head.len() + size;
@@ -408,6 +423,24 @@ pub fn http_flv_demo(bytes: Bytes) -> crate::AnalyzerResult<crate::AnalysisSessi
             .with_origin(SessionOrigin::Reconstructed),
     )
 }
+
+// x265 B picture at POC 2 with its L1 candidate (POC 4) removed.
+// The AUD shares the picture but has no list.
+#[cfg(test)]
+pub(crate) const HEVC_MISSING_REFERENCE: &[&[u8]] = &[
+    &[
+        0x42, 1, 1, 1, 0x60, 0, 0, 3, 0, 0x90, 0, 0, 3, 0, 0, 3, 0, 0x1e, 0xa0, 0x30, 0x81, 5,
+        0x96, 0x56, 0x59, 0x24, 0xca, 0xf0, 0x16, 0x80, 0x80, 0, 0, 3, 0, 0x80, 0, 0, 0xc, 0x84,
+    ],
+    &[0x44, 1, 0xc1, 0x72, 0xb4, 0x22, 0x40],
+    &[
+        0x28, 1, 0xaf, 0x1d, 0x80, 0x62, 0x78, 0x4b, 0x99, 0x55, 0xcb, 0xb6, 0xce, 0xdb,
+    ],
+    &[0x46, 1, 0x50],
+    &[
+        2, 1, 0xe0, 0x44, 0x95, 0x78, 0x61, 0x24, 0xfe, 0x89, 1, 0x5f, 0x4c, 0xb,
+    ],
+];
 
 /// Three-track MP4 fixture and the byte offset of the last video composition
 /// offset within moov. Requires more entries than the inline page.

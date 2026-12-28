@@ -28,7 +28,7 @@ use httpfmp4_client::client::{HttpFmp4Client, HttpFmp4ClientConfig};
 use media_core::MediaFrame;
 use moq_formats::{
     codec_id::WebCodecsCodec,
-    msf::{MsfCatalog, MsfPackaging, MsfSFrameConfig, MsfTrack, MsfTrackRole},
+    msf::{MsfCatalog, MsfPackaging, MsfTrack, MsfTrackRole},
 };
 use observability::ObservabilityHub;
 use rtp_formats::{
@@ -536,44 +536,28 @@ async fn dtls13_datachannel_bundle_non_starvation_and_late_joiner_gop_isolation(
 #[tokio::test]
 async fn sframe_rfc9605_e2e_passthrough_and_moq_msf_catalog() {
     let catalog = MsfCatalog {
-        version: 1,
-        generated_at: Some(1_700_000_000),
-        is_complete: Some(true),
+        generated_at: Some(1_700_000_000_000),
         tracks: vec![MsfTrack {
             namespace: Some(vec!["live".into(), "cam".into()]),
-            name: "video".into(),
-            packaging: MsfPackaging::Loc,
             role: Some(MsfTrackRole::Video),
-            is_live: true,
-            stream_mapping: None,
             codec: Some("avc1.42c01e".parse::<WebCodecsCodec>().unwrap()),
             width: Some(1280),
             height: Some(720),
             framerate: Some(30.0),
             bitrate: Some(2_000_000),
             timescale: Some(90_000),
-            samplerate: None,
-            channel_config: None,
-            init_data: None,
-            sframe: Some(MsfSFrameConfig {
-                cipher_suite: 0x0001,
-                key_id: 42,
-            }),
-            render_group: None,
-            alt_group: None,
-            depends: Vec::new(),
+            encryption_scheme: Some("moq-secure-objects".into()),
+            cipher_suite: Some("aes-128-gcm-sha256".into()),
+            key_id: Some("42".into()),
+            track_base_key: Some("AAAAAAAAAAAAAAAAAAAAAA==".into()),
+            ..MsfTrack::new("video", MsfPackaging::Loc, true)
         }],
+        ..Default::default()
     };
-    catalog.tracks[0].sframe.unwrap().validate().unwrap();
     let json = serde_json::to_string(&catalog).unwrap();
     let decoded: MsfCatalog = serde_json::from_str(&json).unwrap();
-    assert_eq!(
-        decoded.tracks[0].sframe,
-        Some(MsfSFrameConfig {
-            cipher_suite: 0x0001,
-            key_id: 42
-        })
-    );
+    assert_eq!(decoded, catalog);
+    assert!(decoded.tracks[0].media_role().is_none());
 
     // Server hub relays opaque ciphertext without ever holding the SFrame key.
     let key = [0xA5u8; 32];
@@ -715,8 +699,37 @@ async fn ws_connect_raw(port: u16, path: &str, bearer: Option<&str>) -> (u16, Tc
 async fn ws_flv_ws_fmp4_auth_permit_release_and_webrtc_ws_signaling() {
     let hub = ObservabilityHub::with_defaults();
     let auth = AdmissionService::new(Arc::new(StaticBearerAuth), Arc::new(StaticBearerAuth));
-    let svc = services::start_authorized(hub, services::config(), auth, |h| h).await;
+    let mut svc = services::start_authorized(hub, services::config(), auth.clone(), |h| h).await;
     let port = svc.port;
+
+    // Exercise the authenticated media clients through a real TLS upgrade.
+    // Keep plain WS for the independent raw server-handshake checks.
+    let acceptor =
+        server_utils::tls::ServerTlsConfig::new(server_utils::tls::CertificateSource::Ephemeral)
+            .with_alpn(vec![b"http/1.1".to_vec()])
+            .prepare()
+            .await
+            .unwrap();
+    let mut roots = rustls::RootCertStore::empty();
+    roots
+        .add(
+            acceptor
+                .resolver()
+                .current_dtls_certificate()
+                .unwrap()
+                .certificate
+                .into(),
+        )
+        .unwrap();
+    let tls = client_utils::tls::ClientTlsConfig::with_roots(Arc::new(roots));
+    let listener = tokio::net::TcpListener::bind(("127.0.0.1", 0))
+        .await
+        .unwrap();
+    let secure_port = listener.local_addr().unwrap().port();
+    let wss = http_server::server::HttpServer::try_new(listener, svc.center.clone(), None, auth)
+        .unwrap()
+        .with_tls(acceptor);
+    svc.tasks.start(|stop| wss.run_until(stop));
 
     let stream_id = StreamIdentifier::new("live".into(), "cam".into()).unwrap();
     let publisher = svc
@@ -735,15 +748,19 @@ async fn ws_flv_ws_fmp4_auth_permit_release_and_webrtc_ws_signaling() {
     let (code_fmp4_unauth, _, _) = ws_connect_raw(port, "/ws/v1/fmp4/live/cam.mp4", None).await;
     assert_eq!(code_fmp4_unauth, 401);
 
-    // 2. Authenticated HttpFlvClient over ws:// + WireTap WebSocketFrame check.
+    // 2. Authenticated HttpFlvClient over wss:// + WireTap WebSocketFrame check.
     let mut flv_cfg = HttpFlvClientConfig::default();
+    flv_cfg.http.tls = tls.clone();
     flv_cfg.http.auth = Some(ClientAuth::Bearer {
         token: "valid-token".into(),
     });
     let flv_tap = MemoryTap::new();
     let (mut flv_sink, mut flv_frames) = frame_channel(32);
     let (flv_ctrl_tx, mut flv_ctrl_rx) = mpsc::channel(2);
-    let flv_url = Url::parse(&format!("ws://127.0.0.1:{port}/ws/v1/flv/live/cam.flv")).unwrap();
+    let flv_url = Url::parse(&format!(
+        "wss://127.0.0.1:{secure_port}/ws/v1/flv/live/cam.flv"
+    ))
+    .unwrap();
     let flv_tap_clone = flv_tap.clone();
     let flv_task = tokio::spawn(async move {
         HttpFlvClient::<client_utils::http::DefaultHttpBackend>::new(flv_cfg)
@@ -776,15 +793,19 @@ async fn ws_flv_ws_fmp4_auth_permit_release_and_webrtc_ws_signaling() {
         "expected WebSocketFrame tap event on WS-FLV"
     );
 
-    // 3. Authenticated HttpFmp4Client over ws:// + WireTap WebSocketFrame check.
+    // 3. Authenticated HttpFmp4Client over wss:// + WireTap WebSocketFrame check.
     let mut fmp4_cfg = HttpFmp4ClientConfig::default();
+    fmp4_cfg.http.tls = tls;
     fmp4_cfg.http.auth = Some(ClientAuth::Bearer {
         token: "valid-token".into(),
     });
     let fmp4_tap = MemoryTap::new();
     let (mut fmp4_sink, mut fmp4_frames) = frame_channel(32);
     let (fmp4_ctrl_tx, mut fmp4_ctrl_rx) = mpsc::channel(2);
-    let fmp4_url = Url::parse(&format!("ws://127.0.0.1:{port}/ws/v1/fmp4/live/cam.mp4")).unwrap();
+    let fmp4_url = Url::parse(&format!(
+        "wss://127.0.0.1:{secure_port}/ws/v1/fmp4/live/cam.mp4"
+    ))
+    .unwrap();
     let fmp4_tap_clone = fmp4_tap.clone();
     let fmp4_task = tokio::spawn(async move {
         HttpFmp4Client::<client_utils::http::DefaultHttpBackend>::new(fmp4_cfg)

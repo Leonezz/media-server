@@ -15,18 +15,18 @@ rand = { workspace = true }
 smallvec = { workspace = true }
 thiserror = { workspace = true }
 tokio = { workspace = true, features = ["io-util", "net", "sync", "time", "macros", "rt"] }
-tokio-util = { workspace = true }
+tokio-util = { workspace = true, features = ["codec", "io", "rt"] }
 socket2 = { workspace = true }
 tracing = { workspace = true }
 url = { workspace = true }
 
-client-utils = { workspace = true, default-features = false, features = ["media-sink"] }
+client-utils = { workspace = true, default-features = false, features = ["rtp-lineage"] }
 codec-common = { workspace = true }
 iana-formats = { workspace = true }
 rtp-adapter = { workspace = true }
 rtp-formats = { workspace = true }
 rtp-session = { workspace = true }
-rtsp-formats = { workspace = true }
+rtsp-formats = { workspace = true, features = ["framed"] }
 sdp-formats = { workspace = true }
 media-core = { workspace = true }
 wire-codec = { workspace = true }
@@ -40,11 +40,13 @@ stream-types = { workspace = true }
 stream-center = { workspace = true, features = ["test-support"] }
 codec-aac = { workspace = true }
 codec-av1 = { workspace = true }
+codec-av2 = { workspace = true }
 codec-h264 = { workspace = true }
 codec-hevc = { workspace = true }
 codec-opus = { workspace = true }
 codec-vp8 = { workspace = true }
 codec-vp9 = { workspace = true }
+codec-vvc = { workspace = true }
 futures = { workspace = true }
 p256 = { workspace = true }
 rcgen = { workspace = true }

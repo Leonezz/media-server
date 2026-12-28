@@ -7,7 +7,7 @@ use std::{
 use bytes::Bytes;
 use codec_aac::mpeg4_configuration::audio_specific_config::{
     AudioSpecificConfig, audio_object_type::AudioObjectType,
-    sampling_frequency_index::SamplingFrequencyIndex,
+    sampling_frequency_index::SamplingFrequency,
 };
 use codec_ac3::Ac3Config;
 use codec_av1::av1c::Av1CodecConfigurationRecord;
@@ -318,6 +318,8 @@ pub fn decode_sample_entry(entry: &SampleEntry) -> Mp4AdapterResult<DecodedTrack
             })
         }
         SampleEntry::ProRes { .. }
+        | SampleEntry::Vvc { .. }
+        | SampleEntry::Av2 { .. }
         | SampleEntry::Eac3 { .. }
         | SampleEntry::Wvtt { .. }
         | SampleEntry::Stpp { .. }
@@ -413,6 +415,13 @@ pub const fn supports_cmaf_audio_codec(codec: AudioCodecCommon) -> bool {
 pub fn encode_video_sample_entry(
     config: &VideoConfig,
 ) -> Mp4AdapterResult<(SampleEntry, u32, u32, Option<u8>)> {
+    let codec = VideoCodecCommon::from(config);
+    if !supports_video_codec(codec) {
+        return Err(Mp4AdapterError::UnsupportedCodec(format!(
+            "{} MP4 sample output",
+            codec.get_codec_name()
+        )));
+    }
     config.validate_parameter_sets()?;
 
     let fallback_dims = match config {
@@ -519,6 +528,9 @@ pub fn encode_video_sample_entry(
                 None,
             ))
         }
+        VideoConfig::Vvc(_) | VideoConfig::Av2(_) => {
+            unreachable!("checked before building the entry")
+        }
         VideoConfig::Vp8(cfg) => Ok((
             SampleEntry::Vp8 {
                 visual,
@@ -591,19 +603,16 @@ pub(crate) fn audio_default_sample_ticks(config: &AudioConfig) -> u32 {
 }
 
 /// Some decoders reject an explicit AAC-LC core rate even when it has an
-/// exact index in ISO/IEC 14496-3 Table 1.18. Leave other rates and the
+/// exact index in ISO/IEC 14496-3:2019 Table 1.22. Leave other rates and the
 /// independent extension clock untouched. Never change the source ASC.
 pub(crate) fn mp4_audio_config(config: &AudioConfig) -> Cow<'_, AudioConfig> {
     if let AudioConfig::AAC(asc) = config
         && asc.audio_object_type == AudioObjectType::AACLC
-        && asc.sampling_frequency_index == SamplingFrequencyIndex::Escape
-        && let Some(index) = asc
-            .sampling_frequency
-            .and_then(SamplingFrequencyIndex::get_sampling_frequency_index)
+        && matches!(asc.sampling_frequency, SamplingFrequency::Explicit(_))
+        && let Some(index) = asc.sampling_frequency.as_indexed()
     {
         let mut indexed = asc.clone();
-        indexed.sampling_frequency_index = index;
-        indexed.sampling_frequency = None;
+        indexed.sampling_frequency = SamplingFrequency::Indexed(index);
         return Cow::Owned(AudioConfig::AAC(indexed));
     }
     Cow::Borrowed(config)
