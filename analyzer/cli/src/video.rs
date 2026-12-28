@@ -41,7 +41,8 @@ pub enum Operation {
     /// Read preview and native component measurements at --xy, including
     /// the visible luma block when captured for AV2.
     Pixel,
-    /// Follow verified prediction inputs at --xy.
+    /// Follow verified prediction inputs at --xy. AV2 supports only
+    /// whole-picture inactive BRU copies without display grain.
     Trace,
     /// Measure 64 bins per visible plane at the source and preview scales.
     Histogram,
@@ -343,10 +344,9 @@ impl Request {
         )?;
         #[cfg(feature = "deep-analysis")]
         match analyzer_decode::playback().video_probes(s, target.record) {
-            Some(
-                analyzer_playback::VideoProbes::CodingUnits
-                | analyzer_playback::VideoProbes::Av2Blocks,
-            ) if self.operation == Operation::Trace => {
+            Some(analyzer_playback::VideoProbes::CodingUnits)
+                if self.operation == Operation::Trace =>
+            {
                 return Err(ProbeError::Unavailable(
                     "local block evidence cannot verify sample dependencies",
                 ));

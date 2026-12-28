@@ -4,8 +4,11 @@
 
 mod av2_blocks;
 mod av2_references;
+mod native;
 mod vvc_blocks;
 mod vvc_layered;
+
+pub use native::native_samples;
 
 use analyzer_core::{AnalysisSession, FrameId, FrameKind, MediaFrame, SubUnitId};
 use analyzer_inputs::ingest::elementary::{AssemblyIndex, FrameAssembly, FrameSyntax, assemblies};
@@ -635,6 +638,7 @@ struct PendingAv2 {
 struct Av2Reconstruction {
     picture: av2::Picture,
     blocks: Option<Result<av2_blocks::Observation, BlockError>>,
+    copy: Option<av2_references::InactiveCopy>,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -821,6 +825,7 @@ impl Av2 {
                         observed.blocks,
                     )),
                     picture: observed.picture,
+                    copy: av2_references::inactive_copy(input, frame),
                 })
         } else {
             self.decoder
@@ -828,6 +833,7 @@ impl Av2 {
                 .map(|picture| Av2Reconstruction {
                     picture,
                     blocks: None,
+                    copy: av2_references::inactive_copy(input, frame),
                 })
         };
         if index + 1 == tu.frames().len() {
@@ -852,10 +858,22 @@ impl Av2 {
         let Some(selected) = selected else {
             return Ok(None);
         };
+        let decoded = decoded.ok_or("An AV2 show-existing action has no new reconstruction")?;
+        Self::render(input, selected, verify, decoded, stop)
+    }
+
+    fn render(
+        input: Record<'_>,
+        selected: Av2Render<'_>,
+        verify: bool,
+        decoded: Av2Reconstruction,
+        stop: &mut dyn FnMut() -> bool,
+    ) -> Result<Option<Image>, VideoIssue> {
         let Av2Reconstruction {
             picture: pic,
             blocks,
-        } = decoded.ok_or("An AV2 show-existing action has no new reconstruction")?;
+            ..
+        } = decoded;
         let blocks = blocks.map(|b| b.map(BlockMap::new));
         let (output, display, require_raw) = match selected {
             Av2Render::Reconstruction => (input.assembly, false, false),

@@ -49,6 +49,42 @@ pub(super) fn probe(
     let depth = q.depth.unwrap_or_default();
     if q.operation == Operation::Trace {
         report.selection["depth"] = depth.into();
+        if matches!(
+            analyzer_decode::playback().video_probes(s, target.record),
+            Some(analyzer_playback::VideoProbes::Av2Blocks)
+        ) {
+            use analyzer_playback::dependencies::{DependencyError, native};
+            let picture = target
+                .picture
+                .ok_or(ProbeError::Unavailable("missing picture producer"))?;
+            let request = native::Request {
+                picture,
+                component,
+                positions: native::Positions::Lock {
+                    visible: point,
+                    display: target.display,
+                },
+            };
+            let graph = analyzer_runtime::dependencies::trace_native(
+                s, request, frame, Limits { depth, ..Limits::default() },
+                analyzer_decode::native_samples, || false,
+            ).map_err(|error| match error {
+                DependencyError::Region { reason: Link::Unverified, .. } => ProbeError::Unavailable(
+                    "AV2 trace requires a verified whole-picture inactive BRU copy without display grain"
+                ),
+                error => error.into(),
+            })?;
+            if graph
+                .nodes
+                .iter()
+                .flat_map(|node| &node.operations[0].edges)
+                .any(|edge| edge.link.incomplete() && edge.link != Link::DepthLimit)
+            {
+                report.partial(json!({"code":"incomplete_dependencies"}));
+            }
+            report.data["graph"] = serde_json::from_slice(&graph.json()?)?;
+            return Ok(());
+        }
     }
     let Some(blocks) = frame.blocks.as_ref() else {
         if q.operation == Operation::Trace {

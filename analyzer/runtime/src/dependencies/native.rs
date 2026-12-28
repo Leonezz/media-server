@@ -1,0 +1,355 @@
+//! Bounded replay of native operations. A batch contains one source
+//! picture and one plane. Edge extension preserves every individual read.
+use std::collections::HashMap;
+
+use analyzer_core::AnalysisSession;
+use analyzer_playback::{
+    DecodedVideoFrame,
+    dependencies::{
+        DependencyError, DependencyResult, InputIndex, Limits, Link,
+        native::{Graph, Node, Positions, Replay, Request},
+        regions::{Boundary, RegionAddress},
+    },
+};
+
+use super::{Batches, Probes};
+
+pub fn trace_native(
+    session: &AnalysisSession,
+    request: Request<'_>,
+    frame: &DecodedVideoFrame,
+    limits: Limits,
+    replay: Replay,
+    mut cancelled: impl FnMut() -> bool,
+) -> DependencyResult<Graph> {
+    limits.validate()?;
+    if limits.side != 1 || !matches!(request.positions, Positions::Lock { .. }) {
+        return Err(DependencyError::InvalidLimits(limits));
+    }
+    let index = session.presentation();
+    let record = index
+        .picture(request.picture)
+        .and_then(|p| index.action(p.producer))
+        .ok_or(DependencyError::RevisionMismatch)?
+        .record;
+    let mut stopped = false;
+    let mut stop = || {
+        stopped |= cancelled();
+        stopped
+    };
+    if stop() {
+        return Err(DependencyError::Cancelled);
+    }
+    let root = replay(session, request, &mut stop);
+    if stop() {
+        return Err(DependencyError::Cancelled);
+    }
+    let root = root
+        .and_then(|mut v| {
+            if v.len() != 1 {
+                return Err(Link::InputMismatch);
+            }
+            v.remove(0)
+        })
+        .map_err(|reason| DependencyError::Region {
+            frame: record,
+            reason,
+        })?;
+    let mut graph = Graph::from_native(session, request, frame, root, limits)?;
+    let mut probes = Probes::new(limits.probes, std::iter::once(graph.nodes[0].address));
+    let mut first = 0;
+    for depth in 1..=limits.depth {
+        let end = graph.nodes.len();
+        if first == end {
+            break;
+        }
+        let mut batches = Batches::new();
+        for node in first..end {
+            let op = &graph.nodes[node].operations[0];
+            for (edge, read) in op.edges.iter().enumerate() {
+                if read.link == Link::DepthLimit {
+                    batches.push(
+                        (op.picture, op.component),
+                        InputIndex {
+                            node,
+                            operation: 0,
+                            edge,
+                        },
+                    );
+                }
+            }
+        }
+        first = end;
+        for batch in batches.items {
+            if stop() {
+                return Err(DependencyError::Cancelled);
+            }
+            let op = &graph.nodes[batch[0].node].operations[0];
+            let (picture, component) = (op.picture, op.component);
+            let address = |at| RegionAddress {
+                picture,
+                component,
+                at,
+                stage: Boundary::Reference,
+            };
+            let mut points = Vec::new();
+            let mut links = HashMap::new();
+            for index in &batch {
+                let at = graph.nodes[index.node].operations[0].edges[index.edge]
+                    .read
+                    .at;
+                links.entry(at).or_insert_with(|| {
+                    probes.claim(address(at)).unwrap_or_else(|| {
+                        points.push(at);
+                        Link::Deferred
+                    })
+                });
+            }
+            if !points.is_empty() {
+                let request = Request {
+                    picture,
+                    component,
+                    positions: Positions::Coded(&points),
+                };
+                let samples = match replay(session, request, &mut stop) {
+                    Ok(v) if v.len() == points.len() => v,
+                    Ok(_) => vec![Err(Link::InputMismatch); points.len()],
+                    Err(reason) => vec![Err(reason); points.len()],
+                };
+                if stop() {
+                    return Err(DependencyError::Cancelled);
+                }
+                for (at, sample) in points.into_iter().zip(samples) {
+                    let addr = address(at);
+                    let link = if probes.full {
+                        Link::ByteLimit
+                    } else {
+                        match sample.and_then(|s| {
+                            if s.layout != graph.layout
+                                || s.bit_depth != graph.nodes[0].bit_depth
+                                || !batch.iter().any(|i| {
+                                    let r = graph.nodes[i.node].operations[0].edges[i.edge].read;
+                                    r.at == at && r.value == s.value
+                                })
+                            {
+                                return Err(Link::InputMismatch);
+                            }
+                            Node::observe(session, addr, None, s, depth)
+                        }) {
+                            Err(reason) => reason,
+                            Ok(node) => graph.try_push(node)?,
+                        }
+                    };
+                    links.insert(at, probes.complete(addr, link));
+                }
+            }
+            for index in batch {
+                let read = graph.nodes[index.node].operations[0].edges[index.edge].read;
+                let link = match links[&read.at] {
+                    Link::Node(i) if graph.nodes[i].value != read.value => Link::InputMismatch,
+                    link => link,
+                };
+                graph.nodes[index.node].operations[0].edges[index.edge].link = link;
+            }
+        }
+    }
+    if stop() {
+        return Err(DependencyError::Cancelled);
+    }
+    Ok(graph)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use analyzer_core::{
+        ByteSource,
+        presentation::{DisplayEventId, PictureId},
+    };
+    use analyzer_decode::{DecodeState, native_samples, playback};
+    use analyzer_inputs::{Inputs, formats::AV2_OBU};
+    use analyzer_playback::{
+        VideoSelection,
+        dependencies::{MAX_DEPTH, MAX_PROBES},
+        reconstruction::Component,
+    };
+
+    fn wide_order() -> (AnalysisSession, Request<'static>, DecodedVideoFrame) {
+        let data = include_bytes!("../../../../codec/av2/tests/data/avm-bru-order-16.obu");
+        let s = Inputs::from_source(
+            ByteSource::from_bytes("order.obu", data.as_slice().into()),
+            AV2_OBU,
+        )
+        .unwrap();
+        let picture = PictureId(6);
+        let index = s.presentation();
+        let record = index
+            .action(index.picture(picture).unwrap().producer)
+            .unwrap()
+            .record;
+        let DecodeState::Ready(frame) = playback().video().decode_selection(
+            &s,
+            record,
+            VideoSelection::Picture(picture),
+            || false,
+        ) else {
+            panic!("missing BRU picture")
+        };
+        let request = Request {
+            picture,
+            component: Component::Y,
+            positions: Positions::Lock {
+                visible: (7, 9),
+                display: None,
+            },
+        };
+        (s, request, frame)
+    }
+
+    #[test]
+    fn multiple_producers_in_one_ivf_record_retain_their_own_coded_units() {
+        let obu = include_bytes!("../../../../codec/av2/tests/data/avm-bru-order-16.obu");
+        let mut file = include_bytes!("../../../inputs/tests/svt-av2.ivf")[..32].to_vec();
+        file[24..28].copy_from_slice(&1u32.to_le_bytes());
+        file.extend_from_slice(&(obu.len() as u32).to_le_bytes());
+        file.extend_from_slice(&0u64.to_le_bytes());
+        file.extend_from_slice(obu);
+        let s = Inputs::from_bytes("one.ivf", file.into(), None).unwrap();
+        let index = s.presentation();
+        assert_eq!(index.pictures().len(), 7);
+        let picture = PictureId(5);
+        let record = index
+            .action(index.picture(picture).unwrap().producer)
+            .unwrap()
+            .record;
+        let DecodeState::Ready(frame) = playback().video().decode_selection(
+            &s,
+            record,
+            VideoSelection::Picture(picture),
+            || false,
+        ) else {
+            panic!("missing BRU producer")
+        };
+        let request = Request {
+            picture,
+            component: Component::Cb,
+            positions: Positions::Lock {
+                visible: (127, 95),
+                display: None,
+            },
+        };
+        let graph = trace_native(
+            &s,
+            request,
+            &frame,
+            Limits {
+                depth: MAX_DEPTH,
+                ..Limits::default()
+            },
+            native_samples,
+            || false,
+        )
+        .unwrap();
+        assert_eq!(graph.nodes.len(), 4);
+        for (n, node) in graph.nodes.iter().enumerate() {
+            assert_eq!(node.record, record);
+            assert_eq!(node.address.picture, PictureId(5 - n as u32));
+            assert_eq!(node.address.at, (63, 47));
+            assert_eq!(node.value, 78);
+            assert_eq!(node.unit, index.action(node.producer).unwrap().units[0]);
+            assert_ne!(node.producer, node.operations[0].producer);
+            assert_eq!(node.operations[0].record, record);
+        }
+    }
+
+    #[test]
+    fn cold_replays_respect_probe_and_byte_limits_without_poisoning_the_next_trace() {
+        let (s, request, frame) = wide_order();
+        let limits = Limits {
+            depth: MAX_DEPTH,
+            ..Limits::default()
+        };
+        let trace =
+            |limits| trace_native(&s, request, &frame, limits, native_samples, || false).unwrap();
+        let full = trace(limits);
+        assert_eq!(full.nodes.len(), 4);
+        let short = trace(Limits {
+            probes: 2,
+            ..limits
+        });
+        assert_eq!(short.nodes.len(), 2);
+        assert_eq!(short.nodes[1].operations[0].edges[0].link, Link::ProbeLimit);
+        let bytes = short.json().unwrap().len() + 16;
+        let bounded = trace(Limits { bytes, ..limits });
+        assert_eq!(bounded.nodes.len(), 2);
+        assert_eq!(
+            bounded.nodes[1].operations[0].edges[0].link,
+            Link::ByteLimit
+        );
+        assert!(bounded.json().unwrap().len() <= bytes);
+        assert!(matches!(
+            trace_native(&s, request, &frame, limits, native_samples, || true),
+            Err(DependencyError::Cancelled)
+        ));
+        assert_eq!(trace(limits).json().unwrap(), full.json().unwrap());
+        let coded = |points| Request {
+            positions: Positions::Coded(points),
+            ..request
+        };
+        let inputs = native_samples(&s, coded(&[(7, 9), (128, 0)]), &mut || false).unwrap();
+        assert_eq!(inputs[0].as_ref().unwrap().value, 50);
+        assert!(matches!(inputs[1], Err(Link::OutsideCrop)));
+        assert!(matches!(
+            native_samples(&s, coded(&[(0, 0); MAX_PROBES + 1]), &mut || false),
+            Err(Link::ProbeLimit)
+        ));
+    }
+
+    #[test]
+    fn wrong_display_damaged_source_and_changed_dependency_never_become_verified_edges() {
+        let (mut s, request, frame) = wide_order();
+        let wrong = Request {
+            positions: Positions::Lock {
+                visible: (7, 9),
+                display: Some(DisplayEventId(1)),
+            },
+            ..request
+        };
+        assert!(matches!(
+            native_samples(&s, wrong, &mut || false),
+            Err(Link::InputMismatch)
+        ));
+        let limits = Limits {
+            depth: MAX_DEPTH,
+            ..Limits::default()
+        };
+        let graph = trace_native(
+            &s,
+            request,
+            &frame,
+            limits,
+            |s, q, stop| {
+                let mut samples = native_samples(s, q, stop)?;
+                if q.picture == PictureId(5) {
+                    let sample = samples[0].as_mut().unwrap();
+                    sample.value += 1;
+                    sample.reads[0].value = sample.value;
+                }
+                Ok(samples)
+            },
+            || false,
+        )
+        .unwrap();
+        assert_eq!(graph.nodes.len(), 1);
+        assert_eq!(
+            graph.nodes[0].operations[0].edges[0].link,
+            Link::InputMismatch
+        );
+        let source = graph.nodes[0].operations[0].record;
+        s.frames[source.0 as usize].is_corrupted = true;
+        assert!(matches!(
+            trace_native(&s, request, &frame, limits, native_samples, || false),
+            Err(DependencyError::Region { .. })
+        ));
+    }
+}

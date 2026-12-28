@@ -39,6 +39,7 @@ pub use analyzer_playback::model::{
 pub use avc::{AvcBlock, AvcBlockMap};
 pub use blocks::CodecBlocks;
 pub use demo::build_decodable_demo_flv_bytes;
+pub use elementary::native_samples;
 pub use errors::{BlockError, DecodeError, DecodeResult, FrameError, PredictionError};
 pub use frame::{
     AudioAnalysis, ChannelAnalysis, ChannelView, DecodedAudioChunk, DecodedVideoFrame, PixelSample,

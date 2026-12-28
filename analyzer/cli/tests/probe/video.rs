@@ -540,9 +540,12 @@ fn local_block_maps_distinguish_direct_references_from_sample_dependencies() {
             assert_eq!(video["motion_model"], "av2_reference_slots");
             assert_eq!(video["motion_denominator"], 8);
             assert_eq!(video["coordinate_space"], "visible_luma");
-            assert!(video.get("max_trace_depth").is_none());
+            assert_eq!(video["trace_model"], "av2_inactive_bru_copy");
+            assert_eq!(video["trace"], "available");
+            assert_eq!(video["max_trace_depth"], 3);
+        } else {
+            assert_eq!(video["trace"], "not_implemented");
         }
-        assert_eq!(video["trace"], "not_implemented");
         assert_eq!(video["verified_references"], "available");
         for operation in ["blocks", "motion"] {
             assert_eq!(video[operation], "available");

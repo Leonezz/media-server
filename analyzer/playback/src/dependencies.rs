@@ -13,10 +13,12 @@ use analyzer_core::{
     AnalysisSession, CodecKind, FrameId, ReferenceError, SourceId, SubUnitId, TrackId,
 };
 
+pub mod native;
 pub mod regions;
 
 pub type Point = (u32, u32);
 pub const MAX_DEPTH: u8 = 3;
+pub const MAX_PROBES: usize = 64;
 
 pub type DependencyResult<T> = Result<T, DependencyError>;
 
@@ -519,7 +521,7 @@ impl Limits {
     pub fn validate(self) -> DependencyResult<()> {
         if !matches!(self.side, 1 | 2 | 4)
             || self.depth > MAX_DEPTH
-            || !(1..=64).contains(&self.probes)
+            || !(1..=MAX_PROBES).contains(&self.probes)
             || !(1024..=1024 * 1024).contains(&self.bytes)
         {
             return Err(DependencyError::InvalidLimits(self));

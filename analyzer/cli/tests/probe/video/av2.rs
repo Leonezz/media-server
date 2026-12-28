@@ -3,6 +3,143 @@
 use super::*;
 
 #[test]
+fn whole_picture_inactive_bru_reads_the_selected_slot_before_refresh() {
+    // AVM 1.0.0 avmdec, ungrained YUV420p. The two copies select list
+    // position 2, but different pre-refresh slots and different producers.
+    let file = "../../codec/av2/tests/data/avm-bru-inactive.obu";
+    let pictures = report(&["query", "pictures", file]);
+    let rows = &pictures["data"]["rows"];
+    for (id, slot, samples) in [(3, 1, [73, 101, 129]), (4, 2, [50, 78, 106])] {
+        let picture = id.to_string();
+        let used = report(&[
+            "video",
+            "refs",
+            file,
+            "--picture",
+            &picture,
+            "--mode",
+            "used",
+            "--direction",
+            "inputs",
+            "--require-complete",
+        ]);
+        assert_eq!(used["data"]["rows"].as_array().unwrap().len(), 1);
+        assert_eq!(used["data"]["rows"][0]["reference_picture"], slot);
+        for (c, value) in ["y", "cb", "cr"].into_iter().zip(samples) {
+            let at = if c == "y" {
+                json!([127, 95])
+            } else {
+                json!([63, 47])
+            };
+            let r = report(&[
+                "video",
+                "trace",
+                file,
+                "--picture",
+                &picture,
+                "--component",
+                c,
+                "--xy",
+                "127,95",
+                "--require-complete",
+            ]);
+            let graph = &r["data"]["graph"];
+            assert_eq!(graph["schema"], "yams.native-dependencies.v1");
+            assert_eq!(graph["nodes"].as_array().unwrap().len(), 1);
+            let n = &graph["nodes"][0];
+            assert_eq!(n["address"]["stage"], "reference");
+            assert_eq!(n["address"]["picture"], id);
+            assert_eq!(n["address"]["at"], at);
+            assert_eq!(n["value"], value);
+            assert_eq!(n["value"], r["data"]["samples"]["value"]);
+            assert_eq!(n["unit"], rows[id]["unit_ids"][0]);
+            assert!(n.get("trigger").is_none());
+            let op = &n["operations"][0];
+            assert_eq!(op["operation"], "av2_inactive_copy");
+            assert_eq!(op["ref_idx"], 2);
+            assert_eq!(op["slot"], slot);
+            assert_eq!(op["picture"], slot);
+            assert_eq!(op["source_unit"], rows[slot]["unit_ids"][0]);
+            assert_eq!(op["producer"], rows[slot]["action"]);
+            assert_eq!(
+                op["edges"],
+                json!([{"at":at, "value":value,
+                "role":"integer_sample", "link":"depth_limit_reached"}])
+            );
+        }
+    }
+
+    let partial = json_status(
+        &[
+            "video",
+            "trace",
+            file,
+            "--display",
+            "3",
+            "--xy",
+            "0,0",
+            "--depth",
+            "1",
+            "--require-complete",
+        ],
+        5,
+    );
+    let root = &partial["data"]["graph"]["nodes"][0];
+    assert_eq!(root["address"]["stage"], "display");
+    assert_eq!(root["trigger"], partial["selection"]["action"]);
+    assert_eq!(root["operations"][0]["edges"][0]["link"], "unverified");
+    assert_eq!(partial["status"], "partial");
+    for (input, picture) in [
+        (file, "1"),
+        ("../../codec/av2/tests/data/avm-bru-tiles-10.obu", "3"),
+        ("../../codec/av2/tests/data/avm-mlayer-tip.obu", "4"),
+    ] {
+        probe(
+            &["video", "trace", input, "--picture", picture, "--xy", "0,0"],
+            4,
+        );
+    }
+}
+
+#[test]
+fn inactive_bru_recurses_across_real_producers_and_stops_at_requested_depth() {
+    for (file, slot, y) in [
+        ("../../codec/av2/tests/data/avm-bru-order-16.obu", 0, 50),
+        ("../../codec/av2/tests/data/avm-bru-order-tm.obu", 1, 73),
+    ] {
+        let r = report(&[
+            "video",
+            "trace",
+            file,
+            "--display",
+            "6",
+            "--xy",
+            "8,8",
+            "--depth",
+            "3",
+            "--require-complete",
+        ]);
+        let nodes = r["data"]["graph"]["nodes"].as_array().unwrap();
+        assert_eq!(nodes.len(), 4);
+        for (i, node) in nodes.iter().enumerate() {
+            assert_eq!(node["depth"], i);
+            assert_eq!(node["address"]["picture"], 6 - i);
+            assert_eq!(node["value"], y);
+            let op = &node["operations"][0];
+            assert_eq!(op["slot"], slot);
+            assert_eq!(op["picture"], 5 - i);
+            if i < 3 {
+                assert_eq!(op["edges"][0]["link"]["node"], i + 1);
+                assert_eq!(op["producer"], nodes[i + 1]["producer"]);
+                assert!(nodes[i + 1].get("trigger").is_none());
+            } else {
+                assert_eq!(op["edges"][0]["link"], "depth_limit_reached");
+            }
+        }
+    }
+}
+
+#[test]
 fn used_references_keep_picture_identity_and_never_imply_sample_coverage() {
     let file = "../inputs/tests/svt-av2.ivf";
     let used = |selector, id, direction| {
