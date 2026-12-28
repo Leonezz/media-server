@@ -433,17 +433,25 @@ fn slice_lmcs<S>(au: &CodedPicture<'_, S>, slice: &crate::access::VvcSliceHeader
 }
 
 fn slice_sao<S>(au: &CodedPicture<'_, S>, slice: &crate::access::VvcSliceHeader) -> bool {
+    slice_sao_components(au, slice).contains(&true)
+}
+
+fn slice_sao_components<S>(
+    au: &CodedPicture<'_, S>,
+    slice: &crate::access::VvcSliceHeader,
+) -> [bool; 2] {
     let ph = au.picture_header();
-    slice
-        .controls
-        .sh_sao_luma_used_flag
-        .or(ph.ph_sao_luma_enabled_flag)
-        == Some(true)
-        || slice
-            .controls
+    let controls = &slice.controls;
+    [
+        controls
+            .sh_sao_luma_used_flag
+            .or(ph.ph_sao_luma_enabled_flag)
+            == Some(true),
+        controls
             .sh_sao_chroma_used_flag
             .or(ph.ph_sao_chroma_enabled_flag)
-            == Some(true)
+            == Some(true),
+    ]
 }
 
 // H.266 §§7.3.2.4, 7.4.3.4 (54)–(56). At CTU size 32 the
@@ -1068,7 +1076,12 @@ fn native_slice_tiles<S, T>(
         // Native intra prediction across implicit TBs can silently
         // corrupt samples before the inverse map and loop filters.
         if columns {
-            if filter.is_some() && !postfilters() && supports_local_filters(au) {
+            if supports_local_filters(au) {
+                // §§8.8.4–5 run on the completed picture after the
+                // inverse map and optional rolling deblocking pass.
+                if filter.is_none() {
+                    return Ok(Some(FilterPlan::DirectColumns));
+                }
                 let plan = deblocking::columns(au).ok_or(DecodeError::Limit)?;
                 if plan.intra_columns() {
                     return Ok(Some(plan));

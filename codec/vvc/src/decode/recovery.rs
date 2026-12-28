@@ -237,12 +237,12 @@ impl Recovery {
         let direct = plan.filters == FilterPlan::DirectColumns;
         let local_aps = plan.filters.local_aps(au);
         if local_aps
-            && slices.iter().any(|sh| {
+            && slices.iter().zip(au.slices()).any(|(sh, slice)| {
                 sh.sh_slice_type != SliceType::I
                     || sh.sh_deblocking_filter_disabled_flag != direct
-                    || sh.sh_sao_luma_used_flag
-                    || sh.sh_sao_chroma_used_flag
-                    || sh.sh_alf_enabled_flag
+                    || [sh.sh_sao_luma_used_flag, sh.sh_sao_chroma_used_flag]
+                        != super::slice_sao_components(au, slice)
+                    || sh.sh_alf_enabled_flag != super::slice_alf(au, slice)
                     || (sh.sh_lmcs_used_flag
                         && Some(ph.ph_chroma_residual_scale_flag)
                             != au.picture_header().ph_chroma_residual_scale_flag)
@@ -436,7 +436,7 @@ impl Recovery {
             au,
             surface.crop,
             budget,
-            local.is_some(),
+            local.as_ref().map(|_| plan.filters),
             rows,
             sample_cus,
         )?;
@@ -656,16 +656,15 @@ impl Recovery {
                 .map_err(backend)?;
             check
         };
-        let blocks = capture.finish(&walker, &mut frame)?;
+        // Each independent column is also a full tile. Use the same
+        // sample bounds to gate SAO neighbours, ALF and CC-ALF.
+        let edges = ((capture.deferred_sao() || tiled_alf.is_some())
+            && deblocking::independent(au))
+        .then(|| region::filter_bounds(&layout, &scan));
+        let bounds = edges.as_ref().map(|(x, y)| (x.as_slice(), y.as_slice()));
+        let blocks = capture.finish(&walker, &mut frame, bounds)?;
         if let Some(picture) = tiled_alf {
-            region::filter_alf(
-                &mut frame,
-                &picture,
-                &walker,
-                &filters,
-                &scan,
-                deblocking::independent(au),
-            );
+            region::filter_alf(&mut frame, &picture, &walker, &filters, bounds);
         }
         let decoded = Reconstruction {
             poc: batch.poc,

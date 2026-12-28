@@ -117,8 +117,8 @@ pub(super) enum FilterPlan {
     // list. The picture-wide filter and temporal export need both.
     Rebind([usize; 2]),
     Separate,
-    // Full-height independent columns with no DBF, SAO or ALF.
-    // Only the §8.8.2.2 inverse map can be active.
+    // Full-height independent columns without a DBF window. The
+    // inverse map can precede picture-wide SAO and ALF passes.
     DirectColumns,
     Strips,
     Columns(ColumnLimits),

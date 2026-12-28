@@ -7,7 +7,7 @@ use oxideav_h266::{
     },
     leaf_cu::{CuPredMode, IspSplitType, LeafCuInfo, LeafCuResidual},
     reconstruct::{PictureBuffer, chroma_subsampling},
-    sao::{SaoConfig, SaoPicture, apply_sao},
+    sao::{SaoConfig, SaoPicture, apply_sao_clipped},
     slice_header::SliceType,
 };
 
@@ -275,7 +275,7 @@ pub(in crate::decode) struct Capture {
     large_intra: bool,
     edges: Option<TileEdges>,
     subblocks: SubblockEdges,
-    crossing_sao: Option<SaoPicture>,
+    deferred_sao: Option<SaoPicture>,
 }
 
 impl Capture {
@@ -284,10 +284,11 @@ impl Capture {
         au: &CodedPicture<'_, T>,
         crop: Rect,
         budget: Option<usize>,
-        local: bool,
+        filters: Option<deblocking::FilterPlan>,
         rows: RowSyntax,
         resampling: bool,
     ) -> std::result::Result<Self, DecodeError> {
+        let local = filters.is_some();
         let traversal = check_traversal(walker, au, local, rows);
         let inter_mts = requires_inter_mts_check(au);
         if (inter_mts || resampling || rows == RowSyntax::Subsets) && traversal.is_err() {
@@ -344,6 +345,7 @@ impl Capture {
             }),
         };
         let crossing = local && !deblocking::independent(au);
+        let defer_sao = crossing || filters.is_some_and(|plan| plan.local_aps(au));
         Ok(Self {
             map,
             dmvr: walker.sps().tool_flags.dmvr_enabled_flag
@@ -353,10 +355,9 @@ impl Capture {
             deblocking,
             inter_mts,
             large_intra,
-            crossing_sao: (crossing && au.slices().iter().any(|s| crate::decode::slice_sao(au, s)))
-                .then(|| {
-                    SaoPicture::empty(layout.pic_width_in_ctbs_y, layout.pic_height_in_ctbs_y)
-                }),
+            deferred_sao: (defer_sao && au.slices().iter().any(|s| slice_sao(au, s))).then(|| {
+                SaoPicture::empty(layout.pic_width_in_ctbs_y, layout.pic_height_in_ctbs_y)
+            }),
             edges: (crossing && au.slices().iter().any(|s| deblocking::enabled(au, s)))
                 .then(|| TileEdges::new(layout.pic_width_luma, layout.pic_height_luma)),
             subblocks: SubblockEdges::new(au, resampling && !local),
@@ -618,12 +619,11 @@ impl Capture {
             && (walker.slice_header().sh_sao_luma_used_flag
                 || walker.slice_header().sh_sao_chroma_used_flag)
         {
-            // §8.8.4.2. EO classification may need the unfiltered
-            // neighbour samples across this tile. Accumulate the CTU
-            // parameters while the prediction walker retains an empty
-            // SAO picture in that case.
+            // §8.8.4.2. EO needs pre-SAO, deblocked samples. For a
+            // crossing edge or a deferred inverse-map/filter chain,
+            // accumulate CTU parameters at picture coordinates.
             let mut local = None;
-            let full_sao = self.crossing_sao.as_mut().unwrap_or_else(|| {
+            let full_sao = self.deferred_sao.as_mut().unwrap_or_else(|| {
                 local.insert(SaoPicture::empty(
                     full.pic_width_in_ctbs_y,
                     full.pic_height_in_ctbs_y,
@@ -697,34 +697,40 @@ impl Capture {
         self.edges.as_ref().is_some_and(TileEdges::deferred) || self.subblocks.applied()
     }
 
+    pub(in crate::decode) fn deferred_sao(&self) -> bool {
+        self.deferred_sao.is_some()
+    }
+
     // A missing block map is nonfatal. In contrast, even a caller that
     // disabled collection must complete all required in-loop filters.
     pub(in crate::decode) fn finish(
         self,
         walker: &CtuWalker<'_, '_>,
         frame: &mut PictureBuffer,
+        bounds: Option<(&[u32], &[u32])>,
     ) -> std::result::Result<Result<BlockMap>, DecodeError> {
         if let Some(edges) = self.edges {
             edges.filter(walker, frame)?;
         }
         let sao = self
-            .crossing_sao
+            .deferred_sao
             .as_ref()
             .or_else(|| self.subblocks.applied().then(|| walker.sao_picture()));
         if let Some(sao) = sao {
             let sh = walker.slice_header();
-            apply_sao(
+            apply_sao_clipped(
                 frame,
                 sao,
                 &SaoConfig {
                     // A disabled strip contributes NotApplied CTUs. The
                     // last SH alone cannot suppress an earlier strip.
-                    luma_used: self.crossing_sao.is_some() || sh.sh_sao_luma_used_flag,
-                    chroma_used: self.crossing_sao.is_some() || sh.sh_sao_chroma_used_flag,
+                    luma_used: self.deferred_sao.is_some() || sh.sh_sao_luma_used_flag,
+                    chroma_used: self.deferred_sao.is_some() || sh.sh_sao_chroma_used_flag,
                     bit_depth: walker.sps().bit_depth_y(),
                     ctb_log2_size_y: walker.layout().ctb_log2_size_y,
                     chroma_format_idc: u32::from(walker.sps().sps_chroma_format_idc),
                 },
+                bounds,
             );
         }
         Ok(self.map.and_then(Builder::finish))

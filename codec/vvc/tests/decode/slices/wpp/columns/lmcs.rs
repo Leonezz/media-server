@@ -1,9 +1,9 @@
 //! VTM 24.0. Joint-tree I slices, one 128-sample column per tile.
-//! Disable DBF, SAO and ALF. DecoderApp verifies the remapped APS
-//! variants separately, with their obsolete picture hashes removed.
+//! DecoderApp verifies edited headers and APS variants separately,
+//! with obsolete picture hashes removed.
 use super::{
     BUDGET, BlockMapError, DecodeSupport, Decoder, HashCheck, HashMethod, VvcOutputOrder,
-    alongside, assemble, check_termination, native_sha256, trace_digest,
+    alongside, assemble, check_bad_tail, check_termination, native_sha256, trace_digest,
 };
 
 const BINS: &[u8] = include_bytes!("../../../../vtm-wpp-slices-joint128-lmcs-bins.vvc");
@@ -383,12 +383,155 @@ fn filtered_columns_keep_distinct_scaling_and_lmcs_selections() {
             "31f17cecaf49a26d8440aa0ee949a53683dea97fe501753dc1eb9ed1b9d0a4e7"
         );
     }
-    // The DBF window alone cannot execute active SAO and ALF.
+}
+
+#[test]
+fn mapped_columns_keep_implicit_transforms_before_fixed_and_adaptive_filters() {
+    // Original failing VTM 24.0 stream. Active SAO flags, no nonzero
+    // offsets. ALF changes 44677 Y, 12930 Cb and 12257 Cr samples.
     let stream = include_bytes!("../../../../vtm-wpp-slices-joint128-lmcs-filters.vvc");
     for bytes in [&stream[..], &stream[..486]] {
-        let frame = &assemble(bytes)[0];
-        super::super::super::unsupported(frame, "filtered intra LMCS columns");
+        let pictures = alongside(bytes, BUDGET);
+        assert_eq!(
+            pictures[0].hash_checks().count(),
+            usize::from(bytes.len() > 486)
+        );
+        assert_eq!(
+            native_sha256(&pictures[0]),
+            "e9682ce6c3bd2f5a6ed76f4d526762023dedc61e83f4e3cd5b99d4b6d2f6381a"
+        );
+        assert_eq!(
+            trace_digest(&pictures, true),
+            "dbb195c9e3a9c2fb5794212dc2ecfe7914ef36101e74569885f915ba102a11ba"
+        );
     }
+}
+
+const FILTERS_PH: &[u8] = include_bytes!("../../../../vtm-wpp-slices-joint128-lmcs-ccalf-ph.vvc");
+const FILTERS_SH: &[u8] = include_bytes!("../../../../vtm-slices-joint128-lmcs-ccalf.vvc");
+const FILTERED_I: &str = "79e9b901637f9c47e7a08bbea02d1bc3a3eccd3ec2c6ea328c9627ea13292ed7";
+
+#[test]
+fn mapped_edges_use_one_boundary_for_sao_alf_and_cross_component_alf() {
+    // VTM 24.0, 392x264, MinCbSizeY 8, MaxTbSizeY 32. D_REC_CB_*_LF
+    // and *_SAO show 17137 / 6434 / 6422 changed samples before ALF
+    // on the closed PH picture. The SH stream has no WPP and no DBF.
+    // Changing only its PPS slice permission alters 306 / 205 / 204
+    // samples after SAO and 1615 / 1424 / 1421 after ALF and CC-ALF.
+    for (original, end, ph, closed, open) in [
+        (
+            &FILTERS_PH[..4803],
+            4745,
+            true,
+            FILTERED_I,
+            "6b05d58ab758bd5b2851f385739df0fa5c7a6bee047690f9f1460c76b06e70fd",
+        ),
+        (
+            FILTERS_SH,
+            4722,
+            false,
+            "9ad40ce457ec208aa0e5ce1a0b6d0855ce74479dc39d4347df8d432ae65bb1ba",
+            "8aca00596f18d468a9cdd6f77a32e528dc50ba88ae160c8af36f8696adc8bb31",
+        ),
+    ] {
+        // Drop the suffix DPH for both edited pictures.
+        let mut flipped = original[..end].to_vec();
+        flipped[129] ^= 0x40;
+        let mut isolated = original[..end].to_vec();
+        isolated[127] ^= 0x20;
+        isolated[129] |= 0x40;
+        for (stream, tile, slice) in [
+            (original, true, !ph),
+            (&flipped, true, ph),
+            (&isolated, false, true),
+        ] {
+            let frame = &assemble(stream)[0];
+            let pps = frame.config().picture();
+            let grid = pps.grid.as_ref().unwrap();
+            assert_eq!(grid.pps_loop_filter_across_tiles_enabled_flag, Some(tile));
+            assert_eq!(grid.pps_loop_filter_across_slices_enabled_flag, Some(slice));
+            assert_eq!(pps.pps_deblocking_filter_disabled_flag, Some(!ph));
+            assert_eq!(pps.pps_sao_info_in_ph_flag, Some(ph));
+            assert_eq!(pps.pps_alf_info_in_ph_flag, Some(ph));
+            let header = frame.picture_header();
+            for sh in frame.slices() {
+                assert_eq!(sh.sh_lmcs_used_flag, Some(true));
+                assert_eq!(
+                    sh.sh_alf_cc_cb_aps_id.or(header.ph_alf_cc_cb_aps_id),
+                    Some(7)
+                );
+                assert_eq!(
+                    sh.sh_alf_cc_cr_aps_id.or(header.ph_alf_cc_cr_aps_id),
+                    Some(7)
+                );
+            }
+            let batch = VvcOutputOrder::default().observe(frame, ()).unwrap();
+            DecodeSupport::default().advance(frame, &batch).unwrap();
+            let pictures = alongside(stream, BUDGET);
+            assert_eq!(
+                pictures[0].hash_checks().count(),
+                usize::from(stream.len() > end)
+            );
+            assert_eq!(
+                native_sha256(&pictures[0]),
+                if tile && slice { open } else { closed }
+            );
+            assert_eq!(
+                trace_digest(&pictures, true),
+                "11aa21aaefb537c2a6e0ae5f4c84e2d753a4cc60eb74e85631575b688aeec014"
+            );
+        }
+    }
+
+    // Extra virtual boundary at x=96. The tile edges alone no longer
+    // describe the available EO neighbours, even without deblocking.
+    let mut virtual_edge = FILTERS_SH[..4722].to_vec();
+    virtual_edge.splice(112..114, [0x5a, 0x19, 8]);
+    let frame = &assemble(&virtual_edge)[0];
+    assert!(frame.config().sequence().virtual_boundaries_present());
+    super::super::super::unsupported(frame, "filtered intra LMCS columns");
+}
+
+#[test]
+fn filtered_ph_columns_become_references_only_after_the_last_valid_subset() {
+    // Repeat the PPS before the dependent P to restore SH signalling.
+    // The VTM 24.0 encoder reconstructions are unchanged by relocating
+    // the first picture's common parameters to its PH.
+    let units = assemble(FILTERS_PH);
+    assert_eq!(units.len(), 2);
+    assert_eq!(
+        units[1].config().picture().pps_alf_info_in_ph_flag,
+        Some(false)
+    );
+    let mut cold = Decoder::with_block_maps(BUDGET);
+    let mut tiny = Decoder::with_block_maps(1);
+    for (frame, hash) in units.iter().zip([
+        FILTERED_I,
+        "34d7472d02007b70bd4962899eef080094e981725304e7876ba43335f6490bb0",
+    ]) {
+        let bare = cold.decode_without_block_map(frame).unwrap().unwrap();
+        let small = tiny.decode(frame).unwrap().unwrap();
+        for pic in [&bare, &small] {
+            assert_eq!(native_sha256(pic), hash);
+        }
+    }
+    check_termination(
+        FILTERS_PH,
+        0,
+        4729,
+        "VVC slice 3, CABAC subset 1 at slice data RBSP byte 93, local CTU row 1",
+        "byte_alignment_bit_equal_to_zero",
+    );
+    // Restore VTM's original PH, with CC-ALF disabled despite coded
+    // CC-ALF CTU decisions. DecoderApp rejects the first row as well.
+    let invalid = [&FILTERS_PH[..251], &[0x92, 0x70], &FILTERS_PH[254..]].concat();
+    check_bad_tail(
+        FILTERS_PH,
+        &invalid,
+        0,
+        "VVC slice 0, CABAC subset 0 at slice data RBSP byte 0, local CTU row 0",
+        Some("end_of_subset_one_bit"),
+    );
 }
 
 #[test]

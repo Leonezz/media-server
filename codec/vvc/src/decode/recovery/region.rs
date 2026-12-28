@@ -16,6 +16,20 @@ use crate::{
     decode::{self, FilterPlan, deblocking},
 };
 
+// §§8.8.4.2 and 8.8.5.5–6 use the same tile boundaries in luma
+// samples. The last tile can end inside a CTU.
+pub(super) fn filter_bounds(layout: &CtuLayout, scan: &TileScan) -> (Vec<u32>, Vec<u32>) {
+    let positions = |axis: &[u32], length| {
+        axis.iter()
+            .map(|&v| (v * layout.ctb_size_y).min(length))
+            .collect::<Vec<_>>()
+    };
+    (
+        positions(&scan.tile_col_bd_val, layout.pic_width_luma),
+        positions(&scan.tile_row_bd_val, layout.pic_height_luma),
+    )
+}
+
 // §8.8.5.1. Apply the selected filters once after the entire deblocked
 // picture has passed through SAO. The ALF primitive retains that input
 // Y plane for CC-ALF, which updates the filtered Cb and Cr planes.
@@ -24,22 +38,9 @@ pub(super) fn filter_alf(
     picture: &AlfPicture,
     walker: &CtuWalker<'_, '_>,
     filters: &AlfApsBinding<'_>,
-    scan: &TileScan,
-    independent: bool,
+    bounds: Option<(&[u32], &[u32])>,
 ) {
     let layout = walker.layout();
-    let bounds = independent.then(|| {
-        // §§8.8.5.5–6. The final tile may contain a partial CTU.
-        let positions = |axis: &[u32], length| {
-            axis.iter()
-                .map(|&v| (v * layout.ctb_size_y).min(length))
-                .collect::<Vec<_>>()
-        };
-        (
-            positions(&scan.tile_col_bd_val, layout.pic_width_luma),
-            positions(&scan.tile_row_bd_val, layout.pic_height_luma),
-        )
-    });
     let sh = walker.slice_header();
     let cfg = AlfConfig {
         alf_enabled: sh.sh_alf_enabled_flag,
@@ -51,13 +52,7 @@ pub(super) fn filter_alf(
         ctb_log2_size_y: layout.ctb_log2_size_y,
         chroma_format_idc: u32::from(walker.sps().sps_chroma_format_idc),
     };
-    apply_alf_clipped(
-        frame,
-        picture,
-        &cfg,
-        filters,
-        bounds.as_ref().map(|(c, r)| (c.as_slice(), r.as_slice())),
-    );
+    apply_alf_clipped(frame, picture, &cfg, filters, bounds);
 }
 
 pub(super) struct Local {
