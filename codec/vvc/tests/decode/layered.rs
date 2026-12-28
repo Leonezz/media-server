@@ -16,6 +16,10 @@ const ILRP: &[u8] = include_bytes!("../vtm-ilrp.vvc");
 // scaling window starts at (2, 4) luma samples. ALF, CIIP, affine and
 // Geo are off. The first AUD allows the B slice in the enhancement layer.
 const SCALED_ILRP: &[u8] = include_bytes!("../vtm-scaled-ilrp.vvc");
+// VTM 24.0 random-access GOP16, two_layers_max_tid_ref_pic, 64×64 / 96×96,
+// OLS 1:4. ALF, affine, Geo, CIIP, TMVP, MMVD, DMVR and BDOF off. The
+// first AUD permits the B slice. The projected base keeps only POCs 0, 4.
+const MIXED_ILRP: &[u8] = include_bytes!("../vtm-mixed-ilrp.vvc");
 const SPATIAL: &[u8] = include_bytes!("../vtm-spatial.vvc");
 
 fn projected(data: &[u8]) -> Vec<VvcLayeredAccessUnit> {
@@ -69,22 +73,34 @@ fn vtm_native_samples_and_hashes_match_each_pu_including_hidden_layers() {
                 "169818df3d0d23f77e81c4e0329ca69721c3b40ffe400af16d5bae5b6e4001a7",
             ],
         ),
+        // VTM DecoderApp -p 0 / -p 1, 10-bit LE Y/Cb/Cr. Hash the
+        // retained PUs in decoding order, including the hidden base.
+        (
+            MIXED_ILRP,
+            [64, 96],
+            [
+                "ec059b1eedad0af38ca38ef57af3c646d1283e09b9ab9f23095de8fc9a2f0a29",
+                "91725e9a055a35332cf3fa18a83d836666bd2bdff685333b20b787a803b951a3",
+            ],
+        ),
     ] {
         let mut hashes = [Sha256::new(), Sha256::new()];
+        let mut pocs = [Vec::new(), Vec::new()];
         let mut decoder = LayeredDecoder::with_block_maps(1 << 20);
         let mut support = LayeredDecodeSupport::default();
         let mut order = VvcLayeredOutputOrder::default();
         let aus = projected(data);
-        assert_eq!(aus.len(), 3);
         for (i, au) in aus.iter().enumerate() {
-            let batches = order.observe_au(au, &[2 * i, 2 * i + 1]).unwrap();
+            let ids = [2 * i, 2 * i + 1];
+            let count = au.pictures().len();
+            let batches = order.observe_au(au, &ids[..count]).unwrap();
             support.advance(au, &batches).unwrap();
             let pictures = decoder.decode(au).unwrap();
-            assert_eq!(pictures.len(), 2);
+            assert_eq!(pictures.len(), count);
             for (pu, picture) in au.pictures().zip(pictures) {
                 let pic = picture.unwrap();
                 let layer = usize::from(pu.layer_id().get());
-                assert_eq!(pic.poc(), i as i32);
+                pocs[layer].push(pic.poc());
                 assert_eq!(pic.bit_depth(), 10);
                 assert_eq!(pic.size(), (sides[layer], sides[layer]));
                 assert_eq!(pic.chroma_format(), VvcChromaFormat::Yuv420);
@@ -110,10 +126,41 @@ fn vtm_native_samples_and_hashes_match_each_pu_including_hidden_layers() {
                 }
             }
         }
+        if data == MIXED_ILRP {
+            assert_eq!(pocs, [vec![0, 4], vec![0, 4, 2, 1, 3]]);
+        } else {
+            assert_eq!(pocs, [vec![0, 1, 2], vec![0, 1, 2]]);
+        }
         assert_eq!(
             hashes.map(|hash| format!("{:x}", hash.finalize())),
             expected
         );
+    }
+}
+
+#[test]
+fn mixed_prediction_requires_the_base_in_the_same_au_and_resets_on_loss() {
+    // Keep the AUD, removing layer 0's VCL and suffix hash at POC 4.
+    let damaged = projected(&[&MIXED_ILRP[..760], &MIXED_ILRP[893..]].concat());
+    let mut decoder = LayeredDecoder::default();
+    decoder.decode(&damaged[0]).unwrap();
+    assert!(matches!(
+        decoder.decode(&damaged[1]),
+        Err(DecodeError::Syntax(VvcCodecError::InvalidPicture {
+            reason: "missing direct reference layer in this AU"
+        }))
+    ));
+    assert!(matches!(
+        decoder.decode(&damaged[2]),
+        Err(DecodeError::MissingReference)
+    ));
+    let original = projected(MIXED_ILRP);
+    assert!(matches!(
+        decoder.decode(&original[1]),
+        Err(DecodeError::MissingReference)
+    ));
+    for au in &original {
+        decoder.decode_without_block_maps(au).unwrap();
     }
 }
 
@@ -200,9 +247,23 @@ fn scaled_prediction_checks_both_lists_against_the_actual_lower_picture() {
     mixed[1].batch.references[0].lists[1][0].target = VvcReferenceTarget::ShortTerm(0);
     assert!(matches!(
         support.advance(&aus[1], &mixed),
-        Err(DecodeError::Unsupported(
-            "dependent layer with same-layer references"
-        ))
+        Err(DecodeError::MissingReference)
+    ));
+    support.advance(&aus[0], &first).unwrap();
+    let local = &mut mixed[1].batch.references[0].lists[1][0];
+    local.source = VvcReferenceSource::Picture { id: 1, poc: 0 };
+    let upper = |i: usize| {
+        aus[i]
+            .pictures()
+            .nth(1)
+            .unwrap()
+            .config()
+            .reference_geometry()
+    };
+    local.scale = Some(upper(1).reference_scale(upper(0), true).unwrap());
+    assert!(matches!(
+        support.advance(&aus[1], &mixed),
+        Err(DecodeError::Unsupported("mixed inter-layer MMVD"))
     ));
     assert!(matches!(
         support.advance(&aus[1], &next),

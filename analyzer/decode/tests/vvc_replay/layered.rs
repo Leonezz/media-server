@@ -6,6 +6,7 @@ use analyzer_playback::model::SpatialMotion;
 const GROUPED: &[u8] = include_bytes!("../../../../codec/vvc/tests/vtm-grouped.vvc");
 const ILRP: &[u8] = include_bytes!("../../../../codec/vvc/tests/vtm-ilrp.vvc");
 const SCALED_ILRP: &[u8] = include_bytes!("../../../../codec/vvc/tests/vtm-scaled-ilrp.vvc");
+const MIXED_ILRP: &[u8] = include_bytes!("../../../../codec/vvc/tests/vtm-mixed-ilrp.vvc");
 const SPATIAL: &[u8] = include_bytes!("../../../../codec/vvc/tests/vtm-spatial.vvc");
 
 fn ended(data: &[u8]) -> Vec<u8> {
@@ -131,6 +132,92 @@ fn each_output_is_selectable_in_the_middle_of_an_au_or_at_its_delayed_display() 
             assert_eq!(Some(image.planes), images[i]);
             assert!(s.display_time(event.id).is_none());
         }
+    }
+}
+
+#[test]
+fn mixed_prediction_replays_sparse_layers_and_keeps_both_motion_sources() {
+    let s = open("mixed.vvc", ended(MIXED_ILRP));
+    let frames = assemblies(&s).unwrap().frames();
+    let mut cursor = playback().video();
+    let mut count = [0; 2];
+    let mut images = Vec::new();
+    for i in [1, 3, 4, 5, 6] {
+        let DecodeState::Ready(image) = select(&mut cursor, &s, i) else {
+            panic!("PU {i} not ready")
+        };
+        assert!(image.picture_hash.as_ref().is_some_and(|h| h.is_verified()));
+        assert_eq!(image.planes, ready(&mut playback().video(), &s, i));
+        let map = image.blocks.as_ref().unwrap();
+        for cu in map.coding_units().unwrap().visible() {
+            if let SpatialMotion::Translational(list) = cu.motion {
+                for mv in list.into_iter().flatten() {
+                    let ReferenceSource::Coded(id) = mv.source else {
+                        panic!()
+                    };
+                    if i == 3 {
+                        let source = match (mv.poc, id) {
+                            (0, id) if id == frames[1].record => 0,
+                            (4, id) if id == frames[2].record => 1,
+                            _ => panic!("misbound reference {mv:?}"),
+                        };
+                        count[source] += 1;
+                    } else if i > 3 {
+                        assert_ne!(id, frames[0].record);
+                        assert_ne!(id, frames[2].record);
+                    }
+                }
+            }
+        }
+        images.push(image.planes);
+    }
+    assert_eq!(count, [5, 4]);
+    // Full VTM -p 1 -t 4 output, including all three planes in display order.
+    let mut hash = Sha256::new();
+    for (event, position) in s.presentation().displays().iter().zip([0, 3, 2, 4, 1]) {
+        let DecodeState::Ready(frame) = cursor.decode_selection(
+            &s,
+            frames[6].record,
+            VideoSelection::Display(event.id),
+            || false,
+        ) else {
+            panic!()
+        };
+        assert_eq!(frame.planes, images[position]);
+        for plane in frame.planes.as_u16().unwrap() {
+            for sample in plane {
+                hash.update(sample.to_le_bytes());
+            }
+        }
+    }
+    assert_eq!(
+        format!("{:x}", hash.finalize()),
+        "5e89d2179b3f16e3c83956950bcbc1ddc261aedc2ca4df52ad3d6fb2319715ca"
+    );
+}
+
+#[test]
+fn mixed_replay_cannot_resume_from_a_partial_au_after_upper_layer_failure() {
+    // Truncate only the second PU's CABAC at POC 4, preserving its RPL
+    // and suffix SEI. A fresh CVSS follows the three dependent pictures.
+    let s = open(
+        "mixed-error.vvc",
+        [&MIXED_ILRP[..929], &MIXED_ILRP[952..], MIXED_ILRP].concat(),
+    );
+    let mut cursor = playback().video();
+    let first = ready(&mut cursor, &s, 1);
+    for i in [3, 4, 6, 5, 3] {
+        assert!(matches!(
+            select(&mut cursor, &s, i),
+            DecodeState::Undecodable { .. }
+        ));
+    }
+    assert_eq!(ready(&mut cursor, &s, 8), first);
+    for i in [10, 11, 12, 13] {
+        assert_eq!(
+            ready(&mut cursor, &s, i),
+            ready(&mut playback().video(), &s, i)
+        );
     }
 }
 

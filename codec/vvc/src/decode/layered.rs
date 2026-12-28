@@ -92,10 +92,9 @@ impl LayeredDecodeSupport {
     }
 }
 
-// The walker identifies references by POC. For a dependent layer accept
-// only one independent lower-layer source across all active
-// lists. Mixing same-layer and long-term ILRP prediction needs additional
-// reference-kind information in temporal and motion-vector derivation.
+// An ILRP is from this AU, at this POC. The walker's same-layer STRPs
+// have distinct POCs. Keep a single independent lower-layer source even
+// when the active lists also reference pictures of the current layer.
 fn inter_layer_source<S, T: Copy + Eq>(
     au: &VvcLayeredAccessUnit<S>,
     earlier: &[VvcPictureOutputBatch<T>],
@@ -103,6 +102,7 @@ fn inter_layer_source<S, T: Copy + Eq>(
     pu: VvcPictureUnit<'_, S>,
 ) -> Result<Option<usize>, DecodeError> {
     let mut selected = None;
+    let mut local = false;
     let batch = &transition.batch;
     for binding in batch
         .references
@@ -112,9 +112,19 @@ fn inter_layer_source<S, T: Copy + Eq>(
     {
         let VvcReferenceTarget::InterLayer { layer_id, poc } = binding.target else {
             if !pu.is_independent_layer() {
-                return Err(DecodeError::Unsupported(
-                    "dependent layer with same-layer references",
-                ));
+                if matches!(binding.source, VvcReferenceSource::Generated { .. }) {
+                    return Err(DecodeError::Unsupported(
+                        "generated dependent-layer references",
+                    ));
+                }
+                if !matches!(
+                    (binding.target, binding.source),
+                    (VvcReferenceTarget::ShortTerm(target), VvcReferenceSource::Picture { poc, .. })
+                        if target == poc && poc != batch.poc
+                ) {
+                    return Err(DecodeError::MissingReference);
+                }
+                local = true;
             }
             continue;
         };
@@ -152,6 +162,27 @@ fn inter_layer_source<S, T: Copy + Eq>(
             .reference_scale(lower.config().reference_geometry(), true)?;
         if binding.scale != Some(scale) {
             return Err(DecodeError::InconsistentPicture);
+        }
+    }
+    // §§8.3.3, 8.5.2.7 and 8.5.2.12. The walker stores POCs but not
+    // the long-term marking of the ILRP. It cannot distinguish that
+    // marking in a collocated motion field or mixed bi-predicted MMVD.
+    if local && pu.picture_header().ph_temporal_mvp_enabled_flag == Some(true) {
+        return Err(DecodeError::Unsupported("dependent layer temporal MVP"));
+    }
+    if local && selected.is_some() {
+        if pu.config().sequence().sps_mmvd_enabled_flag
+            && pu
+                .slices()
+                .iter()
+                .any(|s| s.slice_type() == crate::access::VvcSliceType::B)
+        {
+            return Err(DecodeError::Unsupported("mixed inter-layer MMVD"));
+        }
+        if !super::mixed_references_supported(&pu.coded_picture()) {
+            return Err(DecodeError::Unsupported(
+                "mixed inter-layer prediction tools",
+            ));
         }
     }
     Ok(selected)

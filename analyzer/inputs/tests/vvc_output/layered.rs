@@ -5,6 +5,7 @@ use analyzer_inputs::ingest::elementary::FrameAssembly;
 const GROUPED: &[u8] = include_bytes!("../../../../codec/vvc/tests/vtm-grouped.vvc");
 const ILRP: &[u8] = include_bytes!("../../../../codec/vvc/tests/vtm-ilrp.vvc");
 const SCALED_ILRP: &[u8] = include_bytes!("../../../../codec/vvc/tests/vtm-scaled-ilrp.vvc");
+const MIXED_ILRP: &[u8] = include_bytes!("../../../../codec/vvc/tests/vtm-mixed-ilrp.vvc");
 const SPATIAL: &[u8] = include_bytes!("../../../../codec/vvc/tests/vtm-spatial.vvc");
 const INDEPENDENT: &[u8] = include_bytes!("../../../../codec/vvc/tests/vtm-ols.vvc");
 
@@ -354,6 +355,7 @@ fn layered_outputs_have_distinct_records_no_synthetic_clock_and_one_verified_anc
         ),
         (ILRP, 6, &[(1, 0), (1, 1), (1, 2)]),
         (SCALED_ILRP, 6, &[(1, 0), (1, 1), (1, 2)]),
+        (MIXED_ILRP, 7, &[(1, 0), (1, 1), (1, 2), (1, 3), (1, 4)]),
         (SPATIAL, 7, &[(1, 0), (1, 1), (1, 2), (1, 3), (1, 4)]),
     ] {
         for eob in [false, true] {
@@ -489,6 +491,7 @@ fn both_lists_resolve_to_the_same_hidden_pu_without_duplicate_dependents() {
 fn spatial_rpr_retains_list_slot_and_the_physical_layer_zero_record() {
     for (data, expected) in [
         (SPATIAL, &[(0, 0, 0), (0, 1, 0), (4, 0, 1), (4, 1, 0)][..]),
+        (MIXED_ILRP, &[(0, 0, 0), (0, 1, 0), (4, 0, 1), (4, 1, 0)]),
         (
             SCALED_ILRP,
             &[
@@ -529,6 +532,32 @@ fn spatial_rpr_retains_list_slot_and_the_physical_layer_zero_record() {
 }
 
 #[test]
+fn mixed_lists_keep_layer_identity_when_a_local_picture_reuses_the_base_poc() {
+    let s = raw(with_eob(MIXED_ILRP));
+    let frames = assemblies(&s).unwrap().frames();
+    assert_eq!(
+        frames.iter().map(key).collect::<Vec<_>>(),
+        [(0, 0), (1, 0), (0, 4), (1, 4), (1, 2), (1, 1), (1, 3)]
+    );
+    assert_eq!(targets(&s), [1, 5, 4, 6, 3]);
+    // VTM -p 1 -t 4. The enhancement at POC 4 uses POC 0 of layer 1
+    // and POC 4 of layer 0 in opposite list order. POC 2 must instead
+    // select layer 1 at both POCs.
+    for (i, lists) in [
+        (3, [[1, 2], [2, 1]]),
+        (4, [[1, 3], [3, 1]]),
+        (5, [[1, 4], [4, 3]]),
+        (6, [[4, 1], [3, 4]]),
+    ] {
+        let refs = s.picture_references(frames[i].record).unwrap();
+        assert_eq!(
+            refs.slices[0].lists,
+            lists.map(|ids| ids.map(|j| Some(frames[j].record)).to_vec())
+        );
+    }
+}
+
+#[test]
 fn failure_in_one_layer_never_publishes_partial_references_or_pending_output() {
     // Omit layer 1 of the second AU. The third AU first resolves both
     // layer-0 predecessors, then fails to find layer 1 at POC 1.
@@ -543,20 +572,31 @@ fn failure_in_one_layer_never_publishes_partial_references_or_pending_output() {
         append(&mut damaged, &unit.nal);
     }
     let session = raw(with_eob(&damaged));
-    let index = assemblies(&session).unwrap();
+    assert_eq!(assemblies(&session).unwrap().frames().len(), 5);
+    assert_layer_failure(&session, 3, "missing active reference picture");
+
+    // The enhancement at POC 4 still has the local reference, but the
+    // actual layer-0 PU of that AU (VCL and DPH) is missing.
+    let missing = [&MIXED_ILRP[..760], &MIXED_ILRP[893..]].concat();
+    let session = raw(with_eob(&missing));
+    assert_eq!(assemblies(&session).unwrap().frames().len(), 6);
+    assert_layer_failure(&session, 2, "missing direct reference layer in this AU");
+}
+
+fn assert_layer_failure(session: &AnalysisSession, failure: usize, reason: &str) {
+    let index = assemblies(session).unwrap();
     let frames = index.frames();
-    assert_eq!(frames.len(), 5);
     assert!(session.presentation().displays().is_empty());
-    for frame in frames.range(..3) {
+    for frame in frames.range(..failure) {
         assert!(session.picture_references(frame.record).is_some());
         assert!(
             session
                 .reference_dependents(frame.record)
                 .iter()
-                .all(|&id| id < frames[3].record)
+                .all(|&id| id < frames[failure].record)
         );
     }
-    for frame in frames.range(3..) {
+    for frame in frames.range(failure..) {
         assert!(matches!(
             frame.syntax,
             FrameSyntax::Vvc {
@@ -566,11 +606,14 @@ fn failure_in_one_layer_never_publishes_partial_references_or_pending_output() {
             }
         ));
         let error = session.reference_error(frame.record).unwrap();
+        let expected = if frame.group == frames[failure].group {
+            reason
+        } else {
+            "missing initial CVSS AU"
+        };
         assert!(matches!(
             yams_diagnostics::find_source::<VvcCodecError>(error),
-            Some(VvcCodecError::InvalidPicture {
-                reason: "missing active reference picture"
-            })
+            Some(VvcCodecError::InvalidPicture { reason: actual }) if *actual == expected
         ));
         assert!(session.picture_references(frame.record).is_none());
         assert!(

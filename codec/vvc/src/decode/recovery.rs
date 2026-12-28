@@ -33,7 +33,7 @@ use crate::{
     VvcChromaFormat, VvcConfig, VvcNaluType,
     access::CodedPicture,
     access::VvcSliceType,
-    output::{VvcOutputBatch, VvcReferenceBinding, VvcReferenceSource},
+    output::{VvcOutputBatch, VvcReferenceBinding, VvcReferenceSource, VvcReferenceTarget},
 };
 
 /// The codec owns the reference identities and marking. Keep samples only
@@ -50,6 +50,25 @@ type Result<T> = std::result::Result<T, DecodeError>;
 pub(super) struct Stored {
     pub(super) picture: ReferencePicture,
     pub(super) origin: [i64; 2],
+}
+
+// Keep the PU borrowed from this AU out of the current layer's DPB.
+// Both the walker and per-sample RPR resolve the same RPL entry here.
+pub(super) struct PredictionSources<'a> {
+    local: &'a [Stored],
+    inter_layer: Option<&'a Stored>,
+}
+
+impl<'a> PredictionSources<'a> {
+    pub(super) fn get(&self, target: VvcReferenceTarget, poc: i32) -> Result<&'a Stored> {
+        match target {
+            VvcReferenceTarget::InterLayer { .. } => {
+                self.inter_layer.filter(|p| p.picture.poc == poc)
+            }
+            _ => self.local.iter().find(|p| p.picture.poc == poc),
+        }
+        .ok_or(DecodeError::MissingReference)
+    }
 }
 
 // §7.3.11.1 clears both HMVP tables and resets the IBC virtual buffer at
@@ -74,11 +93,11 @@ impl<'a> Rows<'a> {
 }
 
 impl Recovery {
-    // LayeredDecodeSupport proves all active entries in this PU refer to
-    // one independent lower layer. Borrow its coded samples and scaling
-    // origin for this prediction only, never insert it into the layer DPB.
-    fn active_sources<'a>(&'a self, inter_layer: Option<&'a Stored>) -> &'a [Stored] {
-        inter_layer.map_or(&self.pictures, std::slice::from_ref)
+    fn active_sources<'a>(&'a self, inter_layer: Option<&'a Stored>) -> PredictionSources<'a> {
+        PredictionSources {
+            local: &self.pictures,
+            inter_layer,
+        }
     }
 
     fn list<R: Copy>(
@@ -94,21 +113,17 @@ impl Recovery {
             .map(|r| {
                 match r.source {
                     VvcReferenceSource::Picture { poc, .. } => {
-                        if matches!(r.target, super::VvcReferenceTarget::InterLayer { .. })
-                            != inter_layer.is_some()
+                        let reference = if !adjusted.is_empty()
+                            && r.scale.is_some_and(|s| s.constraints_active)
                         {
-                            return Err(DecodeError::MissingReference);
-                        }
-                        if !adjusted.is_empty() && r.scale.is_some_and(|s| s.constraints_active) {
-                            adjusted.iter().find(|p| p.poc == poc)
-                        } else {
-                            self.active_sources(inter_layer)
+                            adjusted
                                 .iter()
-                                .find(|p| p.picture.poc == poc)
-                                .map(|p| &p.picture)
-                        }
-                        .cloned()
-                        .ok_or(DecodeError::MissingReference)
+                                .find(|p| p.poc == poc)
+                                .ok_or(DecodeError::MissingReference)?
+                        } else {
+                            &self.active_sources(inter_layer).get(r.target, poc)?.picture
+                        };
+                        Ok(reference.clone())
                     }
                     VvcReferenceSource::Generated { poc } => {
                         // §8.3.4.2. All samples (including both chroma planes)
@@ -218,8 +233,8 @@ impl Recovery {
             }
             configure_picture(&mut walker, &sps, &pps, &ph, residual_aps)?;
             if inter_layer.is_some() {
-                // §§8.5.1 and 8.5.6.1 require two STRPs. This path has
-                // only ILRPs, even when both POC differences are zero.
+                // §§8.5.1 and 8.5.6.1 require two STRPs. In mixed
+                // lists preflight already required these tools to be off.
                 walker.set_ph_dmvr_disabled(true);
                 walker.set_ph_bdof_disabled(true);
             }
@@ -238,9 +253,11 @@ impl Recovery {
         let mut capture = Capture::new(&walker, au, surface.crop, budget, local.is_some())?;
         let mut adjusted = Vec::with_capacity(shifts.len());
         for shift in shifts {
+            // Same-layer STRPs never share this AU's POC (§8.3.1).
             let source = self
-                .active_sources(inter_layer)
+                .pictures
                 .iter()
+                .chain(inter_layer)
                 .map(|p| &p.picture)
                 .find(|p| p.poc == shift.poc)
                 .ok_or(DecodeError::MissingReference)?;

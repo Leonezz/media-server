@@ -4,7 +4,7 @@
 use super::{
     DecodeError, Rect, backend,
     blocks::Capture,
-    recovery::{ResidualAps, Stored},
+    recovery::{PredictionSources, ResidualAps},
 };
 use crate::{
     VvcChromaFormat,
@@ -36,7 +36,7 @@ struct Mapping {
 }
 
 pub(super) struct Sampler<'a> {
-    pictures: &'a [Stored],
+    pictures: PredictionSources<'a>,
     unavailable: Option<&'a PictureBuffer>,
     weights: Option<&'a ExplicitWpTables>,
     current: [i64; 2],
@@ -55,7 +55,7 @@ impl<'a> Sampler<'a> {
     pub(super) fn new<S>(
         au: &CodedPicture<'_, S>,
         walker: &CtuWalker<'_, '_>,
-        pictures: &'a [Stored],
+        pictures: PredictionSources<'a>,
         unavailable: Option<&'a PictureBuffer>,
         weights: Option<&'a ExplicitWpTables>,
         ph: &PictureHeader,
@@ -169,11 +169,7 @@ impl<'a> Sampler<'a> {
             let scale = entry.scale.ok_or(DecodeError::MissingReference)?;
             let (source, reference) = match entry.source {
                 VvcReferenceSource::Picture { poc, .. } => {
-                    let picture = self
-                        .pictures
-                        .iter()
-                        .find(|p| p.picture.poc == poc)
-                        .ok_or(DecodeError::MissingReference)?;
+                    let picture = self.pictures.get(entry.target, poc)?;
                     (picture.picture.frame.as_ref(), picture.origin)
                 }
                 VvcReferenceSource::Generated { .. } if !scale.constraints_active => (
