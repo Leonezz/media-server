@@ -476,7 +476,9 @@ mod tests {
                 GbMediaTransport::TcpActive,
             )
             .unwrap();
-        assert_eq!(dlg.ssrc.len(), 10);
+        let offer = sip_formats::Gb28181Sdp::parse(&inv.message.body).unwrap();
+        assert_eq!(offer.ssrc_u32().unwrap(), Some(dlg.ssrc));
+        assert_eq!(offer.ssrc.unwrap(), format!("{:010}", dlg.ssrc));
         let spoof_bye = SipMessage::request(
             SipMethod::Bye,
             sip_formats::SipUri::parse("sip:34020000002000000001@127.0.0.1:5060").unwrap(),
@@ -668,6 +670,67 @@ mod tests {
                 panic!("device did not close the dialog")
             };
             assert_eq!(Some(call_id.as_str()), invite.call_id());
+        }
+    }
+
+    #[test]
+    fn only_the_first_confirmed_source_is_delivered_even_when_zero_is_negotiated() {
+        let peer: SocketAddr = "127.0.0.1:5061".parse().unwrap();
+        for negotiated in [None, Some(0), Some(u32::MAX)] {
+            let mut pair = UdpCalls::new();
+            pair.register(peer);
+            let (dlg, inv) = pair
+                .srv
+                .start_live_invite(
+                    pair.now,
+                    &pair.id,
+                    &pair.channel,
+                    "127.0.0.1",
+                    30000,
+                    GbMediaTransport::Udp,
+                )
+                .unwrap();
+            let reply = pair.dev.handle_message(pair.now, inv.message).unwrap();
+            let [Gb28181DeviceEvent::Send(ok)] = reply.as_slice() else {
+                panic!("no INVITE reply")
+            };
+            let mut answer = sip_formats::Gb28181Sdp::parse(&ok.body).unwrap();
+            answer.ssrc = negotiated.map(|id| format!("{id:010}"));
+            let message = ok
+                .clone()
+                .with_body("Application/SDP", answer.try_to_wire_string().unwrap());
+            let events = pair.receive(peer, message.clone());
+            let expected = negotiated.unwrap_or(dlg.ssrc);
+            assert!(matches!(
+                events.as_slice(),
+                [Gb28181ServerEvent::Send(_), Gb28181ServerEvent::MediaDialogEstablished {
+                    ssrc, remote_addr, ..
+                }] if *ssrc == expected && *remote_addr == SocketAddr::new(peer.ip(), answer.media_port)
+            ));
+            assert!(matches!(
+                pair.receive(peer, message.clone()).as_slice(),
+                [Gb28181ServerEvent::Send(_)]
+            ));
+            // After an explicit zero, removing y= must not be treated as
+            // an equivalent retransmission of the committed answer.
+            for replacement in [Some(expected.wrapping_add(1)), None] {
+                if replacement == negotiated {
+                    continue;
+                }
+                let mut changed = answer.clone();
+                changed.ssrc = replacement.map(|id| format!("{id:010}"));
+                let conflict = message
+                    .clone()
+                    .with_body("Application/SDP", changed.try_to_wire_string().unwrap());
+                assert!(
+                    pair.srv
+                        .handle_message(pair.now, std::time::UNIX_EPOCH, peer, "UDP", conflict)
+                        .is_err()
+                );
+            }
+            let committed = pair.srv.dialog(&dlg.call_id).unwrap();
+            assert_eq!(committed.ssrc, expected);
+            assert_eq!(committed.remote_sdp.as_ref(), Some(&answer));
         }
     }
 
