@@ -44,6 +44,55 @@ fn audio_options_distinguish_unavailable_from_wrong_arguments() {
 
 #[cfg(feature = "deep-analysis")]
 #[test]
+fn flac_coded_inputs_match_deep_inspection_across_folded_tables() {
+    let file = "../decode/tests/flac-rows.mp4";
+    let inspect = report(&[
+        "inspect",
+        file,
+        "--record",
+        "1",
+        "--layer",
+        "unit",
+        "--deep",
+        "--path",
+        "partitions[127].sample[16383].values",
+        "--depth",
+        "0",
+    ]);
+    for (channel, start) in [(0, 29_323), (1, 49_359)] {
+        let audio = report(&[
+            "audio",
+            "sample",
+            file,
+            "--record",
+            "1",
+            "--channel",
+            &channel.to_string(),
+            "--sample",
+            "16383",
+        ]);
+        let row = &audio["data"]["rows"][0];
+        assert_eq!(row["index"], channel);
+        assert_eq!(audio["data"]["rows"].as_array().unwrap().len(), 1);
+        assert_eq!(audio["status"], "partial");
+        assert_eq!(
+            row["sample_code"],
+            json!({
+                "kind":"rice_residual", "samples":{"start":16383,"end":16384},
+                "sources":[{"record":1,"media_bits":{"start":start,"end":start+1}}]
+            })
+        );
+        assert_eq!(
+            inspect["data"]["rows"][channel]["span"]["media_bits"],
+            json!([start, start + 1])
+        );
+    }
+    let frame = report(&["audio", "frame", file, "--record", "1"]);
+    assert!(frame["data"]["rows"][0].get("sample_code").is_none());
+}
+
+#[cfg(feature = "deep-analysis")]
+#[test]
 fn flac_integer_and_wave_exports_follow_the_same_coded_sample() {
     let file = "../decode/tests/flac-stereo-24.mp4";
     let select = |ch: &str| {
@@ -76,6 +125,16 @@ fn flac_integer_and_wave_exports_follow_the_same_coded_sample() {
         assert_eq!(data["rows"].as_array().unwrap().len(), rows);
         assert_eq!(data["rows"][0]["channels"]["outputs"], json!([0, 1]));
         assert_eq!(data["rows"][0]["channels"]["kind"], "shared");
+        for (i, row) in data["rows"].as_array().unwrap().iter().enumerate() {
+            let (start, end) = [(11_432, 11_456), (12_014, 12_039)][i];
+            assert_eq!(
+                row["sample_code"],
+                json!({
+                    "kind":"verbatim", "samples":{"start":22,"end":23},
+                    "sources":[{"record":3, "media_bits":{"start":start, "end":end}}]
+                })
+            );
+        }
         assert_eq!(response["status"], "partial");
         if rows == 2 {
             assert_eq!(data["rows"][1]["channels"]["outputs"], json!([1]));

@@ -5,11 +5,14 @@ use std::sync::Arc;
 use analyzer_core::{AnalysisSession, FrameId, InspectView, SubUnit};
 use analyzer_inputs::{Movie, MovieInventory, codecs::FLAC_ID, ingest::mp4::FlacConfig, units};
 use analyzer_playback::{
-    AudioChannels, AudioDecoder, AudioProbe, AudioPurpose, AudioRegion, AudioSharing,
-    AudioSynthesis, ChannelLayout, DecodeError, DecodeResult, DecodedAudioChunk, FrameError,
-    IntegerPcm, Speaker,
+    AudioChannels, AudioDecoder, AudioProbe, AudioPurpose, AudioRegion, AudioSampleCodes,
+    AudioSampleKind, AudioSampleRun, AudioSharing, AudioSynthesis, ChannelLayout, DecodeError,
+    DecodeResult, DecodedAudioChunk, FrameError, IntegerPcm, Speaker,
 };
-use codec_flac::{ChannelAssignment, Frame, Samples, Speaker as Coded};
+use codec_flac::{
+    ChannelAssignment, Frame, IndexedFrame, ResidualCoding, SampleField, SampleIndex, Samples,
+    Speaker as Coded,
+};
 use wire_codec::{
     DEFAULT_MAX_WIRE_FRAME_LEN, DEFAULT_TABLE_INLINE_LIMIT, InspectFocus, InspectLabel,
     InspectOptions, WireDecodeWith, WireInspectWith,
@@ -45,7 +48,13 @@ impl AudioDecoder for FlacDecoder {
             let native = session.mp4_flac_sample(id).ok_or(AudioIssue::Unsupported(
                 "The FLAC sample boundary has not been confirmed",
             ))?;
-            let frame = Frame::decode_with_exact(raw, config.stream_info())?;
+            let (frame, index) = if purpose == AudioPurpose::Analysis {
+                let (frame, index) =
+                    IndexedFrame::decode_with_exact(raw, config.stream_info())?.into_parts();
+                (frame, Some(index))
+            } else {
+                (Frame::decode_with_exact(raw, config.stream_info())?, None)
+            };
             check(cancelled)?;
             let range = frame.sample_range(native.boundary())?;
             if range != native.samples() {
@@ -60,8 +69,8 @@ impl AudioDecoder for FlacDecoder {
             )?;
             check(cancelled)?;
             let samples = pcm.normalized();
-            let probe = (purpose == AudioPurpose::Analysis)
-                .then(|| probe(&access, &frame, pcm).map(Arc::new))
+            let probe = index
+                .map(|index| probe(&access, &frame, &index, pcm).map(Arc::new))
                 .transpose()?;
             Ok(DecodedAudioChunk {
                 sample_rate: config.format().sample_rate().get(),
@@ -163,7 +172,23 @@ fn routing(assignment: ChannelAssignment, index: usize) -> AudioChannels {
     }
 }
 
-fn probe(access: &Access<'_>, frame: &Frame, pcm: IntegerPcm) -> Result<AudioProbe, AudioIssue> {
+fn sample_kind(field: SampleField) -> AudioSampleKind {
+    match field {
+        SampleField::Constant => AudioSampleKind::Constant,
+        SampleField::Verbatim => AudioSampleKind::Verbatim,
+        SampleField::WarmUp => AudioSampleKind::WarmUp,
+        SampleField::Residual(ResidualCoding::Rice(_)) => AudioSampleKind::RiceResidual,
+        SampleField::Residual(ResidualCoding::Raw(0)) => AudioSampleKind::ImplicitZero,
+        SampleField::Residual(ResidualCoding::Raw(_)) => AudioSampleKind::RawResidual,
+    }
+}
+
+fn probe(
+    access: &Access<'_>,
+    frame: &Frame,
+    codes: &SampleIndex,
+    pcm: IntegerPcm,
+) -> Result<AudioProbe, AudioIssue> {
     let header = frame.header();
     let assignment = header.channel_assignment();
     let count = usize::from(header.block_size());
@@ -186,12 +211,34 @@ fn probe(access: &Access<'_>, frame: &Frame, pcm: IntegerPcm) -> Result<AudioPro
                 }
             }
         };
+        let start =
+            u32::try_from(subframe.bit_range().start).map_err(|_| AudioIssue::InvalidUnit)?;
+        let sources = access.origins(subframe.bit_range())?;
+        let runs = codes
+            .codes(index)
+            .ok_or(AudioIssue::InvalidUnit)?
+            .iter()
+            .map(|code| {
+                let bits = code.bit_range();
+                let lo = bits
+                    .start
+                    .checked_sub(start)
+                    .ok_or(AudioIssue::InvalidUnit)?;
+                let hi = bits.end.checked_sub(start).ok_or(AudioIssue::InvalidUnit)?;
+                Ok(AudioSampleRun {
+                    end_sample: code.end_sample().into(),
+                    kind: sample_kind(code.field()),
+                    bits: lo..hi,
+                })
+            })
+            .collect::<Result<Vec<_>, AudioIssue>>()?;
         regions.push(AudioRegion {
+            sample_codes: Some(AudioSampleCodes::try_new(runs, count, &sources)?),
             channels: routing(assignment, index),
             label: format!("FLAC subframe {index} · {coding}"),
             samples: 0..count,
             fields,
-            sources: access.origins(subframe.bit_range())?,
+            sources,
             series: Vec::new(),
         });
     }
@@ -205,7 +252,7 @@ fn probe(access: &Access<'_>, frame: &Frame, pcm: IntegerPcm) -> Result<AudioPro
         integer_pcm: Some(pcm),
         synthesis: Some(AudioSynthesis {
             transform: "Lossless integer reconstruction and channel assignment",
-            history: "Each subframe starts within this block. The ranges cover coded subframes, including any prediction history and residuals.",
+            history: "Each code supplies one input. The enclosing subframe includes predictor state and residuals. Channel mixing can use more than one subframe.",
         }),
         windows: Vec::new(),
         title: "FLAC",

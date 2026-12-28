@@ -1,13 +1,13 @@
 //! Optional reconstruction evidence belongs to the selected frame. Providers
 //! supply the time intervals, labels and units. The UI never infers their
 //! meaning from a codec name or an FFT bin.
-use std::{ops::Range, sync::Arc};
+use std::{collections::BTreeMap, ops::Range, sync::Arc};
 
 use analyzer_app::{AnalysisView, AppCommand, AudioScope, StageDataKind};
 use analyzer_core::{FrameId, SourceId};
 use analyzer_playback::{
-    AudioAnalysis, AudioOrigin, AudioProbe, AudioSynthesis, AudioWindow, AudioWindowKind,
-    IntegerSample,
+    AudioAnalysis, AudioOrigin, AudioProbe, AudioSampleCode, AudioSynthesis, AudioWindow,
+    AudioWindowKind, IntegerSample,
 };
 use gpui::{
     App, Div, ElementId, InteractiveElement, IntoElement, ParentElement, RenderOnce,
@@ -39,6 +39,7 @@ struct Evidence {
     channel: usize,
     visible: Vec<usize>,
     selected: Vec<usize>,
+    sample_codes: BTreeMap<usize, AudioSampleCode>,
     partial: bool,
     synthesis: Option<AudioSynthesis>,
     window: Option<AudioWindow<f64>>,
@@ -68,8 +69,8 @@ impl Evidence {
         // Multiple channels and coupling can describe the very same interval.
         // Give the time axis one stop per interval, preserving all details below.
         let limit = probe.regions.len().max(1);
-        let frame_page = analysis.region_page(Some(channel), None, 0, limit);
-        let visible = frame_page.indices;
+        let mut page = analysis.region_page(Some(channel), None, 0, limit);
+        let visible = std::mem::take(&mut page.indices);
         let mut ranges: Vec<_> = visible
             .iter()
             .map(|&i| probe.regions[i].samples.clone())
@@ -82,30 +83,24 @@ impl Evidence {
         }
         ranges.sort_unstable_by_key(|r| (r.start, r.end));
         ranges.dedup();
-        let (selected, partial, synthesis, window) = if sample.is_some() {
-            let page = analysis.region_page(Some(channel), sample, 0, limit);
-            (page.indices, page.partial, page.synthesis, page.window)
+        if sample.is_some() {
+            page = analysis.region_page(Some(channel), sample, 0, limit);
         } else {
-            let first = visible
+            page.indices = visible
                 .iter()
                 .copied()
                 .filter(|&i| ranges.first() == Some(&probe.regions[i].samples))
                 .collect();
-            (
-                first,
-                frame_page.partial,
-                frame_page.synthesis,
-                frame_page.window,
-            )
-        };
+        }
         Some(Self {
             integer: sample.and_then(|i| analysis.integer_sample(channel, i)),
             channel,
             visible,
-            selected,
-            partial,
-            synthesis,
-            window,
+            selected: page.indices,
+            sample_codes: page.sample_codes,
+            partial: page.partial,
+            synthesis: page.synthesis,
+            window: page.window,
             source,
             frame,
             probe,
@@ -485,6 +480,12 @@ impl Evidence {
         if !region.fields.is_empty() {
             section = section.child(facts(layout, region.fields.iter().cloned()));
         }
+        if let Some(code) = self.sample_codes.get(&i) {
+            section = section
+                .child(note(code.label()))
+                .child(self.sources(services, SourceGroup::Sample(i, code.sources.clone())))
+                .child(note(region.label.clone()));
+        }
         section.child(self.sources(services, SourceGroup::Region(i)))
     }
 }
@@ -494,6 +495,7 @@ impl Evidence {
 enum SourceGroup {
     Current(Arc<[AudioOrigin]>),
     Previous(Arc<[AudioOrigin]>),
+    Sample(usize, Arc<[AudioOrigin]>),
     Region(usize),
     Frame,
 }
@@ -503,6 +505,7 @@ impl SourceGroup {
         match self {
             Self::Current(_) => "audio-current-sources".into(),
             Self::Previous(_) => "audio-history-sources".into(),
+            Self::Sample(i, _) => ("audio-sample-sources", *i).into(),
             Self::Region(i) => ("audio-region-sources", *i).into(),
             Self::Frame => "audio-frame-sources".into(),
         }
@@ -510,7 +513,7 @@ impl SourceGroup {
 
     fn origins<'a>(&'a self, probe: &'a AudioProbe) -> &'a [AudioOrigin] {
         match self {
-            Self::Current(origins) | Self::Previous(origins) => origins,
+            Self::Current(origins) | Self::Previous(origins) | Self::Sample(_, origins) => origins,
             Self::Region(i) => &probe.regions[*i].sources,
             Self::Frame => &probe.sources,
         }
@@ -534,6 +537,7 @@ impl RenderOnce for SourceRows {
     fn render(self, _: &mut Window, _: &mut App) -> impl IntoElement {
         self.evidence
             .source_actions(&self.services, self.group.origins(&self.evidence.probe))
+            .id(self.group.id())
     }
 }
 
@@ -675,6 +679,7 @@ mod tests {
 
     fn frame() -> AudioAnalysis {
         let region = |label: &str, samples| AudioRegion {
+            sample_codes: None,
             channels: analyzer_playback::AudioChannels::Global,
             label: label.into(),
             samples,
@@ -737,14 +742,24 @@ mod tests {
                 })
             );
             assert_eq!(e.selected, indices);
+            assert_eq!(e.sample_codes.len(), indices.len());
+            for &i in &indices {
+                let code = &e.sample_codes[&i];
+                assert_eq!(code.kind, analyzer_playback::AudioSampleKind::Verbatim);
+                assert_eq!(code.samples, 22..23);
+                let input = SourceGroup::Sample(i, code.sources.clone());
+                let parent = SourceGroup::Region(i);
+                assert_ne!(input.id(), parent.id());
+                let parts = input.origins(&e.probe);
+                assert_eq!(parts[0].frame_id, id);
+                assert_eq!(parts[0].bits, [11_432..11_456, 12_014..12_039][i]);
+                assert!(parent.origins(&e.probe)[0].covers(&parts[0]));
+            }
             assert!(e.partial);
         }
-        assert!(
-            Evidence::new(s.source_id, id, &a, 0, None)
-                .unwrap()
-                .integer
-                .is_none()
-        );
+        let frame = Evidence::new(s.source_id, id, &a, 0, None).unwrap();
+        assert!(frame.integer.is_none());
+        assert!(frame.sample_codes.is_empty());
     }
 
     #[test]
@@ -1314,6 +1329,8 @@ mod tests {
         let groups = [
             SourceGroup::Current(long.clone().into()),
             SourceGroup::Previous(long.clone().into()),
+            SourceGroup::Sample(0, long.clone().into()),
+            SourceGroup::Sample(1, long.clone().into()),
             SourceGroup::Region(0),
             SourceGroup::Region(1),
             SourceGroup::Frame,

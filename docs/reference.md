@@ -489,7 +489,8 @@ cargo build --release -p analyzer-cli --features tui,deep-analysis
 ./yams-probe audio wav train-passage.mp4 --track 1 --from 5s --to 8s -o clip.wav
 ```
 
-- 查询 MP4 中的 FLAC 采样时，`data.integer_pcm` 给出有符号原值 `value`、位深 `bits_per_sample` 和编辑前每声道从零开始的原生采样序号 `native_index`。`--sample` 仍按所选帧内的采样序号寻址，`data.value` 仍为归一化浮点值。来源覆盖参与该声道重建的子帧，未拆到单个残差的贡献时标为部分结果。
+- 查询 MP4 中的 FLAC 采样时，`data.integer_pcm` 给出有符号原值 `value`、位深 `bits_per_sample` 和编辑前每声道从零开始的原生采样序号 `native_index`。`--sample` 仍按所选帧内的采样序号寻址，`data.value` 仍为归一化浮点值。每个参与重建的子帧保留在 `data.rows` 中。`sample_code` 给出当前采样直接使用的字段类型、共用它的采样区间和原文件位范围。常量和零位宽残差会指向共享声明。预测、声道去相关还依赖子帧上下文，因此仍标为部分结果。
+- 运行 `./yams-probe audio sample analyzer/decode/tests/flac-rows.mp4 --record 1 --channel 0 --sample 16383 --format json`，可见 `sample_code.sources[0].media_bits` 是原文件中的 `[29323, 29324)`，对应上文 `inspect` 示例中的帧内 `[20083, 20084)`。终端和桌面端可分别跳转到该字段或完整子帧。
 - E-AC-3 默认只解码主节目的独立子流。`--track` 选容器轨道，`--program N` 选该轨道内编号为 0 到 7 的独立节目。加上 `--with-dependents` 可按映射替换或增加该节目的声道。例子见 `yams-probe audio frame multi.eac3 --record 0 --program 1 --with-dependents --format json`。单帧、采样、波形、频谱和 WAV 使用同一选择，`data.pcm_scope` 标明合成范围。所选记录缺少该节目时返回错误。声道的来源定位到同步帧内的编码块，共享耦合的声道可以指向同一位段。
 - 声道和采样号均从 0 开始。采样号在单个未裁剪的音频访问单元内按声道计数。第 452 条记录声道 0 的第 512 号采样约为 0.166729。`sample` 默认选择声道 0，`frame` 省略 `--channel` 时列出全部声道。`rows` 先按声道和采样位置筛选，再分页。`next_cursor` 按筛选后的行计数，`index` 指向原区域。`sources` 保留来源记录和物理位范围，`--series` 同时展开记录到的系数序列。
 - `rows[].channels.kind` 区分单声道归属（`output`）、共享（`shared`）、全局（`global`）、未映射（`unmapped`）和待确认（`unknown`）。共享区域用 `outputs` 和 `reason` 说明所涉及的输出和原因。`probe.synthesis` 说明变换及历史依赖。若无法逐位追溯跨帧合成、声道归属不明确或证据达到预算，查询会标记 `partial`，已解出的 PCM 读数保持不变。采样落入缺口时没有读数和对应区域。
