@@ -365,10 +365,12 @@ impl Recovery {
                     Some((_, rect)) => rect,
                     None => region::bounds(au, &layout, &scan, sh.pic_level_slice_idx)?,
                 };
-                filter_boundaries(&mut walker, &sps, &ph, Some(rect));
-                walker
-                    .apply_in_loop_filters_with_alf(work, &filters)
-                    .map_err(backend)?;
+                if !capture.deferred_deblocking() {
+                    filter_boundaries(&mut walker, &sps, &ph, Some(rect));
+                    walker
+                        .apply_in_loop_filters_with_alf(work, &filters)
+                        .map_err(backend)?;
+                }
                 region::samples(rect, surface.chroma, work, &mut frame)?;
                 if retain {
                     region::motion(rect, walker.motion_field_for_temporal(), &mut temporal)?;

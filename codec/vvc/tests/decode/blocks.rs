@@ -779,6 +779,7 @@ fn resampled_residuals_share_the_selected_scaling_and_lmcs_sets() {
 // a luma patch spanning x=64 on both P pictures to introduce nonzero
 // motion and residuals. Disable loop filtering across the two tiles.
 const RPR_EDGES: &[u8] = include_bytes!("../vtm-rpr-wp-edges.vvc");
+const EDGE_TRACE: &str = "bc898eb74f0a9281b8c485e9f07d65067e157aeea638d694c55e7bcc4651cb1c";
 
 // QP 26. Modulate all three planes with a moving checkerboard and
 // sawtooth. TileColumnWidthArray=2, TileRowHeightArray=1, SAO and
@@ -793,6 +794,12 @@ const RPR_SAO_ACROSS: &[u8] = include_bytes!("../vtm-rpr-sao-across.vvc");
 // Both inter PPSs enable cross-tile filtering. POC 1 has four uncoded
 // leaves with vertical MVs +32 and -32, followed by EO on luma.
 const RPR_DBF_SAO: &[u8] = include_bytes!("../vtm-rpr-dbf-sao.vvc");
+// VTM 24.0 as above, ISP=0. Add opposing ±6 patches across y=64,
+// use PPS Cb/Cr offsets -4/+3, slice offsets and a CU adjustment
+// list [-3/+1]. The PPS omits the joint offset and its list. Six of
+// twenty inter CUs use the joint chroma transform. On POC 1
+// VTM changes 132 Y samples at deblocking and 4988 at SAO, 20 at both.
+const RPR_JOINT_DBF: &[u8] = include_bytes!("../vtm-rpr-joint-dbf.vvc");
 
 #[test]
 fn tiled_resampling_uses_one_slice_and_two_real_cabac_subsets() {
@@ -809,7 +816,7 @@ fn tiled_resampling_uses_one_slice_and_two_real_cabac_subsets() {
         ),
         (
             RPR_EDGES,
-            "bc898eb74f0a9281b8c485e9f07d65067e157aeea638d694c55e7bcc4651cb1c",
+            EDGE_TRACE,
             [
                 IDR,
                 "c962e0526ce482f7c37c5198f9466e55361d88449b623c694279fc8d05cee03d",
@@ -832,6 +839,15 @@ fn tiled_resampling_uses_one_slice_and_two_real_cabac_subsets() {
                 "f3bbaa46274206f1937cdca03d06f7f7078002bf8016706b32b04db04dc194a3",
                 "86ada469014070b2a17da59af3310a44a01c4b773a1989f158218646016d3e9f",
                 "0468403e295bf0ca2eca9966f25d72e1965c382c3beced1f101e9170ea5ac4ab",
+            ],
+        ),
+        (
+            RPR_JOINT_DBF,
+            "2b06d3681652de096eff3b0a1a1b0a81bcec71363e8e93cd64f257bded215b92",
+            [
+                "a09cfefd55048e5fc58b36274b0950759829f7460e2cb900b01c1b11b02f8f4d",
+                "4bddf6e3583fb851e6f949e7f24593d8b397e45bbc1b8dbb3a23715e64815f65",
+                "0c06dd597576607a07870468d84af91ec65573341f291a7311ecfb08458cbee2",
             ],
         ),
         (
@@ -928,6 +944,11 @@ fn cross_tile_sao_reads_all_deblocked_neighbours_before_reference_reuse() {
             [[47, 44, 51], [158, 138, 157]],
         ),
         (RPR_DBF_SAO, [1308, 1419], [[192, 0, 0], [630, 0, 0]]),
+        (
+            RPR_JOINT_DBF,
+            [1402, 1538],
+            [[237, 117, 97], [592, 242, 201]],
+        ),
     ] {
         let mut isolated = stream.to_vec();
         isolated[first] &= !8;
@@ -987,13 +1008,38 @@ fn reject_crossing(units: &[VvcAccessUnit]) {
 }
 
 #[test]
-fn crossing_tile_filter_rejects_residuals_before_retaining_the_picture() {
+fn crossing_tile_filter_processes_coded_inter_and_intra_edges_in_order() {
     let mut filtered = RPR_EDGES.to_vec();
     filtered[1337] |= 8; // POC 1 pps_loop_filter_across_tiles_enabled_flag
-    // DecoderApp changes 135 Y, 15 Cb and 8 Cr samples on POC 1.
-    reject_crossing(&without_suffix_sei_from(&filtered, 1));
-    // Even with SAO deferred to the whole picture, the actual coded
-    // flags must still rule out a double deblocking pass.
+    filtered[1532] |= 0x20; // POC 2
+    let units = without_suffix_sei_from(&filtered, 1);
+    let control = alongside(RPR_EDGES, BUDGET);
+    let mut plain = Decoder::default();
+    let mut mapped = Decoder::with_block_maps(BUDGET);
+    let pictures = units
+        .iter()
+        .map(|au| {
+            let pic = mapped.decode(au).unwrap().unwrap();
+            same_picture(&plain.decode(au).unwrap().unwrap(), &pic);
+            pic
+        })
+        .collect::<Vec<_>>();
+    assert_eq!(trace_digest(&pictures[1..], true), EDGE_TRACE);
+    assert_eq!(changed_samples(&pictures[1], &control[1]), [135, 15, 8]);
+    assert_eq!(changed_samples(&pictures[2], &control[2]), [253, 23, 24]);
+    assert_eq!(
+        native_sha256(&pictures[1]),
+        "ee4e0da40ed0b2b1a318e0253cef500103fb015d42b3cd0d15f7717efd2dc8cb"
+    );
+    assert_eq!(
+        native_sha256(&pictures[2]),
+        "c3f072b728e42fed023e204ae51345e5416b255146094abeea720c8f2e7d5c13"
+    );
+}
+
+#[test]
+fn unsupported_crossing_transform_never_enters_the_reference_buffer() {
+    // Deferred SAO still requires the complete deblocked picture.
     let mut crossing = RPR_WPP_SAO.to_vec();
     crossing[1774] |= 8;
     reject_crossing(&without_suffix_sei_from(&crossing, 1));
@@ -1086,8 +1132,18 @@ fn crossing_tile_filter_uses_motion_even_with_a_common_reference() {
     stream[1366..1368].copy_from_slice(&[0x62, 0x7a]);
     stream.truncate(1412);
     stream.extend_from_slice(&[0x95, 0x40, 0x88, 0x42, 0x8d, 0x46, 0x84]);
-    reject_crossing(&assemble(&stream));
+    let filtered = alongside(&stream, BUDGET);
     let control = isolated(&stream);
+    assert_eq!(changed_samples(&filtered[1], &control[1]), [251, 0, 0]);
+    assert_eq!(changed_samples(&filtered[2], &control[2]), [69, 0, 0]);
+    assert_eq!(
+        native_sha256(&filtered[1]),
+        "70801da8bbc1b0fbe29a2b205f10be831f97a12824417a326ddd8c4e96fe5750"
+    );
+    assert_eq!(
+        native_sha256(&filtered[2]),
+        "94180b34801113eb8943e7cc528e0e5e9904014fc96ef2266925857b4989742c"
+    );
     assert_motion(&control[1], (0, 0), 0, 0, [32, 0]);
     assert_motion(&control[1], (0, 64), 0, 0, [0, 0]);
     assert_eq!(

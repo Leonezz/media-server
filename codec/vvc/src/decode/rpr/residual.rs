@@ -1,6 +1,6 @@
 //! H.266 §§8.7.1–4. The CTU walker exposes decoded levels and the
 //! effective QG delta. Its public transform functions operate on one TB.
-use super::{DecodeError, Rect, Result, backend};
+use super::{Capture, DecodeError, Rect, Result, backend};
 use oxideav_h266::{
     ctu::CtuWalker,
     dequant::{
@@ -139,50 +139,13 @@ impl<'a> Residual<'a, '_, '_> {
 
     fn qp(&self, coded: u32, joint: bool) -> Result<i32> {
         let sps = self.walker.sps();
-        let pps = self.walker.pps();
-        let sh = self.walker.slice_header();
         let offset = 6 * sps.sps_bitdepth_minus8 as i32;
-        let qp = self
-            .walker
-            .slice_qp_y()
-            .0
-            .checked_add(self.info.cu_qp_delta_val)
-            .ok_or(DecodeError::InconsistentPicture)?;
-        if !(-offset..=63).contains(&qp) {
-            return Err(DecodeError::InconsistentPicture);
-        }
+        let (_, qp) = Capture::quantizers(self.walker, self.info)
+            .map_err(|_| DecodeError::InconsistentPicture)?;
         if coded == 0 {
             return Ok(offset + qp);
         }
-        let (idx, mut delta, list) = match (joint, coded) {
-            (true, _) => (
-                2,
-                pps.pps_joint_cbcr_qp_offset_value + sh.sh_joint_cbcr_qp_offset,
-                &pps.pps_joint_cbcr_qp_offset_list,
-            ),
-            (_, 1) => (
-                0,
-                pps.pps_cb_qp_offset + sh.sh_cb_qp_offset,
-                &pps.pps_cb_qp_offset_list,
-            ),
-            (_, 2) => (
-                1,
-                pps.pps_cr_qp_offset + sh.sh_cr_qp_offset,
-                &pps.pps_cr_qp_offset_list,
-            ),
-            _ => return Err(DecodeError::InconsistentPicture),
-        };
-        if self.info.cu_chroma_qp_offset_flag {
-            delta += *list
-                .get(self.info.cu_chroma_qp_offset_idx as usize)
-                .ok_or(DecodeError::InconsistentPicture)?;
-        }
-        let maps = self.chroma_qps;
-        let table = maps
-            .get(if maps.len() == 1 { 0 } else { idx })
-            .ok_or(DecodeError::InconsistentPicture)?;
-        let mapped = ChromaQpTable::map_qp(table, qp, offset);
-        Ok(offset + (mapped + delta).clamp(-offset, 63))
+        Ok(offset + chroma_qp(self.walker, self.info, self.chroma_qps, qp, coded, joint)?)
     }
 
     pub(super) fn plane(
@@ -256,6 +219,73 @@ impl<'a> Residual<'a, '_, '_> {
         .map_err(backend)?;
         Ok(Some(samples))
     }
+}
+
+impl super::Sampler<'_> {
+    /// §8.8.3.6.4 consumes Qp′X minus QpBdOffset. The deblocking kernel
+    /// accesses the third slot only for a joint CbCr TB in mode 2.
+    pub(in crate::decode) fn deblock_qps(
+        &self,
+        walker: &CtuWalker<'_, '_>,
+        info: &LeafCuInfo,
+        qp_y: i32,
+    ) -> Result<[i32; 3]> {
+        let mut qps = oxideav_h266::deblock::DEBLOCK_QP_C_LEGACY;
+        if walker.sps().sps_chroma_format_idc != 0 {
+            let qp = |coded, joint| chroma_qp(walker, info, &self.chroma_qps, qp_y, coded, joint);
+            qps[0] = qp(1, false)?;
+            qps[1] = qp(2, false)?;
+            if info.tu_c_res_mode == TuCResMode::CbCrCoded as u8 {
+                qps[2] = qp(1, true)?;
+            }
+        }
+        Ok(qps)
+    }
+}
+
+// §8.7.1. Both residual reconstruction and the final filter use the
+// same SPS mapping, active picture/slice offsets and per-CU selection.
+fn chroma_qp(
+    walker: &CtuWalker<'_, '_>,
+    info: &LeafCuInfo,
+    maps: &[Vec<i32>],
+    qp: i32,
+    coded: u32,
+    joint: bool,
+) -> Result<i32> {
+    let pps = walker.pps();
+    let sh = walker.slice_header();
+    let offset = 6 * walker.sps().sps_bitdepth_minus8 as i32;
+    let (idx, mut delta, list) = match (joint, coded) {
+        (true, _) => (
+            2,
+            pps.pps_joint_cbcr_qp_offset_value + sh.sh_joint_cbcr_qp_offset,
+            &pps.pps_joint_cbcr_qp_offset_list,
+        ),
+        (_, 1) => (
+            0,
+            pps.pps_cb_qp_offset + sh.sh_cb_qp_offset,
+            &pps.pps_cb_qp_offset_list,
+        ),
+        (_, 2) => (
+            1,
+            pps.pps_cr_qp_offset + sh.sh_cr_qp_offset,
+            &pps.pps_cr_qp_offset_list,
+        ),
+        _ => return Err(DecodeError::InconsistentPicture),
+    };
+    // §7.4.3.5. A present Cb/Cr adjustment list may have no joint
+    // entries. Infer zero only for that omitted syntax element.
+    if info.cu_chroma_qp_offset_flag && (!joint || pps.pps_joint_cbcr_qp_offset_present_flag) {
+        delta += *list
+            .get(info.cu_chroma_qp_offset_idx as usize)
+            .ok_or(DecodeError::InconsistentPicture)?;
+    }
+    let table = maps
+        .get(if maps.len() == 1 { 0 } else { idx })
+        .ok_or(DecodeError::InconsistentPicture)?;
+    let mapped = ChromaQpTable::map_qp(table, qp, offset);
+    Ok((mapped + delta).clamp(-offset, 63))
 }
 
 /// §8.7.3, Table 38 and (1148)–(1150). These CUs are inter without
