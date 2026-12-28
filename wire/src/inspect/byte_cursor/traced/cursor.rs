@@ -681,9 +681,13 @@ impl ByteCursor for InspectByteReader {
         }
         let window = self
             .options
-            .table_window(BitPos::from_byte(start), self.pos, 0..len, |byte| {
-                Some((byte - start) * 2)
-            })
+            .table_window(
+                field.descriptor(),
+                BitPos::from_byte(start),
+                self.pos,
+                0..len,
+                |byte| Some((byte - start) * 2),
+            )
             .unwrap_or(crate::TableWindow::new(0, len));
         let pos = |i: usize| BitPos::new((start + i / 2) as u32, (i % 2 * 4) as u8);
         let span = |lo: usize, hi: usize| BitSpan {
@@ -748,7 +752,7 @@ impl ByteCursor for InspectByteReader {
         let window = if self.silent {
             None
         } else {
-            self.resolve_table_window(count, &decode_entry)
+            self.resolve_table_window(entry_target.scope_descriptor(), count, &decode_entry)
         };
         let mut out = Vec::with_capacity(count.min(self.remaining()));
         let Some(window) = window else {

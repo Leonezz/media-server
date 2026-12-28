@@ -131,7 +131,7 @@ impl<'a> Frame<'a, '_> {
                 start: *start,
             };
             if let Some(request) = inspect.as_mut().filter(|r| r.segment == segment) {
-                let options = match request.focus {
+                let options = match request.focus.clone() {
                     Some(focus) => {
                         let focus = match focus {
                             InspectFocus::Byte(byte) => {

@@ -170,7 +170,7 @@ impl InspectView {
         &self,
         session: &AnalysisSession,
         region: UnitRegion,
-        detail: InspectView,
+        mut detail: InspectView,
     ) -> Result<Self, ExpansionError> {
         if self.snapshot.source_id != session.source_id
             || (self.has_unit_pages()
@@ -212,17 +212,33 @@ impl InspectView {
         {
             return Err(ExpansionError::NoMatch);
         }
+        // The checked unit is authoritative for shared media bytes and
+        // reassembled records. Looking up the first frame at this offset
+        // could select another track with an identical sample range.
+        if detail
+            .source_frame
+            .is_some_and(|frame| frame != unit.frame_id)
+        {
+            return Err(ExpansionError::SourceMismatch);
+        }
+        detail.source_frame = Some(unit.frame_id);
         let old = &self.tree.nodes[region.branch.index()];
         let source = &detail.tree;
         let branch = source
             .nodes
             .iter()
             .find(|n| {
-                n.parent == Some(NodeId(0))
-                    && n.desc == old.desc
+                n.desc == old.desc
                     && n.span.end.byte.checked_add(region.start).is_some()
                     && n.span.start.shifted_bytes(region.start) == old.span.start
                     && n.span.end.shifted_bytes(region.start) <= old.span.end
+                    // A full-record wrapper can own a header followed by
+                    // this branch. Reuse the inspector's exact unit binding
+                    // before accepting an otherwise nested field.
+                    && (n.parent == Some(NodeId(0))
+                        || detail.unit_region(session, n.id).is_some_and(|r| {
+                            r.unit == region.unit && r.start == 0
+                        }))
             })
             .ok_or(ExpansionError::NoMatch)?;
         let mut roots = source

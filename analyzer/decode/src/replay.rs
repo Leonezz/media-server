@@ -538,7 +538,7 @@ pub(super) fn inspect_unit<D: Default>(
                     session,
                     unit: current,
                     selected: id == unit.id,
-                    focus,
+                    focus: focus.clone(),
                 };
                 if let Some(view) = read(decoder, a, input, stop)? {
                     selected = Some(view);

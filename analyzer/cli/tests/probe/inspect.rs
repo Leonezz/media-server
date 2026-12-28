@@ -1162,6 +1162,124 @@ fn deep_eac3_paths_resolve_the_selected_programmes_dependent_block() {
 
 #[cfg(feature = "deep-analysis")]
 #[test]
+fn flac_rows_can_be_read_by_bit_or_nested_index_in_both_layers() {
+    let file = "../decode/tests/flac-rows.mp4";
+    for layer in ["frame", "unit"] {
+        for (path, start, reads) in [
+            ("partitions[0].sample[66].values", 171, 2),
+            ("partitions[1].sample[192].values", 329, 2),
+            ("partitions[64].sample[8260].values", 10_175, 3),
+            ("partitions[127].sample[16383].values", 20_083, 3),
+        ] {
+            let args = ["inspect", file, "--record", "1", "--layer", layer, "--deep"];
+            let read = |extra: &[&str]| report(&[&args[..], extra].concat());
+            let by_bit = read(&[
+                "--byte",
+                &(start / 8).to_string(),
+                "--bit",
+                &(start % 8).to_string(),
+            ]);
+            let exact = format!("subframes[0].samples.residual.{path}");
+            let by_path = read(&["--path", &exact, "--depth", "0"]);
+            for (r, total) in [(&by_bit, 1), (&by_path, reads)] {
+                assert_eq!(r["coverage"]["unit_reads"], total, "{layer} {path}");
+                let rows = r["data"]["rows"].as_array().unwrap();
+                assert_eq!(rows.len(), 1, "{layer} {path}");
+                assert!(rows[0]["path"].as_str().unwrap().ends_with(path));
+                assert_eq!(rows[0]["span"]["bits"], json!([start, start + 1]));
+                assert_eq!(rows[0]["value"], 0);
+            }
+        }
+    }
+}
+
+#[cfg(feature = "deep-analysis")]
+#[test]
+fn flac_rows_follow_both_channels_and_the_selected_track_even_on_crc_failure() {
+    let original = "../decode/tests/flac-rows.mp4";
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("bad.mp4");
+    let mut bytes = std::fs::read(original).unwrap();
+    *bytes.last_mut().unwrap() ^= 1;
+    std::fs::write(&path, bytes).unwrap();
+    for (file, damaged) in [(original, false), (path.to_str().unwrap(), true)] {
+        for record in ["1", "3"] {
+            let result = report(&[
+                "inspect",
+                file,
+                "--record",
+                record,
+                "--layer",
+                "unit",
+                "--deep",
+                "--path",
+                "partitions[127].sample[16383].values",
+                "--depth",
+                "0",
+            ]);
+            assert_eq!(result["coverage"]["unit_reads"], 3);
+            let rows = result["data"]["rows"].as_array().unwrap();
+            assert_eq!(rows.len(), 2);
+            for (ch, bit) in [20_083, 40_119].into_iter().enumerate() {
+                assert!(
+                    rows[ch]["path"]
+                        .as_str()
+                        .unwrap()
+                        .contains(&format!("subframes[{ch}]."))
+                );
+                assert_eq!(rows[ch]["span"]["bits"], json!([bit, bit + 1]));
+            }
+            let diagnostics = result["diagnostics"].as_array().unwrap();
+            assert_eq!(
+                diagnostics.iter().any(|d| d["code"] == "corrupted"),
+                damaged
+            );
+            assert!(
+                !diagnostics
+                    .iter()
+                    .any(|d| d["code"] == "unit_attach_failed"
+                        || d["code"] == "unit_page_incomplete")
+            );
+        }
+    }
+}
+
+#[cfg(feature = "deep-analysis")]
+#[test]
+fn flac_outer_sample_index_does_not_open_a_second_inner_page() {
+    for channel in [0, 1] {
+        let path = format!(
+            "sample[3].mp4_sample.sample_data.flac_frame.encoded.body.subframes[{channel}].samples.residual.partitions[0].sample[120].values"
+        );
+        let result = report(&[
+            "inspect",
+            "../decode/tests/flac-rows.mp4",
+            "--packet",
+            "3",
+            "--expand",
+            "box_payload.mdat.data.sample[3].mp4_sample",
+            "--deep",
+            "--path",
+            &path,
+            "--depth",
+            "0",
+        ]);
+        assert_eq!(result["coverage"]["unit_reads"], 2);
+        let rows = result["data"]["rows"].as_array().unwrap();
+        assert_eq!(rows.len(), 1);
+        assert!(rows[0]["path"].as_str().unwrap().ends_with(&path));
+        assert!(
+            !result["diagnostics"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|d| d["code"] == "unit_page_incomplete")
+        );
+    }
+}
+
+#[cfg(feature = "deep-analysis")]
+#[test]
 fn indexed_paths_replay_folded_groups_without_guessing_a_byte() {
     let vp8 = "../decode/tests/vp8.ivf";
     let args = ["inspect", vp8, "--record", "0", "--layer", "unit", "--deep"];

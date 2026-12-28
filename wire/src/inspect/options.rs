@@ -51,8 +51,17 @@ pub enum TableSelection {
         table_start: super::BitPos,
         window: TableWindow,
     },
+    /// Select a row by schema and absolute index in each matching table.
+    Row { target: TableRow, page_size: usize },
     /// Materialize the `page_size`-aligned page containing `byte_offset` in whichever table owns it.
     ContainingByte {
+        byte_offset: usize,
+        page_size: usize,
+    },
+    /// Begin at the first row that touches this byte and continue forward
+    /// for at most `page_size` rows. For densely packed fields multiple
+    /// rows in the byte may straddle an aligned page boundary.
+    FromByte {
         byte_offset: usize,
         page_size: usize,
     },
@@ -81,14 +90,31 @@ impl TableSelection {
             page_size,
         }
     }
+
+    #[inline]
+    pub const fn from_byte(byte_offset: usize, page_size: usize) -> Self {
+        Self::FromByte {
+            byte_offset,
+            page_size,
+        }
+    }
 }
 
-/// A physical byte in this input or a repeated group whose position can
-/// differ between records. A group is relative to its arithmetic partition.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+/// A schema-bound row. Two channels can have different byte offsets
+/// for the same row. A partition may also start at a nonzero index.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub struct TableRow {
+    pub(super) field: &'static super::FieldDescriptor,
+    pub(super) index: u32,
+}
+
+/// A byte in this input, a group relative to its arithmetic partition,
+/// or nested table rows along a requested field path.
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub enum InspectFocus {
     Byte(usize),
     Group { scope: super::ScopeSpec, index: u32 },
+    TableRows(std::sync::Arc<[TableRow]>),
 }
 
 impl From<usize> for InspectFocus {
@@ -125,6 +151,7 @@ impl InspectOptions {
     /// The range uses the indices displayed in the syntax tree.
     pub(super) fn table_window(
         &self,
+        field: &'static super::FieldDescriptor,
         start: super::BitPos,
         limit: usize,
         entries: std::ops::Range<usize>,
@@ -149,20 +176,42 @@ impl InspectOptions {
                     table_start,
                     window,
                 } if table_start == start => return Some(clip(window)),
+                TableSelection::Row { target, page_size }
+                    if target.field == field && entries.contains(&(target.index as usize)) =>
+                {
+                    let page = page_size.max(1);
+                    let first = target.index as usize;
+                    return (entries.len() > page)
+                        .then(|| clip(TableWindow::new(first, first.saturating_add(page))));
+                }
                 _ => {}
             }
         }
         for &selection in &self.table_selections {
-            if let TableSelection::ContainingByte {
-                byte_offset,
-                page_size,
-            } = selection
-                && start.byte as usize <= byte_offset
+            let (byte_offset, page_size) = match selection {
+                TableSelection::ContainingByte {
+                    byte_offset,
+                    page_size,
+                }
+                | TableSelection::FromByte {
+                    byte_offset,
+                    page_size,
+                } => (byte_offset, page_size),
+                _ => continue,
+            };
+            if start.byte as usize <= byte_offset
                 && byte_offset < limit
                 && let Some(hit) = locate(byte_offset)
             {
                 let page = page_size.max(1);
-                let first = hit / page * page;
+                let first = if matches!(selection, TableSelection::FromByte { .. }) {
+                    if entries.len() <= page {
+                        return None;
+                    }
+                    hit
+                } else {
+                    hit / page * page
+                };
                 return Some(clip(TableWindow::new(first, first.saturating_add(page))));
             }
         }
@@ -188,6 +237,22 @@ impl InspectOptions {
         self.arithmetic_focus = Some(focus.into());
         self.arithmetic_page_size = Some(nodes.max(1));
         self
+    }
+
+    /// Keep all enclosing tables open during an indexed lookup. A byte
+    /// request starts at the first row touching that byte so a page never
+    /// ends halfway through a set of densely packed codes in the byte.
+    pub fn with_table_page(self, focus: &InspectFocus, page_size: usize) -> Self {
+        match focus {
+            InspectFocus::Byte(byte) => {
+                self.with_table_selection(TableSelection::from_byte(*byte, page_size))
+            }
+            InspectFocus::TableRows(rows) => self.with_table_selections(
+                rows.iter()
+                    .map(|&target| TableSelection::Row { target, page_size }),
+            ),
+            InspectFocus::Group { .. } => self,
+        }
     }
 
     #[inline]

@@ -28,7 +28,7 @@ pub use bit_cursor::{
 };
 pub use byte_cursor::{ByteCursor, InspectByteReader, LengthPrefix};
 pub use options::{
-    DEFAULT_TABLE_INLINE_LIMIT, InspectFocus, InspectOptions, TableSelection, TableWindow,
+    DEFAULT_TABLE_INLINE_LIMIT, InspectFocus, InspectOptions, TableRow, TableSelection, TableWindow,
 };
 pub use text_cursor::{DelimitedFields, InspectTextReader, PlainTextReader, TextCursor};
 pub use tree::{
@@ -1601,6 +1601,41 @@ mod tests {
             assert_eq!(t.node_at_bit(BitPos::new(2, 1)), BitHit::Node(node.id));
             assert!(t.find_by_path("bits.entries[7].id").is_none());
         }
+        // Entries 9 and 10 share byte 2 across an aligned page boundary.
+        // Forward selection starts with 9 even though the first two bits
+        // are the tail of a field that began in the preceding byte.
+        let forward = run(
+            data.clone(),
+            small
+                .clone()
+                .with_table_selection(TableSelection::from_byte(2, 2)),
+        );
+        assert_eq!(forward.tree.omitted_entry_count(), 7);
+        for i in 5..14 {
+            assert_eq!(
+                forward
+                    .tree
+                    .find_by_path(&format!("bits.entries[{i}].id"))
+                    .is_some(),
+                (9..11).contains(&i),
+            );
+        }
+        let last = forward.tree.omitted_ranges()[1];
+        let row = last.omitted_table_row(12).unwrap();
+        assert!(last.omitted_table_row(10).is_none());
+        assert!(last.omitted_table_row(14).is_none());
+        let focus = crate::InspectFocus::TableRows([row].into());
+        let indexed = run(data.clone(), small.clone().with_table_page(&focus, 2));
+        assert!(indexed.tree.find_by_path("bits.entries[12].id").is_some());
+        assert!(indexed.tree.find_by_path("bits.entries[13].id").is_some());
+        assert_eq!(indexed.tree.omitted_entry_count(), 7);
+        let full = run(
+            data.clone(),
+            small
+                .clone()
+                .with_table_page(&crate::InspectFocus::Byte(3), 9),
+        );
+        assert_eq!(full.tree.omitted_entry_count(), 0);
         let mut bad = data.to_vec();
         bad[2] |= 1;
         let invalid = run(bad.into(), small.clone());
@@ -1680,6 +1715,21 @@ mod tests {
         let byte = TableSelection::window_at(0, TableWindow::new(0, 1));
         let bit = TableSelection::window_at_bit(BitPos::new(0, 4), TableWindow::new(2, 3));
         for (options, visible) in [
+            (
+                InspectOptions::default()
+                    .with_table_inline_limit(0)
+                    .with_table_page(
+                        &crate::InspectFocus::TableRows(
+                            [crate::TableRow {
+                                field: DemoTable::F.entries.descriptor(),
+                                index: 2,
+                            }]
+                            .into(),
+                        ),
+                        1,
+                    ),
+                [false, false, true, false],
+            ),
             (
                 InspectOptions::default()
                     .with_table_inline_limit(0)

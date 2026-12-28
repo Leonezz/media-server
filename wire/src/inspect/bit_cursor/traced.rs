@@ -659,7 +659,8 @@ impl<S: TracedBitSource + Clone> BitCursor for InspectBitReader<S> {
             .prepare_field_start(self.base_byte, self.builder.ebsp_escapes_mut());
         let entries = indices.start as usize..indices.end as usize;
         let limit = self.source.physical_byte_limit(self.base_byte);
-        let window = options.table_window(self.current_pos(), limit, entries, |byte| {
+        let desc = scope.scope_descriptor();
+        let window = options.table_window(desc, self.current_pos(), limit, entries, |byte| {
             let mut probe = Self::new_silent(self.source.clone(), self.base_byte);
             let mut escapes = Vec::new();
             let mut scratch = T::default();
@@ -687,7 +688,6 @@ impl<S: TracedBitSource + Clone> BitCursor for InspectBitReader<S> {
             }
             None
         });
-        let desc = scope.scope_descriptor();
         let end = indices.end;
         let Some(w) = window else {
             for index in indices {

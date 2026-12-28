@@ -279,7 +279,7 @@ impl FieldQuery {
             &view,
             region,
             inspect,
-            context.focus,
+            context.focus.clone(),
             cancelled,
         ) {
             Ok(page) => {

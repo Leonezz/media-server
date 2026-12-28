@@ -151,6 +151,25 @@ impl SyntaxNode {
         self.desc.role
     }
 
+    /// Only table scopes and stored entries represent row indices.
+    /// Arithmetic omissions count symbols and use transient descriptors.
+    pub fn omitted_table_row(&self, index: u32) -> Option<super::TableRow> {
+        let SyntaxValue::OmittedRange {
+            start_index,
+            end_index,
+            ..
+        } = self.value
+        else {
+            return None;
+        };
+        (matches!(self.role(), FieldRole::Scope | FieldRole::Stored)
+            && (start_index..end_index).contains(&index))
+        .then_some(super::TableRow {
+            field: self.desc,
+            index,
+        })
+    }
+
     /// Only a nonempty uninterpreted range makes coverage partial. An empty
     /// extension or a field that failed before reading any data owns no bits.
     #[inline]
