@@ -21,7 +21,7 @@ EXE = "yams-analyzer"
 RAV2D = HERE.parents[2] / "third_party/rav2d"
 DECODER_LICENSES = {
     "rav2d": RAV2D / "LICENSE",
-    "dav2d": RAV2D / "vendor/dav2d-asm/COPYING",
+    "dav2d": RAV2D / "LICENSE.dav2d",
 }
 
 
