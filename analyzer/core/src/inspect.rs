@@ -4,7 +4,7 @@ mod unit;
 use crate::{
     AnalysisSession, AnalyzerResult, ByteBacking, InspectTarget, LineageNode, PayloadKind,
 };
-pub use explanation::{CompositionClock, FieldExplanation, FieldMeasurement};
+pub use explanation::{CompositionClock, FieldExplanation, FieldMeasurement, LengthRead};
 use std::fmt::Write;
 use tokio_util::bytes::Bytes;
 pub use transport::TransportPayload;
@@ -558,6 +558,20 @@ impl InspectView {
     pub fn sample_at(&self, node: NodeId) -> Option<crate::FrameId> {
         self.expansion?.sample(self, node)
     }
+
+    /// Resolve the sample that owns this node, including the sample row itself.
+    /// A container packet may hold samples from several tracks.
+    pub fn enclosing_sample(&self, mut node: NodeId) -> Option<crate::FrameId> {
+        let expansion = self.expansion?;
+        for _ in 0..=self.tree.get(node)?.depth {
+            if let Some(frame) = expansion.sample(self, node) {
+                return Some(frame);
+            }
+            node = self.tree.get(node)?.parent?;
+        }
+        None
+    }
+
     pub fn table_scope(&self, node: NodeId) -> Option<NodeId> {
         self.expansion?.table_scope(self, node)
     }

@@ -77,7 +77,7 @@ impl Track {
         mut sample: Captured,
         location: SourceSpan,
         config: Arc<Eac3Config>,
-    ) -> AnalyzerResult<()> {
+    ) -> AnalyzerResult<FrameId> {
         let init = record.init;
         let track_id = record.source.track_id;
         let invalid = || AnalyzerError::InvalidSampleSource {
@@ -137,6 +137,6 @@ impl Track {
         if let Some((code, detail)) = diagnostic {
             inventory::issue(draft, packet, Some(id), code, detail);
         }
-        Ok(())
+        Ok(id)
     }
 }

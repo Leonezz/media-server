@@ -19,7 +19,7 @@ use rtp_formats::{
     codec::vvc::{RtpVvcFmtp, VvcDonMode, VvcPacketizer, VvcRtpPacket, VvcRtpPayload},
     errors::{ReassemblyError, RtpError},
     header::RtpHeaderBuilder,
-    packet::RtpTrivialPacket,
+    packet::{RtpTrivialPacket, sequencer::PacketOrigins},
     payload_types::RtpVideoCodec,
 };
 use sdp_formats::session::{SDPMediaType, Sdp};
@@ -240,6 +240,7 @@ fn three_vtm_aus_preserve_pts_and_nals_across_fragmentation_reordering_and_wrap(
     rx.set_timestamp_offset_ns(origin);
     let mut next_sequence = None;
     let mut rebased_seq = u16::MAX - 2;
+    let mut next_unit = 90_u64;
     let mut first_ts = None;
     for (i, au) in pictures.iter().enumerate() {
         let pts = [0, 33_333_333, 66_666_667][i];
@@ -252,6 +253,8 @@ fn three_vtm_aus_preserve_pts_and_nals_across_fragmentation_reordering_and_wrap(
         );
         let rebased_ts = (u32::MAX - 1_499).wrapping_add(ticks);
         let total = packets.len();
+        let expected: Vec<_> = (next_unit..next_unit + total as u64).collect();
+        next_unit += total as u64;
         let mut picture_ends = 0;
         for (index, packet) in packets.iter_mut().enumerate() {
             let h = &mut packet.header;
@@ -270,6 +273,7 @@ fn three_vtm_aus_preserve_pts_and_nals_across_fragmentation_reordering_and_wrap(
             let raw = packet.encode_to_bytes().unwrap();
             assert!(raw.len() <= MTU);
             *packet = RtpTrivialPacket::decode_exact(raw).unwrap();
+            packet.header.origins = PacketOrigins::single(expected[index]);
             if let VvcRtpPayload::Fragment(fu) = payload(packet)
                 && fu.picture_end
             {
@@ -293,6 +297,7 @@ fn three_vtm_aus_preserve_pts_and_nals_across_fragmentation_reordering_and_wrap(
             assert_eq!(out.inband_config_updated, i == 0);
             assert_eq!(out.frames.len(), if i == 0 { 2 } else { 1 });
             if i == 0 {
+                assert!(out.frames[0].origins.units().is_empty());
                 let MediaFrame::VideoConfig {
                     config,
                     timestamp_nano,
@@ -307,6 +312,7 @@ fn three_vtm_aus_preserve_pts_and_nals_across_fragmentation_reordering_and_wrap(
                 assert_eq!(*timestamp_nano, origin);
             }
             let item = out.frames.last().unwrap();
+            assert_eq!(item.origins.units(), expected.as_slice());
             assert_eq!(item.rtp_timestamp, Some(rebased_ts));
             assert_eq!(item.packet_timestamp, Some(rebased_ts));
             assert_eq!(item.frame.is_video_key_frame(), i == 0);
@@ -358,7 +364,7 @@ fn losing_a_middle_vcl_fragment_commits_neither_config_nor_clock_and_next_idr_re
         assert!(
             rx.push_rtp(now + GAP, missing.clone())
                 .unwrap()
-                .accepted_ssrc
+                .accepted_ssrc()
                 .is_none()
         );
         let frames = recovery
@@ -451,7 +457,7 @@ fn losing_an_aps_prefix_after_a_marker_requires_a_self_contained_idr() {
         assert!(
             rx.push_rtp(later, missing.clone())
                 .unwrap()
-                .accepted_ssrc
+                .accepted_ssrc()
                 .is_none()
         );
         let dependent = rx
@@ -559,11 +565,11 @@ fn a_new_ssrc_cannot_reuse_parameter_sets_from_the_previous_source() {
     assert_eq!(second.frames.len(), 1);
     let previous_pts = second.frames[0].frame.get_presentation_timestamp_ns();
     let missing_sets = rx.push_rtp(now, packet(8, 1, &pictures[1])).unwrap();
-    assert_eq!(missing_sets.accepted_ssrc, Some(8));
+    assert_eq!(missing_sets.accepted_ssrc(), Some(8));
     assert!(missing_sets.frames.is_empty() && !missing_sets.rejected_packets.is_empty());
     assert!(rx.last_dimensions().is_none());
     let late = rx.push_rtp(now, packet(7, 3, &pictures[2])).unwrap();
-    assert!(late.accepted_ssrc.is_none() && late.frames.is_empty());
+    assert!(late.accepted_ssrc().is_none() && late.frames.is_empty());
     let recovered = rx.push_rtp(now, packet(8, 2, &pictures[0])).unwrap();
     assert!(recovered.inband_config_updated);
     assert_eq!(recovered.frames.len(), 2);

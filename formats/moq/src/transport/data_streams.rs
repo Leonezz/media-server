@@ -634,24 +634,49 @@ fn take_object<T>(
 impl SubgroupObjectRecord {
     /// The first delta is absolute. Subsequent deltas count skipped Object IDs.
     pub fn object_id(&self, previous: Option<ObjectId>) -> MoqFormatResult<ObjectId> {
+        Self::resolve_object_id(self.object_id_delta, previous)
+    }
+
+    fn resolve_object_id(delta: u64, previous: Option<ObjectId>) -> MoqFormatResult<ObjectId> {
         let Some(ObjectId(base)) = previous else {
-            return Ok(ObjectId(self.object_id_delta));
+            return Ok(ObjectId(delta));
         };
         base.checked_add(1)
-            .and_then(|next| next.checked_add(self.object_id_delta))
+            .and_then(|next| next.checked_add(delta))
             .map(ObjectId)
-            .ok_or(MoqFormatError::DeltaEncodingOverflow {
-                base,
-                delta: self.object_id_delta,
-            })
+            .ok_or(MoqFormatError::DeltaEncodingOverflow { base, delta })
+    }
+
+    fn peek_header(has_properties: bool, buf: &[u8]) -> MoqFormatResult<Option<(u64, usize)>> {
+        let mut peek = ByteReader::from_slice(buf);
+        let Some(delta) = peek.try_read_vi64() else {
+            return Ok(None);
+        };
+        Ok(
+            peek_object_len(ObjectLayout::Subgroup, peek, buf.len(), has_properties)?
+                .map(|len| (delta, len)),
+        )
     }
 
     pub fn peek_frame_len_with(has_properties: bool, buf: &[u8]) -> MoqFormatResult<Option<usize>> {
-        let mut peek = ByteReader::from_slice(buf);
-        if peek.try_read_vi64().is_none() {
-            return Ok(None);
+        Ok(Self::peek_header(has_properties, buf)?.map(|(_, len)| len))
+    }
+
+    /// §3.1.4. Once a header identifies an incoming payload, the location
+    /// is known even though no complete record can be consumed yet. A
+    /// zero-length payload needs the entire status field before its header
+    /// is complete, so an end marker can never look like an incoming object.
+    pub fn pending_object_id(
+        has_properties: bool,
+        buf: &[u8],
+        previous: Option<ObjectId>,
+    ) -> MoqFormatResult<Option<ObjectId>> {
+        match Self::peek_header(has_properties, buf)? {
+            Some((delta, len)) if len > buf.len() => {
+                Self::resolve_object_id(delta, previous).map(Some)
+            }
+            _ => Ok(None),
         }
-        peek_object_len(ObjectLayout::Subgroup, peek, buf.len(), has_properties)
     }
 
     /// Non-blocking Subgroup Object parser for incremental stream buffers.

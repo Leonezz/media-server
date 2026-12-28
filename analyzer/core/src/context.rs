@@ -3,7 +3,7 @@
 //! or decides whether a protocol permits fallback.
 use std::ops::Range;
 
-use crate::{FrameId, SnapshotVec};
+use crate::{FrameId, PacketId, SnapshotVec, TrackId};
 use serde::Serialize;
 use wire_codec::FieldSpec;
 
@@ -50,15 +50,92 @@ impl LengthFailures {
     }
 }
 
+/// Non-temporal declarations are addressed by their containing packet,
+/// session track, and entry number from the original grammar.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize)]
+pub struct DescriptionId {
+    pub packet: PacketId,
+    pub track: TrackId,
+    pub entry: u32,
+}
+
+/// The media range covers the decoder configuration, not a fabricated
+/// frame or a field offset inferred from a later sample.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct WidthDeclaration {
+    pub id: DescriptionId,
+    pub field: &'static str,
+    pub media: Range<usize>,
+    pub width: u8,
+}
+
 /// Readers can opt into prefix-width provenance independently of decoder
 /// configuration. Successful reads occupy only the binding index.
 #[derive(Debug, Clone, Default)]
 pub struct FramingIndex {
     pub widths: StateHistory<u8>,
     failures: imbl::HashMap<FrameId, LengthFailures>,
+    descriptions: imbl::HashMap<DescriptionId, (WidthDeclaration, SnapshotVec<FrameId>)>,
 }
 
 impl FramingIndex {
+    /// Register once when the owning reader has validated the description.
+    /// Revisiting the same immutable description retains its earlier users.
+    pub fn define_width(
+        &mut self,
+        id: DescriptionId,
+        field: FieldSpec,
+        media: Range<usize>,
+        width: u8,
+    ) {
+        self.descriptions.entry(id).or_insert_with(|| {
+            (
+                WidthDeclaration {
+                    id,
+                    field: field.descriptor().key,
+                    media,
+                    width,
+                },
+                SnapshotVec::default(),
+            )
+        });
+    }
+
+    pub fn description(&self, id: DescriptionId) -> Option<&WidthDeclaration> {
+        self.descriptions
+            .get(&id)
+            .map(|(declaration, _)| declaration)
+    }
+
+    pub fn description_width(&self, id: DescriptionId) -> Option<u8> {
+        Some(self.description(id)?.width)
+    }
+
+    pub fn description_users(&self, id: DescriptionId) -> Option<&SnapshotVec<FrameId>> {
+        self.descriptions.get(&id).map(|(_, users)| users)
+    }
+
+    /// A sample explicitly names its description, which can be selected again
+    /// after a switch. No declaration order or decoder generation participates.
+    pub fn record_description_sample(
+        &mut self,
+        record: FrameId,
+        field: FieldSpec,
+        id: DescriptionId,
+        failures: LengthFailures,
+    ) {
+        let Some((declaration, users)) = self.descriptions.get_mut(&id) else {
+            return;
+        };
+        users.push(record);
+        let state = StateVersion {
+            value: declaration.width,
+            origin: StateOrigin::Description { id },
+            last_attempt: None,
+        };
+        self.record_sample(record, field, state, failures);
+    }
+
     pub fn record_sample(
         &mut self,
         record: FrameId,
@@ -82,6 +159,7 @@ impl FramingIndex {
 pub enum StateOrigin {
     Fallback,
     Declared { record: FrameId },
+    Description { id: DescriptionId },
 }
 
 /// The most recent attempt can be rejected while the previous value stays
@@ -119,8 +197,10 @@ pub struct StateChange<T> {
     /// that the corresponding field was even present.
     pub field: &'static str,
     pub decision: StateDecision,
-    pub before: StateVersion<T>,
-    pub after: StateVersion<T>,
+    /// No version exists before a first declaration without a fallback.
+    pub before: Option<StateVersion<T>>,
+    /// Some readers clear their active version on an invalid replacement.
+    pub after: Option<StateVersion<T>>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
@@ -171,28 +251,59 @@ impl<T: Copy + Eq> StateHistory<T> {
         state: &mut StateVersion<T>,
         accepted: Option<T>,
     ) {
-        let before = *state;
-        let decision = match accepted {
-            None => StateDecision::Rejected,
-            Some(value) => {
-                state.value = value;
-                state.origin = StateOrigin::Declared { record };
-                match before.origin {
-                    StateOrigin::Fallback => StateDecision::Declared,
-                    StateOrigin::Declared { .. } if before.value == value => {
-                        StateDecision::Repeated
-                    }
-                    StateOrigin::Declared { .. } => StateDecision::Replaced,
-                }
-            }
-        };
+        let before = Some(*state);
+        if let Some(value) = accepted {
+            state.value = value;
+            state.origin = StateOrigin::Declared { record };
+        }
         state.last_attempt = Some(record);
+        self.record_change(record, field, before, Some(*state), accepted);
+    }
+
+    /// Record a mandatory replacement. Unlike an optional update, rejection
+    /// leaves the reader without a usable value, even after a valid version.
+    pub fn replace(
+        &mut self,
+        record: FrameId,
+        field: FieldSpec,
+        state: &mut Option<StateVersion<T>>,
+        accepted: Option<T>,
+    ) {
+        let before = *state;
+        *state = accepted.map(|value| StateVersion {
+            value,
+            origin: StateOrigin::Declared { record },
+            last_attempt: Some(record),
+        });
+        self.record_change(record, field, before, *state, accepted);
+    }
+
+    fn record_change(
+        &mut self,
+        record: FrameId,
+        field: FieldSpec,
+        before: Option<StateVersion<T>>,
+        after: Option<StateVersion<T>>,
+        accepted: Option<T>,
+    ) {
+        let decision = match accepted {
+            Some(value) => match before {
+                None
+                | Some(StateVersion {
+                    origin: StateOrigin::Fallback,
+                    ..
+                }) => StateDecision::Declared,
+                Some(previous) if previous.value == value => StateDecision::Repeated,
+                Some(_) => StateDecision::Replaced,
+            },
+            None => StateDecision::Rejected,
+        };
         let change = StateChange {
             record,
             field: field.descriptor().key,
             decision,
             before,
-            after: *state,
+            after,
         };
         self.changes
             .insert(record, (change, SnapshotVec::default()));
@@ -236,7 +347,7 @@ impl<T: Copy + Eq> StateHistory<T> {
     pub(crate) fn declaration(&self, origin: StateOrigin) -> Option<&StateChange<T>> {
         match origin {
             StateOrigin::Declared { record } => self.change(record),
-            StateOrigin::Fallback => None,
+            StateOrigin::Fallback | StateOrigin::Description { .. } => None,
         }
     }
 
@@ -272,6 +383,33 @@ mod tests {
     #[wire_transient(input, local, doc = "Input declaring the configured value.")]
     #[wire_transient(consumer, local, doc = "Field using the active configuration.")]
     struct Example;
+
+    #[test]
+    fn mandatory_replacement_clears_the_version_and_preserves_past_consumers() {
+        let mut history = StateHistory::default();
+        let mut state = None;
+        let f = Example::F;
+        history.replace(FrameId(0), f.input, &mut state, Some(2u8));
+        assert!(history.change(FrameId(0)).unwrap().before.is_none());
+        history.bind(FrameId(1), f.consumer, state.unwrap());
+        history.replace(FrameId(2), f.input, &mut state, None);
+        let failure = history.change(FrameId(2)).unwrap();
+        assert_eq!(
+            failure.before.unwrap().origin,
+            StateOrigin::Declared { record: FrameId(0) }
+        );
+        assert!(state.is_none() && failure.after.is_none());
+        assert_eq!(failure.decision, StateDecision::Rejected);
+        history.replace(FrameId(3), f.input, &mut state, Some(2));
+        history.bind(FrameId(4), f.consumer, state.unwrap());
+        assert_eq!(
+            history.change(FrameId(3)).unwrap().decision,
+            StateDecision::Declared
+        );
+        assert_eq!(history.users(FrameId(0)).unwrap()[0], FrameId(1));
+        assert!(history.users(FrameId(2)).unwrap().is_empty());
+        assert_eq!(history.users(FrameId(3)).unwrap()[0], FrameId(4));
+    }
 
     #[test]
     fn interleaved_owners_and_rejected_updates_keep_exact_snapshot_links() {
