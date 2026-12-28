@@ -7,6 +7,7 @@ use std::{fmt, net::IpAddr};
 
 use codec_common::video::VideoCodecCommon;
 use rtp_formats::payload_types::{RtpAudioCodec, RtpCodec, RtpVideoCodec};
+use sdp_formats::errors::SDPError;
 use webrtc_formats::sdp_extension::{
     rfc8122::SetupRole,
     rfc8445::{Candidate, ScopedIceCredentials},
@@ -296,6 +297,21 @@ pub struct LocalIce {
 }
 
 impl LocalIce {
+    /// Resolve a peer's PATCH or restart response against the transport chosen
+    /// by offer/answer before installing candidates or changing ICE generation.
+    /// Session-only updates can omit MID on this single transport.
+    pub fn parse_remote_fragment(&self, body: &str) -> Result<TrickleIceSdpFrag, SDPError> {
+        let fragment = TrickleIceSdpFrag::parse(body)?;
+        if fragment
+            .mid
+            .as_ref()
+            .is_some_and(|mid| mid != &self.bundle_tag)
+        {
+            return Err(SDPError::InvalidAttributeExtension("mid"));
+        }
+        Ok(fragment)
+    }
+
     /// RFC 9725 §4.3.2: new candidates for the selected BUNDLE transport.
     pub fn trickle_fragment(
         &self,

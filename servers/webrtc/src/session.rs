@@ -23,7 +23,6 @@ use stream_center::{
     gop::MediaFrame,
 };
 use tokio::{net::UdpSocket, sync::mpsc, time};
-use tokio_util::bytes::Bytes;
 use yams_diagnostics::{
     Diagnostic, FailureCount, Reason, ResultExt, frame, log_failure, reason, with_context,
 };
@@ -36,7 +35,9 @@ use crate::{
     obs::WebRtcSessionObs,
     transport::TransportId,
 };
-use webrtc_transport::{BoundUdpSockets, IceTunnelEvent, IceTunnelPool, WriteError, WriteQueue};
+use webrtc_transport::{
+    BoundUdpSockets, IceTunnelEvent, IceTunnelPool, TcpSend, TcpWrite, WriteError, WriteQueue,
+};
 
 mod answer;
 mod diagnostics;
@@ -50,7 +51,7 @@ use selection::LayerSelections;
 pub struct IncomingPacket {
     pub transport_id: TransportId,
     pub src_addr: SocketAddr,
-    pub tcp_tx: Option<mpsc::Sender<Bytes>>,
+    pub tcp_tx: Option<mpsc::Sender<TcpWrite>>,
     pub data: Vec<u8>,
 }
 
@@ -245,7 +246,7 @@ pub struct WebRtcSession {
     turn_udp_v6: Option<Arc<UdpSocket>>,
     ice_tls: yams_net::tls::ClientTlsConfig,
     tunnels: IceTunnelPool,
-    tcp_senders: HashMap<u64, mpsc::Sender<Bytes>>,
+    tcp_senders: HashMap<u64, mpsc::Sender<TcpWrite>>,
     notify_tx: mpsc::Sender<SessionNotify>,
     cmd_rx: mpsc::Receiver<SessionCommand>,
     stream_handle: StreamHandle,
@@ -458,8 +459,15 @@ impl WebRtcSession {
                     answer.take().expect("validation has a pending answer").complete(&mut self, result);
                 }
                 result = outbound.flush_one() => {
-                    if let Some(packet) = outbound.take_sent_rtp() { self.engine.record_sent_rtp(&packet, Instant::now()); }
-                    if let Err(error) = self.check_write(&mut outbound, result) {
+                    if let Some((packet, at)) = outbound.take_sent_rtp() { self.engine.record_sent_rtp(&packet, at); }
+                    // flush_one already retires unselected failures. A failed
+                    // receipt on the selected writer can arrive before the
+                    // writer drops its receiver. Do not mask it as a stale probe.
+                    let result = match self.engine.selected_transport() {
+                        Some(TransportId::Tcp(_)) => result,
+                        _ => self.check_write(&mut outbound, result),
+                    };
+                    if let Err(error) = result {
                         break Some(SessionFailure::Write(error).report(&self.session_id));
                     }
                 }
@@ -591,6 +599,9 @@ impl WebRtcSession {
             }
         };
 
+        outbound.record_completed_tcp(|packet, at| self.engine.record_sent_rtp(packet, at));
+        drop(outbound);
+        self.tcp_senders.clear();
         self.reject_commands();
         let closed = || WebRtcSignalingError::NotFound("session closed".into());
         selections.fail_all(closed);
@@ -632,12 +643,20 @@ impl WebRtcSession {
     ) -> Result<(), SessionFailure> {
         const TIMEOUT_MS: u64 = 500;
         time::timeout(std::time::Duration::from_millis(TIMEOUT_MS), async {
-            if matches!(route.0, TransportId::IceTunnel(_)) {
+            if matches!(route.0, TransportId::IceTunnel(_) | TransportId::Tcp(_)) {
                 // The first successful RTP write can make the first SR due
                 // during EOF. Send it before queuing the DTLS close alert.
-                self.tunnels
-                    .drain(|packet, at| self.engine.record_sent_rtp(packet, at))
-                    .await?;
+                if matches!(route.0, TransportId::Tcp(_)) {
+                    outbound
+                        .finish(Some(route), |packet, at| {
+                            self.engine.record_sent_rtp(packet, at)
+                        })
+                        .await?;
+                } else {
+                    self.tunnels
+                        .drain(|packet, at| self.engine.record_sent_rtp(packet, at))
+                        .await?;
+                }
                 let now = Instant::now();
                 if self.engine.poll_timeout().is_some_and(|due| due <= now) {
                     self.drive_timers(now);
@@ -655,7 +674,11 @@ impl WebRtcSession {
             self.tunnels
                 .drain(|packet, at| self.engine.record_sent_rtp(packet, at))
                 .await?;
-            outbound.finish(Some(route)).await?;
+            outbound
+                .finish(Some(route), |packet, at| {
+                    self.engine.record_sent_rtp(packet, at)
+                })
+                .await?;
             Ok(())
         })
         .await
@@ -857,7 +880,11 @@ impl WebRtcSession {
                 err,
             );
         }
-        outbound.select(self.engine.selected_transport());
+        outbound.select(
+            self.engine.selected_transport(),
+            self.engine.ice().restart_count(),
+        );
+        outbound.record_completed_tcp(|packet, at| self.engine.record_sent_rtp(packet, at));
         self.tunnels.select(self.engine.ice().selected_route())?;
         while let Some(tx) = self.engine.pop_transmit() {
             match tx.transport_id {
@@ -866,14 +893,14 @@ impl WebRtcSession {
                         .tcp_senders
                         .get(&id)
                         .ok_or(WriteError::Closed)
-                        .and_then(|sender| outbound.send_tcp(id, sender, tx.bytes, tx.is_media));
+                        .and_then(|sender| {
+                            outbound.send_tcp(id, sender, tx.bytes, tx.is_media, tx.history)
+                        });
                     match sent {
-                        Ok(true) => {
-                            if let Some(packet) = tx.history {
-                                self.engine.record_sent_rtp(&packet, Instant::now());
-                            }
+                        Ok(TcpSend::Queued) => {}
+                        Ok(TcpSend::Dropped(history)) => {
+                            self.engine.on_tcp_media_dropped(history.as_deref())
                         }
-                        Ok(false) => self.engine.on_tcp_media_dropped(tx.history.as_deref()),
                         Err(error) => self.check_write(outbound, Err(error))?,
                     }
                 }
@@ -891,8 +918,8 @@ impl WebRtcSession {
                     };
                     if let Some(socket) = socket {
                         outbound.send_udp(socket, tx.dst, tx.bytes, tx.is_media, tx.history)?;
-                        if let Some(packet) = outbound.take_sent_rtp() {
-                            self.engine.record_sent_rtp(&packet, Instant::now());
+                        if let Some((packet, at)) = outbound.take_sent_rtp() {
+                            self.engine.record_sent_rtp(&packet, at);
                         }
                     }
                 }

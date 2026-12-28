@@ -209,13 +209,18 @@ impl Transport {
             }
             // A worker may have queued the final frames before EOF. Only
             // its ordered close notice or an actual failed write ends a path.
-            result = self.tcp.receive(engine) => return result,
+            result = self.tcp.receive(engine) => {
+                if result.is_err() {
+                    self.outbound.record_completed_tcp(|packet, at| engine.record_sent_rtp(packet, at));
+                }
+                return result;
+            }
             result = before_udp_retirement(until, self.outbound.flush_one()) => {
                 let Some(result) = result else {
                     self.retire_previous();
                     return Ok(());
                 };
-                if let Some(packet) = self.outbound.take_sent_rtp() { engine.record_sent_rtp(&packet, tokio::time::Instant::now().into_std()); }
+                if let Some((packet, at)) = self.outbound.take_sent_rtp() { engine.record_sent_rtp(&packet, at); }
                 return self.check_write(result, selected_path(engine));
             },
         };
@@ -235,15 +240,19 @@ impl Transport {
         engine: &mut WebRtcClientEngine<T>,
     ) -> WebRtcClientResult<()> {
         self.expire_previous();
-        self.outbound.select(selected_path(engine));
+        self.outbound
+            .select(selected_path(engine), engine.ice().restart_count());
+        self.outbound
+            .record_completed_tcp(|packet, at| engine.record_sent_rtp(packet, at));
         self.tunnels
             .select(engine.ice().selected_route())
             .ctx(WebRtcClientError::Write, |e| {
                 frame!("webrtc.tunnel.select").with_reason(e.diagnostic())
             })?;
         while let Some(packet) = engine.pop_transmit() {
-            if let Some(sent) = self.send(packet, selected_path(engine))? {
-                engine.record_sent_rtp(&sent, tokio::time::Instant::now().into_std());
+            self.send(packet, selected_path(engine))?;
+            if let Some((sent, at)) = self.outbound.take_sent_rtp() {
+                engine.record_sent_rtp(&sent, at);
             }
         }
         Ok(())
@@ -253,7 +262,7 @@ impl Transport {
         &mut self,
         packet: ClientTransmit,
         selected: Option<TransportId>,
-    ) -> WebRtcClientResult<Option<Box<rtp_formats::packet::RtpTrivialPacket>>> {
+    ) -> WebRtcClientResult<()> {
         let ClientTransmit {
             transport_id,
             udp_source_port,
@@ -289,7 +298,7 @@ impl Transport {
                 // write, without rerouting it or acknowledging RTP history.
                 if udp.is_none() && udp_source_port.is_some() && self.current.is_some() {
                     self.report_retired(1);
-                    return Ok(None);
+                    return Ok(());
                 }
                 if let Some(sock) = udp.and_then(|u| u.sockets.socket_for(dst)) {
                     self.outbound
@@ -302,7 +311,7 @@ impl Transport {
                             )
                             .with_reason(e.diagnostic())
                         })?;
-                    return Ok(self.outbound.take_sent_rtp());
+                    return Ok(());
                 }
                 if is_media {
                     return Err(WebRtcClientError::Protocol(
@@ -311,19 +320,20 @@ impl Transport {
                 }
             }
             TransportId::Tcp(conn_id) => {
-                let result = self
-                    .tcp
-                    .sender(conn_id)
-                    .ok_or(WriteError::Closed)
-                    .and_then(|sender| self.outbound.send_tcp(conn_id, sender, bytes, is_media));
-                match result {
-                    Ok(true) => return Ok(history),
-                    Ok(false) => {} // Shared queue already counted this drop.
-                    Err(error) => self.check_write(Err(error), selected)?,
+                let result =
+                    self.tcp
+                        .sender(conn_id)
+                        .ok_or(WriteError::Closed)
+                        .and_then(|sender| {
+                            self.outbound
+                                .send_tcp(conn_id, sender, bytes, is_media, history)
+                        });
+                if let Err(error) = result {
+                    self.check_write(Err(error), selected)?;
                 }
             }
         }
-        Ok(None)
+        Ok(())
     }
 
     fn check_write(
@@ -341,7 +351,7 @@ impl Transport {
 
     fn check_tcp(&mut self, selected: Option<TransportId>) -> WebRtcClientResult<()> {
         self.outbound
-            .reconcile_tcp(selected, |id| self.tcp.sender(id).is_some())
+            .reconcile_tcp(selected, |id| self.tcp.owns(id))
             .ctx(WebRtcClientError::Write, |e| {
                 frame!("webrtc.reconcile_tcp").with_reason(e.diagnostic())
             })
@@ -352,8 +362,17 @@ impl Transport {
         engine: &mut WebRtcClientEngine<T>,
     ) -> WebRtcClientResult<()> {
         let route = engine.ice().selected_route();
-        if matches!(route, Some((TransportId::IceTunnel(_), _))) {
-            self.drain_tunnel(engine).await?;
+        self.tcp.stop_reading();
+        if matches!(
+            route,
+            Some((TransportId::IceTunnel(_) | TransportId::Tcp(_), _))
+        ) {
+            if matches!(route, Some((TransportId::Tcp(_), _))) {
+                self.drain_writes(route, |packet, at| engine.record_sent_rtp(packet, at))
+                    .await?;
+            } else {
+                self.drain_tunnel(engine).await?;
+            }
             // A one-frame publisher may reach EOF before the first write
             // completes. Its first SR still belongs before transport shutdown.
             if engine.send_due_rtcp(tokio::time::Instant::now().into_std())? {
@@ -361,7 +380,14 @@ impl Transport {
                 self.drain_tunnel(engine).await?;
             }
         }
-        self.finish(route).await
+        self.drain_writes(route, |packet, at| engine.record_sent_rtp(packet, at))
+            .await?;
+        self.tcp
+            .finish(route.map(|(id, _)| id))
+            .await
+            .ctx(WebRtcClientError::Write, |e| {
+                frame!("webrtc.tcp.finish").with_reason(e.diagnostic())
+            })
     }
 
     async fn drain_tunnel<T: WireTap>(
@@ -376,27 +402,35 @@ impl Transport {
             })
     }
 
-    async fn finish(&mut self, route: Option<(TransportId, SocketAddr)>) -> WebRtcClientResult<()> {
-        self.tcp.stop_reading();
+    async fn drain_writes(
+        &mut self,
+        route: Option<(TransportId, SocketAddr)>,
+        mut record: impl FnMut(&rtp_formats::packet::RtpTrivialPacket, Instant),
+    ) -> WebRtcClientResult<()> {
         self.expire_previous();
         let until = self.previous.as_ref().map(|old| old.until);
-        let drained = match before_udp_retirement(until, self.outbound.finish(route)).await {
-            Some(result) => result,
-            None => {
-                self.retire_previous();
-                self.outbound.finish(route).await
-            }
-        };
+        let drained =
+            match before_udp_retirement(until, self.outbound.finish(route, &mut record)).await {
+                Some(result) => result,
+                None => {
+                    self.retire_previous();
+                    self.outbound.finish(route, record).await
+                }
+            };
         self.retire_previous();
+        if matches!(drained, Err(WriteError::Closed)) {
+            // A dropped receipt signals failure. The worker owns the original
+            // I/O error and the exact cursor reached before it failed.
+            self.tcp
+                .finish(route.map(|(id, _)| id))
+                .await
+                .ctx(WebRtcClientError::Write, |e| {
+                    frame!("webrtc.tcp.finish").with_reason(e.diagnostic())
+                })?;
+        }
         drained.ctx(WebRtcClientError::Write, |e| {
             frame!("webrtc.drain").with_reason(e.diagnostic())
-        })?;
-        self.tcp
-            .finish(route.map(|(id, _)| id))
-            .await
-            .ctx(WebRtcClientError::Write, |e| {
-                frame!("webrtc.tcp.finish").with_reason(e.diagnostic())
-            })
+        })
     }
 }
 
@@ -593,10 +627,12 @@ mod tests {
             bytes: Bytes::from_static(b"check"),
         };
         let (tx, rx) = mpsc::channel(1);
-        tx.try_send(Bytes::new()).unwrap();
+        WriteQueue::default()
+            .send_tcp(7, &tx, Bytes::new(), false, None)
+            .unwrap();
         transport
             .outbound
-            .send_tcp(7, &tx, check().bytes, false)
+            .send_tcp(7, &tx, check().bytes, false, None)
             .unwrap();
         drop(rx);
         assert!(!transport.outbound.is_empty());
@@ -624,7 +660,9 @@ mod tests {
         let (old, closed) = mpsc::channel(1);
         let (live, mut rx) = mpsc::channel(1);
         for sender in [&old, &live] {
-            sender.try_send(Bytes::new()).unwrap();
+            WriteQueue::default()
+                .send_tcp(1, sender, Bytes::new(), false, None)
+                .unwrap();
             transport
                 .outbound
                 .send_tcp(
@@ -632,20 +670,21 @@ mod tests {
                     sender,
                     Bytes::from_static(b"tail"),
                     false,
+                    None,
                 )
                 .unwrap();
         }
         drop(closed);
         let start = tokio::time::Instant::now();
         transport
-            .finish(Some((
-                TransportId::UdpV4,
-                "127.0.0.1:8000".parse().unwrap(),
-            )))
+            .drain_writes(
+                Some((TransportId::UdpV4, "127.0.0.1:8000".parse().unwrap())),
+                |_, _| unreachable!(),
+            )
             .await
             .unwrap();
         assert_eq!(start.elapsed(), Duration::ZERO);
-        assert_eq!(rx.try_recv().unwrap(), Bytes::new());
+        assert!(rx.try_recv().unwrap().bytes().is_empty());
         assert!(rx.try_recv().is_err());
         assert!(transport.outbound.is_empty());
     }

@@ -9,7 +9,7 @@ use crate::{
     dtls::DtlsSession,
     negotiate::{NegotiatedSession, SessionRole, apply_whep_answer},
 };
-use webrtc_formats::sdp_extension::{rfc8122::SetupRole, rfc8840::TrickleIceSdpFrag};
+use webrtc_formats::sdp_extension::rfc8122::SetupRole;
 
 use super::{TransportInput, WebRtcPeerEngine, WebRtcPeerEvent, tracks};
 
@@ -69,7 +69,10 @@ impl WebRtcPeerEngine {
         body: &str,
         authorize_restart: impl FnOnce() -> Result<(), WebRtcSignalingError>,
     ) -> Result<WebRtcPatchSessionResponse, WebRtcSignalingError> {
-        let frag = TrickleIceSdpFrag::parse(body)
+        let frag = self
+            .negotiated
+            .local_ice
+            .parse_remote_fragment(body)
             .ctx(WebRtcSignalingError::InvalidDescription, |e| {
                 frame!("ice.trickle", bytes = body.len()).with_reason(e.diagnostic())
             })?;

@@ -37,8 +37,15 @@ pub struct IceRestartAttributes {
     pub ice_pacing: Option<IcePacing>,
 }
 
+/// One BUNDLE transport as used by WHIP and WHEP. RFC 8840 also defines
+/// multi-section fragments, which cannot be flattened into this profile.
 #[derive(Clone, Default, PartialEq, Eq, WireSchema)]
-#[wire(name = "trickle_ice_sdpfrag", spec = media_standards::RFC8840, syntax = "9.2")]
+#[wire(
+    name = "trickle_ice_sdpfrag",
+    spec = media_standards::RFC8840,
+    syntax = "9.2",
+    reference(spec = media_standards::RFC9725, role = semantics, clause = "4.3.2")
+)]
 #[wire_scope(
     line,
     doc = "Single non-empty line within the trickle ICE SDP fragment."
@@ -47,13 +54,13 @@ pub struct IceRestartAttributes {
     whitespace,
     doc = "Leading or trailing linear whitespace surrounding a line or attribute value."
 )]
-#[wire_transient(
+#[wire_opaque(
     media_line,
-    doc = "Media description line identifying the media section for subsequent candidate attributes."
+    doc = "Pseudo m-line delimiting the single transport. Its placeholder formats do not renegotiate media."
 )]
-#[wire_transient(
+#[wire_opaque(
     connection_line,
-    doc = "Connection data line included in an SDP fragment media section."
+    doc = "Connection placeholder ignored for ICE candidate selection."
 )]
 #[wire_transient(
     attr_prefix,
@@ -72,9 +79,9 @@ pub struct IceRestartAttributes {
     end_of_candidates,
     doc = "Attribute signaling that ICE candidate gathering has completed."
 )]
-#[wire_transient(
+#[wire_opaque(
     unknown_attr,
-    doc = "Unrecognized attribute or fragment line preserved verbatim."
+    doc = "Unrecognized extension outside the single-transport ICE profile."
 )]
 pub struct TrickleIceSdpFrag {
     /// The three attributes have independent, potentially non-contiguous lines.
@@ -138,8 +145,15 @@ impl TextInspect for TrickleIceSdpFrag {
                     lc.record_str(f.whitespace, &raw_line[..lead_len]);
                 }
                 if line.starts_with("m=") {
-                    lc.record_str_indexed(f.media_line, media_idx, line);
-                    media_idx = media_idx.saturating_add(1);
+                    lc.try_map_str_indexed(f.media_line, media_idx, line, |s| {
+                        if media_idx != 0 || frag.mid.is_some() {
+                            return Err(SDPError::InvalidPayload(
+                                "expected one BUNDLE transport in ICE fragment",
+                            ));
+                        }
+                        Ok(s)
+                    })?;
+                    media_idx += 1;
                 } else if line.starts_with("c=") {
                     lc.record_str_indexed(f.connection_line, conn_idx, line);
                     conn_idx = conn_idx.saturating_add(1);
@@ -239,6 +253,8 @@ impl TextInspect for TrickleIceSdpFrag {
                                     lc.try_map_redacted_str_indexed(field, *index, v, |s| {
                                         if s.is_empty() {
                                             Err(SDPError::MissingAttributeValue(attr_name))
+                                        } else if slot.is_some() {
+                                            Err(SDPError::InvalidAttributeExtension(attr_name))
                                         } else {
                                             Ok(s.to_owned())
                                         }
@@ -247,7 +263,7 @@ impl TextInspect for TrickleIceSdpFrag {
                                     lc.record_str(f.whitespace, &val[v_end..]);
                                 }
                                 *index = index.saturating_add(1);
-                                slot.get_or_insert(value);
+                                *slot = Some(value);
                             }
                             "mid" => {
                                 let v_start = val.len() - val.trim_start().len();
@@ -259,6 +275,8 @@ impl TextInspect for TrickleIceSdpFrag {
                                 lc.try_map_str_indexed(f.mid, mid_idx, v, |s| {
                                     if s.is_empty() {
                                         Err(SDPError::MissingAttributeValue("mid"))
+                                    } else if frag.mid.is_some() {
+                                        Err(SDPError::InvalidAttributeExtension("mid"))
                                     } else {
                                         Ok(s)
                                     }
@@ -267,9 +285,7 @@ impl TextInspect for TrickleIceSdpFrag {
                                     lc.record_str(f.whitespace, &val[v_end..]);
                                 }
                                 mid_idx = mid_idx.saturating_add(1);
-                                if frag.mid.is_none() {
-                                    frag.mid = Some(v.to_owned());
-                                }
+                                frag.mid = Some(v.to_owned());
                             }
                             "candidate" => {
                                 let cand = lc.scope_str_indexed(
@@ -286,17 +302,24 @@ impl TextInspect for TrickleIceSdpFrag {
                                 unknown_idx = unknown_idx.saturating_add(1);
                             }
                         }
-                    } else if attr == "mid" {
+                    } else if attr == Candidate::attr_name() {
                         lc.record_str(f.attr_name, attr);
-                        return lc.try_map_str(f.mid, &attr[attr.len()..], |_| {
-                            Err(SDPError::MissingAttributeValue("mid"))
-                        });
-                    } else if attr == IceOptions::attr_name() || attr == IcePacing::attr_name() {
-                        let (field, name) = if attr == IceOptions::attr_name() {
-                            (ice.ice_options, IceOptions::attr_name())
-                        } else {
-                            (ice.ice_pacing, IcePacing::attr_name())
-                        };
+                        return lc.scope_str_indexed(
+                            f.candidate,
+                            cand_idx,
+                            &attr[attr.len()..],
+                            |_| Err(SDPError::MissingAttributeValue(Candidate::attr_name())),
+                        );
+                    } else if let Some((field, name)) = [
+                        (f.mid, "mid"),
+                        (credentials.ice_ufrag, IceUfrag::attr_name()),
+                        (credentials.ice_pwd, IcePwd::attr_name()),
+                        (ice.ice_options, IceOptions::attr_name()),
+                        (ice.ice_pacing, IcePacing::attr_name()),
+                    ]
+                    .into_iter()
+                    .find(|(_, name)| *name == attr)
+                    {
                         lc.record_str(f.attr_name, attr);
                         return lc.try_map_str(field, &attr[attr.len()..], |_| {
                             Err(SDPError::MissingAttributeValue(name))
@@ -395,7 +418,15 @@ mod tests {
     #[test]
     fn fragment_known_attributes_require_their_declared_form() {
         let media = "m=audio 9 RTP/AVP 0\r\n";
-        for attr in ["mid:", "mid", "end-of-candidates:", "end-of-candidates:1"] {
+        for attr in [
+            "mid:",
+            "mid",
+            "ice-ufrag",
+            "ice-pwd",
+            "candidate",
+            "end-of-candidates:",
+            "end-of-candidates:1",
+        ] {
             let raw = format!("{media}a={attr}\r\na=mid:later\r\n");
             let report = TrickleIceSdpFrag::inspect_text(&raw);
             let err = TrickleIceSdpFrag::parse(&raw).unwrap_err();
@@ -417,6 +448,42 @@ mod tests {
 
     const SESSION_PAIR: &str = "a=ice-ufrag:sess\r\na=ice-pwd:sessionPassword1234567890\r\n";
     const MEDIA_PAIR: &str = "a=ice-ufrag:media\r\na=ice-pwd:mediaPassword1234567890\r\n";
+
+    #[test]
+    fn credential_scope_never_combines_different_sections_or_repeated_attributes() {
+        let media = "m=audio 9 RTP/AVP 0\r\na=mid:aud\r\na=ice-ufrag:override\r\n";
+        let next = "m=video 9 RTP/AVP 96";
+        for (before, bad, after, field) in [
+            (
+                media,
+                next,
+                "a=mid:vid\r\na=ice-pwd:otherSecret\r\n",
+                "media_line",
+            ),
+            (media, "a=mid:vid", "", "mid"),
+            (media, "a=mid:aud", "", "mid"),
+            (media, "a=ice-ufrag:override", "", "ice_ufrag"),
+            ("", "a=ice-ufrag:second", "", "ice_ufrag"),
+            ("", "a=ice-pwd:otherSecret", "", "ice_pwd"),
+        ] {
+            let raw = format!("{SESSION_PAIR}{before}{bad}\r\n{after}");
+            let error = TrickleIceSdpFrag::parse(&raw).unwrap_err();
+            let report = TrickleIceSdpFrag::inspect_text(&raw);
+            assert_eq!(error.to_string(), report.parsed.unwrap_err().to_string());
+            let [diagnostic] = report.tree.diagnostics.as_slice() else {
+                panic!("expected one failure at {field}");
+            };
+            let node = report.tree.get(diagnostic.node_id).unwrap();
+            let end = SESSION_PAIR.len() + before.len() + bad.len();
+            let width = bad.split_once(':').map_or(bad, |(_, v)| v).len();
+            assert_eq!(node.name(), field);
+            assert_eq!(node.status, NodeStatus::Invalid);
+            assert_eq!(node.span.byte_range(), end - width..end);
+            assert_eq!(diagnostic.span, node.span);
+            assert!(report.tree.find_by_path("line[1].ice_pwd[0]").is_some());
+            assert!(!format!("{error:?} {diagnostic:?}").contains("otherSecret"));
+        }
+    }
 
     fn check_credential_scope(session: &str, media: &str, ufrag: Option<&str>, pwd: Option<&str>) {
         let raw = format!(

@@ -415,13 +415,14 @@ impl<T: WireTap> WebRtcClientEngine<T> {
         now: Instant,
         sdpfrag_body: &str,
     ) -> WebRtcClientResult<()> {
-        let frag = TrickleIceSdpFrag::parse(sdpfrag_body).ctx(
-            WebRtcClientError::InvalidIceRestartFragment,
-            |e| {
+        let frag = self
+            .negotiated
+            .local_ice
+            .parse_remote_fragment(sdpfrag_body)
+            .ctx(WebRtcClientError::InvalidIceRestartFragment, |e| {
                 frame!("ice.restart_response", bytes = sdpfrag_body.len())
                     .with_reason(e.diagnostic())
-            },
-        )?;
+            })?;
         let credentials = frag.credentials.into_effective();
         let new_rem_ufrag = credentials.ice_ufrag.ok_or_else(|| {
             WebRtcClientError::Protocol("ICE restart response missing a=ice-ufrag".into())
@@ -811,6 +812,20 @@ impl<T: WireTap> WebRtcClientEngine<T> {
             self.drain_sctp_outbound(now)?;
         }
         Ok(())
+    }
+
+    /// HTTP and socket errors can end playback before a transport close
+    /// event. Only complete access units preceding any gap may be delivered.
+    pub(crate) fn take_playout_prefix(&mut self) -> VecDeque<SequencedMediaFrame> {
+        self.playout.finish(&mut self.events);
+        self.events
+            .drain(..)
+            .take_while(|event| !matches!(event, WebRtcClientEvent::RtpDiscontinuity { .. }))
+            .filter_map(|event| match event {
+                WebRtcClientEvent::MediaFrame(item) => Some(*item),
+                _ => None,
+            })
+            .collect()
     }
 
     fn on_transport_closed(&mut self, now: Instant, reason: CloseReason) {

@@ -6,7 +6,10 @@ use super::session::{Media, MediaAction};
 use crate::{engine::WebRtcClientEvent, errors::WebRtcClientResult};
 use client_utils::{
     errors::ClientUtilsResult,
-    sink::{DeliveryDriver, DeliveryProgress, FrameSink, PlaybackTracks, SessionOptions},
+    sink::{
+        DeliveryDriver, DeliveryProgress, FrameSink, PlaybackTracks, SequencedMediaFrame,
+        SessionOptions,
+    },
     tap::WireTap,
 };
 
@@ -49,8 +52,11 @@ impl<S: FrameSink, T: WireTap> Media for DeliveryDriver<S, T> {
             DeliveryProgress::RequestKeyframe => MediaAction::RequestKeyFrame,
         })
     }
-    async fn finish(&mut self) -> ClientUtilsResult<()> {
-        self.drain(false).await
+    async fn finish(
+        &mut self,
+        prefix: std::collections::VecDeque<SequencedMediaFrame>,
+    ) -> ClientUtilsResult<()> {
+        self.drain_with_prefix(false, prefix).await
     }
     fn settle_delivery(&mut self) -> ClientUtilsResult<()> {
         self.flush_ready()
@@ -172,7 +178,7 @@ async fn live_header_replay_keeps_frame_identity_and_starts_a_new_submission() {
             },
         ))
         .unwrap();
-    playback.finish().await.unwrap();
+    playback.finish(Default::default()).await.unwrap();
 
     // Exceed the two-frame budget with media only. Recovery prepends the
     // retained metadata to the last audio frame without a second offer.
@@ -194,7 +200,7 @@ async fn live_header_replay_keeps_frame_identity_and_starts_a_new_submission() {
             ))
             .unwrap();
     }
-    playback.finish().await.unwrap();
+    playback.finish(Default::default()).await.unwrap();
     assert_eq!(playback.frames_delivered(), 3);
     for expected in [41, 41, 44] {
         assert_eq!(received.try_recv().unwrap().frame_seq, expected);

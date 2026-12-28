@@ -22,14 +22,10 @@ use tokio::{
     sync::mpsc,
     time,
 };
-use tokio_util::{
-    bytes::{Bytes, BytesMut},
-    codec::{Encoder, FramedRead},
-    task::AbortOnDropHandle,
-};
+use tokio_util::{bytes::Bytes, codec::FramedRead, task::AbortOnDropHandle};
 use webrtc_formats::sdp_extension::rfc8445::Candidate;
 use webrtc_proto::transport::TransportId;
-use webrtc_transport::WriteError;
+use webrtc_transport::{TCP_QUEUE_CAP, TcpWrite, TcpWriter, WriteError};
 use wire_codec::rfc4571::Rfc4571Framed;
 use yams_diagnostics::{Diagnostic, FailureCount, ResultExt, frame, log_failure, reason};
 
@@ -39,12 +35,11 @@ use crate::{
     errors::{WebRtcClientError, WebRtcClientResult},
 };
 
-const QUEUE_CAP: usize = 256;
 const UDP_HEAD_START: Duration = Duration::from_millis(300);
 
 struct Connection {
     peer: SocketAddr,
-    outbound: mpsc::Sender<Bytes>,
+    outbound: mpsc::Sender<TcpWrite>,
     worker: AbortOnDropHandle<Result<(), WriteError>>,
 }
 
@@ -70,7 +65,7 @@ pub(super) struct Tcp {
 
 impl Tcp {
     pub(super) fn new(write_timeout: Duration) -> Self {
-        let (tx, rx) = mpsc::channel(QUEUE_CAP);
+        let (tx, rx) = mpsc::channel(TCP_QUEUE_CAP);
         Self {
             connections: HashMap::new(),
             next_id: 1,
@@ -251,7 +246,7 @@ impl Tcp {
     }
 
     fn attach(&mut self, id: u64, peer: SocketAddr, stream: TcpStream) {
-        let (outbound, rx) = mpsc::channel(QUEUE_CAP);
+        let (outbound, rx) = mpsc::channel(TCP_QUEUE_CAP);
         let worker = AbortOnDropHandle::new(tokio::spawn(forward(
             stream,
             id,
@@ -271,11 +266,17 @@ impl Tcp {
         );
     }
 
-    pub(super) fn sender(&self, id: u64) -> Option<&mpsc::Sender<Bytes>> {
+    pub(super) fn sender(&self, id: u64) -> Option<&mpsc::Sender<TcpWrite>> {
         self.connections
             .get(&id)
             .map(|c| &c.outbound)
             .filter(|tx| !tx.is_closed())
+    }
+
+    /// Even after its sender closes, the connection owns the ordered close
+    /// notice and the worker's actual I/O failure until we join it.
+    pub(super) fn owns(&self, id: u64) -> bool {
+        self.connections.contains_key(&id)
     }
 
     pub(super) fn stop_reading(&mut self) {
@@ -342,14 +343,14 @@ async fn forward(
     stream: TcpStream,
     id: u64,
     tx: mpsc::Sender<Incoming>,
-    mut outbound: mpsc::Receiver<Bytes>,
+    mut outbound: mpsc::Receiver<TcpWrite>,
     write_timeout: Duration,
     bytes_received: Arc<AtomicU64>,
     bytes_sent: Arc<AtomicU64>,
 ) -> Result<(), WriteError> {
     use tokio::io::AsyncWriteExt;
     let (rx_half, mut tx_half) = stream.into_split();
-    let mut codec = Rfc4571Framed::new(webrtc_formats::ICE_TCP_MAX_FRAME_LEN);
+    let codec = Rfc4571Framed::new(webrtc_formats::ICE_TCP_MAX_FRAME_LEN);
     let mut framed = FramedRead::new(
         CountedRead {
             inner: rx_half,
@@ -357,7 +358,7 @@ async fn forward(
         },
         codec,
     );
-    let mut buffer = BytesMut::new();
+    let mut writer = TcpWriter::new(id, codec, write_timeout);
     let mut error = WriteError::Closed;
     let mut read_eof = false;
     loop {
@@ -384,7 +385,7 @@ async fn forward(
                 }
             }
             outgoing = outbound.recv() => {
-                let Some(bytes) = outgoing else {
+                let Some(write) = outgoing else {
                     time::timeout(write_timeout, tx_half.shutdown()).await
                         .ctx(WriteError::Timeout, |_| frame!("webrtc.tcp.shutdown", connection_id = id))?
                         .ctx(WriteError::Tcp, |e| frame!("webrtc.tcp.shutdown", connection_id = id)
@@ -396,13 +397,9 @@ async fn forward(
                     }
                     return Ok(());
                 };
-                let len = bytes.len();
-                if let Err(cause) = codec.encode(bytes, &mut buffer).ctx(WriteError::Tcp, |e|
-                    frame!("webrtc.tcp.frame", connection_id = id, bytes = len).with_reason(e.diagnostic())) {
-                    error = cause;
-                    break;
-                }
-                if let Err(e) = write_packet(&mut tx_half, &mut buffer, write_timeout, &bytes_sent).await {
+                if let Err(e) = writer.write(&mut tx_half, write, |n| {
+                    bytes_sent.fetch_add(n as u64, Ordering::Relaxed);
+                }).await {
                     error = e;
                     break;
                 }
@@ -415,49 +412,97 @@ async fn forward(
     Err(error)
 }
 
-async fn write_packet(
-    writer: &mut (impl tokio::io::AsyncWrite + Unpin),
-    bytes: &mut BytesMut,
-    idle: Duration,
-    bytes_sent: &AtomicU64,
-) -> Result<(), WriteError> {
-    use tokio::io::AsyncWriteExt;
-    let total = bytes.len();
-    while !bytes.is_empty() {
-        let written = total - bytes.len();
-        let n = time::timeout(idle, writer.write_buf(bytes))
-            .await
-            .ctx(WriteError::Timeout, |_| {
-                frame!("webrtc.tcp.write", total, written)
-            })?
-            .ctx(WriteError::Tcp, |e| {
-                frame!("webrtc.tcp.write", total, written).with_reason(e.diagnostic())
-            })?;
-        if n == 0 {
-            return Err(std::io::Error::from(std::io::ErrorKind::WriteZero))
-                .ctx(WriteError::Tcp, |e| {
-                    frame!("webrtc.tcp.write", total, written).with_reason(e.diagnostic())
-                });
-        }
-        bytes_sent.fetch_add(n as u64, Ordering::Relaxed);
-    }
-    Ok(())
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
+    use rtp_formats::{
+        header::{PayloadType, RtpHeaderBuilder},
+        packet::RtpTrivialPacket,
+    };
+    use webrtc_transport::WriteQueue;
+
+    fn pending_rtp() -> (WriteQueue, TcpWrite) {
+        let mut queue = WriteQueue::default();
+        queue.select(Some(TransportId::Tcp(1)), 0);
+        let (tx, mut rx) = mpsc::channel(1);
+        let packet = RtpTrivialPacket::new(
+            RtpHeaderBuilder::new(PayloadType::try_from(96u8).unwrap())
+                .sequence_number(7)
+                .build(),
+            Bytes::from_static(b"cd"),
+        );
+        queue
+            .send_tcp(
+                1,
+                &tx,
+                Bytes::from_static(b"cd"),
+                true,
+                Some(Box::new(packet)),
+            )
+            .unwrap();
+        (queue, rx.try_recv().unwrap())
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn tcp_receipt_waits_for_the_last_payload_byte_and_preserves_writer_time() {
+        use futures::FutureExt;
+        use tokio::io::AsyncReadExt;
+
+        let (mut queue, write) = pending_rtp();
+        let mut encoder = TcpWriter::new(1, Rfc4571Framed::new(2), Duration::from_secs(1));
+        let (mut writer, mut peer) = tokio::io::duplex(1);
+        let sending = encoder.write(&mut writer, write, |_| {});
+        tokio::pin!(sending);
+        for byte in [0, 2, b'c'] {
+            assert!(futures::poll!(sending.as_mut()).is_pending());
+            assert!(queue.flush_one().now_or_never().is_none());
+            assert!(queue.take_sent_rtp().is_none());
+            assert_eq!(peer.read_u8().await.unwrap(), byte);
+            time::advance(Duration::from_millis(700)).await;
+        }
+        let at = time::Instant::now().into_std();
+        sending.await.unwrap();
+        assert_eq!(peer.read_u8().await.unwrap(), b'd');
+        time::advance(Duration::from_secs(1)).await;
+        let mut prefix = Vec::new();
+        queue.record_completed_tcp(|packet, written| {
+            prefix.push((packet.header.sequence_number, written))
+        });
+        assert_eq!(prefix, [(7, at)]);
+        assert!(queue.is_empty() && queue.take_sent_rtp().is_none());
+    }
+
+    #[tokio::test]
+    async fn tcp_write_zero_after_the_length_prefix_never_commits_rtp() {
+        let (mut queue, write) = pending_rtp();
+        let mut encoder = TcpWriter::new(1, Rfc4571Framed::new(2), Duration::from_secs(1));
+        let mut wire = [0u8; 2];
+        let mut socket = io::Cursor::new(wire.as_mut_slice());
+        let error = encoder.write(&mut socket, write, |_| {}).await.unwrap_err();
+        assert_eq!(wire, [0, 2]);
+        assert_eq!(
+            yams_diagnostics::find_source::<io::Error>(&error)
+                .unwrap()
+                .kind(),
+            io::ErrorKind::WriteZero
+        );
+        assert!(matches!(queue.flush_one().await, Err(WriteError::Closed)));
+        assert!(queue.take_sent_rtp().is_none());
+    }
 
     #[tokio::test(start_paused = true)]
     async fn tcp_writer_renews_on_partial_writes_but_stops_when_the_peer_stalls() {
         use tokio::io::AsyncReadExt;
         let (mut writer, mut peer) = tokio::io::duplex(1);
-        let mut bytes = BytesMut::from(&b"abcd"[..]);
+        let mut encoder = TcpWriter::new(1, Rfc4571Framed::new(2), Duration::from_secs(1));
+        let (mut queue, write) = pending_rtp();
         let sent = AtomicU64::new(0);
         let (result, ()) = tokio::join!(
-            write_packet(&mut writer, &mut bytes, Duration::from_secs(1), &sent),
+            encoder.write(&mut writer, write, |n| {
+                sent.fetch_add(n as u64, Ordering::Relaxed);
+            }),
             async {
-                for expected in b"ab" {
+                for expected in &[0, 2] {
                     time::sleep(Duration::from_millis(700)).await;
                     assert_eq!(peer.read_u8().await.unwrap(), *expected);
                 }
@@ -471,7 +516,8 @@ mod tests {
                 .to_string()
                 .contains("total=4 written=3")
         );
-        assert_eq!(&bytes[..], b"d");
+        assert!(matches!(queue.flush_one().await, Err(WriteError::Closed)));
+        assert!(queue.take_sent_rtp().is_none());
         assert_eq!(peer.read_u8().await.unwrap(), b'c');
         assert_eq!(sent.load(Ordering::Relaxed), 3);
     }
@@ -539,7 +585,15 @@ mod tests {
                 .await
                 .unwrap();
             time::sleep(Duration::from_millis(10)).await;
-            tcp.sender(1).unwrap().try_send(tail.clone()).unwrap();
+            let mut queue = WriteQueue::default();
+            queue.select(Some(TransportId::Tcp(1)), 0);
+            queue
+                .send_tcp(1, tcp.sender(1).unwrap(), tail.clone(), false, None)
+                .unwrap();
+            queue
+                .finish(Some((TransportId::Tcp(1), peer)), |_, _| unreachable!())
+                .await
+                .unwrap();
             tcp.finish(Some(TransportId::Tcp(1))).await.unwrap();
             assert_eq!(framed.next().await.unwrap().unwrap(), tail);
             assert!(framed.next().await.is_none());

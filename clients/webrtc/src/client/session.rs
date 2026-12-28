@@ -9,7 +9,7 @@ use std::{
 use client_utils::{
     errors::{ClientUtilsError, ClientUtilsResult},
     http::{HttpClient, HttpClientBackend, HttpClientConnection},
-    sink::{ClientControl, settle_delivery},
+    sink::{ClientControl, SequencedMediaFrame, settle_delivery},
     tap::{TapDir, WireTap},
 };
 use futures::FutureExt;
@@ -70,7 +70,10 @@ pub(super) trait Media: Send {
 
     fn on_event(&mut self, event: WebRtcClientEvent) -> WebRtcClientResult<()>;
     fn on_media_established(&mut self, _session: &ClientNegotiatedSession) {}
-    fn finish(&mut self) -> impl Future<Output = ClientUtilsResult<()>> + Send {
+    fn finish(
+        &mut self,
+        _prefix: std::collections::VecDeque<SequencedMediaFrame>,
+    ) -> impl Future<Output = ClientUtilsResult<()>> + Send {
         std::future::ready(Ok(()))
     }
     fn settle_delivery(&mut self) -> ClientUtilsResult<()> {
@@ -527,10 +530,26 @@ impl<T: WireTap, M: Media, C: Into<WebRtcControl> + Send> Session<T, M, C> {
         if !playback {
             return upstream;
         }
+        let prefix = match &upstream {
+            // A rejected frame or committed gap is itself the delivery boundary.
+            Err(
+                WebRtcClientError::RtpFormat(rtp_formats::errors::RtpError::IncompleteAccessUnit(
+                    _,
+                ))
+                | WebRtcClientError::ClientUtils(
+                    ClientUtilsError::Delivery(_) | ClientUtilsError::Cancelled,
+                ),
+            )
+            | Ok(()) => Default::default(),
+            Err(_) => self.engine.take_playout_prefix(),
+        };
         let drained = client
             .config
             .session
-            .until_cancelled(drain_until_stop(&mut self.controls, self.media.finish()))
+            .until_cancelled(drain_until_stop(
+                &mut self.controls,
+                self.media.finish(prefix),
+            ))
             .await
             .and_then(|()| self.media.settle_delivery());
         settle_delivery("whep.drain", upstream, drained)

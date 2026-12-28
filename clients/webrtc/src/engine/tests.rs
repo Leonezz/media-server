@@ -274,6 +274,19 @@ fn credential_scope_restart_response_installs_the_media_override() {
         ..
     } = connect_whep(1200, true, client_utils::tap::NoopTap);
     let request = cli_engine.prepare_ice_restart(now, None);
+    let previous = cli_engine.negotiated().clone();
+    let wrong_mid = "m=audio 9 RTP/AVP 0\r\na=mid:unnegotiated\r\n\
+        a=ice-ufrag:other\r\na=ice-pwd:unexpectedPassword1234567890\r\n\
+        a=candidate:1 1 udp 2130706431 192.0.2.10 51234 typ host\r\n";
+    assert!(matches!(
+        cli_engine.apply_ice_restart_response(now, wrong_mid),
+        Err(crate::errors::WebRtcClientError::InvalidIceRestartFragment(
+            _
+        ))
+    ));
+    assert!(cli_engine.negotiated().remote_ufrag == previous.remote_ufrag);
+    assert!(cli_engine.negotiated().remote_pwd == previous.remote_pwd);
+    assert!(cli_engine.negotiated().remote_candidates == previous.remote_candidates);
     let fragment = format!(
         "a=ice-ufrag:defaults\r\na=ice-pwd:sessionPassword1234567890\r\n\
          m=audio 9 RTP/AVP 0\r\na=mid:{}\r\n\
@@ -2428,6 +2441,42 @@ fn whep_changed_cname_cannot_reassociate_a_sampled_ssrc_with_a_new_sender() {
         [(1, 0), (2, 0)]
     );
     assert!(playout.deadline().is_none());
+}
+
+#[test]
+fn whep_transport_error_preserves_the_complete_playout_prefix_once() {
+    let mut pair = connect_whep_av(client_utils::tap::NoopTap);
+    pair.srv_engine
+        .push_egress_frame(pair.now, playout_audio(0))
+        .unwrap();
+    while let Some(tx) = pair.srv_engine.pop_transmit() {
+        if let Some(packet) = tx.history {
+            pair.srv_engine.record_sent_rtp(&packet, pair.now);
+            pair.cli_engine
+                .handle_packet(pair.now, TransportId::UdpV4, pair.srv_addr, &tx.bytes)
+                .unwrap();
+        }
+    }
+    assert_eq!(
+        pair.cli_engine.rtp_sync(),
+        Some(client_utils::sink::RtpSync::Waiting)
+    );
+    assert!(
+        !pair
+            .cli_engine
+            .events
+            .iter()
+            .any(|e| matches!(e, WebRtcClientEvent::MediaFrame(_)))
+    );
+    let prefix = pair.cli_engine.take_playout_prefix();
+    assert_eq!(
+        prefix
+            .iter()
+            .filter(|item| matches!(item.frame, MediaFrame::Audio { .. }))
+            .count(),
+        1
+    );
+    assert!(pair.cli_engine.take_playout_prefix().is_empty());
 }
 
 #[test]

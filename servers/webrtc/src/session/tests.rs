@@ -17,7 +17,7 @@ use stun_formats::{
     message::Message as StunMessage,
     methods::StunMethod,
 };
-use tokio_util::task::AbortOnDropHandle;
+use tokio_util::{bytes::Bytes, task::AbortOnDropHandle};
 use webrtc_formats::sdp_extension::rfc8122::SetupRole;
 
 use super::*;
@@ -308,7 +308,9 @@ async fn full_tcp_queue_does_not_block_patch_and_retries_stun() {
     let (session, src_addr, ufrag, pwd, commands, _notify) =
         build_test_session(&center, Instant::now(), &cert, None, SetupRole::Passive).await;
     let (tcp, mut outbound) = mpsc::channel(1);
-    tcp.try_send(Bytes::from_static(b"busy")).unwrap();
+    WriteQueue::default()
+        .send_tcp(42, &tcp, Bytes::from_static(b"busy"), false, None)
+        .unwrap();
     let run = tokio::spawn(session.run());
     commands
         .try_send(SessionCommand::Packet(IncomingPacket {
@@ -319,13 +321,13 @@ async fn full_tcp_queue_does_not_block_patch_and_retries_stun() {
         }))
         .unwrap();
     assert_patch_responds(&commands, &ufrag).await;
-    assert_eq!(outbound.recv().await.unwrap(), Bytes::from_static(b"busy"));
+    assert_eq!(outbound.recv().await.unwrap().bytes().as_ref(), b"busy");
     let response = time::timeout(Duration::from_secs(1), outbound.recv())
         .await
         .unwrap()
         .unwrap();
     assert_eq!(
-        crate::demux::demux_packet(&response),
+        crate::demux::demux_packet(response.bytes()),
         crate::demux::DemuxKind::Stun
     );
     commands.try_send(SessionCommand::Close).unwrap();
@@ -333,6 +335,33 @@ async fn full_tcp_queue_does_not_block_patch_and_retries_stun() {
         .await
         .unwrap()
         .unwrap();
+}
+
+#[tokio::test]
+async fn lost_selected_tcp_receipt_terminates_even_before_the_writer_closes() {
+    let (center, _task) = spawn_center();
+    let cert = ServerCertificate::generate().unwrap();
+    let (session, src_addr, ufrag, pwd, commands, _notify) =
+        build_test_session(&center, Instant::now(), &cert, None, SetupRole::Passive).await;
+    let (tcp, mut writer) = mpsc::channel(1);
+    let run = tokio::spawn(session.run());
+    commands
+        .try_send(SessionCommand::Packet(IncomingPacket {
+            transport_id: TransportId::Tcp(42),
+            src_addr,
+            tcp_tx: Some(tcp),
+            data: make_stun_binding(&ufrag, "remoteUfrag", &pwd, true),
+        }))
+        .unwrap();
+    time::timeout(Duration::from_secs(1), async {
+        // Model a write error between dropping the in-flight command and
+        // releasing the socket. The sender still sees an open channel.
+        drop(writer.recv().await.unwrap());
+        run.await.unwrap();
+    })
+    .await
+    .expect("selected ICE-TCP write failure was ignored");
+    assert!(commands.is_closed());
 }
 
 #[tokio::test]
@@ -534,6 +563,22 @@ async fn credential_scope_patch_uses_the_media_override_before_restart_checks() 
     let new = "a=ice-ufrag:changedUfrag\r\na=ice-pwd:changedPassword1234567890\r\n";
     let media = "m=audio 9 RTP/AVP 0\r\na=mid:0\r\n";
     let tag = format!("\"{initial}\"");
+    for invalid in [
+        format!("{new}m=audio 9 RTP/AVP 0\r\na=mid:other\r\n"),
+        format!(
+            "{old}{media}a=ice-ufrag:changedUfrag\r\nm=video 9 RTP/AVP 96\r\na=mid:other\r\na=ice-pwd:changedPassword1234567890\r\n"
+        ),
+    ] {
+        assert!(matches!(
+            session
+                .engine
+                .handle_trickle(now, Http(Some("*")), &invalid, || unreachable!()),
+            Err(WebRtcSignalingError::InvalidDescription(_))
+        ));
+        assert!(session.engine.ice().local_ufrag() == initial);
+        let remote = session.engine.ice().remote_credentials().unwrap();
+        assert!(remote.ufrag == "remoteUfrag" && remote.pwd == "remotePassword1234567890");
+    }
     let ordinary = format!("{new}{media}{old}");
     assert!(matches!(
         session
