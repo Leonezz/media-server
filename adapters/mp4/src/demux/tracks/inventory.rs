@@ -102,7 +102,10 @@ impl SampleInterpreter {
     }
 
     /// Keep the edit in source ticks for decoders that refine the PCM clock.
-    pub fn presentation_edit(&self) -> Option<crate::timeline::PresentationEdit> {
+    /// An unsupported edit still permits inspection of physical samples.
+    pub fn presentation_edit(
+        &self,
+    ) -> Result<Option<crate::timeline::PresentationEdit>, crate::timeline::MediaEditError> {
         self.track.edit
     }
 

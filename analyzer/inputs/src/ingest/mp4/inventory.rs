@@ -649,12 +649,13 @@ impl Mp4Stream {
                 }
             }
             super::edits::register_video_edit(draft, init, &movie, trak);
-            if let Some(edit) = reader.presentation_edit() {
-                draft
-                    .container_configs
-                    .mp4
-                    .edits
-                    .insert((init, track_id), edit);
+            if trak.mdia.hdlr.handler_type == HandlerType::Audio {
+                super::edits::register_audio_edit(
+                    draft,
+                    init,
+                    track_id,
+                    reader.presentation_edit(),
+                );
             }
             self.defaults.insert(track_id, reader.defaults().clone());
             // Keep the declared track and its counts, but do not schedule

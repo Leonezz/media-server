@@ -92,6 +92,7 @@ fn metadata(source: &super::ContainerConfigs, id: FrameId) -> Option<super::Reco
             Some(Mp4VideoEdit::Excluded | Mp4VideoEdit::Unsupported(_)) => {
                 super::RecordOutput::ExcludeClock
             }
+            _ if source.mp4.audio_edit_error(m).is_some() => super::RecordOutput::ExcludeClock,
             _ => super::RecordOutput::Unchanged,
         },
         decode_us: Some((m.dts_ns / 1000) as i64),
@@ -108,35 +109,17 @@ impl Mp4Record {
 
     /// Presentation extent of captured media, without priming or encoder
     /// padding. A configuration record has no duration on the media clock.
-    fn presentation_span(&self, pts_ns: i128, rate: Option<u32>) -> Option<Range<u64>> {
+    fn presentation_span(
+        &self,
+        pts_ns: i128,
+        rate: Option<u32>,
+        edit: Option<mp4_adapter::timeline::PresentationEdit>,
+    ) -> Option<Range<u64>> {
         let clock = self.clock()?;
-        if let (Some(r), Some(rate)) = (&self.audible_samples, rate)
-            && rate > 0
-        {
-            if r.is_empty() {
-                return None;
-            }
-            // Add the PCM offset to the absolute media timestamp before
-            // converting to ns. The two fractional parts can make a whole
-            // tick. Restore the edit and client shift, then clip at zero.
-            let scale = i128::from(clock.timescale.get());
-            let rate = i128::from(rate);
-            let denominator = scale * rate;
-            let origin = pts_ns - mp4_adapter::timeline::ticks_to_ns(clock.pts(), clock.timescale);
-            let boundary = |n: usize, upper: bool| {
-                let ticks = clock.pts() * rate + n as i128 * scale;
-                let raw = ticks.checked_mul(1_000_000_000)?;
-                let floor = raw.div_euclid(denominator);
-                let extra = i128::from(upper && raw.rem_euclid(denominator) != 0);
-                u64::try_from((origin + floor + extra).max(0)).ok()
-            };
-            let begin = boundary(r.start, false)?;
-            let end = if r.end == usize::MAX {
-                begin
-            } else {
-                boundary(r.end, true)?
-            };
-            return Some(begin..end);
+        if let (Some(r), Some(rate)) = (&self.audible_samples, rate.and_then(NonZeroU32::new)) {
+            let offsets = mp4_adapter::timeline::audio_offsets_ns(clock, edit, rate, r.clone())?;
+            let aligned = |offset: i128| u64::try_from(pts_ns.checked_add(offset)?.max(0)).ok();
+            return Some(aligned(offsets.start)?..aligned(offsets.end)?);
         }
         let duration = mp4_adapter::timeline::ticks_to_ns(clock.duration.into(), clock.timescale);
         Some(u64::try_from(pts_ns.max(0)).ok()?..u64::try_from((pts_ns + duration).max(0)).ok()?)
@@ -187,6 +170,7 @@ pub(crate) struct Mp4Records {
     // Track IDs are local to an initialization segment. Edits remain in
     // source ticks across changes of sample description and PCM clock.
     edits: imbl::HashMap<(PacketId, u32), mp4_adapter::timeline::PresentationEdit>,
+    unsupported_audio_edits: imbl::HashMap<(PacketId, u32), mp4_adapter::timeline::MediaEditError>,
     video_edits: edits::VideoEdits,
     // Sparse, only for delivery callbacks carrying a client clock adjustment.
     clock_alignment: imbl::HashMap<FrameId, i128>,
@@ -264,6 +248,9 @@ impl Mp4Records {
     pub(crate) fn audible_samples_at(&self, id: FrameId, output_rate: u32) -> Option<Range<usize>> {
         let sample = self.frames.get(&id)?;
         let indexed = sample.audible_samples.as_ref()?;
+        if self.audio_edit_error(sample).is_some() {
+            return Some(0..0);
+        }
         if let Some(Configuration::Eac3(config)) =
             sample.config.and_then(|id| self.configs.get(&id))
         {
@@ -1012,6 +999,20 @@ impl Track {
             kind: frame_kind,
             damaged,
         } = sample;
+        if frame_kind == FrameKind::Audio
+            && let Some(clock) = record.clock()
+        {
+            let mp4 = &draft.container_configs.mp4;
+            if mp4.audio_edit_error(&record).is_some() {
+                // Keep the payload and its physical decode clock inspectable.
+                record.edited_ns = None;
+                record.presentation = None;
+                record.audible_samples = Some(0..0);
+            } else if let Some(edit) = mp4.edits.get(&(record.init, record.source.track_id)) {
+                // A fragment can arrive with a pre-rounded transport offset.
+                record.edited_ns = Some(edit.timestamps_ns(clock));
+            }
+        }
         // Configuration records can be inserted before a recovered sample.
         // The cut belongs to the media, even when it has a new declaration.
         if frame_kind != FrameKind::Config {
@@ -1495,6 +1496,30 @@ mod tests {
         );
         let surround = OpusHead::with_channels_and_sample_rate(6, 48_000, 0).unwrap();
         assert_eq!(limit(crate::codecs::OPUS, surround.into()), None);
+    }
+
+    #[test]
+    fn unsupported_audio_edits_only_block_selected_audio_delivery() {
+        use crate::demo::build_av2_mp4_with_aac_edits;
+        use mp4_adapter::demux::{Mp4DemuxConfig, Mp4Demuxer};
+        use std::io::Cursor;
+
+        let bytes = build_av2_mp4_with_aac_edits(48_000, 1024, &[(1024, 4096), (1024, 8192)]);
+        let open = |include_audio| {
+            Mp4Demuxer::open(
+                Cursor::new(bytes.clone()),
+                Mp4DemuxConfig {
+                    include_audio,
+                    ..Default::default()
+                },
+            )
+        };
+        let error = open(true).err().expect("unsupported audio edit");
+        assert!(
+            error.to_string().contains("multiple media edits"),
+            "{error}"
+        );
+        assert!(open(false).unwrap().next_frame().unwrap().is_some());
     }
 
     #[test]

@@ -164,11 +164,7 @@ impl MuxAudioConfig {
 
     /// Trim encoder padding without interpreting a timestamp gap as a longer packet.
     fn sample_ticks(&self, info: &AudioFrameInfo, packet: u32) -> u32 {
-        let packet = packet.max(1);
-        info.duration_nano.map_or(packet, |duration| {
-            timing::rescale_ns_to_ticks(duration.get(), self.timescale.get())
-                .clamp(1, u64::from(packet)) as u32
-        })
+        timing::audio_sample_ticks(self.timescale, info.duration_nano, packet)
     }
 }
 

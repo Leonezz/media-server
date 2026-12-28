@@ -57,6 +57,25 @@ fn issue(
     inventory::issue(draft, init, None, code, format!("Track {track}. {error}"));
 }
 
+pub(super) fn register_audio_edit(
+    draft: &mut IngestDraft,
+    init: PacketId,
+    track: u32,
+    plan: Result<Option<mp4_adapter::timeline::PresentationEdit>, MediaEditError>,
+) {
+    let mp4 = &mut draft.container_configs.mp4;
+    match plan {
+        Ok(Some(edit)) => {
+            mp4.edits.insert((init, track), edit);
+        }
+        Ok(None) => {}
+        Err(error) => {
+            mp4.unsupported_audio_edits.insert((init, track), error);
+            issue(draft, init, track, "MP4_UNSUPPORTED_AUDIO_EDIT", error);
+        }
+    }
+}
+
 pub(super) fn register_video_edit(
     draft: &mut IngestDraft,
     init: PacketId,
@@ -224,6 +243,12 @@ impl Mp4Records {
         })
     }
 
+    pub(crate) fn audio_edit_error(&self, record: &Mp4Record) -> Option<MediaEditError> {
+        self.unsupported_audio_edits
+            .get(&(record.init, record.source.track_id))
+            .copied()
+    }
+
     /// The decoder transport clock has a common non-negative origin. A
     /// negative video CTS must not move audio, and an audio packet can start
     /// before movie zero even when its first audible sample is at zero.
@@ -238,6 +263,7 @@ impl Mp4Records {
         match self.aligned_video_edit(id, record) {
             Some(Mp4VideoEdit::Visible { start_ns, .. }) => Some(start_ns.into()),
             Some(_) => None,
+            None if self.audio_edit_error(record).is_some() => None,
             None if record.clock().is_none()
                 && self
                     .video_edits
@@ -255,6 +281,7 @@ impl Mp4Records {
                 start_ns, end_ns, ..
             }) => Some((end_ns? - start_ns).div_ceil(1_000)),
             Some(_) => None,
+            None if self.audio_edit_error(record).is_some() => None,
             None => record.duration_us(),
         }
     }
@@ -270,7 +297,14 @@ impl Mp4Records {
                 start_ns, end_ns, ..
             }) => Some(start_ns..end_ns.unwrap_or(start_ns)),
             Some(_) => None,
-            None => record.presentation_span(self.packet_ns(id, record), rate),
+            None if self.audio_edit_error(record).is_some() => None,
+            None => record.presentation_span(
+                self.packet_ns(id, record),
+                rate,
+                self.edits
+                    .get(&(record.init, record.source.track_id))
+                    .copied(),
+            ),
         }
     }
 
@@ -286,6 +320,10 @@ impl Mp4Records {
             frame.pts_ms = ms(pts_ns);
             frame.cts_ms = ms(pts_ns - i128::from(record.dts_ns));
         };
+        if self.audio_edit_error(record).is_some() {
+            frame.duration_ms = None;
+            return None;
+        }
         let Some(projection) = self.video_projection(frame.id, record) else {
             project(frame, self.packet_ns(frame.id, record));
             return None;

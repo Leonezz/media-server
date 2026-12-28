@@ -6,7 +6,7 @@ use std::num::{NonZeroU32, NonZeroU64};
 
 use codec_common::audio::{AudioCodecCommon, AudioPresentation};
 use media_core::sample::SampleClock;
-use mp4_formats::boxes::{CttsEntries, EditListBox, EditListEntry, TrackBox};
+use mp4_formats::boxes::{CttsEntries, EditListBox, EditListEntry, HandlerType, TrackBox};
 
 use crate::errors::{Mp4AdapterError, Mp4AdapterResult};
 
@@ -195,15 +195,16 @@ fn expand_samples(
         )));
     }
 
-    // 2. Compute raw DTS + sample duration from stts.
+    // 2. Keep stts in source ticks. Apply the edit before converting to ns.
     let timescale = track.mdia.mdhd.timescale;
+    let timestamp = decoder_clock(track, movie_timescale);
     let mut dts_ticks: u64 = 0;
     let mut idx = 0usize;
     for entry in &stbl.stts.entries {
         for _ in 0..entry.sample_count {
             samples[idx].clock.dts = dts_ticks;
             samples[idx].clock.duration = entry.sample_delta;
-            let dts_ns = ticks_to_ns(i128::from(dts_ticks), timescale);
+            let dts_ns = timestamp(i128::from(dts_ticks));
             let dur_ns = u_ticks_to_ns(u64::from(entry.sample_delta), timescale);
             samples[idx].dts_ns = dts_ns;
             samples[idx].pts_ns = dts_ns;
@@ -219,7 +220,7 @@ fn expand_samples(
         let mut run = |count: u32, offset: i64| {
             for sample in it.by_ref().take(count as usize) {
                 sample.clock.composition_offset = offset;
-                sample.pts_ns = ticks_to_ns(sample.clock.pts(), timescale);
+                sample.pts_ns = timestamp(sample.clock.pts());
             }
         };
         match &ctts.entries {
@@ -250,15 +251,6 @@ fn expand_samples(
         }
     }
 
-    // 5. Apply EditListBox (`elst`) start offset / empty delay on signed timeline.
-    let edit_shift_ns = compute_edit_shift_ns(track, movie_timescale);
-    if edit_shift_ns != 0 {
-        for sample in &mut samples {
-            sample.dts_ns += edit_shift_ns;
-            sample.pts_ns += edit_shift_ns;
-        }
-    }
-
     Ok(samples)
 }
 
@@ -272,8 +264,47 @@ impl MediaEditError {
     }
 }
 
+/// Keep the sub-nanosecond part through additions on up to three clocks
+/// (media, movie and PCM). Each scale is at most u32::MAX. Reducing each
+/// term first avoids multiplying a 64-bit timestamp by all three scales.
+#[derive(Clone, Copy)]
+struct InstantNs {
+    floor: i128,
+    remainder: i128,
+    scale: i128,
+}
+
+impl InstantNs {
+    fn ticks(ticks: i128, scale: NonZeroU32) -> Self {
+        let ns = ticks * 1_000_000_000;
+        let scale = i128::from(scale.get());
+        Self {
+            floor: ns.div_euclid(scale),
+            remainder: ns.rem_euclid(scale),
+            scale,
+        }
+    }
+
+    fn plus(self, other: Self) -> Self {
+        let scale = self.scale * other.scale;
+        let fraction = self.remainder * other.scale + other.remainder * self.scale;
+        Self {
+            floor: self.floor + other.floor + fraction / scale,
+            remainder: fraction % scale,
+            scale,
+        }
+    }
+
+    // Match ticks_to_ns for signed packet timestamps. Audible extents use
+    // outward rounding instead, after adding the intra-packet PCM offset.
+    fn truncated(self) -> i128 {
+        self.floor + i128::from(self.floor < 0 && self.remainder != 0)
+    }
+}
+
 /// The single normal-speed interval common to the decoder origin, PCM
 /// trimming and movie presentation. Preserve the two original tick units.
+#[derive(Clone, Copy, Debug)]
 struct MediaInterval {
     delay: u64,
     start: u64,
@@ -319,20 +350,45 @@ impl MediaInterval {
         })
     }
 
-    fn from_track(track: &TrackBox) -> Option<Self> {
-        Self::parse(track.edts.as_ref()?.elst.as_ref()?).ok()
+    fn from_track(track: &TrackBox) -> Result<Option<Self>, MediaEditError> {
+        track
+            .edts
+            .as_ref()
+            .and_then(|e| e.elst.as_ref())
+            .map(Self::parse)
+            .transpose()
+    }
+
+    fn instant(self, ticks: i128, media: NonZeroU32, movie: NonZeroU32) -> InstantNs {
+        InstantNs::ticks(ticks - i128::from(self.start), media)
+            .plus(InstantNs::ticks(self.delay.into(), movie))
     }
 }
 
-/// Signed decoder offset for a representable edit. Unsupported edit lists
-/// must not shift other tracks during normalization. Use `VideoEdit` for
-/// presentation eligibility and an explicit reason for rejection.
-pub fn compute_edit_shift_ns(track: &TrackBox, movie_timescale: NonZeroU32) -> i128 {
-    let Some(edit) = MediaInterval::from_track(track) else {
-        return 0;
+/// Index physical samples even if the edit cannot be presented. Such a
+/// track has no influence on the edit origin of other tracks. The checked
+/// presentation plan retains the error for selection and inspection.
+fn decoder_clock(track: &TrackBox, movie: NonZeroU32) -> impl Fn(i128) -> i128 {
+    let media = track.mdia.mdhd.timescale;
+    // Video keeps its transport origin independent of the presentation
+    // projection. In particular, do not re-round a normalized video CTS.
+    let (audio, shift) = match MediaInterval::from_track(track) {
+        Ok(Some(edit)) if track.mdia.hdlr.handler_type == HandlerType::Audio => (Some(edit), 0),
+        Ok(Some(edit)) => (
+            None,
+            ticks_to_ns(edit.delay.into(), movie) - ticks_to_ns(edit.start.into(), media),
+        ),
+        Ok(None) | Err(_) => (None, 0),
     };
-    ticks_to_ns(edit.delay.into(), movie_timescale)
-        - ticks_to_ns(edit.start.into(), track.mdia.mdhd.timescale)
+    move |ticks| match audio {
+        Some(edit) => edit.instant(ticks, media, movie).truncated(),
+        None => ticks_to_ns(ticks, media) + shift,
+    }
+}
+
+/// Signed decoder offset for the start of the media timeline.
+pub fn compute_edit_shift_ns(track: &TrackBox, movie_timescale: NonZeroU32) -> i128 {
+    decoder_clock(track, movie_timescale)(0)
 }
 
 /// A representable track edit in its original movie and media clocks.
@@ -342,8 +398,7 @@ pub struct PresentationEdit {
     pub(crate) end_ns: Option<i128>,
     media_timescale: NonZeroU32,
     movie_timescale: NonZeroU32,
-    skip_ticks: u64,
-    duration: Option<NonZeroU64>,
+    interval: MediaInterval,
     decoded_ticks: u64,
 }
 
@@ -353,25 +408,37 @@ impl PresentationEdit {
     pub(crate) fn from_track(
         track: &TrackBox,
         movie_timescale: NonZeroU32,
-        decoded_ticks: u64,
-    ) -> Option<Self> {
-        let edit = MediaInterval::from_track(track)?;
-        if edit.duration == 0 && edit.start == 0 {
-            return None;
-        }
-        // A fragmented initialization may specify priming before the final
-        // length is known. Do not infer a presentation end from that edit.
-        let duration = NonZeroU64::new(edit.duration);
-        let end_ns =
-            duration.map(|length| ticks_to_ns((edit.delay + length.get()).into(), movie_timescale));
-        Some(Self {
+        decoded_ticks: Option<u64>,
+    ) -> Result<Option<Self>, MediaEditError> {
+        let Some(interval) = MediaInterval::from_track(track)? else {
+            return Ok(None);
+        };
+        let decoded_ticks =
+            decoded_ticks.ok_or(MediaEditError("decode duration exceeds the media clock"))?;
+        // A recorder can publish priming before the final duration is
+        // known. A zero-length hint does not establish a presentation end.
+        let end_ns = (interval.duration != 0)
+            .then(|| ticks_to_ns((interval.delay + interval.duration).into(), movie_timescale));
+        Ok(Some(Self {
             end_ns,
             media_timescale: track.mdia.mdhd.timescale,
             movie_timescale,
-            skip_ticks: edit.start,
-            duration,
+            interval,
             decoded_ticks,
-        })
+        }))
+    }
+
+    fn instant(self, ticks: i128) -> InstantNs {
+        self.interval
+            .instant(ticks, self.media_timescale, self.movie_timescale)
+    }
+
+    /// Signed packet timestamps, independent of transport normalization.
+    pub fn timestamps_ns(self, clock: SampleClock) -> (i128, i128) {
+        (
+            self.instant(clock.dts.into()).truncated(),
+            self.instant(clock.pts()).truncated(),
+        )
     }
 
     /// Opus carries priming in dOps. Applying the same trim again from
@@ -388,8 +455,8 @@ impl PresentationEdit {
     /// Absolute half-open PCM interval. A decoder may discover a different
     /// rate from the one in stsd. The original ticks avoid double rounding.
     pub fn audio_interval(self, sample_rate: u32) -> std::ops::Range<u128> {
-        let start = Self::samples(self.skip_ticks, self.media_timescale, sample_rate);
-        let end = self.duration.map_or(u128::MAX, |length| {
+        let start = Self::samples(self.interval.start, self.media_timescale, sample_rate);
+        let end = NonZeroU64::new(self.interval.duration).map_or(u128::MAX, |length| {
             start + Self::samples(length.get(), self.movie_timescale, sample_rate)
         });
         start..end
@@ -405,7 +472,7 @@ impl PresentationEdit {
         };
         let interval = self.audio_interval(sample_rate);
         let skip_samples = checked(interval.start)?;
-        let play_samples = if self.duration.is_some() {
+        let play_samples = if self.interval.duration != 0 {
             let Some(play) = NonZeroU64::new(checked(interval.end - interval.start)?) else {
                 return Ok(None);
             };
@@ -432,6 +499,34 @@ impl PresentationEdit {
             play_samples,
         }))
     }
+}
+
+/// Half-open audible extent relative to the signed packet PTS. Retain the
+/// edit's fractional nanosecond even when the packet crosses movie zero.
+/// A caller may add its own integer session alignment to the packet PTS.
+pub fn audio_offsets_ns(
+    clock: SampleClock,
+    edit: Option<PresentationEdit>,
+    rate: NonZeroU32,
+    samples: std::ops::Range<usize>,
+) -> Option<std::ops::Range<i128>> {
+    if samples.is_empty() {
+        return None;
+    }
+    let packet = edit.map_or_else(
+        || InstantNs::ticks(clock.pts(), clock.timescale),
+        |edit| edit.instant(clock.pts()),
+    );
+    let origin = packet.truncated();
+    let at = |n: usize| packet.plus(InstantNs::ticks(n as i128, rate));
+    let begin = at(samples.start).floor - origin;
+    let end = if samples.end == usize::MAX {
+        begin
+    } else {
+        let end = at(samples.end);
+        end.floor + i128::from(end.remainder != 0) - origin
+    };
+    Some(begin..end)
 }
 
 /// Shift all selected track timelines together by `-min_ts` whenever any DTS, PTS, or
@@ -465,4 +560,50 @@ pub(crate) fn normalize_timelines_with_floor(
 /// guaranteeing `>= 0` unsigned `MediaFrame` timestamps while preserving exact inter-track sync.
 pub fn normalize_timelines(tracks: &mut [&mut Vec<IndexedSample>]) -> i128 {
     normalize_timelines_with_floor(tracks, 0)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn aac_edit_keeps_the_movie_media_and_pcm_fractions_through_the_last_addition() {
+        let media = NonZeroU32::new(96_000).unwrap();
+        let rate = NonZeroU32::new(48_000).unwrap();
+        let edit = PresentationEdit {
+            media_timescale: media,
+            movie_timescale: NonZeroU32::new(24_000).unwrap(),
+            interval: MediaInterval {
+                delay: 1,
+                start: 4096,
+                duration: 0,
+            },
+            decoded_ticks: 0,
+            end_ns: None,
+        };
+        let clock = SampleClock {
+            timescale: media,
+            dts: 2048,
+            composition_offset: 0,
+            duration: 2048,
+        };
+        // The packet starts 1022 PCM samples before movie zero. The last
+        // two samples reach the edit delay of 1/24000 s.
+        assert_eq!(edit.timestamps_ns(clock), (-21_291_666, -21_291_666));
+        let span = audio_offsets_ns(clock, Some(edit), rate, 1022..1024).unwrap();
+        assert_eq!(span, 21_291_666..21_333_333);
+        let span = audio_offsets_ns(clock, Some(edit), rate, 1022..1023).unwrap();
+        assert_eq!(span, 21_291_666..21_312_500);
+        assert_eq!(audio_offsets_ns(clock, Some(edit), rate, 0..0), None);
+    }
+
+    #[test]
+    fn full_width_clocks_do_not_multiply_absolute_timestamps_by_three_scales() {
+        let max = NonZeroU32::MAX;
+        let ticks = i128::from(u64::MAX);
+        let time = InstantNs::ticks(ticks, max)
+            .plus(InstantNs::ticks(-ticks + 1, max))
+            .plus(InstantNs::ticks(i128::from(u32::MAX) - 1, max));
+        assert_eq!((time.floor, time.remainder), (1_000_000_000, 0));
+    }
 }

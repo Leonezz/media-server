@@ -599,6 +599,62 @@ fn edited_av2_mp4(
     timing: Option<([i32; 3], u64)>,
     audio_edit_ms: Option<(u32, u32)>,
 ) -> Bytes {
+    let audio = audio_edit_ms.map(|(delay_ms, trim_ms)| {
+        assert!(trim_ms < 64);
+        let mut entries = Vec::new();
+        if delay_ms != 0 {
+            entries.push((u64::from(delay_ms), -1));
+        }
+        if trim_ms != 0 || delay_ms != 0 {
+            entries.push((u64::from(64 - trim_ms), i64::from(trim_ms) * 48));
+        }
+        entries
+    });
+    av2_movie(
+        edits,
+        reordered,
+        timing,
+        1000,
+        audio.as_deref().map(|entries| AacTrack {
+            count: 3,
+            delta: 1024,
+            entries,
+        }),
+    )
+}
+
+#[cfg(any(test, feature = "test-support"))]
+struct AacTrack<'a> {
+    count: usize,
+    delta: u32,
+    entries: &'a [(u64, i64)],
+}
+
+/// Ten 1024-sample AAC packets and independent AV2 keys. Edit durations
+/// use the movie clock. The declared decode delta and media times use 48 kHz.
+#[cfg(any(test, feature = "test-support"))]
+pub fn build_av2_mp4_with_aac_edits(movie_scale: u32, delta: u32, entries: &[(u64, i64)]) -> Bytes {
+    av2_movie(
+        &[],
+        false,
+        None,
+        movie_scale,
+        Some(AacTrack {
+            count: 10,
+            delta,
+            entries,
+        }),
+    )
+}
+
+#[cfg(any(test, feature = "test-support"))]
+fn av2_movie(
+    edits: &[(u64, i64)],
+    reordered: bool,
+    timing: Option<([i32; 3], u64)>,
+    movie_scale: u32,
+    audio: Option<AacTrack<'_>>,
+) -> Bytes {
     use mp4_formats::{
         boxes::{
             CompositionOffsetBox, CttsEntries, CttsEntryV1, EditBox, EditListBox, EditListEntry,
@@ -632,9 +688,11 @@ fn edited_av2_mp4(
     };
     let mut payload = samples.concat();
     let audio_start = payload.len();
-    let audio = audio_edit_ms.map(|ms| {
-        let mut next = demo_aac_payloads();
-        (ms, std::array::from_fn::<_, 3, _>(|_| next()))
+    let audio = audio.map(|track| {
+        let packets = std::iter::repeat_with(demo_aac_payloads())
+            .take(track.count)
+            .collect::<Vec<_>>();
+        (track, packets)
     });
     if let Some((_, packets)) = &audio {
         for packet in packets {
@@ -642,17 +700,17 @@ fn edited_av2_mp4(
         }
     }
     let mdat = encode_raw_box(FourCC::MDAT, &payload).unwrap();
-    movie.mvhd.timescale = NonZeroU32::new(1000).unwrap();
+    movie.mvhd.timescale = NonZeroU32::new(movie_scale).unwrap();
     let (cts, media_end) =
         timing.unwrap_or((if reordered { [0, 80, 40] } else { [0, 40, 80] }, 120));
     movie.mvhd.duration = if edits.is_empty() {
-        media_end
+        media_end * u64::from(movie_scale) / 1000
     } else {
         edits.iter().map(|e| e.0).sum()
     };
     let track = &mut movie.tracks[0];
     track.tkhd.duration = movie.mvhd.duration;
-    track.mdia.mdhd.timescale = movie.mvhd.timescale;
+    track.mdia.mdhd.timescale = NonZeroU32::new(1000).unwrap();
     track.mdia.mdhd.duration = media_end;
     let edit_box = |edits: &[(u64, i64)]| EditBox {
         elst: Some(EditListBox {
@@ -695,19 +753,18 @@ fn edited_av2_mp4(
     table.stsz.mode = SampleSizeMode::Variable(samples.iter().map(|s| s.len() as u32).collect());
     let offset = ftyp.len() + mdat.len() - payload.len();
     table.stco.offsets = vec![offset as u64];
-    if let Some(((delay_ms, trim_ms), packets)) = audio {
-        assert!(trim_ms < 64);
+    if let Some((AacTrack { delta, entries, .. }, packets)) = audio {
         let sizes = SampleSizeMode::Variable(packets.iter().map(|p| p.len() as u32).collect());
-        let play = u64::from(64 - trim_ms);
-        let delay = u64::from(delay_ms);
-        let mut audio = demo_aac_track(2, play + delay, sizes);
-        audio.mdia.minf.stbl.stco.offsets = vec![(offset + audio_start) as u64];
-        let selected = (play, i64::from(trim_ms) * 48);
-        audio.edts = if delay > 0 {
-            Some(edit_box(&[(delay, -1), selected]))
+        let duration = if entries.is_empty() {
+            packets.len() as u64 * u64::from(delta) * u64::from(movie_scale) / 48_000
         } else {
-            (trim_ms > 0).then(|| edit_box(&[selected]))
+            entries.iter().map(|e| e.0).sum()
         };
+        let mut audio = demo_aac_track(2, duration, sizes);
+        audio.mdia.mdhd.duration = packets.len() as u64 * u64::from(delta);
+        audio.mdia.minf.stbl.stts.entries[0].sample_delta = delta;
+        audio.mdia.minf.stbl.stco.offsets = vec![(offset + audio_start) as u64];
+        audio.edts = (!entries.is_empty()).then(|| edit_box(entries));
         movie.mvhd.duration = movie.mvhd.duration.max(audio.tkhd.duration);
         movie.mvhd.next_track_id = 3;
         movie.tracks.push(audio);

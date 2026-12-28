@@ -83,7 +83,7 @@ struct SelectedTrack {
     parameters: Option<InbandParameterSets>,
     av2: Option<Box<Av2TemporalAssembler>>,
     av2_constraint: crate::av2::SequenceConstraint,
-    edit: Option<PresentationEdit>,
+    edit: Result<Option<PresentationEdit>, crate::timeline::MediaEditError>,
     frag: TrackFragmentDefaults,
 }
 
@@ -133,6 +133,13 @@ fn record_spans(trak: &TrackBox, payload: &[u8], header_size: u64) -> Arc<[Optio
 }
 
 impl SelectedTrack {
+    fn edit_end_ns(&self) -> Option<i128> {
+        match self.edit {
+            Ok(Some(edit)) => edit.end_ns,
+            Ok(None) | Err(_) => None,
+        }
+    }
+
     fn new(
         moov: &MovieBox,
         trak: &TrackBox,
@@ -173,6 +180,16 @@ impl SelectedTrack {
             fallback_constant_iv,
             stbl_senc,
         );
+        // A delivery path cannot express a series of cuts as one PCM trim.
+        // The inventory path keeps the same error with the physical samples.
+        if trak.mdia.hdlr.handler_type == HandlerType::Audio
+            && let Err(error) = state.edit
+        {
+            return Err(Mp4AdapterError::InvalidSampleTable(format!(
+                "track {} audio edit. {error}",
+                trak.tkhd.track_id
+            )));
+        }
         state.av2_constraint = av2_constraint;
         Ok(state)
     }
@@ -224,9 +241,7 @@ impl SelectedTrack {
         fallback_constant_iv: Option<[u8; 16]>,
         stbl_senc: Option<Arc<[SampleEncryptionEntry]>>,
     ) -> Self {
-        let edit = frag
-            .next_dts_ticks
-            .and_then(|ticks| PresentationEdit::from_track(trak, moov.mvhd.timescale, ticks));
+        let edit = PresentationEdit::from_track(trak, moov.mvhd.timescale, frag.next_dts_ticks);
         // AV2 selects parameter sets at the frame header. MPEG audio and
         // AC-3 also need a sample before they can publish a configuration.
         let needs_configuration = matches!(
@@ -720,7 +735,8 @@ impl SelectedTrack {
                 // This hint belongs to the first encoded packet only. A
                 // receiver joining at a later tfdt must not skip it again.
                 if sample.dts_ns == self.frag.edit_shift_ns + timeline_shift_ns
-                    && let Some(edit) = self.edit.and_then(|e| e.for_audio(*codec))
+                    && let Ok(Some(edit)) = self.edit
+                    && let Some(edit) = edit.for_audio(*codec)
                 {
                     frame_info.presentation = edit.audio(format.sample_rate.as_hz())?;
                 }
@@ -1304,7 +1320,7 @@ impl DemuxTracks {
         if !info.declared_duration {
             let mut end = fs.sample.pts_ns - self.timeline_shift_ns.unwrap_or_default()
                 + i128::from(fs.sample.duration_ns);
-            if let Some(limit) = self.selected(fs.kind).edit.and_then(|e| e.end_ns) {
+            if let Some(limit) = self.selected(fs.kind).edit_end_ns() {
                 end = end.min(limit);
             }
             if let Ok(end) = u64::try_from(end) {
@@ -2039,7 +2055,7 @@ fn compute_duration_ns(
                     .iter()
                     .map(|s| s.pts_ns + i128::from(s.duration_ns))
                     .max();
-                let track_end = match (sample_end, track.edit.and_then(|edit| edit.end_ns)) {
+                let track_end = match (sample_end, track.edit_end_ns()) {
                     (Some(a), Some(b)) => a.min(b),
                     (Some(end), None) | (None, Some(end)) => end,
                     // No finite bound for this track at init.

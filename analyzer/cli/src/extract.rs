@@ -161,8 +161,7 @@ impl Request {
             }
             let (first, time) = if clock == Clock::Pts
                 && frame.kind == FrameKind::Audio
-                && s.mp4_record(frame.id)
-                    .is_some_and(|r| r.audible_samples.is_some())
+                && s.mp4_record(frame.id).is_some()
             {
                 let Some((first, audible_ns)) = s.mp4_audio_start(frame.id) else {
                     continue;

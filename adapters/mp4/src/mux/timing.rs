@@ -1,6 +1,6 @@
 use std::num::{NonZeroU32, NonZeroU64};
 
-use codec_common::audio::AudioPresentation;
+use codec_common::audio::{AudioConfig, AudioPresentation};
 use media_core::sample::SampleClock;
 use mp4_formats::{
     boxes::{EditBox, EditListBox, EditListEntry},
@@ -25,6 +25,55 @@ pub struct RemuxAudioStart {
     pub timescale: NonZeroU32,
     pub dts_ns: u64,
     pub presentation: Option<AudioPresentation>,
+}
+
+pub(super) fn audio_sample_ticks(
+    scale: NonZeroU32,
+    duration: Option<NonZeroU64>,
+    packet: u32,
+) -> u32 {
+    let packet = packet.max(1);
+    duration.map_or(packet, |duration| {
+        rescale_ns_to_ticks(duration.get(), scale.get()).clamp(1, u64::from(packet)) as u32
+    })
+}
+
+impl RemuxAudioStart {
+    /// The movie writer derives all preceding durations from adjacent DTS.
+    /// Only the final packet can shorten the selected decode extent. For
+    /// non-Opus edits its intrinsic length comes from the active description.
+    pub fn check_end(
+        &self,
+        last_dts_ns: u64,
+        last_clock: SampleClock,
+        last_config: &AudioConfig,
+    ) -> Mp4AdapterResult<()> {
+        let Some(edit) = self.presentation.filter(|edit| edit.skip_samples != 0) else {
+            return Ok(());
+        };
+        let delta = last_dts_ns.checked_sub(self.dts_ns).ok_or_else(|| {
+            Mp4AdapterError::InvalidSampleTable("audio decode clock moved backwards".into())
+        })?;
+        let start = rescale_ns_to_ticks(delta, self.timescale.get());
+        let duration =
+            crate::timeline::u_ticks_to_ns(last_clock.duration.into(), last_clock.timescale);
+        let ticks = audio_sample_ticks(
+            self.timescale,
+            NonZeroU64::new(duration),
+            crate::track::audio_default_sample_ticks(last_config),
+        );
+        let end = start.checked_add(u64::from(ticks)).ok_or_else(|| {
+            Mp4AdapterError::InvalidSampleTable(
+                "audio decode duration exceeds the track clock".into(),
+            )
+        })?;
+        if end <= edit.skip_samples {
+            return Err(Mp4AdapterError::InvalidSampleTable(
+                "recording ended in audio priming".into(),
+            ));
+        }
+        Ok(())
+    }
 }
 
 /// Constant-space preflight for a video cut requiring a presentation edit.

@@ -4,8 +4,8 @@ use super::*;
 use analyzer_inputs::{
     FrameId, FrameKind, Inputs, Movie, Mp4VideoEdit, Mp4VideoProjection,
     demo::{
-        build_edited_av2_mp4, build_edited_av2_mp4_with_aac, build_vfr_av2_mp4,
-        build_vfr_av2_mp4_with_aac,
+        build_av2_mp4_with_aac_edits, build_edited_av2_mp4, build_edited_av2_mp4_with_aac,
+        build_vfr_av2_mp4, build_vfr_av2_mp4_with_aac,
     },
 };
 
@@ -901,7 +901,7 @@ fn check_aac_clock(path: &str, trim_ms: u32) -> [FrameId; 3] {
             (clock.timescale.get(), clock.dts, clock.duration),
             (48_000, i as u64 * 1024, 1024)
         );
-        let pts = i as i128 * 1024 * 1_000_000_000 / 48_000 - i128::from(trim_ms) * 1_000_000;
+        let pts = (i as i128 * 1024 - i128::from(trim_ms) * 48) * 1_000_000_000 / 48_000;
         assert_eq!(packet.edited_ns, Some((pts, pts)));
         assert_eq!(session.frame_time(frame.id).unwrap().elapsed_ticks, pts);
         assert_eq!(frame.pts_ms, (pts / 1_000_000) as i64);
@@ -1032,16 +1032,274 @@ fn mp4_decode_clock_still_selects_the_physical_priming_packet() {
             "--dry-run",
         ])
     };
-    let dts = audio("dts", "21ms");
+    let dts = audio("dts", "34ms");
     let pts = audio("pts", "1ms");
     for plan in [&pts, &dts] {
         assert_eq!(plan["selection"]["start"], 3);
-        assert_eq!(plan["data"]["matched_timed_records"], 1);
+        assert_eq!(plan["selection"]["end_inclusive"], 5);
+        assert_eq!(plan["data"]["output"]["records"], 2);
     }
-    assert_eq!(dts["selection"]["end_inclusive"], 3);
-    assert_eq!(dts["data"]["output"]["records"], 1);
-    assert_eq!(pts["selection"]["end_inclusive"], 5);
-    assert_eq!(pts["data"]["output"]["records"], 2);
+    assert_eq!(dts["data"]["matched_timed_records"], 2);
+    assert_eq!(pts["data"]["matched_timed_records"], 1);
+    let dir = tempfile::tempdir().unwrap();
+    rejected_audio_clip(
+        &dir,
+        TRAIN,
+        &["--clock", "dts", "--from", "0ms", "--to", "21ms"],
+    );
+}
+
+fn rejected_audio_clip(dir: &tempfile::TempDir, path: &str, selection: &[&str]) {
+    let out = dir.path().join("invalid.mp4");
+    let args = [&["extract", path, "--audio-track", "1"][..], selection].concat();
+    probe(&[args.as_slice(), &["--dry-run"]].concat(), 2);
+    probe(
+        &[args.as_slice(), &["-o", out.to_str().unwrap()]].concat(),
+        2,
+    );
+    assert!(!out.exists());
+}
+
+#[test]
+fn mp4_aac_movie_delay_and_packet_time_round_only_after_addition() {
+    // Each delay is exactly 2/48000 s. Together with 1024/48000 s it lands
+    // on a microsecond boundary, even with a different movie timescale.
+    for (scale, delay, play) in [(48_000, 2, 10_240), (24_000, 1, 5_120)] {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("delayed.mp4");
+        std::fs::write(
+            &path,
+            build_av2_mp4_with_aac_edits(scale, 1024, &[(delay, -1), (play, 0)]),
+        )
+        .unwrap();
+        let path = path.to_str().unwrap();
+        let source = Inputs::open_file(path).unwrap();
+        let second = source
+            .frames
+            .iter()
+            .filter(|f| f.kind == FrameKind::Audio)
+            .nth(1)
+            .unwrap();
+        let packet = source.mp4_record(second.id).unwrap();
+        assert_eq!(packet.clock().unwrap().dts, 1024);
+        assert_eq!(packet.edited_ns, Some((21_375_000, 21_375_000)));
+        assert_eq!(
+            source.frame_time(second.id).unwrap().elapsed_ticks,
+            21_375_000
+        );
+        assert_eq!(
+            source.mp4_audio_start(second.id),
+            Some((second.id, 21_375_000))
+        );
+        let select = |from, to| {
+            [
+                "--audio-track",
+                "1",
+                "--clock",
+                "pts",
+                "--from",
+                from,
+                "--to",
+                to,
+            ]
+        };
+        probe(
+            &[
+                &["extract", path][..],
+                &select("21374us", "21375us"),
+                &["--dry-run"],
+            ]
+            .concat(),
+            4,
+        );
+        let out = copy_movie(&dir, "second.mp4", path, &select("21375us", "21376us"));
+        let copied = Inputs::open_file(out).unwrap();
+        let mut packets = copied.frames.iter().filter(|f| f.kind == FrameKind::Audio);
+        let only = packets.next().unwrap();
+        assert!(packets.next().is_none());
+        assert_eq!(
+            source
+                .source
+                .slice_bytes(second.payload_range.clone())
+                .unwrap(),
+            copied
+                .source
+                .slice_bytes(only.payload_range.clone())
+                .unwrap()
+        );
+    }
+}
+
+#[test]
+fn mp4_aac_multiple_media_edits_keep_physical_packets_without_unedited_fallback() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("cuts.mp4");
+    std::fs::write(
+        &path,
+        build_av2_mp4_with_aac_edits(48_000, 1024, &[(1024, 4096), (1024, 8192)]),
+    )
+    .unwrap();
+    let path = path.to_str().unwrap();
+    let session = Inputs::open_file(path).unwrap();
+    let packets = session
+        .frames
+        .iter()
+        .filter(|f| f.kind == FrameKind::Audio)
+        .collect::<Vec<_>>();
+    assert_eq!(packets.len(), 10);
+    for (i, f) in packets.iter().enumerate() {
+        let record = session.mp4_record(f.id).unwrap();
+        assert_eq!(record.clock().unwrap().dts, 1024 * i as u64);
+        assert!(record.edited_ns.is_none());
+        assert!(session.frame_time(f.id).is_none());
+        assert_eq!(session.mp4_audio_start(f.id), None);
+    }
+    let issues = report(&["query", "issues", path]);
+    assert_eq!(
+        issues["data"]["rows"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter(|r| r["code"] == "MP4_UNSUPPORTED_AUDIO_EDIT")
+            .count(),
+        1
+    );
+    probe(
+        &[
+            "extract",
+            path,
+            "--audio-track",
+            "1",
+            "--clock",
+            "pts",
+            "--from",
+            "64000us",
+            "--to",
+            "64001us",
+            "--dry-run",
+        ],
+        4,
+    );
+    rejected_audio_clip(
+        &dir,
+        path,
+        &["--clock", "dts", "--from", "64000us", "--to", "64001us"],
+    );
+    let records = format!("{}..{}", packets[3].id.0, packets[4].id.0);
+    rejected_audio_clip(&dir, path, &["--records", &records]);
+    let out = copy_movie(
+        &dir,
+        "keys.mp4",
+        path,
+        &[
+            "--video-track",
+            "0",
+            "--clock",
+            "pts",
+            "--from",
+            "0ms",
+            "--to",
+            "120ms",
+        ],
+    );
+    assert_eq!(samples(&out).len(), 3);
+}
+
+#[test]
+fn mp4_aac_priming_only_fails_before_output_but_preroll_with_audio_is_preserved() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("priming.mp4");
+    std::fs::write(
+        &path,
+        build_av2_mp4_with_aac_edits(48_000, 1024, &[(8192, 2048)]),
+    )
+    .unwrap();
+    let path = path.to_str().unwrap();
+    for end in ["1ms", "42ms"] {
+        rejected_audio_clip(
+            &dir,
+            path,
+            &["--clock", "dts", "--from", "0ms", "--to", end],
+        );
+    }
+    let out = copy_movie(
+        &dir,
+        "audible.mp4",
+        path,
+        &[
+            "--audio-track",
+            "1",
+            "--clock",
+            "pts",
+            "--from",
+            "0ms",
+            "--to",
+            "1ms",
+        ],
+    );
+    let copied = Inputs::open_file(out).unwrap();
+    let packets = copied
+        .frames
+        .iter()
+        .filter(|f| f.kind == FrameKind::Audio)
+        .map(|f| f.id)
+        .collect::<Vec<_>>();
+    assert_eq!(packets.len(), 3);
+    assert_eq!(copied.mp4_audio_start(packets[0]), None);
+    assert_eq!(copied.mp4_audio_start(packets[1]), None);
+    assert_eq!(copied.mp4_audio_start(packets[2]), Some((packets[0], 0)));
+}
+
+#[test]
+fn mp4_aac_preflight_caps_the_last_packet_and_allows_padding_after_audible_pcm() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("duration.mp4");
+    let path = path.to_str().unwrap();
+    let first = ["--clock", "dts", "--from", "0ms", "--to", "1ms"];
+    // The first stts delta includes a gap, but one AAC-LC packet still
+    // decodes only 1024 samples. Neither plan nor writer can fill the gap.
+    std::fs::write(
+        path,
+        build_av2_mp4_with_aac_edits(48_000, 3072, &[(8192, 2048)]),
+    )
+    .unwrap();
+    rejected_audio_clip(&dir, path, &first);
+    // Only the fifth packet contributes PCM. A range enclosing it can
+    // include both leading priming and trailing padding.
+    std::fs::write(
+        path,
+        build_av2_mp4_with_aac_edits(48_000, 1024, &[(1024, 4096)]),
+    )
+    .unwrap();
+    rejected_audio_clip(
+        &dir,
+        path,
+        &["--clock", "dts", "--from", "120ms", "--to", "200ms"],
+    );
+    let out = copy_movie(
+        &dir,
+        "padded.mp4",
+        path,
+        &[
+            "--audio-track",
+            "1",
+            "--clock",
+            "dts",
+            "--from",
+            "0ms",
+            "--to",
+            "200ms",
+        ],
+    );
+    let copied = Inputs::open_file(out).unwrap();
+    assert_eq!(
+        copied
+            .frames
+            .iter()
+            .filter(|f| copied.mp4_audio_start(f.id).is_some())
+            .count(),
+        1
+    );
 }
 
 #[test]

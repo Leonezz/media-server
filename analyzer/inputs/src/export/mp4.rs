@@ -221,6 +221,19 @@ impl TrackIndex {
                 {
                     EditImpact::Retimed
                 }
+                None if frame.kind == FrameKind::Audio => {
+                    if let Some(error) = draft.container_configs.mp4.audio_edit_error(r) {
+                        EditImpact::Unsupported(error.reason())
+                    } else if r
+                        .audible_samples
+                        .as_ref()
+                        .is_some_and(|samples| samples.is_empty())
+                    {
+                        EditImpact::Excluded
+                    } else {
+                        EditImpact::Intact
+                    }
+                }
                 _ => EditImpact::Intact,
             };
             if self
@@ -356,6 +369,34 @@ impl TrackIndex {
             )));
         }
         Ok(needed)
+    }
+
+    /// The muxer can keep whole priming packets only when the selected
+    /// interval reaches audible PCM. The last packet may itself be padding.
+    fn check_audio_edit(&self, first: FrameId, last: FrameId) -> AnalyzerResult<()> {
+        let edit = self.edits.partition_point(|&(id, _)| id <= first);
+        let mut audible = edit == 0;
+        for &(id, impact) in self.edits.range(edit.saturating_sub(1)..) {
+            if id > last {
+                break;
+            }
+            match impact {
+                EditImpact::Unsupported(reason) => {
+                    return Err(AnalyzerError::InvalidRange(format!(
+                        "MP4 audio edit at sample #{}. {reason}",
+                        id.max(first).0
+                    )));
+                }
+                EditImpact::Excluded => {}
+                _ => audible = true,
+            }
+        }
+        if !audible {
+            return Err(AnalyzerError::InvalidRange(
+                "MP4 audio selection contains only priming or padding".into(),
+            ));
+        }
+        Ok(())
     }
 
     fn check(&self, first: FrameId, last: FrameId) -> AnalyzerResult<()> {
@@ -658,6 +699,7 @@ pub(super) fn plan(
         }
         entries.check(first, last)?;
         if track.kind == TrackKind::Audio {
+            entries.check_audio_edit(first, last)?;
             super::plan::check_audio_start(session, session.frame(first).ok_or_else(missing)?)?;
         }
         total_bytes = total_bytes.checked_add(bytes).ok_or_else(|| {
@@ -730,6 +772,14 @@ pub(super) fn plan(
                             dts_ns: record.dts_ns,
                             presentation,
                         });
+                    }
+                    if id == last_cfg {
+                        let last = session.mp4_record(last).ok_or_else(missing)?;
+                        audio_start
+                            .as_ref()
+                            .ok_or_else(missing)?
+                            .check_end(last.dts_ns, last.clock().ok_or_else(missing)?, &adjusted)
+                            .map_err(|error| AnalyzerError::InvalidRange(error.to_string()))?;
                     }
                 }
                 _ => return Err(missing()),
