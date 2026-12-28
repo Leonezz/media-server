@@ -1049,10 +1049,15 @@ usage unverified. Neither provider implements pixel-level prediction traces.
   4:2:2, 4:4:4 and scaled embedded pictures the decoder checks any active
   raw MD5 declaration against all components before applying film grain.
   An explicit redisplay can supply the first declaration for a producer.
-  Ordinary temporal layers use the verified references and global motion
-  parameters. Switch and RAS pictures require a representation that preserves reference
-  distances and the active prediction and restoration tools. The decoder
-  joins complete tile groups without changing the source index.
+  The backend decodes Switch and RAS headers with their own refresh and
+  reference-distance rules. Open-loop keys retain leading references for
+  tile groups, TIP and explicit redisplays across temporal and embedded
+  layers. The first regular unit retires references not refreshed or
+  imported by the open key. Complete bitstream consumers can call
+  `Av2OutputOrder::finish` to release the last pending pictures once per
+  logical stream. A segment or a recording cut alone leaves their display
+  status unresolved. The decoder joins complete tile groups without
+  changing the source index.
   [Block inspection](decode/src/elementary/av2_blocks.rs) binds each luma
   leaf to its coded tile group, including continuations, and resolves ranked
   references through the pre-refresh map to the originating unit. Translations

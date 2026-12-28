@@ -184,6 +184,7 @@ fn multi_slot_refresh_interleaves_writes_and_outputs_each_picture_once() {
     let high = assemble(&mut a, vec![td(), masked_implicit(3, 0b0011_0000)]).unwrap();
     let batch = one_output(&mut order, &high, 13).unwrap();
     assert!(batch.before.is_empty() && batch.after.is_empty());
+    assert_eq!(order.clone().finish(), [13]);
     // Slot 1 already contains picture 22 when overwriting slot 4 invokes
     // output_frame_buffers(4). Slot 5 is another copy of 13, and writing
     // slot 6 must not make the already displayed picture 22 eligible again.
@@ -191,6 +192,7 @@ fn multi_slot_refresh_interleaves_writes_and_outputs_each_picture_once() {
     let batch = one_output(&mut order, &low, 22).unwrap();
     assert_eq!(batch.before, [22, 13]);
     assert!(batch.after.is_empty());
+    assert!(order.clone().finish().is_empty());
     let restart = assemble(&mut a, vec![td(), sequence, clk()]).unwrap();
     assert!(
         one_output(&mut order, &restart, 0)
@@ -430,6 +432,10 @@ fn a_continuous_msdo_releases_each_stream_at_its_own_key_across_sample_entries()
     let mut a = Av2TemporalAssembler::default();
     let mut order = Av2OutputOrder::default();
     multistream_with_pending(&mut a, &mut order);
+    assert_eq!(order.clone().finish(), [2, 4, 12, 14]);
+    let mut interrupted = order.clone();
+    interrupted.reset();
+    assert!(interrupted.finish().is_empty());
     let mut next = Av2TemporalAssembler::default();
     let both = assemble(
         &mut next,
@@ -466,6 +472,7 @@ fn a_continuous_msdo_releases_each_stream_at_its_own_key_across_sample_entries()
     let first = assemble(&mut next, vec![td(), operation(false), seq(), clk()]).unwrap();
     let batch = order.observe_reconfigured_unit(&first, |_| 20).unwrap();
     assert_eq!(batch[0].before, [2, 4]);
+    assert_eq!(order.clone().finish(), [12, 14]);
     let second_key = || {
         vec![
             td(),

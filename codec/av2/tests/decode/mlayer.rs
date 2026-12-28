@@ -216,6 +216,7 @@ pub(super) fn rendered(stream: &[Av2TemporalUnit], mode: OutputMode) -> (Vec<usi
             shown.extend(release.after);
         }
     }
+    shown.extend(order.finish());
     let bytes = shown
         .iter()
         .flat_map(|&i| grain::visible_bytes(pictures[i].as_ref().unwrap()))

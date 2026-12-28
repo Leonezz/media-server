@@ -38,6 +38,49 @@ fn leading_headers_replay_the_right_slots_and_keep_later_predictions() {
 // Every leading tile addresses other slots until a later overwrite.
 const EXTRA_BRIDGE: &[u8] = include_bytes!("../data/avm-leading-bridge.obu");
 
+// Repack the same AVM frames. T3 has explicit temporal dependencies.
+// In the two-M version the leading frames are M1/T1, the bridge is
+// selected in slot 7 and the last M0 picture waits for bitstream end.
+const TEMPORAL: &[u8] = include_bytes!("../data/avm-leading-t3.obu");
+const EMBEDDED: &[u8] = include_bytes!("../data/avm-leading-m1.obu");
+
+#[test]
+fn layered_open_keys_retain_the_leading_sources_and_release_the_last_picture_once() {
+    for (data, layer, expected, tail, digest) in [
+        (
+            TEMPORAL,
+            (0, 3),
+            [1, 6, 5, 8, 4, 11, 10, 13, 3, 15, 16, 14],
+            &[][..],
+            "25fc3177d9387f6317926611e3097c17d4d81846ecc5599df58733e542babfcb",
+        ),
+        (
+            EMBEDDED,
+            (1, 1),
+            [1, 7, 6, 9, 5, 12, 11, 14, 4, 16, 17, 15],
+            &[15][..],
+            "7f35b1b216a97aa77becf94d1359bfa952e1aa5b9d295494b0c492e5e5cec14b",
+        ),
+    ] {
+        let stream = assemble(data, &[(0, data.len())]);
+        let tip = stream[4].frames()[0].header();
+        assert_eq!(tip.obu_type, Av2ObuType::LeadingTip);
+        assert_eq!((tip.mlayer_id(), tip.tlayer_id()), layer);
+        let mut order = codec_av2::assembly::Av2OutputOrder::default();
+        let mut base = 0;
+        for unit in &stream {
+            order.observe_unit(unit, |i| base + i).unwrap();
+            base += unit.frames().len();
+        }
+        assert_eq!(order.finish(), tail);
+        for mode in [OutputMode::Reconstruction, OutputMode::Display] {
+            let (ids, samples) = mlayer::rendered(&stream, mode);
+            assert_eq!(ids, expected);
+            assert_eq!(format!("{:x}", Sha256::digest(samples)), digest);
+        }
+    }
+}
+
 fn leading_bridge_tip() -> Vec<u8> {
     // Show slot 7 before and after the OLK. Its 64x64 reconstruction
     // contributes the past reference for the leading TIP at hint 3.
@@ -95,7 +138,13 @@ fn an_open_key_keeps_a_bridge_for_leading_redisplay_and_tip() {
 #[test]
 #[ignore = "requires AVM 1.0.0 avmdec on PATH"]
 fn leading_tip_and_redisplays_match_avm() {
-    for input in [LEADING, EXTRA_BRIDGE, &leading_bridge_tip()] {
+    for input in [
+        LEADING,
+        EXTRA_BRIDGE,
+        &leading_bridge_tip(),
+        TEMPORAL,
+        EMBEDDED,
+    ] {
         let stream = assemble(input, &[(0, input.len())]);
         let (_, actual) = mlayer::rendered(&stream, OutputMode::Reconstruction);
         let reference = grain::avm_output(&stream, OutputMode::Reconstruction);

@@ -24,24 +24,15 @@ pub(super) fn check(frame: &Av2CodedFrame) -> Result<(), DecodeError> {
         return Ok(());
     }
     let kind = frame.header().obu_type;
-    match kind {
-        Av2ObuType::ClosedLoopKey | Av2ObuType::RegularSef => return Ok(()),
-        Av2ObuType::RegularTileGroup => {}
-        Av2ObuType::RegularTip if embedded => {}
-        // §6.17.2 selects exactly one layer-checked slot. Bridge refresh
-        // applies directly to the shared map without projecting a tile header.
-        Av2ObuType::BridgeFrame => return Ok(()),
-        Av2ObuType::Switch | Av2ObuType::RasFrame => return Ok(()),
-        _ if embedded => {
-            return Err(DecodeError::Unsupported(
-                "special frame in an embedded-layer sequence",
-            ));
-        }
-        _ => {
-            return Err(DecodeError::Unsupported(
-                "temporal layers with special frame types",
-            ));
-        }
+    // §5.18.2. Only inter tiles and TIP can need projection of an
+    // implicit list. Key, switch, bridge and redisplay instructions
+    // carry their own refresh or slot selection.
+    if !matches!(
+        kind,
+        Av2ObuType::RegularTileGroup | Av2ObuType::LeadingTileGroup
+    ) && !kind.is_tip_frame()
+    {
+        return Ok(());
     }
     let info = frame.info();
     if (info.frame_is_inter == Some(true) || kind.is_tip_frame())

@@ -1,5 +1,5 @@
-//! AV2 §§5.18.2, 7.3.2, 7.21 and 7.23. Only a committed instruction releases a
-//! picture here. A cut recording does not imply a decoder end-of-sequence flush.
+//! AV2 §§5.18.2, 7.1, 7.3.2, 7.21 and 7.23. A committed instruction or
+//! the explicit end of a complete bitstream can release implicit pictures.
 
 use super::{
     Av2AssemblyError as Problem, Av2AssemblyPosition, Av2CodedFrame, Av2Output, Av2TemporalUnit,
@@ -117,6 +117,16 @@ impl<T> Av2OutputOrder<T> {
     /// Each pending reconstruction owns at least one reference slot in
     /// its extended layer. Multiple slots can refer to the same picture.
     pub const MAX_PENDING_PER_LAYER: usize = crate::frame::NUM_REF_FRAMES;
+
+    /// Output all remaining eligible reconstructions at the end of a complete
+    /// bitstream (§§7.1 and 7.21.5). Visit independent streams in logical
+    /// stream order and each stream's pictures in display order.
+    ///
+    /// A segment boundary or the end of a cut recording does not establish
+    /// this condition. Keep the tracker for a continuation or discard it.
+    pub fn finish(mut self) -> Vec<T> {
+        self.flush_streams()
+    }
 
     /// Discard pending displays without emitting output.
     pub fn reset(&mut self) {
