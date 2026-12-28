@@ -427,10 +427,12 @@ impl SliceHeader {
         self.field_pic_flag == Some(true)
             && other.field_pic_flag == Some(true)
             && matches!((self.bottom_field_flag,other.bottom_field_flag),(Some(a),Some(b)) if a!=b)
-            && self.frame_num == other.frame_num
+            // §7.4.3 resets frame_num after marking. Only same_picture
+            // (§7.4.1.2.4) still compares the original syntax elements.
+            && other.frame_num == if self.marking.has_mmco5() { 0 } else { self.frame_num }
             && (self.nal_ref_idc != 0) == (other.nal_ref_idc != 0)
             && other.idr_pic_id.is_none()
-            && !matches!(&other.marking,RefMarking::Adaptive(ops) if ops.contains(&Mmco::Reset))
+            && !other.marking.has_mmco5()
     }
 
     pub fn inspect_ebsp(
@@ -599,7 +601,7 @@ impl SliceHeader {
         };
         if let Some(width) = s.log2_max_pic_order_cnt_lsb_minus4
             && s.pic_order_cnt_type == 0
-            && matches!(&marking, RefMarking::Adaptive(ops) if ops.contains(&Mmco::Reset))
+            && marking.has_mmco5()
             && delta_pic_order_cnt_bottom < 1 - (1i64 << (width + 4))
         {
             return Err(invalid("delta_pic_order_cnt_bottom too small for MMCO 5"));

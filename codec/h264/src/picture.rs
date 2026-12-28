@@ -12,7 +12,7 @@ pub use codec_h26x::annexb::NalPlacement;
 
 use crate::{
     errors::{H264CodecError, H264CodecResult},
-    slice::{Mmco, RefMarking, SliceHeader, SliceType},
+    slice::{RefMarking, SliceHeader, SliceType},
     sps::Sps,
 };
 use dpb::Dpb;
@@ -53,8 +53,10 @@ fn marked_fields(fields: [i64; 2], before: i64, after: i64) -> [i64; 2] {
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Picture {
+    /// Signalled frame_num of the first coded picture, before any MMCO 5.
     pub frame_num: u16,
-    /// PicOrderCnt used for list construction and prediction before MMCO 5.
+    /// PicOrderCnt before marking. Across an MMCO 5 boundary this is
+    /// the resetting picture's POC, independent of the following field.
     pub prediction_poc: i64,
     /// TopFieldOrderCnt and BottomFieldOrderCnt before marking. MBAFF
     /// uses both independently for direct and implicit weighted prediction.
@@ -72,7 +74,20 @@ pub struct Picture {
 #[cfg(feature = "decode")]
 impl Picture {
     pub(crate) fn marked_fields(&self) -> [i64; 2] {
-        marked_fields(self.prediction_fields, self.prediction_poc, self.poc)
+        match &self.marking {
+            PictureMarking::Frame(_) => {
+                marked_fields(self.prediction_fields, self.prediction_poc, self.poc)
+            }
+            PictureMarking::Fields { first, markings } => {
+                let mut fields = self.prediction_fields;
+                if markings[0].has_mmco5() {
+                    // Only the first field was reset. The second was already
+                    // decoded in the new POC domain.
+                    fields[*first as usize] = 0;
+                }
+                fields
+            }
+        }
     }
 }
 
@@ -358,11 +373,14 @@ impl PictureTracker {
             return Err(invalid("unsupported AVC reference field marking"));
         }
         let reference = first.nal_ref_idc != 0;
+        let frame_num = first.frame_num;
         let mut header = first;
+        let first_parity = Parity::of(&header)?;
+        let mut parity = first_parity;
+        let order = self.order.next(&header, sps)?;
+        let mut poc = order.fields[parity as usize];
         let mut fields = [0; 2];
-        let mut parity = Parity::of(&header)?;
-        let mut poc = self.order.next(&header, sps)?.marked;
-        fields[parity as usize] = poc;
+        fields[parity as usize] = order.marked;
         let mut lists = vec![self.dpb.field_lists(&header, sps, poc, parity)?];
         let mut origins = SliceOrigins::new(sps);
         origins.observe(&header)?;
@@ -406,18 +424,25 @@ impl PictureTracker {
         }
         let first_marking = original_marking.ok_or_else(|| invalid("missing second AVC field"))?;
         let poc = fields[0].min(fields[1]);
+        let mut prediction_fields = fields;
+        prediction_fields[first_parity as usize] = order.fields[first_parity as usize];
+        let prediction_poc = if first_marking.has_mmco5() {
+            prediction_fields[first_parity as usize]
+        } else {
+            poc
+        };
         if reference {
             self.dpb.finish_pair(&header, sps, fields, id)?;
         }
         Ok(Picture {
             video_signal: sps.video_signal(),
-            frame_num: header.frame_num,
-            prediction_poc: poc,
-            prediction_fields: fields,
+            frame_num,
+            prediction_poc,
+            prediction_fields,
             poc,
             is_reference: reference,
             marking: PictureMarking::Fields {
-                first: parity.other(),
+                first: first_parity,
                 markings: [first_marking, header.marking],
             },
             slices: lists,
@@ -626,14 +651,19 @@ impl OrderState {
         if reference {
             self.previous_reference = h.frame_num;
         }
-        if matches!(&h.marking, RefMarking::Adaptive(ops) if ops.contains(&Mmco::Reset)) {
+        if h.marking.has_mmco5() {
             if before <= self.highest_poc {
                 return Err(invalid(
                     "AVC MMCO 5 picture precedes an earlier decoded picture",
                 ));
             }
             *self = Self {
-                previous_lsb: top - before,
+                // §8.2.1.1. A previous bottom field contributes zero.
+                previous_lsb: if h.bottom_field_flag == Some(true) {
+                    0
+                } else {
+                    top - before
+                },
                 ..Self::default()
             };
             Ok(OrderCounts {
@@ -656,7 +686,10 @@ mod tests {
     use wire_codec::{BitWrite, MsbBitWriter, RbspBitReader};
 
     use super::*;
-    use crate::{slice::AvcParameterSets, sps::PicOrderCntType1};
+    use crate::{
+        slice::{AvcParameterSets, Mmco},
+        sps::PicOrderCntType1,
+    };
 
     // libx264, 128x96, ref=2, bframes=2, b-pyramid=none and slices=2.
     // Only the NAL prefixes through the end of slice_header are needed.
@@ -756,6 +789,26 @@ mod tests {
             slot,
             only_field: None,
         }
+    }
+
+    #[test]
+    fn reset_changes_the_pair_number_but_not_the_slice_boundary() {
+        let (mut first, _) = fixture();
+        first.idr_pic_id = None;
+        first.frame_num = 7;
+        first.field_pic_flag = Some(true);
+        first.bottom_field_flag = Some(true);
+        first.marking = RefMarking::Adaptive(vec![Mmco::Reset]);
+        let mut other = first.clone();
+        assert!(first.same_picture(&other));
+        other.frame_num = 0;
+        assert!(!first.same_picture(&other));
+        other.bottom_field_flag = Some(false);
+        assert!(!first.complementary_field(&other)); // second field cannot reset
+        other.marking = RefMarking::Sliding;
+        assert!(first.complementary_field(&other));
+        other.frame_num = first.frame_num;
+        assert!(!first.complementary_field(&other));
     }
 
     #[test]
