@@ -1256,16 +1256,18 @@ pub fn add_spatial_candidate(
             (!seq_hdr.tip_refine_mv && imin(b_dim[0] as i32, b_dim[1] as i32) >= 4)
                 || b.bs == crate::levels::BlockSize::Bs256x256 as u8
         };
-        // dav2d a8081ad4: align to 16x16 relative to the neighbour block's own
-        // top-left, not to the frame. off_y_8x8 is relative to the sbrow, whose
-        // base is even, so the alignment carries over unchanged.
-        let tip16m = !(tip16 as isize);
-        let cell_y8 = ((st.by4 + y_off) >> 1) as isize;
-        let cell_x8 = ((st.bx4 + x_off) >> 1) as isize;
-        let rby8 = ((st.by4 + y_off - b.oy4 as i32) >> 1) as isize;
-        let rbx8 = ((st.bx4 + x_off - b.ox4 as i32) >> 1) as isize;
-        off_y_8x8 += rby8 + ((cell_y8 - rby8) & tip16m) - cell_y8;
-        off_x_8x8 += rbx8 + ((cell_x8 - rbx8) & tip16m) - cell_x8;
+        // AV2 §7.22 get_tip_cand aligns within the neighbouring block
+        // before converting to 8×8 cells. A 4×4-aligned origin can be
+        // halfway into a cell, even when the TIP sub-block size is 8×8.
+        let shift = 1 + i32::from(tip16);
+        let adjust = |pos: i32, offset: u8| {
+            let offset = i32::from(offset);
+            let base = pos - offset;
+            let aligned = base + ((offset >> shift) << shift);
+            ((aligned >> 1) - (pos >> 1)) as isize
+        };
+        off_y_8x8 += adjust(st.by4 + y_off, b.oy4);
+        off_x_8x8 += adjust(st.bx4 + x_off, b.ox4);
     }
     // Add the per-sbrow base (`rp_base`, == dav2d's `off3`) so negative-row
     // (top SB-boundary) projected-MV accesses land in valid buffer memory,
@@ -2815,8 +2817,7 @@ pub fn load_tmvs(
                 let ref2ref = rf.mfmv_ref2ref[n][b_ref as usize];
                 // §7.9.3 allows offset zero on either side. It still fills
                 // the projected position and can block a subsequent candidate.
-                if ref2ref == INVALID_REF2CUR
-                    || (ref2ref != 0 && (ref2ref < 0) != (ref_sign != 0))
+                if ref2ref == INVALID_REF2CUR || (ref2ref != 0 && (ref2ref < 0) != (ref_sign != 0))
                 {
                     continue;
                 }

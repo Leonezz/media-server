@@ -392,7 +392,14 @@ mod pixels {
     // The first luma split still shares the 64×64 chroma constraints.
     // The 10-bit moving edges use QP 122. The last frame has a local
     // minimum on the penultimate row of the U (4:2:2) or Y (4:4:4) plane.
-    const CHROMA_BLOCKS: [(&[u8], &str); 9] = [
+    const CHROMA_BLOCKS: [(&[u8], &str); 10] = [
+        // 92×138. P2's 4×8 block at x=92 borrows the TIP neighbour at
+        // x=76. A wrong motion-field column leaks through the right edge
+        // into the visible luma and chroma during deblocking.
+        (
+            include_bytes!("../data/avm-444-tip-offset.obu"),
+            "b5a6d14e5053a1b54d62a9422e776c3db1a189a318090d5e5949f40fb23225ca",
+        ),
         // avmenc 1.0.0, lag 5, raw MD5. An 8x8 optical-flow block reaches
         // the left edge in 4:2:2. The 10-bit stream refines a 64x16 block
         // against the bottom edge, with no chroma subsampling.
