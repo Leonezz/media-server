@@ -624,3 +624,58 @@ fn a_global_dual_tree_applies_to_the_intra_picture_only() {
         "byte_alignment_bit_equal_to_zero",
     );
 }
+
+#[test]
+fn an_intra_chroma_tree_charges_one_leaf_per_sixteen_chroma_samples() {
+    // VTM 24.0, seven column slices, 48x48 patterns on a flat field.
+    // 408x2056 and 408x2064 have identical entropy payload lengths.
+    // At the larger height the geometric bound exceeds MAX_CUS.
+    let fit = include_bytes!("../../vtm-wpp-slices-chroma-fit.vvc");
+    let above = include_bytes!("../../vtm-wpp-slices-chroma-above.vvc");
+    for bytes in [&fit[..], above] {
+        let frames = assemble(bytes);
+        let seq = frames[0].config().sequence();
+        assert_eq!(seq.sps_log2_min_luma_coding_block_size_minus2, 0);
+        assert_eq!(seq.sps_qtbtt_dual_tree_intra_flag, Some(true));
+        let bits: u32 = frames[0]
+            .slices()
+            .iter()
+            .map(|s| s.unparsed_rbsp_bits)
+            .sum();
+        assert_eq!(bits, 11336);
+    }
+    let pictures = alongside(fit, BUDGET);
+    assert_eq!(
+        native_sha256(&pictures[0]),
+        "29fcbce24aee34dc91d34b03c1acf466a2d633601fb570cdf8dbe3ca91632ae9"
+    );
+    assert_eq!(
+        trace_digest(&pictures, true),
+        "83415c2d2cb275b671902c71fd98c4d04d03ef7c92822def8e9a65f0f0088e9d"
+    );
+    check_termination(
+        fit,
+        0,
+        1362,
+        "VVC slice 2, CABAC subset 17 at slice data RBSP byte 34, local CTU row 17",
+        "byte_alignment_bit_equal_to_zero",
+    );
+
+    let pictures = alongside(above, BUDGET);
+    assert_eq!(
+        native_sha256(&pictures[0]),
+        "ac7c429a261f41e86052db79fdba30356f34955e6302fe679be7e9384c95fa12"
+    );
+    assert_eq!(
+        pictures[0].block_map(),
+        Err(BlockMapError::Unsupported("tile or slice partitions"))
+    );
+    let extra = [&above[..1734], &[1], &above[1734..]].concat();
+    check_bad_tail(
+        above,
+        &extra,
+        0,
+        "VVC slice 6, CABAC end in slice data RBSP byte 74",
+        None,
+    );
+}

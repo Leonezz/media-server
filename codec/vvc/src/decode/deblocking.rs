@@ -151,9 +151,11 @@ pub(super) fn within_cu_limit(config: &VvcConfig) -> bool {
 // leaf covers at least one 4x4 cell. In a local dual tree the
 // additional chroma leaf covers the parent of a split, at least
 // two cells. That mode transition cannot recur below the parent.
-// A global 4:2:0 chroma tree needs at least 16 chroma samples per
-// leaf, i.e. four luma cells. Partial CTUs still partition exactly
-// the coded picture, before conformance cropping.
+// In a global 4:2:0 chroma tree QT requires chroma size > 4,
+// BT area > 16 and TT area > 32. Each leaf covers at least 16
+// chroma samples, i.e. four luma cells. Both coded dimensions are
+// multiples of 8 (§7.4.3.5), including at partial CTUs. Count
+// the coded picture before conformance cropping.
 //
 // For the WPP subset reader we also have the active MinCbSizeY
 // (§§7.4.3.4, 7.4.3.8 and 7.4.8). It is the floor for both trees:
@@ -174,6 +176,7 @@ fn fits_projection(
     let cells = u64::from(width.div_ceil(min_cb)) * u64::from(height.div_ceil(min_cb));
     let chroma = match format {
         VvcChromaFormat::Monochrome => 0,
+        VvcChromaFormat::Yuv420 if min_cb == 4 && dual_intra => cells.div_ceil(4),
         VvcChromaFormat::Yuv420 if min_cb == 4 => cells.div_ceil(2),
         VvcChromaFormat::Yuv420 if dual_intra => cells,
         VvcChromaFormat::Yuv420 => 0,
@@ -335,6 +338,10 @@ mod tests {
         use VvcChromaFormat::*;
         assert!(fits_projection((512, 1364), Yuv420, 4, false));
         assert!(!fits_projection((512, 1365), Yuv420, 4, false));
+        // 52,428 luma cells plus at most 13,107 global chroma leaves.
+        assert!(fits_projection((408, 2056), Yuv420, 4, true));
+        assert!(!fits_projection((408, 2064), Yuv420, 4, true));
+        assert!(!fits_projection((408, 2056), Yuv420, 4, false));
         assert!(!fits_projection((u32::MAX, u32::MAX), Yuv420, 4, false));
         assert!(fits_projection((512, 2048), Monochrome, 4, false));
         assert!(!fits_projection((512, 2049), Monochrome, 4, false));
