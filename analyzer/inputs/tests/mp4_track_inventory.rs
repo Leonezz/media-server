@@ -1754,6 +1754,36 @@ fn mp4v_reinspection_replays_the_selected_input_not_the_latest_layer() {
 }
 
 #[test]
+fn mp4v_empty_decoder_specific_info_is_a_damaged_record_not_an_absent_one() {
+    use mp4_formats::descriptors::ObjectTypeIndication::{Mpeg2VisualMain, Mpeg4Visual};
+    for (oti, sample) in [(Mpeg4Visual, VISUAL_P), (Mpeg2VisualMain, H262_SEQUENCE)] {
+        let s = video_file(mp4v_entry(oti, Some(&[])), &[sample], |_| {});
+        assert_eq!(s.frames.len(), 2);
+        let cfg = &s.frames[0];
+        assert_eq!(cfg.kind, FrameKind::Config);
+        assert!(cfg.is_corrupted && cfg.byte_range.is_empty());
+        assert_eq!(
+            s.mp4_descriptions(s.tracks[0].id)[0].record,
+            Some(cfg.byte_range.clone())
+        );
+        assert_eq!(s.mp4_record(s.frames[1].id).unwrap().config, Some(cfg.id));
+        assert!(!s.frames[1].is_corrupted);
+        for anchor in [
+            EntityAnchor::Frame(cfg.id),
+            EntityAnchor::SubUnit(cfg.sub_units[0]),
+        ] {
+            let stack = s.resolve_lineage(anchor);
+            let view = inspect_lineage_node(&s, stack.active_node().unwrap()).unwrap();
+            assert!(view.raw_bytes.is_empty());
+            assert!(
+                view.error_message.is_some() && !view.tree.diagnostics.is_empty(),
+                "{oti:?} {anchor:?}"
+            );
+        }
+    }
+}
+
+#[test]
 fn mp4v_empty_sample_keeps_sample_metadata_and_diagnosis_at_both_anchors() {
     use mp4_formats::descriptors::ObjectTypeIndication::Mpeg4Visual;
     let s = video_file(

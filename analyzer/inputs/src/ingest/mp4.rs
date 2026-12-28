@@ -380,10 +380,9 @@ impl Movie for AnalysisSession {
         if frame.kind != FrameKind::Config {
             return crate::targets::MP4_SAMPLE;
         }
-        if frame.byte_range.is_empty() {
-            return InspectTarget::RawBytes;
-        }
-        if frame.codec == crate::codecs::AV2 {
+        // A zero-byte description can be a real, malformed record.
+        // Synthetic in-band anchors have no matching configuration unit.
+        if frame.codec == crate::codecs::AV2 && !frame.byte_range.is_empty() {
             return crate::targets::MP4_AV2_CONFIG;
         }
         frame
