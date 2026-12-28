@@ -426,6 +426,53 @@ impl From<HevcSubLayerCountMinus1> for u8 {
 
 impl InspectLabel for HevcSubLayerCountMinus1 {}
 
+/// Profile signalled by ITU-T H.265 (07/2024) Table A.2. This describes
+/// the declared constraints, independently of an SPS's actual pixel layout.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, InspectLabel)]
+pub enum HevcRangeProfile {
+    Monochrome,
+    #[inspect(label = "Monochrome 10")]
+    Monochrome10,
+    #[inspect(label = "Monochrome 12")]
+    Monochrome12,
+    #[inspect(label = "Monochrome 16")]
+    Monochrome16,
+    #[inspect(label = "Main 12")]
+    Main12,
+    #[inspect(label = "Main 4:2:2 10")]
+    Main422Ten,
+    #[inspect(label = "Main 4:2:2 12")]
+    Main422Twelve,
+    #[inspect(label = "Main 4:4:4")]
+    Main444,
+    #[inspect(label = "Main 4:4:4 10")]
+    Main444Ten,
+    #[inspect(label = "Main 4:4:4 12")]
+    Main444Twelve,
+    #[inspect(label = "Main Intra")]
+    MainIntra,
+    #[inspect(label = "Main 10 Intra")]
+    Main10Intra,
+    #[inspect(label = "Main 12 Intra")]
+    Main12Intra,
+    #[inspect(label = "Main 4:2:2 10 Intra")]
+    Main422TenIntra,
+    #[inspect(label = "Main 4:2:2 12 Intra")]
+    Main422TwelveIntra,
+    #[inspect(label = "Main 4:4:4 Intra")]
+    Main444Intra,
+    #[inspect(label = "Main 4:4:4 10 Intra")]
+    Main444TenIntra,
+    #[inspect(label = "Main 4:4:4 12 Intra")]
+    Main444TwelveIntra,
+    #[inspect(label = "Main 4:4:4 16 Intra")]
+    Main444SixteenIntra,
+    #[inspect(label = "Main 4:4:4 Still Picture")]
+    Main444StillPicture,
+    #[inspect(label = "Main 4:4:4 16 Still Picture")]
+    Main444SixteenStillPicture,
+}
+
 /// General HEVC profile, tier and level shared by hvcC, RFC 6381 and the RBSP.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, WireSchema)]
 #[wire(spec = media_standards::H265_V10, syntax = "7.3.3", reference(spec = media_standards::ISO_14496_15_2022, role = informative, clause = "Annex E.3"))]
@@ -477,6 +524,56 @@ impl Default for HevcProfileTierLevel {
 }
 
 impl HevcProfileTierLevel {
+    /// Test the primary IDC and compatibility indications in the general
+    /// namespace. Bit zero of the compatibility array is the MSB on the wire.
+    pub fn indicates(&self, profile: HevcProfileIdc) -> bool {
+        self.general_profile_space == HevcProfileSpace::General
+            && (self.general_profile_idc == profile
+                || self.general_profile_compatibility_flags & (1_u32 << (31 - profile.as_u8()))
+                    != 0)
+    }
+
+    /// Resolve the nine constraint flags of Table A.2 only when the PTL
+    /// actually signals format range extensions. Preserve reserved patterns
+    /// in the original flags without advertising a known profile for them.
+    pub fn range_profile(&self) -> Option<HevcRangeProfile> {
+        use HevcRangeProfile::*;
+        if !self.indicates(HevcProfileIdc::FormatRangeExtensions) {
+            return None;
+        }
+        // §7.3.3 places the nine flags after the four source/packing flags.
+        // The groups below are maximum depths, maximum chroma formats,
+        // then intra/one-picture-only/lower-bit-rate. The last flag is
+        // unconstrained in the intra and still-picture rows.
+        const OFFSET: u32 = 48 - 4 - 9;
+        const MASK: u64 = (1 << 9) - 1;
+        let row = (self.general_constraint_indicator_flags.as_u48() >> OFFSET) & MASK;
+        Some(match row {
+            0b111_111_001 => Monochrome,
+            0b110_111_001 => Monochrome10,
+            0b100_111_001 => Monochrome12,
+            0b000_111_001 => Monochrome16,
+            0b100_110_001 => Main12,
+            0b110_100_001 => Main422Ten,
+            0b100_100_001 => Main422Twelve,
+            0b111_000_001 => Main444,
+            0b110_000_001 => Main444Ten,
+            0b100_000_001 => Main444Twelve,
+            0b111_110_100 | 0b111_110_101 => MainIntra,
+            0b110_110_100 | 0b110_110_101 => Main10Intra,
+            0b100_110_100 | 0b100_110_101 => Main12Intra,
+            0b110_100_100 | 0b110_100_101 => Main422TenIntra,
+            0b100_100_100 | 0b100_100_101 => Main422TwelveIntra,
+            0b111_000_100 | 0b111_000_101 => Main444Intra,
+            0b110_000_100 | 0b110_000_101 => Main444TenIntra,
+            0b100_000_100 | 0b100_000_101 => Main444TwelveIntra,
+            0b000_000_100 | 0b000_000_101 => Main444SixteenIntra,
+            0b111_000_110 | 0b111_000_111 => Main444StillPicture,
+            0b000_000_110 | 0b000_000_111 => Main444SixteenStillPicture,
+            _ => return None,
+        })
+    }
+
     #[inline]
     pub const fn profile_name(&self) -> &'static str {
         self.general_profile_idc.name()
@@ -857,6 +954,60 @@ mod tests {
     use super::*;
     use crate::params::{HevcSps, HevcVps};
     use wire_codec::{BitHit, BitPos, NodeStatus, WireEncode, WireInspect, inspect_rbsp};
+
+    #[test]
+    fn range_profiles_use_the_indicated_namespace_and_full_table_row() {
+        use HevcRangeProfile::*;
+        // Independently specified first constraint bytes, including the
+        // source and packing bits emitted by x265 for a progressive sequence.
+        let mut ptl = HevcProfileTierLevel {
+            general_profile_idc: HevcProfileIdc::FormatRangeExtensions,
+            general_profile_compatibility_flags: 0,
+            ..Default::default()
+        };
+        for (word, profile) in [
+            (0x9fc8, Monochrome),
+            (0x9dc8, Monochrome10),
+            (0x99c8, Monochrome12),
+            (0x91c8, Monochrome16),
+            (0x9988, Main12),
+            (0x9d08, Main422Ten),
+            (0x9908, Main422Twelve),
+            (0x9e08, Main444),
+            (0x9c08, Main444Ten),
+            (0x9808, Main444Twelve),
+            (0x9fa0, MainIntra),
+            (0x9da8, Main10Intra),
+            (0x99a0, Main12Intra),
+            (0x9d28, Main422TenIntra),
+            (0x9920, Main422TwelveIntra),
+            (0x9e28, Main444Intra),
+            (0x9c20, Main444TenIntra),
+            (0x9828, Main444TwelveIntra),
+            (0x9020, Main444SixteenIntra),
+            (0x9e30, Main444StillPicture),
+            (0x9038, Main444SixteenStillPicture),
+        ] {
+            ptl.general_constraint_indicator_flags =
+                HevcConstraintFlags::from_u48((word as u64) << 32);
+            assert_eq!(ptl.range_profile(), Some(profile));
+        }
+        let mut recognized = 0;
+        for row in 0..512 {
+            ptl.general_constraint_indicator_flags = HevcConstraintFlags::from_u48(row << 35);
+            recognized += usize::from(ptl.range_profile().is_some());
+        }
+        assert_eq!(recognized, 10 + 11 * 2);
+        ptl.general_constraint_indicator_flags = HevcConstraintFlags::from_u48(0x9980_0000_0000);
+        assert_eq!(ptl.range_profile(), None);
+        ptl.general_constraint_indicator_flags = HevcConstraintFlags::from_u48(0x9988_0000_0000);
+        ptl.general_profile_idc = HevcProfileIdc::Main;
+        assert_eq!(ptl.range_profile(), None);
+        ptl.general_profile_compatibility_flags = 0x0800_0000;
+        assert_eq!(ptl.range_profile(), Some(Main12));
+        ptl.general_profile_space = HevcProfileSpace::A;
+        assert_eq!(ptl.range_profile(), None);
+    }
 
     // Hand-written RBSP, no emulation-prevention bytes. Slots 0..3 signal
     // profile only, level only, both and neither, in that order.

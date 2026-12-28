@@ -979,7 +979,14 @@ Discard the resume point on failure.
 
 On Linux and Windows, `gstreamer-video` selects an explicit hardware
 [decoder](gstreamer/src/pipeline.rs). Linux uses VA. Windows uses D3D11
-for AVC, HEVC, VP9 and AV1, and NVDEC for VP8. The [shared replay planner](display-source/src/framed.rs)
+for 8/10-bit AVC, HEVC, VP9 and AV1. It selects NVDEC for VP8, 12-bit VP9
+Profile 2 and 12-bit HEVC Main 12. HEVC uses the active SPS and the nine
+constraint flags in ITU-T H.265 Table A.2. VP9 checks the configuration and
+the restart picture, then every new intra header. Require P012_LE at both
+negotiation and mapping for 12-bit output. Read each plane with its own
+stride and keep the high 12 bits until color conversion. Decline an
+unsupported profile separately from a missing plugin or mapping failure.
+The [shared replay planner](display-source/src/framed.rs)
 checks the restart and 4:2:0 layout, separates VP9 superframes and AV1 frame
 units, and inserts matching sequence and metadata OBUs when the sequence
 header is absent at a cold start. Check the reconstructed and render sizes
@@ -1011,7 +1018,7 @@ and unverified pairs on the native path.
 
 Pass a complete, representable VPx or AV1 color signal to the device.
 End prefetch at a signal change and check the returned range before conversion.
-Associate each NV12 or P010 output with the original timestamp in its
+Associate each NV12, P010 or P012 output with the original timestamp in its
 [reference metadata](gstreamer/src/output.rs). A VA NV12 or P010 mapping can
 return zeroes for every visible luma code while still reporting valid
 chroma. Release that mapping and map the same surface once more. If the

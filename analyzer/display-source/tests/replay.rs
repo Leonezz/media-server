@@ -308,22 +308,20 @@ fn vp9_refuses_ambiguous_preroll_and_excess_submissions_before_opening_a_device(
 }
 
 #[test]
-fn vp9_profiles_outside_the_semiplanar_contract_stay_native() {
-    for (ivf, size) in [
-        (
-            include_bytes!("../../decode/tests/vp9-p1.ivf").as_slice(),
-            [34, 26],
-        ),
-        (
-            include_bytes!("../../decode/tests/vp9-12.ivf").as_slice(),
-            [66, 50],
-        ),
-    ] {
-        let p = ivf_frames(ivf);
-        let s = webm(b"V_VP9", size, &[], &p[..1]);
-        let request = Request::new(&s, FrameId(0)).unwrap();
-        assert!(request.framed_batch_420(0, &mut || false).is_none());
-    }
+fn vp9_profile_two_preserves_twelve_bits_without_admitting_444() {
+    let p = ivf_frames(include_bytes!("../../decode/tests/vp9-12.ivf"));
+    let s = webm(b"V_VP9", [66, 50], &[], &p[..1]);
+    let request = Request::new(&s, FrameId(0)).unwrap();
+    let (layout, frames) = request.framed_batch_420(0, &mut || false).unwrap();
+    assert_eq!(layout.profile, FrameProfile::Vp9Profile2Twelve);
+    assert_eq!(layout.profile.depth(), 12);
+    assert_eq!(layout.size, [66, 50]);
+    assert_eq!(frames[0].sample.bytes.as_ref(), p[0]);
+
+    let p = ivf_frames(include_bytes!("../../decode/tests/vp9-p1.ivf"));
+    let s = webm(b"V_VP9", [34, 26], &[], &p[..1]);
+    let request = Request::new(&s, FrameId(0)).unwrap();
+    assert!(request.framed_batch_420(0, &mut || false).is_none());
 }
 
 #[test]

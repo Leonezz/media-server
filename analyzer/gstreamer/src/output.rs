@@ -15,6 +15,14 @@ use super::{
     window::{Batch, Input},
 };
 
+pub(super) fn pixel_format(format: PlaneFormat) -> video::VideoFormat {
+    match format {
+        PlaneFormat::Nv12 => video::VideoFormat::Nv12,
+        PlaneFormat::P010Le => video::VideoFormat::P01010le,
+        PlaneFormat::P012Le => video::VideoFormat::P012Le,
+    }
+}
+
 #[derive(Debug, Clone, Copy)]
 pub(super) struct Layout {
     pub size: [u32; 2],
@@ -60,12 +68,8 @@ fn empty_luma(
     format: PlaneFormat,
     limit: &mut Deadline<'_>,
 ) -> Result<bool, Failure> {
-    let bytes_per_code = match format {
-        PlaneFormat::Nv12 => 1,
-        PlaneFormat::P010Le => 2,
-    };
     let width = (width as usize)
-        .checked_mul(bytes_per_code)
+        .checked_mul(format.bytes_per_code())
         .ok_or(Failure::Layout)?;
     if stride < width || width == 0 || height == 0 {
         return Err(Failure::Layout);
@@ -79,11 +83,11 @@ fn empty_luma(
             .ok_or(Failure::Layout)?;
         let nonzero = match format {
             PlaneFormat::Nv12 => pixels.iter().any(|&x| x != 0),
-            PlaneFormat::P010Le => pixels
+            PlaneFormat::P010Le | PlaneFormat::P012Le => pixels
                 .as_chunks::<2>()
                 .0
                 .iter()
-                .any(|&code| u16::from_le_bytes(code) >> 6 != 0),
+                .any(|&code| u16::from_le_bytes(code) >> format.padding_bits() != 0),
         };
         if nonzero {
             return Ok(false);
@@ -94,7 +98,11 @@ fn empty_luma(
 
 #[test]
 fn va_readback_checks_visible_rows_not_stride_padding() {
-    for (format, row) in [(PlaneFormat::Nv12, 2), (PlaneFormat::P010Le, 4)] {
+    for (format, row) in [
+        (PlaneFormat::Nv12, 2),
+        (PlaneFormat::P010Le, 4),
+        (PlaneFormat::P012Le, 4),
+    ] {
         let size = [2, 2];
         let mut cancelled = || false;
         let mut limit = Deadline::start(&mut cancelled);
@@ -104,8 +112,8 @@ fn va_readback_checks_visible_rows_not_stride_padding() {
         assert!(empty_luma(&data, stride, size, format, &mut limit).unwrap());
         assert!(empty_luma(&data[..data.len() - 1], stride, size, format, &mut limit).is_err());
         assert!(empty_luma(&data, row - 1, size, format, &mut limit).is_err());
-        if format == PlaneFormat::P010Le {
-            data[0] = 0x3f;
+        if format != PlaneFormat::Nv12 {
+            data[0] = (1 << format.padding_bits()) - 1;
             assert!(empty_luma(&data, stride, size, format, &mut limit).unwrap());
         }
         *data.last_mut().unwrap() = 0x10;
@@ -143,10 +151,7 @@ pub(super) fn convert(
         }
     };
     let flags = buffer.video_flags();
-    let expected = match output {
-        PlaneFormat::Nv12 => video::VideoFormat::Nv12,
-        PlaneFormat::P010Le => video::VideoFormat::P01010le,
-    };
+    let expected = pixel_format(output);
     if !info.is_valid()
         || info.format() != expected
         || [info.width(), info.height()] != size

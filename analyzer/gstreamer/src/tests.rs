@@ -82,6 +82,7 @@ fn sample(format: gstreamer_video::VideoFormat, crop: bool) -> gst::Sample {
     let data = match format {
         VideoFormat::Nv12 => [235, 128],
         VideoFormat::P01010le => [940, 512],
+        VideoFormat::P012Le => [3760, 2048],
         _ => unreachable!(),
     };
     let (y, uv) = bytes.split_at_mut(split);
@@ -89,8 +90,9 @@ fn sample(format: gstreamer_video::VideoFormat, crop: bool) -> gst::Sample {
         if format == VideoFormat::Nv12 {
             buf.fill(code as u8);
         } else {
+            let shift = if format == VideoFormat::P012Le { 4 } else { 6 };
             for pair in buf.as_chunks_mut::<2>().0 {
-                pair.copy_from_slice(&((code as u16) << 6).to_le_bytes());
+                pair.copy_from_slice(&((code as u16) << shift).to_le_bytes());
             }
         }
     }
@@ -126,7 +128,12 @@ fn mapped_samples_must_match_the_indexed_geometry_precision_and_range() {
         (
             VideoFormat::P01010le,
             PlaneFormat::P010Le,
-            PlaneFormat::Nv12,
+            PlaneFormat::P012Le,
+        ),
+        (
+            VideoFormat::P012Le,
+            PlaneFormat::P012Le,
+            PlaneFormat::P010Le,
         ),
     ] {
         let raw = sample(format, false);
@@ -426,11 +433,11 @@ fn device_main10_uses_the_coded_hlg_signal() {
     };
     assert!(matches!(
         shape.profile,
-        analyzer_display_source::H26xProfile::Hevc {
-            space: 0,
-            idc: 2,
+        analyzer_display_source::H26xProfile::Hevc(codec_hevc::ptl::HevcProfileTierLevel {
+            general_profile_space: codec_hevc::ptl::HevcProfileSpace::General,
+            general_profile_idc: codec_hevc::ptl::HevcProfileIdc::Main10,
             ..
-        }
+        })
     ));
     assert_eq!(
         batch.output,

@@ -1,6 +1,7 @@
 //! Negotiate access units against the hardware decoder's sink template.
 //! Codec data and coded geometry come from the same indexed description.
 use analyzer_display_source::{FrameProfile, H26xProfile};
+use codec_hevc::ptl::{HevcProfileIdc, HevcProfileSpace, HevcRangeProfile};
 use gstreamer as gst;
 
 use crate::window::{Batch, Input};
@@ -26,18 +27,25 @@ fn profile(value: H26xProfile) -> Option<&'static str> {
             110 => "high-10",
             _ => return None,
         }),
-        H26xProfile::Hevc {
-            space: 0,
-            idc,
-            compatibility,
-        } => {
-            let index = match idc {
-                1..=3 => idc,
-                _ => (1..=3).find(|&i| compatibility & (1u32 << (31 - i)) != 0)?,
-            };
-            Some(["main", "main-10", "main-still-picture"][usize::from(index - 1)])
+        H26xProfile::Hevc(ptl) => {
+            use HevcProfileIdc::{Main, Main10, MainStillPicture};
+            if ptl.general_profile_space != HevcProfileSpace::General {
+                return None;
+            }
+            if ptl.range_profile() == Some(HevcRangeProfile::Main12) {
+                return Some("main-12");
+            }
+            let candidates = [
+                (Main, "main"),
+                (Main10, "main-10"),
+                (MainStillPicture, "main-still-picture"),
+            ];
+            candidates
+                .iter()
+                .find(|(idc, _)| *idc == ptl.general_profile_idc)
+                .or_else(|| candidates.iter().find(|(idc, _)| ptl.indicates(*idc)))
+                .map(|&(_, name)| name)
         }
-        H26xProfile::Hevc { .. } => None,
     }
 }
 
@@ -96,7 +104,7 @@ fn frame_caps(profile: FrameProfile) -> gst::caps::Builder<gst::caps::NoFeature>
     use FrameProfile::*;
     match profile {
         Vp8 => gst::Caps::builder("video/x-vp8"),
-        Vp9Profile0 | Vp9Profile2Ten => gst::Caps::builder("video/x-vp9")
+        Vp9Profile0 | Vp9Profile2Ten | Vp9Profile2Twelve => gst::Caps::builder("video/x-vp9")
             .field("profile", if profile == Vp9Profile0 { "0" } else { "2" })
             .field("bit-depth-luma", u32::from(profile.depth()))
             .field("bit-depth-chroma", u32::from(profile.depth())),
@@ -141,10 +149,13 @@ mod tests {
             idc,
             constraints: std::array::from_fn(|i| constraint_bits & (0x80 >> i) != 0),
         };
-        let hevc = |idc, compatibility| H26xProfile::Hevc {
-            space: 0,
-            idc,
-            compatibility,
+        use codec_hevc::ptl::{HevcConstraintFlags, HevcProfileTierLevel};
+        let hevc = |idc, compatibility| {
+            H26xProfile::Hevc(HevcProfileTierLevel {
+                general_profile_idc: HevcProfileIdc::from_5bits(idc),
+                general_profile_compatibility_flags: compatibility,
+                ..Default::default()
+            })
         };
         assert_eq!(profile(avc(66, 0x40)), Some("constrained-baseline"));
         assert_eq!(profile(avc(66, 0)), Some("baseline"));
@@ -155,12 +166,18 @@ mod tests {
         assert_eq!(profile(hevc(2, 0x6000_0000)), Some("main-10"));
         assert_eq!(profile(hevc(4, 0x2000_0000)), Some("main-10"));
         assert_eq!(profile(hevc(4, 0x0800_0000)), None);
+        let main12 = HevcProfileTierLevel {
+            general_profile_idc: HevcProfileIdc::FormatRangeExtensions,
+            general_profile_compatibility_flags: 0x0800_0000,
+            general_constraint_indicator_flags: HevcConstraintFlags::from_u48(0x9988_0000_0000),
+            ..Default::default()
+        };
+        assert_eq!(profile(H26xProfile::Hevc(main12)), Some("main-12"));
         assert_eq!(
-            profile(H26xProfile::Hevc {
-                space: 1,
-                idc: 2,
-                compatibility: 0
-            }),
+            profile(H26xProfile::Hevc(HevcProfileTierLevel {
+                general_profile_space: HevcProfileSpace::A,
+                ..main12
+            })),
             None
         );
     }
@@ -173,7 +190,21 @@ mod tests {
         let sink: gst::Caps = "video/x-vp9,alignment=(string)frame,profile=(string)2,bit-depth-luma=(uint)10,bit-depth-chroma=(uint)10".parse().unwrap();
         assert!(frame_caps(Vp9Profile2Ten).build().is_subset(&sink));
         assert!(!frame_caps(Vp9Profile0).build().can_intersect(&sink));
-        for profile in [Vp8, Vp9Profile0, Vp9Profile2Ten, Av1Main8, Av1Main10] {
+        let twelve = frame_caps(Vp9Profile2Twelve).build();
+        assert!(!twelve.can_intersect(&sink));
+        let fields = twelve.structure(0).unwrap();
+        assert_eq!(fields.get::<&str>("profile").unwrap(), "2");
+        for key in ["bit-depth-luma", "bit-depth-chroma"] {
+            assert_eq!(fields.get::<u32>(key).unwrap(), 12);
+        }
+        for profile in [
+            Vp8,
+            Vp9Profile0,
+            Vp9Profile2Ten,
+            Vp9Profile2Twelve,
+            Av1Main8,
+            Av1Main10,
+        ] {
             let caps = frame_caps(profile).build();
             let fields = caps.structure(0).unwrap();
             assert_eq!(fields.get::<&str>("alignment").unwrap(), "frame");

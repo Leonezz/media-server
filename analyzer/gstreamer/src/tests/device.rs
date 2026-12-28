@@ -32,14 +32,15 @@ fn generate(dir: &Path, profile: FrameProfile, delayed: bool) {
     use FrameProfile::*;
     let codec = match profile {
         Vp8 => "libvpx",
-        Vp9Profile0 | Vp9Profile2Ten => "libvpx-vp9",
+        Vp9Profile0 | Vp9Profile2Ten | Vp9Profile2Twelve => "libvpx-vp9",
         Av1Main8 | Av1Main10 => "libaom-av1",
     };
     // A finite source flushes the first-pass encoder's EOS statistics.
-    let pixel = if profile.depth() == 8 {
-        "yuv420p"
-    } else {
-        "yuv420p10le"
+    let pixel = match profile.depth() {
+        8 => "yuv420p",
+        10 => "yuv420p10le",
+        12 => "yuv420p12le",
+        _ => unreachable!(),
     };
     let duration = if delayed { 2 } else { 1 };
     let source = format!("testsrc2=size=256x160:rate=12:duration={duration},format={pixel}");
@@ -266,7 +267,7 @@ fn avc_frame_in_field_sequence() {
     assert_eq!(ids.len(), 12);
     ids.sort_by_key(|&id| session.presentation_time_us(id).unwrap());
     assert!(!ids.is_sorted());
-    check_avc(&session, &ids);
+    check_nalu(&session, &ids);
 }
 
 #[test]
@@ -323,11 +324,11 @@ fn avc_paired_fields() {
             assert!(images.contains_key(id));
             assert!(!images.contains_key(&s.picture_continuation(*id).unwrap()));
         }
-        check_avc(s, &ids);
+        check_nalu(s, &ids);
     }
 }
 
-fn check_avc(session: &AnalysisSession, ids: &[FrameId]) {
+fn check_nalu(session: &AnalysisSession, ids: &[FrameId]) {
     let bounds = DisplayBounds::new(256, 160);
     let mut references = std::collections::HashMap::new();
     let mut native = playback().video();
@@ -335,7 +336,7 @@ fn check_avc(session: &AnalysisSession, ids: &[FrameId]) {
     let request = Request::new(session, ids[0]).unwrap();
     let batch = Batch::prepare(session, &request, ids[0], &mut || false).unwrap();
     eprintln!(
-        "AVC display on {}",
+        "H.26x display on {}",
         pipeline::factory(&batch.input).unwrap()
     );
     for &id in ids {
@@ -401,7 +402,11 @@ fn exercise(profile: FrameProfile, delayed: bool) {
                 "in-band sequence header survived the filter"
             );
         }
-        let independent = if profile == FrameProfile::Vp9Profile2Ten {
+        let independent = if matches!(
+            profile,
+            FrameProfile::Vp9Profile2Ten | FrameProfile::Vp9Profile2Twelve
+        ) {
+            let pixel = format!("yuv420p{}le", profile.depth());
             let output = Command::new("ffmpeg")
                 .current_dir(dir.path())
                 .args([
@@ -415,7 +420,7 @@ fn exercise(profile: FrameProfile, delayed: bool) {
                     "-f",
                     "rawvideo",
                     "-pix_fmt",
-                    "yuv420p10le",
+                    &pixel,
                     "-",
                 ])
                 .output()
@@ -586,6 +591,96 @@ fn vp9_8() {
 fn vp9_10() {
     exercise(FrameProfile::Vp9Profile2Ten, false);
     exercise(FrameProfile::Vp9Profile2Ten, true);
+}
+
+#[test]
+#[ignore = "requires ffmpeg, libvpx and Windows NVDEC VP9 Profile 2 12-bit hardware"]
+fn nvdec_vp9_12() {
+    exercise(FrameProfile::Vp9Profile2Twelve, false);
+    exercise(FrameProfile::Vp9Profile2Twelve, true);
+}
+
+fn hevc_clip(dir: &Path, pixel: &str, size: &str) -> AnalysisSession {
+    let source = format!("testsrc2=size={size}:rate=12:duration=1,format={pixel}");
+    ffmpeg(
+        dir,
+        &[
+            "-f",
+            "lavfi",
+            "-i",
+            &source,
+            "-c:v",
+            "libx265",
+            "-x265-params",
+            "keyint=6:min-keyint=6:scenecut=0:open-gop=0:log-level=error:pools=2:bframes=2",
+            "-colorspace",
+            "bt709",
+            "-color_primaries",
+            "bt709",
+            "-color_trc",
+            "bt709",
+            "-color_range",
+            "tv",
+            "-tag:v",
+            "hvc1",
+            "hevc.mp4",
+        ],
+    );
+    Inputs::open_file(dir.join("hevc.mp4")).unwrap()
+}
+
+#[test]
+#[ignore = "requires ffmpeg, libx265 and Windows NVDEC HEVC Main 12 hardware"]
+fn nvdec_hevc_main_12() {
+    let dir = tempfile::tempdir().unwrap();
+    let s = hevc_clip(dir.path(), "yuv420p12le", "256x160");
+    let mut ids: Vec<_> = s
+        .frames
+        .iter()
+        .filter(|f| matches!(f.kind, FrameKind::VideoKey | FrameKind::VideoDelta))
+        .map(|f| f.id)
+        .collect();
+    assert_eq!(ids.len(), 12);
+    ids.sort_by_key(|&id| s.presentation_time_us(id).unwrap());
+    assert!(!ids.is_sorted());
+    let request = Request::new(&s, ids[0]).unwrap();
+    let batch = Batch::prepare(&s, &request, ids[0], &mut || false).unwrap();
+    assert_eq!(
+        batch.output,
+        analyzer_playback::display::PlaneFormat::P012Le
+    );
+    assert_eq!(pipeline::factory(&batch.input), Some("nvh265dec"));
+    gstreamer::init().unwrap();
+    let caps = crate::caps::input(&batch);
+    assert_eq!(
+        caps.structure(0).unwrap().get::<&str>("profile").unwrap(),
+        "main-12"
+    );
+    check_nalu(&s, &ids);
+}
+
+#[test]
+#[ignore = "requires ffmpeg with 12-bit libvpx, including on systems without NVDEC"]
+fn twelve_bit_thumbnails_survive_an_unavailable_device() {
+    let dir = tempfile::tempdir().unwrap();
+    generate(dir.path(), FrameProfile::Vp9Profile2Twelve, false);
+    let s = Inputs::open_file(dir.path().join("source.webm")).unwrap();
+    let ids = [FrameId(0), FrameId(1), FrameId(10)];
+    let stopped = AtomicBool::new(false);
+    let expected = thumbnails::build(playback(), &s, &ids, &stopped);
+    let combined = playback().with_display(crate::create);
+    let actual = thumbnails::build(combined, &s, &ids, &stopped);
+    assert_eq!(expected.len(), ids.len());
+    assert!(expected.iter().all(|(_, image)| image.is_some()));
+    assert!(actual == expected);
+    let request = Request::new(&s, ids[0]).unwrap();
+    let batch = Batch::prepare(&s, &request, ids[0], &mut || false).unwrap();
+    if pipeline::factory(&batch.input).is_none() {
+        assert!(matches!(
+            pipeline::decode(batch, DisplayBounds::new(96, 54), &mut || false),
+            Err(crate::Failure::UnsupportedProfile)
+        ));
+    }
 }
 
 #[test]

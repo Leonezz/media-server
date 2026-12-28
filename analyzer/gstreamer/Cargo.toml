@@ -12,6 +12,7 @@ hardware = [
     "dep:analyzer-core",
     "dep:analyzer-display-source",
     "dep:analyzer-playback",
+    "dep:codec-hevc",
     "dep:gstreamer",
     "dep:gstreamer-app",
     "dep:gstreamer-video",
@@ -24,6 +25,7 @@ hardware = [
 analyzer-core = { workspace = true, optional = true }
 analyzer-display-source = { workspace = true, optional = true }
 analyzer-playback = { workspace = true, optional = true }
+codec-hevc = { workspace = true, optional = true }
 gstreamer = { workspace = true, optional = true, features = ["v1_20"] }
 gstreamer-app = { workspace = true, optional = true, features = ["v1_20"] }
 gstreamer-video = { workspace = true, optional = true, features = ["v1_20"] }

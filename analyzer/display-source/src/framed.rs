@@ -28,6 +28,7 @@ pub enum FrameProfile {
     Vp8,
     Vp9Profile0,
     Vp9Profile2Ten,
+    Vp9Profile2Twelve,
     Av1Main8,
     Av1Main10,
 }
@@ -37,6 +38,7 @@ impl FrameProfile {
         match self {
             Self::Vp8 | Self::Vp9Profile0 | Self::Av1Main8 => 8,
             Self::Vp9Profile2Ten | Self::Av1Main10 => 10,
+            Self::Vp9Profile2Twelve => 12,
         }
     }
 }
@@ -107,6 +109,7 @@ impl Request<'_> {
         let profile = match (header.profile, color.bit_depth) {
             (Vp9Profile::Profile0, VpBitDepth::Bit8) => FrameProfile::Vp9Profile0,
             (Vp9Profile::Profile2, VpBitDepth::Bit10) => FrameProfile::Vp9Profile2Ten,
+            (Vp9Profile::Profile2, VpBitDepth::Bit12) => FrameProfile::Vp9Profile2Twelve,
             _ => return None,
         };
         Some(Framed420 {
@@ -256,7 +259,9 @@ impl Request<'_> {
                 && end == sample.bytes.len()
                 && final_action)
                 .then_some(end),
-            FrameProfile::Vp9Profile0 | FrameProfile::Vp9Profile2Ten => {
+            FrameProfile::Vp9Profile0
+            | FrameProfile::Vp9Profile2Ten
+            | FrameProfile::Vp9Profile2Twelve => {
                 let header = Vp9FrameHeader::inspect(&sample.bytes[start..end]).ok()?;
                 (start == offset
                     && first.kind == units::VP9_FRAME
@@ -366,7 +371,10 @@ impl Framed420 {
         matches!(
             (self.profile, header.profile),
             (FrameProfile::Vp9Profile0, Vp9Profile::Profile0)
-                | (FrameProfile::Vp9Profile2Ten, Vp9Profile::Profile2)
+                | (
+                    FrameProfile::Vp9Profile2Ten | FrameProfile::Vp9Profile2Twelve,
+                    Vp9Profile::Profile2
+                )
         ) && header.intra_info().is_none_or(|intra| {
             intra.width == intra.render_width
                 && intra.height == intra.render_height
