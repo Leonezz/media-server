@@ -6,7 +6,8 @@ use moq_client::{client::MoqCertVerification, url::MoqTargetUrl};
 use rtsp_client::url::RtspTargetUrl;
 use std::pin::Pin;
 use webrtc_client::client::{WebRtcClient, WebRtcClientConfig};
-use webrtc_proto::{transport::detect_default_candidate_ips, types::IceServerConfig};
+use webrtc_proto::types::IceServerConfig;
+use webrtc_transport::detect_default_candidate_ips;
 
 type CaptureTask = Pin<Box<dyn Future<Output = Result<(), CaptureFailure>> + Send>>;
 

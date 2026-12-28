@@ -10,7 +10,7 @@ pub mod picture;
 pub mod pps;
 pub mod reader;
 pub mod scaling_list;
-mod sei;
+pub mod sei;
 pub mod slice;
 pub mod sps;
 pub mod sps_ext;

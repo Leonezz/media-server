@@ -349,6 +349,7 @@ impl RawAppConfig {
         field("rtsp_server.multicast.loopback", None)?;
         field("gb28181_server.enable", None)?;
         field("gb28181_server.address", None)?;
+        field("gb28181_server.announced_media_ip", None)?;
         field("gb28181_server.port", None)?;
         field("gb28181_server.server_id", None)?;
         field("gb28181_server.domain", None)?;
@@ -434,6 +435,7 @@ impl RawAppConfig {
         field("moq_server.enable", cli.moq_enable.map(|v| v.to_string()))?;
         field("moq_server.address", cli.moq_address.map(|v| v.to_string()))?;
         field("moq_server.port", cli.moq_port.map(|v| v.to_string()))?;
+        field("moq_server.object_relay_port", None)?;
         field("moq_server.webtransport_path", None)?;
         field(
             "moq_server.max_concurrent_sessions",
@@ -529,11 +531,19 @@ impl RawAppConfig {
     where
         T::Err: std::error::Error + Send + Sync + 'static,
     {
+        Ok(self.optional(key)?.unwrap_or(default))
+    }
+
+    #[track_caller]
+    pub(super) fn optional<T: FromStr>(&self, key: &'static str) -> AppResult<Option<T>>
+    where
+        T::Err: std::error::Error + Send + Sync + 'static,
+    {
         let Some(raw) = self.value(key) else {
-            return Ok(default);
+            return Ok(None);
         };
         match raw.parse::<T>() {
-            Ok(value) => Ok(value),
+            Ok(value) => Ok(Some(value)),
             Err(error) => {
                 let cause = scalar_reason(&error);
                 Err(self.invalid_value(key, "invalid value or out of range", error, cause))

@@ -17,12 +17,14 @@ pub enum NalPlacement {
 #[derive(WireSchema)]
 #[wire(
     name = "annex_b",
-    doc = "Byte-stream NAL unit framing (Annex B) shared by AVC and HEVC.",
+    doc = "Byte-stream NAL unit framing (Annex B) shared by AVC, HEVC and VVC.",
     spec = media_standards::H264_V15,
     syntax = "Annex B.1.1",
     semantics = "Annex B.1.2",
     reference(spec = media_standards::H265_V10, clause = "Annex B.2.1", role = syntax),
-    reference(spec = media_standards::H265_V10, clause = "Annex B.2.2", role = semantics)
+    reference(spec = media_standards::H265_V10, clause = "Annex B.2.2", role = semantics),
+    reference(spec = media_standards::H266_V4, clause = "Annex B.2.1", role = syntax),
+    reference(spec = media_standards::H266_V4, clause = "Annex B.2.2", role = semantics)
 )]
 #[wire_transient(
     start_code,
@@ -33,31 +35,20 @@ pub enum NalPlacement {
 #[wire_transient(
     payload,
     doc = "Escaped NAL unit bytes (EBSP) excluding the start code and trailing zero bytes.",
-    note = "Must be non-empty; parsed by the codec-specific AVC or HEVC NAL unit grammar.",
+    note = "Must be non-empty. Parsed by the codec-specific AVC, HEVC or VVC NAL unit grammar.",
     reference(spec = media_standards::H264_V15, clause = "7.3.1", role = syntax),
-    reference(spec = media_standards::H265_V10, clause = "7.3.1.1", role = syntax)
+    reference(spec = media_standards::H265_V10, clause = "7.3.1.1", role = syntax),
+    reference(spec = media_standards::H266_V4, clause = "7.3.1.1", role = syntax)
 )]
 #[wire_transient(
     trailing_zero_8bits,
     doc = "Zero-valued padding bytes following the NAL unit before the next start code or end of stream.",
     note = "Each byte must be 0x00.",
     constraint = "Annex B.1.2",
-    reference(spec = media_standards::H265_V10, clause = "Annex B.2.2", role = constraint)
+    reference(spec = media_standards::H265_V10, clause = "Annex B.2.2", role = constraint),
+    reference(spec = media_standards::H266_V4, clause = "Annex B.2.2", role = constraint)
 )]
 pub struct AnnexB;
-
-impl AnnexB {
-    /// The NAL excludes Annex B framing at both ends. Keep bare NALs as-is.
-    pub fn payload_range(packet: &[u8]) -> Range<usize> {
-        let start = start_code_len(packet);
-        let end = if start == 0 {
-            packet.len()
-        } else {
-            packet.iter().rposition(|&b| b != 0).unwrap() + 1
-        };
-        start..end
-    }
-}
 
 impl WireInspectWith<Range<usize>> for AnnexB {
     type Error = WireCodecError;
@@ -76,45 +67,4 @@ impl WireInspectWith<Range<usize>> for AnnexB {
         }
         Ok(Self)
     }
-}
-
-/// Number of prefix bytes at the beginning of a NAL, or zero for a bare unit.
-pub fn start_code_len(data: &[u8]) -> usize {
-    match data {
-        [0, 0, 0, 1, ..] => 4,
-        [0, 0, 1, ..] => 3,
-        _ => 0,
-    }
-}
-
-/// Return (packet, NAL) ranges in source coordinates. The packet includes the
-/// start code and any trailing_zero_8bits, so export retains the original wire bytes.
-pub fn find_annexb_nalu_ranges(data: &[u8]) -> Vec<(Range<usize>, Range<usize>)> {
-    let mut out = Vec::new();
-    let mut i = 0usize;
-    let mut active_sc = None;
-    let mut record = |packet: Range<usize>| {
-        let payload = AnnexB::payload_range(&data[packet.clone()]);
-        let nalu = packet.start + payload.start..packet.start + payload.end;
-        out.push((packet, nalu));
-    };
-
-    while i + 3 <= data.len() {
-        let len = start_code_len(&data[i..]);
-        if len > 0 {
-            if let Some(start) = active_sc {
-                record(start..i);
-            }
-            active_sc = Some(i);
-            i += len;
-        } else {
-            i += 1;
-        }
-    }
-
-    if !data.is_empty() {
-        record(active_sc.unwrap_or(0)..data.len());
-    }
-
-    out
 }

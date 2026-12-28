@@ -180,7 +180,7 @@ impl ExVideoTagHeader {
 
 #[test]
 fn enhanced_video_errors_roll_back_the_entire_header() {
-    use tokio_util::bytes::BytesMut;
+    use bytes::BytesMut;
     let mut bytes = BytesMut::from(&b"prefix"[..]);
     let mut header = ExVideoTagHeader::single_track(
         FrameTypeFLV::KeyFrame,

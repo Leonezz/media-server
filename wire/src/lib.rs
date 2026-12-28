@@ -8,10 +8,12 @@ pub mod bit_writer;
 pub mod byte_reader;
 pub mod byte_writer;
 pub mod cicp;
+pub mod crc;
 pub mod ebsp;
 pub mod errors;
 pub mod inspect;
 pub mod nalu;
+pub mod rfc4571;
 pub mod traits;
 #[cfg(feature = "xml")]
 pub mod xml;
@@ -22,19 +24,19 @@ pub use byte_reader::{ByteReader, QUIC_VARINT_MAX, quic_varint_len, vi64_len};
 pub use byte_writer::ByteWriter;
 pub use errors::{TextFieldError, WireCodecError, WireCodecResult};
 pub use inspect::semantics::{
-    CitationPolicy, DocumentKind, InspectValues, NodeSemantics, Publisher, RefOrigin, RefRole,
-    Semantics, Spec, SpecRef, ValueInfo, ValueKey, ValueStatus, ValueTable,
+    CitationPolicy, DocumentKind, FieldQuantity, InspectValues, NodeSemantics, Publisher,
+    RefOrigin, RefRole, Semantics, Spec, SpecRef, ValueInfo, ValueKey, ValueStatus, ValueTable,
 };
 pub use inspect::{
     ArithmeticTrace, BitCoding, BitCursor, BitHit, BitInspect, BitInspectWith, BitOrder, BitPos,
     BitReadCursor, BitSpan, ByteCursor, ComputedSpec, Coverage, DEFAULT_TABLE_INLINE_LIMIT,
     DelimitedFields, DisplayHint, FieldDescriptor, FieldRole, FieldSpec, Graft, GraftError,
     InspectBitReader, InspectByteReader, InspectFocus, InspectLabel, InspectOptions, InspectReport,
-    InspectTextReader, NodeId, NodeStatus, PendingNode, PlainTextReader, RbspBitCursor, ScopeSpec,
-    ScopeTarget, StructSchema, SymbolScope, SyntaxAttachment, SyntaxDiagnostic, SyntaxNode,
-    SyntaxTree, SyntaxValue, TableSelection, TableWindow, TextCursor, TextInspect, TextInspectWith,
-    WireInspect, WireInspectWith, decode_rbsp, inspect_rbsp, inspect_rbsp_prefix,
-    subslice_byte_range,
+    InspectTextReader, LengthBound, LengthPrefix, NodeId, NodeStatus, PayloadProgress, PendingNode,
+    PlainTextReader, RbspBitCursor, ScopeSpec, ScopeTarget, StructSchema, SymbolScope,
+    SyntaxAttachment, SyntaxDiagnostic, SyntaxNode, SyntaxTree, SyntaxValue, TableSelection,
+    TableWindow, TextCursor, TextInspect, TextInspectWith, WireInspect, WireInspectWith,
+    decode_rbsp, inspect_rbsp, inspect_rbsp_prefix, subslice_byte_range,
 };
 pub use nalu::NaluPackaging;
 pub use traits::{
@@ -432,6 +434,57 @@ mod tests {
                 assert_eq!(ByteReader::from_slice(&buf).read_vi64().unwrap(), value);
             }
         }
+    }
+
+    #[test]
+    fn vi64_lengths_are_minimal_and_nested_writes_roll_back() {
+        for (len, prefix) in [
+            (0, &[0][..]),
+            (127, &[0x7f]),
+            (128, &[0x80, 0x80]),
+            (16_383, &[0xbf, 0xff]),
+            (16_384, &[0xc0, 0x40, 0]),
+            (65_536, &[0xc1, 0, 0]),
+        ] {
+            let mut buf = BytesMut::from(&b"prefix"[..]);
+            let mut w = ByteWriter::new(&mut buf);
+            let bytes = (0..len).map(|i| i as u8).collect::<Vec<_>>();
+            let written = w
+                .try_with_vi64_len::<WireCodecError>(len, |body| {
+                    body.write_slice(&bytes);
+                    Ok(())
+                })
+                .unwrap();
+            assert_eq!(written, len);
+            assert_eq!(buf, [&b"prefix"[..], prefix, &bytes].concat());
+        }
+        let mut buf = BytesMut::from(&b"ok"[..]);
+        let mut w = ByteWriter::new(&mut buf);
+        let nested = |outer: &mut ByteWriter<'_>| {
+            outer.try_with_vi64_len::<WireCodecError>(128, |inner| {
+                inner.write_slice(&[1; 128]);
+                Ok(())
+            })?;
+            Ok::<_, WireCodecError>(())
+        };
+        assert!(matches!(
+            w.try_with_vi64_len(129, nested),
+            Err(WireCodecError::LengthOverflow {
+                value: 130,
+                max: 129
+            })
+        ));
+        assert!(matches!(
+            w.try_with_vi64_len(130, |body| {
+                nested(body)?;
+                Err(WireCodecError::InvalidData("abort"))
+            }),
+            Err(WireCodecError::InvalidData("abort"))
+        ));
+        assert_eq!(w.as_slice(), b"ok");
+        assert_eq!(w.try_with_vi64_len(130, nested).unwrap(), 130);
+        assert_eq!(&buf[..6], &[b'o', b'k', 0x80, 0x82, 0x80, 0x80]);
+        assert_eq!(&buf[6..], &[1; 128]);
     }
 
     #[test]

@@ -2,9 +2,9 @@ use crate::codec::mpeg4_generic::{
     errors::{RtpMpeg4Error, RtpMpeg4Result},
     parameters::mode::Mode,
 };
+use bytes::Bytes;
 use codec_aac::mpeg4_configuration::audio_specific_config::AudioSpecificConfig;
 use sdp_formats::attributes::extension::SdpAttributeExtension;
-use tokio_util::bytes::Bytes;
 use wire_codec::WireSchema;
 
 #[derive(Clone, WireSchema)]

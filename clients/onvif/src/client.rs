@@ -9,10 +9,12 @@ use std::{
 
 use bytes::Bytes;
 use client_utils::{
+    auth::ClientAuth,
     http::{
         DefaultHttpBackend, HttpClient, HttpClientBackend, HttpClientConfig, HttpClientConnection,
         HttpMethod,
     },
+    sink::{ClientControl, FrameSink},
     tap::{NoopTap, WireTap},
     tls::ClientTlsConfig,
 };
@@ -23,7 +25,7 @@ use onvif_formats::{
     body_goto_preset, body_ptz_stop, build_soap_request,
 };
 use rand::RngCore;
-use rtsp_client::client::{RtspClient, RtspClientConfig};
+use rtsp_client::client::{RtspClient, RtspClientConfig, RtspSessionReport};
 use url::Url;
 
 use crate::errors::{OnvifClientError, OnvifClientResult};
@@ -39,6 +41,8 @@ pub struct OnvifClientConfig {
     pub username: Option<String>,
     pub password: Option<String>,
     pub connect_timeout: Duration,
+    /// Absolute budget per SOAP call, including connect, challenge retry and the response body.
+    pub soap_timeout: Duration,
     pub tls: ClientTlsConfig,
     /// Explicitly allow `GetServices` XAddrs / `GetStreamUri` RTSP URLs pointing at a different host.
     /// Defaults to `false` to prevent SSRF and cross-origin credential leakage.
@@ -59,6 +63,7 @@ impl fmt::Debug for OnvifClientConfig {
                 &(self.username.is_some() || self.password.is_some()),
             )
             .field("connect_timeout", &self.connect_timeout)
+            .field("soap_timeout", &self.soap_timeout)
             .field("allow_cross_host", &self.allow_cross_host)
             .field("allow_media_downgrade", &self.allow_media_downgrade)
             .finish()
@@ -72,6 +77,7 @@ impl OnvifClientConfig {
             username: None,
             password: None,
             connect_timeout: Duration::from_secs(5),
+            soap_timeout: Duration::from_secs(15),
             tls: ClientTlsConfig::default(),
             allow_cross_host: false,
             allow_media_downgrade: false,
@@ -125,12 +131,21 @@ impl<B: HttpClientBackend> OnvifClient<B, NoopTap> {
         let _ = cfg.device_url.set_username("");
         let _ = cfg.device_url.set_password(None);
 
-        let http_cfg = HttpClientConfig {
-            connect_timeout: cfg.connect_timeout,
-            max_redirects: 0, // Refuse redirects to prevent SSRF / credential forwarding.
-            tls: cfg.tls.clone(),
-            ..Default::default()
-        };
+        media_core::delivery::validate_duration(cfg.soap_timeout)
+            .map_err(|_| client_utils::errors::ClientUtilsError::InvalidTimeout)?;
+        let http_cfg =
+            HttpClientConfig {
+                auth: cfg.username.as_ref().zip(cfg.password.as_ref()).map(
+                    |(username, password)| ClientAuth::UsernamePassword {
+                        username: username.clone(),
+                        password: password.clone(),
+                    },
+                ),
+                connect_timeout: cfg.connect_timeout,
+                max_redirects: 0, // Refuse redirects to prevent SSRF / credential forwarding.
+                tls: cfg.tls.clone(),
+                ..Default::default()
+            };
         let http = HttpClient::new(http_cfg, &cfg.device_url)?;
         Ok(Self {
             cfg,
@@ -162,9 +177,13 @@ impl<B: HttpClientBackend, T: WireTap> OnvifClient<B, T> {
     ) -> OnvifClientResult<Url> {
         let url =
             Url::parse(candidate).map_err(|_| OnvifClientError::InvalidUrl("malformed URL"))?;
-        if !url.username().is_empty() || url.password().is_some() || url.fragment().is_some() {
+        if !url.has_host()
+            || !url.username().is_empty()
+            || url.password().is_some()
+            || url.fragment().is_some()
+        {
             return Err(OnvifClientError::CrossOriginRejected {
-                detail: "URL userinfo and fragments are forbidden",
+                detail: "a host without userinfo or fragment is required",
             });
         }
         if !allowed_schemes.contains(&url.scheme()) {
@@ -234,6 +253,7 @@ impl<B: HttpClientBackend, T: WireTap> OnvifClient<B, T> {
         endpoint: &Url,
         body_xml: &str,
     ) -> OnvifClientResult<SoapResponseBody> {
+        let deadline = tokio::time::Instant::now() + self.cfg.soap_timeout;
         let token = self.make_security_token(endpoint);
         let payload = build_soap_request(token.as_ref(), body_xml)?;
         let headers = vec![
@@ -243,17 +263,37 @@ impl<B: HttpClientBackend, T: WireTap> OnvifClient<B, T> {
             ),
             ("Connection".to_owned(), "close".to_owned()),
         ];
-        let (_, head, mut conn) = self
-            .http
-            .execute_with_tap(
+        // A discovered XAddr may be explicitly allowed without inheriting the
+        // device's credential scope. Redirects stay disabled in both cases.
+        let anonymous;
+        let http = if self.is_same_origin(endpoint) {
+            &self.http
+        } else {
+            self.validate_target_url(endpoint.as_str(), &["http", "https"])?;
+            anonymous = HttpClient::<B>::new(
+                HttpClientConfig {
+                    auth: None,
+                    ..self.http.config().clone()
+                },
                 endpoint,
-                HttpMethod::Post,
-                headers,
-                Bytes::from(payload),
-                Arc::clone(&self.tap),
-            )
-            .await?;
-        let raw = conn.collect_body(MAX_SOAP_RESPONSE_BYTES).await?;
+            )?;
+            &anonymous
+        };
+        let (head, raw) = tokio::time::timeout_at(deadline, async {
+            let (_, head, mut conn) = http
+                .execute_with_tap(
+                    endpoint,
+                    HttpMethod::Post,
+                    headers,
+                    Bytes::from(payload),
+                    Arc::clone(&self.tap),
+                )
+                .await?;
+            let raw = conn.collect_body(MAX_SOAP_RESPONSE_BYTES).await?;
+            Ok::<_, OnvifClientError>((head, raw))
+        })
+        .await
+        .map_err(|_| OnvifClientError::Timeout)??;
         let text = std::str::from_utf8(&raw)
             .map_err(|_| OnvifFormatError::InvalidXml("SOAP response is not UTF-8"))?;
         if !(200..300).contains(&head.status) {
@@ -420,10 +460,37 @@ impl<B: HttpClientBackend, T: WireTap> OnvifClient<B, T> {
         self.get_stream_uri(chosen).await
     }
 
-    pub fn build_rtsp_client(&self, mut cfg: RtspClientConfig) -> RtspClient {
+    fn rtsp_config(
+        &self,
+        url: &Url,
+        mut cfg: RtspClientConfig,
+    ) -> OnvifClientResult<RtspClientConfig> {
+        self.validate_target_url(url.as_str(), &["rtsp", "rtsps"])?;
         cfg.connect_timeout = self.cfg.connect_timeout;
         cfg.tls = self.cfg.tls.clone();
-        RtspClient::new(cfg)
+        let same_host = url
+            .host_str()
+            .zip(self.cfg.device_url.host_str())
+            .is_some_and(|(media, device)| media.eq_ignore_ascii_case(device));
+        let downgrade = self.cfg.device_url.scheme() == "https" && url.scheme() != "rtsps";
+        if !same_host || downgrade {
+            cfg.engine.auth = None;
+        } else if cfg.engine.auth.is_none() {
+            cfg.engine.auth = self.http.config().auth.clone();
+        }
+        Ok(cfg)
+    }
+
+    /// Keep credential selection and the dial bound to the same validated media URL.
+    pub async fn pull_rtsp<S: FrameSink>(
+        &self,
+        url: &Url,
+        cfg: RtspClientConfig,
+        sink: &mut S,
+        control: Option<&mut tokio::sync::mpsc::Receiver<ClientControl>>,
+    ) -> OnvifClientResult<RtspSessionReport> {
+        let client = RtspClient::new(self.rtsp_config(url, cfg)?).with_tap(Arc::clone(&self.tap));
+        Ok(client.pull(url.as_str(), sink, control).await?)
     }
 }
 
@@ -573,6 +640,139 @@ mod tests {
                 .make_security_token(&Url::parse("https://cam.local:8443/onvif/media2").unwrap())
                 .is_some()
         );
+    }
+
+    async fn request(listener: &tokio::net::TcpListener) -> (tokio::net::TcpStream, String) {
+        use tokio::io::AsyncReadExt;
+        let (mut stream, _) = listener.accept().await.unwrap();
+        let mut bytes = Vec::new();
+        loop {
+            let mut buf = [0u8; 2048];
+            let n = stream.read(&mut buf).await.unwrap();
+            assert!(n > 0 && bytes.len() + n < 32 * 1024);
+            bytes.extend_from_slice(&buf[..n]);
+            let Some(pos) = bytes.windows(4).position(|w| w == b"\r\n\r\n") else {
+                continue;
+            };
+            let head = std::str::from_utf8(&bytes[..pos]).unwrap();
+            let len: usize = head
+                .lines()
+                .find_map(|line| {
+                    let (name, value) = line.split_once(':')?;
+                    name.eq_ignore_ascii_case("content-length")
+                        .then(|| value.trim().parse().unwrap())
+                })
+                .unwrap();
+            if bytes.len() >= pos + 4 + len {
+                return (stream, String::from_utf8(bytes).unwrap());
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn soap_challenges_are_scoped_to_the_device_origin() {
+        use tokio::{io::AsyncWriteExt, net::TcpListener};
+        const CHALLENGE: &[u8] = b"HTTP/1.1 401 Unauthorized\r\nWWW-Authenticate: Digest realm=\"camera\", nonce=\"n1\", qop=\"auth\"\r\nContent-Length: 0\r\n\r\n";
+        let device = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let other = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let device_url = Url::parse(&format!(
+            "http://user:pass@{}/device",
+            device.local_addr().unwrap()
+        ))
+        .unwrap();
+        let xaddr = Url::parse(&format!("http://{}/media", other.local_addr().unwrap())).unwrap();
+        let mut cfg = OnvifClientConfig::new(device_url);
+        cfg.allow_cross_host = true;
+        let client = OnvifClient::<DefaultHttpBackend>::try_new(cfg).unwrap();
+        let responder = async {
+            let (mut first, req) = request(&device).await;
+            assert!(req.contains("UsernameToken"));
+            assert!(!req.to_ascii_lowercase().contains("\r\nauthorization:"));
+            first.write_all(CHALLENGE).await.unwrap();
+            drop(first);
+            let (mut retry, req) = request(&device).await;
+            assert!(
+                req.to_ascii_lowercase()
+                    .contains("\r\nauthorization: digest ")
+            );
+            assert!(req.contains("uri=\"/device\""));
+            retry
+                .write_all(
+                    b"HTTP/1.1 403 Forbidden\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+                )
+                .await
+                .unwrap();
+            let (mut foreign, req) = request(&other).await;
+            assert!(!req.contains("UsernameToken"));
+            assert!(!req.to_ascii_lowercase().contains("\r\nauthorization:"));
+            foreign.write_all(CHALLENGE).await.unwrap();
+        };
+        let calls = async {
+            assert!(matches!(
+                client.get_device_information().await,
+                Err(OnvifClientError::HttpStatus { status: 403 })
+            ));
+            assert!(matches!(
+                client.call_soap(&xaddr, body_get_services()).await,
+                Err(OnvifClientError::HttpStatus { status: 401 })
+            ));
+        };
+        tokio::time::timeout(Duration::from_secs(5), async {
+            tokio::join!(responder, calls);
+        })
+        .await
+        .unwrap();
+    }
+
+    #[tokio::test]
+    async fn soap_deadline_includes_an_incomplete_body() {
+        use tokio::io::AsyncWriteExt;
+        let server = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = Url::parse(&format!("http://{}/device", server.local_addr().unwrap())).unwrap();
+        let mut cfg = OnvifClientConfig::new(url);
+        cfg.soap_timeout = Duration::from_millis(400);
+        let client = OnvifClient::<DefaultHttpBackend>::try_new(cfg).unwrap();
+        let response = async {
+            let (mut stream, _) = request(&server).await;
+            stream
+                .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 128\r\n\r\n<")
+                .await
+                .unwrap();
+            stream
+        };
+        let (_stream, result) = tokio::join!(response, client.get_device_information());
+        assert!(matches!(result, Err(OnvifClientError::Timeout)));
+    }
+
+    #[test]
+    fn media_credentials_are_bound_to_the_validated_host_and_transport() {
+        let mut cfg = OnvifClientConfig::new(Url::parse("https://user:pass@cam.local").unwrap());
+        cfg.allow_cross_host = true;
+        cfg.allow_media_downgrade = true;
+        let client = OnvifClient::<DefaultHttpBackend>::try_new(cfg).unwrap();
+        let auth = client
+            .rtsp_config(
+                &Url::parse("rtsps://cam.local:322/live").unwrap(),
+                RtspClientConfig::default(),
+            )
+            .unwrap()
+            .engine
+            .auth;
+        assert!(matches!(auth, Some(ClientAuth::UsernamePassword { .. })));
+        for raw in ["rtsps://other.local/live", "rtsp://cam.local/live"] {
+            let mut cfg = RtspClientConfig::default();
+            cfg.engine.auth = Some(ClientAuth::Bearer {
+                token: "private".into(),
+            });
+            assert!(
+                client
+                    .rtsp_config(&Url::parse(raw).unwrap(), cfg)
+                    .unwrap()
+                    .engine
+                    .auth
+                    .is_none()
+            );
+        }
     }
 
     #[test]

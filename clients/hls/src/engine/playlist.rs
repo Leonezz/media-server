@@ -291,7 +291,7 @@ impl HlsTrackState {
                 self.missing_part_attempts.remove(&(pm, pp));
                 self.mark_part_consumed(pm, pp);
                 newly_skipped_parts += 1;
-                self.require_random_access();
+                self.skip_media();
             }
 
             let mut evicted_segs: Vec<u64> = self
@@ -316,7 +316,7 @@ impl HlsTrackState {
                     .map_or(1, |cnt| cnt.saturating_sub(pp));
                 newly_skipped_parts += u64::from(remaining);
                 self.mark_segment_consumed(pm);
-                self.require_random_access();
+                self.skip_media();
             }
 
             let accounted_floor = match (
@@ -368,7 +368,7 @@ impl HlsTrackState {
                     self.missing_segment_attempts.remove(&m);
                     self.consumed_segments.insert(m);
                     newly_skipped_segments += 1;
-                    self.require_random_access();
+                    self.skip_media();
                 }
                 if let Some(start) = gap_start
                     && start < first_present_msn
@@ -386,7 +386,7 @@ impl HlsTrackState {
                         (first_present_msn - start).saturating_sub(accounted_above.len() as u64);
                     if skipped_in_gap > 0 {
                         newly_skipped_segments += skipped_in_gap;
-                        self.require_random_access();
+                        self.skip_media();
                     }
                     self.advance_consumed_watermark_to(first_present_msn - 1);
                 }

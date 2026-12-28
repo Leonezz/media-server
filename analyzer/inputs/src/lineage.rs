@@ -136,16 +136,20 @@ impl Resolver<'_> {
                 let Some(event) = self.transport_event(id) else {
                     return LineageStack::default();
                 };
-                let (byte_range, backing, target, payload_kind) = if let Some(http) = &event.wire {
+                let packet = self
+                    .queries()
+                    .related_packet(id)
+                    .and_then(|id| self.packet(id));
+                let (byte_range, backing, target, payload_kind) = if let Some(wire) = &event.wire {
                     (
-                        0..http.bytes.len(),
+                        0..wire.bytes.len(),
                         ByteBacking::Transport {
                             transport_id: id,
-                            kind: http.kind,
-                            bytes: http.bytes.clone(),
+                            kind: wire.kind,
+                            bytes: wire.bytes.clone(),
                         },
-                        http.kind.target,
-                        http.kind.payload_kind(&http.bytes),
+                        wire.kind.target,
+                        wire.kind.payload_kind(&wire.bytes),
                     )
                 } else if !event.byte_range.is_empty() {
                     (
@@ -172,8 +176,8 @@ impl Resolver<'_> {
                             backing,
                             target,
                             payload_kind,
-                            frame_id: None,
-                            packet_id: None,
+                            frame_id: packet.and_then(|p| p.frame_id),
+                            packet_id: packet.map(|p| p.id),
                             sub_unit_id: None,
                         }],
                     }],
@@ -205,6 +209,14 @@ impl Resolver<'_> {
                             layer_range: outer.clone(),
                         },
                         self.syntax_profile(sig.inspect_target).payload,
+                    )
+                } else if let Some(bytes) = sig.redacted_frame() {
+                    (
+                        0..bytes.len(),
+                        ByteBacking::Redacted {
+                            bytes: bytes.clone(),
+                        },
+                        PayloadKind::Binary,
                     )
                 } else if let Some(text) = sig.redacted_transcript() {
                     (
@@ -271,6 +283,17 @@ impl Resolver<'_> {
                 let Some(issue) = self.diagnostics.get(diag_id.0 as usize) else {
                     return LineageStack::default();
                 };
+                if let Some(crate::DiagnosticEvidence::Container {
+                    target, start, end, ..
+                }) = issue.evidence
+                {
+                    return self.container_bytes(
+                        start..end,
+                        target,
+                        self.format.short_label().to_owned(),
+                        issue.title.clone(),
+                    );
+                }
                 if let Some(pkt_id) = issue.packet_id {
                     self.resolve_lineage(EntityAnchor::Packet(pkt_id))
                 } else if let Some(fid) = issue.frame_id {
@@ -301,7 +324,29 @@ impl Resolver<'_> {
         if self.sample_binding(sample).configuration != Some(config) {
             return None;
         }
+        if let Some(parameters) = self.inband_vvc_parameters(sample.id) {
+            return self
+                .sub_unit(*parameters.first()?)
+                .map(|unit| unit.frame_id);
+        }
         self.audio_configuration(sample.id)
+    }
+
+    fn inband_vvc_parameters(&self, frame: FrameId) -> Option<&[crate::SubUnitId]> {
+        use crate::ingest::elementary::{FrameSyntax, assemblies};
+        // RTSP stores the de-packetized NALs in the media byte domain.
+        // A negotiated configuration alone cannot populate these origins.
+        if self.frame(frame)?.is_corrupted {
+            return None;
+        }
+        if self.format != crate::formats::RTSP {
+            crate::ingest::mpegts::vvc_source(self, frame)?;
+        }
+        let picture = assemblies(self)?.for_record(frame).next()?;
+        match &picture.syntax {
+            FrameSyntax::Vvc { parameters, .. } => parameters.as_deref(),
+            _ => None,
+        }
     }
 
     fn resolve_track_config_lineage(&self, tid: TrackId) -> LineageStack {
@@ -310,6 +355,17 @@ impl Resolver<'_> {
             .map(|id| self.resolve_frame_lineage(id))
             .unwrap_or_default();
         stack.select_preferred_role(LayerRole::CodecConfig);
+        if let Some(frame) = stack.active_node().and_then(|n| n.frame_id)
+            && let Some(parameters) = self.inband_vvc_parameters(frame)
+            && let Some(slot) = stack.slots.get_mut(stack.active_slot)
+            && let Some(index) = slot
+                .siblings
+                .iter()
+                .position(|node| node.sub_unit_id == parameters.first().copied())
+        {
+            slot.active_idx = index;
+            select_transport(&mut stack);
+        }
 
         if let Some(packet) = self
             .matroska_track_packet(tid)
@@ -463,6 +519,64 @@ impl Resolver<'_> {
         }
     }
 
+    fn vvc_layers(
+        &self,
+        frame: &crate::MediaFrame,
+        au: &crate::ingest::mpegts::VvcRecord,
+        slots: &mut Vec<LineageSlot>,
+    ) {
+        let headers = au
+            .pes
+            .iter()
+            .filter_map(|part| {
+                let spec = &part.header;
+                let packet = self.packet(spec.packet?)?;
+                let sub = self.sub_unit(spec.unit)?;
+                let backing = spec.backing(&self.source, packet.byte_range.clone()).ok()?;
+                let byte_range = match &backing {
+                    ByteBacking::Reassembled { bytes, .. } => 0..bytes.len(),
+                    _ => spec.span.clone(),
+                };
+                Some(LineageNode {
+                    label: sub.label.clone(),
+                    badge: "PES".into(),
+                    role: LayerRole::Container,
+                    byte_range,
+                    backing,
+                    target: spec.target,
+                    payload_kind: PayloadKind::Binary,
+                    frame_id: Some(frame.id),
+                    packet_id: spec.packet,
+                    sub_unit_id: Some(spec.unit),
+                })
+            })
+            .collect::<Vec<_>>();
+        if !headers.is_empty() {
+            slots.push(LineageSlot {
+                role: LayerRole::Container,
+                active_idx: 0,
+                siblings: headers,
+            });
+        }
+        if let Ok(bytes) = self.sample_bytes(frame, self.sample_byte_len(frame)) {
+            slots.push(LineageSlot::single(LineageNode {
+                label: format!("VVC AU #{} ({}B)", frame.index, bytes.len()),
+                badge: "Annex B".into(),
+                role: LayerRole::Frame,
+                byte_range: 0..bytes.len(),
+                backing: ByteBacking::Reassembled {
+                    bytes,
+                    source_ranges: au.payload.clone(),
+                },
+                target: crate::targets::ANNEX_B,
+                payload_kind: PayloadKind::Binary,
+                frame_id: Some(frame.id),
+                packet_id: None,
+                sub_unit_id: None,
+            }));
+        }
+    }
+
     fn resolve_frame_lineage(&self, frame_id: FrameId) -> LineageStack {
         let Some(frame) = self.frame(frame_id) else {
             return LineageStack::default();
@@ -470,7 +584,9 @@ impl Resolver<'_> {
 
         let outer = frame.byte_range.clone();
         let mut slots = Vec::new();
-        let grouped_annex_b = self.format.uses_start_codes() && frame.packet_ids.len() > 1;
+        let grouped_annex_b = self.format != crate::formats::MPEG_PS
+            && self.format.uses_start_codes()
+            && frame.packet_ids.len() > 1;
 
         // Slot 0: outer Container Frame or 1:N Transport Packets
         match self.format {
@@ -587,6 +703,9 @@ impl Resolver<'_> {
                 );
             }
         }
+        if let Some(au) = crate::ingest::mpegts::vvc_source(self, frame_id) {
+            self.vvc_layers(frame, au, &mut slots);
+        }
         let projection = crate::ingest::projected_units(self, frame);
         let physical_only = projection.is_none();
         if let Some(Ok(units)) = projection
@@ -604,6 +723,13 @@ impl Resolver<'_> {
                     units
                         .iter()
                         .position(|unit| unit.unit == Some(slice.sub_unit_id))
+                })
+                .or_else(|| {
+                    crate::ingest::mpegts::vvc_source(self, frame_id)?;
+                    let picture = crate::ingest::elementary::assemblies(self)?
+                        .for_record(frame_id)
+                        .next()?;
+                    Some(picture.coded.start - picture.group.start)
                 })
                 .unwrap_or(0);
             let siblings = units
@@ -683,6 +809,17 @@ impl Resolver<'_> {
                 self.picture_references(frame_id)
                     .and_then(|picture| picture.slices.first())
                     .and_then(|slice| inner_subs.iter().position(|s| s.id == slice.sub_unit_id))
+                    .or_else(|| {
+                        if self.format != crate::formats::RTSP || frame.codec != crate::codecs::VVC
+                        {
+                            return None;
+                        }
+                        let picture = crate::ingest::elementary::assemblies(self)?
+                            .for_record(frame_id)
+                            .next()?;
+                        let first = self.sub_units.get(picture.coded.start)?.id;
+                        inner_subs.iter().position(|s| s.id == first)
+                    })
                     .unwrap_or(0)
             };
             let siblings = inner_subs
@@ -765,6 +902,22 @@ fn select_transport(stack: &mut LineageStack) {
             .position(|node| node.packet_id == Some(packet))
     {
         transport.active_idx = index;
+    }
+    // Each PES starts in its own PUSI packet. Header-only packets and
+    // continuation fragments still select that PES when changing layers.
+    if let Some(packet) = stack.active_node().and_then(|node| node.packet_id)
+        && let Some(headers) = stack.slots.iter_mut().find(|slot| {
+            slot.role == LayerRole::Container
+                && slot
+                    .siblings
+                    .first()
+                    .is_some_and(|n| n.target == crate::targets::MPEGTS_PES_HEADER)
+        })
+    {
+        headers.active_idx = headers
+            .siblings
+            .partition_point(|node| node.packet_id <= Some(packet))
+            .saturating_sub(1);
     }
 }
 

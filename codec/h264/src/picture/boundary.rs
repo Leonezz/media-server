@@ -1,6 +1,6 @@
 //! Picture boundaries for unframed AVC.
 
-use tokio_util::bytes::Bytes;
+use bytes::Bytes;
 
 use super::NalPlacement;
 use crate::{

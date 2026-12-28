@@ -165,6 +165,11 @@ pub(super) fn observe_socket<S: AsyncRead + AsyncWrite + Unpin>(
     ObservedIo {
         socket,
         report: move |n| {
+            // The H1 driver owns a single response. Multiplexed H2
+            // connections have no watchdog in the socket task.
+            if let Some(progress) = super::watch_delivery::current() {
+                progress.accepted();
+            }
             if let Some(counter) = &bytes {
                 counter.increment(n)
             }

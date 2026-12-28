@@ -11,14 +11,18 @@ crate-type = ["lib"]
 
 [dependencies]
 yams-diagnostics = { workspace = true, features = ["macros"] }
-quinn-proto = { workspace = true }
+moq-quinn-proto = { workspace = true }
 rustls = { workspace = true }
 rustls-pki-types = { workspace = true }
 serde = { workspace = true, features = ["derive"] }
 thiserror = { workspace = true }
-tokio-util = { workspace = true, features = ["codec"] }
+bytes = { workspace = true }
 
 moq-adapter = { workspace = true }
 moq-formats = { workspace = true }
 utils = { workspace = true }
 wire-codec = { workspace = true }
+
+[dev-dependencies]
+server-utils = { workspace = true }
+quinn-proto = { workspace = true }

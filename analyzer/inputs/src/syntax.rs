@@ -27,9 +27,11 @@ pub mod targets {
     pub const H264_PPS: InspectTarget = InspectTarget::named("H264Pps");
     pub const H264_AVCC_CONFIG: InspectTarget = InspectTarget::named("H264AvccConfig");
     pub const HEVC_NALU: InspectTarget = InspectTarget::named("HevcNalu");
+    pub const VVC_NALU: InspectTarget = InspectTarget::named("VvcNalu");
     pub const HEVC_HVCC_CONFIG: InspectTarget = InspectTarget::named("HevcHvccConfig");
     pub const AV1_CONFIG: InspectTarget = InspectTarget::named("Av1Config");
     pub const AV1_OBU: InspectTarget = InspectTarget::named("Av1Obu");
+    pub const AV2_OBU: InspectTarget = InspectTarget::named("Av2Obu");
     pub const AV1_SEQUENCE_HEADER: InspectTarget = InspectTarget::named("Av1SequenceHeader");
     pub const PRORES_FRAME: InspectTarget = InspectTarget::named("ProResFrame");
     pub const PRORES_BODY: InspectTarget = InspectTarget::named("ProResBody");
@@ -56,6 +58,10 @@ pub mod targets {
     pub const RTP_ULPFEC_PACKET: InspectTarget = InspectTarget::named("RtpUlpFecPacket");
     pub const RTP_FLEXFEC_PACKET: InspectTarget = InspectTarget::named("RtpFlexFecPacket");
     pub const RTCP_COMPOUND: InspectTarget = InspectTarget::named("RtcpCompound");
+    pub const MOQT_CONTROL: InspectTarget = InspectTarget::named("MoqtControl");
+    pub const MOQT_REQUEST: InspectTarget = InspectTarget::named("MoqtRequest");
+    pub const MSF_CATALOG: InspectTarget = InspectTarget::named("MsfCatalog");
+    pub const LOC_PROPERTIES: InspectTarget = InspectTarget::named("LocObjectProperties");
     pub const SCTP_PACKET: InspectTarget = InspectTarget::named("SctpPacket");
     pub const SFRAME_PACKET: InspectTarget = InspectTarget::named("SFramePacket");
     pub const WS_FRAME: InspectTarget = InspectTarget::named("WsFrame");
@@ -68,6 +74,7 @@ pub mod targets {
     pub const TRICKLE_ICE_SDPFRAG: InspectTarget = InspectTarget::named("TrickleIceSdpFrag");
     pub const ISOBMFF_BOX: InspectTarget = InspectTarget::named("IsobmffBox");
     pub const MP4_SAMPLE: InspectTarget = InspectTarget::named("Mp4Sample");
+    pub const MP4_AV2_CONFIG: InspectTarget = InspectTarget::named("Mp4Av2Config");
     pub const MPEGTS_PACKET: InspectTarget = InspectTarget::named("MpegTsPacket");
     pub const M2TS_PACKET: InspectTarget = InspectTarget::named("M2tsPacket");
     pub const TS204_PACKET: InspectTarget = InspectTarget::named("Ts204Packet");
@@ -98,7 +105,11 @@ pub mod units {
     pub const FLV_TAG: SubUnitKind = SubUnitKind::named("FlvTag");
     pub const H264_NALU: Key = Key::literal("H264Nalu");
     pub const HEVC_NALU: Key = Key::literal("HevcNalu");
+    pub const VVC_NALU: Key = Key::literal("VvcNalu");
     pub const AV1_OBU: Key = Key::literal("Av1Obu");
+    pub const AV2_OBU: Key = Key::literal("Av2Obu");
+    /// Bytes retained after reaching the per-record unit inspection limit.
+    pub const UNINSPECTED_TAIL: SubUnitKind = SubUnitKind::named("UninspectedTail");
     pub const AV1_SEQUENCE_HEADER: SubUnitKind = SubUnitKind::named("Av1SequenceHeader");
     pub const PRORES_FRAME: SubUnitKind = SubUnitKind::named("ProResFrame");
     pub const VP8_FRAME: SubUnitKind = SubUnitKind::named("Vp8Frame");
@@ -155,6 +166,9 @@ pub(crate) fn profile(video: crate::video::Bindings, target: InspectTarget) -> S
         | crate::targets::RTP_ULPFEC_PACKET
         | crate::targets::RTP_FLEXFEC_PACKET
         | crate::targets::RTCP_COMPOUND
+        | crate::targets::MOQT_CONTROL
+        | crate::targets::MOQT_REQUEST
+        | crate::targets::LOC_PROPERTIES
         | crate::targets::SCTP_PACKET
         | crate::targets::SFRAME_PACKET
         | crate::targets::WS_FRAME
@@ -168,7 +182,9 @@ pub(crate) fn profile(video: crate::video::Bindings, target: InspectTarget) -> S
         | crate::targets::ISOBMFF_BOX
         | crate::targets::OGG_PAGE
         | crate::targets::MATROSKA_RECORD
+        | crate::targets::MSF_CATALOG
         | crate::targets::MATROSKA_SAMPLE
+        | crate::targets::MP4_AV2_CONFIG
         | crate::targets::MP4_SAMPLE
         | crate::targets::MPEGTS_PACKET
         | crate::targets::M2TS_PACKET
@@ -201,6 +217,7 @@ pub(crate) fn profile(video: crate::video::Bindings, target: InspectTarget) -> S
     let role = match target {
         crate::targets::FLV_HEADER
         | crate::targets::FLV_PREVIOUS_TAG_SIZE
+        | crate::targets::MP4_AV2_CONFIG
         | crate::targets::IVF_HEADER => RecordRole::Configuration,
         crate::targets::RTSP_REQUEST
         | crate::targets::RTSP_RESPONSE
@@ -212,6 +229,9 @@ pub(crate) fn profile(video: crate::video::Bindings, target: InspectTarget) -> S
         | crate::targets::ONVIF_SOAP
         | crate::targets::HLS_PLAYLIST
         | crate::targets::DASH_MPD
+        | crate::targets::MOQT_CONTROL
+        | crate::targets::MOQT_REQUEST
+        | crate::targets::MSF_CATALOG
         | crate::targets::STUN_MESSAGE
         | crate::targets::TURN_CHANNEL_DATA
         | crate::targets::RTCP_COMPOUND
@@ -242,6 +262,9 @@ pub(crate) fn profile(video: crate::video::Bindings, target: InspectTarget) -> S
         }
         crate::targets::SRT_PACKET => &["seq_number", "control_type"],
         crate::targets::RIST_GRE => &["protocol_type"],
+        crate::targets::MOQT_CONTROL | crate::targets::MOQT_REQUEST => {
+            &["message_type", "message_length"]
+        }
         _ => &[],
     };
     let payload = match target {
@@ -255,6 +278,7 @@ pub(crate) fn profile(video: crate::video::Bindings, target: InspectTarget) -> S
         | crate::targets::ONVIF_SOAP
         | crate::targets::HLS_PLAYLIST
         | crate::targets::DASH_MPD
+        | crate::targets::MSF_CATALOG
         | crate::targets::WEBVTT_DOCUMENT => PayloadKind::TextUtf8,
         targets::HTTP_REQUEST | targets::HTTP_RESPONSE => PayloadKind::TextUtf8,
         _ => PayloadKind::Binary,
@@ -262,6 +286,7 @@ pub(crate) fn profile(video: crate::video::Bindings, target: InspectTarget) -> S
     let embeds_units = matches!(
         target,
         crate::targets::FLV_TAG
+            | crate::targets::MP4_AV2_CONFIG
             | crate::targets::MP4_SAMPLE
             | crate::targets::MATROSKA_SAMPLE
             | crate::targets::ANNEX_B
@@ -280,6 +305,9 @@ pub(crate) fn profile(video: crate::video::Bindings, target: InspectTarget) -> S
         crate::targets::RTP_ULPFEC_PACKET => "ULPFEC",
         crate::targets::RTP_FLEXFEC_PACKET => "FLEXFEC",
         crate::targets::RTCP_COMPOUND => "RTCP",
+        crate::targets::MOQT_CONTROL | crate::targets::MOQT_REQUEST => "MOQT",
+        crate::targets::MSF_CATALOG => "MSF",
+        crate::targets::LOC_PROPERTIES => "LOC",
         crate::targets::SCTP_PACKET => "SCTP",
         crate::targets::SFRAME_PACKET => "SFrame",
         crate::targets::WS_FRAME => "WS",
@@ -300,6 +328,7 @@ pub(crate) fn profile(video: crate::video::Bindings, target: InspectTarget) -> S
         crate::targets::ISOBMFF_BOX => "BMFF",
         crate::targets::MATROSKA_RECORD => "EBML",
         crate::targets::MATROSKA_SAMPLE | crate::targets::MP4_SAMPLE => "Sample",
+        crate::targets::MP4_AV2_CONFIG => "AV2 config",
         crate::targets::MPEGTS_PACKET => "TS",
         crate::targets::M2TS_PACKET => "M2TS",
         crate::targets::TS204_PACKET => "TS204",
@@ -377,7 +406,7 @@ pub(crate) fn unit(video: crate::video::Bindings, kind: SubUnitKind) -> UnitProf
         crate::units::SIP_MESSAGE => ("SIP", UnitRole::Packet),
         crate::units::G711_FRAME => ("G711", UnitRole::Audio),
         crate::units::G722_FRAME => ("G722", UnitRole::Audio),
-        SubUnitKind::RawPayload => ("RAW", UnitRole::Data),
+        SubUnitKind::RawPayload | crate::units::UNINSPECTED_TAIL => ("RAW", UnitRole::Data),
         _ => return UnitProfile::default(),
     };
     UnitProfile { badge, role }

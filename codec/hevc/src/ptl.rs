@@ -390,9 +390,10 @@ pub struct HevcSubLayerCountMinus1(u8);
 
 impl HevcSubLayerCountMinus1 {
     pub const ZERO: Self = Self(0);
+    pub const MAX: u8 = 6;
 
     pub fn try_new(val: u8) -> HevcCodecResult<Self> {
-        if val > 6 {
+        if val > Self::MAX {
             return Err(HevcCodecError::InvalidParameterSet {
                 context: "max_sub_layers_minus1",
                 reason: format!("{val} exceeds normative maximum 6"),
@@ -425,7 +426,7 @@ impl From<HevcSubLayerCountMinus1> for u8 {
 
 impl InspectLabel for HevcSubLayerCountMinus1 {}
 
-/// HEVC profile, tier and level for the bitstream and sub-layers.
+/// General HEVC profile, tier and level shared by hvcC, RFC 6381 and the RBSP.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, WireSchema)]
 #[wire(spec = media_standards::H265_V10, syntax = "7.3.3", reference(spec = media_standards::ISO_14496_15_2022, role = informative, clause = "Annex E.3"))]
 #[wire(name = "profile_tier_level")]
@@ -444,40 +445,6 @@ impl InspectLabel for HevcSubLayerCountMinus1 {}
 #[wire_transient(
     padding,
     doc = "Leading or trailing whitespace trimmed around an RFC 6381 HEVC codec string."
-)]
-#[wire_scope(
-    sub_layer_flags,
-    doc = "Per-sub-layer presence flags indexed by sub-layer index (0..max_num_sub_layers_minus1), holding profile and level presence bits."
-)]
-#[wire_scope(
-    sub_layer_ptl,
-    doc = "Conditional per-sub-layer profile, constraint, and level data indexed by sub-layer index when either presence flag is 1."
-)]
-#[wire_transient(
-    sub_layer_profile_present_flag,
-    doc = "1-bit flag indicating whether profile and constraint fields are present for this sub-layer in sub_layer_ptl."
-)]
-#[wire_transient(
-    sub_layer_level_present_flag,
-    doc = "1-bit flag indicating whether an 8-bit sub_layer_level_idc is present for this sub-layer in sub_layer_ptl."
-)]
-#[wire_transient(
-    reserved_zero_2bits,
-    doc = "Two zero bits per unused sub-layer slot, present only when the stream has more than one temporal sub-layer."
-)]
-#[wire_transient(
-    sub_layer_profile_info,
-    hex,
-    doc = "40-bit sub-layer profile block combining 2-bit profile space, 1-bit tier flag, 5-bit profile IDC, and 32-bit compatibility flags."
-)]
-#[wire_transient(
-    sub_layer_constraint_flags,
-    hex,
-    doc = "48-bit sub-layer constraint indicator flags bitmask present when sub_layer_profile_present_flag is 1."
-)]
-#[wire_transient(
-    sub_layer_level_idc,
-    doc = "8-bit sub-layer level indicator (30 times the level number) present when sub_layer_level_present_flag is 1."
 )]
 pub struct HevcProfileTierLevel {
     /// 2-bit profile namespace (0 = general, 1 = A, 2 = B, 3 = C), encoded as an optional A/B/C prefix in RFC 6381 strings.
@@ -520,115 +487,263 @@ impl HevcProfileTierLevel {
     pub fn rfc6381_suffix(&self) -> String {
         self.to_string()
     }
+}
 
-    pub fn decode_rbsp<C: BitCursor>(
-        br: &mut C,
-        max_num_sub_layers_minus1: HevcSubLayerCountMinus1,
-    ) -> HevcCodecResult<Self> {
-        let f = &Self::F;
-        let general_profile_space = br.try_map_bits(f.general_profile_space, 2, |v| {
-            HevcProfileSpace::try_from_u8(v as u8)
-        })?;
-        let general_tier_flag = br.try_map_bit(f.general_tier_flag, |b| {
-            Ok::<_, HevcCodecError>(HevcTier::from_bool(b))
-        })?;
-        let general_profile_idc = br.try_map_bits(f.general_profile_idc, 5, |v| {
-            HevcProfileIdc::try_from_u8(v as u8)
-        })?;
-        let general_profile_compatibility_flags =
-            br.u32_bits(f.general_profile_compatibility_flags, 32)?;
-        let general_constraint_indicator_flags =
-            br.try_map_bits(f.general_constraint_indicator_flags, 48, |v| {
-                HevcConstraintFlags::try_from_u64(v)
-            })?;
-        let general_level_idc = br.try_map_bits(f.general_level_idc, 8, |v| {
-            Ok::<_, HevcCodecError>(HevcLevel::new(v as u8))
-        })?;
+/// Conditional profile in profile_tier_level(). The level is independently optional.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, WireSchema)]
+#[wire(spec = media_standards::H265_V10, syntax = "7.3.3")]
+pub struct HevcSubLayerProfile {
+    /// Two-bit sub-layer profile namespace.
+    pub sub_layer_profile_space: HevcProfileSpace,
+    /// Sub-layer tier selector.
+    pub sub_layer_tier_flag: HevcTier,
+    /// Five-bit sub-layer profile identifier.
+    pub sub_layer_profile_idc: HevcProfileIdc,
+    /// Sub-layer profile compatibility mask.
+    #[wire(hex)]
+    pub sub_layer_profile_compatibility_flags: u32,
+    /// Sub-layer constraint indicator flags, in bitstream order.
+    #[wire(hex)]
+    pub sub_layer_constraint_flags: HevcConstraintFlags,
+}
 
-        let mut sub_profile_present = [false; 7];
-        let mut sub_level_present = [false; 7];
-        let sub_cnt = max_num_sub_layers_minus1.get() as usize;
-        for i in 0..sub_cnt {
-            br.scope_indexed(f.sub_layer_flags, i as u32, |r| {
-                sub_profile_present[i] = r.bit(f.sub_layer_profile_present_flag)?;
-                sub_level_present[i] = r.bit(f.sub_layer_level_present_flag)?;
-                Ok::<_, HevcCodecError>(())
-            })?;
-        }
-        if sub_cnt > 0 {
-            for _ in sub_cnt..8 {
-                let _reserved_zero_2bits = br.u8_bits(f.reserved_zero_2bits, 2)?;
-            }
-        }
-        for i in 0..sub_cnt {
-            if sub_profile_present[i] || sub_level_present[i] {
-                br.scope_indexed(f.sub_layer_ptl, i as u32, |r| {
-                    if sub_profile_present[i] {
-                        let _ = r.bits(f.sub_layer_profile_info, 40)?;
-                        let _ = r.bits(f.sub_layer_constraint_flags, 48)?;
-                    }
-                    if sub_level_present[i] {
-                        let _ = r.u8_bits(f.sub_layer_level_idc, 8)?;
-                    }
-                    Ok::<_, HevcCodecError>(())
-                })?;
-            }
-        }
-
+impl HevcSubLayerProfile {
+    // General and temporal profiles share one bit layout, with different field names.
+    fn decode(b: &mut impl BitCursor, fields: [wire_codec::FieldSpec; 5]) -> HevcCodecResult<Self> {
+        let [space, tier, idc, compatibility, constraints] = fields;
         Ok(Self {
-            general_profile_space,
-            general_tier_flag,
-            general_profile_idc,
-            general_profile_compatibility_flags,
-            general_constraint_indicator_flags,
-            general_level_idc,
+            sub_layer_profile_space: b
+                .try_map_bits(space, 2, |v| HevcProfileSpace::try_from_u8(v as u8))?,
+            sub_layer_tier_flag: b
+                .try_map_bit(tier, |v| Ok::<_, HevcCodecError>(HevcTier::from_bool(v)))?,
+            sub_layer_profile_idc: b
+                .try_map_bits(idc, 5, |v| HevcProfileIdc::try_from_u8(v as u8))?,
+            sub_layer_profile_compatibility_flags: b.u32_bits(compatibility, 32)?,
+            sub_layer_constraint_flags: b.try_map_bits(
+                constraints,
+                48,
+                HevcConstraintFlags::try_from_u64,
+            )?,
         })
     }
 
-    #[inline]
-    pub fn parse_rbsp(
-        br: &mut MsbBitReader<'_>,
-        max_num_sub_layers_minus1: HevcSubLayerCountMinus1,
+    fn encode(self, b: &mut MsbBitWriter) {
+        b.write_bits(2, self.sub_layer_profile_space.as_u8().into())
+            .expect("2-bit profile_space");
+        b.write_bit(self.sub_layer_tier_flag.is_high());
+        b.write_bits(5, self.sub_layer_profile_idc.as_u8().into())
+            .expect("5-bit profile_idc");
+        b.write_bits(32, self.sub_layer_profile_compatibility_flags.into())
+            .expect("32-bit compatibility_flags");
+        b.write_bits(48, self.sub_layer_constraint_flags.as_u48())
+            .expect("48-bit constraint_flags");
+    }
+}
+
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq, Hash, WireSchema)]
+#[wire(spec = media_standards::H265_V10, syntax = "7.3.3")]
+pub struct HevcSubLayer {
+    /// Optional 88-bit sub-layer profile and constraint syntax.
+    pub profile: Option<HevcSubLayerProfile>,
+    /// Eight-bit sub-layer level identifier when individually signaled.
+    pub sub_layer_level_idc: Option<HevcLevel>,
+}
+
+/// RBSP-only layer syntax. Empty slots count toward max_sub_layers_minus1.
+/// A decoder configuration record and a codec string carry just the general PTL.
+#[derive(Debug, Default, Clone, PartialEq, Eq, Hash, WireSchema)]
+#[wire(spec = media_standards::H265_V10, syntax = "7.3.3")]
+#[wire_scope(
+    sub_layer_flags,
+    doc = "Per-sub-layer presence flags indexed by sub-layer index (0..max_num_sub_layers_minus1), holding profile and level presence bits."
+)]
+#[wire_scope(
+    sub_layer_ptl,
+    doc = "Conditional per-sub-layer profile, constraint, and level data indexed by sub-layer index when either presence flag is 1."
+)]
+#[wire_transient(
+    sub_layer_profile_present_flag,
+    doc = "1-bit flag indicating whether profile and constraint fields are present for this sub-layer in sub_layer_ptl."
+)]
+#[wire_transient(
+    sub_layer_level_present_flag,
+    doc = "1-bit flag indicating whether an 8-bit sub_layer_level_idc is present for this sub-layer in sub_layer_ptl."
+)]
+#[wire_transient(
+    reserved_zero_2bits,
+    doc = "Two zero bits per unused sub-layer slot, present only when the stream has more than one temporal sub-layer."
+)]
+pub struct HevcRbspProfileTierLevel {
+    /// General profile, tier, constraint indicators and level.
+    pub general: HevcProfileTierLevel,
+    /// Temporal layer slots in bitstream order, including omitted profiles.
+    sub_layers: Box<[HevcSubLayer]>,
+}
+
+impl From<HevcProfileTierLevel> for HevcRbspProfileTierLevel {
+    fn from(general: HevcProfileTierLevel) -> Self {
+        Self {
+            general,
+            sub_layers: Box::default(),
+        }
+    }
+}
+
+impl HevcRbspProfileTierLevel {
+    pub fn try_new(
+        general: HevcProfileTierLevel,
+        sub_layers: Vec<HevcSubLayer>,
     ) -> HevcCodecResult<Self> {
-        Self::decode_rbsp(br, max_num_sub_layers_minus1)
+        if sub_layers.len() > usize::from(HevcSubLayerCountMinus1::MAX) {
+            return Err(HevcCodecError::InvalidParameterSet {
+                context: "max_sub_layers_minus1",
+                reason: format!(
+                    "{} exceeds normative maximum {}",
+                    sub_layers.len(),
+                    HevcSubLayerCountMinus1::MAX
+                ),
+            });
+        }
+        Ok(Self {
+            general,
+            sub_layers: sub_layers.into_boxed_slice(),
+        })
     }
 
-    pub(crate) fn encode_rbsp(
-        &self,
-        bw: &mut MsbBitWriter,
-        max_num_sub_layers_minus1: HevcSubLayerCountMinus1,
-    ) {
-        bw.write_bits(2, u64::from(self.general_profile_space.as_u8()))
-            .expect("2-bit profile_space");
-        bw.write_bit(self.general_tier_flag.is_high());
-        bw.write_bits(5, u64::from(self.general_profile_idc.as_u8()))
-            .expect("5-bit profile_idc");
-        bw.write_bits(32, u64::from(self.general_profile_compatibility_flags))
-            .expect("32-bit compatibility_flags");
-        bw.write_bits(48, self.general_constraint_indicator_flags.as_u48())
-            .expect("48-bit constraint_flags");
-        bw.write_bits(8, u64::from(self.general_level_idc.get()))
-            .expect("8-bit level_idc");
+    pub fn sub_layers(&self) -> &[HevcSubLayer] {
+        &self.sub_layers
+    }
 
-        let sub_cnt = max_num_sub_layers_minus1.get() as usize;
-        for _ in 0..sub_cnt {
-            bw.write_bit(false);
-            bw.write_bit(false);
+    pub fn max_sub_layers_minus1(&self) -> HevcSubLayerCountMinus1 {
+        // Private immutable slot count, bounded by construction.
+        HevcSubLayerCountMinus1(self.sub_layers.len() as u8)
+    }
+
+    pub fn decode_rbsp(
+        b: &mut impl BitCursor,
+        count: HevcSubLayerCountMinus1,
+    ) -> HevcCodecResult<Self> {
+        let g = HevcProfileTierLevel::F;
+        let profile = HevcSubLayerProfile::decode(
+            b,
+            [
+                g.general_profile_space,
+                g.general_tier_flag,
+                g.general_profile_idc,
+                g.general_profile_compatibility_flags,
+                g.general_constraint_indicator_flags,
+            ],
+        )?;
+        let general = HevcProfileTierLevel {
+            general_profile_space: profile.sub_layer_profile_space,
+            general_tier_flag: profile.sub_layer_tier_flag,
+            general_profile_idc: profile.sub_layer_profile_idc,
+            general_profile_compatibility_flags: profile.sub_layer_profile_compatibility_flags,
+            general_constraint_indicator_flags: profile.sub_layer_constraint_flags,
+            general_level_idc: b.try_map_bits(g.general_level_idc, 8, |v| {
+                Ok::<_, HevcCodecError>(HevcLevel::new(v as u8))
+            })?,
+        };
+        let f = Self::F;
+        let mut presence = [(false, false); HevcSubLayerCountMinus1::MAX as usize];
+        let flags = &mut presence[..usize::from(count.get())];
+        for (i, pair) in flags.iter_mut().enumerate() {
+            *pair = b.scope_indexed(f.sub_layer_flags, i as u32, |r| {
+                Ok::<_, HevcCodecError>((
+                    r.bit(f.sub_layer_profile_present_flag)?,
+                    r.bit(f.sub_layer_level_present_flag)?,
+                ))
+            })?;
         }
-        if sub_cnt > 0 {
-            for _ in sub_cnt..8 {
-                bw.write_bits(2, 0).expect("2-bit reserved_zero");
+        if !flags.is_empty() {
+            for _ in flags.len()..8 {
+                b.try_map_bits(f.reserved_zero_2bits, 2, |v| {
+                    if v == 0 {
+                        Ok(())
+                    } else {
+                        Err(HevcCodecError::InvalidParameterSet {
+                            context: "reserved_zero_2bits",
+                            reason: "expected two zero bits".into(),
+                        })
+                    }
+                })?;
             }
         }
+        let mut layers = Vec::with_capacity(flags.len());
+        let p = HevcSubLayerProfile::F;
+        for (i, &(has_profile, has_level)) in flags.iter().enumerate() {
+            if !has_profile && !has_level {
+                layers.push(HevcSubLayer::default());
+                continue;
+            }
+            layers.push(b.scope_indexed(f.sub_layer_ptl, i as u32, |r| {
+                let profile = has_profile
+                    .then(|| {
+                        HevcSubLayerProfile::decode(
+                            r,
+                            [
+                                p.sub_layer_profile_space,
+                                p.sub_layer_tier_flag,
+                                p.sub_layer_profile_idc,
+                                p.sub_layer_profile_compatibility_flags,
+                                p.sub_layer_constraint_flags,
+                            ],
+                        )
+                    })
+                    .transpose()?;
+                let sub_layer_level_idc = has_level
+                    .then(|| {
+                        r.try_map_bits(HevcSubLayer::F.sub_layer_level_idc, 8, |v| {
+                            Ok::<_, HevcCodecError>(HevcLevel::new(v as u8))
+                        })
+                    })
+                    .transpose()?;
+                Ok::<_, HevcCodecError>(HevcSubLayer {
+                    profile,
+                    sub_layer_level_idc,
+                })
+            })?);
+        }
+        Self::try_new(general, layers)
     }
 
-    pub fn write_rbsp(
-        &self,
-        bw: &mut MsbBitWriter,
-        max_num_sub_layers_minus1: HevcSubLayerCountMinus1,
-    ) -> HevcCodecResult<()> {
-        self.encode_rbsp(bw, max_num_sub_layers_minus1);
-        Ok(())
+    pub fn parse_rbsp(
+        b: &mut MsbBitReader<'_>,
+        count: HevcSubLayerCountMinus1,
+    ) -> HevcCodecResult<Self> {
+        Self::decode_rbsp(b, count)
+    }
+
+    pub fn write_rbsp(&self, b: &mut MsbBitWriter) {
+        let g = self.general;
+        HevcSubLayerProfile {
+            sub_layer_profile_space: g.general_profile_space,
+            sub_layer_tier_flag: g.general_tier_flag,
+            sub_layer_profile_idc: g.general_profile_idc,
+            sub_layer_profile_compatibility_flags: g.general_profile_compatibility_flags,
+            sub_layer_constraint_flags: g.general_constraint_indicator_flags,
+        }
+        .encode(b);
+        b.write_bits(8, g.general_level_idc.get().into())
+            .expect("8-bit level_idc");
+        for layer in &self.sub_layers {
+            b.write_bit(layer.profile.is_some());
+            b.write_bit(layer.sub_layer_level_idc.is_some());
+        }
+        if !self.sub_layers.is_empty() {
+            for _ in self.sub_layers.len()..8 {
+                b.write_bits(2, 0).expect("2-bit reserved_zero");
+            }
+        }
+        for layer in &self.sub_layers {
+            if let Some(profile) = layer.profile {
+                profile.encode(b)
+            }
+            if let Some(level) = layer.sub_layer_level_idc {
+                b.write_bits(8, level.get().into())
+                    .expect("8-bit sub_layer_level_idc");
+            }
+        }
     }
 }
 
@@ -734,5 +849,150 @@ impl TextInspect for HevcProfileTierLevel {
                 general_level_idc,
             })
         })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::params::{HevcSps, HevcVps};
+    use wire_codec::{BitHit, BitPos, NodeStatus, WireEncode, WireInspect, inspect_rbsp};
+
+    // Hand-written RBSP, no emulation-prevention bytes. Slots 0..3 signal
+    // profile only, level only, both and neither, in that order.
+    const PTL: &[u8] = &[
+        0x01, 0x60, 0x11, 0x22, 0x33, 0xb0, 0x44, 0x55, 0x66, 0x77, 0x88, 120, 0x9c, 0x00, 0xa2,
+        0x40, 0x41, 0x42, 0x43, 0x10, 0x20, 0x30, 0x40, 0x50, 0x60, 93, 0x41, 0x81, 0x82, 0x83,
+        0x84, 0x12, 0x34, 0x56, 0x78, 0x9a, 0xbc, 90,
+    ];
+
+    fn inspect(
+        bytes: &[u8],
+    ) -> wire_codec::InspectReport<HevcRbspProfileTierLevel, HevcCodecError> {
+        inspect_rbsp(HevcVps::F.vps_rbsp, bytes, |b| {
+            HevcRbspProfileTierLevel::decode_rbsp(b, HevcSubLayerCountMinus1::try_new(4)?)
+        })
+    }
+
+    #[test]
+    fn independent_profile_and_level_slots_round_trip() {
+        let report = inspect(PTL);
+        let ptl = report.parsed.unwrap();
+        let slots = ptl.sub_layers();
+        assert_eq!(ptl.max_sub_layers_minus1().get(), 4);
+        let profile = slots[0].profile.unwrap();
+        assert_eq!(profile.sub_layer_profile_space, HevcProfileSpace::B);
+        assert!(profile.sub_layer_tier_flag.is_high());
+        assert_eq!(profile.sub_layer_profile_idc.as_u8(), 2);
+        assert_eq!(profile.sub_layer_profile_compatibility_flags, 0x40414243);
+        assert_eq!(profile.sub_layer_constraint_flags.as_u48(), 0x102030405060);
+        assert_eq!(slots[0].sub_layer_level_idc, None);
+        assert_eq!(slots[1].profile, None);
+        assert_eq!(slots[1].sub_layer_level_idc.unwrap().get(), 93);
+        assert_eq!(
+            slots[2]
+                .profile
+                .unwrap()
+                .sub_layer_constraint_flags
+                .as_u48(),
+            0x123456789abc
+        );
+        assert_eq!(slots[2].sub_layer_level_idc.unwrap().get(), 90);
+        assert_eq!(slots[3], HevcSubLayer::default());
+        assert!(report.tree.diagnostics.is_empty());
+        assert_eq!(
+            report.tree.root().unwrap().span.effective_bits as usize,
+            PTL.len() * 8
+        );
+        for (path, start, bits) in [
+            (
+                "sub_layer_flags[2].sub_layer_profile_present_flag",
+                BitPos::new(12, 4),
+                1,
+            ),
+            (
+                "sub_layer_ptl[0].sub_layer_profile_idc",
+                BitPos::new(14, 3),
+                5,
+            ),
+            (
+                "sub_layer_ptl[1].sub_layer_level_idc",
+                BitPos::new(25, 0),
+                8,
+            ),
+            (
+                "sub_layer_ptl[2].sub_layer_constraint_flags",
+                BitPos::new(31, 0),
+                48,
+            ),
+            (
+                "sub_layer_ptl[2].sub_layer_level_idc",
+                BitPos::new(37, 0),
+                8,
+            ),
+        ] {
+            let node = report.tree.find_by_path(path).unwrap();
+            assert_eq!(node.span.start, start);
+            assert_eq!(node.span.effective_bits, bits);
+            assert_eq!(report.tree.node_at_bit(start), BitHit::Node(node.id));
+        }
+        assert!(report.tree.find_by_path("sub_layer_ptl[3]").is_none());
+        let mut b = MsbBitWriter::new();
+        ptl.write_rbsp(&mut b);
+        assert_eq!(b.into_vec(), PTL);
+        let vps = HevcVps {
+            profile_tier_level: ptl.clone(),
+            ..Default::default()
+        };
+        let wire = vps.to_nalu().encode_to_bytes().unwrap();
+        assert_eq!(HevcVps::inspect_bytes(wire).parsed.unwrap(), vps);
+        let dimension = std::num::NonZeroU32::new(64).unwrap();
+        let mut sps = HevcSps::minimal_main(dimension, dimension, ptl.general);
+        sps.profile_tier_level = ptl;
+        let nalu = sps.to_nalu();
+        assert_eq!(HevcSps::from_nalu(&nalu).unwrap(), sps);
+        assert_eq!(
+            HevcSps::inspect_bytes(nalu.encode_to_bytes().unwrap())
+                .parsed
+                .unwrap(),
+            sps
+        );
+    }
+
+    #[test]
+    fn profile_slots_reject_truncation_reserved_bits_and_excess_count() {
+        let count = HevcSubLayerCountMinus1::try_new(4).unwrap();
+        for end in 0..=PTL.len() {
+            let mut reader = MsbBitReader::new(&PTL[..end]);
+            let plain = HevcRbspProfileTierLevel::parse_rbsp(&mut reader, count);
+            let traced = inspect(&PTL[..end]);
+            assert_eq!(plain.is_ok(), end == PTL.len());
+            assert_eq!(traced.parsed.is_ok(), plain.is_ok());
+            if end == PTL.len() - 1 {
+                assert_eq!(
+                    traced
+                        .tree
+                        .find_by_path("sub_layer_ptl[2].sub_layer_level_idc")
+                        .unwrap()
+                        .status,
+                    NodeStatus::Truncated
+                );
+            }
+        }
+        let mut bytes = PTL.to_vec();
+        bytes[13] = 0x40;
+        let bad = inspect(&bytes);
+        assert!(bad.parsed.is_err());
+        assert!(
+            HevcRbspProfileTierLevel::parse_rbsp(&mut MsbBitReader::new(&bytes), count).is_err()
+        );
+        assert_eq!(
+            bad.tree.find_by_path("reserved_zero_2bits").unwrap().status,
+            NodeStatus::Invalid
+        );
+        assert!(
+            HevcRbspProfileTierLevel::try_new(Default::default(), vec![HevcSubLayer::default(); 7])
+                .is_err()
+        );
     }
 }

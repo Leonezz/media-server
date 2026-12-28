@@ -28,6 +28,24 @@ impl SourceLocation {
     pub fn column(self) -> u32 {
         self.0.column()
     }
+
+    /// Match a trailing path suffix while treating `\` and `/` equivalently.
+    pub fn ends_with(self, suffix: &str) -> bool {
+        fn matches_normalized(file: &[u8], suffix: &[u8]) -> bool {
+            if suffix.len() > file.len() {
+                return false;
+            }
+            file[file.len() - suffix.len()..]
+                .iter()
+                .zip(suffix)
+                .all(|(&a, &b)| {
+                    let a = if a == b'\\' { b'/' } else { a };
+                    let b = if b == b'\\' { b'/' } else { b };
+                    a == b
+                })
+        }
+        matches_normalized(self.file().as_bytes(), suffix.as_bytes())
+    }
 }
 
 fn source_file(path: &'static str) -> &'static str {
@@ -45,7 +63,15 @@ fn source_file(path: &'static str) -> &'static str {
 
 impl fmt::Display for SourceLocation {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        write!(f, "{}:{}:{}", self.file(), self.line(), self.column())
+        let mut parts = self.file().split('\\');
+        if let Some(first) = parts.next() {
+            f.write_str(first)?;
+            for part in parts {
+                f.write_str("/")?;
+                f.write_str(part)?;
+            }
+        }
+        write!(f, ":{}:{}", self.line(), self.column())
     }
 }
 
@@ -318,5 +344,29 @@ mod tests {
             "adapters/flv/src/video.rs"
         );
         assert_eq!(source_file("name\nforge.rs"), "<unknown>");
+    }
+
+    #[test]
+    fn normalizes_windows_separators_for_display_and_suffix_matching() {
+        fn format_normalized(path: &'static str) -> String {
+            let mut out = String::new();
+            let mut parts = source_file(path).split('\\');
+            if let Some(first) = parts.next() {
+                out.push_str(first);
+                for part in parts {
+                    out.push('/');
+                    out.push_str(part);
+                }
+            }
+            out
+        }
+        assert_eq!(
+            format_normalized(r"yam_server\src\config.rs"),
+            "yam_server/src/config.rs"
+        );
+        let loc = super::SourceLocation::caller();
+        assert!(loc.ends_with("diagnostics/src/context.rs"));
+        assert!(loc.ends_with(r"diagnostics\src\context.rs"));
+        assert!(!loc.ends_with("other/src/context.rs"));
     }
 }

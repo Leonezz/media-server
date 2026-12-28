@@ -83,6 +83,439 @@ use codec_common::{
 };
 use tokio_util::bytes::Bytes;
 
+fn vvc_aps_update() -> Vec<MediaFrame> {
+    vvc_suffix_frames(false)
+}
+
+fn vvc_suffix_frames(cross_gop: bool) -> Vec<MediaFrame> {
+    use codec_vvc::{VvcAccessUnit, VvcAnnexB, VvcNalUnit, VvcNaluHeader, VvcNaluType};
+    use wire_codec::WireDecode;
+
+    let stream = VvcAnnexB::decode_exact(Bytes::from_static(include_bytes!(
+        "../../../analyzer/inputs/tests/vtm.vvc"
+    )))
+    .unwrap();
+    let nals = |range: std::ops::Range<usize>| {
+        stream.units()[range]
+            .iter()
+            .map(|n| n.nal.clone())
+            .collect::<Vec<_>>()
+    };
+    let mut idr = nals(0..7);
+    let mut lmcs = idr[3].payload().to_vec();
+    let mut trail = nals(7..10);
+    if cross_gop {
+        // Store LMCS id 1 for use after an intervening IDR that uses id 0.
+        assert_eq!(lmcs[0], 0x20);
+        lmcs[0] = 0x21;
+        let mut slice = trail[1].payload().to_vec();
+        slice[2] |= 0x80;
+        trail[1] = VvcNalUnit::try_new(trail[1].header(), slice.into()).unwrap();
+    }
+    idr.push(
+        VvcNalUnit::try_new(VvcNaluHeader::new(VvcNaluType::SuffixApsNut), lmcs.into()).unwrap(),
+    );
+    let first = VvcAccessUnit::try_new(None, idr).unwrap();
+    let after = first.config_after_picture().unwrap();
+    let second = VvcAccessUnit::try_new(Some(after.clone()), trail).unwrap();
+    assert_ne!(first.config(), second.config());
+    assert!(first.is_random_access() && !second.is_random_access());
+    let mut units = vec![first];
+    if cross_gop {
+        let idr = VvcAccessUnit::try_new(Some(after), nals(0..7)).unwrap();
+        assert!(idr.can_start_stream());
+        assert_eq!(second.required_suffix_aps().count(), 1);
+        units.push(idr);
+    }
+    units.push(second);
+    let mut frames = Vec::new();
+    let mut previous = None;
+    for (index, unit) in units.into_iter().enumerate() {
+        let time = index as u64 * 40;
+        if previous.as_ref() != Some(unit.config()) {
+            previous = Some(unit.config().clone());
+            frames.push(MediaFrame::VideoConfig {
+                timestamp_nano: time * 1_000_000,
+                config: Box::new(VideoConfig::from(unit.config().clone())),
+                layer_id: None,
+            });
+        }
+        frames.push(MediaFrame::Video {
+            frame_info: VideoFrameInfo::new(
+                VideoCodecCommon::VVC,
+                if unit.can_start_stream() {
+                    FrameType::KeyFrame
+                } else {
+                    FrameType::CodedFrames
+                },
+                MediaFrameTimestamp::with_timestamp_ms(time),
+            ),
+            payload: VideoFrameUnit::Vvc {
+                unit: Box::new(unit),
+            },
+        });
+    }
+    frames
+}
+
+#[tokio::test(start_paused = true)]
+async fn vvc_aps_update_preserves_ordered_live_and_late_subscriber_pictures() {
+    verify_vvc_aps_update(None).await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn vvc_aps_update_replays_each_configuration_on_the_selected_rid() {
+    verify_vvc_aps_update(Some("h")).await;
+}
+
+async fn verify_vvc_aps_update(rid: Option<&str>) {
+    use media_core::delivery::DeliveryPolicy;
+    async fn expect_video(sub: &mut Subscription, expected: &[MediaFrame]) {
+        for want in expected {
+            let got = tokio::time::timeout(Duration::from_secs(2), async {
+                loop {
+                    let frame = sub.recv().await.unwrap().unwrap();
+                    if frame.is_video() {
+                        break frame;
+                    }
+                }
+            })
+            .await
+            .expect("missing VVC configuration or picture");
+            match (want, got) {
+                (
+                    MediaFrame::VideoConfig { config: a, .. },
+                    MediaFrame::VideoConfig { config: b, .. },
+                ) => {
+                    assert!(a.same_decoder_config(&b));
+                }
+                (
+                    MediaFrame::Video {
+                        payload: VideoFrameUnit::Vvc { unit: a },
+                        ..
+                    },
+                    MediaFrame::Video {
+                        payload: VideoFrameUnit::Vvc { unit: b },
+                        ..
+                    },
+                ) => assert_eq!(a, &b),
+                _ => panic!("configuration and picture are out of order"),
+            }
+        }
+    }
+    let mut center = StreamCenter::new();
+    let tx = center.handle();
+    let handle = tokio::spawn(async move { center.run().await });
+    let id = StreamIdentifier::new("live".to_owned(), "vvc-aps".to_owned()).unwrap();
+    let mut request = PublishRequest::new(PublishProtocol::RTSP, id.clone());
+    let mut options = stream_types::PlaybackOptions::default();
+    if let Some(rid) = rid {
+        request.track_ids.simulcast_rids = vec![rid.into(), "l".into()];
+        options = stream_types::PlaybackOptions::new(
+            Default::default(),
+            Default::default(),
+            stream_types::LayerSelection::Fixed(stream_types::LayerId::new(rid.into()).unwrap()),
+        )
+        .unwrap();
+    }
+    let publisher = tx.publish(request).await.unwrap();
+    let subscribe = |delivery| {
+        tx.subscribe(
+            SubscribeRequest::current(PlayProtocol::RTSP, id.clone(), options.clone())
+                .with_delivery(delivery),
+        )
+    };
+    let mut ordered = subscribe(DeliveryPolicy::ordered()).await.unwrap();
+    let mut live = subscribe(DeliveryPolicy::live()).await.unwrap();
+    let expected: Vec<_> = vvc_aps_update()
+        .into_iter()
+        .map(|frame| frame.with_video_layer(rid.map(str::to_owned)))
+        .collect();
+    for frame in &expected[..3] {
+        publisher.send(frame.clone()).await.unwrap();
+    }
+    expect_video(&mut ordered, &expected[..3]).await;
+    expect_video(&mut live, &expected[..3]).await;
+    // A subscriber may join after the APS update but before its first picture.
+    let mut midway = subscribe(DeliveryPolicy::live()).await.unwrap();
+    assert_eq!(midway.selected_layer(), rid);
+    expect_video(&mut midway, &expected[..3]).await;
+    publisher.send(expected[3].clone()).await.unwrap();
+    for sub in [&mut ordered, &mut live, &mut midway] {
+        expect_video(sub, &expected[3..]).await;
+    }
+    let mut late = subscribe(DeliveryPolicy::live()).await.unwrap();
+    expect_video(&mut late, &expected).await;
+    publisher.close().await.unwrap();
+    handle.abort();
+}
+
+#[test]
+fn vvc_recovery_rechecks_suffixes_after_discarding_an_earlier_gop() {
+    use media_core::delivery::{LiveBacklog, Offer, QueueLimits};
+    let now = std::time::Instant::now();
+    let mut backlog = LiveBacklog::new(
+        QueueLimits::new(3, 8 * 1024 * 1024, Duration::from_secs(5)).unwrap(),
+        Duration::from_secs(3),
+        true,
+    )
+    .unwrap();
+    let frames = vvc_suffix_frames(true);
+    for frame in &frames[..3] {
+        assert_eq!(backlog.offer(frame.clone(), now).unwrap(), Offer::Accepted);
+    }
+    assert_eq!(
+        backlog.offer(frames[3].clone(), now).unwrap(),
+        Offer::Recovered
+    );
+    assert_eq!(
+        backlog.offer(frames[4].clone(), now).unwrap(),
+        Offer::WaitingForKeyframe
+    );
+    assert!(backlog.pop_front().is_none());
+    assert!(backlog.waiting_for_keyframe());
+    assert_eq!(
+        backlog.offer(frames[3].clone(), now).unwrap(),
+        Offer::Recovered
+    );
+    assert!(backlog.pop_front().unwrap().is_sequence_header());
+    assert!(backlog.pop_front().unwrap().is_video_key_frame());
+}
+
+#[tokio::test(start_paused = true)]
+async fn vvc_late_join_rejects_a_gop_missing_a_required_suffix() {
+    use media_core::delivery::{DeliveryError, DeliveryPolicy};
+    use stream_types::{PlaybackOptions, ReplayPolicy};
+    async fn picture(sub: &mut Subscription) {
+        tokio::time::timeout(Duration::from_secs(2), async {
+            while !matches!(sub.recv().await.unwrap().unwrap(), MediaFrame::Video { .. }) {}
+        })
+        .await
+        .unwrap();
+    }
+    let mut center = StreamCenter::new();
+    let tx = center.handle();
+    let handle = tokio::spawn(async move { center.run().await });
+    let id = StreamIdentifier::new("live".to_owned(), "suffix".to_owned()).unwrap();
+    let publisher = tx
+        .publish(PublishRequest::new(PublishProtocol::RTSP, id.clone()))
+        .await
+        .unwrap();
+    let subscribe = |count, delivery| {
+        tx.subscribe(
+            SubscribeRequest::current(
+                PlayProtocol::RTSP,
+                id.clone(),
+                PlaybackOptions::new(
+                    Default::default(),
+                    ReplayPolicy::LatestGops(count),
+                    Default::default(),
+                )
+                .unwrap(),
+            )
+            .with_delivery(delivery),
+        )
+    };
+    let mut witness = subscribe(1.try_into().unwrap(), DeliveryPolicy::ordered())
+        .await
+        .unwrap();
+    let frames = vvc_suffix_frames(true);
+    for frame in &frames[..4] {
+        publisher.send(frame.clone()).await.unwrap();
+    }
+    picture(&mut witness).await;
+    picture(&mut witness).await;
+    let mut live = subscribe(1.try_into().unwrap(), DeliveryPolicy::live())
+        .await
+        .unwrap();
+    let mut ordered = subscribe(1.try_into().unwrap(), DeliveryPolicy::ordered())
+        .await
+        .unwrap();
+    // The IDR itself is usable. The missing suffix is first referenced later.
+    picture(&mut live).await;
+    picture(&mut ordered).await;
+    publisher.send(frames[4].clone()).await.unwrap();
+    picture(&mut witness).await;
+    assert!(matches!(
+        ordered.recv().await,
+        Err(StreamCenterError::Delivery(
+            DeliveryError::MissingVideoDependency
+        ))
+    ));
+    assert!(live.is_empty());
+    for delivery in [DeliveryPolicy::live(), DeliveryPolicy::ordered()] {
+        let mut full = subscribe(2.try_into().unwrap(), delivery).await.unwrap();
+        let mut pictures = 0;
+        while !full.is_empty() {
+            if matches!(
+                full.recv().await.unwrap().unwrap(),
+                MediaFrame::Video { .. }
+            ) {
+                pictures += 1;
+            }
+        }
+        assert_eq!(pictures, 3);
+    }
+    assert!(matches!(
+        subscribe(1.try_into().unwrap(), DeliveryPolicy::ordered()).await,
+        Err(StreamCenterError::Delivery(
+            DeliveryError::MissingVideoDependency
+        ))
+    ));
+    let mut short = subscribe(1.try_into().unwrap(), DeliveryPolicy::live())
+        .await
+        .unwrap();
+    while !short.is_empty() {
+        assert!(!matches!(
+            short.recv().await.unwrap().unwrap(),
+            MediaFrame::Video { .. }
+        ));
+    }
+    let mut recovery = frames[3].clone();
+    recovery.set_decode_timestamp_ms(120);
+    recovery.set_presentation_timestamp_ms(120);
+    publisher.send(recovery).await.unwrap();
+    picture(&mut witness).await;
+    // A gap in the penultimate GOP cannot hide the last valid IDR.
+    let mut recovered = subscribe(2.try_into().unwrap(), DeliveryPolicy::live())
+        .await
+        .unwrap();
+    picture(&mut recovered).await;
+    assert!(recovered.is_empty());
+    assert!(matches!(
+        subscribe(2.try_into().unwrap(), DeliveryPolicy::ordered()).await,
+        Err(StreamCenterError::Delivery(
+            DeliveryError::MissingVideoDependency
+        ))
+    ));
+    publisher.close().await.unwrap();
+    handle.abort();
+}
+
+#[test]
+fn vvc_ordered_delivery_releases_the_actual_queued_allocation() {
+    use crate::delivery::{MediaBudget, MediaPools, ReplayCursor, channel};
+    use media_core::delivery::{DeliveryPolicy, VideoDependencies};
+    let now = std::time::Instant::now();
+    let budget = MediaBudget::new(MediaPools::new(1024 * 1024).delivery);
+    let (tx, mut rx) = channel(
+        DeliveryPolicy::ordered(),
+        true,
+        true,
+        ReplayCursor::default(),
+        &budget,
+        now,
+    )
+    .unwrap();
+    let frames = vvc_suffix_frames(true);
+    let mut history = VideoDependencies::default();
+    for (i, frame) in frames.iter().enumerate() {
+        history.advance(frame).unwrap();
+        tx.offer(i as u64 + 1, &[frame], now).unwrap();
+        let retained = rx.stats().retained_bytes;
+        let received = rx.pop().unwrap();
+        assert_eq!(
+            retained,
+            received.retained_bytes() + history.retained_bytes()
+        );
+        assert_eq!(rx.stats().retained_bytes, history.retained_bytes());
+    }
+    rx.restrict_tracks(true, false);
+    assert_eq!(rx.stats().retained_bytes, 0);
+}
+
+#[test]
+fn vvc_replay_budget_counts_suffix_history_before_replacing_a_header() {
+    use media_core::delivery::{DeliveryError, LiveBacklog, QueueLimits, VideoDependencies};
+    let now = std::time::Instant::now();
+    let frames = vvc_suffix_frames(true);
+    let (header, key, update) = (&frames[0], &frames[1], &frames[2]);
+    let mut history = VideoDependencies::default();
+    history.advance(key).unwrap();
+    let used = header.retained_bytes() + history.retained_bytes();
+    let limit = used.max(update.retained_bytes());
+    assert!(update.retained_bytes() + history.retained_bytes() > limit);
+    let mut queue = LiveBacklog::new(
+        QueueLimits::new(3, limit, Duration::from_secs(5)).unwrap(),
+        Duration::from_secs(3),
+        true,
+    )
+    .unwrap();
+    queue.seed(header.clone(), now).unwrap();
+    queue.seed(key.clone(), now).unwrap();
+    assert_eq!(queue.retained_bytes(), used);
+    assert_eq!(
+        queue.seed(update.clone(), now),
+        Err(DeliveryError::FrameTooLarge)
+    );
+    assert_eq!(queue.retained_bytes(), used);
+    assert!(!queue.waiting_for_keyframe());
+}
+
+#[test]
+fn vvc_oversize_recovery_batch_keeps_the_previous_picture_and_history() {
+    use media_core::delivery::{DeliveryError, LiveBacklog, QueueLimits, VideoDependencies};
+    let now = std::time::Instant::now();
+    let frames = vvc_suffix_frames(true);
+    let mut history = VideoDependencies::default();
+    history.advance(&frames[1]).unwrap();
+    let retained = frames[0].retained_bytes() + history.retained_bytes();
+    let used = retained + frames[1].retained_bytes();
+    let metadata = MediaFrame::Metadata {
+        timestamp_nano: 0,
+        metadata: Box::default(),
+    };
+    let mut queue = LiveBacklog::new(
+        QueueLimits::new(
+            3,
+            used + metadata.retained_bytes() - 1,
+            Duration::from_secs(5),
+        )
+        .unwrap(),
+        Duration::from_secs(3),
+        true,
+    )
+    .unwrap();
+    // Move these exact allocations into the queue. Cloning a Vec can
+    // shrink its capacity and change the retained-byte boundary.
+    for frame in frames.into_iter().take(2) {
+        queue.offer(frame, now).unwrap();
+    }
+    assert_eq!(queue.retained_bytes(), used);
+    assert_eq!(
+        queue.offer(metadata, now),
+        Err(DeliveryError::FrameTooLarge)
+    );
+    assert_eq!(queue.retained_bytes(), used);
+    assert!(queue.pop_front().unwrap().is_sequence_header());
+    assert!(queue.pop_front().unwrap().is_video_key_frame());
+    assert!(queue.pop_front().is_none());
+    assert_eq!(queue.retained_bytes(), retained);
+}
+
+#[test]
+fn vvc_aps_update_never_recovers_an_old_idr_with_a_new_header() {
+    use media_core::delivery::{LiveBacklog, Offer, QueueLimits};
+    let now = std::time::Instant::now();
+    let mut backlog = LiveBacklog::new(
+        QueueLimits::new(3, 8 * 1024 * 1024, Duration::from_secs(5)).unwrap(),
+        Duration::from_secs(3),
+        true,
+    )
+    .unwrap();
+    let frames = vvc_aps_update();
+    for frame in &frames[..3] {
+        assert_eq!(backlog.offer(frame.clone(), now).unwrap(), Offer::Accepted);
+    }
+    assert!(!backlog.waiting_for_keyframe());
+    assert_eq!(
+        backlog.offer(frames[3].clone(), now).unwrap(),
+        Offer::WaitingForKeyframe
+    );
+    assert!(backlog.pop_front().is_none());
+    assert!(backlog.waiting_for_keyframe());
+}
+
 fn make_vconfig(ts_ms: u64, layer: &str) -> MediaFrame {
     MediaFrame::VideoConfig {
         timestamp_nano: ts_ms * 1_000_000,
@@ -395,7 +828,7 @@ async fn stream_errors_and_start_event_only_expose_the_publication_id() {
         .with_max_level(tracing::Level::DEBUG)
         .with_writer(logs.writer())
         .finish();
-    let _guard = tracing::subscriber::set_default(subscriber);
+    let _guard = yams_diagnostics::testing::set_default!(subscriber);
     let mut center = StreamCenter::new();
     let id = source_id("PRIVATE");
     let publisher = local_publish(&mut center, &id);
@@ -452,6 +885,7 @@ fn delivery_causes_have_distinct_stable_reasons() {
         (FrameTooLarge, "stream.frame_too_large"),
         (Overloaded, "stream.overloaded"),
         (RecoveryTimeout, "stream.recovery_timeout"),
+        (MissingVideoDependency, "stream.missing_video_dependency"),
     ] {
         let err = StreamCenterError::from(cause);
         assert_eq!(err.reason().code(), code);
@@ -507,7 +941,7 @@ async fn only_full_cleanup_queues_report_the_aborted_generation() {
         .with_max_level(tracing::Level::ERROR)
         .with_writer(logs.writer())
         .finish();
-    let _guard = tracing::subscriber::set_default(subscriber);
+    let _guard = yams_diagnostics::testing::set_default!(subscriber);
     let id = source_id("PRIVATE");
 
     for queue in ["registry", "source"] {
@@ -787,11 +1221,15 @@ async fn shutdown_reports_one_terminal_event_even_with_an_overflowing_consumer()
     );
     assert_eq!(
         *inbox.try_recv().unwrap(),
-        MediaEvent::Closing { key: key.clone() }
+        MediaEvent::Closing {
+            catalog_revision: StateRevision(2),
+            key: key.clone()
+        }
     );
     assert_eq!(
         *inbox.try_recv().unwrap(),
         MediaEvent::Unpublished {
+            catalog_revision: StateRevision(3),
             key,
             reason: PublicationEnd::Shutdown
         }
@@ -834,6 +1272,7 @@ async fn aborted_source_reports_a_single_error_before_eof_and_releases_the_name(
     assert_eq!(
         *events.try_recv().unwrap(),
         media_events::MediaEvent::Unpublished {
+            catalog_revision: StateRevision(2),
             key: publisher.key().clone(),
             reason: PublicationEnd::SourceFailed,
         }
@@ -998,7 +1437,7 @@ async fn shutdown_preserves_the_first_source_failure_and_logs_only_the_secondary
         .with_max_level(tracing::Level::DEBUG)
         .with_writer(logs.writer())
         .finish();
-    let _guard = tracing::subscriber::set_default(subscriber);
+    let _guard = yams_diagnostics::testing::set_default!(subscriber);
     let mut center = StreamCenter::new();
     center
         .sources
@@ -1319,6 +1758,368 @@ async fn slow_subscriber_eviction_and_normal_disconnect_emit_distinct_events() {
 }
 
 #[tokio::test]
+async fn observing_one_generation_never_claims_source_or_cleanup_capacity() {
+    let mut center = StreamCenter::with_limits(
+        ObservabilityHub::noop(),
+        CenterLimits {
+            center_requests: 1,
+            source_requests: 1,
+            subscriptions: 1,
+            subscriptions_per_source: 1,
+            publications: 1,
+            outstanding_replies: 1,
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    let id = source_id("observe");
+    let handle = center.handle();
+    let arrival = handle.publication_arrival(&id).unwrap();
+    let mut lookup = std::pin::pin!(handle.observe_publication(&id));
+    assert!(futures::poll!(&mut lookup).is_pending());
+    let command = center.event_receiver.try_recv().unwrap();
+    center.process_event(command);
+    // The missing reply is still in flight. Publication must wake an
+    // already armed listener even before the first poll of that listener.
+    let publisher = local_publish(&mut center, &id);
+    assert!(lookup.await.unwrap().is_none());
+    tokio::time::timeout(Duration::from_secs(1), arrival)
+        .await
+        .unwrap()
+        .unwrap();
+
+    // Source commands cannot reserve any more slots. A registry lookup
+    // still completes, but it occupies its ordinary bounded reply slot.
+    let held = acquire(&center.streams[&id].ordinary).unwrap();
+    let mut lookup = std::pin::pin!(handle.observe_publication(&id));
+    assert!(futures::poll!(&mut lookup).is_pending());
+    let command = center.event_receiver.try_recv().unwrap();
+    center.process_event(command);
+    assert!(matches!(
+        handle.observe_publication(&id).await,
+        Err(StreamCenterError::Busy)
+    ));
+    let observation = lookup.await.unwrap().unwrap();
+    assert_eq!(&observation.key, publisher.key());
+    assert!(!format!("{observation:?}").contains(id.stream_name()));
+    assert!(observation.lifetime.is_active());
+    assert_eq!(center.subscriptions.available_permits(), 1);
+    assert_eq!(center.streams[&id].subscriptions.available_permits(), 1);
+    drop(held);
+
+    // The ordinary slot is full. Close still takes its prepaid slot and
+    // makes the generation inactive before the registry handles Stop.
+    let mut lookup = std::pin::pin!(handle.observe_publication(&id));
+    assert!(futures::poll!(&mut lookup).is_pending());
+    let mut closing = std::pin::pin!(publisher.close());
+    assert!(futures::poll!(&mut closing).is_pending());
+    let command = center.event_receiver.try_recv().unwrap();
+    center.process_event(command);
+    assert_eq!(center.streams[&id].phase, PublicationPhase::Active);
+    assert!(lookup.await.unwrap().is_none());
+    assert!(!observation.lifetime.is_active());
+    let stop = center.event_receiver.try_recv().unwrap();
+    center.process_event(stop);
+    assert_eq!(center.streams[&id].phase, PublicationPhase::Closing);
+    assert!(
+        process_read(&mut center, handle.observe_publication(&id))
+            .await
+            .unwrap()
+            .is_none()
+    );
+    let joined = center.sources.join_next_with_id().await.unwrap();
+    center.finish_source(joined, false).unwrap();
+    assert_eq!(center.publications.available_permits(), 1);
+    closing.await.unwrap();
+    observation.lifetime.released().await.unwrap();
+
+    // Keep the observer alive across name reuse. Even an unjoined EOF
+    // must not expose a stale registry entry as a new discovery result.
+    let replacement = local_publish(&mut center, &id);
+    assert_ne!(replacement.key(), &observation.key);
+    assert!(observation.tracks.current().is_none());
+    drop(replacement);
+    let joined = center.sources.join_next_with_id().await.unwrap();
+    assert!(
+        process_read(&mut center, handle.observe_publication(&id))
+            .await
+            .unwrap()
+            .is_none()
+    );
+    center.finish_source(joined, false).unwrap();
+    center.shutdown().await.unwrap();
+}
+
+#[tokio::test]
+async fn selector_snapshots_charge_only_matched_active_rows_and_never_truncate() {
+    use std::collections::HashSet;
+
+    let limits = CenterLimits {
+        source_requests: 1,
+        subscriptions: 1,
+        // Two command reply envelopes and two observation rows.
+        reply_bytes: 2
+            * (4096
+                + size_of::<crate::events::PublicationObservation>()
+                + 2 * stream_types::MAX_STREAM_SEGMENT_BYTES),
+        ..Default::default()
+    };
+    let mut center = StreamCenter::with_limits(ObservabilityHub::noop(), limits).unwrap();
+    let handle = center.handle();
+    let id = source_id("cam");
+    let exact = PublicationSelector::Exact(id.clone());
+    let app = PublicationSelector::App("live".into());
+    let all = PublicationSelector::All;
+    let camera = local_publish(&mut center, &id);
+    let sibling = local_publish(&mut center, &source_id("camera"));
+    let other = local_publish(
+        &mut center,
+        &StreamIdentifier::new("live2".into(), "cam".into()).unwrap(),
+    );
+    let _full_source = acquire(&center.streams[&id].ordinary).unwrap();
+    let observed = process_read(&mut center, handle.observe_publications(&exact, 1))
+        .await
+        .unwrap();
+    assert_eq!(observed.len(), 1);
+    assert_eq!(&observed[0].key, camera.key());
+    let observed = process_read(&mut center, handle.observe_publications(&app, 2))
+        .await
+        .unwrap();
+    assert_eq!(
+        observed.iter().map(|row| &row.key).collect::<HashSet<_>>(),
+        HashSet::from([camera.key(), sibling.key()])
+    );
+    assert_eq!(center.subscriptions.available_permits(), 1);
+
+    let mut unread = Box::pin(handle.observe_publications(&app, 2));
+    assert!(futures::poll!(&mut unread).is_pending());
+    let command = center.event_receiver.try_recv().unwrap();
+    center.process_event(command);
+    assert_eq!(center.reply_bytes.available_permits(), 4096);
+    // Count failures precede any attempt to reserve bytes for returned rows.
+    for (selector, limit) in [(&exact, 0), (&app, 1), (&all, 2)] {
+        assert!(matches!(
+            process_read(&mut center, handle.observe_publications(selector, limit)).await,
+            Err(StreamCenterError::ObservationLimitExceeded)
+        ));
+    }
+    assert!(matches!(
+        process_read(&mut center, handle.observe_publications(&exact, 1)).await,
+        Err(StreamCenterError::Busy)
+    ));
+    drop(unread);
+    assert_eq!(center.reply_bytes.available_permits(), limits.reply_bytes);
+    let observed = process_read(&mut center, handle.observe_publications(&all, usize::MAX))
+        .await
+        .unwrap();
+    assert_eq!(observed.len(), 3);
+    assert!(observed.iter().any(|row| &row.key == other.key()));
+    assert_eq!(center.reply_bytes.available_permits(), limits.reply_bytes);
+    center.shutdown().await.unwrap();
+}
+
+#[tokio::test]
+async fn selector_changes_withdraw_once_on_stop_or_eof_and_keep_arrivals_separate() {
+    use futures::FutureExt;
+
+    let mut center = StreamCenter::new();
+    let handle = center.handle();
+    let id = source_id("cam");
+    let selectors = [
+        PublicationSelector::All,
+        PublicationSelector::App(id.app().into()),
+        PublicationSelector::Exact(id.clone()),
+    ];
+    let listeners = selectors
+        .each_ref()
+        .map(|s| handle.publication_changes(s).unwrap());
+    let arm = || listeners.each_ref().map(PublicationListener::notified);
+    let additions = arm();
+    let mut missing = Box::pin(handle.observe_publications(&selectors[0], 0));
+    assert!(futures::poll!(&mut missing).is_pending());
+    let command = center.event_receiver.try_recv().unwrap();
+    center.process_event(command);
+    // The set changes after the read but before either reply or waiter is polled.
+    let first = local_publish(&mut center, &id);
+    assert!(missing.await.unwrap().is_empty());
+    for addition in additions {
+        addition.now_or_never().unwrap().unwrap();
+    }
+    let original = first.key().clone();
+    let mut arrival = Box::pin(handle.publication_arrival(&id).unwrap());
+    let removals = arm();
+    let mut reading = Box::pin(handle.observe_publications(&selectors[1], 0));
+    assert!(futures::poll!(&mut reading).is_pending());
+    let mut close = Box::pin(first.close());
+    assert!(futures::poll!(&mut close).is_pending());
+    let read = center.event_receiver.try_recv().unwrap();
+    center.process_event(read);
+    assert_eq!(center.streams[&id].phase, PublicationPhase::Active);
+    assert!(reading.await.unwrap().is_empty());
+    let stop = center.event_receiver.try_recv().unwrap();
+    center.process_event(stop);
+    assert_eq!(center.streams[&id].phase, PublicationPhase::Closing);
+    for removal in removals {
+        removal.now_or_never().unwrap().unwrap();
+    }
+    let mut replacements = arm().map(Box::pin);
+    let joined = center.sources.join_next_with_id().await.unwrap();
+    center.finish_source(joined, false).unwrap();
+    close.await.unwrap();
+    for replacement in &mut replacements {
+        assert!(futures::poll!(replacement).is_pending());
+    }
+    assert!(futures::poll!(&mut arrival).is_pending());
+    let replacement = local_publish(&mut center, &id);
+    assert_ne!(replacement.key(), &original);
+    arrival.now_or_never().unwrap().unwrap();
+    for wake in replacements {
+        wake.now_or_never().unwrap().unwrap();
+    }
+
+    let removals = arm();
+    drop(replacement);
+    let joined = center.sources.join_next_with_id().await.unwrap();
+    // A closed source must already be absent even before the registry joins it.
+    assert!(
+        process_read(&mut center, handle.observe_publications(&selectors[2], 0))
+            .await
+            .unwrap()
+            .is_empty()
+    );
+    center.finish_source(joined, false).unwrap();
+    for removal in removals {
+        removal.now_or_never().unwrap().unwrap();
+    }
+    let pending = arm();
+    center.shutdown().await.unwrap();
+    for wake in pending {
+        assert!(matches!(wake.await, Err(StreamCenterError::Closed)));
+    }
+}
+
+#[tokio::test]
+async fn selector_retarget_shares_quota_preserves_failed_moves_and_only_wakes_matches() {
+    use futures::FutureExt;
+
+    let mut center = StreamCenter::with_limits(
+        ObservabilityHub::noop(),
+        CenterLimits {
+            subscriptions: 2,
+            subscriptions_per_source: 1,
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    let handle = center.handle();
+    let id = source_id("cam");
+    let exact = PublicationSelector::Exact(id.clone());
+    let app = PublicationSelector::App(id.app().into());
+    let mut by_name = handle.publication_listener(&id).unwrap();
+    assert!(matches!(
+        handle.publication_changes(&exact),
+        Err(StreamCenterError::Busy)
+    ));
+    let mut by_app = handle.publication_changes(&app).unwrap();
+    assert!(matches!(
+        handle.publication_changes(&PublicationSelector::All),
+        Err(StreamCenterError::Busy)
+    ));
+    by_name.retarget_selector(&exact).unwrap();
+    let mut name_wake = Box::pin(by_name.notified());
+    let mut app_wake = Box::pin(by_app.notified());
+    assert!(matches!(
+        by_app.retarget_selector(&exact),
+        Err(StreamCenterError::Busy)
+    ));
+    for invalid in [
+        PublicationSelector::App("live/extra".into()),
+        PublicationSelector::App("é".repeat(stream_types::MAX_STREAM_SEGMENT_BYTES / 2 + 1)),
+        PublicationSelector::Exact(source_id(
+            &"x".repeat(stream_types::MAX_STREAM_SEGMENT_BYTES + 1),
+        )),
+    ] {
+        assert!(matches!(
+            by_app.retarget_selector(&invalid),
+            Err(StreamCenterError::RequestTooLarge)
+        ));
+        assert!(matches!(
+            handle.publication_changes(&invalid),
+            Err(StreamCenterError::RequestTooLarge)
+        ));
+        assert!(matches!(
+            handle.observe_publications(&invalid, 1).await,
+            Err(StreamCenterError::RequestTooLarge)
+        ));
+    }
+    assert!(center.event_receiver.is_empty());
+    let _other = local_publish(
+        &mut center,
+        &StreamIdentifier::new("live2".into(), "cam".into()).unwrap(),
+    );
+    assert!(futures::poll!(&mut app_wake).is_pending());
+    let _sibling = local_publish(&mut center, &source_id("camera"));
+    app_wake.now_or_never().unwrap().unwrap();
+    assert!(futures::poll!(&mut name_wake).is_pending());
+    by_app.retarget_selector(&PublicationSelector::All).unwrap();
+    let all_wake = by_app.notified();
+    let first = local_publish(&mut center, &id);
+    all_wake.now_or_never().unwrap().unwrap();
+    name_wake.now_or_never().unwrap().unwrap();
+    let withdrawn = by_name.notified();
+    drop(first);
+    let joined = center.sources.join_next_with_id().await.unwrap();
+    center.finish_source(joined, false).unwrap();
+    withdrawn.now_or_never().unwrap().unwrap();
+
+    let stale = by_name.notified();
+    drop(by_name);
+    let _again = handle.publication_listener(&id).unwrap();
+    assert!(matches!(stale.await, Err(StreamCenterError::Closed)));
+    let mut pending = Box::pin(handle.observe_publications(&app, 1));
+    assert!(futures::poll!(&mut pending).is_pending());
+    center.shutdown().await.unwrap();
+    assert!(matches!(pending.await, Err(StreamCenterError::Closed)));
+}
+
+#[tokio::test]
+async fn observation_uses_bounded_registry_admission_and_shutdown_rejects_unread_work() {
+    let mut center = StreamCenter::with_limits(
+        ObservabilityHub::noop(),
+        CenterLimits {
+            center_requests: 1,
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    let handle = center.handle();
+    assert!(matches!(
+        handle
+            .observe_publication(&source_id(&"x".repeat(1025)))
+            .await,
+        Err(StreamCenterError::RequestTooLarge)
+    ));
+    let id = source_id("observation-quota");
+    let mut cancelled = Box::pin(handle.observe_publication(&id));
+    assert!(futures::poll!(&mut cancelled).is_pending());
+    drop(cancelled);
+    assert!(matches!(
+        handle.observe_publication(&id).await,
+        Err(StreamCenterError::Busy)
+    ));
+    let command = center.event_receiver.try_recv().unwrap();
+    center.process_event(command);
+    let mut pending = std::pin::pin!(handle.observe_publication(&id));
+    assert!(futures::poll!(&mut pending).is_pending());
+    center.shutdown().await.unwrap();
+    assert!(matches!(pending.await, Err(StreamCenterError::Closed)));
+    assert!(matches!(
+        handle.observe_publication(&id).await,
+        Err(StreamCenterError::Closed)
+    ));
+}
+
+#[tokio::test]
 async fn wait_for_current_rechecks_a_publish_racing_the_missing_reply() {
     let mut center = StreamCenter::new();
     let tx = center.handle();
@@ -1469,11 +2270,18 @@ async fn a_late_cleanup_command_holds_the_last_quota_until_close_is_confirmed() 
 
     // The source retires before either queued cleanup reaches it.
     let source = center.streams.get_mut(&id).unwrap();
-    source.stop(None, &center.events, &center.source_keys[&source.task_id]);
+    source.stop(
+        None,
+        &center.events,
+        &mut center.catalog_revision,
+        &center.source_keys[&source.task_id],
+    );
     let joined = center.sources.join_next_with_id().await.unwrap();
     center.finish_source(joined, false).unwrap();
-    assert_eq!(center.publications.available_permits(), 0);
-    assert_eq!(center.subscriptions.available_permits(), 0);
+    assert!(center.publications().unwrap().0.value.is_empty());
+    let capacity = center.capacity();
+    assert_eq!(capacity.publications.available, 0);
+    assert_eq!(capacity.subscriptions.available, 0);
     assert!(futures::poll!(&mut stop).is_pending());
     assert!(futures::poll!(&mut unsubscribe).is_pending());
 
@@ -1486,4 +2294,151 @@ async fn a_late_cleanup_command_holds_the_last_quota_until_close_is_confirmed() 
     let viewer = local_subscribe(&mut center, &id).await.unwrap().unwrap();
     assert_eq!(viewer.publication(), replacement.key());
     center.shutdown().await.unwrap();
+}
+
+/// Drive exactly one already-admitted read through the real registry FIFO.
+async fn process_read<T>(center: &mut StreamCenter, request: impl Future<Output = T>) -> T {
+    let mut request = std::pin::pin!(request);
+    assert!(futures::poll!(&mut request).is_pending());
+    let command = center.event_receiver.try_recv().unwrap();
+    center.process_event(command);
+    request.await
+}
+
+#[tokio::test]
+async fn directory_is_independent_of_source_admission_and_drain_does_not_reopen_it() {
+    let mut center = StreamCenter::new();
+    let reader = center.handle().reader();
+    let id = source_id("draining");
+    let publisher = local_publish(&mut center, &id);
+    let key = publisher.key();
+    let frame = make_vframe(17, true, "low").with_video_layer(None);
+    let pending = publisher.reserve(&frame).await.unwrap();
+    let stream = center.streams.get_mut(&id).unwrap();
+    let saturated = stream
+        .ordinary
+        .clone()
+        .try_acquire_many_owned(center.limits.source_requests as u32)
+        .unwrap();
+
+    let live = process_read(&mut center, reader.publications())
+        .await
+        .unwrap();
+    assert_eq!(live.revision, StateRevision(1));
+    assert_eq!(live.value[0].phase, PublicationPhase::Active);
+    assert_eq!(live.value[0].source.revision, StateRevision(0));
+    assert!(matches!(
+        process_read(&mut center, reader.subscriptions(key)).await,
+        Err(StreamCenterError::Busy)
+    ));
+    drop(saturated);
+    let source = center.streams.get_mut(&id).unwrap();
+    source.stop(None, &center.events, &mut center.catalog_revision, key);
+    let closing = process_read(&mut center, reader.publication(key))
+        .await
+        .unwrap();
+    assert_eq!(closing.revision, StateRevision(2));
+    assert_eq!(closing.value.phase, PublicationPhase::Closing);
+    assert!(matches!(
+        process_read(&mut center, reader.subscriptions(key)).await,
+        Err(StreamCenterError::StreamNotFound(_))
+    ));
+
+    pending.send(frame).unwrap();
+    let joined = center.sources.join_next_with_id().await.unwrap();
+    let tail = process_read(&mut center, reader.publication(key))
+        .await
+        .unwrap();
+    assert_eq!(tail.revision, closing.revision);
+    assert_eq!(tail.value.phase, PublicationPhase::Closing);
+    assert_eq!(tail.value.source.revision, StateRevision(1));
+    assert!(tail.value.source.value.tracks.video_key.is_some());
+    center.finish_source(joined, false).unwrap();
+    let ended = process_read(&mut center, reader.publications())
+        .await
+        .unwrap();
+    assert_eq!(ended.revision, StateRevision(3));
+    assert!(ended.value.is_empty());
+    assert!(matches!(
+        process_read(&mut center, reader.publication(key)).await,
+        Err(StreamCenterError::StreamNotFound(_))
+    ));
+    center.shutdown().await.unwrap();
+    assert!(matches!(
+        reader.capacity().await,
+        Err(StreamCenterError::Closed)
+    ));
+}
+
+#[tokio::test]
+async fn unread_snapshots_hold_reply_bytes_and_cancellation_returns_all_charges() {
+    let limits = CenterLimits {
+        reply_bytes: 32 * 1024,
+        ..Default::default()
+    };
+    let mut center = StreamCenter::with_limits(ObservabilityHub::noop(), limits).unwrap();
+    let reader = center.handle().reader();
+    let id = source_id("snapshot-budget");
+    let publisher = local_publish(&mut center, &id);
+    let sub = local_subscribe(&mut center, &id).await.unwrap().unwrap();
+    let mut unread = Box::pin(reader.publications());
+    assert!(futures::poll!(&mut unread).is_pending());
+    let command = center.event_receiver.try_recv().unwrap();
+    center.process_event(command);
+    assert_eq!(center.reply_bytes.available_permits(), 4 * 1024);
+    assert!(matches!(
+        process_read(&mut center, reader.publication(publisher.key())).await,
+        Err(StreamCenterError::Busy)
+    ));
+    assert!(matches!(
+        process_read(&mut center, reader.subscriptions(publisher.key())).await,
+        Err(StreamCenterError::Busy)
+    ));
+    drop(unread);
+    assert_eq!(center.reply_bytes.available_permits(), limits.reply_bytes);
+    let mut cancelled = Box::pin(reader.publications());
+    assert!(futures::poll!(&mut cancelled).is_pending());
+    drop(cancelled);
+    let command = center.event_receiver.try_recv().unwrap();
+    center.process_event(command);
+    assert_eq!(center.reply_bytes.available_permits(), limits.reply_bytes);
+    let subs = process_read(&mut center, reader.subscriptions(publisher.key()))
+        .await
+        .unwrap();
+    assert_eq!(subs.value[0].id, sub.id());
+    assert_eq!(center.reply_bytes.available_permits(), limits.reply_bytes);
+    assert_eq!(
+        process_read(&mut center, reader.publication(publisher.key()))
+            .await
+            .unwrap()
+            .value
+            .source
+            .revision,
+        subs.revision
+    );
+    center.shutdown().await.unwrap();
+}
+
+#[tokio::test]
+async fn shutdown_rejects_queued_reads_and_releases_their_resources() {
+    let mut center = StreamCenter::new();
+    let reader = center.handle().reader();
+    let publisher = local_publish(&mut center, &source_id("shutdown"));
+    let mut all = Box::pin(reader.publications());
+    let mut one = Box::pin(reader.publication(publisher.key()));
+    let mut subs = Box::pin(reader.subscriptions(publisher.key()));
+    let mut capacity = Box::pin(reader.capacity());
+    assert!(futures::poll!(&mut all).is_pending());
+    assert!(futures::poll!(&mut one).is_pending());
+    assert!(futures::poll!(&mut subs).is_pending());
+    assert!(futures::poll!(&mut capacity).is_pending());
+    center.shutdown().await.unwrap();
+    assert!(matches!(all.await, Err(StreamCenterError::Closed)));
+    assert!(matches!(one.await, Err(StreamCenterError::Closed)));
+    assert!(matches!(subs.await, Err(StreamCenterError::Closed)));
+    assert!(matches!(capacity.await, Err(StreamCenterError::Closed)));
+    assert_eq!(
+        center.reply_bytes.available_permits(),
+        center.limits.reply_bytes
+    );
 }

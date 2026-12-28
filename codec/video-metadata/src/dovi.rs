@@ -9,7 +9,7 @@ use wire_codec::{
     inspect_rbsp,
 };
 
-#[derive(WireSchema)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, WireSchema)]
 #[wire(
     name = "dolby_vision_rpu",
     reference(spec = media_standards::DOVI_EMDF_3_5, role = informative),
@@ -67,12 +67,6 @@ use wire_codec::{
     spec = media_standards::DOVI_EMDF_3_5,
     doc = "Indicates whether an unknown payload may be discarded."
 )]
-#[wire_transient(
-    emdf_payload_size,
-    unit = "bytes",
-    spec = media_standards::DOVI_EMDF_3_5,
-    doc = "Length of the RPU data excluding the EMDF trailer."
-)]
 #[wire_scope(
     group,
     spec = media_standards::DOVI_EMDF_3_5,
@@ -113,52 +107,47 @@ use wire_codec::{
     spec = media_standards::DOVI_AV1_3_5,
     doc = "One bit padding the EMDF envelope to the next byte boundary."
 )]
-#[wire_scope(
-    rpu,
-    spec = media_standards::DOVI_RPU_HEADER_3_5,
-    doc = "RPU carried without the transport prefix or EMDF framing."
-)]
 #[wire_transient(
     rpu_type,
     spec = media_standards::DOVI_RPU_HEADER_3_5,
     doc = "Six-bit RPU type. Type 2 carries the VDR header."
-)]
-#[wire_transient(
-    rpu_format,
-    hex,
-    spec = media_standards::DOVI_RPU_HEADER_3_5,
-    doc = "Eleven-bit format code selecting the RPU syntax."
-)]
-#[wire_transient(
-    vdr_rpu_profile,
-    spec = media_standards::DOVI_RPU_HEADER_3_5,
-    doc = "VDR processing profile within the RPU, distinct from a container profile identifier."
-)]
-#[wire_transient(
-    vdr_rpu_level,
-    spec = media_standards::DOVI_RPU_HEADER_3_5,
-    doc = "VDR processing level within this RPU."
-)]
-#[wire_transient(
-    vdr_seq_info_present_flag,
-    spec = media_standards::DOVI_RPU_HEADER_3_5,
-    doc = "Indicates whether video sequence information follows the fixed header."
 )]
 #[wire_opaque(
     rpu_payload_and_trailer,
     spec = media_standards::DOVI_RPU_HEADER_3_5,
     doc = "Remaining RPU bits after the type and any fixed fields, including the payload and trailer."
 )]
-struct Dolby;
+pub struct Emdf {
+    #[wire(unit = "bytes",
+    spec = media_standards::DOVI_EMDF_3_5,
+    doc = "Length of the RPU data excluding the EMDF trailer.")]
+    pub emdf_payload_size: u16,
+    #[wire(spec = media_standards::DOVI_RPU_HEADER_3_5,
+    doc = "RPU carried without the transport prefix or EMDF framing.")]
+    pub rpu: RpuHeader,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, WireSchema)]
+#[wire(spec = media_standards::DOVI_RPU_HEADER_3_5)]
+pub struct VdrHeader {
+    #[wire(hex,
+    spec = media_standards::DOVI_RPU_HEADER_3_5,
+    doc = "Eleven-bit format code selecting the RPU syntax.")]
+    pub rpu_format: u16,
+    #[wire(spec = media_standards::DOVI_RPU_HEADER_3_5,
+    doc = "VDR processing profile within the RPU, distinct from a container profile identifier.")]
+    pub vdr_rpu_profile: u8,
+    #[wire(spec = media_standards::DOVI_RPU_HEADER_3_5,
+    doc = "VDR processing level within this RPU.")]
+    pub vdr_rpu_level: u8,
+    #[wire(spec = media_standards::DOVI_RPU_HEADER_3_5,
+    doc = "Indicates whether video sequence information follows the fixed header.")]
+    pub vdr_seq_info_present_flag: bool,
+}
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum RpuHeader {
-    Vdr {
-        rpu_format: u16,
-        vdr_rpu_profile: u8,
-        vdr_rpu_level: u8,
-        vdr_seq_info_present_flag: bool,
-    },
+    Vdr(VdrHeader),
     Other(u8),
 }
 
@@ -180,16 +169,16 @@ fn fixed(
 /// Both transports carry the same 6-bit type and, for type 2, 20 more bits
 /// of fixed header. EMDF lengths are checked before entering this scope.
 fn rpu(c: &mut impl BitCursor, bits: u32) -> WireCodecResult<RpuHeader> {
-    let f = Dolby::F;
+    let f = Emdf::F;
     let kind = c.u8_bits(f.rpu_type, 6)?;
     let (header, used) = if kind == 2 {
         (
-            RpuHeader::Vdr {
-                rpu_format: c.u16_bits(f.rpu_format, 11)?,
-                vdr_rpu_profile: c.u8_bits(f.vdr_rpu_profile, 4)?,
-                vdr_rpu_level: c.u8_bits(f.vdr_rpu_level, 4)?,
-                vdr_seq_info_present_flag: c.bit(f.vdr_seq_info_present_flag)?,
-            },
+            RpuHeader::Vdr(VdrHeader {
+                rpu_format: c.u16_bits(VdrHeader::F.rpu_format, 11)?,
+                vdr_rpu_profile: c.u8_bits(VdrHeader::F.vdr_rpu_profile, 4)?,
+                vdr_rpu_level: c.u8_bits(VdrHeader::F.vdr_rpu_level, 4)?,
+                vdr_seq_info_present_flag: c.bit(VdrHeader::F.vdr_seq_info_present_flag)?,
+            }),
             26,
         )
     } else {
@@ -208,10 +197,10 @@ fn nalu(c: &mut impl BitCursor, ebsp: &[u8]) -> WireCodecResult<RpuHeader> {
             max: DEFAULT_MAX_WIRE_FRAME_LEN,
         });
     }
-    fixed(c, Dolby::F.rpu_nal_prefix, 8, NAL_PREFIX.into())?;
+    fixed(c, Emdf::F.rpu_nal_prefix, 8, NAL_PREFIX.into())?;
     // Count logical bits using the same streaming escape rules as the cursor.
     let (_, total) = OwnedRbspBitReader::new(ebsp).eof_pos(0);
-    c.scope(Dolby::F.rpu, |c| rpu(c, total - 8))
+    c.scope(Emdf::F.rpu, |c| rpu(c, total - 8))
 }
 
 /// EBSP after the HEVC NAL unit header, including the RPU prefix.
@@ -220,7 +209,7 @@ pub fn decode_nalu(ebsp: &[u8]) -> WireCodecResult<RpuHeader> {
 }
 
 pub fn inspect_nalu(ebsp: &[u8]) -> InspectReport<RpuHeader, WireCodecError> {
-    inspect_rbsp(Dolby::SCHEMA.root, ebsp, |c| nalu(c, ebsp))
+    inspect_rbsp(Emdf::SCHEMA.root, ebsp, |c| nalu(c, ebsp))
 }
 
 // In the specified EMDF profile both variable fields fit in two groups.
@@ -247,7 +236,7 @@ fn variable(
 }
 
 fn groups(c: &mut impl BitCursor, width: u32) -> WireCodecResult<u32> {
-    let f = Dolby::F;
+    let f = Emdf::F;
     let mut value = 0;
     for i in 0..2 {
         let more = c.scope_indexed(f.group, i, |c| -> WireCodecResult<bool> {
@@ -269,8 +258,8 @@ fn groups(c: &mut impl BitCursor, width: u32) -> WireCodecResult<u32> {
     Ok(value)
 }
 
-pub(super) fn emdf(c: &mut impl BitCursor) -> WireCodecResult<RpuHeader> {
-    let f = Dolby::F;
+pub(super) fn emdf(c: &mut impl BitCursor) -> WireCodecResult<Emdf> {
+    let f = Emdf::F;
     fixed(c, f.emdf_version, 2, 0)?;
     fixed(c, f.key_id, 3, 6)?;
     fixed(c, f.emdf_payload_id, 5, 31)?;
@@ -289,5 +278,8 @@ pub(super) fn emdf(c: &mut impl BitCursor) -> WireCodecResult<RpuHeader> {
     while !c.is_byte_aligned() {
         fixed(c, f.emdf_padding_one_bit, 1, 1)?;
     }
-    Ok(header)
+    Ok(Emdf {
+        emdf_payload_size: bytes as u16,
+        rpu: header,
+    })
 }

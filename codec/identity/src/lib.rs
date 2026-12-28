@@ -32,7 +32,7 @@ impl AudioCodecCommon {
             Self::NellyMoser16KHZ => "NellyMoser16KHZ",
             Self::NellyMoser8KHZ => "NellyMoser8KHZ",
             Self::NellyMoser => "NellyMoser",
-            Self::G711ALawLogarithmicPCM => "G711ALowLogarithmicPCM",
+            Self::G711ALawLogarithmicPCM => "G711ALawLogarithmicPCM",
             Self::G711MULawLogarithmicPCM => "G711MULawLogarithmicPCM",
             Self::AAC => "AAC",
             Self::Speex => "Speex",
@@ -59,6 +59,8 @@ pub enum VideoCodecCommon {
     VP8,
     VP9,
     AV1,
+    VVC,
+    AV2,
 }
 
 impl VideoCodecCommon {
@@ -74,6 +76,25 @@ impl VideoCodecCommon {
             Self::VP8 => "VP8",
             Self::VP9 => "VP9",
             Self::AV1 => "AV1",
+            Self::VVC => "VVC",
+            Self::AV2 => "AV2",
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::AudioCodecCommon;
+
+    #[test]
+    fn g711_names_distinguish_a_law_and_mu_law() {
+        assert_eq!(
+            AudioCodecCommon::G711ALawLogarithmicPCM.get_codec_name(),
+            "G711ALawLogarithmicPCM"
+        );
+        assert_eq!(
+            AudioCodecCommon::G711MULawLogarithmicPCM.get_codec_name(),
+            "G711MULawLogarithmicPCM"
+        );
     }
 }

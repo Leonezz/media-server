@@ -4,7 +4,10 @@ use std::sync::Arc;
 
 use client_utils::{
     errors::{ClientUtilsError, ClientUtilsResult},
-    sink::{ClientControl, DeliveryDriver, DeliveryProgress, FrameSink, settle_delivery},
+    sink::{
+        ClientControl, DeliveryDriver, DeliveryProgress, FrameSink, SequencedMediaFrame,
+        SessionOptions, settle_delivery,
+    },
     tap::WireTap,
 };
 use media_core::delivery::DeliveryPolicy;
@@ -27,7 +30,11 @@ fn handle_rejected_object(
     error: Arc<ObjectFailure>,
     dropped: &mut FailureCount,
 ) -> MoqClientResult<()> {
-    if !matches!(policy, DeliveryPolicy::Live { .. }) || matches!(*error, ObjectFailure::Catalog(_))
+    if !matches!(policy, DeliveryPolicy::Live { .. })
+        || matches!(
+            *error,
+            ObjectFailure::Catalog(_) | ObjectFailure::TrackProperties(_)
+        )
     {
         return Err(error.into());
     }
@@ -125,32 +132,46 @@ impl<T: WireTap> Session<'_, T> {
                         continue;
                     }
                     MoqClientEngineEvent::Frame(item) => {
-                        let Err(error) = delivery.offer(item) else {
-                            continue;
-                        };
-                        error.into()
+                        if !offer_frame(&self.config.session, delivery, control_rx, controls, item)
+                            .await?
+                        {
+                            return Ok(PullEnd::Stopped);
+                        }
+                        continue;
                     }
-                    MoqClientEngineEvent::RequestRejected { code, .. } => {
-                        MoqClientError::RequestRejected { code }
-                    }
+                    MoqClientEngineEvent::RequestRejected {
+                        code, retry_after, ..
+                    } => MoqClientError::RequestRejected { code, retry_after },
                     MoqClientEngineEvent::ProtocolError(error) => MoqClientError::Proto(error),
                     MoqClientEngineEvent::Closed(reason) => {
                         if reason == ConnectionClose::UpstreamEnded
                             && self.engine.can_accept_clean_upstream_eof()
-                            && !controls.has_fetches()
+                            && !controls.has_fills()
                         {
                             return Ok(PullEnd::Eof);
                         }
                         MoqClientError::ConnectionClosed(reason)
                     }
                     MoqClientEngineEvent::PublishFailed(error) => error.into(),
-                    MoqClientEngineEvent::SetupCompleted { .. }
+                    MoqClientEngineEvent::PublishDone { status_code, .. }
+                        if status_code
+                            != moq_formats::transport::error_codes::PublishDoneCode::TrackEnded =>
+                    {
+                        return Err(MoqClientError::PublishDone { status_code });
+                    }
+                    MoqClientEngineEvent::PublishDone { .. }
+                    | MoqClientEngineEvent::FillAborted { .. }
+                    | MoqClientEngineEvent::SetupCompleted { .. }
                     | MoqClientEngineEvent::FetchCompleted(_)
                     | MoqClientEngineEvent::PublishReady
                     | MoqClientEngineEvent::KeyframeRequested
                     | MoqClientEngineEvent::Goaway { .. } => continue,
                 };
                 return Err(failure);
+            }
+
+            if self.engine.subscriptions_finished() && !controls.has_fills() {
+                return Ok(PullEnd::Eof);
             }
 
             let now = clock_now();
@@ -189,6 +210,47 @@ impl<T: WireTap> Session<'_, T> {
     }
 }
 
+/// A single QUIC poll may release an entire fill and queued live objects. Give a ready
+/// sink its start/flush steps between frames. Only wait when Ordered has run
+/// out of capacity, keeping Stop, cancellation and the sink deadlines live.
+async fn offer_frame<S: FrameSink, C: Into<MoqControl> + Send>(
+    session: &SessionOptions,
+    delivery: &mut DeliveryDriver<S>,
+    control_rx: &mut Option<mpsc::Receiver<C>>,
+    controls: &mut PendingControls,
+    item: SequencedMediaFrame,
+) -> MoqClientResult<bool> {
+    let mut steps = 0;
+    while !delivery.is_idle() || delivery.is_terminated() {
+        let room = delivery.can_accept(&item);
+        if room && steps >= 2 {
+            break;
+        }
+        tokio::select! {
+            biased;
+            _ = session.cancellation.cancelled() => return Err(ClientUtilsError::Cancelled.into()),
+            command = control::receive(control_rx) => match command {
+                Some(command) => if controls.queue(command.into())?.is_break() {
+                    return Ok(false);
+                },
+                None => *control_rx = None,
+            },
+            progress = delivery.progress() => {
+                match progress? {
+                    DeliveryProgress::Advanced => steps += 1,
+                    DeliveryProgress::RequestKeyframe => {
+                        let _ = controls.queue(MoqControl::Client(ClientControl::RequestKeyFrame))?;
+                    }
+                    DeliveryProgress::ConsumerClosed => return Ok(false),
+                }
+            }
+            _ = std::future::ready(()), if room => break,
+        }
+    }
+    delivery.offer(item)?;
+    Ok(true)
+}
+
 async fn drain_delivery_before_exit<S: FrameSink, C: Into<MoqControl> + Send>(
     session: &client_utils::sink::SessionOptions,
     delivery: &mut DeliveryDriver<S>,
@@ -218,7 +280,7 @@ fn only_live_media_recovery_logs_sampled_rejections() {
         .with_ansi(false)
         .with_writer(logs.writer())
         .finish();
-    let _guard = tracing::subscriber::set_default(subscriber);
+    let _guard = yams_diagnostics::testing::set_default!(subscriber);
     let mut dropped = FailureCount::default();
     let make = |wrap: fn(ContextError) -> ObjectFailure| {
         Arc::new(
@@ -261,4 +323,33 @@ fn only_live_media_recovery_logs_sampled_rejections() {
         "{text}"
     );
     assert!(!text.contains("PRIVATE_PAYLOAD"));
+}
+
+#[tokio::test]
+async fn large_fill_burst_gives_a_writable_ordered_sink_capacity_between_frames() {
+    use client_utils::sink::frame_channel;
+    use media_core::MediaFrame;
+
+    let session = SessionOptions::ordered();
+    let (sink, _rx) = frame_channel(600);
+    let mut delivery = DeliveryDriver::new(sink, session.delivery, false).unwrap();
+    let mut controls = PendingControls::default();
+    let mut rx = None::<mpsc::Receiver<MoqControl>>;
+    for frame_seq in 1..=513 {
+        let item = SequencedMediaFrame {
+            frame_seq,
+            received_at: clock_now(),
+            frame: MediaFrame::Metadata {
+                timestamp_nano: frame_seq,
+                metadata: Box::default(),
+            },
+        };
+        assert!(
+            offer_frame(&session, &mut delivery, &mut rx, &mut controls, item)
+                .await
+                .unwrap()
+        );
+    }
+    delivery.drain(false).await.unwrap();
+    assert_eq!(delivery.delivered(), 513);
 }

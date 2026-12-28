@@ -13,12 +13,23 @@ use crate::{
         sources::protocol::{ProtocolPullConfig, spawn_protocol_pull_source},
         validate_timeout,
     },
-    target::{Direction, PreparedTarget},
+    target::{Direction, Endpoint, PreparedTarget},
 };
 
 pub async fn execute(global: GlobalOpts, args: PullArgs) -> ClientResult<PipelineReport> {
     let target =
         PreparedTarget::parse(&args.source, args.protocol.map(Into::into), Direction::Pull)?;
+    let moq = args.moq.resolve(match &target.endpoint {
+        Endpoint::Moq(url) => Some(url.namespace()),
+        _ => None,
+    })?;
+    if matches!(moq, crate::cli::MoqPullPlan::Standalone { .. })
+        && args.request_keyframe_after.is_some()
+    {
+        return Err(ClientError::InvalidArgument(
+            "--request-keyframe-after requires a live subscription".into(),
+        ));
+    }
     validate_timeout("connect_timeout", global.connect_timeout)?;
     validate_timeout("idle_timeout", global.idle_timeout)?;
     if let Some(d) = args.duration {
@@ -66,11 +77,11 @@ pub async fn execute(global: GlobalOpts, args: PullArgs) -> ClientResult<Pipelin
         ice_restart_after: args.ice_restart_after,
         ice_restart_rebind: args.ice_restart_rebind,
         moq_underlay: args.moq_underlay,
-        moq_fetch: args.moq_fetch,
+        moq,
         ordered: args.output.is_some(),
     };
 
-    let source = spawn_protocol_pull_source(pull_cfg, tap.clone(), cancel.clone())?;
+    let source = spawn_protocol_pull_source(pull_cfg, tap.producer(), cancel.clone())?;
     let mut sinks = vec![spawn_stats_sink(if args.discard {
         "discard"
     } else {
@@ -79,6 +90,7 @@ pub async fn execute(global: GlobalOpts, args: PullArgs) -> ClientResult<Pipelin
     if let Some(file) = file {
         sinks.push(file.spawn(args.flv_mode, cancel.clone()));
     }
+    let tap = tap.start()?;
     let _ = setup_guard.disarm();
     let pipeline = run_with_tap(
         source,
@@ -260,7 +272,7 @@ mod tests {
             ice_restart_after: None,
             ice_restart_rebind: false,
             moq_underlay: MoqUnderlayChoice::Auto,
-            moq_fetch: None,
+            moq: Default::default(),
             assertions: PullAssertions::default(),
         };
         for output in [None, Some("-".into()), Some(path.clone())] {

@@ -179,6 +179,229 @@ async fn idle_session() -> (RtmpSession, TcpStream) {
     (session, peer.unwrap())
 }
 
+async fn play_from_center(
+    center: &StreamCenterHandle,
+    target: &str,
+) -> (
+    TcpStream,
+    BytesMut,
+    tokio::task::JoinHandle<RtmpServerResult<()>>,
+) {
+    let (mut session, mut peer) = idle_session().await;
+    session.center = center.clone();
+    session.auth = AdmissionService::local_development();
+    let task = tokio::spawn(async move {
+        let result = session.run().await;
+        session.clean_up().await.unwrap();
+        result
+    });
+    let bytes = client_simple_handshake(&mut peer).await;
+    let mut writer = Writer::new();
+    writer
+        .write_connect_request(ConnectCommandRequest::new(ConnectCommandRequestObject {
+            app: "live".into(),
+            ..Default::default()
+        }))
+        .unwrap();
+    writer
+        .write_create_stream_request(CreateStreamCommandRequest::new(2.0))
+        .unwrap();
+    writer
+        .write_play_request(PlayCommand::new(target, -2, -1, false))
+        .unwrap();
+    peer.write_all(&writer.take_bytes()).await.unwrap();
+    (peer, bytes, task)
+}
+
+#[tokio::test]
+async fn flv_play_rejects_required_video_and_preserves_the_compatible_audio() {
+    use codec_common::video::{VideoConfig, reader::parse_to_nal_units};
+    use flv_adapter::FlvDemuxState;
+    use flv_formats::tag::flv_tag_header::FLVTagType;
+    use stream_center::{events::PublishRequest, stream_source::PublishProtocol};
+
+    let mut center = StreamCenter::default();
+    let handle = center.handle();
+    let center_task = tokio::spawn(async move { center.run().await.unwrap() });
+    let vtm = include_bytes!("../../../../analyzer/inputs/tests/vtm.vvc");
+    let ivf = include_bytes!("../../../../analyzer/inputs/tests/svt-av2.ivf");
+    for (codec, bytes) in [
+        (VideoCodecCommon::VVC, &vtm[..364]),
+        (VideoCodecCommon::AV2, &ivf[44..286]),
+    ] {
+        let config = match parse_to_nal_units(bytes, codec, None).unwrap() {
+            VideoFrameUnit::Vvc { unit } => VideoConfig::from(unit.config().clone()),
+            VideoFrameUnit::Av2 { unit } => VideoConfig::from(unit.config().unwrap().clone()),
+            _ => unreachable!(),
+        };
+        let video = MediaFrame::VideoConfig {
+            timestamp_nano: 0,
+            layer_id: None,
+            config: Box::new(config),
+        };
+        let id = StreamIdentifier::new("live".into(), "mixed".into()).unwrap();
+        let publisher = handle
+            .publish(PublishRequest::new(PublishProtocol::RTSP, id.clone()))
+            .await
+            .unwrap();
+        let playback = async {
+            // A quiet source can start. Reject a late incompatible decoder
+            // over the wire, then reject the known decoder before Play.Start.
+            let mut viewers = Vec::new();
+            for target in ["mixed?tracks=video", "mixed"] {
+                let (mut peer, mut data, task) = play_from_center(&handle, target).await;
+                let mut reader = Reader::new();
+                expect_status(&mut peer, &mut reader, &mut data, RtmpStatusCode::PlayStart).await;
+                viewers.push((peer, data, task, reader));
+            }
+            publisher.send(video.clone()).await.unwrap();
+            publisher
+                .observe_tracks()
+                .wait_for(|s| s.codecs.video == Some(codec))
+                .await
+                .unwrap();
+            let (peer, data, task) = play_from_center(&handle, "mixed").await;
+            viewers.push((peer, data, task, Reader::new()));
+            for (mut peer, mut data, task, mut reader) in viewers {
+                expect_status(
+                    &mut peer,
+                    &mut reader,
+                    &mut data,
+                    RtmpStatusCode::PlayFailed,
+                )
+                .await;
+                assert!(
+                    matches!(task.await.unwrap(), Err(RtmpServerError::UnsupportedPlaybackVideo(actual)) if actual == codec)
+                );
+            }
+            assert_eq!(handle.describe(&id).await.unwrap().subscriber_count, 0);
+            publisher.close().await.unwrap();
+
+            // Both an open Auto viewer and a new one waiting on this
+            // publication's codec snapshot can use a slightly delayed AAC.
+            let publisher = handle
+                .publish(PublishRequest::new(PublishProtocol::RTSP, id.clone()))
+                .await
+                .unwrap();
+            let (mut peer, mut data, task) = play_from_center(&handle, "mixed").await;
+            let mut reader = Reader::new();
+            expect_status(&mut peer, &mut reader, &mut data, RtmpStatusCode::PlayStart).await;
+            publisher.send(video.clone()).await.unwrap();
+            publisher
+                .observe_tracks()
+                .wait_for(|s| s.codecs.video == Some(codec))
+                .await
+                .unwrap();
+            let (mut waiting_peer, mut waiting_data, waiting_task) =
+                play_from_center(&handle, "mixed").await;
+            let mut waiting_reader = Reader::new();
+            tokio::time::sleep(Duration::from_millis(20)).await;
+            let mut input = FlvDemuxState::default();
+            let audio = [
+                b"\xaf\x00\x12\x10".as_slice(),
+                b"\xaf\x01\x21\x10".as_slice(),
+            ];
+            for bytes in audio {
+                let frame = input
+                    .demux_body(FLVTagType::Audio, 0, Bytes::from_static(bytes))
+                    .unwrap()
+                    .remove(0);
+                publisher.send(frame).await.unwrap();
+            }
+            publisher
+                .observe_tracks()
+                .wait_for(|s| s.audio_sample.is_some())
+                .await
+                .unwrap();
+            expect_status(
+                &mut waiting_peer,
+                &mut waiting_reader,
+                &mut waiting_data,
+                RtmpStatusCode::PlayStart,
+            )
+            .await;
+            let mut viewers = vec![
+                (peer, data, task, reader, false),
+                (
+                    waiting_peer,
+                    waiting_data,
+                    waiting_task,
+                    waiting_reader,
+                    false,
+                ),
+            ];
+            for target in ["mixed?tracks=video", "mixed?tracks=audio", "mixed"] {
+                let (mut peer, mut data, task) = play_from_center(&handle, target).await;
+                let mut reader = Reader::new();
+                if target == "mixed?tracks=video" {
+                    expect_status(
+                        &mut peer,
+                        &mut reader,
+                        &mut data,
+                        RtmpStatusCode::PlayFailed,
+                    )
+                    .await;
+                    assert!(
+                        matches!(task.await.unwrap(), Err(RtmpServerError::UnsupportedPlaybackVideo(actual)) if actual == codec)
+                    );
+                    continue;
+                }
+                expect_status(&mut peer, &mut reader, &mut data, RtmpStatusCode::PlayStart).await;
+                viewers.push((peer, data, task, reader, true));
+            }
+            publisher.close().await.unwrap();
+            for (mut peer, mut data, task, mut reader, expect_script) in viewers {
+                let mut audio_seen = 0;
+                let mut script_seen = false;
+                while audio_seen < audio.len() {
+                    let Some(step) = reader.read_chunk(&mut data, false).unwrap() else {
+                        assert!(peer.read_buf(&mut data).await.unwrap() > 0);
+                        continue;
+                    };
+                    let Some((message, _)) = step.completed else {
+                        continue;
+                    };
+                    let RtmpChunkMessageBody::RtmpUserMessage(body) = message.chunk_message_body
+                    else {
+                        continue;
+                    };
+                    match *body {
+                        RtmpUserMessageBody::MetaData { payload } => {
+                            let mut decoded = FlvDemuxState::default()
+                                .demux_body(FLVTagType::Script, 0, payload)
+                                .unwrap();
+                            let MediaFrame::Metadata { metadata, .. } = decoded.remove(0) else {
+                                panic!("missing script")
+                            };
+                            if expect_script {
+                                assert_eq!(metadata.audio_codec, Some(AudioCodecCommon::AAC));
+                                assert_eq!(metadata.audio_sample_rate, Some(44100));
+                            }
+                            assert_eq!(
+                                (metadata.video_codec, metadata.width, metadata.height),
+                                (None, None, None)
+                            );
+                            script_seen = true;
+                        }
+                        RtmpUserMessageBody::Audio { payload } => {
+                            assert_eq!(payload.as_ref(), audio[audio_seen]);
+                            audio_seen += 1;
+                        }
+                        other => panic!("unexpected RTMP media {other:?}"),
+                    }
+                }
+                assert!(!expect_script || script_seen);
+                drop(peer);
+                task.await.unwrap().unwrap();
+            }
+        };
+        tokio::time::timeout(Duration::from_secs(5), playback)
+            .await
+            .unwrap_or_else(|_| panic!("RTMP playback stalled for {codec:?}"));
+    }
+    center_task.abort();
+}
+
 fn capture_failures() -> (
     yams_diagnostics::testing::LogBuffer,
     tracing::subscriber::DefaultGuard,
@@ -190,7 +413,7 @@ fn capture_failures() -> (
         .with_max_level(tracing::Level::WARN)
         .with_writer(logs.writer())
         .finish();
-    (logs, tracing::subscriber::set_default(subscriber))
+    (logs, yams_diagnostics::testing::set_default!(subscriber))
 }
 
 fn stage_filtered_aggregate(session: &mut RtmpSession, at: Instant, preceding: u32) {

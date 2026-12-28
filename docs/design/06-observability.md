@@ -61,9 +61,9 @@ flowchart TD
 
 ### 2.1 先划清协议逻辑和观察逻辑
 
-[RtcpContext](../../servers/rtp/src/rtcp_context.rs) 和 [RtpParticipant](../../servers/rtp/src/participant.rs) 用 Observer 方法参与成员管理与收发统计。RTCP 报告依赖的状态直接由协议方法更新，明确本地收发方向与对端视角。用固定 RTP 序列验证生成的报告，不用可选观测是否安装决定协议行为。
+[RtcpContext](../../proto/rtp/src/rtcp_context.rs) 和 [RtpParticipant](../../proto/rtp/src/participant.rs) 用 Observer 方法参与成员管理与收发统计。RTCP 报告依赖的状态直接由协议方法更新，明确本地收发方向与对端视角。用固定 RTP 序列验证生成的报告，不用可选观测是否安装决定协议行为。
 
-外部观察只接收已完成的结果。当前工作区未找到 `with_observer` 的实际注册调用。迁移时检查 [SimpleStatistics](https://github.com/Leonezz/media-server/blob/f6c333266bd8af3223a40b5247291fb71947539b/servers/rtp/src/simple_statistics.rs) 的有效统计能否归入领域 Probe，随后删除无消费者的动态列表和空钩子。将来有多个独立观察者时，按具体领域引入小接口，避免一个跨协议的巨型 trait。
+外部观察只接收已完成的结果。当前工作区未找到 `with_observer` 的实际注册调用。迁移时检查 [SimpleStatistics](https://github.com/Leonezz/media-server/blob/f6c333266bd8af3223a40b5247291fb71947539b/proto/rtp/src/simple_statistics.rs) 的有效统计能否归入领域 Probe，随后删除无消费者的动态列表和空钩子。将来有多个独立观察者时，按具体领域引入小接口，避免一个跨协议的巨型 trait。
 
 [RTSP pre_response](../../servers/rtsp/src/obs/probes.rs) 按方法和响应状态推断会话状态，还可返回另一份响应。改为 Engine 提交后报告状态变化，最终响应生成后报告状态码。重复 SETUP、失败回滚、TEARDOWN 和轨道删除均读取真实状态。WebRTC 同样只报告引擎确认的 consent 时间，不能因又收到一个 ICE 报文就更新它。
 
@@ -160,11 +160,16 @@ probe.sample_if_due(now, || build_track_snapshot(&engine));
 
 ### 业务事件的交付边界
 
-[media-events](../../media-events/src/lib.rs) 定义进程内共享的媒体事实。资源所有者在业务提交点调用 [Reporter](../../media-event-dispatch/src/reporter.rs)。关闭观测、关闭某个消费者或其队列满载均不改变资源的注册、交付、释放与错误结果。
+[media-events](../../media-events/src/lib.rs) 定义纯数据契约，包含当前值、版本和已提交的变化。状态由实际资源所有者更新。关闭观测、关闭某个消费者或其队列满载均不改变版本推进、注册、交付、释放与错误结果。
 
-- 宿主在启动时使用 [Dispatch](../../media-event-dispatch/src/lib.rs) 注册各消费者自备的有界队列和感兴趣的事件类别，完成装配后分发表只读。生产者调用具体方法，无需判定开关、构造闭包或等待订阅方。没有可接收的队列时不克隆流名和轨道表，多方接收时共享同一份不可变事件。
-- 每个消费者独立处理缓存、重试、持久化和游标。队列满时仅该注册丢失当前事件，独立的 `DeliveryLoss` 唤醒消费者并累计未确认的丢失数。即使最后一条下线事件丢失也能感知。接收端关闭后该路停止投递。
+已有串行目录在修改成功后通过 [Reporter::commit](../../media-event-dispatch/src/reporter.rs) 推进局部版本。需要跨任务读取的最新值使用 [StateWriter](../../media-event-dispatch/src/state.rs)。写方在同一次同步操作中更新值和版本，释放写锁后用提交结果投递事件，再处理下一次变化。读方取得自有的 `Versioned<T>`，不能持有写方的锁或调用业务控制。Relay 私有计数更新可以唤醒本地等待者，只有公开投影变化才推进事件版本。
+
+- 宿主在启动时使用 [Dispatch](../../media-event-dispatch/src/lib.rs) 注册各消费者自备的有界队列和感兴趣的事件类别，完成装配后分发表只读。生产者无需判定开关或等待订阅方。只有存在可接收的队列时才构建事件，多方接收时共享同一份不可变事件。
+- 每个消费者独立处理缓存、重试、持久化和游标。`Dispatch::register` 的单接收方队列满时仅该注册丢失当前事件，独立的 `DeliveryLoss` 唤醒消费者并累计未确认的丢失数。即使最后一条下线事件丢失也能感知。接收端关闭后该路停止投递。
+- [节点 HTTP 接口](12-stream-relay-and-clustering.md#65-节点状态与-agent) 通过 `Reporter::attach_live` 注册自己创建的有界广播发送端，接收所有业务事件。已有 Reporter 副本的路由不变。每个 watch 只读订阅后的事实，收到 `Lagged` 即终止本次同步。缓存大小、慢读者处理和恢复都由 HTTP 负责，关闭运行观测不影响该接口。
 - 消费者按资源所有者的提交顺序接收。跨所有者没有全局顺序，使用完整发布代次、Relay 版本与尝试身份关联。状态型消费者检测到缺口后应丢弃过期增量、与权威状态重新对账并检查期间是否再次丢失。精确的快照与增量衔接、断线恢复和外部传输契约由对应消费者实现。
+- 首次同步时先注册队列，再读取[发布目录和单流状态](01-stream-ownership.md#44-从中心读取已提交状态)、[任务目录和宿主状态](12-stream-relay-and-clustering.md#进程内的任务事件)。按服务实例、目录或资源代次分别记录读取位置，忽略同一作用域内已被快照覆盖的事件。完整发布键失效后丢弃对应的所有子状态。局部版本只适用于该作用域。订阅部分事件类别时，跳号也可能来自未订阅的类别。
+- 检测到 `DeliveryLoss` 时先确认已有丢失，保留登记并重读权威状态，再检查读取期间是否发生新丢失。查询过载或恢复期间再次丢失时继续标记视图不完整。版本饱和时不再按相等判重，重新读取。整个过程只能恢复当前状态，不能还原期间出现又消失的资源。
 - 以下事件日志、保留窗口和 SSE 游标属于可观测性对外投影。进程内分发没有共享日志、重放、游标或后台任务。
 
 ### 5.1 一个提交顺序
@@ -207,7 +212,7 @@ probe.sample_if_due(now, || build_track_snapshot(&engine));
 
 遵循 [OpenTelemetry Trace API](https://opentelemetry.io/docs/specs/otel/trace/api/)。删除按名称生成追踪 ID、虚构时长和手写 OTLP 模型。运行时拥有[批处理与关闭](https://docs.rs/opentelemetry_sdk/latest/opentelemetry_sdk/trace/struct.BatchSpanProcessor.html)，配置队列、批次、导出期限和有限排空，记录超时、拒绝和丢弃。阻塞式关闭移出异步执行线程。
 
-[WireTap](../../clients/utils/src/tap.rs) 保留泛型和 `T::ENABLED`。普通会话使用 NoopTap，原始报文采集需显式选择，密钥导出另行授权。事件保留精确字节及帧关联，禁止流入公共事件或 OTLP。MemoryTap 限于测试。迁移 FuturesChannelTap 的使用者到有条数与字节上限的实现，再删除无界入口。完整采集遵循 [CaptureWriter](../../analyzer/live/src/capture.rs) 的前缀语义，到达限制时停止、保留已采前缀、报告截断。不能静默缺包后仍报告完整成功。
+[WireTap](../../transport/net/src/tap.rs) 保留泛型和 `T::ENABLED`。普通会话使用 NoopTap，原始报文采集需显式选择，密钥导出另行授权。事件保留精确字节及帧关联，禁止流入公共事件或 OTLP。MemoryTap 限于测试。迁移 FuturesChannelTap 的使用者到有条数与字节上限的实现，再删除无界入口。完整采集遵循 [CaptureWriter](../../analyzer/live/src/capture.rs) 的前缀语义，到达限制时停止、保留已采前缀、报告截断。不能静默缺包后仍报告完整成功。
 
 ## 7. 模块归属与实施顺序
 

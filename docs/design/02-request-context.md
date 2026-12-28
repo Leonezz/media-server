@@ -144,7 +144,7 @@ HTTP 只使用路径定位流。WHIP/WHEP 使用 `/webrtc/v1/{whip|whep}/{app}/{
 
 Metrics 只使用协议、操作和结果等低基数字段。日志、Trace、错误、事件、Describe 和诊断快照各自显式选取安全字段。禁止输出完整事件、请求、Authorization、原始 URL、SDP 或凭据。改变日志投影不能改变真正发送的协议字段。
 
-[WireTap](../../clients/utils/src/tap.rs) 的原始报文采集单独显式启用，保持字节准确性。密钥导出另行授权，不能由开启普通观测或原始报文采集隐式开启。
+[WireTap](../../transport/net/src/tap.rs) 的原始报文采集单独显式启用，保持字节准确性。密钥导出另行授权，不能由开启普通观测或原始报文采集隐式开启。
 
 ## 5. 模块归属
 

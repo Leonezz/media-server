@@ -1,8 +1,9 @@
 import { shortId } from '../../../lib/utils.ts';
-import { audioFormat, flvAudioHeader } from '../../../domains/telemetry.ts';
+import { audioFormat, flvAudioHeader, transportSummary, videoFormat } from '../../../domains/telemetry.ts';
 import { frameAudioCodec } from '../../../core/media/audio-codec.ts';
 import type {
   EventRecord,
+  Gb28181SessionSnapshot,
   HttpFlvSessionSnapshot,
   NodeReport,
   RtmpSessionSnapshot,
@@ -121,7 +122,7 @@ export function buildWebRtcMilestones(ctx: ProtocolMilestoneContext): MilestoneS
         ? '视频首帧入站 (SRTP 解密 → StreamCenter)'
         : '视频首帧下发 (GOP/实时 → SRTP 发送)',
       detail: fv.done
-        ? `${streamSnap?.video_config ? `${streamSnap.video_config.codec} ${streamSnap.video_config.width}×${streamSnap.video_config.height}` : 'RTP Video'} · SSRC 0x${(s.signaling.video_ssrc ?? 0).toString(16)} · 已处理 ${vTrackPkts.toLocaleString()} pkts`
+        ? `${streamSnap?.video_config ? videoFormat(streamSnap.video_config).summary : 'RTP Video'} · SSRC 0x${(s.signaling.video_ssrc ?? 0).toString(16)} · 已处理 ${vTrackPkts.toLocaleString()} pkts`
         : s.signaling.video_pt !== undefined
           ? '等待首个视频关键帧 / RTP 包'
           : '未协商视频轨',
@@ -312,7 +313,7 @@ export function buildRtmpMilestones(ctx: ProtocolMilestoneContext): MilestoneSte
       id: 'first-v',
       title: isPub ? '视频序列头与视频首帧入站' : '视频序列头与视频首帧下发',
       detail: fv.done
-        ? `${streamSnap?.video_config ? `${streamSnap.video_config.codec} ${streamSnap.video_config.profile_name} ${streamSnap.video_config.width}×${streamSnap.video_config.height}` : 'FLV Video Tag'} · 正常流转`
+        ? `${streamSnap?.video_config ? videoFormat(streamSnap.video_config).summary : 'FLV Video Tag'} · 正常流转`
         : '等待首个视频帧',
       status: fv.done ? 'done' : isPub || isPlay ? 'active' : 'pending',
       atUnixMs: fv.atUnixMs,
@@ -544,4 +545,39 @@ export function buildHttpFlvMilestones(ctx: ProtocolMilestoneContext): Milestone
     });
   }
   return list;
+}
+
+export function buildTransportMilestones(ctx: ProtocolMilestoneContext): MilestoneStep[] {
+  const { report, streamSnap, isClosed, closedAt, t0 } = ctx;
+  const info = transportSummary(report);
+  if (!info) return [];
+  const publishing = info.role === 'publish';
+  const steps: MilestoneStep[] = [{
+    id: 'created', title: info.label + ' 会话创建',
+    detail: info.peer + ' · ' + info.detail, status: 'done', atUnixMs: t0, relMs: 0,
+  }];
+  if (report.meta.kind === 'gb28181_session') {
+    const s = report.snapshot as Gb28181SessionSnapshot;
+    steps.push({
+      id: 'media-negotiation', title: '媒体协商', detail: info.activity + ' · ' + info.quality,
+      status: s.established ? 'done' : 'pending',
+    });
+  }
+  // Queue counters include configuration records. Only the first-media
+  // event or timestamp proves delivery of an audio/video access unit.
+  const video = ctx.resolveFirstVideoMs(publishing && (streamSnap?.video_frames_total ?? 0) > 0, publishing);
+  const audio = ctx.resolveFirstAudioMs(publishing && (streamSnap?.audio_frames_total ?? 0) > 0, publishing);
+  for (const [id, title, timing] of [['first-video', '视频首帧', video], ['first-audio', '音频首帧', audio]] as const) {
+    steps.push({
+      id, title, detail: timing.done ? (publishing ? '流中枢已接收' : '流中枢已交付订阅队列') : '尚无首帧记录',
+      status: timing.done ? 'done' : 'pending', atUnixMs: timing.atUnixMs, relMs: timing.relMs,
+      costLabel: timing.sinceSubscriptionMs === undefined ? undefined : `订阅后 ${timing.sinceSubscriptionMs} ms`,
+    });
+  }
+  if (isClosed) steps.push({
+    id: 'closed', title: '会话关闭', status: 'done', atUnixMs: closedAt,
+    relMs: closedAt === undefined ? report.uptime_ms : closedAt - t0,
+    detail: report.lifecycle.state === 'closed' ? report.lifecycle.reason ?? '已结束' : '已结束',
+  });
+  return steps;
 }

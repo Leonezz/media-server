@@ -1,5 +1,6 @@
 use std::sync::Arc;
 
+pub use cluster_types::node::ProtocolEndpointInfo;
 use serde::{Deserialize, Serialize};
 
 pub type DynamicCertHashesGetter = Arc<dyn Fn() -> Vec<String> + Send + Sync>;
@@ -63,16 +64,13 @@ pub struct RelayJobInfo {
     pub retry_in_ms: Option<u64>,
 }
 
-#[derive(Debug, Default, Clone, Copy, Serialize, Deserialize)]
-pub struct ProtocolEndpointInfo {
-    pub enabled: bool,
-    pub port: u16,
-}
-
 #[derive(Debug, Default, Clone, Serialize, Deserialize)]
 pub struct MoqEndpointInfo {
     pub enabled: bool,
     pub port: u16,
+    /// Bound object relay port, available only in management discovery.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub object_relay_port: Option<u16>,
     pub webtransport_path: String,
     #[serde(default)]
     pub cert_sha256_hashes: Vec<String>,
@@ -110,11 +108,17 @@ pub struct ServerProtocolsInfo {
     pub srt: ProtocolEndpointInfo,
     #[serde(default)]
     pub rist: ProtocolEndpointInfo,
+    #[serde(default)]
+    pub gb28181: ProtocolEndpointInfo,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub monitoring: Option<MonitoringEndpointsInfo>,
 }
 
 impl ServerProtocolsInfo {
+    pub(crate) fn has_http_media(&self) -> bool {
+        self.http.enabled || self.https.enabled || self.http3.enabled
+    }
+
     pub fn from_http_port(http_port: u16) -> Self {
         Self {
             version: env!("CARGO_PKG_VERSION").to_owned(),
@@ -132,6 +136,7 @@ impl ServerProtocolsInfo {
             moq: MoqEndpointInfo::default(),
             srt: ProtocolEndpointInfo::default(),
             rist: ProtocolEndpointInfo::default(),
+            gb28181: ProtocolEndpointInfo::default(),
             monitoring: None,
         }
     }

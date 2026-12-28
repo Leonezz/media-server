@@ -6,31 +6,165 @@ use wire_codec::{ByteCursor, WireSchema};
 
 use crate::{Result, fields::*};
 
-#[derive(Debug, Clone, PartialEq)]
+/// draft-ietf-cellar-codec-22 §3.3.10. The ID alone does not determine
+/// the NAL length field in a stored frame.
+pub const VVC_CODEC_ID: &str = "V_MPEGI/ISO/VVC";
+
+const TRACK_NUMBER: u32 = 0xd7;
+const TRACK_UID: u32 = 0x73c5;
+const TRACK_TYPE: u32 = 0x83;
+const CODEC_ID: u32 = 0x86;
+const CODEC_PRIVATE: u32 = 0x63a2;
+const CONTENT_ENCODINGS: u32 = 0x6d80;
+const NAME: u32 = 0x536e;
+const LANGUAGE: u32 = 0x22b59c;
+const LANGUAGE_BCP47: u32 = 0x22b59d;
+const DEFAULT_LANGUAGE: &str = "eng";
+const FLAG_LACING: u32 = 0x9c;
+const DEFAULT_DURATION: u32 = 0x23e383;
+const TRACK_TIMESTAMP_SCALE: u32 = 0x23314f;
+const CODEC_DELAY: u32 = 0x56aa;
+const SEEK_PRE_ROLL: u32 = 0x56bb;
+const VIDEO: u32 = 0xe0;
+const AUDIO: u32 = 0xe1;
+const PIXEL_WIDTH: u32 = 0xb0;
+const PIXEL_HEIGHT: u32 = 0xba;
+const ALPHA_MODE: u32 = 0x53c0;
+const COLOUR: u32 = 0x55b0;
+const MATRIX_COEFFICIENTS: u32 = 0x55b1;
+const TRANSFER_CHARACTERISTICS: u32 = 0x55ba;
+const PRIMARIES: u32 = 0x55bb;
+const RANGE: u32 = 0x55b9;
+const BITS_PER_CHANNEL: u32 = 0x55b2;
+const SAMPLING_FREQUENCY: u32 = 0xb5;
+const OUTPUT_SAMPLING_FREQUENCY: u32 = 0x78b5;
+const CHANNELS: u32 = 0x9f;
+const BIT_DEPTH: u32 = 0x6264;
+
+#[derive(Debug, Clone, PartialEq, WireSchema)]
+#[wire(spec = media_standards::RFC9559, syntax = "5.1.4.1")]
+#[wire(name = "matroska_track")]
 pub struct Track {
+    #[wire(
+        rename = "track_number",
+        semantics = "5.1.4.1.1",
+        doc = "Positive number used by blocks to select this track within the Segment."
+    )]
     pub number: u64,
+    #[wire(
+        rename = "track_uid",
+        semantics = "5.1.4.1.2",
+        doc = "Persistent identifier for this track across remuxing operations."
+    )]
     pub uid: u64,
+    #[wire(
+        semantics = "5.1.4.1.3",
+        doc = "Class of media carried by the track, such as video, audio or subtitles."
+    )]
     pub track_type: u64,
+    #[wire(
+        semantics = "5.1.4.1.21",
+        doc = "Registered codec identifier that determines how to interpret the track data."
+    )]
     pub codec_id: String,
-    /// These ranges are relative to the start of the TrackEntry body.
+    #[wire(
+        semantics = "5.1.4.1.22",
+        doc = "Codec-specific initialization bytes for the track."
+    )]
     pub codec_private: Option<Range<usize>>,
-    pub content_encodings: Option<Range<usize>>,
+    #[wire(
+        semantics = "5.1.4.1.31",
+        doc = "Ordered transformations applied to track data, such as compression or encryption."
+    )]
+    pub content_encodings: Option<crate::ContentEncodings>,
+    #[wire(semantics = "5.1.4.1.18", doc = "Human-readable track name.")]
     pub name: Option<String>,
+    #[wire(
+        semantics = "5.1.4.1.19",
+        doc = "Legacy Matroska language identifier. Defaults to eng and is superseded by LanguageBCP47 when present."
+    )]
     pub language: Option<String>,
+    #[wire(semantics = "5.1.4.1.20", doc = "BCP 47 language tag for the track.")]
+    pub language_bcp47: Option<String>,
+    #[wire(
+        rename = "flag_lacing",
+        semantics = "5.1.4.1.12",
+        doc = "Whether a block of this track may contain multiple laced frames."
+    )]
     pub lacing: bool,
+    #[wire(
+        rename = "default_duration",
+        semantics = "5.1.4.1.13",
+        doc = "Nominal duration of a frame in nanoseconds."
+    )]
     pub default_duration_ns: Option<u64>,
+    #[wire(
+        rename = "track_timestamp_scale",
+        semantics = "5.1.4.1.15",
+        doc = "Multiplier converting Track Ticks to Segment Ticks."
+    )]
     pub timestamp_scale: f64,
+    #[wire(
+        rename = "codec_delay",
+        semantics = "5.1.4.1.25",
+        doc = "Codec-inherent delay in nanoseconds subtracted from the frame timestamp."
+    )]
     pub codec_delay_ns: u64,
+    #[wire(
+        rename = "seek_pre_roll",
+        semantics = "5.1.4.1.26",
+        doc = "Nanoseconds of data to decode before presenting at a seek target."
+    )]
     pub seek_pre_roll_ns: u64,
+    #[wire(
+        semantics = "5.1.4.1.28",
+        doc = "Image geometry, display and colour properties of a video track."
+    )]
     pub video: Option<Video>,
+    #[wire(
+        semantics = "5.1.4.1.29",
+        doc = "Sampling and channel properties of an audio track."
+    )]
     pub audio: Option<Audio>,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+impl Track {
+    /// RFC 9559 §5.1.4.1.19 gives LanguageBCP47 precedence and defaults
+    /// an omitted or empty Language to `eng`. Keep both wire fields intact.
+    pub fn effective_language(&self) -> &str {
+        self.language_bcp47
+            .as_deref()
+            .or(self.language.as_deref().filter(|tag| !tag.is_empty()))
+            .unwrap_or(DEFAULT_LANGUAGE)
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, WireSchema)]
+#[wire(spec = media_standards::RFC9559, syntax = "5.1.4.1.28")]
+#[wire(name = "matroska_video")]
 pub struct Video {
+    #[wire(
+        rename = "pixel_width",
+        semantics = "5.1.4.1.28.6",
+        doc = "Encoded video width in pixels before cropping."
+    )]
     pub width: u64,
+    #[wire(
+        rename = "pixel_height",
+        semantics = "5.1.4.1.28.7",
+        doc = "Encoded video height in pixels before cropping."
+    )]
     pub height: u64,
+    #[wire(
+        values = AlphaMode,
+        semantics = "5.1.4.1.28.4",
+        doc = "Indicates whether supplementary block data can carry an alpha channel."
+    )]
     pub alpha_mode: AlphaMode,
+    #[wire(
+        semantics = "5.1.4.1.28.16",
+        doc = "Colour representation and mastering information for the video."
+    )]
     pub colour: Option<Colour>,
 }
 
@@ -83,158 +217,117 @@ impl AlphaMode {
     }
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, WireSchema)]
+#[wire(name="matroska_colour",spec=media_standards::RFC9559,syntax="5.1.4.1.28.16")]
 pub struct Colour {
+    #[wire(
+        rename = "matrix_coefficients",
+        semantics = "5.1.4.1.28.17",
+        doc = "Matrix used to derive luma and chroma from the colour components."
+    )]
     pub matrix: u64,
+    #[wire(
+        rename = "transfer_characteristics",
+        semantics = "5.1.4.1.28.26",
+        doc = "Transfer function relating colour values to the underlying light intensity."
+    )]
     pub transfer: u64,
+    #[wire(
+        semantics = "5.1.4.1.28.27",
+        doc = "Chromaticities of the colour primaries and the reference white point."
+    )]
     pub primaries: u64,
+    #[wire(
+        semantics = "5.1.4.1.28.25",
+        doc = "Code identifying the range of sample values, including broadcast and full range."
+    )]
     pub range: u64,
+    #[wire(
+        semantics = "5.1.4.1.28.18",
+        doc = "Number of bits per colour channel, with zero denoting unspecified depth."
+    )]
     pub bits_per_channel: Option<u64>,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq)]
+#[derive(Debug, Clone, Copy, PartialEq, WireSchema)]
+#[wire(spec = media_standards::RFC9559, syntax = "5.1.4.1.29")]
+#[wire(name = "matroska_audio")]
 pub struct Audio {
+    #[wire(
+        semantics = "5.1.4.1.29.1",
+        doc = "Sampling frequency of the encoded audio in hertz."
+    )]
     pub sampling_frequency: f64,
+    #[wire(
+        semantics = "5.1.4.1.29.2",
+        doc = "Output sampling frequency in hertz after any codec-specific reconstruction."
+    )]
     pub output_sampling_frequency: f64,
+    #[wire(
+        semantics = "5.1.4.1.29.3",
+        doc = "Number of channels in the audio track."
+    )]
     pub channels: u64,
+    #[wire(
+        semantics = "5.1.4.1.29.4",
+        doc = "Number of significant bits per audio sample."
+    )]
     pub bit_depth: Option<u64>,
 }
 
-#[derive(WireSchema)]
-#[wire(spec = media_standards::RFC9559, syntax = "5.1.4.1")]
-#[wire(name = "matroska_track")]
-#[wire_transient(
-    track_number,
-    semantics = "5.1.4.1.1",
-    doc = "Positive number used by blocks to select this track within the Segment."
-)]
-#[wire_transient(
-    track_uid,
-    semantics = "5.1.4.1.2",
-    doc = "Persistent identifier for this track across remuxing operations."
-)]
-#[wire_transient(
-    track_type,
-    semantics = "5.1.4.1.3",
-    doc = "Class of media carried by the track, such as video, audio or subtitles."
-)]
-#[wire_transient(
-    codec_id,
-    semantics = "5.1.4.1.21",
-    doc = "Registered codec identifier that determines how to interpret the track data."
-)]
-#[wire_transient(
-    codec_private,
-    semantics = "5.1.4.1.22",
-    doc = "Codec-specific initialization bytes for the track."
-)]
-#[wire_scope(
-    content_encodings,
-    semantics = "5.1.4.1.31",
-    doc = "Ordered transformations applied to track data, such as compression or encryption."
-)]
-#[wire_transient(name, semantics = "5.1.4.1.18", doc = "Human-readable track name.")]
-#[wire_transient(
-    language,
-    semantics = "5.1.4.1.19",
-    doc = "Legacy Matroska language identifier, superseded by LanguageBCP47 when present."
-)]
-#[wire_transient(
-    language_bcp47,
-    semantics = "5.1.4.1.20",
-    doc = "BCP 47 language tag for the track."
-)]
-#[wire_transient(
-    flag_lacing,
-    semantics = "5.1.4.1.12",
-    doc = "Whether a block of this track may contain multiple laced frames."
-)]
-#[wire_transient(
-    default_duration,
-    semantics = "5.1.4.1.13",
-    doc = "Nominal duration of a frame in nanoseconds."
-)]
-#[wire_transient(
-    track_timestamp_scale,
-    semantics = "5.1.4.1.15",
-    doc = "Multiplier converting Track Ticks to Segment Ticks."
-)]
-#[wire_transient(
-    codec_delay,
-    semantics = "5.1.4.1.25",
-    doc = "Codec-inherent delay in nanoseconds subtracted from the frame timestamp."
-)]
-#[wire_transient(
-    seek_pre_roll,
-    semantics = "5.1.4.1.26",
-    doc = "Nanoseconds of data to decode before presenting at a seek target."
-)]
-#[wire_scope(
-    video,
-    semantics = "5.1.4.1.28",
-    doc = "Image geometry, display and colour properties of a video track."
-)]
-#[wire_scope(
-    audio,
-    semantics = "5.1.4.1.29",
-    doc = "Sampling and channel properties of an audio track."
-)]
-struct Fields;
-
-pub(super) fn track(c: &mut impl ByteCursor, max: u8) -> Result<Track> {
-    let f = Fields::F;
+pub(super) fn track(c: &mut impl ByteCursor, context: &mut Children) -> Result<Track> {
+    let f = Track::F;
     let (mut number, mut uid, mut track_type, mut codec_id) = (None, None, None, None);
     let (mut private, mut encodings, mut name, mut language, mut bcp47) =
         (None, None, None, None, None);
     let (mut lacing, mut duration, mut scale, mut delay, mut pre_roll) =
         (None, None, None, None, None);
     let (mut picture, mut sound) = (None, None);
-    children(c, max, |id, range, v| match id {
-        0xd7 => once(&mut number, id, uint(v, f.track_number, id, |n| n > 0)?),
-        0x73c5 => once(&mut uid, id, uint(v, f.track_uid, id, |n| n > 0)?),
-        0x83 => once(&mut track_type, id, uint(v, f.track_type, id, |n| n > 0)?),
-        0x86 => once(&mut codec_id, id, string(v, f.codec_id, id, true)?),
-        0x63a2 => {
+    context.read(c, |id, range, v, child| match id {
+        TRACK_NUMBER => once(&mut number, id, uint(v, f.number, id, |n| n > 0)?),
+        TRACK_UID => once(&mut uid, id, uint(v, f.uid, id, |n| n > 0)?),
+        TRACK_TYPE => once(&mut track_type, id, uint(v, f.track_type, id, |n| n > 0)?),
+        CODEC_ID => once(&mut codec_id, id, string(v, f.codec_id, id, true)?),
+        CODEC_PRIVATE => {
             v.advance(f.codec_private, range.len())?;
             once(&mut private, id, range)
         }
-        0x6d80 => {
-            v.scope(f.content_encodings, |v| crate::wrappers::encodings(v, max))?;
-            once(&mut encodings, id, range)
+        CONTENT_ENCODINGS => {
+            let items = v.scope(f.content_encodings, |v| {
+                crate::wrappers::encodings(v, child)
+            })?;
+            once(&mut encodings, id, crate::ContentEncodings { range, items })
         }
-        0x536e => once(&mut name, id, string(v, f.name, id, false)?),
-        0x22b59c => once(&mut language, id, string(v, f.language, id, true)?),
-        0x22b59d => once(&mut bcp47, id, string(v, f.language_bcp47, id, true)?),
-        0x9c => once(
+        NAME => once(&mut name, id, string(v, f.name, id, false)?),
+        LANGUAGE => once(&mut language, id, string(v, f.language, id, true)?),
+        LANGUAGE_BCP47 => once(&mut bcp47, id, string(v, f.language_bcp47, id, true)?),
+        FLAG_LACING => once(
             &mut lacing,
             id,
-            default_uint(v, f.flag_lacing, id, 1, |n| n <= 1)? != 0,
+            default_uint(v, f.lacing, id, 1, |n| n <= 1)? != 0,
         ),
-        0x23e383 => once(
+        DEFAULT_DURATION => once(
             &mut duration,
             id,
-            uint(v, f.default_duration, id, |n| n > 0)?,
+            uint(v, f.default_duration_ns, id, |n| n > 0)?,
         ),
-        0x23314f => once(
-            &mut scale,
-            id,
-            default_float(v, f.track_timestamp_scale, id, 1.)?,
-        ),
-        0x56aa => once(&mut delay, id, unsigned(v, f.codec_delay, id)?),
-        0x56bb => once(&mut pre_roll, id, unsigned(v, f.seek_pre_roll, id)?),
-        0xe0 => once(&mut picture, id, v.scope(f.video, |v| video(v, max))?),
-        0xe1 => once(&mut sound, id, v.scope(f.audio, |v| audio(v, max))?),
-        _ => extension(v),
+        TRACK_TIMESTAMP_SCALE => once(&mut scale, id, default_float(v, f.timestamp_scale, id, 1.)?),
+        CODEC_DELAY => once(&mut delay, id, unsigned(v, f.codec_delay_ns, id)?),
+        SEEK_PRE_ROLL => once(&mut pre_roll, id, unsigned(v, f.seek_pre_roll_ns, id)?),
+        VIDEO => once(&mut picture, id, v.scope(f.video, |v| video(v, child))?),
+        AUDIO => once(&mut sound, id, v.scope(f.audio, |v| audio(v, child))?),
+        _ => child.extension(v),
     })?;
     Ok(Track {
-        number: required(number, 0xd7)?,
-        uid: required(uid, 0x73c5)?,
-        track_type: required(track_type, 0x83)?,
-        codec_id: required(codec_id, 0x86)?,
+        number: required(number, TRACK_NUMBER)?,
+        uid: required(uid, TRACK_UID)?,
+        track_type: required(track_type, TRACK_TYPE)?,
+        codec_id: required(codec_id, CODEC_ID)?,
         codec_private: private,
         content_encodings: encodings,
         name,
-        language: bcp47.or(language),
+        language,
+        language_bcp47: bcp47,
         lacing: lacing.unwrap_or(true),
         default_duration_ns: duration,
         timestamp_scale: scale.unwrap_or(1.),
@@ -245,102 +338,47 @@ pub(super) fn track(c: &mut impl ByteCursor, max: u8) -> Result<Track> {
     })
 }
 
-#[derive(WireSchema)]
-#[wire(spec = media_standards::RFC9559, syntax = "5.1.4.1.28")]
-#[wire(name = "matroska_video")]
-#[wire_transient(
-    pixel_width,
-    semantics = "5.1.4.1.28.6",
-    doc = "Encoded video width in pixels before cropping."
-)]
-#[wire_transient(
-    pixel_height,
-    semantics = "5.1.4.1.28.7",
-    doc = "Encoded video height in pixels before cropping."
-)]
-#[wire_transient(
-    alpha_mode,
-    values = AlphaMode,
-    semantics = "5.1.4.1.28.4",
-    doc = "Indicates whether supplementary block data can carry an alpha channel."
-)]
-#[wire_scope(
-    colour,
-    semantics = "5.1.4.1.28.16",
-    doc = "Colour representation and mastering information for the video."
-)]
-#[wire_transient(
-    matrix_coefficients,
-    semantics = "5.1.4.1.28.17",
-    doc = "Matrix used to derive luma and chroma from the colour components."
-)]
-#[wire_transient(
-    transfer_characteristics,
-    semantics = "5.1.4.1.28.26",
-    doc = "Transfer function relating colour values to the underlying light intensity."
-)]
-#[wire_transient(
-    primaries,
-    semantics = "5.1.4.1.28.27",
-    doc = "Chromaticities of the colour primaries and the reference white point."
-)]
-#[wire_transient(
-    range,
-    semantics = "5.1.4.1.28.25",
-    doc = "Code identifying the range of sample values, including broadcast and full range."
-)]
-#[wire_transient(
-    bits_per_channel,
-    semantics = "5.1.4.1.28.18",
-    doc = "Number of bits per colour channel, with zero denoting unspecified depth."
-)]
-struct Picture;
-
-fn video(c: &mut impl ByteCursor, max: u8) -> Result<Video> {
-    let f = Picture::F;
+fn video(c: &mut impl ByteCursor, context: &mut Children) -> Result<Video> {
+    let f = Video::F;
     let (mut width, mut height, mut alpha, mut signal) = (None, None, None, None);
-    children(c, max, |id, _, v| match id {
-        0xb0 => once(&mut width, id, uint(v, f.pixel_width, id, |n| n > 0)?),
-        0xba => once(&mut height, id, uint(v, f.pixel_height, id, |n| n > 0)?),
-        0x53c0 => once(
+    context.read(c, |id, _, v, child| match id {
+        PIXEL_WIDTH => once(&mut width, id, uint(v, f.width, id, |n| n > 0)?),
+        PIXEL_HEIGHT => once(&mut height, id, uint(v, f.height, id, |n| n > 0)?),
+        ALPHA_MODE => once(
             &mut alpha,
             id,
             labeled_uint::<AlphaMode>(v, f.alpha_mode, id)?,
         ),
-        0x55b0 => once(&mut signal, id, v.scope(f.colour, |v| colour(v, max))?),
-        _ => extension(v),
+        COLOUR => once(&mut signal, id, v.scope(f.colour, |v| colour(v, child))?),
+        _ => child.extension(v),
     })?;
     Ok(Video {
-        width: required(width, 0xb0)?,
-        height: required(height, 0xba)?,
+        width: required(width, PIXEL_WIDTH)?,
+        height: required(height, PIXEL_HEIGHT)?,
         alpha_mode: alpha.unwrap_or_default(),
         colour: signal,
     })
 }
 
-fn colour(c: &mut impl ByteCursor, max: u8) -> Result<Colour> {
-    let f = Picture::F;
+fn colour(c: &mut impl ByteCursor, context: &mut Children) -> Result<Colour> {
+    let f = Colour::F;
     let (mut matrix, mut transfer, mut primaries, mut range, mut bits) =
         (None, None, None, None, None);
-    children(c, max, |id, _, v| match id {
-        0x55b1 => once(
-            &mut matrix,
-            id,
-            default_uint(v, f.matrix_coefficients, id, 2, |_| true)?,
-        ),
-        0x55ba => once(
+    context.read(c, |id, _, v, child| match id {
+        MATRIX_COEFFICIENTS => once(&mut matrix, id, default_uint(v, f.matrix, id, 2, |_| true)?),
+        TRANSFER_CHARACTERISTICS => once(
             &mut transfer,
             id,
-            default_uint(v, f.transfer_characteristics, id, 2, |_| true)?,
+            default_uint(v, f.transfer, id, 2, |_| true)?,
         ),
-        0x55bb => once(
+        PRIMARIES => once(
             &mut primaries,
             id,
             default_uint(v, f.primaries, id, 2, |_| true)?,
         ),
-        0x55b9 => once(&mut range, id, unsigned(v, f.range, id)?),
-        0x55b2 => once(&mut bits, id, unsigned(v, f.bits_per_channel, id)?),
-        _ => extension(v),
+        RANGE => once(&mut range, id, unsigned(v, f.range, id)?),
+        BITS_PER_CHANNEL => once(&mut bits, id, unsigned(v, f.bits_per_channel, id)?),
+        _ => child.extension(v),
     })?;
     Ok(Colour {
         matrix: matrix.unwrap_or(2),
@@ -351,52 +389,27 @@ fn colour(c: &mut impl ByteCursor, max: u8) -> Result<Colour> {
     })
 }
 
-#[derive(WireSchema)]
-#[wire(spec = media_standards::RFC9559, syntax = "5.1.4.1.29")]
-#[wire(name = "matroska_audio")]
-#[wire_transient(
-    sampling_frequency,
-    semantics = "5.1.4.1.29.1",
-    doc = "Sampling frequency of the encoded audio in hertz."
-)]
-#[wire_transient(
-    output_sampling_frequency,
-    semantics = "5.1.4.1.29.2",
-    doc = "Output sampling frequency in hertz after any codec-specific reconstruction."
-)]
-#[wire_transient(
-    channels,
-    semantics = "5.1.4.1.29.3",
-    doc = "Number of channels in the audio track."
-)]
-#[wire_transient(
-    bit_depth,
-    semantics = "5.1.4.1.29.4",
-    doc = "Number of significant bits per audio sample."
-)]
-struct Sound;
-
-fn audio(c: &mut impl ByteCursor, max: u8) -> Result<Audio> {
-    let f = Sound::F;
+fn audio(c: &mut impl ByteCursor, context: &mut Children) -> Result<Audio> {
+    let f = Audio::F;
     let (mut sample, mut output, mut channels, mut bits) = (None, None, None, None);
-    children(c, max, |id, _, v| match id {
-        0xb5 => once(
+    context.read(c, |id, _, v, child| match id {
+        SAMPLING_FREQUENCY => once(
             &mut sample,
             id,
             default_float(v, f.sampling_frequency, id, 8000.)?,
         ),
-        0x78b5 => once(
+        OUTPUT_SAMPLING_FREQUENCY => once(
             &mut output,
             id,
             positive_float(v, f.output_sampling_frequency, id)?,
         ),
-        0x9f => once(
+        CHANNELS => once(
             &mut channels,
             id,
             default_uint(v, f.channels, id, 1, |n| n > 0)?,
         ),
-        0x6264 => once(&mut bits, id, uint(v, f.bit_depth, id, |n| n > 0)?),
-        _ => extension(v),
+        BIT_DEPTH => once(&mut bits, id, uint(v, f.bit_depth, id, |n| n > 0)?),
+        _ => child.extension(v),
     })?;
     let hz = sample.unwrap_or(8000.);
     Ok(Audio {

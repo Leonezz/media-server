@@ -1,4 +1,4 @@
-use tokio_util::bytes::Buf;
+use bytes::Buf;
 use wire_codec::{BitCursor, ByteCursor, ByteReader, StructSchema, WireDecode, WireInspect};
 
 use crate::{errors::FLVError, tag::enhanced::ex_audio::ex_audio_header::ExAudioTagHeader};

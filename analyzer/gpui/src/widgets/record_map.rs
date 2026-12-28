@@ -46,11 +46,11 @@ fn part_label(kind: analyzer_app::RecordPartKind, compact: bool) -> String {
         ScriptData => t!("map_script"),
         Payload => t!("map_payload"),
         Stored => t!("map_bytes"),
-        NaluLength if compact => t!("map_length"),
-        NaluLength => t!("map_nal_size"),
+        PayloadLength if compact => t!("map_length"),
+        PayloadLength => t!("map_payload_length"),
         Nalu => "NAL".into(),
-        TruncatedNalu if compact => "NAL !".into(),
-        TruncatedNalu => t!("map_truncated"),
+        TruncatedPayload if compact => "!".into(),
+        TruncatedPayload => t!("map_truncated"),
         Obu => "OBU".into(),
         Configuration => t!("map_config"),
         StartCode => t!("map_start"),
@@ -124,7 +124,7 @@ fn lane(
             let coverage = overlap
                 .as_ref()
                 .map_or_else(String::new, |r| t!("map_coverage", bytes = r.len()).into_owned());
-            let damaged = part.kind == analyzer_app::RecordPartKind::TruncatedNalu;
+            let damaged = part.kind == analyzer_app::RecordPartKind::TruncatedPayload;
             let tint = if damaged { colors::danger() } else { color };
             let rx = part
                 .received_at
@@ -234,12 +234,12 @@ fn lane(
 
 pub fn render(services: &AppServices, tab: &SessionState, map: &RecordMap, width: f32) -> Div {
     let layers = tab.syntax_scope.layers.effective(map.layers);
-    let damage = tab.damaged_length().map(|(_, declared, available)| {
+    let damage = tab.damaged_length().map(|(_, lengths)| {
         t!(
             "map_declared",
-            declared = declared,
-            available = available,
-            missing = declared - available as u64
+            declared = lengths.declared_bytes.value,
+            available = lengths.available_bytes.value,
+            missing = lengths.missing_bytes.value
         )
         .into_owned()
     });
@@ -341,10 +341,10 @@ mod tests {
     #[test]
     fn small_spans_drop_text_before_losing_the_byte_axis() {
         let label = |em| {
-            let kind = RecordPartKind::NaluLength;
+            let kind = RecordPartKind::PayloadLength;
             caption(kind, 4, format!("{} · 4 B", part_label(kind, false)), em)
         };
-        assert_eq!(label(20.), "NAL length · 4 B");
+        assert_eq!(label(20.), "Payload length · 4 B");
         assert_eq!(label(9.), "Length · 4 B");
         assert_eq!(label(5.), "Length");
         assert!(label(1.).is_empty());

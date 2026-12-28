@@ -1,0 +1,30 @@
+[package]
+name = "webrtc-transport"
+description = "Shared WebRTC socket drivers, write queues, resolver and ICE tunnels"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+authors.workspace = true
+
+[dependencies]
+bytes = { workspace = true }
+futures = { workspace = true }
+ice-formats = { workspace = true }
+rtp-formats = { workspace = true }
+socket2 = { workspace = true }
+thiserror = { workspace = true }
+tokio = { workspace = true, features = ["io-util", "net", "rt", "sync", "time", "macros"] }
+tokio-util = { workspace = true, features = ["codec"] }
+tracing = { workspace = true }
+turn-formats = { workspace = true, features = ["framed"] }
+webrtc-proto = { workspace = true }
+yams-diagnostics = { workspace = true, features = ["macros"] }
+yams-net = { workspace = true, features = ["dtls"] }
+
+[target.'cfg(unix)'.dependencies]
+libc = { workspace = true }
+
+[dev-dependencies]
+yams-diagnostics = { workspace = true, features = ["test-support"] }
+tracing-subscriber = { workspace = true }
+tokio = { workspace = true, features = ["test-util"] }

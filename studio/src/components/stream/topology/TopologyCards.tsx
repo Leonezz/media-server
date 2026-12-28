@@ -1,32 +1,6 @@
-import { useLayoutEffect, useRef } from 'react';
 import { Handle, Position, type Node, type NodeProps } from '@xyflow/react';
 import { cn, protocolBadgeStyle } from '@/lib/utils';
-import type { CardNodeData, ColumnRole, MetricCell } from './types';
-
-function useCardSizeObserver(
-  ref: React.RefObject<HTMLDivElement | null>,
-  role: ColumnRole,
-  onMeasure?: (role: ColumnRole, widthPx: number, heightPx: number) => void,
-) {
-  const cbRef = useRef(onMeasure);
-  cbRef.current = onMeasure;
-
-  useLayoutEffect(() => {
-    const el = ref.current;
-    if (!el) return;
-    const report = () => {
-      const w = Math.ceil(el.offsetWidth);
-      const h = Math.ceil(el.offsetHeight);
-      if (w > 0 && h > 0) {
-        cbRef.current?.(role, w, h);
-      }
-    };
-    report();
-    const ro = new ResizeObserver(report);
-    ro.observe(el);
-    return () => ro.disconnect();
-  }, [ref, role]);
-}
+import type { CardNodeData, MetricCell } from './types';
 
 function cellToneClass(tone: MetricCell['tone']): string {
   switch (tone) {
@@ -44,9 +18,6 @@ function cellToneClass(tone: MetricCell['tone']): string {
 }
 
 export function EndpointNodeCard({ data }: NodeProps<Node<CardNodeData>>) {
-  const cardRef = useRef<HTMLDivElement | null>(null);
-  useCardSizeObserver(cardRef, data.columnRole, data.onMeasure);
-
   const borderCol =
     data.status === 'err'
       ? 'border-rose-500'
@@ -58,7 +29,6 @@ export function EndpointNodeCard({ data }: NodeProps<Node<CardNodeData>>) {
 
   return (
     <div
-      ref={cardRef}
       style={{ minWidth: data.minWidthPx }}
       className={cn(
         'w-max rounded-lg bg-[#141418] border p-2.5 text-xs mono-num shadow-md relative',
@@ -124,12 +94,8 @@ export function EndpointNodeCard({ data }: NodeProps<Node<CardNodeData>>) {
 }
 
 export function HubNodeCard({ data }: NodeProps<Node<CardNodeData>>) {
-  const cardRef = useRef<HTMLDivElement | null>(null);
-  useCardSizeObserver(cardRef, data.columnRole, data.onMeasure);
-
   return (
     <div
-      ref={cardRef}
       style={{ minWidth: data.minWidthPx }}
       className={cn(
         'w-max rounded-xl bg-[#16161d] border-2 p-3 text-xs mono-num shadow-lg relative',

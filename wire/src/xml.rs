@@ -292,6 +292,7 @@ impl<'a> XmlReader<'a> {
         &mut self,
         c: &mut impl TextCursor<'a>,
         field: FieldSpec,
+        record_markup: bool,
         mut accept: impl FnMut(usize, Token<'a>) -> Result<Option<T>>,
     ) -> Result<T> {
         // quick-xml has already read a rejected event. Resuming from its next
@@ -314,16 +315,16 @@ impl<'a> XmlReader<'a> {
                 .input
                 .get(start..end)
                 .ok_or_else(|| invalid("invalid token boundary"))?;
-            let value = self
-                .decode_event(c, event, raw)
-                .and_then(|token| match token {
-                    Some(token) => accept(start, token),
-                    None => Ok(None),
-                });
+            let value =
+                self.decode_event(c, event, raw, record_markup)
+                    .and_then(|token| match token {
+                        Some(token) => accept(start, token),
+                        None => Ok(None),
+                    });
             let value = match value {
                 Ok(value) => value,
                 Err(err) => {
-                    c.try_map_str::<(), _, _>(field, raw, |_| Err(err))?;
+                    c.try_map_redacted_str::<(), _>(field, raw, |_| Err(err))?;
                     unreachable!()
                 }
             };
@@ -339,6 +340,7 @@ impl<'a> XmlReader<'a> {
         c: &mut impl TextCursor<'a>,
         event: quick_xml::Result<Event<'a>>,
         raw: &'a str,
+        record_markup: bool,
     ) -> Result<Option<Token<'a>>> {
         let token = || {
             frame!(
@@ -393,15 +395,19 @@ impl<'a> XmlReader<'a> {
                 unescape(raw).ctx(XmlError::Read, |e| token().with_reason(e.diagnostic()))?,
             ),
             Event::Comment(_) => {
-                c.record_str_indexed(self.comment, self.comment_idx, raw);
-                self.comment_idx += 1;
+                if record_markup {
+                    c.record_str_indexed(self.comment, self.comment_idx, raw);
+                    self.comment_idx += 1;
+                }
                 return Ok(None);
             }
             Event::Decl(_) if self.position != 0 => {
                 return Err(invalid("XML declaration must come first"));
             }
             Event::PI(_) | Event::Decl(_) => {
-                c.record_str(self.declaration, raw);
+                if record_markup {
+                    c.record_str(self.declaration, raw);
+                }
                 return Ok(None);
             }
             Event::DocType(_) => return Err(invalid("DOCTYPE is unsupported")),
@@ -416,7 +422,7 @@ impl<'a> XmlReader<'a> {
         c: &mut impl TextCursor<'a>,
         field: FieldSpec,
     ) -> Result<Option<StartTag<'a>>> {
-        self.next(c, field, |_, token| match token {
+        self.next(c, field, true, |_, token| match token {
             Token::Start(tag) => Ok(Some(Some(tag))),
             Token::End | Token::Eof => Ok(Some(None)),
             Token::Text(s) if s.chars().all(xml_space) => Ok(None),
@@ -427,7 +433,7 @@ impl<'a> XmlReader<'a> {
     /// After the root element only XML whitespace, comments and processing
     /// instructions are allowed.
     pub fn finish(&mut self, c: &mut impl TextCursor<'a>, field: FieldSpec) -> Result<()> {
-        self.next(c, field, |_, token| match token {
+        self.next(c, field, true, |_, token| match token {
             Token::Eof => Ok(Some(())),
             Token::Text(s) if s.chars().all(xml_space) => Ok(None),
             _ => Err(invalid("unexpected content after the document element")),
@@ -470,11 +476,21 @@ impl<'a> XmlReader<'a> {
         tag: &StartTag<'a>,
         field: FieldSpec,
     ) -> Result<&'a str> {
+        self.skip_contents(c, tag, field, true)
+    }
+
+    fn skip_contents(
+        &mut self,
+        c: &mut impl TextCursor<'a>,
+        tag: &StartTag<'a>,
+        field: FieldSpec,
+        record_markup: bool,
+    ) -> Result<&'a str> {
         let start = self.current_start(tag)?;
         if !tag.self_closing {
             let depth = self.depth;
             while self.depth >= depth {
-                self.next(c, field, |_, _| Ok(Some(())))?;
+                self.next(c, field, record_markup, |_, _| Ok(Some(())))?;
             }
         }
         Ok(&self.input[start..self.position])
@@ -485,9 +501,18 @@ impl<'a> XmlReader<'a> {
         c: &mut impl TextCursor<'a>,
         field: FieldSpec,
     ) -> Result<(&'a str, String)> {
+        self.text_contents(c, field, true)
+    }
+
+    fn text_contents(
+        &mut self,
+        c: &mut impl TextCursor<'a>,
+        field: FieldSpec,
+        record_markup: bool,
+    ) -> Result<(&'a str, String)> {
         let start = self.position;
         let mut value = String::new();
-        let end = self.next(c, field, |offset, token| match token {
+        let end = self.next(c, field, record_markup, |offset, token| match token {
             Token::Text(text) => {
                 value.push_str(&text);
                 Ok(None)
@@ -499,6 +524,85 @@ impl<'a> XmlReader<'a> {
             self.input[start..end].trim_matches(xml_space),
             value.trim_matches(xml_space).to_owned(),
         ))
+    }
+
+    /// Process just the children of this start tag. An empty element has
+    /// no matching End event, so asking for its first child would read a sibling.
+    pub fn children<C, E>(
+        &mut self,
+        c: &mut C,
+        tag: &StartTag<'a>,
+        field: FieldSpec,
+        mut decode: impl FnMut(&mut C, &mut Self, StartTag<'a>) -> std::result::Result<(), E>,
+    ) -> std::result::Result<(), E>
+    where
+        C: TextCursor<'a>,
+        E: From<XmlError>,
+    {
+        self.current_start(tag).diagnose(XmlError::StartTag)?;
+        if tag.self_closing {
+            return Ok(());
+        }
+        let level = self.depth;
+        while let Some(child) = self.next_child(c, field)? {
+            decode(c, self, child)?;
+            if self.depth != level {
+                return Err(invalid("child parser did not end at its parent").into());
+            }
+        }
+        Ok(())
+    }
+
+    /// Read one scalar for a typed conversion. The raw span is the original
+    /// UTF-8 content, including entity spellings. A self-closing element has
+    /// a zero-width value at the end of its tag.
+    pub fn scalar(
+        &mut self,
+        c: &mut impl TextCursor<'a>,
+        tag: &StartTag<'a>,
+        field: FieldSpec,
+    ) -> Result<(&'a str, String)> {
+        self.current_start(tag)?;
+        if tag.self_closing {
+            return Ok((&self.input[self.position..self.position], String::new()));
+        }
+        self.text_contents(c, field, false)
+    }
+
+    /// Bind a public scalar value to its exact source spelling.
+    pub fn text_field(
+        &mut self,
+        c: &mut impl TextCursor<'a>,
+        tag: &StartTag<'a>,
+        field: FieldSpec,
+    ) -> Result<String> {
+        let (raw, value) = self.scalar(c, tag, field)?;
+        c.record_str(field, raw);
+        Ok(value)
+    }
+
+    /// Retain the original extent of a sensitive scalar without a text preview.
+    pub fn redacted_field(
+        &mut self,
+        c: &mut impl TextCursor<'a>,
+        tag: &StartTag<'a>,
+        field: FieldSpec,
+    ) -> Result<String> {
+        let (raw, value) = self.scalar(c, tag, field)?;
+        c.try_map_redacted_str(field, raw, |_| Ok(value))
+    }
+
+    /// Validate the whole extension and record a single bounded scope. Do
+    /// not copy the opaque contents or duplicate trivia in the parent.
+    pub fn extension(
+        &mut self,
+        c: &mut impl TextCursor<'a>,
+        tag: StartTag<'a>,
+        field: FieldSpec,
+    ) -> Result<()> {
+        self.element(c, field, None, tag, |c, xml, tag| {
+            xml.skip_contents(c, &tag, field, false).map(drop)
+        })
     }
 
     /// The end of the element is known only after decoding its children. Record it
@@ -530,7 +634,8 @@ mod tests {
     use crate::{PlainTextReader, WireSchema};
 
     #[derive(WireSchema)]
-    #[wire_transient(token)]
+    #[wire(local, doc = "XML cursor test input.")]
+    #[wire_transient(token, local, doc = "Original XML token.")]
     struct XmlTest {}
 
     #[test]
