@@ -528,6 +528,55 @@ mod tests {
     use crate::{FrameId, formats::MP4, ingest::ingest_source};
 
     #[test]
+    fn hevc_pairing_survives_reindexing_after_propagated_damage() {
+        let bytes = include_bytes!("../../decode/tests/field-dual.mp4");
+        let source = ByteSource::from_bytes("fields.mp4", bytes.as_slice().into());
+        let mut draft = ingest_source(&source, MP4).unwrap();
+        // Use the second track's header slot for a damaged key before a
+        // non-sync IRAP on the first track. The coded sequence can restart
+        // even though the container doesn't announce another sync sample.
+        draft.frames[1].track_id = draft.frames[2].track_id;
+        draft.frames[1].kind = crate::FrameKind::VideoKey;
+        draft.frames[1].is_corrupted = true;
+        draft.frames[1].sub_units = Default::default();
+        draft.frames[2].kind = crate::FrameKind::VideoDelta;
+        let mut builder = SessionBuilder::new(MP4, SessionOrigin::Recording);
+        let once = SessionBuilder::new(MP4, SessionOrigin::Recording)
+            .finish(source.clone(), draft.clone())
+            .unwrap();
+        let first = builder
+            .snapshot_appended(source.clone(), &mut draft)
+            .unwrap();
+        let second = FrameId(4);
+        assert!(first.frames[4].is_error_propagated);
+        assert!(first.presentation().field_pair(second).is_some());
+        assert_eq!(first.presentation().has_display(second), Some(false));
+        builder.mark_prefix_changed();
+        let linked = builder.snapshot_final(source.clone(), &mut draft).unwrap();
+        builder.reset_diagnostics();
+        let replayed = builder.snapshot_final(source, &mut draft).unwrap();
+        for after in [&linked, &replayed] {
+            for frame in once.frames.iter() {
+                let id = frame.id;
+                assert_eq!(
+                    after.presentation().field_pair(id),
+                    once.presentation().field_pair(id),
+                    "{id:?}"
+                );
+                assert_eq!(
+                    after.presentation().has_display(id),
+                    once.presentation().has_display(id),
+                    "{id:?}"
+                );
+                assert_eq!(
+                    after.frame(id).unwrap().is_error_propagated,
+                    frame.is_error_propagated
+                );
+            }
+        }
+    }
+
+    #[test]
     fn hevc_releasing_a_pending_field_republishes_silent_damage_on_another_track() {
         // field-tff.mp4 remuxed with -map 0:v -map 0:v -c copy -tag:v hvc1
         // -t 0.08 -use_editlist 0 -video_track_timescale 24000.

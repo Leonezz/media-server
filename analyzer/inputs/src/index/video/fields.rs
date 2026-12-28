@@ -43,7 +43,6 @@ fn layout(record: RecordContext<'_>, parameters: Option<&ParameterTimeline>) -> 
     let frame = record.frame;
     if !record.sample
         || frame.is_corrupted
-        || frame.is_error_propagated
         || !matches!(frame.kind, FrameKind::VideoKey | FrameKind::VideoDelta)
         || record.description.is_some_and(|d| !d.supported)
     {
@@ -182,13 +181,7 @@ impl Pending {
             graph.extend(self.action, slice);
         }
         graph.no_display(second);
-        // A container can suppress presentation while retaining the picture
-        // and its two sets of original slice locations.
-        let visible = graph.has_display(first) != Some(false);
         graph.complete(self.action, None, true);
-        if !visible {
-            graph.suppress_output(first);
-        }
         if self.frame.kind == FrameKind::VideoKey && self.header.idr_pic_id.is_some() {
             graph.set_restart(first, Restart::Candidate);
             return Some(first);
@@ -231,7 +224,6 @@ impl Fields {
             && !record.sample
             && frame.sub_units.is_empty()
             && !frame.is_corrupted
-            && !frame.is_error_propagated
             && record.description.is_some_and(|d| d.supported && d.in_band)
         {
             return None;
@@ -431,6 +423,17 @@ mod tests {
         assert_unpaired(&old, &before);
         index.finish(&mut graph);
         assert!(lists(&index).failure(first).is_none());
+    }
+
+    #[test]
+    fn a_previous_diagnosis_does_not_split_an_intact_avc_pair() {
+        let (s, mut index, mut graph) = pending();
+        let mut second = s.frame(FrameId(2)).unwrap().clone();
+        second.is_error_propagated = true;
+        let result = index.observe(record(&s, &second), &mut graph).unwrap();
+        assert_eq!(result.recovered_key, Some(FrameId(1)));
+        assert_eq!(graph.continuation_of(&second), Some(FrameId(1)));
+        assert!(lists(&index).picture(FrameId(1)).unwrap().field_pair());
     }
 
     #[test]
