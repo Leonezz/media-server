@@ -497,18 +497,19 @@ mod tests {
         assert_eq!(full.nodes[0].operations[0].edges.len(), MAX_INPUT_READS);
     }
 
-    #[test]
-    fn compound_av2_budgets_both_footprints_and_rejects_incomplete_pairs() {
-        use analyzer_playback::dependencies::{
-            ReadRole,
-            native::{Blend, MAX_INPUT_READS},
-        };
-        let bytes = include_bytes!("../../../../codec/av2/tests/data/avm-average-420-10.obu");
-        let mut s = Inputs::from_source(
-            ByteSource::from_bytes("average.obu", bytes.as_slice().into()),
-            AV2_OBU,
-        )
-        .unwrap();
+    fn compound_av2(
+        masked: bool,
+        visible: (u32, u32),
+    ) -> (AnalysisSession, Request<'static>, DecodedVideoFrame) {
+        let mut bytes =
+            include_bytes!("../../../../codec/av2/tests/data/avm-average-420-10.obu").to_vec();
+        if masked {
+            // Sequence header enable_imp_msk_bld, media bit 154.
+            assert_eq!(bytes[19] & 0x20, 0);
+            bytes[19] |= 0x20;
+        }
+        let s = Inputs::from_source(ByteSource::from_bytes("average.obu", bytes.into()), AV2_OBU)
+            .unwrap();
         let picture = PictureId(4);
         let index = s.presentation();
         let record = index
@@ -527,10 +528,127 @@ mod tests {
             picture,
             component: Component::Y,
             positions: Positions::Lock {
-                visible: (0, 0),
+                visible,
                 display: None,
             },
         };
+        (s, request, frame)
+    }
+
+    #[test]
+    fn av2_zero_mask_preserves_the_kernel_without_claiming_a_probe() {
+        use analyzer_playback::dependencies::{
+            ReadRole,
+            native::{Blend, Contribution, MAX_INPUT_READS},
+        };
+        let (s, request, frame) = compound_av2(true, (0, 2));
+        let limits = Limits {
+            depth: 1,
+            probes: 2,
+            ..Limits::default()
+        };
+        let graph = trace_native(
+            &s,
+            request,
+            &frame,
+            limits,
+            |s, q, stop| {
+                if let Positions::Coded(points) = q.positions {
+                    // The one remaining recursive probe belongs to the second
+                    // input, even though the first input was read in full.
+                    assert_eq!(q.picture, PictureId(2));
+                    assert_eq!(points.len(), 1);
+                }
+                native_samples(s, q, stop)
+            },
+            || false,
+        )
+        .unwrap();
+        let root = &graph.nodes[0];
+        assert_eq!(root.value, 724);
+        assert!(matches!(root.blend, Some(Blend::ImplicitMask)));
+        let first = &root.operations[0].edges;
+        let second = &root.operations[1].edges;
+        assert_eq!(
+            (first.len(), second.len()),
+            (MAX_INPUT_READS, MAX_INPUT_READS)
+        );
+        assert!(first.iter().all(|e| e.link == Link::LoadedOnly));
+        assert!(
+            first
+                .iter()
+                .any(|e| matches!(e.read.role, ReadRole::Fir(_)))
+        );
+        assert!(first.iter().any(|e| e.read.extended_from.is_some()));
+        assert!(second.iter().any(|e| e.link == Link::Unverified));
+        assert!(second.iter().any(|e| e.link == Link::ProbeLimit));
+        let sample = native_samples(&s, request, &mut || false)
+            .unwrap()
+            .remove(0)
+            .unwrap();
+        let reject = |edit: fn(&mut Contribution)| {
+            let mut invalid = sample.clone();
+            let Sources::Average(pair) = &mut invalid.sources else {
+                panic!()
+            };
+            edit(&mut pair[0]);
+            assert!(matches!(
+                Graph::from_native(&s, request, &frame, invalid, limits),
+                Err(DependencyError::Region {
+                    reason: Link::InputMismatch,
+                    ..
+                })
+            ));
+        };
+        reject(|leg| leg.reads[0].extended_from = None);
+        reject(|leg| {
+            leg.reads.pop();
+        });
+        reject(|leg| {
+            let Operation::Av2CompoundTranslation { implicit_mask, .. } = &mut leg.operation else {
+                panic!()
+            };
+            *implicit_mask = None;
+        });
+        reject(|leg| {
+            let Operation::Av2CompoundTranslation {
+                implicit_mask: Some(mask),
+                ..
+            } = &mut leg.operation
+            else {
+                panic!()
+            };
+            mask.weight = 1;
+        });
+        // Zero stays zero under any denominator. A matching output
+        // cannot make inconsistent mask metadata valid.
+        reject(|leg| {
+            let Operation::Av2CompoundTranslation {
+                implicit_mask: Some(mask),
+                ..
+            } = &mut leg.operation
+            else {
+                panic!()
+            };
+            mask.denominator = 1;
+        });
+        let bounded = Limits {
+            bytes: graph.json().unwrap().len() * 3 / 4,
+            ..limits
+        };
+        assert!(matches!(
+            Graph::from_native(&s, request, &frame, sample, bounded),
+            Err(DependencyError::ByteLimit { .. })
+        ));
+    }
+
+    #[test]
+    fn compound_av2_budgets_both_footprints_and_rejects_incomplete_pairs() {
+        use analyzer_playback::dependencies::{
+            ReadRole,
+            native::{Blend, MAX_INPUT_READS},
+        };
+        let (mut s, request, frame) = compound_av2(false, (0, 0));
         let trace = |limits| trace_native(&s, request, &frame, limits, native_samples, || false);
         let limits = Limits {
             depth: 1,
@@ -655,7 +773,29 @@ mod tests {
         };
         let inputs = native_samples(&s, request, &mut || false).unwrap();
         assert!(matches!(inputs[1], Err(Link::OutsideCrop)));
-        assert!(matches!(inputs[3], Err(Link::Unverified)));
+        // AVM 1.0.0 AV2_GET_REFERENCE after IVF record 1. The mask
+        // keeps both a hidden key picture and a later deferred producer.
+        let masked = inputs[3].as_ref().unwrap();
+        assert_eq!((masked.coded, masked.value), ((0, 64), 44));
+        let Sources::Average(pair) = &masked.sources else {
+            panic!()
+        };
+        for (i, source, slot, y, value) in [(0, 0, 0, 80, 72), (1, 4, 3, 48, 15)] {
+            let input = &pair[i];
+            assert_eq!(input.reference, PictureId(source));
+            let Operation::Av2CompoundTranslation {
+                implicit_mask: Some(mask),
+                prediction,
+                ..
+            } = input.operation
+            else {
+                panic!()
+            };
+            assert_eq!((mask.weight, mask.denominator), (1, 2));
+            assert_eq!(prediction.slot, slot);
+            assert_eq!(prediction.source_unit, producer(input.reference).units[0]);
+            assert_eq!((input.reads[0].at, input.reads[0].value), ((0, y), value));
+        }
         for (index, id, at, value) in [
             (0, 4, (16, 16), 156),
             (2, 3, (64, 16), 100),

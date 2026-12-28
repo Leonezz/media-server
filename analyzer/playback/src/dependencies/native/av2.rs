@@ -1,6 +1,6 @@
 //! Validate the projected AV2 geometry without reproducing the decoder's
 //! filter tables. Only the backend chooses the actual per-block filter.
-use super::{Point, ReadRole, SampleRead, SubUnitId};
+use super::{Blend, Point, ReadRole, SampleRead, SubUnitId};
 use serde::Serialize;
 
 /// Resolved AV2 interpolation filter (§§5.20.7, 7.13.3.18).
@@ -15,6 +15,17 @@ pub enum Av2Filter {
 
 impl Av2Filter {
     pub const ALL: [Self; 4] = [Self::Regular, Self::Smooth, Self::Sharp, Self::Bilinear];
+}
+
+/// Effective weight of one input for AV2 §7.13.3.14 implicit mask blending.
+#[derive(Clone, Copy, Debug, Serialize)]
+pub struct Av2ImplicitMask {
+    pub weight: u8,
+    pub denominator: u8,
+}
+
+impl Av2ImplicitMask {
+    pub const DENOMINATOR: u8 = 2;
 }
 
 /// A single filtered prediction or one unrounded input of a compound prediction.
@@ -47,24 +58,65 @@ impl Av2SamplePrediction {
     // AV2 §7.13.3.16 for compound inputs at the supported 8 and 10 bits.
     pub(super) const COMPOUND_BITS: u8 = 4;
 
+    fn start(&self, coded: Point, axes: [u8; 2]) -> [i64; 2] {
+        std::array::from_fn(|i| {
+            i64::from([coded.0, coded.1][i])
+                + i64::from(self.delta[i].div_euclid(i32::from(axes[i])))
+        })
+    }
+
     /// AV2 §7.13.3.14. Check that the reported pair is consistent with
     /// the verified output. The outer rounding intervals include clipping.
-    pub(super) fn matches_average(&self, other: &Self, bit_depth: u8, value: u16) -> bool {
+    pub(super) fn compound_blend(
+        &self,
+        other: &Self,
+        masks: [Option<Av2ImplicitMask>; 2],
+        coded: Point,
+        axes: [u8; 2],
+        bit_depth: u8,
+        value: u16,
+    ) -> Option<Blend> {
         if !matches!(bit_depth, 8 | 10)
             || (self.ref_idx == other.ref_idx && self.slot != other.slot)
             || (self.slot == other.slot && self.source_unit != other.source_unit)
             || self.reference_extent != other.reference_extent
             || self.filter.zip(other.filter).is_some_and(|(x, y)| x != y)
         {
-            return false;
+            return None;
         }
+        let (blend, weights) = match masks {
+            [None, None] => (Blend::EqualAverage, [1, 1]),
+            [Some(a), Some(b)]
+                if a.denominator == Av2ImplicitMask::DENOMINATOR
+                    && b.denominator == Av2ImplicitMask::DENOMINATOR =>
+            {
+                // The border test uses the integer anchor before FIR
+                // support and edge extension, even for a zero-weight input.
+                let on_screen = |p: &Self| {
+                    let start = p.start(coded, axes);
+                    (0..2).all(|i| (0..i64::from(p.reference_extent[i])).contains(&start[i]))
+                };
+                let visible = [on_screen(self), on_screen(other)];
+                let weights = [a.weight, b.weight];
+                match weights {
+                    [0, 2] if visible == [false, true] => {}
+                    [2, 0] if visible == [true, false] => {}
+                    [1, 1] if visible[0] == visible[1] => {}
+                    _ => return None,
+                }
+                (Blend::ImplicitMask, weights)
+            }
+            _ => return None,
+        };
         let max = (1u16 << bit_depth) - 1;
         let half = 1i64 << Self::COMPOUND_BITS;
         let center = i64::from(value) * 2 * half;
-        let sum = i64::from(self.interpolated) + i64::from(other.interpolated);
-        value <= max
+        let sum = i64::from(self.interpolated) * i64::from(weights[0])
+            + i64::from(other.interpolated) * i64::from(weights[1]);
+        (value <= max
             && (value == 0 || sum >= center - half)
-            && (value == max || sum < center + half)
+            && (value == max || sum < center + half))
+            .then_some(blend)
     }
 
     pub(super) fn matches(
@@ -89,16 +141,15 @@ impl Av2SamplePrediction {
         if reads.len() != w * h {
             return false;
         }
-        let mut origin = [i64::from(coded.0), i64::from(coded.1)];
+        let mut origin = self.start(coded, axes);
         for i in 0..2 {
             let units = i32::from(axes[i]);
             let phase = self.delta[i].rem_euclid(units) * 16 / units;
             if phase != i32::from(self.phase_16[i])
-                || origin[i] >= i64::from(self.reference_extent[i])
+                || [coded.0, coded.1][i] >= self.reference_extent[i]
             {
                 return false;
             }
-            origin[i] += i64::from(self.delta[i].div_euclid(units));
             if phase != 0 && span == 8 {
                 origin[i] -= 3;
             }

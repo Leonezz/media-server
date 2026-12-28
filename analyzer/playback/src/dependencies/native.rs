@@ -7,7 +7,7 @@ use analyzer_core::{
 use serde::Serialize;
 
 mod av2;
-pub use av2::{Av2Filter, Av2SamplePrediction};
+pub use av2::{Av2Filter, Av2ImplicitMask, Av2SamplePrediction};
 
 /// Maximum logical samples in one separable prediction kernel.
 pub const MAX_INPUT_READS: usize = 64;
@@ -58,6 +58,8 @@ pub struct Sample {
 #[derive(Clone, Debug)]
 pub enum Sources {
     Single(Contribution),
+    /// Two inputs for H.266 bi-prediction or AV2 COMPOUND_AVERAGE,
+    /// including an implicit border mask selected on the traced plane.
     Average([Contribution; 2]),
 }
 
@@ -102,6 +104,8 @@ pub enum Operation {
         /// Ordered AV2 RefFrame index, distinct from the local ref_idx and DPB slot.
         ref_list: u8,
         fractional_bits: u8,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        implicit_mask: Option<Av2ImplicitMask>,
         #[serde(flatten)]
         prediction: Av2SamplePrediction,
     },
@@ -145,6 +149,8 @@ pub struct Input {
 pub enum Blend {
     /// AV2 §7.13.3.14, two equal weights before final rounding and clipping.
     EqualAverage,
+    /// AV2 §7.13.3.14. The effective weights can also be equal.
+    ImplicitMask,
     /// H.266 §8.5.6.6.2 (980), applied before rounding and clipping.
     BidirectionalAverage,
 }
@@ -213,6 +219,10 @@ impl Node {
         {
             return Err(Link::InputMismatch);
         }
+        let av2_axes = || {
+            Av2Translation::component_denominators(sample.layout, address.component)
+                .ok_or(Link::InputMismatch)
+        };
         let input = |leg: Contribution| {
             let source = producer(leg.reference)?;
             if leg.reference >= address.picture
@@ -256,8 +266,7 @@ impl Node {
                 ..
             } = leg.operation
             {
-                let axes = Av2Translation::component_denominators(sample.layout, address.component)
-                    .ok_or(Link::InputMismatch)?;
+                let axes = av2_axes()?;
                 if source.units.first() != Some(&source_unit)
                     || component_denominators != (address.component != Component::Y).then_some(axes)
                     || !matches!(sample.bit_depth, 8 | 10)
@@ -286,11 +295,20 @@ impl Node {
                     _ => return Err(Link::InputMismatch),
                 }
             }
+            // A zero mask weight suppresses the entire input only after
+            // interpolation. Keep its original tap roles and coefficients.
+            let excluded = matches!(
+                leg.operation,
+                Operation::Av2CompoundTranslation {
+                    implicit_mask: Some(Av2ImplicitMask { weight: 0, .. }),
+                    ..
+                }
+            );
             let edges = leg
                 .reads
                 .into_iter()
                 .map(|read| Edge {
-                    link: if read.role == ReadRole::LoadedOnly {
+                    link: if excluded || read.role == ReadRole::LoadedOnly {
                         Link::LoadedOnly
                     } else {
                         Link::DepthLimit
@@ -319,11 +337,13 @@ impl Node {
                 let (
                     Operation::Av2CompoundTranslation {
                         ref_list: 0,
+                        implicit_mask: first,
                         prediction: x,
                         ..
                     },
                     Operation::Av2CompoundTranslation {
                         ref_list: 1,
+                        implicit_mask: second,
                         prediction: y,
                         ..
                     },
@@ -331,10 +351,17 @@ impl Node {
                 else {
                     return Err(Link::InputMismatch);
                 };
-                if !x.matches_average(&y, sample.bit_depth, sample.value) {
-                    return Err(Link::InputMismatch);
-                }
-                (Some(Blend::EqualAverage), vec![input(a)?, input(b)?])
+                let blend = x
+                    .compound_blend(
+                        &y,
+                        [first, second],
+                        sample.coded,
+                        av2_axes()?,
+                        sample.bit_depth,
+                        sample.value,
+                    )
+                    .ok_or(Link::InputMismatch)?;
+                (Some(blend), vec![input(a)?, input(b)?])
             }
             Sources::Average([a, b]) => {
                 let (l0, l1) = match (a.operation, b.operation) {

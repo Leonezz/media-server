@@ -11,14 +11,16 @@ use analyzer_playback::{
     dependencies::{
         Link, MAX_PROBES, Point, ReadRole, SampleRead,
         native::{
-            Av2Filter, Av2SamplePrediction, Contribution, MAX_INPUT_READS, Operation, Positions,
-            Request, Sample, Samples, Sources,
+            Av2Filter, Av2ImplicitMask, Av2SamplePrediction, Contribution, MAX_INPUT_READS,
+            Operation, Positions, Request, Sample, Samples, Sources,
         },
     },
     model::{Av2Translation, BlockRect},
     reconstruction::Component,
 };
-use codec_av2::decode::block_map::{FilterMode, PreparedSample, SamplePlan, SampleTap};
+use codec_av2::decode::block_map::{
+    CompoundBlend, FilterMode, PreparedSample, SamplePlan, SampleTap,
+};
 
 use super::{
     Av2, Av2Render, DecodePurpose, FrameSyntax, PictureTarget, Selection, av2_blocks,
@@ -212,7 +214,7 @@ impl<T> Probe<T> {
         coded: Point,
         bit_depth: u8,
         layout: PlaneLayout,
-        average: fn(T, T) -> Option<u16>,
+        combine: fn(T, T) -> Option<u16>,
     ) -> Result<Sample, Link> {
         let [l0, l1] = self.legs;
         let (sources, predicted) = match (l0.transpose()?, l1.transpose()?) {
@@ -221,7 +223,7 @@ impl<T> Probe<T> {
             }
             (Some(Leg::Average(a, x)), Some(Leg::Average(b, y))) => (
                 Sources::Average([a, b]),
-                average(x, y).ok_or(Link::InputMismatch)?,
+                combine(x, y).ok_or(Link::InputMismatch)?,
             ),
             _ => return Err(Link::InputMismatch),
         };
@@ -323,10 +325,17 @@ impl Av2Read {
             reference_extent: plan.reference_extent(),
             interpolated,
         };
-        if let Some(ref_list) = plan.average_input() {
+        if let Some((ref_list, blend)) = plan.compound_input() {
             let prepared = plan.prepare(read).ok_or(failure)?;
             let operation = Operation::Av2CompoundTranslation {
                 ref_list,
+                implicit_mask: match blend {
+                    CompoundBlend::EqualAverage => None,
+                    CompoundBlend::ImplicitMask { weight } => Some(Av2ImplicitMask {
+                        weight,
+                        denominator: Av2ImplicitMask::DENOMINATOR,
+                    }),
+                },
                 fractional_bits: prepared.fractional_bits(),
                 prediction: prediction(prepared.interpolated()),
             };
@@ -470,6 +479,6 @@ fn av2_samples(
     Ok(probes
         .into_iter()
         .zip(points.iter().copied())
-        .map(|(probe, coded)| probe?.finish(coded, bit_depth, layout, PreparedSample::average))
+        .map(|(probe, coded)| probe?.finish(coded, bit_depth, layout, PreparedSample::combine))
         .collect())
 }

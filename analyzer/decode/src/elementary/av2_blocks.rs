@@ -205,7 +205,7 @@ impl Observation {
         if let Some((block, plan)) = self.map.sample_at(plane, x, y) {
             return Some((self.project(block)?, plan, None));
         }
-        let (block, [a, b]) = self.map.average_at(plane, x, y)?;
+        let (block, [a, b]) = self.map.compound_at(plane, x, y)?;
         Some((self.project(block)?, a, Some(b)))
     }
 

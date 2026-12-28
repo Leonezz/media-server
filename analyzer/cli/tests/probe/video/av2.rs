@@ -497,8 +497,10 @@ fn compound_recursion_keeps_the_second_path_when_the_first_stops() {
 }
 
 #[test]
-fn implicit_mask_rejects_a_coincident_pixel_but_keeps_the_interior_average() {
+fn implicit_mask_keeps_the_actual_blend_even_when_an_average_would_match() {
     // AV2 §7.13.3.14. Set only enable_imp_msk_bld (media bit 154).
+    // AVM 1.0.0 rawvideo with the same settings as AVERAGE, SHA-256
+    // b90f1520516efd78960821a0d062c69c18def83a23177b2940b764c5ef5bc085.
     // AVM display 3 Y(0,0) remains 780 despite using the mask. Y(4,4)
     // in the same leaf changes from 652 to 661.
     let mut data = std::fs::read(AVERAGE).unwrap();
@@ -517,24 +519,67 @@ fn implicit_mask_rejects_a_coincident_pixel_but_keeps_the_interior_average() {
     assert_eq!(before["data"]["av2_block"], after["data"]["av2_block"]);
     assert_eq!(pixel(AVERAGE, "4,4")["data"]["samples"]["y"], 652);
     assert_eq!(pixel(masked, "4,4")["data"]["samples"]["y"], 661);
-    let rejected = probe(
-        &[
+    // Picture 3 uses integer Y and fractional Cb/Cr. Picture 4 uses
+    // two 64-tap predictors. Positions are visible luma coordinates.
+    for (picture, xy, component, first, values, expected, count) in [
+        ("3", "1,1", "y", 0, [11312, 11088], 693, 1),
+        ("3", "0,2", "y", 2, [11296, 11424], 706, 1),
+        ("3", "1,2", "y", 1, [11312, 11424], 711, 1),
+        ("3", "2,0", "cb", 0, [13982, 12832], 802, 8),
+        ("3", "0,2", "cr", 2, [12239, 12998], 765, 8),
+        ("4", "0,0", "y", 1, [13418, 11548], 780, 64),
+        ("4", "0,2", "y", 0, [13675, 11583], 724, 64),
+        ("4", "2,0", "cr", 2, [7199, 8354], 450, 64),
+    ] {
+        let result = report(&[
             "video",
             "trace",
             masked,
             "--picture",
-            "4",
+            picture,
             "--xy",
-            "0,0",
-            "--format",
-            "json",
-        ],
-        4,
-    );
-    assert!(rejected.is_empty());
+            xy,
+            "--component",
+            component,
+            "--require-complete",
+        ]);
+        let node = &result["data"]["graph"]["nodes"][0];
+        assert_eq!(node["value"], expected);
+        assert_eq!(node["blend"], "implicit_mask");
+        for i in [0, 1] {
+            let op = &node["operations"][i];
+            let weight = [first, 2 - first][i];
+            assert_eq!(op["operation"], "av2_compound_translation");
+            assert_eq!(op["ref_list"], i);
+            assert_eq!(op["interpolated"], values[i]);
+            assert_eq!(op["fractional_bits"], 4);
+            assert_eq!(
+                op["implicit_mask"],
+                json!({"weight":weight,"denominator":2})
+            );
+            let edges = op["edges"].as_array().unwrap();
+            assert_eq!(edges.len(), count);
+            assert!(edges.iter().any(|e| e["role"] != "loaded_only"));
+            for edge in edges {
+                let loaded = weight == 0 || edge["role"] == "loaded_only";
+                assert_eq!(
+                    edge["link"],
+                    if loaded {
+                        "loaded_only"
+                    } else {
+                        "depth_limit_reached"
+                    }
+                );
+            }
+            if weight == 0 {
+                assert!(edges.iter().any(|e| e.get("extended_from").is_some()));
+            }
+        }
+    }
     let accepted = report(&["video", "trace", masked, "--picture", "2", "--xy", "32,9"]);
     let node = &accepted["data"]["graph"]["nodes"][0];
     assert_eq!(node["blend"], "equal_average");
+    assert!(node["operations"][0].get("implicit_mask").is_none());
     assert_eq!(node["value"], 607);
 }
 
