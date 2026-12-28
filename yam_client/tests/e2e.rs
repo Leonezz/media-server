@@ -2032,11 +2032,18 @@ async fn short_video_only_av2_files_publish_over_cmaf_before_eof() {
     let srv = TestServer::start().await;
     let av02 = dir.path().join("source.ivf");
     std::fs::write(&av02, local_ivf::key_sequence(SAMPLES as u32)).unwrap();
-    for (stream, input) in [("push", mp4), ("pipe", fmp4), ("ivf", av02)] {
+    let timed = dir.path().join("timed.ivf");
+    std::fs::write(&timed, local_ivf::fractional_keys(SAMPLES as u32)).unwrap();
+    for (stream, input) in [
+        ("push", mp4),
+        ("pipe", fmp4),
+        ("ivf", av02),
+        ("timed", timed),
+    ] {
         let ingest = format!("{}/cmaf/v1/live/{stream}", srv.http_base());
         let input = input.to_str().unwrap();
         let cli = match stream {
-            "ivf" => ClientCli::try_parse_from([
+            "ivf" | "timed" => ClientCli::try_parse_from([
                 "yam_client",
                 "push",
                 &ingest,
@@ -2047,7 +2054,7 @@ async fn short_video_only_av2_files_publish_over_cmaf_before_eof() {
                 "--input",
                 input,
                 "--ivf-pts-as-dts",
-                "1",
+                if stream == "timed" { "1224" } else { "1" },
             ]),
             "push" => ClientCli::try_parse_from([
                 "yam_client",
@@ -2112,7 +2119,7 @@ async fn short_video_only_av2_files_publish_over_cmaf_before_eof() {
         .unwrap();
         let source = sent.source.detail.unwrap();
         assert_eq!(source["video_codec"], "AV2");
-        if stream == "ivf" {
+        if matches!(stream, "ivf" | "timed") {
             assert_eq!(source["ivf_pts_as_dts"], true);
         } else {
             assert_eq!(source["is_fragmented"], stream == "pipe");

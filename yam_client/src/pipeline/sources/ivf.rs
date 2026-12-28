@@ -102,7 +102,7 @@ pub(super) async fn spawn_ivf_source(
             if !matches!(plan, IvfInput::Inspect(_)) {
                 source.prepare_clock(loop_input, &stop)?;
             }
-            let Some((span, count)) = source.pass(0, &stop, |frame| {
+            let Some((span, count)) = source.pass(0, loop_input, &stop, |frame| {
                 if recording {
                     crate::pipeline::output::check_recording_frame(&frame)?;
                 }
@@ -149,7 +149,9 @@ pub(super) async fn spawn_ivf_source(
     let mut handle = spawn_reader(input, pace, cancel, 1, move |tx, stop| {
         let mut offset = 0;
         while !stop.is_cancelled() {
-            let pass = source.pass(offset, &stop, |frame| Ok(tx.blocking_send(frame).is_ok()))?;
+            let pass = source.pass(offset, loop_input, &stop, |frame| {
+                Ok(tx.blocking_send(frame).is_ok())
+            })?;
             if pass.is_none() || !loop_input {
                 break;
             }
@@ -301,6 +303,7 @@ impl IvfFile {
     fn pass(
         &mut self,
         offset_ticks: u64,
+        looping: bool,
         stop: &CancellationToken,
         mut emit: impl FnMut(MediaFrame) -> ClientResult<bool>,
     ) -> ClientResult<Option<(u64, u64)>> {
@@ -348,7 +351,7 @@ impl IvfFile {
                 })?;
                 if let Some(unit) = unit {
                     let start = previous.ok_or_else(|| invalid("unexpected AV2 IVF unit"))?;
-                    if !pictures.send(self, unit, start, pts, &mut emit)? {
+                    if !pictures.send(self, unit, start, Boundary::NextPicture(pts), &mut emit)? {
                         return Ok(None);
                     }
                 }
@@ -378,7 +381,12 @@ impl IvfFile {
         let end = last
             .checked_add(self.last_duration.get())
             .ok_or_else(clock_error)?;
-        if !pictures.send(self, unit, last, end, &mut emit)? {
+        let boundary = if looping {
+            Boundary::NextPicture(end)
+        } else {
+            Boundary::EndOfFile(end)
+        };
+        if !pictures.send(self, unit, last, boundary, &mut emit)? {
             return Ok(None);
         }
         if !pictures.order.finish().is_empty() {
@@ -398,6 +406,13 @@ impl IvfFile {
     }
 }
 
+// AV2 §6.4.12 constrains the distance to the next displayed picture.
+// A user-supplied tail defines that distance only when playback repeats.
+enum Boundary {
+    NextPicture(u64),
+    EndOfFile(u64),
+}
+
 #[derive(Default)]
 struct Pictures {
     order: Av2OutputOrder<()>,
@@ -410,7 +425,7 @@ impl Pictures {
         source: &IvfFile,
         unit: Av2TemporalUnit,
         start: u64,
-        end: u64,
+        boundary: Boundary,
         emit: &mut impl FnMut(MediaFrame) -> ClientResult<bool>,
     ) -> ClientResult<bool> {
         let [picture] = unit.frames() else {
@@ -455,12 +470,18 @@ impl Pictures {
                 "cannot override the AV2 decoder model with IVF PTS",
             ));
         }
-        if let Some(timing) = config
-            .content_interpretation()
-            .and_then(|ci| ci.timing_info)
-        {
-            validate_interval(source.base, end - start, timing)?;
-        }
+        let end = match boundary {
+            Boundary::NextPicture(next) => {
+                if let Some(timing) = config
+                    .content_interpretation()
+                    .and_then(|ci| ci.timing_info)
+                {
+                    validate_interval(source.base, next - start, timing)?;
+                }
+                next
+            }
+            Boundary::EndOfFile(end) => end,
+        };
         let (dts, duration) = if let Some(clock) = source.clock {
             clock.interval(start, end)?
         } else {
@@ -602,7 +623,7 @@ mod tests {
         ] {
             let mut configured = false;
             let (span, count) = source
-                .pass(offset, &CancellationToken::new(), |frame| {
+                .pass(offset, true, &CancellationToken::new(), |frame| {
                     match frame {
                         MediaFrame::VideoConfig { timestamp_nano, .. } => {
                             assert_eq!(timestamp_nano, start);

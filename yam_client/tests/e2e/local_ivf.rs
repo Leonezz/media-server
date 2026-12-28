@@ -52,6 +52,38 @@ pub(super) fn key_sequence(count: u32) -> Vec<u8> {
     pack(&header, &keys)
 }
 
+pub(super) fn fractional_keys(count: u32) -> Vec<u8> {
+    use codec_av2::obu::{Av2Obu, Av2ObuHeader, Av2ObuType};
+
+    // AV2 §6.4.12. Two display ticks of 1001/48000 s per picture.
+    let ci = Av2Obu::try_new(
+        Av2ObuHeader::new(Av2ObuType::ContentInterpretation),
+        Bytes::from_static(&[4, 0, 0, 3, 0xe9, 0, 0, 0xbb, 0x80, 0xa4]),
+    )
+    .unwrap();
+    let (mut header, frames) = unpack(include_bytes!("../../../analyzer/inputs/tests/svt-av2.ivf"));
+    let mut reader = ByteReader::from_slice(&frames[0].payload);
+    let mut payload = Vec::new();
+    while !reader.is_empty() {
+        let obu = Av2Obu::decode(&mut reader).unwrap();
+        payload.extend(obu.encode_to_vec().unwrap());
+        if obu.sequence_header().is_some() {
+            payload.extend(ci.encode_to_vec().unwrap());
+        }
+    }
+    let payload = Bytes::from(payload);
+    header.frame_count = count;
+    header.timebase_numerator = 1;
+    header.timebase_denominator = 72_000;
+    let keys = (0..count)
+        .map(|i| IvfFrame {
+            timestamp: 8 + u64::from(i) * 3003,
+            payload: payload.clone(),
+        })
+        .collect::<Vec<_>>();
+    pack(&header, &keys)
+}
+
 async fn pipe(input: &Path, output: &Path, options: &[&str]) -> ClientResult<PipelineReport> {
     let cli = ClientCli::try_parse_from(
         [
@@ -254,6 +286,33 @@ async fn ivf_loop_checks_every_reachable_phase_before_starting_any_sink() {
                 (1, 6, 1)
             ]
         );
+    }
+}
+
+#[tokio::test]
+async fn fixed_interval_applies_to_the_loop_seam_and_not_to_the_end_of_a_file() {
+    let dir = tempfile::tempdir().unwrap();
+    let input = dir.path().join("fixed.ivf");
+    fs::write(&input, fractional_keys(3)).unwrap();
+    let short = ["--in-format", "ivf", "--ivf-pts-as-dts", "1224"];
+    let looping = ["--loop", "--max-frames", "13"];
+    for ext in ["mp4", "m4s"] {
+        let path = dir.path().join(format!("timed.{ext}"));
+        pipe(&input, &path, &short).await.unwrap();
+        let expected = [(1, 0, 3754), (1, 3754, 3754), (1, 7508, 1530)];
+        assert_eq!(sample_table(&path), expected);
+        let invalid = [&short[..], &looping].concat();
+        let err = pipe(&input, &path, &invalid).await.unwrap_err();
+        assert!(err.public_message().contains("equal_picture_interval"));
+        assert_eq!(sample_table(&path), expected);
+        let mut valid = invalid;
+        valid[3] = "3003";
+        pipe(&input, &path, &valid).await.unwrap();
+        let tick = |i: u64| (i * 15_015 + 2) / 4;
+        let expected: Vec<_> = (0..13)
+            .map(|i| (1, tick(i), (tick(i + 1) - tick(i)) as u32))
+            .collect();
+        assert_eq!(sample_table(&path), expected);
     }
 }
 
