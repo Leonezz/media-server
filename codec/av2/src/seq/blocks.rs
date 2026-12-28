@@ -1,5 +1,6 @@
 //! Sequence partition, segment, intra prediction and filtering syntax.
 
+use super::SequenceBoundary;
 use crate::errors::Av2CodecResult;
 use wire_codec::{BitCursor, FieldSpec, WireSchema};
 
@@ -235,10 +236,14 @@ pub struct Av2RestorationTools {
 }
 
 impl Av2RestorationTools {
-    pub(super) fn parse<B: BitCursor>(b: &mut B) -> Av2CodecResult<Self> {
+    fn parse<B: BitCursor>(
+        b: &mut B,
+        mark: &mut impl FnMut(SequenceBoundary, &B),
+    ) -> Av2CodecResult<Self> {
         let f = Self::F;
         let luma_pc_wiener_disabled = b.bit(f.luma_pc_wiener_disabled)?;
         let luma_nonsep_disabled = b.bit(f.luma_nonsep_disabled)?;
+        mark(SequenceBoundary::RestorationChroma, b);
         let lr_tools_uv_present = b.bit(f.lr_tools_uv_present)?;
         let chroma_nonsep_disabled = if lr_tools_uv_present {
             b.bit(f.chroma_nonsep_disabled)?
@@ -287,6 +292,7 @@ impl Av2SequenceFilterConfig {
         b: &mut B,
         single: bool,
         sb_size: u32,
+        mark: &mut impl FnMut(SequenceBoundary, &B),
     ) -> Av2CodecResult<Self> {
         let f = Self::F;
         let disable_loopfilters_across_tiles = b.bit(f.disable_loopfilters_across_tiles)?;
@@ -296,7 +302,7 @@ impl Av2SequenceFilterConfig {
             enable_gdf && sb_size == SB_64 && b.bit(f.gdf_unit_matches_sb_size)?;
         let enable_restoration = b.bit(f.enable_restoration)?;
         let lr_tools_disable = if enable_restoration {
-            Some(b.scope(f.lr_tools_disable, Av2RestorationTools::parse)?)
+            Some(b.scope(f.lr_tools_disable, |b| Av2RestorationTools::parse(b, mark))?)
         } else {
             None
         };

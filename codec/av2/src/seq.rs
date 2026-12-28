@@ -457,6 +457,7 @@ pub(crate) enum SequenceBoundary {
     SegmentConfig,
     OrderHintBits,
     ExplicitFlag,
+    RestorationChroma,
     TileConfigStart,
     TileConfigEnd,
 }
@@ -638,7 +639,7 @@ impl Av2SequenceHeader {
                 Av2SequenceTransformQuantEntropyConfig::parse(b, mono, single)
             })?;
         let sequence_filter_config = b.scope(f.sequence_filter_config, |b| {
-            Av2SequenceFilterConfig::parse(b, single, sb)
+            Av2SequenceFilterConfig::parse(b, single, sb, &mut mark)
         })?;
         mark(SequenceBoundary::TileConfigStart, b);
         let sequence_tile_config = if b.bit(f.seq_tile_info_present_flag)? {

@@ -7,7 +7,7 @@ use codec_av2::{
     decode::check_unit,
     frame::{Av2FrameContext, Av2FrameInfo, Av2ReferenceSources},
 };
-use wire_codec::{BitHit, BitPos, SyntaxValue, WireInspectWith};
+use wire_codec::{BitHit, BitPos, SyntaxValue, WireEncode, WireInspect, WireInspectWith};
 
 // Monochrome, one group, two columns. The last two bits of byte 18 are the Y passes.
 const COLUMNS: &[u8] = &[
@@ -82,6 +82,32 @@ const RESTORE_NONE: &[u8] = &[
     0xff, 0xec, 0x1d,
 ];
 
+// --cpu-used=2 --qp=150 --monochrome. One textured tile with RESTORE_NONE.
+const MONO_SINGLE: &[u8] = &[
+    0x01, 0x08, 0x0b, 0x04, 0x82, 0x04, 0x98, 0xff, 0xf8, 0xc3, 0xf7, 0x78, 0xc8, 0x22, 0x44, 0x10,
+    0xee, 0xa5, 0x80, 0x40, 0xae, 0x23, 0x8b, 0xbe, 0x1f, 0xd0, 0xb4, 0x2e, 0xfd, 0x2a, 0x4b, 0xb7,
+    0x92, 0x97, 0xdf, 0x3b, 0x4f, 0xa7, 0x09, 0x4e, 0xc9, 0x70, 0x38, 0x5d, 0x4c, 0x6a, 0x22, 0x6a,
+    0xff, 0x19, 0xcf, 0x6f, 0x64, 0x86, 0xfa, 0xa1, 0x9b, 0x13, 0x13, 0xd3, 0xf1, 0xc6, 0x3e, 0x18,
+    0x29, 0x81, 0xcd, 0x93, 0xe1, 0xd3, 0x88, 0x67, 0xb0, 0xd2, 0x4f, 0x8f, 0x78, 0x9c, 0x52, 0x16,
+    0x42, 0x58, 0x80,
+];
+
+// The same settings with two stepped tiles and no active restoration.
+const MONO_COLUMNS: &[u8] = &[
+    0x01, 0x08, 0x0b, 0x04, 0x82, 0x04, 0x98, 0xff, 0xf8, 0xc3, 0xf7, 0x78, 0xc8, 0x22, 0x29, 0x10,
+    0xee, 0xc9, 0x60, 0x00, 0x07, 0x2f, 0xbf, 0xda, 0x3f, 0xf8, 0x45, 0xb7, 0x50, 0xe5, 0x5a, 0x7a,
+    0x7c, 0xd5, 0xd3, 0x6b, 0xc7, 0xbc, 0xe4, 0x15, 0x85, 0x87, 0x7a, 0x79, 0x80, 0x8f, 0xb0, 0xd3,
+    0x0b, 0x5c, 0xf0, 0x56, 0x51, 0xf9, 0x13, 0x80,
+];
+
+// Two stepped 10-bit tiles with active nonseparable luma Wiener.
+const MONO_NONSEP: &[u8] = &[
+    0x01, 0x08, 0x0b, 0x04, 0x82, 0x05, 0x63, 0xff, 0xe3, 0x0f, 0xdd, 0xe3, 0x20, 0x88, 0x2c, 0x10,
+    0xee, 0xc6, 0x30, 0x20, 0x00, 0x08, 0x0d, 0x6e, 0xe2, 0xdf, 0xff, 0x7d, 0x50, 0xe0, 0x80, 0x57,
+    0xfa, 0x4e, 0x2c, 0x5d, 0x75, 0x35, 0x4e, 0xfa, 0x32, 0x0f, 0xf5, 0x5a, 0x3a, 0xcb, 0x35, 0x0c,
+    0x3f, 0xba, 0xf7, 0x01, 0x14, 0xcf, 0xbe, 0x80, 0xdb, 0x18, 0x40,
+];
+
 // 4:2:0 with diagonal luma CCSO and band offsets only on U and V.
 const CCSO: &[u8] = &[
     0x01, 0x08, 0x0c, 0x04, 0x82, 0x0a, 0x63, 0xff, 0xe3, 0x87, 0x3b, 0xbc, 0x8d, 0xd1, 0x22, 0x39,
@@ -140,6 +166,14 @@ fn accepted() -> Vec<(Vec<u8>, &'static str)> {
             LOSSLESS.to_vec(),
             "3748e80eb34fb05cc0b97c408bc0f1f40aa6f05103f4da9c17d50485332a25c7",
         ),
+        (
+            MONO_COLUMNS.to_vec(),
+            "d9a2db4c48e990a857669613be25af170e0cf0f7d0addcfd720f61586af7f856",
+        ),
+        (
+            change(MONO_NONSEP, 11, 0xe2),
+            "7dbf7e03682727d9d10421bc81d8f02dc9e1fbcc3ef0542a0f17816bde9bed1d",
+        ), // filtering across tiles allowed
         (change(CDEF, 20, 0), plain), // zero primary and secondary strengths
         (
             RESTORE_NONE.to_vec(),
@@ -166,6 +200,7 @@ fn unsupported() -> Vec<(Vec<u8>, &'static str)> {
         (CDEF.to_vec(), "tile-independent CDEF"),
         (GDF.to_vec(), "tile-independent GDF"),
         (RESTORE.to_vec(), "tile-independent loop restoration"),
+        (MONO_NONSEP.to_vec(), "tile-independent loop restoration"),
         (CCSO.to_vec(), "tile-independent CCSO"),
     ];
     for chroma in [0x40, 0x80] {
@@ -210,14 +245,71 @@ fn only_filters_that_can_cross_an_internal_edge_require_tile_isolation() {
     }
 }
 
+fn mono_single(chroma_disabled: Option<bool>) -> Vec<u8> {
+    let mut bytes = MONO_SINGLE.to_vec();
+    if let Some(disabled) = chroma_disabled {
+        // §5.4.10 lr_tools_uv_present followed by the explicit UV disable.
+        bytes[12..14].copy_from_slice(&[0xc9, if disabled { 0x91 } else { 0x11 }]);
+    }
+    bytes
+}
+
+#[test]
+fn monochrome_restoration_only_projects_the_backend_sequence() {
+    for disabled in [None, Some(false), Some(true)] {
+        let bytes = mono_single(disabled);
+        let stream = units(&bytes);
+        assert_eq!(
+            format!("{:x}", Sha256::digest(pixels(&stream))),
+            "c29457dc2b785ae9532cf033efb8ba37fb34011d57773cc4eb4cbd6cede1b592"
+        );
+        let config = stream[0].frames()[0].config();
+        let tools = config
+            .syntax()
+            .sequence_filter_config
+            .lr_tools_disable
+            .unwrap();
+        assert_eq!(tools.lr_tools_uv_present, disabled.is_some());
+        assert_eq!(tools.chroma_nonsep_disabled, disabled.unwrap_or(false));
+        let raw = config.sequence().encode_to_vec().unwrap();
+        assert_eq!(raw, &bytes[2..14]);
+        let report = Av2Obu::inspect_slice(&raw);
+        assert_eq!(&report.parsed.unwrap(), config.sequence());
+        let prefix =
+            "open_bitstream_unit.sequence_header_obu.sequence_filter_config.lr_tools_disable";
+        for (field, bit, expected) in [
+            ("lr_tools_uv_present", 87, Some(disabled.is_some())),
+            ("chroma_nonsep_disabled", 88, disabled),
+        ] {
+            let node = report.tree.find_by_path(&format!("{prefix}.{field}"));
+            if let Some(value) = expected {
+                let node = node.unwrap();
+                assert_eq!(node.value, SyntaxValue::Bool(value));
+                assert_eq!(node.span.start, BitPos::from_total_bits(0, bit));
+                assert_eq!(node.span.end, BitPos::from_total_bits(0, bit + 1));
+                assert_eq!(
+                    report.tree.node_at_bit(node.span.start),
+                    BitHit::Node(node.id)
+                );
+            } else {
+                assert!(node.is_none());
+            }
+        }
+    }
+}
+
+fn mixed_references(index: u8) -> Vec<u8> {
+    let mut bytes = [&INHERIT[..80], LOCAL, &INHERIT[96..]].concat();
+    bytes[118] = (bytes[118] & !1) | index;
+    bytes
+}
+
 #[test]
 fn ccso_reuse_follows_the_selected_reference_and_keeps_the_wire_syntax() {
     // Slot 0 retains the key, slot 1 has local diagonal taps. The last
     // picture differs by one bit, the reference list index.
     for index in [0u8, 1] {
-        let mut bytes = [&INHERIT[..80], LOCAL, &INHERIT[96..]].concat();
-        bytes[118] = (bytes[118] & !1) | index;
-        let stream = units(&bytes);
+        let stream = units(&mixed_references(index));
         let mut refs = Av2ReferenceSources::default();
         let mut decoder = Decoder::default();
         for (i, unit) in stream.iter().enumerate() {
@@ -289,6 +381,27 @@ fn tile_filter_samples_match_avm_and_rejected_inputs_are_decodable() {
         let stream = units(&bytes);
         let reference = grain::avm_output(&stream, OutputMode::Reconstruction);
         assert_eq!(pixels(&stream), reference);
+    }
+    for disabled in [None, Some(false), Some(true)] {
+        let stream = units(&mono_single(disabled));
+        assert_eq!(
+            pixels(&stream),
+            grain::avm_output(&stream, OutputMode::Reconstruction)
+        );
+    }
+    for (index, digest) in [
+        (
+            0,
+            "6cf5ea0a68052a0ab04a0c7941cdda0bf22543231bbb4bcdc9c7bdfac9b56c10",
+        ),
+        (
+            1,
+            "94e3e3eb333cb6248c8ee9b030f6e6ccad01db3d93bb401b839f718e67c45708",
+        ),
+    ] {
+        let stream = units(&mixed_references(index));
+        let reference = grain::avm_output(&stream, OutputMode::Reconstruction);
+        assert_eq!(format!("{:x}", Sha256::digest(reference)), digest);
     }
     for (bytes, _) in unsupported() {
         let reference = grain::avm_output(&units(&bytes), OutputMode::Reconstruction);
