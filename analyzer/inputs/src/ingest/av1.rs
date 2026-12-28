@@ -1,7 +1,8 @@
+pub use codec_av1::seq::{Av1OperatingPointIdc, Av1OperatingPointIndex};
 use codec_av1::{
     errors::Av1CodecResult,
     obu::{Av1Obu, Av1ObuStream, Av1ObuType},
-    seq::{Av1OperatingPointIndex, Av1SequenceState},
+    seq::Av1SequenceState,
 };
 use tokio_util::bytes::Bytes;
 use wire_codec::{ByteReader, WireDecode};

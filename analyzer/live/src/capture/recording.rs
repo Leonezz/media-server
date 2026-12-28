@@ -218,12 +218,24 @@ pub fn open_recording_observed(
     path: &Path,
     observer: &mut dyn IndexObserver,
 ) -> AnalyzerResult<AnalysisSession> {
+    open_recording_with_options(path, analyzer_inputs::RecordingOptions::default(), observer)
+}
+
+/// Apply the same immutable analysis choices to ordinary files and
+/// demuxed local playlists. Never reconstruct a published draft from bytes.
+pub fn open_recording_with_options(
+    path: &Path,
+    options: analyzer_inputs::RecordingOptions,
+    observer: &mut dyn IndexObserver,
+) -> AnalyzerResult<AnalysisSession> {
+    use analyzer_core::RecordingReader;
+
     let extension = path.extension().and_then(|s| s.to_str());
     let Some(&(_, kind)) = MANIFESTS
         .iter()
         .find(|(ext, _)| extension.is_some_and(|selected| selected.eq_ignore_ascii_case(ext)))
     else {
-        return analyzer_inputs::Inputs::open_observed(path, observer);
+        return options.open(path, observer);
     };
     observer.checkpoint(IndexPhase::Opening)?;
     let selected = fs::canonicalize(path).ctx(AnalyzerError::RecordingIo, |error| {
@@ -315,7 +327,7 @@ pub fn open_recording_observed(
         }))?;
     }
     let frames = feed.inbox.lock().unwrap().frames;
-    let session = recording.finish_recording(files.ranges, frames, observer)?;
+    let session = recording.finish_recording(files.ranges, frames, options, observer)?;
     observer.checkpoint(IndexPhase::Preparing)?;
     Ok(session)
 }

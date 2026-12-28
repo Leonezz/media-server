@@ -282,7 +282,9 @@ impl ProbeError {
                 AnalyzerError::InvalidRange(_)
                 | AnalyzerError::FilterSyntax { .. }
                 | AnalyzerError::AmbiguousTracks { .. }
-                | AnalyzerError::InvalidTrackSelection,
+                | AnalyzerError::InvalidTrackSelection
+                | AnalyzerError::VideoSelection(_)
+                | AnalyzerError::MissingVideoConfiguration { .. },
             ) => 2,
             Self::Gate => 3,
             Self::Unavailable(_) => 4,
@@ -376,15 +378,26 @@ fn setup_logger() -> Result<(), ProbeError> {
 }
 
 fn load_session(input: &InputArgs) -> AnalyzerResult<AnalysisSession> {
+    load_recording(input, analyzer_inputs::RecordingOptions::default())
+}
+
+fn load_recording(
+    input: &InputArgs,
+    options: analyzer_inputs::RecordingOptions,
+) -> AnalyzerResult<AnalysisSession> {
+    use analyzer_core::RecordingReader;
     if input.demo {
-        return analyzer_inputs::Inputs::from_bytes("demo.flv", demo::build_demo_flv_bytes(), None);
+        let source =
+            analyzer_core::ByteSource::from_bytes("demo.flv", demo::build_demo_flv_bytes());
+        return options.index_source(source, analyzer_inputs::formats::FLV);
     }
     let path = input
         .file
         .as_ref()
         .ok_or_else(|| AnalyzerError::InvalidRange("missing input path".to_owned()))?;
     if let Some(init) = &input.init {
-        return analyzer_inputs::Inputs::try_open_mp4_pair(init, path, &mut ())?
+        return options
+            .pair(init, path, &mut ())?
             .filter(|(media, _)| *media == path)
             .map(|(_, session)| session)
             .ok_or_else(|| {
@@ -394,7 +407,7 @@ fn load_session(input: &InputArgs) -> AnalyzerResult<AnalysisSession> {
                 )
             });
     }
-    analyzer_live::open_recording(path)
+    analyzer_live::open_recording_with_options(path, options, &mut ())
 }
 
 fn run(cli: Cli, mut writer: impl Write) -> Result<(), ProbeError> {
@@ -476,7 +489,7 @@ fn run(cli: Cli, mut writer: impl Write) -> Result<(), ProbeError> {
             format,
         } => {
             request.validate()?;
-            let session = load_session(&input)?;
+            let session = load_recording(&input, request.recording_options()?)?;
             report(
                 &mut writer,
                 format,

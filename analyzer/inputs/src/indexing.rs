@@ -2,16 +2,33 @@ use std::path::Path;
 use yams_diagnostics::ResultExt;
 
 use crate::{
-    AnalysisSession, AnalyzerResult, ByteSource, SessionBuilder, SessionOrigin, detect_format,
-    ingest,
+    AnalysisSession, AnalyzerResult, ByteSource, IndexObserver, IndexPhase, Inputs,
+    RecordingOptions, RecordingReader, detect_format, ingest,
 };
 
-use crate::{IndexObserver, IndexPhase, Inputs};
 impl Inputs {
     /// Pair a media-only fragment with exactly one explicitly selected
     /// initialization. Two complete movies retain their ordinary tab behavior.
     /// The returned path is the media file, regardless of selection order.
     pub fn try_open_mp4_pair<'a>(
+        first: &'a Path,
+        second: &'a Path,
+        observer: &mut dyn IndexObserver,
+    ) -> AnalyzerResult<Option<(&'a Path, AnalysisSession)>> {
+        RecordingOptions::default().pair(first, second, observer)
+    }
+
+    pub fn open_observed(
+        path: &Path,
+        observer: &mut dyn IndexObserver,
+    ) -> AnalyzerResult<AnalysisSession> {
+        RecordingOptions::default().open(path, observer)
+    }
+}
+
+impl RecordingReader for RecordingOptions {
+    fn pair<'a>(
+        &self,
         first: &'a Path,
         second: &'a Path,
         observer: &mut dyn IndexObserver,
@@ -64,13 +81,13 @@ impl Inputs {
             (path.to_owned(), 0..media.len() as u64),
         ])?;
         let draft = ingest::ingest_observed(&source, crate::formats::MP4, observer)?;
-        let session = SessionBuilder::new(crate::formats::MP4, SessionOrigin::Recording)
-            .finish_observed(source, draft, observer)?;
+        let session = self.finish(source, crate::formats::MP4, draft, observer)?;
         observer.checkpoint(IndexPhase::Preparing)?;
         Ok(Some((path, session)))
     }
 
-    pub fn open_observed(
+    fn open(
+        &self,
         path: &Path,
         observer: &mut dyn IndexObserver,
     ) -> AnalyzerResult<AnalysisSession> {
@@ -79,7 +96,7 @@ impl Inputs {
         let format = detect_format(source.as_slice(), Some(path));
         let bytes = source.len();
         observer.checkpoint(IndexPhase::Reading { offset: 0, bytes })?;
-        let mut builder = SessionBuilder::new(format, SessionOrigin::Recording);
+        let mut builder = self.builder(format);
         let draft = crate::detect::readers().read(
             format,
             &source,
@@ -107,13 +124,15 @@ impl Inputs {
                     let prefix =
                         ByteSource::from_bytes(source.display_name(), source.slice_bytes(0..end)?);
                     let session = builder.snapshot_observed(prefix, draft, observer)?;
-                    observer.publish(session)?;
+                    if self.ready(&session) {
+                        observer.publish(session)?;
+                    }
                     observer.checkpoint(IndexPhase::Reading { offset: end, bytes })?;
                 }
                 Ok(())
             },
         )?;
-        let session = builder.finish_observed(source, draft, observer)?;
+        let session = self.checked(builder.finish_observed(source, draft, observer)?)?;
         observer.checkpoint(IndexPhase::Preparing)?;
         Ok(session)
     }

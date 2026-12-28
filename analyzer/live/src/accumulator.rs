@@ -2484,6 +2484,7 @@ impl LiveSessionAccumulator {
         mut self,
         files: Vec<(std::path::PathBuf, Range<u64>)>,
         delivered: usize,
+        options: analyzer_inputs::RecordingOptions,
         observer: &mut dyn analyzer_core::IndexObserver,
     ) -> analyzer_core::AnalyzerResult<AnalysisSession> {
         self.check_recording()?;
@@ -2529,8 +2530,7 @@ impl LiveSessionAccumulator {
                 event.summary = format!("{} ({}B)", name.display(), event.byte_range.len());
             }
         }
-        SessionBuilder::new(self.format, SessionOrigin::Recording)
-            .finish_observed(source, self.draft, observer)
+        options.finish(source, self.format, self.draft, observer)
     }
 
     fn prepare_snapshot(&mut self) -> ByteSource {
@@ -2682,7 +2682,9 @@ mod tests {
 
         let mut recording = LiveSessionAccumulator::recording("PRIVATE");
         fail(&mut recording);
-        let error = recording.finish_recording(vec![], 9, &mut ()).unwrap_err();
+        let error = recording
+            .finish_recording(vec![], 9, Default::default(), &mut ())
+            .unwrap_err();
         assert!(matches!(error, AnalyzerError::RecordingSample(_)));
         assert!(typed_causes::<AnalyzerError>(&error).any(|e| matches!(
             e,

@@ -115,9 +115,17 @@ impl RecordingOptions {
         self.checked(session)
     }
 
+    // A progressive reader can see an incomplete prefix before the
+    // requested track or its first sequence header has arrived.
+    pub(crate) fn ready(self, session: &AnalysisSession) -> bool {
+        self.av1.is_none_or(|(track, index)| {
+            ingest::av1::selected_operating_point(session, track) == Some(index)
+        })
+    }
+
     pub(crate) fn checked(self, session: AnalysisSession) -> AnalyzerResult<AnalysisSession> {
         if let Some((track, _)) = self.av1
-            && ingest::av1::selected_operating_point(&session, track).is_none()
+            && !self.ready(&session)
         {
             return Err(crate::AnalyzerError::MissingVideoConfiguration { track: track.0 });
         }

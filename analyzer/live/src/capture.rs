@@ -11,7 +11,10 @@ mod drivers;
 mod recording;
 pub use client_utils::http::redact_url;
 use drivers::{Driver, Pull};
-pub use recording::{open_recording, open_recording_observed, recording_manifest_extensions};
+pub use recording::{
+    open_recording, open_recording_observed, open_recording_with_options,
+    recording_manifest_extensions,
+};
 
 use analyzer_core::{
     AnalysisSession, CaptureBoundary, CaptureEnd, CaptureInput, CaptureLimit, CaptureRejection,

@@ -1,5 +1,189 @@
 use super::*;
 
+const AV1_SVC: &str = "../decode/tests/av1-svc.ivf";
+
+#[test]
+fn av1_operating_points_are_indexed_and_validated_without_a_decoder() {
+    let catalog = report(&["capabilities", "--codec", "av1"]);
+    assert_eq!(
+        catalog["data"]["codecs"][0]["video"]["operating_points"],
+        "available"
+    );
+    let points = report(&["video", "operating-points", AV1_SVC]);
+    assert_eq!(points["schema"], "yams.video.operating_points.v1");
+    let rows = points["data"]["rows"].as_array().unwrap();
+    assert_eq!(rows.len(), 4);
+    for (i, idc) in [0x303, 0x301, 0x103, 0x101].into_iter().enumerate() {
+        let row = &rows[i];
+        assert_eq!(row["idc"], idc);
+        assert_eq!(row["index"], i);
+        assert_eq!(row["track"], 0);
+        assert_eq!(row["configuration"], 0);
+        assert_eq!(row["record"], 0);
+        assert_eq!(row["all_layers"], false);
+        assert_eq!(
+            row["temporal_ids"],
+            if i % 2 == 0 {
+                json!([0, 1])
+            } else {
+                json!([0])
+            }
+        );
+        assert_eq!(
+            row["spatial_ids"],
+            if i < 2 { json!([0, 1]) } else { json!([0]) }
+        );
+    }
+    let page = report(&[
+        "video",
+        "operating-points",
+        AV1_SVC,
+        "--track",
+        "0",
+        "--cursor",
+        "1",
+        "--limit",
+        "1",
+    ]);
+    assert_eq!(page["data"]["rows"], json!([rows[1]]));
+    assert_eq!(page["data"]["next_cursor"], 2);
+    let end = report(&["video", "operating-points", AV1_SVC, "--cursor", "4"]);
+    assert_eq!(end["data"]["rows"], json!([]));
+    let all = report(&["video", "operating-points", "../decode/tests/av1-tiles.ivf"]);
+    let first = &all["data"]["rows"][0];
+    assert_eq!(first["all_layers"], true);
+    assert_eq!(first["temporal_ids"], json!([0, 1, 2, 3, 4, 5, 6, 7]));
+    assert_eq!(first["spatial_ids"], json!([0, 1, 2, 3]));
+    probe(&["video", "operating-points", VP9], 4);
+    probe(&["video", "operating-points", AV1_SVC, "--record", "0"], 2);
+    probe(
+        &[
+            "video",
+            "operating-points",
+            AV1_SVC,
+            "--track",
+            "0",
+            "--av1-operating-point",
+            "0",
+        ],
+        2,
+    );
+    probe(
+        &[
+            "video",
+            "refs",
+            AV1_SVC,
+            "--record",
+            "0",
+            "--av1-operating-point",
+            "0",
+        ],
+        2,
+    );
+    for (input, track, index) in [
+        (AV1_SVC, "0", "4"),
+        (AV1_SVC, "0", "32"),
+        (AV1_SVC, "1", "0"),
+        (VP9, "0", "0"),
+    ] {
+        probe(
+            &[
+                "video",
+                "refs",
+                input,
+                "--record",
+                "0",
+                "--track",
+                track,
+                "--av1-operating-point",
+                index,
+            ],
+            2,
+        );
+    }
+}
+
+#[cfg(feature = "deep-analysis")]
+#[test]
+fn av1_trace_resolves_the_selected_layers_before_the_target() {
+    // Luma at (16,16) in temporal unit 6, decoded in all-layers mode by
+    // both dav1d and aomdec at the indicated operating point.
+    for (point, spatial, luma, picture, reference) in [
+        ("0", 1, 56, 13, 9),
+        ("1", 1, 56, 7, 5),
+        ("2", 0, 50, 6, 4),
+        ("3", 0, 50, 3, 2),
+    ] {
+        let trace = report(&[
+            "video",
+            "trace",
+            AV1_SVC,
+            "--record",
+            "6",
+            "--track",
+            "0",
+            "--av1-operating-point",
+            point,
+            "--xy",
+            "16,16",
+            "--depth",
+            "1",
+        ]);
+        let selection = &trace["selection"];
+        assert_eq!(
+            selection["av1_operating_point"],
+            point.parse::<u8>().unwrap()
+        );
+        assert_eq!(selection["producer_configuration"], 0);
+        assert_eq!(
+            selection["producer_layer"],
+            json!({"temporal_id":0,"spatial_id":spatial})
+        );
+        let nodes = trace["data"]["graph"]["nodes"].as_array().unwrap();
+        assert_eq!(nodes.len(), 2);
+        assert_eq!(nodes[0]["value"], luma);
+        assert_eq!(nodes[0]["record"], 6);
+        assert_eq!(nodes[0]["address"]["picture"], picture);
+        assert_eq!(nodes[1]["record"], 4);
+        assert_eq!(nodes[1]["address"]["picture"], reference);
+        assert_eq!(nodes[1]["value"], if spatial == 0 { 50 } else { 58 });
+        assert_eq!(nodes[0]["origin"]["unit"], 21 + spatial);
+        assert_eq!(nodes[1]["origin"]["unit"], 15 + spatial);
+    }
+    // Display and picture numbers are local to the filtered graph.
+    // The same display ID resolves to distinct temporal units and geometry.
+    for (point, record, edge) in [("0", 1, 64), ("3", 6, 32)] {
+        let display = report(&[
+            "video",
+            "frame",
+            AV1_SVC,
+            "--track",
+            "0",
+            "--av1-operating-point",
+            point,
+            "--display",
+            "3",
+        ]);
+        assert_eq!(display["selection"]["record"], record);
+        assert_eq!(display["data"]["frame"]["width"], edge);
+        assert_eq!(display["data"]["frame"]["height"], edge);
+    }
+    probe(
+        &[
+            "video",
+            "frame",
+            AV1_SVC,
+            "--record",
+            "5",
+            "--track",
+            "0",
+            "--av1-operating-point",
+            "3",
+        ],
+        4,
+    );
+}
+
 #[test]
 fn candidate_slots_are_queryable_without_decoding() {
     let capabilities = report(&["capabilities", "--codec", "hevc"]);
