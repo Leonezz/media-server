@@ -12,7 +12,7 @@ use yams_diagnostics::DiagnosticReport;
 pub(super) const BINDING: Binding = Binding {
     codec: FLAC,
     common: &[AudioCodecCommon::FLAC],
-    packet_layout: |_| Some(PacketLayout::default()),
+    grammar: PacketGrammar::Mp4Only,
     sample: Some(&FRAME),
     mp4_config: Some(&METADATA),
     framing: None,

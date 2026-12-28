@@ -563,7 +563,7 @@ impl ByteCursor for InspectByteReader {
     }
 
     fn field_error_at<E: fmt::Display>(&mut self, field: FieldSpec, start: BitPos, error: E) -> E {
-        if !self.silent && !self.builder.output_omitted() {
+        if !self.silent {
             self.builder
                 .invalidate_field_at(field, start, &error, |coding| {
                     !matches!(coding, BitCoding::Group | BitCoding::Computed)

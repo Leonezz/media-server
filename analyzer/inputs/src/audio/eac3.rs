@@ -13,7 +13,7 @@ use crate::ingest::presentation::Producers;
 pub(super) const BINDING: Binding = Binding {
     codec: EAC3,
     common: &[],
-    packet_layout: |_| Some(PacketLayout::default()),
+    grammar: PacketGrammar::Single,
     sample: Some(&PACKET),
     mp4_config: Some(&DEC3),
     framing: None,

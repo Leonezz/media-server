@@ -240,7 +240,13 @@ impl SyntaxTreeBuilder {
                 }
                 ancestor = scope.parent;
             }
-            self.push_diagnostic(id, span, error.to_string());
+            if self.omitted {
+                // Keep the visible field's status without formatting a
+                // diagnostic that can no longer be recorded.
+                self.tree.omitted_child_failure = true;
+            } else {
+                self.push_diagnostic(id, span, error.to_string());
+            }
         }
     }
 

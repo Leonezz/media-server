@@ -549,3 +549,33 @@ fn enhanced_sequence_start_owns_the_following_format_after_a_codec_switch() {
             .all(|frame| frame.track_id == session.tracks[1].id)
     );
 }
+
+#[test]
+fn enhanced_flac_keeps_the_tag_without_borrowing_mp4_streaminfo() {
+    // Independently encoded mono FLAC block, 192 samples at 48 kHz.
+    // This tag carries a FourCC but no declaration for decoding it.
+    let block = &[
+        0xff, 0xf8, 0x1a, 0x08, 0x00, 0x07, 0x14, 0x00, 0x01, 0x00, 0x00, 0x00, 0x0f, 0xff, 0xff,
+        0xff, 0xfe, 0x44, 0xff, 0xff, 0xff, 0xff, 0xe4, 0x4f, 0xff, 0xff, 0xff, 0xfe, 0x44, 0xff,
+        0xff, 0xff, 0xff, 0xe4, 0x4f, 0xff, 0xff, 0xff, 0xfe, 0x44, 0xf8, 0xf2, 0xd7,
+    ];
+    let s = Inputs::from_bytes("audio.flv", file(&[tag(0, &[b"\x91fLaC", block])]), None).unwrap();
+    let packet = &s.packets[0];
+    let frame = s.frame(packet.frame_id.unwrap()).unwrap();
+    assert_eq!(frame.codec, crate::codecs::FLAC);
+    assert!(!frame.is_corrupted);
+    assert!(frame.sub_units.is_empty());
+    let stack = s.resolve_lineage(crate::EntityAnchor::Packet(packet.id));
+    let node = stack
+        .slots
+        .iter()
+        .filter_map(|s| s.active_node())
+        .find(|n| n.target == crate::targets::FLV_TAG)
+        .unwrap();
+    let view = crate::inspect_lineage_node(&s, node).unwrap();
+    assert!(view.error_message.is_none(), "{:?}", view.error_message);
+    assert!(view.tree.find_by_path("four_cc").is_some());
+    let payload = view.tree.find_by_path("payload").unwrap();
+    assert_eq!(&view.raw_bytes[payload.span.byte_range()], block);
+    assert!(!view.tree.nodes.iter().any(|n| n.parent == Some(payload.id)));
+}

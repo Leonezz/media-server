@@ -422,7 +422,7 @@ impl PacketLayout {
             return Self::default();
         };
         if let Some(config) = effective_audio_config(session, frame.id) {
-            return (provider.packet_layout)(Some(config)).unwrap_or_default();
+            return provider.grammar.layout(Some(config)).unwrap_or_default();
         }
         provider
             .flv_layout(session.flv_config_at(frame.byte_range.start).audio_mapping)
@@ -491,12 +491,30 @@ fn opus_packet(bytes: &[u8], layout: PacketLayout) -> Result<PacketInfo, FrameEr
     })
 }
 
+/// Identifying a codec does not establish its packet grammar. An MP4-only
+/// declaration is bound by the sample description, outside AudioConfig.
+enum PacketGrammar {
+    Single,
+    Configured(fn(Option<&AudioConfig>) -> Option<PacketLayout>),
+    Mp4Only,
+}
+
+impl PacketGrammar {
+    fn layout(&self, config: Option<&AudioConfig>) -> Option<PacketLayout> {
+        match self {
+            Self::Single => Some(PacketLayout::default()),
+            Self::Configured(resolve) => resolve(config),
+            Self::Mp4Only => None,
+        }
+    }
+}
+
 pub(crate) struct Binding {
     pub codec: CodecKind,
     common: &'static [AudioCodecCommon],
     pub sample: Option<&'static Syntax>,
     /// Packet grammar is independent of the installed PCM backend.
-    packet_layout: fn(Option<&AudioConfig>) -> Option<PacketLayout>,
+    grammar: PacketGrammar,
     pub mp4_config: Option<&'static Syntax>,
     pub flv: Option<FlvAudio>,
     pub framing: Option<Framing>,
@@ -522,9 +540,12 @@ impl Binding {
     }
 
     pub fn flv_layout(&self, declaration: Declaration) -> Option<PacketLayout> {
+        if matches!(self.grammar, PacketGrammar::Mp4Only) {
+            return None;
+        }
         declaration
             .filter(|(id, _)| *id == self.id())
-            .map_or_else(|| (self.packet_layout)(None), |(_, layout)| layout)
+            .map_or_else(|| self.grammar.layout(None), |(_, layout)| layout)
     }
 
     pub fn flv_syntax(&self, kind: FrameKind, declaration: Declaration) -> Option<&'static Syntax> {
@@ -538,7 +559,7 @@ impl Binding {
 
     fn packet(&self, config: Option<&AudioConfig>) -> Option<&'static Syntax> {
         self.sample
-            .filter(|_| (self.packet_layout)(config).is_some())
+            .filter(|_| self.grammar.layout(config).is_some())
     }
 
     pub fn mp4_syntax(
@@ -548,6 +569,7 @@ impl Binding {
     ) -> Option<&'static Syntax> {
         match kind {
             FrameKind::Config => self.mp4_config,
+            FrameKind::Audio if matches!(self.grammar, PacketGrammar::Mp4Only) => self.sample,
             FrameKind::Audio => self.packet(match config {
                 Some(media_core::MediaFrame::AudioConfig { config, .. }) => Some(config),
                 _ => None,
@@ -594,10 +616,10 @@ pub(crate) static BUILTINS: &[Binding] = &[
         demuxed: Some(demuxed::aac),
         common: &[AudioCodecCommon::AAC],
         sample: Some(&RAW_DATA_BLOCK),
-        packet_layout: |c| match c {
+        grammar: PacketGrammar::Configured(|c| match c {
             Some(AudioConfig::AAC(asc)) => PacketLayout::aac(asc),
             _ => None,
-        },
+        }),
         mp4_config: Some(&ASC),
         framing: None,
         flv: Some(FlvAudio {
@@ -632,7 +654,7 @@ pub(crate) static BUILTINS: &[Binding] = &[
         independent: None,
         demuxed: Some(demuxed::opus),
         common: &[AudioCodecCommon::OPUS],
-        packet_layout: opus_layout,
+        grammar: PacketGrammar::Configured(opus_layout),
         sample: Some(&OPUS_PACKET),
         mp4_config: Some(&DOPS),
         framing: None,
@@ -668,7 +690,7 @@ pub(crate) static BUILTINS: &[Binding] = &[
         ),
         codec: MP3,
         common: &[AudioCodecCommon::MP3, AudioCodecCommon::MP38KHZ],
-        packet_layout: |_| Some(PacketLayout::default()),
+        grammar: PacketGrammar::Single,
         sample: Some(&MPEG_FRAME),
         mp4_config: None,
         flv: None,
@@ -702,7 +724,7 @@ pub(crate) static BUILTINS: &[Binding] = &[
         independent: None,
         codec: AC3,
         common: &[AudioCodecCommon::AC3],
-        packet_layout: |_| Some(PacketLayout::default()),
+        grammar: PacketGrammar::Single,
         sample: Some(&SYNCFRAME),
         mp4_config: Some(&DAC3),
         flv: None,
@@ -736,7 +758,7 @@ pub(crate) static BUILTINS: &[Binding] = &[
         independent: Some(|_| Ok(true)),
         codec: G711_PCMU,
         common: &[AudioCodecCommon::G711MULawLogarithmicPCM],
-        packet_layout: |_| Some(PacketLayout::default()),
+        grammar: PacketGrammar::Single,
         sample: Some(&G711_SAMPLE),
         mp4_config: None,
         flv: None,
@@ -760,7 +782,7 @@ pub(crate) static BUILTINS: &[Binding] = &[
         independent: Some(|_| Ok(true)),
         codec: G711_PCMA,
         common: &[AudioCodecCommon::G711ALawLogarithmicPCM],
-        packet_layout: |_| Some(PacketLayout::default()),
+        grammar: PacketGrammar::Single,
         sample: Some(&G711_SAMPLE),
         mp4_config: None,
         flv: None,
@@ -784,7 +806,7 @@ pub(crate) static BUILTINS: &[Binding] = &[
         independent: None,
         codec: G722,
         common: &[AudioCodecCommon::G722],
-        packet_layout: |_| Some(PacketLayout::default()),
+        grammar: PacketGrammar::Single,
         sample: Some(&G722_SAMPLE),
         mp4_config: None,
         flv: None,
