@@ -26,7 +26,7 @@ fn same_picture(plain: &Picture, observed: &Picture) {
     }
 }
 
-fn alongside(bytes: &[u8], budget: usize) -> Vec<Picture> {
+pub(super) fn alongside(bytes: &[u8], budget: usize) -> Vec<Picture> {
     let mut plain = Decoder::default();
     let mut observed = Decoder::with_block_maps(budget);
     let mut pictures = Vec::new();
@@ -50,6 +50,23 @@ fn alongside(bytes: &[u8], budget: usize) -> Vec<Picture> {
 // the two signed little-endian i32 MotionBuf components, or 0xff alone
 // for an unused list.
 fn compare_stats(pictures: &[Picture], expected: &str) {
+    for pic in pictures {
+        assert_eq!(
+            pic.hash_checks().collect::<Vec<_>>(),
+            [HashCheck::Compared {
+                method: HashMethod::Md5,
+                y: true,
+                chroma: Some([true, true])
+            }]
+        );
+    }
+    assert_eq!(trace_digest(pictures, false), expected);
+}
+
+// For partitioned pictures include IndependentSliceIdx, the raster CTU
+// address and SliceQpY immediately after POC. Subblock prediction has
+// no single pair of reference slots, so its tag is 0xfe.
+pub(super) fn trace_digest(pictures: &[Picture], partitioned: bool) -> String {
     let mut hash = Sha256::new();
     for pic in pictures {
         let map = pic.block_map().unwrap();
@@ -57,7 +74,9 @@ fn compare_stats(pictures: &[Picture], expected: &str) {
         let mut area = 0;
         for cu in map.units() {
             let r = cu.rect;
-            assert_eq!(cu.slice_index, 0);
+            if !partitioned {
+                assert_eq!(cu.slice_index, 0);
+            }
             assert_eq!(
                 cu.ctu_address,
                 (r.y / map.ctu_size) * map.coded_width.div_ceil(map.ctu_size) + r.x / map.ctu_size
@@ -69,6 +88,13 @@ fn compare_stats(pictures: &[Picture], expected: &str) {
                 }
             }
             hash.update([pic.poc() as u8]);
+            if partitioned {
+                hash.update([
+                    cu.slice_index as u8,
+                    cu.ctu_address as u8,
+                    cu.slice_qp_y as u8,
+                ]);
+            }
             hash.update(u16::try_from(r.x).unwrap().to_le_bytes());
             hash.update(u16::try_from(r.y).unwrap().to_le_bytes());
             hash.update([
@@ -88,8 +114,12 @@ fn compare_stats(pictures: &[Picture], expected: &str) {
                 cu.intra_mode.unwrap_or(u8::MAX),
             ]);
             if cu.mode == Mode::Inter {
+                if partitioned && cu.motion == InterMotion::Subblock {
+                    hash.update([0xfe]);
+                    continue;
+                }
                 let InterMotion::Translational(lists) = cu.motion else {
-                    panic!("these fixtures have only translational inter CUs");
+                    panic!("unexpected type of inter prediction");
                 };
                 for slot in lists {
                     let Some(mv) = slot else {
@@ -108,16 +138,8 @@ fn compare_stats(pictures: &[Picture], expected: &str) {
         assert_eq!(area, map.coded_width * map.coded_height);
         assert!(map.at(map.coded_width, 0).is_none());
         assert!(map.at(0, map.coded_height).is_none());
-        assert_eq!(
-            pic.hash_checks().collect::<Vec<_>>(),
-            [HashCheck::Compared {
-                method: HashMethod::Md5,
-                y: true,
-                chroma: Some([true, true])
-            }]
-        );
     }
-    assert_eq!(format!("{:x}", hash.finalize()), expected);
+    format!("{:x}", hash.finalize())
 }
 
 fn coded(ref_idx: u8, poc: i32, dx_16: i32, dy_16: i32) -> Translation {

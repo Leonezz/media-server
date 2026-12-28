@@ -1,6 +1,7 @@
 //! Pixel references for a cold GDR (H.266 V4 §§8.3.2–4) and CU observation.
 //! The stream decoder cannot accept unavailable references. Drive the same
 //! CTU walker with the active lists and POCs already resolved by the codec.
+mod region;
 use std::sync::Arc;
 
 use oxideav_h266::{
@@ -24,8 +25,8 @@ use oxideav_h266::{
 use wire_codec::ebsp::unescape_ebsp_to_rbsp;
 
 use super::{
-    DecodeError, Picture, Reconstruction, Rect, ReferenceShift, Sampling, backend, blocks::Capture,
-    headers, rpr::Sampler,
+    DecodeError, DecodePlan, FilterPlan, Picture, Reconstruction, Rect, ReferenceShift, Sampling,
+    backend, blocks::Capture, deblocking, headers, rpr::Sampler,
 };
 use crate::{
     VvcAccessUnit, VvcChromaFormat, VvcConfig, VvcNaluType,
@@ -117,7 +118,7 @@ impl Recovery {
         &mut self,
         au: &VvcAccessUnit<T>,
         batch: &VvcOutputBatch<()>,
-        sampling: &Sampling,
+        plan: &DecodePlan,
         budget: Option<usize>,
     ) -> Result<Picture> {
         // §8.3.3. All slices have the same retained set. Evict unused
@@ -161,57 +162,53 @@ impl Recovery {
         let residual_aps = ResidualAps::bind(&aps, &ph, &slices)?;
         let layout = CtuLayout::from_sps_pps(&sps, &pps);
         let first = &slices[0];
-        let open = || -> Result<_> {
-            let mut walker = CtuWalker::begin_slice(
-                &layout,
-                &sps,
-                &pps,
-                first,
-                ph.ph_qp_delta,
-                &first.trailing_bits,
-            )
-            .map_err(backend)?;
-            walker.set_tile_scan(Arc::clone(&scan));
-            configure_picture(&mut walker, &sps, &pps, &ph, residual_aps)?;
-            Ok(walker)
-        };
-        let mut walker = open()?;
-        let mut capture = Capture::new(&walker, au, surface.crop, budget)?;
-        let mut rows = if capture.walks_cus(matches!(sampling, Sampling::PerSample))
-            && layout.pic_height_in_ctbs_y > 1
-            && super::needs_row_history(au)
-        {
-            Some(Rows {
-                syntax: open()?,
-                header: first,
-                qp_delta: ph.ph_qp_delta,
-            })
+        let sampling = &plan.sampling;
+        let shifts = sampling.shifts();
+        let local = if budget.is_some_and(|n| n > 0) {
+            region::local_slices(au, &layout, &scan, &slices)?
         } else {
             None
         };
-        let shifts = sampling.shifts();
-        let mut adjusted = Vec::with_capacity(shifts.len());
-        if !shifts.is_empty() || matches!(sampling, Sampling::PerSample) {
-            // §§8.5.1, 8.5.5.9, 8.5.6.1 and 8.5.6.3.1 disable these
-            // tools for scaled pictures. With native references in the
-            // same picture, preflight already required them to be off.
-            walker.set_ph_dmvr_disabled(true);
-            walker.set_ph_bdof_disabled(true);
-            walker.set_ph_prof_disabled(true);
-            set_ref_wraparound(0);
-            for shift in shifts {
-                let source = self
-                    .pictures
-                    .iter()
-                    .map(|p| &p.picture)
-                    .find(|p| p.poc == shift.poc)
-                    .ok_or(DecodeError::MissingReference)?;
-                adjusted.push(ReferencePicture {
-                    poc: source.poc,
-                    frame: Arc::new(surface.translated(&source.frame, *shift)?),
-                    motion_field: source.motion_field.clone(),
-                });
+        let separate = plan.filters == FilterPlan::Separate || local.is_some();
+        let open = |i: usize, syntax: bool| -> Result<_> {
+            let sh = &slices[i];
+            let view = match (syntax, &local) {
+                (true, Some(views)) => &views[i].layout,
+                _ => &layout,
+            };
+            let mut walker =
+                CtuWalker::begin_slice(view, &sps, &pps, sh, ph.ph_qp_delta, &sh.trailing_bits)
+                    .map_err(backend)?;
+            if !syntax {
+                walker.set_tile_scan(Arc::clone(&scan));
             }
+            configure_picture(&mut walker, &sps, &pps, &ph, residual_aps)?;
+            if !shifts.is_empty() || matches!(sampling, Sampling::PerSample) {
+                // §§8.5.1, 8.5.5.9, 8.5.6.1 and 8.5.6.3.1 disable these
+                // tools for scaled pictures. With native references in the
+                // same picture, preflight already required them to be off.
+                walker.set_ph_dmvr_disabled(true);
+                walker.set_ph_bdof_disabled(true);
+                walker.set_ph_prof_disabled(true);
+                set_ref_wraparound(0);
+            }
+            Ok(walker)
+        };
+        let mut walker = open(0, false)?;
+        let mut capture = Capture::new(&walker, au, surface.crop, budget, local.is_some())?;
+        let mut adjusted = Vec::with_capacity(shifts.len());
+        for shift in shifts {
+            let source = self
+                .pictures
+                .iter()
+                .map(|p| &p.picture)
+                .find(|p| p.poc == shift.poc)
+                .ok_or(DecodeError::MissingReference)?;
+            adjusted.push(ReferencePicture {
+                poc: source.poc,
+                frame: Arc::new(surface.translated(&source.frame, *shift)?),
+                motion_field: source.motion_field.clone(),
+            });
         }
         let luma = first
             .sh_alf_aps_id_luma
@@ -233,12 +230,31 @@ impl Recovery {
                 .transpose()?,
         };
         let mut frame = surface.allocate(0);
+        let retain = !au.picture_header().prefix.ph_non_ref_pic_flag;
+        let mut temporal = None;
         for (i, sh) in slices.iter().enumerate() {
-            if i != 0 {
+            if i != 0 && separate {
+                drop(walker);
+                walker = open(i, false)?;
+            } else if i != 0 {
                 walker
                     .continue_slice(sh, ph.ph_qp_delta, &sh.trailing_bits)
                     .map_err(backend)?;
             }
+            let placement = local.as_ref().map(|views| (i, views[i].rect));
+            let mut rows = if placement.is_some()
+                || (capture.walks_cus(matches!(sampling, Sampling::PerSample))
+                    && layout.pic_height_in_ctbs_y > 1
+                    && super::needs_row_history(au))
+            {
+                Some(Rows {
+                    syntax: open(i, true)?,
+                    header: sh,
+                    qp_delta: ph.ph_qp_delta,
+                })
+            } else {
+                None
+            };
             let [l0, l1] = &batch.references[i].lists;
             let col = au.slices()[i].collocated_reference(au.picture_header());
             let weights = prediction_weights(&pps, &ph, sh)?;
@@ -267,18 +283,54 @@ impl Recovery {
             } else {
                 None
             };
+            let mut scratch = separate.then(|| surface.allocate(0));
             capture.decode_slice(
                 &mut walker,
-                rows.take(),
-                &mut frame,
+                rows,
+                scratch.as_mut().unwrap_or(&mut frame),
                 &batch.references[i],
                 sampler.as_mut(),
+                placement,
             )?;
+            if let Some(work) = &mut scratch {
+                let rect = match placement {
+                    Some((_, rect)) => rect,
+                    None => region::bounds(au, &layout, &scan, sh.pic_level_slice_idx)?,
+                };
+                filter_boundaries(&mut walker, &sps, &ph, Some(rect));
+                walker
+                    .apply_in_loop_filters_with_alf(work, &filters)
+                    .map_err(backend)?;
+                region::samples(rect, surface.chroma, work, &mut frame)?;
+                if retain {
+                    region::motion(rect, walker.motion_field_for_temporal(), &mut temporal)?;
+                }
+            }
         }
-        let verify_chroma = capture.needs_chroma_proof(&walker, au, &frame)?;
-        walker
-            .apply_in_loop_filters_with_alf(&mut frame, &filters)
-            .map_err(backend)?;
+        if !separate && let FilterPlan::Rebind([i, j]) = plan.filters {
+            // The CABAC and prediction stages have finished. Recover
+            // slots used by earlier slices without exposing them to
+            // any slice that signalled a shorter active list.
+            walker.set_ref_pic_list_l0(self.list(
+                &batch.references[i].lists[0],
+                &surface,
+                &adjusted,
+            )?);
+            walker.set_ref_pic_list_l1(self.list(
+                &batch.references[j].lists[1],
+                &surface,
+                &adjusted,
+            )?);
+        }
+        let verify_chroma = if separate {
+            super::may_need_chroma_proof(au)
+        } else {
+            let check = capture.needs_chroma_proof(&walker, au, &frame)?;
+            walker
+                .apply_in_loop_filters_with_alf(&mut frame, &filters)
+                .map_err(backend)?;
+            check
+        };
         let decoded = Reconstruction {
             poc: batch.poc,
             chroma_format_idc: surface.chroma as u8,
@@ -293,13 +345,15 @@ impl Recovery {
             blocks: capture.finish(),
         };
         let picture = Picture::checked(decoded, au, batch.poc, verify_chroma)?;
-        if !au.picture_header().prefix.ph_non_ref_pic_flag {
+        if retain {
             self.pictures.push(Stored {
                 origin: config.reference_geometry().scaling_origin(),
                 picture: ReferencePicture {
                     poc: batch.poc,
                     frame: Arc::clone(&picture.decoded.frame),
-                    motion_field: Some(Arc::new(walker.motion_field_for_temporal())),
+                    motion_field: Some(Arc::new(
+                        temporal.unwrap_or_else(|| walker.motion_field_for_temporal()),
+                    )),
                 },
             });
         }
@@ -452,6 +506,7 @@ fn parse_headers<T>(
             };
             if sh.sh_slice_type != kind
                 || sh.pic_level_slice_idx != slice.picture_address()
+                || sh.sh_qp_delta != slice.controls.sh_qp_delta.unwrap_or_default()
                 || sh.sh_entry_point_offsets.iter().copied().ne(slice
                     .controls
                     .sh_entry_point_offset_minus1
@@ -474,25 +529,24 @@ fn parse_headers<T>(
             if let Some(header) = sh.embedded_ph.take() {
                 ph = Some(*header);
             }
-            if let Some(h) = &ph
-                && pps.pps_dbf_info_in_ph_flag
-                && h.deblocking.present_flag
-                && !sh.sh_deblocking_params_present_flag
-            {
-                let d = h.deblocking;
-                sh.sh_deblocking_filter_disabled_flag = d.filter_disabled_flag;
-                sh.sh_luma_beta_offset_div2 = d.luma_beta_offset_div2;
-                sh.sh_luma_tc_offset_div2 = d.luma_tc_offset_div2;
-                sh.sh_cb_beta_offset_div2 = d.cb_beta_offset_div2;
-                sh.sh_cb_tc_offset_div2 = d.cb_tc_offset_div2;
-                sh.sh_cr_beta_offset_div2 = d.cr_beta_offset_div2;
-                sh.sh_cr_tc_offset_div2 = d.cr_tc_offset_div2;
-            }
+            // A temporary re-enabled PPS can supply only one set of
+            // defaults. Bind the actual effective offsets for each slice.
+            let dbf = deblocking::effective(au, slice);
+            sh.sh_deblocking_filter_disabled_flag = dbf.is_none();
+            [
+                sh.sh_luma_beta_offset_div2,
+                sh.sh_luma_tc_offset_div2,
+                sh.sh_cb_beta_offset_div2,
+                sh.sh_cb_tc_offset_div2,
+                sh.sh_cr_beta_offset_div2,
+                sh.sh_cr_tc_offset_div2,
+            ] = dbf.unwrap_or_default();
             slices.push(sh);
         }
     }
     let ph = ph.ok_or(DecodeError::InconsistentPicture)?;
     if ph.ph_pic_order_cnt_lsb != u32::from(au.picture_header().ph_pic_order_cnt_lsb)
+        || ph.ph_qp_delta != au.picture_header().ph_qp_delta.unwrap_or_default()
         || ph
             .ph_explicit_scaling_list_enabled_flag
             .then_some(ph.ph_scaling_list_aps_id)
@@ -555,6 +609,29 @@ impl<'a> ResidualAps<'a> {
     }
 }
 
+fn filter_boundaries(
+    walker: &mut CtuWalker<'_, '_>,
+    sps: &SeqParameterSet,
+    ph: &PictureHeader,
+    region: Option<Rect>,
+) {
+    let positions = |axis: &[u32]| axis.iter().map(|n| (n + 1) * 8).collect::<Vec<_>>();
+    let (mut cols, mut rows) = if let Some(b) = &sps.tool_flags.virtual_boundaries {
+        (positions(&b.pos_x_minus1), positions(&b.pos_y_minus1))
+    } else if let Some(b) = &ph.ph_virtual_boundaries {
+        (positions(&b.pos_x_minus1), positions(&b.pos_y_minus1))
+    } else {
+        (Vec::new(), Vec::new())
+    };
+    // A standalone walker does not know about the other slices. The
+    // same §8.8 DBF/SAO gates close all four sides of this rectangle.
+    if let Some(r) = region {
+        cols.extend([r.x, r.x + r.width]);
+        rows.extend([r.y, r.y + r.height]);
+    }
+    walker.set_virtual_boundaries(cols, rows);
+}
+
 fn configure_picture(
     walker: &mut CtuWalker<'_, '_>,
     sps: &SeqParameterSet,
@@ -594,12 +671,7 @@ fn configure_picture(
             .map_err(backend)?;
         walker.set_partition_constraints(pc);
     }
-    let positions = |axis: &[u32]| axis.iter().map(|n| (n + 1) * 8).collect();
-    if let Some(b) = &sps.tool_flags.virtual_boundaries {
-        walker.set_virtual_boundaries(positions(&b.pos_x_minus1), positions(&b.pos_y_minus1));
-    } else if let Some(b) = &ph.ph_virtual_boundaries {
-        walker.set_virtual_boundaries(positions(&b.pos_x_minus1), positions(&b.pos_y_minus1));
-    }
+    filter_boundaries(walker, sps, ph, None);
     let wrap = if pps.pps_ref_wraparound_enabled_flag {
         let min_cb = 1
             << (2 + sps

@@ -4,14 +4,14 @@
 //! unconditionally disables the filter if the PPS disabled it.
 //! It also leaves PH chroma offsets at zero when they should inherit
 //! the signalled luma offsets. The PPS inheritance path handles both.
-use super::DecodeError;
-use crate::{VvcAccessUnit, access::VvcSliceHeader};
+use super::{DecodeError, MAX_LUMA_SAMPLES};
+use crate::{VvcAccessUnit, access::VvcSliceHeader, output::VvcOutputBatch};
 
 pub(super) type Offsets = [i32; 6];
 
 /// None denotes a disabled filter. Only a signalled override takes
 /// precedence. The missing disabled bit on that path infers false.
-fn effective<T>(au: &VvcAccessUnit<T>, slice: &VvcSliceHeader) -> Option<Offsets> {
+pub(super) fn effective<T>(au: &VvcAccessUnit<T>, slice: &VvcSliceHeader) -> Option<Offsets> {
     let ph = au.picture_header();
     let pps = au.config().picture();
     let sh = &slice.controls;
@@ -90,11 +90,9 @@ pub(super) fn replacement<T>(
 // All slices share the PPS and PH. Values routed through either one
 // are already common, so only compare the effective SH overrides.
 // LMCS can genuinely vary per slice and is deliberately excluded.
-fn same_filters(a: &VvcSliceHeader, b: &VvcSliceHeader) -> bool {
+fn same_picture_tools(a: &VvcSliceHeader, b: &VvcSliceHeader) -> bool {
     let (x, y) = (&a.controls, &b.controls);
-    x.sh_sao_luma_used_flag == y.sh_sao_luma_used_flag
-        && x.sh_sao_chroma_used_flag == y.sh_sao_chroma_used_flag
-        && a.sh_alf_enabled_flag == b.sh_alf_enabled_flag
+    a.sh_alf_enabled_flag == b.sh_alf_enabled_flag
         && a.sh_alf_aps_id_luma == b.sh_alf_aps_id_luma
         && a.sh_alf_cb_enabled_flag == b.sh_alf_cb_enabled_flag
         && a.sh_alf_cr_enabled_flag == b.sh_alf_cr_enabled_flag
@@ -106,19 +104,126 @@ fn same_filters(a: &VvcSliceHeader, b: &VvcSliceHeader) -> bool {
         && x.sh_cr_qp_offset.unwrap_or(0) == y.sh_cr_qp_offset.unwrap_or(0)
 }
 
-pub(super) fn check<T>(au: &VvcAccessUnit<T>) -> Result<(), DecodeError> {
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) enum FilterPlan {
+    Picture,
+    // Slice carrying the longest compatible active prefix of each
+    // list. The picture-wide filter and temporal export need both.
+    Rebind([usize; 2]),
+    Separate,
+}
+
+// §8.8.1. If a tile contains several slices, closing only the tile
+// boundaries does not isolate the strips inside that tile.
+pub(super) fn independent<T>(au: &VvcAccessUnit<T>) -> bool {
+    au.slices().len() > 1
+        && au.config().picture().grid.as_ref().is_some_and(|grid| {
+            grid.rectangular_slices().len() == au.slices().len()
+                && (grid.pps_loop_filter_across_slices_enabled_flag == Some(false)
+                    || (grid.pps_loop_filter_across_tiles_enabled_flag == Some(false)
+                        && grid
+                            .pps_exp_slice_height_in_ctus_minus1
+                            .iter()
+                            .all(Vec::is_empty)))
+        })
+}
+
+// The native dispatcher and the reconstruction walker use full
+// coordinates even for a single region. Bound the sum of their
+// picture-wide passes, independently of the peak allocation check.
+pub(super) fn within_work_limit((width, height): (u32, u32), slices: usize) -> bool {
+    let pixels = u64::from(width) * u64::from(height);
+    slices > 0 && pixels <= MAX_LUMA_SAMPLES / slices as u64
+}
+
+pub(super) fn plan<S, T>(
+    au: &VvcAccessUnit<S>,
+    batch: &VvcOutputBatch<T>,
+    walker: bool,
+) -> Result<FilterPlan, DecodeError> {
     if au.slices().len() < 2 {
-        return Ok(());
+        return Ok(FilterPlan::Picture);
     }
     let first = &au.slices()[0];
     let common = effective(au, first);
+    let mut reason = None;
     for slice in &au.slices()[1..] {
-        if common != effective(au, slice) {
-            return Err(DecodeError::Unsupported("per-slice deblocking overrides"));
-        }
-        if !same_filters(first, slice) {
+        if !same_picture_tools(first, slice) {
             return Err(DecodeError::Unsupported("per-slice loop-filter parameters"));
         }
+        let (x, y) = (&first.controls, &slice.controls);
+        if common != effective(au, slice) {
+            reason = Some("per-slice deblocking overrides");
+        } else if x.sh_sao_luma_used_flag != y.sh_sao_luma_used_flag
+            || x.sh_sao_chroma_used_flag != y.sh_sao_chroma_used_flag
+        {
+            reason.get_or_insert("per-slice loop-filter parameters");
+        }
     }
-    Ok(())
+    // The backend resolves both deblocking and exported collocated
+    // POCs against the last slice's active lists. If the active counts
+    // differ, a common prefix can be extended *after* reconstruction.
+    // A conflicting target at a shared index needs independent walkers.
+    if batch.references.len() != au.slices().len() {
+        return Err(DecodeError::InconsistentPicture);
+    }
+    let last = batch.references.len() - 1;
+    let mut owner = [last; 2];
+    for i in 0..last {
+        for (list, index) in owner.iter_mut().enumerate() {
+            let a = &batch.references[*index].lists[list];
+            let b = &batch.references[i].lists[list];
+            let na = a.partition_point(|r| r.active);
+            let nb = b.partition_point(|r| r.active);
+            if a[..na]
+                .iter()
+                .zip(&b[..nb])
+                .any(|(x, y)| x.target != y.target)
+            {
+                reason.get_or_insert("per-slice reference lists");
+            }
+            if nb > na {
+                *index = i;
+            }
+        }
+    }
+    let Some(reason) = reason else {
+        return if owner == [last; 2] {
+            Ok(FilterPlan::Picture)
+        } else if walker {
+            Ok(FilterPlan::Rebind(owner))
+        } else {
+            Err(DecodeError::Unsupported("per-slice reference lists"))
+        };
+    };
+    if !walker
+        || super::walker_sequence(au.config()).is_err()
+        || !independent(au)
+        || first
+            .sh_alf_enabled_flag
+            .or(au.picture_header().ph_alf_enabled_flag)
+            == Some(true)
+    {
+        return Err(DecodeError::Unsupported(reason));
+    }
+    if !within_work_limit(
+        au.config().reference_geometry().coded_size(),
+        au.slices().len(),
+    ) {
+        return Err(DecodeError::Limit);
+    }
+    Ok(FilterPlan::Separate)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn repeated_full_picture_passes_share_one_work_limit() {
+        let pair = (8192, 2048);
+        assert!(within_work_limit(pair, 2));
+        assert!(!within_work_limit(pair, 3));
+        assert!(!within_work_limit((u32::MAX, u32::MAX), usize::MAX));
+    }
 }

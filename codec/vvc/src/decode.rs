@@ -17,6 +17,7 @@ use oxideav_h266::{
 #[cfg(feature = "decode")]
 mod blocks;
 mod deblocking;
+use deblocking::FilterPlan;
 #[cfg(feature = "decode")]
 mod hash;
 #[cfg(feature = "decode")]
@@ -80,10 +81,14 @@ pub fn check_limits(config: &VvcConfig) -> Result<(), DecodeError> {
             "mixed NAL unit types in one picture",
         ));
     }
-    check_buffers(config, &[])
+    check_buffers(config, &[], FilterPlan::Picture)
 }
 
-fn check_buffers(config: &VvcConfig, shifts: &[ReferenceShift]) -> Result<(), DecodeError> {
+fn check_buffers(
+    config: &VvcConfig,
+    shifts: &[ReferenceShift],
+    plan: FilterPlan,
+) -> Result<(), DecodeError> {
     let seq = config.sequence();
     let sps = &seq.prefix;
     let footprint = |w: u32, h: u32| {
@@ -110,6 +115,12 @@ fn check_buffers(config: &VvcConfig, shifts: &[ReferenceShift]) -> Result<(), De
             u64::from(p.dpb_max_dec_pic_buffering_minus1) + 1
         });
     let (mut luma, mut total) = (pixels * retained, samples * retained);
+    if plan == FilterPlan::Separate {
+        let (width, height) = config.reference_geometry().coded_size();
+        let (p, s) = footprint(width, height)?;
+        luma += p;
+        total += s;
+    }
     for shift in shifts {
         let pps = &config.picture().prefix;
         let (w, h) = shift.dimensions(
@@ -160,6 +171,8 @@ struct DecodePlan {
     path: DecodePath,
     #[cfg(feature = "decode")]
     sampling: Sampling,
+    #[cfg(feature = "decode")]
+    filters: FilterPlan,
 }
 
 enum Sampling {
@@ -343,6 +356,7 @@ impl DecodePath {
                 .sps_ref_pic_resampling_enabled_flag;
             let leaves = rpr
                 || observe
+                || au.slices().len() > 1
                 || chroma_bdpcm(au.config())
                 || au.config().sequence().sps_explicit_mts_inter_enabled_flag == Some(true);
             if generated || suffix || (leaves && walker_sequence(au.config()).is_ok()) {
@@ -355,12 +369,13 @@ impl DecodePath {
         };
         let mut sampling = Sampling::Uniform(Vec::new());
         let mut native = false;
+        let mut filters = FilterPlan::Picture;
         if !batch.skipped_rasl {
-            deblocking::check(au)?;
+            filters = deblocking::plan(au, batch, path == Self::Walker)?;
             // StreamDecoder does not return a motion field. For a Walker
             // the decoded motion and pre-filter planes can still prove
             // that no affected edge exists, even with no DPH.
-            if path == Self::Stream
+            if (path == Self::Stream || filters == FilterPlan::Separate)
                 && may_need_chroma_proof(au)
                 && picture_hashes(au).iter().next().is_none()
             {
@@ -417,14 +432,18 @@ impl DecodePath {
                 return Err(DecodeError::Unsupported("mixed or subpicture RPR"));
             }
             match &sampling {
-                Sampling::Uniform(shifts) => check_buffers(au.config(), shifts)?,
+                Sampling::Uniform(shifts) => check_buffers(au.config(), shifts, filters)?,
                 Sampling::PerSample => check_resampling(au)?,
             }
+        } else if filters == FilterPlan::Separate {
+            check_buffers(au.config(), &[], filters)?;
         }
         Ok(DecodePlan {
             path,
             #[cfg(feature = "decode")]
             sampling,
+            #[cfg(feature = "decode")]
+            filters,
         })
     }
 }
@@ -779,9 +798,7 @@ impl Decoder {
                 if batch.skipped_rasl {
                     return Ok(None);
                 }
-                return recovery
-                    .decode(au, &batch, &plan.sampling, budget)
-                    .map(Some);
+                return recovery.decode(au, &batch, &plan, budget).map(Some);
             }
         };
 

@@ -4,6 +4,7 @@ use oxideav_h266::{
     inter::{MotionField, MotionVector, MvField, set_chroma_subsampling, set_ref_subpic_clip},
     leaf_cu::{CuPredMode, IspSplitType, LeafCuInfo, LeafCuResidual},
     reconstruct::{PictureBuffer, chroma_subsampling},
+    sao::SaoPicture,
     slice_header::SliceType,
 };
 
@@ -23,24 +24,30 @@ use crate::{
 
 /// The backend's tile, ALF and global dual-tree dispatchers are private.
 /// Never skip syntax or decode a slice a second time to recover it.
-fn check_traversal<T>(walker: &CtuWalker<'_, '_>, au: &VvcAccessUnit<T>) -> Result<()> {
+fn check_traversal<T>(
+    walker: &CtuWalker<'_, '_>,
+    au: &VvcAccessUnit<T>,
+    local: bool,
+) -> Result<()> {
     let config = au.config();
     walker_sequence(config).map_err(BlockMapError::Unsupported)?;
     let layout = walker.layout();
     let sh = walker.slice_header();
-    if au.slices().len() != 1 || config.picture().tile_count() != 1 {
+    if !local && (au.slices().len() != 1 || config.picture().tile_count() != 1) {
         return Err(BlockMapError::Unsupported("tile or slice partitions"));
     }
     if sh.sh_alf_enabled_flag {
         return Err(BlockMapError::Unsupported("ALF CTU syntax"));
     }
-    check_rows(au, sh.sh_sao_luma_used_flag || sh.sh_sao_chroma_used_flag).map_err(
-        |err| match err {
-            DecodeError::Limit => BlockMapError::BudgetExceeded,
-            DecodeError::Unsupported(reason) => BlockMapError::Unsupported(reason),
-            _ => BlockMapError::Inconsistent,
-        },
-    )?;
+    if !local {
+        check_rows(au, sh.sh_sao_luma_used_flag || sh.sh_sao_chroma_used_flag).map_err(|err| {
+            match err {
+                DecodeError::Limit => BlockMapError::BudgetExceeded,
+                DecodeError::Unsupported(reason) => BlockMapError::Unsupported(reason),
+                _ => BlockMapError::Inconsistent,
+            }
+        })?;
+    }
     if sh.sh_slice_type == SliceType::I
         && walker
             .sps()
@@ -138,8 +145,9 @@ impl Capture {
         au: &VvcAccessUnit<T>,
         crop: Rect,
         budget: Option<usize>,
+        local: bool,
     ) -> std::result::Result<Self, DecodeError> {
-        let traversal = check_traversal(walker, au);
+        let traversal = check_traversal(walker, au, local);
         let inter_mts = requires_inter_mts_check(au);
         if inter_mts && traversal.is_err() {
             return Err(DecodeError::InconsistentPicture);
@@ -154,13 +162,8 @@ impl Capture {
             None => Err(BlockMapError::Disabled),
             Some(0) => Err(BlockMapError::BudgetExceeded),
             Some(budget) => traversal.and_then(|()| {
-                Builder::new(
-                    layout.pic_width_luma,
-                    layout.pic_height_luma,
-                    layout.ctb_size_y,
-                    crop,
-                    budget,
-                )
+                let (width, height) = au.config().reference_geometry().coded_size();
+                Builder::new(width, height, layout.ctb_size_y, crop, budget)
             }),
         };
         Ok(Self {
@@ -208,8 +211,9 @@ impl Capture {
         frame: &mut PictureBuffer,
         references: &VvcSliceReferences<()>,
         mut sampler: Option<&mut Sampler<'_>>,
+        placement: Option<(usize, Rect)>,
     ) -> std::result::Result<(), DecodeError> {
-        if !self.walks_cus(sampler.is_some()) {
+        if placement.is_none() && !self.walks_cus(sampler.is_some()) {
             walker.decode_picture_into(frame).map_err(backend)?;
             return walker.finish_slice().map_err(backend);
         }
@@ -221,7 +225,8 @@ impl Capture {
         set_ref_subpic_clip(None);
         let (sw, sh) = chroma_subsampling(u32::from(walker.sps().sps_chroma_format_idc));
         set_chroma_subsampling(sw as u32, sh as u32);
-        let layout = *walker.layout();
+        let full = *walker.layout();
+        let layout = rows.as_ref().map_or(full, |r| *r.syntax.layout());
         let prediction_start = rows.as_ref().map(|_| walker.arith_bits_consumed());
         for ctu in CtuIter::raster(&layout) {
             let syntax = if let Some(rows) = &mut rows {
@@ -233,11 +238,30 @@ impl Capture {
                 &mut *walker
             };
             syntax.decode_sao_for_ctu(&ctu).map_err(backend)?;
-            let (cus, infos, residuals) = syntax.decode_ctu_full(&ctu).map_err(backend)?;
+            let (mut cus, mut infos, residuals) = syntax.decode_ctu_full(&ctu).map_err(backend)?;
             if cus.len() != infos.len() || cus.len() != residuals.len() {
                 return Err(DecodeError::InconsistentPicture);
             }
-            for ((cu, info), residual) in cus.iter().zip(&infos).zip(&residuals) {
+            for ((cu, info), residual) in cus.iter_mut().zip(&mut infos).zip(&residuals) {
+                if let Some((_, rect)) = placement {
+                    if cu.ctu_addr_rs != ctu.ctu_addr_rs
+                        || (cu.cu.x, cu.cu.y) != (info.x0, info.y0)
+                        || cu.cu.x + cu.cu.w > rect.width
+                        || cu.cu.y + cu.cu.h > rect.height
+                    {
+                        return Err(DecodeError::InconsistentPicture);
+                    }
+                    // All transform subpart offsets, motion differences
+                    // and levels remain relative to their original CU.
+                    cu.ctu_addr_rs = (rect.y / full.ctb_size_y + ctu.y_ctb)
+                        * full.pic_width_in_ctbs_y
+                        + rect.x / full.ctb_size_y
+                        + ctu.x_ctb;
+                    cu.cu.x += rect.x;
+                    cu.cu.y += rect.y;
+                    info.x0 = cu.cu.x;
+                    info.y0 = cu.cu.y;
+                }
                 if self.inter_mts && has_inter_mts_idx(info, &residual.luma_levels)? {
                     return Err(DecodeError::Unsupported("explicit inter MTS syntax"));
                 }
@@ -254,8 +278,10 @@ impl Capture {
                 if info.tree != TreeType::DualTreeChroma
                     && let Ok(builder) = &mut self.map
                 {
-                    let recorded = leaf(walker, cu, info, references).and_then(|unit| {
-                        if unit.ctu_address != ctu.ctu_addr_rs {
+                    let recorded = leaf(walker, cu, info, references).and_then(|mut unit| {
+                        if let Some((index, _)) = placement {
+                            unit.slice_index = index;
+                        } else if unit.ctu_address != ctu.ctu_addr_rs {
                             return Err(BlockMapError::Inconsistent);
                         }
                         builder.push(unit)
@@ -269,10 +295,29 @@ impl Capture {
                 return Err(DecodeError::InconsistentPicture);
             }
         }
-        rows.as_mut()
-            .map_or(walker, |r| &mut r.syntax)
-            .finish_slice()
-            .map_err(backend)
+        let Some(rows) = &mut rows else {
+            return walker.finish_slice().map_err(backend);
+        };
+        rows.syntax.finish_slice().map_err(backend)?;
+        if let Some((_, rect)) = placement
+            && (walker.slice_header().sh_sao_luma_used_flag
+                || walker.slice_header().sh_sao_chroma_used_flag)
+        {
+            let source = rows.syntax.sao_picture();
+            let mut full_sao =
+                SaoPicture::empty(full.pic_width_in_ctbs_y, full.pic_height_in_ctbs_y);
+            for y in 0..layout.pic_height_in_ctbs_y {
+                for x in 0..layout.pic_width_in_ctbs_y {
+                    full_sao.set(
+                        rect.x / full.ctb_size_y + x,
+                        rect.y / full.ctb_size_y + y,
+                        source.get(x, y),
+                    );
+                }
+            }
+            walker.set_sao_picture(full_sao).map_err(backend)?;
+        }
+        Ok(())
     }
 
     pub(in crate::decode) fn finish(self) -> Result<BlockMap> {
