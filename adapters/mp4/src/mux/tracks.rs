@@ -5,7 +5,7 @@ use media_core::MediaFrame;
 
 use crate::{
     errors::{Mp4AdapterError, Mp4AdapterResult},
-    track::{encode_video_sample_entry, supports_cmaf_audio_codec},
+    track::encode_video_sample_entry,
 };
 
 use super::{
@@ -17,7 +17,7 @@ use super::{
 
 pub(crate) enum TrackSelection {
     /// A file takes all configured tracks at the first explicit fragment cut.
-    Configured,
+    Configured { expect_audio: bool },
     Expected {
         video: bool,
         audio: bool,
@@ -66,7 +66,13 @@ pub(crate) struct PendingSample {
 pub(super) struct TrackClock(i128);
 
 impl TrackClock {
-    fn join(raw: u64, base: Option<u64>, peer: &[BufferedSample], peer_end: Option<u64>) -> Self {
+    fn join(
+        raw: u64,
+        base: Option<u64>,
+        peer: &[BufferedSample],
+        peer_end: Option<u64>,
+        selection: &TrackSelection,
+    ) -> Self {
         const MAX_STARTUP_SKEW_NS: u64 = 500_000_000;
         let anchor = match base {
             Some(base) if raw < base => peer
@@ -75,7 +81,11 @@ impl TrackClock {
                 .or(peer_end)
                 .unwrap_or(base)
                 .max(base),
-            None if let (Some(first), Some(last)) = (peer.first(), peer.last())
+            // Recordings arrive on the input's common media clock. A large
+            // first-packet offset can be an intentional edit. Only a live
+            // packager may be joining two independent clock epochs here.
+            None if matches!(selection, TrackSelection::Expected { .. })
+                && let (Some(first), Some(last)) = (peer.first(), peer.last())
                 && (first.dts_ns.saturating_sub(raw) > MAX_STARTUP_SKEW_NS
                     || raw.saturating_sub(last.dts_ns) > MAX_STARTUP_SKEW_NS) =>
             {
@@ -143,20 +153,24 @@ impl FragmentMux {
 
     fn prepare_input(&mut self, frame: &MediaFrame) -> Mp4AdapterResult<Input> {
         let (video, audio) = match self.selection {
-            TrackSelection::Configured => (true, true),
+            TrackSelection::Configured { .. } => (true, true),
             TrackSelection::Expected { video, audio, .. } => (video, audio),
         };
-        if audio && matches!(self.kind, super::InitKind::Cmaf) {
+        if audio && let super::InitKind::Segmented(profile) = self.kind {
             let codec = match frame {
                 MediaFrame::AudioConfig { config, .. } => Some(config.as_ref().into()),
                 MediaFrame::Audio { frame_info, .. } => Some(frame_info.codec_id),
                 _ => None,
             };
             if let Some(codec) = codec
-                && !supports_cmaf_audio_codec(codec)
+                && !profile.supports_audio(codec)
             {
                 return Err(Mp4AdapterError::UnsupportedCodec(format!(
-                    "CMAF audio profile for {}",
+                    "{} audio profile for {}",
+                    match profile {
+                        super::SegmentProfile::Cmaf => "CMAF",
+                        super::SegmentProfile::IsoffLive => "ISO BMFF live DASH",
+                    },
                     codec.get_codec_name()
                 )));
             }
@@ -251,6 +265,7 @@ impl FragmentMux {
                         self.base_ns,
                         &self.audio.samples,
                         self.audio_end_ns(),
+                        &self.selection,
                     )
                 });
                 let dts_ns = clock.decode_time(raw_dts_ns)?;
@@ -285,7 +300,7 @@ impl FragmentMux {
                     return self.unconfigured_sample("audio");
                 };
                 require_codec(cfg.codec, frame_info.codec_id)?;
-                let packet_ticks = cfg.validate_sample(payload)?;
+                let packet = cfg.validate_sample(payload)?;
                 let raw_ts = frame_info.timestamp_nano;
                 let clock = self.audio.clock.unwrap_or_else(|| {
                     let video_end = self.base_ns.map(|base| {
@@ -294,12 +309,18 @@ impl FragmentMux {
                             super::VIDEO_TIMESCALE,
                         ))
                     });
-                    TrackClock::join(raw_ts, self.base_ns, &self.video.samples, video_end)
+                    TrackClock::join(
+                        raw_ts,
+                        self.base_ns,
+                        &self.video.samples,
+                        video_end,
+                        &self.selection,
+                    )
                 });
                 let translated_ts = clock.decode_time(raw_ts)?;
                 let floor_ns = self.audio_end_ns().or(self.base_ns).unwrap_or_default();
                 let dts_ns = translated_ts.max(floor_ns);
-                let ticks = cfg.sample_ticks(frame_info, packet_ticks);
+                let ticks = cfg.sample_ticks(frame_info, packet.ticks);
                 let step_ns = rescale_ticks_to_ns(u64::from(ticks), cfg.timescale.get());
                 let gap = self
                     .audio_tail
@@ -315,7 +336,7 @@ impl FragmentMux {
                         ingested_at: frame_info.ingested_at,
                         dts_ns,
                         pts_ns: i128::from(dts_ns),
-                        is_sync: true,
+                        is_sync: packet.is_sync,
                         gap_before: gap,
                         intrinsic_duration_ticks: Some(ticks),
                         payload: payload.clone(),
@@ -326,11 +347,11 @@ impl FragmentMux {
         }
     }
 
-    fn unconfigured_sample(&self, kind: &str) -> Mp4AdapterResult<Input> {
-        if self.initialized() && matches!(self.selection, TrackSelection::Configured) {
-            return Err(Mp4AdapterError::InvalidFragment(format!(
-                "received {kind} sample after fMP4 initialization without a {kind} track"
-            )));
+    fn unconfigured_sample(&self, kind: &'static str) -> Mp4AdapterResult<Input> {
+        if matches!(self.selection, TrackSelection::Configured { .. }) {
+            // A file or stdout recording cannot signal a skipped sample to
+            // a live delivery driver. Reject it even before the first cut.
+            return Err(Mp4AdapterError::MissingTrackConfiguration { kind });
         }
         Ok(Input::Ignored)
     }
@@ -346,7 +367,9 @@ impl FragmentMux {
             Track::Audio { step_ns, edit } => {
                 // A source edit belongs to the recording. An open
                 // live publication may loop or replace that source.
-                if matches!(self.selection, TrackSelection::Configured) && !self.initialized() {
+                if matches!(self.selection, TrackSelection::Configured { .. })
+                    && !self.initialized()
+                {
                     if self.audio.clock.is_none() {
                         self.audio_edit = edit;
                     } else if edit.is_some() {

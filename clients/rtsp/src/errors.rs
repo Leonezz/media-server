@@ -96,6 +96,12 @@ pub enum RtspClientError {
     #[error("rtp adapter error: {0}")]
     RtpAdapter(#[from] RtpAdapterError),
 
+    #[error("RTSP outbound queue limit exceeded")]
+    OutputLimit,
+
+    #[error("drain pending RTSP TCP output before TEARDOWN")]
+    PendingTcpOutput,
+
     #[error("rtsp protocol error: {0}")]
     Protocol(String),
 
@@ -136,6 +142,19 @@ pub enum RtspClientError {
 
     #[error("unexpected EOF during RTSP {0}")]
     UnexpectedEof(&'static str),
+
+    #[error(
+        "RTSP PLAY succeeded but no UDP RTP was accepted on {tracks} tracks ({datagrams} datagrams, {rtp} RTP, {rtcp} RTCP, {unexpected_pt} unexpected payload types)"
+    )]
+    NoUdpRtp {
+        tracks: usize,
+        datagrams: u64,
+        rtp: u64,
+        rtcp: u64,
+        unexpected_pt: u64,
+        #[source]
+        source: Option<Box<RtspClientError>>,
+    },
 
     #[error("rtsp read idle timeout after {0:?}")]
     ReadIdleTimeout(Duration),
@@ -181,6 +200,8 @@ impl Diagnostic for RtspClientError {
             Self::RtpSession(e) => return e.diagnostic(),
             Self::Srtp(e) => e.diagnostic_or("rtsp.srtp"),
             Self::RtpAdapter(e) => return e.diagnostic(),
+            Self::OutputLimit => reason!("rtsp.output_limit"),
+            Self::PendingTcpOutput => reason!("rtsp.pending_tcp_output"),
             Self::Protocol(_) => reason!("rtsp.protocol"),
             Self::UnexpectedStatus { status, method } => {
                 reason!("rtsp.status", status = u16::from(*status), method = *method)
@@ -208,6 +229,21 @@ impl Diagnostic for RtspClientError {
                 configuration = *configuration
             ),
             Self::UnexpectedEof(stage) => reason!("rtsp.unexpected_eof", stage = *stage),
+            Self::NoUdpRtp {
+                tracks,
+                datagrams,
+                rtp,
+                rtcp,
+                unexpected_pt,
+                ..
+            } => reason!(
+                "rtsp.udp_no_accepted_rtp",
+                tracks = *tracks,
+                datagrams = *datagrams,
+                rtp = *rtp,
+                rtcp = *rtcp,
+                unexpected_pt = *unexpected_pt
+            ),
             Self::ReadIdleTimeout(timeout) => {
                 reason!("client.read_timeout", timeout_ms = millis(timeout))
             }

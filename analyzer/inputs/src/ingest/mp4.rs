@@ -141,21 +141,6 @@ impl Mp4Record {
     }
 }
 
-#[derive(Debug, Clone)]
-enum Configuration {
-    Transport(Arc<Encoded>),
-    Eac3(Arc<codec_ac3::Eac3Config>),
-}
-
-impl Configuration {
-    fn transport(&self) -> Option<&Encoded> {
-        match self {
-            Self::Transport(c) => Some(c),
-            Self::Eac3(_) => None,
-        }
-    }
-}
-
 #[derive(Debug, Clone, Default)]
 pub(crate) struct Mp4Records {
     pub(crate) parameters: crate::index::parameters::mp4::Mp4Parameters,
@@ -165,7 +150,7 @@ pub(crate) struct Mp4Records {
     descriptions: imbl::HashMap<TrackId, Arc<[Mp4Description]>>,
     positions: imbl::HashMap<PacketId, Mp4BoxPosition>,
     // Only configurations are retained. The compressed samples already belong to ByteSource.
-    configs: imbl::HashMap<FrameId, Configuration>,
+    configs: imbl::HashMap<FrameId, Arc<Encoded>>,
     // Track IDs are local to an initialization segment. Edits remain in
     // source ticks across changes of sample description and PCM clock.
     edits: imbl::HashMap<(PacketId, u32), mp4_adapter::timeline::PresentationEdit>,
@@ -230,7 +215,7 @@ impl Mp4Records {
             audio_format,
             config,
             ..
-        } = self.configs.get(&sample.config?)?.transport()?
+        } = self.configs.get(&sample.config?)?.as_ref()
         else {
             return None;
         };
@@ -240,18 +225,17 @@ impl Mp4Records {
     pub(crate) fn audible_samples_at(&self, id: FrameId, output_rate: u32) -> Option<Range<usize>> {
         let sample = self.frames.get(&id)?;
         let indexed = sample.audible_samples.as_ref()?;
-        if let Some(Configuration::Eac3(config)) =
-            sample.config.and_then(|id| self.configs.get(&id))
-        {
-            let rate = NonZeroU32::new(config.streams()[0].sample_rate())?;
-            let scale = |n: usize| usize::try_from(scale_ticks(n as u128, rate, output_rate)).ok();
-            return Some(scale(indexed.start)?..scale(indexed.end)?);
-        }
         let Some((codec, rate)) = self.audio_clock(sample) else {
             return Some(indexed.clone());
         };
         if rate == output_rate || rate == 0 {
             return Some(indexed.clone());
+        }
+        if codec == AudioCodecCommon::EAC3 {
+            // Local inspection keeps a short final group at its actual extent.
+            let rate = NonZeroU32::new(rate)?;
+            let scale = |n: usize| usize::try_from(scale_ticks(n as u128, rate, output_rate)).ok();
+            return Some(scale(indexed.start)?..scale(indexed.end)?);
         }
         if let Some(edit) = self
             .edits
@@ -373,7 +357,7 @@ impl Movie for AnalysisSession {
             .mp4
             .configs
             .get(&cfg)
-            .and_then(Configuration::transport)
+            .map(Arc::as_ref)
     }
 
     fn mp4_inspect_target(&self, frame: &MediaFrame) -> InspectTarget {
@@ -714,11 +698,7 @@ impl Mp4Delivery {
         mp4.presentation_spans.clear();
         let records = mp4.frames.clone();
         for (id, record) in &records {
-            let rate = match record.config.and_then(|c| mp4.configs.get(&c)) {
-                Some(Configuration::Eac3(config)) => Some(config.streams()[0].sample_rate()),
-                _ => mp4.audio_clock(record).map(|(_, rate)| rate),
-            }
-            .or_else(|| {
+            let rate = mp4.audio_clock(record).map(|(_, rate)| rate).or_else(|| {
                 let track = draft.frames[id.0 as usize].track_id;
                 draft.tracks[track.0 as usize].sample_rate
             });
@@ -847,7 +827,7 @@ impl Mp4Indexer {
                 .container_configs
                 .mp4
                 .configs
-                .insert(id, Configuration::Transport(Arc::new(frame)));
+                .insert(id, Arc::new(frame));
         }
         let description = record.description_id(state.id);
         let config = record.config;
@@ -869,8 +849,7 @@ impl Mp4Indexer {
             mp4.parameters
                 .record_sample(indexed, description, config, batch);
         } else if matches!(source.payload, SamplePayload::Description(_))
-            && let Some(Encoded::VideoConfig { config, .. }) =
-                mp4.configs.get(&id).and_then(Configuration::transport)
+            && let Some(Encoded::VideoConfig { config, .. }) = mp4.configs.get(&id).map(Arc::as_ref)
         {
             mp4.parameters
                 .record_description(indexed, description, config);
@@ -973,14 +952,11 @@ impl Track {
                 let config = record
                     .config
                     .and_then(|id| draft.container_configs.mp4.configs.get(&id));
-                capabilities.reason = match config {
-                    Some(Configuration::Eac3(_)) if indexed.codec == crate::codecs::EAC3 => None,
-                    _ => crate::codecs::preview_limit(
-                        draft.container_configs.video,
-                        &indexed.codec,
-                        config.and_then(Configuration::transport),
-                    ),
-                };
+                capabilities.reason = crate::codecs::preview_limit(
+                    draft.container_configs.video,
+                    &indexed.codec,
+                    config.map(Arc::as_ref),
+                );
             }
             capabilities.indexed = true;
             capabilities.preview_compatible =
@@ -1108,7 +1084,7 @@ fn index_units(
         let config = record
             .config
             .and_then(|id| configs.mp4.configs.get(&id))
-            .and_then(Configuration::transport);
+            .map(Arc::as_ref);
         if let Some(syntax) = audio.mp4_syntax(frame.kind, config) {
             one(syntax.kind, syntax.target, syntax.label);
         } else if frame.kind == FrameKind::Audio {

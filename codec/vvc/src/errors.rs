@@ -29,6 +29,10 @@ pub enum VvcCodecError {
 }
 
 impl VvcCodecError {
+    pub(crate) const EXPECTED_START_CODE: &str = "expected a start code";
+    pub(crate) const EMPTY_NAL_UNIT: &str = "empty NAL unit";
+    pub(crate) const MISSING_REQUIRED_ZERO_BYTE: &str = "missing required zero_byte";
+
     pub(crate) fn picture(reason: &'static str) -> Self {
         Self::InvalidPicture { reason }
     }
@@ -58,7 +62,18 @@ impl Diagnostic for VvcCodecError {
             Self::InvalidEbsp { offset } => reason!("vvc.invalid_ebsp", offset),
             Self::Sei(_) => reason!("vvc.invalid_sei"),
             Self::StreamNal(ref e) => return e.diagnostic(),
-            Self::AnnexB { offset, reason } => reason!("vvc.annex_b", offset, reason),
+            Self::AnnexB { offset, reason } => {
+                // AnnexB is publicly constructible. Only project reviewed causes,
+                // even when another caller supplies a syntactically valid label.
+                let diagnostic = reason!("vvc.annex_b", offset);
+                let label = match reason {
+                    Self::EXPECTED_START_CODE => "expected_start_code",
+                    Self::EMPTY_NAL_UNIT => "empty_nal_unit",
+                    Self::MISSING_REQUIRED_ZERO_BYTE => "missing_required_zero_byte",
+                    _ => return Some(diagnostic),
+                };
+                diagnostic.field("reason", label)
+            }
         })
     }
 }

@@ -11,9 +11,11 @@ mod object_order;
 
 fn catalog_bytes() -> Bytes {
     let (video, _) = moq_adapter::codec_bridge::build_video_msf_track(
+        // The catalog describes the same 64x64 picture as vp8_sample().
+        // Its configuration is usable even before the first picture arrives.
         &codec_common::video::VideoConfig::Vp8(Default::default()),
-        None,
-        None,
+        Some(64),
+        Some(64),
         None,
         None,
     )
@@ -300,7 +302,8 @@ async fn catalog_publish_is_not_a_grant_for_its_individual_media_tracks() {
     tokio::time::timeout(Duration::from_secs(2), async {
         loop {
             let description = session.center.describe(&key.stream_id).await.unwrap();
-            if description.video_config.is_some() {
+            if let Some(config) = description.video_config {
+                assert_eq!(config.dimensions(), Some((64, 64)));
                 assert_eq!(
                     description.snapshot.video.codec(),
                     Some(VideoCodecCommon::VP8)

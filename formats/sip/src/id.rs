@@ -1,6 +1,10 @@
 //! Validated GB/T 28181 20-digit device/channel/server identifier and redacted SIP URI.
 
-use std::{fmt, str::FromStr};
+use std::{
+    fmt,
+    net::{Ipv6Addr, SocketAddr},
+    str::FromStr,
+};
 
 use wire_codec::InspectLabel;
 
@@ -102,6 +106,19 @@ pub struct SipUri {
 }
 
 impl SipUri {
+    /// Build a GB/T 28181 Request-URI without reparsing or losing a port
+    /// when the destination address contains colons.
+    pub fn for_endpoint(id: &GbDeviceId, endpoint: SocketAddr) -> Self {
+        Self {
+            scheme: "sip".to_owned(),
+            user: Some(id.to_string()),
+            has_password: false,
+            host: endpoint.ip().to_string(),
+            port: Some(endpoint.port()),
+            params: String::new(),
+        }
+    }
+
     pub fn parse(raw: &str) -> SipFormatResult<Self> {
         if crate::message::contains_ctl(raw) {
             return Err(SipFormatError::InvalidUri);
@@ -135,15 +152,21 @@ impl SipUri {
             }
             None => (None, false, authority_and_user),
         };
-        let (host, port) = parse_host_port(hostport)?;
-        if host.is_empty() {
+        // The URI uses a literal ':'. Via sent-by instead permits linear
+        // whitespace around the COLON separator (RFC 3261 §25.1).
+        if hostport.contains(char::is_whitespace) {
             return Err(SipFormatError::InvalidUri);
         }
+        let (host, port) = split_host_port(hostport).ok_or(SipFormatError::InvalidUri)?;
+        let port = port
+            .map(str::parse)
+            .transpose()
+            .map_err(|_| SipFormatError::InvalidUri)?;
         Ok(Self {
             scheme: scheme_lower,
             user,
             has_password,
-            host,
+            host: host.to_owned(),
             port,
             params,
         })
@@ -167,6 +190,15 @@ impl SipUri {
             out.push_str(u);
             out.push('@');
         }
+        self.push_host_port(&mut out);
+        if !self.params.is_empty() {
+            out.push(';');
+            out.push_str(&self.params);
+        }
+        Ok(out)
+    }
+
+    fn push_host_port(&self, out: &mut String) {
         if self.host.contains(':') && !self.host.starts_with('[') {
             out.push('[');
             out.push_str(&self.host);
@@ -178,11 +210,6 @@ impl SipUri {
             out.push(':');
             out.push_str(&p.to_string());
         }
-        if !self.params.is_empty() {
-            out.push(';');
-            out.push_str(&self.params);
-        }
-        Ok(out)
     }
 
     /// Safe representation omitting userinfo passwords and query strings.
@@ -196,10 +223,9 @@ impl SipUri {
         } else {
             ""
         };
-        match self.port {
-            Some(p) => format!("{}:{user}{}:{p}", self.scheme, self.host),
-            None => format!("{}:{user}{}", self.scheme, self.host),
-        }
+        let mut out = format!("{}:{user}", self.scheme);
+        self.push_host_port(&mut out);
+        out
     }
 }
 
@@ -218,25 +244,25 @@ impl fmt::Display for SipUri {
     }
 }
 
-fn parse_host_port(hp: &str) -> SipFormatResult<(String, Option<u16>)> {
-    if let Some(rest) = hp.strip_prefix('[') {
-        let (addr, tail) = rest.split_once(']').ok_or(SipFormatError::InvalidUri)?;
-        let port = if tail.is_empty() {
-            None
-        } else if let Some(p) = tail.strip_prefix(':') {
-            Some(p.parse::<u16>().map_err(|_| SipFormatError::InvalidUri)?)
-        } else {
-            return Err(SipFormatError::InvalidUri);
-        };
-        return Ok((addr.to_owned(), port));
-    }
-    if let Some((host, port_str)) = hp.rsplit_once(':')
-        && !host.contains(':')
-    {
-        let port = port_str
-            .parse::<u16>()
-            .map_err(|_| SipFormatError::InvalidUri)?;
-        return Ok((host.to_owned(), Some(port)));
-    }
-    Ok((hp.to_owned(), None))
+/// RFC 3261 §25.1 hostport and Via sent-by share IPv6reference. Keep
+/// borrowed spans for Via inspection. The received parameter is not sent-by.
+pub(crate) fn split_host_port(raw: &str) -> Option<(&str, Option<&str>)> {
+    let (host, tail) = if let Some(rest) = raw.strip_prefix('[') {
+        let (addr, tail) = rest.split_once(']')?;
+        addr.parse::<Ipv6Addr>().ok()?;
+        (addr, tail.trim_start())
+    } else {
+        let (host, tail) = raw.split_at(raw.find(':').unwrap_or(raw.len()));
+        let host = host.trim_end();
+        if host.is_empty() || host.contains(['[', ']']) || host.contains(char::is_whitespace) {
+            return None;
+        }
+        (host, tail)
+    };
+    let port = if tail.is_empty() {
+        None
+    } else {
+        Some(tail.strip_prefix(':')?.trim_start())
+    };
+    Some((host, port))
 }

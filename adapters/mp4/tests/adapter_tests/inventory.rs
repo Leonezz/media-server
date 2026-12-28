@@ -403,6 +403,12 @@ fn inventory_uses_audio_object_evidence_and_demuxes_only_supported_descriptions(
             .all(|t| t.codec == Mp4TrackCodec::Aac && t.capabilities.demux_supported)
     );
     inventory.tracks.remove(0);
+    inventory.tracks[6].sample_count = 1;
+    assert_eq!(inventory.demux_config().audio_track_id, Some(8));
+    inventory.is_fragmented = true;
+    assert_eq!(inventory.demux_config().audio_track_id, Some(7));
+    inventory.is_fragmented = false;
+    inventory.tracks[6].sample_count = 0;
     let config = inventory.demux_config();
     assert_eq!(config.audio_track_id, Some(7));
     assert!(config.include_audio && !config.include_video);

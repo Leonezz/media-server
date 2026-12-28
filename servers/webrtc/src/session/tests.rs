@@ -103,6 +103,11 @@ async fn build_test_session(
 
     let negotiated = NegotiatedSession {
         role: SessionRole::WhipPublish,
+        local_cname: "test-whip".into(),
+        local_ice: crate::negotiate::LocalIce {
+            bundle_tag: "0".into(),
+            attributes: Default::default(),
+        },
         remote_ufrag: "remoteUfrag".into(),
         remote_pwd: "remotePassword1234567890".into(),
         remote_fingerprint,
@@ -191,12 +196,12 @@ pub(super) fn patch_grant() -> Box<AuthorizedRequest<ResourceIntent>> {
     )
 }
 
-pub(super) async fn assert_patch_responds(commands: &mpsc::Sender<SessionCommand>) {
+pub(super) async fn assert_patch_responds(commands: &mpsc::Sender<SessionCommand>, ufrag: &str) {
     let (responder, result) = webrtc_signaling::server::test_reply();
     commands
         .try_send(SessionCommand::Patch {
             authorization: patch_grant(),
-            if_match: None,
+            if_match: Some(format!("\"{ufrag}\"")),
             payload: WebRtcPatchPayload::TrickleIceSdpFrag(
                 "a=mid:0\r\na=end-of-candidates\r\n".into(),
             ),
@@ -221,6 +226,7 @@ async fn routing_errors_keep_the_queue_state_without_exposing_credentials() {
     let notice = || SessionNotify::UfragRotated {
         session_id: session.session_id.clone(),
         new_ufrag: "PRIVATE".into(),
+        previous_udp: None,
     };
     for _ in 0..session.notify_tx.max_capacity() {
         session.notify(notice()).unwrap();
@@ -312,7 +318,7 @@ async fn full_tcp_queue_does_not_block_patch_and_retries_stun() {
             data: make_stun_binding(&ufrag, "remoteUfrag", &pwd, true),
         }))
         .unwrap();
-    assert_patch_responds(&commands).await;
+    assert_patch_responds(&commands, &ufrag).await;
     assert_eq!(outbound.recv().await.unwrap(), Bytes::from_static(b"busy"));
     let response = time::timeout(Duration::from_secs(1), outbound.recv())
         .await
@@ -351,7 +357,7 @@ async fn closed_tcp_candidate_cannot_tear_down_nominated_udp() {
             }))
             .unwrap();
     }
-    assert_patch_responds(&commands).await;
+    assert_patch_responds(&commands, &ufrag).await;
     commands.try_send(SessionCommand::Close).unwrap();
     time::timeout(Duration::from_secs(1), run)
         .await
@@ -439,15 +445,16 @@ async fn close_command_releases_session_without_a_final_notification() {
     assert!(notify_rx.recv().await.is_none());
 }
 
-#[tokio::test]
-async fn test_dtls_active_role_for_passive_offer() {
-    let (center, _task) = spawn_center();
-    let t0 = Instant::now();
+async fn active_dtls_session(
+    center: &StreamCenterHandle,
+    t0: Instant,
+    nominate: bool,
+) -> (WebRtcSession, SocketAddr, mpsc::Receiver<SessionNotify>) {
     let server_cert = ServerCertificate::generate().unwrap();
     let peer_cert = ServerCertificate::generate().unwrap();
 
-    let (mut session, peer_addr, local_ufrag, local_pwd, _cmd_tx, _notify_rx) = build_test_session(
-        &center,
+    let (mut session, peer_addr, local_ufrag, local_pwd, _cmd_tx, notify_rx) = build_test_session(
+        center,
         t0,
         &server_cert,
         Some(peer_cert.sha256_fingerprint.clone()),
@@ -456,8 +463,8 @@ async fn test_dtls_active_role_for_passive_offer() {
     .await;
     assert!(!session.engine.is_dtls_server());
 
-    // Feed STUN Binding -> nominates pair and automatically initiates active DTLS ClientHello!
-    let stun = make_stun_binding(&local_ufrag, "remoteUfrag", &local_pwd, true);
+    // The first selected pair initiates DTLS even without USE-CANDIDATE.
+    let stun = make_stun_binding(&local_ufrag, "remoteUfrag", &local_pwd, nominate);
     session
         .engine
         .handle_packet(t0, TransportId::UdpV4, peer_addr, &stun)
@@ -505,29 +512,309 @@ async fn test_dtls_active_role_for_passive_offer() {
     let (km, profile) = peer_keys.expect("peer exported SRTP keys");
     let _peer_srtp =
         webrtc_proto::srtp::from_dimpl_dtls_keying_material(&km, profile, true).unwrap();
+    (session, peer_addr, notify_rx)
+}
+
+#[tokio::test]
+async fn test_dtls_active_role_for_passive_offer() {
+    let (center, _task) = spawn_center();
+    active_dtls_session(&center, Instant::now(), true).await;
+}
+
+#[tokio::test]
+async fn credential_scope_patch_uses_the_media_override_before_restart_checks() {
+    use IcePatchCondition::Http;
+
+    let (center, _task) = spawn_center();
+    let now = Instant::now();
+    let cert = ServerCertificate::generate().unwrap();
+    let (mut session, _, initial, _, _commands, _notify) =
+        build_test_session(&center, now, &cert, None, SetupRole::Passive).await;
+    let old = "a=ice-ufrag:remoteUfrag\r\na=ice-pwd:remotePassword1234567890\r\n";
+    let new = "a=ice-ufrag:changedUfrag\r\na=ice-pwd:changedPassword1234567890\r\n";
+    let media = "m=audio 9 RTP/AVP 0\r\na=mid:0\r\n";
+    let tag = format!("\"{initial}\"");
+    let ordinary = format!("{new}{media}{old}");
+    assert!(matches!(
+        session
+            .engine
+            .handle_trickle(now, Http(Some(&tag)), &ordinary, || unreachable!()),
+        Ok(WebRtcPatchSessionResponse::NoContent)
+    ));
+    let partial = format!("{old}{media}a=ice-ufrag:changedUfrag\r\n");
+    assert!(matches!(
+        session
+            .engine
+            .handle_trickle(now, Http(Some("*")), &partial, || unreachable!()),
+        Err(WebRtcSignalingError::BadRequest(_))
+    ));
+    assert!(session.engine.ice().local_ufrag() == initial);
+    let restart = format!("{old}{media}{new}");
+    assert!(matches!(
+        session
+            .engine
+            .handle_trickle(now, Http(Some("*")), &restart, || Ok(())),
+        Ok(WebRtcPatchSessionResponse::IceRestart { .. })
+    ));
+    let active = session.engine.ice().remote_credentials().unwrap();
+    assert!(active.ufrag == "changedUfrag" && active.pwd == "changedPassword1234567890");
+}
+
+#[tokio::test]
+async fn ice_patch_requires_a_matching_generation_and_authorizes_restart_before_mutation() {
+    use IcePatchCondition::Http;
+
+    let (center, _task) = spawn_center();
+    let now = Instant::now();
+    let cert = ServerCertificate::generate().unwrap();
+    let (mut session, _, initial, _, _commands, _notify) =
+        build_test_session(&center, now, &cert, None, SetupRole::Passive).await;
+    let ordinary = "a=ice-ufrag:remoteUfrag\r\na=ice-pwd:remotePassword1234567890\r\na=mid:0\r\n";
+    let restart = "a=ice-ufrag:changedUfrag\r\na=ice-pwd:changedPassword1234567890\r\na=mid:0\r\n";
+    let tag = format!("\"{initial}\"");
+    let list = format!("W/{tag}, \"old,tag\", {tag}");
+    for body in [ordinary, restart] {
+        assert!(matches!(
+            session
+                .engine
+                .handle_trickle(now, Http(None), body, || Ok(())),
+            Err(WebRtcSignalingError::PreconditionRequired(_))
+        ));
+        for invalid in [
+            initial.clone(),
+            format!("W/{tag}"),
+            format!("{tag}, *"),
+            format!("{tag}, \"unterminated"),
+            "\"stale\"".to_owned(),
+            "\"*\"".to_owned(),
+        ] {
+            assert!(matches!(
+                session
+                    .engine
+                    .handle_trickle(now, Http(Some(&invalid)), body, || Ok(())),
+                Err(WebRtcSignalingError::PreconditionFailed(_))
+            ));
+        }
+    }
+    assert!(matches!(
+        session
+            .engine
+            .handle_trickle(now, Http(Some("*")), ordinary, || unreachable!()),
+        Err(WebRtcSignalingError::PreconditionFailed(_))
+    ));
+    for valid in [&tag, &list] {
+        assert!(matches!(
+            session
+                .engine
+                .handle_trickle(now, Http(Some(valid)), ordinary, || unreachable!()),
+            Ok(WebRtcPatchSessionResponse::NoContent)
+        ));
+    }
+    assert!(matches!(
+        session
+            .engine
+            .handle_trickle(now, Http(Some("*")), restart, || Err(
+                WebRtcSignalingError::Forbidden
+            )),
+        Err(WebRtcSignalingError::Forbidden)
+    ));
+    assert_eq!(session.engine.ice().local_ufrag(), initial);
+    assert!(session.engine.pop_event().is_none());
+    let WebRtcPatchSessionResponse::IceRestart { new_etag, .. } = session
+        .engine
+        .handle_trickle(now, Http(Some("*")), restart, || Ok(()))
+        .unwrap()
+    else {
+        panic!("restart must rotate the ICE generation")
+    };
+    assert_ne!(new_etag, initial);
+    assert_eq!(session.engine.ice().local_ufrag(), new_etag);
+    assert!(matches!(
+        session
+            .engine
+            .handle_trickle(now, Http(Some(&tag)), restart, || unreachable!()),
+        Err(WebRtcSignalingError::PreconditionFailed(_))
+    ));
+    assert!(matches!(
+        session.engine.handle_trickle(
+            now,
+            Http(Some(&format!("\"{new_etag}\""))),
+            restart,
+            || unreachable!()
+        ),
+        Ok(WebRtcPatchSessionResponse::NoContent)
+    ));
+    // A matching strong condition also satisfies HTTP preconditions for
+    // peers which did not use the mandated wildcard when restarting.
+    let current = format!("\"prior\", \"{new_etag}\"");
+    assert!(matches!(
+        session
+            .engine
+            .handle_trickle(now, Http(Some(&current)), ordinary, || Ok(())),
+        Ok(WebRtcPatchSessionResponse::IceRestart { .. })
+    ));
+}
+
+#[tokio::test]
+async fn ice_patch_websocket_keeps_its_optional_token_and_authorized_restart_contract() {
+    let (center, _task) = spawn_center();
+    let cert = ServerCertificate::generate().unwrap();
+    let (mut session, _, initial, _, _commands, _notify) =
+        build_test_session(&center, Instant::now(), &cert, None, SetupRole::Passive).await;
+    let mut patch = |token: Option<&str>, body: &str| {
+        let (responder, mut result) = webrtc_signaling::server::test_reply();
+        session.patch(
+            &mut None,
+            &patch_grant(),
+            token,
+            WebRtcPatchPayload::WebSocketTrickle(body.into()),
+            responder,
+        );
+        result.try_recv().unwrap()
+    };
+    let ordinary = "a=mid:0\r\na=end-of-candidates\r\n";
+    for token in [None, Some("*"), Some(initial.as_str())] {
+        assert!(matches!(
+            patch(token, ordinary),
+            Ok(WebRtcPatchSessionResponse::NoContent)
+        ));
+    }
+    let restart = "a=ice-ufrag:changedUfrag\r\na=ice-pwd:changedPassword1234567890\r\na=mid:0\r\n";
+    assert!(matches!(
+        patch(None, restart),
+        Err(WebRtcSignalingError::PreconditionRequired(_))
+    ));
+    assert!(matches!(
+        patch(Some("*"), restart),
+        Err(WebRtcSignalingError::PreconditionFailed(_))
+    ));
+    let WebRtcPatchSessionResponse::IceRestart { new_etag, .. } =
+        patch(Some(&initial), restart).unwrap()
+    else {
+        panic!("WebSocket restart must return the new token")
+    };
+    assert_ne!(new_etag, initial);
+    assert!(matches!(
+        patch(Some(&initial), ordinary),
+        Err(WebRtcSignalingError::PreconditionFailed(_))
+    ));
+    assert!(matches!(
+        patch(Some(&new_etag), ordinary),
+        Ok(WebRtcPatchSessionResponse::NoContent)
+    ));
+}
+
+#[tokio::test]
+async fn ice_restart_udp_snapshots_established_path_before_credentials_retire() {
+    let (center, _task) = spawn_center();
+    let t0 = Instant::now();
+    let (mut session, peer, mut notices) = active_dtls_session(&center, t0, false).await;
+    assert!(session.engine.can_send_media());
+    assert!(!session.engine.ice().generation_nominated());
+    let mut outbound = WriteQueue::default();
+    session.drain_engine(&mut outbound).unwrap();
+
+    let now = t0 + Duration::from_millis(100);
+    let previous = format!("\"{}\"", session.engine.ice().local_ufrag());
+    let restart = "a=ice-ufrag:changedUfrag\r\na=ice-pwd:changedPassword1234567890\r\na=mid:0\r\n";
+    session
+        .engine
+        .handle_trickle(
+            now,
+            IcePatchCondition::Http(Some(&previous)),
+            restart,
+            || Ok(()),
+        )
+        .unwrap();
+    let until = session
+        .engine
+        .ice()
+        .previous_credentials_deadline()
+        .unwrap();
+    session.drain_engine(&mut outbound).unwrap();
+    let notice = notices.try_recv().unwrap();
+
+    // A normal check with the new credentials retires the old username,
+    // but cannot change the already queued media deadline.
+    let check = |session: &WebRtcSession, nominate| {
+        let ice = session.engine.ice();
+        make_stun_binding(ice.local_ufrag(), "changedUfrag", ice.local_pwd(), nominate)
+    };
+    let other = "127.0.0.1:54322".parse().unwrap();
+    let stun = check(&session, false);
+    session
+        .engine
+        .handle_packet(now, TransportId::UdpV4, other, &stun)
+        .unwrap();
+    assert!(
+        session
+            .engine
+            .ice()
+            .previous_credentials_deadline()
+            .is_none()
+    );
+    assert_eq!(
+        session.engine.active_route(),
+        Some((TransportId::UdpV4, peer))
+    );
+    assert!(matches!(notice, SessionNotify::UfragRotated {
+        previous_udp: Some((addr, deadline)), ..
+    } if addr == peer && deadline == until));
+    assert!(matches!(
+        session.engine.pop_event(),
+        Some(WebRtcPeerEvent::UfragRetired(_))
+    ));
+
+    // Same-address nomination confirms the direct path. Selecting a TCP
+    // path afterwards must release the direct address at the dispatcher.
+    let stun = check(&session, true);
+    session
+        .engine
+        .handle_packet(now, TransportId::UdpV4, peer, &stun)
+        .unwrap();
+    assert!(
+        matches!(session.engine.pop_event(), Some(WebRtcPeerEvent::PeerAddrBound(addr)) if addr == peer)
+    );
+    let stun = check(&session, true);
+    session
+        .engine
+        .handle_packet(now, TransportId::Tcp(7), other, &stun)
+        .unwrap();
+    assert!(matches!(
+        session.engine.pop_event(),
+        Some(WebRtcPeerEvent::PeerAddrUnbound)
+    ));
+    assert_eq!(
+        session.engine.active_route(),
+        Some((TransportId::Tcp(7), other))
+    );
 }
 
 #[tokio::test]
 async fn delete_rejects_already_queued_controls_without_mutating_the_session() {
     let (center, _task) = spawn_center();
     let cert = ServerCertificate::generate().unwrap();
-    let (mut session, _, _, _, commands, _notify) =
+    let (mut session, _, ufrag, _, commands, _notify) =
         build_test_session(&center, Instant::now(), &cert, None, SetupRole::Passive).await;
+    let tag = format!("\"{ufrag}\"");
     let now = Instant::now();
     let ordinary = "a=ice-ufrag:remoteUfrag\r\na=ice-pwd:remotePassword1234567890\r\na=mid:0\r\n";
     assert!(matches!(
-        session
-            .engine
-            .handle_trickle(now, None, ordinary, || panic!(
-                "unchanged credentials do not require restart"
-            )),
+        session.engine.handle_trickle(
+            now,
+            IcePatchCondition::Http(Some(&tag)),
+            ordinary,
+            || panic!("unchanged credentials do not require restart")
+        ),
         Ok(WebRtcPatchSessionResponse::NoContent)
     ));
     let restart = "a=ice-ufrag:changedUfrag\r\na=ice-pwd:changedPassword1234567890\r\na=mid:0\r\n";
     assert!(matches!(
         session
             .engine
-            .handle_trickle(now, None, restart, || Err(WebRtcSignalingError::Forbidden)),
+            .handle_trickle(now, IcePatchCondition::Http(None), restart, || Err(
+                WebRtcSignalingError::Forbidden
+            )),
         Err(WebRtcSignalingError::Forbidden)
     ));
     let (responder, result) = webrtc_signaling::server::test_reply();

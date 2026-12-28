@@ -236,10 +236,10 @@ mod tests {
 
     #[test]
     fn script_tags_follow_the_negotiated_audio_header_format() {
-        use AudioCodecCommon::{AAC, AC3, MP3, OPUS};
+        use AudioCodecCommon::{AAC, AC3, EAC3, MP3, OPUS};
         let standard = FlvMuxOptions::STANDARD;
         let enhanced = FlvMuxOptions::enhanced(false);
-        let ac3_only = FlvMuxOptions::negotiated(false, false, true);
+        let ac3_only = FlvMuxOptions::negotiated(false, false, true, false);
         for (options, codec, rate, number) in [
             (standard, MP3, 44_100, 2),
             (standard, MP3, 8_000, 14),
@@ -247,6 +247,7 @@ mod tests {
             (enhanced, MP3, 8_000, u32::from_be_bytes(*b".mp3")),
             (enhanced, MP3, 44_100, u32::from_be_bytes(*b".mp3")),
             (ac3_only, AC3, 48_000, u32::from_be_bytes(*b"ac-3")),
+            (enhanced, EAC3, 48_000, u32::from_be_bytes(*b"ec-3")),
             (enhanced, OPUS, 48_000, u32::from_be_bytes(*b"Opus")),
             (standard, AAC, 44_100, 10),
             (standard, AudioCodecCommon::G711ALawLogarithmicPCM, 8_000, 7),
@@ -293,8 +294,9 @@ mod tests {
         for (options, codec) in [
             (FlvMuxOptions::STANDARD, AC3),
             (FlvMuxOptions::STANDARD, OPUS),
-            (FlvMuxOptions::negotiated(false, true, false), AC3),
-            (FlvMuxOptions::enhanced(false), EAC3),
+            (FlvMuxOptions::negotiated(false, true, false, true), AC3),
+            (FlvMuxOptions::negotiated(false, true, true, false), EAC3),
+            (FlvMuxOptions::STANDARD, EAC3),
         ] {
             let meta = StreamMetadata {
                 audio_codec: Some(codec),

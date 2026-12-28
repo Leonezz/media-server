@@ -7,10 +7,11 @@ use std::{
     time::Instant,
 };
 
+use client_utils::sink::PlaybackTracks;
 use media_core::MediaFrame;
 use same_file::Handle;
 use tempfile::{NamedTempFile, TempDir, TempPath};
-use tokio::sync::mpsc;
+use tokio::sync::{mpsc, watch};
 use tokio_util::sync::CancellationToken;
 
 use yams_diagnostics::{Diagnostic, ResultExt, frame};
@@ -23,10 +24,23 @@ use crate::{
 };
 
 use super::{
-    flv::spawn_flv_file_sink,
-    mp4::{detect_output_format, spawn_fmp4_sink, spawn_mp4_file_sink},
+    flv::spawn_selected_flv,
+    mp4::{detect_output_format, spawn_movie_sink},
     ts::spawn_ts_file_sink,
 };
+
+pub(super) type TrackSelection = Option<watch::Receiver<Option<PlaybackTracks>>>;
+
+/// Negotiation (including a transport fallback) precedes the first frame.
+/// Freeze one selection for the whole output, never an early watcher value.
+pub(super) fn recording_start(
+    rx: &mut mpsc::Receiver<MediaFrame>,
+    selection: TrackSelection,
+) -> (Option<MediaFrame>, Option<PlaybackTracks>) {
+    let first = rx.blocking_recv();
+    let tracks = selection.and_then(|rx| *rx.borrow());
+    (first, tracks)
+}
 
 pub(crate) struct FileOutput {
     path: PathBuf,
@@ -46,11 +60,24 @@ impl FileOutput {
         &self.path
     }
 
-    pub(crate) fn spawn(self, mode: FlvOutputMode, cancel: CancellationToken) -> MediaSinkHandle {
+    pub(crate) fn needs_track_selection(&self) -> bool {
+        matches!(
+            self.format,
+            FileOutputFormat::Mp4 | FileOutputFormat::Fmp4 | FileOutputFormat::Flv
+        )
+    }
+
+    pub(crate) fn spawn(
+        self,
+        mode: FlvOutputMode,
+        cancel: CancellationToken,
+        track_selection: TrackSelection,
+    ) -> MediaSinkHandle {
         match self.format {
-            FileOutputFormat::Flv => spawn_flv_file_sink(self.path, mode, cancel),
-            FileOutputFormat::Mp4 => spawn_mp4_file_sink(self.path, cancel),
-            FileOutputFormat::Fmp4 => spawn_fmp4_sink(self.path, cancel),
+            FileOutputFormat::Flv => spawn_selected_flv(self.path, mode, cancel, track_selection),
+            FileOutputFormat::Mp4 | FileOutputFormat::Fmp4 => {
+                spawn_movie_sink(self.path, self.format, cancel, track_selection)
+            }
             FileOutputFormat::Ts => spawn_ts_file_sink(self.path, cancel),
         }
     }

@@ -40,8 +40,9 @@ mod debug;
 mod discovery;
 pub use discovery::DiscoveryEvent;
 mod fetch;
-pub use fetch::FetchDeadlines;
+pub use fetch::{FetchDeadlines, FetchResponseState, fetch_record_location};
 mod forwarding;
+mod group_order;
 pub use forwarding::{
     DatagramSource, ForwardedObject, ObjectDelivery, ObjectEvent, ObjectMode, SubgroupSource,
 };
@@ -358,6 +359,7 @@ struct InboundFetch {
 
 #[derive(Debug)]
 struct InboundUniState {
+    read_order: group_order::ReadOrder,
     // A split stream header must not attach to a request issued after its
     // first bytes were received. Local request IDs increase monotonically.
     local_request_end: RequestId,
@@ -643,6 +645,7 @@ impl MoqtSessionEngine {
         self.control
             .deadline()
             .into_iter()
+            .chain(self.order_deadline())
             .chain(
                 self.subscriptions
                     .values()
@@ -672,6 +675,13 @@ impl MoqtSessionEngine {
 
     /// Advance timers (e.g. `ControlMessageTimeout` if peer fails to complete `SETUP` in time).
     pub fn handle_timeout(&mut self, now: Instant) {
+        self.begin_turn(now);
+        self.finish_turn();
+    }
+
+    // Absolute control and delivery deadlines run before new reads. A group
+    // tail already readable in this turn may still satisfy a media hold.
+    pub(crate) fn begin_turn(&mut self, now: Instant) {
         if self.closed {
             return;
         }
@@ -685,6 +695,12 @@ impl MoqtSessionEngine {
                 SessionErrorCode::ControlMessageTimeout,
                 "MOQT SETUP handshake timed out",
             );
+        }
+    }
+
+    pub(crate) fn finish_turn(&mut self) {
+        if !self.closed && self.order_deadline().is_some_and(|t| t <= self.now) {
+            self.release_groups(group_order::Release::Deadline);
         }
     }
 

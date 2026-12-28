@@ -5,7 +5,7 @@ use tokio_util::sync::CancellationToken;
 use crate::{
     cli::{FileInputFormat, GlobalOpts, PipeArgs},
     commands::with_ctrl_c,
-    errors::ClientResult,
+    errors::{ClientError, ClientResult},
     pipeline::{
         PipelineReport, run_with_tap,
         sinks::{
@@ -15,8 +15,8 @@ use crate::{
         },
         sources::{
             flv::spawn_flv_source,
-            mp4::{Mp4SourceConfig, is_mp4_file_path, spawn_mp4_source},
-            protocol::{ProtocolPullConfig, spawn_protocol_pull_source},
+            mp4::{Mp4SourceConfig, is_mp4_file_path, spawn_mp4_source_with_selection},
+            protocol::{ProtocolPullConfig, PullPurpose, spawn_pull_with_selection},
             synthetic::spawn_synthetic_source,
         },
         validate_timeout,
@@ -66,6 +66,18 @@ pub async fn execute(global: GlobalOpts, args: PipeArgs) -> ClientResult<Pipelin
     }
     let input =
         (args.input != "synthetic" && pull_target.is_none()).then(|| Path::new(&args.input));
+    let use_mp4 = input.is_some()
+        && match args.in_format {
+            Some(FileInputFormat::Mp4) => true,
+            Some(FileInputFormat::Flv) => false,
+            None => args.input != "-" && is_mp4_file_path(&args.input),
+        };
+    if !use_mp4 && (args.video_track.is_some() || args.audio_track.is_some()) {
+        return Err(ClientError::InvalidArgument(
+            "--video-track and --audio-track require MP4 input (use --in-format mp4 for stdin)"
+                .into(),
+        ));
+    }
     let tap = prepare_outputs(
         input,
         outputs.iter().filter_map(|output| match output {
@@ -77,9 +89,15 @@ pub async fn execute(global: GlobalOpts, args: PipeArgs) -> ClientResult<Pipelin
 
     let cancel = CancellationToken::new();
     let setup_guard = cancel.clone().drop_guard();
+    let needs_selection = outputs
+        .iter()
+        .any(|o| matches!(o, Output::Recording(file) if file.needs_track_selection()));
 
-    let source = if args.input == "synthetic" {
-        spawn_synthetic_source(args.synthetic.clone(), cancel.clone())?
+    let (source, track_selection) = if args.input == "synthetic" {
+        (
+            spawn_synthetic_source(args.synthetic.clone(), cancel.clone())?,
+            None,
+        )
     } else if let Some(target) = pull_target {
         let cfg = ProtocolPullConfig {
             target,
@@ -98,45 +116,51 @@ pub async fn execute(global: GlobalOpts, args: PipeArgs) -> ClientResult<Pipelin
             moq: Default::default(),
             ordered: outputs.iter().any(|o| matches!(o, Output::Recording(_))),
         };
-        spawn_protocol_pull_source(cfg, tap.producer(), cancel.clone())?
-    } else {
-        let use_mp4 = match args.in_format {
-            Some(FileInputFormat::Mp4) => true,
-            Some(FileInputFormat::Flv) => false,
-            None => args.input != "-" && is_mp4_file_path(&args.input),
-        };
-        if use_mp4 {
-            let mut cenc_keys = mp4_adapter::cenc::CencKeyRing::default();
-            for k in &global.cenc_keys {
-                cenc_keys.insert(k.clone());
-            }
-            spawn_mp4_source(
-                Mp4SourceConfig {
-                    input: args.input.clone(),
-                    loop_input: args.loop_input,
-                    pace: args.pace,
-                    video_track_id: args.video_track,
-                    audio_track_id: args.audio_track,
-                    cenc_keys,
-                    include_subtitles: global.pull_subtitles,
-                },
-                cancel.clone(),
-            )?
+        let purpose = if needs_selection {
+            PullPurpose::RecordWithSelection
         } else {
-            spawn_flv_source(
-                args.input.clone(),
-                args.loop_input,
-                args.pace,
-                cancel.clone(),
-            )?
+            PullPurpose::Playback
+        };
+        spawn_pull_with_selection(cfg, tap.producer(), cancel.clone(), purpose)?
+    } else if use_mp4 {
+        let mut cenc_keys = mp4_adapter::cenc::CencKeyRing::default();
+        for k in &global.cenc_keys {
+            cenc_keys.insert(k.clone());
         }
+        let (selection, tracks) = needs_selection
+            .then(|| tokio::sync::watch::channel(None))
+            .unzip();
+        let source = spawn_mp4_source_with_selection(
+            Mp4SourceConfig {
+                input: args.input.clone(),
+                loop_input: args.loop_input,
+                pace: args.pace,
+                video_track: args.video_track,
+                audio_track: args.audio_track,
+                cenc_keys,
+                include_subtitles: global.pull_subtitles,
+            },
+            cancel.clone(),
+            selection,
+        )?;
+        (source, tracks)
+    } else {
+        let source = spawn_flv_source(
+            args.input.clone(),
+            args.loop_input,
+            args.pace,
+            cancel.clone(),
+        )?;
+        (source, None)
     };
 
     let sinks = outputs
         .into_iter()
         .map(|output| match output {
             Output::Stats(kind) => Ok(spawn_stats_sink(kind)),
-            Output::Recording(file) => Ok(file.spawn(args.flv_mode, cancel.clone())),
+            Output::Recording(file) => {
+                Ok(file.spawn(args.flv_mode, cancel.clone(), track_selection.clone()))
+            }
             Output::Push(target) => {
                 let push_cfg = ProtocolPushConfig {
                     target,
@@ -184,6 +208,8 @@ pub async fn run(global: GlobalOpts, args: PipeArgs) -> ClientResult<()> {
             report.frames_forwarded,
             report.elapsed_ms,
         )?;
+        super::write_track_selection(out, &report.source)?;
+        super::write_protocol_detail(out, report.source.detail.as_ref())?;
         for (idx, sink) in report.sinks.iter().enumerate() {
             writeln!(
                 out,
@@ -193,6 +219,7 @@ pub async fn run(global: GlobalOpts, args: PipeArgs) -> ClientResult<()> {
                 sink.frames_consumed,
                 sink.bytes_sent,
             )?;
+            super::write_protocol_detail(out, sink.detail.as_ref())?;
         }
         Ok(())
     })

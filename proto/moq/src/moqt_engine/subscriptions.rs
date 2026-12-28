@@ -17,7 +17,7 @@ use moq_formats::{
     transport::{
         error_codes::{PublishDoneCode, RequestErrorCode, StreamResetErrorCode},
         messages::{PublishStateNotifyMessage, RequestUpdateMessage},
-        params::{LocationFilter, MessageParameter, TrackPropertySummary},
+        params::{GroupOrder, LocationFilter, MessageParameter, TrackPropertySummary},
     },
 };
 use moq_quinn_proto::StreamId;
@@ -96,6 +96,10 @@ impl Subscription {
 
     pub(super) fn alias(&self) -> Option<TrackAlias> {
         self.phase.alias()
+    }
+
+    pub(super) fn group_order(&self) -> GroupOrder {
+        self.settings.order
     }
 
     pub(super) fn deadline(&self) -> Option<Instant> {

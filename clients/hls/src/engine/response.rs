@@ -1,7 +1,7 @@
 //! Commit completed requests, recover missing media and verify ordered EOF.
 //! Response-local sample positions become visible only after delivery succeeds.
 use httpfmp4_client::engine::MpegTsBoundary;
-use httpfmp4_client::segmented::{MediaProgress, SegmentContinuation, TrackInput};
+use httpfmp4_client::segmented::{MediaProgress, SegmentContinuation, TrackInput, TrackResponse};
 
 use super::{
     HlsAction, HlsInit, HlsPullEngine, HlsTrackRole, MISSING_RETRY_DELAY, MediaRequest,
@@ -167,7 +167,7 @@ impl HlsPullEngine {
             self.segments_skipped += 1;
         }
         if let Some((saved_url, saved_playlist)) = saved_media {
-            self.schedule_media_playlist(role, &saved_url, &saved_playlist)?;
+            self.schedule_media_playlist(role, &saved_url, &saved_playlist, None)?;
             if self.queue.iter().any(|a| a.role() == Some(role)) || end_list_seen {
                 return Ok(());
             }
@@ -237,12 +237,14 @@ impl HlsPullEngine {
             }
         };
         TrackInput {
-            primary: role == HlsTrackRole::Primary,
-            require_complete: self.require_complete,
-            continuation,
-            demux: &mut track.demux,
+            track: TrackResponse {
+                primary: role == HlsTrackRole::Primary,
+                require_complete: self.require_complete,
+                continuation,
+                demux: &mut track.demux,
+                awaiting_video_keyframe: &mut track.awaiting_video_keyframe,
+            },
             sequencer: &mut self.sequencer,
-            awaiting_video_keyframe: &mut track.awaiting_video_keyframe,
             chunk_counter: None,
         }
     }
@@ -272,12 +274,14 @@ impl HlsPullEngine {
             .with_mpegts_tail(&mut track.ts_tail)
             .with_discontinuity_sequence(sequence);
         Some(TrackInput {
-            primary: role == HlsTrackRole::Primary,
-            require_complete: self.require_complete,
-            continuation,
-            demux: &mut track.demux,
+            track: TrackResponse {
+                primary: role == HlsTrackRole::Primary,
+                require_complete: self.require_complete,
+                continuation,
+                demux: &mut track.demux,
+                awaiting_video_keyframe: &mut track.awaiting_video_keyframe,
+            },
             sequencer: &mut self.sequencer,
-            awaiting_video_keyframe: &mut track.awaiting_video_keyframe,
             chunk_counter: None,
         })
     }

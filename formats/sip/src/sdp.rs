@@ -1,6 +1,10 @@
 //! GB/T 28181 SDP extension lines (`y=` 10-digit SSRC, `f=` codec descriptor, `TCP/RTP/AVP`).
 
-use sdp_formats::session::{SDPConnectionInformation, SDPMediaLine, SDPOrigin, Sdp};
+use std::net::IpAddr;
+
+use sdp_formats::session::{
+    SDPAddrType, SDPConnectionInformation, SDPMediaLine, SDPNetType, SDPOrigin, Sdp,
+};
 use wire_codec::{FieldSpec, InspectLabel, StructSchema, TextCursor, TextInspect, WireSchema};
 
 use crate::errors::{SipFormatError, SipFormatResult};
@@ -37,8 +41,8 @@ pub struct Gb28181Sdp {
     pub session_name: String,
     /// Originator username identifying the device or channel.
     pub owner_id: String,
-    /// Media destination from the c= line, without the network and address types.
-    pub connection_ip: String,
+    /// Numeric unicast destination for live PS-RTP, without SIP brackets.
+    pub connection_ip: IpAddr,
     /// Video transport port.
     pub media_port: u16,
     /// Selected RTP payload type.
@@ -100,7 +104,7 @@ fn parse_ssrc(value: &str) -> SipFormatResult<u32> {
 impl Gb28181Sdp {
     pub fn new_live(
         owner_id: impl Into<String>,
-        connection_ip: impl Into<String>,
+        connection_ip: IpAddr,
         media_port: u16,
         transport: GbMediaTransport,
         ssrc: impl Into<String>,
@@ -109,7 +113,7 @@ impl Gb28181Sdp {
         Self {
             session_name: "Play".to_owned(),
             owner_id: owner_id.into(),
-            connection_ip: connection_ip.into(),
+            connection_ip,
             media_port,
             payload_type: 96,
             transport,
@@ -131,26 +135,19 @@ impl Gb28181Sdp {
         if ctl(&self.session_name) {
             return Err(SipFormatError::InvalidSdpField { field: "s" });
         }
-        if ctl(&self.connection_ip) {
-            return Err(SipFormatError::InvalidSdpField { field: "c" });
-        }
         self.ssrc_u32()?;
         if self.format_desc.as_deref().is_some_and(ctl) {
             return Err(SipFormatError::InvalidSdpField { field: "f" });
         }
         let mut s = String::with_capacity(256);
+        let connection = SDPConnectionInformation::unicast(self.connection_ip);
         s.push_str("v=0\r\n");
-        let family = if self.connection_ip.parse::<std::net::Ipv6Addr>().is_ok() {
-            "IP6"
-        } else {
-            "IP4"
-        };
         s.push_str(&format!(
-            "o={} 0 0 IN {family} {}\r\n",
-            self.owner_id, self.connection_ip
+            "o={} 0 0 {} {} {}\r\n",
+            self.owner_id, connection.net_type, connection.addr_type, self.connection_ip
         ));
         s.push_str(&format!("s={}\r\n", self.session_name));
-        s.push_str(&format!("c=IN {family} {}\r\n", self.connection_ip));
+        s.push_str(&connection.to_string());
         s.push_str("t=0 0\r\n");
         s.push_str(&format!(
             "m=video {} {} {}\r\n",
@@ -197,7 +194,7 @@ impl TextInspect for Gb28181Sdp {
         let f = &Self::F;
         let mut session_name = String::new();
         let mut owner_id = String::new();
-        let mut connection_ip = String::new();
+        let mut connection_ip = None;
         let mut media_port = 0u16;
         let mut payload_type = 96u8;
         let mut is_tcp = false;
@@ -244,13 +241,33 @@ impl TextInspect for Gb28181Sdp {
                 } else if let Some(mut v) = line.strip_prefix("c=") {
                     lc.record_str(f.line_prefix, &line[..2]);
                     let conn = &SDPConnectionInformation::F;
-                    standard_fields(lc, &mut v, 0, &[conn.net_type, conn.addr_type]);
-                    let ip = word(lc, &mut v, 2);
-                    if !ip.is_empty() {
-                        connection_ip = lc.record_str(f.connection_ip, ip).to_owned();
-                    }
+                    let invalid = || SipFormatError::InvalidSdpField { field: "c" };
+                    let network = word(lc, &mut v, 0);
+                    lc.try_map_str(conn.net_type, network, |raw| match SDPNetType::from(raw) {
+                        SDPNetType::IN => Ok(SDPNetType::IN),
+                        _ => Err(invalid()),
+                    })?;
+                    let family = word(lc, &mut v, 1);
+                    let family = lc.try_map_str(conn.addr_type, family, |raw| {
+                        match SDPAddrType::from(raw) {
+                            family @ (SDPAddrType::IP4 | SDPAddrType::IP6) => Ok(family),
+                            _ => Err(invalid()),
+                        }
+                    })?;
+                    let address = word(lc, &mut v, 2);
+                    connection_ip = Some(lc.try_map_str(f.connection_ip, address, |raw| {
+                        let ip = raw.parse::<IpAddr>().map_err(|_| invalid())?;
+                        if !matches!(
+                            (family, ip),
+                            (SDPAddrType::IP4, IpAddr::V4(_)) | (SDPAddrType::IP6, IpAddr::V6(_))
+                        ) || !v.trim().is_empty()
+                        {
+                            return Err(invalid());
+                        }
+                        Ok(ip)
+                    })?);
                     if !v.is_empty() {
-                        lc.record_str(f.line_value, v);
+                        lc.record_str_indexed(f.padding, 3, v);
                     }
                 } else if let Some(mut v) = line.strip_prefix("m=video ") {
                     lc.record_str(f.line_prefix, &line[..8]);
@@ -329,9 +346,7 @@ impl TextInspect for Gb28181Sdp {
             })?;
             idx = idx.saturating_add(1);
         }
-        if connection_ip.is_empty() {
-            return Err(SipFormatError::InvalidSdpField { field: "c" });
-        }
+        let connection_ip = connection_ip.ok_or(SipFormatError::InvalidSdpField { field: "c" })?;
         let transport = match (is_tcp, tcp_active) {
             (false, _) => GbMediaTransport::Udp,
             (true, true) => GbMediaTransport::TcpActive,
@@ -451,7 +466,7 @@ mod tests {
         }
         let invalid = Gb28181Sdp::new_live(
             "a",
-            "127.0.0.1",
+            "127.0.0.1".parse().unwrap(),
             9000,
             GbMediaTransport::Udp,
             "4294967296",

@@ -124,31 +124,46 @@ def compile_peers(tmp, source):
 def wait_for(label, process, ready, timeout=12):
     deadline = time.monotonic() + timeout
     while not ready():
-        if process.poll() is not None or time.monotonic() >= deadline:
+        if process.poll() is not None:
+            # The final write can race the preceding read. Inspect the
+            # completed output once, without restarting a failed peer.
+            if ready():
+                return
             raise RuntimeError(f"Missing {label}, process exit status {process.returncode}")
+        if time.monotonic() >= deadline:
+            raise RuntimeError(f"Timed out waiting for {label} after {timeout}s")
         time.sleep(0.02)
 
 
 def stop(process):
-    if process.poll() is None:
-        process.send_signal(signal.SIGINT)
-        try:
-            process.wait(timeout=5)
-        except sp.TimeoutExpired:
-            process.kill()
-            process.wait()
+    if process.poll() is not None:
+        return "already-exited"
+    process.send_signal(signal.SIGINT)
+    try:
+        process.wait(timeout=5)
+        return "SIGINT"
+    except sp.TimeoutExpired:
+        process.kill()
+        process.wait()
+        return "SIGINT-timeout-kill"
 
 
 def finish_subscriber(subscriber, tag, *, discovery=False):
-    # A direct imquic subscription exits on PUBLISH_DONE. Its callback and
-    # connection teardown both increment the demo's stop counter. A SIGINT
-    # during teardown can therefore force exit(1) before QLOG is flushed.
+    # A direct subscription exits on PUBLISH_DONE. Sending SIGINT during
+    # teardown can increment the same stop counter and truncate the QLOG.
     if discovery:
         # Namespace subscriptions stay open for future announcements.
-        stop(subscriber)
+        action = stop(subscriber)
     else:
-        subscriber.wait(timeout=12)
-    assert subscriber.returncode == 0, f"{tag} exited with {subscriber.returncode}"
+        try:
+            subscriber.wait(timeout=12)
+        except sp.TimeoutExpired as exc:
+            raise RuntimeError(f"Timed out waiting for imquic {tag} subscriber exit") from exc
+        action = "publish-done"
+    assert subscriber.returncode == 0, (
+        f"imquic {tag} subscriber stop={action} exit status {subscriber.returncode}"
+    )
+    return action
 
 
 def fragmented_input(path):
@@ -187,6 +202,8 @@ def exercise(tmp, source, server_bin):
     build = compile_peers(tmp, source)
     packets = source_packets(tmp / "input.mp4")
     processes = []
+    clock_peers = {}
+    clock_stops = {}
     (tmp / "server.ini").write_text("""[access]
 mode = local-development
 [http_server]
@@ -290,18 +307,24 @@ otlp_enable = false
         for mode in ("subgroup", "datagram"):
             options = f"-N clock -D {mode} -f 7 -i 37 -x -Y"
             pub = demo(mode + "-pub", build, "pub", options, mode, relay_port=relay_port)
+            clock_peers[pub] = (mode, "pub")
             wait_for(
                 f"{mode} PUBLISH_NAMESPACE", pub,
                 lambda: re.search(r"Publish Namespace '\d+' accepted", log(mode + "-pub")),
             )
             sub = demo(mode + "-sub", build, "sub", "-N clock -t hex", mode, relay_port=relay_port)
+            clock_peers[sub] = (mode, "sub")
             pairs[mode] = pub, sub
         for mode, (pub, sub) in pairs.items():
             tag = mode + "-sub"
             wait_for(f"{mode} clock objects", sub, lambda: len(PAYLOAD_LINE.findall(log(tag))) >= 2)
+            # The fixture waits on stdin after queuing PUBLISH_DONE. Keep
+            # the connection alive until the subscriber has actually exited.
+            assert pub.poll() is None, f"{mode}-pub exited early with {pub.returncode}"
             pub.send_signal(signal.SIGINT)
+            clock_stops[pub] = "SIGINT"
             try:
-                finish_subscriber(sub, tag)
+                clock_stops[sub] = finish_subscriber(sub, tag)
                 assert ">> PUBLISH_DONE" in log(tag), f"Missing {mode} PUBLISH_DONE"
             finally:
                 pub.stdin.close()
@@ -343,7 +366,8 @@ otlp_enable = false
             }
         else:
             expected = {"setup": 1, "subscribe_ok": 3, "publish_done": 3}
-        finish_subscriber(subscriber, tag, discovery=role == "discovery")
+        action = finish_subscriber(subscriber, tag, discovery=role == "discovery")
+        print(f"imquic media role={role} stop={action} returncode={subscriber.returncode}", flush=True)
         output = log(tag)
         assert complete_loc_samples(output) >= len(packets), f"{tag} ended without all LOC payloads"
         assert output.count(">> PUBLISH_DONE") >= 3, f"{tag} ended without three PUBLISH_DONE messages"
@@ -491,7 +515,19 @@ otlp_enable = false
         assert server.returncode == 0
     finally:
         for process in reversed(processes):
-            stop(process)
+            # If another peer failed before the clock barrier, do not leave
+            # the publisher blocked on the fixture's receiver acknowledgement.
+            if process in clock_peers and process.stdin and not process.stdin.closed:
+                process.stdin.close()
+            action = stop(process)
+            if process in clock_peers:
+                clock_stops.setdefault(process, f"cleanup:{action}")
+        # Report the first stop action only, after all timing-sensitive waits and cleanup.
+        for peer, (mode, role) in clock_peers.items():
+            print(
+                f"imquic clock mode={mode} role={role} stop={clock_stops[peer]} returncode={peer.returncode}",
+                file=sys.stderr, flush=True,
+            )
 
 
 if __name__ == "__main__":

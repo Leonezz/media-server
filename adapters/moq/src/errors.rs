@@ -62,6 +62,8 @@ pub enum MoqAdapterError {
     UnsupportedAudioCodec,
     #[error("unknown ingest track at {group}/{object}")]
     UnknownTrack { group: u64, object: u64 },
+    #[error("MoQ object {group}/{object} arrived after media from group {newer}")]
+    LateGroup { group: u64, object: u64, newer: u64 },
     #[error("missing or unrepresentable timestamp at {group}/{object}")]
     Timestamp { group: u64, object: u64 },
     #[error("pre-catalog queue exceeded its object or byte budget")]
@@ -80,6 +82,8 @@ pub enum MoqAdapterError {
     LocationExhausted,
     #[error("catalog delta before snapshot")]
     DeltaBeforeSnapshot,
+    #[error("invalid MSF catalog sequence at {group}/{object}")]
+    CatalogPosition { group: u64, object: u64 },
     #[error("invalid MSF track at index {index} ({issue})")]
     InvalidTrack { index: usize, issue: &'static str },
 }
@@ -106,6 +110,18 @@ impl MoqAdapterError {
             Self::UnknownTrack { group, object } => {
                 reason!("moq.unknown_track", group = *group, object = *object)
             }
+            Self::LateGroup {
+                group,
+                object,
+                newer,
+            } => {
+                reason!(
+                    "moq.late_group",
+                    group = *group,
+                    object = *object,
+                    newer = *newer
+                )
+            }
             Self::Timestamp { group, object } => {
                 reason!("moq.timestamp", group = *group, object = *object)
             }
@@ -121,6 +137,9 @@ impl MoqAdapterError {
             Self::MediaCapacity => reason!("moq.media_capacity"),
             Self::LocationExhausted => reason!("moq.location_exhausted"),
             Self::DeltaBeforeSnapshot => reason!("moq.delta_before_snapshot"),
+            Self::CatalogPosition { group, object } => {
+                reason!("moq.catalog_position", group = *group, object = *object)
+            }
             Self::InvalidTrack { index, issue } => {
                 reason!("moq.invalid_track", index = *index, issue = *issue)
             }

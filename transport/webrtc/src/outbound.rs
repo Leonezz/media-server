@@ -20,6 +20,10 @@ use super::TransportId;
 pub enum WriteError {
     Closed,
     Full,
+    TunnelClosed,
+    TunnelFull,
+    #[context]
+    Tunnel,
     DeadlineOverflow,
     #[context]
     Timeout,
@@ -36,6 +40,9 @@ impl WriteError {
         match self {
             Self::Closed => "tcp_writer_closed",
             Self::Full => "control_queue_full",
+            Self::TunnelClosed => "ice_tunnel_closed",
+            Self::TunnelFull => "ice_tunnel_queue_full",
+            Self::Tunnel(_) => "ice_tunnel_io_failed",
             Self::Timeout(_) | Self::DeadlineOverflow => "transport_write_timeout",
             Self::Datagram(_) => "udp_write_failed",
             Self::Tcp(_) | Self::Worker(_) => "tcp_writer_closed",
@@ -54,7 +61,7 @@ impl Diagnostic for WriteError {
 // This is the overflow allowance after the socket writer's own queue fills.
 // Keep room for STUN, DTLS and RTCP even during a burst of UDP media.
 const MAX_PENDING: usize = 32;
-const WRITE_TIMEOUT: Duration = Duration::from_secs(5);
+pub(super) const WRITE_TIMEOUT: Duration = Duration::from_secs(5);
 
 enum Destination {
     Tcp(u64, mpsc::Sender<Bytes>),
@@ -121,6 +128,17 @@ impl WriteQueue {
             .pending
             .iter()
             .any(|write| write.destination.active(self.selected))
+    }
+
+    /// Release deferred writes for precisely this retired socket. Completed
+    /// writes still belong to the owner of their send acknowledgement.
+    /// Returns the number of unsent datagrams discarded.
+    pub fn retire_udp(&mut self, socket: &Arc<UdpSocket>) -> usize {
+        let before = self.pending.len();
+        self.pending.retain(|write| {
+            !matches!(&write.destination, Destination::Udp(bound, _) if Arc::ptr_eq(bound, socket))
+        });
+        before - self.pending.len()
     }
 
     pub fn take_sent_rtp(&mut self) -> Option<Box<RtpTrivialPacket>> {
@@ -404,6 +422,62 @@ impl WriteQueue {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn retiring_udp_only_releases_unwritten_packets_on_that_socket() {
+        use rtp_formats::header::{PayloadType, RtpHeaderBuilder};
+
+        let old = Arc::new(UdpSocket::bind("127.0.0.1:0").await.unwrap());
+        let current = Arc::new(UdpSocket::bind("127.0.0.1:0").await.unwrap());
+        let dst = current.local_addr().unwrap();
+        let mut queue = WriteQueue::default();
+        let history = |seq| {
+            Some(Box::new(RtpTrivialPacket::new(
+                RtpHeaderBuilder::new(PayloadType::try_from(96u8).unwrap())
+                    .sequence_number(seq)
+                    .build(),
+                Bytes::from_static(b"frame"),
+            )))
+        };
+        old.writable().await.unwrap();
+        queue
+            .send_udp(&old, dst, Bytes::from_static(b"sent"), true, history(1))
+            .unwrap();
+        queue
+            .defer(
+                Destination::Udp(old.clone(), dst),
+                Bytes::from_static(b"stale"),
+                history(2),
+            )
+            .unwrap();
+        queue
+            .defer(
+                Destination::Udp(current.clone(), dst),
+                Bytes::from_static(b"new"),
+                history(3),
+            )
+            .unwrap();
+        let (tx, mut rx) = mpsc::channel(1);
+        queue
+            .defer(Destination::Tcp(1, tx), Bytes::from_static(b"tcp"), None)
+            .unwrap();
+
+        assert_eq!(queue.retire_udp(&old), 1);
+        assert_eq!(queue.retire_udp(&old), 0);
+        assert_eq!(Arc::strong_count(&old), 1);
+        assert_eq!(queue.udp_bytes_sent(), 4);
+        assert_eq!(queue.take_sent_rtp().unwrap().header.sequence_number, 1);
+        let mut sent = Vec::new();
+        while !queue.is_empty() {
+            queue.flush_one().await.unwrap();
+            if let Some(packet) = queue.take_sent_rtp() {
+                sent.push(packet.header.sequence_number);
+            }
+        }
+        assert_eq!(sent, [3]);
+        assert_eq!(queue.udp_bytes_sent(), 7);
+        assert_eq!(rx.try_recv().unwrap(), Bytes::from_static(b"tcp"));
+    }
 
     #[tokio::test]
     async fn immediate_and_deferred_datagram_failures_keep_the_io_source_and_stage() {

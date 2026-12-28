@@ -1,7 +1,8 @@
 //! HTTP PATCH preconditions, ICE trickle/restart and the server-offer WHEP answer.
-use ice_formats::IceMode;
+use ice_formats::IceIfMatch;
 use std::time::Instant;
 use webrtc_signaling::{WebRtcPatchSessionResponse, WebRtcSignalingError};
+use wire_codec::TextInspect;
 use yams_diagnostics::{Diagnostic, ResultExt, frame, reason};
 
 use crate::{
@@ -12,22 +13,62 @@ use webrtc_formats::sdp_extension::{rfc8122::SetupRole, rfc8840::TrickleIceSdpFr
 
 use super::{TransportInput, WebRtcPeerEngine, WebRtcPeerEvent, tracks};
 
-fn normalize_etag(value: Option<&str>) -> Option<&str> {
+fn optional_session_token(value: Option<&str>) -> Option<&str> {
     value
         .map(str::trim)
         .filter(|s| !s.is_empty())
         .map(|s| s.trim_matches('"'))
 }
 
+pub(crate) enum IcePatchCondition<'a> {
+    Http(Option<&'a str>),
+    WebSocket(Option<&'a str>),
+}
+
+impl IcePatchCondition<'_> {
+    fn check(self, current: &str, restart: bool) -> Result<(), WebRtcSignalingError> {
+        let matches = match self {
+            // RFC 9725 §4.3 and WHEP-05 §4.5. Incremental candidates must
+            // select this generation. A restart can also match the resource
+            // itself with the wildcard required of HTTP clients.
+            Self::Http(Some(value)) => IceIfMatch::parse_text(value).is_ok_and(|condition| {
+                condition.matches_strong(current) || (restart && condition.is_wildcard())
+            }),
+            Self::Http(None) => {
+                return Err(WebRtcSignalingError::PreconditionRequired(
+                    "ICE PATCH requires If-Match".into(),
+                ));
+            }
+            // The JSON extension accepts a bare session token and requires
+            // it only for restart. It has no HTTP wildcard restart semantics.
+            Self::WebSocket(value) => match optional_session_token(value) {
+                None if restart => {
+                    return Err(WebRtcSignalingError::PreconditionRequired(
+                        "ICE restart requires ifMatch".into(),
+                    ));
+                }
+                None => true,
+                Some("*") => !restart,
+                Some(tag) => tag == current,
+            },
+        };
+        if !matches {
+            return Err(WebRtcSignalingError::PreconditionFailed(
+                "ICE generation mismatch".into(),
+            ));
+        }
+        Ok(())
+    }
+}
+
 impl WebRtcPeerEngine {
     pub(crate) fn handle_trickle(
         &mut self,
         now: Instant,
-        if_match: Option<&str>,
+        condition: IcePatchCondition<'_>,
         body: &str,
         authorize_restart: impl FnOnce() -> Result<(), WebRtcSignalingError>,
     ) -> Result<WebRtcPatchSessionResponse, WebRtcSignalingError> {
-        let normalized_if_match = normalize_etag(if_match);
         let frag = TrickleIceSdpFrag::parse(body)
             .ctx(WebRtcSignalingError::InvalidDescription, |e| {
                 frame!("ice.trickle", bytes = body.len()).with_reason(e.diagnostic())
@@ -36,11 +77,12 @@ impl WebRtcPeerEngine {
         let cur_rem_ufrag = self.negotiated.remote_ufrag.as_str();
         let cur_rem_pwd = self.negotiated.remote_pwd.as_str();
 
-        let ufrag_changed = frag
+        let credentials = frag.credentials.into_effective();
+        let ufrag_changed = credentials
             .ice_ufrag
             .as_deref()
             .is_some_and(|u| !cur_rem_ufrag.is_empty() && u != cur_rem_ufrag);
-        let pwd_changed = frag
+        let pwd_changed = credentials
             .ice_pwd
             .as_deref()
             .is_some_and(|p| !cur_rem_pwd.is_empty() && p != cur_rem_pwd);
@@ -51,29 +93,15 @@ impl WebRtcPeerEngine {
             ));
         }
 
-        if ufrag_changed && pwd_changed {
+        let restart = ufrag_changed && pwd_changed;
+        if restart {
             authorize_restart()?;
-            match normalized_if_match {
-                None => {
-                    return Err(WebRtcSignalingError::PreconditionRequired(
-                        "ICE restart requires If-Match header".into(),
-                    ));
-                }
-                Some("*") => {
-                    return Err(WebRtcSignalingError::PreconditionFailed(
-                        "wildcard If-Match is not allowed for ICE restart".into(),
-                    ));
-                }
-                Some(tag) if tag != self.transport.ice().local_ufrag() => {
-                    return Err(WebRtcSignalingError::PreconditionFailed(
-                        "ETag mismatch".into(),
-                    ));
-                }
-                Some(_) => {}
-            }
+        }
+        condition.check(self.transport.ice().local_ufrag(), restart)?;
 
-            let new_rem_ufrag = frag.ice_ufrag.expect("checked Some");
-            let new_rem_pwd = frag.ice_pwd.expect("checked Some");
+        if restart {
+            let new_rem_ufrag = credentials.ice_ufrag.expect("checked Some");
+            let new_rem_pwd = credentials.ice_pwd.expect("checked Some");
 
             let new_creds = self.transport.begin_restart(now, None);
             self.negotiated.remote_ufrag = new_rem_ufrag;
@@ -86,36 +114,16 @@ impl WebRtcPeerEngine {
             self.obs.on_signaling_updated(&self.negotiated);
             self.apply_remote_ice(now)?;
 
-            let mid = self
+            let resp_frag = self
                 .negotiated
-                .video
-                .as_ref()
-                .map(|v| v.mid.clone())
-                .or_else(|| self.negotiated.audio.as_ref().map(|a| a.mid.clone()))
-                .or(frag.mid)
-                .unwrap_or_else(|| "0".to_owned());
-            let resp_frag = TrickleIceSdpFrag {
-                ice_ufrag: Some(new_creds.ufrag.clone()),
-                ice_pwd: Some(new_creds.pwd),
-                mid: Some(mid),
-                candidates: self.transport.ice().local_candidates().cloned().collect(),
-                end_of_candidates: self.transport.ice().mode() == IceMode::Lite,
-            };
+                .local_ice
+                .restart_fragment(self.transport.ice());
 
             Ok(WebRtcPatchSessionResponse::IceRestart {
                 sdpfrag: resp_frag.to_sdpfrag_string(),
                 new_etag: new_creds.ufrag,
             })
         } else {
-            if let Some(tag) = normalized_if_match
-                && tag != "*"
-                && tag != self.transport.ice().local_ufrag()
-            {
-                return Err(WebRtcSignalingError::PreconditionFailed(
-                    "ETag mismatch".into(),
-                ));
-            }
-
             if !frag.candidates.is_empty() {
                 self.drive_transport(now, TransportInput::Candidates(&frag.candidates))
                     .ctx(WebRtcSignalingError::Internal, |e| {
@@ -143,7 +151,7 @@ impl WebRtcPeerEngine {
                 "session does not expect an SDP answer".into(),
             ));
         }
-        if let Some(tag) = normalize_etag(if_match)
+        if let Some(tag) = optional_session_token(if_match)
             && tag != "*"
             && tag != self.transport.ice().local_ufrag()
         {
@@ -166,6 +174,10 @@ impl WebRtcPeerEngine {
         now: Instant,
         accepted: NegotiatedSession,
     ) -> Result<WebRtcPatchSessionResponse, WebRtcSignalingError> {
+        let egress = self
+            .egress
+            .prepare_answer(&accepted)
+            .at(WebRtcSignalingError::InvalidDescription)?;
         let outbound_rtx = tracks::outbound_rtx(&accepted)
             .ctx(WebRtcSignalingError::InvalidDescription, |_| {
                 frame!("whep.rtx").with_reason(reason!("webrtc.invalid_rtx"))
@@ -192,7 +204,7 @@ impl WebRtcPeerEngine {
         }
         self.mux_engine.set_rtcp_rsize(self.negotiated.rtcp_rsize);
         tracks::register_local_tracks(&mut self.mux_engine, &self.negotiated, outbound_rtx);
-        self.egress.retain_accepted(&self.negotiated, &self.obs);
+        self.egress.commit_answer(egress, &self.obs);
         self.obs.on_signaling_updated(&self.negotiated);
         self.apply_remote_ice(now)?;
         Ok(WebRtcPatchSessionResponse::NoContent)

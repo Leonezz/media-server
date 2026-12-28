@@ -27,6 +27,31 @@ mod tests {
     };
 
     #[test]
+    fn vp09_v1_0_text_keeps_undefined_distinct_from_level_one() {
+        use crate::config::{VpLevel, VpLevelPolicy};
+        use wire_codec::{SyntaxValue, TextInspectWith};
+        let policy = VpLevelPolicy::AllowV1_0Undefined;
+        let source = "vp09.00.00.08.01.02.02.02.00";
+        assert!(source.parse::<Vp09CodecStringParams>().is_err());
+        let params = Vp09CodecStringParams::parse_text_with(source, policy).unwrap();
+        assert_eq!(params.level, VpLevel::Undefined);
+        assert_eq!(params.to_string(), &source[5..]);
+        let report = Vp09CodecStringParams::inspect_text_with(source, policy);
+        assert_eq!(report.parsed.unwrap(), params);
+        let level = report.tree.find_by_path("level").unwrap();
+        assert_eq!(level.value, SyntaxValue::UInt(0));
+        assert_eq!(level.span.byte_range(), 8..10);
+        for input in ["00.0.08", "00.000.08", "00.09.08", "00.99.08", "00.00.10"] {
+            assert!(Vp09CodecStringParams::parse_text_with(input, policy).is_err());
+            assert!(
+                Vp09CodecStringParams::inspect_text_with(input, policy)
+                    .parsed
+                    .is_err()
+            );
+        }
+    }
+
+    #[test]
     fn vp09_fields_preserve_declared_levels_and_distinguish_invalid_values() {
         use wire_codec::{BitHit, NodeStatus, SyntaxValue, TextInspect};
         use yams_diagnostics::{Diagnostic, find_source};

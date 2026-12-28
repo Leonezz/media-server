@@ -46,6 +46,29 @@ struct StdSampleRecord {
     sample_description_index: NonZeroU32,
 }
 
+fn sync_sample_box(records: &[StdSampleRecord]) -> Mp4AdapterResult<Option<SyncSampleBox>> {
+    if records.iter().all(|s| s.is_sync) {
+        return Ok(None);
+    }
+    let sample_numbers = records
+        .iter()
+        .enumerate()
+        .filter(|(_, sample)| sample.is_sync)
+        .map(|(idx, _)| {
+            u32::try_from(idx + 1)
+                .ok()
+                .and_then(NonZeroU32::new)
+                .ok_or_else(|| {
+                    Mp4AdapterError::InvalidSampleTable("sync sample number exceeds u32".into())
+                })
+        })
+        .collect::<Mp4AdapterResult<_>>()?;
+    Ok(Some(SyncSampleBox {
+        full_header: FullBoxHeader::new(0, 0),
+        sample_numbers,
+    }))
+}
+
 fn rle_stsc(records: &[StdSampleRecord]) -> SampleToChunkBox {
     let mut entries: Vec<StscEntry> = Vec::new();
     for (idx, rec) in records.iter().enumerate() {
@@ -241,7 +264,9 @@ pub struct Mp4Muxer<W: Write + Seek> {
 
     video_cfg: Option<MuxVideoConfig>,
     video_entries: Vec<SampleEntry>,
-    video_active_desc_index: NonZeroU32,
+    // None means a validated description has no committed sample yet.
+    video_active_desc_index: Option<NonZeroU32>,
+    video_dimensions: (u32, u32),
     audio_cfg: Option<MuxAudioConfig>,
     audio_entries: Vec<SampleEntry>,
     audio_active_desc_index: NonZeroU32,
@@ -269,7 +294,8 @@ impl<W: Write + Seek> Mp4Muxer<W> {
             header_written: false,
             video_cfg: None,
             video_entries: Vec::new(),
-            video_active_desc_index: one,
+            video_active_desc_index: None,
+            video_dimensions: (0, 0),
             audio_cfg: None,
             audio_entries: Vec::new(),
             audio_active_desc_index: one,
@@ -321,6 +347,16 @@ impl<W: Write + Seek> Mp4Muxer<W> {
         payload: &Bytes,
         duration: Option<u32>,
     ) -> Mp4AdapterResult<()> {
+        let description = match self.video_active_desc_index {
+            Some(index) => index,
+            None => u32::try_from(self.video_entries.len())
+                .ok()
+                .and_then(|n| n.checked_add(1))
+                .and_then(NonZeroU32::new)
+                .ok_or_else(|| {
+                    Mp4AdapterError::InvalidSampleTable("too many video descriptions".into())
+                })?,
+        };
         self.ensure_file_header()?;
         let dts_ns = info.timestamp.dts();
         let track_start_ns = *self.video_first_dts_ns.get_or_insert(dts_ns);
@@ -340,6 +376,15 @@ impl<W: Write + Seek> Mp4Muxer<W> {
         })?;
         let file_offset = self.bytes_written;
         self.writer.write_all(payload)?;
+        if self.video_active_desc_index.is_none() {
+            // Only a sample can commit a new stsd entry and enlarge tkhd.
+            // A replacement header immediately before EOF is not a sample.
+            let cfg = self.video_cfg.as_ref().expect("configured video sample");
+            self.video_entries.push(cfg.entry.clone());
+            self.video_dimensions.0 = self.video_dimensions.0.max(cfg.width);
+            self.video_dimensions.1 = self.video_dimensions.1.max(cfg.height);
+            self.video_active_desc_index = Some(description);
+        }
         self.mdat_payload_bytes += u64::from(size);
         self.bytes_written += u64::from(size);
         self.video_samples.push(StdSampleRecord {
@@ -349,7 +394,7 @@ impl<W: Write + Seek> Mp4Muxer<W> {
             pts_ticks,
             is_sync: info.frame_type == FrameType::KeyFrame,
             intrinsic_duration_ticks: duration,
-            sample_description_index: self.video_active_desc_index,
+            sample_description_index: description,
         });
         Ok(())
     }
@@ -363,9 +408,9 @@ impl<W: Write + Seek> Mp4Muxer<W> {
             Mp4AdapterError::InvalidSampleTable("missing audio config".to_owned())
         })?;
         let timescale = acfg.timescale.get();
-        let packet_ticks = acfg.validate_sample(payload)?;
+        let packet = acfg.validate_sample(payload)?;
         let edit = acfg.audio_edit(info)?;
-        let intrinsic_ticks = acfg.sample_ticks(info, packet_ticks);
+        let intrinsic_ticks = acfg.sample_ticks(info, packet.ticks);
         self.ensure_file_header()?;
         if self.audio_samples.is_empty() {
             self.audio_presentation = edit;
@@ -398,7 +443,7 @@ impl<W: Write + Seek> Mp4Muxer<W> {
                     "audio sample timestamp exceeds i64 ticks".to_owned(),
                 )
             })?,
-            is_sync: true,
+            is_sync: packet.is_sync,
             intrinsic_duration_ticks: Some(intrinsic_ticks),
             sample_description_index: self.audio_active_desc_index,
         });
@@ -523,39 +568,27 @@ impl<W: Write + Seek> Mp4Muxer<W> {
                 let next_codec = VideoCodecCommon::from(config.as_ref());
                 self.check_pending_video(next_codec, layer_id.as_deref())?;
                 let (entry, width, height, _) = encode_video_sample_entry(config)?;
-                if self.video_samples.is_empty() {
-                    self.video_entries.clear();
-                    self.video_entries.push(entry.clone());
-                    self.video_active_desc_index = NonZeroU32::new(1).expect("non-zero");
-                    self.video_cfg = Some(MuxVideoConfig {
-                        codec: next_codec,
-                        entry,
-                        width,
-                        height,
-                        selected_layer: layer_id.clone(),
-                        cenc_params: None,
-                    });
-                    while let Some((info, payload)) = self.pending_video.pop_front() {
-                        self.pending_bytes -= payload.len();
-                        self.write_video_sample(&info, &payload, None)?;
-                    }
-                } else {
-                    if let Some(existing) = &self.video_cfg {
-                        require_codec(existing.codec, next_codec)?;
-                    }
-                    if let Some(pos) = self.video_entries.iter().position(|e| *e == entry) {
-                        self.video_active_desc_index =
-                            NonZeroU32::new((pos + 1) as u32).expect("non-zero");
-                    } else {
-                        self.video_entries.push(entry.clone());
-                        self.video_active_desc_index =
-                            NonZeroU32::new(self.video_entries.len() as u32).expect("non-zero");
-                        if let Some(vcfg) = &mut self.video_cfg {
-                            vcfg.entry = entry;
-                            vcfg.width = vcfg.width.max(width);
-                            vcfg.height = vcfg.height.max(height);
-                        }
-                    }
+                if !self.video_samples.is_empty()
+                    && let Some(existing) = &self.video_cfg
+                {
+                    require_codec(existing.codec, next_codec)?;
+                }
+                self.video_active_desc_index = self
+                    .video_entries
+                    .iter()
+                    .position(|e| *e == entry)
+                    .and_then(|pos| NonZeroU32::new((pos + 1) as u32));
+                self.video_cfg = Some(MuxVideoConfig {
+                    codec: next_codec,
+                    entry,
+                    width,
+                    height,
+                    selected_layer: layer_id.clone(),
+                    cenc_params: None,
+                });
+                while let Some((info, payload)) = self.pending_video.pop_front() {
+                    self.pending_bytes -= payload.len();
+                    self.write_video_sample(&info, &payload, None)?;
                 }
             }
             MediaFrame::AudioConfig { config, .. } => {
@@ -646,10 +679,11 @@ impl<W: Write + Seek> Mp4Muxer<W> {
 
     /// Finalize the `mdat` header size and write trailing `moov` box.
     pub fn finish(mut self) -> Mp4AdapterResult<Mp4MuxStats> {
-        if !self.pending_video.is_empty() || !self.pending_audio.is_empty() {
-            return Err(Mp4AdapterError::InvalidSampleTable(
-                "end of input while waiting for track configuration".into(),
-            ));
+        if !self.pending_video.is_empty() {
+            return Err(Mp4AdapterError::MissingTrackConfiguration { kind: "video" });
+        }
+        if !self.pending_audio.is_empty() {
+            return Err(Mp4AdapterError::MissingTrackConfiguration { kind: "audio" });
         }
         if self.video_samples.is_empty() && self.audio_samples.is_empty() {
             return Err(Mp4AdapterError::NoSupportedTracks);
@@ -722,7 +756,7 @@ impl<W: Write + Seek> Mp4Muxer<W> {
         let mut next_track_id = 1u32;
         let mut max_movie_duration: u64 = 0;
 
-        if let (Some(vcfg), Some(plan)) = (&self.video_cfg, video_plan) {
+        if let Some(plan) = video_plan {
             let timescale = plan.timescale;
             let (tkhd_duration, edts) =
                 track_presentation(&plan, movie_first_pts_ns, movie_scale, false)?;
@@ -735,25 +769,12 @@ impl<W: Write + Seek> Mp4Muxer<W> {
 
             let sizes: Vec<u32> = self.video_samples.iter().map(|s| s.size).collect();
             let offsets: Vec<u64> = self.video_samples.iter().map(|s| s.file_offset).collect();
-            let sync_numbers: Vec<NonZeroU32> = self
-                .video_samples
-                .iter()
-                .enumerate()
-                .filter_map(|(idx, s)| {
-                    s.is_sync
-                        .then(|| NonZeroU32::new((idx + 1) as u32))
-                        .flatten()
-                })
-                .collect();
-            let stss = (sync_numbers.len() != self.video_samples.len()).then_some(SyncSampleBox {
-                full_header: FullBoxHeader::new(0, 0),
-                sample_numbers: sync_numbers,
-            });
+            let stss = sync_sample_box(&self.video_samples)?;
 
             let mut tkhd = TrackHeaderBox::default_video(
                 next_track_id,
-                vcfg.width.min(u32::from(u16::MAX)) as u16,
-                vcfg.height.min(u32::from(u16::MAX)) as u16,
+                self.video_dimensions.0.min(u32::from(u16::MAX)) as u16,
+                self.video_dimensions.1.min(u32::from(u16::MAX)) as u16,
                 tkhd_duration,
             );
             if tkhd.duration > u64::from(u32::MAX) {
@@ -871,7 +892,7 @@ impl<W: Write + Seek> Mp4Muxer<W> {
                                 full_header: FullBoxHeader::new(0, 0),
                                 offsets,
                             },
-                            stss: None,
+                            stss: sync_sample_box(&self.audio_samples)?,
                             sdtp: None,
                             sbgp: Vec::new(),
                             sgpd: Vec::new(),

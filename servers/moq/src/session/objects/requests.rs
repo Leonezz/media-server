@@ -152,7 +152,11 @@ impl Router {
                 status_code,
                 ..
             } => self.retire(key(request_id), status_code),
-            Event::RequestCancelled { request_id } => self.retire(key(request_id), Done::GoingAway),
+            Event::RequestCancelled { request_id } => {
+                if let Some(owner) = self.peers.get(&peer) {
+                    self.retire(key(request_id), owner.on_disconnect);
+                }
+            }
             Event::RequestRejected {
                 request_id,
                 error_code,
@@ -163,7 +167,8 @@ impl Router {
             Event::RequestRejected { request_id, .. }
                 if self.readers.contains_key(&key(request_id)) =>
             {
-                self.retire(key(request_id), Done::GoingAway)
+                // A rejected offer never established a subscriber.
+                self.retire(key(request_id), Done::InternalError)
             }
             Event::PublishStateNotified { request_id, state } => {
                 self.source_state(key(request_id), state.largest_object(), &state.parameters)
@@ -183,12 +188,22 @@ impl Router {
             | Event::FetchStreamFinished { request_id }
             | Event::Object { request_id, .. } => self.history_event(key(request_id), *event),
             Event::RequestGoaway { request_id, .. } => {
-                self.retire(key(request_id), Done::GoingAway)
+                let upstream = key(request_id);
+                if self.sources.contains_key(&upstream) || self.readers.contains_key(&upstream) {
+                    self.send(peer, Action::Cancel(request_id, Reset::GoingAway));
+                    self.retire(upstream, Done::GoingAway)
+                } else {
+                    self.history_goaway(upstream)
+                }
             }
-            // A peer GOAWAY drains existing requests. No new requests are
-            // started after the engine's local request credit has closed.
-            Event::GoawayReceived { .. }
-            | Event::InboundDataReset { .. }
+            Event::GoawayReceived { .. } => {
+                // The engine has closed local request credit. Continue to
+                // route objects and explicit completions while draining.
+                if let Some(owner) = self.peers.get_mut(&peer) {
+                    owner.on_disconnect = Done::GoingAway;
+                }
+            }
+            Event::InboundDataReset { .. }
             | Event::Discovery(_)
             | Event::PublishNamespaceAccepted { .. }
             | Event::SetupCompleted { .. } => {}

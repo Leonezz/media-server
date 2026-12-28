@@ -88,9 +88,9 @@ fn flv_status(value: &HttpFlvSessionError) -> StatusCode {
         | HttpFlvSessionError::ControlTimeout(_)
         | HttpFlvSessionError::LookaheadOverflow(_) => StatusCode::SERVICE_UNAVAILABLE,
         Center(StreamCenterError::InvalidLayer(_)) => StatusCode::BAD_REQUEST,
-        NoCompatibleTracks | Center(StreamCenterError::TrackUnavailable) => {
-            StatusCode::NOT_ACCEPTABLE
-        }
+        NoCompatibleTracks
+        | HttpFlvSessionError::UnsupportedStandardAudio(_)
+        | Center(StreamCenterError::TrackUnavailable) => StatusCode::NOT_ACCEPTABLE,
         _ => StatusCode::INTERNAL_SERVER_ERROR,
     }
 }
@@ -171,10 +171,12 @@ fn packager_status(value: &CmafPackagerError) -> StatusCode {
         | E::ControlTimeout(_)
         | E::SubscribeTimeout(_)
         | E::LookaheadOverflow(_)
+        | E::WindowLimit(_)
         | E::InitTimeout
         | E::BlockTimeout => StatusCode::SERVICE_UNAVAILABLE,
         E::BadRequest(_) => StatusCode::BAD_REQUEST,
         E::NoCompatibleTracks
+        | E::UnsupportedAudio(..)
         | E::ConfigurationChanged(_)
         | E::StreamCenterError(StreamCenterError::TrackUnavailable) => StatusCode::NOT_ACCEPTABLE,
         E::Mp4AdapterError(error) => mp4_playback_status(error),
@@ -247,6 +249,13 @@ impl HttpServerError {
             Self::Flv(HttpFlvSessionError::ControlTimeout(err)) => {
                 err.diagnostic_or("http.flv.subscribe_timeout")
             }
+            Self::Flv(HttpFlvSessionError::UnsupportedStandardAudio(codec)) => reason!(
+                "http.flv.standard_audio_unsupported",
+                codec = codec.get_codec_name()
+            ),
+            Self::Flv(HttpFlvSessionError::LateAudioTrack(codec)) => {
+                reason!("http.flv.late_audio_track", codec = codec.get_codec_name())
+            }
             Self::Flv(_) => reason!("http.flv"),
             Self::Fmp4(HttpFmp4SessionError::ControlTimeout(err)) => {
                 err.diagnostic_or("http.fmp4.subscribe_timeout")
@@ -263,12 +272,18 @@ impl HttpServerError {
             }
             Self::Ingest(_) => reason!("cmaf.ingest"),
             Self::DashManifest(error) => error.diagnostic_or("dash.manifest"),
+            Self::Packager(CmafPackagerError::UnsupportedAudio(format, codec)) => reason!(
+                "http.segmented.unsupported_audio",
+                profile = format.name(),
+                codec = codec.get_codec_name()
+            ),
             Self::Packager(CmafPackagerError::ControlTimeout(err)) => {
                 err.diagnostic_or("cmaf.describe_timeout")
             }
             Self::Packager(CmafPackagerError::SubscribeTimeout(err)) => {
                 err.diagnostic_or("cmaf.subscribe_timeout")
             }
+            Self::Packager(CmafPackagerError::WindowLimit(_)) => reason!("cmaf.window_limit"),
             Self::Packager(_) => reason!("cmaf.package"),
             Self::RelayBody(e) => e.diagnostic_or("relay.invalid_request"),
             Self::SignalingBody(_) => match self.status() {
@@ -336,6 +351,7 @@ impl IntoResponse for HttpServerError {
                 CmafPackagerError::Worker(_)
                 | CmafPackagerError::ConfigurationChanged(_)
                 | CmafPackagerError::LookaheadOverflow(_)
+                | CmafPackagerError::WindowLimit(_)
                 | CmafPackagerError::SubscribeTimeout(_),
             ) => status.into_response(),
             Self::Flv(HttpFlvSessionError::ControlTimeout(_))
@@ -371,6 +387,28 @@ impl IntoResponse for HttpServerError {
                         "HTTP request rejected",
                         status = status.as_u16()
                     );
+                }
+                if let Self::Packager(CmafPackagerError::UnsupportedAudio(format, codec)) = &self {
+                    return (
+                        status,
+                        axum::Json(serde_json::json!({
+                            "code": self.reason().code(),
+                            "profile": format.name(),
+                            "track": "audio",
+                            "codec": codec.get_codec_name(),
+                        })),
+                    )
+                        .into_response();
+                }
+                if let Self::Flv(HttpFlvSessionError::UnsupportedStandardAudio(codec)) = &self {
+                    return (
+                        status,
+                        axum::Json(serde_json::json!({
+                            "code": self.reason().code(),
+                            "codec": codec.get_codec_name(),
+                            "hint": "Standard FLV rejects incompatible audio even with tracks=auto. Use flv=enhanced to keep audio or tracks=video for AVC only."
+                        })),
+                    ).into_response();
                 }
                 status.into_response()
             }

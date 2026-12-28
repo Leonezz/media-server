@@ -372,10 +372,13 @@ fn http_flv_chunks(
                 kind: kind.wire(),
                 chunk_number,
                 bytes,
-                media: media_range.map(|source| crate::WireMediaMapping {
-                    wire_start: data_range.end - source.len(),
-                    source,
-                }),
+                media: media_range
+                    .map(|source| crate::WireMediaMapping {
+                        wire_start: data_range.end - source.len(),
+                        source,
+                    })
+                    .into_iter()
+                    .collect(),
                 data_range,
             }),
         });

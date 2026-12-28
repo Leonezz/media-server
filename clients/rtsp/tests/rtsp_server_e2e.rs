@@ -81,18 +81,28 @@ impl TestRtspEnv {
     // configuration used by DESCRIBE. PLAY creates the subscription later.
     async fn wait_for(&self, name: &str, ready: fn(&StreamDescription) -> bool) {
         let id = StreamIdentifier::new("live".into(), name.into()).unwrap();
+        let mut state = None;
         tokio::time::timeout(Duration::from_secs(4), async {
             loop {
                 match self.sc_tx.describe(&id).await {
                     Ok(description) if ready(&description) => return,
-                    Ok(_) | Err(StreamCenterError::StreamNotFound(_)) => {}
+                    Ok(description) => {
+                        state = Some((
+                            description.video_config.is_some(),
+                            description.audio_config.is_some(),
+                            description.subscribers.len(),
+                        ))
+                    }
+                    Err(StreamCenterError::StreamNotFound(_)) => state = None,
                     Err(error) => panic!("failed to describe {id}: {error}"),
                 }
                 tokio::time::sleep(Duration::from_millis(5)).await;
             }
         })
         .await
-        .unwrap_or_else(|_| panic!("timed out waiting for {id}"));
+        .unwrap_or_else(|_| {
+            panic!("timed out waiting for {id}, (video, audio, subscribers)={state:?}")
+        });
     }
 
     async fn start() -> Self {
@@ -116,12 +126,16 @@ impl TestRtspEnv {
         self.wait_for(stream, both_tracks).await;
 
         let (play_control, play_rx) = mpsc::channel(4);
-        let (mut received, playing) = start_player(url, player, Some(play_rx));
+        let (mut received, mut playing) = start_player(url, player, Some(play_rx));
         self.wait_for(stream, subscribed).await;
-        send_frames(&frames, trailing).await;
-        wait_for_video_and_opus(&mut received, codec).await;
+        wait_for_video_and_opus(&mut received, codec, &mut playing).await;
 
+        // A live keyframe satisfies any PLI pending during the startup
+        // cooldown. Hold it until the control round trip has completed,
+        // then verify that the player receives the second keyframe too.
         on_playing(&play_control).await;
+        send_frames(&frames, trailing).await;
+        wait_for_video_and_opus(&mut received, codec, &mut playing).await;
         play_control.send(ClientControl::Stop).await.unwrap();
         assert!(finish(playing).await.frames_received >= 3);
         pub_control.send(ClientControl::Stop).await.unwrap();
@@ -180,7 +194,11 @@ fn subscribed(stream: &StreamDescription) -> bool {
 
 // Replay can deliver a keyframe before the audio packet arrives. Only stop the
 // clients after the receiver has observed both negotiated tracks.
-async fn wait_for_video_and_opus(rx: &mut Receiver<SequencedMediaFrame>, codec: VideoCodecCommon) {
+async fn wait_for_video_and_opus(
+    rx: &mut Receiver<SequencedMediaFrame>,
+    codec: VideoCodecCommon,
+    playing: &mut SessionTask,
+) {
     tokio::time::timeout(Duration::from_secs(4), async {
         let (mut video, mut opus) = (false, false);
         while let Some(item) = rx.next().await {
@@ -190,7 +208,11 @@ async fn wait_for_video_and_opus(rx: &mut Receiver<SequencedMediaFrame>, codec: 
                 return;
             }
         }
-        panic!("RTSP session ended before receiving both {codec:?} and Opus");
+        let result = playing.await.expect("RTSP player task panicked");
+        let report = result.unwrap_or_else(|err| {
+            panic!("RTSP player for {codec:?} failed: {}", yams_diagnostics::DiagnosticReport::capture(&err))
+        });
+        panic!("RTSP {codec:?} session ended early, video={video}, opus={opus}, RTP packets={}, frames={}", report.rtp_packets_received, report.frames_received);
     })
     .await
     .expect("timed out waiting for RTSP playback");

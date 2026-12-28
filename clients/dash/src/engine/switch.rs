@@ -4,7 +4,7 @@ use dash_formats::{mpd::Mpd, types::MpdType};
 use httpfmp4_client::{
     engine::HttpFmp4DemuxEngine,
     errors::HttpFmp4ClientError,
-    segmented::{AccessPointProbe, SegmentContinuation, SegmentKind, TrackInput},
+    segmented::{AccessPointProbe, SegmentContinuation, SegmentKind, TrackInput, TrackResponse},
 };
 use url::Url;
 
@@ -113,16 +113,18 @@ impl LayerProbe {
     ) -> TrackInput<'a> {
         let track = &mut self.candidate.primary;
         TrackInput {
-            primary: true,
-            require_complete,
-            continuation: SegmentContinuation::resume_at(
-                &mut track.progress,
-                track.timestamp_shift_ns,
-            )
-            .with_access_point_probe(&mut self.access),
-            demux: &mut self.demux,
+            track: TrackResponse {
+                primary: true,
+                require_complete,
+                continuation: SegmentContinuation::resume_at(
+                    &mut track.progress,
+                    track.timestamp_shift_ns,
+                )
+                .with_access_point_probe(&mut self.access),
+                demux: &mut self.demux,
+                awaiting_video_keyframe: &mut track.awaiting_video_keyframe,
+            },
             sequencer,
-            awaiting_video_keyframe: &mut track.awaiting_video_keyframe,
             chunk_counter: chunked.then_some(&mut self.chunks_received),
         }
     }
@@ -228,11 +230,13 @@ impl DashPullEngine {
                 .file_info()
                 .is_some_and(|info| info.video_codec.is_some());
         if continuing_video {
+            let mut demux = self.purpose.dash_demux(self.demux_config.clone());
+            demux.select_dash_mpeg_audio(candidate.primary.mpeg_audio);
             self.pending_layer = Some(PendingLayer::Probing(Box::new(LayerProbe {
                 layer,
                 candidate,
                 fallback,
-                demux: self.purpose.demux(self.demux_config.clone()),
+                demux,
                 access: AccessPointProbe::default(),
                 chunks_received: 0,
             })));

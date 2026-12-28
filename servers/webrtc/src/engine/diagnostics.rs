@@ -43,7 +43,13 @@ pub(crate) enum PeerDiagnostic {
         expected_ssrc: u32,
         count: u64,
     },
-    Dtmf {
+    AudioSamples(yams_diagnostics::DiagnosticSamples),
+    MediaTimeRange {
+        ssrc: u32,
+        count: u64,
+    },
+    AudioInput {
+        ssrc: u32,
         report: DiagnosticReport,
         count: u64,
     },

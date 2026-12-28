@@ -342,7 +342,7 @@ impl Coverage {
                 .expiry
                 .as_ref()
                 .and_then(|times| times.deadline(i, &record));
-            if let Some(at) = location(&record) {
+            if let Some(at) = fetch_record_location(&record) {
                 let first = cursor.ok_or(Code::MalformedTrack)?;
                 match record {
                     FetchObjectRecord::EndOfRange { kind, .. } => {

@@ -232,6 +232,9 @@ impl RelayError {
             Self::Srt(Srt::Rejected { reason }) => retry_srt_rejection(*reason),
             Self::Srt(Srt::MpegTsClient(error)) | Self::Rist(Rist::MpegTsClient(error)) => retry_mpegts(error),
             Self::Srt(Srt::Io(error)) | Self::Rist(Rist::Io(error)) => interrupted_transport(error),
+            // A bind has not contacted the peer. Preserve transient I/O
+            // failures, but never spin on an invalid local address or port.
+            Self::Rist(Rist::Bind(error)) => interrupted_transport(error),
             Self::Srt(Srt::Closed) | Self::Rist(Rist::Closed) => true,
             Self::Srt(Srt::InvalidTarget(_) | Srt::MpegTsAdapter(_) | Srt::Format(_) | Srt::Wire(_))
             | Self::Rist(Rist::InvalidTarget(_) | Rist::MpegTsAdapter(_) | Rist::Format(_) | Rist::Wire(_) | Rist::Rtp(_)) => false,
@@ -353,6 +356,27 @@ mod tests {
             RelayError::Rist(Error::other("socket failure").into()),
         ] {
             assert!(!err.retryable(), "{err:?}");
+        }
+    }
+
+    #[test]
+    fn rist_udp_bind_preserves_the_local_io_cause_for_retry() {
+        use std::io::{Error, ErrorKind};
+        use yams_diagnostics::{ResultExt, find_source};
+
+        for (kind, retry) in [
+            (ErrorKind::Interrupted, true),
+            (ErrorKind::NetworkDown, true),
+            (ErrorKind::AddrInUse, false),
+            (ErrorKind::AddrNotAvailable, false),
+            (ErrorKind::PermissionDenied, false),
+        ] {
+            let bind = Err::<(), _>(Error::from(kind))
+                .at(rist_client::RistClientError::Bind)
+                .unwrap_err();
+            let error = RelayError::Rist(bind);
+            assert_eq!(find_source::<Error>(&error).unwrap().kind(), kind);
+            assert_eq!(error.retryable(), retry, "{error:?}");
         }
     }
 

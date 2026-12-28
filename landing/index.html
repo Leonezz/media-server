@@ -497,13 +497,13 @@
           </details>
           <details id="webrtc" name="protocol">
             <summary><strong>WebRTC</strong><span data-en="Publish &amp; play">推流 / 拉流</span><i></i></summary>
-            <p data-en="Publish via WHIP and play via WHEP. Use Opus for audio. WHEP skips AAC tracks.">通过 WHIP 推流、WHEP 拉流。音频请使用 Opus，WHEP 会跳过 AAC 音轨。</p>
+            <p data-en="Publish via WHIP and play via WHEP. Use Opus in browsers. Native peers can negotiate AAC-LC with matching parameters. Video can play on its own when audio negotiation fails.">通过 WHIP 推流、WHEP 拉流。浏览器建议用 Opus。原生两端可协商参数匹配的 AAC-LC。若音频未协商成功，仍可播放已协商的视频。</p>
             <div class="endpoint"><code>http://127.0.0.1:8000/webrtc/v1/whip/live/demo</code></div>
             <div class="endpoint"><code>http://127.0.0.1:8000/webrtc/v1/whep/live/demo</code></div>
           </details>
           <details id="http-flv" name="protocol">
             <summary><strong>HTTP-FLV</strong><span data-en="Playback only">仅拉流</span><i></i></summary>
-            <p data-en="Open the stream in an FLV player. Append ?flv=standard for traditional FLV players.">使用支持 FLV 的播放器通过 HTTP 拉流。传统 FLV 播放器可在地址末尾加上 ?flv=standard。</p>
+            <p data-en="The default is Enhanced FLV. For a traditional player, use ?flv=standard. If audio is incompatible, request H.264 video alone with ?flv=standard&amp;tracks=video.">默认使用增强 FLV。传统播放器可加上 ?flv=standard。音频不兼容时，可用 ?flv=standard&amp;tracks=video 单独请求 H.264 视频。</p>
             <div class="endpoint"><code>http://127.0.0.1:8000/live_stream/v1/live/demo.flv</code></div>
           </details>
           <details id="cmaf" name="protocol">
@@ -520,11 +520,15 @@
             <summary><strong>HLS / LL-HLS</strong><span data-en="Playback only">仅拉流</span><i></i></summary>
             <p data-en="Start from the master playlist. Low-latency players can request partial segments.">用主播放列表选择视频层，支持低延迟 HLS 的播放器可以逐个请求部分分片。</p>
             <div class="endpoint"><code>http://127.0.0.1:8000/hls/v1/live/demo/master.m3u8</code></div>
+            <p data-en="For MP3 or single-layer VVC on a clear stream, use the MPEG-TS playlist with complete segments. VVC requires a compatible external player.">明文流含 MP3 或单层 VVC 时，可使用下方 MPEG-TS 播放列表，按完整分片播放。VVC 需要兼容的外部播放器。</p>
+            <div class="endpoint"><code>http://127.0.0.1:8000/hls/v1/live/demo/index-ts.m3u8</code></div>
           </details>
           <details id="dash" name="protocol">
             <summary><strong>MPEG-DASH</strong><span data-en="Playback only">仅拉流</span><i></i></summary>
-            <p data-en="Open the live MPD. DASH and HLS share the same CMAF segment window.">从动态 MPD 清单开始播放。DASH 与 HLS 复用同一个 CMAF 分片窗口。</p>
+            <p data-en="Open the live MPD. The default DASH and HLS endpoints share a CMAF window.">从动态 MPD 清单开始播放。默认 DASH 与 HLS 入口复用同一个 CMAF 分片窗口。</p>
             <div class="endpoint"><code>http://127.0.0.1:8000/dash/v1/live/demo/manifest.mpd</code></div>
+            <p data-en="The ISO BMFF endpoint serves complete, clear segments. For MP3, check that the player supports MPEG audio in MP4.">下方 ISO BMFF 入口提供完整明文分片。播放 MP3 时，请先确认播放器支持 MP4 中的 MPEG 音频。</p>
+            <div class="endpoint"><code>http://127.0.0.1:8000/dash/v1/live/demo/manifest-isoff.mpd</code></div>
           </details>
           <details id="contribution" name="protocol">
             <summary><strong>SRT / RIST</strong><span data-en="Publish &amp; play">推流 / 拉流</span><i></i></summary>

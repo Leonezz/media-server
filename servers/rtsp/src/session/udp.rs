@@ -8,7 +8,7 @@ use std::{
 };
 
 use tokio::{io::ReadBuf, net::UdpSocket};
-use utils::random::random_u16;
+use utils::net::bind_random_even_udp;
 
 use crate::{
     engine::{RtspUdpDatagram, RtspUdpSendOutcome},
@@ -17,7 +17,8 @@ use crate::{
 
 pub(super) struct UdpPair {
     rtp_sock: UdpSocket,
-    rtcp_sock: UdpSocket,
+    // None means SETUP agreed to the first socket for both protocols.
+    rtcp_sock: Option<UdpSocket>,
     rtp_port: u16,
 }
 
@@ -32,37 +33,45 @@ impl UdpPair {
             IpAddr::V4(std::net::Ipv4Addr::UNSPECIFIED)
         };
 
-        for _ in 0..32 {
-            let candidate_even = (random_u16() & !1).clamp(10_000, 65_000);
-            let Ok(rtp_sock) = UdpSocket::bind(SocketAddr::new(bind_ip, candidate_even)).await
-            else {
-                continue;
+        let pair = bind_random_even_udp(|even| async move {
+            let rtp_sock = UdpSocket::bind(SocketAddr::new(bind_ip, even)).await?;
+            let rtcp_sock = if peer_rtp_port == peer_rtcp_port {
+                None
+            } else {
+                Some(UdpSocket::bind(SocketAddr::new(bind_ip, even + 1)).await?)
             };
-            let Ok(rtcp_sock) = UdpSocket::bind(SocketAddr::new(bind_ip, candidate_even + 1)).await
-            else {
-                continue;
-            };
-            rtp_sock
-                .connect(SocketAddr::new(peer_ip, peer_rtp_port))
-                .await?;
-            rtcp_sock
-                .connect(SocketAddr::new(peer_ip, peer_rtcp_port))
-                .await?;
-
-            return Ok(Self {
+            Ok(Self {
                 rtp_sock,
                 rtcp_sock,
-                rtp_port: candidate_even,
-            });
+                rtp_port: even,
+            })
+        })
+        .await
+        .map_err(|error| RtspServerError::IoError(error.source))?;
+        if let Some(socket) = &pair.rtcp_sock {
+            socket
+                .connect(SocketAddr::new(peer_ip, peer_rtcp_port))
+                .await?;
         }
-
-        Err(RtspServerError::IoError(io::Error::other(
-            "failed to bind consecutive even/odd UDP RTP/RTCP port pair",
-        )))
+        pair.rtp_sock
+            .connect(SocketAddr::new(peer_ip, peer_rtp_port))
+            .await?;
+        Ok(pair)
     }
 
     pub(super) fn ports(&self) -> (u16, u16) {
-        (self.rtp_port, self.rtp_port + 1)
+        (
+            self.rtp_port,
+            self.rtp_port + u16::from(self.rtcp_sock.is_some()),
+        )
+    }
+
+    fn sender(&self, rtcp: bool) -> &UdpSocket {
+        if rtcp {
+            self.rtcp_sock.as_ref().unwrap_or(&self.rtp_sock)
+        } else {
+            &self.rtp_sock
+        }
     }
 }
 
@@ -88,11 +97,7 @@ impl UdpTracks {
         let Some((_, pair)) = self.pairs.iter().find(|(i, _)| *i == packet.track_index) else {
             return RtspUdpSendOutcome::Io(io::Error::other("UDP track released"));
         };
-        let socket = if packet.is_rtcp {
-            &pair.rtcp_sock
-        } else {
-            &pair.rtp_sock
-        };
+        let socket = pair.sender(packet.is_rtcp);
         send_with_deadline(packet.deadline, socket.send(&packet.payload)).await
     }
 
@@ -102,11 +107,7 @@ impl UdpTracks {
                 "UDP track released",
             )));
         };
-        let socket = if packet.is_rtcp {
-            &pair.rtcp_sock
-        } else {
-            &pair.rtp_sock
-        };
+        let socket = pair.sender(packet.is_rtcp);
         if tokio::time::Instant::from_std(packet.deadline) <= tokio::time::Instant::now() {
             return Some(RtspUdpSendOutcome::QueueExpired);
         }
@@ -126,7 +127,10 @@ impl UdpTracks {
                 let (index, pair) = &self.pairs[slot / 2];
                 let rtcp = slot % 2 == 1;
                 let socket = if rtcp {
-                    &pair.rtcp_sock
+                    let Some(socket) = pair.rtcp_sock.as_ref() else {
+                        continue;
+                    };
+                    socket
                 } else {
                     &pair.rtp_sock
                 };
@@ -134,6 +138,9 @@ impl UdpTracks {
                 if let Poll::Ready(result) = socket.poll_recv(cx, &mut rb) {
                     result?;
                     self.next.store(slot + 1, Ordering::Relaxed);
+                    let rtcp = rtcp
+                        || (pair.rtcp_sock.is_none()
+                            && rtp_session::mux::is_rtcp_packet(rb.filled()));
                     return Poll::Ready(Ok((*index, rtcp, rb.filled().len())));
                 }
             }
@@ -162,6 +169,34 @@ where
 mod tests {
     use super::*;
     use std::time::{Duration, Instant};
+
+    #[tokio::test]
+    async fn mux_sends_and_classifies_both_protocols_on_one_connected_socket() {
+        let ip = IpAddr::V4(std::net::Ipv4Addr::LOCALHOST);
+        let peer = UdpSocket::bind((ip, 0)).await.unwrap();
+        let port = peer.local_addr().unwrap().port();
+        let pair = UdpPair::bind(ip, (port, port)).await.unwrap();
+        assert!(pair.rtcp_sock.is_none());
+        let (rtp, rtcp) = pair.ports();
+        assert_eq!(rtp, rtcp);
+        let mut tracks = UdpTracks::default();
+        tracks.add(3, pair);
+        let mut buffer = [0; 64];
+        tokio::time::timeout(Duration::from_secs(2), async {
+            for (control, data) in [
+                (false, &[0x80, 0xe0, 0, 4, 0, 0, 0, 0, 1, 2, 3, 4][..]),
+                (true, &[0x80, 201, 0, 1, 1, 2, 3, 4][..]),
+            ] {
+                let dgram = RtspUdpDatagram::test_dummy(3, control, Instant::now() + Duration::from_secs(1), data);
+                assert!(matches!(tracks.send(Some(&dgram)).await, RtspUdpSendOutcome::Sent(n) if n == data.len()));
+                let (n, source) = peer.recv_from(&mut buffer).await.unwrap();
+                assert_eq!(source.port(), rtp);
+                assert_eq!(&buffer[..n], data);
+                peer.send_to(data, source).await.unwrap();
+                assert_eq!(tracks.receive(&mut buffer).await.unwrap(), (3, control, data.len()));
+            }
+        }).await.unwrap();
+    }
 
     #[tokio::test]
     async fn udp_tracks_distinguish_queue_expiry_from_sent_and_burst_try_send() {

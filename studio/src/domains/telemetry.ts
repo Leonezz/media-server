@@ -1,6 +1,7 @@
 // Protocol facts stay independent of React. Polling, topology and page-level
 // aggregates all consume the same classification and measured values.
 import { frameAudioCodec } from '../core/media/audio-codec.ts';
+import { SEGMENT_PLAYBACK } from '../core/media/media-request.ts';
 import type {
   AudioConfigSnapshot, CmafIngestSessionSnapshot, CmafPackagerSnapshot, DeliverySnapshot,
   HttpFlvSessionSnapshot, HttpFmp4SessionSnapshot, LatencyStats, MoqSessionSnapshot,
@@ -128,11 +129,26 @@ export function flvAudioHeader(s: HttpFlvSessionSnapshot) {
   if (!s.has_audio) return { ready: true, label: '无音频轨' };
   const codec = frameAudioCodec(s.audio_codec);
   // The sent flag is cumulative and may belong to an earlier AAC track.
-  if (codec === 'MP3' || codec === 'AC-3') return { ready: true, label: `${codec} 帧内配置，无需独立序列头` };
+  if (codec === 'MP3' || codec === 'AC-3' || codec === 'E-AC-3') return { ready: true, label: `${codec} 帧内配置，无需独立序列头` };
   if (s.audio_sh_sent) {
     return { ready: true, label: '音频序列头已发' + (s.audio_codec ? ` (${codec ?? s.audio_codec})` : '') };
   }
   return { ready: false, label: '音频序列头待发' };
+}
+
+const segmentPlayers = Object.values(SEGMENT_PLAYBACK);
+const windowFormats = {
+  cmaf: { label: 'CMAF', part: '部分分片' },
+  mpegts: { label: 'MPEG-TS', part: undefined },
+  'dash-isoff': { label: 'DASH ISO BMFF', part: '媒体片段' },
+} as const;
+
+// Older snapshots predate segment_format and are always shared CMAF.
+export function packagerProfile(snapshot: CmafPackagerSnapshot) {
+  const format = snapshot.segment_format ?? 'cmaf';
+  const outputs = segmentPlayers.filter(player => player.format === format)
+    .map(({ label, delivery }) => ({ label, protocol: delivery, data: snapshot.delivery[delivery] }));
+  return { ...windowFormats[format], outputs };
 }
 
 export function deliveryFailures(d: DeliverySnapshot) {
@@ -328,24 +344,26 @@ const domains: { [K in keyof Snapshots]: Domain<Snapshots[K]> } = {
     }),
   },
   cmaf_packager_session: {
-    category: 'packager', label: 'CMAF 打包器', color: '#eab308', httpOutput: true,
+    category: 'packager', label: '分片打包器', color: '#eab308', httpOutput: true,
     timeline: [
       { key: 'segments', label: '已生成分片', unit: '段', color: '#4ade80' },
-      { key: 'parts', label: '部分分片', unit: '段', color: '#a78bfa' },
+      { key: 'parts', label: '部分分片 / 媒体片段', unit: '段', color: '#a78bfa' },
       { key: 'window_msn', label: '窗口起点', unit: 'MSN', color: '#94a3b8' },
       { key: 'hls_kbps', label: 'HLS 正文', unit: 'kbps', color: '#2dd4bf' },
       { key: 'dash_kbps', label: 'DASH 正文', unit: 'kbps', color: '#38bdf8' },
       { key: 'delivery_errors', label: '交付失败', unit: '次', color: '#fb7185' },
     ],
     project: (s) => {
-      const { hls, dash } = s.delivery;
-      const kbps = hls.body_kbps + dash.body_kbps;
+      const { outputs, part } = packagerProfile(s);
+      const kbps = outputs.reduce((n, o) => n + o.data.body_kbps, 0);
       return {
         role: 'package', outKbps: kbps, metrics: {
-          bitrate_kbps: kbps, hls_kbps: hls.body_kbps, dash_kbps: dash.body_kbps,
-          segments: s.segments_produced, parts: s.parts_produced, window_msn: s.first_msn,
-          delivery_errors: deliveryFailures(hls) + deliveryFailures(dash),
-          active_bodies: hls.active_bodies + dash.active_bodies,
+          bitrate_kbps: kbps,
+          hls_kbps: outputs.find(o => o.protocol === 'hls')?.data.body_kbps,
+          dash_kbps: outputs.find(o => o.protocol === 'dash')?.data.body_kbps,
+          segments: s.segments_produced, parts: part ? s.parts_produced : undefined, window_msn: s.first_msn,
+          delivery_errors: outputs.reduce((n, o) => n + deliveryFailures(o.data), 0),
+          active_bodies: outputs.reduce((n, o) => n + o.data.active_bodies, 0),
         },
       };
     },

@@ -205,6 +205,23 @@ async fn run_dash_pull_suite<B: HttpClientBackend>(low_latency: bool) {
     })
     .await
     .expect("initial dynamic MPD");
+    let mut collected = Vec::new();
+    if low_latency {
+        // Neither response can reach EOF before we publish the 600 ms IDR.
+        // Each rendition must deliver its first part while both remain open.
+        tokio::time::timeout(Duration::from_secs(5), async {
+            let (mut video, mut audio) = (false, false);
+            while !(video && audio) {
+                let item = pulled_rx.next().await.expect("both live renditions");
+                assert_eq!(item.frame_seq, collected.len() as u64);
+                video |= matches!(item.frame, MediaFrame::Video { .. });
+                audio |= matches!(item.frame, MediaFrame::Audio { .. });
+                collected.push(item.frame);
+            }
+        })
+        .await
+        .expect("audio and video before the first LL-DASH segment closes");
+    }
     let later = build_frames(&[600, 750, 900, 1200, 1350]);
     for frame in later.into_iter().skip(2) {
         pub_handle.send(frame).await.unwrap();
@@ -225,7 +242,6 @@ async fn run_dash_pull_suite<B: HttpClientBackend>(low_latency: bool) {
     assert!(report.frames_emitted > 0);
     assert!(report.bytes_received > 0);
 
-    let mut collected = Vec::new();
     while let Some(item) = pulled_rx.next().await {
         collected.push(item.frame);
     }
@@ -307,10 +323,16 @@ async fn e2e_dash_pull_stop_control() {
             .await
     });
 
-    let first = tokio::time::timeout(Duration::from_secs(3), rx.next())
-        .await
-        .unwrap();
-    assert!(first.is_some());
+    tokio::time::timeout(Duration::from_secs(3), async {
+        let (mut video, mut audio) = (false, false);
+        while !(video && audio) {
+            let frame = rx.next().await.expect("open live segment").frame;
+            video |= matches!(frame, MediaFrame::Video { .. });
+            audio |= matches!(frame, MediaFrame::Audio { .. });
+        }
+    })
+    .await
+    .expect("both live tracks before Stop");
 
     ctrl_tx.send(ClientControl::Stop).await.unwrap();
     let rep = tokio::time::timeout(Duration::from_secs(3), pull_task)
@@ -319,6 +341,11 @@ async fn e2e_dash_pull_stop_control() {
         .unwrap()
         .unwrap();
     assert!(rep.frames_emitted > 0);
+    assert_eq!(
+        rep.segments_fetched, 0,
+        "Stop must not commit open responses"
+    );
+    assert!(rep.chunks_received >= 2);
     pub_handle.close().await.unwrap();
 }
 

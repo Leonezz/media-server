@@ -111,6 +111,9 @@ pub struct WhepPlayResponse {
 pub enum WebRtcPatchPayload {
     /// `Content-Type: application/trickle-ice-sdpfrag` (Trickle ICE or ICE Restart).
     TrickleIceSdpFrag(String),
+    /// WebSocket JSON trickle command. Its optional ifMatch is a session token,
+    /// independent of the HTTP If-Match grammar and wildcard semantics.
+    WebSocketTrickle(String),
     /// `Content-Type: application/sdp` (Client Answer SDP completing empty-POST WHEP).
     AnswerSdp(String),
 }
@@ -119,6 +122,8 @@ pub enum WebRtcPatchPayload {
 pub struct WebRtcPatchSessionRequest {
     pub decision: MutationDecision,
     pub authorization: AuthorizedRequest<ResourceIntent>,
+    /// Original HTTP field value (with entity-tag quotes), or the WebSocket
+    /// command's optional ifMatch value for a WebSocketTrickle payload.
     pub if_match: Option<String>,
     pub payload: WebRtcPatchPayload,
 }
@@ -333,9 +338,9 @@ impl WebRtcSignaling {
         req: WebRtcPatchSessionRequest,
     ) -> Result<WebRtcPatchSessionResponse, WebRtcSignalingError> {
         let bytes = match &req.payload {
-            WebRtcPatchPayload::TrickleIceSdpFrag(text) | WebRtcPatchPayload::AnswerSdp(text) => {
-                text.len()
-            }
+            WebRtcPatchPayload::TrickleIceSdpFrag(text)
+            | WebRtcPatchPayload::WebSocketTrickle(text)
+            | WebRtcPatchPayload::AnswerSdp(text) => text.len(),
         } + req.if_match.as_ref().map_or(0, String::len)
             + req.authorization.payload().session_id.len();
         let decision = req.decision.clone();

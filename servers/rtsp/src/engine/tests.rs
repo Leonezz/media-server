@@ -14,6 +14,8 @@ use wire_codec::{WireDecode, WireEncode};
 
 use super::*;
 
+mod record_sync;
+
 const VP8_ANNOUNCE_SDP: &str = "v=0\r\n\
 o=- 0 0 IN IP4 127.0.0.1\r\n\
 s=SansIoTest\r\n\
@@ -330,19 +332,18 @@ fn tcp_interleaved_publish_emits_frames_and_periodic_rtcp_rr_without_publisher_r
 }
 
 fn udp_player(t0: Instant) -> RtspServerEngine {
+    udp_player_track(t0, "video", "VP8/90000")
+}
+
+fn udp_player_track(t0: Instant, kind: &str, encoding: &str) -> RtspServerEngine {
     let anchor = ClockAnchor::new(t0, SystemTime::now());
     let mut engine = RtspServerEngine::new(anchor);
-
-    let sdp: Sdp = "v=0\r\n\
-o=- 0 0 IN IP4 0.0.0.0\r\n\
-s=live/play\r\n\
-t=0 0\r\n\
-a=control:*\r\n\
-m=video 0 RTP/AVP 96\r\n\
-a=rtpmap:96 VP8/90000\r\n\
-a=control:control=video\r\n"
-        .parse()
-        .unwrap();
+    let sdp: Sdp = format!(
+        "v=0\r\no=- 0 0 IN IP4 0.0.0.0\r\ns=live/play\r\nt=0 0\r\na=control:*\r\n\
+         m={kind} 0 RTP/AVP 96\r\na=rtpmap:96 {encoding}\r\na=control:control=track\r\n"
+    )
+    .parse()
+    .unwrap();
     engine
         .set_presentation(
             sdp,
@@ -353,7 +354,7 @@ a=control:control=video\r\n"
 
     let setup_req = RtspRequest::builder(
         RtspMethod::Setup,
-        "rtsp://127.0.0.1:8554/live/play/control=video"
+        "rtsp://127.0.0.1:8554/live/play/control=track"
             .parse::<url::Url>()
             .unwrap(),
     )
@@ -397,20 +398,11 @@ a=control:control=video\r\n"
     engine
 }
 
-#[test]
-fn only_valid_peer_rtcp_renews_udp_playback() {
+fn peer_feedback(packet: rtp_formats::rtcp::feedback::RtcpFeedbackPacket) -> Bytes {
     use rtp_formats::rtcp::{
-        compound_packet::RtcpCompoundPacket,
-        feedback::{RtcpFeedbackPacket, RtcpPliPacket},
-        receiver_report::RtcpReceiverReport,
-        sdes::RtcpSourceDescriptionPacket,
+        receiver_report::RtcpReceiverReport, sdes::RtcpSourceDescriptionPacket,
     };
-    let now = Instant::now();
-    let mut engine = udp_player(now);
-    let bare_pli = RtcpPacket::PayloadFeedback(RtcpFeedbackPacket::Pli(RtcpPliPacket::new(1, 2)))
-        .encode_to_bytes()
-        .unwrap();
-    let valid_rtcp = RtcpCompoundPacket::builder()
+    RtcpCompoundPacket::builder()
         .packet(RtcpPacket::ReceiverReport(
             RtcpReceiverReport::builder().ssrc(1).build(),
         ))
@@ -421,13 +413,63 @@ fn only_valid_peer_rtcp_renews_udp_playback() {
                 .build()
                 .unwrap(),
         ))
-        .packet(RtcpPacket::PayloadFeedback(RtcpFeedbackPacket::Pli(
-            RtcpPliPacket::new(1, 2),
-        )))
+        .packet(RtcpPacket::PayloadFeedback(packet))
         .build()
         .unwrap()
         .encode_to_bytes()
+        .unwrap()
+}
+
+#[test]
+fn playback_honors_keyframe_feedback_only_for_its_video_sender() {
+    use rtp_formats::rtcp::feedback::{FirEntry, RtcpFeedbackPacket, RtcpFirPacket, RtcpPliPacket};
+    let now = Instant::now();
+    for (kind, encoding) in [("video", "VP8/90000"), ("audio", "opus/48000/2")] {
+        let mut engine = udp_player_track(now, kind, encoding);
+        let local = engine.tracks[0].rtp_engine.local_ssrc();
+        let other = local.wrapping_add(1);
+        let pli = |ssrc| RtcpFeedbackPacket::Pli(RtcpPliPacket::new(1, ssrc));
+        let fir = |targets: &[u32]| {
+            RtcpFeedbackPacket::Fir(RtcpFirPacket::new(
+                1,
+                0,
+                targets
+                    .iter()
+                    .map(|&ssrc| FirEntry { ssrc, seq_nr: 1 })
+                    .collect(),
+            ))
+        };
+        for (packet, targeted) in [
+            (pli(other), false),
+            (fir(&[other]), false),
+            (pli(local), true),
+            (fir(&[other, local]), true),
+        ] {
+            let event = engine
+                .handle_udp_datagram(now, 0, true, &peer_feedback(packet))
+                .unwrap();
+            if targeted && kind == "video" {
+                assert!(matches!(event, Some(RtspEngineEvent::KeyFrameRequested)));
+            } else {
+                assert!(event.is_none(), "{kind} targeted={targeted}");
+            }
+            assert!(
+                engine.step(now).unwrap().is_none(),
+                "{kind} targeted={targeted}"
+            );
+        }
+    }
+}
+
+#[test]
+fn only_valid_peer_rtcp_renews_udp_playback() {
+    use rtp_formats::rtcp::feedback::{RtcpFeedbackPacket, RtcpPliPacket};
+    let now = Instant::now();
+    let mut engine = udp_player(now);
+    let bare_pli = RtcpPacket::PayloadFeedback(RtcpFeedbackPacket::Pli(RtcpPliPacket::new(1, 2)))
+        .encode_to_bytes()
         .unwrap();
+    let valid_rtcp = peer_feedback(RtcpFeedbackPacket::Pli(RtcpPliPacket::new(1, 2)));
     let late = now + Duration::from_secs(59);
     engine.handle_timeout(late, 1.0).unwrap();
     engine
@@ -1134,14 +1176,15 @@ a=control:streamid=0\r\n";
         "audio sample must span multiple batches"
     );
 
-    // Push DTMF while audio sample is still pending — must wait behind ALL audio packets.
+    // The burst is larger than the whole output queue, and is ordered behind audio.
+    const LONG_TONE: u32 = 90 * 8_000;
     let dtmf = MediaFrame::Metadata {
         timestamp_nano: 80_000_000,
         metadata: Box::new(stream_center::metadata::StreamMetadata {
             dtmf: Some(stream_center::metadata::DtmfEventInfo {
                 event: 5,
                 volume_dbm0: 10,
-                duration_ticks: 160,
+                duration_ticks: LONG_TONE,
                 clock_rate: 8_000,
                 end: true,
             }),
@@ -1153,6 +1196,9 @@ a=control:streamid=0\r\n";
     // Drain everything over TCP completions and verify strictly monotonic sequence numbers
     // with ALL audio packets (PT=0) emitted before ANY DTMF packet (PT=101).
     let mut seqs_and_pts = Vec::new();
+    let mut first_timestamp = None;
+    let mut tones = rtp_formats::codec::telephone_event::RtpDtmfSequencer::new(8_000);
+    let mut rounds = 0;
     let mut codec = RtspMessageFramed::default();
     loop {
         let mut buf = BytesMut::from(engine.out_buf());
@@ -1163,6 +1209,10 @@ a=control:streamid=0\r\n";
                     && ilv.channel_id == 0
                 {
                     let pkt = RtpTrivialPacket::decode_exact(ilv.payload().clone()).unwrap();
+                    first_timestamp.get_or_insert(pkt.header.timestamp);
+                    if pkt.header.payload_type() == 101 {
+                        tones.push(&pkt).unwrap();
+                    }
                     seqs_and_pts.push((pkt.header.sequence_number, pkt.header.payload_type()));
                 }
             }
@@ -1171,8 +1221,34 @@ a=control:streamid=0\r\n";
         if !engine.has_pending_sample() {
             break;
         }
+        assert!(engine.can_resume_egress());
         engine.resume_egress(now).unwrap();
+        // The next batch is queued but not acknowledged. Neither offset PCM
+        // packets nor continuation segments of the tone may rebase the SR.
+        let report = engine.tracks[0]
+            .rtp_engine
+            .prepare_report(now + Duration::from_millis(125), 1.0, Vec::new())
+            .unwrap();
+        let RtcpPacket::SenderReport(sr) = &report.packet.packets()[0] else {
+            panic!("expected a sender report after the first accepted write");
+        };
+        assert_eq!(
+            sr.sender_info.sender_packet_count as usize,
+            seqs_and_pts.len()
+        );
+        assert_eq!(
+            sr.sender_info
+                .rtp_timestamp
+                .wrapping_sub(first_timestamp.unwrap()),
+            1000
+        );
+        rounds += 1;
+        assert!(rounds < 200, "resuming a tone must always make progress");
     }
+    let event = tones.pop_event().unwrap();
+    assert_eq!(event.duration_ticks, LONG_TONE);
+    assert!(event.end);
+    assert!(tones.pop_event().is_none());
     let first_dtmf = seqs_and_pts
         .iter()
         .position(|(_, pt)| *pt == 101)
@@ -1181,6 +1257,9 @@ a=control:streamid=0\r\n";
         first_dtmf > 32,
         "DTMF must wait until all audio batches finish"
     );
+    let tone_packets = seqs_and_pts.len() - first_dtmf;
+    assert!(tone_packets > 4096);
+    assert_eq!(rounds, tone_packets.div_ceil(32));
     assert!(seqs_and_pts[..first_dtmf].iter().all(|(_, pt)| *pt == 0));
     assert!(seqs_and_pts[first_dtmf..].iter().all(|(_, pt)| *pt == 101));
     for pair in seqs_and_pts.windows(2) {

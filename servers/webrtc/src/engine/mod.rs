@@ -39,6 +39,8 @@ mod egress;
 mod ingress;
 mod rtcp;
 mod signaling;
+pub(crate) use signaling::IcePatchCondition;
+mod sync;
 mod tracks;
 
 use egress::WhepEgress;
@@ -59,8 +61,10 @@ pub enum WebRtcPeerEvent {
     IngressDataMessage(TimedDataMessage),
     /// Downstream WHEP receiver requested an upstream keyframe (DTLS ready, RTCP PLI/FIR).
     RequestKeyFrame,
-    /// Nominated UDP peer address bound or migrated (`SessionNotify::PeerAddrBound`).
+    /// Selected direct UDP peer address bound or migrated.
     PeerAddrBound(SocketAddr),
+    /// The selected path left direct UDP.
+    PeerAddrUnbound,
     /// ICE Restart rotated the local `ice-ufrag` (`SessionNotify::UfragRotated`).
     UfragRotated(String),
     /// Previous `ice-ufrag` grace window expired (`SessionNotify::UfragRetired`).
@@ -80,6 +84,7 @@ impl std::fmt::Debug for WebRtcPeerEvent {
             Self::IngressDataMessage(_) => "IngressDataMessage(..)",
             Self::RequestKeyFrame => "RequestKeyFrame",
             Self::PeerAddrBound(_) => "PeerAddrBound(..)",
+            Self::PeerAddrUnbound => "PeerAddrUnbound",
             Self::UfragRotated(_) => "UfragRotated(..)",
             Self::UfragRetired(_) => "UfragRetired(..)",
             Self::AppDataDropped { .. } => "AppDataDropped",
@@ -119,6 +124,7 @@ pub(crate) fn validate_media(session: &NegotiatedSession) -> WebRtcServerResult<
             track.codec,
             track.payload_type,
             track.clock_rate,
+            track.channels,
             track.fmtp.as_deref(),
         )
         .ctx(crate::errors::WebRtcServerError::MediaParameters, |_| {
@@ -135,6 +141,7 @@ pub(crate) fn validate_media(session: &NegotiatedSession) -> WebRtcServerResult<
             track.codec,
             track.payload_type,
             track.clock_rate,
+            track.channels,
             track.fmtp.as_deref(),
         )
         .ctx(crate::errors::WebRtcServerError::MediaParameters, |_| {
@@ -182,7 +189,7 @@ impl WebRtcPeerEngine {
             &negotiated,
             tracks::outbound_rtx(&negotiated)?,
         );
-        let ingress = WhipIngress::new(now, &negotiated, &mut mux_engine, &mut events);
+        let ingress = WhipIngress::new(now, &negotiated, &mut mux_engine, &mut events)?;
         let egress = WhepEgress::new(&negotiated, whep_initial_layers, &obs)?;
         let sctp = negotiated.datachannel.as_ref().map(|dc| {
             let mut cfg = SctpConfig::new(
@@ -245,11 +252,26 @@ impl WebRtcPeerEngine {
         self.transport.is_srtp_ready()
     }
 
+    /// A key alone is insufficient while ICE has no nominated path.
+    pub fn can_send_media(&self) -> bool {
+        self.transport.can_send_media()
+    }
+
     pub(crate) fn active_route(&self) -> Option<(TransportId, SocketAddr)> {
         if !self.is_srtp_ready() {
             return None;
         }
         self.transport.ice().selected_route()
+    }
+
+    /// Snapshot on credential rotation, before the next STUN input can
+    /// retire the previous username. An established pair may already have
+    /// carried media without USE-CANDIDATE, and restart clears nomination.
+    pub(crate) fn restarting_udp_media(&self) -> Option<(SocketAddr, Instant)> {
+        let (TransportId::UdpV4 | TransportId::UdpV6, peer) = self.active_route()? else {
+            return None;
+        };
+        Some((peer, self.ice().previous_credentials_deadline()?))
     }
 
     pub(crate) fn send_close_notify(&mut self, now: Instant) -> WebRtcServerResult<bool> {
@@ -276,6 +298,11 @@ impl WebRtcPeerEngine {
     #[inline]
     /// Acknowledge an accepted transport write before recording sender statistics and RTX history.
     pub fn record_sent_rtp(&mut self, packet: &RtpTrivialPacket, now: Instant) {
+        if !self.mux_engine.has_sent_rtp(packet.header.ssrc) {
+            // RFC 6051 §2.1: do not make receivers wait a reporting interval
+            // for the RTP/NTP association during an unpaced GOP replay.
+            self.next_rtcp_report_at = now;
+        }
         self.mux_engine.on_outgoing_rtp(packet, now);
     }
 
@@ -297,8 +324,13 @@ impl WebRtcPeerEngine {
     }
 
     #[inline]
-    pub fn on_tcp_media_dropped(&self) {
+    pub fn on_tcp_media_dropped(&mut self, packet: Option<&RtpTrivialPacket>) {
         self.obs.on_tcp_tx_dropped();
+        if let (Some(packet), Some(track)) = (packet, &self.negotiated.video)
+            && packet.header.ssrc == track.ssrc
+        {
+            self.recover_egress_video();
+        }
     }
 
     /// Kick off initial ICE candidate gathering and remote candidate checklist formation at `now`.
@@ -309,7 +341,7 @@ impl WebRtcPeerEngine {
     }
 
     /// Return the earliest monotonic deadline across ICE, DTLS flight retransmission,
-    /// WHIP sequence-gap watchdogs, NACK/TWCC maintenance, and periodic RTCP reporting.
+    /// WHIP sequence-gap and A/V startup deadlines, NACK/TWCC maintenance and RTCP reports.
     pub fn poll_timeout(&self) -> Option<Instant> {
         if self.is_closed() {
             return None;
@@ -320,6 +352,7 @@ impl WebRtcPeerEngine {
         [
             self.transport.next_timeout(),
             self.ingress.next_gap_timeout(),
+            self.ingress.sync.deadline(),
             self.sctp
                 .as_ref()
                 .and_then(SctpDataChannelEngine::next_timeout),
@@ -510,15 +543,24 @@ impl WebRtcPeerEngine {
                 self.obs.on_ice_events(now, ice, &poll.events);
                 for event in &poll.events {
                     match event {
-                        IceEvent::SelectedPairUpdated { current, .. }
+                        IceEvent::SelectedPairUpdated { current, .. } => {
                             if matches!(
                                 current.transport_id,
                                 TransportId::UdpV4 | TransportId::UdpV6
-                            ) && self.bound_udp_peer != Some(current.peer_addr) =>
-                        {
-                            self.bound_udp_peer = Some(current.peer_addr);
-                            self.events
-                                .push_back(WebRtcPeerEvent::PeerAddrBound(current.peer_addr));
+                            ) {
+                                // A same-address renomination ends the pending
+                                // handoff without ever making a second route.
+                                if self.bound_udp_peer != Some(current.peer_addr)
+                                    || (current.nominated && ice.generation_nominated())
+                                {
+                                    self.bound_udp_peer = Some(current.peer_addr);
+                                    self.events.push_back(WebRtcPeerEvent::PeerAddrBound(
+                                        current.peer_addr,
+                                    ));
+                                }
+                            } else if self.bound_udp_peer.take().is_some() {
+                                self.events.push_back(WebRtcPeerEvent::PeerAddrUnbound);
+                            }
                         }
                         IceEvent::PreviousUfragRetired(ufrag) => self
                             .events
@@ -551,6 +593,9 @@ impl WebRtcPeerEngine {
             }
             TransportEvent::Closed(reason) => {
                 if reason == CloseReason::CloseNotify {
+                    // Drain accepted media while the publication still belongs
+                    // to the driver. Cancellation and expiry skip this path.
+                    self.ingress.sync.finish(&mut self.events);
                     self.obs.on_dtls_closed();
                 }
                 // Keep the pre-existing server diagnostics used by session observers.
@@ -595,21 +640,25 @@ impl WebRtcPeerEngine {
         };
 
         if is_rtcp {
-            let (_, feedback_events) = match self.mux_engine.on_incoming_rtcp(&plaintext, now) {
-                Ok(out) => out,
-                Err(err) => {
-                    let code = err.diagnostic().map_or("rtcp.parse_error", |r| r.code());
-                    self.obs
-                        .on_rtcp_parse_err(self.negotiated.rtcp_rsize, code, &plaintext);
-                    return Err(err.into());
-                }
-            };
+            let (compound, feedback_events) =
+                match self.mux_engine.on_incoming_rtcp(&plaintext, now) {
+                    Ok(out) => out,
+                    Err(err) => {
+                        let code = err.diagnostic().map_or("rtcp.parse_error", |r| r.code());
+                        self.obs
+                            .on_rtcp_parse_err(self.negotiated.rtcp_rsize, code, &plaintext);
+                        return Err(err.into());
+                    }
+                };
+            self.ingress
+                .sync
+                .observe(now, &compound, &mut self.events, &mut self.diagnostics);
             for ev in feedback_events {
                 self.handle_rtcp_feedback(now, ev)?;
             }
             self.refresh_obs_tracks(now);
-        } else if let Some(rtp_pkt) = self.mux_engine.on_incoming_rtp(&plaintext, now)?
-            && self.role == SessionRole::WhipPublish
+        } else if self.role == SessionRole::WhipPublish
+            && let Some(rtp_pkt) = RtpMuxedEngine::parse_incoming_rtp(&plaintext)?
         {
             self.handle_incoming_whip_rtp(now, rtp_pkt);
             self.refresh_obs_tracks(now);
@@ -617,25 +666,29 @@ impl WebRtcPeerEngine {
         Ok(())
     }
 
+    /// True once a protected packet is available to the driver. Transport
+    /// writes and RTX history still commit separately in record_sent_rtp.
     fn send_rtp_packet(
         &mut self,
         now: Instant,
         pkt: &RtpTrivialPacket,
         record_history: bool,
-    ) -> WebRtcServerResult<()> {
+    ) -> WebRtcServerResult<bool> {
         if !self.transport.can_send_media() {
-            return Ok(());
+            return Ok(false);
         }
         let raw = pkt.encode_to_bytes()?;
-        if let Some(len) = self.transport.send_media_packet(
+        let Some(len) = self.transport.send_media_packet(
             now,
             &raw,
             egress::WEBRTC_MTU,
             record_history.then_some(pkt),
-        )? {
-            self.obs.on_srtp_protect_rtp(len);
-        }
-        Ok(())
+        )?
+        else {
+            return Ok(false);
+        };
+        self.obs.on_srtp_protect_rtp(len);
+        Ok(true)
     }
 
     fn send_rtcp_compound(

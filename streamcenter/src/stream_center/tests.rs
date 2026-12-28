@@ -37,6 +37,9 @@ async fn test_reverse_control_channel_and_throttling() {
         .await
         .unwrap();
 
+    assert_eq!(sub_res.selected_layer(), None);
+    assert_eq!(sub_res.initial_target_layer(), None);
+
     // Verify StreamNode topology reflects publisher + subscriber session_ids!
     let stream_report = hub
         .get_node(Some("stream"), "live/test", false)
@@ -666,6 +669,8 @@ async fn test_simulcast_multi_layer_gop_and_keyframe_gated_switch() {
         .await
         .unwrap();
     assert_eq!(sub_auto.available_layers(), vec!["h", "m", "l"]);
+    assert_eq!(sub_auto.selected_layer(), Some("h"));
+    assert_eq!(sub_auto.initial_target_layer(), None);
 
     let low_options = stream_types::PlaybackOptions::new(
         Default::default(),
@@ -682,6 +687,7 @@ async fn test_simulcast_multi_layer_gop_and_keyframe_gated_switch() {
         .await
         .unwrap();
     assert_eq!(sub_low.selected_layer(), Some("l"));
+    assert_eq!(sub_low.initial_target_layer(), Some("l"));
 
     // Initial replay is available before either layer produces another packet.
     assert!(!sub_auto.is_empty());
@@ -801,6 +807,9 @@ async fn test_simulcast_multi_layer_gop_and_keyframe_gated_switch() {
     let after_switch = sub_auto.select_layer(Some("l".into())).await.unwrap();
     assert_eq!(after_switch.active_layer.as_deref(), Some("l"));
     assert_eq!(after_switch.switch_count, 1);
+    // The subscription's registration snapshot cannot follow live requests.
+    assert_eq!(sub_auto.selected_layer(), Some("h"));
+    assert_eq!(sub_auto.initial_target_layer(), None);
 
     handle.abort();
 }

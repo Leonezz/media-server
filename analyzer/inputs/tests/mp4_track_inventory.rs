@@ -3906,6 +3906,10 @@ fn enhanced_ac3_configures_from_dec3_and_checks_each_real_sample_in_place() {
     let record = desc.record.clone().unwrap();
     assert_eq!(config.byte_range, record);
     assert_eq!(&FILE[record.start - 4..record.start], b"dec3");
+    assert!(
+        matches!(analyzer_inputs::effective_audio_config(&s, config.id),
+        Some(codec_common::audio::AudioConfig::Eac3(cfg)) if Some(cfg) == desc.eac3_config())
+    );
     let mut invalid = FILE.to_vec();
     invalid[record.start + 2] |= 0xc0; // reserved fscod = 3
     let invalid = open(invalid.into());

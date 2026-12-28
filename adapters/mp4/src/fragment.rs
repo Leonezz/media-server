@@ -53,7 +53,6 @@ impl TrackFragmentDefaults {
 pub struct FragmentSample {
     pub kind: FragmentTrackKind,
     pub sample: IndexedSample,
-    pub flags_explicit: bool,
 }
 
 /// The duration selected for one sample, in the track's media timescale.
@@ -229,7 +228,6 @@ pub(crate) fn resolve_selected_samples<'a>(
                 FragmentSample {
                     kind,
                     sample: record.sample,
-                    flags_explicit: record.flags_explicit,
                 },
                 binding.traf,
                 sample_in_traf,

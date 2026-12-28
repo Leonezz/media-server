@@ -429,20 +429,18 @@ impl<S: AsyncWrite + AsyncRead + Unpin> AsyncWrite for RustlsClientStream<S> {
     }
 }
 
-#[cfg(test)]
-mod tests {
+#[cfg(any(test, feature = "tls-test-support"))]
+pub mod test_support {
     use super::*;
-    use crate::tap::NoopTap;
     use rustls::{ServerConfig, ServerConnection};
     use rustls_pki_types::PrivateKeyDer;
+    use std::{error::Error as _, time::Duration};
     use tokio::{
         io::{AsyncReadExt, AsyncWriteExt},
-        net::{TcpListener, TcpStream},
+        net::TcpListener,
     };
 
-    #[allow(deprecated)]
-    #[tokio::test]
-    async fn default_tls_rejects_self_signed_while_roots_and_insecure_accept() {
+    fn self_signed(name: &str) -> (CertificateDer<'static>, PrivateKeyDer<'static>) {
         use p256::{
             ecdsa::{Signature, SigningKey as P256SigningKey, signature::Signer as _},
             pkcs8::EncodePrivateKey as _,
@@ -483,81 +481,154 @@ mod tests {
         let pub_sec1 = sk.verifying_key().to_sec1_point(false).as_bytes().to_vec();
         let pkcs8_der = sk.to_pkcs8_der().unwrap();
         let rcgen_key = EphemeralP256 { sk, pub_sec1 };
-        let mut params = CertificateParams::new(vec!["localhost".to_owned()]).unwrap();
+        let mut params = CertificateParams::new(vec![name.to_owned()]).unwrap();
+        params
+            .distinguished_name
+            .push(rcgen::DnType::CommonName, name);
         params.serial_number = Some(rcgen::SerialNumber::from_slice(&[1, 2, 3, 4, 5, 6, 7, 8]));
         let cert = params.self_signed(&rcgen_key).unwrap();
         let cert_der = CertificateDer::from(cert.der().to_vec());
         let key_der = PrivateKeyDer::Pkcs8(PrivatePkcs8KeyDer::from(pkcs8_der.as_bytes().to_vec()));
-        let provider = Arc::new(ring_provider::default_provider());
-        let server_cfg = Arc::new(
-            ServerConfig::builder_with_provider(provider)
+        (cert_der, key_der)
+    }
+
+    pub fn unrelated_root() -> ClientTlsConfig {
+        let (cert, _) = self_signed("unrelated.invalid");
+        ClientTlsConfig::with_roots(collect_root_store(vec![cert], 0).unwrap())
+    }
+
+    #[allow(deprecated)]
+    pub fn localhost_server() -> (Arc<ServerConfig>, ClientTlsConfig) {
+        let (cert, key) = self_signed("localhost");
+        let roots = collect_root_store(vec![cert.clone()], 0).unwrap();
+        let server =
+            ServerConfig::builder_with_provider(Arc::new(ring_provider::default_provider()))
                 .with_safe_default_protocol_versions()
                 .unwrap()
                 .with_no_client_auth()
-                .with_single_cert(vec![cert_der.clone()], key_der)
-                .unwrap(),
+                .with_single_cert(vec![cert], key)
+                .unwrap();
+        (Arc::new(server), ClientTlsConfig::with_roots(roots))
+    }
+
+    pub fn has_system_roots() -> bool {
+        match try_system_root_store() {
+            Ok(roots) => {
+                assert!(!roots.is_empty());
+                true
+            }
+            Err(NetworkError::EmptySystemRootStore { .. }) => false,
+            Err(err) => panic!("unexpected native root error: {err:?}"),
+        }
+    }
+
+    pub fn assert_unknown_issuer(error: &NetworkError) {
+        let NetworkError::TlsHandshake(context) = error else {
+            panic!("expected a TLS handshake failure, got {error:?}");
+        };
+        let cause = context
+            .source()
+            .and_then(|err| err.downcast_ref::<io::Error>())
+            .and_then(io::Error::get_ref)
+            .and_then(|err| err.downcast_ref::<RustlsError>());
+        assert!(
+            matches!(
+                cause,
+                Some(RustlsError::InvalidCertificate(
+                    rustls::CertificateError::UnknownIssuer
+                ))
+            ),
+            "expected an untrusted issuer, got {cause:?}"
         );
+    }
 
-        let mut roots = RootCertStore::empty();
-        roots.add(cert_der).unwrap();
-
-        let cases = [
-            (ClientTlsConfig::default(), false),
-            (ClientTlsConfig::with_roots(Arc::new(roots)), true),
-            (ClientTlsConfig::insecure(), true),
-        ];
-
-        for (tls_cfg, should_succeed) in cases {
-            let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-            let addr = listener.local_addr().unwrap();
-            let scfg = server_cfg.clone();
-            let server = tokio::spawn(async move {
-                let (mut socket, _) = listener.accept().await.unwrap();
-                let mut conn = ServerConnection::new(scfg).unwrap();
-                let mut buf = [0u8; 4096];
-                while conn.is_handshaking() {
-                    if conn.wants_read() {
-                        let Ok(n) = socket.read(&mut buf).await else {
-                            return;
-                        };
-                        if n == 0 {
-                            return;
-                        }
-                        let mut slice = &buf[..n];
-                        let _ = conn.read_tls(&mut slice);
-                        if conn.process_new_packets().is_err() {
-                            while conn.wants_write() {
-                                let mut out = Vec::new();
-                                let _ = conn.write_tls(&mut out);
-                                let _ = socket.write_all(&out).await;
-                            }
-                            return;
-                        }
+    pub async fn with_tls_server<F: Future>(
+        listener: &TcpListener,
+        server_cfg: Arc<ServerConfig>,
+        client: F,
+    ) -> F::Output {
+        let server = async {
+            let (mut socket, _) = listener.accept().await.unwrap();
+            let mut conn = ServerConnection::new(server_cfg).unwrap();
+            let mut buf = [0u8; 4096];
+            while conn.is_handshaking() {
+                if conn.wants_read() {
+                    let Ok(n) = socket.read(&mut buf).await else {
+                        return;
+                    };
+                    if n == 0 {
+                        return;
                     }
-                    while conn.wants_write() {
-                        let mut out = Vec::new();
-                        let _ = conn.write_tls(&mut out);
-                        if socket.write_all(&out).await.is_err() {
-                            return;
+                    let mut slice = &buf[..n];
+                    let _ = conn.read_tls(&mut slice);
+                    if conn.process_new_packets().is_err() {
+                        while conn.wants_write() {
+                            let mut out = Vec::new();
+                            let _ = conn.write_tls(&mut out);
+                            let _ = socket.write_all(&out).await;
                         }
+                        return;
                     }
                 }
-            });
+                while conn.wants_write() {
+                    let mut out = Vec::new();
+                    let _ = conn.write_tls(&mut out);
+                    if socket.write_all(&out).await.is_err() {
+                        return;
+                    }
+                }
+            }
+        };
+        tokio::time::timeout(Duration::from_secs(10), async {
+            tokio::join!(client, server)
+        })
+        .await
+        .expect("TLS test peers did not finish")
+        .0
+    }
+}
 
-            let tcp = TcpStream::connect(addr).await.unwrap();
-            let mut tap = NoopTap;
-            let result = RustlsClientStream::connect_with_tap(
-                tcp,
-                "localhost",
-                tls_cfg.build_rustls_config().unwrap(),
-                &mut tap,
-            )
+#[cfg(test)]
+mod tests {
+    use super::{test_support::*, *};
+    use crate::tap::NoopTap;
+    use tokio::net::{TcpListener, TcpStream};
+
+    #[tokio::test]
+    async fn default_tls_rejects_self_signed_while_roots_and_insecure_accept() {
+        let (server, trusted) = localhost_server();
+        let default = ClientTlsConfig::default();
+        assert!(matches!(
+            default.verification,
+            TlsCertVerification::SystemRoots
+        ));
+        let mut cases = vec![
+            (unrelated_root(), false),
+            (trusted, true),
+            (ClientTlsConfig::insecure(), true),
+        ];
+        if has_system_roots() {
+            cases.push((default, false));
+        } else {
+            assert!(matches!(
+                default.build_rustls_config(),
+                Err(NetworkError::EmptySystemRootStore { .. })
+            ));
+        }
+
+        for (tls, should_succeed) in cases {
+            let cfg = tls.build_rustls_config().unwrap();
+            let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let addr = listener.local_addr().unwrap();
+            let result = with_tls_server(&listener, server.clone(), async {
+                let tcp = TcpStream::connect(addr).await.unwrap();
+                RustlsClientStream::connect_with_tap(tcp, "localhost", cfg, &mut NoopTap).await
+            })
             .await;
-            server.await.unwrap();
-
-            assert_eq!(result.is_ok(), should_succeed, "tls_cfg={tls_cfg:?}");
-            if !should_succeed {
-                assert!(matches!(result, Err(NetworkError::TlsHandshake(_))));
+            if should_succeed {
+                result.unwrap();
+            } else {
+                assert_unknown_issuer(&result.err().expect("self-signed certificate was trusted"));
             }
         }
     }

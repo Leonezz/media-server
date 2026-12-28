@@ -9,19 +9,20 @@ use client_utils::{
     http::{HttpClient, HttpClientBackend, HttpClientConnection, HttpMethod, HttpResponseHead},
     tap::{TapDir, TapEvent, TapSignalingEvent, WireTap},
 };
-use iana_formats::media_types::MIME_APPLICATION_TRICKLE_ICE_SDPFRAG;
+use iana_formats::media_types::{MIME_APPLICATION_TRICKLE_ICE_SDPFRAG, mime_matches};
 use serde_json::json;
 use tokio::{runtime::Handle, task::JoinHandle, time};
 use tokio_util::bytes::Bytes;
 use url::Url;
-use webrtc_formats::sdp_extension::{rfc8445::Candidate, rfc8840::TrickleIceSdpFrag};
+use webrtc_formats::sdp_extension::rfc8445::Candidate;
 use webrtc_proto::{
     negotiate::SessionRole,
-    types::{IceServerConfig, find_link_uri_by_rel},
+    types::{IceEntityTag, IceServerConfig, find_link_uri_by_rel},
 };
+use wire_codec::TextInspect;
 use yams_diagnostics::{ContextError, ResultExt, frame, log_failure, log_task_exit, reason};
 
-use super::{IceTransportPolicy, WebRtcClient};
+use super::{IceTransportPolicy, WebRtcClient, control::LayerCommand};
 use crate::{
     engine::WebRtcClientEngine,
     errors::{WebRtcClientError, WebRtcClientResult},
@@ -31,6 +32,24 @@ const MIME_APPLICATION_SDP: &str = "application/sdp";
 const MIME_APPLICATION_JSON: &str = "application/json";
 const WHEP_EXT_LAYER_REL: &str = "urn:ietf:params:whep:ext:core:layer";
 pub(super) const MAX_SIGNALING_BODY_BYTES: usize = 256 * 1024;
+
+/// A Trickle-only endpoint may omit the initial ETag. A supplied validator
+/// must identify a single generation that can be used in a strong If-Match.
+fn ice_etag(head: &HttpResponseHead) -> WebRtcClientResult<Option<String>> {
+    let mut tags = head.header_values("ETag");
+    let Some(value) = tags.next() else {
+        return Ok(None);
+    };
+    if tags.next().is_none()
+        && let Ok(tag) = IceEntityTag::parse_text(value)
+        && let Some(strong) = tag.into_strong()
+    {
+        return Ok(Some(strong));
+    }
+    Err(WebRtcClientError::Protocol(
+        "invalid ICE session ETag".into(),
+    ))
+}
 
 /// Decoding a borrowed body keeps SDP bytes out of the error chain, including on restart.
 #[track_caller]
@@ -221,7 +240,7 @@ impl<B: HttpClientBackend, T: WireTap> WebRtcClient<B, T> {
             http,
             tap: self.tap.clone(),
             resource_url,
-            etag: head.header("ETag").map(ToOwned::to_owned),
+            etag: None,
             layer_url: None,
             cleanup: Some(Handle::current()),
         };
@@ -249,6 +268,7 @@ impl<B: HttpClientBackend, T: WireTap> WebRtcClient<B, T> {
             config.max_redirects = 0;
             resource.http = Arc::new(HttpClient::new(config, &resource.resource_url)?);
         }
+        resource.etag = ice_etag(&head)?;
         if let Some(link) = find_link_uri_by_rel(head.header_values("Link"), WHEP_EXT_LAYER_REL) {
             resource.layer_url = Some(resource.http.scope().resolve(&effective_url, &link)?);
         }
@@ -310,13 +330,19 @@ impl<B: HttpClientBackend, T: WireTap> WebRtcClient<B, T> {
         sdpfrag: &str,
     ) -> WebRtcClientResult<()> {
         self.emit_sdp_tap("trickle-ice-sdpfrag", TapDir::Tx, sdpfrag);
-        self.patch_resource(
-            resource,
-            MIME_APPLICATION_TRICKLE_ICE_SDPFRAG,
-            resource.etag.as_deref(),
-            sdpfrag,
-        )
-        .await?;
+        let (head, body) = self
+            .patch_resource(
+                resource,
+                MIME_APPLICATION_TRICKLE_ICE_SDPFRAG,
+                resource.etag.as_deref(),
+                sdpfrag,
+            )
+            .await?;
+        if head.status != 204 || head.header("ETag").is_some() || !body.is_empty() {
+            return Err(WebRtcClientError::Protocol(
+                "invalid Trickle ICE response".into(),
+            ));
+        }
         Ok(())
     }
 
@@ -330,18 +356,35 @@ impl<B: HttpClientBackend, T: WireTap> WebRtcClient<B, T> {
             .patch_resource(
                 resource,
                 MIME_APPLICATION_TRICKLE_ICE_SDPFRAG,
-                resource.etag.as_deref().or(Some("*")),
+                // RFC 9725 §4.3.3 and WHEP-05 §4.5.3 require the HTTP wildcard,
+                // even when the previous ICE generation has a known strong tag.
+                Some("*"),
                 &req_body,
             )
             .await?;
+        let mut types = head.header_values("Content-Type");
+        if head.status != 200
+            || !types
+                .next()
+                .is_some_and(|value| mime_matches(value, MIME_APPLICATION_TRICKLE_ICE_SDPFRAG))
+            || types.next().is_some()
+        {
+            return Err(WebRtcClientError::Protocol(
+                "invalid ICE restart response".into(),
+            ));
+        }
+        let new_etag = ice_etag(&head)?
+            .filter(|tag| resource.etag.as_ref() != Some(tag))
+            .ok_or_else(|| WebRtcClientError::Protocol("ICE restart requires a new ETag".into()))?;
         let kind = "ice-restart-response";
         let answer = decode_sdp(&body, kind, WebRtcClientError::InvalidIceRestartFragment)?;
-        if let Some(new_etag) = head.header("ETag") {
-            resource.etag = Some(new_etag.to_owned());
+        if answer.trim().is_empty() {
+            return Err(WebRtcClientError::Protocol(
+                "empty ICE restart response".into(),
+            ));
         }
-        if !answer.trim().is_empty() {
-            self.emit_sdp_tap(kind, TapDir::Rx, answer);
-        }
+        resource.etag = Some(new_etag);
+        self.emit_sdp_tap(kind, TapDir::Rx, answer);
         Ok(answer.to_owned())
     }
 
@@ -349,7 +392,7 @@ impl<B: HttpClientBackend, T: WireTap> WebRtcClient<B, T> {
         &self,
         resource: &Resource<B, T>,
         rid: Option<&str>,
-    ) -> WebRtcClientResult<()> {
+    ) -> WebRtcClientResult<Option<LayerCommand>> {
         let target_url = match &resource.layer_url {
             Some(u) => u.clone(),
             None => {
@@ -375,7 +418,7 @@ impl<B: HttpClientBackend, T: WireTap> WebRtcClient<B, T> {
             ),
         };
 
-        let (_, head, _) = resource
+        let (_, head, mut response) = resource
             .http
             .execute_with_tap(&target_url, method, headers, body, self.tap.clone())
             .await?;
@@ -384,27 +427,68 @@ impl<B: HttpClientBackend, T: WireTap> WebRtcClient<B, T> {
                 status: head.status,
             });
         }
-        Ok(())
+        // 202 acknowledges receipt only. For a completed update, inspect
+        // the bounded JSON reply if present, without retaining the RID.
+        let body = match head.status {
+            200 => response.collect_body(MAX_SIGNALING_BODY_BYTES).await?,
+            204 => Bytes::new(),
+            _ => return Ok(None),
+        };
+        Ok(confirmed_layer(rid, &body))
     }
+}
+
+fn confirmed_layer(rid: Option<&str>, body: &[u8]) -> Option<LayerCommand> {
+    if !body.is_empty() {
+        let json = serde_json::from_slice::<serde_json::Value>(body).ok()?;
+        let reply = json.as_object()?;
+        // YAMS reports the requested target independently of the still
+        // active layer. Automatic selection omits the target entirely.
+        match (rid, reply.get("target_layer")) {
+            (Some(expected), Some(serde_json::Value::String(actual))) if actual == expected => {}
+            (None, None | Some(serde_json::Value::Null))
+                if reply
+                    .get("available_layers")
+                    .is_some_and(serde_json::Value::is_array)
+                    && reply
+                        .get("switch_count")
+                        .is_some_and(serde_json::Value::is_u64) => {}
+            _ => return None,
+        }
+    }
+    Some(if rid.is_some() {
+        LayerCommand::Fixed
+    } else {
+        LayerCommand::Auto
+    })
+}
+
+#[test]
+fn layer_confirmation_checks_target_instead_of_the_previous_active_rid() {
+    let switching =
+        br#"{"active_layer":"h","target_layer":"l","available_layers":["l","h"],"switch_count":0}"#;
+    let auto = br#"{"active_layer":"l","available_layers":["l","h"],"switch_count":1}"#;
+    assert_eq!(
+        confirmed_layer(Some("l"), switching),
+        Some(LayerCommand::Fixed)
+    );
+    assert_eq!(confirmed_layer(Some("h"), switching), None);
+    assert_eq!(confirmed_layer(None, switching), None);
+    assert_eq!(confirmed_layer(None, auto), Some(LayerCommand::Auto));
+    assert_eq!(confirmed_layer(Some("l"), auto), None);
+    assert_eq!(confirmed_layer(Some("l"), b""), Some(LayerCommand::Fixed));
+    assert_eq!(confirmed_layer(None, b""), Some(LayerCommand::Auto));
+    assert_eq!(confirmed_layer(None, br#"{}"#), None);
+    assert_eq!(confirmed_layer(Some("l"), b"broken"), None);
 }
 
 pub(super) fn build_trickle_sdpfrag<T: WireTap>(
     engine: &WebRtcClientEngine<T>,
     candidates: Vec<Candidate>,
 ) -> String {
-    let mid = engine
+    engine
         .negotiated()
-        .video
-        .as_ref()
-        .map(|v| v.mid.clone())
-        .or_else(|| engine.negotiated().audio.as_ref().map(|a| a.mid.clone()))
-        .unwrap_or_else(|| "0".to_owned());
-    TrickleIceSdpFrag {
-        ice_ufrag: Some(engine.ice().local_ufrag().to_owned()),
-        ice_pwd: Some(engine.ice().local_pwd().to_owned()),
-        mid: Some(mid),
-        candidates,
-        end_of_candidates: false,
-    }
-    .to_sdpfrag_string()
+        .local_ice
+        .trickle_fragment(engine.ice(), candidates)
+        .to_sdpfrag_string()
 }

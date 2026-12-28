@@ -2,7 +2,10 @@ use bytes::Bytes;
 use codec_av1::av1c::Av1CodecConfigurationRecord;
 use codec_common::{
     FrameType, MediaFrameTimestamp,
-    video::{VideoCodecCommon, VideoConfig, VideoFrameInfo, Vp8VideoConfig, Vp9VideoConfig},
+    video::{
+        VideoCodecCommon, VideoConfig, VideoFrameInfo, Vp8VideoConfig, Vp9VideoConfig,
+        reader::{VpSample, VpTrack, parse_nal_units_zero_copy},
+    },
 };
 use codec_h264::avc_decoder_configuration_record::AvcDecoderConfigurationRecord;
 use codec_hevc::hvcc::HevcDecoderConfigurationRecord;
@@ -18,7 +21,7 @@ use wire_codec::{NaluPackaging, WireDecode};
 
 use yams_diagnostics::{Diagnostic, ResultExt, frame};
 
-use super::{FlvDemuxState, VideoTracks, timestamp_ns};
+use super::{FlvDemuxState, VideoDecoder, VideoTracks, timestamp_ns};
 use crate::errors::{FlvAdapterError, FlvAdapterResult};
 
 impl FlvDemuxState {
@@ -32,6 +35,8 @@ impl FlvDemuxState {
         // Stage all tracks. Only a completely decoded tag can claim a track
         // or replace one of the committed decoder records.
         let mut ids = SmallVec::<[u8; 4]>::new();
+        let mut changes = SmallVec::<[(u8, VideoDecoder); 1]>::new();
+        let sequence_end = matches!(&header, VideoTagHeader::Enhanced(h) if h.packet_type == VideoPacketType::SequenceEnd);
         match header {
             VideoTagHeader::Legacy(legacy) => {
                 if legacy.frame_type == FrameTypeFLV::CommandFrame {
@@ -42,7 +47,9 @@ impl FlvDemuxState {
                     self.awaiting_config.insert(0);
                 }
                 ids.push(0);
-                frames.extend(self.decode_track(dts_ms, 0, info, body)?);
+                if let Some(change) = self.decode_track(dts_ms, 0, info, body, &mut frames)? {
+                    changes.push((0, change));
+                }
             }
             VideoTagHeader::Enhanced(ex) => {
                 if ex.packet_type == VideoPacketType::Metadata
@@ -72,20 +79,30 @@ impl FlvDemuxState {
                         is_enhanced_rtmp: true,
                     };
                     let payload = track.payload.as_ref().unwrap_or(&body).clone();
-                    frames.extend(self.decode_track(dts_ms, track_id, info, payload)?);
+                    if let Some(change) =
+                        self.decode_track(dts_ms, track_id, info, payload, &mut frames)?
+                    {
+                        changes.push((track_id, change));
+                    }
                 }
             }
         }
-        if !frames.is_empty()
+        if (!changes.is_empty() || !frames.is_empty())
             && let VideoTracks::Single(selected) = &mut self.video_tracks
         {
             *selected = ids.first().copied();
         }
-        for (id, frame) in ids.into_iter().zip(&frames) {
-            if let MediaFrame::VideoConfig { config, .. } = frame {
-                self.video_configs
-                    .insert(id, (config.as_ref().into(), config.nalu_length_size()));
-                self.awaiting_config.remove(&id);
+        // A VP declaration can produce zero frames, its keyframe two.
+        // Bind changes to track IDs, independently of the number of outputs.
+        for (id, change) in changes {
+            self.video_configs.insert(id, change);
+            self.awaiting_config.remove(&id);
+        }
+        if sequence_end {
+            for id in ids {
+                if matches!(self.video_configs.get(&id), Some(VideoDecoder::Vp(_))) {
+                    self.video_configs.remove(&id);
+                }
             }
         }
         Ok(frames)
@@ -97,7 +114,8 @@ impl FlvDemuxState {
         track_id: u8,
         info: VideoTagHeaderWithoutMultiTrack,
         body: Bytes,
-    ) -> FlvAdapterResult<Option<MediaFrame>> {
+        frames: &mut SmallVec<[MediaFrame; 1]>,
+    ) -> FlvAdapterResult<Option<VideoDecoder>> {
         let layer_id = self
             .video_tracks
             .select(track_id, info.track_type.is_some())?;
@@ -118,18 +136,29 @@ impl FlvDemuxState {
                     },
                 )?;
 
-                Ok(Some(MediaFrame::VideoConfig {
+                if let Some(track) = VpTrack::from_config(&config) {
+                    // SequenceStart has no VP dimensions. Keep it private until
+                    // the first verified keyframe completes this declaration.
+                    return Ok(Some(VideoDecoder::Vp(track)));
+                }
+                let decoder = VideoDecoder::Configured {
+                    codec: codec_id,
+                    nalu_length: config.nalu_length_size(),
+                };
+                frames.push(MediaFrame::VideoConfig {
                     timestamp_nano,
                     config: Box::new(config),
                     layer_id,
-                }))
+                });
+                Ok(Some(decoder))
             }
             VideoPacketType::MPEG2TSSequenceStart => {
                 Err(FlvAdapterError::UnsupportedMpeg2Ts { track_id })
             }
             VideoPacketType::SequenceEnd if body.is_empty() => Ok(None),
             _ => {
-                let configured = self.video_configs.get(&track_id).map(|(codec, _)| *codec);
+                let decoder = self.video_configs.get(&track_id);
+                let configured = decoder.map(VideoDecoder::codec);
                 if self.awaiting_config.contains(&track_id)
                     || configured.is_some_and(|codec| codec != codec_id)
                 {
@@ -140,12 +169,7 @@ impl FlvDemuxState {
                     });
                 }
                 let len_bytes = self.video_nalu_length_for(track_id);
-                let nalus = codec_common::video::reader::parse_nal_units_zero_copy(
-                    body,
-                    codec_id,
-                    NaluPackaging::LengthPrefixed { len_bytes },
-                )
-                .ctx(FlvAdapterError::DecodeVideo, |err| {
+                let context = |err: &codec_common::errors::CodecCommonError| {
                     frame!(
                         "flv.decode_video",
                         track_id,
@@ -154,10 +178,53 @@ impl FlvDemuxState {
                         codec = codec_id.get_codec_name()
                     )
                     .with_reason(err.diagnostic())
-                })?;
+                };
+                let vp = match decoder {
+                    Some(VideoDecoder::Vp(track)) => Some(*track),
+                    None if codec_id == VideoCodecCommon::VP8 => {
+                        Some(VpTrack::in_band(VpCodec::Vp8))
+                    }
+                    None if codec_id == VideoCodecCommon::VP9 => {
+                        Some(VpTrack::in_band(VpCodec::Vp9))
+                    }
+                    _ => None,
+                };
+                let (payload, keyframe, change) = if let Some(mut track) = vp {
+                    let sample = track
+                        .decode(body)
+                        .ctx(FlvAdapterError::DecodeVideo, context)?;
+                    let VpSample::Frame {
+                        config,
+                        keyframe,
+                        payload,
+                    } = sample
+                    else {
+                        // A valid inter frame claims its track even while we wait
+                        // for a keyframe to establish the coded dimensions.
+                        return Ok(decoder.is_none().then_some(VideoDecoder::Vp(track)));
+                    };
+                    let change = config.map(|config| {
+                        frames.push(MediaFrame::VideoConfig {
+                            timestamp_nano,
+                            config: Box::new(config),
+                            layer_id: layer_id.clone(),
+                        });
+                        VideoDecoder::Vp(track)
+                    });
+                    (payload, keyframe, change)
+                } else {
+                    let payload = parse_nal_units_zero_copy(
+                        body,
+                        codec_id,
+                        NaluPackaging::LengthPrefixed { len_bytes },
+                    )
+                    .ctx(FlvAdapterError::DecodeVideo, context)?;
+                    let keyframe = payload.is_random_access();
+                    (payload, keyframe, None)
+                };
                 let frame_type = if info.packet_type == VideoPacketType::SequenceEnd {
                     FrameType::SequenceEnd
-                } else if nalus.is_random_access_with_hint(info.is_key_frame()) {
+                } else if keyframe {
                     FrameType::KeyFrame
                 } else {
                     FrameType::CodedFrames
@@ -173,10 +240,11 @@ impl FlvDemuxState {
                 let timestamp = MediaFrameTimestamp::new(pts, timestamp_nano);
                 let mut frame_info = VideoFrameInfo::new(codec_id, frame_type, timestamp);
                 frame_info.layer_id = layer_id;
-                Ok(Some(MediaFrame::Video {
+                frames.push(MediaFrame::Video {
                     frame_info,
-                    payload: nalus,
-                }))
+                    payload,
+                });
+                Ok(change)
             }
         }
     }

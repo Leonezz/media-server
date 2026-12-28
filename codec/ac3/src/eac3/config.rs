@@ -6,7 +6,7 @@ use wire_codec::{
     WireDecode, WireEncode, WireInspect, WireSchema,
 };
 
-use super::bitstream_id;
+use super::{Eac3Packet, bitstream_id, packet::channel_locations};
 use crate::{
     Ac3Error,
     config::{FULL_BAND_CHANNELS, SAMPLE_RATES, checked},
@@ -180,6 +180,76 @@ pub struct Eac3Config {
 }
 
 impl Eac3Config {
+    /// Derive the service description from a bounded in-band access unit.
+    /// Annex F.6.2.7's association with an external main programme cannot
+    /// be inferred from BSI. Never replace a container's dec3 with this value.
+    pub fn from_packet(packet: &Eac3Packet) -> Result<Self, Ac3Error> {
+        const MAX_DATA_RATE: u32 = (1 << 13) - 1;
+        let rate = packet.bit_rate().div_ceil(1000);
+        if rate > MAX_DATA_RATE {
+            return Err(Ac3Error::Packet {
+                frame: 0,
+                field: "data_rate",
+                actual: rate,
+                expected: MAX_DATA_RATE,
+            });
+        }
+        let streams = packet
+            .services()
+            .map(|(_, frame, dependent)| {
+                let bsi = frame.bsi();
+                IndependentSubstream {
+                    fscod: bsi.decoder_config().fscod,
+                    bsid: bsi.bsid,
+                    associated_service: false,
+                    bsmod: bsi.bsmod.unwrap_or(0),
+                    acmod: bsi.acmod(),
+                    lfeon: bsi.lfeon,
+                    dependent_substreams: dependent.len() as u8,
+                    channel_locations: (!dependent.is_empty())
+                        .then(|| channel_locations(dependent)),
+                }
+            })
+            .collect();
+        let complexity_index_type_a = packet
+            .frames()
+            .iter()
+            .filter_map(|frame| frame.bsi().complexity_index_type_a)
+            .max();
+        Ok(Self {
+            data_rate: rate as u16,
+            streams,
+            extension_flags: complexity_index_type_a.map(|_| 1),
+            complexity_index_type_a,
+            reserved_bytes: Bytes::new(),
+        })
+    }
+
+    /// Only compare fields carried by the syncframes. The maximum bit
+    /// rate, service associations and reserved dec3 bytes are out of band.
+    pub fn matches_inband(&self, inband: &Self) -> bool {
+        self.streams.len() == inband.streams.len()
+            && self
+                .streams
+                .iter()
+                .zip(&inband.streams)
+                .all(|(declared, actual)| {
+                    IndependentSubstream {
+                        associated_service: declared.associated_service,
+                        ..*actual
+                    } == *declared
+                })
+    }
+
+    /// Independent substream zero is always present (Annex F.6.2.3).
+    pub fn primary(&self) -> &IndependentSubstream {
+        &self.streams[0]
+    }
+
+    pub fn retained_bytes(&self) -> usize {
+        size_of_val(self.streams.as_slice()) + self.reserved_bytes.len()
+    }
+
     pub const fn data_rate_kbps(&self) -> u16 {
         self.data_rate
     }

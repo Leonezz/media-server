@@ -147,6 +147,17 @@ impl ReassemblyBudget {
     pub(crate) const MAX_BYTES: usize = 8 * 1024 * 1024;
     pub(crate) const MAX_PACKETS: usize = MAX_ACCESS_UNIT_PACKETS;
 
+    /// Advance over an actual padding or parity packet, never over a missing
+    /// sequence number. A repair packet's marker and timestamp are unrelated
+    /// to the media access unit in progress.
+    pub(crate) fn account_non_media(&mut self, ssrc: u32, sequence: u16) -> bool {
+        if self.sample.is_some_and(|(source, _)| source == ssrc) && self.next_sequence == sequence {
+            self.next_sequence = sequence.wrapping_add(1);
+            return true;
+        }
+        false
+    }
+
     /// An invalid packet before the marker also invalidates later packets
     /// belonging to this unit. The caller returns the original typed error.
     pub(crate) fn reject(&mut self, sequence: u16) {
@@ -343,6 +354,11 @@ mod media {
         fn enqueue(&mut self, packet: RtpTrivialPacket) -> Result<(), RtpError>;
         fn try_dump(&mut self) -> Vec<RtpBufferItem>;
 
+        /// Ordered non-media packet using the primary SSRC sequence space.
+        /// Readers tracking fragmented units or cross-AU continuity use this
+        /// to advance only the exact next slot on the same source.
+        fn account_non_media(&mut self, _ssrc: u32, _sequence: u16) {}
+
         /// A codec with large aggregates can request a drain after each
         /// packet and a yield at the first packet boundary past this many
         /// units. Other codecs own their per-drain budget.
@@ -409,6 +425,19 @@ impl ReorderDecision {
     pub fn accepted(self) -> bool {
         matches!(self, Self::Accepted | Self::Resynchronized)
     }
+}
+
+/// Position of a recovered packet in the primary RTP sequence space.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RepairSlot {
+    /// The packet can enter the window, including an early repair.
+    Vacant,
+    /// Already delivered or explicitly abandoned. Any pending NACK is obsolete.
+    Expired,
+    /// Another packet already occupies this position.
+    Occupied,
+    /// Only a primary packet can resynchronize the sequence space.
+    OutsideWindow,
 }
 
 /// Pure RFC 3550 modular `u16` sequence-space RTP packet sequencer (time-free).
@@ -482,6 +511,36 @@ impl RtpTrivialSequencer {
 
     const MAX_REORDER_BYTES: usize = 8 * 1024 * 1024;
 
+    fn max_sequence_delta(&self) -> usize {
+        self.capacity.saturating_mul(4)
+    }
+
+    /// Classify an original sequence number before changing repair or feedback
+    /// state. A trusted source can supply a packet before any gap is visible.
+    pub fn repair_slot(&self, sequence: u16) -> RepairSlot {
+        if !self.initialized {
+            return RepairSlot::Vacant;
+        }
+        let offset = sequence.wrapping_sub(self.expected_seq);
+        let delta = offset as i16;
+        if delta == i16::MIN || usize::from(delta.unsigned_abs()) > self.max_sequence_delta() {
+            return RepairSlot::OutsideWindow;
+        }
+        if delta < 0 && !self.initial_buffering {
+            return RepairSlot::Expired;
+        }
+        match self.pending.get(&offset) {
+            Some(SequencerSlot::Skipped) => RepairSlot::Expired,
+            Some(SequencerSlot::Packet(_)) => RepairSlot::Occupied,
+            None => RepairSlot::Vacant,
+        }
+    }
+
+    /// Whether a repair can enter this window without a primary stream reset.
+    pub fn can_accept_repair(&self, sequence: u16) -> bool {
+        self.repair_slot(sequence) == RepairSlot::Vacant
+    }
+
     pub fn pending_packet_timestamps(&self) -> impl Iterator<Item = u32> + '_ {
         self.pending.values().filter_map(|slot| match slot {
             SequencerSlot::Packet(pkt) => Some(pkt.header.timestamp),
@@ -495,6 +554,19 @@ impl RtpTrivialSequencer {
         Some(iter.fold((first, first), |(min, max), ts| {
             (cmp::min(min, ts), cmp::max(max, ts))
         }))
+    }
+
+    /// Is this sequence a real hole in the current reorder window? Already
+    /// received, abandoned, past and as-yet unobserved future slots do not count.
+    pub fn is_missing_sequence(&self, sequence: u16) -> bool {
+        let offset = sequence.wrapping_sub(self.expected_seq);
+        self.initialized
+            && !self.initial_buffering
+            && self.can_accept_repair(sequence)
+            && self
+                .pending
+                .range(offset..)
+                .any(|(_, slot)| matches!(slot, SequencerSlot::Packet(_)))
     }
 
     /// Returns the missing head-of-line `expected_seq` if at least one subsequent packet is
@@ -515,7 +587,7 @@ impl RtpTrivialSequencer {
         if !self.initialized || self.initial_buffering || abandoned_seqs.is_empty() {
             return Vec::new();
         }
-        let max_offset = self.capacity.saturating_mul(4);
+        let max_offset = self.max_sequence_delta();
         for &seq in abandoned_seqs {
             let delta = seq.wrapping_sub(self.expected_seq) as i16;
             if delta >= 0 && (delta as usize) <= max_offset {
@@ -657,7 +729,7 @@ impl RtpTrivialSequencer {
         }
 
         let delta = seq.wrapping_sub(self.expected_seq) as i16;
-        let max_window = self.capacity.saturating_mul(4);
+        let max_window = self.max_sequence_delta();
 
         if self.initial_buffering && delta < 0 && (delta.unsigned_abs() as usize) <= max_window {
             let shift = delta.unsigned_abs();
@@ -907,6 +979,65 @@ mod tests {
             matches!(error, RtpError::IncompleteAccessUnit(ReassemblyError::PacketLimit { limit, packets })
             if limit == ReassemblyBudget::MAX_PACKETS && packets == limit + 1)
         );
+    }
+
+    #[test]
+    fn repairs_respect_primary_reset_boundaries_and_skipped_slots_across_wrap() {
+        let mut seq = RtpTrivialSequencer::new_realtime(8);
+        assert!(seq.can_accept_repair(65534));
+        assert!(!seq.is_missing_sequence(65534));
+        seq.enqueue(pkt(65534)).unwrap();
+        seq.try_dump();
+        seq.enqueue(pkt(2)).unwrap();
+        seq.mark_abandoned(&[1]);
+
+        // Expected 65535, with 32 positions of maximum displacement.
+        for n in [65535, 0, 3, 31] {
+            assert!(seq.can_accept_repair(n));
+        }
+        for n in [65534, 65503, 1] {
+            assert_eq!(seq.repair_slot(n), RepairSlot::Expired);
+        }
+        assert_eq!(seq.repair_slot(2), RepairSlot::Occupied);
+        for n in [65502, 32, 32767] {
+            assert_eq!(seq.repair_slot(n), RepairSlot::OutsideWindow);
+        }
+        assert_eq!(seq.pending_gap(), Some(65535));
+        // A real primary still has authority to reset and drain the old prefix.
+        seq.enqueue(pkt(32)).unwrap();
+        let delivered: Vec<_> = seq
+            .try_dump()
+            .iter()
+            .map(|p| p.header.sequence_number)
+            .collect();
+        assert_eq!(delivered, [2, 32]);
+    }
+
+    #[test]
+    fn rtx_learning_requires_a_bounded_unfilled_hole_after_rollover() {
+        let mut seq = RtpTrivialSequencer::new_realtime(64);
+        assert!(!seq.is_missing_sequence(65535));
+        seq.enqueue(pkt(65533)).unwrap();
+        seq.try_dump();
+        for n in [0, 3] {
+            seq.enqueue(pkt(n)).unwrap();
+        }
+        for n in [65534, 65535, 1, 2] {
+            assert!(seq.is_missing_sequence(n));
+        }
+        for n in [65533, 0, 3, 4, 5000] {
+            assert!(!seq.is_missing_sequence(n));
+        }
+        seq.mark_abandoned(&[65535, 2, 8]);
+        assert!(!seq.is_missing_sequence(65535));
+        assert!(!seq.is_missing_sequence(2));
+        assert!(!seq.is_missing_sequence(7));
+        assert!(seq.is_missing_sequence(65534));
+        assert!(seq.is_missing_sequence(1));
+        seq.enqueue(pkt(65534)).unwrap();
+        seq.try_dump();
+        assert!(!seq.is_missing_sequence(65534));
+        assert!(seq.is_missing_sequence(1));
     }
 
     #[test]

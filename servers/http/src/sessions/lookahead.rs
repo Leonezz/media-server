@@ -6,8 +6,12 @@ use thiserror::Error;
 use tokio::time::Instant;
 use yams_diagnostics::{Diagnostic, Reason, SourceLocation, log_failure, reason};
 
+use super::cmaf_packager::SegmentFormat;
 use codec_common::{audio::AudioCodecCommon, video::VideoCodecCommon};
-use mp4_adapter::track::{supports_audio_codec, supports_cmaf_audio_codec, supports_video_codec};
+use mp4_adapter::track::{
+    supports_audio_codec, supports_cmaf_audio_codec, supports_isoff_live_audio_codec,
+    supports_video_codec,
+};
 use stream_center::{
     errors::StreamCenterError,
     events::{Subscription, TryRecvError},
@@ -15,7 +19,7 @@ use stream_center::{
 };
 use stream_types::PlaybackOptions;
 
-const MAX_FRAMES: usize = 32;
+pub(super) const MAX_FRAMES: usize = 32;
 const MAX_BYTES: usize = 8 * 1024 * 1024;
 const COMPANION_WAIT: Duration = Duration::from_millis(200);
 
@@ -65,6 +69,7 @@ pub(super) enum InitialCodecError {
     EmptyEof,
     InitTimeout,
     NoCompatibleTracks,
+    UnsupportedAudio(AudioCodecCommon),
 }
 
 pub(super) struct CodecLookahead {
@@ -157,63 +162,94 @@ pub(super) struct InitialTracks {
     pub pending: VecDeque<MediaFrame>,
 }
 
-pub(super) enum Fmp4Profile {
+#[derive(Clone, Copy)]
+pub(super) enum MuxProfile {
     Continuous,
-    Cmaf,
+    Segmented(SegmentFormat),
 }
 
-impl Fmp4Profile {
-    // Keep the existing fallback for legacy FLV declarations. VVC and AV2
-    // carry real video samples that neither MP4 delivery profile can mux.
-    fn rejects_video(codec: VideoCodecCommon) -> bool {
-        matches!(codec, VideoCodecCommon::VVC | VideoCodecCommon::AV2)
-            && !supports_video_codec(codec)
+impl MuxProfile {
+    fn supports_video(self, codec: VideoCodecCommon) -> bool {
+        match self {
+            Self::Segmented(SegmentFormat::MpegTs) => {
+                mpegts_adapter::mux::supports_video_codec(codec)
+            }
+            Self::Continuous | Self::Segmented(SegmentFormat::Cmaf | SegmentFormat::DashIsoff) => {
+                supports_video_codec(codec)
+            }
+        }
     }
 
-    // A requested, valid fMP4 track excluded by the selected profile must not
-    // silently turn a mixed presentation into video-only playback.
+    // MP4 keeps the historical fallback for legacy FLV declarations. VVC
+    // and AV2 must be deliverable when requested. Evaluate MPEG-TS against
+    // its own muxer, which can carry VVC.
+    fn rejects_video(self, codec: VideoCodecCommon) -> bool {
+        (matches!(self, Self::Segmented(SegmentFormat::MpegTs))
+            || matches!(codec, VideoCodecCommon::VVC | VideoCodecCommon::AV2))
+            && !self.supports_video(codec)
+    }
+
+    fn supports_audio(self, codec: AudioCodecCommon) -> bool {
+        match self {
+            Self::Segmented(SegmentFormat::MpegTs) => {
+                mpegts_adapter::mux::supports_audio_codec(codec)
+            }
+            Self::Segmented(SegmentFormat::Cmaf) => supports_cmaf_audio_codec(codec),
+            Self::Segmented(SegmentFormat::DashIsoff) => supports_isoff_live_audio_codec(codec),
+            Self::Continuous => supports_audio_codec(codec),
+        }
+    }
+
+    // A requested track excluded by the selected profile must not silently
+    // turn a mixed presentation into single-track playback.
     fn rejects_audio(&self, codec: AudioCodecCommon) -> bool {
-        matches!(self, Self::Cmaf)
-            && supports_audio_codec(codec)
-            && !supports_cmaf_audio_codec(codec)
+        match self {
+            Self::Continuous => false,
+            Self::Segmented(SegmentFormat::Cmaf | SegmentFormat::DashIsoff) => {
+                supports_audio_codec(codec) && !self.supports_audio(codec)
+            }
+            Self::Segmented(SegmentFormat::MpegTs) => !self.supports_audio(codec),
+        }
     }
 
     fn check_tracks(&self, probe: &CodecLookahead) -> Result<(), InitialCodecError> {
-        if (probe.want_video && probe.video.is_some_and(Self::rejects_video))
-            || (probe.want_audio && probe.audio.is_some_and(|codec| self.rejects_audio(codec)))
+        if probe.want_audio
+            && let Some(codec) = probe.audio.filter(|&codec| self.rejects_audio(codec))
         {
+            return Err(InitialCodecError::UnsupportedAudio(codec));
+        }
+        if probe.want_video && probe.video.is_some_and(|codec| self.rejects_video(codec)) {
             return Err(InitialCodecError::NoCompatibleTracks);
         }
         Ok(())
     }
 
-    pub(super) fn rejects_video_frame(frame: &MediaFrame) -> bool {
+    pub(super) fn rejects_video_frame(self, frame: &MediaFrame) -> bool {
         match frame {
-            MediaFrame::VideoConfig { config, .. } => Self::rejects_video(config.as_ref().into()),
+            MediaFrame::VideoConfig { config, .. } => self.rejects_video(config.as_ref().into()),
             MediaFrame::Video {
                 frame_info,
                 payload,
-            } => {
-                Self::rejects_video(frame_info.codec_id) || Self::rejects_video(payload.codec_id())
-            }
+            } => self.rejects_video(frame_info.codec_id) || self.rejects_video(payload.codec_id()),
             _ => false,
         }
     }
 
-    pub(super) fn rejects_audio_frame(&self, frame: &MediaFrame) -> bool {
-        match frame {
-            MediaFrame::AudioConfig { config, .. } => self.rejects_audio(config.as_ref().into()),
-            MediaFrame::Audio { frame_info, .. } => self.rejects_audio(frame_info.codec_id),
-            _ => false,
-        }
+    pub(super) fn rejected_audio(&self, frame: &MediaFrame) -> Option<AudioCodecCommon> {
+        let codec = match frame {
+            MediaFrame::AudioConfig { config, .. } => config.as_ref().into(),
+            MediaFrame::Audio { frame_info, .. } => frame_info.codec_id,
+            _ => return None,
+        };
+        self.rejects_audio(codec).then_some(codec)
     }
 }
 
 /// Only the requested primary track can spend the entire initialization budget.
-pub(super) async fn resolve_fmp4_tracks(
+pub(super) async fn resolve_mux_tracks(
     subscription: &mut Subscription,
     options: &PlaybackOptions,
-    profile: Fmp4Profile,
+    profile: MuxProfile,
     deadline: Instant,
     interrupted: impl Future<Output = ()>,
 ) -> Result<InitialTracks, InitialCodecError> {
@@ -225,15 +261,17 @@ pub(super) async fn resolve_fmp4_tracks(
         return Err(NoCompatibleTracks);
     }
     if probe.want_video
-        && probe.video.is_none_or(supports_video_codec)
+        && probe
+            .video
+            .is_none_or(|codec| profile.supports_video(codec))
         && let Err(error) = subscription.request_keyframe()
     {
         log_failure!(
             DEBUG,
-            "http.fmp4.keyframe",
+            "http.mux.keyframe",
             &error,
             error.reason(),
-            "fMP4 keyframe request was not delivered",
+            "HTTP muxer keyframe request was not delivered",
             subscription_id = tracing::field::display(subscription.id())
         );
     }
@@ -272,11 +310,22 @@ pub(super) async fn resolve_fmp4_tracks(
         .await
         .map_err(Probe)?;
     profile.check_tracks(&probe)?;
-    if probe.want_video && probe.pending.iter().any(Fmp4Profile::rejects_video_frame) {
+    if probe.want_video
+        && probe
+            .pending
+            .iter()
+            .any(|frame| profile.rejects_video_frame(frame))
+    {
         return Err(NoCompatibleTracks);
     }
-    let has_audio = probe.want_audio && probe.audio.is_some_and(supports_audio_codec);
-    let has_video = probe.want_video && probe.video.is_some_and(supports_video_codec);
+    let has_audio = probe.want_audio
+        && probe
+            .audio
+            .is_some_and(|codec| profile.supports_audio(codec));
+    let has_video = probe.want_video
+        && probe
+            .video
+            .is_some_and(|codec| profile.supports_video(codec));
     options
         .negotiate(has_audio, has_video)
         .map_err(|_| NoCompatibleTracks)?;
@@ -326,6 +375,53 @@ mod tests {
         },
     };
 
+    #[test]
+    fn mixed_track_admission_uses_the_selected_delivery_format() {
+        use AudioCodecCommon::{AAC, EAC3, MP3};
+        use MuxProfile::{Continuous, Segmented};
+        use SegmentFormat::{Cmaf, DashIsoff, MpegTs};
+        use VideoCodecCommon::{AV2, AVC, VVC};
+
+        let probe = |video, audio| CodecLookahead {
+            want_audio: true,
+            want_video: true,
+            audio: Some(audio),
+            video: Some(video),
+            pending: VecDeque::new(),
+            bytes: 0,
+        };
+        Segmented(MpegTs).check_tracks(&probe(VVC, MP3)).unwrap();
+        for profile in [Continuous, Segmented(Cmaf), Segmented(DashIsoff)] {
+            assert!(matches!(
+                profile.check_tracks(&probe(VVC, AAC)),
+                Err(InitialCodecError::NoCompatibleTracks)
+            ));
+        }
+        for profile in [
+            Continuous,
+            Segmented(Cmaf),
+            Segmented(DashIsoff),
+            Segmented(MpegTs),
+        ] {
+            assert!(matches!(
+                profile.check_tracks(&probe(AV2, AAC)),
+                Err(InitialCodecError::NoCompatibleTracks)
+            ));
+        }
+        Continuous.check_tracks(&probe(AVC, EAC3)).unwrap();
+        for profile in [Segmented(Cmaf), Segmented(DashIsoff), Segmented(MpegTs)] {
+            assert!(matches!(
+                profile.check_tracks(&probe(AVC, EAC3)),
+                Err(InitialCodecError::UnsupportedAudio(EAC3))
+            ));
+        }
+        Segmented(DashIsoff).check_tracks(&probe(AVC, MP3)).unwrap();
+        assert!(matches!(
+            Segmented(Cmaf).check_tracks(&probe(AVC, MP3)),
+            Err(InitialCodecError::UnsupportedAudio(MP3))
+        ));
+    }
+
     fn capture() -> (LogBuffer, tracing::subscriber::DefaultGuard) {
         let logs = LogBuffer::default();
         let subscriber = tracing_subscriber::fmt()
@@ -363,6 +459,53 @@ mod tests {
                 .unwrap()
                 .is_empty()
         );
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn fmp4_rejects_an_unusable_vp_configuration_before_http_headers() {
+        use codec_common::video::{VideoConfig, Vp8VideoConfig};
+        use mp4_adapter::errors::Mp4AdapterError;
+
+        let mut center = StreamCenter::new();
+        let handle = center.handle();
+        let task = tokio::spawn(async move { center.run().await.unwrap() });
+        let id = StreamIdentifier::new("live".into(), "missing_dimensions".into()).unwrap();
+        let mut publish = PublishRequest::new(PublishProtocol::RTMP, id.clone());
+        publish.track_ids.announced_video_codec = Some(VideoCodecCommon::VP8);
+        publish.track_ids.complete = true;
+        let publisher = handle.publish(publish).await.unwrap();
+        publisher
+            .send(MediaFrame::VideoConfig {
+                timestamp_nano: 0,
+                config: Box::new(VideoConfig::Vp8(Vp8VideoConfig::default())),
+                layer_id: None,
+            })
+            .await
+            .unwrap();
+        tokio::time::timeout(Duration::from_secs(2), async {
+            while handle.describe(&id).await.unwrap().video_config.is_none() {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .unwrap();
+        let session = HttpFmp4Session::new(
+            Default::default(),
+            handle.clone(),
+            request(AuthProtocol::HttpFmp4, &id).await,
+        );
+        let Err(error) = session.into_body_stream().await else {
+            panic!("an unusable VP sample entry must not start an HTTP 200 body");
+        };
+        assert!(matches!(
+            find_source::<Mp4AdapterError>(&error),
+            Some(Mp4AdapterError::UnsupportedCodec(_))
+        ));
+        let response = HttpServerError::from(error).into_response();
+        assert_eq!(response.status(), StatusCode::NOT_ACCEPTABLE);
+        assert!(handle.describe(&id).await.unwrap().subscribers.is_empty());
+        publisher.close().await.unwrap();
+        task.abort();
     }
 
     #[tokio::test(start_paused = true)]
@@ -579,10 +722,10 @@ mod tests {
         subscription.restrict_tracks(true, false);
         fill_metadata(&publisher).await;
         let (logs, _guard) = capture();
-        let tracks = resolve_fmp4_tracks(
+        let tracks = resolve_mux_tracks(
             &mut subscription,
             &options,
-            Fmp4Profile::Continuous,
+            MuxProfile::Continuous,
             Instant::now() + Duration::from_secs(2),
             std::future::pending(),
         )
@@ -593,7 +736,7 @@ mod tests {
         let output = logs.contents();
         let line = output
             .lines()
-            .find(|l| l.contains("http.fmp4.keyframe"))
+            .find(|l| l.contains("http.mux.keyframe"))
             .unwrap();
         assert!(line.contains("DEBUG") && line.contains("stream.track_unavailable"));
         assert!(line.contains(&subscription.id().to_string()));

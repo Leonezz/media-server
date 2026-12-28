@@ -18,7 +18,7 @@ use rtsp_formats::{
     sdp_extension::{control::RtspSDPControl, presentation_sdp},
 };
 use sdp_formats::{
-    attributes::{SDPAttribute, crypto::SdpCryptoAttribute, rtpmap::RtpMap},
+    attributes::{SDPAttribute, crypto::SdpCryptoAttribute, rtcp::RtcpMux, rtpmap::RtpMap},
     builder::SdpMediaBuilder,
     session::{SDPAttrManager, SDPMediaDescription, SDPMediaType, Sdp},
 };
@@ -178,7 +178,19 @@ impl RtspServerEngine {
                     RtspStatus::UnsupportedTransport,
                 ));
             };
-            Some(ports)
+            if ports.0 == 0 || ports.1 == 0 || (!transport.rtcp_mux && ports.0 == ports.1) {
+                return Err(RtspServerError::SetupRejected(
+                    RtspStatus::UnsupportedTransport,
+                ));
+            }
+            // Explicit RTSP 1.0 extension using RFC 7826 C.1.6.4 semantics.
+            // Accepting the offer selects the first address only. Never bind,
+            // advertise or contact a spare control port in this mode.
+            Some(if transport.rtcp_mux {
+                (ports.0, ports.0)
+            } else {
+                ports
+            })
         } else {
             None
         };
@@ -220,6 +232,19 @@ impl RtspServerEngine {
             SDPMediaType::Audio | SDPMediaType::Video
         ) {
             return Err(RtspServerError::SetupRejected(RtspStatus::BadRequest));
+        }
+
+        if transport.rtcp_mux
+            && (is_tcp
+                || is_multicast
+                || is_record
+                || !RtcpMux::offered_by(&media_sdp)
+                || !transport.src_addr.is_empty()
+                || !transport.dest_addr.is_empty())
+        {
+            return Err(RtspServerError::SetupRejected(
+                RtspStatus::UnsupportedTransport,
+            ));
         }
 
         if self.tracks.iter().any(|t| t.control_uri() == control_uri) {
@@ -272,6 +297,10 @@ impl RtspServerEngine {
 }
 
 impl<'a> RtspSetupPlan<'a> {
+    pub(super) fn local_cname(&self) -> &str {
+        &self.engine.cname
+    }
+
     pub fn client_ports(&self) -> Option<(u16, u16)> {
         self.client_ports
     }
@@ -352,6 +381,11 @@ impl<'a> RtspSetupPlan<'a> {
     ) -> RtspServerResult<StagedSetup<'a>> {
         let mut server_transport = self.transport.clone();
         server_transport.cast.get_or_insert(TransportCast::Unicast);
+        if !self.is_record {
+            // Identify the primary even if the initial SR beats the RTP
+            // datagram to its receiver on a separate UDP socket.
+            server_transport.ssrc_list = vec![local_ssrc];
+        }
 
         if self.is_tcp {
             let (rtp_ch, rtcp_ch) = self
@@ -366,6 +400,12 @@ impl<'a> RtspSetupPlan<'a> {
                     "UDP SETUP commit requires bound server_port pair".to_owned(),
                 ));
             };
+            if server_transport.rtcp_mux != (ports.0 == ports.1) {
+                return Err(RtspServerError::InvalidTransport(
+                    "UDP sockets do not match the RTCP-mux agreement".to_owned(),
+                ));
+            }
+            server_transport.client_port = self.client_ports;
             server_transport.server_port = Some(ports);
             server_transport.interleaved = None;
         }
@@ -414,6 +454,7 @@ impl StagedSetup<'_> {
             engine.interleaved_channels.register(pair, track_index);
         }
         engine.mode = if track.is_record() {
+            engine.record_sync.setup(track_index, &track);
             RtspEngineMode::PublishSetup
         } else {
             RtspEngineMode::PlaySetup
@@ -454,6 +495,7 @@ pub fn build_describe_sdp_with_options(
                 frame!("rtsp.describe_track", media = "audio").with_reason(e.diagnostic())
             })?
             .into_rtp_avp_media_with_dtmf()
+            .attribute_extension(RtcpMux)
             .attribute_extension(RtspSDPControl::Relative("control=audio".to_owned()));
         if include_sdes_crypto {
             audio = attach_sdes_crypto_offers(audio);
@@ -469,6 +511,7 @@ pub fn build_describe_sdp_with_options(
                 frame!("rtsp.describe_track", media = "video").with_reason(e.diagnostic())
             })?
             .into_rtp_avp_media()
+            .attribute_extension(RtcpMux)
             .attribute_extension(RtspSDPControl::Relative("control=video".to_owned()));
         if include_sdes_crypto {
             video = attach_sdes_crypto_offers(video);

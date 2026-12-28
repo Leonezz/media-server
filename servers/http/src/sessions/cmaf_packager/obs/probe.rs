@@ -1,4 +1,4 @@
-//! One probe per committed CMAF window, independent of which route opened it.
+//! One probe per committed media window, independent of which route opened it.
 
 use std::{collections::BTreeMap, sync::OnceLock};
 
@@ -7,7 +7,9 @@ use stream_center::events::Subscription;
 use stream_types::{PlaybackOptions, PublicationKey, TrackSelection};
 
 use super::{
-    super::{CmafCursor, CmafPackagerHandle, handle::PackagerExit, window::WindowUpdate},
+    super::{
+        CmafCursor, CmafPackagerHandle, SegmentFormat, handle::PackagerExit, window::WindowUpdate,
+    },
     models::{CmafPackagerNode, Progress, SubscriptionInfo},
 };
 
@@ -38,6 +40,7 @@ impl CmafPackagerObs {
         handle: &CmafPackagerHandle,
         publication: &PublicationKey,
         options: &PlaybackOptions,
+        format: SegmentFormat,
     ) -> Self {
         if !hub.is_active() {
             return Self::default();
@@ -53,6 +56,7 @@ impl CmafPackagerObs {
             publication_id: publication.id.to_string(),
             layer: options.preferred_layer().map(str::to_owned),
             tracks,
+            segment_format: format,
             subscription: Default::default(),
             progress: Default::default(),
             delivery: handle.delivery.clone(),
@@ -62,6 +66,7 @@ impl CmafPackagerObs {
             ("protocol".to_owned(), DOMAIN.to_owned()),
             ("role".to_owned(), ROLE.to_owned()),
             ("tracks".to_owned(), tracks.to_owned()),
+            ("segment_format".to_owned(), format.name().to_owned()),
         ]);
         if let Some(layer) = &node.layer {
             labels.insert("layer".to_owned(), layer.clone());
@@ -101,18 +106,31 @@ impl CmafPackagerObs {
         let Some(obs) = &self.guard else { return };
         let mut progress = obs.progress.get_cloned().unwrap_or_default();
         let initialized = !progress.cursor.init_ready && cursor.init_ready;
-        let media_ready = !progress.cursor.media_ready() && cursor.media_ready();
+        let playable = cursor.media_ready(obs.segment_format);
+        let media_ready = playable && !progress.cursor.media_ready(obs.segment_format);
         progress.cursor = cursor;
-        progress.first_msn = cursor.media_ready().then_some(batch.first_msn);
+        progress.first_msn = playable.then_some(batch.first_msn);
         progress.segments = progress.segments.saturating_add(batch.segments);
         progress.parts = progress.parts.saturating_add(batch.parts);
         progress.bytes = progress.bytes.saturating_add(batch.bytes);
         obs.progress.set(progress);
-        if batch.parts != 0 {
-            observability::counter!("yams_cmaf_parts_total").increment(batch.parts);
+        let part_metric = match obs.segment_format {
+            SegmentFormat::Cmaf => Some("yams_cmaf_parts_total"),
+            SegmentFormat::DashIsoff => Some("yams_dash_isoff_fragments_total"),
+            SegmentFormat::MpegTs => None,
+        };
+        if batch.parts != 0
+            && let Some(metric) = part_metric
+        {
+            observability::counter!(metric).increment(batch.parts);
         }
         if batch.bytes != 0 {
-            observability::counter!("yams_cmaf_produced_bytes_total").increment(batch.bytes);
+            let metric = match obs.segment_format {
+                SegmentFormat::Cmaf => "yams_cmaf_produced_bytes_total",
+                SegmentFormat::DashIsoff => "yams_dash_isoff_produced_bytes_total",
+                SegmentFormat::MpegTs => "yams_hls_ts_produced_bytes_total",
+            };
+            observability::counter!(metric).increment(batch.bytes);
         }
         if initialized {
             emit(obs, EventLevel::Info, "cmaf_packager.init_ready", progress);
@@ -121,7 +139,12 @@ impl CmafPackagerObs {
             emit(obs, EventLevel::Info, "cmaf_packager.media_ready", progress);
         }
         if batch.segments != 0 {
-            observability::counter!("yams_cmaf_segments_total").increment(batch.segments);
+            let metric = match obs.segment_format {
+                SegmentFormat::Cmaf => "yams_cmaf_segments_total",
+                SegmentFormat::DashIsoff => "yams_dash_isoff_segments_total",
+                SegmentFormat::MpegTs => "yams_hls_ts_segments_total",
+            };
+            observability::counter!(metric).increment(batch.segments);
             emit(
                 obs,
                 EventLevel::Info,
@@ -190,6 +213,7 @@ fn emit(
             "layer": obs.layer,
             "selected_layer": sub.and_then(|s| s.selected_layer.as_deref()),
             "tracks": obs.tracks,
+            "segment_format": obs.segment_format.name(),
             "has_video": progress.tracks.map(|(video, _)| video),
             "has_audio": progress.tracks.map(|(_, audio)| audio),
             "first_msn": progress.first_msn,

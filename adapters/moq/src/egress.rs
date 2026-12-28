@@ -33,7 +33,8 @@ use wire_codec::{NaluPackaging, WireDecode, WireEncodeWith};
 use crate::{
     codec_bridge::{
         AUDIO_BYTES_PER_SECOND, VIDEO_BYTES_PER_SECOND, build_audio_msf_track,
-        build_video_msf_track, supports_audio_codec, supports_video_codec,
+        build_video_msf_track, decode_video_config_from_track, supports_audio_codec,
+        supports_video_codec,
     },
     errors::{MoqAdapterError, MoqAdapterResult},
 };
@@ -884,10 +885,14 @@ impl MoqEgressEngine {
                 .and_then(|m| m.frame_rate)
                 .filter(|fps| fps.is_finite() && *fps > 0.)
                 .or(staged.measured_fps);
+            // Script metadata can describe an earlier picture or another
+            // layer. VP dimensions belong to this layer's configuration.
+            let size =
+                metadata.filter(|_| !matches!(vcfg, VideoConfig::Vp8(_) | VideoConfig::Vp9(_)));
             let (mut track, extra) = build_video_msf_track(
                 vcfg,
-                metadata.and_then(|m| m.width),
-                metadata.and_then(|m| m.height),
+                size.and_then(|m| m.width),
+                size.and_then(|m| m.height),
                 fps,
                 None,
             )?;
@@ -895,6 +900,19 @@ impl MoqEgressEngine {
                 metadata.and_then(|m| m.video_data_rate),
                 VIDEO_BYTES_PER_SECOND,
             );
+            // A VP8 declaration can stand on its own before the first
+            // picture only if it reconstructs the entire decoder config.
+            // Preserve explicit levels and colour fields that differ from
+            // the dimension-derived defaults in the object property.
+            let extra = if matches!(vcfg, VideoConfig::Vp8(_))
+                && vcfg.dimensions().is_some()
+                && decode_video_config_from_track(&track, None)?
+                    .is_some_and(|derived| derived.same_decoder_config(vcfg))
+            {
+                None
+            } else {
+                extra
+            };
             if let Some(bytes) = &extra {
                 LocProperty::VideoConfig(bytes.clone()).to_raw()?;
                 track.init_ref = Some("video-config".into());

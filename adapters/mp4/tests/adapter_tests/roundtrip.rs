@@ -1,5 +1,295 @@
 use super::*;
 
+fn flat_movie(fast_start: bool, reverse_chunks: bool) -> Vec<u8> {
+    let mut storage = Cursor::new(Vec::new());
+    let mut mux = Mp4Muxer::new(&mut storage);
+    for frame in build_h264_and_opus_test_frames() {
+        mux.write_frame(&frame).unwrap();
+    }
+    mux.finish().unwrap();
+    let data = storage.into_inner();
+    if !fast_start {
+        return data;
+    }
+    fast_start_movie(data, reverse_chunks)
+}
+
+fn fast_start_movie(data: Vec<u8>, reverse_chunks: bool) -> Vec<u8> {
+    edit_fast_start(data, |movie| {
+        if reverse_chunks {
+            for track in &mut movie.tracks {
+                track.mdia.minf.stbl.stco.offsets.swap(0, 1);
+            }
+        }
+    })
+}
+
+pub(super) fn edit_fast_start(data: Vec<u8>, edit: impl FnOnce(&mut MovieBox)) -> Vec<u8> {
+    let boxes = extract_top_level_boxes(&data);
+    let [
+        (FourCC::FTYP, ftyp),
+        (FourCC::MDAT, mdat),
+        (FourCC::MOOV, moov),
+    ] = boxes.as_slice()
+    else {
+        panic!("expected a flat movie")
+    };
+    let mut movie = MovieBox::decode_exact(moov.clone()).unwrap();
+    edit(&mut movie);
+    let ftyp = encode_raw_box(FourCC::FTYP, ftyp).unwrap();
+    let old_media_start =
+        data.len() - mdat.len() - encode_raw_box(FourCC::MOOV, moov).unwrap().len();
+    let new_media_start = ftyp.len()
+        + encode_box(FourCC::MOOV, &movie).unwrap().len()
+        + encode_raw_box(FourCC::MDAT, &[]).unwrap().len();
+    for track in &mut movie.tracks {
+        for offset in &mut track.mdia.minf.stbl.stco.offsets {
+            *offset += (new_media_start - old_media_start) as u64;
+        }
+    }
+    [
+        ftyp,
+        encode_box(FourCC::MOOV, &movie).unwrap(),
+        encode_raw_box(FourCC::MDAT, mdat).unwrap(),
+    ]
+    .concat()
+}
+
+#[test]
+fn flat_empty_track_is_reported_and_cannot_shadow_a_populated_alternate() {
+    use mp4_adapter::{demux::SkippedTrack, errors::Mp4AdapterError, fragment::FragmentTrackKind};
+
+    let data = edit_fast_start(flat_movie(false, false), |movie| {
+        let mut empty = movie.tracks[1].clone();
+        empty.tkhd.track_id = 3;
+        empty.tkhd.duration = 0;
+        empty.mdia.mdhd.duration = 0;
+        let stbl = &mut empty.mdia.minf.stbl;
+        *stbl = empty_stbl(stbl.stsd.entries[0].clone());
+        movie.tracks.insert(1, empty);
+        movie.mvhd.next_track_id = 4;
+    });
+    let mut file = Mp4Demuxer::open(Cursor::new(&data), Default::default()).unwrap();
+    let mut pipe = Fmp4StreamDemuxer::open(NoSeek(&data[..]), Default::default()).unwrap();
+    for info in [file.file_info(), pipe.file_info()] {
+        assert_eq!(info.audio_track_id, Some(2));
+        assert_eq!(info.total_audio_samples, 4);
+        assert_eq!(
+            info.skipped_track_details,
+            [SkippedTrack {
+                track_id: 3,
+                kind: FragmentTrackKind::Audio,
+                reason: "mp4.empty_track",
+            }]
+        );
+    }
+    let mut count = 0;
+    while let Some(expected) = file.next_frame().unwrap() {
+        let actual = pipe.next_frame().unwrap().unwrap();
+        if let MediaFrame::Audio { payload, .. } = expected {
+            assert!(matches!(actual, MediaFrame::Audio { payload: got, .. } if got == payload));
+            count += 1;
+        }
+    }
+    assert_eq!(count, 4);
+    assert!(pipe.next_frame().unwrap().is_none());
+    let explicit = Mp4DemuxConfig {
+        audio_track_id: Some(3),
+        ..Default::default()
+    };
+    assert!(matches!(
+        Mp4Demuxer::open(Cursor::new(&data), explicit.clone()),
+        Err(Mp4AdapterError::EmptyTrack(3))
+    ));
+    assert!(matches!(
+        Fmp4StreamDemuxer::open(NoSeek(&data[..]), explicit),
+        Err(Mp4AdapterError::EmptyTrack(3))
+    ));
+}
+
+#[test]
+fn all_empty_flat_movie_is_not_a_fragment_initialization_on_stdin() {
+    use mp4_adapter::errors::Mp4AdapterError;
+
+    let data = edit_fast_start(flat_movie(false, false), |movie| {
+        assert!(!movie.has_mvex());
+        movie.mvhd.duration = 0;
+        for track in &mut movie.tracks {
+            track.tkhd.duration = 0;
+            track.mdia.mdhd.duration = 0;
+            track.edts = None;
+            let stbl = &mut track.mdia.minf.stbl;
+            *stbl = empty_stbl(stbl.stsd.entries[0].clone());
+        }
+    });
+    for (audio_track_id, expected) in [(Some(2), 2), (None, 1)] {
+        let config = Mp4DemuxConfig {
+            audio_track_id,
+            ..Default::default()
+        };
+        assert!(matches!(
+            Mp4Demuxer::open(Cursor::new(&data), config.clone()),
+            Err(Mp4AdapterError::EmptyTrack(id)) if id == expected
+        ));
+        assert!(matches!(
+            Fmp4StreamDemuxer::open(NoSeek(&data[..]), config),
+            Err(Mp4AdapterError::EmptyTrack(id)) if id == expected
+        ));
+    }
+}
+
+#[test]
+fn fast_start_index_budget_charges_only_selected_tracks_before_expansion() {
+    use mp4_adapter::{errors::Mp4AdapterError, timeline::IndexedSample};
+
+    // The audio index alone fits, but adding four video samples exceeds
+    // the shared budget. No large table or media allocation is necessary.
+    let data = edit_fast_start(flat_movie(false, false), |movie| {
+        let audio = &mut movie.tracks[1].mdia.minf.stbl;
+        audio.stsz.mode = SampleSizeMode::Uniform {
+            sample_size: NonZeroU32::new(1).unwrap(),
+            sample_count: ((512 * 1024 * 1024) / size_of::<IndexedSample>()) as u32,
+        };
+    });
+    assert!(matches!(
+        Fmp4StreamDemuxer::open(NoSeek(&data[..]), Default::default()),
+        Err(Mp4AdapterError::SeekRequired {
+            layout: "sample_index_budget"
+        })
+    ));
+    let config = Mp4DemuxConfig {
+        include_audio: false,
+        ..Default::default()
+    };
+    let mut pipe = Fmp4StreamDemuxer::open(NoSeek(&data[..]), config).unwrap();
+    assert_eq!(pipe.file_info().audio_track_id, None);
+    assert!(pipe.file_info().skipped_track_details.is_empty());
+    assert!(pipe.file_info().skipped_tracks.is_none());
+    let video = std::iter::from_fn(|| pipe.next_frame().unwrap())
+        .filter(|frame| matches!(frame, MediaFrame::Video { .. }))
+        .count();
+    assert_eq!(video, 4);
+    assert_eq!(pipe.bytes_read(), data.len() as u64);
+}
+
+#[test]
+fn neither_implicit_nor_explicit_sync_flags_can_promote_dependent_avc_samples() {
+    for all_sync in [true, false] {
+        let mut frames = build_h264_and_opus_test_frames();
+        let mut flat = Cursor::new(Vec::new());
+        let mut file = Mp4Muxer::new(&mut flat);
+        let mut fragments = Vec::new();
+        let mut stream = Fmp4Muxer::new(&mut fragments, Fmp4MuxConfig::default());
+        for frame in &mut frames {
+            // Model a bad source with either no stss (all sync), explicit
+            // stss entries, or sync flags on the first sample of each run.
+            if let MediaFrame::Video {
+                frame_info,
+                payload: VideoFrameUnit::H264 { nal_units },
+            } = frame
+            {
+                nal_units[0] = NalUnit::decode_exact(TEST_NON_IDR_NALU).unwrap();
+                if all_sync {
+                    frame_info.frame_type = FrameType::KeyFrame;
+                }
+            }
+            file.write_frame(frame).unwrap();
+            stream.write_frame(frame).unwrap();
+        }
+        file.finish().unwrap();
+        stream.finish().unwrap();
+        let movie = fast_start_movie(flat.into_inner(), false);
+        let boxes = extract_top_level_boxes(&movie);
+        let moov = MovieBox::decode_exact(boxes[1].1.clone()).unwrap();
+        assert_eq!(moov.tracks[0].mdia.minf.stbl.stss.is_none(), all_sync);
+        for bytes in [movie, fragments] {
+            let mut file =
+                Mp4Demuxer::open(Cursor::new(&bytes), Mp4DemuxConfig::default()).unwrap();
+            let mut pipe =
+                Fmp4StreamDemuxer::open(NoSeek(&bytes[..]), Mp4DemuxConfig::default()).unwrap();
+            let mut count = 0;
+            while let Some(frame) = file.next_frame().unwrap() {
+                let streamed = pipe.next_frame().unwrap().unwrap();
+                if matches!(frame, MediaFrame::Video { .. }) {
+                    count += 1;
+                    for output in [frame, streamed] {
+                        assert!(matches!(output, MediaFrame::Video { .. }));
+                        assert!(!output.is_video_key_frame());
+                    }
+                }
+            }
+            assert_eq!(count, 4);
+            assert!(pipe.next_frame().unwrap().is_none());
+        }
+    }
+}
+
+#[test]
+fn fast_start_pipe_and_file_emit_identical_interleaved_sample_clocks() {
+    let data = flat_movie(true, false);
+    let mut seekable = Mp4Demuxer::open(Cursor::new(&data), Mp4DemuxConfig::default()).unwrap();
+    let mut pipe = Fmp4StreamDemuxer::open(NoSeek(&data[..]), Mp4DemuxConfig::default()).unwrap();
+    assert!(!pipe.file_info().is_fragmented);
+    assert!(pipe.bytes_read() < data.len() as u64);
+    let mut counts = (0, 0);
+    while let Some(expected) = seekable.next_frame().unwrap() {
+        let actual = pipe.next_frame().unwrap().unwrap();
+        assert_eq!(
+            std::mem::discriminant(&actual),
+            std::mem::discriminant(&expected)
+        );
+        assert_eq!(
+            actual.get_presentation_timestamp_ns(),
+            expected.get_presentation_timestamp_ns()
+        );
+        assert_eq!(
+            actual.get_decode_timestamp_ns(),
+            expected.get_decode_timestamp_ns()
+        );
+        assert_eq!(actual.is_video_key_frame(), expected.is_video_key_frame());
+        match (actual, expected) {
+            (MediaFrame::Audio { payload, .. }, MediaFrame::Audio { payload: other, .. }) => {
+                counts.1 += 1;
+                assert_eq!(payload, other);
+            }
+            (MediaFrame::Video { payload, .. }, MediaFrame::Video { payload: other, .. }) => {
+                counts.0 += 1;
+                assert_eq!(payload.bytes_cnt(0), other.bytes_cnt(0));
+            }
+            _ => {}
+        }
+    }
+    assert_eq!(counts, (4, 4));
+    assert!(pipe.next_frame().unwrap().is_none());
+    assert_eq!(pipe.bytes_read(), data.len() as u64);
+}
+
+#[test]
+fn late_moov_and_backward_chunks_need_seeking_but_truncation_is_a_data_error() {
+    use mp4_adapter::errors::Mp4AdapterError;
+    for (fast, reverse, expected) in [
+        (false, false, "media_before_moov"),
+        (true, true, "backward_sample"),
+    ] {
+        let data = flat_movie(fast, reverse);
+        assert!(matches!(
+            Fmp4StreamDemuxer::open(NoSeek(&data[..]), Default::default()),
+            Err(Mp4AdapterError::SeekRequired { layout }) if layout == expected
+        ));
+    }
+    let mut data = flat_movie(true, false);
+    data.pop();
+    let mut pipe = Fmp4StreamDemuxer::open(NoSeek(&data[..]), Default::default()).unwrap();
+    let err = loop {
+        match pipe.next_frame() {
+            Ok(Some(_)) => {}
+            Ok(None) => panic!("the last sample was truncated"),
+            Err(e) => break e,
+        }
+    };
+    assert!(matches!(err, Mp4AdapterError::Io(e) if e.kind() == std::io::ErrorKind::UnexpectedEof));
+}
+
 #[test]
 fn mux_and_demux_standard_mp4_h264_bframes_and_opus_roundtrip() {
     let frames = build_h264_and_opus_test_frames();
@@ -68,6 +358,25 @@ fn mux_and_demux_fmp4_non_seekable_roundtrip() {
     assert_eq!(stats.audio_frames, 4);
     assert_eq!(stats.fragments_written, 2);
     assert!(!out.is_empty());
+
+    // mvex is sufficient for immediate selection on a live pipe. Opening
+    // must not need a moof or a probe for EOF.
+    let init_len = extract_top_level_boxes(&out)
+        .into_iter()
+        .take_while(|(kind, _)| *kind != FourCC::MOOF)
+        .map(|(kind, data)| encode_raw_box(kind, &data).unwrap().len())
+        .sum::<usize>();
+    let init = Fmp4StreamDemuxer::open(
+        NoSeek(&out[..init_len]),
+        Mp4DemuxConfig {
+            audio_track_id: Some(2),
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    assert!(init.file_info().is_fragmented);
+    assert_eq!(init.file_info().audio_track_id, Some(2));
+    assert_eq!(init.bytes_read(), init_len as u64);
 
     // Stream demuxer over sequential non-seekable reader.
     let mut stream_demuxer =

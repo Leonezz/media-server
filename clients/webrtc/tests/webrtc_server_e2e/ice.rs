@@ -201,6 +201,13 @@ pub(super) async fn turn_relay_and_tcp() {
         let play_report = player.join().await;
         assert!(pub_report.frames_published > 0 && pub_report.bytes_sent > 0);
         assert!(play_report.frames_delivered > 0 && play_report.bytes_received > 0);
+        assert_eq!(play_report.ice_restarts, 1);
+        for report in [pub_report, play_report] {
+            let pair = report.selected_ice_pair.expect("TURN pair");
+            assert_eq!(pair.transport, "turn-udp");
+            assert_eq!(pair.local_type, "relay");
+            assert!(pair.nominated);
+        }
 
         let play_events = play_tap.snapshot();
         assert!(
@@ -271,6 +278,11 @@ pub(super) async fn turn_relay_and_tcp() {
         let play_report = player.join().await;
         assert!(pub_report.frames_published > 0 && pub_report.bytes_sent > 0);
         assert!(play_report.frames_delivered > 0 && play_report.bytes_received > 0);
+        for report in [pub_report, play_report] {
+            let pair = report.selected_ice_pair.expect("ICE-TCP pair");
+            assert_eq!(pair.transport, "tcp");
+            assert!(pair.nominated);
+        }
 
         let play_events = play_tap.snapshot();
         assert!(play_events.iter().any(|(_, ev)| matches!(

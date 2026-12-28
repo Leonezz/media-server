@@ -72,12 +72,12 @@ async fn test_rtsp_tcp_interleaved_fua_lineage_e2e() {
     let pub_report = finish(pub_handle).await;
     let play_report = finish(play_handle).await;
     for report in [&pub_report, &play_report] {
-        assert_eq!(report.negotiated_transports.len(), 2);
+        assert_eq!(report.tracks.len(), 2);
         assert!(
             report
-                .negotiated_transports
+                .tracks
                 .iter()
-                .all(|t| matches!(t, RtspNegotiatedTransport::TcpInterleaved { .. }))
+                .all(|t| matches!(t.transport, RtspNegotiatedTransport::TcpInterleaved { .. }))
         );
     }
     assert!(pub_report.frames_published >= 5);
@@ -187,6 +187,97 @@ fn assert_interleaved_tap(label: &str, expected_sdp_kind: &str, tap: &MemoryTap)
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn rtsp_replay_keeps_source_av_phase_on_interleaved_and_udp() {
+    use client_utils::sink::ClientControl;
+    use stream_center::{
+        events::{PublishRequest, SubscribeRequest},
+        gop::MediaFrame,
+        stream_source::{PlayProtocol, PublishProtocol},
+    };
+    use stream_types::StreamIdentifier;
+    use tokio::sync::mpsc;
+
+    const PHASE_NS: u64 = 13_500_000;
+    let env = TestRtspEnv::start().await;
+    let id = StreamIdentifier::new("live".into(), "rtsp-phase".into()).unwrap();
+    let publisher = env
+        .sc_tx
+        .publish(PublishRequest::new(PublishProtocol::RTMP, id.clone()))
+        .await
+        .unwrap();
+    let mut witness = env
+        .sc_tx
+        .subscribe(SubscribeRequest::current(
+            PlayProtocol::RTMP,
+            id,
+            Default::default(),
+        ))
+        .await
+        .unwrap();
+    let mut frames = build_codec_opus_sequence(VideoCodecCommon::VP8);
+    frames.truncate(4);
+    let audio = frames.last_mut().unwrap();
+    assert!(matches!(audio, MediaFrame::Audio { .. }));
+    audio.set_presentation_timestamp_ns(PHASE_NS);
+    audio.set_decode_timestamp_ns(PHASE_NS);
+    for frame in frames {
+        publisher.send(frame).await.unwrap();
+    }
+    // Wait for the whole, single cached GOP. There will be no more live
+    // packets to mask a lost prefix or manufacture timing from arrival.
+    tokio::time::timeout(Duration::from_secs(4), async {
+        loop {
+            if let MediaFrame::Audio { .. } = witness.recv().await.unwrap().unwrap() {
+                break;
+            }
+        }
+    })
+    .await
+    .expect("source GOP was not committed");
+    witness.close().await.unwrap();
+
+    for transport in [
+        RtspTransportPreference::TcpInterleaved,
+        RtspTransportPreference::UdpUnicast,
+    ] {
+        let (stop, controls) = mpsc::channel(1);
+        let (mut rx, task) = start_player(
+            &format!("rtsp://{}/live/rtsp-phase", env.addr),
+            RtspClient::new(RtspClientConfig {
+                engine: RtspClientEngineConfig {
+                    transport,
+                    ..Default::default()
+                },
+                ..Default::default()
+            }),
+            Some(controls),
+        );
+        let (mut video, mut audio) = (None, None);
+        tokio::time::timeout(Duration::from_secs(4), async {
+            while video.is_none() || audio.is_none() {
+                let item = rx.next().await.expect("truncated RTSP replay");
+                let time = item.frame.get_presentation_timestamp_ns();
+                match item.frame {
+                    MediaFrame::Video { .. } => video = Some(time),
+                    MediaFrame::Audio { .. } => audio = Some(time),
+                    _ => {}
+                }
+            }
+        })
+        .await
+        .expect("RTSP replay timed out");
+        assert_eq!(video, Some(0), "{transport:?}");
+        assert!(
+            audio.unwrap().abs_diff(PHASE_NS) <= 16_000,
+            "{transport:?}: {audio:?}"
+        );
+        stop.send(ClientControl::Stop).await.unwrap();
+        finish(task).await;
+    }
+    publisher.close().await.unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn test_rtsp_udp_unicast_multicodec_e2e() {
     let env = TestRtspEnv::start().await;
     let udp_cfg = RtspClientConfig {
@@ -206,12 +297,21 @@ async fn test_rtsp_udp_unicast_multicodec_e2e() {
         let url = format!("rtsp://{}/live/{slug}", env.addr);
         let play_tap = MemoryTap::new();
 
-        let (pub_tx, pub_handle) = start_publisher(&url, RtspClient::new(udp_cfg.clone()), None);
+        let (pub_tx, mut pub_handle) =
+            start_publisher(&url, RtspClient::new(udp_cfg.clone()), None);
         let mut seq = build_codec_opus_sequence(codec);
         let heartbeat_pair = seq.split_off(4);
         send_frames(&pub_tx, seq).await;
-        env.wait_for(slug, both_tracks).await;
-        let (mut play_rx, play_handle) = start_player(
+        tokio::select! {
+            () = env.wait_for(slug, both_tracks) => {}
+            publication = &mut pub_handle => {
+                let report = publication.expect("RTSP publisher task panicked").unwrap_or_else(|err| {
+                    panic!("UDP publisher for {codec:?} failed: {}", yams_diagnostics::DiagnosticReport::capture(&err))
+                });
+                panic!("UDP publisher for {codec:?} ended before track configuration, RTP packets={}, frames={}", report.rtp_packets_sent, report.frames_published);
+            }
+        }
+        let (mut play_rx, mut play_handle) = start_player(
             &url,
             RtspClient::new(udp_cfg.clone()).with_tap(play_tap.clone()),
             None,
@@ -231,17 +331,30 @@ async fn test_rtsp_udp_unicast_multicodec_e2e() {
             }
         };
         tokio::select! {
-            () = wait_for_video_and_opus(&mut play_rx, codec) => {}
+            () = wait_for_video_and_opus(&mut play_rx, codec, &mut play_handle) => {}
             _ = pump => unreachable!(),
         }
         drop(pub_tx);
-        for report in [finish(pub_handle).await, finish(play_handle).await] {
-            assert_eq!(report.negotiated_transports.len(), 2, "codec={codec:?}");
+        let publish = finish(pub_handle).await;
+        let playback = finish(play_handle).await;
+        assert!(publish.play_started_ms.is_none());
+        assert!(publish.tracks.iter().all(|t| !t.transport.rtcp_mux()));
+        assert!(playback.play_started_ms.is_some());
+        assert!(playback.udp_fallback.is_none());
+        for track in &playback.tracks {
+            assert!(track.transport.rtcp_mux());
+            let p = track.progress;
+            assert!(p.first_datagram_ms.is_some() && p.first_rtp_ms.is_some());
+            assert!(p.rtp_packets_accepted > 0 && p.rtp_packets_accepted <= p.rtp_packets_received);
+            assert!(p.first_sample_ms.is_some() && p.first_random_access_ms.is_some());
+        }
+        for report in [publish, playback] {
+            assert_eq!(report.tracks.len(), 2, "codec={codec:?}");
             assert!(
                 report
-                    .negotiated_transports
+                    .tracks
                     .iter()
-                    .all(|t| matches!(t, RtspNegotiatedTransport::UdpUnicast { .. })),
+                    .all(|t| matches!(t.transport, RtspNegotiatedTransport::UdpUnicast { .. })),
                 "codec={codec:?}"
             );
         }
@@ -272,13 +385,12 @@ async fn recording_cancellation_during_first_batch_does_not_submit_the_rest_of_a
     use codec_common::video::VideoFrameUnit;
     use media_core::MediaFrame;
     use rtsp_client::errors::RtspClientError;
-    use tokio_util::sync::CancellationToken;
 
-    struct CancelOnRtp {
-        cancel: CancellationToken,
-        rtp_sent: Arc<AtomicUsize>,
+    struct InterruptOnFirstRtp<F> {
+        packetized: Arc<AtomicUsize>,
+        interrupt: F,
     }
-    impl WireTap for CancelOnRtp {
+    impl<F: FnMut() + Send + 'static> WireTap for InterruptOnFirstRtp<F> {
         const ENABLED: bool = true;
 
         fn on_event(&mut self, _: std::time::Instant, event: TapEvent) {
@@ -289,27 +401,9 @@ async fn recording_cancellation_during_first_batch_does_not_submit_the_rest_of_a
                     kind: TapTransportKind::Rtp { .. },
                     ..
                 }
-            ) {
-                self.rtp_sent.fetch_add(1, Ordering::Relaxed);
-                self.cancel.cancel();
-            }
-        }
-    }
-
-    struct StopControlOnRtp(tokio::sync::mpsc::Sender<ClientControl>);
-    impl WireTap for StopControlOnRtp {
-        const ENABLED: bool = true;
-
-        fn on_event(&mut self, _: std::time::Instant, event: TapEvent) {
-            if matches!(
-                event,
-                TapEvent::TransportUnit {
-                    direction: TapDir::Tx,
-                    kind: TapTransportKind::Rtp { .. },
-                    ..
-                }
-            ) {
-                let _ = self.0.try_send(ClientControl::Stop);
+            ) && self.packetized.fetch_add(1, Ordering::Relaxed) == 0
+            {
+                (self.interrupt)();
             }
         }
     }
@@ -330,10 +424,11 @@ async fn recording_cancellation_during_first_batch_does_not_submit_the_rest_of_a
     // Hard CancellationToken cancellation returns Err(Cancelled) after the first 32-packet batch.
     let url = format!("rtsp://{}/live/cancel-batch", env.addr);
     let config = RtspClientConfig::default();
-    let rtp_sent = Arc::new(AtomicUsize::new(0));
-    let tap = CancelOnRtp {
-        cancel: config.session.cancellation.clone(),
-        rtp_sent: rtp_sent.clone(),
+    let packetized = Arc::new(AtomicUsize::new(0));
+    let cancel = config.session.cancellation.clone();
+    let tap = InterruptOnFirstRtp {
+        packetized: packetized.clone(),
+        interrupt: move || cancel.cancel(),
     };
     let (tx, task) = start_publisher(&url, RtspClient::new(config).with_tap(tap), None);
     send_frames(&tx, seq.clone()).await;
@@ -346,19 +441,23 @@ async fn recording_cancellation_during_first_batch_does_not_submit_the_rest_of_a
         err,
         RtspClientError::ClientUtils(ClientUtilsError::Cancelled)
     ));
-    assert_eq!(rtp_sent.load(Ordering::Relaxed), 32);
+    assert_eq!(packetized.load(Ordering::Relaxed), 32);
 
-    // Requested ClientControl::Stop also stops after the first 32-packet batch and returns Ok(report).
+    // WireTap runs during packetization. A queued Stop must win before
+    // the first transport write. The separate session test triggers Stop
+    // after TCP has accepted the 32nd packet and checks the final SR.
     let url = format!("rtsp://{}/live/stop-batch", env.addr);
     let (ctrl_tx, ctrl_rx) = tokio::sync::mpsc::channel(1);
-    let (tx, task) = start_publisher(
-        &url,
-        RtspClient::default().with_tap(StopControlOnRtp(ctrl_tx)),
-        Some(ctrl_rx),
-    );
+    let packetized = Arc::new(AtomicUsize::new(0));
+    let tap = InterruptOnFirstRtp {
+        packetized: packetized.clone(),
+        interrupt: move || ctrl_tx.try_send(ClientControl::Stop).unwrap(),
+    };
+    let (tx, task) = start_publisher(&url, RtspClient::default().with_tap(tap), Some(ctrl_rx));
     send_frames(&tx, seq.clone()).await;
     let report = finish(task).await;
-    assert_eq!(report.rtp_packets_sent, 32);
+    assert_eq!(packetized.load(Ordering::Relaxed), 32);
+    assert_eq!(report.rtp_packets_sent, 0);
     assert_eq!(report.frames_published, 0);
 
     // A normal source EOF, by contrast, must wait for all remaining batches.
@@ -426,7 +525,7 @@ async fn fragmented_mp4_audio_hint_keeps_announce_open_for_delayed_mp3() {
     .unwrap();
     env.wait_for("mixed_hint", both_tracks).await;
     drop(tx);
-    assert_eq!(finish(task).await.negotiated_transports.len(), 2);
+    assert_eq!(finish(task).await.tracks.len(), 2);
 }
 
 #[tokio::test]

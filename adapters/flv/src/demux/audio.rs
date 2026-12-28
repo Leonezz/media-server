@@ -63,7 +63,10 @@ impl FlvDemuxState {
         if info.is_enhanced_rtmp
             && info.is_sequence_header()
             && payload.is_empty()
-            && matches!(info.codec_id, AudioCodecCommon::MP3 | AudioCodecCommon::AC3)
+            && matches!(
+                info.codec_id,
+                AudioCodecCommon::MP3 | AudioCodecCommon::AC3 | AudioCodecCommon::EAC3
+            )
         {
             self.audio_track = Some(track_id);
             self.inband_audio = None;
@@ -78,7 +81,10 @@ impl FlvDemuxState {
             return Ok(SmallVec::new());
         }
         if info.packet_type == AudioPacketType::MultichannelConfig {
-            if matches!(info.codec_id, AudioCodecCommon::AC3 | AudioCodecCommon::MP3) {
+            if matches!(
+                info.codec_id,
+                AudioCodecCommon::AC3 | AudioCodecCommon::EAC3 | AudioCodecCommon::MP3
+            ) {
                 let parsed = AudioMultichannelConfig::decode_exact(payload)?;
                 self.channel_declaration = Some(ChannelDeclaration {
                     codec: info.codec_id,
@@ -92,7 +98,10 @@ impl FlvDemuxState {
         }
         if matches!(
             info.codec_id,
-            AudioCodecCommon::AC3 | AudioCodecCommon::MP3 | AudioCodecCommon::MP38KHZ
+            AudioCodecCommon::AC3
+                | AudioCodecCommon::EAC3
+                | AudioCodecCommon::MP3
+                | AudioCodecCommon::MP38KHZ
         ) {
             if info.packet_type != AudioPacketType::CodedFrames {
                 return Err(FlvAdapterError::UnsupportedAudioConfig(info.codec_id));
@@ -207,46 +216,38 @@ impl FlvDemuxState {
         let mut candidate: Option<AudioConfig> = None;
         let mut elapsed_samples = 0_u64;
         for index in 0..Self::MAX_AUDIO_FRAMES_PER_TAG {
-            let (config, rest) = AudioConfig::from_inband_prefix(codec, payload.clone()).ctx(
-                FlvAdapterError::DecodeAudioConfig,
-                |err| {
-                    frame!(
-                        "flv.decode_audio_frame",
-                        index,
-                        timestamp_nano,
-                        codec = codec.get_codec_name(),
-                        remaining_bytes = payload.len()
-                    )
-                    .with_reason(err.diagnostic())
-                },
-            )?;
+            let (config, samples, rest) = AudioConfig::from_inband_prefix(codec, payload.clone())
+                .ctx(FlvAdapterError::DecodeAudioConfig, |err| {
+                frame!(
+                    "flv.decode_audio_frame",
+                    index,
+                    timestamp_nano,
+                    codec = codec.get_codec_name(),
+                    remaining_bytes = payload.len()
+                )
+                .with_reason(err.diagnostic())
+            })?;
             let format = config.audio_format()?;
             let rate = u64::from(format.sample_rate.as_hz());
+            // Preserve AC-3 bit-rate changes signaled in dac3, while allowing
+            // a variable E-AC-3 packet rate under the same decoder setup.
+            let changed = |prev: &AudioConfig| {
+                !prev.same_decoder_config(&config) || !prev.matches_inband(&config)
+            };
             if (declared == AudioCodecCommon::MP38KHZ && rate != 8_000)
-                || candidate
-                    .as_ref()
-                    .is_some_and(|prev| !prev.same_stream_config(&config))
+                || candidate.as_ref().is_some_and(changed)
                 || self
                     .channel_declaration
                     .is_some_and(|c| !c.matches(&config, format))
             {
                 return Err(FlvAdapterError::AudioConfigMismatch(declared));
             }
-            if index == 0
-                && self
-                    .inband_audio
-                    .as_ref()
-                    .is_none_or(|prev| !prev.same_stream_config(&config))
-            {
+            if index == 0 && self.inband_audio.as_ref().is_none_or(changed) {
                 out.push(MediaFrame::audio_config(timestamp_nano, config.clone())?);
             }
             // A tag holds at most 256 frames of 1536 samples at >= 8 kHz.
             let offset = elapsed_samples * 1_000_000_000 / rate;
-            elapsed_samples += u64::from(
-                config
-                    .fixed_frame_samples()
-                    .ok_or(FlvAdapterError::UnsupportedAudioCodec(codec))?,
-            );
+            elapsed_samples += u64::from(samples);
             let mut info = AudioFrameInfo::new(
                 codec,
                 codec_common::FrameType::CodedFrames,
@@ -344,6 +345,19 @@ impl ChannelDeclaration {
         let stereo = mask::FRONT_LEFT | mask::FRONT_RIGHT;
         let center = mask::FRONT_CENTER;
         let sides = mask::SIDE_LEFT | mask::SIDE_RIGHT;
+        let ac3_mask = |acmod, lfe| {
+            let main = match acmod {
+                0 | 2 => stereo,
+                1 => center,
+                3 => stereo | center,
+                4 => stereo | mask::BACK_CENTER,
+                5 => stereo | center | mask::BACK_CENTER,
+                6 => stereo | sides,
+                7 => stereo | center | sides,
+                _ => unreachable!("validated acmod"),
+            };
+            main | if lfe { mask::LOW_FREQUENCY1 } else { 0 }
+        };
         let expected = match config {
             AudioConfig::Mp3(mp3) => {
                 if mp3.channels() == 1 {
@@ -352,19 +366,8 @@ impl ChannelDeclaration {
                     stereo
                 }
             }
-            AudioConfig::Ac3(ac3) => {
-                let main = match ac3.acmod() {
-                    0 | 2 => stereo,
-                    1 => center,
-                    3 => stereo | center,
-                    4 => stereo | mask::BACK_CENTER,
-                    5 => stereo | center | mask::BACK_CENTER,
-                    6 => stereo | sides,
-                    7 => stereo | center | sides,
-                    _ => return false,
-                };
-                main | if ac3.lfeon() { mask::LOW_FREQUENCY1 } else { 0 }
-            }
+            AudioConfig::Ac3(ac3) => ac3_mask(ac3.acmod(), ac3.lfeon()),
+            AudioConfig::Eac3(ec3) => ac3_mask(ec3.primary().acmod(), ec3.primary().lfeon),
             _ => return false,
         };
         // FFmpeg labels the same AC-3 surround pair as either back (5.1)

@@ -87,14 +87,6 @@ fn is_recoverable_packet_error(err: &SrtProtoError) -> bool {
     )
 }
 
-async fn resolve_target(host: &str, port: u16) -> SrtClientResult<SocketAddr> {
-    client_utils::resolve::datagram_peer(host, port)
-        .await?
-        .ok_or(SrtClientError::InvalidTarget(
-            "hostname resolved to no addresses",
-        ))
-}
-
 // Preserve the actual datagram for data and ordinary control packets. Only
 // handshake and key material need a sanitized rendering before capture.
 fn scrub_packet_for_tap(
@@ -250,7 +242,11 @@ async fn open_session<T: WireTap>(
     tap: &mut T,
     tap_seq: &mut TapSequencer,
 ) -> SrtClientResult<EstablishedSession> {
-    let resolved = resolve_target(&target.host, target.port).await?;
+    let resolved = client_utils::resolve::datagram_peer(&target.host, target.port)
+        .await?
+        .ok_or(SrtClientError::InvalidTarget(
+            "hostname resolved to no addresses",
+        ))?;
     let local_socket_id = csprng_socket_id()?;
     let initial_seq = csprng_initial_seq()?;
     let now = Instant::now();

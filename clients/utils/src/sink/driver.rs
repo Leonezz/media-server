@@ -1,4 +1,4 @@
-use super::{FrameSink, SequencedMediaFrame};
+use super::{FrameSink, PlaybackTracks, SequencedMediaFrame};
 use crate::{
     errors::{ClientUtilsError, ClientUtilsResult},
     tap::{NoopTap, TapDeliveryStep, TapEvent, TapQosEvent, WireTap},
@@ -12,6 +12,7 @@ use std::{
     task::{Context, Poll},
     time::Instant,
 };
+use tokio::sync::watch;
 use tokio_util::sync::CancellationToken;
 use yams_diagnostics::log_failure;
 
@@ -192,6 +193,11 @@ impl<T: WireTap> Drop for DeliveryTrace<T> {
     }
 }
 
+struct PendingFlush {
+    due: Instant,
+    video_seq: Option<u64>,
+}
+
 /// Keep the sole in-flight operation in the Sink. Dropping progress() only
 /// cancels the wait. Never submit an item twice after start_send succeeds.
 pub struct DeliveryDriver<S, T: WireTap = NoopTap> {
@@ -199,8 +205,10 @@ pub struct DeliveryDriver<S, T: WireTap = NoopTap> {
     sink: S,
     queue: Queue,
     policy: DeliveryPolicy,
+    track_selection: Option<watch::Sender<Option<PlaybackTracks>>>,
     ready_due: Option<Instant>,
-    flush_due: Option<Instant>,
+    flush: Option<PendingFlush>,
+    delivered_video_seq: Option<u64>,
     feedback: bool,
     submitted: u64,
     delivered: u64,
@@ -250,14 +258,34 @@ impl<S: FrameSink, T: WireTap> DeliveryDriver<S, T> {
             sink,
             queue,
             policy,
+            track_selection: None,
             ready_due: None,
-            flush_due: None,
+            flush: None,
+            delivered_video_seq: None,
             feedback: false,
             submitted: 0,
             delivered: 0,
             terminated: false,
         })
     }
+    /// Publish the actual negotiated track selection before the first sample.
+    /// The constructor's video preference is not evidence of a selected track.
+    pub fn with_track_selection(
+        mut self,
+        selection: Option<watch::Sender<Option<PlaybackTracks>>>,
+    ) -> Self {
+        self.track_selection = selection;
+        self
+    }
+
+    /// A transport retry before media invalidates the previous selection.
+    pub fn set_playback_tracks(&mut self, tracks: Option<PlaybackTracks>) {
+        if let Some(selection) = &self.track_selection {
+            selection.send_replace(tracks);
+        }
+        self.set_video_track(tracks.is_some_and(|tracks| tracks.video));
+    }
+
     /// Start the first-keyframe deadline only for a confirmed active track.
     /// Repeated announcements never extend an outstanding deadline.
     pub fn set_video_track(&mut self, active: bool) {
@@ -272,6 +300,23 @@ impl<S: FrameSink, T: WireTap> DeliveryDriver<S, T> {
             let waiting = q.waiting_for_keyframe();
             q.require_video_keyframe(tokio::time::Instant::now().into_std());
             self.feedback = q.waiting_for_keyframe() && (!waiting || self.feedback);
+        }
+    }
+
+    /// Layer whose references are subject to live decoder recovery.
+    pub fn active_video_layer(&self) -> Option<&str> {
+        match &self.queue {
+            Queue::Live(q) => q.active_video_layer(),
+            Queue::Ordered { .. } => None,
+        }
+    }
+
+    /// A replacement sender cannot have received its predecessor's feedback.
+    /// Re-arm one request without extending an existing recovery deadline.
+    pub fn on_video_source_changed(&mut self) {
+        if let Queue::Live(q) = &mut self.queue {
+            q.require_video_keyframe(tokio::time::Instant::now().into_std());
+            self.feedback = q.waiting_for_keyframe();
         }
     }
 
@@ -347,12 +392,21 @@ impl<S: FrameSink, T: WireTap> DeliveryDriver<S, T> {
     pub fn delivered(&self) -> u64 {
         self.delivered
     }
+    /// Source sequence of the last coded video frame successfully flushed.
+    /// Neither a sequence header nor an in-flight write advances this cursor.
+    pub fn delivered_video_seq(&self) -> Option<u64> {
+        self.delivered_video_seq
+    }
+
     // Both the normal progress path and non-blocking stop observe this same
     // flush. Pending keeps its original deadline and frame identity.
     fn poll_flush(&mut self, cx: &mut Context<'_>) -> Poll<ClientUtilsResult<()>> {
         match std::task::ready!(Pin::new(&mut self.sink).poll_flush(cx)) {
             Ok(()) => {
-                self.flush_due = None;
+                let flush = self.flush.take().expect("a write was pending");
+                if let Some(seq) = flush.video_seq {
+                    self.delivered_video_seq = Some(seq);
+                }
                 self.delivered += 1;
                 self.trace.settle(TapDeliveryStep::Flushed);
                 Poll::Ready(Ok(()))
@@ -370,7 +424,7 @@ impl<S: FrameSink, T: WireTap> DeliveryDriver<S, T> {
     /// succeeds (`delivered` increments by 1), or when the consumer closed (`SinkClosed`). Any
     /// other terminal `FrameSink` error is propagated so `Stop` never masks an I/O failure.
     pub fn flush_ready(&mut self) -> ClientUtilsResult<()> {
-        if self.terminated || self.flush_due.is_none() {
+        if self.terminated || self.flush.is_none() {
             return Ok(());
         }
         let mut cx = Context::from_waker(std::task::Waker::noop());
@@ -411,7 +465,7 @@ impl<S: FrameSink, T: WireTap> DeliveryDriver<S, T> {
         self.terminated
     }
     pub fn is_idle(&self) -> bool {
-        self.empty() && self.flush_due.is_none()
+        self.empty() && self.flush.is_none()
     }
     fn empty(&self) -> bool {
         match &self.queue {
@@ -429,12 +483,12 @@ impl<S: FrameSink, T: WireTap> DeliveryDriver<S, T> {
         queued
             .into_iter()
             .chain(self.ready_due)
-            .chain(self.flush_due)
+            .chain(self.flush.as_ref().map(|flush| flush.due))
             .min()
     }
     fn poll_sink(&mut self, cx: &mut Context<'_>) -> Poll<ClientUtilsResult<DeliveryProgress>> {
         let now = tokio::time::Instant::now().into_std();
-        if self.flush_due.is_some_and(|due| due <= now) {
+        if self.flush.as_ref().is_some_and(|flush| flush.due <= now) {
             self.trace.settle(TapDeliveryStep::FlushTimedOut);
             return Poll::Ready(Err(ClientUtilsError::DeliveryTimeout));
         }
@@ -450,7 +504,7 @@ impl<S: FrameSink, T: WireTap> DeliveryDriver<S, T> {
         if std::mem::take(&mut self.feedback) {
             return Poll::Ready(Ok(DeliveryProgress::RequestKeyframe));
         }
-        if self.flush_due.is_some() {
+        if self.flush.is_some() {
             std::task::ready!(self.poll_flush(cx))?;
             return Poll::Ready(Ok(DeliveryProgress::Advanced));
         }
@@ -468,20 +522,23 @@ impl<S: FrameSink, T: WireTap> DeliveryDriver<S, T> {
             }
         };
         let frame_seq = item.frame_seq;
+        let video_seq = item.frame.coded_video_timing().map(|_| frame_seq);
         if let Err(error) = Pin::new(&mut self.sink).start_send(item) {
             self.trace
                 .emit(frame_seq, None, TapDeliveryStep::SubmitFailed);
             return Poll::Ready(Err(error.into()));
         }
         self.submitted += 1;
-        self.flush_due = Some(
-            now + match self.policy {
-                DeliveryPolicy::Ordered { stall_timeout, .. } => stall_timeout,
-                DeliveryPolicy::Live {
-                    recovery_timeout, ..
-                } => recovery_timeout,
-            },
-        );
+        self.flush = Some(PendingFlush {
+            video_seq,
+            due: now
+                + match self.policy {
+                    DeliveryPolicy::Ordered { stall_timeout, .. } => stall_timeout,
+                    DeliveryPolicy::Live {
+                        recovery_timeout, ..
+                    } => recovery_timeout,
+                },
+        });
         self.trace.submitted(frame_seq, self.submitted);
         Poll::Ready(Ok(DeliveryProgress::Advanced))
     }
@@ -492,7 +549,7 @@ impl<S: FrameSink, T: WireTap> DeliveryDriver<S, T> {
         loop {
             // Keep the original readiness deadline across cancelled progress
             // futures. Waiting for capacity is part of an ordered sink stall.
-            if self.flush_due.is_none()
+            if self.flush.is_none()
                 && !self.empty()
                 && let DeliveryPolicy::Ordered { stall_timeout, .. } = self.policy
             {
@@ -638,6 +695,51 @@ mod tests {
     }
 
     #[tokio::test(start_paused = true)]
+    async fn playback_tracks_follow_confirmation_and_pre_media_fallback_in_both_modes() {
+        for policy in [DeliveryPolicy::live(), DeliveryPolicy::ordered()] {
+            let (sink, _frames) = crate::sink::frame_channel(1);
+            let (tx, mut first) = watch::channel(None);
+            let second = first.clone();
+            let mut driver = DeliveryDriver::new(sink, policy, true)
+                .unwrap()
+                .with_track_selection(Some(tx));
+            assert_eq!(*first.borrow(), None, "the request is provisional");
+            let both = Some(PlaybackTracks {
+                audio: true,
+                video: true,
+            });
+            for tracks in [
+                Some(PlaybackTracks {
+                    audio: false,
+                    video: true,
+                }),
+                None,
+                Some(PlaybackTracks {
+                    audio: true,
+                    video: false,
+                }),
+                None,
+                both,
+            ] {
+                driver.set_playback_tracks(tracks);
+                assert!(first.has_changed().unwrap());
+                assert_eq!(*first.borrow_and_update(), tracks);
+                assert_eq!(*second.borrow(), tracks);
+                let live_video = matches!(policy, DeliveryPolicy::Live { .. })
+                    && tracks.is_some_and(|tracks| tracks.video);
+                assert_eq!(driver.deadline().is_some(), live_video);
+            }
+            assert_eq!(driver.delivered(), 0);
+            drop(driver);
+            assert_eq!(
+                *first.borrow(),
+                both,
+                "a short source may finish before the worker reads"
+            );
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
     async fn silence_times_out_only_after_video_is_confirmed() {
         let (sink, _rx) = crate::sink::frame_channel(1);
         let policy = DeliveryPolicy::Live {
@@ -659,6 +761,37 @@ mod tests {
         ));
         assert!(driver.is_terminated());
         driver.drain(false).await.unwrap();
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn video_source_changes_rearm_feedback_without_extending_a_live_recovery_deadline() {
+        let (sink, _frames) = crate::sink::frame_channel(1);
+        let mut driver = DeliveryDriver::new(sink, DeliveryPolicy::live(), true).unwrap();
+        driver.set_video_track(true);
+        let deadline = driver.deadline().unwrap();
+        assert_eq!(
+            driver.progress().await.unwrap(),
+            DeliveryProgress::RequestKeyframe
+        );
+        for _ in 0..2 {
+            tokio::time::advance(Duration::from_millis(50)).await;
+            driver.require_video_keyframe();
+            assert_eq!(driver.deadline(), Some(deadline));
+            assert!(!driver.feedback, "same sender already received feedback");
+            driver.on_video_source_changed();
+            driver.require_video_keyframe();
+            assert_eq!(driver.deadline(), Some(deadline));
+            assert_eq!(
+                driver.progress().await.unwrap(),
+                DeliveryProgress::RequestKeyframe
+            );
+            assert!(!driver.feedback);
+        }
+        tokio::time::sleep_until(deadline.into()).await;
+        assert!(matches!(
+            driver.progress().await,
+            Err(ClientUtilsError::Delivery(DeliveryError::RecoveryTimeout))
+        ));
     }
 
     #[tokio::test(start_paused = true)]

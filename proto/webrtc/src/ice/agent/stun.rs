@@ -92,21 +92,48 @@ impl IceAgent {
             ) => {
                 // The former username has its own remote suffix during restart.
                 // On failure preserve the rejection from the current credentials.
-                if let Some((previous, deadline)) = &self.prev_local_creds
-                    && deadline.is_none_or(|d| now < d)
-                    && let Ok(valid) = validate_stun_request(
-                        raw,
-                        &build_short_term_policy(previous, None),
-                        false,
-                        ICE_KNOWN_REQUIRED_ATTRS,
-                    )
-                {
-                    return Ok((valid.message, previous.pwd.clone()));
-                }
-                Err(err)
+                self.previous_request(now, raw)
+                    .map(|(message, previous)| (message, previous.pwd.clone()))
+                    .ok_or(err)
             }
             Err(err) => Err(err),
         }
+    }
+
+    fn previous_request(&self, now: Instant, raw: &[u8]) -> Option<(StunMessage, &IceCredentials)> {
+        let (previous, deadline) = self.prev_local_creds.as_ref()?;
+        if deadline.is_some_and(|d| now >= d) {
+            return None;
+        }
+        let valid = validate_stun_request(
+            raw,
+            &build_short_term_policy(previous, None),
+            false,
+            ICE_KNOWN_REQUIRED_ATTRS,
+        )
+        .ok()?;
+        Some((valid.message, previous))
+    }
+
+    /// The old port no longer belongs to the current checklist. Reply to a
+    /// delayed authenticated check from that port without refreshing consent,
+    /// changing roles, reviving a candidate or completing a new transaction.
+    pub(crate) fn answer_previous_check(
+        &mut self,
+        now: Instant,
+        transport_id: TransportId,
+        src_addr: SocketAddr,
+        raw: &[u8],
+    ) -> IcePoll {
+        let mut poll = IcePoll::default();
+        if let Some((msg, previous)) = self.previous_request(now, raw)
+            && msg.message_class() == MessageClass::Request
+            && msg.message_method() == StunMethod::BINDING
+            && let Ok(bytes) = encode_binding_success(&msg, src_addr, Some(previous.pwd.as_bytes()))
+        {
+            self.emit_stun(now, transport_id, src_addr, bytes, &mut poll);
+        }
+        poll
     }
 
     fn handle_inbound_stun_request(
@@ -217,6 +244,12 @@ impl IceAgent {
         }
 
         let nominated_flag = msg.has_attr::<UseCandidate>() && self.role == IceRole::Controlled;
+        // A request accepted with the current credentials retires the
+        // previous ones in authenticate_request. A grace-period nomination
+        // can keep the route alive but cannot confirm the new generation.
+        if nominated_flag && self.prev_local_creds.is_none() {
+            self.generation_nominated = true;
+        }
         let should_select = match &self.selected_pair {
             None => true,
             Some(cur) if !cur.nominated => {

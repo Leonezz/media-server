@@ -5,6 +5,9 @@ impl From<&RtpMpeg4Fmtp> for String {
     fn from(value: &RtpMpeg4Fmtp) -> Self {
         let mut params = Vec::new();
 
+        if let Some(stream_type) = value.stream_type {
+            params.push(format!("streamType={}", u8::from(stream_type)));
+        }
         params.push(format!("profile-level-id={}", value.profile_level_id));
         if !value.config.is_empty() {
             params.push(format!(

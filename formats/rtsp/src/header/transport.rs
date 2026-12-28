@@ -391,11 +391,17 @@ impl fmt::Display for TransportHeader {
         if let Some(mikey) = &self.mikey {
             result.push(format!("MIKEY={}", mikey));
         }
-        if let Some(client_port) = &self.client_port {
-            result.push(format!("client_port={}-{}", client_port.0, client_port.1));
-        }
-        if let Some(server_port) = &self.server_port {
-            result.push(format!("server_port={}-{}", server_port.0, server_port.1));
+        for (key, ports) in [
+            ("client_port", self.client_port),
+            ("server_port", self.server_port),
+        ] {
+            if let Some((rtp, rtcp)) = ports {
+                result.push(if self.rtcp_mux && rtp == rtcp {
+                    format!("{key}={rtp}")
+                } else {
+                    format!("{key}={rtp}-{rtcp}")
+                });
+            }
         }
         if let Some(port) = &self.port {
             result.push(format!("port={}-{}", port.0, port.1));
@@ -424,6 +430,7 @@ impl wire_codec::TextInspect for TransportHeader {
     fn decode_text<'a, C: wire_codec::TextCursor<'a>>(cursor: &mut C) -> Result<Self, Self::Error> {
         let f = &Self::F;
         let mut result = Self::default();
+        let (mut single_client, mut single_server, mut has_extension) = (false, false, false);
         let params: Vec<&str> = cursor.remaining_str().split(';').collect();
         for param in params {
             let param = param.trim();
@@ -564,9 +571,15 @@ impl wire_codec::TextInspect for TransportHeader {
                             })?);
                     }
                 }
-                "RTCP-mux" => {
-                    result.rtcp_mux =
-                        cursor.try_map_str(f.rtcp_mux, k, |_| Ok::<_, RtspMessageError>(true))?;
+                key if key.eq_ignore_ascii_case("RTCP-mux") => {
+                    result.rtcp_mux = cursor.try_map_str(f.rtcp_mux, param, |raw| {
+                        if result.rtcp_mux || raw.contains('=') {
+                            return Err(RtspMessageError::InvalidRtspMessageFormat(
+                                "RTCP-mux must be a single valueless flag",
+                            ));
+                        }
+                        Ok(true)
+                    })?;
                 }
                 "setup" => {
                     result.setup = Some(cursor.try_map_str(f.setup, v, |raw| match raw {
@@ -615,6 +628,7 @@ impl wire_codec::TextInspect for TransportHeader {
                 }
                 "client_port" => {
                     cursor.try_map_str(f.client_port, v, |raw| {
+                        single_client = !raw.contains('-');
                         result.client_port =
                             Some(parse_number_range::<u16>(raw).map_err(|err| {
                                 RtspMessageError::InvalidInteger {
@@ -627,6 +641,7 @@ impl wire_codec::TextInspect for TransportHeader {
                 }
                 "server_port" => {
                     cursor.try_map_str(f.server_port, v, |raw| {
+                        single_server = !raw.contains('-');
                         result.server_port =
                             Some(parse_number_range::<u16>(raw).map_err(|err| {
                                 RtspMessageError::InvalidInteger {
@@ -637,12 +652,40 @@ impl wire_codec::TextInspect for TransportHeader {
                         Ok::<_, RtspMessageError>(())
                     })?;
                 }
-                _ => {
-                    // ignore
-                }
+                _ => has_extension = true,
             }
         }
 
+        // RFC 2326 §12.39 permits a single number for a unicast RTP/RTCP
+        // pair. Apply the conventional RFC 3550 §11 assignment only to a
+        // plain UDP offer/answer. A bare odd number would require changing
+        // the advertised RTP port, so leave it ambiguous for SETUP to reject.
+        // An explicit N-N is never shorthand for N-(N+1).
+        if !has_extension
+            && matches!(result.profile, Some(TransportProtocol::RtpAvpUdp))
+            && matches!(result.cast, Some(TransportCast::Unicast))
+            && !result.rtcp_mux
+            && result.interleaved.is_none()
+            && result.port.is_none()
+            && result.dest_addr.is_empty()
+            && result.src_addr.is_empty()
+            && result.setup.is_none()
+            && result.connection.is_none()
+            && result.mikey.is_none()
+        {
+            for (single, ports) in [
+                (single_client, &mut result.client_port),
+                (single_server, &mut result.server_port),
+            ] {
+                if single
+                    && let Some((rtp, rtcp)) = ports
+                    && *rtp != 0
+                    && (*rtp).is_multiple_of(2)
+                {
+                    *rtcp = *rtp + 1;
+                }
+            }
+        }
         Ok(result)
     }
 }
@@ -710,6 +753,57 @@ mod tests {
         assert_eq!(th.ssrc_list, vec![0xDEAD_BEEF]);
         assert!(matches!(th.mode.first(), Some(TransportMode::Record)));
         assert!(th.to_string().contains("ssrc=DEADBEEF"));
+    }
+
+    #[test]
+    fn only_plain_rtsp1_udp_unicast_can_infer_the_companion_port() {
+        use wire_codec::TextInspect;
+        let wire = "RTP/AVP;unicast;client_port=5000;server_port=65534";
+        for parsed in [
+            wire.parse::<TransportHeader>().unwrap(),
+            TransportHeader::inspect_text(wire).parsed.unwrap(),
+        ] {
+            assert_eq!(parsed.client_port, Some((5000, 5001)));
+            assert_eq!(parsed.server_port, Some((65534, 65535)));
+            assert!(!parsed.rtcp_mux);
+        }
+        for wire in [
+            "RTP/AVP;unicast;client_port=5000-5000",
+            "RTP/AVP;unicast;client_port=5000;RTCP-mux",
+            "RTP/AVP;multicast;client_port=5000;port=5000",
+            "RTP/AVP/TCP;unicast;client_port=5000",
+            "RTP/AVP;unicast;client_port=5000;ICE-ufrag=info",
+            "RTP/AVP;unicast;client_port=5000;dest_addr=192.0.2.1:5000",
+        ] {
+            let parsed = wire.parse::<TransportHeader>().unwrap();
+            assert_eq!(parsed.client_port, Some((5000, 5000)), "{wire}");
+        }
+        let odd: TransportHeader = "RTP/AVP;unicast;server_port=65535".parse().unwrap();
+        assert_eq!(odd.server_port, Some((65535, 65535)));
+    }
+
+    #[test]
+    fn rtcp_mux_flag_is_valueless_and_single_port_roundtrips() {
+        use wire_codec::TextInspect;
+        let wire = "RTP/AVP;unicast;rtcp-mux;client_port=5000;server_port=6000";
+        let parsed = wire.parse::<TransportHeader>().unwrap();
+        let report = TransportHeader::inspect_text(wire);
+        assert!(report.parsed.unwrap().rtcp_mux);
+        assert!(report.tree.find_by_path("rtcp_mux").is_some());
+        assert_eq!(parsed.client_port, Some((5000, 5000)));
+        assert_eq!(parsed.server_port, Some((6000, 6000)));
+        assert!(
+            parsed
+                .to_string()
+                .contains("RTCP-mux;client_port=5000;server_port=6000")
+        );
+        for value in ["RTCP-mux=0", "RTCP-mux=", "RTCP-mux;rtcp-mux"] {
+            let bad = format!("RTP/AVP;unicast;{value}");
+            assert!(bad.parse::<TransportHeader>().is_err());
+            let inspected = TransportHeader::inspect_text(&bad);
+            assert!(inspected.parsed.is_err());
+            assert!(inspected.tree.find_by_path("rtcp_mux").is_some());
+        }
     }
 
     #[test]

@@ -18,7 +18,7 @@ mod resolver;
 mod tunnel;
 pub use outbound::{WriteError, WriteQueue};
 pub use resolver::resolve_ice_servers;
-pub use tunnel::IceTunnelPool;
+pub use tunnel::{IceTunnelEvent, IceTunnelPool};
 
 #[derive(Clone)]
 pub struct BoundUdpSockets {

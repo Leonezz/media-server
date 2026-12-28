@@ -1,25 +1,57 @@
 //! One checked protocol choice determines the transport, the tap and the
 //! type of the byte stream. The supervisor owns stop, cancellation and EOF.
 use super::*;
+use analyzer_core::CaptureTransport;
 use analyzer_inputs::protocols;
 use moq_client::{client::MoqCertVerification, url::MoqTargetUrl};
+use moq_proto::underlay_engine::MoqUnderlayKind;
+use rtmp_client::url::RtmpTargetUrl;
 use rtsp_client::url::RtspTargetUrl;
 use std::pin::Pin;
 use webrtc_client::client::{WebRtcClient, WebRtcClientConfig};
 use webrtc_proto::types::IceServerConfig;
-use webrtc_transport::detect_default_candidate_ips;
 
 type CaptureTask = Pin<Box<dyn Future<Output = Result<(), CaptureFailure>> + Send>>;
 
 // Bind the validated endpoint to its driver before a feed or task exists.
 // The supervisor supplies only the resources owned by this capture.
-type PreparedPull = Box<dyn FnOnce(Pull) -> CaptureTask>;
+pub(super) struct PreparedPull {
+    pub transport: CaptureTransport,
+    pub start: Box<dyn FnOnce(Pull) -> CaptureTask>,
+}
 
-fn bind<T: 'static, F>(target: T, run: fn(T, Pull) -> F) -> PreparedPull
+fn bind<T: 'static, F>(
+    transport: CaptureTransport,
+    target: T,
+    run: fn(T, Pull) -> F,
+) -> PreparedPull
 where
     F: Future<Output = Result<(), CaptureFailure>> + Send + 'static,
 {
-    Box::new(move |pull| Box::pin(run(target, pull)))
+    PreparedPull {
+        transport,
+        start: Box::new(move |pull| Box::pin(run(target, pull))),
+    }
+}
+
+fn http<F>(url: Url, run: fn(Url, Pull) -> F) -> PreparedPull
+where
+    F: Future<Output = Result<(), CaptureFailure>> + Send + 'static,
+{
+    let transport = if url.scheme() == "https" {
+        CaptureTransport::Https
+    } else {
+        CaptureTransport::Http
+    };
+    bind(transport, url, run)
+}
+
+fn stream(tls: bool) -> CaptureTransport {
+    if tls {
+        CaptureTransport::Tls
+    } else {
+        CaptureTransport::Tcp
+    }
 }
 
 #[derive(Clone, Copy)]
@@ -55,58 +87,65 @@ pub(super) fn installed() -> &'static [Driver] {
 const DRIVERS: &[Driver] = &[
     Driver {
         protocol: protocols::HTTP_FLV,
-        prepare: |_, url| Ok(bind(url, http_flv)),
+        prepare: |_, url| Ok(http(url, http_flv)),
     },
     Driver {
         protocol: protocols::HTTP_FMP4,
-        prepare: |_, url| Ok(bind(url, http_fmp4)),
+        prepare: |_, url| Ok(http(url, http_fmp4)),
     },
     Driver {
         protocol: protocols::HTTP_TS,
-        prepare: |_, url| Ok(bind(url, http_ts)),
+        prepare: |_, url| Ok(http(url, http_ts)),
     },
     Driver {
         protocol: protocols::HLS,
-        prepare: |_, url| Ok(bind(url, hls)),
+        prepare: |_, url| Ok(http(url, hls)),
     },
     Driver {
         protocol: protocols::DASH,
-        prepare: |_, url| Ok(bind(url, dash)),
+        prepare: |_, url| Ok(http(url, dash)),
     },
     Driver {
         protocol: protocols::WHEP,
-        prepare: |raw, _| Ok(bind(raw, whep)),
+        prepare: |raw, _| Ok(bind(CaptureTransport::WebRtc, raw, whep)),
     },
     Driver {
         protocol: protocols::RTMP,
-        prepare: |raw, _| Ok(bind(raw, rtmp)),
+        prepare: |_, url| {
+            let target = RtmpTargetUrl::from_url(&url).at(LiveCaptureError::InvalidUrl)?;
+            Ok(bind(stream(target.is_tls), target, rtmp))
+        },
     },
     Driver {
         protocol: protocols::RTSP,
         prepare: |raw, _| {
             let target = RtspTargetUrl::parse(&raw).at(LiveCaptureError::InvalidUrl)?;
-            Ok(bind(target, rtsp))
+            Ok(bind(stream(target.is_tls()), target, rtsp))
         },
     },
     Driver {
         protocol: protocols::MOQ,
         prepare: |raw, _| {
             let target = MoqTargetUrl::parse(&raw).at(LiveCaptureError::InvalidUrl)?;
-            Ok(bind(target, moq))
+            let transport = match target.default_underlay() {
+                MoqUnderlayKind::RawQuic => CaptureTransport::RawQuic,
+                MoqUnderlayKind::WebTransport => CaptureTransport::WebTransport,
+            };
+            Ok(bind(transport, target, moq))
         },
     },
     Driver {
         protocol: protocols::SRT,
         prepare: |raw, _| {
             let target = srt_proto::SrtTargetUrl::parse(&raw).at(LiveCaptureError::InvalidUrl)?;
-            Ok(bind(target, srt))
+            Ok(bind(CaptureTransport::Udp, target, srt))
         },
     },
     Driver {
         protocol: protocols::RIST,
         prepare: |raw, _| {
             let target = rist_proto::RistTargetUrl::parse(&raw).at(LiveCaptureError::InvalidUrl)?;
-            Ok(bind(target, rist))
+            Ok(bind(CaptureTransport::Udp, target, rist))
         },
     },
 ];
@@ -237,7 +276,7 @@ async fn dash(parsed_url: Url, pull: Pull) -> Result<(), CaptureFailure> {
     )
 }
 
-async fn rtmp(url: String, pull: Pull) -> Result<(), CaptureFailure> {
+async fn rtmp(target: RtmpTargetUrl, pull: Pull) -> Result<(), CaptureFailure> {
     let Pull {
         strip,
         feed,
@@ -254,7 +293,7 @@ async fn rtmp(url: String, pull: Pull) -> Result<(), CaptureFailure> {
             ..Default::default()
         })
         .with_tap(tap)
-        .pull(&url, &mut sink, control)
+        .pull_target(target, &mut sink, control)
         .await,
         CaptureFailure::Rtmp,
         strip,
@@ -694,23 +733,10 @@ async fn whep(url: String, pull: Pull) -> Result<(), CaptureFailure> {
         control_rx,
         ..
     } = pull;
-    let mut candidate_ips = vec![std::net::IpAddr::from([127, 0, 0, 1])];
-    for ip in detect_default_candidate_ips() {
-        if !candidate_ips.contains(&ip) {
-            candidate_ips.push(ip);
-        }
-    }
-    let bind_address = if candidate_ips.len() > 1 {
-        std::net::IpAddr::from([0; 4])
-    } else {
-        std::net::IpAddr::from([127, 0, 0, 1])
-    };
     let mut sink = CaptureWriter(feed.clone());
     let tap = WhepCaptureTap(CaptureWriter(feed));
     let client = WebRtcClient::<NativeHttp1Backend>::with_backend(WebRtcClientConfig {
         session: SessionOptions::ordered(),
-        bind_address,
-        candidate_ips,
         ice_servers,
         preflight_options: true,
         ..Default::default()
@@ -807,6 +833,103 @@ async fn rist(target: rist_proto::RistTargetUrl, pull: Pull) -> Result<(), Captu
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn report_uses_prepared_transport_even_when_capture_ends_without_media() {
+        use analyzer_core::{CaptureEnd, CaptureTransport::*};
+        use analyzer_inputs::{formats, protocols::*};
+        for (url, protocol, transport, container) in [
+            (
+                "rtmp://example.org/live/PRIVATE?token=SECRET",
+                RTMP,
+                Tcp,
+                None,
+            ),
+            ("rtmps://example.org/live/PRIVATE", RTMP, Tls, None),
+            ("moq://example.org/moq/live/PRIVATE", MOQ, RawQuic, None),
+            ("wt://example.org/moq/live/PRIVATE", MOQ, WebTransport, None),
+            (
+                "https://example.org/moq/live/PRIVATE",
+                MOQ,
+                WebTransport,
+                None,
+            ),
+            ("http://example.org/PRIVATE", WHEP, WebRtc, None),
+            ("rtsp://example.org/live/PRIVATE", RTSP, Tcp, None),
+            ("rtsps://example.org/live/PRIVATE", RTSP, Tls, None),
+            (
+                "https://example.org/PRIVATE.mp4",
+                HTTP_FLV,
+                Https,
+                Some(formats::FLV),
+            ),
+            (
+                "http://example.org/PRIVATE.flv",
+                HTTP_FMP4,
+                Http,
+                Some(formats::MP4),
+            ),
+            (
+                "http://example.org/PRIVATE",
+                HTTP_TS,
+                Http,
+                Some(formats::MPEG_TS),
+            ),
+            ("http://example.org/PRIVATE", HLS, Http, None),
+        ] {
+            let parsed = Url::parse(url).unwrap();
+            let driver = resolve_driver(&parsed, Some(protocol)).unwrap();
+            let prepared = (driver.prepare)(url.to_owned(), parsed).unwrap();
+            assert_eq!(prepared.transport, transport);
+            let mut live =
+                LiveSessionAccumulator::for_capture("capture", driver.protocol, prepared.transport);
+            let mut boundary = CaptureBoundary {
+                usage: CaptureUsage {
+                    bytes: 0,
+                    records: 0,
+                    limits: Default::default(),
+                },
+                accepted_inputs: 0,
+                first_rejected: None,
+                end: None,
+            };
+            let initial = live.snapshot_capture(boundary).unwrap();
+            boundary.end = Some(CaptureEnd::Failed);
+            let terminal = live.snapshot_capture(boundary).unwrap();
+            assert_eq!(initial.summary.live_source, terminal.summary.live_source);
+            let summary = &terminal.summary;
+            let selected = summary.live_source.unwrap();
+            assert_eq!(
+                (selected.protocol, selected.transport, selected.container),
+                (protocol, transport, container)
+            );
+            assert_eq!(summary.format, protocol.input_format());
+            let label = summary.source_label();
+            assert!(label.contains(protocol.label()) && label.contains(transport.label()));
+            assert!(!label.contains("Unknown"));
+            let markdown = analyzer_core::export_doctor_markdown(&terminal);
+            assert!(markdown.contains(label.as_ref()));
+            let report = analyzer_core::export_doctor_json(&terminal).unwrap();
+            assert!(!report.contains("PRIVATE") && !report.contains("SECRET"));
+            let json: serde_json::Value = serde_json::from_str(&report).unwrap();
+            assert_eq!(json["capture"]["boundary"]["end"], "failed");
+            assert_eq!(
+                json["summary"]["live_source"]["protocol"],
+                protocol.id.as_str()
+            );
+            if protocol == MOQ {
+                assert_eq!(
+                    json["summary"]["live_source"]["transport"],
+                    if transport == RawQuic {
+                        "raw_quic"
+                    } else {
+                        "webtransport"
+                    }
+                );
+            }
+        }
+    }
+
     #[test]
     fn moq_verification_requires_each_pin_and_defaults_to_system_roots() {
         assert!(matches!(

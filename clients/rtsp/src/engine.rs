@@ -12,14 +12,14 @@ use std::{
 
 use client_utils::{
     auth::ClientAuth,
-    sink::SequencedMediaFrame,
+    sink::{RtpPlayout, SequencedMediaFrame},
     tap::{TapDir, TapEvent, TapSequencer, TapSignalingEvent, WireTap},
 };
-use rtp_session::clock::ClockAnchor;
+use rtp_session::clock::{ClockAnchor, SenderTimeline, local_cname};
 use rtsp_formats::{RtspMessage, RtspMessageFramed, consts::methods::RtspMethod};
 use sdp_formats::session::SDPMediaType;
 use tokio_util::{
-    bytes::{Buf, Bytes, BytesMut},
+    bytes::{Bytes, BytesMut},
     codec::Decoder,
 };
 use wire_codec::{WireEncode, WireFrame};
@@ -31,6 +31,7 @@ use crate::{
 };
 
 mod dialog;
+mod egress;
 mod tracks;
 mod transaction;
 
@@ -48,7 +49,7 @@ pub enum RtspTransportPreference {
     /// Multiplex RTP/RTCP over the RTSP TCP/TLS connection using `$channel + u16_be_len` framing.
     #[default]
     TcpInterleaved,
-    /// Use dedicated per-track even/odd UDP unicast RTP + RTCP socket pairs.
+    /// Use unicast UDP. Negotiate RTCP-mux when offered, otherwise keep a per-track port pair.
     UdpUnicast,
     /// Try UDP unicast first; automatically fall back to TCP Interleaved on `461 Unsupported Transport`
     /// or UDP media arrival timeout.
@@ -94,7 +95,9 @@ pub struct RtspClientEngineConfig {
     pub rtp_mtu: usize,
     pub reorder_capacity: usize,
     pub max_gap_wait: Duration,
+    /// A zero duration disables the peer inactivity timer.
     pub read_timeout: Duration,
+    /// A zero duration disables write stalls, not the bounded shutdown budget.
     pub write_timeout: Duration,
     pub auth: Option<ClientAuth>,
     /// Deterministic base SSRC seed (`track_ssrc = base_ssrc.wrapping_add(track_idx as u32)`).
@@ -125,8 +128,17 @@ pub enum RtspClientPhase {
     WaitingOptions,
     WaitingDescribe,
     WaitingAnnounce,
-    WaitingUdpPorts { track_index: usize },
-    WaitingSetup { track_index: usize },
+    WaitingUdpPorts {
+        track_index: usize,
+    },
+    WaitingSetup {
+        track_index: usize,
+    },
+    /// A muxed PLAY track must send its first compound RR on the agreed
+    /// port before issuing another SETUP or PLAY.
+    WaitingInitialRtcp {
+        track_index: usize,
+    },
     WaitingPlay,
     Playing,
     WaitingRecord,
@@ -176,6 +188,15 @@ pub enum RtspClientEvent {
     },
     /// A matched keepalive failed without ending the dialog.
     KeepaliveRejected(crate::errors::KeepaliveRejection),
+    /// A gap committed by this track's reorder window, before subsequent media.
+    RtpDiscontinuity {
+        track_index: usize,
+        video: bool,
+        cause: rtp_formats::errors::ReassemblyError,
+    },
+    /// A new primary video source needs its own decoder references. Its
+    /// sequence space is independent, so this does not imply packet loss.
+    VideoSourceChanged { track_index: usize },
     /// Assembled inbound [`SequencedMediaFrame`] ready for the consumer [`client_utils::sink::FrameSink`].
     MediaFrame(SequencedMediaFrame),
     /// Downstream RTSP server sent an RTCP `PLI` or `FIR` requesting an immediate video keyframe.
@@ -184,10 +205,65 @@ pub enum RtspClientEvent {
     TeardownCompleted,
 }
 
+impl From<SequencedMediaFrame> for RtspClientEvent {
+    fn from(frame: SequencedMediaFrame) -> Self {
+        Self::MediaFrame(frame)
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum DialogRole {
     Play,
     Publish,
+}
+
+/// Receive progress on one negotiated track. Times use the same monotonic
+/// origin as PLAY, after the control connection was established. A parsed
+/// packet can still be rejected by the payload or reordering checks.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+pub struct RtspTrackProgress {
+    pub setup_ms: u64,
+    pub first_datagram_ms: Option<u64>,
+    pub udp_rtp_datagrams: u64,
+    pub udp_rtcp_datagrams: u64,
+    pub first_udp_rtcp_sent_ms: Option<u64>,
+    pub udp_rtcp_sent: u64,
+    pub first_rtcp_ms: Option<u64>,
+    pub rtcp_packets_received: u64,
+    pub first_rtp_ms: Option<u64>,
+    pub rtp_packets_received: u64,
+    pub unexpected_payload_type: u64,
+    pub rtp_packets_accepted: u64,
+    /// Permanent discontinuities, not packets merely received out of order.
+    pub rtp_sequence_gaps: u64,
+    /// First depacketized sample, excluding out-of-band configuration.
+    pub first_sample_ms: Option<u64>,
+    /// First compressed audio sample or random-access video sample.
+    pub first_random_access_ms: Option<u64>,
+    pub media_samples: u64,
+}
+
+#[derive(Debug, Clone)]
+pub struct RtspTrackReport {
+    /// Effective platform SO_RCVBUF on the RTP socket, if available.
+    pub udp_receive_buffer_bytes: Option<usize>,
+    pub transport: RtspNegotiatedTransport,
+    pub media_type: SDPMediaType,
+    pub payload_type: u8,
+    pub progress: RtspTrackProgress,
+}
+
+#[derive(Clone, Copy)]
+struct UdpOffer {
+    rtp: SocketAddr,
+    rtcp: SocketAddr,
+    rtcp_mux: bool,
+}
+
+impl RtspNegotiatedTransport {
+    pub fn rtcp_mux(&self) -> bool {
+        matches!(self, Self::UdpUnicast { local_rtp, local_rtcp, .. } if local_rtp == local_rtcp)
+    }
 }
 
 pub struct RtspClientEngine {
@@ -198,15 +274,22 @@ pub struct RtspClientEngine {
     anchor: ClockAnchor,
     codec: RtspMessageFramed,
     in_buf: BytesMut,
+    // Bytes following each track's last complete RTP frame in this read.
+    // Prefix consumption preserves these offsets. Appending invalidates them.
+    buffered_rtp_tails: Vec<Option<usize>>,
     out_buf: BytesMut,
-    udp_out: VecDeque<RtspUdpOutbound>,
+    packets: egress::PacketQueue,
+    sender_timeline: SenderTimeline,
+    cname: String,
     events: VecDeque<RtspClientEvent>,
+    playout: RtpPlayout,
     phase: RtspClientPhase,
-    use_udp: bool,
+    play_started: Option<Instant>,
+    offer_udp: bool,
     transactions: Transactions,
     server_methods: Vec<RtspMethod>,
     presentation: Option<RtspPresentationPlan>,
-    staged_udp_ports: HashMap<usize, (SocketAddr, SocketAddr)>,
+    staged_udp_ports: HashMap<usize, UdpOffer>,
     staged_srtp_requests: HashMap<usize, bool>,
     session_id: Option<String>,
     session_timeout: Duration,
@@ -233,12 +316,25 @@ impl std::fmt::Debug for RtspClientEngine {
             .field("role", &self.role)
             .field("session_established", &self.session_established())
             .field("tracks", &self.tracks.len())
-            .field("use_udp", &self.use_udp)
+            .field("offer_udp", &self.offer_udp)
             .finish()
     }
 }
 
+fn millis_since(start: Instant, now: Instant) -> u64 {
+    u64::try_from(now.saturating_duration_since(start).as_millis()).unwrap_or(u64::MAX)
+}
+
 impl RtspClientEngine {
+    pub fn play_started_at(&self) -> Option<Instant> {
+        self.play_started
+    }
+
+    pub fn play_started_ms(&self) -> Option<u64> {
+        self.play_started
+            .map(|at| millis_since(self.anchor.mono, at))
+    }
+
     /// Construct a new Pull (`DESCRIBE -> SETUP -> PLAY`) Sans-I/O client engine.
     pub fn new_play(
         target: RtspTargetUrl,
@@ -247,7 +343,15 @@ impl RtspClientEngine {
         anchor: ClockAnchor,
         now: Instant,
     ) -> Self {
-        Self::from_publish_plan(target, peer_ip, None, config, anchor, now)
+        Self::from_publish_plan(
+            target,
+            peer_ip,
+            None,
+            config,
+            anchor,
+            now,
+            TapSequencer::new(),
+        )
     }
 
     /// Construct a new Push (`ANNOUNCE -> SETUP;mode=RECORD -> RECORD`) Sans-I/O client engine.
@@ -267,6 +371,7 @@ impl RtspClientEngine {
             config,
             anchor,
             now,
+            TapSequencer::new(),
         ))
     }
 
@@ -295,6 +400,12 @@ impl RtspClientEngine {
         build_announce_presentation_with_srtp(&target.request_uri, publish_tracks, use_savpf)
     }
 
+    /// A transport retry keeps only the capture sequence. The old dialog,
+    /// tracks and receive windows must not follow it onto the new connection.
+    pub(crate) fn into_tap_sequencer(self) -> TapSequencer {
+        self.tap_seq
+    }
+
     /// A player has no presentation until DESCRIBE succeeds.
     pub(crate) fn from_publish_plan(
         mut target: RtspTargetUrl,
@@ -303,6 +414,7 @@ impl RtspClientEngine {
         config: RtspClientEngineConfig,
         anchor: ClockAnchor,
         now: Instant,
+        tap_seq: TapSequencer,
     ) -> Self {
         let role = if presentation.is_some() {
             DialogRole::Publish
@@ -314,7 +426,7 @@ impl RtspClientEngine {
             credentials
                 .map(|(username, password)| ClientAuth::UsernamePassword { username, password })
         });
-        let use_udp = matches!(
+        let offer_udp = matches!(
             config.transport,
             RtspTransportPreference::UdpUnicast
                 | RtspTransportPreference::UdpWithTcpFallback
@@ -328,11 +440,16 @@ impl RtspClientEngine {
             anchor,
             codec: RtspMessageFramed::default(),
             in_buf: BytesMut::with_capacity(16 * 1024),
+            buffered_rtp_tails: Vec::new(),
             out_buf: BytesMut::with_capacity(16 * 1024),
-            udp_out: VecDeque::new(),
+            packets: egress::PacketQueue::default(),
+            sender_timeline: SenderTimeline::default(),
+            cname: local_cname(),
             events: VecDeque::new(),
+            playout: RtpPlayout::default(),
             phase: RtspClientPhase::Init,
-            use_udp,
+            play_started: None,
+            offer_udp,
             transactions: Transactions::new(auth),
             server_methods: Vec::new(),
             presentation,
@@ -345,7 +462,7 @@ impl RtspClientEngine {
             pending_sample: None,
             interleaved_channels: HashMap::new(),
             unknown_channels: Default::default(),
-            tap_seq: TapSequencer::new(),
+            tap_seq,
             read_idle_since: Some(now),
             pending_write_since: None,
             total_rx_bytes: 0,
@@ -366,6 +483,24 @@ impl RtspClientEngine {
     /// RTCP, session keepalive and pending writes still have real deadlines.
     pub(crate) fn pause_read_idle(&mut self) {
         self.read_idle_since = None;
+        self.index_buffered_rtp();
+    }
+
+    fn index_buffered_rtp(&mut self) {
+        // An aggregate can stall on every AU. Index the buffered headers
+        // only once per read and negotiated track set, without taking input.
+        if !self.in_buf.is_empty()
+            && !self.interleaved_channels.is_empty()
+            && self.buffered_rtp_tails.len() != self.tracks.len()
+        {
+            self.buffered_rtp_tails.clear();
+            self.buffered_rtp_tails.resize(self.tracks.len(), None);
+            for (channel, end) in RtspMessageFramed::interleaved_frame_ends(&self.in_buf) {
+                if let Some(&(idx, false)) = self.interleaved_channels.get(&channel) {
+                    self.buffered_rtp_tails[idx] = Some(self.in_buf.len() - end);
+                }
+            }
+        }
     }
 
     pub(crate) fn resume_read_idle(&mut self, now: Instant) {
@@ -373,10 +508,25 @@ impl RtspClientEngine {
     }
 
     fn read_idle_deadline(&self) -> Option<Instant> {
-        if self.phase == RtspClientPhase::Recording {
+        if self.phase == RtspClientPhase::Recording || self.config.read_timeout.is_zero() {
             return None;
         }
         self.read_idle_since?.checked_add(self.config.read_timeout)
+    }
+
+    fn write_stall_deadline(&self) -> Option<Instant> {
+        if self.config.write_timeout.is_zero() {
+            return None;
+        }
+        self.pending_write_since?
+            .checked_add(self.config.write_timeout)
+    }
+
+    fn is_closing(&self) -> bool {
+        matches!(
+            self.phase,
+            RtspClientPhase::WaitingTeardown | RtspClientPhase::Closed
+        )
     }
 
     #[inline]
@@ -389,9 +539,16 @@ impl RtspClientEngine {
         self.phase == RtspClientPhase::Recording
     }
 
-    #[inline]
+    /// UDP may still be in use on earlier tracks when a later SETUP
+    /// switches subsequent offers to TCP after a 461 response.
     pub fn is_using_udp(&self) -> bool {
-        self.use_udp
+        self.offer_udp
+            || self.tracks.iter().any(|track| {
+                !matches!(
+                    track.transport,
+                    RtspNegotiatedTransport::TcpInterleaved { .. }
+                )
+            })
     }
 
     pub fn negotiated_srtp_suites(&self) -> Vec<Option<&'static str>> {
@@ -421,34 +578,6 @@ impl RtspClientEngine {
         !self.out_buf.is_empty()
     }
 
-    #[inline]
-    pub fn on_outbound_written(&mut self, now: Instant, n: usize) {
-        let consumed = n.min(self.out_buf.len());
-        self.out_buf.advance(consumed);
-        self.total_tx_bytes = self.total_tx_bytes.saturating_add(consumed as u64);
-        if self.out_buf.is_empty() {
-            self.pending_write_since = None;
-        } else {
-            self.pending_write_since = Some(now);
-        }
-    }
-
-    #[inline]
-    pub fn pending_udp(&self) -> Option<&RtspUdpOutbound> {
-        self.udp_out.front()
-    }
-
-    pub fn pop_outbound_udp(&mut self) -> Option<RtspUdpOutbound> {
-        let pkt = self.udp_out.pop_front()?;
-        self.total_tx_bytes = self.total_tx_bytes.saturating_add(pkt.payload.len() as u64);
-        Some(pkt)
-    }
-
-    #[inline]
-    pub fn has_pending_udp(&self) -> bool {
-        !self.udp_out.is_empty()
-    }
-
     pub(crate) fn finish_play_input(&self) -> RtspClientResult<()> {
         if !self.is_playing() {
             return Err(RtspClientError::UnexpectedEof("play_negotiation"));
@@ -466,6 +595,7 @@ impl RtspClientEngine {
         if !bytes.is_empty() {
             self.resume_read_idle(now);
             self.total_rx_bytes = self.total_rx_bytes.saturating_add(bytes.len() as u64);
+            self.buffered_rtp_tails.clear();
             self.in_buf.extend_from_slice(bytes);
         }
     }
@@ -509,11 +639,30 @@ impl RtspClientEngine {
         local_addrs: (SocketAddr, SocketAddr),
         tap: &mut T,
     ) -> RtspClientResult<()> {
-        self.staged_udp_ports.insert(track_index, local_addrs);
-        if self.phase == (RtspClientPhase::WaitingUdpPorts { track_index }) {
-            self.begin_track_setup(now, track_index, tap)?;
+        if self.phase != (RtspClientPhase::WaitingUdpPorts { track_index })
+            || local_addrs.0.port() == 0
+            || local_addrs.1.port() == 0
+            || local_addrs.0.port() == local_addrs.1.port()
+        {
+            return Err(RtspClientError::Protocol(
+                "unexpected or invalid UDP port pair".to_owned(),
+            ));
         }
-        Ok(())
+        let rtcp_mux = self.role == DialogRole::Play
+            && self
+                .presentation
+                .as_ref()
+                .and_then(|p| p.tracks.get(track_index))
+                .is_some_and(|track| track.rtcp_mux_offered);
+        self.staged_udp_ports.insert(
+            track_index,
+            UdpOffer {
+                rtp: local_addrs.0,
+                rtcp: local_addrs.1,
+                rtcp_mux,
+            },
+        );
+        self.begin_track_setup(now, track_index, tap)
     }
 
     /// Return the next monotonic timer deadline across RTCP `SR`/`RR`, ingest sequence-gap watchdogs,
@@ -530,18 +679,23 @@ impl RtspClientEngine {
             });
         };
 
-        for track in &self.tracks {
-            consider(track.deadline(self.read_idle_since.is_some()));
-        }
-        if let Some(ka) = self.keepalive_deadline {
-            consider(ka);
+        if !self.is_closing() {
+            for (idx, track) in self.tracks.iter().enumerate() {
+                if let Some(at) = track.deadline(self.can_poll_ingest(idx)) {
+                    consider(at);
+                }
+            }
+            if let Some(deadline) = self.playout.deadline() {
+                consider(deadline);
+            }
+            if let Some(ka) = self.keepalive_deadline {
+                consider(ka);
+            }
         }
         if let Some(deadline) = self.read_idle_deadline() {
             consider(deadline);
         }
-        if let Some(since) = self.pending_write_since
-            && let Some(deadline) = since.checked_add(self.config.write_timeout)
-        {
+        if let Some(deadline) = self.write_stall_deadline() {
             consider(deadline);
         }
         earliest
@@ -558,8 +712,9 @@ impl RtspClientEngine {
             return Ok(None);
         }
 
-        if let Some(since) = self.pending_write_since
-            && now.saturating_duration_since(since) >= self.config.write_timeout
+        if self
+            .write_stall_deadline()
+            .is_some_and(|deadline| now >= deadline)
         {
             return Ok(Some(RtspClientTimeout::WriteStall));
         }
@@ -570,6 +725,10 @@ impl RtspClientEngine {
             return Ok(Some(RtspClientTimeout::ReadIdle));
         }
 
+        if self.is_closing() {
+            return Ok(None);
+        }
+        self.playout.expire(now, &mut self.events);
         self.poll_tracks(now, rtcp_jitter_factor, tap)?;
 
         if matches!(
@@ -586,20 +745,22 @@ impl RtspClientEngine {
     }
 
     /// Gracefully tear down the RTSP session, sending RTCP `BYE` on all active tracks followed by
-    /// RTSP `TEARDOWN`.
+    /// RTSP `TEARDOWN`. Drain TCP output first so the final RTCP sender
+    /// counters include every completed packet. No state changes on refusal.
     pub fn initiate_teardown<T: WireTap>(
         &mut self,
         now: Instant,
         tap: &mut T,
     ) -> RtspClientResult<()> {
-        if matches!(
-            self.phase,
-            RtspClientPhase::WaitingTeardown | RtspClientPhase::Closed
-        ) {
+        if self.is_closing() {
             return Ok(());
+        }
+        if self.has_pending_outbound() {
+            return Err(RtspClientError::PendingTcpOutput);
         }
 
         self.cancel_pending_sample();
+        self.discard_udp(now);
         self.send_bye(now, tap);
         self.transactions.cancel();
         self.keepalive_deadline = None;
@@ -610,6 +771,7 @@ impl RtspClientEngine {
 
         let teardown_uri = self.aggregate_url();
         self.phase = RtspClientPhase::WaitingTeardown;
+        self.resume_read_idle(now);
         self.issue_request(
             now,
             RtspMethod::TearDown,
@@ -636,7 +798,22 @@ impl RtspClientEngine {
                 continue;
             }
 
+            if let RtspClientPhase::WaitingInitialRtcp { track_index } = self.phase {
+                if self.tracks[track_index].report_pending {
+                    return Ok(None);
+                }
+                self.begin_track_setup(now, track_index + 1, tap)?;
+                continue;
+            }
+
             if self.phase == RtspClientPhase::Closed || self.in_buf.is_empty() {
+                return Ok(None);
+            }
+
+            // The immediate ingest deadline resumes one bounded batch.
+            // A replacement SSRC may already be in this same TCP read.
+            if self.in_buf[0] == b'$' && self.pending_ingest().is_some() {
+                self.index_buffered_rtp();
                 return Ok(None);
             }
 
@@ -729,3 +906,5 @@ impl RtspClientEngine {
 
 #[cfg(test)]
 mod tests;
+#[cfg(test)]
+pub(crate) use tests::{AAC_PLAY_SDP, aggregate_aac, recording_engine};

@@ -17,6 +17,9 @@ use crate::{
 
 pub(crate) const MPD_NAMESPACE: &str = "urn:mpeg:dash:schema:mpd:2011";
 
+/// ISO/IEC 23009-1 ISO base media file format live profile (MPD@profiles).
+pub const ISOFF_LIVE_PROFILE: &str = "urn:mpeg:dash:profile:isoff-live:2011";
+
 /// Root MPEG-DASH Media Presentation Description (<MPD>) document.
 #[derive(Debug, Clone, PartialEq, WireSchema)]
 #[wire(

@@ -13,7 +13,9 @@ import { useStudioStore } from '@/core/store';
 import { cn } from '@/lib/utils';
 import { mediaUrl } from '@/core/media/media-request';
 import {
+  browserPublishTarget,
   parseWhipPreset,
+  publishConflictHint,
   publishFromBrowser,
   useBrowserPublishStore,
   type WhipResPreset,
@@ -32,7 +34,7 @@ export function WhipPublishTab({
   enabled: boolean;
   onOpenStream: () => void;
 }) {
-  const pubState = useBrowserPublishStore();
+  const { publisher, blockedBy } = browserPublishTarget(useBrowserPublishStore(), 'whip', app, stream);
   const supportedVideoCodecs = useMemo(() => getSupportedWebRtcVideoCodecs('send'), []);
   const [sourceKind, setSourceKind] = useState<'test' | 'camera' | 'screen' | 'file'>('test');
   const [resPreset, setResPreset] = useState<WhipResPreset>('720p30');
@@ -44,18 +46,19 @@ export function WhipPublishTab({
   const [whipError, setWhipError] = useState<string | null>(null);
   const [whipBusy, setWhipBusy] = useState(false);
 
+  const previewStream = publisher?.previewStream;
   const previewVideoRef = useRef<HTMLVideoElement | null>(null);
 
   useEffect(() => {
     const el = previewVideoRef.current;
     if (!el) return;
-    if (pubState.previewStream) {
-      el.srcObject = pubState.previewStream;
+    if (previewStream) {
+      el.srcObject = previewStream;
       void el.play().catch(() => {});
     } else {
       el.srcObject = null;
     }
-  }, [pubState.previewStream]);
+  }, [previewStream]);
 
   const handleStartWhip = async () => {
     if (!enabled) return;
@@ -66,7 +69,7 @@ export function WhipPublishTab({
     const localKey = `local_whip:${app}/${stream}`;
     try {
       await publishFromBrowser({
-        app, stream, width, height, fps, sourceKind, localFile, label: '推流中',
+        protocol: 'whip', app, stream, width, height, fps, sourceKind, localFile, label: '推流中',
       }, async (mediaStream, onStateChange, signal) => {
         let publishId: string | undefined;
         const handle = await startWhipPublish({
@@ -75,10 +78,10 @@ export function WhipPublishTab({
           onStats: (stats) => {
             // getStats() can finish after stop, a target change or a same-name republish.
             const view = useStudioStore.getState();
-            const publisher = useBrowserPublishStore.getState();
-            if (!publishId || publisher.sessionId !== publishId ||
+            const current = useBrowserPublishStore.getState();
+            if (signal.aborted || !publishId || current.sessionId !== publishId ||
                 generation !== view.generation || discoveryRevision !== view.discoveryRevision) return;
-            publisher.setPublish({ localStats: stats });
+            useBrowserPublishStore.setState({ localStats: stats });
             ringSeriesStore.bindInstance(localKey, publishId);
             const tsSec = stats.sampledAtMs / 1000;
             ringSeriesStore.record(localKey, tsSec, {
@@ -141,9 +144,9 @@ export function WhipPublishTab({
           ref={previewVideoRef}
           muted
           playsInline
-          className={cn('w-full h-full object-contain', !pubState.previewStream && 'hidden')}
+          className={cn('w-full h-full object-contain', !previewStream && 'hidden')}
         />
-        {!pubState.previewStream && (
+        {!previewStream && (
           <div className="text-center space-y-1 p-4">
             <div className="text-zinc-300 font-medium">
               {sourceKind === 'test'
@@ -156,7 +159,7 @@ export function WhipPublishTab({
           </div>
         )}
         <div className="absolute top-2 right-2 px-2 py-0.5 rounded bg-zinc-950/85 border border-zinc-800 text-[11px] mono-num text-zinc-200">
-          {pubState.active ? `● ${pubState.stateLabel}` : '待命'}
+          {publisher ? `● ${publisher.stateLabel}` : '待命'}
         </div>
       </div>
 
@@ -165,7 +168,7 @@ export function WhipPublishTab({
           <label className="block text-[11px] text-zinc-400 mb-1">视频编码 (RTP)</label>
           <select
             value={videoCodec}
-            disabled={pubState.active}
+            disabled={!!publisher}
             onChange={(e) => setVideoCodec(e.target.value as WebRtcVideoCodecKind)}
             className="w-full h-8 px-2 rounded-md bg-zinc-950 border border-zinc-800 text-xs text-zinc-200 mono-num"
           >
@@ -192,7 +195,7 @@ export function WhipPublishTab({
           <label className="block text-[11px] text-zinc-400 mb-1">音频编码模式</label>
           <select
             value={audioMode}
-            disabled={pubState.active}
+            disabled={!!publisher}
             onChange={(e) => setAudioMode(e.target.value as WebRtcAudioMode)}
             className="w-full h-8 px-2 rounded-md bg-zinc-950 border border-zinc-800 text-xs text-zinc-200 mono-num"
           >
@@ -223,9 +226,7 @@ export function WhipPublishTab({
             onChange={(e) => {
               const next = Number(e.target.value);
               setMaxKbps(next);
-              if (pubState.active && pubState.setMaxBitrateFn) {
-                void pubState.setMaxBitrateFn(next);
-              }
+              if (publisher?.setMaxBitrateFn) void publisher.setMaxBitrateFn(next);
             }}
             className="w-full h-8 px-2 rounded-md bg-zinc-950 border border-zinc-800 text-xs text-zinc-200 mono-num"
           >
@@ -245,7 +246,7 @@ export function WhipPublishTab({
           simulcast
             ? 'border-sky-500/50 bg-sky-500/10 text-zinc-100'
             : 'border-zinc-800 bg-zinc-950/60 text-zinc-300',
-          pubState.active ? 'opacity-60 cursor-not-allowed' : 'cursor-pointer',
+          publisher ? 'opacity-60 cursor-not-allowed' : 'cursor-pointer',
         )}
       >
         <div>
@@ -257,14 +258,14 @@ export function WhipPublishTab({
         <input
           type="checkbox"
           checked={simulcast}
-          disabled={pubState.active}
+          disabled={!!publisher}
           onChange={(e) => setSimulcast(e.target.checked)}
           className="h-4 w-4 accent-sky-500"
         />
       </label>
 
-      {pubState.active && pubState.localStats && (
-        <LocalWhipPublisherPanel stats={pubState.localStats} compact />
+      {publisher?.localStats && (
+        <LocalWhipPublisherPanel stats={publisher.localStats} compact />
       )}
 
       {whipError && (
@@ -273,19 +274,24 @@ export function WhipPublishTab({
         </div>
       )}
 
+      {blockedBy && <p role="status" className="text-amber-300">{publishConflictHint(blockedBy)}</p>}
+
       <div className="flex gap-2">
-        {pubState.active && pubState.app === app && pubState.stream === stream ? (
+        {publisher ? (
           <>
             <Button
+              key={publisher.attemptId}
               className="flex-1"
               variant="danger"
-              onClick={() => void pubState.stopCurrent()}
+              onClick={() => void publisher.finishCurrent()}
             >
-              停止推流 (DELETE)
+              {publisher.active ? '停止推流 (DELETE)' : '取消 WHIP 推流'}
             </Button>
-            <Button variant="primary" onClick={onOpenStream}>
-              查看流详情 →
-            </Button>
+            {publisher.active && (
+              <Button variant="primary" onClick={onOpenStream}>
+                查看流详情 →
+              </Button>
+            )}
           </>
         ) : (
           <Button
@@ -293,7 +299,7 @@ export function WhipPublishTab({
             size="md"
             variant="primary"
             title={enabled ? undefined : "服务端未启用 WHIP 推流"}
-            disabled={!enabled || whipBusy || !stream}
+            disabled={!!blockedBy || !enabled || whipBusy || !stream}
             onClick={() => void handleStartWhip()}
           >
             {whipBusy ? '正在协商 WHIP SDP…' : '开始推流'}

@@ -50,6 +50,10 @@ pub enum TurnFailure {
     },
     #[error("TURN {operation:?} timed out")]
     Timeout { operation: TurnOperation },
+    #[error("TURN release outcome unknown")]
+    ReleaseUnconfirmed,
+    #[error("TURN deletion returned a nonzero lifetime ({seconds} seconds)")]
+    ReleaseLifetime { seconds: u32 },
     #[error("TURN session closed")]
     Closed,
 }
@@ -73,6 +77,10 @@ impl Diagnostic for TurnFailure {
                 status = *status
             ),
             Self::Timeout { operation } => reason!("turn.timeout", method = operation.label()),
+            Self::ReleaseUnconfirmed => reason!("turn.release_unconfirmed"),
+            Self::ReleaseLifetime { seconds } => {
+                reason!("turn.release_lifetime", lifetime_s = *seconds)
+            }
             Self::Closed => reason!("turn.closed"),
         })
     }

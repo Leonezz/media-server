@@ -1354,7 +1354,7 @@ mod tests {
         let info: serde_json::Value = serde_json::from_str(body).unwrap();
         assert_eq!(
             info["http_media"]["playback"],
-            serde_json::json!(["httpflv", "httpfmp4", "hls", "dash"])
+            serde_json::json!(["httpflv", "httpfmp4", "hls", "dash", "hls-ts", "dash-isoff"])
         );
         assert_eq!(info["http_media"]["publish"], serde_json::json!(["cmaf"]));
         stop.cancel();

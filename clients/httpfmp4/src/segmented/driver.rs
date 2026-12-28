@@ -1,4 +1,4 @@
-//! One serial resource and delivery owner per segmented pull session.
+//! A single delivery owner for serial resources and concurrent live audio/video.
 
 use std::{
     future::Future,
@@ -16,19 +16,22 @@ use client_utils::{
         ClientControl, DeliveryDriver, DeliveryProgress, FrameSink, SequencedMediaFrame,
         SessionOptions, settle_delivery,
     },
-    tap::{ManifestKind, WireTap},
+    tap::{HttpResponseLane, ManifestKind, TapSequencer, WireTap},
 };
 use mp4_adapter::errors::Mp4AdapterError;
 
 use super::{
     ByteSliceRange, DEMUX_CHUNK_STEP_BYTES, ResourceBody, ResourceKind, ResourceRequest,
     ResourceResponse, SegmentContinuation, SegmentSource, SegmentedControlState, TrackInput,
-    drain_delivery_interruptible, drain_ready_controls, offer_decoded_prefix, recv_control,
+    TrackResponse, drain_delivery_interruptible, drain_ready_controls, offer_decoded_prefix,
+    recv_control,
 };
 use crate::{
-    engine::MpegTsBoundary,
+    engine::{DemuxStep, MpegTsBoundary},
     errors::{HttpFmp4ClientError, HttpFmp4ClientResult},
 };
+
+mod paired;
 
 pub struct SegmentedConfig<'a> {
     pub session: &'a SessionOptions,
@@ -91,6 +94,22 @@ impl<'a, 'ctrl, R: SegmentSource<T>, T: WireTap, S: FrameSink> SegmentedDriver<'
             controls,
             state: SegmentedControlState::default(),
         })
+    }
+
+    // Keep source futures alive while a single owner drives both decoders
+    // and the delivery queue. No mutex or per-track frame queue is needed.
+    fn segment_output(&mut self) -> (&R, SegmentOutput<'_, 'a, 'ctrl, T, S>) {
+        (
+            &self.source,
+            SegmentOutput {
+                config: &self.config,
+                tap: &mut self.tap,
+                batch: &mut self.batch,
+                delivery: &mut self.delivery,
+                controls: &mut self.controls,
+                state: &mut self.state,
+            },
+        )
     }
 
     /// Active requests run to a boundary. Only uncommitted probes can be interrupted.
@@ -171,7 +190,7 @@ impl<'a, 'ctrl, R: SegmentSource<T>, T: WireTap, S: FrameSink> SegmentedDriver<'
                 let (final_url, mut conn) = timeout(idle, request)
                     .await
                     .map_err(|_| HttpFmp4ClientError::ReadIdleTimeout(idle))??
-                    .into_manifest()?;
+                    .into_complete()?;
                 let body = read_manifest(&mut conn, self.config.max_manifest_bytes, idle).await?;
                 if T::ENABLED {
                     self.tap.on_manifest(
@@ -224,7 +243,7 @@ impl<'a, 'ctrl, R: SegmentSource<T>, T: WireTap, S: FrameSink> SegmentedDriver<'
             {
                 return Ok(ManifestFetchOutcome::BlockingReloadRejected);
             }
-            let (final_url, mut conn) = response.into_manifest()?;
+            let (final_url, mut conn) = response.into_complete()?;
             let body = read_manifest(&mut conn, self.config.max_manifest_bytes, idle).await?;
             if T::ENABLED {
                 self.tap.on_manifest(
@@ -272,7 +291,7 @@ impl<'a, 'ctrl, R: SegmentSource<T>, T: WireTap, S: FrameSink> SegmentedDriver<'
             let response = timeout(idle, request)
                 .await
                 .map_err(|_| HttpFmp4ClientError::ReadIdleTimeout(idle))??;
-            let (final_url, mut conn) = response.into_manifest()?;
+            let (final_url, mut conn) = response.into_complete()?;
             let body = read_manifest(&mut conn, self.config.max_manifest_bytes, idle).await?;
             Ok(ManifestFetchOutcome::Ok { final_url, body })
         };
@@ -445,7 +464,7 @@ impl<'a, 'ctrl, R: SegmentSource<T>, T: WireTap, S: FrameSink> SegmentedDriver<'
         kind: SegmentKind,
         mut input: TrackInput<'_>,
     ) -> HttpFmp4ClientResult<SegmentStreamOutcome> {
-        input.continuation.start_probe(
+        input.track.continuation.start_probe(
             tokio::time::Instant::now().into_std(),
             self.config.session.delivery.limits(),
         );
@@ -455,10 +474,10 @@ impl<'a, 'ctrl, R: SegmentSource<T>, T: WireTap, S: FrameSink> SegmentedDriver<'
         {
             // The active decoder is still usable until the candidate has
             // emitted its first access point. Never absorb a Sink failure.
-            Err(SegmentFailure::Response(err)) if !input.continuation.active() => {
+            Err(SegmentFailure::Response(err)) if !input.track.continuation.active() => {
                 Ok(SegmentStreamOutcome::ProbeRejected(Some(err)))
             }
-            Ok(SegmentStreamOutcome::Missing) if !input.continuation.active() => {
+            Ok(SegmentStreamOutcome::Missing) if !input.track.continuation.active() => {
                 Ok(SegmentStreamOutcome::ProbeRejected(None))
             }
             Err(SegmentFailure::Response(err) | SegmentFailure::Session(err)) => Err(err),
@@ -476,60 +495,18 @@ impl<'a, 'ctrl, R: SegmentSource<T>, T: WireTap, S: FrameSink> SegmentedDriver<'
         if !self.running()? {
             return Ok(false);
         }
-        if input.demux.has_pending_vvc() {
-            input.continuation.resume_video_tail();
+        if input.track.demux.has_pending_vvc() {
+            input.track.continuation.resume_video_tail();
         }
-        match self.finish_mpegts(&mut input, boundary).await {
-            Ok(outcome) => Ok(matches!(outcome, SegmentStreamOutcome::Completed)),
+        match self
+            .segment_output()
+            .1
+            .decode(&mut input.track, input.sequencer, DemuxStep::End(boundary))
+            .await
+        {
+            Ok(outcome) => Ok(outcome.is_none()),
             Err(SegmentFailure::Response(err) | SegmentFailure::Session(err)) => Err(err),
         }
-    }
-
-    async fn finish_mpegts(
-        &mut self,
-        input: &mut TrackInput<'_>,
-        boundary: MpegTsBoundary,
-    ) -> Result<SegmentStreamOutcome, SegmentFailure> {
-        self.batch.clear();
-        let decoded = input.finish_mpegts(
-            boundary,
-            tokio::time::Instant::now().into_std(),
-            &mut self.tap,
-            &mut self.batch,
-        );
-        if !input.continuation.active() {
-            decoded?;
-            return Ok(if input.continuation.rejected() {
-                SegmentStreamOutcome::ProbeRejected(None)
-            } else {
-                SegmentStreamOutcome::Completed
-            });
-        }
-        if input.primary
-            && let Some(has_video) = input.demux.has_video_track()
-        {
-            if !has_video {
-                *input.awaiting_video_keyframe = false;
-            }
-            self.delivery.set_video_track(has_video);
-            if *input.awaiting_video_keyframe {
-                self.delivery.require_video_keyframe();
-            }
-        }
-        if !offer_decoded_prefix(
-            decoded,
-            &mut self.delivery,
-            &mut self.batch,
-            self.config.session,
-            &mut self.controls,
-            &mut self.state,
-        )
-        .await
-        .map_err(SegmentFailure::Session)?
-        {
-            return Ok(SegmentStreamOutcome::Stopped);
-        }
-        Ok(SegmentStreamOutcome::Completed)
     }
 
     async fn read_segment(
@@ -540,10 +517,12 @@ impl<'a, 'ctrl, R: SegmentSource<T>, T: WireTap, S: FrameSink> SegmentedDriver<'
         kind: SegmentKind,
         input: &mut TrackInput<'_>,
     ) -> Result<SegmentStreamOutcome, SegmentFailure> {
-        let init_before = input.demux.init_boxes_received();
-        let fragments_before = input.demux.fragments_received();
-        let samples_before = input.demux.media_samples_received();
-        let first_packet = input.demux.next_ts_packet();
+        let TrackInput {
+            track: input,
+            sequencer,
+            chunk_counter,
+        } = input;
+        let evidence = SegmentEvidence::snapshot(input);
         let max_bytes = self.config.max_segment_bytes;
         let expected_range = if let Some(br) = byte_range {
             let len = usize::try_from(br.length).map_err(|_| {
@@ -637,23 +616,15 @@ impl<'a, 'ctrl, R: SegmentSource<T>, T: WireTap, S: FrameSink> SegmentedDriver<'
             if chunk.is_empty() {
                 continue;
             }
-            if let Some(counter) = input.chunk_counter.as_deref_mut() {
+            if let Some(counter) = chunk_counter.as_deref_mut() {
                 *counter = counter.saturating_add(1);
             }
             let prev_raw = raw_body_bytes;
-            raw_body_bytes = raw_body_bytes.saturating_add(chunk.len());
             let max_allowed = match (partial, expected_range) {
                 (false, Some((_, end, _))) => max_bytes.max(end),
                 _ => max_bytes,
             };
-            if raw_body_bytes > max_allowed {
-                return Err(
-                    ClientUtilsError::HttpProtocol(HttpProtocolError::BodyLimit {
-                        limit: max_allowed,
-                    })
-                    .into(),
-                );
-            }
+            charge_chunk(&mut raw_body_bytes, chunk.len(), max_allowed)?;
 
             let first = prev_raw.max(window.start);
             let last = raw_body_bytes.min(window.end);
@@ -662,62 +633,13 @@ impl<'a, 'ctrl, R: SegmentSource<T>, T: WireTap, S: FrameSink> SegmentedDriver<'
             }
             let effective_slice = &chunk[first - prev_raw..last - prev_raw];
 
+            let (_, mut output) = self.segment_output();
             for piece in effective_slice.chunks(DEMUX_CHUNK_STEP_BYTES) {
-                self.batch.clear();
-                let previous_init = input.demux.init_boxes_received();
-                let previous_has_video = input.demux.has_video_track();
-                let was_active = input.continuation.active();
-                // A body and a newer control may become ready in the same poll.
-                if !was_active {
-                    if !self
-                        .running()
-                        .map_err(|err| SegmentFailure::Session(err.into()))?
-                    {
-                        return Ok(SegmentStreamOutcome::Stopped);
-                    }
-                    if self.state.has_pending_layer() {
-                        return Ok(SegmentStreamOutcome::ProbeRejected(None));
-                    }
-                }
-                let decoded = input.push(
-                    piece,
-                    tokio::time::Instant::now().into_std(),
-                    &mut self.tap,
-                    &mut self.batch,
-                );
-                if !input.continuation.active() {
-                    decoded?;
-                    if input.continuation.rejected() {
-                        return Ok(SegmentStreamOutcome::ProbeRejected(None));
-                    }
-                    continue;
-                }
-                if input.primary
-                    && (!was_active
-                        || input.demux.init_boxes_received() > previous_init
-                        || input.demux.has_video_track() != previous_has_video)
-                    && let Some(has_video) = input.demux.has_video_track()
+                if let Some(outcome) = output
+                    .decode(input, sequencer, DemuxStep::Bytes(piece))
+                    .await?
                 {
-                    if !has_video {
-                        *input.awaiting_video_keyframe = false;
-                    }
-                    self.delivery.set_video_track(has_video);
-                    if *input.awaiting_video_keyframe {
-                        self.delivery.require_video_keyframe();
-                    }
-                }
-                if !offer_decoded_prefix(
-                    decoded,
-                    &mut self.delivery,
-                    &mut self.batch,
-                    self.config.session,
-                    &mut self.controls,
-                    &mut self.state,
-                )
-                .await
-                .map_err(SegmentFailure::Session)?
-                {
-                    return Ok(SegmentStreamOutcome::Stopped);
+                    return Ok(outcome);
                 }
             }
         }
@@ -747,13 +669,133 @@ impl<'a, 'ctrl, R: SegmentSource<T>, T: WireTap, S: FrameSink> SegmentedDriver<'
         }
 
         // A resource boundary can complete a PES but not necessarily a picture.
-        if input.demux.has_ts_segment() {
-            let outcome = self.finish_mpegts(input, MpegTsBoundary::Segment).await?;
-            if !matches!(outcome, SegmentStreamOutcome::Completed) {
-                return Ok(outcome);
+        if input.demux.has_ts_segment()
+            && let Some(outcome) = self
+                .segment_output()
+                .1
+                .decode(input, sequencer, DemuxStep::End(MpegTsBoundary::Segment))
+                .await?
+        {
+            return Ok(outcome);
+        }
+        Ok(evidence.finish(input, kind)?)
+    }
+}
+
+fn charge_chunk(total: &mut usize, bytes: usize, limit: usize) -> ClientUtilsResult<()> {
+    *total =
+        total
+            .checked_add(bytes)
+            .filter(|n| *n <= limit)
+            .ok_or(ClientUtilsError::HttpProtocol(
+                HttpProtocolError::BodyLimit { limit },
+            ))?;
+    Ok(())
+}
+
+struct SegmentOutput<'d, 'a, 'ctrl, T: WireTap, S: FrameSink> {
+    config: &'d SegmentedConfig<'a>,
+    tap: &'d mut Arc<Mutex<T>>,
+    batch: &'d mut Vec<SequencedMediaFrame>,
+    delivery: &'d mut DeliveryDriver<&'a mut S>,
+    controls: &'d mut Option<&'ctrl mut mpsc::Receiver<ClientControl>>,
+    state: &'d mut SegmentedControlState,
+}
+
+impl<T: WireTap, S: FrameSink> SegmentOutput<'_, '_, '_, T, S> {
+    /// Decode one bounded piece, or flush an MPEG-TS response at EOF.
+    /// Both serial and paired reads settle a valid prefix before a decode error.
+    async fn decode(
+        &mut self,
+        input: &mut TrackResponse<'_>,
+        sequencer: &mut TapSequencer,
+        step: DemuxStep<'_>,
+    ) -> Result<Option<SegmentStreamOutcome>, SegmentFailure> {
+        self.batch.clear();
+        let previous_init = input.demux.init_boxes_received();
+        let previous_has_video = input.demux.has_video_track();
+        let was_active = input.continuation.active();
+        // A body and a newer control may become ready in the same poll.
+        if !was_active {
+            if self.config.session.cancellation.is_cancelled() {
+                return Err(ClientUtilsError::Cancelled.into());
+            }
+            if !drain_ready_controls(self.controls, self.state) {
+                return Ok(Some(SegmentStreamOutcome::Stopped));
+            }
+            if self.state.has_pending_layer() {
+                return Ok(Some(SegmentStreamOutcome::ProbeRejected(None)));
             }
         }
+        let now = tokio::time::Instant::now().into_std();
+        let decoded = match step {
+            DemuxStep::Bytes(bytes) => input.push(bytes, now, sequencer, self.tap, self.batch),
+            DemuxStep::End(boundary) => {
+                input.finish_mpegts(boundary, now, sequencer, self.tap, self.batch)
+            }
+        };
+        if !input.continuation.active() {
+            decoded?;
+            return Ok(input
+                .continuation
+                .rejected()
+                .then_some(SegmentStreamOutcome::ProbeRejected(None)));
+        }
+        if input.primary
+            && (matches!(step, DemuxStep::End(_))
+                || !was_active
+                || input.demux.init_boxes_received() > previous_init
+                || input.demux.has_video_track() != previous_has_video)
+            && let Some(has_video) = input.demux.has_video_track()
+        {
+            if !has_video {
+                *input.awaiting_video_keyframe = false;
+            }
+            self.delivery.set_video_track(has_video);
+            if *input.awaiting_video_keyframe {
+                self.delivery.require_video_keyframe();
+            }
+        }
+        if !offer_decoded_prefix(
+            decoded,
+            self.delivery,
+            self.batch,
+            self.config.session,
+            self.controls,
+            self.state,
+        )
+        .await
+        .map_err(SegmentFailure::Session)?
+        {
+            return Ok(Some(SegmentStreamOutcome::Stopped));
+        }
+        Ok(None)
+    }
+}
 
+#[derive(Clone, Copy)]
+struct SegmentEvidence {
+    init: u64,
+    fragments: u64,
+    samples: u64,
+    first_packet: u64,
+}
+
+impl SegmentEvidence {
+    fn snapshot(input: &TrackResponse<'_>) -> Self {
+        Self {
+            init: input.demux.init_boxes_received(),
+            fragments: input.demux.fragments_received(),
+            samples: input.demux.media_samples_received(),
+            first_packet: input.demux.next_ts_packet(),
+        }
+    }
+
+    fn finish(
+        self,
+        input: &mut TrackResponse<'_>,
+        kind: SegmentKind,
+    ) -> HttpFmp4ClientResult<SegmentStreamOutcome> {
         // A complete HTTP response can still end inside a box or between
         // moof and mdat. Empty segments have their own semantics below.
         if !input.demux.is_at_box_boundary() {
@@ -761,26 +803,25 @@ impl<'a, 'ctrl, R: SegmentSource<T>, T: WireTap, S: FrameSink> SegmentedDriver<'
         }
 
         match kind {
-            SegmentKind::Initialization if input.demux.init_boxes_received() <= init_before => Err(
+            SegmentKind::Initialization if input.demux.init_boxes_received() <= self.init => Err(
                 HttpFmp4ClientError::Mp4Adapter(Mp4AdapterError::InvalidFragment(
                     "empty or missing moov/PAT+PMT in initialization segment".into(),
-                ))
-                .into(),
+                )),
             ),
             SegmentKind::Media if !input.continuation.active() => {
                 Ok(SegmentStreamOutcome::ProbeRejected(None))
             }
-            SegmentKind::Media if input.demux.pending_vvc_since(first_packet) => {
+            SegmentKind::Media if input.demux.pending_vvc_since(self.first_packet) => {
                 input.continuation.remember_video_tail();
                 Ok(SegmentStreamOutcome::Completed)
             }
             SegmentKind::Media
-                if input.demux.fragments_received() <= fragments_before
-                    || input.demux.media_samples_received() <= samples_before =>
+                if input.demux.fragments_received() <= self.fragments
+                    || input.demux.media_samples_received() <= self.samples =>
             {
                 Ok(SegmentStreamOutcome::Missing)
             }
-            SegmentKind::Subtitle if input.demux.fragments_received() <= fragments_before => {
+            SegmentKind::Subtitle if input.demux.fragments_received() <= self.fragments => {
                 Ok(SegmentStreamOutcome::Missing)
             }
             _ => Ok(SegmentStreamOutcome::Completed),
@@ -1081,7 +1122,7 @@ mod tests {
         impl<T: WireTap> SegmentSource<T> for StaticSource {
             type Body = OnceBody;
             async fn fetch(
-                &mut self,
+                &self,
                 request: ResourceRequest<'_>,
                 _tap: Arc<Mutex<T>>,
             ) -> ClientUtilsResult<ResourceResponse<Self::Body>> {
@@ -1118,13 +1159,15 @@ mod tests {
                 None,
                 SegmentKind::Media,
                 TrackInput {
-                    primary: true,
-                    require_complete: true,
-                    continuation: SegmentContinuation::resume(&mut progress)
-                        .with_access_point_probe(&mut probe),
-                    demux: &mut demux,
+                    track: TrackResponse {
+                        primary: true,
+                        require_complete: true,
+                        continuation: SegmentContinuation::resume(&mut progress)
+                            .with_access_point_probe(&mut probe),
+                        demux: &mut demux,
+                        awaiting_video_keyframe: &mut awaiting_kf,
+                    },
                     sequencer: &mut seq,
-                    awaiting_video_keyframe: &mut awaiting_kf,
                     chunk_counter: None,
                 },
             )

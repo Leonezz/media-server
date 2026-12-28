@@ -1,18 +1,21 @@
 use crate::codec::mpeg4_generic::{
     errors::{RtpMpeg4Error, RtpMpeg4Result},
-    parameters::mode::Mode,
+    parameters::{mode::Mode, stream_type::StreamType},
 };
 use bytes::Bytes;
 use codec_aac::mpeg4_configuration::audio_specific_config::AudioSpecificConfig;
-use sdp_formats::attributes::extension::SdpAttributeExtension;
+use codec_common::audio::AudioFormat;
+use sdp_formats::attributes::{extension::SdpAttributeExtension, rtpmap::RtpMap};
 use wire_codec::WireSchema;
 
-#[derive(Clone, WireSchema)]
+#[derive(Clone, PartialEq, Eq, WireSchema)]
 #[wire(spec = media_standards::RFC3640, syntax = "4.4.1", semantics = "4.1")]
 #[wire(name = "rtp_mpeg4_fmtp")]
 pub struct RtpMpeg4Fmtp {
     #[wire(skip)]
     pub fmt: u8,
+    /// MPEG-4 elementary stream type (ISO/IEC 14496-1 Table 9).
+    pub stream_type: Option<StreamType>,
     /// Decimal MPEG-4 profile and level identifier for the elementary stream.
     pub profile_level_id: u16,
     /// Hex-encoded MPEG-4 decoder configuration (such as AudioSpecificConfig) initializing the codec.
@@ -62,6 +65,7 @@ impl Default for RtpMpeg4Fmtp {
     fn default() -> Self {
         let mut params = Self {
             fmt: 0,
+            stream_type: None,
             profile_level_id: 0,
             config: Bytes::new(),
             mode: Mode::AAChbr,
@@ -85,6 +89,28 @@ impl Default for RtpMpeg4Fmtp {
 }
 
 impl RtpMpeg4Fmtp {
+    /// Resolve the ASC and check the clock and any declared channel count.
+    /// A receiver validates its own interleaving window separately.
+    pub fn aac_config(&self, map: &RtpMap) -> RtpMpeg4Result<(AudioSpecificConfig, AudioFormat)> {
+        let invalid = |field| RtpMpeg4Error::InvalidMapping {
+            field,
+            payload_type: map.payload_type,
+            clock_rate: map.clock_rate,
+        };
+        let asc = AudioSpecificConfig::try_from(self)?;
+        let format = AudioFormat::try_from(&asc)?;
+        if u64::from(format.sample_rate.as_hz()) != map.clock_rate {
+            return Err(invalid("clock_rate"));
+        }
+        if map
+            .encoding_params
+            .is_some_and(|n| n != u64::from(format.channels.count()))
+        {
+            return Err(invalid("channels"));
+        }
+        Ok((asc, format))
+    }
+
     pub(crate) fn au_duration(&self) -> RtpMpeg4Result<u32> {
         let ticks = match self.constant_duration {
             Some(explicit) => u32::try_from(explicit).ok(),
@@ -274,10 +300,15 @@ impl TryFrom<&RtpMpeg4Fmtp> for AudioSpecificConfig {
 impl TryFrom<&AudioSpecificConfig> for RtpMpeg4Fmtp {
     type Error = RtpMpeg4Error;
     fn try_from(value: &AudioSpecificConfig) -> Result<Self, Self::Error> {
-        let mut result = Self::default();
-        let config = value.to_bytes()?;
-        result.config = config;
-        Ok(result)
+        Ok(Self {
+            config: value.to_bytes()?,
+            // Signal non-default steps so peers can time aggregated AUs.
+            constant_duration: value
+                .output_samples_per_frame()
+                .filter(|&ticks| ticks != 1_024)
+                .map(u64::from),
+            ..Default::default()
+        })
     }
 }
 

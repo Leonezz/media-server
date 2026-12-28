@@ -97,6 +97,8 @@ async fn describe_filters_setup_tracks_and_pins_the_requested_decoder_through_pl
         let sdp = response.body_text().unwrap().unwrap();
         assert!(sdp.contains(&format!("control={track}")));
         assert!(!sdp.contains(&format!("control={excluded}")));
+        assert_eq!(sdp.contains("telephone-event/48000"), track == "audio");
+        assert!(!sdp.contains("telephone-event/8000"));
         assert_eq!(sdp.contains("VP8/90000"), track == "video");
         assert!(!sdp.contains("VP9/90000"));
 

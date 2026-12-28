@@ -115,7 +115,13 @@ impl RtmpClientEngine {
                     four_cc::VP8,
                     four_cc::AVC,
                 ],
-                &[four_cc::OPUS, four_cc::AAC, four_cc::MP3, four_cc::AC3],
+                &[
+                    four_cc::OPUS,
+                    four_cc::AAC,
+                    four_cc::MP3,
+                    four_cc::AC3,
+                    four_cc::EAC3,
+                ],
             )
         } else {
             EnhancedRtmpCapabilities::default()
@@ -190,6 +196,7 @@ impl RtmpClientEngine {
                         self.config.emit_mod_ex && peer.supports_nano_offsets(),
                         peer.accepts_audio(four_cc::MP3),
                         peer.accepts_audio(four_cc::AC3),
+                        peer.accepts_audio(four_cc::EAC3),
                     )
                     .restrict_fourcc(
                         peer.accepts_audio(four_cc::AAC),

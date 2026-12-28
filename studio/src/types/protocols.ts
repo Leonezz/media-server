@@ -531,6 +531,7 @@ export interface HttpFmp4SessionSnapshot extends CmafTrackSnapshot {
 }
 
 export interface CmafPackagerSnapshot {
+  segment_format?: 'cmaf' | 'mpegts' | 'dash-isoff';
   stream_id: string;
   instance_id: string;
   publication_id: string;

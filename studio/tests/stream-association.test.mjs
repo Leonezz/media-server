@@ -157,6 +157,32 @@ function windowReport() {
   });
 }
 
+test('ISO BMFF and MPEG-TS windows expose only their own delivery protocol', () => {
+  for (const [format, label, protocol, other, kbps] of [
+    ['dash-isoff', 'DASH ISO BMFF', 'dash', 'hls', 15],
+    ['mpegts', 'MPEG-TS', 'hls', 'dash', 80],
+  ]) {
+    const node = windowReport();
+    node.snapshot.segment_format = format;
+    const card = summarizeWindow(node);
+    assert.equal(card.badge, label + ' 打包窗口');
+    assert.equal(card.cells.length, 3);
+    assert.match(card.cells[2].value, new RegExp(kbps + ' kbps'));
+    assert.doesNotMatch(card.footerLeft, new RegExp(other, 'i'));
+    const projection = projectNode(node);
+    assert.equal(projection.outKbps, kbps);
+    assert.equal(projection.metrics[other + '_kbps'], undefined);
+    const stages = buildMilestoneSteps({ report: node, mergedEvents: [], parentStream: stream('new') });
+    assert.equal(stages.some(step => step.id === other), false);
+    assert.ok(stages.some(step => step.id === protocol));
+    if (format === 'dash-isoff') {
+      assert.match(stages.find(step => step.id === 'segments').detail, /7 个媒体片段/);
+      assert.equal(projection.metrics.delivery_errors, 0);
+      assert.equal(card.status, 'ok');
+    }
+  }
+});
+
 test('the topology keeps detached windows visible, linked windows unique and publishers off the subscriber side', () => {
   const hub = stream('new');
   const window = windowReport();
@@ -270,13 +296,14 @@ test('audio milestones keep measured frame sizes, layouts and profile details wi
   for (const [codec, profile, sample_rate, channels, channel_layout, samples_per_frame, ms] of [
     ['MP3', 'MPEG-2 Layer III', 22050, 1, 'mono', 576, '26.12'],
     ['AC3', 'acmod=7 lfeon=1 bsid=8 320 kbps', 48000, 6, '5.1(side)', 1536, '32.00'],
+    ['EAC3', 'bsid=16 192 kbps', 48000, 2, 'stereo', 1536, '32.00'],
   ]) {
     hub.snapshot.audio_config = { codec, profile, sample_rate, channels, channel_layout, samples_per_frame };
     const step = configStep();
     assert.equal(step.status, 'done');
     assert.equal(step.relMs, 20);
     assert.doesNotMatch(step.title, /AudioSpecificConfig|Opus/);
-    for (const value of [codec === 'AC3' ? 'AC-3' : codec, profile, sample_rate, channels + 'ch',
+    for (const value of [({ AC3: 'AC-3', EAC3: 'E-AC-3' })[codec] ?? codec, profile, sample_rate, channels + 'ch',
       channel_layout, samples_per_frame, ms + ' ms']) assert.ok(step.detail.includes(value), step.detail);
   }
   hub.snapshot.audio_config = { codec: 'AAC', profile: 'LC', sample_rate: 44100, channels: 2 };
@@ -300,7 +327,7 @@ test('audio-only RTSP does not report MPA clock ticks or AC-3 packets as video p
 });
 
 test('FLV audio with in-band configuration never waits for a separate sequence header', () => {
-  for (const audio_codec of ['MP3', 'AC3', 'ac-3']) {
+  for (const audio_codec of ['MP3', 'AC3', 'ac-3', 'EAC3', 'ec-3']) {
     const node = report('httpflv_session', 'pull', {
       audio_codec, has_audio: true, has_video: false, audio_sh_sent: false, video_sh_sent: false,
       audio_tags: 2, video_tags: 0, script_tags: 0, enhanced_flv: audio_codec !== 'MP3',

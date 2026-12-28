@@ -2,7 +2,7 @@
 //! for WebRTC BUNDLE / bidirectional AVPF feedback & RFC 4588 RTX sessions.
 
 use crate::{
-    clock::ClockAnchor,
+    clock::{ClockAnchor, SenderClock},
     errors::RtpSessionResult,
     snapshot::{RtpInboundTrackSnapshot, RtpOutboundTrackSnapshot},
     track_engine::{RtpTrackEngine, Tracks},
@@ -10,7 +10,10 @@ use crate::{
 use iana_formats::{media_types::SUBTYPE_RTX, rtp_parameters::is_rfc5761_rtcp_packet_type};
 use rtp_formats::{
     codec::rtx::{RtxUnwrapOutcome, unwrap_rtx_packet},
-    packet::RtpTrivialPacket,
+    packet::{
+        RtpTrivialPacket,
+        sequencer::{ReorderDecision, RepairSlot},
+    },
     rtcp::{
         RtcpPacket,
         compound_packet::{RtcpCompoundPacket, RtcpValidationMode},
@@ -68,6 +71,8 @@ pub enum InboundRtxResult {
         packet: RtpTrivialPacket,
         repaired_gap: bool,
     },
+    /// A valid retransmission was received but has no available primary slot.
+    Discarded,
     PaddingProbe,
     Malformed,
 }
@@ -151,6 +156,17 @@ impl RtpMuxedEngine {
         self.tracks.contains_key(&ssrc)
     }
 
+    /// A retransmission uses its primary stream's timestamp, even if its
+    /// own first send is much later. Only accepted writes update counters.
+    pub fn set_sender_clock(&mut self, ssrc: u32, clock: SenderClock) {
+        if let Some(track) = self.tracks.get_mut(&ssrc)
+            && let Some(rtx) = track.set_sender_clock(clock)
+            && let Some(repair) = self.tracks.get_mut(&rtx)
+        {
+            repair.set_sender_clock(clock);
+        }
+    }
+
     pub fn poll_track_rtcp_timeout(&self, ssrc: u32) -> Option<Instant> {
         self.tracks.get(&ssrc).map(RtpTrackEngine::poll_timeout)
     }
@@ -176,6 +192,15 @@ impl RtpMuxedEngine {
         }
         self.add_track(rtx_ssrc, clock_rate, 512_000, cname, 1);
         self.set_track_codec(rtx_ssrc, rtx_payload_type.into(), SUBTYPE_RTX);
+    }
+
+    /// The negotiated RTX apt names the primary codec inside RFC 2198 RED.
+    /// Set this after configuring RTX for each media SSRC. Replacing or
+    /// clearing the RTX binding also drops its RED association.
+    pub fn set_outbound_rtx_red(&mut self, media_ssrc: u32, red_pt: u8) {
+        if let Some(track) = self.tracks.get_mut(&media_ssrc) {
+            track.set_outbound_rtx_red(red_pt);
+        }
     }
 
     /// Bind inbound RFC 4588 RTX metadata (`rtx_payload_type`, optional `FID` `remote_rtx_ssrc`)
@@ -228,8 +253,8 @@ impl RtpMuxedEngine {
         }
     }
 
-    /// Decapsulate an incoming RFC 4588 RTX packet, update RTX telemetry on `local_media_ssrc`,
-    /// and mark the recovered `OSN` repaired in `remote_media_ssrc`'s [`LossDetector`](crate::loss_detector::LossDetector).
+    /// Count a bound RFC 4588 packet on its RTX stream. Consult the primary
+    /// reorder window before updating loss or early-repair state for its OSN.
     pub fn process_inbound_rtx(
         &mut self,
         local_media_ssrc: u32,
@@ -237,6 +262,7 @@ impl RtpMuxedEngine {
         media_payload_type: u8,
         rtx_packet: &RtpTrivialPacket,
         now: Instant,
+        repair_slot: impl FnOnce(u16) -> RepairSlot,
     ) -> InboundRtxResult {
         if let Some(track) = self.tracks.get_mut(&rtx_packet.header.ssrc) {
             track.record_remote(rtx_packet, now);
@@ -251,14 +277,18 @@ impl RtpMuxedEngine {
                     original_seq,
                     packet,
                 } => {
-                    let repaired_gap = self
-                        .tracks
-                        .get_mut(&ssrc)
-                        .is_some_and(|track| track.repair_loss(original_seq));
-                    InboundRtxResult::Recovered {
-                        original_seq,
-                        packet,
-                        repaired_gap,
+                    if self.admit_repair(ssrc, original_seq, repair_slot(original_seq)) {
+                        let repaired_gap = self
+                            .tracks
+                            .get_mut(&ssrc)
+                            .is_some_and(|track| track.repair_loss(original_seq));
+                        InboundRtxResult::Recovered {
+                            original_seq,
+                            packet,
+                            repaired_gap,
+                        }
+                    } else {
+                        InboundRtxResult::Discarded
                     }
                 }
             }
@@ -269,6 +299,21 @@ impl RtpMuxedEngine {
             track.record_inbound_rtx(rtx_packet, now, &result);
         }
         result
+    }
+
+    /// Only a committed or abandoned position proves that a pending NACK
+    /// has expired. Neither a duplicate nor an ambiguous jump proves that.
+    pub fn admit_repair(&mut self, media_ssrc: u32, seq: u16, slot: RepairSlot) -> bool {
+        match slot {
+            RepairSlot::Vacant => true,
+            RepairSlot::Expired => {
+                if let Some(track) = self.tracks.get_mut(&media_ssrc) {
+                    track.expire_missing(seq);
+                }
+                false
+            }
+            RepairSlot::Occupied | RepairSlot::OutsideWindow => false,
+        }
     }
 
     pub fn has_pending_loss(&self, media_ssrc: u32) -> bool {
@@ -319,6 +364,60 @@ impl RtpMuxedEngine {
     ) -> RtpSessionResult<(RtcpCompoundPacket, Vec<RtpFeedbackEvent>)> {
         let mode = self.rtcp_validation_mode();
         Tracks::Muxed(&mut self.tracks).receive_rtcp_bytes(now, data, mode)
+    }
+
+    /// Parse once without updating any track. BUNDLE receivers must first
+    /// distinguish primary media, shared-sequence repair and auxiliary SSRCs.
+    pub fn parse_incoming_rtp(data: &[u8]) -> RtpSessionResult<Option<RtpTrivialPacket>> {
+        Tracks::parse_rtp_bytes(data)
+    }
+
+    /// Account for one validated wire packet in the primary sequence space.
+    pub fn record_incoming_primary(&mut self, packet: &RtpTrivialPacket, now: Instant) {
+        if let Some(track) = self.tracks.get_mut(&packet.header.ssrc) {
+            track.receive_primary(now, packet, packet.encoded_len());
+        }
+    }
+
+    /// Account for a bound wire primary after the media window decided its
+    /// position. RFC 3550 §6.4.1 includes late and duplicate receipts. They
+    /// may settle their own NACK, never advance or reset the loss window.
+    pub fn record_reordered_primary(
+        &mut self,
+        local_ssrc: u32,
+        packet: &RtpTrivialPacket,
+        decision: ReorderDecision,
+        now: Instant,
+    ) {
+        if decision.accepted() {
+            self.record_incoming_primary(packet, now);
+        } else if let Some(track) = self.tracks.get_mut(&packet.header.ssrc) {
+            track.record_remote(packet, now);
+            track.expire_missing(packet.header.sequence_number);
+        }
+        self.record_remote_rtp_for_receiver(local_ssrc, packet, now);
+    }
+
+    /// Account for a primary-stream wire packet in both RTCP and receive rates.
+    /// Use this with `observe_primary_sequence` when padding or RED parity
+    /// requires different ordering for the reports and the loss window.
+    pub fn record_primary_receipt(
+        &mut self,
+        local_ssrc: u32,
+        packet: &RtpTrivialPacket,
+        now: Instant,
+    ) {
+        if let Some(track) = self.tracks.get_mut(&packet.header.ssrc) {
+            track.record_remote(packet, now);
+        }
+        self.record_remote_rtp_for_receiver(local_ssrc, packet, now);
+    }
+
+    /// Update only the loss window. The wire receipt is accounted separately.
+    pub fn observe_primary_sequence(&mut self, media_ssrc: u32, sequence: u16, now: Instant) {
+        if let Some(track) = self.tracks.get_mut(&media_ssrc) {
+            track.observe_primary_sequence(sequence, now);
+        }
     }
 
     /// Process an already-classified incoming RTP payload (decrypted SRTP).

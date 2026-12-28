@@ -32,7 +32,10 @@ use mp4_formats::{
 use wire_codec::{NaluPackaging, WireDecode};
 use yams_diagnostics::{Diagnostic, DiagnosticReport, ResultExt, frame};
 
-use super::{Ac3BitrateCorrection, DemuxDiagnostics, Mp4DemuxConfig, Mp4FileInfo, SkippedTracks};
+use super::{
+    Ac3BitrateCorrection, DemuxDiagnostics, MAX_IN_MEMORY_BOX_BYTES, Mp4DemuxConfig, Mp4FileInfo,
+    SkippedTrack, SkippedTracks,
+};
 use crate::{
     cenc::{CencKey, CencKeyRing, CencTrackInfo, decrypt_sample},
     errors::{Mp4AdapterError, Mp4AdapterResult},
@@ -46,8 +49,8 @@ use crate::{
         normalize_timelines_with_floor, ticks_to_ns,
     },
     track::{
-        DecodedTrackConfig, build_stream_metadata, decode_sample_entry, decode_subtitle_entry,
-        supports_cmaf_audio_codec,
+        DecodedTrackConfig, MpegAudioDeclaration, build_stream_metadata, decode_sample_entry,
+        decode_subtitle_entry, supports_cmaf_audio_codec,
     },
 };
 
@@ -55,7 +58,6 @@ use crate::{
 /// parameter evidence, in a local slot discarded on any sample failure.
 #[derive(Default)]
 struct SampleContext<'a> {
-    flags_explicit: bool,
     from_fragment: bool,
     senc_entry: Option<&'a SampleEncryptionEntry>,
     parameter_output: Option<&'a mut Option<SampleParameters>>,
@@ -221,13 +223,13 @@ impl SelectedTrack {
             .next_dts_ticks
             .and_then(|ticks| PresentationEdit::from_track(trak, moov.mvhd.timescale, ticks));
         // No synthesized startup header until the first sample has proved
-        // the MPEG layer or verified the AC-3 sync frame against dac3.
+        // the MPEG layer or verified the syncframes against dac3 or dec3.
         let needs_configuration = matches!(
             descriptions.get(initial_slot).and_then(Option::as_ref),
             Some(
                 DecodedTrackConfig::MpegAudio { .. }
                     | DecodedTrackConfig::Audio {
-                        codec: AudioCodecCommon::AC3,
+                        codec: AudioCodecCommon::AC3 | AudioCodecCommon::EAC3,
                         ..
                     }
             )
@@ -313,6 +315,34 @@ impl SelectedTrack {
         raw: &Bytes,
     ) -> Mp4AdapterResult<()> {
         let (codec, bitrate_bps) = match self.entry(slot) {
+            DecodedTrackConfig::Audio {
+                config: AudioConfig::Eac3(cfg),
+                ..
+            } => {
+                if sample.clock.duration != codec_ac3::Eac3Packet::ISO_SAMPLE_TICKS {
+                    return Err(Mp4AdapterError::InvalidSampleTable(format!(
+                        "track {} E-AC-3 sample at {} has {} ticks, expected {}",
+                        self.frag.track_id,
+                        sample.file_offset,
+                        sample.clock.duration,
+                        codec_ac3::Eac3Packet::ISO_SAMPLE_TICKS,
+                    )));
+                }
+                return crate::track::validate_eac3_sample(cfg, raw).ctx(
+                    Mp4AdapterError::DecodeAudioSample,
+                    |error| {
+                        frame!(
+                            "mp4.decode_audio_sample",
+                            track_id = self.frag.track_id,
+                            description_index = sample.sample_description_index,
+                            codec = AudioCodecCommon::EAC3.get_codec_name(),
+                            file_offset = sample.file_offset,
+                            bytes = sample.size
+                        )
+                        .with_reason(error.diagnostic())
+                    },
+                );
+            }
             DecodedTrackConfig::MpegAudio { bitrate_bps, .. } => {
                 (AudioCodecCommon::MP3, *bitrate_bps)
             }
@@ -559,11 +589,7 @@ impl SelectedTrack {
                 }
                 // A sync flag is a container claim. Inter pictures and
                 // show-existing instructions cannot become restart points.
-                let is_key = unit.is_random_access_with_hint(
-                    sample.is_sync
-                        && context.flags_explicit
-                        && matches!(codec, VideoCodecCommon::AVC | VideoCodecCommon::HEVC),
-                );
+                let is_key = unit.is_random_access();
                 let frame_type = if is_key {
                     FrameType::KeyFrame
                 } else {
@@ -667,11 +693,27 @@ impl SelectedTrack {
     }
 }
 
+/// An empty sample table is conclusive only in a non-fragmented movie.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum SampleLayout {
+    Flat,
+    FragmentedFile,
+    FragmentStream,
+}
+
+impl SampleLayout {
+    fn reads_tables(self) -> bool {
+        self != Self::FragmentStream
+    }
+}
+
 /// Only automatic selections with no media delivered yet may change tracks.
 #[derive(Clone, Default)]
 struct TrackSelection {
     active: Option<SelectedTrack>,
     alternates: VecDeque<SelectedTrack>,
+    /// An explicit track remains mandatory even if a later moof restricts it.
+    required: bool,
 }
 
 impl TrackSelection {
@@ -702,12 +744,12 @@ pub(crate) struct DemuxTracks {
     timeline_committed: bool,
 }
 
-pub(super) struct IndexedTracks {
-    pub(super) tracks: DemuxTracks,
-    pub(super) file_info: Mp4FileInfo,
-    pub(super) startup_frames: Vec<MediaFrame>,
-    pub(super) video_samples: Vec<IndexedSample>,
-    pub(super) audio_samples: Vec<IndexedSample>,
+pub(crate) struct IndexedTracks {
+    pub(crate) tracks: DemuxTracks,
+    pub(crate) file_info: Mp4FileInfo,
+    pub(crate) startup_frames: Vec<MediaFrame>,
+    pub(crate) video_samples: Vec<IndexedSample>,
+    pub(crate) audio_samples: Vec<IndexedSample>,
 }
 
 impl DemuxTracks {
@@ -802,25 +844,17 @@ impl DemuxTracks {
         self.timeline_shift_ns = (shift > 0).then_some(shift);
     }
 
-    fn new(
+    fn select(
         moov: &MovieBox,
         config: &Mp4DemuxConfig,
-        read_sample_tables: bool,
-    ) -> Mp4AdapterResult<Self> {
+        layout: SampleLayout,
+    ) -> Mp4AdapterResult<(Self, Vec<SkippedTrack>)> {
         let mut failures = TrackFailures::default();
         let mut select = |include, handler, id, label| {
             if !include {
                 return Ok(TrackSelection::default());
             }
-            select_track(
-                moov,
-                handler,
-                id,
-                label,
-                read_sample_tables,
-                config,
-                &mut failures,
-            )
+            select_track(moov, handler, id, label, layout, config, &mut failures)
         };
         let video = select(
             config.include_video,
@@ -835,7 +869,7 @@ impl DemuxTracks {
             "audio",
         )?;
         let subtitle = if config.include_subtitles {
-            select_subtitle_track(moov, read_sample_tables, &mut failures)?
+            select_subtitle_track(moov, layout.reads_tables(), &mut failures)?
         } else {
             None
         };
@@ -844,48 +878,75 @@ impl DemuxTracks {
         }
         let skipped_tracks = failures.first.map(|error| {
             Arc::new(SkippedTracks {
-                count: failures.count,
+                count: failures.skipped.len(),
                 first_failure: DiagnosticReport::capture(&error)
                     .with_fallback(error.diagnostic_or("mp4.decode_track")),
             })
         });
-        Ok(Self {
-            skipped_tracks,
-            video,
-            audio,
-            subtitle,
-            all_trex: moov
-                .mvex
-                .as_ref()
-                .map(|m| Arc::from(m.trexs.as_slice()))
-                .unwrap_or_default(),
-            timeline_shift_ns: None,
-            timeline_committed: false,
-        })
+        Ok((
+            Self {
+                skipped_tracks,
+                video,
+                audio,
+                subtitle,
+                all_trex: moov
+                    .mvex
+                    .as_ref()
+                    .map(|m| Arc::from(m.trexs.as_slice()))
+                    .unwrap_or_default(),
+                timeline_shift_ns: None,
+                timeline_committed: false,
+            },
+            failures.skipped,
+        ))
     }
 
-    pub(super) fn open_file(
+    /// Seekable inputs can confirm in-band audio before the first read. A pipe
+    /// defers that confirmation to the same decoder when the sample arrives.
+    pub(crate) fn open_indexed(
         moov: &MovieBox,
         config: &Mp4DemuxConfig,
         major_brand: Option<String>,
         is_fragmented: bool,
-        file_len: u64,
-        mut read_audio: impl FnMut(u32, IndexedSample) -> Mp4AdapterResult<Bytes>,
+        file_len: Option<u64>,
+        mut read_audio: impl FnMut(u32, IndexedSample) -> Mp4AdapterResult<Option<Bytes>>,
     ) -> Mp4AdapterResult<IndexedTracks> {
-        let mut tracks = Self::new(moov, config, true)?;
-        let expand = |selected: Option<&SelectedTrack>| {
-            let Some(selected) = selected else {
+        let layout = if is_fragmented {
+            SampleLayout::FragmentedFile
+        } else {
+            SampleLayout::Flat
+        };
+        let (mut tracks, skipped) = Self::select(moov, config, layout)?;
+        let [video, audio] = [&tracks.video, &tracks.audio].map(|selection| {
+            selection.active.as_ref().map(|selected| {
+                moov.tracks
+                    .iter()
+                    .find(|t| t.tkhd.track_id == selected.frag.track_id)
+                    .expect("selected track exists")
+            })
+        });
+        // A pipe holds both selected indexes. Count uniform stsz runs before
+        // expanding either, without charging tracks we will never read.
+        if file_len.is_none() {
+            let samples = [video, audio]
+                .into_iter()
+                .flatten()
+                .map(|track| u64::from(track.mdia.minf.stbl.stsz.sample_count()))
+                .sum::<u64>();
+            if samples > MAX_IN_MEMORY_BOX_BYTES / size_of::<IndexedSample>() as u64 {
+                return Err(Mp4AdapterError::SeekRequired {
+                    layout: "sample_index_budget",
+                });
+            }
+        }
+        let expand = |track: Option<&TrackBox>| {
+            let Some(track) = track else {
                 return Ok(Vec::new());
             };
-            let trak = moov
-                .tracks
-                .iter()
-                .find(|t| t.tkhd.track_id == selected.frag.track_id)
-                .expect("selected track exists");
-            expand_track_samples(trak, moov.mvhd.timescale, Some(file_len))
+            expand_track_samples(track, moov.mvhd.timescale, file_len)
         };
-        let mut video_samples = expand(tracks.video.active.as_ref())?;
-        let mut audio_samples = expand(tracks.audio.active.as_ref())?;
+        let mut video_samples = expand(video)?;
+        let mut audio_samples = expand(audio)?;
         if let Some(audio) = &mut tracks.audio.active
             && audio.needs_configuration
             && let Some(&sample) = audio_samples.first()
@@ -893,15 +954,39 @@ impl DemuxTracks {
             let slot = audio
                 .frag
                 .description_slot(sample.sample_description_index)?;
-            let raw = read_audio(audio.frag.track_id, sample)?;
-            audio.confirm_audio(slot, sample, &raw)?;
-            audio.active_slot = slot;
-            audio.needs_configuration = false;
+            // MP3 and AC-3 use one frame. An ec-3 sample can group several
+            // syncframes across independent services and dependent substreams.
+            const SINGLE_FRAME_LIMIT: usize = 4096;
+            let limit = match audio.entry(slot) {
+                DecodedTrackConfig::Audio {
+                    config: AudioConfig::Eac3(_),
+                    ..
+                } => codec_ac3::Eac3Packet::MAX_BYTES,
+                _ => SINGLE_FRAME_LIMIT,
+            };
+            if sample.size as usize > limit {
+                return Err(Mp4AdapterError::InvalidSampleTable(
+                    "oversize self-describing audio sample".into(),
+                ));
+            }
+            // Protected samples are only clear in build_frame. Keep their
+            // configuration pending until that normal per-sample path, without
+            // advancing the auxiliary-data cursor during the initial probe.
+            if !audio.cenc[slot]
+                .as_ref()
+                .is_some_and(|info| info.is_protected)
+                && let Some(raw) = read_audio(audio.frag.track_id, sample)?
+            {
+                audio.confirm_audio(slot, sample, &raw)?;
+                audio.active_slot = slot;
+                audio.needs_configuration = false;
+            }
         }
         let (file_info, startup_frames) = tracks.startup(
             moov,
             major_brand,
             is_fragmented,
+            skipped,
             &video_samples,
             &audio_samples,
         )?;
@@ -939,18 +1024,21 @@ impl DemuxTracks {
         config: &Mp4DemuxConfig,
         major_brand: Option<String>,
     ) -> Mp4AdapterResult<(Self, Mp4FileInfo, Vec<MediaFrame>)> {
-        if !moov.has_mvex()
-            && moov
-                .tracks
-                .iter()
-                .any(|t| t.mdia.minf.stbl.stsz.sample_count() > 0)
+        if moov
+            .tracks
+            .iter()
+            .any(|t| t.mdia.minf.stbl.stsz.sample_count() > 0)
         {
-            return Err(Mp4AdapterError::InvalidFragment(
-                "non-fragmented MP4 with sample tables requires seekable file input".into(),
-            ));
+            return Err(Mp4AdapterError::SeekRequired {
+                layout: if moov.has_mvex() {
+                    "hybrid_movie"
+                } else {
+                    "sample_tables_in_fragment_stream"
+                },
+            });
         }
-        let tracks = Self::new(moov, config, false)?;
-        let (file_info, frames) = tracks.startup(moov, major_brand, true, &[], &[])?;
+        let (tracks, skipped) = Self::select(moov, config, SampleLayout::FragmentStream)?;
+        let (file_info, frames) = tracks.startup(moov, major_brand, true, skipped, &[], &[])?;
         Ok((tracks, file_info, frames))
     }
 
@@ -959,6 +1047,7 @@ impl DemuxTracks {
         moov: &MovieBox,
         major_brand: Option<String>,
         is_fragmented: bool,
+        skipped_track_details: Vec<SkippedTrack>,
         video_samples: &[IndexedSample],
         audio_samples: &[IndexedSample],
     ) -> Mp4AdapterResult<(Mp4FileInfo, Vec<MediaFrame>)> {
@@ -993,6 +1082,7 @@ impl DemuxTracks {
                 .as_ref()
                 .and_then(|t| t.last_ac3_correction),
             major_brand,
+            skipped_track_details,
             duration_ns,
             is_fragmented,
             video_track_id: self.video.active.as_ref().map(|t| t.frag.track_id),
@@ -1075,11 +1165,15 @@ impl DemuxTracks {
         )
     }
 
-    pub(super) fn record_audio_correction(
+    pub(crate) fn confirm_audio_info(
         &self,
         info: &mut Mp4FileInfo,
+        fs: FragmentSample,
         diagnostics: &mut DemuxDiagnostics,
     ) {
+        if fs.kind != FragmentTrackKind::Audio {
+            return;
+        }
         if let Some(correction) = self
             .audio
             .active
@@ -1089,6 +1183,19 @@ impl DemuxTracks {
         {
             info.last_ac3_correction = Some(correction);
             diagnostics.correction(correction);
+        }
+        // Indexed pipes and protected files learn the configuration on the first packet,
+        // but their sample counts already come from stsz.
+        if info.audio_codec.is_none() {
+            // A later sample in the same mdat may have selected a different slot.
+            let slot = (fs.sample.sample_description_index - 1) as usize;
+            if let DecodedTrackConfig::Audio { codec, format, .. } =
+                self.selected(fs.kind).entry(slot)
+            {
+                info.audio_codec = Some(*codec);
+                info.sample_rate = Some(format.sample_rate.as_hz());
+                info.channels = Some(format.channels.count());
+            }
         }
     }
 
@@ -1104,18 +1211,7 @@ impl DemuxTracks {
                 info.has_b_frames |= fs.sample.clock.composition_offset != 0;
             }
             FragmentTrackKind::Audio => {
-                self.record_audio_correction(info, diagnostics);
-                // The decoder checked the index before committing this sample.
-                // The active slot may already refer to a later sample in the mdat.
-                let slot = (fs.sample.sample_description_index - 1) as usize;
-                if info.audio_codec.is_none()
-                    && let DecodedTrackConfig::Audio { codec, format, .. } =
-                        self.selected(fs.kind).entry(slot)
-                {
-                    info.audio_codec = Some(*codec);
-                    info.sample_rate = Some(format.sample_rate.as_hz());
-                    info.channels = Some(format.channels.count());
-                }
+                self.confirm_audio_info(info, fs, diagnostics);
                 info.total_audio_samples = info.total_audio_samples.saturating_add(1)
             }
             FragmentTrackKind::Subtitle => {}
@@ -1145,7 +1241,7 @@ impl DemuxTracks {
         self.selected(kind).frag.track_id
     }
 
-    pub(super) fn decode_sample(
+    pub(crate) fn decode_sample(
         &mut self,
         fs: FragmentSample,
         raw: Bytes,
@@ -1167,7 +1263,6 @@ impl DemuxTracks {
             fs.sample,
             self.timeline_shift_ns.unwrap_or_default(),
             SampleContext {
-                flags_explicit: fs.flags_explicit,
                 from_fragment,
                 senc_entry,
                 parameter_output: None,
@@ -1232,8 +1327,18 @@ impl DemuxTracks {
             info.sample_rate = metadata.audio_sample_rate;
             info.channels = metadata.audio_channels;
         }
-        for (track_id, grouping_type) in [video, audio, subtitle].into_iter().flatten() {
-            if self.video.active.is_none() && self.audio.active.is_none() && self.subtitle.is_none()
+        for (restricted, kind, required) in [
+            (video, FragmentTrackKind::Video, self.video.required),
+            (audio, FragmentTrackKind::Audio, self.audio.required),
+            (subtitle, FragmentTrackKind::Subtitle, false),
+        ] {
+            let Some((track_id, grouping_type)) = restricted else {
+                continue;
+            };
+            if required
+                || (self.video.active.is_none()
+                    && self.audio.active.is_none()
+                    && self.subtitle.is_none())
             {
                 return Err(Mp4AdapterError::UnsupportedEssentialGroup {
                     track_id,
@@ -1242,6 +1347,11 @@ impl DemuxTracks {
             }
             info.skipped_essential_groups
                 .push((track_id, grouping_type));
+            info.skipped_track_details.push(SkippedTrack {
+                track_id,
+                kind,
+                reason: "mp4.unsupported_essential_group",
+            });
         }
         Ok(())
     }
@@ -1516,27 +1626,33 @@ fn decode_description(
         )));
     }
     if let DecodedTrackConfig::Audio {
-        config: AudioConfig::Ac3(ac3),
+        codec: AudioCodecCommon::AC3 | AudioCodecCommon::EAC3,
+        format,
         ..
     } = &decoded
-        && ac3.sample_rate() != trak.mdia.mdhd.timescale.get()
+        && format.sample_rate.as_hz() != trak.mdia.mdhd.timescale.get()
     {
         return Err(Mp4AdapterError::AudioRateMismatch {
             declared: trak.mdia.mdhd.timescale.get(),
-            actual: ac3.sample_rate(),
+            actual: format.sample_rate.as_hz(),
         });
     }
     Ok((decoded, cenc_info, cenc_key))
 }
 
-/// CMAF must reject unsupported profiles even on a non-selected sibling.
-/// Encrypted descriptions are unwrapped only to inspect their underlying codec
-/// profile; missing decryption keys are surfaced by `DemuxTracks::open_stream`.
-pub(crate) fn validate_cmaf_audio(moov: &MovieBox) -> Mp4AdapterResult<()> {
+/// Validate every description, including unselected siblings. An explicit
+/// MPEG audio declaration applies only to the selected ISO BMFF representation.
+/// The ordinary CMAF path still checks encrypted entries before key lookup.
+pub(crate) fn validate_segmented_audio(
+    moov: &MovieBox,
+    mpeg_audio: Option<MpegAudioDeclaration>,
+) -> Mp4AdapterResult<()> {
+    let mut has_audio = false;
     for track in &moov.tracks {
         if track.mdia.hdlr.handler_type != HandlerType::Audio {
             continue;
         }
+        has_audio = true;
         let id = track.tkhd.track_id;
         if track.mdia.minf.stbl.stsd.entries.is_empty() {
             return Err(Mp4AdapterError::InvalidSampleTable(format!(
@@ -1566,7 +1682,16 @@ pub(crate) fn validate_cmaf_audio(moov: &MovieBox) -> Mp4AdapterResult<()> {
                         .with_reason(e.diagnostic())
                 })?,
             };
-            if !matches!(decoded, DecodedTrackConfig::Audio { codec, .. } if supports_cmaf_audio_codec(codec))
+            if let Some(expected) = mpeg_audio {
+                if inner.is_some()
+                    || !matches!(decoded, DecodedTrackConfig::MpegAudio { version, .. } if expected.accepts(version))
+                {
+                    return Err(Mp4AdapterError::DashAudioDescription {
+                        track_id: id,
+                        description_index: slot + 1,
+                    });
+                }
+            } else if !matches!(decoded, DecodedTrackConfig::Audio { codec, .. } if supports_cmaf_audio_codec(codec))
             {
                 return Err(Mp4AdapterError::UnsupportedCodec(format!(
                     "unsupported CMAF audio description in track {id}"
@@ -1574,19 +1699,30 @@ pub(crate) fn validate_cmaf_audio(moov: &MovieBox) -> Mp4AdapterResult<()> {
             }
         }
     }
+    if mpeg_audio.is_some() && !has_audio {
+        return Err(Mp4AdapterError::NoSupportedTracks);
+    }
     Ok(())
 }
 
 #[derive(Default)]
 struct TrackFailures {
     first: Option<Mp4AdapterError>,
-    count: usize,
+    skipped: Vec<SkippedTrack>,
 }
 
 impl TrackFailures {
-    fn record(&mut self, error: Mp4AdapterError) {
+    fn record(&mut self, track_id: u32, kind: FragmentTrackKind, error: Mp4AdapterError) {
+        let reason = yams_diagnostics::DiagnosticReport::attached_reason(&error).map_or_else(
+            || error.diagnostic_or("mp4.decode_track").code(),
+            |r| r.code(),
+        );
+        self.skipped.push(SkippedTrack {
+            track_id,
+            kind,
+            reason,
+        });
         self.first.get_or_insert(error);
-        self.count += 1;
     }
 }
 
@@ -1653,7 +1789,7 @@ fn select_subtitle_track(
                 Ok(Some(entries)) => entries,
                 Ok(None) => continue,
                 Err(error) => {
-                    failures.record(error);
+                    failures.record(trak.tkhd.track_id, FragmentTrackKind::Subtitle, error);
                     continue;
                 }
             };
@@ -1673,11 +1809,12 @@ fn select_track(
     desired_handler: HandlerType,
     explicit_id: Option<u32>,
     label: &'static str,
-    read_sample_tables: bool,
+    layout: SampleLayout,
     config: &Mp4DemuxConfig,
     failures: &mut TrackFailures,
 ) -> Mp4AdapterResult<TrackSelection> {
     let tracks = &moov.tracks;
+    let read_sample_tables = layout.reads_tables();
     let decode = |trak: &TrackBox| {
         let entries = match unsupported_essential_group(&trak.mdia.minf.stbl.sgpd) {
             Some(grouping_type) => Err(Mp4AdapterError::UnsupportedEssentialGroup {
@@ -1686,7 +1823,7 @@ fn select_track(
             }),
             None => decode_track_stsd_entries(trak, desired_handler, &config.cenc_keys),
         };
-        match entries {
+        let decoded = match entries {
             Err(err @ Mp4AdapterError::EncryptedTrack { .. }) => Err(err),
             other => other.ctx(Mp4AdapterError::DecodeTrack, |e| {
                 frame!(
@@ -1697,7 +1834,11 @@ fn select_track(
                 )
                 .with_reason(e.diagnostic())
             }),
+        }?;
+        if layout == SampleLayout::Flat && trak.mdia.minf.stbl.stsz.sample_count() == 0 {
+            return Err(Mp4AdapterError::EmptyTrack(trak.tkhd.track_id));
         }
+        Ok(decoded)
     };
     if let Some(id) = explicit_id {
         let trak = tracks
@@ -1719,11 +1860,17 @@ fn select_track(
                 read_sample_tables,
             )?),
             alternates: VecDeque::new(),
+            required: true,
         });
     }
 
     // Enabled tracks have priority, but each matching candidate gets one attempt.
     let mut selection = TrackSelection::default();
+    let kind = match desired_handler {
+        HandlerType::Video => FragmentTrackKind::Video,
+        HandlerType::Audio => FragmentTrackKind::Audio,
+        _ => unreachable!("only audio and video share A/V selection"),
+    };
     for enabled in [true, false] {
         for trak in tracks {
             if trak.mdia.hdlr.handler_type != desired_handler || trak.tkhd.is_enabled() != enabled {
@@ -1738,7 +1885,7 @@ fn select_track(
             let decoded = match decode(trak) {
                 Ok(decoded) => decoded,
                 Err(error) => {
-                    failures.record(error);
+                    failures.record(trak.tkhd.track_id, kind, error);
                     continue;
                 }
             };
@@ -1757,7 +1904,7 @@ fn select_track(
             } else {
                 match track {
                     Ok(track) => selection.alternates.push_back(track),
-                    Err(error) => failures.record(error),
+                    Err(error) => failures.record(trak.tkhd.track_id, kind, error),
                 }
             }
         }

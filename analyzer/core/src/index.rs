@@ -296,17 +296,19 @@ impl Navigation {
             }
             add(&packet.byte_range, EntityAnchor::Packet(packet.id));
         }
+        let mut wire_segments = Vec::new();
         for event in draft
             .transport
             .range(base.map_or(0, |s| s.transport.len())..)
         {
             // A captured wire record has local wire offsets, never source offsets.
             if let Some(record) = &event.wire {
-                index.wire.append(event.id, record);
+                index.wire.append(event.id, record, &mut wire_segments);
             } else {
                 add(&event.byte_range, EntityAnchor::Transport(event.id));
             }
         }
+        index.wire.link_media(wire_segments);
         for sig in draft
             .signaling
             .range(base.map_or(0, |s| s.signaling.len())..)
@@ -393,6 +395,7 @@ impl Navigation {
         });
         SessionSummary {
             format,
+            live_source: draft.live_source,
             total_bytes,
             duration_ms,
             frame_count: draft.frames.len(),

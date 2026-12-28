@@ -5,6 +5,7 @@ pub mod fmtp;
 pub mod media_direction;
 pub mod orient;
 pub mod rfc5576;
+pub mod rtcp;
 pub mod rtpmap;
 use std::{fmt, str::FromStr};
 
@@ -68,6 +69,10 @@ where
 #[wire_transient(
     colon,
     doc = "Colon delimiter separating the attribute name from its value in value attributes."
+)]
+#[wire_transient(
+    trailing_whitespace,
+    doc = "Horizontal padding after a structured attribute value."
 )]
 pub struct SDPTrivialAttribute {
     /// Attribute token preceding any colon, identifying a property or value attribute at session or media level.
@@ -147,49 +152,82 @@ impl SDPAttribute {
         let s = c.remaining_str();
         let (k, has_colon, v) = match s.split_once(':') {
             Some((k, v)) => (k, true, v),
-            None => (s, false, ""),
+            None => (s, false, &s[s.len()..]),
         };
         c.record_str(f.name, k);
         if has_colon {
             c.record_str(f.colon, &s[k.len()..k.len() + 1]);
+            // RFC 8866 §§5.13, 9: byte-string is nonempty. SP and HTAB are
+            // data, and a colon never introduces a property attribute.
+            extension::required_token(c, f.value, Some(v), "attribute-value")?;
+            if v.contains(['\0', '\r', '\n']) {
+                c.try_map_redacted_str::<(), _>(f.value, v, |_| {
+                    Err(SDPError::InvalidAttributeLine("attribute-value"))
+                })?;
+            }
         }
-        match k {
+        let text_value = |c: &mut C| -> Result<String, SDPError> {
+            let value = extension::required_token(c, f.attr_value, Some(v), "attribute-value")?;
+            Ok(c.record_str(f.attr_value, value).to_owned())
+        };
+        // Keep byte-string values intact. Only structured attributes accept
+        // trailing horizontal whitespace as padding outside their grammar.
+        let mut trailing = "";
+        let mut token = || {
+            let value = v.trim_end_matches([' ', '\t']);
+            trailing = &v[value.len()..];
+            value
+        };
+        let attr = match k {
             #[allow(deprecated)]
-            "cat" => Ok(Self::Cat(c.record_str(f.attr_value, v).to_owned())),
+            "cat" => Ok(Self::Cat(text_value(c)?)),
             #[allow(deprecated)]
-            "keywds" => Ok(Self::Keywds(c.record_str(f.attr_value, v).to_owned())),
-            "tool" => Ok(Self::Tool(c.record_str(f.attr_value, v).to_owned())),
+            "keywds" => Ok(Self::Keywds(text_value(c)?)),
+            "tool" => Ok(Self::Tool(text_value(c)?)),
             "ptime" => Ok(Self::PTime(c.parse_float_str::<f64, _, _>(
                 f.attr_value,
-                v,
+                token(),
                 |err| SDPError::decimal("ptime", err),
             )?)),
             "maxptime" => Ok(Self::MaxPTime(c.parse_float_str::<f64, _, _>(
                 f.attr_value,
-                v,
+                token(),
                 |err| SDPError::decimal("maxptime", err),
             )?)),
             "rtpmap" => Ok(Self::RtpMap(c.scope_str(
                 f.rtpmap,
-                v,
+                token(),
                 RtpMap::decode_text,
             )?)),
             "recvonly" | "sendrecv" | "sendonly" | "inactive" => {
-                Ok(Self::MediaDirection(k.parse().unwrap()))
+                if has_colon {
+                    c.try_map_str::<&str, _, _>(f.value, v, |_| {
+                        Err(SDPError::SyntaxError("media direction takes no value"))
+                    })?;
+                }
+                Ok(Self::MediaDirection(k.parse()?))
             }
-            "orient" => Ok(Self::Orient(c.parse_from_str(f.attr_value, v, |e| e)?)),
-            "type" => Ok(Self::Type(c.parse_from_str(f.attr_value, v, |e| e)?)),
-            "charset" => Ok(Self::Charset(c.record_str(f.attr_value, v).to_owned())),
-            "sdplang" => Ok(Self::SDPLang(c.record_str(f.attr_value, v).to_owned())),
-            "lang" => Ok(Self::Lang(c.record_str(f.attr_value, v).to_owned())),
+            "orient" => Ok(Self::Orient(c.parse_from_str(
+                f.attr_value,
+                token(),
+                |e| e,
+            )?)),
+            "type" => Ok(Self::Type(c.parse_from_str(
+                f.attr_value,
+                token(),
+                |e| e,
+            )?)),
+            "charset" => Ok(Self::Charset(text_value(c)?)),
+            "sdplang" => Ok(Self::SDPLang(text_value(c)?)),
+            "lang" => Ok(Self::Lang(text_value(c)?)),
             "framerate" => Ok(Self::Framerate(c.parse_float_str::<f64, _, _>(
                 f.attr_value,
-                v,
+                token(),
                 |err| SDPError::decimal("framerate", err),
             )?)),
             "quality" => Ok(Self::Quality(c.parse_uint_str::<u64, _, _>(
                 f.attr_value,
-                v,
+                token(),
                 |err| SDPError::integer("quality", err),
             )?)),
             "fmtp" => {
@@ -203,11 +241,11 @@ impl SDPAttribute {
             }
             "crypto" => Ok(Self::Crypto(c.scope_str(
                 f.crypto,
-                v,
+                token(),
                 SdpCryptoAttribute::decode_text,
             )?)),
             _ => {
-                let opt_val = if has_colon && !v.is_empty() {
+                let opt_val = if has_colon {
                     let _ = c.record_str(f.value, v);
                     Some(v)
                 } else {
@@ -221,7 +259,11 @@ impl SDPAttribute {
                     value: opt_val.map(str::to_owned),
                 }))
             }
+        };
+        if attr.is_ok() && !trailing.is_empty() {
+            c.record_str(f.trailing_whitespace, trailing);
         }
+        attr
     }
 }
 

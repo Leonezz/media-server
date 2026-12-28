@@ -51,6 +51,7 @@ chrono = { workspace = true }
 dash-formats = { workspace = true }
 hls-formats = { workspace = true }
 mp4-adapter = { workspace = true }
+mpegts-adapter = { workspace = true }
 mp4-formats = { workspace = true }
 media-core = { workspace = true }
 scte35-formats = { workspace = true }
@@ -71,5 +72,7 @@ yams-diagnostics = { workspace = true, features = ["test-support"] }
 tokio = { workspace = true, features = ["test-util"] }
 stream-center = { workspace = true, features = ["test-support"] }
 codec-aac = { workspace = true }
+codec-h264 = { workspace = true }
 codec-vp8 = { workspace = true }
+mpegts-formats = { workspace = true }
 tracing-subscriber = { workspace = true }

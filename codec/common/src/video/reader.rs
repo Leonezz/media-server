@@ -4,17 +4,182 @@ use codec_hevc::{
     nalu::{HevcNaluHeader, HevcNaluType},
     params::HevcSps,
 };
-use wire_codec::nalu::{find_annexb_nalu_ranges, has_annexb_prefix};
+use codec_vp8::{
+    frame::{Vp8Frame, Vp8FrameHeader},
+    vpcc::{VpCodec, VpCodecConfigurationRecord},
+};
+use codec_vp9::{config::inspect_vp9_sample, header::Vp9FrameHeader};
 use wire_codec::{
     ByteReader, NaluPackaging, WireDecode,
-    nalu::{split_annexb_nalus, split_length_prefixed_nalus},
+    nalu::{
+        find_annexb_nalu_ranges, has_annexb_prefix, split_annexb_nalus, split_length_prefixed_nalus,
+    },
 };
 
 use yams_diagnostics::{Diagnostic, ResultExt, frame};
 
 use crate::errors::{CodecCommonError, CodecCommonResult};
 
-use super::{VideoCodecCommon, VideoFrameUnit};
+use super::{VideoCodecCommon, VideoConfig, VideoFrameUnit, Vp8VideoConfig, Vp9VideoConfig};
+
+/// A configuration record and a frame header carry complementary facts.
+/// Only the frame header supplies display dimensions when a container carries
+/// bare vpcC. Keep declarations distinct from values inferred in-band.
+#[derive(Debug, Clone, Copy)]
+pub struct VpTrack {
+    codec: VpCodec,
+    source: VpSource,
+}
+
+#[derive(Debug, Clone, Copy)]
+enum VpSource {
+    Declared {
+        record: VpCodecConfigurationRecord,
+        dimensions: Option<(u32, u32)>,
+    },
+    InBand(Option<(VpCodecConfigurationRecord, (u32, u32))>),
+}
+
+pub enum VpSample {
+    AwaitingKeyframe,
+    Frame {
+        config: Option<VideoConfig>,
+        keyframe: bool,
+        payload: VideoFrameUnit,
+    },
+}
+
+impl VpTrack {
+    pub fn in_band(codec: VpCodec) -> Self {
+        Self {
+            codec,
+            source: VpSource::InBand(None),
+        }
+    }
+
+    pub fn from_config(config: &VideoConfig) -> Option<Self> {
+        let (codec, record) = match config {
+            VideoConfig::Vp8(c) => (VpCodec::Vp8, c.vpcc),
+            VideoConfig::Vp9(c) => (VpCodec::Vp9, c.vpcc),
+            _ => return None,
+        };
+        Some(Self {
+            codec,
+            source: VpSource::Declared {
+                record,
+                dimensions: config.dimensions().filter(|&(w, h)| w > 0 && h > 0),
+            },
+        })
+    }
+
+    pub fn codec_id(&self) -> VideoCodecCommon {
+        match self.codec {
+            VpCodec::Vp8 => VideoCodecCommon::VP8,
+            VpCodec::Vp9 => VideoCodecCommon::VP9,
+        }
+    }
+
+    pub fn ready(&self) -> bool {
+        matches!(
+            self.source,
+            VpSource::Declared {
+                dimensions: Some(_),
+                ..
+            } | VpSource::InBand(Some(_))
+        )
+    }
+
+    /// Validate the whole sample first, including every indexed VP9 frame.
+    /// Send one effective configuration immediately before its first dependent
+    /// picture. A container sync flag alone cannot establish a restart point.
+    pub fn decode(&mut self, bytes: Bytes) -> CodecCommonResult<VpSample> {
+        let declared = match self.source {
+            VpSource::Declared { record, .. } => Some(record),
+            VpSource::InBand(_) => None,
+        };
+        let (payload, picture) = match self.codec {
+            VpCodec::Vp8 => {
+                let header = vp8_header(&bytes)?;
+                let picture = header.keyframe().map(|kf| {
+                    let record =
+                        declared.unwrap_or_else(|| Vp8VideoConfig::from_keyframe_header(kf).vpcc);
+                    (record, kf.display_dimensions())
+                });
+                (VideoFrameUnit::Vp8 { frame: bytes }, picture)
+            }
+            VpCodec::Vp9 => {
+                let header = vp9_header(&bytes)?;
+                if let Some(record) = declared
+                    && (record.profile != header.profile.into()
+                        || header.intra_info().is_some_and(|info| {
+                            info.color_config.bit_depth != record.bit_depth
+                                || !info
+                                    .color_config
+                                    .matches_vpcc_sampling(record.chroma_subsampling)
+                        }))
+                {
+                    return Err(CodecCommonError::InvalidParameterSets(
+                        "VP9 header conflicts with vpcC",
+                    ));
+                }
+                let picture =
+                    if let Some(info) = header.intra_info().filter(|_| header.is_keyframe()) {
+                        let record = match declared {
+                            Some(record) => record,
+                            None => Vp9VideoConfig::from_intra_info(header.profile, info)?.vpcc,
+                        };
+                        Some((record, (info.render_width.get(), info.render_height.get())))
+                    } else {
+                        None
+                    };
+                (VideoFrameUnit::Vp9 { frame: bytes }, picture)
+            }
+        };
+        if picture.is_none() && !self.ready() {
+            return Ok(VpSample::AwaitingKeyframe);
+        }
+        let config = picture.and_then(|(vpcc, dims)| {
+            let changed = match &mut self.source {
+                VpSource::Declared { dimensions, .. } => dimensions.replace(dims) != Some(dims),
+                VpSource::InBand(prev) => prev.replace((vpcc, dims)) != Some((vpcc, dims)),
+            };
+            let (width, height) = (Some(dims.0), Some(dims.1));
+            changed.then(|| match self.codec {
+                VpCodec::Vp8 => VideoConfig::Vp8(Vp8VideoConfig {
+                    width,
+                    height,
+                    vpcc,
+                }),
+                VpCodec::Vp9 => VideoConfig::Vp9(Vp9VideoConfig {
+                    width,
+                    height,
+                    vpcc,
+                }),
+            })
+        });
+        Ok(VpSample::Frame {
+            config,
+            keyframe: picture.is_some(),
+            payload,
+        })
+    }
+}
+
+fn vp8_header(bytes: &Bytes) -> CodecCommonResult<Vp8FrameHeader> {
+    Ok(Vp8Frame::decode_exact(bytes.clone())
+        .ctx(CodecCommonError::Vp8Codec, |e| {
+            frame!("codec.decode_sample", codec = "VP8", bytes = bytes.len())
+                .with_reason(e.diagnostic())
+        })?
+        .header)
+}
+
+fn vp9_header(bytes: &Bytes) -> CodecCommonResult<Vp9FrameHeader> {
+    inspect_vp9_sample(bytes).ctx(CodecCommonError::Vp9Codec, |e| {
+        frame!("codec.decode_sample", codec = "VP9", bytes = bytes.len())
+            .with_reason(e.diagnostic())
+    })
+}
 
 /// Candidates for unlabelled Annex B video. A start code alone is shared
 /// with other elementary streams, including MPEG-2 Video, AVS and VVC.
@@ -266,20 +431,11 @@ pub fn parse_nal_units_zero_copy(
         VideoCodecCommon::VVC => vvc_picture(bytes, packaging),
         VideoCodecCommon::AV2 => av2_temporal_unit(bytes),
         VideoCodecCommon::VP8 => {
-            codec_vp8::frame::Vp8Frame::decode_exact(bytes.clone()).ctx(
-                CodecCommonError::Vp8Codec,
-                |e| {
-                    frame!("codec.decode_sample", codec = "VP8", bytes = bytes.len())
-                        .with_reason(e.diagnostic())
-                },
-            )?;
+            vp8_header(&bytes)?;
             Ok(VideoFrameUnit::Vp8 { frame: bytes })
         }
         VideoCodecCommon::VP9 => {
-            codec_vp9::config::inspect_vp9_sample(&bytes).ctx(CodecCommonError::Vp9Codec, |e| {
-                frame!("codec.decode_sample", codec = "VP9", bytes = bytes.len())
-                    .with_reason(e.diagnostic())
-            })?;
+            vp9_header(&bytes)?;
             Ok(VideoFrameUnit::Vp9 { frame: bytes })
         }
         VideoCodecCommon::AV1 => {

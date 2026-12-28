@@ -153,6 +153,7 @@ impl MediaFrame {
                 size_of::<AudioConfig>()
                     + match config.as_ref() {
                         AudioConfig::AAC(c) => size_of_val(c.as_ref()) + c.retained_heap_bytes(),
+                        AudioConfig::Eac3(c) => c.retained_bytes(),
                         AudioConfig::Mp3(_)
                         | AudioConfig::Ac3(_)
                         | AudioConfig::G711(_)

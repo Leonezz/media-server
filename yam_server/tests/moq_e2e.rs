@@ -6,7 +6,7 @@ use std::{
 
 use client_utils::{
     sink::{ClientControl, frame_channel},
-    tap::{MemoryTap, TapDir, TapEvent, TapSignalingEvent, TapTransportKind},
+    tap::{MemoryTap, TapDir, TapEvent, TapMoqDelivery, TapSignalingEvent, TapTransportKind},
 };
 use codec_common::{
     FrameType, MediaFrameTimestamp,
@@ -21,11 +21,14 @@ use http_server::{
     config::{MoqEndpointInfo, ProtocolEndpointInfo, ServerProtocolsInfo},
     server::HttpServer,
 };
-use moq_client::client::{MoqClient, MoqClientConfig};
+use moq_client::{
+    client::{MoqClient, MoqClientConfig},
+    url::MoqTargetUrl,
+};
 use moq_formats::{
     loc::{LocHeaderView, LocObjectProperties},
     msf::MsfCatalogDocument,
-    primitives::{GroupId, Location, ObjectId},
+    primitives::{FullTrackName, GroupId, Location, ObjectId},
     transport::{
         data_streams::FetchObjectRecord,
         params::{GroupOrder, LocationFilter},
@@ -101,9 +104,82 @@ fn tapped_media(tap: &MemoryTap) -> Vec<(Location, Bytes, Bytes)> {
         .collect()
 }
 
-async fn assert_video_fetch(config: MoqClientConfig, url: &str, tap: &MemoryTap, count: usize) {
+enum VideoFetch {
+    // The last requested object is not known to end the group.
+    OpenPrefix(usize),
+    ClosedGroup,
+    LiveEdge,
+}
+
+fn assert_fetch_exchange(
+    tap: &MemoryTap,
+    track: &FullTrackName,
+    start: Location,
+    end: Location,
+    case: &VideoFetch,
+) {
+    use moq_formats::transport::messages::RequestStreamMessage as Message;
+    let events = tap.snapshot();
+    let controls: Vec<_> = events
+        .iter()
+        .filter_map(|(_, event)| match event {
+            TapEvent::Signaling(TapSignalingEvent::MoqtControl {
+                direction,
+                stream_id,
+                msg_kind: "FETCH" | "REQUEST_OK",
+                raw_bytes,
+            }) => Some((
+                *direction,
+                *stream_id,
+                Message::decode_exact(raw_bytes.clone()).unwrap(),
+            )),
+            _ => None,
+        })
+        .collect();
+    let [
+        (TapDir::Tx, sent, Message::Fetch(request)),
+        (TapDir::Rx, received, Message::RequestOk(reply)),
+    ] = controls.as_slice()
+    else {
+        panic!("expected one standalone FETCH and its acknowledgement");
+    };
+    assert_eq!(sent, received);
+    assert_eq!(&request.track, track);
+    assert_eq!(
+        request.filter(),
+        LocationFilter::AbsoluteRange { start, end }
+    );
+    if matches!(case, VideoFetch::LiveEdge) {
+        assert_eq!(reply.largest_object(), Some(end));
+    }
+    // A catalog Fill shares this connection but can never satisfy this request.
+    let fetched: Vec<_> = events
+        .iter()
+        .filter_map(|(_, event)| match event {
+            TapEvent::TransportUnit {
+                direction: TapDir::Rx,
+                kind:
+                    TapTransportKind::MoqObject {
+                        request_id,
+                        delivery: TapMoqDelivery::Fetch { .. },
+                        group_id,
+                        object_id,
+                        ..
+                    },
+                ..
+            } => Some((*request_id, *group_id, *object_id)),
+            _ => None,
+        })
+        .collect();
+    let expected: Vec<_> = (start.object.0..=end.object.0)
+        .map(|object| (request.request_id.0, start.group.0, object))
+        .collect();
+    assert_eq!(fetched, expected);
+}
+
+async fn assert_video_fetch(config: MoqClientConfig, url: &str, tap: &MemoryTap, case: VideoFetch) {
     let published = tapped_media(tap);
-    let start = published
+    let mut starts: Vec<_> = published
         .iter()
         .filter_map(|(loc, header, _)| {
             let properties = LocObjectProperties::decode_exact(header.clone()).unwrap();
@@ -112,18 +188,37 @@ async fn assert_video_fetch(config: MoqClientConfig, url: &str, tap: &MemoryTap,
                 .video_config
                 .map(|_| *loc)
         })
-        .max()
-        .expect("random access point in the relay cache");
+        .collect();
+    // Independent QUIC streams can reach the tap in a different order.
+    starts.sort_unstable();
+    let latest = *starts.last().expect("random access point in relay cache");
+    let (start, count) = match case {
+        VideoFetch::OpenPrefix(count) => (latest, count),
+        VideoFetch::LiveEdge => (latest, 1),
+        VideoFetch::ClosedGroup => {
+            // Only the first GOP of the WebTransport fixture contains a P-frame.
+            // The penultimate group is complete and consists of exactly one IDR.
+            let [_, .., closed, _] = starts.as_slice() else {
+                panic!("expected three video random access groups");
+            };
+            assert!(closed.group < latest.group);
+            (*closed, 1)
+        }
+    };
     let end = Location {
         object: ObjectId(start.object.0 + count as u64 - 1),
         ..start
     };
-    let client = MoqClient::new(config);
+    let track = FullTrackName::new(
+        MoqTargetUrl::parse(url).unwrap().namespace().clone(),
+        FullTrackName::VIDEO_TRACK_NAME,
+    );
+    let capture = MemoryTap::new();
     let batch = timeout(
         Duration::from_secs(5),
-        client.fetch(
+        MoqClient::new(config).with_tap(capture.clone()).fetch(
             url,
-            "video",
+            FullTrackName::VIDEO_TRACK_NAME,
             LocationFilter::AbsoluteRange { start, end },
             GroupOrder::Ascending,
         ),
@@ -132,16 +227,25 @@ async fn assert_video_fetch(config: MoqClientConfig, url: &str, tap: &MemoryTap,
     .expect("standalone FETCH deadline")
     .unwrap();
     batch.decode_result.unwrap();
-    assert_eq!(batch.objects.len(), count);
-    assert_eq!(
-        batch
-            .frame_prefix
-            .iter()
-            .filter(|entry| matches!(entry.frame, MediaFrame::Video { .. }))
-            .count(),
-        count
-    );
-    for (offset, item) in batch.objects.iter().enumerate() {
+    assert_fetch_exchange(&capture, &track, start, end, &case);
+    assert!(batch.objects.iter().all(|item| item.track_name == track));
+    let (objects, suffix) = batch.objects.split_at(count);
+    // MOQT-23 §§3.2.2, 11.4.2. A known last object needs an EOG indicator.
+    match (case, suffix) {
+        (VideoFetch::OpenPrefix(_) | VideoFetch::LiveEdge, []) => {}
+        (VideoFetch::ClosedGroup, [marker])
+            if matches!(marker.record, FetchObjectRecord::EndOfGroup) => {}
+        _ => panic!("unexpected FETCH suffix at {end:?}"),
+    }
+    let (config, frames) = batch
+        .frame_prefix
+        .split_first()
+        .expect("missing configuration");
+    assert!(matches!(config.frame, MediaFrame::VideoConfig { .. }));
+    assert_eq!(frames.len(), count);
+    for (offset, (item, frame)) in objects.iter().zip(frames).enumerate() {
+        assert!(matches!(&frame.frame, MediaFrame::Video { frame_info, .. }
+            if offset != 0 || frame_info.frame_type == FrameType::KeyFrame));
         let FetchObjectRecord::Object {
             group_id,
             object_id,
@@ -464,7 +568,7 @@ async fn test_moq_native_quic_and_webtransport_e2e_with_fetch_and_observability(
     let mut flv_got_video = 0usize;
     let mut flv_got_audio = 0usize;
     let mut wt_got_vcfg = false;
-    let mut wt_got_video = 0usize;
+    let mut wt_got_keyframes = 0usize;
     let mut wt_got_audio = 0usize;
 
     let mut ts_ms = 100u64;
@@ -477,7 +581,7 @@ async fn test_moq_native_quic_and_webtransport_e2e_with_fetch_and_observability(
             || flv_got_video < 2
             || flv_got_audio < 1
             || !wt_got_vcfg
-            || wt_got_video < 1
+            || wt_got_keyframes < 1
             || wt_got_audio < 1)
     {
         tokio::select! {
@@ -485,7 +589,7 @@ async fn test_moq_native_quic_and_webtransport_e2e_with_fetch_and_observability(
                 if let Some(item) = maybe_wt {
                     match item.frame {
                         MediaFrame::VideoConfig { .. } => wt_got_vcfg = true,
-                        MediaFrame::Video { .. } => wt_got_video += 1,
+                        MediaFrame::Video { frame_info, .. } if frame_info.frame_type == FrameType::KeyFrame => wt_got_keyframes += 1,
                         MediaFrame::Audio { .. } => wt_got_audio += 1,
                         _ => {}
                     }
@@ -510,29 +614,29 @@ async fn test_moq_native_quic_and_webtransport_e2e_with_fetch_and_observability(
     }
 
     assert!(flv_got_vcfg && flv_got_video >= 2 && flv_got_audio >= 1);
-    assert!(wt_got_vcfg && wt_got_video >= 1 && wt_got_audio >= 1);
+    assert!(wt_got_vcfg && wt_got_keyframes >= 1 && wt_got_audio >= 1);
 
-    // Stop advancing the cache and observe the final keyframe on the subscriber.
-    // An earlier group can legitimately acquire an EndOfGroup marker or be evicted
-    // while the live publisher still has keyframes in flight.
+    // The server retains two groups. Stop the periodic source and wait for
+    // each of the final two IDRs to reach the subscriber. Otherwise a queued
+    // third group could legitimately evict the older one before FETCH.
     timeout(Duration::from_secs(5), async {
-        for frame in av_pair(ts_ms, true) {
-            pub_tx.send(frame).await.unwrap();
-        }
-        loop {
-            let item = wt_rx
-                .next()
-                .await
-                .expect("subscriber stopped before the final keyframe");
-            if matches!(item.frame, MediaFrame::Video { frame_info, .. }
-                if frame_info.timestamp.pts() == ts_ms * 1_000_000)
-            {
-                break;
+        for pts_ms in [ts_ms, ts_ms + 33] {
+            for frame in av_pair(pts_ms, true) {
+                pub_tx.send(frame).await.unwrap();
+            }
+            loop {
+                let item = wt_rx.next().await.expect("WebTransport closed before IDR");
+                if let MediaFrame::Video { frame_info, .. } = item.frame
+                    && frame_info.timestamp.pts() == pts_ms * 1_000_000
+                {
+                    assert_eq!(frame_info.frame_type, FrameType::KeyFrame);
+                    break;
+                }
             }
         }
     })
     .await
-    .expect("final keyframe did not reach WebTransport subscriber");
+    .expect("final video groups did not reach WebTransport");
 
     // Verify decoded MSF Catalog snapshot captured by subscriber's `MemoryTap` references an object-scoped video configuration
     let tap_events = sub_tap.snapshot();
@@ -571,14 +675,10 @@ async fn test_moq_native_quic_and_webtransport_e2e_with_fetch_and_observability(
     }));
 
     // 5. A standalone FETCH uses the publisher's existing object identities. Select a
-    // live random access point, then compare the same inclusive endpoint byte-for-byte.
-    assert_video_fetch(
-        MoqClientConfig::default().with_pinned_sha256_hashes(vec![cert_hash]),
-        &wt_url,
-        &sub_tap,
-        1,
-    )
-    .await;
+    // completed group and the live edge, comparing each inclusive range byte-for-byte.
+    let fetch = MoqClientConfig::default().with_pinned_sha256_hashes(vec![cert_hash]);
+    assert_video_fetch(fetch.clone(), &wt_url, &sub_tap, VideoFetch::ClosedGroup).await;
+    assert_video_fetch(fetch, &wt_url, &sub_tap, VideoFetch::LiveEdge).await;
     sub_ctrl_tx.send(ClientControl::Stop).await.unwrap();
     timeout(Duration::from_secs(3), pull_task)
         .await

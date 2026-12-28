@@ -245,7 +245,8 @@ impl Mp4MoovTrackInventory {
         })
     }
 
-    /// Select from this initialization only, preserving file order within each enabled group.
+    /// Prefer populated tracks for flat files. Fragmented initializations may
+    /// have no sample counts yet. Preserve file order within each enabled group.
     /// An absent candidate must disable the kind to prevent automatic selection of an
     /// incompatible description by the playback demuxer.
     pub fn demux_config(&self) -> Mp4DemuxConfig {
@@ -253,7 +254,12 @@ impl Mp4MoovTrackInventory {
             self.tracks
                 .iter()
                 .filter(|track| track.kind == kind && track.capabilities.demux_supported)
-                .min_by_key(|track| !track.flags.enabled)
+                .min_by_key(|track| {
+                    (
+                        !self.is_fragmented && track.sample_count == 0,
+                        !track.flags.enabled,
+                    )
+                })
                 .map(|track| track.track_id)
         };
         let video_track_id = select(Mp4TrackKind::Video);
@@ -711,7 +717,6 @@ fn reason_for_entry_error(
             }
         }
         SampleEntry::ProRes { .. }
-        | SampleEntry::Eac3 { .. }
         | SampleEntry::Vvc { .. }
         | SampleEntry::Av2 { .. }
         | SampleEntry::Unknown { .. } => Mp4TrackCapabilityReason::UnsupportedSampleEntry {

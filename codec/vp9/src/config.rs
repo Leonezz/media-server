@@ -7,12 +7,12 @@ use bytes::Bytes;
 
 pub use codec_vp8::vpcc::{
     VPCC_FULLBOX_VERSION_1, VpBitDepth, VpChromaSubsampling, VpCodec, VpCodecConfigurationRecord,
-    VpLevel, VpProfile, VpcCFlags, VpcCFullBox,
+    VpLevel, VpLevelPolicy, VpProfile, VpcCFlags, VpcCFullBox,
 };
 use wire_codec::cicp::{CicpColorPrimaries, CicpMatrixCoefficients, CicpTransferCharacteristics};
 use wire_codec::{
     DelimitedFields, FieldSpec, InspectLabel, StructSchema, TextCursor, TextFieldError,
-    TextInspect, WireDecode, WireSchema,
+    TextInspect, TextInspectWith, WireDecode, WireSchema,
 };
 
 use crate::{
@@ -112,6 +112,10 @@ pub struct Vp09CodecStringParams {
     )]
     pub profile: Vp9Profile,
     /// Two-digit decimal VP9 level code from the VP codec level table.
+    #[wire(
+        reference(spec = media_standards::VP_ISOBMFF_1_0, role = value_table),
+        note = "00 denotes Undefined only in the v1.0 binding."
+    )]
     pub level: VpLevel,
     /// Two-digit decimal sample bit depth (08, 10, or 12).
     #[wire(unit = "bits", values = VpBitDepth)]
@@ -217,6 +221,18 @@ impl TextInspect for Vp09CodecStringParams {
     const SCHEMA: &'static StructSchema = &Self::SCHEMA;
 
     fn decode_text<'a, C: TextCursor<'a>>(c: &mut C) -> Result<Self, Self::Error> {
+        Self::decode_text_with(c, VpLevelPolicy::StrictV1_1)
+    }
+}
+
+impl TextInspectWith<VpLevelPolicy> for Vp09CodecStringParams {
+    type Error = Vp9CodecError;
+    const SCHEMA: &'static StructSchema = &Self::SCHEMA;
+
+    fn decode_text_with<'a, C: TextCursor<'a>>(
+        c: &mut C,
+        policy: VpLevelPolicy,
+    ) -> Result<Self, Self::Error> {
         let f = &Self::F;
         let root = c.root_str();
         let input = c.remaining_str();
@@ -228,7 +244,14 @@ impl TextInspect for Vp09CodecStringParams {
         let profile = parts.required(c);
         let profile: Vp9Profile = decimal_pair(c, f.profile, profile)?;
         let level = parts.required(c);
-        let level = decimal_pair(c, f.level, level)?;
+        let level = c.map_decimal_byte(f.level, level, |v| {
+            if level.len() != 2 {
+                return Err(Vp9CodecError::from(TextFieldError::invalid(
+                    f.level, root, level,
+                )));
+            }
+            policy.parse(v).map_err(Vp9CodecError::from)
+        })?;
         let depth = parts.required(c);
         let bit_depth = decimal_pair(c, f.bit_depth, depth)?;
         let mut out = Self::from(VpCodecConfigurationRecord::from_codec_fields(

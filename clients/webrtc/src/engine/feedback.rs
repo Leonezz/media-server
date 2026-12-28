@@ -134,7 +134,14 @@ impl<T: WireTap> WebRtcClientEngine<T> {
         let (maybe_nack, abandoned) = self.mux_engine.poll_nack_at(local_v_ssrc, media_ssrc, now);
         if !abandoned.is_empty() {
             let out = video.ingest.mark_abandoned(now, &abandoned)?;
-            video.emit(now, out, &mut self.tap, &mut self.tap_seq, &mut self.events);
+            video.emit(
+                now,
+                out,
+                &mut self.tap,
+                &mut self.tap_seq,
+                &mut self.playout,
+                &mut self.events,
+            );
         }
 
         if let Some(nack) = maybe_nack {

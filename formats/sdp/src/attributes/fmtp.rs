@@ -38,6 +38,8 @@ impl FormatParameters {
             .ok_or(SDPError::InvalidAttributeLine("fmtp"))?;
         let fmt = super::parse_uint(c, f.fmt, first, "fmtp_fmt")?;
         c.record_str(f.space, &s[first.len()..first.len() + 1]);
+        // RFC 8866 §6.15: format-specific-params is a nonempty byte-string.
+        super::extension::required_token(c, f.params, Some(second), "format-specific-params")?;
         let mut expanded = false;
         c.inspect_with_tracer(|tc| expanded = inspect(fmt, second, tc));
         if !expanded {

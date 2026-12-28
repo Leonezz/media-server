@@ -88,7 +88,7 @@ fn send(tx: &mut RtpEgressTrackEngine, frame: MediaFrame) -> Vec<RtpTrivialPacke
     tx.begin_frame(frame).unwrap();
     let mut packets = Vec::new();
     while tx.has_pending() {
-        packets.extend(tx.take_batch(2, 4_096).unwrap());
+        packets.extend(tx.take_batch(2, 4_096).unwrap().packets);
     }
     packets
 }
@@ -350,6 +350,7 @@ fn mpa_offset_errors_do_not_poison_dynamic_pt_or_config_changes() {
         rtp_formats::payload_types::RtpAudioCodec::Mpa,
         104,
         90_000,
+        None,
         None,
     )
     .unwrap();

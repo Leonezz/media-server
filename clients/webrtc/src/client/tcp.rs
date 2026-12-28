@@ -17,7 +17,11 @@ use futures::{
     StreamExt,
     stream::{self, BoxStream},
 };
-use tokio::{net::TcpStream, sync::mpsc, time};
+use tokio::{
+    net::{TcpSocket, TcpStream},
+    sync::mpsc,
+    time,
+};
 use tokio_util::{
     bytes::{Bytes, BytesMut},
     codec::{Encoder, FramedRead},
@@ -29,7 +33,7 @@ use webrtc_transport::WriteError;
 use wire_codec::rfc4571::Rfc4571Framed;
 use yams_diagnostics::{Diagnostic, FailureCount, ResultExt, frame, log_failure, reason};
 
-use super::{IceTransportPolicy, WebRtcClientConfig};
+use super::{IceTransportPolicy, WebRtcClientConfig, interfaces::Interfaces};
 use crate::{
     engine::WebRtcClientEngine,
     errors::{WebRtcClientError, WebRtcClientResult},
@@ -96,6 +100,7 @@ impl Tcp {
     pub(super) fn configure<T: WireTap>(
         &mut self,
         cfg: &WebRtcClientConfig,
+        interfaces: &Interfaces,
         engine: &WebRtcClientEngine<T>,
     ) {
         match cfg.transport_policy {
@@ -109,14 +114,18 @@ impl Tcp {
                     .any(Candidate::is_udp);
             }
         }
-        let mut candidates = engine.remote_tcp_passive_addrs();
+        let candidates = engine.remote_tcp_passive_addrs();
         let mut seen: HashSet<_> = self
             .connections
             .values()
             .filter(|c| !c.outbound.is_closed())
             .map(|c| c.peer)
             .collect();
-        candidates.retain(|addr| seen.insert(*addr));
+        let candidates: Vec<_> = candidates
+            .into_iter()
+            .filter(|peer| seen.insert(*peer))
+            .filter_map(|peer| Some((peer, interfaces.tcp_bind(peer.ip())?)))
+            .collect();
         let delay = self.fallback.then(|| time::Instant::now() + UDP_HEAD_START);
         let timeout = if self.fallback {
             cfg.http.connect_timeout.min(Duration::from_secs(2))
@@ -124,22 +133,30 @@ impl Tcp {
             cfg.http.connect_timeout
         };
         self.dials = stream::iter(candidates)
-            .then(move |peer| async move {
+            .then(move |(peer, bind)| async move {
                 if let Some(at) = delay {
                     time::sleep_until(at).await;
                 }
-                let stream = time::timeout(timeout, TcpStream::connect(peer))
-                    .await
-                    .ctx(WebRtcClientError::Dial, |_| {
+                let stream = time::timeout(timeout, async {
+                    let socket = if bind.is_ipv4() {
+                        TcpSocket::new_v4()?
+                    } else {
+                        TcpSocket::new_v6()?
+                    };
+                    socket.bind(bind)?;
+                    socket.connect(peer).await
+                })
+                .await
+                .ctx(WebRtcClientError::Dial, |_| {
+                    frame!("webrtc.tcp.connect", ipv6 = peer.is_ipv6())
+                        .with_reason(reason!("webrtc.connect_timeout"))
+                })
+                .and_then(|result| {
+                    result.ctx(WebRtcClientError::Dial, |e| {
                         frame!("webrtc.tcp.connect", ipv6 = peer.is_ipv6())
-                            .with_reason(reason!("webrtc.connect_timeout"))
+                            .with_reason(e.diagnostic())
                     })
-                    .and_then(|result| {
-                        result.ctx(WebRtcClientError::Dial, |e| {
-                            frame!("webrtc.tcp.connect", ipv6 = peer.is_ipv6())
-                                .with_reason(e.diagnostic())
-                        })
-                    });
+                });
                 (peer, stream)
             })
             .boxed();

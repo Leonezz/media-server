@@ -370,7 +370,7 @@ fn index_sample(packet: Packet<'_>, hevc: bool) -> Outcome {
                 packet.kind
             } else if sample.hevc.base_vcl().is_none() {
                 FrameKind::Unit
-            } else if sample.hevc.is_random_access(false) {
+            } else if sample.hevc.is_random_access() {
                 FrameKind::VideoKey
             } else {
                 FrameKind::VideoDelta

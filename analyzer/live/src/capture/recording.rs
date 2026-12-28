@@ -45,6 +45,10 @@ struct RecordingFiles {
     remaining: usize,
 }
 
+// Only opening a resource needs the shared recording budget and range list.
+// Each response owns its file cursor and reads without holding the lock.
+struct RecordingSource<'a>(Mutex<&'a mut RecordingFiles>);
+
 struct FileBody {
     file: File,
     remaining: usize,
@@ -131,19 +135,14 @@ impl RecordingFiles {
         }
         Ok(path)
     }
-}
 
-impl<T: WireTap> SegmentSource<T> for &mut RecordingFiles {
-    type Body = FileBody;
-
-    fn purpose(&self) -> SegmentPurpose {
-        SegmentPurpose::RecordingInspection
+    fn source(&mut self) -> RecordingSource<'_> {
+        RecordingSource(Mutex::new(self))
     }
 
-    async fn fetch(
+    fn open(
         &mut self,
         request: ResourceRequest<'_>,
-        _tap: Arc<Mutex<T>>,
     ) -> ClientUtilsResult<ResourceResponse<FileBody>> {
         self.current = Some(request.kind);
         self.requests += 1;
@@ -195,6 +194,22 @@ impl<T: WireTap> SegmentSource<T> for &mut RecordingFiles {
                 body,
             }
         })
+    }
+}
+
+impl<T: WireTap> SegmentSource<T> for RecordingSource<'_> {
+    type Body = FileBody;
+
+    fn purpose(&self) -> SegmentPurpose {
+        SegmentPurpose::RecordingInspection
+    }
+
+    async fn fetch(
+        &self,
+        request: ResourceRequest<'_>,
+        _tap: Arc<Mutex<T>>,
+    ) -> ClientUtilsResult<ResourceResponse<FileBody>> {
+        self.0.lock().unwrap().open(request)
     }
 }
 
@@ -270,7 +285,7 @@ pub fn open_recording_observed(
                         ..Default::default()
                     })
                     .with_tap(tap)
-                    .pull_with_source(&url, &mut files, &mut sink, None)
+                    .pull_with_source(&url, files.source(), &mut sink, None)
                     .await
                     .ctx(AnalyzerError::Manifest, |e| files.failure(e))?;
                 }
@@ -281,7 +296,7 @@ pub fn open_recording_observed(
                         ..Default::default()
                     })
                     .with_tap(tap)
-                    .pull_with_source(&url, &mut files, &mut sink, None)
+                    .pull_with_source(&url, files.source(), &mut sink, None)
                     .await
                     .ctx(AnalyzerError::Manifest, |e| files.failure(e))?;
                 }

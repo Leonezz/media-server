@@ -4,7 +4,7 @@ mod fragment;
 mod timing;
 mod tracks;
 
-pub use boxes::encode_styp_box;
+pub use boxes::{encode_isoff_styp_box, encode_styp_box};
 pub use file::{Mp4Muxer, RemuxSample};
 pub(crate) use fragment::{Boundary, FragmentMux, InitKind, PreparedInit};
 pub(crate) use tracks::{Input, PendingSample, Track, TrackSelection};
@@ -18,12 +18,14 @@ use std::{
 use bytes::{Bytes, BytesMut};
 use codec_common::{
     audio::{AudioCodecCommon, AudioConfig, AudioFrameInfo},
+    errors::CodecCommonError,
     video::{VideoCodecCommon, VideoFrameUnit},
 };
+use codec_mp3::Mp3Frame;
 use codec_opus::access_unit::OpusAccessUnit;
 use media_core::MediaFrame;
 use mp4_formats::boxes::SampleEntry;
-use wire_codec::{ByteWriter, NaluPackaging, WireEncodeWith};
+use wire_codec::{ByteWriter, NaluPackaging, WireDecode, WireEncodeWith};
 
 use crate::{
     errors::{Mp4AdapterError, Mp4AdapterResult},
@@ -35,6 +37,29 @@ pub(crate) const VIDEO_TIMESCALE: u32 = 90_000;
 pub(crate) const DEFAULT_FRAGMENT_DURATION_NS: u64 = 2_000_000_000; // 2s
 pub(crate) const DEFAULT_MAX_FRAGMENT_DURATION_NS: u64 = 10_000_000_000; // 10s ceiling
 pub(crate) const DEFAULT_MAX_FRAGMENT_BYTES: usize = 32 * 1024 * 1024; // 32 MiB ceiling
+
+/// One selection drives audio admission, initialization and segment brands.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum SegmentProfile {
+    Cmaf,
+    IsoffLive,
+}
+
+impl SegmentProfile {
+    fn supports_audio(self, codec: AudioCodecCommon) -> bool {
+        match self {
+            Self::Cmaf => crate::track::supports_cmaf_audio_codec(codec),
+            Self::IsoffLive => crate::track::supports_isoff_live_audio_codec(codec),
+        }
+    }
+
+    pub(crate) fn styp(self) -> Mp4AdapterResult<Bytes> {
+        match self {
+            Self::Cmaf => encode_styp_box(),
+            Self::IsoffLive => encode_isoff_styp_box(),
+        }
+    }
+}
 
 /// Summary counters produced by [`Mp4Muxer`] or [`Fmp4Muxer`] upon finishing.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
@@ -119,23 +144,46 @@ pub(crate) struct MuxAudioConfig {
     opus_streams: Option<NonZeroU8>,
 }
 
+struct ValidatedAudioSample {
+    ticks: u32,
+    is_sync: bool,
+}
+
 impl MuxAudioConfig {
-    /// Validate against the emitted sample description and return the
-    /// intrinsic duration. An Opus sample may contain multiple packets.
-    fn validate_sample(&self, payload: &Bytes) -> Mp4AdapterResult<u32> {
-        if let Some(streams) = self.opus_streams {
-            return Ok(OpusAccessUnit::samples_48k(payload, streams)?);
+    /// Derive duration and sync flags from the same validated access unit.
+    fn validate_sample(&self, payload: &Bytes) -> Mp4AdapterResult<ValidatedAudioSample> {
+        let mut sample = ValidatedAudioSample {
+            ticks: self.default_sample_ticks,
+            is_sync: true,
+        };
+        let mismatch = || Mp4AdapterError::AudioConfigMismatch {
+            codec: self.codec.get_codec_name(),
+        };
+        match self.config.as_ref() {
+            AudioConfig::Mp3(config) => {
+                let frame =
+                    Mp3Frame::decode_exact(payload.clone()).map_err(CodecCommonError::from)?;
+                if frame.config() != *config {
+                    return Err(mismatch());
+                }
+                // A Layer III frame can borrow its main data from earlier
+                // frames even when it starts on a complete sample boundary.
+                sample.is_sync = frame.side_info.main_data_begin == 0;
+            }
+            AudioConfig::Ac3(_) => {
+                let actual = AudioConfig::from_inband_frame(self.codec, payload.clone())?;
+                if !self.config.same_stream_config(&actual) {
+                    return Err(mismatch());
+                }
+            }
+            AudioConfig::Eac3(cfg) => crate::track::validate_eac3_sample(cfg, payload)?,
+            _ => {
+                if let Some(streams) = self.opus_streams {
+                    sample.ticks = OpusAccessUnit::samples_48k(payload, streams)?;
+                }
+            }
         }
-        if !matches!(self.codec, AudioCodecCommon::MP3 | AudioCodecCommon::AC3) {
-            return Ok(self.default_sample_ticks);
-        }
-        let actual = AudioConfig::from_inband_frame(self.codec, payload.clone())?;
-        if !self.config.same_stream_config(&actual) {
-            return Err(Mp4AdapterError::AudioConfigMismatch {
-                codec: self.codec.get_codec_name(),
-            });
-        }
-        Ok(self.default_sample_ticks)
+        Ok(sample)
     }
 
     fn audio_edit(&self, info: &AudioFrameInfo) -> Mp4AdapterResult<Option<timing::AudioEdit>> {
@@ -161,12 +209,42 @@ impl MuxAudioConfig {
 
     /// Trim encoder padding without interpreting a timestamp gap as a longer packet.
     fn sample_ticks(&self, info: &AudioFrameInfo, packet: u32) -> u32 {
+        // ETSI TS 102 366 F.2 requires a complete sample_delta. Presentation
+        // trimming is independent of the coded audio duration.
+        if self.codec == AudioCodecCommon::EAC3 {
+            return packet;
+        }
         let packet = packet.max(1);
         info.duration_nano.map_or(packet, |duration| {
             timing::rescale_ns_to_ticks(duration.get(), self.timescale.get())
                 .clamp(1, u64::from(packet)) as u32
         })
     }
+}
+
+/// Presentation span of one audio sample at an MP4 cut. RTP frames often
+/// lack a duration, and a gap before the next timestamp is not part of this
+/// sample. In particular, a 48 kHz Opus access unit need not last 20 ms.
+pub fn audio_sample_duration_ns(
+    config: &AudioConfig,
+    info: &AudioFrameInfo,
+    payload: &Bytes,
+) -> Mp4AdapterResult<u64> {
+    require_codec(AudioCodecCommon::from(config), info.codec_id)?;
+    if let Some(duration) = info.duration_nano {
+        return Ok(duration.get());
+    }
+    let ticks = match config {
+        AudioConfig::Opus(opus) => {
+            let streams = opus.to_opus_head()?.channel_mapping.stream_count();
+            OpusAccessUnit::samples_48k(payload, streams)?
+        }
+        _ => audio_default_sample_ticks(config),
+    };
+    Ok(timing::rescale_ticks_to_ns(
+        ticks.into(),
+        config.audio_format()?.sample_rate.as_hz(),
+    ))
 }
 
 #[derive(Debug, Clone)]
@@ -229,11 +307,21 @@ impl<W: Write> Fmp4Muxer<W> {
             writer,
             config,
             mux: FragmentMux::new(
-                TrackSelection::Configured,
+                TrackSelection::Configured {
+                    expect_audio: false,
+                },
                 config.max_fragment_bytes,
                 InitKind::Fmp4,
             ),
         }
+    }
+
+    /// A negotiated audio track can precede its first configuration record.
+    /// Postpone soft keyframe cuts until its first sample. The original byte
+    /// and duration ceilings and explicit end of input still take priority.
+    pub fn with_expected_audio(mut self) -> Self {
+        self.mux.selection = TrackSelection::Configured { expect_audio: true };
+        self
     }
 
     fn flush_fragment(&mut self, boundary: Boundary) -> Mp4AdapterResult<()> {

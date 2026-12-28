@@ -16,9 +16,10 @@ use tokio::{
 use turn_client::{
     config::{TurnClientConfig, TurnControlTransport},
     errors::TurnClientError,
-    session::TurnClientSession,
+    session::{TurnClientHandle, TurnClientSession, TurnSessionExit},
 };
 
+use turn_proto::{engine::TurnRelease, errors::TurnFailure};
 use yams_diagnostics::{Diagnostic, ResultExt, frame, log_failure, reason};
 
 use crate::{
@@ -36,6 +37,7 @@ pub struct TurnReport {
     pub relayed_addr: String,
     pub packets_sent: usize,
     pub packets_received: usize,
+    pub release: &'static str,
     pub rtt_avg_ms: Option<f64>,
     pub elapsed_ms: u64,
 }
@@ -176,7 +178,28 @@ async fn echo(socket: Option<UdpSocket>) -> ClientResult<()> {
     }
 }
 
-fn finish_probe(probe: ClientResult<()>, release: ClientResult<()>) -> ClientResult<()> {
+async fn release_allocation(
+    driver: impl Future<Output = TurnSessionExit<NoopTap>>,
+    handle: &TurnClientHandle,
+    budget: Duration,
+    received: usize,
+) -> ClientResult<TurnRelease> {
+    let timeout_ms = u64::try_from(budget.as_millis()).unwrap_or(u64::MAX);
+    let result = timeout(budget, async {
+        let finish = async { driver.await.finish(budget).await };
+        tokio::try_join!(biased; finish, handle.deallocate()).map(|(_, outcome)| outcome)
+    })
+    .await
+    .unwrap_or(Err(TurnFailure::ReleaseUnconfirmed.into()));
+    result.ctx(ClientError::Turn, |e| {
+        frame!("turn.release", timeout_ms, received).with_reason(e.diagnostic())
+    })
+}
+
+fn finish_probe(
+    probe: ClientResult<()>,
+    release: ClientResult<TurnRelease>,
+) -> ClientResult<TurnRelease> {
     match (probe, release) {
         (Err(first), Err(secondary)) => {
             log_failure!(
@@ -352,34 +375,24 @@ pub async fn execute_with_tls(args: TurnArgs, tls: ClientTlsConfig) -> ClientRes
             }
             Ok(())
         };
-        let driver = session.run();
+        let driver = session.drive();
         tokio::pin!(driver);
         let outcome = tokio::select! {
             biased;
             result = &mut driver => {
-                let error = result.err().unwrap_or(TurnClientError::Closed);
+                let error = result.finish(args.timeout).await.err().unwrap_or(TurnClientError::Closed);
                 return Err(error).ctx(ClientError::Turn, |e| frame!("turn.session").with_reason(e.diagnostic()));
             }
             result = tcp_echo(listener) => result,
             result = probe => result,
         };
-        let release = timeout(args.timeout, async {
-            tokio::try_join!(biased; &mut driver, handle.deallocate()).map(|_| ())
-        })
-        .await
-        .ctx(ClientError::TurnDeadline, |_| {
-            frame!("turn.release", timeout_ms).with_reason(reason!("turn.deadline"))
-        })
-        .and_then(|result| {
-            result.ctx(ClientError::Turn, |e| {
-                frame!("turn.release").with_reason(e.diagnostic())
-            })
-        });
-        finish_probe(outcome, release)?;
+        let release = release_allocation(&mut driver, &handle, args.timeout, received).await;
+        let release = finish_probe(outcome, release)?;
         return Ok(TurnReport {
             server: server_addr.to_string(),
             transport: control_transport_label(control_transport),
             peer_transport: "tcp",
+            release: release.label(),
             peer: echo_peer.to_string(),
             mapped_addr: handle.mapped_addr().map(|a| a.to_string()),
             relayed_addr: handle.relayed_addr().to_string(),
@@ -453,35 +466,25 @@ pub async fn execute_with_tls(args: TurnArgs, tls: ClientTlsConfig) -> ClientRes
 
     // Poll all owners together. A dropped command future or a deadline drops
     // both sockets. A driver failure wins over the resulting closed channel.
-    let driver = session.run();
+    let driver = session.drive();
     tokio::pin!(driver);
     let outcome = tokio::select! {
         biased;
         result = &mut driver => {
-            let error = result.err().unwrap_or(TurnClientError::Closed);
+            let error = result.finish(args.timeout).await.err().unwrap_or(TurnClientError::Closed);
             return Err(error).ctx(ClientError::Turn, |e| frame!("turn.session").with_reason(e.diagnostic()));
         }
         result = echo(socket) => result,
         result = probe => result,
     };
-    let release = timeout(args.timeout, async {
-        tokio::try_join!(biased; &mut driver, handle.deallocate()).map(|_| ())
-    })
-    .await
-    .ctx(ClientError::TurnDeadline, |_| {
-        frame!("turn.release", timeout_ms).with_reason(reason!("turn.deadline"))
-    })
-    .and_then(|result| {
-        result.ctx(ClientError::Turn, |e| {
-            frame!("turn.release").with_reason(e.diagnostic())
-        })
-    });
-    finish_probe(outcome, release)?;
+    let release = release_allocation(&mut driver, &handle, args.timeout, received).await;
+    let release = finish_probe(outcome, release)?;
 
     Ok(TurnReport {
         server: server_addr.to_string(),
         transport: control_transport_label(control_transport),
         peer_transport: "udp",
+        release: release.label(),
         peer: echo_peer.to_string(),
         mapped_addr: handle.mapped_addr().map(|a| a.to_string()),
         relayed_addr: handle.relayed_addr().to_string(),
@@ -504,7 +507,7 @@ pub async fn run(global: GlobalOpts, args: TurnArgs) -> ClientResult<()> {
     super::emit_report("turn", false, format, &report, |out| {
         writeln!(
             out,
-            "turn ok: server={} transport={} peer_transport={} mapped={:?} relayed={} peer={} echo={}/{} avg_rtt_ms={:?} elapsed_ms={}",
+            "turn ok: server={} transport={} peer_transport={} mapped={:?} relayed={} peer={} echo={}/{} release={} avg_rtt_ms={:?} elapsed_ms={}",
             report.server,
             report.transport,
             report.peer_transport,
@@ -513,6 +516,7 @@ pub async fn run(global: GlobalOpts, args: TurnArgs) -> ClientResult<()> {
             report.peer,
             report.packets_received,
             report.packets_sent,
+            report.release,
             report.rtt_avg_ms,
             report.elapsed_ms,
         )?;

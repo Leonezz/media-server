@@ -44,7 +44,7 @@ fn handle_rejected_object(
             "moq.live_drop",
             error.as_ref(),
             error.diagnostic_or("moq.invalid_object"),
-            "invalid MoQ media object dropped",
+            "MoQ media object dropped",
             dropped = count
         );
     }
@@ -78,16 +78,14 @@ impl<T: WireTap> Session<'_, T> {
             );
             return self.finish_report(settled, delivery.delivered()).await;
         }
-        let (result, bytes_received, bytes_sent) = self.finish_io(result.map(drop)).await;
+        let (result, report) = self.finish_measured(result.map(drop)).await;
         let drained = drain_delivery_before_exit(&config.session, &mut delivery, &mut control_rx)
             .await
             .and_then(|()| delivery.flush_ready());
         let () = settle_delivery("moq.subscription.drain", result, drained)?;
         Ok(MoqSessionReport {
             frames_delivered: delivery.delivered(),
-            frames_published: 0,
-            bytes_received,
-            bytes_sent,
+            ..report
         })
     }
 
@@ -269,6 +267,24 @@ async fn drain_delivery_before_exit<S: FrameSink, C: Into<MoqControl> + Send>(
             result = &mut finish_media => return result,
         }
     }
+}
+
+#[test]
+fn late_subscription_objects_are_visible_live_drops_and_ordered_failures() {
+    use moq_formats::primitives::{GroupId, ObjectId, SubgroupId, TrackAlias};
+    let error = Arc::new(ObjectFailure::LateGroup {
+        alias: TrackAlias(2),
+        group: GroupId(5),
+        subgroup: SubgroupId(0),
+        object: ObjectId(8),
+        newer: GroupId(7),
+    });
+    let mut dropped = FailureCount::default();
+    let result = handle_rejected_object(&DeliveryPolicy::ordered(), error.clone(), &mut dropped);
+    assert!(matches!(result, Err(MoqClientError::Object(e)) if Arc::ptr_eq(&error, &e)));
+    assert_eq!(dropped.total(), 0);
+    handle_rejected_object(&DeliveryPolicy::live(), error, &mut dropped).unwrap();
+    assert_eq!(dropped.total(), 1);
 }
 
 #[test]

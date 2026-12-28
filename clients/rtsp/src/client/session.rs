@@ -13,12 +13,12 @@ use client_utils::{
     },
     errors::{ClientUtilsError, ClientUtilsResult},
     sink::{
-        ClientControl, DeliveryDriver, DeliveryProgress, FrameSink, SequencedMediaFrame,
-        settle_delivery,
+        ClientControl, DeliveryDriver, DeliveryProgress, FrameSink, PlaybackTracks,
+        SequencedMediaFrame, settle_delivery,
     },
-    tap::WireTap,
+    tap::{TapSequencer, WireTap},
 };
-use media_core::MediaFrame;
+use media_core::{MediaFrame, delivery::DeliveryPolicy};
 use rand::Rng;
 use rtp_session::clock::ClockAnchor;
 use tokio::{
@@ -29,7 +29,7 @@ use tokio::{
 use yams_diagnostics::{Diagnostic, ResultExt, frame, log_failure, reason};
 
 use super::{
-    RtspClient, RtspClientConfig, RtspSessionReport,
+    RtspClient, RtspClientConfig, RtspSessionReport, RtspUdpFallback,
     transport::{UdpTracks, flush_all_outbound},
 };
 use crate::{
@@ -41,6 +41,13 @@ use crate::{
     sdp::RtspPublishTracks,
     url::RtspTargetUrl,
 };
+
+// Keep control, feedback and timers live even during a large replay GOP.
+// The byte budget is a soft watermark: never truncate the last datagram.
+const UDP_BURST_PACKETS: usize = 16;
+const PUBLISH_CONTROL_BURST: usize = 16;
+const UDP_BURST_BYTES: usize = 64 * 1024;
+const UDP_BURST_TIME: Duration = Duration::from_millis(1);
 
 pub(super) trait Media: Send {
     fn tracks(&self) -> Option<&RtspPublishTracks> {
@@ -54,7 +61,12 @@ pub(super) trait Media: Send {
     fn deliver(&mut self, _item: SequencedMediaFrame) -> RtspClientResult<()> {
         Ok(())
     }
-    fn set_video_track(&mut self, _active: bool) {}
+    fn set_playback_tracks(&mut self, _tracks: Option<PlaybackTracks>) {}
+    fn active_video_layer(&self) -> Option<&str> {
+        None
+    }
+    fn require_video_keyframe(&mut self) {}
+    fn on_video_source_changed(&mut self) {}
     fn request_keyframe(&mut self) {}
     fn finish(&mut self) -> impl Future<Output = ClientUtilsResult<()>> + Send {
         ready(Ok(()))
@@ -68,8 +80,17 @@ pub(super) enum MediaProgress {
     End,
 }
 impl<S: FrameSink, T: WireTap> Media for DeliveryDriver<S, T> {
-    fn set_video_track(&mut self, active: bool) {
-        DeliveryDriver::set_video_track(self, active);
+    fn active_video_layer(&self) -> Option<&str> {
+        DeliveryDriver::active_video_layer(self)
+    }
+    fn require_video_keyframe(&mut self) {
+        DeliveryDriver::require_video_keyframe(self);
+    }
+    fn on_video_source_changed(&mut self) {
+        DeliveryDriver::on_video_source_changed(self);
+    }
+    fn set_playback_tracks(&mut self, tracks: Option<PlaybackTracks>) {
+        DeliveryDriver::set_playback_tracks(self, tracks);
     }
     fn can_accept(&self, item: &SequencedMediaFrame) -> bool {
         DeliveryDriver::can_accept(self, item)
@@ -109,11 +130,9 @@ struct Session<S = TransportStream> {
     udp: UdpTracks,
     local_addr: SocketAddr,
     peer_addr: SocketAddr,
-    negotiated: Vec<RtspNegotiatedTransport>,
-    video_setup: bool,
-    fell_back: bool,
+    setup_tracks: PlaybackTracks,
+    rejected_udp: Option<usize>,
     pending: Option<SequencedMediaFrame>,
-    play_started: Option<Instant>,
     setup_deadline: Instant,
     tcp_unclean: bool,
     keepalive_failures: yams_diagnostics::FailureCount,
@@ -134,7 +153,8 @@ impl<T: WireTap> RtspClient<T> {
         }
         async move {
             self.validate_target(&target)?;
-            let mut forced_tcp = false;
+            let mut previous_udp = None;
+            let mut sequence = TapSequencer::new();
             loop {
                 let mut session = self
                     .config
@@ -145,6 +165,7 @@ impl<T: WireTap> RtspClient<T> {
                             &target,
                             &self.config,
                             media.tracks(),
+                            sequence,
                             &mut self.tap,
                         )),
                     )
@@ -152,7 +173,14 @@ impl<T: WireTap> RtspClient<T> {
                 let exit =
                     Box::pin(session.drive(&self.config, &mut self.tap, &mut media, &mut controls))
                         .await;
+                let udp_silent = self.config.engine.transport
+                    == RtspTransportPreference::UdpUnicast
+                    && session.engine.play_started_at().is_some()
+                    && !session.engine.has_accepted_rtp();
                 let exit = match exit {
+                    Ok(Exit::Complete) if udp_silent => {
+                        return Err(session.no_udp_rtp(None));
+                    }
                     Ok(exit) => exit,
                     Err(error) => {
                         if session.can_teardown_on_error(&error) {
@@ -165,18 +193,36 @@ impl<T: WireTap> RtspClient<T> {
                             ))
                             .await;
                         }
+                        if udp_silent
+                            && matches!(
+                                error,
+                                RtspClientError::ReadIdleTimeout(_)
+                                    | RtspClientError::ClientUtils(ClientUtilsError::Delivery(
+                                        media_core::delivery::DeliveryError::RecoveryTimeout
+                                    ))
+                            )
+                        {
+                            return Err(session.no_udp_rtp(Some(Box::new(error))));
+                        }
                         return Err(error);
                     }
                 };
                 match exit {
-                    Exit::Complete => return Ok(session.report(target, forced_tcp)),
+                    Exit::Complete => return Ok(session.report(target, previous_udp)),
                     Exit::RetryOverTcp => {
-                        media.set_video_track(false);
+                        media.set_playback_tracks(None);
                         tracing::warn!(
-                            "no UDP RTP packets arrived within {:?}, falling back to TCP Interleaved",
+                            "no UDP RTP packets were accepted within {:?}, falling back to TCP Interleaved",
                             self.config.udp_media_fallback_timeout
                         );
-                        forced_tcp = true;
+                        previous_udp = Some(RtspUdpFallback::MediaTimeout {
+                            play_started_ms: session
+                                .engine
+                                .play_started_ms()
+                                .expect("fallback requires PLAY"),
+                            tracks: session.track_reports(),
+                        });
+                        sequence = session.engine.into_tap_sequencer();
                         self.config.engine.transport = RtspTransportPreference::TcpInterleaved;
                     }
                 }
@@ -190,6 +236,7 @@ impl Session<TransportStream> {
         target: &RtspTargetUrl,
         config: &RtspClientConfig,
         tracks: Option<&RtspPublishTracks>,
+        sequence: TapSequencer,
         tap: &mut T,
     ) -> RtspClientResult<Self> {
         let publish_plan = tracks
@@ -212,6 +259,7 @@ impl Session<TransportStream> {
             config.engine.clone(),
             anchor,
             now,
+            sequence,
         );
         let (reader, tcp) = tokio::io::split(tcp);
         Ok(Self {
@@ -221,11 +269,9 @@ impl Session<TransportStream> {
             udp: UdpTracks::default(),
             local_addr,
             peer_addr,
-            negotiated: Vec::new(),
-            video_setup: false,
-            fell_back: false,
+            setup_tracks: PlaybackTracks::default(),
+            rejected_udp: None,
             pending: None,
-            play_started: None,
             setup_deadline,
             tcp_unclean: false,
             keepalive_failures: Default::default(),
@@ -235,19 +281,28 @@ impl Session<TransportStream> {
 }
 
 impl<S: AsyncRead + AsyncWrite + Unpin> Session<S> {
-    fn report(self, mut target: RtspTargetUrl, forced_tcp: bool) -> RtspSessionReport {
+    fn report(
+        self,
+        mut target: RtspTargetUrl,
+        previous_udp: Option<RtspUdpFallback>,
+    ) -> RtspSessionReport {
         target.url_credentials = None;
         target.request_uri.set_path("");
         target.request_uri.set_query(None);
         target.request_uri.set_fragment(None);
+        let tracks = self.track_reports();
         let engine = self.engine;
         RtspSessionReport {
             target,
             local_addr: self.local_addr,
             peer_addr: self.peer_addr,
             session_established: engine.session_established(),
-            negotiated_transports: self.negotiated,
-            udp_fell_back_to_tcp: self.fell_back || forced_tcp,
+            play_started_ms: engine.play_started_ms(),
+            tracks,
+            udp_fallback: previous_udp.or_else(|| {
+                self.rejected_udp
+                    .map(|track_index| RtspUdpFallback::SetupRejected { track_index })
+            }),
             frames_received: engine.frames_received(),
             frames_published: engine.frames_published(),
             rtp_packets_received: engine.rtp_packets_received(),
@@ -257,13 +312,75 @@ impl<S: AsyncRead + AsyncWrite + Unpin> Session<S> {
         }
     }
 
+    fn track_reports(&self) -> Vec<crate::engine::RtspTrackReport> {
+        let mut tracks = self.engine.track_reports();
+        for (index, track) in tracks.iter_mut().enumerate() {
+            track.udp_receive_buffer_bytes = self.udp.rtp_receive_buffer(index);
+        }
+        tracks
+    }
+
+    // One bounded diagnostic per negotiated track at session exit. Avoid
+    // exposing endpoint addresses, the control URI or the Session token.
+    fn no_udp_rtp(&self, source: Option<Box<RtspClientError>>) -> RtspClientError {
+        let tracks = self.track_reports();
+        let (mut datagrams, mut rtcp, mut unexpected_pt) = (0u64, 0u64, 0u64);
+        for (index, track) in tracks.iter().enumerate() {
+            let RtspNegotiatedTransport::UdpUnicast {
+                local_rtp,
+                local_rtcp,
+                remote_rtp,
+                remote_rtcp,
+            } = &track.transport
+            else {
+                continue;
+            };
+            let p = &track.progress;
+            datagrams = datagrams
+                .saturating_add(p.udp_rtp_datagrams)
+                .saturating_add(p.udp_rtcp_datagrams);
+            rtcp = rtcp.saturating_add(p.rtcp_packets_received);
+            unexpected_pt = unexpected_pt.saturating_add(p.unexpected_payload_type);
+            tracing::warn!(
+                code = "rtsp.udp_no_accepted_rtp",
+                track = index,
+                payload_type = track.payload_type,
+                play_started_ms = self.engine.play_started_ms(),
+                client_rtp_port = local_rtp.port(),
+                client_rtcp_port = local_rtcp.port(),
+                server_rtp_port = remote_rtp.port(),
+                server_rtcp_port = remote_rtcp.port(),
+                rtcp_mux = track.transport.rtcp_mux(),
+                udp_receive_buffer_bytes = track.udp_receive_buffer_bytes,
+                first_datagram_ms = p.first_datagram_ms,
+                udp_rtp_datagrams = p.udp_rtp_datagrams,
+                udp_rtcp_datagrams = p.udp_rtcp_datagrams,
+                udp_rtcp_sent = p.udp_rtcp_sent,
+                first_udp_rtcp_sent_ms = p.first_udp_rtcp_sent_ms,
+                rtp_packets_received = p.rtp_packets_received,
+                rtcp_packets_received = p.rtcp_packets_received,
+                unexpected_payload_type = p.unexpected_payload_type,
+                "RTSP PLAY succeeded but no UDP RTP was accepted on the track"
+            );
+        }
+        RtspClientError::NoUdpRtp {
+            tracks: tracks.len(),
+            datagrams,
+            rtp: self.engine.rtp_packets_received(),
+            rtcp,
+            unexpected_pt,
+            source,
+        }
+    }
+
     fn fallback_deadline(&self, config: &RtspClientConfig) -> Option<Instant> {
         if config.engine.transport == RtspTransportPreference::UdpWithTcpFallback
             && self.engine.is_using_udp()
             && self.engine.is_playing()
-            && self.engine.rtp_packets_received() == 0
+            && !self.engine.has_accepted_rtp()
         {
-            self.play_started
+            self.engine
+                .play_started_at()
                 .and_then(|t| t.checked_add(config.udp_media_fallback_timeout))
         } else {
             None
@@ -318,7 +435,14 @@ impl<S: AsyncRead + AsyncWrite + Unpin> Session<S> {
         tcp_scratch: &mut [u8],
     ) -> RtspClientResult<DriveBreak> {
         let publishing = media.tracks().is_some();
-        let mut udp_scratch = vec![0u8; 2048];
+        // A short receive buffer silently truncates larger UDP datagrams
+        // on some platforms and turns them into WSAEMSGSIZE on Windows.
+        let udp_capacity = if self.engine.is_using_udp() {
+            usize::from(u16::MAX)
+        } else {
+            0
+        };
+        let mut udp_scratch = vec![0u8; udp_capacity];
 
         let mut flush = PendingWrite::default();
         let mut datagram = PendingWrite::default();
@@ -330,10 +454,19 @@ impl<S: AsyncRead + AsyncWrite + Unpin> Session<S> {
             if config.session.cancellation.is_cancelled() {
                 break DriveBreak::Cancelled;
             }
-            self.drain_events(media, tap).await?;
-            let reading = self.pending.is_none();
-            if reading && tcp_eof && !ingest_finished {
-                if !udp_drained
+            if publishing && controls.as_deref_mut().is_some_and(take_publish_stop) {
+                break DriveBreak::Stopped;
+            }
+            self.drain_events(media, tap, config.session.delivery)
+                .await?;
+            let sink_ready = self.pending.is_none();
+            let pending_ingest = self.engine.pending_ingest();
+            if sink_ready && tcp_eof && !ingest_finished {
+                if !udp_drained && let Some(index) = pending_ingest {
+                    // Protocol timers stop at TCP EOF. Resume the ready
+                    // suffix before dequeuing the next buffered datagram.
+                    self.engine.poll_ingest_track(now_std(), index, tap)?;
+                } else if !udp_drained
                     && let Some((index, is_rtcp, n)) = self.udp.try_receive(&mut udp_scratch)?
                 {
                     self.engine.handle_udp_datagram(
@@ -351,10 +484,13 @@ impl<S: AsyncRead + AsyncWrite + Unpin> Session<S> {
                 }
                 continue;
             }
-            if reading && (tcp_eof || self.engine.phase() == RtspClientPhase::Closed) {
+            if sink_ready && (tcp_eof || self.engine.phase() == RtspClientPhase::Closed) {
                 break DriveBreak::InputEnded;
             }
 
+            // Leave timers, writes, feedback and sink progress selectable
+            // while the preceding batch still owns the receive window.
+            let reading = sink_ready && pending_ingest.is_none();
             if self.engine.has_pending_udp() {
                 datagram.start();
             }
@@ -409,7 +545,7 @@ impl<S: AsyncRead + AsyncWrite + Unpin> Session<S> {
                 }
                 sent = self.udp.send(self.engine.pending_udp()), if self.engine.has_pending_udp() => {
                     sent?;
-                    self.engine.pop_outbound_udp();
+                    self.engine.pop_outbound_udp(now_std());
                     datagram.complete();
                 }
                 ctrl = recv_control(controls) => match ctrl {
@@ -428,7 +564,33 @@ impl<S: AsyncRead + AsyncWrite + Unpin> Session<S> {
                 }
                 result = self.udp.receive(&mut udp_scratch), if reading => {
                     let (index, is_rtcp, n) = result?;
-                    self.engine.handle_udp_datagram(now_std(), index, is_rtcp, &udp_scratch[..n], tap)?;
+                    let start = now_std();
+                    self.engine.handle_udp_datagram(start, index, is_rtcp, &udp_scratch[..n], tap)?;
+                    let mut bytes = n;
+                    for _ in 1..UDP_BURST_PACKETS {
+                        if !self.engine.is_playing() || bytes >= UDP_BURST_BYTES
+                            || config.session.cancellation.is_cancelled()
+                            || controls.as_deref().is_some_and(|rx| !rx.is_empty())
+                            || self.engine.has_pending_udp() || self.engine.has_pending_outbound()
+                        {
+                            break;
+                        }
+                        // Do not dequeue another packet when Ordered delivery
+                        // has retained a blocked sample outside the driver.
+                        self.drain_events(media, tap, config.session.delivery).await?;
+                        let now = now_std();
+                        if self.pending.is_some() || now.saturating_duration_since(start) >= UDP_BURST_TIME
+                            || self.engine.poll_timeout().is_some_and(|deadline| now >= deadline)
+                            || fallback.is_some_and(|deadline| now >= deadline)
+                        {
+                            break;
+                        }
+                        let Some((track, rtcp, len)) = self.udp.try_receive(&mut udp_scratch)? else {
+                            break;
+                        };
+                        self.engine.handle_udp_datagram(now, track, rtcp, &udp_scratch[..len], tap)?;
+                        bytes += len;
+                    }
                 }
                 result = self.reader.read(tcp_scratch), if reading && !tcp_eof => {
                     let n = match result {
@@ -461,7 +623,7 @@ impl<S: AsyncRead + AsyncWrite + Unpin> Session<S> {
                     match result? {
                         MediaProgress::End => break DriveBreak::MediaEnd,
                         MediaProgress::Frame(frame) => self.engine.push_media_frame(now_std(), *frame, tap)?,
-                        MediaProgress::Keyframe => self.engine.request_keyframe(now_std(), random_rtcp_jitter(), tap)?,
+                        MediaProgress::Keyframe => self.engine.request_recovery_keyframe(now_std(), random_rtcp_jitter(), tap)?,
                         MediaProgress::Advanced => {}
                     }
                 }
@@ -470,10 +632,23 @@ impl<S: AsyncRead + AsyncWrite + Unpin> Session<S> {
         Ok(reason)
     }
 
+    // Follow the same SETUP-to-layer mapping as the ingest adapter. Until
+    // a configuration selects a layer, any video sender can satisfy startup.
+    fn affects_video_layer(&self, media: &impl Media, track_index: usize) -> bool {
+        media.active_video_layer().is_none_or(|active| {
+            self.engine
+                .presentation()
+                .and_then(|plan| plan.video_layer_id(track_index))
+                .as_deref()
+                == Some(active)
+        })
+    }
+
     async fn drain_events<T: WireTap>(
         &mut self,
         media: &mut impl Media,
         tap: &mut T,
+        delivery: DeliveryPolicy,
     ) -> RtspClientResult<()> {
         if let Some(item) = self.pending.take() {
             if !media.can_accept(&item) {
@@ -491,7 +666,7 @@ impl<S: AsyncRead + AsyncWrite + Unpin> Session<S> {
                         .provide_udp_ports(now_std(), track_index, ports, tap)?;
                 }
                 RtspClientEvent::UdpFallbackToTcp { track_index } => {
-                    self.fell_back = true;
+                    self.rejected_udp = Some(track_index);
                     self.udp.remove(track_index);
                 }
                 RtspClientEvent::TrackSetupCompleted {
@@ -523,13 +698,19 @@ impl<S: AsyncRead + AsyncWrite + Unpin> Session<S> {
                         }
                         _ => self.udp.connect(track_index, &transport).await?,
                     }
-                    self.video_setup |=
-                        matches!(media_type, sdp_formats::session::SDPMediaType::Video);
-                    self.negotiated.push(transport);
+                    if media.tracks().is_none()
+                        && let Some(plan) = self.engine.presentation()
+                    {
+                        self.udp.tune_receiver(track_index, plan.tracks.len());
+                    }
+                    match media_type {
+                        sdp_formats::session::SDPMediaType::Video => self.setup_tracks.video = true,
+                        sdp_formats::session::SDPMediaType::Audio => self.setup_tracks.audio = true,
+                        _ => {}
+                    }
                 }
                 RtspClientEvent::PlayStarted { .. } => {
-                    self.play_started = Some(now_std());
-                    media.set_video_track(self.video_setup);
+                    media.set_playback_tracks(Some(self.setup_tracks));
                 }
                 RtspClientEvent::PublishStarted { .. } => {}
                 RtspClientEvent::KeepaliveRejected(error) => {
@@ -544,7 +725,31 @@ impl<S: AsyncRead + AsyncWrite + Unpin> Session<S> {
                         );
                     }
                 }
+                RtspClientEvent::RtpDiscontinuity {
+                    track_index,
+                    video,
+                    cause,
+                } => {
+                    if matches!(delivery, DeliveryPolicy::Ordered { .. }) {
+                        return Err(rtp_formats::errors::RtpError::from(cause).into());
+                    }
+                    if video && self.affects_video_layer(media, track_index) {
+                        media.require_video_keyframe();
+                    }
+                }
+                RtspClientEvent::VideoSourceChanged { track_index } => {
+                    if matches!(delivery, DeliveryPolicy::Live { .. })
+                        && self.affects_video_layer(media, track_index)
+                    {
+                        media.on_video_source_changed();
+                    }
+                }
                 RtspClientEvent::MediaFrame(item) => {
+                    // RTP can beat the PLAY response. The completed SETUPs are
+                    // already authoritative when handing off this early prefix.
+                    if self.engine.phase() == RtspClientPhase::WaitingPlay {
+                        media.set_playback_tracks(Some(self.setup_tracks));
+                    }
                     if !media.can_accept(&item) {
                         self.engine.pause_read_idle();
                         self.pending = Some(item);
@@ -601,7 +806,7 @@ impl<S: AsyncRead + AsyncWrite + Unpin> Session<S> {
                         .await
                         .map_err(|_| RtspClientError::WriteStallTimeout(write_timeout))??;
                 }
-                self.engine.pop_outbound_udp();
+                self.engine.pop_outbound_udp(now_std());
             }
             loop {
                 let step = write_step(&mut self.tcp, self.engine.out_buf());
@@ -642,10 +847,12 @@ impl<S: AsyncRead + AsyncWrite + Unpin> Session<S> {
     }
 
     fn teardown_timeout(config: &RtspClientConfig) -> Duration {
-        config
-            .connect_timeout
-            .min(config.engine.write_timeout)
-            .min(Duration::from_secs(2))
+        let limit = config.connect_timeout.min(Duration::from_secs(2));
+        if config.engine.write_timeout.is_zero() {
+            limit
+        } else {
+            limit.min(config.engine.write_timeout)
+        }
     }
 
     async fn teardown<T: WireTap>(
@@ -731,6 +938,11 @@ impl<S: AsyncRead + AsyncWrite + Unpin> Session<S> {
             }
             self.engine.feed_inbound(now_std(), &scratch[..n]);
             while self.engine.step(now_std(), tap)?.is_some() {}
+            // A server request or authentication challenge can arrive while
+            // TEARDOWN is outstanding. Only control output remains legal.
+            if self.engine.has_pending_outbound() {
+                flush_all_outbound(&mut self.engine, &mut self.tcp, &self.udp).await?;
+            }
         }
         Ok(())
     }
@@ -749,6 +961,21 @@ fn timeout_to_err(kind: RtspClientTimeout, cfg: &RtspClientEngineConfig) -> Rtsp
 
 fn random_rtcp_jitter() -> f64 {
     rand::rng().random_range(0.5f64..1.5f64)
+}
+
+// A completed first RTP write also arms an immediate sender report. An
+// already queued Stop must win before a timer can refill a clean TCP
+// buffer. Feedback from this channel only applies to playback. Take a
+// bounded FIFO prefix so a busy sender cannot starve transport or timers.
+fn take_publish_stop(rx: &mut mpsc::Receiver<ClientControl>) -> bool {
+    for _ in 0..rx.len().min(PUBLISH_CONTROL_BURST) {
+        match rx.try_recv() {
+            Ok(ClientControl::Stop) => return true,
+            Ok(ClientControl::RequestKeyFrame | ClientControl::SelectLayer(_)) => {}
+            Err(_) => break,
+        }
+    }
+    false
 }
 
 async fn recv_control(

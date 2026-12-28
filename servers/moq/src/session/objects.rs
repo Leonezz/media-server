@@ -84,6 +84,9 @@ struct Peer {
     budget: Arc<Semaphore>,
     offers: OfferBudget,
     history_flights: HashMap<RequestId, Weak<fetch::Flight>>,
+    // MOQT-23 §§9.2, 12.4. GOAWAY drains the connection. It is a
+    // fallback reason on loss, never an immediate subscription end.
+    on_disconnect: Done,
     stop: CancellationToken,
 }
 
@@ -130,7 +133,7 @@ enum Command {
         update_id: RequestId,
     },
     Confirmed(RequestId),
-    Retired(RequestId),
+    Retired(RequestId, Done),
 }
 
 enum Input {
@@ -266,6 +269,7 @@ impl Router {
                 budget: Arc::new(Semaphore::new(OUTBOX_BYTES)),
                 offers: OfferBudget::new(),
                 history_flights: HashMap::new(),
+                on_disconnect: Done::InternalError,
             },
         );
         Session {
@@ -338,7 +342,7 @@ impl Router {
                         Command::UpdateStarted { request_id: id, update_id } => self.update_started(Key { peer, id }, update_id),
                         Command::Event(event) => self.event(peer, event),
                         Command::Confirmed(id) => self.confirmed(Key {peer, id}),
-                        Command::Retired(id) => self.retire(Key {peer, id}, Done::GoingAway),
+                        Command::Retired(id, code) => self.retire(Key {peer, id}, code),
                     },
                     Some(Input::Leave(peer)) => self.leave(peer),
                     _ => {}

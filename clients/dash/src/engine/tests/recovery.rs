@@ -438,6 +438,64 @@ fn eviction_accounts_for_unrequested_segments_after_layer_switch_and_clipped_per
 }
 
 #[test]
+fn direct_utc_drives_both_tracks_even_when_the_local_clock_is_outside_the_live_window() {
+    use crate::engine::timeline::DirectUtc;
+
+    let url = Url::parse("https://example.org/live.mpd").unwrap();
+    let mpd = r#"<MPD type="dynamic" profiles="live" minBufferTime="PT1S"
+        availabilityStartTime="2026-01-01T00:00:00Z" timeShiftBufferDepth="PT4S">
+      <Period id="p0" start="PT0S">
+        <AdaptationSet contentType="video" mimeType="video/mp4">
+          <SegmentTemplate startNumber="1" timescale="90000" media="v-$Number$.m4s">
+            <SegmentTimeline><S t="0" d="90000" r="11"/></SegmentTimeline>
+          </SegmentTemplate>
+          <Representation id="v" bandwidth="1000"/>
+        </AdaptationSet>
+        <AdaptationSet contentType="audio" mimeType="audio/mp4">
+          <SegmentTemplate startNumber="1" timescale="48000" media="a-$Number$.m4s">
+            <SegmentTimeline><S t="0" d="48000" r="11"/></SegmentTimeline>
+          </SegmentTemplate>
+          <Representation id="a" bandwidth="100"/>
+        </AdaptationSet>
+      </Period>
+      <UTCTiming schemeIdUri="urn:mpeg:dash:utc:http-xsdate:2014" value="https://example.invalid/time"/>
+      <UTCTiming schemeIdUri="urn:mpeg:dash:utc:direct:2014" value="invalid"/>
+      <UTCTiming schemeIdUri="urn:mpeg:dash:utc:direct:2014" value="2026-01-01T08:00:10.500+08:00"/>
+    </MPD>"#;
+    let now = parse_rfc3339_ms("2026-01-01T00:00:10.500Z").unwrap();
+    let local_mpd = mpd.replace("2026-01-01T08:00:10.500+08:00", "");
+    for mode in [DashPullMode::StandardSegments, DashPullMode::AutoLowLatency] {
+        let planned = |xml, time| {
+            let mut engine = DashPullEngine::new(mode, None, Fmp4StreamDemuxConfig::default());
+            engine.schedule_manifest_at(&url, xml, time).unwrap();
+            engine.queue
+        };
+        let expected = planned(&local_mpd, now);
+        for wanted in [DashTrackRole::Primary, DashTrackRole::Audio] {
+            assert!(
+                expected.iter().any(|action| matches!(
+                    action, DashAction::FetchSegment { role, .. } if *role == wanted
+                )),
+                "{expected:?}"
+            );
+        }
+        for local in [now - 12_000, now + 12_000] {
+            assert_eq!(planned(mpd, local), expected);
+        }
+    }
+    let live = dash_formats::parser::parse_mpd(mpd).unwrap();
+    let (anchor, first) = DirectUtc::project(None, &live, now - 8_000);
+    assert_eq!(first, now);
+    let (_, cached) = DirectUtc::project(anchor, &live, now - 7_000);
+    assert_eq!(cached, now + 1_000);
+    let mut vod = live;
+    vod.mpd_type = MpdType::Static;
+    let (reset, local) = DirectUtc::project(anchor, &vod, now - 5_000);
+    assert!(reset.is_none());
+    assert_eq!(local, now - 5_000);
+}
+
+#[test]
 fn dash_engine_missing_segment_backs_off_and_skips_repeated_404() {
     let mut engine = DashPullEngine::new(
         DashPullMode::StandardSegments,

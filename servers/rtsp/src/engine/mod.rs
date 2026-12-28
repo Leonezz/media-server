@@ -5,7 +5,7 @@
 
 use std::{collections::VecDeque, time::Instant};
 
-use rtp_session::clock::ClockAnchor;
+use rtp_session::clock::{ClockAnchor, SenderTimeline, local_cname};
 use rtsp_formats::{
     RtspMessage, RtspMessageFramed,
     consts::{
@@ -28,6 +28,7 @@ use crate::{errors::RtspServerResult, rtsp_server_simple_response};
 
 mod egress;
 mod media;
+mod record;
 mod setup;
 
 use media::RtspTrackState;
@@ -136,6 +137,8 @@ pub struct RtspServerEngine {
     pub(crate) response_observer: Option<crate::obs::RtspResponseObserver>,
     pub(crate) obs_session_id: Option<String>,
     anchor: ClockAnchor,
+    sender_timeline: SenderTimeline,
+    cname: String,
     codec: RtspMessageFramed,
     in_buf: BytesMut,
     input_generation: u64,
@@ -156,6 +159,7 @@ pub struct RtspServerEngine {
     waiting_for_video_keyframe: bool,
     pending_request_at: Option<Instant>,
     tracks: Vec<RtspTrackState>,
+    record_sync: record::RecordSync,
     interleaved_channels: InterleavedChannels,
     unknown_channels: yams_diagnostics::FailureCount,
 }
@@ -178,6 +182,8 @@ impl RtspServerEngine {
             response_observer: None,
             obs_session_id: None,
             anchor,
+            sender_timeline: SenderTimeline::default(),
+            cname: local_cname(),
             codec: RtspMessageFramed::default(),
             in_buf: BytesMut::with_capacity(16 * 1024),
             input_generation: 0,
@@ -198,6 +204,7 @@ impl RtspServerEngine {
             waiting_for_video_keyframe: false,
             pending_request_at: None,
             tracks: Vec::new(),
+            record_sync: record::RecordSync::default(),
             interleaved_channels: InterleavedChannels::default(),
             unknown_channels: Default::default(),
         }
@@ -296,8 +303,11 @@ impl RtspServerEngine {
 
     /// Tear down all active RTP/RTCP tracks and reset session state.
     pub fn reset_presentation(&mut self) {
+        self.sender_timeline = SenderTimeline::default();
+        self.cname = local_cname();
         self.pending_samples.clear();
         self.tracks.clear();
+        self.record_sync = record::RecordSync::default();
         self.interleaved_channels = InterleavedChannels::default();
         self.session_id = None;
         self.idle_deadline = None;
@@ -495,6 +505,7 @@ impl RtspServerEngine {
         self.reserve_output(reply.len(), true)?;
         self.out_buf.extend_from_slice(&reply);
         if recording {
+            self.record_sync.start();
             self.mode = RtspEngineMode::Recording;
         }
         if let Some(obs) = &self.response_observer {

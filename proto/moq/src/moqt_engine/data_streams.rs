@@ -70,6 +70,7 @@ pub(super) fn predates_request(id: RequestId, local_request_end: RequestId) -> b
 enum Delivery {
     Reading,
     WaitingForBinding,
+    WaitingForGroup(TrackAlias),
     Discard,
 }
 
@@ -226,7 +227,11 @@ impl MoqtSessionEngine {
                     }
                     return;
                 }
-                self.finish_inbound_subgroup(id, header, state, end);
+                // Keep the first terminal signal on the same parser as the
+                // prefix. A waiting RESET must not overtake an older group.
+                state.end = Some(end);
+                self.inbound_uni.insert(id, state);
+                self.handle_object_stream(id, &[], false, self.local.next, self.now);
             } else if report_unknown {
                 self.pending_events
                     .push(MoqtSessionEvent::InboundDataReset {
@@ -326,6 +331,25 @@ impl MoqtSessionEngine {
         first_request_end: RequestId,
         received_at: Instant,
     ) {
+        let terminal = fin
+            || self
+                .inbound_uni
+                .get(&stream_id)
+                .is_some_and(|s| s.end.is_some());
+        self.parse_object_stream(stream_id, data, fin, first_request_end, received_at);
+        if terminal && !self.closed && !self.inbound_uni.contains_key(&stream_id) {
+            self.release_groups(super::group_order::Release::Progress);
+        }
+    }
+
+    pub(super) fn parse_object_stream(
+        &mut self,
+        stream_id: StreamId,
+        data: &[u8],
+        fin: bool,
+        first_request_end: RequestId,
+        received_at: Instant,
+    ) {
         if self.ignored_inbound_uni.contains(&stream_id) {
             if fin {
                 self.ignored_inbound_uni.remove(&stream_id);
@@ -342,6 +366,7 @@ impl MoqtSessionEngine {
                 return;
             }
             None => InboundUniState {
+                read_order: Default::default(),
                 local_request_end: first_request_end,
                 buf: BytesMut::new(),
                 header: None,
@@ -410,6 +435,10 @@ impl MoqtSessionEngine {
             }
             Err(error) => self.fail_decode(error, "moq.uni_stream"),
             Ok(Delivery::Discard) => self.evict_inbound_uni_stream(stream_id, state.end.is_some()),
+            Ok(Delivery::WaitingForGroup(alias)) => {
+                self.inbound_uni.insert(stream_id, state);
+                self.check_group_budget(alias);
+            }
             Ok(Delivery::WaitingForBinding) => {
                 self.inbound_uni.insert(stream_id, state);
                 let (streams, bytes) = self.unresolved_inbound_uni_usage();
@@ -537,6 +566,9 @@ impl MoqtSessionEngine {
             if state.recipients.unresolved() {
                 return Ok(Delivery::Discard);
             }
+        }
+        if self.hold_newer_group(state) {
+            return Ok(Delivery::WaitingForGroup(header.track_alias));
         }
         while !state.buf.is_empty() {
             if state.subgroup_ended {
@@ -1106,19 +1138,40 @@ impl MoqtSessionEngine {
     }
 
     pub(super) fn replay_pending_uni_streams_for_alias(&mut self, alias: TrackAlias) {
-        let waiting: Vec<StreamId> = self
+        let mut waiting: Vec<_> = self
             .inbound_uni
             .iter()
             .filter_map(|(&sid, st)| match st.header {
                 Some(UniStreamHeader::Subgroup(sh))
                     if sh.track_alias == alias && st.recipients.unresolved() =>
                 {
-                    Some(sid)
+                    Some((sh.group_id, sid))
                 }
                 _ => None,
             })
             .collect();
-        for sid in waiting {
+        // Use the request's resolved GROUP_ORDER for early media. The alias
+        // may be shared, so never use an unrelated request's order.
+        let order = self
+            .inbound_alias_to_track
+            .get(&alias)
+            .and_then(|b| match b.requests.as_slice() {
+                [id] if self.cfg.object_mode == ObjectMode::Media => self.subscriptions.get(id),
+                _ => None,
+            })
+            .map(super::Subscription::group_order);
+        waiting.sort_unstable_by(|(a, sa), (b, sb)| {
+            match order {
+                Some(GroupOrder::Ascending) => a.cmp(b),
+                Some(GroupOrder::Descending) => b.cmp(a),
+                None => std::cmp::Ordering::Equal,
+            }
+            .then_with(|| sa.index().cmp(&sb.index()))
+        });
+        for (_, sid) in waiting {
+            if self.closed {
+                break;
+            }
             // Feed no new bytes or terminal signal. Both are stored in the stream.
             self.handle_uni_stream_data(sid, &[], false);
             if let Some(state) = self.inbound_uni.get_mut(&sid) {

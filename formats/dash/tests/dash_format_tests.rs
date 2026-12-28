@@ -387,6 +387,10 @@ fn dynamic_ll_dash_cmaf_mpd_roundtrip_and_simulcast_representations() {
     };
 
     let xml = mpd.try_to_xml().unwrap();
+    // Parsing our own output also accepts legacy unsorted elements. Check the
+    // schema sequence independently of the reader.
+    assert!(xml.find("</ServiceDescription>").unwrap() < xml.find("<Period ").unwrap());
+    assert!(xml.rfind("</Period>").unwrap() < xml.find("<UTCTiming ").unwrap());
     let parsed = parse_mpd(&xml).unwrap();
     assert_eq!(parsed, mpd);
 }

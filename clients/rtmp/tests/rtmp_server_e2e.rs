@@ -879,6 +879,7 @@ async fn inband_audio_push_play_emits_only_coded_messages_and_preserves_first_sa
         ("mp3_legacy", Track::Mp3, false),
         ("mp3_fourcc", Track::Mp3, true),
         ("ac3_surround", Track::Ac3, true),
+        ("eac3_mono", Track::Eac3, true),
     ] {
         tokio::time::timeout(Duration::from_secs(6), async {
             let mut cfg = RtmpClientConfig::default();
@@ -899,7 +900,7 @@ async fn inband_audio_push_play_emits_only_coded_messages_and_preserves_first_sa
 
             // Do not publish the second sample until we can hear the first.
             track.expect_first(&mut received).await;
-            if matches!(track, Track::Ac3) {
+            if matches!(track, Track::Ac3 | Track::Eac3) {
                 let mut legacy = RtmpClientConfig::default();
                 legacy.engine.enable_enhanced_rtmp = false;
                 let (mut sink, mut rejected_rx) = frame_channel(4);

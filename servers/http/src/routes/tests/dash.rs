@@ -70,6 +70,8 @@ async fn dash_validation_auth_and_missing_stream() {
     for uninstanced in [
         "/dash/v1/live/pubdash/init.mp4",
         "/dash/v1/live/pubdash/seg_0.m4s",
+        "/dash/v1/live/pubdash/video_init.mp4",
+        "/dash/v1/live/pubdash/audio_seg_0.m4s",
         "/dash/v1/live/pubdash/layers/h/init.mp4",
     ] {
         assert_eq!(
@@ -241,8 +243,11 @@ async fn dash_ll_dash_manifest_cte_and_completed_segment_roundtrip() {
     assert!(!mpd.utc_timings.is_empty());
     assert_eq!(mpd.periods[0].adaptation_sets[0].start_with_sap, Some(1));
     let rep = &mpd.periods[0].adaptation_sets[0].representations[0];
+    let audio = &mpd.periods[0].adaptation_sets[1].representations[0];
+    assert!(rep.audio_sampling_rate.is_none());
+    assert!(audio.width.is_none() && audio.height.is_none());
     assert_eq!(
-        rep.audio_sampling_rate,
+        audio.audio_sampling_rate,
         Some(AudioSamplingRate::Single(96_000))
     );
     let base_url = rep
@@ -254,6 +259,55 @@ async fn dash_ll_dash_manifest_cte_and_completed_segment_roundtrip() {
     assert_eq!(tpl.availability_time_complete, Some(false));
     assert_eq!(tpl.start_number, 0);
     assert_eq!(tpl.timeline.len(), 1);
+    assert_eq!(audio.base_url, rep.base_url);
+    assert_ne!(rep.id, audio.id);
+    let mut views = Vec::new();
+    for (representation, prefix, mime) in
+        [(rep, "video", "video/mp4"), (audio, "audio", "audio/mp4")]
+    {
+        let template = representation.segment_template.as_ref().unwrap();
+        assert_eq!(
+            template.timescale,
+            if prefix == "video" { 90_000 } else { 96_000 }
+        );
+        assert_eq!(template.timeline.len(), 1);
+        assert_eq!(template.timeline[0].t, Some(0));
+        assert!(template.timeline[0].d.is_some_and(|d| d > 0));
+        assert_eq!(
+            template.initialization.as_ref().unwrap(),
+            &format!("{prefix}_init.mp4")
+        );
+        assert_eq!(
+            template.media.as_ref().unwrap(),
+            &format!("{prefix}_seg_$Number$.m4s")
+        );
+        assert_eq!(representation.mime_type.as_deref(), Some(mime));
+        let base = format!("/dash/v1/live/dash_rt/{base_url}");
+        let segment = format!(
+            "{}{}",
+            base,
+            template.media.as_ref().unwrap().replace("$Number$", "0")
+        );
+        let init = format!("{}{}", base, template.initialization.as_ref().unwrap());
+        let fetch = {
+            let app = app.clone();
+            move |url: String| {
+                let app = app.clone();
+                async move {
+                    let response = app
+                        .oneshot(request(Method::GET, &url, Body::empty()))
+                        .await
+                        .unwrap();
+                    assert_eq!(response.status(), StatusCode::OK, "{url}");
+                    assert_eq!(response.headers()["content-type"], mime);
+                    to_bytes(response.into_body(), 1024 * 1024).await.unwrap()
+                }
+            }
+        };
+        let init = fetch(init).await;
+        let chunks = tokio::spawn(fetch(segment.clone()));
+        views.push((prefix, init, segment, chunks, fetch));
+    }
 
     // Concurrent HLS fetch shares the exact same CmafPackagerManager session node and instance_id!
     let hls_resp = app
@@ -328,6 +382,44 @@ async fn dash_ll_dash_manifest_cte_and_completed_segment_roundtrip() {
     .await
     .unwrap();
     assert_eq!(cte_seg0, completed_seg0);
+    for (kind, init, segment, task, fetch) in views {
+        let streamed = tokio::time::timeout(Duration::from_secs(3), task)
+            .await
+            .unwrap()
+            .unwrap();
+        let closed = fetch(segment).await;
+        assert_eq!(streamed, closed);
+        let mut reader = Fmp4StreamDemuxEngine::new(Fmp4StreamDemuxConfig::default());
+        let mut frames = Vec::new();
+        reader.push_bytes(&init, &mut frames).unwrap();
+        reader.push_bytes(&closed, &mut frames).unwrap();
+        reader.finish_eof().unwrap();
+        let video = kind == "video";
+        assert_eq!(reader.file_info().unwrap().video_track_id.is_some(), video);
+        assert_eq!(reader.file_info().unwrap().audio_track_id.is_some(), !video);
+        assert_eq!(
+            frames.iter().any(|f| matches!(f, MediaFrame::Video { .. })),
+            video
+        );
+        assert_eq!(
+            frames.iter().any(|f| matches!(f, MediaFrame::Audio { .. })),
+            !video
+        );
+    }
+    // Requesting a narrower grant cannot open the other track of a paired window.
+    for path in [
+        "audio_init.mp4?tracks=video",
+        "video_seg_0.m4s?tracks=audio",
+    ] {
+        let uri = format!("/dash/v1/live/dash_rt/{base_url}{path}");
+        let status = app
+            .clone()
+            .oneshot(request(Method::GET, &uri, Body::empty()))
+            .await
+            .unwrap()
+            .status();
+        assert_eq!(status, StatusCode::NOT_FOUND);
+    }
 
     let mut demux = Fmp4StreamDemuxEngine::new(Fmp4StreamDemuxConfig::default());
     let mut out_frames = Vec::new();
@@ -559,6 +651,7 @@ async fn ll_hls_rfc_blocking_rules_dash_mpd_compliance_and_cte_eviction_error() 
             .segmenter(CmafSegmenterConfig {
                 min_segment_duration_ns: 300_000_000,
                 target_segment_duration_ns: 1_000_000_000,
+                max_segment_duration_ns: 2_000_000_000,
                 part_target_duration_ns: 150_000_000,
                 ..Default::default()
             })
@@ -762,19 +855,22 @@ async fn ll_hls_rfc_blocking_rules_dash_mpd_compliance_and_cte_eviction_error() 
         .await
         .unwrap();
     let DashSegmentStream::Chunked(mut cte_stream) = pkg_handle
-        .open_dash_segment(1, auth_req.grant())
+        .open_dash_segment(1, None, auth_req.grant())
         .await
         .unwrap()
     else {
         panic!("expected active segment 1 to open in Chunked CTE mode");
     };
-    // Read `styp` and `part_1_0`, leaving subsequent parts unread while advancing 5 full segments so segment 1's parts evict.
+    // Read `styp` and `part_1_0`, leaving subsequent parts unread until eviction.
     assert!(cte_stream.next().await.unwrap().is_ok());
     assert!(cte_stream.next().await.unwrap().is_ok());
 
-    // Advance segments 1 -> 2 -> 3 -> 4 -> 5 -> 6 with non-integer ms timestamps to also test gapless rounding.
+    // The shared HLS playlist has already advertised a 2 s target. Produce
+    // over 6 s after segment 0 so the shared window may actually evict it.
+    // Non-integer ms timestamps also exercise gapless rounding in DASH.
+    assert_eq!(live_media.target_duration, 2);
     let mut ts = 1_766_666_667u64;
-    for _ in 0..5 {
+    for _ in 0..16 {
         push_av(&mut pub_handle, ts, false).await;
         ts += 216_666_667;
         push_av(&mut pub_handle, ts, true).await;
@@ -811,9 +907,12 @@ async fn ll_hls_rfc_blocking_rules_dash_mpd_compliance_and_cte_eviction_error() 
     assert_eq!(dyn_mpd.mpd_type, MpdType::Dynamic);
     assert_eq!(dyn_mpd.profiles, "urn:mpeg:dash:profile:isoff-live:2011");
     let aset = &dyn_mpd.periods[0].adaptation_sets[0];
-    assert_eq!(aset.content_type, Some(ContentType::Muxed));
+    assert_eq!(aset.content_type, Some(ContentType::Video));
+    let audio = &dyn_mpd.periods[0].adaptation_sets[1];
+    assert_eq!(audio.content_type, Some(ContentType::Audio));
+    assert!(aset.representations[0].audio_sampling_rate.is_none());
     assert_eq!(
-        aset.representations[0].audio_sampling_rate,
+        audio.representations[0].audio_sampling_rate,
         Some(AudioSamplingRate::Single(48_000))
     );
     assert_eq!(aset.segment_alignment, Some(true));
@@ -844,7 +943,7 @@ async fn ll_hls_rfc_blocking_rules_dash_mpd_compliance_and_cte_eviction_error() 
         );
     }
 
-    // A single track still uses millisecond timing, not the CMAF track clock.
+    // A single track uses the same native clock as its projected counterpart.
     let vid_mpd_resp = app
         .clone()
         .oneshot(request(
@@ -859,7 +958,7 @@ async fn ll_hls_rfc_blocking_rules_dash_mpd_compliance_and_cte_eviction_error() 
         dash_formats::parser::parse_mpd(std::str::from_utf8(&vid_mpd_bytes).unwrap()).unwrap();
     assert_eq!(vid_mpd.profiles, "urn:mpeg:dash:profile:isoff-live:2011");
     let video = &vid_mpd.periods[0].adaptation_sets[0].representations[0];
-    assert_eq!(video.segment_template.as_ref().unwrap().timescale, 1_000);
+    assert_eq!(video.segment_template.as_ref().unwrap().timescale, 90_000);
     assert!(video.audio_sampling_rate.is_none());
     assert_eq!(
         vid_mpd.periods[0].adaptation_sets[0].content_type,
@@ -908,8 +1007,19 @@ async fn ll_hls_rfc_blocking_rules_dash_mpd_compliance_and_cte_eviction_error() 
     assert_eq!(retained.snapshot["ended"], true);
     let first_t = static_tpl.timeline[0].t.unwrap();
     assert!(first_t > 0, "expected evicted window with first_t > 0");
-    assert_eq!(static_tpl.presentation_time_offset, Some(first_t));
-    let retained_sum_ms: u64 = static_tpl.timeline.iter().map(|e| e.d.unwrap()).sum();
+    let mut anchored = false;
+    let mut retained_span_ms = 0;
+    for set in &static_mpd.periods[0].adaptation_sets {
+        let tpl = set.representations[0].segment_template.as_ref().unwrap();
+        let first = tpl.timeline[0].t.unwrap();
+        let offset = tpl.presentation_time_offset.unwrap();
+        assert!(offset <= first, "PTO clips retained samples");
+        anchored |= offset == first;
+        let last = tpl.timeline.last().unwrap();
+        let ticks = last.t.unwrap() + last.d.unwrap() - offset;
+        retained_span_ms = retained_span_ms.max((ticks * 1_000).div_ceil(tpl.timescale));
+    }
+    assert!(anchored);
     let mpd_dur_ms = (static_mpd
         .media_presentation_duration
         .unwrap()
@@ -917,7 +1027,7 @@ async fn ll_hls_rfc_blocking_rules_dash_mpd_compliance_and_cte_eviction_error() 
         .unwrap()
         * 1000.0)
         .round() as u64;
-    assert_eq!(mpd_dur_ms, retained_sum_ms);
+    assert_eq!(mpd_dur_ms, retained_span_ms);
 
     packager.shutdown_and_wait().await;
     center_task.abort();
@@ -1294,7 +1404,7 @@ async fn dash_segment_waits_across_next_msn_rollover_and_rejects_invalid_or_stal
     let t_closed = tokio::time::Instant::now();
     assert!(matches!(
         old_handle
-            .open_dash_segment(evicted_start, auth_req.grant())
+            .open_dash_segment(evicted_start, None, auth_req.grant())
             .await,
         Err(crate::sessions::cmaf_packager::errors::CmafPackagerError::NotFound)
     ));
@@ -1707,7 +1817,9 @@ async fn dash_rollover_refreshes_cte_deadline_and_idle_closed_handle_returns_not
         for msn in [0, 1] {
             assert!(
                 matches!(
-                    idle_handle.open_dash_segment(msn, auth_req.grant()).await,
+                    idle_handle
+                        .open_dash_segment(msn, None, auth_req.grant())
+                        .await,
                     Err(crate::sessions::cmaf_packager::errors::CmafPackagerError::NotFound)
                 ),
                 "expected immediate NotFound on !ended && closed handle for msn={msn}"

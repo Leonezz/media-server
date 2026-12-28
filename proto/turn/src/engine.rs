@@ -40,6 +40,7 @@ use turn_formats::{
     channel_data::{
         ChannelData, TURN_CHANNEL_DATA_FIRST_BYTE_MAX, TURN_CHANNEL_DATA_FIRST_BYTE_MIN,
     },
+    error_codes::ALLOCATION_MISMATCH,
     errors::TurnMessageResult,
     message::Message as TurnMessage,
     methods,
@@ -102,6 +103,23 @@ pub enum TurnClientState {
     Failed,
 }
 
+impl TurnClientState {
+    fn can_relay(self) -> bool {
+        matches!(self, Self::Active | Self::Refreshing)
+    }
+
+    fn require_allocation(self) -> TurnMessageResult<()> {
+        if self.can_relay() {
+            return Ok(());
+        }
+        Err(std::io::Error::new(
+            std::io::ErrorKind::NotConnected,
+            "TURN allocation is not active",
+        )
+        .into())
+    }
+}
+
 #[derive(Debug, Clone)]
 enum TurnTxTag {
     Allocate {
@@ -159,6 +177,22 @@ fn attribute<A: StunAttributeExt>(
         })
 }
 
+/// The result of an explicit REFRESH(LIFETIME=0), distinct from local expiry.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TurnRelease {
+    Confirmed,
+    AlreadyAbsent,
+}
+
+impl TurnRelease {
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Confirmed => "confirmed",
+            Self::AlreadyAbsent => "already_absent",
+        }
+    }
+}
+
 #[derive(Debug)]
 pub enum TurnClientEvent {
     Allocated {
@@ -191,6 +225,7 @@ pub enum TurnClientEvent {
         connection_id: u32,
         peer_addr: SocketAddr,
     },
+    Deallocated(TurnRelease),
     Closed,
     ConnectFailed {
         peer_addr: SocketAddr,
@@ -364,6 +399,7 @@ impl TurnClientEngine {
         now: Instant,
         peer_addr: SocketAddr,
     ) -> TurnMessageResult<Bytes> {
+        self.state.require_allocation()?;
         let tx_id = self.new_tx_id();
         let bytes = self.build_connect_bytes(tx_id, peer_addr)?;
         let transmit = self.tx_pool.start_request(
@@ -419,6 +455,15 @@ impl TurnClientEngine {
 
     /// Initiate TURN `ALLOCATE` transaction.
     pub fn start_allocate(&mut self, now: Instant) -> TurnMessageResult<Bytes> {
+        // One engine owns one allocation generation. Starting over here
+        // would mix a pending release and the next allocation's transactions.
+        if self.state != TurnClientState::Idle {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                "TURN allocation already started",
+            )
+            .into());
+        }
         let tx_id = self.new_tx_id();
         let bytes = self.build_allocate_bytes(tx_id)?;
         self.state = TurnClientState::Allocating;
@@ -437,15 +482,16 @@ impl TurnClientEngine {
 
     /// Gracefully deallocate (`REFRESH` with `LIFETIME = 0`).
     pub fn start_deallocate(&mut self, now: Instant) -> TurnMessageResult<Option<Bytes>> {
-        if !matches!(
-            self.state,
-            TurnClientState::Active | TurnClientState::Refreshing
-        ) {
-            self.state = TurnClientState::Closed;
+        if !self.state.can_relay() {
             return Ok(None);
         }
         let tx_id = self.new_tx_id();
         let bytes = self.build_refresh_bytes(tx_id, 0)?;
+        // A late ordinary REFRESH must never acknowledge a deletion. Retire all
+        // maintenance work only after the final request has encoded successfully.
+        self.tx_pool.clear();
+        self.refresh_at = None;
+        self.expiry_at = None;
         self.state = TurnClientState::Deallocating;
         let transmit = self.tx_pool.start_request(
             now,
@@ -467,7 +513,7 @@ impl TurnClientEngine {
         now: Instant,
         peer_ip: IpAddr,
     ) -> TurnMessageResult<Option<Bytes>> {
-        if self.state != TurnClientState::Active && self.state != TurnClientState::Refreshing {
+        if !self.state.can_relay() {
             return Ok(None);
         }
         if let Some(&renew_at) = self.permitted_ips.get(&peer_ip)
@@ -499,7 +545,7 @@ impl TurnClientEngine {
         now: Instant,
         peer_addr: SocketAddr,
     ) -> TurnMessageResult<Option<Bytes>> {
-        if self.state != TurnClientState::Active && self.state != TurnClientState::Refreshing {
+        if !self.state.can_relay() {
             return Ok(None);
         }
         let channel = if let Some(existing) = self.peer_channels.get(&peer_addr) {
@@ -558,6 +604,7 @@ impl TurnClientEngine {
         peer_addr: SocketAddr,
         payload: &[u8],
     ) -> TurnMessageResult<Vec<Bytes>> {
+        self.state.require_allocation()?;
         if payload.len() > usize::from(u16::MAX) {
             return Err(std::io::Error::new(
                 std::io::ErrorKind::InvalidInput,
@@ -589,12 +636,21 @@ impl TurnClientEngine {
     /// Process an inbound packet received from the TURN server.
     pub fn handle_packet(&mut self, now: Instant, src: SocketAddr, raw: &[u8]) -> TurnClientPoll {
         let mut poll = TurnClientPoll::default();
+        if src != self.config.server_addr
+            || matches!(
+                self.state,
+                TurnClientState::Closed | TurnClientState::Failed
+            )
+        {
+            return poll;
+        }
         let Some(&first) = raw.first() else {
             return poll;
         };
 
         if (TURN_CHANNEL_DATA_FIRST_BYTE_MIN..=TURN_CHANNEL_DATA_FIRST_BYTE_MAX).contains(&first) {
-            if let Ok(TurnMessage::ChannelData(cd)) = TurnMessage::decode(raw)
+            if self.state != TurnClientState::Deallocating
+                && let Ok(TurnMessage::ChannelData(cd)) = TurnMessage::decode(raw)
                 && let Some(&peer_addr) = self.channel_to_peer.get(&cd.channel_number)
             {
                 poll.events.push(TurnClientEvent::PeerData {
@@ -608,6 +664,34 @@ impl TurnClientEngine {
         let Ok(msg) = StunMessage::decode(raw) else {
             return poll;
         };
+
+        if self.state == TurnClientState::Deallocating {
+            if msg.message_method() != methods::REFRESH
+                || !matches!(
+                    self.tx_pool.get_tag(msg.transaction_id()),
+                    Some(TurnTxTag::Refresh {
+                        lifetime_secs: 0,
+                        ..
+                    })
+                )
+            {
+                return poll;
+            }
+            // Verify an authenticated result before consuming the transaction.
+            // A 401/438 challenge can be unsigned and is retried at most once.
+            let challenge = msg.message_class() == MessageClass::ErrorResponse
+                && matches!(msg.get_attr::<ErrorCode>(), Some(Ok(code)) if matches!(code.code, ERROR_CODE_UNAUTHENTICATED | ERROR_CODE_STALE_NONCE));
+            if !challenge
+                && !self.config.username.is_empty()
+                && let Some(realm) = &self.realm
+                && !StunMessage::verify_integrity(
+                    raw,
+                    &Signing::long_term_key(&self.config.username, realm, &self.config.password),
+                )
+            {
+                return poll;
+            }
+        }
 
         if msg.message_class() == MessageClass::Indication && msg.message_method() == methods::DATA
         {
@@ -658,7 +742,10 @@ impl TurnClientEngine {
             _ => Ok(()),
         };
         if let Err(error) = result {
-            if operation == TurnOperation::Allocate {
+            if matches!(
+                operation,
+                TurnOperation::Allocate | TurnOperation::Deallocate
+            ) {
                 self.state = TurnClientState::Failed;
             }
             poll.events.push(match (connect_peer, perm_ip) {
@@ -708,11 +795,27 @@ impl TurnClientEngine {
                     rtt,
                 });
             }
+            TurnTxTag::Refresh {
+                lifetime_secs: 0, ..
+            } => {
+                let seconds = attribute::<Lifetime>(&resp, operation)?
+                    .ok_or(TurnFailure::MissingAttribute {
+                        operation,
+                        attribute: "LIFETIME",
+                    })?
+                    .lifetime();
+                if seconds != 0 {
+                    return Err(TurnFailure::ReleaseLifetime { seconds });
+                }
+                self.state = TurnClientState::Closed;
+                poll.events
+                    .push(TurnClientEvent::Deallocated(TurnRelease::Confirmed));
+            }
             TurnTxTag::Refresh { lifetime_secs, .. } => {
                 let actual_secs = attribute::<Lifetime>(&resp, operation)?
                     .map(|l| l.lifetime())
                     .unwrap_or(lifetime_secs);
-                if actual_secs == 0 || self.state == TurnClientState::Deallocating {
+                if actual_secs == 0 {
                     self.state = TurnClientState::Closed;
                     self.expiry_at = None;
                     self.refresh_at = None;
@@ -773,6 +876,14 @@ impl TurnClientEngine {
             })?
             .code;
 
+        // RFC 8656 §8.3: if the response to the original delete was lost,
+        // the retransmission can legitimately find no allocation.
+        if status == ALLOCATION_MISMATCH && operation == TurnOperation::Deallocate {
+            self.state = TurnClientState::Closed;
+            poll.events
+                .push(TurnClientEvent::Deallocated(TurnRelease::AlreadyAbsent));
+            return Ok(());
+        }
         if matches!(status, ERROR_CODE_UNAUTHENTICATED | ERROR_CODE_STALE_NONCE)
             && !self.config.username.is_empty()
             && let (Some(realm), Some(nonce)) = (
@@ -874,10 +985,7 @@ impl TurnClientEngine {
                 earliest = Some(earliest.map_or(t, |cur| cur.min(t)));
             }
         };
-        if matches!(
-            self.state,
-            TurnClientState::Active | TurnClientState::Refreshing
-        ) {
+        if self.state.can_relay() {
             consider(self.refresh_at);
             consider(self.expiry_at);
             for ch in self.peer_channels.values() {
@@ -901,6 +1009,14 @@ impl TurnClientEngine {
                         operation: tag.operation(),
                     };
                     match tag {
+                        TurnTxTag::Refresh {
+                            lifetime_secs: 0, ..
+                        } => {
+                            self.state = TurnClientState::Failed;
+                            poll.events.push(TurnClientEvent::Failed {
+                                error: TurnFailure::ReleaseUnconfirmed,
+                            });
+                        }
                         TurnTxTag::Allocate { .. } => {
                             self.state = TurnClientState::Failed;
                             poll.events.push(TurnClientEvent::Failed { error });
@@ -963,10 +1079,7 @@ impl TurnClientEngine {
             poll.transmits.push(transmit.bytes);
         }
 
-        if matches!(
-            self.state,
-            TurnClientState::Active | TurnClientState::Refreshing
-        ) {
+        if self.state.can_relay() {
             let due_peers: Vec<SocketAddr> = self
                 .peer_channels
                 .iter()
@@ -998,6 +1111,237 @@ impl TurnClientEngine {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn active_client() -> TurnClientEngine {
+        let server = "127.0.0.1:3478".parse().unwrap();
+        let mut client =
+            TurnClientEngine::new(TurnParameters::new(server, "alice", "secret"), false);
+        client.state = TurnClientState::Active;
+        client.realm = Some("yams.turn".into());
+        client.nonce = Some("nonce".into());
+        client
+    }
+
+    fn response(builder: MessageBuilder) -> Vec<u8> {
+        builder
+            .finish(Signing::fingerprint().with_long_term_integrity("alice", "yams.turn", "secret"))
+            .unwrap()
+            .encode()
+            .unwrap()
+            .to_vec()
+    }
+
+    #[test]
+    fn late_renewal_expiry_and_duplicate_delete_do_not_acknowledge_release() {
+        let mut client = active_client();
+        let server = client.server_addr();
+        let now = Instant::now();
+        client.refresh_at = Some(now);
+        client.expiry_at = Some(now + Duration::from_millis(2));
+        let renew = StunMessage::decode(&client.handle_timeout(now).transmits[0]).unwrap();
+        let positive = response(
+            StunMessage::success_response(&renew)
+                .attr(&Lifetime::new(600))
+                .unwrap(),
+        );
+        let delete = StunMessage::decode(&client.start_deallocate(now).unwrap().unwrap()).unwrap();
+        assert!(client.start_deallocate(now).unwrap().is_none());
+        assert_eq!(client.state(), TurnClientState::Deallocating);
+        assert!(
+            client
+                .handle_packet(now, server, &positive)
+                .events
+                .is_empty()
+        );
+        assert!(
+            client
+                .handle_timeout(now + Duration::from_millis(3))
+                .events
+                .is_empty()
+        );
+        let reply = || {
+            StunMessage::success_response(&delete)
+                .attr(&Lifetime::new(0))
+                .unwrap()
+        };
+        let unsigned = reply()
+            .finish(Signing::fingerprint())
+            .unwrap()
+            .encode()
+            .unwrap();
+        assert!(
+            client
+                .handle_packet(now, server, &unsigned)
+                .events
+                .is_empty()
+        );
+        let valid = response(reply());
+        assert!(
+            client
+                .handle_packet(now, "127.0.0.1:4567".parse().unwrap(), &valid)
+                .events
+                .is_empty()
+        );
+        let result = client.handle_packet(now, server, &valid);
+        assert!(matches!(
+            result.events.as_slice(),
+            [TurnClientEvent::Deallocated(TurnRelease::Confirmed)]
+        ));
+        assert!(client.handle_packet(now, server, &valid).events.is_empty());
+        assert_eq!(client.state(), TurnClientState::Closed);
+        assert_eq!(client.next_timeout(), None);
+    }
+
+    #[test]
+    fn deleting_an_allocation_fences_both_relay_data_and_new_transactions() {
+        let now = Instant::now();
+        let peer: SocketAddr = "198.51.100.99:9000".parse().unwrap();
+        let mut client = active_client();
+        client.ensure_channel(now, peer).unwrap().unwrap();
+        client.peer_channels.get_mut(&peer).unwrap().confirmed = true;
+        let request = StunMessage::decode(&client.start_deallocate(now).unwrap().unwrap()).unwrap();
+        let deadline = client.next_timeout();
+        let fresh: SocketAddr = "198.51.100.100:9001".parse().unwrap();
+        for target in [peer, fresh] {
+            assert!(client.send_to_peer(now, target, b"after release").is_err());
+            assert!(client.start_connect(now, target).is_err());
+            assert!(client.ensure_channel(now, target).unwrap().is_none());
+            assert!(
+                client
+                    .ensure_permission(now, target.ip())
+                    .unwrap()
+                    .is_none()
+            );
+        }
+        assert!(client.start_allocate(now).is_err());
+        assert_eq!(client.next_timeout(), deadline);
+        let ack = response(
+            StunMessage::success_response(&request)
+                .attr(&Lifetime::new(0))
+                .unwrap(),
+        );
+        let events = client.handle_packet(now, client.server_addr(), &ack).events;
+        assert!(matches!(
+            events.as_slice(),
+            [TurnClientEvent::Deallocated(TurnRelease::Confirmed)]
+        ));
+        assert!(client.next_timeout().is_none());
+        assert!(client.send_to_peer(now, peer, b"closed").is_err());
+    }
+
+    #[test]
+    fn delete_requires_an_explicit_zero_lifetime() {
+        let now = Instant::now();
+        for lifetime in [None, Some(60)] {
+            let mut client = active_client();
+            let req = StunMessage::decode(&client.start_deallocate(now).unwrap().unwrap()).unwrap();
+            let mut reply = StunMessage::success_response(&req);
+            if let Some(seconds) = lifetime {
+                reply = reply.attr(&Lifetime::new(seconds)).unwrap();
+            }
+            let poll = client.handle_packet(now, client.server_addr(), &response(reply));
+            assert!(matches!(
+                poll.events.as_slice(),
+                [TurnClientEvent::Failed {
+                    error: TurnFailure::MissingAttribute { .. }
+                        | TurnFailure::ReleaseLifetime { .. }
+                }]
+            ));
+            assert_eq!(client.state(), TurnClientState::Failed);
+        }
+    }
+
+    #[test]
+    fn only_a_delete_accepts_allocation_mismatch_after_lost_reply() {
+        let now = Instant::now();
+        for delete in [true, false] {
+            let mut client = active_client();
+            let bytes = if delete {
+                client.start_deallocate(now).unwrap().unwrap()
+            } else {
+                client.refresh_at = Some(now);
+                client.handle_timeout(now).transmits.remove(0)
+            };
+            let req = StunMessage::decode(&bytes).unwrap();
+            let retry = client.next_timeout().unwrap();
+            assert_eq!(client.handle_timeout(retry).transmits, [bytes]);
+            let reply = response(
+                StunMessage::error_response(&req)
+                    .attr(&ErrorCode::new(ALLOCATION_MISMATCH))
+                    .unwrap(),
+            );
+            let poll = client.handle_packet(retry, client.server_addr(), &reply);
+            if delete {
+                assert!(matches!(
+                    poll.events.as_slice(),
+                    [TurnClientEvent::Deallocated(TurnRelease::AlreadyAbsent)]
+                ));
+            } else {
+                assert!(matches!(
+                    poll.events.as_slice(),
+                    [TurnClientEvent::Failed {
+                        error: TurnFailure::Rejected {
+                            operation: TurnOperation::Refresh,
+                            status: ALLOCATION_MISMATCH
+                        }
+                    }]
+                ));
+            }
+        }
+    }
+
+    #[test]
+    fn delete_nonce_retry_is_bounded_and_silence_is_unconfirmed() {
+        let now = Instant::now();
+        for second_challenge in [true, false] {
+            let mut client = active_client();
+            let challenge = |bytes: &[u8]| {
+                let req = StunMessage::decode(bytes).unwrap();
+                response(
+                    StunMessage::error_response(&req)
+                        .attr(&ErrorCode::new(ERROR_CODE_STALE_NONCE))
+                        .unwrap()
+                        .attr(&Realm("yams.turn".into()))
+                        .unwrap()
+                        .attr(&Nonce("new".into()))
+                        .unwrap(),
+                )
+            };
+            let first = client.start_deallocate(now).unwrap().unwrap();
+            let retried = client.handle_packet(now, client.server_addr(), &challenge(&first));
+            assert_eq!(retried.transmits.len(), 1);
+            if second_challenge {
+                let poll = client.handle_packet(
+                    now,
+                    client.server_addr(),
+                    &challenge(&retried.transmits[0]),
+                );
+                assert!(poll.transmits.is_empty());
+                assert!(matches!(
+                    poll.events.as_slice(),
+                    [TurnClientEvent::Failed {
+                        error: TurnFailure::Rejected {
+                            status: ERROR_CODE_STALE_NONCE,
+                            ..
+                        }
+                    }]
+                ));
+            } else {
+                for _ in 1..client.config.tx_config.max_transmissions {
+                    let poll = client.handle_timeout(client.next_timeout().unwrap());
+                    assert_eq!(poll.transmits, retried.transmits);
+                }
+                let poll = client.handle_timeout(client.next_timeout().unwrap());
+                assert!(matches!(
+                    poll.events.as_slice(),
+                    [TurnClientEvent::Failed {
+                        error: TurnFailure::ReleaseUnconfirmed
+                    }]
+                ));
+            }
+            assert_eq!(client.next_timeout(), None);
+        }
+    }
 
     #[test]
     fn rejected_missing_and_expired_transactions_have_distinct_public_reasons() {

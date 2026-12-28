@@ -57,6 +57,13 @@ impl MoqSessionMode {
 ///   and catalog streams, LOC object headers/payloads, ACKs, and terminal `CONNECTION_CLOSE`).
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct MoqSessionReport {
+    /// Sampled before closing the transport. Byte counters also include teardown.
+    pub setup_progress: crate::engine::MoqSetupProgress,
+    /// Normal subscription objects discarded after a newer group was
+    /// committed. Ordered consumers fail explicitly on the first such gap.
+    pub late_objects: u64,
+    /// Bounded evidence for the first such object, independent of wire capture.
+    pub first_late_object: Option<crate::engine::MoqLateObject>,
     pub frames_delivered: u64,
     pub frames_published: u64,
     pub bytes_received: u64,

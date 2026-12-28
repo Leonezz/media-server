@@ -430,7 +430,26 @@ fn stage_filtered_aggregate(session: &mut RtmpSession, at: Instant, preceding: u
         .unwrap();
 
     let mut sender = Writer::new();
-    let video = Bytes::from_static(b"\x91vp08\x31\x00\x00\x01");
+    // Establish the VP8 dimensions before testing a one-frame aggregate
+    // prefix. The configuration and keyframe must not enter the blocked batch.
+    sender
+        .write_video_on_stream(
+            1,
+            Bytes::from_static(b"\x91vp08\x10\x00\x00\x9d\x01\x2a\x40\x01\xf0\x00"),
+            0,
+        )
+        .unwrap();
+    session.engine.feed_inbound(at, &sender.take_bytes());
+    let Some(crate::engine::RtmpEngineEvent::IngressMediaFrames(frames)) =
+        session.engine.step(at, 0, &[0; 1528], &[0; 1528]).unwrap()
+    else {
+        panic!("expected the initial VP8 keyframe")
+    };
+    assert!(matches!(
+        frames.as_slice(),
+        [MediaFrame::VideoConfig { .. }, key] if key.is_video_key_frame()
+    ));
+    let video = Bytes::from_static(b"\xa1vp08\x31\x00\x00\x01");
     for timestamp in 0..preceding {
         sender
             .write_video_on_stream(1, video.clone(), timestamp)
@@ -883,6 +902,7 @@ async fn tcp_loopback_inner() {
         .await
         .unwrap();
 
+    let mut got_vp8_config = false;
     let mut got_video = false;
     let mut got_pong = false;
     while !(got_video && got_pong) {
@@ -894,8 +914,17 @@ async fn tcp_loopback_inner() {
                 })) => match msg.chunk_message_body {
                     RtmpChunkMessageBody::RtmpUserMessage(body) => {
                         if let RtmpUserMessageBody::Video { payload } = *body {
-                            assert_eq!(payload, expected_vp8_payload);
-                            got_video = true;
+                            if got_vp8_config {
+                                assert_eq!(payload, expected_vp8_payload);
+                                got_video = true;
+                            } else {
+                                // SequenceStart with vpcC for the in-band 320x240 keyframe.
+                                assert_eq!(
+                                    payload.as_ref(),
+                                    b"\x90vp08\x01\0\0\0\0\x14\x80\x02\x02\x02\0\0"
+                                );
+                                got_vp8_config = true;
+                            }
                         }
                     }
                     RtmpChunkMessageBody::UserControl(UserControlEvent::PingResponse {

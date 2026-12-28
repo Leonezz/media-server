@@ -85,6 +85,7 @@ rfcs! {
     (RFC4184, 4184, "2005-10", "RTP Payload Format for AC-3 Audio"),
     (RFC4302, 4302, "2005-12", "IP Authentication Header"),
     (RFC4303, 4303, "2005-12", "IP Encapsulating Security Payload (ESP)"),
+    (RFC4337, 4337, "2006-03", "MIME Type Registration for MPEG-4"),
     (RFC4340, 4340, "2006-03", "Datagram Congestion Control Protocol (DCCP)"),
     (RFC4566, 4566, "2006-07", "SDP: Session Description Protocol"),
     (RFC4568, 4568, "2006-07", "Session Description Protocol (SDP) Security Descriptions for Media Streams"),

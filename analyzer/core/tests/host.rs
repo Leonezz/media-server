@@ -550,10 +550,10 @@ fn external_wire_records_keep_framing_and_each_direction_out_of_media_offsets() 
                 chunk_number: None,
                 bytes: vec![b'2', b'|', a, b, b'!'].into(),
                 data_range: 2..4,
-                media: Some(WireMediaMapping {
+                media: vec![WireMediaMapping {
                     wire_start: 2,
                     source: 0..2,
-                }),
+                }],
             }),
         });
     }

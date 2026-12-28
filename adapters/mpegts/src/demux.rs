@@ -375,11 +375,44 @@ struct PesBuffer {
     header_slices: Vec<PacketSliceRef>,
     payload_slices: Vec<PacketSliceRef>,
     packets: usize,
-    random_access: bool,
     after_discontinuity: bool,
 }
 
 impl PesBuffer {
+    fn video_frame(
+        &self,
+        pid: Pid,
+        payload: VideoFrameUnit,
+        timestamp: MediaFrameTimestamp,
+        pts_ticks_rel: u64,
+        dts_ticks_rel: u64,
+    ) -> DemuxedFrame {
+        // random_access_indicator remains visible on the traced TS packet.
+        // Only the reassembled picture can establish a decoder restart point.
+        let frame_type = if payload.is_random_access() {
+            FrameType::KeyFrame
+        } else {
+            FrameType::CodedFrames
+        };
+        DemuxedFrame {
+            frame: MediaFrame::Video {
+                frame_info: VideoFrameInfo::new(payload.codec_id(), frame_type, timestamp),
+                payload,
+            },
+            pid,
+            pts_ticks_rel,
+            dts_ticks_rel,
+            is_inband_config: false,
+            packet_seqs: self.packet_seqs.clone(),
+            pes_header_ref: self.header_slices.first().cloned(),
+            payload_slices: self.payload_slices.clone(),
+            framed_slices: self.payload_slices.clone(),
+            after_discontinuity: self.after_discontinuity,
+            vvc_source: None,
+            is_synthesized_config: false,
+        }
+    }
+
     fn push_packet_ref(&mut self, seq: u64) {
         if self.packet_seqs.last() != Some(&seq) {
             self.packet_seqs.push(seq);
@@ -1491,10 +1524,6 @@ impl MpegTsStreamDemuxEngine {
                 header_slices: Vec::new(),
                 payload_slices: Vec::new(),
                 packets: 1,
-                random_access: pkt
-                    .adaptation_field
-                    .as_ref()
-                    .is_some_and(|af| af.random_access_indicator),
                 after_discontinuity: demuxed.discontinuity || prior_incomplete,
             };
             return self.try_advance_pes(pkt.pid, demuxed.packet_seq, pes, on_frame);
@@ -1741,7 +1770,6 @@ impl MpegTsStreamDemuxEngine {
     {
         let ranges = find_annexb_nalu_ranges(&raw);
         let mut nal_units = Vec::new();
-        let mut is_keyframe = pes.random_access;
         let mut saw_vcl = false;
         let mut sps_updated = false;
         let mut pps_updated = false;
@@ -1784,14 +1812,8 @@ impl MpegTsStreamDemuxEngine {
                         }
                     }
                 }
-                NALUType::IDRSlice => {
-                    if slice_pps_id.is_none() {
-                        slice_pps_id = peek_h264_slice_pps_id(&nal.body);
-                    }
-                    is_keyframe = true;
-                    saw_vcl = true;
-                }
-                NALUType::NonIDRSlice
+                NALUType::IDRSlice
+                | NALUType::NonIDRSlice
                 | NALUType::DataPartitionASlice
                 | NALUType::DataPartitionBSlice
                 | NALUType::DataPartitionCSlice => {
@@ -1906,31 +1928,13 @@ impl MpegTsStreamDemuxEngine {
         if !allow_vcl || !saw_vcl || nal_units.is_empty() {
             return Ok(());
         }
-        on_frame(DemuxedFrame {
-            frame: MediaFrame::Video {
-                frame_info: VideoFrameInfo::new(
-                    VideoCodecCommon::AVC,
-                    if is_keyframe {
-                        FrameType::KeyFrame
-                    } else {
-                        FrameType::CodedFrames
-                    },
-                    MediaFrameTimestamp::new(pts_ns, dts_ns),
-                ),
-                payload: VideoFrameUnit::H264 { nal_units },
-            },
+        on_frame(pes.video_frame(
             pid,
+            VideoFrameUnit::H264 { nal_units },
+            MediaFrameTimestamp::new(pts_ns, dts_ns),
             pts_ticks_rel,
             dts_ticks_rel,
-            is_inband_config: false,
-            packet_seqs: pes.packet_seqs.clone(),
-            pes_header_ref: pes.header_slices.first().cloned(),
-            payload_slices: pes.payload_slices.clone(),
-            framed_slices: pes.payload_slices.clone(),
-            after_discontinuity: pes.after_discontinuity,
-            vvc_source: None,
-            is_synthesized_config: false,
-        });
+        ));
         Ok(())
     }
 
@@ -1952,7 +1956,6 @@ impl MpegTsStreamDemuxEngine {
     {
         let ranges = find_annexb_nalu_ranges(&raw);
         let mut nal_units = Vec::new();
-        let mut is_keyframe = pes.random_access;
         let mut saw_vcl = false;
         let mut ps_updated = false;
         let mut latest_sps_id = None;
@@ -1997,15 +2000,8 @@ impl MpegTsStreamDemuxEngine {
                         }
                     }
                 }
-                t if t.is_irap() => {
-                    if slice_pps_id.is_none() {
-                        slice_pps_id = peek_hevc_slice_pps_id(t, &nal.payload);
-                    }
-                    is_keyframe = true;
-                    saw_vcl = true;
-                }
                 t if t.is_vcl() => {
-                    if slice_pps_id.is_none() {
+                    if nal.header.is_base_vcl() && slice_pps_id.is_none() {
                         slice_pps_id = peek_hevc_slice_pps_id(t, &nal.payload);
                     }
                     saw_vcl = true;
@@ -2081,31 +2077,13 @@ impl MpegTsStreamDemuxEngine {
         if !allow_vcl || !saw_vcl || nal_units.is_empty() {
             return Ok(());
         }
-        on_frame(DemuxedFrame {
-            frame: MediaFrame::Video {
-                frame_info: VideoFrameInfo::new(
-                    VideoCodecCommon::HEVC,
-                    if is_keyframe {
-                        FrameType::KeyFrame
-                    } else {
-                        FrameType::CodedFrames
-                    },
-                    MediaFrameTimestamp::new(pts_ns, dts_ns),
-                ),
-                payload: VideoFrameUnit::Hevc { nal_units },
-            },
+        on_frame(pes.video_frame(
             pid,
+            VideoFrameUnit::Hevc { nal_units },
+            MediaFrameTimestamp::new(pts_ns, dts_ns),
             pts_ticks_rel,
             dts_ticks_rel,
-            is_inband_config: false,
-            packet_seqs: pes.packet_seqs.clone(),
-            pes_header_ref: pes.header_slices.first().cloned(),
-            payload_slices: pes.payload_slices.clone(),
-            framed_slices: pes.payload_slices.clone(),
-            after_discontinuity: pes.after_discontinuity,
-            vvc_source: None,
-            is_synthesized_config: false,
-        });
+        ));
         Ok(())
     }
 

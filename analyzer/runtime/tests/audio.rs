@@ -398,14 +398,6 @@ fn waveform_and_bytes_are_independent_of_elementary_or_mp4_framing() {
             assert_eq!(got.layout, expected.layout);
             assert!(got.samples == expected.samples);
         }
-        // The file-local decoder has no transport sample-entry writer.
-        if format == formats::EAC3 {
-            assert!(matches!(
-                s.export_plan(full(&s).with_tracks(tracks)),
-                Err(analyzer_core::AnalyzerError::InvalidRange(_))
-            ));
-            continue;
-        }
         let exported = export_sample_bytes(&s, full(&s).with_tracks(tracks)).unwrap();
         let remux = open(exported);
         assert_eq!(remux.tracks.len(), 1);

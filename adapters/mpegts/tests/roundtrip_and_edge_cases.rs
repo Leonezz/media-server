@@ -1196,6 +1196,94 @@ fn encode_video_pes_packets(
     out
 }
 
+#[test]
+fn packet_random_access_indicator_is_preserved_but_does_not_classify_the_picture() {
+    use mpegts_adapter::{DEFAULT_PMT_PID, DEFAULT_VIDEO_PID, DemuxTraceEvent};
+    use mpegts_formats::{Pid, PmtStream, stream_type};
+
+    let pid = Pid::new(DEFAULT_VIDEO_PID).unwrap();
+    for (codec, nalus, key) in [
+        (stream_type::AVC, &[H264_P][..], false),
+        (stream_type::AVC, &[H264_IDR], true),
+        // x264 recovery_frame_cnt = 0 and 14 respectively.
+        (
+            stream_type::AVC,
+            &[&[6, 6, 1, 0xc4, 0x80], &[0x41, 0x88, 0x84]],
+            true,
+        ),
+        (
+            stream_type::AVC,
+            &[&[6, 6, 2, 0x1f, 0x10, 0x80], H264_P],
+            false,
+        ),
+        (stream_type::HEVC, &[&[0x02, 1, 0xc0]], false), // TRAIL_R
+        (
+            stream_type::HEVC,
+            &[&[0x26, 9, 0x80], &[0x02, 1, 0xc0]],
+            false,
+        ), // layer 1 IDR
+        (stream_type::HEVC, &[&[0x2c, 1, 0x80]], false), // reserved IRAP
+        (stream_type::HEVC, &[&[0x20, 1, 0x80]], true),  // BLA_W_LP
+        (stream_type::HEVC, &[&[0x2a, 1, 0x80]], true),  // CRA
+    ] {
+        let mut bytes = encode_pat(DEFAULT_PMT_PID, 0);
+        bytes.extend(encode_pmt(
+            DEFAULT_PMT_PID,
+            vec![PmtStream {
+                stream_type: codec,
+                elementary_pid: pid,
+                descriptors: vec![],
+            }],
+            0,
+        ));
+        let mut body = Vec::new();
+        for nal in nalus {
+            body.extend_from_slice(&[0, 0, 1]);
+            body.extend_from_slice(nal);
+        }
+        let pes = encode_video_pes_packets(pid.get(), &mut 0, 90_000, None, &body);
+        let mut packet = TsPacket::decode_exact(Bytes::from(pes)).unwrap();
+        packet
+            .adaptation_field
+            .as_mut()
+            .unwrap()
+            .random_access_indicator = !key;
+        bytes.extend(packet.encode_to_vec().unwrap());
+
+        let mut demux = MpegTsStreamDemuxEngine::new(MpegTsDemuxConfig::default());
+        let mut claims = Vec::new();
+        let mut pictures = Vec::new();
+        let mut trace = |event: DemuxTraceEvent<'_>| match event {
+            DemuxTraceEvent::Packet(p) if p.packet.pid == pid => {
+                claims.push(
+                    p.packet
+                        .adaptation_field
+                        .as_ref()
+                        .unwrap()
+                        .random_access_indicator,
+                );
+            }
+            DemuxTraceEvent::Frame(frame) => {
+                let MediaFrame::Video { payload, .. } = &frame.frame else {
+                    panic!("expected a coded picture");
+                };
+                assert_eq!(payload.units_cnt(), nalus.len());
+                let [source] = frame.payload_slices.as_slice() else {
+                    panic!("expected one elementary payload slice");
+                };
+                assert_eq!(frame.packet_seqs.as_slice(), &[source.packet_seq]);
+                assert_eq!(source.byte_range.len(), body.len());
+                pictures.push(frame.frame.is_video_key_frame());
+            }
+            _ => {}
+        };
+        demux.push_bytes_traced(&bytes, &mut trace).unwrap();
+        demux.finish_eof_traced(trace).unwrap();
+        assert_eq!(claims, [!key]);
+        assert_eq!(pictures, [key], "nalus: {nalus:x?}");
+    }
+}
+
 fn encode_audio_pes_packets(pid: u16, cc: &mut u8, pts_raw: u64, body: &[u8]) -> Vec<u8> {
     use mpegts_formats::{PesHeader, Pid, Timestamp33};
 

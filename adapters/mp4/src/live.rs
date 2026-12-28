@@ -162,7 +162,10 @@ impl Fmp4StreamMuxEngine {
 
     /// Apply CMAF profile checks before a track or sample enters the muxer.
     pub fn new_cmaf(config: Fmp4StreamMuxConfig) -> Mp4AdapterResult<Self> {
-        Self::with_kind(config, InitKind::Cmaf)
+        Self::with_kind(
+            config,
+            InitKind::Segmented(crate::mux::SegmentProfile::Cmaf),
+        )
     }
 
     fn with_kind(config: Fmp4StreamMuxConfig, kind: InitKind) -> Mp4AdapterResult<Self> {

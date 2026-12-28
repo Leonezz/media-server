@@ -184,6 +184,31 @@ mod tests {
     }
 
     #[test]
+    fn interleaved_chunk_parts_reuse_http_fields_without_inventing_missing_bytes() {
+        use HttpPartKind::{ChunkData, ChunkDelimiter, ChunkSize, Trailers};
+        let size = view(ChunkSize, b"8;flag\r\n");
+        assert_eq!(size.error_message, None);
+        assert_eq!(field(&size, "chunk_size"), b"8");
+        assert_eq!(field(&size, "extension[0].name"), b"flag");
+        assert_eq!(size.transport_payload(), None);
+        let data = view(ChunkData, b"ab\r\n");
+        assert_eq!(field(&data, "chunk_data"), b"ab\r\n");
+        assert_eq!(
+            data.transport_payload(),
+            Some(data.tree.find_by_path("chunk_data").unwrap().id)
+        );
+        let delimiter = view(ChunkDelimiter, b"\r\n");
+        assert_eq!(field(&delimiter, "chunk_delimiter"), b"\r\n");
+        assert_eq!(delimiter.transport_payload(), None);
+        let trailers = view(Trailers, b"X-Sum: 1a\r\n\r\n");
+        assert_eq!(field(&trailers, "trailer[0].value"), b"1a");
+        assert_eq!(trailers.transport_payload(), None);
+        assert!(view(ChunkSize, b"8\r\nbody").error_message.is_some());
+        assert!(view(ChunkDelimiter, b"\r").error_message.is_some());
+        assert!(view(Trailers, b"X-Sum: 1a\r\n").error_message.is_some());
+    }
+
+    #[test]
     fn plain_body_uses_global_ids_and_only_expands_tags_matching_the_source() {
         let raw = demo::build_demo_flv_bytes();
         let mut session = crate::Inputs::from_bytes("demo.flv", raw.clone(), None)
@@ -211,10 +236,10 @@ mod tests {
                 kind: HttpPartKind::Body.wire(),
                 chunk_number: None,
                 data_range: 0..bytes.len(),
-                media: Some(crate::WireMediaMapping {
+                media: vec![crate::WireMediaMapping {
                     wire_start: 0,
                     source: start..last.end,
-                }),
+                }],
                 bytes: bytes.into(),
             }),
         });

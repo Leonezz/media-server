@@ -28,7 +28,7 @@ use stream_center::{
 };
 use stream_types::StreamIdentifier;
 use tokio::{net::TcpListener, sync::mpsc, time};
-use webrtc_client::client::WebRtcClient;
+use webrtc_client::client::{WebRtcClient, WebRtcClientConfig, WhepSignalingMode};
 use webrtc_server::{config::WebRtcServerConfig, server::WebRtcServer};
 
 #[path = "../../servers/utils/tests/support/services.rs"]
@@ -113,6 +113,8 @@ enum Player {
     Flv,
     StandardFlv,
     Whep,
+    WhepWithAac,
+    WhepServerOffer,
     Moq,
 }
 
@@ -141,16 +143,44 @@ impl Player {
                     .unwrap();
                     check_sdp(&tap, "describe", expected);
                 }
-                Self::Whep => {
+                Self::Whep | Self::WhepWithAac | Self::WhepServerOffer => {
                     let url = format!("http://127.0.0.1:{http}/webrtc/v1/whep/live/matrix");
-                    Box::pin(
-                        WebRtcClient::default()
+                    let server_offer = matches!(self, Self::WhepServerOffer);
+                    let config = WebRtcClientConfig {
+                        whep_mode: if server_offer {
+                            WhepSignalingMode::ServerOffer
+                        } else {
+                            WhepSignalingMode::ClientOffer
+                        },
+                        whep_aac: matches!(self, Self::WhepWithAac).then(|| {
+                            Box::new(
+                                webrtc_proto::negotiate::AacHbrParameters::from_asc(&[0x11, 0x90])
+                                    .unwrap(),
+                            )
+                        }),
+                        ..Default::default()
+                    };
+                    let report = Box::pin(
+                        WebRtcClient::new(config)
                             .with_tap(tap.clone())
                             .pull_into_sink(&url, &mut sink, Some(control)),
                     )
                     .await
                     .unwrap();
-                    check_sdp(&tap, "whep-answer", expected);
+                    assert!(report.offered.audio && report.offered.video);
+                    assert!(report.received.video && report.selected().video);
+                    assert_eq!(report.selected().audio, expected.is_some(), "{self:?}");
+                    assert_eq!(report.received.audio, expected.is_some(), "{self:?}");
+                    assert_eq!(report.omitted().audio, expected.is_none(), "{self:?}");
+                    check_sdp(
+                        &tap,
+                        if server_offer {
+                            "whep-server-offer"
+                        } else {
+                            "whep-answer"
+                        },
+                        expected,
+                    );
                 }
                 Self::Flv | Self::StandardFlv => {
                     let query = if matches!(self, Self::StandardFlv) {
@@ -161,19 +191,25 @@ impl Player {
                     let mut url =
                         format!("http://127.0.0.1:{http}/live_stream/v1/live/matrix.flv{query}");
                     if matches!(self, Self::StandardFlv) && audio == AudioCodecCommon::OPUS {
-                        let (mut rejected, mut rx) = frame_channel(1);
-                        let result = Box::pin(HttpFlvClient::<DefaultHttpBackend>::default().pull(
-                            &url.parse().unwrap(),
-                            &mut rejected,
-                            None,
-                        ))
-                        .await;
-                        assert!(matches!(
-                            result,
-                            Err(HttpFlvClientError::UnexpectedHttpStatus { status: 406 })
-                        ));
-                        drop(rejected);
-                        assert!(rx.next().await.is_none());
+                        for selection in ["", "&tracks=auto", "&tracks=audio"] {
+                            let (mut rejected, mut rx) = frame_channel(1);
+                            let result =
+                                Box::pin(HttpFlvClient::<DefaultHttpBackend>::default().pull(
+                                    &format!("{url}{selection}").parse().unwrap(),
+                                    &mut rejected,
+                                    None,
+                                ))
+                                .await;
+                            assert!(
+                                matches!(
+                                    result,
+                                    Err(HttpFlvClientError::UnexpectedHttpStatus { status: 406 })
+                                ),
+                                "{selection}"
+                            );
+                            drop(rejected);
+                            assert!(rx.next().await.is_none());
+                        }
                         url.push_str("&tracks=video");
                     }
                     let report = Box::pin(HttpFlvClient::<DefaultHttpBackend>::default().pull(
@@ -351,9 +387,17 @@ async fn verify_publication(audio_config: AudioConfig) {
         }
         use Player::*;
         join_all(
-            [Rtsp, Flv, StandardFlv, Whep, Moq]
-                .into_iter()
-                .map(|player| Box::pin(player.verify(&services, audio))),
+            [
+                Rtsp,
+                Flv,
+                StandardFlv,
+                Whep,
+                WhepWithAac,
+                WhepServerOffer,
+                Moq,
+            ]
+            .into_iter()
+            .map(|player| Box::pin(player.verify(&services, audio))),
         )
         .await;
         loop {
@@ -378,7 +422,7 @@ async fn verify_publication(audio_config: AudioConfig) {
 }
 
 #[tokio::test]
-async fn h264_aac_keeps_video_when_whep_rejects_audio() {
+async fn h264_aac_whep_requires_compatible_audio_and_preserves_video() {
     verify_publication(AudioSpecificConfig::parse(&[0x11, 0x90]).unwrap().into()).await;
 }
 

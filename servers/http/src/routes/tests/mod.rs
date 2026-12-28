@@ -970,26 +970,57 @@ async fn flv_rejects_incompatible_output_before_response_headers() {
     );
     let handle = center.handle();
     let task = tokio::spawn(async move { center.run().await.unwrap() });
-    let id = StreamIdentifier::new("live".into(), "quiet".into()).unwrap();
-    let mut publish = PublishRequest::new(PublishProtocol::WebRTC, id.clone());
-    publish.track_ids.announced_audio_codec = Some(AudioCodecCommon::OPUS);
-    publish.track_ids.announced_video_codec = Some(VideoCodecCommon::VP8);
-    publish.track_ids.complete = true;
-    let _publication = handle.publish(publish).await.unwrap();
-    for (mode, expected) in [
-        ("standard", StatusCode::NOT_ACCEPTABLE),
-        ("enhanced", StatusCode::OK),
-        ("enhanced-modex", StatusCode::OK),
+    for (name, audio, video) in [
+        (
+            "quiet",
+            Some(AudioCodecCommon::OPUS),
+            Some(VideoCodecCommon::VP8),
+        ),
+        ("only-vp8", None, Some(VideoCodecCommon::VP8)),
+        ("only-ac3", Some(AudioCodecCommon::AC3), None),
+        ("only-eac3", Some(AudioCodecCommon::EAC3), None),
     ] {
-        let uri = format!("/live_stream/v1/live/quiet.flv?flv={mode}");
-        let response = app
-            .clone()
-            .oneshot(request(Method::GET, &uri, Body::empty()))
-            .await
-            .unwrap();
-        assert_eq!(response.status(), expected);
-        drop(response);
-        assert!(handle.describe(&id).await.unwrap().subscribers.is_empty());
+        let id = StreamIdentifier::new("live".into(), name.into()).unwrap();
+        let mut publish = PublishRequest::new(PublishProtocol::RTMP, id.clone());
+        publish.track_ids.announced_audio_codec = audio;
+        publish.track_ids.announced_video_codec = video;
+        publish.track_ids.complete = true;
+        let publication = handle.publish(publish).await.unwrap();
+        for query in [
+            "flv=standard",
+            "flv=standard&tracks=auto",
+            "flv=standard&tracks=video",
+            "flv=standard&tracks=audio",
+            "flv=enhanced",
+            "flv=enhanced-modex",
+        ] {
+            let uri = format!("/live_stream/v1/live/{name}.flv?{query}");
+            let response = app
+                .clone()
+                .oneshot(request(Method::GET, &uri, Body::empty()))
+                .await
+                .unwrap();
+            if query.starts_with("flv=standard") {
+                assert_eq!(response.status(), StatusCode::NOT_ACCEPTABLE, "{uri}");
+                let body = to_bytes(response.into_body(), 1024).await.unwrap();
+                if let Some(codec) = audio.filter(|_| !query.ends_with("tracks=video")) {
+                    let rejection: serde_json::Value = serde_json::from_slice(&body).unwrap();
+                    assert_eq!(rejection["code"], "http.flv.standard_audio_unsupported");
+                    assert_eq!(rejection["codec"], codec.get_codec_name());
+                    let hint = rejection["hint"].as_str().unwrap();
+                    for option in ["tracks=auto", "tracks=video", "flv=enhanced"] {
+                        assert!(hint.contains(option), "{uri}");
+                    }
+                } else {
+                    assert!(body.is_empty(), "{uri}");
+                }
+            } else {
+                assert_eq!(response.status(), StatusCode::OK, "{uri}");
+                drop(response);
+            }
+            assert!(handle.describe(&id).await.unwrap().subscribers.is_empty());
+        }
+        publication.close().await.unwrap();
     }
     task.abort();
 }
@@ -1143,6 +1174,63 @@ async fn local_browser_origins_are_checked_before_dispatch_including_simple_requ
             .headers()
             .contains_key(header::ACCESS_CONTROL_ALLOW_ORIGIN)
     );
+}
+
+#[tokio::test]
+async fn cpu_profile_capabilities_match_authorized_routes() {
+    const PROFILE: &str = "/debug/pprof/profile?seconds=1&hz=99&format=json";
+    let center = StreamCenter::new();
+    for hub in [ObservabilityHub::noop(), ObservabilityHub::with_defaults()] {
+        let policy = Arc::new(Policy::default());
+        let app = cmaf_router(
+            &center.handle(),
+            Default::default(),
+            AdmissionService::new(policy.clone(), policy),
+            hub.clone(),
+        );
+        let anonymous = app
+            .clone()
+            .oneshot(request(Method::GET, PROFILE, Body::empty()))
+            .await
+            .unwrap();
+        assert_eq!(anonymous.status(), StatusCode::UNAUTHORIZED);
+        let get = |uri: &str| {
+            let mut req = request(Method::GET, uri, Body::empty());
+            req.headers_mut()
+                .insert(header::AUTHORIZATION, "Bearer approved".parse().unwrap());
+            app.clone().oneshot(req)
+        };
+        let info = get("/rest/v1/server-info").await.unwrap();
+        assert_eq!(info.status(), StatusCode::OK);
+        let body = to_bytes(info.into_body(), 32 * 1024).await.unwrap();
+        let info: serde_json::Value = serde_json::from_slice(&body).unwrap();
+        let caps = hub.capabilities();
+        assert_eq!(info["capabilities"], serde_json::to_value(caps).unwrap());
+        let stats = get("/rest/v1/system/cpu").await.unwrap();
+        assert_eq!(
+            stats.status(),
+            if caps.cpu_stats {
+                StatusCode::OK
+            } else {
+                StatusCode::NOT_IMPLEMENTED
+            }
+        );
+        if let Some(reason) = caps.cpu_profiling_unavailable {
+            let response = get(PROFILE).await.unwrap();
+            assert_eq!(response.status(), StatusCode::NOT_IMPLEMENTED);
+            let body = to_bytes(response.into_body(), 2048).await.unwrap();
+            let body: serde_json::Value = serde_json::from_slice(&body).unwrap();
+            assert_eq!(body["enabled"], false);
+            assert_eq!(
+                body["reason"],
+                info["capabilities"]["cpu_profiling_unavailable"]
+            );
+            assert_eq!(
+                body.get("hint").is_some(),
+                reason == observability::CpuProfilingUnavailable::FeatureDisabled
+            );
+        }
+    }
 }
 
 #[tokio::test]

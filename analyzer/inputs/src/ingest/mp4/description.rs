@@ -4,10 +4,9 @@
 use std::{ops::Range, sync::Arc};
 
 use codec_ac3::Eac3Config;
-use wire_codec::WireDecode;
-use yams_diagnostics::{Diagnostic, Reason, reason, with_context};
+use yams_diagnostics::{Diagnostic, Reason, reason};
 
-use codec_common::audio::AudioCodecCommon;
+use codec_common::audio::{AudioCodecCommon, AudioConfig};
 use codec_common::video::VideoCodecCommon;
 use mp4_adapter::{errors::Mp4AdapterError, inventory::Mp4TrackCodec, track::DecodedTrackConfig};
 use mp4_formats::{
@@ -38,8 +37,8 @@ pub struct Mp4Description {
     pub(super) local: Option<Local>,
 }
 
-/// File-only descriptions have already passed locality, protection and
-/// handler checks. A parsed dec3 is shared across all uses of that slot.
+/// Local indexing also retains partial or damaged E-AC-3 samples for
+/// diagnosis. Their service declaration comes from the MP4 adapter.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(super) enum Local {
     ProRes,
@@ -50,7 +49,7 @@ pub(super) enum Local {
 impl Mp4Description {
     /// Valid for local playback without a transport or muxer configuration.
     pub(crate) fn file_only(&self) -> bool {
-        self.local.is_some()
+        matches!(self.local, Some(Local::ProRes | Local::Av2(_)))
     }
 
     pub fn eac3_config(&self) -> Option<&Eac3Config> {
@@ -115,7 +114,6 @@ pub(super) enum Admission {
     File(Result<Local, LocalDescriptionError>),
 }
 
-#[with_context]
 #[derive(Debug, thiserror::Error)]
 pub(super) enum LocalDescriptionError {
     #[error("Sample entry and handler disagree")]
@@ -123,11 +121,6 @@ pub(super) enum LocalDescriptionError {
         expected: HandlerType,
         actual: Option<HandlerType>,
     },
-    #[error("Invalid E-AC-3 configuration")]
-    #[context(from = codec_ac3::Ac3Error, diagnostic)]
-    Dec3,
-    #[error("E-AC-3 sample rates disagree")]
-    Rate { entry_hz: u32, dec3_hz: u32 },
     #[error("Invalid visual sample entry")]
     Visual {
         codec: &'static str,
@@ -140,10 +133,6 @@ pub(super) enum LocalDescriptionError {
 impl Diagnostic for LocalDescriptionError {
     fn diagnostic(&self) -> Option<Reason> {
         Some(match self {
-            Self::Dec3(source) => source.diagnostic_or("mp4.dec3"),
-            Self::Rate { entry_hz, dec3_hz } => {
-                reason!("mp4.eac3_rate", entry_hz = *entry_hz, dec3_hz = *dec3_hz)
-            }
             Self::Handler { expected, actual } => {
                 let code =
                     |handler| u32::from_be_bytes(mp4_formats::fourcc::FourCC::from(handler).0);
@@ -178,20 +167,6 @@ fn check_handler(
     } else {
         Err(LocalDescriptionError::Handler { actual, expected })
     }
-}
-
-fn eac3(
-    handler: Option<HandlerType>,
-    entry_hz: u32,
-    dec3: tokio_util::bytes::Bytes,
-) -> Result<Local, LocalDescriptionError> {
-    check_handler(handler, HandlerType::Audio)?;
-    let config = Eac3Config::decode_exact(dec3)?;
-    let dec3_hz = config.streams()[0].sample_rate();
-    if entry_hz != dec3_hz {
-        return Err(LocalDescriptionError::Rate { entry_hz, dec3_hz });
-    }
-    Ok(Local::Eac3(Arc::new(config)))
 }
 
 fn check_visual(
@@ -246,11 +221,18 @@ pub(super) fn classify(
         {
             Status::Unsupported
         }
-        Some(SampleEntry::Eac3 { audio, dec3, .. }) => {
-            return (
-                codec,
-                Admission::File(eac3(handler, audio.sample_rate_hz, dec3.clone())),
-            );
+        Some(SampleEntry::Eac3 { .. }) => {
+            if let Some(DecodedTrackConfig::Audio {
+                config: AudioConfig::Eac3(cfg),
+                ..
+            }) = decoded
+            {
+                return (
+                    codec,
+                    Admission::File(Ok(Local::Eac3(Arc::new(cfg.clone())))),
+                );
+            }
+            Status::Invalid
         }
         Some(SampleEntry::ProRes { visual, .. }) => {
             let result = check_visual(handler, visual, "ProRes").map(|()| Local::ProRes);

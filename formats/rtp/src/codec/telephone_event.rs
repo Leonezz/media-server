@@ -158,7 +158,28 @@ pub struct TelephoneEventFmtp {
 }
 
 impl TelephoneEventFmtp {
-    pub const DEFAULT_DTMF: &str = "0-16";
+    /// RFC 4733 §2.5.1.1. Without an explicit list, send only DTMF
+    /// digits 0–15. Flash can be negotiated explicitly for older peers.
+    pub fn implicit_dtmf() -> Self {
+        Self {
+            ranges: vec![(DtmfDigit::D0.code(), DtmfDigit::D.code())],
+        }
+    }
+
+    pub fn supported_dtmf() -> Self {
+        Self {
+            ranges: vec![(DtmfDigit::D0.code(), DtmfDigit::Flash.code())],
+        }
+    }
+
+    pub fn restrict_to_dtmf(mut self) -> Option<Self> {
+        let last = DtmfDigit::Flash.code();
+        self.ranges.retain_mut(|(start, end)| {
+            *end = (*end).min(last);
+            *start <= *end
+        });
+        (!self.ranges.is_empty()).then_some(self)
+    }
 
     pub fn supports_event(&self, event: u8) -> bool {
         self.ranges
@@ -242,15 +263,25 @@ impl TextInspect for TelephoneEventFmtp {
     }
 }
 
-/// Completed, deduplicated RFC 4733 tone event emitted by [`RtpDtmfSequencer`].
+/// A logical RFC 4733 tone, including all of its contiguous segments.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct DtmfToneEvent {
     pub rtp_timestamp: u32,
     pub clock_rate: u32,
     pub event: u8,
     pub volume_dbm0: u8,
-    pub duration_ticks: u16,
+    pub duration_ticks: u32,
     pub end: bool,
+}
+
+const SEGMENT_TICKS: u32 = u16::MAX as u32;
+
+#[derive(Debug, Clone, Copy)]
+struct ReceivedTone {
+    ssrc: u32,
+    /// Start of the latest segment in ticks since the original event.
+    segment: u32,
+    event: DtmfToneEvent,
 }
 
 /// Stateful RFC 4733 receiver that merges repeated event packets sharing the same start
@@ -258,8 +289,8 @@ pub struct DtmfToneEvent {
 #[derive(Debug)]
 pub struct RtpDtmfSequencer {
     clock_rate: u32,
-    active: Option<DtmfToneEvent>,
-    completed: VecDeque<(u32, u8)>,
+    active: Option<ReceivedTone>,
+    completed: VecDeque<ReceivedTone>,
     max_history: usize,
     ready: VecDeque<DtmfToneEvent>,
     max_ready: usize,
@@ -284,36 +315,75 @@ impl RtpDtmfSequencer {
         self.clock_rate
     }
 
+    /// Timestamp of the initial segment while a valid event is in progress.
+    pub fn active_timestamp(&self) -> Option<u32> {
+        self.active.map(|tone| tone.event.rtp_timestamp)
+    }
+
     pub fn push(&mut self, pkt: &RtpTrivialPacket) -> RtpResult<Option<DtmfToneEvent>> {
         let payload = DtmfEventPayload::decode_exact(pkt.payload.clone())?;
-        let ts = pkt.header.timestamp;
-        if self.completed.contains(&(ts, payload.event)) {
+        // RFC 4733 §2.3.5 reserves zero for indefinite states, not digits.
+        if payload.duration == 0 && DtmfDigit::from_code(payload.event).is_some() {
             return Ok(None);
         }
-        let mut emitted = None;
-        if let Some(prev) = self.active
-            && (prev.rtp_timestamp != ts || prev.event != payload.event)
-        {
-            self.mark_completed(prev.rtp_timestamp, prev.event);
-            self.push_ready(prev);
-            emitted = Some(prev);
-            self.active = None;
-        }
-        let current = DtmfToneEvent {
-            rtp_timestamp: ts,
-            clock_rate: self.clock_rate,
-            event: payload.event,
-            volume_dbm0: payload.volume,
-            duration_ticks: self
-                .active
-                .map_or(payload.duration, |p| p.duration_ticks.max(payload.duration)),
-            end: payload.end,
+        let ts = pkt.header.timestamp;
+        let ssrc = pkt.header.ssrc;
+        let matches = |tone: &ReceivedTone| tone.ssrc == ssrc && tone.event.event == payload.event;
+        let reported = |tone: &ReceivedTone| {
+            let offset = ts.wrapping_sub(tone.event.rtp_timestamp);
+            matches(tone) && offset <= tone.segment && offset.is_multiple_of(SEGMENT_TICKS)
         };
+        if self.completed.iter().any(reported) {
+            return Ok(None);
+        }
+
+        let mut current = ReceivedTone {
+            ssrc,
+            segment: 0,
+            event: DtmfToneEvent {
+                rtp_timestamp: ts,
+                clock_rate: self.clock_rate,
+                event: payload.event,
+                volume_dbm0: payload.volume,
+                duration_ticks: u32::from(payload.duration),
+                end: payload.end,
+            },
+        };
+        let mut emitted = None;
+        if let Some(prev) = self.active {
+            let offset = ts.wrapping_sub(prev.event.rtp_timestamp);
+            if reported(&prev) && offset < prev.segment {
+                // A late retransmission of a completed, non-terminal segment.
+                return Ok(None);
+            }
+            // RFC 4733 §2.5.2.3: only an exact, unmarked continuation of
+            // a full non-terminal segment belongs to the same tone.
+            let continuation = !pkt.header.marker
+                && prev.event.duration_ticks - prev.segment == SEGMENT_TICKS
+                && offset == prev.event.duration_ticks;
+            if matches(&prev) && (offset == prev.segment || continuation) {
+                current.event.rtp_timestamp = prev.event.rtp_timestamp;
+                current.segment = offset;
+                let ticks = u64::from(offset) + u64::from(payload.duration);
+                current.event.duration_ticks = u32::try_from(ticks)
+                    .map_err(|_| {
+                        RtpError::payload_field(
+                            "dtmf.duration_ticks",
+                            usize::try_from(ticks).unwrap_or(usize::MAX),
+                            0,
+                            u32::MAX as usize,
+                        )
+                    })?
+                    .max(prev.event.duration_ticks);
+            } else {
+                self.complete(prev);
+                emitted = Some(prev.event);
+            }
+        }
         if payload.end {
             self.active = None;
-            self.mark_completed(ts, payload.event);
-            self.push_ready(current);
-            emitted = Some(current);
+            self.complete(current);
+            emitted = Some(current.event);
         } else {
             self.active = Some(current);
         }
@@ -324,28 +394,26 @@ impl RtpDtmfSequencer {
         self.ready.pop_front()
     }
 
-    fn push_ready(&mut self, event: DtmfToneEvent) {
+    fn complete(&mut self, tone: ReceivedTone) {
         if self.ready.len() >= self.max_ready {
             self.ready.pop_front();
         }
-        self.ready.push_back(event);
-    }
-
-    fn mark_completed(&mut self, ts: u32, event: u8) {
-        let key = (ts, event);
+        self.ready.push_back(tone.event);
         if self.completed.len() == self.max_history {
             self.completed.pop_front();
         }
-        self.completed.push_back(key);
+        self.completed.push_back(tone);
     }
 }
 
-/// Generates RFC 4733 §2.5.1 DTMF packet bursts (`M=1` start packet, updates, 3x `E=1` end).
+/// A prepared RFC 4733 burst. The packet count is validated before building
+/// packets. Timestamps and the sequence number advance independently.
 #[derive(Debug, Clone)]
 pub struct RtpDtmfPacketizer {
     ssrc: u32,
     payload_type: PayloadType,
     next_sequence: u16,
+    active: Option<DtmfToneEvent>,
 }
 
 impl RtpDtmfPacketizer {
@@ -354,6 +422,7 @@ impl RtpDtmfPacketizer {
             ssrc,
             payload_type,
             next_sequence: initial_sequence,
+            active: None,
         }
     }
 
@@ -362,45 +431,106 @@ impl RtpDtmfPacketizer {
         self.payload_type
     }
 
+    /// Complete tones include periodic updates. For a stream of partial reports,
+    /// send each update once plus any intervening segment boundaries.
     pub fn packetize_tone(
         &mut self,
-        start_timestamp: u32,
-        event: u8,
-        volume: u8,
-        total_duration_ticks: u16,
+        tone: DtmfToneEvent,
         step_ticks: u16,
+        max_packets: usize,
     ) -> RtpResult<Vec<RtpTrivialPacket>> {
-        let step = step_ticks.max(1);
-        let mut packets = Vec::new();
-        let mut dur = step.min(total_duration_ticks.max(step));
-        let mut first = true;
-        while dur < total_duration_ticks {
-            let payload = DtmfEventPayload::new(event, false, volume, dur)?.encode_to_bytes()?;
-            let mut hdr = RtpHeaderBuilder::new(self.payload_type)
-                .ssrc(self.ssrc)
-                .marker(first)
-                .build();
-            hdr.sequence_number = self.next_sequence;
-            hdr.timestamp = start_timestamp;
-            self.next_sequence = self.next_sequence.wrapping_add(1);
-            packets.push(RtpTrivialPacket::new(hdr, payload));
-            first = false;
-            dur = dur.saturating_add(step).min(total_duration_ticks);
+        // RFC 4733 §§2.5.1.3–4: repeat the final report of *each* segment.
+        const COPIES: u64 = 3;
+        let total = tone.duration_ticks;
+        if total == 0 && DtmfDigit::from_code(tone.event).is_some() {
+            return Err(RtpError::payload_field(
+                "dtmf.duration_ticks",
+                0usize,
+                1,
+                u32::MAX as usize,
+            ));
         }
-        // RFC 4733 §2.5.1 recommends sending the final packet with E=1 three times.
-        let end_payload =
-            DtmfEventPayload::new(event, true, volume, total_duration_ticks)?.encode_to_bytes()?;
-        for _ in 0..3 {
-            let mut hdr = RtpHeaderBuilder::new(self.payload_type)
-                .ssrc(self.ssrc)
-                .marker(first)
-                .build();
-            hdr.sequence_number = self.next_sequence;
-            hdr.timestamp = start_timestamp;
-            self.next_sequence = self.next_sequence.wrapping_add(1);
-            packets.push(RtpTrivialPacket::new(hdr, end_payload.clone()));
-            first = false;
+        let previous = self
+            .active
+            .filter(|p| p.rtp_timestamp == tone.rtp_timestamp && p.event == tone.event);
+        if let Some(previous) = previous
+            && previous.duration_ticks > total
+        {
+            return Err(RtpError::payload_field(
+                "dtmf.duration_ticks",
+                total as usize,
+                previous.duration_ticks as usize,
+                u32::MAX as usize,
+            ));
         }
+        let updates = tone.end && previous.is_none();
+        let step = u32::from(step_ticks.max(1));
+        // An exact multiple ends on the last full segment, never on a new
+        // zero-duration segment. A prior max-duration update closed its segment.
+        let last = total.saturating_sub(1) / SEGMENT_TICKS;
+        let first = previous.map_or(0, |p| (p.duration_ticks / SEGMENT_TICKS).min(last));
+        let tail = total - last * SEGMENT_TICKS;
+        let reports = |duration: u32, terminal: bool| {
+            let updates = if updates {
+                duration.saturating_sub(1) / step
+            } else {
+                0
+            };
+            u64::from(updates)
+                + if terminal || duration == SEGMENT_TICKS {
+                    COPIES
+                } else {
+                    1
+                }
+        };
+        let count =
+            u64::from(last - first) * reports(SEGMENT_TICKS, false) + reports(tail, tone.end);
+        let count = usize::try_from(count).unwrap_or(usize::MAX);
+        if count > max_packets {
+            return Err(RtpError::payload_field(
+                "dtmf.packet_count",
+                count,
+                1,
+                max_packets,
+            ));
+        }
+        let mut packets = Vec::with_capacity(count);
+        let mut sequence = self.next_sequence;
+        for segment in first..=last {
+            let offset = segment * SEGMENT_TICKS;
+            let duration = (total - offset).min(SEGMENT_TICKS);
+            let end = segment == last && tone.end;
+            let mut emit = |ticks: u32, end: bool, copies: u64| -> RtpResult<()> {
+                let payload =
+                    DtmfEventPayload::new(tone.event, end, tone.volume_dbm0, ticks as u16)?
+                        .encode_to_bytes()?;
+                for _ in 0..copies {
+                    let mut hdr = RtpHeaderBuilder::new(self.payload_type)
+                        .ssrc(self.ssrc)
+                        .marker(previous.is_none() && packets.is_empty())
+                        .build();
+                    hdr.sequence_number = sequence;
+                    hdr.timestamp = tone.rtp_timestamp.wrapping_add(offset);
+                    sequence = sequence.wrapping_add(1);
+                    packets.push(RtpTrivialPacket::new(hdr, payload.clone()));
+                }
+                Ok(())
+            };
+            if updates {
+                for ticks in (step..duration).step_by(step as usize) {
+                    emit(ticks, false, 1)?;
+                }
+            }
+            let copies = if end || duration == SEGMENT_TICKS {
+                COPIES
+            } else {
+                1
+            };
+            emit(duration, end, copies)?;
+        }
+        debug_assert_eq!(packets.len(), count);
+        self.next_sequence = sequence;
+        self.active = (!tone.end).then_some(tone);
         Ok(packets)
     }
 }
@@ -459,12 +589,160 @@ mod tests {
         }
     }
 
+    fn tone(duration_ticks: u32, end: bool) -> DtmfToneEvent {
+        DtmfToneEvent {
+            rtp_timestamp: u32::MAX - 400,
+            clock_rate: 48_000,
+            event: DtmfDigit::D5.code(),
+            volume_dbm0: 8,
+            duration_ticks,
+            end,
+        }
+    }
+
+    #[test]
+    fn dtmf_long_tone_wraps_and_repeats_each_boundary_without_restarting() {
+        let mut sender = RtpDtmfPacketizer::new(42, 126.try_into().unwrap(), u16::MAX);
+        let long = tone(2 * SEGMENT_TICKS + 320, true);
+        // A full segment contains 68 periodic updates and 3 final reports.
+        let packets = sender.packetize_tone(long, 960, 145).unwrap();
+        assert_eq!(packets.len(), 145);
+        let mut rx = RtpDtmfSequencer::new(long.clock_rate);
+        for (i, packet) in packets.iter().enumerate() {
+            let segment = (i / 71) as u32;
+            assert_eq!(packet.header.marker, i == 0);
+            assert_eq!(
+                packet.header.sequence_number,
+                u16::MAX.wrapping_add(i as u16)
+            );
+            assert_eq!(
+                packet.header.timestamp,
+                long.rtp_timestamp.wrapping_add(segment * SEGMENT_TICKS)
+            );
+            let payload = DtmfEventPayload::decode_exact(packet.payload.clone()).unwrap();
+            assert_eq!(payload.end, segment == 2);
+            assert_eq!(
+                payload.duration,
+                if segment == 2 {
+                    320
+                } else if i % 71 >= 68 {
+                    u16::MAX
+                } else {
+                    (i % 71 + 1) as u16 * 960
+                }
+            );
+            assert_eq!(rx.push(packet).unwrap(), (i == 142).then_some(long));
+            if i == 75 {
+                assert_eq!(rx.push(&packets[69]).unwrap(), None);
+            }
+        }
+        for packet in &packets {
+            assert_eq!(rx.push(packet).unwrap(), None);
+        }
+        assert_eq!(rx.pop_event(), Some(long));
+        assert!(rx.pop_event().is_none());
+    }
+
+    #[test]
+    fn dtmf_segment_join_requires_source_event_marker_and_timestamp_continuity() {
+        let mut sender = RtpDtmfPacketizer::new(42, 126.try_into().unwrap(), 9);
+        let long = tone(SEGMENT_TICKS + 160, true);
+        let packets = sender.packetize_tone(long, u16::MAX, 6).unwrap();
+        for case in 0..5 {
+            let mut rx = RtpDtmfSequencer::new(long.clock_rate);
+            let mut first = packets[0].clone();
+            let mut next = packets[3].clone();
+            match case {
+                0 => next.header.ssrc += 1,
+                1 => next.header.marker = true,
+                2 => next.header.timestamp += 1,
+                3 => {
+                    next.payload = DtmfEventPayload::new(7, true, 8, 160)
+                        .unwrap()
+                        .encode_to_bytes()
+                        .unwrap()
+                }
+                _ => {
+                    first.payload = DtmfEventPayload::new(5, false, 8, u16::MAX - 1)
+                        .unwrap()
+                        .encode_to_bytes()
+                        .unwrap()
+                }
+            }
+            assert!(rx.push(&first).unwrap().is_none());
+            let event = rx.push(&next).unwrap().unwrap();
+            assert_eq!(event.rtp_timestamp, next.header.timestamp);
+            assert_eq!(event.duration_ticks, 160);
+            assert!(event.end);
+            let superseded = rx.pop_event().unwrap();
+            assert!(!superseded.end);
+            assert_eq!(superseded.rtp_timestamp, first.header.timestamp);
+            assert_eq!(rx.pop_event(), Some(event));
+            assert!(rx.pop_event().is_none());
+        }
+        let mut rx = RtpDtmfSequencer::new(long.clock_rate);
+        let mut another = packets[3].clone();
+        another.header.ssrc += 1;
+        assert!(rx.push(&packets[3]).unwrap().is_some());
+        assert!(rx.push(&another).unwrap().is_some());
+    }
+
+    #[test]
+    fn dtmf_partial_reports_and_exact_multiples_preserve_duration_and_budget() {
+        let mut sender = RtpDtmfPacketizer::new(42, 126.try_into().unwrap(), 99);
+        let mut rx = RtpDtmfSequencer::new(48_000);
+        assert!(sender.packetize_tone(tone(0, true), 960, 3).is_err());
+        assert!(
+            sender
+                .packetize_tone(tone(u32::MAX, true), 1, 8192)
+                .is_err()
+        );
+        assert!(
+            sender
+                .packetize_tone(tone(SEGMENT_TICKS + 1, false), 960, 3)
+                .is_err()
+        );
+        let reports = sender
+            .packetize_tone(tone(SEGMENT_TICKS + 1, false), 960, 4)
+            .unwrap();
+        assert_eq!(reports.len(), 4);
+        assert_eq!(reports[0].header.sequence_number, 99);
+        assert!(reports[0].header.marker);
+        for p in &reports {
+            assert!(rx.push(p).unwrap().is_none());
+        }
+        let done = tone(SEGMENT_TICKS * 2, true);
+        assert!(sender.packetize_tone(tone(1, true), 960, 10).is_err());
+        let end = sender.packetize_tone(done, 960, 3).unwrap();
+        assert_eq!(end.len(), 3);
+        for packet in &end {
+            let payload = DtmfEventPayload::decode_exact(packet.payload.clone()).unwrap();
+            assert!(payload.end);
+            assert_eq!(payload.duration, u16::MAX);
+            assert!(!packet.header.marker);
+            rx.push(packet).unwrap();
+        }
+        assert_eq!(rx.pop_event(), Some(done));
+        assert!(rx.pop_event().is_none());
+    }
+
     #[test]
     fn dtmf_sequencer_deduplicates_redundant_end_packets() {
         let pt: PayloadType = 126u8.try_into().unwrap();
         let mut pktz = RtpDtmfPacketizer::new(0x1234, pt, 100);
         let pkts = pktz
-            .packetize_tone(8_000, DtmfDigit::D5.code(), 8, 800, 160)
+            .packetize_tone(
+                DtmfToneEvent {
+                    rtp_timestamp: 8_000,
+                    clock_rate: 8_000,
+                    event: DtmfDigit::D5.code(),
+                    volume_dbm0: 8,
+                    duration_ticks: 800,
+                    end: true,
+                },
+                160,
+                7,
+            )
             .unwrap();
         assert_eq!(pkts.len(), 7); // 4 updates + 3 redundant ends
 

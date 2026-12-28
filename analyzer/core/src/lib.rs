@@ -14,7 +14,7 @@ pub use context::{
 mod capture;
 pub use capture::{
     CaptureBoundary, CaptureEnd, CaptureInput, CaptureLimit, CaptureLimits, CaptureRejection,
-    CaptureUsage,
+    CaptureTransport, CaptureUsage, LiveSource,
 };
 mod identity;
 pub use identity::{CodecId, InvalidKey, Key};

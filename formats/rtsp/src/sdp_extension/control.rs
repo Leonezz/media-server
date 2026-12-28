@@ -68,29 +68,42 @@ impl RtspSDPControl {
 impl TryFrom<&SDPTrivialAttribute> for RtspSDPControl {
     type Error = sdp_formats::errors::SDPError;
     fn try_from(value: &SDPTrivialAttribute) -> Result<Self, Self::Error> {
-        if value.name.ne("control") {
-            return Err(sdp_formats::errors::SDPError::UnexpectedAttribute(
-                Self::attr_name(),
-            ));
+        if value.name != Self::attr_name() {
+            return Err(Self::Error::UnexpectedAttribute(Self::attr_name()));
         }
-        if value.value.is_none() || value.value.as_ref().unwrap().is_empty() {
-            return Err(sdp_formats::errors::SDPError::MissingAttributeValue(
-                Self::attr_name(),
-            ));
-        }
-
-        let result = value
+        let target = value
             .value
-            .as_ref()
-            .unwrap()
+            .as_deref()
+            .map(|v| v.trim_end_matches([' ', '\t']))
+            .filter(|v| !v.is_empty())
+            .ok_or(Self::Error::MissingAttributeValue(Self::attr_name()))?;
+        target
             .parse()
-            .map_err(|err| sdp_formats::errors::SDPError::extension(Self::attr_name(), err))?;
-        Ok(result)
+            .map_err(|err| Self::Error::extension(Self::attr_name(), err))
     }
 }
 
 impl fmt::Display for RtspSDPControl {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         self.clone().into_attr().fmt(f)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn control_target_excludes_trailing_line_padding() {
+        for target in ["*", "trackID=1", "rtsp://example.com/live/trackID=1"] {
+            let attr = format!("control:{target} \t").parse().unwrap();
+            assert_eq!(
+                RtspSDPControl::try_from_attr(&attr).unwrap().url_to_str(),
+                target
+            );
+        }
+        for attr in ["control", "control: \t"] {
+            assert!(RtspSDPControl::try_from_attr(&attr.parse().unwrap()).is_err());
+        }
     }
 }

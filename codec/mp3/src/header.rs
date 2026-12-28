@@ -31,11 +31,19 @@ pub enum MpegVersion {
 }
 
 impl MpegVersion {
-    const fn rates(self) -> [u32; 3] {
+    pub const fn rates(self) -> [u32; 3] {
         match self {
             Self::Mpeg1 => [44_100, 48_000, 32_000],
             Self::Mpeg2 => [22_050, 24_000, 16_000],
             Self::Mpeg25 => [11_025, 12_000, 8_000],
+        }
+    }
+
+    /// Per-channel samples in a Layer III access unit.
+    pub const fn samples_per_frame(self) -> u32 {
+        match self {
+            Self::Mpeg1 => 1152,
+            Self::Mpeg2 | Self::Mpeg25 => 576,
         }
     }
 }
@@ -78,10 +86,7 @@ impl Mp3Config {
     }
 
     pub const fn samples_per_frame(self) -> u32 {
-        match self.version {
-            MpegVersion::Mpeg1 => 1152,
-            MpegVersion::Mpeg2 | MpegVersion::Mpeg25 => 576,
-        }
+        self.version.samples_per_frame()
     }
 }
 

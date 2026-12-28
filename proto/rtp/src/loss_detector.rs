@@ -1,5 +1,5 @@
 use std::{
-    collections::BTreeMap,
+    collections::{BTreeMap, BTreeSet},
     time::{Duration, Instant},
 };
 
@@ -35,6 +35,9 @@ pub struct LossDetector {
     nack_holdoff: Duration,
     nacks_suppressed: u64,
     missing: BTreeMap<u16, MissingSeqState>,
+    // An RTX or FEC repair can beat the primary packet that reveals the gap.
+    // Remember only the next window, without advancing the primary cursor.
+    early_repairs: BTreeSet<u16>,
 }
 
 impl LossDetector {
@@ -48,6 +51,7 @@ impl LossDetector {
             nack_holdoff: Duration::ZERO,
             nacks_suppressed: 0,
             missing: BTreeMap::new(),
+            early_repairs: BTreeSet::new(),
         }
     }
 
@@ -82,13 +86,15 @@ impl LossDetector {
         self.on_packet_received_impl(seq, Some(now))
     }
 
-    fn on_packet_received_impl(&mut self, seq: u16, now: Option<Instant>) -> bool {
+    fn anchor_if_empty(&mut self, seq: u16) {
         if !self.initialized {
             self.initialized = true;
             self.highest_seq = seq;
-            return false;
         }
+    }
 
+    fn on_packet_received_impl(&mut self, seq: u16, now: Option<Instant>) -> bool {
+        self.anchor_if_empty(seq);
         let diff = seq.wrapping_sub(self.highest_seq) as i16;
         if diff == 0 {
             return false;
@@ -99,15 +105,18 @@ impl LossDetector {
             let mut opened_gap = false;
             if gap > self.max_window {
                 // Large jump (e.g. stream reset); reset window cleanly.
-                self.missing.clear();
+                self.clear();
             } else {
+                self.early_repairs.remove(&seq);
                 for offset in 1..gap {
-                    self.missing
-                        .entry(self.highest_seq.wrapping_add(offset))
-                        .or_insert(MissingSeqState {
-                            detected_at: now,
-                            ..Default::default()
-                        });
+                    let missing = self.highest_seq.wrapping_add(offset);
+                    if self.early_repairs.remove(&missing) {
+                        continue;
+                    }
+                    self.missing.entry(missing).or_insert(MissingSeqState {
+                        detected_at: now,
+                        ..Default::default()
+                    });
                     opened_gap = true;
                 }
             }
@@ -121,16 +130,36 @@ impl LossDetector {
         }
     }
 
+    fn record_repair(&mut self, seq: u16) -> Option<MissingSeqState> {
+        // The reorder window can start with a repair on a known source.
+        // Align feedback with its first media sequence, without inventing
+        // a wire receipt, a loss or a successful NACK. Subsequent early
+        // repairs must not advance the primary cursor.
+        self.anchor_if_empty(seq);
+        let missing = self.missing.remove(&seq);
+        let ahead = seq.wrapping_sub(self.highest_seq);
+        if missing.is_none() && (ahead as i16) > 0 && ahead <= self.max_window {
+            self.early_repairs.insert(seq);
+        }
+        missing
+    }
+
     /// Mark `original_seq` as recovered by an RFC 4588 RTX packet.
     /// Returns `true` if `original_seq` was actively missing in the loss window.
     pub fn on_rtx_repaired(&mut self, original_seq: u16) -> bool {
-        self.missing.remove(&original_seq).is_some()
+        self.record_repair(original_seq).is_some()
+    }
+
+    /// The reorder window already advanced past this packet. Stop requesting
+    /// it without adding a repair to the next primary sequence interval.
+    pub(crate) fn expire_missing(&mut self, sequence: u16) {
+        self.missing.remove(&sequence);
     }
 
     /// Mark `seq` as recovered by FEC (RED / ULPFEC / FlexFEC).
     /// Increments `nacks_suppressed` if recovery arrived before any NACK was emitted.
     pub fn on_fec_repaired(&mut self, seq: u16) -> bool {
-        if let Some(state) = self.missing.remove(&seq) {
+        if let Some(state) = self.record_repair(seq) {
             if state.first_nack_at.is_none() {
                 self.nacks_suppressed = self.nacks_suppressed.saturating_add(1);
             }
@@ -236,6 +265,7 @@ impl LossDetector {
 
     pub fn clear(&mut self) {
         self.missing.clear();
+        self.early_repairs.clear();
     }
 }
 
@@ -256,6 +286,60 @@ mod tests {
             .sequence_number(seq)
             .build();
         RtpTrivialPacket::new(hdr, Bytes::from_static(&[0xAA]))
+    }
+
+    #[test]
+    fn repair_startup_anchors_once_and_only_nacks_real_holes_across_wrap() {
+        for first_rtx in [false, true] {
+            let mut detector = LossDetector::new(16);
+            if first_rtx {
+                assert!(!detector.on_rtx_repaired(u16::MAX - 1));
+                assert!(!detector.on_fec_repaired(0));
+            } else {
+                assert!(!detector.on_fec_repaired(u16::MAX - 1));
+                assert!(!detector.on_rtx_repaired(0));
+            }
+            assert!(detector.pending_nacks().is_empty());
+            assert_eq!(detector.nacks_suppressed(), 0);
+            assert!(detector.on_packet_received(1));
+            let nacks = detector.pending_nacks();
+            assert_eq!(nacks.len(), 1);
+            assert_eq!(nacks[0].lost_sequence_numbers(), [u16::MAX]);
+            assert!(detector.on_rtx_repaired(u16::MAX));
+            assert!(detector.pending_nacks().is_empty());
+        }
+    }
+
+    #[test]
+    fn early_repair_prevents_only_the_corresponding_hole_across_wrap() {
+        let mut detector = LossDetector::new(16);
+        assert!(!detector.on_packet_received(65533));
+        assert!(!detector.on_rtx_repaired(65535));
+        assert!(!detector.on_rtx_repaired(65535));
+        assert!(!detector.on_fec_repaired(1));
+        assert!(!detector.on_fec_repaired(1));
+        assert_eq!(detector.nacks_suppressed(), 0);
+        assert!(detector.on_packet_received(2));
+        let missing: Vec<_> = detector
+            .pending_nacks()
+            .iter()
+            .flat_map(|entry| entry.lost_sequence_numbers())
+            .collect();
+        assert_eq!(missing, [65534, 0]);
+        assert!(detector.on_rtx_repaired(65534));
+        assert!(detector.on_fec_repaired(0));
+        assert_eq!(detector.nacks_suppressed(), 1);
+        assert_eq!(detector.missing_count(), 0);
+        assert!(!detector.on_rtx_repaired(3));
+        assert!(!detector.on_packet_received(4));
+        assert!(!detector.on_rtx_repaired(5));
+        detector.clear();
+        assert!(detector.on_packet_received(6));
+        assert!(detector.on_rtx_repaired(5));
+        assert!(!detector.on_rtx_repaired(30)); // outside the window
+        assert!(!detector.on_packet_received(29)); // reset
+        assert!(detector.on_packet_received(31));
+        assert!(detector.on_rtx_repaired(30));
     }
 
     #[test]

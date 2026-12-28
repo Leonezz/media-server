@@ -1,9 +1,9 @@
-//! Sans-I/O HLS & Low-Latency HLS pull scheduler + fMP4/CMAF demux engine with `WireTap`.
+//! Sans-I/O HLS and LL-HLS scheduler with CMAF and MPEG-TS demuxing and `WireTap`.
 
 use std::{
     collections::{HashMap, HashSet, VecDeque},
     fmt,
-    time::Duration,
+    time::{Duration, Instant},
 };
 
 use client_utils::tap::TapSequencer;
@@ -420,6 +420,9 @@ struct HlsTrackState {
     missing_part_attempts: HashMap<(u64, u32), u8>,
     last_progress: Option<PlaylistProgress>,
     pending_reload: Option<PendingReload>,
+    // RFC 8216 §6.3.4. This follows the rendition across queued media,
+    // interrupted waits and candidate handoffs.
+    reload_deadline: Option<Instant>,
     waiting_for_init: Option<(u64, u8)>,
     target_duration: u64,
     reload_interval: Duration,
@@ -460,6 +463,7 @@ impl HlsTrackState {
             missing_part_attempts: HashMap::new(),
             last_progress: None,
             pending_reload: None,
+            reload_deadline: None,
             waiting_for_init: None,
             target_duration: 2,
             reload_interval: Duration::from_secs(2),
@@ -736,7 +740,7 @@ impl HlsPullEngine {
             mode,
             preferred_layer,
             demux_config,
-            SegmentPurpose::CmafPlayback,
+            SegmentPurpose::Playback,
         )
     }
 
@@ -1107,6 +1111,15 @@ impl HlsPullEngine {
     }
 
     #[inline]
+    pub(crate) fn media_samples_received(&self) -> u64 {
+        self.primary.demux.media_samples_received()
+            + self
+                .audio
+                .as_ref()
+                .map_or(0, |a| a.demux.media_samples_received())
+    }
+
+    #[inline]
     pub fn bytes_received(&self) -> u64 {
         self.primary.demux.bytes_received()
             + self.audio.as_ref().map_or(0, |a| a.demux.bytes_received())
@@ -1147,6 +1160,38 @@ impl HlsPullEngine {
         role: HlsTrackRole,
         fetched_url: &Url,
         body: &str,
+    ) -> HlsClientResult<()> {
+        self.schedule_playlist(role, fetched_url, body, None)
+    }
+
+    pub(crate) fn remaining_reload_wait(
+        &self,
+        role: HlsTrackRole,
+        delay: Duration,
+        now: Instant,
+    ) -> Duration {
+        let track = match role {
+            HlsTrackRole::Primary => Some(&self.primary),
+            HlsTrackRole::Audio => self.audio.as_ref(),
+        };
+        let Some(track) = track else { return delay };
+        let Some(deadline) = track.reload_deadline else {
+            return delay;
+        };
+        let remaining = deadline.saturating_duration_since(now);
+        if track.has_pending_retry() {
+            remaining.max(delay)
+        } else {
+            remaining
+        }
+    }
+
+    pub(crate) fn schedule_playlist(
+        &mut self,
+        role: HlsTrackRole,
+        fetched_url: &Url,
+        body: &str,
+        started: Option<Instant>,
     ) -> HlsClientResult<()> {
         self.playlists_fetched += 1;
         let parsed = parse_playlist(body).ctx(HlsClientError::HlsFormat, |e| {
@@ -1222,9 +1267,9 @@ impl HlsPullEngine {
                     validate_hls_key(key, Some(&self.demux_config.demux.cenc_keys))?;
                 }
                 if self.is_variant_probe(role) {
-                    return self.stage_candidate(role, fetched_url, &media);
+                    return self.stage_candidate(role, fetched_url, &media, started);
                 }
-                self.schedule_media_playlist(role, fetched_url, &media)?;
+                self.schedule_media_playlist(role, fetched_url, &media, started)?;
                 if role == HlsTrackRole::Primary {
                     self.record_date_ranges(&media);
                     if let Some(subtitles) = &self.sidecars.subtitles

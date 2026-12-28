@@ -2,6 +2,7 @@ use crate::{
     codec::h264::{
         errors::RtpH264Error, fragmented::FragmentedUnit, packet::sequencer::RtpH264BufferItem,
     },
+    errors::{ReassemblyError, RtpError},
     header::RtpHeader,
 };
 use bytes::{BufMut, BytesMut};
@@ -29,6 +30,39 @@ impl RtpH264FragmentsBuffer {
             fragment_buffer_capacity: capacity,
         }
     }
+
+    pub(super) fn account_non_media(&mut self, ssrc: u32, sequence: u16) {
+        if let Some(part) = self.current.as_mut()
+            && part.ssrc == ssrc
+            && part.next_seq == sequence
+        {
+            part.next_seq = sequence.wrapping_add(1);
+        }
+    }
+
+    /// A new NAL cannot interrupt a fragmented NAL in the same access unit.
+    /// A different source or timestamp can start cleanly after a lost FU tail.
+    pub(super) fn begin_nal(&mut self, header: &RtpHeader) -> Result<(), RtpH264Error> {
+        if let Some(previous) = self.current.take()
+            && previous.ssrc == header.ssrc
+            && previous.timestamp == header.timestamp
+        {
+            return Err(if header.marker {
+                unfinished_fragment(header)
+            } else {
+                RtpH264Error::FragmentGap
+            });
+        }
+        Ok(())
+    }
+}
+
+fn unfinished_fragment(header: &RtpHeader) -> RtpH264Error {
+    RtpError::from(ReassemblyError::UnfinishedFragment {
+        codec: "h264",
+        sequence: header.sequence_number,
+    })
+    .into()
 }
 
 pub struct RtpH264FragmentsBufferItem {
@@ -56,8 +90,8 @@ impl GenericFragmentComposer for RtpH264FragmentsBuffer {
         // cannot be valid and must not retain a map of stale allocations.
         let mut header = item.rtp_header;
         let nal_header = (indicator.nal_ref_idc << 5) | fu_header.nalu_type;
-        let previous = self.current.take();
         let mut state = if fu_header.start_bit {
+            self.begin_nal(&header)?;
             let mut fragment = BytesMut::new();
             fragment.put_u8(nal_header);
             FragmentItem {
@@ -69,7 +103,9 @@ impl GenericFragmentComposer for RtpH264FragmentsBuffer {
                 next_seq: header.sequence_number,
             }
         } else {
-            let mut old = previous
+            let mut old = self
+                .current
+                .take()
                 .filter(|old| {
                     old.timestamp == header.timestamp
                         && old.ssrc == header.ssrc
@@ -80,6 +116,9 @@ impl GenericFragmentComposer for RtpH264FragmentsBuffer {
             old.origins.append(&header.origins);
             old
         };
+        if header.marker && !fu_header.end_bit {
+            return Err(unfinished_fragment(&header));
+        }
         if state.fragment.len().saturating_add(payload.len()) > self.fragment_buffer_capacity {
             return Err(RtpH264Error::FragmentCapacity {
                 limit: self.fragment_buffer_capacity,

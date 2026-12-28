@@ -12,9 +12,7 @@ use codec_av1::{
     seq::{Av1Profile, Av1SequenceHeader, inspect_av1_sample},
 };
 use codec_av2::assembly::{Av2FrameConfig, Av2TemporalUnit};
-use codec_h264::{
-    avc_decoder_configuration_record::AvcDecoderConfigurationRecord, nalu_type::NALUType,
-};
+use codec_h264::avc_decoder_configuration_record::AvcDecoderConfigurationRecord;
 use codec_hevc::{
     hvcc::HevcDecoderConfigurationRecord,
     nalu::{HevcAccessUnitHeaders, HevcNaluType},
@@ -532,22 +530,16 @@ impl VideoFrameUnit {
         }
     }
 
+    /// Decide from the coded picture. Container and transport flags can be
+    /// absent, stale, or describe a recovery interval that still needs preroll.
     pub fn is_random_access(&self) -> bool {
-        self.is_random_access_with_hint(false)
-    }
-
-    /// Accept an explicit sync hint only when it applies to this picture.
-    pub fn is_random_access_with_hint(&self, declared_sync: bool) -> bool {
         match self {
             Self::Hevc { nal_units } => {
-                HevcAccessUnitHeaders::from_nalus(nal_units).is_random_access(declared_sync)
+                HevcAccessUnitHeaders::from_nalus(nal_units).is_random_access()
             }
             Self::Vvc { unit } => unit.can_start_stream(),
             Self::Av2 { unit } => unit.is_closed_random_access(),
-            _ if declared_sync => true,
-            Self::H264 { nal_units } => nal_units
-                .iter()
-                .any(|v| matches!(v.header.nal_unit_type, NALUType::IDRSlice)),
+            Self::H264 { nal_units } => codec_h264::nalu::is_random_access(nal_units),
             Self::Av1 { frame } => {
                 inspect_av1_sample(frame.clone()).is_ok_and(|info| info.is_keyframe)
             }
@@ -598,7 +590,7 @@ mod tests {
         let sample = VideoFrameUnit::Vvc {
             unit: Box::new(unit),
         };
-        assert!(!sample.is_random_access_with_hint(true));
+        assert!(!sample.is_random_access());
     }
 
     #[test]
@@ -743,12 +735,7 @@ mod tests {
         let upper = nal(HevcNaluType::IdrWRadl, 1);
         let unit = |nal_units| VideoFrameUnit::Hevc { nal_units };
         assert!(!unit(vec![upper.clone()]).is_random_access());
-        assert!(!unit(vec![upper.clone()]).is_random_access_with_hint(true));
-        assert!(
-            !unit(vec![upper.clone(), nal(HevcNaluType::TrailR, 0)])
-                .is_random_access_with_hint(true)
-        );
-        assert!(unit(vec![nal(HevcNaluType::TrailR, 0)]).is_random_access_with_hint(true));
+        assert!(!unit(vec![nal(HevcNaluType::TrailR, 0)]).is_random_access());
         assert!(!unit(vec![upper.clone(), nal(HevcNaluType::TrailR, 0)]).is_random_access());
         assert!(unit(vec![upper, nal(HevcNaluType::IdrWRadl, 0)]).is_random_access());
     }

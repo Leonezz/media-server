@@ -525,7 +525,7 @@ pub async fn http_get_json(
     url_str: &str,
     cfg: &HttpClientConfig,
 ) -> ClientResult<serde_json::Value> {
-    get_discovery_json(&discovery_url(url_str)?, cfg).await
+    get_json_for_status(&discovery_url(url_str)?, cfg, 200..=299).await
 }
 
 fn discovery_url(input: &str) -> ClientResult<Url> {
@@ -534,7 +534,11 @@ fn discovery_url(input: &str) -> ClientResult<Url> {
     })
 }
 
-async fn get_discovery_json(url: &Url, cfg: &HttpClientConfig) -> ClientResult<serde_json::Value> {
+pub(crate) async fn get_json_for_status(
+    url: &Url,
+    cfg: &HttpClientConfig,
+    expected: std::ops::RangeInclusive<u16>,
+) -> ClientResult<serde_json::Value> {
     const BODY_LIMIT: usize = 2 * 1024 * 1024;
     let client = HttpClient::<DefaultHttpBackend>::new(cfg.clone(), url)
         .ctx(ClientError::DiscoveryUrl, |e| {
@@ -556,9 +560,9 @@ async fn get_discovery_json(url: &Url, cfg: &HttpClientConfig) -> ClientResult<s
             .ctx(ClientError::DiscoveryRequest, |e| {
                 frame!("client.discovery_request").with_reason(e.reason())
             })?;
-        // In particular a 404 confirms stream removal. Do not let an error
-        // body, which we never consume, obscure the final HTTP status.
-        if !(200..300).contains(&head.status) {
+        // Inspect a rejection body only for a probe explicitly expecting it.
+        // A 404 in ordinary discovery still confirms removal immediately.
+        if !expected.contains(&head.status) {
             return Err(ClientError::DiscoveryStatus {
                 status: head.status,
             });
@@ -608,7 +612,7 @@ pub async fn fetch_server_info(
         format!("{base}{ENDPOINT}")
     };
     url.set_path(&path);
-    let val = get_discovery_json(&url, cfg).await?;
+    let val = get_json_for_status(&url, cfg, 200..=299).await?;
     serde_json::from_value(val).ctx(ClientError::DiscoveryJson, |_| {
         frame!("client.parse_server_info")
     })

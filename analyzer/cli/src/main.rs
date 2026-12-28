@@ -577,9 +577,14 @@ fn render_findings(
             use std::fmt::Write;
             let _ = writeln!(
                 out,
-                "Session: {} | Format: {} | Size: {} B | Duration: {} ms | Frames: {} (Key: {})",
+                "Session: {} | {}: {} | Size: {} B | Duration: {} ms | Frames: {} (Key: {})",
                 session.name,
-                report.summary.format.short_label(),
+                if report.summary.live_source.is_some() {
+                    "Source"
+                } else {
+                    "Format"
+                },
+                report.summary.source_label(),
                 report.summary.total_bytes,
                 report.summary.duration_ms,
                 report.summary.frame_count,

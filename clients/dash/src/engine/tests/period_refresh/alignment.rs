@@ -83,6 +83,95 @@ fn first_audio_segment_contains_the_video_start_even_for_sub_50ms_segments() {
 }
 
 #[test]
+fn a_final_static_window_rebases_the_mpd_without_rewinding_retained_media() {
+    let url = Url::parse("https://example.org/live.mpd").unwrap();
+    let mpd = |live: bool| {
+        let (attrs, n, video_t, audio_t, video_pto, audio_pto) = if live {
+            (
+                r#"type="dynamic" availabilityStartTime="1970-01-01T00:00:00Z""#,
+                4,
+                18_000,
+                8_821,
+                0,
+                0,
+            )
+        } else {
+            (
+                r#"type="static" mediaPresentationDuration="PT0.201S""#,
+                5,
+                27_000,
+                13_231,
+                27_000,
+                13_230,
+            )
+        };
+        format!(
+            r#"<MPD {attrs} profiles="live" minBufferTime="PT0.1S">
+          <Period id="p0" start="PT0S">
+            <AdaptationSet contentType="video">
+              <SegmentTemplate timescale="90000" startNumber="{n}" presentationTimeOffset="{video_pto}" initialization="video.mp4" media="v-$Number$.m4s">
+                <SegmentTimeline><S t="{video_t}" d="9000" r="1"/></SegmentTimeline>
+              </SegmentTemplate>
+              <Representation id="video" bandwidth="500"/>
+            </AdaptationSet>
+            <AdaptationSet contentType="audio">
+              <SegmentTemplate timescale="44100" startNumber="{n}" presentationTimeOffset="{audio_pto}" media="a-$Number$.m4s">
+                <SegmentTimeline><S t="{audio_t}" d="4410" r="1"/></SegmentTimeline>
+              </SegmentTemplate>
+              <Representation id="audio" bandwidth="128"/>
+            </AdaptationSet>
+          </Period>
+        </MPD>"#
+        )
+    };
+    let (init, segments) = access_point::layer_fragments(200, &[0, 100, 200, 300], &[]);
+    for ordered in [true, false] {
+        let mut e = engine(ordered);
+        let mut tap = client_utils::tap::NoopTap;
+        let mut delivered = Vec::new();
+        e.schedule_manifest_at(&url, &mpd(true), 500).unwrap();
+        let DashAction::FetchInit {
+            role,
+            url: init_url,
+        } = e.next_action().unwrap()
+        else {
+            panic!("missing init");
+        };
+        e.track_input(role, false)
+            .push(&init, Instant::now(), &mut tap, &mut delivered)
+            .unwrap();
+        e.note_init_fetched(role, &init_url);
+        for (i, segment) in segments.iter().enumerate() {
+            if i == 2 {
+                expect_reload(&mut e);
+                e.schedule_manifest_at(&url, &mpd(false), 600).unwrap();
+                assert_eq!(e.primary.schedule.consumed_media_end.unwrap().ticks, 9_000);
+                let audio = &e.audio.as_ref().unwrap().schedule;
+                assert_eq!(audio.timestamp_shift_ns, 0);
+                assert_eq!(audio.consumed_media_end.unwrap().ticks, 4_411);
+            }
+            let DashAction::FetchSegment { role, number, .. } = e.next_action().unwrap() else {
+                panic!("missing video segment");
+            };
+            assert_eq!(number, 4 + i as u64);
+            e.track_input(role, false)
+                .push(segment, Instant::now(), &mut tap, &mut delivered)
+                .unwrap();
+            e.note_segment_fetched(role, number).unwrap();
+            take_segment(&mut e, &format!("/a-{number}.m4s"));
+        }
+        assert_eq!(e.next_action().unwrap(), DashAction::Finished);
+        let dts = delivered
+            .iter()
+            .filter(|item| matches!(item.frame, MediaFrame::Video { .. }))
+            .map(|item| item.frame.get_decode_timestamp_ns() / 1_000_000)
+            .collect::<Vec<_>>();
+        assert_eq!(dts, [200, 250, 300, 350, 400, 450]);
+        assert_eq!(e.segments_skipped(), 0);
+    }
+}
+
+#[test]
 fn the_first_video_timestamp_anchors_tracks_announced_on_different_refreshes() {
     let audio = r#"<S t="0" d="4000" r="4"/>"#;
     let both = audiovisual(18, 1, audio);
