@@ -252,6 +252,35 @@ fn webm_uses_the_vp9_restart_header_instead_of_reading_private_features_as_vpcc(
 }
 
 #[test]
+fn a_vp9_alpha_track_never_submits_only_the_base_picture() {
+    let ivf = include_bytes!("../../decode/tests/vp9.ivf");
+    let len = u32::from_le_bytes(ivf[32..36].try_into().unwrap()) as usize;
+    let key = &ivf[44..44 + len];
+    for mode in [0, 1, 2] {
+        let mut entry = b"\xd7\x81\x01\x73\xc5\x81\x01\x83\x81\x01\x86\x85V_VP9".to_vec();
+        entry.extend(element(
+            &[0xe0],
+            &[0xb0, 0x81, 66, 0xba, 0x81, 50, 0x53, 0xc0, 0x81, mode],
+        ));
+        let mut data = b"\x1a\x45\xdf\xa3\x87\x42\x82\x84webm\x18\x53\x80\x67\xff".to_vec();
+        data.extend(element(
+            &[0x16, 0x54, 0xae, 0x6b],
+            &element(&[0xae], &entry),
+        ));
+        data.extend(b"\x1f\x43\xb6\x75\xff\xe7\x81\0");
+        let mut block = element(&[0xa1], &[&[0x81, 0, 0, 0][..], key].concat());
+        block.extend(element(
+            &[0x75, 0xa1],
+            &element(&[0xa6], &element(&[0xa5], key)),
+        ));
+        data.extend(element(&[0xa0], &block));
+        let s = Inputs::from_bytes("alpha.webm", data.into(), None).unwrap();
+        assert!(s.track_capabilities(s.frames[0].track_id).unwrap().indexed);
+        assert_eq!(Request::new(&s, FrameId(0)).is_some(), mode == 0);
+    }
+}
+
+#[test]
 fn an_unsupported_matrix_is_a_per_picture_limit_not_a_device_failure() {
     let s = support::prores_with_matrix(b"ap4h", 160, 10);
     assert_eq!(

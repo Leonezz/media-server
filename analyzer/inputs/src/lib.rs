@@ -43,7 +43,7 @@ pub use index::references::{
 pub use index::video::record_preview_compatible;
 pub use ingest::SampleFraming;
 pub use ingest::ivf::IvfSession;
-pub use ingest::matroska::{MatroskaSample, MatroskaSession, requires_separate_alpha};
+pub use ingest::matroska::{MatroskaSample, MatroskaSession, VpxAlphaError};
 pub use ingest::mp4::{Movie, MovieInventory};
 pub use ingest::ogg::{OggSession, OggStream};
 pub use model::Inputs;

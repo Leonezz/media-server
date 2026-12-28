@@ -67,39 +67,6 @@ fn check(
     }
     assert_eq!(frame.yuv_at(width - 1, height - 1), Some(last));
 }
-#[test]
-fn webm_separate_alpha_remains_inspectable_but_cannot_be_rendered_as_opaque() {
-    fn element(id: &[u8], body: &[u8]) -> Vec<u8> {
-        assert!(body.len() < 0x3fff);
-        [id, &(0x4000 | body.len() as u16).to_be_bytes(), body].concat()
-    }
-    let key = &REFS[44..44 + u32::from_le_bytes(REFS[32..36].try_into().unwrap()) as usize];
-    let mut entry = b"\xd7\x81\x01\x73\xc5\x81\x01\x83\x81\x01\x86\x85V_VP9".to_vec();
-    entry.extend(element(
-        &[0xe0],
-        b"\xb0\x81\x80\xba\x81\x62\x53\xc0\x81\x01",
-    ));
-    let mut data = b"\x1a\x45\xdf\xa3\x87\x42\x82\x84webm\x18\x53\x80\x67\xff".to_vec();
-    data.extend(element(b"\x16\x54\xae\x6b", &element(&[0xae], &entry)));
-    data.extend(b"\x1f\x43\xb6\x75\xff\xe7\x81\0");
-    let mut block = element(&[0xa1], &[b"\x81\0\0\0".as_slice(), key].concat());
-    let mut more = vec![0xee, 0x81, 1];
-    more.extend(element(&[0xa5], key));
-    block.extend(element(&[0x75, 0xa1], &element(&[0xa6], &more)));
-    data.extend(element(&[0xa0], &block));
-    let s = Inputs::from_bytes("alpha.webm", data.into(), None).unwrap();
-    let f = &s.frames[0];
-    let caps = s.track_capabilities(f.track_id).unwrap();
-    assert!(caps.indexed && caps.syntax_inspectable && caps.demux_supported);
-    assert_eq!(s.source.slice(f.payload_range.clone()).unwrap(), key);
-    assert!(!caps.preview_compatible);
-    let mut cursor = playback().video();
-    assert!(!cursor.supports_thumbnail(&s, f.id));
-    let DecodeState::Undecodable { missing_prereq, .. } = cursor.decode_frame(&s, f.id) else {
-        panic!("a discarded alpha plane must never produce an opaque preview");
-    };
-    assert_eq!(missing_prereq.stage(), "select");
-}
 
 #[test]
 fn profile_0_and_2_previews_and_thumbnails_follow_native_planes_after_seeks() {

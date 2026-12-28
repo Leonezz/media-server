@@ -26,6 +26,7 @@ mod replay;
 mod video;
 mod vp8;
 mod vp9;
+mod vpx;
 
 pub use aac::AacDecoder;
 pub use ac3::Ac3Decoder;

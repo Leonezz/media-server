@@ -210,6 +210,11 @@ pub struct Addition {
     pub data: Range<usize>,
 }
 
+impl Addition {
+    /// RFC 9559 §5.1.3.5.2.3. The default ID is reserved for the codec.
+    pub const CODEC_ID: u64 = 1;
+}
+
 pub(super) fn encodings(
     c: &mut impl ByteCursor,
     context: &mut Children,
@@ -348,7 +353,11 @@ pub(super) fn additions(c: &mut impl ByteCursor, context: &mut Children) -> Resu
         }
         let (mut key, mut data) = (None, None);
         child.read(v, |id, r, p, entry| match id {
-            ADD_ID => once(&mut key, id, default_uint(p, f.id, id, 1, |n| n != 0)?),
+            ADD_ID => once(
+                &mut key,
+                id,
+                default_uint(p, f.id, id, Addition::CODEC_ID, |n| n != 0)?,
+            ),
             ADDITIONAL => {
                 p.advance(f.data, r.len())?;
                 once(&mut data, id, entry.range(r.len()))
@@ -356,7 +365,7 @@ pub(super) fn additions(c: &mut impl ByteCursor, context: &mut Children) -> Resu
             _ => entry.extension(p),
         })?;
         items.push(Addition {
-            id: key.unwrap_or(1),
+            id: key.unwrap_or(Addition::CODEC_ID),
             data: required(data, ADDITIONAL)?,
         });
         Ok(())

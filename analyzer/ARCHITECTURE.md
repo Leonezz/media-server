@@ -200,7 +200,13 @@ flowchart TD
    lookup agree even when PTS precedes DTS.
    The [Matroska reader](inputs/src/ingest/matroska.rs) inventories elements and
    tracks before indexing blocks. Each packet in a lace has its own source
-   range and configuration. A block's signed PTS may precede zero and supplies
+   range and configuration. For WebM VP8 and VP9, only AlphaMode 1 and
+   the codec-defined BlockAddID 1 bind an additional byte range to a single
+   color packet. The [VPx replay](decode/src/vpx.rs) checkpoints independent
+   color and alpha decoders together. Pair VP9 outputs by visible action in
+   each block, allowing different hidden pictures and reference slots. A
+   missing or ambiguous alpha binding leaves the original packet inspectable.
+   A block's signed PTS may precede zero and supplies
    no DTS. The [block clock](inputs/src/ingest/matroska/time.rs) uses audio
    sample counts to locate successive packets and carries fractional
    nanoseconds across boundaries. BlockDuration supplies the end of the block.

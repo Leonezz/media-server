@@ -156,15 +156,65 @@ pub struct Video {
     )]
     pub height: u64,
     #[wire(
+        values = AlphaMode,
         semantics = "5.1.4.1.28.4",
         doc = "Indicates whether supplementary block data can carry an alpha channel."
     )]
-    pub alpha_mode: u64,
+    pub alpha_mode: AlphaMode,
     #[wire(
         semantics = "5.1.4.1.28.16",
         doc = "Colour representation and mastering information for the video."
     )]
     pub colour: Option<Colour>,
+}
+
+/// RFC 9559 §5.1.4.1.28.4, Table 6. Other registry values are inspectable
+/// without assigning them the semantics of the current codec mapping.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq, wire_codec::InspectLabel)]
+#[inspect(table = "matroska.alpha_mode", spec = media_standards::RFC9559, clause = "5.1.4.1.28.4")]
+pub enum AlphaMode {
+    #[default]
+    #[inspect(value = 0)]
+    None,
+    #[inspect(value = 1)]
+    Present,
+    #[inspect(range = 2..=18_446_744_073_709_551_615, status = unassigned)]
+    Unassigned(OtherAlphaMode),
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct OtherAlphaMode(u64);
+
+impl From<OtherAlphaMode> for u64 {
+    fn from(value: OtherAlphaMode) -> Self {
+        value.0
+    }
+}
+
+impl From<u64> for AlphaMode {
+    fn from(value: u64) -> Self {
+        match value {
+            0 => Self::None,
+            1 => Self::Present,
+            other => Self::Unassigned(OtherAlphaMode(other)),
+        }
+    }
+}
+
+impl From<AlphaMode> for u64 {
+    fn from(value: AlphaMode) -> Self {
+        match value {
+            AlphaMode::None => 0,
+            AlphaMode::Present => 1,
+            AlphaMode::Unassigned(other) => other.into(),
+        }
+    }
+}
+
+impl AlphaMode {
+    pub fn is_none(self) -> bool {
+        self == Self::None
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, WireSchema)]
@@ -294,14 +344,18 @@ fn video(c: &mut impl ByteCursor, context: &mut Children) -> Result<Video> {
     context.read(c, |id, _, v, child| match id {
         PIXEL_WIDTH => once(&mut width, id, uint(v, f.width, id, |n| n > 0)?),
         PIXEL_HEIGHT => once(&mut height, id, uint(v, f.height, id, |n| n > 0)?),
-        ALPHA_MODE => once(&mut alpha, id, unsigned(v, f.alpha_mode, id)?),
+        ALPHA_MODE => once(
+            &mut alpha,
+            id,
+            labeled_uint::<AlphaMode>(v, f.alpha_mode, id)?,
+        ),
         COLOUR => once(&mut signal, id, v.scope(f.colour, |v| colour(v, child))?),
         _ => child.extension(v),
     })?;
     Ok(Video {
         width: required(width, PIXEL_WIDTH)?,
         height: required(height, PIXEL_HEIGHT)?,
-        alpha_mode: alpha.unwrap_or(0),
+        alpha_mode: alpha.unwrap_or_default(),
         colour: signal,
     })
 }
