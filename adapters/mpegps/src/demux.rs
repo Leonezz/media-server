@@ -13,8 +13,8 @@ use codec_common::{
         SampleRate,
     },
     video::{
-        H264VideoConfig, HevcVideoConfig, VideoCodecCommon, VideoConfig, VideoFrameInfo,
-        VideoFrameUnit, reader::AnnexBCodec,
+        H264VideoConfig, HevcVideoConfig, VideoConfig, VideoFrameInfo, VideoFrameUnit,
+        reader::AnnexBCodec,
     },
 };
 use codec_h264::{
@@ -124,6 +124,19 @@ impl PendingVideoAu {
         self.has_timing()
             && ((pes.pts.is_some() && pes.pts != self.pts)
                 || (pes.dts.is_some() && pes.dts != self.dts))
+    }
+
+    fn video_frame(&self, payload: VideoFrameUnit) -> MediaFrame {
+        let frame_type = if payload.is_random_access() {
+            FrameType::KeyFrame
+        } else {
+            FrameType::CodedFrames
+        };
+        let ts = MediaFrameTimestamp::new(self.pts_ns, self.dts_ns);
+        MediaFrame::Video {
+            frame_info: VideoFrameInfo::new(payload.codec_id(), frame_type, ts),
+            payload,
+        }
     }
 }
 
@@ -691,7 +704,6 @@ impl AvcParameters {
     ) -> MpegPsAdapterResult<()> {
         let ranges = find_annexb_nalu_ranges(&pending.data);
         let mut nal_units = Vec::new();
-        let mut is_keyframe = false;
         let mut has_picture = false;
         let mut cfg_updated = false;
         for (_, nalu_range) in ranges {
@@ -710,10 +722,6 @@ impl AvcParameters {
                         self.pps = Some(parameter_bytes(raw)?);
                         cfg_updated = true;
                     }
-                }
-                NALUType::IDRSlice => {
-                    is_keyframe = true;
-                    nal_units.push(nalu);
                 }
                 NALUType::AccessUnitDelimiter => {}
                 _ => nal_units.push(nalu),
@@ -743,16 +751,7 @@ impl AvcParameters {
             });
         }
         if has_picture {
-            let frame_type = if is_keyframe {
-                FrameType::KeyFrame
-            } else {
-                FrameType::CodedFrames
-            };
-            let ts = MediaFrameTimestamp::new(pending.pts_ns, pending.dts_ns);
-            out.push(MediaFrame::Video {
-                frame_info: VideoFrameInfo::new(VideoCodecCommon::AVC, frame_type, ts),
-                payload: VideoFrameUnit::H264 { nal_units },
-            });
+            out.push(pending.video_frame(VideoFrameUnit::H264 { nal_units }));
         }
         Ok(())
     }
@@ -766,7 +765,6 @@ impl HevcParameters {
     ) -> MpegPsAdapterResult<()> {
         let ranges = find_annexb_nalu_ranges(&pending.data);
         let mut nal_units = Vec::new();
-        let mut is_keyframe = false;
         let mut has_picture = false;
         let mut cfg_updated = false;
         for (_, nalu_range) in ranges {
@@ -792,10 +790,6 @@ impl HevcParameters {
                         self.pps = Some(parameter_bytes(raw)?);
                         cfg_updated = true;
                     }
-                }
-                HevcNaluType::IdrWRadl | HevcNaluType::IdrNLp | HevcNaluType::CraNut => {
-                    is_keyframe = true;
-                    nal_units.push(nalu);
                 }
                 HevcNaluType::AudNut => {}
                 _ => nal_units.push(nalu),
@@ -828,16 +822,7 @@ impl HevcParameters {
             });
         }
         if has_picture {
-            let frame_type = if is_keyframe {
-                FrameType::KeyFrame
-            } else {
-                FrameType::CodedFrames
-            };
-            let ts = MediaFrameTimestamp::new(pending.pts_ns, pending.dts_ns);
-            out.push(MediaFrame::Video {
-                frame_info: VideoFrameInfo::new(VideoCodecCommon::HEVC, frame_type, ts),
-                payload: VideoFrameUnit::Hevc { nal_units },
-            });
+            out.push(pending.video_frame(VideoFrameUnit::Hevc { nal_units }));
         }
         Ok(())
     }
@@ -846,6 +831,7 @@ impl HevcParameters {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use codec_common::video::VideoCodecCommon;
     use mpegps_formats::ProgramStreamMap;
     use wire_codec::WireEncode;
 
@@ -1265,6 +1251,53 @@ mod tests {
                 [MediaFrame::AudioConfig { .. }, MediaFrame::Audio { .. }]
             ));
             assert!(demux.flush_eof().unwrap().is_empty());
+        }
+    }
+
+    #[test]
+    fn random_access_uses_the_reassembled_picture_across_pes_packets() {
+        let intra = &[0x41, 0x88, 0x84][..];
+        let trail = &[0x02, 1, 0xc0][..];
+        let upper_idr = &[0x26, 9, 0x80][..];
+        for (codec, nalus, key) in [
+            (stream_type::H264, &[intra][..], false),
+            (stream_type::H264, &[&[6, 6, 1, 0xc4, 0x80], intra], true),
+            (
+                stream_type::H264,
+                &[&[6, 6, 2, 0x1f, 0x10, 0x80], intra],
+                false,
+            ),
+            (stream_type::HEVC, &[upper_idr, trail], false),
+            (stream_type::HEVC, &[upper_idr, &[0x20, 1, 0x80]], true), // layer 0 BLA
+        ] {
+            let mut demux = MpegPsDemuxer::new();
+            let map = ProgramStreamMap::with_streams(0, vec![(codec, VIDEO)]).unwrap();
+            assert!(
+                collect(&mut demux, &map.encode_to_vec().unwrap())
+                    .unwrap()
+                    .is_empty()
+            );
+            for nal in nalus {
+                let pes = PsPesPacket {
+                    stream_id: VIDEO,
+                    header_flags: Default::default(),
+                    extra_header_bytes: Bytes::new(),
+                    pts: Some(Timestamp33::new_masked(90_000)),
+                    dts: None,
+                    payload: [PES_START_CODE_PREFIX.as_slice(), *nal].concat().into(),
+                };
+                assert!(
+                    collect(&mut demux, &pes.encode_to_vec().unwrap())
+                        .unwrap()
+                        .is_empty()
+                );
+            }
+            let frames = demux.finish_access_unit().unwrap();
+            let [frame @ MediaFrame::Video { payload, .. }] = frames.as_slice() else {
+                panic!("expected exactly one video access unit");
+            };
+            assert_eq!(payload.units_cnt(), nalus.len());
+            assert_eq!(frame.is_video_key_frame(), key, "nalus: {nalus:x?}");
         }
     }
 

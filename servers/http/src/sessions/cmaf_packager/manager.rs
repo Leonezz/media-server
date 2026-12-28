@@ -19,6 +19,7 @@ use stream_types::{PublicationKey, StreamIdentifier};
 use yams_diagnostics::{ContextError, frame, log_failure, log_task_exit, reason};
 
 use super::{
+    SegmentFormat,
     config::CmafPackagerConfig,
     errors::{CmafPackagerError, CmafPackagerResult},
     handle::CmafPackagerHandle,
@@ -177,6 +178,11 @@ impl CmafPackagerManager {
             .unwrap_or_else(|e| e.into_inner())
     }
 
+    pub(crate) fn supports_clear_alternatives(&self) -> bool {
+        // No clear MPEG-TS or ISO BMFF alternative on a protected service.
+        self.config().cenc().is_none()
+    }
+
     pub fn active_packager_count(&self) -> usize {
         self.registry().count()
     }
@@ -184,13 +190,14 @@ impl CmafPackagerManager {
     pub(crate) fn select_live(
         &self,
         intent: &PlayIntent,
+        format: SegmentFormat,
         key: &PublicationKey,
         layers: &[String],
         playback: &Playback,
     ) -> Result<SelectedPublication, StreamCenterError> {
         {
             let registry = self.registry();
-            let covered = registry.covered_windows(intent, key, layers);
+            let covered = registry.covered_windows(intent, format, key, layers);
             if covered == layers.len().max(1)
                 || !registry.can_start_generation(
                     &intent.stream,
@@ -217,10 +224,12 @@ impl CmafPackagerManager {
     pub(crate) fn resolve_retained_manifest_layers(
         &self,
         intent: &PlayIntent,
+        format: SegmentFormat,
         expected: Option<&PublicationKey>,
         expand: bool,
     ) -> Option<(PublicationKey, Vec<String>)> {
-        self.registry().retained_layers(intent, expected, expand)
+        self.registry()
+            .retained_layers(intent, format, expected, expand)
     }
 
     pub(crate) fn check_start_capacity(
@@ -281,14 +290,24 @@ impl CmafPackagerManager {
     pub(crate) fn check_access(
         &self,
         request: &AuthorizedRequest<PlayIntent>,
+        format: SegmentFormat,
     ) -> CmafPackagerResult<()> {
         if request.grant().is_expired()
             || !matches!(
-                request.meta().protocol,
-                AuthProtocol::Hls | AuthProtocol::Dash
+                (request.meta().protocol, format),
+                (
+                    AuthProtocol::Hls,
+                    SegmentFormat::Cmaf | SegmentFormat::MpegTs
+                ) | (
+                    AuthProtocol::Dash,
+                    SegmentFormat::Cmaf | SegmentFormat::DashIsoff
+                )
             )
         {
             return Err(CmafPackagerError::Forbidden);
+        }
+        if format != SegmentFormat::Cmaf && !self.supports_clear_alternatives() {
+            return Err(CmafPackagerError::NoCompatibleTracks);
         }
         if self.inner.shutdown.is_cancelled() {
             return Err(StreamCenterError::Closed.into());
@@ -305,7 +324,7 @@ impl CmafPackagerManager {
         request: &AuthorizedRequest<PlayIntent>,
         instance_id: &str,
     ) -> CmafPackagerResult<Arc<CmafPackagerHandle>> {
-        self.resolve_by_instance(request, instance_id)
+        self.resolve_by_instance(request, instance_id, SegmentFormat::Cmaf)
             .map(|window| window.handle)
     }
 
@@ -314,10 +333,28 @@ impl CmafPackagerManager {
         &self,
         request: &AuthorizedRequest<PlayIntent>,
         instance_id: &str,
+        format: SegmentFormat,
     ) -> CmafPackagerResult<ResolvedWindow> {
-        self.check_access(request)?;
+        self.check_access(request, format)?;
         self.registry()
-            .by_instance(&PackagerKey::from(request.payload()), instance_id)
+            .by_instance(&PackagerKey::new(request.payload(), format), instance_id)
+            .ok_or(CmafPackagerError::NotFound)
+    }
+
+    /// A withdrawn HLS playlist may still have outstanding asset leases.
+    /// This exact-instance lookup never reactivates an idle live source.
+    pub(crate) fn resolve_hls_asset(
+        &self,
+        request: &AuthorizedRequest<PlayIntent>,
+        instance_id: &str,
+        format: SegmentFormat,
+    ) -> CmafPackagerResult<ResolvedWindow> {
+        self.check_access(request, format)?;
+        if request.meta().protocol != AuthProtocol::Hls {
+            return Err(CmafPackagerError::Forbidden);
+        }
+        self.registry()
+            .hls_asset(&PackagerKey::new(request.payload(), format), instance_id)
             .ok_or(CmafPackagerError::NotFound)
     }
 
@@ -330,9 +367,16 @@ impl CmafPackagerManager {
         center: &StreamCenterHandle,
         obs_hub: &ObservabilityHub,
     ) -> CmafPackagerResult<Arc<CmafPackagerHandle>> {
-        self.get_or_start_for_publication(request, None, center, &Playback::default(), obs_hub)
-            .await
-            .map(|window| window.handle)
+        self.get_or_start_for_publication(
+            request,
+            SegmentFormat::Cmaf,
+            None,
+            center,
+            &Playback::default(),
+            obs_hub,
+        )
+        .await
+        .map(|window| window.handle)
     }
 
     /// Same as [`Self::get_or_start`], except when a manifest selection is provided,
@@ -341,19 +385,20 @@ impl CmafPackagerManager {
     pub(crate) async fn get_or_start_for_publication(
         &self,
         request: &AuthorizedRequest<PlayIntent>,
+        format: SegmentFormat,
         selection: Option<&SelectedPublication>,
         center: &StreamCenterHandle,
         playback: &Playback,
         obs_hub: &ObservabilityHub,
     ) -> CmafPackagerResult<ResolvedWindow> {
-        self.check_access(request)?;
+        self.check_access(request, format)?;
         let expected_publication = selection.map(SelectedPublication::key);
         if let Ok(mut tasks) = self.inner.tasks.try_lock() {
             reap_finished_workers(&mut tasks);
         }
 
         let intent = request.payload();
-        let key = PackagerKey::from(intent);
+        let key = PackagerKey::new(intent, format);
         let layer = intent.options.preferred_layer();
         let mut expiry = crate::sessions::GrantDeadline::new(request.grant().expires_at);
         for _ in 0..MAX_DESCRIBE_RETRIES {
@@ -379,7 +424,7 @@ impl CmafPackagerManager {
                 }
                 crate::sessions::BoundedControl::Ready(desc) => desc,
             };
-            self.check_access(request)?;
+            self.check_access(request, format)?;
             let publication = match desc {
                 Ok(desc) => desc.key(),
                 Err(err @ StreamCenterError::StreamNotFound(_)) => {
@@ -425,7 +470,7 @@ impl CmafPackagerManager {
                     .write()
                     .unwrap_or_else(|e| e.into_inner());
                 let mut tasks = self.inner.tasks.lock().unwrap_or_else(|e| e.into_inner());
-                self.check_access(request)?;
+                self.check_access(request, format)?;
                 let (entry, evicted) = match registry.commit(
                     &key,
                     &publication,
@@ -676,7 +721,7 @@ mod tests {
             stream: StreamIdentifier::new("live".into(), "stalled_worker".into()).unwrap(),
             options: Default::default(),
         };
-        let key = PackagerKey::from(&intent);
+        let key = PackagerKey::new(&intent, SegmentFormat::Cmaf);
         let publication = PublicationKey {
             stream_id: intent.stream.clone(),
             id: PublicationId::default(),

@@ -9,12 +9,11 @@ use std::{
     sync::Mutex,
 };
 
-use base64::Engine as _;
 use dash_formats::{
     mpd::Mpd,
     types::{
-        AdaptationSet, ContentProtection, ContentType, DashByteRange, IsoDuration, MpdType, Period,
-        Representation, SegmentBase, SegmentInitialization,
+        AdaptationSet, ContentType, DashByteRange, IsoDuration, MpdType, Period, Representation,
+        SegmentBase, SegmentInitialization,
     },
 };
 use hls_formats::{
@@ -571,6 +570,11 @@ fn is_vod_temp_file(name: &str) -> bool {
 }
 
 fn stream_disk_bytes(dir: &Path) -> io::Result<u64> {
+    // Windows can report a missing child when the parent is a regular file.
+    // Only a valid recording directory can confirm that all assets are gone.
+    if !std::fs::metadata(dir)?.is_dir() {
+        return Err(io::Error::from(io::ErrorKind::NotADirectory));
+    }
     let mut stream_bytes = 0u64;
     for filename in [
         VOD_ARCHIVE_FILENAME,
@@ -786,23 +790,7 @@ pub fn build_dash_segment_base_mpd(
         1_000_000
     };
     let content_protections = cenc
-        .map(|meta| {
-            let mut cps = vec![ContentProtection {
-                scheme_id_uri: "urn:mpeg:dash:mp4protection:2011".to_owned(),
-                value: Some(meta.init.scheme.dash_value_str().to_owned()),
-                default_kid: Some(format_kid_uuid(&meta.init.kid)),
-                pssh: None,
-            }];
-            for pssh in &meta.init.pssh_boxes {
-                cps.push(ContentProtection {
-                    scheme_id_uri: "urn:uuid:1077efec-c0b2-4d02-ace3-3c1e52e2fb4b".to_owned(),
-                    value: None,
-                    default_kid: None,
-                    pssh: Some(base64::engine::general_purpose::STANDARD.encode(pssh)),
-                });
-            }
-            cps
-        })
+        .map(|meta| super::cmaf_packager::dash_content_protections(&meta.init))
         .unwrap_or_default();
     let content_type = if mime_type.starts_with("audio/") {
         ContentType::Audio
@@ -1009,6 +997,7 @@ async fn rollback_committed(mut committed: Vec<(PathBuf, Option<PathBuf>)>) {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use base64::Engine as _;
     use mp4_adapter::cenc::{CencInitMetadata, CencScheme, common_pssh};
     use mp4_adapter::vod::VodSegmentRange;
     use mp4_formats::{fourcc::FourCC, header::encode_box};
@@ -1022,13 +1011,15 @@ mod tests {
             byte_offset: 100,
             byte_len: 500,
         }];
-        let pssh = encode_box(FourCC::PSSH, &common_pssh(&[[0xAA; 16]])).unwrap();
+        let common = common_pssh(&[[0xAA; 16]]);
+        let mut other = common.clone();
+        other.system_id = *Uuid::parse_str("00112233-4455-4677-8899-aabbccddeeff")
+            .unwrap()
+            .as_bytes();
+        other.data = tokio_util::bytes::Bytes::from_static(b"test system");
+        let headers = [common, other];
         let cenc = VodCencInfo {
-            init: CencInitMetadata {
-                scheme: CencScheme::Cenc,
-                kid: [0xAA; 16],
-                pssh_boxes: vec![pssh],
-            },
+            init: CencInitMetadata::try_new(CencScheme::Cenc, [0xAA; 16], &headers).unwrap(),
             constant_iv: None,
         };
 
@@ -1074,6 +1065,25 @@ mod tests {
         assert!(mpd.contains("archive.cmfv?a=1&amp;b=&lt;tag&gt;"));
         assert!(mpd.contains("ContentProtection"));
         let parsed = dash_formats::parser::parse_mpd(&mpd).unwrap();
+        let descriptors = &parsed.periods[0].adaptation_sets[0].content_protections;
+        assert_eq!(descriptors.len(), 3);
+        assert_eq!(
+            descriptors[0].scheme_id_uri,
+            "urn:mpeg:dash:mp4protection:2011"
+        );
+        for (descriptor, header) in descriptors[1..].iter().zip(&headers) {
+            assert_eq!(
+                descriptor.scheme_id_uri,
+                format!("urn:uuid:{}", Uuid::from_bytes(header.system_id))
+            );
+            let bytes = base64::engine::general_purpose::STANDARD
+                .decode(descriptor.pssh.as_deref().unwrap())
+                .unwrap();
+            assert_eq!(
+                bytes.as_slice(),
+                encode_box(FourCC::PSSH, header).unwrap().as_ref()
+            );
+        }
         assert_eq!(
             parsed.periods[0].adaptation_sets[0].representations[0]
                 .base_url
@@ -1296,7 +1306,10 @@ mod tests {
         let extra = big_mgr.reserve_for_stream(&sid_keep, 200).unwrap();
         assert_eq!(extra, 77);
         assert_eq!(big_mgr.used_bytes(), expected_after_rm + 200);
-        // `missing_dir/archive.cmfv` yields ENOTDIR on Unix, exercising the Err branch of stream_disk_bytes.
+        assert_eq!(
+            stream_disk_bytes(&missing_dir).unwrap_err().kind(),
+            io::ErrorKind::NotADirectory
+        );
         big_mgr.reconcile_failed_finalize(&missing_dir, &sid_keep, extra, true);
         assert_eq!(big_mgr.used_bytes(), expected_after_rm + 123);
         assert_eq!(

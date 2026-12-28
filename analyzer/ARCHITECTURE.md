@@ -212,10 +212,10 @@ flowchart TD
    packet, header phase and granule clock. A chain starts a new track.
    Inspection and playback gather only that packet's original byte ranges,
    even when other streams occupy intervening pages.
-   MP4 and Matroska preserve ProRes and E-AC-3 as file track descriptions.
-   The [MP4 writer](inputs/src/export/mp4.rs) checks whether it can reproduce
-   each selected entry before writing a clip. These local descriptions do not
-   extend the server transport registry.
+   MP4 and Matroska preserve ProRes and E-AC-3 track descriptions. The
+   [MP4 writer](inputs/src/export/mp4.rs) checks each selected entry before
+   writing a clip. ProRes remains file-only. An E-AC-3 track needs a usable
+   configuration and complete access units accepted by the MP4 adapter.
 2. **Publish.** [`SessionBuilder`](inputs/src/builder.rs) consumes a recording with `finish` or
    publishes successive live revisions with `snapshot_appended`. [`StreamDoctor`](inputs/src/doctor.rs)
    checks frames and packets. The builder links issues to the related entities and builds or
@@ -305,7 +305,10 @@ configuration. A citation alone says nothing about which checks ran.
   of the incomplete unit.
 - **RTP receive decisions.** A tap unit identifies the observed input, including
   an RTX packet before decapsulation. The reorder owner records admission,
-  late arrivals and duplicates. A sequence gap or a repaired detector entry
+  late arrivals and duplicates. Rejected auxiliary traffic (padding,
+  repairs and telephone events) has its own admission result. It cannot
+  replace the primary source or advance the sequence high-water mark.
+  A sequence gap or a repaired detector entry
   carries no guarantee of frame assembly. Only contributors retained by the
   depacketizer establish packet-to-frame links. Late links are published in
   a new snapshot. Unknown contributors never share a timestamp-based guess.
@@ -989,6 +992,14 @@ existing [sample-span and PCM path](runtime/src/context.rs). Its packet boundari
 gaps and channel measurements have different semantics from video prediction.
 
 ## Live snapshots and incremental updates
+
+[`LiveSource`](core/src/capture.rs) records the protocol, transport and
+optional container at capture admission. Each snapshot carries that identity
+in `summary.live_source`, including when no file format applies or capture
+stops early. The CLI, TUI and desktop workbench use the same source label.
+For example, a MoQ capture distinguishes native QUIC and WebTransport even
+when `summary.format` is unknown. The transport field describes the selected
+capture path. The negotiated ICE pair is a separate session observation.
 
 [`LiveCaptureHandle`](live/src/capture.rs) receives transport taps and media frames in one
 bounded inbox. `snapshot_if_changed` drains pending inputs into the

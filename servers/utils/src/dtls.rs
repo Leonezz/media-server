@@ -155,58 +155,19 @@ impl ServerDtlsSession {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::tls::{CertificateSource, ServerTlsConfig};
+    use crate::tls::{CertificateSource, ServerTlsConfig, rsa_fixture::RsaFixture};
     use yams_diagnostics::Diagnostic;
-
-    fn generate_rsa_pem_pair() -> (Vec<u8>, Vec<u8>) {
-        let dir = std::env::temp_dir().join(format!("yams-dtls-rsa-{}", uuid::Uuid::now_v7()));
-        std::fs::create_dir_all(&dir).unwrap();
-        let cert_path = dir.join("cert.pem");
-        let key_path = dir.join("key.pem");
-        let status = std::process::Command::new("openssl")
-            .args([
-                "req",
-                "-x509",
-                "-newkey",
-                "rsa:2048",
-                "-nodes",
-                "-keyout",
-                key_path.to_str().unwrap(),
-                "-out",
-                cert_path.to_str().unwrap(),
-                "-subj",
-                "/CN=localhost",
-                "-days",
-                "1",
-            ])
-            .stdout(std::process::Stdio::null())
-            .stderr(std::process::Stdio::null())
-            .status()
-            .expect("openssl required for RSA-2048 DTLS validation test");
-        assert!(status.success(), "openssl RSA generation failed");
-        let cert = std::fs::read(&cert_path).unwrap();
-        let key = std::fs::read(&key_path).unwrap();
-        let _ = std::fs::remove_dir_all(&dir);
-        (cert, key)
-    }
 
     #[tokio::test]
     async fn rsa_key_succeeds_for_tcp_tls_but_fails_fast_for_dtls_without_leaking_key() {
-        let (cert_pem, key_pem) = generate_rsa_pem_pair();
-
         // TCP TLS accepts RSA-2048.
-        let dir = std::env::temp_dir().join(format!("yams-tls-rsa-{}", uuid::Uuid::now_v7()));
-        std::fs::create_dir_all(&dir).unwrap();
-        let cert_path = dir.join("cert.pem");
-        let key_path = dir.join("key.pem");
-        std::fs::write(&cert_path, &cert_pem).unwrap();
-        std::fs::write(&key_path, &key_pem).unwrap();
+        let rsa = RsaFixture::new();
         let tcp_res = ServerTlsConfig::new(
-            CertificateSource::try_from((Some(cert_path), Some(key_path))).unwrap(),
+            CertificateSource::try_from((Some(rsa.cert.clone()), Some(rsa.key.clone()))).unwrap(),
         )
         .prepare()
         .await;
-        let _ = std::fs::remove_dir_all(&dir);
+        drop(rsa);
         let rsa_acceptor = tcp_res.expect("TCP TLS must keep accepting RSA-2048 keys");
 
         // DTLS rejects RSA-2048 cleanly without panicking or leaking key bytes.

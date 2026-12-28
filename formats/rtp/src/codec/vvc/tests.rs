@@ -874,6 +874,28 @@ fn cancelled_built_sample_does_not_establish_a_new_suffix_aps() {
 }
 
 #[test]
+fn padding_preserves_vvc_reassembly_and_prefix_continuity_across_wrap() {
+    let tx = VvcPacketizer::default();
+    let mut rx = RtpVvcSequencer::new_passthru(None);
+    let mut h = header();
+    for picture in vtm_pictures().into_iter().take(2) {
+        let packets = tx.packetize(&h, 96, &picture.clone().into_nals()).unwrap();
+        for mut packet in packets {
+            packet.header.sequence_number = h.sequence_number;
+            rx.enqueue(packet).unwrap();
+            h.sequence_number = h.sequence_number.wrapping_add(1);
+            // Neither another SSRC nor a future sequence fills this slot.
+            rx.account_non_media(h.ssrc + 1, h.sequence_number);
+            rx.account_non_media(h.ssrc, h.sequence_number.wrapping_add(1));
+            rx.account_non_media(h.ssrc, h.sequence_number);
+            h.sequence_number = h.sequence_number.wrapping_add(1);
+        }
+        assert_eq!(dump_picture(&mut rx).unit.as_ref(), &picture);
+        h.timestamp += 3000;
+    }
+}
+
+#[test]
 fn lost_prefix_across_a_marker_requires_a_self_contained_refresh() {
     let mut pictures = vtm_pictures();
     let first = pictures.remove(0);
@@ -888,6 +910,8 @@ fn lost_prefix_across_a_marker_requires_a_self_contained_refresh() {
     assert_eq!(packets.len(), 1);
     rx.enqueue(packets.pop().unwrap()).unwrap();
     assert_eq!(dump_picture(&mut rx).unit.as_ref(), &first);
+    rx.account_non_media(h.ssrc + 1, 2);
+    rx.account_non_media(h.ssrc, 3);
     // Packet 2 could have contained an AUD and a replacement prefix APS.
     // Packet 3 is itself a syntactically complete TRAIL + suffix SEI AP.
     for seq in [3, 4] {

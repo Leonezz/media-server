@@ -1,4 +1,5 @@
 use std::{
+    future::poll_fn,
     net::SocketAddr,
     pin::Pin,
     task::{Context, Poll},
@@ -8,7 +9,7 @@ use std::{
 use tokio::{
     io::{AsyncRead, AsyncWrite, ReadBuf},
     net::{TcpStream, lookup_host},
-    time::timeout_at,
+    time::sleep_until,
 };
 
 use crate::{
@@ -77,7 +78,7 @@ impl<'a> Dialer<'a> {
         let tcp = stage(
             deadline,
             DialStage::Connect,
-            TcpStream::connect(addresses.as_slice()),
+            connect_candidates(&addresses, TcpStream::connect),
         )
         .await?;
         let (local_addr, peer_addr) = stage(deadline, DialStage::Configure, async {
@@ -114,6 +115,97 @@ impl<'a> Dialer<'a> {
         })
     }
 }
+
+// RFC 8305 §§4–5. Retain the resolver's first choice and each family's
+// relative order. Only TCP establishment is raced. TLS, taps, credentials
+// and protocol messages belong exclusively to the winning socket.
+const CONNECTION_ATTEMPT_DELAY: Duration = Duration::from_millis(250);
+const MINIMUM_ATTEMPT_DELAY: Duration = Duration::from_millis(100);
+const MAX_PENDING_CONNECTS: usize = 4;
+
+fn interleaved(addresses: &[SocketAddr]) -> impl Iterator<Item = SocketAddr> + '_ {
+    let family = |ipv6| {
+        let mut seen = std::collections::HashSet::new();
+        addresses
+            .iter()
+            .copied()
+            .filter(move |addr| addr.is_ipv6() == ipv6 && seen.insert(*addr))
+    };
+    let mut v4 = family(false);
+    let mut v6 = family(true);
+    let mut prefer_v6 = addresses.first().is_some_and(SocketAddr::is_ipv6);
+    std::iter::from_fn(move || {
+        let next = if prefer_v6 {
+            v6.next().or_else(|| v4.next())
+        } else {
+            v4.next().or_else(|| v6.next())
+        };
+        prefer_v6 = !prefer_v6;
+        next
+    })
+}
+
+async fn connect_candidates<T, F: Future<Output = std::io::Result<T>>>(
+    addresses: &[SocketAddr],
+    mut dial: impl FnMut(SocketAddr) -> F,
+) -> std::io::Result<T> {
+    if let [addr] = addresses {
+        return dial(*addr).await;
+    }
+    let mut candidates = interleaved(addresses).peekable();
+    let Some(first) = candidates.next() else {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            "no addresses resolved",
+        ));
+    };
+    let mut pending = Vec::with_capacity(MAX_PENDING_CONNECTS);
+    let mut started = tokio::time::Instant::now();
+    pending.push((first, Box::pin(dial(first))));
+    let mut delay = CONNECTION_ATTEMPT_DELAY;
+    loop {
+        let next = started + delay;
+        let can_start = candidates.peek().is_some();
+        tokio::select! {
+            biased;
+            // Poll at most four sockets in launch order. A ready socket wins
+            // over the next launch tick, even after a delayed wake-up.
+            (index, result) = poll_fn(|cx| {
+                for (index, (_, socket)) in pending.iter_mut().enumerate() {
+                    if let Poll::Ready(result) = socket.as_mut().poll(cx) {
+                        return Poll::Ready((index, result));
+                    }
+                }
+                Poll::Pending
+            }), if !pending.is_empty() => {
+                drop(pending.remove(index));
+                match result {
+                    Ok(socket) => return Ok(socket),
+                    Err(error) if pending.is_empty() && !can_start => return Err(error),
+                    Err(_) => delay = MINIMUM_ATTEMPT_DELAY,
+                }
+            },
+            () = sleep_until(next), if can_start => {
+                if let Some(addr) = candidates.next() {
+                    if pending.len() == MAX_PENDING_CONNECTS {
+                        // Local resource policy. Keep the oldest live attempt
+                        // of each family, rotating the oldest additional one
+                        // only when a new address is due. An unresponsive
+                        // prefix must not monopolize the entire dial deadline.
+                        let victim = pending.iter().enumerate().position(|(i, (peer, _))| {
+                            pending[..i].iter().any(|(earlier, _)| earlier.is_ipv6() == peer.is_ipv6())
+                        }).expect("four pending attempts must include a repeated address family");
+                        drop(pending.remove(victim));
+                    }
+                    started = tokio::time::Instant::now();
+                    pending.push((addr, Box::pin(dial(addr))));
+                    delay = CONNECTION_ATTEMPT_DELAY;
+                }
+            }
+        }
+    }
+}
+
 async fn stage<T, E: Into<NetworkError>>(
     deadline: tokio::time::Instant,
     stage: DialStage,
@@ -122,13 +214,16 @@ async fn stage<T, E: Into<NetworkError>>(
     if deadline <= tokio::time::Instant::now() {
         return Err(NetworkError::DialTimeout(stage));
     }
-    timeout_at(deadline, operation)
-        .await
-        .map_err(|_| NetworkError::DialTimeout(stage))?
-        .map_err(|source| NetworkError::Dial {
+    // On a late wake-up an expired deadline takes precedence over launching
+    // another candidate, including when both timers expired in the same tick.
+    tokio::select! {
+        biased;
+        () = sleep_until(deadline) => Err(NetworkError::DialTimeout(stage)),
+        result = operation => result.map_err(|source| NetworkError::Dial {
             stage,
             source: Box::new(source.into()),
-        })
+        }),
+    }
 }
 
 impl AsyncRead for TransportStream {
@@ -241,6 +336,208 @@ mod tests {
     use crate::tap::{MemoryTap, NoopTap};
     use tokio::net::TcpListener;
 
+    #[test]
+    fn first_choice_and_per_family_order_survive_interleaving_and_duplicates() {
+        let v4 = |port| SocketAddr::from(([127, 0, 0, 1], port));
+        let v6 = |port| SocketAddr::from((std::net::Ipv6Addr::LOCALHOST, port));
+        assert_eq!(
+            interleaved(&[v6(1), v6(1), v6(2), v4(3), v4(4), v4(5)]).collect::<Vec<_>>(),
+            [v6(1), v4(3), v6(2), v4(4), v4(5)]
+        );
+        assert_eq!(
+            interleaved(&[v4(1), v4(2), v6(3)]).collect::<Vec<_>>(),
+            [v4(1), v6(3), v4(2)]
+        );
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn stalled_first_family_does_not_consume_the_entire_connection_deadline() {
+        let first = SocketAddr::from((std::net::Ipv6Addr::LOCALHOST, 8000));
+        let second = SocketAddr::from(([127, 0, 0, 1], 8000));
+        let start = tokio::time::Instant::now();
+        let (lost, closed) = tokio::sync::oneshot::channel::<()>();
+        let mut guard = Some(lost);
+        let connect = |addr| {
+            let guard = guard.take();
+            async move {
+                if addr == first {
+                    let _guard = guard;
+                    std::future::pending::<()>().await;
+                }
+                Ok(addr)
+            }
+        };
+        let socket = stage(
+            start + Duration::from_secs(1),
+            DialStage::Connect,
+            connect_candidates(&[first, second], connect),
+        )
+        .await
+        .unwrap();
+        assert_eq!(socket, second);
+        assert_eq!(start.elapsed(), CONNECTION_ATTEMPT_DELAY);
+        assert!(
+            closed.await.is_err(),
+            "losing socket should have been dropped"
+        );
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn failure_accelerates_the_next_attempt_without_a_burst_or_a_new_budget() {
+        let start = tokio::time::Instant::now();
+        let candidates = [1, 2, 3].map(|port| SocketAddr::from(([127, 0, 0, 1], port)));
+        let attempts = std::cell::Cell::new(0);
+        let connect = |addr: SocketAddr| {
+            attempts.set(attempts.get() + 1);
+            async move {
+                if addr.port() > 1 {
+                    std::future::pending::<()>().await;
+                }
+                Err::<(), _>(std::io::Error::from(std::io::ErrorKind::ConnectionRefused))
+            }
+        };
+        let deadline = start + MINIMUM_ATTEMPT_DELAY + CONNECTION_ATTEMPT_DELAY;
+        let result = stage(
+            deadline,
+            DialStage::Connect,
+            connect_candidates(&candidates, connect),
+        )
+        .await;
+        assert!(matches!(
+            result,
+            Err(NetworkError::DialTimeout(DialStage::Connect))
+        ));
+        assert_eq!(attempts.get(), 2, "no new SYN at the original deadline");
+        assert_eq!(tokio::time::Instant::now(), deadline);
+    }
+
+    /// Two IPv6 and three IPv4 records. Only the fifth is bound in the
+    /// multi-interface case; a slow preferred family can still win instead.
+    #[tokio::test(start_paused = true)]
+    async fn a_full_dial_window_advances_and_preserves_both_family_leaders() {
+        let v4 = |port| SocketAddr::from(([127, 0, 0, 1], port));
+        let v6 = |port| SocketAddr::from((std::net::Ipv6Addr::LOCALHOST, port));
+        let addresses = [v6(1), v6(3), v4(2), v4(4), v4(5)];
+        for winner in [5, 1, 2] {
+            let start = tokio::time::Instant::now();
+            let live = std::rc::Rc::new(());
+            let started = std::cell::RefCell::new(Vec::new());
+            let dial = |addr: SocketAddr| {
+                let guard = live.clone();
+                assert!(std::rc::Rc::strong_count(&live) - 1 <= MAX_PENDING_CONNECTS);
+                started.borrow_mut().push(addr.port());
+                async move {
+                    let _open = guard;
+                    if addr.port() != winner {
+                        return std::future::pending().await;
+                    }
+                    if winner != 5 {
+                        sleep_until(start + Duration::from_millis(1400)).await;
+                    }
+                    Ok(addr.port())
+                }
+            };
+            let socket = stage(
+                start + Duration::from_millis(1500),
+                DialStage::Connect,
+                connect_candidates(&addresses, dial),
+            )
+            .await
+            .unwrap();
+            assert_eq!(socket, winner);
+            assert_eq!(*started.borrow(), [1, 2, 3, 4, 5]);
+            assert_eq!(std::rc::Rc::strong_count(&live), 1, "retained socket");
+            if winner == 5 {
+                assert_eq!(start.elapsed(), CONNECTION_ATTEMPT_DELAY * 4);
+            }
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn two_dials_share_a_deadline_when_only_the_fifth_address_is_reachable() {
+        let start = tokio::time::Instant::now();
+        let deadline = start + Duration::from_secs(3);
+        let addresses = [1, 2, 3, 4, 5].map(|port| SocketAddr::from(([127, 0, 0, 1], port)));
+        for _ in 0..2 {
+            let dial = |addr: SocketAddr| async move {
+                if addr.port() < 5 {
+                    tokio::time::sleep(Duration::from_secs(2)).await;
+                    return Err(std::io::ErrorKind::ConnectionRefused.into());
+                }
+                Ok(addr)
+            };
+            let winner = stage(
+                deadline,
+                DialStage::Connect,
+                connect_candidates(&addresses, dial),
+            )
+            .await
+            .unwrap();
+            assert_eq!(winner, addresses[4]);
+        }
+        assert_eq!(start.elapsed(), CONNECTION_ATTEMPT_DELAY * 8);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn pending_candidates_are_bounded_and_the_last_error_retains_its_stage() {
+        let addresses: Vec<_> = (1..=12)
+            .map(|port| SocketAddr::from(([127, 0, 0, 1], port)))
+            .collect();
+        let attempts = std::cell::Cell::new(0);
+        let live = std::rc::Rc::new(());
+        let start = tokio::time::Instant::now();
+        let result = stage(
+            start + Duration::from_secs(10),
+            DialStage::Connect,
+            connect_candidates(&addresses, |_| {
+                attempts.set(attempts.get() + 1);
+                let guard = live.clone();
+                assert!(std::rc::Rc::strong_count(&live) - 1 <= MAX_PENDING_CONNECTS);
+                async move {
+                    let _open = guard;
+                    std::future::pending::<std::io::Result<()>>().await
+                }
+            }),
+        )
+        .await;
+        assert!(matches!(
+            result,
+            Err(NetworkError::DialTimeout(DialStage::Connect))
+        ));
+        assert_eq!(attempts.get(), addresses.len());
+        assert_eq!(
+            std::rc::Rc::strong_count(&live),
+            1,
+            "timed out with a retained socket"
+        );
+        let result = stage(
+            tokio::time::Instant::now() + Duration::from_secs(5),
+            DialStage::Connect,
+            connect_candidates(&addresses, |addr| async move {
+                Err::<(), _>(std::io::Error::from(if addr.port() == 12 {
+                    std::io::ErrorKind::ConnectionRefused
+                } else {
+                    std::io::ErrorKind::AddrNotAvailable
+                }))
+            }),
+        )
+        .await
+        .unwrap_err();
+        assert!(matches!(
+            result,
+            NetworkError::Dial {
+                stage: DialStage::Connect,
+                ..
+            }
+        ));
+        assert_eq!(
+            yams_diagnostics::find_source::<std::io::Error>(&result)
+                .unwrap()
+                .kind(),
+            std::io::ErrorKind::ConnectionRefused
+        );
+    }
+
     #[tokio::test(start_paused = true)]
     async fn setup_and_engine_timers_are_ordered_by_deadline_even_after_a_late_wakeup() {
         let start = tokio::time::Instant::now().into_std();
@@ -261,7 +558,7 @@ mod tests {
     async fn deadline_includes_the_handshake_and_tap_follows_connect() {
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let peer = listener.local_addr().unwrap();
-        let tls = ClientTlsConfig::default();
+        let tls = crate::tls::test_support::unrelated_root();
         let mut tap = MemoryTap::new();
         // Wait for actual TLS traffic before advancing the clock. A short
         // wall-clock timeout could expire before connect on a busy runner,

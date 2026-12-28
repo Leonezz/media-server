@@ -7,7 +7,6 @@ use std::{
 use media_core::MediaFrame;
 use mp4_adapter::{
     Mp4FileKind,
-    errors::Mp4AdapterError,
     mux::{Fmp4MuxConfig, Fmp4Muxer, Mp4MuxStats, Mp4Muxer},
 };
 use tokio::sync::mpsc;
@@ -19,7 +18,10 @@ use crate::{
     pipeline::{MediaSinkHandle, SinkCompletion, SinkKind, SinkReport},
 };
 
-use super::recording::spawn_recording;
+mod start;
+
+use super::recording::{TrackSelection, spawn_recording};
+use start::{RecordingInput, RecordingStats};
 
 /// Resolve the output container format from `target` (`"-"` or file path) and optional explicit `--out-format`.
 pub fn detect_output_format(
@@ -64,49 +66,50 @@ pub fn detect_output_format(
     )
 }
 
-fn write_frames(
-    mut rx: mpsc::Receiver<MediaFrame>,
-    mut write: impl FnMut(&MediaFrame) -> mp4_adapter::errors::Mp4AdapterResult<()>,
-) -> ClientResult<u64> {
-    let mut count = 0;
-    while let Some(frame) = rx.blocking_recv() {
-        write(&frame)?;
-        if matches!(frame, MediaFrame::Video { .. } | MediaFrame::Audio { .. }) {
-            count += 1;
-        }
-    }
-    Ok(count)
-}
-
 fn finish(
     kind: &str,
-    frames_consumed: u64,
+    recording: RecordingStats,
     cancel: &CancellationToken,
     finalize: impl FnOnce() -> mp4_adapter::errors::Mp4AdapterResult<Mp4MuxStats>,
 ) -> ClientResult<SinkReport> {
-    let stats = if frames_consumed != 0 {
+    let stats = if recording.frames != 0 {
         finalize()?
     } else if cancel.is_cancelled() {
         Mp4MuxStats::default()
     } else {
-        return Err(Mp4AdapterError::NoSupportedTracks.into());
+        return Err(ClientError::EmptyRecording);
     };
+    let mut detail = serde_json::json!({
+        "video_samples": stats.video_frames,
+        "audio_samples": stats.audio_frames,
+        "first_video_pts_ns": recording.first_video_pts_ns,
+        "skipped_video_samples": recording.skipped_video,
+        "skipped_audio_samples": recording.skipped_audio,
+        "unreferenced_video_config": recording.unreferenced_video_config,
+    });
+    if let Some(tracks) = recording.negotiated {
+        detail["negotiated_tracks"] = serde_json::json!({
+            "audio": tracks.audio,
+            "video": tracks.video,
+        });
+        detail["partial"] = ((tracks.audio && stats.audio_frames == 0)
+            || (tracks.video && stats.video_frames == 0))
+            .into();
+    }
+    if kind != "mp4-file" {
+        detail["fragments_written"] = stats.fragments_written.into();
+    }
     Ok(SinkReport {
         kind: kind.into(),
-        frames_consumed,
+        frames_consumed: stats.video_frames + stats.audio_frames,
         bytes_sent: stats.bytes_written,
-        detail: (kind != "mp4-file")
-            .then(|| serde_json::json!({ "fragments_written": stats.fragments_written })),
+        detail: Some(detail),
         ..Default::default()
     })
 }
 
 pub fn spawn_mp4_file_sink(path: PathBuf, cancel: CancellationToken) -> MediaSinkHandle {
-    spawn_recording(path, cancel, move |stage, rx, stop| {
-        let mut muxer = Mp4Muxer::new(stage.writer()?);
-        let frames = write_frames(rx, |frame| muxer.write_frame(frame))?;
-        finish("mp4-file", frames, &stop, || muxer.finish())
-    })
+    spawn_movie_sink(path, FileOutputFormat::Mp4, cancel, None)
 }
 
 fn write_fmp4(
@@ -114,16 +117,39 @@ fn write_fmp4(
     rx: mpsc::Receiver<MediaFrame>,
     cancel: &CancellationToken,
     kind: &str,
+    selection: TrackSelection,
 ) -> ClientResult<SinkReport> {
+    let input = RecordingInput::open(rx, selection);
     let mut muxer = Fmp4Muxer::new(writer, Fmp4MuxConfig::default());
-    let frames = write_frames(rx, |frame| muxer.write_frame(frame))?;
+    if input.tracks.is_some_and(|t| t.audio) {
+        muxer = muxer.with_expected_audio();
+    }
+    let frames = input.write_frames(cancel, |frame| muxer.write_frame(frame))?;
     finish(kind, frames, cancel, || muxer.finish())
 }
 
 pub fn spawn_fmp4_sink(path: PathBuf, cancel: CancellationToken) -> MediaSinkHandle {
+    spawn_movie_sink(path, FileOutputFormat::Fmp4, cancel, None)
+}
+
+pub(super) fn spawn_movie_sink(
+    path: PathBuf,
+    format: FileOutputFormat,
+    cancel: CancellationToken,
+    selection: TrackSelection,
+) -> MediaSinkHandle {
+    if format == FileOutputFormat::Mp4 {
+        return spawn_recording(path, cancel, move |stage, rx, stop| {
+            let mut muxer = Mp4Muxer::new(stage.writer()?);
+            let frames = RecordingInput::open(rx, selection)
+                .write_frames(&stop, |frame| muxer.write_frame(frame))?;
+            finish("mp4-file", frames, &stop, || muxer.finish())
+        });
+    }
+    debug_assert_eq!(format, FileOutputFormat::Fmp4);
     if path != Path::new("-") {
         return spawn_recording(path, cancel, move |stage, rx, stop| {
-            write_fmp4(stage.writer()?, rx, &stop, "fmp4-file")
+            write_fmp4(stage.writer()?, rx, &stop, "fmp4-file", selection)
         });
     }
     let (tx, rx) = mpsc::channel(128);
@@ -132,7 +158,7 @@ pub fn spawn_fmp4_sink(path: PathBuf, cancel: CancellationToken) -> MediaSinkHan
     let task = tokio::task::spawn_blocking(move || {
         let started = Instant::now();
         let mut stdout = BufWriter::new(io::stdout().lock());
-        let mut report = write_fmp4(&mut stdout, rx, &worker_stop, "fmp4-stdout")?;
+        let mut report = write_fmp4(&mut stdout, rx, &worker_stop, "fmp4-stdout", selection)?;
         stdout.flush()?;
         report.target = Some("-".into());
         report.elapsed_ms = started.elapsed().as_millis() as u64;
@@ -394,8 +420,8 @@ mod tests {
                     input: file_path.display().to_string(),
                     loop_input: false,
                     pace: PaceMode::Asap,
-                    video_track_id: None,
-                    audio_track_id: None,
+                    video_track: None,
+                    audio_track: None,
                     cenc_keys: Default::default(),
                     include_subtitles: false,
                 },

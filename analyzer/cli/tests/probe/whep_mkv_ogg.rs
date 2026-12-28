@@ -1,128 +1,110 @@
 use std::process::Command;
 
-use super::report;
-
-fn ffmpeg_available() -> bool {
-    Command::new("ffmpeg")
-        .arg("-version")
-        .output()
-        .is_ok_and(|out| out.status.success())
-}
-
-fn run_ffmpeg(args: &[&str]) {
-    let out = Command::new("ffmpeg")
-        .args(["-hide_banner", "-loglevel", "error", "-y"])
-        .args(args)
-        .output()
-        .expect("spawn ffmpeg");
-    assert!(
-        out.status.success(),
-        "ffmpeg failed: {}",
-        String::from_utf8_lossy(&out.stderr)
-    );
-}
+use super::FfmpegFixtures;
 
 #[test]
+#[ignore = "requires FFmpeg with lavfi, libx264, libvpx, libvpx-vp9 and libopus"]
 fn probe_diagnoses_and_decodes_ffmpeg_mkv_webm_and_ogg() {
-    if !ffmpeg_available() {
-        return;
-    }
-    let dir = tempfile::tempdir().unwrap();
-    let mkv = dir.path().join("sample.mkv");
-    let mkv_bframes = dir.path().join("bframes.mkv");
-    let webm = dir.path().join("sample.webm");
-    let webm_vp9 = dir.path().join("sample_vp9.webm");
-    let ogg = dir.path().join("sample.ogg");
-
-    run_ffmpeg(&[
-        "-f",
-        "lavfi",
-        "-i",
-        "testsrc=size=160x120:rate=25:duration=0.4",
-        "-f",
-        "lavfi",
-        "-i",
-        "sine=frequency=440:sample_rate=48000:duration=0.4",
-        "-c:v",
-        "libx264",
-        "-pix_fmt",
-        "yuv420p",
-        "-profile:v",
-        "baseline",
-        "-g",
-        "10",
-        "-c:a",
-        "libopus",
-        "-ac",
-        "2",
-        mkv.to_str().unwrap(),
-    ]);
+    let fixtures = FfmpegFixtures::new();
+    let mkv = fixtures.generate(
+        "sample.mkv",
+        &[
+            "-f",
+            "lavfi",
+            "-i",
+            "testsrc=size=160x120:rate=25:duration=0.4",
+            "-f",
+            "lavfi",
+            "-i",
+            "sine=frequency=440:sample_rate=48000:duration=0.4",
+            "-c:v",
+            "libx264",
+            "-pix_fmt",
+            "yuv420p",
+            "-profile:v",
+            "baseline",
+            "-g",
+            "10",
+            "-c:a",
+            "libopus",
+            "-ac",
+            "2",
+        ],
+    );
     // B-frame H.264 MKV (Main profile, -bf 2) must NOT trigger false DTS_ROLLBACK errors.
-    run_ffmpeg(&[
-        "-f",
-        "lavfi",
-        "-i",
-        "testsrc=size=160x120:rate=25:duration=0.6",
-        "-c:v",
-        "libx264",
-        "-pix_fmt",
-        "yuv420p",
-        "-bf",
-        "2",
-        "-g",
-        "10",
-        mkv_bframes.to_str().unwrap(),
-    ]);
-    run_ffmpeg(&[
-        "-f",
-        "lavfi",
-        "-i",
-        "testsrc=size=160x120:rate=25:duration=0.4",
-        "-f",
-        "lavfi",
-        "-i",
-        "sine=frequency=440:sample_rate=48000:duration=0.4",
-        "-c:v",
-        "libvpx",
-        "-b:v",
-        "200k",
-        "-c:a",
-        "libopus",
-        "-ac",
-        "2",
-        webm.to_str().unwrap(),
-    ]);
-    run_ffmpeg(&[
-        "-f",
-        "lavfi",
-        "-i",
-        "testsrc=size=160x120:rate=25:duration=0.4",
-        "-c:v",
-        "libvpx-vp9",
-        "-b:v",
-        "200k",
-        webm_vp9.to_str().unwrap(),
-    ]);
-    run_ffmpeg(&[
-        "-f",
-        "lavfi",
-        "-i",
-        "sine=frequency=440:sample_rate=48000:duration=0.4",
-        "-c:a",
-        "libopus",
-        "-ac",
-        "2",
-        ogg.to_str().unwrap(),
-    ]);
+    let mkv_bframes = fixtures.generate(
+        "bframes.mkv",
+        &[
+            "-f",
+            "lavfi",
+            "-i",
+            "testsrc=size=160x120:rate=25:duration=0.6",
+            "-c:v",
+            "libx264",
+            "-pix_fmt",
+            "yuv420p",
+            "-bf",
+            "2",
+            "-g",
+            "10",
+        ],
+    );
+    let webm = fixtures.generate(
+        "sample.webm",
+        &[
+            "-f",
+            "lavfi",
+            "-i",
+            "testsrc=size=160x120:rate=25:duration=0.4",
+            "-f",
+            "lavfi",
+            "-i",
+            "sine=frequency=440:sample_rate=48000:duration=0.4",
+            "-c:v",
+            "libvpx",
+            "-b:v",
+            "200k",
+            "-c:a",
+            "libopus",
+            "-ac",
+            "2",
+        ],
+    );
+    let webm_vp9 = fixtures.generate(
+        "sample_vp9.webm",
+        &[
+            "-f",
+            "lavfi",
+            "-i",
+            "testsrc=size=160x120:rate=25:duration=0.4",
+            "-c:v",
+            "libvpx-vp9",
+            "-b:v",
+            "200k",
+        ],
+    );
+    let ogg = fixtures.generate(
+        "sample.ogg",
+        &[
+            "-f",
+            "lavfi",
+            "-i",
+            "sine=frequency=440:sample_rate=48000:duration=0.4",
+            "-c:a",
+            "libopus",
+            "-ac",
+            "2",
+        ],
+    );
 
     for (path, expected_format) in [
-        (&mkv, "Matroska"),
-        (&mkv_bframes, "Matroska"),
-        (&webm, "Matroska"),
-        (&webm_vp9, "Matroska"),
-        (&ogg, "Ogg"),
+        (mkv, "Matroska"),
+        (mkv_bframes, "Matroska"),
+        (webm, "Matroska"),
+        (webm_vp9, "Matroska"),
+        (ogg, "Ogg"),
     ] {
-        let info = report(&["info", path.to_str().unwrap()]);
+        let info = fixtures.report(&["info", path]);
         assert_eq!(
             info["source"]["format"].as_str(),
             Some(expected_format),
@@ -130,13 +112,7 @@ fn probe_diagnoses_and_decodes_ffmpeg_mkv_webm_and_ogg() {
         );
         #[cfg(feature = "deep-analysis")]
         {
-            let doctor = report(&[
-                "doctor",
-                path.to_str().unwrap(),
-                "--decode",
-                "--fail-on",
-                "error",
-            ]);
+            let doctor = fixtures.report(&["doctor", path, "--decode", "--fail-on", "error"]);
             assert_eq!(
                 doctor["summary"]["error_count"].as_u64(),
                 Some(0),
@@ -145,7 +121,7 @@ fn probe_diagnoses_and_decodes_ffmpeg_mkv_webm_and_ogg() {
         }
         #[cfg(not(feature = "deep-analysis"))]
         {
-            let doctor = report(&["doctor", path.to_str().unwrap(), "--fail-on", "error"]);
+            let doctor = fixtures.report(&["doctor", path, "--fail-on", "error"]);
             assert_eq!(
                 doctor["summary"]["error_count"].as_u64(),
                 Some(0),

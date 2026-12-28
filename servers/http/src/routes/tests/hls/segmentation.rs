@@ -428,11 +428,14 @@ async fn hls_single_master_read_and_constant_target_duration_across_forced_cut_a
         "expected ~4.0s forced cut:\n{raw2}"
     );
 
-    // Phase 3: push 4 short 1.0s IDR GOPs (at 6.0s, 7.0s, 8.0s, 9.0s, 10.0s) so forced-cut seg_0 (msn 0)
-    // and non-independent seg_1 (msn 1) are evicted from the 3-segment sliding window!
-    for idx in 141..=251u64 {
+    // Phase 3: push enough 1s GOPs to leave three full target durations
+    // after both forced-cut and non-independent segments leave the window.
+    for idx in 141..=451u64 {
         let is_key = idx >= 150 && (idx - 150) % 25 == 0;
         pub_handle.send(send_25fps(idx, is_key)).await.unwrap();
+        if idx % 25 == 0 {
+            tokio::task::yield_now().await;
+        }
     }
     let mut media3_opt = None;
     for _ in 0..40 {
@@ -449,6 +452,16 @@ async fn hls_single_master_read_and_constant_target_duration_across_forced_cut_a
     }
     let media3 = media3_opt.expect("expected long segment to be evicted by 1s GOP segments");
     assert_eq!(media3.target_duration, initial_td);
+    assert!(media3.segments.iter().map(|s| s.duration).sum::<f64>() >= 3.0 * initial_td as f64);
+    let old_url = media_url.replace("index.m3u8", "seg_0.m4s");
+    assert_eq!(
+        app.clone()
+            .oneshot(request(Method::GET, &old_url, Body::empty()))
+            .await
+            .unwrap()
+            .status(),
+        StatusCode::OK
+    );
 
     pub_handle.close().await.unwrap();
     packager.shutdown_and_wait().await;
@@ -606,7 +619,7 @@ async fn assert_low_fps_timeline(missing: Option<u64>) {
         );
     }
 
-    // Also verify DASH MPD SegmentTimeline entries never exceed 10000 ms!
+    // The DASH ceiling applies in the video track's own mdhd ticks.
     let mpd_resp = app
         .clone()
         .oneshot(request(
@@ -638,14 +651,19 @@ async fn assert_low_fps_timeline(missing: Option<u64>) {
         !tpl.timeline.is_empty(),
         "expected non-empty SegmentTimeline in:\n{mpd_raw}"
     );
-    assert_eq!(tpl.timescale, 1000);
+    assert_eq!(tpl.timescale, 90_000);
+    assert_eq!(tpl.presentation_time_offset.unwrap_or(0), 0);
+    let frame_ticks = tpl.timescale * 660 / 1_000;
     assert_eq!(tpl.timeline.len(), media_eos.segments.len());
     for (entry, segment) in tpl.timeline.iter().zip(&media_eos.segments) {
         let duration = entry.d.unwrap();
-        assert_eq!(duration, (segment.duration * 1000.0).round() as u64);
+        assert_eq!(
+            duration,
+            (segment.duration * tpl.timescale as f64).round() as u64
+        );
         assert!(
-            duration <= 10_000,
-            "MPD segment duration {} ms exceeded 10000 ms ceiling in:\n{mpd_raw}",
+            duration <= 10 * tpl.timescale,
+            "MPD segment duration {} ticks exceeded the 10s ceiling in:\n{mpd_raw}",
             duration
         );
     }
@@ -653,13 +671,17 @@ async fn assert_low_fps_timeline(missing: Option<u64>) {
     let boundary = tpl
         .timeline
         .iter()
-        .map(|s| (s.t.unwrap(), s.d.unwrap()))
+        .map(|s| {
+            let (t, d) = (s.t.unwrap(), s.d.unwrap());
+            assert_eq!((t % frame_ticks, d % frame_ticks), (0, 0));
+            (t / frame_ticks, d / frame_ticks)
+        })
         .collect::<Vec<_>>();
     if missing.is_some() {
-        assert_eq!(boundary, [(0, 9900), (10_560, 1320)]);
+        assert_eq!(boundary, [(0, 15), (16, 2)]);
         assert!(media_eos.segments[1].discontinuity, "{raw_eos}");
     } else {
-        assert_eq!(boundary, [(0, 9900), (9900, 660), (10_560, 1320)]);
+        assert_eq!(boundary, [(0, 15), (15, 1), (16, 2)]);
         assert!(media_eos.segments.iter().all(|s| !s.discontinuity));
     }
     assert_eq!(
@@ -683,12 +705,32 @@ async fn assert_low_fps_timeline(missing: Option<u64>) {
         to_bytes(response.into_body(), 128 * 1024).await.unwrap()
     };
     let init = get(&format!("{prefix}init.mp4")).await;
-    for segment in &media_eos.segments {
+    {
+        use mp4_formats::{boxes::MovieBox, fourcc::FourCC, header::BoxHeader};
+        use wire_codec::{ByteReader, WireDecode};
+        let mut reader = ByteReader::from_slice(&init);
+        let movie = loop {
+            let header = BoxHeader::decode(&mut reader).unwrap();
+            let payload = reader
+                .read_bytes(header.payload_size.unwrap() as usize)
+                .unwrap();
+            if header.box_type == FourCC::MOOV {
+                break MovieBox::decode_exact(payload).unwrap();
+            }
+        };
+        assert_eq!(movie.tracks.len(), 1);
+        assert_eq!(
+            u64::from(movie.tracks[0].mdia.mdhd.timescale.get()),
+            tpl.timescale
+        );
+    }
+    for (segment, entry) in media_eos.segments.iter().zip(&tpl.timeline) {
         let mut bytes = init.to_vec();
         bytes.extend_from_slice(&get(&segment.uri).await);
         let (_, fragments) = inspect_fmp4_fragments(&bytes);
         let samples: usize = fragments.iter().map(|(count, _)| count).sum();
         assert_eq!(samples, (segment.duration / 0.66).round() as usize);
+        assert_eq!(entry.d, Some(samples as u64 * frame_ticks));
     }
 
     packager.shutdown_and_wait().await;

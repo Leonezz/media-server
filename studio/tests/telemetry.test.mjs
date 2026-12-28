@@ -2,6 +2,26 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import { domainFor, projectNode, summarizeSessions, downstreamHealth, videoFormat, videoSize } from '../src/domains/telemetry.ts';
 import { RingSeriesRegistry } from '../src/core/ring-series.ts';
+import { cpuSupport } from '../src/components/shared/profiler/firefox-bridge.ts';
+
+test('CPU profiling follows the server backend independently of process counters', () => {
+  const statsOnly = { cpu_stats: true, cpu_profiling: false };
+  const windows = { ...statsOnly, cpu_profiling_unavailable: 'unsupported_platform' };
+  assert.deepEqual(cpuSupport(windows, false), {
+    statsEnabled: true, profileEnabled: false, profileLabel: '服务端平台不支持', buildCommand: null,
+  });
+  assert.equal(cpuSupport({ ...windows, cpu_stats: false }, false).buildCommand,
+    'cargo build --bin yam_server --features cpu-stats');
+  assert.equal(cpuSupport({ ...windows, cpu_profiling: true }, false).profileEnabled, false);
+  assert.match(cpuSupport({ ...statsOnly, cpu_profiling_unavailable: 'feature_disabled' }, false).buildCommand,
+    /--features cpu-profiling$/);
+  assert.equal(cpuSupport({ ...statsOnly, cpu_profiling: true }, false).profileEnabled, true);
+  assert.equal(cpuSupport({ ...statsOnly, cpu_profiling_unavailable: 'inactive' }, false).buildCommand, null);
+  assert.equal(cpuSupport(statsOnly, false).buildCommand, null);
+  assert.equal(cpuSupport(undefined, true).statsEnabled, true);
+  assert.equal(cpuSupport(undefined, false).profileEnabled, false);
+  assert.equal(cpuSupport({ ...windows, cpu_stats: false }, true).statsEnabled, false);
+});
 
 test('video configuration reports active parameters and preserves codec-specific levels', () => {
   const vvc = { codec: 'VVC', profile_name: 'Profile 1', level_idc: 35, tier: 'High', width: 1920, height: 1080,

@@ -26,6 +26,181 @@ fn test_rfc5761_demux() {
 }
 
 #[test]
+fn sender_reports_keep_a_shared_media_epoch_through_replay_and_clock_wraps() {
+    use crate::clock::{RemoteClock, SenderTimeline};
+
+    const VIDEO: u32 = 11;
+    const AUDIO: u32 = 12;
+    const RTX: u32 = 13;
+    const OTHER: u32 = 14;
+    let t0 = Instant::now();
+    // One second before the February 2036 NTP era rollover.
+    let wall = std::time::UNIX_EPOCH + Duration::from_secs(2_085_978_495);
+    let mut mux = RtpMuxedEngine::with_clock_anchor(ClockAnchor::new(t0, wall));
+    mux.add_track(VIDEO, 90_000, 2_000_000, Some("source".into()), 16);
+    mux.add_track(AUDIO, 48_000, 128_000, Some("source".into()), 16);
+    mux.add_track(OTHER, 48_000, 128_000, Some("unrelated".into()), 16);
+    mux.configure_outbound_rtx(
+        VIDEO,
+        RTX,
+        97u8.try_into().unwrap(),
+        90_000,
+        Some("source".into()),
+    );
+    let make = |ssrc, timestamp| {
+        RtpTrivialPacket::new(
+            RtpHeaderBuilder::new(96u8.try_into().unwrap())
+                .ssrc(ssrc)
+                .sequence_number(1)
+                .timestamp(timestamp)
+                .build(),
+            Bytes::from_static(&[1, 2, 3, 4]),
+        )
+    };
+    let mut source = SenderTimeline::default();
+    let video = make(VIDEO, u32::MAX - 499);
+    let audio = make(AUDIO, 0x7134_3456);
+    let rtx = make(RTX, video.header.timestamp);
+    mux.set_sender_clock(
+        VIDEO,
+        source.sample(t0, 8_000_000_000, video.header.timestamp),
+    );
+    mux.set_sender_clock(
+        AUDIO,
+        source.sample(
+            t0 + Duration::from_millis(320),
+            8_017_000_000,
+            audio.header.timestamp,
+        ),
+    );
+    // Preparing a packet cannot turn an RR into an SR.
+    assert!(!mux.has_sent_rtp(VIDEO));
+    let report = |mux: &mut RtpMuxedEngine, ssrc, at| {
+        mux.build_rtcp_report(ssrc, at, vec![]).unwrap().unwrap()
+    };
+    assert!(matches!(
+        report(&mut mux, VIDEO, t0).packets()[0],
+        RtcpPacket::ReceiverReport(_)
+    ));
+    mux.on_outgoing_rtp(&video, t0 + Duration::from_millis(11));
+    mux.on_outgoing_rtp(&audio, t0 + Duration::from_millis(420));
+    mux.on_outgoing_rtp(
+        &make(OTHER, audio.header.timestamp),
+        t0 + Duration::from_millis(420),
+    );
+    mux.on_outgoing_rtx(VIDEO, &rtx, t0 + Duration::from_millis(800));
+    let before_wrap = t0 + Duration::from_millis(900);
+    let after_wrap = t0 + Duration::from_millis(1_220);
+    let v_sr = report(&mut mux, VIDEO, before_wrap);
+    let rtx_sr = report(&mut mux, RTX, before_wrap);
+    let a_sr = report(&mut mux, AUDIO, after_wrap);
+    let ts = |pkt: &RtcpCompoundPacket| {
+        let RtcpPacket::SenderReport(sr) = &pkt.packets()[0] else {
+            panic!("missing SR")
+        };
+        sr.sender_info.rtp_timestamp
+    };
+    assert_eq!(ts(&v_sr), video.header.timestamp.wrapping_add(81_000));
+    assert_eq!(ts(&rtx_sr), ts(&v_sr));
+    assert_eq!(ts(&a_sr), audio.header.timestamp.wrapping_add(57_744));
+    let mut v = RemoteClock::new(Some(VIDEO), 90_000);
+    let mut a = RemoteClock::new(Some(AUDIO), 48_000);
+    let expires = after_wrap + Duration::from_secs(1);
+    v.observe_startup(&v_sr, expires); // report before first AU
+    v.sample(VIDEO, video.header.timestamp, 0);
+    a.sample(AUDIO, audio.header.timestamp, 0);
+    a.observe_startup(&rtx_sr, expires);
+    assert_eq!(a.phase_ns(&v), None);
+    a.observe_startup(&a_sr, expires);
+    assert!(a.phase_ns(&v).unwrap().abs_diff(17_000_000) <= 1);
+    assert!(v.phase_ns(&a).unwrap().abs_diff(-17_000_000) <= 1);
+
+    // A source change and an old report must not reuse a previous identity.
+    a.sample(OTHER, audio.header.timestamp, 0);
+    a.observe_startup(&a_sr, expires);
+    assert_eq!(a.phase_ns(&v), None);
+    a.observe_startup(&report(&mut mux, OTHER, after_wrap), expires);
+    assert_eq!(a.phase_ns(&v), None);
+
+    let seconds = 48 * 3600u64;
+    let later = report(&mut mux, VIDEO, t0 + Duration::from_secs(seconds));
+    assert_eq!(
+        ts(&later),
+        video
+            .header
+            .timestamp
+            .wrapping_add((seconds * 90_000) as u32)
+    );
+}
+
+#[test]
+fn sender_reports_do_not_round_a_fractional_picture_interval_twice() {
+    use crate::clock::{RemoteClock, SenderTimeline};
+
+    const VIDEO: u32 = 41;
+    const AUDIO: u32 = 42;
+    // Third interval of a 24000/1001 Hz sequence. Packetizing PTS
+    // 125.125 ms rounds 11261.25 video ticks to 11261. A report 94 us
+    // later must still use the original timebase, not 11261 + round(8.46).
+    let t0 = Instant::now();
+    let at = t0 + Duration::from_micros(125_219);
+    let mut mux = RtpMuxedEngine::with_clock_anchor(ClockAnchor::new(t0, SystemTime::UNIX_EPOCH));
+    mux.add_track(VIDEO, 90_000, 2_000_000, Some("source".into()), 16);
+    mux.add_track(AUDIO, 48_000, 128_000, Some("source".into()), 16);
+    let mut source = SenderTimeline::default();
+    let mut send = |ssrc, sequence, timestamp, pts, now| {
+        let packet = RtpTrivialPacket::new(
+            RtpHeaderBuilder::new(96u8.try_into().unwrap())
+                .ssrc(ssrc)
+                .sequence_number(sequence)
+                .timestamp(timestamp)
+                .build(),
+            Bytes::from_static(&[1]),
+        );
+        mux.set_sender_clock(ssrc, source.sample(now, pts, timestamp));
+        mux.on_outgoing_rtp(&packet, now);
+    };
+    send(VIDEO, 1, 0, 0, t0);
+    send(
+        VIDEO,
+        2,
+        11_261,
+        125_125_000,
+        t0 + Duration::from_micros(125_125),
+    );
+    send(AUDIO, 1, 0, 0, at);
+    let sr = |mux: &mut RtpMuxedEngine, ssrc, at| {
+        mux.build_rtcp_report(ssrc, at, vec![]).unwrap().unwrap()
+    };
+    let video = sr(&mut mux, VIDEO, at);
+    let audio = sr(&mut mux, AUDIO, at);
+    let timestamp = |report: &RtcpCompoundPacket| {
+        let RtcpPacket::SenderReport(sr) = &report.packets()[0] else {
+            panic!("missing SR")
+        };
+        sr.sender_info.rtp_timestamp
+    };
+    assert_eq!(timestamp(&video), 11_270);
+    assert_eq!(timestamp(&audio), 6_011);
+    let mut v = RemoteClock::new(Some(VIDEO), 90_000);
+    let mut a = RemoteClock::new(Some(AUDIO), 48_000);
+    v.sample(VIDEO, 0, 0);
+    a.sample(AUDIO, 0, 125_219_000);
+    let expires = at + Duration::from_secs(1);
+    v.observe_startup(&video, expires);
+    a.observe_startup(&audio, expires);
+    assert_eq!(a.phase_against_committed_ns(&v), Some(-125_219_000));
+
+    // A genuine layer splice at the same media time changes the mapping.
+    // A delayed report after the splice must use its new RTP coordinates.
+    mux.set_sender_clock(VIDEO, source.sample(at, 125_125_000, 11_400));
+    assert_eq!(
+        timestamp(&sr(&mut mux, VIDEO, at + Duration::from_secs(1))),
+        101_408
+    );
+}
+
+#[test]
 fn test_muxed_engine_nack_retransmit_pli_and_rtt() {
     let t0 = Instant::now();
     let anchor = ClockAnchor::new(t0, SystemTime::now());
@@ -206,6 +381,183 @@ fn test_muxed_engine_nack_retransmit_pli_and_rtt() {
         (rtt - 30.0).abs() < 1.0,
         "expected ~30ms RTT, got {rtt:.3}ms"
     );
+}
+
+fn nack_history(
+    mux: &mut RtpMuxedEngine,
+    now: Instant,
+    media_ssrc: u32,
+    lost: &[u16],
+) -> (bool, Vec<RtpTrivialPacket>) {
+    let nack = RtcpNackPacket::new(99, media_ssrc, NackEntry::from_sequence_numbers(lost));
+    let raw = RtcpCompoundPacket::builder()
+        .packet(RtcpPacket::TransportFeedback(RtcpFeedbackPacket::Nack(
+            nack,
+        )))
+        .build_reduced()
+        .unwrap()
+        .encode_to_bytes()
+        .unwrap();
+    let (_, mut events) = mux.on_incoming_rtcp(&raw, now).unwrap();
+    let RtpFeedbackEvent::Nack {
+        retransmit_packets,
+        is_rtx,
+        ..
+    } = events.pop().unwrap()
+    else {
+        panic!("expected NACK");
+    };
+    (is_rtx, retransmit_packets)
+}
+
+fn history_packet(ssrc: u32, seq: u16, pt: u8, payload: &'static [u8]) -> RtpTrivialPacket {
+    let header = RtpHeaderBuilder::new(pt.try_into().unwrap())
+        .ssrc(ssrc)
+        .sequence_number(seq)
+        .timestamp(90_000)
+        .marker(true)
+        .build();
+    RtpTrivialPacket::new(header, Bytes::from_static(payload)).with_padding(0)
+}
+
+#[test]
+fn red_history_preserves_wire_reports_and_plain_nacks_across_rtx_reconfiguration() {
+    let now = Instant::now();
+    let mut mux = RtpMuxedEngine::new();
+    mux.set_rtcp_rsize(true);
+    mux.add_track(11, 90_000, 1_000_000, Some("source".into()), 16);
+    mux.set_track_codec(11, 96, iana_formats::media_types::SUBTYPE_H264);
+    let wire = history_packet(11, 10, 116, &[96, 0x65, 0x88, 0x84]);
+    mux.on_outgoing_rtp(&wire, now);
+    let report = mux.build_rtcp_report(11, now, vec![]).unwrap().unwrap();
+    let RtcpPacket::SenderReport(sr) = &report.packets()[0] else {
+        panic!("missing sender report");
+    };
+    assert_eq!(sr.sender_info.sender_packet_count, 1);
+    assert_eq!(sr.sender_info.sender_octet_count, 4);
+    let assert_plain = |mux: &mut RtpMuxedEngine| {
+        let (is_rtx, packets) = nack_history(mux, now, 11, &[10]);
+        assert!(!is_rtx);
+        assert_eq!(packets.len(), 1);
+        assert_eq!(
+            packets[0].encode_to_bytes().unwrap(),
+            wire.encode_to_bytes().unwrap()
+        );
+    };
+    assert_plain(&mut mux);
+    let configure = |mux: &mut RtpMuxedEngine| {
+        mux.configure_outbound_rtx(11, 12, 97u8.try_into().unwrap(), 90_000, None);
+    };
+    configure(&mut mux);
+    assert!(nack_history(&mut mux, now, 11, &[10]).1.is_empty());
+    mux.set_outbound_rtx_red(11, 116);
+    let (is_rtx, packets) = nack_history(&mut mux, now, 11, &[10]);
+    assert!(is_rtx);
+    assert_eq!(packets.len(), 1);
+    assert_eq!(packets[0].header.sequence_number, 1);
+    assert_eq!(&packets[0].payload[..], &[0, 10, 0x65, 0x88, 0x84]);
+    mux.clear_outbound_rtx(11);
+    assert!(!mux.has_track(12));
+    assert_plain(&mut mux);
+    configure(&mut mux);
+    assert!(nack_history(&mut mux, now, 11, &[10]).1.is_empty());
+    let snapshot = mux.inspect_outbound_track(11, now).unwrap();
+    assert_eq!(snapshot.history_buffered_pkts, 1);
+    assert_eq!(snapshot.packets_tx, 1);
+    assert_eq!(
+        (snapshot.retransmitted_pkts, snapshot.rtx_packets_tx),
+        (0, 0)
+    );
+}
+
+#[test]
+fn red_rtx_skips_malformed_parity_and_unassociated_payloads_before_allocating_sequences() {
+    let now = Instant::now();
+    let mut mux = RtpMuxedEngine::new();
+    mux.set_rtcp_rsize(true);
+    mux.add_track(11, 90_000, 1_000_000, None, 16);
+    mux.set_track_codec(11, 96, iana_formats::media_types::SUBTYPE_H264);
+    mux.configure_outbound_rtx(11, 12, 97u8.try_into().unwrap(), 90_000, None);
+    mux.set_outbound_rtx_red(11, 116);
+    for packet in [
+        history_packet(11, 10, 116, &[117, 0x01]),  // RED parity
+        history_packet(11, 11, 116, &[0x80 | 117]), // truncated block header
+        history_packet(11, 12, 116, &[96]),         // empty primary
+        history_packet(11, 13, 116, &[96, 0x65]),
+        history_packet(11, 14, 116, &[98, 0x41]), // wrong inner PT
+        history_packet(11, 15, 115, &[96, 0x65]), // unnegotiated RED PT
+        history_packet(11, 16, 117, &[0x01]),     // bare parity
+        history_packet(11, 17, 96, &[0x41]),
+        // Redundant one-byte block followed by the primary H.264 payload.
+        history_packet(11, 18, 116, &[0x80 | 117, 0, 0, 1, 96, 0xaa, 0x61]),
+    ] {
+        mux.on_outgoing_rtp(&packet, now);
+    }
+    let (is_rtx, packets) = nack_history(&mut mux, now, 11, &[10, 11, 12, 13, 14, 15, 16, 17, 18]);
+    assert!(is_rtx);
+    assert_eq!(packets.len(), 3);
+    for (packet, (seq, osn, media)) in
+        packets
+            .iter()
+            .zip([(1, 13, 0x65), (2, 17, 0x41), (3, 18, 0x61)])
+    {
+        assert_eq!(packet.header.ssrc, 12);
+        assert_eq!(packet.header.payload_type(), 97);
+        assert_eq!(packet.header.sequence_number, seq);
+        assert_eq!(packet.header.timestamp, 90_000);
+        assert!(packet.header.marker);
+        assert_eq!(&packet.payload[..], &[0, osn, media]);
+    }
+}
+
+#[test]
+fn discarded_rtx_expires_only_committed_losses_and_cannot_seed_early_repair() {
+    use rtp_formats::{codec::rtx::wrap_rtx_packet, packet::sequencer::RtpTrivialSequencer};
+
+    let now = Instant::now();
+    let (local, source, rtx) = (1, 2, 3);
+    let mut mux = RtpMuxedEngine::new();
+    for ssrc in [local, source] {
+        mux.add_track(ssrc, 90_000, 512_000, None, 32);
+    }
+    mux.configure_inbound_rtx(local, 97, Some(rtx));
+    let media = |sequence| {
+        let header = RtpHeaderBuilder::new(96u8.try_into().unwrap())
+            .ssrc(source)
+            .sequence_number(sequence)
+            .build();
+        RtpTrivialPacket::new(header, Bytes::from_static(b"data"))
+    };
+    let mut window = RtpTrivialSequencer::new_realtime(8);
+    for seq in [10, 12] {
+        mux.record_incoming_primary(&media(seq), now);
+        window.enqueue(media(seq)).unwrap();
+        window.try_dump();
+    }
+    let receive = |mux: &mut RtpMuxedEngine, window: &RtpTrivialSequencer, osn, seq| {
+        let packet = wrap_rtx_packet(&media(osn), 97u8.try_into().unwrap(), rtx, seq);
+        mux.process_inbound_rtx(local, Some(source), 96, &packet, now, |s| {
+            window.repair_slot(s)
+        })
+    };
+    // OSN 44 is outside this reorder window but close enough for the loss
+    // detector to remember it as an early repair if admission is bypassed.
+    assert!(matches!(
+        receive(&mut mux, &window, 44, 1),
+        InboundRtxResult::Discarded
+    ));
+    assert!(mux.has_pending_loss(source));
+    window.skip_next_gap();
+    assert!(matches!(
+        receive(&mut mux, &window, 11, 2),
+        InboundRtxResult::Discarded
+    ));
+    assert!(!mux.has_pending_loss(source));
+    mux.record_incoming_primary(&media(45), now);
+    let nack = mux.build_nack_at(local, source, now).unwrap();
+    assert!(nack.lost_sequence_numbers().contains(&44));
+    let stats = mux.inspect_inbound_track(local, Some(source), now).unwrap();
+    assert_eq!((stats.rtx_packets_rx, stats.rtx_repaired_pkts), (2, 0));
 }
 
 #[test]

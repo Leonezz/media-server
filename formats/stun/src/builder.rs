@@ -46,11 +46,16 @@ impl<'a> Signing<'a> {
     }
 
     pub fn with_long_term_integrity(mut self, username: &str, realm: &str, password: &str) -> Self {
-        let input = format!("{username}:{realm}:{password}");
         self.sha1 = Some(Cow::Owned(
-            utils::crypto::hash::md5_hash(input.as_bytes()).to_vec(),
+            Self::long_term_key(username, realm, password).to_vec(),
         ));
         self
+    }
+
+    /// RFC 8489 §9.2.2. Derive the legacy long-term key for signing and verifying a response.
+    pub fn long_term_key(username: &str, realm: &str, password: &str) -> [u8; 16] {
+        let input = format!("{username}:{realm}:{password}");
+        utils::crypto::hash::md5_hash(input.as_bytes())
     }
 
     pub fn with_integrity_sha256(mut self, key: &'a [u8]) -> Self {

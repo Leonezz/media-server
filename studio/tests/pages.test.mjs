@@ -9,9 +9,25 @@ import { parse } from 'parse5';
 import { analyzerRedirect, landingPage, locales, origin } from '../scripts/landing.mjs';
 import { previewRun } from '../scripts/preview-run.mjs';
 import { packageCatalog, repository } from '../scripts/packages.mjs';
+import { browserLaunchDetail } from './hosted-studio.browser.mjs';
 
 const version = '1.3.7';
 const template = await readFile(new URL('../../landing/index.html', import.meta.url), 'utf8');
+
+test('hosted browser startup preserves process exit codes without logging launch arguments', () => {
+  const launch = (code, signal = 'null') =>
+    new Error('https://host.invalid/?exitCode=22&token=PRIVATE\n[pid=8] <process did exit: exitCode=' + code + ', signal=' + signal + '>');
+  for (const code of [0, 127, 1002, -1073741819, 3221225477, -2147483648, 4294967295]) {
+    assert.equal(browserLaunchDetail(launch(code)), 'exitCode=' + code);
+  }
+  assert.equal(browserLaunchDetail(launch(null, 'SIGTERM')), 'terminated by signal');
+  assert.equal(browserLaunchDetail(new Error('Host system is missing dependencies to run browsers\n' + launch(127).message)),
+    'missing host dependencies');
+  for (const error of [null, {}, launch(null), launch(-2147483649), launch(4294967296), launch('1002PRIVATE'),
+    new Error('https://host.invalid/?exitCode=123&token=PRIVATE')]) {
+    assert.equal(browserLaunchDetail(error), 'check browser installation and dependencies');
+  }
+});
 
 function elementsOf(html) {
   const elements = [];

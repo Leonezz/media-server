@@ -12,7 +12,7 @@ use std::{
 };
 
 use client_utils::{
-    sink::SequencedMediaFrame,
+    sink::{RtpPlayout, RtpPlayoutTrack, SequencedMediaFrame},
     tap::{
         NoopTap, RtpWireTransport, TapDir, TapEvent, TapHandshakeEvent, TapSequencer,
         TapTransportKind, TapUnitId, WireTap,
@@ -56,6 +56,61 @@ const MAX_SCTP_BURST_BYTES: usize = 8 * 1024;
 
 pub use webrtc_proto::peer::Transmit as ClientTransmit;
 
+/// First missing and next admitted RTP sequence numbers, modulo 2^16.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct RtpSequenceGap {
+    /// Next sequence number expected by the track's ordered input cursor.
+    pub expected: u16,
+    /// First sequence number admitted after the gap.
+    pub received: u16,
+}
+
+/// Bounded diagnostics for one WHEP track over the lifetime of the session.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct RtpGapSummary {
+    /// Permanent gap events after reordering and repair. A single event can
+    /// span multiple missing sequence numbers.
+    pub events: u64,
+    /// Most recently dequeued gap on this track, if any.
+    pub last: Option<RtpSequenceGap>,
+}
+
+/// An address-free projection of the most recently selected ICE pair.
+/// Unknown extension tokens are untrusted SDP text and must not leak into
+/// CLI reports, live captures, tracing or derived Debug output.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct SelectedIcePair {
+    pub transport: &'static str,
+    pub family: &'static str,
+    pub local_type: &'static str,
+    pub remote_type: &'static str,
+    pub nominated: bool,
+}
+
+impl From<&webrtc_proto::ice::SelectedPair> for SelectedIcePair {
+    fn from(pair: &webrtc_proto::ice::SelectedPair) -> Self {
+        use webrtc_formats::sdp_extension::rfc8445::CandidateType;
+        let kind = |candidate: &CandidateType| match candidate {
+            CandidateType::Host => "host",
+            CandidateType::Srflx => "srflx",
+            CandidateType::Prflx => "prflx",
+            CandidateType::Relay => "relay",
+            CandidateType::Unknown(_) => "unknown",
+        };
+        Self {
+            transport: pair.transport_id.protocol_label(),
+            family: if pair.peer_addr.is_ipv4() {
+                "ipv4"
+            } else {
+                "ipv6"
+            },
+            local_type: kind(&pair.local_type),
+            remote_type: kind(&pair.remote_type),
+            nominated: pair.nominated,
+        }
+    }
+}
+
 /// High-level protocol & media events emitted by [`WebRtcClientEngine`].
 pub enum WebRtcClientEvent {
     /// Local candidate gathered asynchronously (STUN `srflx`, TURN `relay`, or active `ICE-TCP`)
@@ -65,6 +120,11 @@ pub enum WebRtcClientEvent {
     MediaEstablished,
     /// Depacketized & timestamp-sequenced `MediaFrame` received on a WHEP session.
     MediaFrame(Box<SequencedMediaFrame>),
+    /// A WHEP track's reorder window committed a gap, before any subsequent media.
+    RtpDiscontinuity {
+        video: bool,
+        cause: rtp_formats::errors::ReassemblyError,
+    },
     /// DataChannel message received over SCTP/DCEP.
     DataMessage(DataChannelMessage),
     /// Upstream server requested an immediate video keyframe (`PLI` or `FIR`) on a WHIP session.
@@ -80,12 +140,19 @@ pub enum WebRtcClientEvent {
     Closed(CloseReason),
 }
 
+impl From<SequencedMediaFrame> for WebRtcClientEvent {
+    fn from(frame: SequencedMediaFrame) -> Self {
+        Self::MediaFrame(Box::new(frame))
+    }
+}
+
 impl std::fmt::Debug for WebRtcClientEvent {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.write_str(match self {
             Self::TrickleLocalCandidate(_) => "TrickleLocalCandidate(..)",
             Self::MediaEstablished => "MediaEstablished",
             Self::MediaFrame(_) => "MediaFrame(..)",
+            Self::RtpDiscontinuity { .. } => "RtpDiscontinuity(..)",
             Self::DataMessage(_) => "DataMessage(..)",
             Self::KeyframeRequested { .. } => "KeyframeRequested(..)",
             Self::AppDataDropped { .. } => "AppDataDropped",
@@ -97,6 +164,7 @@ impl std::fmt::Debug for WebRtcClientEvent {
 /// Pure Sans-I/O WebRTC client session engine (WHIP publish or WHEP play).
 pub struct WebRtcClientEngine<T: WireTap = NoopTap> {
     transport: TransportEngine,
+    bound_udp: Option<(SocketAddr, SocketAddr)>,
     cert: WebRtcCertificate,
     negotiated: ClientNegotiatedSession,
     clock_anchor: ClockAnchor,
@@ -104,6 +172,12 @@ pub struct WebRtcClientEngine<T: WireTap = NoopTap> {
     sctp: Option<SctpDataChannelEngine>,
     sctp_drain_pending: Option<Instant>,
     media: ClientMedia,
+    pub(crate) received: webrtc_proto::negotiate::MediaKinds,
+    pub(crate) audio_rtp_gaps: RtpGapSummary,
+    pub(crate) video_rtp_gaps: RtpGapSummary,
+    pub(crate) packetized: webrtc_proto::negotiate::MediaKinds,
+    pub(crate) selected_ice_pair: Option<SelectedIcePair>,
+    playout: RtpPlayout,
     mtu: usize,
     next_maintenance_at: Option<Instant>,
     next_rtcp_report_at: Option<Instant>,
@@ -142,9 +216,7 @@ impl<T: WireTap> WebRtcClientEngine<T> {
 
         let mut mux_engine = RtpMuxedEngine::with_clock_anchor(clock_anchor);
         mux_engine.set_rtcp_rsize(negotiated.rtcp_rsize);
-        let cname = format!("yams-cli-{}", ice.local_ufrag());
-
-        let media = ClientMedia::new(now, &negotiated, &mut mux_engine, &cname, mtu)?;
+        let media = ClientMedia::new(now, &negotiated, &mut mux_engine, mtu)?;
         let sctp = negotiated.datachannel.as_ref().map(|dc| {
             let mut cfg = SctpConfig::new(
                 dc.local_sctp_port,
@@ -162,13 +234,27 @@ impl<T: WireTap> WebRtcClientEngine<T> {
 
         let mut engine = Self {
             transport: TransportEngine::new(ice, dtls, negotiated.remote_fingerprint.clone()),
+            bound_udp: None,
             cert,
+            playout: match (negotiated.role, &negotiated.audio, &negotiated.video) {
+                (SessionRole::WhepPlay, Some(audio), Some(video)) => RtpPlayout::new(
+                    RtpPlayoutTrack::new(audio.remote_ssrc, u64::from(audio.clock_rate)),
+                    RtpPlayoutTrack::new(video.remote_ssrc, u64::from(video.clock_rate)),
+                    RTCP_REPORT_INTERVAL,
+                ),
+                _ => RtpPlayout::default(),
+            },
             negotiated,
             clock_anchor,
             mux_engine,
             sctp,
             sctp_drain_pending: None,
             media,
+            received: Default::default(),
+            audio_rtp_gaps: RtpGapSummary::default(),
+            video_rtp_gaps: RtpGapSummary::default(),
+            packetized: Default::default(),
+            selected_ice_pair: None,
             mtu,
             next_maintenance_at: None,
             next_rtcp_report_at: None,
@@ -232,8 +318,16 @@ impl<T: WireTap> WebRtcClientEngine<T> {
         self.mtu
     }
 
+    #[cfg(test)]
+    pub(crate) fn has_sent_rtp(&self, ssrc: u32) -> bool {
+        self.mux_engine.has_sent_rtp(ssrc)
+    }
+
     /// Acknowledge an accepted transport write before recording sender statistics and RTX history.
     pub fn record_sent_rtp(&mut self, packet: &RtpTrivialPacket, now: Instant) {
+        if !self.mux_engine.has_sent_rtp(packet.header.ssrc) {
+            self.next_rtcp_report_at = Some(now);
+        }
         self.mux_engine.on_outgoing_rtp(packet, now);
     }
 
@@ -246,7 +340,38 @@ impl<T: WireTap> WebRtcClientEngine<T> {
     }
 
     pub fn pop_event(&mut self) -> Option<WebRtcClientEvent> {
-        self.events.pop_front()
+        let event = self.events.pop_front()?;
+        if let WebRtcClientEvent::MediaFrame(item) = &event {
+            self.received.audio |= matches!(item.frame, media_core::MediaFrame::Audio { .. });
+            self.received.video |= matches!(item.frame, media_core::MediaFrame::Video { .. });
+        } else if let WebRtcClientEvent::RtpDiscontinuity {
+            video,
+            cause: rtp_formats::errors::ReassemblyError::SequenceGap { expected, received },
+        } = event
+        {
+            let gaps = if video {
+                &mut self.video_rtp_gaps
+            } else {
+                &mut self.audio_rtp_gaps
+            };
+            gaps.events = gaps.events.saturating_add(1);
+            gaps.last = Some(RtpSequenceGap { expected, received });
+        }
+        Some(event)
+    }
+
+    pub(crate) fn rtp_sequence_gaps(&self) -> u64 {
+        self.audio_rtp_gaps
+            .events
+            .saturating_add(self.video_rtp_gaps.events)
+    }
+
+    pub(crate) fn frame_cursor(&self) -> u64 {
+        self.tap_seq.frame_cursor()
+    }
+
+    pub(crate) fn rtp_sync(&self) -> Option<client_utils::sink::RtpSync> {
+        self.playout.sync()
     }
 
     pub fn remote_tcp_passive_addrs(&self) -> Vec<SocketAddr> {
@@ -271,7 +396,7 @@ impl<T: WireTap> WebRtcClientEngine<T> {
         )
     }
 
-    /// Prepare an RFC 9725 §4.2 client-initiated zero-downtime ICE Restart `TrickleIceSdpFrag`.
+    /// Prepare an RFC 9725 §4.3.3 client-initiated ICE restart fragment.
     ///
     /// Optionally replaces local UDP `host` candidates when rebinding to a new local UDP port.
     pub fn prepare_ice_restart(
@@ -279,22 +404,8 @@ impl<T: WireTap> WebRtcClientEngine<T> {
         now: Instant,
         rebind_udp: Option<(&[IpAddr], u16)>,
     ) -> TrickleIceSdpFrag {
-        let creds = self.transport.begin_restart(now, rebind_udp);
-        let mid = self
-            .negotiated
-            .video
-            .as_ref()
-            .map(|v| v.mid.clone())
-            .or_else(|| self.negotiated.audio.as_ref().map(|a| a.mid.clone()))
-            .unwrap_or_else(|| "0".to_owned());
-
-        TrickleIceSdpFrag {
-            ice_ufrag: Some(creds.ufrag),
-            ice_pwd: Some(creds.pwd),
-            mid: Some(mid),
-            candidates: self.ice().local_candidates().cloned().collect(),
-            end_of_candidates: false,
-        }
+        self.transport.begin_restart(now, rebind_udp);
+        self.negotiated.local_ice.restart_fragment(self.ice())
     }
 
     /// Complete a client-initiated ICE Restart using the server's `200 OK`
@@ -304,17 +415,19 @@ impl<T: WireTap> WebRtcClientEngine<T> {
         now: Instant,
         sdpfrag_body: &str,
     ) -> WebRtcClientResult<()> {
-        let frag = TrickleIceSdpFrag::parse(sdpfrag_body).ctx(
-            WebRtcClientError::InvalidIceRestartFragment,
-            |e| {
+        let frag = self
+            .negotiated
+            .local_ice
+            .parse_remote_fragment(sdpfrag_body)
+            .ctx(WebRtcClientError::InvalidIceRestartFragment, |e| {
                 frame!("ice.restart_response", bytes = sdpfrag_body.len())
                     .with_reason(e.diagnostic())
-            },
-        )?;
-        let new_rem_ufrag = frag.ice_ufrag.ok_or_else(|| {
+            })?;
+        let credentials = frag.credentials.into_effective();
+        let new_rem_ufrag = credentials.ice_ufrag.ok_or_else(|| {
             WebRtcClientError::Protocol("ICE restart response missing a=ice-ufrag".into())
         })?;
-        let new_rem_pwd = frag.ice_pwd.ok_or_else(|| {
+        let new_rem_pwd = credentials.ice_pwd.ok_or_else(|| {
             WebRtcClientError::Protocol("ICE restart response missing a=ice-pwd".into())
         })?;
         self.negotiated.remote_ufrag = new_rem_ufrag.clone();
@@ -339,6 +452,7 @@ impl<T: WireTap> WebRtcClientEngine<T> {
         [
             self.transport.next_timeout(),
             self.media_deadline(),
+            self.playout.deadline(),
             self.sctp
                 .as_ref()
                 .and_then(SctpDataChannelEngine::next_timeout),
@@ -358,6 +472,7 @@ impl<T: WireTap> WebRtcClientEngine<T> {
             return Ok(());
         }
 
+        self.playout.expire(now, &mut self.events);
         self.poll_watchdogs(now)?;
         if let Some(sctp) = self.sctp.as_mut()
             && let Err(err) = sctp.handle_timeout(now)
@@ -385,14 +500,51 @@ impl<T: WireTap> WebRtcClientEngine<T> {
             }
         }
 
+        self.send_due_rtcp(now)?;
+        Ok(())
+    }
+
+    pub(crate) fn send_due_rtcp(&mut self, now: Instant) -> WebRtcClientResult<bool> {
         if let Some(rtcp_at) = self.next_rtcp_report_at
             && now >= rtcp_at
         {
             self.next_rtcp_report_at = Some(now + RTCP_REPORT_INTERVAL);
+            if !self.transport.can_send_media_at(now) {
+                return Ok(false);
+            }
             self.send_periodic_rtcp_reports(now)?;
+            return Ok(true);
         }
+        Ok(false)
+    }
 
-        Ok(())
+    pub(crate) fn set_bound_udp(&mut self, v4: SocketAddr, v6: SocketAddr) {
+        self.bound_udp = Some((v4, v6));
+    }
+
+    pub(crate) fn handle_udp_packet(
+        &mut self,
+        now: Instant,
+        transport_id: TransportId,
+        local: SocketAddr,
+        src_addr: SocketAddr,
+        data: &[u8],
+        previous: Option<u64>,
+    ) -> WebRtcClientResult<()> {
+        let input = match previous {
+            Some(restart) => TransportInput::DrainingUdp {
+                restart,
+                local,
+                src_addr,
+                data,
+            },
+            None => TransportInput::Packet {
+                transport_id,
+                src_addr,
+                data,
+            },
+        };
+        self.handle_packet_input(now, input, Some(local))
     }
 
     /// Process an incoming UDP datagram or RFC 4571 TCP frame on `(transport_id, src_addr)`.
@@ -403,16 +555,36 @@ impl<T: WireTap> WebRtcClientEngine<T> {
         src_addr: SocketAddr,
         data: &[u8],
     ) -> WebRtcClientResult<()> {
-        self.drive_transport(
+        self.handle_packet_input(
             now,
             TransportInput::Packet {
                 transport_id,
                 src_addr,
                 data,
             },
-        )?;
+            None,
+        )
+    }
+
+    fn handle_packet_input(
+        &mut self,
+        now: Instant,
+        input: TransportInput<'_>,
+        local: Option<SocketAddr>,
+    ) -> WebRtcClientResult<()> {
+        self.drive_transport(now, input)?;
         while let Some(packet) = self.transport.pop_received() {
-            self.handle_media(now, packet)?;
+            if let Some(local) = local
+                && matches!(packet.transport_id, TransportId::UdpV4 | TransportId::UdpV6)
+            {
+                let wire = RtpWireTransport::Udp {
+                    local,
+                    remote: packet.src_addr,
+                };
+                self.handle_media_on(now, packet, wire)?;
+            } else {
+                self.handle_media(now, packet)?;
+            }
         }
         while let Some(app_data) = self.transport.pop_received_app_data() {
             if T::ENABLED
@@ -478,7 +650,7 @@ impl<T: WireTap> WebRtcClientEngine<T> {
     }
 
     pub(crate) fn drain_sctp_outbound(&mut self, now: Instant) -> WebRtcClientResult<()> {
-        if !self.transport.can_send_media() {
+        if !self.transport.can_send_media_at(now) {
             self.sctp_drain_pending = None;
             return Ok(());
         }
@@ -526,6 +698,7 @@ impl<T: WireTap> WebRtcClientEngine<T> {
         input: TransportInput<'_>,
     ) -> WebRtcClientResult<()> {
         let was_ready = self.can_send_media();
+        let mut closed = None;
         let result = self.transport.drive(now, input, |event| match event {
             TransportEvent::IceReceived {
                 src_addr,
@@ -535,7 +708,7 @@ impl<T: WireTap> WebRtcClientEngine<T> {
             } if T::ENABLED => {
                 trace_stun(&mut self.tap, now, TapDir::Rx, src_addr, data);
             }
-            TransportEvent::IcePoll { ice, poll } => {
+            TransportEvent::IcePoll { poll, .. } => {
                 if T::ENABLED {
                     for tx in &poll.transmits {
                         trace_stun(&mut self.tap, now, TapDir::Tx, tx.dst, &tx.bytes);
@@ -551,18 +724,22 @@ impl<T: WireTap> WebRtcClientEngine<T> {
                                     candidate.clone(),
                                 ));
                         }
-                        IceEvent::SelectedPairUpdated { current, .. } if T::ENABLED => {
-                            let local_cand = ice.local_addr_for(current.transport_id).map_or_else(
-                                || current.local_type.to_string(),
-                                |a| format!("{a} ({})", current.local_type),
-                            );
+                        IceEvent::SelectedPairUpdated { current, .. } => {
+                            let selected = SelectedIcePair::from(current);
+                            self.selected_ice_pair = Some(selected);
+                            if !T::ENABLED {
+                                continue;
+                            }
                             self.tap.on_event(
                                 now,
                                 TapEvent::Handshake(TapHandshakeEvent::IcePairCheck {
-                                    local_cand,
+                                    local_cand: format!(
+                                        "{} {} ({})",
+                                        selected.transport, selected.family, selected.local_type
+                                    ),
                                     remote_cand: format!(
                                         "{} ({})",
-                                        current.peer_addr, current.remote_type
+                                        selected.family, selected.remote_type
                                     ),
                                     direction: TapDir::Rx,
                                     rtt,
@@ -616,11 +793,12 @@ impl<T: WireTap> WebRtcClientEngine<T> {
                 self.events
                     .push_back(WebRtcClientEvent::AppDataDropped { dropped, limit });
             }
-            TransportEvent::Closed(reason) => {
-                self.events.push_back(WebRtcClientEvent::Closed(reason))
-            }
+            TransportEvent::Closed(reason) => closed = Some(reason),
             _ => {}
         });
+        if let Some(reason) = closed {
+            self.on_transport_closed(now, reason);
+        }
         result?;
         if !was_ready && self.can_send_media() {
             self.next_maintenance_at = Some(now + MAINTENANCE_INTERVAL);
@@ -636,6 +814,28 @@ impl<T: WireTap> WebRtcClientEngine<T> {
         Ok(())
     }
 
+    /// HTTP and socket errors can end playback before a transport close
+    /// event. Only complete access units preceding any gap may be delivered.
+    pub(crate) fn take_playout_prefix(&mut self) -> VecDeque<SequencedMediaFrame> {
+        self.playout.finish(&mut self.events);
+        self.events
+            .drain(..)
+            .take_while(|event| !matches!(event, WebRtcClientEvent::RtpDiscontinuity { .. }))
+            .filter_map(|event| match event {
+                WebRtcClientEvent::MediaFrame(item) => Some(*item),
+                _ => None,
+            })
+            .collect()
+    }
+
+    fn on_transport_closed(&mut self, now: Instant, reason: CloseReason) {
+        if reason == CloseReason::CloseNotify {
+            self.finish_whep_ingest(now);
+        }
+        self.playout.finish(&mut self.events);
+        self.events.push_back(WebRtcClientEvent::Closed(reason));
+    }
+
     fn wire_transport_for(
         &self,
         transport_id: TransportId,
@@ -646,10 +846,18 @@ impl<T: WireTap> WebRtcClientEngine<T> {
                 channel: (conn_id & 0xFF) as u8,
             },
             other => {
-                let local = self
-                    .ice()
-                    .local_addr_for(other)
-                    .unwrap_or_else(|| SocketAddr::new(IpAddr::V4(Ipv4Addr::UNSPECIFIED), 0));
+                let local = match (other, self.bound_udp) {
+                    (TransportId::UdpV4, Some((v4, _))) => v4,
+                    (TransportId::UdpV6, Some((_, v6))) => v6,
+                    // A Sans-I/O caller without socket metadata has not
+                    // established which advertised IP was actually used.
+                    (TransportId::UdpV4, None) => SocketAddr::from(([0; 4], 0)),
+                    (TransportId::UdpV6, None) => SocketAddr::from(([0; 8], 0)),
+                    _ => self
+                        .ice()
+                        .local_addr_for(other)
+                        .unwrap_or_else(|| SocketAddr::new(IpAddr::V4(Ipv4Addr::UNSPECIFIED), 0)),
+                };
                 RtpWireTransport::Udp {
                     local,
                     remote: peer_addr,
@@ -660,7 +868,16 @@ impl<T: WireTap> WebRtcClientEngine<T> {
 
     fn active_wire_transport(&self) -> RtpWireTransport {
         match self.ice().selected_pair() {
-            Some(sel) => self.wire_transport_for(sel.transport_id, sel.peer_addr),
+            Some(sel) => {
+                let mut wire = self.wire_transport_for(sel.transport_id, sel.peer_addr);
+                if let RtpWireTransport::Udp { local, .. } = &mut wire
+                    && let Some(port) = self.transport.media_udp_port()
+                {
+                    // Rebinding preserves the bind interface but rotates the port.
+                    local.set_port(port);
+                }
+                wire
+            }
             None => RtpWireTransport::Udp {
                 local: SocketAddr::new(IpAddr::V4(Ipv4Addr::UNSPECIFIED), 0),
                 remote: SocketAddr::new(IpAddr::V4(Ipv4Addr::UNSPECIFIED), 0),
@@ -669,12 +886,18 @@ impl<T: WireTap> WebRtcClientEngine<T> {
     }
 
     fn handle_media(&mut self, now: Instant, packet: ReceivedMedia) -> WebRtcClientResult<()> {
+        let wire = self.wire_transport_for(packet.transport_id, packet.src_addr);
+        self.handle_media_on(now, packet, wire)
+    }
+
+    fn handle_media_on(
+        &mut self,
+        now: Instant,
+        packet: ReceivedMedia,
+        wire_transport: RtpWireTransport,
+    ) -> WebRtcClientResult<()> {
         let ReceivedMedia {
-            transport_id,
-            src_addr,
-            is_rtcp,
-            plaintext,
-            ..
+            is_rtcp, plaintext, ..
         } = packet;
         let plaintext = match plaintext {
             Ok(pt) => pt,
@@ -693,7 +916,6 @@ impl<T: WireTap> WebRtcClientEngine<T> {
                 return Ok(());
             }
         };
-        let wire_transport = self.wire_transport_for(transport_id, src_addr);
         if is_rtcp && T::ENABLED {
             let id = self.tap_seq.next_unit_id();
             self.tap.on_event(
@@ -710,29 +932,33 @@ impl<T: WireTap> WebRtcClientEngine<T> {
         }
 
         if is_rtcp {
-            let (_, feedback_events) = match self.mux_engine.on_incoming_rtcp(&plaintext, now) {
-                Ok(out) => out,
-                Err(e) => {
-                    if let Some(count) = self.invalid_rtcp.record_at(now) {
-                        log_failure!(
-                            DEBUG,
-                            "webrtc.demux",
-                            &e,
-                            e.diagnostic_or("webrtc.rtcp"),
-                            "Dropping malformed decrypted packet",
-                            is_rtcp = true,
-                            bytes = plaintext.len(),
-                            count = count
-                        );
+            let (compound, feedback_events) =
+                match self.mux_engine.on_incoming_rtcp(&plaintext, now) {
+                    Ok(out) => out,
+                    Err(e) => {
+                        if let Some(count) = self.invalid_rtcp.record_at(now) {
+                            log_failure!(
+                                DEBUG,
+                                "webrtc.demux",
+                                &e,
+                                e.diagnostic_or("webrtc.rtcp"),
+                                "Dropping malformed decrypted packet",
+                                is_rtcp = true,
+                                bytes = plaintext.len(),
+                                count = count
+                            );
+                        }
+                        return Ok(());
                     }
-                    return Ok(());
-                }
-            };
+                };
+            self.playout.on_report(now, &compound, &mut self.events);
             for ev in feedback_events {
                 self.handle_rtcp_feedback(now, ev)?;
             }
         } else {
-            let rtp_pkt = match self.mux_engine.on_incoming_rtp(&plaintext, now) {
+            // The transport SSRC alone cannot identify the primary on BUNDLE.
+            // Admit media and repair traffic before touching loss detection.
+            let rtp_pkt = match RtpMuxedEngine::parse_incoming_rtp(&plaintext) {
                 Ok(Some(pkt)) => pkt,
                 Ok(None) => return Ok(()),
                 Err(e) => {

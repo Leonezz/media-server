@@ -486,6 +486,15 @@ impl AudioConfigSnapshot {
                     Some(layout),
                 )
             }
+            AudioConfig::Eac3(cfg) => (
+                format!(
+                    "E-AC-3 (bsid={}, services={}, {} kb/s)",
+                    cfg.primary().bsid,
+                    cfg.streams().len(),
+                    cfg.data_rate_kbps()
+                ),
+                Some(ChannelLayout::from(cfg).to_string()),
+            ),
             AudioConfig::G711(g711) => (
                 format!(
                     "G.711 {} ({} Hz, {} ch)",

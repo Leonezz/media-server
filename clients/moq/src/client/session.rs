@@ -299,18 +299,40 @@ impl<T: WireTap> Session<'_, T> {
         (result, self.bytes_received, self.bytes_sent)
     }
 
+    // Freeze protocol progress before the terminal close. The wire byte
+    // totals still include close traffic, and sink drain can finish later.
+    async fn finish_measured(
+        self,
+        result: MoqClientResult<()>,
+    ) -> (MoqClientResult<()>, MoqSessionReport) {
+        let frames_published = self.engine.frames_published();
+        let setup_progress = self.engine.setup_progress();
+        let late_objects = self.engine.late_objects();
+        let first_late_object = self.engine.first_late_object();
+        let (result, bytes_received, bytes_sent) = self.finish_io(result).await;
+        (
+            result,
+            MoqSessionReport {
+                setup_progress,
+                late_objects,
+                first_late_object,
+                frames_delivered: 0,
+                frames_published,
+                bytes_received,
+                bytes_sent,
+            },
+        )
+    }
+
     pub(in crate::client) async fn finish_report(
         self,
         result: MoqClientResult<()>,
         frames_delivered: u64,
     ) -> MoqClientResult<MoqSessionReport> {
-        let frames_published = self.engine.frames_published();
-        let (result, bytes_received, bytes_sent) = self.finish_io(result).await;
+        let (result, report) = self.finish_measured(result).await;
         result.map(|()| MoqSessionReport {
             frames_delivered,
-            frames_published,
-            bytes_received,
-            bytes_sent,
+            ..report
         })
     }
 }

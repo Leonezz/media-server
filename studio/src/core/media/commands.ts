@@ -170,8 +170,9 @@ export function buildMediaCommand({
     case 'rtsp_play':
       return `ffplay -rtsp_transport tcp ${playFlags}"rtsp://${endpoints.host}:${endpoints.rtspPort}/${path}?${playbackQuery(playback)}"`;
     case 'rtmp_play': {
-      const enhanced = playback?.tracks !== 'video' && frameAudioCodec(media?.audioCodec) === 'AC-3'
-        ? '-rtmp_enhanced_codecs ac-3 ' : '';
+      const codec = playback?.tracks === 'video' ? undefined : frameAudioCodec(media?.audioCodec);
+      const fourcc = codec === 'AC-3' ? 'ac-3' : codec === 'E-AC-3' ? 'ec-3' : undefined;
+      const enhanced = fourcc ? `-rtmp_enhanced_codecs ${fourcc} ` : '';
       return `ffplay ${enhanced}${playFlags}"rtmp://${endpoints.host}:${endpoints.rtmpPort}/${path}?${playbackQuery(playback)}"`;
     }
     default: {

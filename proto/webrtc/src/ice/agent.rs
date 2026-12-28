@@ -275,6 +275,7 @@ pub struct IceAgent {
     consent_timeout: Duration,
     last_consent_at: Option<Instant>,
     restart_count: u64,
+    generation_nominated: bool,
     ice_servers: Vec<ResolvedIceServer>,
     full: Option<FullIceEngine>,
 }
@@ -322,6 +323,7 @@ impl IceAgent {
             consent_timeout: config.consent_timeout,
             last_consent_at: None,
             restart_count: 0,
+            generation_nominated: false,
             ice_servers: config.ice_servers,
             full,
         }
@@ -407,6 +409,12 @@ impl IceAgent {
         self.restart_count
     }
 
+    /// Whether a nomination has succeeded with the current ICE credentials.
+    /// The selected pair and Completed state can outlive a credential change.
+    pub fn generation_nominated(&self) -> bool {
+        self.generation_nominated
+    }
+
     pub fn consent_age(&self, now: Instant) -> Option<Duration> {
         self.last_consent_at
             .map(|t| now.saturating_duration_since(t))
@@ -416,9 +424,16 @@ impl IceAgent {
         self.local_candidates.iter().map(|c| &c.candidate)
     }
 
-    /// Whether packets on the previous socket can still authenticate during restart.
+    /// Whether the previous ICE credentials are still retained for STUN.
     pub fn has_previous_credentials(&self) -> bool {
         self.prev_local_creds.is_some()
+    }
+
+    /// Absolute limit for the previous credentials, if still active and representable.
+    /// A rebinding driver can snapshot it at restart to drain the previous socket
+    /// even if a new check retires the credentials before the media route changes.
+    pub fn previous_credentials_deadline(&self) -> Option<Instant> {
+        self.prev_local_creds.as_ref().and_then(|(_, until)| *until)
     }
 
     pub fn active_local_ufrags(&self) -> Vec<String> {
@@ -459,6 +474,7 @@ impl IceAgent {
         self.prev_local_creds = Some((old_creds, now.checked_add(ICE_RESTART_GRACE_WINDOW)));
         self.remote_creds = None;
         self.restart_count += 1;
+        self.generation_nominated = false;
         self.establish_deadline = now.checked_add(self.establish_timeout);
 
         if let Some(ref mut sel) = self.selected_pair {

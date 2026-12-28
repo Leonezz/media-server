@@ -6,7 +6,8 @@
 mod common_h264;
 
 use std::{
-    net::{IpAddr, Ipv4Addr, SocketAddr},
+    net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr},
+    path::PathBuf,
     process::Stdio,
     sync::{
         Arc,
@@ -47,16 +48,12 @@ use stream_center::{
     events::SubscribeRequest, stream_center::StreamCenter, stream_source::PlayProtocol,
 };
 use stream_types::{PlaybackOptions, StreamIdentifier};
-use tokio::{
-    io::{AsyncReadExt, AsyncWriteExt},
-    net::UdpSocket,
-    process::Command,
-    sync::mpsc,
-    time::timeout,
-};
+use tokio::{net::UdpSocket, process::Command, sync::mpsc, time::timeout};
 use tokio_util::sync::CancellationToken;
 
 use common_h264::make_test_video_config;
+
+const SAMPLE_FRAME_MS: u64 = 40;
 
 fn sample_frames(count: u64) -> Vec<MediaFrame> {
     let (sps_nal, pps_nal, idr_nal, p_nal, vcfg) = make_test_video_config();
@@ -79,7 +76,7 @@ fn sample_frames(count: u64) -> Vec<MediaFrame> {
     });
     for i in 0..count {
         let is_key = i % 5 == 0;
-        let ts_ms = i * 40;
+        let ts_ms = i * SAMPLE_FRAME_MS;
         let nals = if is_key {
             vec![sps_nal.clone(), pps_nal.clone(), idr_nal.clone()]
         } else {
@@ -113,9 +110,13 @@ fn sample_frames(count: u64) -> Vec<MediaFrame> {
 }
 
 fn mux_sample_ts(count: u64) -> Bytes {
+    mux_frames(sample_frames(count))
+}
+
+fn mux_frames(frames: Vec<MediaFrame>) -> Bytes {
     let mut muxer = MpegTsMuxer::new(MpegTsMuxConfig::default()).unwrap();
     let mut buf = BytesMut::new();
-    for frame in sample_frames(count) {
+    for frame in frames {
         muxer.push_frame(&frame, &mut buf).unwrap();
     }
     buf.freeze()
@@ -392,7 +393,11 @@ async fn spawn_udp_proxy(
     reorder_first_pair: bool,
     drop_first_conclusion: bool,
 ) -> (SocketAddr, CancellationToken, Arc<AtomicUsize>) {
-    let sock = Arc::new(UdpSocket::bind("127.0.0.1:0").await.unwrap());
+    let sock = Arc::new(
+        UdpSocket::bind(SocketAddr::new(upstream.ip(), 0))
+            .await
+            .unwrap(),
+    );
     let local = sock.local_addr().unwrap();
     let cancel = CancellationToken::new();
     let dropped = Arc::new(AtomicUsize::new(0));
@@ -520,10 +525,13 @@ impl server_utils::playback::SourceProvider for TestSource {
 
 #[tokio::test]
 async fn srt_loopback_plaintext_aes128_aes256_badsecret_auth_and_obs() {
-    for (label, pass_str, key_len) in [
-        ("plain", None, KmKeyLen::Aes128),
-        ("aes128", Some("secret-aes128-pass"), KmKeyLen::Aes128),
-        ("aes256", Some("secret-aes256-pass"), KmKeyLen::Aes256),
+    let v4 = IpAddr::V4(Ipv4Addr::LOCALHOST);
+    let v6 = IpAddr::V6(Ipv6Addr::LOCALHOST);
+    for (address, label, pass_str, key_len) in [
+        (v4, "plain", None, KmKeyLen::Aes128),
+        (v6, "plain6", None, KmKeyLen::Aes128),
+        (v4, "aes128", Some("secret-aes128-pass"), KmKeyLen::Aes128),
+        (v4, "aes256", Some("secret-aes256-pass"), KmKeyLen::Aes256),
     ] {
         let mut center = StreamCenter::new();
         let hub = ObservabilityHub::with_defaults();
@@ -534,7 +542,7 @@ async fn srt_loopback_plaintext_aes128_aes256_badsecret_auth_and_obs() {
             tokio::spawn(async move { center.run_until(center_stop.cancelled()).await });
 
         let mut cfg = SrtServerConfig {
-            address: IpAddr::V4(Ipv4Addr::LOCALHOST),
+            address,
             port: 0,
             latency_ms: 60,
             key_len,
@@ -551,17 +559,17 @@ async fn srt_loopback_plaintext_aes128_aes256_badsecret_auth_and_obs() {
         )
         .await
         .unwrap();
-        let port = srv.bound_port();
+        let endpoint = srv.local_addr();
         let srv_task = tokio::spawn(srv.run_until(stop.clone()));
 
         let query_auth = pass_str
             .map(|p| format!("&passphrase={p}&pbkeylen={}", key_len.as_bytes()))
             .unwrap_or_default();
         let pub_url = format!(
-            "srt://127.0.0.1:{port}?mode=caller&streamid=#!::r=live/{label},m=publish&latency=60&timeout=10000{query_auth}"
+            "srt://{endpoint}?mode=caller&streamid=#!::r=live/{label},m=publish&latency=60&timeout=10000{query_auth}"
         );
         let play_url = format!(
-            "srt://127.0.0.1:{port}?mode=caller&streamid=#!::r=live/{label},m=request&latency=60&timeout=10000{query_auth}"
+            "srt://{endpoint}?mode=caller&streamid=#!::r=live/{label},m=request&latency=60&timeout=10000{query_auth}"
         );
 
         let mut push = SrtPushSession::connect(
@@ -665,7 +673,7 @@ async fn srt_loopback_plaintext_aes128_aes256_badsecret_auth_and_obs() {
         if pass_str.is_some() {
             let wrong_secret = "WRONG_SECRET_MARKER_99";
             let bad_url = format!(
-                "srt://127.0.0.1:{port}?mode=caller&streamid=#!::r=live/{label},m=publish&passphrase={wrong_secret}&pbkeylen={}",
+                "srt://{endpoint}?mode=caller&streamid=#!::r=live/{label},m=publish&passphrase={wrong_secret}&pbkeylen={}",
                 key_len.as_bytes()
             );
             let err = match SrtPushSession::connect(
@@ -912,12 +920,61 @@ async fn srt_lossy_proxy_recovers_drop_and_reorder() {
     let _ = c_task.await;
 }
 
-#[tokio::test]
-async fn srt_real_libsrt_push_and_pull_interop() {
-    let bin = "/opt/homebrew/bin/srt-live-transmit";
-    if !std::path::Path::new(bin).exists() {
-        return;
+/// A tool can finish by itself, or stay listening after sufficient media
+/// arrived. Bound both process reaping and draining its diagnostics here;
+/// srt-live-transmit does not implement its own -timeout flag on Windows.
+async fn finish_interop_tool(mut child: tokio::process::Child, name: &str) -> std::process::Output {
+    // Windows librist tools use a child command to wait for input.
+    // Close our private pipe before reaping the tool so the command
+    // cannot inherit the harness stdin or keep its output pipe open.
+    drop(child.stdin.take());
+    if child.try_wait().unwrap().is_none() {
+        let _ = child.start_kill();
     }
+    timeout(Duration::from_secs(4), child.wait_with_output())
+        .await
+        .unwrap_or_else(|_| panic!("{name} did not exit or close its pipes"))
+        .unwrap_or_else(|err| panic!("failed to reap {name}: {err}"))
+}
+
+async fn stop_interop_server<E: std::fmt::Debug>(
+    stop: CancellationToken,
+    server: tokio::task::JoinHandle<Result<(), E>>,
+    center: tokio::task::JoinHandle<stream_center::errors::StreamCenterResult<()>>,
+) {
+    stop.cancel();
+    timeout(Duration::from_secs(8), server)
+        .await
+        .expect("interop server shutdown deadline")
+        .expect("interop server task")
+        .expect("interop server shutdown");
+    timeout(Duration::from_secs(8), center)
+        .await
+        .expect("interop stream center shutdown deadline")
+        .expect("interop stream center task")
+        .expect("interop stream center shutdown");
+}
+
+fn interop_tool(name: &str, variable: &str) -> PathBuf {
+    if let Some(path) = std::env::var_os(variable) {
+        let path = PathBuf::from(path);
+        assert!(
+            path.is_file(),
+            "{variable} must point to the {name} executable"
+        );
+        return path;
+    }
+    let binary = format!("{name}{}", std::env::consts::EXE_SUFFIX);
+    std::env::split_paths(&std::env::var_os("PATH").unwrap_or_default())
+        .map(|dir| dir.join(&binary))
+        .find(|path| path.is_file())
+        .unwrap_or_else(|| panic!("missing {name}: install it on PATH or set {variable}"))
+}
+
+#[tokio::test]
+#[ignore = "external libsrt interop requires srt-live-transmit on PATH or YAMS_SRT_LIVE_TRANSMIT"]
+async fn srt_real_libsrt_push_and_pull_interop() {
+    let bin = interop_tool("srt-live-transmit", "YAMS_SRT_LIVE_TRANSMIT");
     for (label, pass_opt) in [
         ("plain", None),
         ("aes128", Some(("libsrt-secret-128", KmKeyLen::Aes128))),
@@ -961,62 +1018,62 @@ async fn srt_real_libsrt_push_and_pull_interop() {
             "srt://127.0.0.1:{port}?mode=caller&streamid=#!::r=live/{label},m=request&latency=120&conntimeo=10000{enc_q}"
         );
 
+        // Keep binary MPEG-TS off console streams. In particular a Windows
+        // console can translate bytes or wait for a larger read. UDP also
+        // preserves the 7 * 188 datagram boundary on both sides.
+        let input = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let input_addr = input.local_addr().unwrap();
+        let feed_socket = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let output = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let out_addr = output.local_addr().unwrap();
         let ts_data = mux_sample_ts(120);
-        let mut child = Command::new(bin)
-            .args(["-q", "-a:no", "-c:1316", "file://con", &push_uri])
-            .stdin(Stdio::piped())
+        drop(input);
+        let child = Command::new(&bin)
+            .kill_on_drop(true)
+            .args([
+                "-q",
+                "-a:no",
+                "-c:1316",
+                &format!("udp://{input_addr}"),
+                &push_uri,
+            ])
+            .stdin(Stdio::null())
             .stdout(Stdio::null())
             .stderr(Stdio::piped())
-            .kill_on_drop(true)
             .spawn()
             .unwrap();
-        let mut stdin = child.stdin.take().unwrap();
-        // Prime the sender, but keep the finite stream available until
-        // both handshakes have committed. Slow setup must not consume it.
-        stdin
-            .write_all(&ts_data[..7 * TS_PACKET_LEN])
-            .await
-            .unwrap();
-
-        // Describe cannot create an extra subscription or race its asynchronous cleanup.
         wait_for_players(&handle, label, 0).await;
-
-        // Pull with real libsrt client to stdout!
-        let mut pull_child = Command::new(bin)
-            .args(["-q", "-a:no", "-to:12", "-tm:1", &pull_uri, "file://con"])
-            .stdin(Stdio::null())
-            .stdout(Stdio::piped())
-            .stderr(Stdio::piped())
+        let pull_child = Command::new(&bin)
             .kill_on_drop(true)
+            .args(["-q", "-a:no", &pull_uri, &format!("udp://{out_addr}")])
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::piped())
             .spawn()
             .unwrap();
         wait_for_players(&handle, label, 1).await;
-        let (finish, done) = tokio::sync::oneshot::channel();
-        let feed_task = tokio::spawn(async move {
-            for chunk in ts_data[7 * TS_PACKET_LEN..].chunks(7 * TS_PACKET_LEN) {
-                if stdin.write_all(chunk).await.is_err() {
-                    return;
-                }
+        let mut rx_buf = Vec::new();
+        let feed = async {
+            for chunk in ts_data.chunks(7 * TS_PACKET_LEN) {
+                feed_socket.send_to(chunk, input_addr).await.unwrap();
                 tokio::time::sleep(Duration::from_millis(12)).await;
             }
-            // Keep stdin and the live publication open while libsrt drains
-            // its latency buffer. EOF would stop this independent producer.
-            let _ = done.await;
-            drop(stdin);
-        });
-        let mut stdout = pull_child.stdout.take().unwrap();
-        let mut rx_buf = Vec::new();
-        let _ = timeout(Duration::from_secs(3), async {
-            let mut tmp = [0u8; 4096];
+        };
+        let collect = async {
+            let mut tmp = [0u8; 2048];
             while rx_buf.len() < TS_PACKET_LEN * 5 {
-                match stdout.read(&mut tmp).await {
-                    Ok(0) | Err(_) => break,
-                    Ok(n) => rx_buf.extend_from_slice(&tmp[..n]),
-                }
+                let n = output.recv(&mut tmp).await.unwrap();
+                rx_buf.extend_from_slice(&tmp[..n]);
+            }
+        };
+        let _ = timeout(Duration::from_secs(4), async {
+            tokio::pin!(collect);
+            tokio::select! {
+                _ = feed => collect.await,
+                _ = &mut collect => {}
             }
         })
         .await;
-        let _ = finish.send(());
         let counters: Vec<_> = hub
             .list_nodes(Some("srt_session"), true)
             .iter()
@@ -1029,32 +1086,390 @@ async fn srt_real_libsrt_push_and_pull_interop() {
                 )
             })
             .collect();
-        let _ = pull_child.kill().await;
-        let _ = child.kill().await;
-        child.wait().await.unwrap();
-        pull_child.wait().await.unwrap();
-        feed_task.abort();
-        let _ = feed_task.await;
-
-        assert!(
-            rx_buf
-                .as_chunks::<TS_PACKET_LEN>()
-                .0
-                .iter()
-                .any(|packet| packet[0] == TS_SYNC_BYTE),
-            "{label}: libsrt pull received {} bytes, session counters (role, rx, tx, late) {counters:?}",
-            rx_buf.len(),
+        let (push_out, pull_out) = tokio::join!(
+            finish_interop_tool(child, "srt-live-transmit publisher"),
+            finish_interop_tool(pull_child, "srt-live-transmit subscriber"),
         );
 
-        stop.cancel();
-        let _ = srv_task.await;
-        let _ = c_task.await;
+        let (packets, trailing) = rx_buf.as_chunks::<TS_PACKET_LEN>();
+        assert!(
+            packets.len() >= 5
+                && trailing.is_empty()
+                && packets.iter().all(|ts| ts[0] == TS_SYNC_BYTE),
+            "{label}: libsrt pull received {} bytes, session counters (role, rx, tx, late) {counters:?}\nPUSH STDERR:\n{}\nPULL STDERR:\n{}",
+            rx_buf.len(),
+            String::from_utf8_lossy(&push_out.stderr),
+            String::from_utf8_lossy(&pull_out.stderr),
+        );
+
+        stop_interop_server(stop, srv_task, c_task).await;
+    }
+}
+
+/// Simple uses two ports at the receiver. The external sender can choose
+/// independent local ports for RTP and RTCP. Main keeps the GRE
+/// tunnel intact and demultiplexes only a copy for the assertions.
+struct RistProxy {
+    rtp_or_gre: UdpSocket,
+    rtcp: Option<UdpSocket>,
+}
+
+impl RistProxy {
+    async fn bind(ip: IpAddr, profile: RistProfile) -> Self {
+        let (rtp_or_gre, rtcp) = match profile {
+            RistProfile::Main => (UdpSocket::bind(SocketAddr::new(ip, 0)).await.unwrap(), None),
+            RistProfile::Simple => {
+                let (rtp, rtcp) =
+                    utils::net::bind_udp_pair(0, |port| UdpSocket::bind(SocketAddr::new(ip, port)))
+                        .await
+                        .unwrap_or_else(|error| {
+                            panic!("Simple proxy bind failed on {ip}: {error:?}")
+                        });
+                (rtp, Some(rtcp))
+            }
+        };
+        Self { rtp_or_gre, rtcp }
+    }
+
+    async fn run(
+        self,
+        sender: Option<SocketAddr>,
+        receiver: SocketAddr,
+        forward_feedback: bool,
+        mapped_rtcp: Option<UdpSocket>,
+        stop: CancellationToken,
+    ) -> RistLossTrace {
+        use wire_codec::WireDecode;
+
+        let mut trace = RistLossTrace::default();
+        let mut media_source = sender;
+        let mut control_source = sender.and_then(|addr| {
+            addr.port()
+                .checked_add(1)
+                .map(|port| SocketAddr::new(addr.ip(), port))
+        });
+        let mut media = [0u8; 2048];
+        let mut control = [0u8; 2048];
+        let mut mapped = [0u8; 2048];
+        loop {
+            let (socket, from, raw, separate_rtcp) = tokio::select! {
+                _ = stop.cancelled() => return trace,
+                received = self.rtp_or_gre.recv_from(&mut media) => {
+                    let (n, from) = received.unwrap();
+                    (&self.rtp_or_gre, from, Bytes::copy_from_slice(&media[..n]), false)
+                }
+                received = async {
+                    match &self.rtcp {
+                        Some(rtcp) => rtcp.recv_from(&mut control).await,
+                        None => std::future::pending().await,
+                    }
+                } => {
+                    let (n, from) = received.unwrap();
+                    let socket = if let Some(mapped) = &mapped_rtcp {
+                        // The old adjacent port is still bound. A reply there proves the
+                        // receiver guessed the RTCP source from the media port.
+                        if from == SocketAddr::new(receiver.ip(), receiver.port() + 1) {
+                            trace.misdirected_rtcp += 1;
+                            continue;
+                        }
+                        mapped
+                    } else {
+                        self.rtcp.as_ref().unwrap()
+                    };
+                    (socket, from, Bytes::copy_from_slice(&control[..n]), true)
+                }
+                received = async {
+                    match &mapped_rtcp {
+                        Some(socket) => socket.recv_from(&mut mapped).await,
+                        None => std::future::pending().await,
+                    }
+                } => {
+                    let (n, from) = received.unwrap();
+                    assert_eq!(from, SocketAddr::new(receiver.ip(), receiver.port() + 1));
+                    (self.rtcp.as_ref().unwrap(), from, Bytes::copy_from_slice(&mapped[..n]), true)
+                }
+            };
+            let dest = SocketAddr::new(receiver.ip(), receiver.port() + u16::from(separate_rtcp));
+            let to_receiver = from != dest;
+            let source = if separate_rtcp {
+                &mut control_source
+            } else {
+                &mut media_source
+            };
+            let to = if to_receiver {
+                if from.ip() != receiver.ip() || *source.get_or_insert(from) != from {
+                    continue;
+                }
+                dest
+            } else if let Some(peer) = *source {
+                peer
+            } else {
+                continue;
+            };
+            let (inner, is_rtcp) = if self.rtcp.is_some() {
+                (raw.clone(), separate_rtcp)
+            } else {
+                let gre = rist_formats::GrePacket::decode_exact(raw.clone()).unwrap();
+                if gre.is_keepalive() {
+                    socket.send_to(&raw, to).await.unwrap();
+                    continue;
+                }
+                let (_, dst, payload) = gre.split_reduced_overhead().unwrap();
+                (payload, dst == rist_proto::DEFAULT_RIST_VIRT_DST_PORT + 1)
+            };
+            if is_rtcp {
+                let nack = trace.observe_rtcp(inner, to_receiver);
+                if nack && !forward_feedback {
+                    continue;
+                }
+            } else {
+                assert!(to_receiver, "ingest server unexpectedly sent RTP");
+                if trace.drop_original(inner) {
+                    continue;
+                }
+            }
+            assert_eq!(socket.send_to(&raw, to).await.unwrap(), raw.len());
+        }
+    }
+}
+
+// Only the second IDR contains this run. It spans several MP2T datagrams,
+// keeping the loss away from stream startup and the end of the PES.
+const LOSS_MARKER: [u8; 32] = [0x55; 32];
+
+fn marked_rist_frames(count: u64) -> (Vec<MediaFrame>, codec_h264::nalu::NalUnit) {
+    let mut frames = sample_frames(count);
+    let Some(MediaFrame::Video {
+        payload: VideoFrameUnit::H264 { nal_units },
+        ..
+    }) = frames.iter_mut().filter(|f| f.is_video_key_frame()).nth(1)
+    else {
+        panic!("fixture needs a second IDR");
+    };
+    let idr = nal_units.last_mut().unwrap();
+    let mut body = idr.body.to_vec();
+    body.resize(2048, 0x33);
+    body.resize(4096, LOSS_MARKER[0]);
+    body.resize(6144, 0x66);
+    idr.body = Bytes::from(body);
+    let expected = idr.clone();
+    (frames, expected)
+}
+
+// A real sender can miss the first UDP datagrams while opening its socket.
+// Replaying a TS file then rewinds timestamps and continuity counters. A
+// missed IDR can stay before the demuxer's origin forever, or its next copy
+// can make a lost packet look repaired. Use one clock, muxer and one-shot IDR.
+fn rist_interop_input(
+    mut trigger: tokio::sync::oneshot::Receiver<()>,
+) -> (codec_h264::nalu::NalUnit, impl Iterator<Item = Bytes>) {
+    const FRAMES: u64 = 10;
+    let plain = sample_frames(FRAMES);
+    let (marked, idr) = marked_rist_frames(FRAMES);
+    let mut muxer = MpegTsMuxer::new(MpegTsMuxConfig::default()).unwrap();
+    let batches = (0u64..).map(move |batch| {
+        let frames = if trigger.try_recv().is_ok() {
+            &marked
+        } else {
+            &plain
+        };
+        let mut ts = BytesMut::new();
+        for frame in frames {
+            if frame.is_sequence_header() {
+                if batch == 0 {
+                    muxer.push_frame(frame, &mut ts).unwrap();
+                }
+                continue;
+            }
+            let mut sample = frame.clone();
+            // The synthetic source has no reordering.
+            let ms = batch * FRAMES * SAMPLE_FRAME_MS + sample.get_decode_timestamp_ms();
+            sample.set_decode_timestamp_ms(ms);
+            sample.set_presentation_timestamp_ms(ms);
+            muxer.push_frame(&sample, &mut ts).unwrap();
+        }
+        ts.freeze()
+    });
+    (idr, batches)
+}
+
+const RIST_INPUT_BYTES: usize = 7 * TS_PACKET_LEN;
+
+#[test]
+fn rist_interop_late_join_never_replays_the_probe_idr() {
+    use mpegts_adapter::{MpegTsDemuxConfig, MpegTsStreamDemuxEngine};
+
+    // Losing two input datagrams used to skip the first two PAT/PMT
+    // pairs while still allowing the proxy to observe and repair the loss.
+    for skipped in [0, 1, 2, 5] {
+        for lose_probe in [false, true] {
+            let (arm, trigger) = tokio::sync::oneshot::channel();
+            let (idr, mut batches) = rist_interop_input(trigger);
+            let mut demux = MpegTsStreamDemuxEngine::new(MpegTsDemuxConfig::default());
+            let mut out = Vec::new();
+            let mut prefix = skipped;
+            for ts in batches.by_ref().take(4) {
+                for chunk in ts.chunks(RIST_INPUT_BYTES) {
+                    if prefix > 0 {
+                        prefix -= 1;
+                        continue;
+                    }
+                    demux.push_bytes(chunk, &mut out).unwrap();
+                }
+            }
+            assert!(out.iter().any(MediaFrame::is_video_key_frame));
+            arm.send(()).unwrap();
+            let mut dropped = false;
+            for ts in batches.take(5) {
+                for chunk in ts.chunks(RIST_INPUT_BYTES) {
+                    if lose_probe
+                        && !dropped
+                        && chunk.windows(LOSS_MARKER.len()).any(|s| s == LOSS_MARKER)
+                    {
+                        dropped = true;
+                        continue;
+                    }
+                    demux.push_bytes(chunk, &mut out).unwrap();
+                }
+            }
+            demux.finish_eof(&mut out).unwrap();
+            assert_eq!(dropped, lose_probe);
+            let mut marked = 0;
+            let mut previous = None;
+            for frame in out {
+                if let MediaFrame::Video {
+                    frame_info,
+                    payload: VideoFrameUnit::H264 { nal_units },
+                    ..
+                } = frame
+                {
+                    let time = frame_info.timestamp.dts();
+                    assert!(previous.is_none_or(|last| time > last));
+                    previous = Some(time);
+                    marked += usize::from(nal_units.contains(&idr));
+                }
+            }
+            assert_eq!(marked, usize::from(!lose_probe), "skipped={skipped}");
+            if !lose_probe {
+                assert_eq!(demux.cc_discontinuities(), 0);
+            }
+        }
+    }
+}
+
+#[derive(Default)]
+struct RistLossTrace {
+    dropped: Option<rtp_formats::packet::RtpTrivialPacket>,
+    sender_rtcp: usize,
+    misdirected_rtcp: usize,
+    matching_nacks: usize,
+    matching_retransmits: usize,
+}
+
+impl RistLossTrace {
+    fn drop_original(&mut self, raw: Bytes) -> bool {
+        use wire_codec::WireDecode;
+
+        let packet = rtp_formats::packet::RtpTrivialPacket::decode_exact(raw).unwrap();
+        assert_eq!(packet.header.payload_type(), rist_proto::MP2T_PAYLOAD_TYPE);
+        if rist_formats::is_retransmitted_ssrc(packet.header.ssrc) {
+            let Some(lost) = &self.dropped else {
+                return false;
+            };
+            if packet.header.sequence_number == lost.header.sequence_number {
+                assert!(self.matching_nacks > 0, "repair preceded its NACK");
+                assert_eq!(
+                    packet.header.ssrc,
+                    rist_formats::retransmit_ssrc(lost.header.ssrc)
+                );
+                assert_eq!(packet.header.timestamp, lost.header.timestamp);
+                assert!(
+                    packet.payload == lost.payload,
+                    "retransmitted TS bytes changed"
+                );
+                self.matching_retransmits += 1;
+            }
+        } else if self.dropped.is_none()
+            && packet
+                .payload
+                .windows(LOSS_MARKER.len())
+                .any(|chunk| chunk == LOSS_MARKER)
+        {
+            self.dropped = Some(packet);
+            return true;
+        }
+        false
+    }
+
+    fn observe_rtcp(&mut self, raw: Bytes, to_receiver: bool) -> bool {
+        use rtp_formats::rtcp::{RtcpPacket, compound_packet::RtcpCompoundPacket};
+        use wire_codec::{WireDecode, WireEncode};
+
+        let compound = RtcpCompoundPacket::decode_exact(raw).unwrap();
+        if to_receiver {
+            self.sender_rtcp += 1;
+            return false;
+        }
+        let mut requested = false;
+        for packet in compound.packets() {
+            if let RtcpPacket::App(app) = packet
+                && app.name == rist_formats::RIST_APP_NAME
+                && app.header.count == rist_formats::RIST_APP_SUBTYPE_RANGE_NACK
+            {
+                let nack =
+                    rist_formats::RistRangeNack::decode_exact(app.encode_to_bytes().unwrap())
+                        .unwrap();
+                requested = true;
+                if let Some(lost) = &self.dropped
+                    && nack.media_ssrc == lost.header.ssrc
+                    && nack
+                        .ranges
+                        .into_iter()
+                        .flat_map(rist_formats::RistSeqRange::iter_seqs)
+                        .any(|seq| seq == lost.header.sequence_number)
+                {
+                    // VSF TR-06-1:2020 §5.3.2.2. Check the independent RTCP
+                    // view as well: one gap, no second SSRC after the name.
+                    assert_eq!(app.header.length, 3);
+                    assert_eq!(app.ssrc, lost.header.ssrc);
+                    let [hi, lo] = lost.header.sequence_number.to_be_bytes();
+                    assert_eq!(&app.payload[..], &[hi, lo, 0, 0]);
+                    self.matching_nacks += 1;
+                }
+            }
+        }
+        requested
     }
 }
 
 #[tokio::test]
 async fn rist_simple_and_main_gre_loopback_with_lossy_proxy() {
-    for profile in [RistProfile::Simple, RistProfile::Main] {
+    check_rist_loss(true, false).await;
+}
+
+#[tokio::test]
+async fn rist_simple_and_main_gre_loss_without_nack_forwarding() {
+    check_rist_loss(false, false).await;
+}
+
+#[tokio::test]
+async fn rist_simple_feedback_returns_to_nonadjacent_rtcp_source() {
+    check_rist_loss(true, true).await;
+    check_rist_loss(false, true).await;
+}
+
+async fn check_rist_loss(forward_feedback: bool, remap: bool) {
+    let v4 = IpAddr::V4(Ipv4Addr::LOCALHOST);
+    let v6 = IpAddr::V6(Ipv6Addr::LOCALHOST);
+    for (address, profile) in [
+        (v4, RistProfile::Simple),
+        (v4, RistProfile::Main),
+        (v6, RistProfile::Simple),
+        (v6, RistProfile::Main),
+    ] {
+        if remap && profile == RistProfile::Main {
+            continue;
+        }
         let mut center = StreamCenter::new();
         let stop = CancellationToken::new();
         let c_stop = stop.clone();
@@ -1062,7 +1477,7 @@ async fn rist_simple_and_main_gre_loopback_with_lossy_proxy() {
         let c_task = tokio::spawn(async move { center.run_until(c_stop.cancelled()).await });
         let srv = PreparedRistServer::bind(
             RistServerConfig {
-                address: IpAddr::V4(Ipv4Addr::LOCALHOST),
+                address,
                 port: 0,
                 profile,
                 mode: RistServerMode::Ingest,
@@ -1079,7 +1494,8 @@ async fn rist_simple_and_main_gre_loopback_with_lossy_proxy() {
         .unwrap();
         let srv_addr = srv.local_addr();
         let srv_task = tokio::spawn(srv.run_until(stop.clone()));
-        let (proxy_addr, proxy_stop, dropped) = spawn_udp_proxy(srv_addr, true, false, false).await;
+        let proxy = RistProxy::bind(address, profile).await;
+        let proxy_addr = proxy.rtp_or_gre.local_addr().unwrap();
 
         let p_str = match profile {
             RistProfile::Simple => "0",
@@ -1091,43 +1507,108 @@ async fn rist_simple_and_main_gre_loopback_with_lossy_proxy() {
         .unwrap();
         let mut push = RistPushSession::connect(target, RistClientConfig::default())
             .await
-            .unwrap();
-        for f in sample_frames(8) {
-            push.send_frame(&f).await.unwrap();
+            .unwrap_or_else(|error| {
+                let report = yams_diagnostics::DiagnosticReport::capture(&error);
+                panic!(
+                    "RIST push connect failed on {address} {profile:?}, feedback={forward_feedback}, remap={remap}: {report} ({error:?})"
+                )
+            });
+        let sender = SocketAddr::new(address, push.local_addr().port());
+        let proxy_stop = CancellationToken::new();
+        // The sender still targets P/P+1. Model a NAT that assigns an unrelated
+        // source port to RTCP only. Both adjacent sockets are kept open.
+        let mapped_rtcp = if remap {
+            let socket = UdpSocket::bind(SocketAddr::new(address, 0)).await.unwrap();
+            assert_ne!(socket.local_addr().unwrap().port(), proxy_addr.port() + 1);
+            Some(socket)
+        } else {
+            None
+        };
+        let proxy_task = tokio::spawn(proxy.run(
+            Some(sender),
+            srv_addr,
+            forward_feedback,
+            mapped_rtcp,
+            proxy_stop.clone(),
+        ));
+        let (frames, expected) = marked_rist_frames(8);
+        for f in &frames {
+            push.send_frame(f).await.unwrap();
             tokio::time::sleep(Duration::from_millis(15)).await;
         }
         push.pump(Duration::from_millis(250)).await.unwrap();
-        assert!(dropped.load(Ordering::Relaxed) >= 1);
-
-        let sub = handle
-            .subscribe(SubscribeRequest::current(
-                PlayProtocol::HTTPFLV,
-                StreamIdentifier::new("live".into(), "rist".into()).unwrap(),
-                PlaybackOptions::default(),
-            ))
-            .await;
-        assert!(
-            sub.is_ok(),
-            "{profile:?}: expected active StreamCenter publication"
-        );
-        if let Ok(s) = sub {
-            let _ = s.close().await;
-        }
-        let _ = push.finish().await;
+        let retransmits = push.rexmit_packets();
         proxy_stop.cancel();
+        let trace = proxy_task.await.unwrap();
+        let case = format!("{address:?}/{profile:?}, feedback={forward_feedback}, remap={remap}");
+        assert_eq!(
+            trace.misdirected_rtcp, 0,
+            "{case}: receiver sent feedback to RTP + 1 instead of the observed RTCP source"
+        );
+        // Without repair a TS continuity error can legitimately close the ingest.
+        if forward_feedback {
+            let mut sub = handle
+                .subscribe(SubscribeRequest::current(
+                    PlayProtocol::HTTPFLV,
+                    StreamIdentifier::new("live".into(), "rist".into()).unwrap(),
+                    PlaybackOptions::default(),
+                ))
+                .await
+                .unwrap_or_else(|e| {
+                    panic!("{case}: expected active StreamCenter publication: {e}")
+                });
+            let restored = timeout(Duration::from_secs(1), async {
+                while let Some(frame) = sub.recv().await.unwrap() {
+                    if let MediaFrame::Video {
+                        payload: VideoFrameUnit::H264 { nal_units },
+                        ..
+                    } = frame
+                        && nal_units.contains(&expected)
+                    {
+                        return true;
+                    }
+                }
+                false
+            })
+            .await
+            .unwrap_or(false);
+            sub.close().await.unwrap();
+            assert!(
+                restored,
+                "{case}: StreamCenter did not deliver the complete marked IDR"
+            );
+        }
+        push.finish().await.unwrap();
         stop.cancel();
-        let _ = srv_task.await;
-        let _ = c_task.await;
+        srv_task.await.unwrap().unwrap();
+        c_task.await.unwrap().unwrap();
+        let lost = trace
+            .dropped
+            .expect("proxy must drop the marked RTP packet");
+        assert!(trace.sender_rtcp > 0, "{case}: no sender RTCP");
+        assert!(
+            trace.matching_nacks > 0,
+            "{case}: no Range NACK for {}",
+            lost.header.sequence_number
+        );
+        assert_eq!(
+            retransmits > 0,
+            forward_feedback,
+            "{case}: unexpected sender retransmission count {retransmits}"
+        );
+        assert_eq!(
+            trace.matching_retransmits > 0,
+            forward_feedback,
+            "{case}: missing or unrequested repair"
+        );
     }
 }
 
 #[tokio::test]
+#[ignore = "external librist interop requires ristsender and ristreceiver on PATH or YAMS_RIST_SENDER and YAMS_RIST_RECEIVER"]
 async fn rist_real_librist_sender_and_receiver_interop() {
-    let sender_bin = "/opt/homebrew/bin/ristsender";
-    let receiver_bin = "/opt/homebrew/bin/ristreceiver";
-    if !std::path::Path::new(sender_bin).exists() || !std::path::Path::new(receiver_bin).exists() {
-        return;
-    }
+    let sender_bin = interop_tool("ristsender", "YAMS_RIST_SENDER");
+    let receiver_bin = interop_tool("ristreceiver", "YAMS_RIST_RECEIVER");
 
     for (profile, p_flag) in [(RistProfile::Simple, "0"), (RistProfile::Main, "1")] {
         let mut center = StreamCenter::new();
@@ -1152,15 +1633,30 @@ async fn rist_real_librist_sender_and_receiver_interop() {
         )
         .await
         .unwrap();
-        let rist_port = srv.bound_port();
+        let destination = srv.local_addr();
         let srv_task = tokio::spawn(srv.run_until(stop.clone()));
+        let proxy_stop = CancellationToken::new();
+        let (rist_port, proxy_task) = if profile == RistProfile::Simple {
+            let proxy = RistProxy::bind(destination.ip(), profile).await;
+            let port = proxy.rtp_or_gre.local_addr().unwrap().port();
+            let mapped = UdpSocket::bind(SocketAddr::new(destination.ip(), 0))
+                .await
+                .unwrap();
+            let task =
+                tokio::spawn(proxy.run(None, destination, true, Some(mapped), proxy_stop.clone()));
+            (port, Some(task))
+        } else {
+            (destination.port(), None)
+        };
 
         // Local UDP socket feeding MPEG-TS into ristsender.
         let src_udp = UdpSocket::bind("127.0.0.1:0").await.unwrap();
         let src_in_udp = UdpSocket::bind("127.0.0.1:0").await.unwrap();
         let in_port = src_in_udp.local_addr().unwrap().port();
         drop(src_in_udp);
-        let mut sender = Command::new(sender_bin)
+        let mut sender = Command::new(&sender_bin)
+            .stdin(Stdio::piped())
+            .kill_on_drop(true)
             .args([
                 "-p",
                 p_flag,
@@ -1172,12 +1668,14 @@ async fn rist_real_librist_sender_and_receiver_interop() {
                 &format!("rist://127.0.0.1:{rist_port}"),
             ])
             .stdout(Stdio::null())
-            .stderr(Stdio::null())
-            .kill_on_drop(true)
+            .stderr(Stdio::piped())
             .spawn()
             .unwrap();
-        // librist can publish on control traffic before its input socket
-        // is ready. Keep feeding while we wait for an actual media sample.
+        let (arm, trigger) = tokio::sync::oneshot::channel();
+        let (expected, batches) = rist_interop_input(trigger);
+        let mut arm = Some(arm);
+        let mut video = 0;
+        let mut audio = 0;
         let request = SubscribeRequest::current(
             PlayProtocol::HTTPFLV,
             StreamIdentifier::new("live".into(), "librist".into()).unwrap(),
@@ -1192,38 +1690,89 @@ async fn rist_real_librist_sender_and_receiver_interop() {
             .unwrap_or_else(|_| panic!("{profile:?}: no librist publication"))
             .unwrap()
             .expect("live test server");
-            let received = timeout(Duration::from_secs(2), async {
+            let received = timeout(Duration::from_secs(5), async {
                 while let Some(frame) = sub.recv().await.unwrap() {
-                    if matches!(frame, MediaFrame::Audio { .. } | MediaFrame::Video { .. }) {
+                    match &frame {
+                        MediaFrame::Audio { .. } => audio += 1,
+                        MediaFrame::Video { .. } => video += 1,
+                        _ => continue,
+                    }
+                    if profile == RistProfile::Main {
                         return true;
+                    }
+                    if frame.is_video_key_frame()
+                        && let MediaFrame::Video {
+                            payload: VideoFrameUnit::H264 { nal_units },
+                            ..
+                        } = frame
+                    {
+                        if let Some(send) = arm.take() {
+                            // Publication alone does not establish a usable TS clock.
+                            send.send(()).expect("live librist input");
+                        } else if nal_units.contains(&expected) {
+                            return true;
+                        }
                     }
                 }
                 false
             })
             .await;
             sub.close().await.unwrap();
-            assert!(
-                matches!(received, Ok(true)),
-                "{profile:?}: no demuxed librist sample"
-            );
+            received
         };
         let target = SocketAddr::from((Ipv4Addr::LOCALHOST, in_port));
         let feed = async {
-            let ts_data = mux_sample_ts(120);
-            for chunk in ts_data.chunks(7 * TS_PACKET_LEN).cycle() {
-                src_udp.send_to(chunk, target).await.unwrap();
-                tokio::time::sleep(Duration::from_millis(12)).await;
+            for ts in batches {
+                for chunk in ts.chunks(RIST_INPUT_BYTES) {
+                    assert_eq!(src_udp.send_to(chunk, target).await.unwrap(), chunk.len());
+                    tokio::time::sleep(Duration::from_millis(12)).await;
+                }
             }
         };
-        tokio::select! {
+        // Polling Child::wait closes its stdin, even if select! cancels the
+        // wait. The Windows librist tools use it to keep the sender alive.
+        let sender_stdin = sender.stdin.take().expect("piped ristsender stdin");
+        let got_frame = tokio::select! {
             result = sender.wait() => panic!("{profile:?}: ristsender exited early: {result:?}"),
             _ = feed => panic!("empty MPEG-TS input"),
-            _ = receive => {}
+            received = receive => received,
+        };
+        proxy_stop.cancel();
+        let trace = match proxy_task {
+            Some(task) => Some(task.await.unwrap()),
+            None => None,
+        };
+        drop(sender_stdin);
+        let output = finish_interop_tool(sender, "ristsender").await;
+        let stage = match profile {
+            RistProfile::Main => "first media",
+            RistProfile::Simple if arm.is_some() => "first unmarked H.264 keyframe",
+            RistProfile::Simple => "complete repaired IDR",
+        };
+        let progress = format!(
+            "{profile:?}: waiting for {stage}, video={video}, audio={audio}, outcome={got_frame:?}"
+        );
+        if let Some(trace) = trace {
+            assert!(
+                trace.dropped.is_some(),
+                "{progress}: no marked librist packet dropped"
+            );
+            assert_eq!(trace.misdirected_rtcp, 0, "{progress}");
+            assert!(
+                trace.matching_nacks > 0,
+                "{progress}: no standard Range NACK sent to librist"
+            );
+            assert!(
+                trace.matching_retransmits > 0,
+                "{progress}: librist did not return the missing payload"
+            );
         }
-        sender.kill().await.unwrap();
-        stop.cancel();
-        let _ = srv_task.await;
-        let _ = c_task.await;
+        assert!(
+            matches!(got_frame, Ok(true)),
+            "{progress}: ristsender stderr: {}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        stop_interop_server(stop, srv_task, c_task).await;
     }
 
     // Egress: PreparedRistServer (Main GRE) -> ristreceiver -> UDP listener.
@@ -1259,7 +1808,9 @@ async fn rist_real_librist_sender_and_receiver_interop() {
         .unwrap();
     let out_udp = UdpSocket::bind("127.0.0.1:0").await.unwrap();
     let out_port = out_udp.local_addr().unwrap().port();
-    let mut receiver = Command::new(receiver_bin)
+    let receiver = Command::new(receiver_bin)
+        .stdin(Stdio::piped())
+        .kill_on_drop(true)
         .args([
             "-p",
             "1",
@@ -1272,7 +1823,6 @@ async fn rist_real_librist_sender_and_receiver_interop() {
         ])
         .stdout(Stdio::null())
         .stderr(Stdio::piped())
-        .kill_on_drop(true)
         .spawn()
         .unwrap();
     wait_for_players(&handle, "egress", 1).await;
@@ -1293,16 +1843,13 @@ async fn rist_real_librist_sender_and_receiver_interop() {
     })
     .await;
     pub_handle.close().await.unwrap();
-    let _ = receiver.kill().await;
-    let rx_out = receiver.wait_with_output().await.unwrap();
+    let rx_out = finish_interop_tool(receiver, "ristreceiver").await;
     assert!(
         matches!(recv_res, Ok(Ok((n, _))) if n >= TS_PACKET_LEN && rbuf[0] == TS_SYNC_BYTE),
         "expected ristreceiver to receive MPEG-TS packets from PreparedRistServer\nSTDERR:\n{}",
         String::from_utf8_lossy(&rx_out.stderr),
     );
-    stop.cancel();
-    let _ = srv_task.await;
-    let _ = c_task.await;
+    stop_interop_server(stop, srv_task, c_task).await;
 }
 
 #[tokio::test]
@@ -1950,6 +2497,70 @@ async fn srt_pull_delivers_frames_before_stop_without_eof_drain() {
     let _ = c_task.await;
 }
 
+// Only count stages of the initial exchange. Never retain or log packet bytes.
+#[derive(Debug, Default)]
+struct RistHandshakeCounts {
+    sent: AtomicUsize,
+    received: AtomicUsize,
+    requests: AtomicUsize,
+    responses: AtomicUsize,
+}
+
+struct RistHandshakeTap(Arc<RistHandshakeCounts>);
+
+impl client_utils::tap::WireTap for RistHandshakeTap {
+    const ENABLED: bool = true;
+
+    fn on_event(&mut self, _: std::time::Instant, event: client_utils::tap::TapEvent) {
+        use client_utils::tap::{TapDir, TapEvent, TapTransportKind};
+        use rtp_formats::rtcp::{RtcpPacket, compound_packet::RtcpCompoundPacket};
+        use wire_codec::WireDecode;
+
+        let TapEvent::TransportUnit {
+            direction,
+            kind,
+            payload,
+            ..
+        } = event
+        else {
+            return;
+        };
+        let control = match kind {
+            TapTransportKind::Rtcp { .. } => payload,
+            TapTransportKind::RistGre { .. } => {
+                let Some((_, _, inner)) = rist_formats::GrePacket::decode_exact(payload)
+                    .ok()
+                    .and_then(|gre| gre.split_reduced_overhead())
+                else {
+                    return;
+                };
+                inner
+            }
+            _ => return,
+        };
+        let Ok(packet) = RtcpCompoundPacket::decode_exact(control) else {
+            return;
+        };
+        match direction {
+            TapDir::Rx => &self.0.received,
+            TapDir::Tx => &self.0.sent,
+        }
+        .fetch_add(1, Ordering::Relaxed);
+        for part in packet.packets() {
+            if let RtcpPacket::App(app) = part
+                && app.name == rist_formats::RIST_APP_NAME
+            {
+                match (direction, app.header.count) {
+                    (TapDir::Rx, rist_formats::RIST_APP_SUBTYPE_ECHO_REQUEST) => &self.0.requests,
+                    (TapDir::Tx, rist_formats::RIST_APP_SUBTYPE_ECHO_RESPONSE) => &self.0.responses,
+                    _ => continue,
+                }
+                .fetch_add(1, Ordering::Relaxed);
+            }
+        }
+    }
+}
+
 #[tokio::test]
 async fn rist_egress_delivers_large_initial_hd_keyframe_and_blocks_spoofed_first_packet() {
     for (profile, p_num) in [(RistProfile::Main, 1), (RistProfile::Simple, 0)] {
@@ -2163,15 +2774,23 @@ async fn rist_egress_delivers_large_initial_hd_keyframe_and_blocks_spoofed_first
         let (ctrl_tx, mut ctrl_rx) = mpsc::channel(4);
         let (tx, mut rx) = mpsc::channel(64);
         let url = format!("rist://{egress_addr}?profile={p_num}");
-        let pull_task = tokio::spawn(async move {
+        let counts = Arc::new(RistHandshakeCounts::default());
+        let tap = RistHandshakeTap(Arc::clone(&counts));
+        let mut pull_task = tokio::spawn(async move {
             let mut sink = TokioMpscMediaSink::new(tx);
             RistClient::default()
+                .with_tap(tap)
                 .pull(&url, &mut sink, Some(&mut ctrl_rx))
                 .await
         });
 
         // Wait for the confirmed client to subscribe, then emit the 120 KiB keyframe immediately.
-        wait_for_players(&handle, stream_id.stream_name(), 1).await;
+        tokio::select! {
+            result = &mut pull_task => {
+                panic!("{profile:?}: RIST pull exited before subscribing: {result:?}, {counts:?}");
+            }
+            _ = wait_for_players(&handle, stream_id.stream_name(), 1) => {},
+        }
         pub_handle.send(cfg_frame).await.unwrap();
         pub_handle.send(key_frame).await.unwrap();
         // The next PES delimits the unbounded video PES. Its RTP packets
@@ -2395,4 +3014,117 @@ async fn srt_push_wait_io_keeps_idle_session_alive_past_idle_timeout() {
     stop.cancel();
     let _ = srv_task.await;
     let _ = c_task.await;
+}
+
+#[tokio::test]
+async fn rist_egress_recovers_lost_challenge_and_lost_reply_only_after_heartbeat() {
+    use std::time::Instant;
+
+    use rist_proto::{RistAction, RistSessionConfig, RistSessionEngine};
+    use stream_center::{events::PublishRequest, stream_source::PublishProtocol};
+
+    fn control(profile: RistProfile, actions: Vec<RistAction>) -> Bytes {
+        assert_eq!(actions.len(), 1);
+        match (profile, actions.into_iter().next().unwrap()) {
+            (RistProfile::Simple, RistAction::SendRtcp(bytes))
+            | (RistProfile::Main, RistAction::SendGre(bytes)) => bytes,
+            _ => panic!("expected a single control datagram"),
+        }
+    }
+
+    fn respond(peer: &mut RistSessionEngine, bytes: Bytes) -> Bytes {
+        let now = Instant::now();
+        let actions = match peer.profile() {
+            RistProfile::Simple => peer.on_rtcp_datagram(bytes, now),
+            RistProfile::Main => peer.on_gre_datagram(bytes, now),
+        };
+        control(peer.profile(), actions.unwrap())
+    }
+
+    async fn receive(socket: &UdpSocket, expected: SocketAddr) -> Bytes {
+        let mut buf = [0; 2048];
+        let (n, from) = timeout(Duration::from_secs(1), socket.recv_from(&mut buf))
+            .await
+            .expect("no egress challenge")
+            .unwrap();
+        assert_eq!(from, expected);
+        Bytes::copy_from_slice(&buf[..n])
+    }
+
+    for profile in [RistProfile::Simple, RistProfile::Main] {
+        for lose_reply in [false, true] {
+            let mut center = StreamCenter::new();
+            let handle = center.handle();
+            let stop = CancellationToken::new();
+            let c_stop = stop.clone();
+            let c_task = tokio::spawn(async move { center.run_until(c_stop.cancelled()).await });
+            let config = RistServerConfig {
+                port: 0,
+                profile,
+                mode: RistServerMode::Egress,
+                ..Default::default()
+            };
+            let stream = StreamIdentifier::new(config.app.clone(), config.stream.clone()).unwrap();
+            let publication = handle
+                .publish(PublishRequest::new(PublishProtocol::RIST, stream.clone()))
+                .await
+                .unwrap();
+            let sockets = RistProxy::bind(config.address, profile).await;
+            let socket = sockets.rtcp.as_ref().unwrap_or(&sockets.rtp_or_gre);
+            let srv = PreparedRistServer::bind(
+                config,
+                handle.clone(),
+                AdmissionService::local_development(),
+                None,
+            )
+            .await
+            .unwrap();
+            let dst = srv.rtcp_local_addr().unwrap_or(srv.local_addr());
+            let srv_task = tokio::spawn(srv.run_until(stop.clone()));
+
+            let now = Instant::now();
+            let mut peer = RistSessionEngine::new(RistSessionConfig::new(profile, 12), 1, now);
+            let due = peer.next_deadline(now);
+            tokio::time::sleep_until(due.into()).await;
+            let heartbeat = control(profile, peer.poll(due).unwrap());
+            socket.send_to(&heartbeat, dst).await.unwrap();
+            let first = receive(socket, dst).await;
+            if lose_reply {
+                // Deliver the request to the real engine but discard its reply.
+                let _lost = respond(&mut peer, first.clone());
+            }
+            // In the other case the request never reached the engine. No timer
+            // may send another challenge or let either peer subscribe.
+            let mut buf = [0; 2048];
+            assert!(
+                timeout(due.duration_since(now), socket.recv_from(&mut buf))
+                    .await
+                    .is_err()
+            );
+            assert_eq!(handle.describe(&stream).await.unwrap().subscriber_count, 0);
+            let next = peer.next_deadline(Instant::now());
+            let heartbeat = control(profile, peer.poll(next).unwrap());
+            socket.send_to(&heartbeat, dst).await.unwrap();
+            let retry = receive(socket, dst).await;
+            assert!(retry == first, "{profile:?}: retry changed the challenge");
+            assert_eq!(handle.describe(&stream).await.unwrap().subscriber_count, 0);
+            let reply = respond(&mut peer, retry);
+            socket.send_to(&reply, dst).await.unwrap();
+
+            timeout(Duration::from_secs(1), async {
+                loop {
+                    let n = handle.describe(&stream).await.unwrap().subscriber_count;
+                    if n > 0 {
+                        assert_eq!(n, 1);
+                        break;
+                    }
+                    tokio::time::sleep(Duration::from_millis(5)).await;
+                }
+            })
+            .await
+            .unwrap_or_else(|_| panic!("{profile:?} lose_reply={lose_reply}: no subscriber"));
+            publication.close().await.unwrap();
+            stop_interop_server(stop, srv_task, c_task).await;
+        }
+    }
 }

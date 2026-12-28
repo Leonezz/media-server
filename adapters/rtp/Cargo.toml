@@ -9,6 +9,10 @@ authors.workspace = true
 [lib]
 crate-type = ["lib"]
 
+[features]
+# Only endpoints receiving Opus RED need the session's FEC history.
+opus-red = ["dep:rtp-session", "dep:smallvec"]
+
 [dependencies]
 yams-diagnostics = { workspace = true, features = ["macros"] }
 thiserror = { workspace = true }
@@ -27,6 +31,8 @@ iana-formats = { workspace = true }
 mpegts-adapter = { workspace = true }
 mpegts-formats = { workspace = true }
 rtp-formats = { workspace = true, features = ["codecs"] }
+rtp-session = { workspace = true, optional = true }
 sdp-formats = { workspace = true }
+smallvec = { workspace = true, optional = true }
 media-core = { workspace = true }
 wire-codec = { workspace = true }

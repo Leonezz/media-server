@@ -3823,20 +3823,27 @@ fn prores_uses_frame_headers_without_synthesizing_a_configuration_or_hiding_a_da
     assert!(remote.frames.is_empty());
 }
 
-#[test]
-fn returning_from_an_external_eac3_sample_starts_a_fresh_generation() {
-    use mp4_formats::{
-        boxes::{DataEntryUrlBox, DataInformationBox, DataReferenceEntry},
-        header::parse_child_boxes,
-    };
-    // The moov follows mdat. Keep the original local chunk offsets and
-    // move just the second chunk to an external data reference.
+fn edit_eac3_track(edit: impl Fn(&mut MediaInformationBox)) -> analyzer_inputs::AnalysisSession {
+    // The moov follows mdat, so edits preserve the original chunk offsets.
     let mut out = Vec::new();
     let bytes = Bytes::from_static(include_bytes!("../../decode/tests/audio.mp4"));
-    for mut child in parse_child_boxes(bytes).unwrap() {
+    for mut child in mp4_formats::header::parse_child_boxes(bytes).unwrap() {
         if child.header.box_type == FourCC::MOOV {
             let mut movie = MovieBox::decode_exact(child.payload).unwrap();
-            let minf = &mut movie.tracks[2].mdia.minf;
+            edit(&mut movie.tracks[2].mdia.minf);
+            child.payload = movie.encode_to_bytes().unwrap();
+        }
+        out.extend(child.encode_to_bytes().unwrap());
+    }
+    analyzer_inputs::Inputs::from_bytes("audio.mp4", out.into(), None).unwrap()
+}
+
+fn eac3_switch(external: bool) -> analyzer_inputs::AnalysisSession {
+    use mp4_formats::boxes::{DataEntryUrlBox, DataInformationBox, DataReferenceEntry};
+    edit_eac3_track(|minf| {
+        let stbl = &mut minf.stbl;
+        let mut entry = stbl.stsd.entries[0].clone();
+        if external {
             let mut refs = DataInformationBox::self_contained();
             refs.dref
                 .entries
@@ -3845,25 +3852,82 @@ fn returning_from_an_external_eac3_sample_starts_a_fresh_generation() {
                     location: "external.m4a".into(),
                 }));
             minf.dinf = Some(refs);
-            let stbl = &mut minf.stbl;
-            let mut entry = stbl.stsd.entries[0].clone();
             let SampleEntry::Eac3 { audio, .. } = &mut entry else {
                 panic!("expected ec-3")
             };
             audio.data_reference_index = 2;
-            stbl.stsd.entries.push(entry);
-            stbl.stsc.entries = [(1, 1), (2, 2), (3, 1)]
-                .map(|(chunk, slot)| StscEntry {
-                    first_chunk: NonZeroU32::new(chunk).unwrap(),
-                    samples_per_chunk: 1,
-                    sample_description_index: NonZeroU32::new(slot).unwrap(),
-                })
-                .into();
-            child.payload = movie.encode_to_bytes().unwrap();
         }
-        out.extend(child.encode_to_bytes().unwrap());
+        stbl.stsd.entries.push(entry);
+        stbl.stsc.entries = [(1, 1), (2, 2), (3, 1)]
+            .map(|(chunk, slot)| StscEntry {
+                first_chunk: NonZeroU32::new(chunk).unwrap(),
+                samples_per_chunk: 1,
+                sample_description_index: NonZeroU32::new(slot).unwrap(),
+            })
+            .into();
+    })
+}
+
+#[test]
+fn eac3_rejected_sample_clock_is_not_hidden_by_a_valid_packet() {
+    let s = edit_eac3_track(|minf| {
+        minf.stbl.stts.entries[0].sample_delta = 1024;
+    });
+    let frames = s.track_frames(TrackId(2));
+    let sample = frames[1];
+    // The clock is invalid, the physical packet is intact. It can be
+    // inspected and decoded, but the original row cannot be remuxed.
+    assert!(!s.frame(sample).unwrap().is_corrupted);
+    let record = s.mp4_record(sample).unwrap();
+    assert!(!record.delivered);
+    assert_eq!(record.source.generation, 0);
+    assert_eq!(record.config, Some(frames[0]));
+    assert_eq!(record.clock().unwrap().duration, 1024);
+    assert_eq!(record.audible_samples, Some(0..1536));
+    let frame = sample.0 as usize;
+    assert!(
+        s.export_plan(analyzer_inputs::ExportRange {
+            start_frame: frame,
+            end_frame: frame,
+            snap_to_gop_idr: false,
+        })
+        .is_err()
+    );
+    assert!(
+        s.frame_diagnostics(sample).any(
+            |d| d.code == "MP4_INVALID_SAMPLE" && d.detail.contains("mp4.invalid_sample_table")
+        )
+    );
+}
+
+#[test]
+fn equal_eac3_descriptions_keep_the_selected_slot_and_track_generation() {
+    let s = eac3_switch(false);
+    let track = TrackId(2);
+    let desc = s.mp4_descriptions(track);
+    assert_eq!(desc[0].eac3_config(), desc[1].eac3_config());
+    assert_ne!(desc[0].record, desc[1].record);
+    let mut audio = s
+        .track_frames(track)
+        .iter()
+        .copied()
+        .filter(|&id| s.frame(id).unwrap().kind == FrameKind::Audio);
+    for (slot, generation) in [(1, 1), (2, 2), (1, 3), (1, 3)] {
+        let sample = s.mp4_record(audio.next().unwrap()).unwrap();
+        assert_eq!(sample.source.description_index, slot);
+        assert_eq!(sample.source.generation, generation);
+        let id = sample.config.unwrap();
+        assert_eq!(s.mp4_record(id).unwrap().source.generation, generation);
+        assert_eq!(
+            Some(&s.frame(id).unwrap().byte_range),
+            desc[slot as usize - 1].record.as_ref()
+        );
     }
-    let s = analyzer_inputs::Inputs::from_bytes("gap.mp4", out.into(), None).unwrap();
+}
+
+#[test]
+fn returning_from_an_external_eac3_sample_starts_a_fresh_generation() {
+    let s = eac3_switch(true);
     let track = TrackId(2);
     assert_eq!(
         s.mp4_descriptions(track)[1].status,
@@ -3906,6 +3970,10 @@ fn enhanced_ac3_configures_from_dec3_and_checks_each_real_sample_in_place() {
     let record = desc.record.clone().unwrap();
     assert_eq!(config.byte_range, record);
     assert_eq!(&FILE[record.start - 4..record.start], b"dec3");
+    assert!(
+        matches!(analyzer_inputs::effective_audio_config(&s, config.id),
+        Some(codec_common::audio::AudioConfig::Eac3(cfg)) if Some(cfg) == desc.eac3_config())
+    );
     let mut invalid = FILE.to_vec();
     invalid[record.start + 2] |= 0xc0; // reserved fscod = 3
     let invalid = open(invalid.into());
@@ -3949,7 +4017,39 @@ fn enhanced_ac3_configures_from_dec3_and_checks_each_real_sample_in_place() {
     corrupt[items[1].byte_range.end - 1] ^= 1;
     let broken = open(corrupt.into());
     assert!(broken.frame(items[1].id).unwrap().is_corrupted);
-    assert!(!broken.frame(items[2].id).unwrap().is_corrupted);
+    let rejected = broken.mp4_record(items[1].id).unwrap();
+    assert_eq!(rejected.source.generation, 0);
+    let recovered = broken.track_frames(id)[3];
+    let recovered_frame = broken.frame(recovered).unwrap();
+    assert_eq!(recovered_frame.kind, FrameKind::Audio);
+    assert_eq!(recovered_frame.byte_range, items[2].byte_range);
+    assert!(!recovered_frame.is_corrupted);
+    let recovered = broken.mp4_record(recovered).unwrap();
+    assert_eq!(recovered.source.generation, 1);
+    assert_ne!(recovered.config, rejected.config);
+    // A CRC-checked short group remains inspectable with its real PCM
+    // duration. It cannot commit a generation on behalf of the adapter.
+    let mut partial = FILE.to_vec();
+    let packet = &mut partial[items[2].byte_range.clone()];
+    packet[4] ^= 0x10; // numblkscod = 2 (three blocks)
+    let end = packet.len() - 2;
+    let crc = wire_codec::crc::crc16_8005(0, &packet[2..end]);
+    packet[end..].copy_from_slice(&crc.to_be_bytes());
+    let partial = open(partial.into());
+    let frames = partial.track_frames(id);
+    let short = frames[2];
+    assert!(!partial.frame(short).unwrap().is_corrupted);
+    assert!(
+        partial
+            .frame_diagnostics(short)
+            .any(|d| d.code == "MP4_EAC3_PARTIAL_SAMPLE")
+    );
+    let short = partial.mp4_record(short).unwrap();
+    assert_eq!(short.audible_samples, Some(0..768));
+    assert_eq!(short.config, Some(frames[0]));
+    let next = partial.mp4_record(frames[4]).unwrap();
+    assert_eq!(next.source.generation, 2);
+    assert_eq!(next.config, Some(frames[3]));
     // Change the declared centre-only programme to stereo while retaining
     // valid sync frames. No other audio track may inherit that description.
     let mut mismatch = FILE.to_vec();

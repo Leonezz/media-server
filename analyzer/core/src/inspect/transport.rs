@@ -59,11 +59,7 @@ impl InspectView {
         if self.snapshot.source_id != session.source_id {
             return false;
         }
-        let packets = session.transport_packet_range(transport_id);
-        let first = packets.start.max(from).max(payload.indexed_end);
-        if first >= packets.end {
-            return false;
-        }
+        let first = from.max(payload.indexed_end);
         let Some(wire) = session
             .transport_event(transport_id)
             .and_then(|e| e.wire.as_ref())
@@ -80,39 +76,45 @@ impl InspectView {
         }
         let depth = data.depth + 1;
         let before = self.tree.nodes.len();
-        self.tree.nodes.reserve(packets.end - first);
-        payload.indexed_end = packets.end;
-        for packet in session.packets.range(first..packets.end) {
-            let Some(local) = session.verified_packet_overlap(wire, packet) else {
+        for range in session.transport_packet_ranges(transport_id) {
+            let start = first.max(range.start);
+            if start >= range.end {
                 continue;
-            };
-            // Complete packets use a lazy group. A split tag or box keeps
-            // its actual extent here and opens a branch in media coordinates.
-            let (coding, value, meaning) = if local.len() == packet.byte_range.len() {
-                let protocol = session.packet_label(packet);
-                (BitCoding::Group, SyntaxValue::Group, protocol)
-            } else {
-                (
-                    BitCoding::Blob,
-                    SyntaxValue::BytesRange {
-                        start: local.start as u32,
-                        len: local.len() as u32,
-                    },
-                    Cow::Owned(format!("{} · partial", session.packet_label(packet))),
-                )
-            };
-            self.tree.nodes.push(SyntaxNode {
-                id: NodeId(self.tree.nodes.len() as u32),
-                parent: Some(payload.node),
-                depth,
-                desc: payload.packet.descriptor(),
-                index: Some(packet.id.0),
-                span: BitSpan::from_byte_range(local.start, local.end),
-                coding,
-                value,
-                meaning: Some(meaning),
-                status: NodeStatus::Ok,
-            });
+            }
+            self.tree.nodes.reserve(range.end - start);
+            payload.indexed_end = range.end;
+            for packet in session.packets.range(start..range.end) {
+                let Some(local) = session.verified_packet_overlap(wire, packet) else {
+                    continue;
+                };
+                // Complete packets use a lazy group. A split tag or box keeps
+                // its actual extent here and opens a branch in media coordinates.
+                let (coding, value, meaning) = if local.len() == packet.byte_range.len() {
+                    let protocol = session.packet_label(packet);
+                    (BitCoding::Group, SyntaxValue::Group, protocol)
+                } else {
+                    (
+                        BitCoding::Blob,
+                        SyntaxValue::BytesRange {
+                            start: local.start as u32,
+                            len: local.len() as u32,
+                        },
+                        Cow::Owned(format!("{} · partial", session.packet_label(packet))),
+                    )
+                };
+                self.tree.nodes.push(SyntaxNode {
+                    id: NodeId(self.tree.nodes.len() as u32),
+                    parent: Some(payload.node),
+                    depth,
+                    desc: payload.packet.descriptor(),
+                    index: Some(packet.id.0),
+                    span: BitSpan::from_byte_range(local.start, local.end),
+                    coding,
+                    value,
+                    meaning: Some(meaning),
+                    status: NodeStatus::Ok,
+                });
+            }
         }
         self.tree.nodes.len() != before
     }
@@ -176,8 +178,7 @@ impl InspectView {
         {
             return None;
         }
-        let start = wire.media_offset(range.start)?;
-        Some(start..start.checked_add(range.len())?)
+        wire.media_slice(range)
     }
 
     /// Only packets whose bytes were verified against the captured payload.

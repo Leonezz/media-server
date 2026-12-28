@@ -33,6 +33,21 @@ struct WhepFixture {
 }
 
 async fn pending_offer(want_video: bool) -> (WhepFixture, String) {
+    pending_offer_with_layers(
+        want_video,
+        &observability::ObservabilityHub::noop(),
+        Vec::new(),
+        Default::default(),
+    )
+    .await
+}
+
+async fn pending_offer_with_layers(
+    want_video: bool,
+    hub: &observability::ObservabilityHub,
+    rids: Vec<String>,
+    options: stream_types::PlaybackOptions,
+) -> (WhepFixture, String) {
     use crate::negotiate::{
         ServerDescriptionParams, WhepClientAnswerParams, generate_whep_offer,
         negotiate_whep_server_offer_as_client,
@@ -41,14 +56,18 @@ async fn pending_offer(want_video: bool) -> (WhepFixture, String) {
 
     let id = StreamIdentifier::new("live".into(), "viewer".into()).unwrap();
     let (tx, task) = spawn_center();
-    let publisher = tx
-        .publish(PublishRequest::new(PublishProtocol::RTMP, id.clone()))
-        .await
-        .unwrap();
+    let protocol = if rids.is_empty() {
+        PublishProtocol::RTMP
+    } else {
+        PublishProtocol::WebRTC
+    };
+    let mut request = PublishRequest::new(protocol, id.clone());
+    request.track_ids.simulcast_rids = rids;
+    let publisher = tx.publish(request).await.unwrap();
     let sub = tx
         .subscribe(
-            SubscribeRequest::current(PlayProtocol::WebRTC, id.clone(), Default::default())
-                .with_delivery(media_core::delivery::DeliveryPolicy::Live {
+            SubscribeRequest::current(PlayProtocol::WebRTC, id.clone(), options).with_delivery(
+                media_core::delivery::DeliveryPolicy::Live {
                     // Exercise the former protocol fast-forward threshold independently
                     // of the source's smaller default window.
                     limits: media_core::delivery::QueueLimits::new(
@@ -58,7 +77,8 @@ async fn pending_offer(want_video: bool) -> (WhepFixture, String) {
                     )
                     .unwrap(),
                     recovery_timeout: Duration::from_secs(8),
-                }),
+                },
+            ),
         )
         .await
         .unwrap();
@@ -89,7 +109,7 @@ async fn pending_offer(want_video: bool) -> (WhepFixture, String) {
     })
     .unwrap();
     let obs = WebRtcSessionObs::register(
-        &observability::ObservabilityHub::noop(),
+        hub,
         "viewer".into(),
         id.to_string(),
         IceMode::Lite,
@@ -126,6 +146,42 @@ async fn pending_offer(want_video: bool) -> (WhepFixture, String) {
         },
         answer.local_sdp,
     )
+}
+
+#[tokio::test]
+async fn whep_layer_initial_target_distinguishes_auto_from_resolved_rid() {
+    use stream_types::{LayerId, LayerSelection, PlaybackOptions};
+
+    for rids in [vec!["h".to_owned()], vec!["h".to_owned(), "l".to_owned()]] {
+        for target in [Some("h"), None] {
+            let hub = observability::ObservabilityHub::new(Default::default());
+            let layer = target.map_or(LayerSelection::Auto, |rid| {
+                LayerSelection::Fixed(LayerId::new(rid.into()).unwrap())
+            });
+            let options =
+                PlaybackOptions::new(Default::default(), Default::default(), layer).unwrap();
+            let (fixture, _) = pending_offer_with_layers(true, &hub, rids.clone(), options).await;
+            let StreamHandle::Subscribe(sub) = &fixture.session.stream_handle else {
+                unreachable!()
+            };
+            // Both viewers start on h. Only the explicit request pins that RID.
+            assert_eq!(sub.selected_layer(), Some("h"));
+            let node = hub
+                .get_node(Some("webrtc_session"), "viewer", false)
+                .unwrap();
+            let media = &node.snapshot["media"];
+            let available = media["available_layers"].as_array().unwrap();
+            assert!(
+                available
+                    .iter()
+                    .map(|rid| rid.as_str().unwrap())
+                    .eq(rids.iter().map(String::as_str))
+            );
+            assert_eq!(media["active_layer"].as_str(), None);
+            assert_eq!(media["layer_switches"].as_u64(), Some(0));
+            assert_eq!(media["target_layer"].as_str(), target);
+        }
+    }
 }
 
 async fn whep_fixture(want_video: bool) -> WhepFixture {
@@ -186,10 +242,11 @@ async fn audio_only_whep_does_not_select_video_layers_or_request_keyframes_on_la
     .expect("waiting for audio backlog");
     let pending = sub.len();
     let first = sub.recv().await.unwrap().unwrap();
-    session
-        .engine
-        .push_egress_frame(Instant::now(), first)
-        .unwrap();
+    assert!(!session.engine.can_send_media());
+    assert!(matches!(
+        session.engine.push_egress_frame(Instant::now(), first),
+        Err(crate::errors::WebRtcServerError::MediaNotReady)
+    ));
     let StreamHandle::Subscribe(sub) = &session.stream_handle else {
         unreachable!()
     };
@@ -254,6 +311,7 @@ async fn pending_answer_allows_trickle_cancellation_and_close() {
             answer,
         ) = pending_offer(false).await;
         let (_proxy, mut events) = intercept_control(&mut session);
+        let ufrag = session.engine.ice().local_ufrag().to_owned();
         let run = tokio::spawn(session.run());
         let submit = || {
             let (responder, reply) = webrtc_signaling::server::test_reply();
@@ -277,7 +335,7 @@ async fn pending_answer_allows_trickle_cancellation_and_close() {
         else {
             panic!("wrong validation request")
         };
-        assert_patch_responds(&commands).await;
+        assert_patch_responds(&commands, &ufrag).await;
         assert!(matches!(
             select_layer(&commands, "high").await.unwrap(),
             Err(WebRtcSignalingError::Conflict(_))
@@ -319,6 +377,7 @@ async fn stalled_selection_does_not_block_patch_or_close() {
         _center,
     } = whep_fixture(true).await;
     let (_proxy, mut selections) = intercept_control(&mut session);
+    let ufrag = session.engine.ice().local_ufrag().to_owned();
     let run = tokio::spawn(session.run());
     let first = select_layer(&commands, "high");
     let Some(StreamCenterEvent::SelectLayer { result_sender, .. }) =
@@ -329,7 +388,7 @@ async fn stalled_selection_does_not_block_patch_or_close() {
         panic!("missing selection")
     };
     let second = select_layer(&commands, "low");
-    assert_patch_responds(&commands).await;
+    assert_patch_responds(&commands, &ufrag).await;
     assert!(selections.is_empty());
     commands.try_send(SessionCommand::Close).unwrap();
     time::timeout(Duration::from_secs(1), run)
@@ -356,11 +415,12 @@ async fn selections_are_ordered_and_skip_cancelled_waiters() {
         _center,
     } = whep_fixture(true).await;
     let (_proxy, mut selections) = intercept_control(&mut session);
+    let ufrag = session.engine.ice().local_ufrag().to_owned();
     let run = tokio::spawn(session.run());
     let first = select_layer(&commands, "high");
     drop(select_layer(&commands, "cancelled"));
     let second = select_layer(&commands, "invalid");
-    assert_patch_responds(&commands).await;
+    assert_patch_responds(&commands, &ufrag).await;
     let StreamCenterEvent::SelectLayer {
         target_layer,
         result_sender,

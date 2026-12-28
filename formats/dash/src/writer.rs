@@ -419,11 +419,12 @@ pub(crate) fn write_mpd<W: Write>(out: &mut W, mpd: &Mpd) -> std::fmt::Result {
     for sd in &mpd.service_descriptions {
         write_service_description(out, "  ", sd)?;
     }
-    for utc in &mpd.utc_timings {
-        write_utc_timing(out, utc)?;
-    }
+    // ISO/IEC 23009-1 MPDtype orders every Period before UTCTiming.
     for period in &mpd.periods {
         write_period(out, period)?;
+    }
+    for utc in &mpd.utc_timings {
+        write_utc_timing(out, utc)?;
     }
 
     out.write_str("</MPD>\n")

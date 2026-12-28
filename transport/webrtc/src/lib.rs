@@ -16,9 +16,9 @@ use yams_diagnostics::{Diagnostic, log_failure};
 mod outbound;
 mod resolver;
 mod tunnel;
-pub use outbound::{WriteError, WriteQueue};
+pub use outbound::{TCP_QUEUE_CAP, TcpSend, TcpWrite, TcpWriter, WriteError, WriteQueue};
 pub use resolver::resolve_ice_servers;
-pub use tunnel::IceTunnelPool;
+pub use tunnel::{IceTunnelEvent, IceTunnelPool};
 
 #[derive(Clone)]
 pub struct BoundUdpSockets {

@@ -3,11 +3,13 @@ import type { CpuOverheadSnapshot } from '@/types/observability';
 
 export function CpuOverheadCards({
   cpuSnap,
+  statsEnabled,
   activeStreamsCount,
   totalThroughputMbps,
   globalSeries,
 }: {
   cpuSnap: CpuOverheadSnapshot | null;
+  statsEnabled: boolean;
   activeStreamsCount: number;
   totalThroughputMbps: number;
   globalSeries: { timestamps: number[]; metrics: Record<string, (number | null)[]> };
@@ -15,7 +17,7 @@ export function CpuOverheadCards({
   if (!cpuSnap) {
     return (
       <div className="p-4 rounded-xl bg-zinc-950/70 border border-dashed border-zinc-800 text-zinc-400">
-        当前连接的 `yam_server` 实例未开启 `cpu-stats` / `cpu-profiling` 编译选项。请使用上方命令重新编译启动。
+        {statsEnabled ? '暂未收到进程 CPU 和内存统计样本。' : '当前实例暂未提供进程 CPU 和内存统计。'}
       </div>
     );
   }

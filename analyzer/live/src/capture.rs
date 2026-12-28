@@ -24,8 +24,9 @@ use client_utils::{
     http::{native::NativeHttp1Backend, redact_url_for_debug},
     sink::{ClientControl, SequencedMediaFrame, SessionOptions},
     tap::{
-        HttpBodyKind, ManifestKind, TapBoxPosition, TapDir, TapEvent, TapFrameSource,
-        TapHandshakeEvent, TapQosEvent, TapSignalingEvent, TapTransportKind, TapUnitId, WireTap,
+        HttpBodyKind, HttpResponseLane, ManifestKind, TapBoxPosition, TapDir, TapEvent,
+        TapFrameSource, TapHandshakeEvent, TapQosEvent, TapSignalingEvent, TapTransportKind,
+        TapUnitId, WireTap,
     },
 };
 use dash_client::client::{DashClient, DashClientConfig};
@@ -187,9 +188,17 @@ pub struct CaptureOptions {
 enum Input {
     Tap(Instant, TapEvent),
     Moq(Instant, TapDir, MoqSignaling),
-    HttpBody(Instant, HttpBodyKind, Bytes),
-    HttpMedia(Range<usize>),
-    HttpBox(Instant, TapUnitId, [u8; 4], usize, Option<TapBoxPosition>),
+    HttpHead(HttpResponseLane, Instant, TapDir, Option<u16>, Bytes),
+    HttpBody(HttpResponseLane, Instant, HttpBodyKind, Bytes),
+    HttpMedia(HttpResponseLane, Range<usize>),
+    HttpBox(
+        HttpResponseLane,
+        Instant,
+        TapUnitId,
+        [u8; 4],
+        usize,
+        Option<TapBoxPosition>,
+    ),
     HttpTsPacket(Instant, TapUnitId, usize, u16, u8, bool, bool, u64),
     Manifest(Instant, ManifestKind, Bytes),
     Frame(SequencedMediaFrame),
@@ -201,10 +210,12 @@ impl Input {
     fn category(&self) -> CaptureInput {
         match self {
             Self::Tap(_, TapEvent::TransportUnit { .. }) => CaptureInput::Transport,
-            Self::Tap(_, TapEvent::Signaling(_)) | Self::Moq(..) => CaptureInput::Signaling,
+            Self::Tap(_, TapEvent::Signaling(_)) | Self::Moq(..) | Self::HttpHead(..) => {
+                CaptureInput::Signaling
+            }
             Self::Tap(_, TapEvent::Handshake(_)) => CaptureInput::Handshake,
             Self::Tap(_, TapEvent::Qos(_)) => CaptureInput::Qos,
-            Self::HttpBody(_, kind, _) => match kind {
+            Self::HttpBody(_, _, kind, _) => match kind {
                 HttpBodyKind::Body => CaptureInput::HttpBody,
                 HttpBodyKind::ChunkSize { .. } => CaptureInput::ChunkSize,
                 HttpBodyKind::ChunkData => CaptureInput::ChunkData,
@@ -212,7 +223,7 @@ impl Input {
                 HttpBodyKind::Trailers => CaptureInput::Trailers,
                 HttpBodyKind::IncompleteChunk => CaptureInput::IncompleteChunk,
             },
-            Self::HttpMedia(_) => CaptureInput::MediaWindow,
+            Self::HttpMedia(..) => CaptureInput::MediaWindow,
             Self::HttpBox(..) => CaptureInput::Box,
             Self::HttpTsPacket(..) => CaptureInput::TsPacket,
             Self::Manifest(..) => CaptureInput::Manifest,
@@ -228,14 +239,24 @@ impl Input {
             Self::Moq(now, direction, transcript) => {
                 accumulator.push_moq_signaling(recorded_at.unwrap_or(now), direction, transcript)
             }
-            Self::HttpBody(now, kind, raw) => {
+            Self::HttpHead(lane, now, direction, status, raw) => {
+                accumulator.push_http_head(lane, now, direction, status, raw);
+            }
+            Self::HttpBody(HttpResponseLane::Serial, now, kind, raw) => {
                 accumulator.push_http_body(now, kind, raw);
             }
-            Self::HttpMedia(window) => {
+            Self::HttpBody(lane, now, kind, raw) => {
+                accumulator.push_paired_body(lane, now, kind, raw)
+            }
+            Self::HttpMedia(HttpResponseLane::Serial, window) => {
                 accumulator.begin_http_media(window);
             }
-            Self::HttpBox(now, id, kind, len, position) => {
+            Self::HttpMedia(lane, window) => accumulator.begin_paired_media(lane, window),
+            Self::HttpBox(HttpResponseLane::Serial, now, id, kind, len, position) => {
                 accumulator.push_http_box(now, id, kind, len, position)
+            }
+            Self::HttpBox(lane, now, id, kind, len, position) => {
+                accumulator.push_paired_box(lane, now, id, kind, len, position)
             }
             Self::HttpTsPacket(now, id, len, pid, cc, pusi, discontinuity, stream_offset) => {
                 accumulator.push_http_ts_packet(
@@ -259,9 +280,11 @@ impl Input {
     /// Bound both payload bytes and metadata (including fan-out and fragments).
     fn cost(&self) -> (usize, usize) {
         match self {
-            Self::HttpBody(_, _, raw) | Self::Manifest(_, _, raw) => (raw.len(), 1),
             Self::Moq(_, _, transcript) => (transcript.retained_bytes(), 1),
-            Self::HttpMedia(_) | Self::HttpBox(..) | Self::HttpTsPacket(..) => (0, 1),
+            Self::HttpHead(_, _, _, _, raw)
+            | Self::HttpBody(_, _, _, raw)
+            | Self::Manifest(_, _, raw) => (raw.len(), 1),
+            Self::HttpMedia(..) | Self::HttpBox(..) | Self::HttpTsPacket(..) => (0, 1),
             Self::Frame(item) => VideoInput::from_frame(&item.frame)
                 .map_or_else(|| (item.frame.payload_bytes_len(), 1), VideoInput::cost),
             Self::Tap(_, TapEvent::TransportUnit { payload, kind, .. }) => {
@@ -538,7 +561,8 @@ impl WireTap for CaptureWriter {
     const HTTP_BODY: bool = true;
 
     fn on_http_body(&mut self, now: Instant, kind: HttpBodyKind, raw: Bytes) {
-        self.0.try_push(Input::HttpBody(now, kind, raw));
+        self.0
+            .try_push(Input::HttpBody(HttpResponseLane::Serial, now, kind, raw));
     }
 
     fn try_on_flush_cancelled(&mut self, now: Instant, frame_seq: u64, submission: u64) {
@@ -643,11 +667,16 @@ impl WireTap for MpegTsOnlyTap {
 struct IsobmffHttpTap {
     inner: CaptureWriter,
     strip: bool,
+    lane: HttpResponseLane,
 }
 
 impl IsobmffHttpTap {
     fn new(inner: CaptureWriter, strip: bool) -> Self {
-        Self { inner, strip }
+        Self {
+            inner,
+            strip,
+            lane: HttpResponseLane::Serial,
+        }
     }
 }
 
@@ -655,9 +684,14 @@ impl WireTap for IsobmffHttpTap {
     const ENABLED: bool = true;
     const HTTP_BODY: bool = true;
 
+    fn on_http_lane(&mut self, lane: HttpResponseLane) {
+        // Polling an idle reader must not consume a capture record.
+        self.lane = lane;
+    }
+
     fn on_http_media(&mut self, window: Range<usize>) {
         if !self.strip {
-            self.inner.0.try_push(Input::HttpMedia(window));
+            self.inner.0.try_push(Input::HttpMedia(self.lane, window));
         }
     }
 
@@ -667,12 +701,28 @@ impl WireTap for IsobmffHttpTap {
 
     fn on_http_body(&mut self, now: Instant, kind: HttpBodyKind, raw: Bytes) {
         if !self.strip {
-            self.inner.on_http_body(now, kind, raw);
+            self.inner
+                .0
+                .try_push(Input::HttpBody(self.lane, now, kind, raw));
         }
     }
 
     fn on_event(&mut self, now: Instant, event: TapEvent) {
         match &event {
+            TapEvent::Signaling(TapSignalingEvent::HttpRawHead {
+                direction,
+                status_code,
+                raw_head,
+            }) if !self.strip && self.lane != HttpResponseLane::Serial => {
+                self.inner.0.try_push(Input::HttpHead(
+                    self.lane,
+                    now,
+                    *direction,
+                    *status_code,
+                    raw_head.clone(),
+                ));
+                return;
+            }
             TapEvent::TransportUnit {
                 id,
                 kind: TapTransportKind::IsobmffBox { box_type, position },
@@ -686,7 +736,7 @@ impl WireTap for IsobmffHttpTap {
                 let input = if self.strip {
                     Input::Tap(now, event)
                 } else {
-                    Input::HttpBox(now, *id, *box_type, payload.len(), *position)
+                    Input::HttpBox(self.lane, now, *id, *box_type, payload.len(), *position)
                 };
                 self.inner.0.try_push_with_samples(input, samples);
                 return;
@@ -855,8 +905,9 @@ impl LiveCaptureHandle {
         let moq_verification = drivers::moq_verification(protocol, options.moq_cert_sha256)?;
         let ice_servers = drivers::ice_servers(protocol, options.ice_servers)?;
         let display_name = redact_url_for_debug(&parsed_url);
-        let start = (driver.prepare)(url, parsed_url)?;
-        let accumulator = LiveSessionAccumulator::new(display_name.clone(), format);
+        let drivers::PreparedPull { transport, start } = (driver.prepare)(url, parsed_url)?;
+        let accumulator =
+            LiveSessionAccumulator::for_capture(display_name.clone(), protocol, transport);
         // Reconstructed inputs (e.g. FLV) already carry a header before
         // connecting. Charge it before handing ownership to the pull task.
         let initial_bytes = accumulator.stats().2;
@@ -1399,7 +1450,7 @@ mod tests {
                 ..Default::default()
             };
             let feed = Feed::new(analyzer_inputs::formats::FLV, limits, 13);
-            assert!(!feed.try_push(Input::HttpMedia(0..2)));
+            assert!(!feed.try_push(Input::HttpMedia(HttpResponseLane::Serial, 0..2)));
             feed.finish(
                 capture_result(
                     Err::<(), _>(HttpFlvClientError::ClientUtils(source)),
@@ -1774,6 +1825,7 @@ mod tests {
         handle.set_paused(true);
         assert!(!handle.feed.try_push_with_samples(
             Input::HttpBody(
+                HttpResponseLane::Serial,
                 Instant::now(),
                 HttpBodyKind::ChunkData,
                 Bytes::from_static(b"PRIVATE")
@@ -1851,8 +1903,8 @@ mod tests {
             assert!(matches!(
                 &inbox.pending[..],
                 [
-                    Input::HttpBody(_, HttpBodyKind::ChunkSize { size: 4 }, _),
-                    Input::HttpBody(_, HttpBodyKind::ChunkData, _),
+                    Input::HttpBody(_, _, HttpBodyKind::ChunkSize { size: 4 }, _),
+                    Input::HttpBody(_, _, HttpBodyKind::ChunkData, _),
                 ]
             ));
             drop(inbox);
@@ -2159,6 +2211,317 @@ mod tests {
             resolve_url_for_ui("ftp://example.org/live", None),
             LiveUrlResolution::Invalid
         );
+    }
+
+    #[test]
+    fn paired_http_keeps_wire_order_and_maps_a_box_across_the_other_response() {
+        use HttpResponseLane::{Companion, Primary};
+        use analyzer_core::WireDirection;
+
+        let (handle, mut tap) = paired_capture(Default::default());
+        let head = Bytes::from_static(b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n");
+        let size = Bytes::from_static(b"8\r\n");
+        let crlf = Bytes::from_static(b"\r\n");
+        let a = Bytes::from_static(b"\0\0\0\x08free");
+        let b = Bytes::from_static(b"\0\0\0\x08skip");
+        let start = Instant::now();
+        let time = |step| start + std::time::Duration::from_millis(step);
+        let begin = |tap: &mut IsobmffHttpTap, lane, step| {
+            tap.on_http_lane(lane);
+            tap.on_event(
+                time(step),
+                TapEvent::Signaling(TapSignalingEvent::HttpRawHead {
+                    direction: TapDir::Rx,
+                    status_code: Some(200),
+                    raw_head: head.clone(),
+                }),
+            );
+            tap.on_http_media(0..usize::MAX);
+            tap.on_http_body(
+                time(step + 1),
+                HttpBodyKind::ChunkSize { size: 8 },
+                size.clone(),
+            );
+        };
+        let complete = |tap: &mut IsobmffHttpTap, step, unit, payload: Bytes| {
+            let id = TapUnitId(unit);
+            tap.on_event(
+                time(step),
+                TapEvent::TransportUnit {
+                    id,
+                    kind: TapTransportKind::IsobmffBox {
+                        box_type: payload[4..].try_into().unwrap(),
+                        position: Some(TapBoxPosition {
+                            stream: id,
+                            init: None,
+                            discontinuity_sequence: None,
+                            offset: 0,
+                        }),
+                    },
+                    direction: TapDir::Rx,
+                    payload,
+                },
+            );
+            tap.on_http_body(time(step + 1), HttpBodyKind::ChunkDelimiter, crlf.clone());
+        };
+        begin(&mut tap, Primary, 0);
+        tap.on_http_body(time(2), HttpBodyKind::ChunkData, a.slice(..3));
+        begin(&mut tap, Companion, 3);
+        tap.on_http_body(time(5), HttpBodyKind::ChunkData, b.clone());
+        complete(&mut tap, 6, 0, b.clone());
+
+        let prefix = handle.snapshot().unwrap();
+        let first = head.len() + size.len();
+        let second = 2 * first + 3;
+        assert_eq!(prefix.source.as_slice(), b.as_ref());
+        assert_eq!(prefix.wire_media_spans(0..8)[0].wire, second..second + 8);
+        assert_eq!(prefix.packets.len(), 1);
+        let (record, local) = prefix.wire_record_at(WireDirection::Rx, first).unwrap();
+        assert!(prefix.transport_packet_at(record, local).is_none());
+
+        tap.on_http_lane(Primary);
+        tap.on_http_body(time(8), HttpBodyKind::ChunkData, a.slice(3..));
+        complete(&mut tap, 9, 1, a.clone());
+        let session = handle.snapshot().unwrap();
+        let rx = session.wire_stream(WireDirection::Rx).unwrap();
+        let expected = [
+            &head[..],
+            &size,
+            &a[..3],
+            &head,
+            &size,
+            &b,
+            &crlf,
+            &a[3..],
+            &crlf,
+        ]
+        .concat();
+        assert_eq!(rx.as_slice(), expected);
+        assert!(session.transport.iter().map(|e| e.timestamp_us).is_sorted());
+        assert_eq!(session.source.as_slice(), [b.as_ref(), a.as_ref()].concat());
+        assert_eq!(session.packets.len(), 2);
+        let segments = session.wire_media_spans(8..16);
+        assert_eq!(segments.len(), 2);
+        assert_eq!(segments[0].wire, first..first + 3);
+        assert_eq!(segments[0].media, 8..11);
+        assert_eq!(segments[1].wire, second + 10..second + 15);
+        assert_eq!(segments[1].media, 11..16);
+        for byte in 0..rx.len() {
+            let (id, local) = session.wire_record_at(WireDirection::Rx, byte).unwrap();
+            let packet = session.transport_packet_at(id, local).map(|p| p.index);
+            let expected = if (second..second + 8).contains(&byte) {
+                Some(0)
+            } else if segments.iter().any(|s| s.wire.contains(&byte)) {
+                Some(1)
+            } else {
+                None
+            };
+            assert_eq!(packet, expected, "wire byte {byte}");
+        }
+        assert!(prefix.transport_packet_at(record, local).is_none());
+        assert_eq!(prefix.source.as_slice(), b.as_ref());
+    }
+
+    fn paired_capture(limits: CaptureLimits) -> (LiveCaptureHandle, IsobmffHttpTap) {
+        let format = analyzer_inputs::formats::MP4;
+        let feed = Arc::new(Feed::new(format, limits, 0));
+        let tap = IsobmffHttpTap::new(CaptureWriter(feed.clone()), false);
+        let handle = LiveCaptureHandle {
+            display_name: "paired".into(),
+            protocol: analyzer_inputs::protocols::DASH,
+            feed,
+            publisher: Mutex::new(Publisher {
+                accumulator: LiveSessionAccumulator::new("paired", format),
+                cached: None,
+            }),
+            control_tx: mpsc::channel(1).0,
+        };
+        (handle, tap)
+    }
+
+    #[test]
+    fn paired_http_publishes_complete_boxes_without_waiting_for_aligned_reads() {
+        use HttpResponseLane::{Companion, Primary};
+        use analyzer_core::{
+            EntityAnchor, PacketId, TransportId, WireDirection, inspect_lineage_node,
+        };
+        let mut live = LiveSessionAccumulator::new("unaligned", analyzer_inputs::formats::MP4);
+        let start = Instant::now();
+        let time = |step| start + Duration::from_millis(step);
+        let a = Bytes::from_static(b"\0\0\0\x08free\0\0\0\x08skip\0\0\0");
+        let b = Bytes::from_static(b"\0\0\0\x08wide");
+        let pos = |stream, offset| {
+            Some(TapBoxPosition {
+                stream: TapUnitId(stream),
+                init: None,
+                discontinuity_sequence: None,
+                offset,
+            })
+        };
+        live.begin_paired_media(Primary, 0..usize::MAX);
+        live.begin_paired_media(Companion, 0..usize::MAX);
+        live.push_paired_body(Primary, time(0), HttpBodyKind::Body, a.slice(..11));
+        live.push_paired_box(Primary, time(1), TapUnitId(0), *b"free", 8, pos(0, 0));
+        let before = live.snapshot().unwrap();
+        let first = TransportId(0);
+        assert_eq!(before.source.as_slice(), &a[..8]);
+        assert!(before.transport_packet_at(first, 8).is_none());
+
+        live.push_paired_body(Companion, time(2), HttpBodyKind::Body, b.clone());
+        live.push_paired_box(Companion, time(3), TapUnitId(1), *b"wide", 8, pos(1, 0));
+        live.push_paired_body(Primary, time(4), HttpBodyKind::Body, a.slice(11..));
+        live.push_paired_box(Primary, time(5), TapUnitId(2), *b"skip", 8, pos(0, 8));
+        let session = live.snapshot().unwrap();
+        assert_eq!(session.source.as_slice(), [&a[..8], &b, &a[8..16]].concat());
+        assert_eq!(
+            session.wire_stream(WireDirection::Rx).unwrap().as_slice(),
+            [&a[..11], &b, &a[11..]].concat()
+        );
+        assert!(session.packets.iter().map(|p| p.arrival_us).is_sorted());
+        assert_eq!(
+            session.transport_packet_ranges(first).collect::<Vec<_>>(),
+            [0..1, 2..3]
+        );
+        assert_eq!(
+            session
+                .transport_packets(first)
+                .map(|p| p.index)
+                .collect::<Vec<_>>(),
+            [0, 2]
+        );
+        let wire = session.transport[0].wire.as_ref().unwrap();
+        assert_eq!(
+            wire.media_spans().collect::<Vec<_>>(),
+            [(0..8, 0..8), (8..11, 16..19)]
+        );
+        assert_eq!(wire.media_slice(7..9), None);
+        assert_eq!(wire.media_slice(8..11), Some(16..19));
+        assert_eq!(wire.packet_overlap(&session.packets[1]), None);
+        let segments = session.wire_media_spans(7..20);
+        assert_eq!(
+            segments.iter().map(|s| s.wire.clone()).collect::<Vec<_>>(),
+            [7..8, 11..19, 8..11, 19..20]
+        );
+        let lineage = session.resolve_lineage(EntityAnchor::Transport(first));
+        let view = inspect_lineage_node(&session, lineage.active_node().unwrap()).unwrap();
+        assert_eq!(
+            view.transport_packet_nodes()
+                .map(|(_, id)| id)
+                .collect::<Vec<_>>(),
+            [PacketId(0), PacketId(2)]
+        );
+        assert!(before.transport_packet_at(first, 8).is_none());
+        assert_eq!(
+            session.transport_packet_at(first, 8).unwrap().id,
+            PacketId(2)
+        );
+
+        // A new response retains the incomplete tail without borrowing its
+        // bytes for the next box, or cancelling the other lane's prefix.
+        live.push_paired_body(Companion, time(6), HttpBodyKind::Body, b.slice(..2));
+        live.push_http_head(
+            Primary,
+            time(7),
+            TapDir::Rx,
+            Some(200),
+            Bytes::from_static(b"HTTP/1.1 200 OK\r\n\r\n"),
+        );
+        live.begin_paired_media(Primary, 0..usize::MAX);
+        live.push_paired_body(Companion, time(8), HttpBodyKind::Body, b.slice(2..));
+        live.push_paired_box(Companion, time(9), TapUnitId(3), *b"wide", 8, pos(1, 8));
+        live.push_paired_body(Primary, time(10), HttpBodyKind::Body, a.slice(..8));
+        live.push_paired_box(Primary, time(11), TapUnitId(4), *b"free", 8, pos(0, 16));
+        live.finish_http();
+        let final_session = live.snapshot_final().unwrap();
+        assert_eq!(final_session.packets.len(), 5);
+        assert_eq!(
+            &final_session.source.as_slice()[24..],
+            [&a[16..], &b, &a[..8]].concat()
+        );
+        assert!(
+            final_session
+                .transport_packet_at(TransportId(2), 5)
+                .is_none()
+        );
+        assert_eq!(final_session.wire_media_spans(27..35).len(), 2);
+    }
+
+    #[test]
+    fn paired_http_shares_capture_limits_and_finishes_only_the_observed_prefix() {
+        use HttpResponseLane::{Companion, Primary};
+        for end in [
+            CaptureEnd::StopRequested,
+            CaptureEnd::Completed,
+            CaptureEnd::Limit,
+        ] {
+            let limits = CaptureLimits {
+                max_records: 6,
+                max_bytes: 10,
+            };
+            let (handle, mut tap) = paired_capture(limits);
+            let now = Instant::now();
+            for _ in 0..100 {
+                tap.on_http_lane(Companion);
+                tap.on_http_lane(Primary);
+            }
+            for (lane, data) in [(Primary, b"ab"), (Companion, b"cd")] {
+                tap.on_http_lane(lane);
+                tap.on_http_media(0..usize::MAX);
+                tap.on_http_body(
+                    now,
+                    HttpBodyKind::ChunkSize { size: 8 },
+                    Bytes::from_static(b"8\r\n"),
+                );
+                tap.on_http_body(now, HttpBodyKind::ChunkData, Bytes::from_static(data));
+            }
+            let prefix = handle.snapshot().unwrap();
+            assert!(prefix.packets.is_empty());
+            assert_eq!(prefix.transport.len(), 4);
+            assert_eq!(prefix.capture.unwrap().accepted_inputs, 6);
+            if end == CaptureEnd::Limit {
+                tap.on_http_body(
+                    now,
+                    HttpBodyKind::ChunkDelimiter,
+                    Bytes::from_static(b"\r\n"),
+                );
+            }
+            handle.feed.finish(Ok(if end == CaptureEnd::Limit {
+                CaptureEnd::Completed
+            } else {
+                end
+            }));
+            let final_session = handle.snapshot().unwrap();
+            let boundary = final_session.capture.unwrap();
+            assert_eq!(boundary.end, Some(end));
+            assert_eq!(
+                boundary.usage,
+                CaptureUsage {
+                    bytes: 10,
+                    records: 6,
+                    limits
+                }
+            );
+            assert_eq!(boundary.first_rejected.is_some(), end == CaptureEnd::Limit);
+            let rx = final_session
+                .wire_stream(analyzer_core::WireDirection::Rx)
+                .unwrap();
+            assert_eq!(rx.as_slice(), b"8\r\nab8\r\ncd");
+            assert_eq!(
+                final_session
+                    .transport
+                    .iter()
+                    .filter(|e| e.summary.contains("truncated"))
+                    .count(),
+                2
+            );
+            assert!(
+                prefix
+                    .transport
+                    .iter()
+                    .all(|e| !e.summary.contains("truncated"))
+            );
+            assert!(final_session.packets.is_empty());
+        }
     }
 
     #[test]

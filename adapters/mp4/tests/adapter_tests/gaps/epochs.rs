@@ -45,7 +45,15 @@ fn later_track_clock_can_lead_the_buffered_peer_in_either_direction() {
         let seg = &segments[0];
         assert!(!seg.discontinuity);
         assert_eq!(seg.duration_ns, 80_000_000);
-        assert_eq!(samples(&seg.bytes, 1), [(0, 3600), (3600, 3600)]);
+        // The first picture's -10 ms CTS needs a decode lead so that
+        // presentation starts at zero. The audio edit preserves its phase.
+        let lead = if audio_first { 900 } else { 0 };
+        assert_eq!(samples(&seg.bytes, 1), [(lead, 3600), (lead + 3600, 3600)]);
+        let video = seg.parts[0].tracks.video.unwrap();
+        let audio = seg.parts[0].tracks.audio.unwrap();
+        assert_eq!((video.start, video.end), (0, 7200));
+        let delay = if audio_first { 480 } else { 0 };
+        assert_eq!((audio.start, audio.end), (delay, delay + 3840));
         assert_eq!(
             samples(&seg.bytes, 2),
             [(0, 960), (960, 960), (1920, 960), (2880, 960)]
@@ -172,6 +180,30 @@ fn sample_larger_than_a_whole_segment_fails_before_committing_its_clock() {
     let segments = completed(events);
     assert_eq!(segments.len(), 1);
     assert_eq!(samples(&segments[0].bytes, 1)[0].0, 20 * 90);
+}
+
+#[test]
+fn recording_keeps_the_shared_clock_even_if_one_track_arrives_a_second_late() {
+    let base = build_h264_and_opus_test_frames();
+    for (audio_ms, video_ms) in [(1_200, 0), (0, 1_200)] {
+        for audio_first in [true, false] {
+            let mut bytes = Vec::new();
+            let mut mux = Fmp4Muxer::new(&mut bytes, Default::default());
+            for frame in &base[..2] {
+                mux.write_frame(frame).unwrap();
+            }
+            let mut packets = [at(&base[3], audio_ms), at(&base[2], video_ms)];
+            if !audio_first {
+                packets.reverse();
+            }
+            for packet in packets {
+                mux.write_frame(&packet).unwrap();
+            }
+            mux.finish().unwrap();
+            assert_eq!(samples(&bytes, 1)[0].0, video_ms * 90);
+            assert_eq!(samples(&bytes, 2)[0].0, audio_ms * 48);
+        }
+    }
 }
 
 #[test]

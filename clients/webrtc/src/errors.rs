@@ -89,6 +89,15 @@ pub enum WebRtcClientError {
     #[error("no supported video or audio media tracks negotiated")]
     NoSupportedMediaTracks,
 
+    #[error(
+        "no usable local ICE candidate (IPv4 requested={ipv4}, IPv6 requested={ipv6}, explicit configuration={explicit})"
+    )]
+    NoIceCandidates {
+        ipv4: bool,
+        ipv6: bool,
+        explicit: bool,
+    },
+
     #[error("WHIP source track changed since the initial offer: {0:?}")]
     WhipTracksChanged(rtp_formats::payload_types::RtpCodec),
 
@@ -110,6 +119,7 @@ impl WebRtcClientError {
         use webrtc_transport::WriteError;
         use yams_diagnostics::find_source;
         match self {
+            Self::NoIceCandidates { explicit, .. } => !explicit,
             Self::Io(error) => interrupted_transport(error),
             Self::Socket(error) => interrupted_transport(error),
             Self::Dial(error) => {
@@ -117,8 +127,16 @@ impl WebRtcClientError {
                     || find_source::<tokio::time::error::Elapsed>(error).is_some()
             }
             Self::Write(error) => match find_source::<WriteError>(error) {
-                Some(WriteError::Closed | WriteError::Full | WriteError::Timeout(_)) => true,
-                Some(WriteError::Tcp(_) | WriteError::Datagram(_)) => interrupted_transport(error),
+                Some(
+                    WriteError::Closed
+                    | WriteError::Full
+                    | WriteError::TunnelClosed
+                    | WriteError::TunnelFull
+                    | WriteError::Timeout(_),
+                ) => true,
+                Some(WriteError::Tcp(_) | WriteError::Datagram(_) | WriteError::Tunnel(_)) => {
+                    interrupted_transport(error)
+                }
                 _ => false,
             },
             _ => false,
@@ -145,6 +163,16 @@ impl Diagnostic for WebRtcClientError {
             Self::RtpAdapter(e) => e.diagnostic_or("webrtc.rtp_adapter"),
             Self::MissingLocationHeader => reason!("webrtc.missing_location"),
             Self::NoSupportedMediaTracks => reason!("webrtc.no_tracks"),
+            Self::NoIceCandidates {
+                ipv4,
+                ipv6,
+                explicit,
+            } => reason!(
+                "webrtc.no_ice_candidates",
+                ipv4 = *ipv4,
+                ipv6 = *ipv6,
+                explicit = *explicit
+            ),
             Self::WhipTracksChanged(codec) => {
                 reason!("webrtc.whip_tracks_changed", codec = codec.as_sdp_name())
             }
@@ -176,6 +204,7 @@ mod tests {
                 WebRtcClientError::Dial(source()),
                 WebRtcClientError::Socket(source()),
                 WebRtcClientError::Write(ContextError::new(WriteError::Tcp(source()))),
+                WebRtcClientError::Write(ContextError::new(WriteError::Tunnel(source()))),
             ] {
                 assert_eq!(find_source::<io::Error>(&error).unwrap().kind(), kind);
                 assert_eq!(error.is_transport_interruption(), transient);
@@ -184,6 +213,8 @@ mod tests {
         let write = |cause| WebRtcClientError::Write(ContextError::new(cause));
         assert!(write(WriteError::Closed).is_transport_interruption());
         assert!(write(WriteError::Full).is_transport_interruption());
+        assert!(write(WriteError::TunnelClosed).is_transport_interruption());
+        assert!(write(WriteError::TunnelFull).is_transport_interruption());
         assert!(!write(WriteError::DeadlineOverflow).is_transport_interruption());
     }
 }

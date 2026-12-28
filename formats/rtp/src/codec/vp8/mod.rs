@@ -256,6 +256,16 @@ impl RtpVp8Sequencer {
 }
 
 impl RtpBufferedSequencer for RtpVp8Sequencer {
+    fn account_non_media(&mut self, ssrc: u32, sequence: u16) {
+        if self.budget.account_non_media(ssrc, sequence)
+            && let Some(state) = self.in_flight.as_mut()
+            && state.first_header.ssrc == ssrc
+            && state.expected_next_seq == sequence
+        {
+            state.expected_next_seq = sequence.wrapping_add(1);
+        }
+    }
+
     fn enqueue(&mut self, packet: RtpTrivialPacket) -> Result<(), RtpError> {
         let queued = self.pkt_sequencer.enqueue(packet);
         let drained = drain_ordered(self.pkt_sequencer.try_dump(), |pkt| {

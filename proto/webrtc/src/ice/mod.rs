@@ -166,6 +166,7 @@ mod tests {
         );
         assert_eq!(agent.peer_addr(), Some(client_a));
         assert_eq!(agent.state(), IceState::Completed);
+        assert!(agent.generation_nominated());
 
         let req_unnom_b = StunMessage::request(StunMethod::BINDING, TransactionId::new_random())
             .attr(&Username(format!("{}:remUfrag", agent.local_ufrag())))
@@ -195,11 +196,14 @@ mod tests {
         );
         assert_ne!(new_creds.ufrag, old_ufrag);
         assert_eq!(agent.peer_addr(), Some(client_a));
+        assert!(!agent.generation_nominated());
 
         let req_old_grace = StunMessage::request(StunMethod::BINDING, TransactionId::new_random())
             .attr(&Username(format!("{}:remUfrag", old_ufrag)))
             .unwrap()
             .attr(&IceControlling(12345))
+            .unwrap()
+            .attr(&UseCandidate)
             .unwrap()
             .finish(Signing::fingerprint().with_short_term_integrity(&old_pwd))
             .unwrap()
@@ -217,6 +221,29 @@ mod tests {
                 .message_class(),
             MessageClass::SuccessResponse
         );
+        assert!(agent.selected_pair().unwrap().nominated);
+        assert!(!agent.generation_nominated());
+
+        // Nominating the same route with the new credentials need not
+        // change SelectedPair, but does establish the new generation.
+        let req_new = StunMessage::request(StunMethod::BINDING, TransactionId::new_random())
+            .attr(&Username(format!("{}:remUfrag2", new_creds.ufrag)))
+            .unwrap()
+            .attr(&IceControlling(12345))
+            .unwrap()
+            .attr(&UseCandidate)
+            .unwrap()
+            .finish(Signing::fingerprint().with_short_term_integrity(&new_creds.pwd))
+            .unwrap()
+            .encode()
+            .unwrap();
+        agent.handle_packet(
+            t0 + Duration::from_secs(3),
+            TransportId::UdpV4,
+            client_a,
+            &req_new,
+        );
+        assert!(agent.generation_nominated());
 
         // 6. RFC 7675 Consent Freshness expires exactly 30s after last valid STUN Binding Request
         let poll_exp = agent.handle_timeout(t0 + Duration::from_secs(34));
@@ -415,6 +442,7 @@ mod tests {
             &srv_out.poll.transmits[0].bytes,
         );
         assert_eq!(client.state(), IceState::Completed);
+        assert!(client.generation_nominated());
         assert_eq!(
             client.selected_pair().map(|p| p.transport_id),
             Some(TransportId::Tcp(7))

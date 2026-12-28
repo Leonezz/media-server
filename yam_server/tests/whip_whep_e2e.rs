@@ -232,7 +232,22 @@ async fn test_ice_tcp_rfc4571_full_media_loopback_e2e() {
 
 #[tokio::test]
 async fn test_full_ice_cascading_with_in_process_turn_server_e2e() {
-    turn::relay_only().await;
+    turn::relay_only(ice_formats::IceWireTransport::Udp).await;
+}
+
+#[tokio::test]
+async fn test_full_ice_turn_tcp_media_and_sender_reports() {
+    turn::relay_only(ice_formats::IceWireTransport::Tcp).await;
+}
+
+#[tokio::test]
+async fn test_full_ice_turn_tls_media_and_sender_reports() {
+    turn::relay_only(ice_formats::IceWireTransport::Tls).await;
+}
+
+#[tokio::test]
+async fn test_full_ice_turn_dtls_media_and_sender_reports() {
+    turn::relay_only(ice_formats::IceWireTransport::Dtls).await;
 }
 
 #[tokio::test]

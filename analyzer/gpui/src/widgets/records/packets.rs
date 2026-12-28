@@ -123,7 +123,10 @@ impl RecordList {
                         &event.summary,
                         event.timestamp_us,
                         source,
-                        tab.session.transport_packet_range(id).len(),
+                        tab.session
+                            .transport_packet_ranges(id)
+                            .map(|r| r.len())
+                            .sum::<usize>(),
                         tab.expanded_transport == Some(id),
                         AppCommand::ToggleExpandedTransport(id),
                     )

@@ -18,7 +18,7 @@ import type { CpuProfileReport } from '@/types/observability';
 import { cn, formatTimeClock } from '@/lib/utils';
 import { CpuOverheadCards } from './profiler/CpuOverheadCards';
 import {
-  BUILD_CMD,
+  cpuSupport,
   FIREFOX_PROFILER_EMBED_URL,
   injectFirefoxProfileToWindow,
 } from './profiler/firefox-bridge';
@@ -104,8 +104,7 @@ export function CpuProfilerPanel() {
 
   const caps = serverInfo?.capabilities;
   const cpuSnap = overview?.cpu ?? null;
-  const cpuStatsEnabled = Boolean(caps?.cpu_stats || cpuSnap);
-  const cpuProfEnabled = Boolean(caps?.cpu_profiling);
+  const { statsEnabled, profileEnabled, profileLabel, buildCommand } = cpuSupport(caps, !!cpuSnap);
 
   const activeStreamsCount = useMemo(
     () => streams.filter((s) => s.lifecycle.state === 'active').length,
@@ -127,7 +126,7 @@ export function CpuProfilerPanel() {
   }, [globalSeries]);
 
   const runCapture = async () => {
-    if (!cpuProfEnabled || captureRef.current) return;
+    if (!profileEnabled || captureRef.current) return;
     const controller = new AbortController();
     captureRef.current = controller;
     const { signal } = controller;
@@ -169,56 +168,60 @@ export function CpuProfilerPanel() {
           <div className="flex flex-wrap items-center gap-2">
             <Cpu className="w-4 h-4 text-sky-400" />
             <span className="font-semibold text-zinc-100">
-              编译期可选 CPU 开销遥测与 Firefox Profiler / 火焰图剖析
+              CPU 与内存统计及调用栈采样
             </span>
             <span
               className={cn(
                 'px-2 py-0.5 rounded border text-[10px] mono-num',
-                cpuStatsEnabled
+                statsEnabled
                   ? 'bg-emerald-500/15 border-emerald-500/35 text-emerald-300'
                   : 'bg-zinc-900 border-zinc-800 text-zinc-500',
               )}
             >
-              cpu-stats: {cpuStatsEnabled ? '● 已编译开启' : '○ 未开启'}
+              CPU 与内存统计 {statsEnabled ? '● 可用' : '○ 暂不可用'}
             </span>
             <span
               className={cn(
                 'px-2 py-0.5 rounded border text-[10px] mono-num',
-                cpuProfEnabled
+                profileEnabled
                   ? 'bg-sky-500/15 border-sky-500/35 text-sky-300'
                   : 'bg-zinc-900 border-zinc-800 text-zinc-500',
               )}
             >
-              cpu-profiling (pprof + fxprof): {cpuProfEnabled ? '● 已编译开启' : '○ 未开启'}
+              调用栈采样 {profileEnabled ? '●' : '○'} {profileLabel}
             </span>
           </div>
           <p className="text-[11px] text-zinc-400">
-            支持全宽流体交互 SVG 火焰图、直接内嵌或导出{' '}
-            <code className="text-orange-300 mono-num">profiler.firefox.com</code> 原生多色分类格式，以及 Speedscope 折叠栈导出
+            {profileEnabled
+              ? '通过授权后可生成 SVG 火焰图，或导出 Firefox Profiler 和 Speedscope 报告。'
+              : 'CPU 和内存统计可以独立于调用栈采样使用。'}
           </p>
         </div>
 
-        <div className="flex items-center gap-2">
-          <code className="hidden xl:block px-2.5 py-1 rounded bg-zinc-950 border border-zinc-800 text-[10px] text-amber-200/90 mono-num">
-            {BUILD_CMD}
-          </code>
-          <Button
-            size="xs"
-            variant="outline"
-            onClick={() => {
-              void navigator.clipboard.writeText(BUILD_CMD);
-              setCopiedCmd(true);
-              window.setTimeout(() => setCopiedCmd(false), 1500);
-            }}
-          >
-            {copiedCmd ? <Check className="w-3 h-3 text-emerald-400" /> : <Copy className="w-3 h-3" />}
-            <span>{copiedCmd ? '已复制编译命令' : '复制编译命令'}</span>
-          </Button>
-        </div>
+        {buildCommand && (
+          <div className="flex items-center gap-2">
+            <code className="hidden xl:block px-2.5 py-1 rounded bg-zinc-950 border border-zinc-800 text-[10px] text-amber-200/90 mono-num">
+              {buildCommand}
+            </code>
+            <Button
+              size="xs"
+              variant="outline"
+              onClick={() => {
+                void navigator.clipboard.writeText(buildCommand);
+                setCopiedCmd(true);
+                window.setTimeout(() => setCopiedCmd(false), 1500);
+              }}
+            >
+              {copiedCmd ? <Check className="w-3 h-3 text-emerald-400" /> : <Copy className="w-3 h-3" />}
+              <span>{copiedCmd ? '已复制编译命令' : '复制编译命令'}</span>
+            </Button>
+          </div>
+        )}
       </div>
 
       <CpuOverheadCards
-        cpuSnap={cpuSnap}
+        cpuSnap={statsEnabled ? cpuSnap : null}
+        statsEnabled={statsEnabled}
         activeStreamsCount={activeStreamsCount}
         totalThroughputMbps={totalThroughputMbps}
         globalSeries={globalSeries}
@@ -240,7 +243,7 @@ export function CpuProfilerPanel() {
                 按需 CPU 调用栈采样与火焰图 (`GET /debug/pprof/profile`)
               </div>
               <div className="text-[11px] text-zinc-400">
-                已合并跨工作线程相同调用栈生成 100% 全宽火焰图，并原生生成 Mozilla Firefox Profiler 多色分类剖析包
+                {profileEnabled ? '采样时会合并不同工作线程中相同的调用栈。' : profileLabel}
               </div>
             </div>
           </div>
@@ -251,7 +254,7 @@ export function CpuProfilerPanel() {
                 <button
                   key={sec}
                   type="button"
-                  disabled={capturing}
+                  disabled={capturing || !profileEnabled}
                   onClick={() => setDurationSec(sec)}
                   className={cn(
                     'px-2 py-0.5 rounded text-[11px] cursor-pointer',
@@ -265,7 +268,7 @@ export function CpuProfilerPanel() {
 
             <select
               value={freqHz}
-              disabled={capturing}
+              disabled={capturing || !profileEnabled}
               onChange={(e) => setFreqHz(Number(e.target.value) as 99 | 199 | 499)}
               className="h-7 px-2 rounded bg-zinc-950 border border-zinc-800 text-[11px] text-zinc-200 mono-num"
             >
@@ -277,7 +280,7 @@ export function CpuProfilerPanel() {
             <Button
               size="sm"
               variant="primary"
-              disabled={capturing || !cpuProfEnabled}
+              disabled={capturing || !profileEnabled}
               onClick={() => void runCapture()}
             >
               <Play className="w-3.5 h-3.5" />

@@ -557,10 +557,9 @@ impl HevcAccessUnitHeaders {
         self.layered
     }
 
-    /// A whole-sample sync hint cannot identify the random-access layer.
-    pub fn is_random_access(self, declared_sync: bool) -> bool {
-        self.base
-            .is_some_and(|kind| kind.is_random_access() || (!self.layered && declared_sync))
+    /// Only a base-layer BLA, IDR or CRA can start independent decoding.
+    pub fn is_random_access(self) -> bool {
+        self.base.is_some_and(HevcNaluType::is_random_access)
     }
 }
 

@@ -457,6 +457,8 @@ async fn e2e_ended_simulcast_uses_a_shared_pto_across_different_start_numbers() 
         assert_eq!(reps.len(), 2);
         let tpl_0 = reps[0].segment_template.as_ref().unwrap();
         let tpl_1 = reps[1].segment_template.as_ref().unwrap();
+        assert_eq!(tpl_0.timescale, 90_000);
+        assert_eq!(tpl_1.timescale, tpl_0.timescale);
         let first_0 = tpl_0.timeline.first().unwrap().t.unwrap();
         let first_1 = tpl_1.timeline.first().unwrap().t.unwrap();
         assert_ne!(first_0, first_1, "layers must have divergent first_t");
@@ -474,7 +476,7 @@ async fn e2e_ended_simulcast_uses_a_shared_pto_across_different_start_numbers() 
             .last()
             .map(|e| e.t.unwrap() + e.d.unwrap())
             .unwrap();
-        let expected_dur_secs = (end_0.max(end_1) - expected_pto) as f64 / 1000.0;
+        let expected_dur_secs = (end_0.max(end_1) - expected_pto) as f64 / tpl_0.timescale as f64;
         assert_eq!(
             mpd.media_presentation_duration
                 .and_then(|d| d.as_secs_f64()),

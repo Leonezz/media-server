@@ -671,6 +671,214 @@ fn created_video() -> Vec<u8> {
     )
 }
 
+fn assert_ice_patch(raw: &str, expected: Option<&str>) {
+    let (headers, _) = raw.split_once("\r\n\r\n").unwrap();
+    assert_eq!(
+        headers.lines().next().unwrap(),
+        "PATCH /live/session/1 HTTP/1.1"
+    );
+    let matches: Vec<_> = headers
+        .lines()
+        .filter_map(|line| line.split_once(':'))
+        .filter(|(name, _)| name.eq_ignore_ascii_case("If-Match"))
+        .map(|(_, value)| value.trim())
+        .collect();
+    assert_eq!(matches.as_slice(), expected.as_slice());
+}
+
+const RESTART_ANSWER: &str =
+    "a=ice-ufrag:next\r\na=ice-pwd:nextPassword12345678901234\r\na=mid:0\r\n";
+const RESTART_OK: &str = "200 OK\r\nContent-Type: application/trickle-ice-sdpfrag";
+
+#[tokio::test]
+async fn ice_patch_uses_a_wildcard_only_for_restart_and_rotates_the_trickle_tag() {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let target = Url::parse(&format!(
+        "http://{}/live/stream",
+        listener.local_addr().unwrap()
+    ))
+    .unwrap();
+    let client = WebRtcClient::default();
+    let http = Arc::new(HttpClient::new(client.config.http.clone(), &target).unwrap());
+    for role in [SessionRole::WhipPublish, SessionRole::WhepPlay] {
+        for tagged in [true, false] {
+            let send = async {
+                let mut resource = client
+                    .post_sdp_offer(http.clone(), &target, Some((role, "offer")))
+                    .await
+                    .unwrap()
+                    .resource;
+                client
+                    .send_trickle_sdpfrag(&resource, "candidates")
+                    .await
+                    .unwrap();
+                if tagged {
+                    client
+                        .exchange_ice_restart_http(&mut resource, "restart".into())
+                        .await
+                        .unwrap();
+                    client
+                        .send_trickle_sdpfrag(&resource, "candidates")
+                        .await
+                        .unwrap();
+                }
+                resource.close().await;
+            };
+            let serve = async {
+                let created = if tagged {
+                    created_video()
+                } else {
+                    // A Trickle-only endpoint need not advertise ICE restarts.
+                    signaling_response("201 Created\r\nLocation: ./session/1", VIDEO_SDP.as_bytes())
+                };
+                assert_eq!(
+                    request_bytes(&listener, &created).await,
+                    "POST /live/stream HTTP/1.1"
+                );
+                let (mut conn, first) = read_request(&listener).await;
+                assert_ice_patch(&first, tagged.then_some(r#""initial""#));
+                conn.write_all(NO_CONTENT.as_bytes()).await.unwrap();
+                drop(conn);
+                if tagged {
+                    let (mut conn, restart) = read_request(&listener).await;
+                    assert_ice_patch(&restart, Some("*"));
+                    conn.write_all(&signaling_response(
+                        &format!("{RESTART_OK}\r\nETag: \"Initial,Next\""),
+                        RESTART_ANSWER.as_bytes(),
+                    ))
+                    .await
+                    .unwrap();
+                    drop(conn);
+                    let (mut conn, next) = read_request(&listener).await;
+                    assert_ice_patch(&next, Some(r#""Initial,Next""#));
+                    conn.write_all(NO_CONTENT.as_bytes()).await.unwrap();
+                }
+                assert_eq!(
+                    request(&listener, NO_CONTENT).await,
+                    "DELETE /live/session/1 HTTP/1.1"
+                );
+            };
+            timeout(Duration::from_secs(3), async { tokio::join!(send, serve) })
+                .await
+                .unwrap();
+        }
+    }
+}
+
+#[tokio::test]
+async fn ice_patch_invalid_initial_validators_preserve_authenticated_cleanup() {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let target = Url::parse(&format!("http://{}/whep", listener.local_addr().unwrap())).unwrap();
+    let token = "T".repeat(43);
+    for invalid in ["W/\"PRIVATE\"", "\"PRIVATE\"\r\nETag: \"second\""] {
+        let client = WebRtcClient::default().with_tap(RequestLog::default());
+        let http = Arc::new(HttpClient::new(client.config.http.clone(), &target).unwrap());
+        let send = async {
+            let result = client.post_sdp_offer(http, &target, None).await;
+            let Err(WebRtcClientError::Protocol(reason)) = result else {
+                panic!("initial ETag must be unique and strong")
+            };
+            assert!(!reason.contains("PRIVATE"));
+        };
+        let serve = async {
+            let reply = signaling_response(
+                &format!(
+                    "201 Created\r\nLocation: /session\r\nWHEP-Resource-Token: {token}\r\nETag: {invalid}"
+                ),
+                VIDEO_SDP.as_bytes(),
+            );
+            assert_eq!(
+                request_bytes(&listener, &reply).await,
+                "POST /whep HTTP/1.1"
+            );
+            let (mut conn, delete) = read_request(&listener).await;
+            assert!(delete.starts_with("DELETE /session HTTP/1.1"));
+            assert!(
+                delete.lines().any(
+                    |line| line.eq_ignore_ascii_case(&format!("Authorization: Bearer {token}"))
+                )
+            );
+            assert!(!delete.to_ascii_lowercase().contains("if-match:"));
+            conn.write_all(NO_CONTENT.as_bytes()).await.unwrap();
+        };
+        timeout(Duration::from_secs(3), async { tokio::join!(send, serve) })
+            .await
+            .unwrap();
+        assert_eq!(
+            client.shared_tap().lock().unwrap().methods,
+            ["POST", "DELETE"]
+        );
+    }
+}
+
+#[tokio::test]
+async fn ice_patch_rejects_invalid_restart_responses_without_replacing_the_tag() {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let target = Url::parse(&format!(
+        "http://{}/live/stream",
+        listener.local_addr().unwrap()
+    ))
+    .unwrap();
+    let client = WebRtcClient::default();
+    let http = Arc::new(HttpClient::new(client.config.http.clone(), &target).unwrap());
+    let replies = [
+        RESTART_OK.to_owned(),
+        format!("{RESTART_OK}\r\nETag: initial"),
+        format!("{RESTART_OK}\r\nETag: \"initial\""),
+        format!("{RESTART_OK}\r\nETag: W/\"weak\""),
+        format!("{RESTART_OK}\r\nETag: \"a\", \"b\""),
+        format!("{RESTART_OK}\r\nETag: \"a\"\r\nETag: \"b\""),
+        "202 Accepted\r\nContent-Type: application/trickle-ice-sdpfrag\r\nETag: \"next\"".into(),
+        "200 OK\r\nContent-Type: application/sdp\r\nETag: \"next\"".into(),
+    ];
+    let send = async {
+        let mut resource = client
+            .post_sdp_offer(http, &target, Some((SessionRole::WhipPublish, "offer")))
+            .await
+            .unwrap()
+            .resource;
+        for _ in &replies {
+            assert!(matches!(
+                client
+                    .exchange_ice_restart_http(&mut resource, "restart".into())
+                    .await,
+                Err(WebRtcClientError::Protocol(_))
+            ));
+        }
+        for _ in 0..2 {
+            assert!(matches!(
+                client.send_trickle_sdpfrag(&resource, "trickle").await,
+                Err(WebRtcClientError::Protocol(_))
+            ));
+        }
+        resource.close().await;
+    };
+    let serve = async {
+        request_bytes(&listener, &created_video()).await;
+        for reply in &replies {
+            request_bytes(
+                &listener,
+                &signaling_response(reply, RESTART_ANSWER.as_bytes()),
+            )
+            .await;
+        }
+        for status in ["204 No Content\r\nETag: \"unexpected\"", "200 OK"] {
+            let (mut conn, raw) = read_request(&listener).await;
+            assert_ice_patch(&raw, Some(r#""initial""#));
+            conn.write_all(&signaling_response(status, &[]))
+                .await
+                .unwrap();
+        }
+        assert_eq!(
+            request(&listener, NO_CONTENT).await,
+            "DELETE /live/session/1 HTTP/1.1"
+        );
+    };
+    timeout(Duration::from_secs(3), async { tokio::join!(send, serve) })
+        .await
+        .unwrap();
+}
+
 async fn rejected_restart(reply: &[u8]) -> WebRtcClientError {
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let url = format!("http://{}/live/stream", listener.local_addr().unwrap());
@@ -721,7 +929,7 @@ async fn invalid_utf8_restart_reply_fails_before_installing_remote_credentials()
     let prefix = format!("a=ice-ufrag:next\r\na=ice-pwd:{PRIVATE_SDP_MARKER}");
     let mut body = prefix.as_bytes().to_vec();
     body.extend_from_slice(b"\xff\r\na=mid:0\r\n");
-    let reply = signaling_response("200 OK\r\nETag: \"next\"", &body);
+    let reply = signaling_response(&format!("{RESTART_OK}\r\nETag: \"next\""), &body);
     let error = rejected_restart(&reply).await;
     assert!(matches!(
         error,
@@ -734,23 +942,17 @@ async fn invalid_utf8_restart_reply_fails_before_installing_remote_credentials()
 async fn stop_cancels_a_stalled_restart_patch_and_deletes_once() {
     use webrtc_formats::sdp_extension::rfc8840::TrickleIceSdpFrag;
 
-    async fn restart(listener: &TcpListener, etag: &str) -> (TcpStream, String) {
+    async fn restart(listener: &TcpListener) -> (TcpStream, String) {
         let (conn, raw) = read_request(listener).await;
-        let (headers, body) = raw.split_once("\r\n\r\n").unwrap();
-        assert_eq!(
-            headers.lines().next().unwrap(),
-            "PATCH /live/session/1 HTTP/1.1"
-        );
-        let matched = headers
-            .lines()
-            .filter_map(|l| l.split_once(':'))
-            .find(|(name, _)| name.eq_ignore_ascii_case("If-Match"))
-            .map(|(_, value)| value.trim());
-        assert_eq!(matched, Some(etag));
+        assert_ice_patch(&raw, Some("*"));
+        let (_, body) = raw.split_once("\r\n\r\n").unwrap();
         let frag = TrickleIceSdpFrag::parse(body).unwrap();
         (
             conn,
-            frag.ice_ufrag.expect("missing local restart credentials"),
+            frag.credentials
+                .media
+                .ice_ufrag
+                .expect("missing local restart credentials"),
         )
     }
 
@@ -768,18 +970,16 @@ async fn stop_cancels_a_stalled_restart_patch_and_deletes_once() {
             "POST /live/stream HTTP/1.1"
         );
         ctrl.send(WebRtcControl::IceRestart).await.unwrap();
-        let (mut first, first_ufrag) = restart(&listener, r#""initial""#).await;
-        // Queue another restart before the first one returns. The next PATCH
-        // must use the ETag installed by the preceding successful response.
+        let (mut first, first_ufrag) = restart(&listener).await;
+        // Both restarts require a wildcard, even after the first tag rotates.
         ctrl.send(WebRtcControl::IceRestart).await.unwrap();
-        let body = "a=ice-ufrag:next\r\na=ice-pwd:nextPassword12345678901234\r\na=mid:0\r\n";
-        let reply = format!(
-            "HTTP/1.1 200 OK\r\nETag: \"next\"\r\nConnection: close\r\nContent-Length: {}\r\n\r\n{body}",
-            body.len()
+        let reply = signaling_response(
+            &format!("{RESTART_OK}\r\nETag: \"next\""),
+            RESTART_ANSWER.as_bytes(),
         );
-        first.write_all(reply.as_bytes()).await.unwrap();
+        first.write_all(&reply).await.unwrap();
         drop(first);
-        let (blocked, second_ufrag) = restart(&listener, r#""next""#).await;
+        let (blocked, second_ufrag) = restart(&listener).await;
         assert_ne!(first_ufrag, second_ufrag);
 
         // Hold the socket open with no response until Stop retires the request.
@@ -796,7 +996,11 @@ async fn stop_cancels_a_stalled_restart_patch_and_deletes_once() {
     })
     .await
     .expect("Stop did not interrupt a pending ICE restart PATCH");
-    result.unwrap();
+    let report = result.unwrap();
+    assert_eq!(report.ice_restarts_started, 2);
+    assert_eq!(report.ice_restarts, 1, "the second PATCH was cancelled");
+    assert_eq!(report.ice_restarts_renominated, 0);
+    assert_eq!(report.ice_restarts_video_delivered, 0);
     assert_eq!(
         client.shared_tap().lock().unwrap().methods,
         ["POST", "PATCH", "PATCH", "DELETE"]
@@ -989,6 +1193,15 @@ async fn whip_passive_dtls_stalled_after_stun_establishment_times_out_and_delete
 #[test]
 fn top_level_session_futures_stay_bounded_for_debug_stacks() {
     const MAX_BYTES: usize = 16 * 1024;
+    const WHEP: &str = "http://127.0.0.1:9/whep";
+    const WHIP: &str = "http://127.0.0.1:9/whip";
+    fn check(name: &str, session: impl std::future::Future) {
+        let size = std::mem::size_of_val(&session);
+        assert!(
+            size <= MAX_BYTES,
+            "WebRtcClient::{name} future is {size} bytes (limit {MAX_BYTES})"
+        );
+    }
     let client = WebRtcClient::default();
     let (tx, rx) = mpsc::channel(1);
     let mut sink = client_utils::sink::TokioMpscMediaSink::new(tx.clone());
@@ -997,27 +1210,28 @@ fn top_level_session_futures_stay_bounded_for_debug_stacks() {
         ..Default::default()
     };
 
-    let pull = client.pull("http://127.0.0.1:9/whep", tx, None);
-    let pull_size = std::mem::size_of_val(&pull);
-    let pull_sink = client.pull_into_sink("http://127.0.0.1:9/whep", &mut sink, None);
-    let pull_sink_size = std::mem::size_of_val(&pull_sink);
-    let push_spec = client.push_with_spec("http://127.0.0.1:9/whip", spec, rx, None);
-    let push_spec_size = std::mem::size_of_val(&push_spec);
-
+    check("pull", client.pull(WHEP, tx, None));
+    check(
+        "pull_into_sink",
+        client.pull_into_sink(WHEP, &mut sink, None),
+    );
+    check(
+        "pull_with_webrtc_control",
+        client.pull_with_webrtc_control(WHEP, &mut sink, None),
+    );
+    check(
+        "pull_with_feedback",
+        client.pull_with_feedback(WHEP, &mut sink, None, WhepPlaybackFeedback::default()),
+    );
+    check(
+        "push_with_spec",
+        client.push_with_spec(WHIP, spec, rx, None),
+    );
     let (_, rx2) = mpsc::channel(1);
-    let push = client.push("http://127.0.0.1:9/whip", rx2, None);
-    let push_size = std::mem::size_of_val(&push);
-
-    let sizes = [
-        ("pull", pull_size),
-        ("pull_into_sink", pull_sink_size),
-        ("push", push_size),
-        ("push_with_spec", push_spec_size),
-    ];
-    for (name, size) in sizes {
-        assert!(
-            size <= MAX_BYTES,
-            "WebRtcClient::{name} future is {size} bytes (limit {MAX_BYTES})"
-        );
-    }
+    check("push", client.push(WHIP, rx2, None));
+    let (_, rx3) = mpsc::channel(1);
+    check(
+        "push_with_probe",
+        client.push_with_probe::<WebRtcControl>(WHIP, rx3, None, WhipProbe::default()),
+    );
 }

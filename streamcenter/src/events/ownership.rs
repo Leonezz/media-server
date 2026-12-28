@@ -3,7 +3,7 @@ use std::{
     task::{Context, Poll},
 };
 use stream_types::{
-    EndpointInfo, PlaybackOptions, PublicAttributes, PublicationId, PublicationKey,
+    EndpointInfo, LayerId, PlaybackOptions, PublicAttributes, PublicationId, PublicationKey,
     StreamIdentifier, SubscriptionId, TrackState,
 };
 
@@ -275,6 +275,23 @@ impl Drop for Registration {
     }
 }
 
+/// A successful fixed selection resolves to exactly the requested RID. An
+/// automatic choice may resolve to a RID without pinning future switches.
+#[derive(Debug)]
+pub(crate) enum RegistrationLayer {
+    Auto(Option<String>),
+    Fixed(LayerId),
+}
+
+impl RegistrationLayer {
+    pub(crate) fn resolved(&self) -> Option<&str> {
+        match self {
+            Self::Auto(rid) => rid.as_deref(),
+            Self::Fixed(rid) => Some(rid.as_str()),
+        }
+    }
+}
+
 /// One subscription owns its queue, controls and registration for their entire lifetime.
 #[derive(Debug)]
 #[must_use = "dropping a subscription unregisters it"]
@@ -288,7 +305,7 @@ pub struct Subscription {
     pub(crate) control: mpsc::Sender<StreamControl>,
     pub(crate) tracks: PublicationTracks,
     pub(crate) snapshot: TrackSnapshot,
-    pub(crate) selected_layer: Option<String>,
+    pub(crate) initial_layer: RegistrationLayer,
     pub(crate) available_layers: Vec<String>,
 }
 
@@ -331,8 +348,17 @@ impl Subscription {
     pub fn restrict_tracks(&mut self, audio: bool, video: bool) {
         self.frames.restrict_tracks(audio, video);
     }
+    /// RID resolved for the registration snapshot, including automatic selection.
     pub fn selected_layer(&self) -> Option<&str> {
-        self.selected_layer.as_deref()
+        self.initial_layer.resolved()
+    }
+    /// The fixed target at registration, or None for automatic selection.
+    /// Subsequent selections only change the source's live subscriber state.
+    pub fn initial_target_layer(&self) -> Option<&str> {
+        match &self.initial_layer {
+            RegistrationLayer::Auto(_) => None,
+            RegistrationLayer::Fixed(rid) => Some(rid.as_str()),
+        }
     }
     pub fn available_layers(&self) -> &[String] {
         &self.available_layers

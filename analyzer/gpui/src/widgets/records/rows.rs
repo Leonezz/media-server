@@ -149,8 +149,52 @@ impl PacketRows {
     }
 }
 
-/// Packet links in a transport record can span a whole capture. Resolve the
-/// visible subset from the dense packet range, like the primary list rows.
+/// A single read may contain packet runs separated by packets from another
+/// HTTP response. Cache one start row per run, never one row per packet.
+#[derive(Clone, Default)]
+struct TransportRows {
+    runs: Vec<(usize, std::ops::Range<usize>)>,
+    len: usize,
+}
+
+impl FromIterator<std::ops::Range<usize>> for TransportRows {
+    fn from_iter<T: IntoIterator<Item = std::ops::Range<usize>>>(iter: T) -> Self {
+        let mut rows = Self::default();
+        for range in iter {
+            rows.runs.push((rows.len, range.clone()));
+            rows.len += range.len();
+        }
+        rows
+    }
+}
+
+impl TransportRows {
+    fn packet(&self, row: usize) -> Option<usize> {
+        let i = self.runs.partition_point(|(first, _)| *first <= row);
+        let (first, run) = self.runs.get(i.checked_sub(1)?)?;
+        (row < self.len).then(|| run.start + (row - first))
+    }
+
+    fn position(&self, packet: usize) -> Option<usize> {
+        let i = self.runs.partition_point(|(_, run)| run.end <= packet);
+        let (first, run) = self.runs.get(i)?;
+        run.contains(&packet).then(|| first + (packet - run.start))
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn interleaved_transport_rows_preserve_sparse_packet_ids_in_both_directions() {
+    let rows: TransportRows = [1..3, 6..8, 11..12].into_iter().collect();
+    assert_eq!(rows.len, 5);
+    for (row, packet) in [1, 2, 6, 7, 11].into_iter().enumerate() {
+        assert_eq!(rows.packet(row), Some(packet));
+        assert_eq!(rows.position(packet), Some(row));
+    }
+    assert_eq!(rows.position(4), None);
+    assert_eq!(rows.packet(5), None);
+}
+
 #[derive(Clone)]
 pub(super) struct ListRows {
     pub(super) key: RowsKey,
@@ -161,7 +205,7 @@ pub(super) struct ListRows {
     // Linked children are sparse and can be numerous for fragmented frames.
     // Build the lookup once per expansion, never in the virtual list callback.
     links: std::collections::HashMap<EntityAnchor, usize>,
-    pub(super) transport_packets: std::ops::Range<usize>,
+    transport_packets: TransportRows,
 }
 
 impl ListRows {
@@ -190,7 +234,7 @@ impl ListRows {
                 children_at: 0,
                 children: Vec::new(),
                 links: Default::default(),
-                transport_packets: 0..0,
+                transport_packets: TransportRows::default(),
             })
         });
         let rows = Rc::make_mut(entry);
@@ -210,8 +254,8 @@ impl ListRows {
         };
         // A packet ending in a later chunk can complete after this row was expanded.
         rows.transport_packets = match key.expanded {
-            Some(EntityAnchor::Transport(id)) => tab.session.transport_packet_range(id),
-            _ => 0..0,
+            Some(EntityAnchor::Transport(id)) => tab.session.transport_packet_ranges(id).collect(),
+            _ => TransportRows::default(),
         };
         let after_parent = key
             .expanded
@@ -244,7 +288,7 @@ impl ListRows {
     }
 
     pub(super) fn child_count(&self) -> usize {
-        self.children.len() + self.transport_packets.len()
+        self.children.len() + self.transport_packets.len
     }
 
     pub(super) fn item(&self, tab: &SessionState, row: usize) -> Option<ListDisplayRow> {
@@ -252,12 +296,12 @@ impl ListRows {
             row
         } else if let Some(child) = self.children.get(row - self.children_at) {
             return Some(child.clone());
-        } else if row - self.children_at < self.transport_packets.len() {
+        } else if row - self.children_at < self.transport_packets.len {
             let EntityAnchor::Transport(id) = self.key.expanded? else {
                 return None;
             };
             let record = tab.session.transport_event(id)?.wire.as_ref()?;
-            let i = self.transport_packets.start + (row - self.children_at);
+            let i = self.transport_packets.packet(row - self.children_at)?;
             let packet = tab.session.packets.get(i)?;
             let overlap = record.packet_overlap(packet)?;
             let partial = if overlap.len() < packet.byte_range.len() {
@@ -276,7 +320,7 @@ impl ListRows {
                 )
                 .into_owned(),
                 byte_len: overlap.len(),
-                is_last: i + 1 == self.transport_packets.end,
+                is_last: row - self.children_at + 1 == self.transport_packets.len,
             });
         } else {
             row - self.child_count()
@@ -382,13 +426,11 @@ impl ListRows {
             })?),
             ListViewTab::Transport => {
                 if let Some(packet) = tab.inspected_packet()
-                    && self.transport_packets.contains(&(packet.0 as usize))
+                    && let Some(position) = self.transport_packets.position(packet.0 as usize)
                     && (matches!(anchor, EntityAnchor::Packet(_))
                         || Some(anchor) == self.key.expanded)
                 {
-                    return Some(
-                        self.children_at + (packet.0 as usize - self.transport_packets.start),
-                    );
+                    return Some(self.children_at + position);
                 }
                 let EntityAnchor::Transport(_) = anchor else {
                     return None;
@@ -457,7 +499,11 @@ impl ListRows {
                 AppCommand::ToggleExpandedSignaling(signaling_id),
             ),
             ListDisplayRow::Transport { transport_id }
-                if !tab.session.transport_packet_range(transport_id).is_empty() =>
+                if tab
+                    .session
+                    .transport_packet_ranges(transport_id)
+                    .next()
+                    .is_some() =>
             {
                 (
                     EntityAnchor::Transport(transport_id),
@@ -467,7 +513,7 @@ impl ListRows {
             _ => return None,
         };
         match (expand, self.key.expanded == Some(anchor)) {
-            (true, true) if !self.links.is_empty() || !self.transport_packets.is_empty() => {
+            (true, true) if !self.links.is_empty() || self.transport_packets.len != 0 => {
                 self.step(tab, true)
             }
             (true, false) | (false, true) => Some(toggle),

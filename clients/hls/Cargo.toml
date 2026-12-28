@@ -1,6 +1,6 @@
 [package]
 name = "hls-client"
-description = "Sans-I/O HLS and LL-HLS (fMP4/CMAF) pull client with dual HTTP backends and WireTap lineage"
+description = "Sans-I/O HLS (MPEG-TS and CMAF) and LL-HLS pull client with dual HTTP backends and WireTap lineage"
 version.workspace = true
 edition.workspace = true
 license.workspace = true

@@ -1,4 +1,4 @@
-//! RFC 8843 / RFC 5888: SDP Grouping Framework (`a=group:BUNDLE ...`) and Media Identification (`a=mid:<id>`).
+//! SDP grouping and media identification (RFC 5888) and BUNDLE (RFC 9143, obsoleting RFC 8843).
 
 use std::{fmt, str::FromStr};
 
@@ -6,6 +6,44 @@ use sdp_formats::{
     attributes::{SDPAttribute, SDPTrivialAttribute, extension::SdpAttributeExtension},
     errors::SDPError,
 };
+
+/// RFC 9143 §6 media-level property indicating that the section can only
+/// be used within a BUNDLE group.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct BundleOnly;
+
+impl SdpAttributeExtension for BundleOnly {
+    fn attr_name() -> &'static str {
+        "bundle-only"
+    }
+
+    fn value(&self) -> Option<String> {
+        None
+    }
+
+    fn into_attr(self) -> SDPAttribute {
+        SDPAttribute::Trivial(SDPTrivialAttribute {
+            name: Self::attr_name().to_owned(),
+            value: None,
+        })
+    }
+
+    fn try_from_attr(attr: &SDPAttribute) -> Result<Self, SDPError> {
+        match attr {
+            SDPAttribute::Trivial(t) if t.name == Self::attr_name() => match t.value {
+                None => Ok(Self),
+                Some(_) => Err(SDPError::InvalidAttributeExtension(Self::attr_name())),
+            },
+            _ => Err(SDPError::UnexpectedAttribute(Self::attr_name())),
+        }
+    }
+}
+
+impl fmt::Display for BundleOnly {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        self.into_attr().fmt(f)
+    }
+}
 
 #[derive(Debug, Clone, PartialEq, Eq, wire_codec::WireSchema)]
 #[wire(name = "sdp_group", spec = media_standards::RFC5888, syntax = "5")]
@@ -106,21 +144,35 @@ impl SdpAttributeExtension for Mid {
     }
 
     fn try_from_attr(attr: &SDPAttribute) -> Result<Self, SDPError> {
-        match attr {
-            SDPAttribute::Trivial(t) if t.name == Self::attr_name() => {
-                let raw = t
-                    .value
-                    .as_deref()
-                    .ok_or(SDPError::MissingAttributeValue(Self::attr_name()))?;
-                Ok(Self(raw.trim().to_owned()))
-            }
-            _ => Err(SDPError::UnexpectedAttribute(Self::attr_name())),
-        }
+        Ok(Self(
+            super::identifier_value(attr, Self::attr_name())?.to_owned(),
+        ))
     }
 }
 
 impl fmt::Display for Mid {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         self.clone().into_attr().fmt(f)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn bundle_only_is_a_valueless_media_attribute() {
+        let attr: SDPAttribute = "bundle-only".parse().unwrap();
+        assert_eq!(BundleOnly::try_from_attr(&attr).unwrap(), BundleOnly);
+        assert_eq!(BundleOnly.into_attr().to_string(), "bundle-only");
+        assert_eq!(BundleOnly.value(), None);
+        assert!(matches!(
+            BundleOnly::try_from_attr(&"bundle-only:yes".parse().unwrap()),
+            Err(SDPError::InvalidAttributeExtension("bundle-only"))
+        ));
+        assert!(matches!(
+            BundleOnly::try_from_attr(&Group::bundle(vec!["0".into()]).into_attr()),
+            Err(SDPError::UnexpectedAttribute("bundle-only"))
+        ));
     }
 }

@@ -7,12 +7,12 @@ use bytes::Bytes;
 
 pub use codec_vp8::vpcc::{
     VPCC_FULLBOX_VERSION_1, VpBitDepth, VpChromaSubsampling, VpCodec, VpCodecConfigurationRecord,
-    VpLevel, VpProfile, VpcCFlags, VpcCFullBox,
+    VpLevel, VpLevelPolicy, VpProfile, VpcCFlags, VpcCFullBox,
 };
 use wire_codec::cicp::{CicpColorPrimaries, CicpMatrixCoefficients, CicpTransferCharacteristics};
 use wire_codec::{
     DelimitedFields, FieldSpec, InspectLabel, StructSchema, TextCursor, TextFieldError,
-    TextInspect, WireDecode, WireSchema,
+    TextInspect, TextInspectWith, WireDecode, WireSchema,
 };
 
 use crate::{
@@ -45,17 +45,52 @@ pub fn vpcc_from_vp9_intra_info(
     Ok(record)
 }
 
+impl Vp9FrameHeader {
+    /// Compare only properties signalled by this header. A redisplay still
+    /// carries a profile, but does not repeat depth or sampling information.
+    pub fn validate_vpcc(&self, record: &VpCodecConfigurationRecord) -> Vp9CodecResult<()> {
+        if self.profile.as_u8() != record.profile.as_u8() {
+            return Err(Vp9CodecError::ConfigurationMismatch {
+                field: "profile",
+                actual: self.profile.as_u8(),
+                expected: record.profile.as_u8(),
+            });
+        }
+        if let Some(info) = self.intra_info() {
+            let color = info.color_config;
+            if color.bit_depth != record.bit_depth {
+                return Err(Vp9CodecError::ConfigurationMismatch {
+                    field: "bitDepth",
+                    actual: color.bit_depth.as_u8(),
+                    expected: record.bit_depth.as_u8(),
+                });
+            }
+            if !color.matches_vpcc_sampling(record.chroma_subsampling) {
+                return Err(Vp9CodecError::ConfigurationMismatch {
+                    field: "chromaSubsampling",
+                    actual: color.vpcc_chroma_subsampling()?.as_u8(),
+                    expected: record.chroma_subsampling.as_u8(),
+                });
+            }
+        }
+        Ok(())
+    }
+}
+
 /// Validate every uncompressed header in a VP9 sample, returning the first
 /// for frame classification. A bad indexed frame retains its position.
 pub fn inspect_vp9_sample(raw: &Bytes) -> Vp9CodecResult<Vp9FrameHeader> {
-    visit_vp9_sample(raw, |_, _| {})
+    visit_vp9_sample(raw, |_, _| {}, |_, _| Ok(()))
 }
 
 /// Visit every proven subframe extent, including those after a damaged
 /// header. The remaining suffix, if present, is the superframe index.
+/// Then run the caller's contextual checks in decoding order. Neither
+/// syntax nor check failures retract already published ranges.
 pub fn visit_vp9_sample(
     raw: &Bytes,
     mut visit: impl FnMut(usize, std::ops::Range<usize>),
+    mut check: impl FnMut(usize, &Vp9FrameHeader) -> Vp9CodecResult<()>,
 ) -> Vp9CodecResult<Vp9FrameHeader> {
     let subframes = split_superframe(raw.clone())?;
     let mut offset = 0;
@@ -65,7 +100,10 @@ pub fn visit_vp9_sample(
     }
     let mut headers = subframes.iter().enumerate().map(|(index, frame)| {
         Vp9Frame::decode_exact(frame.clone())
-            .map(|frame| frame.header)
+            .and_then(|frame| {
+                check(index, &frame.header)?;
+                Ok(frame.header)
+            })
             .map_err(|source| {
                 if frame.len() == raw.len() {
                     source
@@ -112,6 +150,10 @@ pub struct Vp09CodecStringParams {
     )]
     pub profile: Vp9Profile,
     /// Two-digit decimal VP9 level code from the VP codec level table.
+    #[wire(
+        reference(spec = media_standards::VP_ISOBMFF_1_0, role = value_table),
+        note = "00 denotes Undefined only in the v1.0 binding."
+    )]
     pub level: VpLevel,
     /// Two-digit decimal sample bit depth (08, 10, or 12).
     #[wire(unit = "bits", values = VpBitDepth)]
@@ -217,6 +259,18 @@ impl TextInspect for Vp09CodecStringParams {
     const SCHEMA: &'static StructSchema = &Self::SCHEMA;
 
     fn decode_text<'a, C: TextCursor<'a>>(c: &mut C) -> Result<Self, Self::Error> {
+        Self::decode_text_with(c, VpLevelPolicy::StrictV1_1)
+    }
+}
+
+impl TextInspectWith<VpLevelPolicy> for Vp09CodecStringParams {
+    type Error = Vp9CodecError;
+    const SCHEMA: &'static StructSchema = &Self::SCHEMA;
+
+    fn decode_text_with<'a, C: TextCursor<'a>>(
+        c: &mut C,
+        policy: VpLevelPolicy,
+    ) -> Result<Self, Self::Error> {
         let f = &Self::F;
         let root = c.root_str();
         let input = c.remaining_str();
@@ -228,7 +282,14 @@ impl TextInspect for Vp09CodecStringParams {
         let profile = parts.required(c);
         let profile: Vp9Profile = decimal_pair(c, f.profile, profile)?;
         let level = parts.required(c);
-        let level = decimal_pair(c, f.level, level)?;
+        let level = c.map_decimal_byte(f.level, level, |v| {
+            if level.len() != 2 {
+                return Err(Vp9CodecError::from(TextFieldError::invalid(
+                    f.level, root, level,
+                )));
+            }
+            policy.parse(v).map_err(Vp9CodecError::from)
+        })?;
         let depth = parts.required(c);
         let bit_depth = decimal_pair(c, f.bit_depth, depth)?;
         let mut out = Self::from(VpCodecConfigurationRecord::from_codec_fields(

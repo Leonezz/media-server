@@ -364,6 +364,7 @@ async function preparePublisher(opts: MoqPublishOptions, session: MoqSession) {
     }
 
     const vTrackDesc: MsfTrackDescriptor = {
+      namespace: namespace.join('/'),
       name: 'video',
       packaging: 'loc',
       role: 'video',
@@ -384,6 +385,7 @@ async function preparePublisher(opts: MoqPublishOptions, session: MoqSession) {
 
     if (capture) {
       const aTrackDesc: MsfTrackDescriptor = {
+        namespace: namespace.join('/'),
         name: 'audio',
         packaging: 'loc',
         role: 'audio',
@@ -420,8 +422,10 @@ async function preparePublisher(opts: MoqPublishOptions, session: MoqSession) {
   // Configuration updates can be triggered concurrently by the two codecs.
   // Only commit a catalog group and its deduplication signature after delivery.
   let catalogs = Promise.resolve();
+  let catalogStarted = false;
   const publishCatalogIfNeeded = () => {
     const current = snapshot();
+    catalogStarted = true;
     catalogs = catalogs.then(() => sendCatalog(current));
     return catalogs;
   };
@@ -622,7 +626,8 @@ async function preparePublisher(opts: MoqPublishOptions, session: MoqSession) {
           if (signal.aborted) return;
           if (aDescBytes && aDescBytes.length > 0) {
             latestAudioDesc = aDescBytes;
-            if (catalogReady) {
+            // The initial catalog may already be waiting for stream credit.
+            if (catalogStarted) {
               await publishCatalogIfNeeded();
               signal.throwIfAborted();
             }

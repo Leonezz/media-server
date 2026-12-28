@@ -222,10 +222,10 @@ fn http_ts_live_capture_maps_wire_and_strips_transport() {
     );
     let mapped = session.transport.iter().find_map(|t| {
         let w = t.wire.as_ref()?;
-        (w.media.is_some()).then(|| session.transport_packet_at(t.id, w.media.as_ref()?.wire_start))
+        session.transport_packet_at(t.id, w.media.first()?.wire_start)
     });
     assert!(
-        mapped.flatten().is_some(),
+        mapped.is_some(),
         "chunk media byte must resolve to a TS PacketRecord"
     );
     let key = session

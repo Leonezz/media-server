@@ -708,6 +708,204 @@ async fn push_inbound_object(
 }
 
 #[tokio::test]
+async fn msf_624_publish_group_survives_catalog_removal_until_request_cancel() {
+    use moq_formats::loc::LocProperty;
+    use stream_center::{
+        events::{SubscribeRequest as CenterSubscribe, Subscription},
+        stream_source::PlayProtocol,
+    };
+
+    async fn audio(session: &mut Session, request: u64, alias: u64, group: u64, timestamp: u64) {
+        push_inbound_object(
+            session,
+            Instant::now(),
+            RequestId(request),
+            "inc",
+            "audio",
+            TrackAlias(alias),
+            group,
+            0,
+            vec![LocProperty::Timestamp(timestamp)],
+            Bytes::from_static(&[0xf8, 0xff, 0xfe]),
+        )
+        .await;
+    }
+    async fn next_audio(sub: &mut Subscription) -> u64 {
+        tokio::time::timeout(std::time::Duration::from_secs(3), async {
+            loop {
+                if let MediaFrame::Audio { frame_info, .. } = sub.recv().await.unwrap().unwrap() {
+                    break frame_info.timestamp_nano;
+                }
+            }
+        })
+        .await
+        .unwrap()
+    }
+
+    let mut session = Session::new().await;
+    for (req_id, name, alias) in [(0, "catalog", 1), (2, "audio", 2)] {
+        assert!(matches!(
+            session
+                .request(publish_named(req_id, "inc", name, alias))
+                .await
+                .0,
+            Message::RequestOk(_)
+        ));
+    }
+    let id = StreamIdentifier::new("live".to_owned(), "inc".to_owned()).unwrap();
+    let mut sub = session
+        .center
+        .subscribe(CenterSubscribe::current(
+            PlayProtocol::MoQ,
+            id,
+            stream_types::PlaybackOptions::default(),
+        ))
+        .await
+        .unwrap();
+    let audio_track = r#"{"name":"audio","role":"audio","packaging":"loc","codec":"opus","isLive":true,"samplerate":48000,"channelConfig":"2","bitrate":64000}"#;
+    let snapshot = format!(r#"{{"version":"draft-02","tracks":[{audio_track}]}}"#);
+    let remove = r#"{"generatedAt":1,"deltaUpdate":[{"op":"remove","tracks":[{"name":"audio"}]}]}"#;
+    let add =
+        format!(r#"{{"generatedAt":2,"deltaUpdate":[{{"op":"add","tracks":[{audio_track}]}}]}}"#);
+    for (object, payload) in [snapshot, remove.to_owned(), add].into_iter().enumerate() {
+        push_inbound_object(
+            &mut session,
+            Instant::now(),
+            RequestId(0),
+            "inc",
+            "catalog",
+            TrackAlias(1),
+            0,
+            object as u64,
+            vec![],
+            Bytes::from(payload),
+        )
+        .await;
+        if object == 0 {
+            audio(&mut session, 2, 2, 9, 90_000).await;
+            assert_eq!(next_audio(&mut sub).await, 90_000_000);
+        }
+    }
+    // The PUBLISH is still active. A later timestamp must not disguise an old group.
+    audio(&mut session, 2, 2, 8, 110_000).await;
+    audio(&mut session, 2, 2, 10, 130_000).await;
+    assert_eq!(next_audio(&mut sub).await, 130_000_000);
+
+    // Finishing the PUBLISH ends that group sequence. The next request may restart at 1.
+    session
+        .engine
+        .handle_bi_stream_data(request_stream(RequestId(2)), &[], true);
+    for event in session.engine.poll().events {
+        session
+            .bindings
+            .handle_event(&mut session.engine, Instant::now(), event)
+            .await;
+    }
+    assert!(matches!(
+        session.request(publish_named(4, "inc", "audio", 3)).await.0,
+        Message::RequestOk(_)
+    ));
+    // A late event from the cancelled request must not seed the new sequence.
+    audio(&mut session, 2, 2, 11, 140_000).await;
+    audio(&mut session, 4, 3, 1, 150_000).await;
+    assert_eq!(next_audio(&mut sub).await, 150_000_000);
+    session.bindings.close().await;
+}
+
+#[tokio::test]
+async fn msf_624_server_subscriptions_end_with_their_catalog_binding() {
+    async fn catalog(
+        session: &mut Session,
+        group: u64,
+        payload: &'static [u8],
+    ) -> Option<RequestId> {
+        push_inbound_object(
+            session,
+            Instant::now(),
+            RequestId::SERVER_INITIAL,
+            "inc",
+            "catalog",
+            TrackAlias(1),
+            group,
+            0,
+            vec![],
+            Bytes::from_static(payload),
+        )
+        .await;
+        session
+            .engine
+            .poll()
+            .actions
+            .into_iter()
+            .find_map(|action| match action {
+                Action::OpenBiRequestStream { request_id, .. } => Some(request_id),
+                _ => None,
+            })
+    }
+    async fn audio(session: &mut Session, id: RequestId, group: u64) {
+        push_inbound_object(
+            session,
+            Instant::now(),
+            id,
+            "inc",
+            "audio",
+            TrackAlias(2),
+            group,
+            0,
+            vec![moq_formats::loc::LocProperty::Timestamp(100_000)],
+            Bytes::from_static(&[0xf8, 0xff, 0xfe]),
+        )
+        .await;
+    }
+    async fn accepted(session: &mut Session, id: RequestId, name: &str, alias: u64) {
+        session
+            .bindings
+            .handle_event(
+                &mut session.engine,
+                Instant::now(),
+                MoqtSessionEvent::ServerSubscribeAccepted {
+                    request_id: id,
+                    track: track("inc", name),
+                    track_alias: TrackAlias(alias),
+                    largest_object: None,
+                    track_properties: vec![],
+                },
+            )
+            .await;
+    }
+    let mut session = Session::new().await;
+    let (reply, actions) = session.request(announce(0, "inc")).await;
+    assert!(matches!(reply, Message::RequestOk(_)));
+    assert!(actions.iter().any(|action| matches!(
+        action,
+        Action::OpenBiRequestStream {
+            request_id: RequestId::SERVER_INITIAL,
+            ..
+        }
+    )));
+    let snapshot = br#"{"version":"draft-02","tracks":[{"name":"audio","role":"audio","packaging":"loc","codec":"opus","isLive":true,"samplerate":48000,"channelConfig":"2","bitrate":64000}]}"#;
+    accepted(&mut session, RequestId::SERVER_INITIAL, "catalog", 1).await;
+    let first = catalog(&mut session, 0, snapshot).await.unwrap();
+    accepted(&mut session, first, "audio", 2).await;
+    audio(&mut session, first, 9).await;
+    assert_eq!(session.bindings.ingest().unwrap().snapshots().count(), 2);
+    assert!(
+        catalog(&mut session, 1, br#"{"version":"draft-02","tracks":[]}"#)
+            .await
+            .is_none()
+    );
+    assert_eq!(session.bindings.ingest().unwrap().snapshots().count(), 1);
+    let next = catalog(&mut session, 2, snapshot).await.unwrap();
+    assert_ne!(next, first);
+    accepted(&mut session, next, "audio", 2).await;
+    audio(&mut session, first, 10).await;
+    assert_eq!(session.bindings.ingest().unwrap().snapshots().count(), 1);
+    audio(&mut session, next, 1).await;
+    assert_eq!(session.bindings.ingest().unwrap().snapshots().count(), 2);
+    session.bindings.close().await;
+}
+
+#[tokio::test]
 async fn ingest_incremental_catalog_preserves_early_audio_and_ignores_stale_catalog() {
     use codec_common::{
         audio::{AudioConfig, OpusConfig},
@@ -797,7 +995,7 @@ async fn ingest_incremental_catalog_preserves_early_audio_and_ignores_stale_cata
     )
     .await;
 
-    // Audio objects 2 and 3 arrive between Catalog #0 and Catalog #1.
+    // Audio objects 2 and 3 arrive before the first catalog delta.
     for (obj, ts_us) in [(2, 40_000), (3, 60_000)] {
         push_inbound_object(
             &mut session,
@@ -813,6 +1011,28 @@ async fn ingest_incremental_catalog_preserves_early_audio_and_ignores_stale_cata
         )
         .await;
     }
+    assert_eq!(session.bindings.ingest().unwrap().pending_objects(), 4);
+    // An independently authored MSF-02 delta, carried after the base on
+    // subgroup zero, must drain the early audio before a new snapshot.
+    push_inbound_object(
+        &mut session,
+        t0,
+        RequestId(0),
+        "inc",
+        "catalog",
+        TrackAlias(1),
+        0,
+        1,
+        vec![],
+        Bytes::from_static(
+            br#"{"generatedAt":1234,"deltaUpdate":[
+            {"op":"add","tracks":[{"name":"audio","role":"audio","packaging":"loc",
+            "codec":"opus","isLive":true,"samplerate":48000,"channelConfig":"2","bitrate":64000}]}
+        ]}"#,
+        ),
+    )
+    .await;
+    assert_eq!(session.bindings.ingest().unwrap().pending_objects(), 0);
     push_inbound_object(
         &mut session,
         t0,
@@ -855,9 +1075,56 @@ async fn ingest_incremental_catalog_preserves_early_audio_and_ignores_stale_cata
     )
     .await;
 
-    session.bindings.close().await;
+    // Wait for actual delivery of group 2. The center cannot reorder a
+    // late tail ahead of a frame which has already reached a subscriber.
+    let packet = Bytes::from_static(&[0xf8, 0xff, 0xfe]);
+    push_inbound_object(
+        &mut session,
+        t0,
+        RequestId(4),
+        "inc",
+        "audio",
+        TrackAlias(3),
+        2,
+        0,
+        vec![LocProperty::Timestamp(120_000)],
+        packet.clone(),
+    )
+    .await;
     let mut got_acfg = false;
     let mut audio_ts = Vec::new();
+    tokio::time::timeout(std::time::Duration::from_secs(3), async {
+        while audio_ts.last() != Some(&120_000_000) {
+            match sub.recv().await.unwrap().unwrap() {
+                MediaFrame::AudioConfig { .. } => got_acfg = true,
+                MediaFrame::Audio { frame_info, .. } => audio_ts.push(frame_info.timestamp_nano),
+                _ => {}
+            }
+        }
+    })
+    .await
+    .unwrap();
+    // The old group must not rewind delivery or overwrite the Opus
+    // timestamp used by the next object of group 2.
+    for (group, object, properties) in [
+        (1, 0, vec![LocProperty::Timestamp(100_000)]),
+        (2, 1, vec![]),
+    ] {
+        push_inbound_object(
+            &mut session,
+            Instant::now(),
+            RequestId(4),
+            "inc",
+            "audio",
+            TrackAlias(3),
+            group,
+            object,
+            properties,
+            packet.clone(),
+        )
+        .await;
+    }
+    session.bindings.close().await;
     while let Some(frame) = sub.recv().await.unwrap() {
         match frame {
             MediaFrame::AudioConfig { .. } => got_acfg = true,
@@ -868,7 +1135,15 @@ async fn ingest_incremental_catalog_preserves_early_audio_and_ignores_stale_cata
     assert!(got_acfg);
     assert_eq!(
         audio_ts,
-        vec![0, 20_000_000, 40_000_000, 60_000_000, 80_000_000]
+        vec![
+            0,
+            20_000_000,
+            40_000_000,
+            60_000_000,
+            80_000_000,
+            120_000_000,
+            140_000_000
+        ]
     );
 }
 

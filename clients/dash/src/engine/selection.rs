@@ -3,6 +3,8 @@ use dash_formats::types::{
     AdaptationSet, ContentType, Period, Representation, SegmentBase, SegmentTemplate,
     TimingRequirements,
 };
+use iana_formats::media_types::{AUDIO_MP4, MediaTypeStatic};
+use mp4_adapter::track::MpegAudioDeclaration;
 use url::Url;
 use yams_diagnostics::{Diagnostic, ResultExt, frame};
 
@@ -133,6 +135,34 @@ impl<'a> Selection<'a> {
 
     pub(super) fn audio_only(&self) -> bool {
         is_pure_audio_aset(self.aset)
+    }
+
+    pub(super) fn mpeg_audio(&self) -> Option<MpegAudioDeclaration> {
+        if !self.audio_only()
+            || self
+                .rep
+                .mime_type
+                .as_deref()
+                .or(self.aset.mime_type.as_deref())
+                .is_some_and(|mime| !mime.eq_ignore_ascii_case(AUDIO_MP4::MIME_TYPE))
+        {
+            return None;
+        }
+        let token = self.rep.codecs.as_deref().or(self.aset.codecs.as_deref())?;
+        MpegAudioDeclaration::from_codec_string(token.trim())
+    }
+
+    /// A low-latency, protected or additionally constrained presentation must
+    /// not inherit the clear, complete-segment ISO BMFF playback exception.
+    pub(super) fn isoff_mpeg_audio(&self, profiles: &str) -> Option<MpegAudioDeclaration> {
+        if profiles.trim() == dash_formats::mpd::ISOFF_LIVE_PROFILE
+            && self.template.availability_time_complete != Some(false)
+            && !has_content_protection(self.aset, self.rep)
+        {
+            self.mpeg_audio()
+        } else {
+            None
+        }
     }
 
     pub(super) fn estimated_segment_secs(&self) -> f64 {

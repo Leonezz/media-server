@@ -582,7 +582,7 @@ impl RtpTrivialPacketPacketizer for RtpHevcPacketizer {
             return Err(RtpError::MTUTooSmall(self.mtu));
         }
 
-        let has_irap = HevcAccessUnitHeaders::from_nalus(&self.nal_units).is_random_access(false);
+        let has_irap = HevcAccessUnitHeaders::from_nalus(&self.nal_units).is_random_access();
         let mut frame_nalus = if has_irap {
             self.parameters.prefix.clone()
         } else {
@@ -746,7 +746,7 @@ impl RtpHevcSequencer {
         if au.nal_units.is_empty() {
             return Ok(());
         }
-        let is_irap = HevcAccessUnitHeaders::from_nalus(&au.nal_units).is_random_access(false);
+        let is_irap = HevcAccessUnitHeaders::from_nalus(&au.nal_units).is_random_access();
         if is_irap {
             au.nal_units
                 .splice(..0, self.parameters.prefix.iter().cloned());
@@ -803,6 +803,10 @@ impl RtpHevcSequencer {
 }
 
 impl RtpBufferedSequencer for RtpHevcSequencer {
+    fn account_non_media(&mut self, ssrc: u32, sequence: u16) {
+        self.budget.account_non_media(ssrc, sequence);
+    }
+
     fn enqueue(&mut self, packet: RtpTrivialPacket) -> Result<(), RtpError> {
         let queued = self.seq.enqueue(packet);
         let drained = drain_ordered(self.seq.try_dump(), |pkt| {

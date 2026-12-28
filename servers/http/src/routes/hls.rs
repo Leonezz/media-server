@@ -1,4 +1,4 @@
-//! HTTP Live Streaming (HLS / LL-HLS over CMAF) route handlers.
+//! HTTP Live Streaming (CMAF, LL-HLS and MPEG-TS) route handlers.
 
 use axum::{
     Extension,
@@ -12,14 +12,16 @@ use hls_formats::{
     playlist::MasterPlaylist,
     types::{MediaRendition, MediaType, Resolution, VariantStream},
 };
+use iana_formats::media_types::{APPLICATION_MP4, MediaTypeStatic, VIDEO_MP2T};
 
 use crate::{
     errors::HttpServerResult,
     server::{HttpServerContext, delivery::WindowRequest},
+    sessions::cmaf_packager::SegmentFormat,
 };
 
 use super::manifest::{
-    ManifestScope, SEGMENT_HEADERS, bind_window, collect_layers, instance_base, select_publication,
+    ManifestScope, bind_window, collect_layers, instance_base, segment_headers, select_publication,
 };
 use super::media::{Hls, HlsAsset, format_playback_query_suffix};
 
@@ -41,11 +43,15 @@ pub(crate) async fn serve(
 ) -> HttpServerResult<Response> {
     let request = hls.request;
     let intent = request.payload();
+    let format = match hls.asset {
+        HlsAsset::TsPlaylist | HlsAsset::TsSegment(_) => SegmentFormat::MpegTs,
+        _ => SegmentFormat::Cmaf,
+    };
 
     match hls.asset {
         HlsAsset::MasterPlaylist => {
             let query_suffix = &format_playback_query_suffix(intent.options.tracks(), None);
-            let layers = collect_layers(&ctx, request, |handle, authorized| async move {
+            let layers = collect_layers(&ctx, request, format, |handle, authorized| async move {
                 let layer = authorized.payload().options.preferred_layer();
                 let init = handle.get_init(authorized.grant()).await?;
                 let base = instance_base(layer, handle.instance_id());
@@ -149,17 +155,20 @@ pub(crate) async fn serve(
             let body = master.to_m3u8();
             Ok((PLAYLIST_HEADERS, body).into_response())
         }
-        HlsAsset::MediaPlaylist | HlsAsset::SubtitlePlaylist => {
+        HlsAsset::MediaPlaylist | HlsAsset::TsPlaylist | HlsAsset::SubtitlePlaylist => {
             let window = match hls.instance_id.as_deref() {
-                Some(instance_id) => ctx
-                    .cmaf_packager
-                    .resolve_by_instance(&request, instance_id)?,
+                Some(instance_id) => {
+                    ctx.cmaf_packager
+                        .resolve_by_instance(&request, instance_id, format)?
+                }
                 None => {
                     let (selection, _) =
-                        select_publication(&ctx, &request, ManifestScope::SingleWindow).await?;
+                        select_publication(&ctx, &request, ManifestScope::SingleWindow(format))
+                            .await?;
                     ctx.cmaf_packager
                         .get_or_start_for_publication(
                             &request,
+                            format,
                             Some(&selection),
                             &ctx.stream_center,
                             &ctx.playback,
@@ -188,32 +197,41 @@ pub(crate) async fn serve(
                     .to_m3u8()
             } else {
                 handle
-                    .render_hls_media_playlist(&asset_prefix, &query_suffix)
+                    .render_hls_media_playlist(&asset_prefix, &query_suffix)?
                     .to_m3u8()
             };
             Ok((PLAYLIST_HEADERS, playlist).into_response())
         }
         asset => {
             let instance_id = hls.instance_id.as_deref().ok_or(StatusCode::NOT_FOUND)?;
-            let window = ctx
-                .cmaf_packager
-                .resolve_by_instance(&request, instance_id)?;
+            let window = if matches!(asset, HlsAsset::PartialSegment(..)) {
+                ctx.cmaf_packager
+                    .resolve_by_instance(&request, instance_id, format)?
+            } else {
+                ctx.cmaf_packager
+                    .resolve_hls_asset(&request, instance_id, format)?
+            };
             let handle = bind_window(window, delivery);
             let grant = request.grant();
-            if let HlsAsset::SubtitleSegment(msn) = asset {
+            if matches!(
+                asset,
+                HlsAsset::SubtitleSegment(_)
+                    | HlsAsset::SubtitleCmafSegment(_)
+                    | HlsAsset::MediaSegment(_)
+                    | HlsAsset::TsSegment(_)
+            ) && !handle.is_closed_or_failed()
+            {
                 handle.wait_ready(grant).await?;
+            }
+            if let HlsAsset::SubtitleSegment(msn) = asset {
                 let bytes = handle.get_subtitle_vtt(msn, grant)?;
                 return Ok((VTT_HEADERS, bytes).into_response());
             }
             let bytes = match asset {
-                HlsAsset::InitSegment => handle.get_init(grant).await?.bytes,
+                HlsAsset::InitSegment => handle.get_hls_init(grant).await?,
                 HlsAsset::SubtitleInitSegment => handle.get_subtitle_init(grant)?,
-                HlsAsset::SubtitleCmafSegment(msn) => {
-                    handle.wait_ready(grant).await?;
-                    handle.get_subtitle_cmaf(msn, grant)?
-                }
-                HlsAsset::MediaSegment(msn) => {
-                    handle.wait_ready(grant).await?;
+                HlsAsset::SubtitleCmafSegment(msn) => handle.get_subtitle_cmaf(msn, grant)?,
+                HlsAsset::MediaSegment(msn) | HlsAsset::TsSegment(msn) => {
                     handle.get_segment(msn, grant)?
                 }
                 HlsAsset::PartialSegment(msn, part) => {
@@ -221,10 +239,18 @@ pub(crate) async fn serve(
                 }
                 HlsAsset::MasterPlaylist
                 | HlsAsset::MediaPlaylist
+                | HlsAsset::TsPlaylist
                 | HlsAsset::SubtitlePlaylist
                 | HlsAsset::SubtitleSegment(_) => unreachable!(),
             };
-            Ok((SEGMENT_HEADERS, bytes).into_response())
+            let mime = match asset {
+                HlsAsset::SubtitleInitSegment | HlsAsset::SubtitleCmafSegment(_) => {
+                    APPLICATION_MP4::MIME_TYPE
+                }
+                HlsAsset::TsSegment(_) => VIDEO_MP2T::MIME_TYPE,
+                _ => handle.init_mime()?,
+            };
+            Ok((segment_headers(mime), bytes).into_response())
         }
     }
 }

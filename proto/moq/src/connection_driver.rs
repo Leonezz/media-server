@@ -522,7 +522,8 @@ impl QuicMoqConnectionDriver {
         }
         self.expire_subgroup_acks(now);
         if let Some(moqt) = &mut self.moqt {
-            moqt.handle_timeout(now);
+            // drive() settles the media timers after consuming ready reads.
+            moqt.begin_turn(now);
         }
         self.pump_moqt_actions(now);
     }
@@ -549,6 +550,11 @@ impl QuicMoqConnectionDriver {
                 endpoint_events: std::iter::from_fn(|| self.conn.poll_endpoint_events()).collect(),
                 ..DriverPoll::default()
             };
+        }
+        // All receive streams processed in this pass share the same monotonic
+        // clock. Continuous network activity must not starve a group deadline.
+        if let Some(engine) = &mut self.moqt {
+            engine.begin_turn(now);
         }
         // Credit may arrive after the application cancelled a request. Drop its
         // queued open before handling StreamEvent::Available or sending any bytes.
@@ -636,6 +642,9 @@ impl QuicMoqConnectionDriver {
 
         // 3. A later read in this drive may cancel an earlier request. Deliver
         // application events only after all chunks (including FIN) are processed.
+        if let Some(engine) = &mut self.moqt {
+            engine.finish_turn();
+        }
         self.pump_moqt_actions(now);
         if self.close_reason.is_none() && !self.within_send_budget() {
             self.close(

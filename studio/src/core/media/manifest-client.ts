@@ -3,12 +3,12 @@ import type { PlayerContext, PlayerHandle } from './playback';
 import { assetRequest } from './media-request.ts';
 import { dashTransport, directClock } from './dash-transport.ts';
 
-export async function startHls(url: string, ctx: PlayerContext): Promise<PlayerHandle> {
+export async function startHls(url: string, ctx: PlayerContext, lowLatencyMode: boolean): Promise<PlayerHandle> {
   const { default: Hls, FetchLoader } = await import('hls.js');
   ctx.signal.throwIfAborted();
   if (!Hls.isSupported()) throw new MediaFailure('hlsUnsupported');
   const player = new Hls({
-    loader: FetchLoader, lowLatencyMode: true, backBufferLength: 20,
+    loader: FetchLoader, lowLatencyMode, backBufferLength: 20,
     fetchSetup: async ({ url: child }, init) => {
       ctx.signal.throwIfAborted();
       return assetRequest(url, child, init);
@@ -108,6 +108,7 @@ export function classifyDashError(event: unknown, aborted: boolean): MediaFailur
 export async function startDash(
   url: string,
   ctx: PlayerContext,
+  protocol: 'dash' | 'dash-isoff',
   loadDash: () => Promise<Pick<typeof import('dashjs'), 'MediaPlayer'>> = () => import('dashjs'),
 ): Promise<PlayerHandle> {
   const { MediaPlayer } = await loadDash();
@@ -130,6 +131,17 @@ export async function startDash(
     player.extend('XHRLoader', loader, true);
     player.extend('FetchLoader', loader, true);
     player.extend('DashAdapter', directClock, true);
+    if (protocol === 'dash-isoff') {
+      // Discovery may be unavailable or lack a sample rate. When the MPD
+      // arrives, don't silently accept video after dash.js drops all audio.
+      player.on(MediaPlayer.events.ADAPTATION_SET_REMOVED_NO_CAPABILITIES, event => {
+        if (ctx.signal.aborted || event.remainingAdaptationSets.length) return;
+        const set = asRecord(event.adaptationSet);
+        if (set?.contentType === 'audio' || set?.mimeType === 'audio/mp4') {
+          ctx.onError(new MediaFailure('dashIsoffBrowser'));
+        }
+      });
+    }
     player.on(MediaPlayer.events.ERROR, (event: unknown) => {
       const failure = classifyDashError(event, ctx.signal.aborted);
       if (failure) ctx.onError(failure);

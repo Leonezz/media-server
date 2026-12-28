@@ -286,18 +286,44 @@ impl DashPullEngine {
             }
             None
         };
-        // The first delivered track pins the Period clock across refreshes
-        // and representation changes, including independently packaged audio.
-        let active_clock = std::iter::once(&self.primary)
-            .chain(&self.audio)
-            .map(|track| &track.schedule)
-            .find(|track| track.extent.is_some() && track.has_delivered_period_media());
-        align_period_clocks(
-            active_clock,
-            self.period_presentation_anchor_ns,
-            &mut primary,
-            audio_plan.is_some().then_some(audio.as_mut()).flatten(),
-        )?;
+        // A final static MPD can rebase a sliding window to Period time
+        // zero while its media still uses the unchanged live tfdt clock.
+        let final_window = !is_live
+            && self
+                .last_mpd
+                .as_ref()
+                .is_some_and(|(_, previous, _)| previous.mpd_type == MpdType::Dynamic);
+        let keep_primary =
+            final_window && primary.continue_final_clock(&self.primary.schedule, &primary_plan);
+        let kept_audio = audio
+            .as_mut()
+            .zip(audio_plan.as_ref())
+            .zip(self.audio.as_ref())
+            .and_then(|((next, plan), old)| {
+                (final_window && next.continue_final_clock(&old.schedule, plan)).then_some(next)
+            });
+        if let Some(next) = kept_audio {
+            if !keep_primary {
+                primary.align_output_to(next)?;
+            }
+        } else if keep_primary {
+            if let Some((next, _)) = audio.as_mut().zip(audio_plan.as_ref()) {
+                next.align_output_to(&primary)?;
+            }
+        } else {
+            // The first delivered track pins the Period clock across refreshes
+            // and representation changes, including independently packaged audio.
+            let active_clock = std::iter::once(&self.primary)
+                .chain(&self.audio)
+                .map(|track| &track.schedule)
+                .find(|track| track.extent.is_some() && track.has_delivered_period_media());
+            align_period_clocks(
+                active_clock,
+                self.period_presentation_anchor_ns,
+                &mut primary,
+                audio_plan.is_some().then_some(audio.as_mut()).flatten(),
+            )?;
+        }
         skipped = skipped
             .saturating_add(primary_plan.skipped)
             .saturating_add(audio_plan.as_ref().map_or(0, |plan| plan.skipped));
@@ -344,13 +370,13 @@ impl DashPullEngine {
             remaining_budget,
             period_count,
         } = plan;
-        self.primary.schedule = primary;
+        self.primary.commit_schedule(primary);
         if let Some(schedule) = audio {
             self.audio
                 .get_or_insert_with(|| {
-                    DashTrackState::new(self.purpose.demux(self.demux_config.clone()))
+                    DashTrackState::new(self.purpose.dash_demux(self.demux_config.clone()))
                 })
-                .schedule = schedule;
+                .commit_schedule(schedule);
         }
         self.join_anchor = join_anchor;
         self.segments_skipped = self.segments_skipped.saturating_add(skipped);

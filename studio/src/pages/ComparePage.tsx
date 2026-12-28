@@ -2,7 +2,9 @@ import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { useSearchParams } from 'react-router-dom';
 import { Camera, Play, RefreshCw, Radio } from 'lucide-react';
 import { Button } from '@/components/ui/primitives';
-import { publishFromBrowser } from '@/components/drawer/browser-publish-store';
+import {
+  browserPublishTarget, publishConflictHint, publishFromBrowser, useBrowserPublishStore,
+} from '@/components/drawer/browser-publish-store';
 import { resolveEndpoints } from '@/core/api-client';
 import { startWhipPublish } from '@/core/media-clients';
 import { useStudioStore } from '@/core/store';
@@ -241,12 +243,17 @@ function Comparison({ searchParams }: { searchParams: URLSearchParams }) {
     try {
       const targetApp = app || 'live';
       const targetStream = `sync_${Math.floor(100 + Math.random() * 900)}`;
+      const { blockedBy } = browserPublishTarget(useBrowserPublishStore.getState(), 'whip', targetApp, targetStream);
+      if (blockedBy) {
+        setSourceError(publishConflictHint(blockedBy));
+        return;
+      }
       setApp(targetApp);
       setStream(targetStream);
 
       const started = await publishFromBrowser({
         app: targetApp, stream: targetStream, width: 1280, height: 720, fps: 30,
-        sourceKind: 'test', label: '对比测试源推流中',
+        protocol: 'whip', sourceKind: 'test', label: '对比测试源推流中',
       }, (mediaStream, onStateChange, signal) => startWhipPublish({
         signal,
         httpBaseUrl: endpoints.httpBaseUrl, app: targetApp, stream: targetStream, mediaStream,

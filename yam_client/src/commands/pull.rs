@@ -10,7 +10,7 @@ use crate::{
             recording::{FileOutput, prepare_outputs},
             stats::{evaluate_assertions, spawn_stats_sink},
         },
-        sources::protocol::{ProtocolPullConfig, spawn_protocol_pull_source},
+        sources::protocol::{ProtocolPullConfig, PullPurpose, spawn_pull_with_selection},
         validate_timeout,
     },
     target::{Direction, Endpoint, PreparedTarget},
@@ -81,14 +81,23 @@ pub async fn execute(global: GlobalOpts, args: PullArgs) -> ClientResult<Pipelin
         ordered: args.output.is_some(),
     };
 
-    let source = spawn_protocol_pull_source(pull_cfg, tap.producer(), cancel.clone())?;
+    let (source, track_selection) = spawn_pull_with_selection(
+        pull_cfg,
+        tap.producer(),
+        cancel.clone(),
+        if file.as_ref().is_some_and(FileOutput::needs_track_selection) {
+            PullPurpose::RecordWithSelection
+        } else {
+            PullPurpose::Playback
+        },
+    )?;
     let mut sinks = vec![spawn_stats_sink(if args.discard {
         "discard"
     } else {
         "stats"
     })];
     if let Some(file) = file {
-        sinks.push(file.spawn(args.flv_mode, cancel.clone()));
+        sinks.push(file.spawn(args.flv_mode, cancel.clone(), track_selection));
     }
     let tap = tap.start()?;
     let _ = setup_guard.disarm();
@@ -182,6 +191,7 @@ fn write_pull_summary(
             report.elapsed_ms,
         )?;
     }
+    super::write_protocol_detail(out, report.source.detail.as_ref())?;
     if let Some(capture_sink) = report.sinks.get(1) {
         writeln!(
             out,

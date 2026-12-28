@@ -127,7 +127,9 @@ impl Inspector for crate::index::SessionIndex {
         // A body or chunk may acquire box nodes after a transport packet is opened.
         match target {
             crate::targets::ISOBMFF_BOX => Some(&mp4::BoxExpansion),
-            crate::targets::HTTP_BODY | crate::targets::HTTP_CHUNK
+            crate::targets::HTTP_BODY
+            | crate::targets::HTTP_CHUNK
+            | crate::targets::HTTP_CHUNK_DATA
                 if self.format == crate::formats::MP4 =>
             {
                 Some(&mp4::BoxExpansion)

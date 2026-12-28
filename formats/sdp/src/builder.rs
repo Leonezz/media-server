@@ -286,14 +286,9 @@ fn validate_fields(
         }
         let line = attr.to_string();
         text("attribute", &line)?;
-        // Extension attributes may use names with built-in syntax, e.g. fmtp.
-        // Validate those through the same grammar as the reader.
-        if matches!(
-            attr,
-            SDPAttribute::Trivial(_) | SDPAttribute::RtpMap(_) | SDPAttribute::Fmtp(_)
-        ) {
-            line.trim_end().parse::<SDPAttribute>()?;
-        }
+        // Typed strings and extensions can both produce malformed values.
+        // Keep the original value bytes when checking the reader's grammar.
+        line.parse::<SDPAttribute>()?;
     }
     Ok(())
 }

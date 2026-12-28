@@ -31,6 +31,16 @@ pub enum ManifestKind {
     DashMpd,
 }
 
+/// Independent HTTP response parsers in one pull session. A concurrent pair
+/// uses Primary and Companion until both responses finish or are dropped.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash)]
+pub enum HttpResponseLane {
+    #[default]
+    Serial,
+    Primary,
+    Companion,
+}
+
 /// Raw HTTP/1 response body fragments, in consumption order, before dechunking.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum HttpBodyKind {
@@ -80,6 +90,11 @@ impl TapSequencer {
         let seq = self.next_frame;
         self.next_frame += 1;
         seq
+    }
+
+    /// Lower bound on the sequence of any frame assembled after this snapshot.
+    pub const fn frame_cursor(&self) -> u64 {
+        self.next_frame
     }
 }
 
@@ -356,6 +371,8 @@ pub enum TapRtpAdmission {
     BehindWindow,
     RetiredSource,
     UnexpectedPayloadType,
+    /// The auxiliary packet was not bound to the active source.
+    AuxiliaryRejected,
     IngestFailed,
 }
 
@@ -547,6 +564,11 @@ pub trait WireTap: Send + 'static {
     #[inline(always)]
     fn try_on_flush_cancelled(&mut self, _now: Instant, _frame_seq: u64, _submission: u64) {}
 
+    /// Select the response for subsequent HTTP and demux callbacks. Transport
+    /// unit IDs and frame sequences remain global to the session.
+    #[inline(always)]
+    fn on_http_lane(&mut self, _lane: HttpResponseLane) {}
+
     #[inline(always)]
     fn on_http_body(&mut self, _now: Instant, _kind: HttpBodyKind, _raw: Bytes) {}
 
@@ -569,6 +591,15 @@ impl WireTap for NoopTap {}
 impl<T: WireTap> WireTap for Arc<Mutex<T>> {
     const ENABLED: bool = T::ENABLED;
     const HTTP_BODY: bool = T::HTTP_BODY;
+
+    #[inline]
+    fn on_http_lane(&mut self, lane: HttpResponseLane) {
+        if T::ENABLED
+            && let Ok(mut guard) = self.lock()
+        {
+            guard.on_http_lane(lane);
+        }
+    }
 
     #[inline]
     fn wants_keylog(&self) -> bool {

@@ -5,7 +5,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::server::delivery::{WindowDelivery, WindowDeliverySnapshot};
 
-use super::super::CmafCursor;
+use super::super::{CmafCursor, SegmentFormat};
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct CmafPartPosition {
@@ -32,6 +32,7 @@ pub struct CmafPackagerSnapshot {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub selected_layer: Option<String>,
     pub tracks: String,
+    pub segment_format: String,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub has_video: Option<bool>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -80,6 +81,7 @@ pub struct CmafPackagerNode {
     pub(super) publication_id: String,
     pub(super) layer: Option<String>,
     pub(super) tracks: &'static str,
+    pub(super) segment_format: SegmentFormat,
     pub(super) subscription: OnceLock<SubscriptionInfo>,
     pub(super) progress: StateCell<Progress>,
     // Only the counters are shared. The registry cannot retain the worker or window.
@@ -102,6 +104,7 @@ impl Introspectable for CmafPackagerNode {
             layer: self.layer.clone(),
             selected_layer: sub.and_then(|s| s.selected_layer.clone()),
             tracks: self.tracks.to_owned(),
+            segment_format: self.segment_format.name().to_owned(),
             has_video: progress.tracks.map(|(video, _)| video),
             has_audio: progress.tracks.map(|(_, audio)| audio),
             init_ready: cursor.init_ready,

@@ -4,11 +4,11 @@ use super::*;
 async fn cmaf_packager_max_limit_eos_eviction_empty_eos_idle_wakeup_and_drop_cleanup() {
     let (handle, center_task) = spawn_center();
 
-    // 1. max_packagers = 1 rejects 2nd live stream with 503, then evicts eos_grace entry for new stream.
+    // An advertised EOS segment still owns capacity until its lease expires.
     let packager = CmafPackagerManager::new(
         CmafPackagerConfig::builder()
             .max_packagers(1)
-            .eos_grace(Duration::from_secs(10))
+            .eos_grace(Duration::from_millis(250))
             .segmenter(CmafSegmenterConfig {
                 min_segment_duration_ns: 200_000_000,
                 target_segment_duration_ns: 500_000_000,
@@ -139,7 +139,19 @@ async fn cmaf_packager_max_limit_eos_eviction_empty_eos_idle_wakeup_and_drop_cle
         tokio::time::sleep(Duration::from_millis(10)).await;
     }
 
-    // `cap1` is now in `eos_grace`; `cap2` evicts `cap1` and succeeds!
+    assert_eq!(
+        app.clone()
+            .oneshot(request(
+                Method::GET,
+                "/hls/v1/live/cap2/index.m3u8",
+                Body::empty()
+            ))
+            .await
+            .unwrap()
+            .status(),
+        StatusCode::SERVICE_UNAVAILABLE
+    );
+    tokio::time::sleep(Duration::from_secs(1)).await;
     assert_eq!(
         app.clone()
             .oneshot(request(
@@ -422,6 +434,21 @@ async fn republish_and_idle_eviction_isolate_derived_hls_and_dash_instance_asset
     }
 
     // Close Publisher A and immediately republish Publisher B (640x360) with the SAME stream name!
+    // The initial snapshot can contain only a PART. Obtain the playlist
+    // advertising the parent before relying on its availability promise.
+    let published = app
+        .clone()
+        .oneshot(request(Method::GET, &hls_a_index_url, Body::empty()))
+        .await
+        .unwrap();
+    let published = String::from_utf8(
+        to_bytes(published.into_body(), 32 * 1024)
+            .await
+            .unwrap()
+            .to_vec(),
+    )
+    .unwrap();
+    assert!(published.contains("seg_0.m4s"));
     pub_a.close().await.unwrap();
     let pub_b = publish_with_resolution("repub", 640, 360).await;
 
@@ -507,12 +534,30 @@ async fn republish_and_idle_eviction_isolate_derived_hls_and_dash_instance_asset
         }
     }
 
-    // After A's `eos_grace` expires, every single URL from A returns 404 Not Found while B stays live!
+    // The playlist is withdrawn first. A late segment GET must still see A.
     tokio::time::sleep(Duration::from_millis(320)).await;
+    let mut saved = Vec::new();
+    for old_url in [&hls_a_init_url, &hls_a_seg0_url] {
+        let resp = app
+            .clone()
+            .oneshot(request(Method::GET, old_url, Body::empty()))
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::OK, "{old_url}");
+        saved.extend_from_slice(&to_bytes(resp.into_body(), 256 * 1024).await.unwrap());
+    }
+    assert_eq!(inspect_fmp4_fragments(&saved).0, Some((320, 180)));
+    let wrong_tracks = format!("{hls_a_seg0_url}?tracks=audio");
+    assert_eq!(
+        app.clone()
+            .oneshot(request(Method::GET, &wrong_tracks, Body::empty()))
+            .await
+            .unwrap()
+            .status(),
+        StatusCode::NOT_FOUND
+    );
     for old_url in [
         &hls_a_index_url,
-        &hls_a_init_url,
-        &hls_a_seg0_url,
         &hls_a_part0_url,
         &dash_a_init_url,
         &dash_a_seg0_url,
@@ -553,7 +598,11 @@ async fn republish_and_idle_eviction_isolate_derived_hls_and_dash_instance_asset
     .await
     .expect("timed out waiting for idle packager eviction");
     assert_eq!(packager.active_packager_count(), 0);
+    // B may also have advertised a complete segment before going idle.
+    tokio::time::sleep(Duration::from_millis(750)).await;
     for evicted_url in [
+        hls_a_init_url,
+        hls_a_seg0_url,
         format!("/hls/v1/live/repub/{prefix_b}index.m3u8"),
         format!("/hls/v1/live/repub/{prefix_b}init.mp4"),
         format!("/hls/v1/live/repub/{prefix_b}part_0_0.m4s"),

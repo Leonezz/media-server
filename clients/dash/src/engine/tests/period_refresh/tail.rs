@@ -5,15 +5,27 @@ const RATE: &str = r#"audioSamplingRate="48000""#;
 #[test]
 fn ac3_tail_rounding_is_strictly_less_than_one_sync_frame() {
     // 1536 samples at 48 kHz span 32 ticks in this millisecond timeline.
-    for remaining in [31, 32] {
+    audio_tail_rounding("ac-3", 48000, 32);
+}
+
+#[test]
+fn mpeg_audio_tail_rounding_uses_the_version_specific_layer_iii_duration() {
+    audio_tail_rounding("mp4a.6b", 48000, 24);
+    audio_tail_rounding("mp4a.69", 24000, 24);
+    audio_tail_rounding("mp4a.40.34", 24000, 24);
+    audio_tail_rounding("mp4a.40.34", 44100, 27);
+}
+
+fn audio_tail_rounding(codec: &str, rate: u32, frame_ticks: u32) {
+    for remaining in [frame_ticks - 1, frame_ticks] {
         let first = 1024 - remaining;
         let periods = format!(
             r#"<Period id="p0" start="PT0S" duration="PT1.024S">
-                <AdaptationSet audioSamplingRate="48000">
+                <AdaptationSet audioSamplingRate="{rate}">
                     <SegmentTemplate timescale="1000" media="old-$Number$.m4s">
                         <SegmentTimeline><S t="0" d="{first}"/></SegmentTimeline>
                     </SegmentTemplate>
-                    <Representation id="a" bandwidth="320000" codecs="ac-3"/>
+                    <Representation id="a" bandwidth="320000" codecs="{codec}"/>
                 </AdaptationSet>
             </Period>
             <Period id="p1" start="PT1.024S">
@@ -30,7 +42,7 @@ fn ac3_tail_rounding_is_strictly_less_than_one_sync_frame() {
         refresh(&mut e, 1000, AST, &periods).unwrap();
         take_segment(&mut e, "/old-1.m4s");
         refresh(&mut e, 1100, AST, &periods).unwrap();
-        if remaining == 32 {
+        if remaining == frame_ticks {
             expect_reload(&mut e);
         } else {
             take_segment(&mut e, "/new-1.m4s");

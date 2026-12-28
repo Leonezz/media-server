@@ -25,7 +25,7 @@ time = { workspace = true }
 codec-common = { workspace = true }
 iana-formats = { workspace = true }
 ice-formats = { workspace = true }
-rtp-formats = { workspace = true, features = ["media-types"] }
+rtp-formats = { workspace = true, features = ["aac-fmtp"] }
 rtp-session = { workspace = true }
 sdp-formats = { workspace = true }
 stun-formats = { workspace = true }

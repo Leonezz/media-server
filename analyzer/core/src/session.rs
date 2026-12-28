@@ -47,6 +47,7 @@ impl SourceId {
 #[derive(Debug, Clone, Default)]
 pub struct Records<C = ()> {
     pub capture: Option<CaptureBoundary>,
+    pub live_source: Option<LiveSource>,
     pub container_configs: C,
     pub frame_times: imbl::HashMap<crate::FrameId, crate::FrameTime>,
     pub container_header_range: Option<Range<usize>>,
@@ -108,6 +109,7 @@ pub enum RtpAdmission {
     AlreadyBuffered,
     BehindWindow,
     RetiredSource,
+    AuxiliaryRejected,
     UnexpectedPayloadType,
     IngestFailed,
 }

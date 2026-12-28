@@ -58,15 +58,26 @@ impl<C: Into<WebRtcControl> + Send> Inbox<C> {
         deadline: time::Instant,
         operation: impl Future<Output = WebRtcClientResult<V>>,
     ) -> WebRtcClientResult<Option<V>> {
+        self.until_stop(async {
+            time::timeout_at(deadline, operation)
+                .await
+                .map_err(|_| WebRtcClientError::Timeout(WebRtcTimeout::Signaling))?
+        })
+        .await
+    }
+
+    /// Codec probing has its own bounded time and byte budgets. Preserve
+    /// restart and feedback commands in the same inbox throughout setup.
+    pub(super) async fn until_stop<V>(
+        &mut self,
+        operation: impl Future<Output = WebRtcClientResult<V>>,
+    ) -> WebRtcClientResult<Option<V>> {
         tokio::pin!(operation);
-        let timeout = time::sleep_until(deadline);
-        tokio::pin!(timeout);
         loop {
             tokio::select! {
                 biased;
                 // Register any Location already available before observing Stop.
                 result = &mut operation => return result.map(Some),
-                _ = &mut timeout => return Err(WebRtcClientError::Timeout(WebRtcTimeout::Signaling)),
                 command = self.receive() => {
                     if command == WebRtcControl::Client(ClientControl::Stop) {
                         return Ok(None);
@@ -118,9 +129,8 @@ impl ControlQueue {
         enqueue(&mut self.changes, Change::Restart { rebind })
     }
 
-    pub(super) fn take_next<B: HttpClientBackend, T: WireTap>(
+    pub(super) fn take_next(
         &mut self,
-        client: &WebRtcClient<B, T>,
         transport: &mut Transport,
         engine: &mut WebRtcClientEngine<impl WireTap>,
     ) -> WebRtcClientResult<Option<Request>> {
@@ -138,19 +148,11 @@ impl ControlQueue {
         Ok(Some(match change {
             Change::Layer(rid) => Request::Layer(rid),
             Change::Restart { rebind } => {
-                let rebound = if rebind {
-                    let sockets = transport.rebind(&client.config)?;
-                    Some((
-                        client.effective_ips_for_sockets(Some(sockets)),
-                        sockets.port,
-                    ))
+                let frag = if rebind {
+                    transport.rebind(engine)?
                 } else {
-                    None
+                    engine.prepare_ice_restart(time::Instant::now().into_std(), None)
                 };
-                let frag = engine.prepare_ice_restart(
-                    time::Instant::now().into_std(),
-                    rebound.as_ref().map(|(ips, port)| (ips.as_slice(), *port)),
-                );
                 Request::Restart(frag.to_sdpfrag_string())
             }
         }))
@@ -163,21 +165,34 @@ pub(super) enum Request {
     Trickle(String),
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum LayerCommand {
+    Fixed,
+    Auto,
+}
+
+pub(super) enum Response {
+    Layer(Option<LayerCommand>),
+    Restart(String),
+    NoChange,
+}
+
 impl Request {
     pub(super) async fn execute<B: HttpClientBackend, T: WireTap>(
         request: Option<Self>,
         client: &WebRtcClient<B, T>,
         resource: &mut Resource<B, T>,
-    ) -> WebRtcClientResult<Option<String>> {
+    ) -> WebRtcClientResult<Response> {
         let timeout = client.config.http.connect_timeout;
         match request {
             Some(Self::Layer(rid)) => {
-                time::timeout(timeout, client.select_whep_layer(resource, rid.as_deref()))
+                return time::timeout(timeout, client.select_whep_layer(resource, rid.as_deref()))
                     .await
                     .ctx(WebRtcTimeout::LayerSelection, |_| {
                         frame!("whep.select_layer", timeout_ms = timeout.as_millis() as u64)
                             .with_reason(reason!("client.timeout", phase = "layer_selection"))
-                    })??;
+                    })?
+                    .map(Response::Layer);
             }
             Some(Self::Restart(body)) => {
                 return time::timeout(timeout, client.exchange_ice_restart_http(resource, body))
@@ -189,7 +204,7 @@ impl Request {
                         )
                         .with_reason(reason!("client.timeout", phase = "ice_restart"))
                     })?
-                    .map(Some);
+                    .map(Response::Restart);
             }
             Some(Self::Trickle(body)) => {
                 // Trickle updates can fail independently of a working pair.
@@ -213,6 +228,6 @@ impl Request {
             }
             None => {}
         }
-        Ok(None)
+        Ok(Response::NoChange)
     }
 }

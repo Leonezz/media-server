@@ -398,7 +398,17 @@ impl Router {
         if code == Code::MalformedTrack {
             return self.malformed_source(key);
         }
-        self.remove_source(key, Done::GoingAway, code);
+        // REQUEST_ERROR and PUBLISH_DONE have distinct registries. Waiting
+        // requests keep the original rejection. An established subscriber
+        // sees a terminal reason only when its last usable source is lost.
+        let reason = match code {
+            Code::Unauthorized => Done::Unauthorized,
+            Code::ExpiredAuthToken => Done::ExpiredAuthToken,
+            Code::GoingAway => Done::GoingAway,
+            Code::ExcessiveLoad => Done::ExcessiveLoad,
+            _ => Done::InternalError,
+        };
+        self.remove_source(key, reason, code);
     }
 
     pub(super) fn reject_waiting(&mut self, track: &FullTrackName, code: Code) {

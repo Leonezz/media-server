@@ -43,8 +43,7 @@ const PPS_NALU: &[u8] = &[0x68, 0xCB, 0x83, 0xCB, 0x20];
 const IDR_NALU: &[u8] = &[0x65, 0x88, 0x84, 0x00, 0x10];
 const NON_IDR_NALU: &[u8] = &[0x41, 0x9A, 0x24, 0x6C];
 
-/// Build an H.264 CMAF init segment and 4 x 1-second 30 fps media segments (120 frames total).
-fn build_4x30fps_cmaf_segments() -> (Bytes, Vec<Bytes>) {
+fn avc_parameters_and_idr() -> (AvcDecoderConfigurationRecord, NalUnit) {
     let sps = NalUnit::decode_exact(Bytes::from_static(SPS_NALU)).unwrap();
     let pps = NalUnit::decode_exact(Bytes::from_static(PPS_NALU)).unwrap();
     let avcc = AvcDecoderConfigurationRecord::try_from((
@@ -53,6 +52,12 @@ fn build_4x30fps_cmaf_segments() -> (Bytes, Vec<Bytes>) {
     ))
     .unwrap();
     let idr = NalUnit::decode_exact(Bytes::from_static(IDR_NALU)).unwrap();
+    (avcc, idr)
+}
+
+/// Build an H.264 CMAF init segment and 4 x 1-second 30 fps media segments (120 frames total).
+fn build_4x30fps_cmaf_segments() -> (Bytes, Vec<Bytes>) {
+    let (avcc, idr) = avc_parameters_and_idr();
     let pframe = NalUnit::decode_exact(Bytes::from_static(NON_IDR_NALU)).unwrap();
 
     let mut seg = CmafSegmenter::new(CmafSegmenterConfig {
@@ -156,8 +161,8 @@ async fn count_recorded_video_frames(path: &Path) -> u64 {
             input: path.display().to_string(),
             loop_input: false,
             pace: PaceMode::Asap,
-            video_track_id: None,
-            audio_track_id: None,
+            video_track: None,
+            audio_track: None,
             cenc_keys: Default::default(),
             include_subtitles: false,
         },
@@ -504,6 +509,14 @@ fn default_pipe_args(input: String, outputs: Vec<String>) -> PipeArgs {
 }
 
 fn write_short_avc_movie(in_mp4: &Path) {
+    write_avc_movie(in_mp4, 30, 25, 0);
+}
+
+fn write_avc_movie(in_mp4: &Path, frames: u64, fps: u64, opus_packets: u64) {
+    use codec_common::audio::{
+        AudioCodecCommon, AudioConfig, AudioFrameInfo, ChannelLayout, OpusConfig, SampleFormat,
+        SampleRate,
+    };
     use mp4_adapter::mux::Mp4Muxer;
     use std::io::Cursor;
     let sps = NalUnit::decode_exact(Bytes::from_static(SPS_NALU)).unwrap();
@@ -525,7 +538,32 @@ fn write_short_avc_movie(in_mp4: &Path) {
             layer_id: None,
         })
         .unwrap();
-    for idx in 0..30u64 {
+    if opus_packets != 0 {
+        let config = AudioConfig::Opus(OpusConfig::default());
+        muxer
+            .write_frame(&MediaFrame::AudioConfig {
+                timestamp_nano: 0,
+                audio_format: config.audio_format().unwrap(),
+                config: Box::new(config),
+            })
+            .unwrap();
+        for n in 0..opus_packets {
+            muxer
+                .write_frame(&MediaFrame::Audio {
+                    frame_info: AudioFrameInfo::new(
+                        AudioCodecCommon::OPUS,
+                        FrameType::KeyFrame,
+                        SampleRate::Hz48000,
+                        SampleFormat::S16,
+                        ChannelLayout::Stereo,
+                        n * 20_000_000,
+                    ),
+                    payload: Bytes::from_static(&[0xf8, 0xff, 0xfe]),
+                })
+                .unwrap();
+        }
+    }
+    for idx in 0..frames {
         let is_key = idx == 0;
         muxer
             .write_frame(&MediaFrame::Video {
@@ -536,7 +574,7 @@ fn write_short_avc_movie(in_mp4: &Path) {
                     } else {
                         FrameType::CodedFrames
                     },
-                    MediaFrameTimestamp::with_timestamp_nano(idx * 40_000_000),
+                    MediaFrameTimestamp::with_timestamp_nano(idx * 1_000_000_000 / fps),
                 ),
                 payload: VideoFrameUnit::H264 {
                     nal_units: vec![if is_key { idr.clone() } else { pframe.clone() }],
@@ -546,6 +584,232 @@ fn write_short_avc_movie(in_mp4: &Path) {
     }
     muxer.finish().unwrap();
     fs::write(in_mp4, cursor.into_inner()).unwrap();
+}
+
+#[tokio::test]
+async fn pipe_preserves_selected_eac3_confirmed_after_two_video_keyframes() {
+    use codec_common::audio::{AudioCodecCommon, AudioConfig, AudioFrameInfo};
+    use mp4_adapter::{demux::Mp4Demuxer, mux::Fmp4Muxer};
+    use yam_client::cli::Mp4TrackChoice;
+
+    let dir = tempfile::tempdir().unwrap();
+    let input = dir.path().join("av.m4s");
+    let payload = Bytes::from_static(include_bytes!("../../codec/ac3/tests/mono.eac3"));
+    let codec = AudioCodecCommon::EAC3;
+    let audio = AudioConfig::from_inband_frame(codec, payload.clone()).unwrap();
+    let format = audio.audio_format().unwrap();
+    let (avcc, idr) = avc_parameters_and_idr();
+    let mut mux = Fmp4Muxer::new(fs::File::create(&input).unwrap(), Default::default());
+    mux.write_frame(&MediaFrame::VideoConfig {
+        timestamp_nano: 0,
+        config: Box::new(VideoConfig::from(avcc)),
+        layer_id: None,
+    })
+    .unwrap();
+    mux.write_frame(&MediaFrame::audio_config(0, audio.clone()).unwrap())
+        .unwrap();
+    for ms in [0, 40] {
+        mux.write_frame(&MediaFrame::Video {
+            frame_info: VideoFrameInfo::new(
+                VideoCodecCommon::AVC,
+                FrameType::KeyFrame,
+                MediaFrameTimestamp::with_timestamp_ms(ms),
+            ),
+            payload: VideoFrameUnit::H264 {
+                nal_units: vec![idr.clone()],
+            },
+        })
+        .unwrap();
+    }
+    mux.write_frame(&MediaFrame::Audio {
+        frame_info: AudioFrameInfo::new(
+            codec,
+            FrameType::CodedFrames,
+            format.sample_rate,
+            format.sample_format,
+            format.channels,
+            80_000_000,
+        ),
+        payload: payload.clone(),
+    })
+    .unwrap();
+    mux.finish().unwrap();
+
+    // dec3 is intentionally not published until the real sample validates it.
+    let open =
+        |path: &Path| Mp4Demuxer::open(fs::File::open(path).unwrap(), Default::default()).unwrap();
+    let mut source = open(&input);
+    let audio_id = source.file_info().audio_track_id.unwrap();
+    let mut preceding = 0;
+    while let Some(frame) = source.next_frame().unwrap() {
+        if let MediaFrame::AudioConfig { config, .. } = &frame {
+            assert!(config.same_stream_config(&audio));
+            break;
+        }
+        preceding += usize::from(frame.is_video_key_frame());
+    }
+    assert_eq!(preceding, 2);
+    for (index, choice) in [
+        None,
+        Some(Mp4TrackChoice::Id(audio_id.try_into().unwrap())),
+        Some(Mp4TrackChoice::Disabled),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let output = dir.path().join(format!("out-{index}.m4s"));
+        let mut args = default_pipe_args(
+            input.display().to_string(),
+            vec![output.display().to_string()],
+        );
+        args.audio_track = choice;
+        commands::pipe::execute(GlobalOpts::default(), args)
+            .await
+            .unwrap();
+        let mut recorded = open(&output);
+        let mut videos = Vec::new();
+        let mut audios = Vec::new();
+        let mut configured = false;
+        while let Some(frame) = recorded.next_frame().unwrap() {
+            match frame {
+                MediaFrame::Video { frame_info, .. } => videos.push(frame_info.timestamp.dts()),
+                MediaFrame::AudioConfig { config, .. } => {
+                    assert!(config.same_stream_config(&audio));
+                    configured = true;
+                }
+                MediaFrame::Audio {
+                    frame_info,
+                    payload: actual,
+                } => {
+                    assert!(configured);
+                    assert_eq!(actual, payload);
+                    audios.push(frame_info.timestamp_nano);
+                }
+                _ => {}
+            }
+        }
+        assert_eq!(videos, [0, 40_000_000]);
+        if matches!(choice, Some(Mp4TrackChoice::Disabled)) {
+            assert!(audios.is_empty() && !configured);
+            assert!(recorded.file_info().audio_track_id.is_none());
+        } else {
+            assert_eq!(audios, [80_000_000]);
+        }
+    }
+    assert_no_temp_files(dir.path());
+}
+
+#[tokio::test]
+async fn mp4_track_selection_reports_missing_media_and_respects_explicit_choices() {
+    use yam_client::cli::Mp4TrackChoice;
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("partial.mp4");
+    write_avc_movie(&path, 15, 15, 50);
+    let mut args = default_pipe_args(path.display().to_string(), vec!["stats".into()]);
+    let run = |args| commands::pipe::execute(GlobalOpts::default(), args);
+    let all = run(args.clone()).await.unwrap();
+    let info = all.source.detail.unwrap();
+    let video_id = info["video_track_id"].as_u64().unwrap() as u32;
+    assert_eq!(info["track_selection"]["status"], "complete");
+    assert_eq!(info["track_selection"]["skipped"], serde_json::json!([]));
+    args.audio_track = Some(Mp4TrackChoice::Disabled);
+    let video = run(args.clone()).await.unwrap();
+    let details = video.source.detail.unwrap();
+    assert_eq!(details["track_selection"]["requested"]["audio"], "none");
+    assert_eq!(details["track_selection"]["status"], "complete");
+    assert_eq!(video.frames_forwarded, 15);
+    args.video_track = Some(Mp4TrackChoice::Disabled);
+    assert!(matches!(
+        run(args.clone()).await,
+        Err(ClientError::InvalidArgument(_))
+    ));
+
+    // Keep the AVC sample entry addressable and corrupt only its configuration.
+    let mut bytes = fs::read(&path).unwrap();
+    let avcc = bytes.windows(4).position(|b| b == b"avcC").unwrap();
+    bytes[avcc + 4] = 7;
+    fs::write(&path, bytes).unwrap();
+    args.audio_track = None;
+    let audio = run(args.clone()).await.unwrap();
+    assert_eq!(audio.frames_forwarded, 50);
+    assert_eq!(
+        audio.source.detail.unwrap()["track_selection"]["status"],
+        "complete"
+    );
+    args.video_track = None;
+    let partial = run(args.clone()).await.unwrap();
+    let detail = partial.source.detail.unwrap();
+    assert_eq!(
+        detail["track_selection"],
+        serde_json::json!({
+            "status": "partial",
+            "requested": { "video": "auto", "audio": "auto" },
+            "selected": { "video": null, "audio": info["audio_track_id"] },
+            "skipped": [{ "track_id": video_id, "kind": "video", "reason": "h264.config_version" }],
+        })
+    );
+    args.video_track = Some(Mp4TrackChoice::Id(video_id.try_into().unwrap()));
+    let output = dir.path().join("explicit.mp4");
+    args.outputs = vec![output.display().to_string()];
+    let error = run(args.clone()).await.unwrap_err();
+    assert!(error.public_message().contains("h264.config_version"));
+    assert!(!output.exists());
+    args.input = "synthetic".into();
+    assert!(matches!(
+        run(args).await,
+        Err(ClientError::InvalidArgument(_))
+    ));
+}
+
+#[tokio::test]
+async fn short_mp4_loops_repeat_the_selected_decode_span_without_rounding_each_pass() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("loop.mp4");
+    for (frames, opus_packets) in [(22u64, 0u64), (60, 0), (22, 75)] {
+        write_avc_movie(&path, frames, 15, opus_packets);
+        let cancel = CancellationToken::new();
+        let mut source = spawn_mp4_source(
+            Mp4SourceConfig {
+                input: path.display().to_string(),
+                loop_input: true,
+                pace: PaceMode::Asap,
+                video_track: None,
+                audio_track: None,
+                cenc_keys: Default::default(),
+                include_subtitles: false,
+            },
+            cancel.clone(),
+        )
+        .unwrap();
+        let (mut video, mut audio) = (vec![], vec![]);
+        while video.len() < (frames * 4) as usize || audio.len() < (opus_packets * 4) as usize {
+            let frame = source.rx.recv().await.unwrap();
+            let dts = frame.get_decode_timestamp_ns();
+            match frame {
+                MediaFrame::Video { .. } => video.push(dts),
+                MediaFrame::Audio { .. } => audio.push(dts),
+                _ => {}
+            }
+        }
+        cancel.cancel();
+        source.task.await.unwrap().unwrap();
+        for pass in 0..4u64 {
+            let offset =
+                ((pass * frames * 1_000_000_000 + 7) / 15).max(pass * opus_packets * 20_000_000);
+            for n in 0..frames {
+                assert_eq!(
+                    video[(pass * frames + n) as usize],
+                    offset + n * 1_000_000_000 / 15
+                );
+            }
+            for n in 0..opus_packets {
+                assert_eq!(
+                    audio[(pass * opus_packets + n) as usize],
+                    offset + n * 20_000_000
+                );
+            }
+        }
+    }
 }
 
 #[tokio::test]
@@ -1288,7 +1552,7 @@ async fn pull_duration_stop_moq_discovery_fetch_cancel_and_overall_timeout_prese
     let udp_peer = UdpSocket::bind("127.0.0.1:0").await.unwrap();
     let udp_addr = udp_peer.local_addr().unwrap();
 
-    // 1. Intentional `--duration` stop during RTSP setup with pre-existing `.mp4` and `.flv` succeeds cleanly!
+    // 1. A duration-limited recording with no media cannot replace an existing file.
     for out_path in [&existing_mp4, &existing_flv] {
         let mut args = default_pull_args(
             format!("rtsp://{tcp_addr}/live/stalled_setup"),
@@ -1300,15 +1564,15 @@ async fn pull_duration_stop_moq_discovery_fetch_cancel_and_overall_timeout_prese
             ..Default::default()
         };
         let t0 = Instant::now();
-        let rep = commands::pull::execute(global, args)
+        let err = commands::pull::execute(global, args)
             .await
-            .expect("intentional --duration stop during RTSP setup must return Ok");
+            .expect_err("a requested recording needs at least one sample");
         assert!(
             t0.elapsed() < Duration::from_secs(2),
             "limit stop stalled: {:?}",
             t0.elapsed()
         );
-        assert_eq!(rep.frames_forwarded, 0);
+        assert!(matches!(err, ClientError::EmptyRecording), "{err:?}");
     }
     assert_eq!(fs::read(&existing_mp4).unwrap(), sentinel_mp4);
     assert_eq!(fs::read(&existing_flv).unwrap(), sentinel_flv);

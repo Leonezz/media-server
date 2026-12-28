@@ -9,6 +9,7 @@ use moq_adapter::{
     egress::{SubscriptionRange, SubscriptionSettings},
     ingest::{
         DEFAULT_MAX_PENDING_BYTES, DEFAULT_MAX_PENDING_OBJECTS, DEFAULT_PENDING_TRACK_EXPIRY,
+        MoqIngestObject,
     },
 };
 use moq_formats::{
@@ -559,7 +560,7 @@ impl Ingest {
                             self.report_gap(id, pos);
                         }
                         for item in batch.ready {
-                            self.decode(moqt, now, &name, alias, item);
+                            self.decode(moqt, now, id, &name, alias, item);
                         }
                     }
                     Err(_) => {
@@ -570,13 +571,14 @@ impl Ingest {
                 return;
             }
         }
-        self.decode(moqt, now, &name, alias, object);
+        self.decode(moqt, now, id, &name, alias, object);
     }
 
     fn decode(
         &mut self,
         moqt: &mut MoqtSessionEngine,
         now: Instant,
+        id: RequestId,
         name: &FullTrackName,
         alias: TrackAlias,
         object: Object,
@@ -584,12 +586,15 @@ impl Ingest {
         self.push_object(
             moqt,
             now,
+            id,
             name.clone(),
             alias,
-            object.location.group,
-            object.location.object,
-            &object.properties,
-            object.payload,
+            MoqIngestObject {
+                location: object.location,
+                subgroup: object.subgroup,
+                properties: &object.properties,
+                payload: object.payload,
+            },
         );
     }
 
@@ -662,7 +667,7 @@ impl Ingest {
         {
             let name = track.name.clone();
             for object in self.order.after_fill(parent) {
-                self.decode(moqt, now, &name, alias, object);
+                self.decode(moqt, now, parent, &name, alias, object);
             }
         }
         self.release(moqt, now, parent);

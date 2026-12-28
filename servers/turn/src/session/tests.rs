@@ -183,22 +183,34 @@ async fn dual_stack_signs_and_installs_only_the_relays_that_bound() {
     }
 }
 
-async fn reserve(pool: &Reservations) -> (Session, ReservationToken, SocketAddr) {
-    let mut owner = session(5001, pool);
-    let request = allocate()
+fn reservation_request() -> StunMessage {
+    allocate()
         .attr(&EvenPort::new(true))
         .unwrap()
         .attr(&stun_formats::attributes::rfc8489::Username("alice".into()))
         .unwrap()
         .finish(Signing::fingerprint().with_integrity_key(b"test-key"))
-        .unwrap();
-    let reply = owner.process_message(&request).await.unwrap().unwrap();
+        .unwrap()
+}
+
+fn assert_reserved(owner: &Session, reply: &StunMessage) -> (ReservationToken, SocketAddr) {
     let token = reply.get_attr::<ReservationToken>().unwrap().unwrap();
-    let mut addr = response_addresses(&reply)[0];
+    let mut addr = response_addresses(reply)[0];
     assert!(addr.port().is_multiple_of(2));
-    assert_installed(&owner, &[addr]);
+    assert_installed(owner, &[addr]);
     addr.set_port(addr.port().checked_add(1).unwrap());
     assert!(std::net::UdpSocket::bind(addr).is_err());
+    (token, addr)
+}
+
+async fn reserve(pool: &Reservations) -> (Session, ReservationToken, SocketAddr) {
+    let mut owner = session(5001, pool);
+    let reply = owner
+        .process_message(&reservation_request())
+        .await
+        .unwrap()
+        .unwrap();
+    let (token, addr) = assert_reserved(&owner, &reply);
     (owner, token, addr)
 }
 
@@ -273,9 +285,24 @@ async fn signing_failure_and_cancellation_restore_an_exclusive_cross_tuple_lease
 #[tokio::test]
 async fn expiring_a_reservation_releases_the_socket_without_another_allocate() {
     let pool = Reservations::default();
-    let (_owner, token, reserved) = reserve(&pool).await;
+    let mut owner = session(5001, &pool);
+    let request = reservation_request();
+    let AllocateDecision::Prepare(plan) = owner.engine.prepare_allocate(&request).unwrap() else {
+        panic!("first Allocate returned a cached response");
+    };
+    let pending = crate::pending::tests::prepare_for_rebind(plan, owner.addresses, &pool).await;
+    let reply = owner
+        .commit_allocate(
+            pending,
+            StunMessage::success_response(&request),
+            Signing::fingerprint().with_integrity_key(b"test-key"),
+            Some("alice".into()),
+        )
+        .unwrap();
+    assert!(reply.check_integrity(b"test-key"));
+    let (token, reserved) = assert_reserved(&owner, &reply);
     pool.expire(Instant::now() + Duration::from_secs(60));
-    assert!(std::net::UdpSocket::bind(reserved).is_ok());
+    std::net::UdpSocket::bind(reserved).unwrap();
     assert!(prepare(&session(5002, &pool), &redeem(token)).is_err());
 }
 

@@ -440,6 +440,7 @@ impl From<TapEvent> for Summary {
                         TapRtpAdmission::AlreadyBuffered => "already_buffered",
                         TapRtpAdmission::BehindWindow => "behind_window",
                         TapRtpAdmission::RetiredSource => "retired_source",
+                        TapRtpAdmission::AuxiliaryRejected => "auxiliary_rejected",
                         TapRtpAdmission::UnexpectedPayloadType => "unexpected_payload_type",
                         TapRtpAdmission::IngestFailed => "ingest_failed",
                     },

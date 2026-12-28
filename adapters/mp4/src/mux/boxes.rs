@@ -12,7 +12,7 @@ use mp4_formats::{
     fourcc::FourCC,
     header::{BoxHeader, FullBoxHeader, encode_box},
 };
-use wire_codec::{ByteWriter, WireEncode};
+use wire_codec::WireEncode;
 
 use super::{MOVIE_TIMESCALE, MuxAudioConfig, MuxVideoConfig, VIDEO_TIMESCALE};
 use crate::{
@@ -59,10 +59,20 @@ pub(crate) struct PreparedTraf {
 }
 
 pub fn encode_styp_box() -> Mp4AdapterResult<Bytes> {
+    segment_type(vec![FourCC::MSDH, FourCC::MSIX, FourCC::CMFC])
+}
+
+/// A general ISO BMFF DASH segment. There is no sidx in this live window,
+/// so the indexed media segment brand (msix) would be incorrect.
+pub fn encode_isoff_styp_box() -> Mp4AdapterResult<Bytes> {
+    segment_type(vec![FourCC::MSDH])
+}
+
+fn segment_type(compatible_brands: Vec<FourCC>) -> Mp4AdapterResult<Bytes> {
     let styp = mp4_formats::boxes::SegmentTypeBox {
         major_brand: FourCC::MSDH,
         minor_version: 0,
-        compatible_brands: vec![FourCC::MSDH, FourCC::MSIX, FourCC::CMFC],
+        compatible_brands,
     };
     Ok(encode_box(FourCC::STYP, &styp)?)
 }
@@ -256,9 +266,27 @@ fn find_child_box_offset(mut bytes: &[u8], target: FourCC) -> Option<usize> {
 
 pub(crate) fn encode_fmp4_fragment(
     sequence_number: u32,
-    mut prepared: Vec<PreparedTraf>,
+    prepared: Vec<PreparedTraf>,
     mdat_payload: &[u8],
 ) -> Mp4AdapterResult<Bytes> {
+    let mut out = encode_fmp4_header(
+        sequence_number,
+        prepared,
+        mdat_payload.len(),
+        mdat_payload.len(),
+    )?;
+    out.extend_from_slice(mdat_payload);
+    Ok(out.freeze())
+}
+
+/// The same offset calculation serves full fragments and scatter/gather
+/// delivery of a single track. Only local muxing reserves a payload tail.
+pub(crate) fn encode_fmp4_header(
+    sequence_number: u32,
+    mut prepared: Vec<PreparedTraf>,
+    payload_len: usize,
+    reserve_tail: usize,
+) -> Mp4AdapterResult<BytesMut> {
     let mfhd = MovieFragmentHeaderBox {
         full_header: FullBoxHeader::new(0, 0),
         sequence_number,
@@ -270,14 +298,16 @@ pub(crate) fn encode_fmp4_fragment(
     };
     let dummy_bytes = encode_box(FourCC::MOOF, &dummy_moof)?;
     let moof_len = dummy_bytes.len();
-    let mdat_header_size = if mdat_payload.len() + 8 > u32::MAX as usize {
-        16usize
-    } else {
-        8usize
-    };
+    let mdat_header = BoxHeader {
+        box_type: FourCC::MDAT,
+        user_type: None,
+        header_size: 8,
+        payload_size: Some(payload_len as u64),
+    }
+    .encode_to_bytes()?;
 
     let mut traf_cursor = 8 + encode_box(FourCC::MFHD, &mfhd)?.len();
-    let mut running_offset = moof_len + mdat_header_size;
+    let mut running_offset = moof_len + mdat_header.len();
     for entry in &mut prepared {
         let traf_bytes = encode_box(FourCC::TRAF, &entry.traf)?;
         if entry.traf.senc.is_some()
@@ -311,25 +341,8 @@ pub(crate) fn encode_fmp4_fragment(
         )));
     }
 
-    let mut out = BytesMut::with_capacity(moof_bytes.len() + mdat_header_size + mdat_payload.len());
+    let mut out = BytesMut::with_capacity(moof_bytes.len() + mdat_header.len() + reserve_tail);
     out.extend_from_slice(&moof_bytes);
-    if mdat_header_size == 16 {
-        let mut hdr = [0u8; 16];
-        hdr[0..4].copy_from_slice(&1u32.to_be_bytes());
-        hdr[4..8].copy_from_slice(FourCC::MDAT.as_bytes());
-        hdr[8..16].copy_from_slice(&((16 + mdat_payload.len()) as u64).to_be_bytes());
-        out.extend_from_slice(&hdr);
-    } else {
-        let mut hdr_buf = BytesMut::with_capacity(8);
-        BoxHeader {
-            box_type: FourCC::MDAT,
-            user_type: None,
-            header_size: 8,
-            payload_size: Some(mdat_payload.len() as u64),
-        }
-        .encode(&mut ByteWriter::new(&mut hdr_buf))?;
-        out.extend_from_slice(&hdr_buf);
-    }
-    out.extend_from_slice(mdat_payload);
-    Ok(out.freeze())
+    out.extend_from_slice(&mdat_header);
+    Ok(out)
 }

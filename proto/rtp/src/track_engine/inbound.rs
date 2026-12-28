@@ -3,7 +3,7 @@
 use std::{collections::HashMap, time::Instant};
 
 use rtp_formats::{
-    codec::rtx::wrap_rtx_packet,
+    codec::{red::unwrap_red_packet, rtx::wrap_rtx_packet},
     header::RtpHeader,
     packet::RtpTrivialPacket,
     rtcp::{
@@ -66,15 +66,21 @@ impl Tracks<'_> {
         Ok((compound, feedback_events))
     }
 
+    pub(crate) fn parse_rtp_bytes(data: &[u8]) -> RtpSessionResult<Option<RtpTrivialPacket>> {
+        if RtpHeader::peek_header_len(data).is_none_or(|len| data.len() < len) {
+            return Ok(None);
+        }
+        Ok(Some(RtpTrivialPacket::decode_exact(data)?))
+    }
+
     pub(crate) fn receive_rtp_bytes(
         mut self,
         now: Instant,
         data: &[u8],
     ) -> RtpSessionResult<Option<RtpTrivialPacket>> {
-        if RtpHeader::peek_header_len(data).is_none_or(|len| data.len() < len) {
+        let Some(packet) = Self::parse_rtp_bytes(data)? else {
             return Ok(None);
-        }
-        let packet = RtpTrivialPacket::decode_exact(data)?;
+        };
         match &mut self {
             Self::Single(track) => track.on_inbound_rtp_packet(now, &packet),
             Self::Muxed(tracks) => {
@@ -156,27 +162,52 @@ impl RtpTrackEngine {
         let Some(rtx) = &mut self.outbound_rtx else {
             return (packets, false);
         };
+        // Preserve the wire packet in history for RTCP and plain NACKs.
+        // RFC 4588 RTX carries only the payload identified by its apt.
+        let media_pt = self.payload_type;
         let wrapped = packets
-            .iter()
-            .map(|orig| {
+            .into_iter()
+            .filter_map(|packet| {
+                let orig = if rtx.red_payload_type == Some(packet.header.payload_type()) {
+                    let (primary, _) = unwrap_red_packet(&packet).ok()?;
+                    if primary.header.payload_type() != media_pt? {
+                        return None;
+                    }
+                    primary
+                } else if media_pt.is_none_or(|pt| pt == packet.header.payload_type()) {
+                    packet
+                } else {
+                    return None;
+                };
+                if orig.payload.is_empty() {
+                    return None;
+                }
                 let seq = rtx.next_seq;
                 rtx.next_seq = seq.wrapping_add(1);
-                wrap_rtx_packet(orig, rtx.rtx_payload_type, rtx.rtx_ssrc, seq)
+                Some(wrap_rtx_packet(
+                    &orig,
+                    rtx.rtx_payload_type,
+                    rtx.rtx_ssrc,
+                    seq,
+                ))
             })
             .collect();
         (wrapped, true)
     }
 
-    pub(super) fn receive_primary(
+    pub(crate) fn receive_primary(
         &mut self,
         now: Instant,
         packet: &RtpTrivialPacket,
         bytes: usize,
     ) {
         self.rtcp_context.on_rtp_packet_received(packet, now);
-        self.loss_detector
-            .on_packet_received_at(packet.header.sequence_number, now);
+        self.observe_primary_sequence(packet.header.sequence_number, now);
         self.rx_bytes.add_at(bytes as u64, now);
+    }
+
+    pub(crate) fn observe_primary_sequence(&mut self, sequence: u16, now: Instant) {
+        self.loss_detector.on_packet_received_at(sequence, now);
     }
 
     /// The remote SSRC already accounts for loss. A local receiver only

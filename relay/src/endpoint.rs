@@ -167,13 +167,23 @@ impl RtspEndpoint {
     }
 }
 
-// Use the same address identity for ICE disclosure, listener checks and
+// Use the same address identity for listener checks and
 // duplicate destinations. Never resolve DNS or change the wire URL here.
 #[derive(PartialEq, Eq, Hash)]
 pub(super) enum TargetHost {
     Localhost,
     Ip(IpAddr),
     Domain(String),
+}
+
+impl From<&url::Host> for TargetHost {
+    fn from(host: &url::Host) -> Self {
+        match host {
+            url::Host::Domain(name) => Self::from(name.as_str()),
+            url::Host::Ipv4(ip) => Self::Ip(IpAddr::V4(*ip)),
+            url::Host::Ipv6(ip) => Self::Ip(IpAddr::V6(*ip).to_canonical()),
+        }
+    }
 }
 
 impl From<&str> for TargetHost {
@@ -189,25 +199,12 @@ impl From<&str> for TargetHost {
     }
 }
 
-pub(crate) fn webrtc_client(url: &Url, whep_mode: WhepSignalingMode) -> WebRtcClient {
-    let mut config = WebRtcClientConfig {
+pub(crate) fn webrtc_client(whep_mode: WhepSignalingMode) -> WebRtcClient {
+    WebRtcClient::new(WebRtcClientConfig {
         whep_mode,
         follow_whep_tracks: true,
         ..Default::default()
-    };
-    // Keep local-only signaling local. Other trusted peers need reachable
-    // host candidates instead of the client's loopback-only default.
-    match TargetHost::from(url.host_str().expect("checked WebRTC origin")) {
-        TargetHost::Localhost => {}
-        TargetHost::Ip(ip) if ip.is_loopback() => {
-            if ip.is_ipv6() {
-                config.bind_address = ip;
-                config.candidate_ips = vec![ip];
-            }
-        }
-        _ => config = config.with_auto_host_interfaces(),
-    }
-    WebRtcClient::new(config)
+    })
 }
 
 fn validate(local: &StreamIdentifier, raw: &str) -> Result<Url, RelayError> {
@@ -437,20 +434,17 @@ mod tests {
     }
 
     #[test]
-    fn webrtc_keeps_loopback_signaling_on_loopback_interfaces() {
-        for host in [
-            "localhost",
-            "LocalHost.",
-            "127.0.0.2",
-            "[::1]",
-            "[::ffff:127.0.0.1]",
+    fn webrtc_leaves_routes_to_each_session_and_keeps_offer_mode() {
+        for mode in [
+            WhepSignalingMode::ClientOffer,
+            WhepSignalingMode::ServerOffer,
         ] {
-            let url = Url::parse(&format!("http://{host}/live")).unwrap();
-            let client = webrtc_client(&url, Default::default());
+            let client = webrtc_client(mode);
             let config = client.config();
-            assert!(config.bind_address.is_loopback(), "{host}");
-            assert_eq!(config.candidate_ips, [config.bind_address]);
-            assert_eq!(config.bind_address.is_ipv6(), host == "[::1]");
+            assert!(config.bind_address.is_unspecified());
+            assert!(config.candidate_ips.is_empty());
+            assert!(config.follow_whep_tracks);
+            assert_eq!(config.whep_mode, mode);
         }
     }
 

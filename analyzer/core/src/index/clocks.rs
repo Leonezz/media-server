@@ -186,5 +186,9 @@ mod tests {
         let records = crate::Records::<()>::default();
         let summary = nav.summary(crate::InputFormat::UNKNOWN, 0, &records, None, false);
         assert_eq!(summary.duration_ms, 5_000);
+        assert_eq!(summary.source_label(), "Unknown");
+        let legacy = serde_json::to_value(summary).unwrap();
+        assert_eq!(legacy["format"], "Unknown");
+        assert!(legacy.get("live_source").is_none());
     }
 }

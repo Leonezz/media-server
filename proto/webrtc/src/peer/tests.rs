@@ -14,6 +14,78 @@ use stun_formats::{
 use super::*;
 use crate::{cert::WebRtcCertificate, ice::IceAgentConfig};
 
+#[test]
+fn early_padding_is_bounded_and_does_not_survive_a_jump_or_source_change() {
+    let now = Instant::now();
+    let mut padding = EarlyPadding::new(Duration::from_millis(200));
+    let probe = |seq| {
+        let header = rtp_formats::header::RtpHeaderBuilder::new(Default::default())
+            .ssrc(42)
+            .sequence_number(seq)
+            .build();
+        RtpTrivialPacket::new(header, Bytes::new()).with_padding(8)
+    };
+    for seq in 0..=EarlyPadding::MAX_PROBES as u16 {
+        padding.defer(now, Some(42), probe(seq));
+    }
+    assert_eq!(padding.pending.len(), EarlyPadding::MAX_PROBES);
+    let upper = EarlyPadding::MAX_PROBES as u16 + 1;
+    let ready = padding.take_missing(now, 42, upper, |_| true);
+    assert_eq!(ready.len(), EarlyPadding::MAX_PROBES);
+    assert_eq!(ready[0].1.header.sequence_number, 1);
+    for (source, sequence) in [(43, 10), (42, 20_000)] {
+        padding.defer(now, Some(42), probe(11));
+        assert!(
+            padding
+                .take_missing(now, source, sequence, |_| false)
+                .is_empty()
+        );
+        assert!(padding.take_missing(now, 42, 12, |_| true).is_empty());
+    }
+    for seq in [0, u16::MAX, 0] {
+        padding.defer(now, Some(42), probe(seq));
+    }
+    let ready = padding.take_missing(now, 42, 1, |_| true);
+    assert_eq!(
+        ready
+            .iter()
+            .map(|(_, p)| p.header.sequence_number)
+            .collect::<Vec<_>>(),
+        [u16::MAX, 0]
+    );
+}
+
+#[test]
+fn inbound_extensions_distinguish_invalid_identifiers_from_absence() {
+    let ids = NegotiatedExtMap {
+        mid: Some(1),
+        rtp_stream_id: Some(2),
+        repaired_rtp_stream_id: Some(16),
+        transport_wide_cc: Some(5),
+        ..Default::default()
+    };
+    let field = |id, bytes| RtpHeaderExtensionEntry {
+        id,
+        payload: Bytes::from_static(bytes),
+    };
+    assert!(ids.inbound_extensions(None).unwrap().mid.is_none());
+    for id in [1, 2, 16] {
+        for payload in [&b""[..], &[0xff], b"f\0", b"f g"] {
+            let ext = RtpHeaderExtension::from_two_byte_entries(&[field(id, payload)]).unwrap();
+            assert!(ids.inbound_extensions(Some(&ext)).is_none());
+        }
+        let dup = RtpHeaderExtension::from_entries(&[field(id, b"f"), field(id, b"h")]).unwrap();
+        assert!(ids.inbound_extensions(Some(&dup)).is_none());
+    }
+    let ext =
+        RtpHeaderExtension::from_entries(&[field(1, b"0"), field(16, b"f"), field(5, b"\x00\x07")])
+            .unwrap();
+    let parsed = ids.inbound_extensions(Some(&ext)).unwrap();
+    assert_eq!(parsed.mid.as_deref(), Some(&b"0"[..]));
+    assert_eq!(parsed.repaired_rid.as_deref(), Some(&b"f"[..]));
+    assert_eq!(parsed.twcc, Some(7));
+}
+
 fn nomination_request(transport: &TransportEngine) -> Vec<u8> {
     StunMessage::request(StunMethod::BINDING, TransactionId::new_random())
         .attr(&Username(format!(

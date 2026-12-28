@@ -13,7 +13,8 @@ use stream_center::errors::StreamCenterError;
 use stream_types::{PublicationKey, StreamIdentifier, TrackSelection};
 
 use super::{
-    CmafPackagerConfig, CmafPackagerHandle, CmafPackagerResult, obs::probe::WindowArchive,
+    CmafPackagerConfig, CmafPackagerHandle, CmafPackagerResult, SegmentFormat,
+    obs::probe::WindowArchive,
 };
 
 const MAX_RECENT_CHANGES: usize = 4096;
@@ -21,13 +22,15 @@ const MAX_RECENT_CHANGES: usize = 4096;
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub(super) struct PackagerKey {
     pub(super) stream: StreamIdentifier,
+    pub(super) format: SegmentFormat,
     layer: Option<String>,
     tracks: TrackSelection,
 }
 
-impl From<&PlayIntent> for PackagerKey {
-    fn from(intent: &PlayIntent) -> Self {
+impl PackagerKey {
+    pub(super) fn new(intent: &PlayIntent, format: SegmentFormat) -> Self {
         Self {
+            format,
             stream: intent.stream.clone(),
             layer: intent.options.preferred_layer().map(str::to_owned),
             tracks: intent.options.tracks(),
@@ -146,6 +149,13 @@ impl PackagerRegistry {
         self.instances.get(id).filter(|m| &m.key == key)?.acquire()
     }
 
+    pub(super) fn hls_asset(&self, key: &PackagerKey, id: &str) -> Option<ResolvedWindow> {
+        let entry = self.instances.get(id).filter(|m| &m.key == key)?;
+        entry
+            .acquire()
+            .or_else(|| entry.handle.owes_media().then(|| entry.resolved()))
+    }
+
     pub(super) fn active(
         &self,
         key: &PackagerKey,
@@ -173,10 +183,11 @@ impl PackagerRegistry {
     pub(super) fn covered_windows(
         &self,
         intent: &PlayIntent,
+        format: SegmentFormat,
         publication: &PublicationKey,
         layers: &[String],
     ) -> usize {
-        let mut key = PackagerKey::from(intent);
+        let mut key = PackagerKey::new(intent, format);
         let present = |key: &PackagerKey| {
             self.active.get(key).is_some_and(|entry| {
                 &entry.publication == publication && !entry.handle.is_closed_or_failed()
@@ -199,6 +210,7 @@ impl PackagerRegistry {
     pub(super) fn retained_layers(
         &self,
         intent: &PlayIntent,
+        format: SegmentFormat,
         expected: Option<&PublicationKey>,
         expand: bool,
     ) -> Option<(PublicationKey, Vec<String>)> {
@@ -207,6 +219,7 @@ impl PackagerRegistry {
             .values()
             .filter(|entry| {
                 entry.key.stream == intent.stream
+                    && entry.key.format == format
                     && expected.is_none_or(|p| p == &entry.publication)
                     && entry.key.tracks == intent.options.tracks()
                     && (expand || entry.key.layer.as_deref() == intent.options.preferred_layer())
@@ -247,29 +260,37 @@ impl PackagerRegistry {
         current: Option<&PublicationKey>,
         limit: usize,
     ) -> bool {
-        self.instances.len() < limit
-            || self
-                .active
-                .values()
-                .any(|entry| &entry.key.stream == stream && current != Some(&entry.publication))
-            || self.reclaimable().is_some()
+        self.instances.len() < limit || self.reclaimable(stream, current).is_some()
     }
 
-    fn reclaimable(&self) -> Option<&Arc<ManagedPackager>> {
+    fn reclaimable(
+        &self,
+        stream: &StreamIdentifier,
+        current: Option<&PublicationKey>,
+    ) -> Option<&Arc<ManagedPackager>> {
         // Reclaim superseded windows before the least recently accessed EOS window.
         self.instances
             .values()
             .filter_map(|m| {
-                let superseded = !self.active.get(&m.key).is_some_and(|a| Arc::ptr_eq(a, m));
-                (superseded || m.handle.is_ended() || m.handle.is_closed_or_failed())
-                    .then(|| (m, (superseded, m.handle.last_accessed_age())))
+                let superseded = (&m.key.stream == stream && current != Some(&m.publication))
+                    || !self.active.get(&m.key).is_some_and(|a| Arc::ptr_eq(a, m));
+                ((superseded || m.handle.is_ended() || m.handle.is_closed_or_failed())
+                    && !m.handle.owes_media())
+                .then(|| (m, (superseded, m.handle.last_accessed_age())))
             })
             .max_by_key(|(_, rank)| *rank)
             .map(|(entry, _)| entry)
     }
 
-    fn evict_reclaimable(&mut self) -> Option<Arc<ManagedPackager>> {
-        let victim = self.reclaimable()?.clone();
+    fn evict_reclaimable(
+        &mut self,
+        stream: &StreamIdentifier,
+        current: &PublicationKey,
+    ) -> Option<Arc<ManagedPackager>> {
+        let victim = self.reclaimable(stream, Some(current))?.clone();
+        if !victim.handle.try_close_for_eviction() {
+            return None;
+        }
         self.remove_finished_instance(&victim.key, &victim.handle);
         Some(victim)
     }
@@ -290,19 +311,22 @@ impl PackagerRegistry {
         }
 
         let publication_changed = !self.active.values().any(|m| &m.publication == publication);
-        if publication_changed {
-            // All layers of the old publication become instance-only together.
-            self.active.retain(|k, _| k.stream != key.stream);
-        }
         let evicted = if self.instances.len() >= config.max_packagers() {
-            Some(self.evict_reclaimable().ok_or(StreamCenterError::Busy)?)
+            Some(
+                self.evict_reclaimable(&key.stream, publication)
+                    .ok_or(StreamCenterError::Busy)?,
+            )
         } else {
             None
         };
+        if publication_changed {
+            // A rejected new generation cannot detach the previous one.
+            self.active.retain(|k, _| k.stream != key.stream);
+        }
         let entry = Arc::new(ManagedPackager {
             key: key.clone(),
             publication: publication.clone(),
-            handle: Arc::new(CmafPackagerHandle::new(config.clone())),
+            handle: Arc::new(CmafPackagerHandle::new(config.clone(), key.format)),
             archive: Arc::default(),
             stop: shutdown.child_token(),
         });
@@ -322,6 +346,7 @@ mod tests {
     fn stale_descriptions_are_scoped_by_slot_and_publication_and_expire_with_history() {
         let mut registry = PackagerRegistry::default();
         let low = PackagerKey {
+            format: SegmentFormat::Cmaf,
             stream: StreamIdentifier::new("live".into(), "test".into()).unwrap(),
             layer: Some("low".into()),
             tracks: TrackSelection::VideoOnly,

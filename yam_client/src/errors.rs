@@ -55,6 +55,12 @@ pub enum ClientError {
     #[context]
     #[error("could not stage recording")]
     RecordingOpen,
+    #[error("recording stopped before any media sample arrived")]
+    EmptyRecording,
+    #[error(
+        "recording has no decodable video start for the current configuration (skipped {skipped} video samples)"
+    )]
+    MissingRandomAccess { skipped: u64 },
     #[context]
     #[error("could not flush recording")]
     RecordingFlush,
@@ -261,6 +267,9 @@ pub enum ClientError {
 
     #[error("matrix test had {0} failing case(s)")]
     MatrixFailed(usize),
+
+    #[error("matrix test had {0} case(s) blocked by an upstream prerequisite")]
+    MatrixBlocked(usize),
 }
 
 pub type ClientResult<T> = Result<T, ClientError>;
@@ -284,6 +293,37 @@ impl ClientError {
     /// The CLI and matrix share this projection. Never format a protocol
     /// error, an HTTP response reason, a join payload or a foreign source.
     pub fn public_message(&self) -> String {
+        if matches!(
+            find_source::<httpflv_client::errors::HttpFlvClientError>(self),
+            Some(httpflv_client::errors::HttpFlvClientError::UnexpectedHttpStatus { status: 406 })
+        ) {
+            // A foreign server may reject a different track or mode, so keep
+            // the actual status and describe the standard-mode rule conditionally.
+            let report = DiagnosticReport::capture(self).with_fallback(self.reason());
+            return format!(
+                "{report}. Check HTTP-FLV tracks. With flv=standard, incompatible audio rejects the request even with tracks=auto. Use flv=enhanced to keep Opus, AC-3 or E-AC-3, or flv=standard&tracks=video for AVC only."
+            );
+        }
+        if let Some(flv_adapter::errors::FlvAdapterError::UnsupportedAudioCodec(codec)) =
+            find_source::<flv_adapter::errors::FlvAdapterError>(self)
+            && typed_causes::<Self>(self).any(|error| matches!(error, Self::FlvAdapter(_)))
+            && !flv_adapter::FlvMuxOptions::STANDARD.supports_audio(*codec)
+            && flv_adapter::FlvMuxOptions::enhanced(false).supports_audio(*codec)
+        {
+            let report = DiagnosticReport::capture(self).with_fallback(self.reason());
+            return format!(
+                "{report}. Use --flv-mode enhanced to preserve {} audio, or --audio-track none with MP4 input for video only.",
+                codec.get_codec_name()
+            );
+        }
+        if let Some(error @ mp4_adapter::errors::Mp4AdapterError::SeekRequired { .. }) =
+            find_source::<mp4_adapter::errors::Mp4AdapterError>(self)
+        {
+            return format!(
+                "{error} ({})",
+                DiagnosticReport::capture(self).with_fallback(self.reason())
+            );
+        }
         match self {
             // These messages are composed locally from validated options,
             // identifiers and counters, never from protocol error text.
@@ -291,10 +331,15 @@ impl ClientError {
             | Self::InvalidUrl(_)
             | Self::Timeout(_)
             | Self::MatrixFailed(_)
+            | Self::MatrixBlocked(_)
             | Self::AssertionFailed(_)
             | Self::SinkClosed
             | Self::DiscoveryStatus { .. } => return self.to_string(),
-            Self::IceServer { .. } | Self::TurnConfig(_) | Self::TurnLoss { .. } => {
+            Self::IceServer { .. }
+            | Self::TurnConfig(_)
+            | Self::TurnLoss { .. }
+            | Self::EmptyRecording
+            | Self::MissingRandomAccess { .. } => {
                 let report = DiagnosticReport::capture(self).with_fallback(self.reason());
                 return format!("{self} ({report})");
             }
@@ -319,6 +364,13 @@ impl ClientError {
 
     /// Log projections never expose local backup paths or argument text.
     pub(crate) fn reason(&self) -> Reason {
+        match self {
+            Self::EmptyRecording => return reason!("recording.no_media"),
+            Self::MissingRandomAccess { skipped } => {
+                return reason!("recording.no_random_access", skipped = *skipped);
+            }
+            _ => {}
+        }
         if let Self::RecordingRollback { failures, .. } = self {
             return reason!("recording.rollback", failures = failures.len());
         }
@@ -404,7 +456,7 @@ impl ClientError {
             Self::NoFlvMedia { filtered } => {
                 reason!("recording.flv_no_media", filtered = *filtered)
             }
-            Self::Mp4Input(_) => reason!("mp4.input"),
+            Self::Mp4Input(err) => err.diagnostic_or("mp4.input"),
             Self::Mp4Adapter(error) => error.diagnostic_or("client.mp4"),
             Self::Certificate(_) => reason!("client.ca_certificate"),
             Self::DiscoveryUrl(_) => reason!("client.invalid_url"),
@@ -418,6 +470,7 @@ impl ClientError {
             Self::DiscoveryStatus { status } => reason!("http.status", status = *status),
             Self::MatrixProbe(_) => reason!("matrix.stream_probe"),
             Self::MatrixFailed(count) => reason!("client.matrix", cases = *count),
+            Self::MatrixBlocked(count) => reason!("client.matrix_blocked", cases = *count),
             Self::AssertionFailed(items) => reason!("client.assertion", failures = items.len()),
             _ => reason!("client.failure"),
         }
@@ -428,6 +481,22 @@ impl ClientError {
 mod tests {
     use super::*;
     use client_utils::errors::ClientUtilsError;
+
+    #[test]
+    fn httpflv_406_suggests_explicit_video_without_claiming_the_reason() {
+        let message = ClientError::HttpFlv(
+            httpflv_client::errors::HttpFlvClientError::UnexpectedHttpStatus { status: 406 },
+        )
+        .public_message();
+        for field in [
+            "status=406",
+            "tracks=auto",
+            "flv=standard&tracks=video",
+            "flv=enhanced",
+        ] {
+            assert!(message.contains(field), "{message}");
+        }
+    }
 
     #[test]
     fn public_output_keeps_status_codes_and_excludes_unreviewed_sources() {

@@ -15,7 +15,7 @@ use crate::{
     errors::{HttpServerError, HttpServerResult},
     server::{HttpServerContext, delivery::WindowRequest},
     sessions::cmaf_packager::{
-        CmafPackagerError, CmafPackagerHandle, CmafPackagerResult, ResolvedWindow,
+        CmafPackagerError, CmafPackagerHandle, CmafPackagerResult, ResolvedWindow, SegmentFormat,
         manager::SelectedPublication,
     },
 };
@@ -24,8 +24,8 @@ use super::media::encode_path_segment;
 
 #[derive(Clone, Copy)]
 pub(super) enum ManifestScope {
-    SingleWindow,
-    AllLayers,
+    SingleWindow(SegmentFormat),
+    AllLayers(SegmentFormat),
 }
 
 pub(super) async fn select_publication(
@@ -35,12 +35,15 @@ pub(super) async fn select_publication(
 ) -> CmafPackagerResult<(SelectedPublication, Vec<String>)> {
     use crate::sessions::{BoundedControl, GrantDeadline};
 
-    ctx.cmaf_packager.check_access(request)?;
+    let format = match scope {
+        ManifestScope::SingleWindow(format) | ManifestScope::AllLayers(format) => format,
+    };
+    ctx.cmaf_packager.check_access(request, format)?;
     let mut expiry = GrantDeadline::new(request.grant().expires_at);
     let intent = request.payload();
     let layer = intent.options.preferred_layer();
     let tracks = intent.options.tracks();
-    let expand = matches!(scope, ManifestScope::AllLayers) && layer.is_none() && tracks.video();
+    let expand = matches!(scope, ManifestScope::AllLayers(_)) && layer.is_none() && tracks.video();
     let layers_for = |desc: stream_center::events::StreamDescription| {
         if expand {
             desc.track_ids.simulcast_rids
@@ -59,7 +62,7 @@ pub(super) async fn select_publication(
                 let layers = layers_for(desc);
                 match ctx
                     .cmaf_packager
-                    .select_live(intent, &key, &layers, &ctx.playback)
+                    .select_live(intent, format, &key, &layers, &ctx.playback)
                 {
                     Ok(selection) => return Ok((selection, layers)),
                     Err(error @ StreamCenterError::PublicationChanged) => (error, Some(key)),
@@ -72,10 +75,12 @@ pub(super) async fn select_publication(
 
         // Once a live generation was observed, an older EOS window cannot
         // stand in for it, even if the observed generation is now retiring.
-        if let Some((key, layers)) =
-            ctx.cmaf_packager
-                .resolve_retained_manifest_layers(intent, observed.as_ref(), expand)
-        {
+        if let Some((key, layers)) = ctx.cmaf_packager.resolve_retained_manifest_layers(
+            intent,
+            format,
+            observed.as_ref(),
+            expand,
+        ) {
             return Ok((SelectedPublication::Retained(key), layers));
         }
         if !ctx.playback.is_mapped(&intent.stream) {
@@ -113,12 +118,14 @@ pub(super) async fn select_publication(
 pub(super) async fn collect_layers<T, F>(
     ctx: &HttpServerContext,
     request: AuthorizedRequest<PlayIntent>,
+    format: SegmentFormat,
     prepare: impl Fn(Arc<CmafPackagerHandle>, AuthorizedRequest<PlayIntent>) -> F,
 ) -> HttpServerResult<Vec<T>>
 where
     F: Future<Output = CmafPackagerResult<T>> + Send,
 {
-    let (publication, layers) = select_publication(ctx, &request, ManifestScope::AllLayers).await?;
+    let (publication, layers) =
+        select_publication(ctx, &request, ManifestScope::AllLayers(format)).await?;
     let load = |authorized: AuthorizedRequest<PlayIntent>| {
         let publication = &publication;
         let prepare = &prepare;
@@ -127,6 +134,7 @@ where
                 .cmaf_packager
                 .get_or_start_for_publication(
                     &authorized,
+                    format,
                     Some(publication),
                     &ctx.stream_center,
                     &ctx.playback,
@@ -182,10 +190,12 @@ pub(super) fn instance_base(layer: Option<&str>, instance: &str) -> String {
     }
 }
 
-pub(super) const SEGMENT_HEADERS: [(axum::http::HeaderName, &str); 2] = [
-    (header::CONTENT_TYPE, "video/mp4"),
-    (header::CACHE_CONTROL, "private, no-store"),
-];
+pub(super) fn segment_headers(mime: &'static str) -> [(axum::http::HeaderName, &'static str); 2] {
+    [
+        (header::CONTENT_TYPE, mime),
+        (header::CACHE_CONTROL, "private, no-store"),
+    ]
+}
 
 /// Only exact assets own a single window, including any wait before headers.
 pub(super) fn bind_window(
@@ -294,7 +304,7 @@ mod tests {
             .finish();
         let _guard = yams_diagnostics::testing::set_default!(subscriber);
 
-        let err = select_publication(&ctx, &auth, ManifestScope::AllLayers)
+        let err = select_publication(&ctx, &auth, ManifestScope::AllLayers(SegmentFormat::Cmaf))
             .await
             .unwrap_err();
         assert!(matches!(err, CmafPackagerError::ControlTimeout(_)));
@@ -328,7 +338,7 @@ mod tests {
         )
         .await
         .unwrap();
-        let err = select_publication(&ctx, &auth, ManifestScope::AllLayers)
+        let err = select_publication(&ctx, &auth, ManifestScope::AllLayers(SegmentFormat::Cmaf))
             .await
             .unwrap_err();
         assert!(matches!(err, CmafPackagerError::Forbidden));

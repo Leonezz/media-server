@@ -59,6 +59,10 @@ Studio 是 YAMS Server 的浏览器控制台。服务启动后，在同一台电
 
 保持服务端运行，执行 `./yam_client --format json matrix --ingest whip --egress whep` 验证 WebRTC 推拉流。追加 `--include-advanced` 还会测试 Simulcast 切层、ICE 重启、ICE over TCP 和 MoQ FETCH。
 
+MoQ 推流端、服务端和播放端请一起升级。Rust 与 Studio 改用 MSF `draft-02` 目录、`initRef` 初始化引用和有序增量，拒绝旧的数字版本 1。目录格式与 FETCH 互通范围见[技术参考](docs/reference.md)。
+
+排查 MoQ 直播拉流时，先看矩阵中每个用例的 `playback.moq.setup_progress`，再用 `stats.video_frames` 和 `stats.audio_frames` 确认媒体是否到达。收发字节包含握手和控制报文。矩阵还会检查合成源的轨内 PTS 回退和较旧组的迟到对象丢弃数 `playback.moq.late_objects`。
+
 在本机生成合计 60 帧的音视频。JSON 报告中的 `frames_forwarded` 应为 60。
 
 ```sh
@@ -193,9 +197,11 @@ MoQ 使用 MOQT-23、MSF-02 轨道目录和 LOC-05 媒体对象。原生 QUIC �
 
 在[服务端的 Studio 控制台](#yams-studio)中，可以查看 RTMP 和 RTSP 会话、生成客户端命令，通过 WHIP 推流，上传 CMAF 分片 MP4。推拉 MoQ 流需要浏览器支持上述 WebTransport 特性和相应的 WebCodecs 编码器或解码器。播放器支持 WHEP 选层，以及 HTTP-FLV、HTTP-fMP4、HLS 和 DASH 播放。
 
-**Server 重新封装已编码的媒体帧，不做转码。** HLS 和 DASH 复用同一组 CMAF 分片。能否播放取决于目标协议、容器和播放器是否都支持源编码。以列车样片为例，HTTP-fMP4 可以保留 H.264 和 AAC 两轨。WHEP 音频使用 Opus，因此播放同一来源时只有视频。
+**Server 重新封装已编码的媒体帧，不做转码。** 列车样片经 HTTP-fMP4 可以保留 H.264 和 AAC 两轨。若 WHEP 播放器只为音频提供 Opus，播放这份样片时只有视频。原生 WHIP 和 WHEP 两端还可以协商参数匹配的 AAC-LC。浏览器互通建议使用 Opus。
 
-项目支持 H.264、HEVC、VP8、VP9 和 AV1 视频，各链路按封装支持 AAC、Opus、MP3 和 AC-3 音频。Analyzer 还能打开 MP4、FLV、IVF、MP3、AC-3 和本地 HLS/DASH 录制等[文件和裸码流](docs/reference.md#analyzer)。单层 VVC 支持 RTSP 推拉、本地 MPEG-TS 读写，以及通过 SRT 和 RIST（Simple、Main）推拉 MPEG-TS。Analyzer 可索引 VVC 画面和 AV2 时间单元，包括 IVF 与实验性 MP4 中的 AV2。MP4 和 Matroska 中的 VVC 仅提供轨道与样本信息。两种编码均未接入原生播放，AV2 暂不支持直播推拉。[查看端点](https://yams.zhuwenq.cc/#protocols) · [各协议的编码限制](docs/reference.md#跨协议实时互转支持矩阵)
+HLS 和 DASH 默认共享 CMAF 分片窗口。明文流含 MP3 时，可单独请求 MPEG-TS 播放列表 `index-ts.m3u8` 或 ISO BMFF 清单 `manifest-isoff.mpd`。这两个入口都提供完整分片，选用前请确认播放器支持源编码。
+
+项目支持 H.264、HEVC、VP8、VP9 和 AV1 视频，各链路按封装支持 AAC、Opus、MP3、AC-3 和 E-AC-3 音频。Analyzer 还能打开 MP4、FLV、IVF、MP3、AC-3、E-AC-3 和本地 HLS/DASH 录制等[文件和裸码流](docs/reference.md#analyzer)。单层 VVC 支持 RTSP 推拉、本地 MPEG-TS 读写，以及通过 SRT 和 RIST（Simple、Main）推拉 MPEG-TS。兼容的外部播放器也可通过 MPEG-TS HLS 播放单层 VVC。Analyzer 可索引 VVC 画面和 AV2 时间单元，包括 IVF 与实验性 MP4 中的 AV2。MP4 和 Matroska 中的 VVC 仅提供轨道与样本信息。两种编码均未接入原生播放，AV2 暂不支持直播推拉。[查看端点](https://yams.zhuwenq.cc/#protocols) · [各协议的编码限制](docs/reference.md#跨协议实时互转支持矩阵)
 
 ## 模块如何协作
 

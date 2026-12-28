@@ -15,8 +15,9 @@ default = ["hyper-client", "media-sink"]
 dtls = ["yams-net/dtls"]
 media-sink = ["dep:media-core", "dep:tracing", "yams-net/media-lineage"]
 mpegts-tap = ["media-sink", "dep:mpegts-adapter", "yams-net/mpegts-lineage"]
-ws-client = ["dep:ws-formats", "media-sink"]
+rtp-playout = ["media-sink", "dep:rtp-formats", "dep:rtp-session"]
 rtp-lineage = ["media-sink", "dep:rtp-adapter", "dep:rtp-formats"]
+ws-client = ["dep:ws-formats", "media-sink"]
 hyper-client = [
     "dep:http",
     "dep:http-body",
@@ -48,14 +49,13 @@ url = { workspace = true }
 
 media-core = { workspace = true, optional = true }
 mpegts-adapter = { workspace = true, optional = true }
-ws-formats = { workspace = true, optional = true }
 rtp-adapter = { workspace = true, optional = true }
 rtp-formats = { workspace = true, optional = true }
+rtp-session = { workspace = true, optional = true }
+ws-formats = { workspace = true, optional = true }
 
 [dev-dependencies]
-p256.workspace = true
-rcgen.workspace = true
 yams-diagnostics = { workspace = true, features = ["test-support"] }
 tracing-subscriber = { workspace = true }
 tokio = { workspace = true, features = ["test-util"] }
-yams-net = { workspace = true, features = ["test-support"] }
+yams-net = { workspace = true, features = ["test-support", "tls-test-support"] }

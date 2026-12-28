@@ -10,16 +10,38 @@ use codec_ac3::{Ac3Error, Eac3Config, Eac3Packet};
 use super::*;
 use crate::ingest::presentation::Producers;
 
+const VIEWS: &[ViewDescriptor] = &[ViewDescriptor {
+    key: Key::literal("eac3-clock"),
+    title: "E-AC-3 packets and primary programme",
+    kind: ViewKind::AudioTiming,
+}];
+
 pub(super) const BINDING: Binding = Binding {
     codec: EAC3,
-    common: &[],
+    common: &[AudioCodecCommon::EAC3],
     packet_layout: |_| Some(PacketLayout::default()),
     sample: Some(&PACKET),
     mp4_config: Some(&DEC3),
-    framing: None,
+    framing: Some(Framing {
+        length: |bytes| Ok(Eac3Packet::elementary_len(bytes)?),
+        parse: |raw| {
+            let packet = Eac3Packet::decode_exact(raw)?;
+            Ok(ParsedFrame {
+                checksum: packet.validate_crc().map_err(Into::into),
+                info: FrameInfo {
+                    config: AudioConfig::Eac3(Eac3Config::from_packet(&packet)?),
+                    rate: packet.sample_rate(),
+                    samples: packet.samples_per_channel(),
+                    channels: packet.primary().channels(),
+                    bitrate: packet.bit_rate(),
+                },
+            })
+        },
+        views: VIEWS,
+    }),
     flv: None,
     independent: None,
-    demuxed: None,
+    demuxed: Some(demuxed::inband),
     install: |providers, binding| {
         providers
             .register_audio(binding.id(), Enhanced::default())
@@ -95,16 +117,13 @@ impl AudioAnalyzer for Enhanced {
         })
     }
     fn configuration_in_sample(&self, format: InputFormat) -> bool {
-        matches!(format, crate::formats::MATROSKA | crate::formats::EAC3)
+        matches!(
+            format,
+            crate::formats::MATROSKA | crate::formats::EAC3 | crate::formats::FLV
+        )
     }
     fn views(&self) -> &'static [ViewDescriptor] {
-        const {
-            &[ViewDescriptor {
-                key: Key::literal("eac3-clock"),
-                title: "E-AC-3 packets and primary programme",
-                kind: ViewKind::AudioTiming,
-            }]
-        }
+        VIEWS
     }
     fn observe(
         &mut self,

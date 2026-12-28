@@ -49,6 +49,11 @@ impl RtpTrivialPacket {
         })
     }
 
+    /// An RTP padding probe occupies a sequence number but carries no media.
+    pub fn is_padding_only(&self) -> bool {
+        self.payload.is_empty() && self.padding_len() != 0
+    }
+
     pub fn encoded_len(&self) -> usize {
         self.header.encoded_len() + self.payload.len() + usize::from(self.padding_len())
     }
@@ -170,12 +175,14 @@ mod tests {
         assert!(RtpHeaderExtension::try_new(0, Bytes::from(vec![0; length + 4])).is_err());
 
         let packet = RtpTrivialPacket::new(RtpHeader::default(), Bytes::new());
+        assert!(!packet.is_padding_only());
         let mut output = BytesMut::from(&b"prefix"[..]);
         assert!(packet.encode(&mut ByteWriter::new(&mut output)).is_err());
         assert_eq!(&output[..], b"prefix");
         let mut wire = packet.with_padding(16).encode_to_vec().unwrap();
         let probe = RtpTrivialPacket::decode_exact(&wire[..]).unwrap();
         assert_eq!(probe.padding_len(), 16);
+        assert!(probe.is_padding_only());
         assert!(probe.payload.is_empty());
         assert_eq!(probe.encode_to_vec().unwrap(), wire);
         for n in [0, 17] {

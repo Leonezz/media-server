@@ -35,7 +35,7 @@ pub enum MpegTsBoundary {
     Stream,
 }
 
-enum MpegTsStep<'a> {
+pub(crate) enum DemuxStep<'a> {
     Bytes(&'a [u8]),
     End(MpegTsBoundary),
 }
@@ -87,11 +87,28 @@ impl HttpFmp4DemuxEngine {
         ))))
     }
 
-    /// Validate every initialization segment against the CMAF profile used by HLS and DASH.
+    /// Validate every initialization segment against the strict CMAF profile.
     pub fn new_cmaf(config: Fmp4StreamDemuxConfig) -> Self {
         Self::from_backend(DemuxBackend::Fmp4(Box::new(
             Fmp4StreamDemuxEngine::new_cmaf(config),
         )))
+    }
+
+    pub(crate) fn new_dash(config: Fmp4StreamDemuxConfig) -> Self {
+        Self::from_backend(DemuxBackend::Fmp4(Box::new(
+            Fmp4StreamDemuxEngine::new_dash(config),
+        )))
+    }
+
+    /// Applied on a committed DASH schedule only. Recording readers, HLS and
+    /// strict CMAF readers keep their original admission rules.
+    pub fn select_dash_mpeg_audio(
+        &mut self,
+        declaration: Option<mp4_adapter::track::MpegAudioDeclaration>,
+    ) {
+        if let DemuxBackend::Fmp4(engine) = &mut self.backend {
+            engine.select_dash_mpeg_audio(declaration);
+        }
     }
 
     /// Auto-detect CMAF/fMP4 or MPEG-TS on the first initialization or media bytes (used by HLS).
@@ -489,7 +506,7 @@ impl HttpFmp4DemuxEngine {
             if T::ENABLED {
                 pkt_units.discontinuity_sequence = discontinuity_sequence;
             }
-            return self.advance_mpegts(MpegTsStep::Bytes(chunk), now, sequencer, tap, out);
+            return self.advance_mpegts(DemuxStep::Bytes(chunk), now, sequencer, tap, out);
         }
 
         let DemuxBackend::Fmp4(ref mut fmp4) = self.backend else {
@@ -639,7 +656,7 @@ impl HttpFmp4DemuxEngine {
 
     fn advance_mpegts<T: WireTap>(
         &mut self,
-        step: MpegTsStep<'_>,
+        step: DemuxStep<'_>,
         now: Instant,
         sequencer: &mut TapSequencer,
         tap: &mut T,
@@ -683,21 +700,21 @@ impl HttpFmp4DemuxEngine {
             );
         };
         let res = match step {
-            MpegTsStep::Bytes(chunk) => demux.push_bytes_traced(chunk, &mut record),
-            MpegTsStep::End(MpegTsBoundary::Segment) => {
+            DemuxStep::Bytes(chunk) => demux.push_bytes_traced(chunk, &mut record),
+            DemuxStep::End(MpegTsBoundary::Segment) => {
                 let result = demux.finish_segment_traced(&mut record);
                 *segment_stream_origin = demux.input_offset();
                 result
             }
-            MpegTsStep::End(MpegTsBoundary::Timeline) => demux.finish_timeline_traced(&mut record),
-            MpegTsStep::End(MpegTsBoundary::Stream) => demux.finish_eof_traced(&mut record),
+            DemuxStep::End(MpegTsBoundary::Timeline) => demux.finish_timeline_traced(&mut record),
+            DemuxStep::End(MpegTsBoundary::Stream) => demux.finish_eof_traced(&mut record),
         };
         if !*stream_info_committed && demux.stream_info().is_some() {
             *stream_info_committed = true;
             *init_boxes_received += 1;
         }
         if T::ENABLED {
-            if matches!(step, MpegTsStep::End(MpegTsBoundary::Stream)) {
+            if matches!(step, DemuxStep::End(MpegTsBoundary::Stream)) {
                 pkt_units.clear();
             } else {
                 pkt_units.trim(demux);
@@ -752,9 +769,9 @@ impl HttpFmp4DemuxEngine {
             if let DemuxBackend::MpegTs { pkt_units, .. } = &mut self.backend {
                 pkt_units.discontinuity_sequence = discontinuity_sequence;
             }
-            self.advance_mpegts(MpegTsStep::Bytes(&first_bytes), now, sequencer, tap, out)?;
+            self.advance_mpegts(DemuxStep::Bytes(&first_bytes), now, sequencer, tap, out)?;
         }
-        self.advance_mpegts(MpegTsStep::End(boundary), now, sequencer, tap, out)
+        self.advance_mpegts(DemuxStep::End(boundary), now, sequencer, tap, out)
     }
 
     pub fn finish_eof(&self) -> HttpFmp4ClientResult<()> {
@@ -951,17 +968,25 @@ mod tests {
         let mut out = Vec::new();
         let mut tap = CollectTap::default();
         let now = Instant::now();
-        let mut strict = SegmentPurpose::CmafPlayback.demux(Default::default());
-        let err = strict
-            .push_bytes(&init.bytes, now, &mut tap, &mut out)
-            .unwrap_err();
-        assert!(matches!(
-            err,
-            crate::errors::HttpFmp4ClientError::Mp4Adapter(Mp4AdapterError::UnsupportedCodec(_))
-        ));
-        assert!(out.is_empty() && strict.file_info().is_none());
+        let mut cmaf = HttpFmp4DemuxEngine::new_cmaf(Default::default());
+        cmaf.select_dash_mpeg_audio(Some(mp4_adapter::track::MpegAudioDeclaration::Mpeg1));
+        for mut strict in [
+            cmaf,
+            SegmentPurpose::Playback.dash_demux(Default::default()),
+        ] {
+            let err = strict
+                .push_bytes(&init.bytes, now, &mut tap, &mut out)
+                .unwrap_err();
+            assert!(matches!(
+                err,
+                crate::errors::HttpFmp4ClientError::Mp4Adapter(Mp4AdapterError::UnsupportedCodec(
+                    _
+                ))
+            ));
+            assert!(out.is_empty() && strict.file_info().is_none());
+        }
 
-        let mut engine = SegmentPurpose::RecordingInspection.demux(Default::default());
+        let mut engine = SegmentPurpose::RecordingInspection.dash_demux(Default::default());
         let mut tap = CollectTap::default();
         engine
             .push_bytes(&init.bytes, now, &mut tap, &mut out)

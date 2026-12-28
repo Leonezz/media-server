@@ -2,10 +2,13 @@ use std::time::{Duration, Instant};
 
 use media_core::MediaFrame;
 use rtp_adapter::{
-    RtpIngestOutput, RtpIngestTrackEngine, errors::RtpAdapterResult, sdp::RtpTrackSpec,
+    RtpIngestOutput, RtpIngestTrackEngine, engine::RtpAdmission, errors::RtpAdapterResult,
+    sdp::RtpTrackSpec,
 };
 use rtp_formats::{
-    codec::mpeg4_generic::errors::RtpMpeg4Error, errors::RtpError, packet::RtpTrivialPacket,
+    codec::mpeg4_generic::errors::RtpMpeg4Error,
+    errors::RtpError,
+    packet::{RtpTrivialPacket, sequencer::PacketOrigins},
 };
 use sdp_formats::session::{SDPMediaType, Sdp};
 use wire_codec::WireDecode;
@@ -599,6 +602,66 @@ fn fragmented_aus_are_reassembled_before_deinterleaving_and_truncated_tails_are_
         })
         .collect::<Vec<&[u8]>>();
     assert_eq!(bytes, [&[0][..], &[1, 2, 3][..]]);
+    assert_eq!(ids(out), [0, 1]);
+}
+
+#[test]
+fn continuity_audio_padding_does_not_complete_a_fragment_or_create_loss() {
+    let mut ingest = receiver(INTERLEAVED);
+    let now = Instant::now();
+    let padding = |ssrc| {
+        let mut packet = rtp(11, 222, true, &[1]).with_padding(4);
+        packet.header.ssrc = ssrc;
+        packet.header.set_payload_type(63u8.try_into().unwrap());
+        packet.header.origins = PacketOrigins::single(91);
+        packet.payload = Default::default();
+        packet
+    };
+    let rejected = |out: RtpIngestOutput| {
+        assert_eq!(out.admission, Some(RtpAdmission::AuxiliaryRejected));
+        assert_eq!(out.accepted_ssrc(), None);
+        assert!(out.frames.is_empty() && out.discontinuity.is_none());
+        assert!(out.rejected_packets.is_empty() && out.rejected_units.is_empty());
+    };
+    let mut direct = padding(456);
+    direct.header.set_payload_type(98u8.try_into().unwrap());
+    rejected(ingest.push_rtp(now, direct.clone()).unwrap());
+    rejected(ingest.push_repair(now, padding(456)).unwrap());
+    assert_eq!(ingest.primary_ssrc(), None);
+    for mut packet in [
+        rtp(10, 960, false, &[0, 16, 0, 24, 1]),
+        rtp(12, 960, true, &[0, 16, 0, 24, 2, 3]),
+    ] {
+        packet.header.origins =
+            PacketOrigins::single(u64::from(packet.header.sequence_number) + 80);
+        assert!(ids(ingest.push_rtp(now, packet).unwrap()).is_empty());
+    }
+    let deadline = ingest.poll_timeout().unwrap();
+    rejected(ingest.push_rtp(now, direct).unwrap());
+    rejected(ingest.push_repair(now, padding(456)).unwrap());
+    rejected(
+        ingest
+            .push_repair(now, rtp(11, 960, true, &[0, 16, 0, 8, 9]))
+            .unwrap(),
+    );
+    assert_eq!(ingest.primary_ssrc(), Some(123));
+    assert!(ingest.is_missing_sequence(11));
+    assert_eq!(ingest.poll_timeout(), Some(deadline));
+    let out = ingest.push_repair(now, padding(123)).unwrap();
+    assert_eq!(out.accepted_ssrc(), Some(123));
+    assert!(out.rejected_packets.is_empty() && out.discontinuity.is_none());
+    assert_eq!(ingest.poll_timeout(), None);
+    let valid = ingest
+        .push_rtp(now, rtp(13, 0, true, &[0, 16, 0, 8, 0]))
+        .unwrap();
+    assert!(ids(valid).is_empty());
+    let out = ingest.finish();
+    let split = out
+        .frames
+        .iter()
+        .find(|frame| frame.rtp_timestamp == Some(960))
+        .unwrap();
+    assert_eq!(split.origins.units(), &[90, 92]);
     assert_eq!(ids(out), [0, 1]);
 }
 

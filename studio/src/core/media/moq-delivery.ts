@@ -1,3 +1,4 @@
+import { opusPacketDurationUs } from './audio-codec.ts';
 import { MediaFailure, type MoqTrackRole } from './media-error.ts';
 import { pending, type IncomingMedia, type MoqConnection, type Subscription } from './moq-session.ts';
 import {
@@ -59,6 +60,7 @@ export class TrackDelivery {
   private readonly waiting = new Map<MoqObject, ReturnType<typeof setTimeout>>();
   private readonly budget: { count: number; bytes: number };
   private last?: Location;
+  private lastStream?: symbol;
   private tail = Promise.resolve();
   private boundary?: Location;
   private closed = false;
@@ -176,16 +178,16 @@ export class TrackDelivery {
     return response;
   }
 
-  receive(object: MoqObject, fromFill = false) {
+  receive(object: MoqObject, fromFill = false, stream?: symbol) {
     return this.enqueue(async () => {
       if (fromFill && (!this.boundary || this.boundary.groupId !== object.groupId ||
         compare(object, this.boundary) > 0)) throw new MoqWireError(Close.malformedObject, 'Out-of-range fill');
       if (!fromFill && this.boundary) this.live.push(object);
-      else await this.deliver(object, fromFill);
+      else await this.deliver(object, fromFill, stream);
     });
   }
 
-  private async deliver(object: MoqObject, fromFill: boolean) {
+  private async deliver(object: MoqObject, fromFill: boolean, stream?: symbol) {
     if (this.last && compare(object, this.last) <= 0) return;
     const sameGroup = this.last?.groupId === object.groupId;
     const next = sameGroup ? this.last!.objectId + 1n : 0n;
@@ -202,6 +204,7 @@ export class TrackDelivery {
     }
     if (object.objectId !== next) this.consumer.gap();
     this.last = { groupId: object.groupId, objectId: object.objectId };
+    this.lastStream = stream;
     if (object.status === 0n) await this.consumer.object(object, fromFill);
     if (!this.waiting.size) return;
     for (const pending of [...this.waiting.keys()].sort(compare)) {
@@ -212,8 +215,13 @@ export class TrackDelivery {
     }
   }
 
-  markGap(interrupted = false) {
+  markGap(interrupted = false, group?: bigint, stream?: symbol) {
     return this.enqueue(async () => {
+      // An older or duplicate subgroup cannot interrupt the stream that
+      // actually delivered the current group's most recent media.
+      if (this.last && group !== undefined && (group < this.last.groupId ||
+          (group === this.last.groupId && this.consumer.mapping === 'group' &&
+           this.lastStream && this.lastStream !== stream))) return;
       this.consumer.gap();
       if (interrupted && !this.boundary) await this.consumer.interrupted?.();
     });
@@ -332,43 +340,32 @@ export class PlaybackRouter implements IncomingMedia {
     }
     const delivery = await this.lookup(this.byAlias, header.trackAlias);
     if (!delivery) return; // Late data for a retired subscription.
+    const stream = Symbol();
     return delivery.read(reader, async () => {
       try {
         while (!this.signal.aborted) {
           const object = await reader.readSubgroupObject(header);
           if (!object || this.signal.aborted) break;
-          await delivery.receive(object);
+          await delivery.receive(object, false, stream);
         }
       } catch (cause) {
         if (!reset(cause) || this.signal.aborted) throw cause;
-        await delivery.markGap(true);
+        await delivery.markGap(true, header.groupId, stream);
       }
     });
   }
 }
 
-/** RFC 6716 §3.1/3.2, duration only. WebCodecs owns full Opus decoding. */
-function opusDurationUs(packet: Uint8Array) {
-  if (!packet.length) return;
-  const config = packet[0] >>> 3;
-  const code = packet[0] & 3;
-  const count = code === 0 ? 1 : code < 3 ? 2 : packet[1] & 0x3f;
-  if (!count || count > 48 || (code === 1 && (packet.length - 1) % 2) || (code === 2 && packet.length < 2)) return;
-  const frameUs = config < 12 ? [10000, 20000, 40000, 60000][config % 4]
-    : config < 16 ? [10000, 20000][config % 2] : 2500 << (config % 4);
-  const duration = count * frameUs;
-  return duration <= 120000 ? duration : undefined;
-}
-
 export class LocClock {
   private next?: Location & { timestampUs: number };
   reset() { this.next = undefined; }
-  timestamp(object: MoqObject, track: Properties, codec: string, payload: Uint8Array) {
+  timestamp(object: MoqObject, track: Properties, codec: string, payload: Uint8Array, singleStream = true) {
     const known = mediaTimestampUs(object.properties, track);
     const adjacent = this.next && compare(this.next, object) === 0;
-    const timestamp = known ?? (adjacent ? this.next!.timestampUs : null);
-    const duration = codec.toLowerCase() === 'opus' ? opusDurationUs(payload) : undefined;
-    this.next = timestamp !== null && duration && Number.isSafeInteger(timestamp + duration)
+    const opus = singleStream && codec.toLowerCase() === 'opus';
+    const timestamp = known ?? (opus && adjacent ? this.next!.timestampUs : null);
+    const duration = opus ? opusPacketDurationUs(payload) : null;
+    this.next = timestamp !== null && duration && object.objectId < MAX_U64 && Number.isSafeInteger(timestamp + duration)
       ? { groupId: object.groupId, objectId: object.objectId + 1n, timestampUs: timestamp + duration }
       : undefined;
     return timestamp;

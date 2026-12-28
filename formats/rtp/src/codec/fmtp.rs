@@ -11,7 +11,7 @@ use yams_diagnostics::{ContextError, Diagnostic, ResultExt, frame};
 use crate::errors::{RtpError, RtpResult};
 
 use super::fmtp_syntax::Pair;
-pub(super) use super::fmtp_syntax::pairs;
+pub(super) use super::fmtp_syntax::{decimal, hex, pairs};
 
 /// Expand media-local SDP format parameters through the same readers used
 /// for negotiation. Unknown encodings stay opaque. A codec error annotates
@@ -198,43 +198,6 @@ impl<'a> Parameter<'a> {
     pub fn boolean(&self, c: &mut impl TextCursor<'a>, field: FieldSpec) -> RtpResult<bool> {
         self.flag(c, field, Ok::<_, RtpError>)
     }
-}
-
-/// Decode an exact-length hexadecimal field and retain the offending pair's
-/// position. Only ASCII digits can be split into two-byte tokens.
-#[track_caller]
-pub(super) fn hex(
-    field: FieldSpec,
-    root: &str,
-    value: &str,
-    out: &mut [u8],
-) -> Result<(), TextFieldError> {
-    if !value.is_ascii() || value.is_empty() || value.len() != out.len() * 2 {
-        return Err(TextFieldError::invalid(field, root, value));
-    }
-    for (i, byte) in out.iter_mut().enumerate() {
-        let pair = &value[2 * i..2 * i + 2];
-        if pair.starts_with('+') {
-            return Err(TextFieldError::invalid(field, root, pair));
-        }
-        *byte = u8::from_str_radix(pair, 16)
-            .map_err(|e| TextFieldError::invalid(field, root, pair).with_integer(e))?;
-    }
-    Ok(())
-}
-
-#[track_caller]
-pub(super) fn decimal<N: FromStr<Err = ParseIntError>>(
-    field: FieldSpec,
-    root: &str,
-    value: &str,
-) -> Result<N, TextFieldError> {
-    let invalid = || TextFieldError::invalid(field, root, value);
-    let raw = value.parse().map_err(|e| invalid().with_integer(e))?;
-    if value.starts_with('+') {
-        return Err(invalid());
-    }
-    Ok(raw)
 }
 
 #[cfg(test)]

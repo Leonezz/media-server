@@ -12,29 +12,33 @@ use axum::{
 use chrono::{DateTime, SecondsFormat};
 use yams_diagnostics::{Diagnostic, ResultExt, frame};
 
-use base64::Engine as _;
 use codec_common::audio::{Ac3Config, AudioConfig};
 use dash_formats::{
     mpd::Mpd,
     types::{
-        AdaptationSet, AudioChannelConfiguration, AudioSamplingRate, ContentProtection,
-        ContentType, EventStream, InbandEventStream, IsoDuration, Latency, MpdType, Period,
-        Representation, Role, SegmentTemplate, ServiceDescription, UtcTiming,
+        AdaptationSet, AudioChannelConfiguration, AudioSamplingRate, ContentType, EventStream,
+        InbandEventStream, IsoDuration, Latency, MpdType, Period, Representation, Role,
+        SegmentTemplate, ServiceDescription, UtcTiming,
     },
 };
-use mp4_adapter::cenc::format_kid_uuid;
+use futures::{TryStreamExt, stream};
+use iana_formats::media_types::{APPLICATION_MP4, AUDIO_MP4, MediaTypeStatic, VIDEO_MP4};
+use mp4_adapter::cmaf::CmafMediaTrack;
 
 use crate::{
     errors::{HttpServerError, HttpServerResult},
     server::{HttpServerContext, delivery::WindowRequest},
     sessions::{
         PlaybackLifetime,
-        cmaf_packager::{DashSegmentStream, DashWindowSnapshot, errors::CmafPackagerError},
+        cmaf_packager::{
+            DashSegmentStream, DashWindowSnapshot, dash_content_protections,
+            errors::CmafPackagerError,
+        },
     },
 };
 
-use super::manifest::{SEGMENT_HEADERS, bind_window, collect_layers, instance_base};
-use super::media::{Dash, DashAsset, format_playback_query_suffix};
+use super::manifest::{bind_window, collect_layers, instance_base, segment_headers};
+use super::media::{Dash, DashAsset, DashProfile, dash_track_prefix, format_playback_query_suffix};
 
 const MIME_MPD: &str = "application/dash+xml";
 
@@ -45,20 +49,26 @@ pub(crate) async fn serve(
 ) -> HttpServerResult<Response> {
     let request = dash.request;
     let intent = request.payload();
+    let profile = dash.profile;
 
     match dash.asset {
         DashAsset::Manifest => {
             let query_suffix = format_playback_query_suffix(intent.options.tracks(), None);
-            let snapshots = collect_layers(&ctx, request, |handle, authorized| async move {
-                let layer = authorized.payload().options.preferred_layer();
-                handle.wait_ready(authorized.grant()).await?;
-                let snapshot = handle.dash_snapshot().ok_or(CmafPackagerError::NotFound)?;
-                let base = instance_base(layer, handle.instance_id());
-                Ok((layer.unwrap_or("main").to_owned(), base, snapshot))
-            })
+            let snapshots = collect_layers(
+                &ctx,
+                request,
+                profile.format(),
+                |handle, authorized| async move {
+                    let layer = authorized.payload().options.preferred_layer();
+                    handle.wait_ready(authorized.grant()).await?;
+                    let snapshot = handle.dash_snapshot().ok_or(CmafPackagerError::NotFound)?;
+                    let base = instance_base(layer, handle.instance_id());
+                    Ok((layer.unwrap_or("main").to_owned(), base, snapshot))
+                },
+            )
             .await?;
 
-            let mpd = build_mpd(snapshots, &query_suffix)?;
+            let mpd = build_mpd(profile, snapshots, &query_suffix)?;
             let body = render_manifest(&mpd)?;
             Ok((
                 [
@@ -71,36 +81,75 @@ pub(crate) async fn serve(
         }
         asset => {
             let instance_id = dash.instance_id.as_deref().ok_or(StatusCode::NOT_FOUND)?;
-            let window = ctx
-                .cmaf_packager
-                .resolve_by_instance(&request, instance_id)?;
+            let window =
+                ctx.cmaf_packager
+                    .resolve_by_instance(&request, instance_id, profile.format())?;
             let handle = bind_window(window, delivery);
             let grant = request.grant();
+            let projected = match asset {
+                DashAsset::InitSegment(track) | DashAsset::MediaSegment(_, track) => track,
+                _ => None,
+            };
+            // First authorize the exact shared window. The asset name can only
+            // narrow that window, never select another layer or publication.
+            let view = if let Some(kind) = projected {
+                let init = handle.get_init(grant).await?;
+                if !(init.has_video && init.has_audio) {
+                    return Err(StatusCode::NOT_FOUND.into());
+                }
+                Some(init.single_track(kind).map_err(CmafPackagerError::from)?)
+            } else {
+                None
+            };
+            let headers = || -> HttpServerResult<_> {
+                let mime = match asset {
+                    DashAsset::SubtitleInitSegment | DashAsset::SubtitleMediaSegment(_) => {
+                        APPLICATION_MP4::MIME_TYPE
+                    }
+                    _ => match projected {
+                        Some(CmafMediaTrack::Audio) => AUDIO_MP4::MIME_TYPE,
+                        Some(CmafMediaTrack::Video) => VIDEO_MP4::MIME_TYPE,
+                        None => handle.init_mime()?,
+                    },
+                };
+                Ok(segment_headers(mime))
+            };
             let bytes = match asset {
-                DashAsset::InitSegment => handle.get_init(grant).await?.bytes,
+                DashAsset::InitSegment(_) => match view {
+                    Some((_, bytes)) => bytes,
+                    None => handle.get_init(grant).await?.bytes,
+                },
                 DashAsset::SubtitleInitSegment => handle.get_subtitle_init(grant)?,
                 DashAsset::SubtitleMediaSegment(msn) => {
                     handle.wait_ready(grant).await?;
                     handle.get_subtitle_cmaf(msn, grant)?
                 }
-                DashAsset::MediaSegment(msn) => match handle.open_dash_segment(msn, grant).await? {
-                    DashSegmentStream::Complete(bytes) => bytes,
-                    DashSegmentStream::Chunked(chunks) => {
-                        let lifetime = PlaybackLifetime {
-                            expires_at: grant.expires_at,
-                            shutdown: None,
-                        };
-                        return Ok((
-                            Extension(lifetime),
-                            SEGMENT_HEADERS,
-                            Body::from_stream(chunks),
-                        )
-                            .into_response());
-                    }
-                },
+                DashAsset::MediaSegment(msn, _) => {
+                    let segment = handle.open_dash_segment(msn, projected, grant).await?;
+                    let body = match (segment, view) {
+                        (DashSegmentStream::Complete(bytes), None) => Body::from(bytes),
+                        (DashSegmentStream::Complete(bytes), Some((track, _))) => {
+                            Body::from_stream(stream::iter(track.media(bytes)))
+                        }
+                        (DashSegmentStream::Chunked(chunks), None) => Body::from_stream(chunks),
+                        (DashSegmentStream::Chunked(chunks), Some((track, _))) => {
+                            let projected = chunks.map_ok(move |bytes| {
+                                stream::iter(
+                                    track.media(bytes).map(|r| r.map_err(std::io::Error::other)),
+                                )
+                            });
+                            Body::from_stream(projected.try_flatten())
+                        }
+                    };
+                    let lifetime = PlaybackLifetime {
+                        expires_at: grant.expires_at,
+                        shutdown: None,
+                    };
+                    return Ok((Extension(lifetime), headers()?, body).into_response());
+                }
                 DashAsset::Manifest => unreachable!(),
             };
-            Ok((SEGMENT_HEADERS, bytes).into_response())
+            Ok((headers()?, bytes).into_response())
         }
     }
 }
@@ -126,14 +175,63 @@ fn ac3_channel_configuration(config: &Ac3Config) -> AudioChannelConfiguration {
     }
 }
 
+/// $Number$ is a continuous ordinal within one representation. Explicit
+/// timestamps express media gaps without skipping available earlier samples.
+struct TrackTimeline {
+    timescale: u64,
+    bandwidth: u64,
+    start_number: u64,
+    starts_with_sap: bool,
+    timeline: Vec<dash_formats::types::SegmentTimelineEntry>,
+}
+
+fn track_timeline(snap: &DashWindowSnapshot, kind: CmafMediaTrack) -> Option<TrackTimeline> {
+    let mut spans = snap.tracks.iter().filter_map(|s| s.get(kind)).peekable();
+    let timescale = u64::from(spans.peek()?.timescale);
+    let mut own = 0u128;
+    let mut starts_with_sap = true;
+    let timeline = spans
+        .map(|span| {
+            own += span.payload_bytes as u128;
+            starts_with_sap &= span.starts_with_sync_sample;
+            dash_formats::types::SegmentTimelineEntry {
+                t: Some(span.start),
+                d: Some(span.end - span.start),
+                ..Default::default()
+            }
+        })
+        .collect();
+    let (start_number, bandwidth) = if snap.init.has_video && snap.init.has_audio {
+        // Apportion measured bitrate, including container overhead, across
+        // both tracks of the same authorized source window.
+        let total = snap
+            .tracks
+            .iter()
+            .flat_map(|s| [s.video, s.audio])
+            .flatten()
+            .map(|s| s.payload_bytes as u128)
+            .sum::<u128>();
+        let bps = (u128::from(snap.bandwidth_bps) * own).div_ceil(total.max(1));
+        (snap.track_numbers.get(kind), (bps as u64).max(1))
+    } else {
+        (snap.start_number, snap.bandwidth_bps)
+    };
+    Some(TrackTimeline {
+        timescale,
+        bandwidth,
+        start_number,
+        starts_with_sap,
+        timeline,
+    })
+}
+
 fn build_mpd(
+    profile: DashProfile,
     entries: Vec<(String, String, DashWindowSnapshot)>,
     query_suffix: &str,
 ) -> HttpServerResult<Mpd> {
     let all_ended = entries.iter().all(|(_, _, s)| s.ended);
-    let all_independent = entries.iter().all(|(_, _, s)| s.all_segments_independent);
     let any_video = entries.iter().any(|(_, _, s)| s.init.has_video);
-    let any_audio = entries.iter().any(|(_, _, s)| s.init.has_audio);
     let ast_ms = entries
         .iter()
         .map(|(_, _, s)| s.availability_start_unix_ms)
@@ -156,50 +254,210 @@ fn build_mpd(
         .map(|(_, _, s)| s.window_duration_ms)
         .max()
         .unwrap_or(1);
-    let min_first_t = entries
-        .iter()
-        .filter_map(|(_, _, s)| s.timeline.first().and_then(|e| e.t))
-        .min();
-    let max_last_end_t = entries
-        .iter()
-        .filter_map(|(_, _, s)| timeline_end_ms(&s.timeline))
-        .max();
-    let shared_pto = if all_ended {
-        min_first_t.filter(|&t| t > 0)
-    } else {
-        None
-    };
-    let presentation_duration_ms = if all_ended {
-        match (min_first_t, max_last_end_t) {
-            (Some(first), Some(last_end)) => last_end.saturating_sub(first),
-            _ => window_duration_ms,
-        }
-    } else {
-        window_duration_ms
-    };
 
-    let cenc_protections: Vec<ContentProtection> = entries
+    let cenc_protections = entries
         .iter()
         .find_map(|(_, _, s)| s.init.cenc.as_ref())
-        .map(|meta| {
-            let mut cps = vec![ContentProtection {
-                scheme_id_uri: "urn:mpeg:dash:mp4protection:2011".to_owned(),
-                value: Some(meta.scheme.dash_value_str().to_owned()),
-                default_kid: Some(format_kid_uuid(&meta.kid)),
-                pssh: None,
-            }];
-            for pssh in &meta.pssh_boxes {
-                cps.push(ContentProtection {
-                    scheme_id_uri: "urn:uuid:1077efec-c0b2-4d02-ace3-3c1e52e2fb4b".to_owned(),
-                    value: None,
-                    default_kid: None,
-                    pssh: Some(base64::engine::general_purpose::STANDARD.encode(pssh)),
-                });
-            }
-            cps
-        })
+        .map(dash_content_protections)
         .unwrap_or_default();
     let has_inband_scte35 = entries.iter().any(|(_, _, s)| s.has_inband_scte35);
+    let subtitle_entry = entries.iter().find_map(|(_, base, s)| {
+        s.subtitle.as_ref().map(|sub| {
+            (
+                base.clone(),
+                sub.clone(),
+                s.start_number,
+                s.timeline.clone(),
+            )
+        })
+    });
+
+    let profiles = dash_formats::mpd::ISOFF_LIVE_PROFILE.to_owned();
+    let asset_prefix = profile.asset_prefix();
+    let low_latency = profile == DashProfile::Cmaf;
+    let mut adaptation_sets = Vec::new();
+    for kind in [CmafMediaTrack::Video, CmafMediaTrack::Audio] {
+        let video = kind == CmafMediaTrack::Video;
+        let (content_type, mime) = if video {
+            (ContentType::Video, VIDEO_MP4::MIME_TYPE)
+        } else {
+            (ContentType::Audio, AUDIO_MP4::MIME_TYPE)
+        };
+        let mut representations = Vec::new();
+        let mut all_independent = true;
+        for (id, base_url, snap) in &entries {
+            let present = if video {
+                snap.init.has_video
+            } else {
+                snap.init.has_audio
+            };
+            if !present {
+                continue;
+            }
+            let projection = (snap.init.has_video && snap.init.has_audio).then_some(kind);
+            let Some(TrackTimeline {
+                timescale,
+                bandwidth,
+                start_number,
+                starts_with_sap,
+                timeline,
+            }) = track_timeline(snap, kind)
+            else {
+                continue;
+            };
+            all_independent &= starts_with_sap;
+            let prefix = dash_track_prefix(projection);
+            let live = low_latency && !snap.ended;
+            let ato = live.then(|| {
+                ((snap.target_seg_ms.saturating_sub(snap.part_target_ms)) as f64) / 1000.0
+            });
+            let audio = snap.init.audio_config.as_deref().filter(|_| !video);
+            // The compatibility sample rate in mp4a need not be the output clock.
+            let audio_sampling_rate = audio
+                .map(AudioConfig::audio_format)
+                .transpose()
+                .ctx(HttpServerError::DashManifest, |error| {
+                    frame!("dash.audio_sampling_rate").with_reason(error.diagnostic())
+                })?
+                .map(|format| AudioSamplingRate::Single(format.sample_rate.as_hz()));
+            let dimensions = snap.init.video_dimensions.filter(|_| video);
+            let codecs = if video {
+                snap.init.video_codec_rfc6381.clone()
+            } else {
+                snap.init.audio_codec_rfc6381.clone()
+            };
+            representations.push(Representation {
+                id: if !video && any_video {
+                    format!("audio:{id}")
+                } else {
+                    id.clone()
+                },
+                bandwidth,
+                codecs,
+                mime_type: Some(mime.to_owned()),
+                width: dimensions.map(|(w, _)| w),
+                height: dimensions.map(|(_, h)| h),
+                frame_rate: None,
+                audio_sampling_rate,
+                audio_channel_configurations: match audio {
+                    Some(AudioConfig::Ac3(cfg)) => vec![ac3_channel_configuration(cfg)],
+                    _ => Vec::new(),
+                },
+                content_protections: Vec::new(),
+                inband_event_streams: Vec::new(),
+                base_url: Some(base_url.clone()),
+                segment_base: None,
+                segment_template: Some(SegmentTemplate {
+                    timescale,
+                    has_timescale: true,
+                    duration: None,
+                    start_number,
+                    has_start_number: true,
+                    initialization: Some(format!("{asset_prefix}{prefix}init.mp4{query_suffix}")),
+                    media: Some(format!(
+                        "{asset_prefix}{prefix}seg_$Number$.m4s{query_suffix}"
+                    )),
+                    availability_time_offset: ato,
+                    availability_time_complete: live.then_some(false),
+                    timeline,
+                    ..Default::default()
+                }),
+            });
+            // A publication has one audio track regardless of its video RID.
+            // Take it from an already authorized, successfully loaded layer.
+            if !video {
+                break;
+            }
+        }
+        if representations.is_empty() {
+            continue;
+        }
+        adaptation_sets.push(AdaptationSet {
+            id: Some(if video || !any_video { 0 } else { 1 }),
+            content_type: Some(content_type),
+            mime_type: Some(mime.to_owned()),
+            codecs: None,
+            frame_rate: None,
+            audio_sampling_rate: None,
+            audio_channel_configurations: Vec::new(),
+            content_protections: cenc_protections.clone(),
+            roles: Vec::new(),
+            inband_event_streams: if has_inband_scte35 && (video || !any_video) {
+                vec![InbandEventStream {
+                    scheme_id_uri: scte35_formats::SCTE35_SCHEME_ID_URI.to_owned(),
+                    value: Some("1".to_owned()),
+                }]
+            } else {
+                Vec::new()
+            },
+            segment_alignment: Some(representations.len() <= 1),
+            start_with_sap: all_independent.then_some(1),
+            lang: None,
+            base_url: None,
+            segment_base: None,
+            segment_template: None,
+            representations,
+        });
+    }
+    if let Some((base_url, sub, start_number, timeline)) = subtitle_entry {
+        adaptation_sets.push(AdaptationSet {
+            id: Some(2),
+            content_type: Some(ContentType::Text),
+            mime_type: Some(APPLICATION_MP4::MIME_TYPE.to_owned()),
+            codecs: Some(sub.codec.to_owned()),
+            frame_rate: None,
+            audio_sampling_rate: None,
+            audio_channel_configurations: Vec::new(),
+            content_protections: Vec::new(),
+            roles: vec![Role {
+                scheme_id_uri: "urn:mpeg:dash:role:2011".to_owned(),
+                value: Some("subtitle".to_owned()),
+            }],
+            inband_event_streams: Vec::new(),
+            segment_alignment: Some(true),
+            start_with_sap: Some(1),
+            lang: sub.language,
+            base_url: None,
+            segment_base: None,
+            segment_template: None,
+            representations: vec![Representation {
+                id: "sub".to_owned(),
+                bandwidth: sub.bandwidth_bps,
+                codecs: Some(sub.codec.to_owned()),
+                mime_type: Some(APPLICATION_MP4::MIME_TYPE.to_owned()),
+                width: None,
+                height: None,
+                frame_rate: None,
+                audio_sampling_rate: None,
+                audio_channel_configurations: Vec::new(),
+                content_protections: Vec::new(),
+                inband_event_streams: Vec::new(),
+                base_url: Some(base_url),
+                segment_base: None,
+                segment_template: Some(SegmentTemplate {
+                    timescale: 1000,
+                    has_timescale: true,
+                    duration: None,
+                    start_number,
+                    has_start_number: true,
+                    initialization: Some(format!("{asset_prefix}sub_init.mp4{query_suffix}")),
+                    media: Some(format!("{asset_prefix}sub_seg_$Number$.m4s{query_suffix}")),
+                    availability_time_offset: None,
+                    availability_time_complete: None,
+                    timeline,
+                    ..Default::default()
+                }),
+            }],
+        });
+    }
+    // Only rendered representations determine the origin. Do not let a
+    // duplicate audio layer or a track with no samples shift the Period.
+    let (origin_ms, presentation_duration_ms) = if all_ended {
+        align_ended_period(&mut adaptation_sets).unwrap_or((0, window_duration_ms))
+    } else {
+        (0, window_duration_ms)
+    };
+    let shared_pto = (origin_ms > 0).then_some(origin_ms);
     let mut period_events = Vec::new();
     for (_, _, snap) in &entries {
         for ev in &snap.events {
@@ -226,169 +484,6 @@ fn build_mpd(
             }
         }
     }
-    let subtitle_entry = entries.iter().find_map(|(_, base, s)| {
-        s.subtitle.as_ref().map(|sub| {
-            (
-                base.clone(),
-                sub.clone(),
-                s.start_number,
-                s.timeline.clone(),
-            )
-        })
-    });
-
-    let representations: Vec<Representation> = entries
-        .into_iter()
-        .map(|(id, base_url, snap)| {
-            let live = !snap.ended;
-            let ato = live.then(|| {
-                ((snap.target_seg_ms.saturating_sub(snap.part_target_ms)) as f64) / 1000.0
-            });
-            let mime = if snap.init.has_video {
-                "video/mp4"
-            } else {
-                "audio/mp4"
-            };
-            // Use the effective decoder configuration that produced this init segment.
-            // The compatibility field in mp4a can be a fraction of the output rate.
-            let audio_sampling_rate = snap
-                .init
-                .audio_config
-                .as_deref()
-                .map(AudioConfig::audio_format)
-                .transpose()
-                .ctx(HttpServerError::DashManifest, |error| {
-                    frame!("dash.audio_sampling_rate").with_reason(error.diagnostic())
-                })?
-                .map(|format| AudioSamplingRate::Single(format.sample_rate.as_hz()));
-            let ac3 = match snap.init.audio_config.as_deref() {
-                Some(AudioConfig::Ac3(cfg)) => Some(cfg),
-                _ => None,
-            };
-            Ok(Representation {
-                id,
-                bandwidth: snap.bandwidth_bps,
-                codecs: snap.init.codecs_attr(),
-                mime_type: Some(mime.to_owned()),
-                width: snap.init.video_dimensions.map(|(w, _)| w),
-                height: snap.init.video_dimensions.map(|(_, h)| h),
-                frame_rate: None,
-                audio_sampling_rate,
-                audio_channel_configurations: ac3
-                    .map(ac3_channel_configuration)
-                    .into_iter()
-                    .collect(),
-                content_protections: Vec::new(),
-                inband_event_streams: Vec::new(),
-                base_url: Some(base_url),
-                segment_base: None,
-                segment_template: Some(SegmentTemplate {
-                    timescale: 1000,
-                    has_timescale: true,
-                    duration: None,
-                    start_number: snap.start_number,
-                    has_start_number: true,
-                    initialization: Some(format!("init.mp4{query_suffix}")),
-                    media: Some(format!("seg_$Number$.m4s{query_suffix}")),
-                    presentation_time_offset: shared_pto,
-                    availability_time_offset: ato,
-                    availability_time_complete: live.then_some(false),
-                    timeline: snap.timeline,
-                    ..Default::default()
-                }),
-            })
-        })
-        .collect::<HttpServerResult<_>>()?;
-
-    let segment_alignment = Some(representations.len() <= 1);
-    let content_type = match (any_video, any_audio) {
-        (true, true) => ContentType::Muxed,
-        (true, false) => ContentType::Video,
-        (false, _) => ContentType::Audio,
-    };
-    // ISO/IEC 23009-1:2026 §§8.12.4.2, 8.12.5 require the CMAF profile's
-    // timeline to use the track mdhd clock. This window reports milliseconds
-    // even for single-track presentations. The media can still be CMAF.
-    let profiles = "urn:mpeg:dash:profile:isoff-live:2011".to_owned();
-
-    let mut adaptation_sets = vec![AdaptationSet {
-        id: Some(0),
-        content_type: Some(content_type),
-        mime_type: Some(if any_video { "video/mp4" } else { "audio/mp4" }.to_owned()),
-        codecs: None,
-        frame_rate: None,
-        audio_sampling_rate: None,
-        audio_channel_configurations: Vec::new(),
-        content_protections: cenc_protections,
-        roles: Vec::new(),
-        inband_event_streams: if has_inband_scte35 {
-            vec![InbandEventStream {
-                scheme_id_uri: scte35_formats::SCTE35_SCHEME_ID_URI.to_owned(),
-                value: Some("1".to_owned()),
-            }]
-        } else {
-            Vec::new()
-        },
-        segment_alignment,
-        start_with_sap: all_independent.then_some(1),
-        lang: None,
-        base_url: None,
-        segment_base: None,
-        segment_template: None,
-        representations,
-    }];
-    if let Some((base_url, sub, start_number, timeline)) = subtitle_entry {
-        adaptation_sets.push(AdaptationSet {
-            id: Some(1),
-            content_type: Some(ContentType::Text),
-            mime_type: Some("application/mp4".to_owned()),
-            codecs: Some(sub.codec.to_owned()),
-            frame_rate: None,
-            audio_sampling_rate: None,
-            audio_channel_configurations: Vec::new(),
-            content_protections: Vec::new(),
-            roles: vec![Role {
-                scheme_id_uri: "urn:mpeg:dash:role:2011".to_owned(),
-                value: Some("subtitle".to_owned()),
-            }],
-            inband_event_streams: Vec::new(),
-            segment_alignment: Some(true),
-            start_with_sap: Some(1),
-            lang: sub.language,
-            base_url: None,
-            segment_base: None,
-            segment_template: None,
-            representations: vec![Representation {
-                id: "sub".to_owned(),
-                bandwidth: sub.bandwidth_bps,
-                codecs: Some(sub.codec.to_owned()),
-                mime_type: Some("application/mp4".to_owned()),
-                width: None,
-                height: None,
-                frame_rate: None,
-                audio_sampling_rate: None,
-                audio_channel_configurations: Vec::new(),
-                content_protections: Vec::new(),
-                inband_event_streams: Vec::new(),
-                base_url: Some(base_url),
-                segment_base: None,
-                segment_template: Some(SegmentTemplate {
-                    timescale: 1000,
-                    has_timescale: true,
-                    duration: None,
-                    start_number,
-                    has_start_number: true,
-                    initialization: Some(format!("sub_init.mp4{query_suffix}")),
-                    media: Some(format!("sub_seg_$Number$.m4s{query_suffix}")),
-                    presentation_time_offset: shared_pto,
-                    availability_time_offset: None,
-                    availability_time_complete: None,
-                    timeline,
-                    ..Default::default()
-                }),
-            }],
-        });
-    }
     let event_streams = if period_events.is_empty() {
         Vec::new()
     } else {
@@ -407,7 +502,11 @@ fn build_mpd(
             MpdType::Dynamic
         },
         profiles,
-        min_buffer_time: IsoDuration::from_millis(part_target_ms.max(250)),
+        min_buffer_time: IsoDuration::from_millis(if low_latency {
+            part_target_ms.max(250)
+        } else {
+            target_seg_ms
+        }),
         media_presentation_duration: all_ended
             .then(|| IsoDuration::from_millis(presentation_duration_ms.max(1))),
         availability_start_time: (!all_ended).then(|| format_iso_utc(ast_ms)),
@@ -416,10 +515,15 @@ fn build_mpd(
             .then(|| IsoDuration::from_millis(part_target_ms.max(250))),
         time_shift_buffer_depth: (!all_ended)
             .then(|| IsoDuration::from_millis(window_duration_ms.max(2000))),
-        suggested_presentation_delay: (!all_ended)
-            .then(|| IsoDuration::from_millis(part_target_ms.saturating_mul(2).max(500))),
+        suggested_presentation_delay: (!all_ended).then(|| {
+            IsoDuration::from_millis(if low_latency {
+                part_target_ms.saturating_mul(2).max(500)
+            } else {
+                target_seg_ms.saturating_mul(2)
+            })
+        }),
         base_url: None,
-        service_descriptions: if all_ended {
+        service_descriptions: if all_ended || !low_latency {
             Vec::new()
         } else {
             vec![ServiceDescription {
@@ -437,7 +541,7 @@ fn build_mpd(
             Vec::new()
         } else {
             vec![UtcTiming {
-                scheme_id_uri: "urn:mpeg:dash:utc:direct:2014".to_owned(),
+                scheme_id_uri: UtcTiming::DIRECT_2014.to_owned(),
                 value: Some(format_iso_utc(now_ms)),
             }]
         },
@@ -455,22 +559,42 @@ fn build_mpd(
     })
 }
 
-fn timeline_end_ms(timeline: &[dash_formats::types::SegmentTimelineEntry]) -> Option<u64> {
-    if timeline.is_empty() {
-        return None;
+/// Keep the earliest retained presentation time as one rational origin.
+/// Floor only the PTO on each track's native clock so no leading sample is
+/// cut off. Round the Period end outward once, after applying those offsets.
+fn align_ended_period(sets: &mut [AdaptationSet]) -> Option<(u64, u64)> {
+    let (first, scale) = sets
+        .iter()
+        .flat_map(|set| &set.representations)
+        .filter_map(|rep| {
+            let tpl = rep.segment_template.as_ref()?;
+            Some((tpl.timeline.first()?.t?, tpl.timescale))
+        })
+        .min_by(|&(a, sa), &(b, sb)| {
+            (u128::from(a) * u128::from(sb)).cmp(&(u128::from(b) * u128::from(sa)))
+        })?;
+    let offset = |timescale: u64| {
+        let ticks = u128::from(first) * u128::from(timescale) / u128::from(scale);
+        u64::try_from(ticks).unwrap_or(u64::MAX)
+    };
+    let mut duration_ms = 0u128;
+    for tpl in sets
+        .iter_mut()
+        .flat_map(|set| &mut set.representations)
+        .filter_map(|rep| rep.segment_template.as_mut())
+    {
+        let pto = offset(tpl.timescale);
+        tpl.presentation_time_offset = (pto != 0).then_some(pto);
+        // We emit explicit, uncompressed S entries, one per available segment.
+        let last = tpl.timeline.last()?;
+        let end = last.t?.saturating_add(last.d?);
+        let ticks = u128::from(end.saturating_sub(pto));
+        duration_ms = duration_ms.max((ticks * 1_000).div_ceil(u128::from(tpl.timescale)));
     }
-    let mut cur_t = 0u64;
-    let mut max_end = 0u64;
-    for entry in timeline {
-        let t0 = entry.t.unwrap_or(cur_t);
-        let count = entry
-            .r
-            .filter(|&r| r > 0)
-            .map_or(1u64, |r| (r as u64).saturating_add(1));
-        cur_t = t0.saturating_add(count.saturating_mul(entry.d?));
-        max_end = max_end.max(cur_t);
-    }
-    Some(max_end)
+    Some((
+        offset(1_000),
+        u64::try_from(duration_ms).unwrap_or(u64::MAX),
+    ))
 }
 
 fn format_iso_utc(unix_ms: i64) -> String {
@@ -509,6 +633,24 @@ mod tests {
             cur += d;
         }
         DashWindowSnapshot {
+            track_numbers: Default::default(),
+            tracks: timeline
+                .iter()
+                .map(|entry| {
+                    let start = entry.t.unwrap();
+                    let span = |payload_bytes| mp4_adapter::cmaf::CmafTrackSpan {
+                        timescale: 1000,
+                        start,
+                        end: start + entry.d.unwrap(),
+                        payload_bytes,
+                        starts_with_sync_sample: true,
+                    };
+                    mp4_adapter::cmaf::CmafTrackSpans {
+                        video: Some(span(10)),
+                        audio: Some(span(1)),
+                    }
+                })
+                .collect(),
             init: CmafInitSegment {
                 bytes: Bytes::new(),
                 has_video: true,
@@ -523,7 +665,6 @@ mod tests {
             availability_start_unix_ms: 1_700_000_000_000,
             start_number,
             timeline,
-            all_segments_independent: true,
             ended: true,
             target_seg_ms: 2000,
             part_target_ms: 250,
@@ -562,8 +703,13 @@ mod tests {
             let asc = AudioSpecificConfig::parse(raw).unwrap();
             snapshot.init.has_audio = true;
             snapshot.init.audio_config = Some(AudioConfig::from(asc).into());
-            let mpd = build_mpd(vec![("main".into(), "stream/".into(), snapshot)], "").unwrap();
-            let rep = &mpd.periods[0].adaptation_sets[0].representations[0];
+            let mpd = build_mpd(
+                DashProfile::Cmaf,
+                vec![("main".into(), "stream/".into(), snapshot)],
+                "",
+            )
+            .unwrap();
+            let rep = &mpd.periods[0].adaptation_sets[1].representations[0];
             assert_eq!(rep.audio_sampling_rate, Some(AudioSamplingRate::Single(hz)));
         }
     }
@@ -579,7 +725,12 @@ mod tests {
         let asc = AudioSpecificConfig::parse(&[0x16, 0x90]).unwrap();
         snapshot.init.has_audio = true;
         snapshot.init.audio_config = Some(AudioConfig::from(asc).into());
-        let error = build_mpd(vec![("main".into(), "stream/".into(), snapshot)], "").unwrap_err();
+        let error = build_mpd(
+            DashProfile::Cmaf,
+            vec![("main".into(), "stream/".into(), snapshot)],
+            "",
+        )
+        .unwrap_err();
         assert_eq!(error.status(), StatusCode::INTERNAL_SERVER_ERROR);
         assert!(matches!(
             find_source::<CodecCommonError>(&error),
@@ -596,6 +747,7 @@ mod tests {
         use dash_formats::errors::DashFormatError;
         use yams_diagnostics::{DiagnosticReport, find_source};
         let mut mpd = build_mpd(
+            DashProfile::Cmaf,
             vec![(
                 "main".into(),
                 "stream/".into(),
@@ -624,6 +776,74 @@ mod tests {
     }
 
     #[test]
+    fn track_timelines_use_presentation_ticks_and_preserve_audio_before_a_gap() {
+        use mp4_adapter::cmaf::{CmafTrackSpan, CmafTrackSpans};
+        let mut snapshot = dummy_snapshot(1_000_000, 0, 0, &[1000, 1000, 1000]);
+        snapshot.init.has_audio = true;
+        let span = |timescale, start, end| CmafTrackSpan {
+            timescale,
+            start,
+            end,
+            payload_bytes: 30,
+            starts_with_sync_sample: true,
+        };
+        snapshot.tracks = vec![
+            CmafTrackSpans {
+                video: Some(span(90_000, 7_201, 97_201)),
+                audio: Some(span(44_100, 14_509, 40_001)),
+            },
+            CmafTrackSpans {
+                video: Some(CmafTrackSpan {
+                    starts_with_sync_sample: false,
+                    ..span(90_000, 97_201, 187_201)
+                }),
+                audio: None,
+            },
+            CmafTrackSpans {
+                video: Some(span(90_000, 187_201, 277_201)),
+                audio: Some(span(44_100, 101_430, 139_006)),
+            },
+        ];
+        let mpd = build_mpd(
+            DashProfile::Cmaf,
+            vec![("main".into(), "stream/".into(), snapshot)],
+            "",
+        )
+        .unwrap();
+        let sets = &mpd.periods[0].adaptation_sets;
+        assert_eq!(sets[0].start_with_sap, None);
+        assert_eq!(sets[1].start_with_sap, Some(1));
+        let video = sets[0].representations[0]
+            .segment_template
+            .as_ref()
+            .unwrap();
+        let audio = sets[1].representations[0]
+            .segment_template
+            .as_ref()
+            .unwrap();
+        assert_eq!(
+            (video.timescale, video.presentation_time_offset),
+            (90_000, Some(7_201))
+        );
+        assert_eq!(
+            (audio.timescale, audio.presentation_time_offset),
+            (44_100, Some(3_528))
+        );
+        assert_eq!((video.timeline.len(), audio.timeline.len()), (3, 2));
+        assert_eq!(audio.start_number, 0);
+        assert_eq!(audio.timeline[0].t, Some(14_509));
+        assert_eq!(audio.timeline[0].d, Some(25_492));
+        assert_eq!(audio.timeline[1].t, Some(101_430));
+        assert_eq!(audio.timeline[1].d, Some(37_576));
+        assert_eq!(
+            mpd.media_presentation_duration,
+            Some(IsoDuration::from_millis(3_073))
+        );
+        let xml = mpd.try_to_xml().unwrap();
+        assert_eq!(dash_formats::parser::parse_mpd(&xml).unwrap(), mpd);
+    }
+
+    #[test]
     fn ended_simulcast_mpd_uses_single_shared_pto_and_spanning_presentation_duration() {
         // `low` retained [2000..9000) (7s), `high` retained [4000..10000) (6s).
         // Shared Period origin MUST be `shared_pto = 2000` on BOTH representations,
@@ -640,7 +860,7 @@ mod tests {
                 dummy_snapshot(500_000, 1, 2_000, &[2_000, 2_000, 3_000]),
             ),
         ];
-        let mpd = build_mpd(entries, "").unwrap();
+        let mpd = build_mpd(DashProfile::Cmaf, entries, "").unwrap();
         assert_eq!(mpd.mpd_type, MpdType::Static);
         assert_eq!(
             mpd.media_presentation_duration
@@ -707,6 +927,7 @@ mod tests {
         ];
         ended_snap.has_inband_scte35 = true;
         let mpd = build_mpd(
+            DashProfile::Cmaf,
             vec![("main".to_owned(), "stream/".to_owned(), ended_snap.clone())],
             "",
         )
@@ -735,6 +956,7 @@ mod tests {
         let mut live_snap = ended_snap;
         live_snap.ended = false;
         let live_mpd = build_mpd(
+            DashProfile::Cmaf,
             vec![("main".to_owned(), "stream/".to_owned(), live_snap)],
             "",
         )

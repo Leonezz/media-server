@@ -156,8 +156,14 @@ fn rtp_evidence_links_only_exact_units_and_survives_out_of_order_snapshots() {
     assert_eq!(before.queries().related_packet(TransportId(1)), None);
     assert_eq!(admitted.append_base_revision(), None);
     assert!(admitted.packets.iter().all(|p| p.frame_id.is_none()));
-    assert_eq!(admitted.transport_packet_range(TransportId(1)), 3..4);
-    assert_eq!(admitted.transport_packet_range(TransportId(2)), 3..4);
+    for id in [TransportId(1), TransportId(2)] {
+        assert!(before.transport_packet_ranges(id).next().is_none());
+        assert!(
+            admitted
+                .transport_packet_ranges(id)
+                .eq(std::iter::once(3..4))
+        );
+    }
     let recovered = admitted.queries().rtp_evidence(TransportId(1)).unwrap();
     assert_eq!(
         (recovered.unit, recovered.track_key, recovered.generation),

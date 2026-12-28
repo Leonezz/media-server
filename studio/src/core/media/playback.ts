@@ -20,6 +20,18 @@ type Open = (request: PlayRequest, context: PlayerContext) => Promise<PlayerHand
 
 /** Protocol adapters own their transports. The viewport owns the element, the
  * attempt and its cancellation, including handles returned after cancellation. */
+const openHls: Open = async (req, ctx) => {
+  const { startHls } = await import('./manifest-client');
+  const transport = req.protocol === 'hls-ts';
+  return startHls(mediaUrl(transport ? 'hls-ts' : 'hls', req, req.options), ctx, !transport);
+};
+
+const openDash: Open = async (req, ctx) => {
+  const { startDash } = await import('./manifest-client');
+  const protocol = req.protocol === 'dash-isoff' ? 'dash-isoff' : 'dash';
+  return startDash(mediaUrl(protocol, req, req.options), ctx, protocol);
+};
+
 export const PLAYERS: Record<PlayProto, Open> = {
   async whep(req, ctx) {
     const whep = await startWhepPlay({ ...req, ...req.options, signal: ctx.signal, preferredVideoCodec: ctx.preferredVideoCodec });
@@ -42,12 +54,8 @@ export const PLAYERS: Record<PlayProto, Open> = {
     ctx.signal.throwIfAborted();
     return startFmp4(mediaUrl('httpfmp4', req, req.options), ctx);
   },
-  async hls(req, ctx) {
-    const { startHls } = await import('./manifest-client');
-    return startHls(mediaUrl('hls', req, req.options), ctx);
-  },
-  async dash(req, ctx) {
-    const { startDash } = await import('./manifest-client');
-    return startDash(mediaUrl('dash', req, req.options), ctx);
-  },
+  hls: openHls,
+  'hls-ts': openHls,
+  dash: openDash,
+  'dash-isoff': openDash,
 };

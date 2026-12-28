@@ -1,5 +1,10 @@
 //! Shared field boundaries for codec FMTP readers and packet-only RTX builds.
+#[cfg(feature = "aac-fmtp")]
+use std::{num::ParseIntError, str::FromStr};
+
 use wire_codec::{DelimitedFields, TextCursor, WireSchema};
+#[cfg(feature = "aac-fmtp")]
+use wire_codec::{FieldSpec, TextFieldError};
 
 /// Local syntax-tokenization fields shared by semicolon-delimited codec FMTP readers.
 ///
@@ -104,6 +109,45 @@ pub(super) fn pairs<'a, C: TextCursor<'a>, E>(
         index = index.saturating_add(1);
     }
     Ok(())
+}
+
+/// Decode an exact-length hexadecimal field and retain the offending pair's
+/// position. Only ASCII digits can be split into two-byte tokens.
+#[cfg(feature = "aac-fmtp")]
+#[track_caller]
+pub(super) fn hex(
+    field: FieldSpec,
+    root: &str,
+    value: &str,
+    out: &mut [u8],
+) -> Result<(), TextFieldError> {
+    if !value.is_ascii() || value.is_empty() || value.len() != out.len() * 2 {
+        return Err(TextFieldError::invalid(field, root, value));
+    }
+    for (i, byte) in out.iter_mut().enumerate() {
+        let pair = &value[2 * i..2 * i + 2];
+        if pair.starts_with('+') {
+            return Err(TextFieldError::invalid(field, root, pair));
+        }
+        *byte = u8::from_str_radix(pair, 16)
+            .map_err(|e| TextFieldError::invalid(field, root, pair).with_integer(e))?;
+    }
+    Ok(())
+}
+
+#[cfg(feature = "aac-fmtp")]
+#[track_caller]
+pub(super) fn decimal<N: FromStr<Err = ParseIntError>>(
+    field: FieldSpec,
+    root: &str,
+    value: &str,
+) -> Result<N, TextFieldError> {
+    let invalid = || TextFieldError::invalid(field, root, value);
+    let raw = value.parse().map_err(|e| invalid().with_integer(e))?;
+    if value.starts_with('+') {
+        return Err(invalid());
+    }
+    Ok(raw)
 }
 
 #[cfg(test)]

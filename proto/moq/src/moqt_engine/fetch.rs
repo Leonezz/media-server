@@ -3,7 +3,7 @@
 use std::time::Instant;
 
 use bytes::{Bytes, BytesMut};
-use moq_adapter::egress::FetchWindow;
+use moq_adapter::egress::{FetchWindow, SubscriptionRange};
 use moq_formats::{
     primitives::{
         FullTrackName, GroupId, Location, ObjectId, PublisherPriority, RequestId,
@@ -16,7 +16,7 @@ use moq_formats::{
         messages::{
             DEFAULT_MAX_CONTROL_MESSAGE_SIZE, MSG_FETCH, RequestOkMessage, RequestStreamMessage,
         },
-        params::{GroupOrder, MessageParameter, TrackPropertySummary},
+        params::{GroupOrder, LocationFilter, MessageParameter, TrackPropertySummary},
     },
 };
 use wire_codec::{ByteWriter, WireEncode};
@@ -26,6 +26,125 @@ use super::{
     MoqtTransportAction, OutboundUniContext, StreamPriority, deadlines::StreamDeadlines,
 };
 use crate::errors::{MoqProtoError, MoqProtoResult};
+
+/// The position explicitly encoded by a FETCH record. EOG and EOT refer to
+/// the preceding Object and carry no independent location (§11.4.2.2).
+pub fn fetch_record_location(record: &FetchObjectRecord) -> Option<Location> {
+    match record {
+        FetchObjectRecord::Object {
+            group_id,
+            object_id,
+            ..
+        } => Some(Location {
+            group: *group_id,
+            object: *object_id,
+        }),
+        FetchObjectRecord::EndOfRange { end, .. } => Some(*end),
+        FetchObjectRecord::EndOfGroup | FetchObjectRecord::EndOfTrack => None,
+    }
+}
+
+/// Cross-check a standalone FETCH without Range Filters against its reply
+/// (§§3.2, 3.2.2, 9.19.17). The caller feeds wire-validated records in stream
+/// order after REQUEST_OK, including any records that arrived before it.
+/// Fill has a different owner and does not use this response contract.
+pub struct FetchResponseState {
+    start: Location,
+    end: Location,
+    order: GroupOrder,
+    largest: Option<Location>,
+    largest_pending: bool,
+    previous_object: Option<Location>,
+}
+
+impl FetchResponseState {
+    pub fn try_new(
+        filter: LocationFilter,
+        order: GroupOrder,
+        largest: Option<Location>,
+    ) -> MoqProtoResult<Self> {
+        // A finite historical request may omit Largest or advertise a
+        // newer one. Neither case extends the requested end.
+        let bound = largest
+            .or(SubscriptionRange::new(filter, None).end())
+            .ok_or(MoqProtoError::Protocol(
+                "unbounded FETCH response omitted LARGEST_OBJECT",
+            ))?;
+        let (start, end) = SubscriptionRange::fetch(filter, Some(bound))
+            .ok_or(MoqProtoError::Protocol("invalid FETCH response range"))?;
+        Ok(Self {
+            start,
+            end,
+            order,
+            largest,
+            largest_pending: largest == Some(end),
+            previous_object: None,
+        })
+    }
+
+    pub fn bounds(&self) -> (Location, Location) {
+        (self.start, self.end)
+    }
+
+    pub fn largest_in_range(&self) -> Option<Location> {
+        self.largest.filter(|last| *last == self.end)
+    }
+
+    pub fn observe(&mut self, record: &FetchObjectRecord) -> MoqProtoResult<()> {
+        if let Some(at) = fetch_record_location(record) {
+            if !(self.start..=self.end).contains(&at) {
+                return Err(MoqProtoError::Protocol(
+                    "FETCH record outside requested range",
+                ));
+            }
+            // Crossing into a lower group implicitly closes the first one.
+            // An unmarked gap cannot include a known published position.
+            if self.largest_pending
+                && (at == self.end
+                    || (self.order == GroupOrder::Descending && at.group < self.end.group))
+            {
+                match record {
+                    FetchObjectRecord::Object { .. } if at == self.end => {}
+                    FetchObjectRecord::EndOfRange { kind, .. }
+                        if *kind != FetchRangeKind::NonExistent => {}
+                    _ => {
+                        return Err(MoqProtoError::Protocol(
+                            "FETCH gap contradicts LARGEST_OBJECT",
+                        ));
+                    }
+                }
+                self.largest_pending = false;
+            }
+            self.previous_object = matches!(record, FetchObjectRecord::Object { .. }).then_some(at);
+        } else {
+            let at = self.previous_object.ok_or(MoqProtoError::Protocol(
+                "FETCH end marker must follow an object",
+            ))?;
+            if (matches!(record, FetchObjectRecord::EndOfTrack) && self.largest != Some(at))
+                || self
+                    .largest
+                    .is_some_and(|last| last.group == at.group && last > at)
+            {
+                return Err(MoqProtoError::Protocol(
+                    "FETCH end marker contradicts LARGEST_OBJECT",
+                ));
+            }
+            self.previous_object = None;
+        }
+        Ok(())
+    }
+
+    /// Only a clean FIN proves a trailing gap. A relay interrupted before
+    /// FIN can still mark its unresolved suffix as Unknown or TimedOut.
+    pub fn finish(self) -> MoqProtoResult<()> {
+        if self.largest_pending {
+            return Err(MoqProtoError::Protocol(
+                "FETCH stream omitted the advertised largest object",
+            ));
+        }
+        Ok(())
+    }
+}
 
 #[derive(Debug)]
 pub(super) struct OutboundFetch {

@@ -360,6 +360,14 @@ fn automatic_selection_tries_each_bad_track_once_then_uses_a_disabled_fallback()
     let mut demux = Mp4Demuxer::open(Cursor::new(&init), Mp4DemuxConfig::default()).unwrap();
     assert_eq!(demux.file_info().video_track_id, Some(3));
     assert_eq!(demux.file_info().audio_track_id, Some(2));
+    assert_eq!(
+        demux.file_info().skipped_track_details,
+        [mp4_adapter::demux::SkippedTrack {
+            track_id: 1,
+            kind: mp4_adapter::fragment::FragmentTrackKind::Video,
+            reason: "h264.config_version",
+        }]
+    );
     let skipped = demux.file_info().skipped_tracks.as_ref().unwrap();
     assert_eq!(skipped.count, 1);
     assert_eq!(skipped.first_failure.code(), "h264.config_version");
@@ -368,6 +376,21 @@ fn automatic_selection_tries_each_bad_track_once_then_uses_a_disabled_fallback()
     assert_eq!(warnings.samples().len(), 1);
     assert_eq!(warnings.samples()[0].report.code(), "h264.config_version");
     assert!(demux.take_diagnostics().samples().is_empty());
+    let initial = warnings;
+
+    let periods = init.repeat(5);
+    let mut pipe = Fmp4StreamDemuxer::open(NoSeek(&periods[..]), Default::default()).unwrap();
+    while pipe.next_frame().unwrap().is_some() {}
+    let pipe_warnings = pipe.take_diagnostics();
+    assert_eq!(
+        pipe_warnings
+            .samples()
+            .iter()
+            .map(|s| s.count)
+            .collect::<Vec<_>>(),
+        [1, 2, 4]
+    );
+    assert!(pipe.take_diagnostics().samples().is_empty());
 
     // Several successful initializations and a bad suffix can share one read.
     // Drain the accepted prefix once, with a counter spanning all periods.
@@ -397,6 +420,15 @@ fn automatic_selection_tries_each_bad_track_once_then_uses_a_disabled_fallback()
     );
     assert!(live.take_diagnostics().samples().is_empty());
     assert!(!logs.contents().contains("mp4.select_tracks"));
+    assert!(!output.contains("PRIVATE"));
+    // Only the caller emits drained samples. No intermediate reader logs twice.
+    yams_diagnostics::log_samples!(initial);
+    let output = logs.contents();
+    assert_eq!(output.matches("mp4.select_tracks").count(), 1, "{output}");
+    assert!(
+        output.contains("h264.config_version") && output.contains("skipped=1"),
+        "{output}"
+    );
     assert!(!output.contains("PRIVATE"));
 }
 
@@ -1008,6 +1040,114 @@ fn two_audio_fragment(seq: u32, video: bool, restricted: &[u32]) -> Vec<u8> {
 }
 
 #[test]
+fn repeated_initialization_reselects_tracks_and_honors_explicit_ids_in_a_pipe() {
+    use mp4_adapter::errors::Mp4AdapterError;
+
+    let mut wire = two_audio_init(false);
+    wire.extend(two_audio_fragment(1, false, &[]));
+    // Previously selected mono track 3 disappears, stereo track 2 remains.
+    wire.extend(description_init(1));
+    wire.extend(description_fragment(
+        2,
+        None,
+        &len_prefixed_sample(TEST_IDR_NALU),
+        true,
+    ));
+    let mut file = Mp4Demuxer::open(Cursor::new(&wire), Default::default()).unwrap();
+    let mut pipe = Fmp4StreamDemuxer::open(NoSeek(&wire[..]), Default::default()).unwrap();
+    for info in [file.file_info(), pipe.file_info()] {
+        assert_eq!((info.audio_track_id, info.channels), (Some(3), Some(1)));
+    }
+    for frames in [
+        std::iter::from_fn(|| file.next_frame().unwrap()).collect::<Vec<_>>(),
+        std::iter::from_fn(|| pipe.next_frame().unwrap()).collect::<Vec<_>>(),
+    ] {
+        let metadata = frames
+            .iter()
+            .filter_map(|frame| match frame {
+                MediaFrame::Metadata { metadata, .. } => metadata.audio_channels,
+                _ => None,
+            })
+            .collect::<Vec<_>>();
+        assert_eq!(metadata, [1, 2]);
+        assert_eq!(
+            summarize(&frames),
+            [
+                "acfg:1ch".to_owned(),
+                "a:1ch".to_owned(),
+                format!("vcfg:lvl={},len=4", TEST_SPS_NALU[3]),
+                "acfg:2ch".to_owned(),
+                "a:2ch".to_owned(),
+                "v".to_owned(),
+            ]
+        );
+    }
+    for info in [file.file_info(), pipe.file_info()] {
+        assert_eq!((info.audio_track_id, info.channels), (Some(2), Some(2)));
+        assert_eq!((info.total_video_samples, info.total_audio_samples), (1, 1));
+    }
+
+    let config = Mp4DemuxConfig {
+        audio_track_id: Some(3),
+        ..Default::default()
+    };
+    let mut pipe = Fmp4StreamDemuxer::open(NoSeek(&wire[..]), config).unwrap();
+    for _ in 0..3 {
+        assert!(pipe.next_frame().unwrap().is_some());
+    }
+    assert!(matches!(
+        pipe.next_frame(),
+        Err(Mp4AdapterError::TrackNotFound(3))
+    ));
+    assert_eq!(pipe.file_info().audio_track_id, Some(3));
+    assert_eq!(pipe.file_info().total_audio_samples, 1);
+}
+
+#[test]
+fn partial_reinitialization_cannot_publish_new_tracks_or_hide_missing_mdat() {
+    use mp4_adapter::errors::Mp4AdapterError;
+
+    let init = two_audio_init(false);
+    let mut second = description_init(1);
+    second.pop();
+    let wire = [&init[..], &second].concat();
+    let mut pipe = Fmp4StreamDemuxer::open(NoSeek(&wire[..]), Default::default()).unwrap();
+    assert!(matches!(
+        pipe.next_frame().unwrap(),
+        Some(MediaFrame::Metadata { .. })
+    ));
+    assert!(matches!(
+        pipe.next_frame().unwrap(),
+        Some(MediaFrame::AudioConfig { .. })
+    ));
+    assert!(
+        matches!(pipe.next_frame(), Err(Mp4AdapterError::Io(e)) if e.kind() == io::ErrorKind::UnexpectedEof)
+    );
+    assert_eq!(pipe.file_info().audio_track_id, Some(3));
+
+    let fragment = two_audio_fragment(1, false, &[]);
+    let moof_len = u32::from_be_bytes(fragment[..4].try_into().unwrap()) as usize;
+    let mut wire = [init.as_slice(), &fragment[..moof_len]].concat();
+    let boundary = wire.len() as u64;
+    for with_replacement in [false, true] {
+        if with_replacement {
+            let second = description_init(1);
+            let moov = &extract_top_level_boxes(&second)[1].1;
+            wire.extend(encode_raw_box(FourCC::MOOV, moov).unwrap());
+            wire.extend_from_slice(&fragment[moof_len..]);
+        }
+        let mut pipe = Fmp4StreamDemuxer::open(NoSeek(&wire[..]), Default::default()).unwrap();
+        assert!(pipe.next_frame().unwrap().is_some());
+        assert!(pipe.next_frame().unwrap().is_some());
+        assert!(
+            matches!(pipe.next_frame(), Err(Mp4AdapterError::TruncatedFragment { offset }) if offset == boundary)
+        );
+        assert_eq!(pipe.file_info().audio_track_id, Some(3));
+        assert_eq!(pipe.file_info().total_audio_samples, 0);
+    }
+}
+
+#[test]
 fn first_fragment_essential_group_reselects_automatic_audio_before_its_first_sample() {
     use media_core::sample::SamplePayload;
     for video in [false, true] {
@@ -1017,6 +1157,14 @@ fn first_fragment_essential_group_reselects_automatic_audio_before_its_first_sam
         let check = |frames: &[MediaFrame], info: &mp4_adapter::demux::Mp4FileInfo| {
             assert_eq!((info.audio_track_id, info.channels), (Some(2), Some(2)));
             assert_eq!(info.skipped_essential_groups, [(3, FourCC::new(*b"extn"))]);
+            assert_eq!(
+                info.skipped_track_details,
+                [mp4_adapter::demux::SkippedTrack {
+                    track_id: 3,
+                    kind: mp4_adapter::fragment::FragmentTrackKind::Audio,
+                    reason: "mp4.unsupported_essential_group",
+                }]
+            );
             assert_eq!(info.total_audio_samples, 2);
             assert_eq!(info.total_video_samples, if video { 2 } else { 0 });
             let mut channels = None;
@@ -1222,6 +1370,26 @@ fn fragment_essential_groups_isolate_all_runs_until_the_next_initialization() {
         "a:2ch".into(),
     ];
     check_fragmented_readers(&wire, 2, &expected);
+    let mut required = Mp4Demuxer::open(
+        Cursor::new(&wire),
+        Mp4DemuxConfig {
+            video_track_id: Some(1),
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    let error = loop {
+        match required.next_frame() {
+            Ok(Some(_)) => continue,
+            Ok(None) => panic!("explicit video must not be silently discarded"),
+            Err(error) => break error,
+        }
+    };
+    assert!(matches!(
+        error,
+        Mp4AdapterError::UnsupportedEssentialGroup { track_id: 1, .. }
+    ));
+    assert_eq!(required.file_info().video_track_id, None);
     let mut video_only = Mp4Demuxer::open(
         Cursor::new(&wire),
         Mp4DemuxConfig {

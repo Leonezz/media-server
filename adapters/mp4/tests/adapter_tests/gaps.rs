@@ -4,6 +4,49 @@ use mp4_adapter::cmaf::CmafSegment;
 #[path = "gaps/epochs.rs"]
 mod epochs;
 
+#[test]
+fn repeated_decode_span_keeps_the_fraction_at_both_endpoints() {
+    use media_core::sample::{SampleClock, SamplePayload, SampleSource, SourceSpan};
+    use mp4_adapter::demux::{Mp4DecodeSpan, Mp4DemuxFrame};
+
+    let mut span = Mp4DecodeSpan::default();
+    let base = build_h264_and_opus_test_frames();
+    let mut observe = |mut frame: MediaFrame, timescale: u32, dts: u64, duration: u32| {
+        frame.set_decode_timestamp_ns(dts * 1_000_000_000 / u64::from(timescale));
+        span.observe(&Mp4DemuxFrame {
+            source: Some(SampleSource {
+                track_id: if frame.is_video() { 1 } else { 2 },
+                description_index: 1,
+                generation: 0,
+                payload: SamplePayload::Data {
+                    span: SourceSpan {
+                        offset: 0,
+                        size: frame.payload_bytes_len() as u32,
+                    },
+                    clock: SampleClock {
+                        timescale: timescale.try_into().unwrap(),
+                        dts,
+                        duration,
+                        composition_offset: 0,
+                    },
+                },
+            }),
+            frame,
+            init_box: 0,
+            media_box: Some(1),
+            fragment_box: None,
+        })
+        .unwrap();
+    };
+    // The first picture starts one tick into a 90 kHz clock. The last
+    // audio frame ends at 20 ms. Rounding the first DTS to ns before
+    // subtraction would introduce 10,000 ns of drift over these repeats.
+    observe(base[2].clone(), 90_000, 1, 900);
+    observe(base[3].clone(), 48_000, 480, 480);
+    assert_eq!(span.repeat_offset_ns(90_000).unwrap(), 1_799_000_000_000);
+    assert!(span.repeat_offset_ns(u64::MAX).is_err());
+}
+
 fn samples(raw: &[u8], track_id: u32) -> Vec<(u64, u64)> {
     let mut samples = vec![];
     for (kind, bytes) in extract_top_level_boxes(raw) {
@@ -100,6 +143,55 @@ fn assert_gap(video: bool, count: u64, step_ms: u64, resume_ms: u64) {
 #[test]
 fn cmaf_missing_660ms_frame_at_ceiling_preserves_gap() {
     assert_gap(true, 15, 660, 10_560);
+}
+
+#[test]
+fn cmaf_short_vfr_interval_before_idr_preserves_each_part_and_parent_clock() {
+    let base = build_h264_and_opus_test_frames();
+    let mut mux = CmafSegmenter::new(CmafSegmenterConfig {
+        expect_audio: false,
+        ..Default::default()
+    })
+    .unwrap();
+    let mut events = mux.push_frame(&base[0]).unwrap();
+    // A 15 fps stream with identical pictures and GOPs. Only the intervals
+    // before frames 60 and 120 shorten by 512 ticks on a 15360 Hz clock.
+    let timestamp = |n: u64| n * 1024 - (n / 60) * 512;
+    for n in 0..150 {
+        let mut frame = base[if n % 15 == 0 { 2 } else { 5 }].clone();
+        let MediaFrame::Video { frame_info, .. } = &mut frame else {
+            unreachable!()
+        };
+        frame_info.timestamp =
+            MediaFrameTimestamp::with_timestamp_nano(timestamp(n) * 1_000_000_000 / 15_360);
+        events.extend(mux.push_frame(&frame).unwrap());
+    }
+    events.extend(mux.finish().unwrap());
+    let mut from_parts = Vec::new();
+    let mut from_parents = Vec::new();
+    for event in events {
+        match event {
+            CmafEvent::Part(part) => {
+                assert!(!part.discontinuity);
+                if part.part_index == 0 {
+                    assert!(part.independent);
+                }
+                from_parts.extend(samples(&part.bytes, 1));
+            }
+            CmafEvent::Segment(segment) => {
+                assert!(!segment.discontinuity);
+                assert!(segment.independent);
+                from_parents.extend(samples(&segment.bytes, 1));
+            }
+            CmafEvent::Init(_) => {}
+        }
+    }
+    let ticks = |n| timestamp(n) * 90_000 / 15_360;
+    let expected = (0..150)
+        .map(|n| (ticks(n), ticks(n + 1) - ticks(n)))
+        .collect::<Vec<_>>();
+    assert_eq!(from_parts, expected);
+    assert_eq!(from_parents, expected);
 }
 
 #[test]

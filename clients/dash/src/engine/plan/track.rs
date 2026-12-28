@@ -59,7 +59,17 @@ impl PeriodPlan<'_> {
             track.declared_through = None;
             switch_state = Some((cursor, old_next_expected));
         }
-        let init_url = if let Some(init_rel) = selected.initialization()? {
+        let initialization = selected.initialization()?;
+        let mpeg_audio = initialization
+            .as_ref()
+            .and_then(|_| selected.isoff_mpeg_audio(&mpd.profiles));
+        if track.mpeg_audio != mpeg_audio {
+            // A repeated URL does not prove that an earlier initialization
+            // still satisfies the manifest's new codec or profile.
+            track.committed_init_url = None;
+            track.mpeg_audio = mpeg_audio;
+        }
+        let init_url = if let Some(init_rel) = initialization {
             let resolved = join_preserving_query(&base, &init_rel)?;
             if !pre_period_start && track.committed_init_url.as_ref() != Some(&resolved) {
                 Some(resolved)
@@ -179,6 +189,44 @@ impl PeriodPlan<'_> {
 }
 
 impl TrackSchedule {
+    /// Same stable resource and same raw time at the last consumed number
+    /// prove that a changed final PTO rebases the MPD, not the media.
+    pub(super) fn continue_final_clock(&mut self, old: &Self, plan: &TrackSchedulePlan) -> bool {
+        if !old.has_delivered_period_media()
+            || self.representation != old.representation
+            || self.last_consumed_number != old.last_consumed_number
+            || plan.init_url.is_some()
+        {
+            return false;
+        }
+        let (Some(number), Some(before), Some(after)) =
+            (old.last_consumed_number, old.extent, self.extent)
+        else {
+            return false;
+        };
+        let (before, after) = (before.self_origin(), after.self_origin());
+        let Some((a, b)) = old
+            .segment_intervals
+            .get(&number)
+            .zip(self.segment_intervals.get(&number))
+        else {
+            return false;
+        };
+        if before.timescale != after.timescale
+            || before.ticks == after.ticks
+            || a.timescale != before.timescale
+            || b.timescale != after.timescale
+            || u128::from(a.start_ticks) + u128::from(before.ticks)
+                != u128::from(b.start_ticks) + u128::from(after.ticks)
+        {
+            return false;
+        }
+        // The output shift is already pinned to the previously delivered
+        // samples. Only the cursor used to select segments is Period-relative.
+        self.consumed_media_end = Some(b.end());
+        true
+    }
+
     /// Realign raw decode epochs, never the first sample. A rendition that
     /// starts late in the Period must keep that delay.
     pub(super) fn align_output_to(&mut self, reference: &Self) -> DashClientResult<()> {

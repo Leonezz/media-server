@@ -333,8 +333,11 @@ impl AudioSequencer {
             if index >= max {
                 return Err(RtpError::payload_field("audio.frames", index + 1, 1, max));
             }
-            let (config, rest) = AudioConfig::from_inband_prefix(self.spec.codec(), data.clone())
-                .ctx(RtpError::InbandAudioFrame, |e| {
+            let (config, count, rest) = AudioConfig::from_inband_prefix(
+                self.spec.codec(),
+                data.clone(),
+            )
+            .ctx(RtpError::InbandAudioFrame, |e| {
                 frame!(
                     "rtp.audio_frame",
                     codec = self.spec.format.name(),
@@ -353,11 +356,7 @@ impl AudioSequencer {
                 });
             }
             let ticks = (samples * self.spec.clock_rate + sample_rate / 2) / sample_rate;
-            samples += u64::from(
-                config
-                    .fixed_frame_samples()
-                    .ok_or_else(|| self.mismatch(header))?,
-            );
+            samples += u64::from(count);
             self.ready
                 .push(RtpBufferItem::Audio(RtpBufferAudioItem::Inband {
                     config,
@@ -379,6 +378,14 @@ impl AudioSequencer {
 }
 
 impl RtpBufferedSequencer for AudioSequencer {
+    fn account_non_media(&mut self, _ssrc: u32, sequence: u16) {
+        if let Some(part) = self.fragment.as_mut()
+            && part.next_sequence == sequence
+        {
+            part.next_sequence = sequence.wrapping_add(1);
+        }
+    }
+
     fn enqueue(&mut self, packet: RtpTrivialPacket) -> RtpResult<()> {
         let before = self.ready.len();
         let result = if packet.payload.len() > u16::MAX as usize {

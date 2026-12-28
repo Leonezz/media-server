@@ -59,6 +59,10 @@ Look for `"passed": 2` and `"failed": 0`. Each case reports the codecs, frame co
 
 With the same server running, use `./yam_client --format json matrix --ingest whip --egress whep` to check WebRTC. Add `--include-advanced` to also exercise simulcast layer switching, ICE restart, ICE over TCP and MoQ FETCH.
 
+Upgrade MoQ publishers, servers and players together. Rust and Studio now use the MSF `draft-02` catalog with `initRef` and ordered updates. Numeric version 1 catalogs are rejected. See [catalog and transport interoperability](docs/reference.md) for the current FETCH limitations.
+
+To diagnose live MoQ playback, check each case's `playback.moq.setup_progress` in the matrix report. Use `stats.video_frames` and `stats.audio_frames` to confirm media delivery. Byte counts include handshake and control traffic. The matrix also checks for PTS regressions within each synthetic track and counts objects discarded from earlier groups in `playback.moq.late_objects`.
+
 Generate 60 frames in total across both tracks. The JSON report should show `frames_forwarded` equal to 60.
 
 ```sh
@@ -193,9 +197,11 @@ For applications that publish opaque MOQT objects, set `object_relay_port = 4444
 
 In the [server’s Studio console](#yams-studio), you can inspect RTMP and RTSP sessions, generate client commands, publish over WHIP and upload fragmented MP4 for CMAF. To publish or play MoQ, the browser must support the WebTransport features above and the relevant WebCodecs encoders or decoders. The players support WHEP layer switching, HTTP-FLV, HTTP-fMP4, HLS and DASH.
 
-**Server repackages encoded frames without transcoding.** HLS and DASH share a CMAF segment window. A route works when the source codecs fit the destination protocol, container and player. For example, HTTP-fMP4 can carry both tracks of the H.264/AAC train clip. WHEP negotiates Opus audio, so the same source plays with video only over WHEP.
+**Server repackages encoded frames without transcoding.** The H.264/AAC train clip keeps both tracks over HTTP-fMP4. A WHEP player offering Opus alone for audio receives only video from that source. Native WHIP and WHEP peers can also negotiate matching AAC-LC parameters. Use Opus for browser interoperability.
 
-The workspace supports H.264, HEVC, VP8, VP9 and AV1 video, plus AAC, Opus, MP3 and AC-3 audio on selected paths. Analyzer also opens [local recordings and elementary streams](docs/reference.md#analyzer), including MP4, FLV, IVF, MP3, AC-3 and local HLS/DASH recordings. Single-layer VVC works over RTSP, in local MPEG-TS files and over SRT or RIST (Simple and Main profiles) carrying MPEG-TS. Analyzer indexes VVC pictures and AV2 temporal units, including AV2 in IVF and experimental MP4 files. VVC in MP4 and Matroska has track and sample information only. Neither codec has native playback. AV2 live delivery is unavailable. [Explore endpoints](https://yams.zhuwenq.cc/en/#protocols) · [Codec and protocol matrix (中文)](docs/reference.md#跨协议实时互转支持矩阵)
+HLS and DASH share a CMAF window by default. For MP3, request the separate MPEG-TS playlist `index-ts.m3u8` or the ISO BMFF manifest `manifest-isoff.mpd` on a clear stream. Both use complete segments. Check the player's codec support before selecting a route.
+
+The workspace supports H.264, HEVC, VP8, VP9 and AV1 video, plus AAC, Opus, MP3, AC-3 and E-AC-3 audio on selected paths. Analyzer also opens [local recordings and elementary streams](docs/reference.md#analyzer), including MP4, FLV, IVF, MP3, AC-3, E-AC-3 and local HLS/DASH recordings. Single-layer VVC works over RTSP, in local MPEG-TS files and over SRT or RIST (Simple and Main profiles) carrying MPEG-TS. The MPEG-TS HLS playlist can also deliver VVC to a compatible external player. Analyzer indexes VVC pictures and AV2 temporal units, including AV2 in IVF and experimental MP4 files. VVC in MP4 and Matroska has track and sample information only. Neither codec has native playback. AV2 live delivery is unavailable. [Explore endpoints](https://yams.zhuwenq.cc/en/#protocols) · [Codec and protocol matrix (中文)](docs/reference.md#跨协议实时互转支持矩阵)
 
 ## How it fits together
 

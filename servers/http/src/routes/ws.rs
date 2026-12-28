@@ -528,7 +528,7 @@ async fn handle_webrtc_ws_cmd(
                     authorization,
                     decision: MutationDecision::default(),
                     if_match,
-                    payload: WebRtcPatchPayload::TrickleIceSdpFrag(sdp_frag),
+                    payload: WebRtcPatchPayload::WebSocketTrickle(sdp_frag),
                 })
                 .await
             {

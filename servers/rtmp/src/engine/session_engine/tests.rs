@@ -43,6 +43,24 @@ fn sample_vp8_keyframe(ts_ms: u64) -> MediaFrame {
     }
 }
 
+fn assert_vp8_start(frames: &[MediaFrame], dts_ns: u64) {
+    let [
+        MediaFrame::VideoConfig {
+            config,
+            timestamp_nano,
+            ..
+        },
+        key,
+    ] = frames
+    else {
+        panic!("expected VP8 configuration followed by a keyframe")
+    };
+    assert_eq!(config.dimensions(), Some((320, 240)));
+    assert_eq!(*timestamp_nano, dts_ns);
+    assert!(key.is_video_key_frame());
+    assert_eq!(key.get_decode_timestamp_ns(), dts_ns);
+}
+
 fn drive_simple_handshake(engine: &mut RtmpSessionEngine, now: Instant) -> BytesMut {
     let mut client_hs = BytesMut::new();
     C0S0Packet {
@@ -338,10 +356,20 @@ fn publish_rejects_distinct_tracks_in_one_tag_or_across_tags() {
         assert_eq!(report.frames()[0].operation(), "rtmp.demux");
         assert!(report.to_string().contains("stream_id=1"));
     }
-    let frames = decode(video(b"\x96\x01vp08\x07\x31\x00\x00\x01")).unwrap();
-    assert_eq!(frames.len(), 1);
-    assert_eq!(frames[0].video_layer(), None);
-    assert!(decode(video(b"\x96\x01vp08\x06\x31\x00\x00\x01")).is_err());
+    // The first inter frame claims ID 7 without delivering undecodable media.
+    let frames = decode(video(b"\xa6\x01vp08\x07\x31\x00\x00\x01")).unwrap();
+    assert!(frames.is_empty());
+    let error = decode(video(b"\xa6\x01vp08\x06\x31\x00\x00\x01")).unwrap_err();
+    assert!(matches!(
+        yams_diagnostics::find_source::<FlvAdapterError>(&error),
+        Some(FlvAdapterError::MultipleTracks("video"))
+    ));
+    let frames = decode(video(
+        b"\x96\x01vp08\x07\x10\x00\x00\x9d\x01\x2a\x40\x01\xf0\x00",
+    ))
+    .unwrap();
+    assert_vp8_start(&frames, 0);
+    assert!(frames.iter().all(|frame| frame.video_layer().is_none()));
     decode(audio(b"\x95\x00mp4a\x07\x11\x90")).unwrap();
     assert!(decode(audio(b"\x95\x00mp4a\x06\x12\x08")).is_err());
 }
@@ -490,7 +518,7 @@ fn aggregate_prefix_precedes_one_failure_and_any_later_input() {
     use yams_diagnostics::{DiagnosticReport, find_source};
 
     let now = Instant::now();
-    let valid = b"\x91vp08\x31\x00\x00\x01";
+    let valid = b"\x91vp08\x10\x00\x00\x9d\x01\x2a\x40\x01\xf0\x00";
     let sub_tag = |payload: &[u8], filtered| {
         let mut bytes = BytesMut::new();
         let mut writer = ByteWriter::new(&mut bytes);
@@ -553,8 +581,7 @@ fn aggregate_prefix_precedes_one_failure_and_any_later_input() {
                 else {
                     panic!("expected complete aggregate prefix")
                 };
-                assert_eq!(frames.len(), 1);
-                assert_eq!(frames[0].get_decode_timestamp_ns(), 500_000_000);
+                assert_vp8_start(&frames, 500_000_000);
                 assert!(engine.needs_step());
             }
             let remaining = engine.buffered_input();
@@ -589,8 +616,13 @@ fn aggregate_prefix_precedes_one_failure_and_any_later_input() {
             else {
                 panic!("expected next message without repeated prefix or error")
             };
-            assert_eq!(frames.len(), 1);
-            assert_eq!(frames[0].get_decode_timestamp_ns(), 700_000_000);
+            if with_prefix {
+                assert_eq!(frames.len(), 1);
+                assert!(frames[0].is_video_key_frame());
+                assert_eq!(frames[0].get_decode_timestamp_ns(), 700_000_000);
+            } else {
+                assert_vp8_start(&frames, 700_000_000);
+            }
             assert!(step(&mut engine).unwrap().is_none());
         }
     }
@@ -696,16 +728,18 @@ fn sans_io_publish_pipeline_and_aggregate_over_4_3_seconds_no_panic() {
     // Host approves publish
     engine.accept_publish(t0, &reply).unwrap();
 
-    // 3. Pipelined Aggregate message now demuxes cleanly into 2 VP8 frames at 10_000ms and 10_033ms!
+    // 3. The aggregate yields one VP8 configuration and two pictures.
     let ev3 = engine
         .step(t0, 200, &[0; 1528], &[0; 1528])
         .unwrap()
         .unwrap();
     match ev3 {
         RtmpEngineEvent::IngressMediaFrames(frames) => {
-            assert_eq!(frames.len(), 2);
-            assert_eq!(frames[0].get_presentation_timestamp_ns(), 10_000_000_000);
-            assert_eq!(frames[1].get_presentation_timestamp_ns(), 10_033_000_000);
+            assert_eq!(frames.len(), 3);
+            assert_vp8_start(&frames[..2], 10_000_000_000);
+            assert_eq!(frames[1].get_presentation_timestamp_ns(), 10_000_000_000);
+            assert!(frames[2].is_video_key_frame());
+            assert_eq!(frames[2].get_presentation_timestamp_ns(), 10_033_000_000);
         }
         other => panic!("expected IngressMediaFrames, got {other:?}"),
     }

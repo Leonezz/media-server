@@ -468,11 +468,14 @@ function closeCode(reason: unknown) {
   return cause instanceof MoqWireError ? cause.code : 0;
 }
 
+export function moqTransportIssue(): MediaIssue | undefined {
+  if (typeof globalThis.WebTransport !== 'function') return 'webTransportUnsupported';
+}
+
 async function connectMoqSession(httpBaseUrl: string, signal: AbortSignal, fail: Fail, incoming?: IncomingMedia) {
-  const WTCtor = (globalThis as unknown as { WebTransport?: WebTransportCtor }).WebTransport;
-  if (!WTCtor) {
-    throw new MediaFailure('webTransportUnsupported');
-  }
+  const issue = moqTransportIssue();
+  if (issue) throw new MediaFailure(issue);
+  const WTCtor = globalThis.WebTransport as unknown as WebTransportCtor;
 
   if (!validHttpBase(httpBaseUrl)) throw new MediaFailure('invalidHttpBase');
   const { targets, activeTargetId, managementToken } = useStudioStore.getState();

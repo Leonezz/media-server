@@ -6,7 +6,10 @@ use std::{
 
 use bytes::Bytes;
 use codec_common::{audio::AudioCodecCommon, video::VideoCodecCommon};
-use media_core::{MediaFrame, sample::SampleSource};
+use media_core::{
+    MediaFrame,
+    sample::{SamplePayload, SampleSource},
+};
 use mp4_formats::{
     boxes::{FileTypeBox, MovieBox},
     fourcc::FourCC,
@@ -25,8 +28,9 @@ use crate::{
 };
 
 mod tracks;
-use tracks::IndexedTracks;
-pub(crate) use tracks::{DemuxTracks, PendingFragment, SampleTrace, validate_cmaf_audio};
+pub(crate) use tracks::{
+    DemuxTracks, IndexedTracks, PendingFragment, SampleTrace, validate_segmented_audio,
+};
 pub use tracks::{
     DescriptionParameters, InbandConfigOutcome, InterpretedSample, ParameterChange,
     ParameterSnapshot, SampleInterpreter, SampleParameters, declared_duration,
@@ -86,6 +90,15 @@ pub struct Ac3BitrateCorrection {
     pub actual_bps: u32,
 }
 
+/// One candidate rejected during automatic selection. Only a stable diagnostic
+/// code is retained, never the sample, original error or key material.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct SkippedTrack {
+    pub track_id: u32,
+    pub kind: FragmentTrackKind,
+    pub reason: &'static str,
+}
+
 /// Summary metadata extracted from an opened MP4 / fMP4 source.
 #[derive(Debug, Clone)]
 pub struct Mp4FileInfo {
@@ -109,6 +122,8 @@ pub struct Mp4FileInfo {
     pub skipped_essential_groups: Vec<(u32, FourCC)>,
     /// Last committed change from nominal dac3 bitrate to sync-frame bitrate.
     pub last_ac3_correction: Option<Ac3BitrateCorrection>,
+    /// Each auto-selection rejection, including later mandatory fragment groups.
+    pub skipped_track_details: Vec<SkippedTrack>,
     declared_duration: bool,
 }
 
@@ -198,6 +213,80 @@ pub struct Mp4DemuxFrame {
     pub init_box: usize,
     pub media_box: Option<usize>,
     pub fragment_box: Option<usize>,
+}
+
+/// Decode bounds of the delivered A/V samples, including the last stts or
+/// trun duration. Movie presentation duration can include other tracks and
+/// edits, and need not describe the coded samples a publisher will repeat.
+#[derive(Default)]
+pub struct Mp4DecodeSpan {
+    last_ns: u64,
+    // Both endpoints are nanoseconds multiplied by their track timescale.
+    // Keep sub-ns remainders until computing a particular repeat offset.
+    first: Option<(u128, u32)>,
+    end: Option<(u128, u32)>,
+}
+
+impl Mp4DecodeSpan {
+    pub fn observe(&mut self, sample: &Mp4DemuxFrame) -> Mp4AdapterResult<()> {
+        if !matches!(
+            sample.frame,
+            MediaFrame::Video { .. } | MediaFrame::Audio { .. }
+        ) {
+            return Ok(());
+        }
+        let Some(SamplePayload::Data { clock, .. }) = sample.source.map(|s| s.payload) else {
+            return Err(Mp4AdapterError::InvalidSampleTable(
+                "missing decoded sample clock".into(),
+            ));
+        };
+        let dts = sample.frame.get_decode_timestamp_ns();
+        let scale = clock.timescale.get();
+        // Preserve edits and the common preroll shift already applied by
+        // the demuxer. Both stbl and trun truncate ticks at the ns boundary.
+        let start = u128::from(dts) * u128::from(scale)
+            + (u128::from(clock.dts) * 1_000_000_000) % u128::from(scale);
+        let end = start + u128::from(clock.duration) * 1_000_000_000;
+        if end > u128::from(u64::MAX) * u128::from(scale) {
+            return Err(Mp4AdapterError::InvalidSampleTable(
+                "sample decode end overflow".into(),
+            ));
+        }
+        if self
+            .first
+            .is_none_or(|(prev, rate)| start * u128::from(rate) < prev * u128::from(scale))
+        {
+            self.first = Some((start, scale));
+        }
+        self.last_ns = self.last_ns.max(dts);
+        if self
+            .end
+            .is_none_or(|(prev, rate)| end * u128::from(rate) > prev * u128::from(scale))
+        {
+            self.end = Some((end, scale));
+        }
+        Ok(())
+    }
+
+    /// Shift every selected track by the same amount, rounding once from
+    /// the original epoch even for long-running loops.
+    pub fn repeat_offset_ns(&self, repeats: u64) -> Mp4AdapterResult<u64> {
+        let invalid = || Mp4AdapterError::InvalidSampleTable("no advancing A/V decode span".into());
+        let (end, scale) = self.end.ok_or_else(invalid)?;
+        let scale = u128::from(scale);
+        if end / scale <= u128::from(self.last_ns) {
+            return Err(invalid());
+        }
+        let (first, first_scale) = self.first.ok_or_else(invalid)?;
+        // Each endpoint fits u64 ns and the product of the two u32
+        // timescales fits u64. Even mixed timescales remain exact in u128.
+        let span = end * u128::from(first_scale) - first * scale;
+        let scale = scale * u128::from(first_scale);
+        let repeats = u128::from(repeats);
+        let offset = (span / scale) * repeats + ((span % scale) * repeats + scale / 2) / scale;
+        u64::try_from(offset)
+            .map_err(|_| Mp4AdapterError::InvalidSampleTable("repeat offset overflow".into()))
+    }
 }
 
 /// Seekable ISO BMFF / MP4 & fMP4 demuxer emitting DTS-interleaved [`MediaFrame`]s.
@@ -431,20 +520,15 @@ impl<R: Read + Seek> Mp4Demuxer<R> {
             startup_frames,
             video_samples,
             audio_samples,
-        } = DemuxTracks::open_file(
+        } = DemuxTracks::open_indexed(
             &moov,
             &config,
             ftyp.map(|f| f.major_brand.to_string()),
             moov.has_mvex() || has_fragments,
-            file_len,
+            Some(file_len),
             |id, sample| {
-                // One MP3 or AC-3 access unit fits comfortably in this bound.
-                if sample.size > 4096 {
-                    return Err(Mp4AdapterError::InvalidSampleTable(
-                        "oversize self-describing audio sample".into(),
-                    ));
-                }
-                read_sample_bytes(&mut reader, &boxes, file_len, id, sample).map(|(raw, _)| raw)
+                read_sample_bytes(&mut reader, &boxes, file_len, id, sample)
+                    .map(|(raw, _)| Some(raw))
             },
         )?;
         tracks.bind_records(&moov, &payload, header_size);
@@ -545,15 +629,7 @@ impl<R: Read + Seek> Mp4Demuxer<R> {
                 self.audio_cursor += 1;
                 (FragmentTrackKind::Audio, sample)
             };
-            return self.read_sample(
-                FragmentSample {
-                    kind,
-                    sample,
-                    flags_explicit: true,
-                },
-                None,
-                false,
-            );
+            return self.read_sample(FragmentSample { kind, sample }, None, false);
         }
 
         // 2. Drain `moof` fragments (fMP4 or hybrid MP4).
@@ -642,9 +718,9 @@ impl<R: Read + Seek> Mp4Demuxer<R> {
         if self.current_fragment.is_some() {
             self.tracks
                 .record_sample(&mut self.file_info, fs, &mut self.diagnostics);
-        } else if matches!(fs.kind, FragmentTrackKind::Audio) {
+        } else {
             self.tracks
-                .record_audio_correction(&mut self.file_info, &mut self.diagnostics);
+                .confirm_audio_info(&mut self.file_info, fs, &mut self.diagnostics);
         }
         let (config_source, source) = self.tracks.sources(fs, loc.start);
         let located = |frame, source| Mp4DemuxFrame {

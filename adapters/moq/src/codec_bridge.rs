@@ -85,7 +85,7 @@ fn live_media(name: &str, codec: WebCodecsCodec, bitrate: u64) -> MsfTrack {
     let mut track = MsfTrack::new(name, MsfPackaging::Loc, true);
     track.codec = Some(codec);
     track.bitrate = Some(bitrate);
-    track.render_group = Some(1);
+    track.render_group = Some(1.into());
     track.timescale = Some(moq_formats::loc::LOC_MICROSECOND_TIMESCALE);
     track.packaging_metadata = Some(MsfStreamMapping::Group.metadata().into());
     track
@@ -131,14 +131,14 @@ pub fn build_video_msf_track(
         ),
         VideoConfig::Vp8(vp8) => (
             WebCodecsCodec::Vp8,
-            (vp8.vpcc != VpCodecConfigurationRecord::vp8_default())
-                .then(|| vp8.vpcc.into_full_box().encode_to_bytes())
-                .transpose()?,
+            // Even the default-looking level can be explicit. Omitting it
+            // lets a receiver derive a different one from the dimensions.
+            Some(vp8.vpcc.encode_vpcc(VpCodec::Vp8)?),
             vp8.width.zip(vp8.height),
         ),
         VideoConfig::Vp9(vp9) => (
             WebCodecsCodec::Vp09(Vp09CodecStringParams::from(vp9.vpcc)),
-            Some(vp9.vpcc.into_full_box().encode_to_bytes()?),
+            Some(vp9.vpcc.encode_vpcc(VpCodec::Vp9)?),
             vp9.width.zip(vp9.height),
         ),
     };
@@ -181,7 +181,11 @@ pub fn build_audio_msf_track(
     bitrate: Option<u64>,
 ) -> MoqAdapterResult<(MsfTrack, Option<Bytes>)> {
     let (codec, extra) = match cfg {
-        AudioConfig::Mp3(_) | AudioConfig::Ac3(_) | AudioConfig::G711(_) | AudioConfig::G722(_) => {
+        AudioConfig::Mp3(_)
+        | AudioConfig::Ac3(_)
+        | AudioConfig::Eac3(_)
+        | AudioConfig::G711(_)
+        | AudioConfig::G722(_) => {
             return Err(MoqAdapterError::UnsupportedAudioCodec);
         }
         AudioConfig::AAC(asc) => {

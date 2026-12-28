@@ -72,18 +72,57 @@ pub(super) async fn negotiation() {
 
     let etag = extract_header(&headers, "etag").expect("ETag header present");
 
-    // 4. PATCH Trickle ICE returns 204 No Content; unsupported Content-Type returns 415;
-    //    ICE Restart enforces 428 / 412 / 200 OK with rotated ETag.
+    // RFC 9725 §4.3.1–3. Trickle targets one generation. A restart targets
+    // the resource itself and must work even across a generation change.
+    assert!(etag.starts_with('"') && etag.ends_with('"') && etag.len() > 2);
+    let mime = Some("application/trickle-ice-sdpfrag");
     let trickle_frag = "m=video 9 UDP/TLS/RTP/SAVPF 102\r\na=mid:0\r\na=candidate:1 1 udp 2130706431 127.0.0.1 54321 typ host\r\n";
-    let (status, _, _) = send_http_request(
-        http_port,
-        "PATCH",
-        &location,
-        Some("application/trickle-ice-sdpfrag"),
-        trickle_frag,
-    )
-    .await;
-    assert_eq!(status, 204);
+    let patch = async |condition: Option<&str>, fragment: &str| {
+        let header = condition.map(|value| ("If-Match", value));
+        send_http_request_with_headers(
+            http_port,
+            "PATCH",
+            &location,
+            mime,
+            header.as_slice(),
+            fragment,
+        )
+        .await
+    };
+    assert_eq!(patch(None, trickle_frag).await.0, 428);
+    let weak = format!("W/{etag}");
+    for invalid in ["*", "\"*\"", "\"stale\"", &weak, etag.trim_matches('"')] {
+        assert_eq!(patch(Some(invalid), trickle_frag).await.0, 412);
+    }
+    let check_trickle = async |current: &str| {
+        let (status, headers, body) = patch(Some(current), trickle_frag).await;
+        assert_eq!(status, 204);
+        assert!(body.is_empty());
+        assert!(extract_header(&headers, "etag").is_none());
+    };
+    check_trickle(&etag).await;
+
+    // RFC 9110 §§5.2, 13.1.1. Multiple field lines have the same
+    // semantics as an ordered list, including commas inside opaque tags.
+    for (left, right, expected) in [
+        ("\"old,generation\"", etag.as_str(), 204),
+        (etag.as_str(), weak.as_str(), 204),
+        ("\"old,generation\"", weak.as_str(), 412),
+        ("*", etag.as_str(), 412),
+    ] {
+        let combined = format!("{left}, {right}");
+        assert_eq!(patch(Some(&combined), trickle_frag).await.0, expected);
+        let (status, _, _) = send_http_request_with_headers(
+            http_port,
+            "PATCH",
+            &location,
+            mime,
+            &[("If-Match", left), ("If-Match", right)],
+            trickle_frag,
+        )
+        .await;
+        assert_eq!(status, expected);
+    }
 
     let (status, _, _) = send_http_request(
         http_port,
@@ -95,40 +134,14 @@ pub(super) async fn negotiation() {
     .await;
     assert_eq!(status, 415);
 
-    let restart_frag = "a=ice-ufrag:newRemUfrag\r\na=ice-pwd:newRemPassword123456789012\r\nm=video 9 UDP/TLS/RTP/SAVPF 102\r\na=mid:0\r\n";
-    // Missing If-Match -> 428 Precondition Required
-    let (status, _, _) = send_http_request(
-        http_port,
-        "PATCH",
-        &location,
-        Some("application/trickle-ice-sdpfrag"),
-        restart_frag,
-    )
-    .await;
-    assert_eq!(status, 428);
-
-    // Wildcard If-Match: * -> 412 Precondition Failed
-    let (status, _, _) = send_http_request_with_headers(
-        http_port,
-        "PATCH",
-        &location,
-        Some("application/trickle-ice-sdpfrag"),
-        &[("If-Match", "*")],
-        restart_frag,
-    )
-    .await;
-    assert_eq!(status, 412);
-
-    // Matching If-Match -> 200 OK + new ETag
-    let (status, restart_headers, restart_body) = send_http_request_with_headers(
-        http_port,
-        "PATCH",
-        &location,
-        Some("application/trickle-ice-sdpfrag"),
-        &[("If-Match", &etag)],
-        restart_frag,
-    )
-    .await;
+    let restart_frag = "m=video 9 UDP/TLS/RTP/SAVPF 102\r\na=mid:0\r\na=ice-ufrag:newRemUfrag\r\na=ice-pwd:newRemPassword123456789012\r\n";
+    assert_eq!(patch(None, restart_frag).await.0, 428);
+    for invalid in ["\"*\"", "\"stale\"", &weak] {
+        assert_eq!(patch(Some(invalid), restart_frag).await.0, 412);
+    }
+    // Failed PATCHes must leave the original generation usable.
+    check_trickle(&etag).await;
+    let (status, restart_headers, restart_body) = patch(Some("*"), restart_frag).await;
     assert_eq!(status, 200);
     assert!(restart_body.contains("a=ice-ufrag:"));
     assert!(
@@ -136,7 +149,13 @@ pub(super) async fn negotiation() {
             .to_ascii_lowercase()
             .contains("content-type: application/trickle-ice-sdpfrag")
     );
-    assert!(!restart_headers.contains(&etag));
+    assert!(restart_body.lines().any(|line| line == "a=ice-lite"));
+    assert!(restart_body.lines().any(|line| line == "a=mid:0"));
+    let rotated = extract_header(&restart_headers, "etag").unwrap();
+    assert!(rotated.starts_with('"') && rotated.ends_with('"') && rotated.len() > 2);
+    assert!(rotated != etag);
+    assert_eq!(patch(Some(&etag), trickle_frag).await.0, 412);
+    check_trickle(&rotated).await;
 
     // 5. DELETE removes session, second DELETE returns 404
     let (status, _, _) = send_http_request(http_port, "DELETE", &location, None, "").await;
@@ -538,7 +557,7 @@ async fn public_whep_control_is_bound_to_the_issued_resource_and_ends_with_it() 
                 "PATCH",
                 &first,
                 mime,
-                &[("Authorization", token)],
+                &[("Authorization", token), ("If-Match", &etag)],
                 fragment
             )
             .await
@@ -546,14 +565,14 @@ async fn public_whep_control_is_bound_to_the_issued_resource_and_ends_with_it() 
             expected
         );
     }
-    let restart = "a=ice-ufrag:newRemUfrag\r\na=ice-pwd:newRemPassword123456789012\r\nm=video 9 UDP/TLS/RTP/SAVPF 102\r\na=mid:0\r\n";
+    let restart = "m=video 9 UDP/TLS/RTP/SAVPF 102\r\na=mid:0\r\na=ice-ufrag:newRemUfrag\r\na=ice-pwd:newRemPassword123456789012\r\n";
     assert_eq!(
         send_http_request_with_headers(
             port,
             "PATCH",
             &first,
             mime,
-            &[headers[0], ("If-Match", &etag)],
+            &[headers[0], ("If-Match", "*")],
             restart
         )
         .await

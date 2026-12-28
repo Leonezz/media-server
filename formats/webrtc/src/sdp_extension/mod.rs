@@ -1,6 +1,5 @@
 pub mod rfc4585;
 pub mod rfc5576;
-pub mod rfc5761;
 pub mod rfc8122;
 pub mod rfc8285;
 pub mod rfc8445;
@@ -12,6 +11,17 @@ pub mod rfc8851;
 pub mod rfc8853;
 
 use sdp_formats::attributes::extension::{attribute_value, required_token};
+
+fn identifier_value<'a>(
+    attr: &'a sdp_formats::attributes::SDPAttribute,
+    name: &'static str,
+) -> Result<&'a str, sdp_formats::errors::SDPError> {
+    let value = attribute_value(attr, name)?.trim();
+    if value.is_empty() {
+        return Err(sdp_formats::errors::SDPError::MissingAttributeValue(name));
+    }
+    Ok(value)
+}
 
 #[cfg(test)]
 mod tests {
@@ -25,7 +35,6 @@ mod tests {
     use super::{
         rfc4585::RtcpFb,
         rfc5576::{Ssrc, SsrcGroup},
-        rfc5761::RtcpMux,
         rfc8122::{Fingerprint, Setup, SetupRole},
         rfc8285::ExtMap,
         rfc8445::{
@@ -37,7 +46,9 @@ mod tests {
         rfc8853::Simulcast,
     };
     use sdp_formats::{
-        attributes::{SDPAttribute, SDPTrivialAttribute, extension::SdpAttributeExtension},
+        attributes::{
+            SDPAttribute, SDPTrivialAttribute, extension::SdpAttributeExtension, rtcp::RtcpMux,
+        },
         errors::SDPError,
         session::{SDPAttrManager, Sdp},
     };
@@ -233,6 +244,21 @@ mod tests {
             assert!(matches!(error, SDPError::InvalidAttributeExtension(name) if name == field));
             assert!(!format!("{error:?} {error}").contains("PRIVATE"));
         }
+    }
+
+    #[test]
+    fn whitespace_is_not_an_ice_or_media_identifier() {
+        fn check<T: SdpAttributeExtension>() {
+            for raw in ["", " ", "\t"] {
+                assert!(matches!(
+                    T::try_from_attr(&attribute::<T>(raw)),
+                    Err(SDPError::MissingAttributeValue(_))
+                ));
+            }
+        }
+        check::<Mid>();
+        check::<IceUfrag>();
+        check::<IcePwd>();
     }
 
     #[test]

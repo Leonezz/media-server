@@ -278,10 +278,10 @@ fn transport_disclosure_resolves_partial_packet_rows_and_preserves_the_chunk_on_
             chunk_number: Some(1),
             bytes: bytes.into(),
             data_range: start..end,
-            media: Some(analyzer_core::WireMediaMapping {
+            media: vec![analyzer_core::WireMediaMapping {
                 wire_start: end - media.len(),
                 source: media,
-            }),
+            }],
         }),
     });
     let (mut engine, _) = WorkspaceEngine::new(vec![("demo".into(), None, session)]);

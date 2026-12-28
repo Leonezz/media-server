@@ -29,8 +29,8 @@ pub enum ObservabilityError {
     CpuUsage,
     #[error("CPU sampler lock poisoned")]
     CpuSamplerPoisoned,
-    #[error("CPU profiling is disabled")]
-    ProfilingDisabled,
+    #[error("{0}")]
+    ProfilingUnavailable(crate::cpu::CpuProfilingUnavailable),
     #[error("another cpu profile capture is already in progress")]
     ProfilingBusy,
     #[context]
@@ -62,7 +62,10 @@ impl Diagnostic for ObservabilityError {
             Self::OtlpShutdown(source) => source.diagnostic_or("otlp.shutdown"),
             Self::CpuUsage(source) => source.diagnostic_or("cpu.read"),
             Self::CpuSamplerPoisoned => reason!("cpu.poisoned"),
-            Self::ProfilingDisabled => reason!("profile.disabled"),
+            Self::ProfilingUnavailable(
+                crate::cpu::CpuProfilingUnavailable::UnsupportedPlatform,
+            ) => reason!("profile.unsupported_platform"),
+            Self::ProfilingUnavailable(_) => reason!("profile.disabled"),
             Self::ProfilingBusy => reason!("profile.busy"),
             Self::ProfileStart(source) => source.diagnostic_or("profile.start"),
             Self::ProfileReport(source) => source.diagnostic_or("profile.report"),
@@ -73,7 +76,7 @@ impl Diagnostic for ObservabilityError {
     }
 }
 
-#[cfg(feature = "cpu-profiling")]
+#[cfg(all(unix, feature = "cpu-profiling"))]
 pub(crate) fn worker_reason(error: &tokio::task::JoinError) -> Reason {
     if error.is_cancelled() {
         reason!("task.cancelled")

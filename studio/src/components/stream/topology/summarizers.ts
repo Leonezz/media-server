@@ -1,6 +1,6 @@
 import { formatBytes, formatKbps } from '../../../lib/utils.ts';
 import { isPackager } from '../../../domains/association.ts';
-import { deliveryFailures, flvAudioHeader, projectNode, transportSummary } from '../../../domains/telemetry.ts';
+import { deliveryFailures, flvAudioHeader, packagerProfile, projectNode, transportSummary } from '../../../domains/telemetry.ts';
 import type {
   CmafIngestSessionSnapshot,
   CmafPackagerSnapshot,
@@ -142,9 +142,9 @@ export function summarizePublisher(
 
 export function summarizeWindow(node: NodeReport, sub?: SubscriberEndpointSnapshot): DownstreamSummary {
   const w = node.snapshot as CmafPackagerSnapshot;
-  const { hls, dash } = w.delivery;
+  const { label, part, outputs } = packagerProfile(w);
   const failed = w.failed || (sub?.send_failures ?? 0) > 0;
-  const hasErrors = [hls, dash].some((d) => d.request_errors > 0 || deliveryFailures(d) > 0);
+  const hasErrors = outputs.some(({ data }) => data.request_errors > 0 || deliveryFailures(data) > 0);
   const state = w.failed ? `失败 · ${w.failure_reason ?? '打包错误'}`
     : w.closed ? '已关闭' : w.ended ? '已结束' : w.init_ready ? '初始化完成' : '等待初始化';
   const cells: MetricCell[] = [
@@ -152,22 +152,22 @@ export function summarizeWindow(node: NodeReport, sub?: SubscriberEndpointSnapsh
       label: '窗口范围 (MSN) / 当前序号',
       value: `${w.first_msn ?? '–'}…${w.latest_msn ?? '–'} / ${w.current_msn}`,
     },
-    { label: '已生成分片 / 部分分片', value: `${w.segments_produced} / ${w.parts_produced}` },
+    part ? { label: `已生成分片 / ${part}`, value: `${w.segments_produced} / ${w.parts_produced}` }
+      : { label: '已生成分片', value: String(w.segments_produced) },
   ];
-  for (const protocol of ['hls', 'dash'] as const) {
-    const delivery = w.delivery[protocol];
+  for (const { label, data: delivery } of outputs) {
     const errors = deliveryFailures(delivery);
     cells.push({
-      label: `${protocol.toUpperCase()} 请求 / 正文速率`,
+      label: `${label} 请求 / 正文速率`,
       value: `${delivery.requests} · ${formatKbps(delivery.body_kbps)}`,
       tone: errors || delivery.request_errors ? 'warn' : 'default',
     });
   }
   return {
-    badge: 'CMAF 打包窗口',
+    badge: `${label} 打包窗口`,
     subtitle: `${state} · 轨道 ${w.tracks} · 层 ${w.selected_layer ?? w.layer ?? '自动'}`,
     cells,
-    footerLeft: `产量 ${formatBytes(w.bytes_produced)} · 正文失败 HLS ${deliveryFailures(hls)} / DASH ${deliveryFailures(dash)}`,
+    footerLeft: `产量 ${formatBytes(w.bytes_produced)} · 正文失败 ${outputs.map(o => `${o.label} ${deliveryFailures(o.data)}`).join(' / ')}`,
     footerRight: sub ? `队列 ${sub.queue_backlog ?? '–'}/${sub.queue_capacity ?? '–'}` : '未绑定订阅',
     status: failed ? 'err' : w.closed || w.ended ? 'closed'
       : !w.init_ready || hasErrors ? 'warn' : 'ok',
@@ -198,7 +198,7 @@ export function summarizePlaySession(
   if (isPackager(sub)) {
     if (node) return summarizeWindow(node, sub);
     return {
-      badge: 'CMAF 打包窗口',
+      badge: '分片打包窗口',
       subtitle: '未取得窗口快照',
       cells: [{ label: '打包输入队列', value: qStr, tone: qTone }],
       footerLeft: firstStr,

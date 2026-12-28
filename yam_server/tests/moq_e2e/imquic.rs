@@ -10,7 +10,7 @@ use std::{
     time::Duration,
 };
 
-use super::{assert_video_fetch, tapped_media};
+use super::{VideoFetch, assert_video_fetch, tapped_media};
 use base64::{Engine, engine::general_purpose::STANDARD};
 use client_utils::{
     sink::{ClientControl, SessionOptions},
@@ -312,7 +312,7 @@ pub(super) async fn run() {
         complete_loc_payloads(&received_log()).count() >= count(history)
     })
     .await;
-    assert_video_fetch(config.clone(), &url, &sent, 3).await;
+    assert_video_fetch(config.clone(), &url, &sent, VideoFetch::OpenPrefix(3)).await;
 
     // A second, late subscriber must finish the three independent fills
     // before the first live sample arrives. Do not use a timed startup guess.

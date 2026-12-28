@@ -5,9 +5,10 @@ import type {
 import { HTTP_PLAYBACK } from '@/core/media/media-request';
 import { LatencyCard, StallBar } from '@/components/shared/TelemetryWidgets';
 import { cn, formatBytes, formatKbps } from '@/lib/utils';
-import { deliveryFailures } from './telemetry';
+import { deliveryFailures, packagerProfile } from './telemetry';
 
-const outputKeys = Object.keys(HTTP_PLAYBACK) as (keyof HttpOutputs)[];
+// HTTP delivery counters aggregate all packaging profiles of each protocol.
+const outputKeys = ['httpflv', 'httpfmp4', 'hls', 'dash'] as const satisfies readonly (keyof HttpOutputs)[];
 
 function Facts({ rows }: { rows: [string, string | number | undefined][] }) {
   return (
@@ -118,6 +119,8 @@ export function HttpFmp4SessionInspector({ report }: { report: NodeReport<HttpFm
 
 export function CmafPackagerInspector({ report }: { report: NodeReport<CmafPackagerSnapshot> }) {
   const s = report.snapshot;
+  const { label, part, outputs } = packagerProfile(s);
+  const transport = s.segment_format === 'mpegts';
   const state = s.failed ? '失败' : s.closed ? '已回收' : s.ended ? '源已结束，保留窗口'
     : s.init_ready ? '封装中' : '等待初始化';
   const range = s.first_msn !== undefined && s.latest_msn !== undefined
@@ -125,19 +128,19 @@ export function CmafPackagerInspector({ report }: { report: NodeReport<CmafPacka
   return (
     <div className="min-w-0 space-y-3 text-xs">
       <div className="flex flex-wrap items-center justify-between gap-1">
-        <h3 className="font-medium text-zinc-100">共享分片窗口</h3>
+        <h3 className="font-medium text-zinc-100">{label} 分片窗口</h3>
         <span className={s.failed ? 'text-rose-300' : 'text-zinc-300'}>{state} {s.failure_reason}</span>
       </div>
       <Facts rows={[
         ['可用分片序号', range], ['当前分片', s.current_msn],
-        ['最新部分分片', s.latest_part ? s.latest_part.msn + ' / ' + s.latest_part.part_index : undefined],
-        ['生成分片', s.segments_produced], ['生成部分分片', s.parts_produced],
-        ['封装产量', formatBytes(s.bytes_produced)], ['初始化段', s.init_ready ? '就绪' : '未就绪'],
+        [`最新${part ?? '部分分片'}`, !part ? '不适用' : s.latest_part ? s.latest_part.msn + ' / ' + s.latest_part.part_index : undefined],
+        ['生成分片', s.segments_produced], [`生成${part ?? '部分分片'}`, part ? s.parts_produced : '不适用'],
+        ['封装产量', formatBytes(s.bytes_produced)], [transport ? '段内 PAT / PMT' : '初始化段', s.init_ready ? '就绪' : '未就绪'],
         ['选层', s.selected_layer ?? s.layer ?? '自动'], ['选轨', s.tracks],
         ['窗口实例', s.instance_id], ['发布代次', s.publication_id], ['内部订阅', s.subscribe_id],
       ]} />
       <h3 className="font-medium text-zinc-100">窗口资源交付</h3>
-      <DeliveryTable outputs={s.delivery} windowOnly />
+      <DeliveryTable outputs={Object.fromEntries(outputs.map(o => [o.protocol, o.data]))} windowOnly />
     </div>
   );
 }

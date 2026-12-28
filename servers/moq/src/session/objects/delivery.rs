@@ -250,10 +250,10 @@ impl Session {
         ControlFlow::Continue(())
     }
 
-    fn retired(&mut self, id: RequestId) {
+    fn retired(&mut self, id: RequestId, code: Done) {
         self.readers.remove(&id);
         self.publishers.remove(&id);
-        self.submit(Command::Retired(id), size_of::<Command>());
+        self.submit(Command::Retired(id, code), size_of::<Command>());
     }
 
     // No grant may outlive a blocked connection's queue. End a discovery
@@ -267,26 +267,26 @@ impl Session {
             Action::Skipped(..) => {}
             Action::Announce(id, ..) => {
                 engine.finish_discovery(id);
-                self.retired(id);
+                self.retired(id, Done::ExpiredAuthToken);
             }
             Action::Discovery(id, Some(update)) => {
                 engine.reject_discovery_update(id, update, Code::ExpiredAuthToken);
-                self.retired(id);
+                self.retired(id, Done::ExpiredAuthToken);
             }
             Action::UpstreamUpdate(id, _) => {
                 engine.cancel_upstream(id, Reset::Cancelled);
-                self.retired(id);
+                self.retired(id, Done::ExpiredAuthToken);
             }
             Action::Update(id, update, _) => {
                 engine.reject_update(id, update, Code::ExpiredAuthToken);
-                self.retired(id);
+                self.retired(id, Done::ExpiredAuthToken);
             }
             Action::Subscribe(id, ..)
             | Action::Namespace(id)
             | Action::Publish(id, ..)
             | Action::Discovery(id, None) => {
                 engine.reject_request(id, Code::ExpiredAuthToken, "grant expired");
-                self.retired(id);
+                self.retired(id, Done::ExpiredAuthToken);
             }
             _ => self.stop.cancel(),
         }
@@ -314,17 +314,17 @@ impl Session {
                         self.publishers.insert(id);
                         self.submit(Command::Confirmed(id), size_of::<Command>());
                     } else {
-                        self.retired(id);
+                        self.retired(id, Done::InternalError);
                     }
                 } else {
-                    self.retired(id);
+                    self.retired(id, Done::InternalError);
                 }
             }
             Action::Subscribe(id, name, largest, properties) => {
                 if let Some(alias) = engine.accept_subscribe(id, &name, largest, properties) {
                     self.readers.insert(id, alias);
                 } else {
-                    self.retired(id);
+                    self.retired(id, Done::InternalError);
                 }
             }
             Action::UpstreamUpdate(id, change) => {
@@ -338,7 +338,7 @@ impl Session {
                     );
                 } else {
                     engine.cancel_upstream(id, Reset::Cancelled);
-                    self.retired(id);
+                    self.retired(id, Done::InternalError);
                 }
             }
             Action::Update(id, update, largest) => engine.accept_update(id, update, largest),
@@ -355,7 +355,7 @@ impl Session {
                     None => engine.accept_discovery(id),
                 };
                 if !accepted {
-                    self.retired(id);
+                    self.retired(id, Done::InternalError);
                 }
             }
             Action::Announce(id, namespace, present) => {
@@ -366,7 +366,7 @@ impl Session {
                 };
                 if !sent {
                     engine.finish_discovery(id);
-                    self.retired(id);
+                    self.retired(id, Done::InternalError);
                 }
             }
             Action::Skipped(id, track) => {
@@ -387,7 +387,7 @@ impl Session {
                 };
                 if let Some(code) = failure {
                     engine.finish_subscription(id, code);
-                    self.retired(id);
+                    self.retired(id, code);
                 }
             }
             Action::Live(id, Live::Boundary((group_id, subgroup_id), deadline, reset)) => {

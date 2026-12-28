@@ -158,9 +158,10 @@
       "options": { "legend": { "displayMode": "list", "placement": "bottom" } },
       "targets": [
         {"expr": "8 * rate(yams_cmaf_ingest_bytes_total[1m])", "legendFormat": "输入", "refId": "A"},
-        {"expr": "8 * rate(yams_cmaf_produced_bytes_total[1m])", "legendFormat": "封装产量", "refId": "B"}
+        {"expr": "8 * rate(yams_cmaf_produced_bytes_total[1m])", "legendFormat": "CMAF 封装产量", "refId": "B"},
+        {"expr": "8 * rate(yams_hls_ts_produced_bytes_total[1m])", "legendFormat": "HLS-TS 封装产量", "refId": "C"}
       ],
-      "title": "CMAF 输入与封装产量",
+      "title": "CMAF 输入与各格式封装产量",
       "type": "timeseries"
     },
     {
@@ -170,10 +171,11 @@
       "id": 11,
       "options": { "legend": { "displayMode": "list", "placement": "bottom" } },
       "targets": [
-        {"expr": "rate(yams_cmaf_segments_total[1m])", "legendFormat": "Segment", "refId": "A"},
-        {"expr": "rate(yams_cmaf_parts_total[1m])", "legendFormat": "Part", "refId": "B"}
+        {"expr": "rate(yams_cmaf_segments_total[1m])", "legendFormat": "CMAF Segment", "refId": "A"},
+        {"expr": "rate(yams_cmaf_parts_total[1m])", "legendFormat": "CMAF Part", "refId": "B"},
+        {"expr": "rate(yams_hls_ts_segments_total[1m])", "legendFormat": "HLS-TS Segment", "refId": "C"}
       ],
-      "title": "CMAF 分片生成速率",
+      "title": "分片生成速率",
       "type": "timeseries"
     },
     {
@@ -197,7 +199,7 @@
       "targets": [
         {"expr": "yams_sessions_active{protocol=\"cmaf_packager\",role=\"package\"}", "legendFormat": "打包器", "refId": "A"}
       ],
-      "title": "共享 CMAF 打包器",
+      "title": "共享分片打包器",
       "type": "timeseries"
     }
   ],

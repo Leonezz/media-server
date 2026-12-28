@@ -2,6 +2,7 @@
 
 pub mod engine;
 pub mod errors;
+mod simple;
 pub mod url;
 
 pub use engine::{
@@ -9,10 +10,16 @@ pub use engine::{
     rtp_timestamp_90khz,
 };
 pub use errors::{RistProtoError, RistProtoResult};
+pub use simple::{
+    SimpleRtcpRoutes, SimpleSenderReport, simple_receiver_media, valid_initial_simple_media,
+};
 pub use url::{
     DEFAULT_RIST_BUFFER_MS, DEFAULT_RIST_VIRT_DST_PORT, RistProfile, RistRole, RistTargetUrl,
     normalize_rist_url,
 };
+
+#[cfg(test)]
+mod nack_tests;
 
 #[cfg(test)]
 mod tests {
@@ -26,11 +33,105 @@ mod tests {
     use super::*;
 
     #[test]
+    fn periodic_rtcp_uses_the_simple_profile_deadline_even_with_continuous_media() {
+        let start = Instant::now();
+        let tick = Duration::from_millis(100);
+        for profile in [RistProfile::Simple, RistProfile::Main] {
+            let mut tx =
+                RistSessionEngine::new(RistSessionConfig::new(profile, 0x1234_0000), 12, start);
+            let is_control = |actions: &[RistAction]| {
+                let raw = match (profile, actions) {
+                    (RistProfile::Simple, [RistAction::SendRtcp(raw)]) => raw.clone(),
+                    (RistProfile::Main, [RistAction::SendGre(raw)]) => {
+                        rist_formats::GrePacket::decode_exact(raw.clone())
+                            .unwrap()
+                            .split_reduced_overhead()
+                            .unwrap()
+                            .2
+                    }
+                    _ => panic!("expected one compound RTCP packet"),
+                };
+                rtp_formats::rtcp::compound_packet::RtcpCompoundPacket::decode_exact_with_mode(
+                    raw,
+                    rtp_formats::rtcp::compound_packet::RtcpValidationMode::Compound,
+                )
+                .unwrap();
+            };
+            let initial = tx
+                .send_ts_payload(Bytes::from_static(b"ts"), 0, start)
+                .unwrap();
+            assert_eq!(initial.len(), 2);
+            is_control(&initial[..1]);
+            for cycle in 1..=4 {
+                let due = start + tick * cycle;
+                let before = due - Duration::from_millis(1);
+                if cycle % 2 != 0 {
+                    let sent = tx
+                        .send_ts_payload(Bytes::from_static(b"ts"), 90, before)
+                        .unwrap();
+                    assert_eq!(sent.len(), 1);
+                }
+                assert_eq!(tx.next_deadline(before), due);
+                assert!(tx.poll(before).unwrap().is_empty());
+                is_control(&tx.poll(due).unwrap());
+                assert!(tx.poll(due).unwrap().is_empty());
+            }
+        }
+    }
+
+    #[test]
+    fn periodic_rtcp_counts_echo_replies_and_nacks_as_compound_reports() {
+        let start = Instant::now();
+        let tick = Duration::from_millis(100);
+        let simple = |ssrc| {
+            RistSessionEngine::new(RistSessionConfig::new(RistProfile::Simple, ssrc), 1, start)
+        };
+        let mut tx = simple(0x1234_0000);
+        let mut rx = simple(0x5678_0000);
+        let RistAction::SendRtcp(request) = tx.build_echo_challenge([6; 8]).unwrap() else {
+            panic!("missing RTCP request");
+        };
+        let now = start + tick;
+        let reply = rx.on_rtcp_datagram(request, now).unwrap();
+        assert!(matches!(reply.as_slice(), [RistAction::SendRtcp(_)]));
+        assert_eq!(rx.next_deadline(now), now + tick);
+        assert!(rx.poll(now).unwrap().is_empty());
+
+        // A gap detected at the periodic deadline already generates a complete
+        // RR/SDES/NACK. Only the separate loss retry timer should remain due.
+        let now = now + tick;
+        for index in 0..=2 {
+            let mut actions = tx
+                .send_ts_payload(Bytes::from_static(b"ts"), 90 * index, now)
+                .unwrap();
+            let RistAction::SendRtp(raw) = actions.pop().unwrap() else {
+                panic!("missing RTP");
+            };
+            if index != 1 {
+                let actions = rx.on_rtp_datagram(raw, now).unwrap();
+                if index == 2 {
+                    assert!(matches!(actions.as_slice(), [RistAction::SendRtcp(_)]));
+                }
+            }
+        }
+        assert!(rx.poll(now).unwrap().is_empty());
+        assert_eq!(rx.next_deadline(now), now + Duration::from_millis(25));
+        let retried = rx.poll(now + tick).unwrap();
+        assert!(matches!(retried.as_slice(), [RistAction::SendRtcp(_)]));
+    }
+
+    #[test]
     fn rist_url_parses_profiles_and_fails_closed_on_encryption() {
         assert_eq!(
             RistTargetUrl::parse("rist://[::1]:9000").unwrap().host,
-            "::1"
+            ::url::Host::<String>::Ipv6(std::net::Ipv6Addr::LOCALHOST)
         );
+        let v6 = RistTargetUrl::parse("rist://@[::1]:1968?profile=1").unwrap();
+        assert_eq!(
+            v6.host,
+            ::url::Host::<String>::Ipv6(std::net::Ipv6Addr::LOCALHOST)
+        );
+        assert_eq!(v6.role, RistRole::Listener);
         let simple =
             RistTargetUrl::parse("rist://127.0.0.1:5000/live/cam?buffer=150&cname=tx").unwrap();
         assert_eq!(simple.profile, RistProfile::Simple);
@@ -239,7 +340,6 @@ mod tests {
         rr.sender_ssrc = 0x9999_0000;
         rr.encode(&mut w).unwrap();
         RistRangeNack {
-            sender_ssrc: 0x9999_0000,
             media_ssrc: original_ssrc(0x4444_0000),
             ranges: vec![RistSeqRange {
                 start: 50,
@@ -278,7 +378,6 @@ mod tests {
         // Mismatched media_ssrc must retransmit 0 packets.
         let mut bad_ssrc = BytesMut::new();
         RistRangeNack {
-            sender_ssrc: 0x9999_0000,
             media_ssrc: 0xDEAD_BEE0,
             ranges: vec![RistSeqRange {
                 start: 0,
@@ -293,10 +392,9 @@ mod tests {
                 .is_empty()
         );
 
-        // Huge overlapping ranges (256 * 65536 = 16M seqs if materialized!) must cap at 256 unique.
+        // Even a full packet of overlapping 65536-packet ranges must cap at 256 unique repairs.
         let mut huge = BytesMut::new();
         RistRangeNack {
-            sender_ssrc: 0x9999_0000,
             media_ssrc: original_ssrc(0x2222_0000),
             ranges: vec![
                 RistSeqRange {
@@ -330,7 +428,7 @@ mod tests {
         assert!(rx.on_rtp_datagram(rbuf.freeze(), t0).is_err());
 
         // Idle next_deadline skips 25ms NACK timer when no gaps exist.
-        assert!(rx.next_deadline(t0) >= t0 + Duration::from_millis(200));
+        assert_eq!(rx.next_deadline(t0), t0 + Duration::from_millis(100));
 
         // Wraparound across 65535 -> 0 merges into one contiguous Range NACK.
         let mut rx_wrap = RistSessionEngine::new(
@@ -378,9 +476,8 @@ mod tests {
                 _ => None,
             })
             .expect("expected APP packet");
-        assert_eq!(app.payload.len(), 8); // 4B media_ssrc + 1x 4B range
-        assert_eq!(u16::from_be_bytes([app.payload[4], app.payload[5]]), 65534);
-        assert_eq!(u16::from_be_bytes([app.payload[6], app.payload[7]]), 3);
+        assert_eq!(app.ssrc, 0x1000_0000);
+        assert_eq!(&app.payload[..], &[0xff, 0xfe, 0x00, 0x03]);
 
         // SSRC switch resets loss detector & sequencer cleanly.
         let ssrc2_acts = rx_wrap
@@ -420,7 +517,6 @@ mod tests {
             .unwrap();
         let mut nack_buf = BytesMut::new();
         RistRangeNack {
-            sender_ssrc: 0x9999_0000,
             media_ssrc: original_ssrc(0x4444_0000),
             ranges: vec![RistSeqRange {
                 start: 50,

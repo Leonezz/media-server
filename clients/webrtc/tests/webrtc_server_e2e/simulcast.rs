@@ -4,7 +4,7 @@ use std::time::Duration;
 
 use client_utils::{
     sink::{ClientControl, frame_channel},
-    tap::{MemoryTap, TapDir, TapEvent, TapSignalingEvent},
+    tap::{MemoryTap, TapDir, TapEvent, TapHandshakeEvent, TapSignalingEvent},
 };
 use codec_common::video::VideoFrameUnit;
 use futures::StreamExt;
@@ -53,6 +53,7 @@ pub(super) async fn layer_switch_and_udp_restart() {
             ),
         ],
         audio_codec: Some(RtpAudioCodec::Opus),
+        aac: None,
         keyframe_request_tx: Some(kf_req_tx),
     };
 
@@ -199,29 +200,22 @@ pub(super) async fn layer_switch_and_udp_restart() {
         .unwrap();
 
     let mut post_restart_step = 0u64;
+    let mut renominated = false;
+    const AFTER_RESTART: &[u8] = b"AFTER_ICE_RESTART";
     let saw_post_restart = timeout(Duration::from_secs(6), async {
         loop {
             tokio::select! {
                 maybe_item = play_rx.next() => {
                     let Some(item) = maybe_item else { return false; };
-                    let restart_done = play_tap.snapshot().iter().any(|(_, ev)| matches!(
-                        ev,
-                        TapEvent::Signaling(TapSignalingEvent::Sdp {
-                            kind: "ice-restart-response",
-                            direction: TapDir::Rx,
-                            ..
-                        })
-                    ));
-                    if restart_done
-                        && let MediaFrame::Video {
+                    if let MediaFrame::Video {
                             payload: VideoFrameUnit::H264 { nal_units },
                             ..
                         } = item.frame
                         && nal_units.iter().any(|n| {
                             n.encode_to_bytes()
                                 .unwrap()
-                                .windows(17)
-                                .any(|w| w == b"AFTER_ICE_RESTART")
+                                .windows(AFTER_RESTART.len())
+                                .any(|w| w == AFTER_RESTART)
                         })
                     {
                         return true;
@@ -230,11 +224,24 @@ pub(super) async fn layer_switch_and_udp_restart() {
                 _ = tick.tick() => {
                     ts_ms += 20;
                     let is_idr = post_restart_step % 4 == 0;
+                    // This client controls a Lite peer. Wait for a successful
+                    // nomination after the response before publishing the marker.
+                    if !renominated {
+                        renominated = play_tap.snapshot().iter().skip_while(|(_, event)| !matches!(
+                            event, TapEvent::Signaling(TapSignalingEvent::Sdp {
+                                kind: "ice-restart-response", direction: TapDir::Rx, ..
+                            })
+                        )).any(|(_, event)| matches!(
+                            event, TapEvent::Handshake(TapHandshakeEvent::IcePairCheck {
+                                nominated: true, ..
+                            })
+                        ));
+                    }
                     let _ = pub_tx.try_send(make_h264_frame(
                         "l",
                         ts_ms,
                         is_idr,
-                        b"AFTER_ICE_RESTART",
+                        if renominated { AFTER_RESTART } else { b"AWAITING_NOMINATION" },
                     ));
                     let _ = pub_tx.try_send(make_opus_frame(ts_ms, 30));
                     post_restart_step += 1;
@@ -246,7 +253,7 @@ pub(super) async fn layer_switch_and_udp_restart() {
     .unwrap_or(false);
     assert!(
         saw_post_restart,
-        "WHEP subscriber must continue receiving video on rebound UDP port after zero-downtime ICE Restart"
+        "WHEP subscriber must receive new video after the restart response and re-nomination"
     );
 
     // Also test resetting layer selection back to automatic (`DELETE /layer`)
@@ -259,7 +266,13 @@ pub(super) async fn layer_switch_and_udp_restart() {
     let _ = pub_ctrl_tx
         .send(WebRtcControl::Client(ClientControl::Stop))
         .await;
-    player.join().await;
+    let report = player.join().await;
+    assert_eq!(report.fixed_layer.confirmed, 1);
+    assert_eq!(report.fixed_layer.video_delivered, 1);
+    assert_eq!(report.ice_restarts_started, 1);
+    assert_eq!(report.ice_restarts, 1);
+    assert_eq!(report.ice_restarts_renominated, 1);
+    assert_eq!(report.ice_restarts_video_delivered, 1);
     pub_handle.await.unwrap().unwrap();
 
     let events = play_tap.snapshot();

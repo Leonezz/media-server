@@ -1,5 +1,5 @@
 import {
-  encodeFullTrackName, decodeUtf8, encodeUtf8, concatBytes, MSF_COMPRESSION, MAX_OBJECT_BYTES,
+  encodeFullTrackName, encodeUtf8, concatBytes, MSF_COMPRESSION, MAX_OBJECT_BYTES,
   LOC_PROP_AUDIO_CONFIG, LOC_PROP_VIDEO_CONFIG,
   type Location, type MoqObject, type Properties, type TrackName,
 } from './moq-wire.ts';
@@ -7,6 +7,10 @@ import {
 export const MSF_VERSION = 'draft-02';
 const MAX_CATALOG_BYTES = 1024 * 1024;
 const MAX_TRACKS = 512;
+const MAX_DELTA_EDITS = 1024;
+// Preserve a BOM so that JSON.parse rejects it. Invalid JSON must never
+// escape with peer-controlled snippets in a SyntaxError.
+const catalogUtf8 = new TextDecoder('utf-8', { fatal: true, ignoreBOM: true });
 
 export interface MsfTrackDescriptor {
   namespace?: string;
@@ -25,6 +29,13 @@ export interface MsfTrackDescriptor {
   channelConfig?: string;
   initRef?: string;
   renderGroup?: number;
+  altGroup?: number;
+  targetLatency?: number;
+  buffers?: { target?: number; min?: number; max?: number };
+  accessibleWindowTime?: number;
+  timescale?: number;
+  depends?: (string | number)[];
+  template?: unknown;
 }
 
 export interface InitSource {
@@ -36,12 +47,17 @@ export interface InitSource {
 export interface MsfCatalogSnapshot {
   version: typeof MSF_VERSION;
   tracks: MsfTrackDescriptor[];
+  generatedAt?: number;
+  publishTracks?: MsfTrackDescriptor[];
   initDataList?: InitSource[];
   isComplete?: true;
 }
 
 export interface CatalogTrack extends TrackName {
   key: string;
+  // Retain this identity for metadata-only edits, across an entire Fill.
+  // An intervening rename or removal starts a new decoder lifetime.
+  identity: symbol;
   descriptor: MsfTrackDescriptor;
   mediaRole?: 'audio' | 'video';
   init?: InitSource;
@@ -69,6 +85,30 @@ function positive(value: unknown) {
   if (typeof value !== 'number' || !Number.isFinite(value) || value <= 0) invalid();
 }
 
+function milliseconds(value: unknown) {
+  if (!Number.isSafeInteger(value) || Number(value) < 0) invalid();
+}
+
+// MSF-02 §§5.2.9–10, 5.2.45. Retain a live member when available so a
+// non-live track cannot mask mismatched settings between two live tracks.
+function registerGroup(
+  groups: Map<number, MsfTrackDescriptor>, field: 'renderGroup' | 'altGroup', track: MsfTrackDescriptor,
+) {
+  const id = track[field];
+  if (id === undefined) return;
+  const prior = groups.get(id);
+  if (prior) {
+    if (field === 'altGroup' && prior.accessibleWindowTime !== track.accessibleWindowTime) invalid();
+    if (!track.isLive) return;
+    if (prior.isLive && (prior.targetLatency !== track.targetLatency ||
+        !!prior.buffers !== !!track.buffers ||
+        prior.buffers?.target !== track.buffers?.target ||
+        prior.buffers?.min !== track.buffers?.min ||
+        prior.buffers?.max !== track.buffers?.max)) invalid();
+  }
+  groups.set(id, track);
+}
+
 function streamMapping(metadata: unknown, packaging: string) {
   let mode: 'group' | 'object' | undefined;
   if (metadata !== undefined) {
@@ -87,7 +127,7 @@ function streamMapping(metadata: unknown, packaging: string) {
 function resolveName(parent: string[], explicit: unknown, name: unknown) {
   const namespace = explicit === undefined ? parent : string(explicit).split('/');
   const trackName = string(name);
-  if (namespace[0] === '.session') invalid();
+  if (namespace[0] === '.session' || namespace.some(part => part.includes('\0')) || trackName.includes('\0')) invalid();
   encodeFullTrackName(namespace, trackName); // enforce UTF-8 and MOQT field/byte limits
   return { key: JSON.stringify([...namespace, trackName]), namespace, trackName };
 }
@@ -147,7 +187,28 @@ function trackInfo(
   if ('parentName' in input || 'parentNamespace' in input) invalid();
   const name = resolveName(root, input.namespace, input.name);
   const packaging = string(input.packaging);
-  if (typeof input.isLive !== 'boolean') invalid();
+  if (typeof input.isLive !== 'boolean' || packaging === 'cmaf') invalid();
+  if ((packaging === 'eventtimeline') !== ('eventType' in input)) invalid();
+  if ('eventType' in input) string(input.eventType);
+  if ('depends' in input) {
+    for (const dep of list(input.depends)) {
+      if (typeof dep !== 'string' && !Number.isSafeInteger(dep)) invalid();
+    }
+  }
+  if (packaging === 'mediatimeline' && !list(input.depends).length) invalid();
+  for (const key of ['renderGroup', 'altGroup']) {
+    if (key in input && !Number.isSafeInteger(input[key])) invalid();
+  }
+  for (const key of ['width', 'height', 'samplerate', 'timescale', 'bitrate', 'avgBitrate']) {
+    if (key in input && (!Number.isSafeInteger(input[key]) || Number(input[key]) <= 0)) invalid();
+  }
+  if ('accessibleWindowTime' in input) milliseconds(input.accessibleWindowTime);
+  if ('targetLatency' in input) milliseconds(input.targetLatency);
+  if ('buffers' in input) {
+    if ('targetLatency' in input) invalid();
+    const buffers = record(input.buffers);
+    for (const key of ['target', 'min', 'max']) if (key in buffers) milliseconds(buffers[key]);
+  }
   const role = input.role === undefined ? undefined : string(input.role);
   const inferred = input.codec === undefined ? undefined : codecRole(string(input.codec));
   const video = role === 'video' || role === 'signlanguage';
@@ -170,18 +231,20 @@ function trackInfo(
     (selected === 'video' || selected === 'audio') ? selected : undefined;
   const init = input.initRef === undefined ? undefined : sources.get(string(input.initRef));
   if (input.initRef !== undefined && !init) invalid();
-  if (init && init.type !== 'inline' && mediaRole) {
+  if (init && init.type !== 'inline') {
     const property = Number.parseInt(init.data, 16);
-    if (property !== (mediaRole === 'video' ? LOC_PROP_VIDEO_CONFIG : LOC_PROP_AUDIO_CONFIG)) invalid();
+    if (![LOC_PROP_VIDEO_CONFIG, LOC_PROP_AUDIO_CONFIG].includes(property) ||
+        (mediaRole && property !== (mediaRole === 'video' ? LOC_PROP_VIDEO_CONFIG : LOC_PROP_AUDIO_CONFIG))) invalid();
   }
   const mapping = streamMapping(input.packagingMetadata, packaging);
-  return { ...name, descriptor: input as unknown as MsfTrackDescriptor, mediaRole, init, mapping };
+  return { ...name, identity: Symbol(), descriptor: input as unknown as MsfTrackDescriptor, mediaRole, init, mapping };
 }
 
 /** Catalog group zero-object snapshots and strictly ordered, transactional deltas (§5). */
 export class MsfCatalog {
   private readonly root: string[];
   private entries = new Map<string, CatalogTrack>();
+  private publish = new Map<string, CatalogTrack>();
   private sources = new Map<string, InitSource>();
   private position?: Location;
   private complete = false;
@@ -197,64 +260,116 @@ export class MsfCatalog {
     if (previous && (groupId < previous.groupId ||
       (groupId === previous.groupId && objectId <= previous.objectId))) return 'stale';
     if (objectId > 0n && (!previous || previous.groupId !== groupId || previous.objectId + 1n !== objectId)) return 'gap';
-    if (payload.length > MAX_CATALOG_BYTES || this.complete) invalid();
-    const body = record(JSON.parse(decodeUtf8(payload)));
+    if (payload.length > MAX_CATALOG_BYTES) invalid();
+    let body: Record<string, unknown>;
+    try { body = record(JSON.parse(catalogUtf8.decode(payload))); }
+    catch { return invalid(); }
     if (body.generatedAt !== undefined && (!Number.isSafeInteger(body.generatedAt) || Number(body.generatedAt) < 0)) invalid();
-    const sources = objectId === 0n ? initialization(body.initDataList) : this.sources;
-    const tracks = objectId === 0n ? new Map<string, CatalogTrack>() : new Map(this.entries);
-    const add = (input: Record<string, unknown>) => {
-      const info = trackInfo(input, this.root, sources);
-      if (tracks.has(info.key) || tracks.size === MAX_TRACKS) invalid();
-      tracks.set(info.key, info);
+    const snapshot = objectId === 0n;
+    const complete = snapshot ? body.isComplete === true : this.complete;
+    const sources = snapshot ? initialization(body.initDataList) : this.sources;
+    const tracks = snapshot ? new Map<string, CatalogTrack>() : new Map(this.entries);
+    const publish = snapshot ? new Map<string, CatalogTrack>() : this.publish;
+    const ended = new Set<string>();
+    for (const prior of [...this.entries.values(), ...this.publish.values()]) {
+      if (!prior.descriptor.isLive) ended.add(prior.key);
+    }
+    const install = (track: CatalogTrack, destination: Map<string, CatalogTrack>, prior?: CatalogTrack) => {
+      if (tracks.has(track.key) || publish.has(track.key) || tracks.size + publish.size >= MAX_TRACKS) invalid();
+      if (this.complete && (!complete || track.key !== prior?.key)) invalid();
+      if (track.descriptor.isLive && (complete || ended.has(track.key))) invalid();
+      if (!track.descriptor.isLive) ended.add(track.key);
+      if (prior) {
+        if ((!prior.descriptor.isLive && track.descriptor.isLive) ||
+          JSON.stringify(prior.descriptor.template) !== JSON.stringify(track.descriptor.template)) invalid();
+        if (prior.key === track.key) track.identity = prior.identity;
+      }
+      destination.set(track.key, track);
     };
-    if (objectId === 0n) {
-      if (body.version !== MSF_VERSION || 'deltaUpdate' in body ||
+    if (snapshot) {
+      if (body.version !== MSF_VERSION || 'deltaUpdate' in body || (this.complete && !complete) ||
           ('isComplete' in body && body.isComplete !== true)) invalid();
-      for (const input of list(body.tracks)) add(record(input));
+      for (const input of list(body.tracks)) {
+        const track = trackInfo(record(input), this.root, sources);
+        install(track, tracks, this.entries.get(track.key));
+      }
+      if ('publishTracks' in body) for (const input of list(body.publishTracks)) {
+        const track = trackInfo(record(input), this.root, sources);
+        install(track, publish, this.publish.get(track.key));
+      }
     } else {
-      // Delta roots consist solely of generatedAt + deltaUpdate. Never mutate
-      // live bindings while applying operations to this candidate snapshot.
       if (!('generatedAt' in body) || Object.keys(body).length !== 2) invalid();
       const updates = list(body.deltaUpdate);
       if (!updates.length) invalid();
+      // A rename changes the map key but not the rendition's position.
+      // Remove + add has a new position and never inherits the old identity.
+      const slots = [...tracks.keys()];
+      let edits = 0;
+      let expansion = 0;
       for (const update of updates) {
         const { op, tracks: changes } = record(update);
         if (op !== 'add' && op !== 'remove' && op !== 'clone' && op !== 'update') invalid();
         for (const change of list(changes)) {
+          if (++edits > MAX_DELTA_EDITS) invalid();
           const patch = record(change);
-          if (op === 'add') { add(patch); continue; }
           if (op === 'remove') {
             if (Object.keys(patch).some(key => key !== 'name' && key !== 'namespace')) invalid();
-            if (!tracks.delete(resolveName(this.root, patch.namespace, patch.name).key)) invalid();
+            const { key } = resolveName(this.root, patch.namespace, patch.name);
+            if (!tracks.delete(key)) invalid();
+            slots.splice(slots.indexOf(key), 1);
+            continue;
+          }
+          if (op === 'add') {
+            const info = trackInfo(patch, this.root, sources);
+            install(info, tracks);
+            slots.push(info.key);
             continue;
           }
           const { parentName, parentNamespace, ...attributes } = patch;
           const source = resolveName(this.root, parentNamespace, parentName);
           const parent = tracks.get(source.key);
           if (!parent) invalid();
-          const result = { ...parent.descriptor, ...attributes };
+          const info = trackInfo({ ...parent.descriptor, ...attributes }, this.root, sources);
           if (op === 'clone') {
             if (!('name' in attributes)) invalid();
-            add(result);
+            expansion += encodeUtf8(JSON.stringify(info.descriptor)).length;
+            if (expansion > MAX_CATALOG_BYTES) invalid();
+            install(info, tracks);
+            slots.push(info.key);
           } else {
-            const info = trackInfo(result, this.root, sources);
-            if (info.key !== source.key || (!parent.descriptor.isLive && info.descriptor.isLive)) invalid();
-            tracks.set(info.key, info);
+            tracks.delete(source.key);
+            install(info, tracks, parent);
+            slots[slots.indexOf(source.key)] = info.key;
           }
         }
       }
+      for (const key of slots) {
+        const track = tracks.get(key)!;
+        tracks.delete(key);
+        tracks.set(key, track);
+      }
     }
-    // A bounded delta can still grow an effective catalog indefinitely via
-    // merges and clones. Charge the resulting snapshot before committing it.
-    let bytes = 0;
-    for (const [key, entry] of tracks) {
-      bytes += encodeUtf8(JSON.stringify(entry.descriptor)).length;
+    // Resolve only after the whole transaction. A string denotes a unique
+    // track name, a signed integer a render group, even for numeric names.
+    const names = new Map<string, number>();
+    const renderGroups = new Map<number, MsfTrackDescriptor>();
+    const altGroups = new Map<number, MsfTrackDescriptor>();
+    const all = [...tracks.values(), ...publish.values()];
+    let bytes = encodeUtf8(JSON.stringify([...sources.values()])).length;
+    for (const { descriptor } of all) {
+      bytes += encodeUtf8(JSON.stringify(descriptor)).length;
       if (bytes > MAX_CATALOG_BYTES) invalid();
-      if (entry.descriptor.isLive && (body.isComplete || this.entries.get(key)?.descriptor.isLive === false)) invalid();
+      names.set(descriptor.name, (names.get(descriptor.name) ?? 0) + 1);
+      registerGroup(renderGroups, 'renderGroup', descriptor);
+      registerGroup(altGroups, 'altGroup', descriptor);
+    }
+    for (const { descriptor } of all) for (const dep of descriptor.depends ?? []) {
+      if (typeof dep === 'number' ? !renderGroups.has(dep) : dep === descriptor.name || names.get(dep) !== 1) invalid();
     }
     this.entries = tracks;
+    this.publish = publish;
     this.sources = sources;
-    this.complete = body.isComplete === true;
+    this.complete = complete;
     this.position = { groupId, objectId };
     return 'applied';
   }

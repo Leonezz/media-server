@@ -33,6 +33,13 @@ pub async fn execute(global: GlobalOpts, args: PushArgs) -> ClientResult<Pipelin
     if let Some(d) = args.ice_restart_after {
         validate_timeout("ice_restart_after", d)?;
     }
+    if args.source != PushSourceKind::Mp4
+        && (args.video_track.is_some() || args.audio_track.is_some())
+    {
+        return Err(ClientError::InvalidArgument(
+            "--video-track and --audio-track require --source mp4".into(),
+        ));
+    }
     let input = match args.source {
         PushSourceKind::Synthetic => None,
         PushSourceKind::Flv | PushSourceKind::Mp4 => args.input.as_deref().map(Path::new),
@@ -68,8 +75,8 @@ pub async fn execute(global: GlobalOpts, args: PushArgs) -> ClientResult<Pipelin
                     input,
                     loop_input: args.loop_input,
                     pace: args.pace,
-                    video_track_id: args.video_track,
-                    audio_track_id: args.audio_track,
+                    video_track: args.video_track,
+                    audio_track: args.audio_track,
                     cenc_keys,
                     include_subtitles: global.pull_subtitles,
                 },
@@ -123,7 +130,9 @@ fn write_push_summary(
         sink.frames_consumed,
         report.elapsed_ms,
         sink.bytes_sent,
-    )
+    )?;
+    super::write_protocol_detail(out, sink.detail.as_ref())?;
+    super::write_track_selection(out, &report.source)
 }
 
 #[cfg(test)]

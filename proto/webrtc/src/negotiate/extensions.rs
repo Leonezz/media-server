@@ -1,7 +1,7 @@
 //! BUNDLE only inherits capabilities from accepted media sections.
 
 use sdp_formats::{
-    attributes::{SDPAttribute, extension::SdpAttributeExtension},
+    attributes::{SDPAttribute, extension::SdpAttributeExtension, media_direction::MediaDirection},
     session::{SDPMediaDescription, Sdp},
 };
 use webrtc_formats::sdp_extension::{
@@ -24,8 +24,13 @@ impl NegotiatedExtMap {
         }
     }
 
-    pub(super) fn for_media(sdp: &Sdp, media: &SDPMediaDescription, pt: u8) -> Self {
-        let mut extmap = extract_extmap(&sdp.attributes, &media.attributes);
+    pub(super) fn for_media(
+        sdp: &Sdp,
+        media: &SDPMediaDescription,
+        pt: u8,
+        remote_direction: MediaDirection,
+    ) -> Self {
+        let mut extmap = extract_extmap(&sdp.attributes, &media.attributes, remote_direction);
         // Both RTP engines emit the sequence extension based on the ID itself.
         // Only retain it when feedback was negotiated for this selected payload.
         if extmap.transport_wide_cc.is_some() && !supports_transport_cc(media, pt) {
@@ -64,6 +69,7 @@ impl NegotiatedExtMap {
 fn extract_extmap(
     session_attrs: &[SDPAttribute],
     media_attrs: &[SDPAttribute],
+    remote_direction: MediaDirection,
 ) -> NegotiatedExtMap {
     let mut out = NegotiatedExtMap::default();
     for attr in session_attrs.iter().chain(media_attrs.iter()) {
@@ -79,6 +85,17 @@ fn extract_extmap(
                 continue;
             };
             if id == 0 {
+                continue;
+            }
+            // A peer may only use an RFC 8852 stream ID in a direction that
+            // both the accepted media section and its extmap allow.
+            if matches!(
+                ext.uri.as_str(),
+                EXTMAP_URI_RTP_STREAM_ID | EXTMAP_URI_REPAIRED_RTP_STREAM_ID
+            ) && ext.direction.as_deref().is_some_and(|d| {
+                !d.eq_ignore_ascii_case(MediaDirection::SendRecv.to_str())
+                    && !d.eq_ignore_ascii_case(remote_direction.to_str())
+            }) {
                 continue;
             }
             match ext.uri.as_str() {

@@ -62,7 +62,7 @@ async function preparePlayer(opts: MoqPlayOptions, session: MoqSession) {
       if (decoder && decoder.state !== 'closed') decoder.close();
     }
     void audioCtx?.close().catch(() => {});
-    for (const track of outStream.getTracks()) track.stop();
+    for (const track of new Set([...outStream.getTracks(), ...(audioDest?.stream.getAudioTracks() ?? [])])) track.stop();
   }, { once: true });
 
   if (receiveAudio) {
@@ -105,6 +105,7 @@ async function preparePlayer(opts: MoqPlayOptions, session: MoqSession) {
   let waitingForVideoKey = true;
   let activeVideoSig = '';
   let activeAudioSig = '';
+  let singleStreamOpus = false;
 
   type MediaRole = Exclude<MoqTrackRole, 'catalog'>;
   const releaseDecoder = (role: MediaRole) => {
@@ -116,6 +117,7 @@ async function preparePlayer(opts: MoqPlayOptions, session: MoqSession) {
       waitingForVideoKey = true;
     } else {
       activeAudioSig = '';
+      singleStreamOpus = false;
       nextAudioPlayTime = 0;
     }
   };
@@ -212,11 +214,16 @@ async function preparePlayer(opts: MoqPlayOptions, session: MoqSession) {
       numberOfChannels: channels,
     };
     try {
-      if (initDataB64) {
-        acfg.description = base64ToBytes(initDataB64) as BufferSource;
-      }
+      const description = initDataB64 ? base64ToBytes(initDataB64) : undefined;
+      if (description) acfg.description = description as BufferSource;
       decoders.audio.configure(acfg);
       activeAudioSig = sig;
+      // Only bare WebCodecs Opus or mapping family 0 carries a single
+      // elementary stream. Other mappings use self-delimited framing.
+      singleStreamOpus = codec.toLowerCase() === 'opus' && (channels === 1 || channels === 2) &&
+        (!description || (description.length === 19 &&
+          new TextDecoder().decode(description.subarray(0, 8)) === 'OpusHead' &&
+          description[8] === 1 && description[9] === channels && description[18] === 0));
     } catch (cause) {
       // A failed configure() can leave WebCodecs configured for the old
       // audio stream. Discard it even when playback can continue on video.
@@ -228,6 +235,7 @@ async function preparePlayer(opts: MoqPlayOptions, session: MoqSession) {
   interface Binding {
     track: CatalogTrack;
     delivery: TrackDelivery;
+    clock: LocClock;
   }
   const bindings = new Map<MediaRole, Binding>();
   const retire = (role: MediaRole) => {
@@ -239,14 +247,22 @@ async function preparePlayer(opts: MoqPlayOptions, session: MoqSession) {
   };
 
   const subscribeMedia = async (role: MediaRole, track: CatalogTrack, optional: boolean) => {
-    const previous = bindings.get(role)?.track;
+    const binding = bindings.get(role);
+    const previous = binding?.track;
     // Keep bitrate-only changes on the existing alias. A different decoder
     // contract needs a fresh subscription, including its properties and Fill.
-    if (previous?.key === track.key && previous.mapping === track.mapping &&
-      previous.init?.type === track.init?.type && previous.init?.data === track.init?.data &&
+    // For a given role the catalog already validated the only legal LOC
+    // config ID. Its hexadecimal spelling and the initRef name are immaterial.
+    if (binding && previous?.identity === track.identity && previous.mapping === track.mapping &&
+      previous.init?.type === track.init?.type &&
+      (track.init?.type !== 'inline' || previous.init?.data === track.init.data) &&
       previous.descriptor.codec === track.descriptor.codec &&
       previous.descriptor.samplerate === track.descriptor.samplerate &&
-      previous.descriptor.channelConfig === track.descriptor.channelConfig) return true;
+      previous.descriptor.channelConfig === track.descriptor.channelConfig) {
+      if (previous.descriptor.timescale !== track.descriptor.timescale) binding.clock.reset();
+      binding.track = track;
+      return true;
+    }
     retire(role);
     const clock = new LocClock();
     let source: Subscription;
@@ -274,10 +290,20 @@ async function preparePlayer(opts: MoqPlayOptions, session: MoqSession) {
       const payload = await msfPayload(object, source.properties, false);
       if (signal.aborted || bindings.get(role)?.delivery.subscription !== source) return;
       const bytes = readInit('object-property', object.properties);
-      if (bytes) configureDecoder(bytesToBase64(bytes));
+      if (bytes) {
+        const prior = activeAudioSig;
+        configureDecoder(bytesToBase64(bytes));
+        if (role === 'audio' && activeAudioSig !== prior) clock.reset();
+      }
       if (!initialised) return;
-      const timestamp = clock.timestamp(object, source.properties, track.descriptor.codec!, payload);
-      if (timestamp === null) { gap(); return; }
+      let timestamp: number | null;
+      try {
+        timestamp = clock.timestamp(object, source.properties, track.descriptor.codec!, payload,
+          role === 'audio' && singleStreamOpus);
+      } catch (cause) {
+        throw new MediaFailure('moqTimestamp', { cause });
+      }
+      if (timestamp === null) throw new MediaFailure('moqTimestamp');
       if (role === 'video' && receiveVideo && decoders.video?.state === 'configured') {
         const marking = object.properties.get(BigInt(LOC_PROP_VIDEO_FRAME_MARKING));
         const independent = marking instanceof Uint8Array ? (marking[0] & 0x20) !== 0 : object.objectId === 0n;
@@ -312,7 +338,7 @@ async function preparePlayer(opts: MoqPlayOptions, session: MoqSession) {
       releaseDecoder(role);
       return false;
     }
-    bindings.set(role, { track, delivery });
+    bindings.set(role, { track, delivery, clock });
     return true;
   };
 
@@ -329,14 +355,24 @@ async function preparePlayer(opts: MoqPlayOptions, session: MoqSession) {
       const issue = playbackIssue('moq', { audioCodec: audio.descriptor.codec });
       if (issue) throw new MediaFailure(issue);
     }
-    if (!video) retire('video');
-    if (!audio) retire('audio');
+    if (!video || bindings.get('video')?.track.identity !== video.identity) retire('video');
+    if (!audio || bindings.get('audio')?.track.identity !== audio.identity) retire('audio');
     const hasVideo = !!video && await subscribeMedia('video', video, auto && !!audio);
     signal.throwIfAborted();
     selectVideo(hasVideo);
     const hasAudio = !!audio && await subscribeMedia('audio', audio, auto && hasVideo);
     signal.throwIfAborted();
+    // A live publisher can announce audio before its first video key.
+    // Leave the existing setup deadline in charge until the requested
+    // role appears, without subscribing to unselected tracks.
+    if (!video && !audio && !subscriptionsSettled && choices.length && !catalog.isComplete) return;
     if (!hasVideo && !hasAudio) throw new MediaFailure('moqNoTracks');
+    // The audio destination survives a subscription change and can be
+    // reattached if the catalog reintroduces audio.
+    for (const track of audioDest?.stream.getAudioTracks() ?? []) {
+      if (hasAudio && !outStream.getAudioTracks().includes(track)) outStream.addTrack(track);
+      if (!hasAudio) outStream.removeTrack(track);
+    }
     if (!subscriptionsSettled) {
       subscriptionsSettled = true;
       if (decoded) opts.onDecoded?.(receiveVideo ? 'video' : 'audio');

@@ -15,6 +15,49 @@ impl IngestTrackBinding {
     }
 }
 
+/// Both catalog arrays contain track objects (§5.1.5). Completion also
+/// freezes the direction of a track, while §5.2.8 binds its full name.
+fn validate_snapshot_transition(
+    previous: &MsfCatalog,
+    next: &MsfCatalog,
+    namespace: &TrackNamespace,
+) -> MoqAdapterResult<()> {
+    fn tracks(catalog: &MsfCatalog) -> impl Iterator<Item = (bool, &MsfTrack)> {
+        catalog
+            .tracks
+            .iter()
+            .map(|track| (false, track))
+            .chain(catalog.publish_tracks.iter().map(|track| (true, track)))
+    }
+
+    let complete = previous.is_complete == Some(true);
+    if complete && next.is_complete != Some(true) {
+        return Err(MoqAdapterError::InvalidCatalogGroup(
+            "completed broadcast cannot resume",
+        ));
+    }
+    let prior: HashMap<_, _> = tracks(previous)
+        .map(|(reverse, track)| (track.full_track_name(namespace), (reverse, track)))
+        .collect();
+    for (reverse, track) in tracks(next) {
+        let old = prior.get(&track.full_track_name(namespace));
+        let same_direction = old.filter(|(was_reverse, _)| *was_reverse == reverse);
+        if complete && same_direction.is_none() {
+            return Err(MoqAdapterError::InvalidCatalogGroup(
+                "completed broadcast cannot introduce a track",
+            ));
+        }
+        if old.is_some_and(|(_, old)| !old.is_live && track.is_live)
+            || same_direction.is_some_and(|(_, old)| old.template != track.template)
+        {
+            return Err(MoqAdapterError::InvalidCatalogGroup(
+                "invalid track lifecycle transition",
+            ));
+        }
+    }
+    Ok(())
+}
+
 /// MSF §12.2 requires an explicit reference to the correct initialization
 /// property and scope. Check both arrival orders before committing either.
 fn validate_track_header(
@@ -97,6 +140,7 @@ fn prepare_binding(
         // catalog's descriptive timescale does not establish an epoch.
         timescale: props.and_then(|props| props.timescale),
         config: None,
+        sequence: MediaSequence::default(),
         progress: TrackProgress::default(),
     };
     let raw = match source {
@@ -138,11 +182,50 @@ fn prepare_binding(
         _ => unreachable!("the catalog selected only supported media roles"),
     };
     binding.progress.last_init_bytes = raw.cloned();
-    binding.config = config.map(Arc::new);
+    if binding.progress.vp.as_ref().is_none_or(VpTrack::ready) {
+        binding.config = config.map(Arc::new);
+    } else if raw.is_none() && binding.codec == WebCodecsCodec::Vp8 {
+        binding.progress.vp = Some(VpTrack::in_band(VpCodec::Vp8));
+    }
     Ok(binding)
 }
 
 impl MoqIngestEngine {
+    /// Include every selected configuration, even on a rate-only catalog edit.
+    pub fn include_track_metadata(
+        &self,
+        track: &MsfTrack,
+        meta: &mut StreamMetadata,
+    ) -> Option<&Arc<MediaFrame>> {
+        let frame = self.track_config(&track.full_track_name(&self.catalog_namespace))?;
+        let rate = track
+            .avg_bitrate
+            .or(track.bitrate)
+            .map(|b| b as f64 / 1000.0);
+        match frame.as_ref() {
+            MediaFrame::VideoConfig { config, .. } => {
+                meta.width = track.width;
+                meta.height = track.height;
+                meta.frame_rate = track.framerate;
+                meta.video_data_rate = rate;
+                meta.video_codec = Some(config.as_ref().into());
+            }
+            MediaFrame::AudioConfig {
+                config,
+                audio_format,
+                ..
+            } => {
+                meta.audio_codec = Some(config.as_ref().into());
+                meta.audio_sample_rate = Some(audio_format.sample_rate.as_hz());
+                meta.audio_sample_size = Some(audio_format.sample_format.bit_depth());
+                meta.audio_channels = Some(audio_format.channels.count());
+                meta.audio_data_rate = rate;
+            }
+            _ => return None,
+        }
+        Some(frame)
+    }
+
     /// WireTap observes the most recently committed independent view,
     /// including any successfully applied deltas.
     pub fn catalog_for_inspection(&self) -> MoqAdapterResult<Option<Bytes>> {
@@ -220,7 +303,7 @@ impl MoqIngestEngine {
                         issue: "changed_track_initialization",
                     });
                 }
-                let binding = prepare_binding(
+                let mut binding = prepare_binding(
                     index,
                     description,
                     current.role.clone(),
@@ -229,6 +312,7 @@ impl MoqIngestEngine {
                     Some(view),
                     current.object_streams_since,
                 )?;
+                binding.sequence.last_ascending_group = current.sequence.last_ascending_group;
                 if let Some(item) = binding.configuration_item() {
                     out.push(item);
                 }
@@ -236,9 +320,26 @@ impl MoqIngestEngine {
             } else if let Some(binding) = self.tracks.get_mut(track) {
                 validate_track_header(index, &binding.codec, binding.init.as_ref(), view)?;
                 if binding.timescale != view.timescale {
-                    binding.progress.next_timestamp = None;
+                    binding.sequence.next_timestamp = None;
                     binding.timescale = view.timescale;
                 }
+            }
+        }
+        if matches!(
+            self.tracks.get(track).map(|binding| &binding.init),
+            Some(Some(MsfInitSource::TrackProperty(_)))
+        ) || self
+            .track_properties
+            .get(track)
+            .and_then(|header| header.loc.timescale)
+            != view.timescale
+        {
+            for published in self
+                .publishes
+                .values_mut()
+                .filter(|p| p.name.as_ref() == track)
+            {
+                published.sequence.next_timestamp = None;
             }
         }
         self.track_properties.insert(track.clone(), header);
@@ -283,23 +384,7 @@ impl MoqIngestEngine {
                 }
                 snap.validate_in(&self.catalog_namespace)?;
                 if let Some(previous) = &self.catalog {
-                    if previous.is_complete == Some(true) && *previous != snap {
-                        return Err(MoqAdapterError::InvalidCatalogGroup(
-                            "completed broadcast cannot resume",
-                        ));
-                    }
-                    for track in &snap.tracks {
-                        let name = track.full_track_name(&self.catalog_namespace);
-                        if let Some(old) = previous.tracks.iter().find(|old| {
-                            old.name == track.name
-                                && old.full_track_name(&self.catalog_namespace) == name
-                        }) && ((!old.is_live && track.is_live) || old.template != track.template)
-                        {
-                            return Err(MoqAdapterError::InvalidCatalogGroup(
-                                "invalid track lifecycle transition",
-                            ));
-                        }
-                    }
+                    validate_snapshot_transition(previous, &snap, &self.catalog_namespace)?;
                 }
                 snap
             }
@@ -320,15 +405,7 @@ impl MoqIngestEngine {
                             .with_reason(e.diagnostic())
                     },
                 )?;
-                for op in delta.delta_update {
-                    if let MsfOperation::Remove(tracks) = op {
-                        removed.extend(
-                            tracks
-                                .iter()
-                                .map(|r| r.full_track_name(&self.catalog_namespace)),
-                        );
-                    }
-                }
+                removed.extend(delta.retired_names(&self.catalog_namespace));
                 next
             }
         };
@@ -352,6 +429,7 @@ impl MoqIngestEngine {
             .collect();
         let mut out = Vec::new();
         let mut meta = StreamMetadata::default();
+        let mut reused_names = HashSet::new();
         for (index, track) in snap.tracks.iter().enumerate() {
             let Some(role) = track.media_role() else {
                 continue;
@@ -380,10 +458,11 @@ impl MoqIngestEngine {
                 reused.catalog_index = Some(index);
                 reused.object_streams_since =
                     object_mapping.then_some(binding.object_streams_since.unwrap_or(location));
+                reused_names.insert(name.clone());
                 candidate.tracks.insert(name, reused);
                 continue;
             }
-            let binding = prepare_binding(
+            let mut binding = prepare_binding(
                 index,
                 track,
                 role,
@@ -392,6 +471,10 @@ impl MoqIngestEngine {
                 self.track_properties.get(&name).map(|h| &h.loc),
                 object_mapping.then_some(location),
             )?;
+            // The subscription still owns the committed group boundary,
+            // even if this catalog has replaced the decoder.
+            binding.sequence.last_ascending_group =
+                previous.and_then(|old| old.sequence.last_ascending_group);
             if let Some(item) = binding.configuration_item() {
                 out.push(item);
             }
@@ -406,37 +489,7 @@ impl MoqIngestEngine {
             || !out.is_empty()
         {
             for track in &snap.tracks {
-                let Some(binding) = candidate
-                    .tracks
-                    .get(&track.full_track_name(&self.catalog_namespace))
-                else {
-                    continue;
-                };
-                let rate = track
-                    .avg_bitrate
-                    .or(track.bitrate)
-                    .map(|b| b as f64 / 1000.0);
-                match binding.config.as_deref() {
-                    Some(MediaFrame::VideoConfig { config, .. }) => {
-                        meta.width = track.width;
-                        meta.height = track.height;
-                        meta.frame_rate = track.framerate;
-                        meta.video_data_rate = rate;
-                        meta.video_codec = Some(config.as_ref().into());
-                    }
-                    Some(MediaFrame::AudioConfig {
-                        config,
-                        audio_format,
-                        ..
-                    }) => {
-                        meta.audio_codec = Some(config.as_ref().into());
-                        meta.audio_sample_rate = Some(audio_format.sample_rate.as_hz());
-                        meta.audio_sample_size = Some(audio_format.sample_format.bit_depth());
-                        meta.audio_channels = Some(audio_format.channels.count());
-                        meta.audio_data_rate = rate;
-                    }
-                    _ => {}
-                }
+                candidate.include_track_metadata(track, &mut meta);
             }
             out.insert(
                 0,
@@ -476,6 +529,12 @@ impl MoqIngestEngine {
         });
         candidate.track_properties = std::mem::take(&mut self.track_properties);
         candidate.catalog = Some(snap);
+        candidate.publishes = std::mem::take(&mut self.publishes);
+        for published in candidate.publishes.values_mut() {
+            if !reused_names.contains(published.name.as_ref()) {
+                published.sequence.next_timestamp = None;
+            }
+        }
         // All fallible catalog validation has finished. Transfer undrained
         // samples at commit, so a rejected replacement leaves the old batch intact.
         candidate.diagnostics = self.take_diagnostics();
@@ -490,13 +549,17 @@ impl MoqIngestEngine {
             {
                 non_media += 1;
             } else if candidate.tracks.contains_key(&item.track_name) {
-                match candidate.on_media_object_at(
+                match candidate.receive_object_at(
                     now,
                     &item.track_name,
-                    item.group_id,
-                    item.object_id,
-                    &item.properties,
-                    item.payload,
+                    item.publish,
+                    item.order,
+                    MoqIngestObject {
+                        location: item.location,
+                        subgroup: item.subgroup,
+                        properties: &item.properties,
+                        payload: item.payload,
+                    },
                 ) {
                     Ok(frames) => out.extend(frames),
                     Err(error) => {
@@ -505,8 +568,8 @@ impl MoqIngestEngine {
                                 SampleLevel::Warning,
                                 frame!(
                                     "moq.replay_early_object",
-                                    group_id = item.group_id.0,
-                                    object_id = item.object_id.0
+                                    group_id = item.location.group.0,
+                                    object_id = item.location.object.0
                                 ),
                                 DiagnosticReport::capture(&error).with_fallback(error.reason()),
                                 count,
@@ -519,15 +582,15 @@ impl MoqIngestEngine {
                 candidate.pre_catalog_queue.push_back(item);
             } else if let Some(count) = dropped.record() {
                 let error = MoqAdapterError::UnknownTrack {
-                    group: item.group_id.0,
-                    object: item.object_id.0,
+                    group: item.location.group.0,
+                    object: item.location.object.0,
                 };
                 candidate.diagnostics.record(
                     SampleLevel::Warning,
                     frame!(
                         "moq.replay_early_object",
-                        group_id = item.group_id.0,
-                        object_id = item.object_id.0
+                        group_id = item.location.group.0,
+                        object_id = item.location.object.0
                     ),
                     DiagnosticReport::capture(&error).with_fallback(error.reason()),
                     count,

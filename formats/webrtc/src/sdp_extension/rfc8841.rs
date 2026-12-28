@@ -16,7 +16,7 @@ use super::{
     rfc5576::{Ssrc, SsrcGroup},
     rfc8122::Fingerprint,
     rfc8285::ExtMap,
-    rfc8445::Candidate,
+    rfc8445::{Candidate, IceOptions, IcePacing},
     rfc8830::Msid,
     rfc8843::Group,
     rfc8851::Rid,
@@ -173,6 +173,8 @@ impl SdpExtensionInspector for WebRtcSdpInspector {
             "group" => expand::<Group>(c, value),
             "fingerprint" => expand::<Fingerprint>(c, value),
             "candidate" => expand::<Candidate>(c, value),
+            "ice-options" => expand::<IceOptions>(c, value),
+            "ice-pacing" => expand::<IcePacing>(c, value),
             "extmap" => expand::<ExtMap>(c, value),
             "msid" => expand::<Msid>(c, value),
             "rid" => expand::<Rid>(c, value),
@@ -188,6 +190,35 @@ impl SdpExtensionInspector for WebRtcSdpInspector {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn full_sdp_and_fragments_share_the_ice_attribute_readers() {
+        use sdp_formats::session::{SDPAttrManager, Sdp};
+        use wire_codec::TextInspectWith;
+
+        let raw = concat!(
+            "v=0\r\no=- 1 2 IN IP4 127.0.0.1\r\ns=-\r\nt=0 0\r\n",
+            "a=ice-options:trickle ice2\r\na=ice-pacing:123\r\n",
+            "m=audio 9 RTP/AVP 0\r\nc=IN IP4 0.0.0.0\r\n",
+        );
+        let report = Sdp::inspect_text_with(raw, &WebRtcSdpInspector);
+        let plain = Sdp::parse(raw).unwrap();
+        let inspected = report.parsed.unwrap();
+        for sdp in [plain, inspected] {
+            assert_eq!(sdp.get_extension_attr::<IcePacing>().unwrap().millis(), 123);
+            assert!(
+                sdp.get_extension_attr::<IceOptions>()
+                    .unwrap()
+                    .has_trickle()
+            );
+        }
+        for (field, token) in [("millis", "123"), ("option", "ice2")] {
+            let offset = raw.find(token).unwrap();
+            assert!(report.tree.nodes.iter().any(|node| {
+                node.name() == field && node.span.byte_range() == (offset..offset + token.len())
+            }));
+        }
+    }
 
     #[test]
     fn rfc8841_sctp_port_and_max_message_size_accept_zero_max_and_preserve_trim_spans() {

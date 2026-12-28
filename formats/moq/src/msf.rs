@@ -22,7 +22,7 @@ use crate::{
     primitives::{FullTrackName, TrackNamespace},
 };
 pub use track::{
-    MsfAccessibility, MsfBuffers, MsfDependency, MsfPackaging, MsfStreamMapping,
+    MsfAccessibility, MsfBuffers, MsfDependency, MsfGroupId, MsfPackaging, MsfStreamMapping,
     MsfTimelineTemplate, MsfTrack, MsfTrackPatch, MsfTrackRole,
 };
 
@@ -223,6 +223,35 @@ pub struct MsfCatalogDelta {
 }
 
 impl MsfCatalogDelta {
+    /// Full names whose bindings have ceased to exist, in wire order. Resolve
+    /// inherited namespaces before deciding whether an update changed identity.
+    pub fn retired_names<'a>(
+        &'a self,
+        base: &'a TrackNamespace,
+    ) -> impl Iterator<Item = FullTrackName> + 'a {
+        self.delta_update.iter().flat_map(move |op| {
+            let (removed, updated): (&[MsfTrackRemoveRef], &[MsfTrackPatch]) = match op {
+                MsfOperation::Remove(tracks) => (tracks, &[]),
+                MsfOperation::Update(tracks) => (&[], tracks),
+                MsfOperation::Add(_) | MsfOperation::Clone(_) => (&[], &[]),
+            };
+            removed
+                .iter()
+                .map(move |item| item.full_track_name(base))
+                .chain(updated.iter().filter_map(move |patch| {
+                    let parent = patch.parent_name.as_deref()?;
+                    let namespace = patch.parent_namespace.as_deref();
+                    let before = track::full_name(namespace, parent, base);
+                    let after = track::full_name(
+                        patch.namespace.as_deref().or(namespace),
+                        patch.name.as_deref().unwrap_or(parent),
+                        base,
+                    );
+                    (before != after).then_some(before)
+                }))
+        })
+    }
+
     fn validate(&self) -> MoqFormatResult<()> {
         if self.delta_update.is_empty() || self.delta_update.len() > MAX_DELTA_EDITS {
             return Err(invalid("invalid delta operation count"));
@@ -251,18 +280,17 @@ impl MsfCatalogDelta {
                             .as_deref()
                             .ok_or_else(|| invalid("missing parentName"))?;
                         track::check_name(patch.parent_namespace.as_deref(), parent, &base)?;
-                        if cloning {
-                            let child = patch
-                                .name
-                                .as_deref()
-                                .ok_or_else(|| invalid("missing clone name"))?;
-                            track::check_name(patch.namespace.as_deref(), child, &base)?;
-                            if child == parent {
-                                return Err(invalid("clone requires a new track name"));
-                            }
-                        } else if patch.name.is_some() || patch.namespace.is_some() {
-                            return Err(invalid("update cannot rename a track"));
+                        if cloning && patch.name.is_none() {
+                            return Err(invalid("missing clone name"));
                         }
+                        track::check_name(
+                            patch
+                                .namespace
+                                .as_deref()
+                                .or(patch.parent_namespace.as_deref()),
+                            patch.name.as_deref().unwrap_or(parent),
+                            &base,
+                        )?;
                     }
                     tracks.len()
                 }
@@ -473,8 +501,7 @@ impl MsfCatalog {
         }
         let mut seen = HashSet::new();
         let mut names = HashMap::new();
-        let mut render_groups = HashSet::new();
-        let mut groups = HashMap::new();
+        let mut groups: HashMap<_, &MsfTrack> = HashMap::new();
         for track in self.tracks.iter().chain(&self.publish_tracks) {
             track.validate()?;
             track::check_name(track.namespace.as_deref(), &track.name, base)?;
@@ -482,9 +509,6 @@ impl MsfCatalog {
                 return Err(invalid("duplicate full track name"));
             }
             *names.entry(track.name.as_str()).or_insert(0usize) += 1;
-            if let Some(group) = track.render_group {
-                render_groups.insert(group);
-            }
             if let Some(id) = &track.init_ref {
                 let source = init
                     .get(id.as_str())
@@ -510,23 +534,24 @@ impl MsfCatalog {
                 let Some(group) = group else {
                     continue;
                 };
-                if track.is_live {
-                    let settings = (
-                        track.target_latency,
-                        track.buffers.as_ref(),
-                        if alternate {
-                            track.accessible_window_time
-                        } else {
-                            None
-                        },
-                    );
-                    if groups
-                        .insert((alternate, group), settings)
-                        .is_some_and(|old| old != settings)
+                if let Some(old) = groups.get(&(alternate, group)) {
+                    // §5.2.45 applies to every alternate rendition. Only live
+                    // members share the latency and buffer rules (§§5.2.9–10).
+                    if alternate && old.accessible_window_time != track.accessible_window_time {
+                        return Err(invalid("inconsistent alternate group window"));
+                    }
+                    if !track.is_live {
+                        continue;
+                    }
+                    if old.is_live
+                        && (old.target_latency != track.target_latency
+                            || old.buffers != track.buffers)
                     {
                         return Err(invalid("inconsistent group playout settings"));
                     }
                 }
+                // Keep a live representative even when non-live members follow.
+                groups.insert((alternate, group), track);
             }
         }
         for track in self.tracks.iter().chain(&self.publish_tracks) {
@@ -535,7 +560,7 @@ impl MsfCatalog {
                     MsfDependency::Track(name) => {
                         name != &track.name && names.get(name.as_str()) == Some(&1)
                     }
-                    MsfDependency::RenderGroup(group) => render_groups.contains(group),
+                    MsfDependency::RenderGroup(group) => groups.contains_key(&(false, *group)),
                 };
                 if !valid {
                     return Err(invalid("ambiguous or unresolved track dependency"));
@@ -555,28 +580,53 @@ impl MsfCatalog {
         delta: &MsfCatalogDelta,
         base: &TrackNamespace,
     ) -> MoqFormatResult<()> {
-        if self.is_complete == Some(true) {
-            return Err(invalid("catalog is complete"));
-        }
         delta.validate()?;
+        let complete = self.is_complete == Some(true);
         let mut staged = self.clone();
         // A small delta can otherwise expand one large label or authInfo
         // into thousands of owned copies. Budget the serialized snapshot
         // and each clone before retaining it in the candidate.
         let mut expansion = serde_json::to_vec(self)?.len();
         check_size(expansion)?;
-        let mut declared: HashSet<_> = staged
-            .tracks
-            .iter()
-            .map(|t| t.full_track_name(base))
-            .collect();
+        let mut declared = HashSet::new();
+        let mut ended = HashSet::new();
+        for track in self.tracks.iter().chain(&self.publish_tracks) {
+            let name = track.full_track_name(base);
+            if !track.is_live {
+                ended.insert(name.clone());
+            }
+            declared.insert(name);
+        }
+        // Validate identities, initialization references and the lifetime
+        // promises at every step. Cross-track dependencies can point forward
+        // and are resolved only against the final candidate.
+        let register = |track: &MsfTrack,
+                        prior: Option<&FullTrackName>,
+                        declared: &mut HashSet<FullTrackName>,
+                        ended: &mut HashSet<FullTrackName>|
+         -> MoqFormatResult<()> {
+            let name = track.full_track_name(base);
+            if complete && prior != Some(&name) {
+                return Err(invalid("completed catalog cannot introduce a track"));
+            }
+            if !declared.insert(name.clone()) {
+                return Err(invalid("duplicate full track name"));
+            }
+            if track.is_live && ended.contains(&name) {
+                return Err(invalid("ended track cannot resume"));
+            }
+            if !track.is_live {
+                ended.insert(name);
+            }
+            track::check_name(track.namespace.as_deref(), &track.name, base)?;
+            self.init_source(track)?;
+            Ok(())
+        };
         for op in &delta.delta_update {
             match op {
                 MsfOperation::Add(add) => {
                     for track in add {
-                        if !declared.insert(track.full_track_name(base)) {
-                            return Err(invalid("duplicate added track"));
-                        }
+                        register(track, None, &mut declared, &mut ended)?;
                         staged.tracks.push(track.clone());
                     }
                 }
@@ -591,6 +641,7 @@ impl MsfCatalog {
                                     index,
                                 })?;
                         staged.tracks.remove(at);
+                        declared.remove(&full);
                     }
                 }
                 MsfOperation::Clone(edits) | MsfOperation::Update(edits) => {
@@ -609,9 +660,7 @@ impl MsfCatalog {
                             let mut track = staged.tracks[at].clone();
                             edit.apply(&mut track);
                             track.validate()?;
-                            if !declared.insert(track.full_track_name(base)) {
-                                return Err(invalid("duplicate cloned track"));
-                            }
+                            register(&track, None, &mut declared, &mut ended)?;
                             expansion = expansion.saturating_add(serde_json::to_vec(&track)?.len());
                             check_size(expansion)?;
                             staged.tracks.push(track);
@@ -625,11 +674,13 @@ impl MsfCatalog {
                             }
                             edit.apply(track);
                             track.validate()?;
+                            declared.remove(&full);
+                            register(track, Some(&full), &mut declared, &mut ended)?;
                         }
                     }
                 }
             }
-            if staged.tracks.len() > MAX_TRACKS {
+            if declared.len() > MAX_TRACKS {
                 return Err(invalid("too many catalog tracks"));
             }
         }

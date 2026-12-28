@@ -77,12 +77,13 @@ pub enum DeliveryPolicy {
 }
 impl DeliveryPolicy {
     pub const DEFAULT_ORDERED_STALL_TIMEOUT: Duration = Duration::from_secs(5);
+    pub const DEFAULT_RECOVERY_TIMEOUT: Duration = Duration::from_secs(8);
 
     /// Shared playback budgets. Protocol owners choose whether loss is allowed.
     pub fn live() -> Self {
         Self::Live {
             limits: QueueLimits::new(180, 8 * 1024 * 1024, Duration::from_secs(3)).unwrap(),
-            recovery_timeout: Duration::from_secs(8),
+            recovery_timeout: Self::DEFAULT_RECOVERY_TIMEOUT,
         }
     }
 
@@ -231,6 +232,16 @@ impl<T: AsRef<MediaFrame> + Clone> LiveBacklog<T> {
     }
     pub fn waiting_for_keyframe(&self) -> bool {
         self.waiting_until.is_some()
+    }
+    /// The retained decoder configuration selects the layer even when the
+    /// queue is empty or a replacement keyframe is still pending.
+    pub fn active_video_layer(&self) -> Option<&str> {
+        self.headers[2]
+            .as_ref()?
+            .item
+            .as_ref()
+            .as_ref()
+            .video_layer()
     }
     /// A server offer can be narrowed by the answer. Remove rejected tracks
     /// from both queued media and decoder state before further recovery.
@@ -904,11 +915,14 @@ mod tests {
         let now = Instant::now();
         for rid in ["high", "low"] {
             let mut q = queue(3, true);
+            assert_eq!(q.active_video_layer(), None);
             q.offer(header(320, "low"), now).unwrap();
             q.offer(video(1, true, "low"), now).unwrap();
+            assert_eq!(q.active_video_layer(), Some("low"));
             q.offer(header(640, rid), now).unwrap();
             assert_eq!(q.offer(audio(2), now), Ok(Offer::WaitingForKeyframe));
             assert!(q.is_empty());
+            assert_eq!(q.active_video_layer(), Some(rid));
             assert_eq!(
                 q.offer(video(3, false, rid), now),
                 Ok(Offer::WaitingForKeyframe)
@@ -916,6 +930,9 @@ mod tests {
             assert_eq!(q.offer(video(4, true, rid), now), Ok(Offer::Recovered));
             assert_eq!(q.pop_front().unwrap().video_layer(), Some(rid));
             assert!(q.pop_front().unwrap().is_video_key_frame());
+            assert_eq!(q.active_video_layer(), Some(rid));
+            q.restrict_tracks(true, false);
+            assert_eq!(q.active_video_layer(), None);
         }
     }
     #[test]

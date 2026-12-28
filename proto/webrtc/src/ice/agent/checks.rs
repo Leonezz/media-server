@@ -141,6 +141,8 @@ impl IceAgent {
         pair.state = PairState::Succeeded;
         pair.nominated |= nominate;
         pair.nomination_in_flight = None;
+        // reset_checklist retires all checks from earlier generations.
+        self.generation_nominated |= nominate;
 
         let selected = SelectedPair {
             transport_id: pair.local_transport,
@@ -153,11 +155,28 @@ impl IceAgent {
         if needs_nomination {
             full.checklist.push_triggered(pair_id);
         }
+        // Establishment may use the first successful check. During restart
+        // the previous completed UDP route still carries media; a controlled
+        // check is connectivity evidence only, not permission to replace it.
+        let keep_established_udp = self.restart_count != 0
+            && matches!(
+                selected.transport_id,
+                TransportId::UdpV4 | TransportId::UdpV6
+            )
+            && self.state == IceState::Completed
+            && !self.generation_nominated
+            && self.selected_pair.as_ref().is_some_and(|current| {
+                matches!(
+                    current.transport_id,
+                    TransportId::UdpV4 | TransportId::UdpV6
+                )
+            });
         if selected.nominated
-            || self
-                .selected_pair
-                .as_ref()
-                .is_none_or(|current| !current.nominated)
+            || (!keep_established_udp
+                && self
+                    .selected_pair
+                    .as_ref()
+                    .is_none_or(|current| !current.nominated))
         {
             self.update_selected_pair(now, selected, poll);
         }

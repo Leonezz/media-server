@@ -31,6 +31,8 @@ pub enum WebRtcServerError {
     MediaParameters,
     #[error("the requested source tracks have not been announced yet")]
     TracksPending,
+    #[error("WHEP media requires a nominated ICE path and established SRTP")]
+    MediaNotReady,
     #[error("sdp negotiation error: {0}")]
     Negotiation(String),
     #[error("WHEP cannot deliver the requested {0:?} audio track")]
@@ -55,6 +57,7 @@ impl Diagnostic for WebRtcServerError {
             Self::RtpSession(error) => error.diagnostic_or("webrtc.rtp_session"),
             Self::MediaParameters(_) => reason!("webrtc.rtp_parameters"),
             Self::TracksPending => reason!("webrtc.tracks_pending"),
+            Self::MediaNotReady => reason!("webrtc.media_not_ready"),
             Self::Negotiation(_) => reason!("webrtc.negotiation"),
             Self::UnsupportedWhepAudio(codec) => reason!(
                 "webrtc.unsupported_whep_audio",
@@ -82,7 +85,9 @@ pub(crate) fn check_whep_audio(codec: AudioCodecCommon) -> WebRtcServerResult<()
 pub(crate) fn signaling_error(err: StreamCenterError) -> WebRtcSignalingError {
     match err {
         StreamCenterError::Closed | StreamCenterError::Busy => WebRtcSignalingError::Unavailable,
-        source @ StreamCenterError::Source(_) => {
+        // Replay admission can fail while other subscribers hold the source's
+        // delivery budget. The signaling request itself was well formed.
+        source @ (StreamCenterError::Source(_) | StreamCenterError::ReplayTooLarge) => {
             let frame = frame!("webrtc.stream").with_reason(source.reason());
             ContextError::with_frame(source, frame)
                 .into_variant(WebRtcSignalingError::SourceUnavailable)

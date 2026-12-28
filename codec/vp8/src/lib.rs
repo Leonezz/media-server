@@ -303,6 +303,101 @@ mod tests {
     }
 
     #[test]
+    fn undefined_level_is_lossless_only_with_the_v1_0_policy() {
+        use crate::vpcc::VpLevelPolicy;
+        use bytes::BytesMut;
+        use wire_codec::{
+            BitHit, ByteWriter, NodeStatus, SyntaxValue, WireDecodeWith, WireEncodeWith,
+            WireInspect, WireInspectWith,
+        };
+
+        let policy = VpLevelPolicy::AllowV1_0Undefined;
+        let full = Bytes::from_static(&[1, 0, 0, 0, 0, 0, 0x83, 9, 16, 9, 0, 0]);
+        let bare = full.slice(4..);
+        assert!(VpLevel::try_from(0).is_err());
+        assert!(VpcCFullBox::decode_exact(full.clone()).is_err());
+        let strict = VpcCFullBox::inspect_bytes(full.clone());
+        assert!(strict.parsed.is_err());
+        assert_eq!(
+            strict.tree.find_by_path("record.level").unwrap().status,
+            NodeStatus::Invalid
+        );
+        for raw in [full.clone(), bare.clone()] {
+            let start = raw.len() - 7;
+            for codec in [VpCodec::Vp8, VpCodec::Vp9] {
+                let record = VpCodecConfigurationRecord::decode_vpcc_flexible(&raw, codec).unwrap();
+                assert_eq!(record.level, VpLevel::Undefined);
+                let report = VpCodecConfigurationRecord::inspect_vpcc_flexible(raw.clone(), codec);
+                assert_eq!(report.parsed.unwrap(), record);
+                let level = report.tree.find_by_path("level").unwrap();
+                assert_eq!(level.span.byte_range(), start..start + 1);
+                assert_eq!(level.value, SyntaxValue::UInt(0));
+                assert_eq!(
+                    report.tree.node_at_bit(level.span.start),
+                    BitHit::Node(level.id)
+                );
+                assert_eq!(record.encode_vpcc(codec).unwrap(), full);
+                assert_eq!(record.encode_with_to_bytes(policy).unwrap(), bare);
+                assert!(record.encode_to_bytes().is_err());
+                let mut dest = BytesMut::from(&b"prefix"[..]);
+                assert!(
+                    record
+                        .into_full_box()
+                        .encode(&mut ByteWriter::new(&mut dest))
+                        .is_err()
+                );
+                assert_eq!(&dest[..], b"prefix");
+                for invalid in [9, 255] {
+                    let mut invalid_bytes = raw.to_vec();
+                    invalid_bytes[start] = invalid;
+                    assert!(
+                        VpCodecConfigurationRecord::decode_vpcc_flexible(&invalid_bytes, codec)
+                            .is_err()
+                    );
+                    let report = VpCodecConfigurationRecord::inspect_vpcc_flexible(
+                        invalid_bytes.into(),
+                        codec,
+                    );
+                    assert!(report.parsed.is_err());
+                    assert_eq!(
+                        report.tree.find_by_path("level").unwrap().status,
+                        NodeStatus::Invalid
+                    );
+                }
+            }
+        }
+        for split in 0..full.len() {
+            let mut segmented = std::collections::VecDeque::with_capacity(full.len());
+            segmented.resize(full.len() - split, 0);
+            segmented.extend(&full[..split]);
+            segmented.drain(..full.len() - split);
+            segmented.extend(&full[split..]);
+            assert_eq!(
+                VpcCFullBox::decode_with_exact(segmented, policy)
+                    .unwrap()
+                    .record
+                    .level,
+                VpLevel::Undefined
+            );
+            let truncated = full.slice(..split);
+            assert!(VpcCFullBox::decode_with_exact(truncated.clone(), policy).is_err());
+            assert!(
+                VpcCFullBox::inspect_bytes_with(truncated, policy)
+                    .parsed
+                    .is_err()
+            );
+        }
+        let mut trailing = full.to_vec();
+        trailing.push(0);
+        assert!(VpcCFullBox::decode_with_exact(&trailing[..], policy).is_err());
+        assert!(
+            VpcCFullBox::inspect_bytes_with(trailing.into(), policy)
+                .parsed
+                .is_err()
+        );
+    }
+
+    #[test]
     fn vp_config_profiles_require_matching_depth_chroma_and_framing() {
         for (profile, pixel, valid_vp9) in [
             (0, 0x80, true),

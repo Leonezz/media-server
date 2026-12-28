@@ -346,6 +346,15 @@ pub(super) fn frame_ticks(source: &Selection<'_>) -> u64 {
         .audio_sampling_rate
         .or(aset.audio_sampling_rate)
         .map(|rate| rate.maximum());
+    if let Some(mpeg) = source.mpeg_audio() {
+        let Some((rate, samples)) = sampling_rate
+            .and_then(|rate| mpeg.samples_per_frame(rate).map(|samples| (rate, samples)))
+        else {
+            return fallback_subsegment_ticks(tpl);
+        };
+        return u64::try_from((u128::from(samples) * scale).div_ceil(u128::from(rate)))
+            .unwrap_or(0);
+    }
     if codec_lc.as_deref() == Some("ac-3") {
         // Each AC-3 sync frame carries six 256-sample blocks. A template's
         // timescale can differ from the sample rate (e.g. milliseconds).

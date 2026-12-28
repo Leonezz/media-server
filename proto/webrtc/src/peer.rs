@@ -4,18 +4,20 @@
 use std::{
     collections::VecDeque,
     net::{IpAddr, SocketAddr},
-    time::{Instant, SystemTime},
+    time::{Duration, Instant, SystemTime},
 };
 
-use crate::negotiate::NegotiatedExtMap;
+use crate::negotiate::{NegotiatedExtMap, NegotiatedVideoFec};
 use bytes::Bytes;
 use dimpl::SrtpProfile;
 use iana_formats::rtp_parameters::is_rfc5761_rtcp_packet_type;
 use rtp_formats::{
     errors::{RtpError, RtpResult},
     header::{
-        RtpHeaderExtension, RtpHeaderExtensionEntry, encode_abs_send_time, encode_transport_wide_cc,
+        RtpHeaderExtension, RtpHeaderExtensionEntry, decode_transport_wide_cc,
+        encode_abs_send_time, encode_transport_wide_cc,
     },
+    packet::RtpTrivialPacket,
 };
 use webrtc_formats::sdp_extension::rfc8445::Candidate;
 use yams_diagnostics::FailureCount;
@@ -34,7 +36,166 @@ const MAX_PENDING_APP_PACKETS: usize = 256;
 #[cfg(test)]
 mod tests;
 
+/// Padding received on an SDP-bound source before its first media packet.
+/// Keep the original header for RTCP accounting, without starting a reorder
+/// window, extending a gap deadline or retaining unbounded RTP extensions.
+pub struct EarlyPadding {
+    max_age: Duration,
+    pending: VecDeque<(Instant, RtpTrivialPacket)>,
+}
+
+impl EarlyPadding {
+    const MAX_PROBES: usize = 32;
+    const MAX_PACKET_BYTES: usize = 2048;
+    const MAX_DISTANCE: u16 = 64;
+
+    pub fn new(max_age: Duration) -> Self {
+        Self {
+            max_age,
+            pending: VecDeque::new(),
+        }
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.pending.is_empty()
+    }
+
+    /// PT and BUNDLE routing must have been checked by the receiver.
+    pub fn defer(&mut self, now: Instant, announced: Option<u32>, packet: RtpTrivialPacket) {
+        if announced != Some(packet.header.ssrc)
+            || !packet.is_padding_only()
+            || packet.encoded_len() > Self::MAX_PACKET_BYTES
+        {
+            return;
+        }
+        self.expire(now);
+        if self.pending.iter().any(|(_, p)| {
+            p.header.ssrc == packet.header.ssrc
+                && p.header.sequence_number == packet.header.sequence_number
+        }) {
+            return;
+        }
+        if self.pending.len() == Self::MAX_PROBES {
+            self.pending.pop_front();
+        }
+        self.pending.push_back((now, packet));
+    }
+
+    fn expire(&mut self, now: Instant) {
+        while self
+            .pending
+            .front()
+            .is_some_and(|(at, _)| now.saturating_duration_since(*at) >= self.max_age)
+        {
+            self.pending.pop_front();
+        }
+    }
+
+    /// Only the live reorder window can attest to a hole. A close future
+    /// probe can wait for another packet, but a jump or source change ends
+    /// its eligibility. Report multiple probes in modular sequence order.
+    pub fn take_missing(
+        &mut self,
+        now: Instant,
+        ssrc: u32,
+        received: u16,
+        is_missing: impl Fn(u16) -> bool,
+    ) -> Vec<(Instant, RtpTrivialPacket)> {
+        let mut ready = Vec::new();
+        self.expire(now);
+        for _ in 0..self.pending.len() {
+            let Some((at, packet)) = self.pending.pop_front() else {
+                break;
+            };
+            if packet.header.ssrc != ssrc {
+                continue;
+            }
+            let seq = packet.header.sequence_number;
+            if (1..=Self::MAX_DISTANCE).contains(&seq.wrapping_sub(received)) {
+                self.pending.push_back((at, packet));
+            } else if (1..=Self::MAX_DISTANCE).contains(&received.wrapping_sub(seq))
+                && is_missing(seq)
+            {
+                ready.push((at, packet));
+            }
+        }
+        ready.sort_unstable_by_key(|(_, p)| {
+            std::cmp::Reverse(received.wrapping_sub(p.header.sequence_number))
+        });
+        ready
+    }
+}
+
+/// Routing identifiers from a single parse of RFC 8285 extensions.
+/// Absence is allowed. An invalid or ambiguous identifier must never be
+/// downgraded to an absent one and routed through a payload-type fallback.
+#[derive(Debug, Default)]
+pub struct InboundExtensions {
+    pub mid: Option<Bytes>,
+    pub rid: Option<Bytes>,
+    pub repaired_rid: Option<Bytes>,
+    pub twcc: Option<u16>,
+}
+
 impl NegotiatedExtMap {
+    pub fn inbound_extensions(
+        &self,
+        extension: Option<&RtpHeaderExtension>,
+    ) -> Option<InboundExtensions> {
+        let mut result = InboundExtensions::default();
+        let Some(ext) = extension.filter(|_| !self.is_empty()) else {
+            return Some(result);
+        };
+        for entry in ext.parse_entries().ok()? {
+            let id = Some(entry.id);
+            let target = if id == self.mid {
+                &mut result.mid
+            } else if id == self.rtp_stream_id {
+                &mut result.rid
+            } else if id == self.repaired_rtp_stream_id {
+                &mut result.repaired_rid
+            } else {
+                if id == self.transport_wide_cc {
+                    result.twcc = decode_transport_wide_cc(&entry.payload);
+                }
+                continue;
+            };
+            if target.is_some()
+                || entry.payload.is_empty()
+                || !entry.payload.iter().all(u8::is_ascii_graphic)
+            {
+                return None;
+            }
+            *target = Some(entry.payload);
+        }
+        Some(result)
+    }
+
+    /// WebRTC computes ULPFEC before populating transport-wide sequence and
+    /// send-time values. Never clear MID, RID or unknown extensions.
+    pub fn fec_mutable_ids(&self) -> Vec<u8> {
+        [self.abs_send_time, self.transport_wide_cc]
+            .into_iter()
+            .flatten()
+            .collect()
+    }
+
+    pub fn video_fec_receiver(
+        &self,
+        negotiated: Option<NegotiatedVideoFec>,
+        primary_ssrc: Option<u32>,
+        primary_pt: u8,
+    ) -> Option<rtp_session::fec::FecReceiver> {
+        let mode = negotiated?;
+        let rx = rtp_session::fec::FecReceiver::new(primary_ssrc).with_media_pt(primary_pt);
+        Some(match mode {
+            NegotiatedVideoFec::RedUlpFec { .. } => {
+                rx.with_mutable_extensions(self.fec_mutable_ids())
+            }
+            NegotiatedVideoFec::FlexFec { .. } => rx,
+        })
+    }
+
     /// Reserve the larger of the media and RTX layouts, including RFC 4588 OSN.
     /// Until DTLS selects a profile the maximum supported authentication tag is required.
     pub fn packetizer_mtu(
@@ -113,6 +274,9 @@ impl NegotiatedExtMap {
 #[derive(Debug, Clone)]
 pub struct Transmit {
     pub transport_id: TransportId,
+    /// A direct UDP write pinned to a particular local socket across rebinding.
+    /// ICE checks and TURN control traffic use the current base by default.
+    pub udp_source_port: Option<u16>,
     pub dst: SocketAddr,
     pub is_media: bool,
     /// Only the actual media datagram (never a TURN permission request)
@@ -144,6 +308,14 @@ pub enum TransportInput<'a> {
         remote: SocketAddr,
     },
     Timeout,
+    /// On a draining direct UDP socket only old checks may be answered.
+    /// New checklist responses must arrive on the new socket.
+    DrainingUdp {
+        restart: u64,
+        local: SocketAddr,
+        src_addr: SocketAddr,
+        data: &'a [u8],
+    },
     Packet {
         transport_id: TransportId,
         src_addr: SocketAddr,
@@ -240,7 +412,21 @@ impl IceFailures {
     }
 }
 
+/// A replaced UDP socket can serve only the route selected before restart.
+/// Losing it does not implicitly select the replacement.
+#[derive(Clone, Copy, Default)]
+enum UdpHandoff {
+    #[default]
+    Current,
+    Draining {
+        port: u16,
+        until: Instant,
+    },
+    AwaitingNomination,
+}
+
 pub struct TransportEngine {
+    udp_handoff: UdpHandoff,
     failures: IceFailures,
     ice: IceAgent,
     dtls: DtlsSession,
@@ -259,6 +445,7 @@ pub struct TransportEngine {
 impl TransportEngine {
     pub fn new(ice: IceAgent, dtls: DtlsSession, expected_fingerprint: Option<String>) -> Self {
         Self {
+            udp_handoff: UdpHandoff::Current,
             failures: IceFailures::default(),
             ice,
             dtls,
@@ -298,7 +485,43 @@ impl TransportEngine {
     /// A key may be available before ICE nomination or while a relay is being
     /// replaced. Do not advance outbound packetizers until there is a route.
     pub fn can_send_media(&self) -> bool {
-        self.is_srtp_ready() && self.ice.selected_pair().is_some()
+        self.is_srtp_ready() && self.media_route().is_some()
+    }
+
+    /// Recheck an absolute socket deadline immediately before consuming a
+    /// media batch. A driver may have observed readiness before its timer won.
+    pub fn can_send_media_at(&mut self, now: Instant) -> bool {
+        self.expire_udp_handoff(now);
+        self.can_send_media()
+    }
+
+    fn media_route(&self) -> Option<Route> {
+        let pair = self.ice.selected_pair()?;
+        if matches!(self.udp_handoff, UdpHandoff::AwaitingNomination)
+            && matches!(pair.transport_id, TransportId::UdpV4 | TransportId::UdpV6)
+        {
+            return None;
+        }
+        Some((pair.transport_id, pair.peer_addr))
+    }
+
+    /// Source port of the selected direct UDP media route, independent of
+    /// candidates currently being checked. A relay has its own physical base.
+    pub fn media_udp_port(&self) -> Option<u16> {
+        let (id @ (TransportId::UdpV4 | TransportId::UdpV6), _) = self.media_route()? else {
+            return None;
+        };
+        match self.udp_handoff {
+            UdpHandoff::Draining { port, .. } => Some(port),
+            UdpHandoff::Current => self.ice.local_addr_for(id).map(|addr| addr.port()),
+            UdpHandoff::AwaitingNomination => None,
+        }
+    }
+
+    fn expire_udp_handoff(&mut self, now: Instant) {
+        if matches!(self.udp_handoff, UdpHandoff::Draining { until, .. } if now >= until) {
+            self.udp_handoff = UdpHandoff::AwaitingNomination;
+        }
     }
 
     pub fn is_closed(&self) -> bool {
@@ -319,7 +542,7 @@ impl TransportEngine {
     /// Queue a final authenticated alert on the nominated pair. The driver
     /// still owns flushing the physical writes. Repeated calls are inert.
     pub fn send_close_notify(&mut self, now: Instant) -> WebRtcProtoResult<bool> {
-        if !self.can_send_media() {
+        if !self.can_send_media_at(now) {
             return Ok(false);
         }
         let packets = self.dtls.close_notify()?;
@@ -356,7 +579,8 @@ impl TransportEngine {
 
     /// Encrypt and queue one DTLS application-data datagram (e.g. SCTP packet).
     pub fn send_app_data(&mut self, now: Instant, data: &[u8]) -> WebRtcProtoResult<bool> {
-        if !self.dtls.is_connected() || self.closed || self.ice.selected_pair().is_none() {
+        self.expire_udp_handoff(now);
+        if !self.dtls.is_connected() || self.closed || self.media_route().is_none() {
             return Ok(false);
         }
         let poll = self.dtls.send_application_data(now, data)?;
@@ -396,11 +620,32 @@ impl TransportEngine {
         now: Instant,
         rebind: Option<(&[IpAddr], u16)>,
     ) -> IceCredentials {
-        if let Some((ips, port)) = rebind {
-            self.ice.replace_local_udp_host_candidates(ips, port);
-            self.regather = true;
-        }
-        self.ice.begin_ice_restart(now)
+        self.expire_udp_handoff(now);
+        let Some((ips, port)) = rebind else {
+            // Rotating credentials on the same socket must not extend a drain.
+            return self.ice.begin_ice_restart(now);
+        };
+        let direct = self.ice.selected_pair().is_some_and(|pair| {
+            matches!(pair.transport_id, TransportId::UdpV4 | TransportId::UdpV6)
+        });
+        let old_port = self.media_udp_port();
+        self.ice.replace_local_udp_host_candidates(ips, port);
+        self.regather = true;
+        let credentials = self.ice.begin_ice_restart(now);
+        self.udp_handoff = if !direct {
+            UdpHandoff::Current
+        } else if let (UdpHandoff::Current, Some(port), Some(until)) = (
+            self.udp_handoff,
+            old_port,
+            self.ice.previous_credentials_deadline(),
+        ) {
+            UdpHandoff::Draining { port, until }
+        } else {
+            // Only one predecessor is retained. A second rebind evicts the
+            // original socket even if the first restart was never nominated.
+            UdpHandoff::AwaitingNomination
+        };
+        credentials
     }
 
     fn dtls_deadline(&self) -> Option<Instant> {
@@ -419,6 +664,10 @@ impl TransportEngine {
             .next_timeout()
             .into_iter()
             .chain(self.dtls_deadline())
+            .chain(match self.udp_handoff {
+                UdpHandoff::Draining { until, .. } => Some(until),
+                _ => None,
+            })
             .min()
     }
 
@@ -431,6 +680,7 @@ impl TransportEngine {
         if self.closed {
             return Ok(());
         }
+        self.expire_udp_handoff(now);
         let poll = match input {
             TransportInput::Start(candidates) => {
                 let gather = self.ice.start_gathering(now);
@@ -471,6 +721,36 @@ impl TransportEngine {
                 } else {
                     return self.advance_dtls(now, false, &mut observe);
                 }
+            }
+            TransportInput::DrainingUdp {
+                restart,
+                local,
+                src_addr,
+                data,
+            } => {
+                if data.is_empty() || self.ice.is_relay_only() || self.ice.is_turn_server(src_addr)
+                {
+                    return Ok(());
+                }
+                let id = if local.is_ipv4() {
+                    TransportId::UdpV4
+                } else {
+                    TransportId::UdpV6
+                };
+                if demux_packet(data) != DemuxKind::Stun {
+                    return self.receive(now, (id, src_addr), data, &mut observe);
+                }
+                observe(TransportEvent::IceReceived {
+                    ice: &self.ice,
+                    src_addr,
+                    data,
+                    from_turn: false,
+                });
+                if restart == self.ice.restart_count() {
+                    let poll = self.ice.answer_previous_check(now, id, src_addr, data);
+                    self.apply_ice_on(now, poll, Some(local.port()), &mut observe)?;
+                }
+                return Ok(());
             }
             TransportInput::Packet {
                 transport_id,
@@ -524,6 +804,19 @@ impl TransportEngine {
         poll: IcePoll,
         observe: &mut impl FnMut(TransportEvent<'_>),
     ) -> WebRtcProtoResult<()> {
+        self.apply_ice_on(now, poll, None, observe)
+    }
+
+    fn apply_ice_on(
+        &mut self,
+        now: Instant,
+        poll: IcePoll,
+        udp_source_port: Option<u16>,
+        observe: &mut impl FnMut(TransportEvent<'_>),
+    ) -> WebRtcProtoResult<()> {
+        if self.ice.generation_nominated() {
+            self.udp_handoff = UdpHandoff::Current;
+        }
         observe(TransportEvent::IcePoll {
             ice: &self.ice,
             poll: &poll,
@@ -534,6 +827,7 @@ impl TransportEngine {
         self.transmits
             .extend(poll.transmits.into_iter().map(|tx| Transmit {
                 transport_id: tx.transport_id,
+                udp_source_port,
                 dst: tx.dst,
                 bytes: tx.bytes,
                 is_media: false,
@@ -715,12 +1009,13 @@ impl TransportEngine {
         raw: &[u8],
         mtu: usize,
     ) -> WebRtcProtoResult<Option<usize>> {
+        self.expire_udp_handoff(now);
+        if self.media_route().is_none() {
+            return Ok(None);
+        }
         let Some(srtp) = &mut self.srtp else {
             return Ok(None);
         };
-        if self.ice.selected_pair().is_none() {
-            return Ok(None);
-        }
         if raw.len().saturating_add(srtp.outbound.rtp_tag_len()) > mtu {
             return Err(RtpError::MTUTooSmall(mtu).into());
         }
@@ -735,8 +1030,9 @@ impl TransportEngine {
     }
 
     pub fn send_rtcp(&mut self, now: Instant, raw: &[u8]) -> WebRtcProtoResult<bool> {
-        if let Some(srtp) = &mut self.srtp
-            && self.ice.selected_pair().is_some()
+        self.expire_udp_handoff(now);
+        if self.media_route().is_some()
+            && let Some(srtp) = &mut self.srtp
         {
             let protected = srtp.outbound.protect_rtcp(raw)?;
             return Ok(self.queue(now, Bytes::from(protected), false, None));
@@ -751,14 +1047,15 @@ impl TransportEngine {
         is_media: bool,
         fallback: Option<Route>,
     ) -> bool {
-        let route = self
-            .ice
-            .selected_pair()
-            .map(|p| (p.transport_id, p.peer_addr))
-            .or(fallback);
+        let route = if self.ice.selected_pair().is_some() {
+            self.media_route()
+        } else {
+            fallback
+        };
         let Some((transport_id, dst)) = route else {
             return false;
         };
+        let udp_source_port = self.media_udp_port();
         let (transport_id, dst, bytes) = if let TransportId::TurnRelay(index) = transport_id {
             let (base, server, mut packets) =
                 match self.ice.wrap_turn_payload(now, index, dst, &bytes) {
@@ -777,6 +1074,7 @@ impl TransportEngine {
             self.transmits
                 .extend(packets.into_iter().map(|bytes| Transmit {
                     transport_id: base,
+                    udp_source_port: None,
                     dst: server,
                     is_media: false,
                     history: None,
@@ -788,6 +1086,7 @@ impl TransportEngine {
         };
         self.transmits.push_back(Transmit {
             transport_id,
+            udp_source_port,
             dst,
             is_media,
             history: None,

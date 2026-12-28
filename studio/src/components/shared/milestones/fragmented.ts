@@ -1,4 +1,4 @@
-import { deliveryFailures } from '../../../domains/telemetry.ts';
+import { deliveryFailures, packagerProfile } from '../../../domains/telemetry.ts';
 import { frameAudioCodec } from '../../../core/media/audio-codec.ts';
 import { formatBytes, shortId } from '../../../lib/utils.ts';
 import type {
@@ -20,20 +20,21 @@ export function buildFragmentedMilestones(ctx: ProtocolMilestoneContext): Milest
 
   if (report.meta.kind === 'cmaf_packager_session') {
     const w = report.snapshot as CmafPackagerSnapshot;
+    const { label, part, outputs } = packagerProfile(w);
     const connected = w.has_video !== undefined || w.has_audio !== undefined;
-    step('window', 'CMAF 打包窗口', `#${shortId(w.instance_id)} · ${w.tracks} · 层 ${w.selected_layer ?? w.layer ?? '自动'}`,
+    step('window', `${label} 打包窗口`, `#${shortId(w.instance_id)} · ${w.tracks} · 层 ${w.selected_layer ?? w.layer ?? '自动'}`,
       connected ? 'done' : waiting, 'cmaf_packager.connected');
-    step('init', '初始化段', w.init_ready ? '可供读取' : '尚未生成',
+    step('init', w.segment_format === 'mpegts' ? '段内 PAT / PMT' : '初始化段', w.init_ready ? '可供读取' : '尚未生成',
       w.init_ready ? 'done' : waiting, 'cmaf_packager.init_ready');
-    step('segments', '分片生产', `${w.segments_produced} 段 · ${w.parts_produced} 个部分分片 · ${formatBytes(w.bytes_produced)}`,
+    const fragments = part ? ` · ${w.parts_produced} 个${part}` : '';
+    step('segments', '分片生产', `${w.segments_produced} 段${fragments} · ${formatBytes(w.bytes_produced)}`,
       w.segments_produced || w.parts_produced ? 'done' : waiting, 'cmaf_packager.segment_produced');
-    const part = w.latest_part ? ` · 最新部分分片 ${w.latest_part.msn}.${w.latest_part.part_index}` : '';
-    step('range', '窗口序号', `起点 ${w.first_msn ?? '–'} · 最新完整段 ${w.latest_msn ?? '–'} · 当前 ${w.current_msn}${part}`,
+    const latest = part && w.latest_part ? ` · 最新${part} ${w.latest_part.msn}.${w.latest_part.part_index}` : '';
+    step('range', '窗口序号', `起点 ${w.first_msn ?? '–'} · 最新完整段 ${w.latest_msn ?? '–'} · 当前 ${w.current_msn}${latest}`,
       w.first_msn !== undefined ? 'done' : waiting);
-    for (const protocol of ['hls', 'dash'] as const) {
-      const d = w.delivery[protocol];
+    for (const { protocol, label, data: d } of outputs) {
       const errors = deliveryFailures(d);
-      step(protocol, `${protocol.toUpperCase()} 资源交付`,
+      step(protocol, `${label} 资源交付`,
         `${d.requests} 次请求 · 状态错误 ${d.request_errors} · 正文完成 ${d.completed} · 失败及超时 ${errors} · ${formatBytes(d.body_bytes)}`,
         d.request_errors || errors ? 'error' : d.completed ? 'done' : d.active_bodies ? 'active' : 'pending');
     }

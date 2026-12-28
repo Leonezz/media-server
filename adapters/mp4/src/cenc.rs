@@ -348,15 +348,7 @@ impl CencProtectionConfig {
     }
 
     pub fn init_metadata(&self) -> Mp4AdapterResult<CencInitMetadata> {
-        let mut pssh_boxes = Vec::with_capacity(self.pssh.len());
-        for p in &self.pssh {
-            pssh_boxes.push(encode_box(FourCC::PSSH, p)?);
-        }
-        Ok(CencInitMetadata {
-            scheme: self.scheme,
-            kid: self.key.kid(),
-            pssh_boxes,
-        })
+        CencInitMetadata::try_new(self.scheme, self.key.kid(), &self.pssh)
     }
 }
 
@@ -427,13 +419,60 @@ impl CencIvState {
     }
 }
 
+/// A PSSH SystemID and its complete serialized box, kept together so a
+/// manifest cannot accidentally assign one protection system to another.
+#[derive(Clone, PartialEq, Eq)]
+pub struct CencPssh {
+    system_id: [u8; 16],
+    bytes: Bytes,
+}
+
+impl fmt::Debug for CencPssh {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("CencPssh")
+            .field("system_id", &self.system_id)
+            .field("length", &self.bytes.len())
+            .finish()
+    }
+}
+
+impl CencPssh {
+    pub fn system_id(&self) -> [u8; 16] {
+        self.system_id
+    }
+
+    pub fn bytes(&self) -> &[u8] {
+        &self.bytes
+    }
+}
+
 /// Public non-secret CENC metadata exposed on `CmafInitSegment`.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct CencInitMetadata {
     pub scheme: CencScheme,
     pub kid: [u8; 16],
-    /// Complete serialized `pssh` boxes ready for base64 emission in DASH `<cenc:pssh>`.
-    pub pssh_boxes: Vec<Bytes>,
+    pub pssh_boxes: Vec<CencPssh>,
+}
+
+impl CencInitMetadata {
+    pub fn try_new(
+        scheme: CencScheme,
+        kid: [u8; 16],
+        headers: &[ProtectionSystemSpecificHeaderBox],
+    ) -> Mp4AdapterResult<Self> {
+        let mut pssh_boxes = Vec::with_capacity(headers.len());
+        for header in headers {
+            pssh_boxes.push(CencPssh {
+                system_id: header.system_id,
+                bytes: encode_box(FourCC::PSSH, header)?,
+            });
+        }
+        Ok(Self {
+            scheme,
+            kid,
+            pssh_boxes,
+        })
+    }
 }
 
 /// Construct a version-1 W3C Common PSSH box listing `kids`.
