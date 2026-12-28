@@ -104,6 +104,51 @@ fn durations_resolve_one_real_default_before_selection_and_pagination() {
 }
 
 #[test]
+fn mp4_framing_can_reverse_the_exact_sample_description() {
+    let file = "../decode/tests/nclx-hevc.mp4";
+    let first = report(&["query", "framing", file, "--limit", "1"]);
+    let row = &first["data"]["rows"][0];
+    let origin = &row["framing"]["binding"]["value"]["state"]["origin"];
+    let description = &row["framing"]["description"];
+    assert_eq!(origin["kind"], "description");
+    assert_eq!(origin["id"], description["id"]);
+    let id = &description["id"];
+    assert_eq!(id["track"], row["track"]);
+    assert_eq!(id["entry"], 1);
+    assert!(
+        description["media"]["end"].as_u64().unwrap()
+            > description["media"]["start"].as_u64().unwrap()
+    );
+    let key = format!("{},{},{}", id["packet"], id["track"], id["entry"]);
+    let record = row["record"].as_u64().unwrap().to_string();
+    let users = report(&[
+        "query",
+        "framing",
+        file,
+        "--description",
+        &key,
+        "--record",
+        &record,
+    ]);
+    assert_eq!(users["data"]["rows"], json!([row]));
+    probe(&["query", "framing", file, "--description", "0,0,0"], 2);
+    probe(&["query", "framing", file, "--description", "0,0,999"], 2);
+    probe(
+        &[
+            "query",
+            "framing",
+            file,
+            "--description",
+            &key,
+            "--declared-by",
+            "0",
+        ],
+        2,
+    );
+    probe(&["query", "records", file, "--description", &key], 2);
+}
+
+#[test]
 fn framing_users_page_by_actual_declaration_before_filtering_and_projection() {
     let all = report(&["query", "framing", "--demo", "--declared-by", "1"]);
     let rows = all["data"]["rows"].as_array().unwrap();

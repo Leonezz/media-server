@@ -413,8 +413,10 @@ impl SampleFraming for crate::AnalysisSession {
     /// Width of the NAL length prefix in this coded sample. Parameter sets in
     /// configuration records have their own lengths, independent of this width.
     fn sample_nalu_length_size(&self, id: FrameId) -> Option<u8> {
+        if let Some(binding) = self.framing().and_then(|index| index.widths.binding(id)) {
+            return Some(binding.state.value);
+        }
         match self.format {
-            crate::formats::FLV => Some(self.framing()?.widths.binding(id)?.state.value),
             // A failed payload still uses the width of its validated
             // description. Configuration records have no sample clock.
             crate::formats::MATROSKA => {
@@ -431,7 +433,9 @@ impl SampleFraming for crate::AnalysisSession {
     /// independent of the active inspector and of the size of a coded picture.
     /// A damaged sample or incomplete prefix alone is not evidence of a short NAL.
     fn truncated_nalu_size(&self, id: FrameId) -> Option<(u64, usize)> {
-        if let Some(index) = self.framing() {
+        if let Some(index) = self.framing()
+            && index.widths.binding(id).is_some()
+        {
             let analyzer_core::LengthFailure::ShortPayload {
                 declared,
                 available,

@@ -540,6 +540,7 @@
   "evidence_declaration": "长度声明 #%{frame}",
   "evidence_rejected": "未采纳的配置 #%{frame}",
   "evidence_first_use": "首个使用样本 #%{frame}（共 %{count} 个）",
+  "guide_prefix_description": "包 #%{packet} 中轨道 #%{track} 的第 %{entry} 个样本描述声明长度字段占 %{width} B。",
   "guide_prefix_declared": "记录 #%{frame} 声明此长度字段占 %{width} B。",
   "guide_prefix_fallback": "读取器使用了 %{width} B 的默认长度字段宽度。",
   "guide_prefix_rejected": "记录 #%{frame} 中的配置未被采纳。",

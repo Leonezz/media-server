@@ -1,6 +1,41 @@
 use super::*;
 
 #[test]
+fn packet_inspection_binds_the_prefix_to_its_enclosing_sample() {
+    // The mdat's first frame and the sample at this offset are different.
+    for (file, offset, length) in [
+        ("../display-source/tests/support/hlg-main10.mp4", 209, 85),
+        ("../decode/tests/paff-samples.mp4", 868, 561),
+    ] {
+        let inspect = |selector| {
+            let result = report(&[
+                "inspect",
+                file,
+                selector,
+                "2",
+                "--layer",
+                "container",
+                "--offset",
+                &offset.to_string(),
+                "--explain",
+            ]);
+            let row = &result["data"]["rows"][0];
+            assert_eq!(
+                row["span"]["media_bits"],
+                json!([offset * 8, (offset + 4) * 8])
+            );
+            assert_eq!(row["value"], length);
+            row["explanation"]["prefix_width"].clone()
+        };
+        let expected = inspect("--record");
+        assert_eq!(expected["value"], 4);
+        assert_eq!(expected["origin"]["kind"], "description");
+        assert_eq!(expected["origin"]["id"]["entry"], 1);
+        assert_eq!(inspect("--packet"), expected);
+    }
+}
+
+#[test]
 fn vvc_and_av2_expose_source_fields_and_picture_boundaries_without_claiming_preview() {
     for (file, codec, count, units, samples, displays, record, field, value, bits, document) in [
         (
