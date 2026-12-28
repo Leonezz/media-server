@@ -388,3 +388,155 @@ fn only_identified_jfif_app0_owns_a_thumbnail() {
 #[cfg(feature = "decode")]
 #[path = "images/decode.rs"]
 mod decode;
+
+// cjpeg 3.2.1 -rgb and -grayscale -precision 12. Same seeded P6 generator
+// as the 19×11 vectors in images/decode.rs, with 11×7 and -quality 85.
+// The first 8 columns of the grayscale input are zero for a black DC block.
+#[test]
+fn adobe_transform_and_unknown_values_preserve_physical_fields() {
+    use codec_jpeg::{AdobeTransform, ColorInterpretation as Color};
+    let bytes = Bytes::from_static(include_bytes!("data/rgb.jpg"));
+    let report = JpegImage::inspect_bytes(bytes.clone());
+    let image = report.parsed.unwrap();
+    assert_eq!(JpegImage::decode_exact(bytes.clone()).unwrap(), image);
+    assert_eq!(image.color(), Some(Color::AdobeRgb));
+    let SegmentData::Adobe(header) = &image.segments()[1].data else {
+        panic!()
+    };
+    assert_eq!(header.version, 100);
+    assert_eq!(header.transform, AdobeTransform::Direct);
+    assert_eq!(header.extension, 18..18);
+    cover(&report.tree, bytes.len());
+    for (name, offset, width, value) in [
+        ("version", 11, 16, 100),
+        ("flags0", 13, 16, 0),
+        ("flags1", 15, 16, 0),
+        ("transform", 17, 8, 0),
+    ] {
+        field(
+            &report.tree,
+            &format!("segment[1].body.{name}"),
+            offset * 8,
+            width,
+            value,
+        );
+    }
+    for n in 0..=255 {
+        assert_eq!(u8::from(AdobeTransform::from(n)), n);
+    }
+    let mut raw = bytes.to_vec();
+    raw[17] = 99;
+    raw[5] += 2;
+    raw.splice(18..18, [0xff, 0xd9]);
+    let report = JpegImage::inspect_bytes(raw.clone().into());
+    cover(&report.tree, raw.len());
+    let image = report.parsed.unwrap();
+    let SegmentData::Adobe(h) = &image.segments()[1].data else {
+        panic!()
+    };
+    assert_eq!(h.extension, 18..20);
+    assert_eq!(u8::from(h.transform), 99);
+    assert!(image.color().is_none());
+    raw[6] = b'X';
+    let other = JpegImage::decode_exact(raw.as_slice()).unwrap();
+    assert!(matches!(
+        other.segments()[1].data,
+        SegmentData::Application(_)
+    ));
+    assert_eq!(other.color(), Some(Color::RgbIdentifiers));
+}
+
+#[test]
+fn conflicting_colour_declarations_do_not_hide_components() {
+    use codec_jpeg::ColorInterpretation as Color;
+    let rgb = include_bytes!("data/rgb.jpg");
+    let yuv = include_bytes!("data/sequential_422.jpg");
+    let gray = include_bytes!("data/gray12.jpg");
+    let parse = |raw: &[u8]| JpegImage::decode_exact(raw).unwrap().color();
+    assert_eq!(parse(gray), Some(Color::Grayscale));
+    assert_eq!(parse(yuv), Some(Color::JfifYCbCr));
+    assert_eq!(
+        parse(&[&yuv[..2], &yuv[20..]].concat()),
+        Some(Color::ConventionalYCbCr)
+    );
+    let mut combined = [&yuv[..20], &rgb[2..18], &yuv[20..]].concat();
+    assert_eq!(parse(&combined), None);
+    combined[35] = 1;
+    assert_eq!(parse(&combined), Some(Color::JfifYCbCr));
+    let mut tagged = [&combined[..2], &combined[20..]].concat();
+    assert_eq!(parse(&tagged), Some(Color::AdobeYCbCr));
+    tagged[17] = 2;
+    assert_eq!(parse(&tagged), None);
+    assert_eq!(parse(&[&rgb[..18], &rgb[2..]].concat()), None);
+    assert_eq!(parse(&[&yuv[..20], &yuv[2..]].concat()), None);
+    assert_eq!(
+        parse(&[&yuv[..2], &yuv[20..89], &yuv[2..20], &yuv[89..]].concat()),
+        None
+    );
+}
+
+#[test]
+fn adobe_requires_a_complete_identified_body() {
+    let raw = include_bytes!("data/rgb.jpg");
+    for last in 11..18 {
+        let mut bytes = [&raw[..last], &raw[18..]].concat();
+        bytes[5] = (last - 4) as u8;
+        let report = JpegImage::inspect_bytes(bytes.clone().into());
+        let plain = JpegImage::decode_exact(bytes.as_slice()).unwrap_err();
+        let traced = report.parsed.unwrap_err();
+        let a = plain.diagnostic().unwrap();
+        let b = traced.diagnostic().unwrap();
+        assert_eq!((a.code(), a.fields()), (b.code(), b.fields()));
+        for error in [&plain, &traced] {
+            assert!(
+                yams_diagnostics::typed_causes::<JpegError>(error)
+                    .any(|cause| matches!(cause, JpegError::ShortSegment(_)))
+            );
+        }
+        assert!(!report.tree.diagnostics.is_empty());
+        assert!(
+            report
+                .tree
+                .nodes
+                .iter()
+                .all(|n| n.span.end <= BitPos::from_byte(last))
+        );
+    }
+}
+
+#[test]
+fn four_channels_keep_the_adobe_colour_model_outside_display_policy() {
+    use codec_jpeg::ColorInterpretation as Color;
+    let rgb = include_bytes!("data/rgb.jpg");
+    let mut raw = rgb[..18].to_vec();
+    raw.extend_from_slice(&grey()[20..129]); // DQT and DC/AC codes for a flat block.
+    raw.extend([0xff, 0xc0, 0, 20, 8, 0, 8, 0, 8, 4]);
+    for id in 1..=4 {
+        raw.extend([id, 0x11, 0]);
+    }
+    raw.extend([0xff, 0xda, 0, 14, 4]);
+    for id in 1..=4 {
+        raw.extend([id, 0]);
+    }
+    raw.extend([0, 63, 0, 0, 0xff, 0xd9]); // Four pairs of DC=0 and EOB.
+    for (code, color) in [
+        (0, Some(Color::AdobeCmyk)),
+        (1, None),
+        (2, Some(Color::AdobeYcck)),
+        (3, None),
+    ] {
+        raw[17] = code;
+        let bytes = Bytes::copy_from_slice(&raw);
+        let report = JpegImage::inspect_bytes(bytes.clone());
+        cover(&report.tree, bytes.len());
+        let image = report.parsed.unwrap();
+        assert_eq!(image.color(), color);
+        assert_eq!(image.frame().components.len(), 4);
+        #[cfg(feature = "decode")]
+        {
+            let decoded = codec_jpeg::decode::decode(bytes, &mut || false).unwrap();
+            assert_eq!(decoded.planes.len(), 4);
+            assert!(decoded.planes.iter().all(|p| p.samples == [128; 64]));
+        }
+    }
+}

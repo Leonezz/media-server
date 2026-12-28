@@ -2,7 +2,7 @@
 //! keeps no per-symbol history and stores no compressed byte buffers.
 use std::{fmt, ops::Range};
 
-use crate::{Precision, QuantizationTable};
+use crate::{Precision, QuantizationTable, tables::BLOCK_LEN};
 
 use super::{
     AdditionalBits, Codeword, Correction,
@@ -54,6 +54,25 @@ pub struct BlockTrace {
 }
 
 impl BlockTrace {
+    /// Logical scan index to the input position of the two-dimensional IDCT.
+    pub const SCAN_TO_RASTER: [usize; BLOCK_LEN] = idct::RASTER;
+
+    /// Quantized levels and the exact dequantized transform input in raster order.
+    pub fn transform_input(&self) -> ([i32; BLOCK_LEN], [i32; BLOCK_LEN]) {
+        let mut levels = [0; BLOCK_LEN];
+        let mut scaled = [0; BLOCK_LEN];
+        for (i, &pos) in Self::SCAN_TO_RASTER.iter().enumerate() {
+            levels[pos] = i32::from(self.coefficients[i]);
+            scaled[pos] = idct::dequantize(self.coefficients[i], self.quantization.values[i]);
+        }
+        (levels, scaled)
+    }
+
+    /// IDCT output before adding the midpoint and clamping at the target depth.
+    pub fn residual(&self) -> [[i64; SIDE]; SIDE] {
+        idct::inverse(&self.coefficients, &self.quantization, self.precision)
+    }
+
     /// Reconstruct the entire coded block. The final row or column of
     /// blocks can extend beyond the visible component rectangle.
     pub fn samples(&self) -> [[u16; SIDE]; SIDE] {
