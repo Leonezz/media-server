@@ -323,8 +323,10 @@ configuration. A citation alone says nothing about which checks ran.
   at a time. Each picture unit has its own record and parameter origins. Layer
   histories share the VPS buffer limits. Inter-layer references retain the
   source layer, picture order count and resampling geometry even when the
-  reference layer is never displayed. Pixel reconstruction requires an
-  independent single-layer selection.
+  reference layer is never displayed. [Layered replay](decode/src/elementary/vvc_layered.rs)
+  decodes every required picture in the access unit before publishing any of
+  its results. A failed picture invalidates the group. Its position identifies
+  the original record, including failures in a hidden reference layer.
   [`VvcOutputOrder`](../codec/vvc/src/output.rs) consumes committed access units,
   derives signed picture order counts, binds each slice's short- and long-term
   L0/L1 entries and maintains the decoded picture buffer (DPB). Its reorder
@@ -353,7 +355,9 @@ configuration. A citation alone says nothing about which checks ran.
   to a tile layout. Continuation tile groups retain their own byte ranges.
   A temporal unit can contain multiple coded pictures and a picture can refresh
   multiple slots. From a closed-loop key, [`Av2OutputOrder`](../codec/av2/src/assembly/output.rs)
-  keeps one queue per extended layer. Temporal dependencies control which
+  keeps one queue per logical stream. MSDO can change the extended layer ID
+  of a stream without moving its pending pictures to another stream.
+  Temporal dependencies control which
   reference slots are visible. The unwrapped order hint and embedded layer ID
   determine output order within that queue. One action can release several
   implicit displays. Show-existing
@@ -379,8 +383,11 @@ configuration. A citation alone says nothing about which checks ran.
   The first video sample and a transition to a different declaration must
   both be closed random access points. An in-band update within a declaration
   is checked against the same entry's limits.
-  A continuous description change can release earlier implicit displays while
-  starting new reference history. A skipped sample prevents that release.
+  A continuous description change transfers only the pending producer IDs.
+  A new coded multistream video sequence releases all pending pictures.
+  Otherwise each stream with an unchanged allocation releases its own
+  pending pictures at its next closed-loop key, even in a later sample.
+  Neither references nor parameters cross entries. A gap cancels the transfer.
   Oversized samples retain their inspected syntax with a diagnostic.
   For flat MP4, export planning checks positive decode steps and the final
   composition offset range using the [writer's clock](../adapters/mp4/src/mux/timing.rs).
@@ -997,8 +1004,14 @@ prediction traces or measured reference usage.
   DMVR in sixteenths of a luma sample. Geometric and subblock models remain
   distinct. An unavailable block map leaves decoded pixels accessible.
 - [AV2](../codec/av2/src/decode.rs) requires continuity from a closed-loop key
-  and accepts 8- or 10-bit monochrome or 4:2:0 in X0/M0. Ordinary temporal
-  layers use the verified references and global motion parameters. Switch
+  for each logical stream. Embedded layers share a reference map within
+  that stream. The workspace pins a [rav2d revision](../Cargo.toml) for
+  8- and 10-bit reconstruction. Monochrome and 4:2:0 pictures can use
+  scaled references without a hash. For 4:2:2 and 4:4:4 the decoder checks
+  a complete raw MD5 before it returns a reconstruction. An explicit
+  redisplay can supply additional raw declarations for the same producer.
+  Ordinary temporal layers use the verified references and global motion
+  parameters. Switch
   and RAS pictures require a backend representation that preserves reference
   distances and the active prediction and restoration tools. The decoder
   joins complete tile groups without changing the source index. Multi-frame
@@ -1013,8 +1026,10 @@ prediction traces or measured reference usage.
   declarations are checked at the requested reconstruction or display step.
   A redisplay has its own verdict. A passing whole-frame declaration cannot
   mask a failing plane or establish a separate result for each component.
-  Both modes reject selected custom quantization matrices, BRU tile activation,
-  unsupported grid changes and prediction distances above 127.
+  [Custom quantization](../codec/av2/src/decode/quantization.rs) follows the
+  selected level and plane, including segment-specific choices. Both modes
+  reject BRU tile activation, unsupported grid changes and prediction
+  distances above 127.
   The [selection tests](cli/tests/probe/video.rs) cover delayed and repeated
   presentations, including two displays triggered by one IVF record.
 

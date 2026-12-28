@@ -143,7 +143,7 @@
 | :--- | :--- | :--- | :--- |
 | **H.264 / AVC 视频语法与位流引擎** | `codec-h264`<br>`codec-common`<br>`wire-codec` | • Annex-B（`0x000001` / `0x00000001`）起始码零拷贝切分、流式零分配 RBSP 防竞争字节（`0x000003`）位级读取（`RbspBitReader`）与加壳（`MsbBitWriter::into_ebsp_bytes`）、通用变长编码（`ue(v)` / `se(v)` / `te(v)` / `uvlc()` / `ns(n)` / `su(n)`）<br>• 完整解析与生成 `SPS`（含分辨率宏块换算、帧率提取、色度格式）、`PPS`、`SPS Extension`、`Scaling Lists`、`VUI`（Video Usability Information）及 `HRD`（Hypothetical Reference Decoder）参数<br>• 完整实现 `AVCDecoderConfigurationRecord`（`avcC` 长度前缀格式）与 Annex-B 双向无损互转 | • **ITU-T Rec. H.264** / **ISO/IEC 14496-10** (*Advanced Video Coding*)<br>• **ISO/IEC 14496-15** (*Carriage of NAL Unit Structured Video in ISOBMFF*) |
 | **H.265 / HEVC 视频语法与配置记录** | `codec-hevc`<br>`codec-common` | • 2 字节 NAL Unit Header（6-bit `HevcNaluType`、`HevcLayerId`、非零 3-bit `HevcTemporalIdPlus1`）与零拷贝 `HevcNalUnit` RBSP 解转义<br>• 完整解析与生成 `profile_tier_level()`、`HevcVps`、`HevcSps`（含 `conformance_window` 裁剪宽高换算与 `HevcBitDepth` 校验）及 `HevcPps`<br>• 完整实现 `HEVCDecoderConfigurationRecord`（`hvcC`）及 ISO/IEC 14496-15 Annex E.3 `hvc1.*` / `hev1.*` RFC 6381 参数串双向解析 | • **ITU-T Rec. H.265** / **ISO/IEC 23008-2** (*High Efficiency Video Coding*)<br>• **ISO/IEC 14496-15 §8.3.3.1.2 & Annex E.3**<br>• **IETF RFC 6381** |
-| **H.266 / VVC** | `codec-vvc`<br>`codec-h26x` | 解析 Annex B、VPS / SPS / PPS / APS、图像头、切片头、SEI 与 HRD 时序。按生效配置组装访问单元，保留防竞争字节与切片范围。支持独立单层的输出层集提取、参考列表、显示顺序和[受限的原生画面重建](#vvc-av2) | [ITU-T H.266（01/2026）](https://www.itu.int/rec/T-REC-H.266-202601-I/en) §7、§8、Annex B、C |
+| **H.266 / VVC** | `codec-vvc`<br>`codec-h26x` | 解析 Annex B、VPS / SPS / PPS / APS、图像头、切片头、SEI 与 HRD 时序。按生效配置组装访问单元，保留防竞争字节与切片范围。支持单层与多层输出层集提取、参考列表、显示顺序和[受限的原生画面重建](#vvc-av2) | [ITU-T H.266（01/2026）](https://www.itu.int/rec/T-REC-H.266-202601-I/en) §7、§8、Annex B、C |
 | **VP8 视频帧头、算术熵解码与 `vpcC`** | `codec-vp8`<br>`codec-common` | • RFC 6386 §7.3 布尔算术熵解码器（`Vp8BoolDecoder`）、§9.1–§9.2 3 字节未压缩帧标签、关键帧起始码（`0x9D 0x01 0x2A`）、14-bit 尺寸与上采样比例、`color_space` / `clamping_type` O(1) 零分配检视与零拷贝 `Vp8Frame` 分区切片<br>• 完整实现 WebM / ISO-BMFF `VPCodecConfigurationRecord`（8 字节裸 `vpcC` 与 12 字节 `VpcCFullBox` 自适应解析生成） | • **IETF RFC 6386** (*VP8 Data Format and Decoding Guide*)<br>• **WebM VP Codec ISO Media File Format Binding (`vpcC` v1)** |
 | **VP9 未压缩头、Superframe 与 `vp09.*`** | `codec-vp9`<br>`codec-common` | • VP9 Bitstream Spec §6.2 未压缩帧头解析与生成（Profile 0–3、8/10/12-bit、`ShowExistingFrame` / `KeyFrame` / `IntraOnly` / `InterFrame`、色彩空间至 CICP 三元组映射、编码尺寸与渲染尺寸）<br>• Annex B Superframe 索引零拷贝拆包（`split_superframe`）与打包（`pack_superframe`），以及 `vp09.PP.LL.DD...` WebCodecs 参数串双向解析 | • **WebM VP9 Bitstream & Decoding Process Specification (v0.6)**<br>• **WebM VP Codec ISO Media File Format Binding**<br>• **IETF RFC 6381** |
 | **AV1 OBU 流、序列头与 `av1C`** | `codec-av1`<br>`codec-common` | • AV1 §5.3 Open Bitstream Unit（`Av1ObuHeader`、可选扩展头 `temporal_id`/`spatial_id`、`leb128()` 长度定界）零拷贝流式切分与重封装<br>• AV1 §5.5 `sequence_header_obu()` 与 `color_config()` 跨字段规范校验解析与生成，Temporal Unit 关键帧快速检视<br>• 完整实现 AV1-ISOBMFF v1.2.0 `AV1CodecConfigurationRecord`（`av1C`）及 `av01.<profile>.<level><tier>.<bitDepth>...` RFC 6381 参数串双向解析 | • **AOMedia AV1 Bitstream & Decoding Process Specification v1.0.0**<br>• **AOMedia AV1 Codec ISO Media File Format Binding v1.2.0**<br>• **IETF RFC 6381** |
@@ -194,7 +194,7 @@
 
 #### AV2 的实验性 MP4 和直播路径
 
-文件读写和直播适配采用 [AV2-ISOBMFF 草案 5e2d7a3](https://github.com/AOMediaCodec/av2-isobmff/blob/5e2d7a346571ab0474b4a8a72ceb4d7378e876a2/index.bs)。两种样本项都要求 `ftyp` 声明 `av02` 品牌。每个样本恰好包含一个完整时间单元，可以有多幅画面。多帧头（MFH）随样本携带。样本内不放时间分隔符、填充或内容解释（CI）OBU。可表达的色彩、位深和像素宽高比写入容器。当前直播路径限单层、单视频轨。无法映射的元数据和 AV2 加密轨道不受支持。
+文件读写和直播适配采用 [AV2-ISOBMFF 草案 5e2d7a3](https://github.com/AOMediaCodec/av2-isobmff/blob/5e2d7a346571ab0474b4a8a72ceb4d7378e876a2/index.bs)。两种样本项都要求 `ftyp` 声明 `av02` 品牌。每个样本恰好包含一个完整时间单元，可以有多幅画面。多帧头（MFH）随样本携带。样本内不放时间分隔符、填充或内容解释（CI）OBU。可表达的色彩、位深和像素宽高比写入容器。文件检查和 Annex B 提取支持同轨多个扩展层（X）和嵌入层（M），按当前有效声明识别主层。复用同一样本项时保留各流的引用和显示历史。切换样本项时只交接待显示画面，按原逻辑流和生产画面的时间戳交付，不跨配置借用参考图。当前直播路径限单层、单视频轨。无法映射的元数据和 AV2 加密轨道不受支持。
 
 | 样本项 | 解码配置 | 选择方式 |
 | --- | --- | --- |
@@ -641,7 +641,7 @@ AV2 长度前缀完整但值为零时，只标记该前缀损坏并继续检查�
 
 **定位画面。** 裸流逐 NAL 或 OBU 建立物理记录。用 `query pictures` 查组成一幅画面的单元和生效配置编号，用 `query displays` 查显示顺序。`inspect --picture` 定位原始编码数据，`inspect --display` 定位触发显示的指令。按显示编号检查像素时，解码器会回到产生该画面的编码数据。一条记录触发多次显示时，仅指定 `--record` 预览会选最后一次显示。桌面端可在定位框或命令面板输入 `picture:1` 或 `display:2`。这些编号从零开始。裸流不根据顺序生成时间戳，AV2 IVF 的记录时钟也不分配给单幅画面。MP4 隐式输出沿用原编码样本的合成时间。
 
-**VVC 选层。** [Annex B 读取器](../analyzer/inputs/src/ingest/elementary/vvc_projection.rs) 默认依照 OPI 和 VPS 选择输出层集（OLS）和最高时间层，在新的编码视频序列开始时重新核对选择。多层 OLS 中，每层画面单独建立索引。可以追踪层间参考、参考图像缩放和不参与显示的参考层。被排除的单元仍保留原始位置。像素预览需要选择可独立重建的单层 OLS。
+**VVC 选层。** [Annex B 读取器](../analyzer/inputs/src/ingest/elementary/vvc_projection.rs) 默认依照 OPI 和 VPS 选择输出层集（OLS）和最高时间层，在新的编码视频序列开始时重新核对选择。多层 OLS 中，每层画面单独建立索引。可以追踪层间参考、参考图像缩放和不参与显示的参考层。被排除的单元仍保留原始位置。[多层预览](../codec/vvc/src/decode/layered.rs)会先解码同一访问单元内必需的下层画面，再重建上层。支持单个独立来源的层间预测，以及部分含重采样、同层短期参考和层间参考的组合。所选组内有画面失败时，整组不交付。依赖多个参考层、级联层间预测或需要跨层重放后缀 APS 时仍可检查语法和引用。
 
 本地 VVC Annex B 文件可用 `--vvc-operating-point OLS:HTID` 选层。OLS 是输出层集索引（0 至 256），HTID 是保留的最高 TemporalId（0 至 6）。实际取值还需满足码流约束，所选层集或时间层不存在时会报错。直播和 TS 输入不接受这个选项。
 
@@ -652,12 +652,13 @@ AV2 长度前缀完整但值为零时，只标记该前缀损坏并继续检查�
 **VVC 的参考与输出。** [解码图像缓冲区（DPB）](../codec/vvc/src/output.rs) 依据画面顺序计数（POC）、每个切片的长短期参考列表和重排限制确定显示顺序。码流结束单元（EOB）可触发剩余输出。单独的序列结束单元（EOS）或文件读完都不会触发剩余画面显示。
 
 - 独立起播标记要求配置齐全且不依赖更早后缀 APS 的 IDR。解码器还可从满足刷新条件的 CRA 或 GDR 重放。从 CRA 冷启动时跳过关联的 RASL。GDR 恢复期间按 H.266 §8.3.4 为允许生成的短期参考图填充中性样本，恢复前的画面不显示。需生成长期、层间或重采样参考图时拒绝重建。若依赖先前的后缀 APS，须从提供它的访问单元开始重放。
-- [原生解码样本](../codec/vvc/tests/decode.rs)覆盖 8 位和 10 位 4:2:0、10 位单色。PPS 启用图内混合 NAL 类型、预测需要不可用的参考像素或历史不完整时，重建会中断，直到出现新的有效刷新点。[参考图像重采样](../codec/vvc/src/decode/rpr.rs)支持部分缩放窗口、分辨率变化、双向预测和显式加权组合。需要生成的缺失参考图不参与重采样。码流含解码图像哈希 SEI 时，`doctor --decode` 可对裁剪前的分量平面核对 MD5、CRC 或校验和。结果见 `coverage.decode.picture_hashes`，不一致时报告 `PICTURE_HASH_MISMATCH`。
+- [原生解码样本](../codec/vvc/tests/decode.rs)覆盖 8 位和 10 位 4:2:0、10 位单色。PPS 启用图内混合 NAL 类型、预测需要不可用的参考像素或历史不完整时，重建会中断，直到出现新的有效刷新点。[参考图像重采样](../codec/vvc/src/decode/rpr.rs)支持部分缩放窗口、分辨率变化、双向预测和显式加权组合。需要生成的缺失参考图不参与重采样。波前并行编码的 P、B 图像仅在能按行恢复上下文和运动候选时重建。码流含解码图像哈希 SEI 时，`doctor --decode` 可对裁剪前的分量平面核对 MD5、CRC 或校验和。结果见 `coverage.decode.picture_hashes`，不一致时报告 `PICTURE_HASH_MISMATCH`。
 
 **AV2 的参考与输出。** [帧头解析](../codec/av2/src/frame/info.rs)跟踪预测和全局运动、量化与分段、变换和滤波参数、分块布局及后续分块组。一个时间单元可包含多幅编码画面，一幅画面可同时刷新多个参考槽。[输出跟踪](../codec/av2/src/assembly/output.rs)从闭环关键帧开始，对每个独立扩展层分别维护参考槽和待显示队列。时间层依赖决定可见参考槽，展开后的顺序提示值和嵌入层编号共同决定层内输出次序。层配置、操作点和图集声明均保留原始位置。
 
 - 一条指令可触发多幅画面显示。显示已有帧（SEF）可再次显示参考槽中的画面，无需生成第二幅重建图像。遇到历史中断、顺序冲突或不支持的层依赖时停止推导。仅到达文件末尾不会强行输出等待中的画面。
-- [原生像素重建](../codec/av2/src/decode.rs)支持 X0/M0 的 8 位或 10 位单色、4:2:0，要求参考历史连续且分块完整。常规时间分层码流会按实际参考列表和全局运动参数重建。支持符合后端约束的 Switch 和 RAS 画面，包括部分受限参考、CCSO 和 Wiener 滤波组合。多个分块组会在送入解码器时合并，原始位置仍可检查。多帧头可覆盖尺寸、分段表和分块网格，解码时核对实际生效值。[桥接帧](../codec/av2/src/decode/bridge.rs)可从已验证的参考槽重建，也可引用先前的桥接帧。普通预测直接使用桥接帧、源图所需的边缘样本不可用、选用自定义量化矩阵、BRU 分块激活、无法保留原有分块边界、展开后的预测距离超过 127、同一时间单元混用多个序列，或缺少闭环重启点时无法重建。
+- [原生像素重建](../codec/av2/src/decode.rs)使用[单独维护的 rav2d](https://github.com/Leonezz/rav2d/tree/yams/av2-conformance)，由工作区 [Cargo.toml](../Cargo.toml) 固定到完整提交号。支持 8 位和 10 位单色及 4:2:0。独立扩展层按 MSDO 逻辑流分别解码，同一流的嵌入层可共享参考槽并进行跨尺寸预测。4:2:2 和 4:4:4 需要逐图声明可核对全部分量的原始样本 MD5。显式重显也要单独核对该指令的原始样本声明，校验失败时不交付该次显示。
+- 重建使用实际选中的参考列表、全局运动和量化矩阵，包括自定义权重。支持部分 Switch 和 RAS 画面、CCSO 和 Wiener 滤波组合。多个分块组在送入解码器时合并，原始位置仍可检查。多帧头可覆盖尺寸、分段表和分块网格。[桥接帧](../codec/av2/src/decode/bridge.rs)可从已验证的参考槽重建，也可引用先前的桥接帧。普通预测直接使用桥接帧、边缘样本不可用、BRU 分块激活、无法保留分块边界、展开后的预测距离超过 127，或同一逻辑流缺少闭环重启点时停止重建。
 - 用 `--picture` 检查合成胶片颗粒前的重建样本。用 `--display` 查看显示事件时，Analyzer 先裁剪，再按显示指令选用的模型和种子在副本上合成颗粒。SEF 可添加、替换或移除颗粒，参考图像保持原样。
 - [帧元数据](../analyzer/inputs/src/ingest/elementary/av2_metadata.rs)记录声明、更新、取消和继承的来源。时间码的时、分、秒可分别追溯到不同的 OBU。码流携带解码帧哈希时，`doctor --decode` 会按声明核对重建或显示时的整帧、分量 MD5。显示已有帧时单独核验本次显示。整帧通过但某个分量不符时仍报告 `PICTURE_HASH_MISMATCH`。
 
