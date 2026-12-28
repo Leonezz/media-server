@@ -255,10 +255,14 @@ impl Recovery {
         } else {
             sampling.rows()
         };
-        // §§8.5.2.11–12. WPP can change the selected temporal slot after
-        // excluding B0. Validate the actual ColPic once before reusing
-        // its motion field across all tiles and CUs of this slice.
-        if sampling.wavefront(au)
+        // Native subblock verification needs CU traversal but preserves
+        // the signalled optical-flow tools for all other predictions.
+        let subblocks = sampling.native_subblocks(au);
+        let sample_cus = sampling.resamples() || subblocks;
+        // §§8.5.2.11–12, 8.5.5.2. Excluding WPP B0 or same-region A1
+        // can change the temporal candidate. Validate the actual ColPic
+        // once before reusing its motion field throughout this slice.
+        if (sampling.wavefront(au) || subblocks)
             && let Some(VvcReferenceSource::Picture { poc, .. }) = batch.references[0].collocated
         {
             let col = self
@@ -330,7 +334,7 @@ impl Recovery {
             budget,
             local.is_some(),
             rows,
-            sampling.resamples(),
+            sample_cus,
         )?;
         let mut adjusted = Vec::with_capacity(shifts.len());
         for shift in shifts {
@@ -384,7 +388,7 @@ impl Recovery {
             let placement = local.as_ref().map(|views| (i, views[step].rect));
             let row_layout = if placement.is_some()
                 || subsets
-                || (capture.walks_cus(sampling.resamples())
+                || (capture.walks_cus(sample_cus)
                     && layout.pic_height_in_ctbs_y > 1
                     && super::needs_row_history(au))
             {
@@ -439,9 +443,9 @@ impl Recovery {
             } else {
                 None
             };
-            let mut sampler = if sampling.resamples() {
+            let mut sampler = if sample_cus {
                 Some(Sampler::new(
-                    au,
+                    (au, subblocks.then_some(batch.poc)),
                     &walker,
                     self.active_sources(inter_layer),
                     self.unavailable.as_deref(),

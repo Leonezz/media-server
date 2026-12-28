@@ -573,6 +573,42 @@ fn sequential(data: &[u8]) -> Vec<VideoPlanes> {
 }
 
 #[test]
+fn same_region_subblocks_survive_cold_replay_without_prerequisite_maps() {
+    use analyzer_playback::model::SpatialMotion;
+
+    let data = include_bytes!("../../../codec/vvc/tests/vtm-sbtmvp-a1.vvc");
+    let session = open("subblocks.vvc", data.to_vec());
+    let expected = sequential(data);
+    let mut cursor = playback().video();
+    // POCs 1 and 3 both use POC 2 as ColPic. Seek to the last one
+    // first, then compare ordered and backwards seeks with a cold replay.
+    for i in [4, 0, 1, 2, 3, 4, 2, 4] {
+        let DecodeState::Ready(image) = select(&mut cursor, &session, i) else {
+            panic!("picture {i}");
+        };
+        assert!(image.picture_hash.as_ref().is_some_and(|h| h.is_verified()));
+        assert_eq!(image.planes, expected[i]);
+        assert_eq!(image.planes, ready(&mut playback().video(), &session, i));
+        if i == 2 {
+            let cu = image
+                .blocks
+                .as_ref()
+                .unwrap()
+                .coding_units()
+                .unwrap()
+                .visible()
+                .find(|cu| (cu.coded_rect.x, cu.coded_rect.y) == (32, 32))
+                .unwrap();
+            assert_eq!((cu.coded_rect.width, cu.coded_rect.height), (16, 16));
+            assert_eq!(
+                (cu.motion, cu.merge, cu.skip),
+                (SpatialMotion::Subblock, true, false)
+            );
+        }
+    }
+}
+
+#[test]
 fn cold_cra_replay_advances_through_skipped_rasl_without_returning_their_pixels() {
     let session = open("cra.vvc", refresh::VVENC[refresh::CRA_START..].to_vec());
     let frames = assemblies(&session).unwrap().frames();

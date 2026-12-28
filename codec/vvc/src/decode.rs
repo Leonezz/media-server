@@ -232,6 +232,18 @@ impl RowSyntax {
 }
 
 impl Sampling {
+    // Only unscaled pictures use the native subblock dispatch. An RPR
+    // operation keeps its own restrictions and interpolation strategy.
+    fn native_subblocks<S>(&self, au: &CodedPicture<'_, S>) -> bool {
+        matches!(self, Self::Uniform(shifts) if shifts.is_empty())
+            && parallel_sbtmvp(au.config())
+            && au.picture_header().ph_temporal_mvp_enabled_flag == Some(true)
+            && au
+                .slices()
+                .iter()
+                .any(|s| s.slice_type() == crate::access::VvcSliceType::B)
+    }
+
     fn wavefront<S>(&self, au: &CodedPicture<'_, S>) -> bool {
         matches!(self, Self::PerSample(RowSyntax::Subsets))
             && au
@@ -297,6 +309,19 @@ fn walker_sequence(config: &VvcConfig) -> Result<(), &'static str> {
     } else {
         Ok(())
     }
+}
+
+// §8.5.5.2. The walker can take a temporal displacement from A1 even
+// when it is in the same parallel merge region as the current CU.
+// Keep the motion-field owner across the CLVS, with or without CU maps.
+fn parallel_sbtmvp(config: &VvcConfig) -> bool {
+    let seq = config.sequence();
+    config.is_independent_layer()
+        && seq.sps_sbtmvp_enabled_flag == Some(true)
+        && !seq.sps_affine_enabled_flag
+        // A1 is on the bottom row of a CU at least eight samples
+        // high. A 4×4 region can never contain it and the CU origin.
+        && seq.sps_log2_parallel_merge_level_minus2 != 0
 }
 
 fn needs_row_history<S>(au: &CodedPicture<'_, S>) -> bool {
@@ -565,6 +590,7 @@ impl DecodePath {
                 .sps_ref_pic_resampling_enabled_flag;
             let leaves = rpr
                 || intra_row_sequence(au.config())
+                || parallel_sbtmvp(au.config())
                 || observe
                 || au.slices().len() > 1
                 || chroma_bdpcm(au.config())
@@ -644,6 +670,20 @@ impl DecodePath {
                 }
             }
         }
+        let subblocks = !batch.skipped_rasl && sampling.native_subblocks(au);
+        if subblocks {
+            let reason = "parallel SbTMVP traversal";
+            let seq = au.config().sequence();
+            if path != Self::Walker
+                || au.config().picture().tile_count() != 1
+                || au.config().picture().pps_ref_wraparound_enabled_flag
+                || seq.sps_ibc_enabled_flag
+                || seq.sps_act_enabled_flag == Some(true)
+            {
+                return Err(DecodeError::Unsupported(reason));
+            }
+            check_inter_traversal(au, reason, RowSyntax::Walker)?;
+        }
         if !matches!(&sampling, Sampling::Uniform(shifts) if shifts.is_empty()) {
             // The walker's wraparound and optical-flow gates apply to
             // all active references. Never suppress a native entry's tools.
@@ -661,8 +701,8 @@ impl DecodePath {
         } else if native && native_wavefront(au) {
             sampling = Sampling::PerSample(RowSyntax::Subsets);
         }
-        if sampling.wavefront(au) {
-            check_wavefront_references(au, batch)?;
+        if sampling.wavefront(au) || subblocks {
+            check_independent_references(au, batch)?;
         }
         Ok(DecodePlan {
             path,
@@ -672,10 +712,10 @@ impl DecodePath {
     }
 }
 
-// §§7.4.8, 8.3.6 and 8.5.2.12. The subset reader handles one
-// independent-layer slice. Its ColPic must name the signalled active
-// slot with matching geometry. Inactive RPL entries do not participate.
-fn check_wavefront_references<S, T>(
+// §§7.4.8, 8.3.6 and 8.5.2.12. WPP and SbTMVP both require the
+// signalled active ColPic slot with matching geometry. Inactive RPL
+// entries do not participate.
+fn check_independent_references<S, T>(
     au: &CodedPicture<'_, S>,
     batch: &VvcOutputBatch<T>,
 ) -> Result<(), DecodeError> {

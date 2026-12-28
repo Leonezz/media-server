@@ -160,6 +160,115 @@ fn coded(ref_idx: u8, poc: i32, dx_16: i32, dy_16: i32) -> Translation {
     }
 }
 
+// VTM 24.0, 64×64 synthetic motion, random access GOP16, QP 20,
+// Log2ParallelMergeLevel=6, SbTMVP=1, no affine, ALF, DBF or RPR.
+const SBTMVP_A1: &[u8] = include_bytes!("../vtm-sbtmvp-a1.vvc");
+
+#[test]
+fn same_region_a1_cannot_move_the_independent_collocated_block() {
+    // DecoderApp D_BLOCK_STATISTICS_ALL. A1 at (31,47) points to
+    // ColPic POC 4 with L1 (-96,0). It belongs to the same 64×64
+    // region as this 16×16 leaf. The unshifted centre at (40,40)
+    // gives L0 (+96,0) alone in all four subblocks of POC 2.
+    let pictures = alongside(SBTMVP_A1, BUDGET);
+    let map = pictures[2].block_map().unwrap();
+    assert_eq!(
+        map.at(31, 47).unwrap().motion,
+        InterMotion::Translational([Some(coded(0, 0, 96, 0)), Some(coded(0, 4, -96, 0))])
+    );
+    let cu = map.at(32, 32).unwrap();
+    assert_eq!(
+        (cu.rect.x, cu.rect.y, cu.rect.width, cu.rect.height),
+        (32, 32, 16, 16)
+    );
+    assert_eq!(
+        (cu.motion, cu.merge, cu.skip),
+        (InterMotion::Subblock, true, false)
+    );
+    assert_eq!(map.at(47, 47), Some(cu));
+
+    // Verify the native YUV even without DPH or space for the CU map.
+    // Both following pictures select the corrected POC 2 as ColPic.
+    let mut zero = Decoder::with_block_maps(0);
+    let stripped = without_suffix_sei_from(SBTMVP_A1, 0);
+    let expected = [
+        (
+            0,
+            "d1a7fb0a18a97d32ff1210265e18496dabc7ab2eb9f60af3de33962d1949bfa2",
+        ),
+        (
+            4,
+            "f089205d0b57963332943b05efbaac013a2ff855e4de37e03bf77b3041f2f5aa",
+        ),
+        (
+            2,
+            "4da198f79ae59ef92ba98f7e08a931c4fe7f760cebbaa544717731a324ee3d3c",
+        ),
+        (
+            1,
+            "25848ea921ab309f9995979f9ad7bdc79b4cc5becaacc4388b74eb94c3715f5a",
+        ),
+        (
+            3,
+            "76cc9022f505ff2cae749f1f0ff4f6893cd6d7ffeef4645619a279cd51172d69",
+        ),
+    ];
+    assert_eq!(
+        (pictures.len(), stripped.len()),
+        (expected.len(), expected.len())
+    );
+    for (i, (poc, digest)) in expected.into_iter().enumerate() {
+        let pic = &pictures[i];
+        assert_eq!(pic.poc(), poc);
+        assert!(matches!(
+            pic.hash_checks().next(),
+            Some(HashCheck::Compared {
+                y: true,
+                chroma: Some([true, true]),
+                ..
+            })
+        ));
+        let bare = zero.decode(&stripped[i]).unwrap().unwrap();
+        assert_eq!(bare.block_map(), Err(BlockMapError::BudgetExceeded));
+        assert!(bare.hash_checks().next().is_none());
+        assert_eq!(native_sha256(&bare), digest);
+        assert_eq!(native_sha256(pic), digest);
+    }
+}
+
+#[test]
+fn parallel_subblocks_require_the_signalled_collocated_slot() {
+    let frames = assemble(SBTMVP_A1);
+    let mut order = super::VvcOutputOrder::default();
+    let mut support = super::DecodeSupport::default();
+    for (i, au) in frames.iter().enumerate() {
+        let batch = order.observe(au, i).unwrap();
+        let refs = &batch.references[0];
+        if i == 2 {
+            assert_eq!(
+                au.config().sequence().sps_log2_parallel_merge_level_minus2,
+                4
+            );
+            assert_eq!(refs.collocated, Some(refs.lists[1][0].source));
+            assert_eq!(refs.collocated.unwrap().id(), Some(1));
+            let mut wrong = batch.clone();
+            wrong.references[0].collocated = Some(refs.lists[0][0].source);
+            let mut invalid = support;
+            assert!(matches!(
+                invalid.advance(au, &wrong),
+                Err(DecodeError::MissingReference)
+            ));
+            assert!(matches!(
+                invalid.advance(au, &batch),
+                Err(DecodeError::MissingReference)
+            ));
+        } else if i > 2 {
+            assert_eq!(refs.collocated.unwrap().id(), Some(2));
+        }
+        support.advance(au, &batch).unwrap();
+    }
+}
+
 #[test]
 fn vtm_p_slices_follow_a_single_ctu_alf_picture() {
     let pictures = alongside(VTM, BUDGET);

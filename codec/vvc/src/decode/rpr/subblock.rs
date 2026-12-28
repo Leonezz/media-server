@@ -34,7 +34,23 @@ const PROJECTION: &str = "mixed SbTMVP motion projection";
 const NONUNIFORM: &str = "mixed SbTMVP nonuniform motion projection";
 const PRECISION: &str = "mixed SbTMVP nonuniform motion precision";
 
+#[derive(Clone, Copy)]
+pub(super) enum Scope {
+    Independent,
+    Mixed,
+}
+
+impl Scope {
+    fn motion(self) -> &'static str {
+        match self {
+            Self::Independent => "independent SbTMVP motion projection",
+            Self::Mixed => PROJECTION,
+        }
+    }
+}
+
 pub(in crate::decode) struct Grid {
+    scope: Scope,
     fields: Vec<MvField>,
     history: Vec<MvField>,
     pub(super) prediction: Option<LumaFilter>,
@@ -45,14 +61,20 @@ impl Grid {
         // Each view registers an extra transform edge. Use it only when
         // deblocking is disabled for this slice (§8.8.3).
         if !deblocking_disabled || self.prediction != Some(LumaFilter::Normal) {
-            return Err(DecodeError::Unsupported(NONUNIFORM));
+            return Err(DecodeError::Unsupported(match self.scope {
+                Scope::Independent => "independent SbTMVP nonuniform motion projection",
+                Scope::Mixed => NONUNIFORM,
+            }));
         }
         let shift = AmvrShift::for_affine(false, 0);
         for m in &self.fields {
             if amvp::round_mv_amvr(m.mv_l0, shift) != m.mv_l0
                 || amvp::round_mv_amvr(m.mv_l1, shift) != m.mv_l1
             {
-                return Err(DecodeError::Unsupported(PRECISION));
+                return Err(DecodeError::Unsupported(match self.scope {
+                    Scope::Independent => "independent SbTMVP nonuniform motion precision",
+                    Scope::Mixed => PRECISION,
+                }));
             }
         }
         Ok(())
@@ -113,7 +135,7 @@ impl Grid {
         }
         for (sb, expected) in self.blocks(rect, [SIDE; 2]) {
             if Capture::uniform_motion(field, sb).ok() != Some(expected) {
-                return Err(DecodeError::Unsupported(PROJECTION));
+                return Err(DecodeError::Unsupported(self.scope.motion()));
             }
         }
         Ok(())
@@ -273,6 +295,7 @@ pub(super) fn prepare<'a, R: Copy>(
     refs: &VvcSliceReferences<R>,
     info: &LeafCuInfo,
     i: TemporalMergeInputs<'a>,
+    scope: Scope,
 ) -> Result<Projection<'a>> {
     let slots = slots(refs, i.current_poc)?;
     let centre = SbTmvpCenterLoc::derive(i.xcb, i.ycb, i.cb_w, i.cb_h, i.ctb_log2_size_y);
@@ -355,6 +378,7 @@ pub(super) fn prepare<'a, R: Copy>(
         LumaFilter::Affine
     });
     let grid = Grid {
+        scope,
         fields,
         history: walker.hmvp_table().entries.clone(),
         prediction,
@@ -364,13 +388,9 @@ pub(super) fn prepare<'a, R: Copy>(
         if grid.fields.iter().any(|m| *m != mv) {
             // Recovery has bound the effective SH value after PH/PPS overrides.
             grid.check_split(walker.slice_header().sh_deblocking_filter_disabled_flag)?;
-            return Ok(Projection::Split(Split {
-                grid,
-                input: i,
-                slots,
-            }));
+            return Ok(Projection::Split(Split { grid, input: i }));
         }
-        project(field, refs, info, &i, slots, mv, None)?
+        project(field, refs, info, &i, scope, mv, None)?
     } else {
         *info
     };
@@ -380,7 +400,6 @@ pub(super) fn prepare<'a, R: Copy>(
 pub(in crate::decode) struct Split<'a> {
     grid: Grid,
     input: TemporalMergeInputs<'a>,
-    slots: [Slot; 2],
 }
 
 impl Split<'_> {
@@ -434,7 +453,7 @@ impl Split<'_> {
                 refs,
                 &part,
                 &input,
-                self.slots,
+                self.grid.scope,
                 mv,
                 Some((rect, par)),
             )?;
@@ -445,7 +464,7 @@ impl Split<'_> {
                 return Err(DecodeError::InconsistentPicture);
             }
             if Capture::uniform_motion(walker.motion_field(), block).ok() != Some(mv) {
-                return Err(DecodeError::Unsupported(PROJECTION));
+                return Err(DecodeError::Unsupported(self.grid.scope.motion()));
             }
         }
         Ok(Expected::Subblocks(self.grid))
@@ -465,7 +484,7 @@ fn project<R: Copy>(
     refs: &VvcSliceReferences<R>,
     info: &LeafCuInfo,
     input: &TemporalMergeInputs<'_>,
-    slots: [Slot; 2],
+    scope: Scope,
     wanted: MvField,
     split: Option<(Rect, u32)>,
 ) -> Result<LeafCuInfo> {
@@ -483,7 +502,7 @@ fn project<R: Copy>(
         let poc = |n, idx| mmvd::active(refs, n, idx)?.source.poc();
         let ctx = AffineMvpRefContext {
             list: if list == 0 { RefList::L0 } else { RefList::L1 },
-            current_ref_poc: slots[list].poc,
+            current_ref_poc: poc(list, SBCOL_REF_IDX).ok_or(DecodeError::MissingReference)?,
             poc_of_l0_ref: &|idx| poc(0, idx),
             poc_of_l1_ref: &|idx| poc(1, idx),
         };
@@ -555,11 +574,11 @@ fn project<R: Copy>(
     }
     let (mut view, _) = mmvd::dispatch(info, wanted, shift, |list, _, mv| {
         let [a, _] = predictors[usize::from(list == amvp::RefList::L1)];
-        mmvd::checked_delta(mv, a, shift, PROJECTION)
+        mmvd::checked_delta(mv, a, shift, scope.motion())
     })?
     .ok_or(DecodeError::InconsistentPicture)?;
     // (662–667) accumulate the first difference into the second.
-    let second = |[a, b]: [MotionVector; 2]| mmvd::checked_delta(a, b, shift, PROJECTION);
+    let second = |[a, b]: [MotionVector; 2]| mmvd::checked_delta(a, b, shift, scope.motion());
     let cp = &mut view.inter.non_merge;
     cp.inter_affine_flag = true;
     cp.mvd_cp1_l0 = second(predictors[0])?;
@@ -675,8 +694,16 @@ mod tests {
             mv_l1: MotionVector { x: 32, y: 0 },
             ..Default::default()
         };
-        field.write_block(0, 0, 8, 8, left);
+        field.write_block(0, 0, 4, 8, left);
         let moved = MotionVector { x: 2, y: 0 };
+        // A vertical ternary split can place an 8×8 CU at x=4.
+        // A1=(3,7) then shares an 8×8 region but not a 4×4 one.
+        assert_eq!(shifts(&field, &refs, 0, [4, 0], 8, 2), [moved; 2]);
+        assert_eq!(
+            shifts(&field, &refs, 0, [4, 0], 8, 3),
+            [moved, MotionVector::ZERO]
+        );
+        field.write_block(4, 0, 4, 8, left);
         assert_eq!(shifts(&field, &refs, 0, [8, 0], 8, 3), [moved; 2]);
         assert_eq!(
             shifts(&field, &refs, 0, [8, 0], 8, 5),
@@ -705,6 +732,7 @@ mod tests {
         let l0 = MotionVector { x: -144, y: 0 };
         let l1 = MotionVector { x: -32, y: 0 };
         let mut grid = Grid {
+            scope: Scope::Mixed,
             fields: vec![
                 temporal_merge(None, Some(left)).unwrap(),
                 temporal_merge(Some(l0), Some(l1)).unwrap(),
@@ -727,6 +755,13 @@ mod tests {
         assert!(matches!(
             grid.check_split(true),
             Err(DecodeError::Unsupported(PRECISION))
+        ));
+        grid.scope = Scope::Independent;
+        assert!(matches!(
+            grid.check_split(true),
+            Err(DecodeError::Unsupported(
+                "independent SbTMVP nonuniform motion precision"
+            ))
         ));
     }
 
@@ -759,6 +794,7 @@ mod tests {
         field.write_block(64, 16, 32, 8, top);
         field.write_block(64, 24, 32, 8, bottom);
         let grid = Grid {
+            scope: Scope::Mixed,
             fields: vec![top, top, top, top, bottom, bottom, bottom, bottom],
             history: vec![bottom, top],
             prediction: None,

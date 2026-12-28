@@ -3,6 +3,7 @@
 use super::{
     DecodeError, Projection, Result, Sampler, VvcReferenceSource, VvcReferenceTarget,
     VvcSliceReferences, mmvd,
+    subblock::{self, Scope},
 };
 use oxideav_h266::{
     amvp::{
@@ -48,27 +49,35 @@ impl Sampler<'_> {
         if info.pred_mode != CuPredMode::Inter {
             return Ok(None);
         }
-        let Some(poc) = self.mixed_temporal_poc(refs) else {
+        let merge = &info.inter.merge_data;
+        let (poc, scope) = if let Some(poc) = self.subblock_poc {
+            if !merge.merge_subblock_flag {
+                return Ok(None);
+            }
+            (poc, Scope::Independent)
+        } else if let Some(poc) = self.mixed_temporal_poc(refs) {
+            (poc, Scope::Mixed)
+        } else {
             return Ok(None);
         };
-        let merge = &info.inter.merge_data;
         if info.tree != TreeType::SingleTree
             || merge.ciip_flag
             || merge.gpm_flag
             || info.inter.non_merge.inter_affine_flag
         {
-            return Err(DecodeError::Unsupported(
-                "mixed inter-layer temporal MVP mode",
-            ));
+            return Err(DecodeError::Unsupported(match scope {
+                Scope::Independent => "independent SbTMVP mode",
+                Scope::Mixed => "mixed inter-layer temporal MVP mode",
+            }));
         }
         let binding = refs.lists[list]
             .get(index)
             .filter(|r| r.active)
             .ok_or(DecodeError::MissingReference)?;
-        let col = self.pictures.get(
-            binding.target,
-            binding.source.poc().ok_or(DecodeError::MissingReference)?,
-        )?;
+        let VvcReferenceSource::Picture { poc: col_poc, .. } = binding.source else {
+            return Err(DecodeError::MissingReference);
+        };
+        let col = self.pictures.get(binding.target, col_poc)?;
         let t = Temporal::new(walker, info, refs, poc, list, &col.picture);
         if merge.merge_subblock_flag {
             let tools = &walker.sps().tool_flags;
@@ -77,9 +86,12 @@ impl Sampler<'_> {
                 || merge.merge_subblock_idx != 0
                 || !matches!(binding.target, VvcReferenceTarget::ShortTerm(_))
             {
-                return Err(DecodeError::Unsupported("mixed inter-layer subblock merge"));
+                return Err(DecodeError::Unsupported(match scope {
+                    Scope::Independent => "independent SbTMVP candidate",
+                    Scope::Mixed => "mixed inter-layer subblock merge",
+                }));
             }
-            return super::subblock::prepare(walker, refs, info, t.input).map(Some);
+            return subblock::prepare(walker, refs, info, t.input, scope).map(Some);
         }
         let projected = if info.inter.general_merge_flag {
             t.merge(walker, info, self.mmvd_fullpel)
