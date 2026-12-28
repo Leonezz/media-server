@@ -2,7 +2,7 @@ use std::time::Instant;
 
 use codec_common::video::VideoCodecCommon;
 use media_core::{
-    MediaFrame,
+    MediaFrame, StreamMetadata,
     delivery::interleave::{AvInterleave, Lane},
 };
 use mpegts_adapter::{
@@ -224,13 +224,59 @@ impl TsSource {
 /// temporal subsets use distinct PIDs. Merge only a confirmed VVC/audio pair.
 #[derive(Default)]
 struct TsOrder {
-    pair: Option<MpegTsStreamInfo>,
+    vvc: Option<MpegTsStreamInfo>,
     queue: AvInterleave<()>,
 }
 
 impl TsOrder {
+    // PMT edits to audio, PCR or temporal subsets do not end a logical
+    // video track. In particular, releasing the old audio here could put
+    // it ahead of a picture still buffered by the video assembler.
+    fn select(
+        &mut self,
+        info: Option<&MpegTsStreamInfo>,
+        batch: &mut Vec<MediaFrame>,
+    ) -> Option<MediaFrame> {
+        let next = info.filter(|i| i.video_codec == Some(VideoCodecCommon::VVC));
+        if self.vvc.as_ref() == next {
+            return None;
+        }
+        let previous = std::mem::replace(&mut self.vvc, next.cloned());
+        let same_video = previous.as_ref().zip(next).is_some_and(|(old, new)| {
+            old.program_number == new.program_number && old.video_pid == new.video_pid
+        });
+        if !same_video {
+            self.queue.finish(|_, frame, ()| batch.push(frame));
+            self.queue = AvInterleave::default();
+        }
+        let next = next?;
+        if next.audio_pid.is_none() {
+            self.queue
+                .pause(Lane::Audio, &mut |_, frame, ()| batch.push(frame));
+            return None;
+        }
+        if same_video {
+            if previous.as_ref().and_then(|old| old.audio_pid) != next.audio_pid {
+                self.queue.resume(Lane::Audio);
+            }
+            return None;
+        }
+        // A split read can place the first audio config and the first
+        // VVC AU on opposite sides of RTSP's short discovery window.
+        // The selected PMT already identifies both tracks, but neither
+        // codec configuration can be inferred from it.
+        Some(MediaFrame::Metadata {
+            timestamp_nano: 0,
+            metadata: Box::new(StreamMetadata {
+                video_codec: next.video_codec,
+                audio_codec: next.audio_codec,
+                ..Default::default()
+            }),
+        })
+    }
+
     fn offer(&mut self, now: Instant, frame: MediaFrame, batch: &mut Vec<MediaFrame>) {
-        if self.pair.is_none() {
+        if self.vvc.is_none() {
             batch.push(frame);
             return;
         }
@@ -280,13 +326,13 @@ impl TsOrder {
                 demux.push_bytes_traced(step, emit)
             };
             if psi {
-                let selected = demux.stream_info().filter(|info| {
-                    info.video_codec == Some(VideoCodecCommon::VVC) && info.audio_pid.is_some()
-                });
-                if self.pair.as_ref() != selected {
-                    self.queue.finish(|_, frame, ()| batch.push(frame));
-                    self.queue = AvInterleave::default();
-                    self.pair = selected.cloned();
+                if let Some(hint) = self.select(demux.stream_info(), batch) {
+                    retained = retained.saturating_add(hint.retained_bytes());
+                    if retained <= max_bytes {
+                        batch.push(hint);
+                    } else {
+                        after_psi.clear();
+                    }
                 }
                 for frame in after_psi.drain(..) {
                     self.offer(now, frame, batch);
@@ -324,6 +370,17 @@ mod tests {
     const MIXED: &[u8] = include_bytes!("../../../tests/e2e/vvenc-b-aac.ts.bin");
     const PREFIX: usize = 9 * TS_PACKET_LEN;
 
+    fn assert_pair(frame: MediaFrame) {
+        let MediaFrame::Metadata { metadata, .. } = frame else {
+            panic!("the PMT must announce both tracks before either configuration");
+        };
+        assert_eq!(metadata.video_codec, Some(VideoCodecCommon::VVC));
+        assert_eq!(
+            metadata.audio_codec,
+            Some(codec_common::audio::AudioCodecCommon::AAC)
+        );
+    }
+
     fn source(capacity: usize) -> (TsSource, mpsc::Receiver<MediaFrame>) {
         let (tx, rx) = mpsc::channel(capacity);
         (
@@ -345,6 +402,7 @@ mod tests {
         let (mut writer, mut reader) = tokio::io::duplex(MIXED.len());
         writer.write_all(&MIXED[..PREFIX]).await.unwrap();
         let task = tokio::spawn(async move { source.read_pass(&mut reader, None).await });
+        assert_pair(rx.recv().await.unwrap());
         assert!(matches!(
             rx.recv().await,
             Some(MediaFrame::AudioConfig { .. })
@@ -388,7 +446,7 @@ mod tests {
             let read = async move {
                 let mut times = Vec::new();
                 while let Some(frame) = rx.recv().await {
-                    if !frame.is_sequence_header() {
+                    if !frame.is_sequence_header() && !frame.is_metadata() {
                         times.push((frame.get_decode_timestamp_ns(), frame.is_audio()));
                     }
                 }
@@ -415,6 +473,7 @@ mod tests {
             yams_diagnostics::find_source::<MpegTsAdapterError>(&err),
             Some(MpegTsAdapterError::ContinuityDiscontinuity { .. })
         ));
+        assert_pair(rx.try_recv().unwrap());
         assert!(matches!(rx.try_recv(), Ok(MediaFrame::AudioConfig { .. })));
         assert!(matches!(rx.try_recv(), Ok(MediaFrame::Audio { .. })));
         assert!(rx.try_recv().is_err());
@@ -422,12 +481,53 @@ mod tests {
     }
 
     #[test]
+    fn moving_only_the_audio_pid_keeps_the_video_wait_and_the_prior_audio_order() {
+        let mut demux = MpegTsStreamDemuxEngine::new(Default::default());
+        let mut order = TsOrder::default();
+        let mut batch = Vec::new();
+        let now = Instant::now();
+        order
+            .decode(&mut demux, &MIXED[..PREFIX], now, usize::MAX, &mut batch)
+            .unwrap();
+        assert_eq!(batch.len(), 2);
+        assert_pair(batch.remove(0));
+        assert!(matches!(batch.pop(), Some(MediaFrame::AudioConfig { .. })));
+        let mut replacement = demux.stream_info().unwrap().clone();
+        replacement.audio_pid = Some(mpegts_formats::Pid::new(0x102).unwrap());
+        assert_ne!(
+            replacement.audio_pid,
+            demux.stream_info().unwrap().audio_pid
+        );
+        assert!(order.select(Some(&replacement), &mut batch).is_none());
+        assert!(batch.is_empty());
+        order
+            .decode(&mut demux, &MIXED[PREFIX..], now, usize::MAX, &mut batch)
+            .unwrap();
+        order
+            .decode(&mut demux, &[], now, usize::MAX, &mut batch)
+            .unwrap();
+        order.queue.finish(|_, f, ()| batch.push(f));
+        let times = batch
+            .iter()
+            .filter(|f| !f.is_sequence_header())
+            .map(|f| (f.get_decode_timestamp_ns(), f.is_audio()))
+            .collect::<Vec<_>>();
+        assert_eq!(times.len(), 34);
+        assert!(times.is_sorted());
+    }
+
+    #[test]
     fn decoded_batch_is_bounded_including_configuration_bytes() {
         let mut demux = MpegTsStreamDemuxEngine::new(Default::default());
         let mut frames = Vec::new();
         demux.push_bytes(&MIXED[..PREFIX], &mut frames).unwrap();
-        let cost = frames[0].retained_bytes();
-        for (budget, kept) in [(cost - 1, 0), (cost, 1)] {
+        let hint = MediaFrame::Metadata {
+            timestamp_nano: 0,
+            metadata: Default::default(),
+        }
+        .retained_bytes();
+        let cost = hint + frames[0].retained_bytes();
+        for (budget, kept) in [(hint - 1, 0), (cost - 1, 1), (cost, 2)] {
             let mut order = TsOrder::default();
             let mut demux = MpegTsStreamDemuxEngine::new(Default::default());
             let mut frames = Vec::new();
