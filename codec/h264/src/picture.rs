@@ -20,6 +20,9 @@ pub use dpb::Slot as ReferenceSlot;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Picture {
+    /// PPS selected by the first primary slice, before any complementary
+    /// field or redundant slice can select another PPS.
+    pub pps_id: u8,
     pub frame_num: u16,
     /// PicOrderCnt used for list construction and prediction before MMCO 5.
     pub prediction_poc: i64,
@@ -284,6 +287,7 @@ impl PictureTracker {
         self.dpb.mark(&first, sps, poc, id)?;
         Ok(Picture {
             video_signal: sps.video_signal(),
+            pps_id: first.pic_parameter_set_id,
             frame_num: first.frame_num,
             prediction_poc,
             prediction_fields: order.fields,
@@ -308,6 +312,7 @@ impl PictureTracker {
             return Err(invalid("field in frame-only AVC sequence"));
         }
         let reference = first.nal_ref_idc != 0;
+        let pps_id = first.pic_parameter_set_id;
         let mut header = first;
         let mut fields = [0; 2];
         let mut parity = Parity::of(&header)?;
@@ -372,6 +377,7 @@ impl PictureTracker {
         }
         Ok(Picture {
             video_signal: sps.video_signal(),
+            pps_id,
             frame_num: header.frame_num,
             prediction_poc: poc,
             prediction_fields: fields,
@@ -641,7 +647,8 @@ mod tests {
 
     #[test]
     fn redundant_slice_can_change_pps_without_advancing_the_picture() {
-        let (primary, sps) = fixture();
+        let (mut primary, sps) = fixture();
+        primary.pic_parameter_set_id = 3;
         let mut redundant = primary.clone();
         redundant.pic_parameter_set_id += 1;
         assert!(!primary.same_picture(&redundant));
@@ -652,6 +659,7 @@ mod tests {
         let picture = tracker
             .push(1, [Ok((primary, &sps)), Ok((redundant, &sps))])
             .unwrap();
+        assert_eq!(picture.pps_id, 3);
         assert_eq!(picture.slices.len(), 2);
         assert_eq!(picture.poc, 0);
     }

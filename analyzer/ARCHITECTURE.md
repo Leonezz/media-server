@@ -987,6 +987,17 @@ the replay budget. Stop optional prefetch at the last complete record when
 a budget, layout or clock check fails. Give a redisplay the timestamp of its trigger. Decline records with
 multiple displays, unverified dependencies, or separate alpha.
 
+For AVC, the picture tracker records the first primary slice's PPS ID.
+Resolve it in the snapshot at that slice's byte offset. Layout checks and
+parameter selection can then run without reading coded payloads. Charge
+each sample to the replay budget before joining its chunks.
+A sequence can allow fields while the picture uses a complete,
+non-adaptive frame. VA and D3D11 can report mixed caps and an interlaced
+buffer for that frame. Accept this combination only with the frame coding
+proof and full output dimensions. Reject single fields and repeated fields
+on both the buffer and the mapped video frame. Independent fields and MBAFF
+use native reconstruction for their field-specific chroma rows.
+
 Pass a complete, representable VPx or AV1 color signal to the device.
 End prefetch at a signal change and check the returned range before conversion.
 Associate each NV12 or P010 output with the original timestamp in its

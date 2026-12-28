@@ -125,6 +125,7 @@ impl Input {
             let candidate = next.h26x_420()?;
             if candidate.size != shape.size
                 || candidate.depth != shape.depth
+                || candidate.scan != shape.scan
                 || candidate.profile != shape.profile
             {
                 return None;
@@ -267,6 +268,48 @@ mod tests {
     use analyzer_core::FrameKind;
     use analyzer_inputs::Inputs;
     use std::path::PathBuf;
+
+    #[test]
+    fn avc_frame_grid_reaches_the_output_and_bounds_prefetch() {
+        use crate::output::Layout;
+        use analyzer_display_source::FrameScan;
+
+        let bytes = include_bytes!("../../display-source/tests/support/avc-frame.mp4").as_slice();
+        let session = Inputs::from_bytes("frame.mp4", bytes.into(), None).unwrap();
+        let target = session
+            .frames
+            .iter()
+            .find(|f| f.kind == FrameKind::VideoKey)
+            .unwrap()
+            .id;
+        let request = Request::new(&session, target).unwrap();
+        let mut batch = Batch::prepare(&session, &request, target, &mut || false).unwrap();
+        assert_eq!(
+            Layout::for_batch(&batch).scan,
+            FrameScan::AvcFrameInFieldSequence
+        );
+        assert!(batch.units.len() > 1);
+        let next = batch.units[1].sample.id;
+        assert!(
+            batch
+                .input
+                .following_color(&session, &request, next)
+                .is_some()
+        );
+
+        // Isolate a change of scan mode while leaving the profile, size,
+        // sample description and color of the next picture unchanged.
+        let Input::Nalu(_, shape) = &mut batch.input else {
+            panic!()
+        };
+        shape.scan = FrameScan::Progressive;
+        assert!(
+            batch
+                .input
+                .following_color(&session, &request, next)
+                .is_none()
+        );
+    }
 
     #[test]
     fn optional_pts_conflict_leaves_the_complete_target_and_its_clock_intact() {

@@ -1722,6 +1722,7 @@ mod block_tests {
             dpb: Default::default(),
             poc: 2,
             details: PictureDetails::FrameNumber {
+                pps_id: 0,
                 frame_num: 3,
                 prediction_poc: 2,
             },

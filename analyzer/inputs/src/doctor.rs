@@ -1254,6 +1254,7 @@ mod tests {
             dpb: Default::default(),
             poc: 4,
             details: PictureDetails::FrameNumber {
+                pps_id: 0,
                 frame_num: 2,
                 prediction_poc: 4,
             },

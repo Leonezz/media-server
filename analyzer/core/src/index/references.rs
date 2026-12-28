@@ -33,6 +33,8 @@ pub struct PictureReferences {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum PictureDetails {
     FrameNumber {
+        /// PPS of the first primary slice, resolved at its own byte offset.
+        pps_id: u8,
         frame_num: u16,
         /// Current picture's POC before MMCO 5 resets the stored POC to zero.
         prediction_poc: i64,

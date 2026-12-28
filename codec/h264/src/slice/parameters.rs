@@ -283,23 +283,28 @@ impl AvcParameterSets {
         Pps::inspect_bytes_with(body, chroma)
     }
 
-    fn selected(&self, pps_id: u8) -> Option<(&Bytes, &Bytes)> {
+    fn selected(&self, pps_id: u8) -> Option<(&Bytes, &Bytes, &Sps)> {
         let (pps, picture) = self.pictures.get(&pps_id)?;
-        let (sps, _) = self.sequences.get(&picture.seq_parameter_set_id)?;
-        Some((sps, pps))
+        let (sps, sequence) = self.sequences.get(&picture.seq_parameter_set_id)?;
+        Some((sps, pps, sequence))
+    }
+
+    /// Resolve a previously parsed slice against its original snapshot.
+    pub fn decoder_sps(&self, pps_id: u8) -> Option<&Sps> {
+        self.selected(pps_id).map(|(_, _, sequence)| sequence)
     }
 
     /// EBSP payloads active at a particular slice. Reusing an ID later must
     /// not change the SPS or PPS used to decode this picture.
     pub fn decoder_ebsp(&self, pps_id: u8) -> Option<(&[u8], &[u8])> {
-        let (sps, pps) = self.selected(pps_id)?;
+        let (sps, pps, _) = self.selected(pps_id)?;
         Some((sps, pps))
     }
 
     /// Selected SPS and PPS in decoder order, with canonical NAL headers.
     /// Preserve the stored EBSP, including emulation prevention bytes.
     pub fn decoder_nalus(&self, pps_id: u8) -> Option<[NalUnit; 2]> {
-        let (sps, pps) = self.selected(pps_id)?;
+        let (sps, pps, _) = self.selected(pps_id)?;
         Some([
             NalUnit::new(Self::SPS_HEADER, sps.clone()),
             NalUnit::new(Self::PPS_HEADER, pps.clone()),
