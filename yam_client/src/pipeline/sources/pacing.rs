@@ -4,7 +4,87 @@ use media_core::MediaFrame;
 use tokio::sync::mpsc;
 use tokio_util::sync::CancellationToken;
 
-use crate::cli::PaceMode;
+use crate::{
+    cli::PaceMode,
+    errors::{ClientError, ClientResult},
+};
+
+/// MPEG-TS has no per-sample duration. Estimate the missing tail once at
+/// EOF from that track's last positive DTS interval, never from another track.
+#[derive(Default)]
+struct TrackTail {
+    previous_dts: Option<u64>,
+    cadence: Option<u64>,
+    latest_without_duration: Option<u64>,
+}
+
+impl TrackTail {
+    fn end(&self) -> ClientResult<u64> {
+        match self.latest_without_duration {
+            None => Ok(0),
+            Some(timestamp) => timestamp
+                .checked_add(self.cadence.unwrap_or(33_333_333))
+                .ok_or_else(loop_clock_error),
+        }
+    }
+}
+
+/// Derive the repeat interval from selected samples. A global mvhd can
+/// include unselected tracks, and the last decoded picture need not display last.
+#[derive(Default)]
+pub(super) struct LoopSpan {
+    first_ns: Option<u64>,
+    end_ns: u64,
+    video: TrackTail,
+    audio: TrackTail,
+}
+
+impl LoopSpan {
+    pub(super) fn observe(&mut self, frame: &MediaFrame) -> ClientResult<()> {
+        let (track, duration) = match frame {
+            MediaFrame::Video { frame_info, .. } => {
+                (&mut self.video, frame_info.timestamp.decode_duration_ns())
+            }
+            MediaFrame::Audio { frame_info, .. } => (&mut self.audio, frame_info.duration_nano),
+            _ => return Ok(()),
+        };
+        let dts = frame.get_decode_timestamp_ns();
+        let pts = frame.get_presentation_timestamp_ns();
+        self.first_ns = Some(self.first_ns.map_or(dts.min(pts), |t| t.min(dts).min(pts)));
+        if let Some(previous) = track.previous_dts.replace(dts)
+            && dts > previous
+        {
+            track.cadence = Some(dts - previous);
+        }
+        let latest = dts.max(pts);
+        if let Some(duration) = duration {
+            let end = latest
+                .checked_add(duration.get())
+                .ok_or_else(loop_clock_error)?;
+            self.end_ns = self.end_ns.max(end);
+        } else {
+            track.latest_without_duration =
+                Some(track.latest_without_duration.unwrap_or(0).max(latest));
+        }
+        Ok(())
+    }
+
+    pub(super) fn next_offset(&self, offset: u64) -> ClientResult<u64> {
+        let start = self.first_ns.ok_or_else(loop_clock_error)?;
+        let end = self.end_ns.max(self.video.end()?).max(self.audio.end()?);
+        let next = offset
+            .checked_add(end - start)
+            .ok_or_else(loop_clock_error)?;
+        end.checked_add(next).ok_or_else(loop_clock_error)?;
+        Ok(next)
+    }
+}
+
+fn loop_clock_error() -> ClientError {
+    ClientError::InvalidArgument(
+        "file loop requires a nonempty media interval within the timestamp range".into(),
+    )
+}
 
 /// Extract decode timestamp in nanoseconds for realtime pacing and loop continuity.
 pub fn frame_timestamp_ns(frame: &MediaFrame) -> Option<u64> {

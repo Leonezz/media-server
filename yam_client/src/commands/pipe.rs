@@ -5,7 +5,7 @@ use tokio_util::sync::CancellationToken;
 use crate::{
     cli::{FileInputFormat, GlobalOpts, PipeArgs},
     commands::with_ctrl_c,
-    errors::ClientResult,
+    errors::{ClientError, ClientResult},
     pipeline::{
         PipelineReport, run_with_tap,
         sinks::{
@@ -14,8 +14,8 @@ use crate::{
             stats::spawn_stats_sink,
         },
         sources::{
-            flv::spawn_flv_source,
-            mp4::{Mp4SourceConfig, is_mp4_file_path, spawn_mp4_source},
+            FileSource,
+            mp4::is_mp4_file_path,
             protocol::{ProtocolPullConfig, spawn_protocol_pull_source},
             synthetic::spawn_synthetic_source,
         },
@@ -43,6 +43,13 @@ pub async fn execute(global: GlobalOpts, args: PipeArgs) -> ClientResult<Pipelin
             )
         })
         .transpose()?;
+    if args.in_format == Some(FileInputFormat::Ts)
+        && (pull_target.is_some() || args.input == "synthetic")
+    {
+        return Err(ClientError::InvalidArgument(
+            "--in-format ts requires a local file or stdin ('-')".into(),
+        ));
+    }
     let outputs = args
         .outputs
         .iter()
@@ -100,36 +107,27 @@ pub async fn execute(global: GlobalOpts, args: PipeArgs) -> ClientResult<Pipelin
         };
         spawn_protocol_pull_source(cfg, tap.producer(), cancel.clone())?
     } else {
-        let use_mp4 = match args.in_format {
-            Some(FileInputFormat::Mp4) => true,
-            Some(FileInputFormat::Flv) => false,
-            None => args.input != "-" && is_mp4_file_path(&args.input),
-        };
-        if use_mp4 {
-            let mut cenc_keys = mp4_adapter::cenc::CencKeyRing::default();
-            for k in &global.cenc_keys {
-                cenc_keys.insert(k.clone());
+        let format = args.in_format.unwrap_or_else(|| {
+            if Path::new(&args.input)
+                .extension()
+                .is_some_and(|ext| ext.eq_ignore_ascii_case("ts"))
+            {
+                FileInputFormat::Ts
+            } else if args.input != "-" && is_mp4_file_path(&args.input) {
+                FileInputFormat::Mp4
+            } else {
+                FileInputFormat::Flv
             }
-            spawn_mp4_source(
-                Mp4SourceConfig {
-                    input: args.input.clone(),
-                    loop_input: args.loop_input,
-                    pace: args.pace,
-                    video_track_id: args.video_track,
-                    audio_track_id: args.audio_track,
-                    cenc_keys,
-                    include_subtitles: global.pull_subtitles,
-                },
-                cancel.clone(),
-            )?
-        } else {
-            spawn_flv_source(
-                args.input.clone(),
-                args.loop_input,
-                args.pace,
-                cancel.clone(),
-            )?
+        });
+        FileSource {
+            format,
+            input: args.input,
+            loop_input: args.loop_input,
+            pace: args.pace,
+            video_track: args.video_track,
+            audio_track: args.audio_track,
         }
+        .spawn(&global, cancel.clone())?
     };
 
     let sinks = outputs

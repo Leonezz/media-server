@@ -192,21 +192,16 @@ impl TestServer {
     }
 }
 
-#[tokio::test]
-async fn vvc_http_ts_pipe_publishes_rtsp_and_records_a_replayed_picture() {
+fn vtm_transport(
+    times_ms: &[u64],
+) -> (bytes::BytesMut, usize, codec_common::video::VideoFrameUnit) {
     use bytes::BytesMut;
-    use clap::Parser;
     use codec_common::{
         FrameType, MediaFrameTimestamp,
-        video::{VideoCodecCommon, VideoFrameInfo, VideoFrameUnit, reader::parse_to_nal_units},
+        video::{VideoCodecCommon, VideoFrameInfo, reader::parse_to_nal_units},
     };
     use media_core::MediaFrame;
-    use mpegts_adapter::{MpegTsMuxer, MpegTsStreamDemuxEngine};
-    use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
-    use yam_client::{
-        cli::{ClientCli, Command},
-        pipeline::sinks::stats::evaluate_assertions,
-    };
+    use mpegts_adapter::MpegTsMuxer;
 
     // Repeat the VTM IDR (the second AUD starts at 364) so the TS demuxer
     // can establish an AU boundary without reaching end of stream.
@@ -215,7 +210,7 @@ async fn vvc_http_ts_pipe_publishes_rtsp_and_records_a_replayed_picture() {
     let mut mux = MpegTsMuxer::new(Default::default()).unwrap();
     let mut ts = BytesMut::new();
     let mut split = 0;
-    for ms in [0, 40, 80, 120] {
+    for &ms in times_ms {
         split = ts.len();
         mux.push_frame(
             &MediaFrame::Video {
@@ -230,6 +225,22 @@ async fn vvc_http_ts_pipe_publishes_rtsp_and_records_a_replayed_picture() {
         )
         .unwrap();
     }
+    (ts, split, key)
+}
+
+#[tokio::test]
+async fn vvc_http_ts_pipe_publishes_rtsp_and_records_a_replayed_picture() {
+    use clap::Parser;
+    use codec_common::video::VideoFrameUnit;
+    use media_core::MediaFrame;
+    use mpegts_adapter::MpegTsStreamDemuxEngine;
+    use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+    use yam_client::{
+        cli::{ClientCli, Command},
+        pipeline::sinks::stats::evaluate_assertions,
+    };
+
+    let (ts, split, key) = vtm_transport(&[0, 40, 80, 120]);
     let srv = TestServer::start().await;
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let source = format!("http://{}/source.ts", listener.local_addr().unwrap());
@@ -3036,6 +3047,9 @@ async fn synthetic_gb28181_push_defaults_to_pcmu_and_explicit_opus_fails_closed(
 
     tasks.shutdown().await;
 }
+
+#[path = "e2e/local_ts.rs"]
+mod local_ts;
 
 #[path = "e2e/whip.rs"]
 mod whip;

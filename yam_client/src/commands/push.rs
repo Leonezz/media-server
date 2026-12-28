@@ -3,7 +3,7 @@ use std::path::Path;
 use tokio_util::sync::CancellationToken;
 
 use crate::{
-    cli::{GlobalOpts, PushArgs, PushSourceKind, SyntheticAudioChoice},
+    cli::{FileInputFormat, GlobalOpts, PushArgs, PushSourceKind, SyntheticAudioChoice},
     commands::with_ctrl_c,
     errors::{ClientError, ClientResult},
     pipeline::{
@@ -12,11 +12,7 @@ use crate::{
             protocol::{ProtocolPushConfig, spawn_protocol_push_sink},
             recording::prepare_outputs,
         },
-        sources::{
-            flv::spawn_flv_source,
-            mp4::{Mp4SourceConfig, spawn_mp4_source},
-            synthetic::spawn_synthetic_source,
-        },
+        sources::{FileSource, synthetic::spawn_synthetic_source},
         validate_timeout,
     },
     target::{Direction, Endpoint, PreparedTarget},
@@ -33,49 +29,35 @@ pub async fn execute(global: GlobalOpts, args: PushArgs) -> ClientResult<Pipelin
     if let Some(d) = args.ice_restart_after {
         validate_timeout("ice_restart_after", d)?;
     }
-    let input = match args.source {
+    let format = match args.source {
         PushSourceKind::Synthetic => None,
-        PushSourceKind::Flv | PushSourceKind::Mp4 => args.input.as_deref().map(Path::new),
+        PushSourceKind::Flv => Some(FileInputFormat::Flv),
+        PushSourceKind::Mp4 => Some(FileInputFormat::Mp4),
+        PushSourceKind::Ts => Some(FileInputFormat::Ts),
     };
+    let input = format.and(args.input.as_deref()).map(Path::new);
     let tap = prepare_outputs(input, [], global.tap_out.as_deref())?;
     let cancel = CancellationToken::new();
     let setup_guard = cancel.clone().drop_guard();
 
-    let source = match args.source {
-        PushSourceKind::Synthetic => {
-            let mut synthetic = args.synthetic.clone();
-            if synthetic.audio.is_none() && matches!(target.endpoint, Endpoint::Gb28181(_)) {
-                synthetic.audio = Some(SyntheticAudioChoice::Pcmu);
-            }
-            spawn_synthetic_source(synthetic, cancel.clone())?
+    let source = if let Some(format) = format {
+        FileSource {
+            format,
+            input: args.input.ok_or_else(|| {
+                ClientError::InvalidArgument("file sources require --input <PATH_OR_->".into())
+            })?,
+            loop_input: args.loop_input,
+            pace: args.pace,
+            video_track: args.video_track,
+            audio_track: args.audio_track,
         }
-        PushSourceKind::Flv => {
-            let input = args.input.clone().ok_or_else(|| {
-                ClientError::InvalidArgument("--source flv requires --input <PATH_OR_->".into())
-            })?;
-            spawn_flv_source(input, args.loop_input, args.pace, cancel.clone())?
+        .spawn(&global, cancel.clone())?
+    } else {
+        let mut synthetic = args.synthetic.clone();
+        if synthetic.audio.is_none() && matches!(target.endpoint, Endpoint::Gb28181(_)) {
+            synthetic.audio = Some(SyntheticAudioChoice::Pcmu);
         }
-        PushSourceKind::Mp4 => {
-            let input = args.input.clone().ok_or_else(|| {
-                ClientError::InvalidArgument("--source mp4 requires --input <PATH>".into())
-            })?;
-            let mut cenc_keys = mp4_adapter::cenc::CencKeyRing::default();
-            for k in &global.cenc_keys {
-                cenc_keys.insert(k.clone());
-            }
-            spawn_mp4_source(
-                Mp4SourceConfig {
-                    input,
-                    loop_input: args.loop_input,
-                    pace: args.pace,
-                    video_track_id: args.video_track,
-                    audio_track_id: args.audio_track,
-                    cenc_keys,
-                    include_subtitles: global.pull_subtitles,
-                },
-                cancel.clone(),
-            )?
-        }
+        spawn_synthetic_source(synthetic, cancel.clone())?
     };
 
     let push_cfg = ProtocolPushConfig {

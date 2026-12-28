@@ -21,7 +21,7 @@ use crate::{
     errors::{ClientError, ClientResult},
     pipeline::{
         MediaSourceHandle, SingleTrack, SourceReport, join_result,
-        sources::pacing::{LoopPacer, shift_frame_timestamp},
+        sources::pacing::{LoopPacer, LoopSpan, shift_frame_timestamp},
     },
 };
 
@@ -183,48 +183,6 @@ fn selected_single_track<R: Read + Seek>(demux: &Mp4Demuxer<R>) -> Option<Single
 }
 
 type Frames = mpsc::Sender<MediaFrame>;
-
-/// Derive the repeat interval from the selected samples. A global mvhd
-/// can include unselected tracks, and the last TU need not display last.
-#[derive(Default)]
-struct LoopSpan {
-    first_ns: Option<u64>,
-    end_ns: u64,
-}
-
-impl LoopSpan {
-    fn observe(&mut self, frame: &MediaFrame) -> ClientResult<()> {
-        let duration = match frame {
-            MediaFrame::Video { frame_info, .. } => frame_info.timestamp.decode_duration_ns(),
-            MediaFrame::Audio { frame_info, .. } => frame_info.duration_nano,
-            _ => return Ok(()),
-        };
-        let dts = frame.get_decode_timestamp_ns();
-        let pts = frame.get_presentation_timestamp_ns();
-        let end = dts
-            .max(pts)
-            .checked_add(duration.map_or(33_333_333, |d| d.get()))
-            .ok_or_else(loop_clock_error)?;
-        self.first_ns = Some(self.first_ns.map_or(dts.min(pts), |t| t.min(dts).min(pts)));
-        self.end_ns = self.end_ns.max(end);
-        Ok(())
-    }
-
-    fn next_offset(&self, offset: u64) -> ClientResult<u64> {
-        let start = self.first_ns.ok_or_else(loop_clock_error)?;
-        let next = offset
-            .checked_add(self.end_ns - start)
-            .ok_or_else(loop_clock_error)?;
-        self.end_ns.checked_add(next).ok_or_else(loop_clock_error)?;
-        Ok(next)
-    }
-}
-
-fn loop_clock_error() -> ClientError {
-    ClientError::InvalidArgument(
-        "MP4 loop requires a nonempty media interval within the timestamp range".into(),
-    )
-}
 
 fn read_file(
     mut demux: Mp4Demuxer<BufReader<File>>,

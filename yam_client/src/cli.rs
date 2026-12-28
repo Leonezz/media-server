@@ -197,7 +197,7 @@ pub enum OutputFormat {
 
 #[derive(Debug, Clone, Subcommand)]
 pub enum Command {
-    /// Push a synthetic, FLV, or MP4/fMP4 media source to RTMP, RTSP, CMAF, WHIP, or MoQ
+    /// Push a synthetic, FLV, MP4/fMP4, or MPEG-TS source to RTMP, RTSP, SRT, RIST, CMAF, WHIP, MoQ, or GB/T 28181
     ///
     /// WHIP auto-detection negotiates tracks from media samples and configuration.
     /// A new track after negotiation ends the command with webrtc.whip_tracks_changed.
@@ -205,7 +205,7 @@ pub enum Command {
     Push(PushArgs),
     /// Pull media from HTTP-FLV, HTTP-fMP4, MPEG-TS, HLS, DASH, RTMP, RTSP, WHEP, or MoQ with assertions and optional file capture
     Pull(Box<PullArgs>),
-    /// Connect any input source (synthetic, FLV/MP4/stdin, or live pull URL) to one or more output sinks
+    /// Connect any input source (synthetic, FLV/MP4/MPEG-TS/stdin, or live pull URL) to one or more output sinks
     ///
     /// If an auto-detected WHIP output receives a new track after negotiation,
     /// webrtc.whip_tracks_changed stops all outputs. Existing recording files
@@ -244,12 +244,14 @@ pub enum PushSourceKind {
     Synthetic,
     Flv,
     Mp4,
+    Ts,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
 pub enum FileInputFormat {
     Flv,
     Mp4,
+    Ts,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
@@ -418,7 +420,7 @@ debug_options!(
 
 #[derive(Clone, Args)]
 pub struct PushArgs {
-    /// Target ingest URL (`rtmp(s)://`, `rtsp(s)://`, `moqt://`, `moq://`, `quic://`, `wt://`, or `http(s)://` with `--protocol`)
+    /// Target ingest URL (`rtmp(s)://`, `rtsp(s)://`, `srt://`, `rist://`, `moqt://`, `moq://`, `quic://`, `wt://`, or `http(s)://` with `--protocol`)
     /// GB/T 28181 accepts `sip://host:port?mediaIp=192.0.2.2` to pin a separate media gateway.
     pub target: String,
 
@@ -430,16 +432,17 @@ pub struct PushArgs {
     #[arg(long, value_enum, default_value_t = PushSourceKind::Synthetic)]
     pub source: PushSourceKind,
 
-    /// File path (FLV, MP4, or fMP4), or `-` for stdin (FLV or streaming fMP4).
+    /// File path (FLV, MP4, fMP4, or MPEG-TS), or `-` for stdin (FLV, streaming fMP4, or MPEG-TS).
+    /// For VVC in MPEG-TS use `--source ts --input sample.ts` with RTSP, SRT, or RIST.
     /// For experimental single-layer AV2 files use `--source mp4 --protocol cmaf`.
     #[arg(short, long, value_name = "PATH_OR_-")]
     pub input: Option<String>,
 
-    /// Loop FLV, MP4, or fMP4 file input
+    /// Loop FLV, MP4, fMP4, or MPEG-TS file input
     #[arg(long = "loop")]
     pub loop_input: bool,
 
-    /// Pacing mode for FLV/MP4/fMP4 file or stdin input
+    /// Pacing mode for FLV/MP4/fMP4/MPEG-TS file or stdin input
     #[arg(long, value_enum, default_value_t = PaceMode::Realtime)]
     pub pace: PaceMode,
 
@@ -615,7 +618,7 @@ debug_options!(
 
 #[derive(Clone, Args)]
 pub struct PipeArgs {
-    /// Input source (`synthetic`, `file.flv`, `file.mp4`, `-` for stdin, or live pull URL)
+    /// Input source (`synthetic`, `file.flv`, `file.mp4`, `file.ts`, `-` for stdin, or live pull URL)
     #[arg(short, long, value_name = "INPUT")]
     pub input: String,
 
@@ -624,7 +627,8 @@ pub struct PipeArgs {
     #[arg(short, long = "output", required = true, value_name = "OUTPUT")]
     pub outputs: Vec<String>,
 
-    /// Override container format for local file or stdin (`-`) input (default: auto-detect, stdin=flv)
+    /// Override the local input container (`.ts` selects MPEG-TS, stdin defaults to FLV).
+    /// Use `--in-format ts -i -` for MPEG-TS on stdin.
     #[arg(long, value_enum)]
     pub in_format: Option<FileInputFormat>,
 
@@ -640,11 +644,11 @@ pub struct PipeArgs {
     #[arg(long, value_enum)]
     pub out_protocol: Option<ProtocolChoice>,
 
-    /// Loop FLV or MP4 file input
+    /// Loop FLV, MP4, or MPEG-TS file input
     #[arg(long = "loop")]
     pub loop_input: bool,
 
-    /// Pacing mode for FLV/MP4 file input
+    /// Pacing mode for FLV/MP4/MPEG-TS file or stdin input
     #[arg(long, value_enum, default_value_t = PaceMode::Realtime)]
     pub pace: PaceMode,
 
