@@ -76,8 +76,8 @@ pub(super) fn local_views<T>(
         if rect.height > layout.ctb_size_y
             && (wpp || sh.sh_sao_luma_used_flag || sh.sh_sao_chroma_used_flag)
             && !(require_tiles
-                && sampling.rows() == decode::RowSyntax::Column
-                && rect.width <= layout.ctb_size_y)
+                && sampling.rows() == decode::RowSyntax::Subsets
+                && (!wpp || rect.width <= layout.ctb_size_y))
         {
             return false;
         }

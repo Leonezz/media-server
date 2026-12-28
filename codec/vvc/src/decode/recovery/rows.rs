@@ -1,7 +1,7 @@
 //! H.266 V4 §§7.3.11.1–4, 9.3.2.3–4. With one CTU per row, the
 //! context bundle at the end of a WPP subset is exactly the bundle
 //! needed for the next row. Only the arithmetic engine restarts.
-//! Non-WPP SAO keeps the engine and makes the preceding CTU available.
+//! Non-WPP SAO keeps the engine and reads both left and upper neighbours.
 //! Both use the same public leaf reader as ordinary reconstruction.
 
 use oxideav_h266::{
@@ -10,8 +10,8 @@ use oxideav_h266::{
     ctu::{CtuCu, CtuLayout, CtuPos, CtuWalker},
     ctx,
     leaf_cu::{
-        CuNeighbourhood, CuPredMode, CuToolFlags, IntraNeighbour, LeafCuCtxs, LeafCuInfo,
-        LeafCuReader, LeafCuResidual,
+        CuNeighbourhood, CuPredMode, CuToolFlags, INTRA_PLANAR, IntraNeighbour, LeafCuCtxs,
+        LeafCuInfo, LeafCuReader, LeafCuResidual,
     },
     sao::SaoPicture,
     sao_syntax::{SaoCtxs, SaoSyntaxConfig, decode_sao_ctb},
@@ -19,7 +19,7 @@ use oxideav_h266::{
 
 use super::{DecodeError, Leaves, Result, backend, tiles::Subsets};
 
-// Keep only this CTU and the preceding CTU's bottom edge. The first
+// Keep only this CTU and the previous CTU row's bottom edge. The first
 // row and column are availability sentinels at a slice or tile edge.
 #[derive(Clone, Copy, Default)]
 struct Cell {
@@ -32,28 +32,46 @@ struct Cell {
 
 struct Neighbours {
     cells: Vec<Cell>,
+    above: Vec<Cell>,
     stride: usize,
 }
 
 impl Neighbours {
-    fn new(size: u32) -> Self {
-        // At most (128 / 4 + 1)^2 cells regardless of picture height.
+    fn new(size: u32, cols: u32) -> Self {
+        // At most (128 / 4 + 1)^2 cells plus one per 4x4 column
+        // up to the next CTU boundary, regardless of picture height.
         let stride = size as usize / 4 + 1;
         Self {
             cells: vec![Cell::default(); stride * stride],
+            above: vec![Cell::default(); cols as usize * (stride - 1)],
             stride,
         }
     }
 
-    fn advance(&mut self) {
-        let bottom = self.stride * (self.stride - 1);
-        self.cells.copy_within(bottom.., 0);
-        self.cells[self.stride..].fill(Cell::default());
+    fn begin(&mut self, column: u32) {
+        let width = self.stride - 1;
+        let x = column as usize * width;
+        self.cells[1..self.stride].copy_from_slice(&self.above[x..x + width]);
+        for row in self.cells[self.stride..].chunks_exact_mut(self.stride) {
+            row[0] = if column == 0 {
+                Cell::default()
+            } else {
+                row[width]
+            };
+            row[1..].fill(Cell::default());
+        }
     }
 
-    fn start(&self, cu: Cu) -> usize {
-        let row = (cu.y as usize / 4) % (self.stride - 1);
-        (row + 1) * self.stride + cu.x as usize / 4 + 1
+    fn finish(&mut self, column: u32) {
+        let width = self.stride - 1;
+        let x = column as usize * width;
+        self.above[x..x + width].copy_from_slice(&self.cells[width * self.stride + 1..]);
+    }
+
+    fn index(&self, x: u32, y: u32) -> usize {
+        let row = (y as usize / 4) % (self.stride - 1);
+        let column = (x as usize / 4) % (self.stride - 1);
+        (row + 1) * self.stride + column + 1
     }
 
     fn commit(&mut self, cu: Cu, info: &LeafCuInfo) {
@@ -68,7 +86,7 @@ impl Neighbours {
                 pred_mode: Some(info.pred_mode),
             },
         };
-        let base = self.start(cu);
+        let base = self.index(cu.x, cu.y);
         for i in 0..cu.h as usize / 4 {
             let pos = base + i * self.stride;
             self.cells[pos..pos + cu.w as usize / 4].fill(cell);
@@ -76,7 +94,7 @@ impl Neighbours {
     }
 
     fn leaf(&self, cu: Cu) -> CuNeighbourhood {
-        let pos = self.start(cu);
+        let pos = self.index(cu.x, cu.y);
         let mode = |pos: usize| {
             let mode = self.cells[pos].mode;
             mode.pred_mode.map(|_| mode)
@@ -103,7 +121,7 @@ impl Neighbours {
     }
 }
 
-pub(super) struct Column<'a, 's> {
+pub(super) struct Reader<'a, 's> {
     data: &'s mut Subsets<'a>,
     arith: ArithDecoder<'a>,
     wpp: bool,
@@ -119,13 +137,15 @@ pub(super) struct Column<'a, 's> {
     tools: CuToolFlags,
 }
 
-impl<'a, 's> Column<'a, 's> {
+impl<'a, 's> Reader<'a, 's> {
     pub(super) fn new(
         walker: &CtuWalker<'_, '_>,
         layout: CtuLayout,
         data: &'s mut Subsets<'a>,
     ) -> Result<Self> {
-        if layout.pic_width_in_ctbs_y != 1 || !matches!(layout.ctb_size_y, 64 | 128) {
+        if (walker.sps().sps_entropy_coding_sync_enabled_flag && layout.pic_width_in_ctbs_y != 1)
+            || !matches!(layout.ctb_size_y, 64 | 128)
+        {
             return Err(DecodeError::InconsistentPicture);
         }
         let sps = walker.sps();
@@ -146,12 +166,12 @@ impl<'a, 's> Column<'a, 's> {
             row: 0,
             data,
             wpp: sps.sps_entropy_coding_sync_enabled_flag,
-            sao: SaoPicture::empty(1, layout.pic_height_in_ctbs_y),
+            sao: SaoPicture::empty(layout.pic_width_in_ctbs_y, layout.pic_height_in_ctbs_y),
             cfg,
             sao_ctx: SaoCtxs::init(qp),
             splits: SplitConstraints::inter(sps, layout.pic_width_luma, layout.pic_height_luma),
             tree: TreeCtxs::init_with_init_type(qp, init),
-            neighbours: Neighbours::new(layout.ctb_size_y),
+            neighbours: Neighbours::new(layout.ctb_size_y, layout.pic_width_in_ctbs_y),
             leaf: LeafCuCtxs::init_with_init_type(qp, init),
             tools: walker.cu_tool_flags(),
         })
@@ -164,15 +184,12 @@ impl<'a, 's> Column<'a, 's> {
     }
 
     pub(super) fn decode(&mut self, ctu: &CtuPos) -> Result<Leaves> {
-        if ctu.y_ctb != 0 {
-            self.neighbours.advance();
-            if self.wpp {
-                let consumed = self.terminate("end_of_subset_one_bit")?;
-                self.data
-                    .finish(consumed)
-                    .map_err(|cause| self.data.failure(self.row, cause))?;
-                self.arith = Self::engine(self.data, ctu.y_ctb)?;
-            }
+        if ctu.y_ctb != 0 && self.wpp {
+            let consumed = self.terminate("end_of_subset_one_bit")?;
+            self.data
+                .finish(consumed)
+                .map_err(|cause| self.data.failure(self.row, cause))?;
+            self.arith = Self::engine(self.data, ctu.y_ctb)?;
         }
         self.row = ctu.y_ctb;
         self.read(ctu)
@@ -185,16 +202,16 @@ impl<'a, 's> Column<'a, 's> {
             &mut self.sao_ctx,
             &self.cfg,
             &self.sao,
-            0,
+            ctu.x_ctb,
             ctu.y_ctb,
-            false,
+            ctu.x_ctb != 0,
             ctu.y_ctb != 0,
         )
         .map_err(backend)?;
-        self.sao.set(0, ctu.y_ctb, params);
+        self.sao.set(ctu.x_ctb, ctu.y_ctb, params);
         let size = self.size;
         let root = Cu {
-            x: 0,
+            x: ctu.x0,
             y: ctu.y0,
             w: size,
             h: size,
@@ -202,7 +219,9 @@ impl<'a, 's> Column<'a, 's> {
             mtt_depth: 0,
         };
         let mut leaves = Leaves::default();
-        self.visit(root, 0, None, &mut leaves)?;
+        self.neighbours.begin(ctu.x_ctb);
+        self.visit(root, 0, None, Modes::All, &mut leaves)?;
+        self.neighbours.finish(ctu.x_ctb);
         Ok(leaves)
     }
 
@@ -241,6 +260,7 @@ impl<'a, 's> Column<'a, 's> {
         cu: Cu,
         offset: u32,
         middle_tt: Option<bool>,
+        parent: Modes,
         out: &mut Leaves,
     ) -> Result<()> {
         if cu.x >= self.splits.pic_w || cu.y >= self.splits.pic_h {
@@ -251,35 +271,10 @@ impl<'a, 's> Column<'a, 's> {
         }
         // Each branch at least halves one dimension. A 128x128
         // root can descend at most ten levels before the 4x4 floor.
-        let split = self.split(cu, offset, middle_tt)?;
-        let Some(split) = split else {
-            let mut info = LeafCuInfo {
-                x0: cu.x,
-                y0: cu.y,
-                cb_width: cu.w,
-                cb_height: cu.h,
-                tree: TreeType::SingleTree,
-                ..LeafCuInfo::default()
-            };
-            let mut residual = LeafCuResidual::default();
-            LeafCuReader::new(&mut self.arith, &mut self.leaf, self.tools)
-                .decode(&mut info, &mut residual, &self.neighbours.leaf(cu))
-                .map_err(backend)?;
-            self.neighbours.commit(cu, &info);
-            let size = self.size;
-            out.0.push(CtuCu {
-                cu,
-                ctu_addr_rs: cu.y / size,
-            });
-            out.1.push(info);
-            out.2.push(residual);
-            return Ok(());
+        let Some(split) = self.split(cu, offset, middle_tt, parent)? else {
+            return self.read_leaf(cu, parent, parent.luma_tree(), out);
         };
-        // §7.4.12.4. Stop before a mode-constrained subtree. Its
-        // non_inter_flag or separate chroma tree cannot be skipped.
-        if split.constrained(cu) {
-            return Err(DecodeError::Unsupported("mode-constrained RPR row"));
-        }
+        let modes = self.child_modes(cu, split, parent)?;
         let offset = offset
             + u32::from(match split {
                 Split::Bt(true) => cu.x + cu.w > self.splits.pic_w,
@@ -299,24 +294,131 @@ impl<'a, 's> Column<'a, 's> {
                 Split::Tt(v) if i == 1 => Some(v),
                 _ => None,
             };
-            self.visit(child, offset, next, out)?;
+            self.visit(child, offset, next, modes, out)?;
+        }
+        // §§6.4.1–3, 7.3.11.4. A local intra subtree ends in a
+        // single unsplit chroma CU covering its luma children.
+        if parent == Modes::All && modes == Modes::Intra {
+            self.read_leaf(cu, modes, TreeType::DualTreeChroma, out)?;
         }
         Ok(())
     }
 
-    fn split(&mut self, cu: Cu, offset: u32, middle_tt: Option<bool>) -> Result<Option<Split>> {
-        let a = self.splits.allows_off(
+    fn child_modes(&mut self, cu: Cu, split: Split, parent: Modes) -> Result<Modes> {
+        if parent != Modes::All {
+            return Ok(parent);
+        }
+        // §7.4.12.4 ModeTypeCondition for P slices in 4:2:0.
+        let area = cu.w * cu.h;
+        match split {
+            Split::Qt | Split::Tt(_) if area == 64 => return Ok(Modes::Intra),
+            Split::Bt(_) if area == 32 => return Ok(Modes::Intra),
+            Split::Bt(v) if area == 64 || v && cu.w == 8 => (),
+            Split::Tt(v) if area == 128 || v && cu.w == 16 => (),
+            _ => return Ok(Modes::All),
+        }
+        // Equation (1552) is common to non_inter_flag and pred_mode_flag.
+        let n = self.neighbours.leaf(cu);
+        let index = ctx::ctx_inc_pred_mode_flag(
+            n.left_available,
+            n.above_available,
+            n.left_intra,
+            n.above_intra,
+        );
+        let context = self
+            .tree
+            .non_inter
+            .get_mut(index as usize)
+            .ok_or(DecodeError::InconsistentPicture)?;
+        let non_inter = self.arith.decode_decision(context).map_err(backend)? == 1;
+        Ok(if non_inter {
+            Modes::Intra
+        } else {
+            Modes::Inter
+        })
+    }
+
+    fn read_leaf(&mut self, cu: Cu, modes: Modes, tree: TreeType, out: &mut Leaves) -> Result<()> {
+        let mut info = LeafCuInfo {
+            x0: cu.x,
+            y0: cu.y,
+            cb_width: cu.w,
+            cb_height: cu.h,
+            tree,
+            ..LeafCuInfo::default()
+        };
+        let mut residual = LeafCuResidual::default();
+        let mut reader = LeafCuReader::new(&mut self.arith, &mut self.leaf, self.tools)
+            .with_tree_type(tree)
+            .with_mode_type(modes as u8);
+        if tree == TreeType::DualTreeChroma {
+            if cu.x + cu.w > self.splits.pic_w || cu.y + cu.h > self.splits.pic_h {
+                return Err(DecodeError::InconsistentPicture);
+            }
+            // §8.4.4. The co-located luma mode is sampled at the
+            // centre, and a P slice uses the SPS CCLM enable directly.
+            let centre = self.neighbours.index(cu.x + cu.w / 2, cu.y + cu.h / 2);
+            let mode = self.neighbours.cells[centre].mode;
+            if mode.pred_mode != Some(CuPredMode::Intra) {
+                return Err(DecodeError::InconsistentPicture);
+            }
+            let luma = if mode.mip {
+                INTRA_PLANAR
+            } else {
+                mode.intra_pred_mode_y
+            };
+            reader
+                .decode_dual_chroma(&mut info, &mut residual, luma, self.tools.cclm_enabled)
+                .map_err(backend)?;
+        } else {
+            reader
+                .decode(&mut info, &mut residual, &self.neighbours.leaf(cu))
+                .map_err(backend)?;
+            self.neighbours.commit(cu, &info);
+        }
+        let size = self.size;
+        out.0.push(CtuCu {
+            cu,
+            ctu_addr_rs: cu.y / size * self.splits.pic_w.div_ceil(size) + cu.x / size,
+        });
+        out.1.push(info);
+        out.2.push(residual);
+        Ok(())
+    }
+
+    fn split(
+        &mut self,
+        cu: Cu,
+        offset: u32,
+        middle_tt: Option<bool>,
+        modes: Modes,
+    ) -> Result<Option<Split>> {
+        let mut a = self.splits.allows_off(
             cu.x,
             cu.y,
             cu.w,
             cu.h,
             cu.mtt_depth,
-            TreeType::SingleTree,
+            modes.luma_tree(),
             middle_tt,
             u32::from(middle_tt.is_some()),
             offset,
         );
-        let pos = self.neighbours.start(cu);
+        // §§6.4.2–3 prohibit 4x4 inter children.
+        if modes == Modes::Inter {
+            match cu.w * cu.h {
+                32 => {
+                    a.bt_ver = false;
+                    a.bt_hor = false;
+                }
+                64 => {
+                    a.tt_ver = false;
+                    a.tt_hor = false;
+                }
+                _ => (),
+            }
+        }
+        let pos = self.neighbours.index(cu.x, cu.y);
         let l = self.neighbours.cells[pos - 1];
         let u = self.neighbours.cells[pos - self.neighbours.stride];
         let left = l.width != 0;
@@ -412,12 +514,23 @@ impl Split {
             Self::Tt(false) => &[[0, 0, 4, 1], [0, 1, 4, 2], [0, 3, 4, 1]],
         }
     }
-    fn constrained(self, cu: Cu) -> bool {
-        let area = cu.w * cu.h;
-        match self {
-            Self::Qt => area == 64,
-            Self::Bt(v) => matches!(area, 32 | 64) || (v && cu.w == 8),
-            Self::Tt(v) => matches!(area, 64 | 128) || (v && cu.w == 16),
+}
+
+// Numeric selectors of LeafCuReader::with_mode_type.
+#[derive(Clone, Copy, PartialEq, Eq)]
+#[repr(u8)]
+enum Modes {
+    All = 0,
+    Intra = 1,
+    Inter = 2,
+}
+
+impl Modes {
+    fn luma_tree(self) -> TreeType {
+        if self == Self::Intra {
+            TreeType::DualTreeLuma
+        } else {
+            TreeType::SingleTree
         }
     }
 }

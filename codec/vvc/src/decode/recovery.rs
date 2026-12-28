@@ -1,8 +1,8 @@
 //! Pixel references for a cold GDR (H.266 V4 §§8.3.2–4) and CU observation.
 //! The stream decoder cannot accept unavailable references. Drive the same
 //! CTU walker with the active lists and POCs already resolved by the codec.
-mod column;
 mod region;
+mod rows;
 mod tiles;
 use std::sync::Arc;
 
@@ -87,7 +87,7 @@ pub(super) struct Rows<'a, 's> {
 
 enum RowReader<'a, 's> {
     Walker(&'s mut CtuWalker<'a, 'a>),
-    Column(Box<column::Column<'a, 's>>),
+    Subsets(Box<rows::Reader<'a, 's>>),
 }
 
 pub(super) type Leaves = (Vec<CtuCu>, Vec<LeafCuInfo>, Vec<LeafCuResidual>);
@@ -96,7 +96,7 @@ impl<'a> Rows<'a, '_> {
     pub(super) fn decode(&mut self, ctu: &CtuPos) -> Result<Leaves> {
         match &mut self.syntax {
             RowReader::Walker(reader) => decode_ctu(reader, ctu),
-            RowReader::Column(reader) => reader.decode(ctu),
+            RowReader::Subsets(reader) => reader.decode(ctu),
         }
     }
 
@@ -106,7 +106,7 @@ impl<'a> Rows<'a, '_> {
                 reader.finish_slice().map_err(backend)?;
                 Ok((reader.arith_bits_consumed(), reader.sao_picture()))
             }
-            RowReader::Column(reader) => reader.finish(),
+            RowReader::Subsets(reader) => reader.finish(),
         }
     }
 
@@ -244,13 +244,13 @@ impl Recovery {
         let steps = local.as_ref().map_or(slices.len(), Vec::len);
         let tiled = steps > slices.len();
         let slice_index = |step| if tiled { 0 } else { step };
-        let column = sampling.rows() == super::RowSyntax::Column;
-        let count = if column && sps.sps_entropy_coding_sync_enabled_flag {
+        let subsets = sampling.rows() == super::RowSyntax::Subsets;
+        let count = if subsets && sps.sps_entropy_coding_sync_enabled_flag {
             (layout.pic_width_in_ctbs_y * layout.pic_height_in_ctbs_y) as usize
         } else {
             steps
         };
-        let mut tiles = (tiled || column)
+        let mut tiles = (tiled || subsets)
             .then(|| tiles::Subsets::new(au, first, count))
             .transpose()?;
         let open = |step: usize, syntax: Option<std::ops::Range<usize>>| -> Result<_> {
@@ -288,7 +288,7 @@ impl Recovery {
             Ok(walker)
         };
         let mut walker = open(0, None).map_err(|cause| match &tiles {
-            Some(data) if column => data.failure(0, cause),
+            Some(data) if subsets => data.failure(0, cause),
             _ => cause,
         })?;
         let mut capture =
@@ -352,7 +352,7 @@ impl Recovery {
             } else {
                 None
             };
-            let mut syntax = if row_layout.is_some() && !column {
+            let mut syntax = if row_layout.is_some() && !subsets {
                 let range = tiles
                     .as_ref()
                     .map_or(0..sh.trailing_bits.len(), tiles::Subsets::range);
@@ -378,7 +378,7 @@ impl Recovery {
             let rows = if let Some(layout) = row_layout {
                 let syntax = match syntax.as_mut() {
                     Some(reader) => RowReader::Walker(reader),
-                    None => RowReader::Column(Box::new(column::Column::new(
+                    None => RowReader::Subsets(Box::new(rows::Reader::new(
                         &walker,
                         layout,
                         tiles.as_mut().ok_or(DecodeError::InconsistentPicture)?,

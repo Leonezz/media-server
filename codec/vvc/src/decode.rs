@@ -212,7 +212,7 @@ enum Sampling {
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum RowSyntax {
     Walker,
-    Column,
+    Subsets,
 }
 
 impl Sampling {
@@ -365,7 +365,7 @@ fn slice_sao<S>(au: &CodedPicture<'_, S>, slice: &crate::access::VvcSliceHeader)
             == Some(true)
 }
 
-fn single_column_resampling<S>(au: &CodedPicture<'_, S>) -> bool {
+fn use_subset_reader<S>(au: &CodedPicture<'_, S>) -> bool {
     let [slice] = au.slices() else { return false };
     let config = au.config();
     let seq = config.sequence();
@@ -383,7 +383,8 @@ fn single_column_resampling<S>(au: &CodedPicture<'_, S>) -> bool {
     (wpp || sao)
         && height > ctu
         && !single_row_tiles(config)
-        && (width <= ctu
+        && (!wpp
+            || width <= ctu
             || pps.grid.as_ref().is_some_and(|grid| {
                 grid.pps_tile_column_width_minus1
                     .iter()
@@ -405,7 +406,7 @@ fn check_rows<S>(au: &CodedPicture<'_, S>, sao: bool, rows: RowSyntax) -> Result
     let config = au.config();
     let (width, height) = config.reference_geometry().coded_size();
     let ctu = 1 << (5 + config.sequence().prefix.sps_log2_ctu_size_minus5);
-    if height <= ctu || single_row_tiles(config) || rows == RowSyntax::Column {
+    if height <= ctu || single_row_tiles(config) || rows == RowSyntax::Subsets {
         return Ok(());
     }
     // With one CTU row there is no following entropy subset even if
@@ -513,8 +514,8 @@ impl DecodePath {
                         Prediction::Native => native = true,
                         Prediction::Resample => {
                             if !sampling.resamples() {
-                                sampling = Sampling::PerSample(if single_column_resampling(au) {
-                                    RowSyntax::Column
+                                sampling = Sampling::PerSample(if use_subset_reader(au) {
+                                    RowSyntax::Subsets
                                 } else {
                                     RowSyntax::Walker
                                 });

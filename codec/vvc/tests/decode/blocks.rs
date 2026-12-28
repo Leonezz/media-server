@@ -937,6 +937,15 @@ const WPP_TILES: &[u8] = include_bytes!("../vtm-rpr-wpp-rows.vvc");
 // context 294 (SaoMergeFlag) is 1 at both second-row starts on POC 1
 // in VTM's D_CABAC trace. DPHs use the three DecoderApp outputs.
 const WPP_IMPLICIT: &[u8] = include_bytes!("../vtm-rpr-wpp-implicit.vvc");
+// Use a denser checkerboard and enable entry offsets and ISP. The
+// two P pictures contain 319 luma CUs and 36 separate chroma CUs.
+const WPP_DENSE: &[u8] = include_bytes!("../vtm-rpr-wpp-dense.vvc");
+// WPP_IMPLICIT as a single 2x2 tile without WPP. D_CABAC for POC 1
+// shows a nonzero Y offset followed by left, up and left SAO merges.
+const SAO_WIDE: &[u8] = include_bytes!("../vtm-rpr-sao-wide.vvc");
+// rpr::ROWS with SAO enabled. The 192x288 -> 96x144 -> 192x288
+// transitions exercise partial CTUs at both right and bottom edges.
+const SAO_SWITCH: &[u8] = include_bytes!("../vtm-rpr-rows-sao.vvc");
 
 fn explicit_entries() -> Vec<u8> {
     // These four byte runs are the only differences in DecoderApp's
@@ -957,7 +966,7 @@ fn explicit_entries() -> Vec<u8> {
 }
 
 #[test]
-fn wpp_rows_restart_cabac_and_merge_sao_before_reference_reuse() {
+fn cabac_rows_preserve_local_dual_trees_and_merge_sao_before_reference_reuse() {
     const SAO_TRACE: &str = "0d189be03721e5c11b324c22c00cc7e2ec129efae5c16fa41bebee695d9850cf";
     const SAO_PLANES: [&str; 3] = [
         "1a1e2c1f1e7e86ff152b077325e70e62dcfd4a12639a5f0e5eb495ea9046a612",
@@ -978,6 +987,36 @@ fn wpp_rows_restart_cabac_and_merge_sao_before_reference_reuse() {
         ),
         (WPP_IMPLICIT, &[][..], SAO_TRACE, SAO_PLANES),
         (&entries[..], &[13, 7, 6][..], SAO_TRACE, SAO_PLANES),
+        (
+            WPP_DENSE,
+            &[504, 268, 293][..],
+            "808fb99174dac77740151b424a6ad3f858327b21c030137955ea4263520a00e9",
+            [
+                "ce7ea580ff4893a37220f76c21e21b07fd5291d7fb10a321db6936f86786be74",
+                "52851297dd73f0afdf1efd6d1177f5aa17353cc342c06b37a057218323249d9e",
+                "f881f18bb172353c2a0c03bf4da5af13feeeb3d0a819941c23d842345cfab02f",
+            ],
+        ),
+        (
+            SAO_WIDE,
+            &[][..],
+            "51870a8368b61d1cacee5c40e9e2d09c89520de51b1e1bb9f3c7ba5c03990ede",
+            [
+                "13f8a7242bd08319ad62b153647250aef0e1cbdd55234ade2b356cbee5fb7c11",
+                "77644cd10130cce5a2aa29c0c3b4736e02067c41249cfe2fc202240eed12bf86",
+                "eed767cf9dd886a94bea3fd5bf8106f2a53f73f69db9c78bc144087f1e44aebe",
+            ],
+        ),
+        (
+            SAO_SWITCH,
+            &[][..],
+            "b110f1baa36d9fced5b101e2e611d0fe16513ba1130c15c3f2a0eeb807d68f27",
+            [
+                "3e60e7136ffb6c615dd544cec5e13d0693717305c99a08a0b7e82a002a239016",
+                "abdec11586ddd0301e215b98ed1a0fd78cabad4d57ee865f73f887b704889b15",
+                "eb906157569143d81ee6a76c149257ff021529a8388bf01ff6a2b977d65ee6da",
+            ],
+        ),
     ] {
         let frames = assemble(stream);
         let pictures = alongside(stream, BUDGET);
@@ -1012,10 +1051,10 @@ fn wpp_rows_restart_cabac_and_merge_sao_before_reference_reuse() {
 }
 
 #[test]
-fn wpp_failure_points_at_the_subset_and_invalidates_the_prediction_chain() {
+fn row_failure_points_at_the_subset_and_invalidates_the_prediction_chain() {
     let entries = explicit_entries();
-    // POC 1 entry lengths in bytes are 14, 8, 7 and 3. Keep every
-    // declared offset in bounds. VTM rejects all eight mutations.
+    // WPP_IMPLICIT POC 1 lengths are 14, 8, 7 and 3 bytes. Keep every
+    // declared offset in bounds. VTM rejects all these mutations.
     for (stream, byte, mask, subset, start, row) in [
         (&entries[..], 1450, 8, 0, 0, 0),    // first entry one byte early
         (&entries[..], 1451, 8, 2, 22, 0),   // third entry one byte late
@@ -1025,6 +1064,9 @@ fn wpp_failure_points_at_the_subset_and_invalidates_the_prediction_chain() {
         (WPP_IMPLICIT, 1473, 1, 2, 22, 0),   // padding after third subset
         (WPP_IMPLICIT, 1474, 128, 3, 29, 1), // invalid final offset register
         (WPP_IMPLICIT, 1476, 1, 3, 29, 1),   // rbsp_trailing_bits()
+        (WPP_DENSE, 1691, 1, 0, 0, 0),       // CTU row ends before tile
+        (WPP_DENSE, 1944, 1, 1, 505, 1),     // bottom of first tile
+        (SAO_WIDE, 1403, 1, 0, 0, 1),        // row 1, same subset as row 0
     ] {
         let mut damaged = stream.to_vec();
         damaged[byte] ^= mask;
@@ -1043,6 +1085,9 @@ fn wpp_failure_points_at_the_subset_and_invalidates_the_prediction_chain() {
             );
             let source = cause.source().unwrap();
             if let Some(expected) = match byte {
+                1691 => Some("end_of_subset_one_bit"),
+                1944 => Some("end_of_tile_one_bit"),
+                1403 => Some("end_of_slice_one_bit"),
                 1458 => Some("byte_alignment_bit_equal_to_one"),
                 1466 | 1473 => Some("byte_alignment_bit_equal_to_zero"),
                 1476 => Some("rbsp_alignment_zero_bit"),
@@ -1062,44 +1107,28 @@ fn wpp_failure_points_at_the_subset_and_invalidates_the_prediction_chain() {
 }
 
 #[test]
-fn unsupported_wpp_columns_and_mode_constraints_never_reach_the_dpb() {
-    // Same encoder as WPP_IMPLICIT. The wide stream has one 2x2
-    // tile. The second stream uses a denser checkerboard with ISP,
-    // exposing mode-constrained subtrees only at entropy decoding.
-    for (stream, reason, known) in [
-        (
-            &include_bytes!("../vtm-rpr-wpp-wide.vvc")[..],
-            "wavefront parallel processing",
-            true,
-        ),
-        (
-            &include_bytes!("../vtm-rpr-wpp-dense.vvc")[..],
-            "mode-constrained RPR row",
-            false,
-        ),
-    ] {
-        let frames = assemble(stream);
-        let mut order = super::VvcOutputOrder::default();
-        let mut support = super::DecodeSupport::default();
-        support
-            .advance(&frames[0], &order.observe(&frames[0], ()).unwrap())
-            .unwrap();
-        let check = support.advance(&frames[1], &order.observe(&frames[1], ()).unwrap());
-        if known {
-            assert!(matches!(check,Err(DecodeError::Unsupported(r)) if r==reason));
-        } else {
-            check.unwrap();
-        }
-        for mut decoder in [Decoder::default(), Decoder::with_block_maps(BUDGET)] {
-            decoder.decode(&frames[0]).unwrap().unwrap();
-            assert!(
-                matches!(decoder.decode(&frames[1]),Err(DecodeError::Unsupported(r)) if r==reason)
-            );
-            assert!(matches!(
-                decoder.decode(&frames[2]),
-                Err(DecodeError::MissingReference)
-            ));
-        }
+fn wide_wpp_tiles_are_rejected_before_reconstruction() {
+    // SAO_WIDE with WPP additionally restricts above-right prediction.
+    let frames = assemble(include_bytes!("../vtm-rpr-wpp-wide.vvc"));
+    let mut order = super::VvcOutputOrder::default();
+    let mut support = super::DecodeSupport::default();
+    support
+        .advance(&frames[0], &order.observe(&frames[0], ()).unwrap())
+        .unwrap();
+    assert!(matches!(
+        support.advance(&frames[1], &order.observe(&frames[1], ()).unwrap()),
+        Err(DecodeError::Unsupported("wavefront parallel processing"))
+    ));
+    for mut decoder in [Decoder::default(), Decoder::with_block_maps(BUDGET)] {
+        decoder.decode(&frames[0]).unwrap().unwrap();
+        assert!(matches!(
+            decoder.decode(&frames[1]),
+            Err(DecodeError::Unsupported("wavefront parallel processing"))
+        ));
+        assert!(matches!(
+            decoder.decode(&frames[2]),
+            Err(DecodeError::MissingReference)
+        ));
     }
 }
 
