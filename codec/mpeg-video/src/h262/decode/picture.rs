@@ -5,6 +5,7 @@ use std::sync::Arc;
 
 use super::{
     Quantisers,
+    references::History,
     grid::{FrameLayout, Scan},
 };
 use crate::{
@@ -26,6 +27,19 @@ pub(super) struct Parameters {
 }
 
 impl Parameters {
+    // §6.1.1.6 permits new matrices at a repeated sequence header.
+    // A changed format instead starts with an empty reference history.
+    fn repeats(&self, old: &Self) -> bool {
+        self.extension == old.extension
+            && self.display == old.display
+            && self.header.horizontal_size_value == old.header.horizontal_size_value
+            && self.header.vertical_size_value == old.header.vertical_size_value
+            && self.header.aspect_ratio_information == old.header.aspect_ratio_information
+            && self.header.frame_rate_code == old.header.frame_rate_code
+            && self.header.bit_rate_value == old.header.bit_rate_value
+            && self.header.vbv_buffer_size_value == old.header.vbv_buffer_size_value
+    }
+
     pub fn sequence(&self) -> Sequence<'_> {
         Sequence {
             header: &self.header,
@@ -38,6 +52,7 @@ impl Parameters {
 pub(super) struct Active {
     pub params: Arc<Parameters>,
     tables: Quantisers,
+    pub history: History,
 }
 
 impl Active {
@@ -68,18 +83,37 @@ pub(super) struct Sample<'a> {
 impl<'a> Sample<'a> {
     pub fn plan(headers: &'a Headers, current: Option<&Active>) -> VideoResult<Self> {
         let mut input = Input::new(headers);
-        let mut active = if matches!(input.peek(), Some(Header::Sequence(_))) {
-            input.sequence()?
+        let repeated_header = matches!(input.peek(), Some(Header::Sequence(_)));
+        let mut active = if repeated_header {
+            let mut next = input.sequence()?;
+            if let Some(previous) = current
+                && next.params.repeats(&previous.params)
+            {
+                next.history = previous.history.clone();
+            }
+            next
         } else {
             current.cloned().ok_or(VideoError::Missing {
                 syntax: "active sequence",
             })?
         };
-        if matches!(input.peek(), Some(Header::Group(_))) {
+        let group = if let Some(Header::Group(group)) = input.peek() {
             input.next += 1;
             input.user_data();
-        }
+            if group.closed_gop || group.broken_link {
+                active.history = History::Empty;
+            }
+            Some(group)
+        } else {
+            None
+        };
         let first = input.picture(&mut active)?;
+        let kind = first.header.picture_coding_type;
+        if group.is_some() && kind != PictureType::Intra
+            || repeated_header && kind == PictureType::Bidirectional
+        {
+            return Err(invalid("first picture_coding_type", u8::from(kind)));
+        }
         let second = match first.scan {
             Scan::Frame => None,
             Scan::Field(first_field) => {
@@ -99,6 +133,15 @@ impl<'a> Sample<'a> {
                     return Err(invalid(
                         "second_field.temporal_reference",
                         next.header.temporal_reference,
+                    ));
+                }
+                let following = next.header.picture_coding_type;
+                if following != kind
+                    && !(kind == PictureType::Intra && following == PictureType::Predictive)
+                {
+                    return Err(invalid(
+                        "second_field.picture_coding_type",
+                        u8::from(following),
                     ));
                 }
                 Some(next)
@@ -224,7 +267,11 @@ impl<'a> Input<'a> {
             display,
         });
         let tables = Quantisers::try_new(params.sequence())?;
-        Ok(Active { params, tables })
+        Ok(Active {
+            params,
+            tables,
+            history: History::Empty,
+        })
     }
 
     fn picture(&mut self, active: &mut Active) -> VideoResult<Picture<'a>> {
@@ -234,11 +281,10 @@ impl<'a> Input<'a> {
             });
         };
         self.next += 1;
-        if header.picture_coding_type != PictureType::Intra {
-            return Err(unsupported(
-                "picture_coding_type",
-                u8::from(header.picture_coding_type),
-            ));
+        if header.picture_coding_type == PictureType::Bidirectional
+            && active.params.extension.low_delay
+        {
+            return Err(invalid("low_delay", 1u8));
         }
         let Some(Header::Extension(Extension {
             data: ExtensionData::Coding(coding),

@@ -3,8 +3,10 @@
 //! Decoder returns complete visible component planes.
 mod frame;
 mod grid;
+mod motion;
 mod picture;
 mod quant;
+mod references;
 mod residual;
 
 use std::fmt;
@@ -18,6 +20,7 @@ use crate::{VideoError, VideoResult};
 
 pub use super::block::Plane;
 pub use frame::{DecodedFrame, Decoder, PictureInfo};
+pub use motion::Direction;
 pub use quant::Quantisers;
 pub use residual::Residual;
 
