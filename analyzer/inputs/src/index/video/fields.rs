@@ -425,6 +425,8 @@ mod tests {
         assert_eq!(graph.has_display(second), Some(false));
         assert_eq!(graph.continuation_of(s.frame(first).unwrap()), None);
         assert_eq!(graph.continuation_of(s.frame(second).unwrap()), Some(first));
+        assert_eq!(graph.presentation_owner(s.frame(first).unwrap()), None);
+        assert_eq!(graph.presentation_owner(s.frame(second).unwrap()), None);
         assert!(lists(&index).picture(first).unwrap().field_pair());
         assert_eq!(graph.pictures().len(), 1);
         let incomplete = old.clone();

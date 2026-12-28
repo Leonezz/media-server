@@ -389,6 +389,7 @@ fn hevc_paired_fields_expand_both_ends_of_a_pts_clip_in_decode_order() {
         // precedes its display owner 3 in the container.
         for (from, to, start, end, matches) in [
             ("83ms", "130ms", 1, 4, 1),
+            ("166666us", "166667us", 2, 3, 1),
             ("166ms", "220ms", 2, 3, 1),
             ("0ms", "350ms", 1, 10, 4),
         ] {
@@ -410,6 +411,22 @@ fn hevc_paired_fields_expand_both_ends_of_a_pts_clip_in_decode_order() {
             assert_eq!(data["output"]["end_inclusive"], end);
             assert_eq!(data["additional_records"], end - start + 1 - matches);
         }
+        // The second source timestamp is a seek target, not another display start.
+        probe(
+            &[
+                "extract",
+                path,
+                "--from",
+                "120ms",
+                "--to",
+                "130ms",
+                "--clock",
+                "pts",
+                "--no-snap-idr",
+                "--dry-run",
+            ],
+            4,
+        );
         let coded = report(&[
             "extract",
             path,
