@@ -432,6 +432,7 @@ fn mfh_activation_and_size_override_do_not_mutate_old_snapshots() {
     let third = assemble(&mut a, vec![td(), mfh(60, 40), resized]).unwrap();
     assert_eq!(third.display_size(), Some((60, 40)));
     assert!(!cfg.same_decoder_config(third.config().unwrap()));
+    assert!(cfg.is_inband_mfh_update(third.config().unwrap()));
     let smaller = picture_at(
         Kind::RegularTileGroup,
         1,
@@ -1420,6 +1421,9 @@ fn external_snapshots_survive_sample_errors_but_never_configuration_changes() {
         .unwrap();
     assert_eq!(replaced.display_size(), Some((32, 16)));
     assert_eq!(replaced.config().unwrap().multi_frame_offset(), Some(904));
+    let (external, inline) = (first.config().unwrap(), replaced.config().unwrap());
+    assert!(!external.is_inband_mfh_update(inline));
+    assert!(!inline.is_inband_mfh_update(external));
     assert!(
         a.assemble_external_unit(1004, vec![next.clone(), next.clone()])
             .is_err()
@@ -2118,9 +2122,21 @@ fn external_global_metadata_cancellations_preserve_real_parameter_offsets() {
     let unit = a.assemble_external_unit(200, vec![clk()]).unwrap();
     assert_eq!(unit.config().unwrap().sequence_offset(), 6);
     assert!(unit.is_closed_random_access());
+    // Switching MFH selections cannot hide a changed external metadata list.
+    let previous = unit.config().unwrap();
+    let key = picture(Kind::ClosedLoopKey, 1, Av2Output::Immediate, None);
+    for (headers, compatible) in [(vec![short.clone(), seq()], true), (vec![seq()], false)] {
+        a.install_external_parameters(0, &headers).unwrap();
+        let next = a
+            .assemble_external_unit(200, vec![mfh(64, 48), key.clone()])
+            .unwrap();
+        assert_eq!(
+            previous.is_inband_mfh_update(next.config().unwrap()),
+            compatible
+        );
+    }
     a.install_external_parameters(10, &[short.clone(), group, seq(), mfh(64, 48)])
         .unwrap();
-    let key = picture(Kind::ClosedLoopKey, 1, Av2Output::Immediate, None);
     let unit = a.assemble_external_unit(200, vec![key]).unwrap();
     assert_eq!(unit.config().unwrap().sequence_offset(), 24);
     assert_eq!(unit.config().unwrap().multi_frame_offset(), Some(46));

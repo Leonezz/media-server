@@ -1107,3 +1107,6 @@ async fn new_track_drains_and_awaits_the_ingest_response() {
     .await
     .unwrap();
 }
+
+#[path = "cmaf_server_e2e/av2_mfh.rs"]
+mod av2_mfh;

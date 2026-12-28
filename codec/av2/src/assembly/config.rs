@@ -225,7 +225,7 @@ impl Av2FrameConfig {
     }
 
     /// Byte identity of the external declarations, independent of framing
-    /// and source position. The active SH is compared by same_sequence,
+    /// and source position. The active SH is compared by same_coding_parameters,
     /// whether supplied externally or repeated at a frame boundary.
     pub fn same_external_parameters(&self, other: &Self) -> bool {
         if let (Some(a), Some(b)) = (&self.headers, &other.headers)
@@ -307,20 +307,36 @@ impl Av2FrameConfig {
     /// Changes to the signalled interpretation also change the media
     /// configuration. Repetition in another TU or extra zero padding does not.
     pub fn same_decoder_config(&self, other: &Self) -> bool {
-        self.same_coding_parameters(other)
+        self.same_multi_frame(other) && self.same_base_config(other)
+    }
+
+    fn same_base_config(&self, other: &Self) -> bool {
+        same_parameter(&self.sequence, &other.sequence)
             && self.same_external_parameters(other)
             && self.content_interpretation() == other.content_interpretation()
+    }
+
+    /// A frame may select a different in-band MFH while still depending on
+    /// earlier frames. Keep its exact decoder snapshot for ordered replay.
+    pub fn is_inband_mfh_update(&self, next: &Self) -> bool {
+        !self.multi_frame_is_external()
+            && !next.multi_frame_is_external()
+            && !self.same_multi_frame(next)
+            && self.same_base_config(next)
     }
 
     /// Compare only the sequence and MFH. Container bindings that map CI to
     /// separate properties must check those properties independently.
     pub fn same_coding_parameters(&self, other: &Self) -> bool {
-        same_parameter(&self.sequence, &other.sequence)
-            && match (&self.multi_frame, &other.multi_frame) {
-                (Some(a), Some(b)) => same_parameter(a, b),
-                (None, None) => true,
-                _ => false,
-            }
+        same_parameter(&self.sequence, &other.sequence) && self.same_multi_frame(other)
+    }
+
+    fn same_multi_frame(&self, other: &Self) -> bool {
+        match (&self.multi_frame, &other.multi_frame) {
+            (Some(a), Some(b)) => same_parameter(a, b),
+            (None, None) => true,
+            _ => false,
+        }
     }
 
     /// Include the two Arc counters and the nested dynamic syntax allocations.

@@ -255,15 +255,19 @@ pub enum VideoConfig {
 }
 
 impl VideoConfig {
-    /// A VVC picture can update adaptation parameters without changing the
-    /// VPS/SPS/PPS on which earlier pictures in the same GOP depend.
+    /// VVC APS updates and AV2 MFH selections can keep the earlier pictures
+    /// of the same GOP usable while changing the active decoder state.
     /// This does not imply that the two configuration snapshots are equal.
     pub fn is_inband_update(&self, next: &Self) -> bool {
-        matches!((self, next), (Self::Vvc(old), Self::Vvc(new)) if old.same_base_sets(new) && old != new)
+        match (self, next) {
+            (Self::Vvc(old), Self::Vvc(new)) => old.same_base_sets(new) && old != new,
+            (Self::Av2(old), Self::Av2(new)) => old.is_inband_mfh_update(new),
+            _ => false,
+        }
     }
 
-    /// Restore a picture's in-band state when replaying a GOP. Each access
-    /// unit retains its original parameter snapshot, including APS timing.
+    /// Restore each sample's in-band state when replaying a GOP, including
+    /// VVC APS timing and the AV2 MFH actually selected by that sample.
     pub fn update_for_sample(&self, sample: &VideoFrameUnit) -> Option<Self> {
         match (self, sample) {
             (Self::Vvc(prior), VideoFrameUnit::Vvc { unit })
@@ -271,6 +275,11 @@ impl VideoConfig {
             {
                 Some(Self::from(unit.config().clone()))
             }
+            (Self::Av2(prior), VideoFrameUnit::Av2 { unit }) => unit
+                .config()
+                .filter(|next| prior.is_inband_mfh_update(next))
+                .cloned()
+                .map(Self::from),
             _ => None,
         }
     }
