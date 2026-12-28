@@ -779,15 +779,20 @@ mod tests {
     #[test]
     fn vvc_block_cards_keep_sixteenths_and_distinguish_unused_from_unknown() {
         use analyzer_app::{AnalysisView, WorkspaceEngine};
-        use analyzer_decode::VideoDecoder;
+        use analyzer_playback::VideoSelection;
         let input = include_bytes!("../../../../../codec/vvc/tests/vtm-tmvp-sb-split.vvc");
         let session =
             analyzer_inputs::Inputs::from_bytes("split.vvc", input.as_slice().into(), None)
                 .unwrap();
-        let from = FrameId(21);
-        let state = analyzer_decode::playback()
-            .video()
-            .decode_frame(&session, from);
+        let graph = session.presentation();
+        let picture = &graph.pictures()[5];
+        let from = graph.action(picture.producer).unwrap().record;
+        let state = analyzer_decode::playback().video().decode_selection(
+            &session,
+            from,
+            VideoSelection::Picture(picture.id),
+            || false,
+        );
         let map = state.frame().unwrap().blocks.as_ref().unwrap();
         let (mut engine, _) = WorkspaceEngine::new(vec![("split.vvc".into(), None, session)]);
         engine.reduce(AppCommand::OpenInView {
