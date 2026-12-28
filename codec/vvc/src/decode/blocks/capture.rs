@@ -54,7 +54,7 @@ fn intra_tiles(
         || info.mts_idx != 0
         || info.transform_skip_luma
         || info.intra_bdpcm_luma
-        || info.intra_bdpcm_chroma
+        || (info.intra_bdpcm_chroma && info.tree != TreeType::DualTreeChroma)
     {
         return Err(DecodeError::Unsupported("intra transform tree"));
     }

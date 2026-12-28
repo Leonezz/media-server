@@ -522,17 +522,21 @@ fn multirow_syntax<S>(au: &CodedPicture<'_, S>, slice: &crate::access::VvcSliceH
     (wpp || slice_sao(au, slice)) && height > ctu && !single_row_tiles(config)
 }
 
-fn subset_layout(config: &VvcConfig) -> bool {
-    config.sequence().prefix.sps_chroma_format_idc == VvcChromaFormat::Yuv420
+fn subset_layout(config: &VvcConfig, slice: &crate::access::VvcSliceHeader) -> bool {
+    let seq = config.sequence();
+    let dual = slice.slice_type() == crate::access::VvcSliceType::I
+        && seq.sps_qtbtt_dual_tree_intra_flag == Some(true);
+    seq.prefix.sps_chroma_format_idc == VvcChromaFormat::Yuv420
         && row_tools_supported(config)
-        // Split chroma transform trees have a separate mode reader.
-        && (!tiled_transforms(config) || !chroma_bdpcm(config))
+        // Only the separate chroma tree retains BDPCM on every
+        // deblocking record when the CU spans multiple TUs.
+        && (dual || !tiled_transforms(config) || !chroma_bdpcm(config))
 }
 
 fn use_subset_reader<S>(au: &CodedPicture<'_, S>) -> bool {
     let [slice] = au.slices() else { return false };
     let config = au.config();
-    subset_layout(config)
+    subset_layout(config, slice)
         && inter_row_tools(config)
         && (multirow_syntax(au, slice) || tiled_transforms(config))
 }
@@ -553,7 +557,7 @@ fn native_filter_rows<S>(au: &CodedPicture<'_, S>) -> bool {
     let multirow = multirow_syntax(au, slice);
     let tiled = tiled_transforms(config);
     config.picture().tile_count() == 1
-        && (native_row_layout(config) || ((intra || !wpp) && subset_layout(config)))
+        && (native_row_layout(config) || ((intra || !wpp) && subset_layout(config, slice)))
         && (intra || ((!wpp || (tiled && !multirow)) && walker_sequence(config).is_ok()))
         && (tiled
             || slice_alf(au, slice)
@@ -574,7 +578,7 @@ fn native_wavefront<S>(au: &CodedPicture<'_, S>) -> bool {
             .sample_format
             .is_some_and(|f| f.sps_entropy_coding_sync_enabled_flag)
         && walker_sequence(config).is_ok()
-        && subset_layout(config)
+        && subset_layout(config, slice)
         && multirow_syntax(au, slice)
         && native_inter_tools(au)
 }

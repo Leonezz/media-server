@@ -4254,6 +4254,109 @@ fn dual_chroma_uses_the_original_cu_centre_for_mode_and_qp() {
     assert_eq!(map.at(32, 32).unwrap().qp_y, 22);
 }
 
+// VTM 24.0 low-delay P, synthetic 128x128 4:2:0 bars and sparse
+// chroma impulses, CTU64, WPP, DualITree, IBC, MaxTbSizeY=32.
+fn check_dual_bdpcm(stream: &[u8], log2_ts_minus2: u8, pixels: &[&str]) -> Picture {
+    let pictures = alongside(stream, BUDGET);
+    let frames = without_suffix_sei_from(stream, 0);
+    assert_eq!(pictures.len(), pixels.len());
+    assert_eq!(frames.len(), pictures.len());
+    let seq = frames[0].config().sequence();
+    assert_eq!(
+        seq.sps_log2_transform_skip_max_size_minus2,
+        Some(log2_ts_minus2)
+    );
+    assert_eq!(seq.sps_max_luma_transform_size_64_flag, Some(false));
+    let mut cold = Decoder::with_block_maps(1);
+    for (i, ((frame, pic), &expected)) in frames.iter().zip(&pictures).zip(pixels).enumerate() {
+        assert!(pic.hash_checks().eq([HashCheck::Compared {
+            method: HashMethod::Md5,
+            y: true,
+            chroma: Some([true, true]),
+        }]));
+        let bare = if i == 0 {
+            let idr = cold.decode(frame).unwrap().unwrap();
+            assert_eq!(idr.block_map(), Err(BlockMapError::BudgetExceeded));
+            idr
+        } else {
+            cold.decode_without_block_map(frame).unwrap().unwrap()
+        };
+        assert_eq!(bare.hash_checks().count(), 0);
+        assert_eq!(native_sha256(&bare), expected);
+        assert_eq!(native_sha256(pic), expected);
+    }
+    let idr = pictures.into_iter().next().unwrap();
+    let map = idr.block_map().unwrap();
+    assert_eq!(map.units().len(), 4);
+    for y in [0, 64] {
+        for (x, mode) in [(0, Mode::Intra), (64, Mode::Ibc)] {
+            let unit = map.at(x, y).unwrap();
+            assert_eq!(unit.mode, mode);
+            assert!(std::ptr::eq(unit, map.at(x + 63, y + 63).unwrap()));
+        }
+    }
+    idr
+}
+
+#[test]
+fn dual_chroma_bdpcm_retains_the_original_cb_size_and_cu_edges() {
+    // MaxTsSize=32: all four 32x32 chroma blocks use vertical BDPCM.
+    // With MaxTsSize=16 the same source has no BDPCM bins, even
+    // though each 16x16 chroma TB is eligible for transform skip.
+    check_dual_bdpcm(
+        include_bytes!("../vtm-dual-tb32-bdpcm-v.vvc"),
+        3,
+        &[
+            "c6d45fd9f25bf03c2671c612bb3afb0b27c92aa90f6653bada2f6593b1e916d1",
+            "71bd207f3fcd11f7c64d1b19ea6a3505c71eeeabb7d7fde5bd92e4bc7326ed53",
+            "bf7b32b8e2ab08818538e411ea6d850800559abce2cd0e6d247c35de41a5ca10",
+        ],
+    );
+    check_dual_bdpcm(
+        include_bytes!("../vtm-dual-tb32-ts16.vvc"),
+        2,
+        &["207fa9da177eedd43ad94efabd04b5adb1665528d35fadc6e9738edbca2949a9"],
+    );
+
+    // Horizontal BDPCM at luma (0,64). Both streams share the
+    // first slice. Deblocking changes Cb and Cr at x=29..34.
+    let on = include_bytes!("../vtm-dual-tb32-bdpcm-h.vvc");
+    let off = include_bytes!("../vtm-dual-tb32-bdpcm-h-off.vvc");
+    let first_vcl = |bytes: &[u8]| {
+        assemble(bytes)[0]
+            .units()
+            .iter()
+            .find(|(nal, _)| nal.header().nal_unit_type.is_vcl())
+            .unwrap()
+            .0
+            .clone()
+    };
+    assert_eq!(first_vcl(on), first_vcl(off));
+    let filtered = check_dual_bdpcm(
+        on,
+        3,
+        &[
+            "62c4fd2b7ad257d215dc37bc073b90ecfb28a2d6adac23968f990d19d512a9fc",
+            "85d40b3850bae13e527283556c97880d411f5cbf39471f1e7099732d10976844",
+            "6e40853d20c3f5608418781cb7719141a1b526f41db30706171272077238a121",
+        ],
+    );
+    let unfiltered = check_dual_bdpcm(
+        off,
+        3,
+        &["2cb5e5690c18b0e1829f546a269f78eee08b66060b6422ea37425c242b4fd3ab"],
+    );
+    let changes = std::array::from_fn(|component| {
+        filtered
+            .rows(component)
+            .flatten()
+            .zip(unfiltered.rows(component).flatten())
+            .filter(|(a, b)| a != b)
+            .count()
+    });
+    assert_eq!(changes, [2920, 384, 384]);
+}
+
 #[test]
 fn dual_chroma_offsets_and_transform_skip_follow_the_first_coded_tu() {
     // Sparse chroma impulses. The first TU has no residual. At
