@@ -727,6 +727,14 @@ fn the_olk_unit_itself_can_consume_or_replace_a_long_term_slot() {
         let mut a = Av2TemporalAssembler::default();
         assemble(&mut a, vec![td(), seq(), clk()]).unwrap();
         let open = open_with_refs(1, 1, None, refs, false);
+        assert_eq!(
+            assemble(
+                &mut a.clone(),
+                vec![td(), seq(), open.clone(), show_slot(0, 2)]
+            )
+            .is_ok(),
+            valid,
+        );
         let inter = finish_inter(explicit_inter_header(0, 2, None));
         assert_eq!(
             assemble(&mut a, vec![td(), seq(), open, inter]).is_ok(),
@@ -759,14 +767,20 @@ fn ras_retains_only_listed_long_term_slots_and_one_new_picture() {
     );
     expected.observe(&res.frames()[0], true);
     assert_eq!(sources.snapshot().restore(), expected);
-    for (slot, producer) in [(0, 74), (1, 3)] {
-        let show = assemble(&mut a.clone(), vec![td(), show_slot(slot, 2)]).unwrap();
-        assert_eq!(
-            sources.clone().observe(&show.frames()[0], true, 4),
-            Some(ShowExisting(producer))
-        );
+    let show = assemble(&mut a.clone(), vec![td(), show_slot(1, 2)]).unwrap();
+    assert_eq!(
+        sources.clone().observe(&show.frames()[0], true, 4),
+        Some(ShowExisting(3))
+    );
+    // RAS preserves slot 0 for restricted prediction. It cannot be
+    // displayed. Slot 2 was invalidated by the refresh.
+    for slot in [0, 2] {
+        let error = assemble(&mut a.clone(), vec![td(), show_slot(slot, 2)]).unwrap_err();
+        assert!(matches!(
+            error, Av2CodecError::FrameHeader { offset: 2, source }
+                if matches!(*source, Av2CodecError::InvalidField { field: "frame_to_show_map_idx", value } if value == slot.into())
+        ));
     }
-    assert!(assemble(&mut a.clone(), vec![td(), show_slot(2, 2)]).is_err());
 
     let next = finish_inter(explicit_inter_header(1, 3, Some(0)));
     assert!(

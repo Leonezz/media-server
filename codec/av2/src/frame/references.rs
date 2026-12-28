@@ -594,7 +594,13 @@ impl<'a> ReferenceView<'a> {
     ) -> Av2CodecResult<Option<ReferencePicture>> {
         let i = usize::from(index);
         let bit = 1 << i;
-        let invalid = || Av2CodecError::invalid("ref_frame_idx", index);
+        let output = self.header.obu_type.is_sef();
+        let field = if output {
+            "frame_to_show_map_idx"
+        } else {
+            "ref_frame_idx"
+        };
+        let invalid = || Av2CodecError::invalid(field, index);
         // AllowedFrames masks the implicit ranking in §7.7. Explicit
         // references may also address listed long-term pictures (§7.4.4),
         // including a CLK supplied before an imported OLK at a RAS.
@@ -620,7 +626,15 @@ impl<'a> ReferenceView<'a> {
                 Err(invalid())
             };
         };
-        if !self.seq.allows_reference(self.header, p.header)
+        // §§5.18.2, 6.17.2 and 7.21.6. SEF selects a processed picture
+        // for output. The M/T dependency maps constrain prediction sources,
+        // while access-point restrictions (§7.4.4) apply to both paths.
+        let eligible = if output {
+            p.order_hint != RESTRICTED_OH
+        } else {
+            self.seq.allows_reference(self.header, p.header)
+        };
+        if !eligible
             || listed.is_some_and(|ids| !p.long_term_id.is_some_and(|id| ids & (1 << id) != 0))
         {
             return Err(invalid());

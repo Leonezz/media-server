@@ -116,6 +116,28 @@ fn redisplays() -> Vec<u8> {
     .concat()
 }
 
+fn explicit_sef_without_prediction_access(same_layer: bool) -> Vec<u8> {
+    // Slot 1 holds the immediate M1 picture. M1 with self disabled
+    // and default M0 both lack prediction access to that slot.
+    if same_layer {
+        [&dependencies()[..87], &[1, 8, 4, 0xb1, 0x20, 0xc8, 0x0c]].concat()
+    } else {
+        [&TIP[..86], &[1, 8, 3, 0x30, 0xc8, 0x0c]].concat()
+    }
+}
+
+fn derived_sef_without_prediction_access() -> Vec<u8> {
+    // Disable both self bits. Hidden M1 T1 still predicts from the M0
+    // T0 key, and is shown for the first time by an M1 T1 SEF.
+    let mut data = dependencies()[..75].to_vec();
+    data[26] &= !0x40;
+    data.extend([
+        1, 8, 12, 0x9d, 0x20, 0xf0, 8, 0x99, 0x0d, 0x21, 0xf0, 3, 0, 0x8a, 0x34, 3, 0xb1, 0x20,
+        0xce,
+    ]);
+    data
+}
+
 fn independent_key() -> Vec<u8> {
     let mut bytes = SCALED[..85].to_vec();
     key(&mut bytes, 1, 5);
@@ -358,6 +380,41 @@ fn a_hidden_replacement_supplies_both_cross_layer_redisplays() {
             "69d2bad486481f0d66fec798e116169738615d0a7d56013dbdc6df44cfb8dd69"
         );
     }
+}
+
+#[test]
+fn redisplay_selects_a_live_slot_independently_of_prediction_dependencies() {
+    for same_layer in [false, true] {
+        let stream = units(&explicit_sef_without_prediction_access(same_layer));
+        let sef = &stream[1].frames()[0];
+        assert_eq!(sef.header().mlayer_id(), u8::from(same_layer));
+        assert_eq!(sef.info().frame_to_show_map_idx, Some(1));
+        assert_eq!(sef.info().display_order_hint(), Some(1));
+        let (ids, samples) = rendered(&stream, OutputMode::Reconstruction);
+        assert_eq!(ids, [0, 1, 1]);
+        assert_eq!(
+            format!("{:x}", Sha256::digest(samples)),
+            "5c76dacdb30795cdd704ea7b838e17c4a446227fea2f88cb77035e11a369e642"
+        );
+    }
+    let stream = units(&derived_sef_without_prediction_access());
+    let [hidden, sef] = stream[1].frames() else {
+        panic!()
+    };
+    let seq = hidden.config().syntax();
+    assert_eq!(seq.mlayer_dependency_map.as_deref(), Some(&[1, 1][..]));
+    assert_eq!(seq.tlayer_dependency_map[1], [1, 1]);
+    assert_eq!(hidden.info().reference_slots(), Some(&[0][..]));
+    assert_eq!(hidden.output(), Av2Output::NotOutput);
+    assert_eq!(sef.info().frame_to_show_map_idx, Some(1));
+    assert_eq!(sef.info().sef_order_hint, None);
+    assert_eq!(sef.info().display_order_hint(), Some(2));
+    let (ids, samples) = rendered(&stream, OutputMode::Display);
+    assert_eq!(ids, [0, 1]);
+    assert_eq!(
+        format!("{:x}", Sha256::digest(samples)),
+        "87981a5e36b96d0cff554e1e181df419b9741ddd8b8be212cd43ec4ea73b83f5"
+    );
 }
 
 #[test]
@@ -720,6 +777,9 @@ fn every_embedded_layer_matches_the_independent_decoder() {
         full_refresh(),
         no_refresh(),
         redisplays(),
+        explicit_sef_without_prediction_access(false),
+        explicit_sef_without_prediction_access(true),
+        derived_sef_without_prediction_access(),
         independent_key(),
         scaled_redisplay(&SCALED[..168], 0, true),
         scaled_redisplay(&SCALED[..168], 1, true),

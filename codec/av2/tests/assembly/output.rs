@@ -804,6 +804,35 @@ fn a_restricted_switch_only_targets_slots_from_dependent_layers() {
 }
 
 #[test]
+fn a_redisplay_still_requires_a_live_slot_and_derivation_requires_first_output() {
+    let tip = include_bytes!("../data/avm-mlayer-tip.obu");
+    let start = Av2ObuStream::decode_exact(&tip[..86]).unwrap();
+    for (slot, expected) in [(6, "frame_to_show_map_idx"), (1, "derive_sef_order_hint")] {
+        let mut a = Av2TemporalAssembler::default();
+        assemble(&mut a, start.obus.clone()).unwrap();
+        // M0 cannot predict from M1. Slot 1 is live and already shown.
+        // Slot 6 is known empty. Both errors point at the original SEF.
+        let raw = [2, 0x30, 0xc6 | (slot << 3)];
+        let sef = Av2Obu::decode_exact(&raw[..]).unwrap();
+        let error = assemble(&mut a, vec![td(), sef]).unwrap_err();
+        assert!(matches!(
+            error, Av2CodecError::FrameHeader { offset: 2, source }
+                if matches!(*source, Av2CodecError::InvalidField { field, .. } if field == expected)
+        ));
+    }
+    let mut a = Av2TemporalAssembler::default();
+    assemble(&mut a, vec![td(), seq(), clk()]).unwrap();
+    let hidden = picture(Kind::RegularTileGroup, 0, Av2Output::NotOutput, None);
+    let sef = Av2Obu::decode_exact(&[2, 0x30, 0xd6][..]).unwrap();
+    assemble(&mut a, vec![td(), hidden, sef.clone()]).unwrap();
+    let error = assemble(&mut a, vec![td(), sef]).unwrap_err();
+    assert!(matches!(
+        error, Av2CodecError::FrameHeader { offset: 2, source }
+            if matches!(*source, Av2CodecError::InvalidField { field: "derive_sef_order_hint", .. })
+    ));
+}
+
+#[test]
 fn repeated_explicit_sef_hint_is_rejected_before_publishing_the_tu() {
     let mut a = Av2TemporalAssembler::default();
     let start = assemble(&mut a, vec![td(), seq(), clk()]).unwrap();
