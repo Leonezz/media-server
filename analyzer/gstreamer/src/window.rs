@@ -1,9 +1,9 @@
 //! Prepare a bounded, self-contained batch in decode order. Resolve every
 //! output against its original PTS, including pictures discarded as preroll.
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 use analyzer_core::{AnalysisSession, FrameId, presentation::Restart};
-use analyzer_display_source::{Framed420, H26x420, Request, Sample};
+use analyzer_display_source::{FrameScan, Framed420, H26x420, Request, Sample};
 use analyzer_playback::{ColorConversion, display::PlaneFormat};
 
 use super::Failure;
@@ -142,6 +142,20 @@ impl Input {
     }
 }
 
+/// One output clock can own two physical field submissions. Hidden
+/// pictures advance the decoder without consuming an output token.
+enum Output {
+    Hidden,
+    Picture,
+    WithSecondField(Sample),
+}
+
+impl Output {
+    fn visible(&self) -> bool {
+        !matches!(self, Self::Hidden)
+    }
+}
+
 pub(super) struct Batch {
     pub input: Input,
     pub output: PlaneFormat,
@@ -160,17 +174,33 @@ impl Batch {
         let (input, samples): (_, Vec<_>) = if let Some(format) = NalFormat::parse(request.format())
         {
             let shape = request.h26x_420()?;
-            let samples = request
-                .batch(following, cancelled)?
-                .into_iter()
-                .map(|s| (s, true))
-                .collect();
+            let samples = match shape.scan {
+                FrameScan::AvcFieldPair(_) => request
+                    .avc_field_batch(following, cancelled)?
+                    .into_iter()
+                    .map(|[first, second]| (first, Output::WithSecondField(second)))
+                    .collect(),
+                _ => request
+                    .batch(following, cancelled)?
+                    .into_iter()
+                    .map(|s| (s, Output::Picture))
+                    .collect(),
+            };
             (Input::Nalu(format, shape), samples)
         } else {
             let (shape, frames) = request.framed_batch_420(following, cancelled)?;
             let samples = frames
                 .into_iter()
-                .map(|f| (f.sample, f.display.is_some()))
+                .map(|f| {
+                    (
+                        f.sample,
+                        if f.display.is_some() {
+                            Output::Picture
+                        } else {
+                            Output::Hidden
+                        },
+                    )
+                })
                 .collect();
             (Input::Frame(shape), samples)
         };
@@ -182,7 +212,7 @@ impl Batch {
         request: &Request<'_>,
         target: FrameId,
         input: Input,
-        samples: Vec<(Sample, bool)>,
+        samples: Vec<(Sample, Output)>,
         cancelled: &mut dyn FnMut() -> bool,
     ) -> Option<Self> {
         let output = match input.depth() {
@@ -191,26 +221,35 @@ impl Batch {
             _ => return None,
         };
         let mut timeline = Timeline::default();
+        let mut field_times = BTreeSet::new();
         let mut count = 0;
         let mut retained = 0;
         let mut earliest = i64::MAX;
         let mut latest = i64::MIN;
 
-        // All actions split out of one source record share its clocks.
-        // Commit the record as a unit, including any hidden frames. A bad
-        // optional record must not change the origin of the accepted ones.
+        // Commit all actions for one output together. Hidden updates and
+        // both field clocks must fit before advancing the time origin.
         for group in samples.chunk_by(|a, b| a.0.id == b.0.id) {
             if cancelled() {
                 return None;
             }
-            let (s, _) = &group[0];
+            let (s, output) = &group[0];
             let id = s.id;
-            let lo = earliest.min(s.pts).min(s.dts.unwrap_or(s.pts));
-            let hi = latest.max(s.pts).max(s.dts.unwrap_or(s.pts));
+            let mut lo = earliest.min(s.pts).min(s.dts.unwrap_or(s.pts));
+            let mut hi = latest.max(s.pts).max(s.dts.unwrap_or(s.pts));
+            if let Output::WithSecondField(second) = output {
+                // Both inputs carry reference metadata. A continuation
+                // must never be able to claim some other picture's token.
+                if !field_times.insert(s.pts) || !field_times.insert(second.pts) {
+                    break;
+                }
+                lo = lo.min(second.pts).min(second.dts?);
+                hi = hi.max(second.pts).max(second.dts?);
+            }
             if s.prefix.is_some() || lo.abs_diff(hi) == u64::MAX {
                 break;
             }
-            if group.iter().any(|(_, visible)| *visible) {
+            if group.iter().any(|(_, output)| output.visible()) {
                 // Prefetch follows source order. A following B picture
                 // can have a presentation time earlier than the target.
                 let color = if id == target {
@@ -238,7 +277,7 @@ impl Batch {
         }
         timeline.origin = earliest;
         let mut units = Vec::with_capacity(count);
-        for (sample, visible) in samples.into_iter().take(count) {
+        for (sample, output) in samples.into_iter().take(count) {
             if cancelled() {
                 return None;
             }
@@ -247,11 +286,19 @@ impl Batch {
                 Input::Frame(_) => units.is_empty(),
             };
             units.push(Unit {
-                pts: visible.then(|| earliest.abs_diff(sample.pts)),
+                pts: output.visible().then(|| earliest.abs_diff(sample.pts)),
                 dts: sample.dts.map(|dts| earliest.abs_diff(dts)),
                 key,
                 sample,
             });
+            if let Output::WithSecondField(second) = output {
+                units.push(Unit {
+                    pts: Some(earliest.abs_diff(second.pts)),
+                    dts: second.dts.map(|dts| earliest.abs_diff(dts)),
+                    key: false,
+                    sample: second,
+                });
+            }
         }
         Some(Self {
             input,
@@ -272,7 +319,6 @@ mod tests {
     #[test]
     fn avc_frame_grid_reaches_the_output_and_bounds_prefetch() {
         use crate::output::Layout;
-        use analyzer_display_source::FrameScan;
 
         let bytes = include_bytes!("../../display-source/tests/support/avc-frame.mp4").as_slice();
         let session = Inputs::from_bytes("frame.mp4", bytes.into(), None).unwrap();
@@ -312,6 +358,66 @@ mod tests {
     }
 
     #[test]
+    fn avc_pair_has_one_output_token_and_two_unambiguous_clocks() {
+        let bytes = include_bytes!("../../display-source/tests/support/avc-fields.mp4").as_slice();
+        let session = Inputs::from_bytes("fields.mp4", bytes.into(), None).unwrap();
+        let ids: Vec<_> = session
+            .frames
+            .iter()
+            .filter(|f| session.picture_continuation(f.id).is_some())
+            .map(|f| f.id)
+            .collect();
+        let request = Request::new(&session, ids[0]).unwrap();
+        let mut batch = Batch::prepare(&session, &request, ids[0], &mut || false).unwrap();
+        assert_eq!(batch.units.len(), 12);
+        for ([first, second], &id) in batch.units.as_chunks::<2>().0.iter().zip(&ids) {
+            assert_eq!(first.sample.id, id);
+            assert_eq!(session.picture_continuation(id), Some(second.sample.id));
+            assert!(!second.key);
+            assert_eq!(
+                second.pts.unwrap() - first.pts.unwrap(),
+                second.dts.unwrap() - first.dts.unwrap()
+            );
+            assert!(matches!(
+                batch.timeline.take(second.pts.unwrap()),
+                Err(Failure::Identity)
+            ));
+            let stamp = first.pts.unwrap();
+            assert_eq!(batch.timeline.take(stamp).unwrap().id, id);
+            assert!(matches!(batch.timeline.take(stamp), Err(Failure::Identity)));
+        }
+        batch.timeline.complete().unwrap();
+
+        // A collision with either field ends prefetch at a complete pair.
+        // If it affects the required prefix the entire replay is declined.
+        for target in [ids[0], ids[1]] {
+            let request = Request::new(&session, target).unwrap();
+            for (field, prior) in [(0, 1), (1, 0), (1, 1)] {
+                let input = Input::Nalu(NalFormat::Avc, request.h26x_420().unwrap());
+                let mut pairs = request.avc_field_batch(1, &mut || false).unwrap();
+                pairs[1][field].pts = pairs[0][prior].pts;
+                let samples = pairs
+                    .into_iter()
+                    .map(|[a, b]| (a, Output::WithSecondField(b)))
+                    .collect();
+                let batch =
+                    Batch::from_samples(&session, &request, target, input, samples, &mut || false);
+                if target == ids[0] {
+                    let mut batch = batch.unwrap();
+                    assert_eq!(batch.units.len(), 2);
+                    assert_eq!(
+                        batch.timeline.take(batch.units[0].pts.unwrap()).unwrap().id,
+                        target
+                    );
+                    batch.timeline.complete().unwrap();
+                } else {
+                    assert!(batch.is_none());
+                }
+            }
+        }
+    }
+
+    #[test]
     fn optional_pts_conflict_leaves_the_complete_target_and_its_clock_intact() {
         let path = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
             .join("../../landing/media/analyzer/gallery.mp4");
@@ -333,7 +439,7 @@ mod tests {
                 .batch(1, &mut || false)
                 .unwrap()
                 .into_iter()
-                .map(|s| (s, true))
+                .map(|s| (s, Output::Picture))
                 .collect();
             assert_eq!(samples[1].0.id, ids[1]);
             samples[0].0.pts = if extreme { i64::MAX } else { 12 };

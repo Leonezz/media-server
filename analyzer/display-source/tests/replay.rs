@@ -1480,5 +1480,87 @@ fn hevc_reference_only_picture_forces_native_replay_of_its_dependents() {
         assert_eq!(batch[0].id, FrameId(1));
         let trailing = prepare(&s, FrameId(3)).unwrap();
         assert!(trailing.plan(None, &mut || false).is_none());
+        let warm = first.plan(None, &mut || false).unwrap().position;
+        assert!(trailing.plan(Some(warm), &mut || false).is_none());
     }
+}
+
+#[test]
+fn avc_field_replay_preserves_both_samples_and_never_prefetches_half_a_pair() {
+    use analyzer_core::{ByteSource, FieldParity};
+    use analyzer_inputs::Movie;
+
+    let bytes = include_bytes!("support/avc-fields.mp4").as_slice();
+    let mut session = Inputs::from_bytes("fields.mp4", bytes.into(), None).unwrap();
+    let ids: Vec<_> = session
+        .frames
+        .iter()
+        .filter(|f| matches!(f.kind, FrameKind::VideoKey | FrameKind::VideoDelta))
+        .map(|f| f.id)
+        .collect();
+    assert_eq!(ids.len(), 24);
+    let split = session.frame(ids[1]).unwrap().payload_range.start + 2;
+    session.source =
+        ByteSource::from_chunks("fields", vec![bytes[..split].into(), bytes[split..].into()]);
+    for (n, &[id, next]) in ids.as_chunks::<2>().0.iter().enumerate() {
+        assert_eq!(session.picture_continuation(id), Some(next));
+        assert!(Request::new(&session, next).is_none());
+        let request = Request::new(&session, id).unwrap();
+        assert!(request.plan(None, &mut || false).is_none());
+        assert_eq!(
+            request.h26x_420().unwrap().scan,
+            FrameScan::AvcFieldPair(FieldParity::Top)
+        );
+        let replay = request.avc_field_batch(0, &mut || false).unwrap();
+        assert_eq!(replay.len(), n % 6 + 1);
+        let last = replay.last().unwrap();
+        for (sample, expected) in last.iter().zip([id, next]) {
+            assert_eq!(sample.id, expected);
+            let record = session.mp4_record(expected).unwrap();
+            assert_eq!(sample.pts, record.pts_ns as i64);
+            assert_eq!(sample.dts, Some(record.dts_ns as i64));
+            assert_eq!(
+                sample.bytes,
+                &bytes[session.frame(expected).unwrap().payload_range.clone()]
+            );
+        }
+        assert_eq!(
+            request
+                .avc_field_batch(usize::MAX, &mut || false)
+                .unwrap()
+                .len(),
+            6
+        );
+    }
+    let first = Request::new(&session, ids[0]).unwrap();
+    // Cancellation between reads must propagate even during optional prefetch.
+    for stop in 1..=6 {
+        let mut calls = 0;
+        assert!(
+            first
+                .avc_field_batch(2, &mut || {
+                    calls += 1;
+                    calls == stop
+                })
+                .is_none()
+        );
+        assert_eq!(calls, stop);
+    }
+    session.frames[ids[3].0 as usize].is_corrupted = true;
+    let first = Request::new(&session, ids[0]).unwrap();
+    assert_eq!(first.avc_field_batch(2, &mut || false).unwrap().len(), 1);
+    for id in [ids[2], ids[4]] {
+        assert!(
+            Request::new(&session, id)
+                .unwrap()
+                .avc_field_batch(0, &mut || false)
+                .is_none()
+        );
+    }
+    assert!(
+        Request::new(&session, ids[12])
+            .unwrap()
+            .avc_field_batch(0, &mut || false)
+            .is_some()
+    );
 }

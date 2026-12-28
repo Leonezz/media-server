@@ -312,7 +312,7 @@ impl VideoPlanes {
     #[inline]
     pub(super) fn chroma_row(&self, x: usize, y: usize, regular: usize) -> usize {
         if self.field_at(x, y) {
-            (regular & !1) + (y & 1)
+            super::field_chroma_row(y)
         } else {
             regular
         }

@@ -38,12 +38,18 @@ impl<'a> Plane<'a> {
     }
 }
 
-/// Progressive 4:2:0, with independent byte strides for Y and interleaved CbCr.
+enum ChromaGrid {
+    Frame,
+    InterleavedFields,
+}
+
+/// 4:2:0 with independent byte strides for Y and interleaved CbCr.
 pub struct BiPlanar420<'a> {
     format: PlaneFormat,
     size: [u32; 2],
     y: Plane<'a>,
     uv: Plane<'a>,
+    grid: ChromaGrid,
     full_range: Option<bool>,
 }
 
@@ -66,9 +72,19 @@ impl<'a> BiPlanar420<'a> {
             format,
             size,
             full_range: None,
+            grid: ChromaGrid::Frame,
             y: Plane::new(luma, w.checked_mul(bytes)?, h)?,
             uv: Plane::new(chroma, w.div_ceil(2).checked_mul(2 * bytes)?, h.div_ceil(2))?,
         })
+    }
+
+    /// Both fields must have complete pairs of luma rows per chroma row.
+    pub fn with_interleaved_fields(mut self) -> Option<Self> {
+        if !self.size[1].is_multiple_of(4) {
+            return None;
+        }
+        self.grid = ChromaGrid::InterleavedFields;
+        Some(self)
     }
 
     /// A driver may expose a range different from the coded signal.
@@ -114,7 +130,10 @@ impl<'a> BiPlanar420<'a> {
             }
             let y = center(py, height, h);
             let luma = self.y.row(y);
-            let chroma = self.uv.row(y / 2);
+            let chroma = self.uv.row(match self.grid {
+                ChromaGrid::Frame => y / 2,
+                ChromaGrid::InterleavedFields => crate::frame::field_chroma_row(y),
+            });
             for px in 0..w {
                 let x = center(px, width, w);
                 let c = x & !1;
@@ -161,6 +180,33 @@ mod tests {
         }
         assert_eq!(bytes, expected);
         assert_eq!(&bytes[..4], &[0, 0, 0, 255]);
+    }
+
+    #[test]
+    fn field_chroma_follows_the_selected_luma_row_even_when_scaling() {
+        let luma = [128; 24];
+        let uv = [48, 128, 0, 94, 128, 0, 152, 128, 0, 207, 128, 0];
+        let source = |h| {
+            BiPlanar420::new(PlaneFormat::Nv12, [2, h], (&luma, 3), (&uv, 3))
+                .unwrap()
+                .with_interleaved_fields()
+        };
+        assert!(source(6).is_none());
+        let image = source(8).unwrap();
+        for (height, rows) in [
+            (8, &[48, 94, 48, 94, 152, 207, 152, 207][..]),
+            (4, &[94, 94, 207, 207][..]),
+        ] {
+            let (w, h, pixels) = image
+                .render(ID, color(), DisplayBounds::new(2, height), &mut || false)
+                .unwrap()
+                .into_bgra();
+            assert_eq!(h, height);
+            for (row, &cb) in pixels.chunks_exact(4 * w as usize).zip(rows) {
+                let (r, g, b) = color().renderer(8).rgb([128, cb, 128]);
+                assert!(row.as_chunks::<4>().0.iter().all(|p| *p == [b, g, r, 255]));
+            }
+        }
     }
 
     #[test]

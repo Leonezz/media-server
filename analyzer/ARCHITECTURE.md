@@ -1022,8 +1022,18 @@ A sequence can allow fields while the picture uses a complete,
 non-adaptive frame. VA and D3D11 can report mixed caps and an interlaced
 buffer for that frame. Accept this combination only with the frame coding
 proof and full output dimensions. Reject single fields and repeated fields
-on both the buffer and the mapped video frame. Independent fields and MBAFF
-use native reconstruction for their field-specific chroma rows.
+on both the buffer and the mapped video frame.
+
+For [complementary AVC fields](display-source/src/h26x/fields.rs) in two
+MP4 samples, start at a verified IDR pair. Require the same layout, binding
+and field order throughout the replay and adjacent clocks within each pair.
+Reserve both records before reading either. Submit each with its own PTS
+and DTS. Only the first PTS identifies a display. VA and D3D11 must return
+one full interleaved image under mixed caps. Use the coded field order for
+timing. The device's top-field-first flag describes presentation order and
+does not swap physical rows. Both native and device conversion select chroma
+rows from the same field as the luma sample. Keep MBAFF, mixed coding modes
+and unverified pairs on the native path.
 
 Pass a complete, representable VPx or AV1 color signal to the device.
 End prefetch at a signal change and check the returned range before conversion.
