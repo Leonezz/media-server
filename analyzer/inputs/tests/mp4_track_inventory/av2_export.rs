@@ -216,18 +216,25 @@ fn annex_b_extracts_all_layers_without_requiring_a_single_transport_configuratio
         assert_eq!(plan.config_count, 1);
         assert_eq!(plan.total_bytes, raw.len());
         assert_eq!(export_sample_bytes(&s, request).unwrap(), raw);
-        assert!(s.export_plan(full).is_err());
+        assert_eq!(annex_b(&remux_layers(&s, full)), raw);
+        let prefix = ExportRange {
+            end_frame: s.frame(sample_ids(&s)[1]).unwrap().index,
+            ..full
+        };
+        assert_eq!(annex_b(&remux_layers(&s, prefix)), &raw[..spans[2]]);
         let last = ExportRange {
             start_frame: full.end_frame,
             snap_to_gop_idr: false,
             ..full
         };
         assert!(s.export_plan(last.av2_annex_b(track)).is_err());
+        assert!(s.export_plan(last).is_err());
         let snapped = ExportRange {
             snap_to_gop_idr: true,
             ..last
         };
         let start = spans[*sync.last().unwrap() as usize - 1];
+        assert_eq!(annex_b(&remux_layers(&s, snapped)), &raw[start..]);
         assert_eq!(
             export_sample_bytes(&s, snapped.av2_annex_b(track)).unwrap(),
             &raw[start..]
@@ -311,6 +318,57 @@ fn sample_ids(s: &analyzer_inputs::AnalysisSession) -> Vec<FrameId> {
         .collect()
 }
 
+fn remux_layers(
+    s: &analyzer_inputs::AnalysisSession,
+    range: ExportRange,
+) -> analyzer_inputs::AnalysisSession {
+    use analyzer_inputs::MovieInventory;
+    let plan = s.export_plan(range).unwrap();
+    let first = plan.first_picture.unwrap();
+    let output = export_sample_bytes(s, range).unwrap();
+    let clip = Inputs::from_bytes("layered-clip.mp4", output, None).unwrap();
+    let ids = sample_ids(s);
+    let start = ids.iter().position(|&id| id == first).unwrap();
+    let end = ids.partition_point(|&id| s.frame(id).unwrap().index <= plan.output.end_frame);
+    let expected = &ids[start..end];
+    let base = s.mp4_record(first).unwrap().dts_ns;
+    let result = sample_ids(&clip);
+    assert_eq!(expected.len(), result.len(), "{:?}", clip.diagnostics);
+    for (&old, new) in expected.iter().zip(result) {
+        let before = s.mp4_record(old).unwrap();
+        let after = clip.mp4_record(new).unwrap();
+        assert_eq!(before.dts_ns - base, after.dts_ns);
+        assert_eq!(before.pts_ns - base, after.pts_ns);
+        assert_eq!(before.av2_direct_layer, after.av2_direct_layer);
+        let source = s.mp4_description(old).unwrap();
+        let copied = clip.mp4_description(new).unwrap();
+        assert_eq!(
+            s.source.slice(source.range.clone()).unwrap(),
+            clip.source.slice(copied.range.clone()).unwrap(),
+        );
+        assert_eq!(
+            s.source
+                .slice(s.frame(old).unwrap().payload_range.clone())
+                .unwrap(),
+            clip.source
+                .slice(clip.frame(new).unwrap().payload_range.clone())
+                .unwrap(),
+        );
+    }
+    clip
+}
+
+fn remux_all_layers(s: &analyzer_inputs::AnalysisSession) -> analyzer_inputs::AnalysisSession {
+    remux_layers(
+        s,
+        ExportRange {
+            start_frame: 0,
+            end_frame: s.frames.len() - 1,
+            snap_to_gop_idr: true,
+        },
+    )
+}
+
 fn annex_b(s: &analyzer_inputs::AnalysisSession) -> Vec<u8> {
     let range = ExportRange {
         start_frame: 0,
@@ -350,6 +408,7 @@ fn sparse_extended_layers_retain_their_references_across_a_partial_restart() {
             );
         }
         assert_eq!(annex_b(&s), raw);
+        assert_eq!(annex_b(&remux_all_layers(&s)), raw);
     }
 }
 
@@ -392,6 +451,7 @@ fn file_activation_does_not_replace_the_physical_sample_entry() {
         assert_eq!(s.mp4_config(ids[0]).is_some(), typed_first);
         assert!(s.mp4_config(ids[1]).is_none());
         assert_eq!(annex_b(&s), [a, b].concat());
+        assert_eq!(annex_b(&remux_all_layers(&s)), [a, b].concat());
     }
 }
 
@@ -643,6 +703,20 @@ fn embedded_alpha_correspondence_follows_composition_instructions_across_sparse_
 }
 
 #[test]
+fn in_band_masks_survive_a_file_copy_even_when_their_display_is_ambiguous() {
+    const DATA: &[u8] = include_bytes!("../av2-alpha-sparse.obu");
+    let s = layered_file(
+        layered_entry(None, true, Some((2, false))),
+        &[&DATA[2..367], &DATA[369..682], &DATA[684..]],
+        &[1, 2, 3],
+    );
+    let clip = remux_all_layers(&s);
+    assert_eq!(annex_b(&clip), DATA);
+    assert_eq!(clip.presentation().pictures().len(), 7);
+    assert_eq!(clip.presentation().displays().len(), 7);
+}
+
+#[test]
 fn embedded_alpha_allows_complete_annex_b_but_not_an_unrepresentable_av02_remux() {
     let lcr = &[
         13, 0x40, 4, 0, 0x10, 3, 0x10, 0, 0x18, 0x10, 0x10, 0, 0x1c, 0x40,
@@ -700,6 +774,7 @@ fn a_continuous_description_change_releases_both_streams_pending_displays() {
         let graph = s.presentation();
         assert_eq!(graph.pictures().len(), 6, "{:?}", s.diagnostics);
         assert_eq!(graph.displays().len(), 6, "{switched} {:?}", s.diagnostics);
+        assert_eq!(remux_all_layers(&s).presentation().displays().len(), 6);
         // A continued MSDO keeps both streams in the same CMVS. The two
         // CLKs share a sample but each releases only its own older picture.
         let trigger = |picture: usize| {
@@ -762,6 +837,7 @@ fn an_unchanged_msdo_defers_each_pending_display_until_its_own_stream_restarts()
             s.mp4_av2_declaration(ids[1]) != s.mp4_av2_declaration(ids[2]),
             switched
         );
+        assert_eq!(remux_all_layers(&s).presentation().displays().len(), 6);
         let graph = s.presentation();
         assert_eq!(graph.pictures().len(), 6, "{:?}", s.diagnostics);
         assert_eq!(graph.displays().len(), 6, "{:?}", s.diagnostics);
@@ -808,6 +884,7 @@ fn a_file_only_operating_point_on_a_delta_uses_the_typed_keys_sequence() {
         annex_b(&s),
         [&IVF[44..286], &TIP[..2], &delta, &IVF[530..551]].concat()
     );
+    assert_eq!(annex_b(&remux_all_layers(&s)), annex_b(&s));
 }
 
 #[test]

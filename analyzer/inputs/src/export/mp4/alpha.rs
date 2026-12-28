@@ -2,8 +2,8 @@
 //! mdat interleaving. The two parameter histories can require different preroll.
 use super::{
     AnalysisSession, AnalyzerError, AnalyzerResult, Av2AlphaEntry, Av2PairSample, Av2PairValidator,
-    Av2RemuxEntry, BTreeMap, Entry, ExportRange, FrameId, FrameKind, Movie, Mp4Av2Alpha,
-    RemuxSample, TrackId, TrackIndex, av2_entry, check_av2_range, missing,
+    Av2RemuxEntry, BTreeMap, Entry, ExportRange, FrameId, FrameKind, Movie, Mp4Av2Alpha, TrackId,
+    TrackIndex, av2_entry, check_av2_range, missing, video_sample,
 };
 use yams_diagnostics::ResultExt;
 
@@ -126,22 +126,6 @@ impl<'a> Linked<'a> {
     }
 }
 
-fn sample(session: &AnalysisSession, id: FrameId) -> AnalyzerResult<(u32, RemuxSample)> {
-    let frame = session.frame(id).ok_or_else(missing)?;
-    let record = session.mp4_record(id).ok_or_else(missing)?;
-    Ok((
-        record.source.description_index,
-        RemuxSample {
-            payload: session.source.slice_bytes(frame.payload_range.clone())?,
-            dts_ns: record.dts_ns,
-            pts_ns: record.pts_ns,
-            clock: record.clock().ok_or_else(missing)?,
-            is_sync: frame.kind == FrameKind::VideoKey,
-            presentation: None,
-        },
-    ))
-}
-
 pub(super) fn pair<'a>(
     session: &'a AnalysisSession,
     c: FrameId,
@@ -149,8 +133,8 @@ pub(super) fn pair<'a>(
     colour: &'a BTreeMap<u32, Av2RemuxEntry>,
     alpha: &'a BTreeMap<u32, Av2AlphaEntry>,
 ) -> AnalyzerResult<Av2PairSample<'a>> {
-    let (slot, video) = sample(session, c)?;
-    let (aux, mask) = sample(session, a)?;
+    let (slot, _, video) = video_sample(session, c)?;
+    let (aux, _, mask) = video_sample(session, a)?;
     Ok(Av2PairSample {
         colour_entry: colour.get(&slot).ok_or_else(missing)?,
         colour_config: session.mp4_config(c).ok_or_else(missing)?,

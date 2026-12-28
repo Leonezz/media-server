@@ -16,8 +16,9 @@ use media_core::MediaFrame as Encoded;
 use mp4_adapter::{
     demux::Av2AnnexBExtractor,
     mux::{
-        Av2AlphaEntry, Av2PairSample, Av2PairValidator, Av2RemuxClock, Av2RemuxEntry, Mp4Muxer,
-        RemuxAudioStart, RemuxSample, VideoClipTiming, VideoPresentation,
+        Av2AlphaEntry, Av2FileRemuxEntry, Av2FileValidator, Av2PairSample, Av2PairValidator,
+        Av2RemuxClock, Av2RemuxEntry, Mp4Muxer, RemuxAudioStart, RemuxSample, VideoClipTiming,
+        VideoPresentation,
     },
 };
 
@@ -148,8 +149,17 @@ pub(super) struct MoviePlan {
     video_edit: Option<VideoPresentation>,
     // The selected video track has one immutable stsd inventory. Several
     // in-band configurations may use the same physical slot.
-    av2: BTreeMap<u32, Av2RemuxEntry>,
-    alpha: BTreeMap<u32, Av2AlphaEntry>,
+    av2: Option<Av2Plan>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum Av2Plan {
+    Single(BTreeMap<u32, Av2RemuxEntry>),
+    Pair {
+        colour: BTreeMap<u32, Av2RemuxEntry>,
+        alpha: BTreeMap<u32, Av2AlphaEntry>,
+    },
+    File(BTreeMap<u32, Av2FileRemuxEntry>),
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -536,19 +546,73 @@ impl TrackIndex {
         Ok(range.start_frame.min(start.0 as usize))
     }
 
+    // A file-only activation can first appear on a delta, without a new
+    // stsd entry. Replay the entire cut through one validator so it sees the
+    // selected key's parameters and any references used by that delta.
+    fn file_entries(
+        &self,
+        session: &AnalysisSession,
+        first: FrameId,
+        last: FrameId,
+        checkpoint: &mut dyn FnMut() -> AnalyzerResult<()>,
+    ) -> AnalyzerResult<Av2Plan> {
+        let mut entries = BTreeMap::new();
+        let mut state = Av2FileValidator::default();
+        let origin = session.mp4_record(first).ok_or_else(missing)?;
+        let start = self.samples.partition_point(|&(id, _)| id < first);
+        let end = self.samples.partition_point(|&(id, _)| id <= last);
+        for &(id, _) in self.samples.range(start..end) {
+            checkpoint()?;
+            let record = session.mp4_record(id).ok_or_else(missing)?;
+            if record.init != origin.init || record.source.track_id != origin.source.track_id {
+                return Err(AnalyzerError::InvalidRange(
+                    "AV2 sample descriptions span more than one track initialization".into(),
+                ));
+            }
+            let (_, desc) = av2_entry(session, id)?;
+            let entry = match entries.entry(desc.index) {
+                Entry::Occupied(slot) => slot.into_mut(),
+                Entry::Vacant(slot) => {
+                    let bytes = session.source.slice_bytes(desc.range.clone())?;
+                    slot.insert(
+                        Av2FileRemuxEntry::decode_exact(bytes, desc.index)
+                            .diagnose(AnalyzerError::Container)?,
+                    )
+                }
+            };
+            let (_, offset, sample) = video_sample(session, id)?;
+            state
+                .validate(entry, session.mp4_config(id), offset, &sample)
+                .diagnose(AnalyzerError::Container)?;
+        }
+        state.finish().diagnose(AnalyzerError::Container)?;
+        Ok(Av2Plan::File(entries))
+    }
+
     fn plan_av2(
         &self,
         session: &AnalysisSession,
         first: FrameId,
         last: FrameId,
-        slots: &mut BTreeMap<u32, Av2RemuxEntry>,
+        paired: bool,
         checkpoint: &mut dyn FnMut() -> AnalyzerResult<()>,
-    ) -> AnalyzerResult<usize> {
+    ) -> AnalyzerResult<(Av2Plan, usize)> {
         let begin = self.av2_runs.partition_point(|&(id, _)| id <= first);
         let end = self.av2_runs.partition_point(|&(id, _)| id <= last);
         let changes = self.av2_runs.range(begin..end).map(|&(sample, _)| sample);
+        let runs = std::iter::once(first).chain(changes);
+        let count = 1 + end - begin;
+        if !paired {
+            for id in runs.clone() {
+                checkpoint()?;
+                if session.mp4_config(id).is_none() {
+                    return Ok((self.file_entries(session, first, last, checkpoint)?, count));
+                }
+            }
+        }
+        let mut slots = BTreeMap::new();
         let mut previous = None;
-        for id in std::iter::once(first).chain(changes) {
+        for id in runs {
             checkpoint()?;
             let (declaration, desc) = av2_entry(session, id)?;
             if previous.replace(declaration) != Some(declaration) {
@@ -568,7 +632,16 @@ impl TrackIndex {
                 .validate_config(session.mp4_config(id).ok_or_else(missing)?)
                 .diagnose(AnalyzerError::Container)?;
         }
-        Ok(1 + end - begin)
+        let plan = if paired {
+            Av2Plan::Pair {
+                colour: slots,
+                alpha: BTreeMap::new(),
+            }
+        } else {
+            self.check_av2_clock(session, first, last, checkpoint)?;
+            Av2Plan::Single(slots)
+        };
+        Ok((plan, count))
     }
 }
 
@@ -709,8 +782,7 @@ pub(super) fn plan(
             writer: Box::new(Layout::Av2AnnexB(stream)),
         });
     }
-    let mut av2 = BTreeMap::new();
-    let mut alpha = BTreeMap::new();
+    let mut av2 = None;
     let mut total_bytes = 0usize;
     let mut config_count = 0;
     let mut first_picture = None;
@@ -744,13 +816,11 @@ pub(super) fn plan(
             AnalyzerError::InvalidRange("MP4 sample bytes exceed platform limits".into())
         })?;
         if session.frame(first).ok_or_else(missing)?.codec == crate::codecs::AV2 {
-            // Resolve the physical sample entry before asking for a transport
-            // projection. A file-only entry may have a precise remux restriction.
             check_av2_range(session, track.id, first, last)?;
-            config_count += entries.plan_av2(session, first, last, &mut av2, checkpoint)?;
-            if linked.is_none() {
-                entries.check_av2_clock(session, first, last, checkpoint)?;
-            }
+            let (plan, count) =
+                entries.plan_av2(session, first, last, linked.is_some(), checkpoint)?;
+            av2 = Some(plan);
+            config_count += count;
             continue;
         }
         let config = |id| {
@@ -825,8 +895,11 @@ pub(super) fn plan(
         })
         .transpose()?;
     if let Some(pair) = &linked {
+        let Some(Av2Plan::Pair { colour, alpha }) = &mut av2 else {
+            return Err(missing());
+        };
         let (extra, configs) =
-            pair.prepare(session, output, &av2, &mut alpha, video_edit, checkpoint)?;
+            pair.prepare(session, output, colour, alpha, video_edit, checkpoint)?;
         total_bytes = total_bytes.checked_add(extra).ok_or_else(missing)?;
         config_count += configs;
     }
@@ -846,10 +919,26 @@ pub(super) fn plan(
         writer: Box::new(Layout::Mp4(MoviePlan {
             tracks,
             av2,
-            alpha,
             video_edit,
         })),
     })
+}
+
+fn video_sample(session: &AnalysisSession, id: FrameId) -> AnalyzerResult<(u32, u64, RemuxSample)> {
+    let frame = session.frame(id).ok_or_else(missing)?;
+    let record = session.mp4_record(id).ok_or_else(missing)?;
+    Ok((
+        record.source.description_index,
+        frame.payload_range.start as u64,
+        RemuxSample {
+            payload: session.source.slice_bytes(frame.payload_range.clone())?,
+            dts_ns: record.dts_ns,
+            pts_ns: record.pts_ns,
+            clock: record.clock().ok_or_else(missing)?,
+            is_sync: frame.kind == FrameKind::VideoKey,
+            presentation: None,
+        },
+    ))
 }
 
 #[derive(Default)]
@@ -903,7 +992,7 @@ pub(super) fn emit(
     output: &mut (impl Write + Seek),
 ) -> AnalyzerResult<usize> {
     let mut mux = Mp4Muxer::new(output);
-    if !movie.alpha.is_empty() {
+    if let Some(Av2Plan::Pair { .. }) = &movie.av2 {
         let layout = movie
             .tracks
             .video
@@ -922,22 +1011,25 @@ pub(super) fn emit(
             continue;
         }
         let track = match frame.kind {
-            FrameKind::VideoKey | FrameKind::VideoDelta if !movie.alpha.is_empty() => {
-                let mask = session
-                    .mp4_av2_alpha(frame.track_id)
-                    .and_then(|link| link.coded_auxiliary(frame.id))
-                    .ok_or_else(missing)?;
-                mux.write_av2_pair(alpha::pair(
-                    session,
-                    frame.id,
-                    mask,
-                    &movie.av2,
-                    &movie.alpha,
-                )?)
-                .diagnose(AnalyzerError::Container)?;
-                continue;
-            }
-            FrameKind::VideoKey | FrameKind::VideoDelta => &mut video,
+            FrameKind::VideoKey | FrameKind::VideoDelta => match &movie.av2 {
+                Some(Av2Plan::Pair { colour, alpha }) => {
+                    let mask = session
+                        .mp4_av2_alpha(frame.track_id)
+                        .and_then(|link| link.coded_auxiliary(frame.id))
+                        .ok_or_else(missing)?;
+                    mux.write_av2_pair(alpha::pair(session, frame.id, mask, colour, alpha)?)
+                        .diagnose(AnalyzerError::Container)?;
+                    continue;
+                }
+                Some(Av2Plan::File(entries)) => {
+                    let (slot, offset, sample) = video_sample(session, frame.id)?;
+                    let entry = entries.get(&slot).ok_or_else(missing)?;
+                    mux.write_av2_file_sample(entry, session.mp4_config(frame.id), offset, sample)
+                        .diagnose(AnalyzerError::Container)?;
+                    continue;
+                }
+                _ => &mut video,
+            },
             FrameKind::Audio => &mut audio,
             _ => continue,
         };
@@ -967,8 +1059,10 @@ pub(super) fn emit(
                 )?;
             }
             if frame.codec == crate::codecs::AV2 {
-                let entry = movie
-                    .av2
+                let Some(Av2Plan::Single(entries)) = &movie.av2 else {
+                    return Err(missing());
+                };
+                let entry = entries
                     .get(&record.source.description_index)
                     .ok_or_else(missing)?;
                 mux.write_av2_remux_config(entry, &header)

@@ -383,6 +383,13 @@ configuration. A citation alone says nothing about which checks ran.
   The first video sample and a transition to a different declaration must
   both be closed random access points. An in-band update within a declaration
   is checked against the same entry's limits.
+  When a sample requires file-only layer semantics, the [file validator](../adapters/mp4/src/mux/av2/remux/file.rs)
+  replays the entire selection from its key. This preserves earlier typed
+  configurations and references for later deltas under the same entry.
+  It validates each stream's references, the physical sample description and
+  source and target clocks before any file is created. In-band opacity stays
+  in the original sample. Out-of-band embedded opacity cannot be written
+  with the current ISOBMFF edition. Linked tracks use the pair validator.
   A continuous description change transfers only the pending producer IDs.
   A new coded multistream video sequence releases all pending pictures.
   Otherwise each stream with an unchanged allocation releases its own

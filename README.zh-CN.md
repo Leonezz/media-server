@@ -196,7 +196,7 @@ MoQ 使用 MOQT-23、MSF-02 轨道目录和 LOC-05 媒体对象。原生 QUIC �
 | 视频 | 接入与分发 | Analyzer 输入与限制 |
 | --- | --- | --- |
 | H.266 / VVC | 单层 VVC 可通过 RTSP 推拉，支持 RTP 交织收发。也可用 SRT 或 RIST（Simple 和 Main）传输 MPEG-TS。录制选 `.ts`。MPEG-TS 支持用多个 PID 传输不同时间层。 | 可预览 Annex B、MPEG-TS 和 RTSP 抓取中受支持的画面。测试样本覆盖 8 位和 10 位 4:2:0、10 位单色。MP4 和 Matroska 仅提供轨道与样本信息。 |
-| AV2（[实验性 MP4 封装](docs/reference.md#av2-isobmff)） | 用 CMAF 推流，通过 HTTP-fMP4、HLS 或 DASH 拉流。HLS 和 DASH 所选清单条目的编码声明必须与视频轨匹配。 | 可打开带长度前缀的 OBU 流、`AV02` IVF 以及使用 `av02` 或 `au02` 的 MP4/fMP4。可预览受支持的 8 位或 10 位码流，包括多个扩展层和嵌入层。4:2:2 和 4:4:4 的每幅重建画面都需要匹配的原始帧哈希。按显示事件查看时会应用胶片颗粒。Analyzer 可预览带内嵌透明度层或独立透明度轨的 MP4。导出双轨片段时保留两条轨道。 |
+| AV2（[实验性 MP4 封装](docs/reference.md#av2-isobmff)） | 用 CMAF 推流，通过 HTTP-fMP4、HLS 或 DASH 拉流。HLS 和 DASH 所选清单条目的编码声明必须与视频轨匹配。 | 可打开带长度前缀的 OBU 流、`AV02` IVF 以及使用 `av02` 或 `au02` 的 MP4/fMP4。可预览受支持的 8 位或 10 位码流，包括多个扩展层和嵌入层。4:2:2 和 4:4:4 的每幅重建画面都需要匹配的原始帧哈希。按显示事件查看时会应用胶片颗粒。Analyzer 可预览带内嵌透明度层或独立透明度轨的 MP4。导出 MP4 片段时可保留受支持的多层样本。若透明度来自关联轨，会同时保留两条轨道。 |
 
 项目尚未取得 ISO/IEC 14496-15:2024 正文，暂不支持将 VVC 封装到 MP4 或从 MP4 解码 VVC。YAMS 尚未采用 AV2 的 RTP 载荷标准。
 
