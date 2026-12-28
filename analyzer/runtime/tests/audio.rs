@@ -232,39 +232,150 @@ fn implicit_ps_esds() -> Vec<u8> {
 }
 
 #[test]
-fn aac_zero_duration_tail_cannot_claim_the_whole_remaining_edit() {
+fn aac_zero_duration_tail_respects_the_edit_at_both_sample_rates() {
     let adts = he_aac_adts();
-    let mut packets = adts_packets(&adts);
-    packets.push(&[0]); // Single-channel element missing its channel data.
-    for (end, samples) in [(12_288, 12_288), (12_799, 12_799), (200_000, 14_336)] {
-        let movie = audio_movie(
-            b"mp4a",
-            b"esds",
-            &[(6, 2_048), (1, 0)],
+    let source = adts_packets(&adts);
+    let implicit = implicit_ps_esds();
+    for (config, channels, rate) in [
+        (implicit.as_slice(), 1, 24_000),
+        (PS_ESDS.as_slice(), 2, 48_000),
+    ] {
+        for damaged in [true, false] {
+            let mut packets = source.clone();
+            packets.push(if damaged { &[0] } else { source[0] });
+            for (end, samples) in [(12_288, 12_288usize), (12_799, 12_799), (200_000, 14_336)] {
+                let movie = audio_movie(
+                    b"mp4a",
+                    b"esds",
+                    &[(6, 2_048), (1, 0)],
+                    &[AudioChunk {
+                        channels,
+                        sample_size: 16,
+                        config,
+                        packets: &packets,
+                    }],
+                    Some((0, end)),
+                );
+                let tail = track(&movie, 1)[6];
+                let record = movie.mp4_record(tail).unwrap();
+                assert_eq!(record.clock().unwrap().duration, 0);
+                assert_eq!(movie.audio_duration_us(tail), Some(42_667));
+                let count = samples - 12_288;
+                let indexed = if rate == 24_000 {
+                    count.div_ceil(2)
+                } else {
+                    count
+                };
+                let projection = movie.queries().container().unwrap();
+                assert_eq!(
+                    record.audible_samples(),
+                    Some(0..indexed),
+                    "rate {rate}, edit ends at {end}"
+                );
+                assert_eq!(projection.audible_samples(tail, rate), Some(0..indexed));
+                assert_eq!(projection.audible_samples(tail, 48_000), Some(0..count));
+                assert_eq!(
+                    playback().audio().decode_audio(&movie, tail).is_err(),
+                    damaged
+                );
+                let c = analyze_audio_context(playback().audio(), &movie, tail, 1, &false.into())
+                    .unwrap();
+                assert_eq!(c.samples(), samples, "rate {rate}, edit ends at {end}");
+                assert_eq!(c.span(tail).is_some(), !damaged && count != 0);
+                if damaged && count != 0 {
+                    assert_eq!(
+                        c.pcm.gaps.as_slice(),
+                        std::slice::from_ref(&(12_288..samples))
+                    );
+                } else {
+                    assert!(c.pcm.gaps.is_empty());
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn mp3_zero_duration_tail_with_bad_main_data_is_only_one_missing_frame() {
+    // MPEG-1 Layer III, 96 kb/s, 48 kHz stereo, silent granules.
+    let mut good = [0; 288];
+    good[..4].copy_from_slice(&[0xff, 0xfb, 0x74, 0x04]);
+    let mut damaged = good;
+    // The side information fits, but one data bit cannot encode the
+    // first granule's long-block scale factors (scalefac_compress 15).
+    damaged[7] = 1;
+    damaged[10] = 0x78;
+    let mut packets = vec![good.as_slice(); 6];
+    packets.push(&damaged);
+    // MPEG-1 Audio object type, no DecoderSpecificInfo.
+    let esds = [
+        0, 0, 0, 0, 3, 21, 0, 1, 0, 4, 13, 0x6b, 0x15, 0, 0, 0, 0, 1, 0x77, 0, 0, 1, 0x77, 0, 6, 1,
+        2,
+    ];
+    let s = audio_movie(
+        b"mp4a",
+        b"esds",
+        &[(6, 1152), (1, 0)],
+        &[AudioChunk {
+            channels: 2,
+            sample_size: 16,
+            config: &esds,
+            packets: &packets,
+        }],
+        Some((0, 200_000)),
+    );
+    let tail = track(&s, 1)[6];
+    assert!(!s.frame(tail).unwrap().is_corrupted);
+    assert!(playback().audio().decode_audio(&s, tail).is_err());
+    assert_eq!(s.audio_duration_us(tail), Some(24_000));
+    let c = analyze_audio_context(playback().audio(), &s, tail, 1, &false.into()).unwrap();
+    assert_eq!(c.samples(), 8_064);
+    assert_eq!(c.pcm.gaps.as_slice(), std::slice::from_ref(&(6_912..8_064)));
+    assert!(c.span(tail).is_none());
+    assert_eq!(
+        s.mp4_record(tail).unwrap().audible_samples(),
+        Some(0..1_152)
+    );
+    assert_eq!(
+        s.queries()
+            .container()
+            .unwrap()
+            .audible_samples(tail, 1_000_000),
+        Some(0..24_000)
+    );
+}
+
+#[test]
+fn ac3_zero_duration_tail_uses_the_in_band_frame_clock() {
+    let src = open(MOVIE);
+    let ids = track(&src, 2);
+    let cfg = src.mp4_record(ids[0]).unwrap().config.unwrap();
+    let dac3 = &MOVIE[src.frame(cfg).unwrap().byte_range.clone()];
+    let packets: Vec<_> = ids[..3]
+        .iter()
+        .map(|&id| &MOVIE[src.frame(id).unwrap().byte_range.clone()])
+        .collect();
+    for (end, count) in [(3_072, 0), (3_199, 127), (200_000, 1_536)] {
+        let s = audio_movie(
+            b"ac-3",
+            b"dac3",
+            &[(2, 1536), (1, 0)],
             &[AudioChunk {
-                channels: 1,
+                channels: 6,
                 sample_size: 16,
-                config: &implicit_ps_esds(),
+                config: dac3,
                 packets: &packets,
             }],
             Some((0, end)),
         );
-        let ids = track(&movie, 1);
-        let tail = ids[6];
-        assert!(playback().audio().decode_audio(&movie, tail).is_err());
-        assert_eq!(movie.mp4_record(tail).unwrap().clock().unwrap().duration, 0);
-        assert_eq!(movie.audio_duration_us(tail), Some(42_667));
-        let c = analyze_audio_context(playback().audio(), &movie, tail, 1, &false.into()).unwrap();
-        assert_eq!(c.samples(), samples, "edit ends at {end}");
-        assert!(c.span(tail).is_none());
-        if samples > 12_288 {
-            assert_eq!(
-                c.pcm.gaps.as_slice(),
-                std::slice::from_ref(&(12_288..samples))
-            );
-        } else {
-            assert!(c.pcm.gaps.is_empty());
-        }
+        let tail = track(&s, 1)[2];
+        assert_eq!(
+            s.mp4_record(tail).unwrap().audible_samples(),
+            Some(0..count)
+        );
+        let c = analyze_audio_context(playback().audio(), &s, tail, 1, &false.into()).unwrap();
+        assert_eq!(c.samples(), 3_072 + count);
+        assert!(c.pcm.gaps.is_empty());
     }
 }
 
