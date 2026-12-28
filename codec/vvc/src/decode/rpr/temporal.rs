@@ -218,7 +218,8 @@ impl<'a, R: Copy> Temporal<'a, R> {
             return Ok(None);
         }
         mmvd::finish_merge(&mut field, info);
-        self.dispatch(walker, info, field, MIXED_PRECISION)
+        let shift = mixed_merge_shift(info, field);
+        self.dispatch_at(walker, info, field, shift, MIXED_PRECISION)
     }
 
     // §§8.5.2.8–10. Explicit MVP uses the parsed reference and MVP
@@ -305,6 +306,17 @@ impl<'a, R: Copy> Temporal<'a, R> {
         precision: &'static str,
     ) -> Result<Option<(LeafCuInfo, MvField)>> {
         let shift = mmvd::projection_shift(info, field);
+        self.dispatch_at(walker, info, field, shift, precision)
+    }
+
+    fn dispatch_at(
+        &self,
+        walker: &CtuWalker<'_, '_>,
+        info: &LeafCuInfo,
+        field: MvField,
+        shift: AmvrShift,
+        precision: &'static str,
+    ) -> Result<Option<(LeafCuInfo, MvField)>> {
         mmvd::dispatch(info, field, shift, |list, idx, mv| {
             let native = self.predictors(
                 walker,
@@ -316,6 +328,24 @@ impl<'a, R: Copy> Temporal<'a, R> {
             )?[0];
             mmvd::checked_delta(mv, native, shift, precision)
         })
+    }
+}
+
+// §§8.5.2.2, 8.5.2.12. A regular merge inherits the unrounded temporal
+// vector without a coded difference. Only the walker's reconstruction
+// view needs a difference. Keep the original half-pel filter and MMVD
+// constraints, and leave explicit AMVP and WPP on their own paths.
+fn mixed_merge_shift(info: &LeafCuInfo, field: MvField) -> AmvrShift {
+    let shift = mmvd::projection_shift(info, field);
+    if !info.inter.merge_data.mmvd_merge_flag
+        && field.hpel_if_idx == 0
+        && [field.mv_l0, field.mv_l1]
+            .into_iter()
+            .any(|mv| oxideav_h266::amvp::round_mv_amvr(mv, shift) != mv)
+    {
+        mmvd::INTERNAL_PRECISION
+    } else {
+        shift
     }
 }
 
@@ -379,6 +409,28 @@ fn long_term(i: &TemporalMergeInputs<'_>) -> Option<MotionVector> {
         return Some(v);
     }
     at(i.xcb + i.cb_w / 2, i.ycb + i.cb_h / 2)
+}
+
+#[test]
+fn mixed_merge_preserves_fine_motion_without_selecting_a_different_filter() {
+    let mut info = LeafCuInfo::default();
+    info.inter.general_merge_flag = true;
+    let quarter = AmvrShift::for_inter(false, 0);
+    let mv = MotionVector { x: 72, y: -2 };
+    for (l0, l1) in [(Some(mv), None), (None, Some(mv))] {
+        let mut field = temporal_merge(l0, l1).unwrap();
+        assert_eq!(mixed_merge_shift(&info, field), mmvd::INTERNAL_PRECISION);
+        info.inter.merge_data.mmvd_merge_flag = true;
+        assert_eq!(mixed_merge_shift(&info, field), quarter);
+        info.inter.merge_data.mmvd_merge_flag = false;
+        field.hpel_if_idx = 1;
+        assert_eq!(
+            mixed_merge_shift(&info, field),
+            AmvrShift::for_inter(true, 0)
+        );
+    }
+    let exact = temporal_merge(Some(MotionVector { x: 72, y: -4 }), None).unwrap();
+    assert_eq!(mixed_merge_shift(&info, exact), quarter);
 }
 
 #[test]

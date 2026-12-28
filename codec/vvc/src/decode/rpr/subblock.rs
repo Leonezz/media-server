@@ -64,11 +64,8 @@ impl Grid {
                 Scope::Mixed => NONUNIFORM,
             }));
         }
-        let shift = AmvrShift::for_affine(false, 0);
         for m in &self.fields {
-            if amvp::round_mv_amvr(m.mv_l0, shift) != m.mv_l0
-                || amvp::round_mv_amvr(m.mv_l1, shift) != m.mv_l1
-            {
+            if mmvd::clip(m.mv_l0) != m.mv_l0 || mmvd::clip(m.mv_l1) != m.mv_l1 {
                 return Err(DecodeError::Unsupported(match self.scope {
                     Scope::Independent => "independent SbTMVP nonuniform motion precision",
                     Scope::Mixed => PRECISION,
@@ -485,9 +482,9 @@ fn project<R: Copy>(
     wanted: MvField,
     split: Option<(Rect, u32)>,
 ) -> Result<LeafCuInfo> {
-    // Table 16. The 8×8 views require quarter samples. A single view
-    // can retain the original sixteenth-sample precision.
-    let shift = AmvrShift::for_affine(split.is_none(), 0);
+    // Table 16. Both control points of every view carry the unrounded
+    // SbCol vector. A split changes geometry only, never the MV precision.
+    let shift = AmvrShift::for_affine(true, 0);
     let mut predictors = [[MotionVector::ZERO; 2]; 2];
     for (list, used) in [wanted.pred_flag_l0, wanted.pred_flag_l1]
         .into_iter()
@@ -724,7 +721,7 @@ mod tests {
     }
 
     #[test]
-    fn split_requires_sbcol_and_quarter_samples_on_both_lists() {
+    fn split_requires_sbcol_and_preserves_sixteenths_on_both_lists() {
         let left = MotionVector { x: 28, y: 128 };
         let l0 = MotionVector { x: -144, y: 0 };
         let l1 = MotionVector { x: -32, y: 0 };
@@ -745,12 +742,15 @@ mod tests {
         ));
         grid.prediction = Some(LumaFilter::Normal);
         grid.fields[1].mv_l0.y = -2;
+        grid.fields[0].mv_l1.x += 1;
+        grid.check_split().unwrap();
+        grid.fields[1].mv_l0.y = -(1 << 17) - 1;
         assert!(matches!(
             grid.check_split(),
             Err(DecodeError::Unsupported(PRECISION))
         ));
         grid.fields[1].mv_l0 = l0;
-        grid.fields[0].mv_l1.x += 1;
+        grid.fields[0].mv_l1.x = 1 << 17;
         assert!(matches!(
             grid.check_split(),
             Err(DecodeError::Unsupported(PRECISION))

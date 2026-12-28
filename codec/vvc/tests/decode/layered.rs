@@ -44,6 +44,11 @@ const TMVP_SB_QUARTER: &[u8] = include_bytes!("../vtm-tmvp-sb-quarter.vvc");
 // QP 46, 16×16 merge regions, beta/tC offsets (div2) −8 on all
 // components. A sixth AU follows the sub-quarter motion at POC 3.
 const TMVP_SB_PRECISION: &[u8] = include_bytes!("../vtm-tmvp-sb-precision.vvc");
+// Same input, with POC 3 retained in both lists for POC 5. The final
+// four skip CUs use the scaled base and the corrected upper POC 3.
+const TMVP_SB_FOLLOW: &[u8] = include_bytes!("../vtm-tmvp-sb-follow.vvc");
+// VTM 24.0, same input at QP 48 with beta/tC offsets (div2) −2/0.
+const TMVP_SB_PROJECTION: &[u8] = include_bytes!("../vtm-tmvp-sb-projection.vvc");
 // Same VTM configuration with MMVD enabled. Different synthetic motion
 // drives the enhancement CU to select two ILRPs or an ILRP and an STRP.
 const MMVD_ILRP: &[u8] = include_bytes!("../vtm-mmvd-ilrp.vvc");
@@ -203,6 +208,22 @@ fn vtm_native_samples_and_hashes_match_each_pu_including_hidden_layers() {
             ],
         ),
         (
+            TMVP_SB_PRECISION,
+            [64, 96],
+            [
+                "a24c1335e006362d2b4a4f0d427742870318b774c6536ca2871858ca37894f0c",
+                "b97ccece836d8cc9c5033711991d9b12af6148242462076be1743441075b4879",
+            ],
+        ),
+        (
+            TMVP_SB_FOLLOW,
+            [64, 96],
+            [
+                "a24c1335e006362d2b4a4f0d427742870318b774c6536ca2871858ca37894f0c",
+                "1a50e3b89f5bf03723ea29e631d4319343b18fa86a76089e9ef2219c42481e15",
+            ],
+        ),
+        (
             MMVD_ILRP,
             [64, 96],
             [
@@ -305,6 +326,8 @@ fn vtm_native_samples_and_hashes_match_each_pu_including_hidden_layers() {
         .contains(&data)
         {
             assert_eq!(pocs, [vec![0, 4, 2, 1, 3], vec![0, 4, 2, 1, 3]]);
+        } else if [TMVP_SB_PRECISION, TMVP_SB_FOLLOW].contains(&data) {
+            assert_eq!(pocs, [vec![0, 4, 2, 1, 3, 5], vec![0, 4, 2, 1, 3, 5]]);
         } else if data == TMVP_LOCAL {
             assert_eq!(pocs, [vec![0], vec![0, 4, 2, 1, 3]]);
         } else if [MIXED_ILRP, MMVD_ILRP, MMVD_MIXED, MMVD_NATIVE, MMVD_HISTORY].contains(&data) {
@@ -817,10 +840,86 @@ fn split_prediction_filters_only_coded_edges_and_retains_the_collocated_picture(
 }
 
 #[test]
-fn subquarter_motion_rejects_the_whole_au_and_invalidates_the_history() {
-    let bad = projected(TMVP_SB_PRECISION);
+fn subquarter_motion_survives_ordinary_merge_and_later_picture_reuse() {
+    for data in [TMVP_SB_PRECISION, TMVP_SB_FOLLOW] {
+        let follow = data == TMVP_SB_FOLLOW;
+        let aus = projected(data);
+        let mut order = VvcLayeredOutputOrder::default();
+        for (i, au) in aus.iter().enumerate() {
+            let pus = order.observe_au(au, &[2 * i, 2 * i + 1]).unwrap();
+            if i == 5 && follow {
+                let refs = &pus[1].batch.references[0];
+                assert_eq!(refs.collocated.unwrap().id(), Some(3));
+                let base = refs.lists[0][2];
+                assert!(base.active && base.scale.unwrap().constraints_active);
+                assert_eq!(base.source.id(), Some(10));
+                assert_eq!(refs.lists[1][2].source.id(), Some(9));
+            }
+        }
+        for (first_map, budget) in [(0, 1 << 20), (0, 0), (aus.len(), 1 << 20), (5, 1 << 20)] {
+            let mut decoder = LayeredDecoder::with_block_maps(budget);
+            for (i, au) in aus.iter().enumerate() {
+                let pictures = if i < first_map {
+                    decoder.decode_without_block_maps(au)
+                } else {
+                    decoder.decode(au)
+                }
+                .unwrap();
+                let pic = pictures[1].as_ref().unwrap();
+                assert!(matches!(
+                    pic.hash_checks().next(),
+                    Some(HashCheck::Compared {
+                        y: true,
+                        chroma: Some([true, true]),
+                        ..
+                    })
+                ));
+                if i < first_map {
+                    assert_eq!(pic.block_map(), Err(BlockMapError::Disabled));
+                } else if budget == 0 {
+                    assert_eq!(pic.block_map(), Err(BlockMapError::BudgetExceeded));
+                } else if i == 4 {
+                    // POC 3 uses (72,−2) then (−72,0) in its first CU.
+                    // The ordinary merge immediately to its right inherits
+                    // the latter. Neither CU can be folded into the other.
+                    let map = pic.block_map().unwrap();
+                    assert_eq!(map.units().len(), 5);
+                    assert_eq!(map.at(0, 0).unwrap().motion, InterMotion::Subblock);
+                    assert_eq!(map.at(0, 0), map.at(31, 63));
+                    assert!(map.at(32, 0).unwrap().merge);
+                    assert_motion(pic, (32, 0), 0, 2, [-72, 0]);
+                } else if i == 5 {
+                    let map = pic.block_map().unwrap();
+                    let tr = |ref_idx, poc, dx_16, dy_16| {
+                        Some(Translation {
+                            ref_idx,
+                            reference: VvcReferenceSource::Picture { id: (), poc },
+                            dx_16,
+                            dy_16,
+                        })
+                    };
+                    let motion = if follow {
+                        [tr(2, 5, 0, 0), tr(2, 3, 0, 0)]
+                    } else {
+                        [tr(0, 4, 72, -2), tr(0, 5, -32, 0)]
+                    };
+                    assert_eq!(map.units().len(), 4);
+                    for cu in map.units().iter().take(if follow { 4 } else { 1 }) {
+                        assert_eq!((cu.skip, cu.merge), (follow, true));
+                        assert_eq!(cu.motion, InterMotion::Translational(motion));
+                    }
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn a_control_point_mismatch_must_not_publish_an_approximation_or_seed_history() {
+    let bad = projected(TMVP_SB_PROJECTION);
     let good = projected(TMVP_SB_SPLIT);
     assert_eq!(bad.len(), 6);
+    let mut supported = None;
     for (first_map, budget) in [(0, 1 << 20), (0, 0), (bad.len(), 1 << 20), (4, 1 << 20)] {
         let mut decoder = LayeredDecoder::with_block_maps(budget);
         let mut decode = |i: usize| {
@@ -833,11 +932,25 @@ fn subquarter_motion_rejects_the_whole_au_and_invalidates_the_history() {
         for i in 0..4 {
             assert_eq!(decode(i).unwrap().len(), 2);
         }
-        // VTM POC 3, (0,0) 32×64, L0 uses (72,−2) and (−72,0).
-        // Rounding the first vector to quarter samples changes the grid.
+        // VTM POC 3, (64,64). All four 4×4 cells in the first 8×8
+        // require L0 (72,0). If the inherited control points eventually
+        // allow this, require the exact picture and its successor.
+        let result = decode(4);
+        assert_eq!(*supported.get_or_insert(result.is_ok()), result.is_ok());
+        if let Ok(pictures) = &result {
+            assert_eq!(
+                native_sha256(pictures[1].as_ref().unwrap()),
+                "c97a7faa7a596dff1225aa1c39e1dcec804982d6319d30afc99bf3e7df4b2ef2"
+            );
+            assert_eq!(
+                native_sha256(decode(5).unwrap()[1].as_ref().unwrap()),
+                "3264297ec13b8758fa732ea097e1955431831611cb044d85b88f330b94f7f18b"
+            );
+            continue;
+        }
         assert!(matches!(
-            failure(decode(4), Some(1)),
-            DecodeError::Unsupported("mixed SbTMVP nonuniform motion precision")
+            failure(result, Some(1)),
+            DecodeError::Unsupported("mixed SbTMVP motion projection")
         ));
         for i in [5, 4] {
             assert!(matches!(

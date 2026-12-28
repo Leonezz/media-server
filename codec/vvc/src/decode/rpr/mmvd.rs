@@ -616,15 +616,36 @@ fn difference(
     checked_delta(mv, mvp, shift, precision)
 }
 
+// Internal reconstruction views can carry the original 1/16-luma MV.
+// This is a scale for an already-derived vector, never a signalled AMVR mode.
+pub(super) const INTERNAL_PRECISION: AmvrShift = AmvrShift(0);
+
 pub(super) fn checked_delta(
     mv: MotionVector,
     mvp: MotionVector,
     shift: AmvrShift,
     precision: &'static str,
 ) -> Result<MotionVector> {
-    let delta = MotionVector {
-        x: (mv.x - mvp.x) >> shift.value(),
-        y: (mv.y - mvp.y) >> shift.value(),
+    let delta = if shift == INTERNAL_PRECISION {
+        // §§7.4.12.8, 8.5.2.1 and 8.5.5.5. Even two valid endpoints
+        // can differ by 2^18 − 1. Use the signed 18-bit representative
+        // of their difference, preserving both translational and CP sums.
+        if clip(mv) != mv || clip(mvp) != mvp {
+            return Err(DecodeError::Unsupported(precision));
+        }
+        derive_final_mv(
+            mv,
+            MotionVector {
+                x: -mvp.x,
+                y: -mvp.y,
+            },
+            shift,
+        )
+    } else {
+        MotionVector {
+            x: (mv.x - mvp.x) >> shift.value(),
+            y: (mv.y - mvp.y) >> shift.value(),
+        }
     };
     if derive_final_mv(mvp, delta, shift) != mv {
         return Err(DecodeError::Unsupported(precision));
@@ -642,6 +663,34 @@ mod tests {
             source: crate::output::VvcReferenceSource::Picture { id: poc, poc },
             active: true,
             scale: None,
+        }
+    }
+
+    #[test]
+    fn exact_projection_wraps_differences_but_rejects_invalid_endpoints() {
+        let a = MotionVector {
+            x: -(1 << 17),
+            y: (1 << 17) - 1,
+        };
+        let b = MotionVector { x: a.y, y: a.x };
+        let delta = |v, p| checked_delta(v, p, INTERNAL_PRECISION, "projection");
+        assert_eq!(delta(a, b).unwrap(), MotionVector { x: 1, y: -1 });
+        assert_eq!(delta(b, a).unwrap(), MotionVector { x: -1, y: 1 });
+        assert_eq!(delta(a, MotionVector::ZERO).unwrap(), a);
+        assert_eq!(delta(MotionVector::ZERO, a).unwrap().x, a.x);
+        for invalid in [
+            MotionVector { x: a.x - 1, ..a },
+            MotionVector { y: a.y + 1, ..a },
+        ] {
+            assert!(delta(invalid, a).is_err());
+            assert!(delta(a, invalid).is_err());
+        }
+        let fine = MotionVector { x: 72, y: -2 };
+        for shift in [
+            AmvrShift::for_inter(false, 0),
+            AmvrShift::for_inter(true, 0),
+        ] {
+            assert!(checked_delta(fine, MotionVector::ZERO, shift, "projection").is_err());
         }
     }
 
