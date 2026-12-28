@@ -215,8 +215,13 @@ flowchart TD
    MP4 and Matroska preserve Motion JPEG, ProRes and E-AC-3 as file track descriptions.
    For MPEG-2 Video and MPEG-4 Visual, MP4 resolves the selected `mp4v` slot's
    handler, stream class and object type through the adapter. Matroska uses
-   its exact CodecID. The declaration preserves sample boundaries and any
-   initialization range independently of picture syntax and decoder support.
+   its exact CodecID. The [MPEG header readers](inputs/src/video/mpeg.rs)
+   inspect one bounded configuration, sample or lace at a time. A new
+   description starts a new generation even without initialization bytes.
+   Part 2 records the incoming object and layer context in the parameter
+   timeline when it changes. A failed record keeps its input for inspection
+   and invalidates the next record's context. Header readers produce no
+   pictures, decoder actions or preview claims.
    The [MP4 writer](inputs/src/export/mp4.rs) checks whether it can reproduce
    each selected entry before writing a clip. These local descriptions do not
    extend the server transport registry.

@@ -184,7 +184,7 @@ HTTP 和 HTTPS 地址需要显式指定协议。拉流时还可按实际情况�
 抓取 HTTP(S) 直播时需显式指定协议，例如 `--protocol whep` 或 `--protocol httpts`。[示例配置](config/config.example.ini)默认关闭可选监听。一起启用 HTTPS 和 HTTP/3（H3）后，同一端口可通过 TCP 和 QUIC 提供 HTTP 路由。WebSocket 播放可通过 WS 或 WSS 传送 FLV 和分片 MP4。
 
 - **分发与存档**。Relay 支持拉流回源和转推，拉流任务可以按需启动。VOD 支持按字节范围读取 CMAF 归档。CMAF 的 CENC 保护支持 `cenc` 和 `cbcs` 两种方案。
-- **文件分析**。Analyzer 可读 MPEG-TS、MPEG-PS、Matroska（MKV/WebM）和 Ogg 录制文件。编解码库覆盖 G.711 A 律和 μ 律、G.722 与 ProRes。MOV 和 Matroska 中的 Motion JPEG 可逐帧检查原生像素。容器解析与样本解码各有支持范围。
+- **文件分析**。Analyzer 可读 MPEG-TS、MPEG-PS、Matroska（MKV/WebM）和 Ogg 录制文件。编解码库覆盖 G.711 A 律和 μ 律、G.722 与 ProRes。MOV 和 Matroska 中的 Motion JPEG 可逐帧检查原生像素。MP4 和 Matroska 中的 MPEG-2 Video、MPEG-4 Visual 支持头部字段和原始位定位，暂不支持像素解码。
 - **应用接口**。WebRTC 客户端提供 DataChannel 消息接口。SFrame 库可解析受保护帧，并提供可选的 `crypto` 特性。各工具的能力边界见[技术参考](docs/reference.md#media-capabilities)。
 
 MoQ 使用 MOQT-23、MSF-02 轨道目录和 LOC-05 媒体对象。原生 QUIC 只接受 TLS ALPN `moqt-23`。通过 HTTP/3（`h3`）连接时，WebTransport 必须选定 `moqt-23` 作为应用协议。Rust 客户端使用要求可靠流重置（`RESET_STREAM_AT`）的 WebTransport 草案 17。服务端也接受明确声明草案 02 或 07 且来源获准的浏览器。获准的订阅者可按应用或完整流名发现本机命名空间和轨道。枚举前缀需要单独授权。

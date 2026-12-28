@@ -1075,6 +1075,17 @@ impl Mp4Stream {
             explicit: item.flags_explicit,
         };
         let local = desc.and_then(|d| d.local.clone());
+        let state = self
+            .indexer
+            .tracks
+            .get_mut(&(init, track_id))
+            .expect("resolved track");
+        if state
+            .active
+            .is_some_and(|a| a.index != sample.sample_description_index)
+        {
+            state.invalidate();
+        }
         let mut failure = None;
         if status == Mp4DescriptionStatus::Supported && local.is_none() {
             match reader.interpret(raw.clone(), sample, span, shift) {
@@ -1124,28 +1135,12 @@ impl Mp4Stream {
             .unwrap_or_else(|| CodecKind::Unknown("Unknown".into()));
         let missing = desc.is_none();
         reader.invalidate();
-        let state = self
-            .indexer
-            .tracks
-            .get_mut(&(init, track_id))
-            .expect("resolved track");
         let index = draft.frames.len();
         let frame_id = FrameId(index as u32);
-        let config = state.config.filter(|(_, c)| {
-            draft
-                .container_configs
-                .mp4
-                .frames
-                .get(c)
-                .is_some_and(|r| r.source.description_index == sample.sample_description_index)
-        });
-        if state.config.is_some() && config.is_none() {
-            // Do not revive a file-local binding after an opaque stsd slot.
-            state.invalidate();
-        } else if local.is_none() {
+        if local.is_none() {
             state.video.invalidate();
         }
-        let record = Mp4Record {
+        let mut record = Mp4Record {
             init,
             duration_omitted: false,
             sync: Some(sync),
@@ -1157,13 +1152,13 @@ impl Mp4Stream {
             source: SampleSource {
                 track_id,
                 description_index: sample.sample_description_index,
-                generation: config.map_or(0, |(g, _)| g),
+                generation: state.active.map_or(0, |a| a.generation),
                 payload: SamplePayload::Data {
                     span,
                     clock: sample.clock,
                 },
             },
-            config: config.map(|(_, c)| c),
+            config: state.active.and_then(|a| a.configuration),
             dts_ns: sample.dts_ns.clamp(0, u64::MAX.into()) as u64,
             pts_ns: sample.pts_ns.clamp(0, u64::MAX.into()) as u64,
             audible_samples: None,
@@ -1200,7 +1195,19 @@ impl Mp4Stream {
                     check_sample(draft, reader, packet, frame_id, item);
                     Ok(frame_id)
                 }
-                description::Local::IntraVideo => {
+                description::Local::MpegHeaders | description::Local::IntraVideo => {
+                    let kind = if matches!(local, description::Local::MpegHeaders) {
+                        state.bind_mpeg_headers(
+                            draft,
+                            bytes,
+                            &mut record,
+                            &codec,
+                            reader.record(sample.sample_description_index),
+                        )?;
+                        FrameKind::Unit
+                    } else {
+                        FrameKind::VideoKey
+                    };
                     let frame_id = state.index_record(
                         draft,
                         record,
@@ -1209,7 +1216,7 @@ impl Mp4Stream {
                             range,
                             packets,
                             codec,
-                            kind: FrameKind::VideoKey,
+                            kind,
                             damaged: false,
                         },
                     );
@@ -1272,7 +1279,7 @@ impl Mp4Stream {
             // A failed codec admission can still yield addressable syntax.
             // Keep these ranges without committing an update or promoting
             // the sample to a playable picture.
-            super::index_units(
+            let _ = super::index_units(
                 &mut frame,
                 &mut draft.sub_units,
                 &record,

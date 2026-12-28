@@ -14,6 +14,8 @@ mod elementary;
 pub use demuxed::{DemuxedVideo, VideoInput, VideoRecord};
 pub(crate) use elementary::av2_unit_len;
 mod mjpeg;
+mod mpeg;
+pub(crate) use mpeg::mpeg_headers;
 mod nal;
 mod prores;
 pub use nal::{AvcUnit, avc_units, hevc_unit_bytes, supports_avc_preview_format};
@@ -173,6 +175,8 @@ impl Default for Bindings {
             av1::AV1,
             elementary::AV2,
             mjpeg::MJPEG,
+            mpeg::H262,
+            mpeg::VISUAL,
             prores::PRORES,
         ];
         Self(BUILTINS)
@@ -303,6 +307,10 @@ pub(crate) struct Outcome {
     pub dimensions: Option<(u32, u32)>,
     pub prefix: Option<PrefixRead>,
     pub preview_limit: Option<TrackCapabilityReason>,
+    /// The immutable input to a whole-record grammar, before it consumes
+    /// this record. NAL grammars use their finer, intra-record timeline.
+    pub input: Option<VideoParameters>,
+    pub diagnosis: Option<Box<yams_diagnostics::DiagnosticReport>>,
 }
 impl Outcome {
     fn new(kind: FrameKind, damaged: bool) -> Self {
@@ -312,6 +320,8 @@ impl Outcome {
             dimensions: None,
             prefix: None,
             preview_limit: None,
+            input: None,
+            diagnosis: None,
         }
     }
 }

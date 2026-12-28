@@ -98,18 +98,14 @@ fn has_config(codec: &CodecKind) -> bool {
     // WebM VP9 codec feature records are not ISO vpcC records.
     matches!(
         codec.id(),
-        Some(AVC_ID | HEVC_ID | AV1_ID | AAC_ID | OPUS_ID)
+        Some(AVC_ID | HEVC_ID | AV1_ID | AAC_ID | OPUS_ID | MPEG2_VIDEO_ID | MPEG4_VISUAL_ID)
     )
 }
 
 // A registered track identity alone does not authorize sample parsing.
-// Keep VVC opaque until its configuration establishes NAL framing. MPEG
-// visual families need their own sequence grammar before indexing.
+// Keep VVC opaque until its configuration establishes NAL framing.
 fn has_sample_syntax(codec: &CodecKind) -> bool {
-    !matches!(
-        codec.id(),
-        None | Some(VVC_ID | MPEG2_VIDEO_ID | MPEG4_VISUAL_ID)
-    )
+    !matches!(codec.id(), None | Some(VVC_ID))
 }
 
 fn separate_alpha(track: &Track) -> bool {
@@ -269,7 +265,9 @@ impl State {
             draft.tracks[self.id.0 as usize].decoder_config = Some(raw);
         }
         self.configuration = Some(id);
-        self.invalid = unit.damaged;
+        // A subsequent in-band sequence or layer can recover on its own.
+        // The header reader already discarded the damaged context.
+        self.invalid = unit.damaged && !video::mpeg_headers(&self.codec);
         // Only descriptions actually used by a block constrain the track.
         self.limit = unit.limit.clone();
         let frame = self.frame(id, packet, range, unit, None);
@@ -310,6 +308,7 @@ impl State {
         let keyframe = data.is_keyframe();
         let track = &draft.tracks[self.id.0 as usize];
         let kind = match track.kind {
+            TrackKind::Video if video::mpeg_headers(&self.codec) => FrameKind::Unit,
             TrackKind::Video if has_sample_syntax(&self.codec) => {
                 if keyframe {
                     FrameKind::VideoKey
@@ -380,6 +379,9 @@ impl State {
             crate::ingest::note_hevc_auxiliary(caps);
             return;
         }
+        if video::mpeg_headers(&self.codec) {
+            return;
+        }
         let first = !caps.indexed;
         caps.indexed = true;
         // A hard restriction survives subsequent configuration changes.
@@ -440,6 +442,13 @@ impl State {
                     children: &mut unit.children,
                 },
             );
+            draft.container_configs.sample_parameters.record(
+                self.id,
+                &self.codec,
+                id,
+                outcome.input,
+            );
+            unit.diagnosis = outcome.diagnosis.map(|d| d.to_string());
             match outcome.prefix {
                 Some(video::PrefixRead::Declaration { field, width }) => {
                     // CodecState replaces CodecPrivate. An invalid replacement
