@@ -37,7 +37,7 @@ fn reference_samples(seq: &Av2SequenceHeader, width: u32, height: u32) -> u64 {
     ((luma + 2 * u64::from(w) * u64::from(h)) * 2).div_ceil(3)
 }
 
-// In the single embedded layer supported by bridge reconstruction, a
+// Keep the pre-existing admission ceiling for key-sourced bridges. A
 // closed key replaces the whole map. Open keys may coexist in every slot.
 fn can_keep_key(seq: &Av2SequenceHeader, kind: Av2ObuType) -> bool {
     let slots = u64::from(seq.reference_slots());
@@ -228,17 +228,12 @@ fn check_frame(frame: &Av2CodedFrame, other: u64) -> Result<u64, DecodeError> {
         {
             return Err(DecodeError::Limit);
         }
-        let (w, h) = source.size;
-        if source.kind != Av2ObuType::BridgeFrame && (w % 8 != 0 || h % 8 != 0) {
-            // The public backend rows exclude reconstructed samples
-            // between the coded edge and 4 * RefMiCols / RefMiRows.
-            return Err(DecodeError::Unsupported(
-                "bridge source requires unavailable reference padding",
-            ));
-        }
         let (w, h) = info
             .coded_size(seq, None)
             .ok_or(DecodeError::MissingReference)?;
+        if w > source.size.0 || h > source.size.1 {
+            return Err(DecodeError::InconsistentPicture);
+        }
         let extra = u64::from(w.next_multiple_of(8)) * u64::from(h.next_multiple_of(8));
         if other + samples * retained + source.retained_luma + extra > MAX_REFERENCE_SAMPLES {
             return Err(DecodeError::Limit);
@@ -247,19 +242,8 @@ fn check_frame(frame: &Av2CodedFrame, other: u64) -> Result<u64, DecodeError> {
         && transition.bridge_slots != 0
         && !frame.header().obu_type.is_sef()
     {
-        // Ordinary frames carry the assembler's exact list into the
-        // backend, including when it was implicit on the original wire.
-        // It is safe to overwrite a bridge slot without predicting from
-        // it. No reference pixels or motion field can be injected there.
-        let slots = info
-            .reference_slots()
-            .ok_or(DecodeError::MissingReference)?;
-        if slots
-            .iter()
-            .any(|slot| transition.bridge_slots & (1 << slot) != 0)
-        {
-            return Err(DecodeError::Unsupported("prediction from a bridge picture"));
-        }
+        // Ordinary inter frames carry the resolved slot order even when
+        // the original map was implicit. Other paths need independent coverage.
         if frame.header().obu_type != Av2ObuType::RegularTileGroup
             || (info.frame_is_inter == Some(true)
                 && info
@@ -272,9 +256,9 @@ fn check_frame(frame: &Av2CodedFrame, other: u64) -> Result<u64, DecodeError> {
             ));
         }
     }
-    // Reserve the native map at the declared maximum. Separate key and
-    // bridge copies are charged only for distinct live producers. A sole
-    // stream can elect not to cache keys (can_keep_key).
+    // Keep the conservative multi-stream reservation for distinct live
+    // key and bridge producers, even though bridge output now shares its
+    // backing allocation with the native DPB.
     let extra = if chroma::keeps_reference_pixels(seq) {
         frame.output_transition.map_or(0, |t| t.retained_luma)
     } else {
@@ -442,11 +426,10 @@ impl Picture {
             return Err(DecodeError::InconsistentPicture);
         }
         let expected = chroma::raw_hashes(frame)?;
-        let samples = if expected.is_some() {
-            Reconstruction::Backend(raw)
-        } else {
-            bridges.observe(frame, raw)?
-        };
+        if expected.is_none() {
+            bridges.observe(frame, &raw)?;
+        }
+        let samples = Reconstruction::Backend(raw);
         let picture = Self {
             samples: Samples::Original(samples, OutputMode::Reconstruction),
             crop,
@@ -755,16 +738,6 @@ impl LayerDecoder {
             }
             return Ok(None);
         }
-        if let Some(slot) = frame.info().bridge_frame_ref_idx {
-            let decoder = self
-                .active
-                .as_deref_mut()
-                .ok_or(DecodeError::MissingReference)?;
-            return self
-                .bridges
-                .reconstruct(decoder, frame, slot, output_mode)
-                .map(Some);
-        }
         let motion = self
             .motion
             .as_deref_mut()
@@ -773,6 +746,17 @@ impl LayerDecoder {
         let adjustments = motion.as_ref().map(|m| m.adjustments).unwrap_or_default();
         let mut hints = self.hints;
         let hint = hints.project(frame)?;
+        if let Some(slot) = frame.info().bridge_frame_ref_idx {
+            let decoder = self
+                .active
+                .as_deref_mut()
+                .ok_or(DecodeError::MissingReference)?;
+            let result =
+                self.bridges
+                    .reconstruct(decoder, frame, slot, hint, output_mode, motion)?;
+            self.hints = hints;
+            return Ok(Some(result));
+        }
         let data = annex_b(unit, index, frame, hint, adjustments)?;
         let decoder = self.active.as_mut().ok_or(DecodeError::MissingReference)?;
         let picture = backend_picture(decoder, quantization::packet(frame, data)?)?;

@@ -154,10 +154,136 @@ const EXPLICIT: &[u8] = &[
     0x76, 0x11, 0xe0, 0x84, 0x00, 0x78, 0x01, 0x00, 0xde, 0x21, 0x12, 0x2f, 0x72, 0x1c, 0xa0,
 ];
 
+// AVM v1.0.0, constant 64x64 input, --resize-mode=1 with both resize
+// denominators set to 16. This 32x32 inter picture has no residual.
+// Decode it behind two independently encoded keys to distinguish use of
+// the reconstructed samples from merely consulting a reference header.
+const COPY32: &[u8] = &[
+    0x0a, 0x1c, 0xfc, 0x09, 0x38, 0x83, 0x40, 0x78, 0x01, 0x80, 0x8b,
+];
+
+// Same AVM settings with --explicit-ref-frame-map=1. Select the bridge
+// written to slot 1 instead of the original key in slot 0.
+fn explicit_read() -> Vec<u8> {
+    let mut data = NATIVE[..121].to_vec();
+    data[17] = 0xb0;
+    data[119] = 0xbe;
+    data.extend_from_slice(&[
+        0x0b, 0x1c, 0xfc, 0x09, 0x32, 0x71, 0x06, 0x80, 0xf0, 0x03, 0x00, 0x8b,
+    ]);
+    data
+}
+
+// BRU sequence after two updates, crossing the 16-bit order wrap.
+// Insert an identity bridge at the start of the next TU and make its
+// update explicitly read and refresh slot 1. Verified with AVM v1.0.0.
+const UPDATE: &[u8] = include_bytes!("../data/avm-bru-order-16.obu");
+
+fn update_after_bridge() -> Vec<u8> {
+    [
+        &UPDATE[..68],
+        &[0x04, 0x4c, 0x8c, 0xff, 0xbf],
+        &UPDATE[68..73],
+        &[0x99, 0x3c],
+    ]
+    .concat()
+}
+
 fn cases() -> Vec<(&'static str, Vec<u8>, &'static str)> {
     let key = &NATIVE[..116];
     let mut result = Vec::new();
     let mut add = |name, parts: &[&[u8]], digest| result.push((name, parts.concat(), digest));
+    add(
+        "bridge-before-update",
+        &[&update_after_bridge()],
+        "b834230ea4f043d48179200c82302c80d6a5de3976bcc57e58ad54de59edc345",
+    );
+    add(
+        "explicit-read",
+        &[&explicit_read()],
+        "ca389f41ec351a0fc8d56c7d4cc1e1e62eae1142757a5563f48ef803b84b0eb0",
+    );
+    add(
+        "ten-bit-read",
+        &[
+            &TEN[..362],
+            &NATIVE[116..121],
+            &[
+                0x0a, 0x1c, 0xfc, 0x09, 0x39, 0x04, 0xc0, 0x78, 0x01, 0x80, 0x8b,
+            ],
+        ],
+        "0d6365addd81b3f17a8a8b0aa6e4582a0871d0a92dc86006442c194db2ea7828",
+    );
+    add(
+        "monochrome-read",
+        &[
+            &MONO[..136],
+            &NATIVE[116..121],
+            &[0x09, 0x1c, 0xfc, 0x09, 0x38, 0x83, 0x40, 0x60, 0x18, 0x8b],
+        ],
+        "49515603cbd655b9ea2e23519e1f44d84e96805412324b43d4ab878195e067ef",
+    );
+    add(
+        "read-bridge",
+        &[&NATIVE[..121], COPY32],
+        "ca389f41ec351a0fc8d56c7d4cc1e1e62eae1142757a5563f48ef803b84b0eb0",
+    );
+    add(
+        "native-inter",
+        &[&NATIVE[..121], &NATIVE[123..177]],
+        "5108d5165e310d60c403f62fe9a1ab2ef0ce9e973cefb18b98c4e7334d42434e",
+    );
+    let mut following = NATIVE[123..177].to_vec();
+    following[2..4].copy_from_slice(&[0xfc, 0x11]);
+    add(
+        "native-redisplay-inter",
+        &[
+            &NATIVE[..121],
+            &[0x03, 0x30, 0xc0, 0x0c, 0x01, 0x08],
+            &following,
+        ],
+        "9dc5ba5f8b4223ef8691d25d3fdc15d7232eb37e25228234f10b424f7174751e",
+    );
+    add(
+        "unaligned-source",
+        &[UNALIGNED],
+        "d56067041d42291d63adb6453f996f01cabf025bdbfe96fd4050b34db16bc5d6",
+    );
+    add(
+        "different-key",
+        &[
+            &NATIVE[..26],
+            &[
+                0x0b, 0x10, 0xf0, 0x00, 0x90, 0x00, 0x00, 0x00, 0x13, 0xab, 0x54, 0x70,
+            ],
+            &NATIVE[114..121],
+            COPY32,
+        ],
+        "f0f529572a47b446f3326b138e391fc2cb87010867035946690221f7650b7f77",
+    );
+    add(
+        "read-refreshed-inter",
+        &[
+            &NATIVE[..121],
+            COPY32,
+            &[
+                0x01, 0x08, 0x04, 0x4c, 0x9e, 0x9e, 0x7c, 0x03, 0x30, 0xe8, 0x14,
+            ],
+        ],
+        "b06e3616ad4283a5cb0e860b5c70c9c07b1733d6dc96b2c98b8a7da36aae9ab4",
+    );
+    add(
+        "native-three-inter",
+        &[
+            &NATIVE[..121],
+            &NATIVE[123..],
+            &[
+                0x01, 0x08, 0x10, 0x1c, 0xfc, 0x19, 0x6f, 0x43, 0x34, 0x07, 0x80, 0x10, 0xea, 0xa7,
+                0x7c, 0x34, 0x3e, 0x01, 0xa0,
+            ],
+        ],
+        "900f45c17a939482db8d3ea9d839a487a062a2bc2a4f5ab7cc88e089a34fcdad",
+    );
     add(
         "native-half",
         &[&NATIVE[..121], &[0x03, 0x30, 0xc0, 0x0c]],
@@ -411,36 +537,22 @@ fn cases() -> Vec<(&'static str, Vec<u8>, &'static str)> {
 }
 
 fn refused() -> Vec<(Vec<u8>, usize, &'static str, &'static str)> {
-    // Joining the standalone bridge to the following inter frame makes
-    // a full TU. The next read of the replaced slot can also occur later.
-    let inter = "prediction from a bridge picture";
-    let mut following = NATIVE[123..177].to_vec();
-    following[2..4].copy_from_slice(&[0xfc, 0x11]);
-    vec![
-        (
-            [&NATIVE[..121], &NATIVE[123..177]].concat(),
-            1,
-            inter,
-            "5108d5165e310d60c403f62fe9a1ab2ef0ce9e973cefb18b98c4e7334d42434e",
-        ),
-        (
-            [
-                &NATIVE[..121],
-                &[0x03, 0x30, 0xc0, 0x0c, 0x01, 0x08],
-                &following,
-            ]
-            .concat(),
-            2,
-            inter,
-            "9dc5ba5f8b4223ef8691d25d3fdc15d7232eb37e25228234f10b424f7174751e",
-        ),
-        (
-            UNALIGNED.to_vec(),
-            1,
-            "bridge source requires unavailable reference padding",
-            "d56067041d42291d63adb6453f996f01cabf025bdbfe96fd4050b34db16bc5d6",
-        ),
-    ]
+    // AVM can also follow COPY32 with two TIP outputs. The ordinary
+    // prediction path must not admit this separate syntax implicitly.
+    vec![(
+        [
+            &NATIVE[..121],
+            COPY32,
+            &[
+                0x01, 0x08, 0x05, 0x38, 0xf0, 0x4a, 0xe2, 0xa0, 0x01, 0x08, 0x05, 0x38, 0xf0, 0x6b,
+                0xe2, 0xa0,
+            ],
+        ]
+        .concat(),
+        2,
+        "special frame with live bridge references",
+        "3c108596fbe3f7f2a2b066d12ce44026a128c8c3e8e7fbda6206e5ce5b4d3f17",
+    )]
 }
 
 fn assemble(bytes: &[u8]) -> Result<Vec<Av2TemporalUnit>, Av2CodecError> {
@@ -455,6 +567,60 @@ fn assemble(bytes: &[u8]) -> Result<Vec<Av2TemporalUnit>, Av2CodecError> {
     units.extend(parser.finish()?);
     assert_eq!(offset, bytes.len());
     Ok(units)
+}
+
+fn assert_header_error(data: &[u8], expected: usize, name: &str) {
+    let Err(Av2CodecError::FrameHeader { offset, source }) = assemble(data) else {
+        panic!("expected rejected frame at {expected}")
+    };
+    assert_eq!(offset, expected);
+    assert!(
+        matches!(*source, Av2CodecError::InvalidField { field, value: 1 } if field == name),
+        "{source:?}"
+    );
+}
+
+#[test]
+fn an_explicit_read_requires_the_bridge_refresh() {
+    let mut data = explicit_read();
+    let units = assemble(&data).unwrap();
+    let [bridge, inter] = units[1].frames() else {
+        panic!()
+    };
+    assert_eq!(bridge.info().refresh_mask(), Some(2));
+    assert_eq!(inter.info().reference_slots(), Some([1].as_slice()));
+    assert_eq!(inter.info().refresh_mask(), Some(2));
+    assert_eq!(inter.info().primary_reference(), Some(0));
+    assert_eq!(inter.display_size(), Some((32, 32)));
+    // Removing only the bridge leaves the original key in slot 0. AVM
+    // reports "Inter frame requests nonexistent reference" for slot 1.
+    data.drain(116..121);
+    assert_header_error(&data, 116, "ref_frame_idx");
+}
+
+#[test]
+fn a_bridge_inherits_the_expanded_order_and_cannot_anchor_a_wrap() {
+    let mut data = update_after_bridge();
+    let units = assemble(&data).unwrap();
+    let [bridge, update] = units[3].frames() else {
+        panic!()
+    };
+    assert_eq!(bridge.info().refresh_mask(), Some(2));
+    assert_eq!(bridge.info().display_order_hint(), Some(65_612));
+    assert_eq!(update.info().display_order_hint(), Some(65_700));
+    assert_eq!(update.info().reference_slots(), Some([1].as_slice()));
+    assert!(update.info().prediction.unwrap().bru_inactive);
+    data.drain(68..73);
+    assert_header_error(&data, 68, "ref_frame_idx");
+    // Replacing the sole showable producer in slot 0 makes the order
+    // expand to 164. The subsequent update would precede its source.
+    let data = [
+        &UPDATE[..68],
+        &[0x04, 0x4c, 0x8c, 0x7f, 0xbf],
+        &UPDATE[68..75],
+    ]
+    .concat();
+    assert_header_error(&data, 73, "use_bru");
 }
 
 #[test]
@@ -650,6 +816,37 @@ mod pixels {
                 }
             }
         }
+    }
+
+    #[test]
+    fn a_residual_free_inter_reads_the_new_pixels_before_refresh() {
+        let mut decoder = Decoder::default();
+        let mut results = Vec::new();
+        for (name, data, _) in cases() {
+            if !matches!(
+                name,
+                "explicit-read"
+                    | "read-bridge"
+                    | "different-key"
+                    | "monochrome-read"
+                    | "ten-bit-read"
+            ) {
+                continue;
+            }
+            let units = assemble(&data).unwrap();
+            decoder.decode_frame(&units[0], 0).unwrap().unwrap();
+            let bridge = decoder.decode_frame(&units[1], 0).unwrap().unwrap();
+            let inter = decoder.decode_frame(&units[1], 1).unwrap().unwrap();
+            assert_eq!(bridge.size(), (32, 32));
+            assert_eq!(inter.size(), bridge.size());
+            let decoded = visible_bytes(&inter);
+            assert_eq!(decoded, visible_bytes(&bridge), "{name}");
+            if matches!(name, "read-bridge" | "different-key") {
+                results.push(decoded);
+            }
+        }
+        assert_eq!(results.len(), 2);
+        assert_ne!(results[0], results[1]);
     }
 
     #[test]
