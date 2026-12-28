@@ -91,14 +91,8 @@ impl From<&Header> for Reference {
 }
 
 impl Reference {
-    // §7.2 ref_frame_idx constrains these four properties. Range is
-    // display metadata and can change across a partial intra-only refresh.
     pub(super) fn compatible(&self, profile: Vp9Profile, color: Vp9ColorConfig) -> bool {
-        self.profile == profile
-            && self.color.bit_depth == color.bit_depth
-            && self.color.color_space == color.color_space
-            && self.color.subsampling_x == color.subsampling_x
-            && self.color.subsampling_y == color.subsampling_y
+        self.profile == profile && self.color.reference_compatible(color)
     }
 
     pub(super) fn can_predict(&self, width: usize, height: usize) -> bool {

@@ -327,7 +327,8 @@ impl Vp9ColorConfig {
         }
     }
 
-    pub(crate) fn validate_for(self, profile: Vp9Profile) -> Vp9CodecResult<()> {
+    /// Check an inherited or explicitly signalled colour against the frame profile.
+    pub fn validate_for(self, profile: Vp9Profile) -> Vp9CodecResult<()> {
         profile.check_space(self.color_space)?;
         let depth = self.bit_depth.as_u8();
         if profile.is_high_bit_depth() != (depth > 8) {
@@ -342,6 +343,15 @@ impl Vp9ColorConfig {
             return Err(Vp9CodecError::InvalidSrgbFormat);
         }
         profile.check_sampling(self.subsampling_x, self.subsampling_y)
+    }
+
+    /// VP9 §7.2 ref_frame_idx constrains these four colour properties.
+    /// Range is display metadata and can change across a partial refresh.
+    pub fn reference_compatible(self, other: Self) -> bool {
+        self.bit_depth == other.bit_depth
+            && self.color_space == other.color_space
+            && self.subsampling_x == other.subsampling_x
+            && self.subsampling_y == other.subsampling_y
     }
 
     /// Raw VP9 signals sample spacing only. Both vpcC siting values

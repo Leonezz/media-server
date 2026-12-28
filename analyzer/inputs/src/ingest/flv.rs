@@ -1445,10 +1445,17 @@ mod tests {
             tag_bytes(9, &[b"\x93vp09", &vp9]),
             tag_bytes(9, &[b"\x93vp08", &vp8]),
             tag_bytes(9, &[b"\xa3vp09\x88"]), // show_existing_frame, slot 0
+            tag_bytes(9, &[b"\xa3vp09", &[0x86, 0, 0x40, 0x90, 0x80]]),
         ]);
         let graph = session.presentation();
-        assert_eq!(graph.pictures().len(), 2);
-        assert_eq!(graph.displays().len(), 3);
+        assert_eq!(graph.pictures().len(), 3);
+        assert_eq!(graph.displays().len(), 4);
+        let format = |i: usize| crate::indexed_vp9_picture(&session, graph.pictures()[i].id);
+        let old = format(0).unwrap();
+        assert!(old.size.is_some() && old.color.is_some());
+        assert!(format(1).is_none());
+        let new = format(2).unwrap();
+        assert!(new.size.is_none() && new.color.is_none());
         assert_eq!(
             graph.displays()[2].target,
             Err(MissingDependency::EmptySlot(0))
@@ -1754,6 +1761,35 @@ mod tests {
         );
         let unit = s.sub_units_of(FrameId(1))[0];
         assert_eq!(s.source.slice_bytes(unit.byte_range.clone()).unwrap(), key);
+        let original = crate::indexed_vp9_picture(&s, graph.pictures()[0].id).unwrap();
+        assert!(original.size.is_some() && original.color.is_some());
+    }
+
+    #[test]
+    fn vp9_replacing_a_valid_configuration_stops_inheritance_without_erasing_old_pictures() {
+        let config = tag_bytes(9, &[b"\x90vp09", &[0, 31, 0x82, 1, 1, 1, 0, 0]]);
+        let key = tag_bytes(
+            9,
+            &[
+                b"\x93vp09",
+                &[0x82, 0x49, 0x83, 0x42, 0x20, 0, 0xf0, 0, 0xf6, 0],
+            ],
+        );
+        let inter = tag_bytes(9, &[b"\xa3vp09", &[0x86, 0, 0x40, 0x90, 0x80]]);
+        let s = video_file_and_capture(&[config.clone(), key, inter.clone(), config, inter]);
+        let format = |id| {
+            let picture = s
+                .presentation()
+                .displays_for_record(FrameId(id))
+                .next()
+                .unwrap()
+                .target
+                .unwrap();
+            crate::indexed_vp9_picture(&s, picture).unwrap()
+        };
+        assert!(format(1).size.is_some() && format(1).color.is_some());
+        assert_eq!(format(2), format(1));
+        assert!(format(4).size.is_none() && format(4).color.is_none());
     }
 
     #[test]
