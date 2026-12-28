@@ -181,6 +181,26 @@ fn mixed_caps_require_a_proven_frame_and_never_admit_a_single_or_repeated_field(
             &mut pipeline::Deadline::start(&mut || false),
         )
     };
+    let top = FrameScan::AvcFieldPair(analyzer_core::FieldParity::Top);
+    let bottom = FrameScan::AvcFieldPair(analyzer_core::FieldParity::Bottom);
+    for (grid, flags) in [
+        (top, Flags::INTERLACED | Flags::TFF),
+        (bottom, Flags::INTERLACED),
+    ] {
+        assert!(check(grid, Mode::Mixed, flags).is_ok());
+        assert!(check(grid, Mode::Mixed, flags ^ Flags::TFF).is_ok());
+        for bad in [Flags::empty(), flags | Flags::ONEFIELD, flags | Flags::RFF] {
+            assert!(matches!(
+                check(grid, Mode::Mixed, bad),
+                Err(Failure::Layout)
+            ));
+        }
+        assert!(matches!(
+            check(grid, Mode::Progressive, flags),
+            Err(Failure::Layout)
+        ));
+    }
+
     let frame = FrameScan::AvcFrameInFieldSequence;
     for flags in [
         Flags::empty(),

@@ -2,7 +2,7 @@
 //! Shared limits apply to attempts with the same configuration. Each backend owns
 //! its device, compressed-buffer lifetime and output verification.
 use analyzer_core::{
-    AnalysisSession, FrameId, FrameKind, MediaFrame, PictureDetails, PictureReferences,
+    AnalysisSession, ByteSource, FrameId, FrameKind, MediaFrame, PictureDetails, PictureReferences,
     SampleBinding, SourceId, TrackId, presentation::ActionKind,
 };
 use analyzer_inputs::{DecoderParameters, codecs};
@@ -55,6 +55,31 @@ pub struct Sample {
     pub prefix: Option<[u8; 8]>,
     pub pts: i64,
     pub dts: Option<i64>,
+}
+
+// The byte budget and configuration of both fields must be checked
+// before joining even the first record across capture chunks.
+struct SamplePlan<'a> {
+    source: &'a ByteSource,
+    frame: &'a MediaFrame,
+    prefix: Option<[u8; 8]>,
+    pts: i64,
+    dts: Option<i64>,
+}
+
+impl SamplePlan<'_> {
+    fn read(self) -> Option<Sample> {
+        Some(Sample {
+            id: self.frame.id,
+            bytes: self
+                .source
+                .slice_bytes(self.frame.payload_range.clone())
+                .ok()?,
+            prefix: self.prefix,
+            pts: self.pts,
+            dts: self.dts,
+        })
+    }
 }
 
 #[derive(Clone, Copy)]
@@ -288,6 +313,43 @@ impl<'a> Request<'a> {
         self.plan_with_budget(current, MAX_REPLAY_BYTES, cancelled)
     }
 
+    /// Every physical record keeps its own byte charge, clock and source.
+    fn plan_sample(
+        &self,
+        frame: &'a MediaFrame,
+        (pts, dts): (i64, Option<i64>),
+        remaining: &mut usize,
+    ) -> Option<SamplePlan<'a>> {
+        let session = self.session;
+        let id = frame.id;
+        let prefix = self.prores.and_then(|p| p.prefix);
+        let len = frame
+            .payload_range
+            .len()
+            .checked_add(prefix.as_ref().map_or(0, |p| p.len()))?;
+        if !intact(frame)
+            || frame.payload_range.is_empty()
+            || frame.payload_range.end > session.source.len()
+            || len > MAX_SAMPLE
+        {
+            return None;
+        }
+        *remaining = remaining.checked_sub(len)?;
+        if let Description::Parameters(parameters) = &self.description
+            && id != self.target
+            && !parameters.covers(session, id)
+        {
+            return None;
+        }
+        Some(SamplePlan {
+            source: &session.source,
+            frame,
+            prefix,
+            pts,
+            dts,
+        })
+    }
+
     // Charge a cross-chunk sample before materializing it, even during prefetch.
     fn plan_with_budget(
         &self,
@@ -376,31 +438,10 @@ impl<'a> Request<'a> {
                     }
                 }
             }
-            let prefix = self.prores.and_then(|p| p.prefix);
-            let len = frame
-                .payload_range
-                .len()
-                .checked_add(prefix.as_ref().map_or(0, |p| p.len()))?;
-            if !intact(frame) || frame.payload_range.is_empty() || len > MAX_SAMPLE {
-                return None;
-            }
-            remaining = remaining.checked_sub(len)?;
-            if let Description::Parameters(parameters) = &self.description
-                && id != self.target
-                && !parameters.covers(session, id)
-            {
-                return None;
-            }
-            samples.push(Sample {
-                id,
-                bytes: session
-                    .source
-                    .slice_bytes(frame.payload_range.clone())
-                    .ok()?,
-                prefix,
-                pts,
-                dts,
-            });
+            samples.push(
+                self.plan_sample(frame, (pts, dts), &mut remaining)?
+                    .read()?,
+            );
         }
         if samples.last()?.id != self.target {
             return None;

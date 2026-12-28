@@ -266,24 +266,86 @@ fn avc_frame_in_field_sequence() {
     assert_eq!(ids.len(), 12);
     ids.sort_by_key(|&id| session.presentation_time_us(id).unwrap());
     assert!(!ids.is_sorted());
+    check_avc(&session, &ids);
+}
+
+#[test]
+#[ignore = "requires a device that returns paired AVC fields as a full-size surface"]
+fn avc_paired_fields() {
+    // JM 19, High profile, two IDR intervals. Every top and bottom
+    // field has different luma and chroma and a distinct MP4 clock.
+    let bytes = include_bytes!("../../../display-source/tests/support/avc-fields.mp4").as_slice();
+    let session = Inputs::from_bytes("fields.mp4", bytes.into(), None).unwrap();
+    let ids = session
+        .frames
+        .iter()
+        .filter(|f| session.picture_continuation(f.id).is_some())
+        .map(|f| f.id)
+        .collect::<Vec<_>>();
+    assert_eq!(ids.len(), 12);
+    // Change only bottom_field_flag on each slice. Both fields keep
+    // their clocks and prediction order, but exchange physical lines.
+    // FFmpeg verifies the row swap in all three component planes.
+    let mut bottom = bytes.to_vec();
+    let decoder = playback();
+    for id in &ids {
+        let picture = session.picture_references(*id).unwrap();
+        assert_eq!(picture.slices.len(), 2);
+        for slice in &picture.slices {
+            let unit = session.sub_unit(slice.sub_unit_id).unwrap();
+            let inspect = decoder.unit_inspector(&session, unit.id).unwrap();
+            let view = inspect(&session, unit, None, &mut || false).unwrap();
+            let bit = view
+                .tree
+                .find_by_path("slice_header.bottom_field_flag")
+                .unwrap()
+                .span
+                .start
+                .to_wire_bits() as usize;
+            bottom[unit.byte_range.start + bit / 8] ^= 0x80 >> (bit % 8);
+        }
+    }
+    let bottom = Inputs::from_bytes("bottom.mp4", bottom.into(), None).unwrap();
+    for (s, first) in [
+        (&session, analyzer_core::FieldParity::Top),
+        (&bottom, analyzer_core::FieldParity::Bottom),
+    ] {
+        let request = Request::new(s, ids[0]).unwrap();
+        assert_eq!(
+            request.h26x_420().unwrap().scan,
+            analyzer_display_source::FrameScan::AvcFieldPair(first)
+        );
+        let batch = Batch::prepare(s, &request, ids[0], &mut || false).unwrap();
+        assert_eq!(batch.units.len(), 12);
+        let images = pipeline::decode(batch, DisplayBounds::new(256, 160), &mut || false).unwrap();
+        assert_eq!(images.len(), 6);
+        for id in &ids[..6] {
+            assert!(images.contains_key(id));
+            assert!(!images.contains_key(&s.picture_continuation(*id).unwrap()));
+        }
+        check_avc(s, &ids);
+    }
+}
+
+fn check_avc(session: &AnalysisSession, ids: &[FrameId]) {
     let bounds = DisplayBounds::new(256, 160);
     let mut references = std::collections::HashMap::new();
     let mut native = playback().video();
     let mut renderer = Renderer::default();
-    let request = Request::new(&session, ids[0]).unwrap();
-    let batch = Batch::prepare(&session, &request, ids[0], &mut || false).unwrap();
+    let request = Request::new(session, ids[0]).unwrap();
+    let batch = Batch::prepare(session, &request, ids[0], &mut || false).unwrap();
     eprintln!(
-        "AVC frame in mixed sequence on {}",
+        "AVC display on {}",
         pipeline::factory(&batch.input).unwrap()
     );
-    for &id in &ids {
-        let state = native.decode_frame(&session, id);
+    for &id in ids {
+        let state = native.decode_frame(session, id);
         let DecodeState::Ready(frame) = state else {
             panic!("native record {id:?}: {state:?}");
         };
         let expected = frame.to_bgra(ChannelView::Rgb);
         let image = renderer
-            .render(&session, id, bounds, &mut || false)
+            .render(session, id, bounds, &mut || false)
             .unwrap_or_else(|| panic!("hardware record {id:?}"));
         compare(image, &expected, id, bounds);
         references.insert(id, expected);
@@ -291,11 +353,11 @@ fn avc_frame_in_field_sequence() {
     for i in [11, 0, 7, 2, 9] {
         let id = ids[i];
         let image = Renderer::default()
-            .render(&session, id, bounds, &mut || false)
+            .render(session, id, bounds, &mut || false)
             .unwrap();
         compare(image, &references[&id], id, bounds);
     }
-    check_thumbnails(&session, &ids, &references);
+    check_thumbnails(session, ids, &references);
 }
 
 fn exercise(profile: FrameProfile, delayed: bool) {

@@ -1,6 +1,8 @@
 //! A length-prefixed hardware access unit needs the exact active description,
 //! coded sampling and visible dimensions. Keep the codec lookups here.
-use analyzer_core::{AnalysisSession, FrameId, FrameKind, PictureDetails, PictureReferences};
+use analyzer_core::{
+    AnalysisSession, FieldParity, FrameId, FrameKind, PictureDetails, PictureReferences,
+};
 use analyzer_inputs::{DecoderParameters, Movie, codecs};
 
 use bytes::Bytes;
@@ -12,6 +14,8 @@ use codec_h264::{
 use wire_codec::WireEncode;
 
 use crate::{Request, description::MAX_ENTRY, valid_size};
+
+mod fields;
 
 /// Profile syntax of the active SPS. A hardware backend can negotiate its
 /// own profile names without reading bytes from the container again.
@@ -28,13 +32,16 @@ pub enum H26xProfile {
     },
 }
 
-/// A whole frame whose 4:2:0 chroma rows follow the frame grid.
+/// How the coded picture maps to the rows of a full-size 4:2:0 surface.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum FrameScan {
     Progressive,
     /// The AVC sequence permits fields, but the selected slices code an
     /// ordinary frame without adaptive field-coded macroblock pairs.
     AvcFrameInFieldSequence,
+    /// Each field has its own chroma grid. Only paired submission can
+    /// produce this surface, never a single-sample plan.
+    AvcFieldPair(FieldParity),
 }
 
 /// Original avcC or hvcC record and the visible 4:2:0 sample layout.
@@ -85,10 +92,18 @@ fn avc_sps<'a>(session: &'a AnalysisSession, picture: &PictureReferences) -> Opt
 }
 
 fn avc_scan(picture: &PictureReferences, sps: &Sps) -> Option<FrameScan> {
-    // Separate fields need weaving. MBAFF needs a per-pair chroma map.
-    if picture.field_pair() || picture.slices.iter().any(|s| s.colour_plane_id.is_some()) {
+    use analyzer_core::model::SampleRows;
+    if picture.slices.iter().any(|s| s.colour_plane_id.is_some()) {
         return None;
     }
+    if let Some(field) = &picture.slices.first()?.field {
+        return Some(FrameScan::AvcFieldPair(match field.rows {
+            SampleRows::TopField => FieldParity::Top,
+            SampleRows::BottomField => FieldParity::Bottom,
+            SampleRows::Frame => return None,
+        }));
+    }
+    // MBAFF frames need a per-macroblock-pair chroma map.
     match (sps.frame_mbs_only(), sps.mb_adaptive_frame_field_flag) {
         (true, None) => Some(FrameScan::Progressive),
         (false, Some(false)) => Some(FrameScan::AvcFrameInFieldSequence),
@@ -101,6 +116,7 @@ pub(super) fn check_avc_frame(
     picture: &PictureReferences,
 ) -> Option<FrameScan> {
     avc_scan(picture, avc_sps(session, picture)?)
+        .filter(|scan| !matches!(scan, FrameScan::AvcFieldPair(_)))
 }
 
 pub(super) fn avc_gbr8_size(session: &AnalysisSession, id: FrameId) -> Option<[u16; 2]> {

@@ -6,6 +6,12 @@ mod planes;
 use planes::Storage;
 pub use planes::{AlphaSample, PlaneError, VideoPlanes};
 
+/// In interleaved 4:2:0, rows 0 and 2 share the first chroma row,
+/// rows 1 and 3 share the second. The visible crop starts on a group of four.
+pub(crate) fn field_chroma_row(y: usize) -> usize {
+    (y / 4) * 2 + y % 2
+}
+
 /// Native component sampling. Coordinates are luma-relative until the
 /// visible crop has been mapped back to the coded picture.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, serde::Serialize)]

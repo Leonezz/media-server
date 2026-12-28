@@ -622,7 +622,7 @@ WebM 的 VP8、VP9 轨道声明 `AlphaMode=1` 时，原生解码会读取同一�
 - [可选的 GStreamer 硬解](../analyzer/gstreamer/src/lib.rs)　Linux 桌面可用 `cargo build -p analyzer-gpui --features linux-desktop,gstreamer-video`，Windows 目标用 `--features gstreamer-video`。构建需 GStreamer 1.20 或更高版本的开发库（含 App 和 Video），运行需对应动态库和硬解插件。Linux 和 Windows 默认构建均不引入 GStreamer，macOS 桌面仍直接使用 VideoToolbox。
   - 用 `gst-inspect-1.0` 核对设备插件。Linux 使用 `vah264dec`、`vah265dec`、`vavp8dec`、`vavp9dec` 或 `vaav1dec`，Windows 使用 `d3d11h264dec`、`d3d11h265dec`、`nvvp8dec`、`d3d11vp9dec` 或 `d3d11av1dec`。插件可用性和支持的尺寸、档次、位深取决于设备与驱动。
   - 仅尝试有完整配置和重放起点的 4:2:0 视频。除 AVC 和 HEVC 外，可尝试 WebM 的 VP8、MP4 或 Matroska 中的 VP9 Profile 0（8 位）、Profile 2（10 位）及 AV1 Main（8/10 位）。隐藏帧只更新参考图像，重复显示沿用触发记录的时间。独立透明度、AV1 胶片颗粒、多空间层和单条记录多次显示等情况保留原生解码。AV1 硬解要求配置 OBU 仅含序列头或元数据，逐帧确认重建尺寸和渲染尺寸均与序列声明的最大尺寸一致。
-  - AVC 序列允许场编码时，逐张检查实际使用的 SPS 和切片。只有按整帧编码且未启用 MBAFF 的图像，才可接收设备标成 `mixed` 的完整帧。单场、重复场、独立场配对和 MBAFF 继续使用原生解码，保留各自的色度行映射。
+  - AVC 序列允许场编码时，逐张检查实际使用的 SPS 和切片。VA 和 D3D11 可尝试未启用 MBAFF 的整帧，也可尝试 MP4 中分两条样本存放的互补场。场对必须从 IDR 场对起播，场序、配置和画面布局保持一致，两场时钟连续。设备须在 `mixed` 模式下按首场时间返回一幅完整交织图像，亮度和色度按同场取样。单场或重复场输出、无法确认配对、帧场混编和 MBAFF 均回退原生解码。
   - 将 NV12 或 P010 输出转为 BGRA，每批最多保留八张显示图。设备须传回每次显示的原始时间标记。预取遇到预算、配置、色彩或时间冲突时，保留此前已确认的完整记录。插件缺失、缺帧、时间标记不唯一或输出画面格式不符时，整批放弃并尝试原生解码。VA 重新映射后亮度仍全零时，仅该图回退原生解码。深度探查仍使用原生重建结果。
 
 - [色彩和动态范围](../analyzer/playback/src/color.rs)　原生预览、RGB 取样、缩略图和 PNG 共用色彩转换。BT.2020 PQ / HLG 按 1,000 cd/m² 参考峰值映射到 100 cd/m² 的 SDR 预览，超出参考峰值的高光会截断。支持 BT.2020 SDR 和 Display P3 转 sRGB，超出目标色域的颜色会裁剪。恒定亮度 BT.2020、ICtCp 或不完整的 HDR 声明只给出近似预览。分量值、直方图和重建证据保留原始精度。

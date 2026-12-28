@@ -129,12 +129,18 @@ pub(super) fn convert(
         format: output,
         scan,
     } = layout;
-    // VA and D3D11 can mark every frame in a field-capable sequence as
-    // interlaced. Only the validated whole-frame AVC path can accept Mixed.
-    let mixed = match info.interlace_mode() {
-        video::VideoInterlaceMode::Progressive => false,
-        video::VideoInterlaceMode::Mixed if scan == FrameScan::AvcFrameInFieldSequence => true,
-        _ => return Err(Failure::Layout),
+    // TFF describes temporal presentation, not the address of the first
+    // row. VA and D3D11 can set it for both orders. We present one woven
+    // image at the first indexed clock and never reorder the stored lines.
+    let accepts = |interlaced: bool| {
+        use video::VideoInterlaceMode as Mode;
+        match (scan, info.interlace_mode()) {
+            (FrameScan::AvcFieldPair(_), Mode::Mixed) => interlaced,
+            (FrameScan::AvcFieldPair(_), _) => false,
+            (FrameScan::AvcFrameInFieldSequence, Mode::Mixed) => true,
+            (_, Mode::Progressive) => !interlaced,
+            _ => false,
+        }
     };
     let flags = buffer.video_flags();
     let expected = match output {
@@ -145,7 +151,7 @@ pub(super) fn convert(
         || info.format() != expected
         || [info.width(), info.height()] != size
         || flags.intersects(video::VideoBufferFlags::ONEFIELD | video::VideoBufferFlags::RFF)
-        || (!mixed && flags.contains(video::VideoBufferFlags::INTERLACED))
+        || !accepts(flags.contains(video::VideoBufferFlags::INTERLACED))
         || info.n_planes() != 2
         || buffer
             .meta::<video::VideoCropMeta>()
@@ -157,7 +163,7 @@ pub(super) fn convert(
     let map = |limit: &mut Deadline<'_>| {
         let frame = video::VideoFrameRef::from_buffer_ref_readable(buffer, &info)
             .map_err(Failure::Mapping)?;
-        if (!mixed && frame.is_interlaced())
+        if !accepts(frame.is_interlaced())
             || frame.is_onefield()
             || frame.is_rff()
             || [frame.width(), frame.height()] != size
@@ -200,6 +206,10 @@ pub(super) fn convert(
     let frame = BiPlanar420::new(output, size, plane(0)?, plane(1)?)
         .ok_or(Failure::Layout)?
         .with_range(full);
+    let frame = match scan {
+        FrameScan::AvcFieldPair(_) => frame.with_interleaved_fields().ok_or(Failure::Layout)?,
+        _ => frame,
+    };
     let mut stop = None;
     let image = frame.render(id, color, bounds, &mut || {
         stop = limit.check().err();
