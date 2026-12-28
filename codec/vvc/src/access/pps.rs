@@ -584,6 +584,10 @@ pub struct VvcPictureParameters {
     pub pps_deblocking_filter_disabled_flag: Option<bool>,
     /// Picture header includes deblocking parameters.
     pub pps_dbf_info_in_ph_flag: Option<bool>,
+    /// Logical suffix after the DBF switches when a later override
+    /// can infer filter activation or chroma offsets.
+    #[wire(skip)]
+    pub(crate) dbf_suffix_bits: Option<std::num::NonZeroU32>,
     /// Luma beta offset divided by two.
     pub pps_luma_beta_offset_div2: Option<i32>,
     /// Luma tc offset divided by two.
@@ -994,6 +998,15 @@ impl VvcPictureParameters {
         let pps_dbf_info_in_ph_flag = (partitions && override_enabled == Some(true))
             .then(|| b.bit(f.pps_dbf_info_in_ph_flag))
             .transpose()?;
+        let dbf_suffix_bits = if (dbf_disabled == Some(true) && override_enabled == Some(true))
+            || (pps_dbf_info_in_ph_flag == Some(true)
+                && !chroma
+                && sequence.prefix.sps_chroma_format_idc != crate::VvcChromaFormat::Monochrome)
+        {
+            std::num::NonZeroU32::new(b.remaining_rbsp_bits()?)
+        } else {
+            None
+        };
         let mut offset = |field, present| {
             (dbf_disabled == Some(false) && present)
                 .then(|| se_range(b, field, -12, 12))
@@ -1063,6 +1076,7 @@ impl VvcPictureParameters {
             pps_deblocking_filter_override_enabled_flag: override_enabled,
             pps_deblocking_filter_disabled_flag: dbf_disabled,
             pps_dbf_info_in_ph_flag,
+            dbf_suffix_bits,
             pps_luma_beta_offset_div2,
             pps_luma_tc_offset_div2,
             pps_cb_beta_offset_div2,

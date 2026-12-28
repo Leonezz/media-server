@@ -13,11 +13,10 @@ use oxideav_h266::{
     reconstruct::PictureBuffer,
     stream::{DecodedPicture, StreamDecoder},
 };
-#[cfg(feature = "decode")]
-use wire_codec::WireEncode;
 
 #[cfg(feature = "decode")]
 mod blocks;
+mod deblocking;
 #[cfg(feature = "decode")]
 mod hash;
 #[cfg(feature = "decode")]
@@ -322,6 +321,7 @@ impl DecodePath {
         batch: &VvcOutputBatch<T>,
         observe: bool,
     ) -> Result<DecodePlan, DecodeError> {
+        deblocking::check(au)?;
         let entries = || {
             batch
                 .references
@@ -811,8 +811,10 @@ impl Decoder {
         let mut receive = |picture| {
             multiple |= result.replace(picture).is_some();
         };
+        let mut slice = 0;
         for nal in sets.chain(remaining) {
-            let data = nal.encode_to_bytes()?;
+            let data = deblocking::encode(au, nal, slice)?;
+            slice += usize::from(nal.header().nal_unit_type.is_vcl());
             decoder.push_nal(&data, &mut receive).map_err(backend)?;
         }
         decoder.finish_picture(&mut receive).map_err(backend)?;

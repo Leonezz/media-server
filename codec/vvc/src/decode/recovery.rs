@@ -25,7 +25,7 @@ use wire_codec::ebsp::unescape_ebsp_to_rbsp;
 
 use super::{
     DecodeError, Picture, Reconstruction, Rect, ReferenceShift, Sampling, backend, blocks::Capture,
-    rpr::Sampler,
+    deblocking, rpr::Sampler,
 };
 use crate::{
     VvcAccessUnit, VvcChromaFormat, VvcConfig, VvcNaluType,
@@ -134,7 +134,7 @@ impl Recovery {
         let config = au.config();
         let surface = Surface::new(config);
         let sps = parse_sps(&unescape_ebsp_to_rbsp(config.sps().payload())).map_err(backend)?;
-        let pps = parse_pps(&unescape_ebsp_to_rbsp(config.pps().payload())).map_err(backend)?;
+        let pps = parse_pps(&deblocking::rbsp(au, config.pps(), 0)?).map_err(backend)?;
         if (surface.width, surface.height)
             != (
                 pps.pps_pic_width_in_luma_samples,
@@ -410,7 +410,7 @@ fn headers<T>(
         let ty = nal.header().nal_unit_type;
         if ty == VvcNaluType::PhNut {
             ph = Some(
-                parse_picture_header_stateful(&unescape_ebsp_to_rbsp(nal.payload()), sps, pps)
+                parse_picture_header_stateful(&deblocking::rbsp(au, nal, 0)?, sps, pps)
                     .map_err(backend)?,
             );
         } else if ty.is_vcl() {
@@ -437,7 +437,7 @@ fn headers<T>(
                 }
             }
             let mut sh = parse_slice_header_stateful_with_scan(
-                &unescape_ebsp_to_rbsp(nal.payload()),
+                &deblocking::rbsp(au, nal, slices.len())?,
                 sps,
                 pps,
                 &state,
@@ -451,6 +451,11 @@ fn headers<T>(
                 VvcSliceType::B => SliceType::B,
             };
             if sh.sh_slice_type != kind
+                || sh.sh_entry_point_offsets.iter().copied().ne(slice
+                    .controls
+                    .sh_entry_point_offset_minus1
+                    .iter()
+                    .map(|&v| u64::from(v) + 1))
                 || sh.num_ref_idx_active != slice.active_counts().map(u32::from)
                 || sh.sh_explicit_scaling_list_used_flag
                     != slice

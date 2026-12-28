@@ -211,6 +211,9 @@ pub struct VvcPictureHeader {
     pub ph_sao_chroma_enabled_flag: Option<bool>,
     /// Picture-level deblocking override.
     pub ph_deblocking_params_present_flag: Option<bool>,
+    /// Logical suffix at a DBF override with inferred fields (§7.4.3.8).
+    #[wire(skip)]
+    pub(crate) dbf_suffix_bits: Option<std::num::NonZeroU32>,
     /// Disable deblocking for this picture.
     pub ph_deblocking_filter_disabled_flag: Option<bool>,
     /// Luma beta offset divided by two.
@@ -312,7 +315,7 @@ impl VvcPictureHeader {
     }
 
     fn decode_tail(
-        b: &mut impl BitCursor,
+        b: &mut impl RbspBitCursor,
         config: &VvcConfig,
         prefix: VvcPictureHeaderPrefix,
     ) -> VvcCodecResult<Self> {
@@ -583,6 +586,12 @@ impl VvcPictureHeader {
         let ph_deblocking_params_present_flag = (p.pps_dbf_info_in_ph_flag == Some(true))
             .then(|| b.bit(f.ph_deblocking_params_present_flag))
             .transpose()?;
+        let dbf_suffix_bits =
+            if p.dbf_suffix_bits.is_some() && ph_deblocking_params_present_flag == Some(true) {
+                std::num::NonZeroU32::new(b.remaining_rbsp_bits()?)
+            } else {
+                None
+            };
         let (
             ph_deblocking_filter_disabled_flag,
             [
@@ -670,6 +679,7 @@ impl VvcPictureHeader {
             ph_sao_chroma_enabled_flag,
             ph_deblocking_params_present_flag,
             ph_deblocking_filter_disabled_flag,
+            dbf_suffix_bits,
             ph_luma_beta_offset_div2,
             ph_luma_tc_offset_div2,
             ph_cb_beta_offset_div2,

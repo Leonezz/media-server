@@ -14,6 +14,8 @@ use wire_codec::WireDecode;
 
 #[path = "decode/blocks.rs"]
 mod blocks;
+#[path = "decode/deblocking.rs"]
+mod deblocking;
 #[path = "support/refresh.rs"]
 mod refresh;
 #[path = "support/rpr.rs"]

@@ -8,7 +8,7 @@ use crate::{
     params::{bounded_bits, bounded_ue},
     profile::zero,
 };
-use wire_codec::{BitCursor, WireSchema};
+use wire_codec::{BitCursor, RbspBitCursor, WireSchema};
 
 #[derive(Debug, Clone, PartialEq, Eq, WireSchema)]
 #[wire(name = "ref_pic_lists", spec = media_standards::H266_V4, syntax = "7.3.9", semantics = "7.4.10")]
@@ -238,6 +238,9 @@ pub struct VvcSliceControls {
     pub sh_sao_chroma_used_flag: Option<bool>,
     /// Override deblocking parameters in this slice.
     pub sh_deblocking_params_present_flag: Option<bool>,
+    /// Logical suffix at the inferred enable flag (§7.4.8).
+    #[wire(skip)]
+    pub(crate) dbf_suffix_bits: Option<std::num::NonZeroU32>,
     /// Disable deblocking for this slice.
     pub sh_deblocking_filter_disabled_flag: Option<bool>,
     /// Luma beta offset divided by two.
@@ -285,7 +288,7 @@ impl VvcSliceControls {
     }
 
     pub(super) fn decode(
-        b: &mut impl BitCursor,
+        b: &mut impl RbspBitCursor,
         ctx: VvcSliceContext<'_>,
         ph: &VvcPictureHeader,
         slice_type: VvcSliceType,
@@ -421,6 +424,12 @@ impl VvcSliceControls {
             && p.pps_dbf_info_in_ph_flag != Some(true))
         .then(|| b.bit(f.sh_deblocking_params_present_flag))
         .transpose()?;
+        let dbf_suffix_bits =
+            if p.dbf_suffix_bits.is_some() && sh_deblocking_params_present_flag == Some(true) {
+                std::num::NonZeroU32::new(b.remaining_rbsp_bits()?)
+            } else {
+                None
+            };
         let (
             sh_deblocking_filter_disabled_flag,
             [
@@ -507,6 +516,7 @@ impl VvcSliceControls {
             alignment_bits += 1;
         }
         let controls = Self {
+            dbf_suffix_bits,
             lists,
             sh_num_ref_idx_active_override_flag,
             sh_num_ref_idx_active_minus1,
