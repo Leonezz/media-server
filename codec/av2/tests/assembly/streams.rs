@@ -476,6 +476,61 @@ fn explicit_tip_quantization_preserves_each_chroma_delta_and_the_following_flags
 }
 
 #[test]
+fn non_reference_tip_preserves_the_original_filter_and_grain_boundaries() {
+    let bytes = include_bytes!("../data/avm-tip-local-row.obu");
+    let units = assemble_records(bytes, &[(0, bytes.len())]);
+    let mut state = Av2ReferenceState::default();
+    for unit in &units[..2] {
+        state.observe(&unit.frames()[0], true);
+    }
+    let frame = &units[2].frames()[0];
+    let payload = units[2].obus()[frame.obu_range().start].obu.payload();
+    let ctx = Av2FrameContext {
+        header: frame.header(),
+        sequence: frame.config().sequence(),
+        multi_frame: None,
+        references: Some(&state),
+        first_picture_in_tu: true,
+    };
+    let report = Av2FrameInfo::inspect_bytes_with(payload.clone(), ctx);
+    let info = report.parsed.unwrap();
+    assert_eq!(&info, frame.info());
+    assert_eq!(info.refresh_mask(), Some(0));
+    assert_eq!(info.delta_q_uv_ac(), Some([63, -63]));
+    assert_partition(&report.tree, payload.len());
+    for (path, start, width, value) in [
+        (
+            "parameters.has_refresh_frame_flags",
+            12,
+            1,
+            SyntaxValue::Bool(false),
+        ),
+        ("quantization.base_q_idx", 31, 8, SyntaxValue::UInt(111)),
+        (
+            "tip_filter.apply_deblocking_filter_tip",
+            57,
+            1,
+            SyntaxValue::Bool(true),
+        ),
+        ("tile_info.reuse_tile_info", 58, 1, SyntaxValue::Bool(false)),
+        ("apply_grain", 61, 1, SyntaxValue::Bool(true)),
+        ("grain_seed", 65, 16, SyntaxValue::UInt(0x1234)),
+    ] {
+        let node = report
+            .tree
+            .find_by_path(&format!("frame_header_info.{path}"))
+            .unwrap();
+        assert_eq!(node.value, value);
+        assert_eq!(node.span.start, BitPos::from_total_bits(0, start));
+        assert_eq!(node.span.end, BitPos::from_total_bits(0, start + width));
+        assert_eq!(
+            report.tree.node_at_bit(node.span.start),
+            BitHit::Node(node.id)
+        );
+    }
+}
+
+#[test]
 fn equal_quantizers_keep_only_signalled_ac_fields_and_refresh_raw_deltas() {
     // 10-bit AVM 1.0.0 ramp. The sequence contributes +4 to both
     // components, but §7.23 stores the original per-frame deltas.

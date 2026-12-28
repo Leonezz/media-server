@@ -28,7 +28,7 @@ pub(super) fn needs_projection(m: &Modes) -> bool {
 
 /// §7.16 consumes the chroma offsets only through these two thresholds.
 /// Per §7.17.7.2 either zero threshold makes the pass a no-op.
-fn tip_thresholds(depth: Av2BitDepth, level: i16) -> Option<(u32, i16)> {
+pub(super) fn tip_thresholds(depth: Av2BitDepth, level: i16) -> Option<(u32, i16)> {
     // §7.14.2 Ac_Qlookup and the Side_Thresholds table in §9.2.
     const AC: [u8; 25] = [
         64, 40, 41, 43, 44, 45, 47, 48, 49, 51, 52, 54, 55, 57, 59, 60, 62, 64, 66, 68, 70, 72, 74,
@@ -85,6 +85,28 @@ fn tip_thresholds_distinguish_filter_strength_side_and_bit_depth() {
     assert_eq!(tip_thresholds(Ten, 303), Some((480, 160)));
 }
 
+/// §7.16 adds the sequence offset once, after §5.18.2's signed mean.
+pub(super) fn tip_levels(frame: &Av2CodedFrame) -> Option<[i16; 3]> {
+    let info = frame.info();
+    let base = info.base_q_idx()? as i16;
+    let modes = &frame
+        .config()
+        .syntax()
+        .sequence_transform_quant_entropy_config;
+    let offset = Modes::base_delta(modes.base_uv_ac_delta_q);
+    let [u, v] = info
+        .delta_q_uv_ac()?
+        .map(|raw| base + i16::from(raw) + offset);
+    Some([base, u, v])
+}
+
+pub(super) fn backend_tip_base(frame: &Av2CodedFrame) -> Option<u16> {
+    let info = frame.info();
+    info.explicit_tip_q
+        .map(|q| q.inferred_base_q_idx)
+        .or_else(|| info.base_q_idx())
+}
+
 /// The original deltas survive in the assembler even when a backend TIP
 /// output uses zero. Every later filtered output is checked independently.
 pub(super) fn tip_matches(frame: &Av2CodedFrame, actual: [i8; 2]) -> bool {
@@ -95,27 +117,50 @@ pub(super) fn tip_matches(frame: &Av2CodedFrame, actual: [i8; 2]) -> bool {
     {
         return true;
     }
-    let (Some(base), Some(deltas)) = (info.base_q_idx(), info.delta_q_uv_ac()) else {
+    let Some([base, u, v]) = tip_levels(frame) else {
         return false;
     };
-    // The luma index must also round-trip through the backend's dq_lookup.
-    if base > u16::from(u8::MAX) {
+    let Some(projected) = backend_tip_base(frame) else {
         return false;
-    }
+    };
     let seq = frame.config().syntax();
     let depth = seq.prefix.bit_depth_idc;
-    let offset = Modes::base_delta(
-        seq.sequence_transform_quant_entropy_config
-            .base_uv_ac_delta_q,
-    );
-    deltas.into_iter().zip(actual).all(|(raw, backend)| {
-        // §7.16 adds the sequence offset once, after §5.18.2's signed mean.
-        let expected = base as i16 + i16::from(raw) + offset;
-        let observed = base as i16 + i16::from(backend);
+    // The luma index must also round-trip through the backend's dq_lookup.
+    let projected = projected as i16;
+    if projected > i16::from(u8::MAX)
+        || (projected != base && tip_thresholds(depth, projected) != tip_thresholds(depth, base))
+    {
+        return false;
+    }
+    [u, v].into_iter().zip(actual).all(|(expected, backend)| {
+        let observed = projected + i16::from(backend);
         observed <= i16::from(u8::MAX)
             && (expected == observed
                 || tip_thresholds(depth, expected) == tip_thresholds(depth, observed))
     })
+}
+
+/// A zero refresh mask implies immediate output (§6.17). No slot, SEF,
+/// or later predictor can observe the backend's unfiltered interpolation.
+pub(super) fn output_only(frame: &Av2CodedFrame) -> bool {
+    frame.info().immediate_output_frame && frame.info().refresh_mask() == Some(0)
+}
+
+pub(super) fn local_tip(frame: &Av2CodedFrame) -> bool {
+    let info = frame.info();
+    info.tip_filter
+        .is_some_and(|f| f.apply_deblocking_filter_tip)
+        && output_only(frame)
+        && (!tip_matches(frame, [0; 2])
+            || (frame
+                .config()
+                .syntax()
+                .sequence_filter_config
+                .disable_loopfilters_across_tiles
+                && info
+                    .tile_info
+                    .as_ref()
+                    .is_some_and(|tiles| tiles.grid().tile_count() > 1)))
 }
 
 /// Check the same values on admission, when writing, and on backend output.

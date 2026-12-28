@@ -5,7 +5,7 @@ use super::{DecodeError, global_motion::Adjustments, mfh, quantization, switch};
 use crate::{
     assembly::{Av2CodedFrame, Av2TemporalAssembler, Av2TemporalUnit},
     errors::Av2CodecError,
-    frame::NUM_REF_FRAMES,
+    frame::{Av2InterpolationFilter, NUM_REF_FRAMES},
     obu::{Av2Obu, Av2ObuHeader, Av2ObuType},
     seq::{Av2ChromaFormat, Av2SequenceHeader, SequenceBoundary},
 };
@@ -445,7 +445,24 @@ fn reframed_tiles(
             .skip_bits(u32::from(q.width))
             .map_err(Av2CodecError::from)?;
     }
-    mfh::write_tiles(frame, end, &mut input, &mut output)?;
+    if quantization::local_tip(frame) {
+        // Keep allow_df_sub_pu, request the unfiltered prediction and
+        // remove the complete tile_info(), including inherited grids.
+        let (distance, width) = info.tip_tile_bits.ok_or_else(invalid)?;
+        let bit = end
+            .checked_sub(usize::from(distance) + 1)
+            .ok_or_else(invalid)?;
+        copy_to(&mut input, &mut output, bit)?;
+        if !input.read_bit().map_err(Av2CodecError::from)? {
+            return Err(invalid());
+        }
+        input
+            .skip_bits(u32::from(width))
+            .map_err(Av2CodecError::from)?;
+        output.write_bit(false);
+    } else {
+        mfh::write_tiles(frame, end, &mut input, &mut output)?;
+    }
     if info.tile_groups.is_empty() {
         // Standalone TIP and inactive frames terminate with trailing_bits().
         copy_to(&mut input, &mut output, end)?;
@@ -571,6 +588,7 @@ pub(super) fn annex_b(
         || mfh::needs_reframe(frame)?
         || needs_hint_change(frame, hint)
         || needs_reference_map(frame)
+        || quantization::local_tip(frame)
         || frame.info().switch_header.is_some()
         || switch::needs_primary(frame)
         || adjustments != Adjustments::default())
@@ -654,15 +672,39 @@ pub(super) fn check_backend_references(
         } else {
             TIP_FRAME_AS_OUTPUT
         };
+        let local = quantization::local_tip(frame);
         if hdr.tip.frame_mode != mode
             || Some(hdr.tip.r#ref.map(|i| i as u8)) != prediction.tip_reference_pair
             || hdr.tip.global_wtd_idx != prediction.tip_global_wtd_index.unwrap_or_default()
             || (hdr.tip.hole_fill != 0) != prediction.allow_tip_hole_fill
-            || Some(hdr.quant.yac) != info.base_q_idx()
+            || Some(hdr.quant.yac) != quantization::backend_tip_base(frame)
+            || prediction.tip_motion.is_some_and(|motion| {
+                let filter = if motion.tip_sharp {
+                    Av2InterpolationFilter::Sharp
+                } else if motion.tip_regular == Some(true) {
+                    Av2InterpolationFilter::EightTap
+                } else {
+                    Av2InterpolationFilter::Smooth
+                };
+                let signed = |value: Option<u8>, sign| {
+                    let v = value.unwrap_or_default() as i8;
+                    if sign == Some(true) { -v } else { v }
+                };
+                hdr.tip.subpel_filter != u8::from(filter)
+                    || hdr.tip.gmv_y != signed(motion.tip_mv_row, motion.tip_mv_row_sign)
+                    || hdr.tip.gmv_x != signed(motion.tip_mv_col, motion.tip_mv_col_sign)
+            })
             || info.tip_filter.is_some_and(|filter| {
                 (hdr.deblock.sub_pu != 0) != filter.allow_df_sub_pu
-                    || (hdr.tip.apply_filter != 0) != filter.apply_deblocking_filter_tip
-                    || !quantization::tip_matches(frame, [hdr.quant.uac_delta, hdr.quant.vac_delta])
+                    || (hdr.tip.apply_filter != 0) != (filter.apply_deblocking_filter_tip && !local)
+                    || if local {
+                        hdr.tiling.t.cols != 1 || hdr.tiling.t.rows != 1
+                    } else {
+                        !quantization::tip_matches(
+                            frame,
+                            [hdr.quant.uac_delta, hdr.quant.vac_delta],
+                        )
+                    }
             })
         {
             return Err(DecodeError::InconsistentPicture);

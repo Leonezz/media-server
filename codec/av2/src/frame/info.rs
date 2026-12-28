@@ -73,6 +73,7 @@ pub(crate) struct ExplicitTipQuantization {
     pub(crate) start_from_end: u16,
     pub(crate) width: u16,
     pub(crate) inferred_base_q_idx: u16,
+    pub(crate) inferred_primary: Option<u8>,
 }
 
 /// A switch reference is excluded from primary selection (§5.18.2) and
@@ -200,6 +201,10 @@ pub struct Av2FrameInfo {
     pub(crate) tile_reuse_from_end: Option<u16>,
     #[wire(skip)]
     pub(crate) explicit_tip_q: Option<ExplicitTipQuantization>,
+    // Distance to the TIP tile_info() and its width. The preceding bit
+    // enables §7.16 and the following grain syntax must stay intact.
+    #[wire(skip)]
+    pub(crate) tip_tile_bits: Option<(u16, u16)>,
     // Distances from the end of frame_header() to our_ref and each
     // is_global decision, including inferred identities (§5.18.9.1).
     #[wire(skip)]
@@ -434,6 +439,7 @@ impl Av2FrameInfo {
             coded_quantization_bits: None,
             tile_reuse_from_end: None,
             explicit_tip_q: None,
+            tip_tile_bits: None,
             global_motion_bits: [0; 1 + super::references::REFS_PER_FRAME as usize],
             switch_header: None,
             switch_reference: None,
@@ -727,6 +733,7 @@ impl Av2FrameInfo {
         self.prediction = Some(prediction);
         let mut tile_reuse = None;
         let mut explicit_tip_q = None;
+        let mut tip_tiles = None;
         if kind.is_tip_frame() {
             let pair = prediction
                 .tip_reference_pair
@@ -764,6 +771,7 @@ impl Av2FrameInfo {
                 let (tiles, eligible) = b.scope(f.tile_info, |b| {
                     Av2TileInfo::parse(b, seq, size, kind, false)
                 })?;
+                tip_tiles = Some((start, b.available_bits_up_to(MAX_HEADER_BYTES * 8)));
                 tile_reuse = eligible.then_some(start);
                 self.tile_info = Some(tiles);
             }
@@ -789,7 +797,14 @@ impl Av2FrameInfo {
                 start_from_end: Self::header_distance(before, end)?,
                 width: Self::header_distance(before, after)?,
                 inferred_base_q_idx,
+                inferred_primary: refs.primary(None, inferred_base_q_idx),
             });
+        }
+        if let Some((before, after)) = tip_tiles {
+            self.tip_tile_bits = Some((
+                Self::header_distance(before, end)?,
+                Self::header_distance(before, after)?,
+            ));
         }
         if let Some(start) = tile_reuse {
             self.tile_reuse_from_end = Some(Self::header_distance(start, end)?);

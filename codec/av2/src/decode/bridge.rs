@@ -26,7 +26,7 @@ pub(super) struct References {
 enum Slot {
     Key(Arc<rav2d::Picture>),
     Native(Weak<rav2d::FrameHeader>),
-    Bridge(Arc<Bridge>),
+    Bridge(Arc<Planar>),
     Verified(Arc<FrameHashes>),
 }
 
@@ -37,24 +37,27 @@ enum Slot {
 pub(super) enum Reconstruction {
     Backend(rav2d::Picture),
     Key(Arc<rav2d::Picture>),
-    Bridge(Arc<Bridge>),
+    Planar(Arc<Planar>),
 }
 
-pub(super) struct Bridge {
-    size: (u32, u32),
-    pixels: Pixels,
+/// Ungrained samples from a bridge or an output-only TIP filter pass.
+pub(super) struct Planar {
+    pub(super) size: (u32, u32),
+    pub(super) chroma: Av2ChromaFormat,
+    pub(super) pixels: Pixels,
 }
 
-enum Pixels {
+pub(super) enum Pixels {
     Eight([Vec<u8>; 3]),
     Ten([Vec<u16>; 3]),
 }
 
-impl Bridge {
+impl Planar {
     // §5.18.4.4. A later bridge can sample the reconstructed part of
     // the final 8x8 region beyond the coded width and height.
     fn row<'a, T>(&self, planes: &'a [Vec<T>; 3], c: usize, y: usize) -> Option<&'a [T]> {
-        let stride = self.size.0.next_multiple_of(8) as usize >> usize::from(c != 0);
+        let stride =
+            self.size.0.next_multiple_of(8) as usize >> super::Subsampling::plane(self.chroma, c).x;
         planes.get(c)?.get(y * stride..(y + 1) * stride)
     }
 }
@@ -64,7 +67,7 @@ impl Reconstruction {
         match self {
             Self::Backend(raw) => raw.p.bpc as u8,
             Self::Key(raw) => raw.p.bpc as u8,
-            Self::Bridge(raw) => match raw.pixels {
+            Self::Planar(raw) => match raw.pixels {
                 Pixels::Eight(_) => 8,
                 Pixels::Ten(_) => 10,
             },
@@ -75,7 +78,7 @@ impl Reconstruction {
         match self {
             Self::Backend(raw) => raw.plane_row_u8(c, y),
             Self::Key(raw) => raw.plane_row_u8(c, y),
-            Self::Bridge(raw) => match &raw.pixels {
+            Self::Planar(raw) => match &raw.pixels {
                 Pixels::Eight(planes) => raw.row(planes, c, y),
                 Pixels::Ten(_) => None,
             },
@@ -86,7 +89,7 @@ impl Reconstruction {
         match self {
             Self::Backend(raw) => raw.plane_row_u16(c, y),
             Self::Key(raw) => raw.plane_row_u16(c, y),
-            Self::Bridge(raw) => match &raw.pixels {
+            Self::Planar(raw) => match &raw.pixels {
                 Pixels::Ten(planes) => raw.row(planes, c, y),
                 Pixels::Eight(_) => None,
             },
@@ -263,7 +266,7 @@ impl References {
             .ok_or(DecodeError::MissingReference)?;
         let source = match (source.kind, reference) {
             (Av2ObuType::BridgeFrame, Slot::Bridge(value)) if value.size == input => {
-                Reconstruction::Bridge(Arc::clone(value))
+                Reconstruction::Planar(Arc::clone(value))
             }
             (Av2ObuType::ClosedLoopKey | Av2ObuType::OpenLoopKey, Slot::Key(key))
                 if (key.p.w as u32, key.p.h as u32) == input =>
@@ -282,10 +285,14 @@ impl References {
             })?),
             _ => return Err(DecodeError::InconsistentPicture),
         };
-        let result = Arc::new(Bridge { size, pixels });
+        let result = Arc::new(Planar {
+            size,
+            chroma: seq.prefix.chroma_format_idc,
+            pixels,
+        });
         self.commit(transition, mask, Some(Slot::Bridge(Arc::clone(&result))));
         Ok(Picture {
-            samples: Samples::Original(Reconstruction::Bridge(result), mode),
+            samples: Samples::Original(Reconstruction::Planar(result), mode),
             crop,
             chroma: seq.prefix.chroma_format_idc,
             order_hint: info.order_hint,

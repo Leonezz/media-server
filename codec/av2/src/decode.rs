@@ -200,9 +200,16 @@ fn check_frame(frame: &Av2CodedFrame, other: u64) -> Result<u64, DecodeError> {
     quantization::deltas(frame)?;
     let info = frame.info();
     // rav2d derives only the rounded base index for TIP outputs.
-    let tip_matches = quantization::tip_matches(frame, [0; 2]);
+    let local_tip = quantization::local_tip(frame);
+    let tip_matches = local_tip || quantization::tip_matches(frame, [0; 2]);
+    // §5.18.2 still selects a primary before returning from a TIP output.
+    // A different base can be local only when the same primary is selected
+    // and no reference slot will retain that base for later pictures.
     if let Some(explicit) = info.explicit_tip_q
-        && (info.base_q_idx() != Some(explicit.inferred_base_q_idx) || !tip_matches)
+        && (info.primary_reference() != explicit.inferred_primary
+            || !tip_matches
+            || (info.base_q_idx() != Some(explicit.inferred_base_q_idx)
+                && !quantization::output_only(frame)))
     {
         return Err(DecodeError::Unsupported("explicit TIP quantization"));
     }
@@ -260,7 +267,7 @@ fn check_frame(frame: &Av2CodedFrame, other: u64) -> Result<u64, DecodeError> {
     {
         return Err(DecodeError::InconsistentPicture);
     }
-    if seq.sequence_filter_config.disable_loopfilters_across_tiles {
+    if seq.sequence_filter_config.disable_loopfilters_across_tiles && !local_tip {
         tile_filters::check(info, s.bit_depth())?;
     }
     mfh::check(frame)?;
@@ -351,18 +358,33 @@ fn check_frame(frame: &Av2CodedFrame, other: u64) -> Result<u64, DecodeError> {
         0
     };
     let reservation = samples * retained + extra;
-    if other != 0 && other + reservation > MAX_REFERENCE_SAMPLES {
+    // A local TIP pass copies the unfiltered interpolation once. This
+    // non-reference copy is charged here, never in the next layer's DPB.
+    let scratch = if local_tip {
+        let (w, h) = info
+            .coded_size(seq, mfh::selected(frame))
+            .ok_or(DecodeError::MissingReference)?;
+        if w % 8 != 0 || h % 8 != 0 {
+            // The backend does not expose padding up to 4 * MiCols/MiRows.
+            return Err(DecodeError::Unsupported(
+                "TIP filter requires unavailable reference padding",
+            ));
+        }
+        reference_samples(seq, w, h)
+    } else {
+        0
+    };
+    if (other != 0 || local_tip) && other + reservation + scratch > MAX_REFERENCE_SAMPLES {
         return Err(DecodeError::Limit);
     }
     Ok(reservation)
 }
 
-#[test]
-fn reservations_charge_absent_layers_but_count_shared_keys_only_once() {
+#[cfg(test)]
+fn assembled_units(input: &[u8]) -> Vec<Av2TemporalUnit> {
     use crate::{assembly::Av2TemporalAssembler, obu::Av2ObuStream};
     use wire_codec::WireDecode;
 
-    let input: &[u8] = include_bytes!("../tests/data/avm-x-restart.obu");
     let mut parser = Av2TemporalAssembler::default();
     let mut offset = 0;
     let mut units = Vec::new();
@@ -371,6 +393,27 @@ fn reservations_charge_absent_layers_but_count_shared_keys_only_once() {
         units.extend(parser.push(offset, obu).unwrap());
         offset += size;
     }
+    units.extend(parser.finish().unwrap());
+    units
+}
+
+#[test]
+fn unrefreshed_tip_charges_a_temporary_copy_but_keeps_no_new_slot() {
+    let units = assembled_units(include_bytes!("../tests/data/avm-tip-local-grid.obu"));
+    let frame = &units[2].frames()[0];
+    assert!(quantization::local_tip(frame));
+    let reserved = check_frame(&units[1].frames()[0], 0).unwrap();
+    let other = MAX_REFERENCE_SAMPLES - reserved - 128 * 128;
+    assert_eq!(check_frame(frame, other).unwrap(), reserved);
+    assert!(matches!(
+        check_frame(frame, other + 1),
+        Err(DecodeError::Limit)
+    ));
+}
+
+#[test]
+fn reservations_charge_absent_layers_but_count_shared_keys_only_once() {
+    let units = assembled_units(include_bytes!("../tests/data/avm-x-restart.obu"));
     let mut history = ReconstructionHistory::advance(None, &units[0]).unwrap();
     let first = &units[0].frames()[0];
     let seq = first.config().syntax();
@@ -398,6 +441,8 @@ mod projection;
 mod quantization;
 mod switch;
 mod tile_filters;
+#[cfg(feature = "decode")]
+mod tip;
 
 #[cfg(feature = "decode")]
 mod grain;
@@ -488,23 +533,27 @@ impl Picture {
         {
             return Err(DecodeError::InconsistentPicture);
         }
-        let original = |samples| Self {
+        let expected = chroma::required(frame)?;
+        let samples = if quantization::local_tip(frame) {
+            tip::filter(frame, raw)?
+        } else if expected.is_some() {
+            Reconstruction::Backend(raw)
+        } else {
+            bridges.observe(frame, raw)?
+        };
+        let picture = Self {
             samples: Samples::Original(samples, OutputMode::Reconstruction),
             crop,
             chroma,
             order_hint,
         };
-        let picture = if let Some(expected) = chroma::required(frame)? {
-            let picture = original(Reconstruction::Backend(raw));
+        if let Some(expected) = expected {
             let actual = picture
                 .frame_hashes(&mut || false)?
                 .ok_or(DecodeError::InconsistentPicture)?;
             expected.verify(&actual)?;
             bridges.observe_verified(frame, actual)?;
-            picture
-        } else {
-            original(bridges.observe(frame, raw)?)
-        };
+        }
         if output_mode == OutputMode::Reconstruction {
             return Ok(picture);
         }

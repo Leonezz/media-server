@@ -422,7 +422,7 @@ fn a_coincident_hidden_tip_must_not_replace_the_second_past_picture() {
 }
 
 #[test]
-fn explicit_tip_requires_the_exact_base_and_equivalent_chroma_filter_thresholds() {
+fn refreshed_explicit_tip_requires_exact_base_and_equivalent_chroma_thresholds() {
     let mut bytes = include_bytes!("../data/avm-tip-past-mono.obu")[..78].to_vec();
     bytes[19] |= 4; // enable_tip_explicit_qp
     bytes.extend_from_slice(&[6, 0x38, 0xe0, 0x4a, 0xc5, 64, 0x40]);
@@ -479,6 +479,7 @@ fn projected_quantizers_match_avm_without_rewriting_the_assembled_stream() {
     for (bytes, expected) in quantizer_streams()
         .into_iter()
         .chain(direct_minimum_streams())
+        .chain(local_tip_streams())
     {
         let units = assemble(&bytes, &[(0, bytes.len())]);
         for unit in &units {
@@ -501,6 +502,101 @@ const SHARED_Q: &[u8] = include_bytes!("../data/avm-q-shared.obu");
 const MAX_Q: &[u8] = include_bytes!("../data/avm-q-max.obu");
 const DIRECT_Q: &[u8] = include_bytes!("../data/avm-q-direct.obu");
 const BLOCK_Q: &[u8] = include_bytes!("../data/avm-q-block.obu");
+
+fn unrefreshed_primary(last: u8) -> Vec<u8> {
+    let mut bytes = include_bytes!("../data/avm-tip-explicit-q.obu")[..146].to_vec();
+    bytes.extend([1, 8, 7, 0x38, 0xe0, 0x65, 0xa0, 0x71, 0x55, last]);
+    bytes
+}
+
+fn local_tip_streams() -> [(Vec<u8>, &'static str); 8] {
+    // AVM v1.0.0 10-bit 128x128 ramp, two columns, explicit U/V +63/-63.
+    // The interpolation is not retained. Only §7.16 sees the original base.
+    let grid = include_bytes!("../data/avm-tip-local-grid.obu");
+    let with_base = |q: u16| {
+        let mut bytes = grid.to_vec();
+        bytes[324] |= (q >> 8) as u8;
+        bytes[325] = q as u8;
+        bytes
+    };
+    let mut across = grid.to_vec();
+    across[24] ^= 0x80; // disable_loopfilters_across_tiles
+    let source = include_bytes!("../data/avm-tip-chroma-deltas.obu");
+    let mut inherited = source[..153].to_vec();
+    inherited.extend([1, 8, 6, 0x38, 0xe0, 0x86, 0x30, 0x8e, 0x2f]);
+    // Five sharp TIPs read the same two references, even after filtering.
+    let mut sharp = source[..135].to_vec();
+    for hint in 2..=6 {
+        sharp.extend([1, 8, 6, 0x38, 0xe0, (hint << 5) | 5, 3, 0x9f, 0x80]);
+    }
+    [
+        (
+            grid.to_vec(),
+            "1d5f1de27d97fe8c53f45f85d32ae012eedb7ab4a19f76dd0334d208f7c37e15",
+        ),
+        (
+            across,
+            "730a5441a531a2678762ff1dafaa8d0ebb045e5d73845c3b45104ed010d924fd",
+        ),
+        (
+            with_base(255),
+            "9631e4f73448466aaf3655c7a731f59ab1118509c380ae7e0606671abffdc87a",
+        ),
+        (
+            with_base(256),
+            "94f47f9dfacecf67fcd47fcaabde1181fbdfc88d5b8bc5548ae7784e617fae7f",
+        ),
+        (
+            with_base(303),
+            "659484f872dfaa38e60659f54edaf464374767c1a1b1ec45585c93232d71ee16",
+        ),
+        (
+            inherited,
+            "8ea7c197ce57f8abdea541388fb0fb772f36ad5e0a61e1f608ccb64c1a835901",
+        ),
+        (
+            sharp,
+            "7934775ddec2c97528a4d07987b62b7cd8af51bd671f0b8e2d6b92471725e7e3",
+        ),
+        // Without deblocking, 175 selects the same primary as 174.
+        (
+            unrefreshed_primary(0xe5),
+            "8a7e5338acc8aa0d8e312328eda3c956bd9885601abf5c7d3678910c3e188c22",
+        ),
+    ]
+}
+
+// AVM v1.0.0 8-bit 16x128 ramp, two rows, direct TIP output with
+// separate +63 / -63 chroma offsets followed by a grain selection.
+const LOCAL_ROW: &[u8] = include_bytes!("../data/avm-tip-local-row.obu");
+const LOCAL_HASHES: [(OutputMode, &str); 2] = [
+    (
+        OutputMode::Reconstruction,
+        "8648e9aa8472ffb003f1cb0a2984e8262560792dbb7a4c0565a52d2abbd2d2bf",
+    ),
+    (
+        OutputMode::Display,
+        "7e88dc955128ef7d5da1fe28904557d78495b9ef942da4b6646870ba68a80e05",
+    ),
+];
+
+#[test]
+fn local_tip_respects_horizontal_tile_boundaries_before_grain() {
+    let units = assemble(LOCAL_ROW, &[(0, LOCAL_ROW.len())]);
+    let frame = &units[2].frames()[0];
+    assert_eq!(frame.info().refresh_mask(), Some(0));
+    assert_eq!(frame.info().tile_info.as_ref().unwrap().grid().rows(), 2);
+    assert_eq!(frame.info().delta_q_uv_ac(), Some([63, -63]));
+    assert_eq!(
+        frame.info().fgm_id.zip(frame.info().grain_seed),
+        Some((5, 0x1234))
+    );
+    for (mode, hash) in LOCAL_HASHES {
+        let pictures = decode_mode(&units, mode);
+        assert_eq!(pixel_hash(&pictures), hash);
+        assert_eq!(pictures[2].output_mode(), mode);
+    }
+}
 
 // Sequence bases are all zero, Y DC is absent, and UV DC and AC are
 // both explicit. §7.14.2 makes indices 0 and 1 coincide only after clipping
@@ -635,7 +731,7 @@ fn quantizer_streams() -> [(Vec<u8>, &'static str); 16] {
     ]
 }
 
-fn unsupported_quantizers() -> [(Vec<u8>, usize, &'static str, &'static str); 10] {
+fn unsupported_quantizers() -> [(Vec<u8>, usize, &'static str, &'static str); 12] {
     const RANGE: &str = "effective quantizer delta outside signed field";
     const INDEX: &str = "quantizer index above backend range";
     // Both references have raw zero deltas. The sequence's +5 remains
@@ -649,6 +745,8 @@ fn unsupported_quantizers() -> [(Vec<u8>, usize, &'static str, &'static str); 10
     direct[21] = 0x63; // frame AC delta +3 without any sequence offset
     let mut negative = BLOCK_Q.to_vec();
     negative[12..14].copy_from_slice(&[0x8c, 0x80]); // -5 may cross index 1
+    let mut partial = include_bytes!("../data/avm-tip-local-grid.obu").to_vec();
+    partial[8] ^= 2; // 127 coded samples, with the last 8x8 region padded
     let mut inherited = SHARED_Q.to_vec();
     inherited[32] = 0x80;
     inherited[122] = 0xc0; // +1 preserves the first TIP, changes the second
@@ -666,6 +764,20 @@ fn unsupported_quantizers() -> [(Vec<u8>, usize, &'static str, &'static str); 10
             2,
             "explicit TIP quantization",
             "1a10253136c4f01a355955586a177f104d80d3fd3c55a4c6c0979a7fba5f6df5",
+        ),
+        // A non-refreshing TIP with base 170 selects primary 0.
+        // Projecting to the implied base 174 would instead select 2.
+        (
+            unrefreshed_primary(0x45),
+            3,
+            "explicit TIP quantization",
+            "8a7e5338acc8aa0d8e312328eda3c956bd9885601abf5c7d3678910c3e188c22",
+        ),
+        (
+            partial,
+            2,
+            "TIP filter requires unavailable reference padding",
+            "ca91468a757f1ffa62dfa3c733bc85df22f22e4c8535acb8b1970335dced7426",
         ),
         (
             inherited,
@@ -745,9 +857,15 @@ fn out_of_range_offsets_and_different_tip_filters_fail_before_submission() {
 #[test]
 #[ignore = "requires the AVM v1.0.0 avmdec reference decoder on PATH"]
 fn original_quantizer_streams_match_avm_including_backend_limits() {
+    let rows = assemble(LOCAL_ROW, &[(0, LOCAL_ROW.len())]);
+    for (mode, expected) in LOCAL_HASHES {
+        let raw = grain::avm_output(&rows, mode);
+        assert_eq!(format!("{:x}", Sha256::digest(raw)), expected);
+    }
     for (bytes, expected) in quantizer_streams()
         .into_iter()
         .chain(direct_minimum_streams())
+        .chain(local_tip_streams())
         .chain(unsupported_quantizers().map(|(bytes, _, _, hash)| (bytes, hash)))
     {
         let units = assemble(&bytes, &[(0, bytes.len())]);
