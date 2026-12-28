@@ -13235,12 +13235,15 @@ fn opfl_pred_luma<BD: crate::pixel::BitDepth>(
                         &mv,
                         t_swap,
                     );
-                    crate::recon::scaleup_8pel_mv_for_chroma(&mut mv, layout);
+                    // §7.13.3.14 tests the luma positions in eighths of a
+                    // luma sample. Only the cached chroma predictors use
+                    // sixteenths of a sample in the destination plane.
                     if bacp {
                         have_bacp |= crate::recon::get_mask(
                             seg_mask, yw, bx, x, by, y, &mv, 3, 3, sw4, sh4, w, h,
                         );
                     }
+                    crate::recon::scaleup_8pel_mv_for_chroma(&mut mv, layout);
                     recon.scratch.rmv[rmv_idx][0] = mv;
                 }
                 for n in 0..2 {
@@ -14288,9 +14291,16 @@ fn rmv_uvpred<BD: crate::pixel::BitDepth>(
                         bottom,
                     );
                 }
+                // The two 4:2:2 or four 4:4:4 chroma subblocks can cross
+                // the picture boundary independently (§7.13.3.14).
+                if bacp {
+                    have_bacp |= crate::recon::get_mask(
+                        mask, stride, cbx >> ss_hor, sx, cby >> ss_ver, sy, &mv, 4, 4, 1, 1, w, h,
+                    );
+                }
             }
         }
-        return false;
+        return have_bacp;
     }
 
     let mut uvoff = 0usize;

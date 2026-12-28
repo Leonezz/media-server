@@ -106,7 +106,7 @@ fn reordered(depth: u8, external: bool) -> Vec<Av2TemporalUnit> {
     units
 }
 
-fn ordered(units: &[Av2TemporalUnit], mode: OutputMode) -> Vec<Picture> {
+pub(super) fn ordered(units: &[Av2TemporalUnit], mode: OutputMode) -> Vec<Picture> {
     let mut pictures = decode_mode(units, mode);
     assert_eq!(pictures.len(), units.len());
     assert!(pictures.iter().all(|pic| pic.output_mode() == mode));

@@ -258,7 +258,7 @@ fn a_verified_key_cannot_supply_a_high_chroma_bridge() {
 mod pixels {
     use super::super::{
         decode_mode,
-        grain::{avm_output, visible_bytes},
+        grain::{avm_output, ordered, visible_bytes},
     };
     use super::*;
     use codec_av2::{
@@ -392,7 +392,18 @@ mod pixels {
     // The first luma split still shares the 64×64 chroma constraints.
     // The 10-bit moving edges use QP 122. The last frame has a local
     // minimum on the penultimate row of the U (4:2:2) or Y (4:4:4) plane.
-    const CHROMA_BLOCKS: [(&[u8], &str); 7] = [
+    const CHROMA_BLOCKS: [(&[u8], &str); 9] = [
+        // avmenc 1.0.0, lag 5, raw MD5. An 8x8 optical-flow block reaches
+        // the left edge in 4:2:2. The 10-bit stream refines a 64x16 block
+        // against the bottom edge, with no chroma subsampling.
+        (
+            include_bytes!("../data/avm-422-refined-mask.obu"),
+            "32b8aed37222776f5d6ea584e92be27e2f2c0781df382bb2de53692ead2787f6",
+        ),
+        (
+            include_bytes!("../data/avm-444-refined-mask.obu"),
+            "5707d3f5a7e8201abdb18554a3db2210fe1df9f40e6d8cb9a70e98b149a97945",
+        ),
         (
             include_bytes!("../data/avm-422-cdef-edge.obu"),
             "e7998e1843163b0f4758593a196ba399707d1db5b24679742290e21632ceba5b",
@@ -431,8 +442,7 @@ mod pixels {
                 check_unit(unit).unwrap();
             }
             for mode in [OutputMode::Reconstruction, OutputMode::Display] {
-                let pictures = decode_mode(&units, mode);
-                assert_eq!(pictures.len(), units.len());
+                let pictures = ordered(&units, mode);
                 let bytes: Vec<_> = pictures.iter().flat_map(visible_bytes).collect();
                 assert_eq!(format!("{:x}", Sha256::digest(bytes)), expected);
 
@@ -594,7 +604,7 @@ mod pixels {
         without[21] ^= 1;
         assert_eq!(reference(CCTX), reference(&without));
         for (stream, _) in CHROMA_BLOCKS {
-            let pictures = decode_mode(&assemble(stream), OutputMode::Reconstruction);
+            let pictures = ordered(&assemble(stream), OutputMode::Reconstruction);
             let bytes: Vec<_> = pictures.iter().flat_map(visible_bytes).collect();
             assert_eq!(bytes, reference(stream));
         }
