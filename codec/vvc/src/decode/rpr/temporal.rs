@@ -3,8 +3,8 @@
 use super::{DecodeError, Result, Sampler, VvcReferenceTarget, VvcSliceReferences, mmvd};
 use oxideav_h266::{
     amvp::{
-        AmvpRefContext, MAX_MVP_CAND, RefList, build_mvp_cand_list, derive_final_mv,
-        derive_hmvp_mvp_candidates, derive_spatial_mvp_candidates, round_mv_amvr, select_mvp,
+        AmvpRefContext, MAX_MVP_CAND, RefList, derive_hmvp_mvp_candidates,
+        derive_spatial_mvp_candidates,
     },
     amvr::AmvrShift,
     coding_tree::TreeType,
@@ -13,7 +13,7 @@ use oxideav_h266::{
         MotionVector, MvField, TemporalMergeInputs, compress_temporal_mv, derive_mmvd_offset,
         derive_temporal_merge_candidate,
     },
-    leaf_cu::{CuPredMode, InterPredDir, LeafCuInfo},
+    leaf_cu::{CuPredMode, LeafCuInfo},
 };
 
 impl Sampler<'_> {
@@ -165,39 +165,10 @@ impl<R: Copy> Temporal<'_, R> {
         walker: &CtuWalker<'_, '_>,
         info: &LeafCuInfo,
     ) -> Result<Option<(LeafCuInfo, MvField)>> {
-        let nm = &info.inter.non_merge;
-        let mut field = MvField {
-            available: true,
-            mode_inter: true,
-            pred_flag_l0: !matches!(nm.pred_dir, InterPredDir::PredL1),
-            pred_flag_l1: !matches!(nm.pred_dir, InterPredDir::PredL0),
-            ref_idx_l0: nm.ref_idx_l0,
-            ref_idx_l1: nm.ref_idx_l1,
-            cu_skip_flag: info.inter.cu_skip_flag,
-            mv_l0: MotionVector::ZERO,
-            mv_l1: MotionVector::ZERO,
-            bcw_idx: nm.bcw_idx,
-            hpel_if_idx: u8::from(nm.amvr_shift.value() == 3),
-        };
-        let mut changed = false;
-        let mut derive = |l, idx, flag, mvd| {
-            let [native, actual] = self.predictors(walker, l, idx, nm.amvr_shift, flag)?;
-            changed |= native != actual;
-            Ok::<_, DecodeError>(derive_final_mv(actual, mvd, nm.amvr_shift))
-        };
-        if field.pred_flag_l0 {
-            field.mv_l0 = derive(0, nm.ref_idx_l0, nm.mvp_l0_flag, nm.mvd_l0)?;
-        } else {
-            field.ref_idx_l0 = -1;
-        }
-        if field.pred_flag_l1 {
-            field.mv_l1 = derive(1, nm.ref_idx_l1, nm.mvp_l1_flag, nm.mvd_l1)?;
-        } else {
-            field.ref_idx_l1 = -1;
-        }
-        if !changed {
-            return Ok(None);
-        }
+        let field = mmvd::amvp_field(info, |list, idx, shift, flag| {
+            self.predictors(walker, list, idx, shift, flag)
+        })?;
+        let Some(field) = field else { return Ok(None) };
         self.dispatch(walker, info, field)
     }
     fn poc(&self, list: usize, index: i32) -> Option<i32> {
@@ -246,17 +217,17 @@ impl<R: Copy> Temporal<'_, R> {
             i.cb_h,
             walker.motion_field(),
             &ctx,
-        )
-        .map(|mut e| {
-            e.mv = round_mv_amvr(e.mv, shift);
-            e
-        });
+        );
         // Either list construction takes its needed prefix of the same history.
         let history = derive_hmvp_mvp_candidates(walker.hmvp_table(), &ctx, shift, MAX_MVP_CAND);
-        Ok(self.motion(list, idx)?.map(|mv| {
-            let col = mv.map(|v| round_mv_amvr(v, shift));
-            select_mvp(&build_mvp_cand_list(spatial, col, &history), flag)
-        }))
+        Ok(mmvd::select_pair(
+            spatial,
+            None,
+            self.motion(list, idx)?,
+            &history,
+            shift,
+            flag,
+        ))
     }
 
     fn dispatch(

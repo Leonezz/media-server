@@ -5,8 +5,9 @@ use super::{DecodeError, Result, Sampler, VvcReferenceTarget, VvcSliceReferences
 use crate::{decode::diff_pic_order_cnt, output::VvcReferenceBinding};
 use oxideav_h266::{
     amvp::{
-        AmvpRefContext, RefList, derive_final_mv, derive_hmvp_mvp_candidates,
-        derive_spatial_mvp_candidates, round_mv_amvr,
+        AmvpRefContext, MAX_MVP_CAND, RefList, SpatialMvpCandidate, build_mvp_cand_list,
+        derive_final_mv, derive_hmvp_mvp_candidates, derive_spatial_mvp_candidates, round_mv_amvr,
+        select_mvp,
     },
     amvr::AmvrShift,
     coding_tree::TreeType,
@@ -98,13 +99,7 @@ impl Sampler<'_> {
             return Ok(None);
         }
         if !info.inter.general_merge_flag {
-            check_wavefront_amvp(
-                walker.motion_field(),
-                info,
-                refs,
-                walker.slice_header().sh_slice_type,
-            )?;
-            return Ok(None);
+            return wavefront_amvp(walker, info, refs);
         }
         let merge = &info.inter.merge_data;
         if info.tree != TreeType::SingleTree
@@ -140,16 +135,62 @@ impl Sampler<'_> {
     }
 }
 
-// §§8.5.2.9–10. B0, B1, B2 are searched in order. For each
-// neighbour prefer list X, then Y, naming the same picture (590–591).
-// Preserve the entire B group for every used list, so the temporal
-// and HMVP slots are identical for either value of mvp_lX_flag.
-fn check_wavefront_amvp<R: Copy>(
+fn wavefront_amvp<R: Copy>(
+    walker: &CtuWalker<'_, '_>,
+    info: &LeafCuInfo,
+    refs: &VvcSliceReferences<R>,
+) -> Result<Option<(LeafCuInfo, MvField)>> {
+    let corrections = above_right_changes(
+        walker.motion_field(),
+        info,
+        refs,
+        walker.slice_header().sh_slice_type,
+    )?;
+    if corrections == [None; 2] {
+        return Ok(None);
+    }
+    if refs.collocated.is_some() {
+        return Err(DecodeError::Unsupported("WPP above-right AMVP"));
+    }
+    let poc = |list, index| active(refs, list, index)?.source.poc();
+    let field = amvp_field(info, |list, index, shift, flag| {
+        let ctx = AmvpRefContext {
+            list: if list == 0 { RefList::L0 } else { RefList::L1 },
+            current_ref_poc: poc(list, index).ok_or(DecodeError::MissingReference)?,
+            poc_of_l0_ref: &|i| poc(0, i),
+            poc_of_l1_ref: &|i| poc(1, i),
+        };
+        let spatial = derive_spatial_mvp_candidates(
+            info.x0 as i32,
+            info.y0 as i32,
+            info.cb_width as i32,
+            info.cb_height as i32,
+            walker.motion_field(),
+            &ctx,
+        );
+        let history = derive_hmvp_mvp_candidates(walker.hmvp_table(), &ctx, shift, MAX_MVP_CAND);
+        Ok(select_pair(
+            spatial,
+            corrections[list],
+            [None; 2],
+            &history,
+            shift,
+            flag,
+        ))
+    })?;
+    let Some(field) = field else { return Ok(None) };
+    project(walker, info, refs, field, "WPP AMVP precision")
+}
+
+// §§8.5.2.9–10. For each list, return a replacement B candidate
+// only when excluding B0 changes the group. A missing B1 and B2
+// yields an unavailable candidate, distinct from an unchanged one.
+fn above_right_changes<R: Copy>(
     motion: &MotionField,
     info: &LeafCuInfo,
     refs: &VvcSliceReferences<R>,
     slice: SliceType,
-) -> Result<()> {
+) -> Result<[Option<SpatialMvpCandidate>; 2]> {
     let mode = &info.inter.non_merge;
     let bi = slice == SliceType::B;
     if info.tree != TreeType::SingleTree
@@ -166,7 +207,7 @@ fn check_wavefront_amvp<R: Copy>(
     let x = info.x0 as i32;
     let right = x + info.cb_width as i32;
     let y = info.y0 as i32 - 1;
-    let check = |list: usize, index| {
+    let check = |list: usize, index| -> Result<Option<SpatialMvpCandidate>> {
         let target = poc(list, index)?;
         let at = |x| -> Result<Option<MotionVector>> {
             let n = motion.get_at_luma(x, y);
@@ -188,23 +229,90 @@ fn check_wavefront_amvp<R: Copy>(
             }
             Ok(None)
         };
-        let Some(b0) = at(right)? else { return Ok(()) };
+        let Some(b0) = at(right)? else {
+            return Ok(None);
+        };
         let surviving = match at(right - 1)? {
             Some(b1) => Some(b1),
             None => at(x - 1)?,
         };
-        if surviving != Some(b0) {
-            return Err(DecodeError::Unsupported("WPP above-right AMVP"));
-        }
-        Ok(())
+        Ok((surviving != Some(b0)).then_some(SpatialMvpCandidate {
+            available: surviving.is_some(),
+            mv: surviving.unwrap_or(MotionVector::ZERO),
+        }))
     };
+    let mut changes = [None; 2];
     if mode.pred_dir != InterPredDir::PredL1 {
-        check(0, mode.ref_idx_l0)?;
+        changes[0] = check(0, mode.ref_idx_l0)?;
     }
     if mode.pred_dir != InterPredDir::PredL0 {
-        check(1, mode.ref_idx_l1)?;
+        changes[1] = check(1, mode.ref_idx_l1)?;
     }
-    Ok(())
+    Ok(changes)
+}
+
+// §§8.5.2.9–10. Redo both lists from the same unmodified motion and
+// HMVP state. The A/B test after AMVR rounding determines whether a
+// temporal candidate may enter and how many history slots remain.
+pub(super) fn select_pair(
+    [a, b]: [SpatialMvpCandidate; 2],
+    above: Option<SpatialMvpCandidate>,
+    temporal: [Option<MotionVector>; 2],
+    history: &[MotionVector],
+    shift: AmvrShift,
+    flag: u32,
+) -> [MotionVector; 2] {
+    let select = |upper, col: Option<MotionVector>| {
+        let spatial = [a, upper].map(|mut e| {
+            e.mv = round_mv_amvr(e.mv, shift);
+            e
+        });
+        let col = col.map(|v| round_mv_amvr(v, shift));
+        select_mvp(&build_mvp_cand_list(spatial, col, history), flag)
+    };
+    [
+        select(b, temporal[0]),
+        select(above.unwrap_or(b), temporal[1]),
+    ]
+}
+
+// §§8.5.2.1, 8.5.2.8. Fold the actual selected predictor and the
+// original MVD at the signalled resolution, once per used list.
+pub(super) fn amvp_field(
+    info: &LeafCuInfo,
+    mut predictors: impl FnMut(usize, i32, AmvrShift, u32) -> Result<[MotionVector; 2]>,
+) -> Result<Option<MvField>> {
+    let nm = &info.inter.non_merge;
+    let mut field = MvField {
+        available: true,
+        mode_inter: true,
+        pred_flag_l0: !matches!(nm.pred_dir, InterPredDir::PredL1),
+        pred_flag_l1: !matches!(nm.pred_dir, InterPredDir::PredL0),
+        ref_idx_l0: nm.ref_idx_l0,
+        ref_idx_l1: nm.ref_idx_l1,
+        cu_skip_flag: info.inter.cu_skip_flag,
+        mv_l0: MotionVector::ZERO,
+        mv_l1: MotionVector::ZERO,
+        bcw_idx: nm.bcw_idx,
+        hpel_if_idx: u8::from(nm.amvr_shift.value() == 3),
+    };
+    let mut changed = false;
+    let mut derive = |l, idx, flag, mvd| {
+        let [native, actual] = predictors(l, idx, nm.amvr_shift, flag)?;
+        changed |= native != actual;
+        Ok::<_, DecodeError>(derive_final_mv(actual, mvd, nm.amvr_shift))
+    };
+    if field.pred_flag_l0 {
+        field.mv_l0 = derive(0, nm.ref_idx_l0, nm.mvp_l0_flag, nm.mvd_l0)?;
+    } else {
+        field.ref_idx_l0 = -1;
+    }
+    if field.pred_flag_l1 {
+        field.mv_l1 = derive(1, nm.ref_idx_l1, nm.mvp_l1_flag, nm.mvd_l1)?;
+    } else {
+        field.ref_idx_l1 = -1;
+    }
+    Ok(changed.then_some(field))
 }
 
 // Equation (481) orders the spatial candidates B1, A1, B0, A0, B2.
@@ -252,7 +360,11 @@ fn project<R: Copy>(
     // Match the walker's shared translational reconstruction step.
     // Only this dispatch changes. Keep the true syntax for every
     // other operation, including the residual and block map.
-    let shift = AmvrShift::for_inter(field.hpel_if_idx == 1, 0);
+    let shift = if info.inter.general_merge_flag {
+        AmvrShift::for_inter(field.hpel_if_idx == 1, 0)
+    } else {
+        info.inter.non_merge.amvr_shift
+    };
     let mvd = |list: RefList, index: i32, mv| {
         let poc = |list, idx| active(refs, list, idx)?.source.poc();
         let ctx = AmvpRefContext {
@@ -494,7 +606,7 @@ mod tests {
 
     #[test]
     fn wavefront_amvp_matches_pictures_and_preserves_history_slots() {
-        use oxideav_h266::{amvp::build_mvp_cand_list, inter::HmvpTable};
+        use oxideav_h266::inter::HmvpTable;
         let refs = VvcSliceReferences {
             lists: [vec![reference(4), reference(5), reference(4)], vec![]],
             collocated: None,
@@ -556,13 +668,40 @@ mod tests {
                 field.write_block(x, 60, 4, 4, source(index, 24));
             }
             let raw = list(&field);
-            assert_eq!(
-                check_wavefront_amvp(&field, &info, &refs, SliceType::P).is_ok(),
-                unchanged
-            );
+            let changes = above_right_changes(&field, &info, &refs, SliceType::P).unwrap();
+            assert_eq!(changes == [None; 2], unchanged);
+            let spatial = derive_spatial_mvp_candidates(48, 64, 16, 8, &field, &ctx);
+            let shift = AmvrShift::for_inter(false, 0);
+            let hmvp = derive_hmvp_mvp_candidates(&history, &ctx, shift, MAX_MVP_CAND);
+            for flag in [0, 1] {
+                assert_eq!(
+                    select_pair(spatial, changes[0], [None; 2], &hmvp, shift, flag),
+                    [raw[flag as usize], expected[flag as usize]]
+                );
+            }
             field.set_region(0, 0, 96, 96, 64);
             assert_eq!(list(&field), expected);
             assert_eq!(raw == expected, unchanged);
+        }
+    }
+
+    #[test]
+    fn amvr_can_free_the_second_slot_for_temporal_or_history() {
+        let mv = |x| MotionVector { x, y: 0 };
+        let candidate = |x| SpatialMvpCandidate {
+            available: true,
+            mv: mv(x),
+        };
+        let shift = AmvrShift::for_inter(true, 2);
+        // A and B1 differ before rounding. Once rounded, the duplicate
+        // is removed, admitting Col if available and HMVP otherwise.
+        let spatial = [candidate(64), candidate(-96)];
+        let replacement = Some(candidate(96));
+        for (temporal, expected) in [(Some(mv(160)), mv(128)), (None, mv(192))] {
+            let select =
+                |flag| select_pair(spatial, replacement, [temporal; 2], &[mv(192)], shift, flag);
+            assert_eq!(select(0), [mv(64), mv(64)]);
+            assert_eq!(select(1), [mv(-64), expected]);
         }
     }
 
@@ -615,7 +754,7 @@ mod tests {
         ] {
             info.inter.non_merge.pred_dir = dir;
             assert_eq!(
-                check_wavefront_amvp(&field, &info, &refs, SliceType::B).is_ok(),
+                above_right_changes(&field, &info, &refs, SliceType::B).unwrap() == [None; 2],
                 dir == InterPredDir::PredL0
             );
         }
@@ -631,7 +770,10 @@ mod tests {
                 ..neighbour
             },
         );
-        check_wavefront_amvp(&field, &info, &refs, SliceType::B).unwrap();
+        assert_eq!(
+            above_right_changes(&field, &info, &refs, SliceType::B).unwrap(),
+            [None; 2]
+        );
     }
 
     #[test]

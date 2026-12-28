@@ -1350,6 +1350,56 @@ fn b_slice_sao_uses_the_signalled_row_and_tile_boundaries() {
 }
 
 #[test]
+fn wavefront_amvp_replaces_only_the_affected_reference_list() {
+    // VTM 24.0, 96x96, CTUSize=64, MaxNumMergeCand=1, MMVD=0,
+    // TMVPMode=0. Both streams use four-sample AMVR in POC 2 at
+    // (0, 64). Compare every inter-picture leaf and all three planes.
+    const IDR: &str = "fa2a0dda5e18d6e539d04edfc80b10969c6f5af1a21daf7f9b1c8e3bbacbfb7d";
+    let p = &check_rows(
+        include_bytes!("../vtm-rpr-wpp-amvp-disappear.vvc"),
+        &[18],
+        "0f4fd4dc39d3227168fc82192699846eaea6492f9ddb4eff98e421934e772286",
+        [
+            IDR,
+            "6caa42ac7d0410ce069b0be222d59d1d8aa1458c20e1ea5fe21e0b29ff99112a",
+            "131d75d98922d3bf1b7523faa2cbc2bd21f1bcafcc0d2498d9a185b8d97a3cc9",
+        ],
+    )[2];
+    // Same vector, different pictures. Removing B0 leaves no matching
+    // neighbour or history. The first slot is padded with zero.
+    assert_motion(p, (64, 63), 1, 0, [0, 128]);
+    assert_motion(p, (63, 63), 0, 1, [0, 128]);
+    assert!(!p.block_map().unwrap().at(0, 64).unwrap().merge);
+    assert_motion(p, (0, 64), 1, 0, [0, -64]);
+
+    let b = &check_rows(
+        include_bytes!("../vtm-rpr-wpp-b-amvp-diff.vvc"),
+        &[13],
+        "0e787c4a0c2b457208c036faffb119469aeca22604e412284b5439546f014f03",
+        [
+            IDR,
+            "716446ff4df8e3b6efc8b642b3a6b95a033860a261dc3b52bb447f3c20a492dd",
+            "4dc8f4279e4f10e5f146e2e1ca935bddeb541dfe9f79fdb7cb216ec4416a0dac",
+        ],
+    )[2];
+    // B0 changes only L1. Its +96 rounds to +64 while B1's +32
+    // rounds to zero, leaving the coded L1 delta (+128) intact.
+    let map = b.block_map().unwrap();
+    for (x, dy) in [(64, 96), (63, 32)] {
+        assert_eq!(
+            map.at(x, 63).unwrap().motion,
+            InterMotion::Translational([None, Some(coded(0, 0, 0, dy))])
+        );
+    }
+    let cu = map.at(0, 64).unwrap();
+    assert!(!cu.merge);
+    assert_eq!(
+        cu.motion,
+        InterMotion::Translational([Some(coded(0, 1, 0, 64)), Some(coded(0, 0, 0, 128))])
+    );
+}
+
+#[test]
 fn unverified_wavefront_prediction_never_commits_to_the_dpb() {
     for (stream, index, temporal, reason) in [
         (
@@ -1362,14 +1412,6 @@ fn unverified_wavefront_prediction_never_commits_to_the_dpb() {
             &include_bytes!("../vtm-rpr-wpp-amvp-diff.vvc")[..],
             2,
             true,
-            "WPP above-right AMVP",
-        ),
-        (
-            // B0 changes only the L1 predictor, taking its motion
-            // from (0, 32) to (0, 96). Both lists must be verified.
-            &include_bytes!("../vtm-rpr-wpp-b-amvp-diff.vvc")[..],
-            2,
-            false,
             "WPP above-right AMVP",
         ),
         (
