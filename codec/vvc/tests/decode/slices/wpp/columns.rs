@@ -104,7 +104,7 @@ fn a_late_bad_row_discards_completed_columns_before_restart() {
 #[test]
 fn a_full_hd_dual_tree_uses_absolute_addresses_through_the_last_partial_row() {
     // 1920x1080, CTU 128, global dual-tree intra. Each adjacent pair
-    // reserves 21,600 original leaves, 34,560 copies and 4,320 grid units.
+    // reserves 21,600 original leaves, 34,560 copies and 1,728 grid units.
     let stream = include_bytes!("../../../vtm-wpp-slices-rolling-hd.vvc");
     let pictures = alongside(stream, 4 * BUDGET);
     assert_eq!(
@@ -118,9 +118,9 @@ fn a_full_hd_dual_tree_uses_absolute_addresses_through_the_last_partial_row() {
 }
 
 #[test]
-fn the_window_limit_still_leaves_native_reconstruction_and_final_tail_checks() {
-    // 384x2184 and 384x2192. The second pair bound exceeds MAX_CUS
-    // despite the small number of actual leaves in this particular clip.
+fn intra_columns_cross_the_motion_grid_limit_and_check_each_subset() {
+    // 384x2184 and 384x2192. Only the first pair would fit with
+    // a motion grid. These I slices use neither IBC nor palette.
     let fit = include_bytes!("../../../vtm-wpp-slices-rolling-fit.vvc");
     let above = include_bytes!("../../../vtm-wpp-slices-rolling-above.vvc");
     let pictures = alongside(fit, BUDGET);
@@ -138,8 +138,17 @@ fn the_window_limit_still_leaves_native_reconstruction_and_final_tail_checks() {
         "444f9ebd598c87579e605e4cd7b163598900e70b94a6efe26dc266bc2dedf583"
     );
     assert_eq!(
-        pictures[0].block_map(),
-        Err(BlockMapError::Unsupported("tile or slice partitions"))
+        trace_digest(&pictures, true),
+        "06f4a645c50da59abc26f36f58eab673666f42c0223edf71b8a83e7cd2e4b359"
+    );
+    // The native dispatcher accepts this flipped alignment bit and
+    // still matches all three DPH components. VTM rejects the subset.
+    check_termination(
+        above,
+        0,
+        3020,
+        "VVC slice 5, CABAC subset 33 at slice data RBSP byte 296, local CTU row 33",
+        "byte_alignment_bit_equal_to_zero",
     );
     let extra = [&above[..3115], &[1], &above[3115..]].concat();
     check_bad_tail(
@@ -147,6 +156,53 @@ fn the_window_limit_still_leaves_native_reconstruction_and_final_tail_checks() {
         &extra,
         0,
         "VVC slice 5, CABAC end in slice data RBSP byte 461",
+        None,
+    );
+}
+
+#[test]
+fn intra_columns_keep_real_transform_splits_above_the_inter_limit() {
+    // VTM 24.0, 384x2192, CTU 64, MaxTbSizeY 32. The native path
+    // loses CABAC synchronization in the valid stream.
+    let bytes = include_bytes!("../../../vtm-wpp-slices-rolling-above-tb32.vvc");
+    let pictures = alongside(bytes, BUDGET);
+    assert_eq!(
+        native_sha256(&pictures[0]),
+        "f7c75757d9a091eece4b082e1329266dd5e8128ee08b1140c46600a76a70df60"
+    );
+    assert_eq!(
+        trace_digest(&pictures, true),
+        "5eabc6b5aa38c158fdf1aee2208434b67202cbd185178b851bb5bab6f84148da"
+    );
+    check_termination(
+        bytes,
+        0,
+        2080,
+        "VVC slice 5, CABAC subset 33 at slice data RBSP byte 283, local CTU row 33",
+        "byte_alignment_bit_equal_to_one",
+    );
+}
+
+#[test]
+fn the_intra_window_limit_still_preserves_native_samples_and_final_tail_checks() {
+    // The 384x2280 pair needs 65,664 slots even without motion.
+    // Only the native final CABAC position remains available.
+    let bytes = include_bytes!("../../../vtm-wpp-slices-rolling-fallback.vvc");
+    let pictures = alongside(bytes, BUDGET);
+    assert_eq!(
+        native_sha256(&pictures[0]),
+        "249cbd0f5a586791d756e893234eb367ea7e4071f01f8bb23a655676dc638783"
+    );
+    assert_eq!(
+        pictures[0].block_map(),
+        Err(BlockMapError::Unsupported("tile or slice partitions"))
+    );
+    let extra = [&bytes[..3173], &[1], &bytes[3173..]].concat();
+    check_bad_tail(
+        bytes,
+        &extra,
+        0,
+        "VVC slice 5, CABAC end in slice data RBSP byte 466",
         None,
     );
 }

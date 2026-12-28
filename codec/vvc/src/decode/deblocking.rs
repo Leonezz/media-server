@@ -127,6 +127,20 @@ impl FilterPlan {
 pub(super) struct ColumnLimits {
     pub(super) raw: usize,
     pub(super) projected: usize,
+    pub(super) motion: bool,
+}
+
+impl ColumnLimits {
+    // Each record pays for this many 4x4 cells including the masks.
+    // The deblocking implementation checks the byte costs at build time.
+    pub(super) const INTER_CELLS: usize = 4;
+    pub(super) const INTRA_CELLS: usize = 10;
+}
+
+#[derive(Clone, Copy)]
+enum ColumnCoding {
+    Intra { dual: bool, isp: bool },
+    Inter,
 }
 
 // §8.8.1. Independent regions may require a separate full-size
@@ -231,28 +245,39 @@ pub(super) fn columns(config: &VvcConfig, kind: VvcSliceType) -> Option<FilterPl
     // An implicit 32x32 TU may be smaller than MinCbSizeY.
     let min_cb = 1 << (2 + sps.sps_log2_min_luma_coding_block_size_minus2);
     let min_record = if tiled { min_cb.min(32) } else { min_cb };
-    column_limits((2 * ctu, height), format, min_record, dual, isp).map(FilterPlan::Columns)
+    // native_tile_plan excludes IBC, palette and BDPCM and verifies
+    // that all slices use this same type.
+    let coding = if kind == VvcSliceType::I {
+        ColumnCoding::Intra { dual, isp }
+    } else {
+        ColumnCoding::Inter
+    };
+    column_limits((2 * ctu, height), format, min_record, coding).map(FilterPlan::Columns)
 }
 
 fn column_limits(
     size: (u32, u32),
     format: VvcChromaFormat,
     min_cb: u32,
-    dual: bool,
-    isp: bool,
+    coding: ColumnCoding,
 ) -> Option<ColumnLimits> {
+    let (dual, isp, per_record) = match coding {
+        ColumnCoding::Intra { dual, isp } => (dual, isp, ColumnLimits::INTRA_CELLS),
+        ColumnCoding::Inter => (false, false, ColumnLimits::INTER_CELLS),
+    };
     let (cells, extra) = leaf_bound(size, format, min_cb, dual)?;
     let raw = cells + extra;
     // A joint leaf can occur on both component grids in a local
     // dual tree. Reserve those copies at the same time as the raw
-    // records. One further record covers four 4x4 grid cells and
-    // the row/column masks (checked against decoder types at build).
+    // records and every 4x4 grid. Only inter slices need a motion
+    // grid for the boundary-strength decision (§8.8.3.5).
     // ISP also needs an unsplit chroma view in a joint tree.
     let projected = cells * if extra == 0 && !isp { 1 } else { 2 };
     let grid = u64::from(size.0.div_ceil(4)) * u64::from(size.1.div_ceil(4));
-    (raw + projected + grid.div_ceil(4) <= MAX_CUS as u64).then_some(ColumnLimits {
+    (raw + projected + grid.div_ceil(per_record as u64) <= MAX_CUS as u64).then_some(ColumnLimits {
         raw: raw as usize,
         projected: projected as usize,
+        motion: matches!(coding, ColumnCoding::Inter),
     })
 }
 
@@ -405,25 +430,47 @@ mod tests {
 
     #[test]
     fn adjacent_columns_charge_raw_records_component_copies_and_grids_together() {
+        use ColumnCoding::{Inter, Intra};
         use VvcChromaFormat::*;
         // 17,472 cells, up to 8,736 local chroma leaves, two 17,472
         // component copies and 4,368 grid units use 65,520 slots.
-        let fit = column_limits((128, 2184), Yuv420, 4, false, false).unwrap();
+        let fit = column_limits((128, 2184), Yuv420, 4, Inter).unwrap();
         assert_eq!((fit.raw, fit.projected), (26_208, 34_944));
-        assert!(column_limits((128, 2192), Yuv420, 4, false, false).is_none());
-        let dual = column_limits((256, 1080), Yuv420, 4, true, false).unwrap();
-        assert_eq!((dual.raw, dual.projected), (21_600, 34_560));
-        let mono = column_limits((128, 2192), Monochrome, 4, false, false).unwrap();
+        assert!(fit.motion);
+        assert!(column_limits((128, 2192), Yuv420, 4, Inter).is_none());
+        let mono = column_limits((128, 2192), Monochrome, 4, Inter).unwrap();
         assert_eq!((mono.raw, mono.projected), (17_536, 17_536));
-        assert!(column_limits((128, 8200), Yuv420, 8, false, false).is_some());
-        assert!(column_limits((128, 6560), Yuv420, 8, true, false).is_none());
+        assert!(column_limits((128, 8200), Yuv420, 8, Inter).is_some());
         for format in [Yuv422, Yuv444] {
-            assert!(column_limits((128, 800), format, 4, false, false).is_none());
+            assert!(column_limits((128, 800), format, 4, Inter).is_none());
         }
-        assert!(column_limits((u32::MAX, u32::MAX), Yuv420, 4, true, false).is_none());
-        assert!(column_limits((128, 8192), Yuv420, 8, false, true).is_some());
-        assert!(column_limits((128, 8200), Yuv420, 8, false, true).is_none());
+        assert!(column_limits((u32::MAX, u32::MAX), Yuv420, 4, Inter).is_none());
         assert!(!within_work_limit((3840, 2160), 30));
+
+        // Pure intra still needs two lookup grids, plus the row and
+        // column masks. At height 2,272 this charges 65,434 slots.
+        let joint = Intra {
+            dual: false,
+            isp: false,
+        };
+        let fit = column_limits((128, 2272), Yuv420, 4, joint).unwrap();
+        assert_eq!((fit.raw, fit.projected), (27_264, 36_352));
+        assert!(!fit.motion);
+        assert!(column_limits((128, 2280), Yuv420, 4, joint).is_none());
+        let dual = Intra {
+            dual: true,
+            isp: false,
+        };
+        let fit = column_limits((256, 1080), Yuv420, 4, dual).unwrap();
+        assert_eq!((fit.raw, fit.projected), (21_600, 34_560));
+        assert!(column_limits((128, 7440), Yuv420, 8, dual).is_some());
+        assert!(column_limits((128, 7448), Yuv420, 8, dual).is_none());
+        let isp = Intra {
+            dual: false,
+            isp: true,
+        };
+        assert!(column_limits((128, 9632), Yuv420, 8, isp).is_some());
+        assert!(column_limits((128, 9640), Yuv420, 8, isp).is_none());
     }
 
     #[test]

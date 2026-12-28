@@ -14,10 +14,12 @@ use crate::decode::{Rect, deblocking::ColumnLimits};
 // spans at least ten 4x4 cells (one CTU and at least eight samples).
 // For w,h >= 10, the masks including up to three narrow ISP edges
 // cost 4*(w+h+3) <= w*h bytes. See deblocking::column_limits.
-const _: () = assert!(
-    size_of::<DeblockCu>() + size_of::<DeblockMvCell>() + size_of::<TreeType>()
-        >= 4 * (size_of::<DeblockMvCell>() + 2 * size_of::<Option<u32>>() + 1)
-);
+const _: () = {
+    let record = size_of::<DeblockCu>() + size_of::<DeblockMvCell>() + size_of::<TreeType>();
+    let lookups = 2 * size_of::<Option<u32>>() + 1;
+    assert!(record >= ColumnLimits::INTER_CELLS * (size_of::<DeblockMvCell>() + lookups));
+    assert!(record >= ColumnLimits::INTRA_CELLS * lookups);
+};
 
 pub(super) struct Window {
     pub(super) limits: ColumnLimits,
@@ -179,6 +181,7 @@ impl TileEdges {
             if cu.x < origin
                 || cu.x + cu.w > end
                 || cu.y + cu.h > self.height
+                || (!window.limits.motion && !cu.intra)
                 || cu.tu64.is_some()
                 || (tree == TreeType::DualTreeChroma && cu.tb_split.is_some())
                 || cu.num_sb.is_some()
@@ -202,16 +205,22 @@ impl TileEdges {
                 });
             }
         }
-        let field = records
-            .trees
-            .iter()
-            .zip(&records.motion)
-            .filter_map(|(&tree, &cell)| (tree != TreeType::DualTreeChroma).then_some(cell));
-        let grid = motion_grid(
-            (width / CELL) as usize,
-            (self.height / CELL) as usize,
-            luma.iter().zip(field),
-        )?;
+        // §8.8.3.5 settles every intra edge before considering motion.
+        // The projection above checked each CU, including chroma leaves.
+        let grid = if window.limits.motion {
+            let field = records
+                .trees
+                .iter()
+                .zip(&records.motion)
+                .filter_map(|(&tree, &cell)| (tree != TreeType::DualTreeChroma).then_some(cell));
+            Some(motion_grid(
+                (width / CELL) as usize,
+                (self.height / CELL) as usize,
+                luma.iter().zip(field),
+            )?)
+        } else {
+            None
+        };
         // The exposed P-side transform may be narrower than one
         // 4x4 cell. Its leading edge also belongs to the completed
         // column. Keep the original chroma blocks on their own grid.
@@ -236,7 +245,7 @@ impl TileEdges {
             scratch,
             &luma,
             chroma.as_deref(),
-            &grid,
+            grid.as_ref(),
             &columns[..prefix],
             if last && !isp { &[] } else { &rows },
         );
@@ -266,7 +275,7 @@ impl TileEdges {
                 scratch,
                 &luma[..left(&luma)],
                 chroma.as_deref().map(|cus| &cus[..left(cus)]),
-                &grid,
+                grid.as_ref(),
                 &columns,
                 &[],
             );

@@ -264,7 +264,7 @@ pub(super) fn apply(
     chroma: Option<&[DeblockCu]>,
     grid: &DeblockMvGrid,
 ) {
-    apply_excluding(walker, frame, cus, chroma, grid, &[], &[]);
+    apply_excluding(walker, frame, cus, chroma, Some(grid), &[], &[]);
 }
 
 fn apply_excluding(
@@ -272,7 +272,7 @@ fn apply_excluding(
     frame: &mut PictureBuffer,
     cus: &[DeblockCu],
     chroma: Option<&[DeblockCu]>,
-    grid: &DeblockMvGrid,
+    grid: Option<&DeblockMvGrid>,
     columns: &[u32],
     rows: &[u32],
 ) {
@@ -297,7 +297,7 @@ fn apply_excluding(
         frame,
         cus,
         chroma,
-        Some(grid),
+        grid,
         &params,
         u32::from(sps.sps_chroma_format_idc),
         columns,
@@ -370,6 +370,7 @@ mod tests {
         edges.start_columns(ColumnLimits {
             raw: 3,
             projected: 6,
+            motion: false,
         });
         let tiles = &mut edges.projected;
         let cu = LeafCuInfo {
