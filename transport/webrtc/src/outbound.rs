@@ -66,6 +66,9 @@ impl Diagnostic for WriteError {
 // This is the overflow allowance after the socket writer's own queue fills.
 // Keep room for STUN, DTLS and RTCP even during a burst of UDP media.
 const MAX_PENDING: usize = 32;
+// Media and unselected TCP checks may borrow this many slots. The rest
+// stay available for control traffic on the active path.
+const SHARED_LIMIT: usize = MAX_PENDING / 2;
 pub(super) const WRITE_TIMEOUT: Duration = Duration::from_secs(5);
 
 /// One queue per physical RFC 4571 writer. The same limit applies to
@@ -195,6 +198,25 @@ impl Destination {
             (Self::Udp(_, _), Some(TransportId::Tcp(_))) => false,
             _ => true,
         }
+    }
+
+    fn unselected_check(&self, selected: Option<TransportId>) -> Option<u64> {
+        match self {
+            Self::Tcp(id, _) if !self.active(selected) => Some(*id),
+            _ => None,
+        }
+    }
+}
+
+fn discard_check(dropped: &mut FailureCount, id: u64) {
+    if let Some(count) = dropped.record_at(time::Instant::now().into_std()) {
+        tracing::debug!(
+            operation = "webrtc.tcp.check",
+            code = "queue.full",
+            count,
+            connection_id = id,
+            "Discarding blocked connectivity check on an unselected path"
+        );
     }
 }
 
@@ -395,19 +417,8 @@ impl WriteQueue {
             return Ok(TcpSend::Dropped(history));
         }
         let target = Destination::Tcp(id, sender.clone());
-        if !target.active(self.selected) && self.pending.len() >= MAX_PENDING / 2 {
-            if let Some(count) = self
-                .probe_dropped
-                .record_at(tokio::time::Instant::now().into_std())
-            {
-                tracing::debug!(
-                    operation = "webrtc.tcp.check",
-                    code = "queue.full",
-                    count,
-                    connection_id = id,
-                    "Discarding blocked connectivity check on an unselected path"
-                );
-            }
+        if !target.active(self.selected) && self.pending.len() >= SHARED_LIMIT {
+            discard_check(&mut self.probe_dropped, id);
             return Ok(TcpSend::Queued);
         }
         self.defer(target, bytes, None)?;
@@ -448,7 +459,7 @@ impl WriteQueue {
                 }
             }
         }
-        if is_media && self.pending.len() >= MAX_PENDING / 2 {
+        if is_media && !self.reserve_pending_slot(&target, SHARED_LIMIT) {
             if let Some(count) = self
                 .udp_dropped
                 .record_at(tokio::time::Instant::now().into_std())
@@ -467,13 +478,47 @@ impl WriteQueue {
         self.defer(target, bytes, history)
     }
 
+    /// A check queued before nomination can occupy even the control reserve.
+    /// Keep the oldest checks that still fit, without moving active writes
+    /// or changing their deadlines. An unselected TCP writer has no media.
+    fn reserve_pending_slot(&mut self, target: &Destination, limit: usize) -> bool {
+        if self.pending.len() < limit {
+            return true;
+        }
+        let selected = self.selected;
+        if !target.active(selected) {
+            return false;
+        }
+        let protected = self
+            .pending
+            .iter()
+            .filter(|write| write.destination.unselected_check(selected).is_none())
+            .count();
+        if protected >= limit {
+            return false;
+        }
+        let mut keep = limit - protected - 1;
+        self.pending.retain(|write| {
+            let Some(id) = write.destination.unselected_check(selected) else {
+                return true;
+            };
+            if keep > 0 {
+                keep -= 1;
+                return true;
+            }
+            discard_check(&mut self.probe_dropped, id);
+            false
+        });
+        true
+    }
+
     fn defer(
         &mut self,
         destination: Destination,
         bytes: Bytes,
         history: Option<Box<RtpTrivialPacket>>,
     ) -> Result<(), WriteError> {
-        if self.pending.len() >= MAX_PENDING {
+        if !self.reserve_pending_slot(&destination, MAX_PENDING) {
             return Err(WriteError::Full);
         }
         let deadline = match (&destination, self.timed_tcp_writer) {
@@ -915,6 +960,100 @@ mod tests {
         assert!(queue.can_queue_media());
         queue.flush_one().await.unwrap();
         assert!(queue.is_empty());
+    }
+
+    #[tokio::test]
+    async fn blocked_tcp_checks_yield_to_selected_udp_without_committing_early() {
+        let socket = Arc::new(UdpSocket::bind("127.0.0.1:0").await.unwrap());
+        let peer = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let dst = peer.local_addr().unwrap();
+        let selected = Some(TransportId::UdpV4);
+        for (initial, limit) in [(selected, SHARED_LIMIT), (None, MAX_PENDING)] {
+            let mut queue = WriteQueue::default();
+            queue.select(initial, 0);
+            let (tx, _blocked) = mpsc::channel(1);
+            tx.try_send(TcpWrite::new(Bytes::new(), false).0).unwrap();
+            for i in 1..=limit {
+                queue
+                    .send_tcp(7, &tx, Bytes::from(vec![i as u8]), false, None)
+                    .unwrap();
+            }
+            queue.select(selected, 0);
+            assert!(queue.can_queue_media());
+            assert_eq!(queue.pending.len(), limit);
+            // A preceding datagram in the same burst forces the deferred
+            // path deterministically, without relying on socket readiness.
+            queue
+                .defer(
+                    Destination::Udp(socket.clone(), dst),
+                    Bytes::from_static(b"control"),
+                    None,
+                )
+                .unwrap();
+            queue
+                .send_udp(
+                    &socket,
+                    dst,
+                    Bytes::from_static(b"audio"),
+                    true,
+                    history(11),
+                )
+                .unwrap();
+            assert_eq!(queue.udp_bytes_sent(), 0);
+            assert!(queue.take_sent_rtp().is_none());
+            assert_eq!(queue.pending.len(), SHARED_LIMIT);
+            assert_eq!(queue.udp_dropped.total(), 0);
+            assert_eq!(
+                queue.probe_dropped.total(),
+                (limit + 2 - SHARED_LIMIT) as u64
+            );
+            queue.flush_one().await.unwrap();
+            assert!(queue.take_sent_rtp().is_none());
+            assert!(
+                !queue.can_queue_media(),
+                "the media write must still be queued"
+            );
+            queue.flush_one().await.unwrap();
+            assert_eq!(queue.take_sent_rtp().unwrap().0.header.sequence_number, 11);
+            assert!(queue.take_sent_rtp().is_none());
+            assert_eq!(queue.udp_bytes_sent(), 12);
+            assert!(queue.can_queue_media());
+            for (i, check) in queue.pending.iter().enumerate() {
+                assert_eq!(check.bytes.as_ref(), &[(i + 1) as u8]);
+            }
+            for expected in [b"control".as_slice(), b"audio".as_slice()] {
+                let mut buf = [0; 16];
+                let n = peer.recv(&mut buf).await.unwrap();
+                assert_eq!(&buf[..n], expected);
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn selected_udp_burst_preserves_control_slots_and_the_hard_bound() {
+        let socket = Arc::new(UdpSocket::bind("127.0.0.1:0").await.unwrap());
+        let dst = socket.local_addr().unwrap();
+        let mut queue = WriteQueue::default();
+        queue.select(Some(TransportId::UdpV4), 0);
+        queue
+            .defer(Destination::Udp(socket.clone(), dst), Bytes::new(), None)
+            .unwrap();
+        for _ in 0..MAX_PENDING {
+            queue
+                .send_udp(&socket, dst, Bytes::new(), true, None)
+                .unwrap();
+        }
+        assert_eq!(queue.pending.len(), SHARED_LIMIT);
+        for _ in SHARED_LIMIT..MAX_PENDING {
+            queue
+                .send_udp(&socket, dst, Bytes::new(), false, None)
+                .unwrap();
+        }
+        assert_eq!(queue.pending.len(), MAX_PENDING);
+        assert!(matches!(
+            queue.send_udp(&socket, dst, Bytes::new(), false, None),
+            Err(WriteError::Full)
+        ));
     }
 
     #[tokio::test]
