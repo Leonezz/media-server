@@ -970,6 +970,30 @@ fn hevc_field_timing_preserves_the_prefix_location_and_output_flag() {
     }
 }
 
+#[cfg(feature = "deep-analysis")]
+#[test]
+fn hevc_paired_fields_select_the_display_at_either_timestamp() {
+    for path in [
+        "../decode/tests/field-tff.mp4",
+        "../decode/tests/field-bff.mp4",
+    ] {
+        for (time, first) in [
+            ("83333us", 1),
+            ("125ms", 1),
+            ("208333us", 3),
+            ("291666us", 7),
+            ("375ms", 5),
+            ("458333us", 9),
+            ("541666us", 12),
+        ] {
+            let frame = report(&["video", "frame", path, "--time", time, "--clock", "pts"]);
+            assert_eq!(frame["selection"]["record"], first, "{path} at {time}");
+        }
+        let coded = report(&["video", "frame", path, "--time", "125ms", "--clock", "dts"]);
+        assert_eq!(coded["selection"]["record"], 4);
+    }
+}
+
 #[test]
 fn hevc_output_suppression_keeps_the_invisible_idr_as_a_reference() {
     // Annex B, first two coded pictures of field-tff. Set the PPS flag
