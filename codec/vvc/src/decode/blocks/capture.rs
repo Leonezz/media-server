@@ -281,7 +281,26 @@ impl Capture {
             Some(0) => Err(BlockMapError::BudgetExceeded),
             Some(budget) => traversal.and_then(|()| {
                 let (width, height) = au.config().reference_geometry().coded_size();
-                Builder::new(width, height, layout.ctb_size_y, crop, budget)
+                let mut builder = Builder::new(width, height, layout.ctb_size_y, crop, budget)?;
+                // Only an observation needs this proof. A slice may inherit
+                // deblocking from the PH or PPS. Never use the SH flag alone.
+                let config = au.config();
+                let sps = config.sequence();
+                let pps = config.picture();
+                if config.is_independent_layer()
+                    && sps.subpictures.is_none()
+                    && !sps.prefix.sps_ref_pic_resampling_enabled_flag
+                    && !pps.pps_ref_wraparound_enabled_flag
+                    && !pps.pps_weighted_pred_flag
+                    && !pps.pps_weighted_bipred_flag
+                    && !sps.sps_lmcs_enabled_flag
+                    && !sps.sps_sao_enabled_flag
+                    && !sps.sps_alf_enabled_flag
+                    && au.slices().iter().all(|sh| !deblocking::enabled(au, sh))
+                {
+                    builder.index.skip_depth = u8::try_from(walker.sps().bit_depth_y()).ok();
+                }
+                Ok(builder)
             }),
         };
         let crossing = local && !deblocking::independent(au);
@@ -723,6 +742,7 @@ fn leaf<R: Copy>(
         None
     };
     let (slice_qp, qp) = Capture::quantizers(walker, info)?;
+    let (motion, hpel_if_idx) = motion(walker.motion_field(), rect, info, references)?;
     Ok(CodingUnit {
         rect,
         ctu_address: ctu_cu.ctu_addr_rs,
@@ -735,7 +755,8 @@ fn leaf<R: Copy>(
         intra_mode,
         qt_depth: u8::try_from(cu.cqt_depth).map_err(|_| BlockMapError::Inconsistent)?,
         mtt_depth: u8::try_from(cu.mtt_depth).map_err(|_| BlockMapError::Inconsistent)?,
-        motion: motion(walker.motion_field(), rect, info, references)?,
+        motion,
+        hpel_if_idx,
     })
 }
 
@@ -744,20 +765,23 @@ fn motion<R: Copy>(
     rect: Rect,
     info: &LeafCuInfo,
     references: &VvcSliceReferences<R>,
-) -> Result<InterMotion> {
+) -> Result<(InterMotion, Option<u8>)> {
     if info.pred_mode != CuPredMode::Inter {
-        return Ok(InterMotion::NotInter);
+        return Ok((InterMotion::NotInter, None));
     }
     let inter = &info.inter;
     if inter.merge_data.gpm_flag {
-        return Ok(InterMotion::Geometric);
+        return Ok((InterMotion::Geometric, None));
     }
     if inter.merge_data.merge_subblock_flag || inter.non_merge.inter_affine_flag {
-        return Ok(InterMotion::Subblock);
+        return Ok((InterMotion::Subblock, None));
     }
 
     let first = Capture::uniform_motion(field, rect)?;
-    translations(first, references).map(InterMotion::Translational)
+    Ok((
+        InterMotion::Translational(translations(first, references)?),
+        (!inter.merge_data.ciip_flag).then_some(first.hpel_if_idx),
+    ))
 }
 
 pub(super) fn translations<R: Copy>(

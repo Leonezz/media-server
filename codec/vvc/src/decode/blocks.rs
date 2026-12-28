@@ -7,8 +7,10 @@ use crate::output::VvcReferenceSource;
 
 mod capture;
 mod edges;
+mod skip;
 mod subblocks;
 pub(super) use capture::Capture;
+pub use skip::{LumaPrediction, LumaSkip, LumaTap};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, thiserror::Error)]
 pub enum BlockMapError {
@@ -82,6 +84,9 @@ pub struct CodingUnit {
     pub qt_depth: u8,
     pub mtt_depth: u8,
     pub motion: InterMotion,
+    /// Effective hpelIfIdx for a uniform translational prediction. At
+    /// phase 8 this selects the alternative row of Table 27.
+    pub hpel_if_idx: Option<u8>,
 }
 
 /// The visible image starts at (crop.x, crop.y) in the coded picture.
@@ -114,6 +119,8 @@ const EMPTY: u32 = u32::MAX;
 #[derive(PartialEq, Eq)]
 struct Index {
     stride: usize,
+    /// Some only for unfiltered, unscaled and unweighted luma pictures.
+    skip_depth: Option<u8>,
     // A picture has at most one CU and one field per cell. [0, cells)
     // addresses units directly, [cells, 2*cells) addresses spatial fields.
     addresses: Vec<u32>,
@@ -241,6 +248,7 @@ impl Builder {
         Ok(Self {
             index: Index {
                 stride,
+                skip_depth: None,
                 addresses,
                 units: Vec::new(),
                 fields: Vec::new(),
@@ -340,6 +348,7 @@ mod tests {
             qt_depth: 2,
             mtt_depth: 0,
             motion: InterMotion::NotInter,
+            hpel_if_idx: None,
         }
     }
 

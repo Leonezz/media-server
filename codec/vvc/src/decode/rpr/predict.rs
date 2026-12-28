@@ -94,11 +94,9 @@ pub(super) fn write(
         return Ok(());
     } else {
         // (978)–(979) have the same rounding for either list.
-        let shift = 14u32.saturating_sub(dst.bit_depth).max(2);
-        let max = (1 << dst.bit_depth) - 1;
         let mut uni = l0.or(l1).ok_or(DecodeError::InconsistentPicture)?;
         for p in &mut uni {
-            *p = ((*p + (1 << (shift - 1))) >> shift).clamp(0, max);
+            *p = uni_sample(*p, dst.bit_depth).0;
         }
         uni
     };
@@ -109,6 +107,23 @@ pub(super) fn write(
         }
     }
     Ok(())
+}
+
+#[inline]
+pub(in crate::decode) fn uni_sample(value: i32, depth: u32) -> (i32, u32) {
+    let shift = 14u32.saturating_sub(depth).max(2);
+    (
+        ((value + (1 << (shift - 1))) >> shift).clamp(0, (1 << depth) - 1),
+        shift,
+    )
+}
+
+pub(in crate::decode) fn luma_filter(phase: usize, alternative: bool) -> &'static [i16; 8] {
+    if alternative && phase == 8 {
+        &HALF_PEL
+    } else {
+        &LUMA_NORMAL[phase]
+    }
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -228,10 +243,8 @@ impl Axis {
             &LUMA_2[phase]
         } else if self.scale > FILTER_1_5 {
             &LUMA_1_5[phase]
-        } else if self.alternative && phase == 8 {
-            &HALF_PEL
         } else {
-            &LUMA_NORMAL[phase]
+            luma_filter(phase, self.alternative)
         }
     }
 
@@ -273,23 +286,37 @@ where
     let shift = (src.bit_depth - 8).min(4);
     for y in rows {
         for x in &cols {
-            let mut sum = 0i64;
-            for (j, &c) in y.coefficients.iter().enumerate() {
-                if i64::from(c) == 0 {
-                    continue;
-                }
-                let start = y.indices[j] * src.stride;
-                let mut horizontal = 0i64;
-                for (k, &b) in x.coefficients.iter().enumerate() {
-                    let sample: i64 = src.samples[start + x.indices[k]].into();
-                    horizontal += i64::from(b) * sample;
-                }
-                sum += (horizontal >> shift) * i64::from(c);
-            }
-            samples.push((sum >> 6) as i32);
+            samples.push(separable(x.coefficients, y.coefficients, shift, |k, j| {
+                src.samples[y.indices[j] * src.stride + x.indices[k]]
+            }));
         }
     }
     samples
+}
+
+#[inline]
+pub(in crate::decode) fn separable<const N: usize, C: Copy>(
+    x: &[C; N],
+    y: &[C; N],
+    shift: u32,
+    mut sample: impl FnMut(usize, usize) -> u16,
+) -> i32
+where
+    i64: From<C>,
+{
+    let mut sum = 0i64;
+    for (j, &c) in y.iter().enumerate() {
+        if i64::from(c) == 0 {
+            continue;
+        }
+        let mut horizontal = 0i64;
+        for (k, &b) in x.iter().enumerate() {
+            let value: i64 = sample(k, j).into();
+            horizontal += i64::from(b) * value;
+        }
+        sum += (horizontal >> shift) * i64::from(c);
+    }
+    (sum >> 6) as i32
 }
 
 #[cfg(test)]

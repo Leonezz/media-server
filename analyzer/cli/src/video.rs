@@ -42,7 +42,9 @@ pub enum Operation {
     /// the visible luma block when captured for AV2.
     Pixel,
     /// Follow verified prediction inputs at --xy. AV2 supports only
-    /// whole-picture inactive BRU copies without display grain.
+    /// whole-picture inactive BRU copies without display grain. VVC
+    /// supports unfiltered, unweighted, single-list translational Skip
+    /// luma without scaling, wraparound or subpicture clipping.
     Trace,
     /// Measure 64 bins per visible plane at the source and preview scales.
     Histogram,
@@ -344,13 +346,6 @@ impl Request {
         )?;
         #[cfg(feature = "deep-analysis")]
         match analyzer_decode::playback().video_probes(s, target.record) {
-            Some(analyzer_playback::VideoProbes::CodingUnits)
-                if self.operation == Operation::Trace =>
-            {
-                return Err(ProbeError::Unavailable(
-                    "local block evidence cannot verify sample dependencies",
-                ));
-            }
             Some(analyzer_playback::VideoProbes::Intra)
                 if matches!(self.operation, Operation::Motion | Operation::Refs) =>
             {

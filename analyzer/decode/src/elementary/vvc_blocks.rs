@@ -50,7 +50,7 @@ pub(super) fn capture(
 }
 
 #[derive(Debug, PartialEq, Eq)]
-struct Observation {
+pub(super) struct Observation {
     map: vvc::BlockMap,
     slices: Box<[SliceReferences]>,
 }
@@ -65,6 +65,19 @@ fn area(r: vvc::Rect) -> BlockRect {
 }
 
 impl Observation {
+    /// Bind to the same slice list and POC checked while capturing this CU.
+    pub(super) fn skip_luma(
+        &self,
+        (x, y): (u32, u32),
+    ) -> Option<(vvc::LumaSkip, analyzer_core::SubUnitId, FrameId)> {
+        let skip = self.map.skip_luma_at(x, y)?;
+        let slice = self.slices.get(skip.slice_index)?;
+        let reference = slice
+            .source(skip.list, usize::from(skip.motion.ref_idx))?
+            .frame_id()?;
+        Some((skip, slice.sub_unit_id, reference))
+    }
+
     fn bind(
         session: &AnalysisSession,
         id: FrameId,

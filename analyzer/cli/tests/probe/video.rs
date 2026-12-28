@@ -541,11 +541,11 @@ fn local_block_maps_distinguish_direct_references_from_sample_dependencies() {
             assert_eq!(video["motion_denominator"], 8);
             assert_eq!(video["coordinate_space"], "visible_luma");
             assert_eq!(video["trace_model"], "av2_inactive_bru_copy");
-            assert_eq!(video["trace"], "available");
-            assert_eq!(video["max_trace_depth"], 3);
         } else {
-            assert_eq!(video["trace"], "not_implemented");
+            assert_eq!(video["trace_model"], "vvc_unfiltered_uni_skip_luma");
         }
+        assert_eq!(video["trace"], "available");
+        assert_eq!(video["max_trace_depth"], 3);
         assert_eq!(video["verified_references"], "available");
         for operation in ["blocks", "motion"] {
             assert_eq!(video[operation], "available");
@@ -563,6 +563,203 @@ fn local_block_maps_distinguish_direct_references_from_sample_dependencies() {
             0,
         );
     }
+}
+
+#[cfg(feature = "deep-analysis")]
+#[test]
+fn vvc_trace_uses_the_skip_cus_exact_sixteenth_sample_motion() {
+    let file = "../../codec/vvc/tests/vtm-affine-prof.vvc";
+    let lock = report(&[
+        "video",
+        "trace",
+        file,
+        "--picture",
+        "1",
+        "--xy",
+        "12,104",
+        "--require-complete",
+    ]);
+    let node = &lock["data"]["graph"]["nodes"][0];
+    assert_eq!(node["address"]["picture"], 1);
+    assert_eq!(node["value"], 260);
+    assert_eq!(node["value"], lock["data"]["samples"]["y"]);
+    let op = &node["operations"][0];
+    assert_eq!(op["operation"], "vvc_skip");
+    assert_eq!(op["picture"], 0);
+    assert_eq!(op["poc"], 0);
+    assert_eq!(op["slice"], 0);
+    assert_eq!(op["list"], 0);
+    assert_eq!(op["slot"], 0);
+    assert_eq!(op["delta"], json!([-9, 75]));
+    assert_eq!(op["denominator"], 16);
+    assert_eq!(op["phase"], json!([7, 11]));
+    assert_eq!(op["interpolated"], 4152);
+    assert_eq!(op["fractional_bits"], 4);
+    let reads = op["edges"].as_array().unwrap();
+    assert_eq!(reads.len(), 64);
+    for (i, value) in [738, 596, 459, 366, 334, 372, 463, 579]
+        .into_iter()
+        .enumerate()
+    {
+        assert_eq!(reads[i]["at"], json!([8 + i, 105]));
+        assert_eq!(reads[i]["value"], value);
+    }
+    assert_eq!(reads[3]["role"]["fir"], json!([45, -1]));
+    assert_eq!(reads[63]["at"], json!([15, 112]));
+    let deeper = json_status(
+        &[
+            "video",
+            "trace",
+            file,
+            "--display",
+            "1",
+            "--xy",
+            "12,104",
+            "--depth",
+            "1",
+            "--require-complete",
+        ],
+        5,
+    );
+    let reads = deeper["data"]["graph"]["nodes"][0]["operations"][0]["edges"]
+        .as_array()
+        .unwrap();
+    assert_eq!(
+        reads.iter().filter(|r| r["link"] == "unverified").count(),
+        23
+    );
+    assert_eq!(
+        reads
+            .iter()
+            .filter(|r| r["link"] == "probe_limit_reached")
+            .count(),
+        41
+    );
+
+    for (input, picture, xy, component) in [
+        (file, "1", "12,104", "cb"),
+        (file, "1", "8,0", "y"),
+        (file, "1", "0,0", "y"),
+        (
+            "../../codec/vvc/tests/vtm-tmvp-sb-split.vvc",
+            "5",
+            "31,3",
+            "y",
+        ),
+        ("../../codec/vvc/tests/vtm-row-geo-b.vvc", "1", "72,40", "y"),
+        ("../../codec/vvc/tests/vtm-dbf-wpp.vvc", "1", "0,0", "y"),
+    ] {
+        probe(
+            &[
+                "video",
+                "trace",
+                input,
+                "--picture",
+                picture,
+                "--xy",
+                xy,
+                "--component",
+                component,
+            ],
+            4,
+        );
+    }
+}
+
+#[cfg(feature = "deep-analysis")]
+#[test]
+fn vvc_skip_trace_follows_each_actual_producer_until_the_depth_limit() {
+    let file = "../../codec/vvc/tests/vtm-skip-chain.vvc";
+    let trace = report(&[
+        "video",
+        "trace",
+        file,
+        "--display",
+        "4",
+        "--xy",
+        "63,63",
+        "--depth",
+        "3",
+        "--require-complete",
+    ]);
+    let nodes = trace["data"]["graph"]["nodes"].as_array().unwrap();
+    assert_eq!(nodes.len(), 4);
+    for (i, node) in nodes.iter().enumerate() {
+        assert_eq!(node["address"]["picture"], 4 - i);
+        assert_eq!(
+            node["address"]["stage"],
+            if i == 0 { "display" } else { "reference" }
+        );
+        assert_eq!(node["value"], 336);
+        let op = &node["operations"][0];
+        assert_eq!(op["picture"], 3 - i);
+        assert_eq!(op["poc"], 3 - i);
+        assert_eq!(op["delta"], json!([0, 0]));
+        assert_eq!(op["edges"].as_array().unwrap().len(), 1);
+        let read = &op["edges"][0];
+        assert_eq!(read["role"], "integer_sample");
+        assert_eq!(read["value"], 336);
+        if i < 3 {
+            assert_eq!(read["link"]["node"], i + 1);
+            assert_eq!(op["producer"], nodes[i + 1]["producer"]);
+            assert_eq!(op["record"], nodes[i + 1]["record"]);
+        } else {
+            assert_eq!(read["link"], "depth_limit_reached");
+        }
+    }
+}
+
+#[cfg(feature = "deep-analysis")]
+#[test]
+fn an_unverified_reference_hash_stops_at_the_first_affected_vvc_operation() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("skip.vvc");
+    let file = path.to_str().unwrap();
+    let input = include_bytes!("../../../../codec/vvc/tests/vtm-skip-chain.vvc");
+    // The five pictures carry the same MD5 for Y. Alter only one
+    // decoded-picture hash SEI. The samples in the actual DPB stay equal.
+    let digest = [
+        0x43, 0xdb, 0x33, 0x05, 0xf9, 0x12, 0xe9, 0x43, 0x87, 0xe8, 0x50, 0xc2, 0x06, 0xce, 0xa5,
+        0x81,
+    ];
+    let hashes = input
+        .windows(digest.len())
+        .enumerate()
+        .filter_map(|(i, w)| (w == digest).then_some(i))
+        .collect::<Vec<_>>();
+    assert_eq!(hashes.len(), 5);
+    let damage = |i: usize| {
+        let mut bytes = input.to_vec();
+        bytes[hashes[i]] ^= 1;
+        std::fs::write(&path, bytes).unwrap();
+    };
+    damage(3);
+    let pixel = report(&["video", "pixel", file, "--picture", "4", "--xy", "0,0"]);
+    assert_eq!(pixel["data"]["frame"]["picture_hash"]["status"], "verified");
+    assert_eq!(pixel["data"]["samples"]["y"], 336);
+    probe(
+        &["video", "trace", file, "--picture", "4", "--xy", "0,0"],
+        4,
+    );
+    damage(2);
+    let partial = json_status(
+        &[
+            "video",
+            "trace",
+            file,
+            "--picture",
+            "4",
+            "--xy",
+            "0,0",
+            "--depth",
+            "3",
+            "--require-complete",
+        ],
+        5,
+    );
+    let nodes = partial["data"]["graph"]["nodes"].as_array().unwrap();
+    assert_eq!(nodes.len(), 1);
+    assert_eq!(nodes[0]["operations"][0]["edges"][0]["link"], "unverified");
 }
 
 #[cfg(feature = "deep-analysis")]

@@ -49,10 +49,10 @@ pub(super) fn probe(
     let depth = q.depth.unwrap_or_default();
     if q.operation == Operation::Trace {
         report.selection["depth"] = depth.into();
-        if matches!(
-            analyzer_decode::playback().video_probes(s, target.record),
-            Some(analyzer_playback::VideoProbes::Av2Blocks)
-        ) {
+        use analyzer_playback::VideoProbes;
+        if let Some(model @ (VideoProbes::Av2Blocks | VideoProbes::CodingUnits)) =
+            analyzer_decode::playback().video_probes(s, target.record)
+        {
             use analyzer_playback::dependencies::{DependencyError, native};
             let picture = target
                 .picture
@@ -69,9 +69,16 @@ pub(super) fn probe(
                 s, request, frame, Limits { depth, ..Limits::default() },
                 analyzer_decode::native_samples, || false,
             ).map_err(|error| match error {
-                DependencyError::Region { reason: Link::Unverified, .. } => ProbeError::Unavailable(
-                    "AV2 trace requires a verified whole-picture inactive BRU copy without display grain"
-                ),
+                DependencyError::Region { reason: Link::Unverified, .. } =>
+                    ProbeError::Unavailable(if model == VideoProbes::Av2Blocks {
+                        "AV2 trace requires a verified whole-picture inactive BRU copy without display grain"
+                    } else {
+                        "VVC trace requires verified unfiltered, unweighted, unscaled single-list translational Skip luma"
+                    }),
+                DependencyError::Region { reason: Link::OutsideCrop, .. } =>
+                    ProbeError::Unavailable("a required reference sample lies outside the decoded crop"),
+                DependencyError::Region { reason: Link::InputMismatch, .. } =>
+                    ProbeError::Unavailable("the replayed sample or its source disagrees with the requested reconstruction"),
                 error => error.into(),
             })?;
             if graph

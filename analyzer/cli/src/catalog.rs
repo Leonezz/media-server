@@ -278,12 +278,13 @@ fn video_probes(_codec: &CodecKind, decode: Availability, candidates: bool) -> V
                 probes["block_model"] = block.into();
                 probes["motion_model"] = motion.into();
                 probes["motion_denominator"] = denominator.into();
-                if video.probes == VideoProbes::Av2Blocks {
-                    probes["trace_model"] = "av2_inactive_bru_copy".into();
-                    probes["max_trace_depth"] = analyzer_playback::dependencies::MAX_DEPTH.into();
+                probes["trace_model"] = if video.probes == VideoProbes::Av2Blocks {
+                    "av2_inactive_bru_copy"
                 } else {
-                    probes["trace"] = json!(Availability::NotImplemented);
+                    "vvc_unfiltered_uni_skip_luma"
                 }
+                .into();
+                probes["max_trace_depth"] = analyzer_playback::dependencies::MAX_DEPTH.into();
                 if !video.probes.supports_reference_scan() {
                     probes["verified_references"] = json!(Availability::NotImplemented);
                 }

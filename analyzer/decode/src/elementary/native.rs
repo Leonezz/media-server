@@ -18,6 +18,8 @@ use super::{
     Av2, Av2Render, DecodePurpose, FrameSyntax, PictureTarget, Selection, av2_references, replay,
 };
 
+mod vvc;
+
 /// A replay contains at most one dependency graph's worth of probes.
 pub fn native_samples(
     session: &AnalysisSession,
@@ -32,6 +34,8 @@ pub fn native_samples(
     let record = session.frame(target.record).ok_or(Link::MissingIndex)?;
     if record.codec == analyzer_inputs::codecs::AV2 {
         av2_samples(session, request, target, stop)
+    } else if record.codec == analyzer_inputs::codecs::VVC && request.component == Component::Y {
+        vvc::samples(session, request, target, stop)
     } else {
         Err(Link::Unverified)
     }

@@ -164,6 +164,94 @@ fn coded(ref_idx: u8, poc: i32, dx_16: i32, dy_16: i32) -> Translation {
 }
 
 #[test]
+fn skip_luma_replays_actual_table_27_taps_and_rejects_unproved_cus() {
+    // VTM 24.0 D_BLOCK_STATISTICS_ALL: the 4x16 CU at (12,104)
+    // is a regular skip. MotionBufL0 = (-9,75) in sixteenths. Using
+    // the displayed rounded MVL0 = (-2,19) in quarters is incorrect.
+    let data = include_bytes!("../vtm-affine-prof.vvc");
+    let pictures = alongside(data, BUDGET);
+    let map = pictures[1].block_map().unwrap();
+    let op = map.skip_luma_at(12, 104).unwrap();
+    assert_eq!((op.slice_index, op.list), (0, 0));
+    assert_eq!(op.motion, coded(0, 0, -9, 75));
+    let rows = pictures[0].rows(0).collect::<Vec<_>>();
+    let output = pictures[1].rows(0).collect::<Vec<_>>();
+    let mut first = Vec::new();
+    for y in 104..120 {
+        for x in 12..16 {
+            let sample = map
+                .skip_luma_at(x, y)
+                .unwrap()
+                .predict(|tap| {
+                    let (u, v) = tap.at;
+                    let value = rows[v as usize][u as usize];
+                    if (x, y) == (12, 104) {
+                        first.push((tap, value));
+                    }
+                    Some(value)
+                })
+                .unwrap();
+            assert_eq!(sample.phase, [7, 11]);
+            assert_eq!(sample.fractional_bits, 4);
+            assert_eq!(sample.value, output[y as usize][x as usize]);
+            if (x, y) == (12, 104) {
+                assert_eq!((sample.interpolated, sample.value), (4152, 260));
+            }
+        }
+    }
+    assert_eq!(first.len(), 64);
+    assert_eq!(first[0].0.at, (8, 105));
+    assert_eq!(first[63].0.at, (15, 112));
+    assert_eq!(first[3].0.weights, [45, -1]);
+    assert_eq!(
+        first[..8].iter().map(|(_, v)| *v).collect::<Vec<_>>(),
+        [738, 596, 459, 366, 334, 372, 463, 579]
+    );
+    assert!(op.predict(|_| None).is_none());
+    assert!(op.predict(|_| Some(1024)).is_none());
+    assert!(map.skip_luma_at(8, 0).is_none()); // affine
+    assert!(map.skip_luma_at(0, 0).is_none()); // non-skip
+    assert!(map.skip_luma_at(128, 0).is_none());
+    assert!(
+        pictures[0]
+            .block_map()
+            .unwrap()
+            .skip_luma_at(12, 104)
+            .is_none()
+    );
+}
+
+#[test]
+fn skip_chain_has_a_single_integer_read_and_each_picture_uses_its_predecessor() {
+    // VTM 24.0 encoder_lowdelay_P_vtm.cfg, 5 identical 64x64 YUV420p
+    // frames (84,103,177), QP 28, internal 10 bits, DPH MD5. Disabled
+    // SAO, ALF, CCALF, LMCS, deblocking, RPR, dual tree, MTS, SBT,
+    // weighted prediction, affine, PROF, SbTMVP and temporal filtering.
+    let data = include_bytes!("../vtm-skip-chain.vvc");
+    let pictures = alongside(data, BUDGET);
+    assert_eq!(pictures.len(), 5);
+    for (i, pair) in pictures.windows(2).enumerate() {
+        let map = pair[1].block_map().unwrap();
+        let skip = map.skip_luma_at(63, 63).unwrap();
+        assert_eq!(skip.motion, coded(0, i as i32, 0, 0));
+        let mut count = 0;
+        let result = skip
+            .predict(|tap| {
+                assert_eq!(tap.at, (63, 63));
+                count += 1;
+                Some(pair[0].rows(0).last().unwrap()[63])
+            })
+            .unwrap();
+        assert_eq!(count, 1);
+        assert_eq!(
+            (result.phase, result.interpolated, result.value),
+            ([0, 0], 5376, 336)
+        );
+        assert_eq!(result.value, pair[1].rows(0).last().unwrap()[63]);
+    }
+}
+
+#[test]
 fn affine_cells_match_vtm_before_prof_and_keep_the_original_cu() {
     // Synthetic 128×128 sinusoids with a 5% zoom and rotation. VTM 24.0
     // encoder_lowdelay_P_vtm.cfg, QP 28, PROF, no SbTMVP, RPR, MTS, SBT,
