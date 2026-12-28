@@ -20,7 +20,8 @@ use crate::{
     cli::PaceMode,
     errors::{ClientError, ClientResult},
     pipeline::{
-        MediaSourceHandle, SingleTrack, SourceReport, join_result, sources::pacing::LoopPacer,
+        MediaSourceHandle, SingleTrack, SourceReport, join_result,
+        sources::pacing::{LoopPacer, shift_frame_timestamp},
     },
 };
 
@@ -181,7 +182,49 @@ fn selected_single_track<R: Read + Seek>(demux: &Mp4Demuxer<R>) -> Option<Single
         .then_some(track)
 }
 
-type Frames = mpsc::Sender<(usize, MediaFrame)>;
+type Frames = mpsc::Sender<MediaFrame>;
+
+/// Derive the repeat interval from the selected samples. A global mvhd
+/// can include unselected tracks, and the last TU need not display last.
+#[derive(Default)]
+struct LoopSpan {
+    first_ns: Option<u64>,
+    end_ns: u64,
+}
+
+impl LoopSpan {
+    fn observe(&mut self, frame: &MediaFrame) -> ClientResult<()> {
+        let duration = match frame {
+            MediaFrame::Video { frame_info, .. } => frame_info.timestamp.decode_duration_ns(),
+            MediaFrame::Audio { frame_info, .. } => frame_info.duration_nano,
+            _ => return Ok(()),
+        };
+        let dts = frame.get_decode_timestamp_ns();
+        let pts = frame.get_presentation_timestamp_ns();
+        let end = dts
+            .max(pts)
+            .checked_add(duration.map_or(33_333_333, |d| d.get()))
+            .ok_or_else(loop_clock_error)?;
+        self.first_ns = Some(self.first_ns.map_or(dts.min(pts), |t| t.min(dts).min(pts)));
+        self.end_ns = self.end_ns.max(end);
+        Ok(())
+    }
+
+    fn next_offset(&self, offset: u64) -> ClientResult<u64> {
+        let start = self.first_ns.ok_or_else(loop_clock_error)?;
+        let next = offset
+            .checked_add(self.end_ns - start)
+            .ok_or_else(loop_clock_error)?;
+        self.end_ns.checked_add(next).ok_or_else(loop_clock_error)?;
+        Ok(next)
+    }
+}
+
+fn loop_clock_error() -> ClientError {
+    ClientError::InvalidArgument(
+        "MP4 loop requires a nonempty media interval within the timestamp range".into(),
+    )
+}
 
 fn read_file(
     mut demux: Mp4Demuxer<BufReader<File>>,
@@ -190,6 +233,8 @@ fn read_file(
     stop: CancellationToken,
 ) -> ClientResult<ReadSummary> {
     let mut pass = 0usize;
+    let mut span = LoopSpan::default();
+    let mut offset_ns = 0;
     let mut summary = ReadSummary {
         info: demux.file_info().clone(),
         bytes_received: demux.file_len(),
@@ -202,13 +247,18 @@ fn read_file(
             if pass == 0 {
                 yams_diagnostics::log_samples!(diagnostics);
             }
-            let Some(frame) = next.ctx(ClientError::Mp4Input, |err| {
+            let Some(mut frame) = next.ctx(ClientError::Mp4Input, |err| {
                 frame!("mp4.read_frame", stdin = false, pass).with_reason(err.diagnostic())
             })?
             else {
                 break;
             };
-            if frames.blocking_send((pass, frame)).is_err() {
+            if loop_input && pass == 0 {
+                span.observe(&frame)?;
+            } else if offset_ns != 0 {
+                shift_frame_timestamp(&mut frame, offset_ns);
+            }
+            if frames.blocking_send(frame).is_err() {
                 // The first fragment may have resolved the MPEG audio layer
                 // even if the consumer stopped during this sample.
                 if pass == 0 {
@@ -225,6 +275,7 @@ fn read_file(
         if !loop_input || stop.is_cancelled() {
             return Ok(summary);
         }
+        offset_ns = span.next_offset(offset_ns)?;
         demux.rewind().ctx(ClientError::Mp4Input, |err| {
             frame!("mp4.rewind", pass).with_reason(err.diagnostic())
         })?;
@@ -256,7 +307,7 @@ fn read_stream(
         else {
             break;
         };
-        if frames.blocking_send((0, frame)).is_err() {
+        if frames.blocking_send(frame).is_err() {
             break;
         }
     }
@@ -281,16 +332,13 @@ fn spawn_reader(
         let (raw_tx, mut raw_rx) = mpsc::channel(32);
         let reader_cancel = cancel.clone();
         let reader = tokio::task::spawn_blocking(move || read(raw_tx, reader_cancel));
-        let mut pass = 0;
-        while let Some((index, frame)) = tokio::select! {
+        // The reader supplies one continuous timeline. Keep one wall-clock
+        // anchor so the final sample of each pass is paced too.
+        while let Some(frame) = tokio::select! {
             biased;
             _ = cancel.cancelled() => None,
             recv = raw_rx.recv() => recv,
         } {
-            if index > pass {
-                pacer.start_next_loop(33_333_333);
-                pass = index;
-            }
             if !pacer.send(frame, pace, &cancel, &tx).await {
                 break;
             }
@@ -322,6 +370,119 @@ mod tests {
     use super::*;
     use mp4_adapter::errors::Mp4AdapterError;
     use yams_diagnostics::find_source;
+
+    fn av2_key(dts_ns: u64, pts_ns: u64, duration_ns: u64) -> MediaFrame {
+        use codec_common::{
+            FrameType, MediaFrameTimestamp,
+            video::{VideoCodecCommon, VideoFrameInfo, reader::parse_to_nal_units},
+        };
+        let svt = include_bytes!("../../../../analyzer/inputs/tests/svt-av2.ivf");
+        MediaFrame::Video {
+            frame_info: VideoFrameInfo::new(
+                VideoCodecCommon::AV2,
+                FrameType::KeyFrame,
+                MediaFrameTimestamp::new(pts_ns, dts_ns)
+                    .with_decode_duration_ns(std::num::NonZeroU64::new(duration_ns)),
+            ),
+            payload: parse_to_nal_units(&svt[44..286], VideoCodecCommon::AV2, None).unwrap(),
+        }
+    }
+
+    #[test]
+    fn loop_interval_covers_decode_and_display_without_counting_the_origin_twice() {
+        let mut span = LoopSpan::default();
+        assert!(span.next_offset(0).is_err());
+        for (dts, pts, duration) in [(200, 200, 40), (240, 280, 40), (280, 240, 10)] {
+            span.observe(&av2_key(dts, pts, duration)).unwrap();
+        }
+        assert_eq!(span.next_offset(0).unwrap(), 120);
+        assert_eq!(span.next_offset(120).unwrap(), 240);
+        assert!(span.next_offset(u64::MAX - 120).is_err());
+        assert!(span.observe(&av2_key(u64::MAX, 0, 1)).is_err());
+    }
+
+    #[tokio::test]
+    async fn one_sample_mp4_loop_paces_the_tail_and_cancels_while_waiting_or_full() {
+        use codec_common::video::{VideoConfig, VideoFrameUnit};
+        use mp4_adapter::mux::Mp4Muxer;
+        use tokio::time::{Duration, timeout};
+
+        const PERIOD: u64 = 60_000_000_000;
+        let key = av2_key(0, 0, PERIOD);
+        let MediaFrame::Video {
+            payload: VideoFrameUnit::Av2 { unit },
+            ..
+        } = &key
+        else {
+            unreachable!()
+        };
+        let file = tempfile::NamedTempFile::new().unwrap();
+        let mut mux = Mp4Muxer::new(file.reopen().unwrap());
+        mux.write_frame(&MediaFrame::VideoConfig {
+            timestamp_nano: 0,
+            config: Box::new(VideoConfig::from(unit.config().unwrap().clone())),
+            layer_id: None,
+        })
+        .unwrap();
+        mux.write_frame(&key).unwrap();
+        mux.finish().unwrap();
+
+        for pace in [PaceMode::Realtime, PaceMode::Asap] {
+            let stop = CancellationToken::new();
+            let mut src = spawn_mp4_source(
+                Mp4SourceConfig {
+                    input: file.path().display().to_string(),
+                    loop_input: true,
+                    pace,
+                    video_track_id: None,
+                    audio_track_id: None,
+                    cenc_keys: Default::default(),
+                    include_subtitles: false,
+                },
+                stop.clone(),
+            )
+            .unwrap();
+            let mut accepted = 0;
+            timeout(Duration::from_secs(3), async {
+                while accepted < if pace == PaceMode::Asap { 3 } else { 1 } {
+                    if let MediaFrame::Video { frame_info, .. } = src.rx.recv().await.unwrap() {
+                        assert_eq!(frame_info.timestamp.dts(), accepted * PERIOD);
+                        assert_eq!(
+                            frame_info.timestamp.decode_duration_ns().unwrap().get(),
+                            PERIOD
+                        );
+                        accepted += 1;
+                    }
+                }
+                if pace == PaceMode::Realtime {
+                    // The repeated configuration can be sent immediately.
+                    // Its dependent sample is not due for another minute.
+                    while !matches!(src.rx.recv().await.unwrap(), MediaFrame::VideoConfig { .. }) {}
+                    assert!(
+                        timeout(Duration::from_millis(20), src.rx.recv())
+                            .await
+                            .is_err()
+                    );
+                } else {
+                    while src.rx.capacity() != 0 {
+                        tokio::task::yield_now().await;
+                    }
+                }
+            })
+            .await
+            .unwrap();
+            stop.cancel();
+            let report = timeout(Duration::from_secs(3), src.task)
+                .await
+                .unwrap()
+                .unwrap()
+                .unwrap();
+            while let Some(frame) = src.rx.recv().await {
+                accepted += u64::from(matches!(frame, MediaFrame::Video { .. }));
+            }
+            assert_eq!(report.frames_emitted, accepted);
+        }
+    }
 
     fn stale_ac3_bitrate(fragmented: bool) -> Vec<u8> {
         use codec_common::{
@@ -428,13 +589,10 @@ mod tests {
             CancellationToken::new(),
             |frames, _| {
                 frames
-                    .blocking_send((
-                        0,
-                        MediaFrame::Metadata {
-                            timestamp_nano: 0,
-                            metadata: Default::default(),
-                        },
-                    ))
+                    .blocking_send(MediaFrame::Metadata {
+                        timestamp_nano: 0,
+                        metadata: Default::default(),
+                    })
                     .unwrap();
                 drop(frames);
                 panic!("PRIVATE_READER_PANIC");
