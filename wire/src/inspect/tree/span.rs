@@ -158,6 +158,8 @@ pub enum BitCoding {
     BytesBe(u8),
     BytesLe(u8),
     Unary,
+    /// At most this many one bits. Only shorter words have a zero terminator.
+    TruncatedUnary(u32),
     SignedRice(u8),
     Ue,
     Se,
@@ -185,6 +187,7 @@ impl fmt::Display for BitCoding {
             Self::BytesBe(n) => write!(f, "u{}be", u16::from(*n) * 8),
             Self::BytesLe(n) => write!(f, "u{}le", u16::from(*n) * 8),
             Self::Unary => f.write_str("unary"),
+            Self::TruncatedUnary(max) => write!(f, "truncated_unary({max})"),
             Self::SignedRice(k) => write!(f, "signed_rice({k})"),
             Self::Ue => f.write_str("ue(v)"),
             Self::Se => f.write_str("se(v)"),

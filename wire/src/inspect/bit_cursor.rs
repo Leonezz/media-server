@@ -66,6 +66,11 @@ pub trait BitCursor: BitRead {
     }
 
     #[inline]
+    fn truncated_unary(&mut self, _field: FieldSpec, max: u32) -> WireCodecResult<u32> {
+        self.read_truncated_unary(max)
+    }
+
+    #[inline]
     fn signed_rice(&mut self, _field: FieldSpec, parameter: u8) -> WireCodecResult<i32> {
         self.read_signed_rice(parameter)
     }
@@ -221,8 +226,33 @@ pub trait BitCursor: BitRead {
         E: fmt::Display,
         F: Fn(&mut Self, u32, &mut A) -> Result<(), E>,
     {
+        self.table_rows_with_state(scope, indices, (), out, |c, index, (), out| {
+            read(c, index, out)
+        })
+    }
+
+    /// Read rows whose syntax depends on earlier rows. Keep the small
+    /// decoding history separate from the append-only result. A byte probe
+    /// or diagnostic replay starts with a copy of the history at its own
+    /// entry point and cannot advance the real reader's state.
+    #[inline]
+    fn table_rows_with_state<Sc, H, A, E, F>(
+        &mut self,
+        scope: Sc,
+        indices: std::ops::Range<u32>,
+        mut history: H,
+        out: &mut A,
+        read: F,
+    ) -> Result<(), E>
+    where
+        Sc: ScopeTarget,
+        H: Copy,
+        A: Default,
+        E: fmt::Display,
+        F: Fn(&mut Self, u32, &mut H, &mut A) -> Result<(), E>,
+    {
         for index in indices {
-            self.scope_indexed(scope, index, |c| read(c, index, out))?;
+            self.scope_indexed(scope, index, |c| read(c, index, &mut history, out))?;
         }
         Ok(())
     }

@@ -957,6 +957,55 @@ mod tests {
     }
 
     #[test]
+    fn truncated_unary_has_no_terminator_at_the_maximum() {
+        // 0 | 10 | 110 | nine ones | 1
+        let bytes = Bytes::from_static(&[0x5b, 0xff]);
+        let f = IntegerCodes::F;
+        fn read(b: &mut impl BitCursor) -> crate::WireCodecResult<bool> {
+            let f = IntegerCodes::F;
+            for expected in [0, 1, 2, 9] {
+                assert_eq!(b.truncated_unary(f.quotient, 9)?, expected);
+            }
+            b.bit(f.residual)
+        }
+        let mut plain = OwnedMsbBitReader::new(bytes.clone());
+        assert_eq!(plain.truncated_unary(f.quotient, 0).unwrap(), 0);
+        assert!(read(&mut plain).unwrap());
+        assert_eq!(plain.remaining_bits(), 0);
+        let mut c = InspectByteReader::new_root(IntegerCodes::SCHEMA.root, bytes);
+        let parsed = c.msb_fields::<2, _, _, WireCodecError, _>(f.codes, read);
+        let report = c.finish(parsed);
+        assert!(report.parsed.unwrap());
+        let words: Vec<_> = report
+            .tree
+            .nodes
+            .iter()
+            .filter(|n| n.coding == BitCoding::TruncatedUnary(9))
+            .collect();
+        assert_eq!(words.len(), 4);
+        assert_eq!(words[3].span.start, BitPos::new(0, 6));
+        assert_eq!(words[3].span.end, BitPos::new(1, 7));
+        assert_eq!(words[3].value, SyntaxValue::UInt(9));
+        assert_eq!(
+            report.tree.node_at_bit(BitPos::new(1, 6)),
+            BitHit::Node(words[3].id)
+        );
+        let bytes = Bytes::from_static(&[0xff]);
+        let mut plain = OwnedMsbBitReader::new(bytes.clone());
+        assert!(plain.truncated_unary(f.quotient, 9).is_err());
+        assert_eq!(plain.remaining_bits(), 0);
+        let mut c = InspectByteReader::new_root(IntegerCodes::SCHEMA.root, bytes);
+        let parsed = c.msb_fields::<1, _, _, WireCodecError, _>(f.codes, |b| {
+            b.truncated_unary(f.quotient, 9)
+        });
+        let report = c.finish(parsed);
+        assert!(report.parsed.is_err());
+        let failed = report.tree.find_by_path("codes.quotient").unwrap();
+        assert_eq!(failed.status, NodeStatus::Truncated);
+        assert_eq!(failed.span.byte_range(), 0..1);
+    }
+
+    #[test]
     fn unary_and_signed_rice_keep_the_exact_codeword_spans() {
         // First five bits are 00001. The following codeword 00001110
         // is +19 with k=3 (RFC 9639 §9.2.7.2). A final 010 codes +1 at k=1.
@@ -1503,6 +1552,92 @@ mod tests {
             tree.node_at_bit(BitPos::from_byte(10)),
             BitHit::Node(bad.id)
         );
+    }
+
+    #[test]
+    fn adaptive_bit_tables_replay_history_for_byte_probes_and_hidden_failures() {
+        // Each value sets the next width. The final four bits are either
+        // 1010 (valid) or 1111 (reserved). Row 9 straddles bytes 2 and 3.
+        fn read(c: &mut impl ByteCursor, out: &mut Vec<u8>) -> crate::WireCodecResult<()> {
+            c.msb_bits(SubScopeTest::F.bits, c.remaining(), |b| {
+                b.table_rows_with_state(
+                    DemoTable::F.entries,
+                    0..12,
+                    1u32,
+                    out,
+                    |b, _, width, values| {
+                        let v = b.u8_bits(DemoTableEntry::F.id, *width)?;
+                        *width = u32::from(v % 4) + 1;
+                        if v == 15 {
+                            return Err(b.field_error(
+                                DemoTableEntry::F.id,
+                                WireCodecError::InvalidData("row"),
+                            ));
+                        }
+                        values.push(v);
+                        Ok(())
+                    },
+                )
+            })
+        }
+        let options = InspectOptions::default().with_table_inline_limit(2);
+        let valid = Bytes::from_static(&[0xcf, 0x67, 0xd3, 0x3a]);
+        let invalid = Bytes::from_static(&[0xcf, 0x67, 0xd3, 0x3f]);
+        for (data, failed) in [
+            (valid.clone(), None),
+            (invalid, Some((11, NodeStatus::Invalid, BitPos::new(3, 4)))),
+            (
+                valid.slice(..3),
+                Some((9, NodeStatus::Truncated, BitPos::new(2, 7))),
+            ),
+        ] {
+            let mut plain = ByteReader::new(data.clone());
+            let mut expected = Vec::new();
+            let result = read(&mut plain, &mut expected);
+            assert_eq!(result.is_err(), failed.is_some());
+            let values = [1, 2, 3, 13, 2, 3, 14, 4, 1, 2, 3, 10];
+            assert_eq!(
+                expected,
+                &values[..failed.map_or(values.len(), |(row, _, _)| row)]
+            );
+            for offset in [None, Some(1), Some(3)] {
+                let opts = match offset {
+                    Some(byte) => options
+                        .clone()
+                        .with_table_selection(TableSelection::from_byte(byte, 2)),
+                    None => options.clone(),
+                };
+                let mut c = InspectByteReader::new_root_with_options(
+                    DemoTable::SCHEMA.root,
+                    data.clone(),
+                    opts,
+                );
+                let mut actual = Vec::new();
+                let parsed = read(&mut c, &mut actual);
+                let (report, tail) = c.finish_prefix(parsed);
+                assert_eq!(tail.len(), plain.remaining());
+                assert_eq!(actual, expected);
+                assert_eq!(report.parsed.is_err(), failed.is_some());
+                if let Some((index, status, start)) = failed {
+                    let node = report
+                        .tree
+                        .find_by_path(&format!("bits.entries[{index}].id"))
+                        .unwrap();
+                    assert_eq!(node.status, status);
+                    assert_eq!(node.span.start, start);
+                    assert_eq!(node.span.end, BitPos::from_byte(data.len()));
+                    assert_eq!(report.tree.diagnostics[0].node_id, node.id);
+                } else if offset == Some(3) {
+                    let node = report.tree.find_by_path("bits.entries[9].id").unwrap();
+                    assert_eq!(node.span.start, BitPos::new(2, 7));
+                    assert_eq!(node.span.end, BitPos::new(3, 1));
+                    assert_eq!(
+                        report.tree.node_at_bit(BitPos::new(3, 0)),
+                        BitHit::Node(node.id)
+                    );
+                }
+            }
+        }
     }
 
     #[test]

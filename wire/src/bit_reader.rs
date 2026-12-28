@@ -116,6 +116,16 @@ pub trait BitRead {
         Ok(count)
     }
 
+    /// Truncated unary: count ones up to the first zero or the supplied
+    /// maximum. At the maximum there is no terminator to consume.
+    fn read_truncated_unary(&mut self, max: u32) -> WireCodecResult<u32> {
+        let mut count = 0;
+        while count < max && self.read_bit()? {
+            count += 1;
+        }
+        Ok(count)
+    }
+
     /// Signed 32-bit Rice code with an unsigned unary quotient and a
     /// fixed-width remainder, folded as 0, -1, 1, -2, 2, ... (RFC 9639 §9.2.7.2).
     /// A format may further restrict the range of the decoded integer.
