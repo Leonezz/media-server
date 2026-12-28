@@ -198,24 +198,23 @@ pub(super) fn coded_leaf(
     tus: &LeafCuResidual,
     sampler: &Sampler<'_>,
 ) -> Result<Option<DeblockCu>> {
+    let max = max_tb_size(walker);
+    let sps = walker.sps();
+    let intra_slice = walker.slice_header().sh_slice_type == SliceType::I;
     let tiled = walker
         .pps()
         .partition
         .as_ref()
-        .is_some_and(|p| p.num_tiles_in_pic > 1);
+        .is_some_and(|p| p.num_tiles_in_pic > 1)
+        && (max == 32 || sps.sps_chroma_format_idc == crate::VvcChromaFormat::Yuv420 as u8);
     let intra = if !tiled {
         IntraGrid::Disabled
-    } else if walker.slice_header().sh_slice_type == SliceType::I
-        && walker
-            .sps()
-            .partition_constraints
-            .qtbtt_dual_tree_intra_flag
-    {
+    } else if intra_slice && sps.partition_constraints.qtbtt_dual_tree_intra_flag {
         IntraGrid::Dual
     } else {
         IntraGrid::Joint
     };
-    let Some(layout) = Layout::derive(cu, tus, max_tb_size(walker), intra)? else {
+    let Some(layout) = Layout::derive(cu, tus, max, intra)? else {
         return Ok(None);
     };
     let (_, qp_y) =

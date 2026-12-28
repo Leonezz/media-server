@@ -20,7 +20,7 @@ use crate::{
     access::CodedPicture,
     decode::{
         CHROMA_EDGE, DecodeError, MAX_LUMA_SAMPLES, RowSyntax, backend, check_rows, chroma_bdpcm,
-        deblocking, may_need_chroma_proof,
+        deblocking, large_intra_tree, may_need_chroma_proof,
         recovery::{Rows, decode_ctu},
         requires_inter_mts_check,
         rpr::{Projection, Sampler, TransformUnit, max_tb_size},
@@ -29,17 +29,18 @@ use crate::{
     output::{VvcReferenceSource, VvcSliceReferences},
 };
 
-// §§7.3.11.9 and 8.4.5.1 (245)–(250). For a 32-sample
-// transform limit the native intra entry checks against 64. Feed it
-// the decoded TBs in recursion order so each successive prediction
-// sees its reconstructed neighbours. The original CU stays intact for
-// motion, edge validation and block evidence.
+// §§7.3.11.9 and 8.4.5.1 (245)–(250). For MaxTbSizeY 32 the
+// native intra entry checks against 64. For 64 it recurses without
+// marking prior transform blocks available until the entire CU returns.
+// Feed the public entry one TB at a time in syntax order. The original
+// CU stays intact for motion, edge validation and block evidence.
 fn intra_tiles(
     walker: &mut CtuWalker<'_, '_>,
     cu: &CtuCu,
     info: &LeafCuInfo,
     residual: &LeafCuResidual,
     frame: &mut PictureBuffer,
+    mut deblocking: Option<&mut ChromaDeblocking>,
 ) -> std::result::Result<(), DecodeError> {
     let global_dual = walker.slice_header().sh_slice_type == SliceType::I
         && walker
@@ -55,7 +56,7 @@ fn intra_tiles(
         || info.intra_bdpcm_luma
         || info.intra_bdpcm_chroma
     {
-        return Err(DecodeError::Unsupported("32-sample intra transform tree"));
+        return Err(DecodeError::Unsupported("intra transform tree"));
     }
     let rect = Rect {
         x: cu.cu.x,
@@ -88,6 +89,11 @@ fn intra_tiles(
         levels.luma_levels.clone_from(&tu.luma_levels);
         levels.cb_levels.clone_from(&tu.cb_levels);
         levels.cr_levels.clone_from(&tu.cr_levels);
+        // The filter sees a separate luma rectangle per dispatch, even
+        // when another CU in this picture uses chroma BDPCM.
+        if let Some(filter) = &mut deblocking {
+            filter.record(dispatch.tree, dispatch.intra_bdpcm_chroma)?;
+        }
         walker
             .reconstruct_leaf_cu(&local, &dispatch, &levels, frame)
             .map_err(backend)?;
@@ -255,6 +261,7 @@ pub(in crate::decode) struct Capture {
     bdof: bool,
     deblocking: Option<ChromaDeblocking>,
     inter_mts: bool,
+    large_intra: bool,
     edges: Option<TileEdges>,
     subblocks: SubblockEdges,
     crossing_sao: Option<SaoPicture>,
@@ -281,6 +288,15 @@ impl Capture {
             && !walker.slice_header().sh_deblocking_filter_disabled_flag)
             .then(ChromaDeblocking::default);
         let layout = walker.layout();
+        let large_intra = traversal.is_ok()
+            && (rows == RowSyntax::Subsets
+                || (au.slices().len() == 1 && au.config().picture().tile_count() == 1))
+            && large_intra_tree(au.config())
+            && !(walker.slice_header().sh_slice_type == SliceType::I
+                && walker
+                    .sps()
+                    .partition_constraints
+                    .qtbtt_dual_tree_intra_flag);
         let map = match budget {
             None => Err(BlockMapError::Disabled),
             Some(0) => Err(BlockMapError::BudgetExceeded),
@@ -326,6 +342,7 @@ impl Capture {
                 && au.picture_header().ph_bdof_disabled_flag != Some(true),
             deblocking,
             inter_mts,
+            large_intra,
             crossing_sao: (crossing && (sh.sh_sao_luma_used_flag || sh.sh_sao_chroma_used_flag))
                 .then(|| {
                     SaoPicture::empty(layout.pic_width_in_ctbs_y, layout.pic_height_in_ctbs_y)
@@ -337,7 +354,11 @@ impl Capture {
     }
 
     pub(in crate::decode) fn walks_cus(&self, resampling: bool) -> bool {
-        self.inter_mts || self.deblocking.is_some() || self.map.is_ok() || resampling
+        self.inter_mts
+            || self.large_intra
+            || self.deblocking.is_some()
+            || self.map.is_ok()
+            || resampling
     }
 
     // The native slice dispatcher has no public leaf callback. When
@@ -466,9 +487,16 @@ impl Capture {
                 let mut reconstruct = |dispatch: &LeafCuInfo, frame: &mut PictureBuffer| {
                     if dispatch.pred_mode == CuPredMode::Intra
                         && !residual.inter_tus.is_empty()
-                        && max_tb_size(walker) == 32
+                        && (max_tb_size(walker) == 32 || self.large_intra)
                     {
-                        intra_tiles(walker, cu, dispatch, residual, frame)
+                        intra_tiles(
+                            walker,
+                            cu,
+                            dispatch,
+                            residual,
+                            frame,
+                            self.deblocking.as_mut(),
+                        )
                     } else if let Some(deblocking) = &mut self.deblocking {
                         deblocking.reconstruct(walker, cu, dispatch, residual, frame)
                     } else {

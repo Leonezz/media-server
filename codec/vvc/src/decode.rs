@@ -454,6 +454,18 @@ fn tiled_transforms(config: &VvcConfig) -> bool {
     config.sequence().sps_max_luma_transform_size_64_flag == Some(false)
 }
 
+// §§7.3.11.3, 7.3.11.9. Joint-tree CUs may span four 64x64
+// transform blocks. Even a dual-tree I picture may be followed by
+// a P or B slice using an intra CU of that size.
+fn large_intra_tree(config: &VvcConfig) -> bool {
+    let sps = config.sequence();
+    row_tools_supported(config)
+        && sps.prefix.sps_chroma_format_idc == VvcChromaFormat::Yuv420
+        && sps.prefix.sps_log2_ctu_size_minus5 == 2
+        && sps.sps_max_luma_transform_size_64_flag == Some(true)
+        && sps.sps_act_enabled_flag != Some(true)
+}
+
 fn row_tools_supported(config: &VvcConfig) -> bool {
     config.is_independent_layer() && !config.sequence().sps_palette_enabled_flag
 }
@@ -646,7 +658,8 @@ impl DecodePath {
                 // §7.4.3.5 permits a later PPS to split either an
                 // implicit or an explicit tile without resetting the DPB.
                 // Keep the CABAC owner even for the initial single subset.
-                || (au.config().picture().tile_count() == 1 && native_row_layout(au.config()))
+                || (au.config().picture().tile_count() == 1
+                    && (native_row_layout(au.config()) || large_intra_tree(au.config())))
                 || parallel_sbtmvp(au.config())
                 || au.slices().len() > 1
                 || chroma_bdpcm(au.config())

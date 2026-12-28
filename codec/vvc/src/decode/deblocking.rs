@@ -245,7 +245,7 @@ pub(super) fn columns(config: &VvcConfig, kind: VvcSliceType) -> Option<FilterPl
     let tiled = super::tiled_transforms(config);
     let isp = sps.sps_isp_enabled_flag;
     if (kind != VvcSliceType::I && sps.sps_sbt_enabled_flag)
-        || (ctu > 64 && !dual)
+        || (ctu > 64 && !dual && (kind != VvcSliceType::I || format != VvcChromaFormat::Yuv420))
         || ((tiled || isp) && (kind != VvcSliceType::I || format != VvcChromaFormat::Yuv420))
         || config.picture().tile_count() != width.div_ceil(ctu)
     {

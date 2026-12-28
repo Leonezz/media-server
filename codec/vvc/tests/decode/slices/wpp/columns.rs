@@ -756,3 +756,65 @@ fn isp_storage_is_bounded_even_when_no_split_is_used() {
         Err(BlockMapError::Unsupported("tile or slice partitions"))
     );
 }
+
+#[test]
+fn large_joint_intra_cus_keep_their_real_transform_boundaries_across_columns() {
+    // VTM 24.0 640x1536, CTU 128, five one-tile WPP slices. The
+    // first CU has coded residuals in all four 64x64 luma transforms.
+    // With MaxTbSizeY 32 the same CU uses sixteen transforms.
+    let tb64 = include_bytes!("../../../vtm-wpp-slices-rolling-joint128-p.vvc");
+    let tb32 = include_bytes!("../../../vtm-wpp-slices-rolling-joint128-tb32.vvc");
+    for (bytes, max64, count, full, hash) in [
+        (
+            &tb64[..],
+            true,
+            201,
+            13,
+            "a202e5e8a841afb7f3e30184997a7cb7a13a60c4483af336d96748f0cf538e6d",
+        ),
+        (
+            &tb32[..],
+            false,
+            321,
+            8,
+            "51bf648be321a001cf06a09d38cd4b598db06b97cad0311eb5182c92b2405364",
+        ),
+    ] {
+        let frames = assemble(bytes);
+        assert_eq!(
+            frames[0]
+                .config()
+                .sequence()
+                .sps_max_luma_transform_size_64_flag,
+            Some(max64)
+        );
+        let pictures = alongside(bytes, 2 * BUDGET);
+        assert_eq!(native_sha256(&pictures[0]), hash);
+        let map = pictures[0].block_map().unwrap();
+        assert_eq!(map.units().len(), count);
+        assert_eq!(
+            map.units()
+                .iter()
+                .filter(|u| (u.rect.width, u.rect.height) == (128, 128))
+                .count(),
+            full
+        );
+        assert!(std::ptr::eq(
+            map.at(0, 0).unwrap(),
+            map.at(127, 127).unwrap()
+        ));
+        if max64 {
+            assert_eq!(
+                native_sha256(&pictures[1]),
+                "cb75410d9bd3adcaa65eb6fd1c4cbabbb5b3b80ba1a64fdaead664c4dfc49dc3"
+            );
+        }
+    }
+    check_termination(
+        tb64,
+        0,
+        928,
+        "VVC slice 3, CABAC subset 7 at slice data RBSP byte 133, local CTU row 7",
+        "byte_alignment_bit_equal_to_zero",
+    );
+}

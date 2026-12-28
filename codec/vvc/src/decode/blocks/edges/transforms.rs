@@ -57,7 +57,7 @@ impl Layout {
             (CuPredMode::Intra, tree)
                 if intra.includes(tree)
                     && oversized
-                    && max == 32
+                    && (max == 32 || (max == 64 && tree == TreeType::SingleTree))
                     && !residual.inter_tus.is_empty() => {}
             (CuPredMode::Inter, TreeType::SingleTree) => {}
             _ => return Ok(None),

@@ -65,7 +65,7 @@ impl ProjectedTiles {
             .as_mut()
             .ok_or(DecodeError::InconsistentPicture)?;
         let count = if let Some(map) = cu.tu64 {
-            if !cu.intra || map.tile() != 32 || tus.is_empty() {
+            if !cu.intra || !matches!(map.tile(), 32 | 64) || tus.is_empty() {
                 return Err(DecodeError::InconsistentPicture);
             }
             tus.len()

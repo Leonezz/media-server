@@ -1530,6 +1530,113 @@ fn multi_row_qp_and_prediction_state_match_vtm() {
     );
 }
 
+// VTM 24.0 low-delay, 512x384 10-bit 4:2:0, LCTUFast=0. Steps
+// at every 64-sample boundary produce nonzero residuals on all
+// planes. The second TB depends on the first TB of the same CU.
+#[test]
+fn large_intra_predictions_see_previous_transforms_in_i_p_and_b_slices() {
+    for (bytes, count, trace, last_hash) in [
+        (
+            &include_bytes!("../vtm-large-intra-p.vvc")[..],
+            3,
+            "bd62a91c411b966718d21c6f7d131d2802d7425d9bea73a33d9dd09927c7950e",
+            "7fb7c6d305d331e51b3e65aacd1b642e86d04660605ff8a6edc386201f4df9d1",
+        ),
+        (
+            &include_bytes!("../vtm-wpp-large-intra-b.vvc")[..],
+            5,
+            "034b55cf8dbd441ad2c417e19fb8a936bd650b4263106a4666fe7641401c0eef",
+            "e8e845b7c7057fe4331c22b8ee31c984d1622015adbf8f8eb075aa420f66f4be",
+        ),
+        (
+            &include_bytes!("../vtm-tiles-large-intra-p.vvc")[..],
+            2,
+            "dad03cec4c4a51785255e1b115078d02ef4582f4c95f28e4b3e45dd07729305e",
+            "92c211a01f679ccda5879d5ab218fef1e766aeab4309a86b834805f415c1b696",
+        ),
+    ] {
+        let pictures = alongside(bytes, BUDGET);
+        assert_eq!(pictures.len(), count);
+        assert_eq!(trace_digest(&pictures, true), trace);
+        assert_eq!(native_sha256(pictures.last().unwrap()), last_hash);
+        for (i, &(x, y, qp)) in [(0, 0, 29), (256, 128, 36)].iter().enumerate() {
+            let Some(pic) = pictures.get(2 * i) else {
+                continue;
+            };
+            let map = pic.block_map().unwrap();
+            let first = map.at(x, y).unwrap();
+            assert_eq!((first.mode, first.qp_y), (Mode::Intra, qp));
+            assert_eq!((first.rect.width, first.rect.height), (128, 128));
+            assert!(std::ptr::eq(first, map.at(x + 127, y + 127).unwrap()));
+        }
+        // Replay the same DPB chain with no DPH and no map storage.
+        // The final picture still has to use all reconstructed samples.
+        let mut replay = Decoder::with_block_maps(1);
+        for (i, au) in without_suffix_sei_from(bytes, 0).iter().enumerate() {
+            let pic = if i + 1 == count {
+                let pic = replay.decode(au).unwrap().unwrap();
+                assert_eq!(pic.block_map(), Err(BlockMapError::BudgetExceeded));
+                pic
+            } else {
+                replay.decode_without_block_map(au).unwrap().unwrap()
+            };
+            assert!(pic.hash_checks().next().is_none());
+            for c in 0..3 {
+                assert!(pictures[i].rows(c).eq(pic.rows(c)));
+            }
+        }
+    }
+}
+
+#[test]
+fn large_intra_transforms_coexist_with_bdpcm_or_ibc_in_other_cus() {
+    // In the small controls only the SPS enables the extra tool. In
+    // the larger pictures VTM uses BDPCM at (160,128) or IBC at (384,64).
+    for (bytes, ibc, used, hash) in [
+        (
+            &include_bytes!("../vtm-large-intra-ibc-unused.vvc")[..],
+            true,
+            false,
+            "f38e2737c3679c787ee706c817e849c1d061e2c0c482a83eced52f85cdc80073",
+        ),
+        (
+            &include_bytes!("../vtm-large-intra-bdpcm-unused.vvc")[..],
+            false,
+            false,
+            "f38e2737c3679c787ee706c817e849c1d061e2c0c482a83eced52f85cdc80073",
+        ),
+        (
+            &include_bytes!("../vtm-large-intra-ibc.vvc")[..],
+            true,
+            true,
+            "92a73fa27418c3e89017841cea176efb409d9f657a35839dfad606762346cf17",
+        ),
+        (
+            &include_bytes!("../vtm-large-intra-bdpcm.vvc")[..],
+            false,
+            true,
+            "de5ebe6938bf3bf48cfc77a7f5b575e0419a9c41f06b9c61188b4d6cfcf7c720",
+        ),
+    ] {
+        let frames = assemble(bytes);
+        let seq = frames[0].config().sequence();
+        assert_eq!(seq.sps_ibc_enabled_flag, ibc);
+        assert_eq!(seq.sps_bdpcm_enabled_flag == Some(true), !ibc);
+        let pictures = alongside(bytes, BUDGET);
+        let map = pictures[0].block_map().unwrap();
+        assert_eq!(map.at(0, 0).unwrap().rect.width, 128);
+        assert_eq!(map.units().iter().any(|c| c.mode == Mode::Ibc), ibc && used);
+        assert_eq!(native_sha256(pictures.last().unwrap()), hash);
+        for pic in &pictures {
+            assert!(pic.hash_checks().eq([HashCheck::Compared {
+                method: HashMethod::Md5,
+                y: true,
+                chroma: Some([true, true]),
+            }]));
+        }
+    }
+}
+
 #[test]
 fn chroma_bdpcm_keeps_both_sides_of_a_single_tree_edge_unfiltered() {
     // Same source and settings as vvenc-cu-rows, keeping LMChroma on.
