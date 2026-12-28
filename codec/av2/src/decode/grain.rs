@@ -4,11 +4,12 @@
 
 mod gaussian;
 
-use super::{Av2ChromaFormat, DecodeError, MAX_LUMA_SAMPLES, Picture};
+use super::{Av2ChromaFormat, DecodeError, MAX_LUMA_SAMPLES, Picture, Subsampling};
 use crate::film_grain::{Av2FilmGrainBlockSize, Av2FilmGrainModel};
 
-const LUMA_TEMPLATE: (usize, usize) = (82, 73);
-const CHROMA_TEMPLATE: (usize, usize) = (44, 38);
+// §7.21.7.3 indexes the two axes independently by their subsampling.
+const TEMPLATE_WIDTH: [usize; 2] = [82, 44];
+const TEMPLATE_HEIGHT: [usize; 2] = [73, 38];
 const AR_BORDER: usize = 3;
 
 // §4.8 Round2, including negative products (not Round2Signed).
@@ -50,24 +51,23 @@ enum Component {
     Cr,
 }
 
-impl Component {
-    fn sub(self) -> usize {
-        usize::from(!matches!(self, Self::Y))
-    }
-}
-
 struct Template {
     samples: Vec<i32>,
     stride: usize,
 }
 
 impl Template {
-    fn chroma_predictor(&self, x: usize, y: usize) -> i32 {
-        // The 2x2 luma footprint is anchored after the three-sample border.
-        let pos = (AR_BORDER + 2 * (y - AR_BORDER)) * self.stride + AR_BORDER + 2 * (x - AR_BORDER);
-        let top = &self.samples[pos..];
-        let bottom = &top[self.stride..];
-        round(top[0] + top[1] + bottom[0] + bottom[1], 2)
+    fn chroma_predictor(&self, x: usize, y: usize, sub: Subsampling) -> i32 {
+        // The luma footprint is anchored after the three-sample border.
+        let x = AR_BORDER + ((x - AR_BORDER) << sub.x);
+        let y = AR_BORDER + ((y - AR_BORDER) << sub.y);
+        let mut sum = 0;
+        for i in 0..=sub.y {
+            for j in 0..=sub.x {
+                sum += self.samples[(y + i) * self.stride + x + j];
+            }
+        }
+        round(sum, (sub.x + sub.y) as u8)
     }
 }
 
@@ -108,6 +108,7 @@ struct Synthesis<'a> {
     seed: u16,
     depth: u8,
     width: usize,
+    chroma: Subsampling,
 }
 
 impl Synthesis<'_> {
@@ -120,11 +121,13 @@ impl Synthesis<'_> {
     // optional final luma predictor, were bounded and signed by the parser.
     fn generate(&self, component: Component, luma: Option<&Template>) -> Template {
         let m = self.model;
-        let (mask, taps, (stride, rows)) = match component {
-            Component::Y => (0, &m.ar_coeffs_y, LUMA_TEMPLATE),
-            Component::Cb => (0xb524, &m.ar_coeffs_cb, CHROMA_TEMPLATE),
-            Component::Cr => (0x49d8, &m.ar_coeffs_cr, CHROMA_TEMPLATE),
+        let (mask, taps) = match component {
+            Component::Y => (0, &m.ar_coeffs_y),
+            Component::Cb => (0xb524, &m.ar_coeffs_cb),
+            Component::Cr => (0x49d8, &m.ar_coeffs_cr),
         };
+        let sub = self.subsampling(component);
+        let (stride, rows) = (TEMPLATE_WIDTH[sub.x], TEMPLATE_HEIGHT[sub.y]);
         let mut register = Register(self.seed ^ mask);
         let mut samples = vec![0; stride * rows];
         for sample in &mut samples {
@@ -146,13 +149,20 @@ impl Synthesis<'_> {
                     }
                 }
                 if let Some(luma) = luma {
-                    sum += luma.chroma_predictor(x, y) * i32::from(taps[tap]);
+                    sum += luma.chroma_predictor(x, y, sub) * i32::from(taps[tap]);
                 }
                 samples[pos] =
                     self.clip_grain(samples[pos] + round(sum, m.ar_coeff_shift_minus_6 + 6));
             }
         }
         Template { samples, stride }
+    }
+
+    fn subsampling(&self, component: Component) -> Subsampling {
+        match component {
+            Component::Y => Subsampling { x: 0, y: 0 },
+            Component::Cb | Component::Cr => self.chroma,
+        }
     }
 
     fn overlap(&self, old: i32, new: i32, edge: usize, sub: usize) -> i32 {
@@ -176,19 +186,21 @@ impl Synthesis<'_> {
         luma: Option<&[T]>,
     ) -> Result<(), DecodeError> {
         let m = self.model;
-        let sub = component.sub();
-        let width = self.width.div_ceil(1 << sub);
+        let sub = self.subsampling(component);
+        let width = self.width.div_ceil(1 << sub.x);
         let height = samples.len() / width;
         let block = match m.film_grain_block_size {
             Av2FilmGrainBlockSize::Block16 => 16,
             Av2FilmGrainBlockSize::Block32 => 32,
-        } >> sub;
-        let edge = if m.overlap_flag { 2 >> sub } else { 0 };
-        let mut tail = vec![0; width * edge];
+        };
+        let (block_w, block_h) = (block >> sub.x, block >> sub.y);
+        let edge = if m.overlap_flag { 2 } else { 0 };
+        let (left_edge, top_edge) = (edge >> sub.x, edge >> sub.y);
+        let mut tail = vec![0; width * top_edge];
         let shift = self.depth - 8;
         let max = (1 << self.depth) - 1;
         let (low, high) = if m.clip_to_restricted_range {
-            let limit = if sub == 0 || m.fg_mc_identity {
+            let limit = if matches!(component, Component::Y) || m.fg_mc_identity {
                 235
             } else {
                 240
@@ -202,38 +214,43 @@ impl Synthesis<'_> {
             Component::Cb => m.cb_mult.zip(m.cb_luma_mult).zip(m.cb_offset),
             Component::Cr => m.cr_mult.zip(m.cr_luma_mult).zip(m.cr_offset),
         };
-        for y in (0..height).step_by(block) {
-            let mut register = Register::stripe(self.seed, y << sub);
+        for y in (0..height).step_by(block_h) {
+            let mut register = Register::stripe(self.seed, y << sub.y);
             let mut previous = 0;
-            for x in (0..width).step_by(block) {
-                let oy = register.offset(m.film_grain_block_size, sub);
-                let ox = register.offset(m.film_grain_block_size, sub);
+            for x in (0..width).step_by(block_w) {
+                let oy = register.offset(m.film_grain_block_size, sub.y);
+                let ox = register.offset(m.film_grain_block_size, sub.x);
                 let origin = oy * template.stride + ox;
-                for i in 0..(block + edge).min(height - y) {
+                for i in 0..(block_h + top_edge).min(height - y) {
                     let row = i * template.stride;
-                    for j in 0..block.min(width - x) {
+                    for j in 0..block_w.min(width - x) {
                         let mut g = template.samples[origin + row + j];
-                        if x > 0 && j < edge {
-                            let left = template.samples[previous + row + block + j];
-                            g = self.overlap(left, g, j, sub);
+                        if x > 0 && j < left_edge {
+                            let left = template.samples[previous + row + block_w + j];
+                            g = self.overlap(left, g, j, sub.x);
                         }
                         let col = x + j;
-                        if i >= block {
-                            tail[(i - block) * width + col] = g;
+                        if i >= block_h {
+                            tail[(i - block_h) * width + col] = g;
                             continue;
                         }
-                        if y > 0 && i < edge {
-                            g = self.overlap(tail[i * width + col], g, i, sub);
+                        if y > 0 && i < top_edge {
+                            g = self.overlap(tail[i * width + col], g, i, sub.y);
                         }
                         let dst = &mut samples[(y + i) * width + col];
                         let orig = (*dst).into();
                         let index = if let Some(luma) = luma {
-                            // Only a horizontal pair, even for 4:2:0. At an
+                            // §7.21.7.5 averages horizontally only. At an
                             // odd visible right edge replicate the last pixel.
-                            let start = 2 * (y + i) * self.width;
-                            let a = luma[start + 2 * col].into();
-                            let b = luma[start + (2 * col + 1).min(self.width - 1)].into();
-                            let avg = round(a + b, 1);
+                            let start = ((y + i) << sub.y) * self.width;
+                            let x = col << sub.x;
+                            let a = luma[start + x].into();
+                            let avg = if sub.x == 0 {
+                                a
+                            } else {
+                                let b = luma[start + (x + 1).min(self.width - 1)].into();
+                                round(a + b, 1)
+                            };
                             if let Some(((mult, luma_mult), offset)) = mix {
                                 let sum = avg * (i32::from(luma_mult) - 128)
                                     + orig * (i32::from(mult) - 128);
@@ -272,9 +289,7 @@ where
     let mut planes = [Vec::new(), Vec::new(), Vec::new()];
     let mono = picture.chroma_format() == Av2ChromaFormat::Monochrome;
     for (c, plane) in planes.iter_mut().take(if mono { 1 } else { 3 }).enumerate() {
-        let factor = if c == 0 { 1 } else { 2 };
-        let width = w.div_ceil(factor);
-        let height = h.div_ceil(factor);
+        let (width, height) = Subsampling::plane(picture.chroma_format(), c).size((w, h));
         let len = width
             .checked_mul(height)
             .filter(|&n| n <= MAX_LUMA_SAMPLES)
@@ -298,6 +313,7 @@ where
         seed,
         depth: picture.bit_depth(),
         width: w as usize,
+        chroma: Subsampling::plane(picture.chroma_format(), 1),
     };
     let luma = model
         .y_curve

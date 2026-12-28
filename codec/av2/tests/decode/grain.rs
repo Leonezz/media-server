@@ -247,13 +247,14 @@ pub(super) fn visible_bytes(pic: &Picture) -> Vec<u8> {
     let (width, height) = pic.size();
     let mut bytes = Vec::new();
     for c in 0..=3 {
-        let factor = if c == 0 { 1 } else { 2 };
-        let w = width.div_ceil(factor) as usize;
-        let h = if c == 0 || (c < 3 && pic.chroma_format() != Av2ChromaFormat::Monochrome) {
-            height.div_ceil(factor) as usize
-        } else {
-            0
+        let (w, h) = match (c, pic.chroma_format()) {
+            (0, _) => (width, height),
+            (3, _) | (_, Av2ChromaFormat::Monochrome) => (0, 0),
+            (_, Av2ChromaFormat::Yuv420) => (width.div_ceil(2), height.div_ceil(2)),
+            (_, Av2ChromaFormat::Yuv422) => (width.div_ceil(2), height),
+            (_, Av2ChromaFormat::Yuv444) => (width, height),
         };
+        let (w, h) = (w as usize, h as usize);
         let mut rows = 0;
         if pic.bit_depth() == 8 {
             assert_eq!(pic.rows_u16(c).count(), 0);
@@ -526,7 +527,7 @@ pub(super) fn avm_output(units: &[Av2TemporalUnit], mode: OutputMode) -> Vec<u8>
         ivf.extend_from_slice(&packet);
     }
     let mut cmd = Command::new("avmdec");
-    cmd.args(["--codec=av2", "--i420", "--rawvideo", "--threads=1"])
+    cmd.args(["--codec=av2", "--rawvideo", "--threads=1"])
         .arg(format!("--output-bit-depth={}", seq.bit_depth()));
     if mode == OutputMode::Reconstruction {
         cmd.arg("--skip-film-grain");

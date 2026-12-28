@@ -7,7 +7,7 @@ use wire_codec::{BitWrite, MsbBitWriter, WireEncode};
 
 use super::{
     Av2ChromaFormat, Av2CodecError, Av2CodedFrame, Av2Obu, Av2ObuType, DecodeError, OutputMode,
-    Picture, PixelLayout, Samples, backend_picture,
+    Picture, PixelLayout, Samples, backend_picture, hash::FrameHashes,
 };
 use crate::{
     frame::{NUM_REF_FRAMES, OutputTransition},
@@ -27,6 +27,7 @@ enum Slot {
     Key(Arc<rav2d::Picture>),
     Native(Weak<rav2d::FrameHeader>),
     Bridge(Arc<Bridge>),
+    Verified(Arc<FrameHashes>),
 }
 
 #[expect(
@@ -172,6 +173,32 @@ impl References {
                 None
             };
             refresh &= refresh - 1;
+        }
+    }
+
+    // 4:2:2 and 4:4:4 cannot source a bridge. Retain only the verified
+    // intermediate output hashes for later show-existing instructions.
+    pub(super) fn observe_verified(
+        &mut self,
+        frame: &Av2CodedFrame,
+        hashes: FrameHashes,
+    ) -> Result<(), DecodeError> {
+        let transition = frame
+            .output_transition
+            .ok_or(DecodeError::MissingReference)?;
+        let mask = frame
+            .info()
+            .refresh_mask()
+            .ok_or(DecodeError::MissingReference)?;
+        let value = (transition.stored != 0).then(|| Slot::Verified(Arc::new(hashes)));
+        self.commit(transition, mask, value);
+        Ok(())
+    }
+
+    pub(super) fn verified(&self, slot: u8) -> Result<&FrameHashes, DecodeError> {
+        match self.slots.get(usize::from(slot)).and_then(Option::as_ref) {
+            Some(Slot::Verified(hashes)) => Ok(hashes),
+            _ => Err(DecodeError::MissingReference),
         }
     }
 

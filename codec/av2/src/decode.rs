@@ -19,12 +19,22 @@ use crate::{
     seq::{Av2ChromaFormat, Av2Profile, Av2SequenceHeader},
 };
 
+use chroma::Subsampling;
+
 const MAX_LUMA_SAMPLES: u32 = 35_651_584;
 const MAX_SIDE: u32 = 16_888;
 const MAX_REFERENCE_SAMPLES: u64 = 6 * MAX_LUMA_SAMPLES as u64;
 
-fn reference_samples(_seq: &Av2SequenceHeader, width: u32, height: u32) -> u64 {
-    u64::from(width) * u64::from(height)
+// Keep the existing 4:2:0 reference budget. A 4:2:0 picture has three
+// samples per two luma pixels. Round up after accounting for both chroma
+// planes, including the final column of an odd-width 4:2:2 picture.
+fn reference_samples(seq: &Av2SequenceHeader, width: u32, height: u32) -> u64 {
+    let luma = u64::from(width) * u64::from(height);
+    if chroma::keeps_reference_pixels(seq) {
+        return luma;
+    }
+    let (w, h) = Subsampling::plane(seq.prefix.chroma_format_idc, 1).size((width, height));
+    ((luma + 2 * u64::from(w) * u64::from(h)) * 2).div_ceil(3)
 }
 
 // A closed key replaces the whole map. Open keys may coexist in every
@@ -62,6 +72,9 @@ pub enum DecodeError {
     BackendFailure,
     #[error("reconstructed AV2 picture disagrees with the active sequence or frame")]
     InconsistentPicture,
+    #[cfg(feature = "decode")]
+    #[error("AV2 reconstruction disagrees with the raw decoded frame hash")]
+    RawHashMismatch,
     #[cfg(feature = "decode")]
     #[error("AV2 reconstruction disagrees with the effective {0}")]
     MultiFrameMismatch(&'static str),
@@ -264,14 +277,10 @@ fn check_frame(frame: &Av2CodedFrame, other: u64) -> Result<u64, DecodeError> {
     {
         return Err(DecodeError::Limit);
     }
-    if !matches!(s.bit_depth(), 8 | 10)
-        || !matches!(
-            s.chroma_format_idc,
-            Av2ChromaFormat::Monochrome | Av2ChromaFormat::Yuv420
-        )
-    {
+    if !matches!(s.bit_depth(), 8 | 10) {
         return Err(DecodeError::Unsupported("sample format"));
     }
+    chroma::required(frame)?;
     // §5.18.3.1 clips a difference of expanded order hints. rav2d uses
     // signed modular subtraction on its u8 frame offsets. Within 127
     // steps both directions and equality are exact, including at wrap.
@@ -339,7 +348,11 @@ fn check_frame(frame: &Av2CodedFrame, other: u64) -> Result<u64, DecodeError> {
     // Reserve the native map at the declared maximum. Separate key and
     // bridge copies are charged only for distinct live producers. A sole
     // stream can elect not to cache keys (can_keep_key).
-    let extra = frame.output_transition.map_or(0, |t| t.retained_luma);
+    let extra = if chroma::keeps_reference_pixels(seq) {
+        frame.output_transition.map_or(0, |t| t.retained_luma)
+    } else {
+        0
+    };
     let reservation = samples * retained + extra;
     if other != 0 && other + reservation > MAX_REFERENCE_SAMPLES {
         return Err(DecodeError::Limit);
@@ -379,6 +392,7 @@ fn reservations_charge_absent_layers_but_count_shared_keys_only_once() {
 
 #[cfg(feature = "decode")]
 mod bridge;
+mod chroma;
 #[cfg(feature = "decode")]
 mod global_motion;
 mod mfh;
@@ -476,11 +490,22 @@ impl Picture {
         {
             return Err(DecodeError::InconsistentPicture);
         }
-        let picture = Self {
-            samples: Samples::Original(bridges.observe(frame, raw)?, OutputMode::Reconstruction),
+        let original = |samples| Self {
+            samples: Samples::Original(samples, OutputMode::Reconstruction),
             crop,
             chroma,
             order_hint,
+        };
+        let picture = if let Some(expected) = chroma::required(frame)? {
+            let picture = original(Reconstruction::Backend(raw));
+            let actual = picture
+                .frame_hashes(&mut || false)?
+                .ok_or(DecodeError::InconsistentPicture)?;
+            expected.verify(&actual)?;
+            bridges.observe_verified(frame, actual)?;
+            picture
+        } else {
+            original(bridges.observe(frame, raw)?)
         };
         if output_mode == OutputMode::Reconstruction {
             return Ok(picture);
@@ -570,13 +595,14 @@ impl Picture {
         row: impl Fn(&'a Reconstruction, usize, usize) -> Option<&'a [T]> + 'a,
     ) -> impl Iterator<Item = &'a [T]> {
         let (left, top, width, height) = self.crop;
-        let scale = if component == 0 { 1 } else { 2 };
-        let x = (left / scale) as usize;
-        let y = (top / scale) as usize;
-        let w = width.div_ceil(scale) as usize;
+        let sub = Subsampling::plane(self.chroma, component);
+        let x = (left >> sub.x) as usize;
+        let y = (top >> sub.y) as usize;
+        let (w, h) = sub.size((width, height));
+        let w = w as usize;
         let h = if component == 0 || (component <= 2 && self.chroma != Av2ChromaFormat::Monochrome)
         {
-            height.div_ceil(scale) as usize
+            h as usize
         } else {
             0
         };
@@ -767,9 +793,12 @@ impl LayerDecoder {
                 .output_transition
                 .ok_or(DecodeError::MissingReference)?,
         );
-        if frame.info().frame_to_show_map_idx.is_some() {
+        if let Some(slot) = frame.info().frame_to_show_map_idx {
             // Section 6.17 permits a new explicit presentation hint. A SEF
             // does not reconstruct or refresh reference samples.
+            if let Some(expected) = chroma::required(frame)? {
+                expected.verify(self.bridges.verified(slot)?)?;
+            }
             return Ok(None);
         }
         if let Some(slot) = frame.info().bridge_frame_ref_idx {

@@ -5,7 +5,7 @@ use std::fmt;
 
 use md5::{Digest, Md5};
 
-use super::{Av2ChromaFormat, DecodeError, OutputMode, Picture, Samples};
+use super::{Av2ChromaFormat, DecodeError, OutputMode, Picture, Samples, Subsampling};
 use crate::metadata::{Av2DecodedFrameHash, Av2HashType};
 
 /// One comparison against a decoded frame hash metadata unit.
@@ -120,7 +120,7 @@ impl Picture {
         }
         let digests = match self.chroma_format() {
             Av2ChromaFormat::Monochrome => Digests::Monochrome([frame.finalize().into()]),
-            Av2ChromaFormat::Yuv420 => {
+            Av2ChromaFormat::Yuv420 | Av2ChromaFormat::Yuv422 | Av2ChromaFormat::Yuv444 => {
                 // Y is the entire prefix of the combined digest. Snapshot
                 // that state and continue it with both chroma planes.
                 let mut planes = [[0; 16]; 3];
@@ -140,7 +140,6 @@ impl Picture {
                     planes,
                 }
             }
-            _ => return Err(DecodeError::Unsupported("sample format")),
         };
         let only_for = match self.samples {
             Samples::Original(_, OutputMode::Display) => None,
@@ -155,9 +154,8 @@ impl Picture {
         cancelled: &mut dyn FnMut() -> bool,
         mut update: impl FnMut(&[u8]),
     ) -> Result<bool, DecodeError> {
-        let (w, h) = self.size();
-        let factor = if component == 0 { 1 } else { 2 };
-        let size = (w.div_ceil(factor) as usize, h.div_ceil(factor) as usize);
+        let (w, h) = Subsampling::plane(self.chroma_format(), component).size(self.size());
+        let size = (w as usize, h as usize);
         match self.bit_depth() {
             8 => visit_rows(self.rows_u8(component), size, cancelled, update),
             10 => {
