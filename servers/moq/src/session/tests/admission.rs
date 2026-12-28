@@ -215,10 +215,10 @@ async fn setup_does_not_grant_media_or_supply_a_fallback_target() {
         RequestErrorCode::Unauthorized,
     )
     .await;
-    // The out-of-scope DELETE did not consume the publisher's alias.
+    // DELETE releases the alias even though this FETCH had no play credential.
     assert!(matches!(
         session
-            .request(authenticated(publish(10, "a"), alias.clone()))
+            .request(authenticated(publish(10, "a"), register(1)))
             .await
             .0,
         Message::RequestOk(_)
@@ -329,7 +329,7 @@ async fn shared_playback_fetch_and_track_status_each_require_authorization() {
 }
 
 #[tokio::test]
-async fn rejected_target_registration_cannot_cross_streams_or_be_deleted_elsewhere() {
+async fn token_use_is_target_scoped_but_deletion_is_session_scoped() {
     let mut session = Session::with_auth(
         AdmissionService::new(
             Arc::new(RequireNativeToken),
@@ -359,7 +359,7 @@ async fn rejected_target_registration_cannot_cross_streams_or_be_deleted_elsewhe
     .await;
     rejected(
         &mut session,
-        authenticated(fetch(6, "missing"), alias),
+        authenticated(fetch(6, "missing"), register(9)),
         RequestErrorCode::DoesNotExist,
     )
     .await;

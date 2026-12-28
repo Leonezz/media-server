@@ -19,8 +19,8 @@ use webrtc_proto::negotiate::{
     ClientNegotiatedSession, NegotiatedTrack, NegotiatedVideoFec, SessionRole,
 };
 
-use super::lineage::TrackLineageRing;
 use crate::errors::WebRtcClientResult;
+use client_utils::rtp::RtpReceiveTap;
 
 const FLEXFEC_HEADER_OVERHEAD: usize = 32;
 const RED_ULPFEC_HEADER_OVERHEAD: usize = 20;
@@ -45,7 +45,7 @@ pub(super) struct RecvTrack {
     pub(super) remote_ssrc: Option<u32>,
     pub(super) fec_rx: Option<FecReceiver>,
     pub(super) ingest: RtpIngestTrackEngine,
-    pub(super) lineage: TrackLineageRing,
+    pub(super) lineage: RtpReceiveTap,
 }
 
 pub(super) struct Publisher {
@@ -173,7 +173,7 @@ impl TrackSetup<'_> {
             fec_rx: has_fec
                 .then(|| FecReceiver::new(track.remote_ssrc).with_media_pt(track.payload_type)),
             ingest,
-            lineage: TrackLineageRing::default(),
+            lineage: RtpReceiveTap::new(u64::from(track.ssrc)),
         })
     }
 

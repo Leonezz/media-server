@@ -829,3 +829,31 @@ fn diagnostics_never_include_raw_frames_redirects_or_media() {
     assert!(diagnostic.contains("InboundFetchObject"));
     assert!(diagnostic.contains("GroupId(7)"));
 }
+
+#[test]
+fn delete_releases_a_session_alias_without_using_the_registered_credential() {
+    let mut server = server_with_tokens(19, vec![]);
+    server.poll();
+    status_with_tokens(&mut server, 0, vec![register(9, b"one")]);
+    server.poll();
+    let message = RequestStreamMessage::TrackStatus(TrackStatusRequest {
+        request_id: RequestId(2),
+        track: FullTrackName::new(TrackNamespace::from_yams_stream("live", "other"), "video"),
+        parameters: vec![MessageParameter::AuthorizationToken(AuthToken::Delete {
+            alias: 9,
+        })],
+    });
+    let stream = StreamId::new(Side::Client, Dir::Bi, 1);
+    server.handle_bi_stream_data(stream, &message.encode_to_bytes().unwrap(), false);
+    let poll = server.poll();
+    assert!(
+        matches!(poll.events.as_slice(), [MoqtSessionEvent::TrackStatusRequested { request, .. }]
+        if matches!(request.parameters.as_slice(), [MessageParameter::AuthorizationToken(AuthToken::Delete {alias: 9})])),
+        "{poll:?}"
+    );
+    status_with_tokens(&mut server, 4, vec![register(9, b"two")]);
+    assert!(!server.is_closed());
+    server.poll();
+    status_with_tokens(&mut server, 6, vec![AuthToken::UseAlias { alias: 9 }]);
+    assert_status_token(&mut server, 6, b"two");
+}

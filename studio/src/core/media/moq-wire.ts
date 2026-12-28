@@ -52,7 +52,7 @@ export const Close = {
   invalidRequestId: 0x04, duplicateAlias: 0x05, malformedKvp: 0x06,
   path: 0x08, malformedAuthToken: 0x16, unknownAuthTokenAlias: 0x17, authority: 0x19,
   invalidHeader: 0x200, malformedObject: 0x201, invalidStatus: 0x202, truncatedObject: 0x203,
-  malformedMessage: 0x300, invalidField: 0x301, unexpectedMessage: 0x303,
+  malformedMessage: 0x300, invalidField: 0x301, unexpectedMessage: 0x303, roleViolation: 0x304,
   invalidParameter: 0x305, closedControlStream: 0x306, overflow: 0x400, length: 0x401,
 } as const;
 
@@ -395,24 +395,39 @@ export function encodeUpdateOk(largest?: Location) {
   ) : Uint8Array.of(0));
 }
 
+function validatePaused(c: Cursor) {
+  if (c.octet() > 1) throw new MoqWireError(Close.invalidParameter, 'Invalid PAUSED value');
+}
+
 export function decodePublisherUpdate(payload: Uint8Array) {
   const c = new Cursor(payload);
   const requestId = c.vi64();
   const count = c.vi64();
   let type = 0n;
   let group: bigint | undefined;
+  let supported = true;
   for (let i = 0n; i < count; ++i) {
     const delta = c.vi64();
-    if (!delta) throw new MoqWireError(Close.invalidParameter, 'Duplicate update parameter');
+    if (!delta && type !== AUTHORIZATION_TOKEN) throw new MoqWireError(Close.invalidParameter, 'Duplicate update parameter');
     type = checkedU64(type + delta);
     if (type === BigInt(NEW_GROUP_REQUEST)) group = c.vi64();
     else if (type === BigInt(SUBSCRIBER_PRIORITY)) c.octet();
-    else if ([0x02n, 0x03n, 0x06n, 0x11n, 0x21n, 0x23n, 0x25n, 0x26n, 0x27n, 0x28n].includes(type)) {
+    // An earlier unsupported parameter cannot hide a malformed PAUSED (§9.19.18).
+    else if (type === OBJECT_TIMEOUT || type === SUBGROUP_TIMEOUT) {
+      c.vi64();
+      supported = false;
+    } else if (type === AUTHORIZATION_TOKEN) {
+      c.block(MAX_CONTROL_BYTES);
+      supported = false;
+    } else if (type === BigInt(PAUSED)) {
+      validatePaused(c);
+      supported = false;
+    } else if ([BigInt(LOCATION_FILTER), BigInt(FILL_PARAMETERS), 0x25n, 0x26n, 0x27n, 0x28n].includes(type)) {
       return { requestId, supported: false } as const;
     } else throw new MoqWireError(Close.invalidParameter, 'Invalid subscription update');
   }
   c.finish();
-  return { requestId, supported: true, group } as const;
+  return { requestId, supported, group } as const;
 }
 
 // A limited endpoint rejects known, unsupported requests with NOT_SUPPORTED (§1.6).
@@ -427,9 +442,9 @@ export function notSupported() {
   return encodeFramedControlMessage(MSG_REQUEST_ERROR, Uint8Array.of(3, 0, 0));
 }
 
-export function publishDone(status: 'ended' | 'update-failed', count?: number) {
+export function publishDone(status: 'ended' | 'update-failed', count: number) {
   return encodeFramedControlMessage(MSG_PUBLISH_DONE, concatBytes(
-    encodeVi64(status === 'ended' ? 2 : 8), encodeVi64(count ?? MAX_U64), encodeVi64(0),
+    encodeVi64(status === 'ended' ? 2 : 8), encodeVi64(count), encodeVi64(0),
   ));
 }
 
@@ -459,7 +474,7 @@ export function validateStateNotify(payload: Uint8Array) {
     type = checkedU64(type + delta);
     if (!delta) throw new MoqWireError(Close.invalidParameter, 'Duplicate notify parameter');
     if (type === BigInt(LARGEST_OBJECT)) { c.vi64(); c.vi64(); }
-    else if (type === BigInt(PAUSED) && c.octet() <= 1) continue;
+    else if (type === BigInt(PAUSED)) validatePaused(c);
     else if (type === BigInt(LOCATION_FILTER)) {
       const filter = c.vi64();
       if (filter > 5n) throw new MoqWireError(Close.invalidParameter, 'Invalid location filter');
@@ -476,7 +491,7 @@ export function validateStateNotify(payload: Uint8Array) {
 
 export function encodeSubgroupHeader(opts: {
   trackAlias: number;
-  groupId: number;
+  groupId: number | bigint;
   priority: number;
   hasProperties: boolean;
   endOfGroupOnFin: boolean;

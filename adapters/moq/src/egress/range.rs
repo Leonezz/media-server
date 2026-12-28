@@ -1,7 +1,7 @@
 //! Resolve live subscriptions and historical ranges against the same
 //! publisher snapshot. This module owns no media, cache, or session state.
 use moq_formats::{
-    primitives::{GroupId, Location, ObjectId},
+    primitives::{GroupId, Location, ObjectId, SubscriberPriority},
     transport::{
         messages::{RequestUpdateMessage, SubscribeRequest},
         params::{GroupOrder, LocationFilter, MessageParameter},
@@ -17,6 +17,7 @@ use super::PackagedMoqObject;
 pub struct SubscriptionSettings {
     pub filter: LocationFilter,
     pub order: GroupOrder,
+    pub priority: SubscriberPriority,
     pub paused: bool,
 }
 
@@ -24,6 +25,7 @@ pub struct SubscriptionSettings {
 pub struct FillSettings {
     pub filter: LocationFilter,
     pub order: GroupOrder,
+    pub priority: SubscriberPriority,
 }
 
 impl SubscriptionSettings {
@@ -48,6 +50,7 @@ impl SubscriptionSettings {
             match parameter {
                 MessageParameter::LocationFilter(filter) => self.filter = *filter,
                 MessageParameter::GroupOrder(order) => self.order = *order,
+                MessageParameter::SubscriberPriority(priority) => self.priority = *priority,
                 MessageParameter::Paused(paused) => self.paused = *paused,
                 _ => {}
             }
@@ -65,6 +68,7 @@ impl SubscriptionSettings {
         Some(FillSettings {
             filter: effective.filter,
             order: effective.order,
+            priority: effective.priority,
         })
     }
 }
@@ -233,19 +237,23 @@ mod tests {
         let defaults = SubscriptionSettings::new(&request);
         assert_eq!(defaults.filter, LocationFilter::None);
         assert_eq!(defaults.order, GroupOrder::Ascending);
+        assert_eq!(defaults.priority, SubscriberPriority::default());
         assert!(!defaults.paused);
         assert_eq!(defaults.fill(request.fill_parameters()), None);
 
         let nested = vec![
             MessageParameter::LocationFilter(LocationFilter::RelativeStart { groups: 1 }),
             MessageParameter::GroupOrder(GroupOrder::Ascending),
+            MessageParameter::SubscriberPriority(SubscriberPriority(0)),
         ];
         request.parameters = vec![
             MessageParameter::LocationFilter(LocationFilter::NextObject),
             MessageParameter::GroupOrder(GroupOrder::Descending),
+            MessageParameter::SubscriberPriority(SubscriberPriority(5)),
             MessageParameter::FillParameters(nested.clone()),
         ];
         let live = SubscriptionSettings::new(&request);
+        assert_eq!(live.priority, SubscriberPriority(5));
         assert_eq!(
             live,
             SubscriptionSettings::from_parameters(&request.parameters)
@@ -255,6 +263,7 @@ mod tests {
             Some(FillSettings {
                 filter: LocationFilter::RelativeStart { groups: 1 },
                 order: GroupOrder::Ascending,
+                priority: SubscriberPriority(0),
             })
         );
         assert_eq!(
@@ -262,6 +271,7 @@ mod tests {
             Some(FillSettings {
                 filter: LocationFilter::NextObject,
                 order: GroupOrder::Descending,
+                priority: SubscriberPriority(5),
             })
         );
 
@@ -280,6 +290,7 @@ mod tests {
         assert_eq!(resumed.fill(update.fill_parameters()), None);
         update.parameters = vec![
             MessageParameter::LocationFilter(LocationFilter::None),
+            MessageParameter::SubscriberPriority(SubscriberPriority(9)),
             MessageParameter::FillParameters(vec![]),
         ];
         let reset = resumed.updated(&update);
@@ -288,7 +299,21 @@ mod tests {
             Some(FillSettings {
                 filter: LocationFilter::None,
                 order: GroupOrder::Descending,
+                priority: SubscriberPriority(9),
             })
+        );
+        update.parameters = vec![MessageParameter::FillParameters(vec![
+            MessageParameter::SubscriberPriority(SubscriberPriority(255)),
+        ])];
+        let updated = reset.updated(&update);
+        assert_eq!(updated.priority, SubscriberPriority(9));
+        assert_eq!(
+            updated.fill(update.fill_parameters()).unwrap().priority,
+            SubscriberPriority(255)
+        );
+        assert_eq!(
+            updated.fill(Some(&[])).unwrap().priority,
+            SubscriberPriority(9)
         );
     }
 
