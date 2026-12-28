@@ -167,23 +167,21 @@ impl Stamp {
         }
     }
 
-    // Use the declared clock only to plan the window. The actual decoder
-    // output and the edit in its rate determine which samples are measured.
-    // Empty priming packets occupy no presentation time. Keep damage visible.
+    // Plan in the window's own clock. A declared AAC core rate can be
+    // half the decoded rate. Rounding an edit to that rate can turn the
+    // last audible sample into an empty priming packet.
     fn audible_start(self, session: &AnalysisSession) -> Option<i64> {
-        let Some(projection) = session.queries().container() else {
-            return Some(self.us);
-        };
-        let Some(rate) = session
-            .audio_properties(self.id)
-            .and_then(|p| p.sample_rate)
-            .filter(|&r| r != 0)
-        else {
-            return Some(self.us);
-        };
-        match projection.audible_samples(self.id, rate) {
-            Some(r) if r.is_empty() && !session.frame(self.id)?.is_corrupted => None,
-            Some(r) => Some(self.sample_time(r.start, rate)),
+        const MICROS_PER_SECOND: u32 = 1_000_000;
+        let audible = session
+            .queries()
+            .container()
+            .and_then(|p| p.audible_samples(self.id, MICROS_PER_SECOND));
+        match audible {
+            Some(range) if range.is_empty() => {
+                let frame = session.frame(self.id)?;
+                (frame.is_corrupted || frame.is_error_propagated).then_some(self.us)
+            }
+            Some(range) => Some(self.us.saturating_add_unsigned(range.start as u64)),
             None => Some(self.us),
         }
     }
@@ -301,7 +299,7 @@ fn window(
     stamps.reverse();
     // Near the start or end of a recording, borrow time from the other side
     // so a 5 s request still shows 5 s when the track is long enough.
-    let mut start = match &selection {
+    let (mut start, left_edge) = match &selection {
         Window::Centered(_) => {
             let anchor = center.audible_start(session).unwrap_or(center.us);
             let mut left = stamps[0].us;
@@ -312,9 +310,9 @@ fn window(
                     break;
                 }
             }
-            anchor.saturating_sub(width / 2).max(left)
+            (anchor.saturating_sub(width / 2).max(left), Some(left))
         }
-        Window::Interval(range) => range.start,
+        Window::Interval(range) => (range.start, None),
     };
     let limit = start.saturating_add(width);
     let mut reached_limit = false;
@@ -336,7 +334,10 @@ fn window(
         }
         stamps.push(stamp);
     }
-    if !reached_limit && matches!(selection, Window::Centered(_)) && start > stamps[0].us {
+    if !reached_limit
+        && let Some(left) = left_edge
+        && start > left
+    {
         let last = stamps.last().unwrap();
         // Indexed milliseconds cannot distinguish a 2.5 ms packet or the
         // fractional end of an AAC block. Probe just the final packet. On
@@ -361,7 +362,7 @@ fn window(
                 .and_then(|projection| projection.audible_samples(last.id, chunk.sample_rate))
                 .map_or(samples, |r| r.end.min(samples));
             let end = last.sample_time(end, chunk.sample_rate).min(limit);
-            start = end.saturating_sub(width).max(stamps[0].us);
+            start = end.saturating_sub(width).max(left);
         }
     }
     // Preserve a packet straddling the left edge for sample-accurate trimming.

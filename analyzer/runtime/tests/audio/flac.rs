@@ -291,6 +291,48 @@ fn flac_in_an_unsupported_container_is_distinct_from_a_damaged_block() {
 }
 
 #[test]
+fn flac_priming_is_not_a_gap_before_a_damaged_first_audible_block() {
+    // The same FFmpeg constant signal as long_pair, now with three
+    // blocks. Trim away the first block and damage the second CRC.
+    let config = &[
+        0x00, 0x00, 0x00, 0x00, 0x80, 0x00, 0x00, 0x22, 0xe1, 0x00, 0xe1, 0x00, 0x00, 0x00, 0x0d,
+        0x00, 0x00, 0x0d, 0x0b, 0xb8, 0x00, 0xf0, 0x00, 0x02, 0xa3, 0x00, 0x7e, 0x4e, 0x20, 0xda,
+        0x37, 0xfa, 0x3c, 0x80, 0x8b, 0xed, 0x96, 0x55, 0x4d, 0x71, 0x8d, 0x17,
+    ];
+    let first = &[
+        0xff, 0xf8, 0x7a, 0x08, 0x00, 0xe0, 0xff, 0x77, 0x00, 0x05, 0x4d, 0xd6, 0xc4,
+    ];
+    let mut second = [
+        0xff, 0xf8, 0x7a, 0x08, 0x01, 0xe0, 0xff, 0x1c, 0x00, 0x05, 0x4d, 0x4b, 0xc5,
+    ];
+    let third = &[
+        0xff, 0xf8, 0x7a, 0x08, 0x02, 0xe0, 0xff, 0xa1, 0x00, 0x05, 0x4d, 0x6c, 0xc3,
+    ];
+    *second.last_mut().unwrap() ^= 1;
+    let s = single_audio_chunk(
+        b"fLaC",
+        1,
+        (b"dfLa", config),
+        57_600,
+        &[first, &second, third],
+        Some((57_600, 115_200)),
+    );
+    let ids = track(&s, 1);
+    assert_eq!(s.mp4_record(ids[0]).unwrap().audible_samples, Some(0..0));
+    assert!(s.frame(ids[1]).unwrap().is_corrupted);
+    for &id in &ids[1..] {
+        let c =
+            analyze_audio_context(playback().audio(), &s, id, 5, &AtomicBool::new(false)).unwrap();
+        assert_eq!(c.start_us, 1_200_000);
+        assert_eq!(c.skipped, 1);
+        assert_eq!(c.samples(), 115_200);
+        assert_eq!(c.pcm.gaps.as_slice(), std::slice::from_ref(&(0..57_600)));
+        assert_eq!(c.frame_sample(57_599), None);
+        assert_eq!(c.frame_sample(57_600), Some((ids[2], 0)));
+    }
+}
+
+#[test]
 fn flac_damaged_long_tail_remains_visible_without_a_measured_span() {
     let s = long_pair(None, true);
     let ids = track(&s, 1);

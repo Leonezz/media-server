@@ -306,6 +306,39 @@ fn he_aac_v2_in_mp4_preserves_the_adts_output_and_ps_source_bits() {
         assert!(clipped.pcm.samples == expected[2 * skip as usize..2 * (skip + play) as usize]);
     }
 
+    // Long enough that a one-second window fits without borrowing time
+    // at EOF. An odd output tick cannot be rounded to a 24 kHz core tick.
+    let extended = packets.repeat(5);
+    for skip in [1, 3, 2_047] {
+        let trimmed = single_audio_chunk(
+            b"mp4a",
+            1,
+            (b"esds", &implicit),
+            2_048,
+            &extended,
+            Some((skip, 48_000)),
+        );
+        let frames = track(&trimmed, 1);
+        for &selected in &frames[..2] {
+            let clipped = analyze_audio_context(
+                playback().audio(),
+                &trimmed,
+                selected,
+                1,
+                &AtomicBool::new(false),
+            )
+            .unwrap();
+            let skip = skip as usize;
+            assert_eq!(clipped.frame_sample(0), Some((frames[0], skip)));
+            assert_eq!(clipped.samples(), 48_000);
+            assert!(clipped.pcm.samples.starts_with(&expected[skip * 2..]));
+            assert_eq!(
+                clipped.frame_sample(47_999),
+                Some((frames[(skip + 47_999) / 2048], (skip + 47_999) % 2048))
+            );
+        }
+    }
+
     // Switch sample descriptions mid-track. Neither the first nor the
     // final declared clock is a valid substitute for each packet's binding.
     for reverse in [false, true] {
