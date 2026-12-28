@@ -15,6 +15,50 @@ use wire_codec::{
     WireCodecError, WireCodecResult, WireSchema, inspect::OwnedRbspBitReader, inspect_rbsp,
 };
 
+/// Independent ID spaces in a decoder's parameter tables.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum ParameterKind {
+    Vps,
+    Sps,
+    Pps,
+}
+
+/// A slot in one stream's AVC or HEVC parameter tables.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub struct ParameterKey {
+    pub kind: ParameterKind,
+    pub id: u8,
+}
+
+impl ParameterKey {
+    pub const fn new(kind: ParameterKind, id: u8) -> Self {
+        Self { kind, id }
+    }
+}
+
+/// One decision made by the parameter table owner. A single NAL can invalidate
+/// several dependent slots before installing its own value. Only an installation
+/// establishes a new owner for the slot.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum ParameterEffect {
+    Installed(ParameterKey),
+    Unchanged(ParameterKey),
+    Invalidated(ParameterKey),
+    /// A failed check left the table unchanged. Keep the ID if already decoded.
+    Rejected {
+        kind: ParameterKind,
+        id: Option<u8>,
+    },
+    /// Outside the selected layer. No parameter body was parsed.
+    Ignored(ParameterKind),
+}
+
+impl ParameterEffect {
+    pub const fn changed(self) -> bool {
+        matches!(self, Self::Installed(_) | Self::Invalidated(_))
+    }
+}
+
 /// ITU-T H.264 §7.3.1 and H.265 §7.3.1.1 share the first NAL header bit.
 pub const fn forbidden_zero_bit(first: u8) -> bool {
     first & 0x80 != 0
