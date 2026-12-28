@@ -3,10 +3,10 @@
 use std::borrow::Cow;
 
 use analyzer_core::{
-    DiagnosticEvidence, FieldExplanation, FieldMeasurement, FrameKind, StateOrigin,
+    DiagnosticEvidence, FieldExplanation, FieldMeasurement, FrameKind, LengthRead, StateOrigin,
 };
 use rust_i18n::t;
-use wire_codec::SyntaxValue;
+use wire_codec::{PayloadProgress, SyntaxValue};
 
 use crate::{
     AnalysisView, AudioPlot, AudioScope, SessionState, TimelineAxisMode as Clock, TransportView,
@@ -143,10 +143,7 @@ impl SessionState {
             };
         };
         let reading = FieldExplanation::new(node);
-        if matches!(
-            node.value,
-            SyntaxValue::OmittedRange { .. } | SyntaxValue::Incomplete
-        ) {
+        if matches!(node.value, SyntaxValue::OmittedRange { .. }) {
             return self.syntax_guide(node, &reading);
         }
         let mut result = match reading.measurement {
@@ -169,6 +166,15 @@ impl SessionState {
             result.body.push(' ');
             result.body.push_str(&context);
         }
+        if !matches!(reading.measurement, Some(FieldMeasurement::PayloadBytes(_)))
+            && let Some(context) = self.length_context(node.id)
+        {
+            result.body.push(' ');
+            result.body.push_str(&context);
+        }
+        if matches!(node.value, SyntaxValue::Incomplete) {
+            return result;
+        }
         let description = reading.description();
         if !description.is_empty() {
             if !result.body.is_empty() {
@@ -181,6 +187,27 @@ impl SessionState {
             result.body.push_str(&citation);
         }
         result
+    }
+
+    /// Both endpoints report the same recorded attempt, even if the child failed.
+    pub fn length_context(&self, field: wire_codec::NodeId) -> Option<String> {
+        let read = LengthRead::at(&self.inspect_view.as_ref()?.tree, field)?;
+        Some(
+            match read.progress {
+                PayloadProgress::ShortBy(missing) => t!(
+                    "guide_length_short",
+                    declared = read.declared_bytes,
+                    available = read.available_bytes,
+                    missing = missing
+                ),
+                PayloadProgress::Consumed(consumed) => t!(
+                    "guide_length_consumed",
+                    available = read.available_bytes,
+                    consumed = consumed
+                ),
+            }
+            .into_owned(),
+        )
     }
 
     /// Localize only the state owner’s recorded decision. The workbench
@@ -201,6 +228,13 @@ impl SessionState {
                 )
             }
             StateOrigin::Fallback => t!("guide_prefix_fallback", width = state.value),
+            StateOrigin::Description { id } => t!(
+                "guide_prefix_description",
+                packet = id.packet.0,
+                track = id.track.0,
+                entry = id.entry,
+                width = state.value
+            ),
         }
         .into_owned();
         if let Some(rejected) = context.last_rejection {
@@ -239,10 +273,13 @@ impl SessionState {
                 .into_owned(),
             );
         }
-        guide(
-            t!("guide_payload_length"),
-            t!("guide_payload_length_help", hex = declared : {:X}, bytes = declared).into_owned(),
-        )
+        let mut body =
+            t!("guide_payload_length_help", hex = declared : {:X}, bytes = declared).into_owned();
+        if let Some(context) = self.length_context(node.id) {
+            body.push(' ');
+            body.push_str(&context);
+        }
+        guide(t!("guide_payload_length"), body)
     }
 
     fn syntax_guide(

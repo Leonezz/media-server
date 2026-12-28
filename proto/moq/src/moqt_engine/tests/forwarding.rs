@@ -82,7 +82,13 @@ fn source(id: u64, first: bool) -> ObjectDelivery {
 
 fn send(sender: &mut MoqtSessionEngine, alias: TrackAlias, obj: &ForwardedObject) -> bool {
     sender
-        .forward_object(alias, obj, Default::default(), GroupOrder::Ascending, None)
+        .forward_object(
+            alias,
+            obj,
+            Default::default(),
+            GroupOrder::Ascending,
+            Default::default(),
+        )
         .unwrap()
 }
 
@@ -130,9 +136,12 @@ fn independent_nonzero_subgroups_keep_order_deltas_and_real_boundaries() {
         let e = rx.drain_events();
         assert!(
             matches!(e.as_slice(), [MoqtSessionEvent::Object {
+                request_id: started,
+                event: ObjectEvent::Started { location },
+            }, MoqtSessionEvent::Object {
                 request_id,
                 event: ObjectEvent::Live { object, stream_id: Some(upstream), received_at, header_received_at }
-            }] if *request_id == request && *upstream == sid && object == if n == 0 {&first} else {&other}
+            }] if *started == request && *location == object.location && *request_id == request && *upstream == sid && object == if n == 0 {&first} else {&other}
                 && *received_at >= start && received_at < header_received_at
                 && *header_received_at == rx.now - Duration::from_millis(object.payload.len() as u64 + 1)),
             "{e:?}"
@@ -270,7 +279,25 @@ fn first_byte_header_and_fin_times_survive_late_alias_resolution() {
                 rx.handle_uni_stream_data(sid, fragment, n + 1 == fragments.len());
             }
         }
-        let events = rx.drain_events();
+        let mut events = rx.drain_events();
+        let mut partial = Vec::new();
+        events.retain(|event| {
+            if let MoqtSessionEvent::Object {
+                event: ObjectEvent::Started { location },
+                ..
+            } = event
+            {
+                partial.push(location.object.0);
+                return false;
+            }
+            true
+        });
+        let expected = match bind_at {
+            0..=3 => &[1, 4][..],
+            4..=5 => &[4][..],
+            _ => &[],
+        };
+        assert_eq!(partial, expected, "bind at {bind_at}");
         assert_eq!(events.len(), 6, "bind at {bind_at}: {events:?}");
         assert!(matches!(
             events[0],
@@ -331,7 +358,6 @@ fn implicit_publisher_priority_and_malformed_properties_are_track_local() {
         matches!(rx.drain_events().as_slice(),[MoqtSessionEvent::Object{request_id,event:ObjectEvent::MalformedTrack}] if *request_id==request)
     );
     assert!(!rx.is_closed());
-    rx.cancel_upstream(request, StreamResetErrorCode::MalformedTrack);
     assert!(!rx.subscriptions.contains_key(&request));
     assert!(rx.drain_actions().iter().any(|a| matches!(
         a,
@@ -377,8 +403,14 @@ fn rejected_forwarding_write_preserves_cursor_and_inflight_alias() {
     let mut bad = opaque(source(70, false), 2);
     bad.raw_properties = Bytes::from_static(&[1, 127]);
     assert!(
-        tx.forward_object(alias, &bad, Default::default(), GroupOrder::Ascending, None)
-            .is_err()
+        tx.forward_object(
+            alias,
+            &bad,
+            Default::default(),
+            GroupOrder::Ascending,
+            Default::default()
+        )
+        .is_err()
     );
     assert!(send(&mut tx, alias, &opaque(source(70, false), 2)));
     tx.finish_subscription(request, PublishDoneCode::TrackEnded);
@@ -407,7 +439,10 @@ fn forwarding_deadlines_do_not_survive_transport_acceptance_or_refresh_on_credit
                 &object,
                 Default::default(),
                 GroupOrder::Ascending,
-                Some(expires)
+                ForwardingDeadlines {
+                    start_by: None,
+                    finish_by: Some(expires)
+                }
             )
             .unwrap()
         );
@@ -460,7 +495,10 @@ fn expired_datagrams_and_unallocated_subgroups_never_reach_transport() {
                 &first,
                 Default::default(),
                 GroupOrder::Ascending,
-                Some(deadline)
+                ForwardingDeadlines {
+                    start_by: None,
+                    finish_by: Some(deadline)
+                }
             )
             .unwrap()
         );
@@ -482,7 +520,10 @@ fn expired_datagrams_and_unallocated_subgroups_never_reach_transport() {
                 &dgram,
                 Default::default(),
                 GroupOrder::Ascending,
-                Some(deadline)
+                ForwardingDeadlines {
+                    start_by: None,
+                    finish_by: Some(deadline)
+                }
             )
             .unwrap()
         );
@@ -501,7 +542,10 @@ fn expired_datagrams_and_unallocated_subgroups_never_reach_transport() {
                 &dgram,
                 Default::default(),
                 GroupOrder::Ascending,
-                Some(deadline)
+                ForwardingDeadlines {
+                    start_by: None,
+                    finish_by: Some(deadline)
+                }
             )
             .unwrap()
         );
@@ -552,7 +596,10 @@ fn expiry_before_open_handoff_completes_a_finishing_subscription() {
                 &first,
                 Default::default(),
                 GroupOrder::Ascending,
-                (!fin_timeout).then_some(deadline),
+                ForwardingDeadlines {
+                    start_by: None,
+                    finish_by: (!fin_timeout).then_some(deadline)
+                },
             )
             .unwrap()
         );
@@ -858,6 +905,13 @@ fn early_reset_replays_complete_objects_then_settles_the_counted_subgroup() {
                 } if request_id == id && object_id == ObjectId(index) && bytes == payload)),
             }
         }
+        if mode == ObjectMode::Opaque {
+            assert!(matches!(events.next(), Some(MoqtSessionEvent::Object {
+                request_id, event: ObjectEvent::Started { location: Location {
+                    group: GroupId(2), object: ObjectId(8),
+                }}
+            }) if request_id == id));
+        }
         match mode {
             ObjectMode::Opaque => assert!(matches!(events.next(), Some(MoqtSessionEvent::Object {
                 request_id, event: ObjectEvent::SubgroupEnded {
@@ -946,7 +1000,15 @@ fn early_reset_on_pending_publish_counts_even_without_a_complete_object() {
                 }}
             ] if *live == id && *end == id && *stream_id == sid));
         } else {
-            assert!(events.is_empty(), "{events:?}");
+            // RESET prevents delivery, but cannot make a known location disappear.
+            assert!(
+                matches!(events.as_slice(), [
+                MoqtSessionEvent::Object {request_id, event: ObjectEvent::Started {
+                    location: Location { group: GroupId(0), object: ObjectId(0) }
+                }}
+            ] if *request_id == id),
+                "{events:?}"
+            );
         }
         rx.handle_bi_stream_data(request, &[0x0b, 3, 2, 1, 0], true);
         assert!(matches!(rx.drain_events().as_slice(), [
@@ -954,4 +1016,90 @@ fn early_reset_on_pending_publish_counts_even_without_a_complete_object() {
         ] if *request_id == id));
         assert!(!rx.is_closed() && !rx.has_unsettled_pull_streams());
     }
+}
+
+#[test]
+fn a_partial_live_payload_reports_its_location_once_without_emitting_an_object() {
+    let (mut rx, mut tx) = pair();
+    rx.cfg.object_mode = ObjectMode::Opaque;
+    let id = rx
+        .send_subscribe(
+            track(),
+            Default::default(),
+            None,
+            LocationFilter::None,
+            vec![],
+        )
+        .unwrap();
+    let sid = open(&mut rx, &mut tx, id);
+    let reply = RequestStreamMessage::SubscribeOk(SubscribeOkMessage {
+        track_alias: TrackAlias(7),
+        parameters: vec![],
+        track_properties: vec![],
+    })
+    .encode_to_bytes()
+    .unwrap();
+    rx.handle_bi_stream_data(sid, &reply, false);
+    rx.drain_events();
+    let data = data_stream(Side::Server, 0);
+    rx.handle_uni_stream_data(data, &[0x30, 7, 1, 1, 3, b'x'], false);
+    let start = rx.drain_events();
+    rx.handle_uni_stream_data(data, b"y", false);
+    assert!(rx.drain_events().is_empty());
+    rx.handle_uni_stream_data(data, b"z", false);
+    assert!(
+        matches!(rx.drain_events().as_slice(), [MoqtSessionEvent::Object {
+        event: ObjectEvent::Live { object, .. }, ..
+    }] if object.payload.as_ref() == b"xyz")
+    );
+    assert!(matches!(start.as_slice(), [MoqtSessionEvent::Object {
+        request_id, event: ObjectEvent::Started { location: Location { group: GroupId(1), object: ObjectId(1) } }
+    }] if *request_id == id));
+}
+
+#[test]
+fn only_the_first_record_byte_retires_the_cache_start_deadline() {
+    use moq_formats::transport::data_streams::UniStreamHeader;
+    use wire_codec::WireFrame;
+    let (_, mut tx, _, alias) = opaque_pair();
+    let first = tx.now + Duration::from_millis(10);
+    let last = first + Duration::from_millis(5);
+    let object = opaque(source(4, true), 0);
+    assert!(
+        tx.forward_object(
+            alias,
+            &object,
+            Default::default(),
+            GroupOrder::Ascending,
+            ForwardingDeadlines {
+                start_by: Some(first),
+                finish_by: Some(last)
+            }
+        )
+        .unwrap()
+    );
+    let actions = tx.drain_actions();
+    let [
+        MoqtTransportAction::OpenUniDataStream {
+            context,
+            initial_bytes,
+            ..
+        },
+    ] = actions.as_slice()
+    else {
+        panic!("{actions:?}")
+    };
+    let n = UniStreamHeader::peek_frame_len(initial_bytes)
+        .unwrap()
+        .unwrap();
+    let sid = data_stream(Side::Server, 0);
+    tx.register_opened_uni_stream(context, sid);
+    tx.set_subgroup_prefix(sid, 3);
+    tx.accepted_subgroup_bytes(sid, 3 + n);
+    assert_eq!(tx.next_timeout(), Some(first));
+    tx.accepted_subgroup_bytes(sid, 1);
+    assert_eq!(tx.next_timeout(), Some(last));
+    tx.handle_timeout(first);
+    assert!(tx.writable_subgroup(sid, first));
+    assert!(!tx.writable_subgroup(sid, last));
 }

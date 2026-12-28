@@ -56,8 +56,9 @@ pub struct RtpH264Fmtp {
     pub profile_level_id: Option<RtpH264FmtpProfileLevelId>, // TODO: make this a concrete level id
     /// Two hexadecimal octets encoding the constraint flags and level_idc of the highest additional level the receiver can decode.
     pub max_recv_level: Option<[u8; 2]>,
-    /// Selects single NAL unit mode (0, the default), non-interleaved mode (1) or interleaved mode (2).
-    pub packetization_mode: Option<PacketizationMode>, // 0, 1, 2. default to 0
+    /// Selects the H.264 packetization mode. Absence implies single NAL unit mode.
+    #[wire(values = PacketizationMode)]
+    pub packetization_mode: Option<PacketizationMode>,
     /// Sender-declared required de-interleaving buffer size in bytes for interleaved mode.
     pub sprop_deint_buf_req: Option<u64>, // in [0, 4294967295]
     /// Maximum VCL NAL units preceding a VCL NAL unit in transmission order while following it in decoding order.

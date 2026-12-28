@@ -32,8 +32,8 @@ use rtp_formats::{
         RtpTrivialPacket,
         packetizer::RtpTrivialPacketPacketizer,
         sequencer::{
-            RtpBufferAudioItem, RtpBufferItem, RtpBufferVideoItem, RtpBufferedSequencer,
-            RtpTrivialSequencer, SequencerGapWatchdog,
+            PacketOrigins, ReorderDecision, RtpBufferAudioItem, RtpBufferItem, RtpBufferVideoItem,
+            RtpBufferedSequencer, RtpTrivialSequencer, SequencerGapWatchdog,
         },
     },
 };
@@ -62,8 +62,10 @@ pub struct RtpIngestFrame {
     pub frame: MediaFrame,
     /// Access-unit clock position. None for out-of-band SDP configuration.
     pub rtp_timestamp: Option<u32>,
-    /// Source packet timestamp for lineage. None for out-of-band SDP configuration.
+    /// Original header timestamp. Never a unique packet identity.
     pub packet_timestamp: Option<u32>,
+    /// Traced inputs actually assembled by the payload reader, when available.
+    pub origins: PacketOrigins,
 }
 
 /// Deduplicated RFC 4733 DTMF event mapped onto the audio track's presentation timeline.
@@ -73,16 +75,26 @@ pub struct RtpIngestDtmfEvent {
     pub timestamp_nano: u64,
 }
 
+/// One decision per input. Transport admission does not guarantee that
+/// the depacketizer will use this packet or that an access unit is emitted.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RtpAdmission {
+    Reorder {
+        ssrc: u32,
+        decision: ReorderDecision,
+    },
+    RetiredSource,
+    UnexpectedPayloadType,
+}
+
 #[derive(Debug, Default)]
 pub struct RtpIngestOutput {
     /// Recoverable, rate-limited failures for the session owner. Original errors
     /// remain available independently in rejected_packets and rejected_units.
     pub diagnostics: DiagnosticSamples,
     pub frames: Vec<RtpIngestFrame>,
-    /// Source of the input packet admitted to the transport window by
-    /// this push. None for duplicates, discarded input and polls. A codec
-    /// can still reject the payload after transport admission.
-    pub accepted_ssrc: Option<u32>,
+    /// Absent on watchdog polls, explicit gap abandonment and EOF.
+    pub admission: Option<RtpAdmission>,
     /// Further ordered input is ready. In live operation the next deadline
     /// is immediate. At EOF call finish again after delivering this batch.
     pub more: bool,
@@ -96,6 +108,13 @@ pub struct RtpIngestOutput {
 }
 
 impl RtpIngestOutput {
+    pub fn accepted_ssrc(&self) -> Option<u32> {
+        match self.admission? {
+            RtpAdmission::Reorder { ssrc, decision } if decision.accepted() => Some(ssrc),
+            _ => None,
+        }
+    }
+
     pub fn into_media_frames(self) -> Vec<MediaFrame> {
         self.frames.into_iter().map(|item| item.frame).collect()
     }
@@ -269,7 +288,7 @@ impl RtpIngestTrackEngine {
     }
 
     /// Visit the original RTP timestamps still needed by either reorder
-    /// window. Used on demand by observers retaining packet-to-frame links.
+    /// window. These are clock positions, never packet-to-frame identities.
     pub fn visit_pending_packet_timestamps(&self, mut visit: impl FnMut(u32)) {
         for packet in &self.ordered {
             visit(packet.header.timestamp);
@@ -295,7 +314,10 @@ impl RtpIngestTrackEngine {
             .is_some_and(|state| received == state.payload_type);
         if received != expected && !is_dtmf {
             let error = rtp_formats::errors::RtpError::UnexpectedPayloadType { expected, received };
-            let mut out = RtpIngestOutput::default();
+            let mut out = RtpIngestOutput {
+                admission: Some(RtpAdmission::UnexpectedPayloadType),
+                ..Default::default()
+            };
             if let Some(count) = self.rejected.record() {
                 out.diagnostics.record(
                     SampleLevel::Detail,
@@ -323,7 +345,10 @@ impl RtpIngestTrackEngine {
                 .retired_source
                 .is_some_and(|(id, until)| id == ssrc && now < until)
             {
-                return Ok(RtpIngestOutput::default());
+                return Ok(RtpIngestOutput {
+                    admission: Some(RtpAdmission::RetiredSource),
+                    ..Default::default()
+                });
             }
             let cfg = &self.source_config;
             let mut next = Self::from_sdp(
@@ -350,7 +375,7 @@ impl RtpIngestTrackEngine {
             *self = next;
         }
         self.ssrc = Some(ssrc);
-        let accepted = self
+        let decision = self
             .pkt_sequencer
             .enqueue_with_reserved_bytes(packet, self.ordered_bytes)?;
         let mut ordered = self.pkt_sequencer.try_dump();
@@ -359,7 +384,7 @@ impl RtpIngestTrackEngine {
                 .observe_and_poll(now, &mut self.pkt_sequencer),
         );
         let mut out = self.feed_live(now, ordered);
-        out.accepted_ssrc = accepted.then_some(ssrc);
+        out.admission = Some(RtpAdmission::Reorder { ssrc, decision });
         Ok(out)
     }
 
@@ -599,10 +624,12 @@ impl RtpIngestTrackEngine {
             };
             self.latest_pts_ns = self.latest_pts_ns.max(pts_ns);
             let packet_timestamp = item.packet_timestamp();
+            let origins = item.origins().clone();
             let from_packet = |frame| RtpIngestFrame {
                 frame,
                 rtp_timestamp: Some(item_rtp_ts),
                 packet_timestamp: Some(packet_timestamp),
+                origins: origins.clone(),
             };
             if let RtpBufferItem::Audio(RtpBufferAudioItem::Inband { config, format, .. }) = &item
                 && !self
@@ -628,6 +655,7 @@ impl RtpIngestTrackEngine {
                     frame: initial_cfg,
                     rtp_timestamp: None,
                     packet_timestamp: None,
+                    origins: PacketOrigins::default(),
                 });
             }
             if let Some((sig, mut config_frame)) = inband {
@@ -646,9 +674,12 @@ impl RtpIngestTrackEngine {
                 }
                 self.last_inband_config_sig = Some(sig);
                 out.inband_config_updated = true;
-                out.frames.push(from_packet(
-                    config_frame.with_video_layer(self.layer_id.clone()),
-                ));
+                // A configuration may come from previously cached parameter
+                // sets. The access unit triggering it is not its byte source.
+                out.frames.push(RtpIngestFrame {
+                    origins: PacketOrigins::default(),
+                    ..from_packet(config_frame.with_video_layer(self.layer_id.clone()))
+                });
             }
 
             let frame = frame_from_rtp(item, pts_ns, self.clock_rate, self.aac_channels)
@@ -1444,18 +1475,18 @@ mod tests {
         let packet = |ssrc, seq, ts| rtp_packet(ssrc, seq, ts, 111, &[0xf8, 0, 0xfe]);
         ingress.push_rtp(now, packet(1, 300, 1_000_000)).unwrap();
         let first = ingress.push_rtp(now, packet(1, 301, 1_000_960)).unwrap();
-        assert_eq!(first.accepted_ssrc, Some(1));
+        assert_eq!(first.accepted_ssrc(), Some(1));
         assert_eq!(
             first.frames[0].frame.get_presentation_timestamp_ns(),
             20_000_000
         );
         let pending = ingress.push_rtp(now, packet(1, 303, 1_002_880)).unwrap();
-        assert_eq!(pending.accepted_ssrc, Some(1));
+        assert_eq!(pending.accepted_ssrc(), Some(1));
         let duplicate = ingress.push_rtp(now, packet(1, 303, 1_002_880)).unwrap();
-        assert_eq!(duplicate.accepted_ssrc, None);
+        assert_eq!(duplicate.accepted_ssrc(), None);
         assert!(ingress.poll_timeout().is_some());
         let changed = ingress.push_rtp(now, packet(2, 9, 400)).unwrap();
-        assert_eq!(changed.accepted_ssrc, Some(2));
+        assert_eq!(changed.accepted_ssrc(), Some(2));
         assert_eq!(
             changed
                 .frames
@@ -1468,7 +1499,7 @@ mod tests {
         assert!(ingress.poll_timeout().is_none());
         let retired = ingress.push_rtp(now, packet(1, 302, 1_001_920)).unwrap();
         assert!(retired.frames.is_empty());
-        assert_eq!(retired.accepted_ssrc, None);
+        assert_eq!(retired.accepted_ssrc(), None);
         let next = ingress.push_rtp(now, packet(2, 10, 1360)).unwrap();
         assert_eq!(
             next.frames[0].frame.get_presentation_timestamp_ns(),
@@ -2514,7 +2545,7 @@ mod tests {
 
         let ssrc = 0xCAFE_BABEu32;
         let out0 = ingest.push_rtp(t0, make_audio(10, 8_000, ssrc)).unwrap();
-        assert_eq!(out0.accepted_ssrc, Some(ssrc));
+        assert_eq!(out0.accepted_ssrc(), Some(ssrc));
         assert_eq!(ingest.poll_timeout(), None);
 
         // Interleaved DTMF packets share seq 11, 12, 13 with audio seq 10, 14 — zero gaps/stalls!
@@ -2524,13 +2555,13 @@ mod tests {
                 make_dtmf(11, 8_160, ssrc, 5, false, 160),
             )
             .unwrap();
-        assert_eq!(out1.accepted_ssrc, Some(ssrc));
+        assert_eq!(out1.accepted_ssrc(), Some(ssrc));
         assert_eq!(ingest.poll_timeout(), None);
 
         let out2 = ingest
             .push_rtp(t0 + Duration::from_millis(40), make_audio(12, 8_160, ssrc))
             .unwrap();
-        assert_eq!(out2.accepted_ssrc, Some(ssrc));
+        assert_eq!(out2.accepted_ssrc(), Some(ssrc));
         assert_eq!(ingest.poll_timeout(), None);
         assert_eq!(out2.frames.len(), 1);
 
@@ -2540,7 +2571,7 @@ mod tests {
                 make_dtmf(13, 8_160, ssrc, 5, true, 480),
             )
             .unwrap();
-        assert_eq!(out3.accepted_ssrc, Some(ssrc));
+        assert_eq!(out3.accepted_ssrc(), Some(ssrc));
         assert_eq!(ingest.poll_timeout(), None);
         assert_eq!(out3.dtmf_events.len(), 1);
         assert_eq!(out3.dtmf_events[0].event.event, 5);
@@ -2551,7 +2582,7 @@ mod tests {
         let out4 = ingest
             .push_rtp(t0 + Duration::from_millis(80), make_audio(14, 8_320, ssrc))
             .unwrap();
-        assert_eq!(out4.accepted_ssrc, Some(ssrc));
+        assert_eq!(out4.accepted_ssrc(), Some(ssrc));
         assert_eq!(ingest.poll_timeout(), None);
 
         let out5 = ingest
@@ -2572,14 +2603,14 @@ mod tests {
                 make_audio(1, 1_000, new_ssrc),
             )
             .unwrap();
-        assert_eq!(sw.accepted_ssrc, Some(new_ssrc));
+        assert_eq!(sw.accepted_ssrc(), Some(new_ssrc));
         let retired = ingest
             .push_rtp(
                 t0 + Duration::from_millis(130),
                 make_dtmf(16, 8_640, ssrc, 1, true, 160),
             )
             .unwrap();
-        assert_eq!(retired.accepted_ssrc, None);
+        assert_eq!(retired.accepted_ssrc(), None);
         assert!(retired.dtmf_events.is_empty());
     }
 

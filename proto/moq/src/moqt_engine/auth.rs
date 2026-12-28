@@ -170,7 +170,17 @@ impl TokenCache {
                     )?;
                 }
                 AuthToken::UseValue { .. } => {}
-                AuthToken::UseAlias { alias } | AuthToken::Delete { alias } => {
+                AuthToken::Delete { alias } => {
+                    // §8.9 scopes alias ownership to the sender and session.
+                    // Deleting it neither uses a credential nor grants access.
+                    let entry = self
+                        .entries
+                        .remove(alias)
+                        .ok_or(SessionErrorCode::UnknownAuthTokenAlias)?;
+                    self.size -= TOKEN_OVERHEAD + entry.value.len() as u64;
+                    continue;
+                }
+                AuthToken::UseAlias { alias } => {
                     let alias = *alias;
                     let entry = self
                         .entries
@@ -178,11 +188,6 @@ impl TokenCache {
                         .ok_or(SessionErrorCode::UnknownAuthTokenAlias)?;
                     if !entry.allows(scope) {
                         invalid.get_or_insert(RequestErrorCode::Unauthorized);
-                        continue;
-                    }
-                    if matches!(token, AuthToken::Delete { .. }) {
-                        self.size -= TOKEN_OVERHEAD + entry.value.len() as u64;
-                        self.entries.remove(&alias);
                         continue;
                     }
                     entry.scope.get_or_insert_with(&mut retain_scope);

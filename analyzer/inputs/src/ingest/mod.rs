@@ -82,6 +82,9 @@ pub struct ContainerConfigs {
     pub(crate) audio_configs: imbl::HashMap<FrameId, crate::audio::IndexedAudioConfig>,
     pub(crate) matroska: matroska::Records,
     pub(crate) loc_packets: imbl::HashMap<crate::TransportId, crate::PacketId>,
+    pub(crate) rtp_evidence: imbl::HashMap<crate::TransportId, crate::RtpEvidence>,
+    pub(crate) deliveries: imbl::HashMap<crate::TransportId, crate::DeliveryEvidence>,
+    pub(crate) delivery_events: imbl::HashMap<FrameId, crate::SnapshotVec<crate::TransportId>>,
     pub(crate) ogg: ogg::Records,
     pub(crate) ivf: ivf::IvfRecords,
     pub(crate) mp4: mp4::Mp4Records,
@@ -113,6 +116,40 @@ impl RecordMetadata {
 }
 
 impl ContainerConfigs {
+    pub fn record_delivery(
+        &mut self,
+        event: crate::TransportId,
+        evidence: crate::DeliveryEvidence,
+    ) {
+        if let Some(record) = evidence.record {
+            self.delivery_events.entry(record).or_default().push(event);
+        }
+        self.deliveries.insert(event, evidence);
+    }
+
+    pub fn record_rtp_evidence(
+        &mut self,
+        record: crate::TransportId,
+        evidence: crate::RtpEvidence,
+    ) {
+        self.rtp_evidence.insert(record, evidence);
+    }
+
+    /// Resolve a late datagram only through the original capture unit.
+    pub fn link_rtp_packet(
+        &mut self,
+        record: crate::TransportId,
+        unit: u64,
+        packet: crate::PacketId,
+    ) {
+        if let Some(evidence) = self.rtp_evidence.get_mut(&record)
+            && evidence.unit == unit
+            && evidence.packet_id.is_none()
+        {
+            evidence.packet_id = Some(packet);
+        }
+    }
+
     pub(crate) fn metadata(&self, id: FrameId) -> RecordMetadata {
         self.project
             .and_then(|lookup| lookup(self, id))
@@ -376,8 +413,10 @@ impl SampleFraming for crate::AnalysisSession {
     /// Width of the NAL length prefix in this coded sample. Parameter sets in
     /// configuration records have their own lengths, independent of this width.
     fn sample_nalu_length_size(&self, id: FrameId) -> Option<u8> {
+        if let Some(binding) = self.framing().and_then(|index| index.widths.binding(id)) {
+            return Some(binding.state.value);
+        }
         match self.format {
-            crate::formats::FLV => Some(self.framing()?.widths.binding(id)?.state.value),
             // A failed payload still uses the width of its validated
             // description. Configuration records have no sample clock.
             crate::formats::MATROSKA => {
@@ -394,7 +433,9 @@ impl SampleFraming for crate::AnalysisSession {
     /// independent of the active inspector and of the size of a coded picture.
     /// A damaged sample or incomplete prefix alone is not evidence of a short NAL.
     fn truncated_nalu_size(&self, id: FrameId) -> Option<(u64, usize)> {
-        if let Some(index) = self.framing() {
+        if let Some(index) = self.framing()
+            && index.widths.binding(id).is_some()
+        {
             let analyzer_core::LengthFailure::ShortPayload {
                 declared,
                 available,

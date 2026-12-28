@@ -458,6 +458,7 @@ function fixture(t, {
       unis.push(writes);
       const isSetup = unis.length === 1;
       if (isSetup) calls.requests++;
+      if (calls.openUni) await calls.openUni(writes);
       return new WritableStream({
         write(bytes) {
           writes.push(bytes);
@@ -466,7 +467,10 @@ function fixture(t, {
             if (setup) c.enqueue(Uint8Array.from(setup));
           } }));
         },
-        close() { writes.closed = true; },
+        async close() {
+          if (calls.closeUni) await calls.closeUni(writes);
+          writes.closed = true;
+        },
       });
     }
     async createBidirectionalStream() {
@@ -475,7 +479,10 @@ function fixture(t, {
       let reply;
       const readable = new ReadableStream({ start(c) { reply = c; replies.set(i, c); } });
       const writable = new WritableStream({ write(data) {
-        if (requests.has(i)) { requests.get(i).push(data); return; }
+        if (requests.has(i)) {
+          requests.get(i).push(data);
+          return calls.onReply?.(i, data);
+        }
         requests.set(i, [data]);
         if (i === stall) { entered.resolve(reply); return; }
         if (refused) { reply.enqueue(Uint8Array.of(5, 3, refusalCode, 0, 0)); return; }
@@ -972,6 +979,112 @@ test('object initialization survives a bitrate update but not a change of audio 
   assert.deepEqual(calls.errors, []);
 });
 
+function keyFrame(calls, timestamp = 100) {
+  calls.output({ type: 'key', timestamp, byteLength: 1, copyTo(dst) { dst.set([5]); } },
+    { decoderConfig: { codec: 'avc1.42001f', description: Uint8Array.of(1, 66, 0, 31).buffer } });
+}
+
+async function publishedGroup(stream) {
+  return (await subgroupReader(stream[0]).readUniHeader()).groupId;
+}
+
+test('publisher restarts advance both group sequences for the same name even with a stalled or regressing clock', async t => {
+  let now = Date.now();
+  t.mock.method(Date, 'now', () => now);
+  let previous = 0n;
+  for (const round of ['first', 'same tick', 'clock rollback']) {
+    if (round === 'clock rollback') now -= 60_000;
+    await t.test(round, async child => {
+      const { calls, unis, requests } = fixture(child, { publishing: true });
+      const handle = await startMoqPublish(publish);
+      keyFrame(calls);
+      keyFrame(calls, 200);
+      await handle.stop();
+      const [catalog, video, nextVideo, nextCatalog] = await Promise.all(unis.slice(1).map(publishedGroup));
+      assert.ok(catalog > previous && video > previous);
+      assert.equal(nextVideo, video + 1n);
+      assert.equal(nextCatalog, catalog + 1n);
+      previous = nextVideo > nextCatalog ? nextVideo : nextCatalog;
+      for (const request of requests.values()) assert.deepEqual([...request.at(-1)], [11, 3, 2, 2, 0]);
+    });
+  }
+});
+
+for (const [reason, frame, code] of [
+  ['PAUSED=2', [2, 4, 1, 1, 0x11, 2], 0x305],
+  ['PAUSED=2 after an unsupported timeout', [2, 6, 1, 2, 2, 0, 0x0f, 2], 0x305],
+  ['PUBLISH_STATE_NOTIFY from a subscriber', [0x22, 1, 0], 0x304],
+]) {
+  test('publisher closes the session for ' + reason, async t => {
+    const { calls, requests, replies } = fixture(t, { publishing: true });
+    const handle = await startMoqPublish(publish);
+    t.after(handle.stop);
+    replies.get(2).enqueue(Uint8Array.from(frame));
+    await setImmediate();
+    assert.equal(calls.closeCode, code);
+    assert.equal(requests.get(2).length, 1, 'no application rejection for a protocol error');
+  });
+}
+
+test('publisher rejects an unsupported update before any media with zero streams', async t => {
+  const { replies, requests } = fixture(t, { publishing: true });
+  const handle = await startMoqPublish(publish);
+  t.after(handle.stop);
+  replies.get(2).enqueue(Uint8Array.of(2, 4, 1, 1, 0x11, 0));
+  await setImmediate();
+  assert.deepEqual(requests.get(2).slice(1).map(data => [...data]), [[5, 3, 3, 0, 0], [11, 3, 8, 0, 0]]);
+});
+
+test('failed update queued behind a blocked acknowledgement wins a concurrent stop', async t => {
+  const { calls, requests, replies, unis } = fixture(t, { publishing: true });
+  const hold = Promise.withResolvers();
+  calls.onReply = (id, bytes) => id === 2 && bytes[0] === MSG_REQUEST_OK ? hold.promise : undefined;
+  const handle = await startMoqPublish(publish);
+  t.after(() => { hold.resolve(); return handle.stop(); });
+  keyFrame(calls);
+  await setImmediate();
+  replies.get(2).enqueue(Uint8Array.of(2, 4, 1, 1, 0x20, 1, 2, 4, 3, 1, 0x11, 1));
+  await setImmediate();
+  assert.equal(unis[2].closed, true);
+  const stopping = handle.stop();
+  await setImmediate();
+  hold.resolve();
+  await stopping;
+  assert.deepEqual(requests.get(2).slice(1).map(bytes => bytes[0]), [MSG_REQUEST_OK, MSG_REQUEST_ERROR, MSG_PUBLISH_DONE]);
+  assert.deepEqual([...requests.get(2).at(-1)], [11, 3, 8, 1, 0]);
+});
+
+for (const pending of ['open', 'close']) {
+  test('failed update seals the publisher and waits for media ' + pending + ' before PUBLISH_DONE', async t => {
+    const { calls, profile, requests, replies, unis } = fixture(t, { publishing: true });
+    const hold = Promise.withResolvers();
+    const closedAtDone = [];
+    calls[pending === 'open' ? 'openUni' : 'closeUni'] = stream => stream === unis[2] ? hold.promise : undefined;
+    calls.onReply = (id, bytes) => {
+      if (id === 2 && bytes[0] === MSG_PUBLISH_DONE) closedAtDone.push(unis[2].closed);
+    };
+    const handle = await startMoqPublish({ ...publish, onError: profile.onError });
+    t.after(() => { hold.resolve(); return handle.stop(); });
+    keyFrame(calls);
+    await setImmediate();
+    assert.equal(unis.length, 3);
+    replies.get(2).enqueue(Uint8Array.of(2, 4, 1, 1, 0x20, 1, 2, 4, 3, 1, 0x11, 1));
+    await setImmediate();
+    assert.deepEqual(requests.get(2).slice(1).map(bytes => bytes[0]), [MSG_REQUEST_OK, MSG_REQUEST_ERROR]);
+    assert.deepEqual(closedAtDone, []);
+    assert.equal(calls.closes, 0);
+    keyFrame(calls, 200);
+    await setImmediate();
+    const stopping = handle.stop();
+    hold.resolve();
+    await stopping;
+    assert.deepEqual(closedAtDone, [true]);
+    assert.deepEqual([...requests.get(2).at(-1)], [11, 3, 8, 1, 0]);
+    assert.equal(unis.length, 3, 'no reopening the failed track or publishing a final catalog after failure');
+    assert.equal(calls.closes, 1);
+  });
+}
+
 test('publisher emits object-property init, answers an update on the same bidi and drains before PUBLISH_DONE', async t => {
   const { calls, profile, requests, replies, unis } = fixture(t, { publishing: true });
   const handle = await startMoqPublish({ ...publish, onError: profile.onError });
@@ -997,7 +1110,8 @@ test('publisher emits object-property init, answers an update on the same bidi a
   assert.deepEqual(object.properties.get(13n), description);
   replies.get(2).enqueue(Uint8Array.of(2, 4, 1, 1, 0x32, 1));
   await setImmediate();
-  assert.deepEqual([...requests.get(2).at(-1)], [7, 4, 1, 9, 0, 0]);
+  const group = encodeVi64(await publishedGroup(unis[2]));
+  assert.deepEqual([...requests.get(2).at(-1)], [7, 3 + group.length, 1, 9, ...group, 0]);
   calls.output({ ...key, timestamp: 200 });
   await Promise.all([handle.stop(), handle.stop()]);
   assert.deepEqual((await first(3)).properties.get(13n), description);
@@ -1566,7 +1680,7 @@ test('AVC trial and launch use the exact requested bitrate and reject failing ke
 });
 
 function audioPublisher(t) {
-  const { calls, profile, install } = fixture(t, { publishing: true });
+  const { calls, profile, install, unis, requests } = fixture(t, { publishing: true });
   const track = Object.assign(new EventTarget(), {
     getSettings: () => ({ sampleRate: 48_000, channelCount: 2 }),
     stop: t.mock.fn(),
@@ -1581,11 +1695,36 @@ function audioPublisher(t) {
   };
   install('AudioEncoder', class {
     static async isConfigSupported() { return { supported: true }; }
+    constructor({ output }) { this.output = output; }
     configure() {}
+    encode({ timestamp }) { this.output({ timestamp, byteLength: 1, copyTo(dst) { dst[0] = 6; } }); }
     close() { calls.audioCloses++; }
   });
-  return { options, calls, track, input, cancel, readable };
+  return { options, calls, track, input, cancel, readable, unis, requests };
 }
+
+test('audio groups follow the video group origin but only count streams actually opened', async t => {
+  const { options, calls, input, unis, requests } = audioPublisher(t);
+  const handle = await startMoqPublish({ ...options, videoCodec: 'vp8' });
+  t.after(handle.stop);
+  const sample = timestamp => input.enqueue({
+    timestamp, duration: 20_000, sampleRate: 48_000, numberOfChannels: 2, close() {},
+  });
+  sample(0);
+  await setImmediate();
+  for (const timestamp of [100, 200, 300]) {
+    calls.output({ type: 'key', timestamp, byteLength: 1, copyTo(dst) { dst[0] = 5; } });
+  }
+  await setImmediate();
+  sample(20_000);
+  await setImmediate();
+  await handle.stop();
+  const [audio, first, second, third, nextAudio] = await Promise.all(unis.slice(2, 7).map(publishedGroup));
+  assert.ok(first > 0n);
+  assert.deepEqual([audio, second, third, nextAudio], [first, first + 1n, first + 2n, first + 2n]);
+  assert.deepEqual([...requests.get(2).at(-1)], [11, 3, 2, 3, 0]);
+  assert.deepEqual([...requests.get(3).at(-1)], [11, 3, 2, 2, 0]);
+});
 
 test('native audio EOF during capability checks prevents even endpoint discovery', async t => {
   const { options, calls, track, input, readable } = audioPublisher(t);
