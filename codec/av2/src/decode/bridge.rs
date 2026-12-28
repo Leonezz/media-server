@@ -27,7 +27,7 @@ enum Slot {
     Key(Arc<rav2d::Picture>),
     Native(Weak<rav2d::FrameHeader>),
     Bridge(Arc<Planar>),
-    Verified(Arc<FrameHashes>),
+    Hashes(Arc<FrameHashes>),
 }
 
 #[expect(
@@ -179,9 +179,9 @@ impl References {
         }
     }
 
-    // Checked producers cannot source a bridge. Retain the verified
-    // ungrained hashes for later show-existing instructions.
-    pub(super) fn observe_verified(
+    // These producers cannot source a bridge. A later show-existing
+    // instruction can carry the first declaration for this slot.
+    pub(super) fn observe_hashes(
         &mut self,
         frame: &Av2CodedFrame,
         hashes: FrameHashes,
@@ -193,14 +193,14 @@ impl References {
             .info()
             .refresh_mask()
             .ok_or(DecodeError::MissingReference)?;
-        let value = (transition.stored != 0).then(|| Slot::Verified(Arc::new(hashes)));
+        let value = (transition.stored != 0).then(|| Slot::Hashes(Arc::new(hashes)));
         self.commit(transition, mask, value);
         Ok(())
     }
 
-    pub(super) fn verified(&self, slot: u8) -> Result<&FrameHashes, DecodeError> {
+    pub(super) fn hashes(&self, slot: u8) -> Result<&FrameHashes, DecodeError> {
         match self.slots.get(usize::from(slot)).and_then(Option::as_ref) {
-            Some(Slot::Verified(hashes)) => Ok(hashes),
+            Some(Slot::Hashes(hashes)) => Ok(hashes),
             _ => Err(DecodeError::MissingReference),
         }
     }
@@ -296,7 +296,7 @@ impl References {
             crop,
             chroma: seq.prefix.chroma_format_idc,
             order_hint: info.order_hint,
-            requires_raw_hash: false,
+            raw_hash_policy: None,
         })
     }
 }

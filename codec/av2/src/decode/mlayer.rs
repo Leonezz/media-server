@@ -5,9 +5,9 @@
 use super::DecodeError;
 use crate::{assembly::Av2CodedFrame, obu::Av2ObuType};
 
-/// The backend can disagree on a smaller producer itself, or on a full
-/// size picture using scaled references. Unused slots do not participate.
-pub(super) fn requires_raw_hash(frame: &Av2CodedFrame) -> bool {
+/// A reduced picture or one using scaled samples can be checked again
+/// when redisplayed. Ignore unused slots belonging to other producers.
+pub(super) fn scaled_output(frame: &Av2CodedFrame) -> bool {
     let seq = frame.config().syntax();
     let s = &seq.prefix;
     let info = frame.info();

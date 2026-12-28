@@ -9,6 +9,7 @@ use sha2::{Digest, Sha256};
 use yams_diagnostics::DiagnosticReport;
 
 const SCALED: &[u8] = include_bytes!("../../../../codec/av2/tests/data/avm-mlayer-scaled.obu");
+const MONO: &[u8] = include_bytes!("../../../../codec/av2/tests/data/avm-mlayer-mono-edge.obu");
 const TIP: &[u8] = include_bytes!("../../../../codec/av2/tests/data/avm-mlayer-tip.obu");
 const SCALED_HASHES: [&str; 6] = [
     "dad36f504b9eedd681ff21cdf1e029dd53aeb16ac783aaac3774a46abd7e94f4",
@@ -21,8 +22,12 @@ const SCALED_HASHES: [&str; 6] = [
 
 fn verify(frame: &DecodedVideoFrame, side: u32, expected: &str) {
     assert_eq!((frame.width(), frame.height()), (side, side));
-    assert_eq!(frame.source_bit_depth(), 8);
     assert_eq!(frame.layout(), PlaneLayout::Yuv420);
+    verify_samples(frame, expected);
+}
+
+fn verify_samples(frame: &DecodedVideoFrame, expected: &str) {
+    assert_eq!(frame.source_bit_depth(), 8);
     let mut hash = Sha256::new();
     for plane in frame.planes.as_u8().unwrap() {
         hash.update(plane);
@@ -147,10 +152,39 @@ fn derived_and_explicit_cross_layer_redisplays_keep_the_hidden_producer() {
 
 #[test]
 fn scaled_redisplay_hash_failure_stays_at_the_instruction_on_cold_and_hot_paths() {
+    // The SEF can carry the first raw declaration. Drop both suffix
+    // declarations while keeping the producer OBUs byte-for-byte.
+    for producers in [
+        SCALED[..168].to_vec(),
+        [&SCALED[..63], &SCALED[85..113]].concat(),
+    ] {
+        check_redisplay(producers, &SCALED[113..168], |frame| {
+            verify(frame, 64, SCALED_HASHES[1]);
+        });
+    }
+    check_redisplay(
+        [&MONO[..57], &MONO[79..93]].concat(),
+        &MONO[93..116],
+        |frame| {
+            assert_eq!((frame.width(), frame.height()), (52, 68));
+            assert_eq!(frame.layout(), PlaneLayout::Monochrome);
+            verify_samples(
+                frame,
+                "4f575101cb228947d88ec017346874a107a60cf1b2c53de6ba76da8f0a27c903",
+            );
+        },
+    );
+}
+
+fn check_redisplay(
+    mut producers: Vec<u8>,
+    suffix: &[u8],
+    verify_target: impl Fn(&DecodedVideoFrame),
+) {
+    producers.extend([1, 8, 4, 0xb0, 0x20, 0xc8, 0x0c]);
+    producers.extend(suffix);
     for corrupt in [false, true] {
-        let mut data = SCALED[..168].to_vec();
-        data.extend([1, 8, 4, 0xb0, 0x20, 0xc8, 0x0c]);
-        data.extend(&SCALED[113..168]);
+        let mut data = producers.clone();
         if corrupt {
             let last = data.len() - 2;
             data[last] ^= 1;
@@ -164,7 +198,7 @@ fn scaled_redisplay_hash_failure_stays_at_the_instruction_on_cold_and_hot_paths(
         assert_eq!(event.target, Ok(target.id));
         let check = |state| {
             if !corrupt {
-                return verify(&ready(state), 64, SCALED_HASHES[1]);
+                return verify_target(&ready(state));
             }
             let DecodeState::Undecodable { missing_prereq, .. } = state else {
                 panic!("unverified scaled redisplay returned pixels");
@@ -186,7 +220,7 @@ fn scaled_redisplay_hash_failure_stays_at_the_instruction_on_cold_and_hot_paths(
             VideoSelection::Picture(target.id),
             || false,
         ));
-        verify(&raw, 64, SCALED_HASHES[1]);
+        verify_target(&raw);
         check(video.decode_thumbnail(&session, id, || false));
     }
 }

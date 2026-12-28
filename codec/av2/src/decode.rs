@@ -214,7 +214,7 @@ fn check_frame(frame: &Av2CodedFrame, other: u64) -> Result<u64, DecodeError> {
     if !matches!(s.bit_depth(), 8 | 10) {
         return Err(DecodeError::Unsupported("sample format"));
     }
-    chroma::required(frame)?;
+    chroma::raw_hashes(frame)?;
     // §5.18.3.1 clips a difference of expanded order hints. rav2d uses
     // signed modular subtraction on its u8 frame offsets. Within 127
     // steps both directions and equality are exact, including at wrap.
@@ -385,7 +385,7 @@ pub struct Picture {
     crop: (u32, u32, u32, u32),
     chroma: Av2ChromaFormat,
     order_hint: Option<u16>,
-    requires_raw_hash: bool,
+    raw_hash_policy: Option<chroma::RawHashPolicy>,
 }
 
 // Keep the allocation-free backend path inline. When synthesis is needed,
@@ -448,7 +448,7 @@ impl Picture {
         {
             return Err(DecodeError::InconsistentPicture);
         }
-        let expected = chroma::required(frame)?;
+        let expected = chroma::raw_hashes(frame)?;
         let samples = if expected.is_some() {
             Reconstruction::Backend(raw)
         } else {
@@ -459,14 +459,14 @@ impl Picture {
             crop,
             chroma,
             order_hint,
-            requires_raw_hash: expected.is_some(),
+            raw_hash_policy: expected.as_ref().map(|raw| raw.policy),
         };
         if let Some(expected) = expected {
             let actual = picture
                 .frame_hashes(&mut || false)?
                 .ok_or(DecodeError::InconsistentPicture)?;
             expected.verify(&actual)?;
-            bridges.observe_verified(frame, actual)?;
+            bridges.observe_hashes(frame, actual)?;
         }
         if output_mode == OutputMode::Reconstruction {
             return Ok(picture);
@@ -757,8 +757,8 @@ impl LayerDecoder {
         if let Some(slot) = frame.info().frame_to_show_map_idx {
             // Section 6.17 permits a new explicit presentation hint. A SEF
             // does not reconstruct or refresh reference samples.
-            if let Some(expected) = chroma::required(frame)? {
-                expected.verify(self.bridges.verified(slot)?)?;
+            if let Some(expected) = chroma::raw_hashes(frame)? {
+                expected.verify(self.bridges.hashes(slot)?)?;
             }
             return Ok(None);
         }

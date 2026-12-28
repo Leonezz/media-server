@@ -798,7 +798,7 @@ impl Av2 {
         let (output, display, require_raw) = match selected {
             Av2Render::Reconstruction => (input.assembly, false, false),
             Av2Render::Display => (input.assembly, true, false),
-            Av2Render::Redisplay(frame) => (frame, true, pic.requires_raw_hash()),
+            Av2Render::Redisplay(frame) => (frame, true, pic.checks_redisplay_hashes()),
         };
         let FrameSyntax::Av2 {
             color, film_grain, ..

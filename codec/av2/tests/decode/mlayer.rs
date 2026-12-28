@@ -1,7 +1,7 @@
-//! AVM 1.0.0 scalable_encoder, two embedded layers of an 8-bit I420
-//! ramp. The local LCR references no global record. Both layers of each
-//! shown TU use the same order hint. The scaled cases include AVM's raw
-//! MD5s, alternating whole-picture and per-plane suffix declarations.
+//! AVM 1.0.0 scalable_encoder, two embedded layers of an 8-bit ramp.
+//! The local LCR references no global record. Both layers of each shown
+//! TU use the same order hint. The scaled cases exercise optional
+//! whole-picture and per-plane raw MD5 suffix declarations.
 //! The expected SHA-256 digests are over the independent avmdec output.
 
 use super::*;
@@ -464,8 +464,15 @@ fn coincident_compound_references_keep_their_saved_order_and_optflow_syntax() {
     );
 }
 
+fn without_hashes(data: &[u8]) -> Vec<u8> {
+    // The only metadata in these fixtures is the raw frame hash.
+    let mut stream = Av2ObuStream::decode_exact(data).unwrap();
+    stream.obus.retain(|obu| obu.metadata().is_none());
+    stream.encode_to_vec().unwrap()
+}
+
 #[test]
-fn reduced_producers_and_their_selected_references_require_independent_proof() {
+fn reduced_and_scaled_producers_accept_optional_raw_hashes() {
     let stream = units(SCALED);
     assert!(stream[0].is_closed_random_access());
     for (t, unit) in stream.iter().enumerate() {
@@ -479,76 +486,82 @@ fn reduced_producers_and_their_selected_references_require_independent_proof() {
     for mode in [OutputMode::Reconstruction, OutputMode::Display] {
         let pictures = decode_mode(&stream, mode);
         assert_eq!(pictures.len(), 6);
-        assert!(pictures.iter().all(Picture::requires_raw_hash));
+        assert!(pictures.iter().all(Picture::checks_redisplay_hashes));
+        assert!(pictures.iter().all(|p| !p.requires_raw_hash()));
         assert_eq!(pixel_hash(&pictures), SCALED_HASH);
     }
     // An unrelated smaller slot is live at M1, but its independent key
     // and its redisplay use no scaled references.
     let separate = units(&independent_key());
     let pictures = decode(&separate);
-    assert!(pictures[0].requires_raw_hash());
-    assert!(!pictures[1].requires_raw_hash());
+    assert!(pictures[0].checks_redisplay_hashes());
+    assert!(!pictures[1].checks_redisplay_hashes());
     assert_eq!(rendered(&separate, OutputMode::Reconstruction).0, [0, 1, 1]);
-    for data in [
-        [&SCALED[..63], &SCALED[85..168]].concat(),
-        SCALED[..113].to_vec(),
-    ] {
-        let unproven = units(&data);
-        let mut decoder = Decoder::default();
-        for result in [
-            check_unit(&unproven[0]),
-            decoder.decode_frame(&unproven[0], 0).map(|_| ()),
-        ] {
-            assert!(matches!(
-                result,
-                Err(DecodeError::Unsupported(
-                    "a reduced or scaled embedded picture requires a raw decoded frame hash"
-                ))
-            ));
+    for data in [SCALED, SCALED_WARP, SCALED_EDGE, SCALED_WIDE, MONO_LAYERS] {
+        let bare = units(&without_hashes(data));
+        let expected = rendered(&units(data), OutputMode::Reconstruction);
+        for unit in &bare {
+            check_unit(unit).unwrap();
+        }
+        for mode in [OutputMode::Reconstruction, OutputMode::Display] {
+            assert_eq!(rendered(&bare, mode), expected);
         }
     }
 }
 
-fn scaled_redisplay(slot: u8) -> Vec<u8> {
-    let mut data = SCALED[..168].to_vec();
-    data.extend([1, 8, 4, 0xb0, 0x20, 0xc0 | slot << 3, 0x0c]);
-    if slot == 0 {
-        // Redeclare M0's whole-picture hash in the M1 instruction.
-        data.extend([22, 0xa0, 0x20]);
-        data.extend(&SCALED[65..85]);
+fn scaled_redisplay(first: &[u8], slot: u8, producer_hashes: bool) -> Vec<u8> {
+    // Redeclare the selected producer's payload on the M1 instruction.
+    let stream = Av2ObuStream::decode_exact(first).unwrap();
+    let source = stream
+        .obus
+        .iter()
+        .find(|obu| obu.metadata().is_some() && obu.header().mlayer_id() == slot)
+        .unwrap();
+    let suffix = Av2Obu::try_new(
+        stream.obus.last().unwrap().header(),
+        source.payload().clone(),
+    )
+    .unwrap();
+    let mut data = if producer_hashes {
+        first.to_vec()
     } else {
-        data.extend(&SCALED[113..168]);
-    }
+        without_hashes(first)
+    };
+    data.extend([1, 8, 4, 0xb0, 0x20, 0xc0 | slot << 3, 0x0c]);
+    data.extend(suffix.encode_to_vec().unwrap());
     data
 }
 
 #[test]
 fn scaled_redisplay_checks_the_actual_producer_even_at_full_output_size() {
-    for slot in [0, 1] {
-        let mut data = scaled_redisplay(slot);
-        for end in [175, data.len()] {
-            let stream = units(&data[..end]);
-            let (shown, _) = rendered(&stream, OutputMode::Display);
-            assert_eq!(shown, [0, 1, usize::from(slot)]);
-        }
-        let last = data.len() - 2;
-        data[last] ^= 1; // Only the SEF's raw declaration changed.
-        let bad = units(&data);
-        check_unit(&bad[1]).unwrap();
-        for mode in [OutputMode::Reconstruction, OutputMode::Display] {
-            let mut decoder = Decoder::new(mode);
-            for index in 0..2 {
-                decoder.decode_frame(&bad[0], index).unwrap().unwrap();
+    for first in [&SCALED[..168], &MONO_LAYERS[..116]] {
+        for (slot, producer_hashes) in [(0, false), (1, false), (0, true), (1, true)] {
+            let mut data = scaled_redisplay(first, slot, producer_hashes);
+            let mut plain_sef = Av2ObuStream::decode_exact(data.as_slice()).unwrap();
+            assert!(plain_sef.obus.pop().unwrap().metadata().is_some());
+            for stream in [units(&plain_sef.encode_to_vec().unwrap()), units(&data)] {
+                let (shown, _) = rendered(&stream, OutputMode::Display);
+                assert_eq!(shown, [0, 1, usize::from(slot)]);
             }
-            assert!(matches!(
-                decoder.decode_frame(&bad[1], 0),
-                Err(DecodeError::RawHashMismatch)
-            ));
-            assert!(matches!(
-                decoder.decode_frame(&bad[1], 0),
-                Err(DecodeError::MissingReference)
-            ));
-            decoder.decode_frame(&bad[0], 0).unwrap().unwrap();
+            let last = data.len() - 2;
+            data[last] ^= 1; // Only the SEF's raw declaration changed.
+            let bad = units(&data);
+            check_unit(&bad[1]).unwrap();
+            for mode in [OutputMode::Reconstruction, OutputMode::Display] {
+                let mut decoder = Decoder::new(mode);
+                for index in 0..2 {
+                    decoder.decode_frame(&bad[0], index).unwrap().unwrap();
+                }
+                assert!(matches!(
+                    decoder.decode_frame(&bad[1], 0),
+                    Err(DecodeError::RawHashMismatch)
+                ));
+                assert!(matches!(
+                    decoder.decode_frame(&bad[1], 0),
+                    Err(DecodeError::MissingReference)
+                ));
+                decoder.decode_frame(&bad[0], 0).unwrap().unwrap();
+            }
         }
     }
 }
@@ -631,7 +644,8 @@ fn scaled_warp_uses_the_reference_grid_and_preserves_following_predictions() {
 
 #[test]
 fn scaled_prediction_disagreement_never_commits_the_wrong_picture() {
-    // Corrupt only the enhancement layer's V-plane hash.
+    // Corrupt only an enhancement-layer declaration, leaving both
+    // producers and the base layer's declaration intact.
     let mut damaged_warp = SCALED_WARP.to_vec();
     damaged_warp[SCALED_WARP.len() - 2] ^= 1;
     let stream = units(&damaged_warp);
@@ -640,11 +654,19 @@ fn scaled_prediction_disagreement_never_commits_the_wrong_picture() {
     let mut changed = SCALED[..168].to_vec();
     changed[119] ^= 1;
     let damaged = units(&changed);
+    let mut mono = MONO_LAYERS[..116].to_vec();
+    mono[114] ^= 1;
+    let mono = units(&mono);
+    check_unit(&mono[0]).unwrap();
     for mode in [OutputMode::Reconstruction, OutputMode::Display] {
         let mut decoder = Decoder::new(mode);
-        for (rejected, side) in [(&stream[0], 48), (&damaged[0], 32)] {
+        for (rejected, size) in [
+            (&stream[0], (48, 48)),
+            (&damaged[0], (32, 32)),
+            (&mono[0], (26, 34)),
+        ] {
             let key = decoder.decode_frame(rejected, 0).unwrap().unwrap();
-            assert_eq!(key.size(), (side, side));
+            assert_eq!(key.size(), size);
             assert!(matches!(
                 decoder.decode_frame(rejected, 1),
                 Err(DecodeError::RawHashMismatch)
@@ -686,8 +708,14 @@ fn every_embedded_layer_matches_the_independent_decoder() {
         no_refresh(),
         redisplays(),
         independent_key(),
-        scaled_redisplay(0),
-        scaled_redisplay(1),
+        scaled_redisplay(&SCALED[..168], 0, true),
+        scaled_redisplay(&SCALED[..168], 1, true),
+        scaled_redisplay(&SCALED[..168], 0, false),
+        scaled_redisplay(&SCALED[..168], 1, false),
+        scaled_redisplay(&MONO_LAYERS[..116], 0, false),
+        scaled_redisplay(&MONO_LAYERS[..116], 1, false),
+        without_hashes(SCALED),
+        without_hashes(MONO_LAYERS),
     ] {
         let stream = units(&data);
         let (_, actual) = rendered(&stream, OutputMode::Reconstruction);

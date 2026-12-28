@@ -1,6 +1,6 @@
-//! The pinned backend can disagree with AVM on both key and inter pictures
-//! in 4:2:2 and 4:4:4, and on reduced or scaled embedded pictures. Require
-//! complete §6.16.13 evidence and verify the visible samples before display.
+//! Check §6.16.13 raw declarations before applying film grain. High-chroma
+//! producers require complete evidence. Reduced and scaled embedded
+//! pictures in other layouts can supply optional evidence at redisplay.
 
 use super::{Av2ChromaFormat, Av2CodedFrame, Av2SequenceHeader, DecodeError};
 use crate::{
@@ -30,8 +30,14 @@ impl Subsampling {
     }
 }
 
-#[derive(Default)]
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) enum RawHashPolicy {
+    IfPresent,
+    Required,
+}
+
 pub(super) struct RawHashes<'a> {
+    pub(super) policy: RawHashPolicy,
     frame: Option<&'a Av2DecodedFrameHash>,
     planes: Option<&'a Av2DecodedFrameHash>,
 }
@@ -52,27 +58,39 @@ pub(super) fn high_chroma(format: Av2ChromaFormat) -> bool {
 
 #[cfg(feature = "decode")]
 impl super::Picture {
-    /// Whether the backend needs proof of the reconstructed samples.
-    /// Replaying a producer directly skips the show-existing instruction.
-    /// In that case also check its active raw hashes before applying grain.
+    /// Whether the producer must supply a complete raw hash for admission.
     pub fn requires_raw_hash(&self) -> bool {
-        self.requires_raw_hash
+        self.raw_hash_policy == Some(RawHashPolicy::Required)
+    }
+
+    /// When replay skips the show-existing instruction, check each of
+    /// its raw declarations against this producer before applying grain.
+    /// The instruction may supply the first declaration for the picture.
+    pub fn checks_redisplay_hashes(&self) -> bool {
+        self.raw_hash_policy.is_some()
     }
 }
 
 /// The assembler has already applied layer selection, cancellation and
 /// replacement. Only one-picture declarations can vouch for this producer.
 /// A show-existing instruction can add a check on the selected producer.
-pub(super) fn required(frame: &Av2CodedFrame) -> Result<Option<RawHashes<'_>>, DecodeError> {
+pub(super) fn raw_hashes(frame: &Av2CodedFrame) -> Result<Option<RawHashes<'_>>, DecodeError> {
     let prefix = &frame.config().syntax().prefix;
-    let high_chroma = high_chroma(prefix.chroma_format_idc);
-    if !high_chroma && !super::mlayer::requires_raw_hash(frame) {
+    let policy = if high_chroma(prefix.chroma_format_idc) {
+        RawHashPolicy::Required
+    } else if super::mlayer::scaled_output(frame) {
+        RawHashPolicy::IfPresent
+    } else {
         return Ok(None);
-    }
+    };
     if frame.info().bridge_frame_ref_idx.is_some() {
         return Err(DecodeError::Unsupported("4:2:2 or 4:4:4 bridge picture"));
     }
-    let mut raw = RawHashes::default();
+    let mut raw = RawHashes {
+        policy,
+        frame: None,
+        planes: None,
+    };
     for source in frame.metadata() {
         let unit = source.unit();
         let Some(Av2MetadataPayload::DecodedFrameHash(hash)) = unit.syntax() else {
@@ -107,12 +125,14 @@ pub(super) fn required(frame: &Av2CodedFrame) -> Result<Option<RawHashes<'_>>, D
             ));
         }
     }
-    if frame.output() != Av2Output::ShowExisting && raw.frame.is_none() && raw.planes.is_none() {
-        return Err(DecodeError::Unsupported(if high_chroma {
-            "4:2:2 or 4:4:4 requires a raw decoded frame hash for every producer"
-        } else {
-            "a reduced or scaled embedded picture requires a raw decoded frame hash"
-        }));
+    if raw.policy == RawHashPolicy::Required
+        && frame.output() != Av2Output::ShowExisting
+        && raw.frame.is_none()
+        && raw.planes.is_none()
+    {
+        return Err(DecodeError::Unsupported(
+            "4:2:2 or 4:4:4 requires a raw decoded frame hash for every producer",
+        ));
     }
     Ok(Some(raw))
 }
