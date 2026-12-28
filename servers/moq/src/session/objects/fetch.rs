@@ -1,12 +1,12 @@
 //! Standalone FETCHes, subscription fills, and one-shot TRACK_STATUS queries.
 //! All maps use downstream request IDs. An upstream ID is meaningful only
 //! after the publishing session acknowledges the corresponding open ticket.
+use std::sync::atomic::{AtomicBool, Ordering};
+
 use super::*;
-use history::{FetchResult, PendingFetch};
-use moq_formats::{
-    primitives::{GroupId, ObjectId},
-    transport::messages::{FetchRequest, TrackStatusRequest},
-};
+use history::{Coverage, Extent, FetchResult, PendingFetch};
+use moq_formats::transport::messages::{FetchRequest, TrackStatusRequest};
+use moq_proto::moqt_engine::FetchDeadlines;
 use routes::SourceScope;
 
 const MAX_HISTORY: usize = 16;
@@ -51,21 +51,37 @@ impl Lookup {
     }
 }
 
+struct Merge {
+    current: Extent,
+    coverage: Coverage,
+}
+
 struct Window {
-    start: Location,
-    end: Location,
+    extent: Extent,
+    // Retain the publication's actual bound even when this request stops
+    // earlier, so an upstream terminal marker cannot contradict it.
     largest: Option<Location>,
     properties: Properties,
-    generation: Option<Uuid>,
+    merge: Option<Merge>,
+}
+
+impl Window {
+    fn response_largest(&self) -> Option<Location> {
+        self.largest.filter(|at| *at <= self.extent.end)
+    }
 }
 
 pub(super) struct History {
     pub(super) track: FullTrackName,
     pub(super) parent: Option<Key>,
+    // Frozen before opening any upstream request. A new live publication
+    // cannot claim an older generation or a namespace-only response.
+    generation: Option<Uuid>,
     route: Route,
     window: Option<Window>,
     order: GroupOrder,
     include: bool,
+    priority: SubscriberPriority,
     pending: PendingFetch,
 }
 
@@ -89,12 +105,14 @@ impl History {
                 // Another source may also lag behind it. Never label such
                 // an uncovered suffix as implicitly non-existent.
                 if let Some(window) = &self.window
-                    && window.generation.is_some()
+                    && let Some(merge) = &window.merge
                 {
-                    if largest_object.is_some_and(|last| last < window.end) {
+                    if largest_object.is_some_and(|last| last < merge.current.start) {
                         return Err(Code::Unavailable);
                     }
-                    largest_object = window.largest.or(largest_object);
+                    if let Some(bound) = window.largest.filter(|at| *at <= merge.current.end) {
+                        largest_object = Some(largest_object.map_or(bound, |last| bound.min(last)));
+                    }
                 }
                 self.pending.accepted(largest_object, track_properties)
             }
@@ -123,159 +141,90 @@ struct Selection {
     include: bool,
 }
 
-struct CachedUntil {
-    at: Instant,
-    suffix: Suffix,
+type Batch = Result<FetchResult, Code>;
+
+/// Namespace-only replies have no cache generation. Tie those replies to
+/// the exact publishing request and full name, never to a future publisher.
+#[derive(PartialEq, Eq)]
+enum Origin {
+    Generation(Uuid),
+    Namespace(Key, FullTrackName),
 }
 
-#[derive(Clone, Copy)]
-struct Suffix {
-    prefix: usize,
-    start: Location,
-    end: Location,
-    missing: FetchRangeKind,
+/// The router holds only a weak reference while the queue or session owns
+/// the request. Invalidation also reaches a reply not yet taken from the FIFO.
+pub(super) struct Flight {
+    origin: Origin,
+    malformed: AtomicBool,
 }
-
-impl Suffix {
-    // The partial group is visited first, then all earlier groups. Even the
-    // entire vi64 location space needs at most two cache selections.
-    fn ranges(
-        self,
-        order: GroupOrder,
-        previous: Option<Location>,
-    ) -> [Option<(Location, Location)>; 2] {
-        let Some(last) = previous else {
-            return [Some((self.start, self.end)), None];
-        };
-        if order == GroupOrder::Ascending || self.start.group == self.end.group {
-            let tail = (last < self.end).then(|| {
-                let next = match last.object.0.checked_add(1) {
-                    Some(id) => Location {
-                        group: last.group,
-                        object: ObjectId(id),
-                    },
-                    None => Location {
-                        group: last.group.next(),
-                        object: ObjectId(0),
-                    },
-                };
-                (next, self.end)
-            });
-            return [tail, None];
-        }
-        let upper = Location {
-            group: last.group,
-            object: ObjectId(u64::MAX),
-        }
-        .min(self.end);
-        let tail = (last < upper).then(|| {
-            (
-                Location {
-                    group: last.group,
-                    object: last.object.next(),
-                },
-                upper,
-            )
-        });
-        let earlier = (last.group > self.start.group).then(|| {
-            (
-                self.start,
-                Location {
-                    group: GroupId(last.group.0 - 1),
-                    object: ObjectId(u64::MAX),
-                },
-            )
-        });
-        [tail, earlier]
-    }
-
-    fn restore(self, data: &mut FetchResult, order: GroupOrder) -> Result<(), Code> {
-        data.records.truncate(self.prefix);
-        if !cache::append_missing(&mut data.records, self.start, self.end, order, self.missing)
-            || data.retained_bytes() > cache::MAX_BYTES
-        {
-            return Err(Code::ExcessiveLoad);
-        }
-        Ok(())
-    }
-
-    fn select(
-        self,
-        data: &mut FetchResult,
-        order: GroupOrder,
-        cache: &mut Cache,
-        now: Instant,
-    ) -> Result<Option<CachedUntil>, Code> {
-        // append_missing has already established whether the prefix ends the
-        // response (including an ascending EndOfTrack).
-        if data.records.len() == self.prefix {
-            return Ok(None);
-        }
-        data.records.truncate(self.prefix);
-        let previous = cache::previous_location(&data.records);
-        let mut deadline = None;
-        for (start, end) in self.ranges(order, previous).into_iter().flatten() {
-            let suffix = cache.fetch_with_gaps(start, end, order, now, self.missing);
-            if suffix.len() > cache::MAX_ITEMS.saturating_sub(data.records.len()) {
-                return Err(Code::ExcessiveLoad);
-            }
-            data.records.reserve_exact(suffix.len());
-            data.records.extend(suffix);
-            if data.retained_bytes() > cache::MAX_BYTES {
-                return Err(Code::ExcessiveLoad);
-            }
-            deadline = deadline.into_iter().chain(cache.earliest_expiry()).min();
-        }
-        Ok(deadline.map(|at| CachedUntil { at, suffix: self }))
-    }
-}
-
-type Batch = Result<(FetchResult, Option<CachedUntil>), Code>;
 
 pub(super) struct Reply {
     id: RequestId,
+    flight: Arc<Flight>,
     fill: bool,
     order: GroupOrder,
     expiry: Option<Deadline>,
-    cache: Option<CachedUntil>,
     data: FetchResult,
 }
 
 impl Reply {
     pub(super) fn bytes(&self) -> usize {
-        size_of::<Self>() - size_of::<FetchResult>() + self.data.retained_bytes()
+        let name = match &self.flight.origin {
+            Origin::Generation(_) => 0,
+            Origin::Namespace(_, track) => track.encoded_len(),
+        };
+        size_of::<Self>() + size_of::<Flight>() - size_of::<FetchResult>()
+            + name
+            + self.data.retained_bytes()
     }
 
-    pub(super) fn deliver(mut self, engine: &mut Engine) {
+    pub(super) fn deliver(self, engine: &mut Engine) -> Option<(RequestId, Arc<Flight>)> {
+        if self.flight.malformed.load(Ordering::Acquire) {
+            if self.fill {
+                engine.fail_malformed_fetch(self.id);
+            } else {
+                engine.reject_request(self.id, Code::MalformedTrack, "malformed track");
+            }
+            return None;
+        }
         let now = Instant::now();
         let result = if self.expiry.is_some_and(|end| end <= Deadline::now()) {
             Err(Code::ExpiredAuthToken)
-        } else if let Some(cache) = self.cache.filter(|cache| cache.at <= now) {
-            // The snapshot included implicit gaps or markers that have since
-            // expired. Do not turn them into permanent negative assertions.
-            cache
-                .suffix
-                .restore(&mut self.data, self.order)
-                .and_then(|()| self.data.into_fresh(now))
         } else {
-            self.data.into_fresh(now)
+            self.data.into_fresh(now).map(|mut data| {
+                data.compact();
+                data
+            })
         };
-        match result {
-            Ok(data) if self.fill => {
-                engine.fulfill_object_fill(self.id, self.order, &data.records);
-            }
+        let sent = match result {
             Ok(data) => {
-                engine.accept_object_fetch(
-                    self.id,
-                    self.order,
-                    data.largest,
-                    data.track_properties,
-                    &data.records,
-                );
+                let deadlines = FetchDeadlines {
+                    start_by: data.start_deadlines(),
+                    fin_by: data.fin_deadline(),
+                };
+                if self.fill {
+                    engine.fulfill_object_fill(self.id, self.order, &data.records, deadlines)
+                } else {
+                    engine.accept_object_fetch(
+                        self.id,
+                        self.order,
+                        data.largest,
+                        data.track_properties,
+                        &data.records,
+                        deadlines,
+                    )
+                }
             }
-            Err(_) if self.fill => engine.abort_fill(self.id),
-            Err(code) => engine.reject_request(self.id, code, "historical delivery unavailable"),
-        }
+            Err(_) if self.fill => {
+                engine.abort_fill(self.id);
+                false
+            }
+            Err(code) => {
+                engine.reject_request(self.id, code, "historical delivery unavailable");
+                false
+            }
+        };
+        sent.then_some((self.id, self.flight))
     }
 }
 
@@ -371,7 +320,6 @@ impl Router {
         key: Key,
         parent: Key,
         settings: FillSettings,
-        priority: SubscriberPriority,
         timeout: Option<Duration>,
     ) {
         let Some(reader) = self.readers.get(&parent) else {
@@ -382,7 +330,7 @@ impl Router {
             track: reader.track.clone(),
             filter: settings.filter,
             order: settings.order,
-            priority,
+            priority: settings.priority,
             timeout,
             include: false,
         };
@@ -410,66 +358,74 @@ impl Router {
             Err(code) => return self.history_error(key, parent, code),
         };
         let frozen = self.snapshot_for(scope, &track);
+        let generation = frozen
+            .as_ref()
+            .and_then(|_| self.tracks.get(&track))
+            .map(|t| t.generation);
         let window = if let Some((latest, properties)) = frozen {
             let Some((start, end)) = SubscriptionRange::fetch(filter, latest) else {
                 return self.history_error(key, parent, Code::InvalidRange);
             };
+            let extent = Extent { start, end };
             Some(Window {
-                start,
-                end,
-                largest: latest.filter(|at| *at <= end),
+                extent,
+                largest: latest,
                 properties,
-                generation: self.tracks.get(&track).map(|track| track.generation),
+                merge: generation.map(|_| Merge {
+                    current: extent,
+                    coverage: Coverage::new(extent),
+                }),
             })
         } else {
             // A namespace announcement has no live snapshot. Only a finite
             // request can describe an unavailable range without an upstream OK.
             SubscriptionRange::fetch(filter, SubscriptionRange::new(filter, None).end()).map(
                 |(start, end)| Window {
-                    start,
-                    end,
+                    extent: Extent { start, end },
                     largest: None,
                     properties: Vec::new(),
-                    generation: None,
+                    merge: None,
                 },
             )
         };
         let filter = window
             .as_ref()
             .map_or(filter, |w| LocationFilter::AbsoluteRange {
-                start: w.start,
-                end: w.end,
+                start: w.extent.start,
+                end: w.extent.end,
             });
         let history = History {
             track,
             parent,
+            generation,
             route,
             window,
             order,
             include,
+            priority,
             pending: PendingFetch::new(filter, order),
         };
-        // Only a remote publisher can supply a cache miss. A self-only fill
-        // preserves available records and marks gaps without reflecting FETCH.
-        let cache_only = history.route.publisher.peer == key.peer;
-        let missing = cache_only.then_some(FetchRangeKind::Unknown);
-        if let Some(hit) = self.cached_history(&history, missing) {
-            return self.send_history(key, &history, hit);
+        if history.generation.is_some() {
+            self.complete_history(key, history, None, None);
+        } else if history.route.publisher.peer == key.peer {
+            self.history_error(key, parent, Code::Unavailable);
+        } else {
+            self.issue_history(key, history, filter);
         }
-        if cache_only {
-            return self.history_error(key, parent, Code::Unavailable);
-        }
+    }
+
+    fn issue_history(&mut self, key: Key, history: History, filter: LocationFilter) {
         if history.deadline() <= Deadline::now() {
             return self.interrupt_history(key, history, Code::Timeout);
         }
         if self.history.len() >= MAX_HISTORY {
-            return self.history_error(key, parent, Code::ExcessiveLoad);
+            return self.history_error(key, history.parent, Code::ExcessiveLoad);
         }
         let start = Start::Fetch(
             history.track.clone(),
             filter,
-            priority,
-            order,
+            history.priority,
+            history.order,
             history.deadline(),
         );
         if self.start(history.route.publisher.peer, Purpose::Fetch(key), start) {
@@ -479,68 +435,50 @@ impl Router {
         }
     }
 
-    fn cached_history(
-        &mut self,
-        history: &History,
-        missing: Option<FetchRangeKind>,
-    ) -> Option<Batch> {
-        let window = history.window.as_ref()?;
-        let generation = window.generation?;
-        let track = self
-            .tracks
-            .get_mut(&history.track)
-            .filter(|track| track.generation == generation)?;
-        let now = Instant::now();
-        let records = match missing {
-            None => track
-                .cache
-                .fetch(window.start, window.end, history.order, now)?,
-            Some(kind) => {
-                track
-                    .cache
-                    .fetch_with_gaps(window.start, window.end, history.order, now, kind)
-            }
-        };
-        let limit = track.cache.earliest_expiry().map(|at| CachedUntil {
-            at,
-            suffix: Suffix {
-                prefix: 0,
-                start: window.start,
-                end: window.end,
-                missing: missing.unwrap_or(FetchRangeKind::Unknown),
-            },
-        });
-        Some(
-            FetchResult::cached(window.largest, window.properties.clone(), records)
-                .map(|result| (result, limit)),
-        )
-    }
-
     fn history_error(&self, key: Key, parent: Option<Key>, code: Code) {
         if parent.is_some() {
-            self.send(key.peer, Action::AbortFill(key.id));
+            let action = if code == Code::MalformedTrack {
+                Action::MalformedFetches(Box::new([key.id]))
+            } else {
+                Action::AbortFill(key.id)
+            };
+            self.send(key.peer, action);
         } else {
             self.reject(key, None, code, "historical delivery unavailable");
         }
     }
 
-    fn send_history(&self, key: Key, history: &History, result: Batch) {
-        let (mut data, cache) = match result {
+    fn send_history(&mut self, key: Key, history: &History, result: Batch) {
+        let mut data = match result {
             Ok(data) => data,
             Err(error) => return self.history_error(key, history.parent, error),
         };
         if !history.include {
             data.track_properties = Vec::new();
         }
+        let Some(peer) = self.peers.get_mut(&key.peer) else {
+            return;
+        };
+        let origin = if let Some(generation) = history.generation {
+            Origin::Generation(generation)
+        } else {
+            Origin::Namespace(history.route.publisher, history.track.clone())
+        };
+        let flight = Arc::new(Flight {
+            origin,
+            malformed: AtomicBool::new(false),
+        });
+        peer.history_flights.retain(|_, f| f.strong_count() != 0);
+        peer.history_flights.insert(key.id, Arc::downgrade(&flight));
         self.send(
             key.peer,
             Action::History(Box::new(Reply {
                 id: key.id,
+                flight,
                 fill: history.parent.is_some(),
                 order: history.order,
                 expiry: history.route.expiry,
                 data,
-                cache,
             })),
         );
     }
@@ -600,10 +538,16 @@ impl Router {
             Ok(None) => {
                 self.history.insert(key, history);
             }
-            Ok(Some(result)) => self.complete_history(key, &history, result, None),
+            Ok(Some(result)) => self.complete_history(key, history, Some(result), None),
+            // A rejected gap is an upstream failure, not a rejection of
+            // the authorized downstream request. Only a malformed track
+            // invalidates the other objects in its snapshot (§3.2.3).
             Err(code)
                 if matches!(code, Code::Unavailable | Code::Timeout | Code::GoingAway)
-                    || (rejected && matches!(code, Code::InternalError | Code::ExcessiveLoad)) =>
+                    || (rejected
+                        && code != Code::MalformedTrack
+                        && (history.generation.is_some()
+                            || matches!(code, Code::InternalError | Code::ExcessiveLoad))) =>
             {
                 self.interrupt_history(key, history, code);
             }
@@ -660,57 +604,95 @@ impl Router {
         // A source request belongs to exactly one generation. A namespace
         // announcement can outlive several publications of the same name.
         if self.sources.contains_key(&route.publisher) {
-            self.malformed(track);
+            self.invalidate_track(track, Some(route.publisher.peer));
+        } else {
+            self.abort_flights(Origin::Namespace(route.publisher, track.clone()));
         }
     }
 
     fn same_origin(&self, history: &History) -> bool {
         self.publisher_grant(history.route.publisher, &history.track)
             .is_some()
-            && history
-                .window
-                .as_ref()
-                .and_then(|window| window.generation)
-                .is_none_or(|generation| {
-                    self.tracks
-                        .get(&history.track)
-                        .is_some_and(|track| track.generation == generation)
-                })
+            && history.generation.is_none_or(|generation| {
+                self.tracks
+                    .get(&history.track)
+                    .is_some_and(|track| track.generation == generation)
+            })
     }
 
+    // A finite live snapshot has its own coverage, including any local
+    // objects racing the upstream request. A namespace-only route has no
+    // generation to cache against and forwards its single response as-is.
     fn complete_history(
         &mut self,
         key: Key,
-        history: &History,
-        mut result: FetchResult,
-        suffix: Option<Suffix>,
+        mut history: History,
+        result: Option<FetchResult>,
+        interrupted: Option<FetchRangeKind>,
     ) {
         if history.route.expired(Deadline::now()) {
             return self.history_error(key, history.parent, Code::ExpiredAuthToken);
         }
-        if !self.same_origin(history) {
+        if !self.same_origin(&history) {
             return self.history_error(key, history.parent, Code::Unavailable);
         }
-        // Do not populate a newly established live track from a FETCH that
-        // started from a namespace announcement alone.
-        let mut expiry = Ok(None);
-        if history
-            .window
-            .as_ref()
-            .is_some_and(|window| window.generation.is_some())
-            && let Some(track) = self.tracks.get_mut(&history.track)
+        let Some(window) = history.window.as_mut().filter(|w| w.merge.is_some()) else {
+            return self.send_history(key, &history, result.ok_or(Code::Unavailable));
+        };
+        let merge = window
+            .merge
+            .as_mut()
+            .expect("live history has a generation");
+        let track = self
+            .tracks
+            .get_mut(&history.track)
+            .expect("checked generation");
+        let now = Instant::now();
+        if let Some(data) = result
+            && let Err(code) =
+                merge
+                    .coverage
+                    .include(&mut track.cache, merge.current, history.order, data, now)
         {
-            let now = Instant::now();
-            if result.remember(&mut track.cache, now).is_err() {
-                self.history_error(key, history.parent, Code::MalformedTrack);
-                return self.malformed(&history.track);
+            self.history_error(key, history.parent, code);
+            if code == Code::MalformedTrack {
+                self.malformed(&history.track);
             }
-            if let Some(suffix) = suffix {
-                expiry = suffix.select(&mut result, history.order, &mut track.cache, now);
-            }
-            self.limit_cache(&history.track);
+            return;
         }
-        self.send_history(key, history, expiry.map(|limit| (result, limit)));
+        let local = track.cache.coverage(window.extent, now);
+        self.limit_cache(&history.track);
+        if let Err(code) = merge.coverage.refresh(local, now) {
+            return self.history_error(key, history.parent, code);
+        }
+        if window
+            .largest
+            .is_some_and(|last| merge.coverage.contradicts(last))
+        {
+            self.history_error(key, history.parent, Code::MalformedTrack);
+            return self.malformed(&history.track);
+        }
+        if interrupted.is_none()
+            && history.route.publisher.peer != key.peer
+            && let Some(hole) = merge.coverage.missing(history.order)
+        {
+            merge.current = hole;
+            let filter = LocationFilter::AbsoluteRange {
+                start: hole.start,
+                end: hole.end,
+            };
+            history.pending = PendingFetch::new(filter, history.order);
+            history.route.upstream = None;
+            return self.issue_history(key, history, filter);
+        }
+        let merge = window.merge.take().expect("take completed selection");
+        let batch = merge.coverage.finish(
+            history.order,
+            window.response_largest(),
+            std::mem::take(&mut window.properties),
+            interrupted.unwrap_or(FetchRangeKind::Unknown),
+        );
+        self.send_history(key, &history, batch);
     }
 
     fn interrupt_history(&mut self, key: Key, mut history: History, code: Code) {
@@ -724,43 +706,33 @@ impl Router {
         } else {
             FetchRangeKind::Unknown
         };
-        let current = self.same_origin(&history);
-        if current {
-            let prefix = history.pending.buffered_records();
+        if self.same_origin(&history) {
             let partial = if timed_out {
                 history.pending.timed_out()
             } else {
                 history.pending.failed()
             };
             match partial {
-                Ok(result) => {
-                    let suffix = history.window.as_ref().map(|window| Suffix {
-                        prefix,
-                        start: window.start,
-                        end: window.end,
-                        missing: kind,
-                    });
-                    return self.complete_history(key, &history, result, suffix);
+                Ok(result) => return self.complete_history(key, history, Some(result), Some(kind)),
+                Err(Code::Unavailable | Code::Timeout) if history.generation.is_some() => {
+                    return self.complete_history(key, history, None, Some(kind));
                 }
                 Err(Code::Unavailable | Code::Timeout) => {}
                 Err(error) => return self.history_error(key, history.parent, error),
-            }
-            if let Some(batch) = self.cached_history(&history, Some(kind)) {
-                return self.send_history(key, &history, batch);
             }
         }
         let Some(window) = &history.window else {
             return self.history_error(key, history.parent, code);
         };
         let result = FetchResult::unavailable(
-            window.start,
-            window.end,
+            window.extent.start,
+            window.extent.end,
             history.order,
-            window.largest,
+            window.response_largest(),
             window.properties.clone(),
             kind,
         );
-        self.send_history(key, &history, result.map(|result| (result, None)));
+        self.send_history(key, &history, result);
     }
 
     fn fail_history(&mut self, key: Key, code: Code) {
@@ -817,8 +789,40 @@ impl Router {
         }
     }
 
+    fn abort_flights(&mut self, origin: Origin) {
+        for peer in self.peers.values_mut() {
+            let mut ids = Vec::new();
+            peer.history_flights.retain(|&id, weak| {
+                let Some(flight) = weak.upgrade() else {
+                    return false;
+                };
+                if flight.origin != origin {
+                    return true;
+                }
+                flight.malformed.store(true, Ordering::Release);
+                ids.push(id);
+                false
+            });
+            if !ids.is_empty() {
+                // A single slot also covers a stream burst larger than OUTBOX.
+                peer.send_until(Action::MalformedFetches(ids.into_boxed_slice()), None);
+            }
+        }
+    }
+
     pub(super) fn malformed_history(&mut self, track: &FullTrackName) {
-        for key in self.history_keys(|_, name, _| name == track) {
+        let Some(generation) = self.tracks.get(track).map(|current| current.generation) else {
+            return;
+        };
+        self.abort_flights(Origin::Generation(generation));
+        // A forwarded TRACK_STATUS or a namespace-only FETCH can predate
+        // this publication. Neither reads from this generation's cache.
+        let pending: Vec<_> = self
+            .history
+            .iter()
+            .filter_map(|(&key, history)| (history.generation == Some(generation)).then_some(key))
+            .collect();
+        for key in pending {
             self.fail_history(key, Code::MalformedTrack);
         }
     }
@@ -840,7 +844,7 @@ impl Router {
 mod tests {
     use super::*;
     use moq_formats::{
-        primitives::PublisherPriority,
+        primitives::{GroupId, ObjectId, PublisherPriority},
         transport::{
             data_streams::{FetchObjectRecord, FetchRangeKind::*, FetchStreamState},
             messages::{PublishNamespaceRequest, PublishRequest},
@@ -899,16 +903,17 @@ mod tests {
         History {
             track: track_name(),
             parent,
+            generation: None,
             route: Route::new(source, expiry, None),
             window: Some(Window {
-                start,
-                end,
+                extent: Extent { start, end },
                 largest: None,
                 properties: vec![],
-                generation: None,
+                merge: None,
             }),
             order: Ascending,
             include: false,
+            priority: SubscriberPriority(32),
             pending: PendingFetch::new(LocationFilter::AbsoluteRange { start, end }, Ascending),
         }
     }
@@ -1115,32 +1120,296 @@ mod tests {
         assert!(matches!(local.actions.try_recv().unwrap().value,
             Action::Update(RequestId(2), RequestId(4), Some(last)) if last == at(1, 1)));
         assert!(local.actions.try_recv().is_err());
-        assert!(matches!(
-            remote.actions.try_recv().unwrap().value,
-            Action::Start(_, Start::Fetch(..))
-        ));
+        let Action::Start(ticket, Start::Fetch(_, filter, ..)) =
+            remote.actions.try_recv().unwrap().value
+        else {
+            panic!("expected a fill cache miss");
+        };
+        assert_eq!(
+            filter,
+            LocationFilter::AbsoluteRange {
+                start: at(1, 0),
+                end: at(1, 0)
+            }
+        );
+        router.started(remote.id, ticket, Some(RequestId(1)));
+        answer_fetch(
+            &mut router,
+            key(&remote, 1),
+            vec![gap(Gone, at(1, 0))],
+            None,
+        );
+        let Action::History(reply) = local.actions.try_recv().unwrap().value else {
+            panic!("expected a merged fill");
+        };
+        assert!(reply.fill && reply.id == RequestId(4));
+        assert_eq!(
+            reply.data.records,
+            [
+                (gap(Gone, at(1, 0)), Bytes::new()),
+                (object(at(1, 1)), Bytes::new()),
+            ]
+        );
         router.retire(key(&local, 2), Done::GoingAway);
         assert!(router.history.is_empty());
     }
 
     async fn start_fetch(router: &mut Router, reader: &Session, owner: &mut Session) {
-        let event = Event::FetchRequested {
-            stream_id: StreamId::new(Side::Client, Dir::Bi, 0),
-            request: FetchRequest {
-                request_id: RequestId(0),
-                track: track_name(),
-                parameters: vec![Param::LocationFilter(LocationFilter::AbsoluteRange {
-                    start: at(1, 0),
-                    end: at(1, 1),
-                })],
-            },
-        };
-        admit(router, reader, event).await;
+        request_range(router, reader, 0, at(1, 0), at(1, 1)).await;
         let Action::Start(ticket, Start::Fetch(..)) = owner.actions.try_recv().unwrap().value
         else {
             panic!("expected upstream FETCH")
         };
         router.started(owner.id, ticket, Some(RequestId(1)));
+    }
+
+    async fn request_range(
+        router: &mut Router,
+        reader: &Session,
+        id: u64,
+        start: Location,
+        end: Location,
+    ) {
+        let event = Event::FetchRequested {
+            stream_id: StreamId::new(Side::Client, Dir::Bi, id / 2),
+            request: FetchRequest {
+                request_id: RequestId(id),
+                track: track_name(),
+                parameters: vec![Param::LocationFilter(LocationFilter::AbsoluteRange {
+                    start,
+                    end,
+                })],
+            },
+        };
+        admit(router, reader, event).await;
+    }
+
+    fn cache_object(router: &mut Router, point: Location) {
+        let now = Instant::now();
+        router
+            .tracks
+            .get_mut(&track_name())
+            .unwrap()
+            .cache
+            .observe_fetch(&object(point), &Bytes::new(), now, None, None, now)
+            .unwrap();
+    }
+
+    fn answer_fetch(
+        router: &mut Router,
+        upstream: Key,
+        records: Vec<FetchObjectRecord>,
+        largest: Option<Location>,
+    ) {
+        let request_id = upstream.id;
+        router.history_event(
+            upstream,
+            Event::FetchAccepted {
+                request_id,
+                group_order: Ascending,
+                largest_object: largest,
+                track_properties: vec![],
+            },
+        );
+        for record in records {
+            router.history_event(
+                upstream,
+                Event::Object {
+                    request_id,
+                    event: ObjectEvent::Fetched {
+                        record,
+                        raw_properties: Bytes::new(),
+                        received_at: Instant::now(),
+                    },
+                },
+            );
+        }
+        router.history_event(upstream, Event::FetchStreamFinished { request_id });
+    }
+
+    #[tokio::test]
+    async fn upstream_end_markers_cannot_hide_the_known_largest_object() {
+        for marker in [FetchObjectRecord::EndOfGroup, FetchObjectRecord::EndOfTrack] {
+            let (mut router, mut reader, mut owner) = peers();
+            publish(&mut router, &mut owner).await;
+            start_fetch(&mut router, &reader, &mut owner).await;
+            answer_fetch(
+                &mut router,
+                key(&owner, 1),
+                vec![object(at(1, 0)), marker],
+                Some(at(1, 0)),
+            );
+            assert!(matches!(
+                reader.actions.try_recv().unwrap().value,
+                Action::Reject(RequestId(0), None, Code::MalformedTrack, _)
+            ));
+            assert!(router.tracks.is_empty());
+        }
+    }
+
+    #[tokio::test]
+    async fn a_lagging_source_can_still_supply_the_prefix_before_the_frozen_end() {
+        let (mut router, mut reader, mut owner) = peers();
+        publish(&mut router, &mut owner).await;
+        start_fetch(&mut router, &reader, &mut owner).await;
+        answer_fetch(
+            &mut router,
+            key(&owner, 1),
+            vec![object(at(1, 0))],
+            Some(at(1, 0)),
+        );
+        let Action::History(reply) = reader.actions.try_recv().unwrap().value else {
+            panic!("expected the upstream prefix and an unknown suffix");
+        };
+        assert_eq!(reply.data.largest, Some(at(1, 1)));
+        assert_eq!(
+            reply.data.records,
+            [
+                (object(at(1, 0)), Bytes::new()),
+                (gap(Unknown, at(1, 1)), Bytes::new()),
+            ]
+        );
+        assert!(owner.actions.try_recv().is_err());
+    }
+
+    #[tokio::test]
+    async fn upstream_gone_never_hides_a_live_cache_hit() {
+        for already_cached in [false, true] {
+            let (mut router, mut reader, mut owner) = peers();
+            publish(&mut router, &mut owner).await;
+            if already_cached {
+                cache_object(&mut router, at(1, 1));
+            }
+            start_fetch(&mut router, &reader, &mut owner).await;
+            if !already_cached {
+                cache_object(&mut router, at(1, 1));
+            }
+            let end = at(1, u64::from(!already_cached));
+            answer_fetch(
+                &mut router,
+                key(&owner, 1),
+                vec![gap(Gone, end)],
+                (!already_cached).then_some(end),
+            );
+            let Action::History(reply) = reader.actions.try_recv().unwrap().value else {
+                panic!("expected merged history");
+            };
+            assert_eq!(reply.data.largest, Some(at(1, 1)));
+            assert_eq!(
+                reply.data.records,
+                vec![
+                    (gap(Gone, at(1, 0)), Bytes::new()),
+                    (object(at(1, 1)), Bytes::new()),
+                ]
+            );
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn sparse_fetch_only_opens_unknown_ranges_and_shares_a_single_deadline() {
+        for timeout in [false, true] {
+            let (mut router, mut reader, mut owner) = peers();
+            publish(&mut router, &mut owner).await;
+            for point in [at(0, 1), at(1, 1)] {
+                cache_object(&mut router, point);
+            }
+            let start = at(0, 0);
+            let end = at(1, 1);
+            request_range(&mut router, &reader, 0, start, end).await;
+            let Action::Start(first, Start::Fetch(_, first_hole, _, _, deadline)) =
+                owner.actions.try_recv().unwrap().value
+            else {
+                panic!("first hole not requested")
+            };
+            assert_eq!(
+                first_hole,
+                LocationFilter::AbsoluteRange { start, end: start }
+            );
+            router.started(owner.id, first, Some(RequestId(1)));
+            time::advance(TIMEOUT / 2).await;
+            answer_fetch(&mut router, key(&owner, 1), vec![gap(Gone, start)], None);
+            let Action::Start(second, Start::Fetch(_, second_hole, _, _, same_deadline)) =
+                owner.actions.try_recv().unwrap().value
+            else {
+                panic!("second hole not requested")
+            };
+            assert_eq!(
+                second_hole,
+                LocationFilter::AbsoluteRange {
+                    start: at(0, 2),
+                    end: at(1, 0)
+                }
+            );
+            assert_eq!(same_deadline, deadline);
+            assert!(reader.actions.try_recv().is_err());
+            router.started(owner.id, second, Some(RequestId(3)));
+            if timeout {
+                time::advance(TIMEOUT / 2).await;
+                router.expire_history(Deadline::now());
+                assert!(matches!(
+                    owner.actions.try_recv().unwrap().value,
+                    Action::Cancel(RequestId(3), _)
+                ));
+            } else {
+                // FIN on a header-only response is authoritative absence.
+                answer_fetch(&mut router, key(&owner, 3), vec![], None);
+            }
+            let Action::History(reply) = reader.actions.try_recv().unwrap().value else {
+                panic!("expected one complete downstream response")
+            };
+            let mut expected = vec![
+                (gap(Gone, start), Bytes::new()),
+                (object(at(0, 1)), Bytes::new()),
+            ];
+            if timeout {
+                expected.push((gap(TimedOut, at(1, 0)), Bytes::new()));
+            }
+            expected.push((object(end), Bytes::new()));
+            assert_eq!(reply.data.records, expected);
+            assert!(router.history.is_empty());
+            request_range(&mut router, &reader, 2, start, end).await;
+            if timeout {
+                assert!(
+                    matches!(owner.actions.try_recv().unwrap().value, Action::Start(_, Start::Fetch(_, retry, ..)) if retry == second_hole)
+                );
+            } else {
+                assert!(
+                    owner.actions.try_recv().is_err(),
+                    "no upstream fetch for Gone or NonExistent"
+                );
+                let Action::History(cached) = reader.actions.try_recv().unwrap().value else {
+                    panic!("expected cached response")
+                };
+                assert_eq!(cached.data.records, expected);
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn rejected_upstream_hole_does_not_discard_authorized_local_objects() {
+        let (mut router, mut reader, mut owner) = peers();
+        publish(&mut router, &mut owner).await;
+        cache_object(&mut router, at(1, 1));
+        start_fetch(&mut router, &reader, &mut owner).await;
+        router.history_event(
+            key(&owner, 1),
+            Event::RequestRejected {
+                request_id: RequestId(1),
+                error_code: Code::NotSupported,
+                retry_after: None,
+                reason_bytes: 0,
+            },
+        );
+        let Action::History(reply) = reader.actions.try_recv().unwrap().value else {
+            panic!("expected a partial FETCH response");
+        };
+        assert_eq!(
+            reply.data.records,
+            [
+                (gap(Unknown, at(1, 0)), Bytes::new()),
+                (object(at(1, 1)), Bytes::new()),
+            ]
+        );
     }
 
     fn reject_query(router: &mut Router, reader: &mut Session, owner: &Session) {
@@ -1218,38 +1487,31 @@ mod tests {
     }
 
     fn interrupted(
-        suffix: Suffix,
+        extent: Extent,
         order: GroupOrder,
         prefix: Vec<FetchObjectRecord>,
+        kind: FetchRangeKind,
+        cache: &mut Cache,
         now: Instant,
-    ) -> FetchResult {
-        let mut pending = PendingFetch::new(
-            LocationFilter::AbsoluteRange {
-                start: suffix.start,
-                end: suffix.end,
-            },
-            order,
-        );
-        assert!(
-            pending
-                .accepted(Some(suffix.end), vec![])
-                .unwrap()
-                .is_none()
-        );
+    ) -> Result<FetchResult, Code> {
+        let Extent { start, end } = extent;
+        let mut pending = PendingFetch::new(LocationFilter::AbsoluteRange { start, end }, order);
+        pending.accepted(Some(end), vec![])?;
         for record in prefix {
-            assert!(
-                pending
-                    .received(record, Bytes::new(), now)
-                    .unwrap()
-                    .is_none()
-            );
+            pending.received(record, Bytes::new(), now)?;
         }
-        assert_eq!(pending.buffered_records(), suffix.prefix);
-        match suffix.missing {
-            TimedOut => pending.timed_out().unwrap(),
-            Unknown => pending.failed().unwrap(),
+        let data = match kind {
+            TimedOut => pending.timed_out()?,
+            Unknown => pending.failed()?,
             _ => unreachable!(),
-        }
+        };
+        let mut merge = Coverage::new(extent);
+        // begin_history freezes the local selection before the upstream
+        // prefix can evict any of those objects from the shared cache.
+        merge.refresh(cache.coverage(extent, now), now)?;
+        merge.include(cache, extent, order, data, now)?;
+        merge.refresh(cache.coverage(extent, now), now)?;
+        merge.finish(order, Some(end), vec![], kind)
     }
 
     #[test]
@@ -1257,18 +1519,10 @@ mod tests {
         let now = Instant::now();
         let duration = Duration::from_millis(10);
         let mut cache = Cache::default();
-        let plan = Suffix {
+        let plan = Extent {
             start: at(1, 0),
             end: at(1, 3),
-            prefix: 2,
-            missing: TimedOut,
         };
-        let mut result = interrupted(
-            plan,
-            Ascending,
-            vec![gap(Gone, at(1, 0)), object(at(1, 1))],
-            now,
-        );
         cache
             .observe_fetch(
                 &object(at(1, 3)),
@@ -1279,45 +1533,50 @@ mod tests {
                 now,
             )
             .unwrap();
-        result.remember(&mut cache, now).unwrap();
-        let deadline = plan
-            .select(&mut result, Ascending, &mut cache, now)
-            .unwrap()
-            .unwrap();
-        assert_eq!(deadline.at, now + duration);
+        let result = interrupted(
+            plan,
+            Ascending,
+            vec![gap(Gone, at(1, 0)), object(at(1, 1))],
+            TimedOut,
+            &mut cache,
+            now,
+        )
+        .unwrap();
         assert_eq!(result.records.len(), 4);
         assert_eq!(result.records[0].0, gap(Gone, at(1, 0)));
         assert_eq!(result.records[1].0, object(at(1, 1)));
         assert_eq!(result.records[2].0, gap(TimedOut, at(1, 2)));
         assert_eq!(result.records[3].0, object(at(1, 3)));
-        deadline.suffix.restore(&mut result, Ascending).unwrap();
-        assert_eq!(result.records.len(), 3);
+        let result = result.into_fresh(now + duration).unwrap();
+        assert_eq!(result.records.len(), 4);
         assert_eq!(result.records[0].0, gap(Gone, at(1, 0)));
         assert_eq!(result.records[1].0, object(at(1, 1)));
-        assert_eq!(result.records[2].0, gap(TimedOut, at(1, 3)));
+        assert_eq!(result.records[2].0, gap(TimedOut, at(1, 2)));
+        assert_eq!(result.records[3].0, gap(Unknown, at(1, 3)));
     }
 
     #[test]
     fn descending_failure_resumes_mid_group_then_visits_earlier_groups() {
         let now = Instant::now();
         let mut cache = Cache::default();
-        let plan = Suffix {
+        let plan = Extent {
             start: at(1, 3),
             end: at(3, 2),
-            prefix: 1,
-            missing: Unknown,
         };
-        let mut result = interrupted(plan, Descending, vec![object(at(3, 0))], now);
         for pos in [at(3, 2), at(2, 4)] {
             cache
                 .observe_fetch(&object(pos), &Bytes::new(), now, None, None, now)
                 .unwrap();
         }
-        assert!(
-            plan.select(&mut result, Descending, &mut cache, now)
-                .unwrap()
-                .is_none()
-        );
+        let result = interrupted(
+            plan,
+            Descending,
+            vec![object(at(3, 0))],
+            Unknown,
+            &mut cache,
+            now,
+        )
+        .unwrap();
         assert_eq!(result.records[0].0, object(at(3, 0)));
         assert_eq!(result.records[1].0, gap(Unknown, at(3, 1)));
         assert_eq!(result.records[2].0, object(at(3, 2)));
@@ -1337,29 +1596,24 @@ mod tests {
         let now = Instant::now();
         let mut cache = Cache::default();
         let end = at(0, cache::MAX_ITEMS as u64);
-        let plan = Suffix {
+        let plan = Extent {
             start: at(0, 0),
             end,
-            prefix: cache::MAX_ITEMS - 1,
-            missing: Unknown,
         };
-        let prefix = (0..plan.prefix as u64)
+        let prefix = (0..(cache::MAX_ITEMS - 1) as u64)
             .map(|id| gap(Gone, at(0, id)))
             .collect();
-        let mut result = interrupted(plan, Ascending, prefix, now);
         cache
             .observe_fetch(&object(end), &Bytes::new(), now, None, None, now)
             .unwrap();
         assert_eq!(
-            plan.select(&mut result, Ascending, &mut cache, now).err(),
+            interrupted(plan, Ascending, prefix, Unknown, &mut cache, now).err(),
             Some(Code::ExcessiveLoad)
         );
 
-        let plan = Suffix {
+        let plan = Extent {
             start: at(0, 0),
             end: at(0, 1),
-            prefix: 1,
-            missing: TimedOut,
         };
         let large = Bytes::from(vec![0; cache::MAX_BYTES / 2]);
         let mut left = object(plan.start);
@@ -1373,10 +1627,173 @@ mod tests {
         cache
             .observe_fetch(&right, &Bytes::new(), now, None, None, now)
             .unwrap();
-        let mut result = interrupted(plan, Ascending, vec![left], now);
         assert_eq!(
-            plan.select(&mut result, Ascending, &mut cache, now).err(),
+            interrupted(plan, Ascending, vec![left], TimedOut, &mut cache, now).err(),
             Some(Code::ExcessiveLoad)
         );
+    }
+
+    #[tokio::test]
+    async fn malformed_history_resets_active_fetch_rejects_queued_and_spares_old_generation() {
+        use moq_formats::{
+            primitives::MoqtVersion,
+            transport::{
+                messages::{ControlStreamMessage, RequestStreamMessage, SetupMessage},
+                params::SetupOption,
+            },
+        };
+        use moq_proto::{
+            moqt_engine::MoqtTransportAction as Transport, underlay_engine::MoqUnderlayKind,
+        };
+        use wire_codec::{WireDecode, WireEncode};
+
+        let (mut router, mut reader, owner) = peers();
+        let mut engine = Engine::try_new(
+            Instant::now(),
+            MoqUnderlayKind::RawQuic,
+            MoqtVersion::Draft23,
+            Default::default(),
+        )
+        .unwrap();
+        crate::tests::open_control(&mut engine);
+        let setup = ControlStreamMessage::Setup(SetupMessage {
+            options: vec![
+                SetupOption::Path("/moq".into()),
+                SetupOption::Authority("localhost".into()),
+            ],
+        });
+        engine.handle_uni_stream_data(
+            StreamId::new(Side::Client, Dir::Uni, 0),
+            &setup.encode_to_bytes().unwrap(),
+            false,
+        );
+        assert!(engine.is_setup_completed());
+        engine.poll();
+        for id in [0, 2, 4] {
+            // The first request still owns its old snapshot after republish.
+            if id <= 2 {
+                router.tracks.insert(track_name(), Track::default());
+            }
+            let request = RequestStreamMessage::Fetch(FetchRequest {
+                request_id: RequestId(id),
+                track: track_name(),
+                parameters: vec![Param::LocationFilter(LocationFilter::None)],
+            });
+            engine.handle_bi_stream_data(
+                StreamId::new(Side::Client, Dir::Bi, id / 2),
+                &request.encode_to_bytes().unwrap(),
+                false,
+            );
+            assert!(matches!(
+                engine.poll().events.as_slice(),
+                [Event::FetchRequested { .. }]
+            ));
+            let data = FetchResult::cached(
+                Some(at(1, 0)),
+                vec![],
+                vec![(object(at(1, 0)), Bytes::new())],
+            );
+            let mut history = opening(key(&owner, id), None, None);
+            history.generation = Some(router.tracks[&track_name()].generation);
+            router.send_history(key(&reader, id), &history, data);
+            if id != 4 {
+                assert!(reader.progress(Some(&mut engine)).await.is_continue());
+                assert!(engine.has_outbound_fetch(RequestId(id)));
+                assert!(engine.poll().actions.iter().any(|action| matches!(
+                    action,
+                    Transport::OpenUniDataStream { fin: true, .. }
+                )));
+            }
+        }
+        router.malformed_history(&track_name());
+        assert!(reader.progress(Some(&mut engine)).await.is_continue());
+        let rejected = engine.poll();
+        assert!(
+            matches!(rejected.actions.as_slice(),
+                [Transport::WriteStream { bytes, fin: true, .. }]
+                    if matches!(RequestStreamMessage::decode_exact(bytes.clone()).unwrap(),
+                        RequestStreamMessage::RequestError(error) if error.error_code == Code::MalformedTrack)
+            ),
+            "{rejected:?}"
+        );
+        assert!(reader.progress(Some(&mut engine)).await.is_continue());
+        assert_eq!(
+            engine.poll().actions,
+            [Transport::FailFetch {
+                request_id: RequestId(2)
+            }]
+        );
+        assert!(engine.has_outbound_fetch(RequestId(0)));
+        assert!(!engine.has_outbound_fetch(RequestId(4)));
+        assert_eq!(
+            reader.history_flights.keys().copied().collect::<Vec<_>>(),
+            [RequestId(0)]
+        );
+        router.malformed_history(&track_name());
+        assert!(reader.actions.try_recv().is_err());
+    }
+
+    #[tokio::test]
+    async fn malformed_history_from_a_namespace_only_affects_that_publisher_and_name() {
+        let (mut router, mut reader, owner) = peers();
+        let mut replies = Vec::new();
+        for id in [0, 2, 4] {
+            let mut history = opening(key(&owner, if id == 2 { 2 } else { 0 }), None, None);
+            if id == 4 {
+                history.track.name = Bytes::from_static(b"another");
+            }
+            router.send_history(
+                key(&reader, id),
+                &history,
+                FetchResult::cached(None, vec![], vec![]),
+            );
+            let Action::History(reply) = reader.actions.try_recv().unwrap().value else {
+                panic!("history")
+            };
+            replies.push(reply);
+        }
+        router.malformed_query_source(&Route::new(key(&owner, 0), None, None), &track_name());
+        let Action::MalformedFetches(ids) = reader.actions.try_recv().unwrap().value else {
+            panic!("missing reset")
+        };
+        assert_eq!(&*ids, &[RequestId(0)]);
+        assert!(replies[0].flight.malformed.load(Ordering::Acquire));
+        assert!(!replies[1].flight.malformed.load(Ordering::Acquire));
+        assert!(!replies[2].flight.malformed.load(Ordering::Acquire));
+        drop(replies);
+        router.malformed_query_source(&Route::new(key(&owner, 2), None, None), &track_name());
+        assert!(reader.actions.try_recv().is_err());
+        assert!(router.peers[&reader.id].history_flights.is_empty());
+    }
+
+    #[tokio::test]
+    async fn malformed_history_aborts_promised_fill_but_spares_unrelated_pending_fetches() {
+        let (mut router, mut reader, owner) = peers();
+        let current = Track::default();
+        let mut fill = opening(key(&owner, 0), Some(key(&reader, 0)), None);
+        fill.generation = Some(current.generation);
+        router.tracks.insert(track_name(), current);
+        router.history.insert(key(&reader, 2), fill);
+        let prior = key(&reader, 4);
+        router
+            .history
+            .insert(prior, opening(key(&owner, 1), None, None));
+        let status = key(&reader, 6);
+        router.lookups.insert(
+            status,
+            Lookup {
+                track: track_name(),
+                route: Route::new(key(&owner, 1), None, None),
+                include: false,
+            },
+        );
+        router.malformed_history(&track_name());
+        assert!(router.lookups.contains_key(&status));
+        let Action::MalformedFetches(ids) = reader.actions.try_recv().unwrap().value else {
+            panic!("missing Fill failure")
+        };
+        assert_eq!(&*ids, &[RequestId(2)]);
+        assert!(router.history.contains_key(&prior));
+        assert!(reader.actions.try_recv().is_err());
     }
 }

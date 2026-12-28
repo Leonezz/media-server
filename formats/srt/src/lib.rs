@@ -10,7 +10,8 @@ pub mod seq;
 pub mod streamid;
 
 pub use control::{
-    AckCif, DropReqCif, MAX_ACK_EXTRA_WORDS, MAX_NAK_ENTRIES, NakCif, NakEntry, SrtControlCif,
+    AckCif, DropReqCif, MAX_ACK_EXTRA_WORDS, MAX_NAK_ENTRIES, NakCif, NakEntry, PeerErrorPadding,
+    SrtControlCif,
 };
 pub use errors::{SrtFormatError, SrtFormatResult};
 pub use handshake::{
@@ -166,6 +167,130 @@ mod tests {
         let debug_tree = format!("{:?}", report.tree);
         assert!(!debug_tree.contains("PRIVATE_TOKEN"));
         assert!(!debug_tree.contains("aabb"));
+    }
+
+    // Draft §3.2.10 Fig. 19, filesystem error 4000, followed by libsrt's optional zero word.
+    const PEER_ERROR_PADDED: [u8; 20] = [
+        0x80, 0x08, 0, 0, 0, 0, 0x0f, 0xa0, 0x01, 0x02, 0x03, 0x04, 0x11, 0x22, 0x33, 0x44, 0, 0,
+        0, 0,
+    ];
+
+    #[test]
+    fn peer_error_code_is_in_the_header_with_or_without_padding() {
+        use wire_codec::{BitHit, BitPos, SyntaxValue};
+
+        for (len, padding) in [
+            (16, PeerErrorPadding::Absent),
+            (20, PeerErrorPadding::ZeroWord),
+        ] {
+            let bytes = &PEER_ERROR_PADDED[..len];
+            let packet = SrtPacket::decode_exact(bytes).unwrap();
+            let report = SrtPacket::inspect_slice(bytes);
+            assert_eq!(report.parsed.unwrap(), packet);
+            let SrtPacket::Control(control) = &packet else {
+                panic!("expected PEERERROR");
+            };
+            assert_eq!(control.header.control_type, ControlType::PeerError);
+            assert_eq!(control.peer_error_code(), Some(4000));
+            assert_eq!(control.header.timestamp_us, 0x0102_0304);
+            assert_eq!(control.header.dst_socket_id, 0x1122_3344);
+            assert_eq!(control.cif, SrtControlCif::PeerError(padding));
+            assert_eq!(packet.encode_to_bytes().unwrap().as_ref(), bytes);
+
+            let tree = &report.tree;
+            assert_eq!(tree.root().unwrap().span.byte_range(), 0..len);
+            let code = tree
+                .find_by_path("control.header.type_specific_info")
+                .unwrap();
+            assert_eq!(code.value, SyntaxValue::UInt(4000));
+            assert_eq!(code.span.byte_range(), 4..8);
+            assert_eq!(code.span.effective_bits, 32);
+            assert_eq!(tree.node_at_bit(BitPos::new(7, 7)), BitHit::Node(code.id));
+            assert!(
+                tree.find_by_path("control.cif.peer_error.error_code")
+                    .is_none()
+            );
+            let pad = tree.find_by_path("control.cif.peer_error.reserved_cif");
+            if padding == PeerErrorPadding::ZeroWord {
+                let pad = pad.unwrap();
+                assert_eq!(pad.value, SyntaxValue::UInt(0));
+                assert_eq!(pad.span.byte_range(), 16..20);
+                assert_eq!(tree.node_at_bit(pad.span.start), BitHit::Node(pad.id));
+            } else {
+                assert!(pad.is_none());
+            }
+        }
+    }
+
+    #[test]
+    fn peer_error_rejects_partial_headers_and_invalid_padding() {
+        use wire_codec::{NodeStatus, SyntaxValue};
+
+        for len in (0..16).chain(17..20) {
+            let bytes = &PEER_ERROR_PADDED[..len];
+            let report = SrtPacket::inspect_slice(bytes);
+            assert!(SrtPacket::decode_exact(bytes).unwrap_err().is_truncated());
+            assert!(report.parsed.unwrap_err().is_truncated());
+            if (4..8).contains(&len) || len > 16 {
+                let (path, start) = if len < 8 {
+                    ("control.header.type_specific_info", 4)
+                } else {
+                    ("control.cif.peer_error.reserved_cif", 16)
+                };
+                let node = report.tree.find_by_path(path).unwrap();
+                assert_eq!(node.status, NodeStatus::Truncated);
+                assert_eq!(node.span.byte_range(), start..len);
+            }
+        }
+
+        let mut nonzero = PEER_ERROR_PADDED;
+        nonzero[19] = 1;
+        let report = SrtPacket::inspect_slice(&nonzero);
+        let pad = report
+            .tree
+            .find_by_path("control.cif.peer_error.reserved_cif")
+            .unwrap();
+        assert_eq!(pad.status, NodeStatus::Invalid);
+        assert_eq!(pad.value, SyntaxValue::UInt(1));
+        assert_eq!(pad.span.byte_range(), 16..20);
+        let mut overlong = PEER_ERROR_PADDED.to_vec();
+        overlong.push(0);
+        for bytes in [&nonzero[..], &overlong[..]] {
+            for result in [
+                SrtPacket::decode_exact(bytes),
+                SrtPacket::inspect_slice(bytes).parsed,
+            ] {
+                assert!(matches!(result, Err(SrtFormatError::InvalidControl(_))));
+            }
+        }
+    }
+
+    #[test]
+    fn peer_error_cannot_be_confused_with_an_ackack_header_word() {
+        let mut bytes = PEER_ERROR_PADDED;
+        bytes[1] = 0x06;
+        let SrtPacket::Control(mut packet) = SrtPacket::decode_exact(&bytes[..]).unwrap() else {
+            panic!("expected ACKACK");
+        };
+        assert_eq!(packet.header.type_specific_info, 4000);
+        assert_eq!(packet.peer_error_code(), None);
+        assert_eq!(packet.encode_to_bytes().unwrap().as_ref(), &bytes);
+
+        for (control_type, cif) in [
+            (
+                ControlType::AckAck,
+                SrtControlCif::PeerError(PeerErrorPadding::Absent),
+            ),
+            (ControlType::PeerError, SrtControlCif::AckAck),
+            (ControlType::Unknown(8), SrtControlCif::Raw(Bytes::new())),
+        ] {
+            packet.header.control_type = control_type;
+            packet.cif = cif;
+            assert_eq!(packet.peer_error_code(), None);
+            let mut out = BytesMut::from(&[0xaa][..]);
+            assert!(packet.encode(&mut ByteWriter::new(&mut out)).is_err());
+            assert_eq!(&out[..], &[0xaa]);
+        }
     }
 
     #[test]
@@ -405,6 +530,154 @@ mod tests {
         ] {
             assert_eq!(HandshakeType::from_wire(raw), expected);
             assert_eq!(expected.to_wire(), raw);
+        }
+    }
+
+    #[test]
+    fn control_types_use_the_fifteen_bit_code_and_keep_unassigned_values() {
+        use wire_codec::{InspectLabel, InspectValues, ValueKey};
+
+        assert_eq!(ControlType::TABLE.entries().len(), 10);
+        for code in (0u16..=9).chain([0x7ffe, 0x7fff]) {
+            let mut bytes = [0u8; SRT_HEADER_LEN];
+            bytes[..2].copy_from_slice(&(0x8000 | code).to_be_bytes());
+            let plain = ControlPacketHeader::decode_exact(&bytes[..]).unwrap();
+            let report = ControlPacketHeader::inspect_slice(&bytes);
+            assert_eq!(report.parsed.unwrap(), plain);
+            assert_eq!(plain.encode_to_array(), bytes);
+            let node = report.tree.find_by_path("control_type").unwrap();
+            assert_eq!(node.span.start.to_wire_bits(), 1);
+            assert_eq!(node.span.end.to_wire_bits(), 16);
+            assert_eq!(node.value_info(), plain.control_type.value_info());
+            if matches!(code, 9 | 0x7ffe) {
+                assert_eq!(plain.control_type, ControlType::Unknown(code));
+                assert!(node.value_info().is_none());
+            } else {
+                assert_eq!(node.value_info().unwrap().key, ValueKey::Exact(code.into()));
+                if code == 4 {
+                    assert_eq!(
+                        node.value_info().unwrap().status,
+                        wire_codec::ValueStatus::Reserved
+                    );
+                }
+            }
+        }
+        let short = ControlPacketHeader::inspect_slice(&[0x80]);
+        assert!(short.parsed.is_err());
+        assert!(
+            short
+                .tree
+                .nodes
+                .iter()
+                .all(|node| node.value_info().is_none())
+        );
+    }
+
+    #[test]
+    fn handshake_phases_and_rejections_resolve_only_their_draft_rows() {
+        use wire_codec::{
+            BitHit, InspectLabel, InspectValues, RefOrigin, RefRole, ValueKey, ValueStatus,
+        };
+
+        let table = HandshakeType::TABLE;
+        assert_eq!(table.entries().len(), 21);
+        for (raw, label, clause) in [
+            (0_u32, "WAVEHAND", "Table 4"),
+            (1, "INDUCTION", "Table 4"),
+            (0xffff_fffd, "DONE", "Table 4"),
+            (0xffff_fffe, "AGREEMENT", "Table 4"),
+            (0xffff_ffff, "CONCLUSION", "Table 4"),
+            (1000, "REJ_UNKNOWN", "Table 7"),
+            (1009, "REJ_RDVCOOKIE", "Table 7"),
+            (1015, "REJ_GROUP", "Table 7"),
+        ] {
+            let mut bytes = [0u8; 48];
+            bytes[3] = 5;
+            bytes[20..24].copy_from_slice(&raw.to_be_bytes());
+            let plain = HandshakeCif::decode_exact(&bytes[..]).unwrap();
+            let report = HandshakeCif::inspect_slice(&bytes);
+            assert_eq!(report.parsed.unwrap(), plain);
+            let mut output = BytesMut::new();
+            plain.encode(&mut ByteWriter::new(&mut output)).unwrap();
+            assert_eq!(&output[..], &bytes);
+
+            let node = report.tree.find_by_path("handshake_type").unwrap();
+            assert_eq!(node.span.byte_range(), 20..24);
+            assert_eq!(node.span.effective_bits, 32);
+            assert_eq!(
+                report.tree.node_at_bit(node.span.start),
+                BitHit::Node(node.id)
+            );
+            let row = node.value_info().unwrap();
+            assert_eq!(row.key, ValueKey::Exact(raw.into()));
+            assert_eq!(row.label, label);
+            assert_eq!(row.status, ValueStatus::Assigned);
+            assert_eq!(Some(row), plain.handshake_type.value_info());
+            assert_eq!(row.refs.len(), 1);
+            assert!(
+                node.semantics()
+                    .sources()
+                    .any(|(origin, source)| origin == RefOrigin::Value
+                        && *source
+                            == media_standards::SRT_DRAFT_01
+                                .reference(RefRole::ValueTable, Some(clause)))
+            );
+        }
+        for code in 1000..=1015 {
+            let reason = SrtRejectReason::from_wire(code);
+            assert_eq!(reason.to_wire(), code);
+            assert_eq!(
+                HandshakeType::from_wire(code),
+                HandshakeType::Rejection(reason)
+            );
+            let row = reason.value_info().unwrap();
+            assert_eq!(Some(row), table.lookup(code.into()));
+            assert!(row.summary.is_some());
+            assert_eq!(row.refs[0].clause, Some("Table 7"));
+        }
+    }
+
+    #[test]
+    fn handshake_extensions_and_incomplete_codes_have_no_draft_meaning() {
+        use HandshakeType::{Rejection, Unknown};
+        use wire_codec::{InspectLabel, NodeStatus};
+        for (raw, expected) in [
+            (999_u32, Unknown(999)),
+            (1016, Rejection(SrtRejectReason::Timeout)),
+            (1017, Rejection(SrtRejectReason::Crypto)),
+            (1018, Rejection(SrtRejectReason::Custom(1018))),
+            (0x7fff_ffff, Rejection(SrtRejectReason::Custom(0x7fff_ffff))),
+            (0x8000_0000, Unknown(0x8000_0000)),
+            (0xffff_fffc, Unknown(0xffff_fffc)),
+        ] {
+            let mut bytes = [0u8; 48];
+            bytes[3] = 5;
+            bytes[20..24].copy_from_slice(&raw.to_be_bytes());
+            let report = HandshakeCif::inspect_slice(&bytes);
+            let parsed = HandshakeCif::decode_exact(&bytes[..]).unwrap();
+            assert_eq!(report.parsed.unwrap(), parsed);
+            assert_eq!(parsed.handshake_type, expected);
+            assert_eq!(expected.to_wire(), raw);
+            assert!(expected.value_info().is_none());
+            let node = report.tree.find_by_path("handshake_type").unwrap();
+            assert_eq!(node.status, NodeStatus::Ok);
+            assert!(node.value_info().is_none());
+        }
+        assert!(SrtRejectReason::Custom(1000).value_info().is_none());
+        assert!(Unknown(1).value_info().is_none());
+        for len in 20..24 {
+            let bytes = &[0; 24][..len];
+            let report = HandshakeCif::inspect_slice(bytes);
+            assert!(
+                HandshakeCif::decode_exact(bytes)
+                    .unwrap_err()
+                    .is_truncated()
+            );
+            assert!(report.parsed.unwrap_err().is_truncated());
+            let node = report.tree.find_by_path("handshake_type").unwrap();
+            assert_eq!(node.status, NodeStatus::Truncated);
+            assert_eq!(node.span.byte_range(), 20..len);
+            assert!(node.value_info().is_none());
         }
     }
 

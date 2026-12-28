@@ -48,12 +48,17 @@ fn capture_gap(tap: &mut ClientTap) {
     let ClientTap::Jsonl(tap) = tap else {
         panic!("missing capture")
     };
-    use client_utils::tap::{TapEvent, TapQosEvent, WireTap};
+    use client_utils::tap::{TapEvent, TapQosEvent, TapRtpSource, TapUnitId, WireTap};
 
     tap.on_event(
         std::time::Instant::now(),
         TapEvent::Qos(TapQosEvent::SequenceGap {
-            track_key: 8,
+            source: TapRtpSource {
+                unit: TapUnitId(12),
+                track_key: 8,
+                media_ssrc: Some(17),
+                generation: Some(TapUnitId(10)),
+            },
             expected_seq: 1,
             actual_seq: 2,
         }),
@@ -264,6 +269,10 @@ fn queued_recordings_and_capture_require_a_live_commit_owner() {
                 let record: serde_json::Value =
                     serde_json::from_slice(&fs::read(&capture).unwrap()).unwrap();
                 assert!(record["event"].as_str().unwrap().contains("SequenceGap"));
+                assert_eq!(record["unit"], 12);
+                assert_eq!(record["generation"], 10);
+                assert_eq!(record["track_key"], 8);
+                assert_eq!(record["media_ssrc"], 17);
             }
             blocker.await.unwrap();
             assert!(!caller.is_cancelled());

@@ -11,6 +11,7 @@ use wire_codec::WireDecode;
 
 pub struct FragmentItem {
     fragment: BytesMut,
+    origins: crate::packet::sequencer::PacketOrigins,
     timestamp: u32,
     ssrc: u32,
     next_seq: u16,
@@ -53,7 +54,7 @@ impl GenericFragmentComposer for RtpH264FragmentsBuffer {
         };
         // RFC 6184 requires consecutive FU packets. Multiple unfinished timestamps
         // cannot be valid and must not retain a map of stale allocations.
-        let header = item.rtp_header;
+        let mut header = item.rtp_header;
         let nal_header = (indicator.nal_ref_idc << 5) | fu_header.nalu_type;
         let previous = self.current.take();
         let mut state = if fu_header.start_bit {
@@ -61,20 +62,23 @@ impl GenericFragmentComposer for RtpH264FragmentsBuffer {
             fragment.put_u8(nal_header);
             FragmentItem {
                 fragment,
+                origins: std::mem::take(&mut header.origins),
                 don,
                 timestamp: header.timestamp,
                 ssrc: header.ssrc,
                 next_seq: header.sequence_number,
             }
         } else {
-            previous
+            let mut old = previous
                 .filter(|old| {
                     old.timestamp == header.timestamp
                         && old.ssrc == header.ssrc
                         && old.next_seq == header.sequence_number
                         && old.fragment[0] == nal_header
                 })
-                .ok_or(RtpH264Error::FragmentGap)?
+                .ok_or(RtpH264Error::FragmentGap)?;
+            old.origins.append(&header.origins);
+            old
         };
         if state.fragment.len().saturating_add(payload.len()) > self.fragment_buffer_capacity {
             return Err(RtpH264Error::FragmentCapacity {
@@ -85,6 +89,7 @@ impl GenericFragmentComposer for RtpH264FragmentsBuffer {
         state.next_seq = header.sequence_number.wrapping_add(1);
         if fu_header.end_bit {
             let nalu = NalUnit::decode_exact(state.fragment.freeze())?;
+            header.origins = state.origins;
             return Ok(Some(RtpH264BufferItem::new(
                 vec![nalu],
                 header,

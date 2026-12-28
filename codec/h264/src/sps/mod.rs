@@ -15,8 +15,9 @@ pub mod writer;
 #[derive(Debug, Clone, WireSchema)]
 #[wire(spec = media_standards::H264_V15, syntax = "7.3.2.1.1", semantics = "7.4.2.1.1")]
 pub struct ProfileIdcRelated {
-    /// Chroma format, with 0 for monochrome, 1 for 4:2:0, 2 for 4:2:2 and 3 for 4:4:4. The default is 4:2:0.
-    pub chroma_format_idc: ChromaFormatIdc, // ue(v), should be in [0, 3]
+    /// Chroma sampling relative to luma. When absent the inferred format is 4:2:0.
+    #[wire(values = ChromaFormatIdc)]
+    pub chroma_format_idc: ChromaFormatIdc,
     // if( chroma_format_idc == 3 ) {
     /// Present only for 4:4:4 chroma. When true, codes the three colour planes as separate monochrome pictures (defaults to false).
     pub separate_colour_plane_flag: Option<bool>, // u(1)

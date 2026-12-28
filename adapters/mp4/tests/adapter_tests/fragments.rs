@@ -800,6 +800,7 @@ fn fragment_duration_binds_the_original_rows_before_dts_sorting() {
     }
     for (position, source) in [3, 0, 1, 2, 4, 5].into_iter().enumerate() {
         assert_eq!(index.samples[position], observed[source].1);
+        assert_eq!(index.samples[position].source_row, source);
         assert_eq!(strict[position].sample, observed[source].1.sample);
     }
     assert_eq!(video.next_dts_ticks, Some(5_120));
@@ -872,6 +873,14 @@ fn fragment_duration_and_offsets_survive_independent_gaps_and_recoveries() {
     assert!(index.trailing_gaps.is_empty());
     assert_eq!(index.samples.len(), 3);
     assert!(index.samples[0].after_gap && index.samples[1].after_gap);
+    assert_eq!(
+        index
+            .samples
+            .iter()
+            .map(|row| row.source_row)
+            .collect::<Vec<_>>(),
+        [3, 6, 0],
+    );
     assert_eq!(tracks[&1].next_dts_ticks, Some(61));
 
     // With observation disabled the same rows, bounded issues and advances survive.

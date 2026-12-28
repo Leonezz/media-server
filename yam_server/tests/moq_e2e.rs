@@ -105,14 +105,14 @@ async fn assert_video_fetch(config: MoqClientConfig, url: &str, tap: &MemoryTap,
     let published = tapped_media(tap);
     let start = published
         .iter()
-        .rev()
-        .find_map(|(loc, header, _)| {
+        .filter_map(|(loc, header, _)| {
             let properties = LocObjectProperties::decode_exact(header.clone()).unwrap();
             LocHeaderView::from_object_properties(&properties.properties)
                 .unwrap()
                 .video_config
                 .map(|_| *loc)
         })
+        .max()
         .expect("random access point in the relay cache");
     let end = Location {
         object: ObjectId(start.object.0 + count as u64 - 1),
@@ -379,15 +379,14 @@ async fn test_moq_native_quic_and_webtransport_e2e_with_fetch_and_observability(
         .await
         .unwrap();
 
-    // GOP 0 + GOP 1 frames
-    for (ts_ms, is_key) in [(0u64, true), (33, false), (66, true)] {
+    let av_pair = |ts_ms: u64, is_key: bool| {
         let nals = if is_key {
             vec![sps_nal.clone(), pps_nal.clone(), idr_nal.clone()]
         } else {
             vec![p_nal.clone()]
         };
-        pub_tx
-            .send(MediaFrame::Video {
+        [
+            MediaFrame::Video {
                 frame_info: VideoFrameInfo::new(
                     VideoCodecCommon::AVC,
                     if is_key {
@@ -398,11 +397,8 @@ async fn test_moq_native_quic_and_webtransport_e2e_with_fetch_and_observability(
                     MediaFrameTimestamp::with_timestamp_ms(ts_ms),
                 ),
                 payload: VideoFrameUnit::H264 { nal_units: nals },
-            })
-            .await
-            .unwrap();
-        pub_tx
-            .send(MediaFrame::Audio {
+            },
+            MediaFrame::Audio {
                 frame_info: AudioFrameInfo::new(
                     AudioCodecCommon::OPUS,
                     FrameType::CodedFrames,
@@ -412,9 +408,15 @@ async fn test_moq_native_quic_and_webtransport_e2e_with_fetch_and_observability(
                     ts_ms * 1_000_000,
                 ),
                 payload: Bytes::from_static(&[0xf8, 0xff, 0xfe]),
-            })
-            .await
-            .unwrap();
+            },
+        ]
+    };
+
+    // GOP 0 + GOP 1 frames
+    for (ts_ms, is_key) in [(0, true), (33, false), (66, true)] {
+        for frame in av_pair(ts_ms, is_key) {
+            pub_tx.send(frame).await.unwrap();
+        }
     }
 
     // Wait briefly for publisher ingest registration, then attach cross-protocol HTTP-FLV StreamCenter subscriber
@@ -467,6 +469,7 @@ async fn test_moq_native_quic_and_webtransport_e2e_with_fetch_and_observability(
 
     let mut ts_ms = 100u64;
     let mut tick = interval(Duration::from_millis(25));
+    tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
     let deadline = Instant::now() + Duration::from_secs(5);
 
     while Instant::now() < deadline
@@ -489,27 +492,9 @@ async fn test_moq_native_quic_and_webtransport_e2e_with_fetch_and_observability(
                 }
             }
             _ = tick.tick() => {
-                let _ = pub_tx.try_send(MediaFrame::Video {
-                    frame_info: VideoFrameInfo::new(
-                        VideoCodecCommon::AVC,
-                        FrameType::KeyFrame,
-                        MediaFrameTimestamp::with_timestamp_ms(ts_ms),
-                    ),
-                    payload: VideoFrameUnit::H264 {
-                        nal_units: vec![sps_nal.clone(), pps_nal.clone(), idr_nal.clone()],
-                    },
-                });
-                let _ = pub_tx.try_send(MediaFrame::Audio {
-                    frame_info: AudioFrameInfo::new(
-                        AudioCodecCommon::OPUS,
-                        FrameType::CodedFrames,
-                        SampleRate::Hz48000,
-                        SampleFormat::S16,
-                        ChannelLayout::Stereo,
-                        ts_ms * 1_000_000,
-                    ),
-                    payload: Bytes::from_static(&[0xf8, 0xff, 0xfe]),
-                });
+                for frame in av_pair(ts_ms, true) {
+                    let _ = pub_tx.try_send(frame);
+                }
                 ts_ms += 33;
 
                 while let Ok(Some(f)) = flv_sub.try_recv() {
@@ -526,6 +511,28 @@ async fn test_moq_native_quic_and_webtransport_e2e_with_fetch_and_observability(
 
     assert!(flv_got_vcfg && flv_got_video >= 2 && flv_got_audio >= 1);
     assert!(wt_got_vcfg && wt_got_video >= 1 && wt_got_audio >= 1);
+
+    // Stop advancing the cache and observe the final keyframe on the subscriber.
+    // An earlier group can legitimately acquire an EndOfGroup marker or be evicted
+    // while the live publisher still has keyframes in flight.
+    timeout(Duration::from_secs(5), async {
+        for frame in av_pair(ts_ms, true) {
+            pub_tx.send(frame).await.unwrap();
+        }
+        loop {
+            let item = wt_rx
+                .next()
+                .await
+                .expect("subscriber stopped before the final keyframe");
+            if matches!(item.frame, MediaFrame::Video { frame_info, .. }
+                if frame_info.timestamp.pts() == ts_ms * 1_000_000)
+            {
+                break;
+            }
+        }
+    })
+    .await
+    .expect("final keyframe did not reach WebTransport subscriber");
 
     // Verify decoded MSF Catalog snapshot captured by subscriber's `MemoryTap` references an object-scoped video configuration
     let tap_events = sub_tap.snapshot();

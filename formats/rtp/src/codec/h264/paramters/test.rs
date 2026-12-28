@@ -5,6 +5,83 @@ mod tests {
     };
 
     #[test]
+    fn packetization_modes_are_literal_tokens_with_original_fmtp_spans() {
+        use wire_codec::{
+            BitHit, InspectLabel, InspectValues, RefOrigin, RefRole, TextInspect, ValueKey,
+            ValueStatus,
+        };
+
+        for (token, mode) in [
+            ("0", PacketizationMode::SingleNalu),
+            ("1", PacketizationMode::NonInterleaved),
+            ("2", PacketizationMode::Interleaved),
+        ] {
+            let prefix = "max-fs=102; packetization-mode= ";
+            let interleaving = if mode == PacketizationMode::Interleaved {
+                ";sprop-deint-buf-req=1024;sprop-interleaving-depth=1"
+            } else {
+                ""
+            };
+            let text = format!("{prefix}{token} {interleaving}");
+            let parsed = text.parse::<RtpH264Fmtp>().unwrap();
+            let report = RtpH264Fmtp::inspect_text(&text);
+            assert_eq!(parsed.packetization_mode, Some(mode));
+            assert_eq!(report.parsed.unwrap().packetization_mode, Some(mode));
+            assert_eq!(mode.to_string(), token);
+            assert_eq!(
+                parsed.to_string(),
+                format!("packetization-mode={token}{interleaving};max-fs=102")
+            );
+
+            let node = report.tree.find_by_path("packetization_mode").unwrap();
+            assert_eq!(node.span.byte_range(), prefix.len()..prefix.len() + 1);
+            assert_eq!(
+                report.tree.node_at_bit(node.span.start),
+                BitHit::Node(node.id)
+            );
+            let info = node.value_info().unwrap();
+            assert_eq!(info.key, ValueKey::Text(token));
+            assert_eq!(info.status, ValueStatus::Assigned);
+            assert!(info.summary.is_some());
+            assert_eq!(Some(info), mode.value_info());
+            assert_eq!(Some(info), PacketizationMode::TABLE.lookup_text(token));
+            assert!(
+                node.semantics()
+                    .sources()
+                    .any(|(origin, source)| origin == RefOrigin::Table
+                        && *source
+                            == media_standards::RFC6184
+                                .reference(RefRole::ValueTable, Some("8.1")))
+            );
+        }
+
+        let absent = RtpH264Fmtp::inspect_text("max-fs=102");
+        assert!(absent.parsed.unwrap().packetization_mode.is_none());
+        assert!(absent.tree.find_by_path("packetization_mode").is_none());
+        assert_eq!(PacketizationMode::default(), PacketizationMode::SingleNalu);
+    }
+
+    #[test]
+    fn packetization_mode_rejects_empty_unknown_and_noncanonical_tokens() {
+        use super::super::errors::H264SDPError;
+        use wire_codec::{NodeStatus, TextInspect};
+        for token in ["", "3", "01", "+1", "-1", "１"] {
+            let text = format!("packetization-mode={token}");
+            let report = RtpH264Fmtp::inspect_text(&text);
+            for result in [text.parse::<RtpH264Fmtp>(), report.parsed] {
+                assert!(matches!(
+                    result,
+                    Err(H264SDPError::InvalidPacketizationMode(_))
+                ));
+            }
+            let node = report.tree.find_by_path("packetization_mode").unwrap();
+            assert_eq!(node.status, NodeStatus::Invalid);
+            assert_eq!(&text[node.span.byte_range()], token);
+            assert!(node.value_info().is_none());
+        }
+    }
+
+    #[test]
     fn extension_keeps_the_typed_parameter_set_failure_without_echoing_it() {
         use sdp_formats::attributes::fmtp::FormatParameters;
         use yams_diagnostics::{DiagnosticReport, find_source};
@@ -216,7 +293,7 @@ mod tests {
         assert!("profile-level-id=€€".parse::<RtpH264Fmtp>().is_err());
         assert!("max-recv-level=€a".parse::<RtpH264Fmtp>().is_err());
 
-        let parameters = "profile-level-id=42A01E; packetization-mode=2; sprop-parameter-sets=Z2QAHqzZQNg95vARAAADAAEAAAMAMA8WLZY=,aO+Pyw==; sprop-interleaving-depth=45; max-mbps=108000";
+        let parameters = "profile-level-id=42A01E; packetization-mode=2; sprop-parameter-sets=Z2QAHqzZQNg95vARAAADAAEAAAMAMA8WLZY=,aO+Pyw==; sprop-interleaving-depth=45; sprop-deint-buf-req=64000; max-mbps=108000";
         let report = RtpH264Fmtp::inspect_text(parameters);
         assert!(report.is_ok(), "tree:\n{}", report.tree);
         assert!(report.tree.find_by_path("sprop_parameter_sets").is_some());
@@ -226,6 +303,7 @@ mod tests {
                 .find_by_path("sprop_interleaving_depth")
                 .is_some()
         );
+        assert!(report.tree.find_by_path("sprop_deint_buf_req").is_some());
         assert!(report.tree.find_by_path("max_mbps").is_some());
 
         let bad =
