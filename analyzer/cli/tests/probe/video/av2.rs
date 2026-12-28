@@ -3,6 +3,157 @@
 use super::*;
 
 #[test]
+fn integer_luma_follows_slot_reads_through_a_deferred_and_a_hidden_producer() {
+    // AVM 1.0.0 AV2_GET_REFERENCE after IVF records 0 and 1: hidden slot
+    // 0 at (48,48) and slot 1 at (32,32) both read 44. avmdec's second
+    // output has Y=44 at (0,0). Picture 2 is only displayed much later.
+    let file = "../../codec/av2/tests/data/avm-overlay.ivf";
+    let pictures = report(&["query", "pictures", file]);
+    let rows = &pictures["data"]["rows"];
+    let trace = |depth, status| {
+        json_status(
+            &[
+                "video",
+                "trace",
+                file,
+                "--display",
+                "1",
+                "--xy",
+                "0,0",
+                "--depth",
+                depth,
+                "--require-complete",
+            ],
+            status,
+        )
+    };
+    let result = trace("1", 0);
+    let nodes = result["data"]["graph"]["nodes"].as_array().unwrap();
+    assert_eq!(nodes.len(), 2);
+    assert_eq!(rows[0]["output"], "hidden");
+    assert_eq!(rows[2]["display"], 11);
+    assert_eq!(nodes[0]["trigger"], result["selection"]["action"]);
+    assert!(nodes[1].get("trigger").is_none());
+    for (index, owner, source, local, slot, delta, at) in [
+        (0, 5, 2, 3, 1, [256, 256], [32, 32]),
+        (1, 2, 0, 0, 0, [128, 128], [48, 48]),
+    ] {
+        let node = &nodes[index];
+        assert_eq!(node["address"]["picture"], owner);
+        assert_eq!(node["unit"], rows[owner]["unit_ids"][0]);
+        assert_eq!(node["producer"], rows[owner]["action"]);
+        assert_eq!(node["record"], 1);
+        assert_eq!(node["value"], 44);
+        let op = &node["operations"][0];
+        assert_eq!(op["operation"], "av2_integer_translation");
+        assert_eq!(op["picture"], source);
+        assert_eq!(op["record"], rows[source]["record"]);
+        assert_eq!(op["producer"], rows[source]["action"]);
+        assert_eq!(op["source_unit"], rows[source]["unit_ids"][0]);
+        assert_eq!(op["ref_idx"], local);
+        assert_eq!(op["slot"], slot);
+        assert_eq!(op["delta"], json!(delta));
+        assert_eq!(op["denominator"], 8);
+        let link = if index == 0 {
+            json!({"node": 1})
+        } else {
+            json!("depth_limit_reached")
+        };
+        assert_eq!(
+            op["edges"],
+            json!([{"at":at,"value":44,"role":"integer_sample","link":link}])
+        );
+    }
+    // A later action releases picture 2, retaining its original block and
+    // source even though the trigger belongs to a different IVF record.
+    let delayed = report(&["video", "trace", file, "--display", "11", "--xy", "32,32"]);
+    let root = &delayed["data"]["graph"]["nodes"][0];
+    assert_eq!(root["trigger"], delayed["selection"]["action"]);
+    assert_ne!(root["trigger"], root["producer"]);
+    assert_eq!(root["producer"], nodes[1]["producer"]);
+    assert_eq!(root["record"], nodes[1]["record"]);
+    assert_eq!(root["operations"], nodes[1]["operations"]);
+    let partial = trace("2", 5);
+    assert_eq!(partial["status"], "partial");
+    assert_eq!(
+        partial["data"]["graph"]["nodes"][1]["operations"][0]["edges"][0]["link"],
+        "unverified"
+    );
+}
+
+#[test]
+fn integer_luma_keeps_the_actual_edge_read_and_rejects_coincidental_matches() {
+    let overlay = "../../codec/av2/tests/data/avm-overlay.ivf";
+    let tiles = "../../codec/av2/tests/data/avm-bru-tiles-10.obu";
+    let mono = "../../codec/av2/tests/data/avm-alpha-reordered.obu";
+    let groups = "../../codec/av2/tests/data/avm-bru-groups.obu";
+    let scaled = "../../codec/av2/tests/data/avm-mlayer-scaled.obu";
+    let filtered = "../../codec/av2/tests/data/avm-ras-unrestricted.obu";
+    // Independent avmdec --skip-film-grain raw Y planes, native bit depth.
+    for (file, id, xy, bits, value, delta, at, extended) in [
+        (
+            overlay,
+            "4",
+            "16,16",
+            8,
+            156,
+            [-304, -312],
+            [0, 0],
+            Some([-22, -23]),
+        ),
+        (tiles, "3", "32,0", 10, 200, [0, 0], [32, 0], None),
+        (mono, "1", "0,0", 8, 0, [200, -32], [25, 0], Some([25, -4])),
+    ] {
+        let r = report(&[
+            "video",
+            "trace",
+            file,
+            "--picture",
+            id,
+            "--xy",
+            xy,
+            "--require-complete",
+        ]);
+        let node = &r["data"]["graph"]["nodes"][0];
+        assert_eq!(node["value"], value);
+        assert_eq!(node["bit_depth"], bits);
+        let op = &node["operations"][0];
+        assert_eq!(op["operation"], "av2_integer_translation");
+        assert_eq!(op["delta"], json!(delta));
+        let edge = &op["edges"][0];
+        assert_eq!(edge["at"], json!(at));
+        assert_eq!(edge["extended_from"], json!(extended));
+        assert_eq!(edge["value"], value);
+        assert_eq!(edge["role"], "integer_sample");
+    }
+    for (file, id, xy, component) in [
+        (overlay, "5", "0,0", "cb"),
+        (overlay, "7", "0,0", "y"),    // compound
+        (tiles, "3", "192,0", "y"),    // partial BRU
+        (mono, "3", "0,0", "y"),       // fractional vertical MV
+        (groups, "4", "192,192", "y"), // weighted, 95 -> 97
+        (groups, "4", "220,192", "y"), // same weighted block, 50 -> 50
+        (scaled, "3", "0,0", "y"),     // zero MV with reference resampling
+        (filtered, "1", "24,24", "y"), // integer MV with active filters
+    ] {
+        probe(
+            &[
+                "video",
+                "trace",
+                file,
+                "--picture",
+                id,
+                "--xy",
+                xy,
+                "--component",
+                component,
+            ],
+            4,
+        );
+    }
+}
+
+#[test]
 fn whole_picture_inactive_bru_reads_the_selected_slot_before_refresh() {
     // AVM 1.0.0 avmdec, ungrained YUV420p. The two copies select list
     // position 2, but different pre-refresh slots and different producers.

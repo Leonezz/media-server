@@ -128,6 +128,10 @@ pub struct Av2Translation {
     pub dy_8: i32,
 }
 
+impl Av2Translation {
+    pub const DENOMINATOR: u8 = 8;
+}
+
 /// A local list entry and the actual producer occupying the pre-refresh slot.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Av2BlockReference {

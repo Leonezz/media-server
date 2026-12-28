@@ -193,6 +193,16 @@ impl Observation {
         Ok(selected)
     }
 
+    /// Use the decoder's actual integer MC path and edge extension, then
+    /// bind its leaf to the same tile and sources as the block display.
+    pub(super) fn integer_luma_at(
+        &self,
+        (x, y): (u32, u32),
+    ) -> Option<(Av2Block, native::IntegerLuma)> {
+        let read = self.map.integer_luma_at(x, y)?;
+        Some((self.project(self.map.at(x, y)?)?, read))
+    }
+
     fn project(&self, block: &native::Block) -> Option<Av2Block> {
         let coded_rect = BlockRect {
             x: block.x,

@@ -41,8 +41,10 @@ pub enum Operation {
     /// Read preview and native component measurements at --xy, including
     /// the visible luma block when captured for AV2.
     Pixel,
-    /// Follow verified prediction inputs at --xy. AV2 supports only
-    /// whole-picture inactive BRU copies without display grain. VVC
+    /// Follow verified prediction inputs at --xy. AV2 supports whole-picture
+    /// inactive BRU copies and unfiltered, unscaled single-reference integer
+    /// translation without weighting or residuals (8- or 10-bit Y only).
+    /// Both AV2 modes require an output without display grain. VVC
     /// supports unfiltered translational Skip or AMVP
     /// without coded residuals for Y and 4:2:0, 4:2:2 or 4:4:4 Cb/Cr.
     /// With deblocking enabled, only points beyond its possible writes

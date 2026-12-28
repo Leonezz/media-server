@@ -540,7 +540,13 @@ fn local_block_maps_distinguish_direct_references_from_sample_dependencies() {
             assert_eq!(video["motion_model"], "av2_reference_slots");
             assert_eq!(video["motion_denominator"], 8);
             assert_eq!(video["coordinate_space"], "visible_luma");
-            assert_eq!(video["trace_model"], "av2_inactive_bru_copy");
+            assert_eq!(video["trace_model"], "av2_unfiltered_translation");
+            assert_eq!(
+                video["trace_modes"],
+                json!(["av2_inactive_copy", "av2_integer_translation"])
+            );
+            assert_eq!(video["trace_translation_components"], json!(["y"]));
+            assert_eq!(video["trace_translation_bit_depths"], json!([8, 10]));
         } else {
             assert_eq!(video["trace_model"], "vvc_unfiltered_translation");
             assert_eq!(

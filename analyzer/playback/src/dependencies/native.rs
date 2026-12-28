@@ -12,7 +12,11 @@ use super::{
     regions::{Boundary, RegionAddress},
     source_name,
 };
-use crate::{DecodedVideoFrame, PlaneLayout, model::BlockRect, reconstruction::Component};
+use crate::{
+    DecodedVideoFrame, PlaneLayout,
+    model::{Av2Translation, BlockRect},
+    reconstruction::Component,
+};
 
 /// Only the lock is in visible luma coordinates. Recursive requests are
 /// always pre-grain DPB positions on the coded grid of the chosen plane.
@@ -76,6 +80,13 @@ pub enum Operation {
         slot: u8,
         source_unit: SubUnitId,
     },
+    Av2IntegerTranslation {
+        ref_idx: u8,
+        slot: u8,
+        source_unit: SubUnitId,
+        delta: [i32; 2],
+        denominator: u8,
+    },
     VvcSkip(VvcPrediction),
     VvcAmvpNoResidual(VvcPrediction),
 }
@@ -136,6 +147,24 @@ pub struct Node {
 
 pub type Graph = DependencyGraph<Node>;
 
+/// Verify the requested coordinate separately from the decoder's actual
+/// source address. Extension is meaningful only when the two differ.
+fn matches_translation(coded: Point, delta: [i32; 2], read: SampleRead) -> bool {
+    let d = i32::from(Av2Translation::DENOMINATOR);
+    if delta.iter().any(|v| v % d != 0) {
+        return false;
+    }
+    let requested = (
+        i64::from(coded.0) + i64::from(delta[0] / d),
+        i64::from(coded.1) + i64::from(delta[1] / d),
+    );
+    let at = (i64::from(read.at.0), i64::from(read.at.1));
+    let extended = read
+        .extended_from
+        .map(|(x, y)| (i64::from(x), i64::from(y)));
+    extended == (requested != at).then_some(requested)
+}
+
 impl Node {
     pub fn observe(
         session: &AnalysisSession,
@@ -183,6 +212,27 @@ impl Node {
                         )])
             {
                 return Err(Link::InputMismatch);
+            }
+            if let Operation::Av2IntegerTranslation {
+                source_unit,
+                delta,
+                denominator,
+                ..
+            } = leg.operation
+            {
+                let [read] = leg.reads.as_slice() else {
+                    return Err(Link::InputMismatch);
+                };
+                if source.units.first() != Some(&source_unit)
+                    || address.component != Component::Y
+                    || !matches!(sample.bit_depth, 8 | 10)
+                    || denominator != Av2Translation::DENOMINATOR
+                    || read.role != ReadRole::IntegerSample
+                    || read.value != sample.value
+                    || !matches_translation(sample.coded, delta, *read)
+                {
+                    return Err(Link::InputMismatch);
+                }
             }
             let edges = leg
                 .reads

@@ -496,7 +496,7 @@ cargo build --release -p analyzer-cli --features tui,deep-analysis
 - `frame.color` 分别给出码流及其解码配置 `coded`、容器 `container` 和实际采用的 `effective`。MP4 的 `nclx` 只补齐缺失或标为未指定的字段，明确声明不一致时 `conflict` 为真。`mapping` 记录 RGB 预览采用的转换，`approximate` 表示当前只能近似显示。
 - `--mode candidates` 读取 AVC / HEVC / VVC 的参考列表。对 AVC、HEVC、VVC 和 AV2，可用 `--mode used` 检查解码时实际选择的参考，用 `--direction users` 反查依赖当前画面的使用者。扫描有范围限制，未能验证的部分见 `coverage` 和 `diagnostics`。
 - MP4 和 Matroska 中采用帧场自适应编码的 AVC 轨道，可用 `query pictures` 和 `query displays` 查看重建与显示顺序。分开存放的两场只占一个画面编号。用 `video frame` 选择首场记录、`--picture` 或 `--display`。次场的 `capabilities --record` 通过 `continuation_of` 标出首场，仍能单独检查原始切片。`doctor --decode` 按整幅画面计数，缺少互补场时报告 `missing_prerequisite`。
-- VVC 和 AV2 的 `video trace` 可沿已验证的输入追踪至多三层。用 `--xy` 指定可见亮度坐标，`--component` 选择 `y`、`cb` 或 `cr`。VVC 支持未缩放、无环路滤波干预的平移 Skip 和无残差 AMVP。单列表可含显式权重，双列表仅支持无 DMVR 或 BDOF 细化的默认平均。双向节点列出两路高精度插值结果，合并后再舍入。AV2 支持整幅不活动 BRU 的同位置复制，显示颗粒会使该点无法核实。未能验证的输入不会记为零。用 `--require-complete` 检查整条追踪路径。
+- VVC 和 AV2 的 `video trace` 可沿已验证的输入追踪至多三层。用 `--xy` 指定可见亮度坐标，`--component` 选择 `y`、`cb` 或 `cr`。VVC 支持未缩放、无环路滤波干预的平移 Skip 和无残差 AMVP。单列表可含显式权重，双列表仅支持无 DMVR 或 BDOF 细化的默认平均。双向节点列出两路高精度插值结果，合并后再舍入。AV2 支持整幅不活动 BRU 各分量的同位置复制，也支持未缩放、未加权、无残差且无环路滤波的单参考整像素平移，后者限 8 位或 10 位亮度。边缘延拓时同时报告请求坐标和实际读取位置。显示颗粒或裁剪窗口外不可见的来源会使该点无法核实。未能验证的输入不会记为零。用 `--require-complete` 检查整条追踪路径。
 - VP8、VP9 和 AV1 可以用 `--picture` 选择重建图像，或用 `--display` 选择显示事件。隐藏图像仍能查引用关系。三者支持输出当前采样点的直接输入，AVC / HEVC 可继续追踪最多三层。查看 `capabilities --codec vp9 --format json` 中的 `motion_model` 和 `max_trace_depth`。
 - 输出文件须使用新路径。遇到同名文件、输入文件或它们的链接时，命令保留已有内容并返回错误。损坏的图像可能仍有可用预览。`video frame --require-complete` 会报告损坏并跳过 PNG 写入，`data.written` 为 `false`，退出码为 5。
 

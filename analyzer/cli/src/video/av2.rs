@@ -1,14 +1,12 @@
 //! AV2 luma leaves and pre-refresh slot bindings for the selected producer.
 use analyzer_playback::{
     Av2Blocks,
-    model::{Av2Block, Av2Prediction},
+    model::{Av2Block, Av2Prediction, Av2Translation},
 };
 use serde_json::{Value, json};
 
 use super::{Operation, Request};
 use crate::{ProbeError, output::Report};
-
-pub(crate) const DENOMINATOR: u8 = 8;
 
 pub(super) fn block(leaf: Av2Block) -> Value {
     // Keep both list positions. A known source with no single translation is
@@ -19,7 +17,7 @@ pub(super) fn block(leaf: Av2Block) -> Value {
         entry.map(|r| {
             let translation = r
                 .translation
-                .map(|v| json!({"delta":[v.dx_8, v.dy_8],"denominator":DENOMINATOR,"space":"pre_scale_luma"}));
+                .map(|v| json!({"delta":[v.dx_8, v.dy_8],"denominator":Av2Translation::DENOMINATOR,"space":"pre_scale_luma"}));
             json!({"ref_idx":r.ref_idx,"slot":r.slot,"source_unit_id":r.source,
                 "scaled":r.scaled,"translation":translation})
         })

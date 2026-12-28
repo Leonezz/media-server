@@ -174,7 +174,10 @@ mod tests {
     use analyzer_inputs::{Inputs, formats::AV2_OBU};
     use analyzer_playback::{
         VideoSelection,
-        dependencies::{MAX_DEPTH, MAX_PROBES, native::Sources},
+        dependencies::{
+            MAX_DEPTH, MAX_PROBES,
+            native::{Operation, Sources},
+        },
         reconstruction::Component,
     };
 
@@ -307,6 +310,146 @@ mod tests {
             trace(limits, native_samples).unwrap().json().unwrap(),
             full.json().unwrap()
         );
+    }
+
+    const OVERLAY: &[u8] = include_bytes!("../../../../codec/av2/tests/data/avm-overlay.ivf");
+
+    #[test]
+    fn integer_luma_applies_the_crop_only_to_the_visible_lock() {
+        // Replace only the sequence header with a 2/1/2/1 crop (§5.4.1).
+        // AVM 1.0.0 decodes 125x93. Both visible Y(0,0) in output 1 and
+        // visible Y(32,32) in output 11 equal 44.
+        let mut data = OVERLAY.to_vec();
+        let record_len = u32::from_le_bytes(data[32..36].try_into().unwrap());
+        data[32..36].copy_from_slice(&(record_len + 1).to_le_bytes());
+        data.splice(
+            46..71,
+            [
+                0x19, 0x04, 0x80, 0x0a, 0x00, 0x19, 0xbf, 0xdf, 0xb4, 0xd0, 0x79, 0x80, 0x00, 0x00,
+                0x3b, 0xbb, 0x9a, 0x02, 0x6a, 0xfc, 0xee, 0xfd, 0x49, 0xb9, 0x95, 0xa1,
+            ],
+        );
+        let s = Inputs::from_bytes("crop.ivf", data.into(), None).unwrap();
+        let probe = |picture, visible| {
+            let request = Request {
+                picture: PictureId(picture),
+                component: Component::Y,
+                positions: Positions::Lock {
+                    visible,
+                    display: None,
+                },
+            };
+            native_samples(&s, request, &mut || false)
+                .unwrap()
+                .remove(0)
+        };
+        let sample = probe(5, (0, 0)).unwrap();
+        assert_eq!((sample.coded, sample.value), ((2, 2), 44));
+        let Sources::Single(source) = sample.sources else {
+            panic!()
+        };
+        assert_eq!(source.reads[0].at, (34, 34));
+        // Extension ends at the coded edge (0,0) or (16,95), outside
+        // the source's visible window. Never clamp to the crop instead.
+        for visible in [(14, 14), (62, 0)] {
+            assert!(matches!(probe(4, visible), Err(Link::OutsideCrop)));
+        }
+    }
+
+    #[test]
+    fn integer_luma_batches_resolve_each_picture_in_one_record_and_preserve_failures() {
+        let s = Inputs::from_bytes("overlay.ivf", OVERLAY.into(), None).unwrap();
+        let picture = PictureId(5);
+        let producer = |id| {
+            let graph = s.presentation();
+            graph.action(graph.picture(id).unwrap().producer).unwrap()
+        };
+        let record = producer(picture).record;
+        let points = [(64, 64), (128, 0), (0, 80), (0, 64), (0, 0)];
+        let request = Request {
+            picture,
+            component: Component::Y,
+            positions: Positions::Coded(&points),
+        };
+        let inputs = native_samples(&s, request, &mut || false).unwrap();
+        assert!(matches!(inputs[1], Err(Link::OutsideCrop)));
+        assert!(matches!(inputs[3], Err(Link::Unverified)));
+        for (index, id, at, value) in [
+            (0, 4, (16, 16), 156),
+            (2, 3, (64, 16), 100),
+            (4, 2, (32, 32), 44),
+        ] {
+            let sample = inputs[index].as_ref().unwrap();
+            assert_eq!(sample.coded, points[index]);
+            assert_eq!(sample.value, value);
+            let Sources::Single(input) = &sample.sources else {
+                panic!()
+            };
+            assert_eq!(input.reference, PictureId(id));
+            let src = producer(input.reference);
+            assert_eq!(src.record, record);
+            let Operation::Av2IntegerTranslation { source_unit, .. } = input.operation else {
+                panic!()
+            };
+            assert_eq!(source_unit, src.units[0]);
+            assert_eq!(input.reads[0].at, at);
+        }
+        let DecodeState::Ready(frame) = playback().video().decode_selection(
+            &s,
+            record,
+            VideoSelection::Picture(picture),
+            || false,
+        ) else {
+            panic!()
+        };
+        let request = Request {
+            positions: Positions::Lock {
+                visible: (0, 0),
+                display: None,
+            },
+            ..request
+        };
+        let trace = |probes, replay| {
+            trace_native(
+                &s,
+                request,
+                &frame,
+                Limits {
+                    depth: 1,
+                    probes,
+                    ..Limits::default()
+                },
+                replay,
+                || false,
+            )
+            .unwrap()
+        };
+        let limited = trace(1, native_samples as Replay);
+        assert_eq!(
+            limited.nodes[0].operations[0].edges[0].link,
+            Link::ProbeLimit
+        );
+        let changed = trace(2, |s, q, stop| {
+            let mut samples = native_samples(s, q, stop)?;
+            if q.picture == PictureId(2) {
+                let Sources::Single(input) = &mut samples[0].as_mut().unwrap().sources else {
+                    panic!()
+                };
+                let Operation::Av2IntegerTranslation { delta, .. } = &mut input.operation else {
+                    panic!()
+                };
+                delta[0] += 8;
+            }
+            Ok(samples)
+        });
+        assert_eq!(
+            changed.nodes[0].operations[0].edges[0].link,
+            Link::InputMismatch
+        );
+        let full = trace(2, native_samples);
+        assert_eq!(full.nodes.len(), 2);
+        assert_eq!(full.nodes[1].operations[0].picture, PictureId(0));
+        assert_eq!(full.nodes[1].operations[0].edges[0].read.at, (48, 48));
     }
 
     #[test]

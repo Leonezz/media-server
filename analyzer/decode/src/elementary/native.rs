@@ -1,7 +1,9 @@
 //! Cold replay by producing picture. No display-only grain or sibling
 //! reconstruction is substituted for a DPB read.
+use std::collections::BTreeMap;
+
 use analyzer_core::{
-    AnalysisSession,
+    AnalysisSession, SubUnitId,
     presentation::{DisplayEventId, PictureId},
 };
 use analyzer_playback::{
@@ -10,12 +12,13 @@ use analyzer_playback::{
         Link, MAX_PROBES, Point, ReadRole, SampleRead,
         native::{Contribution, Operation, Positions, Request, Sample, Samples, Sources},
     },
-    model::BlockRect,
+    model::{Av2Translation, BlockRect},
     reconstruction::Component,
 };
 
 use super::{
-    Av2, Av2Render, DecodePurpose, FrameSyntax, PictureTarget, Selection, av2_references, replay,
+    Av2, Av2Render, DecodePurpose, FrameSyntax, PictureTarget, Selection, av2_blocks,
+    av2_references, replay,
 };
 
 mod vvc;
@@ -114,6 +117,7 @@ fn av2_picture(
     session: &AnalysisSession,
     target: PictureTarget,
     display: Option<DisplayEventId>,
+    observe: bool,
     stop: &mut dyn FnMut() -> bool,
 ) -> Result<(Picture, Option<av2_references::InactiveCopy>), Link> {
     let record = session.frame(target.record).ok_or(Link::MissingIndex)?;
@@ -146,7 +150,7 @@ fn av2_picture(
         stop,
         &mut None,
         |decoder: &mut Av2, input, chosen, stop| {
-            let decoded = decoder.advance(&input, false, stop)?;
+            let decoded = decoder.advance(&input, observe && chosen.is_some(), stop)?;
             if chosen.is_none() {
                 return Ok(None);
             }
@@ -187,6 +191,50 @@ fn av2_picture(
     ))
 }
 
+struct Av2Read {
+    unit: SubUnitId,
+    source: SubUnitId,
+    operation: Operation,
+    at: Point,
+    extended_from: Option<(i32, i32)>,
+}
+
+fn av2_read(
+    copy: Option<(SubUnitId, av2_references::InactiveCopy)>,
+    map: Option<&av2_blocks::Observation>,
+    coded: Point,
+) -> Option<Av2Read> {
+    if let Some((unit, copy)) = copy {
+        return Some(Av2Read {
+            unit,
+            source: copy.source,
+            operation: Operation::Av2InactiveCopy {
+                ref_idx: copy.ref_idx,
+                slot: copy.slot,
+                source_unit: copy.source,
+            },
+            at: coded,
+            extended_from: None,
+        });
+    }
+    let (block, read) = map?.integer_luma_at(coded)?;
+    let r = block.references[0]?;
+    let mv = r.translation?;
+    Some(Av2Read {
+        unit: block.unit_id,
+        source: r.source,
+        operation: Operation::Av2IntegerTranslation {
+            ref_idx: r.ref_idx,
+            slot: r.slot,
+            source_unit: r.source,
+            delta: [mv.dx_8, mv.dy_8],
+            denominator: Av2Translation::DENOMINATOR,
+        },
+        at: read.at,
+        extended_from: read.extended_from,
+    })
+}
+
 fn av2_samples(
     session: &AnalysisSession,
     request: Request<'_>,
@@ -197,53 +245,87 @@ fn av2_samples(
         Positions::Lock { display, .. } => display,
         Positions::Coded(_) => None,
     };
-    let (current, copy) = av2_picture(session, owner, display, stop)?;
-    let copy = copy.ok_or(Link::Unverified)?;
+    let component = request.component;
+    let (current, copy) = av2_picture(session, owner, display, component == Component::Y, stop)?;
     let action = session
         .presentation()
         .action(owner.producer)
         .ok_or(Link::MissingIndex)?;
     let unit = *action.units.first().ok_or(Link::MissingIndex)?;
-    let reference = av2_references::resolve(session, action, owner.picture, copy.source)
-        .map_err(|_| Link::MissingReference)?;
-    let (source, _) = av2_picture(session, target(session, reference)?, None, stop)?;
+    let map = current
+        .frame
+        .blocks
+        .as_ref()
+        .and_then(|b| b.native::<av2_blocks::Observation>());
+    if copy.is_none() && (component != Component::Y || map.is_none()) {
+        return Err(Link::Unverified);
+    }
+    let copy = copy.map(|copy| (unit, copy));
     let bit_depth = current.frame.source_bit_depth();
     let layout = current.frame.layout();
-    if source.frame.source_bit_depth() != bit_depth
-        || source.frame.layout() != layout
-        || source.crop != current.crop
-    {
-        return Err(Link::InputMismatch);
-    }
     let points = current.points(request)?;
-    Ok(points
-        .iter()
-        .map(|&coded| {
-            let value = current
-                .at(request.component, coded)
-                .ok_or(Link::OutsideCrop)?;
-            let input = source
-                .at(request.component, coded)
-                .ok_or(Link::OutsideCrop)?;
-            if input != value {
+    // Different leaves can select different pictures in the same record.
+    // Keep one plan per probe and replay each producer once, without maps.
+    let mut groups = BTreeMap::new();
+    let mut results = vec![Err(Link::Unverified); points.len()];
+    for (index, &coded) in points.iter().enumerate() {
+        let Some(value) = current.at(component, coded) else {
+            results[index] = Err(Link::OutsideCrop);
+            continue;
+        };
+        let Some(read) = av2_read(copy, map, coded) else {
+            continue;
+        };
+        let Ok(reference) = av2_references::resolve(session, action, owner.picture, read.source)
+        else {
+            results[index] = Err(Link::MissingReference);
+            continue;
+        };
+        groups
+            .entry(reference)
+            .or_insert_with(Vec::new)
+            .push((index, value, read));
+    }
+    // Only a whole-picture copy requires identical visible windows. Release
+    // the current pixels and block map before reconstructing any source.
+    let copy_crop = copy.map(|_| current.crop);
+    drop(current);
+    for (reference, group) in groups {
+        if stop() {
+            return Err(Link::DecodeFailed);
+        }
+        let source = target(session, reference).and_then(|target| {
+            let (source, _) = av2_picture(session, target, None, false, stop)?;
+            if source.frame.source_bit_depth() != bit_depth
+                || source.frame.layout() != layout
+                || copy_crop.is_some_and(|crop| source.crop != crop)
+            {
                 return Err(Link::InputMismatch);
             }
-            Ok(Sample {
-                unit,
-                coded,
-                value,
-                bit_depth,
-                layout,
-                sources: Sources::Single(Contribution {
-                    reference,
-                    operation: Operation::Av2InactiveCopy {
-                        ref_idx: copy.ref_idx,
-                        slot: copy.slot,
-                        source_unit: copy.source,
-                    },
-                    reads: vec![SampleRead::new(coded, input, ReadRole::IntegerSample)],
-                }),
-            })
-        })
-        .collect())
+            Ok(source)
+        });
+        for (index, value, read) in group {
+            results[index] = source.as_ref().map_err(|e| *e).and_then(|source| {
+                let input = source.at(component, read.at).ok_or(Link::OutsideCrop)?;
+                if input != value {
+                    return Err(Link::InputMismatch);
+                }
+                let mut sample = SampleRead::new(read.at, input, ReadRole::IntegerSample);
+                sample.extended_from = read.extended_from;
+                Ok(Sample {
+                    unit: read.unit,
+                    coded: points[index],
+                    value,
+                    bit_depth,
+                    layout,
+                    sources: Sources::Single(Contribution {
+                        reference,
+                        operation: read.operation,
+                        reads: vec![sample],
+                    }),
+                })
+            });
+        }
+    }
+    Ok(results)
 }

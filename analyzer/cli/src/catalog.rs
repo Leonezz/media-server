@@ -270,7 +270,7 @@ fn video_probes(_codec: &CodecKind, decode: Availability, candidates: bool) -> V
                     (
                         "av2_luma_blocks",
                         "av2_reference_slots",
-                        crate::video::av2::DENOMINATOR,
+                        analyzer_playback::model::Av2Translation::DENOMINATOR,
                     )
                 } else {
                     ("luma_coding_units", "spatial_pre_dmvr", 16)
@@ -279,7 +279,10 @@ fn video_probes(_codec: &CodecKind, decode: Availability, candidates: bool) -> V
                 probes["motion_model"] = motion.into();
                 probes["motion_denominator"] = denominator.into();
                 probes["trace_model"] = if video.probes == VideoProbes::Av2Blocks {
-                    "av2_inactive_bru_copy"
+                    probes["trace_modes"] = json!(["av2_inactive_copy", "av2_integer_translation"]);
+                    probes["trace_translation_components"] = json!(["y"]);
+                    probes["trace_translation_bit_depths"] = json!([8, 10]);
+                    "av2_unfiltered_translation"
                 } else {
                     use analyzer_playback::PlaneLayout;
                     probes["trace_chroma_layouts"] = json!([
