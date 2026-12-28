@@ -568,7 +568,9 @@ pub(super) fn check_backend_references(
 ) -> Result<(), DecodeError> {
     let seq = frame.config().syntax();
     let info = frame.info();
+    let tip = info.prediction.filter(|p| p.tip_reference_pair.is_some());
     if seq.prefix.max_tlayer_id == 0
+        && tip.is_none()
         && !mfh::needs_reframe(frame)?
         && !needs_hint_change(frame, hint)
         && info.global_motion.is_none()
@@ -582,6 +584,26 @@ pub(super) fn check_backend_references(
         .frame_hdr
         .as_ref()
         .ok_or(DecodeError::InconsistentPicture)?;
+    if let Some(prediction) = tip {
+        // §7.9.1 can choose two past pictures even with a co-located
+        // reference. The backend may pick that picture as its second input.
+        // Check the ordered pair before exposing any reconstructed samples.
+        const TIP_FRAME_AS_REF: u8 = 1; // Table 6.20
+        const TIP_FRAME_AS_OUTPUT: u8 = 2;
+        let mode = if prediction.tip_frame_mode {
+            TIP_FRAME_AS_REF
+        } else {
+            TIP_FRAME_AS_OUTPUT
+        };
+        if hdr.tip.frame_mode != mode
+            || Some(hdr.tip.r#ref.map(|i| i as u8)) != prediction.tip_reference_pair
+            || hdr.tip.global_wtd_idx != prediction.tip_global_wtd_index.unwrap_or_default()
+            || (hdr.tip.hole_fill != 0) != prediction.allow_tip_hole_fill
+            || Some(hdr.quant.yac) != info.base_q_idx()
+        {
+            return Err(DecodeError::InconsistentPicture);
+        }
+    }
     if info.switch_header.is_some() {
         let tools = info
             .tools

@@ -230,6 +230,9 @@ fn svt_inter_headers_replay_the_reference_map_and_partition_every_bit() {
                 SyntaxValue::Bool(true),
             );
         } else if i == 2 {
+            let prediction = info.prediction.unwrap();
+            assert_eq!(prediction.tip_reference_pair, Some([0, 1]));
+            assert_eq!(prediction.tip_global_wtd_index, None);
             check(
                 "frame_header_info.derived_reference[1].derived_ref_frame_idx",
                 20,
@@ -277,6 +280,149 @@ fn svt_inter_headers_replay_the_reference_map_and_partition_every_bit() {
         }
         state.observe(frame, true);
     }
+}
+
+// AVM v1.0.0, six 128x16 frames, zero lookahead. Four consecutive TIP
+// outputs reuse earlier TIP outputs. The monochrome stream has an implicit
+// map, the 4:2:0 stream a differently ranked explicit map.
+#[test]
+fn tip_outputs_select_the_last_two_past_pictures_and_keep_the_weight_bits() {
+    for (bytes, qs, weights, starts) in [
+        (
+            &include_bytes!("../data/avm-tip-past-mono.obu")[..],
+            [88, 114, 101, 108],
+            [0, 0, 0, 0],
+            [18, 18, 18, 18],
+        ),
+        (
+            &include_bytes!("../data/avm-tip-past.obu")[..],
+            [111, 126, 119, 123],
+            [1, 0, 0, 0],
+            [28, 31, 34, 37],
+        ),
+    ] {
+        let units = assemble_records(bytes, &[(0, bytes.len())]);
+        assert_eq!(units.len(), 6);
+        let mut state = Av2ReferenceState::default();
+        for (i, unit) in units.iter().enumerate() {
+            let frame = &unit.frames()[0];
+            let record = &unit.obus()[frame.obu_range().start];
+            assert_eq!(record.obu.encode_to_vec().unwrap(), &bytes[record.range()]);
+            let info = frame.info();
+            if i >= 2 {
+                assert_eq!(frame.header().obu_type, Kind::RegularTip);
+                let prediction = info.prediction.unwrap();
+                let pair = prediction.tip_reference_pair.unwrap();
+                let slots = info.reference_slots().unwrap();
+                assert_eq!(
+                    pair.map(|p| slots[usize::from(p)]),
+                    [i as u8 - 1, i as u8 - 2]
+                );
+                let q = qs[i - 2];
+                let weight = weights[i - 2];
+                assert_eq!(prediction.tip_global_wtd_index, Some(weight));
+                assert_eq!(info.base_q_idx(), Some(q));
+                assert!(info.quantization.is_none() && info.tile_groups.is_empty());
+                let ctx = Av2FrameContext {
+                    header: frame.header(),
+                    sequence: frame.config().sequence(),
+                    multi_frame: None,
+                    references: Some(&state),
+                    first_picture_in_tu: true,
+                };
+                let payload = record.obu.payload();
+                let report = Av2FrameInfo::inspect_bytes_with(payload.clone(), ctx);
+                assert_eq!(&report.parsed.unwrap(), info);
+                let tree = &report.tree;
+                assert_partition(tree, payload.len());
+                let field = tree
+                    .find_by_path("frame_header_info.prediction.tip_global_wtd_index")
+                    .unwrap();
+                let start = starts[i - 2];
+                assert_eq!(field.value, SyntaxValue::UInt(weight.into()));
+                assert_eq!(field.span.start, BitPos::from_total_bits(0, start));
+                assert_eq!(field.span.end, BitPos::from_total_bits(0, start + 3));
+                for bit in start..start + 3 {
+                    assert_eq!(
+                        tree.node_at_bit(BitPos::from_total_bits(0, bit)),
+                        BitHit::Node(field.id)
+                    );
+                }
+                for (path, value) in [
+                    ("prediction.closest_past", u64::from(pair[0])),
+                    ("prediction.closest_future", u64::from(pair[1])),
+                    ("inherited_tip_base_q_idx", u64::from(q)),
+                ] {
+                    let node = tree
+                        .find_by_path(&format!("frame_header_info.{path}"))
+                        .unwrap();
+                    assert_eq!(node.span.effective_bits, 0);
+                    assert_eq!(node.value, SyntaxValue::UInt(value));
+                }
+            }
+            state.observe(frame, true);
+        }
+    }
+}
+
+#[test]
+fn invalid_tip_pairs_are_rejected_at_the_enabling_bit() {
+    fn reject(units: &[Av2TemporalUnit], payload: &[u8], field: &str, bit: usize) {
+        let mut state = Av2ReferenceState::default();
+        for u in &units[..2] {
+            state.observe(&u.frames()[0], true);
+        }
+        let frame = &units[2].frames()[0];
+        let ctx = Av2FrameContext {
+            header: frame.header(),
+            sequence: frame.config().sequence(),
+            multi_frame: None,
+            references: Some(&state),
+            first_picture_in_tu: true,
+        };
+        let raw = Bytes::copy_from_slice(payload);
+        let mut plain = ByteReader::new(raw.clone());
+        let err = Av2FrameInfo::decode_wire_with(&mut plain, ctx).unwrap_err();
+        let (report, rest) = Av2FrameInfo::inspect_prefix_with(raw, ctx);
+        assert_eq!(plain.remaining(), rest.len());
+        assert_eq!(err.to_string(), report.parsed.unwrap_err().to_string());
+        assert!(matches!(
+            err,
+            Av2CodecError::InvalidField {
+                field: "tip_reference_pair",
+                ..
+            }
+        ));
+        let field = report
+            .tree
+            .find_by_path(&format!("frame_header_info.prediction.{field}"))
+            .unwrap();
+        assert_eq!(field.status, NodeStatus::Invalid);
+        assert_eq!(field.span.start, BitPos::from_total_bits(0, bit));
+        assert_eq!(field.span.end, BitPos::from_total_bits(0, bit + 1));
+        assert!(
+            report
+                .tree
+                .diagnostics
+                .iter()
+                .any(|d| d.node_id == field.id && d.span == field.span)
+        );
+    }
+    const SOURCE: &[u8] = include_bytes!("../data/avm-tip-past.obu");
+    let units = assemble_records(SOURCE, &[(0, SOURCE.len())]);
+    for (payload, bit) in [
+        (&[0xe0, 0x0a, 0xa0, 0x73, 0x50][..], 26), // current and future
+        (&[0xe0, 0x2a, 0xa0, 0x73, 0x50], 26),     // past and current
+        (&[0xe0, 0x4a, 0xa0, 0x33, 0x50], 26),     // key slot 0 twice
+        (&[0xf0, 0x4a, 0xa0, 0x47, 0xff, 0x9a, 0x80], 39), // 64x16 vs 128x16
+    ] {
+        reject(&units, payload, "use_ref_frame_mvs", bit);
+    }
+    // A coded inter frame can select TIP as a reference. Moving the
+    // original SVT output from hint 1 to 0 leaves no past reference.
+    let mut inter = IVF[534..551].to_vec();
+    inter[1] &= !0x08;
+    reject(&assemble_fixture(), &inter, "tip_frame_mode", 21);
 }
 
 #[test]

@@ -867,6 +867,12 @@ pub(super) struct FrameReferences {
     slots: Vec<u8>,
 }
 
+/// Positions in ref_frame_idx after §7.9.1, with the original §7.8 side test.
+pub(super) struct TipPair {
+    pub positions: [u8; 2],
+    pub has_both_sides: bool,
+}
+
 impl FrameReferences {
     pub(super) fn valid_bru(&self, pos: u8) -> bool {
         let i = usize::from(pos);
@@ -881,18 +887,44 @@ impl FrameReferences {
                 .any(|(j, r)| i != j && r.identity == p.identity)
     }
 
-    pub(super) fn past_future(&self) -> Option<(&ReferencePicture, &ReferencePicture)> {
-        let past = self
-            .pictures
+    pub(super) fn tip_pair(&self) -> Option<TipPair> {
+        // §7.9.1 uses this exact swap order for ties. Restricted hints sort
+        // last, and a co-located picture can sit between past and future.
+        let hint = |i: u8| self.pictures[usize::from(i)].order_hint;
+        let mut order: [u8; REFS_PER_FRAME as usize] = std::array::from_fn(|i| i as u8);
+        let order = &mut order[..self.pictures.len()];
+        for i in 0..order.len() {
+            for j in i + 1..order.len() {
+                if distance(hint(order[j]), hint(order[i])) < 0 {
+                    order.swap(i, j);
+                }
+            }
+        }
+        let past = order.partition_point(|&i| distance(hint(i), self.order_hint) < 0);
+        let first = past.checked_sub(1)?;
+        let has_both_sides = order[past..]
             .iter()
-            .filter(|p| p.order_hint != RESTRICTED_OH && p.order_hint < self.order_hint)
-            .min_by_key(|p| distance(self.order_hint, p.order_hint))?;
-        let future = self
-            .pictures
-            .iter()
-            .filter(|p| p.order_hint > self.order_hint)
-            .min_by_key(|p| p.order_hint)?;
-        Some((past, future))
+            .any(|&i| hint(i) != RESTRICTED_OH && hint(i) > self.order_hint);
+        let second = if has_both_sides {
+            past
+        } else {
+            first.checked_sub(1)?
+        };
+        let positions = [order[first], order[second]];
+        // §7.10.1 checks the chosen pair, without searching farther for a
+        // replacement. A switch is eligible even though it is not INTER_FRAME.
+        let pair = positions.map(|i| &self.pictures[usize::from(i)]);
+        if pair.iter().any(|p| p.size != self.size)
+            || !pair
+                .iter()
+                .any(|p| p.inter || matches!(p.header.obu_type, Kind::Switch | Kind::RasFrame))
+        {
+            return None;
+        }
+        Some(TipPair {
+            positions,
+            has_both_sides,
+        })
     }
 
     pub(super) fn primary(&self, signalled: Option<u8>, q: u16) -> Option<u8> {

@@ -105,6 +105,11 @@ fn check_frame(frame: &Av2CodedFrame) -> Result<(), DecodeError> {
         return Err(DecodeError::Unsupported("custom quantization matrix"));
     }
     let info = frame.info();
+    // §5.18.2 places explicit TIP quantization before the filter flags.
+    // The pinned backend skips the quantizer and reads those bits as flags.
+    if frame.header().obu_type.is_tip_frame() && info.quantization.is_some() {
+        return Err(DecodeError::Unsupported("explicit TIP quantization"));
+    }
     if s.max_tlayer_id > 0 {
         // Switch/RAS carry explicit T0 references. The backend projection
         // also preserves the resolved order of ordinary temporal lists.

@@ -104,6 +104,10 @@ pub(crate) struct SwitchReference {
     effective_primary_ref_frame,
     doc = "Selected primary prediction reference."
 )]
+#[wire_computed(
+    inherited_tip_base_q_idx,
+    doc = "Rounded mean of the two TIP references' base quantizer indices."
+)]
 #[wire_transient(
     use_global_motion,
     syntax = "5.18.9.1",
@@ -685,10 +689,15 @@ impl Av2FrameInfo {
                 self.quantization =
                     Some(b.scope(f.quantization, |b| Av2Quantization::parse(b, seq, true))?);
             } else {
-                let (past, future) = refs.past_future().ok_or_else(|| {
-                    Av2CodecError::invalid("tip_reference_pair", refs.pictures.len() as u64)
-                })?;
-                self.inherited_q = Some((past.base_q_idx + future.base_q_idx).div_ceil(2));
+                let [first_q, second_q] = prediction
+                    .tip_reference_pair
+                    .expect("validated TIP output")
+                    .map(|i| refs.pictures[usize::from(i)].base_q_idx);
+                let q = (first_q + second_q).div_ceil(2);
+                self.inherited_q = Some(q);
+                b.computed(f.inherited_tip_base_q_idx, || {
+                    (SyntaxValue::UInt(q.into()), None)
+                });
             }
             let filter = b.scope(f.tip_filter, |b| Av2TipFilter::parse(b, seq))?;
             self.tip_filter = Some(filter);

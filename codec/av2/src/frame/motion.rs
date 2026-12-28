@@ -1,5 +1,5 @@
 //! Inter-picture motion controls and temporal interpolation (§5.18.2).
-use wire_codec::{BitCursor, InspectLabel, WireSchema};
+use wire_codec::{BitCursor, InspectLabel, SyntaxValue, WireSchema};
 
 use super::{
     Av2Subexp, ReferencePicture,
@@ -170,6 +170,16 @@ impl Av2TipMotion {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, WireSchema)]
 #[wire(name = "av2_prediction", spec = media_standards::AV2, syntax = "5.18.2", semantics = "6.17.2")]
 #[wire_transient(use_bru, doc = "A backwards reference update is present.")]
+#[wire_computed(
+    closest_past,
+    semantics = "7.9.1",
+    doc = "First TIP reference position in the prediction list."
+)]
+#[wire_computed(
+    closest_future,
+    semantics = "7.9.1",
+    doc = "Second TIP reference position, also in the past for extrapolation."
+)]
 #[wire_transient(
     opfl_refine_all,
     syntax = "5.18.3.2",
@@ -186,6 +196,10 @@ pub struct Av2Prediction {
     pub tmvp_sample_step_minus_1: Option<bool>,
     /// Use TIP as a reference. A TIP output is identified by its OBU type.
     pub tip_frame_mode: bool,
+    /// ClosestPast and ClosestFuture after motion field estimation, as
+    /// positions in the reference list. Both can refer to earlier pictures.
+    #[wire(skip)]
+    pub tip_reference_pair: Option<[u8; 2]>,
     /// Effective optical flow refinement mode.
     #[wire(syntax = "5.18.3.2", semantics = "6.17.3.1")]
     pub opfl_refine_type: Av2OpticalFlow,
@@ -251,6 +265,21 @@ impl Av2Prediction {
             return Err(Av2CodecError::invalid("tip_frame_mode", kind.as_u8()));
         }
         let tip_frame_mode = tip && !output && b.bit(f.tip_frame_mode)?;
+        let pair = if tip_frame_mode || output {
+            Some(refs.tip_pair().ok_or_else(|| {
+                let field = if output {
+                    f.use_ref_frame_mvs
+                } else {
+                    f.tip_frame_mode
+                };
+                b.field_error(
+                    field,
+                    Av2CodecError::invalid("tip_reference_pair", count as u64),
+                )
+            })?)
+        } else {
+            None
+        };
         let opfl_refine_type = if bridge || bru_inactive {
             Av2OpticalFlow::None
         } else if output {
@@ -270,11 +299,11 @@ impl Av2Prediction {
         } else {
             inter.enable_opfl_refine
         };
-        let enabled = tip_frame_mode || output;
+        let enabled = pair.is_some();
         let allow_tip_hole_fill =
             enabled && inter.enable_tip_hole_fill && b.bit(f.allow_tip_hole_fill)?;
         let equal_weight = inter.enable_tip_refinemv
-            && refs.past_future().is_some()
+            && pair.as_ref().is_some_and(|p| p.has_both_sides)
             && (opfl_refine_type != Av2OpticalFlow::None || inter.enable_refinemv);
         let tip_global_wtd_index = (enabled && !equal_weight)
             .then(|| b.u8_bits(f.tip_global_wtd_index, 3))
@@ -282,12 +311,20 @@ impl Av2Prediction {
         let tip_motion = output
             .then(|| b.scope(f.tip_motion, Av2TipMotion::parse))
             .transpose()?;
+        let tip_reference_pair = pair.map(|p| p.positions);
+        if let Some([first, second]) = tip_reference_pair {
+            b.computed(f.closest_past, || (SyntaxValue::UInt(first.into()), None));
+            b.computed(f.closest_future, || {
+                (SyntaxValue::UInt(second.into()), None)
+            });
+        }
         Ok(Self {
             bru_ref,
             bru_inactive,
             use_ref_frame_mvs,
             tmvp_sample_step_minus_1,
             tip_frame_mode,
+            tip_reference_pair,
             opfl_refine_type,
             allow_tip_hole_fill,
             tip_global_wtd_index,

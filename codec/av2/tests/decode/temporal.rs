@@ -362,6 +362,83 @@ fn t1_bridge_keeps_the_implicit_producer_distinct_from_its_replacement() {
 }
 
 #[test]
+fn consecutive_past_only_tip_outputs_match_avm() {
+    // AVM v1.0.0 rawvideo. Each stream ends in four TIP outputs.
+    for (bytes, expected) in [
+        (
+            &include_bytes!("../data/avm-tip-past-mono.obu")[..],
+            "476736d720adcaa14f8de727a663b3e95c57635b97b970d38edaacdc64e4a621",
+        ),
+        (
+            &include_bytes!("../data/avm-tip-past.obu")[..],
+            "18f71205f02228e2c1f4176ed49bbe9b8a0a857242903c76cbaeb992848f44a4",
+        ),
+    ] {
+        let units = assemble(bytes, &[(0, bytes.len())]);
+        for mode in [OutputMode::Reconstruction, OutputMode::Display] {
+            let pictures = decode_mode(&units, mode);
+            assert_eq!(pictures.len(), 6);
+            let mut digest = Sha256::new();
+            for (i, picture) in pictures.iter().enumerate() {
+                assert_eq!(picture.order_hint(), Some(i as u16));
+                digest.update(grain::visible_bytes(picture));
+            }
+            assert_eq!(format!("{:x}", digest.finalize()), expected);
+        }
+    }
+}
+
+#[test]
+fn a_coincident_hidden_tip_must_not_replace_the_second_past_picture() {
+    // Same hint (2) on the hidden and shown TIP. The former has a global
+    // horizontal offset of 15. Using it changes 506 samples against AVM.
+    let mut bytes = include_bytes!("../data/avm-tip-past-mono.obu")[..78].to_vec();
+    bytes.extend_from_slice(&[
+        6, 0x38, 0xc0, 0x25, 0x60, 0x1e, 0x50, 5, 0x38, 0xe0, 0x4b, 0xcd, 0x40,
+    ]);
+    let units = assemble(&bytes, &[(0, bytes.len())]);
+    let info = units[2].frames()[1].info();
+    assert_eq!(info.reference_slots(), Some(&[2, 0, 1][..]));
+    assert_eq!(info.prediction.unwrap().tip_reference_pair, Some([2, 1]));
+    assert_eq!(info.base_q_idx(), Some(88));
+    let mut decoder = Decoder::default();
+    for unit in &units {
+        decoder.decode_frame(unit, 0).unwrap().unwrap();
+    }
+    assert!(matches!(
+        decoder.decode_frame(&units[2], 1),
+        Err(DecodeError::InconsistentPicture)
+    ));
+}
+
+#[test]
+fn explicit_tip_quantization_is_inspected_but_not_fed_to_an_incompatible_backend() {
+    let mut bytes = include_bytes!("../data/avm-tip-past-mono.obu")[..78].to_vec();
+    bytes[19] |= 4; // enable_tip_explicit_qp
+    bytes.extend_from_slice(&[6, 0x38, 0xe0, 0x4a, 0xc5, 64, 0x40]);
+    let units = assemble(&bytes, &[(0, bytes.len())]);
+    let frame = &units[2].frames()[0];
+    assert_eq!(frame.info().quantization.unwrap().base_q_idx, 64);
+    assert_eq!(
+        frame.info().prediction.unwrap().tip_reference_pair,
+        Some([1, 0])
+    );
+    let mut decoder = Decoder::default();
+    for unit in &units[..2] {
+        decoder.decode_frame(unit, 0).unwrap().unwrap();
+    }
+    for result in [
+        check_unit(&units[2]),
+        decoder.decode_frame(&units[2], 0).map(|_| ()),
+    ] {
+        assert!(matches!(
+            result,
+            Err(DecodeError::Unsupported("explicit TIP quantization"))
+        ));
+    }
+}
+
+#[test]
 fn a_nonrepresentable_bidirectional_distance_fails_before_submission() {
     for distance in [128, 129] {
         let units = svt_hints(HintSource::T1, 8, [0, distance, 64]);
