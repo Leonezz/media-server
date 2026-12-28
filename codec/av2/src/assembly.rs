@@ -239,7 +239,7 @@ pub enum Av2RandomAccess {
 /// A stable identity for a committed unit. A clone of the assembler can
 /// branch here, without making later units on different branches adjacent.
 #[derive(Debug, Clone, Default)]
-pub struct Av2AssemblyPosition(Arc<()>);
+pub struct Av2AssemblyPosition(Arc<Option<crate::lcr::MultistreamConfig>>);
 
 impl PartialEq for Av2AssemblyPosition {
     fn eq(&self, other: &Self) -> bool {

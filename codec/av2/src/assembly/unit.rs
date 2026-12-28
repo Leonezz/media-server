@@ -794,7 +794,7 @@ pub(super) fn assemble(
     Ok(Av2TemporalUnit {
         previous: None,
         ends_previous_multistream,
-        position: Default::default(),
+        position: super::Av2AssemblyPosition(parameters.routing.multistream_config().into()),
         obus,
         frames,
         operating_point_colors: colors.into_boxed_slice(),

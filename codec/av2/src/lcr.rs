@@ -12,6 +12,7 @@ use std::ops::Range;
 
 pub use codes::*;
 pub use context::Av2LayerContext;
+pub(crate) use context::MultistreamConfig;
 pub use selection::{Av2LayerSelection, Av2LayerSource};
 use wire_codec::{BitCursor, ByteCursor, FieldSpec, StructSchema, WireInspectWith, WireSchema};
 use xlayer::Atlas;

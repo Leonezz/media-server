@@ -276,22 +276,33 @@ impl From<&Av2Msdo> for Allocation {
     }
 }
 
-#[derive(Debug, Clone, Copy)]
-struct Multistream {
+/// Only the CMVS boundary facts survive an out-of-band parameter change.
+/// An X-layer renumbering preserves these values and the logical stream IDs.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct MultistreamConfig {
     allocation: Option<Allocation>,
     global_id: Option<u8>,
     monotonic: bool,
+}
+
+#[derive(Debug, Clone, Copy)]
+struct Multistream {
+    config: MultistreamConfig,
     embedded: [u8; NAMESPACES],
 }
 
-impl Multistream {
-    fn ends(self, msdo: Option<&Av2Msdo>, global: impl FnOnce() -> bool) -> bool {
-        match msdo {
-            Some(value) => self
-                .allocation
-                .is_some_and(|a| a != Allocation::from(value)),
+impl MultistreamConfig {
+    fn ends(self, allocation: Option<Allocation>, global: impl FnOnce() -> bool) -> bool {
+        match allocation {
+            Some(value) => self.allocation.is_some_and(|a| a != value),
             None => !global(),
         }
+    }
+
+    pub(crate) fn ends_before(self, next: Option<Self>) -> bool {
+        self.ends(next.and_then(|n| n.allocation), || {
+            next.is_some_and(|n| n.global_id.is_some())
+        })
     }
 }
 
@@ -376,6 +387,10 @@ pub struct Av2LayerContext {
 }
 
 impl Av2LayerContext {
+    pub(crate) fn multistream_config(&self) -> Option<MultistreamConfig> {
+        self.multistream.map(|m| m.config)
+    }
+
     /// Restore surviving external declarations after a discontinuity.
     pub fn discard_in_band(&mut self) {
         self.live = self.external.clone();
@@ -527,8 +542,10 @@ impl Av2LayerContext {
                 .iter()
                 .find_map(|r| r.obu.msdo())
                 .or_else(|| self.external.msdo().map(Av2LayerSource::operation));
-            self.unit.ends_multistream =
-                self.unit.closed != 0 && previous.ends(msdo, || self.closed_uses_global(records));
+            self.unit.ends_multistream = self.unit.closed != 0
+                && previous.config.ends(msdo.map(Allocation::from), || {
+                    self.closed_uses_global(records)
+                });
             // §7.3.2 permits reassignment without ending the CMVS. The
             // logical decoder is the array index, including when absent
             // from this TU. The original parameter OBUs keep their X IDs.
@@ -827,8 +844,13 @@ impl Av2LayerContext {
             }
             let msdo = self.live.msdo().map(Av2LayerSource::operation);
             let global_id = first.global.as_ref().map(|s| s.record().id());
-            if let Some(previous) = self.multistream {
-                let ends = self.unit.closed != 0 && previous.ends(msdo, || global_id.is_some());
+            let config = (global_id.is_some() || msdo.is_some()).then(|| MultistreamConfig {
+                allocation: msdo.map(Allocation::from),
+                global_id,
+                monotonic: first.monotonic,
+            });
+            if let Some(previous) = self.multistream_config() {
+                let ends = self.unit.closed != 0 && previous.ends_before(config);
                 if ends != self.unit.ends_multistream {
                     return Err(Problem::MultistreamChange.at(first.offset));
                 }
@@ -843,10 +865,8 @@ impl Av2LayerContext {
                     }
                 }
             }
-            self.multistream = (global_id.is_some() || msdo.is_some()).then(|| Multistream {
-                allocation: msdo.map(Allocation::from),
-                global_id,
-                monotonic: first.monotonic,
+            self.multistream = config.map(|config| Multistream {
+                config,
                 embedded: self.unit.embedded,
             });
         }

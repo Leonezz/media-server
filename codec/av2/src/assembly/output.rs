@@ -33,7 +33,24 @@ impl<T> Av2ImplicitOutputs<T> {
 #[derive(Debug, Clone)]
 pub struct Av2OutputOrder<T> {
     position: Option<Av2AssemblyPosition>,
-    layers: BTreeMap<u8, Box<LayerOutput<T>>>,
+    layers: BTreeMap<u8, StreamOutput<T>>,
+}
+
+#[derive(Debug, Clone)]
+enum StreamOutput<T> {
+    Active(Box<LayerOutput<T>>),
+    // After a sample entry change an absent stream has no live slots.
+    // Its output IDs are already sorted and bounded by the old DPB.
+    AwaitingKey(Vec<T>),
+}
+
+impl<T> StreamOutput<T> {
+    fn take_pending(&mut self) -> Vec<T> {
+        match self {
+            Self::Active(layer) => layer.pending.drain(..).map(|p| p.id).collect(),
+            Self::AwaitingKey(ids) => std::mem::take(ids),
+        }
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -106,25 +123,52 @@ impl<T> Av2OutputOrder<T> {
         *self = Self::default();
     }
 
-    /// Consume an old scheduler when a continuous track replaces the assembler
-    /// and its out-of-band parameter sets. A validated closed random access
-    /// releases the preceding pictures (§§7.3.2, 7.21.6). A gap or EOF supplies
-    /// no such proof. Callers must discard the scheduler at any discontinuity.
-    pub fn finish_before_reconfiguration(mut self, successor: &Av2TemporalUnit) -> Vec<T> {
-        if !successor.is_closed_random_access() {
-            return Vec::new();
+    /// Observe the first committed TU from a replacement assembler on a
+    /// continuous track. A closed sample can omit entire streams. Without
+    /// a §7.3.2 boundary each stream releases its own IDs at its next CLK,
+    /// even if this happens in a later sample. No reference state transfers.
+    /// At a discontinuity use `reset` instead.
+    pub fn observe_reconfigured_unit(
+        &mut self,
+        unit: &Av2TemporalUnit,
+        id: impl FnMut(usize) -> T,
+    ) -> Option<Vec<Av2ImplicitOutputs<T>>> {
+        if !unit.is_closed_random_access() {
+            self.reset();
+            return self.observe_unit(unit, id);
         }
-        self.flush_streams()
+        let old = self.position.as_ref().and_then(|p| *p.0);
+        let next = *unit.position.0;
+        let mut before = Vec::new();
+        if unit.ends_previous_multistream() || old.is_none_or(|c| c.ends_before(next)) {
+            before = self.flush_streams();
+        } else if old == next {
+            self.layers.retain(|_, state| {
+                let ids = state.take_pending();
+                if ids.is_empty() {
+                    return false;
+                }
+                *state = StreamOutput::AwaitingKey(ids);
+                true
+            });
+        } else {
+            // Incompatible declarations without a proven sequence boundary.
+            self.reset();
+        }
+        self.advance(unit, id, before)
     }
 
     fn flush_streams(&mut self) -> Vec<T> {
         // Logical stream order is stable even when an MSDO renumbers X.
         // Different streams need not have comparable display positions.
-        let mut outputs = Vec::new();
-        for layer in self.layers.values_mut() {
-            layer.flush(None, &mut outputs);
+        let mut output = Vec::new();
+        for state in std::mem::take(&mut self.layers).into_values() {
+            match state {
+                StreamOutput::Active(mut layer) => layer.flush(None, &mut output),
+                StreamOutput::AwaitingKey(mut ids) => output.append(&mut ids),
+            }
         }
-        outputs
+        output
     }
 
     /// Observe a complete TU in decoding order. The closure supplies a producer
@@ -145,16 +189,25 @@ impl<T> Av2OutputOrder<T> {
     pub fn observe_unit(
         &mut self,
         unit: &Av2TemporalUnit,
-        mut id: impl FnMut(usize) -> T,
+        id: impl FnMut(usize) -> T,
     ) -> Option<Vec<Av2ImplicitOutputs<T>>> {
         if !self.position.as_ref().is_some_and(|p| unit.follows(p)) {
             self.reset();
         }
-        let mut previous = Vec::new();
-        if unit.ends_previous_multistream() {
-            previous = self.flush_streams();
-            self.reset();
-        }
+        let previous = if unit.ends_previous_multistream() {
+            self.flush_streams()
+        } else {
+            Vec::new()
+        };
+        self.advance(unit, id, previous)
+    }
+
+    fn advance(
+        &mut self,
+        unit: &Av2TemporalUnit,
+        mut id: impl FnMut(usize) -> T,
+        mut previous: Vec<T>,
+    ) -> Option<Vec<Av2ImplicitOutputs<T>>> {
         let mut result = Vec::with_capacity(unit.frames().len());
         let mut tracked = false;
         for frames in unit
@@ -164,8 +217,20 @@ impl<T> Av2OutputOrder<T> {
             let first = frames.first()?;
             let stream = first.stream_id();
             let start = result.len();
-            if self.layers.contains_key(&stream) || starts_interval(first) {
-                let layer = self.layers.entry(stream).or_default();
+            let mut released = Vec::new();
+            if starts_interval(first) {
+                let state = self
+                    .layers
+                    .entry(stream)
+                    .or_insert_with(|| StreamOutput::Active(Box::default()));
+                if let StreamOutput::AwaitingKey(ids) = state {
+                    if first.header().obu_type == Kind::ClosedLoopKey {
+                        released = std::mem::take(ids);
+                    }
+                    *state = StreamOutput::Active(Box::default());
+                }
+            }
+            if let Some(StreamOutput::Active(layer)) = self.layers.get_mut(&stream) {
                 for (i, frame) in frames.iter().enumerate() {
                     // Conflicts already fail assembly. A partial caller
                     // history cannot establish any additional releases.
@@ -177,6 +242,10 @@ impl<T> Av2OutputOrder<T> {
             }
             if result.len() == start + frames.len() {
                 tracked = true;
+                if !released.is_empty() {
+                    released.append(&mut result[start].before);
+                    result[start].before = released;
+                }
             } else {
                 self.layers.remove(&stream);
                 result.truncate(start);

@@ -84,15 +84,16 @@ impl Output {
                 "AV2 alpha pairing requires a known reference and output history".into(),
             )
         };
-        let mut released = if changed {
-            std::mem::take(&mut self.order).finish_before_reconfiguration(unit)
-        } else {
-            Vec::new()
-        };
+        let mut released = Vec::new();
         if changed || unit.ends_previous_multistream() {
             self.references.reset();
         }
-        let batches = self.order.observe_unit(unit, |_| id).ok_or_else(missing)?;
+        let batches = if changed {
+            self.order.observe_reconfigured_unit(unit, |_| id)
+        } else {
+            self.order.observe_unit(unit, |_| id)
+        }
+        .ok_or_else(missing)?;
         for (i, (frame, batch)) in unit.frames().iter().zip(batches).enumerate() {
             match self
                 .references

@@ -391,29 +391,23 @@ fn multistream_with_pending(a: &mut Av2TemporalAssembler, order: &mut Av2OutputO
 }
 
 #[test]
-fn closed_sample_entry_replacement_releases_all_old_streams_in_order() {
+fn a_replacement_ending_the_cmvs_releases_all_old_streams_in_order() {
     let mut a = Av2TemporalAssembler::default();
     let mut order = Av2OutputOrder::default();
     multistream_with_pending(&mut a, &mut order);
     // The new entry has a fresh assembler, with no shared position or DPB.
     for records in [
         vec![td(), seq(), clk()],
-        vec![
-            td(),
-            operation(false),
-            seq(),
-            clk(),
-            in_extended_layer(seq(), 1),
-            in_extended_layer(clk(), 1),
-        ],
+        vec![td(), operation(true), seq(), clk()],
     ] {
         let mut next = Av2TemporalAssembler::default();
         let restart = assemble(&mut next, records).unwrap();
         assert!(restart.is_closed_random_access());
-        assert_eq!(
-            order.clone().finish_before_reconfiguration(&restart),
-            [2, 4, 12, 14]
-        );
+        let batch = order
+            .clone()
+            .observe_reconfigured_unit(&restart, |i| i + 20)
+            .unwrap();
+        assert_eq!(batch[0].before, [2, 4, 12, 14]);
         let dependent = assemble(
             &mut next,
             vec![
@@ -425,10 +419,82 @@ fn closed_sample_entry_replacement_releases_all_old_streams_in_order() {
         assert!(
             order
                 .clone()
-                .finish_before_reconfiguration(&dependent)
-                .is_empty()
+                .observe_reconfigured_unit(&dependent, |_| 30)
+                .is_none()
         );
     }
+}
+
+#[test]
+fn a_continuous_msdo_releases_each_stream_at_its_own_key_across_sample_entries() {
+    let mut a = Av2TemporalAssembler::default();
+    let mut order = Av2OutputOrder::default();
+    multistream_with_pending(&mut a, &mut order);
+    let mut next = Av2TemporalAssembler::default();
+    let both = assemble(
+        &mut next,
+        vec![
+            td(),
+            operation(false),
+            seq(),
+            clk(),
+            in_extended_layer(seq(), 1),
+            in_extended_layer(clk(), 1),
+        ],
+    )
+    .unwrap();
+    let batch = order
+        .clone()
+        .observe_reconfigured_unit(&both, |i| i + 20)
+        .unwrap();
+    assert_eq!(batch[0].before, [2, 4]);
+    assert_eq!(batch[1].before, [12, 14]);
+
+    // The same logical streams move from X0/X1 to X1/X2. X1 now
+    // releases stream 0, even though X1 used to belong to stream 1.
+    let data = include_bytes!("../data/avm-x-closed.obu");
+    let renamed = assemble_records(data, &[(112, 203)]);
+    let batch = order
+        .clone()
+        .observe_reconfigured_unit(&renamed[0], |i| i + 20)
+        .unwrap();
+    assert_eq!(renamed[0].frames()[0].header().xlayer_id(), 1);
+    assert_eq!(batch[0].before, [2, 4]);
+    assert_eq!(batch[1].before, [12, 14]);
+
+    let mut next = Av2TemporalAssembler::default();
+    let first = assemble(&mut next, vec![td(), operation(false), seq(), clk()]).unwrap();
+    let batch = order.observe_reconfigured_unit(&first, |_| 20).unwrap();
+    assert_eq!(batch[0].before, [2, 4]);
+    let second_key = || {
+        vec![
+            td(),
+            operation(false),
+            in_extended_layer(seq(), 1),
+            in_extended_layer(clk(), 1),
+        ]
+    };
+    let second = assemble(&mut next, second_key()).unwrap();
+    assert_eq!(
+        order.clone().observe_unit(&second, |_| 21).unwrap()[0].before,
+        [12, 14]
+    );
+    let replaced = assemble(&mut Av2TemporalAssembler::default(), second_key()).unwrap();
+    assert_eq!(
+        order
+            .clone()
+            .observe_reconfigured_unit(&replaced, |_| 21)
+            .unwrap()[0]
+            .before,
+        [12, 14]
+    );
+    // A gap cancels pending displays even if the same MSDO is repeated.
+    order.reset();
+    assert!(
+        order.observe_unit(&second, |_| 21).unwrap()[0]
+            .before
+            .is_empty()
+    );
 }
 
 #[test]

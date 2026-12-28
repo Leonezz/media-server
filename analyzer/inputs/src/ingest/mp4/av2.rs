@@ -479,9 +479,14 @@ impl Track {
         let added = draft
             .container_configs
             .video_assembly
-            .attach_av2(&draft.sub_units, first, &tu, &mut state.order, |offset| {
-                state.origins.get(&offset).copied()
-            })
+            .attach_av2(
+                &draft.sub_units,
+                first,
+                &tu,
+                &mut state.order,
+                previous.map(|old| old.order.into_output()),
+                |offset| state.origins.get(&offset).copied(),
+            )
             .ok_or_else(|| {
                 let record = &draft.container_configs.mp4.frames[&id];
                 AnalyzerError::InvalidSampleSource {
@@ -489,13 +494,6 @@ impl Track {
                     init: record.init.0,
                 }
             })?;
-        if let Some(previous) = previous {
-            draft.container_configs.video_assembly.handoff_av2_output(
-                previous.order,
-                &tu,
-                added.start,
-            );
-        }
         // The creation of the physical sample above precedes this commit.
         // Only a complete, supported and independently decodable TU can
         // promote the track, irrespective of stss and sample flags.

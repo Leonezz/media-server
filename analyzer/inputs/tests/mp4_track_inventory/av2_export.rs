@@ -76,7 +76,12 @@ fn third_in_new_description(stbl: &mut SampleTableBox) {
         samples_per_chunk: 1,
         sample_description_index: NonZeroU32::new(2).unwrap(),
     });
-    stbl.stco.offsets = vec![0, 218, 448];
+    let mut offset = 0;
+    stbl.stco.offsets.clear();
+    for index in 0..stbl.stsz.sample_count() {
+        stbl.stco.offsets.push(offset);
+        offset += u64::from(stbl.stsz.size_at(index as usize).unwrap());
+    }
 }
 
 #[test]
@@ -470,8 +475,7 @@ fn switching_to_file_keeps_pending_displays_and_their_producer_clock() {
     }
 }
 
-#[test]
-fn a_continuous_description_change_releases_both_streams_pending_displays() {
+fn x1_key_and_delta() -> (Vec<u8>, Vec<u8>) {
     // Use X1 copies of the same independently coded K/P pair. Each
     // stream's second picture is displayed only when the next CLK arrives.
     let mut a = RENUMBER[555..797].to_vec();
@@ -479,6 +483,12 @@ fn a_continuous_description_change_releases_both_streams_pending_displays() {
     a[26] = 1;
     let mut b = RENUMBER[817..1048].to_vec();
     b[3] = 1;
+    (a, b)
+}
+
+#[test]
+fn a_continuous_description_change_releases_both_streams_pending_displays() {
+    let (a, b) = x1_key_and_delta();
     let key = [&RESTART[2..11], &IVF[46..286], &a].concat();
     let pending = [&IVF[300..530], &b].concat();
     for switched in [false, true] {
@@ -491,14 +501,7 @@ fn a_continuous_description_change_releases_both_streams_pending_displays() {
                     stbl.stsd
                         .entries
                         .push(layered_entry(None, false, Some((2, false))));
-                    stbl.stsc.entries[0].samples_per_chunk = 1;
-                    stbl.stsc.entries.push(StscEntry {
-                        first_chunk: NonZeroU32::new(3).unwrap(),
-                        samples_per_chunk: 1,
-                        sample_description_index: NonZeroU32::new(2).unwrap(),
-                    });
-                    stbl.stco.offsets =
-                        vec![0, key.len() as u64, (key.len() + pending.len()) as u64];
+                    third_in_new_description(stbl);
                 }
             },
         );
@@ -515,6 +518,21 @@ fn a_continuous_description_change_releases_both_streams_pending_displays() {
         let graph = s.presentation();
         assert_eq!(graph.pictures().len(), 6, "{:?}", s.diagnostics);
         assert_eq!(graph.displays().len(), 6, "{switched} {:?}", s.diagnostics);
+        // A continued MSDO keeps both streams in the same CMVS. The two
+        // CLKs share a sample but each releases only its own older picture.
+        let trigger = |picture: usize| {
+            graph
+                .displays()
+                .iter()
+                .find(|d| d.target == Ok(graph.pictures()[picture].id))
+                .unwrap()
+                .trigger
+        };
+        let x0 = graph.pictures()[4].producer;
+        let x1 = graph.pictures()[5].producer;
+        assert_ne!(x0, x1);
+        assert_eq!(trigger(2), x0, "X0, switched={switched}");
+        assert_eq!(trigger(3), x1, "X1, switched={switched}");
         let mut producers = Vec::new();
         for display in graph.displays() {
             let picture = graph.picture(display.target.unwrap()).unwrap();
@@ -528,6 +546,56 @@ fn a_continuous_description_change_releases_both_streams_pending_displays() {
                 .into_iter()
                 .eq(ids.into_iter().flat_map(|id| [id, id]))
         );
+    }
+}
+
+#[test]
+fn an_unchanged_msdo_defers_each_pending_display_until_its_own_stream_restarts() {
+    use analyzer_inputs::presentation::PictureId;
+
+    // §§7.3.2, 7.4.3. The same MSDO keeps the multistream sequence
+    // open. Only X0 has a CLK in sample 3. X1 does not return until 4.
+    let (x1_key, x1_delta) = x1_key_and_delta();
+    let msdo = &RESTART[2..11];
+    let x0_key = &IVF[46..286];
+    let key = [msdo, x0_key, &x1_key].concat();
+    let pending = [&IVF[300..530], &x1_delta].concat();
+    let restart0 = [msdo, x0_key].concat();
+    let restart1 = [msdo, &x1_key].concat();
+    for switched in [false, true] {
+        let s = layered_file_with(
+            layered_entry(None, false, None),
+            &[&key, &pending, &restart0, &restart1],
+            if switched { &[1, 3] } else { &[1] },
+            |stbl| {
+                if switched {
+                    stbl.stsd.entries.push(layered_entry(None, false, None));
+                    third_in_new_description(stbl);
+                }
+            },
+        );
+        let ids = sample_ids(&s);
+        assert_eq!(ids.len(), 4);
+        assert_eq!(
+            s.mp4_av2_declaration(ids[1]) != s.mp4_av2_declaration(ids[2]),
+            switched
+        );
+        let graph = s.presentation();
+        assert_eq!(graph.pictures().len(), 6, "{:?}", s.diagnostics);
+        assert_eq!(graph.displays().len(), 6, "{:?}", s.diagnostics);
+        for (picture, trigger) in [(PictureId(2), ids[2]), (PictureId(3), ids[3])] {
+            let release = graph
+                .displays()
+                .iter()
+                .find(|d| d.target == Ok(picture))
+                .unwrap();
+            assert_eq!(
+                graph.action(release.trigger).unwrap().record,
+                trigger,
+                "{switched} {picture:?}"
+            );
+            assert_eq!(s.display_time(release.id), s.frame_time(ids[1]));
+        }
     }
 }
 

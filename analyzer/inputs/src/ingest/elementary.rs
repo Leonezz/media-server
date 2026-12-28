@@ -156,6 +156,10 @@ pub(super) struct Av2History {
 }
 
 impl Av2History {
+    pub(super) fn into_output(self) -> Av2OutputOrder<SubUnitId> {
+        self.order
+    }
+
     pub(super) fn reset(&mut self) {
         *self = Self::default();
     }
@@ -661,23 +665,6 @@ impl AssemblyIndex {
         }
     }
 
-    /// At a continuous sample-entry change only display obligations survive.
-    /// Never link the old parameter, reference or reconstruction histories.
-    pub(super) fn handoff_av2_output(
-        &mut self,
-        previous: Av2History,
-        successor: &Av2TemporalUnit,
-        first_frame: usize,
-    ) {
-        let mut before = previous.order.finish_before_reconfiguration(successor);
-        if !before.is_empty() {
-            let trigger = SubUnitId(self.frames[first_frame].coded.start as u32);
-            let outputs = self.implicit.entry(trigger).or_default();
-            before.append(&mut outputs.before);
-            outputs.before = before;
-        }
-    }
-
     /// Attach a codec-validated TU in record order. Container readers can
     /// supply externally delimited samples and configuration OBUs in a
     /// different part of the file. No synthetic delimiter or clock is added.
@@ -688,6 +675,7 @@ impl AssemblyIndex {
         first: SubUnitId,
         tu: &Av2TemporalUnit,
         history: &mut Av2History,
+        replaced: Option<Av2OutputOrder<SubUnitId>>,
         origin: impl Fn(usize) -> Option<SubUnitId>,
     ) -> Option<Range<usize>> {
         let start = first.0 as usize;
@@ -866,7 +854,15 @@ impl AssemblyIndex {
             layers |= mask;
         }
         let producer = |i: usize| units[self.frames[begin + i].coded.start].id;
-        if let Some(releases) = history.order.observe_unit(tu, producer) {
+        // A continuous description change carries only display obligations.
+        // References, reconstruction and parameters belong to the new entry.
+        let releases = if let Some(old) = replaced {
+            history.order = old;
+            history.order.observe_reconfigured_unit(tu, producer)
+        } else {
+            history.order.observe_unit(tu, producer)
+        };
+        if let Some(releases) = releases {
             for (i, outputs) in releases.into_iter().enumerate() {
                 if !outputs.before.is_empty() || !outputs.after.is_empty() {
                     self.implicit.insert(
@@ -1679,12 +1675,14 @@ fn commit_av2(draft: &mut IngestDraft, tu: Av2TemporalUnit, order: &mut Av2Histo
         order.reset();
         return;
     }
-    let Some(added) =
-        draft
-            .container_configs
-            .video_assembly
-            .attach_av2(units, first, &tu, order, |offset| unit_at(units, offset))
-    else {
+    let Some(added) = draft.container_configs.video_assembly.attach_av2(
+        units,
+        first,
+        &tu,
+        order,
+        None,
+        |offset| unit_at(units, offset),
+    ) else {
         order.reset();
         return;
     };
@@ -1930,18 +1928,18 @@ mod tests {
         let first = SubUnitId(1);
         assert!(
             index
-                .attach_av2(&units, first, &tu, &mut order, |_| None)
+                .attach_av2(&units, first, &tu, &mut order, None, |_| None)
                 .is_none()
         );
         assert!(
             index
-                .attach_av2(&units, first, &tu, &mut order, |_| Some(first))
+                .attach_av2(&units, first, &tu, &mut order, None, |_| Some(first))
                 .is_none()
         );
         assert!(index.frames().is_empty());
         let origin = |offset| (offset == 500).then_some(SubUnitId(0));
         assert_eq!(
-            index.attach_av2(&units, first, &tu, &mut order, origin),
+            index.attach_av2(&units, first, &tu, &mut order, None, origin),
             Some(0..1)
         );
         let assembled = &index.frames()[0];
@@ -1959,7 +1957,7 @@ mod tests {
         assert!(index.for_unit(SubUnitId(0)).next().is_none());
         assert!(
             index
-                .attach_av2(&units, first, &tu, &mut order, origin)
+                .attach_av2(&units, first, &tu, &mut order, None, origin)
                 .is_none()
         );
         assert_eq!(index.frames().len(), 1);
