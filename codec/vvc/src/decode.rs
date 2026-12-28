@@ -683,7 +683,7 @@ impl DecodePath {
         let mut native = false;
         let mut filters = FilterPlan::Picture;
         if !batch.skipped_rasl {
-            filters = deblocking::plan(au, batch, path != Self::Stream)?;
+            filters = deblocking::plan(au, batch, path != Self::Stream, tiles)?;
             // StreamDecoder does not return a motion field. For a Walker
             // the decoded motion and pre-filter planes can still prove
             // that no affected edge exists, even with no DPH.
@@ -1058,18 +1058,22 @@ fn native_slice_tiles<S, T>(
     // tile row height did not repeat (§6.5.1).
     let (width, _) = config.reference_geometry().coded_size();
     let ctu = 1 << (5 + seq.prefix.sps_log2_ctu_size_minus5);
-    let columns =
-        joint && intra && isolated && config.picture().tile_count() == width.div_ceil(ctu);
+    let columns = joint && intra && config.picture().tile_count() == width.div_ceil(ctu);
+    // §§7.4.3.4 and 7.4.3.8. Permissions to filter across tiles or
+    // slices have no effect when all three loop filters are disabled.
     if columns && filter.is_none() && !postfilters() {
         return Ok(Some(FilterPlan::DirectColumns));
     }
     if slices.iter().any(|slice| slice_lmcs(au, slice)) {
+        // Native intra prediction across implicit TBs can silently
+        // corrupt samples before the inverse map and loop filters.
+        if columns {
+            return Err(DecodeError::Unsupported("filtered intra LMCS columns"));
+        }
         return Ok(None);
     }
-    // §§7.4.3.4 and 7.4.3.8. A signalled virtual boundary has no
-    // effect when all three loop filters are disabled in every slice.
     if !supports_local_filters(au) {
-        if columns {
+        if columns && isolated {
             return Err(DecodeError::Unsupported(
                 "virtual boundaries in intra tile columns",
             ));

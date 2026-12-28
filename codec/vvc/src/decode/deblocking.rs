@@ -93,7 +93,7 @@ pub(super) fn replacement<T>(
 // All slices share the PPS and PH. Values routed through either one
 // are already common, so only compare the effective SH overrides.
 // LMCS can genuinely vary per slice and is deliberately excluded.
-fn same_picture_tools(a: &VvcSliceHeader, b: &VvcSliceHeader) -> bool {
+fn same_picture_tools(a: &VvcSliceHeader, b: &VvcSliceHeader, tiles: Option<FilterPlan>) -> bool {
     let (x, y) = (&a.controls, &b.controls);
     a.sh_alf_enabled_flag == b.sh_alf_enabled_flag
         && a.sh_alf_aps_id_luma == b.sh_alf_aps_id_luma
@@ -102,7 +102,10 @@ fn same_picture_tools(a: &VvcSliceHeader, b: &VvcSliceHeader) -> bool {
         && a.sh_alf_aps_id_chroma == b.sh_alf_aps_id_chroma
         && a.sh_alf_cc_cb_aps_id == b.sh_alf_cc_cb_aps_id
         && a.sh_alf_cc_cr_aps_id == b.sh_alf_cc_cr_aps_id
-        && a.sh_explicit_scaling_list_used_flag == b.sh_explicit_scaling_list_used_flag
+        // §7.4.8. A direct column starts a fresh walker with the
+        // common APS and its own sh_explicit_scaling_list_used_flag.
+        && (tiles == Some(FilterPlan::DirectColumns)
+            || a.sh_explicit_scaling_list_used_flag == b.sh_explicit_scaling_list_used_flag)
         && x.sh_cb_qp_offset.unwrap_or(0) == y.sh_cb_qp_offset.unwrap_or(0)
         && x.sh_cr_qp_offset.unwrap_or(0) == y.sh_cr_qp_offset.unwrap_or(0)
 }
@@ -491,6 +494,7 @@ pub(super) fn plan<S, T>(
     au: &CodedPicture<'_, S>,
     batch: &VvcOutputBatch<T>,
     walker: bool,
+    tiles: Option<FilterPlan>,
 ) -> Result<FilterPlan, DecodeError> {
     if au.slices().len() < 2 {
         return Ok(FilterPlan::Picture);
@@ -499,7 +503,7 @@ pub(super) fn plan<S, T>(
     let common = effective(au, first);
     let mut reason = None;
     for slice in &au.slices()[1..] {
-        if !same_picture_tools(first, slice) {
+        if !same_picture_tools(first, slice, tiles) {
             return Err(DecodeError::Unsupported("per-slice loop-filter parameters"));
         }
         let (x, y) = (&first.controls, &slice.controls);

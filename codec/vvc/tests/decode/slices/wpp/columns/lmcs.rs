@@ -213,3 +213,97 @@ fn direct_lmcs_columns_reach_the_uhd_work_limit() {
         assert_eq!((last.slice_index, last.ctu_address), (end.2, end.3));
     }
 }
+
+const MATRICES: &[u8] = include_bytes!("../../../../vtm-wpp-slices-joint128-lmcs-lists.vvc");
+
+// VTM 24.0, 512x384. The LMCS and scaling-list APSs are both
+// numbered zero. Drop the DPH before changing which slices use them.
+fn slice_tools(across: bool, lmcs: [bool; 4], lists: [bool; 4]) -> Vec<u8> {
+    let mut stream = MATRICES[..646].to_vec();
+    if across {
+        stream[128] ^= 0x10;
+    }
+    for (i, byte) in [307, 399, 469, 559].into_iter().enumerate() {
+        if !lmcs[i] {
+            stream[byte] ^= 8;
+        }
+        if !lists[i] {
+            stream[byte] ^= 4;
+        }
+    }
+    stream
+}
+
+#[test]
+fn direct_columns_select_same_numbered_aps_by_type_and_slice() {
+    let all = [true; 4];
+    let even = [true, false, true, false];
+    for (lmcs, lists, expected) in [
+        (
+            all,
+            all,
+            "2b2024373bea0f2bfea4e053e3e432b5355186a77408ca0528e7baf2ed94e1c1",
+        ),
+        (
+            all,
+            even,
+            "eebca2b384f0dd06320646fc95df1899563d67156bbfab61859b75bcf0863fa9",
+        ),
+        (
+            [false, true, false, true],
+            even,
+            "743690ef4abbb68c90c45e77b9217cc8f597413371bb046ed5ef0306d50f456f",
+        ),
+        (
+            all,
+            [false; 4],
+            "6224121a789b08fb50fff58485403e81b3d47d80bc6ff8491c819cb1a6ab5e78",
+        ),
+    ] {
+        for across in [false, true] {
+            let stream = slice_tools(across, lmcs, lists);
+            let frame = &assemble(&stream)[0];
+            let pps = frame.config().picture().grid.as_ref().unwrap();
+            assert_eq!(pps.pps_loop_filter_across_tiles_enabled_flag, Some(true));
+            assert_eq!(pps.pps_loop_filter_across_slices_enabled_flag, Some(across));
+            assert_eq!(frame.picture_header().ph_lmcs_aps_id, Some(0));
+            assert_eq!(frame.picture_header().ph_scaling_list_aps_id, Some(0));
+            for (i, sh) in frame.slices().iter().enumerate() {
+                assert_eq!(sh.sh_lmcs_used_flag, Some(lmcs[i]));
+                assert_eq!(sh.sh_explicit_scaling_list_used_flag, Some(lists[i]));
+            }
+            let batch = VvcOutputOrder::default().observe(frame, ()).unwrap();
+            DecodeSupport::default().advance(frame, &batch).unwrap();
+            let pictures = alongside(&stream, BUDGET);
+            assert_eq!(native_sha256(&pictures[0]), expected);
+            assert_eq!(
+                trace_digest(&pictures, true),
+                "31f17cecaf49a26d8440aa0ee949a53683dea97fe501753dc1eb9ed1b9d0a4e7"
+            );
+        }
+    }
+
+    // Without WPP both permissions can also be enabled. There are
+    // no active loop filters and no neighbour reads across columns.
+    let plain = include_bytes!("../../../../vtm-slices-joint128-lmcs-open.vvc");
+    let pictures = alongside(plain, BUDGET);
+    assert_eq!(
+        native_sha256(&pictures[0]),
+        "1fc2c71e58bf415d1528d124b1f19a7ac27dd7e09a8a59619827aa6866eee7f6"
+    );
+    assert_eq!(
+        trace_digest(&pictures, true),
+        "dbb195c9e3a9c2fb5794212dc2ecfe7914ef36101e74569885f915ba102a11ba"
+    );
+}
+
+#[test]
+fn active_deblocking_cannot_take_the_unfiltered_lmcs_path() {
+    for across in [false, true] {
+        // VTM's PPS with DBF enabled and explicit beta and tC offsets.
+        let mut stream = slice_tools(across, [true; 4], [true; 4]);
+        stream.splice(133..135, [0x0c, 0x10, 0x59, 0x60, 0x20]);
+        let frame = &assemble(&stream)[0];
+        super::super::super::unsupported(frame, "filtered intra LMCS columns");
+    }
+}
