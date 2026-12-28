@@ -1069,8 +1069,7 @@ fn native_slice_tiles<S, T>(
         // corrupt samples before the inverse map and loop filters.
         if columns {
             if filter.is_some() && !postfilters() && supports_local_filters(au) {
-                let plan =
-                    deblocking::columns(config, first.slice_type()).ok_or(DecodeError::Limit)?;
+                let plan = deblocking::columns(au).ok_or(DecodeError::Limit)?;
                 if plan.intra_columns() {
                     return Ok(Some(plan));
                 }
@@ -1115,7 +1114,7 @@ fn native_slice_tiles<S, T>(
     {
         return Ok(Some(FilterPlan::Separate));
     }
-    let plan = deblocking::columns(config, first.slice_type());
+    let plan = deblocking::columns(au);
     if joint && intra && plan.is_none() {
         return Err(DecodeError::Limit);
     }

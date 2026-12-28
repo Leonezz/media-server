@@ -485,3 +485,75 @@ fn mapped_columns_keep_the_uhd_work_bound_with_real_deblocking() {
     );
     assert_eq!(pic.block_map().unwrap().units().len(), 1965);
 }
+
+#[test]
+fn min_cb_eight_keeps_the_original_leaves_and_bounds_the_filter_views() {
+    // WPP, TB32, 42 ISP blocks. The last column and row in this
+    // 392x264 picture are each only eight samples thick. The second
+    // stream has no row restarts and allows DBF across full tiles.
+    let wpp = include_bytes!("../../../../vtm-wpp-slices-joint128-lmcs-min8.vvc");
+    let plain = include_bytes!("../../../../vtm-slices-joint128-lmcs-min8.vvc");
+    for (stream, count, at, size, hash, trace) in [
+        (
+            &wpp[..],
+            287,
+            (391, 263),
+            8,
+            "c4d400a2edec508745a35abb121c038fe41123823b0b43df1a96603abb6f1510",
+            "7f27a8b9e978ba44501a420bb155644f3d8e646ea8dffd0d0464dded055748ca",
+        ),
+        (
+            &plain[..],
+            39,
+            (128, 128),
+            128,
+            "9677e0519417e2308f2a5fc7a8cea059987e523add2ad2dc3bac42cf3979152e",
+            "dbb195c9e3a9c2fb5794212dc2ecfe7914ef36101e74569885f915ba102a11ba",
+        ),
+    ] {
+        let frame = &assemble(stream)[0];
+        let seq = frame.config().sequence();
+        assert_eq!(seq.sps_log2_min_luma_coding_block_size_minus2, 1);
+        let batch = VvcOutputOrder::default().observe(frame, ()).unwrap();
+        DecodeSupport::default().advance(frame, &batch).unwrap();
+        let pictures = alongside(stream, BUDGET);
+        let pic = &pictures[0];
+        assert_eq!(
+            pic.hash_checks().collect::<Vec<_>>(),
+            [HashCheck::Compared {
+                method: HashMethod::Md5,
+                y: true,
+                chroma: Some([true, true])
+            }]
+        );
+        assert_eq!(native_sha256(pic), hash);
+        assert_eq!(trace_digest(&pictures, true), trace);
+        let map = pic.block_map().unwrap();
+        assert_eq!(map.units().len(), count);
+        let cu = map.at(at.0, at.1).unwrap();
+        assert_eq!((cu.rect.width, cu.rect.height), (size, size));
+    }
+    check_termination(
+        wpp,
+        0,
+        4663,
+        "VVC slice 3, CABAC subset 1 at slice data RBSP byte 94, local CTU row 1",
+        "byte_alignment_bit_equal_to_zero",
+    );
+}
+
+#[test]
+fn larger_minimum_blocks_cannot_fall_back_to_native_lmcs_columns() {
+    let stream = include_bytes!("../../../../vtm-wpp-slices-joint128-lmcs-min16.vvc");
+    for bytes in [&stream[..], &stream[..442]] {
+        let frame = &assemble(bytes)[0];
+        assert_eq!(
+            frame
+                .config()
+                .sequence()
+                .sps_log2_min_luma_coding_block_size_minus2,
+            2
+        );
+        super::super::super::unsupported(frame, "filtered intra LMCS columns");
+    }
+}

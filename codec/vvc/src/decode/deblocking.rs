@@ -261,7 +261,9 @@ fn leaf_bound(
 // edges. Global dual trees first divide 128x128 CTUs into 64x64
 // quadrants. For smaller transform limits a tiled intra CU supplies
 // one filter record per transform unit (§7.3.11.9).
-pub(super) fn columns(config: &VvcConfig, kind: VvcSliceType) -> Option<FilterPlan> {
+pub(super) fn columns<S>(au: &CodedPicture<'_, S>) -> Option<FilterPlan> {
+    let config = au.config();
+    let kind = au.slices().first()?.slice_type();
     let sps = config.sequence();
     let ctu = 1 << (5 + sps.prefix.sps_log2_ctu_size_minus5);
     let dual = kind == VvcSliceType::I && sps.sps_qtbtt_dual_tree_intra_flag == Some(true);
@@ -278,7 +280,19 @@ pub(super) fn columns(config: &VvcConfig, kind: VvcSliceType) -> Option<FilterPl
     }
     // An implicit 32x32 TU may be smaller than MinCbSizeY.
     let min_cb = 1 << (2 + sps.sps_log2_min_luma_coding_block_size_minus2);
-    let min_record = if tiled { min_cb.min(32) } else { min_cb };
+    let min_record = if kind == VvcSliceType::I
+        && min_cb == 8
+        && au.slices().iter().any(|s| super::slice_lmcs(au, s))
+    {
+        // Charge the same conservative four-sample grid as MinCbSizeY
+        // 4. The adjacent-column window needs both component views and
+        // any ISP backup, even when all original luma CUs are larger.
+        4
+    } else if tiled {
+        min_cb.min(32)
+    } else {
+        min_cb
+    };
     // native_tile_plan excludes IBC, palette and BDPCM and verifies
     // that all slices use this same type.
     let coding = if kind == VvcSliceType::I {
