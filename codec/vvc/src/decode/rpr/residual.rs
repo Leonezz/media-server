@@ -28,12 +28,12 @@ pub(super) struct Residual<'a, 'b, 'c> {
 /// A transform unit holds one or three transform blocks. Coordinates
 /// stay in luma samples until selecting an individual component.
 #[derive(Clone, Copy)]
-pub(super) struct Unit<'a> {
+pub(in crate::decode) struct Unit<'a> {
     pub rect: Rect,
-    coded: [bool; 3],
+    pub(in crate::decode) coded: [bool; 3],
     skip: [bool; 3],
     levels: [&'a [i32]; 3],
-    mode: u8,
+    pub(in crate::decode) mode: u8,
 }
 
 impl Unit<'_> {
@@ -66,22 +66,27 @@ impl Unit<'_> {
     }
 }
 
-impl<'a> Residual<'a, '_, '_> {
-    /// §§8.5.8–9. Prediction covers the entire CU. Residual addition
-    /// and chroma scaling instead use the transform-unit boundaries.
-    pub(super) fn units(&self, rect: Rect) -> Result<impl Iterator<Item = Unit<'a>> + Clone> {
-        let info = self.info;
-        let levels = self.levels;
-        let max = if self
-            .walker
-            .sps()
-            .partition_constraints
-            .max_luma_transform_size_64_flag
-        {
-            64
-        } else {
-            32
-        };
+pub(in crate::decode) fn max_tb_size(walker: &CtuWalker<'_, '_>) -> u32 {
+    if walker
+        .sps()
+        .partition_constraints
+        .max_luma_transform_size_64_flag
+    {
+        64
+    } else {
+        32
+    }
+}
+
+impl<'a> Unit<'a> {
+    /// §§8.5.8–9. Prediction covers the entire CU. Residual addition,
+    /// chroma scaling and deblocking share these same TU boundaries.
+    pub(in crate::decode) fn layout(
+        rect: Rect,
+        max: u32,
+        info: &LeafCuInfo,
+        levels: &'a LeafCuResidual,
+    ) -> Result<impl Iterator<Item = Self> + Clone> {
         let single = Unit {
             rect,
             coded: [
@@ -135,6 +140,12 @@ impl<'a> Residual<'a, '_, '_> {
             mode: tu.tu_c_res_mode,
         });
         Ok(parts.into_iter().flatten().chain(tiles))
+    }
+}
+
+impl<'a> Residual<'a, '_, '_> {
+    pub(super) fn units(&self, rect: Rect) -> Result<impl Iterator<Item = Unit<'a>> + Clone> {
+        Unit::layout(rect, max_tb_size(self.walker), self.info, self.levels)
     }
 
     fn qp(&self, coded: u32, joint: bool) -> Result<i32> {
@@ -228,6 +239,7 @@ impl super::Sampler<'_> {
         &self,
         walker: &CtuWalker<'_, '_>,
         info: &LeafCuInfo,
+        levels: &LeafCuResidual,
         qp_y: i32,
     ) -> Result<[i32; 3]> {
         let mut qps = oxideav_h266::deblock::DEBLOCK_QP_C_LEGACY;
@@ -235,7 +247,10 @@ impl super::Sampler<'_> {
             let qp = |coded, joint| chroma_qp(walker, info, &self.chroma_qps, qp_y, coded, joint);
             qps[0] = qp(1, false)?;
             qps[1] = qp(2, false)?;
-            if info.tu_c_res_mode == TuCResMode::CbCrCoded as u8 {
+            let joint = TuCResMode::CbCrCoded as u8;
+            if info.tu_c_res_mode == joint
+                || levels.inter_tus.iter().any(|tu| tu.tu_c_res_mode == joint)
+            {
                 qps[2] = qp(1, true)?;
             }
         }

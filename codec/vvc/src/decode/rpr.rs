@@ -22,6 +22,7 @@ use oxideav_h266::{
 };
 use predict::{Prediction, Reference};
 use residual::Residual;
+pub(super) use residual::{Unit as TransformUnit, max_tb_size};
 mod filters;
 mod predict;
 mod residual;

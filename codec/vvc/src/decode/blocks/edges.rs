@@ -16,6 +16,7 @@ use crate::{
     output::{VvcReferenceSource, VvcSliceReferences},
 };
 
+mod transforms;
 mod uniform;
 use uniform::ProjectedTiles;
 

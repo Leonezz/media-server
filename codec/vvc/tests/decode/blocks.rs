@@ -800,6 +800,16 @@ const RPR_DBF_SAO: &[u8] = include_bytes!("../vtm-rpr-dbf-sao.vvc");
 // twenty inter CUs use the joint chroma transform. On POC 1
 // VTM changes 132 Y samples at deblocking and 4988 at SAO, 20 at both.
 const RPR_JOINT_DBF: &[u8] = include_bytes!("../vtm-rpr-joint-dbf.vvc");
+// VTM 24.0. Repeat RPR_WPP_SAO at QP 31 with MTS=1, SBT=1,
+// SBTFast64WidthTh=1, TransformSkip=0. VTM traces 26 SBT splits.
+const RPR_TILE_SBT: &[u8] = include_bytes!("../vtm-rpr-tile-sbt.vvc");
+// As RPR_JOINT_DBF, QP 29, DualITree=0, Log2MaxTbSize=5, no CU offset
+// lists. Both pictures contain an uncoded 64×16 CU at (0,80).
+const RPR_TILE_SKIP: &[u8] = include_bytes!("../vtm-rpr-tile-skip.vvc");
+// VTM 24.0 QP 30, vertically mirrored ramp with a moving DC offset in
+// each quadrant. Two 128×128 tiles. Both P pictures use two inter CUs,
+// each with four 64×64 transform units and joint chroma residuals.
+const RPR_TILE_TU: &[u8] = include_bytes!("../vtm-rpr-tile-tu.vvc");
 
 #[test]
 fn tiled_resampling_uses_one_slice_and_two_real_cabac_subsets() {
@@ -848,6 +858,33 @@ fn tiled_resampling_uses_one_slice_and_two_real_cabac_subsets() {
                 "a09cfefd55048e5fc58b36274b0950759829f7460e2cb900b01c1b11b02f8f4d",
                 "4bddf6e3583fb851e6f949e7f24593d8b397e45bbc1b8dbb3a23715e64815f65",
                 "0c06dd597576607a07870468d84af91ec65573341f291a7311ecfb08458cbee2",
+            ],
+        ),
+        (
+            RPR_TILE_SBT,
+            "9d55b1ca67a044b1b11fddfb09270335e850c74035d703b4c0ef4ac376051a98",
+            [
+                "605bebbf2107d67abeeac0eacfbf6bd61b76b786fd6e2a875c7aad02891b52f0",
+                "5761dfe6201008460fde4a7e6e0fd942c97d25a33a8de3afbf0041dfbd70a709",
+                "060569c141bd37865c1230da9603cff9b2dab87ea35c2c60c6b7be7dd99ebfa2",
+            ],
+        ),
+        (
+            RPR_TILE_SKIP,
+            "97285710227b36118bfe26f77e2b326e840d0f37e7062cc17aa676d53018120a",
+            [
+                "38eada88fbabb956e8c661f3dbaeb8dfb1fc893b495ad3b9136863d8f6bf9641",
+                "90ad4a429204e85fa146f20b2f72b17ad4abfbd7c6c1e944be1759be57f8905e",
+                "621cb1c1322f6705970849d45546538ca16f52c52b60cd207f4d4eed9eb49ce6",
+            ],
+        ),
+        (
+            RPR_TILE_TU,
+            "eac0d77f82ccdde7bebea1bc137521a2666d316ab506d332d703ad27d5653bcb",
+            [
+                "6414479c9cc00ce70237fa821f401973790a9a612ab8af89688fabdaa0655dd5",
+                "ea93d4e19885471b8aa2f0a4666e3bcd2b6496a2d7249059937571f2948bb24d",
+                "73aca0b735e56c6d74ccefa69c6b2efd73504bf10b4263fb7dbebb7e6b14ac43",
             ],
         ),
         (
@@ -937,22 +974,41 @@ fn rpr_with_wpp_needs_a_single_ctu_row_per_tile() {
 fn cross_tile_sao_reads_all_deblocked_neighbours_before_reference_reuse() {
     // VTM D_REC_CB_LUMA_LF on RPR_DBF_SAO shows 132 differences
     // before SAO. SAO changes 3484 Y samples, 20 of them on this edge.
-    for (stream, [first, second], changes) in [
+    for (stream, [(first, a), (second, b)], changes) in [
         (
             RPR_SAO_ACROSS,
-            [1790, 4491],
+            [(1790, 8), (4491, 0x20)],
             [[47, 44, 51], [158, 138, 157]],
         ),
-        (RPR_DBF_SAO, [1308, 1419], [[192, 0, 0], [630, 0, 0]]),
+        (
+            RPR_DBF_SAO,
+            [(1308, 8), (1419, 0x20)],
+            [[192, 0, 0], [630, 0, 0]],
+        ),
         (
             RPR_JOINT_DBF,
-            [1402, 1538],
+            [(1402, 8), (1538, 0x20)],
             [[237, 117, 97], [592, 242, 201]],
+        ),
+        (
+            RPR_TILE_SBT,
+            [(1484, 8), (2792, 0x20)],
+            [[128, 57, 55], [565, 231, 233]],
+        ),
+        (
+            RPR_TILE_SKIP,
+            [(1818, 8), (1971, 0x20)],
+            [[182, 32, 28], [434, 62, 67]],
+        ),
+        (
+            RPR_TILE_TU,
+            [(925, 0x80), (1049, 2)],
+            [[688, 183, 157], [1000, 310, 259]],
         ),
     ] {
         let mut isolated = stream.to_vec();
-        isolated[first] &= !8;
-        isolated[second] &= !0x20;
+        isolated[first] &= !a;
+        isolated[second] &= !b;
         let control = without_suffix_sei_from(&isolated, 1);
         let units = assemble(stream);
         let mut decoder = Decoder::with_block_maps(BUDGET);
@@ -985,8 +1041,13 @@ fn cross_tile_sao_reads_all_deblocked_neighbours_before_reference_reuse() {
     }
 }
 
-fn reject_crossing(units: &[VvcAccessUnit]) {
-    let [idr, crossing, next] = units else {
+#[test]
+fn unsupported_crossing_transform_never_enters_the_reference_buffer() {
+    // VTM 24.0 as RPR_TILE_SKIP, MinQTNonISlice=64, MaxMTTHierarchyDepth=0.
+    // The coded 64×64 CU at (0,0) contains four 32×32 TUs. OxideAV 0.0.14
+    // uses a 64-sample threshold and supplies no per-TU records here.
+    let units = assemble(include_bytes!("../vtm-rpr-tile-split32.vvc"));
+    let [idr, crossing, next] = units.as_slice() else {
         panic!("expected I/P/P pictures")
     };
     for mut decoder in [
@@ -997,7 +1058,7 @@ fn reject_crossing(units: &[VvcAccessUnit]) {
         assert!(decoder.decode(idr).unwrap().is_some());
         assert!(matches!(
             decoder.decode(crossing),
-            Err(DecodeError::Unsupported("RPR cross-tile deblocking"))
+            Err(DecodeError::Unsupported("RPR transform tree"))
         ));
         assert!(matches!(
             decoder.decode(next),
@@ -1038,11 +1099,54 @@ fn crossing_tile_filter_processes_coded_inter_and_intra_edges_in_order() {
 }
 
 #[test]
-fn unsupported_crossing_transform_never_enters_the_reference_buffer() {
-    // Deferred SAO still requires the complete deblocked picture.
-    let mut crossing = RPR_WPP_SAO.to_vec();
-    crossing[1774] |= 8;
-    reject_crossing(&without_suffix_sei_from(&crossing, 1));
+fn local_dual_trees_and_isp_keep_separate_chroma_and_luma_edges() {
+    // VTM counts 491 nonempty luma CUs, 84 separate chroma CUs and
+    // seven ISP splits. Toggle each P picture independently. POC 2
+    // uses the filtered POC 1 and can itself affect only chroma.
+    const FIRST: &str = "652a11677c5bf7b108bd69b32a056f6dc4d94545fb92255ee06f03cb5cd798d6";
+    let control = alongside(RPR_WPP_SAO, BUDGET);
+    for (enable, changes, hashes) in [
+        (
+            [true, false],
+            [[113, 85, 77], [347, 142, 146]],
+            [
+                FIRST,
+                "d1833e41023afceb845aae7a482424b89ddfbade843224bb96a15dd5dc3909ea",
+            ],
+        ),
+        (
+            [false, true],
+            [[0, 0, 0], [0, 80, 74]],
+            [
+                "8932c77037d591edd6d4d170c5df7d338a283d8676d3bca4d9b35a021048ecd2",
+                "70a8a551a79516238ed6425d587f8c703c570963fd0ca2462390dd7cbb3d72ba",
+            ],
+        ),
+        (
+            [true, true],
+            [[113, 85, 77], [347, 222, 220]],
+            [
+                FIRST,
+                "687850b2ed15581874b84087c8496b0bf73f877dac00b203eebbe776352503cc",
+            ],
+        ),
+    ] {
+        let mut crossing = RPR_WPP_SAO.to_vec();
+        crossing[1774] |= u8::from(enable[0]) << 3;
+        crossing[4522] |= u8::from(enable[1]) << 5;
+        let units = without_suffix_sei_from(&crossing, 1);
+        let mut plain = Decoder::default();
+        let mut mapped = Decoder::with_block_maps(BUDGET);
+        for (i, au) in units.iter().enumerate() {
+            let pic = mapped.decode(au).unwrap().unwrap();
+            same_picture(&plain.decode(au).unwrap().unwrap(), &pic);
+            if i != 0 {
+                assert_eq!(pic.block_map(), control[i].block_map());
+                assert_eq!(native_sha256(&pic), hashes[i - 1]);
+                assert_eq!(changed_samples(&pic, &control[i]), changes[i - 1]);
+            }
+        }
+    }
 }
 
 #[test]

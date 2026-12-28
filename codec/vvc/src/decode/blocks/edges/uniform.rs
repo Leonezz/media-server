@@ -1,21 +1,23 @@
-//! §8.8.3.1. Each supported CU has one transform unit and uniform
-//! post-merge motion on its 4×4 grid. Retain the actual deblocking
-//! inputs while the individual tile walkers are alive. No filtered
-//! samples are fed through a second pass.
+//! §8.8.3.1. Retain component-specific block boundaries and actual
+//! post-merge motion while each tile's walker is alive. Inter CUs have
+//! uniform motion on the 4×4 grid. Filter the assembled picture once.
 use oxideav_h266::{
     coding_tree::TreeType,
     ctu::CtuWalker,
     deblock::{
         DeblockCu, DeblockMvCell, DeblockMvGrid, DeblockParams, LadfTable, apply_deblocking_clipped,
     },
-    leaf_cu::{CuPredMode, IspSplitType, LeafCuInfo, LeafCuResidual},
+    leaf_cu::{CuPredMode, LeafCuInfo, LeafCuResidual},
     reconstruct::PictureBuffer,
 };
 
-use super::{CELL, DecodeError, FILTER, Motion, Result, VvcReferenceSource};
-use crate::decode::{blocks::Capture, rpr::Sampler};
+use super::{CELL, DecodeError, FILTER, Motion, Result, VvcReferenceSource, transforms::Layout};
+use crate::decode::{
+    blocks::Capture,
+    rpr::{Sampler, max_tb_size},
+};
 
-// Independent of the optional CU map. Keep at most 64K single-TB
+// Independent of the optional CU map. Keep at most 64K coded
 // leaves. The motion grid allocated after the tile scratch is dropped
 // is bounded by the tile work limit at half the maximum picture area.
 const MAX_CUS: usize = 1 << 16;
@@ -23,8 +25,15 @@ const MAX_CUS: usize = 1 << 16;
 #[derive(Default)]
 pub(super) struct ProjectedTiles {
     cus: Vec<DeblockCu>,
+    trees: Vec<TreeType>,
     motion: Vec<DeblockMvCell>,
     failed: Option<DecodeError>,
+}
+
+struct Records {
+    luma: Vec<DeblockCu>,
+    chroma: Option<Vec<DeblockCu>>,
+    motion: Vec<DeblockMvCell>,
 }
 
 impl ProjectedTiles {
@@ -38,6 +47,7 @@ impl ProjectedTiles {
     // tile boundary is proven inert.
     fn stop(&mut self, error: DecodeError) {
         self.cus.truncate(self.motion.len());
+        self.trees.truncate(self.motion.len());
         self.failed = Some(error);
     }
 
@@ -51,37 +61,37 @@ impl ProjectedTiles {
         if !self.deferred() {
             return Ok(());
         }
-        let max = if walker
-            .sps()
-            .partition_constraints
-            .max_luma_transform_size_64_flag
-        {
-            64
-        } else {
-            32
-        };
-        if cu.tree != TreeType::SingleTree
-            || !matches!(cu.pred_mode, CuPredMode::Inter | CuPredMode::Intra)
-            || cu.cb_width.max(cu.cb_height) > max
-            || cu.cu_sbt_flag
-            || cu.isp_split != IspSplitType::NoSplit
-            || !tus.luma_subparts.is_empty()
-            || !tus.inter_tus.is_empty()
+        let max = max_tb_size(walker);
+        if !matches!(cu.pred_mode, CuPredMode::Inter | CuPredMode::Intra)
+            || (cu.tree != TreeType::SingleTree && cu.pred_mode != CuPredMode::Intra)
+            || (cu.pred_mode == CuPredMode::Intra
+                && (cu.cb_width.max(cu.cb_height) > max || !tus.inter_tus.is_empty()))
         {
             self.stop(DecodeError::Unsupported(FILTER));
             return Ok(());
         }
         let (_, qp_y) =
             Capture::quantizers(walker, cu).map_err(|_| DecodeError::InconsistentPicture)?;
-        self.push(cu, qp_y, sampler.deblock_qps(walker, cu, qp_y)?);
+        self.push(
+            cu,
+            qp_y,
+            sampler.deblock_qps(walker, cu, tus, qp_y)?,
+            Layout::derive(cu, tus, max)?,
+        );
         Ok(())
     }
 
-    fn push(&mut self, cu: &LeafCuInfo, qp_y: i32, qp_c: [i32; 3]) {
+    fn push(&mut self, cu: &LeafCuInfo, qp_y: i32, qp_c: [i32; 3], layout: Layout) {
         if self.cus.len() == MAX_CUS {
             self.stop(DecodeError::Limit);
             return;
         }
+        let (tu64, tb_split) = match layout {
+            Layout::Single => (None, None),
+            Layout::Split(split) => (None, Some(split)),
+            Layout::Tiled(map) => (Some(map), None),
+        };
+        self.trees.push(cu.tree);
         self.cus.push(DeblockCu {
             x: cu.x0,
             y: cu.y0,
@@ -100,8 +110,8 @@ impl ProjectedTiles {
             ciip: false,
             ibc: false,
             num_sb: None,
-            tu64: None,
-            tb_split: None,
+            tu64,
+            tb_split,
         });
     }
 
@@ -124,14 +134,38 @@ impl ProjectedTiles {
         Ok(())
     }
 
-    fn records(self, needs_filter: bool) -> Result<(Vec<DeblockCu>, Vec<DeblockMvCell>)> {
+    fn records(mut self, needs_filter: bool) -> Result<Records> {
         if needs_filter && let Some(error) = self.failed {
             return Err(error);
         }
-        if self.cus.len() != self.motion.len() {
+        if self.cus.len() != self.motion.len() || self.cus.len() != self.trees.len() {
             return Err(DecodeError::InconsistentPicture);
         }
-        Ok((self.cus, self.motion))
+        // §7.3.11.4. A local dual tree replaces the chroma partitions
+        // of its region only. Both grids include every single-tree CU.
+        let mut chroma = None;
+        if self.trees.iter().any(|&t| t != TreeType::SingleTree) {
+            let mut components = Vec::with_capacity(self.cus.len());
+            let mut luma = 0;
+            for (i, tree) in self.trees.into_iter().enumerate() {
+                if tree != TreeType::DualTreeLuma {
+                    components.push(self.cus[i]);
+                }
+                if tree != TreeType::DualTreeChroma {
+                    self.cus[luma] = self.cus[i];
+                    self.motion[luma] = self.motion[i];
+                    luma += 1;
+                }
+            }
+            self.cus.truncate(luma);
+            self.motion.truncate(luma);
+            chroma = Some(components);
+        }
+        Ok(Records {
+            luma: self.cus,
+            chroma,
+            motion: self.motion,
+        })
     }
 
     pub(super) fn filter(
@@ -140,7 +174,11 @@ impl ProjectedTiles {
         frame: &mut PictureBuffer,
         needs_filter: bool,
     ) -> Result<()> {
-        let (cus, motion) = self.records(needs_filter)?;
+        let Records {
+            luma: cus,
+            chroma,
+            motion,
+        } = self.records(needs_filter)?;
         if cus.is_empty() {
             return Ok(());
         }
@@ -183,7 +221,7 @@ impl ProjectedTiles {
         apply_deblocking_clipped(
             frame,
             &cus,
-            None,
+            chroma.as_deref(),
             Some(&grid),
             &params,
             u32::from(sps.sps_chroma_format_idc),
@@ -220,6 +258,36 @@ mod tests {
     use super::*;
 
     #[test]
+    fn local_tree_replaces_only_its_own_component_records() {
+        let mut tiles = ProjectedTiles::default();
+        for (x, width, tree) in [
+            (0, 8, TreeType::SingleTree),
+            (8, 4, TreeType::DualTreeLuma),
+            (12, 4, TreeType::DualTreeLuma),
+            (8, 8, TreeType::DualTreeChroma),
+            (16, 8, TreeType::SingleTree),
+        ] {
+            let cu = LeafCuInfo {
+                x0: x,
+                cb_width: width,
+                cb_height: 8,
+                tree,
+                ..Default::default()
+            };
+            tiles.push(&cu, 33, [21, 22, 23], Layout::Single);
+        }
+        tiles.finish_tile(|_, _| unreachable!("intra")).unwrap();
+        let records = tiles.records(true).unwrap();
+        let regions = |units: &[DeblockCu]| units.iter().map(|cu| (cu.x, cu.w)).collect::<Vec<_>>();
+        assert_eq!(regions(&records.luma), [(0, 8), (8, 4), (12, 4), (16, 8)]);
+        assert_eq!(records.motion.len(), records.luma.len());
+        assert_eq!(
+            regions(records.chroma.as_ref().unwrap()),
+            [(0, 8), (8, 8), (16, 8)]
+        );
+    }
+
+    #[test]
     fn incomplete_tiles_cannot_be_filtered_twice_or_leave_a_required_edge_unfiltered() {
         let cu = LeafCuInfo {
             cb_width: 8,
@@ -228,19 +296,24 @@ mod tests {
         };
         for needs_filter in [false, true] {
             let mut tiles = ProjectedTiles::default();
-            tiles.push(&cu, 33, [21, 22, 23]);
+            tiles.push(&cu, 33, [21, 22, 23], Layout::Single);
             tiles.finish_tile(|_, _| unreachable!("intra")).unwrap();
             tiles.cus.resize(MAX_CUS - 1, tiles.cus[0]);
-            tiles.push(&cu, 34, [22, 23, 24]);
+            tiles.push(&cu, 34, [22, 23, 24], Layout::Single);
             assert!(tiles.deferred());
             assert_eq!(tiles.cus.len(), MAX_CUS);
-            tiles.push(&cu, 35, [23, 24, 25]);
+            tiles.push(&cu, 35, [23, 24, 25], Layout::Single);
             assert!(!tiles.deferred());
             let prefix = tiles.records(needs_filter);
             if needs_filter {
                 assert!(matches!(prefix, Err(DecodeError::Limit)));
             } else {
-                let (cus, cells) = prefix.unwrap();
+                let Records {
+                    luma: cus,
+                    motion: cells,
+                    chroma,
+                } = prefix.unwrap();
+                assert!(chroma.is_none());
                 assert_eq!((cus.len(), cells.len()), (1, 1));
                 assert_eq!((cus[0].qp_y, cus[0].qp_c), (33, [21, 22, 23]));
             }
