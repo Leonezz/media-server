@@ -1,7 +1,7 @@
 //! AVM v1.0.0 --sb-size=64 --tile-columns=1 --disable-loopfilters-across-tiles=1.
 //! 128x16, --cpu-used=9 --qp=140 unless noted. The ramp is 80 + (x + y)/8.
 //! Keep tile data fixed when changing a control. Every variant is independently
-//! decoded by the optional avmdec test, including those we cannot reconstruct.
+//! decoded by the optional avmdec test.
 use super::*;
 use codec_av2::{
     decode::check_unit,
@@ -181,7 +181,7 @@ fn accepted() -> Vec<(Vec<u8>, &'static str)> {
     };
     let mut unequal = EQUAL_CLASSES;
     unequal[13..].copy_from_slice(&[0x44, 0x92]); // different offsets for the last class
-    vec![
+    let mut cases = vec![
         (
             change(COLUMNS, 12, 0x81),
             "16da32c81c7331d4025ee4a18003158f3924043e614c59d5d2e098a22e51102c",
@@ -189,6 +189,28 @@ fn accepted() -> Vec<(Vec<u8>, &'static str)> {
         (change(COLUMNS, 18, 0x80), plain), // both Y passes off
         (change(COLUMNS, 18, 0x81), plain), // horizontal edges only
         (COLUMNS.to_vec(), plain),
+        (
+            GDF.to_vec(),
+            "294f08583931988b5776d589cb58b8a273297bbfcb9ed1f6ef7e24bbc3a2855a",
+        ),
+        (
+            RESTORE.to_vec(),
+            "e5a2dbfa310236d056d34fcdacdd29788c009cd7fc8c496df40c8e0a8b14cc09",
+        ),
+        (
+            MONO_NONSEP.to_vec(),
+            "d182703b8a38c2388ae207e41c06458b0c3fe182930b6f6321a17219c0f75283",
+        ),
+        // AVM v1.0.0 --frame-hash=raw, 128x128. Chroma Wiener uses
+        // undecimated luma rows at the first stripe boundary (row 56).
+        (
+            include_bytes!("../data/avm-tile-lr-422.obu").to_vec(),
+            "351c8f0f54265fae8235d579f6d5500e6997045831a8b3e54c75900c1c98a9ca",
+        ),
+        (
+            include_bytes!("../data/avm-tile-lr-444-10.obu").to_vec(),
+            "ac7848ba9d5e945a41fe7af611ac73f90f726345f9d0f76889028a1888a8a875",
+        ),
         (change(COLUMNS, 18, 0x82), plain), // vertical edges only
         (change(ROWS, 18, 0x82), rows),
         (change(ROWS, 18, 0x81), rows),
@@ -274,7 +296,40 @@ fn accepted() -> Vec<(Vec<u8>, &'static str)> {
             INHERIT.to_vec(),
             "efda5453ff4291802641e1a267b0d704787da5d534ee1d096de5a0881779d82d",
         ),
-    ]
+    ];
+    // AVM v1.0.0, 128x128 (120x104 for the partial case), --cpu-used=2
+    // --qp=150 --tile-rows=1. Only the indicated restoration tools are
+    // active. Flip just disable_loopfilters_across_tiles at byte 13.
+    for (data, bit, isolated, across) in [
+        (
+            include_bytes!("../data/avm-tile-pc-wiener.obu").as_slice(),
+            0x02,
+            "ec8dc2df261433a9ff1203047549c130e4038705074aed5c4218ffb31ac0f0d9",
+            "956214182988271729ccb44b1b2b08ce2a29954c47e416f9733b64c321545357",
+        ),
+        (
+            include_bytes!("../data/avm-tile-lr-chroma.obu").as_slice(),
+            0x02,
+            "6d558928907f246d368a3de2f9cf25d8a40956abf368dcd3f19588a9457899a1",
+            "7b96c178875b671b4da8274be860d2775b2069344f33b421785830d125310b2d",
+        ),
+        (
+            include_bytes!("../data/avm-tile-lr-partial.obu").as_slice(),
+            0x02,
+            "fe29d67a19fd442a0d70b807adddedc21d66b135226a413cc1b1703aaad280c1",
+            "b500d2e13229c0233ccfb85faebfe29b71754bc577c6fa6619cdddf4f51d8fa2",
+        ),
+        (
+            include_bytes!("../data/avm-tile-gdf-wiener-10.obu").as_slice(),
+            0x08,
+            "056f30991e92afc3d496311b6961c81fe48e5067e937ca70ec870dcc68d340a7",
+            "aec9affe23d022896b642177661f1279cefd5935c43053cd106a2596c9e1be2b",
+        ),
+    ] {
+        cases.push((data.to_vec(), isolated));
+        cases.push((change(data, 13, data[13] ^ bit), across));
+    }
+    cases
 }
 
 // Five §7.16 pictures use the earlier key and inter after ordinary
@@ -302,14 +357,6 @@ fn tip_chain(ten_bit: bool) -> Vec<u8> {
         bytes.extend_from_slice(suffix);
     }
     bytes
-}
-
-fn unsupported() -> Vec<(Vec<u8>, &'static str)> {
-    vec![
-        (GDF.to_vec(), "tile-independent GDF"),
-        (RESTORE.to_vec(), "tile-independent loop restoration"),
-        (MONO_NONSEP.to_vec(), "tile-independent loop restoration"),
-    ]
 }
 
 fn units(bytes: &[u8]) -> Vec<Av2TemporalUnit> {
@@ -366,6 +413,56 @@ fn partial_superblocks_keep_both_rows_and_columns_across_groups() {
 }
 
 #[test]
+fn chroma_restoration_restarts_at_both_tile_axes_without_touching_luma() {
+    use codec_av2::frame::Av2RestorationType::{None as Off, WienerNonsep};
+    let data = include_bytes!("../data/avm-tile-lr-chroma.obu");
+    let mut decoder = Decoder::default();
+    let mut render = |bytes: &[u8], isolated| {
+        let stream = units(bytes);
+        let frame = &stream[0].frames()[0];
+        let info = frame.info();
+        let planes = &info
+            .tools
+            .as_ref()
+            .unwrap()
+            .restoration
+            .as_ref()
+            .unwrap()
+            .planes;
+        assert_eq!(
+            planes
+                .iter()
+                .map(|p| p.restoration_type)
+                .collect::<Vec<_>>(),
+            [Off, WienerNonsep, WienerNonsep]
+        );
+        let cfg = frame.config();
+        assert_eq!(
+            cfg.syntax()
+                .sequence_filter_config
+                .disable_loopfilters_across_tiles,
+            isolated
+        );
+        assert_eq!(cfg.sequence().encode_to_vec().unwrap(), &bytes[2..16]);
+        grain::visible_bytes(&decoder.decode_frame(&stream[0], 0).unwrap().unwrap())
+    };
+    let isolated = render(data, true);
+    let across = render(&change(data, 13, 0xb8), false);
+    let y = 128 * 128;
+    assert_eq!(&isolated[..y], &across[..y]);
+    let diffs = |plane: usize| {
+        let start = y + plane * 64 * 64;
+        isolated[start..start + 64 * 64]
+            .iter()
+            .zip(&across[start..start + 64 * 64])
+            .filter(|(a, b)| a != b)
+            .count()
+    };
+    assert_eq!((diffs(0), diffs(1)), (113, 44));
+    assert_eq!(render(data, true), isolated);
+}
+
+#[test]
 fn tile_isolation_uses_the_current_grid_and_the_configured_passes() {
     for (bytes, digest) in accepted() {
         let stream = units(&bytes);
@@ -384,18 +481,6 @@ fn tile_isolation_uses_the_current_grid_and_the_configured_passes() {
             .count(),
         106
     );
-    for (bytes, reason) in unsupported() {
-        let stream = units(&bytes);
-        let unit = &stream[0];
-        let info = unit.frames()[0].info();
-        assert!(info.has_all_tiles());
-        assert_eq!(info.tile_info.as_ref().unwrap().grid().tile_count(), 2);
-        assert!(matches!(check_unit(unit), Err(DecodeError::Unsupported(s)) if s == reason));
-        assert!(matches!(
-            Decoder::default().decode_frame(unit, 0),
-            Err(DecodeError::Unsupported(s)) if s == reason
-        ));
-    }
 }
 
 fn mono_single(chroma_disabled: Option<bool>) -> Vec<u8> {
@@ -526,7 +611,7 @@ fn ccso_reuse_follows_the_selected_reference_and_keeps_the_wire_syntax() {
 
 #[test]
 #[ignore = "requires the AVM v1.0.0 avmdec reference decoder on PATH"]
-fn tile_filter_samples_match_avm_and_rejected_inputs_are_decodable() {
+fn tile_filter_samples_match_avm() {
     for (bytes, _) in accepted() {
         let stream = units(&bytes);
         let reference = grain::avm_output(&stream, OutputMode::Reconstruction);
@@ -538,9 +623,5 @@ fn tile_filter_samples_match_avm_and_rejected_inputs_are_decodable() {
             pixels(&stream),
             grain::avm_output(&stream, OutputMode::Reconstruction)
         );
-    }
-    for (bytes, _) in unsupported() {
-        let reference = grain::avm_output(&units(&bytes), OutputMode::Reconstruction);
-        assert!(!reference.is_empty());
     }
 }

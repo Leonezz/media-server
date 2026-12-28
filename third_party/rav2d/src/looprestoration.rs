@@ -9,6 +9,10 @@ pub const LR_HAVE_TOP: u8 = 1 << 2;
 pub const LR_HAVE_BOTTOM: u8 = 1 << 3;
 pub const LR_HAVE_TOP_INTEGRATED: u8 = 1 << 4;
 pub const LR_HAVE_BOTTOM_INTEGRATED: u8 = 1 << 5;
+// At an isolated interior tile row, vertical luma taps are clipped
+// individually to that tile after deriving their frame coordinates.
+const LR_TILE_TOP: u8 = 1 << 6;
+const LR_TILE_BOTTOM: u8 = 1 << 7;
 
 pub const PC_WIENER_NORMALIZER: [u16; 4] = [3739, 3273, 3074, 7];
 
@@ -417,107 +421,33 @@ pub fn backup_row_luma<P: Pixel>(
     ss_ver: usize,
     cfl_ds_flt: i32,
 ) {
-    if ss_ver == 0 {
-        backup_row_lpf(dst, o, src, src_o, w, 4, edges);
-        return;
+    // §7.20.3 get_luma_sample. Clip before downsampling. In 4:2:2
+    // the last chroma column reads the first of the final two Y samples.
+    let step = 1usize << ss_hor;
+    let start = if edges & LR_HAVE_LEFT != 0 { 4 } else { 0 };
+    let end = if edges & LR_HAVE_RIGHT != 0 { w + 4 } else { w };
+    for x in (0..start + end).step_by(step) {
+        let i = src_o - start + x;
+        let v = Into::<i32>::into(src[i]);
+        let sample = match (ss_ver, cfl_ds_flt) {
+            (1, 0 | 3) => {
+                (v + Into::<i32>::into(src[i + 1])
+                    + Into::<i32>::into(src[i + src_stride])
+                    + Into::<i32>::into(src[i + src_stride + 1]))
+                    >> 2
+            }
+            (1, 1) => (v + Into::<i32>::into(src[i + src_stride])) >> 1,
+            _ => v,
+        };
+        dst[o - start + x] = P::from_i32(sample);
     }
-
-    let src2_o = src_o + src_stride;
-
-    match cfl_ds_flt {
-        0 => {
-            let mut x = 0;
-            while x < w {
-                dst[o + x] = P::from_i32(
-                    (Into::<i32>::into(src[src_o + x])
-                        + Into::<i32>::into(src[src2_o + x])
-                        + Into::<i32>::into(src[src_o + x + 1])
-                        + Into::<i32>::into(src[src2_o + x + 1]))
-                        >> 2,
-                );
-                x += 1 + ss_hor;
-            }
-        }
-        1 => {
-            for x in 0..w {
-                dst[o + x] = P::from_i32(
-                    (Into::<i32>::into(src[src_o + x]) + Into::<i32>::into(src[src2_o + x])) >> 1,
-                );
-            }
-        }
-        _ => {
-            dst[o..o + w].copy_from_slice(&src[src_o..src_o + w]);
-        }
+    if start == 0 {
+        let first = dst[o];
+        dst[o - 4..o].fill(first);
     }
-
-    if edges & LR_HAVE_LEFT != 0 {
-        match cfl_ds_flt {
-            0 => {
-                for i in 0..4usize {
-                    let si = src_o - 4 + i;
-                    let s2i = src2_o - 4 + i;
-                    dst[o - 4 + i] = P::from_i32(
-                        (Into::<i32>::into(src[si])
-                            + Into::<i32>::into(src[s2i])
-                            + Into::<i32>::into(src[si + 1])
-                            + Into::<i32>::into(src[s2i + 1]))
-                            >> 2,
-                    );
-                }
-            }
-            1 => {
-                for i in 0..4usize {
-                    dst[o - 4 + i] = P::from_i32(
-                        (Into::<i32>::into(src[src_o - 4 + i])
-                            + Into::<i32>::into(src[src2_o - 4 + i]))
-                            >> 1,
-                    );
-                }
-            }
-            _ => {
-                for i in 0..4usize {
-                    dst[o - 4 + i] = src[src_o - 4 + i];
-                }
-            }
-        }
-    } else {
-        let fill_val = dst[o];
-        dst[o - 4..o].fill(fill_val);
-    }
-
-    if edges & LR_HAVE_RIGHT != 0 {
-        match cfl_ds_flt {
-            0 => {
-                for i in 0..4usize {
-                    let si = src_o + w + i;
-                    let s2i = src2_o + w + i;
-                    dst[o + w + i] = P::from_i32(
-                        (Into::<i32>::into(src[si])
-                            + Into::<i32>::into(src[s2i])
-                            + Into::<i32>::into(src[si + 1])
-                            + Into::<i32>::into(src[s2i + 1]))
-                            >> 2,
-                    );
-                }
-            }
-            1 => {
-                for i in 0..4usize {
-                    dst[o + w + i] = P::from_i32(
-                        (Into::<i32>::into(src[src_o + w + i])
-                            + Into::<i32>::into(src[src2_o + w + i]))
-                            >> 1,
-                    );
-                }
-            }
-            _ => {
-                for i in 0..4usize {
-                    dst[o + w + i] = src[src_o + w + i];
-                }
-            }
-        }
-    } else {
-        let fill_val = dst[o + w - 2];
-        dst[o + w..o + w + 4].fill(fill_val);
+    if end == w {
+        let last = dst[o + w - step];
+        dst[o + w..o + w + 4].fill(last);
     }
 }
 
@@ -1224,7 +1154,7 @@ pub fn ns_wiener_single_uv<P: Pixel>(
             &mut l_buffers[0],
             o,
             luma,
-            luma_off - 4 * lstride,
+            luma_off - (2 << ss_ver) * lstride,
             lstride,
             luma_w,
             edges,
@@ -1237,7 +1167,7 @@ pub fn ns_wiener_single_uv<P: Pixel>(
             &mut l_buffers[1],
             o,
             luma,
-            luma_off - 2 * lstride,
+            luma_off - (1 << ss_ver) * lstride,
             lstride,
             luma_w,
             edges,
@@ -1264,7 +1194,7 @@ pub fn ns_wiener_single_uv<P: Pixel>(
             &mut l_buffers[1],
             o,
             luma_top,
-            luma_top_off,
+            luma_top_off + (1 - ss_ver) * lstride,
             lstride,
             luma_w,
             edges,
@@ -1273,6 +1203,22 @@ pub fn ns_wiener_single_uv<P: Pixel>(
             ds_flt,
         );
         l_ptrs[1] = 1;
+    } else if edges & LR_TILE_TOP != 0 {
+        for i in 0..2 {
+            backup_row_luma(
+                &mut l_buffers[i],
+                o,
+                luma,
+                luma_off,
+                0,
+                luma_w,
+                edges,
+                ss_hor,
+                ss_ver,
+                ds_flt,
+            );
+            l_ptrs[i] = i;
+        }
     } else {
         l_ptrs[0] = 2;
         l_ptrs[1] = 2;
@@ -1339,7 +1285,21 @@ pub fn ns_wiener_single_uv<P: Pixel>(
             bak_idx = 0;
         }
 
-        if c_ptrs[4] == c_ptrs[3] {
+        if edges & LR_TILE_BOTTOM != 0 && y + 2 >= h {
+            backup_row_luma(
+                &mut l_buffers[lbak_idx],
+                o,
+                luma,
+                luma_off + ((h << ss_ver) - 1) * lstride,
+                0,
+                luma_w,
+                edges,
+                ss_hor,
+                ss_ver,
+                ds_flt,
+            );
+            l_ptrs[4] = lbak_idx;
+        } else if c_ptrs[4] == c_ptrs[3] {
             l_ptrs[4] = l_ptrs[3];
         } else if y + 2 == h && edges & LR_HAVE_BOTTOM_INTEGRATED == 0 {
             backup_row_luma(
@@ -1778,12 +1738,10 @@ type GdfAddFn = unsafe extern "C" fn(
     ll_mask: *const [u16; 4],
 );
 
-use crate::dsp::LoopRestorationDSPContext;
 use crate::headers::{FhRestorationPlane, PixelLayout};
 use crate::lf_mask::{Av2Filter, Av2Restoration};
 
 pub struct LrContext<'a, P: Pixel> {
-    pub dsp_lr: &'a LoopRestorationDSPContext,
     pub restoration_p: &'a [FhRestorationPlane; 3],
     pub gdf_qp_idx: i32,
     pub gdf_scale: i32,
@@ -1798,17 +1756,12 @@ pub struct LrContext<'a, P: Pixel> {
     pub lr_mask: &'a [Av2Restoration],
     pub lr_db_line: &'a [Vec<P>; 3],
     pub lr_cdef_line: &'a [Vec<P>; 3],
-    /// Luma plane (read-only) for chroma cross-component single-Wiener; dav2d's
-    /// `f->lf.p[0]`. The deferred filter pass processes chroma before luma, so
-    /// this is the pre-luma-LR luma for the current sbrow.
-    pub lf_p_luma: &'a [P],
+    pub tiles: crate::lf_mask::FilterTiles<'a>,
     pub base_q: i32,
     pub gdf_ref_dst_idx: i32,
-    pub start_of_tile_row: &'a [u8],
     pub ns_subclass_lut: &'a [u8],
     pub pc_subclass_lut: &'a [u8],
     pub pc_filters: &'a [[i16; 13]],
-    pub n_tc: i32,
     pub inloop_filters: u32,
     pub cur_stride: [isize; 2],
     pub unit_size: [u8; 2],
@@ -1838,10 +1791,12 @@ fn backup_nxu<P: Pixel>(
     }
 }
 
-fn copy_n_lines<P: Pixel>(dst: &mut [P], src: &[P], stride: isize, n: usize) {
-    let len = stride.unsigned_abs() * n;
-    let copy_len = len.min(dst.len()).min(src.len());
-    dst[..copy_len].copy_from_slice(&src[..copy_len]);
+/// Shared by the entropy reader and §7.20.1. Every slot describes a
+/// 256x256 luma area with one mask entry per 64x64 origin.
+pub(super) fn unit_address(x: i32, y: i32, sb256w: i32) -> (usize, usize) {
+    let slot = (y >> 8) * sb256w + (x >> 8);
+    let index = ((y >> 6) & 3) * 4 + ((x >> 6) & 3);
+    (slot as usize, index as usize)
 }
 
 fn lr_stripe<P: Pixel>(
@@ -1850,29 +1805,24 @@ fn lr_stripe<P: Pixel>(
     p_off: usize,
     left: &[[P; 6]],
     x: i32,
-    mut y: i32,
+    y: i32,
     plane: i32,
     w: i32,
-    row_h: i32,
+    stripe_h: i32,
+    db_row: usize,
     lr: &crate::lf_mask::Av2RestorationUnit,
     mut edges: u8,
     first_sby_in_tile_row: FirstSbInTileRow,
-    tile_row_m1: i32,
+    luma: &[P],
 ) {
     let chroma = (plane != 0) as i32;
     let ss_ver = chroma & (ctx.layout == PixelLayout::I420) as i32;
     let ss_hor = chroma & (ctx.layout != PixelLayout::I444) as i32;
     let stride = ctx.cur_stride[chroma as usize];
-    let abs_stride = stride.unsigned_abs();
-    let sby = (y + if y != 0 { 8 << ss_ver } else { 0 }) >> (6 - ss_ver + ctx.sb128 as i32);
-    let have_tt = (ctx.n_tc > 1) as i32;
-    let sb256x = (x << ss_hor) >> 8;
-    let sb64x_idx = ((x << ss_hor) >> 6) & 3;
-
-    let mut stripe_h = imin(
-        (64 - 8 * (first_sby_in_tile_row != FirstSbInTileRow::None) as i32) >> ss_ver,
-        row_h - y,
-    );
+    let stride_u = stride.unsigned_abs();
+    let lstride_u = ctx.cur_stride[0].unsigned_abs();
+    let luma_x = x << ss_hor;
+    let sb64x_idx = ((luma_x >> 6) & 3) as usize;
 
     let ref_dst_idx = ctx.gdf_ref_dst_idx;
     let qp_idx = ctx.gdf_qp_idx;
@@ -1895,7 +1845,7 @@ fn lr_stripe<P: Pixel>(
         PcWiener,
     }
     let mut multi_wiener = false;
-    let mut noskip_mask = [0u16; 66];
+    let mut noskip_mask = [0u16; 16];
 
     let pd = &ctx.restoration_p[plane as usize].ns;
 
@@ -1917,651 +1867,399 @@ fn lr_stripe<P: Pixel>(
         WKind::None
     };
 
-    if multi_wiener {
-        let mut r = 0usize;
-        let mut by = y >> 2;
-        while by < row_h >> 2 {
-            let by_idx = (by & 63) as usize;
-            let sb256_idx = ctx.sb256w as usize * (by as usize >> 6) + sb256x as usize;
-            if sb256_idx < ctx.mask.len() {
-                let noskip_row = &ctx.mask[sb256_idx].lr_noskip_mask[by_idx];
-                noskip_mask[r] = noskip_row[sb64x_idx as usize];
-                if edges & LR_HAVE_RIGHT == 0 && w & 63 != 0 {
-                    let shift = ((w >> 2) & 15) - 1;
-                    let mask_val = noskip_mask[r];
-                    let edge_bit = mask_val >> shift as u16;
-                    noskip_mask[r] |= edge_bit << ((shift + 1) as u16);
-                }
+    let mut ll_mask_buf = [[0u16; 4]; 16];
+    // A stripe can straddle a 256-row mask boundary. The first eight
+    // rows there still use the masks from the preceding superblock.
+    for row in 0..(stripe_h >> 2) as usize {
+        let luma_y = (y + 4 * row as i32) << ss_ver;
+        let (slot, _) = unit_address(luma_x, luma_y, ctx.sb256w);
+        let mask = &ctx.mask[slot];
+        let by = ((luma_y & 255) >> 2) as usize;
+        if multi_wiener {
+            let mut bits = mask.lr_noskip_mask[by][sb64x_idx];
+            if edges & LR_HAVE_RIGHT == 0 && w < 64 {
+                let edge = (w >> 2) - 1;
+                bits |= ((bits >> edge) & 1) << (edge + 1);
             }
-            r += 1;
-            by += 1;
+            noskip_mask[row] = bits;
+        }
+        let lossless = if plane == 0 {
+            &mask.lossless_mask_y[by]
+        } else {
+            &mask.lossless_mask_uv[by >> ss_ver]
+        };
+        ll_mask_buf[row][0] = if ss_hor == 0 {
+            lossless[sb64x_idx]
+        } else {
+            let lo = lossless[sb64x_idx];
+            let hi = lossless.get(sb64x_idx + 1).copied().unwrap_or_default();
+            (lo & 0xff) | ((hi & 0xff) << 8)
+        };
+    }
+    let mut gdf_err = [0i8; 64 * 64];
+    // Four deblocked rows are saved around each stripe boundary.
+    let lpf_off = x as usize + db_row * stride_u;
+    let llpf_off = luma_x as usize + db_row * lstride_u;
+    let end = (y + stripe_h) << ss_ver;
+    if end < ctx.bh * 4 {
+        edges |= if ctx.tiles.isolated && ctx.tiles.horizontal(end >> 2) {
+            LR_TILE_BOTTOM
+        } else {
+            LR_HAVE_BOTTOM
+        };
+    }
+    // §7.20.1. The final eight rows keep the GDF flag of their tile.
+    let stripe_y = if first_sby_in_tile_row == FirstSbInTileRow::Top {
+        y
+    } else {
+        (y + 8).min(ctx.bh * 4 - 1)
+    };
+    let gdf_enabled = plane == 0 && ctx.inloop_filters & INLOOPFILTER_GDF != 0 && {
+        let (slot, index) = unit_address(x, stripe_y, ctx.sb256w);
+        ctx.mask[slot].gdf[index] != 0
+    };
+
+    let plane_u = plane as usize;
+    let stripe_u = stripe_h as usize;
+    let w_u = w as usize;
+
+    // `top` source: the cross-tile-row CDEF line when both HAVE_TOP and
+    // HAVE_TOP_INTEGRATED are set; otherwise the deblocked-line store.
+    let cdef_top: Option<usize> = if (edges & (LR_HAVE_TOP | LR_HAVE_TOP_INTEGRATED))
+        == (LR_HAVE_TOP | LR_HAVE_TOP_INTEGRATED)
+    {
+        let cdef_off = x as usize;
+        let off = cdef_off + (2 * (1 - chroma) as usize) * stride_u;
+        if off < ctx.lr_cdef_line[plane_u].len() {
+            Some(off)
+        } else {
+            None
+        }
+    } else {
+        None
+    };
+
+    // GDF prep: compute the per-pixel error into gdf_err. Unlike the
+    // Wiener kernels, which skip the first 2 of the 6 saved rows
+    // themselves (looprestoration_tmpl.c `lpf += 2 * stride`), gdf_prep
+    // reads all 6 from the start of the slot.
+    if gdf_enabled {
+        let (top_slice, top_off): (&[P], usize) = match cdef_top {
+            Some(off) => (&ctx.lr_cdef_line[plane_u], off - 2 * stride_u),
+            None => (&ctx.lr_db_line[plane_u], lpf_off),
+        };
+        gdf_prep(
+            &mut gdf_err,
+            64,
+            &*p,
+            p_off,
+            stride_u,
+            left,
+            top_slice,
+            top_off,
+            &ctx.lr_db_line[plane_u],
+            lpf_off + 6 * stride_u,
+            w_u,
+            stripe_u,
+            ref_dst_idx as usize,
+            qp_idx as usize,
+            edges,
+            ctx.bitdepth,
+        );
+    }
+
+    if wkind != WKind::None {
+        let (top_slice, top_off): (&[P], usize) = match cdef_top {
+            Some(off) => (&ctx.lr_cdef_line[plane_u], off),
+            None => (&ctx.lr_db_line[plane_u], lpf_off),
+        };
+        let db_line = &ctx.lr_db_line[plane_u];
+        let bottom_off = lpf_off + 6 * stride_u;
+        match wkind {
+            WKind::NsSingle if chroma == 0 => {
+                let mut filter = [0i8; 16];
+                let src = if pd.frame_filters_on != 0 {
+                    &pd.filter[0][..16]
+                } else {
+                    &lr.ns_filter[0][..16]
+                };
+                filter.copy_from_slice(src);
+                ns_wiener_single_y(
+                    p,
+                    p_off,
+                    stride_u,
+                    left,
+                    top_slice,
+                    top_off,
+                    db_line,
+                    bottom_off,
+                    w_u,
+                    stripe_u,
+                    &filter,
+                    edges,
+                    &ll_mask_buf,
+                    ctx.bitdepth,
+                );
+            }
+            WKind::NsSingle => {
+                // chroma single wiener (uses luma for cross-component refine).
+                let mut filter = [0i8; 18];
+                let src = if pd.frame_filters_on != 0 {
+                    &pd.filter[0][..18]
+                } else {
+                    &lr.ns_filter[0][..18]
+                };
+                filter.copy_from_slice(src);
+                let luma_off = (x << ss_hor) as usize + (y << ss_ver) as usize * lstride_u;
+                let luma_db = &ctx.lr_db_line[0];
+                ns_wiener_single_uv(
+                    p,
+                    p_off,
+                    stride_u,
+                    left,
+                    top_slice,
+                    top_off,
+                    db_line,
+                    bottom_off,
+                    w_u,
+                    stripe_u,
+                    &filter,
+                    luma,
+                    luma_off,
+                    lstride_u,
+                    luma_db,
+                    llpf_off,
+                    luma_db,
+                    llpf_off + 6 * lstride_u,
+                    ss_hor as usize,
+                    ss_ver as usize,
+                    ctx.cfl_ds_filter_index,
+                    edges,
+                    &ll_mask_buf,
+                    ctx.bitdepth,
+                );
+            }
+            WKind::NsMulti => {
+                // Multi-class coefficients are signalled at frame level.
+                ns_wiener_multi(
+                    p,
+                    p_off,
+                    stride_u,
+                    left,
+                    top_slice,
+                    top_off,
+                    db_line,
+                    bottom_off,
+                    w_u,
+                    stripe_u,
+                    &pd.filter,
+                    ctx.ns_subclass_lut,
+                    &noskip_mask,
+                    ctx.base_q,
+                    edges,
+                    &ll_mask_buf,
+                    ctx.bitdepth,
+                );
+            }
+            WKind::PcWiener => {
+                pc_wiener(
+                    p,
+                    p_off,
+                    stride_u,
+                    left,
+                    top_slice,
+                    top_off,
+                    db_line,
+                    bottom_off,
+                    w_u,
+                    stripe_u,
+                    ctx.pc_filters,
+                    ctx.pc_subclass_lut,
+                    &noskip_mask,
+                    ctx.base_q,
+                    edges,
+                    &ll_mask_buf,
+                    ctx.bitdepth,
+                );
+            }
+            WKind::None => {}
         }
     }
 
-    let lstride = ctx.cur_stride[0];
-    let lstride_u = lstride.unsigned_abs();
-    let stride_u = abs_stride;
+    if gdf_enabled {
+        gdf_add(
+            &mut p[p_off..],
+            stride_u,
+            &gdf_err,
+            64,
+            w_u,
+            stripe_u,
+            gdf_scale,
+            &ll_mask_buf,
+            ctx.bitdepth,
+        );
+    }
+}
 
-    let mut gdf_err = [0i8; 64 * 64];
-    let mut left_idx = 0usize;
-    let mut noskip_offset = 0usize;
-    // Running pixel offset of the current stripe's first row (dav2d advances `p`
-    // by `stripe_h * stride` each iteration). The slice kernels index `p` with a
-    // local stripe-relative `y`, so this must track the stripe origin.
-    let mut cur_off = p_off;
-    // Running deblocked-line (lpf) offset. dav2d advances lpf by 4*stride per
-    // stripe (lr_apply_tmpl.c:188); the single-thread base term is just `x`.
-    let mut lpf_off =
-        (have_tt as isize * (sby as isize * (4 << ctx.sb128 as i32) - 4) * stride_u as isize
-            + x as isize) as usize;
-    let mut llpf_off =
-        (have_tt as isize * (sby as isize * (4 << ctx.sb128 as i32) - 4) * lstride_u as isize
-            + (x * 2) as isize) as usize;
-
-    while y + stripe_h <= row_h {
-        edges ^= ((-(((sby + 1) != ctx.sbh) as i32 | (y + stripe_h != row_h) as i32)) as u8
-            ^ edges)
-            & LR_HAVE_BOTTOM;
-
-        let inc = if (edges & (LR_HAVE_TOP | LR_HAVE_TOP_INTEGRATED | LR_HAVE_BOTTOM_INTEGRATED))
-            == LR_HAVE_TOP
-            && y + 8 < ((ctx.bh * 4) >> ss_ver)
-        {
-            8
-        } else {
-            0
-        };
-
-        let sb256_idx =
-            ctx.sb256w as usize * ((((y << ss_ver) + inc) as usize) >> 8) + sb256x as usize;
-
-        let gdf_enabled = plane == 0
-            && ctx.inloop_filters & INLOOPFILTER_GDF != 0
-            && sb256_idx < ctx.mask.len()
-            && ctx.mask[sb256_idx].gdf[((((y + inc) >> 4) & 12) + sb64x_idx) as usize] != 0;
-
-        let plane_u = plane as usize;
-        let stripe_u = stripe_h as usize;
-        let w_u = w as usize;
-
-        // `top` source: the cross-tile-row CDEF line when both HAVE_TOP and
-        // HAVE_TOP_INTEGRATED are set; otherwise the deblocked-line store.
-        let cdef_top: Option<usize> = if (edges & (LR_HAVE_TOP | LR_HAVE_TOP_INTEGRATED))
-            == (LR_HAVE_TOP | LR_HAVE_TOP_INTEGRATED)
-        {
-            let cdef_off = tile_row_m1 as usize * (6 - 4 * chroma as usize) * stride_u + x as usize;
-            let off = cdef_off + (2 * (1 - chroma) as usize) * stride_u;
-            if off < ctx.lr_cdef_line[plane_u].len() {
-                Some(off)
-            } else {
-                None
-            }
-        } else {
-            None
-        };
-
-        // GDF prep: compute the per-pixel error into gdf_err. Unlike the
-        // Wiener kernels, which skip the first 2 of the 6 saved rows
-        // themselves (looprestoration_tmpl.c `lpf += 2 * stride`), gdf_prep
-        // reads all 6 from the start of the slot.
-        if gdf_enabled {
-            let (top_slice, top_off): (&[P], usize) = match cdef_top {
-                Some(off) => (&ctx.lr_cdef_line[plane_u], off - 2 * stride_u),
-                None => (&ctx.lr_db_line[plane_u], lpf_off),
-            };
-            gdf_prep(
-                &mut gdf_err,
-                64,
-                &*p,
-                cur_off,
-                stride_u,
-                &left[left_idx..],
-                top_slice,
-                top_off,
-                &ctx.lr_db_line[plane_u],
-                lpf_off + 6 * stride_u,
-                w_u,
-                stripe_u,
-                ref_dst_idx as usize,
-                qp_idx as usize,
-                edges,
-                ctx.bitdepth,
-            );
-        }
-
-        let y4 = (((y << ss_ver) & 255) >> 2) as usize;
-
-        // Build the lossless-mask slice for this stripe. dav2d packs the chroma
-        // mask (ss_hor) into a single byte per 4-row; for luma / non-ss_hor it is
-        // the raw lossless mask offset by sb64x_idx (lr_apply_tmpl.c:154-169).
-        let ll_rows = (stripe_h >> 2).max(1) as usize + 1;
-        let mut ll_mask_buf = vec![[0u16; 4]; ll_rows];
-        if sb256_idx < ctx.mask.len() {
-            let m = &ctx.mask[sb256_idx];
-            if plane == 0 || ss_hor == 0 {
-                let src = if plane == 0 {
-                    &m.lossless_mask_y
-                } else {
-                    &m.lossless_mask_uv
-                };
-                for (r, slot) in ll_mask_buf.iter_mut().enumerate() {
-                    let yy = y4 + r;
-                    if yy < 64 {
-                        let row = &src[yy];
-                        for k in 0..4 {
-                            if sb64x_idx as usize + k < 4 {
-                                slot[k] = row[sb64x_idx as usize + k];
-                            }
-                        }
-                    }
-                }
-            } else {
-                // chroma, ss_hor: pack two adjacent columns into the low/high byte.
-                let init_y = (y >> 2) as usize;
-                let end_y = ((y + stripe_h) >> 2) as usize;
-                let base = (y4 >> ss_ver) as usize;
-                for (r, yy) in (init_y..end_y).enumerate() {
-                    let src_y = base + (yy - init_y);
-                    if src_y < 64 && r < ll_mask_buf.len() {
-                        let row = &m.lossless_mask_uv[src_y];
-                        let lo = row[sb64x_idx as usize];
-                        let hi = if sb64x_idx as usize + 1 < 4 {
-                            row[sb64x_idx as usize + 1]
-                        } else {
-                            0
-                        };
-                        ll_mask_buf[r][0] = (lo & 0xff) | ((hi & 0xff) << 8);
-                    }
-                }
-            }
-        }
-
-        if wkind != WKind::None {
-            let (top_slice, top_off): (&[P], usize) = match cdef_top {
-                Some(off) => (&ctx.lr_cdef_line[plane_u], off),
-                None => (&ctx.lr_db_line[plane_u], lpf_off),
-            };
-            // Take read-only copies of the line stores so the kernel can borrow
-            // `p` mutably while reading lpf/luma (they are distinct allocations).
-            let db_line = ctx.lr_db_line[plane_u].clone();
-            let bottom_off = lpf_off + 6 * stride_u;
-            match wkind {
-                WKind::NsSingle if chroma == 0 => {
-                    let mut filter = [0i8; 16];
-                    let src = if pd.frame_filters_on != 0 {
-                        &pd.filter[0][..16]
-                    } else {
-                        &lr.ns_filter[0][..16]
-                    };
-                    filter.copy_from_slice(src);
-                    let top_owned = if cdef_top.is_some() {
-                        Some(top_slice.to_vec())
-                    } else {
-                        None
-                    };
-                    let (ts, to): (&[P], usize) = match &top_owned {
-                        Some(v) => (v, top_off),
-                        None => (&db_line, lpf_off),
-                    };
-                    ns_wiener_single_y(
-                        p,
-                        cur_off,
-                        stride_u,
-                        &left[left_idx..],
-                        ts,
-                        to,
-                        &db_line,
-                        bottom_off,
-                        w_u,
-                        stripe_u,
-                        &filter,
-                        edges,
-                        &ll_mask_buf,
-                        ctx.bitdepth,
-                    );
-                }
-                WKind::NsSingle => {
-                    // chroma single wiener (uses luma for cross-component refine).
-                    let mut filter = [0i8; 18];
-                    let src = if pd.frame_filters_on != 0 {
-                        &pd.filter[0][..18]
-                    } else {
-                        &lr.ns_filter[0][..18]
-                    };
-                    filter.copy_from_slice(src);
-                    let luma = ctx.lf_p_luma.to_vec();
-                    let luma_off = (x << ss_hor) as usize + (y << ss_ver) as usize * lstride_u;
-                    let luma_db = ctx.lr_db_line[0].clone();
-                    let top_owned = if cdef_top.is_some() {
-                        Some(top_slice.to_vec())
-                    } else {
-                        None
-                    };
-                    let (ts, to): (&[P], usize) = match &top_owned {
-                        Some(v) => (v, top_off),
-                        None => (&db_line, lpf_off),
-                    };
-                    ns_wiener_single_uv(
-                        p,
-                        cur_off,
-                        stride_u,
-                        &left[left_idx..],
-                        ts,
-                        to,
-                        &db_line,
-                        bottom_off,
-                        w_u,
-                        stripe_u,
-                        &filter,
-                        &luma,
-                        luma_off,
-                        lstride_u,
-                        &luma_db,
-                        llpf_off,
-                        &luma_db,
-                        llpf_off + 6 * lstride_u,
-                        ss_hor as usize,
-                        ss_ver as usize,
-                        ctx.cfl_ds_filter_index,
-                        edges,
-                        &ll_mask_buf,
-                        ctx.bitdepth,
-                    );
-                }
-                WKind::NsMulti => {
-                    let filters: &[[i8; 18]] = if pd.frame_filters_on != 0 {
-                        &pd.filter
-                    } else {
-                        // per-unit ns_filter is [i8;32]; the multi kernel reads the
-                        // first 18 taps per class.
-                        // SAFETY: reinterpret the [i8;32] rows as [i8;18] prefixes.
-                        unsafe {
-                            std::slice::from_raw_parts(
-                                lr.ns_filter.as_ptr() as *const [i8; 18],
-                                lr.ns_filter.len(),
-                            )
-                        }
-                    };
-                    let top_owned = if cdef_top.is_some() {
-                        Some(top_slice.to_vec())
-                    } else {
-                        None
-                    };
-                    let (ts, to): (&[P], usize) = match &top_owned {
-                        Some(v) => (v, top_off),
-                        None => (&db_line, lpf_off),
-                    };
-                    ns_wiener_multi(
-                        p,
-                        cur_off,
-                        stride_u,
-                        &left[left_idx..],
-                        ts,
-                        to,
-                        &db_line,
-                        bottom_off,
-                        w_u,
-                        stripe_u,
-                        filters,
-                        ctx.ns_subclass_lut,
-                        &noskip_mask[noskip_offset..],
-                        ctx.base_q,
-                        edges,
-                        &ll_mask_buf,
-                        ctx.bitdepth,
-                    );
-                    noskip_offset += (stripe_h >> 2) as usize;
-                }
-                WKind::PcWiener => {
-                    let top_owned = if cdef_top.is_some() {
-                        Some(top_slice.to_vec())
-                    } else {
-                        None
-                    };
-                    let (ts, to): (&[P], usize) = match &top_owned {
-                        Some(v) => (v, top_off),
-                        None => (&db_line, lpf_off),
-                    };
-                    pc_wiener(
-                        p,
-                        cur_off,
-                        stride_u,
-                        &left[left_idx..],
-                        ts,
-                        to,
-                        &db_line,
-                        bottom_off,
-                        w_u,
-                        stripe_u,
-                        ctx.pc_filters,
-                        ctx.pc_subclass_lut,
-                        &noskip_mask[noskip_offset..],
-                        ctx.base_q,
-                        edges,
-                        &ll_mask_buf,
-                        ctx.bitdepth,
-                    );
-                    noskip_offset += (stripe_h >> 2) as usize;
-                }
-                WKind::None => {}
-            }
-        }
-
-        if gdf_enabled {
-            gdf_add(
-                &mut p[cur_off..],
-                stride_u,
-                &gdf_err,
-                64,
-                w_u,
-                stripe_u,
-                gdf_scale,
-                &ll_mask_buf,
-                ctx.bitdepth,
-            );
-        }
-
-        edges &= !(LR_HAVE_BOTTOM_INTEGRATED | LR_HAVE_TOP_INTEGRATED);
-        left_idx += stripe_h as usize;
-        cur_off += stripe_u * stride_u;
-        y += stripe_h;
-        edges |= LR_HAVE_TOP;
-        stripe_h = imin(64 >> ss_ver, row_h - y);
-        if stripe_h == 0 {
-            break;
-        }
-        // dav2d advances lpf/llpf by 4 rows per stripe (lr_apply_tmpl.c:188-189).
-        lpf_off += 4 * stride_u;
-        llpf_off += 4 * lstride_u;
+/// §7.20.1. A trailing fragment shorter than half a unit belongs to the
+/// preceding unit, except when it is the entire last tile.
+fn unit_start(pos: i32, size: i32, length: i32, tile_start: impl FnOnce(i32) -> bool) -> i32 {
+    let first = pos & !(size - 1);
+    if first > 0 && first + size / 2 > length && !tile_start(first) {
+        first - size
+    } else {
+        first
     }
 }
 
 fn lr_sbrow_plane<P: Pixel>(
     ctx: &LrContext<P>,
     p: &mut [P],
-    p_off: usize,
+    luma: &[P],
     y: i32,
-    w: i32,
-    h: i32,
-    row_h: i32,
+    stripe_h: i32,
     plane: i32,
-    first_sby_in_tile_row: FirstSbInTileRow,
-    tile_row_m1: i32,
+    first: FirstSbInTileRow,
+    db_row: usize,
 ) {
     let chroma = (plane != 0) as i32;
     let ss_ver = chroma & (ctx.layout == PixelLayout::I420) as i32;
     let ss_hor = chroma & (ctx.layout != PixelLayout::I444) as i32;
-    let p_stride = ctx.cur_stride[chroma as usize];
-    let abs_stride = p_stride.unsigned_abs();
+    let stride = ctx.cur_stride[chroma as usize].unsigned_abs();
+    let w = ctx.bw * 4 >> ss_hor;
+    let h = ctx.bh * 4 >> ss_ver;
+    let unit_size =
+        if ctx.restoration_p[plane as usize].restoration_type == RestorationType::None as u8 {
+            512 // §7.20.1 RESTORATION_TILESIZE_MAX for a GDF-only plane
+        } else {
+            1 << ctx.unit_size[chroma as usize]
+        };
 
-    let unit_size_log2 = ctx.unit_size[chroma.min(1) as usize] as i32;
-    let unit_size = 1 << unit_size_log2;
-    let half_unit_size = unit_size >> 1;
-
-    // `y` is the stripe start, 8 luma rows above the superblock row except
-    // on the first superblock row of a tile row (lr_apply_tmpl.c
-    // `y + 8 * !first_sby_in_tile_row`). The unit is picked from the
-    // superblock row, so add the offset back where it was taken off.
-    let row_y = y + ((8 >> ss_ver) * (first_sby_in_tile_row == FirstSbInTileRow::None) as i32);
-    let shift_hor = 8 - ss_hor;
-
-    let mut pre_lr_border = [[[P::default(); 6]; 264]; 2];
-
-    let mut aligned_unit_pos = row_y & !(unit_size - 1);
-    if aligned_unit_pos != 0 && aligned_unit_pos + half_unit_size > h {
-        aligned_unit_pos -= unit_size;
-    }
-    aligned_unit_pos <<= ss_ver;
-    let sb_idx = (aligned_unit_pos >> 8) * ctx.sb256w;
-    let unit_idx_base = ((aligned_unit_pos >> 6) & 0x3) << 2;
-
-    let mut edges: u8 = if y > 0 { LR_HAVE_TOP } else { 0 } | LR_HAVE_RIGHT;
-    if first_sby_in_tile_row == FirstSbInTileRow::Top {
-        edges |= LR_HAVE_BOTTOM_INTEGRATED;
-    }
-    if first_sby_in_tile_row == FirstSbInTileRow::Bottom && y > 0 {
-        edges |= LR_HAVE_TOP_INTEGRATED;
-    }
-
-    let mut lr_idx_0 = sb_idx as usize;
-    let mut lr_unit_0 = unit_idx_base as usize;
-    let mut bit = 0usize;
-    let mut x = 0i32;
-    let mut cur_p_off = p_off;
-    // Each unit gets its own filter, so a column block may not span two
-    // units. 4:2:0 chroma units can be 32 wide (64 luma units); dav2d walks
-    // 64 columns at a time and would filter the second unit with the first
-    // one's coefficients. Without restoration on this plane (a GDF-only pass)
-    // the unit size is unset, and the walk stays at 64.
-    let step = if unit_size >= 32 {
-        imin(64, unit_size)
+    // Interior tile edges align to all restoration units (§6.17.7.7).
+    // Keep each walk inside one unit and one tile even for subsampled UV.
+    let col_edge = |x| ctx.tiles.vertical((x << ss_hor) >> 2);
+    let row_y = y + if first == FirstSbInTileRow::None {
+        8 >> ss_ver
     } else {
-        64
+        0
     };
-
-    while x + step < w {
-        let next_x = x + step;
-        let mut next_iter_lru_start_x = next_x & !(unit_size - 1);
-        if next_iter_lru_start_x != 0 && w - next_iter_lru_start_x < half_unit_size {
-            next_iter_lru_start_x -= unit_size;
+    let unit_y = unit_start(row_y.min(h - 1), unit_size, h, |v| {
+        ctx.tiles.horizontal((v << ss_ver) >> 2)
+    }) << ss_ver;
+    let step = unit_size.clamp(32, 64);
+    let mut border = [[[P::default(); 6]; 64]; 2];
+    let mut bit = 0;
+    let mut x = 0;
+    while x < w {
+        let width = (w - x).min(step);
+        let end = x + width;
+        let off = y as usize * stride + x as usize;
+        let mut edges = 0;
+        if x > 0 && !(ctx.tiles.isolated && col_edge(x)) {
+            edges |= LR_HAVE_LEFT;
         }
-        let next_u_idx = unit_idx_base + ((next_iter_lru_start_x >> (shift_hor - 2)) & 3);
-        let next_sb_idx = sb_idx + (next_iter_lru_start_x >> shift_hor);
-
-        let n = if plane != 0 { 2 } else { 6 };
-        let border_src_off = cur_p_off + step as usize;
-        if border_src_off + n <= p.len() {
-            for row in 0..(row_h - y) as usize {
-                let src_row = border_src_off + row * abs_stride;
-                if src_row >= n && src_row < p.len() {
-                    let start = src_row - n;
-                    for i in 0..n.min(6) {
-                        pre_lr_border[bit][row][6 - n + i] = p[start + i];
-                    }
-                }
-            }
-        }
-
-        let lr_sb = lr_idx_0;
-        let lr_u = lr_unit_0;
-        if lr_sb < ctx.lr_mask.len() && lr_u < ctx.lr_mask[lr_sb].lr[plane as usize].len() {
-            let lr_unit = &ctx.lr_mask[lr_sb].lr[plane as usize][lr_u];
-            lr_stripe(
-                ctx,
+        if end < w && !(ctx.tiles.isolated && col_edge(end)) {
+            edges |= LR_HAVE_RIGHT;
+            // Save columns before updating this unit. The next unit consumes
+            // the unmodified values even when both sides are restored.
+            backup_nxu(
+                &mut border[bit],
                 p,
-                cur_p_off,
-                &pre_lr_border[1 - bit],
-                x,
-                y,
-                plane,
-                step,
-                row_h,
-                lr_unit,
-                edges,
-                first_sby_in_tile_row,
-                tile_row_m1,
+                off + width as usize,
+                stride as isize,
+                stripe_h,
+                if chroma == 0 { 6 } else { 2 },
             );
         }
-
-        lr_idx_0 = next_sb_idx as usize;
-        lr_unit_0 = next_u_idx as usize;
-        x = next_x;
-        cur_p_off += step as usize;
-        edges |= LR_HAVE_LEFT;
-        bit ^= 1;
-    }
-
-    edges &= !LR_HAVE_RIGHT;
-    let end_w = w - x;
-    let lr_sb = lr_idx_0;
-    let lr_u = lr_unit_0;
-    if lr_sb < ctx.lr_mask.len() && lr_u < ctx.lr_mask[lr_sb].lr[plane as usize].len() {
-        let lr_unit = &ctx.lr_mask[lr_sb].lr[plane as usize][lr_u];
+        if y > 0 {
+            edges |= match (first, ctx.tiles.isolated) {
+                (FirstSbInTileRow::Bottom, true) => LR_TILE_TOP,
+                (FirstSbInTileRow::Bottom, false) => LR_HAVE_TOP | LR_HAVE_TOP_INTEGRATED,
+                _ => LR_HAVE_TOP,
+            };
+        }
+        if !ctx.tiles.isolated && first == FirstSbInTileRow::Top {
+            edges |= LR_HAVE_BOTTOM_INTEGRATED;
+        }
+        let unit_x = unit_start(x, unit_size, w, col_edge) << ss_hor;
+        let (slot, index) = unit_address(unit_x, unit_y, ctx.sb256w);
+        let unit = &ctx.lr_mask[slot].lr[plane as usize][index];
         lr_stripe(
             ctx,
             p,
-            cur_p_off,
-            &pre_lr_border[1 - bit],
+            off,
+            &border[1 - bit],
             x,
             y,
             plane,
-            end_w,
-            row_h,
-            lr_unit,
+            width,
+            stripe_h,
+            db_row,
+            unit,
             edges,
-            first_sby_in_tile_row,
-            tile_row_m1,
+            first,
+            luma,
         );
+        bit ^= 1;
+        x = end;
     }
 }
 
 pub fn lr_sbrow_apply<P: Pixel>(ctx: &LrContext<P>, dst: &mut [&mut [P]; 3], sby: i32) {
-    let dst_stride = ctx.cur_stride;
-    // For monochrome frames the chroma destination planes are empty; a malformed
-    // stream can still signal chroma restoration, so mask off the U/V restore
-    // bits when those planes are absent to avoid reading/writing empty buffers.
-    // No-op when chroma planes are present.
-    let mut restore_planes = ctx.restore_planes;
-    if dst[1].is_empty() || dst[2].is_empty() {
-        restore_planes &= LR_RESTORE_Y;
-    }
-    let not_last = (sby + 1 < ctx.sbh) as i32;
-    let start_tile_val = if (sby as usize) < ctx.start_of_tile_row.len() {
-        ctx.start_of_tile_row[sby as usize]
+    let start = sby << (6 + ctx.sb128 as i32);
+    let split = ctx.tiles.horizontal(start >> 2);
+    let end = if sby + 1 == ctx.sbh {
+        ctx.bh * 4
     } else {
-        0
+        start + (64 << ctx.sb128 as i32) - 8
     };
-    let tile_row = (start_tile_val >> 1) as i32;
-    let first_sby_in_tile_row_flag = start_tile_val & 1;
-
-    if restore_planes & (LR_RESTORE_U | LR_RESTORE_V) != 0 {
-        let ss_ver = (ctx.layout == PixelLayout::I420) as i32;
-        let ss_hor = (ctx.layout != PixelLayout::I444) as i32;
-        let h = (ctx.bh * 4) >> ss_ver;
-        let w = (ctx.bw * 4) >> ss_hor;
-        let next_row_y = (sby + 1) << ((6 - ss_ver) + ctx.sb128 as i32);
-        let row_h = imin(next_row_y - (8 >> ss_ver) * not_last, h);
-        let offset_uv = (8 * (sby != 0) as i32) >> ss_ver;
-        let mut y_stripe = (sby << ((6 - ss_ver) + ctx.sb128 as i32)) - offset_uv;
-
-        if sby != 0 && first_sby_in_tile_row_flag != 0 {
-            let first_top = if first_sby_in_tile_row_flag != 0 {
-                FirstSbInTileRow::Top
-            } else {
-                FirstSbInTileRow::None
-            };
-            if restore_planes & LR_RESTORE_U != 0 {
-                let abs_stride_uv = dst_stride[1].unsigned_abs();
-                lr_sbrow_plane(
-                    ctx,
-                    dst[1],
-                    (y_stripe.max(0) as usize) * abs_stride_uv,
-                    y_stripe,
-                    w,
-                    h,
-                    y_stripe + (8 >> ss_ver),
-                    1,
-                    first_top,
-                    tile_row - 1,
-                );
-            }
-            if restore_planes & LR_RESTORE_V != 0 {
-                let abs_stride_uv = dst_stride[1].unsigned_abs();
-                lr_sbrow_plane(
-                    ctx,
-                    dst[2],
-                    (y_stripe.max(0) as usize) * abs_stride_uv,
-                    y_stripe,
-                    w,
-                    h,
-                    y_stripe + (8 >> ss_ver),
-                    2,
-                    first_top,
-                    tile_row - 1,
-                );
-            }
-            y_stripe += 8 >> ss_ver;
+    let render = |plane: i32, pixels: &mut [P], luma: &[P]| {
+        if pixels.is_empty() || ctx.restore_planes & (1 << plane) == 0 {
+            return;
         }
-
-        let first_bot = if first_sby_in_tile_row_flag != 0 {
+        let ss = (plane != 0 && ctx.layout == PixelLayout::I420) as i32;
+        let mut y = (start - 8).max(0) >> ss;
+        // At every tile row the 64-row stripe schedule restarts. Finish
+        // the previous tile's final eight rows before switching context.
+        if split {
+            lr_sbrow_plane(
+                ctx,
+                pixels,
+                luma,
+                y,
+                8 >> ss,
+                plane,
+                FirstSbInTileRow::Top,
+                0,
+            );
+            y = start >> ss;
+        }
+        let mut first = if split || sby == 0 {
             FirstSbInTileRow::Bottom
         } else {
             FirstSbInTileRow::None
         };
-        if restore_planes & LR_RESTORE_U != 0 {
-            let abs_stride_uv = dst_stride[1].unsigned_abs();
-            lr_sbrow_plane(
-                ctx,
-                dst[1],
-                (y_stripe.max(0) as usize) * abs_stride_uv,
-                y_stripe,
-                w,
-                h,
-                row_h,
-                1,
-                first_bot,
-                tile_row - 1,
-            );
-        }
-        if restore_planes & LR_RESTORE_V != 0 {
-            let abs_stride_uv = dst_stride[1].unsigned_abs();
-            lr_sbrow_plane(
-                ctx,
-                dst[2],
-                (y_stripe.max(0) as usize) * abs_stride_uv,
-                y_stripe,
-                w,
-                h,
-                row_h,
-                2,
-                first_bot,
-                tile_row - 1,
-            );
-        }
-    }
-
-    if restore_planes & LR_RESTORE_Y != 0 {
-        let h = ctx.bh * 4;
-        let w = ctx.bw * 4;
-        let next_row_y = (sby + 1) << (6 + ctx.sb128 as i32);
-        let row_h = imin(next_row_y - 8 * not_last, h);
-        let offset_y = 8 * (sby != 0) as i32;
-        let mut y_stripe = (sby << (6 + ctx.sb128 as i32)) - offset_y;
-
-        if sby != 0 && first_sby_in_tile_row_flag != 0 {
-            let abs_stride_y = dst_stride[0].unsigned_abs();
-            lr_sbrow_plane(
-                ctx,
-                dst[0],
-                (y_stripe.max(0) as usize) * abs_stride_y,
-                y_stripe,
-                w,
-                h,
-                y_stripe + 8,
-                0,
-                FirstSbInTileRow::Top,
-                tile_row - 1,
-            );
-            y_stripe += 8;
-        }
-        let abs_stride_y = dst_stride[0].unsigned_abs();
-        lr_sbrow_plane(
-            ctx,
-            dst[0],
-            (y_stripe.max(0) as usize) * abs_stride_y,
-            y_stripe,
-            w,
-            h,
-            row_h,
-            0,
-            if first_sby_in_tile_row_flag != 0 {
-                FirstSbInTileRow::Bottom
+        let mut db_row = 0;
+        while y < end >> ss {
+            let stripe_h = if first == FirstSbInTileRow::Bottom {
+                56
             } else {
-                FirstSbInTileRow::None
-            },
-            tile_row - 1,
-        );
-    }
+                64
+            };
+            let h = (stripe_h >> ss).min((end >> ss) - y);
+            lr_sbrow_plane(ctx, pixels, luma, y, h, plane, first, db_row);
+            first = FirstSbInTileRow::None;
+            y += h;
+            db_row += 4;
+        }
+    };
+
+    // Chroma reads pre-restoration luma for its cross-component terms.
+    // Finish both chroma planes before modifying any luma in this row.
+    let [y, u, v] = dst;
+    render(1, u, y);
+    render(2, v, y);
+    render(0, y, &[]);
 }
 
 #[cfg(test)]
@@ -3362,18 +3060,164 @@ mod tests {
     }
 
     #[test]
-    fn test_copy_n_lines() {
-        let src: Vec<u8> = (0..30).collect();
-        let mut dst = vec![0u8; 30];
-        copy_n_lines(&mut dst, &src, 10, 3);
-        assert_eq!(&dst[..30], &src[..30]);
+    fn restoration_units_clip_to_each_tile_including_a_short_last_tile() {
+        assert_eq!(unit_start(64, 64, 72, |_| false), 0);
+        assert_eq!(unit_start(64, 64, 72, |start| start == 64), 64);
+        assert_eq!(unit_start(64, 64, 96, |_| false), 64);
+        assert_eq!(unit_address(0, 64, 2), (0, 4));
+        assert_eq!(unit_address(256, 320, 2), (3, 4));
     }
 
     #[test]
-    fn test_copy_n_lines_single_row() {
-        let src = [1u8, 2, 3, 4, 5];
-        let mut dst = [0u8; 5];
-        copy_n_lines(&mut dst, &src, 5, 1);
-        assert_eq!(dst, [1, 2, 3, 4, 5]);
+    fn wiener_chroma_uses_unmodified_luma_and_clips_both_axes() {
+        use crate::headers::{FrameHeader, SequenceHeader};
+        use crate::lf_mask::FilterTiles;
+
+        for layout in [PixelLayout::I420, PixelLayout::I422, PixelLayout::I444] {
+            let sx = usize::from(layout != PixelLayout::I444);
+            let sy = usize::from(layout == PixelLayout::I420);
+            let strides = [256, 256 >> sx];
+            let mut frame = FrameHeader::default();
+            frame.sb128 = 1;
+            let grid = &mut frame.tiling.t;
+            grid.cols = 2;
+            grid.rows = 2;
+            grid.col_start_sb[..3].copy_from_slice(&[0, 1, 2]);
+            grid.row_start_sb[..3].copy_from_slice(&[0, 1, 2]);
+            let mut lr = Av2Restoration::default();
+            for (plane, units) in lr.lr.iter_mut().enumerate() {
+                frame.restoration.p[plane].restoration_type = RestorationType::NsWiener as u8;
+                for (i, unit) in units.iter_mut().enumerate() {
+                    unit.restoration_type = RestorationType::NsWiener as u8;
+                    unit.ns_filter[0][..2].fill(5);
+                    if plane == 0 {
+                        continue;
+                    }
+                    // Two 4:2:2 units per SB vertically. Give each a different
+                    // cross-component coefficient to catch a stale mask index.
+                    unit.ns_filter[0][6..10].fill(if layout == PixelLayout::I422 {
+                        3 + (i / 4) as i8
+                    } else {
+                        3
+                    });
+                }
+            }
+            let source: [Vec<u16>; 3] = std::array::from_fn(|pl| {
+                let uv = usize::from(pl != 0);
+                let w = strides[uv] as usize;
+                let h = 256 >> (uv * sy);
+                (0..w * h)
+                    .map(|i| ((31 * (i % w) + 73 * (i / w) + pl * 97) % 900 + 55) as u16)
+                    .collect()
+            });
+            let inputs = source.each_ref().map(Vec::as_slice);
+            for isolated in [false, true] {
+                let mut seq = SequenceHeader::default();
+                seq.disable_loopfilters_across_tiles = isolated;
+                let mut dst = source.clone();
+                let mut db = std::array::from_fn(|pl| {
+                    vec![0u16; strides[usize::from(pl != 0)] as usize * 20]
+                });
+                let seam = std::array::from_fn(|pl| {
+                    let uv = usize::from(pl != 0);
+                    let w = strides[uv] as usize;
+                    let top = 128 >> (sy * uv);
+                    let lines = if uv == 0 { 6 } else { 2 };
+                    source[pl][(top - lines) * w..top * w].to_vec()
+                });
+                for sby in 0..2 {
+                    crate::deblock::copy_db(
+                        &mut db,
+                        &inputs,
+                        &strides,
+                        64,
+                        64,
+                        sby,
+                        true,
+                        sx != 0,
+                        sy != 0,
+                        true,
+                    );
+                    let ctx = LrContext {
+                        restoration_p: &frame.restoration.p,
+                        sb128: true,
+                        gdf_qp_idx: 0,
+                        gdf_scale: 0,
+                        cfl_ds_filter_index: 3,
+                        layout,
+                        bw: 64,
+                        bh: 64,
+                        sb256w: 1,
+                        sbh: 2,
+                        mask: &[Av2Filter::default()],
+                        lr_mask: std::slice::from_ref(&lr),
+                        lr_db_line: &db,
+                        lr_cdef_line: &seam,
+                        tiles: FilterTiles::new(&seq, &frame),
+                        base_q: 0,
+                        gdf_ref_dst_idx: 0,
+                        ns_subclass_lut: &[],
+                        pc_subclass_lut: &[],
+                        pc_filters: &[],
+                        inloop_filters: INLOOPFILTER_WIENER,
+                        cur_stride: strides,
+                        unit_size: [7, 7 - sx as u8],
+                        restore_planes: LR_RESTORE_Y | LR_RESTORE_U | LR_RESTORE_V,
+                        bitdepth: 10,
+                    };
+                    lr_sbrow_apply(&ctx, &mut dst.each_mut().map(Vec::as_mut_slice), sby);
+                }
+
+                // Independent scalar view of the four cardinal taps, using
+                // only immutable source samples (§§7.20.2–3).
+                for pl in 0..3 {
+                    let (hx, hy) = if pl == 0 { (0, 0) } else { (sx, sy) };
+                    let w = 256 >> hx;
+                    for (i, &pixel) in dst[pl].iter().enumerate() {
+                        let x = (i % w) as i32;
+                        let y = (i / w) as i32;
+                        let edge = if isolated { 128 } else { 256 };
+                        let x0 = ((x << hx) / edge) * edge;
+                        let y0 = ((y << hy) / edge) * edge;
+                        let sample = |xx: i32, yy: i32| {
+                            let xx = xx.clamp(x0 >> hx, ((x0 + edge) >> hx) - 1);
+                            let yy = yy.clamp(y0 >> hy, ((y0 + edge) >> hy) - 1);
+                            i32::from(source[pl][yy as usize * w + xx as usize])
+                        };
+                        let luma = |xx: i32, yy: i32| {
+                            let xx = (xx << sx).clamp(x0, x0 + edge - 1 - sx as i32);
+                            let yy = (yy << sy).clamp(0, 255 - sy as i32);
+                            let tap = |dx: i32, dy: i32| {
+                                let row = (yy + dy).clamp(y0, y0 + edge - 1);
+                                i32::from(source[0][(row * 256 + xx + dx) as usize])
+                            };
+                            if sy == 0 {
+                                tap(0, 0)
+                            } else {
+                                (tap(0, 0) + tap(0, 1) + tap(1, 0) + tap(1, 1)) >> 2
+                            }
+                        };
+                        let m = sample(x, y);
+                        let mut sum = m << 7;
+                        for (dx, dy) in [(0, 1), (0, -1), (1, 0), (-1, 0)] {
+                            sum += (sample(x + dx, y + dy) - m) * 5;
+                            if pl != 0 {
+                                let weight = if layout == PixelLayout::I422 {
+                                    3 + (y + 8).min((y / 128 + 1) * 128 - 1) / 64
+                                } else {
+                                    3
+                                };
+                                sum += (luma(x + dx, y + dy) - luma(x, y)) * weight;
+                            }
+                        }
+                        assert_eq!(
+                            i32::from(pixel),
+                            ((sum + 64) >> 7).clamp(0, 1023),
+                            "{layout:?} isolated={isolated} plane={pl} at ({x}, {y})"
+                        );
+                    }
+                }
+            }
+        }
     }
 }

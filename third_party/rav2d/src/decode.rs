@@ -103,27 +103,6 @@ pub fn init_ns_wiener_bank(bank: &mut NsWienerBank, pl: usize, n_classes: usize)
     }
 }
 
-pub fn init_start_of_tile_row(buf: &mut Vec<u8>, sbh: i32, tile_rows: u8, row_start_sb: &[u16]) {
-    buf.resize(sbh as usize, 0);
-    let sbh = sbh as usize;
-    let mut sby = 0usize;
-    for tile_row in 0..tile_rows as usize {
-        if sby >= sbh {
-            break;
-        }
-        buf[sby] = ((tile_row << 1) | 1) as u8;
-        sby += 1;
-        // For valid streams row_start_sb[tile_row + 1] <= sbh; clamp the bound so
-        // a malformed tiling whose row starts exceed the frame height cannot
-        // write past the sbh-sized buffer. No-op for valid input.
-        let end = (row_start_sb[tile_row + 1] as usize).min(sbh);
-        while sby < end {
-            buf[sby] = (tile_row << 1) as u8;
-            sby += 1;
-        }
-    }
-}
-
 pub fn neg_deinterleave(diff: i32, r: i32, max: i32) -> i32 {
     if r == 0 {
         return diff;
@@ -253,7 +232,6 @@ pub fn decode_frame_init(
     dq: &mut [[[u32; 2]; 3]; MAX_SEGMENTS],
     qm: &mut [[Option<Vec<u8>>; 3]; crate::levels::N_RECT_TX_SIZES],
     absrefdist: &[u8; 7],
-    sbh: i32,
     sb256w: i32,
     sb256h: i32,
     _bw: i32,
@@ -261,13 +239,6 @@ pub fn decode_frame_init(
     n_tc: i32,
     n_passes: i32,
 ) {
-    init_start_of_tile_row(
-        &mut lf.start_of_tile_row,
-        sbh,
-        frame_hdr.tiling.t.rows,
-        frame_hdr.tiling.t.row_start_sb.as_ref(),
-    );
-
     let new_n_ts = frame_hdr.tiling.t.cols as i32 * frame_hdr.tiling.t.rows as i32;
     if new_n_ts != *n_ts {
         if n_passes > 1 {
@@ -2638,12 +2609,6 @@ pub fn decode_tile_sbrow_entropy<BD: crate::pixel::BitDepth>(
                         if rtype_u8 == RestorationType::None as u8 {
                             continue;
                         }
-                        // Restoration is active for this plane, so the LR mask is
-                        // allocated for valid streams. Guard against an empty mask (a
-                        // degenerate frame from a malformed header) before indexing it.
-                        if lr_mask.is_empty() || lr_mask[0].lr[p].is_empty() {
-                            continue;
-                        }
                         let tx = (4 * (bx - col_start)) >> ss_hor;
                         let ty = (4 * (by - row_start)) >> ss_ver;
                         let unit_sz_log2 =
@@ -2673,38 +2638,27 @@ pub fn decode_tile_sbrow_entropy<BD: crate::pixel::BitDepth>(
                         let sbh = sbsz >> ss_ver;
                         let lruw = imax(1, imin(tw - fx + half_unit, sbw) >> unit_sz_log2);
                         let lruh = imax(1, imin(th - fy + half_unit, sbh) >> unit_sz_log2);
-                        let vsh = unit_sz_log2 - 7 + ss_ver;
-                        let hsh = unit_sz_log2 - 7 + ss_hor;
-                        // dav2d asserts vsh >= 0 && hsh >= 0 here but notes (FIXME) that
-                        // unit_sz_log2 can be 6, giving a negative shift. The shift is a
-                        // no-op when the corresponding loop count is 1 (x/_y == 0). Guard
-                        // against the negative-shift overflow a malformed unit size can
-                        // trigger; non-negative shifts keep dav2d's exact indexing.
-                        let shl = |v: i32, s: i32| if s >= 0 { v << s } else { v >> (-s) };
-                        let mut sb_idx = (by >> 6) * sb256w + (bx >> 6);
-                        let start_unit_idx = (((by & 0x30) >> 2) + ((bx & 0x30) >> 4)) as usize;
-
-                        for _y in 0..lruh {
+                        // §5.20.10.4. Index every unit by its actual luma
+                        // origin. In 4:2:2 two chroma rows can share a 128 SB.
+                        for y in 0..lruh {
                             for x in 0..lruw {
-                                // For valid streams these indices are always in range;
-                                // clamp so a malformed unit-size/geometry can't index the
-                                // LR mask out of bounds (the entropy read still happens, so
-                                // MSAC stays in sync). No-op for valid input.
-                                let unit_idx = start_unit_idx.min(lr_mask[0].lr[p].len() - 1);
-                                let lr_slot =
-                                    ((sb_idx + shl(x, hsh)).max(0) as usize).min(lr_mask.len() - 1);
+                                let (slot, index) = crate::looprestoration::unit_address(
+                                    (fx + x * unit_sz) << ss_hor,
+                                    (fy + y * unit_sz) << ss_ver,
+                                    sb256w,
+                                );
+                                let unit = &mut lr_mask.get_mut(slot).ok_or(())?.lr[p][index];
                                 let ns_plane = &frame_hdr.restoration.p[p].ns;
                                 read_restoration_info(
                                     msac,
                                     &mut ts.cdf.m,
                                     &mut ts.ns_wiener_bank[p],
-                                    &mut lr_mask[lr_slot].lr[p][unit_idx],
+                                    unit,
                                     p,
                                     frame_type,
                                     ns_plane,
                                 );
                             }
-                            sb_idx += shl(sb256w, vsh);
                         }
                     }
                 } // end if !is_tip_frame (loop-restoration info read)
@@ -4121,20 +4075,11 @@ fn filter_sbrow<BD: crate::pixel::BitDepth + crate::internal::LfPixelBufs>(
     // dispatch calls the Rust-native slice kernels directly (the asm dsp_lr
     // pointers are unavailable).
     if lf.restore_planes != 0 && inloop & (INLOOPFILTER_WIENER | INLOOPFILTER_GDF) != 0 {
-        // Snapshot the (pre-luma-LR) luma plane: the LR pass processes chroma
-        // before luma, and the chroma single-Wiener reads luma cross-component
-        // (dav2d's f->lf.p[0]).
-        let luma_snapshot = dst_y.to_vec();
-        // The rows just above a tile row, as they are before this superblock
-        // row's restoration rewrites them: avm filters a tile row's first
-        // stripe against the unfiltered rows across the boundary
-        // (`copy_above = 0`), and dav2d keeps them in `lr_cdef_line`
-        // (lr_apply_tmpl.c `copyNlines`, slot `tile_row - 1`). Luma keeps 6
-        // rows, chroma 2.
-        let tile_row_start = lf.start_of_tile_row.get(sby as usize).copied().unwrap_or(0);
+        // §7.20.2. A non-isolated seam needs the pre-restoration CDEF
+        // samples above it. Capture only the current seam before updating
+        // either side. An isolated tile replicates its own border instead.
         let mut cdef_line: [Vec<BD::Pixel>; 3] = Default::default();
-        if sby > 0 && tile_row_start & 1 != 0 {
-            let slot = (tile_row_start >> 1) as usize - 1;
+        if !tiles.isolated && tiles.horizontal(sby * sb_step) {
             let y0 = (sby as usize) << (6 + frame_hdr.sb128 as usize);
             let ss_ver = (seq_hdr.layout == crate::headers::PixelLayout::I420) as usize;
             let planes: [(&[BD::Pixel], usize, usize, usize); 3] = [
@@ -4146,13 +4091,9 @@ fn filter_sbrow<BD: crate::pixel::BitDepth + crate::internal::LfPixelBufs>(
                 if src.is_empty() || top < n {
                     continue;
                 }
-                let mut buf = vec![BD::Pixel::default(); (slot + 1) * n * stride];
-                let rows = &src[(top - n) * stride..top * stride];
-                buf[slot * n * stride..].copy_from_slice(rows);
-                cdef_line[pl] = buf;
+                cdef_line[pl] = src[(top - n) * stride..top * stride].to_vec();
             }
         }
-        let dsp_lr = crate::dsp::LoopRestorationDSPContext::default();
         // PC/NS wiener tables, selected by the qidx bucket computed in init_wiener
         // (dav2d decode.c:82-99). Empty slices when the corresponding filter type
         // is unused; the kernels only index them for their own filter family.
@@ -4170,7 +4111,6 @@ fn filter_sbrow<BD: crate::pixel::BitDepth + crate::internal::LfPixelBufs>(
             None => &crate::tables::PC_WIENER_SUB_CLASSIFY_NS[widx][0],
         };
         let ctx = crate::looprestoration::LrContext {
-            dsp_lr: &dsp_lr,
             restoration_p: &frame_hdr.restoration.p,
             gdf_qp_idx: frame_hdr.gdf.qp_idx as i32,
             gdf_scale: frame_hdr.gdf.scale as i32,
@@ -4185,14 +4125,12 @@ fn filter_sbrow<BD: crate::pixel::BitDepth + crate::internal::LfPixelBufs>(
             lr_mask: &lf.lr_mask,
             lr_db_line: BD::lr_db_line(lf),
             lr_cdef_line: &cdef_line,
-            lf_p_luma: &luma_snapshot,
+            tiles,
             base_q: lf.base_q,
             gdf_ref_dst_idx: lf.gdf_ref_dst_idx,
-            start_of_tile_row: &lf.start_of_tile_row,
             ns_subclass_lut,
             pc_subclass_lut,
             pc_filters,
-            n_tc: 1,
             inloop_filters: inloop,
             cur_stride: [fp.y_stride, fp.uv_stride],
             unit_size: frame_hdr.restoration.unit_size,
@@ -4308,7 +4246,6 @@ pub fn decode_frame(
         &mut fc.dq,
         &mut fc.qm,
         &fc.absrefdist,
-        fc.sbh,
         fc.sb256w,
         fc.sb256h,
         fc.bw,
@@ -14300,7 +14237,19 @@ fn rmv_uvpred<BD: crate::pixel::BitDepth>(
                 // the picture boundary independently (§7.13.3.14).
                 if bacp {
                     have_bacp |= crate::recon::get_mask(
-                        mask, stride, cbx >> ss_hor, sx, cby >> ss_ver, sy, &mv, 4, 4, 1, 1, w, h,
+                        mask,
+                        stride,
+                        cbx >> ss_hor,
+                        sx,
+                        cby >> ss_ver,
+                        sy,
+                        &mv,
+                        4,
+                        4,
+                        1,
+                        1,
+                        w,
+                        h,
                     );
                 }
             }
@@ -19983,21 +19932,6 @@ mod tests {
         assert_eq!(bank.filter[0][0][18], 0); // beyond n_coeffs, untouched
     }
 
-    #[test]
-    fn test_init_start_of_tile_row() {
-        let row_start_sb: [u16; 4] = [0, 3, 5, 8];
-        let mut buf = Vec::new();
-        init_start_of_tile_row(&mut buf, 8, 3, &row_start_sb);
-        assert_eq!(buf[0], 0b01); // tile_row=0, start
-        assert_eq!(buf[1], 0b00); // tile_row=0, cont
-        assert_eq!(buf[2], 0b00); // tile_row=0, cont
-        assert_eq!(buf[3], 0b11); // tile_row=1, start
-        assert_eq!(buf[4], 0b10); // tile_row=1, cont
-        assert_eq!(buf[5], 0b101); // tile_row=2, start
-        assert_eq!(buf[6], 0b100); // tile_row=2, cont
-        assert_eq!(buf[7], 0b100); // tile_row=2, cont
-    }
-
     fn make_lf_state() -> LoopFilterState {
         LoopFilterState::default()
     }
@@ -20223,7 +20157,6 @@ mod tests {
             &mut dq,
             &mut qm,
             &absrefdist,
-            4,
             2,
             2,
             32,
@@ -20264,7 +20197,6 @@ mod tests {
             &mut dq,
             &mut qm,
             &absrefdist,
-            8,
             4,
             4,
             64,
@@ -20306,7 +20238,6 @@ mod tests {
             &mut dq,
             &mut qm,
             &absrefdist,
-            4,
             2,
             2,
             32,
@@ -20345,7 +20276,6 @@ mod tests {
             &mut dq,
             &mut qm,
             &absrefdist,
-            4,
             2,
             2,
             32,
@@ -20384,7 +20314,6 @@ mod tests {
             &mut dq,
             &mut qm,
             &absrefdist,
-            4,
             3,
             2,
             32,

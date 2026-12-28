@@ -160,12 +160,10 @@ pub struct LoopFilterState {
     pub re_sz: i32,
     pub base_q: i32,
     pub gdf_ref_dst_idx: i32,
-    pub start_of_tile_row: Vec<u8>,
     pub restore_planes: i32,
     pub wiener_idx: usize,
     pub ns_subclass_class_idx: Option<usize>,
     pub lr_db_line: [Vec<u8>; 3],
-    pub lr_cdef_line: [Vec<u8>; 3],
     /// CDEF pre-filter top-row backup, double-buffered (2 banks x 3 planes).
     /// Each plane bank holds 2 rows of the (positive-stride) plane width; the
     /// `cdef_line_toggle` selects which bank holds the previous band's backup.
@@ -173,12 +171,11 @@ pub struct LoopFilterState {
     /// `f->lf.cdef_line[2][3]`.
     pub cdef_line: [[Vec<u8>; 3]; 2],
     pub cdef_line_toggle: usize,
-    /// HBD (16-bit sample) counterparts of `lr_db_line` / `lr_cdef_line` /
+    /// HBD (16-bit sample) counterparts of `lr_db_line` and
     /// `cdef_line`. A decoder instance runs a single bitstream at a single bit
     /// depth, so only one family is ever allocated; `LfPixelBufs` selects the
     /// matching family per `BitDepth` instantiation.
     pub lr_db_line16: [Vec<u16>; 3],
-    pub lr_cdef_line16: [Vec<u16>; 3],
     pub cdef_line16: [[Vec<u16>; 3]; 2],
     pub p: [Vec<u8>; 3],
     pub ns_subclass_lut: Vec<u8>,
@@ -192,7 +189,6 @@ pub struct LoopFilterState {
 pub trait LfPixelBufs: crate::pixel::BitDepth {
     fn lr_db_line(lf: &LoopFilterState) -> &[Vec<Self::Pixel>; 3];
     fn lr_db_line_mut(lf: &mut LoopFilterState) -> &mut [Vec<Self::Pixel>; 3];
-    fn lr_cdef_line(lf: &LoopFilterState) -> &[Vec<Self::Pixel>; 3];
     /// The CDEF top-row banks together with the toggle index (one borrow).
     fn cdef_bufs(lf: &mut LoopFilterState) -> (&mut [[Vec<Self::Pixel>; 3]; 2], &mut usize);
 }
@@ -203,9 +199,6 @@ impl LfPixelBufs for crate::pixel::BitDepth8 {
     }
     fn lr_db_line_mut(lf: &mut LoopFilterState) -> &mut [Vec<u8>; 3] {
         &mut lf.lr_db_line
-    }
-    fn lr_cdef_line(lf: &LoopFilterState) -> &[Vec<u8>; 3] {
-        &lf.lr_cdef_line
     }
     fn cdef_bufs(lf: &mut LoopFilterState) -> (&mut [[Vec<u8>; 3]; 2], &mut usize) {
         (&mut lf.cdef_line, &mut lf.cdef_line_toggle)
@@ -218,9 +211,6 @@ impl LfPixelBufs for crate::pixel::BitDepth16 {
     }
     fn lr_db_line_mut(lf: &mut LoopFilterState) -> &mut [Vec<u16>; 3] {
         &mut lf.lr_db_line16
-    }
-    fn lr_cdef_line(lf: &LoopFilterState) -> &[Vec<u16>; 3] {
-        &lf.lr_cdef_line16
     }
     fn cdef_bufs(lf: &mut LoopFilterState) -> (&mut [[Vec<u16>; 3]; 2], &mut usize) {
         (&mut lf.cdef_line16, &mut lf.cdef_line_toggle)
