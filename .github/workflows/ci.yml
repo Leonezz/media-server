@@ -236,8 +236,10 @@ jobs:
           cargo test --target-dir "$MIN_TARGET" -p codec-video-metadata --no-default-features
           check_deps sframe-formats 'codec-[a-z0-9-]+|media-core|stream-center|tokio|tokio-util|analyzer-[a-z-]+' --features crypto
           cargo test --target-dir "$MIN_TARGET" -p sframe-formats --features crypto
+          check_deps codec-dct 'wire-codec|codec-common|media-core|tokio|tokio-util' --no-default-features
+          cargo test --target-dir "$MIN_TARGET" -p codec-dct
           for package in codec-mp3 codec-ac3 codec-jpeg codec-mpeg-video codec-prores codec-g711 codec-g722 codec-vvc codec-av2; do
-            check_deps "$package" 'codec-common|media-core|stream-center|tokio|tokio-util' --no-default-features
+            check_deps "$package" 'codec-common|codec-dct|media-core|stream-center|tokio|tokio-util' --no-default-features
             cargo test --target-dir "$MIN_TARGET" -p "$package" --no-default-features
           done
           check_deps sip-proto 'stream-center|tokio|tokio-util'
@@ -317,7 +319,7 @@ jobs:
           check_deps codec-h264 'openh264(-sys2)?|h264r-(decoder|common)|analyzer-[a-z-]+' --features decode
           cargo test -p codec-h264 --no-default-features
           cargo test -p codec-h264 --features decode
-          for crate in codec-jpeg codec-prores codec-vp8 codec-vp9 codec-av1 codec-mp3 codec-ac3 codec-opus codec-aac codec-g711 codec-g722; do
+          for crate in codec-jpeg codec-mpeg-video codec-prores codec-vp8 codec-vp9 codec-av1 codec-mp3 codec-ac3 codec-opus codec-aac codec-g711 codec-g722; do
             check_deps "$crate" "$NATIVE_BACKENDS|analyzer-[a-z-]+" --features decode
             cargo test -p "$crate" --no-default-features
             cargo test -p "$crate" --features decode

@@ -208,6 +208,7 @@ codec-g711 = { path = "codec/g711", default-features = false }
 codec-g722 = { path = "codec/g722", default-features = false }
 codec-mp3 = { path = "codec/mp3" }
 codec-common = { path = "codec/common" }
+codec-dct = { path = "codec/dct" }
 codec-identity = { path = "codec/identity" }
 codec-h264 = { path = "codec/h264" }
 codec-h26x = { path = "codec/h26x" }

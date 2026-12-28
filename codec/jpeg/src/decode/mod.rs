@@ -24,7 +24,7 @@ pub use huffman::Codeword;
 pub use page::inspect;
 pub use trace::{BlockScan, BlockTrace, Token};
 
-use idct::SIDE;
+use codec_dct::SIDE;
 use plan::Plan;
 
 pub struct DecodedImage {

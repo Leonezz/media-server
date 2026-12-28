@@ -1,12 +1,13 @@
 //! Physical source evidence for a requested block. Ordinary decoding
 //! keeps no per-symbol history and stores no compressed byte buffers.
+use codec_dct::SIDE;
 use std::{fmt, ops::Range};
 
 use crate::{Precision, QuantizationTable, tables::BLOCK_LEN};
 
 use super::{
     AdditionalBits, Codeword, Correction,
-    idct::{self, Block, SIDE},
+    idct::{self, Block},
 };
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -55,10 +56,10 @@ pub struct BlockTrace {
 
 impl BlockTrace {
     /// Edge length in native component samples.
-    pub const SIDE: usize = idct::SIDE;
+    pub const SIDE: usize = codec_dct::SIDE;
 
     /// Logical scan index to the input position of the two-dimensional IDCT.
-    pub const SCAN_TO_RASTER: [usize; BLOCK_LEN] = idct::RASTER;
+    pub const SCAN_TO_RASTER: [usize; BLOCK_LEN] = codec_dct::ZIG_ZAG;
 
     /// Quantized levels and the exact dequantized transform input in raster order.
     pub fn transform_input(&self) -> ([i32; BLOCK_LEN], [i32; BLOCK_LEN]) {

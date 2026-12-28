@@ -25,9 +25,18 @@ pub struct QuantiserMatrix {
 }
 
 #[derive(Clone, Copy)]
-enum MatrixKind {
+pub(super) enum MatrixKind {
     Intra,
     NonIntra,
+}
+
+impl MatrixKind {
+    pub(super) fn check(self, index: usize, value: u8) -> VideoResult<u8> {
+        if value == 0 || (index == 0 && matches!(self, Self::Intra) && value != INTRA_DC) {
+            return Err(invalid("quantiser_matrix", value));
+        }
+        Ok(value)
+    }
 }
 
 fn matrix(
@@ -44,15 +53,7 @@ fn matrix(
         let f = QuantiserMatrix::F;
         for (i, v) in coefficient.iter_mut().enumerate() {
             *v = b.scope_indexed(f.entry, i as u32, |b| {
-                b.try_map_bits(f.coefficient, 8, |v| {
-                    let value = v as u8;
-                    if value == 0
-                        || (i == 0 && matches!(kind, MatrixKind::Intra) && value != INTRA_DC)
-                    {
-                        return Err(invalid("quantiser_matrix", value));
-                    }
-                    Ok(value)
-                })
+                b.try_map_bits(f.coefficient, 8, |v| kind.check(i, v as u8))
             })?;
         }
         Ok(Some(Box::new(QuantiserMatrix { coefficient })))

@@ -17,9 +17,9 @@ const BASE_ROWS: u16 = 128;
 /// data partitioning. No context is inferred from the slice bytes.
 #[derive(Debug, Clone, Copy)]
 pub struct NonScalable<'a> {
-    pub(super) coding: &'a PictureCoding,
+    pub(in crate::h262) coding: &'a PictureCoding,
     pub(super) kind: PictureType,
-    pub(super) chroma: ChromaFormat,
+    pub(in crate::h262) chroma: ChromaFormat,
     pub(super) tall: bool,
     columns: u16,
     rows: u16,
