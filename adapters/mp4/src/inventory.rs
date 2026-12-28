@@ -676,9 +676,7 @@ fn extract_audio_properties(
         // Never use AudioSampleEntry rate as a fallback for undecoded AAC, and never treat
         // the version 0 AudioSampleEntry.channel_count (often placeholder 2) as trustworthy.
         let sample_rate = (!is_aac_oti && audio.sample_rate_hz > 0).then_some(audio.sample_rate_hz);
-        let channels = if (audio.version == 2 || audio.is_iso_v1()) && audio.channel_count > 0 {
-            Some(audio.channel_count)
-        } else {
+        let channels = audio.explicit_channel_count().or_else(|| {
             chnl.as_ref().and_then(|layout| {
                 if (layout.stream_structure & 0x01) != 0
                     && layout.defined_layout == Some(0)
@@ -689,7 +687,7 @@ fn extract_audio_properties(
                     None
                 }
             })
-        };
+        });
         return (sample_rate, channels);
     }
     (None, None)

@@ -45,6 +45,8 @@ pub mod targets {
     pub const EAC3_PACKET: InspectTarget = InspectTarget::named("Eac3Packet");
     pub const FLAC_METADATA: InspectTarget = InspectTarget::named("FlacMetadata");
     pub const FLAC_FRAME: InspectTarget = InspectTarget::named("FlacFrame");
+    pub const ALAC_COOKIE: InspectTarget = InspectTarget::named("AlacCookie");
+    pub const ALAC_PACKET: InspectTarget = InspectTarget::named("AlacPacket");
     pub const EC3_SPECIFIC_BOX: InspectTarget = InspectTarget::named("Ec3SpecificBox");
     pub const AC3_FRAME: InspectTarget = InspectTarget::named("Ac3Syncframe");
     pub const AC3_SPECIFIC_BOX: InspectTarget = InspectTarget::named("Ac3SpecificBox");
@@ -122,6 +124,8 @@ pub mod units {
     pub const EAC3_PACKET: SubUnitKind = SubUnitKind::named("Eac3Packet");
     pub const FLAC_METADATA: SubUnitKind = SubUnitKind::named("FlacMetadata");
     pub const FLAC_FRAME: SubUnitKind = SubUnitKind::named("FlacFrame");
+    pub const ALAC_COOKIE: SubUnitKind = SubUnitKind::named("AlacCookie");
+    pub const ALAC_PACKET: SubUnitKind = SubUnitKind::named("AlacPacket");
     pub const EC3_SPECIFIC_BOX: SubUnitKind = SubUnitKind::named("Ec3SpecificBox");
     pub const AC3_FRAME: SubUnitKind = SubUnitKind::named("Ac3Syncframe");
     pub const AC3_SPECIFIC_BOX: SubUnitKind = SubUnitKind::named("Ac3SpecificBox");
@@ -381,6 +385,8 @@ pub(crate) fn profile(video: crate::video::Bindings, target: InspectTarget) -> S
             "eac3_packet",
             "flac_metadata",
             "flac_frame",
+            "alac_cookie",
+            "alac_packet",
         ],
     }
 }

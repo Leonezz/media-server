@@ -623,6 +623,33 @@ impl AudioSampleEntryHeader {
         self.version == 1 && self.quicktime.is_none()
     }
 
+    /// Skip the legacy placeholder count on version zero and QuickTime v1.
+    pub fn explicit_channel_count(&self) -> Option<u16> {
+        ((self.is_iso_v1() || self.version == 2) && self.channel_count > 0)
+            .then_some(self.channel_count)
+    }
+
+    /// The explicit rate overrides the compatibility field. QuickTime v2
+    /// stores a double, so keep fractional Hz for exact codec comparisons.
+    pub fn explicit_sample_rate_hz(&self) -> Option<f64> {
+        if self.has_srat {
+            return Some(f64::from(self.sample_rate_hz));
+        }
+        match &self.quicktime.as_deref()?.extension {
+            QuickTimeExtension::V2 { rate_bits, .. } => Some(self.v2_rate(*rate_bits)),
+            QuickTimeExtension::V1(_) => None,
+        }
+    }
+
+    fn v2_rate(&self, rate_bits: u64) -> f64 {
+        let raw = f64::from_bits(rate_bits);
+        if raw.round() as u32 == self.sample_rate_hz {
+            raw
+        } else {
+            f64::from(self.sample_rate_hz)
+        }
+    }
+
     fn read_srat<C: ByteCursor>(&mut self, c: &mut C) -> Mp4FormatResult<()> {
         if self.quicktime.is_some() || self.has_srat {
             return Err(Mp4FormatError::InvalidField {
@@ -876,12 +903,7 @@ impl WireEncode for AudioSampleEntryHeader {
             }) => {
                 // encode_entry_box emits a compact header.
                 writer.write_u32_be(8 + Self::QT_V2_PAYLOAD_SIZE + extra.len() as u32);
-                let raw = f64::from_bits(*rate_bits);
-                writer.write_f64_be(if raw.round() as u32 == self.sample_rate_hz {
-                    raw
-                } else {
-                    f64::from(self.sample_rate_hz)
-                });
+                writer.write_f64_be(self.v2_rate(*rate_bits));
                 writer.write_u32_be(u32::from(self.channel_count));
                 writer.write_slice(suffix);
                 writer.write_slice(extra);

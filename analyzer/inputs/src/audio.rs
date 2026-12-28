@@ -21,10 +21,12 @@ use codec_opus::{
 use tokio_util::bytes::Bytes;
 use wire_codec::{SyntaxTree, WireDecode, WireFrame, WireInspect, WireInspectWith};
 
+mod alac;
 mod demuxed;
 pub(crate) mod eac3;
 pub(crate) mod elementary;
 mod flac;
+mod lossless;
 pub(crate) mod recorded;
 pub use demuxed::{DemuxedAudio, DemuxedRecord};
 
@@ -99,6 +101,7 @@ fn index_unit(
 pub(crate) enum TraceContext<'a> {
     Packet(PacketLayout),
     Flac(&'a codec_flac::StreamInfo),
+    Alac(&'a codec_alac::SpecificConfig),
 }
 impl Default for TraceContext<'_> {
     fn default() -> Self {
@@ -108,11 +111,13 @@ impl Default for TraceContext<'_> {
 impl<'a> TraceContext<'a> {
     pub fn for_frame(session: &'a crate::AnalysisSession, id: Option<crate::FrameId>) -> Self {
         use crate::MovieInventory;
-        if let Some(config) = id
-            .and_then(|id| session.mp4_description(id))
-            .and_then(|d| d.flac_config())
-        {
-            return Self::Flac(config.stream_info());
+        if let Some(description) = id.and_then(|id| session.mp4_description(id)) {
+            if let Some(config) = description.flac_config() {
+                return Self::Flac(config.stream_info());
+            }
+            if let Some(config) = description.alac_config() {
+                return Self::Alac(config.specific());
+            }
         }
         Self::Packet(PacketLayout::for_frame(session, id))
     }
@@ -207,7 +212,7 @@ const RAW_DATA_BLOCK: Syntax = Syntax {
             (report.tree, report.parsed.err().map(|e| e.to_string()))
         }
         TraceContext::Packet(_) => trace::<RawDataBlockUnit>(bytes, context),
-        TraceContext::Flac(_) => (
+        TraceContext::Flac(_) | TraceContext::Alac(_) => (
             SyntaxTree::default(),
             Some("AAC block requires an AAC layout".into()),
         ),
@@ -610,6 +615,7 @@ fn fixed(providers: &mut TrackAnalyzers, binding: &Binding) {
 pub(crate) static BUILTINS: &[Binding] = &[
     eac3::BINDING,
     flac::BINDING,
+    alac::BINDING,
     Binding {
         codec: AAC,
         independent: None,

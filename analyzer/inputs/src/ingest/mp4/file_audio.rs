@@ -1,8 +1,8 @@
 //! MP4-only audio. The sample clock locates a packet, the codec determines
 //! its PCM extent, and only the presentation edit may shorten that extent.
 use super::{
-    Captured, Configuration, FlacConfig, FlacSample, Mp4AudioSamples, Mp4Record, Track,
-    intersect_samples, inventory, span_in, to_pcm,
+    AlacConfig, AlacSampleError, Captured, Configuration, FlacConfig, FlacSample, Mp4AudioSamples,
+    Mp4Record, Track, intersect_samples, inventory, span_in, to_pcm,
 };
 use crate::{
     AnalyzerError, AnalyzerResult, ByteSource, CodecKind, FrameId, FrameKind, codecs,
@@ -17,18 +17,21 @@ use yams_diagnostics::ResultExt;
 pub(super) enum FileAudio {
     Eac3(Arc<Eac3Config>),
     Flac(Arc<FlacConfig>),
+    Alac(Arc<AlacConfig>),
 }
 impl FileAudio {
     pub(super) fn sample_rate(&self) -> u32 {
         match self {
             Self::Eac3(c) => c.streams()[0].sample_rate(),
             Self::Flac(c) => c.format().sample_rate().get(),
+            Self::Alac(c) => c.specific().sample_rate.get(),
         }
     }
     pub(super) fn channels(&self) -> u16 {
         match self {
             Self::Eac3(c) => c.streams()[0].channels().into(),
             Self::Flac(c) => c.format().channels().into(),
+            Self::Alac(c) => c.specific().num_channels.get().into(),
         }
     }
 
@@ -36,22 +39,31 @@ impl FileAudio {
         match self {
             Self::Eac3(_) => codecs::EAC3,
             Self::Flac(_) => codecs::FLAC,
+            Self::Alac(_) => codecs::ALAC,
         }
     }
 }
 
 enum Packet {
-    Eac3 { samples: u32, blocks: u8 },
+    Eac3 {
+        samples: u32,
+        blocks: u8,
+    },
     Flac(FlacSample),
+    Alac {
+        samples: u32,
+        exceeded_limit: Option<u32>,
+    },
+    UnsupportedAlac(AlacSampleError),
     UnconfirmedFlac,
 }
 
 impl Packet {
     fn samples(&self) -> Option<u64> {
         match self {
-            Self::Eac3 { samples, .. } => Some(u64::from(*samples)),
+            Self::Eac3 { samples, .. } | Self::Alac { samples, .. } => Some(u64::from(*samples)),
             Self::Flac(frame) => Some(frame.count()),
-            Self::UnconfirmedFlac => None,
+            Self::UnconfirmedFlac | Self::UnsupportedAlac(_) => None,
         }
     }
 
@@ -67,12 +79,32 @@ impl Packet {
                     "Track {track_id}, {blocks} blocks in an E-AC-3 sample, expected {GROUP_BLOCKS}"
                 ),
             )),
-            Self::Flac(_) if record.sync.is_some_and(|s| !s.is_sync) => Some((
-                "MP4_SYNC_CONFLICT",
+            Self::UnsupportedAlac(e) => Some((
+                "MP4_UNSUPPORTED_ALAC_SAMPLE",
+                format!("Track {track_id}, byte {offset}. {}", inventory::reason(e)),
+            )),
+            Self::Alac {
+                exceeded_limit: Some(limit),
+                ..
+            } => Some((
+                "MP4_ALAC_MAX_FRAME_BYTES",
                 format!(
-                    "Track {track_id}, independently decodable FLAC sample at {offset} marked non-sync"
+                    "Track {track_id}, ALAC packet at {offset} exceeds the declared maximum of {limit} bytes"
                 ),
             )),
+            Self::Flac(_) | Self::Alac { .. } if record.sync.is_some_and(|s| !s.is_sync) => {
+                let codec = if matches!(self, Self::Flac(_)) {
+                    "FLAC"
+                } else {
+                    "ALAC"
+                };
+                Some((
+                    "MP4_SYNC_CONFLICT",
+                    format!(
+                        "Track {track_id}, independently decodable {codec} sample at {offset} marked non-sync"
+                    ),
+                ))
+            }
             Self::UnconfirmedFlac => Some((
                 "MP4_FLAC_BOUNDARY_UNKNOWN",
                 format!(
@@ -184,6 +216,18 @@ impl Track {
                 .check(sample.raw.clone(), c, clock)
                 .map(|p| p.map_or(Packet::UnconfirmedFlac, Packet::Flac))
                 .map_err(|e| inventory::reason(&e)),
+            FileAudio::Alac(c) => match c.packet(sample.raw.clone(), clock) {
+                Ok((p, _)) => Ok(Packet::Alac {
+                    samples: p.samples_per_channel(),
+                    exceeded_limit: c
+                        .specific()
+                        .max_frame_bytes
+                        .filter(|_| p.exceeds_max_frame_bytes())
+                        .map(|n| n.get()),
+                }),
+                Err(e) if e.is_unsupported() => Ok(Packet::UnsupportedAlac(e)),
+                Err(e) => Err(inventory::reason(&e)),
+            },
         };
         let diagnostic = match &checked {
             Ok(p) => {
@@ -209,8 +253,24 @@ impl Track {
             }
         };
         let id = self.index_record(draft, record, sample);
-        if let Ok(Packet::Flac(frame)) = checked {
-            draft.container_configs.mp4.flac_samples.insert(id, frame);
+        match checked {
+            Ok(Packet::Flac(frame)) => {
+                draft.container_configs.mp4.flac_samples.insert(id, frame);
+            }
+            Ok(Packet::UnsupportedAlac(error)) => {
+                if let Some(info) = &mut draft.tracks[self.id.0 as usize].container_info {
+                    info.capabilities.preview_compatible = false;
+                    info.capabilities.reason.get_or_insert_with(|| {
+                        crate::TrackCapabilityReason::PreviewLimit(
+                            analyzer_core::model::PreviewLimit::new(
+                                analyzer_core::Key::literal("unsupported_alac_sample"),
+                                inventory::reason(&error),
+                            ),
+                        )
+                    });
+                }
+            }
+            _ => {}
         }
         if let Some((code, detail)) = diagnostic {
             inventory::issue(draft, packet, Some(id), code, detail);

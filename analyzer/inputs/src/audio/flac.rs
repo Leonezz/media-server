@@ -1,11 +1,7 @@
 //! A FLAC frame can inherit precision from STREAMINFO. Inspection always
 //! uses the declaration belonging to the selected frame, even after a seek.
 use super::*;
-use crate::{MovieInventory, ingest::presentation::Producers};
-use analyzer_core::{
-    AnalysisSession, AnalyzerResult, AudioAnalyzer, AudioProperties, AudioTiming, RecordContext,
-    presentation::PresentationIndex,
-};
+use analyzer_core::AudioProperties;
 use codec_flac::{Frame, Metadata};
 use yams_diagnostics::DiagnosticReport;
 
@@ -20,9 +16,26 @@ pub(super) const BINDING: Binding = Binding {
     independent: None,
     demuxed: None,
     install: |providers, binding| {
-        providers
-            .register_audio(binding.id(), Flac::default())
-            .expect("unique FLAC provider");
+        lossless::install(
+            providers,
+            binding,
+            const {
+                &[ViewDescriptor {
+                    key: Key::literal("flac-clock"),
+                    title: "FLAC block sizes and sample clock",
+                    kind: ViewKind::AudioTiming,
+                }]
+            },
+            |desc| {
+                let config = desc.flac_config()?;
+                Some(AudioProperties {
+                    programs: Vec::new(),
+                    sample_rate: Some(config.format().sample_rate().get()),
+                    channels: Some(config.format().channels().into()),
+                    bit_rate: None,
+                })
+            },
+        )
     },
     limit: |_| None,
 };
@@ -84,46 +97,3 @@ const FRAME: Syntax = Syntax {
         )
     },
 };
-
-#[derive(Default, Clone, Debug)]
-struct Flac {
-    configs: Producers,
-}
-impl AudioAnalyzer for Flac {
-    fn properties(
-        &self,
-        s: &AnalysisSession,
-        frame: &crate::MediaFrame,
-    ) -> Option<AudioProperties> {
-        if frame.is_corrupted || frame.kind != FrameKind::Audio {
-            return None;
-        }
-        let config = s.mp4_description(frame.id)?.flac_config()?;
-        Some(AudioProperties {
-            programs: Vec::new(),
-            sample_rate: Some(config.format().sample_rate().get()),
-            channels: Some(config.format().channels().into()),
-            bit_rate: None,
-        })
-    }
-    fn views(&self) -> &'static [ViewDescriptor] {
-        const {
-            &[ViewDescriptor {
-                key: Key::literal("flac-clock"),
-                title: "FLAC block sizes and sample clock",
-                kind: ViewKind::AudioTiming,
-            }]
-        }
-    }
-    fn observe(
-        &mut self,
-        record: RecordContext<'_>,
-        graph: &mut PresentationIndex,
-    ) -> AnalyzerResult<bool> {
-        self.configs.record(graph, record)?;
-        Ok(record.frame.kind == FrameKind::Config)
-    }
-    fn duration_us(&self, timing: AudioTiming<'_>) -> Option<u64> {
-        timing.fallback_us
-    }
-}
