@@ -27,4 +27,6 @@ objc2-core-video = { workspace = true, features = ["std", "CVBase", "CVBuffer", 
 objc2-video-toolbox = { workspace = true, features = ["std", "VTDecompressionProperties", "VTDecompressionSession", "VTErrors", "VTSession", "VTUtilities", "objc2-core-media", "objc2-core-video"] }
 
 [target.'cfg(target_os = "macos")'.dev-dependencies]
+analyzer-decode.workspace = true
 analyzer-inputs.workspace = true
+tempfile.workspace = true

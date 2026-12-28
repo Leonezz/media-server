@@ -46,6 +46,7 @@ impl Drop for Decoder {
 
 impl Decoder {
     pub fn open(request: &Request<'_>) -> Result<Self, Failure> {
+        let pixel = surface::Output::from(request.required_output()).formats()?;
         if &request.format() == b"vp09" {
             static REGISTER: Once = Once::new();
             // SAFETY: VP9 is a public CoreMedia codec identifier.
@@ -66,7 +67,6 @@ impl Decoder {
                 &[kVTVideoDecoderSpecification_RequireHardwareAcceleratedVideoDecoder],
                 &[CFBoolean::new(true)],
             );
-            let pixel = surface::Output::from(request.required_output()).formats();
             let surface = CFDictionary::<CFString, CFType>::empty();
             let attrs = CFDictionary::<CFString, CFType>::from_slices(
                 &[

@@ -899,6 +899,14 @@ fn active_mp4_parameters_follow_the_picture_without_rewriting_the_source() {
             assert_eq!(config.payload_range.is_empty(), index >= 2);
             let request = Request::for_active_parameters(&session, id).unwrap();
             assert_eq!(&request.format(), tag);
+            assert_eq!(
+                request.required_output(),
+                RequiredOutput::CodedYuv {
+                    size: if index < 4 { [96, 64] } else { [128, 80] },
+                    sampling: analyzer_playback::PlaneLayout::Yuv420,
+                    depth: if tag == b"avc3" { 8 } else { 10 },
+                }
+            );
             let Description::Parameters(active) = request.description() else {
                 panic!("expected active parameter sets");
             };

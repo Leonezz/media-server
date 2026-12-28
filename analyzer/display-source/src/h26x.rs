@@ -14,7 +14,7 @@ use codec_h264::{
 use codec_hevc::params::HevcChromaFormatIdc;
 use wire_codec::WireEncode;
 
-use crate::{Request, description::MAX_ENTRY, valid_size};
+use crate::{Request, RequiredOutput, description::MAX_ENTRY, valid_size};
 
 mod fields;
 
@@ -252,7 +252,9 @@ impl ActiveParameters {
 struct Picture {
     size: [u32; 2],
     independent: bool,
-    planar: Option<(PlaneLayout, u8, FrameScan)>,
+    // Sampling is still known when the scan cannot be replayed (e.g. MBAFF).
+    components: Option<(PlaneLayout, u8)>,
+    scan: Option<FrameScan>,
     profile: H26xProfile,
 }
 
@@ -284,11 +286,17 @@ impl Picture {
                             sps.constraint_set5_flag,
                         ],
                     },
-                    planar: avc_scan(picture, sps)
-                        .filter(|_| {
-                            luma == chroma && sps.get_chroma_format_idc().map_or(1, u8::from) == 1
-                        })
-                        .map(|scan| (PlaneLayout::Yuv420, depth, scan)),
+                    components: match sps
+                        .get_chroma_format_idc()
+                        .unwrap_or(ChromaFormatIdc::Chroma420)
+                    {
+                        _ if luma != chroma || sps.separate_colour_planes() => None,
+                        ChromaFormatIdc::Chroma420 => Some((PlaneLayout::Yuv420, depth)),
+                        ChromaFormatIdc::Chroma422 => Some((PlaneLayout::Yuv422, depth)),
+                        ChromaFormatIdc::Chroma444 => Some((PlaneLayout::Yuv444, depth)),
+                        ChromaFormatIdc::Monochrome => None,
+                    },
+                    scan: avc_scan(picture, sps),
                 })
             }
             codecs::HEVC_ID => {
@@ -300,20 +308,36 @@ impl Picture {
                     size: [sps.cropped_width(), sps.cropped_height()],
                     independent: decode_start == Some(id),
                     profile: H26xProfile::Hevc(sps.profile_tier_level.general),
-                    planar: match sps.chroma_format_idc {
+                    components: match sps.chroma_format_idc {
                         HevcChromaFormatIdc::Chroma420 => Some(PlaneLayout::Yuv420),
+                        HevcChromaFormatIdc::Chroma422 => Some(PlaneLayout::Yuv422),
                         HevcChromaFormatIdc::Chroma444 if !sps.separate_colour_plane_flag => {
                             Some(PlaneLayout::Yuv444)
                         }
                         _ => None,
                     }
                     .filter(|_| sps.bit_depth_luma == sps.bit_depth_chroma)
-                    .map(|sampling| (sampling, sps.bit_depth_luma.get(), FrameScan::Progressive)),
+                    .map(|sampling| (sampling, sps.bit_depth_luma.get())),
+                    scan: Some(FrameScan::Progressive),
                 })
             }
             _ => None,
         }
     }
+}
+
+/// A sample entry may be stale for avc3/hev1. Bind the output to the
+/// actual slice even when the original codec record cannot initialize it.
+pub(super) fn yuv_output(session: &AnalysisSession, id: FrameId) -> Option<RequiredOutput> {
+    let picture = Picture::at(session, id)?;
+    let (sampling, depth) = picture.components?;
+    let [w, h] = picture.size;
+    let size = [u16::try_from(w).ok()?, u16::try_from(h).ok()?];
+    valid_size(size[0].into(), size[1].into()).then_some(RequiredOutput::CodedYuv {
+        size,
+        sampling,
+        depth,
+    })
 }
 
 /// For a single small independent picture, opening a new hardware session
@@ -339,7 +363,8 @@ impl H26xLayout {
         Picture::at(session, id).is_some_and(|p| {
             p.size == self.size
                 && p.profile == self.profile
-                && p.planar == Some((self.sampling, self.depth, self.scan))
+                && p.components == Some((self.sampling, self.depth))
+                && p.scan == Some(self.scan)
         })
     }
 }
@@ -350,15 +375,17 @@ impl Request<'_> {
     pub fn h26x_layout(&self) -> Option<H26xLayout> {
         // This accessor promises the original codec record. An in-band
         // request can be newer than that record even with the same binding.
-        if matches!(self.description(), crate::Description::Parameters(_)) {
+        if !matches!(self.required_output(), RequiredOutput::CodedYuv { .. })
+            || matches!(self.description(), crate::Description::Parameters(_))
+        {
             return None;
         }
         let config = self.session.frame(self.key.binding.configuration?)?;
         let initialization = self.session.sample_bytes(config, MAX_ENTRY).ok()?;
         let picture = Picture::at(self.session, self.target)?;
-        let [w, h] = picture.size;
-        let (sampling, depth, scan) = picture.planar?;
-        if initialization.is_empty() || !valid_size(w.try_into().ok()?, h.try_into().ok()?) {
+        let (sampling, depth) = picture.components?;
+        let scan = picture.scan?;
+        if initialization.is_empty() {
             return None;
         }
         Some(H26xLayout {
@@ -380,19 +407,18 @@ mod tests {
 
     #[test]
     fn replay_checks_each_active_sequence_before_submitting_the_preroll() {
-        for (data, frame, depth_420) in [
+        for (data, frame, sampling) in [
             (
                 include_bytes!("../../../codec/h264/tests/fixtures/paff-frame-cabac.264")
                     .as_slice(),
                 true,
-                Some(8),
+                Some((PlaneLayout::Yuv420, 8)),
             ),
             (
                 include_bytes!("../../../codec/h264/tests/fixtures/paff-frame-cavlc.264")
                     .as_slice(),
-                // This is a complete 10-bit 4:2:2 frame. Only the 4:2:0 path declines it.
                 true,
-                None,
+                Some((PlaneLayout::Yuv422, 10)),
             ),
             (
                 include_bytes!("../../../codec/h264/tests/fixtures/mbaff-skip-cabac.264")
@@ -418,9 +444,12 @@ mod tests {
                 assert!(!picture.field_pair());
                 let shape = Picture::at(&session, f.id).unwrap();
                 assert_eq!(
-                    shape.planar,
-                    depth_420.map(|d| (PlaneLayout::Yuv420, d, FrameScan::AvcFrameInFieldSequence))
+                    shape.scan,
+                    frame.then_some(FrameScan::AvcFrameInFieldSequence)
                 );
+                if let Some(sampling) = sampling {
+                    assert_eq!(shape.components, Some(sampling));
+                }
                 assert_eq!(check_avc_frame(&session, picture).is_some(), frame);
                 count += 1;
             }
@@ -431,22 +460,22 @@ mod tests {
     #[test]
     fn hevc_replay_checks_the_active_chroma_grid_and_depth_on_every_picture() {
         use analyzer_core::ByteSource;
-        for (input, depth) in [
+        for (input, components) in [
             (
                 include_bytes!("../../../codec/hevc/tests/fixtures/444-8.h265").as_slice(),
-                Some(8),
+                Some((PlaneLayout::Yuv444, 8)),
             ),
             (
                 include_bytes!("../../../codec/hevc/tests/fixtures/444-10.h265").as_slice(),
-                Some(10),
+                Some((PlaneLayout::Yuv444, 10)),
             ),
             (
                 include_bytes!("../../../codec/hevc/tests/fixtures/444-12.h265").as_slice(),
-                Some(12),
+                Some((PlaneLayout::Yuv444, 12)),
             ),
             (
                 include_bytes!("../../../codec/hevc/tests/fixtures/422-12.h265").as_slice(),
-                None,
+                Some((PlaneLayout::Yuv422, 12)),
             ),
             (
                 include_bytes!("../../../codec/hevc/tests/fixtures/mono10.h265").as_slice(),
@@ -464,16 +493,14 @@ mod tests {
                 .filter(|f| matches!(f.kind, FrameKind::VideoKey | FrameKind::VideoDelta))
             {
                 let picture = Picture::at(&session, f.id).unwrap();
-                assert_eq!(
-                    picture.planar,
-                    depth.map(|d| (PlaneLayout::Yuv444, d, FrameScan::Progressive))
-                );
+                assert_eq!(picture.components, components);
+                assert_eq!(picture.scan, Some(FrameScan::Progressive));
                 count += 1;
-                if let Some(depth) = depth {
+                if let Some((sampling, depth)) = components {
                     let mut layout = H26xLayout {
                         initialization: Bytes::new(),
                         size: picture.size,
-                        sampling: PlaneLayout::Yuv444,
+                        sampling,
                         depth,
                         profile: picture.profile,
                         scan: FrameScan::Progressive,
@@ -481,7 +508,7 @@ mod tests {
                     assert!(layout.matches_picture(&session, f.id));
                     layout.sampling = PlaneLayout::Yuv420;
                     assert!(!layout.matches_picture(&session, f.id));
-                    layout.sampling = PlaneLayout::Yuv444;
+                    layout.sampling = sampling;
                     layout.depth = if depth == 8 { 10 } else { 8 };
                     assert!(!layout.matches_picture(&session, f.id));
                 }
@@ -505,7 +532,7 @@ mod tests {
                 .unwrap()
                 .id;
             let parameters = ActiveParameters::resolve(&session, id).unwrap();
-            let layout = Picture::at(&session, id).unwrap().planar;
+            let layout = Picture::at(&session, id).unwrap().components;
             assert!(layout.is_some());
 
             // Only indexed metadata is available. In particular, a prefetch
@@ -513,7 +540,7 @@ mod tests {
             session.source = ByteSource::from_bytes("absent", Bytes::new());
             let picture = session.picture_references(id).unwrap();
             assert!(check_avc_frame(&session, picture).is_some());
-            assert_eq!(Picture::at(&session, id).unwrap().planar, layout);
+            assert_eq!(Picture::at(&session, id).unwrap().components, layout);
             assert!(parameters.covers(&session, id));
             assert!(ActiveParameters::resolve(&session, id).is_some());
         }

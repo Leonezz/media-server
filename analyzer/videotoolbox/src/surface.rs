@@ -8,7 +8,9 @@ use objc2_core_video::{
 };
 use objc2_metal::MTLPixelFormat;
 
-use analyzer_playback::{ColorConversion, DisplayMapping, display::DisplayBounds};
+use analyzer_playback::{
+    ColorConversion, DisplayMapping, display::DisplayBounds, reconstruction::Component,
+};
 
 use analyzer_display_source::{RequiredOutput, valid_size};
 
@@ -38,8 +40,8 @@ impl Format {
     }
 }
 
-// Offer every representation we can actually map, so VideoToolbox can
-// choose the bit depth, range and subsampling native to the stream.
+// Bi-planar formats supported by the Metal converter. A hardware decoder
+// may accept a lower-precision request and silently convert to that format.
 const FORMATS: [Format; 12] = [
     Format::new(b"420v", 8, false, [1, 1]),
     Format::new(b"420f", 8, true, [1, 1]),
@@ -69,7 +71,7 @@ impl From<RequiredOutput> for Output {
 impl Output {
     fn exact(self) -> Option<(Format, [u16; 2])> {
         Some(match self.0 {
-            RequiredOutput::Native => return None,
+            RequiredOutput::Native | RequiredOutput::CodedYuv { .. } => return None,
             RequiredOutput::Gbr8(size) => (Format::F444, size),
             RequiredOutput::Yuv422(size) => (Format::X422, size),
             RequiredOutput::Yuv444(size) => (Format::SV44, size),
@@ -77,25 +79,55 @@ impl Output {
         })
     }
 
-    pub fn formats(self) -> CFRetained<CFArray<CFNumber>> {
-        let number = |format: Format| CFNumber::new_i32(format.code as i32);
-        match self.exact() {
-            None => CFArray::from_retained_objects(&FORMATS.map(number)),
-            Some((format, _)) => CFArray::from_retained_objects(&[number(format)]),
+    // Use one candidate set for both the session attributes and the
+    // callback. A successful session alone cannot prove the output layout.
+    fn candidates(self) -> impl Iterator<Item = Format> {
+        let exact = self.exact().map(|(format, _)| format);
+        exact
+            .into_iter()
+            .chain(FORMATS.into_iter().filter(move |format| {
+                match self.0 {
+                    RequiredOutput::Native => true,
+                    RequiredOutput::CodedYuv {
+                        sampling, depth, ..
+                    } => {
+                        format.depth == u32::from(depth)
+                            && sampling
+                                .sampling(Component::Cb)
+                                .is_some_and(|(x, y)| format.shift == [u32::from(x), u32::from(y)])
+                    }
+                    _ => false,
+                }
+            }))
+    }
+
+    pub fn supported(self) -> bool {
+        self.candidates().next().is_some()
+    }
+
+    pub fn formats(self) -> Result<CFRetained<CFArray<CFNumber>>, Failure> {
+        let numbers: Vec<_> = self
+            .candidates()
+            .map(|format| CFNumber::new_i32(format.code as i32))
+            .collect();
+        if numbers.is_empty() {
+            return Err(Failure::UnsupportedOutput);
         }
+        Ok(CFArray::from_retained_objects(&numbers))
     }
 
     pub fn accepts_size(self, width: i32, height: i32) -> bool {
-        self.exact()
-            .is_none_or(|(_, size)| size.map(i32::from) == [width, height])
+        let size = match self.0 {
+            RequiredOutput::CodedYuv { size, .. } => Some(size),
+            _ => self.exact().map(|(_, size)| size),
+        };
+        size.is_none_or(|s| s.map(i32::from) == [width, height])
     }
 
     fn resolve(self, code: u32) -> Result<Format, Failure> {
-        match self.exact() {
-            None => FORMATS.into_iter().find(|f| f.code == code),
-            Some((format, _)) => (format.code == code).then_some(format),
-        }
-        .ok_or(Failure::PixelFormat)
+        self.candidates()
+            .find(|f| f.code == code)
+            .ok_or(Failure::PixelFormat)
     }
 }
 
@@ -282,6 +314,76 @@ mod tests {
         let full = program(b"420f", (33, 25), VideoColor::default()).unwrap();
         assert_eq!(full.chroma, [403, 48, 120, 475]);
         assert_eq!(full.input[2], 1);
+    }
+
+    #[test]
+    fn coded_yuv_requires_the_same_grid_and_depth_before_and_after_decode() {
+        use analyzer_playback::PlaneLayout::*;
+        for (sampling, depth, codes) in [
+            (Yuv420, 8, [*b"420v", *b"420f"]),
+            (Yuv420, 10, [*b"x420", *b"xf20"]),
+            (Yuv422, 8, [*b"422v", *b"422f"]),
+            (Yuv422, 10, [*b"x422", *b"xf22"]),
+            (Yuv444, 8, [*b"444v", *b"444f"]),
+            (Yuv444, 10, [*b"x444", *b"xf44"]),
+        ] {
+            let out = Output(RequiredOutput::CodedYuv {
+                size: [65, 49],
+                sampling,
+                depth,
+            });
+            assert!(out.accepts_size(65, 49));
+            assert!(!out.accepts_size(66, 49));
+            assert_eq!(out.candidates().count(), codes.len());
+            for f in FORMATS {
+                assert_eq!(
+                    out.resolve(f.code).is_ok(),
+                    codes.contains(&f.code.to_be_bytes())
+                );
+            }
+            for code in codes {
+                let f = out.resolve(u32::from_be_bytes(code)).unwrap();
+                let color =
+                    ColorConversion::new(VideoColor::new(1, 1, 1, f.full), DefaultMatrix::Bt709);
+                let uv = sampling.dimensions(Component::Cb, (65, 49)).unwrap();
+                let uv = (uv.0 as usize, uv.1 as usize);
+                assert!(
+                    Surface::checked(
+                        out,
+                        f.code,
+                        (65, 49),
+                        &[(65, 49), uv],
+                        color,
+                        DisplayBounds::new(65, 49)
+                    )
+                    .is_ok()
+                );
+                assert!(matches!(
+                    Surface::checked(
+                        out,
+                        f.code,
+                        (65, 49),
+                        &[(65, 49), (uv.0 - 1, uv.1)],
+                        color,
+                        DisplayBounds::new(65, 49)
+                    ),
+                    Err(Failure::Dimensions)
+                ));
+            }
+            let unsupported = Output(RequiredOutput::CodedYuv {
+                size: [65, 49],
+                sampling,
+                depth: 12,
+            });
+            assert!(matches!(
+                unsupported.formats(),
+                Err(Failure::UnsupportedOutput)
+            ));
+            assert!(matches!(
+                unsupported.resolve(u32::from_be_bytes(*b"x444")),
+                Err(Failure::PixelFormat)
+            ));
+        }
     }
 
     #[test]
