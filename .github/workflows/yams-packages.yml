@@ -186,6 +186,7 @@ jobs:
               mkdir "$stage/$name/config"
               install -m 644 config/config.example.ini "$stage/$name/config/"
             elif [[ "$bin" == yams-probe ]]; then
+              install -m 644 third_party/oxideav-h266/LICENSE "$stage/$name/LICENSE.oxideav-h266"
               install -m 644 third_party/rav2d/LICENSE "$stage/$name/LICENSE.rav2d"
               install -m 644 third_party/rav2d/LICENSE.dav2d "$stage/$name/LICENSE.dav2d"
             fi

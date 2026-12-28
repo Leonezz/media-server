@@ -3015,6 +3015,36 @@ fn intra_tile_edges_filter_samples_without_splitting_the_coding_units() {
     );
 }
 
+// MaxTsSize changes the CABAC grammar even for a zero skip flag.
+// Compare against a MaxTsSize=16 encode, and check the entire reference
+// chain without a suffix hash which could otherwise mask a bad decode.
+fn compare_tiled_skip(stream: &[u8], expected: &[Picture]) {
+    let full = alongside(stream, BUDGET);
+    assert_eq!(full.len(), expected.len());
+    assert_eq!(trace_digest(&full, true), trace_digest(expected, true));
+    let bare = without_suffix_sei_from(stream, 0);
+    assert_eq!(
+        bare[0]
+            .config()
+            .sequence()
+            .sps_log2_transform_skip_max_size_minus2,
+        Some(3)
+    );
+    assert_eq!(bare.len(), full.len());
+    for mut decoder in [
+        Decoder::default(),
+        Decoder::with_block_maps(0),
+        Decoder::with_block_maps(BUDGET),
+    ] {
+        for ((au, actual), reference) in bare.iter().zip(&full).zip(expected) {
+            same_picture(reference, actual);
+            let pic = decoder.decode(au).unwrap().unwrap();
+            assert!(pic.hash_checks().next().is_none());
+            assert_eq!(native_sha256(&pic), native_sha256(actual));
+        }
+    }
+}
+
 #[test]
 fn tiled_intra_skip_syntax_depends_on_the_transform_limit() {
     // The first 64x64 CU codes Y residuals in its 32x32 TUs. VTM
@@ -3034,26 +3064,10 @@ fn tiled_intra_skip_syntax_depends_on_the_transform_limit() {
             "46f95bc68d3a0fa83a9d38db0662321320da0ec4880319ab77e29e2af252558d",
         ),
     ] {
-        let first = &assemble(supported)[0];
         let pictures = alongside(supported, BUDGET);
         assert_eq!(trace_digest(&pictures, true), trace);
         assert_eq!(native_sha256(&pictures[0]), pixels);
-        for frames in [assemble(stream), without_suffix_sei_from(stream, 0)] {
-            for mut decoder in [
-                Decoder::default(),
-                Decoder::with_block_maps(0),
-                Decoder::with_block_maps(BUDGET),
-            ] {
-                assert!(matches!(
-                    decoder.decode(&frames[0]),
-                    Err(DecodeError::Unsupported("tiled luma transform skip syntax"))
-                ));
-                same_picture(
-                    &pictures[0],
-                    &decoder.decode_without_block_map(first).unwrap().unwrap(),
-                );
-            }
-        }
+        compare_tiled_skip(stream, &pictures);
     }
 }
 
@@ -4098,66 +4112,15 @@ fn transform_skip_presence_depends_on_the_coded_luma_tu() {
 }
 
 #[test]
-fn omitted_tiled_luma_flag_cannot_commit_a_picture_even_without_a_hash() {
-    // Both streams reconstruct byte-identically to vtm-tb32-luma
-    // in VTM. At MaxTsSize=32 the Y flag at (96,64) must be read,
-    // even though its value is zero. The no-filter variant exhausts
-    // CABAC before the backend can return the affected CU.
-    for (stream, early) in [
-        (include_bytes!("../vtm-tb32-ts32.vvc").as_slice(), false),
-        (
-            include_bytes!("../vtm-tb32-ts32-no-filters.vvc").as_slice(),
-            true,
-        ),
+fn inter_luma_skip_is_read_for_the_last_coded_transform() {
+    // VTM codes the Y flag only at (96,64) in POC 1, with and
+    // without the deblocking filter. Both pictures feed POC 2.
+    let expected = alongside(include_bytes!("../vtm-tb32-luma.vvc"), BUDGET);
+    for stream in [
+        include_bytes!("../vtm-tb32-ts32.vvc").as_slice(),
+        include_bytes!("../vtm-tb32-ts32-no-filters.vvc").as_slice(),
     ] {
-        for frames in [assemble(stream), without_suffix_sei_from(stream, 0)] {
-            assert_eq!(
-                frames[0]
-                    .config()
-                    .sequence()
-                    .sps_log2_transform_skip_max_size_minus2,
-                Some(3)
-            );
-            for mut decoder in [
-                Decoder::default(),
-                Decoder::with_block_maps(0),
-                Decoder::with_block_maps(BUDGET),
-            ] {
-                let first = decoder
-                    .decode_without_block_map(&frames[0])
-                    .unwrap()
-                    .unwrap();
-                assert_eq!(
-                    native_sha256(&first),
-                    "5068e267d545c8c5a9f0e570d309d7b7644fdc14d73ebfdc6ce6b46a02254ce0"
-                );
-                let err = decoder.decode(&frames[1]).err().unwrap();
-                if early {
-                    let DecodeError::Backend(cause) = err else {
-                        panic!("expected the original CABAC failure")
-                    };
-                    assert_eq!(
-                        cause.to_string(),
-                        "VVC CABAC subset 0 at slice data RBSP byte 0, local CTU row 1"
-                    );
-                    assert!(matches!(
-                        cause.source().unwrap().downcast_ref::<DecodeError>(),
-                        Some(DecodeError::Backend(_))
-                    ));
-                } else {
-                    assert!(matches!(
-                        err,
-                        DecodeError::Unsupported("tiled luma transform skip syntax")
-                    ));
-                }
-                assert!(matches!(
-                    decoder.decode(&frames[2]),
-                    Err(DecodeError::MissingReference)
-                ));
-                let fresh = decoder.decode(&frames[0]).unwrap().unwrap();
-                same_picture(&first, &fresh);
-            }
-        }
+        compare_tiled_skip(stream, &expected);
     }
 }
 
@@ -4314,7 +4277,7 @@ fn dual_chroma_offsets_and_transform_skip_follow_the_first_coded_tu() {
 }
 
 #[test]
-fn dual_luma_cannot_skip_an_actual_transform_flag_in_the_fourth_tu() {
+fn dual_luma_reads_the_transform_flag_in_the_fourth_tu() {
     // VTM produces identical YUV for these two streams. Only the
     // second one signals a zero Y transform_skip_flag at (32,32).
     let valid = include_bytes!("../vtm-dual-tb32-luma.vvc");
@@ -4330,28 +4293,14 @@ fn dual_luma_cannot_skip_an_actual_transform_flag_in_the_fourth_tu() {
         ],
     );
     let stream = include_bytes!("../vtm-dual-tb32-ts32.vvc");
-    let first = &assemble(valid)[0];
-    for frames in [assemble(stream), without_suffix_sei_from(stream, 0)] {
-        assert_eq!(
-            frames[0].config().sequence().sps_qtbtt_dual_tree_intra_flag,
-            Some(true)
-        );
-        for mut decoder in [
-            Decoder::default(),
-            Decoder::with_block_maps(1),
-            Decoder::with_block_maps(BUDGET),
-        ] {
-            assert!(matches!(
-                decoder.decode(&frames[0]),
-                Err(DecodeError::Unsupported("tiled luma transform skip syntax"))
-            ));
-            assert!(matches!(
-                decoder.decode_without_block_map(&frames[1]),
-                Err(DecodeError::MissingReference)
-            ));
-            same_picture(&good[0], &decoder.decode(first).unwrap().unwrap());
-        }
-    }
+    assert_eq!(
+        assemble(stream)[0]
+            .config()
+            .sequence()
+            .sps_qtbtt_dual_tree_intra_flag,
+        Some(true)
+    );
+    compare_tiled_skip(stream, &good);
 }
 
 fn flip_row_control(

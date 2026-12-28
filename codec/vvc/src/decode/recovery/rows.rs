@@ -543,17 +543,6 @@ impl<'a, 's> Reader<'a, 's> {
                 .decode(&mut info, &mut residual, &self.neighbours.leaf(cu))
                 .map_err(backend)?;
         }
-        // §7.3.11.10. The tiled reader in 0.0.14 omits the luma
-        // transform_skip_flag even when MaxTsSize == MaxTbSizeY == 32.
-        // The first affected Y CBF precedes that bin. Its TU persists
-        // in inter_tus on success, even if later CBFs were misread.
-        // On failure propagate the original CABAC error above.
-        if tools.transform_skip_enabled
-            && tools.max_ts_size >= tools.max_tb_size_y
-            && residual.inter_tus.iter().any(|tu| tu.tu_y_coded)
-        {
-            return Err(DecodeError::Unsupported("tiled luma transform skip syntax"));
-        }
         if let Some(qp) = &mut self.qp {
             qp.commit(&mut info)?;
         }

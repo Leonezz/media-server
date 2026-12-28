@@ -83,6 +83,7 @@ fn intra_tiles(
             tu_cr_coded_flag: tu.tu_cr_coded,
             tu_joint_cbcr_residual_flag: tu.joint_cbcr,
             tu_c_res_mode: tu.tu_c_res_mode,
+            transform_skip_luma: tu.transform_skip_luma,
             transform_skip_cb: tu.transform_skip_cb,
             transform_skip_cr: tu.transform_skip_cr,
             ..*info
@@ -166,7 +167,7 @@ fn check_traversal<T>(
     Ok(())
 }
 
-/// OxideAV 0.0.14 matches luma rectangles against separate chroma
+/// The pinned OxideAV decoder matches luma rectangles against separate chroma
 /// records with a linear search. Bound the extra work from component
 /// dispatch to four probes per sample of a maximum-size picture.
 #[derive(Default)]
@@ -766,7 +767,7 @@ impl Capture {
     }
 }
 
-// §§8.8.3.1, 8.8.3.5. In 0.0.14, only Inter and IBC write motion
+// §§8.8.3.1, 8.8.3.5. In the backend, only Inter and IBC write motion
 // cells. The missing BDPCM flag belongs to a single-tree Intra CU,
 // hence at least one side has no motion record. The other side must
 // not be Inter. An IBC luma block can share an independently coded
@@ -813,7 +814,7 @@ fn suspect_chroma_edge(
     Ok(false)
 }
 
-// OxideAV 0.0.14 returns after the inter chroma residual, without
+// The backend returns after the inter chroma residual, without
 // consuming mts_idx. Check the first such CU before using it or any
 // later syntax. Both a zero and a nonzero index consume CABAC bins.
 fn has_inter_mts_idx(info: &LeafCuInfo, levels: &[i32]) -> std::result::Result<bool, DecodeError> {

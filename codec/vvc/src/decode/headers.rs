@@ -1,4 +1,4 @@
-//! Private header views for oxideav-h266 0.0.14. The access-unit
+//! Private header views for the pinned oxideav-h266 decoder. The access-unit
 //! parser owns all syntax and supplies logical RBSP boundaries. Apply
 //! only required inference fixes in source order, before either decoder.
 //! Coded subsets and wire inspection always use the original NALs.

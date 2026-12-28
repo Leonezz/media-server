@@ -18,8 +18,10 @@ ICON = HERE.parent / "assets/analyzer.svg"
 APP_ID = "cc.zhuwenq.yams-analyzer"
 APP = "YAMS Analyzer"
 EXE = "yams-analyzer"
-RAV2D = HERE.parents[2] / "third_party/rav2d"
+THIRD_PARTY = HERE.parents[2] / "third_party"
+RAV2D = THIRD_PARTY / "rav2d"
 DECODER_LICENSES = {
+    "oxideav-h266": THIRD_PARTY / "oxideav-h266/LICENSE",
     "rav2d": RAV2D / "LICENSE",
     "dav2d": RAV2D / "LICENSE.dav2d",
 }

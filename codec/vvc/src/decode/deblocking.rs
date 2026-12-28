@@ -1,6 +1,6 @@
 //! H.266 V4 §§7.4.3.8 and 7.4.8. An override of a disabled PPS
 //! infers an enabled filter, with no disabled bit in the PH or SH.
-//! oxideav-h266 0.0.14 infers the opposite, omits the offsets and
+//! The pinned oxideav-h266 decoder infers the opposite, omits the offsets and
 //! unconditionally disables the filter if the PPS disabled it.
 //! It also leaves PH chroma offsets at zero when they should inherit
 //! the signalled luma offsets. The PPS inheritance path handles both.

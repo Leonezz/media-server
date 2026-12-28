@@ -135,7 +135,11 @@ impl<'a> Unit<'a> {
                 height: tu.h,
             },
             coded: [tu.tu_y_coded, tu.tu_cb_coded, tu.tu_cr_coded],
-            skip: [false, tu.transform_skip_cb, tu.transform_skip_cr],
+            skip: [
+                tu.transform_skip_luma,
+                tu.transform_skip_cb,
+                tu.transform_skip_cr,
+            ],
             levels: [&tu.luma_levels, &tu.cb_levels, &tu.cr_levels],
             mode: tu.tu_c_res_mode,
         });

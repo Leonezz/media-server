@@ -21,7 +21,7 @@ docs="$stage$data/doc/yams-analyzer"
 mkdir -p "$stage$bin" "$icons" "$stage$data/applications" "$docs"
 install -m755 yams-analyzer "$stage$bin/yams-analyzer"
 install -m644 Analyzer.png "$icons/$id.png"
-install -m644 LICENSE.rav2d LICENSE.dav2d "$docs/"
+install -m644 LICENSE.oxideav-h266 LICENSE.rav2d LICENSE.dav2d "$docs/"
 # Desktop Entry Exec uses its own quoting, including %% for a literal percent.
 exec_path=$(printf '%s' "$bin/yams-analyzer" | sed 's/[\\`"$]/\\\\&/g; s/%/%%/g')
 cat > "$stage$data/applications/$id.desktop" <<EOF
