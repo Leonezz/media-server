@@ -189,10 +189,86 @@ fn update_after_bridge() -> Vec<u8> {
     .concat()
 }
 
+const LAYERED: &[u8] = include_bytes!("../data/avm-mlayer-tip.obu");
+
+// First 86 bytes of LAYERED plus two M1 bridges, slot 1 to 5 to 6.
+// Explicit SEFs redisplay the 25x26 and 48x49 pictures in reverse order.
+const LAYERED_CHAIN: &[u8] = include_bytes!("../data/avm-mlayer-bridge.obu");
+
+fn layered_temporal_chain() -> Vec<u8> {
+    // Explicit M/T dependency rows (§5.4.1), then two M1 T1 bridges.
+    // The second one reads the first bridge from slot 5.
+    [
+        &LAYERED[..17],
+        &[0x19, 4, 0x88, 0x0a, 0x24, 0xca, 0xbf, 0xfe, 0x3f, 0xe7],
+        &LAYERED[26..86],
+        &[
+            1, 8, 5, 0xcd, 0x20, 0x9e, 0xed, 0x6c, 4, 0xb1, 0x20, 0xe8, 0x0c, 1, 8, 5, 0xcd, 0x20,
+            0xdf, 0x41, 0x14, 4, 0xb1, 0x20, 0xf0, 0x14,
+        ],
+    ]
+    .concat()
+}
+
+fn layered_tip() -> Vec<u8> {
+    // Replace slot 1 with an M1 bridge between the two TIP outputs.
+    [
+        &LAYERED[..122],
+        &[5, 0xcc, 0x20, 0x97, 0xff, 0xc0],
+        &LAYERED[122..],
+    ]
+    .concat()
+}
+
 fn cases() -> Vec<(&'static str, Vec<u8>, &'static str)> {
     let key = &NATIVE[..116];
     let mut result = Vec::new();
     let mut add = |name, parts: &[&[u8]], digest| result.push((name, parts.concat(), digest));
+    add(
+        "tip-after-copy",
+        &[
+            &NATIVE[..121],
+            COPY32,
+            &[
+                1, 8, 5, 0x38, 0xf0, 0x4a, 0xe2, 0xa0, 1, 8, 5, 0x38, 0xf0, 0x6b, 0xe2, 0xa0,
+            ],
+        ],
+        "3c108596fbe3f7f2a2b066d12ce44026a128c8c3e8e7fbda6206e5ce5b4d3f17",
+    );
+    add(
+        "layered-key",
+        &[
+            &LAYERED[..74],
+            &[
+                1, 8, 5, 0xcc, 0x20, 0x8e, 0xbe, 0xfc, 4, 0xb0, 0x20, 0xe8, 0x0c,
+            ],
+        ],
+        "8547f382945be71fef200efdb66fc7e8fd8fbb3b45fb07767bdcc48055031e15",
+    );
+    add(
+        "layered-chain",
+        &[LAYERED_CHAIN],
+        "be1b259e327a4fbb1a297cf579a0ee04f5e5e24cdc2e469e38759ece65aee30b",
+    );
+    add(
+        "layered-temporal",
+        &[&layered_temporal_chain()],
+        "b8ec0237b4c1f4507892d0a05cf5caef976a4b5eb659e60ce3e20f61263c99d1",
+    );
+    add(
+        "layered-tip",
+        &[&layered_tip()],
+        "e9399d81ae4fa3e43eb1547ffd756b17671b39c8a605a99b1c95819486d417f3",
+    );
+    add(
+        "base-bridge-before-both-tips",
+        &[
+            &LAYERED[..115],
+            &[4, 0x4c, 0x87, 0xff, 0xc0],
+            &LAYERED[115..],
+        ],
+        "11bcec26da326dcc4e7d6a73968a6c337e7c5d8fa9c2b8ee04186d6b8bbc8215",
+    );
     add(
         "bridge-before-update",
         &[&update_after_bridge()],
@@ -537,21 +613,15 @@ fn cases() -> Vec<(&'static str, Vec<u8>, &'static str)> {
 }
 
 fn refused() -> Vec<(Vec<u8>, usize, &'static str, &'static str)> {
-    // AVM can also follow COPY32 with two TIP outputs. The ordinary
-    // prediction path must not admit this separate syntax implicitly.
+    // Change the explicit list on the leading inter from [3, 2, 0, 1]
+    // to [3, 7, 0, 1]. The still-live bridge in slot 7 now participates.
+    let mut leading = include_bytes!("../data/avm-leading-bridge.obu").to_vec();
+    leading[251] = 0xf8;
     vec![(
-        [
-            &NATIVE[..121],
-            COPY32,
-            &[
-                0x01, 0x08, 0x05, 0x38, 0xf0, 0x4a, 0xe2, 0xa0, 0x01, 0x08, 0x05, 0x38, 0xf0, 0x6b,
-                0xe2, 0xa0,
-            ],
-        ]
-        .concat(),
+        leading,
         2,
         "special frame with live bridge references",
-        "3c108596fbe3f7f2a2b066d12ce44026a128c8c3e8e7fbda6206e5ce5b4d3f17",
+        "7f35b1b216a97aa77becf94d1359bfa952e1aa5b9d295494b0c492e5e5cec14b",
     )]
 }
 
@@ -578,6 +648,53 @@ fn assert_header_error(data: &[u8], expected: usize, name: &str) {
         matches!(*source, Av2CodecError::InvalidField { field, value: 1 } if field == name),
         "{source:?}"
     );
+}
+
+#[test]
+fn embedded_bridges_preserve_the_selected_slots_and_tip_pair() {
+    let units = assemble(LAYERED_CHAIN).unwrap();
+    let [first, second, show] = units[1].frames() else {
+        panic!()
+    };
+    for (frame, source, target, size) in [(first, 1, 5, (48, 49)), (second, 5, 6, (25, 26))] {
+        assert_eq!(frame.header().mlayer_id(), 1);
+        assert_eq!(frame.info().bridge_frame_ref_idx, Some(source));
+        assert_eq!(frame.info().refresh_mask(), Some(1 << target));
+        assert_eq!(frame.display_size(), Some(size));
+    }
+    assert_eq!(show.info().frame_to_show_map_idx, Some(6));
+    assert_eq!(units[2].frames()[0].info().frame_to_show_map_idx, Some(5));
+    let units = assemble(&layered_tip()).unwrap();
+    let [base, bridge, tip] = units[2].frames() else {
+        panic!()
+    };
+    assert_eq!(base.header().mlayer_id(), 0);
+    assert_eq!(bridge.info().refresh_mask(), Some(2));
+    assert_eq!(tip.info().reference_slots(), Some(&[1, 2, 0][..]));
+    assert_eq!(
+        tip.info().prediction.unwrap().tip_reference_pair,
+        Some([0, 2])
+    );
+    // The reverse direction is forbidden for bridge prediction.
+    let mut bad = LAYERED_CHAIN.to_vec();
+    bad[90] = 0;
+    assert_header_error(&bad, 88, "ref_frame_idx");
+}
+
+#[test]
+fn bridge_predictions_obey_explicit_layer_dependencies() {
+    let mut data = layered_temporal_chain();
+    data[25] &= !0x10; // M1 cannot read M1.
+    assert_header_error(&data, 89, "ref_frame_idx");
+
+    let mut data = layered_temporal_chain();
+    data[103] &= !1; // A T0 bridge cannot read the T1 producer.
+    data[109] &= !1;
+    assert!(matches!(
+        assemble(&data),
+        Err(Av2CodecError::FrameHeader {offset: 102, source})
+            if matches!(*source, Av2CodecError::InvalidField { field: "ref_frame_idx", value: 5 })
+    ));
 }
 
 #[test]
@@ -705,6 +822,23 @@ fn source_slots_sizes_and_wire_coordinates_survive_admission() {
         assert_eq!(roundtrip, data, "{name}");
         assert!(bridges > 0, "{name}");
     }
+}
+
+#[test]
+fn leading_tiles_cannot_read_a_live_bridge_even_in_the_first_position() {
+    let mut data = include_bytes!("../data/avm-leading-bridge.obu").to_vec();
+    // The original entropy payload is invalid for [7, 2, 0, 1]. AVM
+    // rejects this tile. Do not rely on the backend detecting corruption.
+    data[250] = 0x99;
+    let units = assemble(&data).unwrap();
+    assert_eq!(
+        units[2].frames()[2].info().reference_slots(),
+        Some(&[7, 2, 0, 1][..])
+    );
+    assert!(matches!(
+        check_unit(&units[2]),
+        Err(DecodeError::Unsupported(_))
+    ));
 }
 
 #[test]

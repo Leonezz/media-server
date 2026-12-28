@@ -310,6 +310,32 @@ fn partial_leaves_keep_their_coded_extent_and_clip_the_visible_rectangles() {
 }
 
 #[test]
+fn embedded_bridge_displays_sample_their_own_visible_plane_edges() {
+    let file = "../../codec/av2/tests/data/avm-mlayer-bridge.obu";
+    // AVM 1.0.0 displays M1 slots 6 and 5 in the reverse of decode order.
+    for (id, producer, xy, y, chroma) in [
+        ("2", 3, "24,25", 200, [12, 12]),
+        ("3", 2, "47,48", 201, [23, 24]),
+    ] {
+        let pixel = report(&[
+            "video",
+            "pixel",
+            file,
+            "--display",
+            id,
+            "--xy",
+            xy,
+            "--component",
+            "cb",
+            "--require-complete",
+        ]);
+        assert_eq!(pixel["selection"]["picture"], producer);
+        assert_eq!(pixel["data"]["samples"]["y"], y);
+        assert_eq!(pixel["data"]["samples"]["component_xy"], json!(chroma));
+    }
+}
+
+#[test]
 fn cropped_redisplays_share_the_original_leaf_but_apply_their_own_grain() {
     // codec-av2's odd_crop(8) vector. AVM 1.0.0 gives Y=14 and 24 at
     // (0,0) after applying seeds 0x1234 and 0x5678 on the 125×93 crop.

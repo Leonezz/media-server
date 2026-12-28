@@ -28,11 +28,10 @@ pub(super) fn check(frame: &Av2CodedFrame) -> Result<(), DecodeError> {
         Av2ObuType::ClosedLoopKey | Av2ObuType::RegularSef => return Ok(()),
         Av2ObuType::RegularTileGroup => {}
         Av2ObuType::RegularTip if embedded => {}
-        // Switch/RAS carry explicit T0 references. A bridge uses its
-        // original, layer-checked slot. Neither handles partial M resets.
-        Av2ObuType::BridgeFrame | Av2ObuType::Switch | Av2ObuType::RasFrame if !embedded => {
-            return Ok(());
-        }
+        // §6.17.2 selects exactly one layer-checked slot. Bridge refresh
+        // applies directly to the shared map without projecting a tile header.
+        Av2ObuType::BridgeFrame => return Ok(()),
+        Av2ObuType::Switch | Av2ObuType::RasFrame if !embedded => return Ok(()),
         _ if embedded => {
             return Err(DecodeError::Unsupported(
                 "special frame in an embedded-layer sequence",
@@ -149,7 +148,7 @@ fn one_native_map_per_stream_includes_all_embedded_layers() {
     let samples = 64 * 64 * (u64::from(seq.reference_slots()) + 1);
     let history = ReconstructionHistory::advance(None, unit).unwrap();
     assert_eq!(history.reservations.iter().sum::<u64>(), samples);
-    assert!(!can_keep_key(seq, first.header().obu_type));
+    assert!(can_keep_key(seq, first.header().obu_type));
     let other = MAX_REFERENCE_SAMPLES - samples;
     for frame in unit.frames() {
         assert_eq!(check_frame(frame, other).unwrap(), samples);
@@ -158,4 +157,44 @@ fn one_native_map_per_stream_includes_all_embedded_layers() {
             Err(DecodeError::Limit)
         ));
     }
+}
+
+#[test]
+fn embedded_bridge_reservations_follow_live_producers_and_release_the_last_overwrite() {
+    use super::{MAX_REFERENCE_SAMPLES, assembled_units, check_frame};
+
+    let chain = assembled_units(include_bytes!("../../tests/data/avm-mlayer-bridge.obu"));
+    let first = &chain[0].frames()[0];
+    let key = 64 * 64;
+    let base = key * (u64::from(first.config().syntax().reference_slots()) + 1);
+    let check = |frame, live| {
+        let peak = base + live;
+        let other = MAX_REFERENCE_SAMPLES - peak;
+        assert_eq!(check_frame(frame, other).unwrap(), peak);
+        assert!(matches!(
+            check_frame(frame, other + 1),
+            Err(DecodeError::Limit)
+        ));
+    };
+    check(first, 0);
+    // 48x49 and 25x26 are padded independently, and coexist with the M0 key.
+    let one = key + 48 * 56;
+    let both = one + 32 * 32;
+    check(&chain[1].frames()[0], one);
+    check(&chain[1].frames()[1], both);
+    check(&chain[1].frames()[2], both);
+    check(&chain[2].frames()[0], both);
+
+    // Bridge from the M0 key to M1 slot 3. The next TIP overwrites it.
+    let tip = include_bytes!("../../tests/data/avm-mlayer-tip.obu");
+    let data = [&tip[..122], &[5, 0xcc, 0x20, 0x8d, 0xff, 0xfc], &tip[122..]].concat();
+    let stream = assembled_units(&data);
+    let [base_tip, bridge, overwrite] = stream[2].frames() else {
+        panic!()
+    };
+    assert_eq!(bridge.info().refresh_mask(), Some(8));
+    assert_eq!(overwrite.info().refresh_mask(), Some(8));
+    check(base_tip, 0);
+    check(bridge, key * 2);
+    check(overwrite, 0);
 }

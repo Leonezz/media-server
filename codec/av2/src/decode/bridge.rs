@@ -156,8 +156,8 @@ impl References {
             return Err(DecodeError::InconsistentPicture);
         }
 
-        let raw =
-            decoder.reconstruct_bridge(slot, &original, size, mask, frame.header().tlayer_id())?;
+        let layers = (frame.header().tlayer_id(), frame.header().mlayer_id());
+        let raw = decoder.reconstruct_bridge(slot, &original, size, mask, layers)?;
         let header = raw
             .frame_hdr
             .as_ref()
@@ -173,7 +173,7 @@ impl References {
             || raw.p.bpc != i32::from(seq.prefix.bit_depth())
             || header.frame_offset != original.frame_offset
             || header.display_order_hint != original.display_order_hint
-            || header.tlayer_id != frame.header().tlayer_id()
+            || (header.tlayer_id, header.mlayer_id) != layers
             || header.n_ref_frames != 1
             || header.refidx[0] != slot as i8
             || header.refresh_frame_flags != mask

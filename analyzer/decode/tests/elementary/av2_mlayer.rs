@@ -151,6 +151,78 @@ fn derived_and_explicit_cross_layer_redisplays_keep_the_hidden_producer() {
 }
 
 #[test]
+fn embedded_bridge_replay_checks_the_selected_producer_and_redisplay_hash() {
+    let input = include_bytes!("../../../../codec/av2/tests/data/avm-mlayer-bridge.obu");
+    // The first raw MD5 for the 48x49 picture may follow its SEF.
+    let suffix = [
+        0x16, 0xa0, 0x20, 0xa2, 5, 0, 0x35, 0x3b, 0x90, 0x4f, 0xa8, 0xec, 0x18, 0xdf, 0x60, 0x3a,
+        0xb3, 0x86, 0x31, 0x26, 0x6e, 0x65, 0x80,
+    ];
+    for declared in [None, Some(true), Some(false)] {
+        let mut data = input.to_vec();
+        if let Some(valid) = declared {
+            let mut hash = suffix;
+            if !valid {
+                hash[6] ^= 1;
+            }
+            data.extend(hash);
+        }
+        let session = open("bridges.obu", data);
+        let graph = session.presentation();
+        assert_eq!((graph.pictures().len(), graph.displays().len()), (4, 4));
+        let mut cursor = playback().video();
+        for index in [3, 2, 3, 2] {
+            let (producer, size, sha) = if index == 2 {
+                (
+                    3,
+                    (25, 26),
+                    "b32c95ba74758cd37de99cc5711ca27d24ed996eaa77fc4e78963fa5aacc4fdb",
+                )
+            } else {
+                (
+                    2,
+                    (48, 49),
+                    "3e776466e4c9fde3503ad2d0ed4844cac5a254133e0f8c436c729845d1001730",
+                )
+            };
+            let event = &graph.displays()[index];
+            let target = &graph.pictures()[producer];
+            let record = graph.action(event.trigger).unwrap().record;
+            assert_eq!(target.layer.unwrap().spatial, 1);
+            assert_eq!(event.target, Ok(target.id));
+            let mut cold = playback().video();
+            for video in [&mut cursor, &mut cold] {
+                for state in [
+                    video.decode_selection(
+                        &session,
+                        record,
+                        VideoSelection::Display(event.id),
+                        || false,
+                    ),
+                    video.decode_thumbnail(&session, record, || false),
+                ] {
+                    if index == 3 && declared == Some(false) {
+                        let DecodeState::Undecodable { missing_prereq, .. } = state else {
+                            panic!("bad SEF hash returned a bridge picture");
+                        };
+                        assert_eq!(missing_prereq.frame_id(), record);
+                        assert_eq!(
+                            DiagnosticReport::capture(&missing_prereq).code(),
+                            "picture_hash.mismatch"
+                        );
+                    } else {
+                        let frame = ready(state);
+                        assert_eq!((frame.width(), frame.height()), size);
+                        assert_eq!(frame.layout(), PlaneLayout::Yuv420);
+                        verify_samples(&frame, sha);
+                    }
+                }
+            }
+        }
+    }
+}
+
+#[test]
 fn scaled_redisplay_hash_failure_stays_at_the_instruction_on_cold_and_hot_paths() {
     // The SEF can carry the first raw declaration. Drop both suffix
     // declarations while keeping the producer OBUs byte-for-byte.

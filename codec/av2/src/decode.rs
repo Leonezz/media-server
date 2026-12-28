@@ -26,8 +26,9 @@ const MAX_LUMA_SAMPLES: u32 = 35_651_584;
 const MAX_SIDE: u32 = 16_888;
 const MAX_REFERENCE_SAMPLES: u64 = 6 * MAX_LUMA_SAMPLES as u64;
 
-// Keep the pre-existing admission ceiling for key-sourced bridges. A
-// closed key replaces the whole map. Open keys may coexist in every slot.
+// Keep the existing key ceiling for a single embedded layer. With
+// multiple layers even closed keys can coexist. Charge distinct live
+// producers at bridge admission using the assembler's reference map.
 fn can_keep_key(seq: &Av2SequenceHeader, kind: Av2ObuType) -> bool {
     let slots = u64::from(seq.reference_slots());
     let copies = match kind {
@@ -37,9 +38,9 @@ fn can_keep_key(seq: &Av2SequenceHeader, kind: Av2ObuType) -> bool {
     };
     let samples =
         seq.reference_samples(seq.prefix.max_frame_width(), seq.prefix.max_frame_height());
-    seq.prefix.max_mlayer_id == 0
-        && !seq.prefix.single_picture_header_flag
-        && samples * (slots + 1 + copies) <= MAX_REFERENCE_SAMPLES
+    !seq.prefix.single_picture_header_flag
+        && (seq.prefix.max_mlayer_id != 0
+            || samples * (slots + 1 + copies) <= MAX_REFERENCE_SAMPLES)
 }
 
 #[derive(Debug, thiserror::Error)]
@@ -220,30 +221,48 @@ fn check_frame(frame: &Av2CodedFrame, other: u64) -> Result<u64, DecodeError> {
         && transition.bridge_slots != 0
         && !frame.header().obu_type.is_sef()
     {
-        // Ordinary inter frames carry the resolved slot order even when
-        // the original map was implicit. Other paths need independent coverage.
-        if frame.header().obu_type != Av2ObuType::RegularTileGroup
-            || (info.frame_is_inter == Some(true)
-                && info
-                    .parameters
-                    .as_ref()
-                    .is_none_or(|p| p.reference_map_bit.is_none()))
-        {
+        // Inter and TIP projection preserve the resolved slot order,
+        // including implicit maps. TIP also checks its chosen pair.
+        let mapped = info
+            .parameters
+            .as_ref()
+            .is_some_and(|p| p.reference_map_bit.is_some());
+        let supported = match frame.header().obu_type {
+            Av2ObuType::OpenLoopKey => true,
+            Av2ObuType::RegularTileGroup => info.frame_is_inter != Some(true) || mapped,
+            // Leading tiles may coexist with a bridge. Until their tile
+            // decoding is verified for a bridge source, check every slot.
+            Av2ObuType::LeadingTileGroup => {
+                (info.frame_is_inter != Some(true) || mapped)
+                    && info.reference_slots().is_some_and(|slots| {
+                        slots
+                            .iter()
+                            .all(|&slot| transition.bridge_slots & (1 << slot) == 0)
+                    })
+            }
+            Av2ObuType::RegularTip | Av2ObuType::LeadingTip => {
+                mapped && info.prediction.and_then(|p| p.tip_reference_pair).is_some()
+            }
+            _ => false,
+        };
+        if !supported {
             return Err(DecodeError::Unsupported(
                 "special frame with live bridge references",
             ));
         }
     }
-    // Keep the conservative multi-stream reservation for distinct live
-    // key and bridge producers, even though bridge output now shares its
-    // backing allocation with the native DPB.
-    let extra = if seq.prefix.max_mlayer_id == 0 {
-        frame.output_transition.map_or(0, |t| t.retained_samples)
-    } else {
-        0
-    };
+    // Embedded layers share a single native map. Preserve the ordinary
+    // reservation on bridge-free paths and release the extra charge on
+    // the last overwrite. A later key can increase the live cost too.
+    let has_bridge = frame.output_transition.is_some_and(|t| {
+        t.bridge_source.is_some() || t.bridge_slots & !info.refresh_mask().unwrap_or_default() != 0
+    });
+    let extra = frame
+        .output_transition
+        .filter(|_| s.max_mlayer_id == 0 || has_bridge)
+        .map_or(0, |t| t.retained_samples);
     let reservation = samples * retained + extra;
-    if other != 0 && other + reservation > MAX_REFERENCE_SAMPLES {
+    if (other != 0 || has_bridge) && other + reservation > MAX_REFERENCE_SAMPLES {
         return Err(DecodeError::Limit);
     }
     Ok(reservation)
