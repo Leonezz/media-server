@@ -928,8 +928,20 @@ fn native_tile_plan<S, T>(
     } else {
         return Ok(None);
     };
-    match separate_tiles(config) {
-        Ok(_) => Ok(Some(plan)),
+    // Only the direct intra window avoids retaining the original CU
+    // records and projecting them again for every neighbouring pair.
+    let capacity = if intra
+        && deblocking::within_intra_column_work_limit(
+            plan,
+            config.reference_geometry().coded_size(),
+            au.slices().len(),
+        ) {
+        check_buffers(config, &[], plan)
+    } else {
+        separate_tiles(config).map(|_| ())
+    };
+    match capacity {
+        Ok(()) => Ok(Some(plan)),
         // Preserve the native path above the extra work or scratch
         // budget unless large intra CUs require 32-sample TU splits.
         Err(DecodeError::Limit) if !intra || !tiled_transforms(config) => Ok(None),

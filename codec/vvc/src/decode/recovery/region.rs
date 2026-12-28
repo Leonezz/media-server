@@ -76,7 +76,7 @@ pub(super) fn local_views<T>(
     layout: &CtuLayout,
     scan: &TileScan,
     slices: &[StatefulSliceHeader],
-    sampling: &decode::Sampling,
+    plan: &decode::DecodePlan,
     require_tiles: bool,
 ) -> Result<Option<Vec<Local>>> {
     let config = au.config();
@@ -92,12 +92,16 @@ pub(super) fn local_views<T>(
     };
     // Only the subset reader traverses both trees of each intra CTU.
     // In particular, an optional block map cannot switch the reader.
+    let sampling = &plan.sampling;
     let subsets = require_tiles && sampling.rows() == decode::RowSyntax::Subsets;
+    let size = config.reference_geometry().coded_size();
+    let allowed = deblocking::within_work_limit(size, count)
+        || (subsets && deblocking::within_intra_column_work_limit(plan.filters, size, count));
     // Check crossing deblocking edges during reconstruction and defer
     // SAO to the assembled picture.
     let crossing = !deblocking::independent(au);
     if (crossing && !require_tiles)
-        || !deblocking::within_work_limit(config.reference_geometry().coded_size(), count)
+        || !allowed
         || decode::walker_sequence(config).is_err()
         || seq.sps_ibc_enabled_flag
         || !decode::supports_local_filters(au)

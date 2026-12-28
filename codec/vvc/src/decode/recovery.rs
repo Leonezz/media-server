@@ -249,7 +249,7 @@ impl Recovery {
             && slices.len() == 1
             && config.picture().tile_count() > 1;
         let local = if require_tiles || native_tiles || budget.is_some_and(|n| n > 0) {
-            region::local_views(au, &layout, &scan, &slices, sampling, require_tiles)?
+            region::local_views(au, &layout, &scan, &slices, plan, require_tiles)?
         } else {
             None
         };

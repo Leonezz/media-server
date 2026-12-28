@@ -2,8 +2,9 @@
 //! The height makes the whole-picture CU projection exceed its cap.
 //! Check native, uncropped samples including real tile-boundary changes.
 use super::{
-    BUDGET, BlockMapError, Decoder, HashCheck, HashMethod, alongside, assemble, assert_motion,
-    check_bad_tail, check_termination, native_sha256, trace_digest,
+    BUDGET, BlockMapError, DecodeSupport, Decoder, HashCheck, HashMethod, VvcOutputOrder,
+    alongside, assemble, assert_motion, check_bad_tail, check_termination, native_sha256,
+    trace_digest,
 };
 
 const FILTERED: &[u8] = include_bytes!("../../../vtm-wpp-slices-rolling-p.vvc");
@@ -311,6 +312,82 @@ fn independent_ctu_trees_use_only_the_live_component_records() {
         8539,
         "VVC slice 7, CABAC subset 15 at slice data RBSP byte 823, local CTU row 15",
         "end_of_subset_one_bit",
+    );
+}
+
+#[test]
+fn full_width_intra_columns_check_wpp_before_returning_uhd_pixels() {
+    // Level 6.3, CTU 128, MaxTbSizeY 64. Two 2160-line columns
+    // still fit the component budget. There are 30 such walkers.
+    let bytes = include_bytes!("../../../vtm-wpp-slices-rolling-uhd.vvc");
+    let pictures = alongside(bytes, 16 * BUDGET);
+    let pic = &pictures[0];
+    assert_eq!(
+        native_sha256(pic),
+        "17c3631f41270d9dd292b296305875abcd156f88f797ea79b9e9f94e673b89a3"
+    );
+    assert_eq!(
+        pic.hash_checks().collect::<Vec<_>>(),
+        [HashCheck::Compared {
+            method: HashMethod::Md5,
+            y: true,
+            chroma: Some([true, true])
+        }]
+    );
+    let map = pic.block_map().unwrap();
+    assert_eq!(map.units().len(), 2855);
+    assert!(map.retained_bytes() <= 16 * BUDGET);
+    for cu in map.units() {
+        let x = cu.rect.x / 128;
+        assert_eq!(cu.slice_index as u32, x);
+        assert_eq!(cu.ctu_address, (cu.rect.y / 128) * 30 + x);
+    }
+    let last = map.at(3839, 2159).unwrap();
+    assert_eq!(
+        (
+            last.rect.width,
+            last.rect.height,
+            last.qp_y,
+            last.intra_mode
+        ),
+        (32, 16, 29, Some(63))
+    );
+    let small = Decoder::with_block_maps(8 * BUDGET)
+        .decode(&assemble(bytes)[0])
+        .unwrap()
+        .unwrap();
+    assert_eq!(small.block_map(), Err(BlockMapError::BudgetExceeded));
+    for c in 0..3 {
+        assert!(pic.rows(c).eq(small.rows(c)));
+    }
+    check_termination(
+        bytes,
+        0,
+        33068,
+        "VVC slice 29, CABAC subset 15 at slice data RBSP byte 820, local CTU row 15",
+        "end_of_subset_one_bit",
+    );
+}
+
+#[test]
+fn wide_intra_columns_with_implicit_transforms_pass_preflight_and_reconstruction() {
+    // CTU 64, MaxTbSizeY 32. This requires the same subset walker
+    // even without a block-map request.
+    let bytes = include_bytes!("../../../vtm-wpp-slices-rolling-hd-tb32.vvc");
+    let frame = &assemble(bytes)[0];
+    let batch = VvcOutputOrder::default().observe(frame, ()).unwrap();
+    DecodeSupport::default().advance(frame, &batch).unwrap();
+    let pictures = alongside(bytes, 4 * BUDGET);
+    assert_eq!(
+        native_sha256(&pictures[0]),
+        "11618876c693f91527a52371f2894d99c9908cf9d1025c7373b3c0a574b582b5"
+    );
+    let map = pictures[0].block_map().unwrap();
+    assert_eq!(map.units().len(), 1419);
+    let last = map.at(1919, 1079).unwrap();
+    assert_eq!(
+        (last.slice_index, last.ctu_address, last.intra_mode),
+        (29, 509, Some(61))
     );
 }
 

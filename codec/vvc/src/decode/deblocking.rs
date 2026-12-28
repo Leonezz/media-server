@@ -371,6 +371,25 @@ pub(super) fn within_work_limit((width, height): (u32, u32), slices: usize) -> b
     slices > 0 && pixels <= MAX_LUMA_SAMPLES / slices as u64
 }
 
+// The direct intra implementation reuses a two-column projection.
+// Still cap the full-coordinate walker passes independently of storage.
+// One pass per CTU-128 column at UHD costs at most 248,832,000 luma
+// sample visits across the picture. Taller narrow pictures continue
+// to use the general work limit above.
+pub(super) fn within_intra_column_work_limit(
+    plan: FilterPlan,
+    (width, height): (u32, u32),
+    columns: usize,
+) -> bool {
+    const MAX_WIDTH: u32 = 3840;
+    const MAX_HEIGHT: u32 = 2160;
+    const MAX_PASSES: usize = 30;
+    matches!(plan, FilterPlan::Columns(ColumnLimits::Intra { .. }))
+        && (1..=MAX_WIDTH).contains(&width)
+        && (1..=MAX_HEIGHT).contains(&height)
+        && (2..=MAX_PASSES).contains(&columns)
+}
+
 pub(super) fn plan<S, T>(
     au: &CodedPicture<'_, S>,
     batch: &VvcOutputBatch<T>,
@@ -608,7 +627,46 @@ mod tests {
     }
 
     #[test]
-    fn repeated_full_picture_passes_share_one_work_limit() {
+    fn direct_intra_columns_have_a_separate_uhd_work_limit() {
+        let uhd = (3840, 2160);
+        let plan = FilterPlan::Columns(ColumnLimits::Intra {
+            luma: 34_560,
+            chroma: 8_640,
+        });
+        assert!(within_intra_column_work_limit(plan, uhd, 30));
+        for other in [
+            FilterPlan::Separate,
+            FilterPlan::Picture,
+            FilterPlan::Columns(ColumnLimits::Projected {
+                raw: 1,
+                projected: 1,
+                motion: false,
+            }),
+            FilterPlan::Columns(ColumnLimits::Projected {
+                raw: 1,
+                projected: 1,
+                motion: true,
+            }),
+        ] {
+            assert!(!within_intra_column_work_limit(other, uhd, 30));
+        }
+        assert!(!within_work_limit(uhd, 30));
+        for (size, passes) in [
+            ((3848, 2160), 30),
+            ((3840, 2168), 30),
+            (uhd, 31),
+            (uhd, 1),
+            (uhd, 0),
+            ((0, 2160), 2),
+            ((3840, 0), 2),
+            ((u32::MAX, u32::MAX), usize::MAX),
+        ] {
+            assert!(!within_intra_column_work_limit(plan, size, passes));
+        }
+    }
+
+    #[test]
+    fn repeated_passes_with_full_projection_share_one_work_limit() {
         let pair = (8192, 2048);
         assert!(within_work_limit(pair, 2));
         assert!(!within_work_limit(pair, 3));
