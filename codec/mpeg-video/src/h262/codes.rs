@@ -257,3 +257,39 @@ codes!(FCode, "h262.f_code", "Table 7-8", 4, "f_code", {
     9 => F9,
     15 => Unused,
 } reserved [] [10..=14]);
+
+// H.262 (2012) Tables 6-7 to 6-9 predate H.273. Zero is forbidden in
+// all three tables, 3 is reserved and later assignments must remain
+// reserved when reading this edition.
+codes!(ColourPrimaries, "h262.colour_primaries", "Table 6-7", 8, "colour_primaries", {
+    0x01 => Bt709,
+    0x02 => Unspecified,
+    0x04 => Bt470M,
+    0x05 => Bt470Bg,
+    0x06 => Smpte170M,
+    0x07 => Smpte240M,
+} reserved [0x03] [0x08..=0xff]);
+
+codes!(TransferCharacteristics, "h262.transfer_characteristics", "Table 6-8", 8, "transfer_characteristics", {
+    0x01 => Bt709,
+    0x02 => Unspecified,
+    0x04 => Gamma22,
+    0x05 => Gamma28,
+    0x06 => Smpte170M,
+    0x07 => Smpte240M,
+    0x08 => Linear,
+    0x09 => Log100,
+    0x0a => Log316,
+    0x0b => Iec61966_2_4,
+    0x0c => Bt1361,
+} reserved [0x03] [0x0d..=0xff]);
+
+codes!(MatrixCoefficients, "h262.matrix_coefficients", "Table 6-9", 8, "matrix_coefficients", {
+    0x01 => Bt709,
+    0x02 => Unspecified,
+    0x04 => Fcc,
+    0x05 => Bt470Bg,
+    0x06 => Smpte170M,
+    0x07 => Smpte240M,
+    0x08 => YCgCo,
+} reserved [0x03] [0x09..=0xff]);

@@ -2,8 +2,8 @@ use bytes::Bytes;
 use codec_mpeg_video::h262::{
     ExtensionData, Header, Headers, ProfileLevel, StartCode,
     codes::{
-        AspectRatio, ChromaFormat, EscapeProfileLevel, ExtensionId, FrameRate, Level,
-        PictureStructure, PictureType, Profile,
+        AspectRatio, ChromaFormat, ColourPrimaries, EscapeProfileLevel, ExtensionId, FrameRate,
+        Level, MatrixCoefficients, PictureStructure, PictureType, Profile, TransferCharacteristics,
     },
 };
 use std::collections::VecDeque;
@@ -108,12 +108,12 @@ fn physical_headers_expose_sequence_group_and_decode_order() {
     assert_eq!(sequence.dimensions(), (160, 96));
     assert_eq!(sequence.frame_rate(), Some((24, 2)));
     assert_eq!(
-        sequence.header.aspect_ratio_information,
+        sequence.header().aspect_ratio_information,
         AspectRatio::SquareSamples
     );
-    assert!(sequence.extension.progressive_sequence);
-    assert_eq!(sequence.extension.chroma_format, ChromaFormat::Yuv420);
-    let ProfileLevel::Standard(profile) = sequence.extension.profile_and_level_indication else {
+    assert!(sequence.extension().progressive_sequence);
+    assert_eq!(sequence.extension().chroma_format, ChromaFormat::Yuv420);
+    let ProfileLevel::Standard(profile) = sequence.extension().profile_and_level_indication else {
         panic!()
     };
     assert_eq!(profile.profile_identification, Profile::Main);
@@ -241,8 +241,8 @@ fn only_adjacent_sequence_pairs_are_evidence_and_reserved_values_round_trip() {
     data[7] = 0xff;
     let (headers, _) = check(&data);
     let s = headers.sequences().next().unwrap();
-    assert_eq!(u8::from(s.header.aspect_ratio_information), 15);
-    assert!(matches!(s.header.frame_rate_code, FrameRate::Reserved(_)));
+    assert_eq!(u8::from(s.header().aspect_ratio_information), 15);
+    assert!(matches!(s.header().frame_rate_code, FrameRate::Reserved(_)));
     assert_eq!(s.frame_rate(), None);
     assert!(StartCode::try_from(0xb9).is_err());
     assert!(FrameRate::try_from(0).is_err() && AspectRatio::try_from(0).is_err());
@@ -336,9 +336,9 @@ fn alternate_assignments_extended_sizes_and_colour_have_separate_bit_fields() {
     assert_eq!(seq.dimensions(), (4256, 8288));
     assert_eq!(seq.bit_rate(), ((5 << 18) + 0x3ffff) * 400);
     assert_eq!(seq.vbv_buffer_bits(), (1024 + 3) * 16384);
-    assert_eq!(seq.extension.chroma_format, ChromaFormat::Yuv422);
-    assert!(!seq.extension.progressive_sequence);
-    let ProfileLevel::Escape(p) = seq.extension.profile_and_level_indication else {
+    assert_eq!(seq.extension().chroma_format, ChromaFormat::Yuv422);
+    assert!(!seq.extension().progressive_sequence);
+    let ProfileLevel::Escape(p) = seq.extension().profile_and_level_indication else {
         panic!()
     };
     assert_eq!(p.assignment, EscapeProfileLevel::Yuv422Main);
@@ -545,4 +545,95 @@ fn tree_budget_does_not_end_validation_or_drop_the_final_unit() {
         report.parsed.unwrap_err().diagnostic().unwrap().code(),
         "mpeg_video.invalid"
     );
+}
+
+#[test]
+fn empty_slice_diagnostic_stays_at_its_missing_payload() {
+    for suffix in [&[][..], GROUP] {
+        let raw = [&[0, 0, 1, 7][..], suffix].concat();
+        let tree = rejected(&raw);
+        let node = tree.find_by_path("unit[0].slice").unwrap();
+        assert_eq!(node.status, NodeStatus::Invalid);
+        assert_eq!(node.span.start, BitPos::from_byte(4));
+        assert_eq!(node.span.wire_bits(), 0);
+        assert_eq!(tree.diagnostics[0].span, node.span);
+        assert!(tree.find_by_path("unit[1]").is_none());
+    }
+}
+
+#[test]
+fn display_description_uses_the_three_h262_colour_tables() {
+    let mut display = bits(
+        0xb5,
+        &[
+            (4, 2),
+            (3, 5),
+            (1, 1),
+            (8, 1),
+            (8, 1),
+            (8, 1),
+            (14, 1440),
+            (1, 1),
+            (14, 1080),
+        ],
+    );
+    for (i, field_name) in [
+        "colour_primaries",
+        "transfer_characteristics",
+        "matrix_coefficients",
+    ]
+    .iter()
+    .enumerate()
+    {
+        let path = format!("unit[0].extension.sequence_display_extension.colour.{field_name}");
+        let offset = 5 + i;
+        display[offset] = 0;
+        let tree = rejected(&display);
+        let node = tree.find_by_path(&path).unwrap();
+        assert_eq!(node.status, NodeStatus::Invalid);
+        assert_eq!(node.span.byte_range(), offset..offset + 1);
+        assert_eq!(tree.diagnostics[0].span, node.span);
+        display[offset] = 1;
+    }
+    for code in [3, 8, 9, 12, 13, 255] {
+        display[5..8].fill(code);
+        let (packet, tree) = check(&display);
+        let Header::Extension(ext) = &packet.units()[0].header else {
+            panic!()
+        };
+        let ExtensionData::Display(d) = &ext.data else {
+            panic!()
+        };
+        let c = d.colour.unwrap();
+        assert_eq!(
+            matches!(c.colour_primaries, ColourPrimaries::Reserved(_)),
+            code == 3 || code >= 8
+        );
+        assert_eq!(
+            matches!(
+                c.transfer_characteristics,
+                TransferCharacteristics::Reserved(_)
+            ),
+            code == 3 || code >= 13
+        );
+        assert_eq!(
+            matches!(c.matrix_coefficients, MatrixCoefficients::Reserved(_)),
+            code == 3 || code >= 9
+        );
+        assert_eq!(
+            [
+                u8::from(c.colour_primaries),
+                u8::from(c.transfer_characteristics),
+                u8::from(c.matrix_coefficients)
+            ],
+            [code; 3]
+        );
+        field(
+            &tree,
+            "unit[0].extension.sequence_display_extension.colour.matrix_coefficients",
+            56,
+            8,
+            code.into(),
+        );
+    }
 }

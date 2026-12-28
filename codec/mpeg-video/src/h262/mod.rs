@@ -167,6 +167,11 @@ impl Unit {
         let end = body + size;
         let mut raw = |scope| {
             c.scope(scope, |c| {
+                if size == 0 && matches!(code, StartCode::Slice(_)) {
+                    return Err(VideoError::Missing {
+                        syntax: "slice data",
+                    });
+                }
                 if size != 0 {
                     c.advance(Payload::F.range, size)?;
                 }
@@ -174,17 +179,7 @@ impl Unit {
             })
         };
         let header = match code {
-            StartCode::Slice(_) => {
-                if size == 0 {
-                    return Err(c.field_error(
-                        Payload::F.range,
-                        VideoError::Missing {
-                            syntax: "slice data",
-                        },
-                    ));
-                }
-                Header::Slice(raw(f.slice)?)
-            }
+            StartCode::Slice(_) => Header::Slice(raw(f.slice)?),
             StartCode::UserData => Header::UserData(raw(f.user_data)?),
             StartCode::Reserved(_) => Header::Reserved(raw(f.reserved)?),
             StartCode::SequenceEnd | StartCode::SequenceError => {

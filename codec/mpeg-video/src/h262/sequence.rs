@@ -1,13 +1,11 @@
 //! H.262 sequence parameters and transmitted quantisation matrices.
 use super::codes::{
-    AspectRatio, ChromaFormat, EscapeProfileLevel, FrameRate, Level, Profile, VideoFormat,
+    AspectRatio, ChromaFormat, ColourPrimaries, EscapeProfileLevel, FrameRate, Level,
+    MatrixCoefficients, Profile, TransferCharacteristics, VideoFormat,
 };
 use crate::{VideoResult, error::invalid, start::literal};
 use std::num::NonZeroU16;
-use wire_codec::{
-    BitCursor, FieldSpec, WireSchema,
-    cicp::{CicpColorPrimaries, CicpMatrixCoefficients, CicpTransferCharacteristics},
-};
+use wire_codec::{BitCursor, FieldSpec, WireSchema};
 
 const MATRIX_LEN: usize = 64;
 const INTRA_DC: u8 = 8;
@@ -329,11 +327,19 @@ impl SequenceExtension {
 /// MPEG-1 sequence alone cannot establish this identity.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Sequence<'a> {
-    pub header: &'a SequenceHeader,
-    pub extension: &'a SequenceExtension,
+    pub(super) header: &'a SequenceHeader,
+    pub(super) extension: &'a SequenceExtension,
 }
 
-impl Sequence<'_> {
+impl<'a> Sequence<'a> {
+    pub fn header(self) -> &'a SequenceHeader {
+        self.header
+    }
+
+    pub fn extension(self) -> &'a SequenceExtension {
+        self.extension
+    }
+
     pub fn dimensions(self) -> (u16, u16) {
         let h = self.header;
         let e = self.extension;
@@ -369,11 +375,14 @@ impl Sequence<'_> {
 #[wire(spec=media_standards::H262_2012,syntax="6.2.2.4",semantics="6.3.6")]
 pub struct ColourDescription {
     /// Chromaticities of the source primaries and reference white.
-    pub colour_primaries: CicpColorPrimaries,
+    #[wire(values=ColourPrimaries)]
+    pub colour_primaries: ColourPrimaries,
     /// Transfer function of the source video.
-    pub transfer_characteristics: CicpTransferCharacteristics,
+    #[wire(values=TransferCharacteristics)]
+    pub transfer_characteristics: TransferCharacteristics,
     /// Matrix used to derive the video components.
-    pub matrix_coefficients: CicpMatrixCoefficients,
+    #[wire(values=MatrixCoefficients)]
+    pub matrix_coefficients: MatrixCoefficients,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, WireSchema)]
@@ -402,17 +411,21 @@ impl SequenceDisplay {
             Some(b.scope(f.colour, |b| {
                 let c = ColourDescription::F;
                 Ok::<_, crate::VideoError>(ColourDescription {
-                    colour_primaries: b.try_map_bits(c.colour_primaries, 8, |v| {
-                        CicpColorPrimaries::try_from(v as u8)
-                    })?,
+                    colour_primaries: b.try_map_bits(
+                        c.colour_primaries,
+                        ColourPrimaries::BITS,
+                        |v| ColourPrimaries::try_from(v as u8),
+                    )?,
                     transfer_characteristics: b.try_map_bits(
                         c.transfer_characteristics,
-                        8,
-                        |v| CicpTransferCharacteristics::try_from(v as u8),
+                        TransferCharacteristics::BITS,
+                        |v| TransferCharacteristics::try_from(v as u8),
                     )?,
-                    matrix_coefficients: b.try_map_bits(c.matrix_coefficients, 8, |v| {
-                        CicpMatrixCoefficients::try_from(v as u8)
-                    })?,
+                    matrix_coefficients: b.try_map_bits(
+                        c.matrix_coefficients,
+                        MatrixCoefficients::BITS,
+                        |v| MatrixCoefficients::try_from(v as u8),
+                    )?,
                 })
             })?)
         } else {
