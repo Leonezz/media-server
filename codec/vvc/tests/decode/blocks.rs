@@ -1037,10 +1037,19 @@ fn tiled_resampling_uses_one_slice_and_two_real_cabac_subsets() {
     ] {
         let pictures = alongside(stream, BUDGET);
         assert_eq!(pictures.len(), 3);
-        assert_eq!(
-            pictures[0].block_map(),
-            Err(BlockMapError::Unsupported("tile or slice partitions"))
-        );
+        if stream == RPR_TILE_SKIP || stream == RPR_TILE_SPLIT32 {
+            // Both SPSs signal MaxTbSizeY = 32. The VTM trace has the
+            // same 325 intra leaves regardless of the following P slices.
+            assert_eq!(
+                trace_digest(&pictures[..1], true),
+                "d6c4ff72feef61fd17056c5d94a551e36feacd1a8123062e09e1c4c808044469"
+            );
+        } else {
+            assert_eq!(
+                pictures[0].block_map(),
+                Err(BlockMapError::Unsupported("tile or slice partitions"))
+            );
+        }
         assert_eq!(trace_digest(&pictures[1..], true), trace);
         let mut order = super::VvcOutputOrder::default();
         let mut support = super::DecodeSupport::default();
@@ -1241,6 +1250,12 @@ const WPP_ALF_I: &[u8] = include_bytes!("../vtm-wpp-alf-i.vvc");
 const WPP_CC_I: &[u8] = include_bytes!("../vtm-wpp-ccalf-i.vvc");
 const PH_CC_I: &[u8] = include_bytes!("../vtm-ph-ccalf-i.vvc");
 
+// VTM 24.0, MaxTbSizeY=32, four tiles in a single rectangular slice.
+// The 144x144 and 304x288 pictures use chroma CCLM and leave a partial
+// CTU in the bottom right tile. The 192x160 pair omits entry offsets.
+const TILE_I_QP: &[u8] = include_bytes!("../vtm-tb32-tile-qp.vvc");
+const TILE_I_IMPLICIT: &str = "b91b82cf14b62481f311831d16d75fc6cab103f7394371f5dc4755c3668d1431";
+
 #[test]
 fn intra_rows_keep_cabac_and_pixels_independent_of_observation() {
     for (stream, ctu, entries, count, trace, digest) in [
@@ -1309,6 +1324,38 @@ fn intra_rows_keep_cabac_and_pixels_independent_of_observation() {
             "2ac59716be1451321569245c5d30ce4d5b4cfce28d45d0c05fca46ba27ced655",
         ),
         (
+            TILE_I_QP,
+            64,
+            &[133, 26, 13, 9, 20][..],
+            46,
+            "1229ee6f496f91480c6d6198e2380a7a06021d040927fbfe034332bf35a491ae",
+            "beadae5b52bdb15e554e123edf695f8268afb545e7a5b0257ba1ae746d02831f",
+        ),
+        (
+            include_bytes!("../vtm-tb32-tile-128.vvc").as_slice(),
+            128,
+            &[200, 104, 34, 26, 41][..],
+            94,
+            "c007656a5a5c2e9369e496a1fa06a3d06857c5ae18da738e1f8f859c44c774a4",
+            "4c436443fb4cc280d9d404d9b280e1dc73598f92ae9472ce7b4f175580d22b24",
+        ),
+        (
+            include_bytes!("../vtm-tb32-tile-rows.vvc").as_slice(),
+            64,
+            &[][..],
+            58,
+            TILE_I_IMPLICIT,
+            "11844793b5c15eecc482feb183b07f7119ef8f19fa1cfc0955eb95c50fa22978",
+        ),
+        (
+            include_bytes!("../vtm-tb32-tile-wpp.vvc").as_slice(),
+            64,
+            &[][..],
+            58,
+            TILE_I_IMPLICIT,
+            "cee9f09e4d3b2b4803282f7d6052f012c456f3a4ef737f665f3d6f8991e11679",
+        ),
+        (
             PH_CC_I,
             64,
             &[][..],
@@ -1357,6 +1404,119 @@ fn intra_rows_keep_cabac_and_pixels_independent_of_observation() {
 }
 
 #[test]
+fn intra_tile_edges_filter_samples_without_splitting_the_coding_units() {
+    // VTM 24.0, SAO and DBF enabled, chroma QP lists, ISP and MIP.
+    // Change only pps_loop_filter_across_tiles_enabled_flag and drop
+    // the superseded decoded picture hash.
+    let frames = assemble(TILE_I_QP);
+    let mut isolated = TILE_I_QP.to_vec();
+    isolated[127] ^= 0x80;
+    let control = without_suffix_sei_from(&isolated, 0);
+    let first = |frame: &VvcAccessUnit, across| {
+        let grid = frame.config().picture().grid.as_ref().unwrap();
+        assert_eq!(grid.pps_loop_filter_across_tiles_enabled_flag, Some(across));
+        Decoder::with_block_maps(BUDGET)
+            .decode(frame)
+            .unwrap()
+            .unwrap()
+    };
+    let filtered = first(&frames[0], true);
+    let local = first(&control[0], false);
+    assert_eq!(filtered.block_map(), local.block_map());
+    let map = filtered.block_map().unwrap();
+    for y in [0, 64] {
+        assert_eq!(
+            map.at(127, y + 63).unwrap().rect,
+            Rect {
+                x: 64,
+                y,
+                width: 64,
+                height: 64
+            }
+        );
+    }
+    assert_eq!(changed_samples(&filtered, &local), [1247, 527, 572]);
+    assert_eq!(
+        native_sha256(&local),
+        "cd2d995e659764ca5e366d44d707dc93e2f9f94653eddd6ac4800e9c3141b139"
+    );
+}
+
+#[test]
+fn tiled_intra_skip_syntax_depends_on_the_transform_limit() {
+    // The first 64x64 CU codes Y residuals in its 32x32 TUs. VTM
+    // produces identical pictures with MaxTsSize = 16 and 32. Only
+    // the latter has a transform_skip_flag to consume for each Y TU.
+    let supported = include_bytes!("../vtm-tb32-tile-ts16.vvc");
+    let first = &assemble(supported)[0];
+    let pictures = alongside(supported, BUDGET);
+    assert_eq!(
+        trace_digest(&pictures, true),
+        "d16cc992b07e2b0f33bf556dd8691fd09614b8fd679e41b7c2d366bf2f429590"
+    );
+    assert_eq!(
+        native_sha256(&pictures[0]),
+        "17ca887a9772758117ae62a427edfa367c3e74893a006b64837843c416af1ead"
+    );
+    let stream = include_bytes!("../vtm-tb32-tile-ts32.vvc");
+    for frames in [assemble(stream), without_suffix_sei_from(stream, 0)] {
+        for mut decoder in [
+            Decoder::default(),
+            Decoder::with_block_maps(0),
+            Decoder::with_block_maps(BUDGET),
+        ] {
+            assert!(matches!(
+                decoder.decode(&frames[0]),
+                Err(DecodeError::Unsupported("tiled luma transform skip syntax"))
+            ));
+            same_picture(
+                &pictures[0],
+                &decoder.decode_without_block_map(first).unwrap().unwrap(),
+            );
+        }
+    }
+}
+
+#[test]
+fn tiled_intra_rows_keep_their_own_cabac_tail_and_feed_resampled_pictures() {
+    // VTM 24.0, four columns of two CTUs. Each 64x64 CU holds four
+    // 32x32 luma TUs even though the entire IDR is constant.
+    let stream = include_bytes!("../vtm-rpr-tb32-tile-intra.vvc");
+    let pixels = [
+        "11fa802125fc54a7ed43927a56be3c8845b405d84bd91b8771a5599ad0909119",
+        "6eb266f36150f7f37d6099fd2126c1c467d88204fb2502584b7a432269cc885b",
+        "fd89884b6b2c610d8da1a572cd9c7459a851b61f6176c173b731161d85c6ac57",
+    ];
+    let pictures = check_tb32(
+        stream,
+        &[],
+        "b7d227e256b1a505f347b3826728800fe158b5ccf1986c6dec076918fe8954ab",
+        "d2abc3ca60409cad170f585f8ab35407c7e3417552f567a55515d11b5d43b6d0",
+        pixels,
+    );
+    assert_eq!(
+        assemble(stream)[0].slices()[0]
+            .controls
+            .sh_entry_point_offset_minus1,
+        [3, 2, 3, 2, 3, 2, 3]
+    );
+    let map = pictures[0].block_map().unwrap();
+    assert_eq!(map.units().len(), 8);
+    for (i, cu) in map.units().iter().enumerate() {
+        assert_eq!(
+            cu.rect,
+            Rect {
+                x: (i as u32 / 2) * 64,
+                y: (i as u32 % 2) * 64,
+                width: 64,
+                height: 64
+            }
+        );
+    }
+    check_intra_row_tail(stream, 178, [7, 25, 1], [pixels[1], pixels[2]]);
+}
+
+#[test]
 fn intra_filtering_uses_the_bound_slice_or_picture_aps() {
     let first = |stream| {
         Decoder::default()
@@ -1392,7 +1552,7 @@ fn invalid_intra_row_tail_never_commits_a_reference_even_without_a_map() {
     check_intra_row_tail(
         WPP_I,
         3188,
-        2862,
+        [2, 2862, 2],
         [
             "62ee65e4dd3e4c24058f1a16c3143f3fba2cd5ba10f01ae238a605b5dafcd392",
             "b56db3089d7965fec1583ad7aa37a94d9a54578cfa60d67d7f344e07ec577e1e",
@@ -1401,7 +1561,7 @@ fn invalid_intra_row_tail_never_commits_a_reference_even_without_a_map() {
     check_intra_row_tail(
         WPP_ALF_I,
         3145,
-        2778,
+        [2, 2778, 2],
         [
             "71859a84204364bb14ffc22f00eab74cc6a37d304bb93294a328ac81b409400c",
             "1f7808fe4d0b1b6b424da2c4402c89bc77b3114779474490ca9f5210b0e39f67",
@@ -1410,7 +1570,7 @@ fn invalid_intra_row_tail_never_commits_a_reference_even_without_a_map() {
     check_intra_row_tail(
         WPP_DUAL_I,
         3110,
-        2777,
+        [2, 2777, 2],
         [
             "2a754b9d9b7732ecfc1acd39358f359312c30f53109b99e62600e267ab345a62",
             "22bdc471043ec96da3f0fb942c630abe2cfdc203ca2ae10b6084db6d538542f4",
@@ -1418,7 +1578,12 @@ fn invalid_intra_row_tail_never_commits_a_reference_even_without_a_map() {
     );
 }
 
-fn check_intra_row_tail(stream: &[u8], offset: usize, start: usize, digests: [&str; 2]) {
+fn check_intra_row_tail(
+    stream: &[u8],
+    offset: usize,
+    [subset, start, row]: [usize; 3],
+    digests: [&str; 2],
+) {
     let mut damaged = stream.to_vec();
     damaged[offset] ^= 1;
     let broken = assemble(&damaged);
@@ -1439,7 +1604,9 @@ fn check_intra_row_tail(stream: &[u8], offset: usize, start: usize, digests: [&s
         };
         assert_eq!(
             cause.to_string(),
-            format!("VVC CABAC subset 2 at slice data RBSP byte {start}, local CTU row 2")
+            format!(
+                "VVC CABAC subset {subset} at slice data RBSP byte {start}, local CTU row {row}"
+            )
         );
         assert!(matches!(
             cause.source().unwrap().downcast_ref::<DecodeError>(),
@@ -2229,7 +2396,7 @@ fn dual_transform_trees_share_the_cabac_stream_and_keep_component_boundaries() {
     check_intra_row_tail(
         stream,
         246,
-        81,
+        [2, 81, 2],
         [
             "40933fcac39bd41cf962818c42c1e12ef7512f8e38ef03c0c225c218fa30dbfb",
             "6e027d669b3be057b66883aed38a215117cd4416c1adeff174d3d11d04866bd8",

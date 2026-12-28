@@ -697,6 +697,11 @@ impl DecodePath {
                 Sampling::Uniform(shifts) => check_buffers(au.config(), shifts, filters)?,
                 Sampling::PerSample(rows) => filters = check_resampling(au, *rows)?,
             }
+        } else if !batch.skipped_rasl && path == Self::Walker && tiled_intra(au) {
+            // Reuse the per-tile syntax reader and filter surface. An
+            // intra picture has no active prediction samples to rescale.
+            filters = separate_tiles(au.config())?;
+            sampling = Sampling::PerSample(RowSyntax::Subsets);
         } else if filters == FilterPlan::Separate {
             check_buffers(au.config(), &[], filters)?;
         } else if native && native_wavefront(au) {
@@ -807,36 +812,59 @@ fn supports_local_filters<S>(au: &CodedPicture<'_, S>) -> bool {
         && ph.ph_virtual_boundary_pos_y_minus1.is_empty()
 }
 
+// §7.3.11.9. Intra CUs can exceed the 32-sample transform limit
+// in any tile. Select the same subset reader even without a block map.
+fn tiled_intra<S>(au: &CodedPicture<'_, S>) -> bool {
+    let [slice] = au.slices() else { return false };
+    let config = au.config();
+    let seq = config.sequence();
+    slice.slice_type() == crate::access::VvcSliceType::I
+        && config.picture().tile_count() > 1
+        && walker_sequence(config).is_ok()
+        && tiled_transforms(config)
+        && intra_row_sequence(config)
+        && seq.sps_qtbtt_dual_tree_intra_flag != Some(true)
+        && seq.sps_act_enabled_flag != Some(true)
+        && !slice_alf(au, slice)
+        && supports_tile_filters(au)
+}
+
+fn supports_tile_filters<S>(au: &CodedPicture<'_, S>) -> bool {
+    au.config()
+        .picture()
+        .grid
+        .as_ref()
+        .is_some_and(|grid| grid.rectangular_slices().len() == 1)
+        && !au.slices()[0]
+            .sh_lmcs_used_flag
+            .unwrap_or(au.picture_header().ph_lmcs_aps_id.is_some())
+        && supports_local_filters(au)
+}
+
 fn check_resampling<S>(
     au: &CodedPicture<'_, S>,
     rows: RowSyntax,
 ) -> Result<FilterPlan, DecodeError> {
     let config = au.config();
     let seq = config.sequence();
-    let ph = au.picture_header();
     check_inter_traversal(au, "reference picture resampling", rows)?;
     if seq.sps_ibc_enabled_flag || seq.sps_act_enabled_flag == Some(true) {
         return Err(DecodeError::Unsupported("reference picture resampling"));
     }
-    let count = config.picture().tile_count() as usize;
-    if count == 1 {
+    if config.picture().tile_count() == 1 {
         return Ok(FilterPlan::Picture);
     }
-    // One syntax walker per tile and one full-picture scratch surface.
-    // The cross-tile DBF case additionally requires a per-edge proof
-    // from the reconstructed motion and coded flags (§8.8.3.5).
-    if config
-        .picture()
-        .grid
-        .as_ref()
-        .is_none_or(|grid| grid.rectangular_slices().len() != 1)
-        || au.slices()[0]
-            .sh_lmcs_used_flag
-            .unwrap_or(ph.ph_lmcs_aps_id.is_some())
-        || !supports_local_filters(au)
-    {
+    if !supports_tile_filters(au) {
         return Err(DecodeError::Unsupported("RPR tile filters or layout"));
     }
+    separate_tiles(config)
+}
+
+// One syntax walker per tile and one full-picture scratch surface.
+// The cross-tile DBF case additionally requires a per-edge proof
+// from the reconstructed motion and coded flags (§8.8.3.5).
+fn separate_tiles(config: &VvcConfig) -> Result<FilterPlan, DecodeError> {
+    let count = config.picture().tile_count() as usize;
     if !deblocking::within_work_limit(config.reference_geometry().coded_size(), count) {
         return Err(DecodeError::Limit);
     }

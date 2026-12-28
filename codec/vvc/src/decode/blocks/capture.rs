@@ -401,7 +401,9 @@ impl Capture {
                 }
                 let projected = if let Some(s) = sampler.as_deref() {
                     self.subblocks.record(walker, info, residual, s)?;
-                    if wpp_edge {
+                    if walker.slice_header().sh_slice_type == SliceType::I {
+                        None
+                    } else if wpp_edge {
                         let poc = rows.as_ref().ok_or(DecodeError::InconsistentPicture)?.poc;
                         s.wavefront_input(walker, info, references, poc)?
                             .map(Projection::translation)
