@@ -9,7 +9,7 @@ use analyzer_app::{
 use analyzer_core::{
     EntityAnchor, FrameId, ReferenceSource, SliceReferences, presentation::PictureId,
 };
-use analyzer_playback::{DecodeState, regions::Slot};
+use analyzer_playback::{DecodeState, model::Av2BlockReference, regions::Slot};
 use analyzer_runtime::decode::DecodedPicture;
 
 use super::Probe;
@@ -25,6 +25,7 @@ pub(super) struct References {
 enum Entry<'a> {
     List(ReferenceSlot, ReferenceSource),
     Region(&'a Slot),
+    Av2(usize, Av2BlockReference),
 }
 
 /// Reference-list links require a confirmed selection. A picture-only
@@ -86,7 +87,9 @@ impl References {
         pinned: Option<ReferenceSlot>,
     ) {
         self.row = 0;
-        if let Some(graph) = graph {
+        if probe.av2_refs.is_some() {
+            self.slice = Some(0);
+        } else if let Some(graph) = graph {
             let slot = pinned.or_else(|| ReferenceSlot::preferred(graph.picture, probe.cell?));
             self.slice = slot
                 .map(|s| s.slice)
@@ -118,7 +121,9 @@ impl References {
     }
 
     fn count(&self, tab: &SessionState, id: FrameId, probe: &Probe) -> usize {
-        if let Some(slice) = self.slice(tab, id) {
+        if let Some(refs) = probe.av2_refs {
+            refs.iter().flatten().count()
+        } else if let Some(slice) = self.slice(tab, id) {
             slice.lists[0].len() + slice.lists[1].len()
         } else {
             probe.regions.as_ref().map_or(0, |d| d.slots.len())
@@ -132,7 +137,12 @@ impl References {
         probe: &'a Probe,
         row: usize,
     ) -> Option<Entry<'a>> {
-        if let Some(slice) = self.slice(tab, id) {
+        if let Some(refs) = probe.av2_refs {
+            refs.into_iter()
+                .enumerate()
+                .filter_map(|(i, reference)| Some(Entry::Av2(i, reference?)))
+                .nth(row)
+        } else if let Some(slice) = self.slice(tab, id) {
             let (slot, source) = ReferenceSlot::at_ordinal(self.slice?, slice, row)?;
             Some(Entry::List(slot, source))
         } else {
@@ -151,6 +161,9 @@ impl References {
         let last = self.count(tab, id, probe).saturating_sub(1);
         match key {
             Left | Right => {
+                if probe.av2_refs.is_some() {
+                    return None;
+                }
                 let picture = tab.session.picture_references(id)?;
                 let step = if key == Left { -1 } else { 1 };
                 let next = self.slice?.checked_add_signed(step)?;
@@ -170,6 +183,10 @@ impl References {
                         Link::Pair(slot, source.frame_id()?).command(tab, id)
                     }
                     Entry::Region(slot) => Link::Picture(slot.before?).command(tab, id),
+                    Entry::Av2(_, reference) => Some(AppCommand::OpenInView {
+                        view: AnalysisView::Bitstream,
+                        anchor: EntityAnchor::SubUnit(tab.session.sub_unit(reference.source)?.id),
+                    }),
                 };
             }
             _ => return None,
@@ -189,9 +206,17 @@ impl References {
         probe: &Probe,
         picture: Option<&DecodedPicture>,
     ) {
-        let list = tab.session.picture_references(id);
+        let list = tab
+            .session
+            .picture_references(id)
+            .filter(|_| probe.av2_refs.is_none());
         let count = self.count(tab, id, probe);
-        let heading = if let Some(list) = list {
+        let heading = if probe.av2_refs.is_some() {
+            if count == 0 {
+                return;
+            }
+            "Refs · pre-refresh slots".into()
+        } else if let Some(list) = list {
             if list.skipped_rasl() {
                 "Candidates · skipped RASL".into()
             } else {
@@ -219,7 +244,16 @@ impl References {
             .filter(|p| matches!(&*p.state, DecodeState::Ready(_)))
             .and_then(|p| p.reference_usage.as_deref());
         // Keep the cursor and its action reachable on a small terminal.
-        let reserve = if height >= 10 { 5 } else { 3 };
+        // Two short lines keep the source and raw MV legible in the
+        // normal 28-column detail pane, including a scaled reference.
+        let row_height = if probe.av2_refs.is_some() { 2 } else { 1 };
+        let reserve = if probe.av2_refs.is_some() {
+            count * row_height + 2
+        } else if height >= 10 {
+            5
+        } else {
+            3
+        };
         lines.truncate(height.saturating_sub(reserve));
         if height >= 2 {
             lines.push(Line::styled(heading, ACCENT));
@@ -227,7 +261,7 @@ impl References {
         if list.is_some() && lines.len() + 3 < height {
             lines.push(Line::styled("Slot  #   pixel   slice px", DIM));
         }
-        self.page = height.saturating_sub(lines.len() + 1).max(1);
+        self.page = (height.saturating_sub(lines.len() + 1) / row_height).max(1);
         let first = self
             .row
             .saturating_sub(self.page / 2)
@@ -239,6 +273,32 @@ impl References {
                 break;
             };
             let (label, dim) = match entry {
+                Entry::Av2(index, reference) => {
+                    let motion = match reference.translation {
+                        Some(mv) => {
+                            let label = if reference.scaled {
+                                "Pre-scale MV"
+                            } else {
+                                "MV"
+                            };
+                            format!("{label} ({:+},{:+})/8", mv.dx_8, mv.dy_8)
+                        }
+                        None if reference.scaled => "Scaled · no single MV".into(),
+                        None => "No single translation".into(),
+                    };
+                    let missing = tab.session.sub_unit(reference.source).is_none();
+                    if selected && !missing {
+                        action = format!("Enter open OBU #{}", reference.source.0);
+                    }
+                    lines.push(Line::styled(
+                        format!(
+                            "Ref {index} idx{} slot{} OBU #{}",
+                            reference.ref_idx, reference.slot, reference.source.0
+                        ),
+                        if selected { SELECTED } else { DIM },
+                    ));
+                    (motion, missing)
+                }
                 Entry::List(slot, ReferenceSource::Missing) => {
                     lines.push(Line::styled(
                         format!("L{}[{}]  missing", slot.list, slot.index),

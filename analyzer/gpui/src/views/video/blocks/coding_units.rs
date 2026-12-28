@@ -28,16 +28,6 @@ fn delta(mv: SpatialTranslation, scale: f32) -> Point<Pixels> {
     point(px(mv.dx_16 as f32 * k), px(mv.dy_16 as f32 * k))
 }
 
-fn vectors(window: &mut Window, start: Point<Pixels>, scale: f32, motion: SpatialMotion) {
-    if let SpatialMotion::Translational(vectors) = motion {
-        for (list, mv) in vectors.into_iter().enumerate() {
-            if let Some(mv) = mv {
-                arrow(window, start, delta(mv, scale), motion_color(list));
-            }
-        }
-    }
-}
-
 pub(super) fn paint(
     window: &mut Window,
     bounds: Bounds<Pixels>,
@@ -46,72 +36,29 @@ pub(super) fn paint(
     units: &dyn CodingUnits,
     depth: u8,
 ) {
-    if matches!(video.blocks, BlockOverlay::Off | BlockOverlay::References) {
-        return;
-    }
-    let Some(area) = image.visible_pixels(bounds) else {
-        return;
-    };
-    let step = if video.blocks == BlockOverlay::Motion {
-        motion_step(area, image.scale)
-    } else {
-        region_step(area, image.scale)
-    };
-    let mask = ContentMask {
-        bounds: bounds.intersect(&image.bounds),
-    };
-    window.with_content_mask(Some(mask), |window| {
-        for (top, y) in region_samples(area.y, area.height, step) {
-            for (left, x) in region_samples(area.x, area.width, step) {
-                let Some(cu) = units.at(x, y) else {
-                    continue;
-                };
-                let r = cu.rect;
-                // A large leaf may cover several sampled points.
-                if r.x.max(area.x) < left || r.y.max(area.y) < top {
-                    continue;
-                }
-                let rect = image.block_bounds(r);
-                match video.blocks {
-                    BlockOverlay::Grid => {
-                        window.paint_quad(outline(rect, colors::field(), BorderStyle::Solid))
-                    }
-                    BlockOverlay::Motion => vectors(window, rect.center(), image.scale, cu.motion),
-                    BlockOverlay::Qp => {
-                        window.paint_quad(fill(rect, qp_color(cu.qp_y, depth).opacity(0.54)))
-                    }
-                    BlockOverlay::Prediction => {
-                        window.paint_quad(fill(rect, mode_color(cu.mode).opacity(0.54)))
-                    }
-                    BlockOverlay::Off | BlockOverlay::References => {}
-                }
+    paint_leaves(
+        window,
+        bounds,
+        video,
+        image,
+        |x, y| {
+            let cu = units.at(x, y)?;
+            Some((cu.rect, cu.ctu, cu))
+        },
+        |cu| {
+            if video.blocks == BlockOverlay::Qp {
+                qp_color(cu.qp_y, depth)
+            } else {
+                mode_color(cu.mode)
             }
-        }
-        // A pinned or hovered leaf is exact even on a sampled overview.
-        if let Some(p) = video.probe()
-            && let Some(cu) = units.at(p.0, p.1)
-        {
-            window.paint_quad(outline(
-                image.block_bounds(cu.ctu),
-                colors::accent(),
-                BorderStyle::Solid,
-            ));
-            window.paint_quad(outline(
-                image.block_bounds(cu.rect),
-                colors::warning(),
-                BorderStyle::Solid,
-            ));
-            if video.blocks == BlockOverlay::Motion
-                && let Some(center) = image.pixel_center(p)
-            {
-                vectors(window, center, image.scale, cu.motion);
+        },
+        |cu| match cu.motion {
+            SpatialMotion::Translational(vectors) => {
+                vectors.map(|v| v.map(|mv| delta(mv, image.scale)))
             }
-        }
-    });
-}
-
-fn rectangle(r: BlockRect) -> String {
-    format!("{} × {} @ ({}, {})", r.width, r.height, r.x, r.y)
+            _ => [None; 2],
+        },
+    );
 }
 
 fn translation(mv: SpatialTranslation) -> String {

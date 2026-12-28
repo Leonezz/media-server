@@ -188,6 +188,55 @@ fn av2_sibling_displays_and_vvc_coding_units_do_not_offer_sample_replay() {
         video.locate(tab, Some(&picture), 0, 0).unwrap();
         let detail = draw(&mut video, &engine, Some(&picture), true, 70, 25);
         assert!(detail.contains(&format!("Y {y}  Cb ")), "{detail}");
+        let map = picture.state.frame().unwrap().blocks.as_ref().unwrap();
+        let block = map.av2_blocks().unwrap().at(0, 0).unwrap();
+        assert!(
+            detail.contains(&format!("AV2 · {}", block.prediction.label())),
+            "{detail}"
+        );
+        assert!(
+            detail.contains(&format!(
+                "QIndex {} · Segment {}",
+                block.q_index, block.segment_id
+            )),
+            "{detail}"
+        );
+        assert!(
+            detail.contains(&format!("Tile {} · OBU #{}", block.tile, block.unit_id.0)),
+            "{detail}"
+        );
+        assert!(
+            detail.contains(&format!(
+                "skip_mode {} · skip_txfm {}",
+                u8::from(block.skip_mode),
+                u8::from(block.skip_txfm)
+            )),
+            "{detail}"
+        );
+        for unexpected in [
+            "CTU",
+            "slice QP",
+            "pre-DMVR",
+            "needs replay",
+            "Candidates",
+            "No reference list",
+        ] {
+            assert!(!detail.contains(unexpected), "{detail}");
+        }
+        let Some(AppCommand::OpenInView {
+            view: AnalysisView::Bitstream,
+            anchor: EntityAnchor::SubUnit(unit),
+        }) = video.key(KeyCode::Char('s'), tab, Some(&picture), true)
+        else {
+            panic!("missing AV2 tile origin")
+        };
+        assert_eq!(unit, block.unit_id);
+        let graph = tab.session.presentation();
+        let producer = graph
+            .picture(graph.displays()[event].target.unwrap())
+            .unwrap()
+            .producer;
+        assert_eq!(graph.action_for_unit(unit).unwrap().id, producer);
         if event > 0 {
             let main = draw(&mut video, &engine, Some(&picture), false, 70, 25);
             assert!(main.contains(&format!("Display #{event}")), "{main}");
@@ -243,6 +292,77 @@ fn av2_sibling_displays_and_vvc_coding_units_do_not_offer_sample_replay() {
             assert!(detail.contains("s  Unit syntax"), "{detail}");
         }
     }
+}
+
+#[test]
+fn av2_local_slots_keep_their_ordinals_and_open_the_exact_obu() {
+    use analyzer_playback::model::{Av2BlockReference, Av2Translation};
+
+    let ivf = include_bytes!("../../../inputs/tests/svt-av2.ivf");
+    let mut engine = selected(
+        Inputs::from_bytes("svt.ivf", ivf.as_slice().into(), None).unwrap(),
+        FrameId(0),
+    );
+    let (location, _) = engine.active_tab().video_location("picture:1").unwrap();
+    engine.reduce(AppCommand::Locate(location));
+    let picture = decode(&engine, analyzer_decode::playback());
+    let tab = engine.active_tab();
+    let mut video = Video::default();
+    video.locate(tab, Some(&picture), 0, 0).unwrap();
+    let detail = draw(&mut video, &engine, Some(&picture), true, 30, 20);
+    assert!(detail.contains("Visible 64×64 @ (0,0)"), "{detail}");
+    assert!(detail.contains("AVM base inter mode 15"), "{detail}");
+    assert!(detail.contains("slot0"), "{detail}");
+    assert!(detail.contains("MV (+0,+128)/8"), "{detail}");
+    let original = video.probe.av2_refs.unwrap()[0].unwrap();
+    let source = original.source;
+    let graph = tab.session.presentation();
+    assert_eq!(
+        graph.action_for_unit(source).unwrap().id,
+        graph.pictures()[0].producer
+    );
+
+    video.locate(tab, Some(&picture), 64, 64).unwrap();
+    let detail = draw(&mut video, &engine, Some(&picture), true, 30, 20);
+    assert!(detail.contains("Visible 64×32 @ (64,64)"), "{detail}");
+    assert!(detail.contains("MV (-256,-256)/8"), "{detail}");
+
+    // Project two synthetic entries on the retained point to cover scaling,
+    // missing displacement and a hole before the second local reference.
+    let warp = Av2BlockReference {
+        ref_idx: 4,
+        slot: 2,
+        translation: None,
+        ..original
+    };
+    let scaled = Av2BlockReference {
+        ref_idx: 1,
+        slot: 6,
+        scaled: true,
+        translation: Some(Av2Translation { dx_8: -3, dy_8: 17 }),
+        ..original
+    };
+    video.probe.av2_refs = Some([Some(warp), Some(scaled)]);
+    let detail = draw(&mut video, &engine, Some(&picture), true, 30, 20);
+    assert!(detail.contains("Ref 0 idx4 slot2"), "{detail}");
+    assert!(detail.contains("No single translation"), "{detail}");
+    assert!(detail.contains("Ref 1 idx1 slot6"), "{detail}");
+    assert!(detail.contains("Pre-scale MV (-3,+17)/8"), "{detail}");
+    assert!(!detail.contains("(+0,+0)"), "{detail}");
+
+    video.probe.av2_refs = Some([None, Some(scaled)]);
+    let detail = draw(&mut video, &engine, Some(&picture), true, 30, 12);
+    assert!(detail.contains("Ref 1 idx1 slot6"), "{detail}");
+    assert!(!detail.contains("Ref 0"), "{detail}");
+    let open = video
+        .key(KeyCode::Enter, tab, Some(&picture), true)
+        .unwrap();
+    engine.reduce(open);
+    assert_eq!(engine.active_tab().analysis_view, AnalysisView::Bitstream);
+    assert_eq!(
+        engine.active_tab().selection.selected_sub_unit,
+        Some(source)
+    );
 }
 
 #[test]

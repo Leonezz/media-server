@@ -6,7 +6,7 @@ use analyzer_app::SessionState;
 use analyzer_core::{SubUnitId, model::PredictionCell};
 use analyzer_playback::{
     DecodeState, DecodedVideoFrame,
-    model::{CodingUnit, SpatialMotion},
+    model::{Av2Block, Av2BlockReference, BlockRect, CodingUnit, SpatialMotion},
     prediction::{TracePoint, UnitOrigin},
     reconstruction::Component,
     regions::{EvidenceError, RegionDetails, SampleEvidence},
@@ -28,6 +28,7 @@ pub(super) struct Probe {
     pub(super) lines: Vec<Line<'static>>,
     pub(super) cell: Option<PredictionCell>,
     pub(super) regions: Option<RegionDetails>,
+    pub(super) av2_refs: Option<[Option<Av2BlockReference>; 2]>,
 }
 
 impl Probe {
@@ -138,6 +139,16 @@ impl Probe {
             return;
         };
         let map = map.for_component(self.component);
+        if let Some(blocks) = map.av2_blocks() {
+            if let Some(block) = blocks.at(x, y) {
+                self.av2_block(block);
+            } else {
+                self.av2_refs = Some([None; 2]);
+                self.lines
+                    .push(Line::styled("No AV2 block at this pixel", WARNING));
+            }
+            return;
+        }
         let region = map.region_at(x, y);
         self.unit = region.and_then(|r| r.unit);
         self.cell = map.prediction_at(x, y);
@@ -200,6 +211,41 @@ impl Probe {
             Err(error) => self.lines.push(Line::styled(reason(error), WARNING)),
         }
     }
+
+    fn av2_block(&mut self, block: Av2Block) {
+        self.unit = Some(block.unit_id);
+        self.av2_refs = Some(block.references);
+        let rect = |r: BlockRect| format!("{}×{} @ ({},{})", r.width, r.height, r.x, r.y);
+        self.lines
+            .push(Line::from(format!("AV2 · {}", block.prediction.label())));
+        self.lines.push(Line::from(format!(
+            "QIndex {} · Segment {}",
+            block.q_index, block.segment_id
+        )));
+        self.lines.push(Line::from(format!(
+            "Tile {} · OBU #{}",
+            block.tile, block.unit_id.0
+        )));
+        self.lines.push(Line::from(format!(
+            "skip_mode {} · skip_txfm {}",
+            u8::from(block.skip_mode),
+            u8::from(block.skip_txfm)
+        )));
+        if let Some(mode) = block.intra_mode {
+            self.lines.push(Line::from(format!("Intra mode {mode}")));
+        }
+        if let Some(mode) = block.inter_mode {
+            self.lines
+                .push(Line::from(format!("AVM base inter mode {mode}")));
+        }
+        self.lines
+            .push(Line::from(format!("Visible {}", rect(block.rect))));
+        self.lines
+            .push(Line::from(format!("Coded {}", rect(block.coded_rect))));
+        self.lines
+            .push(Line::from(format!("Superblock {}", rect(block.superblock))));
+    }
+
     fn coding_unit(&mut self, cu: CodingUnit) {
         let rect = cu.rect;
         self.lines.push(Line::from(format!(

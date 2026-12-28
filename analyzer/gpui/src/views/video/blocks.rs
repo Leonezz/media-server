@@ -7,7 +7,7 @@ use std::sync::Arc;
 use analyzer_app::{AppCommand, PredictionStats, StageDataKind, project_video_block};
 use analyzer_core::EntityAnchor;
 use analyzer_playback::{
-    DecodedVideoFrame, GridSampling,
+    BlockMap, DecodedVideoFrame, GridSampling, VideoProbes,
     model::{BlockRect, MotionVector, Prediction, SampleRows, VideoBlock},
 };
 use gpui::{
@@ -25,6 +25,7 @@ use gpui_kit::component::{
 use image::{Rgba, RgbaImage};
 use rust_i18n::t;
 
+pub(super) mod av2;
 pub(super) mod coding_units;
 
 use crate::{
@@ -37,11 +38,25 @@ use crate::{
     widgets::inspector::{group, note, section_title, stack},
 };
 
+pub(super) fn overlay_probe(map: &BlockMap) -> Option<VideoProbes> {
+    if map.av2_blocks().is_some() {
+        Some(VideoProbes::Av2Blocks)
+    } else if map.coding_units().is_some() {
+        Some(VideoProbes::CodingUnits)
+    } else {
+        map.motion_grid().map(|_| VideoProbes::MotionGrid)
+    }
+}
+
+fn overlay_available(probe: VideoProbes, mode: BlockOverlay) -> bool {
+    mode != BlockOverlay::References || probe.supports_references()
+}
+
 pub(super) fn buttons(
     services: &AppServices,
     video: &VideoViewport,
     compact: bool,
-    units: bool,
+    probe: VideoProbes,
 ) -> AnyElement {
     let modes = [
         (
@@ -52,20 +67,28 @@ pub(super) fn buttons(
         (
             BlockOverlay::Grid,
             t!("video_blocks"),
-            if units {
-                t!("video_cu_grid_hint")
-            } else {
-                t!("video_blocks_hint")
+            match probe {
+                VideoProbes::Av2Blocks => t!("video_av2_grid_hint"),
+                VideoProbes::CodingUnits => t!("video_cu_grid_hint"),
+                _ => t!("video_blocks_hint"),
             },
         ),
-        (BlockOverlay::Qp, "QP".into(), t!("video_qp_hint")),
+        if probe == VideoProbes::Av2Blocks {
+            (
+                BlockOverlay::Qp,
+                "QIndex".into(),
+                t!("video_av2_qindex_hint"),
+            )
+        } else {
+            (BlockOverlay::Qp, "QP".into(), t!("video_qp_hint"))
+        },
         (
             BlockOverlay::Motion,
             t!("video_motion"),
-            if units {
-                t!("video_cu_motion_hint")
-            } else {
-                t!("video_motion_hint")
+            match probe {
+                VideoProbes::Av2Blocks => t!("video_av2_motion_hint"),
+                VideoProbes::CodingUnits => t!("video_cu_motion_hint"),
+                _ => t!("video_motion_hint"),
             },
         ),
         (
@@ -76,14 +99,14 @@ pub(super) fn buttons(
         (
             BlockOverlay::Prediction,
             t!("video_prediction"),
-            if units {
-                t!("video_cu_prediction_hint")
-            } else {
-                t!("video_prediction_hint")
+            match probe {
+                VideoProbes::Av2Blocks => t!("video_av2_prediction_hint"),
+                VideoProbes::CodingUnits => t!("video_cu_prediction_hint"),
+                _ => t!("video_prediction_hint"),
             },
         ),
     ];
-    let available = move |mode| !units || mode != BlockOverlay::References;
+    let available = move |mode| overlay_available(probe, mode);
     let selected = if available(video.blocks) {
         video.blocks
     } else {
@@ -493,6 +516,88 @@ fn region_samples(start: u32, length: u32, step: u32) -> impl Iterator<Item = (u
         })
 }
 
+/// Rectangular luma leaves share viewport sampling and pinning. Their
+/// prediction, quantizer and motion units stay with the respective codec.
+fn paint_leaves<L>(
+    window: &mut Window,
+    bounds: Bounds<Pixels>,
+    video: &VideoViewport,
+    image: &VideoGeometry,
+    at: impl Fn(u32, u32) -> Option<(BlockRect, BlockRect, L)>,
+    color: impl Fn(L) -> Hsla,
+    motion: impl Fn(L) -> [Option<Point<Pixels>>; 2],
+) {
+    if matches!(video.blocks, BlockOverlay::Off | BlockOverlay::References) {
+        return;
+    }
+    let Some(area) = image.visible_pixels(bounds) else {
+        return;
+    };
+    let step = if video.blocks == BlockOverlay::Motion {
+        motion_step(area, image.scale)
+    } else {
+        region_step(area, image.scale)
+    };
+    let vectors = |window: &mut Window, start, leaf| {
+        for (index, delta) in motion(leaf).into_iter().enumerate() {
+            if let Some(delta) = delta {
+                arrow(window, start, delta, motion_color(index));
+            }
+        }
+    };
+    let mask = ContentMask {
+        bounds: bounds.intersect(&image.bounds),
+    };
+    window.with_content_mask(Some(mask), |window| {
+        for (top, y) in region_samples(area.y, area.height, step) {
+            for (left, x) in region_samples(area.x, area.width, step) {
+                let Some((r, _, leaf)) = at(x, y) else {
+                    continue;
+                };
+                // A large leaf may cover several sampled points.
+                if r.x.max(area.x) < left || r.y.max(area.y) < top {
+                    continue;
+                }
+                let rect = image.block_bounds(r);
+                match video.blocks {
+                    BlockOverlay::Grid => {
+                        window.paint_quad(outline(rect, colors::field(), BorderStyle::Solid))
+                    }
+                    BlockOverlay::Motion => vectors(window, rect.center(), leaf),
+                    BlockOverlay::Qp | BlockOverlay::Prediction => {
+                        window.paint_quad(fill(rect, color(leaf).opacity(0.54)))
+                    }
+                    BlockOverlay::Off | BlockOverlay::References => {}
+                }
+            }
+        }
+        // A pinned or hovered leaf is exact even on a sampled overview.
+        if let Some(p) = video.probe()
+            && let Some((rect, parent, leaf)) = at(p.0, p.1)
+        {
+            window.paint_quad(outline(
+                image.block_bounds(parent),
+                colors::accent(),
+                BorderStyle::Solid,
+            ));
+            window.paint_quad(outline(
+                image.block_bounds(rect),
+                colors::warning(),
+                BorderStyle::Solid,
+            ));
+            if video.blocks == BlockOverlay::Motion
+                && let Some(center) = image.pixel_center(p)
+            {
+                vectors(window, center, leaf);
+            }
+        }
+    });
+}
+
+fn rectangle(r: BlockRect) -> String {
+    format!("{} × {} @ ({}, {})", r.width, r.height, r.x, r.y)
+}
+
 fn paint_regions(
     window: &mut Window,
     bounds: Bounds<Pixels>,
@@ -658,6 +763,9 @@ pub(super) fn paint(
     depth: u8,
     overview: Option<Arc<RenderImage>>,
 ) {
+    if let Some(blocks) = map.av2_blocks() {
+        return av2::paint(window, bounds, video, image, blocks, depth);
+    }
     if let Some(units) = map.coding_units() {
         return coding_units::paint(window, bounds, video, image, units, depth);
     }
@@ -1106,6 +1214,9 @@ pub(super) fn readout(
         .text_xs()
         .whitespace_nowrap()
         .overflow_x_scroll();
+    if let Some(av2) = blocks.av2_blocks() {
+        return av2::readout(row, video, av2, frame.source_bit_depth());
+    }
     if let Some(units) = blocks.coding_units() {
         return coding_units::readout(row, video, units, frame.source_bit_depth());
     }

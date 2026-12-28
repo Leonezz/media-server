@@ -367,14 +367,12 @@ impl StageContributor for BlockEvidenceContributor {
             return Vec::new();
         };
         let vp = services.viewport.read(cx);
-        let item = if let Some(map) = frame.blocks.as_ref()
-            && (map.motion_grid().is_some() || map.coding_units().is_some())
-        {
+        let item = if let Some(probe) = frame.blocks.as_ref().and_then(blocks::overlay_probe) {
             blocks::buttons(
                 services,
                 &vp.video,
                 vp.stage_size.get().width < crate::design::metrics().small * 69.,
-                map.coding_units().is_some(),
+                probe,
             )
             .into_any_element()
         } else if frame.blocks.as_ref().is_some_and(|m| m.regions().is_some()) {
@@ -443,6 +441,24 @@ impl StageContributor for BlockEvidenceContributor {
             );
             return Some(content.children(candidates()).into_any_element());
         };
+        if let Some(blocks) = map.av2_blocks() {
+            let Some((x, y)) = video.probe() else {
+                return Some(
+                    group()
+                        .child(note(t!("video_av2_pin_help")))
+                        .into_any_element(),
+                );
+            };
+            frame.probe_pixel(x, y)?;
+            let Some(block) = blocks.at(x, y) else {
+                return Some(
+                    group()
+                        .child(note(t!("pixel_no_blocks")))
+                        .into_any_element(),
+                );
+            };
+            return Some(blocks::av2::inspect(services, store, block).into_any_element());
+        }
         let Some((x, y)) = video.probe() else {
             let overview = match store.active_prediction_stats().filter(|s| s.cells > 0) {
                 Some(stats) => Some(blocks::picture_summary(stats, video.blocks, layout)),
