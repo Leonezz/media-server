@@ -588,9 +588,9 @@ fn scaled_warp_uses_the_reference_grid_and_preserves_following_predictions() {
         for mode in [OutputMode::Reconstruction, OutputMode::Display] {
             let pictures = decode_mode(&stream, mode);
             assert_eq!(pictures.len(), 2 * count);
-            for layers in pictures.chunks_exact(2) {
-                assert_eq!(layers[0].size(), (width / 2, height / 2));
-                assert_eq!(layers[1].size(), (width, height));
+            for [base, enhancement] in pictures.as_chunks::<2>().0 {
+                assert_eq!(base.size(), (width / 2, height / 2));
+                assert_eq!(enhancement.size(), (width, height));
             }
             assert_eq!(pixel_hash(&pictures), digest);
         }
