@@ -44,9 +44,11 @@ pub(super) struct Av2Track {
 /// Preflight a single typed video track without retaining the file's
 /// payloads or sample tables. A flat file can open another description
 /// at a closed random access point, unlike a published initialization.
+/// Call [`Self::finish`] after the last sample to check the complete track.
 pub struct Av2VideoValidator {
     track: Av2Track,
     current: Option<MuxVideoConfig>,
+    clock: Av2RemuxClock,
 }
 
 impl Av2VideoValidator {
@@ -54,6 +56,7 @@ impl Av2VideoValidator {
         Self {
             track: Av2Track::new(kind),
             current: None,
+            clock: Av2RemuxClock::default(),
         }
     }
 
@@ -67,11 +70,25 @@ impl Av2VideoValidator {
         unit: &Av2TemporalUnit,
     ) -> Mp4AdapterResult<()> {
         let prepared = self.track.prepare(unit, info, self.current.as_ref())?;
+        self.clock.push_file(
+            self.track.file_monotonic()?,
+            info.timestamp.dts(),
+            info.timestamp.pts(),
+        )?;
         if let Some(description) = prepared.description {
             self.current = Some(description);
         }
         self.track.commit(prepared.continuation);
         Ok(())
+    }
+
+    /// Check the final composition origin and ctts version after the last TU.
+    pub fn finish(self) -> Mp4AdapterResult<()> {
+        if !self.track.configured() {
+            return Err(Mp4AdapterError::NoSupportedTracks);
+        }
+        self.track.check_file_samples()?;
+        self.clock.finish()
     }
 }
 
@@ -87,6 +104,22 @@ pub(crate) struct Av2FileClock {
 }
 
 impl Av2FileClock {
+    /// Typed file writing and table-free validation must use the same
+    /// origin across description changes and reject the same stts steps.
+    pub(super) fn advance(
+        &mut self,
+        origin_ns: u64,
+        previous: Option<u64>,
+        monotonic: bool,
+        dts_ns: u64,
+        pts_ns: u64,
+    ) -> Mp4AdapterResult<(u64, i64)> {
+        let dts = super::timing::video_decode_tick(origin_ns, dts_ns, previous)?;
+        let pts = super::timing::video_composition_tick(origin_ns, pts_ns);
+        *self = self.next(dts, pts, monotonic)?;
+        Ok((dts, pts))
+    }
+
     /// Stage one candidate. The caller commits it with the media bytes.
     pub(crate) fn next(
         mut self,
@@ -322,23 +355,24 @@ impl Av2Track {
         })
     }
 
-    pub fn file_clock(
-        &self,
-        clock: Av2FileClock,
-        dts: u64,
-        pts: i64,
-    ) -> Mp4AdapterResult<Av2FileClock> {
+    pub(super) fn file_monotonic(&self) -> Mp4AdapterResult<bool> {
         // Plan::finish has matched the activated sequence to this config.
         // An au2C or an individual zero offset cannot establish its mode.
-        clock.next(
-            dts,
-            pts,
-            self.current()?
-                .expected
-                .syntax()
-                .prefix
-                .monotonic_output_order_flag,
-        )
+        Ok(self
+            .current()?
+            .expected
+            .syntax()
+            .prefix
+            .monotonic_output_order_flag)
+    }
+
+    pub(super) fn check_file_samples(&self) -> Mp4AdapterResult<()> {
+        if self.configured() && matches!(self.clock, display::Clock::Empty) {
+            return Err(Mp4AdapterError::InvalidSampleTable(
+                "AV2 initialization has no video sample".into(),
+            ));
+        }
+        Ok(())
     }
 
     pub fn prepare(
@@ -360,11 +394,9 @@ impl Av2Track {
             return Err(Mp4AdapterError::Av2Discontinuity);
         }
         let (clock, duration_ns) = self.clock.prepare(activated, unit, info.timestamp)?;
-        if display::timing(activated).is_some() {
-            // A preflight can stop here, before a fragment translates this
-            // track to the common origin and checks the translated endpoint.
-            super::timing::VideoDuration::checked(info.timestamp.dts(), duration_ns)?;
-        }
+        // A preflight can stop here, before a fragment translates this
+        // track to the common origin and checks the translated endpoint.
+        super::timing::VideoDuration::checked(info.timestamp.dts(), duration_ns)?;
         let records = projection::project(unit, self.kind)?;
         let binding = if self.kind == Av2SampleEntryKind::Av02 && unit.is_closed_random_access() {
             projection::out_of_band(activated, &records, Some(plan.binding()))?

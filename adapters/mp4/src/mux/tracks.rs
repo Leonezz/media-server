@@ -15,12 +15,10 @@ use crate::{
 
 use super::{
     BufferedDuration, BufferedSample, FragmentMux, InitKind, MuxVideoConfig, VIDEO_TIMESCALE,
+    VideoComposition,
     av2::Continuation,
     build_mux_audio_config, encode_video_sample_payload, require_codec,
-    timing::{
-        AudioEdit, Cadence, VideoDuration, rescale_ns_to_ticks, rescale_signed_ns_to_ticks,
-        rescale_ticks_to_ns,
-    },
+    timing::{AudioEdit, Cadence, VideoDuration, rescale_ns_to_ticks, rescale_ticks_to_ns},
     validate_video_sample_codec,
 };
 
@@ -201,22 +199,8 @@ impl FragmentMux {
         });
         let dts_ns = clock.decode_time(raw_dts_ns)?;
         let pts_ns = clock.presentation_time(raw_pts_ns)?;
-        let cts_ticks = rescale_signed_ns_to_ticks(pts_ns - i128::from(dts_ns), VIDEO_TIMESCALE);
-        // A trun stores this offset directly, without the flat writer's
-        // final origin shift. Rounding must not turn a visible TU into
-        // the signed non-output marker (§§8.6.1.1 and 8.8.8).
-        if frame_info.codec_id == VideoCodecCommon::AV2
-            && cts_ticks == crate::timeline::VideoEdit::NON_OUTPUT_OFFSET
-        {
-            return Err(Mp4AdapterError::InvalidFragment(
-                "AV2 output would use the trun non-output marker".into(),
-            ));
-        }
-        if !(i64::from(i32::MIN)..=i64::from(u32::MAX)).contains(&cts_ticks) {
-            return Err(Mp4AdapterError::InvalidFragment(format!(
-                "video composition offset {cts_ticks} does not fit ISO BMFF trun"
-            )));
-        }
+        let base = self.video_origin(dts_ns);
+        VideoComposition::new(frame_info.codec_id, base).checked_offset(dts_ns, pts_ns)?;
         let duration = VideoDuration::checked(dts_ns, duration_ns)?;
         let (cadence, gap) = self.video_cadence.after(dts_ns, duration);
         let timed = self.av2.has_display_clock();
@@ -226,7 +210,6 @@ impl FragmentMux {
             && !gap
             && let Some(last) = self.video_cadence.last_ns
         {
-            let base = self.base_ns.or_else(|| self.first_ns()).unwrap_or(last);
             let previous = rescale_ns_to_ticks(last.saturating_sub(base), VIDEO_TIMESCALE);
             super::timing::video_decode_tick(base, dts_ns, Some(previous))?;
         }

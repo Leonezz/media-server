@@ -512,6 +512,13 @@ impl Cadence {
         self.slow_interval_ns = previous.slow_interval_ns;
     }
 
+    /// A long VFR sample need not imply missing media. Conversion
+    /// of adjacent source tick positions may differ by one ns.
+    pub(super) fn covers(self, delta_ns: u64) -> bool {
+        self.duration
+            .is_some_and(|d| delta_ns <= d.0.get().saturating_add(1))
+    }
+
     pub(super) fn after(self, dts_ns: u64, duration: Option<VideoDuration>) -> (Self, bool) {
         let mut next = Self {
             last_ns: Some(dts_ns),
@@ -525,11 +532,7 @@ impl Cadence {
             return (Self { duration, ..self }, false);
         };
         next.slow_interval_ns = None;
-        // A long VFR sample need not imply missing media. Conversion
-        // of adjacent source tick positions may differ by one ns.
-        let covered = self
-            .duration
-            .is_some_and(|d| delta <= d.0.get().saturating_add(1));
+        let covered = self.covers(delta);
         if delta > MAX_SAMPLE_STEP_NS {
             return (next, !covered);
         }

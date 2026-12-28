@@ -192,10 +192,52 @@ pub(crate) struct BufferedSample {
     pub(crate) payload: Bytes,
 }
 
-impl BufferedSample {
-    #[inline]
-    pub(crate) fn video_cts_ticks(&self) -> i64 {
-        timing::rescale_signed_ns_to_ticks(self.pts_ns - i128::from(self.dts_ns), VIDEO_TIMESCALE)
+/// AV2-ISOBMFF §2.1. Preserve the presentation instant of each TU on
+/// the same grid as its decode timestamp, including across fragment cuts.
+/// Other codecs retain their existing relative-offset convention.
+#[derive(Clone, Copy)]
+enum VideoComposition {
+    Av2 { origin_ns: u64 },
+    Relative,
+}
+
+impl VideoComposition {
+    fn new(codec: VideoCodecCommon, origin_ns: u64) -> Self {
+        match codec {
+            VideoCodecCommon::AV2 => Self::Av2 { origin_ns },
+            _ => Self::Relative,
+        }
+    }
+
+    fn offset(self, dts_ns: u64, pts_ns: i128) -> i64 {
+        let tick = |ns| timing::rescale_signed_ns_to_ticks(ns, VIDEO_TIMESCALE);
+        let dts_ns = i128::from(dts_ns);
+        match self {
+            Self::Av2 { origin_ns } => {
+                let origin = i128::from(origin_ns);
+                tick(pts_ns - origin) - tick(dts_ns - origin)
+            }
+            Self::Relative => tick(pts_ns - dts_ns),
+        }
+    }
+
+    fn checked_offset(self, dts_ns: u64, pts_ns: i128) -> Mp4AdapterResult<i64> {
+        let offset = self.offset(dts_ns, pts_ns);
+        // ISO/IEC 14496-12 §§8.6.1.1 and 8.8.8. Unlike ctts, a trun has
+        // no final shift that could move a visible TU off this marker.
+        if matches!(self, Self::Av2 { .. })
+            && offset == crate::timeline::VideoEdit::NON_OUTPUT_OFFSET
+        {
+            return Err(Mp4AdapterError::InvalidFragment(
+                "AV2 output would use the trun non-output marker".into(),
+            ));
+        }
+        if !(i64::from(i32::MIN)..=i64::from(u32::MAX)).contains(&offset) {
+            return Err(Mp4AdapterError::InvalidFragment(format!(
+                "video composition offset {offset} does not fit ISO BMFF trun"
+            )));
+        }
+        Ok(offset)
     }
 }
 

@@ -25,7 +25,7 @@ use super::{Av2FileClock, Av2Track, MuxVideoConfig, Plan, Target, projection};
 use crate::{
     av2,
     errors::{Mp4AdapterError, Mp4AdapterResult},
-    mux::{VIDEO_TIMESCALE, timing},
+    mux::VIDEO_TIMESCALE,
     track::{DecodedTrackConfig, av2_entry_properties, validate_av2_sample_dimensions},
 };
 
@@ -81,9 +81,13 @@ impl Av2RemuxClock {
         pts_ns: u64,
     ) -> Mp4AdapterResult<(u64, i64)> {
         let origin = self.previous.map_or(dts_ns, |p| p.0);
-        let dts = timing::video_decode_tick(origin, dts_ns, self.previous.map(|p| p.1))?;
-        let pts = timing::video_composition_tick(origin, pts_ns);
-        self.offsets = self.offsets.next(dts, pts, monotonic)?;
+        let (dts, pts) = self.offsets.advance(
+            origin,
+            self.previous.map(|p| p.1),
+            monotonic,
+            dts_ns,
+            pts_ns,
+        )?;
         self.previous = Some((origin, dts));
         Ok((dts, pts))
     }

@@ -8,7 +8,7 @@ use super::*;
 use codec_av2::assembly::Av2Output;
 use mp4_adapter::{
     demux::{Av2AnnexBExtractor, SampleInterpreter},
-    mux::{Av2RemuxClock, Av2RemuxEntry},
+    mux::{Av2RemuxClock, Av2RemuxEntry, Av2VideoValidator},
     timeline::index_track_samples,
 };
 use wire_codec::{SyntaxValue, WireInspect};
@@ -463,14 +463,22 @@ fn flat_ctts_bounds_apply_after_the_final_origin_and_version_are_known() {
         let mut mux = Mp4Muxer::new(&mut data);
         let header = configuration(&unit);
         let mut clock = Av2RemuxClock::default();
+        let mut check = Av2VideoValidator::new(Av02);
+        check.configure(unit.config().unwrap())?;
         mux.write_frame(&header)?;
         for &(dts, pts) in points {
             let (dts, pts) = (ns(dts + 1), ns((pts + 1) as u64));
             clock.push(&header, dts, pts)?;
-            mux.write_frame(&video(unit.clone(), dts, pts))?;
+            let frame = video(unit.clone(), dts, pts);
+            let MediaFrame::Video { frame_info, .. } = &frame else {
+                panic!()
+            };
+            check.sample(frame_info, &unit)?;
+            mux.write_frame(&frame)?;
         }
         let written = mux.finish();
         assert_eq!(clock.finish().is_ok(), written.is_ok(), "{points:?}");
+        assert_eq!(check.finish().is_ok(), written.is_ok(), "{points:?}");
         written?;
         let movie = init(data.get_ref()).1;
         Ok::<_, Mp4AdapterError>(movie.tracks[0].mdia.minf.stbl.ctts.clone().unwrap().entries)
@@ -699,4 +707,135 @@ fn a_timer_committed_tail_rejects_overlap_without_consuming_the_retried_tu() {
         annex_b::extract(&output),
         [&IVF[44..286], &IVF[298..530], &IVF[530..551]]
     );
+}
+
+#[test]
+fn av2_trun_limits_use_the_quantized_endpoints_before_accepting_a_sample() {
+    let key = parse_gray(&IVF[44..286]);
+    let neg = ns(1u64 << 31) + STEP;
+    let pos = ns(u64::from(u32::MAX)) + STEP;
+    // Directly rounding the difference reverses both verdicts in each row.
+    for (bad, good, expected) in [
+        (
+            (neg + 6000, STEP + 12000),
+            (neg + 1000, STEP + 6000),
+            i64::from(i32::MIN) + 1,
+        ),
+        (
+            (STEP + 1000, pos + 6000),
+            (STEP + 6000, pos + 12000),
+            i64::from(u32::MAX),
+        ),
+    ] {
+        let mut wire = Vec::new();
+        let mut mux = Fmp4Muxer::new(&mut wire, Default::default());
+        mux.write_frame(&configuration(&key)).unwrap();
+        mux.write_frame(&video(key.clone(), 0, 0)).unwrap();
+        assert!(matches!(
+            mux.write_frame(&video(key.clone(), bad.0, bad.1)),
+            Err(Mp4AdapterError::InvalidFragment(_))
+        ));
+        mux.write_frame(&video(key.clone(), good.0, good.1))
+            .unwrap();
+        assert_eq!(mux.finish().unwrap().video_frames, 2);
+        let (_, raw) = extract_top_level_boxes(&wire)
+            .into_iter()
+            .rfind(|(kind, _)| *kind == FourCC::MOOF)
+            .unwrap();
+        let moof = MovieFragmentBox::decode_exact(raw).unwrap();
+        let run = &moof.trafs[0].truns[0];
+        assert_eq!(run.full_header.version, u8::from(expected < 0));
+        assert_eq!(run.samples[0].composition_time_offset, Some(expected));
+    }
+}
+
+#[test]
+fn av2_trun_split_uses_the_same_signed_boundary_as_the_encoded_offsets() {
+    let upper = ns(i32::MAX as u64);
+    let mut frames = av2_frames();
+    for (phase, offset, count) in [(1000, 6000, 2), (6000, 12000, 1)] {
+        frames[2].set_decode_timestamp_ns(STEP + phase);
+        frames[2].set_presentation_timestamp_ns(STEP + upper + offset);
+        let mut mux = Fmp4Muxer::new(Vec::new(), Default::default());
+        for frame in &frames {
+            mux.write_frame(frame).unwrap();
+        }
+        assert_eq!(mux.finish().unwrap().fragments_written, count);
+    }
+}
+
+#[test]
+fn an_earlier_audio_origin_cannot_turn_an_av2_output_into_a_trun_marker() {
+    let key = parse_gray(&IVF[44..286]);
+    let dts = ns(1u64 << 31) + STEP;
+    let mut mux = Fmp4StreamMuxEngine::new(Default::default()).unwrap();
+    for frame in [
+        configuration(&key),
+        video(key, dts, STEP + 5600),
+        aac_config(),
+        aac_frame(dts - 6000, ChannelLayout::Stereo),
+    ] {
+        assert!(mux.push_frame(&frame).unwrap().is_none());
+    }
+    assert!(matches!(
+        mux.poll_timeout(),
+        Err(Mp4AdapterError::InvalidFragment(_))
+    ));
+    assert_eq!(mux.pending_samples(), 2);
+    assert!(!mux.init_emitted());
+}
+
+#[test]
+fn an_earlier_audio_origin_can_require_two_av2_trun_versions_after_buffering() {
+    let mut frames = av2_frames();
+    // At the first video DTS the second offset fits signed 32 bits.
+    // At the audio origin it increases by one while the third stays negative.
+    frames[1].set_decode_timestamp_ns(6000);
+    frames[1].set_presentation_timestamp_ns(6000);
+    frames[2].set_decode_timestamp_ns(STEP + 1000);
+    frames[2].set_presentation_timestamp_ns(STEP + ns(i32::MAX as u64) + 6000);
+    let mut wire = Vec::new();
+    let mut mux = Fmp4Muxer::new(&mut wire, Default::default());
+    mux.write_frame(&aac_config()).unwrap();
+    for frame in &frames {
+        mux.write_frame(frame).unwrap();
+    }
+    mux.write_frame(&aac_frame(0, ChannelLayout::Stereo))
+        .unwrap();
+    let stats = mux.finish().unwrap();
+    assert_eq!(stats.fragments_written, 2);
+    assert_eq!(
+        sample_clocks(&wire),
+        [
+            (1, 1, 3599),
+            (3600, (1i128 << 31) + 3600, 3600),
+            (7200, 3600, 3600)
+        ]
+    );
+}
+
+#[test]
+fn av2_edit_preserves_the_first_pts_when_audio_precedes_the_first_video_dts() {
+    let key = parse_gray(&IVF[44..286]);
+    let mut wire = Vec::new();
+    let mut mux = Fmp4Muxer::new(&mut wire, Default::default());
+    for frame in [
+        configuration(&key),
+        aac_config(),
+        video(key, 12000, 0),
+        aac_frame(6000, ChannelLayout::Stereo),
+    ] {
+        mux.write_frame(&frame).unwrap();
+    }
+    mux.finish().unwrap();
+    let (_, raw) = extract_top_level_boxes(&wire)
+        .into_iter()
+        .find(|(kind, _)| *kind == FourCC::MOOF)
+        .unwrap();
+    let moof = MovieFragmentBox::decode_exact(raw).unwrap();
+    let video = &moof.trafs[0];
+    // Relative to audio these are +0.54 and -0.54 ticks. The first
+    // presentation must be at zero after the track-local decode lead.
+    assert_eq!(video.tfdt.as_ref().unwrap().base_media_decode_time, 2);
+    assert_eq!(video.truns[0].samples[0].composition_time_offset, Some(-2));
 }

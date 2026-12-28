@@ -15,7 +15,7 @@ use super::{
     timing::{
         AudioEdit, Cadence, SampleTimings, compute_sample_timings, edit_box, gcd,
         presentation_delay, rescale_ns_to_ticks, rescale_signed_ticks_to_ns,
-        video_composition_tick, video_decode_tick,
+        video_composition_tick,
     },
 };
 use crate::{
@@ -617,17 +617,19 @@ impl<W: Write + Seek> Mp4Muxer<W> {
         let track_start_ns = self.video_first_dts_ns.unwrap_or(dts_ns);
         let duration = super::timing::VideoDuration::checked(dts_ns, duration_ns)?
             .map(|duration| duration.ticks(track_start_ns, dts_ns));
-        let pts_ticks = video_composition_tick(track_start_ns, info.timestamp.pts());
-        let (dts_ticks, av2_clock) = if info.codec_id == VideoCodecCommon::AV2 {
-            let dts = video_decode_tick(
+        let mut av2_clock = self.av2_clock;
+        let (dts_ticks, pts_ticks) = if info.codec_id == VideoCodecCommon::AV2 {
+            av2_clock.advance(
                 track_start_ns,
-                dts_ns,
                 self.video_first_dts_ns.map(|_| self.video_last_dts_ticks),
-            )?;
-            (dts, self.av2.file_clock(self.av2_clock, dts, pts_ticks)?)
+                self.av2.file_monotonic()?,
+                dts_ns,
+                info.timestamp.pts(),
+            )?
         } else {
             let dts = rescale_ns_to_ticks(dts_ns.saturating_sub(track_start_ns), VIDEO_TIMESCALE);
-            (dts.max(self.video_last_dts_ticks), self.av2_clock)
+            let pts = video_composition_tick(track_start_ns, info.timestamp.pts());
+            (dts.max(self.video_last_dts_ticks), pts)
         };
 
         let size = u32::try_from(payload.len()).map_err(|_| {
@@ -1248,11 +1250,7 @@ impl<W: Write + Seek> Mp4Muxer<W> {
             ));
         }
         self.av2_clock.finish()?;
-        if self.av2.configured() && self.video_samples.is_empty() {
-            return Err(Mp4AdapterError::InvalidSampleTable(
-                "AV2 initialization has no video sample".into(),
-            ));
-        }
+        self.av2.check_file_samples()?;
         if self.video_samples.is_empty() && self.audio_samples.is_empty() {
             return Err(Mp4AdapterError::NoSupportedTracks);
         }

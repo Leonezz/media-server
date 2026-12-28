@@ -135,6 +135,9 @@ pub(super) async fn spawn_ivf_source(
             else {
                 return Err(client_utils::errors::ClientUtilsError::Cancelled.into());
             };
+            if let Some(file) = file {
+                file.finish()?;
+            }
             if let Some(mut mux) = mux {
                 mux.finish_eof_traced()?;
                 if mux.stats().video_frames != count {

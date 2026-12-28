@@ -30,20 +30,23 @@ fn segment(kind: Av2SampleEntryKind, frames: &[MediaFrame]) -> Vec<u8> {
         ..Default::default()
     })
     .unwrap();
-    let mut out = Vec::new();
-    let mut collect = |events: Vec<CmafEvent>| {
-        for event in events {
-            match event {
-                CmafEvent::Init(init) => out.extend_from_slice(&init.bytes),
-                CmafEvent::Segment(segment) => out.extend_from_slice(&segment.bytes),
-                CmafEvent::Part(_) => {}
-            }
-        }
-    };
+    let mut events = Vec::new();
     for frame in frames {
-        collect(mux.push_frame(frame).unwrap());
+        events.extend(mux.push_frame(frame).unwrap());
     }
-    collect(mux.finish().unwrap());
+    events.extend(mux.finish().unwrap());
+    segment_bytes(&events)
+}
+
+fn segment_bytes(events: &[CmafEvent]) -> Vec<u8> {
+    let mut out = Vec::new();
+    for event in events {
+        match event {
+            CmafEvent::Init(init) => out.extend_from_slice(&init.bytes),
+            CmafEvent::Segment(segment) => out.extend_from_slice(&segment.bytes),
+            CmafEvent::Part(_) => {}
+        }
+    }
     out
 }
 
@@ -549,4 +552,187 @@ fn an_earlier_audio_start_cannot_collapse_two_buffered_video_timestamps() {
     ));
     assert_eq!(mux.pending_samples(), 3);
     assert!(!mux.init_emitted());
+}
+
+#[test]
+fn flat_preflight_rejects_collapsed_ticks_and_preserves_the_clock_on_retry() {
+    let variable = content::interpreted(VARIABLE);
+    let plain = parse_gray(&IVF[44..286]);
+    let other = gray();
+    let mut empty = Av2VideoValidator::new(Av02);
+    empty.configure(variable.config().unwrap()).unwrap();
+    assert!(matches!(
+        empty.finish(),
+        Err(Mp4AdapterError::InvalidSampleTable(_))
+    ));
+    for kind in [Av02, Au02] {
+        for (first, next) in [(&variable, &variable), (&plain, &other)] {
+            let mut check = Av2VideoValidator::new(kind);
+            let mut mux = Mp4Muxer::new_with_av2_entry(Cursor::new(Vec::new()), kind);
+            for (unit, dts, tail, expected) in [
+                (first, 0, 0, true),
+                (next, 1, 0, false),
+                (next, ns(u64::from(u32::MAX) + 1), 0, false),
+                (next, STEP, u64::MAX, false),
+                (next, STEP, 17_000_000, true),
+            ] {
+                check.configure(unit.config().unwrap()).unwrap();
+                mux.write_frame(&configuration(unit)).unwrap();
+                let mut frame = video(unit.clone(), dts, dts);
+                duration(&mut frame, tail);
+                let MediaFrame::Video { frame_info, .. } = &frame else {
+                    panic!()
+                };
+                assert_eq!(mux.write_frame(&frame).is_ok(), expected);
+                assert_eq!(
+                    check.sample(frame_info, unit).is_ok(),
+                    expected,
+                    "DTS {dts}"
+                );
+            }
+            assert_eq!(mux.finish().unwrap().video_frames, 2);
+            check.finish().unwrap();
+        }
+    }
+}
+
+fn short_segments() -> CmafSegmenterConfig {
+    CmafSegmenterConfig {
+        min_segment_duration_ns: 10_000_000,
+        target_segment_duration_ns: 20_000_000,
+        part_target_duration_ns: 10_000_000,
+        max_segment_duration_ns: 30_000_000,
+        ..Default::default()
+    }
+}
+
+#[test]
+fn cmaf_hard_cut_honours_a_known_video_successor_but_preserves_a_real_gap() {
+    for (ci, tail, next, tick, next_tick, cfg) in [
+        (FIXED, STEP, 33_333_333, 3000, 3000u32, short_segments()),
+        // Adjacent source endpoints can differ by one ns across a tick.
+        (
+            VARIABLE,
+            40_005_555,
+            40_005_556,
+            3601,
+            3601,
+            short_segments(),
+        ),
+        (
+            VARIABLE,
+            12_000_000_000,
+            11_000_000_000,
+            990_000,
+            990_000,
+            Default::default(),
+        ),
+        (
+            VARIABLE,
+            STEP,
+            11_000_000_000,
+            3600,
+            990_000,
+            Default::default(),
+        ),
+    ] {
+        let key = content::interpreted(ci);
+        let mut first = video(key.clone(), 0, 0);
+        duration(&mut first, tail);
+        let mut second = video(key.clone(), next, next);
+        duration(&mut second, 17_000_000);
+        let mut mux = CmafSegmenter::new(CmafSegmenterConfig {
+            expect_audio: false,
+            ..cfg
+        })
+        .unwrap();
+        let mut events = Vec::new();
+        for frame in [configuration(&key), first, second] {
+            events.extend(mux.push_frame(&frame).unwrap());
+        }
+        assert_eq!(sample_clocks(&segment_bytes(&events)), [(0, 0, tick)]);
+        events.extend(mux.finish().unwrap());
+        let discontinuities: Vec<_> = events
+            .iter()
+            .filter_map(|event| match event {
+                CmafEvent::Segment(segment) => Some(segment.discontinuity),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(discontinuities, [false, next_tick != tick]);
+        assert_eq!(
+            sample_clocks(&segment_bytes(&events)),
+            [(0, 0, tick), (next_tick.into(), next_tick.into(), 1530)]
+        );
+    }
+}
+
+#[test]
+fn an_audio_cut_cannot_shorten_an_already_published_video_tail() {
+    // Once published, a one-ns discrepancy can neither excuse a
+    // one-tick overlap nor lengthen a previously emitted duration.
+    for (tail, overlap, next, emitted, tick) in [
+        (STEP, 33_333_333, STEP, 3600, 3600u32),
+        (40_005_556, 40_005_555, 40_005_556, 3601, 3601),
+        (40_005_555, 39_000_000, 40_005_556, 3600, 3601),
+    ] {
+        let key = content::interpreted(VARIABLE);
+        let mut first = video(key.clone(), 0, 0);
+        duration(&mut first, tail);
+        let mut mux = CmafSegmenter::new(short_segments()).unwrap();
+        let mut events = Vec::new();
+        for frame in [
+            configuration(&key),
+            aac_config(),
+            first,
+            aac_frame(0, ChannelLayout::Stereo),
+            aac_frame(35_000_000, ChannelLayout::Stereo),
+        ] {
+            events.extend(mux.push_frame(&frame).unwrap());
+        }
+        assert_eq!(sample_clocks(&segment_bytes(&events)), [(0, 0, emitted)]);
+        assert!(matches!(
+            mux.push_frame(&video(key.clone(), overlap, overlap)),
+            Err(Mp4AdapterError::InvalidFragment(_))
+        ));
+        let mut retry = video(key, next, next);
+        duration(&mut retry, 17_000_000);
+        events.extend(mux.push_frame(&retry).unwrap());
+        events.extend(mux.finish().unwrap());
+        assert_eq!(
+            sample_clocks(&segment_bytes(&events)),
+            [(0, 0, emitted), (tick.into(), tick.into(), 1530)]
+        );
+    }
+}
+
+#[test]
+fn reordered_fragment_pts_round_each_endpoint_from_the_same_origin() {
+    for (second, third, a, b) in [
+        (40_005_500, 40_016_700, 3600u32, 3602u32),
+        (40_006_000, 80_012_000, 3601, 7201),
+    ] {
+        let mut frames = av2_frames();
+        frames[2].set_decode_timestamp_ns(second);
+        frames[2].set_presentation_timestamp_ns(third);
+        frames[3].set_decode_timestamp_ns(third);
+        frames[3].set_presentation_timestamp_ns(second);
+        duration(&mut frames[3], 120_000_000 - third);
+        for kind in [Av02, Au02] {
+            for wire in [
+                encoded(kind, false, &frames),
+                encoded(kind, true, &frames),
+                segment(kind, &frames),
+            ] {
+                assert_eq!(
+                    sample_clocks(&wire),
+                    [
+                        (0, 0, a),
+                        (a.into(), b.into(), b - a),
+                        (b.into(), a.into(), 10_800 - b)
+                    ]
+                );
+            }
+        }
+    }
 }
