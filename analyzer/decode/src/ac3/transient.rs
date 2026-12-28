@@ -96,6 +96,7 @@ pub(super) fn append(
             TransientPhase::FadeOut => "Fade back to original PCM",
         };
         evidence.regions.push(AudioRegion {
+            sample_codes: None,
             channels: AudioChannels::Output(channel),
             label: format!(
                 "Block {} · {} · Transient pre-noise",

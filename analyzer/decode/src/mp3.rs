@@ -196,6 +196,7 @@ fn probe(
         }
         let (sources, reused) = channel_origins(ch)?;
         regions.push(AudioRegion {
+            sample_codes: None,
             channels: AudioChannels::Output(usize::from(ch.channel)),
             label: format!(
                 "Granule {} · {}",
@@ -233,6 +234,7 @@ fn probe(
                 sources.extend(origins);
             }
             regions.push(AudioRegion {
+                sample_codes: None,
                 channels: AudioChannels::routed(
                     pair.iter().map(|ch| usize::from(ch.channel)),
                     reason,

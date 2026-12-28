@@ -53,7 +53,24 @@ fn flac_seeks_recover_original_integers_and_left_side_origins() {
             let page = a.region_page(Some(channel), Some(1), 0, 8);
             assert!(page.partial);
             assert_eq!(page.indices, expected);
+            assert_eq!(page.sample_codes.len(), expected.len());
             for (i, n) in (start..end).enumerate() {
+                let inputs = a.region_page(Some(channel), Some(i), 0, 2);
+                assert_eq!(inputs.sample_codes.len(), expected.len());
+                for &j in &expected {
+                    let field = &inputs.sample_codes[&j];
+                    assert!(field.samples.contains(&i));
+                    assert_eq!(field.sources.len(), 1);
+                    let src = &field.sources[0];
+                    assert_eq!(src.frame_id, id);
+                    assert!(probe.regions[j].sources[0].covers(src));
+                    if index == 2 {
+                        assert_eq!(field.kind, analyzer_playback::AudioSampleKind::Verbatim);
+                        let width = 24 + j as u64;
+                        let lo = probe.regions[j].sources[0].bits.start + 8 + width * i as u64;
+                        assert_eq!(src.bits, lo..lo + width);
+                    }
+                }
                 assert_eq!(
                     a.integer_sample(channel, i),
                     Some(IntegerSample {
@@ -65,6 +82,11 @@ fn flac_seeks_recover_original_integers_and_left_side_origins() {
             }
             assert_eq!(a.integer_sample(channel, a.samples_per_channel), None);
         }
+        assert!(a.region_page(Some(0), None, 0, 2).sample_codes.is_empty());
+        let shared = a.region_page(Some(1), Some(1), 0, 1);
+        assert_eq!(shared.sample_codes.keys().copied().collect::<Vec<_>>(), [0]);
+        let diff = a.region_page(Some(1), Some(1), shared.next_cursor.unwrap(), 1);
+        assert_eq!(diff.sample_codes.keys().copied().collect::<Vec<_>>(), [1]);
         for purpose in [AudioPurpose::Pcm, AudioPurpose::Verify] {
             let plain = worker
                 .decode_request(&s, id, purpose, &mut || false)

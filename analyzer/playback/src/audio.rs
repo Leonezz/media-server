@@ -1,8 +1,13 @@
 //! Observable properties of decoded audio. The layout follows the interleaved
 //! samples, including channels whose location is unknown.
-use std::{ops::Range, sync::Arc};
+use std::{collections::BTreeMap, ops::Range, sync::Arc};
 
 use analyzer_core::FrameId;
+mod codes;
+pub use codes::{
+    AudioSampleCode, AudioSampleCodeError, AudioSampleCodes, AudioSampleKind, AudioSampleRun,
+};
+
 mod pcm;
 pub use pcm::{IntegerPcm, IntegerPcmError, IntegerSample};
 
@@ -139,6 +144,30 @@ pub struct AudioOrigin {
 }
 
 impl AudioOrigin {
+    /// Select logical bits across a sequence of physical fragments. Preserve
+    /// packet boundaries even when adjacent fields have the same owner.
+    pub fn project(origins: impl IntoIterator<Item = Self>, bits: Range<u64>) -> Option<Vec<Self>> {
+        if bits.start > bits.end {
+            return None;
+        }
+        let mut base = 0u64;
+        let mut result = Vec::new();
+        for part in origins {
+            let len = part.bits.end.checked_sub(part.bits.start)?;
+            let end = base.checked_add(len)?;
+            let lo = bits.start.max(base);
+            let hi = bits.end.min(end);
+            if lo < hi {
+                result.push(Self {
+                    frame_id: part.frame_id,
+                    bits: part.bits.start + (lo - base)..part.bits.start + (hi - base),
+                });
+            }
+            base = end;
+        }
+        (bits.end <= base).then_some(result)
+    }
+
     /// Coverage is physical and record-local. Adjacent fragments may have
     /// distinct owners even when they describe the same logical field.
     pub fn covers(&self, other: &Self) -> bool {
@@ -288,6 +317,8 @@ impl AudioChannels {
 
 #[derive(Clone, Debug, PartialEq)]
 pub struct AudioRegion {
+    /// Optional index into the logical concatenation of this region's sources.
+    pub sample_codes: Option<AudioSampleCodes>,
     pub channels: AudioChannels,
     pub label: String,
     /// Half-open sample interval per channel in the untrimmed access unit.
@@ -432,6 +463,9 @@ pub struct AudioProbe {
 #[derive(Debug, Default, PartialEq)]
 pub struct AudioRegionPage {
     pub indices: Vec<usize>,
+    /// Direct inputs for the selected sample, keyed by the original region
+    /// index. The containing regions retain prediction and routing context.
+    pub sample_codes: BTreeMap<usize, AudioSampleCode>,
     pub next_cursor: Option<usize>,
     /// Transform and history apply only to a measured sample, never a gap.
     pub synthesis: Option<AudioSynthesis>,
@@ -516,6 +550,9 @@ impl crate::AudioAnalysis {
             page.window = self.window_at(probe, channel, sample);
         }
         page.partial = probe.truncated || page.synthesis.is_some();
+        let measured = channel
+            .zip(sample)
+            .and_then(|(ch, i)| self.integer_sample(ch, i).map(|_| i));
         let mut skipped = 0;
         for (index, region) in probe.regions.iter().enumerate() {
             // Completeness describes the whole selection. A later invalid or
@@ -540,6 +577,13 @@ impl crate::AudioAnalysis {
                 skipped += 1;
             } else if page.indices.len() < limit {
                 page.indices.push(index);
+                if let (Some(i), Some(codes)) = (measured, &region.sample_codes) {
+                    if let Some(code) = codes.at(region, i) {
+                        page.sample_codes.insert(index, code);
+                    } else {
+                        page.partial = true;
+                    }
+                }
             } else if page.next_cursor.is_none() {
                 page.next_cursor = cursor.checked_add(page.indices.len());
             }
@@ -620,6 +664,7 @@ mod tests {
 
     fn region(channels: AudioChannels) -> AudioRegion {
         AudioRegion {
+            sample_codes: None,
             channels,
             label: "Same label for every region".into(),
             samples: 0..4,
@@ -647,6 +692,90 @@ mod tests {
             })),
         }
         .analysis()
+    }
+
+    #[test]
+    fn direct_codes_use_logical_offsets_without_merging_physical_fragments() {
+        let part = |id, bits| AudioOrigin {
+            frame_id: FrameId(id),
+            bits,
+        };
+        let parts = vec![part(2, 40..45), part(7, 80..90), part(7, 90..96)];
+        let run = |end_sample, kind, bits| AudioSampleRun {
+            end_sample,
+            kind,
+            bits,
+        };
+        let zero = AudioSampleKind::ImplicitZero;
+        let raw = AudioSampleKind::RawResidual;
+        let mut gated = region(AudioChannels::Output(0));
+        gated.samples = 1..4;
+        gated.sample_codes = Some(
+            AudioSampleCodes::try_new(vec![run(2, zero, 2..7), run(3, raw, 13..19)], 3, &parts)
+                .unwrap(),
+        );
+        gated.sources = parts.clone();
+        let mut a = analysis(vec![
+            region(AudioChannels::Output(1)),
+            region(AudioChannels::Global),
+            gated,
+        ]);
+        let make = |layout: &ChannelLayout| {
+            IntegerPcm::try_new(
+                42..46,
+                layout,
+                16,
+                vec![0, 0, 0, 0, 0, 0, 0, i16::MIN.into()],
+            )
+            .unwrap()
+        };
+        assert!(
+            a.region_page(Some(0), Some(1), 0, 4)
+                .sample_codes
+                .is_empty()
+        );
+        Arc::make_mut(a.probe.as_mut().unwrap()).integer_pcm = Some(make(&a.layout));
+        let page = a.region_page(Some(0), Some(1), 0, 1);
+        assert_eq!(page.indices, [1]);
+        assert!(page.sample_codes.is_empty());
+        let next = a.region_page(Some(0), Some(1), page.next_cursor.unwrap(), 1);
+        assert_eq!(next.indices, [2]);
+        let code = &next.sample_codes[&2];
+        assert_eq!(code.kind, zero);
+        assert_eq!(code.samples, 1..3);
+        assert_eq!(&*code.sources, &[part(2, 42..45), part(7, 80..82)]);
+        let last = a.region_page(Some(0), Some(3), 0, 3);
+        assert_eq!(last.sample_codes[&2].samples, 3..4);
+        assert_eq!(
+            &*last.sample_codes[&2].sources,
+            &[part(7, 88..90), part(7, 90..94)]
+        );
+        for (channel, i) in [
+            (0, None),
+            (0, Some(0)),
+            (0, Some(2)),
+            (1, Some(1)),
+            (2, Some(1)),
+        ] {
+            assert!(
+                a.region_page(Some(channel), i, 0, 8)
+                    .sample_codes
+                    .is_empty()
+            );
+        }
+        for runs in [
+            vec![],
+            vec![run(2, zero, 1..6)],
+            vec![run(3, raw, 1..6)],
+            vec![run(2, zero, 1..6), run(2, raw, 7..12)],
+            vec![run(2, zero, 1..6), run(3, raw, 4..7)],
+            vec![run(3, zero, 4..4)],
+            vec![run(3, zero, 17..22)],
+        ] {
+            assert!(AudioSampleCodes::try_new(runs, 3, &parts).is_err());
+        }
+        assert!(AudioOrigin::project(parts, 0..22).is_none());
+        assert!(AudioOrigin::project([part(1, 0..u64::MAX), part(1, 0..1)], 1..2).is_none());
     }
 
     #[test]

@@ -158,6 +158,7 @@ fn silk(
                 .flat_map(|s| s.pulses.iter().copied().map(f32::from)),
         ));
         regions.push(AudioRegion {
+            sample_codes: None,
             channels: channels.clone(),
             label: format!("{label} · LBRR"),
             samples: interval,
@@ -169,6 +170,7 @@ fn silk(
     }
     let first = interval.start + usize::from(frame.index) * frame.subframes.len() * 240;
     regions.push(AudioRegion {
+        sample_codes: None,
         channels: channels.clone(),
         label: label.clone(),
         samples: first..first + frame.subframes.len() * 240,
@@ -224,6 +226,7 @@ fn silk(
             }
         }
         regions.push(AudioRegion {
+            sample_codes: None,
             channels: channels.clone(),
             label: format!("{label} · Subframe {i}"),
             samples: at..at + 240,
@@ -309,6 +312,7 @@ fn celt(
                 && first.energy_log2.len() == pair.len()
             {
                 components.push(AudioRegion {
+                    sample_codes: None,
                     channels: pair[channel].clone(),
                     label: format!("{label} · Ch {}", channel + 1),
                     samples: samples.clone(),
@@ -402,6 +406,7 @@ fn celt(
     components.insert(
         0,
         AudioRegion {
+            sample_codes: None,
             channels: routing.common.clone(),
             label,
             samples,
@@ -501,6 +506,7 @@ pub(super) fn build(
         let end = f.bytes.start + f.entropy.bytes;
         let main = access.origins(f.bytes.start * 8..end * 8)?;
         regions.push(AudioRegion {
+            sample_codes: None,
             channels: routing.common.clone(),
             label: label.clone(),
             samples: f.samples.clone(),
@@ -567,6 +573,7 @@ pub(super) fn build(
             sources.extend(access.origins(gap.toc_offset * 8..(gap.toc_offset + 1) * 8)?);
         }
         regions.push(AudioRegion {
+            sample_codes: None,
             channels: Routing::new(decoder, gap.stream).common,
             label: format!(
                 "Stream {} · Frame {} · No coded audio",

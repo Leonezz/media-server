@@ -1375,6 +1375,16 @@ enclosing partition and keep the selectors for each level. The schema
 and block-relative row index apply independently to every coded channel.
 All reads share the request budget.
 
+For a selected lossless frame, the decoder attaches the codec's sample
+runs to the matching output or shared region. [AudioRegionPage](playback/src/audio.rs)
+resolves only the visible rows for a measured integer sample. Each
+[sample code](playback/src/audio/codes.rs) projects its logical bits through
+the parent region's original fragments. The CLI, TUI and desktop can jump
+to a residual, predictor warm-up, literal, constant or shared zero declaration
+without replaying folded syntax tables. These are inputs to reconstruction.
+Prediction and stereo mixing still require the enclosing subframes.
+Playback, waveform generation and verification skip the code index.
+
 [E-AC-3](inputs/src/audio/eac3.rs) keeps an access unit's physical syncframes
 together. Count blocks in the primary independent service once. The
 [programme view](../codec/ac3/src/eac3/program.rs) scopes dependent IDs to

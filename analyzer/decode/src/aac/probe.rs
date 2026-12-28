@@ -269,6 +269,7 @@ fn spatial_regions(
             }
         }
         regions.push(AudioRegion {
+            sample_codes: None,
             channels: AudioChannels::routed([0, 1], AudioSharing::LowDelaySurround),
             label: format!("LD-MPS · Set {}", set + 1),
             samples: start * width..end * width,
@@ -388,6 +389,7 @@ pub(super) fn build(
                 "Pair header and left coded channel stream"
             };
             stereo.push(AudioRegion {
+                sample_codes: None,
                 channels: AudioChannels::routed(
                     [usize::from(left.channel), usize::from(right.channel)],
                     reason,
@@ -457,6 +459,7 @@ pub(super) fn build(
         }
         let speaker = core.label(channel);
         regions.push(AudioRegion {
+            sample_codes: None,
             channels: output(channel),
             label: format!("{} · {speaker}", element_name(ch.element, ch.tag)),
             samples: 0..n,
@@ -491,6 +494,7 @@ pub(super) fn build(
         // sub-interval, even when the frame contains eight short windows.
         for (i, filter) in ch.tns_filters.into_iter().enumerate() {
             regions.push(AudioRegion {
+                sample_codes: None,
                 channels: output(channel),
                 label: format!("TNS {i} · {speaker}"),
                 samples: 0..n,
@@ -555,6 +559,7 @@ pub(super) fn build(
             series.push(plot("Prior overlap", "Core sample", "FS", source.overlap));
         }
         regions.push(AudioRegion {
+            sample_codes: None,
             channels: if expanded {
                 output(0)
             } else {
@@ -588,6 +593,7 @@ pub(super) fn build(
             sources.extend(origins(target.bits)?);
             let per_band = target.gains.len() > 1;
             regions.push(AudioRegion {
+                sample_codes: None,
                 channels: if expanded {
                     output(0)
                 } else {
@@ -642,6 +648,7 @@ pub(super) fn build(
             .collect::<Vec<_>>()
             .join(" + ");
         regions.push(AudioRegion {
+            sample_codes: None,
             channels,
             label: format!("SBR · {speakers}"),
             samples: 0..n,
@@ -723,6 +730,7 @@ pub(super) fn build(
             }
         }
         regions.push(AudioRegion {
+            sample_codes: None,
             channels,
             label: format!("SBR · {speaker}"),
             samples: 0..n,
@@ -746,6 +754,7 @@ pub(super) fn build(
         let speaker = core.label(channel);
         let extension_sources = origins(ext.bits)?;
         regions.push(AudioRegion {
+            sample_codes: None,
             channels: output(channel),
             label: format!("SBR harmonics · {speaker}"),
             samples: 0..n,
@@ -776,6 +785,7 @@ pub(super) fn build(
                 return Err(AudioIssue::Configuration);
             }
             regions.push(AudioRegion {
+                sample_codes: None,
                 channels: output(usize::from(ext.channel)),
                 label: format!("SBR {i} · {speaker}"),
                 samples,
@@ -811,6 +821,7 @@ pub(super) fn build(
                 series.retain(|plot| !plot.values.is_empty());
                 let mode = |m: Option<u8>| m.map_or_else(|| "Off".into(), |v| v.to_string());
                 regions.push(AudioRegion {
+                    sample_codes: None,
                     channels: AudioChannels::routed(
                         0..layout.len(),
                         AudioSharing::ParametricStereo,
@@ -859,6 +870,7 @@ pub(super) fn build(
                 sources.extend(origins(bits.clone())?);
             }
             regions.push(AudioRegion {
+                sample_codes: None,
                 channels: AudioChannels::Output(i),
                 label: format!("Output PCM · {}", layout.label(i)),
                 samples: 0..n,

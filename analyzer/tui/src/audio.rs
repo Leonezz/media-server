@@ -14,8 +14,8 @@ use ratatui::{
 use analyzer_app::{AppCommand, AudioPlot, SessionState, StageDataKind};
 use analyzer_core::{EntityAnchor, SourceId, TrackKind};
 use analyzer_playback::{
-    AudioAnalysis, AudioOrigin, AudioRegion, AudioSynthesis, AudioWindow, AudioWindowKind,
-    ChannelAnalysis, DecodeError, frame::measured_ranges,
+    AudioAnalysis, AudioOrigin, AudioRegion, AudioSampleCode, AudioSynthesis, AudioWindow,
+    AudioWindowKind, ChannelAnalysis, DecodeError, frame::measured_ranges,
 };
 use analyzer_runtime::{
     context::bin_samples,
@@ -570,7 +570,7 @@ impl Audio {
             if evidence.regions.is_empty() && view.sample.is_some() {
                 rows.push(Line::styled("No region for sample", DIM));
             }
-            for region in &evidence.regions {
+            for (region, code) in &evidence.regions {
                 rows.push(Line::styled(label(&region.label), ACCENT));
                 if let Some(scope) = region.channels.scope_label() {
                     rows.push(Line::styled(scope, DIM));
@@ -578,6 +578,9 @@ impl Audio {
                 rows.push(
                     format!("Samples {}..{}", region.samples.start, region.samples.end).into(),
                 );
+                if let Some(code) = code {
+                    rows.push(Line::styled(code.label(), ACCENT));
+                }
                 for (field, value) in region.fields.iter().take(MAX_FIELDS) {
                     rows.push(format!("{} {}", label(field), label(value)).into());
                 }
@@ -614,7 +617,7 @@ struct Origin {
 #[derive(Default)]
 struct Evidence<'a> {
     origins: Vec<Origin>,
-    regions: Vec<&'a AudioRegion>,
+    regions: Vec<(&'a AudioRegion, Option<AudioSampleCode>)>,
     partial: bool,
     synthesis: Option<AudioSynthesis>,
     window: Option<AudioWindow<f64>>,
@@ -628,7 +631,7 @@ impl<'a> Evidence<'a> {
             return evidence;
         };
         evidence.limited = probe.fields.len() > MAX_FIELDS;
-        let page = view
+        let mut page = view
             .audio
             .region_page(Some(view.channel), view.sample, 0, MAX_REGIONS);
         evidence.partial = page.partial;
@@ -647,7 +650,11 @@ impl<'a> Evidence<'a> {
                 let region = &probe.regions[index];
                 evidence.limited |=
                     region.fields.len() > MAX_FIELDS || region.series.len() > MAX_SERIES;
-                evidence.regions.push(region);
+                let code = page.sample_codes.remove(&index);
+                if let Some(code) = &code {
+                    evidence.push(&code.sources, code.kind.label());
+                }
+                evidence.regions.push((region, code));
                 if !evidence.window.as_ref().is_some_and(|w| {
                     region.sources.iter().all(|src| {
                         w.current

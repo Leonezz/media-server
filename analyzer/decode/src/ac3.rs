@@ -197,6 +197,7 @@ fn spectrum(
         _ => "Unknown",
     };
     let mut region = AudioRegion {
+        sample_codes: None,
         channels,
         label,
         samples,
@@ -290,6 +291,7 @@ fn enhanced_coupling(
         values,
     };
     Ok(AudioRegion {
+        sample_codes: None,
         channels: AudioChannels::Output(output),
         label,
         samples,
@@ -341,6 +343,7 @@ fn spectral_extension(
         values: extension.bands.iter().map(project).collect(),
     };
     Ok(AudioRegion {
+        sample_codes: None,
         channels: AudioChannels::Output(output),
         label,
         samples,
@@ -522,6 +525,7 @@ fn append_blocks(
             }
         }
         regions.push(AudioRegion {
+            sample_codes: None,
             channels: source.header(layout),
             label: format!("Block {idx}"),
             samples: samples.clone(),
@@ -540,6 +544,7 @@ fn append_blocks(
             )
         {
             regions.push(AudioRegion {
+                sample_codes: None,
                 channels,
                 label: format!("Block {idx} · Rematrix"),
                 samples: samples.clone(),

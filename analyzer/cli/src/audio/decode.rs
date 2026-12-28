@@ -6,8 +6,8 @@ use analyzer_core::{
 };
 use analyzer_playback::{
     AudioAnalysis, AudioChannels, AudioContext, AudioCursor, AudioDecoder, AudioOrigin,
-    AudioProgram, AudioRegion, AudioTerm, AudioWindowKind, DecodedAudioChunk,
-    frame::measured_ranges,
+    AudioProgram, AudioRegion, AudioSampleCode, AudioSampleKind, AudioTerm, AudioWindowKind,
+    DecodedAudioChunk, frame::measured_ranges,
 };
 use analyzer_runtime::context::{analyze_audio_context, bin_samples, decode_audio_interval};
 use serde_json::{Value, json};
@@ -119,7 +119,24 @@ fn contribution(term: &AudioTerm<f64>) -> Value {
     json!({"value":term.value, "sources":sources(&term.sources)})
 }
 
-fn region(index: usize, region: &AudioRegion, series: bool) -> Value {
+fn sample_code(code: &AudioSampleCode) -> Value {
+    let kind = match code.kind {
+        AudioSampleKind::Constant => "constant",
+        AudioSampleKind::Verbatim => "verbatim",
+        AudioSampleKind::WarmUp => "warm_up",
+        AudioSampleKind::RiceResidual => "rice_residual",
+        AudioSampleKind::RawResidual => "raw_residual",
+        AudioSampleKind::ImplicitZero => "implicit_zero",
+    };
+    json!({"kind":kind, "samples":code.samples, "sources":sources(&code.sources)})
+}
+
+fn region(
+    index: usize,
+    region: &AudioRegion,
+    series: bool,
+    code: Option<&AudioSampleCode>,
+) -> Value {
     let channels = match &region.channels {
         AudioChannels::Output(i) => json!({"kind":"output","outputs":[i]}),
         AudioChannels::Shared(group) => {
@@ -141,8 +158,12 @@ fn region(index: usize, region: &AudioRegion, series: bool) -> Value {
             row
         })
         .collect::<Vec<_>>();
-    json!({"index":index,"channels":channels,"label":region.label,"samples":region.samples,"fields":region.fields,
-        "sources":sources(&region.sources),"series":measurements})
+    let mut result = json!({"index":index,"channels":channels,"label":region.label,"samples":region.samples,"fields":region.fields,
+        "sources":sources(&region.sources),"series":measurements});
+    if let Some(code) = code {
+        result["sample_code"] = sample_code(code);
+    }
+    result
 }
 
 fn measure(q: &Request, a: &AudioAnalysis, report: &mut Report) -> Result<(), ProbeError> {
@@ -189,7 +210,14 @@ fn measure(q: &Request, a: &AudioAnalysis, report: &mut Report) -> Result<(), Pr
             report.data["rows"] = Value::Array(
                 page.indices
                     .into_iter()
-                    .map(|index| region(index, &probe.regions[index], q.series))
+                    .map(|index| {
+                        region(
+                            index,
+                            &probe.regions[index],
+                            q.series,
+                            page.sample_codes.get(&index),
+                        )
+                    })
                     .collect(),
             );
             report.data["next_cursor"] = json!(page.next_cursor);

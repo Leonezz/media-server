@@ -420,6 +420,9 @@ pub(crate) enum AudioIssue {
     #[context(from = analyzer_playback::IntegerPcmError)]
     #[error("Invalid integer PCM output")]
     IntegerPcm,
+    #[context(from = analyzer_playback::AudioSampleCodeError)]
+    #[error("Invalid coded sample evidence")]
+    SampleCode,
     #[error("{0}")]
     Unsupported(&'static str),
     #[error("Damaged or empty audio packet")]
@@ -595,6 +598,7 @@ impl Diagnostic for AudioIssue {
             Self::Ac3(source) => source.diagnostic_or("ac3.frame"),
             Self::Flac(source) => source.diagnostic_or("flac.frame"),
             Self::IntegerPcm(_) => reason!("audio.integer_pcm"),
+            Self::SampleCode(_) => reason!("audio.sample_code"),
             Self::Unsupported(_) => reason!("audio.unsupported"),
             Self::Damaged => reason!("audio.damaged"),
             Self::MissingHeader => reason!("audio.missing_header"),

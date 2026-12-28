@@ -101,9 +101,9 @@ fn right_channel_only_offers_its_own_or_shared_regions() {
         evidence
             .regions
             .iter()
-            .any(|r| r.channels == analyzer_playback::AudioChannels::Output(1))
+            .any(|(r, _)| r.channels == analyzer_playback::AudioChannels::Output(1))
     );
-    for (region, index) in evidence.regions.iter().zip(page.indices) {
+    for ((region, _), index) in evidence.regions.iter().zip(page.indices) {
         assert!(std::ptr::eq(*region, &probe.regions[index]));
         assert_ne!(region.channels, analyzer_playback::AudioChannels::Output(0));
     }
@@ -135,7 +135,39 @@ fn flac_pins_the_integer_at_the_original_stream_index_after_a_seek() {
             text.contains(&format!("PCM[22] {value} · 24 bit · native #150")),
             "{text}"
         );
+        let detail = screen(&mut ui, engine.active_tab(), Some(&result), true, 100, 64);
+        assert!(detail.contains("Verbatim sample · 22..23"), "{detail}");
+        let jump = ui
+            .key(Enter, engine.active_tab(), Some(&result), true)
+            .unwrap();
+        assert_eq!(
+            jump,
+            AppCommand::RevealAudioSource(AudioOrigin {
+                frame_id: id,
+                bits: 11_432..11_456,
+            })
+        );
     }
+    for _ in 0..2 {
+        assert!(
+            ui.key(Right, engine.active_tab(), Some(&result), true)
+                .is_none()
+        );
+    }
+    let side = ui
+        .key(Enter, engine.active_tab(), Some(&result), true)
+        .unwrap();
+    assert_eq!(
+        side,
+        AppCommand::RevealAudioSource(AudioOrigin {
+            frame_id: id,
+            bits: 12_014..12_039,
+        })
+    );
+    engine.reduce(side);
+    assert_eq!(engine.active_tab().analysis_view, AnalysisView::Bitstream);
+    engine.reduce(AppCommand::NavigateBack);
+    assert_eq!(engine.active_tab().audio_focus.sample, Some(22));
 }
 
 #[test]
