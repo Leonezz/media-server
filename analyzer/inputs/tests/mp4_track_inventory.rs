@@ -3963,3 +3963,210 @@ fn enhanced_ac3_configures_from_dec3_and_checks_each_real_sample_in_place() {
             .all(|&id| !wrong.frame(id).unwrap().is_corrupted)
     );
 }
+
+mod parameter_coverage {
+    use analyzer_inputs::{DecoderParameters, Inputs, ParameterCoverage};
+    use mp4_adapter::cenc::{CencKey, CencProtectionConfig};
+    use mp4_formats::boxes::SampleGroupDescriptionBox;
+
+    use super::*;
+
+    fn protected(entry: &SampleEntry) -> SampleEntry {
+        let protection = CencProtectionConfig::cenc(CencKey::new([1; 16], [2; 16]));
+        let video = !matches!(entry, SampleEntry::Mp4a { .. });
+        entry
+            .into_encrypted(FourCC::CENC, 0x0001_0000, protection.to_tenc(video))
+            .unwrap()
+    }
+
+    #[test]
+    fn protected_video_reports_actual_samples_without_claiming_a_decoder_or_changes() {
+        let (hev1, _, _) = hev1_fixture();
+        for entry in [avc_entry(), hev1] {
+            let session = single_video_file(protected(&entry), &[b"a", b"b", b"c"]);
+            assert!(session.tracks[0].codec.id().is_none());
+            assert_eq!(session.indexed_samples(TrackId(0)), 0);
+            assert_eq!(session.frames.len(), 3);
+            for frame in &session.frames {
+                assert_eq!(
+                    session.mp4_description(frame.id).unwrap().status,
+                    Mp4DescriptionStatus::Encrypted
+                );
+                assert!(session.parameter_changes(frame.id).is_empty());
+                assert!(session.parameter_declarations(frame.id).is_none());
+            }
+            let gaps = session.parameter_coverage();
+            assert_eq!(
+                gaps,
+                ParameterCoverage {
+                    uninterpreted_samples: 3,
+                    ..Default::default()
+                }
+            );
+            assert!(!gaps.changes_complete());
+            assert!(!gaps.is_complete());
+        }
+    }
+
+    #[test]
+    fn only_selected_protected_slots_limit_known_slice_users() {
+        let (clear, _, _, idr) = avc3_fixture();
+        let idr = prefixed(&idr);
+        let encrypted = protected(&clear);
+        for selected in [false, true] {
+            let session = video_file(clear.clone(), &[&idr, &idr], |table| {
+                table.stsd.entries.push(encrypted.clone());
+                if selected {
+                    table.stsc.entries[0].samples_per_chunk = 1;
+                    table.stsc.entries.push(StscEntry {
+                        first_chunk: NonZeroU32::new(2).unwrap(),
+                        sample_description_index: NonZeroU32::new(2).unwrap(),
+                        samples_per_chunk: 1,
+                    });
+                    table.stco.offsets.push(idr.len() as u64);
+                }
+            });
+            let gaps = session.parameter_coverage();
+            assert_eq!(gaps.uninterpreted_samples, u64::from(selected));
+            assert_eq!(gaps.changes_complete(), !selected);
+            assert_eq!(gaps.is_complete(), !selected);
+            let slice = session.frames[1].sub_units[0];
+            let pps = session.parameter_activation(slice).unwrap().pps.unwrap();
+            let users = session.parameter_users(pps).unwrap();
+            assert_eq!(users.len(), if selected { 1 } else { 2 });
+            assert_eq!(users[0], slice);
+        }
+    }
+
+    #[test]
+    fn invalid_descriptions_and_rejected_transactions_have_different_coverage() {
+        let (mut invalid, _, _, idr) = avc3_fixture();
+        let SampleEntry::Avc { avcc, .. } = &mut invalid else {
+            unreachable!()
+        };
+        *avcc = Bytes::from_static(&[1]);
+        let opaque = single_video_file(invalid, &[&prefixed(&idr)]);
+        assert_eq!(opaque.parameter_coverage().uninterpreted_samples, 1);
+        assert!(!opaque.parameter_coverage().changes_complete());
+
+        let rejected = single_video_file(avc3_fixture().0, &[&[0, 0]]);
+        let gaps = rejected.parameter_coverage();
+        assert_eq!(gaps.uninterpreted_samples, 0);
+        assert_eq!(gaps.failed_pictures, 1);
+        assert!(gaps.changes_complete());
+        assert!(!gaps.is_complete());
+    }
+
+    #[test]
+    fn protected_audio_and_unused_video_descriptions_have_no_parameter_gap() {
+        let audio = audio_fragment(protected(&aac_entry(2, &[0x11, 0x90])));
+        let session = Inputs::from_bytes("audio.mp4", audio.into(), None).unwrap();
+        assert_eq!(session.frames.len(), 1);
+        assert!(session.parameter_coverage().is_complete());
+        let init = single_video_file(protected(&avc_entry()), &[]);
+        assert!(init.frames.is_empty());
+        assert!(init.parameter_coverage().is_complete());
+    }
+
+    #[test]
+    fn protected_formats_are_scoped_to_the_selected_description() {
+        let av1 = protected(&SampleEntry::Av1 {
+            visual: VisualSampleEntryHeader::new(64, 64),
+            av1c: Bytes::from_static(&[0x81, 0x08, 0x0c, 0]),
+            pasp: None,
+            btrt: None,
+            visual_ext: Default::default(),
+        });
+        // Both stsd slots are encv. Track-level encryption metadata may
+        // describe the unused first slot, which must not affect the second.
+        let session = video_file(protected(&avc_entry()), &[b"opaque"], |table| {
+            table.stsd.entries.push(av1);
+            table.stsc.entries[0].sample_description_index = NonZeroU32::new(2).unwrap();
+        });
+        assert_eq!(session.frames.len(), 1);
+        assert!(session.parameter_coverage().is_complete());
+    }
+
+    #[test]
+    fn nonlocal_avc_samples_count_once_without_binding_local_bytes() {
+        let mut external = avc_entry();
+        let SampleEntry::Avc { visual, .. } = &mut external else {
+            unreachable!()
+        };
+        visual.data_reference_index = 2;
+        let session = single_video_file(external, &[b"not local"]);
+        assert!(session.frames.is_empty());
+        assert_eq!(session.parameter_coverage().uninterpreted_samples, 1);
+    }
+
+    fn essential_group() -> SampleGroupDescriptionBox {
+        SampleGroupDescriptionBox::decode_exact(
+            &b"\x03\0\0\0esgh\0\0\0\x08\0\0\0\x01\0\0\0\x01\0\0\0\x01stsd"[..],
+        )
+        .unwrap()
+    }
+
+    #[test]
+    fn blocked_tables_require_samples_and_unambiguous_video_formats() {
+        let blocked = |samples: &[&[u8]], second: SampleEntry| {
+            video_file(avc_entry(), samples, |table| {
+                table.sgpd.push(essential_group());
+                table.stsd.entries.push(second);
+                table.stsc.entries[0].sample_description_index = NonZeroU32::new(2).unwrap();
+            })
+        };
+        let hevc = protected(&hev1_fixture().0);
+        let session = blocked(&[b"a", b"b"], hevc.clone());
+        assert!(session.frames.is_empty());
+        assert_eq!(session.parameter_coverage().uninterpreted_samples, 2);
+        assert!(!session.parameter_coverage().changes_complete());
+        let mixed = blocked(&[b"a"], opaque_entry());
+        assert!(mixed.parameter_coverage().is_complete());
+        let init = video_file(hevc, &[], |table| table.sgpd.push(essential_group()));
+        assert!(init.parameter_coverage().is_complete());
+    }
+
+    #[test]
+    fn blocked_fragments_count_each_traf_but_preserve_earlier_successes() {
+        use mp4_adapter::{demux::Mp4Demuxer, mux::Fmp4Muxer};
+        use mp4_formats::{boxes::MovieFragmentBox, header::parse_child_boxes};
+        use std::io::Cursor;
+
+        let (entry, _, _, idr) = avc3_fixture();
+        let idr = prefixed(&idr);
+        let (movie, payload) = video_layout(entry, &[&idr, &idr, &idr], |_| {});
+        let source = Cursor::new(build_mp4(&movie, &payload));
+        let mut demux = Mp4Demuxer::open(source, Default::default()).unwrap();
+        let mut fragments = Vec::new();
+        let mut mux = Fmp4Muxer::new(&mut fragments, Default::default());
+        while let Some(frame) = demux.next_frame().unwrap() {
+            mux.write_frame(&frame).unwrap();
+        }
+        assert_eq!(mux.finish().unwrap().fragments_written, 3);
+
+        // Keep the first successful fragment, then introduce an essential
+        // group. Its exclusion persists even without a repeated declaration.
+        let mut boxes = parse_child_boxes(fragments.into()).unwrap();
+        let second = boxes
+            .iter_mut()
+            .filter(|child| child.header.box_type == FourCC::MOOF)
+            .nth(1)
+            .unwrap();
+        let mut moof = MovieFragmentBox::decode_exact(second.payload.clone()).unwrap();
+        let traf = &mut moof.trafs[0];
+        let mut group = essential_group();
+        group.default_sample_description_index = Some(0x10001);
+        let extra = encode_box(FourCC::SGPD, &group).unwrap().len() as i32;
+        traf.sgpd.push(group);
+        *traf.truns[0].data_offset.as_mut().unwrap() += extra;
+        second.payload = moof.encode_to_bytes().unwrap();
+        let mut wire = Vec::new();
+        for child in boxes {
+            wire.extend(child.encode_to_bytes().unwrap());
+        }
+        let session = Inputs::from_bytes("blocked.mp4", wire.into(), None).unwrap();
+        assert_eq!(session.indexed_samples(TrackId(0)), 1);
+        assert_eq!(session.parameter_coverage().uninterpreted_samples, 2);
+        assert!(!session.parameter_coverage().changes_complete());
+    }
+}

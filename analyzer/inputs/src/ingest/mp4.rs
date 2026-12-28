@@ -159,6 +159,7 @@ impl Configuration {
 #[derive(Debug, Clone, Default)]
 pub(crate) struct Mp4Records {
     pub(crate) parameters: crate::index::parameters::mp4::Mp4Parameters,
+    pub(crate) uninterpreted_parameter_samples: u64,
     pub(crate) frames: imbl::HashMap<FrameId, Mp4Record>,
     durations: Mp4Durations,
     descriptions: imbl::HashMap<TrackId, Arc<[Mp4Description]>>,
@@ -202,6 +203,11 @@ pub(crate) fn cenc_sample(
 }
 
 impl Mp4Records {
+    fn note_uninterpreted_parameter_samples(&mut self, count: u64) {
+        self.uninterpreted_parameter_samples =
+            self.uninterpreted_parameter_samples.saturating_add(count);
+    }
+
     pub(crate) fn configuration_base(
         &self,
         configuration: &crate::presentation::Configuration,
@@ -487,6 +493,9 @@ struct Mp4Indexer {
 
 struct Track {
     id: TrackId,
+    /// Whole-track counts are conclusive only for a nonempty stsd with
+    /// no other possible codec, even if an essential group blocks layout.
+    avc_hevc_only: bool,
     config: Option<(u64, FrameId)>,
     gop: u32,
     video: video::Track,
@@ -506,9 +515,10 @@ impl Track {
         self.video.invalidate();
     }
 
-    fn new(id: TrackId) -> Self {
+    fn new(id: TrackId, avc_hevc_only: bool) -> Self {
         Self {
             id,
+            avc_hevc_only,
             config: None,
             gop: 0,
             video: video::Track::default(),

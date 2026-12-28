@@ -19,6 +19,10 @@ pub struct ParameterCoverage {
     pub unavailable: bool,
     /// The collector rejected input or reported an abnormal end.
     pub capture_incomplete: bool,
+    /// MP4 samples whose AVC or HEVC descriptions could not be interpreted,
+    /// including a blocked track when all its descriptions are AVC or HEVC.
+    /// A rejected transaction on a usable description is separate.
+    pub uninterpreted_samples: u64,
     /// Parameter observations not retained by the change history budget.
     pub omitted_changes: usize,
     /// Smallest affected record ID. Later records may still be retained.
@@ -40,7 +44,10 @@ pub struct ParameterCoverage {
 impl ParameterCoverage {
     /// Whether the parameter history was available and retained in full.
     pub fn changes_complete(&self) -> bool {
-        !self.unavailable && !self.capture_incomplete && self.omitted_changes == 0
+        !self.unavailable
+            && !self.capture_incomplete
+            && self.uninterpreted_samples == 0
+            && self.omitted_changes == 0
     }
 
     /// Whether a negative or exact consumer count is supported by this index.
@@ -52,6 +59,9 @@ impl ParameterCoverage {
     pub(super) fn include(&mut self, other: Self) {
         self.unavailable |= other.unavailable;
         self.capture_incomplete |= other.capture_incomplete;
+        self.uninterpreted_samples = self
+            .uninterpreted_samples
+            .saturating_add(other.uninterpreted_samples);
         self.omitted_changes = self.omitted_changes.saturating_add(other.omitted_changes);
         self.first_omitted_change = self
             .first_omitted_change

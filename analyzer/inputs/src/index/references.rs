@@ -589,7 +589,11 @@ impl DecoderParameters for AnalysisSession {
 
     fn parameter_coverage(&self) -> ParameterCoverage {
         use crate::CaptureEnd;
+        let index = self.builtin();
         let mut coverage = ParameterCoverage {
+            uninterpreted_samples: index.map_or(0, |index| {
+                index.container_configs.mp4.uninterpreted_parameter_samples
+            }),
             capture_incomplete: self.capture.is_some_and(|boundary| {
                 boundary.first_rejected.is_some()
                     || matches!(
@@ -600,7 +604,7 @@ impl DecoderParameters for AnalysisSession {
             ..Default::default()
         };
         for codec in [crate::codecs::AVC_ID, crate::codecs::HEVC_ID] {
-            if let Some(video) = self.builtin().and_then(|index| index.video(codec)) {
+            if let Some(video) = index.and_then(|index| index.video(codec)) {
                 coverage.include(ParameterCoverage {
                     omitted_changes: video.omitted_parameter_changes(),
                     first_omitted_change: video.first_omitted_change(),
