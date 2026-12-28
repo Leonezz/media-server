@@ -1,0 +1,309 @@
+//! AVM v1.0.0 --sb-size=64 --tile-columns=1 --disable-loopfilters-across-tiles=1.
+//! 128x16, --cpu-used=9 --qp=140 unless noted. The ramp is 80 + (x + y)/8.
+//! Keep tile data fixed when changing a control. Every variant is independently
+//! decoded by the optional avmdec test, including those we cannot reconstruct.
+use super::*;
+use codec_av2::{
+    decode::check_unit,
+    frame::{Av2FrameContext, Av2FrameInfo, Av2ReferenceSources},
+};
+use wire_codec::{BitHit, BitPos, SyntaxValue, WireInspectWith};
+
+// Monochrome, one group, two columns. The last two bits of byte 18 are the Y passes.
+const COLUMNS: &[u8] = &[
+    0x01, 0x08, 0x0b, 0x04, 0x82, 0x04, 0x98, 0xff, 0xf8, 0xc3, 0xf7, 0x78, 0xc1, 0x10, 0x12, 0x10,
+    0xf1, 0x91, 0x83, 0x00, 0x05, 0x01, 0x64, 0x53, 0x7c, 0x94, 0xc0, 0x27, 0x45, 0xe3, 0x7e, 0x05,
+    0x78,
+];
+
+// 16x128, --tile-rows=1. Two gently stepped tiles.
+const ROWS: &[u8] = &[
+    0x01, 0x08, 0x0b, 0x04, 0x82, 0x04, 0x8d, 0xbf, 0xf8, 0xc3, 0xf7, 0x78, 0xc1, 0x10, 0x12, 0x10,
+    0xf1, 0x91, 0x83, 0x00, 0x05, 0xa9, 0xb8, 0xc9, 0xf5, 0xb9, 0x50, 0xa9, 0xb8, 0xc9, 0xf5, 0xb8,
+    0x70,
+];
+
+// 4:2:0, no deblocking. Enable one chroma plane independently of the luma pass.
+const COLOR: &[u8] = &[
+    0x01, 0x08, 0x0c, 0x04, 0x82, 0x0a, 0x63, 0xff, 0xe3, 0x87, 0x3b, 0xbc, 0x8d, 0xd0, 0x44, 0x1b,
+    0x10, 0xf1, 0x91, 0x80, 0x00, 0x09, 0x01, 0x64, 0x53, 0x7c, 0x95, 0x4e, 0x54, 0xcb, 0x64, 0x3a,
+    0x27, 0x45, 0xe3, 0x7e, 0x05, 0x86, 0x32, 0xb6, 0x27, 0xb0, 0xc0,
+];
+
+// The same 4:2:0 input with --num-tile-groups=2, both luma and chroma filtered.
+const GROUPS: &[u8] = &[
+    0x01, 0x08, 0x0c, 0x04, 0x82, 0x0a, 0x63, 0xff, 0xe3, 0x87, 0x3b, 0xbc, 0x8d, 0xd0, 0x44, 0x10,
+    0x10, 0xf1, 0xf1, 0x83, 0xc0, 0x40, 0x01, 0x64, 0x53, 0x7c, 0x95, 0x4e, 0x54, 0xcb, 0x64, 0x3a,
+    0x0d, 0x10, 0x38, 0x27, 0x45, 0xe3, 0x7e, 0x05, 0x86, 0x32, 0xb6, 0x27, 0xb0, 0xc0,
+];
+
+// 4:2:0, one tile, deblocking on.
+const SINGLE: &[u8] = &[
+    0x01, 0x08, 0x0c, 0x04, 0x82, 0x0a, 0x63, 0xff, 0xe3, 0x87, 0x3b, 0xbc, 0x8d, 0xd0, 0x44, 0x15,
+    0x10, 0xf1, 0x46, 0x0f, 0x00, 0x01, 0x64, 0x53, 0x7c, 0x95, 0x4e, 0x54, 0xcb, 0x64, 0x37, 0x42,
+    0x0b, 0x2f, 0x14, 0x80, 0x08,
+];
+
+// Solid 10-bit 4:2:0 --lossless=1.
+const LOSSLESS: &[u8] = &[
+    0x01, 0x08, 0x0c, 0x04, 0x82, 0x0d, 0x8f, 0xff, 0x8e, 0x1c, 0xee, 0xc2, 0x37, 0x41, 0x10, 0x29,
+    0x10, 0xe3, 0x00, 0x00, 0x11, 0x00, 0x08, 0x28, 0x1b, 0xd9, 0x28, 0xfb, 0x7b, 0x5f, 0x40, 0x9a,
+    0xbf, 0xc1, 0x05, 0x3f, 0xdb, 0xdc, 0x40, 0x00, 0x08, 0x28, 0x1b, 0xd9, 0x28, 0xfb, 0x7b, 0x5f,
+    0x40, 0x9a, 0xbf, 0xc1, 0x05, 0x3f, 0xdb, 0xdc, 0x40,
+];
+
+// Monochrome with a single CDEF strength.
+const CDEF: &[u8] = &[
+    0x01, 0x08, 0x0b, 0x04, 0x82, 0x04, 0x98, 0xff, 0xf8, 0xc3, 0xf7, 0x78, 0xe1, 0x10, 0x14, 0x10,
+    0xf1, 0x91, 0x80, 0x84, 0x50, 0x00, 0x05, 0x01, 0x64, 0x53, 0x7c, 0x94, 0xc0, 0x27, 0x45, 0xe3,
+    0x7e, 0x05, 0x78,
+];
+
+// --qp=150. Only guided detail, Y = 48 + ((x + 2*y) % 113)/4*4.
+const GDF: &[u8] = &[
+    0x01, 0x08, 0x0b, 0x04, 0x82, 0x04, 0x98, 0xff, 0xf8, 0xc3, 0xf7, 0x78, 0xd0, 0x88, 0x2d, 0x10,
+    0xee, 0xc9, 0x60, 0x38, 0x00, 0x07, 0x0a, 0x3d, 0xc7, 0x4f, 0xfe, 0x11, 0x6d, 0xd4, 0x60, 0x69,
+    0xfa, 0x46, 0x96, 0x30, 0xcd, 0x6d, 0x92, 0x87, 0xdd, 0xcc, 0xdc, 0x58, 0x99, 0xb8, 0x14, 0x4c,
+    0x83, 0xb9, 0x4b, 0x62, 0xe8, 0xf7, 0x07, 0xd0, 0x48, 0xb3, 0xd4, 0x32,
+];
+
+// 128x32 at --cpu-used=2 --qp=150. Only PC Wiener.
+const RESTORE: &[u8] = &[
+    0x01, 0x08, 0x0d, 0x04, 0x82, 0x0a, 0x64, 0xff, 0xf1, 0xc3, 0x9d, 0xde, 0x46, 0xe9, 0x04, 0x40,
+    0x2a, 0x10, 0xe3, 0x25, 0x80, 0x80, 0x00, 0x11, 0xa7, 0xc6, 0x76, 0xf3, 0x3f, 0xff, 0xd6, 0x88,
+    0xd3, 0x4b, 0x2b, 0xf4, 0xff, 0xff, 0xff, 0x3d, 0x82, 0xf8, 0xa7, 0xc6, 0x76, 0xf3, 0x3f, 0xff,
+    0xd6, 0x87, 0xab, 0xb4, 0x82, 0x7f, 0xff, 0xfc, 0x74, 0xed, 0x80,
+];
+
+// Restoration allowed by the sequence but every plane selects RESTORE_NONE.
+const RESTORE_NONE: &[u8] = &[
+    0x01, 0x08, 0x0b, 0x04, 0x82, 0x04, 0x98, 0xff, 0xf8, 0xc3, 0xf7, 0x78, 0xc8, 0x22, 0x14, 0x10,
+    0xe3, 0x25, 0x80, 0x00, 0x07, 0x30, 0xc1, 0x7a, 0xff, 0xf8, 0x25, 0x32, 0xd0, 0x30, 0xc1, 0x7a,
+    0xff, 0xec, 0x1d,
+];
+
+// 4:2:0 with diagonal luma CCSO and band offsets only on U and V.
+const CCSO: &[u8] = &[
+    0x01, 0x08, 0x0c, 0x04, 0x82, 0x0a, 0x63, 0xff, 0xe3, 0x87, 0x3b, 0xbc, 0x8d, 0xd1, 0x22, 0x39,
+    0x10, 0xf1, 0x91, 0x80, 0x8e, 0x60, 0x00, 0x00, 0x00, 0x02, 0x02, 0x00, 0x00, 0x00, 0x06, 0xe0,
+    0x00, 0x00, 0x4a, 0x00, 0x00, 0x00, 0x00, 0x01, 0x98, 0x00, 0x00, 0x16, 0xa0, 0x00, 0x00, 0x00,
+    0x00, 0x00, 0x0a, 0x46, 0x0a, 0xa2, 0xee, 0xb4, 0x9b, 0x03, 0x03, 0xdd, 0x2a, 0x50, 0x47, 0x6c,
+    0x59, 0xa7, 0x16, 0x73, 0x55, 0xaf, 0x33, 0x38, 0x7a,
+];
+
+// Three 128x16 monochrome frames, --enable-tip=0 --lag-in-frames=0.
+// The key selects vertical CCSO. Both inter frames use the preceding parameters.
+const INHERIT: &[u8] = &[
+    0x01, 0x08, 0x15, 0x04, 0x80, 0x04, 0x80, 0x06, 0x3f, 0xfe, 0x0c, 0xc0, 0x00, 0x00, 0x1f, 0x77,
+    0x35, 0x04, 0xd3, 0xe5, 0xdf, 0xc7, 0x8a, 0xd9, 0x37, 0x10, 0xf0, 0x07, 0x0a, 0x20, 0xc6, 0x36,
+    0xdb, 0x61, 0xb6, 0xd8, 0x00, 0x00, 0x00, 0xd2, 0x83, 0x14, 0x00, 0x2a, 0x80, 0x00, 0x10, 0xa8,
+    0x23, 0xf7, 0xfd, 0xe7, 0x54, 0x1f, 0xf9, 0x18, 0x83, 0x36, 0xa5, 0xb8, 0xb6, 0x7a, 0x75, 0xb2,
+    0xa8, 0x23, 0xf7, 0xfd, 0xe7, 0x54, 0x1f, 0xf9, 0x18, 0x83, 0x52, 0x68, 0x59, 0xe9, 0xd6, 0xd8,
+    0x01, 0x08, 0x0d, 0x1c, 0xf8, 0x09, 0x32, 0x04, 0x60, 0x1c, 0x30, 0x01, 0x42, 0xc0, 0x42, 0xc0,
+    0x01, 0x08, 0x0d, 0x1c, 0xf8, 0x11, 0x52, 0x04, 0x60, 0x1d, 0x18, 0x01, 0x4a, 0x40, 0x4a, 0x40,
+];
+
+// Replace just the middle inter frame with its original local diagonal CCSO.
+const LOCAL: &[u8] = &[
+    0x01, 0x08, 0x1a, 0x1c, 0xf8, 0x09, 0x32, 0x04, 0x60, 0x18, 0x37, 0xb6, 0xdb, 0x00, 0x0c, 0x20,
+    0x00, 0x00, 0x80, 0x00, 0x01, 0x55, 0x40, 0xc0, 0x01, 0x42, 0xc0, 0x42, 0xc0,
+];
+
+fn change(bytes: &[u8], i: usize, value: u8) -> Vec<u8> {
+    let mut data = bytes.to_vec();
+    data[i] = value;
+    data
+}
+
+fn accepted() -> Vec<(Vec<u8>, &'static str)> {
+    let plain = "ca75153e0f1e11d14ab5f6166648a158eafd0640c229c53f14064f2a1afd4c0a";
+    vec![
+        (
+            change(COLUMNS, 12, 0x81),
+            "16da32c81c7331d4025ee4a18003158f3924043e614c59d5d2e098a22e51102c",
+        ), // filtering across tiles allowed
+        (change(COLUMNS, 18, 0x80), plain), // both Y passes off
+        (change(COLUMNS, 18, 0x81), plain), // horizontal edges only
+        (
+            change(ROWS, 18, 0x82),
+            "9e608e1452ddc035d327e6cf50c3307489d8ca63549b7ce2c90a1591c1564646",
+        ), // vertical edges only
+        (
+            COLOR.to_vec(),
+            "dfae2c37c406111e330dd49c3fc655f620e3112508427996af6e9cbf9539a98f",
+        ),
+        (
+            SINGLE.to_vec(),
+            "2f54a8ac5addeded892d21c62d732c721d2ca8b4b9fd677534f02a16f8bfe063",
+        ),
+        (
+            LOSSLESS.to_vec(),
+            "3748e80eb34fb05cc0b97c408bc0f1f40aa6f05103f4da9c17d50485332a25c7",
+        ),
+        (change(CDEF, 20, 0), plain), // zero primary and secondary strengths
+        (
+            RESTORE_NONE.to_vec(),
+            "57b7c617dac1185be5ae2b806d0215a967e3ad5cea72229859cf67acc8e8cd2b",
+        ),
+        (
+            change(CCSO, 20, 0x8c),
+            "ec6865af9b738a9493a3518aaa4bca4adea8ec288b2494ce6211a51015fd50d2",
+        ), // vertical luma taps only
+        (
+            INHERIT.to_vec(),
+            "efda5453ff4291802641e1a267b0d704787da5d534ee1d096de5a0881779d82d",
+        ),
+    ]
+}
+
+fn unsupported() -> Vec<(Vec<u8>, &'static str)> {
+    let deblock = "tile-independent deblocking";
+    let mut cases = vec![
+        (COLUMNS.to_vec(), deblock),
+        (change(COLUMNS, 18, 0x82), deblock),
+        (change(ROWS, 18, 0x81), deblock),
+        (GROUPS.to_vec(), deblock),
+        (CDEF.to_vec(), "tile-independent CDEF"),
+        (GDF.to_vec(), "tile-independent GDF"),
+        (RESTORE.to_vec(), "tile-independent loop restoration"),
+        (CCSO.to_vec(), "tile-independent CCSO"),
+    ];
+    for chroma in [0x40, 0x80] {
+        let mut bytes = change(COLOR, 19, 0x81); // harmless horizontal Y pass
+        bytes[20] = chroma;
+        cases.push((bytes, deblock));
+    }
+    cases
+}
+
+fn units(bytes: &[u8]) -> Vec<Av2TemporalUnit> {
+    assemble(bytes, &[(0, bytes.len())])
+}
+
+fn pixels(units: &[Av2TemporalUnit]) -> Vec<u8> {
+    decode(units)
+        .iter()
+        .flat_map(grain::visible_bytes)
+        .collect()
+}
+
+#[test]
+fn only_filters_that_can_cross_an_internal_edge_require_tile_isolation() {
+    for (bytes, digest) in accepted() {
+        let stream = units(&bytes);
+        for unit in &stream {
+            check_unit(unit).unwrap();
+        }
+        assert_eq!(format!("{:x}", Sha256::digest(pixels(&stream))), digest);
+    }
+    for (bytes, reason) in unsupported() {
+        let stream = units(&bytes);
+        let unit = &stream[0];
+        let info = unit.frames()[0].info();
+        assert!(info.has_all_tiles());
+        assert_eq!(info.tile_info.as_ref().unwrap().grid().tile_count(), 2);
+        assert!(matches!(check_unit(unit), Err(DecodeError::Unsupported(s)) if s == reason));
+        assert!(matches!(
+            Decoder::default().decode_frame(unit, 0),
+            Err(DecodeError::Unsupported(s)) if s == reason
+        ));
+    }
+}
+
+#[test]
+fn ccso_reuse_follows_the_selected_reference_and_keeps_the_wire_syntax() {
+    // Slot 0 retains the key, slot 1 has local diagonal taps. The last
+    // picture differs by one bit, the reference list index.
+    for index in [0u8, 1] {
+        let mut bytes = [&INHERIT[..80], LOCAL, &INHERIT[96..]].concat();
+        bytes[118] = (bytes[118] & !1) | index;
+        let stream = units(&bytes);
+        let mut refs = Av2ReferenceSources::default();
+        let mut decoder = Decoder::default();
+        for (i, unit) in stream.iter().enumerate() {
+            let frame = &unit.frames()[0];
+            let state = refs.snapshot().restore();
+            let report = Av2FrameInfo::inspect_bytes_with(
+                unit.obus()[frame.obu_range().start].obu.payload().clone(),
+                Av2FrameContext {
+                    header: frame.header(),
+                    sequence: frame.config().sequence(),
+                    multi_frame: None,
+                    references: Some(&state),
+                    first_picture_in_tu: true,
+                },
+            );
+            assert_eq!(&report.parsed.unwrap(), frame.info());
+            if i == 2 {
+                let plane = frame
+                    .info()
+                    .tools
+                    .as_ref()
+                    .unwrap()
+                    .ccso
+                    .as_ref()
+                    .unwrap()
+                    .planes[0]
+                    .as_ref()
+                    .unwrap();
+                assert_eq!(plane.ccso_ref_idx, Some(index));
+                assert!(plane.parameters.is_none());
+                let node = report
+                    .tree
+                    .find_by_path("frame_header_info.tools.ccso.plane[0].planes.ccso_ref_idx")
+                    .unwrap();
+                assert_eq!(node.value, SyntaxValue::UInt(u64::from(index)));
+                assert_eq!(node.span.start, BitPos::from_total_bits(0, 47));
+                assert_eq!(
+                    report.tree.node_at_bit(node.span.start),
+                    BitHit::Node(node.id)
+                );
+            }
+            refs.observe(frame, true, i).unwrap();
+            if i == 1 || (i == 2 && index == 1) {
+                assert!(matches!(
+                    check_unit(unit),
+                    Err(DecodeError::Unsupported("tile-independent CCSO"))
+                ));
+            } else {
+                check_unit(unit).unwrap();
+            }
+        }
+        decoder.decode_frame(&stream[0], 0).unwrap().unwrap();
+        assert!(matches!(
+            decoder.decode_frame(&stream[1], 0),
+            Err(DecodeError::Unsupported("tile-independent CCSO"))
+        ));
+        assert!(matches!(
+            decoder.decode_frame(&stream[2], 0),
+            Err(DecodeError::MissingReference)
+        ));
+        decoder.decode_frame(&stream[0], 0).unwrap().unwrap();
+    }
+}
+
+#[test]
+#[ignore = "requires the AVM v1.0.0 avmdec reference decoder on PATH"]
+fn tile_filter_samples_match_avm_and_rejected_inputs_are_decodable() {
+    for (bytes, _) in accepted() {
+        let stream = units(&bytes);
+        let reference = grain::avm_output(&stream, OutputMode::Reconstruction);
+        assert_eq!(pixels(&stream), reference);
+    }
+    for (bytes, _) in unsupported() {
+        let reference = grain::avm_output(&units(&bytes), OutputMode::Reconstruction);
+        assert!(!reference.is_empty());
+        if bytes == COLUMNS {
+            // Ignoring the flag used to silently return the cross-tile result.
+            let ignored = pixels(&units(&change(COLUMNS, 12, 0x81)));
+            assert_eq!(
+                reference
+                    .iter()
+                    .zip(ignored)
+                    .filter(|(a, b)| **a != *b)
+                    .count(),
+                106
+            );
+        }
+    }
+}

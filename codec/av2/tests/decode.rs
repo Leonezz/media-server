@@ -94,6 +94,9 @@ mod switch;
 #[path = "decode/temporal.rs"]
 mod temporal;
 
+#[path = "decode/tile_filters.rs"]
+mod tile_filters;
+
 #[test]
 fn multi_frame_defaults_match_reference_pixels_without_altering_source_records() {
     use wire_codec::WireEncode;

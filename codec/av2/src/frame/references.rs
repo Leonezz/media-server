@@ -417,19 +417,15 @@ impl Av2ReferenceState {
             return 0;
         }
         let mut filter_classes = [0; 3];
-        let mut ccso_sizes = [0; 3];
+        let mut ccso = [None; 3];
         if let Some(tools) = &info.tools {
             if let Some(lr) = &tools.restoration {
                 for (count, p) in filter_classes.iter_mut().zip(&lr.planes) {
                     *count = p.class_count;
                 }
             }
-            if let Some(ccso) = &tools.ccso {
-                for (size, p) in ccso_sizes.iter_mut().zip(&ccso.planes) {
-                    if p.is_some() {
-                        *size = ccso.size_log2;
-                    }
-                }
+            if let Some(params) = &tools.ccso {
+                ccso = params.saved_planes(seq.prefix.bit_depth());
             }
         }
         // The spec's monotonically increasing RefCounter is used solely for
@@ -478,7 +474,7 @@ impl Av2ReferenceState {
                 restricted_refs,
                 reference_hint_range,
                 filter_classes,
-                ccso_sizes,
+                ccso,
             })
         })();
         let first_only = matches!(

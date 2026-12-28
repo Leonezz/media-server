@@ -152,6 +152,9 @@ fn check_frame(frame: &Av2CodedFrame) -> Result<(), DecodeError> {
     {
         return Err(DecodeError::InconsistentPicture);
     }
+    if seq.sequence_filter_config.disable_loopfilters_across_tiles {
+        tile_filters::check(info, s.bit_depth())?;
+    }
     mfh::check(frame)?;
     let (width, height) = (s.max_frame_width(), s.max_frame_height());
     let samples = u64::from(width) * u64::from(height);
@@ -246,6 +249,7 @@ mod mfh;
 #[cfg(feature = "decode")]
 mod projection;
 mod switch;
+mod tile_filters;
 
 #[cfg(feature = "decode")]
 mod grain;
