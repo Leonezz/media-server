@@ -185,6 +185,9 @@ jobs:
             if [[ "$bin" == yam_server ]]; then
               mkdir "$stage/$name/config"
               install -m 644 config/config.example.ini "$stage/$name/config/"
+            elif [[ "$bin" == yams-probe ]]; then
+              install -m 644 third_party/rav2d/LICENSE "$stage/$name/LICENSE.rav2d"
+              install -m 644 third_party/rav2d/vendor/dav2d-asm/COPYING "$stage/$name/LICENSE.dav2d"
             fi
             COPYFILE_DISABLE=1 tar -czf "dist/$name.tar.gz" -C "$stage" "$name"
             tar -xzf "dist/$name.tar.gz" -C "$unpack"

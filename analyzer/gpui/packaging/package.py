@@ -18,6 +18,11 @@ ICON = HERE.parent / "assets/analyzer.svg"
 APP_ID = "cc.zhuwenq.yams-analyzer"
 APP = "YAMS Analyzer"
 EXE = "yams-analyzer"
+RAV2D = HERE.parents[2] / "third_party/rav2d"
+DECODER_LICENSES = {
+    "rav2d": RAV2D / "LICENSE",
+    "dav2d": RAV2D / "vendor/dav2d-asm/COPYING",
+}
 
 
 def valid_release_version(version):
@@ -108,6 +113,11 @@ def macos_app(stage, binary, version, identity, credentials, icons):
         "CFBundleIconFile": "Analyzer.icns",
         "CFBundleShortVersionString": version.partition("-")[0],
         "CFBundleVersion": version.replace("-alpha.", "a"),
+        # Existing in-app updaters extract a fixed set of signed bundle files.
+        # Carry the notices in the plist that all versions already extract.
+        "YAMSDecoderLicenses": {
+            name: path.read_text(encoding="utf-8") for name, path in DECODER_LICENSES.items()
+        },
         "LSApplicationCategoryType": "public.app-category.developer-tools",
         "LSMinimumSystemVersion": "12.0",
         "NSHighResolutionCapable": True,
@@ -168,6 +178,8 @@ def linux_app(stage, binary, icons):
     if "not found" in deps or "libopus.so" in deps:
         raise ValueError(f"Missing libraries or dynamically linked Opus:\n{deps}")
     place_binary(binary, root)
+    for name, path in DECODER_LICENSES.items():
+        shutil.copyfile(path, root / f"LICENSE.{name}")
     shutil.copyfile(icons / "icon_256x256.png", root / "Analyzer.png")
     shutil.copyfile(HERE / "install-linux.sh", root / "install.sh")
     (root / "install.sh").chmod(0o755)
