@@ -45,11 +45,12 @@ impl Field {
         graph: &PresentationIndex,
     ) -> Option<Self> {
         let frame = record.frame;
+        // Only source corruption constrains pairing. The doctor computes
+        // propagated damage from this index and may have run on an older snapshot.
         if (!record.sample && !record.format.uses_start_codes())
             || record.projected.is_some_and(|p| p.is_err())
             || record.output == RecordOutput::Suppressed
             || frame.is_corrupted
-            || frame.is_error_propagated
             || !matches!(frame.kind, FrameKind::VideoKey | FrameKind::VideoDelta)
             || record.description.is_some_and(|d| !d.supported)
             || graph.has_display(frame.id) == Some(false)

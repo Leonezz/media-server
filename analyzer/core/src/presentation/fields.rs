@@ -159,7 +159,7 @@ impl PresentationIndex {
         };
         let decision = match basis {
             Ok(basis) => {
-                self.records[first.0 as usize].has_display = Some(true);
+                self.note_display(first);
                 self.suppress_output(second);
                 FieldDecision::Weave(FieldPair {
                     first,

@@ -176,12 +176,22 @@ impl RecordSource {
     }
 }
 
+/// Several codec actions can share a record. A visible action supersedes
+/// a hidden one, but can never lift an explicit output restriction.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Visibility {
+    Unknown,
+    Hidden,
+    Visible,
+    Suppressed,
+}
+
 #[derive(Debug, Clone)]
 struct RecordLinks {
     source: RecordSource,
     actions: Range<usize>,
     restart: Restart,
-    has_display: Option<bool>,
+    visibility: Visibility,
     // A container may timestamp a group without identifying the presentation
     // instant of any individual picture in it.
     unbound_display_time: bool,
@@ -306,7 +316,11 @@ impl PresentationIndex {
     /// Unknown formats still have navigable container timestamps. A display
     /// with a missing picture remains an occurrence at its own time.
     pub fn has_display(&self, record: FrameId) -> Option<bool> {
-        self.records.get(record.0 as usize)?.has_display
+        match self.records.get(record.0 as usize)?.visibility {
+            Visibility::Unknown => None,
+            Visibility::Hidden | Visibility::Suppressed => Some(false),
+            Visibility::Visible => Some(true),
+        }
     }
 
     pub fn displays_for_record(&self, record: FrameId) -> impl Iterator<Item = &DisplayEvent> {
@@ -314,18 +328,24 @@ impl PresentationIndex {
             .flat_map(|a| self.displays_for_action(a.id))
     }
 
-    /// Apply a container constraint after observing every codec action in
-    /// the sample. Preserve the coded display events for inspection and
-    /// keep reconstructions in the reference graph for future pictures.
+    /// Keep all coded displays for inspection, including actions completed
+    /// after the container constraint or field ownership became known.
     pub fn suppress_output(&mut self, record: FrameId) {
-        self.records[record.0 as usize].has_display = Some(false);
+        self.records[record.0 as usize].visibility = Visibility::Suppressed;
     }
 
     pub fn no_display(&mut self, record: FrameId) {
-        // Multiple pictures can belong to one record. Any display wins.
-        self.records[record.0 as usize]
-            .has_display
-            .get_or_insert(false);
+        let visibility = &mut self.records[record.0 as usize].visibility;
+        if *visibility == Visibility::Unknown {
+            *visibility = Visibility::Hidden;
+        }
+    }
+
+    fn note_display(&mut self, record: FrameId) {
+        let visibility = &mut self.records[record.0 as usize].visibility;
+        if *visibility != Visibility::Suppressed {
+            *visibility = Visibility::Visible;
+        }
     }
 
     /// Preserve the source record's clock without assigning it to the
@@ -392,7 +412,7 @@ impl PresentationIndex {
             source,
             actions: self.actions.len()..self.actions.len(),
             restart,
-            has_display: None,
+            visibility: Visibility::Unknown,
             unbound_display_time: false,
         });
     }
@@ -604,7 +624,7 @@ impl PresentationIndex {
             self.repeats.entry(picture).or_default().push(id);
         }
         let record = self.actions[trigger.0 as usize].record;
-        self.records[record.0 as usize].has_display = Some(true);
+        self.note_display(record);
         self.displays.push(DisplayEvent {
             id,
             trigger,
