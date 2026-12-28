@@ -89,11 +89,25 @@ pub struct RtpH264Sequencer {
     declared_pps: Vec<NalUnit>,
 }
 
+/// Build a receiver from the sender's stream description. RFC 6184 §8.1
+/// requires both interleaving properties here. A directionless fmtp parser
+/// can also see recvonly capabilities (§8.2.2, Table 6).
 impl TryFrom<&RtpH264Fmtp> for RtpH264Sequencer {
     type Error = H264SDPError;
 
     fn try_from(params: &RtpH264Fmtp) -> Result<Self, Self::Error> {
-        let mut seq = Self::new(params.packetization_mode.unwrap_or_default(), params.into());
+        let mode = params.packetization_mode.unwrap_or_default();
+        if mode == PacketizationMode::Interleaved {
+            params
+                .sprop_interleaving_depth
+                .ok_or(H264SDPError::MissingStreamParameter(
+                    "sprop-interleaving-depth",
+                ))?;
+            params
+                .sprop_deint_buf_req
+                .ok_or(H264SDPError::MissingStreamParameter("sprop-deint-buf-req"))?;
+        }
+        let mut seq = Self::new(mode, params.into());
         if let Some(sets) = &params.sprop_parameter_sets {
             let mut units = Vec::new();
             for (index, sps) in sets.sps.iter().enumerate() {
@@ -446,6 +460,54 @@ impl RtpBufferedSequencer for RtpH264Sequencer {
         ));
         self.budget = Default::default();
         ready
+    }
+}
+
+#[test]
+fn declared_interleaved_stream_requires_both_buffer_properties() {
+    use wire_codec::TextInspect;
+
+    for (text, missing) in [
+        ("packetization-mode=2", "sprop-interleaving-depth"),
+        (
+            "packetization-mode=2;sprop-deint-buf-req=0",
+            "sprop-interleaving-depth",
+        ),
+        (
+            "packetization-mode=2;sprop-interleaving-depth=0",
+            "sprop-deint-buf-req",
+        ),
+    ] {
+        // The same text remains valid input for directionless inspection.
+        for params in [
+            text.parse::<RtpH264Fmtp>().unwrap(),
+            RtpH264Fmtp::inspect_text(text).parsed.unwrap(),
+        ] {
+            assert_eq!(
+                params.packetization_mode,
+                Some(PacketizationMode::Interleaved)
+            );
+            let Err(error) = RtpH264Sequencer::try_from(&params) else {
+                panic!("accepted a stream without {missing}");
+            };
+            assert!(
+                matches!(error, H264SDPError::MissingStreamParameter(field) if field == missing)
+            );
+            assert_eq!(
+                error.diagnostic().unwrap().code(),
+                "h264.missing_stream_parameter"
+            );
+        }
+    }
+    for text in [
+        "max-fs=102",
+        "packetization-mode=0",
+        "packetization-mode=1",
+        "packetization-mode=2;sprop-interleaving-depth=0;sprop-deint-buf-req=0",
+        "sprop-deint-buf-req=64000;packetization-mode=2;sprop-interleaving-depth=45",
+    ] {
+        let params = text.parse::<RtpH264Fmtp>().unwrap();
+        RtpH264Sequencer::try_from(&params).unwrap();
     }
 }
 
