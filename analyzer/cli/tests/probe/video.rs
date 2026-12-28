@@ -53,6 +53,21 @@ fn av1_operating_points_are_indexed_and_validated_without_a_decoder() {
     assert_eq!(first["temporal_ids"], json!([0, 1, 2, 3, 4, 5, 6, 7]));
     assert_eq!(first["spatial_ids"], json!([0, 1, 2, 3]));
     probe(&["video", "operating-points", VP9], 4);
+    probe(&["video", "operating-points", AV1_SVC, "--track", "99"], 2);
+    probe(
+        &[
+            "video",
+            "refs",
+            AV1_SVC,
+            "--record",
+            "5",
+            "--track",
+            "0",
+            "--av1-operating-point",
+            "3",
+        ],
+        4,
+    );
     probe(&["video", "operating-points", AV1_SVC, "--record", "0"], 2);
     probe(
         &[
@@ -98,6 +113,56 @@ fn av1_operating_points_are_indexed_and_validated_without_a_decoder() {
             ],
             2,
         );
+    }
+}
+
+// FFmpeg 9.1 remux of AV1_SVC, -c copy -an -movflags
+// +empty_moov+frag_keyframe+default_base_moof. The moof begins at byte 759.
+#[cfg(feature = "deep-analysis")]
+#[test]
+fn av1_operating_point_applies_to_init_pairs_and_local_playlists() {
+    let root = tempfile::tempdir().unwrap();
+    let source = include_bytes!("av1-svc.mp4");
+    let (init, part) = source.split_at(759);
+    let init_path = root.path().join("init.mp4");
+    let media = root.path().join("media.m4s");
+    let manifest = root.path().join("media.m3u8");
+    std::fs::write(&init_path, init).unwrap();
+    std::fs::write(&media, part).unwrap();
+    std::fs::write(
+        &manifest,
+        concat!(
+            "#EXTM3U\n#EXT-X-VERSION:7\n#EXT-X-TARGETDURATION:1\n#EXT-X-MEDIA-SEQUENCE:0\n",
+            "#EXT-X-MAP:URI=\"init.mp4\"\n#EXTINF:0.333,\nmedia.m4s\n#EXT-X-ENDLIST\n",
+        ),
+    )
+    .unwrap();
+    for input in [
+        &[
+            media.to_str().unwrap(),
+            "--init",
+            init_path.to_str().unwrap(),
+        ][..],
+        &[manifest.to_str().unwrap()],
+    ] {
+        for (point, record, value) in [("0", 2, 55), ("3", 7, 50)] {
+            let mut args = vec![
+                "video",
+                "pixel",
+                "--display",
+                "3",
+                "--track",
+                "0",
+                "--av1-operating-point",
+                point,
+                "--xy",
+                "16,16",
+            ];
+            args.extend_from_slice(input);
+            let pixel = report(&args);
+            assert_eq!(pixel["selection"]["record"], record);
+            assert_eq!(pixel["data"]["samples"]["value"], value);
+        }
     }
 }
 

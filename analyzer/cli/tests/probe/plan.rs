@@ -70,6 +70,15 @@ fn plan_reuses_the_snapshot_and_returns_the_single_command_results_in_order() {
 fn av1_operating_point_is_bound_to_the_recording_for_all_requests() {
     let list = json!({"id":"points","command":"video.operating_points"});
     let plan = json!({"version":1,"queries":[list]});
+    for options in [
+        &["--track", "0"][..],
+        &["--av1-operating-point", "0"],
+        &["--track", "0", "--av1-operating-point", "4"],
+    ] {
+        let mut args = vec!["run", AV1_SVC, "--stdio"];
+        args.extend_from_slice(options);
+        probe(&args, 2);
+    }
     let body = from_stdin(&["run", AV1_SVC, "--plan", "-"], plan.to_string(), 0);
     let result: Value = serde_json::from_str(&body).unwrap();
     assert_eq!(
