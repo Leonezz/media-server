@@ -1,4 +1,4 @@
-//! Pure deterministic Sans-I/O Media over QUIC client engine (`MoqClientEngine<T>`).
+//! Sans-I/O Media over QUIC client engine (`MoqClientEngine<T>`).
 //!
 //! Couples `moq_quinn_proto::Endpoint` + [`QuicMoqConnectionDriver`] + [`MoqIngestEngine`] +
 //! [`moq_adapter::egress::MoqEgressEngine`] + monomorphized [`WireTap`] without touching sockets, async runtimes, or wall clocks.
@@ -11,7 +11,7 @@ use std::{
     collections::VecDeque,
     net::SocketAddr,
     sync::Arc,
-    time::{Duration, Instant},
+    time::{Duration, Instant, SystemTime},
 };
 
 use client_utils::{
@@ -101,7 +101,8 @@ pub enum MoqSessionMode {
     },
     Push {
         publish_mode: MoqPublishMode,
-        audio_over_datagram: bool,
+        /// Wall-clock anchor for this publication's MSF group reservation.
+        started_at: SystemTime,
     },
 }
 
@@ -321,6 +322,7 @@ impl<T: WireTap> MoqClientEngine<T> {
         if params.transport_path.contains(['?', '#']) {
             return Err(MoqClientError::InvalidUrl("invalid transport route"));
         }
+        let publisher = Publisher::new(&params.mode)?;
         let mut ep = Endpoint::new(Arc::new(EndpointConfig::default()), None, true);
         let (ch, conn) = ep
             .connect(
@@ -378,7 +380,7 @@ impl<T: WireTap> MoqClientEngine<T> {
             ingest,
             catalog,
             fetches,
-            publisher: Publisher::new(),
+            publisher,
             tap,
             tap_seq: TapSequencer::new(),
             inspection_failures: FailureCount::default(),
@@ -745,12 +747,7 @@ impl<T: WireTap> MoqClientEngine<T> {
             if let Some(error) = poll.failure
                 && self.protocol_failure.is_none()
             {
-                match error {
-                    MoqProtoError::WrapDatagram(_) | MoqProtoError::SendDatagram(_) => {
-                        self.fail_publish(PublishFailure::Datagram(error.into()));
-                    }
-                    _ => self.fail_protocol_error(error),
-                }
+                self.fail_protocol_error(error);
             }
             // Drain already-received data first. A later snapshot in the same
             // batch, or the held live tail of a Fill, can close a catalog gap.
