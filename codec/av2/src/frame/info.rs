@@ -217,9 +217,6 @@ pub struct Av2FrameInfo {
     pub(crate) segmentation_from_end: Option<u16>,
     #[wire(skip)]
     pub(crate) deblocking_from_end: Option<u16>,
-    // Maximum separation of the display hints used by inter prediction.
-    #[wire(skip)]
-    pub(crate) prediction_span: u32,
     // A reference in the final §7.7 list requires resampling. A SEF
     // inherits this fact only from the selected reconstruction.
     #[wire(skip)]
@@ -434,7 +431,6 @@ impl Av2FrameInfo {
             mfh_size_bit: None,
             segmentation_from_end: None,
             deblocking_from_end: None,
-            prediction_span: 0,
             scaled_prediction: false,
             fgm_id: None,
             grain_seed: None,
@@ -655,25 +651,6 @@ impl Av2FrameInfo {
             }
             info.read_inter(b, kind, seq, mfh, size, &refs)?;
             info.scaled_prediction = refs.pictures.iter().any(|p| p.size != size);
-            // §7.9 compares both each reference and its saved sources
-            // against the current picture. Only follow these edges for
-            // temporal motion fields. Independent references stop here.
-            let temporal = info.prediction.is_some_and(|p| p.use_ref_frame_mvs);
-            let (mut earliest, mut latest) = (refs.order_hint, refs.order_hint);
-            for p in refs
-                .pictures
-                .iter()
-                .filter(|p| p.order_hint != RESTRICTED_OH)
-            {
-                let [low, high] = if temporal {
-                    p.reference_hint_range
-                } else {
-                    [p.order_hint; 2]
-                };
-                earliest = earliest.min(low);
-                latest = latest.max(high);
-            }
-            info.prediction_span = latest.abs_diff(earliest);
         } else {
             info.missing_history = true;
         }

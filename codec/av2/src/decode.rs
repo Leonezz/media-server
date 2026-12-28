@@ -211,14 +211,6 @@ fn check_frame(frame: &Av2CodedFrame, other: u64) -> Result<u64, DecodeError> {
         return Err(DecodeError::Unsupported("sample format"));
     }
     chroma::raw_hashes(frame)?;
-    // §5.18.3.1 clips a difference of expanded order hints. rav2d uses
-    // signed modular subtraction on its u8 frame offsets. Within 127
-    // steps both directions and equality are exact, including at wrap.
-    if info.prediction_span > i8::MAX as u32 {
-        return Err(DecodeError::Unsupported(
-            "prediction order hints more than 127 steps apart",
-        ));
-    }
     if info.bridge_frame_ref_idx.is_some() {
         let source = frame
             .output_transition
@@ -383,12 +375,11 @@ impl Picture {
     fn checked(
         raw: rav2d::Picture,
         frame: &Av2CodedFrame,
-        hint: u8,
         output_mode: OutputMode,
         bridges: &mut bridge::References,
     ) -> Result<Self, DecodeError> {
         mfh::verify(frame, &raw)?;
-        check_backend_references(&raw, frame, hint)?;
+        check_backend_references(&raw, frame)?;
         let config = frame.config();
         let seq = &config.syntax().prefix;
         let chroma = match raw.p.layout {
@@ -420,10 +411,9 @@ impl Picture {
         if frame.display_size().is_some_and(|s| s != (crop.2, crop.3))
             || backend != selected.map(|(slot, seed)| (slot, u32::from(seed)))
             || raw.fgm.is_some() != selected.is_some()
-            || order_hint.is_some_and(|_| {
-                raw.frame_hdr
-                    .as_ref()
-                    .is_none_or(|hdr| hdr.frame_offset != hint)
+            || raw.frame_hdr.as_ref().is_none_or(|hdr| {
+                order_hint.is_some_and(|hint| hdr.frame_offset != hint)
+                    || Some(hdr.display_order_hint) != frame.info().display_order_hint()
             })
         {
             return Err(DecodeError::InconsistentPicture);
@@ -595,7 +585,6 @@ struct LayerDecoder {
     active: Option<Box<rav2d::Decoder>>,
     sequence: Option<Av2FrameConfig>,
     motion: Option<Box<global_motion::History>>,
-    hints: projection::OrderHints,
     bridges: bridge::References,
 }
 
@@ -783,28 +772,23 @@ impl LayerDecoder {
             .map(|history| history.prepare(frame))
             .transpose()?;
         let adjustments = motion.as_ref().map(|m| m.adjustments).unwrap_or_default();
-        let mut hints = self.hints;
-        let hint = hints.project(frame)?;
         if let Some(slot) = frame.info().bridge_frame_ref_idx {
             let decoder = self
                 .active
                 .as_deref_mut()
                 .ok_or(DecodeError::MissingReference)?;
-            let result =
-                self.bridges
-                    .reconstruct(decoder, frame, slot, hint, output_mode, motion)?;
-            self.hints = hints;
-            return Ok(Some(result));
+            return self
+                .bridges
+                .reconstruct(decoder, frame, slot, output_mode, motion)
+                .map(Some);
         }
-        let data = annex_b(unit, index, frame, hint, adjustments)?;
+        let data = annex_b(unit, index, frame, adjustments)?;
         let decoder = self.active.as_mut().ok_or(DecodeError::MissingReference)?;
-        let picture = backend_picture(decoder, quantization::packet(frame, data)?, capture)?;
+        let picture = backend_picture(decoder, frame, quantization::packet(frame, data)?, capture)?;
         if let Some(prepared) = motion {
             prepared.verify(&picture)?;
         }
-        let result = Picture::checked(picture, frame, hint, output_mode, &mut self.bridges)?;
-        self.hints = hints;
-        Ok(Some(result))
+        Picture::checked(picture, frame, output_mode, &mut self.bridges).map(Some)
     }
 }
 
@@ -825,10 +809,28 @@ struct Capture {
 #[cfg(feature = "decode")]
 fn backend_picture(
     decoder: &mut rav2d::Decoder,
+    frame: &Av2CodedFrame,
     data: Data,
     capture: Option<&mut Capture>,
 ) -> Result<rav2d::Picture, DecodeError> {
-    decoder.send_data(Some(data))?;
+    // §5.18.2 expands the coded hint against all eligible, showable
+    // sources, including those outside the current prediction list. The
+    // backend recomputes it from committed pictures before reconstruction.
+    let seq = frame.config().syntax();
+    let m = frame.header().mlayer_id();
+    let t = frame.header().tlayer_id();
+    let transition = frame
+        .output_transition
+        .ok_or(DecodeError::MissingReference)?;
+    decoder.send_projected_frame(
+        data,
+        rav2d::OrderHintContext {
+            valid_slots: transition.available,
+            embedded_layers: seq.embedded_dependencies(m),
+            temporal_layers: seq.temporal_dependencies(m, t),
+            restricted_switch: frame.info().restricted_prediction_switch == Some(true),
+        },
+    )?;
     let picture = match capture {
         None => decoder.get_picture()?,
         Some(capture) => {

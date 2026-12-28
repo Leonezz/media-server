@@ -5,69 +5,12 @@ use super::{DecodeError, global_motion::Adjustments, mfh, mlayer, quantization, 
 use crate::{
     assembly::{Av2CodedFrame, Av2TemporalAssembler, Av2TemporalUnit},
     errors::Av2CodecError,
-    frame::{Av2InterpolationFilter, NUM_REF_FRAMES},
+    frame::Av2InterpolationFilter,
     obu::{Av2Obu, Av2ObuHeader, Av2ObuType},
     seq::{Av2SequenceHeader, SequenceBoundary},
 };
 use bytes::{Bytes, BytesMut};
 use wire_codec::{BitRead, BitWrite, ByteWriter, MsbBitReader, MsbBitWriter, WireEncode};
-
-/// The backend stores POC in a byte. Keep the low byte of expanded
-/// display hints plus a common offset for the current order-hint domain.
-#[derive(Clone, Copy, Default)]
-pub(super) struct OrderHints {
-    offset: u8,
-    slots: [Option<u8>; NUM_REF_FRAMES],
-}
-
-impl OrderHints {
-    pub(super) fn project(&mut self, frame: &Av2CodedFrame) -> Result<u8, DecodeError> {
-        let info = frame.info();
-        let order = info
-            .display_order_hint()
-            .ok_or(DecodeError::MissingReference)?;
-        let low = u32::try_from(order)
-            .map_err(|_| DecodeError::InconsistentPicture)?
-            .to_le_bytes()[0];
-        if info.restricted_prediction_switch == Some(true) {
-            // §7.3.6 restarts the counter and §5.18.2 restricts every old
-            // slot in the single supported layer. For the sole source,
-            // d(current, RESTRICTED_OH) = -127 (§5.18.3.1). This also
-            // produces GDF class 5 (§7.20.1). Translate all subsequent
-            // pictures together so their pairwise distances are unchanged.
-            let [slot] = info
-                .reference_slots()
-                .ok_or(DecodeError::MissingReference)?
-            else {
-                return Err(DecodeError::InconsistentPicture);
-            };
-            let source = self.slots[usize::from(*slot)].ok_or(DecodeError::MissingReference)?;
-            self.offset = source.wrapping_sub(i8::MAX as u8).wrapping_sub(low);
-        }
-        let projected = low.wrapping_add(self.offset);
-        let refresh = switch::refresh_mask(frame).ok_or(DecodeError::MissingReference)?;
-        for (index, slot) in self.slots.iter_mut().enumerate() {
-            if refresh & (1 << index) != 0 {
-                *slot = Some(projected);
-            }
-        }
-        Ok(projected)
-    }
-}
-
-fn needs_hint_change(frame: &Av2CodedFrame, projected: u8) -> bool {
-    needs_hint_width(frame.config().syntax())
-        || frame
-            .info()
-            .order_hint
-            .is_some_and(|hint| hint != u16::from(projected))
-}
-
-fn needs_hint_width(seq: &Av2SequenceHeader) -> bool {
-    seq.sequence_inter_config
-        .order_hint_bits_minus_1
-        .is_some_and(|bits| u32::from(bits) + 1 != u8::BITS)
-}
 
 pub(super) fn copy_to(
     input: &mut MsbBitReader<'_>,
@@ -99,17 +42,10 @@ fn backend_sequence(frame: &Av2CodedFrame) -> Result<Option<mlayer::Sequence>, D
     // at T0. Changing this flag at that point would clear all references.
     let explicit =
         !seq.prefix.single_picture_header_flag && !seq.sequence_inter_config.explicit_ref_frame_map;
-    let hint_width = needs_hint_width(seq);
     let single_size = mfh::inherited_size(frame).filter(|_| seq.prefix.single_picture_header_flag);
     let fixed_table = mfh::fixed_table(seq);
     let local_tiles = mfh::resized_still_tiles(frame);
-    if !embedded
-        && !temporal
-        && !explicit
-        && !hint_width
-        && single_size.is_none()
-        && !fixed_table
-        && !local_tiles
+    if !embedded && !temporal && !explicit && single_size.is_none() && !fixed_table && !local_tiles
     {
         return Ok(None);
     }
@@ -121,7 +57,6 @@ fn backend_sequence(frame: &Av2CodedFrame) -> Result<Option<mlayer::Sequence>, D
     let mut segment_bit = 0;
     let mut table = 0..0;
     let mut tiles = 0..0;
-    let mut hint_bit = 0;
     let mut explicit_bit = 0;
     let mut expected = Av2SequenceHeader::parse_with_boundaries(
         &mut MsbBitReader::new(original.payload()),
@@ -134,7 +69,6 @@ fn backend_sequence(frame: &Av2CodedFrame) -> Result<Option<mlayer::Sequence>, D
             SequenceBoundary::SegmentConfig => segment_bit = b.position_bits(),
             SequenceBoundary::TemporalStart => table.start = b.position_bits(),
             SequenceBoundary::TemporalEnd => table.end = b.position_bits(),
-            SequenceBoundary::OrderHintBits => hint_bit = b.position_bits(),
             SequenceBoundary::ExplicitFlag => explicit_bit = b.position_bits(),
             SequenceBoundary::TileConfigStart => tiles.start = b.position_bits(),
             SequenceBoundary::TileConfigEnd => tiles.end = b.position_bits(),
@@ -190,15 +124,6 @@ fn backend_sequence(frame: &Av2CodedFrame) -> Result<Option<mlayer::Sequence>, D
         input.skip_bits(1).map_err(Av2CodecError::from)?;
         output.write_bit(true);
         expected.sequence_segment_config.seq_allow_seg_info_change = true;
-    }
-    if hint_width {
-        copy_to(&mut input, &mut output, hint_bit)?;
-        input.skip_bits(4).map_err(Av2CodecError::from)?;
-        let minus_one = (u8::BITS - 1) as u8;
-        output
-            .write_bits(4, u64::from(minus_one))
-            .map_err(Av2CodecError::from)?;
-        expected.sequence_inter_config.order_hint_bits_minus_1 = Some(minus_one);
     }
     if explicit {
         copy_to(&mut input, &mut output, explicit_bit)?;
@@ -366,7 +291,6 @@ fn write_motion_adjustments(
 fn reframed_tiles(
     unit: &Av2TemporalUnit,
     frame: &Av2CodedFrame,
-    hint: u8,
     adjustments: Adjustments,
 ) -> Result<Av2Obu, DecodeError> {
     let info = frame.info();
@@ -381,7 +305,6 @@ fn reframed_tiles(
     let header_bits = info.header_bits().ok_or_else(invalid)?;
     let mut input = MsbBitReader::new(source(first)?);
     let mut output = MsbBitWriter::new();
-    let seq = frame.config().syntax();
     let size = info.mfh_size_bit.zip(mfh::inherited_size(frame));
     if let Some((start, width)) = info.open_import_bits {
         // rav2d reads the key's own ID and skips the OLK import syntax.
@@ -395,21 +318,7 @@ fn reframed_tiles(
     if size.is_some() {
         mfh::write_size_flag(frame, &mut input, &mut output)?;
     }
-    if info.switch_header.is_none() && needs_hint_change(frame, hint) {
-        let start = info.order_hint_bit.ok_or_else(invalid)?;
-        let width = seq
-            .sequence_inter_config
-            .order_hint_bits_minus_1
-            .ok_or_else(invalid)?;
-        copy_to(&mut input, &mut output, usize::from(start))?;
-        input
-            .skip_bits(u32::from(width) + 1)
-            .map_err(Av2CodecError::from)?;
-        output
-            .write_bits(u8::BITS, u64::from(hint))
-            .map_err(Av2CodecError::from)?;
-    }
-    switch::write_prefix(frame, hint, &mut input, &mut output)?;
+    switch::write_prefix(frame, &mut input, &mut output)?;
     mlayer::write_refresh(frame, &mut input, &mut output)?;
     if needs_reference_map(frame) {
         write_reference_map(frame, &mut input, &mut output)?;
@@ -504,7 +413,6 @@ pub(super) fn annex_b(
     unit: &Av2TemporalUnit,
     index: usize,
     frame: &Av2CodedFrame,
-    hint: u8,
     adjustments: Adjustments,
 ) -> Result<Vec<u8>, DecodeError> {
     let config = frame.config();
@@ -552,7 +460,6 @@ pub(super) fn annex_b(
     let joined = (frame.info().tile_groups.len() > 1
         || frame.info().open_import_bits.is_some()
         || mfh::needs_reframe(frame)
-        || needs_hint_change(frame, hint)
         || frame
             .info()
             .parameters
@@ -562,7 +469,7 @@ pub(super) fn annex_b(
         || frame.info().switch_header.is_some()
         || switch::needs_primary(frame)
         || adjustments != Adjustments::default())
-    .then(|| reframed_tiles(unit, frame, hint, adjustments))
+    .then(|| reframed_tiles(unit, frame, adjustments))
     .transpose()?;
     let obus = obus.filter_map(|o| {
         if let Some(ref complete) = joined
@@ -611,26 +518,11 @@ pub(super) fn annex_b(
 pub(super) fn check_backend_references(
     raw: &rav2d::Picture,
     frame: &Av2CodedFrame,
-    hint: u8,
 ) -> Result<(), DecodeError> {
     let seq = frame.config().syntax();
     let info = frame.info();
     let tip = info.prediction.filter(|p| p.tip_reference_pair.is_some());
     quantization::verify(frame, raw)?;
-    if seq.prefix.max_tlayer_id == 0
-        && seq.prefix.max_mlayer_id == 0
-        && tip.is_none()
-        && !seq.sequence_inter_config.enable_bru
-        && info.open_import_bits.is_none()
-        && !mfh::needs_reframe(frame)
-        && !needs_hint_change(frame, hint)
-        && info.global_motion.is_none()
-        && info.switch_header.is_none()
-        && info.switch_reference.is_none()
-        && !needs_reference_map(frame)
-    {
-        return Ok(());
-    }
     let hdr = raw
         .frame_hdr
         .as_ref()

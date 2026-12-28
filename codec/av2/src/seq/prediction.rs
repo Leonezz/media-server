@@ -159,7 +159,6 @@ impl Av2SequenceInterConfig {
         let order_hint_bits_minus_1 = if single {
             None
         } else {
-            mark(super::SequenceBoundary::OrderHintBits, b);
             Some(b.u8_bits(f.order_hint_bits_minus_1, 4)?)
         };
         let enable_refmvbank = b.bit(f.enable_refmvbank)?;

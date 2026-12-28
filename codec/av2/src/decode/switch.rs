@@ -180,7 +180,6 @@ pub(super) fn needs_primary(frame: &Av2CodedFrame) -> bool {
 #[cfg(feature = "decode")]
 pub(super) fn write_prefix(
     frame: &Av2CodedFrame,
-    hint: u8,
     input: &mut MsbBitReader<'_>,
     output: &mut MsbBitWriter,
 ) -> Result<(), DecodeError> {
@@ -225,7 +224,10 @@ pub(super) fn write_prefix(
     }
     output.write_bit(true); // frame_size_override_flag
     output
-        .write_bits(u8::BITS, u64::from(hint))
+        .write_bits(
+            u32::from(inter.order_hint_bits_minus_1.ok_or_else(invalid)?) + 1,
+            u64::from(info.order_hint.ok_or_else(invalid)?),
+        )
         .map_err(Av2CodecError::from)?;
     write_primary(frame, output)?;
     if inter.enable_short_refresh_frame_flags {
@@ -246,6 +248,10 @@ pub(super) fn write_prefix(
         .write_bits(slots.len() as u32, 0)
         .map_err(Av2CodecError::from)?; // found_ref
     write_dimensions(seq, size, output)?;
+    // §5.18.2 signals use_bru for the projected Inter header only.
+    if inter.enable_bru {
+        output.write_bit(false);
+    }
     if inter.enable_ref_frame_mvs {
         output.write_bit(false);
     }

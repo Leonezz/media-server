@@ -26,6 +26,7 @@ fn sequence(kind: Av2ObuType, motion: bool) -> [u8; 24] {
 #[derive(Clone, Copy)]
 enum StaticTools {
     Plain,
+    BruEnabled,
     Motion,
     Gdf,
 }
@@ -46,7 +47,10 @@ fn switch_units(kind: Av2ObuType, tools: StaticTools, restricted: bool) -> Vec<A
         0x44,
     ];
     let motion = matches!(tools, StaticTools::Motion);
-    let seq = sequence(kind, motion);
+    let mut seq = sequence(kind, motion);
+    if matches!(tools, StaticTools::BruEnabled) {
+        seq[18] |= 0x04; // enable_bru without any BRU syntax in Switch/RAS
+    }
     let (key, first, second): (&[u8], &[u8], &[u8]) = match kind {
         Av2ObuType::Switch => (
             &[
@@ -421,7 +425,11 @@ fn expected(kind: Av2ObuType, motion: bool) -> &'static str {
 #[test]
 fn switch_pictures_cannot_silently_return_different_samples() {
     for kind in [Av2ObuType::Switch, Av2ObuType::RasFrame] {
-        for tools in [StaticTools::Plain, StaticTools::Motion] {
+        for tools in [
+            StaticTools::Plain,
+            StaticTools::Motion,
+            StaticTools::BruEnabled,
+        ] {
             let motion = matches!(tools, StaticTools::Motion);
             let units = switch_units(kind, tools, false);
             assert_eq!(units.len(), 3);
@@ -769,7 +777,11 @@ fn short_ras_and_switch_hints_preserve_the_following_motion_field() {
 #[test]
 fn restricted_switch_uses_only_reference_samples_and_infers_identity() {
     for kind in [Av2ObuType::Switch, Av2ObuType::RasFrame] {
-        for tools in [StaticTools::Plain, StaticTools::Motion] {
+        for tools in [
+            StaticTools::Plain,
+            StaticTools::Motion,
+            StaticTools::BruEnabled,
+        ] {
             let units = switch_units(kind, tools, true);
             for unit in &units[1..] {
                 check_unit(unit).unwrap();
@@ -920,7 +932,7 @@ fn rejects_last(units: &[Av2TemporalUnit], reason: &str) {
 }
 
 #[test]
-fn only_active_temporal_sources_extend_the_required_distance_range() {
+fn temporal_sources_keep_their_extended_hints_after_the_slot_is_replaced() {
     for (at_limit, use_mvs) in [(true, true), (false, false), (false, true)] {
         let units = nested_hints(at_limit, use_mvs);
         let frame = &units[2].frames()[0];
@@ -950,14 +962,10 @@ fn only_active_temporal_sources_extend_the_required_distance_range() {
             },
         );
         assert_eq!(&report.parsed.unwrap(), frame.info());
-        if use_mvs && !at_limit {
-            rejects_last(&units, "prediction order hints more than 127 steps apart");
-        } else {
-            assert_eq!(
-                pixel_hash(&decode(&units)),
-                expected(Av2ObuType::Switch, false)
-            );
-        }
+        assert_eq!(
+            pixel_hash(&decode(&units)),
+            expected(Av2ObuType::Switch, false)
+        );
     }
 }
 
@@ -1045,7 +1053,7 @@ fn switch_and_ras_predictions_match_the_reference_digests() {
         compare_avm(
             &nested_hints(at_limit, use_mvs),
             expected(Av2ObuType::Switch, false),
-            at_limit || !use_mvs,
+            true,
         );
     }
     compare_avm(
@@ -1090,7 +1098,11 @@ fn switch_and_ras_predictions_match_the_reference_digests() {
             compare_avm(&gdf_units(kind, hint, restricted), hash, true);
         }
         for restricted in [false, true] {
-            for tools in [StaticTools::Plain, StaticTools::Motion] {
+            for tools in [
+                StaticTools::Plain,
+                StaticTools::Motion,
+                StaticTools::BruEnabled,
+            ] {
                 let units = switch_units(kind, tools, restricted);
                 let model = matches!(tools, StaticTools::Motion) && !restricted;
                 compare_avm(&units, expected(kind, model), true);

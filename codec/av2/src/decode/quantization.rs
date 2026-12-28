@@ -135,7 +135,7 @@ fn matrix_packets_are_independent_across_decoder_thread_counts() {
 
     let stream = assembled_units(include_bytes!("../../tests/data/avm-qm-planes-8.obu"));
     let frame = &stream[0].frames()[0];
-    let input = annex_b(&stream[0], 0, frame, 0, Default::default()).unwrap();
+    let input = annex_b(&stream[0], 0, frame, Default::default()).unwrap();
     let records = Av2ObuStream::decode_exact(input.as_slice()).unwrap();
     assert!(
         records
@@ -152,7 +152,7 @@ fn matrix_packets_are_independent_across_decoder_thread_counts() {
             ..Default::default()
         })
         .unwrap();
-        let mut raw = backend_picture(&mut decoder, data, None).unwrap();
+        let mut raw = backend_picture(&mut decoder, frame, data, None).unwrap();
         verify(frame, &raw).unwrap();
         let bytes: Vec<u8> = (0..3)
             .flat_map(|p| raw.plane_rows_bytes(p).flatten().copied())

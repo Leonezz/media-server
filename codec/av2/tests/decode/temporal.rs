@@ -58,7 +58,7 @@ fn verify_hash(units: &[Av2TemporalUnit], expected: &str) {
     }
 }
 
-// Repack the original seven-bit field in these one-tile fixtures. Each
+// Repack the original seven-bit field in these single-OBU pictures. Each
 // offset is relative to the source payload, independent of the projection.
 pub(super) fn hint_units(
     original: &[Av2TemporalUnit],
@@ -100,9 +100,14 @@ pub(super) fn hint_units(
             bits.write_bit(reader.read_bit().unwrap());
         }
         let mut payload = bits.into_vec();
-        let tile = &frame.info().tile_groups[0].tiles[0].data;
-        assert_eq!(*tile, end.div_ceil(8)..source.payload().len());
-        payload.extend_from_slice(&source.payload()[tile.clone()]);
+        // Preserve the complete tile group, including any size fields.
+        // A TIP output ends after the aligned header.
+        let start = end.div_ceil(8);
+        assert_eq!(
+            frame.info().tile_groups.is_empty(),
+            start == source.payload().len()
+        );
+        payload.extend_from_slice(&source.payload()[start..]);
         let obu = Av2Obu::try_new(source.header(), payload.into()).unwrap();
         raw.extend_from_slice(&obu.encode_to_vec().unwrap());
     }
@@ -153,7 +158,16 @@ const HINT_CASES: &[(HintSource, u8, [i32; 3], &str)] = {
         (T1, 7, [0, 66, 64], DISTANT_HASH),
         (T1, 8, [0, 66, 64], DISTANT_HASH),
         (T0, 7, [0, 127, 64], DISTANT_HASH),
+        (T1, 8, [0, 128, 64], SVT_HASH),
+        (T1, 8, [0, 129, 64], SVT_HASH),
         (T1, 8, [255, 257, 256], SVT_HASH),
+        (T1, 15, [0, 510, 255], SVT_HASH),
+        (
+            Motion,
+            15,
+            [0, 510, 255],
+            "ae93315a1a072244520df87d171df9e22d7943c98be35bd7d5ff8b50c1fbf6b2",
+        ),
         (T1, 9, [256, 258, 257], SVT_HASH),
         (T1, 16, [65535, 65537, 65536], SVT_HASH),
         (Motion, 2, [0, 2, 1], MOTION_HASH),
@@ -1008,21 +1022,103 @@ fn original_tip_chroma_delta_stream_is_decodable_by_avm() {
 }
 
 #[test]
-fn a_nonrepresentable_bidirectional_distance_fails_before_submission() {
-    for distance in [128, 129] {
-        let units = svt_hints(HintSource::T1, 8, [0, distance, 64]);
-        let mut decoder = Decoder::default();
-        decoder.decode_frame(&units[0], 0).unwrap();
-        for result in [
-            check_unit(&units[1]),
-            decoder.decode_frame(&units[1], 0).map(|_| ()),
-        ] {
-            assert!(matches!(
-                result,
-                Err(DecodeError::Unsupported(
-                    "prediction order hints more than 127 steps apart"
-                ))
-            ));
+fn past_only_tip_compares_references_before_clipping_their_distances() {
+    let bytes = include_bytes!("../data/avm-tip-past.obu");
+    let original = assemble(bytes, &[(0, bytes.len())]);
+    for gap in [126, 127, 128, 510] {
+        let orders = std::array::from_fn::<_, 6, _>(|i| i as i32 * gap);
+        let units = hint_units(&original, 15, &orders, &[5, 6, 4, 4, 4, 4], (14, 1));
+        assert_eq!(
+            units[3].frames()[0]
+                .info()
+                .prediction
+                .unwrap()
+                .tip_reference_pair,
+            Some([0, 2])
+        );
+        assert_eq!(
+            pixel_hash(&decode(&units)),
+            "18f71205f02228e2c1f4176ed49bbe9b8a0a857242903c76cbaeb992848f44a4"
+        );
+    }
+}
+
+// AVM v1.0.0. Keep just the coded prefix of each fixture. Repeating
+// its initial CLK unit releases the pending pictures before the next CVS.
+fn reference_boundaries() -> [(&'static str, Vec<u8>, &'static str); 9] {
+    const NEAR: &str = "c208f5559e61ad9863beac6881deeb90c49c785f11d28537f4c7a27d67d718e7";
+    const FAR: &str = "3969022fedfee2d59dfc8e9af0d86d5077274a4eeb844d13ab77c2d1fc0d53dd";
+    const RESIZE: &str = "7a92207f8f237fd294cd12a88a09da75c16c4ed8b059d6fe9fe7821d4b785007";
+    const ALIAS: &str = "f971ff6b36ce6724cc8bc0b0bcf91a18f9a992994d64d32ee276c784f4f280e3";
+    const AREA: &str = "89d205723ed8a91bf7cbd4b8f6f5d8e37ab500081b9812e822ccd20b1415ce79";
+    // §7.9.1. At order 5 the future reference at 37 cannot consume
+    // the single reduced-mode projection. Moving it to 36 makes it eligible.
+    let mut far = include_bytes!("../data/avm-order-projection.obu").to_vec();
+    far.extend_from_within(..170);
+    let mut near = far.clone();
+    near[338] = 0x90;
+    // §7.8. Keep 136 as the furthest future picture when both relative
+    // distances saturate to 127. The two controls use orders 131 and 132.
+    let mut last = far.clone();
+    last[302..304].copy_from_slice(&[0x02, 0x22]);
+    last[337..339].copy_from_slice(&[0x02, 0x10]);
+    last[375..381].copy_from_slice(&[0x50, 0x83, 0x70, 0x78, 0x05, 0x00]);
+    let mut before = last.clone();
+    before[338] = 0x0c;
+    // Unmodified avmenc --resize-mode=2. 34×34 and 37×37 share an
+    // aligned grid, but their motion fields are not interchangeable.
+    let mut resize = include_bytes!("../data/avm-order-resize.obu").to_vec();
+    resize.extend_from_within(..717);
+    // §5.18.2. The same picture refreshed slots 1 and 2. Using slot 2
+    // alone must infer the same context as explicitly signaling NONE.
+    let mut alias = include_bytes!("../data/avm-order-alias.obu").to_vec();
+    alias.extend_from_within(..162);
+    let mut none = alias.clone();
+    none[199] |= 2;
+    // Inactive BRU with two layers. Prefer 64×64 over the nearer 32×32
+    // picture after applying the reference-area adjustment.
+    let area = include_bytes!("../data/avm-order-area.obu").to_vec();
+    let mut control = area.clone();
+    control[108..].copy_from_slice(&[0xf8, 0x14, 0x6e, 0x8b, 0xf0]);
+    [
+        ("distance 31", near, NEAR),
+        ("distance 32", far, FAR),
+        ("order 131", before, NEAR),
+        ("order 132", last, NEAR),
+        ("unaligned resize", resize, RESIZE),
+        ("alias", alias, ALIAS),
+        ("explicit NONE", none, ALIAS),
+        ("adjusted area", area, AREA),
+        ("area control", control, AREA),
+    ]
+}
+
+#[test]
+fn reference_selection_uses_exact_eligibility_order_and_reconstruction_identity() {
+    for (label, bytes, digest) in reference_boundaries() {
+        let units = assemble(&bytes, &[(0, bytes.len())]);
+        for mode in [OutputMode::Reconstruction, OutputMode::Display] {
+            let (_, actual) = mlayer::rendered(&units, mode);
+            assert_eq!(
+                format!("{:x}", Sha256::digest(&actual)),
+                digest,
+                "{label} {mode:?}"
+            );
+        }
+    }
+}
+
+#[test]
+#[ignore = "requires the AVM v1.0.0 avmdec reference decoder on PATH"]
+fn reference_selection_boundaries_match_avm() {
+    for (label, bytes, _) in reference_boundaries() {
+        let units = assemble(&bytes, &[(0, bytes.len())]);
+        let mode = OutputMode::Reconstruction;
+        let expected = grain::avm_output(&units, mode);
+        let (_, actual) = mlayer::rendered(&units, mode);
+        assert_eq!(actual.len(), expected.len(), "{label}");
+        for (a, b) in actual.chunks(64).zip(expected.chunks(64)) {
+            assert_eq!(a, b, "{label}");
         }
     }
 }

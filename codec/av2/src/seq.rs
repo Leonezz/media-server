@@ -460,7 +460,6 @@ pub(crate) enum SequenceBoundary {
     TemporalStart,
     TemporalEnd,
     SegmentConfig,
-    OrderHintBits,
     ExplicitFlag,
     ShortRefresh,
     TileConfigStart,

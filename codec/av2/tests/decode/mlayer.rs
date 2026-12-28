@@ -280,6 +280,26 @@ fn projected_dependencies_keep_the_original_wire_and_ordered_producers() {
     }
 }
 
+fn single_base_slot(slot: u8) -> Vec<u8> {
+    let mut data = TIP[..86].to_vec();
+    data[45] = slot << 1; // M0 CLK refreshes just this slot
+    data
+}
+
+#[test]
+fn a_single_cross_layer_reference_does_not_require_an_image_in_slot_zero() {
+    for slot in 0..8 {
+        let stream = units(&single_base_slot(slot));
+        let frames = stream[0].frames();
+        assert_eq!(frames[0].info().refresh_mask(), Some(1 << slot));
+        assert_eq!(frames[1].info().reference_slots(), Some(&[slot][..]));
+        assert_eq!(
+            pixel_hash(&decode(&stream)),
+            "c897f679ffc32c49ae05fca7fb6fb1c9fadf6ee8e90d48f4067edf9a555bd562"
+        );
+    }
+}
+
 #[test]
 fn sparse_layers_and_repeated_keys_reset_once_per_stream() {
     let single = [&TIP[..74], &TIP[86..100], &TIP[113..122]].concat();
@@ -691,6 +711,7 @@ fn scaled_prediction_disagreement_never_commits_the_wrong_picture() {
 fn every_embedded_layer_matches_the_independent_decoder() {
     for data in [
         TIP.to_vec(),
+        single_base_slot(7),
         reordered_tip(),
         coincident_tip(),
         ORDERING.to_vec(),

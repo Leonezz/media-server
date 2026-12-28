@@ -129,7 +129,6 @@ impl References {
         decoder: &mut rav2d::Decoder,
         frame: &Av2CodedFrame,
         slot: u8,
-        hint: u8,
         mode: OutputMode,
         motion: Option<super::global_motion::Prepared<'_>>,
     ) -> Result<Picture, DecodeError> {
@@ -155,7 +154,7 @@ impl References {
         let original = weak.upgrade().ok_or(DecodeError::MissingReference)?;
         if frame.display_size() != Some((crop.2, crop.3))
             || (original.width as u32, original.height as u32) != source.size
-            || original.frame_offset != hint
+            || Some(original.display_order_hint) != info.display_order_hint()
             || original.xlayer_id != frame.header().xlayer_id()
             || mask == 0
             || transition.stored != mask
@@ -177,7 +176,8 @@ impl References {
         if (raw.p.w as u32, raw.p.h as u32) != size
             || raw.p.layout != layout
             || raw.p.bpc != i32::from(seq.prefix.bit_depth())
-            || header.frame_offset != hint
+            || header.frame_offset != original.frame_offset
+            || header.display_order_hint != original.display_order_hint
             || header.tlayer_id != frame.header().tlayer_id()
             || header.n_ref_frames != 1
             || header.refidx[0] != slot as i8
