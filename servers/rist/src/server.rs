@@ -208,29 +208,40 @@ impl PeerQueue {
     }
 }
 
+#[derive(Clone, Copy)]
+enum Retry {
+    AfterDelay,
+    AfterSilence,
+}
+
 #[derive(Default)]
 struct RistRegistry {
     routes: HashMap<SocketAddr, PeerQueue>,
-    cooldown_until: HashMap<SocketAddr, Instant>,
+    cooldowns: HashMap<SocketAddr, (Instant, Retry)>,
 }
 
 impl RistRegistry {
     fn in_cooldown(&mut self, peer: SocketAddr, now: Instant) -> bool {
-        if let Some(&until) = self.cooldown_until.get(&peer) {
-            if now < until {
+        if let Some((until, retry)) = self.cooldowns.get_mut(&peer) {
+            if now < *until {
+                // A rejected receiver keeps sending RR/SDES. Challenging it
+                // again would keep its read watchdog alive indefinitely.
+                if matches!(retry, Retry::AfterSilence) {
+                    *until = now + PEER_COOLDOWN;
+                }
                 return true;
             }
-            self.cooldown_until.remove(&peer);
+            self.cooldowns.remove(&peer);
         }
         false
     }
 
-    fn set_cooldown(&mut self, peer: SocketAddr, now: Instant) {
-        if self.cooldown_until.len() >= MAX_COOLDOWN_ENTRIES {
-            self.cooldown_until.retain(|_, &mut until| now < until);
+    fn set_cooldown(&mut self, peer: SocketAddr, now: Instant, retry: Retry) {
+        if self.cooldowns.len() >= MAX_COOLDOWN_ENTRIES {
+            self.cooldowns.retain(|_, (until, _)| now < *until);
         }
-        if self.cooldown_until.len() < MAX_COOLDOWN_ENTRIES {
-            self.cooldown_until.insert(peer, now + PEER_COOLDOWN);
+        if self.cooldowns.len() < MAX_COOLDOWN_ENTRIES {
+            self.cooldowns.insert(peer, (now + PEER_COOLDOWN, retry));
         }
     }
 }
@@ -306,9 +317,13 @@ impl PeerRegistration {
     }
 
     fn cooldown(&self) {
+        self.defer_retry(Retry::AfterDelay);
+    }
+
+    fn defer_retry(&self, retry: Retry) {
         let mut reg = lock_registry(&self.registry);
         if self.current(&mut reg).is_some() {
-            reg.set_cooldown(self.peer.rtp, Instant::now());
+            reg.set_cooldown(self.peer.rtp, Instant::now(), retry);
         }
     }
 }
@@ -497,6 +512,10 @@ impl PreparedRistServer {
             }
 
             let Ok(permit) = session_sem.clone().try_acquire_owned() else {
+                // A full listener must still observe reports from a cooling peer.
+                if lock_registry(&registry).in_cooldown(peer.rtp, now) {
+                    continue;
+                }
                 if let Some(count) = drop_failures.record_at(Instant::now()) {
                     tracing::debug!(
                         operation = "rist.max_sessions",
@@ -1062,6 +1081,9 @@ async fn run_egress_session(
         && let Some(codec) = sub.snapshot().for_layer(sub.selected_layer()).codec()
         && let Err(err) = muxer.check_video_assignment(codec)
     {
+        if err.is_unmapped_av2() {
+            route.defer_retry(Retry::AfterSilence);
+        }
         if tracing::enabled!(tracing::Level::WARN) {
             let report =
                 DiagnosticReport::capture(&err).with_fallback(err.diagnostic_or("rist.mux_init"));
@@ -1090,10 +1112,13 @@ async fn run_egress_session(
                     Ok(Some(frame)) => {
                         ts_buf.clear();
                         if let Err(err) = muxer.push_frame(&frame, &mut ts_buf) {
-                            if frame.is_video() && muxer.requires_vvc() {
+                            if muxer.is_video_layout_error(&frame, &err) {
+                                if err.is_unmapped_av2() {
+                                    route.defer_retry(Retry::AfterSilence);
+                                }
                                 if tracing::enabled!(tracing::Level::WARN) {
                                     let report = DiagnosticReport::capture(&err).with_fallback(err.diagnostic_or("rist.ts_mux"));
-                                    tracing::warn!(operation = "rist.ts_mux", session_id, code = report.code(), error = %report, "cannot deliver the selected VVC temporal layout");
+                                    tracing::warn!(operation = "rist.ts_mux", session_id, code = report.code(), error = %report, "cannot deliver the selected MPEG-TS video track");
                                 }
                                 close_reason = "mux_failed";
                                 break;
@@ -1429,13 +1454,32 @@ mod tests {
         assert!(retired.is_closed());
         assert_eq!(slots.available_permits(), 1);
         assert!(active.same_channel(&lock_registry(&registry).routes[&peer.rtp].tx));
-        assert!(lock_registry(&registry).cooldown_until.is_empty());
+        assert!(lock_registry(&registry).cooldowns.is_empty());
         current.cooldown();
         drop(current);
         assert!(active.is_closed());
-        let until = lock_registry(&registry).cooldown_until[&peer.rtp];
+        let (until, _) = lock_registry(&registry).cooldowns[&peer.rtp];
         assert!(reserve(until - Duration::from_nanos(1)).is_none());
         drop(reserve(until).unwrap());
         assert_eq!(slots.available_permits(), 2);
+    }
+
+    #[test]
+    fn receiver_reports_only_extend_cooldown_for_a_rejected_video_track() {
+        let mut registry = RistRegistry::default();
+        let peer = simple(5000, false).unwrap().rtp;
+        let other = simple(5002, false).unwrap().rtp;
+        let now = Instant::now();
+        registry.set_cooldown(peer, now, Retry::AfterSilence);
+        registry.set_cooldown(other, now, Retry::AfterDelay);
+        let report = now + PEER_COOLDOWN / 2;
+        assert!(registry.in_cooldown(peer, report));
+        assert!(!registry.in_cooldown(simple(5004, false).unwrap().rtp, report));
+        assert!(registry.in_cooldown(other, report));
+        let first_deadline = now + PEER_COOLDOWN;
+        assert!(!registry.in_cooldown(other, first_deadline));
+        assert!(registry.in_cooldown(peer, first_deadline));
+        assert!(!registry.in_cooldown(peer, first_deadline + PEER_COOLDOWN));
+        assert!(registry.cooldowns.is_empty());
     }
 }

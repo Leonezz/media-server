@@ -2,6 +2,8 @@
 //! real `srt-live-transmit` (`libsrt 1.5.7`) and `ristsender`/`ristreceiver` (`librist 0.2.11`)
 //! interop, and `analyzer_live` `WireInspect` verification.
 
+#[path = "srt_rist_e2e/av2.rs"]
+mod av2;
 #[path = "common/h264.rs"]
 mod common_h264;
 #[path = "srt_rist_e2e/vvc.rs"]

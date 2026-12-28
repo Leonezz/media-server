@@ -304,13 +304,22 @@ impl MpegTsMuxer {
         self.vvc_temporal.is_some()
     }
 
-    /// Check a known video assignment against the selected temporal layout.
+    /// Reject an incompatible video assignment before starting playback.
+    /// AV2 has no TS mapping and must not silently fall back to audio.
     /// Parameter sets and actual samples are checked separately on input.
     pub fn check_video_assignment(&self, codec: VideoCodecCommon) -> MpegTsAdapterResult<()> {
-        if self.requires_vvc() && codec != VideoCodecCommon::VVC {
+        if codec == VideoCodecCommon::AV2 || (self.requires_vvc() && codec != VideoCodecCommon::VVC)
+        {
             return Err(MpegTsAdapterError::UnsupportedVideoCodec(codec));
         }
         Ok(())
+    }
+
+    /// Apply the same assignment check when a track first appears or changes
+    /// during playback. A fixed temporal layout also requires every video AU
+    /// to be representable, even after a valid VVC configuration.
+    pub fn is_video_layout_error(&self, frame: &MediaFrame, error: &MpegTsAdapterError) -> bool {
+        frame.is_video() && (self.requires_vvc() || error.is_unmapped_av2())
     }
 
     /// Force PAT and PMT emission ahead of the next media packet (e.g. start of a new segment).
