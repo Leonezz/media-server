@@ -468,15 +468,31 @@ fn multirow_syntax<S>(au: &CodedPicture<'_, S>, slice: &crate::access::VvcSliceH
     (wpp || slice_sao(au, slice)) && height > ctu && !single_row_tiles(config)
 }
 
+// §§7.3.11.1, 7.3.11.9. WPP restarts CABAC inside each tile.
+// With 4:4:4, keep the single-tree walk bounded to at most four
+// implicit 32×32 transform blocks per component of a coding unit.
 fn subset_layout(config: &VvcConfig) -> bool {
-    config.sequence().prefix.sps_chroma_format_idc == VvcChromaFormat::Yuv420
-        && row_tools_supported(config)
+    let seq = config.sequence();
+    match seq.prefix.sps_chroma_format_idc {
+        VvcChromaFormat::Yuv420 => true,
+        VvcChromaFormat::Yuv444 => {
+            seq.prefix.sps_log2_ctu_size_minus5 <= 1
+                && seq.sps_max_luma_transform_size_64_flag != Some(true)
+                && seq.sps_qtbtt_dual_tree_intra_flag != Some(true)
+                && seq
+                    .prefix
+                    .sample_format
+                    .is_some_and(|f| f.sps_entropy_coding_sync_enabled_flag)
+        }
+        _ => false,
+    }
 }
 
 fn use_subset_reader<S>(au: &CodedPicture<'_, S>) -> bool {
     let [slice] = au.slices() else { return false };
     let config = au.config();
     subset_layout(config)
+        && row_tools_supported(config)
         && inter_row_tools(config)
         && (multirow_syntax(au, slice) || tiled_transforms(config))
 }
@@ -823,7 +839,6 @@ fn native_tile_plan<S, T>(
     if config.picture().tile_count() == 1
         || walker_sequence(config).is_err()
         || !native_row_tools(config)
-        || seq.sps_act_enabled_flag == Some(true)
     {
         return Ok(None);
     }
@@ -834,7 +849,7 @@ fn native_tile_plan<S, T>(
         && seq.prefix.sps_log2_ctu_size_minus5 == 2
         && (!intra || seq.sps_qtbtt_dual_tree_intra_flag != Some(true));
     let plan = if let [slice] = au.slices() {
-        if seq.prefix.sps_chroma_format_idc != VvcChromaFormat::Yuv420
+        if !subset_layout(config)
             || !supports_tile_filters(au)
             || (!intra
                 && (!native_inter_tools(au)

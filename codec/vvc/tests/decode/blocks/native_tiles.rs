@@ -1,4 +1,4 @@
-//! VTM 24.0, 10-bit 4:2:0, one rectangular slice.
+//! VTM 24.0, 10-bit 4:2:0 and 4:4:4, one rectangular slice.
 //! Reference samples can straddle the current tile's bounds even with
 //! the loop filters disabled across the tile edge.
 
@@ -436,4 +436,99 @@ fn an_invalid_tile_tail_cannot_supply_a_reference() {
     check_inter_tile_tail(WPP_B, 1443, 1, [5, 58, 0]);
     check_inter_tile_tail(SWITCH_IN, 436, 1, [3, 8, 0]);
     check_inter_tile_tail(SWITCH_WPP, 454, 1, [5, 11, 0]);
+}
+
+// VTM 24.0, 10-bit 4:4:4, CTU32 with WPP. The first P uses
+// ACT and a vertical quarter SBT. The B stream switches from two
+// tiles to a single resampled CTU and back. The last stream filters
+// across a 2×2 grid with partial CTUs at the right and bottom.
+const ACT_SBT: &[u8] = include_bytes!("../../vtm-act-tile-wpp-sbt.vvc");
+const ACT_RPR: &[u8] = include_bytes!("../../vtm-act-tile-wpp-rpr.vvc");
+const ACT_FILTERED: &[u8] = include_bytes!("../../vtm-act-tile-wpp-filtered.vvc");
+
+#[test]
+fn wavefront_444_preserves_act_across_tile_and_reference_changes() {
+    // Independent VTM block traces, each CU's ACT flag (including
+    // inferred zeros), and the three native sample digests.
+    for (stream, offsets, trace, flags, digests) in [
+        (
+            ACT_SBT,
+            &[14, 1, 1][..],
+            "9cd6b52e0a5da583bd4c2feb0643702ae9c0a348e6dd2b9cce480a9861b5aa60",
+            ["1111", "1000", "0000"],
+            [
+                "3cf266a477ffd2ff3d79d150712b9cdda8faefe0bb0b83e7e4ba75e2953db7aa",
+                "8c2ba944d8adc2cc0f0569073f7f679538cf0410b44aeba36c7720eddb4c7f98",
+                "8c2ba944d8adc2cc0f0569073f7f679538cf0410b44aeba36c7720eddb4c7f98",
+            ],
+        ),
+        (
+            ACT_RPR,
+            &[][..],
+            "ba91fe8f37b56654af7a7020196468cc328f5abd2d14ded73947f40714eda5a5",
+            ["0000", "1", "1111"],
+            [
+                "7c51de247f0943bcdb61765f04119ce5c176435256d2a7dda30ea505815c383e",
+                "b2cc3a632dbb8d86d7db489df9539c3e4870f81d7bd7daf0d7c6c38a8b8d2729",
+                "75ba77bcecbd14725d10dca7abfc83d31fe79348404a45ead3a2dd3813c329d0",
+            ],
+        ),
+        (
+            ACT_FILTERED,
+            &[2, 1, 7, 3, 2, 2, 8][..],
+            "2aa2c650aa55fef78663de467a4ba107a04ef08784d957b9443522675d6f7fdb",
+            [
+                "111111111111111111111111111111111111111111",
+                "000000100100001000000000000000010010000001",
+                "000000110110011011000000000000110100000001",
+            ],
+            [
+                "e873817655013f77439a08339ddc4a97c61298bcab2c9929ac998e0187095453",
+                "ee3e976f8c27f11975cf8efc84fd902739d779e8303412ae359f00a71bb5fd86",
+                "4dd55e76ae8cde1ed8b8816116affdbfb04c547a19afabdcf682a3775382e902",
+            ],
+        ),
+    ] {
+        let pictures = check_rows(stream, offsets, trace, digests);
+        let stripped = without_suffix_sei_from(stream, 0);
+        let mut replay = Decoder::with_block_maps(BUDGET);
+        for (i, (picture, flags)) in pictures.iter().zip(flags).enumerate() {
+            let map = picture.block_map().unwrap();
+            assert!(
+                map.units()
+                    .iter()
+                    .map(|cu| b'0' + u8::from(cu.cu_act_enabled_flag))
+                    .eq(flags.bytes())
+            );
+            let bare = if i == 2 {
+                let last = replay.decode(&stripped[i]).unwrap().unwrap();
+                assert_eq!(last.block_map().unwrap(), map);
+                last
+            } else {
+                replay
+                    .decode_without_block_map(&stripped[i])
+                    .unwrap()
+                    .unwrap()
+            };
+            assert_eq!(bare.hash_checks().count(), 0);
+            assert_eq!(native_sha256(&bare), digests[i]);
+        }
+        if stream == ACT_RPR {
+            let first = pictures[2].block_map().unwrap().at(0, 0).unwrap();
+            assert_eq!(
+                first.motion,
+                InterMotion::Translational([Some(coded(0, 1, 0, 0)), Some(coded(1, 0, 0, 0))])
+            );
+            // The second row of tile zero ends before the next tile.
+            super::check_intra_alignment(
+                stream,
+                107,
+                [1, 3, 1],
+                "byte_alignment_bit_equal_to_zero",
+                [digests[1], digests[2]],
+            );
+        }
+    }
+    check_inter_tile_tail(ACT_SBT, 563, 1, [3, 19, 1]);
+    check_inter_tile_tail(ACT_FILTERED, 2174, 1, [7, 32, 1]);
 }
