@@ -47,17 +47,56 @@ impl Picture {
     }
 }
 
+#[derive(Clone, Copy)]
+struct Timeline {
+    shift: i128,
+    last: i128,
+}
+
+#[derive(Clone, Copy)]
+enum Anchor {
+    Initial,
+    Replacement,
+    Continuing(Timeline),
+}
+
+impl Anchor {
+    /// The translation is immutable once we have released a picture.
+    fn translation(self, times: &[i128], count: usize) -> Option<i128> {
+        let lo = times[0];
+        let span = times[times.len() - 1] - lo;
+        match self {
+            Self::Continuing(previous) => {
+                // Growing the window uses only the unassigned decode ticks.
+                (lo - previous.last >= count as i128).then_some(previous.shift)
+            }
+            // Successive SSRCs have no common RTP epoch. source_end_ns
+            // already reserves a tick. Use the new sampling interval once
+            // known, keeping that minimum for a single-picture source.
+            Self::Replacement if times.len() > 1 => Some(span - lo + (times[1] - lo - 1)),
+            Self::Initial | Self::Replacement => Some(span - lo),
+        }
+    }
+}
+
 enum Phase {
     Priming {
-        depth: usize,
+        anchor: Anchor,
         queued: Vec<(i128, Picture)>,
         bytes: usize,
     },
-    Playing {
-        shift: i128,
-        last: i128,
-    },
+    Playing(Timeline),
     DiscardUntilRefresh,
+}
+
+impl Phase {
+    fn priming(anchor: Anchor) -> Self {
+        Self::Priming {
+            anchor,
+            queued: Vec::new(),
+            bytes: 0,
+        }
+    }
 }
 
 pub(super) struct Clock {
@@ -69,19 +108,6 @@ pub(super) struct Clock {
 }
 
 impl Clock {
-    fn new(timestamp: u32, origin_ns: u64, rate: u64, depth: usize) -> Self {
-        Self {
-            source: RtpMediaClock::new(timestamp, origin_ns),
-            rate,
-            instants: Vec::new(),
-            phase: Phase::Priming {
-                depth,
-                queued: Vec::new(),
-                bytes: 0,
-            },
-        }
-    }
-
     pub fn pending(&self) -> bool {
         matches!(&self.phase, Phase::Priming { queued, .. } if !queued.is_empty())
     }
@@ -113,6 +139,10 @@ impl Clock {
         mut picture: Picture,
         out: &mut RtpIngestOutput,
     ) -> Result<(), RtpError> {
+        if self.pending() && self.instants.len() > depth {
+            // A shorter window may close an unfinished priming period.
+            self.start(out);
+        }
         let mut next = self.source;
         if timestamp.wrapping_sub(next.previous) == 1 << 31 {
             return Err(RtpError::VvcPresentationTime);
@@ -124,9 +154,22 @@ impl Clock {
             Ok(_) => return Err(RtpError::VvcPresentationTime),
             Err(pos) => pos,
         };
+        // Apply the new bound to this AU. It can overtake at most
+        // `depth` of the previous unconsumed presentation instants.
+        let skip = self.instants.len().saturating_sub(depth);
+        if pos < skip {
+            return Err(RtpError::VvcPresentationTime);
+        }
+        if let Phase::Playing(previous) = self.phase
+            && depth > self.instants.len()
+        {
+            // Grow the window without resetting the RTP epoch. Retain the
+            // unused instants, but queue only the newly arrived pictures.
+            self.phase = Phase::priming(Anchor::Continuing(previous));
+        }
         match &mut self.phase {
             Phase::Priming {
-                depth: k,
+                anchor,
                 queued,
                 bytes,
             } => {
@@ -134,42 +177,47 @@ impl Clock {
                 if total > MAX_PREROLL_BYTES {
                     return Err(RtpError::ReorderCapacity);
                 }
-                // Validate the entire presentation and decode range before
-                // admitting an AU. A BYE may follow any prefix, even at an
-                // origin close to the end of the nanosecond clock.
-                let lo = tick.min(self.instants.first().copied().unwrap_or(tick));
-                let hi = tick.max(self.instants.last().copied().unwrap_or(tick));
-                next.time_ns(2 * (hi - lo), self.rate)
-                    .ok_or(RtpError::VvcPresentationTime)?;
+                // BYE may terminate any prefix. Check both ends before
+                // committing, including the ticks needed to grow a window.
+                self.instants.insert(pos, tick);
+                let hi = self.instants[self.instants.len() - 1];
+                if anchor
+                    .translation(&self.instants, queued.len() + 1)
+                    .and_then(|shift| next.time_ns(hi + shift, self.rate))
+                    .is_none()
+                {
+                    self.instants.remove(pos);
+                    return Err(RtpError::VvcPresentationTime);
+                }
                 *bytes = total;
-                *k = (*k).max(depth);
-                if queued.is_empty() {
+                if queued.is_empty() && !matches!(anchor, Anchor::Continuing(_)) {
                     // Publish the first valid configuration immediately: the
                     // sender may wait for DESCRIBE before sending more AUs.
                     picture.configure(self.source.origin_ns, out);
                 }
-                self.instants.insert(pos, tick);
                 queued.push((tick, picture));
                 self.source = next;
-                if queued.len() > *k {
+                if self.instants.len() > depth {
                     self.start(out);
                 }
             }
-            Phase::Playing { shift, last } => {
-                let first = tick.min(self.instants.first().copied().unwrap_or(tick));
-                if first <= *last {
+            Phase::Playing(timeline) => {
+                // Discard surplus decode instants on a depth reduction.
+                // Keep the PTS translation constant for the entire SSRC.
+                let first = tick.min(self.instants.get(skip).copied().unwrap_or(tick));
+                if first <= timeline.last {
                     return Err(RtpError::VvcPresentationTime);
                 }
                 let pts = next
-                    .time_ns(tick + *shift, self.rate)
+                    .time_ns(tick + timeline.shift, self.rate)
                     .ok_or(RtpError::VvcPresentationTime)?;
                 let dts = next
-                    .time_ns(first + *shift, self.rate)
+                    .time_ns(first + timeline.shift, self.rate)
                     .ok_or(RtpError::VvcPresentationTime)?;
                 self.source = next;
                 self.instants.insert(pos, tick);
-                self.instants.remove(0);
-                *last = first;
+                self.instants.drain(..=skip);
+                timeline.last = first;
                 picture.emit(pts, dts, out);
             }
             Phase::DiscardUntilRefresh => unreachable!(),
@@ -183,25 +231,31 @@ impl Clock {
     // first K instants for decode priming, then consume one minimum per AU.
     // At EOF a short sequence supplies its entire set of instants instead.
     pub fn start(&mut self, out: &mut RtpIngestOutput) {
-        if !self.pending() {
+        let Phase::Priming { anchor, queued, .. } = &mut self.phase else {
+            return;
+        };
+        if queued.is_empty() {
             return;
         }
         let lo = self.instants[0];
-        let hi = *self.instants.last().expect("nonempty preroll");
-        let shift = (hi - lo) - lo;
-        let time = |t| self.source.time_ns(t, self.rate);
-        let Phase::Priming { queued, .. } =
-            std::mem::replace(&mut self.phase, Phase::Playing { shift, last: lo })
-        else {
-            unreachable!()
-        };
-        for ((tick, picture), dt) in queued.into_iter().zip(&self.instants) {
-            picture.emit(
-                time(tick + shift).expect("checked preroll"),
-                time(*dt - lo).expect("checked preroll"),
-                out,
-            );
+        let count = queued.len();
+        let shift = anchor
+            .translation(&self.instants, count)
+            .expect("checked preroll");
+        let time = |t| self.source.time_ns(t, self.rate).expect("checked preroll");
+        let span = self.instants[self.instants.len() - 1] - lo;
+        for (i, (tick, picture)) in queued.drain(..).enumerate() {
+            let dt = match *anchor {
+                // The last DTS must not pass the earliest sampling instant.
+                // Divide the gap once, from fixed endpoints, without drift.
+                Anchor::Continuing(previous) => {
+                    previous.last + (lo - previous.last) * (i as i128 + 1) / count as i128
+                }
+                Anchor::Initial | Anchor::Replacement => self.instants[i] - span,
+            };
+            picture.emit(time(tick + shift), time(dt + shift), out);
         }
+        self.phase = Phase::Playing(Timeline { shift, last: lo });
         self.instants.remove(0);
     }
 }
@@ -298,23 +352,47 @@ impl RtpIngestTrackEngine {
                 return Err(RtpError::VvcClockNeedsRefresh);
             }
         }
-        let mut origin = self.timestamp_offset_ns;
-        if origin == u64::MAX && self.retired_source.is_some() {
-            return Err(RtpError::VvcPresentationTime);
-        }
-        if self.clock.is_some() || self.video_schedule.is_some() {
-            origin = origin.max(
-                self.latest_pts_ns
-                    .checked_add(1_000_000_000_u64.div_ceil(self.clock_rate))
-                    .ok_or(RtpError::VvcPresentationTime)?,
-            );
-        }
-        let clock = self.video_schedule.insert(Box::new(Clock::new(
-            stamp.timestamp,
-            origin,
-            self.clock_rate,
-            stamp.depth,
-        )));
+        let (source, phase) = if self.video_schedule.is_none()
+            && let Some(source) = self.clock.take()
+        {
+            // A previous low-delay picture was timestamped directly from
+            // this same RTP clock. Its PTS and DTS were equal.
+            (
+                source,
+                Phase::Playing(Timeline {
+                    shift: 0,
+                    last: source.ticks,
+                }),
+            )
+        } else {
+            let mut origin = self.timestamp_offset_ns;
+            let replacing = self.retired_source.is_some() || self.video_schedule.is_some();
+            if self.video_schedule.is_some() {
+                origin = origin.max(
+                    self.latest_pts_ns
+                        .checked_add(1_000_000_000_u64.div_ceil(self.clock_rate))
+                        .ok_or(RtpError::VvcPresentationTime)?,
+                );
+            }
+            if origin == u64::MAX && replacing {
+                return Err(RtpError::VvcPresentationTime);
+            }
+            let anchor = if replacing {
+                Anchor::Replacement
+            } else {
+                Anchor::Initial
+            };
+            (
+                RtpMediaClock::new(stamp.timestamp, origin),
+                Phase::priming(anchor),
+            )
+        };
+        let clock = self.video_schedule.insert(Box::new(Clock {
+            source,
+            rate: self.clock_rate,
+            instants: Vec::new(),
+            phase,
+        }));
         clock.push(stamp.timestamp, stamp.depth, picture, out)
     }
 

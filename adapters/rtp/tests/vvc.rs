@@ -2681,3 +2681,6 @@ fn vvc_source_switch_drains_complete_preroll_before_the_new_transport() {
     assert!(videos[0].frame.is_video_key_frame());
     assert!(videos[0].frame.get_decode_timestamp_ns() > previous);
 }
+
+#[path = "vvc/clock.rs"]
+mod clock;
