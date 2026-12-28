@@ -77,13 +77,27 @@ fn display_duration(
     if first_us <= 0 || frame.kind == FrameKind::Audio {
         return None;
     }
-    let last = session.picture_continuation(frame.id)?;
+    let pair = session
+        .presentation()
+        .field_pair(frame.id)
+        .filter(|p| p.first() == frame.id);
+    let last = pair
+        .map(|p| p.second())
+        .or_else(|| session.picture_continuation(frame.id))?;
     let next = session.frame(last)?;
     let second = session.frame_time(last)?;
     let offset = second
         .checked_micros()?
         .checked_sub(start.checked_micros()?)?;
-    if start.domain != second.domain || !(0..=first_us).contains(&offset) {
+    let continuous = if pair.is_some() {
+        analyzer_core::presentation::FieldPair::adjacent_starts(
+            u64::try_from(offset).ok()?,
+            first_us as u64,
+        )
+    } else {
+        (0..=first_us).contains(&offset)
+    };
+    if start.domain != second.domain || !continuous {
         return None;
     }
     let end = offset.checked_add(declared_duration(session, next)?)?;
@@ -437,6 +451,67 @@ mod tests {
             display_duration(&session, first, time, 25_000),
             Some(40_000)
         );
+    }
+
+    #[test]
+    fn reordered_hevc_fields_share_one_display_with_both_source_times() {
+        for data in [
+            include_bytes!("../../../decode/tests/field-tff.mp4").as_slice(),
+            include_bytes!("../../../decode/tests/field-bff.mp4").as_slice(),
+        ] {
+            let session =
+                analyzer_inputs::Inputs::from_bytes("fields.mp4", data.into(), None).unwrap();
+            let model = super::super::build_timeline_model(&session);
+            let track = session.frame(FrameId(1)).unwrap().track_id;
+            let lane = model.presentation.track(track).unwrap();
+            let pairs = [(1, 4), (3, 2), (7, 6), (5, 10), (9, 8), (12, 11)];
+            assert_eq!(lane.points().len(), pairs.len(), "{:?}", lane.points());
+            for (i, (first, second)) in pairs.into_iter().enumerate() {
+                let (first, second) = (FrameId(first), FrameId(second));
+                let pair = session.presentation().field_pair(second).unwrap();
+                assert_eq!(pair.first(), first);
+                assert_eq!(pair.second(), second);
+                let at = (2 * i as i64 + 2) * 1_000_000 / 24;
+                let other = (2 * i as i64 + 3) * 1_000_000 / 24;
+                assert_eq!(session.presentation_time_us(first), Some(at));
+                assert_eq!(session.presentation_time_us(second), Some(other));
+                assert_eq!(
+                    session.presentation_at_or_before(track, session.frame(second).unwrap().pts_ms),
+                    Some(first)
+                );
+                assert_eq!(
+                    session.nearest_presentation(track, session.frame(second).unwrap().pts_ms),
+                    Some(first)
+                );
+                for step in [-1, 1] {
+                    let expected = i
+                        .checked_add_signed(step)
+                        .and_then(|index| pairs.get(index))
+                        .map(|p| FrameId(p.0));
+                    for id in [first, second] {
+                        assert_eq!(session.step_presentation(id, step, |_| true), expected);
+                    }
+                }
+                assert_eq!(lane.covering(at).unwrap().id, first);
+                assert_eq!(lane.covering(other).unwrap().id, first);
+                // A nanosecond clock can truncate a field duration to 41666
+                // while the two separately truncated starts are 41667 apart.
+                let frame = session.frame(first).unwrap();
+                let time = session.frame_time(first).unwrap();
+                let duration = declared_duration(&session, session.frame(second).unwrap()).unwrap();
+                assert_eq!(
+                    display_duration(&session, frame, time, 41_666),
+                    Some(other - at + duration)
+                );
+                assert_eq!(display_duration(&session, frame, time, 41_664), None);
+                assert_eq!(
+                    lane.covering((2 * i as i64 + 4) * 1_000_000 / 24 - 1)
+                        .unwrap()
+                        .id,
+                    first
+                );
+            }
+        }
     }
 
     #[test]

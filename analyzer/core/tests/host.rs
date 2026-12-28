@@ -198,6 +198,7 @@ fn fixture(mut analyzers: TrackAnalyzers, codec: CodecKind) -> AnalysisSession {
                 units: &records.sub_units,
                 projected: None,
                 sample: true,
+                output: analyzer_core::RecordOutput::Unclocked,
                 epoch: None,
                 description: None,
             },
@@ -250,6 +251,7 @@ fn projected_units_keep_nonadjacent_sources_distinct_from_ordering_keys() {
         units: &session.sub_units,
         projected: Some(Ok(&units)),
         sample: false,
+        output: analyzer_core::RecordOutput::Unclocked,
         epoch: None,
         description: None,
     };

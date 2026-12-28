@@ -16,6 +16,7 @@ pub mod picture;
 pub mod picture_hash;
 pub mod ptl;
 pub mod sei;
+pub use sei::timing;
 pub mod slice;
 pub mod vui;
 

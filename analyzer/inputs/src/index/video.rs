@@ -1,6 +1,7 @@
 //! Install independent timelines, including reference lists only for
 //! algorithms that actually produce them.
 mod fields;
+mod hevc_fields;
 
 use super::{parameters, references};
 use crate::ingest::presentation::{Algorithm, Producers, RecordProducer};
@@ -40,6 +41,7 @@ pub fn record_preview_compatible(
 pub(crate) struct NalVideo {
     configs: Producers<NalConfig>,
     lists: Lists,
+    field_order: hevc_fields::FieldOrder,
     hevc: HashMap<TrackId, Option<crate::TrackCapabilityReason>>,
 }
 
@@ -165,11 +167,7 @@ impl NalVideo {
         };
         let Some(active) = references::selected_hevc(picture, |id| {
             let first = record.units.get(id.0 as usize)?;
-            Some(
-                self.parameters(frame.track_id)?
-                    .at_frame(first.frame_id, first.byte_range.start)
-                    .hevc(),
-            )
+            Some(self.parameters(frame.track_id)?.at_unit(first).hevc())
         }) else {
             return;
         };
@@ -233,24 +231,34 @@ impl VideoAnalyzer for NalVideo {
         // A container key flag remains visible on the source record. An
         // active reference to an earlier picture rules out a cold restart.
         let id = record.frame.id;
-        if graph.restart(id) == Restart::Candidate
-            && self
-                .lists
-                .references
-                .picture(id)
-                .is_some_and(|picture| picture.slots().flatten().any(|&source| source < id))
-        {
-            graph.set_restart(id, Restart::Dependent);
+        if let Some(picture) = self.lists.references.picture(id) {
+            if picture.output_suppressed() {
+                graph.no_display(id);
+            }
+            if graph.restart(id) == Restart::Candidate
+                && picture.slots().flatten().any(|&source| source < id)
+            {
+                graph.set_restart(id, Restart::Dependent);
+            }
+        }
+        if record.frame.codec == crate::codecs::HEVC {
+            self.field_order.observe(record, &self.lists, graph);
         }
         Ok(recovered)
     }
-    fn pending_start(&self, _: &PresentationIndex) -> Option<usize> {
-        self.lists.fields.pending_start()
+    fn pending_start(&self, graph: &PresentationIndex) -> Option<usize> {
+        self.lists
+            .fields
+            .pending_start()
+            .into_iter()
+            .chain(self.field_order.pending_start(graph))
+            .min()
     }
     fn prefix_unchanged(&self, before: &PresentationIndex, after: &PresentationIndex) -> bool {
         self.lists.fields.prefix_unchanged(before, after)
     }
     fn finish(&mut self, graph: &mut PresentationIndex) {
+        self.field_order = hevc_fields::FieldOrder::default();
         self.lists.fields.finish(&mut self.lists.references, graph)
     }
     fn references(&self) -> Option<&dyn ReferenceLists> {
