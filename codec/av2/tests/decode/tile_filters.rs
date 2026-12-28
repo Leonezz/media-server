@@ -141,6 +141,18 @@ fn change(bytes: &[u8], i: usize, value: u8) -> Vec<u8> {
     data
 }
 
+// Replace only the key's CCSO controls and alignment. Both inter pictures
+// retain their references to these parameters.
+fn diagonal_ccso(controls: [u8; 15]) -> Vec<u8> {
+    let mut bytes = INHERIT.to_vec();
+    bytes[30..45].copy_from_slice(&controls);
+    bytes
+}
+
+const EQUAL_CLASSES: [u8; 15] = [
+    0xc7, 0x79, 0x24, 0x92, 0x49, 0x24, 0x92, 0x49, 0x24, 0x92, 0x49, 0x24, 0x92, 0x49, 0x24,
+];
+
 fn accepted() -> Vec<(Vec<u8>, &'static str)> {
     let plain = "ca75153e0f1e11d14ab5f6166648a158eafd0640c229c53f14064f2a1afd4c0a";
     vec![
@@ -183,6 +195,19 @@ fn accepted() -> Vec<(Vec<u8>, &'static str)> {
             change(CCSO, 20, 0x8c),
             "ec6865af9b738a9493a3518aaa4bca4adea8ec288b2494ce6211a51015fd50d2",
         ), // vertical luma taps only
+        // Step 256 exceeds every possible 8-bit difference.
+        (
+            diagonal_ccso([
+                0xdf, 0x5b, 0x6d, 0xb0, 0xdb, 0x6c, 0x00, 0x00, 0x00, 0x69, 0x41, 0x8a, 0x00, 0x15,
+                0x40,
+            ]),
+            "21fe8d7b6cad06872c41b9041fef02a1f4eebc29bbef8fff7069f703e5ab3281",
+        ),
+        // The band offsets are independent of both edge classes.
+        (
+            diagonal_ccso(EQUAL_CLASSES),
+            "20fc3f5a77ef3550d11838264bd00c251e86b6be31b58e994ed8715843b33b8e",
+        ),
         (
             INHERIT.to_vec(),
             "efda5453ff4291802641e1a267b0d704787da5d534ee1d096de5a0881779d82d",
@@ -203,6 +228,9 @@ fn unsupported() -> Vec<(Vec<u8>, &'static str)> {
         (MONO_NONSEP.to_vec(), "tile-independent loop restoration"),
         (CCSO.to_vec(), "tile-independent CCSO"),
     ];
+    let mut unequal = EQUAL_CLASSES;
+    unequal[13..].copy_from_slice(&[0x44, 0x92]); // different offsets for the last class
+    cases.push((diagonal_ccso(unequal), "tile-independent CCSO"));
     for chroma in [0x40, 0x80] {
         let mut bytes = change(COLOR, 19, 0x81); // harmless horizontal Y pass
         bytes[20] = chroma;
