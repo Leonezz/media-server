@@ -113,19 +113,23 @@ pub(super) enum FilterPlan {
     Separate,
 }
 
-// §8.8.1. If a tile contains several slices, closing only the tile
-// boundaries does not isolate the strips inside that tile.
+// §8.8.1. Independent regions may require a separate full-size
+// filter surface, including multiple tiles in a single slice. Closing
+// only the tile boundaries does not isolate strips of the same tile.
 pub(super) fn independent<T>(au: &CodedPicture<'_, T>) -> bool {
-    au.slices().len() > 1
-        && au.config().picture().grid.as_ref().is_some_and(|grid| {
-            grid.rectangular_slices().len() == au.slices().len()
-                && (grid.pps_loop_filter_across_slices_enabled_flag == Some(false)
-                    || (grid.pps_loop_filter_across_tiles_enabled_flag == Some(false)
-                        && grid
-                            .pps_exp_slice_height_in_ctus_minus1
-                            .iter()
-                            .all(Vec::is_empty)))
-        })
+    let pps = au.config().picture();
+    let Some(grid) = &pps.grid else {
+        return false;
+    };
+    grid.rectangular_slices().len() == au.slices().len()
+        && ((au.slices().len() > 1
+            && grid.pps_loop_filter_across_slices_enabled_flag == Some(false))
+            || (pps.tile_count() > 1
+                && grid.pps_loop_filter_across_tiles_enabled_flag == Some(false)
+                && grid
+                    .pps_exp_slice_height_in_ctus_minus1
+                    .iter()
+                    .all(Vec::is_empty)))
 }
 
 // The native dispatcher and the reconstruction walker use full

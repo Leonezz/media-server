@@ -212,13 +212,14 @@ impl Capture {
         references: &VvcSliceReferences<R>,
         mut sampler: Option<&mut Sampler<'_>>,
         placement: Option<(usize, Rect)>,
-    ) -> std::result::Result<(), DecodeError> {
+    ) -> std::result::Result<u64, DecodeError> {
         if placement.is_none() && !self.walks_cus(sampler.is_some()) {
             walker.decode_picture_into(frame).map_err(backend)?;
-            return walker.finish_slice().map_err(backend);
+            walker.finish_slice().map_err(backend)?;
+            return Ok(walker.arith_bits_consumed());
         }
 
-        // One slice and one tile. No subset termination or entropy
+        // One tile or strip. No subset termination or entropy
         // context transfer can occur at a row boundary (§7.3.11.1).
         // Restore the backend's per-thread sampling state even after a different
         // format or subpicture was decoded on this worker.
@@ -296,8 +297,11 @@ impl Capture {
             }
         }
         let Some(rows) = &mut rows else {
-            return walker.finish_slice().map_err(backend);
+            walker.finish_slice().map_err(backend)?;
+            return Ok(walker.arith_bits_consumed());
         };
+        // §9.3.4.3.5. A tile and the final slice both use the same
+        // terminating bin of one. Only the syntax walker consumes it.
         rows.syntax.finish_slice().map_err(backend)?;
         if let Some((_, rect)) = placement
             && (walker.slice_header().sh_sao_luma_used_flag
@@ -317,7 +321,7 @@ impl Capture {
             }
             walker.set_sao_picture(full_sao).map_err(backend)?;
         }
-        Ok(())
+        Ok(rows.syntax.arith_bits_consumed())
     }
 
     pub(in crate::decode) fn finish(self) -> Result<BlockMap> {

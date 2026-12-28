@@ -1,0 +1,152 @@
+//! H.266 V4 §§7.3.11.1, 7.4.8 and 9.3.4.3.5. A tile starts a
+//! fresh CABAC engine. Its terminating bin determines the actual
+//! RBSP boundary even when entry point offsets are not signalled.
+use std::ops::Range;
+
+use wire_codec::{
+    BitRead, MsbBitReader, RbspBitCursor,
+    inspect::{OwnedRbspBitReader, TracedBitSource},
+};
+
+use super::{CodedPicture, DecodeError, Result, StatefulSliceHeader};
+use crate::{VvcCodecError, VvcCodecResult};
+
+pub(super) struct Subsets<'a> {
+    payload: &'a [u8],
+    ends: Vec<usize>,
+    start: usize,
+    count: usize,
+}
+
+// §7.4.8 counts entry offsets in the original EBSP, including
+// emulation-prevention bytes. The SH and each subset end with a
+// nonzero alignment byte. No escape straddles these boundaries.
+fn entry_ends<T>(au: &CodedPicture<'_, T>, count: usize) -> VvcCodecResult<Vec<usize>> {
+    let invalid = || VvcCodecError::picture("inconsistent tile entry boundaries");
+    let [slice] = au.slices() else {
+        return Err(invalid());
+    };
+    let offsets = &slice.controls.sh_entry_point_offset_minus1;
+    if offsets.is_empty() {
+        return Ok(Vec::new());
+    }
+    if offsets.len() + 1 != count {
+        return Err(invalid());
+    }
+    let (nal, _) = au
+        .units()
+        .iter()
+        .find(|(n, _)| n.header().nal_unit_type.is_vcl())
+        .ok_or_else(invalid)?;
+    let ebsp = nal.payload().as_ref();
+    let mut source = OwnedRbspBitReader::new(ebsp);
+    let head = source
+        .remaining_rbsp_bits()?
+        .checked_sub(slice.unparsed_rbsp_bits)
+        .ok_or_else(invalid)?;
+    source.skip_bits(head)?;
+    let mut data = &ebsp[source.wire_pos(0).byte as usize..];
+    let mut end = 0;
+    offsets
+        .iter()
+        .map(|&n| {
+            let length = (n as usize).checked_add(1).ok_or_else(invalid)?;
+            let (prefix, rest) = data.split_at_checked(length).ok_or_else(invalid)?;
+            end += OwnedRbspBitReader::new(prefix).remaining_rbsp_bits()? as usize / 8;
+            data = rest;
+            Ok(end)
+        })
+        .collect()
+}
+
+impl<'a> Subsets<'a> {
+    pub(super) fn new<T>(
+        au: &CodedPicture<'_, T>,
+        sh: &'a StatefulSliceHeader,
+        count: usize,
+    ) -> Result<Self> {
+        Ok(Self {
+            payload: &sh.trailing_bits,
+            ends: entry_ends(au, count)?,
+            start: 0,
+            count,
+        })
+    }
+
+    pub(super) fn range(&self, index: usize) -> Range<usize> {
+        self.start..self.ends.get(index).copied().unwrap_or(self.payload.len())
+    }
+
+    pub(super) fn finish(&mut self, index: usize, consumed: u64) -> Result<()> {
+        let invalid = || DecodeError::InconsistentPicture;
+        let size = usize::try_from(consumed.div_ceil(8)).map_err(|_| invalid())?;
+        let data = self.payload.get(self.range(index)).ok_or_else(invalid)?;
+        let (coded, tail) = data.split_at_checked(size).ok_or_else(invalid)?;
+        // The last bit shifted into ivlOffset is the alignment one.
+        let last = coded.last().ok_or_else(invalid)?;
+        let mut bits = MsbBitReader::new(std::slice::from_ref(last));
+        bits.skip_bits(((consumed - 1) % 8) as u32)
+            .map_err(VvcCodecError::from)?;
+        // byte_alignment() and rbsp_trailing_bits() have the same
+        // one-and-zero pattern in the final byte.
+        crate::syntax::trailing_bits(&mut bits)?;
+        if (index < self.ends.len() && !tail.is_empty())
+            || (index + 1 == self.count
+                && (!tail.len().is_multiple_of(2) || tail.iter().any(|&v| v != 0)))
+        {
+            return Err(invalid());
+        }
+        self.start += size;
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{VvcAccessUnitAssembler, VvcAnnexB};
+    use bytes::Bytes;
+    use wire_codec::WireDecode;
+
+    #[test]
+    fn escapes_in_every_vvenc_tile_count_toward_the_signalled_length() {
+        let stream = VvcAnnexB::decode_exact(Bytes::from_static(include_bytes!(
+            "../../../tests/vvenc-tiles.vvc"
+        )))
+        .unwrap();
+        let mut input = VvcAccessUnitAssembler::default();
+        let first = stream
+            .units()
+            .iter()
+            .find_map(|unit| input.push(unit.nal.clone(), ()).unwrap())
+            .unwrap();
+        assert_eq!(
+            first.slices()[0].controls.sh_entry_point_offset_minus1,
+            [647, 647, 646]
+        );
+        assert_eq!(
+            entry_ends(&first.coded_picture(), 4).unwrap(),
+            [647, 1294, 1940]
+        );
+        assert!(entry_ends(&first.coded_picture(), 3).is_err());
+    }
+
+    #[test]
+    fn only_a_final_aligned_subset_can_have_zero_words() {
+        let check = |bytes: &[u8]| {
+            let mut data = Subsets {
+                payload: bytes,
+                ends: vec![2],
+                start: 0,
+                count: 2,
+            };
+            data.finish(0, 9)?;
+            data.finish(1, 11)
+        };
+        assert!(check(&[12, 0x80, 33, 0x20, 0, 0]).is_ok());
+        assert!(check(&[12, 0x80, 33, 0x20, 0]).is_err());
+        assert!(check(&[12, 0x80, 33, 0x20, 0, 1]).is_err());
+        assert!(check(&[12, 0x81, 33, 0x20]).is_err());
+        assert!(check(&[12, 0x80, 33, 0x10]).is_err());
+    }
+}

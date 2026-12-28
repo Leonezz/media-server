@@ -32,6 +32,14 @@ const GRID: &[u8] = include_bytes!("../vtm-slice-grid.vvc");
 const EDGES: &[u8] = include_bytes!("../vtm-slice-edges.vvc");
 const MIXED: &[u8] = include_bytes!("../vtm-slice-qp.vvc");
 
+// The same sources as GRID and EDGES, now in a single rectangular
+// slice. DisableLoopFilterAcrossTiles=1. TILE_B uses four one-CTU
+// tiles with WPP, SAO and entry point offsets. TILE_P uses two
+// two-row tiles with encoder_lowdelay_P_vtm.cfg, no WPP, SAO or
+// entry offsets. Both retain deblocking, TMVP and the VTM DPH.
+const TILE_B: &[u8] = include_bytes!("../vtm-tile-b.vvc");
+const TILE_P: &[u8] = include_bytes!("../vtm-tile-p.vvc");
+
 #[test]
 fn independent_slices_apply_their_own_sao_and_deblocking_before_tmvp() {
     verify(
@@ -78,20 +86,34 @@ fn independent_slices_apply_their_own_sao_and_deblocking_before_tmvp() {
 
 #[test]
 fn all_slice_leaves_and_reference_slots_match_vtm_in_decoding_order() {
-    for (bytes, expected, pixels) in [
+    for (bytes, count, expected, pixels) in [
         (
             GRID,
+            5,
             "3eff4c97ec833b804aca7f1f9ce63f8814d6660a4ea7945647cc01ec6076551b",
             "4f8cbd6888142fe42a5feb5facc8988bec1edde3739756ed7ae251006414dcc3",
         ),
         (
             EDGES,
+            5,
             "066284343edc6caedd6dff82f8463fcdd437f4cdad1210f1c669fe53b5c4c338",
             "8729724b75ce7622c220ff5c92977d2ebaa007d632e393ba4d62b93995794ac6",
         ),
+        (
+            TILE_B,
+            5,
+            "11f1b4a086998fec1b31ae7f04438801f866cd76b9b757342b1f9e0f1eda12ac",
+            "bd138e69096f9925a88c307415683678cd5a5778eb23602129aa4774d7d70d65",
+        ),
+        (
+            TILE_P,
+            3,
+            "8e313a1f4e38cd52dfa180f6d9b2f4fddafffdb3fdc4264bfb0d0d079947e8a2",
+            "e97331ce18a6d2e7501e40e2f002776a398c860d82d828afa4adbf593612190e",
+        ),
     ] {
         let pictures = alongside(bytes, 256 * 1024);
-        assert_eq!(pictures.len(), 5);
+        assert_eq!(pictures.len(), count);
         assert_eq!(trace_digest(&pictures, true), expected);
         let mut hash = Sha256::new();
         for pic in &pictures {
@@ -119,20 +141,94 @@ fn all_slice_leaves_and_reference_slots_match_vtm_in_decoding_order() {
 }
 
 #[test]
-fn exhausting_the_map_in_the_second_slice_preserves_both_reference_regions() {
-    // The upper strip has 251 leaves, the whole IDR has 342.
-    let mut small = Decoder::with_block_maps(4096 + 285 * size_of::<CodingUnit>());
-    let mut plain = Decoder::default();
-    for (i, au) in assemble(MIXED).iter().enumerate() {
-        let a = plain.decode(au).unwrap().unwrap();
-        let b = small.decode(au).unwrap().unwrap();
-        if i == 0 {
-            assert_eq!(b.block_map(), Err(BlockMapError::BudgetExceeded));
-        } else {
-            assert!(b.block_map().is_ok());
+fn tile_entry_offsets_and_implicit_boundaries_must_match_real_termination() {
+    for (bytes, tiles, offsets) in [(TILE_B, 4, 3), (TILE_P, 2, 0)] {
+        for au in assemble(bytes) {
+            let [sh] = au.slices() else {
+                panic!("expected one slice")
+            };
+            let grid = au.config().picture().grid.as_ref().unwrap();
+            let [rect] = grid.rectangular_slices() else {
+                panic!("expected one rectangle")
+            };
+            assert_eq!(rect.width_in_tiles * rect.height_in_tiles, tiles);
+            assert_eq!(grid.pps_loop_filter_across_tiles_enabled_flag, Some(false));
+            assert_eq!(sh.controls.sh_entry_point_offset_minus1.len(), offsets);
         }
-        for c in 0..3 {
-            assert!(a.rows(c).eq(b.rows(c)));
+    }
+    // The original offsets minus one are [413,629,572]. Each edit is
+    // still in bounds, but one subset now ends a byte early or late.
+    let mut short = TILE_B.to_vec();
+    short[195] ^= 0x20;
+    let mut long = TILE_B.to_vec();
+    long[196] ^= 0x08;
+    assert_eq!(
+        assemble(&short)[0].slices()[0]
+            .controls
+            .sh_entry_point_offset_minus1,
+        [413, 628, 572]
+    );
+    assert_eq!(
+        assemble(&long)[0].slices()[0]
+            .controls
+            .sh_entry_point_offset_minus1,
+        [413, 629, 573]
+    );
+    // Truncate the final tile in the IDR without explicit entries.
+    let truncated = [&TILE_P[..1600], &TILE_P[2142..]].concat();
+    for bytes in [short, long, truncated] {
+        let broken = assemble(&bytes);
+        for mut dec in [Decoder::default(), Decoder::with_block_maps(256 * 1024)] {
+            assert!(dec.decode(&broken[0]).is_err());
+            assert!(matches!(
+                dec.decode(&broken[1]),
+                Err(DecodeError::MissingReference)
+            ));
+        }
+    }
+}
+
+#[test]
+fn inter_row_wpp_and_cross_tile_filters_keep_the_native_dispatcher() {
+    // The two VVenC sequences also exercise CABAC EPBs. DecoderApp
+    // and FFmpeg agree on the native samples in presentation order
+    // (see vvenc_native_planes_match_ffmpeg_across_coding_tools).
+    for (bytes, inter) in [
+        (
+            include_bytes!("../vvenc-wpp.vvc").as_slice(),
+            "wavefront parallel processing",
+        ),
+        (
+            include_bytes!("../vvenc-tiles.vvc").as_slice(),
+            "tile or slice partitions",
+        ),
+    ] {
+        let pictures = alongside(bytes, 256 * 1024);
+        assert_eq!(pictures.len(), 3);
+        for pic in &pictures[1..] {
+            assert_eq!(pic.block_map(), Err(BlockMapError::Unsupported(inter)));
+        }
+    }
+}
+
+#[test]
+fn exhausting_the_map_in_a_later_region_preserves_all_reference_regions() {
+    // MIXED has 251 leaves in its upper strip and 342 in the whole
+    // IDR. TILE_B has 341 in the IDR and at most 243 afterwards.
+    for bytes in [MIXED, TILE_B] {
+        let mut small = Decoder::with_block_maps(4096 + 285 * size_of::<CodingUnit>());
+        let mut plain = Decoder::default();
+        for (i, au) in assemble(bytes).iter().enumerate() {
+            let a = plain.decode(au).unwrap().unwrap();
+            let b = small.decode(au).unwrap().unwrap();
+            if i == 0 {
+                assert_eq!(b.block_map(), Err(BlockMapError::BudgetExceeded));
+            } else {
+                assert!(b.block_map().is_ok());
+            }
+            for c in 0..3 {
+                assert!(a.rows(c).eq(b.rows(c)));
+            }
         }
     }
 }

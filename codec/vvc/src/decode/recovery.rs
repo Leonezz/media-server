@@ -2,6 +2,7 @@
 //! The stream decoder cannot accept unavailable references. Drive the same
 //! CTU walker with the active lists and POCs already resolved by the codec.
 mod region;
+mod tiles;
 use std::sync::Arc;
 
 use oxideav_h266::{
@@ -175,21 +176,31 @@ impl Recovery {
         let sampling = &plan.sampling;
         let shifts = sampling.shifts();
         let local = if budget.is_some_and(|n| n > 0) {
-            region::local_slices(au, &layout, &scan, &slices)?
+            region::local_views(au, &layout, &scan, &slices, shifts)?
         } else {
             None
         };
         let separate = plan.filters == FilterPlan::Separate || local.is_some();
-        let open = |i: usize, syntax: bool| -> Result<_> {
-            let sh = &slices[i];
-            let view = match (syntax, &local) {
-                (true, Some(views)) => &views[i].layout,
-                _ => &layout,
+        let steps = local.as_ref().map_or(slices.len(), Vec::len);
+        let tiled = steps > slices.len();
+        let slice_index = |step| if tiled { 0 } else { step };
+        let mut tiles = tiled
+            .then(|| tiles::Subsets::new(au, first, steps))
+            .transpose()?;
+        let open = |step: usize, syntax: Option<std::ops::Range<usize>>| -> Result<_> {
+            let sh = &slices[slice_index(step)];
+            let (view, bytes) = match &syntax {
+                Some(range) => (
+                    local.as_ref().map_or(&layout, |views| &views[step].layout),
+                    sh.trailing_bits
+                        .get(range.clone())
+                        .ok_or(DecodeError::InconsistentPicture)?,
+                ),
+                None => (&layout, &sh.trailing_bits[..]),
             };
-            let mut walker =
-                CtuWalker::begin_slice(view, &sps, &pps, sh, ph.ph_qp_delta, &sh.trailing_bits)
-                    .map_err(backend)?;
-            if !syntax {
+            let mut walker = CtuWalker::begin_slice(view, &sps, &pps, sh, ph.ph_qp_delta, bytes)
+                .map_err(backend)?;
+            if syntax.is_none() {
                 walker.set_tile_scan(Arc::clone(&scan));
             }
             configure_picture(&mut walker, &sps, &pps, &ph, residual_aps)?;
@@ -210,7 +221,7 @@ impl Recovery {
             }
             Ok(walker)
         };
-        let mut walker = open(0, false)?;
+        let mut walker = open(0, None)?;
         let mut capture = Capture::new(&walker, au, surface.crop, budget, local.is_some())?;
         let mut adjusted = Vec::with_capacity(shifts.len());
         for shift in shifts {
@@ -248,23 +259,31 @@ impl Recovery {
         let mut frame = surface.allocate(0);
         let retain = !au.picture_header().prefix.ph_non_ref_pic_flag;
         let mut temporal = None;
-        for (i, sh) in slices.iter().enumerate() {
-            if i != 0 && separate {
+        for step in 0..steps {
+            let i = slice_index(step);
+            let sh = &slices[i];
+            if step != 0 && separate {
                 drop(walker);
-                walker = open(i, false)?;
+                walker = open(step, None)?;
             } else if i != 0 {
                 walker
                     .continue_slice(sh, ph.ph_qp_delta, &sh.trailing_bits)
                     .map_err(backend)?;
             }
-            let placement = local.as_ref().map(|views| (i, views[i].rect));
+            let placement = local.as_ref().map(|views| (i, views[step].rect));
             let mut rows = if placement.is_some()
                 || (capture.walks_cus(matches!(sampling, Sampling::PerSample))
                     && layout.pic_height_in_ctbs_y > 1
                     && super::needs_row_history(au))
             {
                 Some(Rows {
-                    syntax: open(i, true)?,
+                    syntax: open(
+                        step,
+                        Some(match &tiles {
+                            Some(data) => data.range(step),
+                            None => 0..sh.trailing_bits.len(),
+                        }),
+                    )?,
                     header: sh,
                     qp_delta: ph.ph_qp_delta,
                 })
@@ -300,7 +319,7 @@ impl Recovery {
                 None
             };
             let mut scratch = separate.then(|| surface.allocate(0));
-            capture.decode_slice(
+            let consumed = capture.decode_slice(
                 &mut walker,
                 rows,
                 scratch.as_mut().unwrap_or(&mut frame),
@@ -308,6 +327,9 @@ impl Recovery {
                 sampler.as_mut(),
                 placement,
             )?;
+            if let Some(data) = &mut tiles {
+                data.finish(step, consumed)?;
+            }
             if let Some(work) = &mut scratch {
                 let rect = match placement {
                     Some((_, rect)) => rect,

@@ -1,11 +1,11 @@
-//! Independent rectangular slices (§§6.5.1, 8.5.1 and 8.8.1). Keep
+//! Independent rectangular slices and tiles (§§6.5.1, 8.5.1 and 8.8.1). Keep
 //! inter prediction in full-picture coordinates. Only the reconstructed
 //! region of each slice and its refined temporal motion leave its walker.
 use oxideav_h266::{
     ctu::CtuLayout, inter::MotionField, reconstruct::PictureBuffer, tile_scan::TileScan,
 };
 
-use super::{DecodeError, Rect, Result, SliceType, StatefulSliceHeader};
+use super::{DecodeError, Rect, ReferenceShift, Result, SliceType, StatefulSliceHeader};
 use crate::{
     VvcChromaFormat,
     access::CodedPicture,
@@ -21,19 +21,29 @@ pub(super) struct Local {
 // syntax grid preserves the coding tree, QG alignment and all available
 // neighbours inside a tile (or a strip of one). The prediction walker
 // stays full-sized so that MV refinement and collocated samples use
-// absolute picture positions. A fresh walker per slice leaves every
+// absolute picture positions. A fresh walker per region leaves every
 // other sample and spatial motion candidate marked unavailable.
-pub(super) fn local_slices<T>(
+pub(super) fn local_views<T>(
     au: &CodedPicture<'_, T>,
     layout: &CtuLayout,
     scan: &TileScan,
     slices: &[StatefulSliceHeader],
+    shifts: &[ReferenceShift],
 ) -> Result<Option<Vec<Local>>> {
     let config = au.config();
     let seq = config.sequence();
     let ph = au.picture_header();
+    let Some(grid) = &config.picture().grid else {
+        return Ok(None);
+    };
+    let tiled = slices.len() == 1;
+    let count = if tiled {
+        config.picture().tile_count() as usize
+    } else {
+        slices.len()
+    };
     if !deblocking::independent(au)
-        || !deblocking::within_work_limit(config.reference_geometry().coded_size(), slices.len())
+        || !deblocking::within_work_limit(config.reference_geometry().coded_size(), count)
         || decode::walker_sequence(config).is_err()
         || seq.sps_ibc_enabled_flag
         || decode::may_need_chroma_proof(au)
@@ -45,19 +55,15 @@ pub(super) fn local_slices<T>(
                 || sh.sh_alf_enabled_flag
                 || sh.sh_lmcs_used_flag
         })
-        || decode::check_buffers(config, &[], FilterPlan::Separate).is_err()
+        || decode::check_buffers(config, shifts, FilterPlan::Separate).is_err()
     {
         return Ok(None);
     }
-    let grid = config
-        .picture()
-        .grid
-        .as_ref()
-        .ok_or(DecodeError::InconsistentPicture)?;
-    if grid
-        .rectangular_slices()
-        .iter()
-        .any(|r| r.width_in_tiles != 1 || r.height_in_tiles != 1)
+    if !tiled
+        && grid
+            .rectangular_slices()
+            .iter()
+            .any(|r| r.width_in_tiles != 1 || r.height_in_tiles != 1)
     {
         return Ok(None);
     }
@@ -65,13 +71,12 @@ pub(super) fn local_slices<T>(
         .prefix
         .sample_format
         .is_some_and(|f| f.sps_entropy_coding_sync_enabled_flag);
-    let mut views = Vec::with_capacity(slices.len());
-    for sh in slices {
-        let rect = bounds(au, layout, scan, sh.pic_level_slice_idx)?;
+    let mut views = Vec::with_capacity(count);
+    let mut push = |rect: Rect, sh: &StatefulSliceHeader| {
         if rect.height > layout.ctb_size_y
             && (wpp || sh.sh_sao_luma_used_flag || sh.sh_sao_chroma_used_flag)
         {
-            return Ok(None);
+            return false;
         }
         views.push(Local {
             rect,
@@ -83,6 +88,36 @@ pub(super) fn local_slices<T>(
                 ..*layout
             },
         });
+        true
+    };
+    if tiled {
+        let sh = &slices[0];
+        bounds(au, layout, scan, sh.pic_level_slice_idx)?;
+        let mut cells = scan.ctb_addr_in_slice[0].iter().copied();
+        for row in scan.tile_row_bd_val.windows(2) {
+            for col in scan.tile_col_bd_val.windows(2) {
+                let rect = pixels(layout, col[0], col[1], row[0], row[1])?;
+                for y in row[0]..row[1] {
+                    for x in col[0]..col[1] {
+                        if cells.next() != Some(y * layout.pic_width_in_ctbs_y + x) {
+                            return Err(DecodeError::InconsistentPicture);
+                        }
+                    }
+                }
+                if !push(rect, sh) {
+                    return Ok(None);
+                }
+            }
+        }
+        if cells.next().is_some() || views.len() != count {
+            return Err(DecodeError::InconsistentPicture);
+        }
+    } else {
+        for sh in slices {
+            if !push(bounds(au, layout, scan, sh.pic_level_slice_idx)?, sh) {
+                return Ok(None);
+            }
+        }
     }
     Ok(Some(views))
 }
@@ -116,16 +151,24 @@ pub(super) fn bounds<T>(
         .get(index as usize)
         .ok_or_else(invalid)?;
     let stride = layout.pic_width_in_ctbs_y;
-    if right > stride
-        || bottom > layout.pic_height_in_ctbs_y
-        || left >= right
-        || top >= bottom
-        || (right - left) * (bottom - top) != cells.len() as u32
+    let rect = pixels(layout, left, right, top, bottom)?;
+    if (right - left) * (bottom - top) != cells.len() as u32
         || cells.iter().any(|&rs| {
             !(left..right).contains(&(rs % stride)) || !(top..bottom).contains(&(rs / stride))
         })
     {
         return Err(invalid());
+    }
+    Ok(rect)
+}
+
+fn pixels(layout: &CtuLayout, left: u32, right: u32, top: u32, bottom: u32) -> Result<Rect> {
+    if right > layout.pic_width_in_ctbs_y
+        || bottom > layout.pic_height_in_ctbs_y
+        || left >= right
+        || top >= bottom
+    {
+        return Err(DecodeError::InconsistentPicture);
     }
     let size = layout.ctb_size_y;
     let (x, y) = (left * size, top * size);
