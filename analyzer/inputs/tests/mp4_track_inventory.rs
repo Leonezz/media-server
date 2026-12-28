@@ -1881,6 +1881,22 @@ fn mp4v_empty_sample_keeps_sample_metadata_and_diagnosis_at_both_anchors() {
 }
 
 #[test]
+fn mp4v_h262_repeated_description_headers_report_the_actual_picture_limit() {
+    let entry = mp4v_entry(ObjectTypeIndication::Mpeg2VisualMain, None);
+    let s = video_file(entry.clone(), &[H262_SEQUENCE, H262_SEQUENCE], |table| {
+        alternate_slots(table, entry)
+    });
+    let caps = s.track_capabilities(s.tracks[0].id).unwrap();
+    assert!(caps.demux_supported && caps.syntax_inspectable);
+    assert!(!caps.indexed && !caps.preview_compatible);
+    assert!(
+        matches!(&caps.reason,Some(TrackCapabilityReason::PreviewLimit(limit)) if limit.kind().as_str()=="h262_no_picture"),
+        "{:?}",
+        caps.reason
+    );
+}
+
+#[test]
 fn mp4v_preserves_hard_limits_but_replaces_a_provisional_header_only_status() {
     use analyzer_inputs::codecs::{AV2, MPEG4_VISUAL};
     use mp4_formats::boxes::Av2SampleEntryKind::Au02;

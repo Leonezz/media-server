@@ -99,7 +99,7 @@ pub(crate) fn h262_picture_required() -> TrackCapabilityReason {
 }
 
 pub(crate) fn h262_header_only(caps: &mut crate::TrackCapabilities) {
-    if !caps.indexed && caps.demux_supported && caps.reason.is_none() {
+    if !caps.indexed && caps.demux_supported {
         caps.reason = Some(h262_picture_required());
         caps.preview_compatible = false;
     }

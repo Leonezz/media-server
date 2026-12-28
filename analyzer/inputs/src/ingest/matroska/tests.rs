@@ -361,28 +361,158 @@ fn mpeg_video_track_identity_limits_header_inspection_to_plain_video_laces() {
     }
 }
 
+const H262_CONFIG: &[u8] =
+    b"\0\0\x01\xb3\x01\0\x10\x13\xff\xff\xe0\x18\0\0\x01\xb5\x14\x8a\0\x01\0\0";
+const H262_I:&[u8]=b"\0\0\x01\0\0\x0f\xff\xf8\0\0\x01\xb5\x8f\xff\xf3\x41\x80\0\0\x01\x01\x1b\xf8\xfd\xf4\x0b\xcf\xdf\x40\xbe\x66\xfa\x88";
+const H262_P:&[u8]=b"\0\0\x01\0\0\xd7\xff\xfb\x80\0\0\x01\xb5\x81\x1f\xf3\x41\x80\0\0\x01\x01\x1a\x98\0\x45\0\x11\x40\x04\x50\x01\x14\x02\x08\x01\xcc";
+
+#[test]
+fn h262_configuration_and_reference_lifetimes_follow_the_selected_bytes() {
+    use crate::indexed_h262_sample;
+    let t = tracks(&entry(
+        1,
+        1,
+        b"V_MPEG2",
+        &element(&[0x63, 0xa2], H262_CONFIG),
+    ));
+    let first = block(&[&[0x81, 0, 0, 0x80][..], H262_I].concat());
+    let changed = element(
+        &[0xa0],
+        &[
+            element(&[0xa1], &[&[0x81, 0, 40, 0][..], H262_P].concat()),
+            element(&[0xa4], H262_CONFIG),
+        ]
+        .concat(),
+    );
+    let s = open_mkv(&[&t, CLUSTER, b"\xe7\x80", &first, &changed]);
+    let p = &s.frames[3];
+    assert_eq!(p.kind, FrameKind::VideoDelta);
+    let input = indexed_h262_sample(&s, p.id).unwrap();
+    assert!(input.configuration().is_some());
+    assert_eq!(input.replay_anchor(), None);
+    let g = s.presentation();
+    let active = g.sample_for_record(p.id).unwrap().configuration.unwrap();
+    assert_eq!(g.configuration(active).unwrap().record, s.frames[2].id);
+}
+
+#[test]
+fn h262_sequence_end_retires_the_description_before_the_next_in_band_picture() {
+    let t = tracks(&entry(
+        1,
+        1,
+        b"V_MPEG2",
+        &element(&[0x63, 0xa2], H262_CONFIG),
+    ));
+    let end = block(&[&[0x81, 0, 0, 0x80][..], H262_I, b"\0\0\x01\xb7"].concat());
+    let restart = block(&[&[0x81, 0, 40, 0x80][..], H262_CONFIG, H262_I].concat());
+    let next = block(&[&[0x81, 0, 80, 0][..], H262_P].concat());
+    let s = open_mkv(&[&t, CLUSTER, b"\xe7\x80", &end, &restart, &next]);
+    let g = s.presentation();
+    assert!(
+        g.sample_for_record(s.frames[1].id)
+            .unwrap()
+            .configuration
+            .is_some()
+    );
+    for i in [2, 3] {
+        let f = &s.frames[i];
+        assert_eq!(
+            crate::indexed_h262_sample(&s, f.id)
+                .unwrap()
+                .replay_anchor(),
+            Some(s.frames[2].id)
+        );
+        assert!(g.sample_for_record(f.id).unwrap().configuration.is_none());
+        assert!(
+            g.actions_for_record(f.id)
+                .all(|a| a.configuration.is_none())
+        );
+    }
+}
+
+#[test]
+fn h262_recovery_after_a_gap_does_not_inherit_the_file_configuration() {
+    use crate::indexed_h262_sample;
+    let t = tracks(&entry(
+        1,
+        1,
+        b"V_MPEG2",
+        &element(&[0x63, 0xa2], H262_CONFIG),
+    ));
+    let first = block(&[&[0x81, 0, 0, 0x80][..], H262_I].concat());
+    let missing = block(&[&[0x81, 0, 80, 0][..], H262_P].concat());
+    let restart = block(&[&[0x81, 0, 120, 0x80][..], H262_CONFIG, H262_I].concat());
+    let next = block(&[&[0x81, 0, 160, 0][..], H262_P].concat());
+    for header in [&H262_CONFIG[..7], &H262_I[..8]] {
+        let gap = block(&[&[0x81, 0, 40, 0][..], header].concat());
+        let s = open_mkv(&[
+            &t,
+            CLUSTER,
+            b"\xe7\x80",
+            &first,
+            &gap,
+            &missing,
+            &restart,
+            &next,
+        ]);
+        let g = s.presentation();
+        assert!(
+            g.sample_for_record(s.frames[1].id)
+                .unwrap()
+                .configuration
+                .is_some()
+        );
+        assert_eq!(s.frames[3].kind, FrameKind::Unit);
+        assert!(
+            indexed_h262_sample(&s, s.frames[4].id)
+                .unwrap()
+                .configuration()
+                .is_none()
+        );
+        for i in 3..=5 {
+            let id = s.frames[i].id;
+            assert!(
+                g.sample_for_record(id).unwrap().configuration.is_none(),
+                "sample {i}"
+            );
+            assert!(
+                g.actions_for_record(id).all(|a| a.configuration.is_none()),
+                "action {i}"
+            );
+        }
+    }
+}
+
 #[test]
 fn h262_hidden_references_and_laces_respect_codec_state_and_in_band_recovery() {
     use crate::indexed_h262_sample;
-    const SEQUENCE: &[u8] =
-        b"\0\0\x01\xb3\x01\0\x10\x13\xff\xff\xe0\x18\0\0\x01\xb5\x14\x8a\0\x01\0\0";
-    const INTRA:&[u8]=b"\0\0\x01\0\0\x0f\xff\xf8\0\0\x01\xb5\x8f\xff\xf3\x41\x80\0\0\x01\x01\x1b\xf8\xfd\xf4\x0b\xcf\xdf\x40\xbe\x66\xfa\x88";
-    const PREDICTED:&[u8]=b"\0\0\x01\0\0\xd7\xff\xfb\x80\0\0\x01\xb5\x81\x1f\xf3\x41\x80\0\0\x01\x01\x1a\x98\0\x45\0\x11\x40\x04\x50\x01\x14\x02\x08\x01\xcc";
-    let t = tracks(&entry(1, 1, b"V_MPEG2", &element(&[0x63, 0xa2], SEQUENCE)));
+    let t = tracks(&entry(
+        1,
+        1,
+        b"V_MPEG2",
+        &element(&[0x63, 0xa2], H262_CONFIG),
+    ));
     // The block flags intentionally disagree with the picture headers.
-    let hidden = block(&[&[0x81, 0, 0, 0x08][..], INTRA].concat());
-    let predicted = block(&[&[0x81, 0, 40, 0x80][..], PREDICTED].concat());
-    let dependent = element(&[0xa1], &[&[0x81, 0, 80, 0][..], PREDICTED].concat());
+    let hidden = block(&[&[0x81, 0, 0, 0x08][..], H262_I].concat());
+    let predicted = block(&[&[0x81, 0, 40, 0x80][..], H262_P].concat());
+    let dependent = element(&[0xa1], &[&[0x81, 0, 80, 0][..], H262_P].concat());
     let invalid = element(
         &[0xa0],
-        &[dependent, element(&[0xa4], &SEQUENCE[..8])].concat(),
+        &[dependent, element(&[0xa4], &H262_CONFIG[..8])].concat(),
     );
     let pair = block(
         &[
-            &[0x81, 0, 120, 0x82, 1, (SEQUENCE.len() + INTRA.len()) as u8][..],
-            SEQUENCE,
-            INTRA,
-            PREDICTED,
+            &[
+                0x81,
+                0,
+                120,
+                0x82,
+                1,
+                (H262_CONFIG.len() + H262_I.len()) as u8,
+            ][..],
+            H262_CONFIG,
+            H262_I,
+            H262_P,
         ]
         .concat(),
     );

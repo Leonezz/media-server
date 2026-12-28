@@ -970,7 +970,7 @@ struct Captured {
 fn has_selected_media(caps: &crate::TrackCapabilities) -> bool {
     caps.indexed
         || matches!(
-            &caps.reason, Some(crate::TrackCapabilityReason::NoPreviewDecoder { codec }) if video::mpeg_headers(codec)
+            &caps.reason, Some(crate::TrackCapabilityReason::NoPreviewDecoder { codec }) if *codec==crate::codecs::MPEG4_VISUAL
         )
 }
 
@@ -1076,7 +1076,9 @@ impl Track {
             if indexed.codec == crate::codecs::HEVC {
                 super::note_hevc_auxiliary(&mut info.capabilities);
             } else if indexed.codec == crate::codecs::MPEG2_VIDEO {
-                crate::codecs::h262_header_only(&mut info.capabilities);
+                if !has_selected_media(&info.capabilities) {
+                    crate::codecs::h262_header_only(&mut info.capabilities);
+                }
             } else if indexed.codec == crate::codecs::MPEG4_VISUAL {
                 let caps = &mut info.capabilities;
                 if !has_selected_media(caps)

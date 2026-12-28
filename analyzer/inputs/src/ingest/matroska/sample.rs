@@ -380,7 +380,7 @@ impl State {
             return;
         }
         if video::mpeg_headers(&self.codec) && kind == FrameKind::Unit {
-            if self.codec == MPEG2_VIDEO {
+            if self.codec == MPEG2_VIDEO && caps.reason.is_none() {
                 h262_header_only(caps);
             }
             return;

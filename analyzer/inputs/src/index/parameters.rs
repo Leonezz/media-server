@@ -70,6 +70,26 @@ pub(crate) struct SampleParameters(
 );
 
 impl SampleParameters {
+    /// Link a frozen parameter history to its matching picture producer.
+    /// This shares the exact context used at ingest, including sequence ends.
+    pub(crate) fn bind(&self, analyzers: &mut crate::TrackAnalyzers) {
+        use crate::{
+            codecs::MPEG2_VIDEO_ID,
+            ingest::presentation::{H262, Producers},
+        };
+        let Some(producer) = analyzers
+            .video_mut(MPEG2_VIDEO_ID)
+            .and_then(|p| (p as &mut dyn std::any::Any).downcast_mut::<Producers<H262>>())
+        else {
+            return;
+        };
+        for (&(track, codec), timeline) in &self.0 {
+            if codec == MPEG2_VIDEO_ID {
+                producer.bind_parameters(track, timeline.clone());
+            }
+        }
+    }
+
     pub(crate) fn record(
         &mut self,
         track: crate::TrackId,

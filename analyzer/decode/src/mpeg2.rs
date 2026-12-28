@@ -132,7 +132,12 @@ fn present(
         },
         cancelled,
     )?;
-    if layout == PlaneLayout::Yuv420 && !picture.first_picture().coding.chroma_420_type {
+    // A single visible chroma row has no second row to interleave.
+    // Both visible luma lines, when present, address its only sample row.
+    if layout == PlaneLayout::Yuv420
+        && height.div_ceil(2) > 1
+        && !picture.first_picture().coding.chroma_420_type
+    {
         planes = planes.with_interleaved_chroma()?;
     }
     let signal = analyzer_inputs::h262_signal(picture.display().and_then(|d| d.colour));

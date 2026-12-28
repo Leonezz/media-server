@@ -7,6 +7,7 @@ pub(crate) use vp::{Vp8, Vp9};
 
 use crate::{
     AnalyzerResult, ByteSource, FrameId, FrameKind, MediaFrame, SubUnitId, TrackId,
+    index::parameters::{ParameterTimeline, VideoParameters},
     presentation::{
         ActionKind, Configuration, ConfigurationCause, ConfigurationId, DecodeActionId,
         MissingDependency, PresentationIndex, Restart,
@@ -70,14 +71,41 @@ impl Algorithm for IntraVideo {
 /// One complete H.262 frame or field pair is one reconstruction.
 /// Sample timing and suppression stay with the container.
 #[derive(Debug, Clone, Default)]
-pub(crate) struct H262;
+pub(crate) struct H262 {
+    inputs: ParameterTimeline,
+}
+
+impl Producers<H262> {
+    pub(crate) fn bind_parameters(&mut self, track: TrackId, inputs: ParameterTimeline) {
+        self.tracks.entry(track).or_default().algorithm.inputs = inputs;
+    }
+}
+
 impl Algorithm for H262 {
+    fn invalidates_configuration() -> bool {
+        true
+    }
+
     fn process(p: &mut RecordProducer<'_, Self>, record: RecordContext<'_>) -> AnalyzerResult<()> {
+        if p.frame.kind == FrameKind::Unit {
+            // The bounded sample reader retires the active sequence at a
+            // header-only record too. A later in-band I starts on its own.
+            *p.config = None;
+            return Ok(());
+        }
         if matches!(p.frame.kind, FrameKind::VideoKey | FrameKind::VideoDelta)
             && let Some(unit) = record.children().find(|u| {
                 u.kind == crate::units::MPEG2_HEADERS && u.byte_range == p.frame.payload_range
             })
         {
+            // A sequence end on the preceding picture retires the file
+            // configuration without producing a separate container record.
+            if p.config.is_some()
+                && matches!(p.state.inputs.at_frame(p.frame.id,0),VideoParameters::H262(input) if input.configuration().is_none())
+            {
+                *p.config = None;
+                p.graph.set_sample_configuration(p.frame.id, None);
+            }
             let active = p
                 .graph
                 .sample_for_record(p.frame.id)

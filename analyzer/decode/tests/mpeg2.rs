@@ -190,3 +190,53 @@ fn explicit_actions_must_belong_to_the_selected_record() {
     let state = cursor.decode_selection(&s, record, Some(first.trigger), || false);
     assert!(matches!(state, DecodeState::Ready(_)));
 }
+
+fn h262_matroska(sample: &[u8]) -> analyzer_core::AnalysisSession {
+    let mut file = b"\x1a\x45\xdf\xa3\x8b\x42\x82\x88matroska\x18\x53\x80\x67\xff\
+        \x16\x54\xae\x6b\x95\xae\x93\xd7\x81\x01\x73\xc5\x81\x01\x83\x81\x01\
+        \x86\x87V_MPEG2\x1f\x43\xb6\x75\xff\xe7\x80\xa3"
+        .to_vec();
+    assert!(sample.len() + 4 < 127);
+    file.push(0x80 | (sample.len() + 4) as u8);
+    file.extend_from_slice(b"\x81\0\0\x80");
+    file.extend_from_slice(sample);
+    Inputs::from_bytes("one.mkv", file.into(), None).unwrap()
+}
+
+fn two_rows(height: u8) -> Vec<u8> {
+    let mut raw = b"\0\0\x01\xb3\x01\0\x02\x13\xff\xff\xe0\x18\0\0\x01\xb5\x14\x82\0\x01\0\0\
+        \0\0\x01\0\0\x0f\xff\xf8\0\0\x01\xb5\x8f\xff\xf3\x40\0"
+        .to_vec();
+    raw[6] = height;
+    for position in [1, 2] {
+        raw.extend([0, 0, 1, position]);
+        raw.extend_from_slice(b"\x1b\xf8\xfd\xf4\x0b\xcf\xdf\x40\xbe\x66\xfa\x88");
+    }
+    raw
+}
+
+#[test]
+fn a_single_visible_chroma_row_agrees_with_preview_capabilities() {
+    for h in [1, 2, 3, 4, 6, 32] {
+        let s = h262_matroska(&two_rows(h));
+        let frame = &s.frames[0];
+        let playback = analyzer_decode::playback();
+        assert!(
+            playback.can_preview(&s, frame.track_id),
+            "{h} {}",
+            frame.summary
+        );
+        let mut decoder = playback.video();
+        assert!(decoder.supports_thumbnail(&s, frame.id));
+        let state = decoder.decode_frame(&s, frame.id);
+        let DecodeState::Ready(p) = state else {
+            panic!("height {h}: {state:?}")
+        };
+        assert_eq!(p.height(), u32::from(h));
+        assert_eq!(
+            p.planes.samples(Component::Cb).len(),
+            usize::from(h.div_ceil(2)) * 8
+        );
+        assert!(p.probe_pixel(0, p.height() - 1).is_some());
+    }
+}
