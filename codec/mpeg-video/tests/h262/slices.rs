@@ -1,3 +1,7 @@
+#[cfg(feature = "decode")]
+#[path = "inverse.rs"]
+mod inverse;
+
 use super::*;
 use codec_mpeg_video::{
     VideoError,
