@@ -1024,7 +1024,9 @@ usage unverified. Neither provider implements pixel-level prediction traces.
   pictures use transform order within each tile. Capture preserves the coded
   partition. Dual-tree intra coding keeps separate
   split neighbours for luma and chroma. The decoder reads each CTU's ALF
-  controls once before either tree. [Subblock motion](../codec/vvc/src/decode/rpr/subblock.rs)
+  controls once before either tree. For multi-tile pictures, tile-local CTU
+  flags populate a picture-wide ALF grid. Filtering observes the signalled
+  tile boundaries after reconstruction. [Subblock motion](../codec/vvc/src/decode/rpr/subblock.rs)
   checks the reconstructed motion field against the selected collocated
   picture and inter-layer slots before a picture can become a reference.
   The deblocking pass uses the original coding and transform boundaries
@@ -1032,8 +1034,11 @@ usage unverified. Neither provider implements pixel-level prediction traces.
   [Coding unit capture](decode/src/elementary/vvc_blocks.rs) maps luma leaves
   to the visible crop, with a 32 MiB budget per retained picture. Translational
   units expose each selected reference slot and the spatial vector before
-  DMVR in sixteenths of a luma sample. Geometric and subblock models remain
-  distinct. An unavailable block map leaves decoded pixels accessible.
+  DMVR in sixteenths of a luma sample. Affine and SbTMVP units keep their
+  coded boundaries and resolve each visible 4×4 cell against its own slice.
+  The measured area describes reference selection before resampling and
+  refinement. Geometric partitions remain unmeasured. An unavailable block
+  map leaves decoded pixels accessible.
 - [AV2](../codec/av2/src/decode.rs) requires continuity from a closed-loop key
   for each logical stream. Embedded layers share a reference map within
   that stream. The workspace pins a [rav2d revision](../Cargo.toml) for
@@ -1067,8 +1072,9 @@ usage unverified. Neither provider implements pixel-level prediction traces.
   mask a failing plane or establish a separate result for each component.
   [Custom quantization](../codec/av2/src/decode/quantization.rs) follows the
   selected level and plane, including segment-specific choices. Both modes
-  reject unsupported grid changes and prediction
-  distances above 127.
+  expand coded order hints against eligible pictures and clip relative
+  distances to ±127 only where required by the prediction process. They
+  reject grid changes that cannot preserve tile boundaries.
   The [selection tests](cli/tests/probe/video.rs) cover delayed and repeated
   presentations, including two displays triggered by one IVF record.
 
