@@ -39,6 +39,9 @@ pub struct SampleDescription {
     pub has_configuration: bool,
     pub in_band: bool,
     pub supported: bool,
+    /// The selected description may be supported even when the interpreter
+    /// rejected this sample. Its readable syntax cannot update codec state.
+    pub inspection_only: bool,
 }
 
 /// One complete unit supplied in decoding order by the record reader.
@@ -278,6 +281,14 @@ impl TrackAnalyzers {
         match self.get(id)? {
             Provider::Video(v) => Some(&**v),
             _ => None,
+        }
+    }
+    /// Install a container's already committed state on a matching provider
+    /// before linking the new records in a snapshot.
+    pub fn video_mut(&mut self, id: CodecId) -> Option<&mut dyn VideoAnalyzer> {
+        match self.0.iter_mut().find(|(key, _)| *key == id)?.1 {
+            Provider::Video(ref mut video) => Some(&mut **video),
+            Provider::Audio(_) => None,
         }
     }
     pub fn audio(&self, id: CodecId) -> Option<&dyn AudioAnalyzer> {
