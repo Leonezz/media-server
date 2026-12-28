@@ -1423,3 +1423,78 @@ fn joint_b_slices_cannot_bypass_the_work_limit_by_returning_to_native_reconstruc
     );
     check_joint_limit(over, true);
 }
+
+#[test]
+fn sparse_joint_intra_columns_can_outgrow_the_picture_pass_budget() {
+    // 16 VTM columns at 2048x1096. Both the single-subset and WPP
+    // encodings fit the CABAC bound, but 16 full passes exceed the
+    // work limit. The direct two-column path needs no motion grid.
+    let plain = include_bytes!("../../../vtm-slices-joint128-work-i.vvc");
+    let wpp = include_bytes!("../../../vtm-wpp-slices-joint128-work-i.vvc");
+    for (stream, entries) in [(&plain[..], 0), (&wpp[..], 8)] {
+        let frame = &assemble(stream)[0];
+        let batch = VvcOutputOrder::default().observe(frame, ()).unwrap();
+        DecodeSupport::default().advance(frame, &batch).unwrap();
+        assert_eq!(frame.slices().len(), 16);
+        for slice in frame.slices() {
+            assert_eq!(slice.controls.sh_entry_point_offset_minus1.len(), entries);
+        }
+        let pictures = alongside(stream, 4 * BUDGET);
+        let pic = &pictures[0];
+        assert_eq!(
+            native_sha256(pic),
+            "e47d243ef732063640b13b0381375bc4a5cb7c8875fbe230d9bc9cfb9f35ec50"
+        );
+        // The first crossing in VTM's closed-slice control is four
+        // 504s then four 512s. Both edges here are actually filtered.
+        let row = pic.rows(0).next().unwrap();
+        assert_eq!(&row[124..132], &[506, 507, 507, 508, 508, 509, 509, 510]);
+        assert_eq!(&row[380..388], &[517, 516, 515, 514, 512, 511, 510, 509]);
+        let map = pic.block_map().unwrap();
+        assert_eq!(map.units().len(), 224);
+        for i in 0..16 {
+            let cu = map.at(128 * i, 0).unwrap();
+            assert_eq!(
+                (cu.slice_index as u32, cu.rect.width, cu.rect.height),
+                (i, 128, 128)
+            );
+            let last = map.at(128 * i + 127, 1095).unwrap();
+            assert_eq!(
+                (last.ctu_address, last.rect.width, last.rect.height),
+                (128 + i, 32, 8)
+            );
+        }
+    }
+    check_termination(
+        wpp,
+        0,
+        714,
+        "VVC slice 15, CABAC subset 7 at slice data RBSP byte 20, local CTU row 7",
+        "byte_alignment_bit_equal_to_zero",
+    );
+}
+
+#[test]
+fn sparse_joint_intra_still_obeys_both_work_limits() {
+    use codec_vvc::decode::DecodeError;
+
+    // 2048x1088x16 exactly equals the picture-pass allowance.
+    // At 2168 lines even the direct intra window is out of range.
+    let fit = include_bytes!("../../../vtm-wpp-slices-joint128-work-fit-i.vvc");
+    let tall = include_bytes!("../../../vtm-slices-joint128-height-limit-i.vvc");
+    let pictures = alongside(fit, 4 * BUDGET);
+    assert_eq!(pictures[0].block_map().unwrap().units().len(), 160);
+    assert_eq!(
+        native_sha256(&pictures[0]),
+        "5bfacd4ff50426e7b815cf0f635acd4cf1f2a74713c9da96906f5aab8a6cea30"
+    );
+    let frame = &assemble(tall)[0];
+    let batch = VvcOutputOrder::default().observe(frame, ()).unwrap();
+    assert!(matches!(
+        DecodeSupport::default().advance(frame, &batch),
+        Err(DecodeError::Limit)
+    ));
+    for mut decoder in [Decoder::default(), Decoder::with_block_maps(4 * BUDGET)] {
+        assert!(matches!(decoder.decode(frame), Err(DecodeError::Limit)));
+    }
+}
