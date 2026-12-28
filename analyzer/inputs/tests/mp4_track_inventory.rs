@@ -1619,18 +1619,23 @@ mod parameter_batches {
     }
 }
 
-fn return_to_first_slot(stbl: &mut SampleTableBox, b: SampleEntry, first: &[u8], second: &[u8]) {
-    stbl.stsd.entries.push(b);
-    stbl.stsc.entries = [1, 2, 1]
-        .into_iter()
-        .enumerate()
-        .map(|(i, slot)| StscEntry {
+fn alternate_slots(stbl: &mut SampleTableBox, second: SampleEntry) {
+    let SampleSizeMode::Variable(sizes) = &stbl.stsz.mode else {
+        unreachable!()
+    };
+    stbl.stsd.entries.push(second);
+    stbl.stsc.entries.clear();
+    stbl.stco.offsets.clear();
+    let mut offset = 0;
+    for (i, size) in sizes.iter().enumerate() {
+        stbl.stsc.entries.push(StscEntry {
             first_chunk: NonZeroU32::new(i as u32 + 1).unwrap(),
             samples_per_chunk: 1,
-            sample_description_index: NonZeroU32::new(slot).unwrap(),
-        })
-        .collect();
-    stbl.stco.offsets = vec![0, first.len() as u64, (first.len() + second.len()) as u64];
+            sample_description_index: NonZeroU32::new(1 + i as u32 % 2).unwrap(),
+        });
+        stbl.stco.offsets.push(offset);
+        offset += u64::from(*size);
+    }
 }
 
 // Two mp4v descriptions can name different coding families even when the
@@ -1749,11 +1754,101 @@ fn mp4v_reinspection_replays_the_selected_input_not_the_latest_layer() {
 }
 
 #[test]
+fn mp4v_empty_sample_keeps_sample_metadata_and_diagnosis_at_both_anchors() {
+    use mp4_formats::descriptors::ObjectTypeIndication::Mpeg4Visual;
+    let s = video_file(
+        mp4v_entry(Mpeg4Visual, Some(VISUAL_VOL)),
+        &[VISUAL_P, &[], VISUAL_P],
+        |_| {},
+    );
+    assert_vop_context(&s, &s.frames[1], true);
+    let f = &s.frames[2];
+    assert!(f.is_corrupted && f.byte_range.is_empty(), "{f:?}");
+    assert_vop_context(&s, &s.frames[3], false);
+    for anchor in [
+        EntityAnchor::Frame(f.id),
+        EntityAnchor::SubUnit(f.sub_units[0]),
+    ] {
+        let stack = s.resolve_lineage(anchor);
+        let view = inspect_lineage_node(&s, stack.active_node().unwrap()).unwrap();
+        assert!(view.raw_bytes.is_empty());
+        assert!(
+            view.error_message.is_some() && !view.tree.diagnostics.is_empty(),
+            "{anchor:?}"
+        );
+        if matches!(anchor, EntityAnchor::Frame(_)) {
+            assert!(view.tree.find_by_path("sample_description_index").is_some());
+        }
+    }
+}
+
+#[test]
+fn mp4v_cannot_overwrite_an_earlier_preview_restriction() {
+    use analyzer_inputs::codecs::{AV2, MPEG2_VIDEO};
+    use mp4_formats::boxes::Av2SampleEntryKind::Au02;
+    use mp4_formats::descriptors::ObjectTypeIndication::{Mpeg2VisualMain, Mpeg4Visual};
+    let gray = include_bytes!("../../../codec/av2/tests/data/gray.obu");
+    for (a, p, codec) in [
+        (av2_entry(Au02, vec![0, 0]), &gray[2..], AV2),
+        (
+            mp4v_entry(Mpeg2VisualMain, None),
+            H262_SEQUENCE,
+            MPEG2_VIDEO,
+        ),
+    ] {
+        let b = mp4v_entry(Mpeg4Visual, Some(VISUAL_VOL));
+        let s = video_file(a, &[p, VISUAL_P], |stbl| {
+            alternate_slots(stbl, b);
+        });
+        let t = s.tracks[0].id;
+        let caps = s.track_capabilities(t).unwrap();
+        assert_eq!(s.indexed_samples(t), usize::from(codec == AV2));
+        assert!(!caps.preview_compatible);
+        assert_eq!(
+            caps.reason,
+            Some(TrackCapabilityReason::NoPreviewDecoder { codec })
+        );
+    }
+}
+
+#[test]
+fn mp4v_descriptions_remain_inspectable_without_media() {
+    use analyzer_inputs::codecs::MPEG4_VISUAL;
+    use mp4_formats::descriptors::ObjectTypeIndication::Mpeg4Visual;
+    for declared in [false, true] {
+        let samples = [VISUAL_P];
+        let (movie, _) = video_layout(
+            mp4v_entry(Mpeg4Visual, Some(VISUAL_VOL)),
+            &samples[..usize::from(declared)],
+            |_| {},
+        );
+        let s =
+            analyzer_inputs::Inputs::from_bytes("empty.mp4", build_mp4(&movie, &[]), None).unwrap();
+        let caps = s.track_capabilities(s.tracks[0].id).unwrap();
+        assert!(
+            caps.demux_supported
+                && caps.syntax_inspectable
+                && !caps.indexed
+                && !caps.preview_compatible,
+            "{caps:?}"
+        );
+        let reason = if declared {
+            TrackCapabilityReason::NoPreviewDecoder {
+                codec: MPEG4_VISUAL,
+            }
+        } else {
+            TrackCapabilityReason::EmptyTrack
+        };
+        assert_eq!(caps.reason, Some(reason));
+    }
+}
+
+#[test]
 fn mp4v_an_in_band_vol_cannot_cross_a_no_dsi_slot_or_its_reselection() {
     use mp4_formats::descriptors::ObjectTypeIndication::Mpeg4Visual;
     let entry = || mp4v_entry(Mpeg4Visual, None);
     let s = video_file(entry(), &[VISUAL_VOL, VISUAL_P, VISUAL_P], |stbl| {
-        return_to_first_slot(stbl, entry(), VISUAL_VOL, VISUAL_P);
+        alternate_slots(stbl, entry());
     });
     assert_eq!(s.frames.len(), 3);
     let mut generation = 0;
@@ -1780,7 +1875,7 @@ fn mp4v_header_only_slots_restrict_preview_in_either_order() {
         } else {
             (avc_entry(), entry, idr.as_slice(), VISUAL_P)
         };
-        let s = video_file(a, &[p, q, p], |stbl| return_to_first_slot(stbl, b, p, q));
+        let s = video_file(a, &[p, q, p], |stbl| alternate_slots(stbl, b));
         let t = s.tracks[0].id;
         let caps = s.track_capabilities(t).unwrap();
         assert!(
@@ -1816,7 +1911,7 @@ fn mp4v_keeps_family_and_initialization_per_selected_slot() {
         } else {
             (m2, m4, first, second, MPEG2_VIDEO, MPEG4_VISUAL, 0x61)
         };
-        let s = video_file(a, &[p, q, p], |stbl| return_to_first_slot(stbl, b, p, q));
+        let s = video_file(a, &[p, q, p], |stbl| alternate_slots(stbl, b));
         let t = &s.tracks[0];
         let info = t.container_info.as_ref().unwrap();
         assert_eq!(t.codec, expected);
@@ -1921,7 +2016,7 @@ fn mp4v_invalid_and_external_slots_cannot_steal_their_neighbours_configuration()
     let a = mp4v_entry(ObjectTypeIndication::Mpeg2VisualMain, None);
     let mut b = mp4v_entry(ObjectTypeIndication::Mpeg4Visual, Some(b"\0\0\x01\xb0"));
     let (movie, payload) = video_layout(a.clone(), &[sample; 3], |stbl| {
-        return_to_first_slot(stbl, b.clone(), sample, sample)
+        alternate_slots(stbl, b.clone())
     });
     let mut data = build_mp4(&movie, &payload).to_vec();
     let second = data
@@ -1945,9 +2040,7 @@ fn mp4v_invalid_and_external_slots_cannot_steal_their_neighbours_configuration()
         unreachable!()
     };
     visual.data_reference_index = 2;
-    let s = video_file(a, &[sample; 3], |stbl| {
-        return_to_first_slot(stbl, b, sample, sample)
-    });
+    let s = video_file(a, &[sample; 3], |stbl| alternate_slots(stbl, b));
     let desc = s.mp4_descriptions(s.tracks[0].id);
     assert_eq!(desc[1].status, Mp4DescriptionStatus::NonLocal);
     assert_eq!(s.frames.len(), 2);
@@ -1975,7 +2068,7 @@ fn mixed_video_descriptions_keep_the_avc_samples_inspectable_in_both_orders() {
             (avc_entry(), vvc, idr.as_slice(), opaque)
         };
         let s = video_file(a, &[first, second, first], |stbl| {
-            return_to_first_slot(stbl, b, first, second);
+            alternate_slots(stbl, b);
         });
         let track = s.tracks[0].id;
         let caps = s.track_capabilities(track).unwrap();

@@ -249,6 +249,17 @@ fn media_track(
     }
 }
 
+fn header_only_limit(descriptions: &[Mp4Description]) -> Option<TrackCapabilityReason> {
+    let [desc] = descriptions else {
+        return None;
+    };
+    matches!(desc.local, Some(description::Local::MpegHeaders)).then(|| {
+        TrackCapabilityReason::NoPreviewDecoder {
+            codec: desc.codec.clone(),
+        }
+    })
+}
+
 #[derive(Default)]
 pub struct Mp4Stream {
     indexer: Mp4Indexer,
@@ -516,13 +527,12 @@ impl Mp4Stream {
                 && let Some(info) = track.container_info.as_mut()
             {
                 info.capabilities.demux_supported = true;
-                info.capabilities.reason = (info.declared_sample_count == Some(0)).then(|| {
-                    if movie.has_mvex() {
-                        TrackCapabilityReason::NoMediaFragmentsYet
-                    } else {
-                        TrackCapabilityReason::EmptyTrack
-                    }
-                });
+                info.capabilities.syntax_inspectable = true;
+                info.capabilities.reason = match info.declared_sample_count {
+                    Some(0) if movie.has_mvex() => Some(TrackCapabilityReason::NoMediaFragmentsYet),
+                    Some(0) => Some(TrackCapabilityReason::EmptyTrack),
+                    _ => header_only_limit(&descriptions),
+                };
                 if let Some(cfg) = desc.eac3_config() {
                     track.sample_rate = Some(cfg.streams()[0].sample_rate());
                     track.channels = Some(cfg.streams()[0].channels().into());
@@ -942,7 +952,12 @@ impl Mp4Stream {
                                         )
                                     )
                                 {
-                                    info.capabilities.reason = None;
+                                    info.capabilities.reason = draft
+                                        .container_configs
+                                        .mp4
+                                        .descriptions
+                                        .get(&track.id)
+                                        .and_then(|descs| header_only_limit(descs));
                                 }
                             }
                         }
