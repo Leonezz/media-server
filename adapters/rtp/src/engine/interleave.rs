@@ -143,11 +143,11 @@ impl<M: Default> RtpAvInterleave<M> {
     }
 
     pub fn poll_timeout(&self) -> Option<Instant> {
-        self.queue.poll_timeout()
+        self.queue.poll_timeout(None)
     }
 
     pub fn expire(&mut self, now: Instant, emit: impl FnMut(Instant, MediaFrame, M)) {
-        self.queue.expire(now, emit);
+        self.queue.expire(now, None, emit);
     }
 
     /// Drain after all tracks have finished.

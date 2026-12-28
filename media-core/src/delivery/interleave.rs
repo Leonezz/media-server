@@ -23,6 +23,10 @@ impl Lane {
     }
 }
 
+fn precedes(lane: Lane, dts: u64, other_dts: u64) -> bool {
+    dts < other_dts || (dts == other_dts && lane == Lane::Video)
+}
+
 struct Pending<M> {
     lane: Lane,
     received_at: Instant,
@@ -84,7 +88,7 @@ impl<M> AvInterleave<M> {
             let progress = &mut self.through[lane as usize];
             *progress = Some(progress.unwrap_or(0).max(dts));
             self.resume(lane);
-            self.release_peer(peer, |t| t < dts || (t == dts && peer == Lane::Video), emit);
+            self.release_peer(peer, |t| precedes(peer, t, dts), emit);
         }
         if self.pending.front().map_or(
             !sample
@@ -151,19 +155,37 @@ impl<M> AvInterleave<M> {
         }
     }
 
-    pub fn poll_timeout(&self) -> Option<Instant> {
-        self.pending
-            .front()?
-            .received_at
-            .checked_add(self.limits.max_age())
+    /// A partially received sample is not a silent peer. Never wake just
+    /// to flush a sample that would overtake it. The caller supplies the
+    /// current assembly head again after each read, without rearming a timer.
+    pub fn poll_timeout(&self, assembling: Option<(Lane, u64)>) -> Option<Instant> {
+        let head = self.pending.front()?;
+        if let Some((peer, dts)) = assembling
+            && head.lane != peer
+            && !precedes(head.lane, head.frame.get_decode_timestamp_ns(), dts)
+        {
+            return None;
+        }
+        head.received_at.checked_add(self.limits.max_age())
     }
 
-    pub fn expire(&mut self, now: Instant, mut emit: impl FnMut(Instant, MediaFrame, M)) {
+    pub fn expire(
+        &mut self,
+        now: Instant,
+        assembling: Option<(Lane, u64)>,
+        mut emit: impl FnMut(Instant, MediaFrame, M),
+    ) {
         if let Some(head) = self.pending.front()
             && now.saturating_duration_since(head.received_at) >= self.limits.max_age()
         {
-            let lagging = head.lane.other();
-            self.pause(lagging, &mut emit);
+            let lane = head.lane;
+            if let Some((peer, dts)) = assembling
+                && peer != lane
+            {
+                self.release_peer(lane, |t| precedes(lane, t, dts), &mut emit);
+            } else {
+                self.pause(lane.other(), &mut emit);
+            }
         }
     }
 
@@ -199,6 +221,25 @@ mod tests {
     }
 
     #[test]
+    fn a_known_peer_limits_expiry_without_rearming_the_oldest_wait() {
+        let mut queue = AvInterleave::default();
+        let now = Instant::now();
+        let mut sent = Vec::new();
+        let mut emit = |_, _: MediaFrame, tag| sent.push(tag);
+        for t in 1..=3 {
+            queue.offer(now, Lane::Audio, audio(t), t, 0, &mut emit);
+        }
+        let video = Some((Lane::Video, 2));
+        let deadline = queue.poll_timeout(video).unwrap();
+        queue.expire(deadline, video, &mut emit);
+        assert!(queue.poll_timeout(video).is_none());
+        assert_eq!(queue.poll_timeout(None), Some(deadline));
+        assert_eq!(queue.pending.front().unwrap().source, 2);
+        queue.expire(deadline, None, &mut emit);
+        assert_eq!(sent, [1, 2, 3]);
+    }
+
+    #[test]
     fn exact_byte_and_frame_limits_charge_provenance_and_release_once() {
         let now = Instant::now();
         let extra = 64;
@@ -220,7 +261,7 @@ mod tests {
             for i in 3..=4 {
                 q.offer(now, Lane::Audio, audio(i), i + 10, extra, &mut emit);
             }
-            assert!(q.poll_timeout().is_none());
+            assert!(q.poll_timeout(None).is_none());
             assert_eq!(q.bytes, 0);
             q.finish(emit);
             assert_eq!(delivered, [(1, 11), (2, 12), (3, 13), (4, 14)]);

@@ -160,9 +160,16 @@ impl TsSource {
         // Neither a short read nor an unrelated packet renews the oldest wait.
         let mut now = tokio::time::Instant::now().into_std();
         loop {
+            // DTS comes from the same media clock as the committed samples.
+            // Until a split header is complete no queued audio is known to
+            // precede that picture. A timeout must not commit the partial AU.
+            let assembling = demux
+                .pending_vvc_dts_ns()
+                .or_else(|| demux.pending_vvc_packet_seqs().next().map(|_| 0))
+                .map(|dts| (Lane::Video, dts));
             let remaining = order
                 .queue
-                .poll_timeout()
+                .poll_timeout(assembling)
                 .map(|t| t.saturating_duration_since(now));
             let started = tokio::time::Instant::now();
             let read = tokio::select! {
@@ -176,7 +183,9 @@ impl TsSource {
             };
             now += started.elapsed();
             let eof = matches!(read, Some(Ok(0)));
-            order.queue.expire(now, |_, frame, ()| batch.push(frame));
+            order
+                .queue
+                .expire(now, assembling, |_, frame, ()| batch.push(frame));
             let decoded = match read {
                 None => Ok(()),
                 Some(Err(e)) => Err(e),
@@ -396,11 +405,26 @@ mod tests {
     }
 
     #[tokio::test(start_paused = true)]
-    async fn stalled_input_expires_a_wait_without_flushing_incomplete_video() {
+    async fn stalled_input_distinguishes_a_buffered_picture_from_a_silent_track() {
+        for video in [false, true] {
+            stall_after_audio_config(video).await;
+        }
+    }
+
+    async fn stall_after_audio_config(video: bool) {
         let (mut source, mut rx) = source(8);
         let stop = source.stop.clone();
         let (mut writer, mut reader) = tokio::io::duplex(MIXED.len());
-        writer.write_all(&MIXED[..PREFIX]).await.unwrap();
+        if video {
+            writer.write_all(&MIXED[..PREFIX]).await.unwrap();
+        } else {
+            // Same PMT, both audio PESs, but the video track is silent.
+            writer.write_all(&MIXED[..2 * TS_PACKET_LEN]).await.unwrap();
+            writer
+                .write_all(&MIXED[7 * TS_PACKET_LEN..PREFIX])
+                .await
+                .unwrap();
+        }
         let task = tokio::spawn(async move { source.read_pass(&mut reader, None).await });
         assert_pair(rx.recv().await.unwrap());
         assert!(matches!(
@@ -414,6 +438,23 @@ mod tests {
         tokio::task::yield_now().await;
         tokio::time::advance(Duration::from_millis(101)).await;
         tokio::task::yield_now().await;
+        if video {
+            // The old watchdog let both audio samples overtake the first
+            // picture, so a later TS mux could not schedule the earlier DTS.
+            assert!(rx.try_recv().is_err());
+            writer.write_all(&MIXED[PREFIX + 1..]).await.unwrap();
+            writer.shutdown().await.unwrap();
+            let mut times = Vec::new();
+            while let Some(f) = rx.recv().await {
+                if !f.is_sequence_header() && !f.is_metadata() {
+                    times.push((f.get_decode_timestamp_ns(), f.is_audio()));
+                }
+            }
+            assert!(times.is_sorted());
+            assert_eq!(times.len(), 34);
+            assert!(task.await.unwrap().unwrap().is_none());
+            return;
+        }
         for _ in 0..2 {
             assert!(matches!(rx.try_recv(), Ok(MediaFrame::Audio { .. })));
         }
