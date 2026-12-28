@@ -41,9 +41,6 @@ fn receive(source: &[(&VvcAccessUnit, u32)], don: bool) -> (Vec<RtpIngestFrame>,
     assert!(rx.finish().frames.is_empty());
     for frame in &frames {
         assert_eq!(frame.packet_timestamp, frame.rtp_timestamp);
-        if !don {
-            continue;
-        }
         let members = frame.packet_sequences.as_deref().unwrap();
         assert!(
             !members.is_empty()

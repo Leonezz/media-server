@@ -68,7 +68,7 @@ pub struct RtpIngestFrame {
     pub rtp_timestamp: Option<u32>,
     /// Source packet timestamp for lineage. None for out-of-band SDP configuration.
     pub packet_timestamp: Option<u32>,
-    /// Exact contributors in transmission order for a traced interleaved AU.
+    /// Exact contributors in transmission order for a traced VVC AU.
     pub packet_sequences: Option<Arc<[u16]>>,
     /// For VVC video, the suffix APS ranges carried for later pictures.
     /// For a configuration, additional earlier ranges that supplied its
@@ -299,12 +299,20 @@ impl RtpIngestTrackEngine {
     }
 
     /// Call before the first packet when a WireTap needs exact membership
-    /// across interleaved timestamps. Preserve the choice on SSRC changes.
+    /// across interleaved or reused timestamps. Preserve it on SSRC changes.
     pub fn enable_packet_lineage(&mut self) {
         if !self.source_config.packet_lineage {
             self.source_config.packet_lineage = true;
             self.depacketizer.enable_packet_lineage();
         }
+    }
+
+    /// Identify a packet key still owned by a previously completed picture
+    /// on this source. Its configuration and video share this exact group.
+    pub fn pending_packet_group(&self, timestamp: u32, sequence: u16) -> Option<&Arc<[u16]>> {
+        self.video_schedule
+            .as_ref()?
+            .packet_group(timestamp, sequence)
     }
 
     /// Visit the original RTP timestamps still needed by either reorder
@@ -417,7 +425,7 @@ impl RtpIngestTrackEngine {
             next.rejected = std::mem::take(&mut self.rejected);
             next.rejected_config = std::mem::take(&mut self.rejected_config);
             next.invalid_time = std::mem::take(&mut self.invalid_time);
-            if (matches!(self.source, IngestSource::Departed(_)) && self.has_pending_batch())
+            if (self.has_pending_batch() && self.depacketizer.drain_on_bye())
                 || self
                     .video_schedule
                     .as_ref()
@@ -443,9 +451,16 @@ impl RtpIngestTrackEngine {
         Ok(out)
     }
 
-    /// A validated RTCP BYE ends only the matching primary source. Its
-    /// last AUs may still be waiting for higher DONs that will never arrive.
-    /// Ignore repeats, foreign SSRCs, and codecs without such a window.
+    /// Match the active primary source before applying the BYE. Session
+    /// delivery can also use this for tracks without a codec drain window.
+    pub fn matches_bye(&self, compound: &RtcpCompoundPacket) -> bool {
+        matches!(self.source, IngestSource::Active(ssrc) if compound.packets().iter().any(
+            |p| matches!(p, RtcpPacket::Bye(bye) if bye.ssrc_list.contains(&ssrc))
+        ))
+    }
+
+    /// Close the matching source even when its first ordered packet is
+    /// still waiting for a previous source's last batch to be delivered.
     pub fn on_rtcp_bye(
         &mut self,
         now: Instant,
@@ -454,13 +469,7 @@ impl RtpIngestTrackEngine {
         let IngestSource::Active(ssrc) = self.source else {
             return None;
         };
-        if (!self.depacketizer.drain_on_bye()
-            && !self.video_schedule.as_ref().is_some_and(|c| c.pending()))
-            || !compound
-                .packets()
-                .iter()
-                .any(|p| matches!(p, RtcpPacket::Bye(bye) if bye.ssrc_list.contains(&ssrc)))
-        {
+        if !self.depacketizer.drain_on_bye() || !self.matches_bye(compound) {
             return None;
         }
         self.source = IngestSource::Departed(ssrc);
@@ -518,10 +527,13 @@ impl RtpIngestTrackEngine {
             let (ssrc, mut out) = match previous.source {
                 IngestSource::Departed(ssrc) => (ssrc, previous.finish()),
                 IngestSource::Active(ssrc) => {
-                    // On abrupt replacement, release only AUs that had already
-                    // passed depacketization. Do not turn a gap into an EOF.
-                    let mut out = RtpIngestOutput::default();
-                    previous.flush_video_schedule(&mut out);
+                    // Deliver the already ordered prefix even across two
+                    // switches in one read. A switch alone cannot close a
+                    // transport gap or force the remaining DON window out.
+                    let mut out = previous.feed_ordered_packets(Vec::new());
+                    if !out.more {
+                        previous.flush_video_schedule(&mut out);
+                    }
                     (ssrc, out)
                 }
                 IngestSource::Unbound => unreachable!("only a bound source can drain"),

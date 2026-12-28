@@ -112,6 +112,18 @@ impl Clock {
         matches!(&self.phase, Phase::Priming { queued, .. } if !queued.is_empty())
     }
 
+    pub fn packet_group(&self, timestamp: u32, sequence: u16) -> Option<&std::sync::Arc<[u16]>> {
+        let Phase::Priming { queued, .. } = &self.phase else {
+            return None;
+        };
+        queued.iter().find_map(|(_, picture)| {
+            let video = &picture.video;
+            video.packet_sequences.as_ref().filter(|group| {
+                video.packet_timestamp == Some(timestamp) && group.contains(&sequence)
+            })
+        })
+    }
+
     pub fn visit(&self, visit: &mut dyn FnMut(u32)) {
         if let Phase::Priming { queued, .. } = &self.phase {
             for (_, picture) in queued {

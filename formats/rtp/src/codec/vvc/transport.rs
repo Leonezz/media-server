@@ -507,6 +507,10 @@ impl Fragments {
 }
 
 impl VvcDepacketizer {
+    pub(super) fn pending_timestamp(&self) -> Option<u32> {
+        self.current.as_ref().map(|au| au.first.timestamp)
+    }
+
     pub fn try_new(mode: VvcDonMode) -> RtpResult<Self> {
         mode.require_in_order()?;
         Ok(Self::default())

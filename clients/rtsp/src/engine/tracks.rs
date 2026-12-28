@@ -1,6 +1,7 @@
 use std::{
     collections::{BTreeMap, HashSet, VecDeque},
     net::{IpAddr, Ipv4Addr, SocketAddr},
+    sync::{Arc, Weak},
     time::Instant,
 };
 
@@ -59,6 +60,9 @@ struct TrackLineageRing {
     entries: BTreeMap<u32, LineagePackets>,
     recent: VecDeque<u32>,
     prune_at: usize,
+    // A sequence restart may reuse both parts of a key while its first
+    // picture is still queued. Move its IDs aside until that AU is emitted.
+    held: Vec<(Weak<[u16]>, LineagePackets)>,
     // Freeze IDs while the supplying AU is still available. An APS can
     // outlive the timestamp ring and even a complete sequence-number wrap.
     suffixes: Vec<(RtpVvcApsSource, ResolvedPackets)>,
@@ -90,6 +94,35 @@ impl TrackLineageRing {
         }
     }
 
+    fn protect_pending(&mut self, ingest: &RtpIngestTrackEngine, ts: u32, seq: u16) {
+        let Some(raw) = self.entries.get_mut(&ts) else {
+            return;
+        };
+        let Some(group) = ingest.pending_packet_group(ts, seq) else {
+            return;
+        };
+        let key = Arc::downgrade(group);
+        self.held.retain(|(old, _)| old.strong_count() != 0);
+        if self.held.iter().any(|(old, _)| old.ptr_eq(&key)) {
+            return;
+        }
+        let members = if raw.iter().map(|(s, _)| s).eq(group.iter()) {
+            std::mem::take(raw)
+        } else {
+            let wanted: HashSet<_> = group.iter().copied().collect();
+            let mut selected = LineagePackets::new();
+            raw.retain(|pair| {
+                if wanted.contains(&pair.0) {
+                    selected.push(*pair);
+                    return false;
+                }
+                true
+            });
+            selected
+        };
+        self.held.push((key, members));
+    }
+
     fn record(&mut self, rtp_ts: u32, seq: u16, unit_id: TapUnitId) {
         if let Some(list) = self.entries.get_mut(&rtp_ts) {
             // Only transport-admitted packets reach this point. Reuse
@@ -113,10 +146,17 @@ impl TrackLineageRing {
         let Some(ts) = item.packet_timestamp else {
             return (SmallVec::new(), 0);
         };
-        let Some(sequences) = item.packet_sequences.as_deref() else {
-            return self.resolve(ts, None);
+        let Some(sequences) = item.packet_sequences.as_ref() else {
+            return Self::resolve(self.entries.get(&ts), None);
         };
-        let (mut units, mut missing) = self.resolve(ts, Some(sequences));
+        let held = self
+            .held
+            .iter()
+            .position(|(key, _)| std::ptr::eq(key.as_ptr(), Arc::as_ptr(sequences)));
+        let raw = held
+            .map(|i| &self.held[i].1)
+            .or_else(|| self.entries.get(&ts));
+        let (mut units, mut missing) = Self::resolve(raw, Some(sequences));
         let suffixes = item.vvc_aps_sources.as_deref().unwrap_or_default();
         if item.frame.is_sequence_header() {
             if !suffixes.is_empty() {
@@ -138,13 +178,15 @@ impl TrackLineageRing {
         } else {
             for source in suffixes {
                 let seqs: SmallVec<[_; 4]> = source.sequences().collect();
-                let resolved = self.resolve(source.timestamp, Some(&seqs));
+                let resolved = Self::resolve(raw, Some(&seqs));
                 self.suffixes.retain(|(old, _)| !old.same_slot(source));
                 self.suffixes.push((*source, resolved));
             }
             // A configuration precedes its AU. Once the AU is delivered
             // retire exactly its members, including when two groups share TS.
-            if let Some(raw) = self.entries.get_mut(&ts) {
+            if let Some(i) = held {
+                self.held.swap_remove(i);
+            } else if let Some(raw) = self.entries.get_mut(&ts) {
                 if raw.len() == units.len() {
                     self.entries.remove(&ts);
                 } else {
@@ -156,8 +198,8 @@ impl TrackLineageRing {
         (units, missing)
     }
 
-    fn resolve(&self, rtp_ts: u32, sequences: Option<&[u16]>) -> ResolvedPackets {
-        let Some(raw_list) = self.entries.get(&rtp_ts) else {
+    fn resolve(raw: Option<&LineagePackets>, sequences: Option<&[u16]>) -> ResolvedPackets {
+        let Some(raw_list) = raw else {
             return (
                 SmallVec::new(),
                 sequences.map_or(0, |seqs| seqs.len() as u16),
@@ -922,6 +964,9 @@ impl RtspClientEngine {
         if T::ENABLED {
             ingest.enable_packet_lineage();
             track.lineage.prune(ingest);
+            if track.remote_ssrc == Some(pkt.header.ssrc) {
+                track.lineage.protect_pending(ingest, timestamp, seq);
+            }
         }
         let out = ingest.push_rtp(now, pkt)?;
         if let Some(ssrc) = out.accepted_ssrc {

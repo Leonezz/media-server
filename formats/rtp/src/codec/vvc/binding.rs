@@ -315,7 +315,7 @@ type Snapshot = Arc<(Vec<u8>, VideoConfig)>;
 pub struct RtpVvcBufferItem {
     pub rtp_header: RtpHeader,
     pub unit: Box<VvcAccessUnit<()>>,
-    /// Contributors in transmission order, when interleaved lineage was enabled.
+    /// Contributors in transmission order, when packet lineage was enabled.
     pub packet_sequences: Option<Arc<[u16]>>,
     /// Packet ranges carried by this picture for subsequent configurations.
     pub supplied_suffixes: Option<Arc<[RtpVvcApsSource]>>,
@@ -345,7 +345,10 @@ impl RtpVvcBufferItem {
 }
 
 enum Receiver {
-    InOrder(VvcDepacketizer),
+    InOrder {
+        depacketizer: VvcDepacketizer,
+        capture: bool,
+    },
     Interleaved(Interleaved),
 }
 
@@ -396,7 +399,10 @@ impl RtpVvcSequencer {
     fn seeded(binding: RtpVvcBinding, assembler: VvcAccessUnitAssembler) -> Self {
         Self {
             receiver: match binding.interleaving() {
-                None => Receiver::InOrder(VvcDepacketizer::default()),
+                None => Receiver::InOrder {
+                    depacketizer: VvcDepacketizer::default(),
+                    capture: false,
+                },
                 Some(limits) => Receiver::Interleaved(Interleaved::new(limits)),
             },
             next_packet: None,
@@ -528,7 +534,7 @@ impl RtpBufferedSequencer for RtpVvcSequencer {
     fn enqueue(&mut self, packet: RtpTrivialPacket) -> RtpResult<()> {
         // In-order pictures, including any delayed failure of the
         // preceding CVS, are resolved here. DON pictures resolve in dump.
-        if matches!(self.receiver, Receiver::InOrder(_)) && self.ready.is_empty() {
+        if matches!(self.receiver, Receiver::InOrder { .. }) && self.ready.is_empty() {
             self.rejected.clear();
         }
         let ssrc = packet.header.ssrc;
@@ -553,12 +559,15 @@ impl RtpBufferedSequencer for RtpVvcSequencer {
             }
             _ => {}
         }
-        let (rtp_header, units) = match &mut self.receiver {
-            Receiver::InOrder(receiver) => {
-                let Some(complete) = receiver.push_with_header(&packet)? else {
+        let (rtp_header, units, capture) = match &mut self.receiver {
+            Receiver::InOrder {
+                depacketizer,
+                capture,
+            } => {
+                let Some((first, units)) = depacketizer.push_with_header(&packet)? else {
                     return Ok(());
                 };
-                complete
+                (first, units, *capture)
             }
             Receiver::Interleaved(order) => {
                 let reception = order.receive(&packet).inspect_err(|_| {
@@ -571,7 +580,17 @@ impl RtpBufferedSequencer for RtpVvcSequencer {
                 };
             }
         };
-        let item = self.assemble(rtp_header, units)?;
+        let mut item = self.assemble(rtp_header, units)?;
+        if capture {
+            // In-order reassembly already checked continuity and the packet
+            // budget through M. A later AU can reuse the same timestamp.
+            let first = item.rtp_header.sequence_number;
+            item.packet_sequences = Some(
+                (0..=received.wrapping_sub(first))
+                    .map(|offset| first.wrapping_add(offset))
+                    .collect(),
+            );
+        }
         self.ready
             .push(RtpBufferItem::Video(RtpBufferVideoItem::Vvc(item)));
         Ok(())
@@ -623,24 +642,32 @@ impl RtpBufferedSequencer for RtpVvcSequencer {
     }
 
     fn drain_on_bye(&self) -> bool {
-        self.pending_opi.is_some() || matches!(self.receiver, Receiver::Interleaved(_))
+        // Even without DON the adapter can hold ordered packets and
+        // presentation-clock preroll before this receiver sees another AU.
+        true
     }
 
     fn enable_packet_lineage(&mut self) {
-        if let Receiver::Interleaved(order) = &mut self.receiver {
-            order.enable_lineage();
+        match &mut self.receiver {
+            Receiver::InOrder { capture, .. } => *capture = true,
+            Receiver::Interleaved(order) => order.enable_lineage(),
         }
     }
 
     fn visit_pending_packet_timestamps(&self, visit: &mut dyn FnMut(u32)) {
-        if let Receiver::Interleaved(order) = &self.receiver {
-            order.visit_pending(visit);
+        match &self.receiver {
+            Receiver::InOrder { depacketizer, .. } => {
+                if let Some(timestamp) = depacketizer.pending_timestamp() {
+                    visit(timestamp);
+                }
+            }
+            Receiver::Interleaved(order) => order.visit_pending(visit),
         }
     }
 
     fn finish(&mut self) -> Vec<RtpBufferItem> {
         match &mut self.receiver {
-            Receiver::InOrder(receiver) => *receiver = VvcDepacketizer::default(),
+            Receiver::InOrder { depacketizer, .. } => *depacketizer = VvcDepacketizer::default(),
             Receiver::Interleaved(order) => order.finish(),
         }
         let units = self.try_dump();

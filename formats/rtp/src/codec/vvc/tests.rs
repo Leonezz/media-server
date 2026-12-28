@@ -1229,6 +1229,48 @@ fn every_interleaving_of_three_vtm_picture_prefixes_and_suffixes_restores_decode
 }
 
 #[test]
+fn in_order_lineage_is_bounded_by_the_completed_au_across_wrap_and_loss() {
+    let picture = vtm_pictures().remove(0);
+    let mut h = header();
+    h.sequence_number = u16::MAX - 2;
+    let packets = VvcPacketizer::default()
+        .packetize(&h, 48, &picture.clone().into_nals())
+        .unwrap();
+    let sequences: Vec<_> = packets.iter().map(|p| p.header.sequence_number).collect();
+    assert!(sequences.contains(&0));
+    assert!(packets.iter().any(|p| matches!(
+        VvcRtpPacket::decode_with_exact(p.payload.clone(), IN_ORDER).unwrap().payload,
+        VvcRtpPayload::Fragment(_)
+    )));
+    for capture in [false, true] {
+        let mut rx = RtpVvcSequencer::new_passthru(None);
+        if capture {
+            rx.enable_packet_lineage();
+        }
+        // Lose a packet in a partial AU. Neither its prefix nor the
+        // rejected suffix may leak into the subsequent IDR.
+        rx.enqueue(ordered_packet(50, 100, false, AUD)).unwrap();
+        let mut pending = Vec::new();
+        rx.visit_pending_packet_timestamps(&mut |ts| pending.push(ts));
+        assert_eq!(pending, [100]);
+        assert!(rx.enqueue(ordered_packet(52, 100, true, IDR)).is_err());
+        rx.visit_pending_packet_timestamps(&mut |_| panic!("rejected AU retained"));
+        assert!(rx.try_dump().is_empty());
+        for packet in &packets {
+            rx.enqueue(packet.clone()).unwrap();
+        }
+        let item = dump_picture(&mut rx);
+        assert_eq!(item.unit.as_ref(), &picture);
+        assert_eq!(
+            item.packet_sequences.as_deref(),
+            capture.then_some(sequences.as_slice())
+        );
+        rx.visit_pending_packet_timestamps(&mut |_| panic!("completed AU retained"));
+        assert!(rx.finish().is_empty());
+    }
+}
+
+#[test]
 fn runtime_vtm_sdp_and_inband_roundtrip_keep_order_config_and_clock() {
     let pictures = vtm_pictures();
     let config = pictures[0].config();

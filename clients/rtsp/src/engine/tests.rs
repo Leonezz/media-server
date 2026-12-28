@@ -25,6 +25,8 @@ use tokio_util::codec::Encoder;
 use super::*;
 use crate::errors::RtspClientError;
 
+mod vvc_sources;
+
 fn drain_client_messages(engine: &mut RtspClientEngine, now: Instant) -> Vec<RtspMessage> {
     let mut raw = BytesMut::from(engine.out_buf());
     engine.on_outbound_written(now, raw.len());
