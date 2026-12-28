@@ -10,6 +10,8 @@ const ILRP: &[u8] = include_bytes!("../../../../codec/vvc/tests/vtm-ilrp.vvc");
 const CHAIN: &[u8] = include_bytes!("../../../../codec/vvc/tests/vtm-ilrp-chain.vvc");
 const CHAIN_MULTI: &[u8] = include_bytes!("../../../../codec/vvc/tests/vtm-ilrp-chain-multi.vvc");
 const CHAIN_COL: &[u8] = include_bytes!("../../../../codec/vvc/tests/vtm-ilrp-chain-col.vvc");
+const CHAIN_TMVP: &[u8] = include_bytes!("../../../../codec/vvc/tests/vtm-ilrp-chain-tmvp.vvc");
+const CHAIN_LISTS: &[u8] = include_bytes!("../../../../codec/vvc/tests/vtm-ilrp-chain-lists.vvc");
 const SCALED_ILRP: &[u8] = include_bytes!("../../../../codec/vvc/tests/vtm-scaled-ilrp.vvc");
 const MIXED_ILRP: &[u8] = include_bytes!("../../../../codec/vvc/tests/vtm-mixed-ilrp.vvc");
 const SPATIAL: &[u8] = include_bytes!("../../../../codec/vvc/tests/vtm-spatial.vvc");
@@ -691,31 +693,50 @@ fn a_chained_ols_keeps_the_three_layers_and_two_output_obligations_distinct() {
 }
 
 #[test]
-fn unsupported_inter_layer_prediction_keeps_reference_evidence_without_a_pixel_anchor() {
-    for (data, reason) in [
-        (CHAIN_MULTI, "multiple inter-layer reference pictures"),
-        (
-            CHAIN_COL,
-            "temporal MVP with a dependent inter-layer reference",
-        ),
-    ] {
+fn a_dependent_colpic_keeps_the_real_list_order_and_a_candidate_until_cu_decode() {
+    for data in [CHAIN_MULTI, CHAIN_COL, CHAIN_TMVP, CHAIN_LISTS] {
         let session = raw(with_eob(data));
         let caps = session.track_capabilities(session.tracks[0].id).unwrap();
-        assert!(caps.indexed && caps.syntax_inspectable && !caps.preview_compatible);
-        assert!(caps.reason.as_ref().unwrap().summary().contains(reason));
+        // Two ILRPs in one picture are known at indexing time. Actual
+        // subblock merge in CHAIN_COL requires a CU walk during replay.
+        let candidate = data != CHAIN_MULTI;
+        assert!(caps.indexed && caps.syntax_inspectable);
+        assert_eq!(caps.preview_compatible, candidate);
+        if !candidate {
+            assert!(
+                caps.reason
+                    .as_ref()
+                    .unwrap()
+                    .summary()
+                    .contains("multiple inter-layer reference pictures")
+            );
+        }
         let frames = assemblies(&session).unwrap().frames();
         assert_eq!(targets(&session), [1, 2, 4, 5, 7, 8]);
         for (i, frame) in frames.iter().enumerate() {
-            assert!(!frame.reconstruction_supported);
-            assert!(session.nearest_restart_before(frame.record).is_none());
+            assert_eq!(frame.reconstruction_supported, candidate && i % 3 != 0);
+            assert_eq!(
+                session.nearest_restart_before(frame.record),
+                candidate.then_some(frames[0].record)
+            );
             let refs = session.picture_references(frame.record).unwrap();
-            if i % 3 == 2 {
-                let mut sources = vec![Some(frames[i - 1].record)];
-                if data == CHAIN_MULTI {
-                    sources.insert(0, Some(frames[i - 2].record));
-                }
+            if i % 3 == 0 {
+                continue;
+            }
+            let mut l0 = vec![Some(frames[i - 1].record)];
+            if data == CHAIN_MULTI && i % 3 == 2 {
+                l0.insert(0, Some(frames[i - 2].record));
+            } else if i >= 3 && (data == CHAIN_TMVP || data == CHAIN_LISTS) {
+                l0.insert(0, Some(frames[i - 3].record));
+            }
+            let mut l1 = l0.clone();
+            if data == CHAIN_LISTS && i % 3 == 2 {
+                l1.reverse();
+            }
+            assert_eq!(refs.slices[0].lists, [l0, l1]);
+            if candidate && i % 3 == 2 {
                 for list in &refs.slices[0].lists {
-                    assert_eq!(*list, sources);
+                    assert!(!list.contains(&Some(frames[i - 2].record)));
                 }
             }
         }

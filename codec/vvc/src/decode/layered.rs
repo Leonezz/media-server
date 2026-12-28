@@ -47,7 +47,7 @@ impl LayeredDecodeSupport {
         au: &VvcLayeredAccessUnit<S>,
         batches: &[VvcPictureOutputBatch<T>],
         picture_index: &mut Option<usize>,
-    ) -> Result<Vec<(DecodePlan, Option<usize>)>, DecodeError> {
+    ) -> Result<Vec<(DecodePlan, Option<InterLayer>)>, DecodeError> {
         let mut previous = std::mem::take(self);
         // A reselected reader must deliver its very first AU. Jumping
         // straight to a later CVSS could skip a replacement of the slot.
@@ -178,15 +178,6 @@ fn reference_source<S, T: Copy + Eq>(
         })
         .ok_or(DecodeError::MissingReference)?;
     let lower = au.pictures().nth(source).expect("earlier PU");
-    if pu.picture_header().ph_temporal_mvp_enabled_flag == Some(true)
-        && !lower.is_independent_layer()
-    {
-        // §8.5.2.12. A dependent ColPic can carry an ILRP vector, so
-        // the long-term flags no longer prove that every MV is unavailable.
-        return Err(DecodeError::Unsupported(
-            "temporal MVP with a dependent inter-layer reference",
-        ));
-    }
     let scale = pu
         .config()
         .reference_geometry()
@@ -197,6 +188,20 @@ fn reference_source<S, T: Copy + Eq>(
     Ok(Some(source))
 }
 
+struct InterLayer {
+    index: usize,
+    temporal: bool,
+}
+
+// Every active ILRP names one direct layer at the current AU's POC.
+// The plan checks the source PU separately, including repeated entries.
+pub(super) fn active_ilrp_poc<T>(refs: &crate::output::VvcSliceReferences<T>) -> Option<i32> {
+    refs.lists.iter().flatten().find_map(|r| match r.target {
+        VvcReferenceTarget::InterLayer { poc, .. } if r.active => Some(poc),
+        _ => None,
+    })
+}
+
 // The walker's same-layer STRPs have distinct POCs. Both lists can use
 // one earlier PU, even if it too needed an ILRP. Never merge two by POC.
 fn plan_inter_layer<S, T: Copy + Eq>(
@@ -205,7 +210,7 @@ fn plan_inter_layer<S, T: Copy + Eq>(
     transition: &VvcPictureOutputBatch<T>,
     pu: VvcPictureUnit<'_, S>,
     decode: &mut DecodePlan,
-) -> Result<Option<usize>, DecodeError> {
+) -> Result<Option<InterLayer>, DecodeError> {
     let mut selected = None;
     let mut local = false;
     let batch = &transition.batch;
@@ -238,12 +243,19 @@ fn plan_inter_layer<S, T: Copy + Eq>(
             }
         }
     }
+    let mut selected = selected.map(|index| InterLayer {
+        index,
+        temporal: false,
+    });
     let temporal = pu.picture_header().ph_temporal_mvp_enabled_flag == Some(true);
-    if local && temporal {
+    if temporal && !pu.is_independent_layer() {
         // §§7.4.8 and 8.3.6. A different slot can name ColPic in each
         // slice. Use the signalled slot and its exact bound source.
         for (slice, refs) in pu.slices().iter().zip(&batch.references) {
             let Some((list, index)) = slice.collocated_reference(pu.picture_header()) else {
+                if refs.collocated.is_some() {
+                    return Err(DecodeError::MissingReference);
+                }
                 continue;
             };
             let col = refs.lists[list]
@@ -253,10 +265,30 @@ fn plan_inter_layer<S, T: Copy + Eq>(
             if col.scale.is_none_or(|s| s.constraints_active) {
                 return Err(DecodeError::InconsistentPicture);
             }
-            if selected.is_some() {
+            if let Some(source) = &mut selected {
                 let seq = pu.config().sequence();
-                if !matches!(col.target, VvcReferenceTarget::ShortTerm(_)) {
-                    return Err(DecodeError::Unsupported("inter-layer collocated picture"));
+                if matches!(col.target, VvcReferenceTarget::InterLayer { .. }) {
+                    // §8.5.2.12. When only ILRPs are requested and ColPic
+                    // has none, every vector fails the long-term test.
+                    let lower = &earlier[source.index].batch.references;
+                    if !local && !lower.iter().any(|r| active_ilrp_poc(r).is_some()) {
+                        continue;
+                    }
+                    // A mixed request still needs ColPic's STRPs. Only
+                    // dependent layers passed the per-slot source checks
+                    // above, including the ban on generated references.
+                    if au
+                        .pictures()
+                        .nth(source.index)
+                        .expect("earlier PU")
+                        .is_independent_layer()
+                    {
+                        return Err(DecodeError::Unsupported("inter-layer collocated picture"));
+                    }
+                    if lower.len() != 1 {
+                        return Err(DecodeError::Unsupported("multi-slice inter-layer ColPic"));
+                    }
+                    source.temporal = true;
                 }
                 if seq.subpictures.is_some()
                     || pu.config().picture().tile_count() != 1
@@ -275,8 +307,16 @@ fn plan_inter_layer<S, T: Copy + Eq>(
             }
         }
     }
-    if local && selected.is_some() {
-        if !super::mixed_references_supported(&pu.coded_picture()) {
+    if selected
+        .as_ref()
+        .is_some_and(|source| local || source.temporal)
+    {
+        // A sole ILRP cannot form the opposite-side STRP pair needed
+        // by DMVR or BDOF. The sampler checks actual affine and subblock
+        // modes before dispatch. Never disable wraparound on a native PU.
+        if pu.config().picture().pps_ref_wraparound_enabled_flag
+            || (local && !super::mixed_references_supported(&pu.coded_picture()))
+        {
             return Err(DecodeError::Unsupported(
                 "mixed inter-layer prediction tools",
             ));
@@ -318,7 +358,17 @@ fn plan_inter_layer<S, T: Copy + Eq>(
 pub(super) fn check_temporal_field(
     field: &oxideav_h266::inter::MotionField,
     col_poc: i32,
+    size: (u32, u32),
+) -> Result<(), DecodeError> {
+    validate_temporal_field(field, col_poc, size, None)
+}
+
+#[cfg(feature = "decode")]
+fn validate_temporal_field(
+    field: &oxideav_h266::inter::MotionField,
+    col_poc: i32,
     (width, height): (u32, u32),
+    refs: Option<&crate::output::VvcSliceReferences<u64>>,
 ) -> Result<(), DecodeError> {
     // The exported motion grid has one entry per 4×4 luma block.
     let (cols, rows) = (width.div_ceil(4), height.div_ceil(4));
@@ -332,7 +382,10 @@ pub(super) fn check_temporal_field(
         if !cell.available || !cell.mode_inter {
             continue;
         }
-        for (used, poc) in [(cell.pred_flag_l0, l0), (cell.pred_flag_l1, l1)] {
+        for (list, used, index, poc) in [
+            (0, cell.pred_flag_l0, cell.ref_idx_l0, l0),
+            (1, cell.pred_flag_l1, cell.ref_idx_l1, l1),
+        ] {
             if used {
                 // This valid §8.3.1 value also represents an unresolved
                 // list entry in the exported motion field.
@@ -342,10 +395,74 @@ pub(super) fn check_temporal_field(
                     ));
                 }
                 diff_pic_order_cnt(col_poc, poc)?;
+                // The second list selection is the collocated block's own
+                // reference. Its slot was bound to an exact PU by the plan.
+                if let Some(refs) = refs {
+                    let binding = refs.lists[list]
+                        .get(index as usize)
+                        .filter(|r| r.active && r.source.poc() == Some(poc))
+                        .ok_or(DecodeError::MissingReference)?;
+                    if matches!(binding.target, VvcReferenceTarget::InterLayer { .. })
+                        != (poc == col_poc)
+                    {
+                        return Err(DecodeError::InconsistentPicture);
+                    }
+                }
             }
         }
     }
     Ok(())
+}
+
+#[cfg(all(test, feature = "decode"))]
+#[test]
+fn an_inter_layer_field_must_resolve_the_blocks_own_list_and_slot() {
+    use crate::output::{VvcReferenceBinding, VvcSliceReferences};
+    use oxideav_h266::inter::MotionField;
+
+    let mut field = MotionField::new(4, 4);
+    let cell = &mut field.field[0];
+    cell.available = true;
+    cell.mode_inter = true;
+    cell.pred_flag_l0 = true;
+    cell.pred_flag_l1 = true;
+    cell.ref_idx_l0 = 0;
+    cell.ref_idx_l1 = 1;
+    field.ref_pocs = vec![(1, 2)];
+    let binding = |target, id, poc| VvcReferenceBinding {
+        target,
+        source: VvcReferenceSource::Picture { id, poc },
+        active: true,
+        scale: None,
+    };
+    let local = binding(VvcReferenceTarget::ShortTerm(1), 4, 1);
+    let lower = binding(
+        VvcReferenceTarget::InterLayer {
+            layer_id: VvcLayerId::BASE,
+            poc: 2,
+        },
+        6,
+        2,
+    );
+    let mut refs = VvcSliceReferences {
+        lists: [vec![local], vec![local, lower]],
+        collocated: None,
+    };
+    let check =
+        |refs: &VvcSliceReferences<u64>| validate_temporal_field(&field, 2, (4, 4), Some(refs));
+    check(&refs).unwrap();
+    refs.lists[1].swap(0, 1);
+    assert!(matches!(check(&refs), Err(DecodeError::MissingReference)));
+    refs.lists[1][1] = lower;
+    refs.lists[1][1].active = false;
+    assert!(matches!(check(&refs), Err(DecodeError::MissingReference)));
+    refs.lists[1][1] = binding(VvcReferenceTarget::ShortTerm(2), 6, 2);
+    assert!(matches!(
+        check(&refs),
+        Err(DecodeError::InconsistentPicture)
+    ));
+    refs.lists[1].truncate(1);
+    assert!(matches!(check(&refs), Err(DecodeError::MissingReference)));
 }
 
 #[cfg(all(test, feature = "decode"))]
@@ -521,6 +638,42 @@ impl LayeredDecoder {
             if transition.batch.reset {
                 self.layers.insert(layer, Recovery::default());
             }
+            let inter_layer = source
+                .filter(|_| !transition.batch.skipped_rasl)
+                .map(|source| {
+                    let i = source.index;
+                    let pic = output[i].as_ref().ok_or(DecodeError::MissingReference)?;
+                    let lower = au.pictures().nth(i).expect("earlier PU");
+                    let motion_field = if source.temporal {
+                        // This must be the field retained with this AU's actual
+                        // frame. The base and every ancestor share its POC.
+                        let field = self
+                            .layers
+                            .get(&lower.layer_id())
+                            .and_then(|r| r.retained(pic.poc()))
+                            .filter(|r| Arc::ptr_eq(&r.picture.frame, &pic.decoded.frame))
+                            .and_then(|r| r.picture.motion_field.as_ref())
+                            .ok_or(DecodeError::MissingReference)?;
+                        validate_temporal_field(
+                            field,
+                            pic.poc(),
+                            pu.config().reference_geometry().coded_size(),
+                            Some(&batches[i].batch.references[0]),
+                        )?;
+                        Some(Arc::clone(field))
+                    } else {
+                        None
+                    };
+                    Ok::<_, DecodeError>(Stored {
+                        origin: lower.config().reference_geometry().scaling_origin(),
+                        picture: ReferencePicture {
+                            poc: pic.poc(),
+                            frame: Arc::clone(&pic.decoded.frame),
+                            motion_field,
+                        },
+                    })
+                })
+                .transpose()?;
             let recovery = self
                 .layers
                 .get_mut(&layer)
@@ -539,8 +692,8 @@ impl LayeredDecoder {
                 && poc != pu.poc()
             {
                 let col = recovery
-                    .active_sources(None)
-                    .get(VvcReferenceTarget::ShortTerm(poc), poc)?;
+                    .retained(poc)
+                    .ok_or(DecodeError::MissingReference)?;
                 let field = col
                     .picture
                     .motion_field
@@ -548,23 +701,6 @@ impl LayeredDecoder {
                     .ok_or(DecodeError::MissingReference)?;
                 check_temporal_field(field, poc, pu.config().reference_geometry().coded_size())?;
             }
-            let inter_layer = source
-                .map(|i| {
-                    let pic = output[i].as_ref().ok_or(DecodeError::MissingReference)?;
-                    // §8.3.3 marks the ILRP long-term while predicting this PU.
-                    // Its vectors are unused: TMVP is off, or §8.5.2.12
-                    // excludes the independent layer's short-term vectors.
-                    let lower = au.pictures().nth(i).expect("earlier PU");
-                    Ok::<_, DecodeError>(Stored {
-                        origin: lower.config().reference_geometry().scaling_origin(),
-                        picture: ReferencePicture {
-                            poc: pic.poc(),
-                            frame: Arc::clone(&pic.decoded.frame),
-                            motion_field: None,
-                        },
-                    })
-                })
-                .transpose()?;
             let picture = recovery.decode(
                 &pu.coded_picture(),
                 &transition.batch,

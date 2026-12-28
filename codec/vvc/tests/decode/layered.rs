@@ -19,6 +19,12 @@ const ILRP: &[u8] = include_bytes!("../vtm-ilrp.vvc");
 const CHAIN: &[u8] = include_bytes!("../vtm-ilrp-chain.vvc");
 const CHAIN_MULTI: &[u8] = include_bytes!("../vtm-ilrp-chain-multi.vvc");
 const CHAIN_COL: &[u8] = include_bytes!("../vtm-ilrp-chain-col.vvc");
+// VTM 24.0, same OLS, QP 36. With affine, SbTMVP, CIIP, GPM,
+// MMVD, DMVR, BDOF and ALF off, layer 3 selects L1[0]. At POC > 0
+// that slot is local in the first stream. The second uses an explicit
+// RPL with the ILRP first on L1 only.
+const CHAIN_TMVP: &[u8] = include_bytes!("../vtm-ilrp-chain-tmvp.vvc");
+const CHAIN_LISTS: &[u8] = include_bytes!("../vtm-ilrp-chain-lists.vvc");
 // VTM 24.0 low-delay B, two_layers_ELonlyILP, 64² → 96². Layer 0's
 // scaling window starts at (2, 4) luma samples. ALF, CIIP, affine and
 // Geo are off. The first AUD allows the B slice in the enhancement layer.
@@ -628,15 +634,188 @@ fn a_dependent_ilrp_reads_the_middle_picture_in_this_au_on_both_lists() {
 }
 
 #[test]
-fn multiple_ilrps_and_a_dependent_colpic_discard_the_entire_au() {
+fn dependent_colpic_uses_the_signalled_slot_and_both_direct_layer_bindings() {
+    for data in [CHAIN_TMVP, CHAIN_LISTS] {
+        let aus = projected(data);
+        let mut order = VvcLayeredOutputOrder::default();
+        let mut support = LayeredDecodeSupport::default();
+        for (i, au) in aus.iter().enumerate() {
+            let ids = [3 * i, 3 * i + 1, 3 * i + 2];
+            let batches = order.observe_au(au, &ids).unwrap();
+            let upper = au.pictures().nth(2).unwrap();
+            assert_eq!(
+                upper.slices()[0].collocated_reference(upper.picture_header()),
+                Some((1, 0))
+            );
+            let refs = &batches[2].batch.references[0];
+            let middle = &batches[1].batch.references[0];
+            let local = i > 0 && data == CHAIN_TMVP;
+            assert_eq!(refs.collocated, Some(refs.lists[1][0].source));
+            assert_eq!(
+                refs.collocated.unwrap().id(),
+                Some(if local { ids[2] - 3 } else { ids[1] })
+            );
+            assert_eq!(
+                middle.lists[0][usize::from(i > 0)].source.id(),
+                Some(ids[0])
+            );
+            if i == 1 {
+                // L0[0] and L1[0] differ only in the explicit RPL. Both
+                // local and inter-layer sources are active in both streams.
+                assert_eq!(refs.lists[0][0].source.id(), Some(ids[2] - 3));
+                let mut wrong = batches.clone();
+                wrong[2].batch.references[0].collocated = Some(refs.lists[1][1].source);
+                let reject = |wrong: &[_]| {
+                    assert!(matches!(
+                        support.clone().advance(au, wrong),
+                        Err(DecodeError::MissingReference)
+                    ))
+                };
+                reject(&wrong);
+                // A consistent pair of forged source IDs still must not
+                // make the indirect ancestor the direct reference.
+                wrong[2].batch.references[0].lists[1][0].source = middle.lists[0][1].source;
+                wrong[2].batch.references[0].collocated = Some(middle.lists[0][1].source);
+                reject(&wrong);
+                let mut wrong = batches.clone();
+                wrong[1].batch.references[0].lists[0][1].source = refs.lists[0][1].source;
+                reject(&wrong);
+                wrong[1].batch.references[0].lists[0][1] = middle.lists[0][1];
+                wrong[1].batch.references[0].lists[0][1].active = false;
+                reject(&wrong);
+            }
+            support.advance(au, &batches).unwrap();
+        }
+    }
+}
+
+fn without_suffix_sei(data: &[u8]) -> Vec<VvcLayeredAccessUnit> {
+    let stream = VvcAnnexB::decode_exact(Bytes::copy_from_slice(data)).unwrap();
+    let mut clean = data.to_vec();
+    for unit in stream.units().iter().rev() {
+        if unit.nal.header().nal_unit_type == codec_vvc::VvcNaluType::SuffixSeiNut {
+            clean.drain(unit.packet.clone());
+        }
+    }
+    projected(&clean)
+}
+
+#[test]
+fn dependent_temporal_motion_matches_vtm_with_or_without_the_collocated_map() {
+    for (data, upper_hash) in [
+        (
+            CHAIN_TMVP,
+            "5a1ec2a8cf91f033b185d07dc0a14e906d5868ed9a39eb98a305cd5abdc4672b",
+        ),
+        (
+            CHAIN_LISTS,
+            "a6bb957eb7b475a9398b95b142211028c0b51109441dc9e529a607fe98ac5648",
+        ),
+    ] {
+        let aus = projected(data);
+        let no_hash = without_suffix_sei(data);
+        assert_eq!((aus.len(), no_hash.len()), (3, 3));
+        for (first_map, budget, check_hash) in [
+            (0, 1 << 20, true),
+            (0, 0, true),
+            (aus.len(), 1 << 20, true),
+            (2, 1 << 20, true),
+            (aus.len(), 1 << 20, false),
+        ] {
+            let mut decoder = LayeredDecoder::with_block_maps(budget);
+            let mut hashes = [Sha256::new(), Sha256::new(), Sha256::new()];
+            let aus = if check_hash { &aus } else { &no_hash };
+            for (i, au) in aus.iter().enumerate() {
+                let pictures = if i < first_map {
+                    decoder.decode_without_block_maps(au)
+                } else {
+                    decoder.decode(au)
+                }
+                .unwrap();
+                for (pic, hash) in pictures.iter().zip(&mut hashes) {
+                    hash_samples(hash, pic.as_ref().unwrap());
+                }
+                let upper = pictures[2].as_ref().unwrap();
+                if i < first_map {
+                    assert_eq!(upper.block_map(), Err(BlockMapError::Disabled));
+                } else if budget == 0 {
+                    assert_eq!(upper.block_map(), Err(BlockMapError::BudgetExceeded));
+                } else {
+                    let middle = pictures[1].as_ref().unwrap().block_map().unwrap();
+                    let top = upper.block_map().unwrap();
+                    let mv = |ref_idx, poc, dx_16| {
+                        Some(Translation {
+                            ref_idx,
+                            reference: VvcReferenceSource::Picture { id: (), poc },
+                            dx_16,
+                            dy_16: 0,
+                        })
+                    };
+                    // VTM D_BLOCK_STATISTICS_ALL. At (12,0) the bottom-right
+                    // candidate is intra. The centre's L0[0] supplies both
+                    // long-term vectors, without scaling by a zero distance.
+                    if i == 0 {
+                        assert_eq!(middle.at(16, 32).unwrap().motion, InterMotion::NotInter);
+                        assert_eq!(
+                            middle.at(16, 16).unwrap().motion,
+                            InterMotion::Translational([mv(0, 0, 16), None])
+                        );
+                        assert_eq!(
+                            top.at(12, 0).unwrap().motion,
+                            InterMotion::Translational([mv(0, 0, 16); 2])
+                        );
+                    } else if data == CHAIN_LISTS {
+                        // The middle block uses an STRP at POC 1, then
+                        // the ILRP at POC 2. L0 and L1 request opposite
+                        // long-term flags. Only one candidate survives.
+                        let (x, y, slot, poc, dx, motion) = if i == 1 {
+                            (0, 0, 0, 0, 48, [mv(0, 0, 48), None])
+                        } else {
+                            (32, 16, 1, 2, 16, [None, mv(0, 2, 16)])
+                        };
+                        assert_eq!(
+                            middle.at(32, if i == 1 { 0 } else { 32 }).unwrap().motion,
+                            InterMotion::Translational([mv(slot, poc, dx), None])
+                        );
+                        assert_eq!(
+                            top.at(x, y).unwrap().motion,
+                            InterMotion::Translational(motion)
+                        );
+                    } else if i == 1 {
+                        // Local ColPic, explicit AMVP for the second slot.
+                        let cu = top.at(32, 32).unwrap();
+                        assert!(!cu.merge);
+                        assert_eq!(cu.motion, InterMotion::Translational([mv(1, 1, 16), None]));
+                    }
+                }
+                if check_hash {
+                    verified(pictures);
+                } else {
+                    for picture in pictures {
+                        assert!(picture.unwrap().hash_checks().next().is_none());
+                    }
+                }
+            }
+            // DecoderApp -p 0 and -p 2, every little-endian 10-bit sample.
+            assert_eq!(
+                hashes.map(|hash| format!("{:x}", hash.finalize())),
+                [
+                    "8ed91eb9c14b03068440e0b240711a4a39e973860bf89717e02f058c03f369f7",
+                    "27bcfc48bf6a2e0c848fc6d12acb12e2da79e67041a68a1fa42a95e0cf7d24c5",
+                    upper_hash,
+                ]
+            );
+        }
+    }
+}
+
+#[test]
+fn multiple_ilrps_and_actual_inter_layer_subblock_merge_discard_the_entire_au() {
     let good = projected(CHAIN);
     let mut decoder = LayeredDecoder::with_block_maps(1 << 20);
     for (data, reason) in [
         (CHAIN_MULTI, "multiple inter-layer reference pictures"),
-        (
-            CHAIN_COL,
-            "temporal MVP with a dependent inter-layer reference",
-        ),
+        (CHAIN_COL, "subblock merge with inter-layer ColPic"),
     ] {
         let bad = projected(data);
         let mut order = VvcLayeredOutputOrder::default();
@@ -653,11 +832,33 @@ fn multiple_ilrps_and_a_dependent_colpic_discard_the_entire_au() {
                 );
             }
         } else {
+            // The header alone cannot prove whether the slice will
+            // select subblock merge (VTM MergeType 1 at (12,0)).
+            LayeredDecodeSupport::default()
+                .advance(&bad[0], &batches)
+                .unwrap();
+            assert!(matches!(
+                failure(decoder.decode_without_block_maps(&without_suffix_sei(data)[0]), Some(2)),
+                DecodeError::Unsupported(why) if why == reason
+            ));
             assert_eq!(
                 refs.collocated,
                 Some(VvcReferenceSource::Picture { id: 1, poc: 0 })
             );
         }
+        for mut cold in [
+            LayeredDecoder::default(),
+            LayeredDecoder::with_block_maps(0),
+        ] {
+            assert!(matches!(
+                failure(cold.decode(&bad[0]), Some(2)),
+                DecodeError::Unsupported(why) if why == reason
+            ));
+        }
+        assert!(matches!(
+            failure(decoder.decode_without_block_maps(&bad[0]), Some(2)),
+            DecodeError::Unsupported(why) if why == reason
+        ));
         verified(decoder.decode(&good[0]).unwrap());
         assert!(matches!(
             failure(decoder.decode(&bad[0]), Some(2)),

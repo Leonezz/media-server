@@ -23,18 +23,6 @@ use oxideav_h266::{
 const MIXED_PRECISION: &str = "mixed inter-layer temporal MVP precision";
 
 impl Sampler<'_> {
-    fn mixed_temporal_poc<R>(&self, refs: &VvcSliceReferences<R>) -> Option<i32> {
-        self.col_slot?;
-        let mut active = refs.lists.iter().flatten().filter(|r| r.active);
-        let poc = active.clone().find_map(|r| match r.target {
-            VvcReferenceTarget::InterLayer { poc, .. } => Some(poc),
-            _ => None,
-        })?;
-        active
-            .any(|r| matches!(r.target, VvcReferenceTarget::ShortTerm(_)))
-            .then_some(poc)
-    }
-
     pub(in crate::decode) fn inter_input<'a, R: Copy>(
         &'a self,
         walker: &CtuWalker<'_, '_>,
@@ -55,7 +43,9 @@ impl Sampler<'_> {
                 return Ok(None);
             }
             (poc, Scope::Independent)
-        } else if let Some(poc) = self.mixed_temporal_poc(refs) {
+        } else if let Some(poc) = crate::decode::layered::active_ilrp_poc(refs) {
+            // The signalled ColPic may itself be the ILRP. A zero
+            // temporal distance does not suppress a long-term pair.
             (poc, Scope::Mixed)
         } else {
             return Ok(None);
@@ -78,6 +68,9 @@ impl Sampler<'_> {
             return Err(DecodeError::MissingReference);
         };
         let col = self.pictures.get(binding.target, col_poc)?;
+        if col.picture.motion_field.is_none() {
+            return Err(DecodeError::MissingReference);
+        }
         let t = Temporal::new(walker, info, refs, poc, list, &col.picture);
         if merge.merge_subblock_flag {
             let tools = &walker.sps().tool_flags;
@@ -88,6 +81,11 @@ impl Sampler<'_> {
             {
                 return Err(DecodeError::Unsupported(match scope {
                     Scope::Independent => "independent SbTMVP candidate",
+                    Scope::Mixed
+                        if matches!(binding.target, VvcReferenceTarget::InterLayer { .. }) =>
+                    {
+                        "subblock merge with inter-layer ColPic"
+                    }
                     Scope::Mixed => "mixed inter-layer subblock merge",
                 }));
             }

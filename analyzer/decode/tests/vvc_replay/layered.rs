@@ -11,6 +11,8 @@ const ILRP: &[u8] = include_bytes!("../../../../codec/vvc/tests/vtm-ilrp.vvc");
 const CHAIN: &[u8] = include_bytes!("../../../../codec/vvc/tests/vtm-ilrp-chain.vvc");
 const CHAIN_MULTI: &[u8] = include_bytes!("../../../../codec/vvc/tests/vtm-ilrp-chain-multi.vvc");
 const CHAIN_COL: &[u8] = include_bytes!("../../../../codec/vvc/tests/vtm-ilrp-chain-col.vvc");
+const CHAIN_TMVP: &[u8] = include_bytes!("../../../../codec/vvc/tests/vtm-ilrp-chain-tmvp.vvc");
+const CHAIN_LISTS: &[u8] = include_bytes!("../../../../codec/vvc/tests/vtm-ilrp-chain-lists.vvc");
 const SCALED_ILRP: &[u8] = include_bytes!("../../../../codec/vvc/tests/vtm-scaled-ilrp.vvc");
 const MIXED_ILRP: &[u8] = include_bytes!("../../../../codec/vvc/tests/vtm-mixed-ilrp.vvc");
 const TMVP_LOCAL: &[u8] = include_bytes!("../../../../codec/vvc/tests/vtm-tmvp-local.vvc");
@@ -162,8 +164,14 @@ fn each_output_is_selectable_in_the_middle_of_an_au_or_at_its_delayed_display() 
 }
 
 #[test]
-fn a_chain_replays_both_outputs_with_their_own_same_au_motion_sources() {
-    let session = open("chain.vvc", ended(CHAIN));
+fn a_chain_replays_both_outputs_with_their_own_motion_sources() {
+    for data in [CHAIN, CHAIN_TMVP, CHAIN_LISTS] {
+        replay_chain(data);
+    }
+}
+
+fn replay_chain(data: &[u8]) {
+    let session = open("chain.vvc", ended(data));
     let frames = assemblies(&session).unwrap().frames();
     let mut cursor = playback().video();
     let mut images = Vec::new();
@@ -174,18 +182,49 @@ fn a_chain_replays_both_outputs_with_their_own_same_au_motion_sources() {
         assert!(image.picture_hash.as_ref().is_some_and(|h| h.is_verified()));
         assert_eq!(image.planes, ready(&mut playback().video(), &session, i));
         let map = image.blocks.as_ref().unwrap();
+        let refs = session.picture_references(frames[i].record).unwrap();
         let mut vectors = 0;
         for cu in map.coding_units().unwrap().visible() {
             assert_eq!(cu.unit_id, SubUnitId(frames[i].coded.start as u32));
             if let SpatialMotion::Translational(list) = cu.motion {
-                for mv in list.into_iter().flatten() {
-                    assert_eq!(mv.source, ReferenceSource::Coded(frames[i - 1].record));
-                    assert_eq!(mv.poc, (i / 3) as i32);
+                for (l, mv) in list.into_iter().enumerate() {
+                    let Some(mv) = mv else { continue };
+                    let source = refs.slices[0].lists[l][usize::from(mv.slot)].unwrap();
+                    assert_eq!(mv.source, ReferenceSource::Coded(source));
+                    let local = i >= 3 && source == frames[i - 3].record;
+                    if data == CHAIN || !local {
+                        assert_eq!(source, frames[i - 1].record);
+                    }
+                    assert_eq!(mv.poc, (i / 3) as i32 - i32::from(local));
                     vectors += 1;
                 }
             }
         }
         assert!(vectors > 0);
+        // VTM D_BLOCK_STATISTICS_ALL. The middle layer supplies ColPic
+        // at all three POCs. At POC 1 only the same-layer STRP survives,
+        // then at POC 2 only the ILRP in the opposite list survives.
+        if data == CHAIN_LISTS && i % 3 == 2 {
+            let (pos, dx, sources) = match i {
+                2 => ((12, 0), 16, [Some(1), Some(1)]),
+                5 => ((0, 0), 48, [Some(2), None]),
+                8 => ((32, 16), 16, [None, Some(7)]),
+                _ => unreachable!(),
+            };
+            let cu = map
+                .coding_units()
+                .unwrap()
+                .visible()
+                .find(|cu| (cu.coded_rect.x, cu.coded_rect.y) == pos)
+                .unwrap();
+            let SpatialMotion::Translational(motion) = cu.motion else {
+                panic!()
+            };
+            assert_eq!(
+                motion.map(|mv| mv.map(|m| (m.source, m.slot, m.dx_16, m.dy_16))),
+                sources.map(|id| id.map(|j| (ReferenceSource::Coded(frames[j].record), 0, dx, 0)))
+            );
+        }
         images.push(image.planes);
     }
     let graph = session.presentation();
@@ -195,14 +234,18 @@ fn a_chain_replays_both_outputs_with_their_own_same_au_motion_sources() {
         let record = graph.action(event.trigger).unwrap().record;
         // The first pair is bumped by the middle PU. EOB drains the rest.
         assert_eq!(record, frames[if i < 2 { 7 } else { 8 }].record);
-        let DecodeState::Ready(image) =
-            cursor.decode_selection(&session, record, VideoSelection::Display(event.id), || {
-                false
-            })
-        else {
-            panic!("missing delayed output {i}")
-        };
-        assert_eq!(image.planes, expected);
+        for reader in [&mut cursor, &mut playback().video()] {
+            let DecodeState::Ready(image) = reader.decode_selection(
+                &session,
+                record,
+                VideoSelection::Display(event.id),
+                || false,
+            ) else {
+                panic!("missing delayed output {i}")
+            };
+            assert!(image.picture_hash.as_ref().is_some_and(|h| h.is_verified()));
+            assert_eq!(image.planes, expected);
+        }
     }
 }
 
@@ -214,10 +257,37 @@ fn a_rejected_top_layer_or_a_damaged_middle_layer_cannot_publish_a_partial_chain
     let last = ready(&mut cursor, &baseline, 8);
     for bad in [CHAIN_COL, CHAIN_MULTI] {
         let session = open("limits.vvc", ended(&[bad, CHAIN].concat()));
+        let frames = assemblies(&session).unwrap().frames();
         for i in [1, 2, 8] {
+            let DecodeState::Undecodable { missing_prereq, .. } = select(&mut cursor, &session, i)
+            else {
+                panic!("leaked a partial output at PU {i}")
+            };
+            if bad == CHAIN_COL {
+                assert_eq!(missing_prereq.frame_id(), frames[2].record);
+                assert_eq!(missing_prereq.stage(), "picture.decode");
+                assert!(matches!(
+                    yams_diagnostics::find_source::<codec_vvc::decode::DecodeError>(
+                        &missing_prereq
+                    ),
+                    Some(codec_vvc::decode::DecodeError::Unsupported(
+                        "subblock merge with inter-layer ColPic"
+                    ))
+                ));
+            }
+        }
+        if bad == CHAIN_COL {
+            // The first delayed display targets the middle layer and
+            // is triggered by a later AU. The failed PU remains the cause.
+            let graph = session.presentation();
+            let event = &graph.displays()[0];
+            assert_eq!(event.target, Ok(graph.pictures()[1].id));
+            let trigger = graph.action(event.trigger).unwrap().record;
+            assert_eq!(trigger, frames[7].record);
             assert!(matches!(
-                select(&mut cursor, &session, i),
-                DecodeState::Undecodable { .. }
+                cursor.decode_selection(&session, trigger, VideoSelection::Display(event.id), || false),
+                DecodeState::Undecodable { missing_prereq, .. }
+                    if missing_prereq.frame_id() == frames[2].record
             ));
         }
         assert_eq!(ready(&mut cursor, &session, 10), first);

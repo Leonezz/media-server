@@ -127,6 +127,10 @@ pub(super) fn decode_ctu(reader: &mut CtuWalker<'_, '_>, ctu: &CtuPos) -> Result
 }
 
 impl Recovery {
+    pub(super) fn retained(&self, poc: i32) -> Option<&Stored> {
+        self.pictures.iter().find(|p| p.picture.poc == poc)
+    }
+
     pub(super) fn active_sources<'a>(
         &'a self,
         inter_layer: Option<&'a Stored>,
