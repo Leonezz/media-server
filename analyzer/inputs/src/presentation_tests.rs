@@ -273,7 +273,12 @@ mod tests {
     fn presentation_navigation_skips_hidden_pictures_but_keeps_their_sample_clocks() {
         let vp9 = ivf(
             *b"VP90",
-            &[&[0x84, 0, 0x80], &[0x8a], &[0x84, 0, 0x80], &[0x8a]],
+            &[
+                &[0x84, 0, 0x80, 1, 0],
+                &[0x8a],
+                &[0x84, 0, 0x80, 1, 0],
+                &[0x8a],
+            ],
         );
         // The VP8 interframe tags differ only in show_frame (bit 4).
         let hidden = [0x21, 0, 0, 0];
@@ -439,9 +444,206 @@ mod tests {
     }
 
     #[test]
+    fn vp9_size_follows_the_producer_before_a_slot_is_replaced() {
+        // 16x16 profile-0 key; explicit 47x51 inter picture with a 96x64
+        // render override; hidden update inheriting GOLDEN (slot 2) and
+        // refreshing slot 2. The redisplay belongs to that new producer.
+        let key = [0x82, 0x49, 0x83, 0x42, 0, 0, 0xf0, 0, 0xf6, 0];
+        let explicit = [
+            0x86, 0x01, 0x00, 0x90, 0x00, 0x17, 0x00, 0x19, 0x40, 0x17, 0xc0, 0x0f, 0xc0, 0,
+        ];
+        let group = [0x84, 0, 0x80, 0x90, 0x80, 0x8a, 0xc1, 5, 1, 0xc1];
+        let update = [0x84, 0, 0x80, 0x48, 0, 0x05, 0x80, 0x06, 0];
+        let inherit = [0x86, 0, 0x40, 0x90, 0x80];
+        let mut session = ivf(
+            *b"VP90",
+            &[
+                &key,
+                &explicit,
+                &group,
+                &update,
+                &inherit,
+                &[0x8a],
+                &[0],
+                &inherit,
+                &key,
+            ],
+        );
+        session.source = ByteSource::from_bytes("unavailable", Bytes::new());
+        let graph = session.presentation();
+        let event = |id| {
+            graph
+                .displays_for_record(FrameId(id))
+                .next()
+                .unwrap_or_else(|| panic!("no display for record {id}"))
+                .target
+                .unwrap()
+        };
+        let format = |picture| indexed_vp9_picture(&session, picture).unwrap();
+        let size = |picture| {
+            let s = format(picture).size.unwrap();
+            [s.coded, s.render].map(|pair| pair.map(|v| v.get()))
+        };
+        assert_eq!(size(event(0)), [[16, 16]; 2]);
+        assert_eq!(size(event(1)), [[47, 51], [96, 64]]);
+        assert_eq!(size(event(2)), [[47, 51]; 2]);
+        assert_eq!(
+            graph.picture(event(2)).unwrap().output,
+            PictureOutput::Hidden
+        );
+        assert_eq!(size(event(4)), [[23, 25]; 2]);
+        assert_eq!(size(event(5)), [[23, 25]; 2]);
+        assert_ne!(event(4), event(5));
+        assert_eq!(graph.restart(FrameId(6)), Restart::Damaged);
+        assert!(format(event(7)).size.is_none());
+        assert!(format(event(7)).color.is_none());
+        assert_eq!(format(event(8)), format(event(0)));
+        assert_eq!(
+            indexed_video_color(&session, FrameId(5)),
+            indexed_video_color(&session, FrameId(0))
+        );
+        assert!(indexed_video_color(&session, FrameId(0)).is_some());
+        assert!(indexed_vp9_picture(&session, PictureId(u32::MAX)).is_none());
+    }
+
+    #[test]
+    fn vp9_inconsistent_profile_never_refreshes_or_redisplays_a_reference() {
+        use codec_vp9::header::Vp9Profile;
+        let key = [0x82, 0x49, 0x83, 0x42, 0x20, 0, 0xf0, 0, 0xf6, 0];
+        // Profile 2 requests an 8-bit producer, then an inter refresh
+        // with a high bit-depth profile tries to replace slot 0.
+        let wrong = [0x96, 0, 0x40, 0x90, 0x80];
+        let session = ivf(*b"VP90", &[&key, &[0x98], &[0x88], &wrong, &[0x88], &key]);
+        let graph = session.presentation();
+        let event = |id| {
+            graph
+                .displays_for_record(FrameId(id))
+                .next()
+                .unwrap()
+                .target
+        };
+        assert_eq!(event(1), Err(MissingDependency::Vp9ProfileMismatch(0)));
+        assert_eq!(event(0), event(2));
+        let bad = indexed_vp9_picture(&session, event(3).unwrap()).unwrap();
+        assert_eq!(bad.profile, Vp9Profile::Profile2);
+        assert!(bad.size.is_none() && bad.color.is_none());
+        assert_eq!(graph.restart(FrameId(3)), Restart::Dependent);
+        assert!(!session.frame(FrameId(3)).unwrap().is_corrupted);
+        assert_eq!(event(4), Err(MissingDependency::EmptySlot(0)));
+        assert!(indexed_video_color(&session, FrameId(3)).is_none());
+        let before = indexed_vp9_picture(&session, event(0).unwrap()).unwrap();
+        assert_eq!(before.profile, Vp9Profile::Profile0);
+        assert_eq!(before.color.unwrap().bit_depth.as_u8(), 8);
+        assert_eq!(
+            indexed_vp9_picture(&session, event(5).unwrap()),
+            Some(before)
+        );
+    }
+
+    #[test]
+    fn vp9_explicit_size_needs_one_compatible_scale_before_refresh() {
+        // LAST, GOLDEN and ALTREF use slots 0, 1 and 2. Only slot 0 is replaced.
+        let key = [0x82, 0x49, 0x83, 0x42, 0x20, 0, 0xf0, 0, 0xf6, 0];
+        let small = [0x86, 0x00, 0x40, 0x90, 0x00, 0x07, 0x80, 0x03, 0x00];
+        let large = [0x86, 0x00, 0x40, 0x90, 0x00, 0x80, 0x00, 0x07, 0x80];
+        for bad in [&small, &large] {
+            let s = ivf(*b"VP90", &[&key, bad, &[0x88]]);
+            let target = |id| {
+                s.presentation()
+                    .displays_for_record(FrameId(id))
+                    .next()
+                    .unwrap()
+                    .target
+            };
+            let format = indexed_vp9_picture(&s, target(1).unwrap()).unwrap();
+            assert!(format.color.is_none());
+            assert_eq!(target(2), Err(MissingDependency::EmptySlot(0)));
+        }
+        // The limits are inclusive. 512x512 can use only the 256x256
+        // slot, then 8x8 can use either of the two remaining 16x16 slots.
+        let limit = [0x86, 0x00, 0x40, 0x90, 0x00, 0x7f, 0x80, 0x7f, 0x80];
+        let grow = [0x86, 0x00, 0x40, 0x90, 0x00, 0xff, 0x80, 0xff, 0x80];
+        let shrink = [0x86, 0x00, 0x40, 0x90, 0x00, 0x03, 0x80, 0x03, 0x80];
+        let s = ivf(*b"VP90", &[&key, &limit, &grow, &shrink, &[0x88]]);
+        for (id, extent) in [16, 256, 512, 8, 8].into_iter().enumerate() {
+            let event = s
+                .presentation()
+                .displays_for_record(FrameId(id as u32))
+                .next()
+                .unwrap();
+            let format = indexed_vp9_picture(&s, event.target.unwrap()).unwrap();
+            assert!(format.color.is_some());
+            assert_eq!(format.size.unwrap().coded.map(|v| v.get()), [extent; 2]);
+        }
+    }
+
+    #[test]
+    fn vp9_partial_refresh_allows_range_but_not_reference_format_changes() {
+        // Profile 0 intra-only restores BT.601 studio range in slot 1.
+        // The inter picture names slots 0, 1, 2, taking its size from 0.
+        let intra = [0x84, 0xe9, 0x30, 0x68, 0x40, 0x40, 1, 0xe0, 1, 0xec, 0];
+        let inter = [0x86, 0, 0x40, 0x92, 0x9c];
+        for (color, compatible) in [(0x30, true), (0x50, false)] {
+            let key = [0x82, 0x49, 0x83, 0x42, color, 0, 0xf0, 0, 0xf6, 0];
+            let s = ivf(*b"VP90", &[&key, &intra, &inter, &[0x8a]]);
+            let graph = s.presentation();
+            let target = |id| {
+                graph
+                    .displays_for_record(FrameId(id))
+                    .next()
+                    .unwrap()
+                    .target
+            };
+            let format = |id| indexed_vp9_picture(&s, target(id).unwrap()).unwrap();
+            assert!(format(0).color.unwrap().color_range.is_full_range());
+            if compatible {
+                assert_eq!(format(2).size, format(0).size);
+                assert!(!format(2).color.unwrap().color_range.is_full_range());
+                assert_eq!(target(3), target(0));
+            } else {
+                assert!(format(2).size.is_none() && format(2).color.is_none());
+                assert!(indexed_video_color(&s, FrameId(2)).is_none());
+                assert_eq!(target(3), Err(MissingDependency::EmptySlot(2)));
+            }
+        }
+    }
+
+    #[test]
+    fn vp9_scaled_reference_and_inter_picture_have_independent_sizes() {
+        for (bytes, depth, sampling) in [
+            (
+                include_bytes!("../../../codec/vp9/tests/data/scaled-422-10.ivf").as_slice(),
+                10,
+                (true, false),
+            ),
+            (
+                include_bytes!("../../../codec/vp9/tests/data/scaled-440-12.ivf").as_slice(),
+                12,
+                (false, true),
+            ),
+        ] {
+            let session = Inputs::from_bytes("scaled.ivf", bytes.into(), None).unwrap();
+            let graph = session.presentation();
+            assert_eq!(graph.pictures().len(), 2);
+            assert_eq!(graph.displays().len(), 1);
+            for (i, dimensions) in [[35, 29], [47, 51]].into_iter().enumerate() {
+                let picture = graph.pictures()[i];
+                let format = indexed_vp9_picture(&session, picture.id).unwrap();
+                assert_eq!(format.profile, codec_vp9::header::Vp9Profile::Profile3);
+                let size = format.size.unwrap();
+                assert_eq!(size.coded.map(|v| v.get()), dimensions);
+                assert_eq!(size.render, size.coded);
+                let color = format.color.unwrap();
+                assert_eq!(color.bit_depth.as_u8(), depth);
+                assert_eq!((color.subsampling_x, color.subsampling_y), sampling);
+            }
+        }
+    }
+
+    #[test]
     fn vp9_index_is_navigable_and_damage_invalidates_only_future_references() {
         // The hidden inter frame refreshes slot 2. Two instructions present it.
-        let group = [0x84, 0, 0x80, 0x8a, 0xc1, 3, 1, 0xc1];
+        let group = [0x84, 0, 0x80, 1, 0, 0x8a, 0xc1, 5, 1, 0xc1];
         let bad = [0x8a, 0, 0xc1, 1, 1, 0xc1];
         let session = ivf(*b"VP90", &[&group, &[0x8a], &bad, &[0x8a]]);
         let g = session.presentation();

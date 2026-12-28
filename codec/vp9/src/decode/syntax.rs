@@ -13,12 +13,6 @@ use wire_codec::WireSchema;
     syntax = "6.4"
 )]
 #[wire_scope(
-    reference,
-    syntax = "6.2",
-    semantics = "7.2",
-    doc = "Active inter-prediction reference slot binding (indices 0..2 correspond to LAST, GOLDEN, and ALTREF) with its temporal sign bias."
-)]
-#[wire_scope(
     loop_filter_params,
     syntax = "6.2.8",
     semantics = "7.2.8",
@@ -259,24 +253,6 @@ use wire_codec::WireSchema;
     syntax = "6.4",
     semantics = "7.4",
     doc = "32-bit big-endian byte length preceding every tile except the final tile in the frame."
-)]
-#[wire_transient(
-    ref_frame_idx,
-    syntax = "6.2",
-    semantics = "7.2",
-    doc = "3-bit reference buffer slot index (0..=7) bound to LAST, GOLDEN, or ALTREF for this interframe."
-)]
-#[wire_transient(
-    ref_frame_sign_bias,
-    syntax = "6.2",
-    semantics = "7.2",
-    doc = "1-bit temporal direction sign bias (0 = backward/past, 1 = forward/future) used in MV prediction and compound reference pairing."
-)]
-#[wire_transient(
-    found_ref,
-    syntax = "6.2.5",
-    semantics = "7.2.5",
-    doc = "1-bit flag testing whether the interframe inherits the coded width and height of the corresponding active reference frame."
 )]
 #[wire_transient(
     allow_high_precision_mv,

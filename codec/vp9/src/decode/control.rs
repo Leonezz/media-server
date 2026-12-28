@@ -5,8 +5,7 @@ use std::num::NonZeroU32;
 use wire_codec::{BitCursor, WireCodecError};
 
 use crate::header::{
-    CodedFrame, ContextControl, Vp9ColorConfig, Vp9FrameHeader, read_frame_and_render_size_cursor,
-    read_render_size, read_trailing_bits,
+    CodedFrame, ContextControl, Vp9ColorConfig, Vp9FrameHeader, read_trailing_bits,
 };
 
 use super::{
@@ -85,8 +84,6 @@ pub(super) struct Header {
     pub color: Vp9ColorConfig,
     pub intra: bool,
     pub resilient: bool,
-    pub ref_frame_idx: [u8; 3],
-    pub sign_bias: [bool; 4],
     pub high_precision: bool,
     pub interpolation: Option<u8>,
     pub parallel: bool,
@@ -104,6 +101,20 @@ pub(super) struct Header {
 }
 
 impl Header {
+    pub fn ref_frame_idx(&self) -> [u8; 3] {
+        self.summary
+            .prediction()
+            .map_or([0; 3], |p| p.references.map(|r| r.slot()))
+    }
+
+    pub fn sign_bias(&self) -> [bool; 4] {
+        let [last, golden, altref] = self
+            .summary
+            .prediction()
+            .map_or([false; 3], |p| p.references.map(|r| r.ref_frame_sign_bias));
+        [false, last, golden, altref]
+    }
+
     pub fn read(
         start: CodedFrame,
         b: &mut impl BitCursor,
@@ -113,11 +124,18 @@ impl Header {
         settings: &mut Settings,
     ) -> Result<Self, DecodeError> {
         let f = Syntax::F;
-        let (summary, reset) = start.read_summary(b)?;
+        let profile = start.profile;
+        let (summary, reset) = start.read_summary(b, |slot| {
+            let reference = frames[usize::from(slot)]
+                .as_ref()
+                .ok_or(DecodeError::MissingReference(slot))?;
+            if !reference.compatible(profile, active_color) {
+                return Err(DecodeError::ReferenceFormat);
+            }
+            Ok(())
+        })?;
         let resilient = summary.resilient();
         let intra = summary.intra_info().is_some();
-        let mut ref_frame_idx = [0; 3];
-        let mut sign_bias = [false; 4];
         let mut high_precision = false;
         let mut interpolation = None;
         let (width, height, color) = if let Some(info) = summary.intra_info() {
@@ -127,26 +145,26 @@ impl Header {
                 info.color_config,
             )
         } else {
-            for (i, slot) in ref_frame_idx.iter_mut().enumerate() {
-                b.scope_indexed(f.reference, i as u32, |b| {
-                    *slot = b.try_map_bits(f.ref_frame_idx, 3, |n| {
-                        let reference = frames[n as usize]
-                            .as_ref()
-                            .ok_or(DecodeError::MissingReference(n as u8))?;
-                        if !reference.compatible(summary.profile, active_color) {
-                            return Err(DecodeError::ReferenceFormat);
-                        }
-                        Ok::<_, DecodeError>(n as u8)
-                    })?;
-                    sign_bias[i + 1] = b.bit(f.ref_frame_sign_bias)?;
-                    Ok::<_, DecodeError>(())
-                })?;
-            }
-            let refs = ref_frame_idx.map(|slot| frames[usize::from(slot)].as_ref().unwrap());
-            // Inter frames carry no color_config. Their display range
-            // follows the last coded picture, independent of slot order.
-            let (w, h) = inter_size(b, refs)?;
-            if !refs.iter().any(|r| r.can_predict(w, h)) {
+            // The callback checked every binding at its original bit position.
+            // Resolve dimensions against these same slots before refreshing any.
+            let prediction = summary.prediction().expect("coded inter picture");
+            let reference = |slot| frames[usize::from(slot)].as_ref().unwrap();
+            let [w, h] = prediction
+                .picture_size(|slot| {
+                    let frame = reference(slot);
+                    Some([
+                        NonZeroU32::new(frame.width as u32)?,
+                        NonZeroU32::new(frame.height as u32)?,
+                    ])
+                })
+                .expect("validated reference dimensions")
+                .coded
+                .map(|n| n.get() as usize);
+            if !prediction
+                .references
+                .iter()
+                .any(|r| reference(r.slot()).can_predict(w, h))
+            {
                 return Err(DecodeError::Scale);
             }
             high_precision = b.bit(f.allow_high_precision_mv)?;
@@ -196,8 +214,6 @@ impl Header {
             color,
             intra,
             resilient,
-            ref_frame_idx,
-            sign_bias,
             high_precision,
             interpolation,
             parallel: control.parallel,
@@ -214,22 +230,6 @@ impl Header {
             compressed_size,
         })
     }
-}
-
-fn inter_size(
-    b: &mut impl BitCursor,
-    refs: [&Reference; 3],
-) -> Result<(usize, usize), DecodeError> {
-    for frame in refs {
-        if b.bit(Syntax::F.found_ref)? {
-            let w = NonZeroU32::new(frame.width as u32).unwrap();
-            let h = NonZeroU32::new(frame.height as u32).unwrap();
-            read_render_size(b, w, h)?;
-            return Ok((frame.width, frame.height));
-        }
-    }
-    let (w, h, _, _) = read_frame_and_render_size_cursor(b)?;
-    Ok((w.get() as usize, h.get() as usize))
 }
 
 fn tile_layout(b: &mut impl BitCursor, columns: usize) -> Result<(usize, usize), WireCodecError> {

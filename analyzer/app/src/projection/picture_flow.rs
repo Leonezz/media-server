@@ -182,7 +182,7 @@ mod tests {
     use analyzer_core::{AnalysisEntity, FrameId};
 
     fn vp9() -> AnalysisSession {
-        with_first_record(&[0x84, 0, 0x80])
+        with_first_record(&[0x84, 0, 0x80, 1, 0])
     }
 
     fn with_first_record(first: &[u8]) -> AnalysisSession {
@@ -317,10 +317,10 @@ mod tests {
     fn selecting_another_action_of_the_same_record_invalidates_pending_pixels() {
         use crate::{AppEffect, AppEvent, DecodeSummary};
         use analyzer_core::{EntityAnchor, presentation::DecodeActionId};
-        let s = with_first_record(&[0x84, 0, 0x80, 0x8a, 0xc1, 3, 1, 0xc1]);
+        let s = with_first_record(&[0x84, 0, 0x80, 1, 0, 0x8a, 0xc1, 5, 1, 0xc1]);
         let panel = project_presentation(&s, FrameId(0)).unwrap();
         assert_eq!(panel.rows.len(), 2);
-        for (row, range) in panel.rows.iter().zip([44..47, 47..48]) {
+        for (row, range) in panel.rows.iter().zip([44..49, 49..50]) {
             assert_eq!(row.units_omitted, 0);
             assert_eq!(row.units.len(), 1);
             let EntityAnchor::SubUnit(id) = s.resolve_analysis(row.units[0].key).unwrap() else {

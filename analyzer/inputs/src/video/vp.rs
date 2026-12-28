@@ -9,13 +9,13 @@ use crate::{
     },
     targets as t, units as u,
 };
-use analyzer_core::{Key, model::PreviewLimit};
+use analyzer_core::{AnalysisSession, Key, model::PreviewLimit, presentation::PictureId};
 use codec_vp8::{
     frame::Vp8Frame,
     vpcc::{VpCodec, VpCodecConfigurationRecord},
 };
 use codec_vp9::{
-    header::Vp9Frame,
+    header::{Vp9ColorConfig, Vp9Frame, Vp9PictureSize, Vp9Profile},
     superframe::{Vp9Superframe, Vp9SuperframeIndex},
 };
 use wire_codec::WireInspect;
@@ -169,6 +169,52 @@ impl AccessUnits for Reader {
     }
 }
 
+/// Coded facts for one VP9 reconstruction, independent of the sample
+/// that displays it. Missing references may leave just the size unknown.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Vp9PictureFormat {
+    pub profile: Vp9Profile,
+    pub color: Option<Vp9ColorConfig>,
+    pub size: Option<Vp9PictureSize>,
+}
+
+/// Resolve a hidden or visible picture without reopening its payload.
+/// For show-existing, pass the display event's target picture.
+pub fn indexed_vp9_picture(
+    session: &AnalysisSession,
+    picture: PictureId,
+) -> Option<Vp9PictureFormat> {
+    use crate::index::BuiltinSession;
+    let graph = session.presentation();
+    let producer = graph.action(graph.picture(picture)?.producer)?;
+    if session.frame(producer.record)?.codec != codecs::VP9 {
+        return None;
+    }
+    let analyzer = session.builtin()?.analyzers.video(codecs::VP9_ID)?;
+    (analyzer as &dyn std::any::Any)
+        .downcast_ref::<Producers<Vp9>>()?
+        .format(producer.track, picture)
+}
+
+impl Vp9PictureFormat {
+    /// The sample reader reports a key only after validating every header
+    /// and checking that the first member of the superframe is a key.
+    pub fn from_keyframe(session: &AnalysisSession, id: analyzer_core::FrameId) -> Option<Self> {
+        use analyzer_core::presentation::ActionKind;
+        if session.frame(id)?.kind != FrameKind::VideoKey {
+            return None;
+        }
+        let action = session
+            .presentation()
+            .actions_for_record(id)
+            .find(|a| !matches!(a.kind, ActionKind::Configure(_)))?;
+        let ActionKind::Reconstruct(picture) = action.kind else {
+            return None;
+        };
+        indexed_vp9_picture(session, picture)
+    }
+}
+
 /// A VP9 keyframe can initialize a decoder without an out-of-band codec
 /// record. This synthesized record is only for decoder startup. It is not
 /// a configuration frame and has no source coordinates in the recording.
@@ -179,16 +225,23 @@ pub struct Vp9Restart {
 }
 
 impl Vp9Restart {
-    pub fn from_keyframe(raw: &Bytes) -> Option<Self> {
-        use codec_vp9::config::{VpcCFullBox, inspect_vp9_sample, vpcc_from_vp9_intra_info};
+    pub fn from_keyframe(session: &AnalysisSession, id: analyzer_core::FrameId) -> Option<Self> {
+        use codec_vp9::{
+            config::{VpcCFullBox, vpcc_from_vp9_intra_info},
+            header::Vp9IntraFrameInfo,
+        };
         use wire_codec::WireEncode;
 
-        let header = inspect_vp9_sample(raw).ok()?;
-        if !header.is_keyframe() {
-            return None;
-        }
-        let intra = header.intra_info()?;
-        let config = vpcc_from_vp9_intra_info(header.profile, intra, None).ok()?;
+        let format = Vp9PictureFormat::from_keyframe(session, id)?;
+        let size = format.size?;
+        let intra = Vp9IntraFrameInfo {
+            color_config: format.color?,
+            width: size.coded[0],
+            height: size.coded[1],
+            render_width: size.render[0],
+            render_height: size.render[1],
+        };
+        let config = vpcc_from_vp9_intra_info(format.profile, &intra, None).ok()?;
         Some(Self {
             width: intra.width.get(),
             height: intra.height.get(),

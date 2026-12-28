@@ -357,6 +357,7 @@ enum Encoder {
     Avc,
     Hevc,
     Av1,
+    Vp9,
 }
 
 fn coded_sample(
@@ -428,6 +429,24 @@ fn coded_sample(
                 "lp=1:lookahead=0:pred-struct=1:hierarchical-levels=2",
             ]);
         }
+        Encoder::Vp9 => {
+            cmd.args([
+                "-c:v",
+                "libvpx-vp9",
+                "-threads",
+                "1",
+                "-cpu-used",
+                "6",
+                "-auto-alt-ref",
+                "0",
+                "-lag-in-frames",
+                "0",
+                "-b:v",
+                "0",
+                "-crf",
+                "24",
+            ]);
+        }
     }
     assert!(cmd.arg(&path).status().unwrap().success(), "{cmd:?}");
     Inputs::open_file(path).unwrap()
@@ -436,10 +455,23 @@ fn coded_sample(
 #[test]
 #[ignore = "requires ffmpeg and multilib libx265"]
 fn hevc_twelve_bit_never_negotiates_a_ten_bit_surface() {
+    check_unsupported_depth(coded_sample(Encoder::Hevc, "420", 12, "tv"), [258, 162]);
+}
+
+fn vp9_twelve_bit() -> analyzer_core::AnalysisSession {
+    let frames = support::ivf_frames(include_bytes!("../../decode/tests/vp9-12.ivf"));
+    support::webm(b"V_VP9", [66, 50], &[], &frames)
+}
+
+#[test]
+fn vp9_twelve_bit_is_refused_before_reading_the_gop_or_opening_a_device() {
+    check_unsupported_depth(vp9_twelve_bit(), [66, 50]);
+}
+
+fn check_unsupported_depth(session: analyzer_core::AnalysisSession, size: [u16; 2]) {
     use analyzer_display_source::RequiredOutput;
     use analyzer_playback::{PlaneLayout, display::DisplayBackend};
 
-    let session = coded_sample(Encoder::Hevc, "420", 12, "tv");
     let id = session
         .frames
         .iter()
@@ -451,7 +483,7 @@ fn hevc_twelve_bit_never_negotiates_a_ten_bit_surface() {
     assert_eq!(
         request.required_output(),
         RequiredOutput::CodedYuv {
-            size: [258, 162],
+            size,
             sampling: PlaneLayout::Yuv420,
             depth: 12
         }
@@ -460,7 +492,7 @@ fn hevc_twelve_bit_never_negotiates_a_ten_bit_surface() {
         super::Decoder::open(&request),
         Err(super::Failure::UnsupportedOutput)
     ));
-    let bounds = DisplayBounds::new(258, 162);
+    let bounds = DisplayBounds::new(size[0].into(), size[1].into());
     let mut renderer = super::Renderer::default();
     let mut checks = 0;
     assert!(
@@ -499,21 +531,25 @@ fn unsupported_depth_preserves_an_unrelated_warm_decoder() {
         .filter(|f| matches!(f.kind, FrameKind::VideoKey | FrameKind::VideoDelta));
     let key = video.next().unwrap().id;
     let next = video.next().unwrap().id;
-    let hevc = coded_sample(Encoder::Hevc, "420", 12, "tv");
-    let unsupported = hevc
-        .frames
-        .iter()
-        .find(|f| f.kind == FrameKind::VideoKey)
-        .unwrap()
-        .id;
     let mut renderer = super::Renderer::default();
     let bounds = DisplayBounds::new(258, 162);
     assert!(renderer.render(&avc, key, bounds, &mut || false).is_some());
-    assert!(
-        renderer
-            .render(&hevc, unsupported, bounds, &mut || false)
-            .is_none()
-    );
+    for session in [
+        coded_sample(Encoder::Hevc, "420", 12, "tv"),
+        vp9_twelve_bit(),
+    ] {
+        let unsupported = session
+            .frames
+            .iter()
+            .find(|f| f.kind == FrameKind::VideoKey)
+            .unwrap()
+            .id;
+        assert!(
+            renderer
+                .render(&session, unsupported, bounds, &mut || false)
+                .is_none()
+        );
+    }
     let previous = renderer.active.as_ref().map(|(p, _)| *p);
     let request = Request::for_active_parameters(&avc, next).unwrap();
     assert!(request.plan(previous, &mut || false).unwrap().resume);
@@ -540,9 +576,19 @@ fn metal_h26x_matches_native_at_the_coded_sampling_and_depth() {
 #[test]
 #[ignore = "requires ffmpeg with libsvtav1, Metal and hardware AV1 Main 8/10"]
 fn metal_av1_matches_native_at_both_ranges_and_depths() {
+    check_420_ranges(Encoder::Av1);
+}
+
+#[test]
+#[ignore = "requires ffmpeg with libvpx, Metal and hardware VP9 Profile 0/2"]
+fn metal_vp9_matches_native_at_both_ranges_and_depths() {
+    check_420_ranges(Encoder::Vp9);
+}
+
+fn check_420_ranges(encoder: Encoder) {
     for depth in [8, 10] {
         for range in ["tv", "pc"] {
-            let session = coded_sample(Encoder::Av1, "420", depth, range);
+            let session = coded_sample(encoder, "420", depth, range);
             let first = session
                 .frames
                 .iter()
@@ -559,6 +605,20 @@ fn metal_av1_matches_native_at_both_ranges_and_depths() {
             );
         }
     }
+}
+
+#[test]
+#[ignore = "requires ffmpeg, Metal and hardware VP9 Profile 0"]
+fn metal_vp9_matches_native_across_hidden_updates_and_redisplay() {
+    // The final records redisplay a hidden ALTREF and then the original key.
+    let session = remux_ivf("vp9-refs");
+    check_coded_yuv(
+        &session,
+        analyzer_playback::PlaneLayout::Yuv420,
+        8,
+        [128, 98],
+        6,
+    );
 }
 
 #[test]
