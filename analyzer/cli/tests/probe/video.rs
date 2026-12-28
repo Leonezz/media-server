@@ -1,7 +1,5 @@
 use super::*;
 
-const AV1_SVC: &str = "../decode/tests/av1-svc.ivf";
-
 #[test]
 fn av1_operating_points_are_indexed_and_validated_without_a_decoder() {
     let catalog = report(&["capabilities", "--codec", "av1"]);

@@ -117,16 +117,17 @@ impl RecordingReader for RecordingOptions {
                         )
                     })
                     .map(|f| (f.track_id, f.pts_ms));
-                if end < bytes
+                // A point must exist in every sequence of its track. A prefix
+                // cannot establish that, and taking a snapshot commits its revision.
+                if self.av1.is_none()
+                    && end < bytes
                     && !draft.frames.is_empty()
                     && observer.wants_prefix(end, bytes, draft.frames.len(), last)
                 {
                     let prefix =
                         ByteSource::from_bytes(source.display_name(), source.slice_bytes(0..end)?);
                     let session = builder.snapshot_observed(prefix, draft, observer)?;
-                    if self.ready(&session) {
-                        observer.publish(session)?;
-                    }
+                    observer.publish(session)?;
                     observer.checkpoint(IndexPhase::Reading { offset: end, bytes })?;
                 }
                 Ok(())
@@ -186,6 +187,40 @@ mod tests {
             self.snapshots.push(session);
             Ok(())
         }
+    }
+
+    #[test]
+    fn selected_recordings_validate_all_sequences_before_publishing() {
+        struct NoPrefix;
+        impl IndexObserver for NoPrefix {
+            fn wants_prefix(
+                &mut self,
+                _: usize,
+                _: usize,
+                _: usize,
+                _: Option<(crate::TrackId, i64)>,
+            ) -> bool {
+                panic!("an unvalidated selection must not request a projection");
+            }
+        }
+
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("demo.flv");
+        std::fs::write(&path, demo::build_demo_flv_bytes()).unwrap();
+        let options = RecordingOptions::default().with_av1_operating_point(
+            crate::TrackId(0),
+            ingest::av1::Av1OperatingPointIndex::try_new(3).unwrap(),
+        );
+        assert!(matches!(
+            options.open(&path, &mut NoPrefix),
+            Err(AnalyzerError::MissingVideoConfiguration { track: 0 })
+        ));
+
+        let path = dir.path().join("av1-svc.ivf");
+        std::fs::write(&path, include_bytes!("../../decode/tests/av1-svc.ivf")).unwrap();
+        let session = options.open(&path, &mut NoPrefix).unwrap();
+        assert_eq!(session.presentation().displays().len(), 4);
+        assert_eq!(session.append_base_revision(), None);
     }
 
     #[test]

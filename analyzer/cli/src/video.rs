@@ -7,6 +7,8 @@ mod references;
 #[cfg(feature = "deep-analysis")]
 mod samples;
 
+pub use operating_points::LayerOptions;
+
 use std::path::PathBuf;
 
 use analyzer_core::{
@@ -98,9 +100,8 @@ pub struct Request {
     pub clock: Option<Clock>,
     #[arg(long)]
     pub track: Option<u32>,
-    /// AV1 operating point on --track. Applied before resolving the target.
-    #[arg(long,requires="track",value_name="INDEX",value_parser=operating_points::index)]
-    pub av1_operating_point: Option<analyzer_inputs::ingest::av1::Av1OperatingPointIndex>,
+    #[command(flatten)]
+    pub layers: LayerOptions,
     /// Visible luma coordinates for blocks, motion, pixel or trace.
     #[arg(long,value_parser=point,value_name="X,Y")]
     pub xy: Option<(u32, u32)>,
@@ -218,17 +219,6 @@ impl From<Plane> for analyzer_playback::reconstruction::Component {
 }
 
 impl Request {
-    pub fn recording_options(&self) -> Result<analyzer_inputs::RecordingOptions, ProbeError> {
-        let options = analyzer_inputs::RecordingOptions::default();
-        let Some(index) = self.av1_operating_point else {
-            return Ok(options);
-        };
-        let track = self
-            .track
-            .ok_or(ProbeError::Usage("--av1-operating-point requires --track"))?;
-        Ok(options.with_av1_operating_point(analyzer_core::TrackId(track), index))
-    }
-
     pub fn validate(&self) -> Result<(), ProbeError> {
         use Operation::*;
         let has_target = self.picture.is_some()
@@ -236,7 +226,7 @@ impl Request {
             || self.time.is_some()
             || self.display.is_some();
         if self.operation == OperatingPoints {
-            if has_target || self.av1_operating_point.is_some() {
+            if has_target || self.layers.av1_operating_point.is_some() {
                 return Err(ProbeError::Usage(
                     "list operating points before selecting a target or point",
                 ));
@@ -292,18 +282,7 @@ impl Request {
             self.time,
             self.clock.unwrap_or_default(),
         )?;
-        if self.av1_operating_point.is_some()
-            && !s.presentation().actions_for_record(target.record).any(|a| {
-                !matches!(
-                    a.kind,
-                    analyzer_core::presentation::ActionKind::Configure(_)
-                )
-            })
-        {
-            return Err(ProbeError::Unavailable(
-                "record has no picture at this AV1 operating point",
-            ));
-        }
+        self.layers.check_target(s, target)?;
         #[cfg(feature = "deep-analysis")]
         if matches!(self.operation, Operation::Motion | Operation::Refs)
             && analyzer_decode::playback().video_probes(s, target.record)

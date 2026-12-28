@@ -74,6 +74,8 @@ pub struct RecordingOptions {
 impl RecordingOptions {
     /// Apply this index to every sequence of the selected AV1 track.
     /// Other tracks and unselected recordings retain their complete graph.
+    /// A later sequence can invalidate the selection, so the recording reader
+    /// reports progress and cancellation but only publishes the final index.
     pub fn with_av1_operating_point(
         self,
         track: TrackId,
@@ -115,17 +117,9 @@ impl RecordingOptions {
         self.checked(session)
     }
 
-    // A progressive reader can see an incomplete prefix before the
-    // requested track or its first sequence header has arrived.
-    pub(crate) fn ready(self, session: &AnalysisSession) -> bool {
-        self.av1.is_none_or(|(track, index)| {
-            ingest::av1::selected_operating_point(session, track) == Some(index)
-        })
-    }
-
     pub(crate) fn checked(self, session: AnalysisSession) -> AnalyzerResult<AnalysisSession> {
-        if let Some((track, _)) = self.av1
-            && !self.ready(&session)
+        if let Some((track, index)) = self.av1
+            && ingest::av1::selected_operating_point(&session, track) != Some(index)
         {
             return Err(crate::AnalyzerError::MissingVideoConfiguration { track: track.0 });
         }

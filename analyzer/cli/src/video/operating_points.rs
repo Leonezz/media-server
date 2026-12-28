@@ -8,7 +8,59 @@ use serde_json::json;
 use super::{Request, Target};
 use crate::{ProbeError, output::Report, selection};
 
-pub(super) fn index(raw: &str) -> Result<Av1OperatingPointIndex, String> {
+#[derive(clap::Args)]
+pub struct LayerOptions {
+    /// AV1 operating point on --track. Fixed when opening the recording.
+    #[arg(long,requires="track",value_name="INDEX",value_parser=index)]
+    pub(super) av1_operating_point: Option<Av1OperatingPointIndex>,
+}
+
+impl LayerOptions {
+    pub fn recording_options(
+        &self,
+        track: Option<u32>,
+    ) -> Result<analyzer_inputs::RecordingOptions, ProbeError> {
+        let options = analyzer_inputs::RecordingOptions::default();
+        let Some(index) = self.av1_operating_point else {
+            return Ok(options);
+        };
+        let track = track.ok_or(ProbeError::Usage("--av1-operating-point requires --track"))?;
+        Ok(options.with_av1_operating_point(analyzer_core::TrackId(track), index))
+    }
+
+    pub(super) fn check_target(
+        &self,
+        s: &AnalysisSession,
+        target: Target,
+    ) -> Result<(), ProbeError> {
+        let selected = selected_point(s, target);
+        if self.av1_operating_point.is_some() && self.av1_operating_point != selected {
+            return Err(ProbeError::Usage(
+                "the target does not use the requested AV1 operating point",
+            ));
+        }
+        if selected.is_some()
+            && !s.presentation().actions_for_record(target.record).any(|a| {
+                !matches!(
+                    a.kind,
+                    analyzer_core::presentation::ActionKind::Configure(_)
+                )
+            })
+        {
+            return Err(ProbeError::Unavailable(
+                "record has no picture at this AV1 operating point",
+            ));
+        }
+        Ok(())
+    }
+}
+
+fn selected_point(s: &AnalysisSession, target: Target) -> Option<Av1OperatingPointIndex> {
+    s.frame(target.record)
+        .and_then(|f| av1::selected_operating_point(s, f.track_id))
+}
+
+fn index(raw: &str) -> Result<Av1OperatingPointIndex, String> {
     let n = raw
         .parse::<u8>()
         .map_err(|_| "expected an AV1 operating point index")?;
@@ -50,10 +102,7 @@ pub(super) fn list(s: &AnalysisSession, q: &Request) -> Result<Report, ProbeErro
 // For a redisplay the producing picture can be earlier than the target.
 // Do not invent an extension header for an untagged OBU.
 pub(super) fn annotate(s: &AnalysisSession, target: Target, report: &mut Report) {
-    let Some(point) = s
-        .frame(target.record)
-        .and_then(|f| av1::selected_operating_point(s, f.track_id))
-    else {
+    let Some(point) = selected_point(s, target) else {
         return;
     };
     report.selection["av1_operating_point"] = json!(point.get());

@@ -84,6 +84,11 @@ enum Command {
     Run {
         #[command(flatten)]
         input: InputArgs,
+        /// Track to index at the selected AV1 operating point for every request.
+        #[arg(long, requires = "av1_operating_point")]
+        track: Option<u32>,
+        #[command(flatten)]
+        layers: video::LayerOptions,
         /// JSON plan file, or - for stdin.
         #[arg(long, required_unless_present = "stdio", conflicts_with = "stdio")]
         plan: Option<PathBuf>,
@@ -446,6 +451,8 @@ fn run(cli: Cli, mut writer: impl Write) -> Result<(), ProbeError> {
         }
         Command::Run {
             input,
+            track,
+            layers,
             plan,
             stdio,
             format,
@@ -459,7 +466,7 @@ fn run(cli: Cli, mut writer: impl Write) -> Result<(), ProbeError> {
                 return Err(ProbeError::Usage("--stdio requires ndjson output"));
             }
             let batch = plan.as_deref().map(plan::Plan::open).transpose()?;
-            let session = load_session(&input)?;
+            let session = load_recording(&input, layers.recording_options(track)?)?;
             if let Some(batch) = batch {
                 batch.write(&session, &mut writer, format, cli.require_complete)?;
             } else {
@@ -489,7 +496,7 @@ fn run(cli: Cli, mut writer: impl Write) -> Result<(), ProbeError> {
             format,
         } => {
             request.validate()?;
-            let session = load_recording(&input, request.recording_options()?)?;
+            let session = load_recording(&input, request.layers.recording_options(request.track)?)?;
             report(
                 &mut writer,
                 format,
