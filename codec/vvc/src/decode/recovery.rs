@@ -30,7 +30,10 @@ use wire_codec::ebsp::unescape_ebsp_to_rbsp;
 
 use super::{
     DecodeError, DecodePlan, FilterPlan, Picture, Reconstruction, Rect, ReferenceShift, RowSyntax,
-    backend, blocks::Capture, deblocking, headers, rpr::Sampler,
+    backend,
+    blocks::Capture,
+    deblocking, headers,
+    rpr::{ColumnScale, Mapping, Sampler},
 };
 use crate::{
     VvcChromaFormat, VvcConfig, VvcNaluType,
@@ -80,6 +83,7 @@ impl<'a> PredictionSources<'a> {
 // outside the prediction walker, for the duration of this one slice.
 pub(super) struct Rows<'a, 's> {
     pub(super) poc: i32,
+    pub(super) column_scale: Option<ColumnScale<'s>>,
     pub(super) layout: CtuLayout,
     syntax: RowReader<'a, 's>,
     header: &'a StatefulSliceHeader,
@@ -230,14 +234,17 @@ impl Recovery {
         let (ph, slices) = parse_headers(au, &sps, &pps, &scan)?;
         // Do not bypass the backend filter pass if its resolved headers
         // disagree with the effective PPS, PH or SH used for admission.
-        let unfiltered = plan.filters == FilterPlan::UnfilteredColumns;
-        if unfiltered
+        let direct = plan.filters == FilterPlan::DirectColumns;
+        if direct
             && slices.iter().any(|sh| {
-                sh.sh_lmcs_used_flag
+                sh.sh_slice_type != SliceType::I
                     || !sh.sh_deblocking_filter_disabled_flag
                     || sh.sh_sao_luma_used_flag
                     || sh.sh_sao_chroma_used_flag
                     || sh.sh_alf_enabled_flag
+                    || (sh.sh_lmcs_used_flag
+                        && Some(ph.ph_chroma_residual_scale_flag)
+                            != au.picture_header().ph_chroma_residual_scale_flag)
             })
         {
             return Err(DecodeError::InconsistentPicture);
@@ -255,6 +262,11 @@ impl Recovery {
             .map(|set| parse_aps(&unescape_ebsp_to_rbsp(set.payload())).map_err(backend))
             .collect::<Result<Vec<_>>>()?;
         let residual_aps = ResidualAps::bind(&aps, &ph, &slices)?;
+        let inverse = if direct {
+            Mapping::derive(residual_aps, &ph, sps.bit_depth_y())?
+        } else {
+            None
+        };
         let layout = CtuLayout::from_sps_pps(&sps, &pps);
         let first = &slices[0];
         let sampling = &plan.sampling;
@@ -289,7 +301,9 @@ impl Recovery {
         // Native subblock verification needs CU traversal but preserves
         // the signalled optical-flow tools for all other predictions.
         let subblocks = sampling.native_subblocks(au);
-        let sample_cus = sampling.per_cu() || subblocks;
+        // The I-only column path has its own four LMCS alignment
+        // points. It needs neither inter sampling nor a full origin grid.
+        let sample_cus = !direct && (sampling.per_cu() || subblocks);
         // §§8.5.2.11–12, 8.5.5.2. Excluding WPP B0 or same-region A1
         // can change the temporal candidate. Validate the actual ColPic
         // once before reusing its motion field throughout this slice.
@@ -525,6 +539,11 @@ impl Recovery {
                 };
                 Some(Rows {
                     poc: batch.poc,
+                    column_scale: inverse
+                        .as_ref()
+                        .filter(|_| sh.sh_lmcs_used_flag)
+                        .zip(placement)
+                        .and_then(|(map, (_, rect))| map.column(rect)),
                     syntax,
                     layout,
                     header: sh,
@@ -568,7 +587,18 @@ impl Recovery {
                 };
                 // Even an identity pass would rebuild the full 4x4 motion
                 // grid per tile. Copy the reconstructed region directly.
-                if !unfiltered && !capture.deferred_deblocking() {
+                if direct && sh.sh_lmcs_used_flag {
+                    walker
+                        .set_lmcs(
+                            residual_aps.lmcs.ok_or(DecodeError::MissingReference)?,
+                            ph.ph_chroma_residual_scale_flag,
+                        )
+                        .map_err(backend)?;
+                    inverse
+                        .as_ref()
+                        .ok_or(DecodeError::MissingReference)?
+                        .inverse_luma(&mut work.luma, rect);
+                } else if !direct && !capture.deferred_deblocking() {
                     filter_boundaries(&mut walker, &sps, &ph, Some(rect));
                     walker
                         .apply_in_loop_filters_with_alf(work, &filters)

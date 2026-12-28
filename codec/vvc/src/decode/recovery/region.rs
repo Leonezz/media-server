@@ -104,13 +104,13 @@ pub(super) fn local_views<T>(
         || !allowed
         || decode::walker_sequence(config).is_err()
         || seq.sps_ibc_enabled_flag
-        || (plan.filters != FilterPlan::UnfilteredColumns && !decode::supports_local_filters(au))
+        || (plan.filters != FilterPlan::DirectColumns && !decode::supports_local_filters(au))
         || slices.iter().any(|sh| {
             (!subsets
                 && sh.sh_slice_type == SliceType::I
                 && seq.sps_qtbtt_dual_tree_intra_flag == Some(true))
                 || (!subsets && sh.sh_alf_enabled_flag)
-                || sh.sh_lmcs_used_flag
+                || (plan.filters != FilterPlan::DirectColumns && sh.sh_lmcs_used_flag)
         })
         || decode::check_buffers(config, sampling.shifts(), FilterPlan::Separate).is_err()
     {

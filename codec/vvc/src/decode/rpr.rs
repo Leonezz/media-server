@@ -25,6 +25,8 @@ pub(super) use predict::{chroma_filter, luma_filter, separable, uni_precision, u
 use residual::Residual;
 pub(super) use residual::{Unit as TransformUnit, max_tb_size};
 mod filters;
+mod lmcs;
+pub(super) use lmcs::{ColumnScale, Mapping};
 mod mmvd;
 mod predict;
 mod residual;
@@ -64,13 +66,6 @@ impl Projection<'_> {
     pub(in crate::decode) fn translation((view, mv): (LeafCuInfo, MvField)) -> Self {
         Self::Leaf(view, Expected::Translation(mv))
     }
-}
-
-struct Mapping {
-    map: LmcsDerived,
-    min: u8,
-    max: u8,
-    chroma: bool,
 }
 
 pub(super) struct Sampler<'a> {
@@ -113,16 +108,7 @@ impl<'a> Sampler<'a> {
         {
             return Err(DecodeError::InconsistentPicture);
         }
-        let lmcs = if let Some(data) = aps.lmcs {
-            Some(Mapping {
-                map: data.derive(walker.sps().bit_depth_y()).map_err(backend)?,
-                min: data.lmcs_min_bin_idx,
-                max: data.lmcs_max_bin_idx(),
-                chroma: ph.ph_chroma_residual_scale_flag,
-            })
-        } else {
-            None
-        };
+        let lmcs = Mapping::derive(aps, ph, walker.sps().bit_depth_y())?;
         let sps = walker.sps();
         let chroma_qps = sps
             .tool_flags
@@ -161,13 +147,15 @@ impl<'a> Sampler<'a> {
     // projection only runs with one slice and its bound LMCS mapping.
     pub(in crate::decode) fn inverse_luma(&self, luma: &mut PicturePlane) {
         if let Some(mapping) = &self.lmcs {
-            for row in luma.samples.chunks_mut(luma.stride).take(luma.height) {
-                for sample in &mut row[..luma.width] {
-                    let y = u32::from(*sample);
-                    let bin = mapping.map.idx_y_inv(y, mapping.min, mapping.max);
-                    *sample = mapping.map.inverse_map_luma_sample(y, bin) as u16;
-                }
-            }
+            mapping.inverse_luma(
+                luma,
+                Rect {
+                    x: 0,
+                    y: 0,
+                    width: luma.width as u32,
+                    height: luma.height as u32,
+                },
+            );
         }
     }
 
@@ -190,23 +178,8 @@ impl<'a> Sampler<'a> {
             return Ok(None);
         };
         let idx = rect.y / self.size * self.cols + rect.x / self.size;
-        let [x, y] = self.origins[idx as usize]
-            .ok_or(DecodeError::InconsistentPicture)?
-            .map(|v| v as usize);
-        let mut sum = 0u32;
-        for i in 0..self.size as usize {
-            if x != 0 {
-                sum += u32::from(luma.samples[(y + i).min(luma.height - 1) * luma.stride + x - 1]);
-            }
-            if y != 0 {
-                sum += u32::from(luma.samples[(y - 1) * luma.stride + (x + i).min(luma.width - 1)]);
-            }
-        }
-        let count = self.size * (u32::from(x > 0) + u32::from(y > 0));
-        let avg = (sum + (count >> 1))
-            .checked_div(count)
-            .unwrap_or(1 << (luma.bit_depth - 1));
-        let bin = mapping.map.idx_y_inv(avg, mapping.min, mapping.max);
+        let origin = self.origins[idx as usize].ok_or(DecodeError::InconsistentPicture)?;
+        let bin = mapping.chroma_bin(luma, self.size, origin, 0);
         Ok(Some((&mapping.map, mapping.map.chroma_var_scale(bin))))
     }
 

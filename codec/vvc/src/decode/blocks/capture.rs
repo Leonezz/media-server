@@ -23,7 +23,7 @@ use crate::{
         deblocking, large_intra_tree, may_need_chroma_proof,
         recovery::{Rows, decode_ctu},
         requires_inter_mts_check,
-        rpr::{Projection, Sampler, TransformUnit, max_tb_size},
+        rpr::{ColumnScale, Projection, Sampler, TransformUnit, max_tb_size},
         slice_alf, slice_lmcs, slice_sao, walker_sequence,
     },
     output::{VvcReferenceSource, VvcSliceReferences},
@@ -41,6 +41,7 @@ fn intra_tiles(
     residual: &LeafCuResidual,
     frame: &mut PictureBuffer,
     mut deblocking: Option<&mut ChromaDeblocking>,
+    mut scale: Option<&mut ColumnScale<'_>>,
 ) -> std::result::Result<(), DecodeError> {
     let global_dual = walker.slice_header().sh_slice_type == SliceType::I
         && walker
@@ -93,6 +94,9 @@ fn intra_tiles(
         // when another CU in this picture uses chroma BDPCM.
         if let Some(filter) = &mut deblocking {
             filter.record(dispatch.tree, dispatch.intra_bdpcm_chroma)?;
+        }
+        if let Some(scale) = &mut scale {
+            scale.bind(walker, &dispatch)?;
         }
         walker
             .reconstruct_leaf_cu(&local, &dispatch, &levels, frame)
@@ -489,6 +493,10 @@ impl Capture {
                 } else {
                     None
                 };
+                let mut scale = rows.as_mut().and_then(|r| r.column_scale.as_mut());
+                if let Some(scale) = &mut scale {
+                    scale.record(info, &frame.luma)?;
+                }
                 let mut reconstruct = |dispatch: &LeafCuInfo, frame: &mut PictureBuffer| {
                     if dispatch.pred_mode == CuPredMode::Intra
                         && !residual.inter_tus.is_empty()
@@ -501,10 +509,14 @@ impl Capture {
                             residual,
                             frame,
                             self.deblocking.as_mut(),
+                            scale.as_deref_mut(),
                         )
                     } else if let Some(deblocking) = &mut self.deblocking {
                         deblocking.reconstruct(walker, cu, dispatch, residual, frame)
                     } else {
+                        if let Some(scale) = &mut scale {
+                            scale.bind(walker, dispatch)?;
+                        }
                         walker
                             .reconstruct_leaf_cu(cu, dispatch, residual, frame)
                             .map_err(backend)

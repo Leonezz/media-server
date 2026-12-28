@@ -1060,15 +1060,11 @@ fn native_slice_tiles<S, T>(
     let ctu = 1 << (5 + seq.prefix.sps_log2_ctu_size_minus5);
     let columns =
         joint && intra && isolated && config.picture().tile_count() == width.div_ceil(ctu);
-    let direct = columns && filter.is_none() && !postfilters();
-    if slices.iter().any(|slice| slice_lmcs(au, slice)) {
-        if direct {
-            return Err(DecodeError::Unsupported("LMCS in intra tile columns"));
-        }
-        return Ok(None);
+    if columns && filter.is_none() && !postfilters() {
+        return Ok(Some(FilterPlan::DirectColumns));
     }
-    if direct {
-        return Ok(Some(FilterPlan::UnfilteredColumns));
+    if slices.iter().any(|slice| slice_lmcs(au, slice)) {
+        return Ok(None);
     }
     // §§7.4.3.4 and 7.4.3.8. A signalled virtual boundary has no
     // effect when all three loop filters are disabled in every slice.

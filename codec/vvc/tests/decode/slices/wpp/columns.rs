@@ -7,6 +7,9 @@ use super::{
     trace_digest,
 };
 
+#[path = "columns/lmcs.rs"]
+mod lmcs;
+
 const FILTERED: &[u8] = include_bytes!("../../../vtm-wpp-slices-rolling-p.vvc");
 
 #[test]
@@ -1720,22 +1723,15 @@ fn active_filters_never_fall_back_to_broken_joint_intra_prediction() {
     // differs from VTM at 1,256,441 Y, 72,309 Cb and 91,955 Cr samples.
     let dbf = include_bytes!("../../../vtm-wpp-slices-joint128-closed.vvc");
     let bounded = [&dbf[..113], &[0xd0, 0x88, 0x40], &dbf[114..2843]].concat();
-    let lmcs = include_bytes!("../../../vtm-wpp-slices-joint128-only-lmcs.vvc");
-    for (stream, reason) in [
-        (&bounded[..], "virtual boundaries in intra tile columns"),
-        (&lmcs[..], "LMCS in intra tile columns"),
-    ] {
-        let frame = &assemble(stream)[0];
-        let batch = VvcOutputOrder::default().observe(frame, ()).unwrap();
-        assert!(matches!(
-            DecodeSupport::default().advance(frame, &batch),
-            Err(DecodeError::Unsupported(r)) if r == reason
-        ));
-        for mut decoder in [Decoder::default(), Decoder::with_block_maps(4 * BUDGET)] {
-            assert!(
-                matches!(decoder.decode(frame), Err(DecodeError::Unsupported(r)) if r == reason)
-            );
-        }
+    let reason = "virtual boundaries in intra tile columns";
+    let frame = &assemble(&bounded)[0];
+    let batch = VvcOutputOrder::default().observe(frame, ()).unwrap();
+    assert!(matches!(
+        DecodeSupport::default().advance(frame, &batch),
+        Err(DecodeError::Unsupported(r)) if r == reason
+    ));
+    for mut decoder in [Decoder::default(), Decoder::with_block_maps(4 * BUDGET)] {
+        assert!(matches!(decoder.decode(frame), Err(DecodeError::Unsupported(r)) if r == reason));
     }
 }
 

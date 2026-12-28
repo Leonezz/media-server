@@ -114,8 +114,9 @@ pub(super) enum FilterPlan {
     // list. The picture-wide filter and temporal export need both.
     Rebind([usize; 2]),
     Separate,
-    // Full-height independent intra columns with no §8.8 stages.
-    UnfilteredColumns,
+    // Full-height independent columns with no DBF, SAO or ALF.
+    // Only the §8.8.2.2 inverse map can be active.
+    DirectColumns,
     Strips,
     Columns(ColumnLimits),
 }
@@ -124,7 +125,7 @@ impl FilterPlan {
     pub(super) fn separate(self) -> bool {
         matches!(
             self,
-            Self::Separate | Self::UnfilteredColumns | Self::Strips | Self::Columns(_)
+            Self::Separate | Self::DirectColumns | Self::Strips | Self::Columns(_)
         )
     }
 }
@@ -412,7 +413,7 @@ pub(super) fn within_intra_column_work_limit(
     const MAX_PASSES: usize = 30;
     matches!(
         plan,
-        FilterPlan::Columns(ColumnLimits::Intra { .. }) | FilterPlan::UnfilteredColumns
+        FilterPlan::Columns(ColumnLimits::Intra { .. }) | FilterPlan::DirectColumns
     ) && (1..=MAX_WIDTH).contains(&width)
         && (1..=MAX_HEIGHT).contains(&height)
         && (2..=MAX_PASSES).contains(&columns)
@@ -781,7 +782,7 @@ mod tests {
         });
         assert!(within_intra_column_work_limit(plan, uhd, 30));
         assert!(within_intra_column_work_limit(
-            FilterPlan::UnfilteredColumns,
+            FilterPlan::DirectColumns,
             uhd,
             30
         ));
@@ -814,7 +815,7 @@ mod tests {
         ] {
             assert!(!within_intra_column_work_limit(plan, size, passes));
             assert!(!within_intra_column_work_limit(
-                FilterPlan::UnfilteredColumns,
+                FilterPlan::DirectColumns,
                 size,
                 passes
             ));
