@@ -232,6 +232,12 @@ pub enum RtpError {
     #[error("unsupported VVC RTP configuration: {0}")]
     VvcConfiguration(&'static str),
     #[cfg(feature = "codecs")]
+    #[error("inconsistent or out-of-range VVC RTP presentation timestamp")]
+    VvcPresentationTime,
+    #[cfg(feature = "codecs")]
+    #[error("waiting for a random access picture after a VVC RTP clock discontinuity")]
+    VvcClockNeedsRefresh,
+    #[cfg(feature = "codecs")]
     #[context]
     #[error("AV1 RTP sequence failed")]
     Av1SequenceFailed,
@@ -429,6 +435,10 @@ impl Diagnostic for RtpError {
             }
             #[cfg(feature = "codecs")]
             Self::VvcConfiguration(feature) => reason!("rtp.vvc_configuration", feature),
+            #[cfg(feature = "codecs")]
+            Self::VvcPresentationTime => reason!("rtp.vvc_presentation_time"),
+            #[cfg(feature = "codecs")]
+            Self::VvcClockNeedsRefresh => reason!("rtp.vvc_clock_needs_refresh"),
             #[cfg(feature = "codecs")]
             Self::Av1SequenceFailed(ref e) => e.diagnostic_or("rtp.av1_sequence"),
             #[cfg(feature = "codecs")]

@@ -1640,6 +1640,7 @@ fn selected_temporal_ceiling_rejects_real_fu_without_consuming_the_next_sequence
     let mut sender = spec.packetizer(7, MTU).unwrap();
     let mut rx = receiver(&spec);
     let mut expected_seq = None;
+    let mut accepted = Vec::new();
     for (i, index) in [0, 1, 3, 0].into_iter().enumerate() {
         let timestamp = i as u64 * 33_333_333;
         if index == 3 {
@@ -1663,24 +1664,25 @@ fn selected_temporal_ceiling_rejects_real_fu_without_consuming_the_next_sequence
                 .sequence_number
                 .wrapping_add(1),
         );
-        let mut seen = 0;
         for packet in packets {
             let out = rx.push_rtp(Instant::now(), packet).unwrap();
             assert!(out.rejected_packets.is_empty());
-            for frame in out.frames {
-                if let MediaFrame::Video {
-                    payload: VideoFrameUnit::Vvc { unit },
-                    ..
-                } = frame.frame
-                {
-                    assert_eq!(unit.operating_point().highest_tid(), 3);
-                    assert_eq!(unit.temporal_id(), source[index].temporal_id());
-                    seen += 1;
-                }
-            }
+            accepted.extend(out.frames);
         }
-        assert_eq!(seen, 1);
     }
+    accepted.extend(rx.finish().frames);
+    let tids = accepted.into_iter().filter_map(|frame| {
+        let MediaFrame::Video {
+            payload: VideoFrameUnit::Vvc { unit },
+            ..
+        } = frame.frame
+        else {
+            return None;
+        };
+        assert_eq!(unit.operating_point().highest_tid(), 3);
+        Some(unit.temporal_id())
+    });
+    assert!(tids.eq([0, 3, 0]));
 
     // A peer ignoring the declaration can still send a valid high-TID FU
     // train. Only the complete rejected picture must fail, then IDR recovers.
@@ -1696,6 +1698,7 @@ fn selected_temporal_ceiling_rejects_real_fu_without_consuming_the_next_sequence
                 ..Default::default()
             }))
         };
+        let mut accepted = Vec::new();
         for (i, index) in [0, 3, 0].into_iter().enumerate() {
             let packets = packetize(&mut unbound, &source[index], i as u64 * 33_333_333);
             if index == 3 {
@@ -1720,9 +1723,17 @@ fn selected_temporal_ceiling_rejects_real_fu_without_consuming_the_next_sequence
                 ));
             } else {
                 assert!(rejected.is_empty());
-                assert!(frames.iter().any(|f| f.frame.is_video_key_frame()));
+                accepted.extend(frames);
             }
         }
+        accepted.extend(rx.finish().frames);
+        assert_eq!(
+            accepted
+                .iter()
+                .filter(|f| f.frame.is_video_key_frame())
+                .count(),
+            2
+        );
     }
 }
 
@@ -2379,4 +2390,294 @@ fn sdp_parameter_sets_can_bootstrap_an_idr_with_in_band_aps() {
         assert_eq!(recovered[0].get_presentation_timestamp_ns(), 66_666_666);
         assert_eq!(recovered[1].get_presentation_timestamp_ns(), 66_666_666);
     }
+}
+#[test]
+fn reordered_vvc_uses_access_unit_order_and_keeps_the_wrapped_rtp_sampling_clock() {
+    let source = assemble(VVENC_B);
+    let spec = declared_track(&RtpVvcFmtp::default());
+    let mut tx = spec.packetizer(7, MTU).unwrap();
+    let mut rx = receiver(&spec);
+    rx.enable_packet_lineage();
+    let now = Instant::now();
+    let base = u32::MAX - 12_000;
+    let origin = 5_000_000_000;
+    rx.set_timestamp_offset_ns(origin);
+    let depth = source[0]
+        .config()
+        .sequence()
+        .dpb_for_tid(5)
+        .unwrap()
+        .dpb_max_num_reorder_pics as usize;
+    assert_eq!(depth, 5);
+    let mut got = Vec::new();
+    let mut expected = Vec::new();
+    for (i, unit) in source.iter().cycle().take(24).enumerate() {
+        let poc = u32::from(unit.picture_header().ph_pic_order_cnt_lsb);
+        // Independent variable-rate presentation instants in 90 kHz ticks.
+        let rank = (i / source.len()) as u32 * 13 + poc;
+        let ticks = rank * 3_000 + rank * rank;
+        let ts = base.wrapping_add(ticks);
+        expected.push((poc, ts, ticks));
+        for mut packet in packetize(&mut tx, unit, 0) {
+            packet.header.timestamp = ts;
+            let out = rx.push_rtp(now, packet).unwrap();
+            assert!(out.rejected_packets.is_empty());
+            got.extend(
+                out.frames
+                    .into_iter()
+                    .filter(|x| matches!(x.frame, MediaFrame::Video { .. })),
+            );
+        }
+        assert_eq!(got.len(), if i < depth { 0 } else { i + 1 });
+        assert!(!rx.has_pending_batch());
+        if i < depth {
+            let mut pending = Vec::new();
+            rx.visit_pending_packet_timestamps(|t| pending.push(t));
+            assert!(expected.iter().all(|(_, t, _)| pending.contains(t)));
+        }
+    }
+    assert!(rx.finish().frames.is_empty());
+    let mut last_dts = None;
+    let delay = expected[..=depth].iter().map(|(_, _, t)| *t).max().unwrap();
+    for (i, (f, (poc, ts, t))) in got.iter().zip(expected).enumerate() {
+        let MediaFrame::Video {
+            payload: VideoFrameUnit::Vvc { unit },
+            ..
+        } = &f.frame
+        else {
+            panic!()
+        };
+        assert_eq!(u32::from(unit.picture_header().ph_pic_order_cnt_lsb), poc);
+        assert_eq!((f.rtp_timestamp, f.packet_timestamp), (Some(ts), Some(ts)));
+        let pts = f.frame.get_presentation_timestamp_ns();
+        let dts = f.frame.get_decode_timestamp_ns();
+        assert_eq!(pts, origin + u64::from(t + delay) * 1_000_000_000 / 90_000);
+        assert!(last_dts.is_none_or(|d| d < dts) && dts <= pts, "AU {i}");
+        if i == 0 {
+            assert_eq!(dts, origin);
+        }
+        last_dts = Some(dts);
+    }
+}
+
+#[test]
+fn a_short_reordered_vvc_prefix_drains_once_on_bye_or_eof() {
+    let source = assemble(VVENC_B);
+    let spec = declared_track(&RtpVvcFmtp::default());
+    for send_bye in [true, false] {
+        let mut tx = spec.packetizer(7, MTU).unwrap();
+        let mut rx = receiver(&spec);
+        let mut header = false;
+        for (i, unit) in source[..3].iter().enumerate() {
+            for mut packet in packetize(&mut tx, unit, 0) {
+                packet.header.timestamp = [21_000, 9_000, 3_000][i];
+                let out = rx.push_rtp(Instant::now(), packet).unwrap();
+                assert!(out.rejected_packets.is_empty());
+                for f in out.frames {
+                    assert!(f.frame.is_sequence_header());
+                    header = true;
+                }
+            }
+            assert!(header);
+        }
+        assert!(rx.on_rtcp_bye(Instant::now(), &bye(8)).is_none());
+        let out = if send_bye {
+            rx.on_rtcp_bye(Instant::now(), &bye(7)).unwrap()
+        } else {
+            rx.finish()
+        };
+        assert!(!out.more);
+        assert_eq!(
+            out.frames
+                .iter()
+                .map(|x| (
+                    x.rtp_timestamp.unwrap(),
+                    x.frame.get_decode_timestamp_ns(),
+                    x.frame.get_presentation_timestamp_ns()
+                ))
+                .collect::<Vec<_>>(),
+            [
+                (21_000, 0, 400_000_000),
+                (9_000, 66_666_666, 266_666_666),
+                (3_000, 200_000_000, 200_000_000)
+            ]
+        );
+        assert!(rx.finish().frames.is_empty());
+    }
+}
+#[test]
+fn vvc_bad_clock_preserves_only_the_decodable_prefix_and_waits_for_refresh() {
+    let source = assemble(VVENC_B);
+    let spec = declared_track(&RtpVvcFmtp::default());
+    for (origin, bad) in [
+        (0, 21_000_u32),
+        (0, 21_000 + (1 << 31)),
+        (u64::MAX - 1000, 22_000),
+    ] {
+        let mut tx = spec.packetizer(7, MTU).unwrap();
+        let mut rx = receiver(&spec);
+        rx.set_timestamp_offset_ns(origin);
+        let mut pictures = Vec::new();
+        let mut invalid = Vec::new();
+        for (i, ts) in [(0, 21_000), (1, bad), (2, 31_000), (0, 100_000)] {
+            for mut packet in packetize(&mut tx, &source[i], 0) {
+                packet.header.timestamp = ts;
+                let out = rx.push_rtp(Instant::now(), packet).unwrap();
+                invalid.extend(out.rejected_packets.into_iter().map(|(_, error)| error));
+                pictures.extend(
+                    out.frames
+                        .into_iter()
+                        .filter(|x| !x.frame.is_sequence_header()),
+                );
+            }
+        }
+        assert_eq!(pictures.len(), 1);
+        assert_eq!(pictures[0].rtp_timestamp, Some(21_000));
+        assert_eq!(pictures[0].frame.get_presentation_timestamp_ns(), origin);
+        assert_eq!(invalid.len(), if origin == 0 { 2 } else { 3 });
+        assert!(matches!(invalid[0], RtpError::VvcPresentationTime));
+        assert!(matches!(invalid[1], RtpError::VvcClockNeedsRefresh));
+        if origin != 0 {
+            assert!(matches!(invalid[2], RtpError::VvcPresentationTime));
+        }
+        let tail = rx.finish().frames;
+        if origin == 0 {
+            assert_eq!(tail.len(), 1);
+            assert_eq!(tail[0].rtp_timestamp, Some(100_000));
+            assert!(tail[0].frame.get_decode_timestamp_ns() > origin);
+            assert!(tail[0].frame.is_video_key_frame());
+        } else {
+            assert!(tail.is_empty());
+        }
+        assert!(rx.finish().frames.is_empty());
+    }
+}
+
+#[test]
+fn vvc_sampling_instant_cannot_overtake_more_than_the_active_sps_bound() {
+    let source = assemble(VVENC_B);
+    let spec = declared_track(&RtpVvcFmtp::default());
+    let mut tx = spec.packetizer(7, MTU).unwrap();
+    let mut rx = receiver(&spec);
+    let mut pictures = 0;
+    let mut invalid = 0;
+    for (unit, ts) in source
+        .iter()
+        .zip([21_000, 9_000, 3_000, 0, 6_000, 15_000, u32::MAX - 2999])
+    {
+        for mut packet in packetize(&mut tx, unit, 0) {
+            packet.header.timestamp = ts;
+            let out = rx.push_rtp(Instant::now(), packet).unwrap();
+            invalid += out.rejected_packets.len();
+            pictures += out
+                .frames
+                .iter()
+                .filter(|f| !f.frame.is_sequence_header())
+                .count();
+        }
+    }
+    assert_eq!((pictures, invalid), (6, 1));
+    assert!(rx.finish().frames.is_empty());
+}
+#[test]
+fn vvc_reorder_clock_runs_after_don_and_keeps_each_fu_source() {
+    let source = assemble(VVENC_B);
+    let mode = VvcSendMode::slice_first(1 << 16).unwrap();
+    let params = RtpVvcFmtp::from_config(source[0].config(), mode).unwrap();
+    let spec = declared_track(&params);
+    let mut tx = spec.packetizer(7, MTU).unwrap();
+    let mut rx = receiver(&spec);
+    rx.enable_packet_lineage();
+    let mut received = Vec::new();
+    let mut sequences = std::collections::BTreeMap::new();
+    for unit in &source {
+        let ts = u32::from(unit.picture_header().ph_pic_order_cnt_lsb) * 3000;
+        for mut packet in packetize(&mut tx, unit, 0) {
+            packet.header.timestamp = ts;
+            sequences.insert(packet.header.sequence_number, ts);
+            let out = rx.push_rtp(Instant::now(), packet).unwrap();
+            assert!(out.rejected_packets.is_empty());
+            received.extend(out.frames);
+        }
+    }
+    loop {
+        let out = rx.finish();
+        assert!(out.rejected_packets.is_empty());
+        received.extend(out.frames);
+        if !out.more {
+            break;
+        }
+    }
+    let mut previous = None;
+    let mut pocs = Vec::new();
+    for frame in received {
+        if let MediaFrame::Video {
+            payload: VideoFrameUnit::Vvc { unit },
+            ..
+        } = &frame.frame
+        {
+            let poc = unit.picture_header().ph_pic_order_cnt_lsb;
+            let ts = u32::from(poc) * 3000;
+            assert_eq!(frame.rtp_timestamp, Some(ts));
+            assert_eq!(frame.packet_timestamp, Some(ts));
+            let lineage = frame.packet_sequences.as_deref().unwrap();
+            assert!(!lineage.is_empty() && lineage.iter().all(|s| sequences[s] == ts));
+            let dts = frame.frame.get_decode_timestamp_ns();
+            let pts = frame.frame.get_presentation_timestamp_ns();
+            assert!(previous.is_none_or(|v| v < dts) && dts <= pts);
+            assert_eq!(pts, u64::from(ts + 21_000) * 1_000_000_000 / 90_000);
+            previous = Some(dts);
+            pocs.push(poc);
+        }
+    }
+    assert_eq!(pocs, [7, 3, 1, 0, 2, 5, 4, 6, 11, 9, 8, 10]);
+}
+#[test]
+fn vvc_source_switch_drains_complete_preroll_before_the_new_transport() {
+    let source = assemble(VVENC_B);
+    let spec = declared_track(&RtpVvcFmtp::default());
+    let mut tx = spec.packetizer(7, MTU).unwrap();
+    let mut next = spec.packetizer(8, MTU).unwrap();
+    let mut rx = receiver(&spec);
+    rx.enable_packet_lineage();
+    let now = Instant::now();
+    for (idx, ts) in [(0, 21000), (1, 9000)] {
+        for mut packet in packetize(&mut tx, &source[idx], 0) {
+            packet.header.timestamp = ts;
+            let out = rx.push_rtp(now, packet).unwrap();
+            assert!(out.frames.iter().all(|f| f.frame.is_sequence_header()));
+        }
+    }
+    let mut newer = packetize(&mut next, &source[0], 0).into_iter();
+    let out = rx.push_rtp(now, newer.next().unwrap()).unwrap();
+    assert_eq!(out.accepted_ssrc, Some(8));
+    assert_eq!(out.draining_ssrc, Some(7));
+    assert_eq!(
+        out.frames
+            .iter()
+            .map(|f| f.packet_timestamp)
+            .collect::<Vec<_>>(),
+        [Some(21000), Some(9000)]
+    );
+    assert!(out.more);
+    let previous = out
+        .frames
+        .iter()
+        .map(|f| f.frame.get_presentation_timestamp_ns())
+        .max()
+        .unwrap();
+    let mut got = rx.poll_watchdog(now).unwrap().frames;
+    for packet in newer {
+        let out = rx.push_rtp(now, packet).unwrap();
+        assert_eq!(out.draining_ssrc, None);
+        got.extend(out.frames);
+    }
+    got.extend(rx.finish().frames);
+    let videos: Vec<_> = got
+        .iter()
+        .filter(|f| !f.frame.is_sequence_header())
+        .collect();
+    assert_eq!(videos.len(), 1);
+    assert!(videos[0].frame.is_video_key_frame());
+    assert!(videos[0].frame.get_decode_timestamp_ns() > previous);
 }

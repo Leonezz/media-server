@@ -508,3 +508,137 @@ async fn vvc_temporal_playback_releases_unannounced_tracks_that_turn_out_to_be_a
     s.unwrap();
     r.unwrap();
 }
+
+// A full RTSP RECORD -> publication -> PLAY hop on either side of a TS
+// recorder. In each GOP seven RADLs precede the IDR in presentation order.
+#[tokio::test]
+async fn rtsp_reordered_vvc_records_two_complete_gops_in_decode_order() {
+    use rtsp_client::engine::RtspTransportPreference;
+    for transport in [
+        RtspTransportPreference::TcpInterleaved,
+        RtspTransportPreference::UdpUnicast,
+    ] {
+        rtsp_record_reordered(transport).await;
+    }
+}
+
+async fn rtsp_record_reordered(transport: rtsp_client::engine::RtspTransportPreference) {
+    use rtsp_client::client::{RtspClient, RtspClientConfig};
+    use rtsp_client::engine::RtspClientEngineConfig;
+    use rtsp_server::server::RtspServer;
+
+    let fixture = Fixture::vvenc();
+    let mut center = StreamCenter::new();
+    let handle = center.handle();
+    let stop = CancellationToken::new();
+    let listener = tokio::net::TcpListener::bind((Ipv4Addr::LOCALHOST, 0))
+        .await
+        .unwrap();
+    let addr = listener.local_addr().unwrap();
+    let srv = RtspServer::new(
+        listener,
+        handle.clone(),
+        AdmissionService::local_development(),
+    );
+    let clients = async {
+        let url = format!("rtsp://{addr}/live/vvc-ts");
+        let (tx, mut upload) = mpsc::channel(32);
+        let (sink, mut rx) = mpsc::channel(64);
+        let (ctl, mut ctrl) = mpsc::channel(1);
+        let client = || {
+            RtspClient::new(RtspClientConfig {
+                engine: RtspClientEngineConfig {
+                    transport,
+                    ..Default::default()
+                },
+                ..Default::default()
+            })
+        };
+        let push = async { client().push(&url, &mut upload, None).await.unwrap() };
+        let pull = async {
+            let id = StreamIdentifier::new("live".into(), "vvc-ts".into()).unwrap();
+            // Keep the first GOP in the receiver's reorder window until
+            // DESCRIBE and PLAY see the initial declaration.
+            while !handle
+                .describe(&id)
+                .await
+                .is_ok_and(|d| d.video_config.is_some())
+            {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+            let mut sink = TokioMpscMediaSink::new(sink);
+            client()
+                .pull(&url, &mut sink, Some(&mut ctrl))
+                .await
+                .unwrap()
+        };
+        let record = async {
+            let n = 2 * fixture.pictures.len();
+            let mut frames = fixture.frames().take(1 + n);
+            for f in frames.by_ref().take(2) {
+                tx.send(f).await.unwrap();
+            }
+            wait_for_players(&handle, "vvc-ts", 1).await;
+            for f in frames {
+                tx.send(f).await.unwrap();
+            }
+            let mut mux = MpegTsMuxer::new(Default::default()).unwrap();
+            let mut bytes = BytesMut::new();
+            let mut last = None;
+            let mut anchor = None;
+            let mut count = 0;
+            while count < n {
+                let frame = rx.recv().await.unwrap();
+                mux.push_frame(&frame, &mut bytes).unwrap();
+                if let MediaFrame::VideoConfig { config, .. } = &frame {
+                    fixture.check_config(config);
+                    continue;
+                }
+                let MediaFrame::Video {
+                    payload: VideoFrameUnit::Vvc { unit },
+                    ..
+                } = &frame
+                else {
+                    panic!()
+                };
+                let expected = &fixture.pictures[count % fixture.pictures.len()];
+                let vcl = |(n, _): &&(codec_vvc::VvcNalUnit, ())| n.header().nal_unit_type.is_vcl();
+                assert!(
+                    unit.units()
+                        .iter()
+                        .filter(vcl)
+                        .eq(expected.units().iter().filter(vcl)),
+                    "AU {count}"
+                );
+                let dts = frame.get_decode_timestamp_ns();
+                let pts = frame.get_presentation_timestamp_ns();
+                assert!(last.is_none_or(|prev| prev < dts) && dts <= pts);
+                last = Some(dts);
+                let rank = (count / fixture.poc.len() * (fixture.poc.len() + 1)) as u64
+                    + fixture.poc[count % fixture.poc.len()];
+                let offset = i128::from(pts) - i128::from(rank) * 1_000_000_000 / 30;
+                assert!(
+                    offset.abs_diff(*anchor.get_or_insert(offset)) <= 1,
+                    "AU {count}: {pts}"
+                );
+                count += 1;
+            }
+            assert!(!bytes.is_empty());
+            ctl.send(ClientControl::Stop).await.unwrap();
+            drop(tx);
+        };
+        tokio::join!(Box::pin(push), Box::pin(pull), record);
+        stop.cancel();
+    };
+    timeout(Duration::from_secs(20), async {
+        let (center, server, ()) = tokio::join!(
+            center.run_until(stop.cancelled()),
+            srv.run_until(stop.clone()),
+            Box::pin(clients)
+        );
+        center.unwrap();
+        server.unwrap();
+    })
+    .await
+    .unwrap();
+}

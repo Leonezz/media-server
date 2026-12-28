@@ -347,15 +347,7 @@ impl Sequence {
 // The assembler already applied §8.1.1, including inherited declarations,
 // external choices and the stronger restrictions of opi_htid_plus1 == 0.
 fn limits(sps: &VvcSequenceHeader, htid_plus1: u8) -> VvcCodecResult<Limits> {
-    let max = sps.prefix.sps_max_sublayers_minus1;
-    let htid = htid_plus1.saturating_sub(1);
-    let index = if sps.sps_sublayer_dpb_params_flag == Some(true) {
-        usize::from(htid.min(max))
-    } else {
-        0
-    };
-    sps.dpb_parameters
-        .get(index)
+    sps.dpb_for_tid(htid_plus1.saturating_sub(1))
         .map(Limits::from)
         .ok_or_else(|| VvcCodecError::picture("missing DPB parameters"))
 }

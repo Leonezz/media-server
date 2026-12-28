@@ -503,6 +503,17 @@ pub struct VvcSequenceHeader {
 }
 
 impl VvcSequenceHeader {
+    /// §7.4.5 and Annex C.1. In a single-layer OLS, an omitted lower
+    /// sublayer inherits the highest sublayer's DPB parameters.
+    pub fn dpb_for_tid(&self, highest_tid: u8) -> Option<&VvcDpbParameters> {
+        let index = if self.sps_sublayer_dpb_params_flag == Some(true) {
+            usize::from(highest_tid.min(self.prefix.sps_max_sublayers_minus1))
+        } else {
+            0
+        };
+        self.dpb_parameters.get(index)
+    }
+
     pub fn virtual_boundaries_present(&self) -> bool {
         !self.sps_virtual_boundary_pos_x_minus1.is_empty()
             || !self.sps_virtual_boundary_pos_y_minus1.is_empty()
