@@ -618,3 +618,99 @@ fn allowing_isp_without_using_it_still_walks_oversized_intra_cus() {
         "cbf02fc7ef7ece8a373564edff0b84edcc0793695ee3bc6563065e52106b3616"
     );
 }
+
+#[test]
+fn retained_isp_block_supplies_the_next_vertical_seam() {
+    // 384x2648 with 65 ISP CUs. At x=320, losing the previous
+    // column's vertical split changes five luma samples.
+    let bytes = include_bytes!("../../../vtm-wpp-slices-rolling-isp-joint-tall.vvc");
+    let pictures = alongside(bytes, 2 * BUDGET);
+    let pic = &pictures[0];
+    assert_eq!(
+        native_sha256(pic),
+        "858d250ad5adfea233d936a00266341ff76831b04b8a61eb2f756d611992ed3d"
+    );
+    let map = pic.block_map().unwrap();
+    assert_eq!(map.units().len(), 523);
+    let p = map.at(319, 2628).unwrap();
+    assert_eq!(
+        (p.rect.x, p.rect.width, p.rect.height, p.slice_index, p.qp_y),
+        (312, 8, 4, 4, 28)
+    );
+    assert!(std::ptr::eq(p, map.at(312, 2631).unwrap()));
+    assert_eq!(pic.rows(0).nth(2628).unwrap()[318], 398);
+    check_termination(
+        bytes,
+        0,
+        4685,
+        "VVC slice 5, CABAC subset 40 at slice data RBSP byte 546, local CTU row 40",
+        "byte_alignment_bit_equal_to_zero",
+    );
+}
+
+#[test]
+fn dual_tree_isp_uses_the_actual_luma_splits_at_2160_lines() {
+    // MaxTbSizeY 32, CTU 128. VTM reports 73 ISP blocks, including
+    // a 4x8 luma block and horizontal splits along the last CTU row.
+    let bytes = include_bytes!("../../../vtm-wpp-slices-rolling-isp-dual-2160.vvc");
+    let pictures = alongside(bytes, 4 * BUDGET);
+    let pic = &pictures[0];
+    assert_eq!(
+        native_sha256(pic),
+        "c0b92bcf7ff615a8b020be4ff61f7ea1b904e7d53de33268ab1a3c40be77c4f6"
+    );
+    let map = pic.block_map().unwrap();
+    assert_eq!(map.units().len(), 778);
+    let split = map.at(20, 2144).unwrap();
+    assert_eq!(
+        (split.rect.width, split.rect.height, split.ctu_address),
+        (4, 8, 128)
+    );
+    assert_eq!(pic.rows(0).nth(2139).unwrap()[8], 502);
+    assert_eq!(pic.rows(0).nth(2144).unwrap()[759], 462);
+    // Three emulation-prevention bytes precede this row.
+    check_termination(
+        bytes,
+        0,
+        9500,
+        "VVC slice 7, CABAC subset 15 at slice data RBSP byte 846, local CTU row 15",
+        "byte_alignment_bit_equal_to_zero",
+    );
+}
+
+#[test]
+fn isp_storage_is_bounded_even_when_no_split_is_used() {
+    let unused = include_bytes!("../../../vtm-wpp-slices-rolling-isp-unused-tall.vvc");
+    assert!(assemble(unused)[0].config().sequence().sps_isp_enabled_flag);
+    let pictures = alongside(unused, 2 * BUDGET);
+    assert_eq!(
+        native_sha256(&pictures[0]),
+        "8986c7cf31cf41df6310fcd959450da6d7f30783807ca6668211472b343458ea"
+    );
+    let map = pictures[0].block_map().unwrap();
+    assert_eq!(map.units().len(), 282);
+    let first = map.at(0, 0).unwrap();
+    assert_eq!((first.rect.width, first.rect.height), (64, 64));
+
+    // The worst case for two CTU-64 columns costs 65,453 slots
+    // at 3,896 lines and 65,588 at 3,904. The latter stays native.
+    let fit = include_bytes!("../../../vtm-wpp-slices-rolling-isp-limit.vvc");
+    let over = include_bytes!("../../../vtm-wpp-slices-rolling-isp-overflow.vvc");
+    let pictures = alongside(fit, 2 * BUDGET);
+    assert_eq!(
+        native_sha256(&pictures[0]),
+        "b1f157ac32a0bf7299e0fd1393703fceb3070f6f0c3d1c44f4a86003f71bbf17"
+    );
+    let map = pictures[0].block_map().unwrap();
+    assert_eq!(map.units().len(), 632);
+    assert_eq!(map.at(383, 3895).unwrap().ctu_address, 365);
+    let pictures = alongside(over, 2 * BUDGET);
+    assert_eq!(
+        native_sha256(&pictures[0]),
+        "632a02184e9b467117974b145019e750c2467186282aebacd5c38ec5ba788600"
+    );
+    assert_eq!(
+        pictures[0].block_map(),
+        Err(BlockMapError::Unsupported("tile or slice partitions"))
+    );
+}

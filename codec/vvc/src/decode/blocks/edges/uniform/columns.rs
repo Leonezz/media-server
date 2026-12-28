@@ -19,6 +19,7 @@ const _: () = {
     let lookups = 2 * size_of::<Option<u32>>() + 1;
     assert!(record >= ColumnLimits::INTER_CELLS * (size_of::<DeblockMvCell>() + lookups));
     assert!(record >= ColumnLimits::INTRA_CELLS * lookups);
+    assert!(record >= size_of::<(usize, DeblockCu)>());
 };
 
 #[derive(Default)]
@@ -51,8 +52,8 @@ pub(super) struct Window {
 
 impl ProjectedTiles {
     // §§8.8.3.3–5. A transform group must fit both component budgets
-    // before appending its first record. Without ISP the same intra
-    // geometry serves both directions, so build the final grids here.
+    // before appending its first record. Only luma transforms carry
+    // ISP. A joint block still has one unsplit chroma record.
     pub(super) fn push_column(
         &mut self,
         tree: TreeType,
@@ -74,8 +75,19 @@ impl ProjectedTiles {
         let luma = tree != TreeType::DualTreeChroma;
         let chroma = tree != TreeType::DualTreeLuma;
         match window.limits {
-            ColumnLimits::Intra { luma: y, chroma: c } => {
-                if !cu.intra || cu.tb_split.is_some() || cu.num_sb.is_some() {
+            ColumnLimits::Intra {
+                luma: y,
+                chroma: c,
+                isp,
+            } => {
+                if !cu.intra
+                    || cu.num_sb.is_some()
+                    || (cu.tb_split.is_some()
+                        && (!luma
+                            || isp == 0
+                            || cu.tu64.is_some()
+                            || u64::from(cu.w) * u64::from(cu.h) <= u64::from(CELL * CELL)))
+                {
                     return Err(DecodeError::InconsistentPicture);
                 }
                 if (luma && count > y.saturating_sub(window.direct.luma.len()))
@@ -99,7 +111,10 @@ impl ProjectedTiles {
                     window.direct.luma.push(leaf);
                 }
                 if chroma {
-                    window.direct.chroma.push(leaf);
+                    window.direct.chroma.push(DeblockCu {
+                        tb_split: None,
+                        ..leaf
+                    });
                 }
             }
             ColumnLimits::Projected { .. } => {
@@ -233,6 +248,42 @@ fn vertical_luma(mut cu: DeblockCu, completed: u32) -> Result<DeblockCu> {
     Ok(cu)
 }
 
+// Each direct component list is also the input to the next window.
+// Stage only actual split CUs. Validate the complete set before
+// replacing any persistent record with its vertical view.
+fn direct_isp(
+    luma: &mut [DeblockCu],
+    completed: u32,
+    limit: usize,
+) -> Result<Vec<(usize, DeblockCu)>> {
+    if limit == 0 {
+        return Ok(Vec::new());
+    }
+    let split = luma
+        .iter()
+        .enumerate()
+        .filter(|(_, cu)| cu.tb_split.is_some());
+    let count = split.clone().count();
+    if count > limit {
+        return Err(DecodeError::Limit);
+    }
+    let mut originals = Vec::with_capacity(count);
+    for (index, &cu) in split {
+        originals.push((index, vertical_luma(cu, completed)?));
+    }
+    for (index, cu) in &mut originals {
+        std::mem::swap(&mut luma[*index], cu);
+    }
+    Ok(originals)
+}
+
+fn horizontal_luma(cu: DeblockCu) -> DeblockCu {
+    DeblockCu {
+        tb_split: cu.tb_split.filter(|s| !s.vertical),
+        ..cu
+    }
+}
+
 impl TileEdges {
     pub(in crate::decode::blocks) fn start_columns(&mut self, limits: ColumnLimits) {
         // The directional projection is mandatory here, including
@@ -242,7 +293,7 @@ impl TileEdges {
         self.above = Vec::new();
         self.needs_filter = true;
         let (raw, direct) = match limits {
-            ColumnLimits::Intra { luma, chroma } => (
+            ColumnLimits::Intra { luma, chroma, .. } => (
                 0,
                 Components {
                     luma: Vec::with_capacity(luma),
@@ -306,8 +357,9 @@ impl TileEdges {
         let completed = if origin == 0 { 0 } else { join };
         let mut rows = vec![0; (self.height / CELL) as usize];
         let mut temporary;
+        let mut originals = Vec::new();
         let (planes, grid, isp) = match window.limits {
-            ColumnLimits::Intra { .. } => {
+            ColumnLimits::Intra { isp, .. } => {
                 let planes = &mut window.direct;
                 if planes.luma.is_empty() || planes.chroma.is_empty() || !records.cus.is_empty() {
                     return Err(DecodeError::InconsistentPicture);
@@ -318,7 +370,8 @@ impl TileEdges {
                     }
                     rows[(cu.y / CELL) as usize] = cu.y;
                 }
-                (planes, None, false)
+                originals = direct_isp(&mut planes.luma, completed, isp)?;
+                (planes, None, !originals.is_empty())
             }
             ColumnLimits::Projected {
                 projected, motion, ..
@@ -369,6 +422,9 @@ impl TileEdges {
             // the full width of a P-side vertical ISP block. The right
             // column waits for the next vertical boundary unless last.
             if isp {
+                for &(index, cu) in &originals {
+                    luma[index] = horizontal_luma(cu);
+                }
                 let source = records
                     .cus
                     .iter()
@@ -376,11 +432,10 @@ impl TileEdges {
                     .filter_map(|(cu, &tree)| (tree != TreeType::DualTreeChroma).then_some(cu));
                 for (dst, &cu) in luma.iter_mut().zip(source) {
                     if cu.tb_split.is_some() {
-                        *dst = DeblockCu {
+                        *dst = horizontal_luma(DeblockCu {
                             x: cu.x - origin,
-                            tb_split: cu.tb_split.filter(|s| !s.vertical),
                             ..cu
-                        };
+                        });
                     }
                 }
             }
@@ -394,6 +449,11 @@ impl TileEdges {
                 &columns,
                 &[],
             );
+        }
+        // The next vertical seam still needs the original P-side
+        // transform width and its coded-block flag.
+        for (index, cu) in originals {
+            luma[index] = cu;
         }
         scratch.luma.width = frame.luma.width;
         scratch.cb.width = frame.cb.width;
@@ -453,12 +513,91 @@ fn copy_columns(
 
 #[cfg(test)]
 mod tests {
-    use oxideav_h266::{deblock::Tu64CbfMap, leaf_cu::LeafCuInfo};
+    use oxideav_h266::{
+        deblock::{TbSplit, Tu64CbfMap},
+        leaf_cu::LeafCuInfo,
+    };
 
     use super::{
         super::{Layout, record},
         *,
     };
+
+    #[test]
+    fn only_valid_isp_records_change_direction_and_a_failed_stage_changes_none() {
+        let split = TbSplit {
+            vertical: true,
+            n_bounds: 1,
+            bounds: [4, 0, 0],
+            y_coded: [false, true, false, false],
+            cb_coded: [false; 4],
+            cr_coded: [false; 4],
+            jc2: [false; 4],
+            luma_only: true,
+        };
+        let left = record(
+            &LeafCuInfo {
+                x0: 56,
+                cb_width: 8,
+                cb_height: 4,
+                ..Default::default()
+            },
+            30,
+            [31, 32, 33],
+            Layout::Split(split),
+        );
+        let right = DeblockCu {
+            x: 64,
+            w: 4,
+            h: 8,
+            tb_split: Some(TbSplit {
+                vertical: false,
+                ..split
+            }),
+            ..left
+        };
+        let mut edges = TileEdges::new(128, 64);
+        edges.start_columns(ColumnLimits::Intra {
+            luma: 2,
+            chroma: 2,
+            isp: 2,
+        });
+        let records = &mut edges.projected;
+        assert!(matches!(
+            records.push_column(TreeType::DualTreeChroma, left, &[]),
+            Err(DecodeError::InconsistentPicture)
+        ));
+        assert!(matches!(
+            records.push_column(TreeType::SingleTree, DeblockCu { w: 4, ..left }, &[]),
+            Err(DecodeError::InconsistentPicture)
+        ));
+        for cu in [left, right] {
+            records.push_column(TreeType::SingleTree, cu, &[]).unwrap();
+        }
+        let direct = &mut records.columns.as_mut().unwrap().direct;
+        assert!(direct.chroma.iter().all(|cu| cu.tb_split.is_none()));
+        let luma = &mut direct.luma;
+        assert!(matches!(direct_isp(luma, 64, 1), Err(DecodeError::Limit)));
+        luma[1].tb_split = Some(TbSplit {
+            luma_only: false,
+            ..split
+        });
+        assert!(matches!(
+            direct_isp(luma, 64, 2),
+            Err(DecodeError::InconsistentPicture)
+        ));
+        assert_eq!(
+            (luma[0].x, luma[0].w, luma[0].tb_split),
+            (56, 8, Some(split))
+        );
+        luma[1] = right;
+        let saved = direct_isp(luma, 64, 2).unwrap();
+        assert_eq!(saved.len(), 2);
+        assert_eq!((luma[0].x, luma[0].w, luma[0].tu_y_coded), (60, 4, true));
+        assert!(luma.iter().all(|cu| cu.tb_split.is_none()));
+        assert_eq!(saved[0].1.tb_split, Some(split));
+        assert_eq!(horizontal_luma(saved[1].1).tb_split, right.tb_split);
+    }
 
     #[test]
     fn either_component_can_stop_a_joint_group_before_it_is_written() {
@@ -484,7 +623,11 @@ mod tests {
         let units = [first.clone(), InterTu { x: 32, ..first }];
         for (luma, chroma) in [(3, 4), (4, 3)] {
             let mut edges = TileEdges::new(128, 64);
-            edges.start_columns(ColumnLimits::Intra { luma, chroma });
+            edges.start_columns(ColumnLimits::Intra {
+                luma,
+                chroma,
+                isp: 0,
+            });
             let records = &mut edges.projected;
             records
                 .push_column(TreeType::SingleTree, leaf, &units)

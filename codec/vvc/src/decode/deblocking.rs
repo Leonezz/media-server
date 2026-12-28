@@ -125,12 +125,13 @@ impl FilterPlan {
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum ColumnLimits {
-    // Intra-only, unsplit directional views. No raw CU or motion copy.
+    // Direct component records. Only actual ISP leaves need both views.
     Intra {
         luma: usize,
         chroma: usize,
+        isp: usize,
     },
-    // Inter needs motion. ISP needs the original split for the second pass.
+    // Inter needs motion. Larger minimum blocks keep their raw records.
     Projected {
         raw: usize,
         projected: usize,
@@ -287,19 +288,19 @@ fn column_limits(
     let grid = u64::from(size.0.div_ceil(4)) * u64::from(size.1.div_ceil(4));
     let grids = grid.div_ceil(per_record as u64);
     let separate = !motion && format == VvcChromaFormat::Yuv420 && min_cb == 4;
-    if separate && !isp {
-        return (raw + grids <= MAX_CUS as u64).then_some(ColumnLimits::Intra {
+    if separate {
+        // §7.3.11.5, equations (53) and (55). An ISP CU must be
+        // larger than the minimum 4x4 transform block. Each original
+        // preserved between the two directions covers at least two
+        // complete luma cells, even on a partial CTU boundary.
+        let splits = if isp { cells / 2 } else { 0 };
+        return (raw + splits + grids <= MAX_CUS as u64).then_some(ColumnLimits::Intra {
             luma: cells as usize,
             chroma: extra as usize,
+            isp: splits as usize,
         });
     }
-    let projected = if separate {
-        raw
-    } else if extra == 0 && !isp {
-        cells
-    } else {
-        2 * cells
-    };
+    let projected = if extra == 0 && !isp { cells } else { 2 * cells };
     (raw + projected + grids <= MAX_CUS as u64).then_some(ColumnLimits::Projected {
         raw: raw as usize,
         projected: projected as usize,
@@ -384,8 +385,10 @@ pub(super) fn within_intra_column_work_limit(
     const MAX_WIDTH: u32 = 3840;
     const MAX_HEIGHT: u32 = 2160;
     const MAX_PASSES: usize = 30;
-    matches!(plan, FilterPlan::Columns(ColumnLimits::Intra { .. }))
-        && (1..=MAX_WIDTH).contains(&width)
+    matches!(
+        plan,
+        FilterPlan::Columns(ColumnLimits::Intra { isp: 0, .. })
+    ) && (1..=MAX_WIDTH).contains(&width)
         && (1..=MAX_HEIGHT).contains(&height)
         && (2..=MAX_PASSES).contains(&columns)
 }
@@ -516,7 +519,8 @@ mod tests {
             fit,
             ColumnLimits::Intra {
                 luma: 40_960,
-                chroma: 20_480
+                chroma: 20_480,
+                isp: 0
             }
         );
         assert!(column_limits((128, 5128), Yuv420, 4, joint).is_none());
@@ -529,7 +533,8 @@ mod tests {
             fit,
             ColumnLimits::Intra {
                 luma: 48_512,
-                chroma: 12_128
+                chroma: 12_128,
+                isp: 0
             }
         );
         assert!(column_limits((256, 3040), Yuv420, 4, dual).is_none());
@@ -539,16 +544,36 @@ mod tests {
             dual: false,
             isp: true,
         };
-        let fit = column_limits((128, 2640), Yuv420, 4, isp).unwrap();
+        let fit = column_limits((128, 3896), Yuv420, 4, isp).unwrap();
         assert_eq!(
             fit,
-            ColumnLimits::Projected {
-                raw: 31_680,
-                projected: 31_680,
-                motion: false
+            ColumnLimits::Intra {
+                luma: 31_168,
+                chroma: 15_584,
+                isp: 15_584
             }
         );
-        assert!(column_limits((128, 2648), Yuv420, 4, isp).is_none());
+        assert!(column_limits((128, 3904), Yuv420, 4, isp).is_none());
+        let dual_isp = Intra {
+            dual: true,
+            isp: true,
+        };
+        let fit = column_limits((256, 2160), Yuv420, 4, dual_isp).unwrap();
+        assert_eq!(
+            fit,
+            ColumnLimits::Intra {
+                luma: 34_560,
+                chroma: 8_640,
+                isp: 17_280
+            }
+        );
+        assert!(!within_intra_column_work_limit(
+            FilterPlan::Columns(fit),
+            (3840, 2160),
+            30
+        ));
+        assert!(column_limits((256, 2208), Yuv420, 4, dual_isp).is_some());
+        assert!(column_limits((256, 2216), Yuv420, 4, dual_isp).is_none());
         assert!(column_limits((128, 9632), Yuv420, 8, isp).is_some());
         assert!(column_limits((128, 9640), Yuv420, 8, isp).is_none());
     }
@@ -632,6 +657,7 @@ mod tests {
         let plan = FilterPlan::Columns(ColumnLimits::Intra {
             luma: 34_560,
             chroma: 8_640,
+            isp: 0,
         });
         assert!(within_intra_column_work_limit(plan, uhd, 30));
         for other in [
