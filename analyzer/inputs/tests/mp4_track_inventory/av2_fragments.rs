@@ -19,6 +19,10 @@ const IVF: &[u8] = include_bytes!("../svt-av2.ivf");
 const STEP: u32 = 40;
 
 fn init() -> Vec<u8> {
+    init_at(1000)
+}
+
+fn init_at(timescale: u32) -> Vec<u8> {
     let mut first = av2_entry(Av02, [&[0, 0][..], &IVF[46..68]].concat());
     let mut second = av2_entry(Au02, vec![0, 0]);
     for entry in [&mut first, &mut second] {
@@ -39,7 +43,7 @@ fn init() -> Vec<u8> {
             HandlerType::Video,
             "Video",
             *b"und",
-            1000,
+            timescale,
             0,
             table,
         )],
@@ -195,6 +199,46 @@ fn check_timeline(s: &AnalysisSession, anchor: u64, cut: bool) -> ExportRange {
     ExportRange {
         start_frame: first.index,
         ..recovered
+    }
+}
+
+#[test]
+fn flat_export_preflights_the_actual_rounded_stts_step_for_the_selected_range() {
+    // At 90 kHz a 5 us step can be zero or one tick depending on origin.
+    // Trimming to the second GOP changes the phase of the conversion.
+    for (scale, steps, valid) in [
+        (1_000_000, &[5, 40_000][..], false),
+        (1_000_000, &[6, 40_000], true),
+        (1_000_000, &[13, 5, 40_000], true),
+        (1_000_000, &[20, 5, 40_000], false),
+        (1_000, &[50_000_000, 40], false),
+    ] {
+        let mut bytes = init_at(scale);
+        let samples: Vec<_> = steps.iter().map(|&step| (&IVF[68..286], step)).collect();
+        append(&mut bytes, 1, 1, Some(0), &samples);
+        let s = Inputs::from_bytes("stepped.mp4", bytes.into(), None).unwrap();
+        let keys: Vec<_> = s
+            .frames
+            .iter()
+            .filter(|f| f.kind == FrameKind::VideoKey)
+            .collect();
+        assert_eq!(keys.len(), steps.len(), "{:?}", s.diagnostics);
+        let range = |start: usize| ExportRange {
+            start_frame: keys[start].index,
+            end_frame: keys.last().unwrap().index,
+            snap_to_gop_idr: false,
+        };
+        assert_eq!(s.export_plan(range(0)).is_ok(), valid, "{steps:?}");
+        assert_eq!(
+            export_sample_bytes(&s, range(0)).is_ok(),
+            valid,
+            "{steps:?}"
+        );
+        assert!(export_sample_bytes(&s, range(0).av2_annex_b(TrackId(0))).is_ok());
+        assert!(export_sample_bytes(&s, range(keys.len() - 1)).is_ok());
+        if keys.len() == 3 {
+            assert!(s.export_plan(range(1)).is_err(), "{steps:?}");
+        }
     }
 }
 

@@ -5,7 +5,7 @@ use super::*;
 use codec_av2::assembly::Av2Output;
 use mp4_adapter::{
     demux::{Av2AnnexBExtractor, SampleInterpreter},
-    mux::Av2RemuxEntry,
+    mux::{Av2RemuxClock, Av2RemuxEntry},
     timeline::index_track_samples,
 };
 use wire_codec::{SyntaxValue, WireInspect};
@@ -373,11 +373,24 @@ fn a_flat_track_cannot_shift_monotonic_samples_to_cover_an_earlier_cts() {
 fn flat_decode_clock_cannot_silently_change_a_zero_composition_offset() {
     let [key, _] = monotonic();
     let mut mux = Mp4Muxer::new(Cursor::new(Vec::new()));
-    mux.write_frame(&configuration(&key)).unwrap();
+    let header = configuration(&key);
+    let mut clock = Av2RemuxClock::default();
+    mux.write_frame(&header).unwrap();
+    clock.push(&header, STEP, STEP).unwrap();
     mux.write_frame(&video(key.clone(), STEP, STEP)).unwrap();
     for time in [0, STEP, STEP + 1, STEP + ns(u64::from(u32::MAX) + 1)] {
+        assert!(Av2RemuxClock::needs_check(STEP, Some(STEP), time, time));
+        assert!(clock.push(&header, time, time).is_err());
         assert!(mux.write_frame(&video(key.clone(), time, time)).is_err());
     }
+    assert!(!Av2RemuxClock::needs_check(
+        STEP,
+        Some(STEP),
+        2 * STEP,
+        STEP
+    ));
+    clock.push(&header, 2 * STEP, 2 * STEP).unwrap();
+    clock.finish().unwrap();
     mux.write_frame(&video(key, 2 * STEP, 2 * STEP)).unwrap();
     assert_eq!(mux.finish().unwrap().video_frames, 2);
 }
@@ -445,11 +458,17 @@ fn flat_ctts_bounds_apply_after_the_final_origin_and_version_are_known() {
     let file = |points: &[(u64, i64)]| {
         let mut data = Cursor::new(Vec::new());
         let mut mux = Mp4Muxer::new(&mut data);
-        mux.write_frame(&configuration(&unit))?;
+        let header = configuration(&unit);
+        let mut clock = Av2RemuxClock::default();
+        mux.write_frame(&header)?;
         for &(dts, pts) in points {
-            mux.write_frame(&video(unit.clone(), ns(dts + 1), ns((pts + 1) as u64)))?;
+            let (dts, pts) = (ns(dts + 1), ns((pts + 1) as u64));
+            clock.push(&header, dts, pts)?;
+            mux.write_frame(&video(unit.clone(), dts, pts))?;
         }
-        mux.finish()?;
+        let written = mux.finish();
+        assert_eq!(clock.finish().is_ok(), written.is_ok(), "{points:?}");
+        written?;
         let movie = init(data.get_ref()).1;
         Ok::<_, Mp4AdapterError>(movie.tracks[0].mdia.minf.stbl.ctts.clone().unwrap().entries)
     };

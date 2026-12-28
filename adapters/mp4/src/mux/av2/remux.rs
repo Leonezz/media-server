@@ -19,12 +19,76 @@ use mp4_formats::boxes::{
 };
 use wire_codec::WireDecode;
 
-use super::{Av2Track, MuxVideoConfig, Plan, Target, projection};
+use super::{Av2FileClock, Av2Track, MuxVideoConfig, Plan, Target, projection};
 use crate::{
     av2,
     errors::{Mp4AdapterError, Mp4AdapterResult},
+    mux::{VIDEO_TIMESCALE, timing},
     track::{DecodedTrackConfig, decode_av2_entry, validate_av2_sample_dimensions},
 };
+
+/// Preflight the stts/ctts tables for a cut without opening a destination.
+/// Callers supply already validated single-output samples in decode order.
+#[derive(Default)]
+pub struct Av2RemuxClock {
+    // Track origin in ns and the previous relative tick.
+    previous: Option<(u64, u64)>,
+    offsets: Av2FileClock,
+}
+
+impl Av2RemuxClock {
+    /// For indexing: can rounding from any eligible origin change validity?
+    /// A cut starts at or before its most recent random access point. If
+    /// no CTS precedes that point, signed ctts bounds suffice for either
+    /// version. A step of at least one full tick stays positive at any phase.
+    pub fn needs_check(
+        latest_start_ns: u64,
+        previous_dts_ns: Option<u64>,
+        dts_ns: u64,
+        pts_ns: u64,
+    ) -> bool {
+        const SECOND: u128 = 1_000_000_000;
+        let scaled = |ns| u128::from(ns) * u128::from(VIDEO_TIMESCALE);
+        pts_ns < latest_start_ns
+            || scaled(pts_ns.abs_diff(dts_ns)) > i32::MAX as u128 * SECOND
+            || previous_dts_ns.is_some_and(|previous| {
+                !(SECOND..=u128::from(u32::MAX) * SECOND)
+                    .contains(&scaled(dts_ns.saturating_sub(previous)))
+            })
+    }
+
+    pub fn push(&mut self, header: &MediaFrame, dts_ns: u64, pts_ns: u64) -> Mp4AdapterResult<()> {
+        let (selected, _) = configuration(header)?;
+        let origin = self.previous.map_or(dts_ns, |p| p.0);
+        let dts = timing::video_decode_tick(origin, dts_ns, self.previous.map(|p| p.1))?;
+        let pts = timing::video_composition_tick(origin, pts_ns);
+        self.offsets = self.offsets.next(
+            dts,
+            pts,
+            selected.syntax().prefix.monotonic_output_order_flag,
+        )?;
+        self.previous = Some((origin, dts));
+        Ok(())
+    }
+
+    /// A negative initial CTS can change the bounds of every offset.
+    pub fn finish(self) -> Mp4AdapterResult<()> {
+        self.offsets.finish()
+    }
+}
+
+fn configuration(header: &MediaFrame) -> Mp4AdapterResult<(&Av2FrameConfig, Option<&str>)> {
+    let MediaFrame::VideoConfig {
+        config, layer_id, ..
+    } = header
+    else {
+        return Err(Mp4AdapterError::Av2ConfigurationMismatch);
+    };
+    let VideoConfig::Av2(selected) = config.as_ref() else {
+        return Err(Mp4AdapterError::Av2ConfigurationMismatch);
+    };
+    Ok((selected, layer_id.as_deref()))
+}
 
 /// A clear AV2 declaration eligible for remux into a self-contained file.
 /// Decode a single complete stsd entry, including its size and FourCC.
@@ -138,15 +202,7 @@ impl Av2RemuxEntry {
         &self,
         header: &'a MediaFrame,
     ) -> Mp4AdapterResult<(&'a Av2FrameConfig, Option<&'a str>)> {
-        let MediaFrame::VideoConfig {
-            config, layer_id, ..
-        } = header
-        else {
-            return Err(Mp4AdapterError::Av2ConfigurationMismatch);
-        };
-        let VideoConfig::Av2(selected) = config.as_ref() else {
-            return Err(Mp4AdapterError::Av2ConfigurationMismatch);
-        };
+        let (selected, layer_id) = configuration(header)?;
         av2::single_layer(selected.sequence())?;
         av2::validate_pixels(self.pixels(), selected)?;
         if selected.multi_frame_is_external() || selected.content_obu().is_some() {
@@ -194,7 +250,7 @@ impl Av2RemuxEntry {
         if actual != self.content.unwrap_or_default() {
             return Err(Mp4AdapterError::Av2ConfigurationMismatch);
         }
-        Ok((selected, layer_id.as_deref()))
+        Ok((selected, layer_id))
     }
 
     pub(super) fn pixels(&self) -> Option<&Av2PixelInformationBox> {

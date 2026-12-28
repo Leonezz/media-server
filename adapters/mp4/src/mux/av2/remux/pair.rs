@@ -20,9 +20,7 @@ use super::{Av2RemuxEntry, projection};
 use crate::{
     av2::{self, Av2PairTimeline, Av2PlaneTime},
     errors::{Mp4AdapterError, Mp4AdapterResult},
-    mux::{
-        MuxVideoConfig, RemuxSample, VIDEO_TIMESCALE, VideoPresentation, av2::Av2FileClock, timing,
-    },
+    mux::{MuxVideoConfig, RemuxSample, VideoPresentation, av2::Av2FileClock, timing},
 };
 
 /// An auxiliary declaration can only be used through a paired remux.
@@ -150,15 +148,7 @@ impl Clock {
             return Err(mismatch());
         }
         let origin_ns = previous.map_or(c.dts_ns, |p| p.origin_ns);
-        let dts = timing::rescale_ns_to_ticks(
-            c.dts_ns.checked_sub(origin_ns).ok_or_else(mismatch)?,
-            VIDEO_TIMESCALE,
-        );
-        if let Some(prev) = previous
-            && (dts <= prev.dts || dts - prev.dts > u64::from(u32::MAX))
-        {
-            return Err(mismatch());
-        }
+        let dts = timing::video_decode_tick(origin_ns, c.dts_ns, previous.map(|p| p.dts))?;
         let next_cts = match previous {
             None => Some(i128::from(c.clock.dts)),
             Some(p) => p.next_cts.filter(|_| c.clock.duration == p.source.duration),
@@ -166,25 +156,18 @@ impl Clock {
         Ok(Self {
             origin_ns,
             dts,
-            pts: Self::project(origin_ns, c.pts_ns),
-            alpha_pts: Self::project(origin_ns, a.pts_ns),
+            pts: timing::video_composition_tick(origin_ns, c.pts_ns),
+            alpha_pts: timing::video_composition_tick(origin_ns, a.pts_ns),
             source: c.clock,
             display: previous.and_then(|p| p.display),
             next_cts,
         })
     }
 
-    fn project(origin_ns: u64, pts_ns: u64) -> i64 {
-        timing::rescale_signed_ns_to_ticks(
-            i128::from(pts_ns) - i128::from(origin_ns),
-            VIDEO_TIMESCALE,
-        )
-    }
-
     fn present(&mut self, sample: Av2PlaneTime<u64>) -> Mp4AdapterResult<()> {
         let point = CompositionPoint {
             source: sample.clock.pts(),
-            output: Self::project(self.origin_ns, sample.pts_ns),
+            output: timing::video_composition_tick(self.origin_ns, sample.pts_ns),
         };
         if self
             .display

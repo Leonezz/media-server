@@ -16,8 +16,8 @@ use media_core::MediaFrame as Encoded;
 use mp4_adapter::{
     demux::Av2AnnexBExtractor,
     mux::{
-        Av2AlphaEntry, Av2PairSample, Av2PairValidator, Av2RemuxEntry, Mp4Muxer, RemuxAudioStart,
-        RemuxSample, VideoClipTiming, VideoPresentation,
+        Av2AlphaEntry, Av2PairSample, Av2PairValidator, Av2RemuxClock, Av2RemuxEntry, Mp4Muxer,
+        RemuxAudioStart, RemuxSample, VideoClipTiming, VideoPresentation,
     },
 };
 
@@ -166,9 +166,10 @@ pub(super) struct TrackIndex {
     samples: SnapshotVec<(FrameId, usize)>,
     invalid: SnapshotVec<FrameId>,
     cuts: SnapshotVec<FrameId>,
-    // A fragment with zero duration can be followed by the same DTS.
-    // Only flat-file export requires a positive non-final stts delta.
-    av2_zero_steps: SnapshotVec<FrameId>,
+    // An AV2 clip must start on a key. Only the first uncertain sample
+    // per GOP is needed to trigger an exact preflight for any such cut.
+    av2_clock_checks: SnapshotVec<FrameId>,
+    av2_unchecked_start: Option<u64>,
     // A long empty edit can exclude thousands of samples. Keep only state
     // changes, including the transition back to a fully visible sample.
     edits: SnapshotVec<(FrameId, EditImpact)>,
@@ -260,13 +261,21 @@ impl TrackIndex {
             {
                 self.cuts.push(frame.id);
             }
-            if frame.codec == crate::codecs::AV2
-                && self
-                    .previous
-                    .as_ref()
-                    .is_some_and(|(dts, _, _)| *dts == r.dts_ns)
-            {
-                self.av2_zero_steps.push(frame.id);
+            if frame.codec == crate::codecs::AV2 {
+                if frame.kind == FrameKind::VideoKey {
+                    self.av2_unchecked_start = Some(r.dts_ns);
+                }
+                if let Some(start) = self.av2_unchecked_start
+                    && Av2RemuxClock::needs_check(
+                        start,
+                        self.previous.as_ref().map(|p| p.0),
+                        r.dts_ns,
+                        r.pts_ns,
+                    )
+                {
+                    self.av2_clock_checks.push(frame.id);
+                    self.av2_unchecked_start = None;
+                }
             }
             self.previous = Some((r.dts_ns, r.discontinuity_sequence, frame.codec.clone()));
         }
@@ -415,6 +424,34 @@ impl TrackIndex {
             )));
         }
         Ok(())
+    }
+
+    fn check_av2_clock(
+        &self,
+        session: &AnalysisSession,
+        first: FrameId,
+        last: FrameId,
+        checkpoint: &mut dyn FnMut() -> AnalyzerResult<()>,
+    ) -> AnalyzerResult<()> {
+        let check = self.av2_clock_checks.partition_point(|&id| id < first);
+        if self.av2_clock_checks.get(check).is_none_or(|&id| id > last) {
+            return Ok(());
+        }
+        let mut clock = Av2RemuxClock::default();
+        let start = self.samples.partition_point(|&(id, _)| id < first);
+        let end = self.samples.partition_point(|&(id, _)| id <= last);
+        for &(id, _) in self.samples.range(start..end) {
+            checkpoint()?;
+            let r = session.mp4_record(id).ok_or_else(missing)?;
+            clock
+                .push(
+                    session.mp4_config(id).ok_or_else(missing)?,
+                    r.dts_ns,
+                    r.pts_ns,
+                )
+                .diagnose(AnalyzerError::Container)?;
+        }
+        clock.finish().diagnose(AnalyzerError::Container)
     }
 
     fn video_timing(
@@ -706,12 +743,8 @@ pub(super) fn plan(
             AnalyzerError::InvalidRange("MP4 sample bytes exceed platform limits".into())
         })?;
         if session.frame(first).ok_or_else(missing)?.codec == crate::codecs::AV2 {
-            let step = entries.av2_zero_steps.partition_point(|&id| id <= first);
-            if let Some(id) = entries.av2_zero_steps.get(step).filter(|&&id| id <= last) {
-                return Err(AnalyzerError::InvalidRange(format!(
-                    "AV2 sample #{} would have a zero decoding time step in the MP4 sample table",
-                    id.0
-                )));
+            if linked.is_none() {
+                entries.check_av2_clock(session, first, last, checkpoint)?;
             }
             check_av2_range(session, track.id, first, last)?;
             config_count += entries.plan_av2(session, first, last, &mut av2, checkpoint)?;

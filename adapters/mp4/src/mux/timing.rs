@@ -10,6 +10,33 @@ use mp4_formats::{
 use super::{VIDEO_TIMESCALE, VideoPresentation};
 use crate::errors::{Mp4AdapterError, Mp4AdapterResult};
 
+/// ISO/IEC 14496-12 §8.6.1.1. Round each timestamp from the same origin.
+/// Every non-final stts step must be positive and fit sample_delta.
+pub(super) fn video_decode_tick(
+    origin_ns: u64,
+    dts_ns: u64,
+    previous: Option<u64>,
+) -> Mp4AdapterResult<u64> {
+    let relative = dts_ns.checked_sub(origin_ns).ok_or_else(|| {
+        Mp4AdapterError::InvalidSampleTable("video DTS precedes the track origin".into())
+    })?;
+    let tick = rescale_ns_to_ticks(relative, VIDEO_TIMESCALE);
+    if let Some(prev) = previous
+        && tick
+            .checked_sub(prev)
+            .is_none_or(|step| step == 0 || step > u64::from(u32::MAX))
+    {
+        return Err(Mp4AdapterError::InvalidSampleTable(format!(
+            "video DTS {tick} is not a positive stts step from {prev} at timescale {VIDEO_TIMESCALE}"
+        )));
+    }
+    Ok(tick)
+}
+
+pub(super) fn video_composition_tick(origin_ns: u64, pts_ns: u64) -> i64 {
+    rescale_signed_ns_to_ticks(i128::from(pts_ns) - i128::from(origin_ns), VIDEO_TIMESCALE)
+}
+
 pub(super) fn video_duration(ns: u64) -> Mp4AdapterResult<Option<u32>> {
     if ns == 0 {
         return Ok(None);
@@ -118,22 +145,12 @@ impl VideoClipTiming {
             // The non-output marker is a sentinel, not a negative CTS.
             return Err(invalid());
         }
-        let dts = rescale_ns_to_ticks(
-            dts_ns.checked_sub(self.first_dts_ns).ok_or_else(invalid)?,
-            VIDEO_TIMESCALE,
-        );
-        let pts = i128::from(rescale_signed_ns_to_ticks(
-            i128::from(pts_ns) - i128::from(self.first_dts_ns),
-            VIDEO_TIMESCALE,
-        ));
-        if let Some((previous, prior)) = self.last {
-            let delta = dts
-                .checked_sub(previous)
-                .and_then(|n| u32::try_from(n).ok())
-                .ok_or_else(invalid)?;
-            if clock.timescale != prior.timescale || delta == 0 {
-                return Err(invalid());
-            }
+        let dts = video_decode_tick(self.first_dts_ns, dts_ns, self.last.map(|p| p.0))?;
+        let pts = i128::from(video_composition_tick(self.first_dts_ns, pts_ns));
+        if let Some((_, prior)) = self.last
+            && clock.timescale != prior.timescale
+        {
+            return Err(invalid());
         }
         self.first = self.first.min(pts);
         self.source_first = self.source_first.min(clock.pts());

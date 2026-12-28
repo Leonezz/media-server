@@ -11,7 +11,7 @@ use super::{
     build_mux_audio_config, encode_video_sample_payload, require_codec,
     timing::{
         AudioEdit, Cadence, SampleTimings, compute_sample_timings, edit_box, presentation_delay,
-        rescale_ns_to_ticks, rescale_signed_ns_to_ticks, rescale_signed_ticks_to_ns,
+        rescale_ns_to_ticks, rescale_signed_ticks_to_ns, video_composition_tick, video_decode_tick,
     },
 };
 use crate::{
@@ -614,28 +614,17 @@ impl<W: Write + Seek> Mp4Muxer<W> {
     ) -> Mp4AdapterResult<()> {
         let dts_ns = info.timestamp.dts();
         let track_start_ns = self.video_first_dts_ns.unwrap_or(dts_ns);
-        let rel_dts_ns = dts_ns.saturating_sub(track_start_ns);
-        let rel_pts_ns = i128::from(info.timestamp.pts()) - i128::from(track_start_ns);
-
-        let mut dts_ticks = rescale_ns_to_ticks(rel_dts_ns, VIDEO_TIMESCALE);
-        let pts_ticks = rescale_signed_ns_to_ticks(rel_pts_ns, VIDEO_TIMESCALE);
-        let av2_clock = if info.codec_id == VideoCodecCommon::AV2 {
-            // §8.6.1.1. Clamping DTS alone could create a nonzero offset
-            // and make the preceding stts delta zero before the last row.
-            if self.video_first_dts_ns.is_some()
-                && dts_ticks
-                    .checked_sub(self.video_last_dts_ticks)
-                    .is_none_or(|step| step == 0 || step > u64::from(u32::MAX))
-            {
-                return Err(Mp4AdapterError::InvalidSampleTable(format!(
-                    "AV2 DTS {dts_ticks} is not a positive stts step from {} at timescale {VIDEO_TIMESCALE}",
-                    self.video_last_dts_ticks
-                )));
-            }
-            self.av2.file_clock(self.av2_clock, dts_ticks, pts_ticks)?
+        let pts_ticks = video_composition_tick(track_start_ns, info.timestamp.pts());
+        let (dts_ticks, av2_clock) = if info.codec_id == VideoCodecCommon::AV2 {
+            let dts = video_decode_tick(
+                track_start_ns,
+                dts_ns,
+                self.video_first_dts_ns.map(|_| self.video_last_dts_ticks),
+            )?;
+            (dts, self.av2.file_clock(self.av2_clock, dts, pts_ticks)?)
         } else {
-            dts_ticks = dts_ticks.max(self.video_last_dts_ticks);
-            self.av2_clock
+            let dts = rescale_ns_to_ticks(dts_ns.saturating_sub(track_start_ns), VIDEO_TIMESCALE);
+            (dts.max(self.video_last_dts_ticks), self.av2_clock)
         };
 
         let size = u32::try_from(payload.len()).map_err(|_| {
