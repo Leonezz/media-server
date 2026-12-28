@@ -11,7 +11,8 @@ use yams_diagnostics::{Diagnostic, log_failure};
 
 mod cluster;
 mod logger;
-mod signal;
+mod service;
+mod shutdown;
 
 /// Resolve RTMP publish and HTTP-FLV playback URLs in a trusted test network.
 #[derive(Parser)]

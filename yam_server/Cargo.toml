@@ -17,7 +17,7 @@ otlp = ["observability/otlp", "http-server/otlp"]
 
 [dependencies]
 yams-diagnostics = { workspace = true, features = ["macros"] }
-tokio = { workspace = true, features = ["net", "rt", "signal", "sync", "time", "macros"] }
+tokio = { workspace = true, features = ["net", "rt", "sync", "time", "macros"] }
 tokio-util = { workspace = true, features = ["rt"] }
 tracing = { workspace = true }
 clap = { workspace = true, features = ["derive"] }

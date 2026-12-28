@@ -18,15 +18,16 @@ from urllib.request import ProxyHandler, Request, build_opener
 BIN = (Path(os.environ.get("CARGO_TARGET_DIR", "target")) / "debug").resolve()
 HTTP = build_opener(ProxyHandler({}))
 FFMPEG = ["ffmpeg", "-nostdin", "-hide_banner", "-loglevel", "error"]
+TERMINATE = signal.SIGTERM if os.name == "posix" else signal.SIGINT
 ENV = {k: v for k, v in os.environ.items()
        if not k.startswith("YAM_") and k.lower() not in ("http_proxy", "ffreport")}
 ENV.update(YAM_ACCESS_MODE="local-development", YAM_RTSP_ENABLE="false",
            YAM_RTMP_ADDRESS="127.0.0.1", YAM_HTTP_ADDRESS="127.0.0.1")
 
 
-def stop(proc):
+def stop(proc, sig=signal.SIGINT):
     if proc.poll() is None:
-        proc.send_signal(signal.SIGINT)
+        proc.send_signal(sig)
         try:
             proc.wait(timeout=8)
         except subprocess.TimeoutExpired:
@@ -62,6 +63,12 @@ def exercise(root, stack):
 
     def ready(proc, pattern):
         return wait_for(pattern, lambda: re.search(pattern, logs[proc].read_text(errors="replace")))
+
+    def shutdown(proc, sig):
+        name = logs.pop(proc).parent.name
+        assert proc.poll() is None, f"{name} exited before {sig.name}"
+        stop(proc, sig)
+        assert proc.returncode == 0, f"{name} exited with {proc.returncode} after {sig.name}"
 
     scheduler = launch("scheduler", [BIN / "yam_scheduler", "--listen", "127.0.0.1:0"])
     address = ready(scheduler, r"YAMS scheduler ready \((127\.0\.0\.1:\d+)\)").group(1)
@@ -143,11 +150,12 @@ def exercise(root, stack):
     stop(replica)
     wait_for("replica removed", lambda: streams() == [row])
 
-    # Losing the agent must withdraw the node without stopping its media.
-    logs.pop(reporter)
-    stop(reporter)
-    assert reporter.returncode == 0
-    wait_for("agent withdrawal", lambda: len(registered()) == 1 and not streams())
+    # The final PUT must finish before exit, without waiting for lease expiry.
+    # Withdrawing this node must not interrupt its media.
+    shutdown(reporter, TERMINATE)
+    assert len(registered()) == 1 and not streams()
+    assert urlsplit(request("publish/resolve", publish)["url"]).port == urlsplit(other).port
+    assert request("playback/resolve", playback, 404)["code"] == "stream_not_found"
     decoded = subprocess.run(FFMPEG + [
         "-i", url, "-map", "0:v:0", "-map", "0:a:0", "-t", "1", "-threads", "1",
         "-f", "framemd5", "-",
@@ -156,14 +164,12 @@ def exercise(root, stack):
     assert set(frames) == {"0", "1"}, "missing decoded video or audio"
     print(f"{target} -> {url}, decoded {frames.count('0')} video and {frames.count('1')} audio frames")
 
-    agent("restarted-agent", http)
+    restarted_agent = agent("restarted-agent", http)
     wait_for("same live publication after agent restart", lambda: streams() == [row])
 
     # A fresh scheduler starts empty. The agents must repopulate it without
     # waiting for another publication or a new local watch.
-    logs.pop(scheduler)
-    stop(scheduler)
-    assert scheduler.returncode == 0
+    shutdown(scheduler, TERMINATE)
     fresh = launch("fresh-scheduler", [BIN / "yam_scheduler", "--listen", address])
     ready(fresh, r"YAMS scheduler ready")
     wait_for("heartbeat recovery", lambda: len(registered()) == 2 and streams() == [row])
@@ -195,13 +201,17 @@ def exercise(root, stack):
     assert request("publish/resolve", publish, 503)["code"] == "no_eligible_node"
 
     # The first agent is still running. Reuse only its management address.
-    new_rtmp, _, _ = start_server("restarted-server", http)
+    new_rtmp, _, new_server = start_server("restarted-server", http)
     wait_for("rediscovery after server restart", registered)
     new_node, = registered()
     assert new_node["instance_id"] != row["instance_id"]
     assert urlsplit(request("publish/resolve", publish)["url"]).port == new_rtmp
     assert not streams()
-    print("Placement, conflict, rotation, recovery, republish, expiry and rediscovery passed")
+    shutdown(restarted_agent, signal.SIGINT)
+    assert not registered()
+    shutdown(new_server, TERMINATE)
+    shutdown(fresh, signal.SIGINT)
+    print("Placement, rotation, graceful shutdown, recovery, republish and expiry passed")
 
 
 if __name__ == "__main__":

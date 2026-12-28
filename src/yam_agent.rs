@@ -4,7 +4,8 @@ use clap::Parser;
 
 mod cluster;
 mod logger;
-mod signal;
+mod service;
+mod shutdown;
 
 /// Report a local YAMS server's media endpoints and live streams to a scheduler.
 #[derive(Parser)]
