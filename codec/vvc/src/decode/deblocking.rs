@@ -5,7 +5,10 @@
 //! It also leaves PH chroma offsets at zero when they should inherit
 //! the signalled luma offsets. The PPS inheritance path handles both.
 use super::{DecodeError, MAX_LUMA_SAMPLES, VvcChromaFormat, VvcConfig};
-use crate::{access::CodedPicture, access::VvcSliceHeader, output::VvcOutputBatch};
+use crate::{
+    access::{CodedPicture, VvcSequenceHeader, VvcSliceHeader, VvcSliceType},
+    output::VvcOutputBatch,
+};
 
 pub(super) type Offsets = [i32; 6];
 
@@ -159,22 +162,41 @@ fn fits_projection((width, height): (u32, u32), format: VvcChromaFormat) -> bool
     cells + chroma <= MAX_CUS as u64
 }
 
+// §§7.3.11.5 and 7.3.11.10. With palette, IBC, BDPCM and ACT off every
+// intra luma or joint leaf needs two mode bins (MIP and transpose,
+// MRL and index, or MPM and planar/remainder) and at least the first
+// luma CBF, even for ISP. A chroma leaf needs its mode and both CBFs.
+//
+// §§7.3.11.5, 7.3.11.7 and 7.4.12.5. Inferred skip flags on 4x4
+// and intra-only leaves still lead to the intra case. Every inter CU
+// signals cu_skip_flag. A non-skip also signals general_merge_flag.
+// On skip the second bin is mmvd_merge_flag or the first merge_idx
+// bin, unless MMVD is off and (58) gives only one candidate.
+pub(super) fn fits_subsets(
+    kind: VvcSliceType,
+    sequence: &VvcSequenceHeader,
+    slices: impl Iterator<Item = (u32, u32)>,
+) -> bool {
+    const MAX_MERGE_CANDIDATES: u8 = 6;
+    let max_merge = MAX_MERGE_CANDIDATES - sequence.sps_six_minus_max_num_merge_cand;
+    let min_bins = match kind {
+        VvcSliceType::I => 3,
+        VvcSliceType::P => 1 + u64::from(sequence.sps_mmvd_enabled_flag || max_merge > 1),
+        VvcSliceType::B => return false,
+    };
+    fits_bin_budget(min_bins, slices)
+}
+
 // §§9.3.2.5 and 9.3.4.3.2–5. Each subset starts with 9 bits and
 // range 510. Every decision shrinks the range by at least 4 (1592).
 // Each renormalization bit restores at most 255 and each bypass bin
 // takes one bit. Before the final terminate bin the range is at least
 // 256. Thus a B-bit subset can contain at most 64 * (B - 8) decision
-// and bypass bins, including the initial credit of 510 - 256.
-//
-// §§7.3.11.5 and 7.3.11.10. In the supported I slices each luma or
-// joint leaf needs two mode bins (MIP and transpose, MRL and index,
-// or MPM and planar/remainder) and at least the first luma CBF, even
-// for ISP. A chroma leaf needs its mode and both chroma CBFs. Count
+// and bypass bins, including the initial credit of 510 - 256. Count
 // all RBSP bits, including alignment and zero words, conservatively.
-pub(super) fn fits_intra_subsets(slices: impl Iterator<Item = (u32, u32)>) -> bool {
-    const MIN_BINS_PER_LEAF: u64 = 3;
+fn fits_bin_budget(min_bins: u64, slices: impl Iterator<Item = (u32, u32)>) -> bool {
     const MAX_BINS_PER_BIT: u64 = 64;
-    let mut remaining = MAX_CUS as u64 * MIN_BINS_PER_LEAF / MAX_BINS_PER_BIT;
+    let mut remaining = MAX_CUS as u64 * min_bins / MAX_BINS_PER_BIT;
     for (bits, subsets) in slices {
         let bits = u64::from(bits);
         let prefix = u64::from(subsets) * u64::from(u8::BITS);
@@ -296,13 +318,17 @@ mod tests {
     }
 
     #[test]
-    fn sparse_intra_budgets_include_every_arithmetic_restart() {
-        let fits = |bits, subsets| fits_intra_subsets([(bits, subsets)].into_iter());
-        // 384 two-byte subsets can spend at most 196608 bins.
-        assert!(fits(384 * 16, 384));
-        assert!(!fits(385 * 16, 385));
-        assert!(fits_intra_subsets([(192 * 16, 192); 2].into_iter()));
-        assert!(!fits_intra_subsets(
+    fn sparse_budgets_include_every_arithmetic_restart() {
+        // Two-byte subsets may spend up to 512 bins each.
+        for (minimum, count) in [(1, 128), (2, 256), (3, 384)] {
+            let fits = |n| fits_bin_budget(minimum, [(n * 16, n)].into_iter());
+            assert!(fits(count));
+            assert!(!fits(count + 1));
+        }
+        let fits = |bits, subsets| fits_bin_budget(3, [(bits, subsets)].into_iter());
+        assert!(fits_bin_budget(3, [(192 * 16, 192); 2].into_iter()));
+        assert!(!fits_bin_budget(
+            3,
             [(192 * 16, 192), (192 * 16 + 8, 192)].into_iter()
         ));
         assert!(!fits(16, 0));

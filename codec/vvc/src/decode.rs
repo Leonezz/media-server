@@ -997,18 +997,19 @@ fn native_slice_tiles<S, T>(au: &CodedPicture<'_, S>, batch: &VvcOutputBatch<T>)
             }
         }
     }
-    // Above the geometric limit a short intra payload may still
+    // Above the geometric limit a short payload may still
     // provably fit. Otherwise only the native final position is visible.
     filter.is_none()
         || deblocking::independent(au)
         || deblocking::within_cu_limit(config)
-        || (first.slice_type() == crate::access::VvcSliceType::I
-            && deblocking::fits_intra_subsets(
-                slices
-                    .iter()
-                    .zip(rectangles)
-                    .map(|(slice, rect)| (slice.unparsed_rbsp_bits, rect.height_in_ctus)),
-            ))
+        || deblocking::fits_subsets(
+            first.slice_type(),
+            config.sequence(),
+            slices
+                .iter()
+                .zip(rectangles)
+                .map(|(slice, rect)| (slice.unparsed_rbsp_bits, rect.height_in_ctus)),
+        )
 }
 
 fn supports_tile_filters<S>(au: &CodedPicture<'_, S>) -> bool {

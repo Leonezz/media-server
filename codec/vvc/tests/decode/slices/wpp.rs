@@ -431,27 +431,71 @@ fn every_wpp_row_counts_towards_the_intra_bin_bound() {
 }
 
 #[test]
-fn skip_pictures_cannot_use_an_intra_leaf_bound() {
-    // VTM 24.0, flat 512x2048. All three pictures have the same
-    // slice lengths, but the P slices may signal only a skip bin.
-    let stream = include_bytes!("../../vtm-wpp-slices-sparse-p.vvc");
-    for au in assemble(stream) {
-        assert!(au.slices().iter().all(|s| s.unparsed_rbsp_bits == 512));
-    }
-    let pictures = alongside(stream, BUDGET * 2);
-    assert_eq!(pictures.len(), 3);
-    for (i, picture) in pictures.iter().enumerate() {
-        assert_eq!(
-            native_sha256(picture),
-            "14a5bc6b7a99b94d2822f9fa2da13e5e0cb0ec869b45ffd3e808ee0434b57e2f"
-        );
-        if i == 0 {
-            assert_eq!(picture.block_map().unwrap().units().len(), 256);
-        } else {
+fn a_skipped_cu_may_have_only_one_coded_bin() {
+    // VTM 24.0, flat 512x2048. D_CABAC and D_SYNTAX confirm that
+    // after cu_skip_flag, one candidate infers merge_idx without
+    // reading it. MMVD signals its flag even when the index is inferred.
+    let single = include_bytes!("../../vtm-wpp-slices-skip-one.vvc");
+    let two = include_bytes!("../../vtm-wpp-slices-skip-two.vvc");
+    let mmvd = include_bytes!("../../vtm-wpp-slices-skip-mmvd.vvc");
+    let wide = include_bytes!("../../vtm-wpp-slices-skip-wide.vvc");
+    let chain = include_bytes!("../../vtm-wpp-slices-sparse-p.vvc");
+    for (stream, candidates, enabled, inter_count) in [
+        (&single[..], 1, false, None),
+        (two, 2, false, Some(256)),
+        (mmvd, 1, true, Some(256)),
+        (wide, 1, false, Some(64)),
+        (chain, 6, false, Some(256)),
+    ] {
+        let frames = assemble(stream);
+        let seq = frames[0].config().sequence();
+        assert_eq!(6 - seq.sps_six_minus_max_num_merge_cand, candidates);
+        assert_eq!(seq.sps_mmvd_enabled_flag, enabled);
+        let pictures = alongside(stream, BUDGET * 2);
+        assert_eq!(pictures.len(), if candidates == 6 { 3 } else { 2 });
+        assert_eq!(pictures[0].block_map().unwrap().units().len(), 256);
+        for (i, picture) in pictures.iter().enumerate() {
             assert_eq!(
-                picture.block_map(),
-                Err(BlockMapError::Unsupported("tile or slice partitions"))
+                native_sha256(picture),
+                "14a5bc6b7a99b94d2822f9fa2da13e5e0cb0ec869b45ffd3e808ee0434b57e2f"
             );
+            if i == 0 {
+                continue;
+            }
+            // Wide uses CTU 128 and only 64 subsets. The other
+            // pictures have 256 subsets at two bytes per subset.
+            let bits: u32 = frames[i]
+                .slices()
+                .iter()
+                .map(|s| s.unparsed_rbsp_bits)
+                .sum();
+            assert_eq!(bits, if inter_count == Some(64) { 1024 } else { 4096 });
+            if let Some(count) = inter_count {
+                let map = picture.block_map().unwrap();
+                assert_eq!(map.units().len(), count);
+                assert!(map.units().iter().all(|cu| cu.skip && cu.merge));
+                assert_motion(picture, (511, 2047), 0, i as i32 - 1, [0, 0]);
+            } else {
+                assert_eq!(
+                    picture.block_map(),
+                    Err(BlockMapError::Unsupported("tile or slice partitions"))
+                );
+            }
         }
     }
+    check_termination(
+        chain,
+        1,
+        792,
+        "VVC slice 0, CABAC subset 0 at slice data RBSP byte 0, local CTU row 0",
+        "byte_alignment_bit_equal_to_zero",
+    );
+    let extra = [&single[..1488], &[1], &single[1488..]].concat();
+    check_bad_tail(
+        single,
+        &extra,
+        1,
+        "VVC slice 7, CABAC end in slice data RBSP byte 63",
+        None,
+    );
 }
