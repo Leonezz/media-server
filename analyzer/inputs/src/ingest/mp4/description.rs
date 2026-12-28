@@ -53,12 +53,13 @@ pub struct Mp4Description {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(super) enum Local {
     IntraVideo,
+    MpegHeaders,
     Eac3(Arc<Eac3Config>),
     Av2(Arc<super::av2::Description>),
 }
 
 impl Mp4Description {
-    /// Valid for local playback without a transport or muxer configuration.
+    /// File analysis without a transport or muxer configuration.
     pub(crate) fn file_only(&self) -> bool {
         self.local.is_some()
     }
@@ -66,7 +67,7 @@ impl Mp4Description {
     pub fn eac3_config(&self) -> Option<&Eac3Config> {
         match self.local.as_ref()? {
             Local::Eac3(config) => Some(config),
-            Local::IntraVideo | Local::Av2(_) => None,
+            Local::IntraVideo | Local::MpegHeaders | Local::Av2(_) => None,
         }
     }
 
@@ -255,15 +256,21 @@ pub(super) fn classify(
         _ if matches!(failure, Some(Mp4AdapterError::NonLocalData { .. })) => Status::NonLocal,
         _ if extent.error.is_some() => Status::Invalid,
         Some(SampleEntry::Encrypted { .. }) => Status::Encrypted,
-        Some(SampleEntry::Unknown { .. } | SampleEntry::Mp4v { .. } | SampleEntry::Vvc { .. }) => {
-            Status::Unsupported
-        }
+        Some(SampleEntry::Unknown { .. } | SampleEntry::Vvc { .. }) => Status::Unsupported,
         // File-only decoders also need every essential transformation.
         _ if matches!(
             failure,
             Some(Mp4AdapterError::UnsupportedEssentialGroup { .. })
         ) =>
         {
+            Status::Unsupported
+        }
+        Some(SampleEntry::Mp4v { visual, .. }) => {
+            if crate::video::mpeg_headers(&codec) && video.get(&codec).is_some() {
+                let result =
+                    check_visual(handler, visual, extent.format).map(|()| Local::MpegHeaders);
+                return (codec, Admission::File(result));
+            }
             Status::Unsupported
         }
         Some(SampleEntry::Eac3 { audio, dec3, .. }) => {

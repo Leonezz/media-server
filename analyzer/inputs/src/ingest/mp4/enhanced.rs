@@ -8,7 +8,7 @@ use crate::{
     AnalyzerError, AnalyzerResult, ByteSource, FrameId, FrameKind, codecs, ingest::IngestDraft,
 };
 use codec_ac3::Eac3Config;
-use media_core::sample::{SamplePayload, SourceSpan};
+use media_core::sample::SourceSpan;
 use std::sync::Arc;
 use yams_diagnostics::ResultExt;
 
@@ -32,13 +32,7 @@ impl Track {
         let range = span_in(&draft.packets[sample.init.0 as usize], location)?;
         let raw = bytes.slice_bytes(range.clone())?;
         let id = FrameId(draft.frames.len() as u32);
-        // An excursion through another stsd slot activates a fresh decoder.
-        // Configuration records are immutable and distinguish repeated uses
-        // of the same declaration across a switch or discontinuity.
-        let generation = u64::from(id.0) + 1;
-        self.config = Some((generation, id));
-        sample.config = Some(id);
-        sample.source.generation = generation;
+        let declaration = self.bind_local(sample, id, location);
         self.presentation = None;
         let track = &mut draft.tracks[self.id.0 as usize];
         track.decoder_config = Some(raw.clone());
@@ -50,10 +44,6 @@ impl Track {
             .mp4
             .configs
             .insert(id, Configuration::Eac3(Arc::clone(config)));
-        let mut declaration = sample.clone();
-        declaration.source.payload = SamplePayload::Description(location);
-        declaration.sync = None;
-        declaration.edited_ns = None;
         self.index_record(
             draft,
             declaration,

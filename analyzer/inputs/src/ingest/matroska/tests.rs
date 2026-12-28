@@ -241,9 +241,12 @@ fn open_mkv(data: &[&[u8]]) -> crate::AnalysisSession {
     .unwrap()
 }
 
+const MPEG4_VOL: &[u8] = b"\0\0\x01\x20\x08\xd4\x8d\x08\0\x65\x05\x04\x0c\x14\x18\x3f";
+const MPEG4_P: &[u8] = b"\0\0\x01\xb6\x53\xe0\xa4\x29";
+
 #[test]
-fn mpeg_video_track_identity_preserves_raw_laces_without_claiming_picture_syntax() {
-    let private = element(&[0x63, 0xa2], b"\0\0\x01\xb0\xf1");
+fn mpeg_video_track_identity_limits_header_inspection_to_plain_video_laces() {
+    use crate::{EntityAnchor, inspect_lineage_node};
     let compressed = element(&[0x62, 0x40], b"\x50\x34\x88\x42\x54\x81\x03\x42\x55\x81!");
     let transform = element(&[0x6d, 0x80], &compressed);
     for (id, expected) in [
@@ -252,6 +255,16 @@ fn mpeg_video_track_identity_preserves_raw_laces_without_claiming_picture_syntax
         ("V_MPEG4/ISO/ASP", codecs::MPEG4_VISUAL),
         ("V_MPEG4/ISO/AP", codecs::MPEG4_VISUAL),
     ] {
+        let (init, good, target) = if expected == codecs::MPEG2_VIDEO {
+            (
+                &b"\0\0\x01\xb3\x0a\0\x60\x12\xff\xff\xe0\x18\0\0\x01\xb5\x14\x8a\0\x01\0\x01"[..],
+                &b"\0\0\x01\0\0\x0f\xff\xf8"[..],
+                targets::MPEG2_HEADERS,
+            )
+        } else {
+            (MPEG4_VOL, MPEG4_P, targets::MPEG4_HEADERS)
+        };
+        let private = element(&[0x63, 0xa2], init);
         let tracks = tracks(
             &[
                 entry(1, 1, id.as_bytes(), &private),
@@ -263,18 +276,18 @@ fn mpeg_video_track_identity_preserves_raw_laces_without_claiming_picture_syntax
             ]
             .concat(),
         );
-        let pair = block(b"\x81\0\x21\x84\x01\0\0\x01\xb3\0\0\x01\xb6");
+        let pair = block(&[&b"\x81\0\x21\x84\x01"[..], &init[..8], good].concat());
         let s = open_mkv(&[&tracks, CLUSTER, b"\xe7\x80", &pair]);
         let t = &s.tracks[0];
         assert_eq!(t.codec, expected);
         let metadata = s.matroska_track(t.id).unwrap();
         assert_eq!(metadata.codec_id, id);
         assert!(metadata.codec_private.is_some());
-        assert!(t.decoder_config.is_none());
+        assert_eq!(t.decoder_config.as_deref(), Some(init));
         assert!(s.tracks[1..].iter().all(|t| t.codec.id().is_none()));
         let caps = s.track_capabilities(t.id).unwrap();
-        assert!(caps.discovered && caps.demux_supported && caps.indexed);
-        assert!(!caps.syntax_inspectable && !caps.preview_compatible);
+        assert!(caps.discovered && caps.demux_supported && !caps.indexed);
+        assert!(caps.syntax_inspectable && !caps.preview_compatible);
         assert_eq!(
             caps.reason,
             Some(crate::TrackCapabilityReason::NoPreviewDecoder {
@@ -282,14 +295,124 @@ fn mpeg_video_track_identity_preserves_raw_laces_without_claiming_picture_syntax
             })
         );
         assert_eq!(s.indexed_samples(t.id), 0);
-        assert_eq!(s.frames.len(), 2);
-        for (f, raw) in s.frames.iter().zip([b"\0\0\x01\xb3", b"\0\0\x01\xb6"]) {
+        assert_eq!(s.frames.len(), 3);
+        assert_eq!(s.frames[0].kind, FrameKind::Config);
+        assert_eq!(
+            s.source.slice(s.frames[0].payload_range.clone()).unwrap(),
+            init
+        );
+        assert_eq!(
+            s.frames[1].payload_range.end,
+            s.frames[2].payload_range.start
+        );
+        assert!(s.presentation().actions().is_empty());
+        assert!(s.presentation().pictures().is_empty());
+        assert!(s.presentation().displays().is_empty());
+        for (i, raw) in [&init[..8], good].into_iter().enumerate() {
+            let f = &s.frames[i + 1];
             assert_eq!(f.kind, FrameKind::Unit);
             assert_eq!(f.codec, expected);
-            assert!(f.sub_units.is_empty() && !f.is_corrupted);
+            assert_eq!(f.is_corrupted, i == 0);
+            assert_eq!(f.sub_units.len(), 1);
+            assert_eq!(s.sub_units_of(f.id)[0].inspect_target, target);
+            let sample = s.matroska_sample(f.id).unwrap();
+            assert_eq!(sample.lace_index, i as u8);
+            assert!(sample.keyframe);
+            for anchor in [
+                EntityAnchor::Frame(f.id),
+                EntityAnchor::SubUnit(f.sub_units[0]),
+            ] {
+                let stack = s.resolve_lineage(anchor);
+                let view = inspect_lineage_node(&s, stack.active_node().unwrap()).unwrap();
+                assert_eq!(view.raw_bytes.as_ref(), raw);
+                assert_eq!(
+                    view.error_message.is_some(),
+                    i == 0,
+                    "{} {:?}",
+                    id,
+                    view.error_message
+                );
+                if i == 1 && expected == codecs::MPEG4_VISUAL {
+                    assert!(
+                        view.tree
+                            .find_by_path("unit[0].video_object_plane.unparsed_bits")
+                            .unwrap()
+                            .is_opaque()
+                    );
+                }
+            }
             assert_eq!(s.source.slice(f.payload_range.clone()).unwrap(), raw);
         }
     }
+}
+
+#[test]
+fn mpeg_video_context_is_track_local_and_recovers_inside_a_laced_block() {
+    use crate::{EntityAnchor, inspect_lineage_node};
+    let private = element(&[0x63, 0xa2], MPEG4_VOL);
+    let table = tracks(
+        &[
+            entry(1, 1, b"V_MPEG4/ISO/ASP", &private),
+            entry(2, 1, b"V_MPEG4/ISO/ASP", &[]),
+        ]
+        .concat(),
+    );
+    let picture = |track: u8, t: u8| block(&[&[0x80 | track, 0, t, 0x80][..], MPEG4_P].concat());
+    let first = picture(1, 0);
+    let other = picture(2, 0);
+    let replace = |state: &[u8], t: u8| {
+        let b = element(&[0xa1], &[&[0x81, 0, t, 0][..], MPEG4_P].concat());
+        element(&[0xa0], &[b, element(&[0xa4], state)].concat())
+    };
+    let reset = replace(b"\0\0\x01\xb0\xf1", 40);
+    let invalid = replace(&MPEG4_VOL[..8], 80);
+    // Xiph lacing, first extent carries a new layer, second depends on it.
+    let pair = block(
+        &[
+            &[0x81, 0, 120, 0x82, 1, MPEG4_VOL.len() as u8][..],
+            MPEG4_VOL,
+            MPEG4_P,
+        ]
+        .concat(),
+    );
+    let s = open_mkv(&[
+        CLUSTER,
+        b"\xe7\x80",
+        &first,
+        &other,
+        &reset,
+        &invalid,
+        &pair,
+        &table,
+    ]);
+    assert_eq!(s.frames.len(), 9);
+    assert_eq!(s.frames[5].kind, FrameKind::Config);
+    assert!(s.frames[5].is_corrupted);
+    assert_eq!(s.frames[7].packet_ids, s.frames[8].packet_ids);
+    assert!(!s.frames[7].is_corrupted);
+    for (i, has_layer) in [
+        (8, true),
+        (6, false),
+        (4, false),
+        (2, false),
+        (1, true),
+        (6, false),
+    ] {
+        let f = &s.frames[i];
+        assert!(!f.is_corrupted, "{}", f.summary);
+        let node = s.resolve_lineage(EntityAnchor::Frame(f.id));
+        let view = inspect_lineage_node(&s, node.active_node().unwrap()).unwrap();
+        let tick = view
+            .tree
+            .find_by_path("unit[0].video_object_plane.vop_time_increment");
+        assert_eq!(tick.is_some(), has_layer, "{i}");
+        if let Some(tick) = tick {
+            assert_eq!(tick.span.start, wire_codec::BitPos::new(4, 4));
+            assert_eq!(tick.value, wire_codec::SyntaxValue::UInt(3));
+        }
+        assert_eq!(view.raw_bytes.as_ref(), MPEG4_P);
+    }
+    assert!(s.presentation().actions().is_empty());
 }
 
 #[test]

@@ -32,9 +32,17 @@ pub(crate) enum VideoParameters {
     Missing,
     Avc(Arc<AvcParameterSets>),
     Hevc(Arc<HevcParameterSets>),
+    Visual(codec_mpeg_video::visual::Context),
 }
 
 impl VideoParameters {
+    pub(crate) fn visual(&self) -> codec_mpeg_video::visual::Context {
+        match self {
+            Self::Visual(layout) => *layout,
+            _ => Default::default(),
+        }
+    }
+
     pub(crate) fn avc(&self) -> &AvcParameterSets {
         static EMPTY: LazyLock<AvcParameterSets> = LazyLock::new(AvcParameterSets::default);
         match self {
@@ -49,6 +57,46 @@ impl VideoParameters {
             Self::Hevc(sets) => sets,
             _ => &EMPTY,
         }
+    }
+}
+
+/// Whole-record readers commit the context used at entry, including for
+/// a damaged record. A later query never replays earlier container bytes.
+/// Only changes consume history, even when every sample needs a VOL.
+#[derive(Debug, Clone, Default)]
+pub(crate) struct SampleParameters(
+    imbl::HashMap<(crate::TrackId, crate::CodecId), ParameterTimeline>,
+);
+
+impl SampleParameters {
+    pub(crate) fn record(
+        &mut self,
+        track: crate::TrackId,
+        codec: &crate::CodecKind,
+        frame: FrameId,
+        input: Option<VideoParameters>,
+    ) {
+        if let (Some(sets), Some(id)) = (input, codec.id()) {
+            self.0.entry((track, id)).or_default().record_frame(
+                frame,
+                0,
+                ParameterSnapshot {
+                    sets,
+                    ..Default::default()
+                },
+            );
+        }
+    }
+}
+
+impl super::SessionIndex {
+    fn parameters_for(&self, frame: &MediaFrame) -> Option<&ParameterTimeline> {
+        let codec = frame.codec.id()?;
+        self.container_configs
+            .sample_parameters
+            .0
+            .get(&(frame.track_id, codec))
+            .or_else(|| self.video(codec)?.parameters(frame.track_id))
     }
 }
 
@@ -278,6 +326,7 @@ impl ParameterTimeline {
             (VideoParameters::Missing, VideoParameters::Missing) => true,
             (VideoParameters::Avc(a), VideoParameters::Avc(b)) => Arc::ptr_eq(a, b),
             (VideoParameters::Hevc(a), VideoParameters::Hevc(b)) => Arc::ptr_eq(a, b),
+            (VideoParameters::Visual(a), VideoParameters::Visual(b)) => a == b,
             _ => false,
         };
         if !unchanged {
@@ -593,7 +642,7 @@ impl ParameterQuery for AnalysisSession {
             return &VideoParameters::Missing;
         };
         self.builtin()
-            .and_then(|s| s.video(frame.codec.id()?)?.parameters(frame.track_id))
+            .and_then(|s| s.parameters_for(frame))
             .map_or(&VideoParameters::Missing, |changes| {
                 changes.at_frame(frame.id, start)
             })
@@ -607,10 +656,7 @@ impl ParameterQuery for AnalysisSession {
         let Some(frame) = frame else {
             return (&VideoParameters::Missing).into();
         };
-        let Some(timeline) = self
-            .builtin()
-            .and_then(|s| s.video(frame.codec.id()?)?.parameters(frame.track_id))
-        else {
+        let Some(timeline) = self.builtin().and_then(|s| s.parameters_for(frame)) else {
             return (&VideoParameters::Missing).into();
         };
         let current = timeline.at_frame(frame.id, range.start);
@@ -709,7 +755,7 @@ mod tests {
             [0, 1].map(|id| match params {
                 VideoParameters::Avc(sets) => sets.decoder_ebsp(id).is_some(),
                 VideoParameters::Hevc(sets) => sets.decoder_parameters(id).is_some(),
-                VideoParameters::Missing => false,
+                VideoParameters::Missing | VideoParameters::Visual(_) => false,
             })
         };
         for (kind, inspect_target, records) in [

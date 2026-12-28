@@ -7,7 +7,7 @@ use codec_av2::{
     errors::Av2CodecError,
     obu::Av2Obu,
 };
-use media_core::sample::{SamplePayload, SourceSpan};
+use media_core::sample::SourceSpan;
 use mp4_formats::boxes::{Av2CodecConfiguration, Av2PixelInformationBox, Av2Sample};
 use wire_codec::WireDecodeWith;
 
@@ -124,14 +124,7 @@ impl Track {
             .assembler
             .install_external_parameters(first, config.obus());
         let id = FrameId(draft.frames.len() as u32);
-        let generation = u64::from(id.0) + 1;
-        self.config = Some((generation, id));
-        sample.config = Some(id);
-        sample.source.generation = generation;
-        let mut declaration = sample.clone();
-        declaration.source.payload = SamplePayload::Description(location);
-        declaration.sync = None;
-        declaration.edited_ns = None;
+        let declaration = self.bind_local(sample, id, location);
         self.index_record_with_units(
             draft,
             declaration,

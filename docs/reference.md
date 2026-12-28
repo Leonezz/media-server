@@ -635,7 +635,10 @@ HE-AAC 在首次收到 SBR 头之前可以先播放核心音频。此时 `doctor
 - AV2 的 MP4 文件检查采用 [AV2-ISOBMFF 草案 5e2d7a3](https://github.com/AOMediaCodec/av2-isobmff/blob/5e2d7a346571ab0474b4a8a72ceb4d7378e876a2/index.bs)。`av02` 从 `av2C` 读取外带配置，`au02` 配合 `au2C` 使用带内参数。每个样本定界一个时间单元，样本中不应再插入时间分隔符。未实现的外带参数组合会报告 `MP4_AV2_UNRESOLVED`，无法确认起播条件的样本不会标为关键帧。
 - 两种编码都没有原生预览解码器，不能用通用 MP4 写入器转封装。画面和切片的结构检查不验证熵编码内容或重建像素。
 
-MP4 的 `mp4v` 样本项可以承载多种编码。`yams-probe info 文件名 --verbose` 在轨道上展示主样本项 `sample_entry` 和已有的 `esds_object_type_indication`。分析器按每个样本选中的描述项区分 MPEG-2 Video 与 MPEG-4 Visual（Part 2），保留独立的初始化数据范围。Matroska 按 `V_MPEG2` 和 `V_MPEG4/ISO/SP`、`V_MPEG4/ISO/ASP`、`V_MPEG4/ISO/AP` 识别对应声明。当前保留样本字节和时间戳，尚未验证这两种编码的画面语法或提供像素解码。
+MP4 的 `mp4v` 样本项可以承载多种编码。`yams-probe info 文件名 --verbose` 在轨道上展示主样本项 `sample_entry` 和已有的 `esds_object_type_indication`。分析器按每个样本选中的描述项区分 MPEG-2 Video 与 MPEG-4 Visual（Part 2），保留独立的初始化数据范围。Matroska 按 `V_MPEG2` 和 `V_MPEG4/ISO/SP`、`V_MPEG4/ISO/ASP`、`V_MPEG4/ISO/AP` 识别对应声明。
+
+- 用 `yams-probe query records 文件名` 找到记录号，再用 `yams-probe inspect 文件名 --record 记录号` 回查头字段与原始位范围。MPEG-2 可查序列、GOP、图像头和已解析的扩展。MPEG-4 Visual 可查视觉对象、对象层（VOL）、图像组和对象平面（VOP）头。VOP 时钟按该样本开始时及样本内已生效的 VOL 解释。
+- 初始化数据存在时单列为配置记录，样本保留容器时间。切换样本描述、替换配置或遇到损坏记录后，后续 VOP 必须重新获得有效的层参数。缺失上下文、尚不支持的工具、切片或宏块数据保留原始范围。两种编码均可检查头部，尚不提供像素重建、播放预览、裁剪导出和转推。
 
 本地读取和裁剪导出有各自的格式限制。Motion JPEG、ProRes 和 E-AC-3 轨道可在分析器中查看和解码，暂不支持写回 MP4 裁剪片段或通过服务器转推。
 

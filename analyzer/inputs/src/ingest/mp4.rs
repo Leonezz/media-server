@@ -377,13 +377,12 @@ impl Movie for AnalysisSession {
     }
 
     fn mp4_inspect_target(&self, frame: &MediaFrame) -> InspectTarget {
-        if frame.byte_range.is_empty() {
-            return InspectTarget::RawBytes;
-        }
         if frame.kind != FrameKind::Config {
             return crate::targets::MP4_SAMPLE;
         }
-        if frame.codec == crate::codecs::AV2 {
+        // A zero-byte description can be a real, malformed record.
+        // Synthetic in-band anchors have no matching configuration unit.
+        if frame.codec == crate::codecs::AV2 && !frame.byte_range.is_empty() {
             return crate::targets::MP4_AV2_CONFIG;
         }
         frame
@@ -491,12 +490,31 @@ struct Mp4Indexer {
     tracks: HashMap<(PacketId, u32), Track>,
 }
 
+/// A local sample description may have no initialization record. The
+/// first sample still starts a new generation, even for the same codec.
+#[derive(Clone, Copy)]
+struct ActiveDescription {
+    index: u32,
+    generation: u64,
+    configuration: Option<FrameId>,
+}
+
+impl ActiveDescription {
+    fn from_record(source: SampleSource, configuration: Option<FrameId>) -> Self {
+        Self {
+            index: source.description_index,
+            generation: source.generation,
+            configuration,
+        }
+    }
+}
+
 struct Track {
     id: TrackId,
     /// Whole-track counts are conclusive only for a nonempty stsd with
     /// no other possible codec, even if an essential group blocks layout.
     avc_hevc_only: bool,
-    config: Option<(u64, FrameId)>,
+    active: Option<ActiveDescription>,
     gop: u32,
     video: video::Track,
     av2: Option<Box<av2::State>>,
@@ -509,17 +527,72 @@ impl Track {
     // configurations that the transport sample interpreter never owns.
     // Keep seen_audio: an interruption cannot reapply track priming.
     fn invalidate(&mut self) {
-        self.config = None;
+        self.active = None;
         self.av2 = None;
         self.presentation = None;
         self.video.invalidate();
+    }
+
+    /// Only a physical description can own configuration bytes. A return
+    /// to this slot after a switch or a gap has a distinct activation.
+    fn bind_local(
+        &mut self,
+        sample: &mut Mp4Record,
+        id: FrameId,
+        location: SourceSpan,
+    ) -> Mp4Record {
+        sample.config = Some(id);
+        sample.source.generation = u64::from(id.0) + 1;
+        self.active = Some(ActiveDescription::from_record(sample.source, sample.config));
+        let mut declaration = sample.clone();
+        declaration.source.payload = SamplePayload::Description(location);
+        declaration.sync = None;
+        declaration.edited_ns = None;
+        declaration
+    }
+
+    fn bind_mpeg_headers(
+        &mut self,
+        draft: &mut IngestDraft,
+        bytes: &ByteSource,
+        sample: &mut Mp4Record,
+        codec: &CodecKind,
+        location: Option<SourceSpan>,
+    ) -> AnalyzerResult<()> {
+        if self.active.is_some() {
+            return Ok(());
+        }
+        let id = FrameId(draft.frames.len() as u32);
+        let Some(location) = location else {
+            sample.source.generation = u64::from(id.0) + 1;
+            self.active = Some(ActiveDescription::from_record(sample.source, None));
+            draft.tracks[self.id.0 as usize].decoder_config = None;
+            return Ok(());
+        };
+        let range = span_in(&draft.packets[sample.init.0 as usize], location)?;
+        let raw = bytes.slice_bytes(range.clone())?;
+        let declaration = self.bind_local(sample, id, location);
+        draft.tracks[self.id.0 as usize].decoder_config = Some(raw.clone());
+        self.index_record(
+            draft,
+            declaration,
+            Captured {
+                raw,
+                range,
+                packets: vec![sample.init],
+                codec: codec.clone(),
+                kind: FrameKind::Config,
+                damaged: false,
+            },
+        );
+        Ok(())
     }
 
     fn new(id: TrackId, avc_hevc_only: bool) -> Self {
         Self {
             id,
             avc_hevc_only,
-            config: None,
+            active: None,
             gop: 0,
             video: video::Track::default(),
             av2: None,
@@ -761,7 +834,7 @@ impl Mp4Indexer {
             });
         }
         if frame_kind == FrameKind::Config {
-            state.config = Some((source.generation, id));
+            state.active = Some(ActiveDescription::from_record(source, Some(id)));
             state.video = video::Track::default();
             track.decoder_config = (!raw.is_empty()).then(|| raw.clone());
         }
@@ -780,9 +853,11 @@ impl Mp4Indexer {
             dts_ns,
             pts_ns,
             config: state
-                .config
-                .filter(|(g, _)| *g == source.generation)
-                .map(|(_, id)| id),
+                .active
+                .filter(|a| {
+                    a.generation == source.generation && a.index == source.description_index
+                })
+                .and_then(|a| a.configuration),
             audible_samples: None,
             presentation: None,
         };
@@ -890,6 +965,15 @@ struct Captured {
     damaged: bool,
 }
 
+// The inventory may describe an unused first slot. Once a sample has
+// established a restriction, even a header-only unit must retain it.
+fn has_selected_media(caps: &crate::TrackCapabilities) -> bool {
+    caps.indexed
+        || matches!(
+            &caps.reason, Some(crate::TrackCapabilityReason::NoPreviewDecoder { codec }) if video::mpeg_headers(codec)
+        )
+}
+
 impl Track {
     fn index_record(
         &mut self,
@@ -943,8 +1027,9 @@ impl Track {
             is_error_propagated: false,
             summary: String::new(),
         };
-        if let Some(obus) = parsed {
+        let diagnosis = if let Some(obus) = parsed {
             obus.index(&mut indexed, &mut draft.sub_units);
+            None
         } else {
             index_units(
                 &mut indexed,
@@ -953,8 +1038,8 @@ impl Track {
                 &mut self.video,
                 &mut draft.container_configs,
                 raw,
-            );
-        }
+            )
+        };
         if indexed.is_corrupted && indexed.kind == FrameKind::VideoKey {
             indexed.kind = FrameKind::VideoDelta;
         }
@@ -968,7 +1053,7 @@ impl Track {
             // interpreted media sample establishes the track's usable capabilities.
             capabilities.demux_supported = true;
             capabilities.syntax_inspectable = true;
-            if !capabilities.indexed || capabilities.reason.is_none() {
+            if capabilities.reason.is_none() || !has_selected_media(capabilities) {
                 // Only configurations actually used by media constrain preview.
                 let config = record
                     .config
@@ -986,10 +1071,21 @@ impl Track {
             capabilities.preview_compatible =
                 capabilities.demux_supported && capabilities.reason.is_none();
         } else if indexed.kind == FrameKind::Unit
-            && indexed.codec == crate::codecs::HEVC
             && let Some(info) = &mut track.container_info
         {
-            super::note_hevc_auxiliary(&mut info.capabilities);
+            if indexed.codec == crate::codecs::HEVC {
+                super::note_hevc_auxiliary(&mut info.capabilities);
+            } else if video::mpeg_headers(&indexed.codec) {
+                let caps = &mut info.capabilities;
+                if !has_selected_media(caps)
+                    || crate::codecs::hevc_provisional(caps.reason.as_ref())
+                {
+                    caps.reason = Some(crate::TrackCapabilityReason::NoPreviewDecoder {
+                        codec: indexed.codec.clone(),
+                    });
+                }
+                caps.preview_compatible = false;
+            }
         }
         if indexed.kind == FrameKind::VideoKey {
             self.gop = self.gop.saturating_add(1);
@@ -1006,6 +1102,10 @@ impl Track {
             source.track_id,
             indexed.byte_range.len()
         );
+        if let Some(detail) = diagnosis {
+            indexed.summary.push_str(" · ");
+            indexed.summary.push_str(&detail.to_string());
+        }
         for packet in &indexed.packet_ids {
             let packet = &mut draft.packets[packet.0 as usize];
             if packet.frame_id.is_none() {
@@ -1083,12 +1183,12 @@ fn index_units(
     video: &mut video::Track,
     configs: &mut super::ContainerConfigs,
     raw: Bytes,
-) {
-    if raw.is_empty() {
+) -> Option<Box<yams_diagnostics::DiagnosticReport>> {
+    if raw.is_empty() && !video::mpeg_headers(&frame.codec) {
         if frame.kind != FrameKind::Config {
             frame.is_corrupted = true;
         }
-        return;
+        return None;
     }
     let range = frame.payload_range.clone();
     let id = frame.id;
@@ -1118,7 +1218,7 @@ fn index_units(
                 "Audio access unit",
             );
         }
-        return;
+        return None;
     }
     // A failed first sample of a new description has no committed decoder
     // configuration. The selected description still governs its byte syntax.
@@ -1145,8 +1245,12 @@ fn index_units(
     {
         framing.record_description_sample(id, field, key, failures);
     }
+    configs
+        .sample_parameters
+        .record(frame.track_id, &frame.codec, id, result.input);
     frame.is_corrupted = result.damaged;
     frame.kind = result.kind;
+    result.diagnosis
 }
 
 #[cfg(test)]

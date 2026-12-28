@@ -72,6 +72,7 @@ pub struct ContainerConfigs {
     /// packets must be assembled, validated or mapped to their original bytes.
     pub(crate) packet_units: Option<fn(&ContainerConfigs, UnitInput<'_>) -> Projection>,
     pub(crate) video: crate::video::Bindings,
+    pub(crate) sample_parameters: crate::index::parameters::SampleParameters,
     pub(crate) video_track: Option<Box<crate::TrackCapabilities>>,
     pub(crate) video_assembly: elementary::AssemblyIndex,
     pub(crate) video_metadata: imbl::HashSet<FrameId>,
