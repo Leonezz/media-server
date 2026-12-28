@@ -1,6 +1,7 @@
 //! Packet-level tests. Both endpoints use actual TLS and QUIC, with a
 //! simulated monotonic clock and deterministic packet loss.
 
+mod close;
 mod legacy;
 mod origin;
 mod wire;

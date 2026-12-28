@@ -423,6 +423,7 @@ impl<T: WireTap> MoqClientEngine<T> {
             MoqSessionMode::PullFetch { .. } => self.fetch_setup_completed,
         };
         (!ready
+            && self.driver.close_deadline().is_none()
             && self.close_reason.is_none()
             && self.protocol_failure.is_none()
             && !self.publisher.has_failure())
@@ -487,7 +488,10 @@ impl<T: WireTap> MoqClientEngine<T> {
     }
 
     fn next_deadline(&self, transport: Option<Instant>) -> Option<Instant> {
-        if self.close_reason.is_some() || self.protocol_failure.is_some() {
+        if self.close_reason.is_some()
+            || self.protocol_failure.is_some()
+            || self.driver.close_deadline().is_some()
+        {
             return transport;
         }
         transport
@@ -551,7 +555,7 @@ impl<T: WireTap> MoqClientEngine<T> {
 
     /// Feed an inbound UDP datagram received on `local_addr` from `remote`.
     pub fn handle_datagram(&mut self, now: Instant, remote: SocketAddr, data: BytesMut) {
-        if !self.check_pull_deadlines(now) {
+        if self.driver.close_deadline().is_none() && !self.check_pull_deadlines(now) {
             return;
         }
         self.resp_buf.clear();
@@ -581,7 +585,7 @@ impl<T: WireTap> MoqClientEngine<T> {
 
     /// Advance QUIC and MOQT timers at `now`.
     pub fn handle_timeout(&mut self, now: Instant) {
-        if self.check_pull_deadlines(now) {
+        if self.driver.close_deadline().is_some() || self.check_pull_deadlines(now) {
             self.driver.handle_timeout(now);
         }
         self.drive(now);
@@ -593,7 +597,10 @@ impl<T: WireTap> MoqClientEngine<T> {
         now: Instant,
         buf: &mut Vec<u8>,
     ) -> Option<(SocketAddr, usize)> {
-        if !self.check_pull_deadlines(now) && self.close_reason.is_none() {
+        if self.driver.close_deadline().is_none()
+            && !self.check_pull_deadlines(now)
+            && self.close_reason.is_none()
+        {
             return None;
         }
         if let Some((dst, raw)) = self.ep_transmits.pop_front() {
@@ -621,6 +628,10 @@ impl<T: WireTap> MoqClientEngine<T> {
         std::mem::take(&mut self.pending_events)
     }
 
+    pub(crate) fn close_deadline(&self) -> Option<Instant> {
+        self.driver.close_deadline()
+    }
+
     /// Gracefully close the MOQT session and underlying QUIC connection.
     pub fn close(&mut self, now: Instant, reason: &str) {
         if self.close_reason.is_some() {
@@ -640,9 +651,11 @@ impl<T: WireTap> MoqClientEngine<T> {
 
     /// Advance all internal Sans-I/O state machines until quiescent and return the earliest timer deadline.
     pub fn drive(&mut self, now: Instant) -> Option<Instant> {
-        self.check_pull_deadlines(now);
-        // Expiry wins a tie with FETCH or Fill, even on a quiet publisher.
-        self.publisher.expire_media(now);
+        if self.driver.close_deadline().is_none() {
+            self.check_pull_deadlines(now);
+            // Expiry wins a tie with FETCH or Fill, even on a quiet publisher.
+            self.publisher.expire_media(now);
+        }
         let mut next_timeout;
         loop {
             let poll = self.driver.drive(now);
@@ -684,6 +697,14 @@ impl<T: WireTap> MoqClientEngine<T> {
                     self.driver.handle_connection_event(now, rev);
                     needs_redrive = true;
                 }
+            }
+
+            if self.driver.close_deadline().is_some() && poll.close_reason.is_none() {
+                // WT_SESSION_GONE can precede the actual reason on CONNECT.
+                if needs_redrive {
+                    continue;
+                }
+                break;
             }
 
             if !poll.moqt_events.is_empty() {
