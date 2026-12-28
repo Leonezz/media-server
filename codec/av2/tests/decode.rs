@@ -88,6 +88,9 @@ mod grain;
 #[path = "decode/hash.rs"]
 mod hash;
 
+#[path = "decode/leading.rs"]
+mod leading;
+
 #[path = "decode/mfh.rs"]
 mod mfh;
 

@@ -157,7 +157,7 @@ fn coincident_tip() -> Vec<u8> {
     .concat()
 }
 
-fn rendered(stream: &[Av2TemporalUnit], mode: OutputMode) -> (Vec<usize>, Vec<u8>) {
+pub(super) fn rendered(stream: &[Av2TemporalUnit], mode: OutputMode) -> (Vec<usize>, Vec<u8>) {
     let mut decoder = Decoder::new(mode);
     let mut sources = Av2ReferenceSources::default();
     let mut order = Av2OutputOrder::default();

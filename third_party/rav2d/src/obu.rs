@@ -902,7 +902,7 @@ pub fn parse_frame_hdr(
         return Err(Rav2dError::InvalidData);
     }
 
-    hdr.show_existing_frame = (obu_type == ObuType::Sef) as u8;
+    hdr.show_existing_frame = matches!(obu_type, ObuType::LeadingSef | ObuType::Sef) as u8;
     if hdr.show_existing_frame != 0 {
         hdr.existing_frame_idx = gb.get_bits(seqhdr.ref_frames_log2 as i32) as i8;
         if hdr.existing_frame_idx as u8 >= seqhdr.ref_frames {
@@ -2773,8 +2773,17 @@ pub fn parse_obus(c: &mut DecoderContext, data: &[u8]) -> Result<usize> {
             let obu_type = obu_type.unwrap();
             let seqhdr = c.seq_hdr.as_ref().ok_or(Rav2dError::InvalidData)?.clone();
 
-            let first_tile = matches!(obu_type, ObuType::Sef | ObuType::Tip | ObuType::Bridge)
-                || gb.get_bit() != 0;
+            // AV2 §5.2.1: leading and regular SEF/TIP carry a frame
+            // header and trailing bits without any tile-group prefix.
+            let header_only = matches!(
+                obu_type,
+                ObuType::LeadingSef
+                    | ObuType::Sef
+                    | ObuType::LeadingTip
+                    | ObuType::Tip
+                    | ObuType::Bridge
+            );
+            let first_tile = header_only || gb.get_bit() != 0;
             let has_hdr = first_tile || gb.get_bit() != 0;
 
             if has_hdr {
@@ -2795,7 +2804,7 @@ pub fn parse_obus(c: &mut DecoderContext, data: &[u8]) -> Result<usize> {
             c.n_tile_data = 0;
             c.n_tiles = 0;
 
-            if matches!(obu_type, ObuType::Sef | ObuType::Tip | ObuType::Bridge) {
+            if header_only {
                 check_trailing_bits(&mut gb, c.strict_std_compliance)?;
             }
 
@@ -2807,9 +2816,7 @@ pub fn parse_obus(c: &mut DecoderContext, data: &[u8]) -> Result<usize> {
                 return Err(Rav2dError::FrameTooLarge);
             }
 
-            if matches!(obu_type, ObuType::Sef | ObuType::Tip | ObuType::Bridge) {
-                // frame header only OBU, no tile data
-            } else {
+            if !header_only {
                 let fh = c.frame_hdr.as_ref().ok_or(Rav2dError::InvalidData)?.clone();
                 let mut tg = TileGroup {
                     data: Vec::new(),
@@ -3707,12 +3714,13 @@ mod tests {
         // vlc(0)=1, vlc(0)=1, existing_frame_idx=000, poc_is_implicit=1
         // 0b11_000_1_00 = 0xC4
         let data = [0xC4, 0x00];
-        let mut gb = GetBits::new(&data);
         let refs = default_refs();
-        let hdr =
-            parse_frame_hdr(&seqhdr, &refs, &Default::default(), ObuType::Sef, &mut gb).unwrap();
-        assert_eq!(hdr.show_existing_frame, 1);
-        assert_eq!(hdr.existing_frame_idx, 0);
+        for kind in [ObuType::LeadingSef, ObuType::Sef] {
+            let mut gb = GetBits::new(&data);
+            let hdr = parse_frame_hdr(&seqhdr, &refs, &Default::default(), kind, &mut gb).unwrap();
+            assert_eq!(hdr.show_existing_frame, 1);
+            assert_eq!(hdr.existing_frame_idx, 0);
+        }
     }
 
     /// With the flag clear the POC is spelled out, and it has to name the frame
@@ -3760,10 +3768,11 @@ mod tests {
         // Bits: vlc(0)=1, vlc(0)=1, idx=111(3bits)=7, ...
         // 0b11_111_000 = 0xF8
         let data = [0xF8, 0x00];
-        let mut gb = GetBits::new(&data);
         let refs = default_refs();
-        let result = parse_frame_hdr(&seqhdr, &refs, &Default::default(), ObuType::Sef, &mut gb);
-        assert!(result.is_err());
+        for kind in [ObuType::LeadingSef, ObuType::Sef] {
+            let mut gb = GetBits::new(&data);
+            assert!(parse_frame_hdr(&seqhdr, &refs, &Default::default(), kind, &mut gb).is_err());
+        }
     }
 
     #[test]
