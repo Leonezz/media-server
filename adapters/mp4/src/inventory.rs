@@ -81,6 +81,7 @@ pub enum Mp4TrackCodec {
     Ac3,
     Eac3,
     Flac,
+    Alac,
     Encrypted {
         original_format: FourCC,
     },
@@ -520,6 +521,7 @@ fn classify_sample_entry_codec(
         SampleEntry::ProRes { .. } => Mp4TrackCodec::ProRes,
         SampleEntry::Eac3 { .. } => Mp4TrackCodec::Eac3,
         SampleEntry::Flac { .. } => Mp4TrackCodec::Flac,
+        SampleEntry::Alac { .. } => Mp4TrackCodec::Alac,
         SampleEntry::Avc { .. } => Mp4TrackCodec::H264,
         SampleEntry::Hevc { .. } => Mp4TrackCodec::Hevc,
         SampleEntry::Vvc { .. } => Mp4TrackCodec::Vvc,
@@ -561,6 +563,7 @@ fn classify_sample_entry_codec(
             FourCC::AC_3 => Mp4TrackCodec::Ac3,
             FourCC::EC_3 => Mp4TrackCodec::Eac3,
             FourCC::FLAC => Mp4TrackCodec::Flac,
+            FourCC::ALAC => Mp4TrackCodec::Alac,
             _ => Mp4TrackCodec::Unknown(format.to_string()),
         },
     }
@@ -716,6 +719,7 @@ fn reason_for_entry_error(
         SampleEntry::ProRes { .. }
         | SampleEntry::Eac3 { .. }
         | SampleEntry::Flac { .. }
+        | SampleEntry::Alac { .. }
         | SampleEntry::Vvc { .. }
         | SampleEntry::Av2 { .. }
         | SampleEntry::Unknown { .. } => Mp4TrackCapabilityReason::UnsupportedSampleEntry {

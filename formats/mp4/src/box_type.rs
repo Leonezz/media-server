@@ -128,6 +128,8 @@ pub enum BoxType {
     DOps,
     Flac,
     DfLa,
+    Alac,
+    Chan,
     Ac3,
     Dac3,
     Ec3,
@@ -292,6 +294,10 @@ static CATALOG: &[BoxCatalogRow] = &[
     row(BoxType::DOps, FourCC::DOPS, OpusIsobmff, false, false),
     row(BoxType::Flac, FourCC::FLAC, FlacIsobmff, false, true),
     row(BoxType::DfLa, FourCC::DFLA, FlacIsobmff, true, false),
+    // The nested ALACSpecificBox shares the sample entry's FourCC.
+    // Only the sample entry reader can distinguish that FullBox by context.
+    row(BoxType::Alac, FourCC::ALAC, QuickTime, false, true),
+    row(BoxType::Chan, FourCC::CHAN, QuickTime, true, false),
     row(BoxType::Ac3, FourCC::AC_3, EtsiTs102366, false, true),
     row(BoxType::Dac3, FourCC::DAC3, EtsiTs102366, false, false),
     row(BoxType::Ec3, FourCC::EC_3, EtsiTs102366, false, true),

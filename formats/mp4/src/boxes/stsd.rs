@@ -1,10 +1,14 @@
-use std::borrow::Cow;
+use std::{borrow::Cow, cell::OnceCell};
 
+mod apple;
 #[cfg(feature = "av2")]
 mod av2;
 mod prores;
 mod wave;
 
+pub use apple::{
+    AlacSpecificBox, QuickTimeChannelDescription, QuickTimeChannelLayout, QuickTimeLayoutTag,
+};
 #[cfg(feature = "av2")]
 pub use av2::{
     Av2CodecConfiguration, Av2PixelChannel, Av2PixelInformationBox, Av2Sample, Av2SampleEntryKind,
@@ -354,18 +358,7 @@ impl WireInspect for FlacSpecificBox {
 
     fn decode_wire<C: ByteCursor>(c: &mut C) -> Mp4FormatResult<Self> {
         c.scope(Self::F.full_header, |c| {
-            let header = FullBoxHeader::decode_v0(c, FourCC::DFLA)?;
-            if header.flags != 0 {
-                return Err(c.field_error(
-                    FullBoxHeader::F.flags,
-                    Mp4FormatError::InvalidField {
-                        box_type: FourCC::DFLA,
-                        field: "flags",
-                        reason: "FLACSpecificBox flags must be zero".into(),
-                    },
-                ));
-            }
-            Ok(())
+            FullBoxHeader::decode_v0_zero_flags(c, FourCC::DFLA)
         })?;
         let metadata = c.bytes(Self::F.codec_config, c.remaining())?;
         Self::try_new(metadata).map_err(|e| c.field_error(Self::F.codec_config, e))
@@ -1000,6 +993,8 @@ impl VvcSampleEntryKind {
     doc = "Payload of an individual child box bounded by its declared size."
 )]
 #[wire_scope(dfla, direct_only, spec = media_standards::FLAC_ISOBMFF, syntax = "3.3.2", constraint = "3.3.1", doc = "FLACSpecificBox carrying the native metadata sequence.")]
+#[wire_scope(alac, direct_only, spec = media_standards::ALAC_COOKIE, doc="Apple Lossless specific information in the inner alac FullBox.")]
+#[wire_scope(chan, direct_only, spec = media_standards::QTFF, doc="Optional Core Audio channel layout in the sound description.")]
 #[wire_transient(
     codec_config,
     direct_only,
@@ -1214,6 +1209,13 @@ pub enum SampleEntry {
     Flac {
         audio: AudioSampleEntryHeader,
         dfla: FlacSpecificBox,
+        btrt: Option<BitRateBox>,
+        chnl: Option<ChannelLayoutBox>,
+    },
+    Alac {
+        audio: AudioSampleEntryHeader,
+        alac: AlacSpecificBox,
+        chan: Option<QuickTimeChannelLayout>,
         btrt: Option<BitRateBox>,
         chnl: Option<ChannelLayoutBox>,
     },
@@ -1455,6 +1457,7 @@ impl SampleEntry {
         if let Some(record_type) = audio_record_type(format) {
             enum Record {
                 Flac(FlacSpecificBox),
+                Alac(AlacSpecificBox),
                 Opus(Bytes),
                 Ac3(Bytes),
                 Eac3(Bytes),
@@ -1465,6 +1468,8 @@ impl SampleEntry {
             let mut record = None;
             let mut btrt = None;
             let mut chnl = None;
+            // Direct children and wave share the same single layout slot.
+            let chan = OnceCell::new();
             let mut seen_config = false;
             decode_list_at(
                 c,
@@ -1472,7 +1477,12 @@ impl SampleEntry {
                 0,
                 None,
                 |t| {
-                    if t == record_type && std::mem::replace(&mut seen_config, true) {
+                    if format == FourCC::ALAC && t == FourCC::CHAN && chan.get().is_some() {
+                        return Err(apple::duplicate_layout());
+                    }
+                    let carries_record =
+                        t == record_type || (format == FourCC::ALAC && t == FourCC::WAVE);
+                    if carries_record && std::mem::replace(&mut seen_config, true) {
                         return Err(Mp4FormatError::InvalidField {
                             box_type: format,
                             field: "codec_config",
@@ -1482,8 +1492,20 @@ impl SampleEntry {
                     Ok(())
                 },
                 |hdr, sub, _| {
-                    if hdr.box_type == record_type {
+                    if format == FourCC::ALAC && hdr.box_type == FourCC::WAVE {
+                        record = Some(Record::Alac(
+                            sub.scope(f.wave, |c| wave::read_alac(c, &chan))?,
+                        ));
+                        finish_exact_sub(sub)?;
+                    } else if format == FourCC::ALAC && hdr.box_type == FourCC::CHAN {
+                        chan.set(sub.scope(f.chan, QuickTimeChannelLayout::decode_wire)?)
+                            .map_err(|_| apple::duplicate_layout())?;
+                        finish_exact_sub(sub)?;
+                    } else if hdr.box_type == record_type {
                         record = Some(match record_type {
+                            FourCC::ALAC => {
+                                Record::Alac(sub.scope(f.alac, AlacSpecificBox::decode_wire)?)
+                            }
                             FourCC::DFLA => {
                                 Record::Flac(sub.scope(f.dfla, FlacSpecificBox::decode_wire)?)
                             }
@@ -1528,6 +1550,13 @@ impl SampleEntry {
                 child: record_type,
             })?;
             return Ok(match record {
+                Record::Alac(alac) => Self::Alac {
+                    audio,
+                    alac,
+                    chan: chan.into_inner(),
+                    btrt,
+                    chnl,
+                },
                 Record::Flac(dfla) => Self::Flac {
                     audio,
                     dfla,
@@ -1738,6 +1767,7 @@ impl SampleEntry {
             Self::Mp4a { audio, .. }
             | Self::Opus { audio, .. }
             | Self::Flac { audio, .. }
+            | Self::Alac { audio, .. }
             | Self::Ac3 { audio, .. }
             | Self::Eac3 { audio, .. }
             | Self::Encrypted {
@@ -1777,6 +1807,7 @@ impl SampleEntry {
                 .as_ref(),
             Self::Opus { dops, .. } => Some(dops),
             Self::Flac { dfla, .. } => Some(dfla.metadata()),
+            Self::Alac { alac, .. } => Some(alac.cookie()),
             Self::Ac3 { dac3, .. } => Some(dac3),
             Self::Eac3 { dec3, .. } => Some(dec3),
             _ => None,
@@ -1798,6 +1829,7 @@ impl SampleEntry {
             Self::Mp4a { .. } => FourCC::MP4A,
             Self::Opus { .. } => FourCC::OPUS,
             Self::Flac { .. } => FourCC::FLAC,
+            Self::Alac { .. } => FourCC::ALAC,
             Self::Ac3 { .. } => FourCC::AC_3,
             Self::Encrypted { format, .. } | Self::Unknown { format, .. } => *format,
             Self::Wvtt { .. } => FourCC::WVTT,
@@ -1811,6 +1843,7 @@ impl SampleEntry {
             | Self::Ac3 { audio, .. }
             | Self::Eac3 { audio, .. }
             | Self::Flac { audio, .. }
+            | Self::Alac { audio, .. }
             | Self::Opus { audio, .. } => Some(audio),
             Self::Encrypted { audio, .. } => audio.as_ref(),
             _ => None,
@@ -1988,6 +2021,21 @@ impl SampleEntry {
                 let mut w = ByteWriter::new(&mut body);
                 audio.encode(&mut w)?;
                 w.write_slice(&encode_box(FourCC::DFLA, dfla)?);
+                audio.encode_extensions(&mut w, btrt, chnl)?;
+            }
+            Self::Alac {
+                audio,
+                alac,
+                chan,
+                btrt,
+                chnl,
+            } => {
+                let mut w = ByteWriter::new(&mut body);
+                audio.encode(&mut w)?;
+                w.write_slice(&encode_box(FourCC::ALAC, alac)?);
+                if let Some(layout) = chan {
+                    w.write_slice(&encode_box(FourCC::CHAN, layout)?);
+                }
                 audio.encode_extensions(&mut w, btrt, chnl)?;
             }
             Self::Opus {
@@ -2392,6 +2440,7 @@ fn audio_record_type(format: FourCC) -> Option<FourCC> {
         FourCC::EC_3 => Some(FourCC::DEC3),
         FourCC::OPUS => Some(FourCC::DOPS),
         FourCC::FLAC => Some(FourCC::DFLA),
+        FourCC::ALAC => Some(FourCC::ALAC),
         _ => None,
     }
 }

@@ -417,7 +417,7 @@ fn inventory_uses_audio_object_evidence_and_demuxes_only_supported_descriptions(
 
 #[test]
 fn flac_remains_discoverable_without_a_transport_decoder() {
-    use mp4_formats::boxes::{FlacSpecificBox, moov::MovieInventory};
+    use mp4_formats::boxes::FlacSpecificBox;
     let mut metadata = vec![
         0x80, 0, 0, 34, 0, 65, 0, 65, 0, 0, 15, 0, 0, 15, 0x0b, 0xb8, 2, 0xf0, 0, 0, 0, 65,
     ];
@@ -428,9 +428,33 @@ fn flac_remains_discoverable_without_a_transport_decoder() {
         btrt: None,
         chnl: None,
     };
+    assert_file_only_audio_inventory(entry, Mp4TrackCodec::Flac, FourCC::DFLA);
+}
+
+#[test]
+fn alac_remains_discoverable_without_a_transport_decoder() {
+    use mp4_formats::boxes::AlacSpecificBox;
+
+    let cookie = Bytes::from_static(&[
+        0, 0, 16, 0, 0, 16, 40, 10, 14, 3, 0, 255, 0, 0, 0x14, 0x44, 0, 5, 1, 0xdc, 0, 0, 0xbb,
+        0x80,
+    ]);
+    let entry = SampleEntry::Alac {
+        audio: AudioSampleEntryHeader::new(2, 44_100),
+        alac: AlacSpecificBox::try_new(cookie).unwrap(),
+        chan: None,
+        btrt: None,
+        chnl: None,
+    };
+    assert_file_only_audio_inventory(entry, Mp4TrackCodec::Alac, FourCC::ALAC);
+}
+
+fn assert_file_only_audio_inventory(entry: SampleEntry, expected: Mp4TrackCodec, record: FourCC) {
+    use mp4_formats::boxes::moov::MovieInventory;
+    let code = entry.format();
     assert_eq!(
         mp4_adapter::track::rfc6381_codec_string(&entry).as_deref(),
-        Some("fLaC")
+        Some(code.to_string().as_str())
     );
     let audio = |id, entry| {
         make_track(
@@ -454,19 +478,21 @@ fn flac_remains_discoverable_without_a_transport_decoder() {
     let content = encode_box(FourCC::MOOV, &movie).unwrap();
     let inventory = Mp4MoovTrackInventory::from_moov_box(0, 0, content.clone()).unwrap();
     let track = &inventory.tracks[0];
-    assert_eq!(track.codec, Mp4TrackCodec::Flac);
+    assert_eq!(track.codec, expected);
     assert_eq!(
         track.capabilities.reason,
-        Some(Mp4TrackCapabilityReason::UnsupportedSampleEntry {
-            fourcc: FourCC::FLAC
-        })
+        Some(Mp4TrackCapabilityReason::UnsupportedSampleEntry { fourcc: code })
     );
     assert_eq!(inventory.demux_config().audio_track_id, Some(2));
 
-    // Corrupt only dfLa.version. Strict decoding rejects it, while the
+    // Corrupt only the inner decoder box version. Strict decoding rejects it, while the
     // analysis inventory retains both descriptions in their original slots.
     let mut bad = content.to_vec();
-    let version = bad.windows(4).position(|w| w == b"dfLa").unwrap() + 4;
+    let version = bad
+        .windows(4)
+        .rposition(|w| w == record.as_bytes())
+        .unwrap()
+        + 4;
     bad[version] = 1;
     let bad = Bytes::from(bad);
     assert!(Mp4MoovTrackInventory::from_moov_box(0, 0, bad.clone()).is_err());
@@ -475,13 +501,13 @@ fn flac_remains_discoverable_without_a_transport_decoder() {
     assert!(matches!(
         kept.tracks[0].entries[0].error,
         Some(mp4_formats::errors::Mp4FormatError::UnsupportedVersion {
-            box_type: FourCC::DFLA,
+            box_type,
             version: 1
-        })
+        }) if box_type == record
     ));
     assert!(kept.tracks[1].entries[0].error.is_none());
     let tracks = inventory_moov_tracks(&kept.movie);
-    assert_eq!(tracks[0].codec, Mp4TrackCodec::Flac);
+    assert_eq!(tracks[0].codec, expected);
     assert_eq!(tracks[1].codec, Mp4TrackCodec::Aac);
 }
 
