@@ -1026,7 +1026,10 @@ usage unverified. Neither provider implements pixel-level prediction traces.
   split neighbours for luma and chroma. The decoder reads each CTU's ALF
   controls once before either tree. For multi-tile pictures, tile-local CTU
   flags populate a picture-wide ALF grid. Filtering observes the signalled
-  tile boundaries after reconstruction. [Subblock motion](../codec/vvc/src/decode/rpr/subblock.rs)
+  tile boundaries after reconstruction. [Multi-tile inter pictures](../codec/vvc/tests/decode/blocks/native_tiles.rs)
+  keep references in picture coordinates. Disabling filtering across tiles
+  still allows prediction across the corresponding reference boundaries.
+  [Subblock motion](../codec/vvc/src/decode/rpr/subblock.rs)
   checks the reconstructed motion field against the selected collocated
   picture and inter-layer slots before a picture can become a reference.
   The deblocking pass uses the original coding and transform boundaries
@@ -1042,13 +1045,12 @@ usage unverified. Neither provider implements pixel-level prediction traces.
 - [AV2](../codec/av2/src/decode.rs) requires continuity from a closed-loop key
   for each logical stream. Embedded layers share a reference map within
   that stream. The workspace pins a [rav2d revision](../Cargo.toml) for
-  8- and 10-bit reconstruction. Monochrome and 4:2:0 pictures can use
-  scaled references without a hash. For 4:2:2 and 4:4:4 the decoder checks
-  a complete raw MD5 before it returns a reconstruction. An explicit
-  redisplay can supply additional raw declarations for the same producer.
+  8- and 10-bit monochrome, 4:2:0, 4:2:2 and 4:4:4 reconstruction. For
+  4:2:2, 4:4:4 and scaled embedded pictures the decoder checks any active
+  raw MD5 declaration against all components before applying film grain.
+  An explicit redisplay can supply the first declaration for a producer.
   Ordinary temporal layers use the verified references and global motion
-  parameters. Switch
-  and RAS pictures require a backend representation that preserves reference
+  parameters. Switch and RAS pictures require a representation that preserves reference
   distances and the active prediction and restoration tools. The decoder
   joins complete tile groups without changing the source index.
   [Block inspection](decode/src/elementary/av2_blocks.rs) binds each luma
