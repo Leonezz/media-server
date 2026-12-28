@@ -1,9 +1,12 @@
 //! VP8 has no numbered display slots. VP9 slots identify reconstructed
 //! pictures, including hidden pictures and siblings within one superframe.
 use super::*;
-use crate::{SubUnit, presentation::PictureId};
+use crate::{SubUnit, presentation::PictureId, video::Vp9PictureFormat};
 use codec_vp8::frame::Vp8FrameHeader;
-use codec_vp9::header::{Vp9ColorConfig, Vp9Frame, Vp9FrameHeaderKind, Vp9Restart};
+use codec_vp9::header::{
+    Vp9ColorConfig, Vp9Frame, Vp9FrameHeader, Vp9FrameHeaderKind, Vp9Restart, Vp9SizeSource,
+    valid_reference_scale,
+};
 use wire_codec::WireDecode;
 
 #[derive(Debug, Clone, Default)]
@@ -47,19 +50,57 @@ pub(crate) struct Vp9 {
     started: bool,
     slots: [Option<PictureId>; 8],
     active_color: Option<Vp9ColorConfig>,
-    // Inter frames inherit the last coded colour. Show-existing displays
-    // inherit the colour of the selected picture, not the trigger record.
-    colors: imbl::OrdMap<PictureId, Option<Vp9ColorConfig>>,
+    // Store changes only. An unresolved size after a reset must also
+    // terminate the previous interval. Old pictures remain navigable.
+    formats: imbl::OrdMap<PictureId, Vp9PictureFormat>,
+}
+
+impl Vp9 {
+    fn format(&self, picture: PictureId) -> Option<Vp9PictureFormat> {
+        self.formats.get_prev(&picture).map(|(_, format)| *format)
+    }
+
+    // Missing input is inconclusive. A known format contradiction,
+    // however, cannot establish colour or supply inherited dimensions.
+    fn incompatible_reference(&self, header: &Vp9FrameHeader) -> bool {
+        let Some(prediction) = header.prediction() else {
+            return false;
+        };
+        if self
+            .active_color
+            .is_some_and(|c| c.validate_for(header.profile).is_err())
+        {
+            return true;
+        }
+        let references = prediction
+            .references
+            .map(|r| self.slots[usize::from(r.slot())].and_then(|id| self.format(id)));
+        if references.iter().flatten().any(|previous| {
+            previous.profile != header.profile
+                || self
+                    .active_color
+                    .zip(previous.color)
+                    .is_some_and(|(active, old)| !active.reference_compatible(old))
+        }) {
+            return true;
+        }
+        // An inherited size already fits its supplying reference. With
+        // explicit dimensions, only three known failures prove a conflict.
+        let Vp9SizeSource::Explicit(coded) = prediction.size else {
+            return false;
+        };
+        let current = coded.map(|n| n.get() as usize);
+        references.into_iter().all(|r| {
+            r.and_then(|p| p.size).is_some_and(|size| {
+                !valid_reference_scale(size.coded.map(|n| n.get() as usize), current)
+            })
+        })
+    }
 }
 
 impl Producers<Vp9> {
-    pub(crate) fn color(&self, track: TrackId, picture: PictureId) -> Option<Vp9ColorConfig> {
-        self.tracks
-            .get(&track)?
-            .algorithm
-            .colors
-            .get_prev(&picture)
-            .and_then(|(_, color)| *color)
+    pub(crate) fn format(&self, track: TrackId, picture: PictureId) -> Option<Vp9PictureFormat> {
+        self.tracks.get(&track)?.algorithm.format(picture)
     }
 }
 
@@ -123,8 +164,15 @@ impl RecordProducer<'_, Vp9> {
         {
             let slot = frame_to_show_map_idx;
             let action = self.push(ActionKind::ShowExisting { slot }, vec![unit.id]);
-            let target =
-                self.state.slots[usize::from(slot)].ok_or(MissingDependency::EmptySlot(slot));
+            let target = self.state.slots[usize::from(slot)]
+                .ok_or(MissingDependency::EmptySlot(slot))
+                .and_then(|id| {
+                    self.state
+                        .format(id)
+                        .filter(|p| p.profile == header.profile)
+                        .map(|_| id)
+                        .ok_or(MissingDependency::Vp9ProfileMismatch(slot))
+                });
             self.graph.present(action, target);
             return Ok(());
         }
@@ -137,14 +185,37 @@ impl RecordProducer<'_, Vp9> {
             header.shown(),
         );
 
-        if let Some(intra) = header.intra_info() {
+        // Preserve the coded action and display clock so the native
+        // decoder can still report the original VP9 reference error.
+        // Never inherit or publish slots across a known contradiction.
+        let incompatible = self.state.incompatible_reference(&header);
+        if incompatible {
+            self.state.reset(self.graph);
+        } else if let Some(intra) = header.intra_info() {
             self.state.active_color = Some(intra.color_config);
         }
-        let previous = self.state.colors.get_max().and_then(|(_, color)| *color);
-        if previous != self.state.active_color {
-            self.state
-                .colors
-                .insert(picture.id, self.state.active_color);
+        // Inter colour follows the last coded picture. Dimensions can
+        // select any one of the three bindings, including a slot about
+        // to be replaced by this very picture.
+        let size = header.picture_size(|slot| {
+            let id = self.state.slots[usize::from(slot)]?;
+            self.state.format(id)?.size
+        });
+        let format = Vp9PictureFormat {
+            profile: header.profile,
+            color: self.state.active_color,
+            size,
+        };
+        if self
+            .state
+            .formats
+            .get_max()
+            .is_none_or(|(_, last)| last != &format)
+        {
+            self.state.formats.insert(picture.id, format);
+        }
+        if incompatible {
+            return Ok(());
         }
         for (i, slot) in self.state.slots.iter_mut().enumerate() {
             if header.refresh_frame_flags() & (1 << i) != 0 {

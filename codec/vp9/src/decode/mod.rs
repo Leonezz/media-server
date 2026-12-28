@@ -334,7 +334,7 @@ impl SyntaxReader {
         } else {
             previous.segments.as_slice()
         };
-        let refs = h.ref_frame_idx.map(|i| {
+        let refs = h.ref_frame_idx().map(|i| {
             if h.intra {
                 None
             } else {

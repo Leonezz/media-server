@@ -82,6 +82,8 @@ pub enum MissingDependency {
     EmptySlot(u8),
     #[error("the picture in slot {0} cannot be shown again")]
     NotShowable(u8),
+    #[error("VP9 profile does not match the picture in reference slot {0}")]
+    Vp9ProfileMismatch(u8),
     #[error("the display frame ID differs from the picture in slot {0}")]
     FrameIdMismatch(u8),
     #[error("missing frame header")]

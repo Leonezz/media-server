@@ -5,7 +5,7 @@ use std::{num::NonZeroU32, ops::Range, sync::Arc};
 
 use wire_codec::BitPos;
 
-use crate::header::{Vp9ColorConfig, Vp9Profile};
+use crate::header::{Vp9ColorConfig, Vp9Profile, valid_reference_scale};
 
 use super::{
     Render,
@@ -91,21 +91,12 @@ impl From<&Header> for Reference {
 }
 
 impl Reference {
-    // §7.2 ref_frame_idx constrains these four properties. Range is
-    // display metadata and can change across a partial intra-only refresh.
     pub(super) fn compatible(&self, profile: Vp9Profile, color: Vp9ColorConfig) -> bool {
-        self.profile == profile
-            && self.color.bit_depth == color.bit_depth
-            && self.color.color_space == color.color_space
-            && self.color.subsampling_x == color.subsampling_x
-            && self.color.subsampling_y == color.subsampling_y
+        self.profile == profile && self.color.reference_compatible(color)
     }
 
     pub(super) fn can_predict(&self, width: usize, height: usize) -> bool {
-        self.width <= 2 * width
-            && self.height <= 2 * height
-            && width <= 16 * self.width
-            && height <= 16 * self.height
+        valid_reference_scale([self.width, self.height], [width, height])
     }
 }
 
@@ -121,7 +112,7 @@ impl Surface {
     pub fn new(h: &Header, render: Render<'_>) -> Self {
         let frame = Frame::new(h);
         let recording = Recording::new(h, &frame, render.capture, render.unit_bytes);
-        let refs = h.ref_frame_idx.map(|i| {
+        let refs = h.ref_frame_idx().map(|i| {
             if h.intra {
                 None
             } else {
@@ -374,7 +365,7 @@ impl Recording {
         let cells = Self::capture_cells(frame, capture);
         let map = (capture != Capture::Off).then(|| Inspection {
             blocks: Vec::new(),
-            ref_frame_idx: h.ref_frame_idx,
+            ref_frame_idx: h.ref_frame_idx(),
             segmented: h.segmentation.enabled,
             quantizers: h.quantizers,
             dequant: h.dequant,

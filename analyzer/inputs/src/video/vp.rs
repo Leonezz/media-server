@@ -9,13 +9,13 @@ use crate::{
     },
     targets as t, units as u,
 };
-use analyzer_core::{Key, model::PreviewLimit};
+use analyzer_core::{AnalysisSession, Key, model::PreviewLimit, presentation::PictureId};
 use codec_vp8::{
     frame::Vp8Frame,
     vpcc::{VpCodec, VpCodecConfigurationRecord},
 };
 use codec_vp9::{
-    header::Vp9Frame,
+    header::{Vp9ColorConfig, Vp9Frame, Vp9PictureSize, Vp9Profile},
     superframe::{Vp9Superframe, Vp9SuperframeIndex},
 };
 use wire_codec::WireInspect;
@@ -167,6 +167,33 @@ impl AccessUnits for Reader {
         };
         Outcome::new(kind, parsed.is_err())
     }
+}
+
+/// Coded facts for one VP9 reconstruction, independent of the sample
+/// that displays it. Missing references may leave just the size unknown.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Vp9PictureFormat {
+    pub profile: Vp9Profile,
+    pub color: Option<Vp9ColorConfig>,
+    pub size: Option<Vp9PictureSize>,
+}
+
+/// Resolve a hidden or visible picture without reopening its payload.
+/// For show-existing, pass the display event's target picture.
+pub fn indexed_vp9_picture(
+    session: &AnalysisSession,
+    picture: PictureId,
+) -> Option<Vp9PictureFormat> {
+    use crate::index::BuiltinSession;
+    let graph = session.presentation();
+    let producer = graph.action(graph.picture(picture)?.producer)?;
+    if session.frame(producer.record)?.codec != codecs::VP9 {
+        return None;
+    }
+    let analyzer = session.builtin()?.analyzers.video(codecs::VP9_ID)?;
+    (analyzer as &dyn std::any::Any)
+        .downcast_ref::<Producers<Vp9>>()?
+        .format(producer.track, picture)
 }
 
 /// A VP9 keyframe can initialize a decoder without an out-of-band codec

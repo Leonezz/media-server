@@ -195,7 +195,7 @@ impl Model {
                 deltas(b, f.interp_filter_probs, &mut self.interp);
             }
             deltas(b, f.is_inter_probs, &mut self.is_inter);
-            let [_, last, golden, alt] = h.sign_bias;
+            let [_, last, golden, alt] = h.sign_bias();
             if (last != golden || last != alt) && b.bit(f.non_single_reference) {
                 coding.references = if b.bit(f.reference_select) {
                     ReferenceMode::Select
