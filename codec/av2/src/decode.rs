@@ -238,16 +238,8 @@ fn check_frame(frame: &Av2CodedFrame, other: u64) -> Result<u64, DecodeError> {
         let supported = match frame.header().obu_type {
             // Switch and RAS always select explicit slots (§5.18.2).
             Av2ObuType::OpenLoopKey | Av2ObuType::Switch | Av2ObuType::RasFrame => true,
-            Av2ObuType::RegularTileGroup => info.frame_is_inter != Some(true) || mapped,
-            // Leading tiles may coexist with a bridge. Until their tile
-            // decoding is verified for a bridge source, check every slot.
-            Av2ObuType::LeadingTileGroup => {
-                (info.frame_is_inter != Some(true) || mapped)
-                    && info.reference_slots().is_some_and(|slots| {
-                        slots
-                            .iter()
-                            .all(|&slot| transition.bridge_slots & (1 << slot) == 0)
-                    })
+            Av2ObuType::RegularTileGroup | Av2ObuType::LeadingTileGroup => {
+                info.frame_is_inter != Some(true) || mapped
             }
             Av2ObuType::RegularTip | Av2ObuType::LeadingTip => {
                 mapped && info.prediction.and_then(|p| p.tip_reference_pair).is_some()

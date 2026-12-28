@@ -7,7 +7,7 @@
 
 use codec_av2::{
     assembly::{Av2AssemblyError, Av2TemporalAssembler, Av2TemporalUnit},
-    decode::{DecodeError, check_unit},
+    decode::check_unit,
     errors::Av2CodecError,
     frame::{Av2FrameContext, Av2FrameInfo, Av2Output, Av2ReferenceSources},
     obu::{Av2ObuStream, Av2ObuType},
@@ -648,20 +648,16 @@ fn cases() -> Vec<(&'static str, Vec<u8>, &'static str)> {
         "ff280d2787f2291389e4e47e15a2efb20ed58e143bc02ba8f1107ef6b727967a",
     );
 
-    result
-}
-
-fn refused() -> Vec<(Vec<u8>, usize, &'static str, &'static str)> {
     // Change the explicit list on the leading inter from [3, 2, 0, 1]
     // to [3, 7, 0, 1]. The still-live bridge in slot 7 now participates.
     let mut leading = include_bytes!("../data/avm-leading-bridge.obu").to_vec();
     leading[251] = 0xf8;
-    vec![(
-        leading,
-        2,
-        "special frame with live bridge references",
+    add(
+        "leading-slot",
+        &[&leading],
         "7f35b1b216a97aa77becf94d1359bfa952e1aa5b9d295494b0c492e5e5cec14b",
-    )]
+    );
+    result
 }
 
 fn assemble(bytes: &[u8]) -> Result<Vec<Av2TemporalUnit>, Av2CodecError> {
@@ -863,40 +859,12 @@ fn source_slots_sizes_and_wire_coordinates_survive_admission() {
     }
 }
 
-#[test]
-fn leading_tiles_cannot_read_a_live_bridge_even_in_the_first_position() {
-    let mut data = include_bytes!("../data/avm-leading-bridge.obu").to_vec();
-    // The original entropy payload is invalid for [7, 2, 0, 1]. AVM
-    // rejects this tile. Do not rely on the backend detecting corruption.
-    data[250] = 0x99;
-    let units = assemble(&data).unwrap();
-    assert_eq!(
-        units[2].frames()[2].info().reference_slots(),
-        Some(&[7, 2, 0, 1][..])
-    );
-    assert!(matches!(
-        check_unit(&units[2]),
-        Err(DecodeError::Unsupported(_))
-    ));
-}
-
-#[test]
-fn unsupported_sources_fail_at_the_first_dependent_unit() {
-    for (data, bad, reason, _) in refused() {
-        let units = assemble(&data).unwrap();
-        for unit in &units[..bad] {
-            check_unit(unit).unwrap();
-        }
-        assert!(matches!(check_unit(&units[bad]), Err(DecodeError::Unsupported(s)) if s == reason));
-    }
-}
-
 #[cfg(feature = "decode")]
 mod pixels {
     use super::super::grain::{avm_output, visible_bytes};
     use super::*;
     use codec_av2::{
-        decode::{Decoder, OutputMode, Picture},
+        decode::{DecodeError, Decoder, OutputMode, Picture},
         frame::Av2FrameSources,
     };
     use sha2::{Digest, Sha256};
@@ -910,8 +878,14 @@ mod pixels {
         let mut slots = Av2ReferenceSources::default();
         let mut pictures: Vec<Option<Picture>> = Vec::new();
         let mut bytes = Vec::new();
+        let mut order = codec_av2::assembly::Av2OutputOrder::default();
+        let mut delayed = std::collections::BTreeMap::new();
         for unit in units {
-            for (i, frame) in unit.frames().iter().enumerate() {
+            let releases = order.observe_unit(unit, |i| pictures.len() + i).unwrap();
+            for (i, (frame, release)) in unit.frames().iter().zip(releases).enumerate() {
+                for index in release.before {
+                    bytes.extend(delayed.remove(&index).unwrap());
+                }
                 let source = slots.observe(frame, i == 0, pictures.len()).unwrap();
                 let pic = decoder.decode_frame(unit, i).unwrap();
                 let rendered = display
@@ -930,8 +904,13 @@ mod pixels {
                             assert_eq!(visible_bytes(out), visible_bytes(&pic));
                         }
                     }
-                    if frame.output() == Av2Output::Immediate {
-                        bytes.extend(visible_bytes(rendered.as_ref().unwrap_or(&pic)));
+                    let out = rendered.as_ref().unwrap_or(&pic);
+                    match frame.output() {
+                        Av2Output::Immediate => bytes.extend(visible_bytes(out)),
+                        Av2Output::Implicit => {
+                            delayed.insert(pictures.len(), visible_bytes(out));
+                        }
+                        _ => {}
                     }
                     pictures.push(Some(pic));
                 } else {
@@ -954,6 +933,10 @@ mod pixels {
                     } else {
                         bytes.extend(visible_bytes(producer.as_ref().unwrap()));
                     }
+                    pictures.push(None);
+                }
+                for index in release.after {
+                    bytes.extend(delayed.remove(&index).unwrap());
                 }
             }
         }
@@ -1031,51 +1014,52 @@ mod pixels {
     #[ignore = "requires the AVM v1.0.0 avmdec reference decoder on PATH"]
     fn compare_every_display_byte_with_avm() {
         verify(true);
-        for (data, _, _, hash) in refused() {
-            let units = assemble(&data).unwrap();
-            assert_eq!(
-                format!(
-                    "{:x}",
-                    Sha256::digest(avm_output(&units, OutputMode::Reconstruction))
-                ),
-                hash
-            );
-        }
     }
 
     #[test]
-    fn a_refusal_or_seek_discards_the_whole_bridge_map() {
+    fn a_corrupt_leading_tile_or_seek_discards_the_whole_bridge_map() {
+        // AVM accepts [3, 7, 0, 1] in leading-slot. Moving slot 7
+        // to the first position makes this particular tile undecodable.
+        let mut data = include_bytes!("../data/avm-leading-bridge.obu").to_vec();
+        data[250] = 0x99;
+        let units = assemble(&data).unwrap();
+        assert_eq!(
+            units[2].frames()[2].info().reference_slots(),
+            Some(&[7, 2, 0, 1][..])
+        );
+        check_unit(&units[2]).unwrap();
         let (_, clean, hash) = cases().into_iter().find(|v| v.0 == "native-half").unwrap();
         let clean = assemble(&clean).unwrap();
         let mut decoder = Decoder::default();
-        for (data, bad, reason, _) in refused() {
-            let units = assemble(&data).unwrap();
-            for unit in &units[..bad] {
-                for i in 0..unit.frames().len() {
-                    decoder.decode_frame(unit, i).unwrap();
-                }
+        for unit in &units[..2] {
+            for i in 0..unit.frames().len() {
+                decoder.decode_frame(unit, i).unwrap();
             }
-            assert!(
-                matches!(decoder.decode_frame(&units[bad], 0), Err(DecodeError::Unsupported(s)) if s == reason)
-            );
-            assert!(matches!(
-                decoder.decode_frame(&units[bad], 0),
-                Err(DecodeError::MissingReference)
-            ));
-            let mut output = Vec::new();
-            for unit in &clean {
-                for i in 0..unit.frames().len() {
-                    if let Some(pic) = decoder.decode_frame(unit, i).unwrap() {
-                        output.extend(visible_bytes(&pic));
-                    }
-                }
-            }
-            assert_eq!(format!("{:x}", Sha256::digest(&output)), hash);
-            decoder.reset();
-            assert!(matches!(
-                decoder.decode_frame(&clean[1], 0),
-                Err(DecodeError::MissingReference)
-            ));
         }
+        for i in 0..2 {
+            decoder.decode_frame(&units[2], i).unwrap();
+        }
+        assert!(matches!(
+            decoder.decode_frame(&units[2], 2),
+            Err(DecodeError::Backend(rav2d::Rav2dError::InvalidData))
+        ));
+        assert!(matches!(
+            decoder.decode_frame(&units[2], 0),
+            Err(DecodeError::MissingReference)
+        ));
+        let mut output = Vec::new();
+        for unit in &clean {
+            for i in 0..unit.frames().len() {
+                if let Some(pic) = decoder.decode_frame(unit, i).unwrap() {
+                    output.extend(visible_bytes(&pic));
+                }
+            }
+        }
+        assert_eq!(format!("{:x}", Sha256::digest(&output)), hash);
+        decoder.reset();
+        assert!(matches!(
+            decoder.decode_frame(&clean[1], 0),
+            Err(DecodeError::MissingReference)
+        ));
     }
 }
