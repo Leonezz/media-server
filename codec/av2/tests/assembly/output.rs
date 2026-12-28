@@ -391,6 +391,47 @@ fn multistream_with_pending(a: &mut Av2TemporalAssembler, order: &mut Av2OutputO
 }
 
 #[test]
+fn closed_sample_entry_replacement_releases_all_old_streams_in_order() {
+    let mut a = Av2TemporalAssembler::default();
+    let mut order = Av2OutputOrder::default();
+    multistream_with_pending(&mut a, &mut order);
+    // The new entry has a fresh assembler, with no shared position or DPB.
+    for records in [
+        vec![td(), seq(), clk()],
+        vec![
+            td(),
+            operation(false),
+            seq(),
+            clk(),
+            in_extended_layer(seq(), 1),
+            in_extended_layer(clk(), 1),
+        ],
+    ] {
+        let mut next = Av2TemporalAssembler::default();
+        let restart = assemble(&mut next, records).unwrap();
+        assert!(restart.is_closed_random_access());
+        assert_eq!(
+            order.clone().finish_before_reconfiguration(&restart),
+            [2, 4, 12, 14]
+        );
+        let dependent = assemble(
+            &mut next,
+            vec![
+                td(),
+                picture_at(Kind::RegularTileGroup, 0, Av2Output::Implicit, None, 1, 1),
+            ],
+        )
+        .unwrap();
+        assert!(
+            order
+                .clone()
+                .finish_before_reconfiguration(&dependent)
+                .is_empty()
+        );
+    }
+}
+
+#[test]
 fn cmvs_end_flushes_every_stream_before_the_new_first_instruction() {
     for changed in [true, false] {
         let mut a = Av2TemporalAssembler::default();

@@ -107,17 +107,24 @@ impl<T> Av2OutputOrder<T> {
     }
 
     /// Consume an old scheduler when a continuous track replaces the assembler
-    /// and its out-of-band parameter sets. Only a validated, single-stream CLK
-    /// proves the release of earlier pictures (§7.21.6). A gap or EOF supplies
+    /// and its out-of-band parameter sets. A validated closed random access
+    /// releases the preceding pictures (§§7.3.2, 7.21.6). A gap or EOF supplies
     /// no such proof. Callers must discard the scheduler at any discontinuity.
     pub fn finish_before_reconfiguration(mut self, successor: &Av2TemporalUnit) -> Vec<T> {
-        let mut before = Vec::new();
-        if successor.is_closed_random_access()
-            && let Some(layer) = self.layers.get_mut(&0)
-        {
-            layer.flush(None, &mut before);
+        if !successor.is_closed_random_access() {
+            return Vec::new();
         }
-        before
+        self.flush_streams()
+    }
+
+    fn flush_streams(&mut self) -> Vec<T> {
+        // Logical stream order is stable even when an MSDO renumbers X.
+        // Different streams need not have comparable display positions.
+        let mut outputs = Vec::new();
+        for layer in self.layers.values_mut() {
+            layer.flush(None, &mut outputs);
+        }
+        outputs
     }
 
     /// Observe a complete TU in decoding order. The closure supplies a producer
@@ -145,11 +152,7 @@ impl<T> Av2OutputOrder<T> {
         }
         let mut previous = Vec::new();
         if unit.ends_previous_multistream() {
-            // Include streams absent from this TU. Different streams need
-            // not have comparable order hints or aligned random access points.
-            for layer in self.layers.values_mut() {
-                layer.flush(None, &mut previous);
-            }
+            previous = self.flush_streams();
             self.reset();
         }
         let mut result = Vec::with_capacity(unit.frames().len());
