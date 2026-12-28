@@ -1,6 +1,9 @@
 //! VTM 24.0, 10-bit 4:2:0 or monochrome, CTU 64 or 128, one tile per rectangular slice.
 //! These use the same low-delay P configuration as COLUMNS. No SAO,
 //! ALF or TMVP. Each WPP context handoff stays inside one VCL NAL.
+#[path = "wpp/columns.rs"]
+mod columns;
+
 use super::super::{assert_motion, native_sha256};
 use super::{
     BlockMapError, COLUMNS, DecodeSupport, Decoder, HashCheck, HashMethod, VvcOutputOrder,
@@ -441,11 +444,11 @@ fn a_skipped_cu_may_have_only_one_coded_bin() {
     let wide = include_bytes!("../../vtm-wpp-slices-skip-wide.vvc");
     let chain = include_bytes!("../../vtm-wpp-slices-sparse-p.vvc");
     for (stream, candidates, enabled, inter_count) in [
-        (&single[..], 1, false, None),
-        (two, 2, false, Some(256)),
-        (mmvd, 1, true, Some(256)),
-        (wide, 1, false, Some(64)),
-        (chain, 6, false, Some(256)),
+        (&single[..], 1, false, 256),
+        (two, 2, false, 256),
+        (mmvd, 1, true, 256),
+        (wide, 1, false, 64),
+        (chain, 6, false, 256),
     ] {
         let frames = assemble(stream);
         let seq = frames[0].config().sequence();
@@ -469,18 +472,13 @@ fn a_skipped_cu_may_have_only_one_coded_bin() {
                 .iter()
                 .map(|s| s.unparsed_rbsp_bits)
                 .sum();
-            assert_eq!(bits, if inter_count == Some(64) { 1024 } else { 4096 });
-            if let Some(count) = inter_count {
-                let map = picture.block_map().unwrap();
-                assert_eq!(map.units().len(), count);
-                assert!(map.units().iter().all(|cu| cu.skip && cu.merge));
-                assert_motion(picture, (511, 2047), 0, i as i32 - 1, [0, 0]);
-            } else {
-                assert_eq!(
-                    picture.block_map(),
-                    Err(BlockMapError::Unsupported("tile or slice partitions"))
-                );
-            }
+            assert_eq!(bits, if inter_count == 64 { 1024 } else { 4096 });
+            // With a single candidate the arithmetic proof alone no
+            // longer fits. The adjacent-column bound still does.
+            let map = picture.block_map().unwrap();
+            assert_eq!(map.units().len(), inter_count);
+            assert!(map.units().iter().all(|cu| cu.skip && cu.merge));
+            assert_motion(picture, (511, 2047), 0, i as i32 - 1, [0, 0]);
         }
     }
     check_termination(
@@ -600,14 +598,12 @@ fn a_global_dual_tree_applies_to_the_intra_picture_only() {
         let pictures = alongside(stream, 4 * BUDGET);
         assert_eq!(native_sha256(&pictures[0]), intra_pixels);
         assert_eq!(native_sha256(&pictures[1]), inter_pixels);
-        if dual {
-            assert_eq!(
-                pictures[0].block_map(),
-                Err(BlockMapError::Unsupported("tile or slice partitions"))
-            );
-        } else {
-            assert_eq!(pictures[0].block_map().unwrap().units().len(), 979);
-        }
+        // The global dual-tree picture uses a column window. Neither
+        // P picture has a global chroma tree.
+        assert_eq!(
+            pictures[0].block_map().unwrap().units().len(),
+            if dual { 919 } else { 979 }
+        );
         let map = pictures[1].block_map().unwrap();
         assert_eq!(map.units().len(), inter_count);
         let last = map.at(503, 4183).unwrap();
@@ -666,9 +662,17 @@ fn an_intra_chroma_tree_charges_one_leaf_per_sixteen_chroma_samples() {
         native_sha256(&pictures[0]),
         "ac7c429a261f41e86052db79fdba30356f34955e6302fe679be7e9384c95fa12"
     );
+    // At 2064 lines the chroma tree is projected two columns at a time.
     assert_eq!(
-        pictures[0].block_map(),
-        Err(BlockMapError::Unsupported("tile or slice partitions"))
+        trace_digest(&pictures, true),
+        "a2000be0fa2b77b109abe6944950a2b6cc889dca8131514712d1250857f69399"
+    );
+    check_termination(
+        above,
+        0,
+        1362,
+        "VVC slice 2, CABAC subset 17 at slice data RBSP byte 34, local CTU row 17",
+        "byte_alignment_bit_equal_to_zero",
     );
     let extra = [&above[..1734], &[1], &above[1734..]].concat();
     check_bad_tail(

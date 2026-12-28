@@ -1,6 +1,8 @@
 //! §8.8.3.1. Retain component-specific block boundaries and actual
 //! post-merge motion while each tile's walker is alive. Inter CUs have
-//! uniform motion on the 4×4 grid. Filter the assembled picture once.
+//! uniform motion on the 4×4 grid. Filter the assembled picture or
+//! its complete adjacent columns in the same directional order.
+mod columns;
 use oxideav_h266::{
     coding_tree::TreeType,
     ctu::CtuWalker,
@@ -23,15 +25,16 @@ use crate::decode::{
 
 pub(super) use crate::decode::deblocking::MAX_CUS;
 
-// Independent of the optional CU map. The motion grid allocated
-// after the tile scratch is dropped is bounded by the tile work
-// limit at half the maximum picture area.
+// Independent of the optional CU map. The picture-wide pass drops
+// the tile scratch before building the motion grid. Column windows
+// reuse that scratch and reserve their grids in the window limit.
 #[derive(Default)]
 pub(super) struct ProjectedTiles {
     cus: Vec<DeblockCu>,
     trees: Vec<TreeType>,
     motion: Vec<DeblockMvCell>,
     failed: Option<DecodeError>,
+    columns: Option<columns::Window>,
 }
 
 struct Records {
@@ -74,7 +77,7 @@ impl ProjectedTiles {
     }
 
     fn push(&mut self, tree: TreeType, leaf: DeblockCu) {
-        if self.cus.len() == MAX_CUS {
+        if self.cus.len() == self.columns.as_ref().map_or(MAX_CUS, |c| c.limits.raw) {
             self.stop(DecodeError::Limit);
             return;
         }
@@ -102,6 +105,9 @@ impl ProjectedTiles {
     }
 
     fn records(mut self, needs_filter: bool) -> Result<Records> {
+        if self.columns.is_some() {
+            return Err(DecodeError::InconsistentPicture);
+        }
         if needs_filter && let Some(error) = self.failed {
             return Err(error);
         }
@@ -152,26 +158,34 @@ impl ProjectedTiles {
         let layout = walker.layout();
         let w = layout.pic_width_luma.div_ceil(CELL) as usize;
         let h = layout.pic_height_luma.div_ceil(CELL) as usize;
-        let mut cells = vec![DeblockMvCell::default(); w * h];
-        for (cu, cell) in cus.iter().zip(motion) {
-            let start = (cu.x / CELL) as usize;
-            let end = (cu.x + cu.w).div_ceil(CELL) as usize;
-            for y in cu.y / CELL..(cu.y + cu.h).div_ceil(CELL) {
-                let row = y as usize * w;
-                cells
-                    .get_mut(row + start..row + end)
-                    .ok_or(DecodeError::InconsistentPicture)?
-                    .fill(cell);
-            }
-        }
-        let grid = DeblockMvGrid {
-            cells,
-            cells_w: w,
-            cells_h: h,
-        };
+        let grid = motion_grid(w, h, cus.iter().zip(motion))?;
         apply(walker, frame, &cus, chroma.as_deref(), &grid);
         Ok(())
     }
+}
+
+fn motion_grid<'a>(
+    w: usize,
+    h: usize,
+    records: impl Iterator<Item = (&'a DeblockCu, DeblockMvCell)>,
+) -> Result<DeblockMvGrid> {
+    let mut cells = vec![DeblockMvCell::default(); w * h];
+    for (cu, cell) in records {
+        let start = (cu.x / CELL) as usize;
+        let end = (cu.x + cu.w).div_ceil(CELL) as usize;
+        for y in cu.y / CELL..(cu.y + cu.h).div_ceil(CELL) {
+            let row = y as usize * w;
+            cells
+                .get_mut(row + start..row + end)
+                .ok_or(DecodeError::InconsistentPicture)?
+                .fill(cell);
+        }
+    }
+    Ok(DeblockMvGrid {
+        cells,
+        cells_w: w,
+        cells_h: h,
+    })
 }
 
 pub(super) fn coded_leaf(
@@ -246,6 +260,18 @@ pub(super) fn apply(
     chroma: Option<&[DeblockCu]>,
     grid: &DeblockMvGrid,
 ) {
+    apply_excluding(walker, frame, cus, chroma, grid, &[], &[]);
+}
+
+fn apply_excluding(
+    walker: &CtuWalker<'_, '_>,
+    frame: &mut PictureBuffer,
+    cus: &[DeblockCu],
+    chroma: Option<&[DeblockCu]>,
+    grid: &DeblockMvGrid,
+    columns: &[u32],
+    rows: &[u32],
+) {
     let layout = walker.layout();
     let sps = walker.sps();
     let sh = walker.slice_header();
@@ -270,8 +296,8 @@ pub(super) fn apply(
         Some(grid),
         &params,
         u32::from(sps.sps_chroma_format_idc),
-        &[],
-        &[],
+        columns,
+        rows,
     );
 }
 

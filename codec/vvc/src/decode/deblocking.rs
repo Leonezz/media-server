@@ -114,6 +114,19 @@ pub(super) enum FilterPlan {
     // list. The picture-wide filter and temporal export need both.
     Rebind([usize; 2]),
     Separate,
+    Columns(ColumnLimits),
+}
+
+impl FilterPlan {
+    pub(super) fn separate(self) -> bool {
+        matches!(self, Self::Separate | Self::Columns(_))
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) struct ColumnLimits {
+    pub(super) raw: usize,
+    pub(super) projected: usize,
 }
 
 // §8.8.1. Independent regions may require a separate full-size
@@ -173,6 +186,16 @@ fn fits_projection(
     min_cb: u32,
     dual_intra: bool,
 ) -> bool {
+    leaf_bound((width, height), format, min_cb, dual_intra)
+        .is_some_and(|(cells, extra)| cells + extra <= MAX_CUS as u64)
+}
+
+fn leaf_bound(
+    (width, height): (u32, u32),
+    format: VvcChromaFormat,
+    min_cb: u32,
+    dual_intra: bool,
+) -> Option<(u64, u64)> {
     let cells = u64::from(width.div_ceil(min_cb)) * u64::from(height.div_ceil(min_cb));
     let chroma = match format {
         VvcChromaFormat::Monochrome => 0,
@@ -180,9 +203,55 @@ fn fits_projection(
         VvcChromaFormat::Yuv420 if min_cb == 4 => cells.div_ceil(2),
         VvcChromaFormat::Yuv420 if dual_intra => cells,
         VvcChromaFormat::Yuv420 => 0,
-        VvcChromaFormat::Yuv422 | VvcChromaFormat::Yuv444 => return false,
+        VvcChromaFormat::Yuv422 | VvcChromaFormat::Yuv444 => return None,
     };
-    cells + chroma <= MAX_CUS as u64
+    Some((cells, chroma))
+}
+
+// §§7.3.11.3, 7.3.11.9 and 8.8.3.1. For full-height tile columns
+// keep only adjacent columns. The directional exclusions cover CU
+// edges, so the SPS must also rule out any interior transform edges.
+// Global dual trees first divide 128x128 CTUs into 64x64 quadrants.
+pub(super) fn columns(config: &VvcConfig, kind: VvcSliceType) -> Option<FilterPlan> {
+    let sps = config.sequence();
+    let ctu = 1 << (5 + sps.prefix.sps_log2_ctu_size_minus5);
+    let dual = kind == VvcSliceType::I && sps.sps_qtbtt_dual_tree_intra_flag == Some(true);
+    let (width, height) = config.reference_geometry().coded_size();
+    if sps.sps_isp_enabled_flag
+        || (kind != VvcSliceType::I && sps.sps_sbt_enabled_flag)
+        || (ctu > 64 && !dual)
+        || (ctu > 32 && sps.sps_max_luma_transform_size_64_flag != Some(true))
+        || config.picture().tile_count() != width.div_ceil(ctu)
+    {
+        return None;
+    }
+    column_limits(
+        (2 * ctu, height),
+        sps.prefix.sps_chroma_format_idc,
+        1 << (2 + sps.sps_log2_min_luma_coding_block_size_minus2),
+        dual,
+    )
+    .map(FilterPlan::Columns)
+}
+
+fn column_limits(
+    size: (u32, u32),
+    format: VvcChromaFormat,
+    min_cb: u32,
+    dual: bool,
+) -> Option<ColumnLimits> {
+    let (cells, extra) = leaf_bound(size, format, min_cb, dual)?;
+    let raw = cells + extra;
+    // A joint leaf can occur on both component grids in a local
+    // dual tree. Reserve those copies at the same time as the raw
+    // records. One further record covers four 4x4 grid cells and
+    // the row/column masks (checked against decoder types at build).
+    let projected = cells * if extra == 0 { 1 } else { 2 };
+    let grid = u64::from(size.0.div_ceil(4)) * u64::from(size.1.div_ceil(4));
+    (raw + projected + grid.div_ceil(4) <= MAX_CUS as u64).then_some(ColumnLimits {
+        raw: raw as usize,
+        projected: projected as usize,
+    })
 }
 
 // §§7.3.11.5 and 7.3.11.10. With palette, IBC, BDPCM and ACT off every
@@ -331,6 +400,27 @@ pub(super) fn plan<S, T>(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn adjacent_columns_charge_raw_records_component_copies_and_grids_together() {
+        use VvcChromaFormat::*;
+        // 17,472 cells, up to 8,736 local chroma leaves, two 17,472
+        // component copies and 4,368 grid units use 65,520 slots.
+        let fit = column_limits((128, 2184), Yuv420, 4, false).unwrap();
+        assert_eq!((fit.raw, fit.projected), (26_208, 34_944));
+        assert!(column_limits((128, 2192), Yuv420, 4, false).is_none());
+        let dual = column_limits((256, 1080), Yuv420, 4, true).unwrap();
+        assert_eq!((dual.raw, dual.projected), (21_600, 34_560));
+        let mono = column_limits((128, 2192), Monochrome, 4, false).unwrap();
+        assert_eq!((mono.raw, mono.projected), (17_536, 17_536));
+        assert!(column_limits((128, 8200), Yuv420, 8, false).is_some());
+        assert!(column_limits((128, 6560), Yuv420, 8, true).is_none());
+        for format in [Yuv422, Yuv444] {
+            assert!(column_limits((128, 800), format, 4, false).is_none());
+        }
+        assert!(column_limits((u32::MAX, u32::MAX), Yuv420, 4, true).is_none());
+        assert!(!within_work_limit((3840, 2160), 30));
+    }
 
     #[test]
     fn independent_trees_and_partial_cells_share_the_projection_limit() {

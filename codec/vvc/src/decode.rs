@@ -166,7 +166,7 @@ impl SampleCount {
             Ok::<_, DecodeError>(())
         };
         let (width, height) = config.reference_geometry().coded_size();
-        if plan == FilterPlan::Separate {
+        if plan.separate() {
             add((width, height))?;
         }
         for shift in shifts {
@@ -668,7 +668,7 @@ impl DecodePath {
             // StreamDecoder does not return a motion field. For a Walker
             // the decoded motion and pre-filter planes can still prove
             // that no affected edge exists, even with no DPH.
-            if (path == Self::Stream || filters == FilterPlan::Separate)
+            if (path == Self::Stream || filters.separate())
                 && may_need_chroma_proof(au)
                 && picture_hashes(au).iter().next().is_none()
             {
@@ -761,7 +761,7 @@ impl DecodePath {
             // Native references retain the walker's prediction samples.
             filters = plan;
             sampling = Sampling::NativeSubsets;
-        } else if filters == FilterPlan::Separate {
+        } else if filters.separate() {
             check_buffers(au.config(), &[], filters)?;
         } else if native && native_wavefront(au) {
             sampling = Sampling::NativeSubsets;
@@ -907,7 +907,7 @@ fn native_tile_plan<S, T>(
     }
     let first = &au.slices()[0];
     let intra = first.slice_type() == crate::access::VvcSliceType::I;
-    if let [slice] = au.slices() {
+    let plan = if let [slice] = au.slices() {
         if seq.prefix.sps_chroma_format_idc != VvcChromaFormat::Yuv420
             || !supports_tile_filters(au)
             || (!intra
@@ -917,11 +917,14 @@ fn native_tile_plan<S, T>(
         {
             return Ok(None);
         }
-    } else if !native_slice_tiles(au, batch) {
+        FilterPlan::Separate
+    } else if let Some(plan) = native_slice_tiles(au, batch) {
+        plan
+    } else {
         return Ok(None);
-    }
+    };
     match separate_tiles(config) {
-        Ok(plan) => Ok(Some(plan)),
+        Ok(_) => Ok(Some(plan)),
         // Preserve the native path above the extra work or scratch
         // budget unless large intra CUs require 32-sample TU splits.
         Err(DecodeError::Limit) if !intra || !tiled_transforms(config) => Ok(None),
@@ -932,10 +935,13 @@ fn native_tile_plan<S, T>(
 // §§6.5.1, 7.3.11.1. In tile raster order, each slice owns exactly
 // one complete one-CTU-wide tile. WPP synchronizes only within it.
 // Do not project multiple slice-specific filters onto one picture.
-fn native_slice_tiles<S, T>(au: &CodedPicture<'_, S>, batch: &VvcOutputBatch<T>) -> bool {
+fn native_slice_tiles<S, T>(
+    au: &CodedPicture<'_, S>,
+    batch: &VvcOutputBatch<T>,
+) -> Option<FilterPlan> {
     let config = au.config();
     let Some(grid) = &config.picture().grid else {
-        return false;
+        return None;
     };
     let ph = au.picture_header();
     let slices = au.slices();
@@ -961,7 +967,7 @@ fn native_slice_tiles<S, T>(au: &CodedPicture<'_, S>, batch: &VvcOutputBatch<T>)
             crate::access::VvcSliceType::I | crate::access::VvcSliceType::P
         )
     {
-        return false;
+        return None;
     }
     let filter = deblocking::effective(au, first);
     for (i, ((slice, rect), refs)) in slices
@@ -982,24 +988,22 @@ fn native_slice_tiles<S, T>(au: &CodedPicture<'_, S>, batch: &VvcOutputBatch<T>)
             || slice_alf(au, slice)
             || deblocking::effective(au, slice) != filter
         {
-            return false;
+            return None;
         }
         for (list, count) in refs.lists.iter().zip(slice.active_counts()) {
             let Ok(active) = active_bindings(list, count) else {
-                return false;
+                return None;
             };
             if active.iter().any(|entry| {
                 !matches!(entry.source, VvcReferenceSource::Picture { .. })
                     || entry.scale.is_none_or(|s| s.constraints_active)
                     || short_term_poc(batch.poc, entry).is_err()
             }) {
-                return false;
+                return None;
             }
         }
     }
-    // A short payload may fit even above the SPS partition bound.
-    // Otherwise only the native final position is visible.
-    filter.is_none()
+    if filter.is_none()
         || deblocking::independent(au)
         || deblocking::fits_subsets(
             first.slice_type(),
@@ -1009,6 +1013,10 @@ fn native_slice_tiles<S, T>(au: &CodedPicture<'_, S>, batch: &VvcOutputBatch<T>)
                 .zip(rectangles)
                 .map(|(slice, rect)| (slice.unparsed_rbsp_bits, rect.height_in_ctus)),
         )
+    {
+        return Some(FilterPlan::Separate);
+    }
+    deblocking::columns(config, first.slice_type())
 }
 
 fn supports_tile_filters<S>(au: &CodedPicture<'_, S>) -> bool {

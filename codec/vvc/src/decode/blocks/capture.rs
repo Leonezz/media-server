@@ -574,9 +574,33 @@ impl Capture {
         Ok(consumed)
     }
 
+    pub(in crate::decode) fn start_columns(
+        &mut self,
+        limits: deblocking::ColumnLimits,
+    ) -> std::result::Result<(), DecodeError> {
+        self.edges
+            .as_mut()
+            .ok_or(DecodeError::InconsistentPicture)?
+            .start_columns(limits);
+        Ok(())
+    }
+
+    pub(in crate::decode) fn filter_column(
+        &mut self,
+        walker: &CtuWalker<'_, '_>,
+        rect: Rect,
+        scratch: &mut PictureBuffer,
+        frame: &mut PictureBuffer,
+    ) -> std::result::Result<(), DecodeError> {
+        self.edges
+            .as_mut()
+            .ok_or(DecodeError::InconsistentPicture)?
+            .filter_column(walker, rect, scratch, frame)
+    }
+
     // A split grid has already used the original picture edges. Crossing
-    // tiles contribute raw samples to a single pass in finish(). Neither
-    // case can also run the walker's native filter chain.
+    // tiles defer filtering to the column window or the picture pass.
+    // Neither case can also run the walker's native filter chain.
     pub(in crate::decode) fn deferred_deblocking(&self) -> bool {
         self.edges.as_ref().is_some_and(TileEdges::deferred) || self.subblocks.applied()
     }

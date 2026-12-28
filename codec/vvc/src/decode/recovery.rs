@@ -253,10 +253,10 @@ impl Recovery {
         } else {
             None
         };
-        if require_tiles && (plan.filters != FilterPlan::Separate || local.is_none()) {
+        if require_tiles && (!plan.filters.separate() || local.is_none()) {
             return Err(DecodeError::InconsistentPicture);
         }
-        let separate = plan.filters == FilterPlan::Separate || local.is_some();
+        let separate = plan.filters.separate() || local.is_some();
         let steps = local.as_ref().map_or(slices.len(), Vec::len);
         let tiled = steps > slices.len();
         let slice_index = |step| if tiled { 0 } else { step };
@@ -379,6 +379,9 @@ impl Recovery {
             rows,
             sample_cus,
         )?;
+        if let FilterPlan::Columns(limits) = plan.filters {
+            capture.start_columns(limits)?;
+        }
         let mut adjusted = Vec::with_capacity(shifts.len());
         for shift in shifts {
             // Same-layer STRPs never share this AU's POC (§8.3.1).
@@ -537,6 +540,9 @@ impl Recovery {
                         .map_err(backend)?;
                 }
                 region::samples(rect, surface.chroma, work, &mut frame)?;
+                if matches!(plan.filters, FilterPlan::Columns(_)) {
+                    capture.filter_column(&walker, rect, work, &mut frame)?;
+                }
                 if retain {
                     region::motion(rect, walker.motion_field_for_temporal(), &mut temporal)?;
                 }
