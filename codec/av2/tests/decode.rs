@@ -100,6 +100,9 @@ mod mlayer;
 #[path = "decode/multistream.rs"]
 mod multistream;
 
+#[path = "decode/quantization.rs"]
+mod quantization;
+
 #[path = "decode/switch.rs"]
 mod switch;
 

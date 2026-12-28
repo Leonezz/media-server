@@ -187,14 +187,6 @@ fn check_frame(frame: &Av2CodedFrame, other: u64) -> Result<u64, DecodeError> {
         return Err(DecodeError::MissingReference);
     }
     switch::check(frame)?;
-    // The backend only implements the default tables. A reset or an
-    // unselected custom level does not change the decoded coefficients.
-    if frame
-        .quantization_matrix_levels()
-        .any(|level| frame.quantization_matrix(level).is_some())
-    {
-        return Err(DecodeError::Unsupported("custom quantization matrix"));
-    }
     let info = frame.info();
     mlayer::check(frame)?;
     if info
@@ -790,7 +782,7 @@ impl LayerDecoder {
         let hint = hints.project(frame)?;
         let data = annex_b(unit, index, frame, hint, adjustments)?;
         let decoder = self.active.as_mut().ok_or(DecodeError::MissingReference)?;
-        let picture = backend_picture(decoder, data)?;
+        let picture = backend_picture(decoder, quantization::packet(frame, data)?)?;
         if let Some(prepared) = motion {
             prepared.verify(&picture)?;
         }
@@ -803,9 +795,9 @@ impl LayerDecoder {
 #[cfg(feature = "decode")]
 fn backend_picture(
     decoder: &mut rav2d::Decoder,
-    data: Vec<u8>,
+    data: Data,
 ) -> Result<rav2d::Picture, DecodeError> {
-    decoder.send_data(Some(Data::wrap(data)))?;
+    decoder.send_data(Some(data))?;
     let picture = decoder.get_picture()?;
     match decoder.get_picture() {
         Err(Rav2dError::Again) => Ok(picture),

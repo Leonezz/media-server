@@ -569,6 +569,7 @@ pub(super) fn annex_b(
             o.header().obu_type,
             Av2ObuType::SequenceHeader
                 | Av2ObuType::MultiFrameHeader
+                | Av2ObuType::QuantizationMatrix
                 | Av2ObuType::FilmGrain
                 | Av2ObuType::ContentInterpretation
         ))

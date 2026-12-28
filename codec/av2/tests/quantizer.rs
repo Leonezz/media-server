@@ -871,6 +871,7 @@ fn svt_key_keeps_the_same_tile_while_referencing_a_user_defined_matrix() {
         let unit = a.finish().unwrap().unwrap();
         let frame = &unit.frames()[0];
         assert!(unit.is_closed_random_access());
+        codec_av2::decode::check_unit(&unit).unwrap();
         assert_eq!(frame.quantization_matrix(14).is_some(), custom);
         assert_eq!(
             matrix_source(&unit),

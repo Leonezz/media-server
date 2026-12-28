@@ -137,7 +137,7 @@ fn read_slot(
         Av2ObuHeader::new(Av2ObuType::RegularSef),
         payload.into_bytes(),
     )?;
-    let raw = backend_picture(decoder, request.encode_to_vec()?)?;
+    let raw = backend_picture(decoder, rav2d::Data::wrap(request.encode_to_vec()?))?;
     let layout = match seq.prefix.chroma_format_idc {
         Av2ChromaFormat::Monochrome => PixelLayout::I400,
         Av2ChromaFormat::Yuv420 => PixelLayout::I420,
