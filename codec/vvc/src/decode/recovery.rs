@@ -376,6 +376,7 @@ impl Recovery {
                 .map_err(backend)?;
             check
         };
+        let blocks = capture.finish(&walker, &mut frame)?;
         let decoded = Reconstruction {
             poc: batch.poc,
             chroma_format_idc: surface.chroma as u8,
@@ -387,7 +388,7 @@ impl Recovery {
                 surface.crop.width as usize,
                 surface.crop.height as usize,
             ),
-            blocks: capture.finish(),
+            blocks,
         };
         let picture = Picture::checked(decoded, au, batch.poc, verify_chroma)?;
         if retain {

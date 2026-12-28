@@ -1,11 +1,14 @@
-//! H.266 V4 §8.8.3.5. Separate RPR tile reconstruction can only
-//! omit a crossing deblocking pass if every edge has bS equal to zero.
+//! H.266 V4 §8.8.3.5. Separate RPR tiles need a crossing pass only
+//! if a boundary has nonzero bS. In that case a whole-picture luma
+//! pass is safe when *every interior edge* has already been proven inert.
 //! Retain one row and column of actual post-merge motion, independently
 //! of the optional block map and its budget.
 use oxideav_h266::{
     coding_tree::TreeType,
+    ctu::CtuWalker,
     inter::MotionField,
     leaf_cu::{CuPredMode, LeafCuInfo, LeafCuResidual},
+    reconstruct::PictureBuffer,
 };
 
 use super::{CELL, Rect, Translation, capture::translations};
@@ -13,6 +16,9 @@ use crate::{
     decode::DecodeError,
     output::{VvcReferenceSource, VvcSliceReferences},
 };
+
+mod uniform;
+use uniform::UniformTiles;
 
 type Result<T> = std::result::Result<T, DecodeError>;
 type Motion = [Option<Translation>; 2];
@@ -23,6 +29,10 @@ pub(super) struct TileEdges {
     height: u32,
     left: Vec<Option<Motion>>,
     above: Vec<Option<Motion>>,
+    // A missing whole-picture proof is only fatal if an actual
+    // crossing edge will need filtering after the independent passes.
+    uniform: Result<UniformTiles>,
+    needs_filter: bool,
 }
 
 impl TileEdges {
@@ -32,16 +42,19 @@ impl TileEdges {
             height,
             left: vec![None; height.div_ceil(CELL) as usize],
             above: vec![None; width.div_ceil(CELL) as usize],
+            uniform: Ok(UniformTiles::default()),
+            needs_filter: false,
         }
     }
 
     // A transform on either side could change bS. Require every TB
     // of a touching CU to be uncoded, including joint chroma.
     pub(super) fn check_leaf(
-        &self,
+        &mut self,
         tile: Rect,
         cu: &LeafCuInfo,
         tus: &LeafCuResidual,
+        walker: &CtuWalker<'_, '_>,
     ) -> Result<()> {
         let right = tile.x + tile.width;
         let bottom = tile.y + tile.height;
@@ -49,22 +62,31 @@ impl TileEdges {
             || (tile.y != 0 && cu.y0 == tile.y)
             || (right != self.width && cu.x0 + cu.cb_width == right)
             || (bottom != self.height && cu.y0 + cu.cb_height == bottom);
-        if touches
-            && (cu.tree != TreeType::SingleTree
-                || cu.pred_mode != CuPredMode::Inter
-                || cu.inter.merge_data.ciip_flag
-                || cu.cu_sbt_flag
-                || cu.tu_y_coded_flag
-                || cu.tu_cb_coded_flag
-                || cu.tu_cr_coded_flag
-                || cu.tu_joint_cbcr_residual_flag
-                || !tus.luma_subparts.is_empty()
-                || tus
-                    .inter_tus
-                    .iter()
-                    .any(|tu| tu.tu_y_coded || tu.tu_cb_coded || tu.tu_cr_coded || tu.joint_cbcr))
-        {
+        let unsupported = cu.tree != TreeType::SingleTree
+            || cu.pred_mode != CuPredMode::Inter
+            || cu.inter.merge_data.ciip_flag
+            || cu.inter.merge_data.gpm_flag
+            || cu.inter.merge_data.merge_subblock_flag
+            || cu.inter.non_merge.inter_affine_flag
+            || cu.cu_sbt_flag
+            || cu.tu_y_coded_flag
+            || cu.tu_cb_coded_flag
+            || cu.tu_cr_coded_flag
+            || cu.tu_joint_cbcr_residual_flag
+            || !tus.luma_subparts.is_empty()
+            || tus
+                .inter_tus
+                .iter()
+                .any(|tu| tu.tu_y_coded || tu.tu_cb_coded || tu.tu_cr_coded || tu.joint_cbcr);
+        if touches && unsupported {
             return Err(DecodeError::Unsupported(FILTER));
+        }
+        if let Ok(uniform) = &mut self.uniform {
+            if unsupported || !tus.inter_tus.is_empty() {
+                self.uniform = Err(DecodeError::Unsupported(FILTER));
+            } else if let Err(e) = uniform.record(walker, cu) {
+                self.uniform = Err(e);
+            }
         }
         Ok(())
     }
@@ -82,20 +104,37 @@ impl TileEdges {
             }
             translations(cell, refs).map_err(|_| DecodeError::InconsistentPicture)
         };
-        scan(
+        self.needs_filter |= scan(
             &mut self.left,
             tile.y..tile.y + tile.height,
             tile.x..tile.x + tile.width,
             self.width,
             at,
         )?;
-        scan(
+        self.needs_filter |= scan(
             &mut self.above,
             tile.x..tile.x + tile.width,
             tile.y..tile.y + tile.height,
             self.height,
             |y, x| at(x, y),
-        )
+        )?;
+        if let Ok(uniform) = &mut self.uniform
+            && let Err(e) = uniform.finish_tile(tile, at)
+        {
+            self.uniform = Err(e);
+        }
+        Ok(())
+    }
+
+    pub(super) fn filter(
+        self,
+        walker: &CtuWalker<'_, '_>,
+        frame: &mut PictureBuffer,
+    ) -> Result<()> {
+        if self.needs_filter {
+            self.uniform?.filter(walker, frame)?;
+        }
+        Ok(())
     }
 }
 
@@ -107,7 +146,8 @@ fn scan(
     across: std::ops::Range<u32>,
     limit: u32,
     at: impl Fn(u32, u32) -> Result<Motion>,
-) -> Result<()> {
+) -> Result<bool> {
+    let mut needs_filter = false;
     for t in along.step_by(CELL as usize) {
         let slot = pending
             .get_mut((t / CELL) as usize)
@@ -116,16 +156,14 @@ fn scan(
             (0, None) => {}
             (0, Some(_)) | (_, None) => return Err(DecodeError::InconsistentPicture),
             (pos, Some(p)) => {
-                if !compatible(p, at(pos, t)?) {
-                    return Err(DecodeError::Unsupported(FILTER));
-                }
+                needs_filter |= !compatible(p, at(pos, t)?);
             }
         }
         if across.end < limit {
             *slot = Some(at(across.end - 1, t)?);
         }
     }
-    Ok(())
+    Ok(needs_filter)
 }
 
 // List and slot identities do not matter. The reference pictures must
@@ -199,6 +237,28 @@ mod tests {
     }
 
     #[test]
+    fn a_single_interior_cell_can_prevent_a_second_deblocking_pass() {
+        let tile = Rect {
+            x: 64,
+            y: 32,
+            width: 32,
+            height: 32,
+        };
+        let mut uniform = UniformTiles::default();
+        let result = uniform.finish_tile(tile, |x, y| {
+            let delta = if (x, y) == (80, 48) { 8 } else { 0 };
+            Ok([Some(mv(4, delta, 0)), None])
+        });
+        assert!(matches!(result, Err(DecodeError::Unsupported(FILTER))));
+        let generated = Translation {
+            reference: VvcReferenceSource::Generated { poc: 4 },
+            ..mv(4, 0, 0)
+        };
+        let result = uniform.finish_tile(tile, |_, _| Ok([None, Some(generated)]));
+        assert!(matches!(result, Err(DecodeError::Unsupported(FILTER))));
+    }
+
+    #[test]
     fn a_late_subblock_can_be_the_only_edge_requiring_a_filter() {
         let mut pending = [None; 3];
         scan(&mut pending, 0..12, 0..8, 16, |x, _| {
@@ -210,6 +270,6 @@ mod tests {
             assert_eq!(x, 8);
             Ok([Some(mv(0, 0, y as i32)), None])
         });
-        assert!(matches!(result, Err(DecodeError::Unsupported(FILTER))));
+        assert!(result.unwrap());
     }
 }

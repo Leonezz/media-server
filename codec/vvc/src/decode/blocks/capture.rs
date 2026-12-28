@@ -269,9 +269,9 @@ impl Capture {
                     info.x0 = cu.cu.x;
                     info.y0 = cu.cu.y;
                 }
-                if let Some(edges) = &self.edges {
+                if let Some(edges) = &mut self.edges {
                     let (_, tile) = placement.ok_or(DecodeError::InconsistentPicture)?;
-                    edges.check_leaf(tile, info, residual)?;
+                    edges.check_leaf(tile, info, residual, walker)?;
                 }
                 if self.inter_mts && has_inter_mts_idx(info, &residual.luma_levels)? {
                     return Err(DecodeError::Unsupported("explicit inter MTS syntax"));
@@ -338,8 +338,17 @@ impl Capture {
         Ok(rows.syntax.arith_bits_consumed())
     }
 
-    pub(in crate::decode) fn finish(self) -> Result<BlockMap> {
-        self.map.and_then(Builder::finish)
+    // A missing block map is nonfatal. In contrast, even a caller that
+    // disabled collection must complete the required crossing filter.
+    pub(in crate::decode) fn finish(
+        self,
+        walker: &CtuWalker<'_, '_>,
+        frame: &mut PictureBuffer,
+    ) -> std::result::Result<Result<BlockMap>, DecodeError> {
+        if let Some(edges) = self.edges {
+            edges.filter(walker, frame)?;
+        }
+        Ok(self.map.and_then(Builder::finish))
     }
 
     // Read after reconstruction so merge and AMVP indices have been resolved.
@@ -472,17 +481,7 @@ fn leaf<R: Copy>(
     } else {
         None
     };
-    // The CTU walk has applied §8.7.1 (1120), including QG inheritance
-    // and wrapping. Its effective delta is relative to SliceQpY, not the
-    // signed value originally signalled in transform_unit().
-    let slice_qp = walker.slice_qp_y().0;
-    let qp = slice_qp
-        .checked_add(info.cu_qp_delta_val)
-        .ok_or(BlockMapError::Inconsistent)?;
-    let range = -6 * (walker.sps().sps_bitdepth_minus8 as i32)..=63;
-    if !range.contains(&slice_qp) || !range.contains(&qp) {
-        return Err(BlockMapError::Inconsistent);
-    }
+    let (slice_qp, qp) = quantizers(walker, info)?;
     Ok(CodingUnit {
         rect,
         ctu_address: ctu_cu.ctu_addr_rs,
@@ -497,6 +496,21 @@ fn leaf<R: Copy>(
         mtt_depth: u8::try_from(cu.mtt_depth).map_err(|_| BlockMapError::Inconsistent)?,
         motion: motion(walker.motion_field(), rect, info, references)?,
     })
+}
+
+// The CTU walk has applied §8.7.1 (1120), including QG inheritance
+// and wrapping. Its effective delta is relative to SliceQpY, not the
+// signed value originally signalled in transform_unit().
+pub(super) fn quantizers(walker: &CtuWalker<'_, '_>, info: &LeafCuInfo) -> Result<(i32, i32)> {
+    let slice_qp = walker.slice_qp_y().0;
+    let qp = slice_qp
+        .checked_add(info.cu_qp_delta_val)
+        .ok_or(BlockMapError::Inconsistent)?;
+    let range = -6 * (walker.sps().sps_bitdepth_minus8 as i32)..=63;
+    if !range.contains(&slice_qp) || !range.contains(&qp) {
+        return Err(BlockMapError::Inconsistent);
+    }
+    Ok((slice_qp, qp))
 }
 
 fn motion<R: Copy>(

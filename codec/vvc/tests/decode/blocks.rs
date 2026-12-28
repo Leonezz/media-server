@@ -904,32 +904,25 @@ fn rpr_with_wpp_needs_independent_sao_and_a_single_ctu_row_per_tile() {
     }
 }
 
-fn reject_crossing(units: &[VvcAccessUnit], first_bad: usize) {
+fn reject_crossing(units: &[VvcAccessUnit]) {
+    let [idr, crossing, next] = units else {
+        panic!("expected I/P/P pictures")
+    };
     for mut decoder in [
         Decoder::default(),
         Decoder::with_block_maps(0),
         Decoder::with_block_maps(BUDGET),
     ] {
-        assert_eq!(units.len(), 3);
-        for (i, au) in units.iter().enumerate() {
-            let result = decoder.decode(au);
-            if i < first_bad {
-                assert!(result.unwrap().is_some());
-            } else if i == first_bad {
-                assert!(matches!(
-                    result,
-                    Err(DecodeError::Unsupported("RPR cross-tile deblocking"))
-                ));
-            } else {
-                assert!(matches!(result, Err(DecodeError::MissingReference)));
-            }
-        }
-        assert!(
-            decoder
-                .decode_without_block_map(&units[0])
-                .unwrap()
-                .is_some()
-        );
+        assert!(decoder.decode(idr).unwrap().is_some());
+        assert!(matches!(
+            decoder.decode(crossing),
+            Err(DecodeError::Unsupported("RPR cross-tile deblocking"))
+        ));
+        assert!(matches!(
+            decoder.decode(next),
+            Err(DecodeError::MissingReference)
+        ));
+        assert!(decoder.decode_without_block_map(idr).unwrap().is_some());
     }
 }
 
@@ -938,7 +931,7 @@ fn crossing_tile_filter_rejects_residuals_before_retaining_the_picture() {
     let mut filtered = RPR_EDGES.to_vec();
     filtered[1337] |= 8; // POC 1 pps_loop_filter_across_tiles_enabled_flag
     // DecoderApp changes 135 Y, 15 Cb and 8 Cr samples on POC 1.
-    reject_crossing(&without_suffix_sei_from(&filtered, 1), 1);
+    reject_crossing(&without_suffix_sei_from(&filtered, 1));
 }
 
 #[test]
@@ -947,12 +940,17 @@ fn crossing_tile_filter_uses_the_selected_picture_even_for_zero_motion_skip() {
     // repeat of POC 1. Omit the old suffix DPH. The left tile references
     // POC 0 and the right tile POC 1. All four MVs are still zero.
     let mut switched = [&rpr::WEIGHTED_TILES[..1496], &[0x46, 0x84]].concat();
-    reject_crossing(&assemble(&switched), 2);
+    let filtered = alongside(&switched, BUDGET);
+    assert_eq!(
+        native_sha256(&filtered[2]),
+        "fcd2d87c88860dcccc8ff18bb4f2c1cec4f771e1c0885dcf4f032e9ff89b48bc"
+    );
     // Disable cross-tile filtering on both P pictures. DecoderApp
     // changes exactly 84 samples on POC 2 and none on POC 1.
     switched[1337] &= !8;
     switched[1450] &= !0x20;
     let pictures = alongside(&switched, BUDGET);
+    assert_eq!(changed_samples(&filtered[2], &pictures[2]), [84, 0, 0]);
     let last = &pictures[2];
     let leaves = last.block_map().unwrap().units();
     assert_eq!(leaves.len(), 4);
@@ -963,6 +961,150 @@ fn crossing_tile_filter_uses_the_selected_picture_even_for_zero_motion_skip() {
         native_sha256(last),
         "d0b72d1e0645acd0a23a72c100a4c9bed83a8f1d76f916f5ac66e52c419b72db"
     );
+}
+
+fn changed_samples(a: &Picture, b: &Picture) -> [usize; 3] {
+    assert_eq!(a.size(), b.size());
+    std::array::from_fn(|plane| {
+        a.rows(plane)
+            .flatten()
+            .zip(b.rows(plane).flatten())
+            .filter(|(x, y)| x != y)
+            .count()
+    })
+}
+
+#[test]
+fn crossing_tile_filter_uses_motion_even_with_a_common_reference() {
+    // VTM 24.0 with WEIGHTED_TILES' IDR and PPSs. The two new input
+    // pictures sample the reconstructed IDR two luma samples to the
+    // right (left tile) and left (right tile). Keep the exact new PH
+    // and TRAIL NALs, omitting the obsolete suffix hashes.
+    let mut stream = [
+        &rpr::WEIGHTED_TILES[..1350],
+        &[
+            0, 0x99, 0x28, 0x0d, 6, 0x8c, 0, 0, 0, 1, 0, 1, 0x21, 0xaa, 0x80, 0x8c, 0x60, 0x74,
+            0x6d, 0x7b, 0xec,
+        ],
+        &rpr::WEIGHTED_TILES[1436..1463],
+        &[
+            0, 0x99, 0x28, 0x15, 0x23, 0x61, 0x80, 0, 0, 0, 1, 0, 1, 0x20, 0x94, 0xc0, 0x58, 0x84,
+            0x46, 0x84,
+        ],
+    ]
+    .concat();
+    let pictures = alongside(&stream, BUDGET);
+    assert_motion(&pictures[1], (0, 0), 0, 0, [32, 0]);
+    assert_motion(&pictures[1], (0, 64), 0, 0, [32, 0]);
+    assert_motion(&pictures[1], (64, 0), 0, 0, [-32, 0]);
+    assert_eq!(
+        native_sha256(&pictures[1]),
+        "b657c963e1f050de64c5bf0341e9998b861f7a2773df7d02daedc4191312a1fb"
+    );
+    assert_eq!(
+        native_sha256(&pictures[2]),
+        "32c56bf1ee229aeb163b3e13e37ba1fc4fc2f0b5350f3acbc94941bf47e0b3cf"
+    );
+    let isolated = |data: &[u8]| {
+        let mut bytes = data.to_vec();
+        bytes[1337] &= !8;
+        bytes[1385] &= !0x20;
+        alongside(&bytes, BUDGET)
+    };
+    let other = isolated(&stream);
+    assert_eq!(changed_samples(&pictures[1], &other[1]), [261, 0, 0]);
+    assert_eq!(changed_samples(&pictures[2], &other[2]), [455, 0, 0]);
+
+    // Repeat with the bottom-left CTU stationary. The VTM subsets
+    // below have no coded residuals, but the first tile now has a
+    // horizontal edge of its own. Filtering that edge twice is unsafe.
+    stream[1366..1368].copy_from_slice(&[0x62, 0x7a]);
+    stream.truncate(1412);
+    stream.extend_from_slice(&[0x95, 0x40, 0x88, 0x42, 0x8d, 0x46, 0x84]);
+    reject_crossing(&assemble(&stream));
+    let control = isolated(&stream);
+    assert_motion(&control[1], (0, 0), 0, 0, [32, 0]);
+    assert_motion(&control[1], (0, 64), 0, 0, [0, 0]);
+    assert_eq!(
+        trace_digest(&control[1..], true),
+        "6e50c15ac90712b0da9ea2f2c0dfe540ea5163d06e944531c93bd2e948619a5e"
+    );
+}
+
+#[test]
+fn tiled_biprediction_filters_both_directions_before_dpb_insertion() {
+    // VTM 24.0 low-delay B. Same source and windows as WEIGHTED_B,
+    // repeat POC 2 as POC 3. CTUSize=64, TileColumnWidthArray=1,
+    // TileRowHeightArray=1 and RectSlicePositions="0 3".
+    let stream = include_bytes!("../vtm-rpr-wp-grid-b.vvc");
+    let pictures = alongside(stream, BUDGET);
+    assert_eq!(pictures.len(), 4);
+    assert_eq!(
+        trace_digest(&pictures[1..], true),
+        "c663399fb210a539729e0b57fbe54c47afbfdc4a7a25193229eab93137cb7c6b"
+    );
+    // Both lists choose POC 0 for the upper-left tile and POC 1
+    // elsewhere. All motion vectors are zero.
+    for cu in pictures[2].block_map().unwrap().units() {
+        let (ref_idx, poc) = if cu.ctu_address == 0 { (1, 0) } else { (0, 1) };
+        assert_eq!(
+            cu.motion,
+            InterMotion::Translational([Some(coded(ref_idx, poc, 0, 0)); 2])
+        );
+    }
+    for cu in pictures[3].block_map().unwrap().units() {
+        assert_eq!(
+            cu.motion,
+            InterMotion::Translational([Some(coded(0, 2, 0, 0)); 2])
+        );
+    }
+    // Disable the two inter PPS crossing flags and remove the stale
+    // suffix DPH. The difference is visible again on the next picture.
+    let mut isolated = stream.to_vec();
+    isolated[1416] &= !0x20;
+    isolated[1541] &= !0x80;
+    let units = without_suffix_sei_from(&isolated, 2);
+    let mut plain = Decoder::default();
+    let mut tiny = Decoder::with_block_maps(0);
+    let mut replay = Decoder::with_block_maps(BUDGET);
+    for (i, (pic, au)) in pictures.iter().zip(assemble(stream)).enumerate() {
+        let control = plain.decode(&units[i]).unwrap().unwrap();
+        assert!(pic.hash_checks().eq([HashCheck::Compared {
+            method: HashMethod::Md5,
+            y: true,
+            chroma: Some([true, true]),
+        }]));
+        let skipped = tiny.decode(&au).unwrap().unwrap();
+        same_picture(pic, &skipped);
+        assert_eq!(skipped.block_map(), Err(BlockMapError::BudgetExceeded));
+        let recovered = if i < 3 {
+            replay.decode_without_block_map(&au)
+        } else {
+            replay.decode(&au)
+        }
+        .unwrap()
+        .unwrap();
+        same_picture(pic, &recovered);
+        if i == 3 {
+            assert_eq!(
+                recovered.block_map().unwrap().units(),
+                pic.block_map().unwrap().units()
+            );
+        }
+        if i >= 2 {
+            assert_eq!(
+                native_sha256(pic),
+                "7826f1e89948ab71fb0aaac7ef1426551f4f248c2b6632a8fa3c40207f81cffc"
+            );
+            assert_eq!(
+                native_sha256(&control),
+                "52650748789d68098e147a380912826006046f428afdd9948616fbea6e320ff8"
+            );
+            assert_eq!(changed_samples(pic, &control), [62, 0, 0]);
+        } else {
+            same_picture(pic, &control);
+        }
+    }
 }
 
 #[test]
