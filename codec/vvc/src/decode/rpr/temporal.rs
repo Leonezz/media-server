@@ -111,7 +111,8 @@ impl Sampler<'_> {
                     Scope::Mixed => "mixed inter-layer subblock merge",
                 }));
             }
-            return subblock::prepare(walker, refs, info, t.input, scope, &self.affine).map(Some);
+            return subblock::prepare(walker, refs, info, t.input, scope, &self.projected_sbcol)
+                .map(Some);
         }
         let projected = if info.inter.general_merge_flag {
             t.merge(walker, info, self.mmvd_fullpel)

@@ -33,6 +33,12 @@ const AFFINE_LATER: &[u8] = include_bytes!("../vtm-ilrp-chain-affine-later.vvc")
 // gives a genuine inherited neighbour instead of a constructed pair.
 const AFFINE_PAIRS: &[u8] = include_bytes!("../vtm-ilrp-chain-affine-pairs.vvc");
 const AFFINE_INHERITED: &[u8] = include_bytes!("../vtm-ilrp-chain-affine-inherited.vvc");
+// VTM 24.0, same OLS, QP 22, AffineType, ALF, CCALF, CIIP and Geo off.
+// At POC 0, sample the middle layer with clipped offsets (floor(r*y/64),
+// −floor(r*x/64)) about each plane's centre. Use r=−12 above the midline
+// and 0 below, or +14 throughout. POCs 1 and 2 copy the middle layer.
+const AFFINE_ABOVE: &[u8] = include_bytes!("../vtm-ilrp-chain-affine-above.vvc");
+const AFFINE_PROJECTED: &[u8] = include_bytes!("../vtm-ilrp-chain-affine-projected.vvc");
 const CHAIN_LOWER: [&str; 2] = [
     "0db981f9b4189d89761da697204be77b29a4fc85cb9936e9f6c7c9ecf83ee25b",
     "f6960ad7f48ae23fb5c7e88ef29d61137f7180043f2c5c4c4467efdbba434e04",
@@ -663,6 +669,8 @@ fn dependent_colpic_uses_the_signalled_slot_and_both_direct_layer_bindings() {
         AFFINE_LATER,
         AFFINE_PAIRS,
         AFFINE_INHERITED,
+        AFFINE_ABOVE,
+        AFFINE_PROJECTED,
     ] {
         let aus = projected(data);
         let mut order = VvcLayeredOutputOrder::default();
@@ -671,7 +679,10 @@ fn dependent_colpic_uses_the_signalled_slot_and_both_direct_layer_bindings() {
             let ids = [3 * i, 3 * i + 1, 3 * i + 2];
             let batches = order.observe_au(au, &ids).unwrap();
             let upper = au.pictures().nth(2).unwrap();
-            if matches!(data, AFFINE_LATER | AFFINE_PAIRS | AFFINE_INHERITED) {
+            if matches!(
+                data,
+                AFFINE_LATER | AFFINE_PAIRS | AFFINE_INHERITED | AFFINE_ABOVE | AFFINE_PROJECTED
+            ) {
                 let seq = upper.config().sequence();
                 assert_eq!(seq.sps_sbtmvp_enabled_flag, Some(true));
                 assert_eq!(seq.sps_five_minus_max_num_subblock_merge_cand, Some(0));
@@ -761,6 +772,10 @@ fn dependent_temporal_motion_matches_vtm_with_or_without_the_collocated_map() {
         "8ed91eb9c14b03068440e0b240711a4a39e973860bf89717e02f058c03f369f7",
         "27bcfc48bf6a2e0c848fc6d12acb12e2da79e67041a68a1fa42a95e0cf7d24c5",
     ];
+    let qp31 = [
+        "5af62e6ea4f07d91fb88950329e1ccd075bb654c5935fa574526c91e7cde5451",
+        "f93e3b0529c5f9c06104c4c195260428078d2b88a7f5437904920b9fb16e1c2f",
+    ];
     for (data, [base_hash, middle_hash], upper_hash) in [
         (
             CHAIN_TMVP,
@@ -803,10 +818,7 @@ fn dependent_temporal_motion_matches_vtm_with_or_without_the_collocated_map() {
         ),
         (
             AFFINE_LATER,
-            [
-                "5af62e6ea4f07d91fb88950329e1ccd075bb654c5935fa574526c91e7cde5451",
-                "f93e3b0529c5f9c06104c4c195260428078d2b88a7f5437904920b9fb16e1c2f",
-            ],
+            qp31,
             "78bdffd70bb910abd24363602aaea8a81bb4e13a43f1df126460dc7deb6baee9",
         ),
         (
@@ -816,6 +828,19 @@ fn dependent_temporal_motion_matches_vtm_with_or_without_the_collocated_map() {
                 "884bd7ad75198a99a6251b2e8d794791d1220548133824375f4a9a6f11103115",
             ],
             "f56842557487e0b62fee90108537a577709881be6f44615f348e8557ff3548e1",
+        ),
+        (
+            AFFINE_INHERITED,
+            qp31,
+            "086fb1930193ffabe46c153ee1ee130634e35412c810321775341c1d19cb9713",
+        ),
+        (
+            AFFINE_ABOVE,
+            [
+                "ae82210388b6e0f5be23a4595756b09cbb56e5190eed6e0403de5c118c8175df",
+                "12618e9c6e7c0994d35b7ba59a7c3cf5b979e60f1ff7649a566eab84fc1d649a",
+            ],
+            "8115fca2a6a523907e2f1469defa54943b7b12c703dc40f664a45faba1b2a345",
         ),
     ] {
         let aus = projected(data);
@@ -873,6 +898,16 @@ fn dependent_temporal_motion_matches_vtm_with_or_without_the_collocated_map() {
                     assert_eq!(upper.rows(0).nth(36).unwrap()[23..=24], [430, 434]);
                     assert_eq!(upper.rows(0).nth(16).unwrap()[40], 289);
                     assert_eq!(upper.rows(0).nth(36).unwrap()[16], 402);
+                } else if i == 0 && data == AFFINE_INHERITED {
+                    // Bottom of the inherited block, 274/272 before filtering.
+                    assert_eq!(upper.rows(0).nth(47).unwrap()[60], 272);
+                    assert_eq!(upper.rows(0).nth(48).unwrap()[60], 274);
+                } else if i == 0 && data == AFFINE_ABOVE {
+                    // Right of the first inherited block, then the second
+                    // block's top edge. VTM had 310/319 and 295/294 before DBF.
+                    assert_eq!(upper.rows(0).nth(11).unwrap()[39..=40], [312, 317]);
+                    assert_eq!(upper.rows(0).nth(15).unwrap()[34], 294);
+                    assert_eq!(upper.rows(0).nth(16).unwrap()[34], 295);
                 } else if i == 0 && data == AFFINE_LATER {
                     // Zero affine padding still has a CU boundary.
                     assert_eq!(upper.rows(0).next().unwrap()[27..=28], [368, 372]);
@@ -902,6 +937,8 @@ fn dependent_temporal_motion_matches_vtm_with_or_without_the_collocated_map() {
                         check_affine(middle, top, i, data == AFFINE_SHIFT);
                     } else if data == AFFINE_PAIRS || data == AFFINE_LATER {
                         check_pairs_and_padding(top, i, data == AFFINE_PAIRS);
+                    } else if matches!(data, AFFINE_INHERITED | AFFINE_ABOVE) {
+                        check_inherited(top, i, data == AFFINE_ABOVE);
                     } else if i == 0 {
                         // VTM D_BLOCK_STATISTICS_ALL. At (12,0) the bottom-right
                         // candidate is intra. The centre's L0[0] supplies both
@@ -1019,10 +1056,8 @@ fn check_sbcol(top: &BlockMap, i: usize, fine: bool) {
     }
 }
 
-// VTM D_BLOCK_STATISTICS_ALL. Both slots on the upper layer name the
-// same direct ILRP. Only the first QP 27 CU uses both slots for SbCol.
-fn check_affine(middle: &BlockMap, top: &BlockMap, i: usize, shifted: bool) {
-    let vector = |dx_16, dy_16| {
+fn direct_vector(i: usize) -> impl Fn(i32, i32) -> Option<Translation> {
+    move |dx_16, dy_16| {
         Some(Translation {
             ref_idx: 0,
             reference: VvcReferenceSource::Picture {
@@ -1032,7 +1067,13 @@ fn check_affine(middle: &BlockMap, top: &BlockMap, i: usize, shifted: bool) {
             dx_16,
             dy_16,
         })
-    };
+    }
+}
+
+// VTM D_BLOCK_STATISTICS_ALL. Both slots on the upper layer name the
+// same direct ILRP. Only the first QP 27 CU uses both slots for SbCol.
+fn check_affine(middle: &BlockMap, top: &BlockMap, i: usize, shifted: bool) {
+    let vector = direct_vector(i);
     let (x, y, height, left, right, next, later) = if shifted {
         (8, 48, 16, -88, -72, (16, 48, -64), [-80, -64])
     } else {
@@ -1084,17 +1125,7 @@ fn check_affine(middle: &BlockMap, top: &BlockMap, i: usize, shifted: bool) {
 // VTM D_BLOCK_STATISTICS_ALL. L0[0] and L1[0] both refer to this
 // AU's middle picture. All values below are in sixteenths of a sample.
 fn check_pairs_and_padding(top: &BlockMap, i: usize, pairs: bool) {
-    let vector = |dx_16, dy_16| {
-        Some(Translation {
-            ref_idx: 0,
-            reference: VvcReferenceSource::Picture {
-                id: (),
-                poc: i as i32,
-            },
-            dx_16,
-            dy_16,
-        })
-    };
+    let vector = direct_vector(i);
     let uni = |dx, dy| InterMotion::Translational([vector(dx, dy), None]);
     let zero = [vector(0, 0); 2];
     let affine = |x, y, width, height, skip, merge| {
@@ -1168,6 +1199,72 @@ fn check_pairs_and_padding(top: &BlockMap, i: usize, pairs: bool) {
     for y in (y0..y0 + h).step_by(4) {
         for x in (x0..x0 + w).step_by(4) {
             assert_eq!(top.subblock_at(x, y), Some(zero));
+        }
+    }
+}
+
+// VTM D_BLOCK_STATISTICS_ALL. Check the coded CU boundaries and
+// every 4×4 cell, including following CUs that reuse the motion field.
+fn check_inherited(top: &BlockMap, i: usize, above: bool) {
+    let vector = direct_vector(i);
+    let zero = [vector(0, 0); 2];
+    if i != 0 {
+        let cu = top.at(32, 8).unwrap();
+        assert!(cu.merge);
+        assert_eq!(cu.motion, InterMotion::Translational(zero));
+        return;
+    }
+    let blocks: &[_] = if above {
+        // The two B1 inheritances at (32,8) and (32,16) follow
+        // SbCol in the coded list, but occupy native index zero.
+        // A further A1 inheritance at (32,32) has zero vectors.
+        assert_eq!(
+            top.at(40, 16).unwrap().motion,
+            InterMotion::Translational([vector(20, 28); 2])
+        );
+        &[
+            (32, 0, 8, 8, true),
+            (32, 8, 8, 8, true),
+            (32, 16, 8, 16, false),
+            (48, 16, 8, 16, true),
+            (0, 32, 32, 32, true),
+            (32, 32, 32, 32, true),
+        ]
+    } else {
+        // A1 at (31,47) supplies the right CU. The last two
+        // blocks are SbCol. The right view must compensate for
+        // the left view's +16 predictor exactly once.
+        assert_eq!(
+            top.at(32, 48).unwrap().motion,
+            InterMotion::Translational(zero)
+        );
+        &[
+            (0, 32, 32, 16, true),
+            (32, 32, 32, 16, true),
+            (0, 56, 32, 8, true),
+            (32, 56, 32, 8, true),
+        ]
+    };
+    for &(x0, y0, w, h, skip) in blocks {
+        let cu = top.at(x0, y0).unwrap();
+        let r = cu.rect;
+        assert_eq!((r.x, r.y, r.width, r.height), (x0, y0, w, h));
+        assert_eq!(
+            (cu.skip, cu.merge, cu.motion),
+            (skip, true, InterMotion::Subblock)
+        );
+        for y in (y0..y0 + h).step_by(4) {
+            for x in (x0..x0 + w).step_by(4) {
+                let dx = (x - x0) as i32;
+                let dy = (y - y0) as i32;
+                let expected = match (above, x0, y0) {
+                    (true, 32, 0 | 8 | 16) => [vector(76 - 2 * y as i32, 4 + 2 * dx); 2],
+                    (true, 48, 16) => [vector(42 - 3 * dy, 54 + 3 * dx), None],
+                    (false, _, 56) => [vector(16, 0); 2],
+                    _ => zero,
+                };
+                assert_eq!(top.subblock_at(x, y), Some(expected), "({x},{y})");
+            }
         }
     }
 }
@@ -1290,7 +1387,7 @@ fn multiple_ilrps_and_unverified_affine_candidates_discard_the_entire_au() {
     let mut decoder = LayeredDecoder::with_block_maps(1 << 20);
     for (data, reason) in [
         (CHAIN_MULTI, "multiple inter-layer reference pictures"),
-        (AFFINE_INHERITED, "inherited inter-layer affine candidate"),
+        (AFFINE_PROJECTED, "projected SbTMVP in affine inheritance"),
     ] {
         let bad = projected(data);
         let mut order = VvcLayeredOutputOrder::default();
@@ -1307,9 +1404,9 @@ fn multiple_ilrps_and_unverified_affine_candidates_discard_the_entire_au() {
                 );
             }
         } else {
-            // VTM POC 0. (32,32) 32×16 inherits the preceding
-            // affine CU at A1 (31,47). Its zero grid does not turn
-            // an inherited model into a padding candidate.
+            // VTM POC 0. The 8×16 affine merge at (32,48) uses
+            // index 1. B1 (39,47) belongs to the projected SbCol
+            // at (32,32). Its synthetic CPMVs cannot occupy a slot.
             LayeredDecodeSupport::default()
                 .advance(&bad[0], &batches)
                 .unwrap();

@@ -20,6 +20,10 @@ const AFFINE_PAIRS: &[u8] =
     include_bytes!("../../../../codec/vvc/tests/vtm-ilrp-chain-affine-pairs.vvc");
 const AFFINE_INHERITED: &[u8] =
     include_bytes!("../../../../codec/vvc/tests/vtm-ilrp-chain-affine-inherited.vvc");
+const AFFINE_ABOVE: &[u8] =
+    include_bytes!("../../../../codec/vvc/tests/vtm-ilrp-chain-affine-above.vvc");
+const AFFINE_PROJECTED: &[u8] =
+    include_bytes!("../../../../codec/vvc/tests/vtm-ilrp-chain-affine-projected.vvc");
 const CHAIN_TMVP: &[u8] = include_bytes!("../../../../codec/vvc/tests/vtm-ilrp-chain-tmvp.vvc");
 const CHAIN_LISTS: &[u8] = include_bytes!("../../../../codec/vvc/tests/vtm-ilrp-chain-lists.vvc");
 const SCALED_ILRP: &[u8] = include_bytes!("../../../../codec/vvc/tests/vtm-scaled-ilrp.vvc");
@@ -713,6 +717,8 @@ fn a_dependent_colpic_keeps_the_real_list_order_and_a_candidate_until_cu_decode(
         AFFINE_LATER,
         AFFINE_PAIRS,
         AFFINE_INHERITED,
+        AFFINE_ABOVE,
+        AFFINE_PROJECTED,
         CHAIN_TMVP,
         CHAIN_LISTS,
     ] {

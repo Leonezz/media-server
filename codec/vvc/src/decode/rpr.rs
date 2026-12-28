@@ -86,7 +86,7 @@ pub(super) struct Sampler<'a> {
     size: u32,
     cols: u32,
     origins: Vec<Option<[u32; 2]>>,
-    affine: subblock::Footprint,
+    projected_sbcol: subblock::ProjectedSbCol,
 }
 
 impl<'a> Sampler<'a> {
@@ -146,7 +146,7 @@ impl<'a> Sampler<'a> {
             } else {
                 vec![None; (rows * cols) as usize]
             },
-            affine: subblock::Footprint::default(),
+            projected_sbcol: subblock::ProjectedSbCol::default(),
         })
     }
 
@@ -280,18 +280,14 @@ impl<'a> Sampler<'a> {
         }
         let expected = match expected {
             Some(Expected::Geometric(geometry)) => return geometry.verify(walker, info),
-            Some(Expected::Affine(affine)) => {
-                affine.verify(walker, rect)?;
-                self.affine.record(walker.motion_field(), rect);
-                return Ok(());
-            }
+            Some(Expected::Affine(affine)) => return affine.verify(walker, rect),
             Some(Expected::Subblocks(grid)) => {
                 grid.verify(walker.motion_field(), &walker.hmvp_table().entries, rect)?;
                 let Some(filter) = grid.prediction else {
                     return Ok(());
                 };
                 if walker.sps().tool_flags.affine_enabled_flag {
-                    self.affine.record(walker.motion_field(), rect);
+                    self.projected_sbcol.record(walker.motion_field(), rect);
                 }
                 return self.reconstruct_samples(
                     walker,

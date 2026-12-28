@@ -30,7 +30,7 @@ use oxideav_h266::{
 };
 
 mod affine;
-pub(super) use affine::{Affine, Footprint};
+pub(super) use affine::{Affine, ProjectedSbCol};
 
 const SIDE: u32 = SBTMVP_SUBBLOCK_SIZE as u32;
 const PROJECTION: &str = "mixed SbTMVP motion projection";
@@ -294,7 +294,7 @@ pub(super) fn prepare<'a, R: Copy>(
     info: &LeafCuInfo,
     i: TemporalMergeInputs<'a>,
     scope: Scope,
-    affine: &Footprint,
+    projected: &ProjectedSbCol,
 ) -> Result<Projection<'a>> {
     let slots = slots(refs, i.current_poc)?;
     let centre = SbTmvpCenterLoc::derive(i.xcb, i.ycb, i.cb_w, i.cb_h, i.ctb_log2_size_y);
@@ -357,7 +357,7 @@ pub(super) fn prepare<'a, R: Copy>(
             walker,
             refs,
             info,
-            affine,
+            projected,
             [central.is_some(), native.is_some()],
             &i,
         )?;
@@ -404,7 +404,7 @@ pub(super) fn prepare<'a, R: Copy>(
             grid.check_split()?;
             return Ok(Projection::Split(Split { grid, input: i }));
         }
-        project(field, refs, info, &i, scope, mv, None)?
+        project(walker, refs, info, &i, scope, mv, None)?
     } else {
         *info
     };
@@ -463,7 +463,7 @@ impl Split<'_> {
             input.xcb = block.x as i32;
             input.ycb = block.y as i32;
             let dispatch = project(
-                walker.motion_field(),
+                walker,
                 refs,
                 &part,
                 &input,
@@ -494,7 +494,7 @@ impl Split<'_> {
 // with identical edges and the same length cap. With split views,
 // Capture uses the coded CU and TU edges for the entire filter pass.
 fn project<R: Copy>(
-    field: &MotionField,
+    walker: &CtuWalker<'_, '_>,
     refs: &VvcSliceReferences<R>,
     info: &LeafCuInfo,
     input: &TemporalMergeInputs<'_>,
@@ -505,12 +505,21 @@ fn project<R: Copy>(
     // Table 16. Both control points of every view carry the unrounded
     // SbCol vector. A split changes geometry only, never the MV precision.
     let shift = AmvrShift::for_affine(true, 0);
+    let field = walker.motion_field();
+    let inherited = affine::projection_predictors(walker, info, refs)?;
     let mut predictors = [[MotionVector::ZERO; 2]; 2];
     for (list, used) in [wanted.pred_flag_l0, wanted.pred_flag_l1]
         .into_iter()
         .enumerate()
     {
         if !used {
+            continue;
+        }
+        // (819–830) try list X before the opposite list. A prior view's
+        // constant CPMVs are valid only for compensating this projection.
+        if let Some(cp) = inherited[list].or(inherited[1 - list]) {
+            let [a, b, _] = cp.cpmvs;
+            predictors[list] = [a, b].map(|mv| amvp::round_mv_amvr(mv, shift));
             continue;
         }
         let poc = |n, idx| mmvd::active(refs, n, idx)?.source.poc();
@@ -520,9 +529,8 @@ fn project<R: Copy>(
             poc_of_l0_ref: &|idx| poc(0, idx),
             poc_of_l1_ref: &|idx| poc(1, idx),
         };
-        // §§8.5.5.7–8. Use only publicly observable predictors. An
-        // inherited CP record in the walker's private store may precede
-        // these; verify every cell before accepting the result.
+        // §§8.5.5.7–8. Without a proven inherited predictor we still
+        // require exact agreement at every cell before accepting the view.
         let at = |x, y| {
             let m = field.get_at_luma(x, y);
             let pair = |mv| {

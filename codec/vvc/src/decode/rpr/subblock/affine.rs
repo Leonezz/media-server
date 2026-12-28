@@ -5,11 +5,12 @@ use super::{
     MvField, Rect, Result, TemporalMergeInputs, VvcSliceReferences, backend, mmvd,
 };
 use oxideav_h266::{
-    affine::derive_subblock_mvs,
+    affine::{MotionModel, derive_subblock_mvs},
     affine_amvp::{AffineMvpCandidate, cumulate_affine_mvd_cp, derive_final_affine_cpmvs},
     affine_merge::{
-        AffineCpRecord, AffineMergeCandidate, ConstructedAffineFlags, MAX_SUBBLOCK_MERGE_CAND,
-        SubblockMergeCandidateKind::{Const, Zero},
+        AffineCpRecord, AffineMergeCandidate, ConstructedAffineFlags, InheritedAffineCandidate,
+        MAX_SUBBLOCK_MERGE_CAND,
+        SubblockMergeCandidateKind::{Const, InheritedA, InheritedB, Zero},
         SubblockMergeList, SubblockMergeListInputs, affine_neighbour_positions,
         build_subblock_merge_cand_list, derive_constructed_affine_merge_candidates,
     },
@@ -17,13 +18,13 @@ use oxideav_h266::{
     leaf_cu::InterPredDir,
 };
 
-// The walker's CPMV store is private. A previous affine CU or a
-// projected SbCol could supply an inherited candidate before Const1.
-// Remember only their footprint, lazily, one bit per 4×4 luma cell.
+// Projecting SbCol to affine reconstruction writes synthetic control
+// points. Keep just their footprint (one bit per 4×4 cell) so they
+// can never enter either inherited cascade as a real affine CU.
 #[derive(Default)]
-pub(in crate::decode::rpr) struct Footprint(Vec<u64>);
+pub(in crate::decode::rpr) struct ProjectedSbCol(Vec<u64>);
 
-impl Footprint {
+impl ProjectedSbCol {
     fn bit(field: &MotionField, x: u32, y: u32) -> (usize, u64) {
         let i = y / AFFINE_SB_SIZE * field.blocks_w + x / AFFINE_SB_SIZE;
         ((i / u64::BITS) as usize, 1 << (i % u64::BITS))
@@ -65,7 +66,7 @@ impl Footprint {
         for pos in [n.a0, n.a1, n.b0, n.b1, n.b2] {
             if at(pos).is_some() && self.contains(field, pos.0 as u32, pos.1 as u32) {
                 return Err(DecodeError::Unsupported(
-                    "inherited inter-layer affine candidate",
+                    "projected SbTMVP in affine inheritance",
                 ));
             }
         }
@@ -97,17 +98,63 @@ fn corner(field: Option<MvField>) -> AffineCpRecord {
     }
 }
 
+// Both lists share the genuine neighbour control points. Their
+// leading SbCol and fourth (temporal) corner may differ.
+#[derive(Clone, Copy)]
+struct Spatial {
+    inherited: [InheritedAffineCandidate; 2],
+    corners: [AffineCpRecord; 3],
+}
+
 pub(in crate::decode) struct Affine {
     lists: [Option<(i32, AffineCpmvs)>; 2],
     bcw: u8,
     history: Vec<MvField>,
 }
 
+fn inherited(
+    walker: &CtuWalker<'_, '_>,
+    info: &LeafCuInfo,
+) -> Result<[InheritedAffineCandidate; 2]> {
+    walker
+        .inherited_affine_merge_candidates(
+            info.x0 as i32,
+            info.y0 as i32,
+            info.cb_width,
+            info.cb_height,
+        )
+        .map_err(backend)
+}
+
+// §§8.5.5.5, 8.5.5.7. When both lists refer exclusively to the one
+// direct ILRP bound by the layer plan, the first available merge
+// neighbour also supplies predictor zero for the walker's 4-parameter
+// view. This includes its own earlier views, never a coded candidate.
+pub(super) fn projection_predictors<R>(
+    walker: &CtuWalker<'_, '_>,
+    info: &LeafCuInfo,
+    refs: &VvcSliceReferences<R>,
+) -> Result<[Option<AffineCpmvs>; 2]> {
+    if !walker.sps().tool_flags.affine_enabled_flag
+        || !super::super::native_ilrp_affine(walker.sps().sps_chroma_format_idc, refs)
+    {
+        return Ok([None; 2]);
+    }
+    let Some(first) = inherited(walker, info)?.into_iter().find(|n| n.available) else {
+        return Ok([None; 2]);
+    };
+    if first.cand.motion_model != MotionModel::Affine4Param {
+        return Ok([None; 2]);
+    }
+    let lists = control_points(refs, first.cand)?;
+    Ok(lists.map(|entry| entry.map(|(_, cp)| cp)))
+}
+
 pub(super) fn prepare<R>(
     walker: &CtuWalker<'_, '_>,
     refs: &VvcSliceReferences<R>,
     info: &LeafCuInfo,
-    prior: &Footprint,
+    prior: &ProjectedSbCol,
     sbcol: [bool; 2],
     input: &TemporalMergeInputs<'_>,
 ) -> Result<(LeafCuInfo, Affine)> {
@@ -117,11 +164,14 @@ pub(super) fn prepare<R>(
             "inter-layer affine merge requires native 4:2:0 ILRPs",
         ));
     }
-    let spatial = prior.spatial(
-        walker.motion_field(),
-        info,
-        tools.log2_parallel_merge_level_minus2 + 2,
-    )?;
+    let spatial = Spatial {
+        corners: prior.spatial(
+            walker.motion_field(),
+            info,
+            tools.log2_parallel_merge_level_minus2 + 2,
+        )?,
+        inherited: inherited(walker, info)?,
+    };
     let temporal = if tools.six_param_affine_enabled_flag {
         super::super::temporal::affine_corners(input)
     } else {
@@ -168,12 +218,14 @@ fn control_points<R>(
 
 fn candidates(
     info: &LeafCuInfo,
-    [tl, tr, bl]: [AffineCpRecord; 3],
+    spatial: Spatial,
     sb_col_available: bool,
     fourth: Option<MvField>,
     six: bool,
     max: u32,
 ) -> SubblockMergeList {
+    let [tl, tr, bl] = spatial.corners;
+    let [inherited_a, inherited_b] = spatial.inherited;
     let constructed = derive_constructed_affine_merge_candidates(
         info.cb_width,
         info.cb_height,
@@ -187,8 +239,8 @@ fn candidates(
         max_num_cand: max,
         slice_type_b: true,
         sb_col_available,
-        inherited_a: Default::default(),
-        inherited_b: Default::default(),
+        inherited_a,
+        inherited_b,
         constructed: &constructed,
     })
 }
@@ -198,7 +250,7 @@ fn candidates(
 // push it beyond the list limit. No pruning of equal motion vectors.
 fn dispatch(
     info: &LeafCuInfo,
-    spatial: [AffineCpRecord; 3],
+    spatial: Spatial,
     [coded_sb, native_sb]: [bool; 2],
     [coded_br, native_br]: [Option<MvField>; 2],
     six: bool,
@@ -213,10 +265,10 @@ fn dispatch(
     let coded = candidates(info, spatial, coded_sb, coded_br, six, max);
     let index = info.inter.merge_data.merge_subblock_idx;
     let (kind, selected) = coded.pick(index).ok_or(DecodeError::InconsistentPicture)?;
-    // Const1/5/6 depend only on the common spatial corners. Every
-    // Zero has identical flags, slots, BCW and 4-parameter control
-    // points. Never exchange kinds merely because grids coincide.
-    if !matches!(kind, Const(1 | 5 | 6) | Zero) {
+    // Inherited A/B and Const1/5/6 depend only on spatial inputs.
+    // All Zero slots have identical flags, indices, BCW and CPMVs.
+    // Never exchange candidate kinds merely because grids coincide.
+    if !matches!(kind, InheritedA | InheritedB | Const(1 | 5 | 6) | Zero) {
         return Err(DecodeError::Unsupported(
             "inter-layer temporal affine candidate",
         ));
@@ -346,6 +398,13 @@ mod tests {
         }
     }
 
+    fn spatial(corners: [AffineCpRecord; 3]) -> Spatial {
+        Spatial {
+            inherited: Default::default(),
+            corners,
+        }
+    }
+
     fn cu(index: u32) -> LeafCuInfo {
         let mut info = LeafCuInfo {
             cb_width: 8,
@@ -357,10 +416,67 @@ mod tests {
     }
 
     #[test]
+    fn both_inherited_sides_precede_constructed_slots_even_when_the_vectors_match() {
+        use oxideav_h266::affine_merge::SubblockMergeCandidateKind::SbCol;
+
+        let mut points = spatial([-96, -64, -96].map(|y| corner(Some(vector(y)))));
+        let first = candidates(&cu(0), points, false, None, true, 5)
+            .pick(0)
+            .unwrap()
+            .1;
+        points.inherited = [InheritedAffineCandidate {
+            available: true,
+            cand: first,
+        }; 2];
+        // Identical A, B and Const1 still occupy three distinct slots.
+        assert_eq!(
+            candidates(&cu(0), points, true, None, true, 5).kinds,
+            [SbCol, InheritedA, InheritedB, Const(1), Const(5)]
+        );
+        let b = &mut points.inherited[1].cand;
+        b.pred_flag_l1 = true;
+        b.ref_idx_l1 = 1;
+        b.cpmvs_l1 = first.cpmvs_l0;
+        b.bcw_idx = 3;
+        for (coded, native) in [(true, false), (false, true)] {
+            let index = 1 + u32::from(coded);
+            let info = cu(index);
+            let select = |max| {
+                dispatch(
+                    &info,
+                    points,
+                    [coded, native],
+                    [None, Some(vector(4))],
+                    true,
+                    max,
+                )
+            };
+            let (view, selected) = select(3).unwrap();
+            assert_eq!(info.inter.merge_data.merge_subblock_idx, index);
+            assert_eq!(
+                view.inter.merge_data.merge_subblock_idx,
+                1 + u32::from(native)
+            );
+            assert_eq!((selected.ref_idx_l1, selected.bcw_idx), (1, 3));
+            assert_eq!(selected.cpmvs_l1.cpmvs, first.cpmvs_l0.cpmvs);
+            let mut refs = mixed();
+            assert_eq!(control_points(&refs, selected).unwrap()[1].unwrap().0, 1);
+            refs.lists[1][1].active = false;
+            assert!(matches!(
+                control_points(&refs, selected),
+                Err(DecodeError::MissingReference)
+            ));
+            // Neither a truncated B nor a missing native position may
+            // silently select the matching motion from A.
+            assert!(select(2).is_err());
+        }
+    }
+
+    #[test]
     fn the_first_constructed_slot_is_independent_of_the_temporal_corner_and_padding() {
         use oxideav_h266::affine_merge::SubblockMergeCandidateKind::SbCol;
 
-        let points = [-96, -64, -96].map(|y| corner(Some(vector(y))));
+        let points = spatial([-96, -64, -96].map(|y| corner(Some(vector(y)))));
         let order = |sb, fourth, six| candidates(&cu(0), points, sb, fourth, six, 5).kinds;
         assert_eq!(
             order(true, None, true),
@@ -398,7 +514,7 @@ mod tests {
     #[test]
     fn spatial_pairs_keep_their_order_across_different_sbcol_and_fourth_corners() {
         let [tl, tr, bl] = [16, 48, 80].map(|y| corner(Some(vector(y))));
-        let input = [tl, tr, bl];
+        let input = spatial([tl, tr, bl]);
         let br = Some(vector(-12));
         // With six-parameter models disabled, Const5 and Const6 are
         // the first two spatial slots even with a temporal corner.
@@ -415,7 +531,7 @@ mod tests {
         }
         // Without BL there is no Const1. Only the coded list has
         // Const2 before Const5. Never substitute Const5 for Const2.
-        let input = [tl, tr, AffineCpRecord::UNAVAILABLE];
+        let input = spatial([tl, tr, AffineCpRecord::UNAVAILABLE]);
         let choose = |idx| dispatch(&cu(idx), input, [false; 2], [br, None], true, 5);
         assert!(matches!(
             choose(0),
@@ -438,7 +554,7 @@ mod tests {
 
     #[test]
     fn padding_requires_a_real_zero_slot_in_both_lists() {
-        let points = [AffineCpRecord::UNAVAILABLE; 3];
+        let points = spatial([AffineCpRecord::UNAVAILABLE; 3]);
         let zero = |idx, max| dispatch(&cu(idx), points, [false, true], [None; 2], true, max);
         let (view, selected) = zero(0, 2).unwrap();
         assert_eq!(view.inter.merge_data.merge_subblock_idx, 1);
@@ -456,7 +572,11 @@ mod tests {
         assert!(zero(2, 2).is_err());
         // A constructed candidate with zero CPMVs still consumes
         // a separate position. The second slot is padding.
-        let same = [corner(Some(vector(0))), corner(Some(vector(0))), points[0]];
+        let same = spatial([
+            corner(Some(vector(0))),
+            corner(Some(vector(0))),
+            points.corners[0],
+        ]);
         let select = |idx| dispatch(&cu(idx), same, [false; 2], [None; 2], true, 2);
         assert!(!select(0).unwrap().1.pred_flag_l1);
         assert!(select(1).unwrap().1.pred_flag_l1);
@@ -533,7 +653,7 @@ mod tests {
         };
         let mut field = MotionField::new(32, 48);
         let corners = |field: &MotionField| {
-            Footprint::default()
+            ProjectedSbCol::default()
                 .spatial(field, &info, 2)
                 .unwrap()
                 .map(|c| c.available.then_some(c.mv_l0.y))
@@ -565,7 +685,7 @@ mod tests {
     }
 
     #[test]
-    fn inherited_positions_are_checked_after_parallel_merge_exclusion() {
+    fn projected_sbcol_is_excluded_from_inheritance_after_parallel_merge_checks() {
         let info = LeafCuInfo {
             x0: 24,
             y0: 32,
@@ -578,7 +698,7 @@ mod tests {
         field.write_block(24, 24, 8, 8, vector(48));
         field.write_block(16, 40, 8, 8, vector(72));
         field.write_block(16, 48, 8, 8, vector(96));
-        let mut prior = Footprint::default();
+        let mut prior = ProjectedSbCol::default();
         assert_eq!(
             prior.spatial(&field, &info, 2).unwrap().map(|m| m.mv_l0.y),
             [24, 48, 72]
@@ -620,7 +740,7 @@ mod tests {
         let first = |corners: [MvField; 3]| {
             dispatch(
                 &cu(0),
-                corners.map(|m| corner(Some(m))),
+                spatial(corners.map(|m| corner(Some(m)))),
                 [false; 2],
                 [None; 2],
                 true,
