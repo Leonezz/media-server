@@ -219,6 +219,137 @@ fn inactive_updates_copy_the_selected_picture_and_keep_the_primary_context() {
 const TILES: &[u8] = include_bytes!("../data/avm-bru-tiles-10.obu");
 const GROUPS: &[u8] = include_bytes!("../data/avm-bru-groups.obu");
 
+// AVM v1.0.0 with --enable-tip=1. Same input as INACTIVE for 4:2:2,
+// and as GROUPS (values scaled by four) for 10-bit 4:4:4. No raw hashes.
+const INACTIVE_422: &[u8] = include_bytes!("../data/avm-bru-tip-422.obu");
+const GROUPS_444: &[u8] = include_bytes!("../data/avm-bru-tip-444-10.obu");
+const COPY_422: &[u8] = &[4, 0x4c, 0x9c, 0xff, 0xbf];
+
+fn high_chroma_updates() -> [(Vec<u8>, &'static str); 2] {
+    // Replace slot 1 with a same-size bridge just before BRU updates it.
+    [
+        (
+            [&INACTIVE_422[..90], COPY_422, &INACTIVE_422[90..]].concat(),
+            "730eef267739bd3d2235953830c91d94881f209672b1e221a82b6c06aa8780b0",
+        ),
+        (
+            [
+                &GROUPS_444[..150],
+                &[5, 0x4c, 0x9c, 0xff, 0xff, 0xc0],
+                &GROUPS_444[150..],
+            ]
+            .concat(),
+            "9543ec80153cc8611bfd24376d96416f6346c57e5cca5ddc74137f023eb76f95",
+        ),
+    ]
+}
+
+#[test]
+fn high_chroma_updates_read_a_bridge_and_keep_the_tip_pair() {
+    for (bytes, digest) in high_chroma_updates() {
+        let stream = units(&bytes);
+        let [bridge, update] = stream[3].frames() else {
+            panic!()
+        };
+        assert_eq!(bridge.info().bridge_frame_ref_idx, Some(1));
+        assert_eq!(bridge.info().refresh_mask(), Some(2));
+        let info = update.info();
+        let pred = info.prediction.unwrap();
+        assert_eq!(
+            info.reference_slots().unwrap()[usize::from(pred.bru_ref.unwrap())],
+            1
+        );
+        assert_eq!(info.refresh_mask(), Some(2));
+        if pred.bru_inactive {
+            assert!(info.tile_groups.is_empty());
+        } else {
+            let tip = stream[2].frames()[0].info();
+            assert_eq!(tip.prediction.unwrap().tip_reference_pair, Some([1, 0]));
+            assert!(tip.tile_groups.is_empty());
+            assert_eq!(info.tile_groups[0].bru_tile_active, [false, false]);
+            assert_eq!(info.tile_groups[1].bru_tile_active, [false, true]);
+        }
+        let last = stream[5].frames()[0].info().prediction.unwrap();
+        assert!(last.tip_frame_mode);
+        assert_eq!(last.tip_reference_pair, Some([0, 2]));
+        let (shown, raw) = super::mlayer::rendered(&stream, OutputMode::Reconstruction);
+        assert_eq!(shown, [0, 1, 2, 4, 5, 6]);
+        assert_eq!(format!("{:x}", Sha256::digest(raw)), digest);
+    }
+}
+
+#[test]
+fn a_late_bridge_cannot_publish_a_tile_with_the_wrong_symbol_exit() {
+    // Move the bridge past both updates, before the ordinary inter picture
+    // using TIP. The header still parses. AVM rejects its entropy payload.
+    let bytes = [&INACTIVE_422[..108], COPY_422, &INACTIVE_422[108..]].concat();
+    let bad = units(&bytes);
+    let last = &bad[5];
+    let frame = &last.frames()[1];
+    assert_eq!(last.obus()[frame.obu_range().start].range(), 113..135);
+    assert_eq!(frame.info().tile_groups[0].tiles[0].data, 10..20);
+    let mut decoder = Decoder::default();
+    for unit in &bad[..5] {
+        decoder.decode_frame(unit, 0).unwrap().unwrap();
+    }
+    decoder.decode_frame(last, 0).unwrap().unwrap();
+    assert!(matches!(
+        decoder.decode_frame_with_blocks(last, 1, 1 << 20),
+        Err(DecodeError::Backend(rav2d::Rav2dError::InvalidData))
+    ));
+    let clean = units(INACTIVE_422);
+    assert!(matches!(
+        decoder.decode_frame(&clean[5], 0),
+        Err(DecodeError::MissingReference)
+    ));
+    for unit in &clean {
+        decoder.decode_frame(unit, 0).unwrap().unwrap();
+    }
+}
+
+#[test]
+fn regular_tiles_check_padding_inside_each_original_group() {
+    let key = &GROUPS_444[..108];
+    let good = units(key);
+    let expected = super::grain::visible_bytes(&decode(&good)[0]);
+    // Each group has a four-byte little-endian length for its first tile.
+    // The second ends at the group boundary. Preserve all original headers.
+    for (group, size, end) in [
+        (28, Some(37), 56),
+        (28, None, 71),
+        (71, Some(74), 93),
+        (71, None, 108),
+    ] {
+        let mut padded = key.to_vec();
+        padded[group] += 2;
+        if let Some(size) = size {
+            padded[size] += 2;
+        }
+        padded.splice(end..end, [0, 0]);
+        assert_eq!(
+            super::grain::visible_bytes(&decode(&units(&padded))[0]),
+            expected
+        );
+        padded[end + 1] = 1;
+        let mut short = key.to_vec();
+        short[group] -= 1;
+        if let Some(size) = size {
+            short[size] -= 1;
+        }
+        short.remove(end - 1);
+        let mut marker = key.to_vec();
+        assert_eq!(marker[end - 1], 0x50);
+        marker[end - 1] |= 1;
+        for corrupt in [marker, short, padded] {
+            let bad = units(&corrupt);
+            assert!(matches!(
+                Decoder::default().decode_frame(&bad[0], 0),
+                Err(DecodeError::Backend(rav2d::Rav2dError::InvalidData))
+            ));
+        }
+    }
+}
+
 #[test]
 fn active_updates_preserve_the_untouched_area_and_following_reference() {
     for (data, size, depth, flags, expected) in [
@@ -377,6 +508,14 @@ fn extra_entropy_before_an_inactive_tile_marker_invalidates_the_decode_chain() {
 #[test]
 #[ignore = "requires AVM v1.0.0 avmdec on PATH"]
 fn bru_pictures_match_avm_sample_for_sample() {
+    for (bytes, _) in high_chroma_updates() {
+        let stream = units(&bytes);
+        let mode = OutputMode::Reconstruction;
+        let (_, ours) = super::mlayer::rendered(&stream, mode);
+        let avm = super::grain::avm_output(&stream, mode);
+        assert_eq!(ours.len(), avm.len());
+        assert_eq!(ours.iter().zip(&avm).position(|(a, b)| a != b), None);
+    }
     let temporal = layered_groups(false, true);
     let embedded = layered_groups(true, false);
     let both = layered_groups(true, true);
