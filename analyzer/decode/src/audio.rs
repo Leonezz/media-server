@@ -9,7 +9,10 @@ use analyzer_core::{
 };
 use analyzer_playback::{AudioOrigin, FrameError, MAX_ANALYSIS_RECORDS};
 use tokio_util::bytes::Bytes;
-use wire_codec::{InspectFocus, SyntaxTree};
+use wire_codec::{
+    DEFAULT_MAX_WIRE_FRAME_LEN, DEFAULT_TABLE_INLINE_LIMIT, InspectFocus, InspectOptions,
+    SyntaxTree, WireInspectWith,
+};
 
 use crate::errors::AudioIssue;
 
@@ -91,9 +94,38 @@ impl<'a> Access<'a> {
     }
 
     pub fn bounded_bytes(&self, limit: usize) -> Result<Bytes, AudioIssue> {
+        self.check_integrity()?;
+        self.sample_bytes(limit)
+    }
+
+    /// An independent packet's syntax can still explain a failed index
+    /// check. Preserve that typed cause, but never pass a damaged packet
+    /// to reconstruction, even if the local syntax alone looks valid.
+    pub fn parse_packet<T>(
+        &self,
+        limit: usize,
+        parse: impl FnOnce(Bytes) -> Result<T, AudioIssue>,
+    ) -> Result<T, AudioIssue> {
+        let parsed = parse(self.sample_bytes(limit)?);
+        // Unsupported syntax alone cannot explain external damage. A
+        // concrete syntax fault, however, carries a more precise cause.
+        match parsed {
+            Err(issue) if !issue.unsupported_configuration() => Err(issue),
+            result => {
+                self.check_integrity()?;
+                result
+            }
+        }
+    }
+
+    fn check_integrity(&self) -> Result<(), AudioIssue> {
         if self.frame.is_corrupted || self.frame.is_error_propagated {
             return Err(AudioIssue::Damaged);
         }
+        Ok(())
+    }
+
+    fn sample_bytes(&self, limit: usize) -> Result<Bytes, AudioIssue> {
         let data = self.session.sample_bytes(self.frame, limit)?;
         if data.is_empty() {
             return Err(AudioIssue::Damaged);
@@ -270,6 +302,48 @@ pub(super) fn inspect(
         ))
     };
     run().map_err(|issue| issue.inspection(unit.frame_id))
+}
+
+/// Standalone lossless packets can be inspected even if the enclosing
+/// sample's clock is invalid. Page the same syntax used at ingestion.
+pub(super) fn inspect_lossless<T, Ctx>(
+    session: &AnalysisSession,
+    unit: &SubUnit,
+    codec: CodecId,
+    kind: analyzer_core::SubUnitKind,
+    focus: Option<InspectFocus>,
+    cancelled: &mut dyn FnMut() -> bool,
+    context: impl FnOnce() -> Result<Ctx, AudioIssue>,
+) -> Result<InspectView, FrameError>
+where
+    T: WireInspectWith<Ctx, Error: From<wire_codec::WireCodecError>>,
+    AudioIssue: From<T::Error>,
+{
+    inspect(
+        session,
+        unit,
+        codec,
+        DEFAULT_MAX_WIRE_FRAME_LEN,
+        focus.clone(),
+        cancelled,
+        |_, bytes, _| {
+            if unit.kind != kind || matches!(focus, Some(InspectFocus::Group { .. })) {
+                return Err(AudioIssue::InvalidUnit);
+            }
+            let mut options = InspectOptions::new();
+            if let Some(target) = &focus {
+                options = options.with_table_page(target, DEFAULT_TABLE_INLINE_LIMIT);
+            }
+            let report = T::inspect_bytes_with_options(bytes, context()?, options);
+            Ok((
+                report.tree,
+                report
+                    .parsed
+                    .err()
+                    .map(|err| AudioIssue::from(err).inspection_message()),
+            ))
+        },
+    )
 }
 
 #[cfg(test)]

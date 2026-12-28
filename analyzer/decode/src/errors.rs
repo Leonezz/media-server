@@ -417,6 +417,12 @@ pub(crate) enum AudioIssue {
     #[context(from = codec_flac::FlacError, diagnostic)]
     #[error("Invalid FLAC frame")]
     Flac,
+    #[context(from = codec_alac::AlacError, diagnostic)]
+    #[error("{}", alac_failure(.0))]
+    Alac,
+    #[context(from = analyzer_inputs::ingest::mp4::AlacSampleError, diagnostic)]
+    #[error("Cannot decode Apple Lossless sample")]
+    AlacSample,
     #[context(from = analyzer_playback::IntegerPcmError)]
     #[error("Invalid integer PCM output")]
     IntegerPcm,
@@ -474,6 +480,18 @@ fn layer3_failure(source: &ContextError) -> &'static str {
     }
 }
 
+fn alac_unsupported(source: &ContextError) -> bool {
+    find_source::<codec_alac::AlacError>(source).is_some_and(codec_alac::AlacError::is_unsupported)
+}
+
+fn alac_failure(source: &ContextError) -> &'static str {
+    if alac_unsupported(source) {
+        "Unsupported Apple Lossless feature"
+    } else {
+        "Invalid Apple Lossless data"
+    }
+}
+
 fn ac3_failure(source: &ContextError) -> &'static str {
     use codec_ac3::{Ac3Error, Eac3Feature::*};
     match find_source::<Ac3Error>(source) {
@@ -496,10 +514,15 @@ fn ac3_failure(source: &ContextError) -> &'static str {
 }
 
 impl AudioIssue {
-    fn unsupported_configuration(&self) -> bool {
+    pub(crate) fn unsupported_configuration(&self) -> bool {
         use codec_aac::decode::DecodeError as Aac;
         use codec_ac3::Ac3Error;
         match self {
+            Self::Alac(source) => alac_unsupported(source),
+            Self::AlacSample(source) => {
+                find_source::<analyzer_inputs::ingest::mp4::AlacSampleError>(source)
+                    .is_some_and(analyzer_inputs::ingest::mp4::AlacSampleError::is_unsupported)
+            }
             Self::Ac3(source) => matches!(
                 find_source::<Ac3Error>(source),
                 Some(
@@ -597,6 +620,8 @@ impl Diagnostic for AudioIssue {
             Self::Layer3(source) => source.diagnostic_or("mp3.main_data"),
             Self::Ac3(source) => source.diagnostic_or("ac3.frame"),
             Self::Flac(source) => source.diagnostic_or("flac.frame"),
+            Self::Alac(source) => source.diagnostic_or("alac.packet"),
+            Self::AlacSample(source) => source.diagnostic_or("mp4.alac_sample"),
             Self::IntegerPcm(_) => reason!("audio.integer_pcm"),
             Self::SampleCode(_) => reason!("audio.sample_code"),
             Self::Unsupported(_) => reason!("audio.unsupported"),

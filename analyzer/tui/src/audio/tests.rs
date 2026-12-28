@@ -110,6 +110,62 @@ fn right_channel_only_offers_its_own_or_shared_regions() {
 }
 
 #[test]
+fn alac_frame_and_low_bits_reveal_the_original_packet_and_selected_input() {
+    let bytes = include_bytes!("../../../decode/tests/alac-stereo-24.m4a").as_slice();
+    let session = Inputs::from_bytes("alac.m4a", bytes.into(), None).unwrap();
+    let frame = session
+        .frames
+        .iter()
+        .find(|f| f.kind == FrameKind::Audio)
+        .unwrap();
+    let id = frame.id;
+    let start = frame.payload_range.start as u64 * 8;
+    let end = frame.payload_range.end as u64 * 8;
+    let decoded = analyzer_decode::playback()
+        .audio()
+        .decode_audio(&session, id)
+        .unwrap();
+    let (mut engine, result) = engine(session, id, decoded.analysis());
+    let mut ui = Audio::default();
+    let detail = screen(&mut ui, engine.active_tab(), Some(&result), true, 100, 48);
+    assert!(detail.contains("Frame 1/1 · Enter"), "{detail}");
+    let jump = ui
+        .key(Enter, engine.active_tab(), Some(&result), true)
+        .unwrap();
+    let AppCommand::RevealAudioSource(origin) = jump else {
+        panic!("expected frame source")
+    };
+    assert_eq!(origin.frame_id, id);
+    assert_eq!(origin.bits.start, start);
+    assert!((end - 7..=end).contains(&origin.bits.end));
+    let select = ui
+        .locate(engine.active_tab(), Some(&result), 4095, Some(0))
+        .unwrap();
+    engine.reduce(select);
+    let summary = screen(&mut ui, engine.active_tab(), Some(&result), false, 100, 20);
+    assert!(
+        summary.contains("PCM[4095] 6143047 · 24 bit · native #4095"),
+        "{summary}"
+    );
+    // Header, direct low bits, low plane, direct residual.
+    for (steps, bits) in [(1, 71_143..71_151), (2, 83_787..83_793)] {
+        for _ in 0..steps {
+            assert!(
+                ui.key(Right, engine.active_tab(), Some(&result), true)
+                    .is_none()
+            );
+        }
+        let reveal = ui
+            .key(Enter, engine.active_tab(), Some(&result), true)
+            .unwrap();
+        assert_eq!(
+            reveal,
+            AppCommand::RevealAudioSource(AudioOrigin { frame_id: id, bits })
+        );
+    }
+}
+
+#[test]
 fn flac_pins_the_integer_at_the_original_stream_index_after_a_seek() {
     let bytes = include_bytes!("../../../decode/tests/flac-stereo-24.mp4").as_slice();
     let session = Inputs::from_bytes("flac.mp4", bytes.into(), None).unwrap();

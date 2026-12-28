@@ -13,10 +13,7 @@ use codec_flac::{
     ChannelAssignment, Frame, IndexedFrame, ResidualCoding, SampleField, SampleIndex, Samples,
     Speaker as Coded,
 };
-use wire_codec::{
-    DEFAULT_MAX_WIRE_FRAME_LEN, DEFAULT_TABLE_INLINE_LIMIT, InspectFocus, InspectLabel,
-    InspectOptions, WireDecodeWith, WireInspectWith,
-};
+use wire_codec::{DEFAULT_MAX_WIRE_FRAME_LEN, InspectFocus, InspectLabel, WireDecodeWith};
 
 use crate::{
     audio::{self, Access, check},
@@ -99,34 +96,14 @@ pub(super) fn inspect_unit(
     focus: Option<InspectFocus>,
     cancelled: &mut dyn FnMut() -> bool,
 ) -> Result<InspectView, FrameError> {
-    audio::inspect(
+    audio::inspect_lossless::<Frame, _>(
         session,
         unit,
         FLAC_ID,
-        DEFAULT_MAX_WIRE_FRAME_LEN,
-        focus.clone(),
+        units::FLAC_FRAME,
+        focus,
         cancelled,
-        |_, bytes, _| {
-            if unit.kind != units::FLAC_FRAME {
-                return Err(AudioIssue::InvalidUnit);
-            }
-            let info = config(session, unit.frame_id)?.stream_info();
-            let mut options = InspectOptions::new();
-            if let Some(target) = &focus {
-                if matches!(target, InspectFocus::Group { .. }) {
-                    return Err(AudioIssue::InvalidUnit);
-                }
-                options = options.with_table_page(target, DEFAULT_TABLE_INLINE_LIMIT);
-            }
-            let report = Frame::inspect_bytes_with_options(bytes, info, options);
-            Ok((
-                report.tree,
-                report
-                    .parsed
-                    .err()
-                    .map(|err| AudioIssue::from(err).inspection_message()),
-            ))
-        },
+        || Ok(config(session, unit.frame_id)?.stream_info()),
     )
 }
 
