@@ -1,4 +1,4 @@
-//! Private projection into rav2d 0.4.4's supported framing and syntax.
+//! Private projection into the pinned rav2d backend's supported framing and syntax.
 //! Original OBUs, inspected positions and assembly decisions stay intact.
 
 use super::{DecodeError, global_motion::Adjustments, mfh, switch};
@@ -7,7 +7,7 @@ use crate::{
     errors::Av2CodecError,
     frame::NUM_REF_FRAMES,
     obu::{Av2Obu, Av2ObuHeader, Av2ObuType},
-    seq::{Av2Profile, Av2SequenceHeader, SequenceBoundary},
+    seq::{Av2SequenceHeader, SequenceBoundary},
 };
 use bytes::{Bytes, BytesMut};
 use wire_codec::{BitRead, BitWrite, ByteWriter, MsbBitReader, MsbBitWriter, WireEncode};
@@ -88,17 +88,11 @@ pub(super) fn copy_to(
     Ok(())
 }
 
-/// rav2d 0.4.4 rejects profiles above 2 before reading the actual layout.
-/// Table A.1 permits the checked single-layer 4:2:0/mono subset in IP0.
-/// Its temporal table reader also omits the last row and each diagonal.
+/// The rav2d temporal table reader omits the last row and each diagonal.
 /// Only the backend copy uses default dependencies and explicit frame lists.
 fn backend_sequence(frame: &Av2CodedFrame) -> Result<Option<Av2Obu>, DecodeError> {
     let config = frame.config();
     let seq = config.syntax();
-    let profile = matches!(
-        seq.prefix.seq_profile_idc,
-        Av2Profile::Main422Ip1 | Av2Profile::Main444Ip1 | Av2Profile::Configurable
-    );
     let temporal = !seq.tlayer_dependency_map.is_empty();
     // A switch later in the sequence needs its explicit slot list even
     // at T0. Changing this flag at that point would clear all references.
@@ -108,8 +102,7 @@ fn backend_sequence(frame: &Av2CodedFrame) -> Result<Option<Av2Obu>, DecodeError
     let single_size = mfh::inherited_size(frame).filter(|_| seq.prefix.single_picture_header_flag);
     let fixed_table = mfh::fixed_table(seq);
     let local_tiles = mfh::local_tiles(frame)?;
-    if !profile
-        && !temporal
+    if !temporal
         && !explicit
         && !hint_width
         && single_size.is_none()
@@ -119,7 +112,6 @@ fn backend_sequence(frame: &Av2CodedFrame) -> Result<Option<Av2Obu>, DecodeError
         return Ok(None);
     }
     let original = config.sequence();
-    let mut profile_bit = 0;
     let mut size_bit = 0;
     let mut segment_bit = 0;
     let mut table = 0..0;
@@ -129,7 +121,6 @@ fn backend_sequence(frame: &Av2CodedFrame) -> Result<Option<Av2Obu>, DecodeError
     let mut expected = Av2SequenceHeader::parse_with_boundaries(
         &mut MsbBitReader::new(original.payload()),
         |field, b| match field {
-            SequenceBoundary::Profile => profile_bit = b.position_bits(),
             SequenceBoundary::MaxFrameSize => size_bit = b.position_bits(),
             SequenceBoundary::SegmentConfig => segment_bit = b.position_bits(),
             SequenceBoundary::TemporalStart => table.start = b.position_bits(),
@@ -142,14 +133,6 @@ fn backend_sequence(frame: &Av2CodedFrame) -> Result<Option<Av2Obu>, DecodeError
     )?;
     let mut input = MsbBitReader::new(original.payload());
     let mut output = MsbBitWriter::with_capacity(original.payload().len());
-    if profile {
-        copy_to(&mut input, &mut output, profile_bit)?;
-        input.skip_bits(5).map_err(Av2CodecError::from)?;
-        expected.prefix.seq_profile_idc = Av2Profile::Main420Ip0;
-        output
-            .write_bits(5, u64::from(expected.prefix.seq_profile_idc.as_u8()))
-            .map_err(Av2CodecError::from)?;
-    }
     if let Some(size) = single_size {
         // A single-picture prefix ends with the cropping window. YAMS
         // applies it against the original maximum after reconstruction.

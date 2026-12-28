@@ -263,7 +263,6 @@ impl Av2SequenceHeaderPrefix {
     ) -> Av2CodecResult<Self> {
         let f = Self::F;
         let seq_header_id = sequence_id(b, f.seq_header_id, "seq_header_id")?;
-        mark(SequenceBoundary::Profile, b);
         let seq_profile_idc =
             b.try_map_bits(f.seq_profile_idc, 5, |v| Av2Profile::try_from(v as u8))?;
         let single_picture_header_flag = b.bit(f.single_picture_header_flag)?;
@@ -452,7 +451,6 @@ pub enum Av2LayerMapError {
 /// Locations in sequence_header_obu() used by the pixel backend adapter.
 /// The same parser defines the boundaries for all conditional syntax.
 pub(crate) enum SequenceBoundary {
-    Profile,
     MaxFrameSize,
     TemporalStart,
     TemporalEnd,

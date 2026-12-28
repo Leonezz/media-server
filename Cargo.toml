@@ -166,7 +166,7 @@ image = { version = "0.25", default-features = false }
 openh264 = "0.9.10"
 openh264-sys2 = "0.9.10"
 oxideav-h266 = "=0.0.14"
-rav2d = "=0.4.4"
+rav2d = { git = "https://github.com/stukenov/rav2d.git", rev = "88a632ea32861dff6262bb61e7799f28eaad04f8" }
 symphonia-core = "0.6.1"
 opus = "0.4.0"
 rodio = { version = "0.23.0", default-features = false, features = ["playback"] }

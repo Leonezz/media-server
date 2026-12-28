@@ -444,3 +444,68 @@ fn multiple_producers_in_one_temporal_unit_have_distinct_decoder_positions() {
     d.decode_frame(&units[0], 0).unwrap();
     assert!(d.decode_frame(&units[0].clone(), 1).unwrap().is_some());
 }
+
+// AVM v1.0.0, 128 × 96 monochrome, lossless, 16 frames of lookahead.
+// The second TU contains three hidden producers before the displayed one.
+// Its second hidden frame (POC 5) exercises §5.20.7.10 tip_mode in 4:0:0.
+#[test]
+fn monochrome_tip_and_sef_match_avm_in_presentation_order() {
+    use codec_av2::{
+        assembly::Av2Output,
+        frame::{Av2FrameSources, Av2ReferenceSources},
+    };
+    let source = include_bytes!("data/avm-alpha-overlay.obu");
+    let units = assemble(source, &[(0, source.len())]);
+    assert_eq!(units.len(), 12);
+    assert_eq!(units[1].frames().len(), 4);
+    let hidden = &units[1].frames()[1];
+    assert_eq!(hidden.output(), Av2Output::NotOutput);
+    assert_eq!(hidden.info().order_hint, Some(5));
+    assert!(hidden.info().prediction.unwrap().tip_frame_mode);
+    for mode in [OutputMode::Reconstruction, OutputMode::Display] {
+        let mut decoder = Decoder::new(mode);
+        let mut slots = Av2ReferenceSources::default();
+        let mut pictures = Vec::new();
+        let mut digest = Sha256::new();
+        let mut repeats = Vec::new();
+        for (t, unit) in units.iter().enumerate() {
+            let mut display = None;
+            for (i, frame) in unit.frames().iter().enumerate() {
+                let id = pictures.len();
+                let selection = slots.observe(frame, i == 0, id).unwrap();
+                let picture = decoder.decode_frame(unit, i).unwrap();
+                let shown = match (selection, picture) {
+                    (Av2FrameSources::ShowExisting(source), None) => {
+                        assert_eq!(frame.output(), Av2Output::ShowExisting);
+                        repeats.push(t);
+                        source
+                    }
+                    (Av2FrameSources::References(_), Some(pic)) => {
+                        pictures.push(pic);
+                        if frame.output() == Av2Output::NotOutput {
+                            continue;
+                        }
+                        assert_eq!(frame.output(), Av2Output::Immediate);
+                        id
+                    }
+                    _ => panic!("unexpected producer in TU {t}, instruction {i}"),
+                };
+                assert!(display.replace(shown).is_none());
+            }
+            let pic = &pictures[display.unwrap()];
+            assert_eq!(pic.size(), (128, 96));
+            assert_eq!(pic.chroma_format(), Av2ChromaFormat::Monochrome);
+            assert_eq!(pic.bit_depth(), 8);
+            assert_eq!(pic.order_hint(), Some(t as u16));
+            for row in pic.rows_u8(0) {
+                digest.update(row);
+            }
+        }
+        assert_eq!(pictures.len(), 12);
+        assert_eq!(repeats, [2, 5, 8, 11]);
+        assert_eq!(
+            format!("{:x}", digest.finalize()),
+            "13d65f48e32005b559c716c11a0e1e13786340f9a9f22f50437e40498802469d"
+        );
+    }
+}
