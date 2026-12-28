@@ -95,7 +95,7 @@ pub(super) fn inspect_unit(
         unit,
         FLAC_ID,
         DEFAULT_MAX_WIRE_FRAME_LEN,
-        focus,
+        focus.clone(),
         cancelled,
         |_, bytes, _| {
             if unit.kind != units::FLAC_FRAME {
@@ -103,7 +103,10 @@ pub(super) fn inspect_unit(
             }
             let info = config(session, unit.frame_id)?.stream_info();
             let mut options = InspectOptions::new();
-            if let Some(target) = focus {
+            if let Some(target) = &focus {
+                if matches!(target, InspectFocus::Group { .. }) {
+                    return Err(AudioIssue::InvalidUnit);
+                }
                 options = options.with_table_page(target, DEFAULT_TABLE_INLINE_LIMIT);
             }
             let report = Frame::inspect_bytes_with_options(bytes, info, options);

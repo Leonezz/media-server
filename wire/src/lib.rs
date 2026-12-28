@@ -36,8 +36,8 @@ pub use inspect::{
     InspectOptions, InspectReport, InspectTextReader, LengthBound, LengthPrefix, NodeId,
     NodeStatus, PayloadProgress, PendingNode, PlainTextReader, RbspBitCursor, ScopeSpec,
     ScopeTarget, StructSchema, SymbolScope, SyntaxAttachment, SyntaxDiagnostic, SyntaxNode,
-    SyntaxTree, SyntaxValue, TableSelection, TableWindow, TextCursor, TextInspect, TextInspectWith,
-    WireInspect, WireInspectWith, decode_rbsp, inspect_rbsp, inspect_rbsp_prefix,
+    SyntaxTree, SyntaxValue, TableRow, TableSelection, TableWindow, TextCursor, TextInspect,
+    TextInspectWith, WireInspect, WireInspectWith, decode_rbsp, inspect_rbsp, inspect_rbsp_prefix,
     subslice_byte_range,
 };
 pub use nalu::NaluPackaging;

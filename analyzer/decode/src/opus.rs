@@ -528,7 +528,7 @@ pub(super) fn inspect_unit(
         unit,
         OPUS_ID,
         audio::MAX_PACKET_BYTES,
-        focus,
+        focus.clone(),
         cancelled,
         |access, bytes, stop| {
             if unit.kind != units::OPUS_PACKET {

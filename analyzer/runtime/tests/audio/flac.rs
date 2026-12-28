@@ -542,11 +542,13 @@ fn flac_damaged_long_tail_remains_visible_without_a_measured_span() {
     );
 }
 
-// FFmpeg 9.1 mono s16le, one 16,384-sample block at 48 kHz. Write 1
-// when i % 37 == 0 and 0 otherwise. Encode with -c:a flac -strict -2
-// -compression_level 0 -min_partition_order 7 -max_partition_order 7
-// -frame_size 16384 -use_editlist 0 -fflags +bitexact -flags:a +bitexact
-// -movflags +faststart. Both the CLI and runtime read these same bytes.
+// FFmpeg 9.1 stereo s16le, 16,384 samples at 48 kHz. In each channel
+// write 1 when i % 37 == 0 and 0 otherwise. Encode with -map 0:a -map 0:a
+// -c:a flac -ch_mode indep -strict -2 -compression_level 0
+// -min_partition_order 7 -max_partition_order 7 -frame_size 16384
+// -use_editlist 0 -fflags +bitexact -flags:a +bitexact -movflags +faststart.
+// Both tracks use identical bytes. Point the second stco at the first
+// sample, omit the duplicate packet and reduce the mdat size accordingly.
 const ROWS: &[u8] = include_bytes!("../../../decode/tests/flac-rows.mp4");
 
 #[test]
@@ -600,7 +602,7 @@ fn flac_bit_pages_reveal_the_next_rice_code_in_the_same_byte() {
             let field = page
                 .tree
                 .find_by_path(&format!(
-                    "partitions[{}].sample[{index}].values",
+                    "subframes[0].samples.residual.partitions[{}].sample[{index}].values",
                     index / 128
                 ))
                 .unwrap();

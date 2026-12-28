@@ -51,6 +51,8 @@ pub enum TableSelection {
         table_start: super::BitPos,
         window: TableWindow,
     },
+    /// Select a row by schema and absolute index in each matching table.
+    Row { target: TableRow, page_size: usize },
     /// Materialize the `page_size`-aligned page containing `byte_offset` in whichever table owns it.
     ContainingByte {
         byte_offset: usize,
@@ -98,19 +100,21 @@ impl TableSelection {
     }
 }
 
-/// A byte or bit-addressed table in this input, or a group relative
-/// to its arithmetic partition.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+/// A schema-bound row. Two channels can have different byte offsets
+/// for the same row. A partition may also start at a nonzero index.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub struct TableRow {
+    pub(super) field: &'static super::FieldDescriptor,
+    pub(super) index: u32,
+}
+
+/// A byte in this input, a group relative to its arithmetic partition,
+/// or nested table rows along a requested field path.
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub enum InspectFocus {
     Byte(usize),
-    Group {
-        scope: super::ScopeSpec,
-        index: u32,
-    },
-    TableRow {
-        table_start: super::BitPos,
-        index: u32,
-    },
+    Group { scope: super::ScopeSpec, index: u32 },
+    TableRows(std::sync::Arc<[TableRow]>),
 }
 
 impl From<usize> for InspectFocus {
@@ -147,6 +151,7 @@ impl InspectOptions {
     /// The range uses the indices displayed in the syntax tree.
     pub(super) fn table_window(
         &self,
+        field: &'static super::FieldDescriptor,
         start: super::BitPos,
         limit: usize,
         entries: std::ops::Range<usize>,
@@ -171,6 +176,14 @@ impl InspectOptions {
                     table_start,
                     window,
                 } if table_start == start => return Some(clip(window)),
+                TableSelection::Row { target, page_size }
+                    if target.field == field && entries.contains(&(target.index as usize)) =>
+                {
+                    let page = page_size.max(1);
+                    let first = target.index as usize;
+                    return (entries.len() > page)
+                        .then(|| clip(TableWindow::new(first, first.saturating_add(page))));
+                }
                 _ => {}
             }
         }
@@ -192,6 +205,9 @@ impl InspectOptions {
             {
                 let page = page_size.max(1);
                 let first = if matches!(selection, TableSelection::FromByte { .. }) {
+                    if entries.len() <= page {
+                        return None;
+                    }
                     hit
                 } else {
                     hit / page * page
@@ -223,23 +239,20 @@ impl InspectOptions {
         self
     }
 
-    /// Select a forward page so even rows packed across the final byte
-    /// of an aligned page remain visible. For a nested table, open its
-    /// enclosing rows by physical position and its own page by row index.
-    pub fn with_table_page(self, focus: InspectFocus, page_size: usize) -> Self {
-        let (options, byte) = match focus {
-            InspectFocus::Byte(byte) => (self, byte),
-            InspectFocus::TableRow { table_start, index } => {
-                let first = index as usize;
-                let window = TableWindow::new(first, first.saturating_add(page_size.max(1)));
-                (
-                    self.with_table_selection(TableSelection::window_at_bit(table_start, window)),
-                    table_start.byte as usize,
-                )
+    /// Keep all enclosing tables open during an indexed lookup. A byte
+    /// request starts at the first row touching that byte so a page never
+    /// ends halfway through a set of densely packed codes in the byte.
+    pub fn with_table_page(self, focus: &InspectFocus, page_size: usize) -> Self {
+        match focus {
+            InspectFocus::Byte(byte) => {
+                self.with_table_selection(TableSelection::from_byte(*byte, page_size))
             }
-            InspectFocus::Group { .. } => return self,
-        };
-        options.with_table_selection(TableSelection::from_byte(byte, page_size))
+            InspectFocus::TableRows(rows) => self.with_table_selections(
+                rows.iter()
+                    .map(|&target| TableSelection::Row { target, page_size }),
+            ),
+            InspectFocus::Group { .. } => self,
+        }
     }
 
     #[inline]

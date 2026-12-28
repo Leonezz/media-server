@@ -1147,7 +1147,7 @@ mod tests {
                 .arithmetic_group(first.find_by_path(path).unwrap().id)
                 .unwrap();
             for step in [0, 3, 16] {
-                let tree = trace(step, focus, explicit);
+                let tree = trace(step, focus.clone(), explicit);
                 let field = tree.find_by_path(path).unwrap();
                 assert_eq!(field.span.start, pos(25 * step));
                 assert_eq!(field.value, SyntaxValue::UInt(25));

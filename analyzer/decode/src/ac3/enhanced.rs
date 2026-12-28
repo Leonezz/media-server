@@ -256,7 +256,7 @@ pub(crate) fn inspect_unit(
         unit,
         EAC3_ID,
         Eac3Packet::MAX_BYTES,
-        focus,
+        focus.clone(),
         cancelled,
         |_, bytes, cancelled| {
             if unit.kind != units::EAC3_PACKET {

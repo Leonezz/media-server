@@ -205,7 +205,7 @@ pub(super) fn inspect_unit(
                     let request = if frame.id == id {
                         Request::Syntax {
                             segment,
-                            focus: focus.unwrap_or(InspectFocus::Byte(0)),
+                            focus: focus.clone().unwrap_or(InspectFocus::Byte(0)),
                             tree: &mut inspected,
                         }
                     } else {

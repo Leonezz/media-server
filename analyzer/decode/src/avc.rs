@@ -392,7 +392,7 @@ pub(super) fn inspect_unit(
                 .ok_or("Missing selected AVC slice")?;
             let slices: Vec<_> = coded.iter().map(slice).collect();
             let options = InspectOptions::new()
-                .with_arithmetic_page(focus.unwrap_or(InspectFocus::Byte(0)), 2048);
+                .with_arithmetic_page(focus.clone().unwrap_or(InspectFocus::Byte(0)), 2048);
             let report = cursor.decoder.inspect_with_options(
                 frame.id.0,
                 &slices,

@@ -151,6 +151,25 @@ impl SyntaxNode {
         self.desc.role
     }
 
+    /// Only table scopes and stored entries represent row indices.
+    /// Arithmetic omissions count symbols and use transient descriptors.
+    pub fn omitted_table_row(&self, index: u32) -> Option<super::TableRow> {
+        let SyntaxValue::OmittedRange {
+            start_index,
+            end_index,
+            ..
+        } = self.value
+        else {
+            return None;
+        };
+        (matches!(self.role(), FieldRole::Scope | FieldRole::Stored)
+            && (start_index..end_index).contains(&index))
+        .then_some(super::TableRow {
+            field: self.desc,
+            index,
+        })
+    }
+
     /// Only a nonempty uninterpreted range makes coverage partial. An empty
     /// extension or a field that failed before reading any data owns no bits.
     #[inline]
@@ -409,35 +428,6 @@ impl SyntaxTree {
                     && !has_child[node.id.index()]
             })
             .collect()
-    }
-
-    /// Resolve an omitted table row in this tree's coordinate space.
-    /// The table may begin with an omitted prefix and its indices need
-    /// not start at zero. Arithmetic omissions count symbols instead.
-    pub fn omitted_table_row(&self, id: NodeId, index: u32) -> Option<super::InspectFocus> {
-        let node = self.get(id)?;
-        let SyntaxValue::OmittedRange {
-            start_index,
-            end_index,
-            ..
-        } = node.value
-        else {
-            return None;
-        };
-        if !matches!(node.role(), FieldRole::Scope | FieldRole::Stored)
-            || !(start_index..end_index).contains(&index)
-        {
-            return None;
-        }
-        let first = self.nodes[..=id.index()].iter().find(|row| {
-            row.parent == node.parent
-                && row.desc == node.desc
-                && (row.index.is_some() || matches!(row.value, SyntaxValue::OmittedRange { .. }))
-        })?;
-        Some(super::InspectFocus::TableRow {
-            table_start: first.span.start,
-            index,
-        })
     }
 
     /// True when at least one table entry range remains unexpanded in this tree.

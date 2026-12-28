@@ -13,11 +13,13 @@ const MAX_UNIT_READS: usize = 32;
 
 // One request and field path own the cache. A unit can occur in a complete
 // sample and again in its own layer. Avoid replaying its reference chain.
-type PageEntry = (
-    analyzer_core::SubUnitId,
-    Option<InspectFocus>,
-    Result<InspectView, analyzer_playback::FrameError>,
-);
+struct PageEntry {
+    unit: analyzer_core::SubUnitId,
+    byte: Option<usize>,
+    // Every local path is a suffix of the same immutable request.
+    path_len: Option<usize>,
+    result: Result<InspectView, analyzer_playback::FrameError>,
+}
 
 #[derive(Default)]
 pub(super) struct Pages {
@@ -25,10 +27,21 @@ pub(super) struct Pages {
     nodes: usize,
 }
 
-/// Resolve indexed tables from their physical origin. Arithmetic ranges
-/// count symbols, so use a visible sibling's schema for the group instead.
-/// Each partition can have a different set of visible groups.
-fn folded_target(tree: &SyntaxTree, path: &str) -> Option<InspectFocus> {
+fn budget_exceeded(out: &mut Output<'_>) {
+    let diagnostic = json!({"code":"unit_budget_exceeded","limit":MAX_UNIT_READS});
+    if !out.report.diagnostics.contains(&diagnostic) {
+        out.report.partial(diagnostic);
+    }
+}
+
+/// The same schema and index can occur at different bit positions across
+/// channels. Keep the enclosing selectors when a nested table becomes
+/// visible. Arithmetic ranges count symbols, so resolve those by group.
+fn folded_target(
+    tree: &SyntaxTree,
+    path: &str,
+    previous: Option<&InspectFocus>,
+) -> Option<InspectFocus> {
     if !path.contains('[') {
         return None;
     }
@@ -40,9 +53,16 @@ fn folded_target(tree: &SyntaxTree, path: &str) -> Option<InspectFocus> {
     for range in ranges {
         let Some(parent) = range.parent else { continue };
         if let Some(index) = requested_group(path, &tree.logical_node_path(parent), range.name())
-            && let Some(target) = tree.omitted_table_row(range.id, index)
+            && let Some(row) = range.omitted_table_row(index)
         {
-            return Some(target);
+            let mut rows = match previous {
+                Some(InspectFocus::TableRows(outer)) => outer.to_vec(),
+                _ => Vec::new(),
+            };
+            if !rows.contains(&row) {
+                rows.push(row);
+            }
+            return Some(InspectFocus::TableRows(rows.into()));
         }
         folded.insert(parent);
     }
@@ -72,21 +92,41 @@ fn folded_target(tree: &SyntaxTree, path: &str) -> Option<InspectFocus> {
     candidates.into_values().flatten().next()
 }
 
+// Container fields can have the same name as tables in a unit. Match
+// whole segments against the mounted parent before looking inside the unit.
+fn unit_path<'a>(path: &'a str, parent: &str) -> Option<&'a str> {
+    let mut ancestor = parent;
+    while !ancestor.is_empty() {
+        if path_match(ancestor, path) {
+            return None;
+        }
+        ancestor = ancestor.rsplit_once('.').map_or("", |(prefix, _)| prefix);
+    }
+    for (pos, _) in path.rmatch_indices('.') {
+        if path_match(parent, &path[..pos]) {
+            return Some(&path[pos + 1..]);
+        }
+    }
+    Some(path)
+}
+
 fn requested_group(path: &str, branch: &str, name: &str) -> Option<u32> {
-    path.match_indices('[').find_map(|(pos, _)| {
-        let (prefix, group) = path[..pos].rsplit_once('.').unwrap_or(("", &path[..pos]));
-        // The initial unit tree lacks any outer frame/container prefix.
-        if group != name
-            || !(prefix.is_empty() || path_match(branch, prefix) || path_match(prefix, branch))
-        {
-            return None;
-        }
-        let (index, rest) = path[pos + 1..].split_once(']')?;
-        if !rest.is_empty() && !rest.starts_with('.') {
-            return None;
-        }
-        index.parse().ok()
-    })
+    // Once the innermost same-name selector names a different channel,
+    // never fall back to an outer table index for this branch.
+    let (pos, _) = path
+        .rmatch_indices('[')
+        .find(|(pos, _)| path[..*pos].rsplit('.').next() == Some(name))?;
+    let prefix = path[..pos]
+        .rsplit_once('.')
+        .map_or("", |(prefix, _)| prefix);
+    if !(prefix.is_empty() || path_match(branch, prefix) || path_match(prefix, branch)) {
+        return None;
+    }
+    let (index, rest) = path[pos + 1..].split_once(']')?;
+    if !rest.is_empty() && !rest.starts_with('.') {
+        return None;
+    }
+    index.parse().ok()
 }
 
 fn read_failure(
@@ -135,8 +175,7 @@ pub(super) fn load(
             continue;
         }
         if units.len() >= MAX_UNIT_READS {
-            out.report
-                .partial(json!({"code":"unit_budget_exceeded","limit":MAX_UNIT_READS}));
+            budget_exceeded(out);
             break;
         }
         units.push(region.unit);
@@ -154,17 +193,21 @@ pub(super) fn load(
         };
         let local = focus
             .and_then(|p| p.byte.checked_sub(region.start))
-            .map(|v| InspectFocus::Byte(v as usize));
+            .map(|v| v as usize);
+        let path = out.request.path.as_deref().and_then(|path| {
+            let parent = view.tree.get(region.branch)?.parent?;
+            unit_path(path, &view.tree.logical_node_path(parent))
+        });
+        let path_len = path.map(str::len);
         let cached = pages
             .entries
             .iter()
-            .find(|(id, at, _)| *id == unit && *at == local);
+            .find(|page| page.unit == unit && page.byte == local && page.path_len == path_len);
         if cached.is_none() && out.attempted >= MAX_UNIT_READS {
-            out.report
-                .partial(json!({"code":"unit_budget_exceeded","limit":MAX_UNIT_READS}));
+            budget_exceeded(out);
             break;
         }
-        let cached = cached.map(|(_, _, result)| result.clone());
+        let cached = cached.map(|page| page.result.clone());
         let page = read_unit_page(
             s,
             view,
@@ -174,33 +217,31 @@ pub(super) fn load(
                     return result;
                 }
                 out.attempted += 1;
-                let mut detail = reader(session, sub, focus, cancelled);
+                let mut detail = reader(session, sub, focus.clone(), cancelled);
+                let mut previous = focus;
                 // An outer page can reveal another folded table in the
                 // requested path. Bound retries even for ambiguous suffixes
                 // or readers that cannot materialize the requested page.
-                let mut seen = Vec::new();
-                while focus.is_none()
+                while local.is_none()
                     && let Ok(initial) = &detail
-                    && initial.error_message.is_none()
-                    && let Some(target) = out
-                        .request
-                        .path
-                        .as_deref()
-                        .and_then(|path| folded_target(&initial.tree, path))
+                    && !matches!(
+                        initial.error_message,
+                        Some(analyzer_core::InspectMessage::Unsupported { .. })
+                    )
+                    && let Some(target) =
+                        path.and_then(|path| folded_target(&initial.tree, path, previous.as_ref()))
                 {
-                    if seen.contains(&target) {
+                    if previous.as_ref() == Some(&target) {
                         out.report
                             .partial(json!({"code":"unit_page_incomplete","unit_id":unit}));
                         break;
                     }
                     if out.attempted >= MAX_UNIT_READS {
-                        out.report
-                            .partial(json!({"code":"unit_budget_exceeded","limit":MAX_UNIT_READS}));
+                        budget_exceeded(out);
                         break;
                     }
-                    seen.push(target);
                     out.attempted += 1;
-                    match reader(session, sub, Some(target), cancelled) {
+                    match reader(session, sub, Some(target.clone()), cancelled) {
                         Ok(page) => detail = Ok(page),
                         Err(error) => {
                             read_failure(out, unit, &error);
@@ -210,6 +251,7 @@ pub(super) fn load(
                     if matches!(target, InspectFocus::Group { .. }) {
                         break;
                     }
+                    previous = Some(target);
                 }
                 if let Ok(detail) = &detail {
                     if pages.nodes + detail.tree.nodes.len() > SyntaxTree::MAX_NODES {
@@ -218,10 +260,15 @@ pub(super) fn load(
                     }
                     pages.nodes += detail.tree.nodes.len();
                 }
-                pages.entries.push((unit, local, detail.clone()));
+                pages.entries.push(PageEntry {
+                    unit,
+                    byte: local,
+                    path_len,
+                    result: detail.clone(),
+                });
                 detail
             },
-            local,
+            local.map(InspectFocus::Byte),
             &mut || false,
         );
         match page {
@@ -251,4 +298,36 @@ pub(super) fn load(
         }
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{requested_group, unit_path};
+
+    #[test]
+    fn nested_sample_lookup_uses_the_inner_index_even_with_a_container_prefix() {
+        let branch = "flac_frame.encoded.body.subframes[1].samples.residual.partitions[0]";
+        let path = format!("sample[70].{branch}.sample[120].values");
+        assert_eq!(requested_group(&path, branch, "sample"), Some(120));
+        let other = branch.replace("subframes[1]", "subframes[0]");
+        assert_eq!(requested_group(&path, &other, "sample"), None);
+        let parent = "box_payload.mdat.data.sample[70].flac_frame.encoded";
+        let local = unit_path(&path, parent).unwrap();
+        assert_eq!(
+            local,
+            "body.subframes[1].samples.residual.partitions[0].sample[120].values"
+        );
+        assert_eq!(requested_group(local, &other, "sample"), None);
+        assert_eq!(unit_path("sample[70]", parent), None);
+        let parameter = format!("sample[70].{branch}.parameter");
+        assert_eq!(
+            requested_group(unit_path(&parameter, parent).unwrap(), branch, "sample"),
+            None
+        );
+        assert_eq!(
+            requested_group("sample[120].values", branch, "sample"),
+            Some(120)
+        );
+        assert_eq!(requested_group("sample[120]other", branch, "sample"), None);
+    }
 }

@@ -380,6 +380,7 @@ impl InspectByteReader {
 
     fn resolve_table_window<T, E, F>(
         &mut self,
+        field: &'static FieldDescriptor,
         count: usize,
         decode_entry: &F,
     ) -> Option<TableWindow>
@@ -389,6 +390,7 @@ impl InspectByteReader {
         let start_pos = self.pos;
         let options = Arc::clone(&self.options);
         options.table_window(
+            field,
             BitPos::from_byte(start_pos),
             self.limit,
             0..count,

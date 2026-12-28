@@ -170,7 +170,7 @@ impl InspectView {
         &self,
         session: &AnalysisSession,
         region: UnitRegion,
-        detail: InspectView,
+        mut detail: InspectView,
     ) -> Result<Self, ExpansionError> {
         if self.snapshot.source_id != session.source_id
             || (self.has_unit_pages()
@@ -212,6 +212,16 @@ impl InspectView {
         {
             return Err(ExpansionError::NoMatch);
         }
+        // The checked unit is authoritative for shared media bytes and
+        // reassembled records. Looking up the first frame at this offset
+        // could select another track with an identical sample range.
+        if detail
+            .source_frame
+            .is_some_and(|frame| frame != unit.frame_id)
+        {
+            return Err(ExpansionError::SourceMismatch);
+        }
+        detail.source_frame = Some(unit.frame_id);
         let old = &self.tree.nodes[region.branch.index()];
         let source = &detail.tree;
         let branch = source
