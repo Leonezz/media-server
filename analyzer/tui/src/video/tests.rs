@@ -158,7 +158,75 @@ fn vvc_pinned_subblock_changes_lists_inside_the_same_cu() {
         for text in ["CU 64×64 at (0,0)", "Subblock · visible 4×4", left, right] {
             assert!(detail.contains(text), "{detail}");
         }
+        let Some(AppCommand::SetVideoComparison(Some(comparison))) =
+            video.key(KeyCode::Enter, tab, Some(&picture), true)
+        else {
+            panic!("expected a coded source");
+        };
+        let slot = comparison.reference().unwrap();
+        assert_eq!(
+            (slot.slice, slot.list, slot.index),
+            (0, usize::from(x == 31), 0)
+        );
+        assert!(detail.contains("L1[0] #19  used"), "{detail}");
+        assert_eq!(detail.contains("L0[0] #11  no"), x == 31, "{detail}");
     }
+}
+
+#[test]
+fn vvc_geometric_motion_and_missing_maps_leave_candidates_unmeasured() {
+    for (bytes, record) in [
+        (
+            include_bytes!("../../../../codec/vvc/tests/vtm-row-geo-b.vvc").as_slice(),
+            8,
+        ),
+        (
+            include_bytes!("../../../../codec/vvc/tests/vvenc-wpp.vvc").as_slice(),
+            6,
+        ),
+    ] {
+        let s = Inputs::from_bytes("unknown.vvc", bytes.into(), None).unwrap();
+        let engine = selected(s, FrameId(record));
+        let picture = decode(&engine, analyzer_decode::playback());
+        let mut video = Video::default();
+        video
+            .locate(engine.active_tab(), Some(&picture), 72, 40)
+            .unwrap();
+        let text = draw(&mut video, &engine, Some(&picture), true, 96, 36);
+        assert!(text.contains("L0[0] #4  ?  ?"), "{text}");
+    }
+}
+
+#[test]
+fn vvc_locked_slice_follows_the_physical_cu_until_a_slot_is_pinned() {
+    let bytes = include_bytes!("../../../../codec/vvc/tests/vtm-slice-grid.vvc");
+    let s = Inputs::from_bytes("grid.vvc", bytes.as_slice().into(), None).unwrap();
+    let mut engine = selected(s, FrameId(27));
+    let picture = decode(&engine, analyzer_decode::playback());
+    let mut video = Video::default();
+    for (x, y, slice) in [(80, 80, 3), (104, 12, 2)] {
+        video
+            .locate(engine.active_tab(), Some(&picture), x, y)
+            .unwrap();
+        let text = draw(&mut video, &engine, Some(&picture), true, 98, 35);
+        assert_eq!(video.references.slice, Some(slice));
+        assert!(text.contains("L0[0] #21  used"), "{text}");
+        assert!(text.contains("L1[0] #21  used"), "{text}");
+    }
+    let select = video
+        .key(KeyCode::Enter, engine.active_tab(), Some(&picture), true)
+        .unwrap();
+    engine.reduce(select);
+    video
+        .locate(engine.active_tab(), Some(&picture), 80, 80)
+        .unwrap();
+    let text = draw(&mut video, &engine, Some(&picture), true, 98, 35);
+    assert_eq!(video.references.slice, Some(2));
+    assert!(text.contains("L0[0] #21  ?"), "{text}");
+    assert!(matches!(
+        video.key(KeyCode::Enter, engine.active_tab(), Some(&picture), true),
+        Some(AppCommand::FollowReference { slot, sample: None, .. }) if slot.slice == 2
+    ));
 }
 
 #[test]
@@ -767,7 +835,7 @@ fn independent_colour_plane_switches_the_visible_block_and_slice_before_replay()
         assert!(!units.contains(&unit));
         units.push(unit);
         let block = maps.for_component(component).at(24, 37).unwrap();
-        assert_eq!(video.probe.cell.unwrap().slice_index, block.slice_index);
+        assert_eq!(video.probe.cell.unwrap().slice_index(), block.slice_index);
         assert_eq!(
             unit,
             tab.session.picture_references(id).unwrap().slices[block.slice_index].sub_unit_id

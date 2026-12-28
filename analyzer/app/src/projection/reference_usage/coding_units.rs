@@ -1,11 +1,116 @@
 //! Coverage describes the predicting luma area selecting each slot. A
 //! spatial vector cannot identify the final sample footprint after refinement.
+use analyzer_core::{
+    SubUnitId,
+    model::{MotionVector, PredictionCell},
+};
 use analyzer_playback::{
-    DecodedVideoFrame,
-    model::{BlockRect, CodingMode, CodingUnit, SpatialMotion, SpatialSubblock},
+    BlockMap, DecodedVideoFrame,
+    model::{
+        BlockRect, CodingMode, CodingUnit, SpatialMotion, SpatialSubblock, SpatialTranslation,
+    },
 };
 
-use super::{PictureGeometry, PictureReferences, ReferenceSource, ReferenceUsage};
+use super::{PictureGeometry, PictureReferences, ReferenceSlot, ReferenceSource, ReferenceUsage};
+
+/// A locked point retains native precision. Only the existing prediction
+/// grid can supply a quarter-sample motion vector for sample projection.
+#[derive(Clone, Copy, Debug)]
+pub struct ReferenceProbe(Probe);
+
+#[derive(Clone, Copy, Debug)]
+enum Probe {
+    Grid(PredictionCell),
+    CodingUnit {
+        slice: usize,
+        unit: SubUnitId,
+        vectors: Option<[Option<SpatialTranslation>; 2]>,
+    },
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SlotObservation {
+    Unused,
+    Grid(MotionVector),
+    Spatial(SpatialTranslation),
+}
+
+impl ReferenceProbe {
+    pub fn at(map: &BlockMap, x: u32, y: u32) -> Option<Self> {
+        if let Some(units) = map.coding_units() {
+            let cu = units.at(x, y)?;
+            return Some(Self(Probe::CodingUnit {
+                slice: cu.slice_index,
+                unit: cu.unit_id,
+                vectors: spatial(cu, || units.subblock_at(x, y)),
+            }));
+        }
+        map.prediction_at(x, y).map(|cell| Self(Probe::Grid(cell)))
+    }
+
+    pub fn slice_index(self) -> usize {
+        match self.0 {
+            Probe::Grid(cell) => cell.slice_index,
+            Probe::CodingUnit { slice, .. } => slice,
+        }
+    }
+
+    /// Prefer the first selected physical source. Generated recovery
+    /// pictures have no record to follow, even if their slot was selected.
+    pub fn preferred(self, picture: &PictureReferences) -> Option<ReferenceSlot> {
+        match self.0 {
+            Probe::Grid(cell) => ReferenceSlot::preferred(picture, cell),
+            Probe::CodingUnit {
+                slice,
+                unit,
+                vectors,
+            } => {
+                let vectors = bound(picture, slice, unit, vectors?)?;
+                vectors.into_iter().enumerate().find_map(|(list, mv)| {
+                    let mv = mv?;
+                    mv.source.frame_id()?;
+                    Some(ReferenceSlot {
+                        slice,
+                        list,
+                        index: usize::from(mv.slot),
+                    })
+                })
+            }
+        }
+    }
+
+    /// Absence means unknown, including another slice, geometric partitions,
+    /// and missing fields. A measured zero displacement is still a selection.
+    pub fn observation(
+        self,
+        picture: &PictureReferences,
+        slot: ReferenceSlot,
+    ) -> Option<SlotObservation> {
+        if self.slice_index() != slot.slice {
+            return None;
+        }
+        Some(match self.0 {
+            Probe::Grid(cell) => match slot.observed(Some(cell))? {
+                true => SlotObservation::Grid(slot.motion(cell)?),
+                false => SlotObservation::Unused,
+            },
+            Probe::CodingUnit {
+                slice,
+                unit,
+                vectors,
+            } => {
+                let vectors = bound(picture, slice, unit, vectors?)?;
+                if slot.source(picture)? == ReferenceSource::Missing {
+                    return None;
+                }
+                match vectors.get(slot.list)? {
+                    Some(mv) if usize::from(mv.slot) == slot.index => SlotObservation::Spatial(*mv),
+                    _ => SlotObservation::Unused,
+                }
+            }
+        })
+    }
+}
 
 impl ReferenceUsage {
     /// Publish a complete VVC measurement or leave every slot unknown,
@@ -31,15 +136,10 @@ impl ReferenceUsage {
     }
 }
 
-fn selected(
-    picture: &PictureReferences,
+fn spatial(
     cu: CodingUnit,
     subblock: impl FnOnce() -> Option<SpatialSubblock>,
-) -> Option<[Option<usize>; 2]> {
-    let slice = picture.slices.get(cu.slice_index)?;
-    if cu.unit_id != slice.sub_unit_id {
-        return None;
-    }
+) -> Option<[Option<SpatialTranslation>; 2]> {
     let motion = match (cu.mode, cu.motion) {
         (CodingMode::Intra | CodingMode::Ibc | CodingMode::Palette, SpatialMotion::NotInter) => {
             return Some([None; 2]);
@@ -52,19 +152,45 @@ fn selected(
         // A geometric partition cannot be reduced to a single list choice.
         _ => return None,
     };
-    let mut slots = [None; 2];
+    (motion != [None; 2]).then_some(motion)
+}
+
+fn bound(
+    picture: &PictureReferences,
+    slice: usize,
+    unit: SubUnitId,
+    motion: [Option<SpatialTranslation>; 2],
+) -> Option<[Option<SpatialTranslation>; 2]> {
+    let slice = picture.slices.get(slice)?;
+    if picture.skipped_rasl() || unit != slice.sub_unit_id {
+        return None;
+    }
     for (list, vector) in motion.into_iter().enumerate() {
         let Some(mv) = vector else { continue };
-        let slot = usize::from(mv.slot);
-        // The decoder checked the actual POC when binding this CU.
-        // A generated picture has no physical edge to publish.
-        if !matches!(mv.source, ReferenceSource::Coded(_)) || slice.source(list, slot)? != mv.source
+        if mv.source == ReferenceSource::Missing
+            || slice.source(list, usize::from(mv.slot))? != mv.source
         {
             return None;
         }
-        slots[list] = Some(slot);
     }
-    (slots != [None; 2]).then_some(slots)
+    Some(motion)
+}
+
+fn selected(
+    picture: &PictureReferences,
+    cu: CodingUnit,
+    subblock: impl FnOnce() -> Option<SpatialSubblock>,
+) -> Option<[Option<usize>; 2]> {
+    let motion = bound(picture, cu.slice_index, cu.unit_id, spatial(cu, subblock)?)?;
+    // A generated picture has no physical edge to publish.
+    if motion
+        .iter()
+        .flatten()
+        .any(|v| v.source.frame_id().is_none())
+    {
+        return None;
+    }
+    Some(motion.map(|mv| mv.map(|v| usize::from(v.slot))))
 }
 
 fn measure(
@@ -201,6 +327,66 @@ mod tests {
             mtt_depth: 0,
             motion: SpatialMotion::Translational(motion),
         })
+    }
+
+    #[test]
+    fn vvc_pinned_slots_keep_generated_and_unverified_selection_distinct() {
+        let mut refs = picture();
+        refs.slices[0].generated = Box::new([GeneratedReference {
+            list: 0,
+            slot: 0,
+            poc: 1,
+        }]);
+        let slot = ReferenceSlot {
+            slice: 0,
+            list: 0,
+            index: 0,
+        };
+        let second = ReferenceSlot { list: 1, ..slot };
+        let generated = SpatialTranslation {
+            slot: 0,
+            source: ReferenceSource::Generated { poc: 1 },
+            poc: 1,
+            dx_16: 0,
+            dy_16: 0,
+        };
+        let probe = |vectors| {
+            ReferenceProbe(Probe::CodingUnit {
+                slice: 0,
+                unit: SubUnitId(1),
+                vectors,
+            })
+        };
+        let measured = probe(Some([Some(generated), None]));
+        assert_eq!(measured.preferred(&refs), None);
+        assert_eq!(
+            measured.observation(&refs, slot),
+            Some(SlotObservation::Spatial(generated))
+        );
+        assert_eq!(
+            measured.observation(&refs, second),
+            Some(SlotObservation::Unused)
+        );
+        assert_eq!(
+            measured.observation(&refs, ReferenceSlot { slice: 1, ..slot }),
+            None
+        );
+        let coded = SpatialTranslation {
+            source: ReferenceSource::Coded(FrameId(2)),
+            dx_16: 1,
+            dy_16: -3,
+            ..generated
+        };
+        let both = probe(Some([Some(generated), Some(coded)]));
+        assert_eq!(both.preferred(&refs), Some(second));
+        assert_eq!(
+            both.observation(&refs, second),
+            Some(SlotObservation::Spatial(coded))
+        );
+        for unknown in [probe(None), probe(Some([Some(coded), None]))] {
+            assert_eq!(unknown.preferred(&refs), None);
+            assert_eq!(unknown.observation(&refs, second), None);
+        }
     }
 
     #[test]

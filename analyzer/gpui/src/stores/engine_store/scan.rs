@@ -266,6 +266,7 @@ mod tests {
 
     #[test]
     fn vvc_lists_candidates_but_cannot_start_a_block_usage_scan() {
+        use analyzer_app::ReferenceScope;
         let bytes = include_bytes!("../../../../../codec/vvc/tests/vvenc-b.vvc");
         let session =
             analyzer_inputs::Inputs::from_bytes("vvenc-b.vvc", bytes.as_slice().into(), None)
@@ -280,6 +281,14 @@ mod tests {
         assert_eq!(window.graph.frame, producer.frame);
         assert!(window.count(false) > 0);
         assert!(!window.can_scan);
+        assert_eq!(
+            window.scope(Some(ReferenceScope::Block)),
+            ReferenceScope::Block
+        );
+        assert_eq!(
+            window.scope(Some(ReferenceScope::Gop)),
+            ReferenceScope::Picture
+        );
         assert!(
             store
                 .scan

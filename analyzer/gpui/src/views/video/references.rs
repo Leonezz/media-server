@@ -9,8 +9,8 @@ mod strip;
 use std::borrow::Cow;
 
 use analyzer_app::{
-    AppCommand, ReferenceCoverage, ReferenceGraph, ReferenceSamples, ReferenceScope, ReferenceSlot,
-    ReferenceUsage, SessionState,
+    AppCommand, ReferenceCoverage, ReferenceGraph, ReferenceProbe, ReferenceSamples,
+    ReferenceScope, ReferenceSlot, ReferenceUsage, SessionState, SlotObservation,
 };
 use analyzer_core::{DpbAction, EntityAnchor, FrameId, ReferenceSource};
 use gpui::{
@@ -50,7 +50,7 @@ fn detail(window: &ReferenceWindow<'_>, measured: bool) -> String {
         text.push('\n');
         text.push_str(&rps);
     }
-    if window.can_scan {
+    if window.can_probe {
         text.push_str(&t!("ref_lists_help"));
     } else if measured {
         text.push('\n');
@@ -315,7 +315,7 @@ fn source_node(
     tab: &SessionState,
     slot: ReferenceSlot,
     source: ReferenceSource,
-    cell: Option<analyzer_core::model::PredictionCell>,
+    cell: Option<ReferenceProbe>,
     usage: Option<&ReferenceUsage>,
     pair: Option<ReferenceSlot>,
     can_pair: bool,
@@ -349,19 +349,23 @@ fn source_node(
     };
     let row = slot_readout(tab, usage, slot, id, can_pair);
     let (evidence, proof) = if tab.video_focus.graph == Some(ReferenceScope::Block)
-        && crate::stores::engine_store::can_scan_references(&tab.session, id)
+        && ReferenceWindow::supports_probe(tab)
     {
-        match slot.observed(cell) {
-            Some(true) => {
-                let mv = cell
-                    .and_then(|c| slot.motion(c))
-                    .expect("observed slots have a vector");
+        let observation = tab
+            .video_producer()
+            .and_then(|id| cell?.observation(tab.session.picture_references(id)?, slot));
+        match observation {
+            Some(SlotObservation::Grid(mv)) => {
                 (
                     Evidence::Used,
                     t!("ref_motion", dx = mv.display_pixels()[0] : {:+}, dy = mv.display_pixels()[1] : {:+}).into_owned(),
                 )
             }
-            Some(false) => (Evidence::Unused, t!("ref_block_unused").into_owned()),
+            Some(SlotObservation::Spatial(mv)) => (
+                Evidence::Used,
+                t!("ref_motion", dx = format!("{:+}/16", mv.dx_16), dy = format!("{:+}/16", mv.dy_16)).into_owned(),
+            ),
+            Some(SlotObservation::Unused) => (Evidence::Unused, t!("ref_block_unused").into_owned()),
             None => (
                 Evidence::Listed,
                 if tab.video_focus.probe.is_none() {
@@ -409,11 +413,15 @@ fn evidence_note(
     {
         return t!("ref_block_reason", frame = error.frame_id().0).into_owned();
     }
-    if !window.can_scan && store.active_reference_usage().is_none() {
+    if scope == ReferenceScope::Picture
+        && !window.can_scan
+        && store.active_reference_usage().is_none()
+    {
         return t!("ref_candidates_only").into_owned();
     }
     match scope {
         ReferenceScope::Block => match tab.video_focus.probe {
+            Some((x, y)) if !window.can_scan => format!("({x}, {y}) · {}", t!("video_cu_motion")),
             Some((x, y)) => t!("ref_pinned", x = x, y = y).into_owned(),
             None => t!("ref_pin_hint").into(),
         },
@@ -522,13 +530,9 @@ pub(super) fn render_graph(
 ) -> AnyElement {
     use diagram::{Action, Node};
     let store = services.engine.read(cx);
-    let scope = tab
-        .video_focus
-        .graph
-        .filter(|_| window.can_scan)
-        .unwrap_or(ReferenceScope::Picture);
+    let scope = window.scope(tab.video_focus.graph);
     let graph = &window.graph;
-    let cell = super::paired::locked_cell(services, cx);
+    let cell = super::paired::locked_reference(services, cx);
     let scan = store.active_reference_scan();
     let can_pair = matches!(
         store.active_decode_state(),
@@ -580,7 +584,7 @@ pub(super) fn render_graph(
     let note = evidence_note(store, scope, window);
     // A complete slice measurement needs neither per-pixel navigation
     // nor the interactive GOP scan.
-    let show_usage = window.can_scan || usage.is_some();
+    let show_usage = scope == ReferenceScope::Block || window.can_scan || usage.is_some();
     let explanation = if show_usage {
         t!("ref_arrows", intro = note).into_owned()
     } else {
@@ -773,6 +777,47 @@ mod tests {
     }
 
     #[test]
+    fn vvc_block_cards_keep_sixteenths_and_distinguish_unused_from_unknown() {
+        use analyzer_app::{AnalysisView, WorkspaceEngine};
+        use analyzer_decode::VideoDecoder;
+        let input = include_bytes!("../../../../../codec/vvc/tests/vtm-tmvp-sb-split.vvc");
+        let session =
+            analyzer_inputs::Inputs::from_bytes("split.vvc", input.as_slice().into(), None)
+                .unwrap();
+        let from = FrameId(21);
+        let state = analyzer_decode::playback()
+            .video()
+            .decode_frame(&session, from);
+        let map = state.frame().unwrap().blocks.as_ref().unwrap();
+        let (mut engine, _) = WorkspaceEngine::new(vec![("split.vvc".into(), None, session)]);
+        engine.reduce(AppCommand::OpenInView {
+            view: AnalysisView::Video,
+            anchor: EntityAnchor::Frame(from),
+        });
+        engine.reduce(AppCommand::SetReferenceScope(Some(ReferenceScope::Block)));
+        engine.active_tab_mut().video_focus.probe = Some((31, 0));
+        let tab = engine.active_tab();
+        let node = |list, point| {
+            let slot = ReferenceSlot {
+                slice: 0,
+                list,
+                index: 0,
+            };
+            let source = slot
+                .source(tab.session.picture_references(from).unwrap())
+                .unwrap();
+            source_node(tab, slot, source, point, None, None, true)
+        };
+        let left = ReferenceProbe::at(map, 31, 0);
+        assert_eq!(node(0, left).evidence, Some(Evidence::Unused));
+        assert_eq!(node(1, left).proof, "Used (-24/16,+0/16)");
+        assert_eq!(node(0, None).evidence, Some(Evidence::Listed));
+        let right = ReferenceProbe::at(map, 32, 0);
+        assert_eq!(node(0, right).proof, "Used (-144/16,+0/16)");
+        assert_eq!(node(1, right).proof, "Used (-16/16,+0/16)");
+    }
+
+    #[test]
     fn hevc_card_uses_measured_motion_and_the_probe_survives_a_round_trip() {
         use analyzer_app::{AnalysisView, VideoComparison, WorkspaceEngine};
         use analyzer_core::ByteSource;
@@ -789,7 +834,7 @@ mod tests {
             .video()
             .decode_frame(&session, from);
         let map = state.frame().unwrap().blocks.as_ref().unwrap();
-        let cell = map.prediction_at(probe.0, probe.1).unwrap();
+        let cell = ReferenceProbe::at(map, probe.0, probe.1).unwrap();
         let (mut engine, _) =
             WorkspaceEngine::new(vec![("translation.h265".into(), None, session)]);
         engine.reduce(AppCommand::OpenInView {

@@ -1,6 +1,8 @@
 use super::super::viewport::ReferenceViewport;
 use super::*;
-use analyzer_app::{ReferenceGraph, ReferenceScope, VideoPin, project_reference_graph};
+use analyzer_app::{
+    ReferenceGraph, ReferenceProbe, ReferenceScope, VideoPin, project_reference_graph,
+};
 use analyzer_core::{ReferenceSource, SubUnitId};
 
 /// These are the exact endpoints shown on the stage. Page selection,
@@ -8,12 +10,32 @@ use analyzer_core::{ReferenceSource, SubUnitId};
 pub(crate) struct ReferenceWindow<'a> {
     pub graph: ReferenceGraph<'a>,
     pub can_scan: bool,
+    pub can_probe: bool,
     pub view: ReferenceViewport,
     pub users: Option<&'a [FrameId]>,
 }
 
 impl ReferenceWindow<'_> {
     pub const PAGE: usize = 4;
+
+    /// A spatial CU field proves a list choice at the locked position.
+    /// It cannot drive the interactive prediction overlay or a GOP scan.
+    pub fn supports_probe(tab: &SessionState) -> bool {
+        tab.video_producer()
+            .and_then(|id| crate::playback().video_probes(&tab.session, id))
+            .is_some_and(|probes| {
+                probes.supports_references()
+                    || probes == analyzer_playback::VideoProbes::CodingUnits
+            })
+    }
+
+    pub fn scope(&self, requested: Option<ReferenceScope>) -> ReferenceScope {
+        match requested {
+            Some(ReferenceScope::Block) if self.can_probe => ReferenceScope::Block,
+            Some(ReferenceScope::Gop) if self.can_scan => ReferenceScope::Gop,
+            _ => ReferenceScope::Picture,
+        }
+    }
 
     pub fn count(&self, right: bool) -> usize {
         if right {
@@ -71,19 +93,29 @@ impl EngineStore {
         let tab = self.engine.try_active_tab()?;
         let frame_id = tab.video_producer()?;
         let can_scan = can_scan_references(&tab.session, frame_id);
+        let can_probe = ReferenceWindow::supports_probe(tab);
         let mut graph =
             project_reference_graph(&tab.session, frame_id, &tab.selection.lineage_stack)?;
-        if can_scan
+        if can_probe
             && let Some((x, y)) = tab.video_focus.probe
             && tab.video_focus.graph == Some(ReferenceScope::Block)
             && let Some(DecodeState::Ready(frame)) = self.active_decode_state()
-            && let Some(cell) = frame.blocks.as_ref().and_then(|b| {
-                b.for_component(self.prediction_component((x, y)))
-                    .prediction_at(x, y)
+            && let Some(slice) = frame.blocks.as_ref().and_then(|b| {
+                let map = b.for_component(self.prediction_component((x, y)));
+                let probe = ReferenceProbe::at(map, x, y)?;
+                if map.coding_units().is_some()
+                    && let Some(pin) = tab
+                        .video_focus
+                        .comparison
+                        .and_then(VideoComparison::reference)
+                {
+                    return Some(pin.slice);
+                }
+                Some(probe.slice_index())
             })
-            && cell.slice_index < graph.picture.slices.len()
+            && slice < graph.picture.slices.len()
         {
-            graph.slice_index = Some(cell.slice_index);
+            graph.slice_index = Some(slice);
         } else if graph.slice_index.is_none() && graph.picture.slices.len() == 1 {
             graph.slice_index = Some(0);
         }
@@ -102,6 +134,7 @@ impl EngineStore {
         Some(ReferenceWindow {
             graph,
             can_scan,
+            can_probe,
             view,
             users,
         })

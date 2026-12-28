@@ -2,8 +2,8 @@ use std::sync::{Arc, Weak};
 
 use ratatui::text::Line;
 
-use analyzer_app::SessionState;
-use analyzer_core::{SubUnitId, model::PredictionCell};
+use analyzer_app::{ReferenceProbe, SessionState};
+use analyzer_core::SubUnitId;
 use analyzer_playback::{
     DecodeState, DecodedVideoFrame,
     model::{Av2Block, Av2BlockReference, BlockRect, CodingUnit, SpatialMotion, SpatialSubblock},
@@ -26,7 +26,7 @@ pub(super) struct Probe {
     unit: Option<SubUnitId>,
     pub(super) origin: Option<UnitOrigin>,
     pub(super) lines: Vec<Line<'static>>,
-    pub(super) cell: Option<PredictionCell>,
+    pub(super) cell: Option<ReferenceProbe>,
     pub(super) regions: Option<RegionDetails>,
     pub(super) av2_refs: Option<[Option<Av2BlockReference>; 2]>,
 }
@@ -42,7 +42,7 @@ impl Probe {
                     tab.session
                         .picture_references(frame)?
                         .slices
-                        .get(self.cell?.slice_index)?
+                        .get(self.cell?.slice_index())?
                         .sub_unit_id,
                 )
             })
@@ -151,7 +151,7 @@ impl Probe {
         }
         let region = map.region_at(x, y);
         self.unit = region.and_then(|r| r.unit);
-        self.cell = map.prediction_at(x, y);
+        self.cell = ReferenceProbe::at(map, x, y);
         if let Some(units) = map.coding_units() {
             if let Some(cu) = units.at(x, y) {
                 self.coding_unit(cu, units.subblock_at(x, y));

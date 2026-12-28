@@ -4,10 +4,10 @@
 use std::borrow::Cow;
 
 use analyzer_app::{
-    ReferenceGraph, ReferencePoint, ReferenceRegion, ReferenceSlot, VideoComparison,
-    project_reference_point,
+    ReferenceGraph, ReferencePoint, ReferenceProbe, ReferenceRegion, ReferenceSlot,
+    VideoComparison, project_reference_point,
 };
-use analyzer_core::model::{MotionVector, PredictionCell};
+use analyzer_core::model::MotionVector;
 use analyzer_decode::{DecodeState, DecodedVideoFrame};
 use gpui::{
     AnyElement, App, BorderStyle, Bounds, Corners, InteractiveElement, IntoElement, ParentElement,
@@ -18,17 +18,25 @@ use rust_i18n::t;
 
 use crate::{design::colors, stores::AppServices};
 
-pub(super) fn locked_cell(services: &AppServices, cx: &App) -> Option<PredictionCell> {
+fn locked_map<'a>(
+    services: &'a AppServices,
+    cx: &'a App,
+) -> Option<(&'a analyzer_playback::BlockMap, u32, u32)> {
     let (x, y) = services.viewport.read(cx).video.locked?;
     let store = services.engine.read(cx);
     let DecodeState::Ready(frame) = store.active_decode_state()? else {
         return None;
     };
-    frame
+    let map = frame
         .blocks
         .as_ref()?
-        .for_component(store.prediction_component((x, y)))
-        .prediction_at(x, y)
+        .for_component(store.prediction_component((x, y)));
+    Some((map, x, y))
+}
+
+pub(super) fn locked_reference(services: &AppServices, cx: &App) -> Option<ReferenceProbe> {
+    let (map, x, y) = locked_map(services, cx)?;
+    ReferenceProbe::at(map, x, y)
 }
 
 pub(super) fn initial_slot(
@@ -42,7 +50,11 @@ pub(super) fn initial_slot(
     ) {
         return None;
     }
-    ReferenceSlot::for_comparison(graph.picture, graph.slice_index, locked_cell(services, cx))
+    let probe = locked_reference(services, cx);
+    probe.and_then(|p| p.preferred(graph.picture)).or_else(|| {
+        let slice = probe.map(|p| p.slice_index()).or(graph.slice_index);
+        ReferenceSlot::for_comparison(graph.picture, slice, None)
+    })
 }
 
 /// A click in a different slice changes the meaning of every slot. Within
@@ -53,7 +65,9 @@ pub(super) fn follow_lock(services: &AppServices, cx: &mut App) {
     let (Some(frame_id), Some(pair), Some(cell)) = (
         tab.video_producer(),
         store.active_pair(),
-        locked_cell(services, cx),
+        // Only the original prediction grid can retarget a projected pair.
+        // A VVC MvLX remains a spatial observation, even on a new slice.
+        locked_map(services, cx).and_then(|(map, x, y)| map.prediction_at(x, y)),
     ) else {
         return;
     };

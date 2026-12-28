@@ -2,6 +2,7 @@
 //! the session index and keep these measurements with the decoded preview.
 
 mod coding_units;
+pub use coding_units::{ReferenceProbe, SlotObservation};
 
 use std::{collections::BTreeMap, fmt};
 

@@ -4,7 +4,8 @@ use crossterm::event::KeyCode;
 use ratatui::text::Line;
 
 use analyzer_app::{
-    AnalysisView, AppCommand, ReferenceGraph, ReferenceSlot, SessionState, VideoComparison,
+    AnalysisView, AppCommand, ReferenceGraph, ReferenceSlot, SessionState, SlotObservation,
+    VideoComparison,
 };
 use analyzer_core::{
     EntityAnchor, FrameId, ReferenceSource, SliceReferences, presentation::PictureId,
@@ -90,10 +91,10 @@ impl References {
         if probe.av2_refs.is_some() {
             self.slice = Some(0);
         } else if let Some(graph) = graph {
-            let slot = pinned.or_else(|| ReferenceSlot::preferred(graph.picture, probe.cell?));
+            let slot = pinned.or_else(|| probe.cell?.preferred(graph.picture));
             self.slice = slot
                 .map(|s| s.slice)
-                .or_else(|| probe.cell.map(|c| c.slice_index))
+                .or_else(|| probe.cell.map(|c| c.slice_index()))
                 .or(graph.slice_index)
                 .or(Some(0));
             if let Some(slot) = slot
@@ -315,9 +316,10 @@ impl References {
                 }
                 Entry::List(slot, ReferenceSource::Coded(target)) => {
                     let prefix = format!("L{}[{}]", slot.list, slot.index);
-                    let here = match slot.observed(probe.cell) {
-                        Some(true) => "used",
-                        Some(false) => "no",
+                    let observed = probe.cell.and_then(|cell| cell.observation(list?, slot));
+                    let here = match observed {
+                        Some(SlotObservation::Unused) => "no",
+                        Some(_) => "used",
                         None => "?",
                     };
                     let fraction = usage
@@ -331,9 +333,15 @@ impl References {
                         } else {
                             "Enter select".into()
                         };
-                        if let Some(mv) = probe.cell.and_then(|c| slot.motion(c)) {
-                            let [dx, dy] = mv.display_delta();
-                            action += &format!(" · MV ({dx},{dy})/4");
+                        match observed {
+                            Some(SlotObservation::Grid(mv)) => {
+                                let [dx, dy] = mv.display_delta();
+                                action += &format!(" · MV ({dx},{dy})/4");
+                            }
+                            Some(SlotObservation::Spatial(mv)) => {
+                                action += &format!(" · MvLX ({},{})/16", mv.dx_16, mv.dy_16);
+                            }
+                            _ => {}
                         }
                     }
                     (format!("{prefix} #{}  {here}  {fraction}", target.0), false)
