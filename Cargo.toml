@@ -211,6 +211,7 @@ codec-vp8 = { path = "codec/vp8" }
 codec-vp9 = { path = "codec/vp9" }
 codec-hevc = { path = "codec/hevc" }
 codec-vvc = { path = "codec/vvc" }
+codec-aom = { path = "codec/aom" }
 codec-av1 = { path = "codec/av1" }
 codec-av2 = { path = "codec/av2" }
 
