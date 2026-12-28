@@ -23,7 +23,7 @@ pub(super) fn priority(b: &mut impl BitCursor, field: FieldSpec) -> VideoResult<
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, WireSchema)]
-#[wire(spec=media_standards::ISO_14496_2_2004,syntax="6.2.2",semantics="6.3.2")]
+#[wire(id="visual_colour_description",spec=media_standards::ISO_14496_2_2004,syntax="6.2.2",semantics="6.3.2")]
 pub struct ColourDescription {
     /// Source chromaticities.
     #[wire(values=ColourPrimaries)]
