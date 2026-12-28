@@ -38,6 +38,11 @@ pub fn record_preview_compatible(
                 session.nearest_restart_before(frame.id).is_some()
             })
             && crate::ingest::elementary::assemblies(session).is_some_and(|index| {
+                if frame.codec == crate::codecs::AV2
+                    && let Some(supported) = embedded_preview(session, index, frame.id)
+                {
+                    return supported;
+                }
                 index
                     .for_record(frame.id)
                     .any(|f| f.reconstruction_supported)
@@ -59,6 +64,43 @@ pub fn record_preview_compatible(
         return selected.supports_reconstruction;
     }
     caps.preview_compatible
+}
+
+/// Resolve the same default display as the thumbnail request. A valid
+/// texture cannot stand in for a missing or unsupported opacity plane.
+fn embedded_preview(
+    session: &crate::AnalysisSession,
+    index: &crate::ingest::elementary::AssemblyIndex,
+    record: FrameId,
+) -> Option<bool> {
+    use crate::{MovieInventory, index::BuiltinSession, ingest::mp4::Mp4Av2Plane};
+    let associations = &session.builtin()?.container_configs.mp4.embedded_alpha;
+    if associations.is_empty() {
+        return None;
+    }
+    let graph = session.presentation();
+    let Some(event) = graph.displays_for_record(record).last() else {
+        return associations.contains_key(&record).then_some(false);
+    };
+    let opacity = match session.mp4_av2_plane(event.id) {
+        Mp4Av2Plane::Independent => return None,
+        Mp4Av2Plane::Colour { opacity } => opacity,
+        Mp4Av2Plane::Opacity | Mp4Av2Plane::MissingOrAmbiguousOpacity => return Some(false),
+    };
+    let supported = |action| {
+        index
+            .for_action(action)
+            .is_some_and(|f| f.reconstruction_supported)
+    };
+    Some([event.id, opacity].into_iter().all(|id| {
+        graph
+            .display(id)
+            .and_then(|e| e.target.ok())
+            .and_then(|p| graph.picture(p))
+            .and_then(|p| graph.action(p.producer))
+            .is_some_and(supported)
+            && graph.display_instruction(id).is_some_and(supported)
+    }))
 }
 
 #[derive(Debug, Clone, Default)]

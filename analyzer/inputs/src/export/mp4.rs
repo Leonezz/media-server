@@ -554,7 +554,6 @@ impl TrackIndex {
             if previous.replace(declaration) != Some(declaration) {
                 check_av2_start(session, id)?;
             }
-            let config = session.mp4_config(id).ok_or_else(missing)?;
             let entry = match slots.entry(desc.index) {
                 Entry::Occupied(slot) => slot.into_mut(),
                 Entry::Vacant(slot) => {
@@ -566,7 +565,7 @@ impl TrackIndex {
                 }
             };
             entry
-                .validate_config(config)
+                .validate_config(session.mp4_config(id).ok_or_else(missing)?)
                 .diagnose(AnalyzerError::Container)?;
         }
         Ok(1 + end - begin)
@@ -745,11 +744,13 @@ pub(super) fn plan(
             AnalyzerError::InvalidRange("MP4 sample bytes exceed platform limits".into())
         })?;
         if session.frame(first).ok_or_else(missing)?.codec == crate::codecs::AV2 {
+            // Resolve the physical sample entry before asking for a transport
+            // projection. A file-only entry may have a precise remux restriction.
+            check_av2_range(session, track.id, first, last)?;
+            config_count += entries.plan_av2(session, first, last, &mut av2, checkpoint)?;
             if linked.is_none() {
                 entries.check_av2_clock(session, first, last, checkpoint)?;
             }
-            check_av2_range(session, track.id, first, last)?;
-            config_count += entries.plan_av2(session, first, last, &mut av2, checkpoint)?;
             continue;
         }
         let config = |id| {

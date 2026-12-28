@@ -4,9 +4,13 @@
 use std::{collections::HashMap, sync::Arc};
 
 use analyzer_core::model::PreviewLimit;
-use codec_av2::{assembly::Av2Output, frame::Av2FrameSources};
+use analyzer_core::presentation::DisplayEventId;
+use codec_av2::{
+    assembly::{Av2Output, Av2TemporalUnit},
+    frame::Av2FrameSources,
+};
 use mp4_adapter::inventory::Mp4TrackInventory;
-use mp4_adapter::track::{Av2PairLayout, Av2PairTimeline, Av2PlaneTime};
+use mp4_adapter::track::{Av2EmbeddedAlphaPair, Av2PairLayout, Av2PairTimeline, Av2PlaneTime};
 use mp4_formats::boxes::{Av2AlphaIssue, Av2AlphaRole, moov::TrackInventory};
 
 use super::{
@@ -17,6 +21,76 @@ use crate::{
     TrackCapabilityReason, TrackId, codecs,
     ingest::{IngestDraft, elementary::FrameSyntax},
 };
+
+/// What an occurrence supplies under the sample's embedded-layer declarations.
+/// Separate auxiliary tracks have their own timeline and association.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Mp4Av2Plane {
+    Independent,
+    Colour { opacity: DisplayEventId },
+    MissingOrAmbiguousOpacity,
+    Opacity,
+}
+
+/// Absence from the map means no alpha association. An invalid declaration
+/// must never cause a mask to be selected as an independent picture.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum EmbeddedAssociation {
+    Resolved(Mp4Av2EmbeddedAlpha),
+    Invalid,
+}
+
+impl EmbeddedAssociation {
+    pub(crate) fn binding(&self) -> Option<&Mp4Av2EmbeddedAlpha> {
+        match self {
+            Self::Resolved(v) => Some(v),
+            Self::Invalid => None,
+        }
+    }
+}
+
+/// AV2-ISOBMFF §§3.2 and 3.5.1.2. Multiple pictures can share the
+/// sample's clock. Keep the actual instructions, including an SEF that
+/// supplies its own composition time. A hidden picture supplies no plane.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Mp4Av2EmbeddedAlpha {
+    pub pairs: Arc<[Av2EmbeddedAlphaPair]>,
+    pub colour: Box<[SubUnitId]>,
+    pub opacity: Box<[SubUnitId]>,
+    pub(super) aligned_raster: bool,
+}
+
+impl Mp4Av2EmbeddedAlpha {
+    pub(super) fn bind(
+        pairs: Arc<[Av2EmbeddedAlphaPair]>,
+        unit: &Av2TemporalUnit,
+        units: &[SubUnitId],
+        aligned_raster: bool,
+    ) -> Self {
+        let texture = pairs[0].texture;
+        let mut colour = Vec::new();
+        let mut opacity = Vec::new();
+        for frame in unit
+            .frames()
+            .iter()
+            .filter(|f| f.output() != Av2Output::NotOutput)
+        {
+            // Units::Sample indexed one physical unit per assembled OBU.
+            let id = units[frame.obu_range().start];
+            if texture.matches(frame) {
+                colour.push(id);
+            } else if pairs.iter().any(|pair| pair.alpha.matches(frame)) {
+                opacity.push(id);
+            }
+        }
+        Self {
+            pairs,
+            colour: colour.into(),
+            opacity: opacity.into(),
+            aligned_raster,
+        }
+    }
+}
 
 /// A colour track can be linked to at most one AV2 alpha track. An alpha
 /// track may serve several colour tracks. Validity covers the declaration,

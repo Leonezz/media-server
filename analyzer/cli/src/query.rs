@@ -7,6 +7,7 @@ use analyzer_core::{
     schema::{SyntaxLookup, lookup_syntax},
 };
 use analyzer_inputs::ingest::elementary::{FrameSyntax, VvcProjection, assemblies};
+use analyzer_inputs::{MovieInventory, ingest::mp4::Mp4Av2Plane};
 use clap::{Args, ValueEnum};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
@@ -328,8 +329,7 @@ impl Plan<'_> {
                 // the reader wasn't given an explicit override.
                 if s.frame(a.record)?.codec == analyzer_inputs::codecs::VVC
                     && let Some(index) = assemblies(s)
-                    && let Some(unit) = a.units.first()
-                    && let Some(frame) = index.for_record(a.record).find(|f| f.coded.contains(&(unit.0 as usize)))
+                    && let Some(frame) = index.for_action(a)
                     && let FrameSyntax::Vvc { operating_point, poc, poc_lsb, .. } = frame.syntax
                 {
                     row["vvc_operating_point"] = crate::output::vvc_operating_point(operating_point);
@@ -354,10 +354,17 @@ impl Plan<'_> {
                 }
                 let target = d.target.ok();
                 let producer = target.and_then(|id|graph.picture(id)).and_then(|p|graph.action(p.producer));
-                Some(json!({"display":d.id.0,"action":a.id.0,"record":a.record,
+                let mut row = json!({"display":d.id.0,"action":a.id.0,"record":a.record,
                     "track":a.track,"picture":target.map(|v|v.0),"origin_record":producer.map(|p|p.record),
                     "pts_us":pts_us,"explicit_redisplay":graph.is_explicit_redisplay(d.id),
-                    "missing":d.target.err().map(|e|e.to_string())}))
+                    "missing":d.target.err().map(|e|e.to_string())});
+                match s.mp4_av2_plane(d.id) {
+                    Mp4Av2Plane::Independent => (),
+                    Mp4Av2Plane::Opacity => row["auxiliary"] = json!("alpha"),
+                    Mp4Av2Plane::Colour { opacity } => row["alpha_display"] = json!(opacity.0),
+                    Mp4Av2Plane::MissingOrAmbiguousOpacity => row["alpha_display"] = Value::Null,
+                }
+                Some(row)
             })),
             Entity::Gops => page.collect(gops(s,filter)),
             Entity::Issues => page.collect(s.diagnostics.iter()

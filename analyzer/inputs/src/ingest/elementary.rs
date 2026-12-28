@@ -404,6 +404,16 @@ impl AssemblyIndex {
             .take_while(move |f| f.record == id)
     }
 
+    /// One sample can contain several coded pictures and explicit outputs.
+    pub fn for_action(
+        &self,
+        action: &analyzer_core::presentation::DecodeAction,
+    ) -> Option<&FrameAssembly> {
+        let first = action.units.first()?.0 as usize;
+        self.for_record(action.record)
+            .find(|f| f.coded.contains(&first))
+    }
+
     /// Match the picture header and all slices against the actual NALs.
     /// Transport framing can retain additional AUDs and parameter sets,
     /// and an individual NAL may occupy several disjoint packet fragments.

@@ -3,7 +3,7 @@
 use std::{collections::HashMap, ops::Range};
 
 use codec_av2::{
-    assembly::{Av2LocatedObu, Av2TemporalAssembler},
+    assembly::{Av2LocatedObu, Av2TemporalAssembler, Av2TemporalUnit},
     content::Av2Color,
     obu::Av2Obu,
 };
@@ -12,7 +12,10 @@ use mp4_adapter::{
     demux::{Av2DirectLayer, SampleInterpreter, decode_av2_file_sample},
     errors::{Mp4AdapterError, Mp4AdapterResult},
     timeline::IndexedSample,
-    track::{validate_av2_sample_clock, validate_av2_sample_dimensions},
+    track::{
+        Av2EmbeddedAlpha, Av2EmbeddedAlphaPair, validate_av2_sample_clock,
+        validate_av2_sample_dimensions,
+    },
 };
 use mp4_formats::{
     boxes::{Av2CodecConfiguration, Av2PixelInformationBox, FileTypeBox, SampleEntry},
@@ -101,10 +104,30 @@ pub(super) struct State {
     assembler: Av2TemporalAssembler,
     file_only: bool,
     direct: Option<Av2DirectLayer>,
+    embedded: Option<Av2EmbeddedAlpha>,
     order: crate::ingest::elementary::Av2History,
     // Only the origins of still-addressable parameter sets cross samples.
     origins: HashMap<usize, SubUnitId>,
     declaration: FrameId,
+}
+
+impl State {
+    fn embedded_pairs(
+        &mut self,
+        desc: &Description,
+        unit: &Av2TemporalUnit,
+        direct: Option<Av2DirectLayer>,
+    ) -> Mp4AdapterResult<Option<std::sync::Arc<[Av2EmbeddedAlphaPair]>>> {
+        let Some(pixi) = &desc.pixi else {
+            return Ok(None);
+        };
+        let state = match &mut self.embedded {
+            Some(state) => state,
+            slot @ None => slot.insert(Av2EmbeddedAlpha::new(&desc.config, Some(pixi))?),
+        };
+        let pairs = state.observe(unit, direct)?;
+        Ok((!pairs.is_empty()).then_some(pairs))
+    }
 }
 
 pub(super) enum Units<'a> {
@@ -277,6 +300,7 @@ impl Track {
                 assembler: *assembler,
                 file_only: false,
                 direct: None,
+                embedded: None,
                 order: Default::default(),
                 origins,
                 declaration: id,
@@ -386,7 +410,7 @@ impl Track {
         let state = self.av2.as_mut().expect("bound AV2 description");
         let mut property_error = None;
         let mut pixel_error = None;
-        match Av2DirectLayer::resolve(state.direct, &tu) {
+        let direct = match Av2DirectLayer::resolve(state.direct, &tu) {
             Ok(layer) => {
                 state.direct = Some(layer);
                 record.av2_direct_layer = layer.physical(&tu);
@@ -398,12 +422,29 @@ impl Track {
                         .and_then(|color| color.map_or(Ok(()), |c| layer.validate_color(&tu, c)))
                         .err();
                 }
+                Some(layer)
             }
             Err(error) if desc.pixi.is_some() || desc.pasp.is_some() || color.is_some() => {
                 property_error = Some(error);
+                None
             }
-            Err(_) => {}
-        }
+            Err(_) => None,
+        };
+        // An in-band declaration can change within one description. Never
+        // pair the current pictures with evidence from a failed observation.
+        let (binding, alpha_error) = match state.embedded_pairs(desc, &tu, direct) {
+            Ok(Some(binding)) if draft.container_configs.mp4.av2_alpha.contains_key(&self.id) => {
+                super::alpha::invalidate(draft, self.id);
+                (
+                    Some(binding),
+                    Some(Mp4AdapterError::InvalidSampleTable(
+                        "AV2 colour has both a separate and an embedded alpha association".into(),
+                    )),
+                )
+            }
+            Ok(binding) => (binding, None),
+            Err(error) => (None, Some(error)),
+        };
         let visual_error = validate_av2_sample_dimensions(&tu, desc.width, desc.height).err();
         sample.kind = if tu.is_closed_random_access() {
             FrameKind::VideoKey
@@ -417,6 +458,7 @@ impl Track {
             .and_then(|clock| validate_av2_sample_clock(&tu, clock).err());
         sample.damaged |= clock_error.is_some();
         if visual_error.is_some()
+            || alpha_error.is_some()
             || pixel_error.is_some()
             || clock_error.is_some()
             || property_error.is_some()
@@ -432,9 +474,32 @@ impl Track {
                 )
                 .is_ok();
         }
-        let first = SubUnitId(draft.sub_units.len() as u32);
         let id =
             self.index_record_with_units(draft, record, sample, Some(Units::Sample(tu.obus())));
+        let units = &draft.frames[id.0 as usize].sub_units;
+        let first = *units.first().ok_or_else(|| {
+            let record = &draft.container_configs.mp4.frames[&id];
+            AnalyzerError::InvalidSampleSource {
+                track_id: record.source.track_id,
+                init: record.init.0,
+            }
+        })?;
+        let associations = &mut draft.container_configs.mp4.embedded_alpha;
+        if let Some(pairs) = binding {
+            let binding = super::Mp4Av2EmbeddedAlpha::bind(pairs, &tu, units, desc.aligned_raster);
+            associations.insert(id, super::alpha::EmbeddedAssociation::Resolved(binding));
+        } else if alpha_error.is_some() {
+            associations.insert(id, super::alpha::EmbeddedAssociation::Invalid);
+        }
+        if let Some(error) = alpha_error {
+            inventory::issue(
+                draft,
+                packet,
+                Some(id),
+                "MP4_AV2_EMBEDDED_ALPHA",
+                inventory::reason(&error),
+            );
+        }
         if let Some(error) = clock_error {
             inventory::issue(
                 draft,

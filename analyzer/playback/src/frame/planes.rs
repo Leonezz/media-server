@@ -188,13 +188,23 @@ impl VideoPlanes {
     pub fn with_opacity_from(
         self,
         source: VideoPlanes,
+        cancelled: impl FnMut() -> bool,
+    ) -> Result<Self, PlaneError> {
+        if source.layout != PlaneLayout::Monochrome {
+            return Err(PlaneError::Alpha(source.bit_depth()));
+        }
+        self.with_opacity_luma(source, cancelled)
+    }
+
+    /// Import the full-resolution Y plane of a signalled auxiliary
+    /// picture. Its optional chroma planes do not encode opacity.
+    pub fn with_opacity_luma(
+        self,
+        source: VideoPlanes,
         mut cancelled: impl FnMut() -> bool,
     ) -> Result<Self, PlaneError> {
         let depth = source.bit_depth();
-        if source.layout != PlaneLayout::Monochrome
-            || (source.width, source.height) != (self.width, self.height)
-            || self.alpha().is_some()
-        {
+        if (source.width, source.height) != (self.width, self.height) || self.alpha().is_some() {
             return Err(PlaneError::Alpha(depth));
         }
         let values = match source.storage {

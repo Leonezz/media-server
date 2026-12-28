@@ -129,15 +129,16 @@ pub fn project_presentation(
     };
     let display = |event: &DisplayEvent| {
         let trigger = graph.action(event.trigger)?;
-        link(
-            AnalysisEntity::Display(event.id),
-            t!(
-                "presentation_display",
-                id = event.id.0,
-                record = trigger.record.0
-            )
-            .into_owned(),
+        let mut label = t!(
+            "presentation_display",
+            id = event.id.0,
+            record = trigger.record.0
         )
+        .into_owned();
+        if graph.is_auxiliary_display(event.id) {
+            label.push_str(&t!("presentation_alpha"));
+        }
+        link(AnalysisEntity::Display(event.id), label)
     };
     let mut rows = Vec::new();
     const MAX_ROWS: usize = 16;

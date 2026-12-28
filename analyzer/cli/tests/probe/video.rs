@@ -1,6 +1,38 @@
 use super::*;
 
 #[test]
+fn av2_embedded_alpha_keeps_masks_queryable_but_only_times_colour_presentations() {
+    // Three 64×64 AVM texture/opacity pairs in one av02 sample entry. Each
+    // physical sample has two coded pictures with the same composition time.
+    let file = "../inputs/tests/av2-alpha-embedded.mp4";
+    let query = report(&["query", "displays", file]);
+    let rows = query["data"]["rows"].as_array().unwrap();
+    assert_eq!(rows.len(), 6);
+    for (i, pair) in rows.chunks_exact(2).enumerate() {
+        assert_eq!(pair[0]["alpha_display"], 2 * i + 1);
+        assert_eq!(pair[1]["auxiliary"], "alpha");
+        assert_eq!(pair[0]["record"], pair[1]["record"]);
+        assert_eq!(pair[0]["pts_us"], 40_000 * i);
+        assert_eq!(pair[1]["pts_us"], pair[0]["pts_us"]);
+    }
+    let timing = report(&["compare", "timing", file, file]);
+    assert_eq!(timing["data"]["rows"].as_array().unwrap().len(), 3);
+    #[cfg(feature = "deep-analysis")]
+    {
+        // Independent AVM 1.0.0 luma samples differ at this point in pair 2.
+        let pixel = |selector, id| report(&["video", "pixel", file, selector, id, "--xy", "50,32"]);
+        let colour = pixel("--display", "2");
+        let mask = pixel("--picture", "3");
+        let samples = &colour["data"]["samples"];
+        assert_eq!(samples["y"], 168);
+        assert_eq!(samples["alpha"]["bit_depth"], 8);
+        assert_eq!(samples["alpha"]["value"], 166);
+        assert_eq!(mask["data"]["samples"]["y"], 166);
+        assert!(mask["data"]["samples"]["alpha"].is_null());
+    }
+}
+
+#[test]
 fn av2_paired_video_is_one_timed_track_and_keeps_the_opacity_prerequisites() {
     for (file, count) in [
         ("../inputs/tests/av2-alpha.mp4", 1),

@@ -98,13 +98,8 @@ impl<'a> Selection<'a> {
                 .is_some_and(|f| !f.is_corrupted && !f.is_error_propagated)
             && s.presentation()
                 .action(p.producer)
-                .and_then(|a| a.units.first())
-                .zip(assemblies(s))
-                .is_some_and(|(&first, index)| {
-                    index.for_record(p.record).any(|f| {
-                        f.coded.contains(&(first.0 as usize)) && f.reconstruction_supported
-                    })
-                })
+                .and_then(|action| assemblies(s)?.for_action(action))
+                .is_some_and(|f| f.reconstruction_supported)
     }
 }
 
@@ -631,16 +626,8 @@ impl<'a> Av2Render<'a> {
             .trigger
             .and_then(|id| graph.action(id))
             .ok_or("Missing AV2 show-existing action")?;
-        let unit = action
-            .units
-            .first()
-            .ok_or("Missing AV2 show-existing input")?;
         let frame = assemblies(s)
-            .and_then(|index| {
-                index
-                    .for_record(action.record)
-                    .find(|frame| frame.coded.contains(&(unit.0 as usize)))
-            })
+            .and_then(|index| index.for_action(action))
             .ok_or("Missing AV2 show-existing syntax")?;
         // Direct replay stops at the producer, so the decoder never sees
         // this instruction. Check its admission and active declarations too.
@@ -977,27 +964,38 @@ fn opacity<'a>(
     s: &'a AnalysisSession,
     colour: Selection<'_>,
 ) -> Result<Option<Selection<'a>>, FrameError> {
-    use analyzer_core::presentation::ActionKind;
-    if s.mp4_av2_alpha(colour.record.track_id).is_none() {
-        return Ok(None);
-    }
+    use analyzer_inputs::ingest::mp4::Mp4Av2Plane;
     let clock = colour
         .target
         .event
         .and_then(|e| s.display_clock_record(e))
         .unwrap_or(colour.target.record);
-    let invalid = || VideoIssue::SeparateAlpha.at(clock, "av2.alpha");
-    let id = s.mp4_av2_preview_alpha(clock).ok_or_else(invalid)?;
     let graph = s.presentation();
-    let event = graph
-        .actions_for_record(id)
-        .find_map(|a| match a.kind {
-            ActionKind::Reconstruct(picture) => graph.reconstruction_display(picture),
-            ActionKind::ShowExisting { .. } => a.display.and_then(|d| graph.display(d)),
-            _ => None,
-        })
-        .filter(|d| s.display_clock_record(d.id) == Some(id))
-        .ok_or_else(invalid)?;
+    let invalid = || VideoIssue::SeparateAlpha.at(clock, "av2.alpha");
+    // Raw picture requests keep the original coded planes. The occurrence,
+    // including an explicit SEF, supplies its own layer association.
+    let (id, event) = match colour.target.event.map(|e| s.mp4_av2_plane(e)) {
+        Some(Mp4Av2Plane::Colour { opacity }) => {
+            (clock, graph.display(opacity).ok_or_else(invalid)?)
+        }
+        Some(Mp4Av2Plane::MissingOrAmbiguousOpacity) => {
+            return Err(
+                VideoIssue::Invalid("Missing or ambiguous AV2 embedded alpha output")
+                    .at(clock, "av2.alpha"),
+            );
+        }
+        Some(Mp4Av2Plane::Opacity) => return Ok(None),
+        _ if s.mp4_av2_alpha(colour.record.track_id).is_some() => {
+            let id = s.mp4_av2_preview_alpha(clock).ok_or_else(invalid)?;
+            let event = graph
+                .actions_for_record(id)
+                .find_map(|a| graph.instruction_display(a.id))
+                .filter(|d| s.display_clock_record(d.id) == Some(id))
+                .ok_or_else(invalid)?;
+            (id, event)
+        }
+        _ => return Ok(None),
+    };
     let record = graph
         .action(event.trigger)
         .and_then(|a| s.frame(a.record))
@@ -1068,10 +1066,12 @@ impl PictureDecoder for Av2Decoder {
         }) {
             return Err(VideoIssue::Invalid("AV2 opacity hash mismatch").at(id, "av2.alpha"));
         }
-        image.planes = image
-            .planes
-            .with_opacity_from(mask.planes, cancelled)
-            .map_err(|e| VideoIssue::from(e).at(id, "av2.alpha"))?;
+        image.planes = if alpha.record.track_id == colour.record.track_id {
+            image.planes.with_opacity_luma(mask.planes, cancelled)
+        } else {
+            image.planes.with_opacity_from(mask.planes, cancelled)
+        }
+        .map_err(|e| VideoIssue::from(e).at(id, "av2.alpha"))?;
         image.label.push_str(" + alpha");
         Ok(image)
     }

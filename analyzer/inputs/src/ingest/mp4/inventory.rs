@@ -2,6 +2,7 @@
 //! select a subset. Neither delivery nor codec admission owns this index.
 use crate::Movie;
 use crate::index::BuiltinSession;
+use analyzer_core::presentation::DisplayEventId;
 use std::{
     collections::{BTreeMap, HashMap, HashSet},
     ops::Range,
@@ -68,6 +69,11 @@ pub trait MovieInventory {
     fn mp4_av2_tracks(&self) -> impl Iterator<Item = &crate::MediaTrack>;
     /// A linked track requires its counterpart even when the declaration is damaged.
     fn mp4_av2_alpha(&self, track: TrackId) -> Option<&super::Mp4Av2Alpha>;
+    /// AV2-ISOBMFF §3.5.1.2 evidence at the original composition sample.
+    fn mp4_av2_embedded_alpha(&self, sample: FrameId) -> Option<&super::Mp4Av2EmbeddedAlpha>;
+    /// Resolve an embedded plane by its composition instruction. The trigger
+    /// alone cannot identify the mask of a delayed presentation.
+    fn mp4_av2_plane(&self, display: DisplayEventId) -> super::Mp4Av2Plane;
     /// Match the displayed colour sample to its opacity plane only when
     /// both samples' visual properties can be applied by the preview.
     fn mp4_av2_preview_alpha(&self, colour: FrameId) -> Option<FrameId>;
@@ -99,6 +105,70 @@ impl super::Mp4Records {
 impl MovieInventory for AnalysisSession {
     fn mp4_av2_alpha(&self, track: TrackId) -> Option<&super::Mp4Av2Alpha> {
         self.builtin()?.container_configs.mp4.av2_alpha.get(&track)
+    }
+
+    fn mp4_av2_embedded_alpha(&self, sample: FrameId) -> Option<&super::Mp4Av2EmbeddedAlpha> {
+        self.builtin()?
+            .container_configs
+            .mp4
+            .embedded_alpha
+            .get(&sample)?
+            .binding()
+    }
+
+    fn mp4_av2_plane(&self, display: DisplayEventId) -> super::Mp4Av2Plane {
+        use super::Mp4Av2Plane::*;
+        let graph = self.presentation();
+        let Some(action) = graph.display_instruction(display) else {
+            return Independent;
+        };
+        let Some(association) = self
+            .builtin()
+            .and_then(|s| s.container_configs.mp4.embedded_alpha.get(&action.record))
+        else {
+            return Independent;
+        };
+        let Some(binding) = association.binding() else {
+            return MissingOrAmbiguousOpacity;
+        };
+        let Some(first) = action.units.first() else {
+            return MissingOrAmbiguousOpacity;
+        };
+        if binding.opacity.contains(first) {
+            return Opacity;
+        }
+        if !binding.colour.contains(first) {
+            return Independent;
+        }
+        if !binding.aligned_raster
+            || self
+                .mp4_record(action.record)
+                .is_none_or(|r| r.status != Mp4DescriptionStatus::Supported)
+            || binding.pairs.len() != 1
+            || binding.colour.len() != 1
+            || self.mp4_av2_alpha(action.track).is_some()
+            || self
+                .mp4_unsupported_visual_group(action.track, action.record, action.record)
+                .is_some()
+            || self
+                .mp4_video_projection(action.record)
+                .is_some_and(|edit| !edit.has_visible_interval())
+        {
+            return MissingOrAmbiguousOpacity;
+        }
+        let [alpha] = &*binding.opacity else {
+            return MissingOrAmbiguousOpacity;
+        };
+        graph
+            .action_for_unit(*alpha)
+            .and_then(|a| graph.instruction_display(a.id))
+            .filter(|e| {
+                graph.is_auxiliary_display(e.id)
+                    && self.display_clock_record(e.id) == Some(action.record)
+            })
+            .map_or(MissingOrAmbiguousOpacity, |event| Colour {
+                opacity: event.id,
+            })
     }
 
     fn mp4_av2_preview_alpha(&self, colour: FrameId) -> Option<FrameId> {

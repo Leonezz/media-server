@@ -182,6 +182,9 @@ pub struct PresentationIndex {
     display_groups: imbl::HashMap<DecodeActionId, Range<usize>>,
     // Reverse links for later triggers, including first implicit output.
     repeats: imbl::HashMap<PictureId, SnapshotVec<DisplayEventId>>,
+    // The first coded unit identifies an auxiliary instruction even when
+    // its output is released by a different record or a different layer.
+    auxiliary: imbl::HashSet<SubUnitId>,
     records: SnapshotVec<RecordLinks>,
     owners: SnapshotVec<Option<DecodeActionId>>,
     // A structurally valid record can have an invalid conditional header.
@@ -265,6 +268,17 @@ impl PresentationIndex {
         }
     }
 
+    /// The occurrence owned by this instruction, excluding other pictures
+    /// it releases and later redisplays of the picture it produced.
+    pub fn instruction_display(&self, id: DecodeActionId) -> Option<&DisplayEvent> {
+        let action = self.action(id)?;
+        match action.kind {
+            ActionKind::Reconstruct(picture) => self.reconstruction_display(picture),
+            ActionKind::ShowExisting { .. } => self.display(action.display?),
+            _ => None,
+        }
+    }
+
     /// All the occurrences triggered by this action, in presentation order.
     pub fn displays_for_action(&self, id: DecodeActionId) -> impl Iterator<Item = &DisplayEvent> {
         let range = self.display_groups.get(&id).cloned().unwrap_or_else(|| {
@@ -312,9 +326,49 @@ impl PresentationIndex {
             })
     }
 
+    /// Independent presentations. Auxiliary occurrences remain inspectable
+    /// on their actions and in the full display list.
     pub fn displays_for_record(&self, record: FrameId) -> impl Iterator<Item = &DisplayEvent> {
         self.actions_for_record(record)
             .flat_map(|a| self.displays_for_action(a.id))
+            .filter(|event| !self.is_auxiliary_display(event.id))
+    }
+
+    /// Register a container association before projecting the sample.
+    pub fn mark_auxiliary(&mut self, first: SubUnitId) {
+        self.auxiliary.insert(first);
+    }
+
+    fn auxiliary_action(&self, action: DecodeActionId) -> bool {
+        !self.auxiliary.is_empty()
+            && self
+                .action(action)
+                .and_then(|a| a.units.first())
+                .is_some_and(|first| self.auxiliary.contains(first))
+    }
+
+    /// The instruction supplying an occurrence's clock and associated
+    /// planes. An explicit redisplay and an implicit release may refer to
+    /// the same picture in one batch yet have different instructions.
+    pub fn display_instruction(&self, id: DisplayEventId) -> Option<&DecodeAction> {
+        let event = self.display(id)?;
+        if self.is_explicit_redisplay(id) {
+            return self.action(event.trigger);
+        }
+        let clock = event
+            .target
+            .ok()
+            .and_then(|picture| self.picture(picture))
+            .filter(|p| p.output == PictureOutput::Implicit)
+            .map_or(event.trigger, |p| p.producer);
+        self.action(clock)
+    }
+
+    pub fn is_auxiliary_display(&self, id: DisplayEventId) -> bool {
+        !self.auxiliary.is_empty()
+            && self
+                .display_instruction(id)
+                .is_some_and(|a| self.auxiliary_action(a.id))
     }
 
     /// A record with no output may still have one inspectable producer.
@@ -326,10 +380,12 @@ impl PresentationIndex {
         let mut actions = self
             .actions_for_record(record)
             .filter(|a| !matches!(a.kind, ActionKind::Configure(_)));
-        let ActionKind::Reconstruct(id) = actions.next()?.kind else {
+        let producer = actions.next()?;
+        let ActionKind::Reconstruct(id) = producer.kind else {
             return None;
         };
-        (actions.next().is_none()
+        (!self.auxiliary_action(producer.id)
+            && actions.next().is_none()
             && matches!(
                 self.picture(id)?.output,
                 PictureOutput::Unknown | PictureOutput::Implicit
@@ -675,7 +731,11 @@ impl PresentationIndex {
                 self.repeats.entry(picture).or_default().push(id);
             }
         }
-        self.records[record.0 as usize].has_display = Some(true);
+        if self.auxiliary_action(clock) {
+            self.no_display(record);
+        } else {
+            self.records[record.0 as usize].has_display = Some(true);
+        }
         self.displays.push(DisplayEvent {
             id,
             trigger,
@@ -695,18 +755,7 @@ impl AnalysisSession {
     /// instruction displayed the same picture earlier in the same batch.
     /// This identity alone does not bind a group timestamp to an occurrence.
     pub fn display_clock_record(&self, id: DisplayEventId) -> Option<FrameId> {
-        let graph = self.presentation();
-        let event = graph.display(id)?;
-        if graph.is_explicit_redisplay(id) {
-            return Some(graph.action(event.trigger)?.record);
-        }
-        let clock = event
-            .target
-            .ok()
-            .and_then(|picture| graph.picture(picture))
-            .filter(|p| p.output == PictureOutput::Implicit)
-            .map_or(event.trigger, |p| p.producer);
-        Some(graph.action(clock)?.record)
+        Some(self.presentation().display_instruction(id)?.record)
     }
 
     pub fn display_time(&self, id: DisplayEventId) -> Option<FrameTime> {

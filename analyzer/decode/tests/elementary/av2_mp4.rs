@@ -17,6 +17,14 @@ use tokio_util::bytes::Bytes;
 use wire_codec::{WireDecode, WireDecodeWith};
 
 fn movie(samples: [&[u8]; 3], switch: bool) -> AnalysisSession {
+    movie_with(samples, switch, |_| {})
+}
+
+fn movie_with(
+    samples: [&[u8]; 3],
+    switch: bool,
+    customize: impl FnOnce(&mut SampleEntry),
+) -> AnalysisSession {
     // Keep the original brands and 40 ms clock. Give each sample a chunk.
     let input = analyzer_inputs::demo::build_edited_av2_mp4(&[], false);
     let start = input.windows(4).position(|b| b == b"moov").unwrap();
@@ -46,6 +54,7 @@ fn movie(samples: [&[u8]; 3], switch: bool) -> AnalysisSession {
     };
     let entry = table.stsd.entries.remove(0);
     table.stsd.entries = vec![set_color(entry.clone(), 1, true)];
+    customize(&mut table.stsd.entries[0]);
     table.stsc.entries[0].samples_per_chunk = 1;
     if switch {
         table.stsd.entries.push(set_color(entry, 6, false));
@@ -73,6 +82,169 @@ fn movie(samples: [&[u8]; 3], switch: bool) -> AnalysisSession {
     let mdat = encode_raw_box(FourCC::MDAT, &samples.concat()).unwrap();
     let moov = encode_box(FourCC::MOOV, &movie).unwrap();
     open("color.mp4", [ftyp.as_ref(), &mdat, &moov].concat())
+}
+
+// AVM 1.0.0 scalable_encoder with a replacement LCR. The Y planes of
+// the second picture of each pair are the opacity reference, decoded
+// independently with avmdec --all-layers --i420 --output-bit-depth=8.
+fn opacity_movie(out_of_band: bool, omit_last_mask: bool) -> AnalysisSession {
+    use mp4_formats::boxes::{Av2PixelInformationBox, VisualSampleEntryHeader};
+    const TIP: &[u8] = include_bytes!("../../../../codec/av2/tests/data/avm-mlayer-tip.obu");
+    const LCR: &[u8] = &[
+        13, 0x40, 4, 0, 0x10, 3, 0x10, 0, 0x18, 0x10, 0x10, 0, 0x1c, 0x40,
+    ];
+    let tu = [LCR, &TIP[8..86]].concat();
+    let first = if out_of_band { &TIP[42..86] } else { &tu[..] };
+    let last = if omit_last_mask {
+        &TIP[115..122]
+    } else {
+        &TIP[115..]
+    };
+    movie_with([first, &TIP[88..113], last], false, |entry| {
+        let SampleEntry::Av2 {
+            config,
+            visual,
+            visual_ext,
+            pixi,
+            ..
+        } = entry
+        else {
+            unreachable!()
+        };
+        if out_of_band {
+            *config = Av2CodecConfiguration::decode_with_exact(
+                Bytes::from([&[0, 2][..], LCR, &TIP[8..42]].concat()),
+                Av2SampleEntryKind::Av02,
+            )
+            .unwrap();
+        }
+        *visual = VisualSampleEntryHeader::new(64, 64);
+        *pixi = Some(
+            Av2PixelInformationBox::decode_exact(Bytes::from_static(&[
+                0, 0, 0, 1, 3, 8, 8, 8, 0x40, 0x60, 0x80,
+            ]))
+            .unwrap(),
+        );
+        visual_ext.colr = Some(ColourInformationBox {
+            colour_type: ColourType::Nclx {
+                colour_primaries: 2,
+                transfer_characteristics: 2,
+                matrix_coefficients: 2,
+                full_range_flag: false,
+            },
+        });
+    })
+}
+
+#[test]
+fn embedded_alpha_uses_each_display_instruction_and_preserves_raw_layers() {
+    use analyzer_inputs::MovieInventory;
+    use sha2::{Digest, Sha256};
+    let expected = [
+        "9d4c5ab0567ddf439915389488b723375b3f7485154ccddc46fd32e2b3be8d31",
+        "2b6b8aa48ef7118e80ac140cbd9c3cd5533937397298b06149c2b6a68efc9ad2",
+        "2264679527c7dd0db1a363ad9c6bbdab0a9bba555736a6de5947c2c280086c77",
+    ];
+    for external in [false, true] {
+        let session = opacity_movie(external, false);
+        let graph = session.presentation();
+        assert_eq!(graph.displays().len(), 6, "{:?}", session.diagnostics);
+        let mut decoder = playback().video();
+        for i in [2, 0, 1, 2] {
+            let event = &graph.displays()[2 * i];
+            let record = graph.action(event.trigger).unwrap().record;
+            let binding = session.mp4_av2_embedded_alpha(record).unwrap();
+            assert!(analyzer_inputs::record_preview_compatible(
+                &session,
+                session.frame(record).unwrap()
+            ));
+            assert_eq!(binding.pairs.len(), 1);
+            assert_eq!(binding.pairs[0].alpha.mlayer_id, 1);
+            assert_eq!(
+                graph.displays_for_record(record).collect::<Vec<_>>(),
+                [event]
+            );
+            let mask = &graph.displays()[2 * i + 1];
+            assert!(graph.is_auxiliary_display(mask.id));
+            assert!(!graph.is_auxiliary_display(event.id));
+            let raw = ready(decoder.decode_selection(
+                &session,
+                record,
+                VideoSelection::Picture(mask.target.unwrap()),
+                || false,
+            ));
+            assert!(raw.planes.alpha().is_none());
+            let y = &raw.planes.as_u8().unwrap()[0];
+            assert_eq!(format!("{:x}", Sha256::digest(y)), expected[i]);
+            for image in [
+                ready(
+                    decoder.decode_selection(&session, record, VideoSelection::Default, || false),
+                ),
+                ready(decoder.decode_selection(
+                    &session,
+                    record,
+                    VideoSelection::Display(event.id),
+                    || false,
+                )),
+                ready(
+                    playback()
+                        .video()
+                        .decode_thumbnail(&session, record, || false),
+                ),
+            ] {
+                let (depth, alpha) = image.planes.alpha().unwrap();
+                assert_eq!(depth, 8);
+                assert!(alpha.iter().copied().eq(y.iter().copied().map(u16::from)));
+            }
+        }
+    }
+}
+
+#[test]
+fn missing_embedded_alpha_does_not_reuse_a_mask_or_silently_turn_opaque() {
+    use analyzer_inputs::MovieInventory;
+    use analyzer_playback::DecodeState;
+    for external in [false, true] {
+        let session = opacity_movie(external, true);
+        let graph = session.presentation();
+        assert_eq!(graph.displays().len(), 5, "{:?}", session.diagnostics);
+        let mut decoder = playback().video();
+        let first = graph.action(graph.displays()[0].trigger).unwrap().record;
+        assert!(
+            ready(decoder.decode_thumbnail(&session, first, || false))
+                .planes
+                .alpha()
+                .is_some()
+        );
+        let last = &graph.displays()[4];
+        let record = graph.action(last.trigger).unwrap().record;
+        assert!(!analyzer_inputs::record_preview_compatible(
+            &session,
+            session.frame(record).unwrap()
+        ));
+        assert!(
+            session
+                .mp4_av2_embedded_alpha(record)
+                .unwrap()
+                .opacity
+                .is_empty()
+        );
+        assert!(matches!(
+            decoder.decode_selection(&session, record, VideoSelection::Display(last.id), || false),
+            DecodeState::Undecodable { .. }
+        ));
+        assert!(matches!(
+            decoder.decode_thumbnail(&session, record, || false),
+            DecodeState::Undecodable { .. }
+        ));
+        let raw = ready(decoder.decode_selection(
+            &session,
+            record,
+            VideoSelection::Picture(last.target.unwrap()),
+            || false,
+        ));
+        assert!(raw.planes.alpha().is_none());
+    }
 }
 
 #[test]

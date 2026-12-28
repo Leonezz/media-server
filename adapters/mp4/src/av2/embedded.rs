@@ -1,6 +1,8 @@
 //! AV2-ISOBMFF §3.5.1.2. Alpha carried in the same sample entry as
 //! its texture. A separate auxiliary track uses §3.5.1.1 instead.
 
+use std::sync::Arc;
+
 use codec_av2::{
     assembly::{Av2AssemblyPosition, Av2CodedFrame, Av2LocatedObu, Av2TemporalUnit},
     atlas::Av2AtlasLayout,
@@ -58,7 +60,7 @@ pub struct Av2EmbeddedAlphaPair {
 /// change or discontinuity. Keep linked auxiliary tracks separate.
 #[derive(Debug, Clone)]
 pub struct Av2EmbeddedAlpha {
-    pairs: Vec<Av2EmbeddedAlphaPair>,
+    pairs: Arc<[Av2EmbeddedAlphaPair]>,
     in_band: Option<InBand>,
 }
 
@@ -76,7 +78,7 @@ impl Av2EmbeddedAlpha {
         pixi: Option<&Av2PixelInformationBox>,
     ) -> Mp4AdapterResult<Self> {
         let mut evidence = Self {
-            pairs: Vec::new(),
+            pairs: Arc::default(),
             in_band: None,
         };
         if !pixi.is_some_and(|p| {
@@ -93,7 +95,7 @@ impl Av2EmbeddedAlpha {
             return Ok(evidence);
         }
         match config.kind() {
-            Av2SampleEntryKind::Av02 => evidence.pairs = configuration_pairs(config)?,
+            Av2SampleEntryKind::Av02 => evidence.pairs = configuration_pairs(config)?.into(),
             Av2SampleEntryKind::Au02 => evidence.in_band = Some(InBand::default()),
         }
         Ok(evidence)
@@ -110,13 +112,14 @@ impl Av2EmbeddedAlpha {
     /// direct identity even in a sparse TU without its physical picture.
     /// None leaves av02 declarations intact. au02 with a colour pixi needs
     /// an unambiguous identity and rejects None without changing any state.
+    /// Samples sharing the same declarations share the immutable result.
     pub fn observe(
         &mut self,
         unit: &Av2TemporalUnit,
         direct: Option<Av2DirectLayer>,
-    ) -> Mp4AdapterResult<()> {
+    ) -> Mp4AdapterResult<Arc<[Av2EmbeddedAlphaPair]>> {
         let Some(previous) = &self.in_band else {
-            return Ok(());
+            return Ok(self.pairs.clone());
         };
         let texture = direct
             .ok_or_else(|| {
@@ -127,8 +130,10 @@ impl Av2EmbeddedAlpha {
             .identity();
         let (next, pairs) = previous.observe(unit, texture)?;
         self.in_band = Some(next);
-        self.pairs = pairs;
-        Ok(())
+        if self.pairs.as_ref() != pairs.as_slice() {
+            self.pairs = pairs.into();
+        }
+        Ok(self.pairs.clone())
     }
 }
 

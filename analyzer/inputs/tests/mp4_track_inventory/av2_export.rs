@@ -486,6 +486,188 @@ fn x1_key_and_delta() -> (Vec<u8>, Vec<u8>) {
     (a, b)
 }
 
+fn alpha_pair_samples() -> [Vec<u8>; 4] {
+    let msdo = &RESTART[2..11];
+    let texture = &[9, 0x40, 4, 0, 0x10, 1, 0x10, 0, 0x18, 0x40];
+    let opacity = &[11, 0xc0, 1, 4, 0, 0x10, 1, 0x10, 0x10, 0, 0x18, 0x40];
+    let (mut x1, delta) = x1_key_and_delta();
+    let mut x0 = IVF[46..286].to_vec();
+    x0[4] |= 0x20; // seq_lcr_id = 1, implicit X0.
+    x1[5] |= 0x20; // Same ID, explicit X1.
+    let key = [msdo, texture, &x0, opacity, &x1].concat();
+    let pending = [&IVF[300..530], &delta].concat();
+    let colour_restart = [msdo, texture, &x0].concat();
+    let mask_restart = [msdo, opacity, &x1].concat();
+    [key, pending, colour_restart, mask_restart]
+}
+
+#[test]
+fn embedded_alpha_distinguishes_an_implicit_release_from_the_same_triggers_redisplay() {
+    use analyzer_inputs::{MovieInventory, ingest::mp4::Mp4Av2Plane};
+    let [key, pending, ..] = alpha_pair_samples();
+    // Each SEF releases its own pending picture (hint 2) before showing
+    // slot 0 again (hint 3). AVM 1.0.0 --all-layers produces K,K,P,K,P,K.
+    let show = [3, 0x30, 0xc0, 0x1c, 4, 0xb0, 1, 0xc0, 0x1c];
+    let s = layered_file(
+        layered_entry(None, true, Some((2, false))),
+        &[&key, &pending, &show],
+        &[1],
+    );
+    let ids = sample_ids(&s);
+    let g = s.presentation();
+    let d = g.displays();
+    assert_eq!(d.len(), 6, "{:?}", s.diagnostics);
+    for (colour, mask, clock) in [(0, 1, 0), (2, 4, 1), (3, 5, 2)] {
+        assert_eq!(
+            s.mp4_av2_plane(d[colour].id),
+            Mp4Av2Plane::Colour {
+                opacity: d[mask].id
+            }
+        );
+        assert_eq!(s.mp4_av2_plane(d[mask].id), Mp4Av2Plane::Opacity);
+        for id in [d[colour].id, d[mask].id] {
+            let owner = g.display_instruction(id).unwrap();
+            assert_eq!(owner.record, ids[clock]);
+            assert_eq!(g.instruction_display(owner.id).unwrap().id, id);
+            assert_eq!(g.is_explicit_redisplay(id), clock == 2);
+            assert_eq!(s.display_time(id), s.frame_time(ids[clock]));
+        }
+    }
+    assert_eq!(d[2].trigger, d[3].trigger);
+    assert_eq!(d[4].trigger, d[5].trigger);
+}
+
+#[test]
+fn embedded_alpha_needs_matching_rasters_and_never_previews_an_unpaired_pending_picture() {
+    use analyzer_inputs::{MovieInventory, ingest::mp4::Mp4Av2Plane};
+    let [key, pending, _, _] = alpha_pair_samples();
+    let entry = layered_entry(None, true, Some((2, false)));
+    let mut fields = entry.clone();
+    let SampleEntry::Av2 { visual_ext, .. } = &mut fields else {
+        unreachable!()
+    };
+    visual_ext.fiel = Some(mp4_formats::boxes::FieldHandlingBox {
+        field_count: 2,
+        field_ordering: 1,
+    });
+    let s = layered_file(fields, &[&key], &[1]);
+    assert_eq!(
+        s.mp4_av2_plane(s.presentation().displays()[0].id),
+        Mp4Av2Plane::MissingOrAmbiguousOpacity
+    );
+    assert!(!analyzer_inputs::record_preview_compatible(
+        &s,
+        s.frame(sample_ids(&s)[0]).unwrap()
+    ));
+
+    let colour_len = IVF[300..530].len();
+    for picture in [&pending[..colour_len], &pending[colour_len..]] {
+        let s = layered_file(entry.clone(), &[&key, picture], &[1]);
+        let id = sample_ids(&s)[1];
+        let graph = s.presentation();
+        assert_eq!(graph.has_display(id), Some(false));
+        assert_eq!(graph.sole_reconstruction(id), None);
+    }
+}
+
+#[test]
+fn embedded_alpha_without_a_resolved_direct_layer_cannot_fall_back_to_opaque() {
+    use analyzer_inputs::{MovieInventory, ingest::mp4::Mp4Av2Plane};
+    let [_, _, _, mask] = alpha_pair_samples();
+    let s = layered_file(layered_entry(None, true, Some((2, false))), &[&mask], &[1]);
+    let id = sample_ids(&s)[0];
+    assert_eq!(
+        s.mp4_record(id).unwrap().status,
+        Mp4DescriptionStatus::Invalid
+    );
+    assert!(!analyzer_inputs::record_preview_compatible(
+        &s,
+        s.frame(id).unwrap()
+    ));
+    let graph = s.presentation();
+    assert_eq!(graph.displays().len(), 1, "{:?}", s.diagnostics);
+    assert_eq!(
+        s.mp4_av2_plane(graph.displays()[0].id),
+        Mp4Av2Plane::MissingOrAmbiguousOpacity
+    );
+}
+
+#[test]
+fn embedded_alpha_correspondence_follows_composition_instructions_across_sparse_releases() {
+    use analyzer_inputs::{MovieInventory, ingest::mp4::Mp4Av2Plane, presentation::PictureId};
+    let [key, pending, colour_restart, mask_restart] = alpha_pair_samples();
+    for switch in [false, true] {
+        let entry = layered_entry(None, true, Some((2, false)));
+        let s = layered_file_with(
+            entry.clone(),
+            &[&key, &pending, &colour_restart, &mask_restart],
+            &[1, 3],
+            |table| {
+                if switch {
+                    table.stsd.entries.push(entry);
+                    third_in_new_description(table);
+                }
+            },
+        );
+        let ids = sample_ids(&s);
+        let graph = s.presentation();
+        assert_eq!(graph.displays().len(), 6, "{:?}", s.diagnostics);
+        let event = |p| graph.reconstruction_display(PictureId(p)).unwrap();
+        for (picture, trigger) in [(2, ids[2]), (3, ids[3])] {
+            let d = event(picture);
+            assert_eq!(graph.action(d.trigger).unwrap().record, trigger);
+            assert_eq!(s.display_clock_record(d.id), Some(ids[1]));
+            assert_eq!(s.display_time(d.id), s.frame_time(ids[1]));
+        }
+        assert_eq!(
+            s.mp4_av2_plane(event(2).id),
+            Mp4Av2Plane::Colour {
+                opacity: event(3).id
+            }
+        );
+        assert_eq!(s.mp4_av2_plane(event(3).id), Mp4Av2Plane::Opacity);
+        // The new colour has no opacity instruction in its own sample.
+        // A fresh au02 has no local declaration from the absent stream.
+        // The old pair above still belongs to the previous description.
+        assert_eq!(
+            s.mp4_av2_plane(event(4).id),
+            if switch {
+                Mp4Av2Plane::Independent
+            } else {
+                Mp4Av2Plane::MissingOrAmbiguousOpacity
+            }
+        );
+        assert_eq!(graph.displays_for_record(ids[3]).count(), 0);
+        assert_eq!(graph.has_display(ids[3]), Some(false));
+    }
+}
+
+#[test]
+fn embedded_alpha_allows_complete_annex_b_but_not_an_unrepresentable_av02_remux() {
+    let lcr = &[
+        13, 0x40, 4, 0, 0x10, 3, 0x10, 0, 0x18, 0x10, 0x10, 0, 0x1c, 0x40,
+    ];
+    let config = [&[0, 2][..], lcr, &TIP[8..42]].concat();
+    let s = layered_file(
+        layered_entry(Some(config), true, Some((2, false))),
+        &[&TIP[42..86], &TIP[88..113], &TIP[115..]],
+        &[1],
+    );
+    assert_eq!(annex_b(&s), [&TIP[..2], lcr, &TIP[8..]].concat());
+    let range = ExportRange {
+        start_frame: 0,
+        end_frame: s.frames.len() - 1,
+        snap_to_gop_idr: true,
+    };
+    let error = s.export_plan(range).unwrap_err();
+    let mut cause: &dyn std::error::Error = &error;
+    while let Some(source) = cause.source() {
+        cause = source;
+    }
+    assert!(cause.to_string().contains("embedded alpha"), "{error:?}");
+    assert!(export_sample_bytes(&s, range).is_err());
+}
+
 #[test]
 fn a_continuous_description_change_releases_both_streams_pending_displays() {
     let (a, b) = x1_key_and_delta();

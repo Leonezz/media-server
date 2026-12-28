@@ -10,7 +10,7 @@ mod edits;
 mod enhanced;
 mod inventory;
 
-pub use alpha::Mp4Av2Alpha;
+pub use alpha::{Mp4Av2Alpha, Mp4Av2EmbeddedAlpha, Mp4Av2Plane};
 pub use description::{Mp4Description, Mp4DescriptionStatus};
 pub use edits::Mp4VideoProjection;
 pub use inventory::{MovieInventory, Mp4BoxPosition, Mp4Stream, SampleSync};
@@ -162,6 +162,9 @@ pub(crate) struct Mp4Records {
     pub(crate) frames: imbl::HashMap<FrameId, Mp4Record>,
     descriptions: imbl::HashMap<TrackId, Arc<[Mp4Description]>>,
     av2_alpha: imbl::HashMap<TrackId, Mp4Av2Alpha>,
+    // An in-band layer association belongs to its composition sample.
+    // It can change without a sample description change.
+    pub(crate) embedded_alpha: imbl::HashMap<FrameId, alpha::EmbeddedAssociation>,
     positions: imbl::HashMap<PacketId, Mp4BoxPosition>,
     // Only configurations are retained. The compressed samples already belong to ByteSource.
     configs: imbl::HashMap<FrameId, Configuration>,

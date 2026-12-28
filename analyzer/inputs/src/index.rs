@@ -88,6 +88,17 @@ impl SessionIndex {
                     recovered_key,
                     configuration,
                 } = index.analyzers.observe(record, presentation)?;
+                if let Some(association) = configs.mp4.embedded_alpha.get(&frame.id) {
+                    // A sparse TU can have just one pending instruction. It
+                    // must not fall back to an uncomposited default picture.
+                    // A real colour release below takes precedence.
+                    presentation.no_display(frame.id);
+                    if let Some(binding) = association.binding() {
+                        for &unit in &binding.opacity {
+                            presentation.mark_auxiliary(unit);
+                        }
+                    }
+                }
                 configs.video_assembly.project(record, presentation);
                 let time = draft.frame_times.get(&frame.id);
                 if matches!(metadata.output, crate::ingest::RecordOutput::Suppress) {

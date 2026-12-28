@@ -1469,6 +1469,7 @@
   "present_unit": "Configuration unit",
   "present_warning": "Warning",
   "presentation_action": "Action %{id} · %{count} units",
+  "presentation_alpha": " · alpha plane",
   "presentation_display": "Display %{id} · #%{record}",
   "presentation_hidden": "Hidden at decode",
   "presentation_implicit": "Implicit output · display unconfirmed",
