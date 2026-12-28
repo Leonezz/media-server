@@ -1,7 +1,10 @@
 //! Group and picture timing, picture structure and coding tools.
 use super::codes::{FCode, PictureStructure, PictureType};
-use crate::{VideoError, VideoResult, error::invalid, start::literal};
-use wire_codec::{BitCursor, FieldSpec, WireSchema};
+use crate::{
+    VideoError, VideoResult,
+    start::{bounded, literal},
+};
+use wire_codec::{BitCursor, WireSchema};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, WireSchema)]
 #[wire(spec=media_standards::H262_2012,syntax="Table 6-11",semantics="6.3.8")]
@@ -17,22 +20,6 @@ pub struct TimeCode {
     pub time_code_seconds: u8,
     /// Picture number within the second, from 0 to 59.
     pub time_code_pictures: u8,
-}
-
-fn bounded(
-    b: &mut impl BitCursor,
-    field: FieldSpec,
-    width: u32,
-    end: u8,
-    name: &'static str,
-) -> VideoResult<u8> {
-    b.try_map_bits(field, width, |n| {
-        if n < u64::from(end) {
-            Ok(n as u8)
-        } else {
-            Err(invalid(name, n))
-        }
-    })
 }
 
 impl TimeCode {
