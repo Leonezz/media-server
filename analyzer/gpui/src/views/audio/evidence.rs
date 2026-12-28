@@ -1329,6 +1329,8 @@ mod tests {
         let groups = [
             SourceGroup::Current(long.clone().into()),
             SourceGroup::Previous(long.clone().into()),
+            SourceGroup::Sample(0, long.clone().into()),
+            SourceGroup::Sample(1, long.clone().into()),
             SourceGroup::Region(0),
             SourceGroup::Region(1),
             SourceGroup::Frame,

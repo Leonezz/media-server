@@ -550,9 +550,9 @@ impl crate::AudioAnalysis {
             page.window = self.window_at(probe, channel, sample);
         }
         page.partial = probe.truncated || page.synthesis.is_some();
-        let measured = channel
-            .zip(sample)
-            .and_then(|(ch, i)| self.integer_sample(ch, i).map(|_| i));
+        let selected = channel.zip(sample);
+        let measured = selected.and_then(|(ch, i)| self.integer_sample(ch, i).map(|_| i));
+        page.partial |= selected.is_some() && probe.integer_pcm.is_some() && measured.is_none();
         let mut skipped = 0;
         for (index, region) in probe.regions.iter().enumerate() {
             // Completeness describes the whole selection. A later invalid or
@@ -573,11 +573,17 @@ impl crate::AudioAnalysis {
                 continue;
             }
             page.partial |= region.channels == AudioChannels::Unknown;
+            let codes = region
+                .sample_codes
+                .as_ref()
+                .filter(|codes| codes.valid_for(region));
+            page.partial |= region.sample_codes.is_some()
+                && (codes.is_none() || (selected.is_some() && measured.is_none()));
             if skipped < cursor {
                 skipped += 1;
             } else if page.indices.len() < limit {
                 page.indices.push(index);
-                if let (Some(i), Some(codes)) = (measured, &region.sample_codes) {
+                if let (Some(i), Some(codes)) = (measured, codes) {
                     if let Some(code) = codes.at(region, i) {
                         page.sample_codes.insert(index, code);
                     } else {
@@ -774,8 +780,83 @@ mod tests {
         ] {
             assert!(AudioSampleCodes::try_new(runs, 3, &parts).is_err());
         }
+        for invalid in [
+            vec![],
+            vec![part(1, 5..5)],
+            vec![part(1, Range { start: 8, end: 4 })],
+            vec![part(1, 0..6), part(1, 4..4)],
+            vec![part(1, 0..u64::MAX), part(2, 0..1)],
+        ] {
+            assert!(matches!(
+                AudioSampleCodes::try_new(vec![run(1, raw, 0..3)], 1, &invalid),
+                Err(AudioSampleCodeError::Bits),
+            ));
+        }
+        let reversed = Range { start: 5, end: 3 };
+        assert!(AudioOrigin::project([part(2, reversed.clone())], 0..1).is_none());
+        assert!(AudioOrigin::project(parts.clone(), reversed).is_none());
         assert!(AudioOrigin::project(parts, 0..22).is_none());
         assert!(AudioOrigin::project([part(1, 0..u64::MAX), part(1, 0..1)], 1..2).is_none());
+    }
+
+    #[test]
+    fn direct_codes_validate_hidden_rows_and_the_entire_source_before_paging() {
+        let mut valid = region(AudioChannels::Output(0));
+        valid.sources.push(AudioOrigin {
+            frame_id: FrameId(3),
+            bits: 8..24,
+        });
+        let runs = (0..4)
+            .map(|i| AudioSampleRun {
+                end_sample: i + 1,
+                kind: AudioSampleKind::Verbatim,
+                bits: 4 * i..4 * i + 4,
+            })
+            .collect();
+        valid.sample_codes = Some(AudioSampleCodes::try_new(runs, 4, &valid.sources).unwrap());
+        let build = |regions, value| {
+            let mut a = analysis(regions);
+            let pcm =
+                IntegerPcm::try_new(0..4, &a.layout, 16, vec![0, 0, value, 0, 0, 0, 0, 0]).unwrap();
+            Arc::make_mut(a.probe.as_mut().unwrap()).integer_pcm = Some(pcm);
+            a
+        };
+        let a = build(vec![valid.clone(), valid.clone()], 0);
+        for cursor in 0..2 {
+            let page = a.region_page(Some(0), Some(1), cursor, 1);
+            assert!(!page.partial);
+            assert_eq!(page.indices, [cursor]);
+            assert_eq!(page.sample_codes[&cursor].sources[0].bits, 12..16);
+        }
+        let mut short = valid.clone();
+        short.sources[0].bits.end = 16; // The selected field still fits.
+        let mut empty = valid.clone();
+        empty.sources.push(AudioOrigin {
+            frame_id: FrameId(4),
+            bits: 6..6,
+        });
+        let mut mismatch = valid.clone();
+        mismatch.samples.end = 3;
+        for broken in [short, empty, mismatch] {
+            for index in 0..2 {
+                let mut rows = vec![valid.clone(), valid.clone()];
+                rows[index] = broken.clone();
+                let a = build(rows, 0);
+                for cursor in 0..2 {
+                    let page = a.region_page(Some(0), Some(1), cursor, 1);
+                    assert!(page.partial, "invalid row {index}, page {cursor}");
+                    assert_eq!(page.indices, [cursor]);
+                    assert_eq!(page.next_cursor, (cursor == 0).then_some(1));
+                    assert_eq!(page.sample_codes.contains_key(&cursor), cursor != index);
+                }
+            }
+        }
+        for row in [valid, region(AudioChannels::Global)] {
+            let a = build(vec![row], 1);
+            let page = a.region_page(Some(0), Some(1), 0, 1);
+            assert!(page.partial);
+            assert!(page.sample_codes.is_empty());
+        }
     }
 
     #[test]

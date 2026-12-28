@@ -4,7 +4,7 @@
 //!   -ch_mode left_side -use_editlist 0 -fflags +bitexact -flags:a +bitexact
 //!   -movflags +faststart flac-stereo-24.mp4
 use super::*;
-use analyzer_playback::{AudioChannels, AudioSharing, IntegerSample};
+use analyzer_playback::{AudioChannels, AudioSampleKind, AudioSharing, IntegerSample};
 
 const FLAC: &[u8] = include_bytes!("../../../decode/tests/flac-stereo-24.mp4");
 
@@ -65,10 +65,14 @@ fn flac_seeks_recover_original_integers_and_left_side_origins() {
                     assert_eq!(src.frame_id, id);
                     assert!(probe.regions[j].sources[0].covers(src));
                     if index == 2 {
-                        assert_eq!(field.kind, analyzer_playback::AudioSampleKind::Verbatim);
+                        assert_eq!(field.kind, AudioSampleKind::Verbatim);
                         let width = 24 + j as u64;
                         let lo = probe.regions[j].sources[0].bits.start + 8 + width * i as u64;
                         assert_eq!(src.bits, lo..lo + width);
+                    } else if i < 8 {
+                        assert_eq!(field.kind, AudioSampleKind::WarmUp);
+                    } else {
+                        assert_eq!(field.kind, AudioSampleKind::RiceResidual);
                     }
                 }
                 assert_eq!(
@@ -104,6 +108,56 @@ fn flac_seeks_recover_original_integers_and_left_side_origins() {
     assert_eq!(c.frame_sample(150), Some((ids[2], 22)));
     let clip = decode_audio_interval(playback().audio(), &s, ids[2], 1_000..3_000, &stop).unwrap();
     assert_eq!(clip.samples, normalized(48..144));
+}
+
+#[test]
+fn flac_raw_and_implicit_zero_residuals_keep_their_distinct_bit_ranges() {
+    use wire_codec::{
+        BitWrite, MsbBitWriter,
+        crc::{crc8_07, crc16_8005},
+    };
+
+    // Mono 16-bit, 48 kHz, one block of 16 samples. Fixed predictor of
+    // order zero, two escape partitions with widths zero and three.
+    let mut config = vec![
+        0, 0, 0, 0, 0x80, 0, 0, 34, 0, 16, 0, 16, 0, 0, 0, 0, 0, 0, 0x0b, 0xb8, 0, 0xf0, 0, 0, 0,
+        16,
+    ];
+    config.extend_from_slice(&[0; 16]);
+    let mut packet = vec![0xff, 0xf8, 0x6a, 0x08, 0, 15];
+    packet.push(crc8_07(0, &packet));
+    let mut bits = MsbBitWriter::new();
+    for (width, value) in [(8, 0x10), (2, 0), (4, 1), (4, 15), (5, 0), (4, 15), (5, 3)] {
+        bits.write_bits(width, value).unwrap();
+    }
+    for value in [4, 5, 6, 7, 0, 1, 2, 3] {
+        bits.write_bits(3, value).unwrap();
+    }
+    packet.extend_from_slice(&bits.into_bytes());
+    packet.extend_from_slice(&crc16_8005(0, &packet).to_be_bytes());
+    let s = single_audio_chunk(b"fLaC", 1, (b"dfLa", &config), 16, &[&packet], None);
+    let id = track(&s, 1)[0];
+    let start = s.frame(id).unwrap().payload_range.start as u64 * 8;
+    let a = playback().audio().decode_audio(&s, id).unwrap().analysis();
+    for i in 0..16 {
+        let page = a.region_page(Some(0), Some(i), 0, 1);
+        let code = &page.sample_codes[&0];
+        let integer = a.integer_sample(0, i).unwrap();
+        let origin = &code.sources[0];
+        assert_eq!(origin.frame_id, id);
+        if i < 8 {
+            assert_eq!(integer.value, 0);
+            assert_eq!(code.kind, AudioSampleKind::ImplicitZero);
+            assert_eq!(code.samples, 0..8);
+            assert_eq!(origin.bits, start + 74..start + 79);
+        } else {
+            let lo = start + 88 + (i - 8) as u64 * 3;
+            assert_eq!(integer.value, i as i32 - 12);
+            assert_eq!(code.kind, AudioSampleKind::RawResidual);
+            assert_eq!(code.samples, i..i + 1);
+            assert_eq!(origin.bits, lo..lo + 3);
+        }
+    }
 }
 
 fn stereo_packets() -> (Vec<u8>, Vec<&'static [u8]>) {
@@ -264,6 +318,13 @@ fn flac_a_single_block_can_cover_an_interval_more_than_one_second_after_its_pts(
     let s = long_block(None);
     let id = track(&s, 1)[0];
     assert_eq!(s.audio_duration_us(id), Some(1_200_000));
+    let a = playback().audio().decode_audio(&s, id).unwrap().analysis();
+    let page = a.region_page(Some(0), Some(57_599), 0, 1);
+    let code = &page.sample_codes[&0];
+    assert_eq!(code.kind, AudioSampleKind::Constant);
+    assert_eq!(code.samples, 0..57_600);
+    let base = s.frame(id).unwrap().payload_range.start as u64 * 8;
+    assert_eq!(code.sources[0].bits, base + 72..base + 88);
     let read = |interval| {
         decode_audio_interval(
             playback().audio(),

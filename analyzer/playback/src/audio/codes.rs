@@ -30,7 +30,7 @@ impl AudioSampleKind {
 }
 
 /// One input field in a region. Both the exclusive sample end and the
-/// physical bit offsets are relative to the start of that region.
+/// logical bit offsets are relative to the start of that region.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct AudioSampleRun {
     pub end_sample: u32,
@@ -63,13 +63,7 @@ impl AudioSampleCodes {
         samples: usize,
         sources: &[AudioOrigin],
     ) -> Result<Self, AudioSampleCodeError> {
-        let extent = sources
-            .iter()
-            .try_fold(0u64, |n, source| {
-                let len = source.bits.end.checked_sub(source.bits.start)?;
-                n.checked_add(len).filter(|_| len != 0)
-            })
-            .ok_or(AudioSampleCodeError::Bits)?;
+        let extent = Self::extent(sources).ok_or(AudioSampleCodeError::Bits)?;
         let mut sample = 0;
         let mut bit = 0;
         for run in &runs {
@@ -94,10 +88,23 @@ impl AudioSampleCodes {
         Ok(Self(runs.into()))
     }
 
+    fn extent(sources: &[AudioOrigin]) -> Option<u64> {
+        sources.iter().try_fold(0u64, |n, source| {
+            let len = source.bits.end.checked_sub(source.bits.start)?;
+            n.checked_add(len).filter(|_| len != 0)
+        })
+    }
+
+    // Runs are immutable and ordered, but their containing region can change.
+    // Check the full extent even when only an early sample is being requested.
+    pub(super) fn valid_for(&self, region: &AudioRegion) -> bool {
+        self.0.last().is_some_and(|last| {
+            last.end_sample as usize == region.samples.len()
+                && Self::extent(&region.sources).is_some_and(|n| u64::from(last.bits.end) <= n)
+        })
+    }
+
     pub(super) fn at(&self, region: &AudioRegion, index: usize) -> Option<AudioSampleCode> {
-        if self.0.last()?.end_sample as usize != region.samples.len() {
-            return None;
-        }
         let local = index.checked_sub(region.samples.start)?;
         let row = self
             .0

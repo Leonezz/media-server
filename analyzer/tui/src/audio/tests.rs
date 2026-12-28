@@ -171,6 +171,50 @@ fn flac_pins_the_integer_at_the_original_stream_index_after_a_seek() {
 }
 
 #[test]
+fn flac_reveals_a_folded_sample_at_its_exact_bit_after_loading_the_unit() {
+    let bytes = include_bytes!("../../../decode/tests/flac-rows.mp4").as_slice();
+    let session = Inputs::from_bytes("rows.mp4", bytes.into(), None).unwrap();
+    let id = session
+        .frames
+        .iter()
+        .find(|f| f.kind == FrameKind::Audio)
+        .unwrap()
+        .id;
+    let decoded = analyzer_decode::playback()
+        .audio()
+        .decode_audio(&session, id)
+        .unwrap();
+    let (mut engine, result) = engine(session, id, decoded.analysis());
+    let mut ui = Audio::default();
+    let select = ui
+        .locate(engine.active_tab(), Some(&result), 16_383, Some(0))
+        .unwrap();
+    engine.reduce(select);
+    let jump = ui
+        .key(Enter, engine.active_tab(), Some(&result), true)
+        .unwrap();
+    assert_eq!(
+        jump,
+        AppCommand::RevealAudioSource(AudioOrigin {
+            frame_id: id,
+            bits: 29_323..29_324,
+        })
+    );
+    engine.reduce(jump);
+    let job = engine.active_tab().unit_job().unwrap();
+    let page = job.run().unwrap();
+    assert!(engine.active_tab_mut().finish_unit(page));
+    let tab = engine.active_tab();
+    let tree = &tab.inspect_view.as_ref().unwrap().tree;
+    let field = tree
+        .find_by_path("subframes[0].samples.residual.partitions[127].sample[16383].values")
+        .unwrap();
+    assert_eq!(tab.selection.selected_node_id, Some(field.id));
+    assert_eq!(tab.selection.selected_bit(), Some(field.span.start));
+    assert_eq!(field.span.start.bit, 3);
+}
+
+#[test]
 fn real_aac_uses_independent_channel_sample_and_fft_axes() {
     let (mut engine, result) = aac();
     let mut ui = Audio::default();

@@ -152,14 +152,17 @@ impl<'a> Access<'a> {
     }
 
     pub fn origins(&self, bits: Range<usize>) -> Result<Vec<AudioOrigin>, AudioIssue> {
-        let parts = self
-            .session
-            .sample_ranges(self.frame)
+        let ranges = self.session.sample_ranges(self.frame);
+        if ranges
             .iter()
-            .map(|range| AudioOrigin {
-                frame_id: self.frame.id,
-                bits: range.start as u64 * 8..range.end as u64 * 8,
-            });
+            .any(|r| r.start > r.end || r.end as u64 > u64::MAX / 8)
+        {
+            return Err(AudioIssue::InvalidUnit);
+        }
+        let parts = ranges.iter().map(|range| AudioOrigin {
+            frame_id: self.frame.id,
+            bits: range.start as u64 * 8..range.end as u64 * 8,
+        });
         AudioOrigin::project(parts, bits.start as u64..bits.end as u64)
             .ok_or(AudioIssue::InvalidUnit)
     }
