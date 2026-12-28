@@ -96,7 +96,8 @@ pub struct Request {
     /// Nearest video record on the selected clock.
     #[arg(long, group = "video_target", allow_hyphen_values = true)]
     pub time: Option<Time>,
-    #[arg(long, requires = "time", value_enum)]
+    /// Clock used with --time (default pts).
+    #[arg(long, value_enum)]
     pub clock: Option<Clock>,
     #[arg(long)]
     pub track: Option<u32>,
@@ -286,6 +287,7 @@ impl From<Plane> for analyzer_playback::reconstruction::Component {
 impl Request {
     pub fn validate(&self) -> Result<(), ProbeError> {
         use Operation::*;
+        selection::validate_time_clock(self.time, self.clock)?;
         if self.picture.is_none()
             && self.record.is_none()
             && self.time.is_none()

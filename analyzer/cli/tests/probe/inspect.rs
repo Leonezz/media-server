@@ -1204,6 +1204,8 @@ fn structured_syntax_selectors_are_scoped_and_validate_before_reading() {
         &["--layer", "all", "--byte", "2"],
         &["--display", "1", "--record", "1"],
         &["--time", "1s", "--packet", "0"],
+        &["--clock", "arrival", "--packet", "0"],
+        &["--clock", "pts", "--display", "1"],
         &["--layer", "unknown"],
     ] {
         let mut args = vec!["inspect", "missing.mp4"];

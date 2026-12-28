@@ -5,6 +5,10 @@ fn audio_options_distinguish_unavailable_from_wrong_arguments() {
     let file = "../decode/tests/audio.mp4";
     probe(&["audio", "sample", file, "--record", "3"], 2);
     probe(
+        &["audio", "frame", file, "--record", "3", "--clock", "dts"],
+        2,
+    );
+    probe(
         &["audio", "frame", file, "--record", "3", "--window", "1s"],
         2,
     );

@@ -86,7 +86,8 @@ pub struct Request {
     /// Nearest timed record, e.g. 5.87s. Specify --track for multiple tracks.
     #[arg(long, conflicts_with_all=["packet","signaling","record","transport","issue","picture","display"], allow_hyphen_values=true)]
     pub time: Option<Time>,
-    #[arg(long, value_enum, requires = "time")]
+    /// Clock used with --time (default pts).
+    #[arg(long, value_enum)]
     pub clock: Option<Clock>,
     /// Outermost index is 0. Named layers include every sibling.
     #[arg(
@@ -132,6 +133,7 @@ pub struct Request {
 
 impl Request {
     pub fn validate(&self) -> Result<(), ProbeError> {
+        selection::validate_time_clock(self.time, self.clock)?;
         if self.deep && !cfg!(feature = "deep-analysis") {
             return Err(ProbeError::Unavailable(
                 "deep syntax is not built, enable the deep-analysis feature",

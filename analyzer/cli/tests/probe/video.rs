@@ -3,6 +3,27 @@ use super::*;
 #[cfg(feature = "deep-analysis")]
 mod av2;
 
+#[test]
+fn video_clocks_require_time_before_opening_the_input() {
+    for (target, clock) in [
+        ("--record", "pts"),
+        ("--frame", "dts"),
+        ("--picture", "arrival"),
+        ("--display", "pts"),
+    ] {
+        let args = [
+            "video",
+            "blocks",
+            "missing.ivf",
+            target,
+            "1",
+            "--clock",
+            clock,
+        ];
+        assert!(probe(&args, 2).is_empty());
+    }
+}
+
 #[cfg(not(feature = "deep-analysis"))]
 #[test]
 fn av2_blocks_require_a_decoder_build() {
@@ -44,6 +65,10 @@ fn av2_embedded_alpha_keeps_masks_queryable_but_only_times_colour_presentations(
         // Independent AVM 1.0.0 luma samples differ at this point in pair 2.
         let pixel = |selector, id| report(&["video", "pixel", file, selector, id, "--xy", "50,32"]);
         let colour = pixel("--display", "2");
+        let timed = report(&[
+            "video", "pixel", file, "--time", "40ms", "--clock", "pts", "--xy", "50,32",
+        ]);
+        assert_eq!(timed, colour);
         let mask = pixel("--picture", "3");
         let samples = &colour["data"]["samples"];
         assert_eq!(samples["y"], 168);

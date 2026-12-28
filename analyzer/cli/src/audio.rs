@@ -11,7 +11,7 @@ use clap::{Args, ValueEnum};
 use crate::{
     InputArgs, ProbeError,
     output::Report,
-    selection::{Clock, Page, Time},
+    selection::{self, Clock, Page, Time},
 };
 
 #[derive(Clone, Copy, Debug, ValueEnum, PartialEq, Eq)]
@@ -52,7 +52,8 @@ pub struct Request {
     /// Nearest audio access unit on the selected clock.
     #[arg(long, group = "audio_target", allow_hyphen_values = true)]
     pub time: Option<Time>,
-    #[arg(long, requires = "time", value_enum)]
+    /// Clock used with --time (default pts).
+    #[arg(long, value_enum)]
     pub clock: Option<Clock>,
     /// Zero-based channel. Defaults to all for frame and the first for measurements.
     #[arg(long)]
@@ -97,12 +98,16 @@ impl Request {
                     "wav exports all channels and has no pages",
                 ));
             }
-        } else if self.from.is_some() || self.to.is_some() || self.output.is_some() {
-            return Err(ProbeError::Usage(
-                "--from, --to and --output apply only to wav",
-            ));
-        } else if self.record.is_none() && self.time.is_none() {
-            return Err(ProbeError::Usage("select --record or --time"));
+        } else {
+            selection::validate_time_clock(self.time, self.clock)?;
+            if self.from.is_some() || self.to.is_some() || self.output.is_some() {
+                return Err(ProbeError::Usage(
+                    "--from, --to and --output apply only to wav",
+                ));
+            }
+            if self.record.is_none() && self.time.is_none() {
+                return Err(ProbeError::Usage("select --record or --time"));
+            }
         }
         if (op == Sample) != self.sample.is_some() {
             return Err(ProbeError::Usage("only audio sample requires --sample"));

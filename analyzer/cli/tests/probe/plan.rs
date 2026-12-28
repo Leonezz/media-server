@@ -70,6 +70,9 @@ fn plan_reuses_the_snapshot_and_returns_the_single_command_results_in_order() {
 fn plan_is_read_only_and_validates_all_parameters_before_opening_media() {
     for invalid in [
         json!({"command":"video.frame","output":"PRIVATE.png","record":1}),
+        json!({"command":"video.motion","display":0,"clock":"pts"}),
+        json!({"command":"audio.frame","record":0,"clock":"dts"}),
+        json!({"command":"inspect","packet":0,"clock":"arrival"}),
         json!({"command":"audio.wav","output":"PRIVATE.wav","from":"1s","to":"2s"}),
         json!({"command":"capture","url":"PRIVATE"}),
         json!({"command":"run","plan":"PRIVATE"}),

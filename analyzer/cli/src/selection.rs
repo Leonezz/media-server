@@ -129,6 +129,15 @@ impl Clock {
     }
 }
 
+/// A conflicting selector can suppress Clap's required argument check.
+/// Validate the pair before opening the recording or starting a plan.
+pub fn validate_time_clock(time: Option<Time>, clock: Option<Clock>) -> Result<(), ProbeError> {
+    if clock.is_some() && time.is_none() {
+        return Err(ProbeError::Usage("--clock requires --time"));
+    }
+    Ok(())
+}
+
 /// Resolve a point on a single media track. Never silently pick one of
 /// several tracks or substitute a different clock.
 pub fn at_time(
