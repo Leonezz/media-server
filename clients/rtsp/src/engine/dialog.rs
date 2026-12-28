@@ -17,7 +17,9 @@ use rtsp_formats::{
     consts::{methods::RtspMethod, status::RtspStatus},
     header::{
         RtspHeader,
-        transport::{TransportCast, TransportHeader, TransportMode, TransportProtocol},
+        transport::{
+            TransportCast, TransportHeader, TransportMode, TransportPorts, TransportProtocol,
+        },
     },
     response::RtspResponse,
 };
@@ -204,7 +206,7 @@ impl RtspClientEngine {
             });
             // Offer both ports. A peer that ignores RTCP-mux can still
             // accept ordinary unicast without another SETUP transaction.
-            transport.client_port = Some((offer.rtp.port(), offer.rtcp.port()));
+            transport.client_port = Some(TransportPorts::Pair(offer.rtp.port(), offer.rtcp.port()));
             transport.rtcp_mux = offer.rtcp_mux;
         } else {
             let rtp_ch = (track_index as u8).saturating_mul(2);

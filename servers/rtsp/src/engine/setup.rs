@@ -11,7 +11,7 @@ use rtsp_formats::{
     consts::status::RtspStatus,
     header::{
         RtspHeader,
-        transport::{TransportCast, TransportHeader, TransportMode},
+        transport::{TransportCast, TransportHeader, TransportMode, TransportPorts},
     },
     request::RtspRequest,
     response::RtspResponse,
@@ -173,7 +173,10 @@ impl RtspServerEngine {
             ));
         }
         let client_ports = if !is_tcp && !is_multicast {
-            let Some(ports) = transport.client_port else {
+            let Some(ports) = transport
+                .client_port
+                .and_then(|ports| transport.unicast_ports(ports, request.version()).ok())
+            else {
                 return Err(RtspServerError::SetupRejected(
                     RtspStatus::UnsupportedTransport,
                 ));
@@ -405,8 +408,8 @@ impl<'a> RtspSetupPlan<'a> {
                     "UDP sockets do not match the RTCP-mux agreement".to_owned(),
                 ));
             }
-            server_transport.client_port = self.client_ports;
-            server_transport.server_port = Some(ports);
+            server_transport.client_port = self.client_ports.map(TransportPorts::selected);
+            server_transport.server_port = Some(TransportPorts::selected(ports));
             server_transport.interleaved = None;
         }
 

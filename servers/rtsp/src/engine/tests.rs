@@ -45,6 +45,48 @@ fn encode_client_msg(msg: RtspMessage) -> BytesMut {
 }
 
 #[test]
+fn udp_setup_resolves_single_ports_only_for_rtsp_1_and_never_overwrites_a_pair() {
+    let base = "rtsp://127.0.0.1/live/test";
+    let mut engine = RtspServerEngine::new(ClockAnchor::now());
+    engine
+        .set_presentation(
+            VP8_ANNOUNCE_SDP.parse().unwrap(),
+            base.parse().unwrap(),
+            RtspDirection::Play,
+        )
+        .unwrap();
+    let setup = |version, value: &str| {
+        RtspRequest::builder(
+            RtspMethod::Setup,
+            format!("{base}/streamid=0").parse::<url::Url>().unwrap(),
+        )
+        .version(version)
+        .header(RtspHeader::CSeq, "1")
+        .unwrap()
+        .header(RtspHeader::Transport, format!("RTP/AVP;unicast;{value}"))
+        .unwrap()
+        .build()
+        .unwrap()
+    };
+    for (version, value) in [
+        (RtspVersion::V2, "client_port=5000"),
+        (RtspVersion::V1, "client_port=5000-5000"),
+        (RtspVersion::V1, "client_port=5000-5000;client_port=5000"),
+    ] {
+        assert!(matches!(
+            engine.prepare_setup(&setup(version, value)),
+            Err(crate::errors::RtspServerError::SetupRejected(
+                RtspStatus::UnsupportedTransport
+            ))
+        ));
+    }
+    let plan = engine
+        .prepare_setup(&setup(RtspVersion::V1, "client_port=5000"))
+        .unwrap();
+    assert_eq!(plan.client_ports(), Some((5000, 5001)));
+}
+
+#[test]
 fn setup_and_aggregate_match_explicit_and_implicit_default_ports() {
     for (scheme, port) in [("rtsp", 554), ("rtsps", 322)] {
         let base = format!("{scheme}://cam/live/test");
@@ -382,7 +424,12 @@ fn udp_player_track(t0: Instant, kind: &str, encoding: &str) -> RtspServerEngine
         )
         .unwrap()
         .commit();
-    assert_eq!(commit.server_transport.server_port, Some((60000, 60001)));
+    assert_eq!(
+        commit.server_transport.server_port,
+        Some(rtsp_formats::header::transport::TransportPorts::Pair(
+            60000, 60001
+        ))
+    );
     engine.feed_inbound(
         b"PLAY rtsp://127.0.0.1:8554/live/play RTSP/1.0\r\nCSeq: 3\r\nSession: play-sess\r\n\r\n",
     );

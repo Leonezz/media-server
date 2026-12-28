@@ -87,7 +87,12 @@ fn staged_udp_play(now: Instant, mux: bool) -> RtspClientEngine {
     };
     let offer = setup.headers().transport().unwrap();
     assert_eq!(offer.rtcp_mux, mux);
-    assert_eq!(offer.client_port, Some((5000, 5001)));
+    assert_eq!(
+        offer.client_port,
+        Some(rtsp_formats::header::transport::TransportPorts::Pair(
+            5000, 5001
+        ))
+    );
     engine
 }
 
@@ -191,7 +196,12 @@ fn mux_rejection_reuses_pair_once_and_never_implicitly_switches_to_tcp() {
             };
             let offer = retry.headers().transport().unwrap();
             assert!(!offer.rtcp_mux);
-            assert_eq!(offer.client_port, Some((5000, 5001)));
+            assert_eq!(
+                offer.client_port,
+                Some(rtsp_formats::header::transport::TransportPorts::Pair(
+                    5000, 5001
+                ))
+            );
         }
         let (seq, ports) = if rejected {
             (2, "client_port=5000-5001;server_port=6000-6001")
@@ -219,6 +229,10 @@ fn mux_rejection_reuses_pair_once_and_never_implicitly_switches_to_tcp() {
         ),
         (true, "RTP/AVP;unicast;RTCP-mux;server_port=6000-6001"),
         (true, "RTP/AVP;unicast;server_port=6000-6000"),
+        (
+            true,
+            "RTP/AVP;unicast;server_port=6000-6000;server_port=6000",
+        ),
         (true, "RTP/AVP;unicast;server_port=6001"),
         (true, "RTP/AVP;unicast;RTCP-mux;server_port=0"),
     ] {
@@ -231,6 +245,17 @@ fn mux_rejection_reuses_pair_once_and_never_implicitly_switches_to_tcp() {
         assert!(engine.track_reports().is_empty());
         assert!(!engine.has_pending_udp());
     }
+}
+
+#[test]
+fn rtsp_2_setup_response_cannot_infer_a_legacy_companion_port() {
+    let now = Instant::now();
+    let mut engine = staged_udp_play(now, false);
+    let mut tap = MemoryTap::new();
+    engine.feed_inbound(now,b"RTSP/2.0 200 OK\r\nCSeq: 1\r\nSession: opaque\r\nTransport: RTP/AVP;unicast;server_port=6000\r\n\r\n");
+    assert!(engine.step(now, &mut tap).is_err());
+    assert!(engine.track_reports().is_empty());
+    assert!(!engine.has_pending_udp());
 }
 
 #[test]

@@ -1,6 +1,7 @@
 //! Shared RTSP dialog driver. A UDP fallback creates a fresh connection and
 //! fresh transport state while keeping the same sink, control channel and tap.
 use std::{
+    collections::VecDeque,
     future::ready,
     net::SocketAddr,
     time::{Duration, Instant},
@@ -68,7 +69,10 @@ pub(super) trait Media: Send {
     fn require_video_keyframe(&mut self) {}
     fn on_video_source_changed(&mut self) {}
     fn request_keyframe(&mut self) {}
-    fn finish(&mut self) -> impl Future<Output = ClientUtilsResult<()>> + Send {
+    fn finish(
+        &mut self,
+        _prefix: VecDeque<SequencedMediaFrame>,
+    ) -> impl Future<Output = ClientUtilsResult<()>> + Send {
         ready(Ok(()))
     }
 }
@@ -105,8 +109,8 @@ impl<S: FrameSink, T: WireTap> Media for DeliveryDriver<S, T> {
             DeliveryProgress::RequestKeyframe => MediaProgress::Keyframe,
         })
     }
-    async fn finish(&mut self) -> ClientUtilsResult<()> {
-        self.drain(false).await
+    async fn finish(&mut self, prefix: VecDeque<SequencedMediaFrame>) -> ClientUtilsResult<()> {
+        self.drain_with_prefix(false, prefix).await
     }
 }
 
@@ -173,14 +177,7 @@ impl<T: WireTap> RtspClient<T> {
                 let exit =
                     Box::pin(session.drive(&self.config, &mut self.tap, &mut media, &mut controls))
                         .await;
-                let udp_silent = self.config.engine.transport
-                    == RtspTransportPreference::UdpUnicast
-                    && session.engine.play_started_at().is_some()
-                    && !session.engine.has_accepted_rtp();
                 let exit = match exit {
-                    Ok(Exit::Complete) if udp_silent => {
-                        return Err(session.no_udp_rtp(None));
-                    }
                     Ok(exit) => exit,
                     Err(error) => {
                         if session.can_teardown_on_error(&error) {
@@ -193,7 +190,7 @@ impl<T: WireTap> RtspClient<T> {
                             ))
                             .await;
                         }
-                        if udp_silent
+                        if session.silent_forced_udp(&self.config)
                             && matches!(
                                 error,
                                 RtspClientError::ReadIdleTimeout(_)
@@ -373,6 +370,12 @@ impl<S: AsyncRead + AsyncWrite + Unpin> Session<S> {
         }
     }
 
+    fn silent_forced_udp(&self, config: &RtspClientConfig) -> bool {
+        config.engine.transport == RtspTransportPreference::UdpUnicast
+            && self.engine.play_started_at().is_some()
+            && !self.engine.has_accepted_rtp()
+    }
+
     fn fallback_deadline(&self, config: &RtspClientConfig) -> Option<Instant> {
         if config.engine.transport == RtspTransportPreference::UdpWithTcpFallback
             && self.engine.is_using_udp()
@@ -402,8 +405,34 @@ impl<S: AsyncRead + AsyncWrite + Unpin> Session<S> {
         let exit = match input {
             Ok(DriveBreak::Cancelled) => return Err(ClientUtilsError::Cancelled.into()),
             Ok(DriveBreak::InputEnded) | Err(_) if !publishing => {
-                let drained = config.session.until_stopped(controls, media.finish()).await;
-                settle_delivery("rtsp.drain", input.map(drop), drained)?;
+                let mut prefix = match &input {
+                    // These failures already identify the end of the ordered
+                    // prefix. Do not readmit frames after a gap or rejected offer.
+                    Err(
+                        RtspClientError::RtpFormat(
+                            rtp_formats::errors::RtpError::IncompleteAccessUnit(_),
+                        )
+                        | RtspClientError::ClientUtils(
+                            ClientUtilsError::Delivery(_) | ClientUtilsError::Cancelled,
+                        ),
+                    )
+                    | Ok(_) => VecDeque::new(),
+                    Err(_) => self.engine.take_playout_prefix(),
+                };
+                if let Some(pending) = self.pending.take() {
+                    prefix.push_front(pending);
+                }
+                let drained = config
+                    .session
+                    .until_stopped(controls, media.finish(prefix))
+                    .await;
+                // An explicit Stop or a closed consumer says nothing about UDP
+                // reachability. Diagnose silence only at peer EOF or timeout.
+                if settle_delivery("rtsp.drain", input.map(drop), drained)?.is_some()
+                    && self.silent_forced_udp(config)
+                {
+                    return Err(self.no_udp_rtp(None));
+                }
                 return Ok(Exit::Complete);
             }
             Err(error) => return Err(error),

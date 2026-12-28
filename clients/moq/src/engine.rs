@@ -1480,7 +1480,7 @@ impl<T: WireTap> MoqClientEngine<T> {
                     error: Arc::new(ObjectFailure::LateGroup {
                         alias,
                         group: location.group,
-                        subgroup: subgroup.unwrap_or(SubgroupId(0)),
+                        subgroup,
                         object: location.object,
                         newer: GroupId(*newer),
                     }),

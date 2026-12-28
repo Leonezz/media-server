@@ -275,10 +275,16 @@ fn late_subscription_objects_are_visible_live_drops_and_ordered_failures() {
     let error = Arc::new(ObjectFailure::LateGroup {
         alias: TrackAlias(2),
         group: GroupId(5),
-        subgroup: SubgroupId(0),
+        subgroup: Some(SubgroupId(0)),
         object: ObjectId(8),
         newer: GroupId(7),
     });
+    let reason = yams_diagnostics::Diagnostic::diagnostic(error.as_ref()).unwrap();
+    assert!(!reason.fields().iter().any(|f| f.key == "datagram"));
+    assert!(reason.fields().contains(&yams_diagnostics::Field {
+        key: "subgroup",
+        value: 0u64.into()
+    }));
     let mut dropped = FailureCount::default();
     let result = handle_rejected_object(&DeliveryPolicy::ordered(), error.clone(), &mut dropped);
     assert!(matches!(result, Err(MoqClientError::Object(e)) if Arc::ptr_eq(&error, &e)));

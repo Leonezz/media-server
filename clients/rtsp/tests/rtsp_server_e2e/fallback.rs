@@ -90,7 +90,10 @@ async fn serve_tracks(listener: &TcpListener, mode: Tracks) {
                     .unwrap()
             }
             RtspMethod::Setup if req.uri().unwrap().path().ends_with("streamid=0") => {
-                let (rtp, rtcp) = req.headers().transport().unwrap().client_port.unwrap();
+                let transport = req.headers().transport().unwrap();
+                let (rtp, rtcp) = transport
+                    .unicast_ports(transport.client_port.unwrap(), req.version())
+                    .unwrap();
                 assert!(
                     video_port.replace(rtp).is_none(),
                     "video track was renegotiated"
@@ -305,13 +308,24 @@ async fn silent_mixed_transport_retries_both_tracks_over_tcp_before_delivery() {
 /// The UDP peer waits for a compound receiver report on the negotiated
 /// media port. It then supplies RTCP and an RTP packet with an unrelated PT.
 /// A retry, if requested, is a fresh TCP control and media connection.
-async fn serve_filtered_audio(listener: TcpListener, retry: bool) {
+enum FilteredExit {
+    ReadTimeout,
+    Stop,
+    Retry,
+}
+
+async fn serve_filtered_audio(listener: TcpListener, exit: FilteredExit) {
     use rtp_formats::rtcp::{RtcpPacket, compound_packet::RtcpCompoundPacket};
     use wire_codec::WireDecode;
 
     const SDP: &str = "v=0\r\no=- 1 1 IN IP4 127.0.0.1\r\ns=filtered\r\nt=0 0\r\n\
         a=control:*\r\nm=audio 0 RTP/AVP 111\r\na=rtpmap:111 opus/48000/2\r\na=rtcp-mux\r\na=control:audio\r\n";
-    for tcp_mode in [false, true].into_iter().take(if retry { 2 } else { 1 }) {
+    let attempts = if matches!(exit, FilteredExit::Retry) {
+        2
+    } else {
+        1
+    };
+    for tcp_mode in [false, true].into_iter().take(attempts) {
         let udp = UdpSocket::bind("127.0.0.1:0").await.unwrap();
         let (tcp, _) = listener.accept().await.unwrap();
         let mut dialog = Framed::new(tcp, RtspMessageFramed::default());
@@ -345,7 +359,9 @@ async fn serve_filtered_audio(listener: TcpListener, retry: bool) {
                         "RTP/AVP/TCP;unicast;interleaved=0-1".to_owned()
                     } else {
                         assert!(offer.rtcp_mux);
-                        let (rtp, rtcp) = offer.client_port.unwrap();
+                        let (rtp, rtcp) = offer
+                            .unicast_ports(offer.client_port.unwrap(), request.version())
+                            .unwrap();
                         assert_ne!(rtp, rtcp);
                         client_port = Some(rtp);
                         format!(
@@ -381,6 +397,7 @@ async fn serve_filtered_audio(listener: TcpListener, retry: bool) {
                         ]
                     ));
                 }
+                RtspMethod::Play if matches!(exit, FilteredExit::Stop) => {}
                 RtspMethod::Play => {
                     let mut audio =
                         vec![0x80, 0xef, 0, 1, 0, 0, 0, 0, 1, 2, 3, 4, 0xf8, 0xff, 0xfe];
@@ -399,7 +416,7 @@ async fn serve_filtered_audio(listener: TcpListener, retry: bool) {
                         udp.send_to(&rr, dst).await.unwrap();
                         audio[1] = 0xee; // PT 110 rather than the offered 111.
                         udp.send_to(&audio, dst).await.unwrap();
-                        if !retry {
+                        if matches!(exit, FilteredExit::ReadTimeout) {
                             // A read-idle timeout treats the control connection
                             // as unresponsive; the driver deliberately skips
                             // TEARDOWN only on this branch.
@@ -416,6 +433,61 @@ async fn serve_filtered_audio(listener: TcpListener, retry: bool) {
 }
 
 #[tokio::test]
+async fn forced_udp_stop_before_first_accepted_rtp_is_graceful() {
+    use client_utils::tap::{TapDir, TapEvent, TapSignalingEvent, WireTap};
+
+    struct StopOnPlay {
+        stop: mpsc::Sender<ClientControl>,
+        awaiting_play: bool,
+    }
+
+    impl WireTap for StopOnPlay {
+        const ENABLED: bool = true;
+
+        fn on_event(&mut self, _: std::time::Instant, event: TapEvent) {
+            let TapEvent::Signaling(TapSignalingEvent::RtspControl {
+                direction,
+                raw_bytes,
+                ..
+            }) = event
+            else {
+                return;
+            };
+            match direction {
+                TapDir::Tx => self.awaiting_play = raw_bytes.starts_with(b"PLAY "),
+                TapDir::Rx if self.awaiting_play => {
+                    self.stop.try_send(ClientControl::Stop).unwrap()
+                }
+                _ => {}
+            }
+        }
+    }
+
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let url = format!("rtsp://{}/live/filtered", listener.local_addr().unwrap());
+    let server = tokio::spawn(serve_filtered_audio(listener, FilteredExit::Stop));
+    let config = RtspClientConfig {
+        engine: RtspClientEngineConfig {
+            transport: RtspTransportPreference::UdpUnicast,
+            ..Default::default()
+        },
+        ..Default::default()
+    };
+    let (stop, control) = mpsc::channel(1);
+    let client = RtspClient::new(config).with_tap(StopOnPlay {
+        stop,
+        awaiting_play: false,
+    });
+    let (_rx, player) = start_player(&url, client, Some(control));
+    let report = finish(player).await;
+    assert!(report.play_started_ms.is_some());
+    assert!(report.udp_fallback.is_none());
+    assert_eq!(report.tracks[0].progress.rtp_packets_accepted, 0);
+    assert_eq!(report.tracks[0].progress.rtp_packets_received, 0);
+    server.await.unwrap();
+}
+
+#[tokio::test]
 async fn forced_udp_reports_failed_ingress_and_explicit_fallback_retains_the_attempt() {
     use rtsp_client::errors::RtspClientError;
     for retry in [false, true] {
@@ -424,7 +496,12 @@ async fn forced_udp_reports_failed_ingress_and_explicit_fallback_retains_the_att
             "rtsp://{}/live/filtered?token=PRIVATE",
             listener.local_addr().unwrap()
         );
-        let server = tokio::spawn(serve_filtered_audio(listener, retry));
+        let exit = if retry {
+            FilteredExit::Retry
+        } else {
+            FilteredExit::ReadTimeout
+        };
+        let server = tokio::spawn(serve_filtered_audio(listener, exit));
         let config = RtspClientConfig {
             engine: RtspClientEngineConfig {
                 transport: if retry {

@@ -326,10 +326,33 @@ async fn test_sans_io_moq_client_engine_in_memory_dual_underlay_and_wire_tap() {
                 newer_group: GroupId(9),
             })
         );
-        assert!(events.iter().any(|event| matches!(event,
-            MoqClientEngineEvent::ObjectRejected { error, needs_video_keyframe: false }
-            if matches!(error.as_ref(), ObjectFailure::LateGroup { group: GroupId(7), newer: GroupId(9), .. })
-        )));
+        let error = events
+            .iter()
+            .find_map(|event| match event {
+                MoqClientEngineEvent::ObjectRejected {
+                    error,
+                    needs_video_keyframe: false,
+                } if matches!(
+                    error.as_ref(),
+                    ObjectFailure::LateGroup {
+                        group: GroupId(7),
+                        subgroup: None,
+                        newer: GroupId(9),
+                        ..
+                    }
+                ) =>
+                {
+                    Some(error)
+                }
+                _ => None,
+            })
+            .expect("late group on a datagram");
+        let reason = yams_diagnostics::Diagnostic::diagnostic(error.as_ref()).unwrap();
+        assert!(!reason.fields().iter().any(|field| field.key == "subgroup"));
+        assert!(reason.fields().contains(&yams_diagnostics::Field {
+            key: "datagram",
+            value: true.into(),
+        }));
         assert!(
             cli.request_fill(
                 now,

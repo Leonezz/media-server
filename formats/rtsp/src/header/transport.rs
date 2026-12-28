@@ -2,7 +2,7 @@ use std::{fmt, str::FromStr};
 
 use num::Integer;
 
-use crate::errors::RtspMessageError;
+use crate::{consts::version::RtspVersion, errors::RtspMessageError};
 
 #[derive(Clone, Copy)]
 pub enum TransportProtocol {
@@ -203,6 +203,62 @@ impl fmt::Debug for Connection {
     }
 }
 
+/// RFC 2326 §12.39. A single port and an explicit equal pair have
+/// different semantics. Only SETUP knows the version and mux agreement.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TransportPorts {
+    Single(u16),
+    Pair(u16, u16),
+}
+
+impl wire_codec::InspectLabel for TransportPorts {}
+
+impl TransportPorts {
+    fn parse(raw: &str, field: &'static str) -> Result<Self, RtspMessageError> {
+        let parse = |s: &str| {
+            s.parse()
+                .map_err(|source| RtspMessageError::InvalidInteger { field, source })
+        };
+        match raw.split_once('-') {
+            Some((first, second)) => Ok(Self::Pair(parse(first)?, parse(second)?)),
+            None => Ok(Self::Single(parse(raw)?)),
+        }
+    }
+
+    /// Encode the ports actually bound after negotiation.
+    pub fn selected((rtp, rtcp): (u16, u16)) -> Self {
+        if rtp == rtcp {
+            Self::Single(rtp)
+        } else {
+            Self::Pair(rtp, rtcp)
+        }
+    }
+
+    pub fn rtp(self) -> u16 {
+        match self {
+            Self::Single(rtp) | Self::Pair(rtp, _) => rtp,
+        }
+    }
+
+    /// Explicit control port or the RTP port selected by RTCP-mux.
+    pub fn rtcp(self, mux: bool) -> Option<u16> {
+        match self {
+            Self::Single(rtp) if mux => Some(rtp),
+            Self::Single(_) => None,
+            Self::Pair(_, rtcp) => Some(rtcp),
+        }
+    }
+}
+
+impl fmt::Display for TransportPorts {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Single(port) => write!(f, "{port}"),
+            Self::Pair(rtp, rtcp) => write!(f, "{rtp}-{rtcp}"),
+        }
+    }
+}
+
 /// RTSP `Transport` header supporting both RTSP 1.0 and RTSP 2.0 parameters.
 #[derive(Debug, Default, Clone, wire_codec::WireSchema)]
 #[wire(
@@ -211,7 +267,14 @@ impl fmt::Debug for Connection {
     syntax = "18.54",
     reference(spec = media_standards::RFC2326, clause = "12.39", role = syntax)
 )]
+#[wire_opaque(
+    extension,
+    doc = "Unrecognized transport parameter. Its value is not exposed to diagnostics."
+)]
 pub struct TransportHeader {
+    /// Unknown parameters retain their wire ranges and preclude implicit port selection.
+    #[wire(skip)]
+    pub extensions: Vec<std::ops::Range<usize>>,
     /// Transport protocol, profile, and lower-layer transport (e.g. RTP/AVP/UDP or RTP/AVP/TCP).
     pub profile: Option<TransportProtocol>,
     /// Delivery transmission mode (`unicast` or `multicast`).
@@ -286,7 +349,7 @@ pub struct TransportHeader {
         syntax = "12.39",
         note = "RTSP 1.0 parameter; replaced by dest_addr/src_addr in RTSP 2.0."
     )]
-    pub client_port: Option<(u16, u16)>,
+    pub client_port: Option<TransportPorts>,
     /// Server unicast RTP/RTCP port or port range.
     #[wire(
         direct_only,
@@ -294,7 +357,7 @@ pub struct TransportHeader {
         syntax = "12.39",
         note = "RTSP 1.0 parameter; replaced by src_addr/dest_addr in RTSP 2.0."
     )]
-    pub server_port: Option<(u16, u16)>,
+    pub server_port: Option<TransportPorts>,
     /// Multicast RTP/RTCP port or port range.
     #[wire(
         direct_only,
@@ -395,12 +458,8 @@ impl fmt::Display for TransportHeader {
             ("client_port", self.client_port),
             ("server_port", self.server_port),
         ] {
-            if let Some((rtp, rtcp)) = ports {
-                result.push(if self.rtcp_mux && rtp == rtcp {
-                    format!("{key}={rtp}")
-                } else {
-                    format!("{key}={rtp}-{rtcp}")
-                });
+            if let Some(ports) = ports {
+                result.push(format!("{key}={ports}"));
             }
         }
         if let Some(port) = &self.port {
@@ -430,9 +489,7 @@ impl wire_codec::TextInspect for TransportHeader {
     fn decode_text<'a, C: wire_codec::TextCursor<'a>>(cursor: &mut C) -> Result<Self, Self::Error> {
         let f = &Self::F;
         let mut result = Self::default();
-        let (mut single_client, mut single_server, mut has_extension) = (false, false, false);
-        let params: Vec<&str> = cursor.remaining_str().split(';').collect();
-        for param in params {
+        for param in cursor.remaining_str().split(';') {
             let param = param.trim();
             if param.is_empty() {
                 continue;
@@ -615,8 +672,13 @@ impl wire_codec::TextInspect for TransportHeader {
                     result.append =
                         cursor.try_map_str(f.append, k, |_| Ok::<_, RtspMessageError>(true))?;
                 }
-                "port" => {
+                key if key.eq_ignore_ascii_case("port") => {
                     cursor.try_map_str(f.port, v, |raw| {
+                        if result.port.is_some() {
+                            return Err(RtspMessageError::InvalidRtspMessageFormat(
+                                "duplicate transport port",
+                            ));
+                        }
                         result.port = Some(parse_number_range::<u16>(raw).map_err(|err| {
                             RtspMessageError::InvalidInteger {
                                 field: "transport.port",
@@ -626,63 +688,40 @@ impl wire_codec::TextInspect for TransportHeader {
                         Ok::<_, RtspMessageError>(())
                     })?;
                 }
-                "client_port" => {
-                    cursor.try_map_str(f.client_port, v, |raw| {
-                        single_client = !raw.contains('-');
-                        result.client_port =
-                            Some(parse_number_range::<u16>(raw).map_err(|err| {
-                                RtspMessageError::InvalidInteger {
-                                    field: "transport.client_port",
-                                    source: err,
-                                }
-                            })?);
-                        Ok::<_, RtspMessageError>(())
-                    })?;
-                }
-                "server_port" => {
-                    cursor.try_map_str(f.server_port, v, |raw| {
-                        single_server = !raw.contains('-');
-                        result.server_port =
-                            Some(parse_number_range::<u16>(raw).map_err(|err| {
-                                RtspMessageError::InvalidInteger {
-                                    field: "transport.server_port",
-                                    source: err,
-                                }
-                            })?);
-                        Ok::<_, RtspMessageError>(())
-                    })?;
-                }
-                _ => has_extension = true,
-            }
-        }
-
-        // RFC 2326 §12.39 permits a single number for a unicast RTP/RTCP
-        // pair. Apply the conventional RFC 3550 §11 assignment only to a
-        // plain UDP offer/answer. A bare odd number would require changing
-        // the advertised RTP port, so leave it ambiguous for SETUP to reject.
-        // An explicit N-N is never shorthand for N-(N+1).
-        if !has_extension
-            && matches!(result.profile, Some(TransportProtocol::RtpAvpUdp))
-            && matches!(result.cast, Some(TransportCast::Unicast))
-            && !result.rtcp_mux
-            && result.interleaved.is_none()
-            && result.port.is_none()
-            && result.dest_addr.is_empty()
-            && result.src_addr.is_empty()
-            && result.setup.is_none()
-            && result.connection.is_none()
-            && result.mikey.is_none()
-        {
-            for (single, ports) in [
-                (single_client, &mut result.client_port),
-                (single_server, &mut result.server_port),
-            ] {
-                if single
-                    && let Some((rtp, rtcp)) = ports
-                    && *rtp != 0
-                    && (*rtp).is_multiple_of(2)
+                key if key.eq_ignore_ascii_case("client_port")
+                    || key.eq_ignore_ascii_case("server_port") =>
                 {
-                    *rtcp = *rtp + 1;
+                    let (slot, spec, field) = if key.eq_ignore_ascii_case("client_port") {
+                        (
+                            &mut result.client_port,
+                            f.client_port,
+                            "transport.client_port",
+                        )
+                    } else {
+                        (
+                            &mut result.server_port,
+                            f.server_port,
+                            "transport.server_port",
+                        )
+                    };
+                    *slot = Some(cursor.try_map_str(spec, v, |raw| {
+                        if slot.is_some() {
+                            return Err(RtspMessageError::InvalidRtspMessageFormat(
+                                "duplicate unicast port parameter",
+                            ));
+                        }
+                        TransportPorts::parse(raw, field)
+                    })?);
+                }
+                _ => {
+                    let start = cursor
+                        .byte_offset_of(param)
+                        .expect("parameter belongs to Transport");
+                    let index = result.extensions.len() as u32;
+                    cursor.try_map_redacted_str_indexed(f.extension, index, param, |_| {
+                        Ok::<_, RtspMessageError>(())
+                    })?;
+                    result.extensions.push(start..start + param.len());
                 }
             }
         }
@@ -698,6 +737,39 @@ impl FromStr for TransportHeader {
 }
 
 impl TransportHeader {
+    /// RFC 2326 §12.39 and RFC 3550 §11. Only plain RTSP 1.0 unicast can
+    /// infer the odd companion of an even RTP port. Resolve after reading
+    /// every parameter so the position of RTCP-mux cannot affect the result.
+    pub fn unicast_ports(
+        &self,
+        ports: TransportPorts,
+        version: &RtspVersion,
+    ) -> Result<(u16, u16), RtspMessageError> {
+        let rtp = ports.rtp();
+        if let Some(rtcp) = ports.rtcp(self.rtcp_mux) {
+            return Ok((rtp, rtcp));
+        }
+        if matches!(version, RtspVersion::V1)
+            && rtp != 0
+            && rtp.is_multiple_of(2)
+            && self.extensions.is_empty()
+            && matches!(self.profile, Some(TransportProtocol::RtpAvpUdp))
+            && matches!(self.cast, Some(TransportCast::Unicast))
+            && self.interleaved.is_none()
+            && self.port.is_none()
+            && self.dest_addr.is_empty()
+            && self.src_addr.is_empty()
+            && self.setup.is_none()
+            && self.connection.is_none()
+            && self.mikey.is_none()
+        {
+            return Ok((rtp, rtp + 1));
+        }
+        Err(RtspMessageError::InvalidRtspMessageFormat(
+            "missing unicast RTCP port",
+        ))
+    }
+
     /// Parse and verify that `destination=` is an IP multicast address when present.
     pub fn multicast_destination_ip(&self) -> Result<Option<std::net::IpAddr>, RtspMessageError> {
         let Some(raw) = self.destination.as_deref() else {
@@ -763,23 +835,69 @@ mod tests {
             wire.parse::<TransportHeader>().unwrap(),
             TransportHeader::inspect_text(wire).parsed.unwrap(),
         ] {
-            assert_eq!(parsed.client_port, Some((5000, 5001)));
-            assert_eq!(parsed.server_port, Some((65534, 65535)));
-            assert!(!parsed.rtcp_mux);
+            assert_eq!(parsed.client_port, Some(TransportPorts::Single(5000)));
+            assert_eq!(parsed.server_port, Some(TransportPorts::Single(65534)));
+            assert!(
+                parsed
+                    .to_string()
+                    .ends_with("client_port=5000;server_port=65534")
+            );
+            for (given, expected) in [
+                (parsed.client_port, (5000, 5001)),
+                (parsed.server_port, (65534, 65535)),
+            ] {
+                let ports = given.unwrap();
+                assert_eq!(
+                    parsed.unicast_ports(ports, &RtspVersion::V1).unwrap(),
+                    expected
+                );
+                assert!(parsed.unicast_ports(ports, &RtspVersion::V2).is_err());
+            }
         }
+        let explicit: TransportHeader = "RTP/AVP;unicast;client_port=5000-5000".parse().unwrap();
+        assert_eq!(explicit.client_port, Some(TransportPorts::Pair(5000, 5000)));
+        assert!(explicit.to_string().ends_with("client_port=5000-5000"));
         for wire in [
-            "RTP/AVP;unicast;client_port=5000-5000",
-            "RTP/AVP;unicast;client_port=5000;RTCP-mux",
             "RTP/AVP;multicast;client_port=5000;port=5000",
             "RTP/AVP/TCP;unicast;client_port=5000",
             "RTP/AVP;unicast;client_port=5000;ICE-ufrag=info",
             "RTP/AVP;unicast;client_port=5000;dest_addr=192.0.2.1:5000",
+            "RTP/AVP;unicast;client_port=65535",
+            "RTP/AVP;unicast;client_port=0",
         ] {
             let parsed = wire.parse::<TransportHeader>().unwrap();
-            assert_eq!(parsed.client_port, Some((5000, 5000)), "{wire}");
+            assert!(
+                parsed
+                    .unicast_ports(parsed.client_port.unwrap(), &RtspVersion::V1)
+                    .is_err(),
+                "{wire}"
+            );
         }
-        let odd: TransportHeader = "RTP/AVP;unicast;server_port=65535".parse().unwrap();
-        assert_eq!(odd.server_port, Some((65535, 65535)));
+    }
+
+    #[test]
+    fn duplicates_reject_the_second_parameter_at_its_own_offset() {
+        use wire_codec::{BitHit, NodeStatus, TextInspect};
+        for field in ["client_port", "server_port", "port"] {
+            let raw = format!(
+                "RTP/AVP;unicast;{field}=5000-5000;{}=5000",
+                field.to_ascii_uppercase()
+            );
+            let err = raw.parse::<TransportHeader>().unwrap_err();
+            let report = TransportHeader::inspect_text(&raw);
+            assert_eq!(err.to_string(), report.parsed.unwrap_err().to_string());
+            let [diagnostic] = report.tree.diagnostics.as_slice() else {
+                panic!("one bad port")
+            };
+            let node = report.tree.get(diagnostic.node_id).unwrap();
+            assert_eq!(node.name(), field);
+            assert_eq!(node.status, NodeStatus::Invalid);
+            assert_eq!(node.span.byte_range(), raw.len() - 4..raw.len());
+            assert_eq!(
+                report.tree.node_at_bit(node.span.start),
+                BitHit::Node(node.id)
+            );
+        }
     }
 
     #[test]
@@ -790,8 +908,14 @@ mod tests {
         let report = TransportHeader::inspect_text(wire);
         assert!(report.parsed.unwrap().rtcp_mux);
         assert!(report.tree.find_by_path("rtcp_mux").is_some());
-        assert_eq!(parsed.client_port, Some((5000, 5000)));
-        assert_eq!(parsed.server_port, Some((6000, 6000)));
+        assert_eq!(parsed.client_port, Some(TransportPorts::Single(5000)));
+        assert_eq!(parsed.server_port, Some(TransportPorts::Single(6000)));
+        assert_eq!(
+            parsed
+                .unicast_ports(parsed.client_port.unwrap(), &RtspVersion::V1)
+                .unwrap(),
+            (5000, 5000)
+        );
         assert!(
             parsed
                 .to_string()

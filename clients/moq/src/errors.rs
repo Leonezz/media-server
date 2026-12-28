@@ -94,7 +94,8 @@ pub enum ObjectFailure {
     LateGroup {
         alias: TrackAlias,
         group: GroupId,
-        subgroup: SubgroupId,
+        /// DATAGRAM objects have no subgroup, including subgroup zero.
+        subgroup: Option<SubgroupId>,
         object: ObjectId,
         newer: GroupId,
     },
@@ -113,14 +114,19 @@ impl Diagnostic for ObjectFailure {
                 subgroup,
                 object,
                 newer,
-            } => Some(reason!(
-                "moq.late_group",
-                alias = alias.0,
-                group = group.0,
-                subgroup = subgroup.0,
-                object = object.0,
-                newer_group = newer.0
-            )),
+            } => {
+                let reason = reason!(
+                    "moq.late_group",
+                    alias = alias.0,
+                    group = group.0,
+                    object = object.0,
+                    newer_group = newer.0
+                );
+                Some(match subgroup {
+                    Some(id) => reason.field("subgroup", id.0),
+                    None => reason.field("datagram", true),
+                })
+            }
             Self::NoLargestObject => Some(reason!("moq.fetch_no_largest_object")),
             Self::ObjectGap { group, object } => {
                 Some(reason!("moq.object_gap", group = *group, object = *object))

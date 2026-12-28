@@ -656,11 +656,13 @@ impl RtspClientEngine {
                     RtspClientError::Protocol("SETUP response has no bound UDP ports".to_owned())
                 })?;
             let mux = server_th.rtcp_mux;
+            let resolve = |ports| server_th.unicast_ports(ports, response.version());
+            let client_ports = server_th.client_port.map(resolve).transpose()?;
             if (mux
                 && (!offer.rtcp_mux
                     || !server_th.src_addr.is_empty()
                     || !server_th.dest_addr.is_empty()))
-                || server_th.client_port.is_some_and(|(rtp, rtcp)| {
+                || client_ports.is_some_and(|(rtp, rtcp)| {
                     rtp != offer.rtp.port() || (rtcp != offer.rtcp.port() && !(mux && rtcp == rtp))
                 })
             {
@@ -668,11 +670,16 @@ impl RtspClientEngine {
                     "SETUP response does not match the offered UDP ports or RTCP-mux".to_owned(),
                 ));
             }
-            let (srv_rtp_port, srv_rtcp_port) = server_th.server_port.ok_or_else(|| {
-                RtspClientError::Protocol(
-                    "UDP SETUP 200 OK missing server_port parameter in Transport header".to_owned(),
-                )
-            })?;
+            let (srv_rtp_port, srv_rtcp_port) = server_th
+                .server_port
+                .map(resolve)
+                .transpose()?
+                .ok_or_else(|| {
+                    RtspClientError::Protocol(
+                        "UDP SETUP 200 OK missing server_port parameter in Transport header"
+                            .to_owned(),
+                    )
+                })?;
             if srv_rtp_port == 0 || srv_rtcp_port == 0 || mux != (srv_rtp_port == srv_rtcp_port) {
                 return Err(RtspClientError::Protocol(
                     "SETUP server_port does not match the RTCP-mux agreement".to_owned(),

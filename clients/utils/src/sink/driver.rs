@@ -570,6 +570,17 @@ impl<S: FrameSink, T: WireTap> DeliveryDriver<S, T> {
         }
     }
     pub async fn drain(&mut self, owned: bool) -> ClientUtilsResult<()> {
+        self.drain_with_prefix(owned, VecDeque::new()).await
+    }
+
+    /// Finish frames already assembled by the transport, including those
+    /// held for A/V synchronization. Use one stall budget across all frames
+    /// and the final flush, even when the ordered queue has just one slot.
+    pub async fn drain_with_prefix(
+        &mut self,
+        owned: bool,
+        prefix: VecDeque<SequencedMediaFrame>,
+    ) -> ClientUtilsResult<()> {
         if self.terminated {
             return Ok(());
         }
@@ -580,6 +591,18 @@ impl<S: FrameSink, T: WireTap> DeliveryDriver<S, T> {
             } => recovery_timeout,
         };
         let result = tokio::time::timeout(limit, async {
+            let mut accepted = Ok(());
+            for item in prefix {
+                while !self.can_accept(&item) {
+                    if self.progress().await? == DeliveryProgress::ConsumerClosed {
+                        return Ok(());
+                    }
+                }
+                if let Err(error) = self.offer(item) {
+                    accepted = Err(error);
+                    break;
+                }
+            }
             while !self.is_idle() {
                 if self.progress().await? == DeliveryProgress::ConsumerClosed {
                     return Ok(());
@@ -590,7 +613,7 @@ impl<S: FrameSink, T: WireTap> DeliveryDriver<S, T> {
                     .await
                     .map_err(Into::into)?;
             }
-            Ok(())
+            accepted
         })
         .await
         .unwrap_or_else(|_| {
@@ -826,6 +849,29 @@ mod tests {
             driver.offer(frame(3)),
             Err(ClientUtilsError::SinkClosed)
         ));
+    }
+
+    #[tokio::test]
+    async fn playout_prefix_waits_for_ordered_capacity_and_flushes_once() {
+        use futures::StreamExt;
+
+        let (sink, mut rx) = crate::sink::frame_channel(3);
+        let policy = DeliveryPolicy::Ordered {
+            limits: QueueLimits::new(1, 4096, Duration::from_secs(2)).unwrap(),
+            stall_timeout: Duration::from_secs(2),
+        };
+        let (mut driver, _) = traced(sink, policy);
+        driver.offer(frame(1)).unwrap();
+        driver
+            .drain_with_prefix(true, VecDeque::from([frame(2), frame(3)]))
+            .await
+            .unwrap();
+        assert_eq!(driver.submitted(), 3);
+        assert_eq!(driver.delivered(), 3);
+        for sequence in 1..=3 {
+            assert_eq!(rx.next().await.unwrap().frame_seq, sequence);
+        }
+        assert!(rx.next().await.is_none());
     }
 
     #[tokio::test]

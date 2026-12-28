@@ -782,6 +782,26 @@ impl RtspClientEngine {
         )
     }
 
+    /// Stop at the first gap. An upstream failure must not resume parsing,
+    /// flush an incomplete reassembly, or promote a suffix after a loss.
+    pub(crate) fn take_playout_prefix(&mut self) -> VecDeque<SequencedMediaFrame> {
+        self.playout.finish(&mut self.events);
+        self.events
+            .drain(..)
+            .take_while(|event| {
+                !matches!(
+                    event,
+                    RtspClientEvent::RtpDiscontinuity { .. }
+                        | RtspClientEvent::VideoSourceChanged { .. }
+                )
+            })
+            .filter_map(|event| match event {
+                RtspClientEvent::MediaFrame(item) => Some(item),
+                _ => None,
+            })
+            .collect()
+    }
+
     /// Step the Sans-I/O RTSP framing & state machine, returning the next ready [`RtspClientEvent`].
     pub fn step<T: WireTap>(
         &mut self,

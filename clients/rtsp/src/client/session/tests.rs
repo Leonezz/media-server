@@ -612,6 +612,62 @@ async fn both_setup_tracks_are_known_when_either_kind_arrives_before_play_respon
     }
 }
 
+async fn setup_play_pair(peer: &mut DuplexStream, buf: &mut BytesMut) {
+    let sdp = "v=0\r\no=- 0 0 IN IP4 0.0.0.0\r\ns=live/test\r\nt=0 0\r\na=control:*\r\n\
+            m=video 0 RTP/AVP 96\r\na=rtpmap:96 VP8/90000\r\na=control:control=video\r\n\
+            m=audio 0 RTP/AVP 0\r\na=control:control=audio\r\n";
+    setup_first_play_track(peer, buf, sdp, None).await;
+    assert_eq!(read_next_rtsp_request(peer, buf).await, "SETUP");
+    peer.write_all(
+            b"RTSP/1.0 200 OK\r\nCSeq: 3\r\nSession: sess-play;timeout=4\r\nTransport: RTP/AVP/TCP;unicast;interleaved=2-3\r\n\r\n",
+        )
+        .await
+        .unwrap();
+    assert_eq!(read_next_rtsp_request(peer, buf).await, "PLAY");
+}
+
+#[tokio::test(start_paused = true)]
+async fn truncated_next_packet_keeps_the_complete_audio_waiting_for_video() {
+    let config = ordered_play_config();
+    let (client, mut peer) = duplex(16384);
+    let mut session = build_duplex_session(client, &config, None);
+    let (sink, mut frames) = client_utils::sink::frame_channel(4);
+    let mut media = DeliveryDriver::new(sink, config.session.delivery, true).unwrap();
+    let server = async {
+        setup_play_pair(&mut peer, &mut BytesMut::new()).await;
+        peer.write_all(b"RTSP/1.0 200 OK\r\nCSeq: 4\r\nSession: sess-play;timeout=4\r\n\r\n")
+            .await
+            .unwrap();
+        // One complete PCMU access unit, then a truncated interleaved packet
+        // in the same read, before the A/V synchronization timer can expire.
+        peer.write_all(&[
+            b'$', 2, 0, 13, 0x80, 0, 0, 1, 0, 0, 0, 0, 0, 0, 0, 1, 0xff, b'$', 2, 0, 13, 0x80,
+        ])
+        .await
+        .unwrap();
+        drop(peer);
+    };
+    let mut tap = NoopTap;
+    let mut controls = None;
+    let (result, ()) = tokio::join!(
+        session.drive(&config, &mut tap, &mut media, &mut controls),
+        server
+    );
+    assert!(matches!(
+        result,
+        Err(RtspClientError::UnexpectedEof(
+            "partial_message_or_interleaved_frame"
+        ))
+    ));
+    let mut audio = 0;
+    while let Ok(item) = frames.try_recv() {
+        if matches!(item.frame, MediaFrame::Audio { .. }) {
+            audio += 1;
+        }
+    }
+    assert_eq!(audio, 1);
+}
+
 async fn check_early_play_frame(video_first: bool) {
     let config = ordered_play_config();
     let (client, mut peer) = duplex(16384);
@@ -627,17 +683,7 @@ async fn check_early_play_frame(video_first: bool) {
     .with_track_selection(Some(tx));
     let server = async {
         let mut buf = BytesMut::new();
-        let sdp = "v=0\r\no=- 0 0 IN IP4 0.0.0.0\r\ns=live/test\r\nt=0 0\r\na=control:*\r\n\
-            m=video 0 RTP/AVP 96\r\na=rtpmap:96 VP8/90000\r\na=control:control=video\r\n\
-            m=audio 0 RTP/AVP 0\r\na=control:control=audio\r\n";
-        setup_first_play_track(&mut peer, &mut buf, sdp, None).await;
-        assert_eq!(read_next_rtsp_request(&mut peer, &mut buf).await, "SETUP");
-        peer.write_all(
-            b"RTSP/1.0 200 OK\r\nCSeq: 3\r\nSession: sess-play;timeout=4\r\nTransport: RTP/AVP/TCP;unicast;interleaved=2-3\r\n\r\n",
-        )
-        .await
-        .unwrap();
-        assert_eq!(read_next_rtsp_request(&mut peer, &mut buf).await, "PLAY");
+        setup_play_pair(&mut peer, &mut buf).await;
         // Send only one of the negotiated tracks before acknowledging PLAY.
         let packet = if video_first {
             encode_interleaved_vp8_frame(&mut vp8_egress(), 0)
@@ -1051,7 +1097,8 @@ impl Media for SlowDrainPullMedia {
         }
     }
 
-    async fn finish(&mut self) -> ClientUtilsResult<()> {
+    async fn finish(&mut self, prefix: VecDeque<SequencedMediaFrame>) -> ClientUtilsResult<()> {
+        assert!(prefix.is_empty());
         while self.buffered > 0 {
             tokio::time::sleep(self.step_delay).await;
             self.buffered -= 1;
