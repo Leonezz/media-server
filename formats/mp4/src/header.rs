@@ -298,6 +298,24 @@ impl FullBoxHeader {
         Self::decode_checked(c, |v| Self::require_v0(box_type, v))
     }
 
+    pub(crate) fn decode_v0_zero_flags<C: ByteCursor>(
+        c: &mut C,
+        box_type: FourCC,
+    ) -> Mp4FormatResult<Self> {
+        let header = Self::decode_v0(c, box_type)?;
+        if header.flags != 0 {
+            return Err(c.field_error(
+                Self::F.flags,
+                Mp4FormatError::InvalidField {
+                    box_type,
+                    field: "flags",
+                    reason: "flags must be zero".into(),
+                },
+            ));
+        }
+        Ok(header)
+    }
+
     pub(crate) fn require_v0_v1(box_type: FourCC, version: u8) -> Mp4FormatResult<u8> {
         match version {
             0 | 1 => Ok(version),

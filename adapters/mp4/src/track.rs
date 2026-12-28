@@ -322,6 +322,7 @@ pub fn decode_sample_entry(entry: &SampleEntry) -> Mp4AdapterResult<DecodedTrack
         | SampleEntry::Av2 { .. }
         | SampleEntry::Eac3 { .. }
         | SampleEntry::Flac { .. }
+        | SampleEntry::Alac { .. }
         | SampleEntry::Wvtt { .. }
         | SampleEntry::Stpp { .. }
         | SampleEntry::Encrypted { .. }
@@ -822,9 +823,10 @@ pub fn rfc6381_codec_string(entry: &SampleEntry) -> Option<String> {
             }
         }
         SampleEntry::Opus { .. } => Some("Opus".to_owned()),
-        SampleEntry::Ac3 { .. } | SampleEntry::Eac3 { .. } | SampleEntry::Flac { .. } => {
-            Some(entry.format().to_string())
-        }
+        SampleEntry::Ac3 { .. }
+        | SampleEntry::Eac3 { .. }
+        | SampleEntry::Flac { .. }
+        | SampleEntry::Alac { .. } => Some(entry.format().to_string()),
         _ => None,
     }
 }

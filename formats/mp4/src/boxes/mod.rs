@@ -69,8 +69,9 @@ pub use streaming::{
     TrackExtensionPropertiesBox, TrackFragmentRandomAccessBox, TrackFragmentRandomAccessEntry,
 };
 pub use stsd::{
-    AudioSampleEntryHeader, AvcSampleEntryKind, BitRateBox, FlacSpecificBox, HevcSampleEntryKind,
-    PixelAspectRatioBox, ProResSampleEntryKind, QuickTimeImageDescription, SampleDescriptionBox,
+    AlacSpecificBox, AudioSampleEntryHeader, AvcSampleEntryKind, BitRateBox, FlacSpecificBox,
+    HevcSampleEntryKind, PixelAspectRatioBox, ProResSampleEntryKind, QuickTimeChannelDescription,
+    QuickTimeChannelLayout, QuickTimeImageDescription, QuickTimeLayoutTag, SampleDescriptionBox,
     SampleEntry, VisualSampleEntryHeader, VvcSampleEntryKind,
 };
 #[cfg(feature = "av2")]

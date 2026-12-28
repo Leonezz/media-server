@@ -143,6 +143,258 @@ const FLAC: &[u8] = &[
     0x71, 0xed, 0x1e, 0x16, 0x3a, 0x74, 0x36, 0x0c, 0x87, 0x82,
 ];
 
+// Apple afconvert, 48 kHz, 3 channels. The outer compatibility fields
+// describe stereo 44.1 kHz. The decoder record ends before the chan atom.
+const ALAC: &[u8] = &[
+    0, 0, 0, 0, 0, 0, 0, 1, 0, 0, 0, 96, b'a', b'l', b'a', b'c', 0, 0, 0, 0, 0, 0, 0, 1, 0, 0, 0,
+    0, 0, 0, 0, 0, 0, 2, 0, 16, 0, 0, 0, 0, 0xac, 0x44, 0, 0, 0, 0, 0, 36, b'a', b'l', b'a', b'c',
+    0, 0, 0, 0, 0, 0, 0x10, 0, 0, 16, 40, 10, 14, 3, 0, 255, 0, 0, 0x14, 0x44, 0, 5, 1, 0xdc, 0, 0,
+    0xbb, 0x80, 0, 0, 0, 24, b'c', b'h', b'a', b'n', 0, 0, 0, 0, 0, 114, 0, 3, 0, 0, 0, 0, 0, 0, 0,
+    0,
+];
+
+fn alac_entry(children: &[u8]) -> Vec<u8> {
+    let mut v = ALAC[..44].to_vec();
+    v.extend(children);
+    v[8..12].copy_from_slice(&((36 + children.len()) as u32).to_be_bytes());
+    v
+}
+
+fn alac_wave(children: &[u8]) -> Vec<u8> {
+    let mut v = (28u32 + children.len() as u32).to_be_bytes().to_vec();
+    v.extend(b"wave\0\0\0\x0cfrmaalac");
+    v.extend(children);
+    v.extend(b"\0\0\0\x08\0\0\0\0");
+    v
+}
+
+#[test]
+fn apple_lossless_keeps_the_exact_cookie_and_a_separate_core_audio_layout() {
+    use mp4_formats::boxes::{AlacSpecificBox, QuickTimeLayoutTag};
+    assert_eq!(BoxType::from_fourcc(FourCC::ALAC), BoxType::Alac);
+    assert!(BoxType::Alac.meta().is_container);
+    assert_eq!(BoxType::from_fourcc(FourCC::CHAN), BoxType::Chan);
+    assert!(BoxType::Chan.meta().is_full_box);
+    let bytes = Bytes::from_static(ALAC);
+    let r = SampleDescriptionBox::inspect_bytes(bytes.clone());
+    let parsed = r.parsed.unwrap();
+    assert_eq!(
+        SampleDescriptionBox::decode_exact(bytes.clone()).unwrap(),
+        parsed
+    );
+    let entry = &parsed.entries[0];
+    let SampleEntry::Alac {
+        audio,
+        alac,
+        chan: Some(chan),
+        ..
+    } = entry
+    else {
+        panic!()
+    };
+    assert_eq!((audio.channel_count, audio.sample_rate_hz), (2, 44100));
+    assert_eq!(entry.format(), FourCC::ALAC);
+    assert_eq!(entry.data_reference_index(), 1);
+    assert_eq!(chan.tag, QuickTimeLayoutTag::MPEG_3_0_B);
+    assert_eq!(chan.channel_count(), 3);
+    assert_eq!(chan.bitmap, 0);
+    assert!(chan.descriptions().is_empty());
+    assert_eq!(
+        alac,
+        &AlacSpecificBox::decode_exact(bytes.slice(52..80)).unwrap()
+    );
+    assert_eq!(alac.cookie(), &bytes.slice(56..80));
+    assert_eq!(
+        wire_codec::subslice_byte_range(&bytes, entry.decoder_record().unwrap()),
+        Some(56..80)
+    );
+    assert_eq!(parsed.encode_to_bytes().unwrap(), bytes);
+    coverage(&r.tree, ALAC.len());
+    field(
+        &r.tree,
+        "entries[0].box_payload.child_box[0].box_payload.alac.codec_config",
+        56,
+        24,
+        SyntaxValue::BytesRange { start: 56, len: 24 },
+    );
+    field(
+        &r.tree,
+        "entries[0].box_payload.child_box[1].box_payload.chan.tag",
+        92,
+        4,
+        SyntaxValue::UInt(0x0072_0003),
+    );
+    for cut in 1..ALAC.len() {
+        let (a, b) = ALAC.split_at(cut);
+        let mut split = std::collections::VecDeque::from([b, a].concat());
+        split.rotate_right(cut);
+        assert_eq!(split.as_slices(), (a, b));
+        assert_eq!(SampleDescriptionBox::decode_exact(split).unwrap(), parsed);
+        let err = SampleDescriptionBox::decode_exact(a).unwrap_err();
+        let report = SampleDescriptionBox::inspect_slice(a);
+        assert_eq!(report.parsed.unwrap_err().to_string(), err.to_string());
+    }
+    // A cookie extension inside the inner alac box remains in its byte domain.
+    let mut extended = ALAC.to_vec();
+    extended[47] = 60;
+    extended[93] = 113;
+    let extended = Bytes::from(extended);
+    let parsed = SampleDescriptionBox::decode_exact(extended.clone()).unwrap();
+    assert!(matches!(
+        parsed.entries[0],
+        SampleEntry::Alac { chan: None, .. }
+    ));
+    assert_eq!(
+        wire_codec::subslice_byte_range(&extended, parsed.entries[0].decoder_record().unwrap()),
+        Some(56..104)
+    );
+    assert_eq!(parsed.encode_to_bytes().unwrap(), extended);
+}
+
+#[test]
+fn quicktime_alac_wave_is_bounded_and_writes_the_same_direct_configuration() {
+    let inner = &ALAC[44..80];
+    let layout = &ALAC[80..];
+    for children in [
+        alac_wave(&ALAC[44..]),
+        [alac_wave(inner), layout.to_vec()].concat(),
+        [layout.to_vec(), alac_wave(inner)].concat(),
+    ] {
+        let bytes = Bytes::from(alac_entry(&children));
+        let report = SampleDescriptionBox::inspect_bytes(bytes.clone());
+        let parsed = report.parsed.unwrap();
+        assert_eq!(
+            SampleDescriptionBox::decode_exact(bytes.clone()).unwrap(),
+            parsed
+        );
+        assert_eq!(parsed.encode_to_bytes().unwrap().as_ref(), ALAC);
+        coverage(&report.tree, bytes.len());
+        let start = if children[4..8] == *b"chan" { 100 } else { 76 };
+        let range =
+            wire_codec::subslice_byte_range(&bytes, parsed.entries[0].decoder_record().unwrap());
+        assert_eq!(range, Some(start..start + 24));
+        let node = report
+            .tree
+            .nodes
+            .iter()
+            .find(|n| n.name() == "codec_config")
+            .unwrap();
+        assert_eq!(node.span.byte_range(), range.unwrap());
+    }
+}
+
+#[test]
+fn alac_duplicate_missing_and_malformed_children_never_consume_a_sibling() {
+    use mp4_formats::boxes::AlacSpecificBox;
+    assert!(AlacSpecificBox::try_new(Bytes::new()).is_err());
+    let inner = &ALAC[44..80];
+    let layout = &ALAC[80..];
+    let mut wrong = alac_wave(inner);
+    wrong[16..20].copy_from_slice(b"mp4a");
+    let mut after = alac_wave(inner);
+    after.extend(layout);
+    after[3] += 24;
+    let mut empty = inner[..12].to_vec();
+    empty[3] = 12;
+    for children in [
+        vec![],
+        empty,
+        layout.to_vec(),
+        alac_wave(&[]),
+        wrong,
+        after,
+        [inner, inner].concat(),
+        [inner, &alac_wave(inner)].concat(),
+        [&alac_wave(inner), inner].concat(),
+        alac_wave(&[inner, inner].concat()),
+        alac_wave(&alac_wave(inner)),
+        [inner, layout, layout].concat(),
+        [&alac_wave(&ALAC[44..]), layout].concat(),
+        [layout, &alac_wave(&ALAC[44..])].concat(),
+        [inner, &layout[..23]].concat(),
+    ] {
+        let bytes = alac_entry(&children);
+        let r = SampleDescriptionBox::inspect_slice(&bytes);
+        assert_eq!(
+            SampleDescriptionBox::decode_exact(&bytes[..])
+                .unwrap_err()
+                .to_string(),
+            r.parsed.unwrap_err().to_string()
+        );
+        assert!(!r.tree.diagnostics.is_empty());
+    }
+    for (offset, index, kind, name, range) in [
+        (52, 0, "alac", "version", 52..53),
+        (55, 0, "alac", "flags", 53..56),
+        (88, 1, "chan", "version", 88..89),
+        (91, 1, "chan", "flags", 89..92),
+        (100, 1, "chan", "description_count", 100..104),
+        (103, 1, "chan", "description_count", 100..104),
+    ] {
+        let mut bytes = ALAC.to_vec();
+        bytes[offset] = 1;
+        let r = SampleDescriptionBox::inspect_slice(&bytes);
+        assert_eq!(
+            SampleDescriptionBox::decode_exact(&bytes[..])
+                .unwrap_err()
+                .to_string(),
+            r.parsed.unwrap_err().to_string()
+        );
+        let parent = if name == "description_count" {
+            ""
+        } else {
+            "full_header."
+        };
+        let path =
+            format!("entries[0].box_payload.child_box[{index}].box_payload.{kind}.{parent}{name}");
+        let n = r.tree.find_by_path(&path).unwrap();
+        assert_eq!(n.status, wire_codec::NodeStatus::Invalid);
+        assert_eq!(n.span.byte_range(), range);
+    }
+}
+
+#[test]
+fn core_audio_layout_preserves_raw_tags_bitmaps_and_float_bits() {
+    use mp4_formats::boxes::{QuickTimeChannelLayout, QuickTimeLayoutTag};
+    for (tag, bitmap, count) in [
+        (0x0071_0003u32, 0u32, 3),
+        (0xe021_0005, 0, 5),
+        (1 << 16, 0b1011, 3),
+        (0, 0, 1),
+    ] {
+        let mut bytes = vec![0; 4];
+        bytes.extend(tag.to_be_bytes());
+        bytes.extend(bitmap.to_be_bytes());
+        bytes.extend(u32::from(tag == 0).to_be_bytes());
+        if tag == 0 {
+            for value in [100u32, 1, 0x8000_0000, 0, 0x3f80_0000] {
+                bytes.extend(value.to_be_bytes());
+            }
+        }
+        let report = QuickTimeChannelLayout::inspect_slice(&bytes);
+        let parsed = report.parsed.unwrap();
+        assert_eq!(
+            QuickTimeChannelLayout::decode_exact(&bytes[..]).unwrap(),
+            parsed
+        );
+        assert_eq!(parsed.tag, QuickTimeLayoutTag(tag));
+        assert_eq!(parsed.channel_count(), count);
+        assert_eq!(parsed.bitmap, bitmap);
+        assert_eq!(parsed.encode_to_bytes().unwrap(), bytes);
+        coverage(&report.tree, bytes.len());
+        if tag == 0 {
+            assert_eq!(parsed.descriptions()[0].x_bits, 0x8000_0000);
+            field(
+                &report.tree,
+                "descriptions[0].z_bits",
+                32,
+                4,
+                SyntaxValue::UInt(0x3f80_0000),
+            );
+        }
+    }
+}
+
 #[test]
 fn flac_record_retains_the_native_metadata_range_without_the_full_box_header() {
     use mp4_formats::boxes::FlacSpecificBox;

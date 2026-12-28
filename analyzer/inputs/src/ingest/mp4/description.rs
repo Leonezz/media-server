@@ -94,6 +94,7 @@ pub(super) fn map_inventory_codec(codec: &Mp4TrackCodec, video: Bindings) -> Cod
         Mp4TrackCodec::Ac3 => super::audio_codec(AudioCodecCommon::AC3),
         Mp4TrackCodec::Eac3 => codecs::EAC3,
         Mp4TrackCodec::Flac => super::audio_codec(AudioCodecCommon::FLAC),
+        Mp4TrackCodec::Alac => codecs::ALAC,
         Mp4TrackCodec::ProRes => codecs::PRORES,
         Mp4TrackCodec::Encrypted { original_format } => {
             CodecKind::Unknown(format!("Encrypted ({original_format})"))
@@ -264,6 +265,7 @@ pub(super) fn classify(
     let codec = match (entry, decoded) {
         (Some(SampleEntry::Eac3 { .. }), _) => codecs::EAC3,
         (Some(SampleEntry::Flac { .. }), _) => super::audio_codec(AudioCodecCommon::FLAC),
+        (Some(SampleEntry::Alac { .. }), _) => codecs::ALAC,
         (Some(SampleEntry::ProRes { .. }), _) => codecs::PRORES,
         (Some(SampleEntry::Vvc { .. }), _) => codecs::VVC,
         (Some(SampleEntry::Av2 { .. }), _) => codecs::AV2,
