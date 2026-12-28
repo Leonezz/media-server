@@ -29,27 +29,34 @@ pub enum RequiredOutput {
     Yuva444([u16; 2]),
 }
 
-impl RequiredOutput {
-    pub(super) fn resolve(
+impl Description {
+    pub(super) fn output(
+        &self,
         session: &AnalysisSession,
         frame: &MediaFrame,
         color: analyzer_playback::ColorConversion,
         prores: Option<ProRes>,
-    ) -> Option<Self> {
-        let output = prores.map_or(Self::Native, |p| p.output);
-        if output.accepts_color(color) {
-            return match frame.codec.id()? {
-                codecs::AVC_ID | codecs::HEVC_ID => super::h26x::yuv_output(session, frame.id),
-                _ => Some(output),
-            };
+    ) -> Option<(Initialization, RequiredOutput)> {
+        let output = prores.map_or(RequiredOutput::Native, |p| p.output);
+        let initialization = self.initialization();
+        if !output.accepts_color(color) {
+            if frame.codec != codecs::AVC {
+                return None;
+            }
+            let gbr = RequiredOutput::Gbr8(super::h26x::avc_gbr8_size(session, frame.id)?);
+            return gbr.accepts_color(color).then_some((initialization, gbr));
         }
-        if frame.codec != codecs::AVC {
-            return None;
+        match frame.codec.id()? {
+            codecs::AVC_ID | codecs::HEVC_ID => {
+                Some((initialization, super::h26x::yuv_output(session, frame.id)?))
+            }
+            codecs::AV1_ID => super::framed::av1_target(session, frame.id),
+            _ => Some((initialization, output)),
         }
-        let gbr = Self::Gbr8(super::h26x::avc_gbr8_size(session, frame.id)?);
-        gbr.accepts_color(color).then_some(gbr)
     }
+}
 
+impl RequiredOutput {
     /// A sample entry or a backend pixel format alone cannot establish
     /// the component order. Enforce the same rule at both boundaries.
     pub fn accepts_color(self, color: analyzer_playback::ColorConversion) -> bool {
@@ -69,6 +76,7 @@ pub(super) const MAX_ENTRY: usize = 1 << 20;
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum Initialization {
     Declared,
+    Av1(analyzer_core::presentation::ConfigurationId),
     Restart(FrameId),
     ActivePps {
         revision: analyzer_inputs::ParameterRevision,
@@ -293,7 +301,7 @@ impl Description {
         })
     }
 
-    pub(super) fn initialization(&self) -> Initialization {
+    fn initialization(&self) -> Initialization {
         match self {
             Self::Private {
                 derived: Some(id), ..

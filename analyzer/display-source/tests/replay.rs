@@ -351,6 +351,17 @@ fn av1_cold_seek_inserts_only_sequence_obus_in_their_temporal_unit() {
             let s = webm(b"V_AV1", size, &init, &[sample, p[1]]);
             let id = s.frames.last().unwrap().id;
             let request = Request::new(&s, id).unwrap();
+            assert_eq!(
+                request.required_output(),
+                RequiredOutput::CodedYuv {
+                    size: size.map(u16::from),
+                    sampling: analyzer_playback::PlaneLayout::Yuv420,
+                    depth: profile.depth(),
+                }
+            );
+            let whole = request.plan(None, &mut || false).unwrap();
+            assert_eq!(whole.samples[0].bytes.as_ref(), sample);
+            assert_eq!(whole.samples[1].bytes.as_ref(), p[1]);
             let (layout, frames) = request.framed_batch_420(0, &mut || false).unwrap();
             assert_eq!(layout.profile, profile);
             assert_eq!(layout.size, size.map(u32::from));
@@ -371,8 +382,73 @@ fn av1_never_submits_unindexed_actions_from_the_configuration() {
         let s = webm(b"V_AV1", [66, 50], &init, &[&key[14..], p[1]]);
         let id = s.frames.last().unwrap().id;
         let request = Request::new(&s, id).unwrap();
+        assert!(request.plan(None, &mut || false).is_none());
         assert!(request.framed_batch_420(0, &mut || false).is_none());
     }
+}
+
+#[test]
+fn av1_rejects_mixed_sequence_records_before_any_backend_submission() {
+    let p = ivf_frames(include_bytes!("../../decode/tests/av1.ivf"));
+    let key = p[0];
+    let sequence = &key[2..14];
+    let init = [&[0x81, 0, 0x0c, 0][..], sequence].concat();
+    let different = ivf_frames(include_bytes!("../../decode/tests/av1-10.ivf"));
+    let other = &different[0][2..14];
+    let trailing = [key, other].concat();
+    let leading = [&key[..2], other, &key[2..]].concat();
+    for sample in [trailing, leading] {
+        let s = webm(b"V_AV1", [66, 50], &init, &[&sample]);
+        let id = s.frames.last().unwrap().id;
+        let request = Request::new(&s, id).unwrap();
+        assert!(request.plan(None, &mut || false).is_none());
+        assert!(request.framed_batch_420(0, &mut || false).is_none());
+    }
+    for (tail, accept) in [(other, false), (sequence, true)] {
+        let delta = [p[1], tail].concat();
+        let s = webm(b"V_AV1", [66, 50], &init, &[key, &delta]);
+        let id = s.frames.last().unwrap().id;
+        let request = Request::new(&s, id).unwrap();
+        let key = Request::new(&s, request.anchor()).unwrap();
+        let cursor = key.plan(None, &mut || false).unwrap().position;
+        for from in [None, Some(cursor)] {
+            assert_eq!(request.plan(from, &mut || false).is_some(), accept);
+        }
+        assert_eq!(request.framed_batch_420(0, &mut || false).is_some(), accept);
+        let batch = key.batch(1, &mut || false).unwrap();
+        assert_eq!(batch.len(), if accept { 2 } else { 1 });
+    }
+}
+
+#[test]
+fn av1_a_sequence_change_starts_cold_and_cannot_reuse_a_stale_prefix() {
+    let p = ivf_frames(include_bytes!("../../decode/tests/av1.ivf"));
+    let key = p[0];
+    let init = [&[0x81, 0, 0x0c, 0][..], &key[2..14]].concat();
+    // FFmpeg trace_headers: bit 88 of this sequence OBU is color_range.
+    // The fixed av1C fields, maximum dimensions and subsampling stay equal.
+    let mut next = key.to_vec();
+    assert_eq!(next[13], 4);
+    next[13] ^= 0x80;
+    let s = webm(b"V_AV1", [66, 50], &init, &[key, &next, &next[14..]]);
+    let ids: Vec<_> = s
+        .frames
+        .iter()
+        .filter(|f| f.kind == FrameKind::VideoKey)
+        .map(|f| f.id)
+        .collect();
+    assert_eq!(ids.len(), 3);
+    let first = Request::new(&s, ids[0]).unwrap();
+    let second = Request::new(&s, ids[1]).unwrap();
+    let stripped = Request::new(&s, ids[2]).unwrap();
+    assert_eq!(first.required_output(), second.required_output());
+    assert_ne!(first.key(), second.key());
+    let warm = first.plan(None, &mut || false).unwrap().position;
+    let fresh = second.plan(Some(warm), &mut || false).unwrap();
+    assert!(!fresh.resume);
+    assert_eq!(fresh.samples.len(), 1);
+    assert!(stripped.plan(None, &mut || false).is_none());
+    assert!(stripped.framed_batch_420(0, &mut || false).is_none());
 }
 
 #[test]
@@ -402,8 +478,46 @@ fn av1_render_size_is_checked_at_the_producer_before_submission() {
     let size = analyzer_inputs::ingest::av1::picture_size(&s, picture).unwrap();
     assert_eq!(size.decoded, [66, 50]);
     assert_eq!(size.render, [132, 100]);
-    let request = Request::new(&s, id).unwrap();
-    assert!(request.framed_batch_420(0, &mut || false).is_none());
+    assert!(Request::new(&s, id).is_none());
+}
+
+#[test]
+fn av1_incompatible_hidden_update_stops_cold_warm_and_optional_replay() {
+    use analyzer_core::presentation::ActionKind;
+
+    let p = ivf_frames(include_bytes!("../../decode/tests/av1-ref.ivf"));
+    let init = [&[0x81, 0, 0x0c, 0][..], &p[0][2..14]].concat();
+    let mut record = p[1].to_vec();
+    // FFmpeg trace_headers places render_and_frame_size_different at
+    // bit 74 of the first hidden OBU. Only that picture requests 256x192.
+    assert_eq!(&record[..5], &[0x12, 0, 0x32, 0xc7, 7]);
+    assert_eq!(record[11], 0x11);
+    record[3] += 4;
+    record.splice(11..12, [0x20, 0x1f, 0xe0, 0x17, 0xf1]);
+
+    let s = webm(b"V_AV1", [128, 96], &init, &[p[0], &record]);
+    let id = s.frames.last().unwrap().id;
+    let graph = s.presentation();
+    let first = graph
+        .actions_for_record(id)
+        .find(|a| matches!(a.kind, ActionKind::Reconstruct(_)))
+        .unwrap();
+    let ActionKind::Reconstruct(hidden) = first.kind else {
+        unreachable!()
+    };
+    assert!(first.display.is_none());
+    let geometry = analyzer_inputs::ingest::av1::picture_size(&s, hidden).unwrap();
+    assert_eq!(geometry.decoded, [128, 96]);
+    assert_eq!(geometry.render, [256, 192]);
+    let target = Request::new(&s, id).unwrap();
+    let key = Request::new(&s, target.anchor()).unwrap();
+    assert_eq!(key.key(), target.key());
+    let prefix = key.plan(None, &mut || false).unwrap();
+    assert!(target.plan(None, &mut || false).is_none());
+    assert!(target.plan(Some(prefix.position), &mut || false).is_none());
+    let batch = key.batch(1, &mut || false).unwrap();
+    assert_eq!(batch.len(), 1);
+    assert_eq!(batch[0].id, key.anchor());
 }
 
 #[test]
@@ -412,10 +526,18 @@ fn av1_keeps_tiles_hidden_pictures_and_show_existing_in_decode_order() {
     let init = [&[0x81, 0, 0x0c, 0][..], &p[0][2..14]].concat();
     let s = webm(b"V_AV1", [128, 96], &init, &p[..3]);
     let id = s.frames.last().unwrap().id;
-    let (_, frames) = Request::new(&s, id)
-        .unwrap()
-        .framed_batch_420(0, &mut || false)
-        .unwrap();
+    let request = Request::new(&s, id).unwrap();
+    assert_eq!(
+        request.required_output(),
+        RequiredOutput::CodedYuv {
+            size: [128, 96],
+            sampling: analyzer_playback::PlaneLayout::Yuv420,
+            depth: 8,
+        }
+    );
+    let replay = request.plan(None, &mut || false).unwrap();
+    assert_eq!(replay.samples.len(), 3);
+    let (_, frames) = request.framed_batch_420(0, &mut || false).unwrap();
     assert!(frames.iter().any(|f| f.display.is_none()));
     assert_eq!(frames.iter().filter(|f| f.display.is_some()).count(), 3);
     let bytes = frames
@@ -434,29 +556,45 @@ fn av1_keeps_tiles_hidden_pictures_and_show_existing_in_decode_order() {
 }
 
 #[test]
-fn av1_declines_unverified_grain_and_high_profile_outputs() {
-    for (ivf, size, fields) in [
+fn av1_split_frame_backend_declines_grain_and_high_profile_without_losing_the_grid() {
+    for (ivf, size, fields, sampling) in [
         (
             include_bytes!("../../decode/tests/av1-grain.ivf").as_slice(),
             [96, 80],
             [0x81, 0, 0x0c, 0],
+            analyzer_playback::PlaneLayout::Yuv420,
         ),
         (
             include_bytes!("../../decode/tests/av1-high.ivf").as_slice(),
             [34, 26],
             [0x81, 0x20, 0, 0],
+            analyzer_playback::PlaneLayout::Yuv444,
         ),
     ] {
         let p = ivf_frames(ivf);
         let init = [&fields[..], &p[0][2..14]].concat();
         let s = webm(b"V_AV1", size, &init, &p[..1]);
         let id = s.frames.last().unwrap().id;
+        let request = Request::new(&s, id).unwrap();
+        assert_eq!(
+            request.required_output(),
+            RequiredOutput::CodedYuv {
+                size: size.map(u16::from),
+                sampling,
+                depth: 8,
+            }
+        );
+        assert!(request.plan(None, &mut || false).is_some());
+        let mut visits = 0;
         assert!(
-            Request::new(&s, id)
-                .unwrap()
-                .framed_batch_420(0, &mut || false)
+            request
+                .framed_batch_420(7, &mut || {
+                    visits += 1;
+                    false
+                })
                 .is_none()
         );
+        assert_eq!(visits, 0, "decline before walking the sample range");
     }
 }
 
