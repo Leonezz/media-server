@@ -10,7 +10,7 @@ mod edges;
 mod skip;
 mod subblocks;
 pub(super) use capture::Capture;
-pub use skip::{Skip, SkipPlane, SkipPrediction, SkipTap};
+pub use skip::{Skip, SkipPlane, SkipPrediction, SkipTap, SkipWeight};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, thiserror::Error)]
 pub enum BlockMapError {
@@ -134,6 +134,7 @@ struct Index {
     addresses: Vec<u32>,
     units: Vec<CodingUnit>,
     fields: Vec<SpatialField>,
+    weights: Vec<skip::WeightSlot>,
 }
 
 #[derive(PartialEq, Eq)]
@@ -184,6 +185,7 @@ impl Index {
     fn retained_bytes(&self) -> usize {
         index_bytes(self.addresses.capacity(), self.units.capacity())
             + self.fields.capacity() * size_of::<SpatialField>()
+            + self.weights.capacity() * size_of::<skip::WeightSlot>()
     }
 }
 
@@ -261,6 +263,7 @@ impl Builder {
                 addresses,
                 units: Vec::new(),
                 fields: Vec::new(),
+                weights: Vec::new(),
             },
             skip_format: None,
             width,
@@ -463,6 +466,128 @@ mod tests {
                 record(&field, budget, binding),
                 Err(BlockMapError::Inconsistent)
             );
+        }
+    }
+
+    #[test]
+    fn weight_slots_distinguish_aliased_lists_and_slices_with_exact_capacity() {
+        use crate::{
+            access::VvcReferenceScale,
+            output::{VvcReferenceBinding, VvcReferenceTarget, VvcSliceReferences},
+        };
+        use oxideav_h266::inter::{ExplicitWpTables, MotionField, MvField, WpRefEntry};
+
+        let binding = VvcReferenceBinding {
+            target: VvcReferenceTarget::ShortTerm(0),
+            source: VvcReferenceSource::Picture { id: (), poc: 0 },
+            active: true,
+            scale: Some(VvcReferenceScale {
+                x: 1 << 14,
+                y: 1 << 14,
+                constraints_active: false,
+                translation: Some([0, 0]),
+            }),
+        };
+        let refs = VvcSliceReferences {
+            lists: [vec![binding; 2], vec![binding]],
+            collocated: None,
+        };
+        let entry = |offset| WpRefEntry {
+            luma_flag: true,
+            chroma_flag: true,
+            luma_weight: 4,
+            luma_offset: offset,
+            chroma_weight: [8, 8],
+            chroma_offset: [-offset, 2 * offset],
+        };
+        let tables = |base| ExplicitWpTables {
+            luma_log2_denom: 2,
+            chroma_log2_denom: 3,
+            l0: vec![entry(base), entry(base + 1)],
+            l1: vec![entry(base + 2)],
+        };
+        let weights = [tables(1), tables(4)];
+        // Four distinct keys. Repeat the first three with different neighbours.
+        let slots = [
+            (0, 1, 0),
+            (0, 0, 1),
+            (0, 0, 0),
+            (0, 0, 1),
+            (0, 0, 0),
+            (0, 1, 0),
+            (1, 0, 0),
+            (1, 0, 0),
+        ];
+        let record = |budget, depth, bcw_idx| -> Result<BlockMap> {
+            let mut builder = Builder::new(64, 8, 64, CROP, budget)?;
+            builder.skip_format = Some(SkipFormat {
+                depth,
+                chroma: VvcChromaFormat::Yuv444,
+            });
+            let mut field = MotionField::new(64, 8);
+            for (i, (slice_index, list, slot)) in slots.into_iter().enumerate() {
+                let x = i as u32 * 8;
+                let mv = MvField {
+                    available: true,
+                    mode_inter: true,
+                    pred_flag_l0: list == 0,
+                    pred_flag_l1: list == 1,
+                    ref_idx_l0: slot,
+                    ref_idx_l1: slot,
+                    bcw_idx,
+                    ..Default::default()
+                };
+                field.write_block(x, 0, 8, 8, mv);
+                let mut cu = CodingUnit {
+                    slice_index,
+                    mode: Mode::Inter,
+                    skip: true,
+                    merge: true,
+                    intra_mode: None,
+                    motion: InterMotion::Translational(capture::translations(mv, &refs)?),
+                    hpel_if_idx: Some(0),
+                    ..unit(x)
+                };
+                cu.skip_planes = builder.eligible_planes(
+                    &cu,
+                    &refs,
+                    Some(&weights[slice_index]),
+                    true,
+                    &field,
+                )?;
+                builder.push(cu)?;
+            }
+            builder.finish()
+        };
+        let base = index_bytes(32, slots.len());
+        let budget = base + 4 * size_of::<skip::WeightSlot>();
+        let map = record(budget, 10, 0).unwrap();
+        assert_eq!(map.retained_bytes(), budget);
+        assert_eq!(map.index.weights.len(), 4);
+        assert_eq!(
+            record(budget - 1, 10, 0),
+            Err(BlockMapError::BudgetExceeded)
+        );
+        for (i, offset) in [3, 2, 1, 2, 1, 3, 4, 4].into_iter().enumerate() {
+            for (plane, denom, factor) in [
+                (SkipPlane::Luma, 2, 1),
+                (SkipPlane::Cb, 3, -1),
+                (SkipPlane::Cr, 3, 2),
+            ] {
+                let op = map.skip_at(plane, 8 * i as u32, 0).unwrap();
+                let weight = op.weight().unwrap();
+                assert_eq!(weight.log2_denom, denom);
+                assert_eq!(weight.offset, factor * offset * 4);
+                assert_eq!(
+                    op.predict(|_| Some(300)).unwrap().value,
+                    (300 + factor * offset * 4) as u16
+                );
+            }
+        }
+        for map in [record(base, 16, 0).unwrap(), record(base, 10, 1).unwrap()] {
+            assert!(map.index.weights.is_empty());
+            assert!(map.skip_at(SkipPlane::Luma, 0, 0).is_none());
+            assert!(map.skip_at(SkipPlane::Cr, 0, 0).is_none());
         }
     }
 

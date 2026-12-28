@@ -96,7 +96,7 @@ pub(super) fn write(
         // (978)–(979) have the same rounding for either list.
         let mut uni = l0.or(l1).ok_or(DecodeError::InconsistentPicture)?;
         for p in &mut uni {
-            *p = uni_sample(*p, dst.bit_depth).0;
+            *p = uni_sample(*p, dst.bit_depth);
         }
         uni
     };
@@ -110,12 +110,14 @@ pub(super) fn write(
 }
 
 #[inline]
-pub(in crate::decode) fn uni_sample(value: i32, depth: u32) -> (i32, u32) {
-    let shift = 14u32.saturating_sub(depth).max(2);
-    (
-        ((value + (1 << (shift - 1))) >> shift).clamp(0, (1 << depth) - 1),
-        shift,
-    )
+pub(in crate::decode) fn uni_precision(depth: u32) -> u32 {
+    14u32.saturating_sub(depth).max(2)
+}
+
+#[inline]
+pub(in crate::decode) fn uni_sample(value: i32, depth: u32) -> i32 {
+    let shift = uni_precision(depth);
+    ((value + (1 << (shift - 1))) >> shift).clamp(0, (1 << depth) - 1)
 }
 
 pub(in crate::decode) fn luma_filter(phase: usize, alternative: bool) -> &'static [i16; 8] {

@@ -287,6 +287,7 @@ fn video_probes(_codec: &CodecKind, decode: Availability, candidates: bool) -> V
                         PlaneLayout::Yuv422,
                         PlaneLayout::Yuv444
                     ]);
+                    probes["trace_weighted_bit_depths"] = json!([8, 10, 12]);
                     "vvc_unfiltered_uni_skip"
                 }
                 .into();

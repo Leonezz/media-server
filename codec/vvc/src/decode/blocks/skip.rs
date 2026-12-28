@@ -1,9 +1,14 @@
-//! H.266 V4 §§8.5.2.13, 8.5.6.3.2, 8.5.6.3.4 and 8.5.6.6.2, Tables 27, 33.
+//! H.266 V4 §§8.5.2.13, 8.5.6.3.2, 8.5.6.3.4 and 8.5.6.6, Tables 27, 33.
 //! A verified skip CU has no residual. A single translational list excludes
 //! DMVR, BDOF and PROF. The picture admission proof excludes in-loop filters.
-use super::{BlockMap, CodingUnit, InterMotion, Mode, Translation, VvcReferenceSource};
+use super::{
+    BlockMap, Builder, CodingUnit, InterMotion, Mode, Result, Translation, VvcReferenceSource,
+    reserve,
+};
 use crate::{VvcChromaFormat, decode::rpr, output::VvcSliceReferences};
-use oxideav_h266::inter::ExplicitWpTables;
+use oxideav_h266::inter::{
+    ExplicitWpParams, ExplicitWpTables, MotionField, explicit_weighted_sample_pred,
+};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum Eligible {
@@ -15,9 +20,28 @@ pub(super) enum Eligible {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum SkipPlane {
     Luma,
-    /// Cb and Cr have the same motion and filter. Supply samples from
-    /// the requested component only.
-    Chroma,
+    Cb,
+    Cr,
+}
+
+/// Effective parameters used by §8.5.6.6.3 for this component.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct SkipWeight {
+    /// A luma-only flag also routes chroma through explicit composition
+    /// with its inferred identity parameters.
+    pub signalled: bool,
+    pub log2_denom: u32,
+    pub weight: i32,
+    /// Additive offset already scaled to the picture bit depth.
+    pub offset: i32,
+}
+
+// One entry per selected (slice, list, refIdx), even when two slots
+// resolve to the same DPB picture. No per-CU copy of the weight table.
+#[derive(PartialEq, Eq)]
+pub(super) struct WeightSlot {
+    key: (usize, usize, u8),
+    planes: [SkipWeight; 3],
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -28,6 +52,7 @@ pub struct Skip {
     pub bit_depth: u8,
     /// Only luma has an alternative half-sample interpolation filter.
     pub hpel_if_idx: Option<u8>,
+    weight: Option<SkipWeight>,
     motion_scale: [i32; 2],
     point: [u32; 2],
     size: [u32; 2],
@@ -67,55 +92,90 @@ impl CodingUnit {
         };
         matches!(motion.reference, VvcReferenceSource::Picture { .. }).then_some((list, motion))
     }
+}
 
+impl Builder {
     pub(super) fn eligible_planes<R>(
-        &self,
+        &mut self,
+        unit: &CodingUnit,
         references: &VvcSliceReferences<R>,
         weights: Option<&ExplicitWpTables>,
         single_tree: bool,
-    ) -> Eligible {
-        let Some((list, mv)) = self.skip_motion() else {
-            return Eligible::None;
+        field: &MotionField,
+    ) -> Result<Eligible> {
+        let Some(format) = self.skip_format else {
+            return Ok(Eligible::None);
+        };
+        let Some((list, mv)) = unit.skip_motion() else {
+            return Ok(Eligible::None);
         };
         // §§7.4.9, 8.5.6.3 and 8.5.6.6.1. A shifted window can have
         // unit ratios. Check the effective scaling of the selected slot.
-        if !references.lists[list]
-            .get(usize::from(mv.ref_idx))
-            .is_some_and(|r| r.active && r.scale.is_some_and(|s| !s.constraints_active))
+        if unit.hpel_if_idx.is_none_or(|i| i > 1)
+            || !references.lists[list]
+                .get(usize::from(mv.ref_idx))
+                .is_some_and(|r| r.active && r.scale.is_some_and(|s| !s.constraints_active))
+            || field
+                .get_at_luma(unit.rect.x as i32, unit.rect.y as i32)
+                .bcw_idx
+                != 0
         {
-            return Eligible::None;
+            return Ok(Eligible::None);
         }
         // The decoder uses explicit chroma composition if either weight
         // is signalled. Chroma-only weights still use the default Y path.
-        if let Some(weights) = weights {
-            let Some(entry) = weights.entry(list, i32::from(mv.ref_idx)) else {
-                return Eligible::None;
-            };
-            if entry.luma_flag {
-                return Eligible::None;
+        let idx = i32::from(mv.ref_idx);
+        if let Some(weights) = weights
+            && let Some(entry) = weights.entry(list, idx)
+            && (entry.luma_flag || entry.chroma_flag)
+        {
+            if !matches!(format.depth, 8 | 10 | 12) || (!entry.luma_flag && !single_tree) {
+                return Ok(if entry.luma_flag {
+                    Eligible::None
+                } else {
+                    Eligible::Luma
+                });
             }
-            if entry.chroma_flag {
-                return Eligible::Luma;
+            let key = (unit.slice_index, list, mv.ref_idx);
+            if let Err(at) = self.index.weights.binary_search_by_key(&key, |s| s.key) {
+                let free = self.budget.saturating_sub(self.index.retained_bytes());
+                let slots = &mut self.index.weights;
+                reserve(slots, slots.len() + 1, self.index.addresses.len(), free)?;
+                let planes = std::array::from_fn(|c| {
+                    let (signalled, log2_denom) = if c == 0 {
+                        (entry.luma_flag, weights.luma_log2_denom)
+                    } else {
+                        (entry.chroma_flag, weights.chroma_log2_denom)
+                    };
+                    let params = weights.params(list, idx, c as u32, u32::from(format.depth));
+                    SkipWeight {
+                        signalled,
+                        log2_denom,
+                        weight: params.weight,
+                        offset: params.offset,
+                    }
+                });
+                slots.insert(at, WeightSlot { key, planes });
             }
         }
-        if single_tree {
+        Ok(if single_tree {
             Eligible::All
         } else {
             Eligible::Luma
-        }
+        })
     }
 }
 
 impl BlockMap {
     /// Query coded component coordinates. Only a physical, single-list,
-    /// unweighted same-resolution prediction with a proved path to the
-    /// final component sample is eligible.
+    /// same-resolution prediction with a proved path to the final
+    /// component sample is eligible. Explicit WP requires 8, 10 or 12 bits.
     pub fn skip_at(&self, plane: SkipPlane, x: u32, y: u32) -> Option<Skip> {
         let format = self.skip_format?;
         let (sw, sh) = match plane {
             SkipPlane::Luma => (1, 1),
-            SkipPlane::Chroma if format.chroma == VvcChromaFormat::Monochrome => return None,
-            SkipPlane::Chroma => format.chroma.units(),
+            _ if format.chroma == VvcChromaFormat::Monochrome => return None,
+            SkipPlane::Cb | SkipPlane::Cr => format.chroma.units(),
         };
         let unit = self.at(x.checked_mul(sw)?, y.checked_mul(sh)?)?;
         let hpel = unit.hpel_if_idx.filter(|&index| index <= 1)?;
@@ -123,16 +183,27 @@ impl BlockMap {
         // per axis, before splitting the signed integer and fractional parts.
         let (hpel_if_idx, motion_scale) = match (plane, unit.skip_planes) {
             (SkipPlane::Luma, Eligible::Luma | Eligible::All) => (Some(hpel), [1, 1]),
-            (SkipPlane::Chroma, Eligible::All) => (None, [2 / sw as i32, 2 / sh as i32]),
+            (SkipPlane::Cb | SkipPlane::Cr, Eligible::All) => {
+                (None, [2 / sw as i32, 2 / sh as i32])
+            }
             _ => return None,
         };
         let (list, motion) = unit.skip_motion()?;
+        let key = (unit.slice_index, list, motion.ref_idx);
+        let weight = self
+            .index
+            .weights
+            .binary_search_by_key(&key, |s| s.key)
+            .ok()
+            .map(|i| self.index.weights[i].planes[plane as usize])
+            .filter(|w| plane != SkipPlane::Luma || w.signalled);
         Some(Skip {
             slice_index: unit.slice_index,
             list,
             motion,
             bit_depth: format.depth,
             hpel_if_idx,
+            weight,
             motion_scale,
             point: [x, y],
             size: [self.coded_width / sw, self.coded_height / sh],
@@ -141,6 +212,11 @@ impl BlockMap {
 }
 
 impl Skip {
+    /// Present only when the decoder used explicit composition.
+    pub fn weight(&self) -> Option<SkipWeight> {
+        self.weight
+    }
+
     /// Supply final DPB samples in coded component coordinates. Identity axes
     /// load one position, fractional axes all eight (Y) or four (Cb, Cr).
     /// A missing read rejects the whole operation, including edge taps.
@@ -203,7 +279,30 @@ impl Skip {
         }
         let depth = u32::from(self.bit_depth);
         let interpolated = rpr::separable(cx, cy, (depth - 8).min(4), |i, j| taps[j][i]);
-        let (value, fractional_bits) = rpr::uni_sample(interpolated, depth);
+        let fractional_bits = rpr::uni_precision(depth);
+        let value = if let Some(w) = self.weight {
+            let input = [interpolated];
+            let params = ExplicitWpParams {
+                weight: w.weight,
+                offset: w.offset,
+            };
+            *explicit_weighted_sample_pred(
+                1,
+                1,
+                (self.list == 0).then_some(&input[..]),
+                (self.list == 1).then_some(&input[..]),
+                self.list == 0,
+                self.list == 1,
+                w.log2_denom,
+                params,
+                params,
+                depth,
+            )
+            .ok()?
+            .first()?
+        } else {
+            rpr::uni_sample(interpolated, depth)
+        };
         Some(SkipPrediction {
             delta: mv,
             denominator,
@@ -256,6 +355,7 @@ mod tests {
                             },
                             bit_depth: depth as u8,
                             hpel_if_idx,
+                            weight: None,
                             motion_scale,
                             point: [x, y],
                             size: [9, 7],

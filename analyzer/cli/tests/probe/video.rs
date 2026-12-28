@@ -543,6 +543,7 @@ fn local_block_maps_distinguish_direct_references_from_sample_dependencies() {
             assert_eq!(video["trace_model"], "av2_inactive_bru_copy");
         } else {
             assert_eq!(video["trace_model"], "vvc_unfiltered_uni_skip");
+            assert_eq!(video["trace_weighted_bit_depths"], json!([8, 10, 12]));
             assert_eq!(
                 video["trace_chroma_layouts"],
                 json!(["Yuv420", "Yuv422", "Yuv444"])
@@ -691,6 +692,7 @@ fn vvc_skip_trace_respects_the_selected_weight_window_and_half_pel_filter() {
     assert_eq!(node["value"], 393);
     let op = &node["operations"][0];
     assert_eq!(op["hpel_if_idx"], 1);
+    assert!(op.get("weight").is_none());
     assert_eq!(op["phase"], json!([0, 8]));
     assert_eq!(op["interpolated"], 6294);
     assert_eq!(op["edges"].as_array().unwrap().len(), 8);
@@ -707,9 +709,36 @@ fn vvc_skip_trace_respects_the_selected_weight_window_and_half_pel_filter() {
     assert_eq!(node["value"], 633);
     assert_eq!(node["operations"][0]["slot"], 1);
     assert_eq!(node["operations"][0]["picture"], 0);
+    assert!(node["operations"][0].get("weight").is_none());
+    let right = report(&[
+        "video",
+        "trace",
+        weighted,
+        "--picture",
+        "2",
+        "--xy",
+        "64,63",
+        "--depth",
+        "1",
+        "--require-complete",
+    ]);
+    let nodes = right["data"]["graph"]["nodes"].as_array().unwrap();
+    assert_eq!(nodes.len(), 2);
+    for (i, prediction, offset, value) in [(0, 13744, -64, 795), (1, 12654, 68, 859)] {
+        let op = &nodes[i]["operations"][0];
+        assert_eq!(op["picture"], 1 - i);
+        assert_eq!(op["slot"], 0);
+        assert_eq!(op["interpolated"], prediction);
+        assert_eq!(
+            op["weight"],
+            json!({"signalled":true,"log2_denom":6,"weight":64,"offset":offset})
+        );
+        assert_eq!(nodes[i]["value"], value);
+    }
+    let read = &nodes[0]["operations"][0]["edges"][0];
+    assert_eq!(read["value"], 859);
+    assert_eq!(read["link"], json!({"node":1}));
     for (file, picture, xy) in [
-        (weighted, "2", "64,63"),
-        (weighted, "1", "32,8"),
         ("../../codec/vvc/tests/vtm-skip-shift.vvc", "1", "0,0"),
         ("../../codec/vvc/tests/vtm-skip-scale.vvc", "1", "0,0"),
         ("../../codec/vvc/tests/vtm-skip-sao.vvc", "1", "0,0"),
@@ -800,9 +829,100 @@ fn vvc_skip_trace_uses_coded_chroma_positions_and_actual_filter_reads() {
     assert_eq!(taps[0]["at"], json!([10, 0]));
     assert_eq!(taps[1]["at"], taps[0]["at"]);
     let weighted = "../../codec/vvc/tests/vtm-skip-420-weight.vvc";
-    probe(&skip_query(weighted, "63,63", "y"), 0);
-    for component in ["cb", "cr"] {
-        probe(&skip_query(weighted, "63,63", component), 4);
+    let y = report(&skip_query(weighted, "63,63", "y"));
+    assert!(
+        y["data"]["graph"]["nodes"][0]["operations"][0]
+            .get("weight")
+            .is_none()
+    );
+    for (component, offset, value) in [("cb", 64, 477), ("cr", -88, 620)] {
+        let result = report(&skip_query(weighted, "63,63", component));
+        let node = &result["data"]["graph"]["nodes"][0];
+        assert_eq!(node["value"], value);
+        assert_eq!(node["operations"][0]["weight"]["offset"], offset);
+    }
+    let inferred = report(&skip_query(
+        "../../codec/vvc/tests/vtm-skip-y-weight.vvc",
+        "63,63",
+        "cr",
+    ));
+    assert_eq!(
+        inferred["data"]["graph"]["nodes"][0]["operations"][0]["weight"],
+        json!({"signalled":false,"log2_denom":6,"weight":64,"offset":0})
+    );
+}
+
+#[cfg(feature = "deep-analysis")]
+#[test]
+fn vvc_explicit_skip_follows_l1_and_keeps_zero_weight_reads_terminal() {
+    // POC 1 (picture 2) selects L1[0] = POC 2 (picture 1).
+    let file = "../../codec/vvc/tests/vtm-skip-420-wp.vvc";
+    for (c, weight, offset, first, internal, value) in [
+        ("y", 56, 108, 446, 4772, 369),
+        ("cb", 71, 28, 398, 6347, 468),
+        ("cr", 56, -20, 571, 9135, 480),
+    ] {
+        let result = report(&[
+            "video",
+            "trace",
+            file,
+            "--picture",
+            "2",
+            "--xy",
+            "32,8",
+            "--component",
+            c,
+            "--require-complete",
+        ]);
+        let node = &result["data"]["graph"]["nodes"][0];
+        let op = &node["operations"][0];
+        assert_eq!(node["value"], value);
+        assert_eq!(op["list"], 1);
+        assert_eq!(op["slot"], 0);
+        assert_eq!(op["poc"], 2);
+        assert_eq!(op["picture"], 1);
+        assert_eq!(op["edges"][0]["value"], first);
+        assert_eq!(op["interpolated"], internal);
+        assert_eq!(
+            op["weight"],
+            json!({"signalled":true,"log2_denom":6,"weight":weight,"offset":offset})
+        );
+    }
+    let file = "../../codec/vvc/tests/vtm-skip-422-wp.vvc";
+    for (xy, slice, weight, offset, value) in [("8,8", 0, 71, 6, 117), ("96,56", 1, 57, -16, 70)] {
+        let result = report(&skip_query(file, xy, "cb"));
+        let node = &result["data"]["graph"]["nodes"][0];
+        let op = &node["operations"][0];
+        assert_eq!(node["value"], value);
+        assert_eq!(op["slice"], slice);
+        assert_eq!(op["picture"], 0);
+        assert_eq!(op["list"], 0);
+        assert_eq!(op["slot"], 0);
+        assert_eq!(op["weight"]["weight"], weight);
+        assert_eq!(op["weight"]["offset"], offset);
+    }
+    let file = "../../codec/vvc/tests/vtm-skip-zero-wp.vvc";
+    for (c, first, internal) in [("cb", 411, 6543), ("cr", 597, 9432)] {
+        let mut query = skip_query(file, "8,8", c).to_vec();
+        query.extend(["--depth", "3", "--require-complete"]);
+        let result = report(&query);
+        let nodes = result["data"]["graph"]["nodes"].as_array().unwrap();
+        assert_eq!(nodes.len(), 1);
+        assert_eq!(nodes[0]["value"], 400);
+        let op = &nodes[0]["operations"][0];
+        assert_eq!(op["interpolated"], internal);
+        assert_eq!(
+            op["weight"],
+            json!({"signalled":true,"log2_denom":6,"weight":0,"offset":400})
+        );
+        let reads = op["edges"].as_array().unwrap();
+        assert_eq!(reads[0]["value"], first);
+        assert_eq!(reads.len(), 16);
+        assert!(
+            reads
+                .iter()
+                .all(|e| e["role"] == "loaded_only" && e["link"] == "loaded_only")
+        );
     }
 }
 
@@ -865,7 +985,9 @@ fn vvc_skip_trace_scales_each_chroma_axis_before_resolving_negative_phases() {
         }
         let weighted = format!("../../codec/vvc/tests/vtm-skip-{layout}-weight.vvc");
         probe(&skip_query(&weighted, "63,63", "y"), 0);
-        probe(&skip_query(&weighted, "63,63", "cr"), 4);
+        let cr = report(&skip_query(&weighted, "63,63", "cr"));
+        let op = &cr["data"]["graph"]["nodes"][0]["operations"][0];
+        assert_eq!(op["weight"]["offset"], -22 << (depth - 8));
     }
     let gray = "../../codec/vvc/tests/vtm-skip-gray.vvc";
     probe(&skip_query(gray, "63,63", "y"), 0);

@@ -7,7 +7,7 @@ use analyzer_playback::{
     DecodeState, PlaneLayout,
     dependencies::{
         Link, Point, ReadRole, SampleRead,
-        native::{Operation, Request, Sample, Samples},
+        native::{Operation, Request, Sample, Samples, VvcWeight},
     },
     model::PictureGeometry,
     reconstruction::Component,
@@ -69,10 +69,12 @@ pub(super) fn samples(
     let component = request.component;
     let plane = match (component, current.frame.layout()) {
         (Component::Y, _) => SkipPlane::Luma,
-        (
-            Component::Cb | Component::Cr,
-            PlaneLayout::Yuv420 | PlaneLayout::Yuv422 | PlaneLayout::Yuv444,
-        ) => SkipPlane::Chroma,
+        (Component::Cb, PlaneLayout::Yuv420 | PlaneLayout::Yuv422 | PlaneLayout::Yuv444) => {
+            SkipPlane::Cb
+        }
+        (Component::Cr, PlaneLayout::Yuv420 | PlaneLayout::Yuv422 | PlaneLayout::Yuv444) => {
+            SkipPlane::Cr
+        }
         _ => return Err(Link::Unverified),
     };
     let map = current
@@ -135,10 +137,21 @@ fn sample(
         return Err(Link::InputMismatch);
     }
     let mut reads = Vec::new();
+    let weight = skip.weight().map(|w| VvcWeight {
+        signalled: w.signalled,
+        log2_denom: w.log2_denom,
+        weight: w.weight,
+        offset: w.offset,
+    });
+    let mut failure = Link::InputMismatch;
     let result = skip
         .predict(|tap| {
-            let value = source.at(component, tap.at)?;
+            let Some(value) = source.at(component, tap.at) else {
+                failure = Link::OutsideCrop;
+                return None;
+            };
             let role = match tap.weights {
+                _ if weight.is_some_and(|w| w.weight == 0) => ReadRole::LoadedOnly,
                 [64, 64] => ReadRole::IntegerSample,
                 [0, _] | [_, 0] => ReadRole::LoadedOnly,
                 weights => ReadRole::Fir(weights),
@@ -150,7 +163,7 @@ fn sample(
             reads.push(read);
             Some(value)
         })
-        .ok_or(Link::OutsideCrop)?;
+        .ok_or(failure)?;
     if result.value != value {
         return Err(Link::InputMismatch);
     }
@@ -165,6 +178,7 @@ fn sample(
         phase: result.phase,
         interpolated: result.interpolated,
         fractional_bits: result.fractional_bits,
+        weight,
     };
     Ok(Sample {
         unit,

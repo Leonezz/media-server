@@ -47,6 +47,16 @@ pub struct Sample {
     pub reads: Vec<SampleRead>,
 }
 
+/// Effective H.266 §8.5.6.6.3 parameters for the selected component and slot.
+#[derive(Clone, Copy, Debug, Serialize)]
+pub struct VvcWeight {
+    pub signalled: bool,
+    pub log2_denom: u32,
+    pub weight: i32,
+    /// Includes the bit-depth shift. The denominator applies before this offset.
+    pub offset: i32,
+}
+
 #[derive(Clone, Copy, Debug, Serialize)]
 #[serde(tag = "operation", rename_all = "snake_case")]
 pub enum Operation {
@@ -70,6 +80,8 @@ pub enum Operation {
         phase: [u8; 2],
         interpolated: i32,
         fractional_bits: u32,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        weight: Option<VvcWeight>,
     },
 }
 

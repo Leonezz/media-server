@@ -3,7 +3,7 @@ use codec_vvc::{
     VvcAccessUnit, VvcAccessUnitAssembler, VvcNalUnit, VvcNaluType,
     decode::{
         BlockMap, BlockMapError, DecodeError, Decoder, HashCheck, HashError, HashMethod,
-        InterMotion, Mode, Picture, Rect, SkipPlane, Translation,
+        InterMotion, Mode, Picture, Rect, SkipPlane, SkipWeight, Translation,
     },
     output::VvcReferenceSource,
 };
@@ -362,11 +362,10 @@ fn check_chroma_crop(
             height: 120
         }
     );
-    let (left, top) = (x / sw, y / sh);
     assert_eq!(map.units().iter().filter(|u| u.skip).count(), skip_count);
-    assert!(map.skip_at(SkipPlane::Chroma, 128 / sw, 4).is_none());
-    assert!(map.skip_at(SkipPlane::Chroma, 4, 128 / sh).is_none());
-    assert!(map.skip_at(SkipPlane::Chroma, u32::MAX, 4).is_none());
+    assert!(map.skip_at(SkipPlane::Cb, 128 / sw, 4).is_none());
+    assert!(map.skip_at(SkipPlane::Cr, 4, 128 / sh).is_none());
+    assert!(map.skip_at(SkipPlane::Cb, u32::MAX, 4).is_none());
     assert!(
         pictures
             .iter()
@@ -377,65 +376,232 @@ fn check_chroma_crop(
             }]))
     );
 
+    for (component, expected) in (1..=2).zip(digests) {
+        check_skip_samples(
+            &pictures,
+            component,
+            (sw, sh),
+            expected_counts,
+            expected,
+            |_| None,
+        );
+    }
+}
+
+#[test]
+fn skip_explicit_weights_match_every_vtm_component_and_tap() {
+    // VTM 24.0, QP 28, WeightedPredMethod=1. Fade the
+    // vtm-affine-prof luma and two distinct moving chroma gradients.
+    // 4:2:0 uses a B GOP in decoding order 0, 2, 1. POC 1 selects
+    // L1[0] = POC 2. The two lowdelay P controls select L0[0] = POC 0.
+    // 4:2:2 has one 64-pixel column per slice. Change the second SH's
+    // luma (delta, offset) to (-15, -31), chroma (deltas, delta offsets)
+    // to ([-7, 13], [-30, 31]) and refresh DPH from DecoderApp.
+    // The independent oracle uses D_HEADER, D_BLOCK_STATISTICS_ALL
+    // (MotionBufLX and IMVMode), VTM filter tables and (982)–(993).
+    // VTM and FFmpeg reproduce identical complete output planes.
+    for (data, depth, chroma, skips, expected) in [
+        (
+            include_bytes!("../vtm-skip-420-wp.vvc").as_slice(),
+            10,
+            (2, 2),
+            48,
+            [
+                (
+                    (56, 108),
+                    [0, 3840, 113824],
+                    "a4490da39dd34568b8ee39250562f459ce3d101f078588717a475794ced156a3",
+                ),
+                (
+                    (71, 28),
+                    [0, 960, 12240],
+                    "b2c4c6eac2fef659afab765b0b8ccfe6623c98b32ac24d7ddc7517692ad2e9c5",
+                ),
+                (
+                    (56, -20),
+                    [0, 960, 12240],
+                    "04c69ad707012bd9680a1b5f844e0fa9600f0a2d17c7b1289926648c57786d0c",
+                ),
+            ],
+        ),
+        (
+            include_bytes!("../vtm-skip-422-wp.vvc").as_slice(),
+            8,
+            (2, 1),
+            70,
+            [
+                (
+                    (56, 27),
+                    [0, 6816, 170112],
+                    "10503b5fd2540d687e322798100f10019f57b16b52c0ef94a04acf0695a92f2e",
+                ),
+                (
+                    (71, 6),
+                    [0, 3408, 29952],
+                    "6aa19ce1af97d07f3ce48d340c4cee2c44625a41eb6d985eeed9a63bb1591955",
+                ),
+                (
+                    (56, -5),
+                    [0, 3408, 29952],
+                    "3d6c1c8ebbeb1106c80ce94043231529046f8d6203719331c67c9f3825ac78c4",
+                ),
+            ],
+        ),
+        (
+            include_bytes!("../vtm-skip-444-wp.vvc").as_slice(),
+            12,
+            (1, 1),
+            35,
+            [
+                (
+                    (56, 432),
+                    [0, 3264, 152224],
+                    "39e9421c3364b347845448cccb5e178715fbbe9fe539567d15b71f743e2f58be",
+                ),
+                (
+                    (71, 96),
+                    [0, 3264, 39840],
+                    "e4f9adc528c30429baada28d2aac5c8fb28ac093911f04e3c68ac22ce5f72bd5",
+                ),
+                (
+                    (56, -80),
+                    [0, 3264, 39840],
+                    "91f8016027022450848eb6574bbc5587eba9400236b1b1bd8263240a61d83ef1",
+                ),
+            ],
+        ),
+    ] {
+        let pictures = alongside(data, BUDGET);
+        let pair = &pictures[pictures.len() - 2..];
+        let map = pair[1].block_map().unwrap();
+        assert_eq!(pair[1].bit_depth(), depth);
+        let list = usize::from(chroma == (2, 2));
+        let second_slice = |x| chroma == (2, 1) && x >= 64;
+        for unit in map.units().iter().filter(|u| u.skip) {
+            let op = map
+                .skip_at(SkipPlane::Luma, unit.rect.x, unit.rect.y)
+                .unwrap();
+            assert_eq!(op.slice_index, usize::from(second_slice(unit.rect.x)));
+            assert_eq!(op.list, list);
+            assert_eq!(op.motion.ref_idx, 0);
+            assert_eq!(
+                op.motion.reference.poc(),
+                Some(if list == 1 { 2 } else { 0 })
+            );
+        }
+        assert_eq!(map.units().iter().filter(|u| u.skip).count(), skips);
+        assert!(
+            pictures
+                .iter()
+                .all(|p| p.hash_checks().eq([HashCheck::Compared {
+                    method: HashMethod::Md5,
+                    y: true,
+                    chroma: Some([true, true])
+                }]))
+        );
+        for (component, ((weight, offset), counts, digest)) in expected.into_iter().enumerate() {
+            check_skip_samples(
+                pair,
+                component,
+                if component == 0 { (1, 1) } else { chroma },
+                counts,
+                digest,
+                |x| {
+                    let (weight, offset) = if second_slice(x) {
+                        [(49, -31), (57, -16), (77, 5)][component]
+                    } else {
+                        (weight, offset)
+                    };
+                    Some(SkipWeight {
+                        signalled: true,
+                        log2_denom: 6,
+                        weight,
+                        offset,
+                    })
+                },
+            );
+        }
+        let units = assemble(data);
+        let mut cold = Decoder::with_block_maps(BUDGET);
+        let (last, sources) = units.split_last().unwrap();
+        for source in sources {
+            cold.decode_without_block_map(source).unwrap();
+        }
+        let replay = cold.decode(last).unwrap().unwrap();
+        assert_eq!(replay.block_map().unwrap(), map);
+    }
+}
+
+fn check_skip_samples(
+    pictures: &[Picture],
+    component: usize,
+    (sw, sh): (u32, u32),
+    expected_counts: [usize; 3],
+    expected: &str,
+    weight: impl Fn(u32) -> Option<SkipWeight>,
+) {
+    let map = pictures[1].block_map().unwrap();
+    let plane = [SkipPlane::Luma, SkipPlane::Cb, SkipPlane::Cr][component];
+    let (left, top) = (map.crop.x / sw, map.crop.y / sh);
     // Independent raster digests from VTM D_BLOCK_STATISTICS_ALL
-    // MotionBufL0, m_chromaFilter and raw DPB samples. Hash
+    // MotionBufLX, interpolation filters and raw DPB samples. Hash
     // little-endian coordinates, motion, phases, pre/post-rounding
     // predictions and every loaded tap, including its two coefficients.
-    for (component, expected) in (1..=2).zip(digests) {
-        let reference: Vec<_> = pictures[0].rows(component).collect();
-        let output: Vec<_> = pictures[1].rows(component).collect();
-        let mut digest = Sha256::new();
-        let mut counts = [0; 3];
-        let mut taps = Vec::with_capacity(16);
-        for y in top..top + map.crop.height / sh {
-            for x in left..left + map.crop.width / sw {
-                let Some(op) = map.skip_at(SkipPlane::Chroma, x, y) else {
-                    continue;
-                };
-                assert_eq!(op.hpel_if_idx, None);
-                taps.clear();
-                let prediction = op.predict(|tap| {
-                    let (u, v) = tap.at;
-                    let value = *reference
-                        .get(v.checked_sub(top)? as usize)?
-                        .get(u.checked_sub(left)? as usize)?;
-                    taps.push((tap, value));
-                    Some(value)
-                });
-                let Some(p) = prediction else {
-                    counts[0] += 1;
-                    continue;
-                };
-                assert_eq!(p.denominator, 32);
-                assert_eq!(
-                    p.delta,
-                    [
-                        op.motion.dx_16 * 2 / sw as i32,
-                        op.motion.dy_16 * 2 / sh as i32
-                    ]
-                );
-                assert_eq!(p.value, output[(y - top) as usize][(x - left) as usize]);
-                counts[1] += 1;
-                counts[2] += taps.len();
-                digest.update(x.to_le_bytes());
-                digest.update(y.to_le_bytes());
-                digest.update(p.delta[0].to_le_bytes());
-                digest.update(p.delta[1].to_le_bytes());
-                digest.update(p.phase);
-                digest.update(p.interpolated.to_le_bytes());
-                digest.update(p.value.to_le_bytes());
-                for (tap, value) in &taps {
-                    digest.update(tap.at.0.to_le_bytes());
-                    digest.update(tap.at.1.to_le_bytes());
-                    digest.update(tap.weights[0].to_le_bytes());
-                    digest.update(tap.weights[1].to_le_bytes());
-                    digest.update(value.to_le_bytes());
-                }
+    let reference: Vec<_> = pictures[0].rows(component).collect();
+    let output: Vec<_> = pictures[1].rows(component).collect();
+    let mut digest = Sha256::new();
+    let mut counts = [0; 3];
+    let mut taps = Vec::with_capacity(64);
+    for y in top..top + map.crop.height / sh {
+        for x in left..left + map.crop.width / sw {
+            let Some(op) = map.skip_at(plane, x, y) else {
+                continue;
+            };
+            assert_eq!(op.hpel_if_idx.is_some(), component == 0);
+            assert_eq!(op.weight(), weight(x * sw));
+            taps.clear();
+            let prediction = op.predict(|tap| {
+                let (u, v) = tap.at;
+                let value = *reference
+                    .get(v.checked_sub(top)? as usize)?
+                    .get(u.checked_sub(left)? as usize)?;
+                taps.push((tap, value));
+                Some(value)
+            });
+            let Some(p) = prediction else {
+                counts[0] += 1;
+                continue;
+            };
+            let scale = if component == 0 { 1 } else { 2 };
+            assert_eq!(p.denominator, 16 * scale as u8);
+            assert_eq!(
+                p.delta,
+                [
+                    op.motion.dx_16 * scale / sw as i32,
+                    op.motion.dy_16 * scale / sh as i32
+                ]
+            );
+            assert_eq!(p.value, output[(y - top) as usize][(x - left) as usize]);
+            counts[1] += 1;
+            counts[2] += taps.len();
+            digest.update(x.to_le_bytes());
+            digest.update(y.to_le_bytes());
+            digest.update(p.delta[0].to_le_bytes());
+            digest.update(p.delta[1].to_le_bytes());
+            digest.update(p.phase);
+            digest.update(p.interpolated.to_le_bytes());
+            digest.update(p.value.to_le_bytes());
+            for (tap, value) in &taps {
+                digest.update(tap.at.0.to_le_bytes());
+                digest.update(tap.at.1.to_le_bytes());
+                digest.update(tap.weights[0].to_le_bytes());
+                digest.update(tap.weights[1].to_le_bytes());
+                digest.update(value.to_le_bytes());
             }
         }
-        assert_eq!(counts, expected_counts);
-        assert_eq!(format!("{:x}", digest.finalize()), expected);
     }
+    assert_eq!(counts, expected_counts);
+    assert_eq!(format!("{:x}", digest.finalize()), expected);
 }
 
 #[test]
@@ -444,7 +610,7 @@ fn skip_monochrome_has_no_placeholder_chroma_prediction() {
     let pictures = alongside(include_bytes!("../vtm-skip-gray.vvc"), BUDGET);
     let map = pictures[1].block_map().unwrap();
     assert!(map.skip_at(SkipPlane::Luma, 0, 0).is_some());
-    assert!(map.skip_at(SkipPlane::Chroma, 0, 0).is_none());
+    assert!(map.skip_at(SkipPlane::Cb, 0, 0).is_none());
 }
 
 #[test]
@@ -479,14 +645,32 @@ fn skip_chroma_only_weights_leave_unweighted_luma_available() {
         let pictures = alongside(data, BUDGET);
         let map = pictures[1].block_map().unwrap();
         assert_eq!(map.units().len(), 1);
-        assert_eq!(
-            map.skip_at(SkipPlane::Luma, 63, 63).unwrap().motion,
-            coded(0, 0, 0, 0)
-        );
-        assert!(
-            map.skip_at(SkipPlane::Chroma, position.0, position.1)
-                .is_none()
-        );
+        let y = map.skip_at(SkipPlane::Luma, 63, 63).unwrap();
+        assert_eq!(y.motion, coded(0, 0, 0, 0));
+        assert_eq!(y.weight(), None);
+        for (plane, c, offset) in [(SkipPlane::Cb, 1, 16), (SkipPlane::Cr, 2, -22)] {
+            let skip = map.skip_at(plane, position.0, position.1).unwrap();
+            assert_eq!(
+                skip.weight(),
+                Some(SkipWeight {
+                    signalled: true,
+                    log2_denom: 6,
+                    weight: 64,
+                    offset: offset << (skip.bit_depth - 8),
+                })
+            );
+            let prediction = skip
+                .predict(|tap| {
+                    assert_eq!(tap.at, position);
+                    Some(pictures[0].rows(c).nth(position.1 as usize).unwrap()[position.0 as usize])
+                })
+                .unwrap();
+            assert_eq!(prediction.value, output[c]);
+        }
+        // One CU, one selected slot. Losing even one byte drops only the map.
+        let bounded = alongside(data, map.retained_bytes() - 1);
+        assert_eq!(bounded[1].block_map(), Err(BlockMapError::BudgetExceeded));
+        same_picture(&pictures[1], &bounded[1]);
         assert_eq!(pictures[0].rows(1).next().unwrap()[0], first_cb);
         assert_eq!(
             [0, 1, 2].map(|c| pictures[1].rows(c).next().unwrap()[0]),
@@ -505,8 +689,105 @@ fn skip_chroma_only_weights_leave_unweighted_luma_available() {
     let pictures = alongside(data, BUDGET);
     let map = pictures[1].block_map().unwrap();
     assert!(map.at(63, 63).unwrap().skip);
-    assert!(map.skip_at(SkipPlane::Chroma, 31, 31).is_none());
+    for (c, plane) in [SkipPlane::Luma, SkipPlane::Cb, SkipPlane::Cr]
+        .into_iter()
+        .enumerate()
+    {
+        let skip = map.skip_at(plane, 31, 31).unwrap();
+        assert_eq!(
+            skip.weight(),
+            Some(SkipWeight {
+                signalled: c == 0,
+                log2_denom: 6,
+                weight: 64,
+                offset: if c == 0 { 64 } else { 0 },
+            })
+        );
+        let prediction = skip
+            .predict(|tap| {
+                assert_eq!(tap.at, (31, 31));
+                Some(pictures[0].rows(c).nth(31).unwrap()[31])
+            })
+            .unwrap();
+        assert_eq!(prediction.value, pictures[1].rows(c).nth(31).unwrap()[31]);
+    }
     assert!(pictures[0].rows(1).eq(pictures[1].rows(1)));
+}
+
+#[test]
+fn skip_zero_weight_still_reads_every_fractional_input() {
+    // VTM 24.0 WeightedPredMethod=1. Replace the second 10-bit frame's
+    // moving chroma with two flat planes. Both weights drop to zero.
+    let pictures = alongside(include_bytes!("../vtm-skip-zero-wp.vvc"), BUDGET);
+    let map = pictures[1].block_map().unwrap();
+    assert_eq!(map.skip_at(SkipPlane::Luma, 8, 8).unwrap().weight(), None);
+    for (c, plane, internal) in [(1, SkipPlane::Cb, 6543), (2, SkipPlane::Cr, 9432)] {
+        let skip = map.skip_at(plane, 4, 4).unwrap();
+        assert_eq!(
+            skip.weight(),
+            Some(SkipWeight {
+                signalled: true,
+                log2_denom: 6,
+                weight: 0,
+                offset: 400
+            })
+        );
+        let mut reads = 0;
+        let value = skip
+            .predict(|tap| {
+                reads += 1;
+                Some(pictures[0].rows(c).nth(tap.at.1 as usize).unwrap()[tap.at.0 as usize])
+            })
+            .unwrap();
+        assert_eq!(reads, 16);
+        assert_eq!(value.interpolated, internal);
+        assert_eq!(value.value, 400);
+        assert_eq!(value.value, pictures[1].rows(c).nth(4).unwrap()[4]);
+        assert!(
+            skip.predict(|tap| (tap.at != (0, 2)).then_some(0))
+                .is_none()
+        );
+    }
+}
+
+#[test]
+fn invalid_weighted_slice_tail_cannot_publish_partial_weights_or_references() {
+    let bytes = include_bytes!("../vtm-skip-weighted.vvc");
+    let valid = assemble(bytes);
+    // VTM rejects the alignment bit after the last weighted CU of POC 1.
+    let mut damaged = bytes.to_vec();
+    damaged[1123] ^= 1;
+    let broken = assemble(&damaged);
+    let expected = alongside(bytes, BUDGET);
+    for budget in [BUDGET, expected[2].block_map().unwrap().retained_bytes()] {
+        let mut decoder = Decoder::with_block_maps(budget);
+        decoder.decode(&broken[0]).unwrap().unwrap();
+        let Err(DecodeError::Backend(cause)) = decoder.decode(&broken[1]) else {
+            panic!("expected a damaged CABAC tail");
+        };
+        assert!(matches!(
+            cause.source().unwrap().downcast_ref::<DecodeError>(),
+            Some(DecodeError::Syntax(
+                codec_vvc::VvcCodecError::InvalidField {
+                    field: "rbsp_alignment_zero_bit",
+                    ..
+                }
+            ))
+        ));
+        assert!(matches!(
+            decoder.decode(&valid[2]),
+            Err(DecodeError::MissingReference)
+        ));
+        for (index, au) in valid.iter().enumerate() {
+            let pic = decoder.decode(au).unwrap().unwrap();
+            same_picture(&pic, &expected[index]);
+            if index == 1 && budget < BUDGET {
+                assert_eq!(pic.block_map(), Err(BlockMapError::BudgetExceeded));
+            } else if index == 2 {
+                assert_eq!(pic.block_map(), expected[index].block_map());
+            }
+        }
+    }
 }
 
 #[test]
@@ -559,7 +840,7 @@ fn skip_trace_excludes_shifted_windows_and_active_filters() {
             InterMotion::Translational([Some(_), None])
         ));
         assert!(map.skip_at(SkipPlane::Luma, 0, 0).is_none());
-        assert!(map.skip_at(SkipPlane::Chroma, 0, 0).is_none());
+        assert!(map.skip_at(SkipPlane::Cb, 0, 0).is_none());
         assert!(pictures[1].hash_checks().eq([HashCheck::Compared {
             method: HashMethod::Md5,
             y: true,
@@ -597,9 +878,28 @@ fn skip_trace_selects_weights_per_slot_inside_one_slice() {
             map.at(64, y).unwrap().motion,
             InterMotion::Translational([Some(coded(0, 1, 0, 0)), None])
         );
-        assert!(map.skip_at(SkipPlane::Luma, 64, y).is_none());
-        assert!(map.skip_at(SkipPlane::Chroma, 31, y / 2).is_some());
-        assert!(map.skip_at(SkipPlane::Chroma, 32, y / 2).is_none());
+        let right = map.skip_at(SkipPlane::Luma, 64, y).unwrap();
+        assert_eq!(right.weight().unwrap().offset, -64);
+        let predicted = right
+            .predict(|tap| {
+                assert_eq!(tap.at, (64, y));
+                Some(pictures[1].rows(0).nth(y as usize).unwrap()[64])
+            })
+            .unwrap();
+        assert_eq!(
+            predicted.value,
+            pictures[2].rows(0).nth(y as usize).unwrap()[64]
+        );
+        for plane in [SkipPlane::Cb, SkipPlane::Cr] {
+            assert_eq!(map.skip_at(plane, 31, y / 2).unwrap().weight(), None);
+            assert!(
+                map.skip_at(plane, 32, y / 2)
+                    .unwrap()
+                    .weight()
+                    .unwrap()
+                    .signalled
+            );
+        }
     }
     assert_eq!(pictures[1].rows(0).nth(63).unwrap()[64], 859);
     assert_eq!(&pictures[2].rows(0).nth(63).unwrap()[63..65], &[633, 795]);

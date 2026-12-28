@@ -490,13 +490,13 @@ impl Capture {
                         } else if unit.ctu_address != ctu.ctu_addr_rs {
                             return Err(BlockMapError::Inconsistent);
                         }
-                        if builder.skip_format.is_some() {
-                            unit.skip_planes = unit.eligible_planes(
-                                references,
-                                weights,
-                                info.tree == TreeType::SingleTree,
-                            );
-                        }
+                        unit.skip_planes = builder.eligible_planes(
+                            &unit,
+                            references,
+                            weights,
+                            info.tree == TreeType::SingleTree,
+                            walker.motion_field(),
+                        )?;
                         builder.record(unit, walker.motion_field(), references)
                     });
                     if let Err(error) = recorded {
