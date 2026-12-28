@@ -82,6 +82,7 @@ pub struct ContainerConfigs {
     pub(crate) audio_configs: imbl::HashMap<FrameId, crate::audio::IndexedAudioConfig>,
     pub(crate) matroska: matroska::Records,
     pub(crate) loc_packets: imbl::HashMap<crate::TransportId, crate::PacketId>,
+    pub(crate) rtp_evidence: imbl::HashMap<crate::TransportId, crate::RtpEvidence>,
     pub(crate) ogg: ogg::Records,
     pub(crate) ivf: ivf::IvfRecords,
     pub(crate) mp4: mp4::Mp4Records,
@@ -113,6 +114,29 @@ impl RecordMetadata {
 }
 
 impl ContainerConfigs {
+    pub fn record_rtp_evidence(
+        &mut self,
+        record: crate::TransportId,
+        evidence: crate::RtpEvidence,
+    ) {
+        self.rtp_evidence.insert(record, evidence);
+    }
+
+    /// Resolve a late datagram only through the original capture unit.
+    pub fn link_rtp_packet(
+        &mut self,
+        record: crate::TransportId,
+        unit: u64,
+        packet: crate::PacketId,
+    ) {
+        if let Some(evidence) = self.rtp_evidence.get_mut(&record)
+            && evidence.unit == unit
+            && evidence.packet_id.is_none()
+        {
+            evidence.packet_id = Some(packet);
+        }
+    }
+
     pub(crate) fn metadata(&self, id: FrameId) -> RecordMetadata {
         self.project
             .and_then(|lookup| lookup(self, id))

@@ -319,7 +319,9 @@ impl Input {
                 },
                 1,
             ),
-            Self::Tap(_, TapEvent::Qos(_)) => (0, 1),
+            // One runtime decision and its explicit input link, including
+            // a link waiting for the datagram to arrive.
+            Self::Tap(_, TapEvent::Qos(_)) => (0, 2),
         }
     }
 }
@@ -529,7 +531,16 @@ impl WireTap for CaptureWriter {
     fn on_event(&mut self, now: Instant, event: TapEvent) {
         // In a reconstructed FLV, the core's container index establishes exact
         // tag/frame links. Other clients need the separate correlation events.
-        if matches!(&event, TapEvent::Qos(qos) if self.0.format == analyzer_inputs::formats::FLV || !matches!(qos, TapQosEvent::FrameLineage { .. } | TapQosEvent::RtxRecovered { .. }))
+        if let TapEvent::Qos(qos) = &event
+            && (self.0.format == analyzer_inputs::formats::FLV
+                || !matches!(
+                    qos,
+                    TapQosEvent::FrameLineage { .. }
+                        | TapQosEvent::SequenceGap { .. }
+                        | TapQosEvent::RtxRecovered { .. }
+                        | TapQosEvent::RtxSkipped { .. }
+                        | TapQosEvent::RtpAdmission { .. }
+                ))
         {
             return;
         }
@@ -1063,6 +1074,82 @@ where
 mod tests {
     use super::*;
     use media_core::MediaFrame;
+
+    #[test]
+    fn rtp_evidence_charges_each_input_link_before_admission_and_omits_feedback_text() {
+        use client_utils::tap::{TapRtpAdmission, TapRtpSource};
+
+        let limits = CaptureLimits {
+            max_bytes: 0,
+            max_records: 5,
+        };
+        let feed = Arc::new(Feed::new(analyzer_inputs::formats::RTSP, limits, 0));
+        let mut tap = CaptureWriter(feed.clone());
+        let source = TapRtpSource {
+            unit: TapUnitId(9),
+            track_key: 1,
+            media_ssrc: Some(7),
+            generation: Some(TapUnitId(4)),
+        };
+        let now = Instant::now();
+        for event in [
+            TapQosEvent::Feedback {
+                kind: "NACK",
+                direction: TapDir::Tx,
+                detail: "PRIVATE".into(),
+            },
+            TapQosEvent::RtpAdmission {
+                source,
+                seq: 12,
+                decision: TapRtpAdmission::Accepted,
+            },
+            TapQosEvent::SequenceGap {
+                source,
+                expected_seq: 11,
+                actual_seq: 12,
+            },
+            TapQosEvent::RtxRecovered {
+                source,
+                rtx_ssrc: 8,
+                rtx_seq: 20,
+                recovered_seq: 11,
+                repaired_gap: true,
+            },
+        ] {
+            tap.on_event(now, TapEvent::Qos(event));
+        }
+        let mut inbox = feed.inbox.lock().unwrap();
+        let boundary = inbox.boundary(limits);
+        assert_eq!(boundary.accepted_inputs, 2);
+        assert_eq!(boundary.usage.records, 4);
+        assert_eq!(
+            boundary.first_rejected,
+            Some(CaptureRejection {
+                input: CaptureInput::Qos,
+                exceeded: CaptureLimit::Records,
+                bytes: 0,
+                records: Some(2),
+            })
+        );
+        let mut acc = LiveSessionAccumulator::new("rtp", analyzer_inputs::formats::RTSP);
+        for input in std::mem::take(&mut inbox.pending) {
+            input.apply(&mut acc, Some(now));
+        }
+        let session = acc.snapshot().unwrap();
+        assert_eq!(session.transport.len(), 2);
+        assert!(matches!(
+            session
+                .queries()
+                .rtp_evidence(session.transport[1].id)
+                .unwrap()
+                .decision,
+            analyzer_core::RtpDecision::SequenceGap {
+                expected_seq: 11,
+                actual_seq: 12
+            }
+        ));
+        assert!(session.packets.is_empty());
+    }
 
     fn test_handle() -> (LiveCaptureHandle, mpsc::Receiver<ClientControl>) {
         let (control_tx, control_rx) = mpsc::channel(1);

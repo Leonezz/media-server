@@ -105,6 +105,10 @@ pub struct RtpHeader {
     /// Optional profile-defined header extension following the CSRC list when the X bit is set.
     #[wire(syntax = "5.3.1")]
     header_extension: Option<RtpHeaderExtension>,
+    /// Local provenance accompanying the header through payload reassembly.
+    /// Neither transmitted nor reconstructed from sequence numbers.
+    #[wire(skip)]
+    pub origins: crate::packet::sequencer::PacketOrigins,
 }
 
 pub const ONE_BYTE_EXTENSION_PROFILE: u16 = 0xBEDE;
@@ -634,6 +638,7 @@ impl RtpHeader {
                 ssrc,
                 csrc_list: CsrcList(csrc_list),
                 header_extension,
+                origins: Default::default(),
             },
             padding,
         ))

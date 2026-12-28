@@ -58,6 +58,67 @@ pub struct Records<C = ()> {
     pub signaling: crate::SnapshotVec<SignalingEvent>,
 }
 
+/// Receive-side evidence from one concrete RTP input, scoped to this
+/// session. The unit is a capture identity, independent of RTP sequence
+/// numbers. Its optional packet link refers to the observed datagram, never
+/// to synthetic bytes reconstructed by a loss detector.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize)]
+pub struct RtpEvidence {
+    pub unit: u64,
+    pub packet_id: Option<PacketId>,
+    pub track_key: u64,
+    pub media_ssrc: Option<u32>,
+    /// First observed accepted unit of this reorder window, when known.
+    pub generation: Option<u64>,
+    pub decision: RtpDecision,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum RtpDecision {
+    /// The triggering packet advanced a high-water mark. Loss is not final.
+    SequenceGap {
+        expected_seq: u16,
+        actual_seq: u16,
+    },
+    /// A recovered OSN is a decapsulation result. The flag describes only
+    /// the loss detector. Admission and media contribution are separate.
+    RtxRecovered {
+        rtx_ssrc: u32,
+        rtx_seq: u16,
+        recovered_seq: u16,
+        repaired_gap: bool,
+    },
+    RtxSkipped {
+        rtx_ssrc: u32,
+        rtx_seq: u16,
+        reason: RtxSkip,
+    },
+    Admission {
+        seq: u16,
+        outcome: RtpAdmission,
+    },
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum RtpAdmission {
+    Accepted,
+    Resynchronized,
+    AlreadyBuffered,
+    BehindWindow,
+    RetiredSource,
+    UnexpectedPayloadType,
+    IngestFailed,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum RtxSkip {
+    PaddingProbe,
+    Malformed,
+}
+
 /// Immutable queries belonging to exactly one published revision. Readers
 /// opt in to independent capabilities. No optional service is a prerequisite
 /// for navigating a track, its timestamps, diagnostics or original bytes.
@@ -116,6 +177,11 @@ pub trait SessionQueries: Any + Debug + Send + Sync {
     /// A separate metadata record may belong to exactly one packet even
     /// when none of its bytes are present in the packet's payload.
     fn related_packet(&self, _record: TransportId) -> Option<PacketId> {
+        None
+    }
+    /// Runtime observations are absent from recordings without a receive tap.
+    /// A packet can have several independent records and zero or more frames.
+    fn rtp_evidence(&self, _record: TransportId) -> Option<&RtpEvidence> {
         None
     }
     fn backlink_width(&self) -> Option<usize> {
