@@ -278,17 +278,16 @@ pub(super) fn columns<S>(au: &CodedPicture<'_, S>) -> Option<FilterPlan> {
     {
         return None;
     }
-    // An implicit 32x32 TU may be smaller than MinCbSizeY.
     let min_cb = 1 << (2 + sps.sps_log2_min_luma_coding_block_size_minus2);
-    let min_record = if kind == VvcSliceType::I
-        && min_cb == 8
-        && au.slices().iter().any(|s| super::slice_lmcs(au, s))
-    {
-        // Charge the same conservative four-sample grid as MinCbSizeY
-        // 4. The adjacent-column window needs both component views and
-        // any ISP backup, even when all original luma CUs are larger.
+    let mapped_intra =
+        kind == VvcSliceType::I && au.slices().iter().any(|s| super::slice_lmcs(au, s));
+    let min_record = if mapped_intra {
+        // Mapped columns need separate component views and the ISP
+        // backup regardless of the original CU size. Charge the same
+        // conservative four-sample grid for every MinCbSizeY.
         4
     } else if tiled {
+        // An implicit 32x32 TU may be smaller than MinCbSizeY.
         min_cb.min(32)
     } else {
         min_cb

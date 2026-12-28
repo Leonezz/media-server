@@ -487,15 +487,22 @@ fn mapped_columns_keep_the_uhd_work_bound_with_real_deblocking() {
 }
 
 #[test]
-fn min_cb_eight_keeps_the_original_leaves_and_bounds_the_filter_views() {
+fn larger_minimum_blocks_keep_the_original_leaves_and_bound_the_filter_views() {
     // WPP, TB32, 42 ISP blocks. The last column and row in this
     // 392x264 picture are each only eight samples thick. The second
     // stream has no row restarts and allows DBF across full tiles.
     let wpp = include_bytes!("../../../../vtm-wpp-slices-joint128-lmcs-min8.vvc");
     let plain = include_bytes!("../../../../vtm-slices-joint128-lmcs-min8.vvc");
-    for (stream, count, at, size, hash, trace) in [
+    let min16 = include_bytes!("../../../../vtm-wpp-slices-joint128-lmcs-min16.vvc");
+    // 416x288, no WPP and four ISP blocks. The final WPP stream
+    // uses MinCbSizeY 64 and MaxTbSizeY 32. Each 128x128 CU has
+    // sixteen implicit luma TBs and still owns just one scale.
+    let min32 = include_bytes!("../../../../vtm-slices-joint128-lmcs-min32.vvc");
+    let min64 = include_bytes!("../../../../vtm-wpp-slices-joint128-lmcs-min64.vvc");
+    for (stream, min_cb, count, at, size, hash, trace) in [
         (
             &wpp[..],
+            8,
             287,
             (391, 263),
             8,
@@ -504,16 +511,44 @@ fn min_cb_eight_keeps_the_original_leaves_and_bounds_the_filter_views() {
         ),
         (
             &plain[..],
+            8,
             39,
             (128, 128),
             128,
             "9677e0519417e2308f2a5fc7a8cea059987e523add2ad2dc3bac42cf3979152e",
             "dbb195c9e3a9c2fb5794212dc2ecfe7914ef36101e74569885f915ba102a11ba",
         ),
+        (
+            &min16[..],
+            16,
+            39,
+            (128, 128),
+            128,
+            "227e4bb21df1a7e22cfce3e4fddf0e00b2fa1ce14d6ef1212e1a588f696c3faa",
+            "dbb195c9e3a9c2fb5794212dc2ecfe7914ef36101e74569885f915ba102a11ba",
+        ),
+        (
+            &min32[..],
+            32,
+            50,
+            (415, 287),
+            32,
+            "3227a427522a90701914646afee31b1b1469d7fd05531a967c9b9fb521da477e",
+            "4899a8fede3542ee508a329a496efdf5e5f26c85b2e537aa6a00d649c026db0d",
+        ),
+        (
+            &min64[..],
+            64,
+            32,
+            (128, 128),
+            128,
+            "d85c5ba82a299641afbd45b1e4e4e9fec1f0b3ad15774a76ac8abdc621c05347",
+            "7c1cbb0c6c2d223d01a5888d88ea92fb64bc2e09d522ec703658a310fe3557cc",
+        ),
     ] {
         let frame = &assemble(stream)[0];
         let seq = frame.config().sequence();
-        assert_eq!(seq.sps_log2_min_luma_coding_block_size_minus2, 1);
+        assert_eq!(4 << seq.sps_log2_min_luma_coding_block_size_minus2, min_cb);
         let batch = VvcOutputOrder::default().observe(frame, ()).unwrap();
         DecodeSupport::default().advance(frame, &batch).unwrap();
         let pictures = alongside(stream, BUDGET);
@@ -540,20 +575,19 @@ fn min_cb_eight_keeps_the_original_leaves_and_bounds_the_filter_views() {
         "VVC slice 3, CABAC subset 1 at slice data RBSP byte 94, local CTU row 1",
         "byte_alignment_bit_equal_to_zero",
     );
-}
-
-#[test]
-fn larger_minimum_blocks_cannot_fall_back_to_native_lmcs_columns() {
-    let stream = include_bytes!("../../../../vtm-wpp-slices-joint128-lmcs-min16.vvc");
-    for bytes in [&stream[..], &stream[..442]] {
-        let frame = &assemble(bytes)[0];
-        assert_eq!(
-            frame
-                .config()
-                .sequence()
-                .sps_log2_min_luma_coding_block_size_minus2,
-            2
-        );
-        super::super::super::unsupported(frame, "filtered intra LMCS columns");
-    }
+    check_termination(
+        min64,
+        0,
+        4811,
+        "VVC slice 3, CABAC subset 1 at slice data RBSP byte 502, local CTU row 1",
+        "byte_alignment_bit_equal_to_one",
+    );
+    // The previous native fallback silently returned other pixels
+    // when the decoded picture hash was absent.
+    let without_hash = &alongside(&min16[..442], BUDGET)[0];
+    assert!(without_hash.hash_checks().next().is_none());
+    assert_eq!(
+        native_sha256(without_hash),
+        "227e4bb21df1a7e22cfce3e4fddf0e00b2fa1ce14d6ef1212e1a588f696c3faa"
+    );
 }
