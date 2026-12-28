@@ -1,6 +1,6 @@
 //! Validate the projected AV2 geometry without reproducing the decoder's
 //! filter tables. Only the backend chooses the actual per-block filter.
-use super::{Blend, Point, ReadRole, SampleRead, SubUnitId};
+use super::{Av2Translation, Blend, Point, ReadRole, SampleRead, SubUnitId};
 use serde::Serialize;
 
 /// Resolved AV2 interpolation filter (§§5.20.7, 7.13.3.18).
@@ -55,6 +55,69 @@ impl Av2Cwp {
 pub enum Av2CompoundWeight {
     ImplicitMask(Av2ImplicitMask),
     Cwp(Av2Cwp),
+}
+
+/// AV2 §7.13.3.17. Picture dimensions are unpadded luma sizes. The
+/// prediction block and its sampling grid use the selected component.
+#[derive(Clone, Copy, Debug, Serialize)]
+pub struct Av2ScaledGrid {
+    pub current_size: [u32; 2],
+    pub reference_size: [u32; 2],
+    pub block_origin: [u32; 2],
+    pub block_size: [u32; 2],
+    /// Signed reference position at the block origin, including phase rounding.
+    pub start_1024: [i32; 2],
+    /// Advance per output sample in 1/1024 of a reference component sample.
+    pub step_1024: [u16; 2],
+}
+
+impl Av2ScaledGrid {
+    /// Check the reported geometry independently of the filter. The scale
+    /// applies once at the MC origin. A rounded step advances inside the unit.
+    fn anchor(
+        self,
+        prediction: &Av2SamplePrediction,
+        coded: Point,
+        axes: [u8; 2],
+    ) -> Option<[i64; 2]> {
+        if self.current_size == self.reference_size {
+            return None;
+        }
+        let mut anchor = [0; 2];
+        for i in 0..2 {
+            let current = i64::from(self.current_size[i]);
+            let reference = i64::from(self.reference_size[i]);
+            let sub = i64::from(axes[i] / Av2Translation::DENOMINATOR);
+            let point = i64::from([coded.0, coded.1][i]);
+            let origin = i64::from(self.block_origin[i]);
+            let size = i64::from(self.block_size[i]);
+            if current == 0
+                || reference > 2 * current
+                || current > 16 * reference
+                || point * sub >= current
+                || origin * sub % 4 != 0
+                || !matches!(size * sub, 4 | 8 | 16 | 32 | 64)
+                || !(origin..origin + size).contains(&point)
+                || ((reference + 7) & !7) / sub != i64::from(prediction.reference_extent[i])
+            {
+                return None;
+            }
+            let scale = ((reference << 14) + current / 2) / current;
+            let step = (scale + 8) >> 4;
+            let mv = i64::from(prediction.delta[i]) * 16 / i64::from(axes[i]);
+            let centered = (16 * origin + mv + 8) * scale - (8 << 14);
+            let start = centered.signum() * ((centered.abs() + 128) >> 8) + 32;
+            let position = start + (point - origin) * step;
+            if start != i64::from(self.start_1024[i])
+                || step != i64::from(self.step_1024[i])
+                || (position >> 6) & 15 != i64::from(prediction.phase_16[i])
+            {
+                return None;
+            }
+            anchor[i] = position >> 10;
+        }
+        Some(anchor)
+    }
 }
 
 /// A single filtered prediction or one unrounded input of a compound prediction.
@@ -175,8 +238,9 @@ impl Av2SamplePrediction {
         axes: [u8; 2],
         bit_depth: u8,
         reads: &[SampleRead],
+        scale: Option<Av2ScaledGrid>,
     ) -> bool {
-        let integer = self.phase_16 == [0, 0];
+        let integer = scale.is_none() && self.phase_16 == [0, 0];
         if integer != self.filter.is_none()
             || self.coefficient_denominator != Self::COEFFICIENT_DENOMINATOR
         {
@@ -187,21 +251,39 @@ impl Av2SamplePrediction {
         } else {
             8
         };
-        let [w, h] = self.phase_16.map(|p| if p == 0 { 1 } else { span });
+        let (mut origin, [w, h]) = if let Some(grid) = scale {
+            let Some(anchor) = grid.anchor(self, coded, axes) else {
+                return false;
+            };
+            // The scaled ring fills all eight rows, even at vertical
+            // phase zero. Scaled bilinear always loads a 2x2 footprint.
+            let width = if span == 8 && self.phase_16[0] == 0 {
+                1
+            } else {
+                span
+            };
+            (anchor, [width, span])
+        } else {
+            for i in 0..2 {
+                let units = i32::from(axes[i]);
+                let phase = self.delta[i].rem_euclid(units) * 16 / units;
+                if phase != i32::from(self.phase_16[i])
+                    || [coded.0, coded.1][i] >= self.reference_extent[i]
+                {
+                    return false;
+                }
+            }
+            (
+                self.start(coded, axes),
+                self.phase_16.map(|p| if p == 0 { 1 } else { span }),
+            )
+        };
         if reads.len() != w * h {
             return false;
         }
-        let mut origin = self.start(coded, axes);
-        for i in 0..2 {
-            let units = i32::from(axes[i]);
-            let phase = self.delta[i].rem_euclid(units) * 16 / units;
-            if phase != i32::from(self.phase_16[i])
-                || [coded.0, coded.1][i] >= self.reference_extent[i]
-            {
-                return false;
-            }
-            if phase != 0 && span == 8 {
-                origin[i] -= 3;
+        for (base, count) in origin.iter_mut().zip([w, h]) {
+            if count == 8 {
+                *base -= 3;
             }
         }
         let mut weights = [[0i16; 8]; 2];
@@ -241,8 +323,21 @@ impl Av2SamplePrediction {
                         *old = weight;
                     }
                 }
-                ReadRole::LoadedOnly if span == 8 => {}
+                ReadRole::LoadedOnly
+                    if span == 8
+                        || (scale.is_some()
+                            && (0..2).any(|i| self.phase_16[i] == 0 && pos[i] == 1)) => {}
                 _ => return false,
+            }
+        }
+        // A zero phase selects only the center even when other taps were loaded.
+        for (i, count) in [w, h].into_iter().enumerate() {
+            if self.phase_16[i] == 0 {
+                let mut identity = [0; 8];
+                identity[if count == 8 { 3 } else { 0 }] = i16::from(self.coefficient_denominator);
+                if weights[i] != identity {
+                    return false;
+                }
             }
         }
         // The active support is the Cartesian product of nonzero weights.

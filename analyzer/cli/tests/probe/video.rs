@@ -560,6 +560,7 @@ fn local_block_maps_distinguish_direct_references_from_sample_dependencies() {
                     "av2_inactive_copy",
                     "av2_integer_translation",
                     "av2_fractional_translation",
+                    "av2_scaled_translation",
                     "av2_compound_translation"
                 ])
             );
@@ -573,6 +574,7 @@ fn local_block_maps_distinguish_direct_references_from_sample_dependencies() {
                 json!(["regular", "smooth", "sharp", "bilinear"])
             );
             assert_eq!(video["trace_fractional_max_luma_leaf_side"], 64);
+            assert_eq!(video["trace_scaled_max_luma_leaf_side"], 64);
             assert_eq!(
                 video["trace_translation_components"],
                 json!(["y", "cb", "cr"])

@@ -42,15 +42,18 @@ pub enum Operation {
     /// the visible luma block when captured for AV2.
     Pixel,
     /// Follow verified prediction inputs at --xy. AV2 supports whole-picture
-    /// inactive BRU copies and unscaled translation with one reference or
-    /// two combined by plain average, implicit border mask or signed CWP
+    /// inactive BRU copies and translation with one reference (including
+    /// resampling) or two unscaled references combined by plain average,
+    /// implicit border mask or signed CWP
     /// (explicit or inherited from a skip candidate). Negative weights contribute.
     /// Zero-weight inputs keep their reads but end the chain. Excludes wedge
     /// and difference masks, refinement, residuals and loop filters
     /// (8- or 10-bit Y and 4:2:0, 4:2:2 or 4:4:4
-    /// Cb/Cr). Chroma needs a single owning luma block. Fractional translation
-    /// uses regular, smooth, sharp or bilinear filters. Fractional and compound
-    /// translations require luma leaves up to 64x64. All AV2 modes require visible
+    /// Cb/Cr). Chroma needs a single owning luma block. Fractional and scaled
+    /// translation use regular, smooth, sharp or bilinear filters. Scaling
+    /// reports the reference grid in 1/1024 component samples. Fractional, scaled
+    /// and compound translations require luma leaves up to 64x64.
+    /// All AV2 modes require visible
     /// source samples and an output without display grain. VVC
     /// supports unfiltered translational Skip or AMVP
     /// without coded residuals for Y and 4:2:0, 4:2:2 or 4:4:4 Cb/Cr.

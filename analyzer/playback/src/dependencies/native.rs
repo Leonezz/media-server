@@ -9,6 +9,7 @@ use serde::Serialize;
 mod av2;
 pub use av2::{
     Av2CompoundWeight, Av2Cwp, Av2CwpSource, Av2Filter, Av2ImplicitMask, Av2SamplePrediction,
+    Av2ScaledGrid,
 };
 
 /// Maximum logical samples in one separable prediction kernel.
@@ -102,6 +103,11 @@ pub enum Operation {
         component_denominators: Option<[u8; 2]>,
     },
     Av2FractionalTranslation(Av2SamplePrediction),
+    Av2ScaledTranslation {
+        scale: Av2ScaledGrid,
+        #[serde(flatten)]
+        prediction: Av2SamplePrediction,
+    },
     Av2CompoundTranslation {
         /// Ordered AV2 RefFrame index, distinct from the local ref_idx and DPB slot.
         ref_list: u8,
@@ -247,29 +253,21 @@ impl Node {
             {
                 return Err(Link::InputMismatch);
             }
-            if let Operation::Av2IntegerTranslation {
-                source_unit,
-                denominator,
-                component_denominators,
-                ..
-            }
-            | Operation::Av2FractionalTranslation(Av2SamplePrediction {
-                source_unit,
-                denominator,
-                component_denominators,
-                ..
-            })
-            | Operation::Av2CompoundTranslation {
-                prediction:
-                    Av2SamplePrediction {
-                        source_unit,
-                        denominator,
-                        component_denominators,
-                        ..
-                    },
-                ..
-            } = leg.operation
-            {
+            let translation = match leg.operation {
+                Operation::Av2IntegerTranslation {
+                    source_unit,
+                    denominator,
+                    component_denominators,
+                    ..
+                } => Some((source_unit, denominator, component_denominators)),
+                Operation::Av2FractionalTranslation(p)
+                | Operation::Av2ScaledTranslation { prediction: p, .. }
+                | Operation::Av2CompoundTranslation { prediction: p, .. } => {
+                    Some((p.source_unit, p.denominator, p.component_denominators))
+                }
+                _ => None,
+            };
+            if let Some((source_unit, denominator, component_denominators)) = translation {
                 let axes = av2_axes()?;
                 if source.units.first() != Some(&source_unit)
                     || component_denominators != (address.component != Component::Y).then_some(axes)
@@ -286,7 +284,16 @@ impl Node {
                     (Operation::Av2FractionalTranslation(op), reads)
                         if op.filter.is_some()
                             && op.interpolated == i32::from(sample.value)
-                            && op.matches(sample.coded, axes, sample.bit_depth, reads) => {}
+                            && op.matches(sample.coded, axes, sample.bit_depth, reads, None) => {}
+                    (Operation::Av2ScaledTranslation { prediction, scale }, reads)
+                        if prediction.interpolated == i32::from(sample.value)
+                            && prediction.matches(
+                                sample.coded,
+                                axes,
+                                sample.bit_depth,
+                                reads,
+                                Some(scale),
+                            ) => {}
                     (
                         Operation::Av2CompoundTranslation {
                             prediction,
@@ -295,7 +302,13 @@ impl Node {
                         },
                         reads,
                     ) if fractional_bits == Av2SamplePrediction::COMPOUND_BITS
-                        && prediction.matches(sample.coded, axes, sample.bit_depth, reads) => {}
+                        && prediction.matches(
+                            sample.coded,
+                            axes,
+                            sample.bit_depth,
+                            reads,
+                            None,
+                        ) => {}
                     _ => return Err(Link::InputMismatch),
                 }
             }

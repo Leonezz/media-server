@@ -497,6 +497,112 @@ mod tests {
         assert_eq!(full.nodes[0].operations[0].edges.len(), MAX_INPUT_READS);
     }
 
+    #[test]
+    fn scaled_av2_checks_the_grid_and_only_follows_the_active_row_at_zero_phase() {
+        use analyzer_playback::dependencies::{
+            ReadRole,
+            native::{Av2SamplePrediction, Av2ScaledGrid},
+        };
+        let bytes = include_bytes!("../../../../codec/av2/tests/data/avm-scaled-420-8.obu");
+        let (s, request, frame) = av2_probe(bytes.to_vec(), PictureId(1), (5, 6));
+        // Both points use the same 32x16 leaf. At x=60 the last horizontal
+        // coefficient is zero, but the scaled kernel still reads padded
+        // column 47 outside the 47-wide source. Reject just this probe.
+        let points = Request {
+            positions: Positions::Coded(&[(60, 54), (59, 54)]),
+            ..request
+        };
+        let batch = native_samples(&s, points, &mut || false).unwrap();
+        assert!(matches!(batch[0], Err(Link::OutsideCrop)));
+        assert_eq!(batch[1].as_ref().unwrap().value, 79);
+        let sample = native_samples(&s, request, &mut || false)
+            .unwrap()
+            .remove(0)
+            .unwrap();
+        let reject = |edit: fn(&mut Av2ScaledGrid, &mut Av2SamplePrediction)| {
+            let mut bad = sample.clone();
+            let Sources::Single(input) = &mut bad.sources else {
+                panic!()
+            };
+            let Operation::Av2ScaledTranslation { scale, prediction } = &mut input.operation else {
+                panic!()
+            };
+            edit(scale, prediction);
+            assert!(matches!(
+                Graph::from_native(&s, request, &frame, bad, Limits::default()),
+                Err(DependencyError::Region {
+                    reason: Link::InputMismatch,
+                    ..
+                })
+            ));
+        };
+        // A single unit in Q10 need not change the observed phase or output.
+        reject(|g, _| g.start_1024[0] += 1);
+        reject(|g, _| g.step_1024[1] += 1);
+        reject(|g, _| g.reference_size[0] += 1);
+        reject(|g, _| g.current_size[1] = 0);
+        reject(|g, _| g.block_origin[0] = 8);
+        reject(|g, _| g.block_size[1] = 4);
+        reject(|_, p| p.reference_extent[0] = 47);
+        reject(|_, p| p.phase_16[0] = 1);
+        reject(|_, p| p.delta[1] = 0);
+        reject(|_, p| p.filter = None);
+        let mut bad = sample.clone();
+        let Sources::Single(input) = &mut bad.sources else {
+            panic!()
+        };
+        // A zero-phase kernel cannot select a different row, even if
+        // the resulting weights still form a normalized Cartesian product.
+        input.reads[3].role = ReadRole::LoadedOnly;
+        input.reads[4].role = ReadRole::Fir([64, 64]);
+        assert!(matches!(
+            Graph::from_native(&s, request, &frame, bad, Limits::default()),
+            Err(DependencyError::Region {
+                reason: Link::InputMismatch,
+                ..
+            })
+        ));
+        let limits = Limits {
+            depth: 1,
+            probes: 2,
+            ..Limits::default()
+        };
+        let graph = trace_native(
+            &s,
+            request,
+            &frame,
+            limits,
+            |s, q, stop| {
+                if let Positions::Coded(points) = q.positions {
+                    assert_eq!(q.picture, PictureId(0));
+                    assert_eq!(points, &[(3, 5)]);
+                }
+                native_samples(s, q, stop)
+            },
+            || false,
+        )
+        .unwrap();
+        let root = &graph.nodes[0];
+        assert_eq!(root.value, 168);
+        let edges = &root.operations[0].edges;
+        assert_eq!(edges.len(), 8);
+        assert_eq!(edges[3].link, Link::Unverified);
+        assert_eq!(
+            edges.iter().filter(|e| e.link == Link::LoadedOnly).count(),
+            7
+        );
+        let bounded = Limits {
+            bytes: graph.json().unwrap().len() * 3 / 4,
+            ..limits
+        };
+        assert!(matches!(
+            Graph::from_native(&s, request, &frame, sample, bounded),
+            Err(DependencyError::ByteLimit { .. })
+        ));
+        let replay = trace_native(&s, request, &frame, limits, native_samples, || false).unwrap();
+        assert_eq!(replay.json().unwrap(), graph.json().unwrap());
+    }
+
     fn compound_av2(
         masked: bool,
         visible: (u32, u32),
@@ -508,16 +614,16 @@ mod tests {
             assert_eq!(bytes[19] & 0x20, 0);
             bytes[19] |= 0x20;
         }
-        compound_probe(bytes, PictureId(4), visible)
+        av2_probe(bytes, PictureId(4), visible)
     }
 
-    fn compound_probe(
+    fn av2_probe(
         bytes: Vec<u8>,
         picture: PictureId,
         visible: (u32, u32),
     ) -> (AnalysisSession, Request<'static>, DecodedVideoFrame) {
         let s = Inputs::from_source(
-            ByteSource::from_bytes("compound.obu", bytes.into()),
+            ByteSource::from_bytes("prediction.obu", bytes.into()),
             AV2_OBU,
         )
         .unwrap();
@@ -658,7 +764,7 @@ mod tests {
             Av2Cwp, Av2CwpSource, Av2ImplicitMask, Blend,
         };
         let bytes = include_bytes!("../../../../codec/av2/tests/data/avm-cwp-420-8.obu");
-        let (s, request, frame) = compound_probe(bytes.to_vec(), PictureId(2), (8, 0));
+        let (s, request, frame) = av2_probe(bytes.to_vec(), PictureId(2), (8, 0));
         let limits = Limits {
             depth: 1,
             probes: 2,

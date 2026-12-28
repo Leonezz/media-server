@@ -134,7 +134,7 @@ fn integer_luma_keeps_the_actual_edge_read_and_rejects_coincidental_matches() {
         (tiles, "3", "192,0", "y"),     // partial BRU
         (groups, "4", "192,192", "y"),  // weighted, 95 -> 97
         (groups, "4", "220,192", "y"),  // same weighted block, 50 -> 50
-        (scaled, "3", "0,0", "y"),      // zero MV with reference resampling
+        (scaled, "1", "0,0", "y"),      // scaled leaf with residual
         (filtered, "1", "24,24", "y"),  // integer MV with active filters
     ] {
         probe(
@@ -303,6 +303,177 @@ fn fractional_sampling_uses_plane_phases_and_rejects_residuals() {
             ],
             4,
         );
+    }
+}
+
+// AVM 1.0.0, two synthetic I420 frames. For f=0,1 and p=0,1,2 clamp
+// x=j+f*dx/d, y=i+f*dy/d to the plane, with d=8 for Y and 16 for Cb/Cr.
+// round(2^(depth-8)*(128+30*sin(.19x+.23y+p)+27*cos(.37x-.21y+p)
+//                    +15*sin(.60x+.07y+p)+11*cos(.11x+.27y+p))).
+// avmenc --obu --passes=1 --threads=1 --limit=2 --cpu-used=5 --lag-in-frames=0
+// --kf-max-dist=99 --test-decode=fatal --i420 --profile=0 --width=64 --height=h
+// --input-chroma-subsampling-x=1 --input-chroma-subsampling-y=1 --bit-depth=depth
+// --input-bit-depth=depth --end-usage=q --qp=q --resize-mode=1
+// --resize-kf-denominator=k --resize-denominator=t and --enable-<tool>=0 for
+// warped-motion, warp-extend, warp-delta, warp-causal, six-param-warp-delta,
+// opfl-refine, refinemv, tip, bawp, global-motion, deblocking, cdef, gdf, ccso,
+// restoration. For (depth,h,q,k,t,dx,dy), avmdec --rawvideo --skip-film-grain
+// --output-bit-depth=depth gives these SHA-256 digests.
+// (8,64,135,11,8,-7,9) af54d87060560592e4e739157d0c3f4f48433e812d0e3d2b878b35690ce3172c
+// (10,56,124,8,13,-9,12) eaf968ab687a34a1b42f1cff0205272e4092a49ae90678c2b39988b4b70516bb
+const SCALED_8: &str = "../../codec/av2/tests/data/avm-scaled-420-8.obu";
+const SCALED_10: &str = "../../codec/av2/tests/data/avm-scaled-420-10.obu";
+
+fn scaled_prediction(file: &str, picture: &str, xy: &str, component: &str) -> Value {
+    let mut r = report(&[
+        "video",
+        "trace",
+        file,
+        "--picture",
+        picture,
+        "--xy",
+        xy,
+        "--component",
+        component,
+        "--require-complete",
+    ]);
+    let node = &mut r["data"]["graph"]["nodes"][0];
+    assert!(node.get("blend").is_none());
+    assert_eq!(node["operations"].as_array().unwrap().len(), 1);
+    let op = node["operations"][0].take();
+    assert_eq!(op["operation"], "av2_scaled_translation");
+    assert_eq!(op["interpolated"], node["value"]);
+    assert_eq!(op["denominator"], 8);
+    assert_eq!(op["coefficient_denominator"], 64);
+    op
+}
+
+#[test]
+fn scaled_translation_uses_the_plane_block_origin_and_the_rounded_step() {
+    // Only change interpolation_filter at media bits [4437,4439).
+    // Scaling (32,10) afresh would give vertical phase 0 instead of 1.
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("scale.obu");
+    for (i, (filter, values)) in [
+        ("regular", [544, 673, 360, 594]),
+        ("smooth", [544, 668, 368, 596]),
+        ("sharp", [547, 674, 358, 594]),
+        ("bilinear", [544, 672, 363, 596]),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let mut data = std::fs::read(SCALED_10).unwrap();
+        assert_eq!(data[554] & 6, 0);
+        data[554] |= (i as u8) << 1;
+        std::fs::write(&path, data).unwrap();
+        for (j, (xy, component, phase)) in [
+            ("32,10", "y", [3, 1]),
+            ("32,13", "y", [3, 0]),
+            ("32,0", "cb", [12, 15]),
+            ("32,0", "cr", [12, 15]),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let op = scaled_prediction(path.to_str().unwrap(), "1", xy, component);
+            assert_eq!(op["interpolated"], values[j]);
+            assert_eq!(op["filter"], filter);
+            assert_eq!(op["phase_16"], json!(phase));
+            assert_eq!(op["delta"], json!([-8, 6]));
+            let scale = &op["scale"];
+            assert_eq!(scale["current_size"], json!([39, 34]));
+            assert_eq!(scale["reference_size"], json!([64, 56]));
+            assert_eq!(scale["step_1024"], json!([1680, 1687]));
+            if component == "y" {
+                assert_eq!(scale["block_origin"], json!([32, 0]));
+                assert_eq!(scale["block_size"], json!([8, 16]));
+                assert_eq!(scale["start_1024"], json!([52454, 1628]));
+            } else {
+                assert_eq!(op["component_denominators"], json!([16, 16]));
+                assert_eq!(op["reference_extent"], json!([32, 28]));
+                assert_eq!(scale["block_origin"], json!([16, 0]));
+                assert_eq!(scale["block_size"], json!([4, 8]));
+                assert_eq!(scale["start_1024"], json!([26407, 996]));
+            }
+            let edges = op["edges"].as_array().unwrap();
+            assert_eq!(edges.len(), if filter == "bilinear" { 4 } else { 64 });
+            if j == 1 {
+                let row = if filter == "bilinear" { 0 } else { 3 };
+                for (k, edge) in edges.iter().enumerate() {
+                    if k / edges.len().isqrt() != row {
+                        assert_eq!(edge["link"], "loaded_only");
+                    }
+                }
+            }
+        }
+    }
+    let op = scaled_prediction(SCALED_10, "1", "0,32", "y");
+    assert_eq!(op["scale"]["start_1024"], json!([-900, 55598]));
+    assert_eq!(op["interpolated"], 485);
+    let edge = &op["edges"][9];
+    assert_eq!(edge["extended_from"], json!([-3, 52]));
+    assert_eq!(edge["at"], json!([0, 52]));
+    assert_eq!(edge["role"]["fir"], json!([1, 1]));
+    assert_eq!(edge["value"], 410);
+}
+
+#[test]
+fn scaled_zero_phase_keeps_prefetched_rows_and_rejects_hidden_padding() {
+    for (xy, component, at, value) in [
+        ("5,6", "y", [3, 5], 168),
+        ("12,2", "cb", [4, 1], 103),
+        ("12,2", "cr", [4, 1], 76),
+    ] {
+        let op = scaled_prediction(SCALED_8, "1", xy, component);
+        assert_eq!(op["scale"]["reference_size"], json!([47, 47]));
+        assert_eq!(op["scale"]["step_1024"], json!([752, 752]));
+        let side = if component == "y" { 48 } else { 24 };
+        assert_eq!(op["reference_extent"], json!([side, side]));
+        assert_eq!(op["delta"], json!([-6, 8]));
+        assert_eq!(op["phase_16"], json!([0, 0]));
+        let edges = op["edges"].as_array().unwrap();
+        assert_eq!(edges.len(), 8);
+        assert_eq!(edges[3]["at"], json!(at));
+        assert_eq!(edges[3]["value"], value);
+        assert_eq!(edges[3]["role"]["fir"], json!([64, 64]));
+        assert_eq!(
+            edges.iter().filter(|e| e["link"] == "loaded_only").count(),
+            7
+        );
+    }
+    // Fixed bilinear at media bits [4160,4162) preloads a 2x2 window.
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("bilinear.obu");
+    let mut bytes = std::fs::read(SCALED_8).unwrap();
+    assert_eq!(bytes[520] & 0xc0, 0);
+    bytes[520] |= 0xc0;
+    std::fs::write(&path, bytes).unwrap();
+    let op = scaled_prediction(path.to_str().unwrap(), "1", "5,6", "y");
+    let edges = op["edges"].as_array().unwrap();
+    assert_eq!(edges.len(), 4);
+    assert_eq!(edges[0]["value"], 168);
+    assert_eq!(edges[0]["role"]["fir"], json!([64, 64]));
+    assert!(edges[1..].iter().all(|e| e["link"] == "loaded_only"));
+    for (file, xy) in [(SCALED_8, "60,54"), (SCALED_10, "0,0")] {
+        probe(&["video", "trace", file, "--picture", "1", "--xy", xy], 4);
+    }
+}
+
+#[test]
+fn scaled_layer_uses_the_pre_refresh_slot_even_with_zero_motion() {
+    let file = "../../codec/av2/tests/data/avm-mlayer-scaled.obu";
+    for (component, value) in [("y", 50), ("cb", 121), ("cr", 124)] {
+        let op = scaled_prediction(file, "3", "0,0", component);
+        assert_eq!(op["picture"], 2);
+        assert_eq!(op["slot"], 1);
+        assert_eq!(op["ref_idx"], 0);
+        assert_eq!(op["delta"], json!([0, 0]));
+        assert_eq!(op["phase_16"], json!([12, 12]));
+        assert_eq!(op["scale"]["start_1024"], json!([-224, -224]));
+        assert_eq!(op["scale"]["step_1024"], json!([512, 512]));
+        assert_eq!(op["interpolated"], value);
+        assert_eq!(op["edges"][0]["extended_from"], json!([-4, -4]));
     }
 }
 

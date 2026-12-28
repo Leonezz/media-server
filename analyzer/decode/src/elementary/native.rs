@@ -12,8 +12,8 @@ use analyzer_playback::{
         Link, MAX_PROBES, Point, ReadRole, SampleRead,
         native::{
             Av2CompoundWeight, Av2Cwp, Av2CwpSource, Av2Filter, Av2ImplicitMask,
-            Av2SamplePrediction, Contribution, MAX_INPUT_READS, Operation, Positions, Request,
-            Sample, Samples, Sources,
+            Av2SamplePrediction, Av2ScaledGrid, Contribution, MAX_INPUT_READS, Operation,
+            Positions, Request, Sample, Samples, Sources,
         },
     },
     model::{Av2Translation, BlockRect},
@@ -279,6 +279,20 @@ impl Av2Read {
                 value,
             ));
         };
+        if let Some(grid) = plan.scaled_grid() {
+            let crop = source.crop;
+            if crop
+                .x
+                .checked_add(crop.width)
+                .is_none_or(|end| end > grid.reference_size[0])
+                || crop
+                    .y
+                    .checked_add(crop.height)
+                    .is_none_or(|end| end > grid.reference_size[1])
+            {
+                return Err(Link::InputMismatch);
+            }
+        }
         let count = plan.tap_count();
         if !(1..=MAX_INPUT_READS).contains(&count) {
             return Err(Link::ProbeLimit);
@@ -356,7 +370,19 @@ impl Av2Read {
             return Ok(Leg::Average(input(operation, reads), prepared));
         }
         let predicted = plan.predict(read).ok_or(failure)?;
-        let operation = if filter.is_some() {
+        let operation = if let Some(grid) = plan.scaled_grid() {
+            Operation::Av2ScaledTranslation {
+                scale: Av2ScaledGrid {
+                    current_size: grid.current_size,
+                    reference_size: grid.reference_size,
+                    block_origin: grid.block_origin,
+                    block_size: grid.block_size,
+                    start_1024: grid.start_1024,
+                    step_1024: grid.step_1024,
+                },
+                prediction: prediction(i32::from(predicted)),
+            }
+        } else if filter.is_some() {
             Operation::Av2FractionalTranslation(prediction(i32::from(predicted)))
         } else {
             Operation::Av2IntegerTranslation {
@@ -392,6 +418,9 @@ fn av2_reads(
     for (i, plan) in [Some(first), second].into_iter().enumerate() {
         if let Some(plan) = plan {
             let r = block.references[i]?;
+            if r.scaled != plan.scaled_grid().is_some() {
+                return None;
+            }
             reads[i] = Some(Av2Read {
                 source: r.source,
                 ref_idx: r.ref_idx,
