@@ -1,6 +1,8 @@
 //! FLAC syntax from RFC 9639. One grammar serves the reader and inspector.
 //! A frame header describes the decoded block, not the encoded frame length.
 mod codes;
+#[cfg(feature = "decode")]
+mod decode;
 mod error;
 mod frame;
 mod header;
