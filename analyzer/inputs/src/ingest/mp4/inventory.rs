@@ -107,7 +107,11 @@ impl MovieInventory for AnalysisSession {
         let auxiliary = self.frame(mask)?.track_id;
         // Keep the physical pair for inspection and range-specific export
         // diagnostics even when its visual mapping prevents composition.
-        let supported = |track, id| self.mp4_unsupported_visual_group(track, id, id).is_none();
+        let supported = |track, id| {
+            self.mp4_video_projection(id)
+                .is_none_or(super::Mp4VideoProjection::has_visible_interval)
+                && self.mp4_unsupported_visual_group(track, id, id).is_none()
+        };
         (supported(track, colour) && supported(auxiliary, mask)).then_some(mask)
     }
 

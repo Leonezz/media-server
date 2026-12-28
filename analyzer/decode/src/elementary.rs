@@ -919,8 +919,19 @@ fn opacity<'a>(
 }
 
 impl PictureDecoder for Av2Decoder {
-    fn accepts_separate_alpha(&self, s: &AnalysisSession, frame: &MediaFrame) -> bool {
-        s.mp4_av2_preview_alpha(frame.id).is_some()
+    fn accepts_separate_alpha(
+        &self,
+        s: &AnalysisSession,
+        frame: &MediaFrame,
+        purpose: DecodePurpose,
+    ) -> bool {
+        // A decode-only instruction outside an edit may release a visible
+        // picture. Only that explicit occurrence can use its owner's mask.
+        let clock = match purpose {
+            DecodePurpose::Display(id) => s.display_clock_record(id),
+            _ => Some(frame.id),
+        };
+        clock.and_then(|id| s.mp4_av2_preview_alpha(id)).is_some()
     }
 
     fn supports_thumbnail(&self, s: &AnalysisSession, id: FrameId) -> bool {

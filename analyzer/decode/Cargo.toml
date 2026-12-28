@@ -39,6 +39,7 @@ codec-prores = { workspace = true, features = ["decode"] }
 [dev-dependencies]
 analyzer-inputs = { workspace = true, features = ["test-support"] }
 media-core.workspace = true
+mp4-formats.workspace = true
 mpegts-adapter.workspace = true
 mpegts-formats.workspace = true
 rtp-adapter.workspace = true

@@ -9,7 +9,9 @@ use mp4_adapter::inventory::Mp4TrackInventory;
 use mp4_adapter::track::{Av2PairLayout, Av2PairTimeline, Av2PlaneTime};
 use mp4_formats::boxes::{Av2AlphaIssue, Av2AlphaRole, moov::TrackInventory};
 
-use super::{Mp4DescriptionStatus, Mp4VideoEdit, description::Local, inventory::issue};
+use super::{
+    Mp4DescriptionStatus, Mp4VideoEdit, Mp4VideoProjection, description::Local, inventory::issue,
+};
 use crate::{
     AnalyzerResult, FrameId, FrameKind, IndexObserver, IndexPhase, MediaTrack, PacketId, SubUnitId,
     TrackCapabilityReason, TrackId, codecs,
@@ -47,8 +49,8 @@ impl Mp4Av2Alpha {
         }
     }
 
-    /// The auxiliary record displayed with a colour sample in a fully
-    /// matched file. A live prefix cannot establish this correspondence.
+    /// The auxiliary record matching a colour sample in composition order.
+    /// This retains decoder preroll even when excluded from the movie edit.
     pub fn auxiliary_sample(&self, colour: FrameId) -> Option<FrameId> {
         let i = self.samples.binary_search_by_key(&colour, |p| p.0).ok()?;
         Some(
@@ -275,6 +277,7 @@ pub(super) fn invalidate(draft: &mut IngestDraft, track: TrackId) {
 struct Picture {
     time: Av2PlaneTime<FrameId>,
     reconstructible: bool,
+    visible: bool,
 }
 
 fn picture(draft: &IngestDraft, id: FrameId, released: &mut Vec<FrameId>) -> Option<Picture> {
@@ -333,16 +336,14 @@ fn picture(draft: &IngestDraft, id: FrameId, released: &mut Vec<FrameId>) -> Opt
     let Local::Av2(desc) = entry.local.as_ref()? else {
         return None;
     };
-    let edit = configs.mp4.aligned_video_edit(id, record);
-    if !matches!(
-        edit,
-        None | Some(Mp4VideoEdit::Visible {
-            end_ns: Some(_),
-            ..
-        })
-    ) {
-        return None;
-    }
+    // Keep excluded pictures in the decoder and release queues. Only
+    // their actual composition partners can prove a common exclusion.
+    let visible = match configs.mp4.video_projection(id, record) {
+        None => true,
+        Some(Mp4VideoProjection::EditList(Mp4VideoEdit::Excluded)) => false,
+        Some(projection) if projection.has_visible_interval() => true,
+        _ => return None,
+    };
     Some(Picture {
         time: Av2PlaneTime {
             id,
@@ -353,6 +354,7 @@ fn picture(draft: &IngestDraft, id: FrameId, released: &mut Vec<FrameId>) -> Opt
             aspect: desc.pasp.map_or((1, 1), |p| (p.h_spacing, p.v_spacing)),
         },
         reconstructible,
+        visible,
     })
 }
 
@@ -409,6 +411,7 @@ pub(super) fn pair_samples(
             continue;
         };
         let mut reconstructible = true;
+        let mut has_visible_picture = false;
         let mut timeline = Av2PairTimeline::default();
         let mut colour_outputs = Vec::new();
         let mut alpha_outputs = Vec::new();
@@ -461,9 +464,10 @@ pub(super) fn pair_samples(
                 pending_start.get_or_insert(c);
             }
             reconstructible &= left.reconstructible && right.reconstructible;
+            has_visible_picture |= left.visible;
             pairs.push((c, a));
         }
-        if timeline.finish().is_err() {
+        if !has_visible_picture || timeline.finish().is_err() {
             continue;
         }
         let Some(info) = &mut draft.tracks[id.0 as usize].container_info else {

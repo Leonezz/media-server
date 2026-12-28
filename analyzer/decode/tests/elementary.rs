@@ -19,6 +19,9 @@ use wire_codec::WireEncode;
 #[path = "../../inputs/tests/mpegts/vvc_fixture.rs"]
 mod vvc_fixture;
 
+#[path = "../../inputs/tests/mp4_track_inventory/edited_pair.rs"]
+mod pair;
+
 const VVENC: &[u8] = include_bytes!("../../../codec/vvc/tests/vvenc-b.vvc");
 const IVF: &[u8] = include_bytes!("../../inputs/tests/svt-av2.ivf");
 const AV2_HASH: &str = "690eb0e77a4fa7811711cec21bac9980a44bec70eb4724a131598876d8055ba0";
@@ -843,6 +846,60 @@ fn av2_auxiliary_opacity_follows_the_picture_for_preview_seek_and_thumbnail() {
 
 // SVT colour samples have composition times 0, 80, 40 ms. The independent
 // AVM monochrome samples have composition times 0, 40, 80 ms.
+#[test]
+fn av2_an_excluded_instruction_can_release_a_visible_colour_and_opacity_pair() {
+    use analyzer_inputs::{MovieInventory, TrackId, record_preview_compatible};
+    let source = open(
+        "pair.mp4",
+        &include_bytes!("../../inputs/tests/av2-alpha-svt.mp4")[..],
+    );
+    let edited = open("edit.mp4", pair::edited_pair([(40, 7200); 2], 10_800));
+    let graph = edited.presentation();
+    let event = graph
+        .displays()
+        .iter()
+        .find(|e| graph.action(e.trigger).unwrap().track == TrackId(0))
+        .unwrap();
+    let trigger = graph.action(event.trigger).unwrap().record;
+    let owner = edited.display_clock_record(event.id).unwrap();
+    assert_ne!(owner, trigger);
+    assert!(edited.mp4_av2_preview_alpha(trigger).is_none());
+    assert!(edited.mp4_av2_preview_alpha(owner).is_some());
+    assert!(!record_preview_compatible(
+        &edited,
+        edited.frame(trigger).unwrap()
+    ));
+    let original = source
+        .presentation()
+        .displays()
+        .iter()
+        .find(|e| source.display_clock_record(e.id) == Some(owner))
+        .unwrap();
+    let reference = ready(playback().video().decode_selection(
+        &source,
+        trigger,
+        VideoSelection::Display(original.id),
+        || false,
+    ));
+    let mut cursor = playback().video();
+    let image = ready(cursor.decode_selection(
+        &edited,
+        trigger,
+        VideoSelection::Display(event.id),
+        || false,
+    ));
+    assert_eq!(image.pts_ms, 0);
+    assert_eq!(reference.pts_ms, 80);
+    assert!(image.planes.alpha().is_some());
+    assert_eq!(image.planes.alpha(), reference.planes.alpha());
+    assert_eq!(av2_digest(image), av2_digest(reference));
+    assert!(!cursor.supports_thumbnail(&edited, trigger));
+    assert!(matches!(
+        cursor.decode_cancellable(&edited, trigger, || false),
+        DecodeState::Undecodable { .. }
+    ));
+}
+
 #[test]
 fn av2_auxiliary_tracks_the_display_clock_across_reordered_pictures() {
     use analyzer_inputs::{ExportRange, MovieInventory, TrackId, export_sample_bytes};

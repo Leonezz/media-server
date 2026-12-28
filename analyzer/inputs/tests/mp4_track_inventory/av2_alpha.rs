@@ -896,3 +896,115 @@ fn matching_clocks_cannot_override_a_monotonic_sequence() {
         .is_err()
     );
 }
+
+#[path = "edited_pair.rs"]
+mod pair;
+use pair::edited_pair;
+
+#[test]
+fn a_paired_edit_keeps_excluded_preroll_and_trailing_samples_off_the_display_clock() {
+    use analyzer_inputs::export_sample_bytes;
+    let check = |data, shown: usize| {
+        let s = Inputs::from_bytes("pair.mp4", data, None).unwrap();
+        let samples = |track| {
+            s.frames
+                .iter()
+                .filter(|f| {
+                    f.track_id == TrackId(track)
+                        && matches!(f.kind, FrameKind::VideoKey | FrameKind::VideoDelta)
+                })
+                .collect::<Vec<_>>()
+        };
+        let c = samples(0);
+        let a = samples(1);
+        let link = s.mp4_av2_alpha(TrackId(0)).unwrap();
+        assert!(s.is_paired_auxiliary(TrackId(1)), "{:?}", s.diagnostics);
+        assert_eq!((c.len(), a.len()), (3, 3));
+        for (i, j) in [0, 2, 1].into_iter().enumerate() {
+            let visible = i == shown;
+            assert_eq!(link.auxiliary_sample(c[i].id), Some(a[j].id));
+            assert_eq!(s.mp4_av2_preview_alpha(c[i].id), visible.then_some(a[j].id));
+            assert_eq!(record_preview_compatible(&s, c[i]), visible);
+            assert!(!record_preview_compatible(&s, a[j]));
+            for f in [c[i], a[j]] {
+                assert_eq!(
+                    s.frame_time(f.id).map(|time| time.elapsed_ticks),
+                    visible.then_some(0)
+                );
+                assert_eq!(f.duration_ms, visible.then_some(40));
+                assert_eq!(
+                    s.mp4_record(f.id).unwrap().clock().unwrap().pts(),
+                    j as i128 * 3600
+                );
+            }
+        }
+        assert_eq!(s.presentation_clip_end(c[1].id), c[2].id);
+        // In both cuts the final colour instruction triggers display.
+        // Only the clock owner decides whether an output exists.
+        let graph = s.presentation();
+        let mut displays = graph
+            .displays()
+            .iter()
+            .filter(|d| graph.action(d.trigger).unwrap().track == TrackId(0));
+        let release = displays.next().unwrap();
+        assert!(displays.next().is_none());
+        assert_eq!(graph.action(release.trigger).unwrap().record, c[2].id);
+        assert_eq!(s.display_clock_record(release.id), Some(c[shown].id));
+        assert_eq!(s.display_time(release.id), s.frame_time(c[shown].id));
+        assert!(
+            s.export_plan(ExportRange {
+                start_frame: c[0].index,
+                end_frame: c[0].index,
+                snap_to_gop_idr: true,
+            })
+            .is_err()
+        );
+        let selected = ExportRange {
+            start_frame: c[shown].index,
+            end_frame: s.presentation_clip_end(c[shown].id).0 as usize,
+            snap_to_gop_idr: true,
+        };
+        assert_eq!(
+            s.export_plan(selected).unwrap().output.start_frame,
+            c[0].index
+        );
+        let bytes = c
+            .iter()
+            .chain(&a)
+            .map(|f| s.source.slice_bytes(f.payload_range.clone()).unwrap())
+            .collect::<Vec<_>>();
+        (s, selected, bytes)
+    };
+    for (start, shown) in [(3600, 2), (7200, 1)] {
+        let (s, selected, bytes) = check(edited_pair([(40, start); 2], 10_800), shown);
+        let (_, _, copied) = check(export_sample_bytes(&s, selected).unwrap(), shown);
+        assert_eq!(copied, bytes);
+    }
+}
+
+#[test]
+fn exclusions_require_the_same_finite_edit_and_the_same_source_interval() {
+    for data in [
+        edited_pair([(40, 3600), (40, 0)], 10_800),
+        edited_pair([(40, 3600), (80, 3600)], 10_800),
+        edited_pair([(40, 0); 2], 10_801),
+        edited_pair([(40, 10_800); 2], 10_800),
+    ] {
+        let s = Inputs::from_bytes("unpaired.mp4", data, None).unwrap();
+        assert!(!s.is_paired_auxiliary(TrackId(1)));
+        let key = s
+            .frames
+            .iter()
+            .find(|f| f.track_id == TrackId(0) && f.kind == FrameKind::VideoKey)
+            .unwrap();
+        assert!(s.mp4_av2_preview_alpha(key.id).is_none());
+        assert!(
+            s.export_plan(ExportRange {
+                start_frame: key.index,
+                end_frame: s.frames.len() - 1,
+                snap_to_gop_idr: true
+            })
+            .is_err()
+        );
+    }
+}

@@ -324,28 +324,59 @@ impl VideoEdit {
         })
     }
 
+    // §8.6.6. A common edit can retain pictures solely for decoding.
+    // Require both original endpoints and the entire finite edit to match.
+    // Each time is at most a u64 plus an offset, and scales fit in u32.
+    fn same_exclusion(&self, a: SampleClock, other: &Self, b: SampleClock) -> bool {
+        let media = |x: i128, y: i128| {
+            x * i128::from(other.media_scale.get()) == y * i128::from(self.media_scale.get())
+        };
+        let movie = |x: u64, y: u64| {
+            u128::from(x) * u128::from(other.movie_scale.get())
+                == u128::from(y) * u128::from(self.movie_scale.get())
+        };
+        movie(self.delay, other.delay)
+            && self
+                .duration
+                .zip(other.duration)
+                .is_some_and(|(x, y)| movie(x, y))
+            && media(self.start.into(), other.start.into())
+            && media(a.pts(), b.pts())
+            && self
+                .composition_end(a)
+                .zip(other.composition_end(b))
+                .is_some_and(|(x, y)| x > a.pts() && y > b.pts() && media(x, y))
+    }
+
     /// Compare both visible bounds and the sample origin in movie time.
-    /// A plain decode interval suffices only for an unedited, unreordered
-    /// sample. An unknown end cannot establish correspondence.
+    /// Decode-only samples must have been excluded by the same edit.
+    /// Unknown ends and non-output markers cannot establish correspondence.
     pub fn same_presentation(
         left: (Option<&Self>, SampleClock),
         right: (Option<&Self>, SampleClock),
     ) -> bool {
         let resolve = |(edit, clock): (Option<&Self>, SampleClock)| {
             if let Some(edit) = edit {
-                return edit.interval(clock).ok();
+                return Some(edit.interval(clock));
             }
-            (clock.composition_offset == 0 && clock.duration != 0).then(|| DisplayInterval {
-                start: clock.pts(),
-                end: Some(clock.pts() + i128::from(clock.duration)),
-                unclipped: clock.pts(),
-                scale: i128::from(clock.timescale.get()),
-                trimmed: false,
+            (clock.composition_offset == 0 && clock.duration != 0).then(|| {
+                Ok(DisplayInterval {
+                    start: clock.pts(),
+                    end: Some(clock.pts() + i128::from(clock.duration)),
+                    unclipped: clock.pts(),
+                    scale: i128::from(clock.timescale.get()),
+                    trimmed: false,
+                })
             })
         };
-        resolve(left)
-            .zip(resolve(right))
-            .is_some_and(|(l, r)| l.matches(&r))
+        match (resolve(left), resolve(right)) {
+            (Some(Ok(l)), Some(Ok(r))) => l.matches(&r),
+            (Some(Err(VideoSampleEdit::Excluded)), Some(Err(VideoSampleEdit::Excluded))) => left
+                .0
+                .zip(right.0)
+                .is_some_and(|(l, r)| l.same_exclusion(left.1, r, right.1)),
+            _ => false,
+        }
     }
 
     pub fn sample(&self, clock: SampleClock) -> VideoSampleEdit {
@@ -411,6 +442,58 @@ mod tests {
             duration_ns: u64::from(duration) * 1_000_000,
             is_sync: true,
             sample_description_index: 1,
+        }
+    }
+
+    #[test]
+    fn excluded_pictures_require_the_same_edit_and_known_source_bounds() {
+        let plan = |rate: u32, delay, length, start| {
+            VideoEdit::parse(
+                &list(&[(delay, -1), (length, start)]),
+                scale(rate),
+                scale(rate),
+                None,
+                MovieTimeline::Flat,
+            )
+            .unwrap()
+        };
+        let left = plan(1000, 10, 40, 40);
+        let right = plan(2000, 20, 80, 80);
+        let a = sample(0, 0, 40).clock;
+        let b = SampleClock {
+            timescale: scale(2000),
+            duration: 80,
+            ..a
+        };
+        let paired = |edit: &VideoEdit, clock| {
+            VideoEdit::same_presentation((Some(&left), a), (Some(edit), clock))
+        };
+        assert_eq!(left.sample(a), Excluded);
+        assert_eq!(right.sample(b), Excluded);
+        assert!(paired(&right, b));
+        assert!(!paired(&plan(2000, 21, 80, 80), b));
+        assert!(!paired(&plan(2000, 20, 79, 80), b));
+        assert!(!paired(&plan(2000, 20, 80, 81), b));
+        assert!(!paired(&right, SampleClock { duration: 79, ..b }));
+        assert!(!paired(
+            &right,
+            SampleClock {
+                dts: 1,
+                duration: 79,
+                ..b
+            }
+        ));
+        assert!(!paired(&right, SampleClock { dts: 80, ..b }));
+        for c in [
+            sample(120, VideoEdit::NON_OUTPUT_OFFSET, 40).clock,
+            sample(120, 1, 40).clock,
+            sample(120, 0, 0).clock,
+        ] {
+            assert_eq!(left.sample(c), Excluded);
+            assert!(!VideoEdit::same_presentation(
+                (Some(&left), c),
+                (Some(&left), c)
+            ));
         }
     }
 

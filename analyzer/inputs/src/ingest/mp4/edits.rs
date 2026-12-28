@@ -15,6 +15,16 @@ pub enum Mp4VideoProjection {
 }
 
 impl Mp4VideoProjection {
+    pub(super) fn has_visible_interval(self) -> bool {
+        matches!(
+            self.sample(),
+            Mp4VideoEdit::Visible {
+                end_ns: Some(_),
+                ..
+            }
+        )
+    }
+
     pub fn sample(self) -> Mp4VideoEdit {
         match self {
             Self::EditList(sample) | Self::Default(sample) => sample,
