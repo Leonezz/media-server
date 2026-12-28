@@ -544,6 +544,12 @@ fn local_block_maps_distinguish_direct_references_from_sample_dependencies() {
         } else {
             assert_eq!(video["trace_model"], "vvc_unfiltered_translation");
             assert_eq!(
+                video["trace_deblocking"],
+                json!({
+                    "scope": "outside_possible_writes", "luma_margin": 7, "chroma_margin": 3
+                })
+            );
+            assert_eq!(
                 video["trace_blends"],
                 json!(["single_list", "bidirectional_average"])
             );
@@ -879,6 +885,54 @@ fn skip_query<'a>(file: &'a str, xy: &'a str, component: &'a str) -> [&'a str; 9
         "--component",
         component,
     ]
+}
+
+#[cfg(feature = "deep-analysis")]
+#[test]
+fn vvc_trace_with_deblocking_requires_an_untouched_coded_component_position() {
+    for (fixture, probes) in [
+        (
+            "420-crop",
+            [
+                ("y", "46,14", "47,14", [56, 20], 400),
+                ("cb", "47,14", "48,14", [28, 10], 510),
+                ("cr", "47,14", "48,14", [28, 10], 640),
+            ],
+        ),
+        (
+            "422-row",
+            [
+                // Y at row 70 happens to match the reference, but the
+                // filter can still write there. Chroma is full height.
+                ("y", "20,71", "20,70", [20, 71], 100),
+                ("cb", "20,67", "20,66", [10, 67], 127),
+                ("cr", "20,67", "20,66", [10, 67], 160),
+            ],
+        ),
+        (
+            "444",
+            [
+                ("y", "56,20", "57,20", [56, 20], 1600),
+                ("cb", "60,20", "61,20", [60, 20], 2040),
+                ("cr", "60,20", "61,20", [60, 20], 2560),
+            ],
+        ),
+    ] {
+        let file = format!("../../codec/vvc/tests/vtm-trace-dbf-{fixture}.vvc");
+        for (plane, safe, unsafe_xy, coded, value) in probes {
+            let mut query = skip_query(&file, safe, plane).to_vec();
+            query.push("--require-complete");
+            let trace = report(&query);
+            let node = &trace["data"]["graph"]["nodes"][0];
+            assert_eq!(node["address"]["at"], json!(coded));
+            assert_eq!(node["value"], value);
+            let op = &node["operations"][0];
+            assert_eq!(op["operation"], "vvc_skip");
+            assert_eq!(op["edges"][0]["at"], json!(coded));
+            assert_eq!(op["edges"][0]["value"], value);
+            probe(&skip_query(&file, unsafe_xy, plane), 4);
+        }
+    }
 }
 
 #[cfg(feature = "deep-analysis")]

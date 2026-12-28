@@ -73,7 +73,7 @@ pub(super) fn probe(
                     ProbeError::Unavailable(if model == VideoProbes::Av2Blocks {
                         "AV2 trace requires a verified whole-picture inactive BRU copy without display grain"
                     } else {
-                        "VVC trace requires verified unfiltered, unscaled translation (Skip or AMVP without coded residuals) for Y or 4:2:0, 4:2:2 or 4:4:4 Cb/Cr. Two lists require default averaging without DMVR or BDOF. Explicit weights require one list and 8, 10 or 12 bits"
+                        "VVC trace requires verified unfiltered, unscaled translation (Skip or AMVP without coded residuals) for Y or 4:2:0, 4:2:2 or 4:4:4 Cb/Cr. When deblocking is enabled, select a point beyond its possible writes at coding and transform block edges. Two lists require default averaging without DMVR or BDOF. Explicit weights require one list and 8, 10 or 12 bits"
                     }),
                 DependencyError::Region { reason: Link::OutsideCrop, .. } =>
                     ProbeError::Unavailable("a required reference sample lies outside the decoded crop"),

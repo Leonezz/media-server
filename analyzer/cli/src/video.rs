@@ -45,6 +45,8 @@ pub enum Operation {
     /// whole-picture inactive BRU copies without display grain. VVC
     /// supports unfiltered translational Skip or AMVP
     /// without coded residuals for Y and 4:2:0, 4:2:2 or 4:4:4 Cb/Cr.
+    /// With deblocking enabled, only points beyond its possible writes
+    /// at coding and transform block edges are eligible.
     /// Scaling, wraparound and subpicture clipping are unsupported.
     /// Two lists require default averaging without DMVR or BDOF.
     /// Explicit weights require one list and 8, 10 or 12 bits.

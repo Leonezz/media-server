@@ -293,12 +293,10 @@ impl Capture {
                 if config.is_independent_layer()
                     && config.sequence().subpictures.is_none()
                     && !config.picture().pps_ref_wraparound_enabled_flag
-                    && au.slices().iter().all(|sh| {
-                        !deblocking::enabled(au, sh)
-                            && !slice_lmcs(au, sh)
-                            && !slice_sao(au, sh)
-                            && !slice_alf(au, sh)
-                    })
+                    && au
+                        .slices()
+                        .iter()
+                        .all(|sh| !slice_lmcs(au, sh) && !slice_sao(au, sh) && !slice_alf(au, sh))
                 {
                     // Use the active SPS. The backend also gives its
                     // monochrome placeholder planes a 2x2 footprint.
@@ -308,6 +306,11 @@ impl Capture {
                             .map(|depth| UniFormat {
                                 depth,
                                 chroma: config.sequence().prefix.sps_chroma_format_idc,
+                                deblock_tb: au
+                                    .slices()
+                                    .iter()
+                                    .any(|sh| deblocking::enabled(au, sh))
+                                    .then(|| max_tb_size(walker) as u8),
                             });
                 }
                 Ok(builder)
@@ -497,6 +500,7 @@ impl Capture {
                             return Err(BlockMapError::Inconsistent);
                         }
                         if builder.uni_format.is_some()
+                            && !info.cu_sbt_flag
                             && (unit.skip || uncoded_amvp(info, residual))
                         {
                             unit.uni_planes = builder.eligible_planes(

@@ -108,6 +108,8 @@ pub struct BlockMap {
 struct UniFormat {
     depth: u8,
     chroma: VvcChromaFormat,
+    /// MaxTbSizeY (32 or 64) when any slice enables deblocking.
+    deblock_tb: Option<u8>,
 }
 
 impl fmt::Debug for BlockMap {
@@ -502,6 +504,7 @@ mod tests {
                 builder.uni_format = Some(UniFormat {
                     depth: 10,
                     chroma: VvcChromaFormat::Yuv420,
+                    deblock_tb: None,
                 });
                 let mut field = MotionField::new(16, 8);
                 let mv = MvField {
@@ -592,6 +595,7 @@ mod tests {
             builder.uni_format = Some(UniFormat {
                 depth,
                 chroma: VvcChromaFormat::Yuv444,
+                deblock_tb: None,
             });
             let mut field = MotionField::new(64, 8);
             for (i, (slice_index, list, slot)) in slots.into_iter().enumerate() {

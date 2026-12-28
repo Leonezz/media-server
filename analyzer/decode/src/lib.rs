@@ -40,6 +40,12 @@ pub use avc::{AvcBlock, AvcBlockMap};
 pub use blocks::CodecBlocks;
 pub use demo::build_decodable_demo_flv_bytes;
 pub use elementary::native_samples;
+
+/// VVC deblocking exclusion distances in luma and chroma samples respectively.
+pub const VVC_TRACE_DEBLOCKING_MARGINS: (u32, u32) = (
+    codec_vvc::decode::UniPlane::Luma.deblocking_margin(),
+    codec_vvc::decode::UniPlane::Cb.deblocking_margin(),
+);
 pub use errors::{BlockError, DecodeError, DecodeResult, FrameError, PredictionError};
 pub use frame::{
     AudioAnalysis, ChannelAnalysis, ChannelView, DecodedAudioChunk, DecodedVideoFrame, PixelSample,

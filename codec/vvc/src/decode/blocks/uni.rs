@@ -1,6 +1,6 @@
 //! H.266 V4 §§8.5.2.13, 8.5.6.3.2, 8.5.6.3.4 and 8.5.6.6, Tables 27, 33.
-//! Each leg uses a uniform translation. The picture and CU proofs exclude
-//! in-loop filters, residuals and decoder-side motion refinements.
+//! Each leg uses a uniform translation. The picture, CU and point proofs
+//! exclude filter writes, residuals and decoder-side motion refinements.
 use super::{
     BlockMap, Builder, CodingUnit, InterMotion, Mode, Result, Translation, VvcReferenceSource,
     reserve,
@@ -94,6 +94,47 @@ pub enum UniPlane {
     Luma,
     Cb,
     Cr,
+}
+
+impl UniPlane {
+    /// Maximum write distance on either side, in this component's samples.
+    /// H.266 §§8.8.3.3, 8.8.3.6.7–10. The long filter can read one more
+    /// sample than it writes.
+    pub const fn deblocking_margin(self) -> u32 {
+        match self {
+            Self::Luma => 7,
+            Self::Cb | Self::Cr => 3,
+        }
+    }
+
+    // The smallest implicit transform limit is 32 luma samples, wider
+    // than either pair of exclusion bands. A smaller CU may have no
+    // observable interior at all, so do not allocate weight slots for it.
+    fn has_interior(self, cu: super::Rect, (sw, sh): (u32, u32)) -> bool {
+        let span = 2 * self.deblocking_margin();
+        cu.width > span * sw && cu.height > span * sh
+    }
+
+    // §§7.3.11.9, 8.8.3.2–4. No SBT or prediction subblocks are
+    // eligible. Even an uncoded CU has implicit transform boundaries at
+    // MaxTbSizeY intervals. Include both sides of every possible edge,
+    // regardless of bS, cross-tile permissions or coincident pixel values.
+    fn outside_writes(
+        self,
+        cu: super::Rect,
+        tb: u8,
+        (x, y): (u32, u32),
+        (sw, sh): (u32, u32),
+    ) -> bool {
+        let clear = |at: u32, start: u32, len: u32, sub: u32| {
+            let offset = at - start;
+            let side = u32::from(tb);
+            let inside = offset % side;
+            let margin = self.deblocking_margin() * sub;
+            inside >= margin && (side - inside).min(len - offset) > margin
+        };
+        clear(x, cu.x, cu.width, sw) && clear(y, cu.y, cu.height, sh)
+    }
 }
 
 /// Effective parameters used by §8.5.6.6.3 for this component.
@@ -230,6 +271,14 @@ impl Builder {
         let Some((_, lists)) = unit.translations() else {
             return Ok(Eligible::None);
         };
+        if format.deblock_tb.is_some()
+            && !UniPlane::Luma.has_interior(unit.rect, (1, 1))
+            && !(single_tree
+                && format.chroma != VvcChromaFormat::Monochrome
+                && UniPlane::Cb.has_interior(unit.rect, format.chroma.units()))
+        {
+            return Ok(Eligible::None);
+        }
         // §§7.4.9, 8.5.6.3 and 8.5.6.6.1. A shifted window can have
         // unit ratios. Check the effective scaling of the selected slot.
         if unit.hpel_if_idx.is_none_or(|i| i > 1)
@@ -338,7 +387,13 @@ impl BlockMap {
             _ if format.chroma == VvcChromaFormat::Monochrome => return None,
             UniPlane::Cb | UniPlane::Cr => format.chroma.units(),
         };
-        let unit = self.at(x.checked_mul(sw)?, y.checked_mul(sh)?)?;
+        let luma = (x.checked_mul(sw)?, y.checked_mul(sh)?);
+        let unit = self.at(luma.0, luma.1)?;
+        if let Some(tb) = format.deblock_tb
+            && !plane.outside_writes(unit.rect, tb, luma, (sw, sh))
+        {
+            return None;
+        }
         let hpel = unit.hpel_if_idx.filter(|&index| index <= 1)?;
         // (606)–(607). Convert 1/16 luma MV numerators to 1/32 chroma
         // per axis, before splitting the signed integer and fractional parts.

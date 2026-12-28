@@ -290,6 +290,12 @@ fn video_probes(_codec: &CodecKind, decode: Availability, candidates: bool) -> V
                     probes["trace_weighted_bit_depths"] = json!([8, 10, 12]);
                     probes["trace_modes"] = json!(["vvc_skip", "vvc_amvp_no_residual"]);
                     probes["trace_blends"] = json!(["single_list", "bidirectional_average"]);
+                    let (luma, chroma) = analyzer_decode::VVC_TRACE_DEBLOCKING_MARGINS;
+                    probes["trace_deblocking"] = json!({
+                        "scope": "outside_possible_writes",
+                        "luma_margin": luma,
+                        "chroma_margin": chroma,
+                    });
                     "vvc_unfiltered_translation"
                 }
                 .into();

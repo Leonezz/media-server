@@ -753,6 +753,106 @@ fn bidirectional_prediction_refuses_actual_refinement_but_allows_same_side_refer
 }
 
 #[test]
+fn deblocking_excludes_actual_edge_writes_and_coincident_values_on_each_plane() {
+    // VTM 24.0 lowdelay_P, CTU64, QP 28, beta/tC offsets +6. Two
+    // constant pictures with a step in the second one's right (4:2:0,
+    // 4:4:4) or top (4:2:2) half. The other half has zero-motion Skip.
+    // Raw DecoderApp and FFmpeg 9.1 agree on both pictures. Digest the
+    // LE coded coordinates and source value for each safe visible sample
+    // in Y/Cb/Cr raster order, independently derived from the VTM blocks.
+    for (data, chroma_units, expected, writes, safe_digest, raw_digest) in [
+        (
+            include_bytes!("../vtm-trace-dbf-420-crop.vvc").as_slice(),
+            (2, 2),
+            [4700, 1248, 1248],
+            [840, 180, 180],
+            "3ed7d8c64557c0b5a2b3e7ec820542b6a6356c11c1ff11374db22690e15689ff",
+            "367486d26d02e74639a27a50b053e16a4bfa15ee1ff07a4d3f314adf74f263ed",
+        ),
+        (
+            include_bytes!("../vtm-trace-dbf-422-row.vvc"),
+            (2, 1),
+            [5000, 3016, 3016],
+            [768, 192, 192],
+            "0087abb293567c7cba543ad239ea21a49e420245ab776bb36b42198a2f775058",
+            "e6033d632b02583fa27f23c3de085dc408c20bc4f2647b44d3303ce759a10806",
+        ),
+        (
+            include_bytes!("../vtm-trace-dbf-444.vvc"),
+            (1, 1),
+            [5000, 6728, 6728],
+            [896, 384, 384],
+            "3d9181692d5168eecbf5c3e478831e4c232fdfdaeb9db5b6f5ced7f7ee4f7064",
+            "ab3a91224325501d0f6672d36250e5b5bdc242ff125769623c653ede033e0dee",
+        ),
+    ] {
+        let frames = alongside(data, BUDGET);
+        let map = frames[1].block_map().unwrap();
+        assert_eq!(native_sha256(&frames[1]), raw_digest);
+        let mut digest = Sha256::new();
+        let mut count = [0; 3];
+        let mut changed = [0; 3];
+        for (c, plane) in [UniPlane::Luma, UniPlane::Cb, UniPlane::Cr]
+            .into_iter()
+            .enumerate()
+        {
+            let (sw, sh) = if c == 0 { (1, 1) } else { chroma_units };
+            let (left, top) = (map.crop.x / sw, map.crop.y / sh);
+            for (j, (src, dst)) in frames[0].rows(c).zip(frames[1].rows(c)).enumerate() {
+                let y = top + j as u32;
+                for (i, (&before, &after)) in src.iter().zip(dst).enumerate() {
+                    let x = left + i as u32;
+                    if map.at(x * sw, y * sh).unwrap().skip && before != after {
+                        changed[c] += 1;
+                    }
+                    let Some(op) = map.uni_at(plane, x, y) else {
+                        continue;
+                    };
+                    assert_eq!(op.mode, UniMode::Skip);
+                    let value = op
+                        .predict(|tap| {
+                            assert_eq!(tap.at, (x, y));
+                            Some(before)
+                        })
+                        .unwrap()
+                        .value;
+                    assert_eq!(value, after);
+                    count[c] += 1;
+                    digest.update(x.to_le_bytes());
+                    digest.update(y.to_le_bytes());
+                    digest.update(before.to_le_bytes());
+                }
+            }
+        }
+        assert_eq!(count, expected);
+        assert_eq!(changed, writes);
+        assert_eq!(format!("{:x}", digest.finalize()), safe_digest);
+    }
+}
+
+#[test]
+fn deblocking_guards_implicit_transform_edges_without_coded_coefficients() {
+    // VTM MaxTbSizeY=32, WPP. The skipped 64x64 CU has internal
+    // boundaries on both axes despite having no coded residuals.
+    let frames = alongside(include_bytes!("../vtm-wpp-slices-tb32.vvc"), BUDGET);
+    let map = frames[1].block_map().unwrap();
+    let cu = map.at(0, 0).unwrap();
+    assert!(cu.skip);
+    assert_eq!((cu.rect.width, cu.rect.height), (64, 64));
+    for (plane, lo, hi) in [
+        (UniPlane::Luma, 24, 39),
+        (UniPlane::Cb, 12, 19),
+        (UniPlane::Cr, 12, 19),
+    ] {
+        for (d, allowed) in [(lo, true), (lo + 1, false), (hi - 1, false), (hi, true)] {
+            for (x, y) in [(d, lo), (lo, d)] {
+                assert_eq!(map.uni_at(plane, x, y).is_some(), allowed);
+            }
+        }
+    }
+}
+
+#[test]
 fn skip_monochrome_has_no_placeholder_chroma_prediction() {
     // VTM 24.0 lowdelay_P, two identical 64x64 10-bit pictures.
     let pictures = alongside(include_bytes!("../vtm-skip-gray.vvc"), BUDGET);
