@@ -1,0 +1,180 @@
+//! One MP4 sample is one independently reconstructible FLAC frame.
+//! Only ingest has enough context to prove the position of a short block.
+use std::sync::Arc;
+
+use analyzer_core::{AnalysisSession, FrameId};
+use analyzer_inputs::{Movie, MovieInventory, codecs::FLAC_ID};
+use analyzer_playback::{
+    AudioChannels, AudioDecoder, AudioProbe, AudioPurpose, AudioRegion, AudioSharing,
+    AudioSynthesis, ChannelLayout, DecodeError, DecodeResult, DecodedAudioChunk, IntegerPcm,
+    Speaker,
+};
+use codec_flac::{ChannelAssignment, Frame, Samples, Speaker as Coded};
+use wire_codec::{DEFAULT_MAX_WIRE_FRAME_LEN, InspectLabel, WireDecodeWith};
+
+use crate::{
+    audio::{Access, check},
+    errors::AudioIssue,
+};
+
+#[derive(Default)]
+pub struct FlacDecoder;
+
+impl AudioDecoder for FlacDecoder {
+    fn decode_request(
+        &mut self,
+        session: &AnalysisSession,
+        id: FrameId,
+        purpose: AudioPurpose,
+        cancelled: &mut dyn FnMut() -> bool,
+    ) -> DecodeResult<DecodedAudioChunk> {
+        let record = session.frame(id).ok_or(DecodeError::FrameNotFound(id.0))?;
+        let mut run = || -> Result<_, AudioIssue> {
+            check(cancelled)?;
+            let access = Access::new(session, record, FLAC_ID)?;
+            if session.format != analyzer_inputs::formats::MP4 {
+                return Err(AudioIssue::Unsupported(
+                    "FLAC decoding requires an MP4 sample description",
+                ));
+            }
+            let raw = access.bounded_bytes(DEFAULT_MAX_WIRE_FRAME_LEN)?;
+            let config = session
+                .mp4_description(id)
+                .and_then(|d| d.flac_config())
+                .ok_or(AudioIssue::MissingHeader)?;
+            let native = session.mp4_flac_sample(id).ok_or(AudioIssue::Unsupported(
+                "The FLAC sample boundary has not been confirmed",
+            ))?;
+            let frame = Frame::decode_with_exact(raw, config.stream_info())?;
+            check(cancelled)?;
+            let range = frame.sample_range(native.boundary())?;
+            if range != native.samples() {
+                return Err(AudioIssue::Configuration);
+            }
+            let layout = layout(config.layout());
+            let pcm = IntegerPcm::try_new(
+                range,
+                &layout,
+                config.format().bits_per_sample(),
+                frame.decode_pcm(native.boundary())?,
+            )?;
+            check(cancelled)?;
+            let samples = pcm.normalized();
+            let probe = (purpose == AudioPurpose::Analysis)
+                .then(|| probe(&access, &frame, pcm).map(Arc::new))
+                .transpose()?;
+            Ok(DecodedAudioChunk {
+                sample_rate: config.format().sample_rate().get(),
+                layout,
+                samples,
+                probe,
+                gaps: Vec::new(),
+            })
+        };
+        run().map_err(|issue| issue.at(record, "flac.decode"))
+    }
+}
+
+fn layout(order: &[Coded]) -> ChannelLayout {
+    let speakers: Vec<_> = order
+        .iter()
+        .enumerate()
+        .map(|(index, speaker)| match speaker {
+            Coded::Mono => Speaker::Mono,
+            Coded::Unassigned => Speaker::Discrete(index as u16),
+            Coded::FrontLeft => Speaker::FrontLeft,
+            Coded::FrontRight => Speaker::FrontRight,
+            Coded::FrontCenter => Speaker::FrontCenter,
+            Coded::Lfe => Speaker::Lfe,
+            Coded::BackLeft => Speaker::BackLeft,
+            Coded::BackRight => Speaker::BackRight,
+            Coded::FrontLeftOfCenter => Speaker::FrontLeftOfCenter,
+            Coded::FrontRightOfCenter => Speaker::FrontRightOfCenter,
+            Coded::BackCenter => Speaker::BackCenter,
+            Coded::SideLeft => Speaker::SideLeft,
+            Coded::SideRight => Speaker::SideRight,
+            Coded::TopCenter => Speaker::TopCenter,
+            Coded::TopFrontLeft => Speaker::TopFrontLeft,
+            Coded::TopFrontCenter => Speaker::TopFrontCenter,
+            Coded::TopFrontRight => Speaker::TopFrontRight,
+            Coded::TopBackLeft => Speaker::TopBackLeft,
+            Coded::TopBackCenter => Speaker::TopBackCenter,
+            Coded::TopBackRight => Speaker::TopBackRight,
+        })
+        .collect();
+    ChannelLayout::new(speakers)
+}
+
+// RFC 9639 §§4.2 and 9.1.3. A side channel is L - R. The
+// unmodified channel feeds both outputs when used as the reference.
+fn routing(assignment: ChannelAssignment, index: usize) -> AudioChannels {
+    match (assignment, index) {
+        (ChannelAssignment::LeftSide, 0) | (ChannelAssignment::SideRight, 1) => {
+            AudioChannels::routed([0, 1], AudioSharing::StereoDifference)
+        }
+        (ChannelAssignment::MidSide, _) => AudioChannels::routed([0, 1], AudioSharing::MidSide),
+        _ => AudioChannels::Output(index),
+    }
+}
+
+fn probe(access: &Access<'_>, frame: &Frame, pcm: IntegerPcm) -> Result<AudioProbe, AudioIssue> {
+    let header = frame.header();
+    let assignment = header.channel_assignment();
+    let count = usize::from(header.block_size());
+    let mut regions = Vec::with_capacity(frame.subframes().len());
+    for (index, subframe) in frame.subframes().iter().enumerate() {
+        let mut fields = vec![("Wasted bits", subframe.wasted_bits().to_string())];
+        let coding = match subframe.samples() {
+            Samples::Constant(_) => "Constant",
+            Samples::Verbatim(_) => "Verbatim",
+            Samples::Predicted(prediction) => {
+                fields.push(("Predictor order", prediction.warm_up().len().to_string()));
+                fields.push((
+                    "Residual partitions",
+                    prediction.residual().partitions().len().to_string(),
+                ));
+                if prediction.linear().is_some() {
+                    "LPC"
+                } else {
+                    "Fixed predictor"
+                }
+            }
+        };
+        regions.push(AudioRegion {
+            channels: routing(assignment, index),
+            label: format!("FLAC subframe {index} · {coding}"),
+            samples: 0..count,
+            fields,
+            sources: access.origins(subframe.bit_range())?,
+            series: Vec::new(),
+        });
+    }
+    let header_end = frame
+        .subframes()
+        .first()
+        .ok_or(AudioIssue::InvalidUnit)?
+        .bit_range()
+        .start;
+    Ok(AudioProbe {
+        integer_pcm: Some(pcm),
+        synthesis: Some(AudioSynthesis {
+            transform: "Lossless integer reconstruction and channel assignment",
+            history: "Each subframe starts within this block. The ranges cover coded subframes, including any prediction history and residuals.",
+        }),
+        windows: Vec::new(),
+        title: "FLAC",
+        fields: vec![
+            ("Block size", count.to_string()),
+            (
+                "Channel assignment",
+                assignment
+                    .inspect_label()
+                    .ok_or(AudioIssue::Configuration)?
+                    .into_owned(),
+            ),
+        ],
+        sources: access.origins(0..header_end)?,
+        regions,
+        truncated: false,
+    })
+}

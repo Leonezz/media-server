@@ -24,7 +24,7 @@ pub(super) const BINDING: Binding = Binding {
             .register_audio(binding.id(), Flac::default())
             .expect("unique FLAC provider");
     },
-    limit: |_| Some(crate::codecs::FLAC_PREVIEW_LIMIT),
+    limit: |_| None,
 };
 
 const METADATA: Syntax = Syntax {

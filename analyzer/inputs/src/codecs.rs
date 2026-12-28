@@ -45,14 +45,26 @@ pub const EAC3_ID: analyzer_core::CodecId = analyzer_core::CodecId::literal("Eac
 pub const EAC3: CodecKind = CodecKind::known(EAC3_ID, "E-AC-3");
 pub const FLAC_ID: analyzer_core::CodecId = analyzer_core::CodecId::literal("Flac");
 pub const FLAC: CodecKind = CodecKind::known(FLAC_ID, "FLAC");
-pub(crate) const FLAC_PREVIEW_LIMIT: TrackCapabilityReason =
-    TrackCapabilityReason::NoPreviewDecoder { codec: FLAC };
+
 pub const G711_PCMU_ID: analyzer_core::CodecId = analyzer_core::CodecId::literal("Pcmu");
 pub const G711_PCMU: CodecKind = CodecKind::known(G711_PCMU_ID, "G.711 PCMU");
 pub const G711_PCMA_ID: analyzer_core::CodecId = analyzer_core::CodecId::literal("Pcma");
 pub const G711_PCMA: CodecKind = CodecKind::known(G711_PCMA_ID, "G.711 PCMA");
 pub const G722_ID: analyzer_core::CodecId = analyzer_core::CodecId::literal("G722");
 pub const G722: CodecKind = CodecKind::known(G722_ID, "G.722");
+
+pub(crate) fn audio_context_limit(rate: u32) -> Option<TrackCapabilityReason> {
+    if analyzer_core::model::AUDIO_PREVIEW_RATES_HZ.contains(&rate) {
+        return None;
+    }
+    Some(TrackCapabilityReason::PreviewLimit(
+        PreviewLimit::new(
+            Key::literal("unsupported_audio_preview_rate"),
+            format!("The preview clock cannot resolve {rate} Hz audio"),
+        )
+        .with_field(Key::literal("sample_rate"), rate),
+    ))
+}
 
 pub(crate) fn aac_profile() -> TrackCapabilityReason {
     TrackCapabilityReason::PreviewLimit(PreviewLimit::new(
@@ -187,6 +199,10 @@ mod tests {
             (
                 avc_format(),
                 serde_json::json!({"kind":"unsupported_avc_format"}),
+            ),
+            (
+                audio_context_limit(768_000).unwrap(),
+                serde_json::json!({"kind":"unsupported_audio_preview_rate","sample_rate":768_000}),
             ),
             (
                 aac_channels(15),

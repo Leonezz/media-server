@@ -167,6 +167,7 @@
   "audio_window_original": "Original PCM %{value}",
   "audio_window_delayed": "Delayed PCM %{value}",
   "audio_window_reset": "No previous window",
+  "audio_integer_pcm": "Integer PCM %{value} · %{bits} bit · native sample %{index}",
   "audio_partial_attribution": "Sample attribution is partial. Some routing, transform or history details cannot be traced exactly.",
   "audio_no_channel_region": "No coding measurements are mapped to this output channel.",
   "audio_no_region": "This sample has no coding measurements.",

@@ -111,6 +111,12 @@ impl View<'_> {
         let Some(i) = self.sample else {
             return "PCM · ← → pin a sample".into();
         };
+        if let Some(sample) = self.audio.integer_sample(self.channel, i) {
+            return format!(
+                "PCM[{i}] {} · {} bit · native #{}",
+                sample.value, sample.bits_per_sample, sample.native_index
+            );
+        }
         match self.audio.sample(self.channel, i) {
             Some(value) => format!("PCM[{i}] {}", pcm_level(value)),
             None => format!("PCM[{i}] — gap"),

@@ -41,6 +41,17 @@ use crate::{
     TrackKind,
 };
 
+/// Evidence available for an audio packet, in its sample-description clock.
+/// A known empty interval is a real presentation edit. An unavailable packet
+/// can still occupy time independently declared by the sample table.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub enum Mp4AudioSamples {
+    #[default]
+    Unspecified,
+    Indexed(Range<usize>),
+    Unavailable,
+}
+
 /// A captured configuration or sample. Presentation time includes the demuxer's
 /// edit and any segmented client's timeline alignment. Source ticks are unchanged.
 #[derive(Clone, Debug)]
@@ -59,8 +70,7 @@ pub struct Mp4Record {
     pub dts_ns: u64,
     pub pts_ns: u64,
     pub config: Option<FrameId>,
-    /// In the sample description's clock. Playback requests its own PCM rate.
-    pub audible_samples: Option<Range<usize>>,
+    pub audio_samples: Mp4AudioSamples,
     pub presentation: Option<AudioPresentation>,
 }
 
@@ -87,6 +97,16 @@ fn metadata(source: &super::ContainerConfigs, id: FrameId) -> Option<super::Reco
 }
 
 impl Mp4Record {
+    /// Audio that may be presented after decoding. Unavailable packets
+    /// have no playable range even when the clock reserves missing time.
+    pub fn audible_samples(&self) -> Option<Range<usize>> {
+        match &self.audio_samples {
+            Mp4AudioSamples::Unspecified => None,
+            Mp4AudioSamples::Indexed(range) => Some(range.clone()),
+            Mp4AudioSamples::Unavailable => Some(0..0),
+        }
+    }
+
     pub fn clock(&self) -> Option<SampleClock> {
         match self.source.payload {
             SamplePayload::Data { clock, .. } => Some(clock),
@@ -98,7 +118,7 @@ impl Mp4Record {
     /// padding. A configuration record has no duration on the media clock.
     fn presentation_span(&self, rate: Option<u32>) -> Option<Range<u64>> {
         let clock = self.clock()?;
-        let (start, end) = match (&self.audible_samples, rate) {
+        let (start, end) = match (self.audible_samples(), rate) {
             (Some(r), Some(rate)) if rate > 0 && r.end != usize::MAX => {
                 if r.is_empty() {
                     return None;
@@ -202,9 +222,27 @@ impl Mp4Records {
         Some((config.as_ref(), audio_format.sample_rate.as_hz()))
     }
 
+    pub(crate) fn missing_audio_samples(
+        &self,
+        id: FrameId,
+        output_rate: u32,
+    ) -> Option<Range<usize>> {
+        let sample = self.frames.get(&id)?;
+        if output_rate == 0 || sample.audio_samples != Mp4AudioSamples::Unavailable {
+            return None;
+        }
+        let window = self
+            .edits
+            .get(&(sample.init, sample.source.track_id))
+            .map_or(0..u128::MAX, |edit| edit.audio_interval(output_rate));
+        // Even when a sample has no duration, the end of its edit may
+        // bound the gap or prove the packet is outside the presentation.
+        clip_samples(sample.clock()?, output_rate, window)
+    }
+
     pub(crate) fn audible_samples_at(&self, id: FrameId, output_rate: u32) -> Option<Range<usize>> {
         let sample = self.frames.get(&id)?;
-        let indexed = sample.audible_samples.as_ref()?;
+        let indexed = sample.audible_samples()?;
         if let Some(Configuration::FileAudio(config)) =
             sample.config.and_then(|id| self.configs.get(&id))
         {
@@ -213,10 +251,10 @@ impl Mp4Records {
             return Some(scale(indexed.start)?..scale(indexed.end)?);
         }
         let Some((config, rate)) = self.audio_clock(sample) else {
-            return Some(indexed.clone());
+            return Some(indexed);
         };
         if rate == output_rate || rate == 0 {
-            return Some(indexed.clone());
+            return Some(indexed);
         }
         if let Some(edit) = self
             .edits
@@ -740,7 +778,7 @@ impl Mp4Indexer {
                 .config
                 .filter(|(g, _)| *g == source.generation)
                 .map(|(_, id)| id),
-            audible_samples: None,
+            audio_samples: Mp4AudioSamples::Unspecified,
             presentation: None,
         };
         if let Some(clock) = record.clock() {
@@ -794,7 +832,7 @@ impl Mp4Indexer {
                 } else {
                     state.presentation
                 };
-                record.audible_samples = audible_samples(
+                record.audio_samples = audible_samples(
                     clock,
                     rate,
                     record.presentation.map(|edit| (edit, rate)),
@@ -803,7 +841,9 @@ impl Mp4Indexer {
                         .mp4
                         .audio_clock(&record)
                         .map(|(config, _)| config),
-                );
+                )
+                .map(Mp4AudioSamples::Indexed)
+                .unwrap_or_default();
             }
             _ => {}
         }
@@ -925,7 +965,7 @@ impl Track {
                 // Only configurations actually used by media constrain preview.
                 capabilities.reason = match config {
                     Some(Configuration::FileAudio(file)) if file.codec() == indexed.codec => {
-                        file.preview_limit()
+                        crate::codecs::audio_context_limit(file.sample_rate())
                     }
                     _ => crate::codecs::preview_limit(
                         draft.container_configs.video,

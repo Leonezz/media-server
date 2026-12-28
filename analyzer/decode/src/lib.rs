@@ -10,6 +10,7 @@ mod dependencies;
 mod diagnostic;
 pub mod errors;
 mod filters;
+mod flac;
 mod g711;
 mod g722;
 mod mp3;
@@ -39,6 +40,7 @@ pub use avc::{AvcBlock, AvcBlockMap};
 pub use blocks::CodecBlocks;
 pub use demo::build_decodable_demo_flv_bytes;
 pub use errors::{BlockError, DecodeError, DecodeResult, FrameError, PredictionError};
+pub use flac::FlacDecoder;
 pub use frame::{
     AudioAnalysis, ChannelAnalysis, ChannelView, DecodedAudioChunk, DecodedVideoFrame, PixelSample,
     YuvHistogram, yuv_bt709_to_rgb,
@@ -54,8 +56,8 @@ pub use traits::{AudioDecoder, DecodeState, VideoDecoder};
 /// This installation is explicit and local to the binary that links it.
 pub fn playback() -> analyzer_playback::Playback {
     use analyzer_inputs::codecs::{
-        AAC_ID, AC3_ID, AV1_ID, AVC_ID, EAC3_ID, G711_PCMA_ID, G711_PCMU_ID, G722_ID, HEVC_ID,
-        MP3_ID, OPUS_ID, PRORES_ID, VP8_ID, VP9_ID,
+        AAC_ID, AC3_ID, AV1_ID, AVC_ID, EAC3_ID, FLAC_ID, G711_PCMA_ID, G711_PCMU_ID, G722_ID,
+        HEVC_ID, MP3_ID, OPUS_ID, PRORES_ID, VP8_ID, VP9_ID,
     };
     use analyzer_playback::{AudioFactory, AudioProgram, AudioProvider, Playback, VideoProvider};
     static VIDEOS: &[VideoProvider] = &[
@@ -120,6 +122,11 @@ pub fn playback() -> analyzer_playback::Playback {
                 default: AudioProgram::Independent(codec_ac3::Eac3ProgramId::PRIMARY.get()),
                 create: Ac3Decoder::enhanced,
             },
+        },
+        AudioProvider {
+            codec: FLAC_ID,
+            inspect_unit: None,
+            factory: AudioFactory::Fixed(|| Box::new(FlacDecoder)),
         },
         AudioProvider {
             inspect_unit: Some(aac::inspect_unit),

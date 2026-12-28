@@ -890,6 +890,7 @@ pub(super) fn build(
         OutputProfile::HeV2 => "HE-AACv2",
     };
     let probe = AudioProbe {
+        integer_pcm: None,
         title: "AAC",
         truncated: false,
         windows,

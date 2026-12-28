@@ -586,6 +586,7 @@ pub(super) fn build(
         });
     }
     Ok(AudioProbe {
+        integer_pcm: None,
         title: "Opus",
         truncated: packet.omitted_frames > 0 || packet.missing.len() > super::MAX_FRAME_DETAILS,
         windows: Vec::new(),

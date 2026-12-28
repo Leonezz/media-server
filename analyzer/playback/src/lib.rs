@@ -16,7 +16,8 @@ mod audio;
 pub use audio::{
     AudioChannels, AudioOrigin, AudioProbe, AudioRegion, AudioRegionPage, AudioSeries,
     AudioSharing, AudioSynthesis, AudioTerm, AudioWindow, AudioWindowKind, AudioWindowValues,
-    ChannelLayout, SharedOutputs, Speaker, audio_clock_tolerance_us,
+    ChannelLayout, IntegerPcm, IntegerPcmError, IntegerSample, SharedOutputs, Speaker,
+    audio_clock_tolerance_us,
 };
 mod context;
 pub use context::{

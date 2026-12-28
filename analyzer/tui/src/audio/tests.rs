@@ -110,6 +110,35 @@ fn right_channel_only_offers_its_own_or_shared_regions() {
 }
 
 #[test]
+fn flac_pins_the_integer_at_the_original_stream_index_after_a_seek() {
+    let bytes = include_bytes!("../../../decode/tests/flac-stereo-24.mp4").as_slice();
+    let session = Inputs::from_bytes("flac.mp4", bytes.into(), None).unwrap();
+    let id = session
+        .frames
+        .iter()
+        .rfind(|f| f.kind == FrameKind::Audio)
+        .unwrap()
+        .id;
+    let decoded = analyzer_decode::playback()
+        .audio()
+        .decode_audio(&session, id)
+        .unwrap();
+    let (mut engine, result) = engine(session, id, decoded.analysis());
+    let mut ui = Audio::default();
+    for (channel, value) in [(0, 7_000_450), (1, -7_050_449)] {
+        let command = ui
+            .locate(engine.active_tab(), Some(&result), 22, Some(channel))
+            .unwrap();
+        engine.reduce(command);
+        let text = screen(&mut ui, engine.active_tab(), Some(&result), false, 90, 16);
+        assert!(
+            text.contains(&format!("PCM[22] {value} · 24 bit · native #150")),
+            "{text}"
+        );
+    }
+}
+
+#[test]
 fn real_aac_uses_independent_channel_sample_and_fft_axes() {
     let (mut engine, result) = aac();
     let mut ui = Audio::default();

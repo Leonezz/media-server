@@ -1,8 +1,8 @@
 //! MP4-only audio. The sample clock locates a packet, the codec determines
 //! its PCM extent, and only the presentation edit may shorten that extent.
 use super::{
-    Captured, Configuration, FlacConfig, FlacSample, Mp4Record, Track, intersect_samples,
-    inventory, span_in, to_pcm,
+    Captured, Configuration, FlacConfig, FlacSample, Mp4AudioSamples, Mp4Record, Track,
+    intersect_samples, inventory, span_in, to_pcm,
 };
 use crate::{
     AnalyzerError, AnalyzerResult, ByteSource, CodecKind, FrameId, FrameKind, codecs,
@@ -31,12 +31,7 @@ impl FileAudio {
             Self::Flac(c) => c.format().channels().into(),
         }
     }
-    pub(super) fn preview_limit(&self) -> Option<crate::TrackCapabilityReason> {
-        match self {
-            Self::Eac3(_) => None,
-            Self::Flac(_) => Some(codecs::FLAC_PREVIEW_LIMIT),
-        }
-    }
+
     pub(super) fn codec(&self) -> CodecKind {
         match self {
             Self::Eac3(_) => codecs::EAC3,
@@ -52,11 +47,11 @@ enum Packet {
 }
 
 impl Packet {
-    fn samples(&self) -> u64 {
+    fn samples(&self) -> Option<u64> {
         match self {
-            Self::Eac3 { samples, .. } => u64::from(*samples),
-            Self::Flac(frame) => frame.count(),
-            Self::UnconfirmedFlac => 0,
+            Self::Eac3 { samples, .. } => Some(u64::from(*samples)),
+            Self::Flac(frame) => Some(frame.count()),
+            Self::UnconfirmedFlac => None,
         }
     }
 
@@ -192,15 +187,21 @@ impl Track {
         };
         let diagnostic = match &checked {
             Ok(p) => {
-                let start = to_pcm(clock, rate, clock.dts.into());
-                let window = edit.map_or(0..u128::MAX, |e| e.audio_interval(rate));
-                record.audible_samples =
-                    intersect_samples(start, start + u128::from(p.samples()), window);
+                record.audio_samples = match p.samples() {
+                    Some(count) => {
+                        let start = to_pcm(clock, rate, clock.dts.into());
+                        let window = edit.map_or(0..u128::MAX, |e| e.audio_interval(rate));
+                        intersect_samples(start, start + u128::from(count), window)
+                            .map(Mp4AudioSamples::Indexed)
+                            .unwrap_or_default()
+                    }
+                    None => Mp4AudioSamples::Unavailable,
+                };
                 p.warning(&record, sample.range.start)
             }
             Err(detail) => {
                 sample.damaged = true;
-                record.audible_samples = Some(0..0);
+                record.audio_samples = Mp4AudioSamples::Unavailable;
                 Some((
                     "MP4_INVALID_SAMPLE",
                     format!("Track {track_id}, byte {}. {detail}", sample.range.start),

@@ -398,6 +398,7 @@ fn probe(
     let mut evidence = BlockEvidence::default();
     append_blocks(&mut evidence, access, BlockSource::Standard, blocks, layout)?;
     Ok(AudioProbe {
+        integer_pcm: None,
         truncated: false,
         synthesis: Some(AudioSynthesis {
             transform: "Inverse MDCT and overlap-add in 256-sample blocks",

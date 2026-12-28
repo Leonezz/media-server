@@ -335,6 +335,16 @@ pub trait ContainerProjection {
     fn audible_samples(&self, _id: FrameId, _output_rate: u32) -> Option<std::ops::Range<usize>> {
         None
     }
+    /// Independently declared time for a packet without established PCM
+    /// bounds. A fully trimmed packet returns an empty interval. This is
+    /// only for locating missing time, never for authorizing playback.
+    fn missing_audio_samples(
+        &self,
+        _id: FrameId,
+        _output_rate: u32,
+    ) -> Option<std::ops::Range<usize>> {
+        None
+    }
     /// Precision of the original timestamp if the reader rescaled it
     /// into a finer clock to retain fractional offsets.
     fn timestamp_resolution_ns(&self, _frame: &MediaFrame) -> Option<u64> {

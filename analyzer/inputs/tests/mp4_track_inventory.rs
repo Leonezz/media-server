@@ -1360,7 +1360,7 @@ mod flac {
             let first = s.mp4_flac_sample(ids[1]).expect("flat prefix");
             assert_eq!(first.samples(), 0..65);
             assert_eq!(first.boundary(), codec_flac::FrameBoundary::Interior);
-            assert_eq!(s.mp4_record(ids[1]).unwrap().audible_samples, Some(0..65));
+            assert_eq!(s.mp4_record(ids[1]).unwrap().audible_samples(), Some(0..65));
             assert_eq!(s.mp4_flac_sample(ids[2]).unwrap().samples(), 65..130);
             assert!(
                 !s.frame(ids[3]).unwrap().is_corrupted,
@@ -1495,7 +1495,7 @@ mod flac {
                         "frame {id:?}, total {total}"
                     );
                     assert!(s.mp4_flac_sample(id).is_none());
-                    assert_eq!(s.mp4_record(id).unwrap().audible_samples, Some(0..0));
+                    assert_eq!(s.mp4_record(id).unwrap().audible_samples(), Some(0..0));
                 }
                 assert_eq!(s.mp4_flac_sample(ids[6]).unwrap().samples(), 0..65);
             }
@@ -1604,7 +1604,7 @@ mod flac {
                 .zip([(0..65, 11..65), (65..130, 0..45), (130..144, 0..0)])
         {
             assert_eq!(s.mp4_flac_sample(id).unwrap().samples(), native);
-            assert_eq!(s.mp4_record(id).unwrap().audible_samples, Some(audible));
+            assert_eq!(s.mp4_record(id).unwrap().audible_samples(), Some(audible));
         }
         assert_eq!(ids.len(), 4);
         let short = packet(SHORT, |p| p[4] = 1);
@@ -1627,6 +1627,11 @@ mod flac {
         for (rate, audio) in [
             (96000u32, AudioSampleEntryHeader::new(2, 48000)),
             (192000, AudioSampleEntryHeader::new(2, 48000)),
+            (384000, AudioSampleEntryHeader::new(2, 48000)),
+            (
+                768000,
+                AudioSampleEntryHeader::with_sampling_rate_box(2, 768000).unwrap(),
+            ),
             (
                 96001,
                 AudioSampleEntryHeader::with_sampling_rate_box(2, 96001).unwrap(),
@@ -1650,6 +1655,14 @@ mod flac {
                 "{:?}",
                 s.diagnostics
             );
+            let caps = s.track_capabilities(TRACK).unwrap();
+            assert_eq!(caps.preview_compatible, rate != 768_000);
+            if rate == 768_000 {
+                assert!(matches!(
+                    caps.reason,
+                    Some(TrackCapabilityReason::PreviewLimit(_))
+                ));
+            }
             let id = s.track_frames(TRACK)[1];
             assert_eq!(s.mp4_flac_sample(id).unwrap().samples(), 0..65);
             let stack = s.resolve_lineage(EntityAnchor::Frame(id));
@@ -1701,7 +1714,7 @@ mod flac {
         assert!(unknown.mp4_flac_sample(last).is_none());
         assert!(!unknown.frame(last).unwrap().is_corrupted);
         assert_eq!(
-            unknown.mp4_record(last).unwrap().audible_samples,
+            unknown.mp4_record(last).unwrap().audible_samples(),
             Some(0..0)
         );
         assert!(
@@ -1855,13 +1868,8 @@ mod flac {
         assert_eq!((track.sample_rate, track.channels), (Some(48000), Some(2)));
         let caps = s.track_capabilities(id).unwrap();
         assert!(caps.indexed && caps.syntax_inspectable && caps.demux_supported);
-        assert!(!caps.preview_compatible);
-        assert_eq!(
-            caps.reason,
-            Some(TrackCapabilityReason::NoPreviewDecoder {
-                codec: analyzer_inputs::codecs::FLAC
-            })
-        );
+        assert!(caps.preview_compatible);
+        assert_eq!(caps.reason, None);
         let record = desc.record.clone().unwrap();
         assert_eq!(s.source.slice(record.clone()).unwrap(), METADATA);
         assert_eq!(s.indexed_samples(id), 1);
@@ -1886,7 +1894,7 @@ mod flac {
         assert_eq!(native.boundary(), codec_flac::FrameBoundary::Last);
         let mp4 = s.mp4_record(sample.id).unwrap();
         assert_eq!(mp4.config, Some(declaration.id));
-        assert_eq!(mp4.audible_samples, Some(0..65));
+        assert_eq!(mp4.audible_samples(), Some(0..65));
         for (f, field) in [(declaration, "total_samples"), (sample, "crc16")] {
             let unit = s.sub_units_of(f.id)[0];
             assert_eq!(unit.byte_range, f.byte_range);
@@ -1961,7 +1969,7 @@ mod flac {
         );
         assert!(corrupt.frame(sample.id).unwrap().is_corrupted);
         assert_eq!(
-            corrupt.mp4_record(sample.id).unwrap().audible_samples,
+            corrupt.mp4_record(sample.id).unwrap().audible_samples(),
             Some(0..0)
         );
         assert!(corrupt.mp4_flac_sample(sample.id).is_none());
@@ -3052,7 +3060,7 @@ fn enhanced_ac3_configures_from_dec3_and_checks_each_real_sample_in_place() {
         assert!(!f.is_corrupted);
         let r = s.mp4_record(f.id).unwrap();
         assert_eq!(r.config, Some(config.id));
-        assert_eq!(r.audible_samples, Some(0..1536));
+        assert_eq!(r.audible_samples(), Some(0..1536));
         assert_eq!(s.sub_units_of(f.id)[0].byte_range, f.byte_range);
         let stack = s.resolve_lineage(EntityAnchor::Frame(f.id));
         let view = inspect_lineage_node(&s, stack.active_node().unwrap()).unwrap();

@@ -544,7 +544,7 @@ mod tests {
         let mut replay = Replay::default();
         let stamp = |n| Stamp {
             id: FrameId(n),
-            us: 19_800 + i64::from(n) * 200,
+            pts_ns: (19_800 + i128::from(n) * 200) * 1000,
             resolution_us: 1_000,
         };
         replay.record(stamp(0), Slot::Skipped);

@@ -460,6 +460,11 @@ impl TrackCapabilityReason {
     }
 }
 
+/// Context playback locates samples by differences of microsecond timestamps.
+/// Keep at least two clock ticks per sample so quantized timestamps can
+/// distinguish neighbouring samples. A single frame has no such rate limit.
+pub const AUDIO_PREVIEW_RATES_HZ: std::ops::RangeInclusive<u32> = 1..=500_000;
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct TrackCapabilities {
     pub discovered: bool,

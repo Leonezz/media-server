@@ -224,6 +224,7 @@ fn probe(
         )?;
     }
     Ok(AudioProbe {
+        integer_pcm: None,
         truncated: false,
         synthesis: Some(if corrected {
             AudioSynthesis {

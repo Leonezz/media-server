@@ -1127,7 +1127,7 @@ impl Mp4Stream {
             config: config.map(|(_, c)| c),
             dts_ns: sample.dts_ns.clamp(0, u64::MAX.into()) as u64,
             pts_ns: sample.pts_ns.clamp(0, u64::MAX.into()) as u64,
-            audible_samples: None,
+            audio_samples: super::Mp4AudioSamples::Unspecified,
             presentation: None,
         };
         if let Some(local) = local {

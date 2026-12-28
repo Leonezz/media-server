@@ -29,6 +29,8 @@ use analyzer_playback::{
 use analyzer_runtime::context::{AudioContextError, analyze_audio_context, decode_audio_interval};
 use tokio_util::bytes::Bytes;
 
+#[path = "audio/flac.rs"]
+mod flac;
 #[path = "audio/opus.rs"]
 mod opus;
 
@@ -40,6 +42,7 @@ fn open(bytes: impl Into<Bytes>) -> AnalysisSession {
 
 struct AudioChunk<'a> {
     channels: u8,
+    sample_size: u16,
     config: &'a [u8],
     packets: &'a [&'a [u8]],
 }
@@ -55,9 +58,10 @@ fn single_audio_chunk(
     audio_movie(
         kind,
         config.0,
-        ticks,
+        &[(packets.len() as u32, ticks)],
         &[AudioChunk {
             channels,
+            sample_size: 16,
             config: config.1,
             packets,
         }],
@@ -68,7 +72,7 @@ fn single_audio_chunk(
 fn audio_movie(
     kind: &[u8; 4],
     config_box: &[u8; 4],
-    ticks: u32,
+    durations: &[(u32, u32)],
     chunks: &[AudioChunk<'_>],
     edit: Option<(u32, u32)>,
 ) -> AnalysisSession {
@@ -95,7 +99,7 @@ fn audio_movie(
             1,
             0,
             0,
-            u32::from(chunk.channels) << 16 | 16,
+            u32::from(chunk.channels) << 16 | u32::from(chunk.sample_size),
             0,
             48_000 << 16,
         ]);
@@ -110,12 +114,18 @@ fn audio_movie(
     }
     let mdat = atom(b"mdat", &data);
     let count = sizes.len() as u32;
-    let duration = count * ticks;
+    let mut stts = vec![0, durations.len() as u32];
+    let mut duration = 0;
+    assert_eq!(durations.iter().map(|&(n, _)| n).sum::<u32>(), count);
+    for &(n, ticks) in durations {
+        stts.extend([n, ticks]);
+        duration += n * ticks;
+    }
     let stbl = atom(
         b"stbl",
         &[
             atom(b"stsd", &stsd),
-            atom(b"stts", &words(&[0, 1, count, ticks])),
+            atom(b"stts", &words(&stts)),
             atom(b"stsc", &words(&stsc)),
             atom(b"stsz", &[words(&[0, 0, count]), words(&sizes)].concat()),
             atom(b"stco", &words(&stco)),
@@ -229,7 +239,7 @@ fn he_aac_v2_in_mp4_preserves_the_adts_output_and_ps_source_bits() {
     for (&id, source) in ids.iter().zip(adts.frames.iter()) {
         assert_eq!(movie.audio_duration_us(id), Some(42_667));
         assert_eq!(
-            movie.mp4_record(id).unwrap().audible_samples,
+            movie.mp4_record(id).unwrap().audible_samples(),
             Some(0..2_048)
         );
         expected.extend(reference.decode_audio(&adts, source.id).unwrap().samples);
@@ -255,7 +265,7 @@ fn he_aac_v2_in_mp4_preserves_the_adts_output_and_ps_source_bits() {
     let core_id = core_ids[5];
     assert_eq!(core.tracks[0].sample_rate, Some(24_000));
     assert_eq!(
-        core.mp4_record(core_id).unwrap().audible_samples,
+        core.mp4_record(core_id).unwrap().audible_samples(),
         Some(0..1_024)
     );
     let decoded = analyze_audio_context(
@@ -296,17 +306,79 @@ fn he_aac_v2_in_mp4_preserves_the_adts_output_and_ps_source_bits() {
         assert!(clipped.pcm.samples == expected[2 * skip as usize..2 * (skip + play) as usize]);
     }
 
+    // A damaged, fully trimmed sample has no presentation time. Keep
+    // MP4's edit authoritative even though decoding cannot inspect it.
+    let mut padded = packets.clone();
+    padded.extend([&[][..], packets[0]]);
+    let movie = single_audio_chunk(
+        b"mp4a",
+        1,
+        (b"esds", &implicit),
+        2_048,
+        &padded,
+        Some((0, 12_288)),
+    );
+    let frames = track(&movie, 1);
+    assert!(movie.frame(frames[6]).unwrap().is_corrupted);
+    assert_eq!(
+        movie
+            .queries()
+            .container()
+            .unwrap()
+            .audible_samples(frames[6], 48_000),
+        Some(0..0)
+    );
+    let c = analyze_audio_context(playback().audio(), &movie, frames[6], 1, &false.into()).unwrap();
+    assert_eq!(c.samples(), 12_288);
+    assert!(c.pcm.gaps.is_empty());
+    assert!(c.pcm.samples == expected);
+
+    // Long enough that a one-second window fits without borrowing time
+    // at EOF. An odd output tick cannot be rounded to a 24 kHz core tick.
+    let extended = packets.repeat(5);
+    for skip in [1, 3, 2_047] {
+        let trimmed = single_audio_chunk(
+            b"mp4a",
+            1,
+            (b"esds", &implicit),
+            2_048,
+            &extended,
+            Some((skip, 48_000)),
+        );
+        let frames = track(&trimmed, 1);
+        for &selected in &frames[..2] {
+            let clipped = analyze_audio_context(
+                playback().audio(),
+                &trimmed,
+                selected,
+                1,
+                &AtomicBool::new(false),
+            )
+            .unwrap();
+            let skip = skip as usize;
+            assert_eq!(clipped.frame_sample(0), Some((frames[0], skip)));
+            assert_eq!(clipped.samples(), 48_000);
+            assert!(clipped.pcm.samples.starts_with(&expected[skip * 2..]));
+            assert_eq!(
+                clipped.frame_sample(47_999),
+                Some((frames[(skip + 47_999) / 2048], (skip + 47_999) % 2048))
+            );
+        }
+    }
+
     // Switch sample descriptions mid-track. Neither the first nor the
     // final declared clock is a valid substitute for each packet's binding.
     for reverse in [false, true] {
         let mut chunks = [
             AudioChunk {
                 channels: 1,
+                sample_size: 16,
                 config: &implicit,
                 packets: &packets[..2],
             },
             AudioChunk {
                 channels: 2,
+                sample_size: 16,
                 config: &esds,
                 packets: &packets[2..],
             },
@@ -316,7 +388,13 @@ fn he_aac_v2_in_mp4_preserves_the_adts_output_and_ps_source_bits() {
             chunks[1].packets = &packets[..2];
             chunks.reverse();
         }
-        let changed = audio_movie(b"mp4a", b"esds", 2_048, &chunks, Some((0, 8_191)));
+        let changed = audio_movie(
+            b"mp4a",
+            b"esds",
+            &[(packets.len() as u32, 2_048)],
+            &chunks,
+            Some((0, 8_191)),
+        );
         let ids = track(&changed, 1);
         assert_eq!(ids.len(), 6);
         assert_ne!(
@@ -2469,13 +2547,14 @@ fn enhanced_ac3_config_changes_and_edits_follow_the_primary_pcm_clock() {
         .collect();
     let chunk = |range: std::ops::Range<usize>| AudioChunk {
         channels: 1,
+        sample_size: 16,
         config: dec3,
         packets: &packets[range],
     };
     let s = audio_movie(
         b"ec-3",
         b"dec3",
-        1536,
+        &[(4, 1536)],
         &[chunk(0..2), chunk(2..4)],
         Some((7, 6144 - 18)),
     );
@@ -2485,8 +2564,8 @@ fn enhanced_ac3_config_changes_and_edits_follow_the_primary_pcm_clock() {
     assert_eq!(record(0).config, record(1).config);
     assert_ne!(record(1).config, record(2).config);
     assert_eq!(record(2).config, record(3).config);
-    assert_eq!(record(0).audible_samples, Some(7..1536));
-    assert_eq!(record(3).audible_samples, Some(0..1525));
+    assert_eq!(record(0).audible_samples(), Some(7..1536));
+    assert_eq!(record(3).audible_samples(), Some(0..1525));
     let mut worker = playback().audio();
     for &id in frames.iter().rev() {
         let pcm = worker.decode_audio(&s, id).unwrap();
@@ -2495,7 +2574,7 @@ fn enhanced_ac3_config_changes_and_edits_follow_the_primary_pcm_clock() {
     let almost = single_audio_chunk(b"ec-3", 1, (b"dec3", dec3), 1535, &packets, None);
     for id in track(&almost, 1) {
         assert_eq!(
-            almost.mp4_record(id).unwrap().audible_samples,
+            almost.mp4_record(id).unwrap().audible_samples(),
             Some(0..1536)
         );
     }

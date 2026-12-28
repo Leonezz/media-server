@@ -487,6 +487,7 @@ cargo build --release -p analyzer-cli --features tui,deep-analysis
 ./yams-probe audio wav train-passage.mp4 --track 1 --from 5s --to 8s -o clip.wav
 ```
 
+- 查询 MP4 中的 FLAC 采样时，`data.integer_pcm` 给出有符号原值 `value`、位深 `bits_per_sample` 和编辑前每声道从零开始的原生采样序号 `native_index`。`--sample` 仍按所选帧内的采样序号寻址，`data.value` 仍为归一化浮点值。来源覆盖参与该声道重建的子帧，未拆到单个残差的贡献时标为部分结果。
 - E-AC-3 默认只解码主节目的独立子流。`--track` 选容器轨道，`--program N` 选该轨道内编号为 0 到 7 的独立节目。加上 `--with-dependents` 可按映射替换或增加该节目的声道。例子见 `yams-probe audio frame multi.eac3 --record 0 --program 1 --with-dependents --format json`。单帧、采样、波形、频谱和 WAV 使用同一选择，`data.pcm_scope` 标明合成范围。所选记录缺少该节目时返回错误。声道的来源定位到同步帧内的编码块，共享耦合的声道可以指向同一位段。
 - 声道和采样号均从 0 开始。采样号在单个未裁剪的音频访问单元内按声道计数。第 452 条记录声道 0 的第 512 号采样约为 0.166729。`sample` 默认选择声道 0，`frame` 省略 `--channel` 时列出全部声道。`rows` 先按声道和采样位置筛选，再分页。`next_cursor` 按筛选后的行计数，`index` 指向原区域。`sources` 保留来源记录和物理位范围，`--series` 同时展开记录到的系数序列。
 - `rows[].channels.kind` 区分单声道归属（`output`）、共享（`shared`）、全局（`global`）、未映射（`unmapped`）和待确认（`unknown`）。共享区域用 `outputs` 和 `reason` 说明所涉及的输出和原因。`probe.synthesis` 说明变换及历史依赖。若无法逐位追溯跨帧合成、声道归属不明确或证据达到预算，查询会标记 `partial`，已解出的 PCM 读数保持不变。采样落入缺口时没有读数和对应区域。
@@ -601,7 +602,7 @@ HE-AAC 在首次收到 SBR 头之前可以先播放核心音频。此时 `doctor
 
 [MPEG-PS](../analyzer/inputs/src/ingest/mpegps.rs) 优先采用当前节目流映射表（PSM）的编码声明。没有声明时，在重组视频访问单元后按流 ID 确认 AVC 或 HEVC。声明的编码不受支持或缺少可靠依据时，保留视频轨道和原始包，不生成视频样本。`yams-probe info recording.ps --verbose --format json` 可查看流 ID 和限制原因。
 
-[MP4 中的 FLAC](../analyzer/inputs/src/ingest/mp4/flac.rs) 按 `fLaC` 和 `dfLa` 建立文件轨道索引。可检查原生元数据、声道布局、帧头、子帧和校验值。高采样率以 STREAMINFO 为准。只在完整单描述样本表或原生采样总数能证明结尾时接受短尾块。遇到不支持的布局或损坏的样本，仍可检查其他轨道。当前仅提供索引和语法检查，暂不支持试听、MP4 片段导出和服务端转封装。
+[MP4 中的 FLAC](../analyzer/inputs/src/ingest/mp4/flac.rs) 按 `fLaC` 和 `dfLa` 建立文件轨道索引。可检查原生元数据、声道布局、帧头、子帧和校验值。高采样率以 STREAMINFO 为准。只在完整单描述样本表或原生采样总数能证明结尾时接受短尾块。遇到不支持的布局或损坏的样本，仍可检查其他轨道。[原生解码器](../analyzer/decode/src/flac.rs) 支持按声道检查整数采样和随机定位。试听和浮点 WAV 导出按编辑列表裁剪，采样率上限为 500 kHz，单个窗口最多容纳 23,040,000 个交错采样值。更高采样率仍可做单帧分析。暂不支持 FLAC 的 MP4 片段导出和服务端转封装。
 
 [Matroska / WebM](../analyzer/inputs/src/ingest/matroska.rs) 按轨道和块建立索引，支持 AVC、HEVC、VP8、VP9、AV1、ProRes、AAC、Opus、MP3、AC-3 和 E-AC-3 的原始样本。实际预览还取决于配置、样本和解码器能力。用 `yams-probe info recording.mkv --verbose --format json` 可查看轨道号、CodecID、配置状态和预览限制。字幕、未知编码和带内容变换的轨道保留声明及字节范围，可继续检查其他轨道。隐藏帧和负时间视频帧保留在记录中，按时间播放时跳过。
 

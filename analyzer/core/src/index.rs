@@ -30,6 +30,14 @@ pub struct FrameTime {
 }
 
 impl FrameTime {
+    /// Signed presentation time, retaining sub-microsecond sample boundaries.
+    pub fn checked_nanos(self) -> Option<i128> {
+        self.elapsed_ticks
+            .checked_mul(self.numerator.into())?
+            .checked_mul(1_000_000_000)?
+            .checked_div(self.denominator.into())
+    }
+
     pub fn checked_micros(self) -> Option<i64> {
         let us = self
             .elapsed_ticks

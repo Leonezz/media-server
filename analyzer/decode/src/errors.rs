@@ -414,6 +414,12 @@ pub(crate) enum AudioIssue {
     #[context(from = codec_ac3::Ac3Error, diagnostic)]
     #[error("{}", ac3_failure(.0))]
     Ac3,
+    #[context(from = codec_flac::FlacError, diagnostic)]
+    #[error("Invalid FLAC frame")]
+    Flac,
+    #[context(from = analyzer_playback::IntegerPcmError)]
+    #[error("Invalid integer PCM output")]
+    IntegerPcm,
     #[error("{0}")]
     Unsupported(&'static str),
     #[error("Damaged or empty audio packet")]
@@ -587,6 +593,8 @@ impl Diagnostic for AudioIssue {
             Self::Mp3(source) => source.diagnostic_or("mp3.frame"),
             Self::Layer3(source) => source.diagnostic_or("mp3.main_data"),
             Self::Ac3(source) => source.diagnostic_or("ac3.frame"),
+            Self::Flac(source) => source.diagnostic_or("flac.frame"),
+            Self::IntegerPcm(_) => reason!("audio.integer_pcm"),
             Self::Unsupported(_) => reason!("audio.unsupported"),
             Self::Damaged => reason!("audio.damaged"),
             Self::MissingHeader => reason!("audio.missing_header"),

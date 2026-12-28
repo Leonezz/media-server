@@ -249,6 +249,7 @@ fn probe(
         }
     }
     Ok(AudioProbe {
+        integer_pcm: None,
         truncated: false,
         windows: history.windows(access, output, windows, layout.len())?,
         synthesis: Some(AudioSynthesis {
