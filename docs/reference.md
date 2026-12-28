@@ -247,12 +247,15 @@ Studio 是 YAMS Server 的可选浏览器控制台。服务端可独立运行。
 | --- | --- | --- |
 | 在没有直播源的电脑上检查媒体管线 | `./yam_client --format json pipe -i synthetic -o stats --max-frames 60` | `frames_forwarded` 和第一个接收端的 `frames_consumed` 均为 60。包含音频和视频，不能据此推断解码质量或网络延迟 |
 | 检测已知视频流 | `./yam_client --format json pull "$STREAM_URL" --protocol httpflv --duration 10s --min-video-frames 1 --max-ttff-ms 3000` | 先将 `STREAM_URL` 设为可访问的播放地址；`http://` 与 `https://` 地址必须显式传 `--protocol`（可选 `httpflv`、`httpfmp4`、`httpts`、`hls`、`dash`、`whep`、`onvif`，HTTPS 还可选 `moq-wt`）。首个媒体帧到达时间和视频帧总数是两个独立条件，纯音频源应改用 `--min-audio-frames` |
+| 从 MPEG-TS 推送 VVC | `./yam_client push rtsp://127.0.0.1:8554/live/demo --source ts --input source.ts` | 使用接收端实际监听的 RTSP 地址。输入可含分布在多个 PID 的时间层，输出仍为单层 VVC |
 | 检查并录制 VVC | `./yam_client pull "$RTSP_URL" --duration 10s --expect-video vvc --min-video-frames 1 -o capture.ts` | 使用可拉取的单层 VVC RTSP 地址。用 `yams-probe info capture.ts --format json` 检查接收的轨道和样本 |
 | 通过 CMAF 推送 AV2 | `./yam_client push http://127.0.0.1:8000/cmaf/v1/live/av2 --protocol cmaf --source mp4 --input sample-av2.mp4` | 先启动服务并准备符合[封装要求](#av2-isobmff)且时长足够的单层 AV2 文件。在推流期间用另一终端拉取 |
 | 检查并录制 AV2 | `./yam_client pull http://127.0.0.1:8000/fmp4/v1/live/av2.mp4 --protocol httpfmp4 --duration 10s --expect-video av2 --min-video-frames 1 -o capture-av2.mp4` | 同时检查编码和视频帧数。用 `yams-probe info capture-av2.mp4 --verbose --format json` 核对编码和轨道 |
 | 生成本地测试文件 | `./yam_client pipe -i synthetic -o sample.mp4 -o sample.m4s --duration 3s` | 一次写出 MP4 和分片 MP4。请在空目录运行，避免与已有文件冲突 |
 | 检查本机 YAMS Server 跨协议分发 | `./yam_client --format json matrix --ingest rtmp --egress httpflv,rtsp` | 先用示例配置启动 Server。自动发现端口、推流、拉流和清理，核对 `passed` 为 2 且 `failed` 为 0。任意用例失败，命令以非零状态退出 |
 | 从直播录制分析样本 | `./yam_client pull "$STREAM_URL" --protocol httpflv --duration 10s -o capture.flv` | 确认源编码可封装为 FLV，结束后用桌面 Analyzer 打开或运行 `./yams-probe doctor capture.flv` |
+
+`push --source ts` 和 `pipe --in-format ts` 可以从文件或标准输入读取 MPEG-TS。`pipe` 对本地文件识别 `.ts` 扩展名，显式格式优先。运行 `./yam_client pipe -i - --in-format ts -o copy.ts < source.ts` 可将输入解复用后重新封装。支持 188、192 和 204 字节包，按节目表选择首个匹配节目的音视频轨和相关的 VVC 时间层。连续计数中断、同步丢失和结尾截断会报错。只有正常读至文件末尾才排空末尾的待发画面。标准输入不能循环播放，TS 输入不接受 MP4 轨道编号或解密选项。
 
 `push --source mp4` 读取 MP4 或 fMP4 文件。`push` 不直接读取 VVC 裸流、AV2 OBU 或 IVF，也不提供 VVC 或 AV2 合成编码器。`pull --expect-video vvc` 可检查 RTSP 或 MPEG-TS 输入。`pull --expect-video av2` 可检查 HTTP-fMP4、使用分片 MP4 的 HLS 和 DASH 输入。录制 AV2 时选择 `.mp4` 或 `.m4s`。输出 MP4 时，视频样本的解码时长优先取相邻 DTS 之差。末样本有源时长时保留该时长，画面显示的结束时间则取决于 PTS 和时长。使用 `--loop` 重播 MP4 时，循环间隔按所选轨道的实际样本区间计算。
 

@@ -684,7 +684,7 @@
         <details>
           <summary><strong data-en="Does the media server transcode?">跨协议分发会转码吗？</strong><i></i></summary>
           <p data-en="YAMS Server repackages encoded frames without transcoding. The output container, protocol and player must support the source codecs.">YAMS Server 重新封装已编码的音视频帧，不做转码。能否播放取决于目标协议、封装格式和播放器是否支持源编码。</p>
-          <p data-en="For single-layer VVC, use RTSP or MPEG-TS over SRT or RIST. For AV2, the experimental MP4 binding supports CMAF ingest and HTTP-fMP4, HLS or DASH delivery. HLS and DASH require a matching AV2 codec declaration. AV2 over RTP is unavailable.">单层 VVC 可走 RTSP，也可通过 SRT 或 RIST 传输 MPEG-TS。AV2 可通过实验性 MP4 封装接入 CMAF 推流，再通过 HTTP-fMP4、HLS 或 DASH 分发。HLS 和 DASH 要求清单中的 AV2 编码声明与视频轨匹配。暂不支持通过 RTP 传输 AV2。</p>
+          <p data-en="Publish single-layer VVC from a TS file or stdin over RTSP, SRT or RIST. For AV2, the experimental MP4 binding supports CMAF ingest and HTTP-fMP4, HLS or DASH delivery. HLS and DASH require a matching AV2 codec declaration. AV2 over RTP is unavailable.">可从 MPEG-TS 文件或标准输入读取单层 VVC，通过 RTSP、SRT 或 RIST 推流。AV2 可通过实验性 MP4 封装接入 CMAF 推流，再通过 HTTP-fMP4、HLS 或 DASH 分发。HLS 和 DASH 要求清单中的 AV2 编码声明与视频轨匹配。暂不支持通过 RTP 传输 AV2。</p>
         </details>
         <details>
           <summary><strong data-en="How can a local agent track live streams?">本机 Agent 怎样跟踪开播和下线？</strong><i></i></summary>
