@@ -1960,6 +1960,137 @@ async fn e2e_pull_and_pipe_output_mp4_and_fmp4() {
     srv.shutdown().await;
 }
 
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn short_video_only_av2_files_publish_over_cmaf_before_eof() {
+    use clap::Parser;
+    use codec_common::{
+        FrameType, MediaFrameTimestamp,
+        video::{
+            VideoCodecCommon, VideoConfig, VideoFrameInfo, VideoFrameUnit,
+            reader::parse_to_nal_units,
+        },
+    };
+    use media_core::MediaFrame;
+    use mp4_adapter::mux::{Fmp4Muxer, Mp4Muxer};
+    use yam_client::cli::{ClientCli, Command};
+
+    let dir = tempfile::tempdir().unwrap();
+    let mp4 = dir.path().join("source.mp4");
+    let fmp4 = dir.path().join("source.m4s");
+    let ivf = include_bytes!("../../analyzer/inputs/tests/svt-av2.ivf");
+    let key = parse_to_nal_units(&ivf[44..286], VideoCodecCommon::AV2, None).unwrap();
+    let VideoFrameUnit::Av2 { unit } = &key else {
+        unreachable!()
+    };
+    let mut flat = Mp4Muxer::new(std::fs::File::create(&mp4).unwrap());
+    let mut fragmented = Fmp4Muxer::new(std::fs::File::create(&fmp4).unwrap(), Default::default());
+    let header = MediaFrame::VideoConfig {
+        timestamp_nano: 0,
+        config: Box::new(VideoConfig::from(unit.config().unwrap().clone())),
+        layer_id: None,
+    };
+    flat.write_frame(&header).unwrap();
+    fragmented.write_frame(&header).unwrap();
+    // Stay below the default 64-sample startup window and ten-second
+    // fragment ceiling. Waiting for audio would publish only at EOF.
+    const SAMPLES: u64 = 18;
+    for i in 0..SAMPLES {
+        let frame = MediaFrame::Video {
+            frame_info: VideoFrameInfo::new(
+                VideoCodecCommon::AV2,
+                FrameType::KeyFrame,
+                MediaFrameTimestamp::with_timestamp_ms(i * 100),
+            ),
+            payload: key.clone(),
+        };
+        flat.write_frame(&frame).unwrap();
+        fragmented.write_frame(&frame).unwrap();
+    }
+    flat.finish().unwrap();
+    fragmented.finish().unwrap();
+
+    let srv = TestServer::start().await;
+    for (stream, input) in [("push", mp4), ("pipe", fmp4)] {
+        let ingest = format!("{}/cmaf/v1/live/{stream}", srv.http_base());
+        let input = input.to_str().unwrap();
+        let cli = match stream {
+            "push" => ClientCli::try_parse_from([
+                "yam_client",
+                "push",
+                &ingest,
+                "--protocol",
+                "cmaf",
+                "--source",
+                "mp4",
+                "--input",
+                input,
+            ]),
+            _ => ClientCli::try_parse_from([
+                "yam_client",
+                "pipe",
+                "-i",
+                input,
+                "-o",
+                &ingest,
+                "--out-protocol",
+                "cmaf",
+            ]),
+        }
+        .unwrap();
+        let publish = async {
+            match cli.command {
+                Command::Push(args) => commands::push::execute(cli.global, args).await,
+                Command::Pipe(args) => commands::pipe::execute(cli.global, args).await,
+                _ => unreachable!(),
+            }
+        };
+        let watch = async {
+            srv.wait_stream_active(stream).await;
+            let url = format!("{}/fmp4/v1/live/{stream}.mp4", srv.http_base());
+            let pull = ClientCli::try_parse_from([
+                "yam_client",
+                "pull",
+                &url,
+                "--protocol",
+                "httpfmp4",
+                "--max-frames",
+                "2",
+            ])
+            .unwrap();
+            let Command::Pull(play) = pull.command else {
+                unreachable!()
+            };
+            commands::pull::execute(pull.global, *play).await
+        };
+        let (sent, received) = timeout(Duration::from_secs(10), async {
+            tokio::pin!(publish);
+            let received = tokio::select! {
+                result = watch => result.unwrap(),
+                result = &mut publish => {
+                    result.unwrap();
+                    panic!("AV2 playback must start before the upload ends");
+                }
+            };
+            (publish.await.unwrap(), received)
+        })
+        .await
+        .unwrap();
+        let source = sent.source.detail.unwrap();
+        assert_eq!(source["video_codec"], "AV2");
+        assert_eq!(source["is_fragmented"], stream == "pipe");
+        assert!(source["audio_track_id"].is_null());
+        let upload = &sent.sinks[0];
+        assert_eq!(upload.kind, "cmaf-push");
+        assert_eq!(upload.frames_consumed, SAMPLES);
+        assert_eq!(upload.detail.as_ref().unwrap()["status"], 200);
+        let stats = received.sinks[0].stats.as_ref().unwrap();
+        assert_eq!(stats.video_codec.as_deref(), Some("AV2"));
+        assert_eq!((stats.video_frames, stats.video_keyframes), (2, 2));
+        assert_eq!(stats.audio_frames, 0);
+    }
+    srv.shutdown().await;
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn e2e_cmaf_ingest_and_httpfmp4_pull_cross_protocol() {
     let srv = TestServer::start().await;
@@ -2660,7 +2791,6 @@ async fn webrtc_and_moq_reports_cover_bounded_runs_user_cancellation_and_empty_i
             push_cancel.clone(),
         )
         .unwrap();
-        let keyframe_tx = src.keyframe_tx.clone();
         let sink = spawn_protocol_push_sink(
             ProtocolPushConfig {
                 target: PreparedTarget::parse(
@@ -2678,7 +2808,7 @@ async fn webrtc_and_moq_reports_cover_bounded_runs_user_cancellation_and_empty_i
                 simulcast: Vec::new(),
                 moq_underlay: MoqUnderlayChoice::Auto,
                 moq_publish_mode: MoqPublishModeChoice::Publish,
-                keyframe_tx,
+                source: src.capabilities.clone(),
             },
             ClientTap::Noop(client_utils::tap::NoopTap),
             push_cancel.clone(),

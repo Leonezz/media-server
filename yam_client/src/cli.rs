@@ -268,6 +268,7 @@ pub enum PaceMode {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
 pub enum FlvOutputMode {
+    /// Filter enhanced-only video. Video without an FLV mapping fails in every mode.
     Standard,
     Enhanced,
     EnhancedModex,
@@ -429,7 +430,8 @@ pub struct PushArgs {
     #[arg(long, value_enum, default_value_t = PushSourceKind::Synthetic)]
     pub source: PushSourceKind,
 
-    /// File path (FLV, MP4, or fMP4), or `-` for stdin (FLV or streaming fMP4)
+    /// File path (FLV, MP4, or fMP4), or `-` for stdin (FLV or streaming fMP4).
+    /// For experimental single-layer AV2 files use `--source mp4 --protocol cmaf`.
     #[arg(short, long, value_name = "PATH_OR_-")]
     pub input: Option<String>,
 

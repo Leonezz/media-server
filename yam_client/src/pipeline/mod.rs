@@ -116,13 +116,26 @@ pub struct PipelineReport {
     pub elapsed_ms: u64,
 }
 
+/// Facts available to all push sinks before the first frame is delivered.
+#[derive(Clone, Default)]
+pub struct SourceCapabilities {
+    pub keyframe_tx: Option<mpsc::Sender<Option<String>>>,
+    pub(crate) single_track: Option<SingleTrack>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum SingleTrack {
+    Audio,
+    Video,
+}
+
 pub struct MediaSourceHandle {
     // Duration and frame limits stop workers through child tokens. External cancellation
     // must remain observable until all sinks have finished and files commit.
     stop: CancellationToken,
     pub rx: mpsc::Receiver<MediaFrame>,
     pub task: JoinHandle<ClientResult<SourceReport>>,
-    pub keyframe_tx: Option<mpsc::Sender<Option<String>>>,
+    pub capabilities: SourceCapabilities,
 }
 
 pub(crate) enum SinkCompletion {

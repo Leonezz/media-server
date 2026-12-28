@@ -40,7 +40,7 @@ use yams_diagnostics::{ResultExt, frame, reason};
 use crate::{
     cli::{SimulcastSpec, SyntheticArgs, SyntheticAudioChoice, SyntheticVideoChoice},
     errors::{ClientError, ClientResult},
-    pipeline::{MediaSourceHandle, SourceReport},
+    pipeline::{MediaSourceHandle, SourceCapabilities, SourceReport},
 };
 
 const OPUS_SAMPLE_RATE: u32 = 48_000;
@@ -643,7 +643,10 @@ pub fn spawn_synthetic_source(
         stop,
         rx,
         task,
-        keyframe_tx: Some(keyframe_tx),
+        capabilities: SourceCapabilities {
+            keyframe_tx: Some(keyframe_tx),
+            ..Default::default()
+        },
     })
 }
 

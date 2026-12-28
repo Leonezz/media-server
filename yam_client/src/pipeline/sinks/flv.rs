@@ -1,6 +1,5 @@
 use std::{io::Write, path::PathBuf};
 
-use codec_common::video::VideoCodecCommon;
 use flv_adapter::{FlvMuxOptions, FlvOutput, errors::FlvAdapterError};
 use flv_formats::header::FLVHeader;
 use media_core::MediaFrame;
@@ -54,10 +53,16 @@ fn write_flv(
     };
 
     for frame in frames {
-        if matches!(mode, FlvOutputMode::Standard) && !is_standard_flv_compatible(&frame) {
+        // Standard mode filters enhanced-only video. Let the muxer reject
+        // codecs that have no FLV representation, even after valid audio.
+        if matches!(mode, FlvOutputMode::Standard)
+            && let Some(codec) = options.unsupported_video(&frame)
+            && FlvMuxOptions::enhanced(false).supports_video(codec)
+        {
             filtered += 1;
             continue;
         }
+        let codec = frame.get_codec_name();
         let dts_ns = frame.get_decode_timestamp_ns();
         let tags = match mux_state.push(frame, options) {
             Err(err @ FlvAdapterError::NaluTooLarge(_)) => {
@@ -68,6 +73,7 @@ fn write_flv(
             result => result.ctx(ClientError::FlvAdapter, |err| {
                 frame!(
                     "recording.flv_mux",
+                    codec,
                     dts_ns,
                     frames_consumed,
                     bytes_written,
@@ -174,26 +180,9 @@ fn write_flv(
     })
 }
 
-fn is_standard_flv_compatible(frame: &MediaFrame) -> bool {
-    match frame {
-        MediaFrame::VideoConfig { config, .. } => {
-            matches!(
-                VideoCodecCommon::from(config.as_ref()),
-                VideoCodecCommon::AVC
-            )
-        }
-        MediaFrame::Video { frame_info, .. } => {
-            matches!(frame_info.codec_id, VideoCodecCommon::AVC)
-        }
-        // Audio admission belongs to FlvMuxOptions. An unsupported audio
-        // track must fail explicitly even if a video track would be playable.
-        MediaFrame::AudioConfig { .. } | MediaFrame::Audio { .. } => true,
-        MediaFrame::Metadata { .. } => true,
-    }
-}
-
 #[cfg(test)]
 mod tests {
+    use codec_common::video::VideoCodecCommon;
     use tokio_util::sync::CancellationToken;
 
     use crate::{
@@ -202,6 +191,69 @@ mod tests {
     };
 
     use super::*;
+
+    #[tokio::test]
+    async fn av2_after_aac_cannot_replace_a_recording_with_audio_only() {
+        use bytes::Bytes;
+        use codec_common::{
+            FrameType, MediaFrameTimestamp,
+            video::{VideoConfig, VideoFrameInfo, VideoFrameUnit, reader::parse_to_nal_units},
+        };
+        use flv_adapter::FlvDemuxState;
+        use flv_formats::{errors::FLVError, tag::flv_tag_header::FLVTagType};
+
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("existing.flv");
+        std::fs::write(&path, b"original").unwrap();
+        let ivf = include_bytes!("../../../../analyzer/inputs/tests/svt-av2.ivf");
+        let key = parse_to_nal_units(&ivf[44..286], VideoCodecCommon::AV2, None).unwrap();
+        let VideoFrameUnit::Av2 { unit } = &key else {
+            unreachable!()
+        };
+        let config = MediaFrame::VideoConfig {
+            timestamp_nano: 0,
+            config: Box::new(VideoConfig::from(unit.config().unwrap().clone())),
+            layer_id: None,
+        };
+        let sample = MediaFrame::Video {
+            frame_info: VideoFrameInfo::new(
+                VideoCodecCommon::AV2,
+                FrameType::KeyFrame,
+                MediaFrameTimestamp::with_timestamp_ms(0),
+            ),
+            payload: key,
+        };
+        for mode in [
+            FlvOutputMode::Standard,
+            FlvOutputMode::Enhanced,
+            FlvOutputMode::EnhancedModex,
+        ] {
+            for video in [&config, &sample] {
+                let mut audio = FlvDemuxState::default();
+                let sink = spawn_flv_file_sink(path.clone(), mode, CancellationToken::new());
+                for body in [b"\xaf\0\x11\x90", b"\xaf\x01\x01\x02"] {
+                    for frame in audio
+                        .demux_body(FLVTagType::Audio, 0, Bytes::from_static(body))
+                        .unwrap()
+                    {
+                        sink.tx.send(frame).await.unwrap();
+                    }
+                }
+                sink.tx.send(video.clone()).await.unwrap();
+                drop(sink.tx);
+                let Err(error) = sink.task.await.unwrap() else {
+                    panic!("AV2 cannot be recorded in FLV");
+                };
+                assert!(matches!(
+                    yams_diagnostics::find_source::<FLVError>(&error),
+                    Some(FLVError::UnknownFourCC(_))
+                ));
+                assert!(error.public_message().contains("AV2"));
+                assert_eq!(std::fs::read(&path).unwrap(), b"original");
+                assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 1);
+            }
+        }
+    }
 
     fn decode(wire: &[u8]) -> Vec<MediaFrame> {
         use client_utils::tap::NoopTap;

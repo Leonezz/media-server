@@ -402,6 +402,7 @@ mod tests {
                 cancel_read.clone(),
             )
             .unwrap();
+            assert_eq!(src_read.capabilities.single_track, None);
             let stats = spawn_stats_sink("stats");
             let read_rep =
                 crate::pipeline::run_fanout_pump(src_read, vec![stats], None, None, cancel_read)

@@ -1,6 +1,6 @@
 use std::{
     fs::File,
-    io::{BufReader, Read},
+    io::{BufReader, Read, Seek},
     path::Path,
     time::Instant,
 };
@@ -11,6 +11,7 @@ use mp4_adapter::{
     demux::{Mp4DemuxConfig, Mp4Demuxer, Mp4FileInfo, looks_like_mp4},
     stream::Fmp4StreamDemuxer,
 };
+use mp4_formats::fourcc::FourCC;
 use tokio::sync::mpsc;
 use tokio_util::sync::CancellationToken;
 use yams_diagnostics::{Diagnostic, ResultExt, frame};
@@ -18,7 +19,9 @@ use yams_diagnostics::{Diagnostic, ResultExt, frame};
 use crate::{
     cli::PaceMode,
     errors::{ClientError, ClientResult},
-    pipeline::{MediaSourceHandle, SourceReport, join_result, sources::pacing::LoopPacer},
+    pipeline::{
+        MediaSourceHandle, SingleTrack, SourceReport, join_result, sources::pacing::LoopPacer,
+    },
 };
 
 crate::cli::debug_options!(
@@ -147,19 +150,35 @@ pub fn spawn_mp4_source(
         Some(demux)
     };
 
-    Ok(spawn_reader(
-        cfg.input,
-        cfg.pace,
-        cancel,
-        move |frames, stop| {
-            if let Some(demux) = initial_demux {
-                read_file(demux, cfg.loop_input, frames, stop)
-            } else {
-                let stdin = std::io::stdin();
-                read_stream(BufReader::new(stdin.lock()), demux_cfg, frames, stop)
-            }
-        },
-    ))
+    let single_track = initial_demux.as_ref().and_then(selected_single_track);
+    let mut source = spawn_reader(cfg.input, cfg.pace, cancel, move |frames, stop| {
+        if let Some(demux) = initial_demux {
+            read_file(demux, cfg.loop_input, frames, stop)
+        } else {
+            let stdin = std::io::stdin();
+            read_stream(BufReader::new(stdin.lock()), demux_cfg, frames, stop)
+        }
+    });
+    source.capabilities.single_track = single_track;
+    Ok(source)
+}
+
+fn selected_single_track<R: Read + Seek>(demux: &Mp4Demuxer<R>) -> Option<SingleTrack> {
+    // A later initialization can select a different set of tracks. Never
+    // disable one for the entire upload based on a single period.
+    let info = demux.file_info();
+    let track = match (info.video_track_id, info.audio_track_id) {
+        (Some(_), None) => SingleTrack::Video,
+        (None, Some(_)) => SingleTrack::Audio,
+        _ => return None,
+    };
+    demux
+        .boxes()
+        .iter()
+        .filter(|b| b.box_type == FourCC::MOOV)
+        .nth(1)
+        .is_none()
+        .then_some(track)
 }
 
 type Frames = mpsc::Sender<(usize, MediaFrame)>;
@@ -294,7 +313,7 @@ fn spawn_reader(
         stop,
         rx,
         task,
-        keyframe_tx: None,
+        capabilities: Default::default(),
     }
 }
 
@@ -350,8 +369,22 @@ mod tests {
     }
 
     #[test]
+    fn only_a_single_initialization_can_rule_out_a_companion_track() {
+        let selected = |bytes| {
+            let file = Mp4Demuxer::open(std::io::Cursor::new(bytes), Default::default()).unwrap();
+            selected_single_track(&file)
+        };
+        for fragmented in [false, true] {
+            let audio = stale_ac3_bitrate(fragmented);
+            assert_eq!(selected(audio), Some(SingleTrack::Audio));
+        }
+        let part = stale_ac3_bitrate(true);
+        assert_eq!(selected([&part[..], &part[..]].concat()), None);
+    }
+
+    #[test]
     fn file_and_stdin_report_committed_ac3_correction_once() {
-        use std::io::{Seek, Write};
+        use std::io::Write;
         let logs = yams_diagnostics::testing::LogBuffer::default();
         let subscriber = tracing_subscriber::fmt()
             .without_time()

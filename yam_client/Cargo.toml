@@ -51,6 +51,7 @@ moq-client = { workspace = true }
 moq-formats = { workspace = true }
 moq-proto = { workspace = true }
 mp4-adapter = { workspace = true }
+mp4-formats = { workspace = true }
 mpegts-adapter = { workspace = true }
 mpegts-client = { workspace = true }
 mpegts-formats = { workspace = true }
@@ -74,7 +75,6 @@ client-utils = { workspace = true, features = ["test-support"] }
 gb28181-server = { workspace = true }
 http-server = { workspace = true }
 moq-server = { workspace = true }
-mp4-formats = { workspace = true }
 observability = { workspace = true }
 rtmp-server = { workspace = true }
 rtsp-server = { workspace = true }

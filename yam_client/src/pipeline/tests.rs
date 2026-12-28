@@ -74,7 +74,7 @@ async fn capture_write_failure_stops_a_live_source_and_keeps_the_original_record
     let source = MediaSourceHandle {
         stop,
         rx,
-        keyframe_tx: None,
+        capabilities: Default::default(),
         task: tokio::spawn(async move {
             capture_gap(&mut tap);
             capture_gap(&mut tap);
@@ -135,7 +135,7 @@ async fn capture_flush_failure_is_reported_once_and_never_masks_the_source_error
         let source = MediaSourceHandle {
             stop: cancel.child_token(),
             rx,
-            keyframe_tx: None,
+            capabilities: Default::default(),
             task: tokio::spawn(async move {
                 if fail_source {
                     Err(ClientError::Timeout("input"))
@@ -373,7 +373,7 @@ async fn reaching_frame_limit_allows_network_confirmation() {
     let source = MediaSourceHandle {
         rx,
         stop: cancel.child_token(),
-        keyframe_tx: None,
+        capabilities: Default::default(),
         task: tokio::spawn(async { Ok(SourceReport::default()) }),
     };
     let (tx, mut rx) = mpsc::channel(1);
@@ -410,7 +410,7 @@ async fn close_during_reservation(
     let source = MediaSourceHandle {
         rx,
         stop: cancel.child_token(),
-        keyframe_tx: None,
+        capabilities: Default::default(),
         task: tokio::spawn(async { Ok(SourceReport::default()) }),
     };
     let (tx, output) = mpsc::channel(1);
@@ -474,7 +474,7 @@ async fn cancel_during_drain(max_frames: Option<u64>) {
     let source = MediaSourceHandle {
         stop: cancel.child_token(),
         rx,
-        keyframe_tx: None,
+        capabilities: Default::default(),
         task: tokio::spawn(async { Ok(SourceReport::default()) }),
     };
     // A sibling only finishes after the pump has closed all senders.
@@ -505,7 +505,7 @@ async fn source_failure_immediately_aborts_sibling_push_sinks_and_preserves_root
     let source = MediaSourceHandle {
         stop: cancel.child_token(),
         rx: src_rx,
-        keyframe_tx: None,
+        capabilities: Default::default(),
         task: tokio::spawn(async move {
             tokio::time::sleep(Duration::from_millis(10)).await;
             Err(ClientError::InvalidArgument("upstream pull broke".into()))
@@ -573,7 +573,7 @@ async fn sink_failure_aborts_earlier_indexed_sibling_and_preserves_non_cancelled
         let source = MediaSourceHandle {
             stop,
             rx: src_rx,
-            keyframe_tx: None,
+            capabilities: Default::default(),
             task: tokio::spawn(async move {
                 if let Some(tx) = held_src_tx.take() {
                     stop_wait.cancelled().await;
@@ -677,7 +677,7 @@ async fn zero_frame_external_cancellation_with_recording_sink_returns_err_cancel
     let source = MediaSourceHandle {
         stop,
         rx: src_rx,
-        keyframe_tx: None,
+        capabilities: Default::default(),
         task: tokio::spawn(async move {
             stop_wait.cancelled().await;
             Ok(SourceReport::default())
@@ -711,7 +711,7 @@ async fn later_sink_failure_while_waiting_for_the_first_permit() {
     let source = MediaSourceHandle {
         stop,
         rx: src_rx,
-        keyframe_tx: None,
+        capabilities: Default::default(),
         task: tokio::spawn(async move {
             source_stop.cancelled().await;
             Ok(SourceReport::default())
@@ -776,7 +776,7 @@ async fn cleanup_timeout_should_not_hide_first_failure() {
     let source = MediaSourceHandle {
         stop: cancel.child_token(),
         rx: src_rx,
-        keyframe_tx: None,
+        capabilities: Default::default(),
         task: tokio::spawn(async { Ok(SourceReport::default()) }),
     };
     let (tx0, mut rx0) = mpsc::channel(1);
@@ -820,7 +820,7 @@ async fn failed_output_reaps_a_source_stuck_during_shutdown() {
     let source = MediaSourceHandle {
         stop: cancel.child_token(),
         rx,
-        keyframe_tx: None,
+        capabilities: Default::default(),
         task: tokio::spawn(async move {
             let _input = input;
             std::future::pending().await
@@ -874,7 +874,7 @@ async fn limit_stop_during_source_setup_completes_cleanly_and_preserves_recordin
         let source = MediaSourceHandle {
             stop,
             rx: src_rx,
-            keyframe_tx: None,
+            capabilities: Default::default(),
             task: tokio::spawn(async move {
                 stop_wait.cancelled().await;
                 Err(rtsp_client::errors::RtspClientError::ClientUtils(
@@ -917,7 +917,7 @@ async fn limit_stop_during_source_setup_completes_cleanly_and_preserves_recordin
     let source = MediaSourceHandle {
         stop,
         rx: src_rx,
-        keyframe_tx: None,
+        capabilities: Default::default(),
         task: tokio::spawn(async move {
             stop_wait.cancelled().await;
             Err(client_utils::errors::ClientUtilsError::Cancelled.into())
@@ -994,7 +994,7 @@ fn protocol_pull_and_push_reject_invalid_timeouts_upfront() {
             simulcast: Vec::new(),
             moq_underlay: MoqUnderlayChoice::Auto,
             moq_publish_mode: MoqPublishModeChoice::Publish,
-            keyframe_tx: None,
+            source: Default::default(),
         };
         let err =
             spawn_protocol_push_sink(push_cfg, ClientTap::default(), CancellationToken::new())
@@ -1204,7 +1204,7 @@ async fn command_entrypoints_and_pump_reject_invalid_durations_without_leaking_r
         let source = MediaSourceHandle {
             stop,
             rx: src_rx,
-            keyframe_tx: None,
+            capabilities: Default::default(),
             task: tokio::spawn(async move {
                 stop_wait.cancelled().await;
                 Err(client_utils::errors::ClientUtilsError::Cancelled.into())

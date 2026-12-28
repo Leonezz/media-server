@@ -251,7 +251,7 @@ async fn run_ingest_group(
         simulcast: Vec::new(),
         moq_underlay: MoqUnderlayChoice::Auto,
         moq_publish_mode: MoqPublishModeChoice::Publish,
-        keyframe_tx: push_src.keyframe_tx.clone(),
+        source: push_src.capabilities.clone(),
     };
     let push_sink =
         match spawn_protocol_push_sink(push_cfg, ClientTap::default(), push_cancel.clone()) {
@@ -499,7 +499,7 @@ async fn run_simulcast_case(
         simulcast: layers,
         moq_underlay: MoqUnderlayChoice::Auto,
         moq_publish_mode: MoqPublishModeChoice::Publish,
-        keyframe_tx: push_src.keyframe_tx.clone(),
+        source: push_src.capabilities.clone(),
     };
     let push_sink =
         match spawn_protocol_push_sink(push_cfg, ClientTap::default(), push_cancel.clone()) {
@@ -697,7 +697,7 @@ async fn run_whep_control_advanced_case(
         simulcast: Vec::new(),
         moq_underlay: MoqUnderlayChoice::Auto,
         moq_publish_mode: MoqPublishModeChoice::Publish,
-        keyframe_tx: push_src.keyframe_tx.clone(),
+        source: push_src.capabilities.clone(),
     };
     let push_sink =
         match spawn_protocol_push_sink(push_cfg, ClientTap::default(), push_cancel.clone()) {
@@ -851,7 +851,7 @@ async fn run_moq_fetch_case(
         simulcast: Vec::new(),
         moq_underlay: MoqUnderlayChoice::Quic,
         moq_publish_mode: MoqPublishModeChoice::Publish,
-        keyframe_tx: push_src.keyframe_tx.clone(),
+        source: push_src.capabilities.clone(),
     };
     let push_sink =
         match spawn_protocol_push_sink(push_cfg, ClientTap::default(), push_cancel.clone()) {

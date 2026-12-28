@@ -149,7 +149,7 @@ pub async fn execute(global: GlobalOpts, args: PipeArgs) -> ClientResult<Pipelin
                     simulcast: args.synthetic.simulcast.clone(),
                     moq_underlay: args.moq_underlay,
                     moq_publish_mode: args.moq_publish_mode,
-                    keyframe_tx: source.keyframe_tx.clone(),
+                    source: source.capabilities.clone(),
                 };
                 spawn_protocol_push_sink(push_cfg, tap.producer(), cancel.clone())
             }
