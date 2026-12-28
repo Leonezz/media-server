@@ -997,14 +997,13 @@ fn native_slice_tiles<S, T>(au: &CodedPicture<'_, S>, batch: &VvcOutputBatch<T>)
             }
         }
     }
-    // Above the geometric limit a short payload may still
-    // provably fit. Otherwise only the native final position is visible.
+    // A short payload may fit even above the SPS partition bound.
+    // Otherwise only the native final position is visible.
     filter.is_none()
         || deblocking::independent(au)
-        || deblocking::within_cu_limit(config)
         || deblocking::fits_subsets(
             first.slice_type(),
-            config.sequence(),
+            config,
             slices
                 .iter()
                 .zip(rectangles)

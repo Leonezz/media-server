@@ -1,4 +1,4 @@
-//! VTM 24.0, 10-bit 4:2:0 or monochrome, CTU 64, one tile per rectangular slice.
+//! VTM 24.0, 10-bit 4:2:0 or monochrome, CTU 64 or 128, one tile per rectangular slice.
 //! These use the same low-delay P configuration as COLUMNS. No SAO,
 //! ALF or TMVP. Each WPP context handoff stays inside one VCL NAL.
 use super::super::{assert_motion, native_sha256};
@@ -497,5 +497,76 @@ fn a_skipped_cu_may_have_only_one_coded_bin() {
         1,
         "VVC slice 7, CABAC end in slice data RBSP byte 63",
         None,
+    );
+}
+
+#[test]
+fn minimum_blocks_bound_every_slice_including_partial_ctus() {
+    // VTM 24.0, constant 128 input, Log2MinCuSize=3, MMVD=0 and
+    // MaxNumMergeCand=1. 512x4096 fits exactly at two 8x8 trees.
+    // 1920x1080 has a partial final row of CTU 128 and 15 slices.
+    let limit = include_bytes!("../../vtm-wpp-slices-min8-limit.vvc");
+    let hd = include_bytes!("../../vtm-wpp-slices-min8-hd.vvc");
+    for (bytes, last, counts, pixels) in [
+        (
+            &limit[..],
+            (511, 4095),
+            [512, 512],
+            "5578a10b6a9cced4d402119b139ad16ccb57305650c23cbb471e1435ca80edc9",
+        ),
+        (
+            hd,
+            (1919, 1079),
+            [660, 210],
+            "e6b40de2552563fd951bdfc52e97117f90b09f19c948f1b2a597bda5f153511e",
+        ),
+    ] {
+        let pictures = alongside(bytes, 4 * BUDGET);
+        assert_eq!(pictures.len(), counts.len());
+        for (picture, count) in pictures.iter().zip(counts) {
+            assert_eq!(native_sha256(picture), pixels);
+            let map = picture.block_map().unwrap();
+            assert_eq!(map.units().len(), count);
+            let cu = map.at(last.0, last.1).unwrap();
+            assert_eq!(
+                cu.ctu_address,
+                (last.1 / map.ctu_size + 1) * (last.0 / map.ctu_size + 1) - 1
+            );
+            assert_eq!(cu.slice_index, (last.0 / map.ctu_size) as usize);
+        }
+        assert_motion(&pictures[1], last, 0, 0, [0, 0]);
+    }
+}
+
+#[test]
+fn minimum_blocks_and_inferred_splits_keep_the_actual_dual_tree_and_motion() {
+    // 504x1416, CTU 64, global dual tree. An animated 48x48
+    // pattern in each plane leaves both right and bottom edges flat.
+    let bytes = include_bytes!("../../vtm-wpp-slices-min8-dual.vvc");
+    let frames = assemble(bytes);
+    let seq = frames[0].config().sequence();
+    assert_eq!(seq.sps_log2_min_luma_coding_block_size_minus2, 1);
+    assert_eq!(seq.sps_qtbtt_dual_tree_intra_flag, Some(true));
+    let pictures = alongside(bytes, BUDGET);
+    assert_eq!(
+        native_sha256(&pictures[0]),
+        "ef1302df912c73e4170c4d04c4e2e846c2d595fbf7fe17f8f3d39ad614ee957c"
+    );
+    assert_eq!(
+        native_sha256(&pictures[1]),
+        "34ec7b4c7ac78382739513a8936b1bbf3d120c814a1f1e4215e80c66c4e16eef"
+    );
+    assert_eq!(
+        trace_digest(&pictures, true),
+        "5b3a3907ac23d2aaddee7ee86ef833cad5870cdf32874b0a0ef2c67bfde58ef6"
+    );
+    assert_motion(&pictures[1], (0, 24), 0, 0, [20, 16]);
+    assert_motion(&pictures[1], (503, 1415), 0, 0, [0, 0]);
+    check_termination(
+        bytes,
+        1,
+        2364,
+        "VVC slice 2, CABAC subset 17 at slice data RBSP byte 34, local CTU row 17",
+        "byte_alignment_bit_equal_to_zero",
     );
 }

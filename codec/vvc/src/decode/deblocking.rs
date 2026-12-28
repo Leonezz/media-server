@@ -6,7 +6,7 @@
 //! the signalled luma offsets. The PPS inheritance path handles both.
 use super::{DecodeError, MAX_LUMA_SAMPLES, VvcChromaFormat, VvcConfig};
 use crate::{
-    access::{CodedPicture, VvcSequenceHeader, VvcSliceHeader, VvcSliceType},
+    access::{CodedPicture, VvcSliceHeader, VvcSliceType},
     output::VvcOutputBatch,
 };
 
@@ -142,6 +142,7 @@ pub(super) fn within_cu_limit(config: &VvcConfig) -> bool {
     fits_projection(
         config.reference_geometry().coded_size(),
         config.sequence().prefix.sps_chroma_format_idc,
+        4,
     )
 }
 
@@ -152,11 +153,19 @@ pub(super) fn within_cu_limit(config: &VvcConfig) -> bool {
 // A global 4:2:0 chroma tree needs at least 16 chroma samples per
 // leaf, i.e. four luma cells. Partial CTUs still partition exactly
 // the coded picture, before conformance cropping.
-fn fits_projection((width, height): (u32, u32), format: VvcChromaFormat) -> bool {
-    let cells = u64::from(width.div_ceil(4)) * u64::from(height.div_ceil(4));
+//
+// For the WPP subset reader we also have the active MinCbSizeY
+// (§§7.4.3.4, 7.4.3.8 and 7.4.8). It is the floor for both trees:
+// MinQtSize is at least MinCbSizeY, BT needs > MinCbSizeY and
+// TT needs > 2 * MinCbSizeY in the split dimension. Picture edges
+// are aligned to that grid, including inferred boundary splits.
+// With an 8x8 or larger floor charge a full second tree for 4:2:0.
+fn fits_projection((width, height): (u32, u32), format: VvcChromaFormat, min_cb: u32) -> bool {
+    let cells = u64::from(width.div_ceil(min_cb)) * u64::from(height.div_ceil(min_cb));
     let chroma = match format {
         VvcChromaFormat::Monochrome => 0,
-        VvcChromaFormat::Yuv420 => cells.div_ceil(2),
+        VvcChromaFormat::Yuv420 if min_cb == 4 => cells.div_ceil(2),
+        VvcChromaFormat::Yuv420 => cells,
         VvcChromaFormat::Yuv422 | VvcChromaFormat::Yuv444 => return false,
     };
     cells + chroma <= MAX_CUS as u64
@@ -174,17 +183,22 @@ fn fits_projection((width, height): (u32, u32), format: VvcChromaFormat) -> bool
 // bin, unless MMVD is off and (58) gives only one candidate.
 pub(super) fn fits_subsets(
     kind: VvcSliceType,
-    sequence: &VvcSequenceHeader,
+    config: &VvcConfig,
     slices: impl Iterator<Item = (u32, u32)>,
 ) -> bool {
     const MAX_MERGE_CANDIDATES: u8 = 6;
+    let sequence = config.sequence();
     let max_merge = MAX_MERGE_CANDIDATES - sequence.sps_six_minus_max_num_merge_cand;
     let min_bins = match kind {
         VvcSliceType::I => 3,
         VvcSliceType::P => 1 + u64::from(sequence.sps_mmvd_enabled_flag || max_merge > 1),
         VvcSliceType::B => return false,
     };
-    fits_bin_budget(min_bins, slices)
+    fits_projection(
+        config.reference_geometry().coded_size(),
+        sequence.prefix.sps_chroma_format_idc,
+        1 << (sequence.sps_log2_min_luma_coding_block_size_minus2 + 2),
+    ) || fits_bin_budget(min_bins, slices)
 }
 
 // §§9.3.2.5 and 9.3.4.3.2–5. Each subset starts with 9 bits and
@@ -307,14 +321,36 @@ mod tests {
     fn independent_trees_and_partial_cells_share_the_projection_limit() {
         // 43,648 luma cells plus up to 21,824 local chroma leaves.
         use VvcChromaFormat::*;
-        assert!(fits_projection((512, 1364), Yuv420));
-        assert!(!fits_projection((512, 1365), Yuv420));
-        assert!(!fits_projection((u32::MAX, u32::MAX), Yuv420));
-        assert!(fits_projection((512, 2048), Monochrome));
-        assert!(!fits_projection((512, 2049), Monochrome));
+        assert!(fits_projection((512, 1364), Yuv420, 4));
+        assert!(!fits_projection((512, 1365), Yuv420, 4));
+        assert!(!fits_projection((u32::MAX, u32::MAX), Yuv420, 4));
+        assert!(fits_projection((512, 2048), Monochrome, 4));
+        assert!(!fits_projection((512, 2049), Monochrome, 4));
         for format in [Yuv422, Yuv444] {
-            assert!(!fits_projection((64, 64), format));
+            assert!(!fits_projection((64, 64), format, 4));
         }
+    }
+
+    #[test]
+    fn larger_minimum_blocks_bound_both_trees_at_partial_ctus() {
+        use VvcChromaFormat::*;
+        for side in [8, 16, 32, 64] {
+            let width = 64 * side;
+            let height = 512 * side;
+            assert!(fits_projection((width, height), Yuv420, side));
+            assert!(!fits_projection((width, height + side), Yuv420, side));
+            assert!(fits_projection((width, 2 * height), Monochrome, side));
+            assert!(!fits_projection(
+                (width, 2 * height + side),
+                Monochrome,
+                side
+            ));
+            assert!(!fits_projection((u32::MAX, u32::MAX), Yuv420, side));
+            for format in [Yuv422, Yuv444] {
+                assert!(!fits_projection((width, height), format, side));
+            }
+        }
+        assert!(fits_projection((1920, 1080), Yuv420, 8));
     }
 
     #[test]
