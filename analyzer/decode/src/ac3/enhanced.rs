@@ -1,13 +1,32 @@
 //! EC-3 access units contain a variable number of blocks and may also
-//! carry dependent channels or other programmes. Only independent
-//! substream 0 contributes samples to this preview.
+//! carry dependent channels or other programmes. Keep the programme
+//! choice stable through preroll, playback and analysis.
 use std::sync::Arc;
 
 use analyzer_inputs::{MovieInventory, codecs::EAC3_ID};
-use codec_ac3::{Eac3Config, Eac3Packet, decode::Eac3FrameBlocks};
+use codec_ac3::{Ac3Error, Eac3Config, Eac3Packet};
 use wire_codec::InspectOptions;
 
 use super::*;
+
+fn declaration<'a>(access: &Access<'a>) -> Result<Option<&'a Eac3Config>, AudioIssue> {
+    access
+        .session
+        .mp4_description(access.frame.id)
+        .map(|description| description.eac3_config().ok_or(AudioIssue::Configuration))
+        .transpose()
+}
+
+/// The previous validated time group can predate the selected programme.
+/// Its absence is a history boundary only during preroll. The requested
+/// packet must still contain the selected ID, and damage always propagates.
+pub(super) fn preroll(decoder: &mut Eac3Decoder, access: &Access<'_>) -> Result<(), AudioIssue> {
+    let bytes = access.bounded_bytes(Eac3Packet::MAX_BYTES)?;
+    match decoder.decode_pcm(&bytes, declaration(access)?) {
+        Ok(_) | Err(Ac3Error::MissingProgram { .. }) => Ok(()),
+        Err(error) => Err(error.into()),
+    }
+}
 
 pub(super) fn decode(
     decoder: &mut Eac3Decoder,
@@ -15,12 +34,7 @@ pub(super) fn decode(
     purpose: AudioPurpose,
 ) -> Result<DecodedAudioChunk, AudioIssue> {
     let bytes = access.bounded_bytes(Eac3Packet::MAX_BYTES)?;
-    let config = if let Some(description) = access.session.mp4_description(access.frame.id) {
-        let config = description.eac3_config().ok_or(AudioIssue::Configuration)?;
-        Some(config)
-    } else {
-        None
-    };
+    let config = declaration(access)?;
     let (packet, channels, samples, blocks) = match purpose {
         AudioPurpose::Pcm | AudioPurpose::Verify => {
             let pcm = decoder.decode_pcm(&bytes, config)?;
@@ -39,7 +53,17 @@ pub(super) fn decode(
     let layout = speakers(&channels);
     let probe = blocks
         .as_deref()
-        .map(|blocks| probe(access, &packet, blocks, config, &layout).map(Arc::new))
+        .map(|blocks| {
+            probe(
+                access,
+                &packet,
+                blocks,
+                config,
+                &layout,
+                decoder.selection(),
+            )
+            .map(Arc::new)
+        })
         .transpose()?;
     Ok(DecodedAudioChunk {
         layout,
@@ -56,12 +80,24 @@ fn probe(
     frames: &[Eac3FrameBlocks],
     config: Option<&Eac3Config>,
     layout: &ChannelLayout,
+    selection: Eac3Selection,
 ) -> Result<AudioProbe, AudioIssue> {
-    let bsi = p.primary().bsi();
+    let selected = p.program(selection.id())?;
+    let bsi = selected.independent().bsi();
     let mut fields = vec![
         (
             "Output",
-            "Independent substream 0 (primary programme)".to_owned(),
+            match selection {
+                Eac3Selection::Independent(id) if id == codec_ac3::Eac3ProgramId::PRIMARY => {
+                    "Independent substream 0 (primary programme)".to_owned()
+                }
+                Eac3Selection::Independent(id) => format!("Independent substream {}", id.get()),
+                Eac3Selection::Complete(id) => format!(
+                    "Programme {} with {} dependent substreams",
+                    id.get(),
+                    selected.dependents().len()
+                ),
+            },
         ),
         (
             "Independent programmes",
@@ -102,7 +138,9 @@ fn probe(
                 ),
             ));
         }
-        fields.push(("Other substreams", "Indexed, excluded from PCM".to_owned()));
+        if frames.len() != p.frames().len() {
+            fields.push(("Other substreams", "Indexed, excluded from PCM".to_owned()));
+        }
     }
     if let Some(index) = bsi
         .complexity_index_type_a
@@ -113,21 +151,21 @@ fn probe(
             format!("Complexity {index} · no object rendering"),
         ));
     }
+    let ranges = p.frame_ranges().collect::<Vec<_>>();
     let mut regions = Vec::new();
+    let mut sources = Vec::new();
     for source in frames {
+        if source.output_channels.iter().all(Option::is_none) {
+            continue;
+        }
+        let bytes = &ranges[source.frame];
+        sources.extend(access.origins(bytes.start * 8..bytes.end * 8)?);
         regions.extend(block_regions(
             access,
-            &source.blocks,
-            source.first_block,
-            bsi.acmod(),
+            BlockSource::Enhanced(source),
+            p.frames()[source.frame].bsi().acmod(),
             layout,
         )?);
-    }
-    let mut sources = Vec::new();
-    for (frame, bytes) in p.frames().iter().zip(p.frame_ranges()) {
-        if frame.is_primary() {
-            sources.extend(access.origins(bytes.start * 8..bytes.end * 8)?);
-        }
     }
     Ok(AudioProbe {
         title: "E-AC-3",

@@ -106,7 +106,14 @@ fn matroska_preserves_opus_history_across_a_single_quantized_tick() {
     assert!(decode(&broken, 2) != expected);
     assert_eq!(rounded.frame_time(FrameId(2)).unwrap().micros(), -500);
     let context = |s: &AnalysisSession| {
-        analyze_audio_context(playback(), s, FrameId(3), 1, &AtomicBool::new(false)).unwrap()
+        analyze_audio_context(
+            playback().audio(),
+            s,
+            FrameId(3),
+            1,
+            &AtomicBool::new(false),
+        )
+        .unwrap()
     };
     assert!(context(&rounded).pcm.samples == context(&exact).pcm.samples);
 }
@@ -186,7 +193,8 @@ fn assert_multistream_window(s: &AnalysisSession, ids: [FrameId; 3]) {
         samples.extend(pcm.samples);
     }
     assert_contextual_streams(s, ids[2], &[0, 26, 55, 69, 82]);
-    let context = analyze_audio_context(playback(), s, ids[2], 1, &AtomicBool::new(false)).unwrap();
+    let context =
+        analyze_audio_context(playback().audio(), s, ids[2], 1, &AtomicBool::new(false)).unwrap();
     assert_eq!(context.start_us, 0);
     assert_eq!(context.skipped, 0);
     assert_eq!(context.samples(), 360);
@@ -338,7 +346,7 @@ fn dops_surround_routes_pcm_and_trims_only_the_playback_window() {
     // The continuous window clips pre-skip exactly once. It keeps the
     // physical frame id and untrimmed sample index for every audible sample.
     let context =
-        analyze_audio_context(playback(), &s, ids[2], 1, &AtomicBool::new(false)).unwrap();
+        analyze_audio_context(playback().audio(), &s, ids[2], 1, &AtomicBool::new(false)).unwrap();
     assert_eq!(context.skipped, 0);
     assert_eq!(context.start_us, 6_500);
     assert_eq!(context.samples(), 408);

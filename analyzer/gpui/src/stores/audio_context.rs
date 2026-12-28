@@ -53,7 +53,7 @@ impl Target {
 
     fn analyze(self, session: &AnalysisSession, cancel: &AtomicBool) -> PlotResult {
         let data = analyze_audio_context(
-            crate::playback(),
+            crate::playback().audio(),
             session,
             self.anchor,
             self.seconds,
@@ -718,8 +718,14 @@ mod tests {
             cancel: Arc::new(AtomicBool::new(false)),
         };
         let data = Arc::new(
-            analyze_audio_context(crate::playback(), &session, FrameId(3), 1, &false.into())
-                .unwrap(),
+            analyze_audio_context(
+                crate::playback().audio(),
+                &session,
+                FrameId(3),
+                1,
+                &false.into(),
+            )
+            .unwrap(),
         );
         let (logs, _guard) = capture_logs();
         let samples = 17..17;
@@ -848,7 +854,7 @@ mod tests {
         let session =
             analyzer_inputs::Inputs::from_bytes("audio.aac", DEMO_AAC_ADTS.into(), None).unwrap();
         let mut data = analyze_audio_context(
-            crate::playback(),
+            crate::playback().audio(),
             &session,
             FrameId(0),
             1,
@@ -899,7 +905,7 @@ mod tests {
             cancel: Arc::new(AtomicBool::new(false)),
         };
         let mut data = analyze_audio_context(
-            crate::playback(),
+            crate::playback().audio(),
             &session,
             target.anchor,
             target.seconds,
@@ -989,8 +995,14 @@ mod tests {
         };
         assert!(request.matches(target, &session, None));
         assert!(!request.matches(other, &session, None));
-        let data = analyze_audio_context(crate::playback(), &session, target.anchor, 1, &cancelled)
-            .unwrap();
+        let data = analyze_audio_context(
+            crate::playback().audio(),
+            &session,
+            target.anchor,
+            1,
+            &cancelled,
+        )
+        .unwrap();
         assert!(request.matches(other, &session, Some(&data)));
         for changed in [
             Target {

@@ -234,6 +234,11 @@ fn simultaneous_short_frames_replace_channels_without_double_counting() {
     let out = decoder.decode(&packet, None).unwrap();
     assert_eq!(out.channels, [Channel::FrontCenter, Channel::TopCenter]);
     assert_eq!(out.samples, vec![0.; 1536 * 2]);
+    for group in out.frames.as_chunks::<3>().0 {
+        assert_eq!(group[0].output_channels, [None]);
+        assert_eq!(group[1].output_channels, [Some(0)]);
+        assert_eq!(group[2].output_channels, [Some(1)]);
+    }
     assert!(
         out.frames
             .iter()
