@@ -149,6 +149,209 @@ fn assert_no_temp_files(dir: &Path) {
     }
 }
 
+const AV2_IVF: &[u8] = include_bytes!("../../analyzer/inputs/tests/svt-av2.ivf");
+
+fn av2_clip() -> (Bytes, mp4_adapter::cmaf::CmafSegment) {
+    use codec_common::video::reader::parse_to_nal_units;
+
+    // Repeat the independently decodable first SVT sample. In av02 the
+    // delimiter is omitted and the sequence header moves to av2C.
+    let key = parse_to_nal_units(&AV2_IVF[44..286], VideoCodecCommon::AV2, None).unwrap();
+    let VideoFrameUnit::Av2 { unit } = &key else {
+        unreachable!()
+    };
+    let mut mux = CmafSegmenter::new(CmafSegmenterConfig {
+        expect_audio: false,
+        ..Default::default()
+    })
+    .unwrap();
+    let mut events = mux
+        .push_frame(&MediaFrame::VideoConfig {
+            timestamp_nano: 0,
+            config: Box::new(VideoConfig::from(unit.config().unwrap().clone())),
+            layer_id: None,
+        })
+        .unwrap();
+    for ms in [0, 40, 80] {
+        events.extend(
+            mux.push_frame(&MediaFrame::Video {
+                frame_info: VideoFrameInfo::new(
+                    VideoCodecCommon::AV2,
+                    FrameType::KeyFrame,
+                    MediaFrameTimestamp::with_timestamp_ms(ms),
+                ),
+                payload: key.clone(),
+            })
+            .unwrap(),
+        );
+    }
+    events.extend(mux.finish().unwrap());
+    let [
+        CmafEvent::Init(init),
+        CmafEvent::Part(_),
+        CmafEvent::Segment(segment),
+    ] = <[CmafEvent; 3]>::try_from(events).unwrap()
+    else {
+        panic!("expected a single AV2 segment");
+    };
+    (init.bytes, segment)
+}
+
+fn verify_av2_recording(bytes: &[u8], fragmented: bool) {
+    use media_core::sample::SamplePayload;
+    use mp4_adapter::demux::Mp4Demuxer;
+
+    let mut demux = Mp4Demuxer::open(std::io::Cursor::new(bytes), Default::default()).unwrap();
+    assert_eq!(demux.file_info().is_fragmented, fragmented);
+    assert_eq!(demux.file_info().video_codec, Some(VideoCodecCommon::AV2));
+    assert!(matches!(
+        demux.next_frame().unwrap(),
+        Some(MediaFrame::Metadata { .. })
+    ));
+    let Some(MediaFrame::VideoConfig { config, .. }) = demux.next_frame().unwrap() else {
+        panic!("missing AV2 configuration");
+    };
+    let VideoConfig::Av2(config) = *config else {
+        panic!("wrong video configuration");
+    };
+    assert!(config.sequence_is_external());
+    assert_eq!(&bytes[config.sequence_offset()..][..22], &AV2_IVF[46..68]);
+    for ns in [0, 40_000_000, 80_000_000] {
+        let record = demux.next_frame_with_source().unwrap().unwrap();
+        assert!(record.frame.is_video_key_frame());
+        assert_eq!(record.frame.get_decode_timestamp_ns(), ns);
+        assert_eq!(record.frame.get_presentation_timestamp_ns(), ns);
+        let SamplePayload::Data { span, .. } = record.source.unwrap().payload else {
+            panic!("missing AV2 sample location");
+        };
+        let offset = (demux.boxes()[record.media_box.unwrap()].start + span.offset) as usize;
+        assert_eq!(&bytes[offset..][..span.size as usize], &AV2_IVF[68..286]);
+    }
+    assert!(demux.next_frame().unwrap().is_none());
+}
+
+#[tokio::test]
+async fn av2_pull_checks_the_codec_and_records_http_fmp4_hls_and_dash() {
+    use clap::Parser;
+    use client_utils::http::serve_get_responses;
+    use yam_client::{
+        cli::{ClientCli, Command, VideoCodecExpect},
+        pipeline::sinks::stats::evaluate_assertions,
+    };
+
+    let (init, segment) = av2_clip();
+    let fmp4 = [&init[..], &segment.raw_moof_mdat[..]].concat();
+    let master = br#"#EXTM3U
+#EXT-X-STREAM-INF:BANDWIDTH=100000,CODECS="av02.0000M"
+video.m3u8
+"#;
+    let playlist = br#"#EXTM3U
+#EXT-X-VERSION:7
+#EXT-X-TARGETDURATION:1
+#EXT-X-MAP:URI="init.mp4"
+#EXTINF:0.12,
+seg-1.m4s
+#EXT-X-ENDLIST
+"#;
+    let mpd = br#"<MPD type="static" minBufferTime="PT1S" profiles="live" mediaPresentationDuration="PT0.12S">
+        <Period><AdaptationSet mimeType="video/mp4" codecs="av02.0000M">
+        <SegmentTemplate initialization="init.mp4" media="seg-$Number$.m4s" timescale="1000" duration="120"/>
+        <Representation id="main" bandwidth="100000"/>
+        </AdaptationSet></Period></MPD>"#;
+    let dir = tempfile::tempdir().unwrap();
+    type Responses<'a> = &'a [(&'a str, &'a [u8])];
+    let cases: [(&str, &str, Responses<'_>); 3] = [
+        ("httpfmp4", "direct.mp4", &[("/stream.mp4", &fmp4)]),
+        (
+            "hls",
+            "hls.m4s",
+            &[
+                ("/master.m3u8", master),
+                ("/video.m3u8", playlist),
+                ("/init.mp4", &init),
+                ("/seg-1.m4s", &segment.bytes),
+            ],
+        ),
+        (
+            "dash",
+            "dash.mp4",
+            &[
+                ("/manifest.mpd", mpd),
+                ("/init.mp4", &init),
+                ("/seg-1.m4s", &segment.bytes),
+            ],
+        ),
+    ];
+    for (protocol, name, responses) in cases {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!(
+            "http://{}{}",
+            listener.local_addr().unwrap(),
+            responses[0].0
+        );
+        let output = dir.path().join(name);
+        let cli = ClientCli::try_parse_from([
+            "yam_client",
+            "pull",
+            &url,
+            "--protocol",
+            protocol,
+            "--expect-video",
+            "av2",
+            "--expect-audio",
+            "none",
+            "--min-video-frames",
+            "3",
+            "--check-monotonic-pts",
+            "-o",
+            output.to_str().unwrap(),
+        ])
+        .unwrap();
+        let Command::Pull(play) = cli.command else {
+            unreachable!()
+        };
+        let assertions = play.assertions.clone();
+        assert_eq!(assertions.expect_video, Some(VideoCodecExpect::Av2));
+        let ((), result) = tokio::time::timeout(std::time::Duration::from_secs(5), async {
+            tokio::join!(
+                serve_get_responses(listener, responses),
+                commands::pull::execute(cli.global, *play)
+            )
+        })
+        .await
+        .unwrap();
+        let report = result.unwrap();
+        assert_eq!(report.source.kind, protocol);
+        let stats = report.sinks[0].stats.as_ref().unwrap();
+        assert_eq!(stats.video_codec.as_deref(), Some("AV2"));
+        assert_eq!(
+            (
+                stats.video_config_count,
+                stats.video_frames,
+                stats.video_keyframes
+            ),
+            (1, 3, 3)
+        );
+        evaluate_assertions(stats, &assertions).unwrap();
+        assert!(
+            evaluate_assertions(
+                stats,
+                &PullAssertions {
+                    expect_video: Some(VideoCodecExpect::Av1),
+                    ..assertions
+                }
+            )
+            .is_err()
+        );
+
+        let bytes = fs::read(&output).unwrap();
+        assert_eq!(report.sinks[1].bytes_sent, bytes.len() as u64);
+        assert_eq!(report.sinks[1].frames_consumed, 3);
+        verify_av2_recording(&bytes, name.ends_with(".m4s"));
+        assert_no_temp_files(dir.path());
+    }
+}
+
 async fn count_recorded_video_frames(path: &Path) -> u64 {
     let cancel = CancellationToken::new();
     let src = spawn_mp4_source(

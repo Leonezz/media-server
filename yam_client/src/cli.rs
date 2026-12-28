@@ -324,6 +324,7 @@ pub enum VideoCodecExpect {
     Vp8,
     Vp9,
     Av1,
+    Av2,
     Any,
     None,
 }
@@ -486,7 +487,8 @@ pub struct PushArgs {
 
 #[derive(Debug, Clone, Args, Default)]
 pub struct PullAssertions {
-    /// Check the received video codec. For VVC, use RTSP or MPEG-TS input.
+    /// Check the received video codec. Use RTSP or MPEG-TS for VVC and
+    /// HTTP-fMP4, HLS (master playlist), or DASH for experimental AV2.
     #[arg(long, value_enum)]
     pub expect_video: Option<VideoCodecExpect>,
 
@@ -525,7 +527,8 @@ pub struct PullArgs {
     #[arg(long, value_enum)]
     pub protocol: Option<ProtocolChoice>,
 
-    /// Optional output file path (`.flv`, `.mp4`, `.m4s`, `.ts`, or `-` for stdout fMP4). Use `.ts` for VVC.
+    /// Optional output file path (`.flv`, `.mp4`, `.m4s`, `.ts`, or `-` for stdout fMP4).
+    /// Use `.ts` for VVC and MP4 or fMP4 for AV2.
     #[arg(short, long, value_name = "OUTPUT")]
     pub output: Option<PathBuf>,
 
@@ -1013,21 +1016,23 @@ mod tests {
     use super::*;
 
     #[test]
-    fn rtsp_pull_accepts_vvc_and_does_not_advertise_av2_or_a_synthetic_encoder() {
-        let pull = |codec| {
-            ClientCli::try_parse_from([
-                "yam_client",
-                "pull",
-                "rtsp://127.0.0.1/live/vvc",
-                "--expect-video",
-                codec,
-            ])
-        };
-        let Command::Pull(args) = pull("vvc").unwrap().command else {
+    fn pull_accepts_vvc_and_av2_without_enabling_synthetic_encoding() {
+        let pull = ClientCli::try_parse_from([
+            "yam_client",
+            "pull",
+            "rtsp://127.0.0.1/live/vvc",
+            "--expect-video",
+            "vvc",
+        ])
+        .unwrap();
+        let Command::Pull(args) = pull.command else {
             unreachable!()
         };
         assert_eq!(args.assertions.expect_video, Some(VideoCodecExpect::Vvc));
-        assert!(pull("av2").is_err());
+        assert_eq!(
+            VideoCodecExpect::from_str("av2", false),
+            Ok(VideoCodecExpect::Av2)
+        );
         for codec in ["vvc", "av2"] {
             assert!(SyntheticVideoChoice::from_str(codec, false).is_err());
         }
