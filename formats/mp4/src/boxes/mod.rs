@@ -69,7 +69,7 @@ pub use streaming::{
     TrackExtensionPropertiesBox, TrackFragmentRandomAccessBox, TrackFragmentRandomAccessEntry,
 };
 pub use stsd::{
-    AudioSampleEntryHeader, AvcSampleEntryKind, BitRateBox, HevcSampleEntryKind,
+    AudioSampleEntryHeader, AvcSampleEntryKind, BitRateBox, FlacSpecificBox, HevcSampleEntryKind,
     PixelAspectRatioBox, ProResSampleEntryKind, QuickTimeImageDescription, SampleDescriptionBox,
     SampleEntry, VisualSampleEntryHeader, VvcSampleEntryKind,
 };

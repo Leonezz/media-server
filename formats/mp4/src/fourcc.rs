@@ -123,6 +123,7 @@ impl FourCC {
     pub const ALMO: Self = Self(*b"almo");
     pub const GLBL: Self = Self(*b"glbl");
     pub const OPUS: Self = Self(*b"Opus");
+    pub const FLAC: Self = Self(*b"fLaC");
     pub const ENCV: Self = Self(*b"encv");
     pub const ENCA: Self = Self(*b"enca");
     pub const WVTT: Self = Self(*b"wvtt");
@@ -147,6 +148,7 @@ impl FourCC {
     pub const WAVE: Self = Self(*b"wave");
     pub const ESDS: Self = Self(*b"esds");
     pub const DOPS: Self = Self(*b"dOps");
+    pub const DFLA: Self = Self(*b"dfLa");
     pub const PASP: Self = Self(*b"pasp");
     pub const PIXI: Self = Self(*b"pixi");
     pub const BTRT: Self = Self(*b"btrt");
