@@ -53,6 +53,17 @@ pub struct IndexedNal<'a> {
 }
 
 impl<'a> IndexedNal<'a> {
+    pub(crate) fn checked_unit(
+        units: &'a SnapshotVec<SubUnit>,
+        owner: FrameId,
+        id: SubUnitId,
+    ) -> Result<&'a SubUnit, MissingNal> {
+        units
+            .get(id.0 as usize)
+            .filter(|u| u.id == id && u.frame_id == owner)
+            .ok_or(MissingNal(id))
+    }
+
     pub(crate) fn contiguous(unit: &'a SubUnit, source: &'a crate::ByteSource) -> Self {
         Self {
             unit,
@@ -116,27 +127,24 @@ pub(crate) fn ordered_nals<'a>(
         .then_some(&frame.sub_units)
         .into_iter()
         .flatten()
-        .map(move |&id| (id, frame.id, None))
-        .chain(
-            continuation
-                .into_iter()
-                .flat_map(|next| next.sub_units.iter().map(|&id| (id, next.id, None))),
-        );
+        .map(move |&id| (id, frame.id, None));
     let assembled = projected
         .into_iter()
         .flatten()
         .filter_map(move |p| Some((p.unit?, frame.id, Some(p))));
-    raw.chain(assembled).map(|(id, owner, projected)| {
-        let unit = units
-            .get(id.0 as usize)
-            .filter(|u| u.id == id && u.frame_id == owner)
-            .ok_or(MissingNal(id))?;
-        Ok(IndexedNal {
-            unit,
-            source,
-            projected,
+    let trailing = continuation
+        .into_iter()
+        .flat_map(|next| next.sub_units.iter().map(|&id| (id, next.id, None)));
+    raw.chain(assembled)
+        .chain(trailing)
+        .map(|(id, owner, projected)| {
+            let unit = IndexedNal::checked_unit(units, owner, id)?;
+            Ok(IndexedNal {
+                unit,
+                source,
+                projected,
+            })
         })
-    })
 }
 
 /// Keep a single projection for an entire pass over an access unit,

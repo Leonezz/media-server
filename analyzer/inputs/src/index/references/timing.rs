@@ -149,7 +149,9 @@ impl PictureInput<'_> {
             let entry = match entry {
                 Ok(entry) if entry.unit.id == first => break,
                 Ok(entry) => entry,
-                Err(error) => return TimingIndication::Failed(Arc::new(self.missing(error))),
+                Err(error) => {
+                    return TimingIndication::Failed(Arc::new(error.in_frame(self.frame)));
+                }
             };
             let unit = entry.unit;
             let id = unit.id;

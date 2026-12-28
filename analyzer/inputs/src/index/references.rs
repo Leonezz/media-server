@@ -49,14 +49,16 @@ impl<'a> PictureInput<'a> {
             self.projected,
         )
     }
+}
 
-    fn missing(self, error: crate::MissingNal) -> ReferenceError {
+impl crate::MissingNal {
+    pub(super) fn in_frame(self, frame: &MediaFrame) -> ReferenceError {
         ReferenceError::at(
-            self.frame,
+            frame,
             "references.read",
-            Some(error.0),
+            Some(self.0),
             "Missing indexed NAL unit",
-            error,
+            self,
         )
     }
 }
@@ -171,7 +173,7 @@ impl ReferenceIndex {
             let entry = match entry {
                 Ok(entry) => entry,
                 Err(error) => {
-                    self.reject(frame, input.missing(error));
+                    self.reject(frame, error.in_frame(frame));
                     return;
                 }
             };
@@ -924,6 +926,95 @@ mod tests {
             tag(66 + i as u8, &sample(0x17, units));
         }
         crate::Inputs::from_bytes("again.flv", bytes.into(), None).unwrap()
+    }
+
+    #[test]
+    fn projected_nal_identity_is_checked_before_committing_any_parameter_history() {
+        use crate::{ByteBacking, RecordContext, SourceUnit};
+        use tokio_util::bytes::Bytes;
+        let session = repeated_config(&[]);
+        let first = &session.frames[1];
+        let next = &session.frames[3];
+        let id = first.sub_units[0];
+        let slice = session.sub_unit(id).unwrap();
+        let project = |unit, bytes: &'static [u8], before| SourceUnit {
+            unit,
+            packet: None,
+            target: crate::targets::H264_NALU,
+            backing: ByteBacking::Decoded {
+                bytes: Bytes::from_static(bytes),
+            },
+            before,
+            after: before + bytes.len(),
+        };
+        let mut timeline = ParameterTimeline::default();
+        let observe =
+            |timeline: &mut ParameterTimeline, frame: &MediaFrame, units: &[SourceUnit]| {
+                timeline.observe_projected(
+                    RecordContext {
+                        format: crate::formats::RTSP,
+                        source: &session.source,
+                        frame,
+                        units: &session.sub_units,
+                        projected: Some(Ok(units)),
+                        sample: true,
+                        epoch: Some(1),
+                        description: None,
+                    },
+                    units,
+                )
+            };
+        let pps = SPS.len();
+        let prefix = pps + PPS.len();
+        let valid = [
+            project(None, SPS, 0),
+            project(None, PPS, pps),
+            project(Some(id), IDR, prefix),
+        ];
+        observe(&mut timeline, first, &valid).unwrap();
+        let active = |t: &ParameterTimeline| t.at_unit(slice).avc().decoder_ebsp(0).is_some();
+        assert!(active(&timeline));
+        for bad in [id, SubUnitId(session.sub_units.len() as u32)] {
+            let trial = [project(None, SPS, 0), project(Some(bad), PPS, pps)];
+            let error = observe(&mut timeline, next, &trial).unwrap_err();
+            assert_eq!(
+                yams_diagnostics::find_source::<crate::MissingNal>(&error)
+                    .unwrap()
+                    .0,
+                bad
+            );
+            assert!(timeline.changes_for(next.id).is_empty());
+            assert!(timeline.declarations(next.id).is_none());
+            assert!(active(&timeline));
+        }
+    }
+
+    #[test]
+    fn projected_picture_precedes_its_physical_continuation() {
+        let session = repeated_config(&[&[IDR]]);
+        let frame = &session.frames[1];
+        let next = &session.frames[4];
+        let projected = [crate::SourceUnit {
+            unit: Some(frame.sub_units[0]),
+            packet: None,
+            target: crate::targets::H264_NALU,
+            backing: crate::ByteBacking::Decoded {
+                bytes: tokio_util::bytes::Bytes::from_static(IDR),
+            },
+            before: 0,
+            after: IDR.len(),
+        }];
+        let input = PictureInput {
+            frame,
+            units: &session.sub_units,
+            source: &session.source,
+            projected: Some(&projected),
+        };
+        let ids: Vec<_> = input
+            .ordered(Some(next))
+            .map(|n| n.unwrap().unit.id)
+            .collect();
+        assert_eq!(ids, [frame.sub_units[0], next.sub_units[0]]);
     }
 
     #[test]

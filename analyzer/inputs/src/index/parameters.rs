@@ -470,11 +470,12 @@ impl ParameterTimeline {
             if !is_avc && !is_hevc {
                 continue;
             }
-            if let Some(id) = unit.unit
-                && let Some(indexed) = record.units.get(id.0 as usize)
-                && indexed.byte_range.start != unit.before
-            {
-                trial.positions.insert(id, unit.before);
+            if let Some(id) = unit.unit {
+                let indexed = crate::IndexedNal::checked_unit(record.units, frame.id, id)
+                    .map_err(|error| error.in_frame(frame))?;
+                if indexed.byte_range.start != unit.before {
+                    trial.positions.insert(id, unit.before);
+                }
             }
             let read = |n| {
                 unit.backing
