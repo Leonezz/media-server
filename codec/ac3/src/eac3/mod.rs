@@ -12,6 +12,7 @@ pub use bsi::EnhancedBitStreamInfo;
 pub use config::{Eac3Config, IndependentSubstream};
 pub use frame::{Eac3Frame, Eac3StreamType};
 pub use packet::Eac3Packet;
+pub(crate) use program::FrameAddress;
 pub use program::{Eac3Program, Eac3ProgramId, Eac3Route};
 
 use crate::Ac3Error;

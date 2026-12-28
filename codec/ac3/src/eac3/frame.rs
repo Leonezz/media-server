@@ -144,12 +144,18 @@ impl Eac3Frame {
     /// Bound per-frame lookahead (in particular the CRC dither seed) to one
     /// syncframe. An incomplete or invalid envelope is re-read in its own
     /// scope so the original field and physical position carry the error.
-    pub(super) fn window(c: &impl ByteCursor) -> (usize, bool) {
+    pub(super) fn window(
+        c: &impl ByteCursor,
+        independent_count: u8,
+    ) -> (usize, Option<super::FrameAddress>) {
         let mut prefix = [0; 4];
         let count = c.peek_up_to(&mut prefix);
         match Header::read(&mut ByteReader::from_slice(&prefix[..count])) {
-            Ok(h) => (h.frame_size().min(c.remaining()), h.is_primary()),
-            Err(_) => (count, false),
+            Ok(h) => (
+                h.frame_size().min(c.remaining()),
+                super::FrameAddress::resolve(h.stream_type(), h.substreamid, independent_count),
+            ),
+            Err(_) => (count, None),
         }
     }
 
