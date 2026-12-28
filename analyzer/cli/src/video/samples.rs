@@ -57,7 +57,7 @@ pub(super) fn probe(
         use analyzer_playback::VideoProbes;
         if matches!(
             analyzer_decode::playback().video_probes(s, target.record),
-            Some(VideoProbes::PreviewOnly | VideoProbes::CodingUnits)
+            Some(VideoProbes::PreviewOnly | VideoProbes::CodingUnits | VideoProbes::Av2Blocks)
         ) {
             return Ok(());
         }
@@ -69,6 +69,12 @@ pub(super) fn probe(
     if let Some(units) = blocks.coding_units() {
         if let Some(cu) = units.at(point.0, point.1) {
             report.data["coding_unit"] = super::decode::coding_unit(cu);
+        }
+        return Ok(());
+    }
+    if let Some(leaves) = blocks.av2_blocks() {
+        if let Some(block) = leaves.at(point.0, point.1) {
+            report.data["av2_block"] = super::av2::block(block);
         }
         return Ok(());
     }

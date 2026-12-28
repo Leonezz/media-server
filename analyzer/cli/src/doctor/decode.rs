@@ -155,7 +155,7 @@ fn video(
     let graph = s.presentation();
     if matches!(
         probes,
-        Some(VideoProbes::PreviewOnly | VideoProbes::CodingUnits)
+        Some(VideoProbes::PreviewOnly | VideoProbes::CodingUnits | VideoProbes::Av2Blocks)
     ) {
         // A trigger can release another record's reconstruction. Verify all
         // producers and explicit redisplays, counting each record only once.

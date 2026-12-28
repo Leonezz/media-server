@@ -1,5 +1,27 @@
 use super::*;
 
+#[cfg(feature = "deep-analysis")]
+mod av2;
+
+#[cfg(not(feature = "deep-analysis"))]
+#[test]
+fn av2_blocks_require_a_decoder_build() {
+    let caps = report(&["capabilities", "--codec", "av2"]);
+    let video = &caps["data"]["codecs"][0]["video"];
+    for op in ["blocks", "motion", "pixel", "trace", "verified_references"] {
+        assert_eq!(video[op], "not_built");
+    }
+    for model in ["block_model", "motion_model", "motion_denominator"] {
+        assert!(video.get(model).is_none());
+    }
+    for op in ["blocks", "motion"] {
+        probe(
+            &["video", op, "../inputs/tests/svt-av2.ivf", "--picture", "0"],
+            4,
+        );
+    }
+}
+
 #[test]
 fn av2_embedded_alpha_keeps_masks_queryable_but_only_times_colour_presentations() {
     // Three 64×64 AVM texture/opacity pairs in one av02 sample entry. Each
@@ -29,6 +51,10 @@ fn av2_embedded_alpha_keeps_masks_queryable_but_only_times_colour_presentations(
         assert_eq!(samples["alpha"]["value"], 166);
         assert_eq!(mask["data"]["samples"]["y"], 166);
         assert!(mask["data"]["samples"]["alpha"].is_null());
+        let texture_obu = &colour["data"]["av2_block"]["unit_id"];
+        let mask_obu = &mask["data"]["av2_block"]["unit_id"];
+        assert!(texture_obu.is_number() && mask_obu.is_number());
+        assert_ne!(texture_obu, mask_obu);
     }
 }
 
@@ -234,6 +260,11 @@ fn av2_mp4_time_selects_the_occurrence_and_keeps_its_composition_time() {
         assert!(reconstructed["selection"]["display"].is_null());
         assert_eq!(reconstructed["data"]["frame"]["pts_us"], 80_000);
         assert_eq!(reconstructed["data"]["samples"], second["data"]["samples"]);
+        assert!(reconstructed["data"]["av2_block"]["unit_id"].is_number());
+        assert_eq!(
+            reconstructed["data"]["av2_block"],
+            second["data"]["av2_block"]
+        );
     }
 }
 
@@ -251,6 +282,18 @@ fn av2_show_existing_displays_the_same_picture_twice_at_distinct_records() {
     let second = pixel("1");
     assert_ne!(first["selection"]["record"], second["selection"]["record"]);
     assert_ne!(first["selection"]["action"], second["selection"]["action"]);
+    let producer = &first["data"]["av2_block"];
+    assert!(producer["unit_id"].is_number());
+    assert_eq!(&second["data"]["av2_block"], producer);
+    let redisplay = report(&["video", "blocks", file, "--display", "1", "--xy", "0,0"]);
+    assert_eq!(&redisplay["data"]["rows"][0], producer);
+    let pictures = report(&["query", "pictures", file]);
+    assert!(
+        pictures["data"]["rows"][0]["unit_ids"]
+            .as_array()
+            .unwrap()
+            .contains(&producer["unit_id"])
+    );
     for (event, result) in [first, second].iter().enumerate() {
         assert_eq!(result["selection"]["display"], event);
         assert_eq!(result["selection"]["picture"], 0);
@@ -314,7 +357,10 @@ fn av2_pixel_selection_retains_each_occurrence_and_does_not_invent_ivf_pts() {
         assert_eq!(result["selection"]["display"], json!(display));
         assert_eq!(result["data"]["samples"]["y"], y);
         assert!(result["data"]["frame"]["pts_us"].is_null());
-        assert!(result["data"]["frame"]["geometry"].is_null());
+        let frame = &result["data"]["frame"];
+        assert_eq!(frame["geometry"]["crop"]["width"], frame["width"]);
+        assert_eq!(frame["geometry"]["crop"]["height"], frame["height"]);
+        assert!(result["data"]["av2_block"]["unit_id"].is_number());
     }
     probe(&["video", "frame", file, "--time", "0ms"], 4);
     probe(&["video", "frame", file, "--display", "3"], 2);
@@ -431,7 +477,7 @@ fn vvc_native_samples_belong_to_the_selected_producer() {
 
 #[cfg(feature = "deep-analysis")]
 #[test]
-fn sample_only_providers_and_cu_maps_do_not_claim_unmeasured_reference_usage() {
+fn local_block_maps_do_not_claim_unmeasured_reference_usage() {
     for (codec, file) in [
         ("vvc", "../inputs/tests/vtm.vvc"),
         ("av2", "../inputs/tests/svt-av2.ivf"),
@@ -441,29 +487,27 @@ fn sample_only_providers_and_cu_maps_do_not_claim_unmeasured_reference_usage() {
         for operation in ["frame", "pixel", "histogram"] {
             assert_eq!(video[operation], "available");
         }
+        if codec == "av2" {
+            assert_eq!(video["block_model"], "av2_luma_blocks");
+            assert_eq!(video["motion_model"], "av2_reference_slots");
+            assert_eq!(video["motion_denominator"], 8);
+            assert_eq!(video["coordinate_space"], "visible_luma");
+            assert!(video.get("max_trace_depth").is_none());
+        }
         for operation in ["trace", "verified_references"] {
             assert_eq!(video[operation], "not_implemented");
         }
         for operation in ["blocks", "motion"] {
-            assert_eq!(
-                video[operation],
-                if codec == "vvc" {
-                    "available"
-                } else {
-                    "not_implemented"
-                }
-            );
-        }
-        for operation in ["blocks", "motion", "trace"] {
+            assert_eq!(video[operation], "available");
             probe(
                 &["video", operation, file, "--picture", "0", "--xy", "8,8"],
-                if codec == "vvc" && operation != "trace" {
-                    0
-                } else {
-                    4
-                },
+                0,
             );
         }
+        probe(
+            &["video", "trace", file, "--picture", "0", "--xy", "8,8"],
+            4,
+        );
         probe(
             &["video", "refs", file, "--picture", "0", "--mode", "used"],
             4,

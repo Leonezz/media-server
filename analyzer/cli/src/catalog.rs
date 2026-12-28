@@ -265,10 +265,19 @@ fn video_probes(_codec: &CodecKind, decode: Availability, candidates: bool) -> V
                     probes[op] = json!(Availability::NotImplemented);
                 }
             }
-            VideoProbes::CodingUnits => {
-                probes["block_model"] = "luma_coding_units".into();
-                probes["motion_model"] = "spatial_pre_dmvr".into();
-                probes["motion_denominator"] = 16.into();
+            VideoProbes::CodingUnits | VideoProbes::Av2Blocks => {
+                let (block, motion, denominator) = if video.probes == VideoProbes::Av2Blocks {
+                    (
+                        "av2_luma_blocks",
+                        "av2_reference_slots",
+                        crate::video::av2::DENOMINATOR,
+                    )
+                } else {
+                    ("luma_coding_units", "spatial_pre_dmvr", 16)
+                };
+                probes["block_model"] = block.into();
+                probes["motion_model"] = motion.into();
+                probes["motion_denominator"] = denominator.into();
                 for op in ["verified_references", "trace"] {
                     probes[op] = json!(Availability::NotImplemented);
                 }

@@ -1,0 +1,408 @@
+//! Native AV2 producer evidence. Compare against the public presentation
+//! and unit indexes so a display trigger cannot stand in for a tile OBU.
+use super::*;
+
+#[test]
+fn tile_groups_identify_the_containing_obu_even_on_the_same_picture() {
+    let file = "../../codec/av2/tests/data/avm-tile-groups.ivf";
+    let pictures = report(&["query", "pictures", file]);
+    let first = &pictures["data"]["rows"][0];
+    let units = report(&["query", "units", file]);
+    assert_eq!(first["unit_ids"].as_array().unwrap().len(), 2);
+    for (x, tile) in [("255,0", 0usize), ("256,0", 1)] {
+        let blocks = report(&["video", "blocks", file, "--picture", "0", "--xy", x]);
+        let row = &blocks["data"]["rows"][0];
+        assert_eq!(row["tile"], tile);
+        let unit = units["data"]["rows"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|u| u["unit_id"] == row["unit_id"])
+            .unwrap();
+        assert_eq!(unit["action"], first["action"]);
+        assert_eq!(row["unit_id"], first["unit_ids"][tile]);
+    }
+}
+
+#[test]
+fn block_and_pixel_coordinates_use_the_selected_layer() {
+    let file = "../../codec/av2/tests/data/avm-mlayer-scaled.obu";
+    let pictures = report(&["query", "pictures", file]);
+    let pair = &pictures["data"]["rows"].as_array().unwrap()[..2];
+    assert_eq!(pair[0]["spatial"], 0);
+    assert_eq!(pair[1]["spatial"], 1);
+    // The last visible luma samples come from AVM 1.0.0 --all-layers.
+    for (i, side, corner, y) in [(0, 32, "31,31", 189), (1, 64, "63,63", 201)] {
+        let id = i.to_string();
+        let b = report(&["video", "blocks", file, "--display", &id, "--xy", corner]);
+        assert_eq!(b["selection"]["picture"], i);
+        let data = &b["data"];
+        assert_eq!(data["frame"]["width"], side);
+        assert_eq!(data["frame"]["height"], side);
+        let block = &data["rows"][0];
+        assert_eq!(block["unit_id"], pair[i]["unit_ids"][0]);
+        if i == 1 {
+            let r = &block["references"][0];
+            assert_eq!(r["source_unit_id"], pair[0]["unit_ids"][0]);
+            assert_eq!(r["scaled"], true);
+            assert_eq!(
+                r["translation"],
+                json!({"delta":[-8,0],"denominator":8,"space":"pre_scale_luma"})
+            );
+        }
+        let pixel = report(&[
+            "video",
+            "pixel",
+            file,
+            "--picture",
+            &id,
+            "--xy",
+            corner,
+            "--component",
+            "cb",
+        ]);
+        assert_eq!(&pixel["data"]["av2_block"], block);
+        assert_eq!(pixel["data"]["samples"]["y"], y);
+        assert_eq!(
+            pixel["data"]["samples"]["component_xy"],
+            json!([side / 2 - 1, side / 2 - 1])
+        );
+    }
+    probe(
+        &["video", "blocks", file, "--display", "0", "--xy", "32,0"],
+        2,
+    );
+    probe(
+        &["video", "motion", file, "--display", "0", "--xy", "0,32"],
+        2,
+    );
+    probe(
+        &[
+            "video",
+            "blocks",
+            file,
+            "--display",
+            "1",
+            "--component",
+            "cb",
+        ],
+        4,
+    );
+}
+
+#[test]
+fn partial_leaves_keep_their_coded_extent_and_clip_the_visible_rectangles() {
+    let file = "../../codec/av2/tests/data/avm-edge-24x24.obu";
+    let result = report(&["video", "blocks", file, "--picture", "0", "--xy", "23,23"]);
+    let block = &result["data"]["rows"][0];
+    let end = |r: &Value, origin: &str, extent: &str| {
+        r[origin].as_u64().unwrap() + r[extent].as_u64().unwrap()
+    };
+    for rect in [&block["rect"], &block["superblock"]] {
+        assert_eq!(end(rect, "x", "width"), 24);
+        assert_eq!(end(rect, "y", "height"), 24);
+    }
+    let coded = &block["coded_rect"];
+    assert!(end(coded, "x", "width") > 24 || end(coded, "y", "height") > 24);
+    probe(
+        &["video", "pixel", file, "--picture", "0", "--xy", "24,23"],
+        2,
+    );
+}
+
+#[test]
+fn cropped_redisplays_share_the_original_leaf_but_apply_their_own_grain() {
+    // codec-av2's odd_crop(8) vector. AVM 1.0.0 gives Y=14 and 24 at
+    // (0,0) after applying seeds 0x1234 and 0x5678 on the 125×93 crop.
+    let ivf = include_bytes!("../../../../inputs/tests/svt-av2.ivf");
+    let bytes = [
+        &ivf[44..46],
+        &[
+            0x17, 4, 0x80, 0x0a, 0, 0x19, 0xbf, 0xdf, 0xb4, 0xd5, 0x44, 0x1e, 0x2e, 0xe6, 0x93,
+            0x18, 0xb2, 0xb1, 0x7e, 0xf4, 0xdc, 0xd1, 0x5a, 0x50, 0x0b, 0x5c, 0x20, 0xcb, 0xa0,
+            0x14, 0x7f, 0xd0, 1, 2, 1, 0x60, 0xda, 1, 0x10, 0xe6, 0, 0x10, 0x88, 0, 0x1a, 0x24,
+            0x68,
+        ],
+        &ivf[77..286],
+        &[1, 8, 6, 0x30, 0xc0, 0x0e, 0xab, 0x3c, 0x40],
+    ]
+    .concat();
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("crop.av2");
+    std::fs::write(&path, bytes).unwrap();
+    let file = path.to_str().unwrap();
+    let pixel = |id| {
+        report(&[
+            "video",
+            "pixel",
+            file,
+            "--display",
+            id,
+            "--xy",
+            "0,0",
+            "--require-complete",
+        ])
+    };
+    let key = pixel("0");
+    let repeat = pixel("1");
+    assert_eq!(key["data"]["samples"]["y"], 14);
+    assert_eq!(repeat["data"]["samples"]["y"], 24);
+    assert_eq!(
+        repeat["data"]["frame"]["geometry"]["crop"],
+        json!({"x":2,"y":2,"width":125,"height":93})
+    );
+    let leaf = &key["data"]["av2_block"];
+    assert_eq!(&repeat["data"]["av2_block"], leaf);
+    for (axis, extent) in [("x", "width"), ("y", "height")] {
+        assert_eq!(leaf["rect"][axis], 0);
+        assert_eq!(leaf["coded_rect"][axis], 0);
+        assert_eq!(
+            leaf["rect"][extent].as_u64().unwrap() + 2,
+            leaf["coded_rect"][extent]
+        );
+    }
+    probe(
+        &["video", "blocks", file, "--display", "1", "--xy", "125,0"],
+        2,
+    );
+}
+
+#[test]
+fn delayed_motion_keeps_ranked_slots_and_the_producing_obu_across_pages() {
+    let file = "../inputs/tests/svt-av2.ivf";
+    let key = report(&["video", "pixel", file, "--picture", "0", "--xy", "0,0"]);
+    let intra = &key["data"]["av2_block"];
+    assert_eq!(intra["rect"], json!({"x":0,"y":0,"width":16,"height":16}));
+    assert_eq!(intra["prediction"], "Intra");
+    assert_eq!(intra["q_index"], 58);
+    assert_eq!(intra["references"], json!([null, null]));
+    let right = report(&["video", "blocks", file, "--picture", "0", "--xy", "64,0"]);
+    assert_eq!(right["data"]["rows"][0]["q_index"], 67);
+
+    let all = report(&["video", "blocks", file, "--picture", "1"]);
+    let rows = all["data"]["rows"].as_array().unwrap();
+    assert_eq!(rows.len(), 4);
+    let paged = |offset| {
+        report(&[
+            "video",
+            "motion",
+            file,
+            "--display",
+            "2",
+            "--limit",
+            "2",
+            "--cursor",
+            offset,
+            "--require-complete",
+        ])
+    };
+    let first = paged("0");
+    let second = paged("2");
+    assert_eq!(first["data"]["next_cursor"], 2);
+    assert!(second["data"]["next_cursor"].is_null());
+    assert_eq!(first["data"]["rows"], json!(rows[..2]));
+    assert_eq!(second["data"]["rows"], json!(rows[2..]));
+    for (point, delta) in [("0,0", [0, 128]), ("64,64", [-256, -256])] {
+        let result = report(&["video", "pixel", file, "--display", "2", "--xy", point]);
+        let leaf = &result["data"]["av2_block"];
+        assert!(rows.contains(leaf));
+        assert_eq!(leaf["unit_id"], 4);
+        assert_eq!(leaf["avm_base_inter_mode"], 15);
+        assert_eq!(
+            leaf["references"][0],
+            json!({
+                "ref_idx":0, "slot":0, "source_unit_id":intra["unit_id"], "scaled":false,
+                "translation":{"delta":delta, "denominator":8, "space":"pre_scale_luma"}
+            })
+        );
+        assert!(leaf["references"][1].is_null());
+    }
+}
+
+#[test]
+fn bru_ndjson_preserves_the_pre_refresh_slot_and_a_real_zero_vector() {
+    // BRU copies the inactive tile using local reference 2, then refreshes
+    // slot 1. The copy points to the picture in that slot before the update.
+    let file = "../../codec/av2/tests/data/avm-bru-tiles-10.obu";
+    let result = probe(
+        &[
+            "video",
+            "motion",
+            file,
+            "--picture",
+            "3",
+            "--xy",
+            "192,0",
+            "--format",
+            "ndjson",
+            "--require-complete",
+        ],
+        0,
+    );
+    let mut events = result
+        .lines()
+        .map(|line| serde_json::from_str::<Value>(line).unwrap());
+    let row = events.next().unwrap();
+    assert_eq!(row["event"], "row");
+    let leaf = &row["data"];
+    assert_eq!(leaf["prediction"], "BRU copy");
+    assert_eq!(leaf["tile"], 1);
+    assert_eq!(leaf["q_index"], 186);
+    assert_eq!(leaf["skip_txfm"], true);
+    let r = &leaf["references"][0];
+    assert_eq!(r["slot"], 1);
+    assert_eq!(r["ref_idx"], 2);
+    assert_eq!(r["translation"]["delta"], json!([0, 0]));
+    assert_eq!(r["scaled"], false);
+    let pictures = report(&["query", "pictures", file]);
+    let pictures = pictures["data"]["rows"].as_array().unwrap();
+    assert_eq!(r["source_unit_id"], pictures[1]["unit_ids"][0]);
+    assert_eq!(leaf["unit_id"], pictures[3]["unit_ids"][0]);
+    let end = events.next().unwrap();
+    assert_eq!(end["event"], "end");
+    assert_eq!(end["status"], "ok");
+    assert_eq!(end["count"], 1);
+    assert_eq!(end["selection"]["picture"], 3);
+    assert_eq!(end["metadata"]["frame"]["source_bit_depth"], 10);
+    assert!(events.next().is_none());
+}
+
+#[test]
+fn a_hidden_producer_supplies_blocks_only_through_its_explicit_display() {
+    let file = "../../codec/av2/tests/data/avm-alpha-overlay.obu";
+    let pictures = report(&["query", "pictures", file]);
+    let hidden = &pictures["data"]["rows"][3];
+    assert_eq!(hidden["output"], "hidden");
+    probe(&["video", "blocks", file, "--picture", "3"], 4);
+    let shown = report(&["video", "blocks", file, "--display", "2", "--xy", "0,0"]);
+    assert_ne!(shown["selection"]["record"], hidden["record"]);
+    assert_eq!(shown["selection"]["picture"], hidden["picture"]);
+    assert_eq!(shown["data"]["rows"][0]["unit_id"], hidden["unit_ids"][0]);
+}
+
+#[test]
+fn only_the_motion_page_containing_the_refined_leaf_is_partial() {
+    let file = "../../codec/av2/tests/data/avm-422-refined-mask.obu";
+    let page = |cursor, limit, code| {
+        json_status(
+            &[
+                "video",
+                "motion",
+                file,
+                "--picture",
+                "3",
+                "--cursor",
+                cursor,
+                "--limit",
+                limit,
+                "--require-complete",
+            ],
+            code,
+        )
+    };
+    // Lookahead and skipped leaves must not change the current page.
+    assert_eq!(page("0", "2", 0)["data"]["next_cursor"], 2);
+    assert_eq!(page("3", "2", 0)["status"], "ok");
+    let partial = page("2", "1", 5);
+    assert_eq!(
+        partial["diagnostics"],
+        json!([{"code":"av2_translation_unavailable"}])
+    );
+    let leaf = &partial["data"]["rows"][0];
+    assert_eq!(leaf["prediction"], "Refined");
+    assert_eq!(leaf["avm_base_inter_mode"], 27);
+    assert!(leaf.get("inter_mode").is_none());
+    assert_eq!(
+        leaf["references"],
+        json!([
+            {"ref_idx":0,"slot":1,"source_unit_id":6,"scaled":false,"translation":null},
+            {"ref_idx":1,"slot":2,"source_unit_id":9,"scaled":false,"translation":null}
+        ])
+    );
+    let pixel = report(&[
+        "video",
+        "pixel",
+        file,
+        "--picture",
+        "3",
+        "--xy",
+        "0,20",
+        "--require-complete",
+    ]);
+    assert_eq!(&pixel["data"]["av2_block"], leaf);
+}
+
+#[test]
+fn no_local_vector_is_distinct_from_no_block_map() {
+    let file = "../../codec/av2/tests/data/avm-444-tip-offset.obu";
+    let tip = json_status(
+        &[
+            "video",
+            "motion",
+            file,
+            "--picture",
+            "2",
+            "--xy",
+            "0,0",
+            "--require-complete",
+        ],
+        5,
+    );
+    assert_eq!(tip["data"]["rows"][0]["prediction"], "TIP");
+    assert_eq!(tip["data"]["rows"][0]["references"], json!([null, null]));
+
+    // A full TIP output or an entirely inactive update can have usable
+    // samples without a coding-block traversal of its own.
+    for (file, id, y) in [
+        ("../../codec/av2/tests/data/avm-mlayer-tip.obu", "4", 40),
+        ("../../codec/av2/tests/data/avm-bru-inactive.obu", "3", 73),
+    ] {
+        let pixel = report(&[
+            "video",
+            "pixel",
+            file,
+            "--picture",
+            id,
+            "--xy",
+            "0,0",
+            "--require-complete",
+        ]);
+        let data = &pixel["data"];
+        assert_eq!(data["samples"]["y"], y);
+        assert_eq!(
+            data["frame"]["block_error"]["reason"],
+            "av2.blocks.unsupported"
+        );
+        assert_eq!(
+            data["frame"]["block_error"]["record"],
+            pixel["selection"]["record"]
+        );
+        assert!(data["frame"]["geometry"].is_null());
+        assert!(data.get("av2_block").is_none());
+        for op in ["motion", "blocks"] {
+            probe(&["video", op, file, "--picture", id], 4);
+        }
+    }
+}
+
+#[test]
+fn q_index_preserves_the_high_bit_in_text_and_plans() {
+    let file = "../../codec/av2/tests/data/avm-q-258.obu";
+    let plan = json!({"version":1,"queries":[
+        {"id":"q","command":"video.blocks","picture":0,"xy":[0,0]},
+        {"id":"p","command":"video.pixel","picture":0,"xy":[0,0]},
+        {"id":"m","command":"video.motion","picture":0,"xy":[0,0]}
+    ]});
+    let body = crate::plan::from_stdin(&["run", file, "--plan", "-"], plan.to_string(), 0);
+    let report: Value = serde_json::from_str(&body).unwrap();
+    let rows = &report["data"]["rows"];
+    let leaf = &rows[0]["result"]["data"]["rows"][0];
+    assert_eq!(leaf["q_index"], 258);
+    assert_eq!(leaf, &rows[1]["result"]["data"]["av2_block"]);
+    assert_eq!(leaf, &rows[2]["result"]["data"]["rows"][0]);
+    let text = probe(
+        &["video", "blocks", file, "--picture", "0", "--xy", "0,0"],
+        0,
+    );
+    assert!(text.contains("q_index=258"));
+}

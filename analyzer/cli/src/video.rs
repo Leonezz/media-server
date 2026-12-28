@@ -1,6 +1,8 @@
 //! Reference candidates come from the index. All other video evidence is
 //! requested from the host's installed playback providers.
 #[cfg(feature = "deep-analysis")]
+pub(crate) mod av2;
+#[cfg(feature = "deep-analysis")]
 pub(crate) mod decode;
 mod references;
 #[cfg(feature = "deep-analysis")]
@@ -26,13 +28,16 @@ use crate::{
 pub enum Operation {
     /// Decode the selected picture and optionally save a PNG.
     Frame,
-    /// Inspect coding units, optionally at a single point.
+    /// Inspect captured coding units or AV2 luma blocks, optionally at one point.
+    /// AV2 reports AVM base inter modes and identifies refinement in prediction.
     Blocks,
-    /// List native motion. VVC rows carry spatial CU vectors before DMVR.
+    /// List native motion. VVC reports pre-DMVR vectors. AV2 reports reference
+    /// slots and measured vectors in eighths of a luma sample before scaling.
     Motion,
     /// Inspect indexed candidates or bounded, verified reference usage.
     Refs,
-    /// Read preview and native component measurements at --xy.
+    /// Read preview and native component measurements at --xy, including
+    /// the visible luma block when captured for AV2.
     Pixel,
     /// Follow verified prediction inputs at --xy.
     Trace,
@@ -334,12 +339,14 @@ impl Request {
         )?;
         #[cfg(feature = "deep-analysis")]
         match analyzer_decode::playback().video_probes(s, target.record) {
-            Some(analyzer_playback::VideoProbes::CodingUnits)
-                if self.operation == Operation::Trace
-                    || (self.operation == Operation::Refs && self.mode == Some(Mode::Used)) =>
+            Some(
+                analyzer_playback::VideoProbes::CodingUnits
+                | analyzer_playback::VideoProbes::Av2Blocks,
+            ) if self.operation == Operation::Trace
+                || (self.operation == Operation::Refs && self.mode == Some(Mode::Used)) =>
             {
                 return Err(ProbeError::Unavailable(
-                    "spatial CU vectors cannot verify sample dependencies or reference coverage",
+                    "local block evidence cannot verify sample dependencies or reference coverage",
                 ));
             }
             Some(analyzer_playback::VideoProbes::Intra)

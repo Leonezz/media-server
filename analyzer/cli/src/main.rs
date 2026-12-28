@@ -223,7 +223,7 @@ enum ProbeError {
     #[error("frame #{} could not be decoded at {}", .0.frame_id().0, .0.stage())]
     Frame(#[from] analyzer_playback::FrameError),
     #[cfg(feature = "deep-analysis")]
-    #[error("could not inspect coding units on frame #{} at {}", .0.frame_id().0, .0.stage())]
+    #[error("could not inspect coding blocks for record #{} at {}", .0.frame_id().0, .0.stage())]
     Blocks(#[from] analyzer_playback::BlockError),
     #[cfg(feature = "deep-analysis")]
     #[error("could not verify prediction inputs")]

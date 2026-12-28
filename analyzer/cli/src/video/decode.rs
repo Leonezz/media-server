@@ -215,6 +215,8 @@ pub(super) fn run(
                 if q.operation == Operation::Motion && non_uniform {
                     report.partial(json!({"code":"non_uniform_spatial_motion"}));
                 }
+            } else if let Some(leaves) = map.av2_blocks() {
+                super::av2::rows(leaves, q, &mut report)?;
             } else {
                 report.data = block_rows(map, q)?;
             }
