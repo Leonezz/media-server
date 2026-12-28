@@ -11,7 +11,9 @@ use crate::{
     },
 };
 
-use super::{BitCursor, BitReadCursor, OwnedRbspBitReader, RbspBitCursor, TracedBitSource};
+use super::{
+    BitCursor, BitGroupRange, BitReadCursor, OwnedRbspBitReader, RbspBitCursor, TracedBitSource,
+};
 
 /// Traced bit cursor recording exact [`BitSpan`]s, [`FieldDescriptor`] pointers, and diagnostics.
 #[derive(Debug)]
@@ -70,7 +72,7 @@ impl<S: TracedBitSource> InspectBitReader<S> {
     /// Keep wire and logical offsets synchronized even if the read crosses an escape or fails.
     fn read_spanned<T>(
         &mut self,
-        field: FieldSpec,
+        field: impl ScopeTarget,
         coding: BitCoding,
         read_fn: impl FnOnce(&mut S) -> WireCodecResult<T>,
     ) -> WireCodecResult<(T, BitSpan)> {
@@ -109,7 +111,7 @@ impl<S: TracedBitSource> InspectBitReader<S> {
                     NodeStatus::Invalid
                 };
                 let id = self.builder.push_node(
-                    field.descriptor(),
+                    field.scope_descriptor(),
                     None,
                     span,
                     coding,
@@ -300,6 +302,15 @@ impl<S: TracedBitSource> BitRead for InspectBitReader<S> {
         Ok(v)
     }
 
+    fn skip_bits(&mut self, count: u32) -> WireCodecResult<()> {
+        let result = self.source.skip_bits(count);
+        if !self.silent {
+            self.source
+                .flush_escapes(self.base_byte, self.builder.ebsp_escapes_mut());
+        }
+        result
+    }
+
     #[inline]
     fn is_byte_aligned(&self) -> bool {
         self.source.is_byte_aligned()
@@ -338,6 +349,34 @@ impl<S: TracedBitSource> BitCursor for InspectBitReader<S> {
 
     fn bit_range(&mut self, field: FieldSpec, count: u32) -> WireCodecResult<()> {
         self.trace_bit_range(field, |s| s.skip_bits(count))
+    }
+
+    fn omitted_groups(
+        &mut self,
+        scope: impl ScopeTarget,
+        groups: BitGroupRange,
+        count: u32,
+    ) -> WireCodecResult<()> {
+        // A group implied by an earlier symbol owns no physical bits.
+        // Leave any escape at this boundary to the next actual read.
+        let span = if count == 0 {
+            BitSpan::empty(self.current_pos(), S::BIT_ORDER)
+        } else {
+            self.read_spanned(scope, BitCoding::Group, |s| s.skip_bits(count))?
+                .1
+        };
+        if !self.silent {
+            self.builder.push_node(
+                scope.scope_descriptor(),
+                None,
+                span,
+                BitCoding::Group,
+                groups.into(),
+                None,
+                NodeStatus::Ok,
+            );
+        }
+        Ok(())
     }
 
     fn u8_bits(&mut self, field: FieldSpec, count: u32) -> WireCodecResult<u8> {

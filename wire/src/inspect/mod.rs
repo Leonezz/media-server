@@ -22,9 +22,9 @@ use bytes::Bytes;
 
 pub use arithmetic::{ArithmeticTrace, SymbolScope};
 pub use bit_cursor::{
-    BitCursor, BitReadCursor, InspectBitReader, OwnedLsbBitReader, OwnedMsbBitReader,
-    OwnedRbspBitReader, RbspBitCursor, TracedBitSource, decode_rbsp, inspect_rbsp,
-    inspect_rbsp_prefix,
+    BitCursor, BitGroupRange, BitReadCursor, InspectBitReader, OwnedLsbBitReader,
+    OwnedMsbBitReader, OwnedRbspBitReader, RbspBitCursor, TracedBitSource, decode_rbsp,
+    inspect_rbsp, inspect_rbsp_prefix,
 };
 pub use byte_cursor::{ByteCursor, InspectByteReader, LengthPrefix};
 pub use options::{
@@ -1086,6 +1086,220 @@ mod tests {
     #[wire_scope(sub, doc = "Bounded subregion.")]
     #[wire_scope(bits, doc = "Nested bit fields.")]
     struct SubScopeTest;
+
+    #[test]
+    fn omitted_bit_groups_keep_logical_indices_and_exact_unaligned_spans() {
+        let start = 3;
+        for range in [start..start, start..2, 0..5] {
+            assert!(BitGroupRange::try_new(range, 4).is_err());
+        }
+        let page = BitGroupRange::try_new(1..4, 5).unwrap();
+        let f = SubScopeTest::F;
+        fn body(b: &mut impl BitCursor, page: BitGroupRange) -> Result<(u8, u8), WireCodecError> {
+            let f = SubScopeTest::F;
+            let first = b.u8_bits(f.field, 3)?;
+            b.omitted_groups(f.sub, page, 10)?;
+            Ok((first, b.u8_bits(f.field, 3)?))
+        }
+        let raw = Bytes::from_static(&[0xa1, 0x62]);
+        let mut plain = ByteReader::new(raw.clone());
+        let mut traced = InspectByteReader::new_root(SubScopeTest::SCHEMA.root, raw);
+        let expected = plain.msb_bits(f.bits, 2, |b| body(b, page)).unwrap();
+        let result = traced.msb_bits(f.bits, 2, |b| body(b, page));
+        let report = traced.finish(result);
+        assert_eq!(expected, (5, 2));
+        assert_eq!(report.parsed.unwrap(), expected);
+        let omitted = report.tree.omitted_ranges();
+        assert_eq!(omitted.len(), 1);
+        let group = omitted[0];
+        assert_eq!(group.display_name(), "sub[1..4]");
+        assert_eq!(group.span.start, BitPos::new(0, 3));
+        assert_eq!(group.span.end, BitPos::new(1, 5));
+        assert_eq!(group.span.effective_bits, 10);
+        assert_eq!(group.span.bit_order, BitOrder::Msb0);
+        for offset in 0..16 {
+            assert_eq!(
+                report
+                    .tree
+                    .node_at_bit(BitPos::new(offset / 8, (offset % 8) as u8))
+                    == BitHit::Node(group.id),
+                (3..13).contains(&offset)
+            );
+        }
+
+        let mut lsb = InspectByteReader::new_root(
+            SubScopeTest::SCHEMA.root,
+            Bytes::from_static(&[0xa1, 0x62]),
+        );
+        let result = lsb.lsb_fields::<2, _, _, _, _>(f.bits, |b| body(b, page));
+        let report = lsb.finish(result);
+        assert_eq!(report.parsed.unwrap(), (1, 3));
+        let group = report.tree.omitted_ranges()[0];
+        assert_eq!(group.span.bit_order, BitOrder::Lsb0);
+        assert_eq!(group.span.effective_bits, 10);
+    }
+
+    #[test]
+    fn omitted_bit_groups_can_be_implicit_and_never_hide_truncation() {
+        let f = SubScopeTest::F;
+        let raw = Bytes::from_static(&[0x81]);
+        fn body(b: &mut impl BitCursor) -> Result<(), WireCodecError> {
+            let f = SubScopeTest::F;
+            b.bits(f.field, 3)?;
+            b.omitted_groups(f.sub, BitGroupRange::try_new(0..1, 2)?, 0)?;
+            b.omitted_groups(f.sub, BitGroupRange::try_new(1..2, 2)?, 6)
+        }
+        let mut reader = InspectByteReader::new_root(SubScopeTest::SCHEMA.root, raw.clone());
+        let result = reader.msb_bits(f.bits, 1, body);
+        let report = reader.finish(result);
+        assert!(matches!(
+            report.parsed,
+            Err(WireCodecError::UnexpectedEof { .. })
+        ));
+        let omitted = report.tree.omitted_ranges();
+        assert_eq!(omitted.len(), 1);
+        assert_eq!(omitted[0].span.start, BitPos::new(0, 3));
+        assert_eq!(omitted[0].span.end, omitted[0].span.start);
+        let failure = report
+            .tree
+            .nodes
+            .iter()
+            .find(|n| n.status == NodeStatus::Truncated && n.span.start == BitPos::new(0, 3))
+            .unwrap();
+        assert_eq!(failure.span.end, BitPos::new(1, 0));
+        let mut plain = ByteReader::new(raw);
+        let err = plain.msb_bits(f.bits, 1, body);
+        assert!(matches!(err, Err(WireCodecError::UnexpectedEof { .. })));
+    }
+
+    #[test]
+    fn omitted_bit_groups_keep_rbsp_escape_evidence() {
+        let f = SubScopeTest::F;
+        let ebsp = [0, 0, 3, 1, 0x80];
+        let parse = |b: &mut InspectBitReader<OwnedRbspBitReader<&[u8]>>| {
+            b.bits(f.field, 13)?;
+            b.omitted_groups(f.sub, BitGroupRange::try_new(1..4, 5)?, 11)?;
+            b.u8_bits(f.field, 8)
+        };
+        let report = inspect_rbsp(SubScopeTest::SCHEMA.root, &ebsp, parse);
+        assert_eq!(decode_rbsp(&ebsp, parse).unwrap(), 0x80);
+        assert_eq!(report.parsed.unwrap(), 0x80);
+        let group = report.tree.omitted_ranges()[0];
+        assert_eq!(group.span.effective_bits, 11);
+        assert_eq!(group.span.start, BitPos::new(1, 5));
+        assert_eq!(group.span.end, BitPos::new(4, 0));
+        assert_eq!(report.tree.ebsp_escapes, [2]);
+        assert_eq!(
+            report.tree.node_at_bit(BitPos::new(2, 1)),
+            BitHit::EmulationPreventionByte {
+                byte: 2,
+                enclosing_node: Some(group.id)
+            }
+        );
+    }
+
+    #[test]
+    fn implicit_group_at_an_escape_boundary_does_not_claim_the_escape() {
+        use crate::bit_reader::BitRead;
+
+        let f = SubScopeTest::F;
+        let bytes = [0, 0, 3, 1];
+        let prefix = |b: &mut InspectBitReader<OwnedRbspBitReader<&[u8]>>| {
+            b.bits(f.field, 16)?;
+            b.omitted_groups(f.sub, BitGroupRange::try_new(0..1, 2)?, 0)?;
+            Ok::<_, WireCodecError>(b.current_pos())
+        };
+        let (report, mut tail) = inspect_rbsp_prefix(SubScopeTest::SCHEMA.root, &bytes, prefix);
+        let end = BitPos::new(2, 0);
+        assert_eq!(decode_rbsp(&bytes, prefix).unwrap(), end);
+        assert_eq!(report.parsed.unwrap(), end);
+        assert_eq!(report.tree.root().unwrap().span.end, end);
+        assert_eq!(
+            report.tree.omitted_ranges()[0].span,
+            BitSpan::empty(end, BitOrder::Msb0)
+        );
+        assert!(report.tree.ebsp_escapes.is_empty());
+        assert_eq!(tail.read_bits(8).unwrap(), 1);
+        let mut escapes = Vec::new();
+        tail.flush_escapes(0, &mut escapes);
+        assert_eq!(escapes, [2]);
+
+        let full = inspect_rbsp(SubScopeTest::SCHEMA.root, &bytes, |b| {
+            assert_eq!(prefix(b)?, end);
+            b.bits(f.field, 8)
+        });
+        assert_eq!(full.parsed.unwrap(), 1);
+        assert_eq!(full.tree.ebsp_escapes, [2]);
+        assert_eq!(
+            full.tree.nodes.last().unwrap().span.start,
+            BitPos::new(3, 0)
+        );
+    }
+
+    #[test]
+    fn long_bit_group_truncation_reports_the_whole_request_and_preserves_reader_semantics() {
+        use crate::bit_reader::{BitRead, LsbBitReader, MsbBitReader, RbspBitReader};
+
+        fn run(b: &mut impl BitCursor) -> Result<(), WireCodecError> {
+            let f = SubScopeTest::F;
+            b.bits(f.field, 3)?;
+            b.omitted_groups(f.sub, BitGroupRange::try_new(0..10, 10)?, 70)
+        }
+
+        fn check(error: WireCodecError) {
+            assert!(
+                matches!(
+                    error,
+                    WireCodecError::UnexpectedEof {
+                        needed: 70,
+                        remaining: 69,
+                        unit: "bits",
+                        ..
+                    }
+                ),
+                "{error:?}"
+            );
+        }
+
+        let data = [0xaa; 9];
+        fn flat(b: &mut impl BitCursor) {
+            check(run(b).unwrap_err());
+            assert!(b.has_bits(69));
+            b.skip_bits(69).unwrap();
+            assert!(!b.has_bits(1));
+        }
+        flat(&mut MsbBitReader::new(&data));
+        flat(&mut LsbBitReader::new(&data));
+        flat(&mut OwnedMsbBitReader::new(&data));
+        flat(&mut BitReadCursor::new(&mut OwnedLsbBitReader::new(&data)));
+
+        let f = SubScopeTest::F;
+        let mut reader =
+            InspectByteReader::new_root(SubScopeTest::SCHEMA.root, Bytes::copy_from_slice(&data));
+        let result = reader.msb_bits(f.bits, 9, |b| {
+            let err = run(b).unwrap_err();
+            assert_eq!(b.current_pos(), BitPos::new(0, 3));
+            Err::<(), _>(err)
+        });
+        let report = reader.finish(result);
+        check(report.parsed.unwrap_err());
+        let failed = report.tree.get(report.tree.diagnostics[0].node_id).unwrap();
+        assert_eq!(failed.status, NodeStatus::Truncated);
+        assert_eq!(failed.span.effective_bits, 69);
+        assert_eq!(failed.span.end, BitPos::new(9, 0));
+
+        let escaped = [0, 0, 3, 1, 2, 3, 4, 5, 6, 7];
+        let mut plain = RbspBitReader::new(&escaped);
+        check(run(&mut plain).unwrap_err());
+        assert!(!plain.has_bits(1));
+        let (report, tail) = inspect_rbsp_prefix(SubScopeTest::SCHEMA.root, &escaped, run);
+        check(report.parsed.unwrap_err());
+        assert_eq!(report.tree.ebsp_escapes, [2]);
+        assert_eq!(tail.logical_bits_read(), 72);
+        let failed = report.tree.get(report.tree.diagnostics[0].node_id).unwrap();
+        assert_eq!(failed.span.end, BitPos::new(10, 0));
+        assert_eq!(failed.span.effective_bits, 69);
+    }
 
     #[test]
     fn sub_bytes_and_bit_subscopes_keep_effective_bits_synced_on_failure_and_rbsp_escapes() {
