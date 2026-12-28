@@ -677,6 +677,97 @@ fn aac(ticks: u64) -> MediaFrame {
 }
 
 #[test]
+fn the_selected_clock_releases_the_last_vvc_picture_during_an_audio_tail() {
+    // VVenC 24 fps across the wrap, then enough 48 kHz AAC to exceed
+    // a 128-frame interleave queue. No further video AUD or EOB follows.
+    let units = access_units(B);
+    let layout = plan(&[(TOP, 5, 5), (BASE, 0, 3), (MID, 4, 4)]);
+    for (temporal, interval) in [
+        (Some(layout.clone()), 40_000_000),
+        (Some(layout), 0),
+        (None, 40_000_000),
+        (None, 0),
+    ] {
+        let layered = temporal.is_some();
+        let config = MpegTsMuxConfig {
+            base_timestamp_ticks: ORIGIN,
+            pcr_interval_ns: interval,
+            ..Default::default()
+        };
+        let mut mux = MpegTsMuxPlan::try_new(config, temporal).unwrap().muxer();
+        let mut out = BytesMut::new();
+        mux.push_frame(&announce(&units[0]), &mut out).unwrap();
+        mux.push_frame(&audio_config(), &mut out).unwrap();
+        let mut audio = 0;
+        for (i, unit) in units.iter().enumerate() {
+            let dts = i as u64 * 3750;
+            while audio * 1920 < dts {
+                mux.push_frame(&aac(audio * 1920), &mut out).unwrap();
+                audio += 1;
+            }
+            mux.push_frame(&video(unit, (POC[i] + 8) * 3750, dts), &mut out)
+                .unwrap();
+        }
+        let tail = out.len() / TS_PACKET_LEN;
+        for i in audio..149 {
+            mux.push_frame(&aac(i * 1920), &mut out).unwrap();
+        }
+        assert_eq!(check_clock(&out, VVENC_RATE, 2_700_000), 12);
+
+        let mut reader = MpegTsStreamDemuxEngine::new(MpegTsDemuxConfig {
+            strict_eof: true,
+            ..Default::default()
+        });
+        let mut video = Vec::new();
+        let mut audio = 0;
+        // Check every packet, including the pause window (62–72 and 83).
+        // The two PCR intervals cross the final deadlines in one or two steps.
+        let (packets, trailing) = out.as_chunks::<TS_PACKET_LEN>();
+        assert!(trailing.is_empty());
+        for (i, bytes) in packets.iter().enumerate() {
+            reader
+                .push_bytes_traced(bytes, |event| {
+                    if let DemuxTraceEvent::Frame(frame) = event {
+                        match frame.frame {
+                            MediaFrame::Video { .. } => video.push(*frame),
+                            MediaFrame::Audio { .. } => audio += 1,
+                            _ => {}
+                        }
+                    }
+                })
+                .unwrap();
+            if i + 1 < tail {
+                continue;
+            }
+            let clock = mpeg2_formats::signed_mod33_diff(reader.latest_pcr().unwrap().base, ORIGIN);
+            // On a single PID the last AUD already delimited picture 11.
+            let due = if clock >= 41_250 {
+                12
+            } else if layered && clock < 37_500 {
+                10
+            } else {
+                11
+            };
+            assert_eq!(video.len(), due, "packet {}", i + 1);
+            let pending = (due < 12).then(|| ticks_to_ns_u64(due as i128 * 3750).unwrap());
+            assert_eq!(reader.pending_vvc_dts_ns(), pending, "packet {}", i + 1);
+            assert_eq!(reader.pending_vvc_packet_seqs().count(), 12 - due);
+        }
+        assert_eq!((video.len(), audio), (12, 149));
+        assert_eq!(reader.total_buffered_bytes(), 0);
+        assert_eq!(reader.cc_discontinuities(), 0);
+        for (i, frame) in video.iter().enumerate() {
+            assert_eq!(frame.dts_ticks_rel, i as u64 * 3750);
+            assert_eq!(frame.pts_ticks_rel, (POC[i] + 8) * 3750);
+            assert_delivered_picture(picture(frame), &units[i]);
+        }
+        reader
+            .finish_eof_traced(|e| assert!(!matches!(e, DemuxTraceEvent::Frame(_))))
+            .unwrap();
+    }
+}
+
+#[test]
 fn single_and_multiple_pids_keep_one_clock_through_audio_psi_and_segments() {
     let units = access_units(B);
     let audio = audio_config();

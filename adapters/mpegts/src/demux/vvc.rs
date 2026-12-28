@@ -115,6 +115,12 @@ fn packet_ids(pes: &[BoundPes], slices: &[PacketSliceRef]) -> SmallVec<[u64; 8]>
 }
 
 impl Pending {
+    fn ends_at_declared_length(&self) -> bool {
+        self.pes
+            .last()
+            .is_some_and(|last| last.source.header.payload_len() == Some(last.source.pes_range.end))
+    }
+
     // At most the zero_byte, start code and one byte of the two-byte NAL
     // header can be undecided. Every earlier byte belongs to the current AU.
     fn possible_aud_start(&self) -> usize {
@@ -356,16 +362,24 @@ impl Elementary {
         self.pid
     }
 
-    fn head(&self) -> Option<i128> {
+    fn head(&self, pcr: Option<i128>) -> Option<i128> {
         if let Some(au) = self.ready.front() {
             return Some(au.dts());
         }
-        if self.pending.saw_aud
-            && let Time::Queued(dts) = self.pending.time
-        {
-            return Some(dts);
+        if !self.pending.saw_aud {
+            return None;
         }
-        None
+        match self.pending.time {
+            Time::Queued(dts) => Some(dts),
+            // Single PID: media time was already resolved at the AUD.
+            // Compare the wire timestamp around the selected PCR, never
+            // the relative nanoseconds (which may include preroll).
+            Time::Present { .. } => {
+                let h = &self.pending.pes[0].source.header;
+                Some(extend_near(h.dts.or(h.pts)?.get(), pcr?))
+            }
+            Time::Preroll | Time::Missing => None,
+        }
     }
 
     fn matches(previous: &PmtStream, next: &PmtStream) -> bool {
@@ -452,9 +466,7 @@ impl Elementary {
                     // or an optional EOB. Preserve their PES until known.
                     || (p.terminal.is_some_and(|(kind, end)| {
                         kind == VvcNaluType::EobNut || end == p.bytes.len()
-                    }) && p.pes.last().is_some_and(|last| {
-                        last.source.header.payload_len() == Some(last.source.pes_range.end)
-                    })))
+                    }) && p.ends_at_declared_length()))
     }
 
     // Return whether the first byte of a new AU now has a PES header.
@@ -531,8 +543,12 @@ impl DecodeOrder {
         let Some(reference) = self.committed.or(self.first) else {
             return i128::from(raw);
         };
-        reference + signed_mod33_diff(raw, reference.rem_euclid(MODULO_33) as u64)
+        extend_near(raw, reference)
     }
+}
+
+fn extend_near(raw: u64, reference: i128) -> i128 {
+    reference + signed_mod33_diff(raw, reference.rem_euclid(MODULO_33) as u64)
 }
 
 pub(super) struct VvcOutput<'a> {
@@ -682,6 +698,48 @@ impl VvcStream {
         self.elements.iter().fold(self.order.bytes, |sum, e| {
             sum.saturating_add(e.pending.bytes.len())
         })
+    }
+
+    pub(super) fn pending_dts_ns(
+        &self,
+        active_pes: &HashMap<u16, PesBuffer>,
+        clock: TsClockUnwrapper,
+    ) -> Option<u64> {
+        // A subset may precede the first base timestamp. Do not let the
+        // query select an epoch. At most one head per ordered PID matters.
+        clock.origin_ticks()?;
+        let mut earliest: Option<u64> = None;
+        for e in &self.elements {
+            let header = if let Some(au) = e.ready.front() {
+                &au.pes[0].source.header
+            } else if !e.pending.bytes.is_empty() {
+                match e.pending.time {
+                    // Only a single-PID program resolves time at begin().
+                    Time::Present { dts_ns, .. } => return Some(dts_ns),
+                    Time::Queued(_) => &e.pending.pes[0].source.header,
+                    Time::Missing | Time::Preroll => return None,
+                }
+            } else if let Some(pes) = active_pes.get(&e.pid().get()) {
+                // §2.4.3.7 timestamps the first AU starting in this PES,
+                // even when its payload has not arrived in full.
+                let PesState::Body { header, .. } = &pes.state else {
+                    return None;
+                };
+                if !stream_id::is_video(header.stream_id) {
+                    return None;
+                }
+                header
+            } else {
+                continue;
+            };
+            let mut projection = clock;
+            let Time::Present { dts_ns, .. } = Time::from_header(header, &mut projection).ok()?
+            else {
+                return None;
+            };
+            earliest = Some(earliest.map_or(dts_ns, |t| t.min(dts_ns)));
+        }
+        earliest
     }
 
     pub(super) fn pending_packet_seqs<'a>(
@@ -836,6 +894,7 @@ impl VvcStream {
         e.check_budget(au.bytes.len(), au.packet_seqs.len(), config)?;
         if self.elements.len() == 1 {
             self.emit(index, au, Proof::Ordered, out)?;
+            self.order.waiting_for_head = None;
         } else {
             if !matches!(au.time, Time::Queued(_)) {
                 return Err(e.unsupported("no timestamp for the start of this access unit"));
@@ -944,9 +1003,6 @@ impl VvcStream {
     }
 
     pub(super) fn advance_pcr(&mut self, pcr: Pcr, mut out: VvcOutput<'_>) -> Result<()> {
-        if self.elements.len() == 1 {
-            return Ok(());
-        }
         // A subsequent AUD can delimit a picture whose DTS has already
         // passed. Keep the extended bound until the clock source changes.
         let ticks = self.order.extend(pcr.base);
@@ -956,29 +1012,25 @@ impl VvcStream {
     }
 
     fn drain(&mut self, mode: Drain, out: &mut VvcOutput<'_>) -> Result<()> {
-        while self.order.packets != 0 {
-            let Some((dts, index)) = self
-                .elements
-                .iter()
-                .enumerate()
-                .filter_map(|(i, e)| e.head().map(|time| (time, i)))
-                .min()
-            else {
-                unreachable!("queued packet references imply a queued AU")
-            };
+        while let Some((dts, index)) = self
+            .elements
+            .iter()
+            .enumerate()
+            .filter_map(|(i, e)| e.head(self.order.pcr).map(|time| (time, i)))
+            .min()
+        {
             let selected = &self.elements[index];
             let pending = selected.ready.is_empty();
             let mut proof = if pending {
-                // A sublayer may disappear (§2.6.130 note 5). If it is
-                // blocking a later delimited picture, §2.23.3 forbids more
-                // data for this AU past its DTS except under low-delay HRD.
-                // Never interpret an unfinished PES or possible next AUD
-                // prefix as a final slice of the candidate picture.
+                // §§2.23.2–3 require all bytes at DTS even when no later
+                // picture has arrived. Probe the complete bounded payload
+                // first: low-delay HRD can still allow a late continuation.
                 let p = &selected.pending;
                 if !matches!(mode, Drain::Live)
                     || self.order.pcr.is_none_or(|ticks| ticks < dts)
                     || out.active_pes.contains_key(&selected.pid().get())
                     || !p.saw_vcl
+                    || !p.ends_at_declared_length()
                     || p.possible_aud_start() != p.bytes.len()
                 {
                     return Ok(());
@@ -993,7 +1045,7 @@ impl VvcStream {
                 }
                 // A confirmed AUD and its PES timestamp can bound the next
                 // AU without assuming that its final NAL is complete.
-                let head = if let Some(time) = e.head() {
+                let head = if let Some(time) = e.head(self.order.pcr) {
                     time
                 } else if !e.pending.bytes.is_empty() {
                     return Ok(());

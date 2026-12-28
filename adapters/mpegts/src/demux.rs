@@ -740,6 +740,20 @@ impl MpegTsStreamDemuxEngine {
             .flat_map(|stream| stream.pending_packet_seqs(&self.pes_buffers))
     }
 
+    /// Earliest buffered VVC decode timestamp on the current media timeline,
+    /// in nanoseconds. A parsed PES header can announce a deadline before the
+    /// picture is complete. Reading it does not commit a frame or advance time.
+    ///
+    /// Returns `None` if empty, the timeline is unknown, or any occupied PID
+    /// lacks a timed head (e.g. a split PES header). In the latter two cases
+    /// [`Self::pending_vvc_packet_seqs`] still yields source packets. This
+    /// describes received input only, not future arrivals on silent PIDs.
+    pub fn pending_vvc_dts_ns(&self) -> Option<u64> {
+        self.vvc
+            .as_ref()?
+            .pending_dts_ns(&self.pes_buffers, self.clock)
+    }
+
     pub fn total_buffered_bytes(&self) -> usize {
         let pes_bytes: usize = self.pes_buffers.values().map(PesBuffer::buffered_len).sum();
         let audio_bytes: usize = self.audio_states.values().map(|a| a.buf.len()).sum();

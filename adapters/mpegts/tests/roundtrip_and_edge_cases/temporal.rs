@@ -246,6 +246,8 @@ fn pending_packets_include_each_physical_pid_and_mixed_pes_until_ordered_deliver
     demux.push_bytes_traced(&raw, collect(&mut frames)).unwrap();
     demux.finish_segment_traced(collect(&mut frames)).unwrap();
     assert_eq!(demux.pending_vvc_packet_seqs().collect::<Vec<_>>(), [2, 3]);
+    assert_eq!(demux.pending_vvc_dts_ns(), None);
+    assert_eq!(demux.origin_ticks(), None);
     let split = raw.len();
     let root = send(PID, &mut 7, BASE, 0, &pictures[0]);
     raw.extend_from_slice(&root[..TS_PACKET_LEN]);
@@ -268,6 +270,7 @@ fn pending_packets_include_each_physical_pid_and_mixed_pes_until_ordered_deliver
         demux.total_buffered_bytes(),
         pictures[..3].iter().map(Vec::len).sum::<usize>()
     );
+    assert_eq!(demux.pending_vvc_dts_ns(), Some(0));
     assert_eq!(
         demux.pending_vvc_packet_seqs().collect::<Vec<_>>(),
         (2..(raw.len() / TS_PACKET_LEN) as u64).collect::<Vec<_>>()
@@ -288,6 +291,76 @@ fn pending_packets_include_each_physical_pid_and_mixed_pes_until_ordered_deliver
     assert_eq!(before.header_slices, after.header_slices);
     assert_eq!(before.pes_range.end, after.pes_range.start);
     assert_eq!(after.pes_range.len(), 2);
+}
+
+#[test]
+fn pending_dts_uses_the_first_timed_head_on_each_pid_without_committing_the_clock() {
+    let units = pictures();
+    let base = (1_u64 << 33) - STEP / 2;
+    let mut high = 0;
+    let mut raw = [
+        start(implicit_pair()),
+        send(HIGH, &mut high, base, 1, &units[1]),
+        send(HIGH, &mut high, base, 2, &units[2]),
+    ]
+    .concat();
+    let mut demux = MpegTsStreamDemuxEngine::new(Default::default());
+    let mut frames = vec![];
+    demux.push_bytes_traced(&raw, collect(&mut frames)).unwrap();
+    // A subset received first cannot establish the origin of the program.
+    assert_eq!(demux.pending_vvc_dts_ns(), None);
+    assert_eq!(demux.origin_ticks(), None);
+    demux.set_origin_ticks(i128::from(base));
+    let next = ticks_to_ns_u64(STEP.into()).unwrap();
+    assert_eq!(demux.pending_vvc_dts_ns(), Some(next));
+
+    let mut pes = PesHeader::with_timestamps(
+        stream_id::VIDEO_MIN,
+        units[0].len(),
+        Some(Timestamp33::new_masked(base + POC[0] * STEP)),
+        Some(Timestamp33::new_masked(base)),
+        false,
+    )
+    .unwrap()
+    .encode_to_bytes()
+    .unwrap()
+    .to_vec();
+    let body = pes.len() + VvcAnnexB::START_CODE_WITH_ZERO_BYTE_LEN;
+    pes.extend_from_slice(&units[0]);
+    let mut cc = 0;
+    for (start, part, expected) in [
+        (true, &pes[..4], None),
+        (false, &pes[4..body], Some(0)),
+        (false, &pes[body..], Some(0)),
+    ] {
+        let packet = packetize_bytes(pid(PID), &mut cc, start, None, part)
+            .unwrap()
+            .concat();
+        raw.extend(&packet);
+        demux
+            .push_bytes_traced(&packet, collect(&mut frames))
+            .unwrap();
+        assert_eq!(demux.pending_vvc_dts_ns(), expected);
+        assert_eq!(demux.origin_ticks(), Some(base.into()));
+        assert_eq!(demux.pending_vvc_dts_ns(), expected);
+        assert!(demux.pending_vvc_packet_seqs().next().is_some());
+        assert!(frames.is_empty());
+    }
+    for i in 0..3 {
+        let pending = demux.pending_vvc_dts_ns().unwrap();
+        let clock = clock_packet(PID, base + i * STEP);
+        raw.extend(&clock);
+        demux
+            .push_bytes_traced(&clock, collect(&mut frames))
+            .unwrap();
+        let df = frames.last().unwrap();
+        assert_eq!(df.dts_ticks_rel, i * STEP);
+        assert_eq!(df.frame.get_decode_timestamp_ns(), pending);
+        check_source(&raw, df, 0);
+    }
+    assert_eq!(demux.pending_vvc_dts_ns(), None);
+    assert_eq!(demux.pending_vvc_packet_seqs().next(), None);
+    assert_eq!(demux.total_buffered_bytes(), 0);
 }
 
 #[test]
@@ -689,6 +762,7 @@ fn low_delay_hrd_does_not_allow_a_pcr_to_stand_in_for_an_absent_head() {
             .push_bytes_traced(&clock_packet(PID, ticks), collect(&mut frames))
             .unwrap();
         assert!(frames.is_empty());
+        assert_eq!(demux.pending_vvc_dts_ns(), Some(0));
         assert_eq!(
             retained,
             demux.pending_vvc_packet_seqs().collect::<Vec<_>>()
@@ -709,6 +783,87 @@ fn low_delay_hrd_does_not_allow_a_pcr_to_stand_in_for_an_absent_head() {
     );
     assert!(unit_of(&frames[2].frame).follows(&idr.position()));
     check_source(&raw, &frames[1], 0);
+}
+
+#[test]
+fn a_lone_clock_candidate_still_needs_a_complete_timed_picture_and_a_deadline() {
+    let low_delay = timed_vtm_picture(30_000, &[0x80, 0x09, 0xc2]);
+    let idr = &VTM[..SECOND];
+    let annex_b = VvcAnnexB::decode_exact(idr).unwrap();
+    let slice = annex_b
+        .units()
+        .iter()
+        .find(|n| n.nal.header().nal_unit_type.is_vcl())
+        .unwrap();
+    let cut = slice.nal_range.start + codec_vvc::VvcNaluHeader::LEN;
+    for prefix in [tables(), start(implicit_pair())] {
+        for (data, expected) in [
+            (pes(PID, &mut 0, Some(BASE), None, &low_delay), Some(0)),
+            (pes(PID, &mut 0, None, None, idr), None),
+            (
+                encode_video_pes_packets(PID, &mut 0, BASE, None, idr),
+                Some(0),
+            ),
+            (pes(PID, &mut 0, Some(BASE), None, &idr[..cut]), Some(0)),
+        ] {
+            let mut demux = MpegTsStreamDemuxEngine::new(Default::default());
+            demux.set_origin_ticks(BASE.into());
+            let raw = [prefix.clone(), data].concat();
+            let mut frames = vec![];
+            demux.push_bytes_traced(&raw, collect(&mut frames)).unwrap();
+            let pending = demux.pending_vvc_packet_seqs().collect::<Vec<_>>();
+            let buffered = demux.total_buffered_bytes();
+            assert!(!pending.is_empty());
+            for stamp in [BASE, BASE + STEP] {
+                let pcr = clock_packet(PID, stamp);
+                demux.push_bytes_traced(&pcr, collect(&mut frames)).unwrap();
+                demux.finish_segment_traced(collect(&mut frames)).unwrap();
+                assert!(frames.is_empty());
+                assert_eq!(demux.pending_vvc_dts_ns(), expected);
+                assert_eq!(demux.total_buffered_bytes(), buffered);
+                assert_eq!(demux.pending_vvc_packet_seqs().collect::<Vec<_>>(), pending);
+            }
+            demux.reset_timeline();
+            assert_eq!(demux.pending_vvc_dts_ns(), None);
+            assert_eq!(demux.pending_vvc_packet_seqs().next(), None);
+        }
+    }
+}
+
+#[test]
+fn closing_an_unbounded_pes_at_pusi_does_not_discard_the_following_suffix() {
+    for prefix in [tables(), start(implicit_pair())] {
+        let mut cc = 0;
+        let mut raw = [
+            prefix,
+            encode_video_pes_packets(PID, &mut cc, BASE, None, &VTM[..SECOND]),
+            clock_packet(PID, BASE + 1),
+        ]
+        .concat();
+        let split = raw.len();
+        raw.extend(pes(PID, &mut cc, None, None, EOS));
+        let mut demux = MpegTsStreamDemuxEngine::new(Default::default());
+        let mut frames = vec![];
+        demux
+            .push_bytes_traced(&raw[..split], collect(&mut frames))
+            .unwrap();
+        assert!(frames.is_empty());
+        assert!(demux.pending_vvc_packet_seqs().next().is_some());
+        // The new PUSI first hands the previous, unbounded PES to the
+        // assembler. Its apparent end cannot consume the still unseen EOS.
+        demux
+            .push_bytes_traced(&raw[split..], collect(&mut frames))
+            .unwrap();
+        assert_eq!(frames.len(), 2);
+        assert_eq!(frames[1].vvc_source.as_ref().unwrap().pes.len(), 2);
+        assert_eq!(
+            gather(&raw, &frames[1].framed_slices),
+            [&VTM[..SECOND], EOS].concat()
+        );
+        check_source(&raw, &frames[1], 0);
+        demux.finish_eof_traced(collect(&mut frames)).unwrap();
+        assert_eq!(frames.len(), 2);
+    }
 }
 
 #[test]
@@ -767,6 +922,15 @@ fn clock_bound_survives_late_delimitation_but_not_a_pcr_pid_change() {
         let mut raw = [
             start(implicit_pair()),
             pes(PID, &mut cc, Some(BASE), None, &VTM[..SECOND]),
+            // The unresolved prefix keeps the first picture pending
+            // even after its deadline. Only the next PES proves an AUD.
+            pes(
+                PID,
+                &mut cc,
+                Some(BASE + STEP),
+                None,
+                &VTM[SECOND..SECOND + 2],
+            ),
             clock_packet(PID, BASE),
         ]
         .concat();
@@ -778,20 +942,14 @@ fn clock_bound_survives_late_delimitation_but_not_a_pcr_pid_change() {
                 &next.encode_to_bytes().unwrap(),
             ));
         }
-        raw.extend(pes(
-            PID,
-            &mut cc,
-            Some(BASE + STEP),
-            None,
-            &VTM[SECOND..THIRD],
-        ));
+        raw.extend(pes(PID, &mut cc, None, None, &VTM[SECOND + 2..THIRD]));
         let mut demux = MpegTsStreamDemuxEngine::new(Default::default());
         let mut frames = vec![];
         demux.push_bytes_traced(&raw, collect(&mut frames)).unwrap();
         if switch {
             assert!(frames.is_empty());
             demux
-                .push_bytes_traced(&clock_packet(MID, BASE + STEP), collect(&mut frames))
+                .push_bytes_traced(&clock_packet(MID, BASE + 1), collect(&mut frames))
                 .unwrap();
         }
         assert_eq!(frames.len(), 2);
@@ -1060,7 +1218,8 @@ fn invalid_replacement_does_not_retire_or_flush_the_previous_mapping() {
             None,
             &[body(&idr), EOB.to_vec()].concat(),
         ),
-        clock_packet(PID, BASE + 1),
+        // No clock proof yet. Only a valid replacement may end the mapping.
+        clock_packet(PID, BASE - 1),
     ]
     .concat();
     let mut demux = MpegTsStreamDemuxEngine::new(Default::default());
@@ -1441,7 +1600,7 @@ fn a_temporarily_absent_subset_cannot_stall_later_pictures_past_their_clock() {
                 .push_bytes_traced(chunk, collect(&mut frames))
                 .unwrap();
         }
-        assert!(videos(&frames).len() >= 11);
+        assert_eq!(videos(&frames).len(), if ahead { 11 } else { 12 });
         assert!(demux.pending_vvc_packet_seqs().count() <= 3);
         demux.finish_eof_traced(collect(&mut frames)).unwrap();
         let pics = videos(&frames);
@@ -1507,10 +1666,7 @@ fn vvenc_one_base_picture_then_only_subsets_drains_live_across_dts_wrap() {
                     .all(|s| s.low_delay_hrd_flag != Some(true)))
         );
     }
-    assert!(
-        before >= 12,
-        "only {before} events before EOF with {pending} source packets pending"
-    );
+    assert_eq!((before, pending), (13, 0));
 }
 
 #[test]
