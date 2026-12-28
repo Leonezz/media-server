@@ -4,8 +4,8 @@ use wire_codec::{BitCursor, WireSchema};
 
 use super::{Eac3StreamType, bitstream_id, mixing};
 use crate::{
-    Ac3Error,
-    config::{FULL_BAND_CHANNELS, SAMPLE_RATES, checked},
+    Ac3Error, Eac3ChannelMap,
+    config::{SAMPLE_RATES, checked},
 };
 
 const BLOCK_COUNTS: [u8; 4] = [1, 2, 3, 6];
@@ -174,7 +174,7 @@ pub struct EnhancedBitStreamInfo {
     pub compr2: Option<u8>,
     /// Bit mask assigning the channels in a dependent substream to speaker positions.
     #[wire(semantics = "Annex E.1.3.1.8", table = "Table E.1.4")]
-    pub chanmap: Option<u16>,
+    pub chanmap: Option<Eac3ChannelMap>,
     /// Identifies the audio service carried by the bitstream.
     #[wire(semantics = "4.4.2.2")]
     pub bsmod: Option<u8>,
@@ -211,7 +211,7 @@ impl EnhancedBitStreamInfo {
         self.acmod
     }
     pub fn channels(&self) -> u8 {
-        FULL_BAND_CHANNELS[self.acmod as usize] + u8::from(self.lfeon)
+        crate::channel::channel_count(self.acmod, self.lfeon)
     }
 
     pub(super) fn coding(b: &mut impl BitCursor) -> Result<Coding, Ac3Error> {
@@ -250,22 +250,9 @@ impl EnhancedBitStreamInfo {
             (None, None)
         };
         let chanmap = if kind == Eac3StreamType::Dependent && b.bit(f.chanmape)? {
-            let expected = FULL_BAND_CHANNELS[acmod as usize] + u8::from(lfeon);
-            Some(b.try_map_bits(f.chanmap, 16, |v| {
-                let map = v as u16;
-                // Table E.1.4. Lc/Rc, Lrs/Rrs, Lsd/Rsd, Lw/Rw, Vhl/Vhr
-                // and Lts/Rts each occupy one bit but identify two channels.
-                const PAIRS: u16 = 0x0674;
-                let actual = (map.count_ones() + (map & PAIRS).count_ones()) as u8;
-                if actual == expected {
-                    Ok(map)
-                } else {
-                    Err(Ac3Error::ChannelMap {
-                        map,
-                        actual,
-                        expected,
-                    })
-                }
+            let expected = crate::channel::channel_count(acmod, lfeon);
+            Some(b.try_map_bits(f.chanmap, u16::BITS, |v| {
+                Eac3ChannelMap::try_new(v as u16, expected)
             })?)
         } else {
             None

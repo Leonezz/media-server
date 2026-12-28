@@ -1,8 +1,5 @@
 use bytes::Bytes;
-use codec_ac3::{
-    Ac3Error, Eac3Frame,
-    decode::{Channel, Decoder},
-};
+use codec_ac3::{Ac3Error, Channel, Eac3Frame, decode::Decoder};
 use wire_codec::{BitWrite, SyntaxValue, WireDecode};
 
 use super::{ENHANCED, coverage, field};
