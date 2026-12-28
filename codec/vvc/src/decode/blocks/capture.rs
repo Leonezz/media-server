@@ -138,6 +138,44 @@ impl ChromaDeblocking {
     }
 }
 
+/// §6.4.4 limits every prior row to the current CTU column under WPP.
+/// The public leaf entry skips the backend's CTU prologue. Restrict
+/// sample availability through its visible plane widths, retaining the
+/// full strides and storage. The backend then performs §8.4.5.2.8–9
+/// substitution before filtering, and §8.4.5.2.14 counts only real
+/// neighbours for CCLM. Inter prediction and loop filters see full width.
+struct IntraColumn<'a> {
+    frame: &'a mut PictureBuffer,
+    widths: [usize; 3],
+}
+
+impl<'a> IntraColumn<'a> {
+    fn clip(frame: &'a mut PictureBuffer, right: u32) -> std::result::Result<Self, DecodeError> {
+        let right = right as usize;
+        let widths = [frame.luma.width, frame.cb.width, frame.cr.width];
+        // The row reader admits only 4:2:0. A WPP edge has a next CTU.
+        if right == 0
+            || !right.is_multiple_of(2)
+            || right >= widths[0]
+            || widths[1..] != [widths[0] / 2; 2]
+        {
+            return Err(DecodeError::InconsistentPicture);
+        }
+        [frame.luma.width, frame.cb.width, frame.cr.width] = [right, right / 2, right / 2];
+        Ok(Self { frame, widths })
+    }
+}
+
+impl Drop for IntraColumn<'_> {
+    fn drop(&mut self) {
+        [
+            self.frame.luma.width,
+            self.frame.cb.width,
+            self.frame.cr.width,
+        ] = self.widths;
+    }
+}
+
 /// One pass only. Any collection failure drops the complete observation
 /// while the walker still finishes every CU, slice and loop filter.
 pub(in crate::decode) struct Capture {
@@ -301,12 +339,22 @@ impl Capture {
                     None
                 };
                 let dispatch = projected.as_ref().map_or(&*info, |(view, _)| view);
-                if let Some(deblocking) = &mut self.deblocking {
-                    deblocking.reconstruct(walker, cu, dispatch, residual, frame)?;
+                let mut reconstruct = |frame: &mut PictureBuffer| {
+                    if let Some(deblocking) = &mut self.deblocking {
+                        deblocking.reconstruct(walker, cu, dispatch, residual, frame)
+                    } else {
+                        walker
+                            .reconstruct_leaf_cu(cu, dispatch, residual, frame)
+                            .map_err(backend)
+                    }
+                };
+                if wpp_edge && info.pred_mode == CuPredMode::Intra {
+                    let right = placement.map_or(0, |(_, tile)| tile.x)
+                        + (ctu.x_ctb + 1) * layout.ctb_size_y;
+                    let view = IntraColumn::clip(frame, right)?;
+                    reconstruct(view.frame)?;
                 } else {
-                    walker
-                        .reconstruct_leaf_cu(cu, dispatch, residual, frame)
-                        .map_err(backend)?;
+                    reconstruct(frame)?;
                 }
                 if let Some(sampler) = sampler.as_deref_mut() {
                     sampler.reconstruct(
@@ -639,6 +687,36 @@ pub(super) fn translations<R: Copy>(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn intra_column_hides_only_the_next_column_and_restores_the_view_on_error() {
+        let mut frame = PictureBuffer::yuv420_filled(160, 96, 0);
+        frame.luma.set(127, 63, 7).unwrap();
+        frame.cb.set(63, 31, 8).unwrap();
+        frame.cr.set(63, 31, 9).unwrap();
+        let rejected = |frame: &mut PictureBuffer| {
+            let view = IntraColumn::clip(frame, 128)?;
+            for (plane, x, y, value) in [
+                (&view.frame.luma, 127, 63, 7),
+                (&view.frame.cb, 63, 31, 8),
+                (&view.frame.cr, 63, 31, 9),
+            ] {
+                assert_eq!(plane.get(x, y), Some(value));
+                assert_eq!(plane.get(x + 1, y), None);
+            }
+            Err::<(), _>(DecodeError::Limit)
+        };
+        assert!(matches!(rejected(&mut frame), Err(DecodeError::Limit)));
+        for right in [0, 63, 160] {
+            assert!(matches!(
+                IntraColumn::clip(&mut frame, right),
+                Err(DecodeError::InconsistentPicture)
+            ));
+        }
+        for plane in [&frame.luma, &frame.cb, &frame.cr] {
+            assert_eq!(plane.width, plane.stride);
+        }
+    }
 
     #[test]
     fn chroma_deblocking_checks_both_sides_on_the_component_grid() {

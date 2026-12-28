@@ -1078,6 +1078,7 @@ fn row_failure_points_at_the_subset_and_invalidates_the_prediction_chain() {
         (WPP_IMPLICIT, 1473, 1, 2, 22, 0),   // padding after third subset
         (WPP_IMPLICIT, 1474, 128, 3, 29, 1), // invalid final offset register
         (WPP_IMPLICIT, 1476, 1, 3, 29, 1),   // rbsp_trailing_bits()
+        (WPP_INTRA_CCLM, 1505, 1, 1, 14, 1), // after the top-only CCLM CU
         (WPP_DENSE, 1691, 1, 0, 0, 0),       // CTU row ends before tile
         (WPP_DENSE, 1944, 1, 1, 505, 1),     // bottom of first tile
         (SAO_WIDE, 1403, 1, 0, 0, 1),        // row 1, same subset as row 0
@@ -1106,7 +1107,7 @@ fn row_failure_points_at_the_subset_and_invalidates_the_prediction_chain() {
                 1403 => Some("end_of_slice_one_bit"),
                 1458 => Some("byte_alignment_bit_equal_to_one"),
                 1466 | 1473 | 4773 | 4788 => Some("byte_alignment_bit_equal_to_zero"),
-                1476 => Some("rbsp_alignment_zero_bit"),
+                1476 | 1505 => Some("rbsp_alignment_zero_bit"),
                 _ => None,
             } {
                 let error = source.downcast_ref::<DecodeError>().unwrap();
@@ -1543,27 +1544,76 @@ fn wavefront_b_uses_the_signalled_collocated_list_for_both_directions() {
     }
 }
 
+// VTM 24.0, 96x96, CTUSize=64, WaveFrontSynchro=1, SAO=1.
+// The angular P and CCLM B vectors extend a patch diagonally to x=64.
+// In the CCLM vector the patch's Cb/Cr follow the luma gradient with
+// opposite slopes. D_BLOCK_STATISTICS_ALL reports MDLM_T (69).
+const WPP_INTRA_CCLM: &[u8] = include_bytes!("../vtm-rpr-wpp-intra-cclm.vvc");
+
 #[test]
-fn unverified_wavefront_prediction_never_commits_to_the_dpb() {
-    let frames = assemble(include_bytes!("../vtm-rpr-wpp-intra.vvc"));
-    let mut order = super::VvcOutputOrder::default();
-    let mut support = super::DecodeSupport::default();
-    for au in &frames[..2] {
-        // The restriction depends on a decoded CU.
-        let batch = order.observe(au, ()).unwrap();
-        support.advance(au, &batch).unwrap();
-    }
-    for mut decoder in [Decoder::default(), Decoder::with_block_maps(BUDGET)] {
-        decoder.decode(&frames[0]).unwrap().unwrap();
-        assert!(matches!(
-            decoder.decode(&frames[1]),
-            Err(DecodeError::Unsupported("WPP above-right intra samples"))
-        ));
-        assert!(matches!(
-            decoder.decode(&frames[2]),
-            Err(DecodeError::MissingReference)
-        ));
-        decoder.decode(&frames[0]).unwrap().unwrap();
+fn wavefront_intra_limits_reference_samples_before_substitution_and_cclm() {
+    // Without the limit, the last two streams differ from DecoderApp
+    // in [563, 156, 152] and [339, 148, 163] Y/Cb/Cr samples on POC 1.
+    let dense = &include_bytes!("../vtm-rpr-wpp-intra.vvc")[..];
+    for (stream, offset, (x, width, height, mode), trace, pixels) in [
+        (
+            dense,
+            763,
+            (24, 4, 4, 21),
+            "0b0a4221593421228c44e37d15bd70d5aee0e6b12fc26bf262a466ef82d95bb4",
+            [
+                "f35ad5fbc2a656d0e06f49f45674c7d85b0a2008ef7d083e1a4ece5b1312381f",
+                "58b3d62a81fc534e6f6b10b8f783a7dced189925f5d9de85fa027c3943104d82",
+                "c7a1733b641e410f510a3775561e62d599b2ac365efc3fffe8cb9ddae86f06da",
+            ],
+        ),
+        (
+            &include_bytes!("../vtm-rpr-wpp-intra-angular.vvc")[..],
+            4,
+            (32, 32, 32, 66),
+            "ecc6d7d1184e7a6f4a011766a3d7b3658cf8d60ff6f305ac377bc787410208b9",
+            [
+                "c1a70fe12c19fc10e9e43af7a8ec0ba6c671cad4806e0cbe6d2b50e631585171",
+                "5aba457e2ae4934bd8b9c0b5cdf879d84360116080f6446d6b5e4f05bfc4f20c",
+                "f50fcbaed3cf2cdbc81cfd0af17efa3dfd899ac2e70a679109f11f1def05d16c",
+            ],
+        ),
+        (
+            WPP_INTRA_CCLM,
+            13,
+            (48, 16, 8, 60),
+            "1ddae5bc52317c936fb50705d088fabfd31e8e6970953ac2a423666b35a57f5a",
+            [
+                "ed754d9f4917675bc69641c6c407d375225865bafa23fc0d64d4f0467a2755d8",
+                "0a0804a6780e5eef3ddca40c4535d9a09f86a991a3bd188d6982b361f14bbe72",
+                "3d24a0c83f02c92c286ca4ee9be866484e5b197e8547943e5524d3ede30e1737",
+            ],
+        ),
+    ] {
+        let pictures = check_rows(stream, &[offset], trace, pixels);
+        let unit = pictures[1].block_map().unwrap().at(x, 64).unwrap();
+        assert_eq!(
+            unit.rect,
+            Rect {
+                x,
+                y: 64,
+                width,
+                height
+            }
+        );
+        assert_eq!(unit.mode, Mode::Intra);
+        assert_eq!(unit.intra_mode, Some(mode));
+        assert_eq!(unit.motion, InterMotion::NotInter);
+        let next = pictures[2].block_map().unwrap().at(48, 64).unwrap();
+        if stream == dense {
+            assert_eq!(next.intra_mode, Some(19));
+        } else {
+            let mv = coded(0, 1, 0, 0);
+            assert_eq!(
+                next.motion,
+                InterMotion::Translational([Some(mv), (stream == WPP_INTRA_CCLM).then_some(mv)])
+            );
+        }
     }
 }
 

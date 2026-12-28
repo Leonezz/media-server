@@ -91,8 +91,12 @@ impl Sampler<'_> {
         if walker.slice_header().sh_slice_type == SliceType::I {
             return Err(DecodeError::Unsupported("WPP row prediction"));
         }
-        if info.pred_mode != CuPredMode::Inter {
-            return Err(DecodeError::Unsupported("WPP above-right intra samples"));
+        match info.pred_mode {
+            CuPredMode::Intra => return Ok(None),
+            CuPredMode::Inter => {}
+            CuPredMode::Ibc | CuPredMode::Plt => {
+                return Err(DecodeError::Unsupported("WPP prediction mode"));
+            }
         }
         let size = walker.layout().ctb_size_y;
         if !info.y0.is_multiple_of(size) || !(info.x0 + info.cb_width).is_multiple_of(size) {
