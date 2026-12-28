@@ -3,7 +3,7 @@ use std::{borrow::Cow, ops::Range};
 
 use crate::{
     ChannelAssignment, FlacError, Residual, SampleField,
-    samples::{Recorder, capture},
+    samples::{SampleSink, capture},
 };
 use wire_codec::{BitCursor, FieldSpec, InspectLabel, WireSchema};
 
@@ -158,16 +158,20 @@ pub struct Subframe {
     bits: Range<usize>,
 }
 
-fn literals(
+fn literals<S: SampleSink>(
     b: &mut impl BitCursor,
     group: wire_codec::ScopeSpec,
     field: FieldSpec,
     count: u16,
     width: u8,
     kind: SampleField,
-    recorder: Option<&mut Recorder>,
-) -> Result<Vec<i64>, FlacError> {
-    let mut out = (Vec::with_capacity(count.into()), recorder);
+    recorder: S,
+) -> Result<(Vec<i64>, S), FlacError> {
+    // A truncated frame can declare a maximum block with no literals.
+    // The checked wasted-bit count leaves at least one coded bit.
+    let bits = usize::from(width);
+    let available = b.available_bits_up_to(usize::from(count) * bits);
+    let mut out = (Vec::with_capacity(available / bits), recorder);
     b.table_rows(
         group,
         0..u32::from(count),
@@ -175,7 +179,7 @@ fn literals(
         |b, _, (values, recorder)| {
             let value = capture(
                 b,
-                recorder.as_deref_mut(),
+                recorder,
                 1,
                 |b| b.signed_bits(field, width.into()),
                 |_| Some(kind),
@@ -184,7 +188,7 @@ fn literals(
             Ok::<_, FlacError>(())
         },
     )?;
-    Ok(out.0)
+    Ok(out)
 }
 
 impl Subframe {
@@ -203,7 +207,7 @@ impl Subframe {
         block: u16,
         precision: u8,
         frame_bits: usize,
-        mut recorder: Option<&mut Recorder>,
+        mut recorder: impl SampleSink,
     ) -> Result<Self, FlacError> {
         let f = Self::F;
         let start = frame_bits - b.available_bits_up_to(frame_bits);
@@ -233,31 +237,34 @@ impl Subframe {
         let samples = match kind {
             Kind::Constant => Samples::Constant(capture(
                 b,
-                recorder,
+                &mut recorder,
                 block,
                 |b| b.signed_bits(f.samples, width.into()),
                 |_| Some(SampleField::Constant),
             )?),
-            Kind::Verbatim => Samples::Verbatim(literals(
-                b,
-                f.sample,
-                f.samples,
-                block,
-                width,
-                SampleField::Verbatim,
-                recorder,
-            )?),
+            Kind::Verbatim => Samples::Verbatim(
+                literals(
+                    b,
+                    f.sample,
+                    f.samples,
+                    block,
+                    width,
+                    SampleField::Verbatim,
+                    recorder,
+                )?
+                .0,
+            ),
             Kind::Fixed(order) | Kind::Lpc(order) => {
                 let data = b.scope(f.samples, |b| {
                     let p = Prediction::F;
-                    let warm_up = literals(
+                    let (warm_up, recorder) = literals(
                         b,
                         p.sample,
                         p.warm_up,
                         order.into(),
                         width,
                         SampleField::WarmUp,
-                        recorder.as_deref_mut(),
+                        recorder,
                     )?;
                     let linear = matches!(kind, Kind::Lpc(_))
                         .then(|| b.scope(p.linear, |b| LinearPrediction::read(b, order)))

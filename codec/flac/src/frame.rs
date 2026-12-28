@@ -1,7 +1,7 @@
 //! A single FLAC frame in a caller-established byte range. The checksum
 //! covers the actual encoded frame, including any subframe alignment bits.
 use crate::{
-    FlacError, FrameBoundary, FrameHeader, SampleCode, StreamInfo, Subframe, samples::Recorder,
+    FlacError, FrameBoundary, FrameHeader, SampleIndex, StreamInfo, Subframe, samples::Recorder,
 };
 use bytes::{Buf, Bytes};
 use std::{fmt, ops::Range};
@@ -89,7 +89,7 @@ impl Frame {
     pub(crate) fn read<C: ByteCursor>(
         c: &mut C,
         info: &StreamInfo,
-        mut channels: Option<&mut Vec<Vec<SampleCode>>>,
+        mut index: Option<&mut SampleIndex>,
     ) -> Result<Self, FlacError> {
         let f = Self::F;
         let start = c.current_byte_offset();
@@ -109,16 +109,16 @@ impl Frame {
             let crc = c.msb_bits(f.body, c.remaining(), |b| {
                 for channel in 0..assignment.channels() {
                     let width = assignment.channel_bits(channel, precision);
-                    let mut recorder = channels
-                        .as_ref()
-                        .map(|_| Recorder::new(len * 8, header.block_size()));
                     let subframe = b.scope_indexed(f.subframes, channel.into(), |b| {
-                        Subframe::read(b, header.block_size(), width, len * 8, recorder.as_mut())
+                        let block = header.block_size();
+                        let Some(index) = index.as_deref_mut() else {
+                            return Subframe::read(b, block, width, len * 8, ());
+                        };
+                        let mut recorder = Recorder::new(len * 8);
+                        let value = Subframe::read(b, block, width, len * 8, Some(&mut recorder))?;
+                        index.push(recorder, block);
+                        Ok(value)
                     })?;
-                    if let (Some(channels), Some(recorder)) = (&mut channels, recorder) {
-                        debug_assert_eq!(recorder.codes.len(), usize::from(header.block_size()));
-                        channels.push(recorder.codes);
-                    }
                     subframes.push(subframe);
                 }
                 while !b.is_byte_aligned() {

@@ -44,11 +44,13 @@ const D3_LPC: &[u8] = &[
 fn check_codes(indexed: &IndexedFrame, tree: &SyntaxTree) {
     let block = usize::from(indexed.frame().header().block_size());
     let subframes = indexed.frame().subframes();
-    assert!(indexed.channel(subframes.len()).is_none());
+    assert!(indexed.index().codes(subframes.len()).is_none());
     for (channel, sub) in subframes.iter().enumerate() {
-        let codes = indexed.channel(channel).unwrap();
-        assert_eq!(codes.len(), block);
-        for (i, code) in codes.iter().enumerate() {
+        let index = indexed.index();
+        assert!(index.sample(channel, block).is_none());
+        assert!(index.sample(channel, usize::MAX).is_none());
+        for i in 0..block {
+            let code = index.sample(channel, i).unwrap();
             let (kind, suffix) = match sub.samples() {
                 Samples::Constant(_) => (SampleField::Constant, "samples".to_string()),
                 Samples::Verbatim(_) => (SampleField::Verbatim, format!("sample[{i}].samples")),
@@ -71,9 +73,9 @@ fn check_codes(indexed: &IndexedFrame, tree: &SyntaxTree) {
             };
             let path = format!("subframes[{channel}].{suffix}");
             let node = tree.find_by_path(&path).unwrap_or_else(|| panic!("{path}"));
-            assert_eq!(kind, code.field, "{path}");
+            assert_eq!(kind, code.field(), "{path}");
             assert_eq!(
-                code.bits,
+                code.bit_range(),
                 node.span.start.to_wire_bits() as u32..node.span.end.to_wire_bits() as u32,
                 "{path}"
             );
@@ -202,7 +204,7 @@ fn fixed_side_right_and_short_tail_have_contiguous_sample_ranges() {
     assert_eq!(first.span.end, BitPos::new(13, 2));
     let info = StreamInfo::decode_exact(D2_INFO).unwrap();
     let indexed = IndexedFrame::decode_with_exact(D2_FIXED, &info).unwrap();
-    assert_eq!(indexed.channel(0).unwrap()[1].bits, 91..106);
+    assert_eq!(indexed.index().sample(0, 1).unwrap().bit_range(), 91..106);
     assert_eq!(tree.node_at_bit(BitPos::new(12, 0)), BitHit::Node(first.id));
     let (tail, _) = check_frame(D2_INFO, D2_LAST);
     assert_eq!(tail.sample_range(FrameBoundary::Last).unwrap(), 16..19);
@@ -415,6 +417,173 @@ fn footer_padding_and_checksum_are_distinct_failures() {
 }
 
 #[test]
+fn verbatim_middle_page_and_prefixed_reader_keep_frame_relative_codes() {
+    use wire_codec::{InspectOptions, TableSelection};
+    let info = StreamInfo::decode_exact(D3_INFO).unwrap();
+    let mut fields = vec![(8, 2)];
+    fields.extend((0..240).map(|n| (8, n)));
+    let raw = mono(240, &fields);
+    let mut reader = ByteReader::new(Bytes::from([&[9; 13][..], &raw].concat()));
+    reader.advance(13).unwrap();
+    let indexed = IndexedFrame::decode_with(&mut reader, &info).unwrap();
+    assert!(reader.into_inner().is_empty());
+    assert_eq!(
+        indexed,
+        IndexedFrame::decode_with_exact(raw.clone(), &info).unwrap()
+    );
+    let options =
+        InspectOptions::default().with_table_selection(TableSelection::containing_byte(128, 8));
+    let report = IndexedFrame::inspect_bytes_with_options(raw, &info, options);
+    assert_eq!(report.parsed.unwrap(), indexed);
+    assert_eq!(report.tree.omitted_ranges().len(), 2);
+    for i in 0..240 {
+        let code = indexed.index().sample(0, i).unwrap();
+        let start = (8 + i as u32) * 8;
+        assert_eq!(code.field(), SampleField::Verbatim);
+        assert_eq!(code.bit_range(), start..start + 8);
+        assert_eq!(
+            report
+                .tree
+                .find_by_path(&format!("sample[{i}].samples"))
+                .is_some(),
+            (120..128).contains(&i)
+        );
+    }
+}
+
+#[test]
+fn first_zero_width_partition_starts_after_the_predictor_warm_up() {
+    let raw = mono(
+        8,
+        &[
+            (8, 0x14),
+            (8, 5),
+            (8, 6),
+            (2, 0),
+            (4, 1),
+            (4, 15),
+            (5, 0),
+            (4, 15),
+            (5, 0),
+        ],
+    );
+    let (frame, _) = check_frame(D3_INFO, &raw);
+    let indexed = IndexedFrame::decode_with_exact(raw, frame.stream_info()).unwrap();
+    let rows = indexed.index().codes(0).unwrap();
+    assert_eq!(
+        rows.iter().map(|r| r.end_sample()).collect::<Vec<_>>(),
+        [1, 2, 4, 8]
+    );
+    assert_eq!(rows[0].field(), SampleField::WarmUp);
+    assert_eq!(rows[1].field(), SampleField::WarmUp);
+    assert_eq!(
+        rows[2].field(),
+        SampleField::Residual(ResidualCoding::Raw(0))
+    );
+    assert_eq!(rows[2].bit_range(), 90..95);
+    assert_eq!(rows[3].bit_range(), 99..104);
+}
+
+#[test]
+fn truncated_large_blocks_stop_at_the_first_missing_field_with_and_without_an_index() {
+    use wire_codec::crc::crc8_07;
+    let info = StreamInfo::decode_exact(D3_INFO).unwrap();
+    for (size, body) in [
+        (u16::MAX, &[0x02][..]),       // Verbatim, no literal
+        (u16::MAX, &[0x10, 0x00][..]), // Fixed(0), one truncated partition
+        (32_768, &[0x10, 0x3c][..]),   // 32,768 partitions
+        (32_768, &[0x10, 0x7c][..]),   // Rice5
+    ] {
+        let mut raw = vec![0xff, 0xf8, 0x78, 0x02, 0];
+        raw.extend_from_slice(&(size - 1).to_be_bytes());
+        raw.push(crc8_07(0, &raw));
+        raw.extend_from_slice(body);
+        let input = Bytes::from(raw);
+        let mut plain = ByteReader::new(input.clone());
+        let mut indexed = ByteReader::new(input.clone());
+        let error = Frame::decode_with(&mut plain, &info).unwrap_err();
+        let indexed_error = IndexedFrame::decode_with(&mut indexed, &info).unwrap_err();
+        assert!(matches!(
+            error,
+            FlacError::Wire(WireCodecError::UnexpectedEof { .. })
+        ));
+        assert_eq!(indexed_error.to_string(), error.to_string());
+        let (report, rest) = Frame::inspect_prefix_with(input.clone(), &info);
+        let (indexed_report, indexed_rest) = IndexedFrame::inspect_prefix_with(input, &info);
+        assert_eq!(plain.into_inner(), rest);
+        assert_eq!(indexed.into_inner(), rest);
+        assert_eq!(indexed_rest, rest);
+        assert_eq!(report.parsed.unwrap_err().to_string(), error.to_string());
+        assert_eq!(
+            indexed_report.parsed.unwrap_err().to_string(),
+            error.to_string()
+        );
+        assert_eq!(indexed_report.tree.nodes, report.tree.nodes);
+        assert_eq!(indexed_report.tree.diagnostics, report.tree.diagnostics);
+        assert!(
+            report
+                .tree
+                .nodes
+                .iter()
+                .any(|n| n.status == NodeStatus::Truncated)
+        );
+    }
+}
+
+#[test]
+fn shared_fields_have_one_run_per_channel_even_at_the_maximum_block_size() {
+    let info = StreamInfo::decode_exact(D3_INFO).unwrap();
+    let cases = [
+        (
+            [(8, 0), (8, 0x80)].as_slice(),
+            SampleField::Constant,
+            8usize,
+        ),
+        (
+            &[(8, 0x10), (2, 0), (4, 0), (4, 15), (5, 0)],
+            SampleField::Residual(ResidualCoding::Raw(0)),
+            5,
+        ),
+    ];
+    for (fields, field, bits) in cases {
+        let raw = synthetic_block(
+            vec![0xff, 0xf8, 0x78, 0x72, 0, 0xff, 0xfe],
+            &fields.repeat(8),
+        );
+        let indexed = IndexedFrame::decode_with_exact(raw.clone(), &info).unwrap();
+        let report = IndexedFrame::inspect_bytes_with(raw.clone(), &info);
+        assert_eq!(report.parsed.unwrap(), indexed);
+        let (frame, index) = indexed.into_parts();
+        assert_eq!(frame.header().block_size(), u16::MAX);
+        let mut previous_end = 0;
+        for channel in 0..8 {
+            let row = index.sample(channel, 0).unwrap();
+            assert_eq!(index.codes(channel).unwrap(), &[row]);
+            assert_eq!(row.end_sample(), u16::MAX);
+            assert_eq!(row.field(), field);
+            assert_eq!(row.bit_range().len(), bits);
+            assert!(row.bit_range().start > previous_end);
+            previous_end = row.bit_range().end;
+            assert_eq!(index.sample(channel, 65_534), Some(row));
+            assert!(index.sample(channel, 65_535).is_none());
+        }
+        assert!(index.sample(8, 0).is_none());
+        // A tiny prefix declaring the same block never yields a usable index.
+        for n in 0..=9 {
+            let prefix = raw.slice(..n);
+            let (plain, tail) = Frame::inspect_prefix_with(prefix.clone(), &info);
+            let (indexed, rest) = IndexedFrame::inspect_prefix_with(prefix, &info);
+            assert_eq!(rest, tail);
+            assert_eq!(
+                indexed.parsed.unwrap_err().to_string(),
+                plain.parsed.unwrap_err().to_string()
+            );
+            assert_eq!(indexed.tree.nodes, plain.tree.nodes);
+        }
+    }
+}
+
+#[test]
 fn folding_partitions_preserves_all_channels_without_nested_allocations() {
     use wire_codec::{
         BitWrite, InspectOptions, MsbBitWriter, TableSelection,
@@ -462,9 +631,9 @@ fn folding_partitions_preserves_all_channels_without_nested_allocations() {
     let indexed = IndexedFrame::decode_with_exact(raw.clone(), &info).unwrap();
     let report = IndexedFrame::inspect_bytes_with_options(raw.clone(), &info, options.clone());
     assert_eq!(report.parsed.unwrap(), indexed);
-    let last = &indexed.channel(7).unwrap()[16383];
-    assert_eq!(last.field, SampleField::Residual(ResidualCoding::Rice(0)));
-    assert_eq!(last.bits.len(), 1);
+    let last = indexed.index().sample(7, 16_383).unwrap();
+    assert_eq!(last.field(), SampleField::Residual(ResidualCoding::Rice(0)));
+    assert_eq!(last.bit_range().len(), 1);
     let mut corrupt = raw.to_vec();
     *corrupt.last_mut().unwrap() ^= 1;
     let failure = IndexedFrame::inspect_bytes_with(Bytes::from(corrupt), &info);
@@ -522,7 +691,13 @@ fn nested_pages_keep_the_consumed_prefix_of_a_failing_partition() {
             if let Some(offset) = byte {
                 options = options.with_table_selection(TableSelection::containing_byte(offset, 8));
             }
+            let (indexed, indexed_rest) =
+                IndexedFrame::inspect_prefix_with_options(input.clone(), &info, options.clone());
             let (report, rest) = Frame::inspect_prefix_with_options(input.clone(), &info, options);
+            assert_eq!(indexed_rest, tail);
+            assert_eq!(indexed.parsed.unwrap_err().to_string(), error.to_string());
+            assert_eq!(indexed.tree.nodes, report.tree.nodes);
+            assert_eq!(indexed.tree.diagnostics, report.tree.diagnostics);
             assert_eq!(rest, tail);
             assert_eq!(report.parsed.unwrap_err().to_string(), error.to_string());
             let tree = report.tree;

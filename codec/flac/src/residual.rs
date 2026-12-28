@@ -2,7 +2,7 @@
 //! width zero represents a run of zeroes with no sample bits on the wire.
 use crate::{
     FlacError, ResidualMethod, SampleField,
-    samples::{Recorder, capture},
+    samples::{SampleSink, capture},
 };
 use wire_codec::{BitCursor, WireSchema};
 
@@ -21,6 +21,15 @@ pub enum ResidualCoding {
     Raw(u8),
 }
 
+impl ResidualMethod {
+    fn parameter_bits(self) -> u32 {
+        match self {
+            Self::Rice4 => 4,
+            Self::Rice5 => 5,
+        }
+    }
+}
+
 impl Partition {
     pub const fn coding(self) -> ResidualCoding {
         match self.raw_width {
@@ -32,12 +41,9 @@ impl Partition {
         b: &mut impl BitCursor,
         method: ResidualMethod,
         count: u16,
-        recorder: Option<&mut Recorder>,
+        recorder: &mut impl SampleSink,
     ) -> Result<Self, FlacError> {
-        let width = match method {
-            ResidualMethod::Rice4 => 4,
-            ResidualMethod::Rice5 => 5,
-        };
+        let width = method.parameter_bits();
         let parameter = b.u8_bits(Self::F.parameter, width)?;
         let escape = (1 << width) - 1;
         let raw_width = (parameter == escape)
@@ -85,7 +91,7 @@ impl Residual {
         b: &mut impl BitCursor,
         block: u16,
         order: u8,
-        recorder: Option<&mut Recorder>,
+        recorder: impl SampleSink,
     ) -> Result<Self, FlacError> {
         let f = Self::F;
         let method = b.try_map_bits(f.method, 2, |v| ResidualMethod::try_from(v as u8))?;
@@ -100,13 +106,17 @@ impl Residual {
             }
             Ok(count)
         })?;
-        // The validated block bounds the aggregate, even for zero-width
-        // escapes or the largest encodable partition order.
+        // Reserve only for headers and non-empty codes that can fit.
+        // A zero-width escape can expand beyond this estimate, but only
+        // after reading its width. The validated block bounds that growth.
         let size = block / count;
+        let width = method.parameter_bits() as usize;
+        let headers = usize::from(count) * width;
+        let available = b.available_bits_up_to(headers + usize::from(block - u16::from(order)));
         let mut columns = (
-            Vec::with_capacity(usize::from(count)),
+            Vec::with_capacity(available.min(headers) / width),
             (
-                Vec::with_capacity(usize::from(block - u16::from(order))),
+                Vec::with_capacity(available.saturating_sub(headers)),
                 recorder,
             ),
         );
@@ -118,7 +128,7 @@ impl Residual {
                 let part = index as u16;
                 let start = (part * size).max(u16::from(order));
                 let end = (part + 1) * size;
-                let partition = Partition::read(b, method, end - start, samples.1.as_deref_mut())?;
+                let partition = Partition::read(b, method, end - start, &mut samples.1)?;
                 let coding = partition.coding();
                 if coding == ResidualCoding::Raw(0) {
                     samples
@@ -132,7 +142,7 @@ impl Residual {
                         |b, _, (values, recorder)| {
                             let value = capture(
                                 b,
-                                recorder.as_deref_mut(),
+                                recorder,
                                 1,
                                 |b| match coding {
                                     ResidualCoding::Raw(width) => {

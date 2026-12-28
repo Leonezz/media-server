@@ -459,6 +459,11 @@ impl<'a> BitRead for LsbBitReader<'a> {
     fn has_bits(&self, count: usize) -> bool {
         self.remaining_bits() >= count
     }
+
+    #[inline]
+    fn available_bits_up_to(&self, limit: usize) -> usize {
+        self.remaining_bits().min(limit)
+    }
 }
 
 /// Zero-allocation streaming RBSP bit reader over raw EBSP `&[u8]` (ITU-T H.264 / H.265).
@@ -604,17 +609,25 @@ mod tests {
     use super::*;
 
     #[test]
-    fn msb_remaining_bits_respect_a_cap_at_unaligned_positions() {
-        let mut reader = MsbBitReader::new(&[0x37, 0x8c, 0xba]);
-        for remaining in (0..=24).rev() {
-            for limit in [0, 1, 7, 8, 13, 24, usize::MAX] {
-                assert_eq!(reader.available_bits_up_to(limit), remaining.min(limit));
-                assert_eq!(reader.position_bits(), 24 - remaining);
-            }
-            if remaining != 0 {
-                reader.read_bit().unwrap();
+    fn contiguous_readers_count_remaining_bits_at_every_alignment() {
+        use crate::inspect::{OwnedLsbBitReader, OwnedMsbBitReader};
+        fn check(mut reader: impl BitRead) {
+            for remaining in (0..=24).rev() {
+                for limit in [0, 1, 7, 8, 13, 24, usize::MAX] {
+                    assert_eq!(reader.available_bits_up_to(limit), remaining.min(limit));
+                    assert!(reader.has_bits(remaining));
+                    assert!(!reader.has_bits(remaining + 1));
+                }
+                if remaining != 0 {
+                    reader.read_bit().unwrap();
+                }
             }
         }
+        let bytes = [0x37, 0x8c, 0xba];
+        check(MsbBitReader::new(&bytes));
+        check(LsbBitReader::new(&bytes));
+        check(OwnedMsbBitReader::new(bytes));
+        check(OwnedLsbBitReader::new(bytes));
     }
 
     #[test]

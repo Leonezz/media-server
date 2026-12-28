@@ -21,20 +21,72 @@ pub enum SampleField {
     Residual(ResidualCoding),
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+/// One coded field, ending at an exclusive sample index in this channel.
+/// Constant subframes and zero-width partitions each have one shared field.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct SampleCode {
-    pub field: SampleField,
+    field: SampleField,
+    end_sample: u16,
+    start_bit: u32,
+    end_bit: u32,
+}
+
+impl SampleCode {
+    pub const fn field(self) -> SampleField {
+        self.field
+    }
+
+    pub const fn end_sample(self) -> u16 {
+        self.end_sample
+    }
+
     /// Half-open physical bit range relative to the frame sync code.
-    pub bits: Range<u32>,
+    pub const fn bit_range(self) -> Range<u32> {
+        self.start_bit..self.end_bit
+    }
+}
+
+/// Per-channel runs in the untrimmed block, before decorrelation.
+#[derive(PartialEq, Eq)]
+pub struct SampleIndex {
+    channels: Vec<Vec<SampleCode>>,
+}
+
+impl fmt::Debug for SampleIndex {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("SampleIndex")
+            .field("channels", &self.channels.len())
+            .finish_non_exhaustive()
+    }
+}
+
+impl SampleIndex {
+    pub fn codes(&self, channel: usize) -> Option<&[SampleCode]> {
+        self.channels.get(channel).map(Vec::as_slice)
+    }
+
+    pub fn sample(&self, channel: usize, index: usize) -> Option<SampleCode> {
+        let codes = self.codes(channel)?;
+        let row = codes.partition_point(|code| usize::from(code.end_sample) <= index);
+        codes.get(row).copied()
+    }
+
+    pub(crate) fn push(&mut self, recorder: Recorder, block: u16) {
+        debug_assert_eq!(
+            recorder.codes.last().map(|code| code.end_sample),
+            Some(block)
+        );
+        self.channels.push(recorder.codes);
+    }
 }
 
 /// One checked frame with random access to its original sample fields.
-/// Only this entry point retains per-sample positions. Ordinary inspection
+/// Only this entry point retains sample positions. Ordinary inspection
 /// and playback share the same grammar without allocating a sample index.
 #[derive(PartialEq, Eq)]
 pub struct IndexedFrame {
     frame: Frame,
-    channels: Vec<Vec<SampleCode>>,
+    index: SampleIndex,
 }
 
 impl fmt::Debug for IndexedFrame {
@@ -50,13 +102,12 @@ impl IndexedFrame {
         &self.frame
     }
 
-    /// One entry per sample in the untrimmed block, before decorrelation.
-    pub fn channel(&self, index: usize) -> Option<&[SampleCode]> {
-        self.channels.get(index).map(Vec::as_slice)
+    pub fn index(&self) -> &SampleIndex {
+        &self.index
     }
 
-    pub fn into_parts(self) -> (Frame, Vec<Vec<SampleCode>>) {
-        (self.frame, self.channels)
+    pub fn into_parts(self) -> (Frame, SampleIndex) {
+        (self.frame, self.index)
     }
 }
 
@@ -65,9 +116,11 @@ impl WireInspectWith<&StreamInfo> for IndexedFrame {
     const SCHEMA: &'static StructSchema = &Frame::SCHEMA;
 
     fn decode_wire_with<C: ByteCursor>(c: &mut C, info: &StreamInfo) -> Result<Self, FlacError> {
-        let mut channels = Vec::new();
-        let frame = Frame::read(c, info, Some(&mut channels))?;
-        Ok(Self { frame, channels })
+        let mut index = SampleIndex {
+            channels: Vec::new(),
+        };
+        let frame = Frame::read(c, info, Some(&mut index))?;
+        Ok(Self { frame, index })
     }
 }
 
@@ -86,14 +139,14 @@ const _: () = assert!(DEFAULT_MAX_WIRE_FRAME_LEN <= u32::MAX as usize / 8);
 
 pub(crate) struct Recorder {
     frame_bits: usize,
-    pub(crate) codes: Vec<SampleCode>,
+    codes: Vec<SampleCode>,
 }
 
 impl Recorder {
-    pub(crate) fn new(frame_bits: usize, block: u16) -> Self {
+    pub(crate) fn new(frame_bits: usize) -> Self {
         Self {
             frame_bits,
-            codes: Vec::with_capacity(block.into()),
+            codes: Vec::new(),
         }
     }
 
@@ -102,29 +155,48 @@ impl Recorder {
     }
 }
 
-/// Append only to the current table accumulator. Probing a row or replaying
-/// a failed field uses a fresh default accumulator with no recorder.
+/// The ordinary grammar is monomorphized with (). Both default sinks are
+/// inert so locating rows and replaying failed fields cannot append codes.
+pub(crate) trait SampleSink: Default {
+    fn recorder(&mut self) -> Option<&mut Recorder>;
+}
+
+impl SampleSink for () {
+    #[inline]
+    fn recorder(&mut self) -> Option<&mut Recorder> {
+        None
+    }
+}
+
+impl SampleSink for Option<&mut Recorder> {
+    #[inline]
+    fn recorder(&mut self) -> Option<&mut Recorder> {
+        self.as_deref_mut()
+    }
+}
+
 #[inline]
 pub(crate) fn capture<C: BitCursor, T, E>(
     b: &mut C,
-    recorder: Option<&mut Recorder>,
+    sink: &mut impl SampleSink,
     count: u16,
     read: impl FnOnce(&mut C) -> Result<T, E>,
     field: impl FnOnce(&T) -> Option<SampleField>,
 ) -> Result<T, E> {
-    let Some(recorder) = recorder else {
+    let Some(recorder) = sink.recorder() else {
         return read(b);
     };
     let start = recorder.pos(b);
     let value = read(b)?;
     if let Some(field) = field(&value) {
-        let code = SampleCode {
+        // The header and partition checks bound this sum by the block size.
+        let first = recorder.codes.last().map_or(0, |code| code.end_sample);
+        recorder.codes.push(SampleCode {
             field,
-            bits: start..recorder.pos(b),
-        };
-        recorder
-            .codes
-            .extend(std::iter::repeat_n(code, count.into()));
+            end_sample: first + count,
+            start_bit: start,
+            end_bit: recorder.pos(b),
+        });
     }
     Ok(value)
 }
