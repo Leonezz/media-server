@@ -1,11 +1,17 @@
 //! AV2-ISOBMFF §3.4.1. Reconstruct one length-delimited elementary
 //! stream from consecutive physical samples of a single clear entry.
 
+mod layers;
+
 use std::fmt;
+
+use layers::DirectLayer;
 
 use bytes::{Bytes, BytesMut};
 use codec_av2::{
-    assembly::{Av2FrameConfig, Av2RandomAccess, Av2TemporalAssembler, Av2TemporalUnit},
+    assembly::{
+        Av2CodedFrame, Av2FrameConfig, Av2RandomAccess, Av2TemporalAssembler, Av2TemporalUnit,
+    },
     content::Av2ContentInterpretation,
     metadata::{Av2HdrCll, Av2HdrMdcv, Av2MasteringPrimary, Av2MetadataPayload},
     obu::{Av2Obu, Av2ObuHeader, Av2ObuType as Kind},
@@ -13,15 +19,15 @@ use codec_av2::{
 use codec_common::video::VideoConfig;
 use media_core::{MediaFrame, sample::SampleClock};
 use mp4_formats::boxes::{
-    Av2CodecConfiguration, Av2PixelInformationBox, Av2Sample, Av2SampleEntryKind, Av2SourceEntry,
-    ColourType, SampleEntry,
+    Av2AlphaRole, Av2CodecConfiguration, Av2PixelInformationBox, Av2Sample, Av2SampleEntryKind,
+    Av2SourceEntry, ColourType, SampleEntry,
 };
 use wire_codec::{ByteWriter, WireDecode, WireEncode};
 
 use crate::{
     av2,
     errors::{Mp4AdapterError, Mp4AdapterResult},
-    track::{DecodedTrackConfig, decode_sample_entry, validate_av2_sample_dimensions},
+    track::{DecodedTrackConfig, av2_entry_properties, validate_av2_sample_dimensions},
 };
 
 /// A single AV2 sample description and its two decoding histories. The
@@ -36,13 +42,22 @@ pub struct Av2AnnexBExtractor {
     clli: Option<Av2HdrCll>,
     mdcv: Option<Av2HdrMdcv>,
     dimensions: (u16, u16),
+    direct: Option<DirectLayer>,
     source: Av2TemporalAssembler,
     elementary: Av2TemporalAssembler,
-    // Each reader shares its own immutable bank across samples. Remember
-    // a successful comparison, so a large external declaration is compared
-    // by identity within each history and by value only across changes.
-    agreement: Option<(Av2FrameConfig, Av2FrameConfig)>,
+    transport: Transport,
     written: usize,
+}
+
+// A sparse TU can look single-layer even though earlier grammar remains
+// active. Once a declaration or sample exceeds the transport contract,
+// keep the complete file path for the remainder of this extraction.
+enum Transport {
+    SingleLayer,
+    // Each reader shares its immutable bank. Compare a large external
+    // declaration by value only across changes, by identity otherwise.
+    Compared(Av2FrameConfig, Av2FrameConfig),
+    FileOnly,
 }
 
 impl fmt::Debug for Av2AnnexBExtractor {
@@ -100,11 +115,19 @@ impl Av2AnnexBExtractor {
             width,
             height,
             ..
-        } = decode_sample_entry(source.entry())?
+        } = av2_entry_properties(source.entry())?
         else {
             unreachable!("checked AV2 binding")
         };
+        layers::check_entry(&config, pixi.as_ref())?;
+        let transport = if config.obus().iter().all(|o| av2::single_layer(o).is_ok()) {
+            Transport::SingleLayer
+        } else {
+            Transport::FileOnly
+        };
         Ok(Self {
+            transport,
+            direct: None,
             source: av2::bind(&config, 0)?,
             binding: config,
             pixi,
@@ -126,7 +149,6 @@ impl Av2AnnexBExtractor {
             }),
             dimensions: (width, height),
             elementary: Av2TemporalAssembler::default(),
-            agreement: None,
             written: 0,
         })
     }
@@ -149,47 +171,95 @@ impl Av2AnnexBExtractor {
         let VideoConfig::Av2(expected) = config.as_ref() else {
             return Err(Mp4AdapterError::Av2ConfigurationMismatch);
         };
-        let first = self.written == 0;
+        self.extract(Some(expected), source_offset, clock, payload)
+    }
+
+    /// Reconstruct a complete clear file sample even when its layers do not
+    /// share one transport configuration. The caller must select one physical
+    /// sample entry, resolve track associations, and preserve decoding order
+    /// and continuity. Supply the original sample clock, before edits.
+    /// This does not select an operating point or compose auxiliary tracks.
+    /// After accepting a multilayer sample, keep using the file API even
+    /// when a particular temporal unit has only one active layer.
+    pub fn extract_file_sample(
+        &mut self,
+        source_offset: u64,
+        clock: SampleClock,
+        payload: Bytes,
+    ) -> Mp4AdapterResult<Bytes> {
+        self.extract(None, source_offset, clock, payload)
+    }
+
+    fn extract(
+        &mut self,
+        expected: Option<&Av2FrameConfig>,
+        source_offset: u64,
+        clock: SampleClock,
+        payload: Bytes,
+    ) -> Mp4AdapterResult<Bytes> {
+        if expected.is_some() && matches!(self.transport, Transport::FileOnly) {
+            return Err(Mp4AdapterError::UnsupportedCodec(
+                "AV2 file history cannot be represented by a single transport layer".into(),
+            ));
+        }
         let mut source = self.source.clone();
-        let input = av2::decode(
-            &mut source,
-            &self.binding,
-            self.pixi.as_ref(),
-            source_offset,
-            payload,
-        )?;
+        let input = if expected.is_some() {
+            av2::decode(
+                &mut source,
+                &self.binding,
+                self.pixi.as_ref(),
+                source_offset,
+                payload,
+            )?
+        } else {
+            av2::decode_all_layers(&mut source, &self.binding, source_offset, payload)?
+        };
         av2::validate_av2_sample_clock(&input, clock)?;
         validate_av2_sample_dimensions(&input, self.dimensions.0, self.dimensions.1)?;
-        let input = av2::apply_content(input, self.content, self.has_nclx)?;
-        if first && !input.is_closed_random_access() {
+        if self.written == 0 && !input.is_closed_random_access() {
             return Err(Mp4AdapterError::UnsupportedCodec(
                 "AV2 extraction must begin at a closed random access point".into(),
             ));
         }
-        let selected = av2::active(&input)?;
-        let unchanged = self.agreement.as_ref().is_some_and(|(prior, declared)| {
-            prior.same_decoder_config(selected) && declared.same_decoder_config(expected)
-        });
-        if (!unchanged && !selected.same_decoder_config(expected))
-            || expected.multi_frame_is_external()
-            || expected.content_obu().is_some()
-            || (self.binding.kind() == Av2SampleEntryKind::Au02
-                && (expected.sequence_is_external() || expected.external_parameters().len() != 0))
+        if input
+            .frames()
+            .iter()
+            .any(|f| f.info().missing_reference_history())
         {
-            return Err(Mp4AdapterError::Av2ConfigurationMismatch);
+            return Err(Mp4AdapterError::UnsupportedCodec(
+                "AV2 extraction requires the reference history of every layer".into(),
+            ));
         }
 
+        let direct = self.check_layers(&input)?;
+        let mut transport = None;
+        let input = if let Some(expected) = expected {
+            let input = av2::apply_content(input, self.content, self.has_nclx)?;
+            let selected = av2::active(&input)?;
+            let unchanged = matches!(&self.transport, Transport::Compared(prior, declared)
+                if prior.same_decoder_config(selected) && declared.same_decoder_config(expected));
+            if (!unchanged && !selected.same_decoder_config(expected))
+                || expected.multi_frame_is_external()
+                || expected.content_obu().is_some()
+                || (self.binding.kind() == Av2SampleEntryKind::Au02
+                    && (expected.sequence_is_external()
+                        || expected.external_parameters().len() != 0))
+            {
+                return Err(Mp4AdapterError::Av2ConfigurationMismatch);
+            }
+            if !unchanged && self.binding.obus().len() > 1 {
+                transport = Some(Transport::Compared(selected.clone(), expected.clone()));
+            }
+            input
+        } else {
+            input
+        };
+
         let mut elementary = self.elementary.clone();
-        let output = self.reconstruct(&input, &mut elementary)?;
+        let output = self.reconstruct(&input, &mut elementary, direct)?;
         av2::verify_projection(&input, &output)?;
-        self.verify_hdr(&output)?;
-        // Verify both the actual fixed CI and the effective presentation
-        // after the output decoder has applied this TU's layer updates.
-        let signalled = av2::active(&output)?.content_interpretation().copied();
+        self.verify_properties(&input, &output, direct, expected.is_some())?;
         if !source.same_metadata_state(&elementary)
-            || signalled != self.content
-            || av2::resolved_content(&output, signalled, self.has_nclx)?
-                != selected.content_interpretation().copied()
             || input.ends_previous_multistream() != output.ends_previous_multistream()
         {
             return Err(Mp4AdapterError::Av2ConfigurationMismatch);
@@ -205,8 +275,17 @@ impl Av2AnnexBExtractor {
             Ok::<_, Mp4AdapterError>(())
         })?;
         self.written += bytes.len(); // checked per OBU during reconstruction
-        if !unchanged && self.binding.obus().len() > 1 {
-            self.agreement = Some((selected.clone(), expected.as_ref().clone()));
+        self.direct = direct;
+        if let Some(transport) = transport {
+            self.transport = transport;
+        } else if expected.is_none()
+            && !matches!(self.transport, Transport::FileOnly)
+            && input
+                .obus()
+                .iter()
+                .any(|r| av2::single_layer(&r.obu).is_err())
+        {
+            self.transport = Transport::FileOnly;
         }
         self.source = source;
         self.elementary = elementary;
@@ -290,28 +369,23 @@ impl Av2AnnexBExtractor {
     // §3.2.3 permits clli and mdcv, but §3.3.3 supplies no CI mapping.
     // Accept redundant boxes only if each picture already carries the same
     // values under AV2 §§6.16.5–6, including persistence and cancellation.
-    fn verify_hdr(&self, output: &Av2TemporalUnit) -> Mp4AdapterResult<()> {
-        if self.clli.is_none() && self.mdcv.is_none() {
-            return Ok(());
+    fn verify_hdr(&self, frame: &Av2CodedFrame) -> Mp4AdapterResult<()> {
+        let mut metadata = frame.metadata().iter().filter_map(|s| s.unit().syntax());
+        if self.clli.is_some_and(|expected| {
+            !metadata
+                .clone()
+                .any(|v| matches!(v, Av2MetadataPayload::HdrCll(m) if *m == expected))
+        }) {
+            return Err(Mp4AdapterError::UnsupportedCodec(
+                "AV2 extraction requires active HDR CLL metadata matching clli".into(),
+            ));
         }
-        for frame in output.frames() {
-            let mut metadata = frame.metadata().iter().filter_map(|s| s.unit().syntax());
-            if self.clli.is_some_and(|expected| {
-                !metadata
-                    .clone()
-                    .any(|v| matches!(v, Av2MetadataPayload::HdrCll(m) if *m == expected))
-            }) {
-                return Err(Mp4AdapterError::UnsupportedCodec(
-                    "AV2 extraction requires active HDR CLL metadata matching clli".into(),
-                ));
-            }
-            if self.mdcv.is_some_and(|expected| {
-                !metadata.any(|v| matches!(v, Av2MetadataPayload::HdrMdcv(m) if *m == expected))
-            }) {
-                return Err(Mp4AdapterError::UnsupportedCodec(
-                    "AV2 extraction requires active HDR MDCV metadata matching mdcv".into(),
-                ));
-            }
+        if self.mdcv.is_some_and(|expected| {
+            !metadata.any(|v| matches!(v, Av2MetadataPayload::HdrMdcv(m) if *m == expected))
+        }) {
+            return Err(Mp4AdapterError::UnsupportedCodec(
+                "AV2 extraction requires active HDR MDCV metadata matching mdcv".into(),
+            ));
         }
         Ok(())
     }
@@ -320,6 +394,7 @@ impl Av2AnnexBExtractor {
         &self,
         input: &Av2TemporalUnit,
         elementary: &mut Av2TemporalAssembler,
+        direct: Option<DirectLayer>,
     ) -> Mp4AdapterResult<Av2TemporalUnit> {
         let delimiter = Av2Obu::try_new(Av2ObuHeader::new(Kind::TemporalDelimiter), Bytes::new())?;
         let external = self.binding.kind() == Av2SampleEntryKind::Av02;
@@ -332,36 +407,39 @@ impl Av2AnnexBExtractor {
         let declarations = if access { self.binding.obus() } else { &[] }
             .iter()
             .filter(|obu| !continue_metadata || obu.metadata().is_none());
-        let ci = if access {
-            let header = input.frames()[0].header();
-            // §3.4.1 step 5 restores container properties only. An OPS
-            // remains replaceable (§6.10.1), while CI is fixed (§6.14).
-            self.content
-                .map(|ci| ci.to_obu(header.tlayer_id(), None))
-                .transpose()?
-        } else {
-            None
-        };
-        // Steps 3–5. au02 keeps all original headers. av02 omits all
-        // optional copies, verified in decode(). CI precedes the first
-        // frame prefix, including MFH, QM and local prefix metadata.
-        let records = input.obus();
-        let prefix = records
-            .iter()
-            .position(|record| {
-                !matches!(record.obu.header().obu_type, Kind::Reserved(_))
-                    && Av2Sample::configuration_order(&record.obu).is_none()
+        // Step 5. Only a random access of the described X requires the
+        // direct CI. A sparse TU may carry other layers alone.
+        let ci = direct
+            .filter(|_| access)
+            .zip(self.content)
+            .and_then(|(layer, content)| layer.access_header(input).map(|h| (h, content)))
+            .map(|(h, content)| {
+                let extension = h.has_extension().then_some((h.mlayer_id(), h.xlayer_id()));
+                content.to_obu(h.tlayer_id(), extension)
             })
-            .ok_or(Mp4AdapterError::Av2ConfigurationMismatch)?;
-        let headers = records[..prefix]
-            .iter()
-            .map(|r| &r.obu)
-            .filter(|obu| !external || Av2Sample::configuration_order(obu).is_none());
+            .transpose()?;
+        let records = input.obus();
+        let prefix = match &ci {
+            None => 0,
+            Some(ci) => records
+                .iter()
+                .position(|record| {
+                    let h = record.obu.header();
+                    h.xlayer_id() == ci.header().xlayer_id()
+                        && h.mlayer_id() == ci.header().mlayer_id()
+                        && !matches!(h.obu_type, Kind::Reserved(_))
+                        && Av2Sample::configuration_order(&record.obu).is_none()
+                })
+                .ok_or(Mp4AdapterError::Av2ConfigurationMismatch)?,
+        };
+        // Steps 3–4. Filter the entire physical sample, not just the first
+        // prefix. In au02, local headers may occur between two X layers.
+        let retain = |obu: &&Av2Obu| !external || Av2Sample::configuration_order(obu).is_none();
         let projected = std::iter::once(&delimiter)
             .chain(declarations)
-            .chain(headers)
+            .chain(records[..prefix].iter().map(|r| &r.obu).filter(retain))
             .chain(ci.as_ref())
-            .chain(records[prefix..].iter().map(|r| &r.obu));
+            .chain(records[prefix..].iter().map(|r| &r.obu).filter(retain));
         Av2TemporalAssembler::validate_unit_size(projected.clone())?;
         let mut offset = self.written;
         for obu in projected {

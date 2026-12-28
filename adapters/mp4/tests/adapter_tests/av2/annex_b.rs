@@ -1,6 +1,9 @@
 //! AV2-ISOBMFF §3.4.1. Read each actual stsd extent and each media
 //! sample extent, including when a TU spans several picture instructions.
 
+#[path = "annex_b/layers.rs"]
+mod layers;
+
 use super::*;
 use codec_av2::assembly::Av2RandomAccess;
 use mp4_adapter::demux::Av2AnnexBExtractor;

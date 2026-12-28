@@ -161,6 +161,16 @@ pub(crate) fn decode_av2_entry(
     entry: &SampleEntry,
     role: Av2AlphaRole,
 ) -> Mp4AdapterResult<DecodedTrackConfig> {
+    let properties = av2_entry_properties(entry)?;
+    if let DecodedTrackConfig::Av2 { config, .. } = &properties {
+        crate::av2::validate_description(config, role)?;
+    }
+    Ok(properties)
+}
+
+/// Direct sample-entry properties are common to transport and full-track
+/// reconstruction. The latter can have distinct configurations per layer.
+pub(crate) fn av2_entry_properties(entry: &SampleEntry) -> Mp4AdapterResult<DecodedTrackConfig> {
     let SampleEntry::Av2 {
         config,
         visual,
@@ -179,7 +189,6 @@ pub(crate) fn decode_av2_entry(
         ));
     }
     config.check_pixi(pixi.as_ref(), visual_ext)?;
-    crate::av2::validate_description(config, role)?;
     Ok(DecodedTrackConfig::Av2 {
         config: config.clone(),
         pixi: pixi.clone(),

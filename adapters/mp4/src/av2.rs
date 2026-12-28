@@ -1,4 +1,4 @@
-//! Single-layer AV2 file binding. The selected description supplies the
+//! AV2 file binding. The selected description supplies the
 //! external parameter bank. Each physical sample supplies exactly one TU.
 
 mod pair;
@@ -36,8 +36,8 @@ use wire_codec::{
 use crate::errors::{Mp4AdapterError, Mp4AdapterResult};
 
 /// AV2-ISOBMFF §§2.1 and 3.3.1. Check the original sample clock before
-/// edits or rounding. A single output in monotonic mode must have CTS=DTS.
-/// Multilayer presentations require a separate selection.
+/// edits or rounding. AV2 §§6.4.1 and 7.3.1 give every output of a TU
+/// the same time, including in a multistream sequence.
 pub fn validate_av2_sample_clock(
     unit: &Av2TemporalUnit,
     clock: SampleClock,
@@ -70,20 +70,14 @@ fn validate_output_offset(
     if offset == Some(0) {
         return Ok(());
     }
-    let mut output = None;
-    for frame in unit.frames() {
-        if frame.header().xlayer_id() != 0
-            || frame.header().mlayer_id() != 0
-            || frame.config().syntax().prefix.max_mlayer_id != 0
-            || frame.layer_selection().is_some_and(|s| s.msdo().is_some())
-        {
-            return Ok(());
-        }
-        if frame.output() != Av2Output::NotOutput && output.replace(frame).is_some() {
-            return Ok(());
-        }
-    }
-    if let Some(frame) = output {
+    // Assembly checks the common mode of a CMVS. Every completed X
+    // ends with a coded output (§7.3.6), even after a hidden key. A
+    // later release of an implicit picture does not move its CTS.
+    if let Some(frame) = unit
+        .frames()
+        .last()
+        .filter(|f| f.output() != Av2Output::NotOutput)
+    {
         let offset = offset.ok_or_else(|| {
             Mp4AdapterError::InvalidSampleTable(
                 "AV2 output frame has the ctts non-output marker".into(),
@@ -246,7 +240,7 @@ fn single_layer_for(obu: &Av2Obu, role: Av2AlphaRole) -> Mp4AdapterResult<()> {
 
 // AV2 §7.3.8.11. The default range is studio swing. Do not manufacture
 // an external CI for a file that only spells out those same defaults.
-const DEFAULT_COLOR: Av2Color = Av2Color {
+pub(crate) const DEFAULT_COLOR: Av2Color = Av2Color {
     primaries: CicpColorPrimaries::Unspecified,
     transfer: Av2TransferCharacteristics::Cicp(CicpTransferCharacteristics::Unspecified),
     matrix: Av2MatrixCoefficients::Cicp(CicpMatrixCoefficients::Unspecified),
@@ -350,7 +344,7 @@ fn layer_color(
     Ok(color)
 }
 
-fn frame_color(
+pub(crate) fn frame_color(
     unit: &Av2TemporalUnit,
     frame: &Av2CodedFrame,
     container: Option<Av2Color>,
@@ -494,11 +488,15 @@ pub(crate) fn validate_description(
     for obu in config.obus() {
         single_layer_for(obu, role)?;
     }
+    validate_sequence_bank(config)
+}
+
+pub(crate) fn validate_sequence_bank(config: &Av2CodecConfiguration) -> Mp4AdapterResult<()> {
     if config.kind() == Av2SampleEntryKind::Av02
         && !config.obus().iter().any(|o| o.sequence_header().is_some())
     {
         return Err(Mp4AdapterError::InvalidSampleTable(
-            "single-layer av2C has no sequence header".into(),
+            "av2C has no sequence header".into(),
         ));
     }
     Ok(())
@@ -559,6 +557,36 @@ pub(crate) fn decode_for(
     raw: Bytes,
     role: Av2AlphaRole,
 ) -> Mp4AdapterResult<Av2TemporalUnit> {
+    decode_sample(assembler, config, file_offset, raw, |a, sample, offset| {
+        assemble_for(a, sample, pixi, offset, role)
+    })
+}
+
+/// Preserve all layers of a file sample, without requiring one common
+/// MediaFrame configuration. Direct properties are checked against the
+/// selected layer by the extractor, including on sparse temporal units.
+pub(crate) fn decode_all_layers(
+    assembler: &mut Av2TemporalAssembler,
+    config: &Av2CodecConfiguration,
+    file_offset: u64,
+    raw: Bytes,
+) -> Mp4AdapterResult<Av2TemporalUnit> {
+    decode_sample(assembler, config, file_offset, raw, |a, sample, offset| {
+        Ok(a.assemble_external_unit(offset, sample.into_obus())?)
+    })
+}
+
+fn decode_sample(
+    assembler: &mut Av2TemporalAssembler,
+    config: &Av2CodecConfiguration,
+    file_offset: u64,
+    raw: Bytes,
+    assemble: impl FnOnce(
+        &mut Av2TemporalAssembler,
+        Av2Sample,
+        usize,
+    ) -> Mp4AdapterResult<Av2TemporalUnit>,
+) -> Mp4AdapterResult<Av2TemporalUnit> {
     let offset = position(file_offset)?;
     if raw.len() > Av2TemporalAssembler::MAX_UNIT_BYTES {
         return Err(Av2CodecError::Assembly {
@@ -572,7 +600,7 @@ pub(crate) fn decode_for(
     // doing so cannot redirect a layer or change a picture's parameters.
     // Deliver the actual physical source, including the in-band origins.
     let alternative = has_optional_copies(config, sample.obus()).then(|| assembler.clone());
-    let unit = assemble_for(assembler, sample, pixi, offset, role)?;
+    let unit = assemble(assembler, sample, offset)?;
     if let Some(mut alternative) = alternative {
         // Only physical errors have a meaningful original byte offset.
         // Never report an offset computed in the shorter hypothetical TU.
@@ -604,7 +632,12 @@ pub(crate) fn verify_optional_copies(
     original_state: &Av2TemporalAssembler,
     stripped_state: &Av2TemporalAssembler,
 ) -> Mp4AdapterResult<()> {
-    if !active(original)?.same_external_parameters(active(stripped)?)
+    // Assembly commits the same surviving external bank to every frame.
+    // Compare it once even when frames select different sequence headers
+    // or MFHs. verify_projection compares each physical activation.
+    if !original.frames()[0]
+        .config()
+        .same_external_parameters(stripped.frames()[0].config())
         || !original_state.same_metadata_state(stripped_state)
     {
         return Err(Mp4AdapterError::Av2ConfigurationMismatch);
