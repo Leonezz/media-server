@@ -1399,6 +1399,59 @@ fn wavefront_amvp_replaces_only_the_affected_reference_list() {
     );
 }
 
+#[test]
+fn wavefront_restores_b2_only_if_its_motion_survives_both_duplicate_checks() {
+    // VTM 24.0, 96x96 P, CTUSize=64, MMVD=0, TMVPMode=0. Give
+    // each neighbour its own vertical displacement. POC 2 reuses
+    // POC 1 unchanged, so errors in the motion field propagate.
+    for (stream, entry, b1, b2, trace, pixels) in [
+        (
+            &include_bytes!("../vtm-rpr-wpp-b2.vvc")[..],
+            5,
+            64,
+            32,
+            // VTM selects B2 at merge_idx 3 after excluding B0.
+            "865a6c45c81ed69a1acba7c48ebd71a5a728ec461e5c291b9fa4944370a50daf",
+            "108fea2c50f2808f937f525bbbf9c8d62481c98c38c533f1bb1039ec67d45a62",
+        ),
+        (
+            &include_bytes!("../vtm-rpr-wpp-b2-duplicate.vvc")[..],
+            4,
+            96,
+            96,
+            // B2 duplicates B1, leaving merge_idx 4 at the pairwise
+            // average of B1 and A1, (96 - 32) / 2.
+            "19a2a3cb5d07f1e0f5594f8463ec322c9d398c91d96e97289fa9a6322de33ffd",
+            "aecdb21be10d74b96052008431616927945ef1fa68cc3950b9cd3cbe9a169a93",
+        ),
+    ] {
+        let pictures = check_rows(
+            stream,
+            &[entry],
+            trace,
+            [
+                "fa2a0dda5e18d6e539d04edfc80b10969c6f5af1a21daf7f9b1c8e3bbacbfb7d",
+                pixels,
+                pixels,
+            ],
+        );
+        let first = &pictures[1];
+        for (at, dy) in [
+            ((63, 63), b1),
+            ((31, 79), -32),
+            ((64, 63), 128),
+            ((31, 80), -96),
+            ((31, 63), b2),
+        ] {
+            assert_motion(first, at, 0, 0, [0, dy]);
+        }
+        let cu = first.block_map().unwrap().at(32, 64).unwrap();
+        assert!(cu.skip && cu.merge);
+        assert_motion(first, (32, 64), 0, 0, [0, 32]);
+        assert_motion(&pictures[2], (32, 64), 0, 1, [0, 0]);
+    }
+}
+
 const WPP_TMVP_MMVD: &[u8] = include_bytes!("../vtm-rpr-wpp-b-temporal-mmvd.vvc");
 
 #[test]

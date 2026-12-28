@@ -123,7 +123,12 @@ impl Sampler<'_> {
             return Err(DecodeError::Unsupported("WPP above-right merge mode"));
         }
         let mut candidates = spatial(walker, info);
-        if !remove_above_right(&mut candidates, merge.merge_idx)? {
+        if !remove_above_right(
+            &mut candidates,
+            merge.merge_idx,
+            walker.motion_field(),
+            (info.x0, info.y0),
+        ) {
             return Ok(None);
         }
         let temporal = temporal()?;
@@ -327,20 +332,45 @@ pub(super) fn amvp_field(
 
 // Equation (481) orders the spatial candidates B1, A1, B0, A0, B2.
 // Removing B0 leaves the initial prefix and its selected index intact.
-// Four available neighbours can have suppressed B2 under §8.5.2.3.
-fn remove_above_right(candidates: &mut [SpatialMergeCandidate; 5], index: u32) -> Result<bool> {
-    let [b1, a1, b0, a0, _] = candidates;
+fn remove_above_right(
+    candidates: &mut [SpatialMergeCandidate; 5],
+    index: u32,
+    motion: &MotionField,
+    (x, y): (u32, u32),
+) -> bool {
+    let [b1, a1, b0, a0, b2] = candidates;
     if !b0.available || index < u32::from(b1.available) + u32::from(a1.available) {
-        return Ok(false);
+        return false;
     }
     if b1.available && a1.available && a0.available {
-        return Err(DecodeError::Unsupported("WPP upper-left merge candidate"));
+        // §8.5.2.3 suppresses B2 when all four earlier candidates
+        // survived. Recheck the original neighbour after excluding B0.
+        // At the CTU top edge B2 is in the previous row, necessarily
+        // outside this parallel merge region (Log2ParMrgLevel <=
+        // CtbLog2SizeY). A1 and B1 both retain their raw motion.
+        let field = motion.get_at_luma(x as i32 - 1, y as i32 - 1);
+        let used = |m: MvField| {
+            [
+                m.pred_flag_l0.then_some((m.ref_idx_l0, m.mv_l0)),
+                m.pred_flag_l1.then_some((m.ref_idx_l1, m.mv_l1)),
+            ]
+        };
+        if field.available
+            && field.mode_inter
+            && used(field) != used(a1.field)
+            && used(field) != used(b1.field)
+        {
+            *b2 = SpatialMergeCandidate {
+                available: true,
+                field,
+            };
+        }
     }
     *b0 = SpatialMergeCandidate {
         available: false,
         field: MvField::UNAVAILABLE,
     };
-    Ok(true)
+    true
 }
 
 pub(super) fn active<R>(
@@ -846,25 +876,72 @@ mod tests {
         }
         let derive =
             |field: &MotionField| derive_spatial_merge_candidates(48, 64, 16, 16, field, 2);
-        let mut all = derive(&motion);
-        motion.set_region(0, 0, 96, 96, 64);
-        assert_eq!(all.map(|c| c.available), [true, true, true, true, false]);
-        assert_eq!(
-            derive(&motion).map(|c| c.available),
-            [true, true, false, true, true]
-        );
-        for idx in 0..2 {
-            assert!(!remove_above_right(&mut all, idx).unwrap());
+        let original = motion.get_at_luma(44, 60);
+        let b1 = motion.get_at_luma(60, 60);
+        let a1 = motion.get_at_luma(44, 76);
+        let l1 = MvField {
+            pred_flag_l1: true,
+            ref_idx_l1: 0,
+            mv_l1: MotionVector { x: -8, y: 16 },
+            ..b1
+        };
+        // Compare the complete candidate records against an independent
+        // derivation with the actual WPP column cap applied to the grid.
+        for (upper_left, returns) in [
+            (original, true),
+            (MvField::UNAVAILABLE, false),
+            (
+                MvField {
+                    mode_inter: false,
+                    ..original
+                },
+                false,
+            ),
+            (
+                MvField {
+                    mv_l1: l1.mv_l1,
+                    ..b1
+                },
+                false,
+            ),
+            (
+                MvField {
+                    hpel_if_idx: 1,
+                    ..a1
+                },
+                false,
+            ),
+            (
+                MvField {
+                    ref_idx_l0: 1,
+                    ..a1
+                },
+                true,
+            ),
+            (l1, true),
+        ] {
+            motion.clear_region();
+            motion.write_block(44, 60, 4, 4, upper_left);
+            let mut all = derive(&motion);
+            assert_eq!(all.map(|c| c.available), [true, true, true, true, false]);
+            for idx in 0..2 {
+                assert!(!remove_above_right(&mut all, idx, &motion, (48, 64)));
+            }
+            assert!(remove_above_right(&mut all, 3, &motion, (48, 64)));
+            motion.set_region(0, 0, 96, 96, 64);
+            assert_eq!(all[4].available, returns);
+            for (actual, expected) in all.into_iter().zip(derive(&motion)) {
+                assert_eq!(
+                    (actual.available, actual.field),
+                    (expected.available, expected.field)
+                );
+            }
         }
-        assert!(matches!(
-            remove_above_right(&mut all, 2),
-            Err(DecodeError::Unsupported("WPP upper-left merge candidate"))
-        ));
 
         motion.clear_region();
         motion.write_block(44, 80, 4, 4, MvField::UNAVAILABLE);
         let mut three = derive(&motion);
-        assert!(remove_above_right(&mut three, 2).unwrap());
+        assert!(remove_above_right(&mut three, 2, &motion, (48, 64)));
         motion.set_region(0, 0, 96, 96, 64);
         for (actual, expected) in three.into_iter().zip(derive(&motion)) {
             assert_eq!(
