@@ -257,7 +257,16 @@ Studio 是 YAMS Server 的可选浏览器控制台。服务端可独立运行。
 
 `push --source ts` 和 `pipe --in-format ts` 可以从文件或标准输入读取 MPEG-TS。`pipe` 对本地文件识别 `.ts` 扩展名，显式格式优先。运行 `./yam_client pipe -i - --in-format ts -o copy.ts < source.ts` 可将输入解复用后重新封装。支持 188、192 和 204 字节包，按节目表选择首个匹配节目的音视频轨和相关的 VVC 时间层。向 RTSP 推送时，如果节目表已声明 VVC 和音频，客户端会在探测总期限内等待两条轨的实际配置。只更换音频 PID 时仍按原视频的解码时钟交织。连续计数中断、同步丢失和结尾截断会报错。如果 PES 已按声明长度收齐，语法和解码时钟也能确认画面完整，解复用器会在 PCR 到达 DTS 时交付这幅 VVC 画面。等待视频包续传时，音频不会因读入超时而越过正在组装的画面。其余待发画面只在正常读至文件末尾时排空。标准输入不能循环播放，TS 输入不接受 MP4 轨道编号或解密选项。
 
-`push --source mp4` 读取 MP4 或 fMP4 文件。`push` 不直接读取 VVC 裸流、AV2 OBU 或 IVF，也不提供 VVC 或 AV2 合成编码器。`pull --expect-video vvc` 可检查 RTSP 或 MPEG-TS 输入。`pull --expect-video av2` 可检查 HTTP-fMP4、使用分片 MP4 的 HLS 和 DASH 输入。录制 AV2 时选择 `.mp4` 或 `.m4s`。输出 MP4 时，视频样本的解码时长优先取相邻 DTS 之差。末样本有源时长时保留该时长，画面显示的结束时间则取决于 PTS 和时长。使用 `--loop` 重播 MP4 时，循环间隔按所选轨道的实际样本区间计算。
+`push --source ivf` 和 `pipe --in-format ivf` 可读取单层 AV2 的 `AV02` IVF 文件。IVF 只提供 PTS。确认解码顺序与显示顺序相同后，用 `--ivf-pts-as-dts N` 指定 DTS 等于 PTS，并给出末幅画面持续的 IVF 时钟刻度数。其余画面的时长按相邻 PTS 之差计算。下例假定末幅持续一个刻度。
+
+```sh
+./yam_client pipe -i clip.ivf --in-format ivf --ivf-pts-as-dts 1 -o out.mp4 -o out.m4s -o stats
+./yam_client push http://127.0.0.1:8000/cmaf/v1/live/av2 --protocol cmaf --source ivf --input clip.ivf --ivf-pts-as-dts 1
+```
+
+客户端在打开输出前检查整份文件，要求首幅为闭合随机访问点、PTS 严格递增、每条记录以一个时间分隔符开头且只含一幅立即显示的画面。隐藏帧、重排、重显、解码器模型或换算后时长为零的记录会报错。输入必须是可重读的普通文件。输出支持 MP4、fMP4、CMAF、`stats` 和 `discard`。
+
+`push --source mp4` 读取 MP4 或 fMP4 文件。`push` 不直接读取 VVC 裸流或 AV2 OBU，也不提供 VVC 或 AV2 合成编码器。`pull --expect-video vvc` 可检查 RTSP 或 MPEG-TS 输入。`pull --expect-video av2` 可检查 HTTP-fMP4、使用分片 MP4 的 HLS 和 DASH 输入。录制 AV2 时选择 `.mp4` 或 `.m4s`。输出 MP4 时，视频样本的解码时长优先取相邻 DTS 之差。末样本有源时长时保留该时长，画面显示的结束时间则取决于 PTS 和时长。使用 `--loop` 重播 MP4 时，循环间隔按所选轨道的实际样本区间计算。
 
 推流可选 RTMP、RTSP、WHIP、CMAF、MoQ、SRT、RIST 和 GB/T 28181 设备模拟。拉流可选 RTMP、RTSP、WHEP、HTTP-FLV、HTTP-fMP4、HTTP-TS、UDP-TS、RTP-TS、HLS、DASH、MoQ、SRT、RIST 和 ONVIF。WebSocket 可承载 FLV 或 fMP4 拉流。`http://` 与 `https://` 地址不做路径或扩展名猜测，必须显式传 `--protocol`（`pipe` 中分别使用 `--in-protocol`、`--out-protocol`）；`rtmp(s)://`、`rtsp(s)://`、`udp://`、`rtp://`、`srt://`、`rist://`、`sip://`、`onvif://`、`moqt://`、`moq://`、`quic://`、`wt://` 直接由 URL scheme 确定。具体参数以 `./yam_client push --help`、`./yam_client pull --help` 和 `./yam_client pipe --help` 为准。不要把带凭据的地址贴到公开报告中。
 
@@ -648,7 +657,7 @@ AV2 长度前缀完整但值为零时，只标记该前缀损坏并继续检查�
 
 **定位画面。** 裸流逐 NAL 或 OBU 建立物理记录。用 `query pictures` 查组成一幅画面的单元和生效配置编号，用 `query displays` 查显示顺序。`inspect --picture` 定位原始编码数据，`inspect --display` 定位触发显示的指令。按显示编号检查像素时，解码器会回到产生该画面的编码数据。一条记录触发多次显示时，仅指定 `--record` 预览会选最后一次显示。桌面端可在定位框或命令面板输入 `picture:1` 或 `display:2`。这些编号从零开始。裸流不根据顺序生成时间戳，AV2 IVF 的记录时钟也不分配给单幅画面。MP4 隐式输出沿用原编码样本的合成时间。
 
-**VVC 选层。** [Annex B 读取器](../analyzer/inputs/src/ingest/elementary/vvc_projection.rs) 默认依照 OPI 和 VPS 选择输出层集（OLS）和最高时间层，在新的编码视频序列开始时重新核对选择。多层 OLS 中，每层画面单独建立索引。可以追踪层间参考、参考图像缩放和不参与显示的参考层。被排除的单元仍保留原始位置。[多层预览](../codec/vvc/src/decode/layered.rs)会先解码同一访问单元内必需的下层画面，再重建上层。支持部分逐层引用的三层码流，包括重采样和同层短期参考。每步都按参考列表查找同一访问单元中指定的直接下层画面。时域运动预测还要核对同位画面的参考槽与运动场。即使画面顺序计数相同，也不能跳过中间层。依赖后缀 APS 时会[从原始访问单元开始重放](../analyzer/decode/tests/vvc_replay/layered.rs)。组内有画面失败时，整组不交付，同时引用多个下层等无法重建的组合仍可检查语法和引用。
+**VVC 选层。** [Annex B 读取器](../analyzer/inputs/src/ingest/elementary/vvc_projection.rs) 默认依照 OPI 和 VPS 选择输出层集（OLS）和最高时间层，在新的编码视频序列开始时重新核对选择。多层 OLS 中，每层画面单独建立索引。可以追踪层间参考、参考图像缩放和不参与显示的参考层。被排除的单元仍保留原始位置。[多层预览](../codec/vvc/src/decode/layered.rs)会先解码同一访问单元内必需的下层画面，再重建上层。支持部分逐层引用的三层码流，包括重采样和同层短期参考。每步都按参考列表查找同一访问单元中指定的直接下层画面。时域运动预测还要核对同位画面的参考槽与运动场。即使画面顺序计数相同，也不能跳过中间层。对两张参考列表都只使用等尺寸直接层间参考的部分 4:2:0 画面，支持按空间相邻块构造的首个六参数仿射候选，并按画面头控制光流细化（PROF）。依赖后缀 APS 时会[从原始访问单元开始重放](../analyzer/decode/tests/vvc_replay/layered.rs)。组内有画面失败时，整组不交付，同时引用多个下层等无法重建的组合仍可检查语法和引用。
 
 本地 VVC Annex B 文件可用 `--vvc-operating-point OLS:HTID` 选层。OLS 是输出层集索引（0 至 256），HTID 是保留的最高 TemporalId（0 至 6）。实际取值还需满足码流约束，所选层集或时间层不存在时会报错。直播和 TS 输入不接受这个选项。
 
@@ -659,7 +668,7 @@ AV2 长度前缀完整但值为零时，只标记该前缀损坏并继续检查�
 **VVC 的参考与输出。** [解码图像缓冲区（DPB）](../codec/vvc/src/output.rs) 依据画面顺序计数（POC）、每个切片的长短期参考列表和重排限制确定显示顺序。码流结束单元（EOB）可触发剩余输出。单独的序列结束单元（EOS）或文件读完都不会触发剩余画面显示。
 
 - 独立起播标记要求配置齐全且不依赖更早后缀 APS 的 IDR。解码器还可从满足刷新条件的 CRA 或 GDR 重放。从 CRA 冷启动时跳过关联的 RASL。GDR 恢复期间按 H.266 §8.3.4 为允许生成的短期参考图填充中性样本，恢复前的画面不显示。需生成长期、层间或重采样参考图时拒绝重建。若依赖先前的后缀 APS，须从提供它的访问单元开始重放。
-- [原生解码样本](../codec/vvc/tests/decode.rs)覆盖 8 位和 10 位 4:2:0、10 位和 12 位单色、12 位 4:2:2 及 10 位 4:4:4。行解码按各分量的实际采样间距划分变换块。波前边界、仿射预测及子块合并还受所选解码路径限制。PPS 启用图内混合 NAL 类型、预测需要不可用的参考像素或历史不完整时，重建会中断，直到出现新的有效刷新点。[参考图像重采样](../codec/vvc/src/decode/rpr.rs)支持部分缩放窗口、分辨率变化、双向预测和显式加权组合。需要生成的缺失参考图不参与重采样。[波前解码](../codec/vvc/src/decode/recovery/rows.rs)支持部分单片和多片 I、P、B 画面。一个瓦片横向分成多个通宽切片时，[跨片滤波](../codec/vvc/tests/decode/slices.rs)可处理部分去块偏移、采样点自适应偏移（SAO）和参考列表不同的组合。水平接缝使用下方切片的去块参数。[多瓦片 I、P、B 画面](../codec/vvc/tests/decode/blocks/native_tiles.rs)可在原始参考分辨率下重建。跨瓦片滤波关闭时，预测仍可读取参考图其他瓦片内的样本。多瓦片的 ALF 和跨分量 ALF 会按画面网格收集各瓦片的控制信息，再按边界设置滤波。支持按图覆盖分区约束、亮度和色度量化组、I 片亮度与色度双树，以及部分 I、P、B 片的自适应环路滤波（ALF）和跨分量 ALF。最大亮度变换尺寸为 32 时，部分单树和双树 I 片可按变换顺序重建较大的编码单元，包括跨多个瓦片的画面。块图保留原始编码分区。子块时域运动预测（SbTMVP）会核对并行合并区域的邻块可用性和实际运动场。若层间参考要求修正同一编码单元内不同的子块运动，解码器会以 1/16 亮度样本精度核对运动场，去块滤波使用原始分区边界。无法精确表示的运动仍会中断重建。码流含解码图像哈希 SEI 时，`doctor --decode` 可对裁剪前的分量平面核对 MD5、CRC 或校验和。结果见 `coverage.decode.picture_hashes`，不一致时报告 `PICTURE_HASH_MISMATCH`。
+- [原生解码样本](../codec/vvc/tests/decode.rs)覆盖 8 位和 10 位 4:2:0、10 位和 12 位单色、12 位 4:2:2 及 10 位 4:4:4。行解码按各分量的实际采样间距划分变换块。波前边界、仿射预测及子块合并还受所选解码路径限制。PPS 启用图内混合 NAL 类型、预测需要不可用的参考像素或历史不完整时，重建会中断，直到出现新的有效刷新点。[参考图像重采样](../codec/vvc/src/decode/rpr.rs)支持部分缩放窗口、分辨率变化、双向预测和显式加权组合。需要生成的缺失参考图不参与重采样。[波前解码](../codec/vvc/src/decode/recovery/rows.rs)支持部分单片和多片 I、P、B 画面。一个瓦片横向分成多个通宽切片时，[跨片滤波](../codec/vvc/tests/decode/slices.rs)可处理部分去块偏移、采样点自适应偏移（SAO）和参考列表不同的组合。水平接缝使用下方切片的去块参数。[多瓦片 I、P、B 画面](../codec/vvc/tests/decode/blocks/native_tiles.rs)可在原始参考分辨率下重建。跨瓦片滤波关闭时，预测仍可读取参考图其他瓦片内的样本。多瓦片的 ALF 和跨分量 ALF 会按画面网格收集各瓦片的控制信息，再按边界设置滤波。支持按图覆盖分区约束、亮度和色度量化组、I 片亮度与色度双树，以及部分 I、P、B 片的自适应环路滤波（ALF）和跨分量 ALF。最大亮度变换尺寸为 32 时，部分单树和双树 I 片可按变换顺序重建较大的编码单元，包括跨多个瓦片的画面。对于按整列独立解码且未启用环路滤波的部分 I 片，亮度映射与色度缩放（LMCS）沿用原始编码单元的邻域。块图保留原始编码分区。子块时域运动预测（SbTMVP）会核对并行合并区域的邻块可用性和实际运动场。若层间参考要求修正同一编码单元内不同的子块运动，解码器会以 1/16 亮度样本精度核对运动场，去块滤波使用原始分区边界。无法精确表示的运动仍会中断重建。码流含解码图像哈希 SEI 时，`doctor --decode` 可对裁剪前的分量平面核对 MD5、CRC 或校验和。结果见 `coverage.decode.picture_hashes`，不一致时报告 `PICTURE_HASH_MISMATCH`。
 
 **AV2 的参考与输出。** [帧头解析](../codec/av2/src/frame/info.rs)跟踪预测和全局运动、量化与分段、变换和滤波参数、分块布局及后续分块组。一个时间单元可包含多幅编码画面，一幅画面可同时刷新多个参考槽。[输出跟踪](../codec/av2/src/assembly/output.rs)从闭环关键帧开始，对每个独立扩展层分别维护参考槽和待显示队列。时间层依赖决定可见参考槽，展开后的顺序提示值和嵌入层编号共同决定层内输出次序。层配置、操作点和图集声明均保留原始位置。
 
