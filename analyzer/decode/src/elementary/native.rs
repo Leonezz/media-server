@@ -7,7 +7,7 @@ use analyzer_core::{
     presentation::{DisplayEventId, PictureId},
 };
 use analyzer_playback::{
-    DecodedVideoFrame, FrameError,
+    DecodedVideoFrame, FrameError, PlaneLayout,
     dependencies::{
         Link, MAX_PROBES, Point, ReadRole, SampleRead,
         native::{Contribution, Operation, Positions, Request, Sample, Samples, Sources},
@@ -202,6 +202,8 @@ struct Av2Read {
 fn av2_read(
     copy: Option<(SubUnitId, av2_references::InactiveCopy)>,
     map: Option<&av2_blocks::Observation>,
+    layout: PlaneLayout,
+    component: Component,
     coded: Point,
 ) -> Option<Av2Read> {
     if let Some((unit, copy)) = copy {
@@ -217,7 +219,8 @@ fn av2_read(
             extended_from: None,
         });
     }
-    let (block, read) = map?.integer_luma_at(coded)?;
+    let (block, read) = map?.integer_sample_at(component, coded)?;
+    let axes = Av2Translation::component_denominators(layout, component)?;
     let r = block.references[0]?;
     let mv = r.translation?;
     Some(Av2Read {
@@ -229,6 +232,7 @@ fn av2_read(
             source_unit: r.source,
             delta: [mv.dx_8, mv.dy_8],
             denominator: Av2Translation::DENOMINATOR,
+            component_denominators: (component != Component::Y).then_some(axes),
         },
         at: read.at,
         extended_from: read.extended_from,
@@ -246,7 +250,7 @@ fn av2_samples(
         Positions::Coded(_) => None,
     };
     let component = request.component;
-    let (current, copy) = av2_picture(session, owner, display, component == Component::Y, stop)?;
+    let (current, copy) = av2_picture(session, owner, display, true, stop)?;
     let action = session
         .presentation()
         .action(owner.producer)
@@ -257,12 +261,12 @@ fn av2_samples(
         .blocks
         .as_ref()
         .and_then(|b| b.native::<av2_blocks::Observation>());
-    if copy.is_none() && (component != Component::Y || map.is_none()) {
+    let layout = current.frame.layout();
+    if layout.sampling(component).is_none() || (copy.is_none() && map.is_none()) {
         return Err(Link::Unverified);
     }
     let copy = copy.map(|copy| (unit, copy));
     let bit_depth = current.frame.source_bit_depth();
-    let layout = current.frame.layout();
     let points = current.points(request)?;
     // Different leaves can select different pictures in the same record.
     // Keep one plan per probe and replay each producer once, without maps.
@@ -273,7 +277,7 @@ fn av2_samples(
             results[index] = Err(Link::OutsideCrop);
             continue;
         };
-        let Some(read) = av2_read(copy, map, coded) else {
+        let Some(read) = av2_read(copy, map, layout, component, coded) else {
             continue;
         };
         let Ok(reference) = av2_references::resolve(session, action, owner.picture, read.source)

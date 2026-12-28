@@ -71,7 +71,7 @@ pub(super) fn probe(
             ).map_err(|error| match error {
                 DependencyError::Region { reason: Link::Unverified, .. } =>
                     ProbeError::Unavailable(if model == VideoProbes::Av2Blocks {
-                        "AV2 trace requires a whole-picture inactive BRU copy or verified unfiltered, unscaled single-reference integer translation without weighting or residuals (8- or 10-bit Y only). Both modes require an output without display grain"
+                        "AV2 trace requires a whole-picture inactive BRU copy or verified unfiltered, unscaled single-reference integer translation without weighting or residuals (8- or 10-bit Y and 4:2:0, 4:2:2 or 4:4:4 Cb/Cr). Chroma translation requires one owning luma block and integer displacement on both component axes. Both modes require an output without display grain"
                     } else {
                         "VVC trace requires verified unfiltered, unscaled translation (Skip or AMVP without coded residuals) for Y or 4:2:0, 4:2:2 or 4:4:4 Cb/Cr. When deblocking is enabled, select a point beyond its possible writes at coding and transform block edges. Two lists require default averaging without DMVR or BDOF. Explicit weights require one list and 8, 10 or 12 bits"
                     }),

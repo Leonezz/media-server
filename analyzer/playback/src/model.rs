@@ -130,6 +130,18 @@ pub struct Av2Translation {
 
 impl Av2Translation {
     pub const DENOMINATOR: u8 = 8;
+
+    /// Units of the original AV2 MV per sample on each component axis.
+    pub fn component_denominators(
+        layout: crate::PlaneLayout,
+        component: crate::reconstruction::Component,
+    ) -> Option<[u8; 2]> {
+        if layout == crate::PlaneLayout::Yuv440 {
+            return None;
+        }
+        let (sx, sy) = layout.sampling(component)?;
+        Some([Self::DENOMINATOR << sx, Self::DENOMINATOR << sy])
+    }
 }
 
 /// A local list entry and the actual producer occupying the pre-refresh slot.

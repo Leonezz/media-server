@@ -43,7 +43,9 @@ pub enum Operation {
     Pixel,
     /// Follow verified prediction inputs at --xy. AV2 supports whole-picture
     /// inactive BRU copies and unfiltered, unscaled single-reference integer
-    /// translation without weighting or residuals (8- or 10-bit Y only).
+    /// translation without weighting or residuals (8- or 10-bit Y and
+    /// 4:2:0, 4:2:2 or 4:4:4 Cb/Cr). Chroma needs a single owning luma
+    /// block and an integer displacement on both component axes.
     /// Both AV2 modes require an output without display grain. VVC
     /// supports unfiltered translational Skip or AMVP
     /// without coded residuals for Y and 4:2:0, 4:2:2 or 4:4:4 Cb/Cr.

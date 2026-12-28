@@ -315,7 +315,7 @@ mod tests {
     const OVERLAY: &[u8] = include_bytes!("../../../../codec/av2/tests/data/avm-overlay.ivf");
 
     #[test]
-    fn integer_luma_applies_the_crop_only_to_the_visible_lock() {
+    fn integer_translation_applies_the_crop_only_to_the_visible_lock() {
         // Replace only the sequence header with a 2/1/2/1 crop (§5.4.1).
         // AVM 1.0.0 decodes 125x93. Both visible Y(0,0) in output 1 and
         // visible Y(32,32) in output 11 equal 44.
@@ -330,10 +330,10 @@ mod tests {
             ],
         );
         let s = Inputs::from_bytes("crop.ivf", data.into(), None).unwrap();
-        let probe = |picture, visible| {
+        let probe = |picture, component, visible| {
             let request = Request {
                 picture: PictureId(picture),
-                component: Component::Y,
+                component,
                 positions: Positions::Lock {
                     visible,
                     display: None,
@@ -343,7 +343,7 @@ mod tests {
                 .unwrap()
                 .remove(0)
         };
-        let sample = probe(5, (0, 0)).unwrap();
+        let sample = probe(5, Component::Y, (0, 0)).unwrap();
         assert_eq!((sample.coded, sample.value), ((2, 2), 44));
         let Sources::Single(source) = sample.sources else {
             panic!()
@@ -352,7 +352,31 @@ mod tests {
         // Extension ends at the coded edge (0,0) or (16,95), outside
         // the source's visible window. Never clamp to the crop instead.
         for visible in [(14, 14), (62, 0)] {
-            assert!(matches!(probe(4, visible), Err(Link::OutsideCrop)));
+            assert!(matches!(
+                probe(4, Component::Y, visible),
+                Err(Link::OutsideCrop)
+            ));
+        }
+        // AVM: in 4:2:0 the bottom chroma row remains visible even though
+        // the final luma row is cropped. The top-left chroma cell is gone.
+        for (component, value, bottom) in [(Component::Cb, 127, 148), (Component::Cr, 187, 49)] {
+            let sample = probe(5, component, (0, 0)).unwrap();
+            assert_eq!((sample.coded, sample.value), ((1, 1), value));
+            let Sources::Single(input) = sample.sources else {
+                panic!()
+            };
+            assert_eq!(input.reads[0].at, (17, 17));
+            assert!(matches!(
+                probe(4, component, (30, 30)),
+                Err(Link::OutsideCrop)
+            ));
+            let sample = probe(4, component, (62, 0)).unwrap();
+            assert_eq!((sample.coded, sample.value), ((32, 1), bottom));
+            let Sources::Single(input) = sample.sources else {
+                panic!()
+            };
+            assert_eq!(input.reads[0].at, (8, 47));
+            assert_eq!(input.reads[0].extended_from, Some((8, 48)));
         }
     }
 

@@ -84,8 +84,12 @@ pub enum Operation {
         ref_idx: u8,
         slot: u8,
         source_unit: SubUnitId,
+        /// The signed MV always uses eighths of a luma sample.
         delta: [i32; 2],
         denominator: u8,
+        /// Units per horizontal and vertical chroma sample, respectively.
+        #[serde(skip_serializing_if = "Option::is_none")]
+        component_denominators: Option<[u8; 2]>,
     },
     VvcSkip(VvcPrediction),
     VvcAmvpNoResidual(VvcPrediction),
@@ -149,14 +153,14 @@ pub type Graph = DependencyGraph<Node>;
 
 /// Verify the requested coordinate separately from the decoder's actual
 /// source address. Extension is meaningful only when the two differ.
-fn matches_translation(coded: Point, delta: [i32; 2], read: SampleRead) -> bool {
-    let d = i32::from(Av2Translation::DENOMINATOR);
-    if delta.iter().any(|v| v % d != 0) {
+fn matches_translation(coded: Point, delta: [i32; 2], axes: [u8; 2], read: SampleRead) -> bool {
+    let [dx, dy] = axes.map(i32::from);
+    if delta[0] % dx != 0 || delta[1] % dy != 0 {
         return false;
     }
     let requested = (
-        i64::from(coded.0) + i64::from(delta[0] / d),
-        i64::from(coded.1) + i64::from(delta[1] / d),
+        i64::from(coded.0) + i64::from(delta[0] / dx),
+        i64::from(coded.1) + i64::from(delta[1] / dy),
     );
     let at = (i64::from(read.at.0), i64::from(read.at.1));
     let extended = read
@@ -217,19 +221,22 @@ impl Node {
                 source_unit,
                 delta,
                 denominator,
+                component_denominators,
                 ..
             } = leg.operation
             {
                 let [read] = leg.reads.as_slice() else {
                     return Err(Link::InputMismatch);
                 };
+                let axes = Av2Translation::component_denominators(sample.layout, address.component)
+                    .ok_or(Link::InputMismatch)?;
                 if source.units.first() != Some(&source_unit)
-                    || address.component != Component::Y
+                    || component_denominators != (address.component != Component::Y).then_some(axes)
                     || !matches!(sample.bit_depth, 8 | 10)
                     || denominator != Av2Translation::DENOMINATOR
                     || read.role != ReadRole::IntegerSample
                     || read.value != sample.value
-                    || !matches_translation(sample.coded, delta, *read)
+                    || !matches_translation(sample.coded, delta, axes, *read)
                 {
                     return Err(Link::InputMismatch);
                 }

@@ -54,6 +54,7 @@ fn integer_luma_follows_slot_reads_through_a_deferred_and_a_hidden_producer() {
         assert_eq!(op["slot"], slot);
         assert_eq!(op["delta"], json!(delta));
         assert_eq!(op["denominator"], 8);
+        assert!(op.get("component_denominators").is_none());
         let link = if index == 0 {
             json!({"node": 1})
         } else {
@@ -127,7 +128,9 @@ fn integer_luma_keeps_the_actual_edge_read_and_rejects_coincidental_matches() {
         assert_eq!(edge["role"], "integer_sample");
     }
     for (file, id, xy, component) in [
-        (overlay, "5", "0,0", "cb"),
+        (overlay, "4", "16,16", "cb"), // Y is integer, Cb has a vertical half-pel
+        (mono, "1", "0,0", "cr"),      // no chroma plane
+        (filtered, "2", "16,48", "cb"), // shared chroma block, integer Y and MV
         (overlay, "7", "0,0", "y"),    // compound
         (tiles, "3", "192,0", "y"),    // partial BRU
         (mono, "3", "0,0", "y"),       // fractional vertical MV
@@ -151,6 +154,125 @@ fn integer_luma_keeps_the_actual_edge_read_and_rejects_coincidental_matches() {
             4,
         );
     }
+}
+
+#[test]
+fn integer_chroma_keeps_raw_luma_motion_and_uses_both_component_axes() {
+    let overlay = "../../codec/av2/tests/data/avm-overlay.ivf";
+    let h422 = "../../codec/av2/tests/data/avm-translation-422.obu";
+    let h444 = "../../codec/av2/tests/data/avm-translation-444-10.obu";
+    // AVM 1.0.0 lossless, two 64x64 pictures, one translated 64x64 leaf.
+    // The raw YUV input and avmdec output match byte for byte. The second
+    // picture samples the first at (-6,+3) and (-3,-5) in luma coordinates.
+    for (file, picture, mv, axes, depth, cases) in [
+        (
+            h422,
+            "1",
+            [-48, 24],
+            [16, 8],
+            8,
+            [
+                ("0,0", [0, 0], [0, 3], Some([-3, 3]), [82, 134]),
+                ("17,11", [8, 11], [5, 14], None, [148, 24]),
+                ("63,63", [31, 63], [28, 63], Some([28, 66]), [146, 94]),
+            ],
+        ),
+        (
+            h444,
+            "1",
+            [-24, -40],
+            [8, 8],
+            10,
+            [
+                ("0,0", [0, 0], [0, 0], Some([-3, -5]), [293, 490]),
+                ("17,11", [17, 11], [14, 6], None, [547, 820]),
+                ("63,63", [63, 63], [60, 58], None, [287, 184]),
+            ],
+        ),
+    ] {
+        for (xy, coded, at, extended, values) in cases {
+            for (component, value) in ["cb", "cr"].into_iter().zip(values) {
+                let r = report(&[
+                    "video",
+                    "trace",
+                    file,
+                    "--picture",
+                    picture,
+                    "--xy",
+                    xy,
+                    "--component",
+                    component,
+                    "--require-complete",
+                ]);
+                let node = &r["data"]["graph"]["nodes"][0];
+                assert_eq!(node["address"]["at"], json!(coded));
+                assert_eq!(node["bit_depth"], depth);
+                assert_eq!(node["value"], value);
+                assert_eq!(node["value"], r["data"]["samples"]["value"]);
+                let op = &node["operations"][0];
+                assert_eq!(op["operation"], "av2_integer_translation");
+                assert_eq!(op["picture"], 0);
+                assert_eq!(op["delta"], json!(mv));
+                assert_eq!(op["denominator"], 8);
+                assert_eq!(op["component_denominators"], json!(axes));
+                assert_eq!(op["edges"][0]["at"], json!(at));
+                assert_eq!(op["edges"][0]["extended_from"], json!(extended));
+                assert_eq!(op["edges"][0]["value"], value);
+            }
+        }
+    }
+    for (component, value) in [("cb", 128), ("cr", 188)] {
+        let r = report(&[
+            "video",
+            "trace",
+            overlay,
+            "--picture",
+            "5",
+            "--xy",
+            "0,0",
+            "--component",
+            component,
+            "--depth",
+            "1",
+            "--require-complete",
+        ]);
+        let nodes = r["data"]["graph"]["nodes"].as_array().unwrap();
+        assert_eq!(nodes.len(), 2);
+        for (node, picture, at) in [(&nodes[0], 2, [16, 16]), (&nodes[1], 0, [24, 24])] {
+            let op = &node["operations"][0];
+            assert_eq!(op["picture"], picture);
+            assert_eq!(op["component_denominators"], json!([16, 16]));
+            assert_eq!(op["edges"][0]["at"], json!(at));
+            assert_eq!(op["edges"][0]["value"], value);
+        }
+    }
+}
+
+#[test]
+fn integer_chroma_checks_the_selected_planes_filters_even_for_equal_values() {
+    // AVM 1.0.0: both pictures have Cb=227 and Cr=798 at these positions.
+    // Only the Cr plane skips deblocking.
+    let file = "../../codec/av2/tests/data/avm-422-coupled-stripe-10.obu";
+    let args = |component| {
+        [
+            "video",
+            "trace",
+            file,
+            "--picture",
+            "1",
+            "--xy",
+            "0,0",
+            "--component",
+            component,
+        ]
+    };
+    probe(&args("cb"), 4);
+    let out = report(&args("cr"));
+    let op = &out["data"]["graph"]["nodes"][0]["operations"][0];
+    assert_eq!(op["component_denominators"], json!([16, 8]));
+    assert_eq!(op["delta"], json!([0, 56]));
+    assert_eq!(op["edges"][0]["at"], json!([0, 7]));
+    assert_eq!(op["edges"][0]["value"], 798);
 }
 
 #[test]

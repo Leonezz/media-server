@@ -266,6 +266,7 @@ fn video_probes(_codec: &CodecKind, decode: Availability, candidates: bool) -> V
                 }
             }
             VideoProbes::CodingUnits | VideoProbes::Av2Blocks => {
+                use analyzer_playback::PlaneLayout;
                 let (block, motion, denominator) = if video.probes == VideoProbes::Av2Blocks {
                     (
                         "av2_luma_blocks",
@@ -278,18 +279,17 @@ fn video_probes(_codec: &CodecKind, decode: Availability, candidates: bool) -> V
                 probes["block_model"] = block.into();
                 probes["motion_model"] = motion.into();
                 probes["motion_denominator"] = denominator.into();
+                probes["trace_chroma_layouts"] = json!([
+                    PlaneLayout::Yuv420,
+                    PlaneLayout::Yuv422,
+                    PlaneLayout::Yuv444
+                ]);
                 probes["trace_model"] = if video.probes == VideoProbes::Av2Blocks {
                     probes["trace_modes"] = json!(["av2_inactive_copy", "av2_integer_translation"]);
-                    probes["trace_translation_components"] = json!(["y"]);
+                    probes["trace_translation_components"] = json!(["y", "cb", "cr"]);
                     probes["trace_translation_bit_depths"] = json!([8, 10]);
                     "av2_unfiltered_translation"
                 } else {
-                    use analyzer_playback::PlaneLayout;
-                    probes["trace_chroma_layouts"] = json!([
-                        PlaneLayout::Yuv420,
-                        PlaneLayout::Yuv422,
-                        PlaneLayout::Yuv444
-                    ]);
                     probes["trace_weighted_bit_depths"] = json!([8, 10, 12]);
                     probes["trace_modes"] = json!(["vvc_skip", "vvc_amvp_no_residual"]);
                     probes["trace_blends"] = json!(["single_list", "bidirectional_average"]);

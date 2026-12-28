@@ -545,7 +545,10 @@ fn local_block_maps_distinguish_direct_references_from_sample_dependencies() {
                 video["trace_modes"],
                 json!(["av2_inactive_copy", "av2_integer_translation"])
             );
-            assert_eq!(video["trace_translation_components"], json!(["y"]));
+            assert_eq!(
+                video["trace_translation_components"],
+                json!(["y", "cb", "cr"])
+            );
             assert_eq!(video["trace_translation_bit_depths"], json!([8, 10]));
         } else {
             assert_eq!(video["trace_model"], "vvc_unfiltered_translation");
@@ -564,11 +567,11 @@ fn local_block_maps_distinguish_direct_references_from_sample_dependencies() {
                 json!(["vvc_skip", "vvc_amvp_no_residual"])
             );
             assert_eq!(video["trace_weighted_bit_depths"], json!([8, 10, 12]));
-            assert_eq!(
-                video["trace_chroma_layouts"],
-                json!(["Yuv420", "Yuv422", "Yuv444"])
-            );
         }
+        assert_eq!(
+            video["trace_chroma_layouts"],
+            json!(["Yuv420", "Yuv422", "Yuv444"])
+        );
         assert_eq!(video["trace"], "available");
         assert_eq!(video["max_trace_depth"], 3);
         assert_eq!(video["verified_references"], "available");

@@ -6,6 +6,7 @@ use analyzer_playback::{
     model::{
         Av2Block, Av2BlockReference, Av2Prediction, Av2Translation, BlockRect, PictureGeometry,
     },
+    reconstruction::Component,
 };
 use codec_av2::{
     assembly::Av2CodedFrame,
@@ -195,12 +196,13 @@ impl Observation {
 
     /// Use the decoder's actual integer MC path and edge extension, then
     /// bind its leaf to the same tile and sources as the block display.
-    pub(super) fn integer_luma_at(
+    pub(super) fn integer_sample_at(
         &self,
+        component: Component,
         (x, y): (u32, u32),
-    ) -> Option<(Av2Block, native::IntegerLuma)> {
-        let read = self.map.integer_luma_at(x, y)?;
-        Some((self.project(self.map.at(x, y)?)?, read))
+    ) -> Option<(Av2Block, native::IntegerSample)> {
+        let (block, read) = self.map.integer_sample_at(component as usize, x, y)?;
+        Some((self.project(block)?, read))
     }
 
     fn project(&self, block: &native::Block) -> Option<Av2Block> {
