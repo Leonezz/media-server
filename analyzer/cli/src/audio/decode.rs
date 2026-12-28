@@ -126,6 +126,8 @@ fn sample_code(code: &AudioSampleCode) -> Value {
         AudioSampleKind::WarmUp => "warm_up",
         AudioSampleKind::RiceResidual => "rice_residual",
         AudioSampleKind::RawResidual => "raw_residual",
+        AudioSampleKind::GolombResidual => "golomb_residual",
+        AudioSampleKind::LowBits => "low_bits",
         AudioSampleKind::ImplicitZero => "implicit_zero",
     };
     json!({"kind":kind, "samples":code.samples, "sources":sources(&code.sources)})

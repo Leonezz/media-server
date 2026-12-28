@@ -47,6 +47,8 @@ pub enum AlacError {
     ShiftedBytes(u8),
     #[error("ALAC verbatim element has a separate low-byte plane")]
     EscapeShift,
+    #[error("ALAC low plane of {shift} bits leaves no coded high bits at depth {depth}")]
+    InvalidLowPlane { depth: u8, shift: u8 },
     #[error(
         "unsupported ALAC residual precision at {depth} bits with {shift} low bits and {channels} channels"
     )]
@@ -69,6 +71,25 @@ pub enum AlacError {
     ResidualOverflow,
     #[error("reconstructed ALAC sample {sample} in channel {channel} exceeds {depth} bits")]
     PcmRange { channel: u8, sample: u32, depth: u8 },
+}
+
+impl AlacError {
+    /// Recognized syntax outside this implementation's capabilities.
+    /// An unsupported configuration must not be diagnosed as damaged data.
+    pub const fn is_unsupported(&self) -> bool {
+        matches!(
+            self,
+            Self::Version(_)
+                | Self::LayoutVersionFlags(_)
+                | Self::LayoutTag(_)
+                | Self::PacketChannelLimit(_)
+                | Self::PacketSampleLimit(_)
+                | Self::ElementLimit
+                | Self::UnsupportedElement(_)
+                | Self::UnsupportedPrediction(_)
+                | Self::ResidualWidth { .. }
+        )
+    }
 }
 
 impl Diagnostic for AlacError {
@@ -100,6 +121,9 @@ impl Diagnostic for AlacError {
             Self::ReservedHeader => reason!("alac.reserved_header"),
             Self::ShiftedBytes(bytes) => reason!("alac.shifted_bytes", bytes),
             Self::EscapeShift => reason!("alac.escape_shift"),
+            Self::InvalidLowPlane { depth, shift } => {
+                reason!("alac.invalid_low_plane", depth, shift)
+            }
             Self::ResidualWidth {
                 depth,
                 shift,

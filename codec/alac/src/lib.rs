@@ -10,7 +10,8 @@ mod packet;
 mod residual;
 
 pub use audio::{
-    AudioData, AudioElement, Compressed, PredictionMode, Predictor, ShiftedBytes, Verbatim,
+    AudioData, AudioElement, ChannelMix, Compressed, PredictionMode, Predictor, ShiftedBytes,
+    Verbatim,
 };
 pub use config::{BitDepth, CompatibleVersion, MagicCookie, SpecificConfig};
 pub use error::AlacError;
