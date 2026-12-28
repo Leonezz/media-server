@@ -223,6 +223,14 @@ enum RowSyntax {
     Subsets,
 }
 
+impl RowSyntax {
+    // Only the full picture reader retains an ALF decision for every
+    // CTU until the post-SAO pass. Tile-local grids are not composited.
+    fn reads_alf(self, config: &VvcConfig) -> bool {
+        self == Self::Subsets && config.picture().tile_count() == 1
+    }
+}
+
 impl Sampling {
     fn wavefront<S>(&self, au: &CodedPicture<'_, S>) -> bool {
         matches!(self, Self::PerSample(RowSyntax::Subsets))
@@ -369,6 +377,13 @@ fn single_row_tiles(config: &VvcConfig) -> bool {
         .is_some_and(|grid| grid.pps_tile_row_height_minus1.iter().all(|&h| h == 0))
 }
 
+fn slice_alf<S>(au: &CodedPicture<'_, S>, slice: &crate::access::VvcSliceHeader) -> bool {
+    slice
+        .sh_alf_enabled_flag
+        .or(au.picture_header().ph_alf_enabled_flag)
+        == Some(true)
+}
+
 fn slice_sao<S>(au: &CodedPicture<'_, S>, slice: &crate::access::VvcSliceHeader) -> bool {
     let ph = au.picture_header();
     slice
@@ -418,8 +433,7 @@ fn use_subset_reader<S>(au: &CodedPicture<'_, S>) -> bool {
     let sao = slice_sao(au, slice);
     let rows = (wpp || sao) && height > ctu && !single_row_tiles(config);
     let supported = if slice.slice_type() == crate::access::VvcSliceType::I {
-        let alf = slice.sh_alf_enabled_flag.or(ph.ph_alf_enabled_flag) == Some(true);
-        (rows || alf) && intra_row_sequence(config) && pps.tile_count() == 1
+        (rows || slice_alf(au, slice)) && intra_row_sequence(config) && pps.tile_count() == 1
     } else {
         rows && config.is_independent_layer()
             && seq.prefix.sps_chroma_format_idc == VvcChromaFormat::Yuv420
@@ -672,7 +686,6 @@ fn check_inter_traversal<S>(
     rows: RowSyntax,
 ) -> Result<(), DecodeError> {
     let config = au.config();
-    let ph = au.picture_header();
     let [slice] = au.slices() else {
         return Err(DecodeError::Unsupported(
             "multi-slice coding-unit traversal",
@@ -682,7 +695,7 @@ fn check_inter_traversal<S>(
     check_rows(au, sao, rows)?;
     if walker_sequence(config).is_err()
         || slice.slice_type() == crate::access::VvcSliceType::I
-        || slice.sh_alf_enabled_flag.or(ph.ph_alf_enabled_flag) == Some(true)
+        || (slice_alf(au, slice) && !rows.reads_alf(config))
     {
         return Err(DecodeError::Unsupported(reason));
     }

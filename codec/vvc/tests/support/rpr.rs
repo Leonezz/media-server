@@ -71,7 +71,7 @@ pub const REVERSE_BOTH: &[u8] = &[
 ];
 
 /// POC 9 with ALF, a scaled PPS and TMVP disabled as below. VTM 24.0
-/// decodes this combination but the public CTU traversal lacks ALF syntax.
+/// decodes it. The single-row RPR walker does not read ALF CTU syntax.
 pub fn alf() -> Vec<u8> {
     let b = include_bytes!("../vtm-gdr-p.vvc");
     [

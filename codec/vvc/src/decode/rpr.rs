@@ -82,7 +82,7 @@ impl<'a> Sampler<'a> {
         let seq = config.sequence();
         let sh = walker.slice_header();
         let layout = walker.layout();
-        if sh.sh_alf_enabled_flag
+        if sh.sh_alf_enabled_flag != super::slice_alf(au, &au.slices()[0])
             || sh.sh_explicit_scaling_list_used_flag != aps.scaling.is_some()
             || sh.sh_lmcs_used_flag != aps.lmcs.is_some()
         {

@@ -1326,6 +1326,61 @@ fn check_intra_row_tail(stream: &[u8], offset: usize, start: usize, digests: [&s
     }
 }
 
+// VTM 24.0 low-delay P and B, CTUSize=64, 10-bit 4:2:0, WPP,
+// SAO, ALF and CCALF. A moving checkerboard with chroma derived
+// from luma differences. SwitchPocPeriod=1 with a 2x ratio on
+// both axes. POC 2 has only the filtered POC 1 in its active lists.
+const RPR_CC_P: &[u8] = include_bytes!("../vtm-rpr-wpp-ccalf-p.vvc");
+const RPR_CC_B: &[u8] = include_bytes!("../vtm-rpr-wpp-ccalf-b.vvc");
+
+#[test]
+fn resampled_rows_keep_alf_and_cross_component_filters_in_the_reference_picture() {
+    for (stream, offsets, trace, pixels) in [
+        (
+            RPR_CC_P,
+            &[204][..],
+            "80fd590aee2269c9e6170d32eb119bdb346476d7afdf40be06160b7e568c0401",
+            [
+                "c837be7ef5437f74ee27d348bf0278b69e868cf2483578ad4f5d793828a32954",
+                "b0c20f9b358515058b28d1c6cac60563c79a46ae15c8331b5a319065db2e2ddc",
+                "b866979e718ed0c074515be46e51e6db2c77c222e2a00d665aca744f26d7183d",
+            ],
+        ),
+        (
+            RPR_CC_B,
+            &[],
+            "20daa1cd79f335847a7d1ea1b6adb82ac333c254df38f250955c643dd7337500",
+            [
+                "0cb10683878cfa230dd1fc162c3531487aacc05f1678396abd721e835a8593b6",
+                "36c1eaa879106afa57d1dd6ebffd7eeb5a84a3c95d24e380c19bcb8f483b4571",
+                "b3e78603fe86c44952f8e90bff1cd7bec4360644c945301c6a8c88186eebc1d7",
+            ],
+        ),
+    ] {
+        let pictures = check_rows(stream, offsets, trace, pixels);
+        let frames = assemble(stream);
+        let mut replay = Decoder::with_block_maps(BUDGET);
+        for (i, frame) in frames[..2].iter().enumerate() {
+            let bare = replay.decode_without_block_map(frame).unwrap().unwrap();
+            assert_eq!(bare.block_map(), Err(BlockMapError::Disabled));
+            same_picture(&pictures[i], &bare);
+        }
+        let last = replay.decode(&frames[2]).unwrap().unwrap();
+        same_picture(&pictures[2], &last);
+        assert_eq!(last.block_map(), pictures[2].block_map());
+        assert_motion(&last, (0, 0), 0, 1, [32, 0]);
+        let sh = &frames[2].slices()[0];
+        assert_eq!(sh.sh_alf_cc_cr_aps_id, Some(6));
+        if stream == RPR_CC_P {
+            // Cr uses APS 7 in the downscaled picture. In POC 2 both
+            // CC filters switch to APS 6 while chroma ALF still uses 7.
+            assert_eq!(frames[1].slices()[0].sh_alf_cc_cr_aps_id, Some(7));
+            assert_eq!(sh.sh_alf_cc_cb_aps_id, Some(6));
+            assert_eq!(sh.sh_alf_aps_id_chroma, Some(7));
+        }
+    }
+}
+
 #[test]
 fn row_failure_points_at_the_subset_and_invalidates_the_prediction_chain() {
     let entries = explicit_entries();
@@ -1341,6 +1396,8 @@ fn row_failure_points_at_the_subset_and_invalidates_the_prediction_chain() {
         (WPP_IMPLICIT, 1474, 128, 3, 29, 1), // invalid final offset register
         (WPP_IMPLICIT, 1476, 1, 3, 29, 1),   // rbsp_trailing_bits()
         (WPP_INTRA_CCLM, 1505, 1, 1, 14, 1), // after the top-only CCLM CU
+        (RPR_CC_P, 6170, 1, 1, 205, 1),      // Cr CCALF, explicit entry
+        (RPR_CC_B, 5302, 1, 1, 144, 1),      // luma ALF, implicit entry
         (WPP_DENSE, 1691, 1, 0, 0, 0),       // CTU row ends before tile
         (WPP_DENSE, 1944, 1, 1, 505, 1),     // bottom of first tile
         (SAO_WIDE, 1403, 1, 0, 0, 1),        // row 1, same subset as row 0
@@ -1369,7 +1426,7 @@ fn row_failure_points_at_the_subset_and_invalidates_the_prediction_chain() {
                 1403 => Some("end_of_slice_one_bit"),
                 1458 => Some("byte_alignment_bit_equal_to_one"),
                 1466 | 1473 | 4773 | 4788 => Some("byte_alignment_bit_equal_to_zero"),
-                1476 | 1505 => Some("rbsp_alignment_zero_bit"),
+                1476 | 1505 | 6170 | 5302 => Some("rbsp_alignment_zero_bit"),
                 _ => None,
             } {
                 let error = source.downcast_ref::<DecodeError>().unwrap();

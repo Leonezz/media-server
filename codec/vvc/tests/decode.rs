@@ -302,10 +302,18 @@ fn real_references_still_use_the_cold_gdr_walker_after_recovery() {
 
 #[test]
 fn unsupported_resampling_invalidates_the_replay_until_a_fresh_clvss() {
+    reject_alf_resampling(&rpr::alf(), 9);
+    // VTM 24.0, 144x144 -> 72x72 -> 144x144. The first P slice has
+    // one tile. The second signals CCALF for both components over
+    // three tile columns, with loop filtering across their boundaries.
+    reject_alf_resampling(include_bytes!("vtm-rpr-wpp-alf-tiles.vvc"), 2);
+}
+
+fn reject_alf_resampling(stream: &[u8], poc: i32) {
     let mut order = VvcOutputOrder::default();
     let mut support = DecodeSupport::default();
     let mut decoders = [Decoder::default(), Decoder::with_block_maps(128 * 1024)];
-    let units = assemble(&rpr::alf());
+    let units = assemble(stream);
     let (last, prefix) = units.split_last().unwrap();
     for au in prefix {
         support
@@ -316,7 +324,8 @@ fn unsupported_resampling_invalidates_the_replay_until_a_fresh_clvss() {
         }
     }
     let batch = order.observe(last, ()).unwrap();
-    assert_eq!(batch.poc, 9);
+    assert_eq!(batch.poc, poc);
+    assert_eq!(last.slices()[0].sh_alf_enabled_flag, Some(true));
     assert!(batch.references[0].lists[0].iter().any(|r| {
         r.active
             && matches!(r.source, VvcReferenceSource::Picture { .. })
