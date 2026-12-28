@@ -529,7 +529,12 @@ fn native_filter_rows<S>(au: &CodedPicture<'_, S>) -> bool {
     let multirow = multirow_syntax(au, slice);
     let tiled = tiled_transforms(config);
     config.picture().tile_count() == 1
-        && intra_row_sequence(config)
+        && (intra_row_sequence(config)
+            || (!wpp
+                && row_tools_supported(config)
+                && seq.prefix.sps_chroma_format_idc == VvcChromaFormat::Yuv420
+                // Split chroma transform trees have a separate mode reader.
+                && (!tiled || !chroma_bdpcm(config))))
         && (intra
             || ((!wpp || (tiled && !multirow))
                 && inter_row_tools(config)

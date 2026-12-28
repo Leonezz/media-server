@@ -72,13 +72,12 @@ impl Reader<'_, '_> {
         }
         let centre = self.neighbours.index(info.x0 + w / 2, info.y0 + h / 2);
         let cell = self.neighbours.cells[centre];
-        if cell.mode.pred_mode != Some(CuPredMode::Intra) {
-            return Err(DecodeError::InconsistentPicture);
-        }
-        let luma = if cell.mode.mip {
-            INTRA_PLANAR
-        } else {
-            cell.mode.intra_pred_mode_y
+        // §8.4.3 uses DC when the collocated luma CU uses IBC.
+        let luma = match cell.mode.pred_mode {
+            Some(CuPredMode::Ibc) => oxideav_h266::leaf_cu::INTRA_DC,
+            Some(CuPredMode::Intra) if cell.mode.mip => INTRA_PLANAR,
+            Some(CuPredMode::Intra) => cell.mode.intra_pred_mode_y,
+            _ => return Err(DecodeError::InconsistentPicture),
         };
 
         // The public dual-tree entry reads the mode followed by one

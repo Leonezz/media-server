@@ -1595,16 +1595,56 @@ fn without_suffix_sei_from(stream: &[u8], start: usize) -> Vec<VvcAccessUnit> {
 const BDPCM_WPP: &[u8] = include_bytes!("../vvenc-bdpcm-wpp.vvc");
 
 #[test]
-fn native_slice_dispatch_never_retains_an_unverified_chroma_edge() {
-    // IDR from vvenc-bdpcm's source with SAO=1. The combined backend
-    // dispatcher corrupts two Cb and four Cr samples in this single tree.
+fn row_decoder_keeps_chroma_and_block_maps_with_ibc_and_bdpcm_enabled() {
+    // VTM 24.0 DecoderApp -d 10. The native single-tree dispatcher
+    // changed two Cb and four Cr samples with SAO enabled on this IDR.
     let sao = include_bytes!("../vvenc-bdpcm-sao.vvc");
+    for au in [assemble(sao), without_suffix_sei_from(sao, 0)] {
+        for budget in [0, 4 * BUDGET] {
+            let mut decoder = Decoder::with_block_maps(budget);
+            let pic = decoder.decode(&au[0]).unwrap().unwrap();
+            assert_eq!(pic.poc(), 3);
+            assert_eq!(
+                native_sha256(&pic),
+                "c1148c29671c6f030f5d71787547dec4f0f2aba857e44fc35e60fc40bafca43a"
+            );
+            if budget > 0 {
+                assert_eq!(pic.block_map().unwrap().units().len(), 1425);
+            }
+        }
+    }
+    // Exercise both trees, the DPB across RADL and CRA, and ALF.
+    for (bytes, count, blocks) in [
+        (VVENC, 12, 471),
+        (include_bytes!("../vvenc-cra.vvc").as_slice(), 37, 1581),
+        (
+            include_bytes!("../vvenc-all-intra.vvc").as_slice(),
+            12,
+            1074,
+        ),
+        (include_bytes!("../vvenc-hdr.vvc").as_slice(), 5, 607),
+    ] {
+        let pictures = alongside(bytes, BUDGET);
+        assert_eq!(pictures.len(), count);
+        assert_eq!(
+            pictures
+                .iter()
+                .map(|p| p.block_map().unwrap().units().len())
+                .sum::<usize>(),
+            blocks
+        );
+    }
+}
+
+#[test]
+fn native_slice_dispatch_never_retains_an_unverified_chroma_edge() {
     for mut decoder in [
         Decoder::default(),
         Decoder::with_block_maps(0),
         Decoder::with_block_maps(BUDGET),
     ] {
-        for (stream, first_bad) in [(&sao[..], 0), (BDPCM_WPP, 4)] {
+        {
+            let (stream, first_bad) = (BDPCM_WPP, 4);
             let units = assemble(stream);
             for (au, (poc, sha256)) in units[..first_bad].iter().zip([
                 (
@@ -1655,11 +1695,7 @@ fn native_slice_dispatch_never_retains_an_unverified_chroma_edge() {
             // remains safe to decode with no evidence or map budget.
             // Also keep all prior hashes and drop only the DPH that
             // would identify the wrong POC 5 samples.
-            let cases: &[(usize, usize)] = if first_bad == 0 {
-                &[(0, 0)]
-            } else {
-                &[(0, 1), (first_bad, first_bad)]
-            };
+            let cases = &[(0, 1), (first_bad, first_bad)];
             for &(start, risk) in cases {
                 let bare = without_suffix_sei_from(stream, start);
                 for (i, au) in bare[..risk].iter().enumerate() {
@@ -5547,11 +5583,8 @@ fn budget_loss_and_per_picture_opt_out_do_not_poison_later_pictures() {
     for picture in alongside(VTM, 0) {
         assert_eq!(picture.block_map(), Err(BlockMapError::BudgetExceeded));
     }
-    for picture in alongside(VVENC, BUDGET) {
-        assert!(matches!(
-            picture.block_map(),
-            Err(BlockMapError::Unsupported(_))
-        ));
+    for picture in alongside(VVENC, 0) {
+        assert_eq!(picture.block_map(), Err(BlockMapError::BudgetExceeded));
     }
 }
 

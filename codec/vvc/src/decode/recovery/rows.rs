@@ -122,6 +122,8 @@ impl Neighbours {
             mpm_above: b,
             mpm_left_available: a.is_some(),
             mpm_above_available: b.is_some(),
+            left_ibc: left.and_then(|r| r.pred_mode) == Some(CuPredMode::Ibc),
+            above_ibc: above.and_then(|r| r.pred_mode) == Some(CuPredMode::Ibc),
             left_cu_skip: self.cells[pos - 1].skip,
             above_cu_skip: self.cells[pos - self.stride].skip,
             left_intra: left.and_then(|r| r.pred_mode) == Some(CuPredMode::Intra),
