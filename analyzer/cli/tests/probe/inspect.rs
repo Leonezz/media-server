@@ -1,6 +1,41 @@
 use super::*;
 
 #[test]
+fn packet_inspection_binds_the_prefix_to_its_enclosing_sample() {
+    // The mdat's first frame and the sample at this offset are different.
+    for (file, offset, length) in [
+        ("../display-source/tests/support/hlg-main10.mp4", 209, 85),
+        ("../decode/tests/paff-samples.mp4", 868, 561),
+    ] {
+        let inspect = |selector| {
+            let result = report(&[
+                "inspect",
+                file,
+                selector,
+                "2",
+                "--layer",
+                "container",
+                "--offset",
+                &offset.to_string(),
+                "--explain",
+            ]);
+            let row = &result["data"]["rows"][0];
+            assert_eq!(
+                row["span"]["media_bits"],
+                json!([offset * 8, (offset + 4) * 8])
+            );
+            assert_eq!(row["value"], length);
+            row["explanation"]["prefix_width"].clone()
+        };
+        let expected = inspect("--record");
+        assert_eq!(expected["value"], 4);
+        assert_eq!(expected["origin"]["kind"], "description");
+        assert_eq!(expected["origin"]["id"]["entry"], 1);
+        assert_eq!(inspect("--packet"), expected);
+    }
+}
+
+#[test]
 fn vvc_and_av2_expose_source_fields_and_picture_boundaries_without_claiming_preview() {
     for (file, codec, count, units, samples, displays, record, field, value, bits, document) in [
         (
@@ -371,6 +406,35 @@ fn equal_field_names_do_not_transfer_the_sample_width_to_configuration_arrays() 
     let width = &prefix["explanation"]["prefix_width"];
     assert_eq!(width["value"], 4);
     assert_eq!(width["origin"]["record"], 1);
+    let bound = &prefix["explanation"]["length_bound"];
+    assert_eq!(bound["prefix"]["node"], prefix["node"]);
+    assert_eq!(bound["prefix"]["span"], prefix["span"]);
+    assert_eq!(bound["declared_bytes"], 64);
+    assert_eq!(bound["available_bytes"], 4);
+    assert_eq!(bound["progress"], json!({"kind":"short_by","bytes":60}));
+    assert_eq!(bound["payload"]["status"], "Truncated");
+    assert_eq!(
+        bound["payload"]["span"]["media_bits"],
+        json!([21656, 21688])
+    );
+    let payload = report(&[
+        "inspect",
+        "--demo",
+        "--record",
+        "11",
+        "--layer",
+        "frame",
+        "--path",
+        "nalu",
+        "--limit",
+        "1",
+        "--explain",
+    ]);
+    let row = &payload["data"]["rows"][0];
+    assert_eq!(row["node"], bound["payload"]["node"]);
+    assert_eq!(row["tree"], bound["tree"]);
+    assert_eq!(row["explanation"]["length_bound"], *bound);
+    assert!(row["explanation"].get("prefix_width").is_none());
     let arrays = config["data"]["rows"].as_array().unwrap();
     assert_eq!(arrays.len(), 2);
     for length in arrays {

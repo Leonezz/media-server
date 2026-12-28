@@ -3,8 +3,8 @@ use std::time::Duration;
 use client_utils::{
     sink::frame_channel,
     tap::{
-        MemoryTap, RtpWireTransport, TapDir, TapEvent, TapHandshakeEvent, TapQosEvent,
-        TapSignalingEvent, TapTransportKind,
+        MemoryTap, RtpWireTransport, TapDeliveryStep, TapDir, TapEvent, TapHandshakeEvent,
+        TapQosEvent, TapSignalingEvent, TapTransportKind,
     },
 };
 use codec_common::{audio::AudioCodecCommon, video::VideoCodecCommon};
@@ -87,11 +87,43 @@ async fn test_rtsp_tcp_interleaved_fua_lineage_e2e() {
         received.push(item);
     }
     assert_eq!(received.len() as u64, play_report.frames_received);
-    assert!(received.iter().any(|item| {
-        item.frame.video_codec_id() == Some(VideoCodecCommon::AVC)
-            && item.frame.is_video_key_frame()
-            && item.frame.payload_bytes_len() >= 9_000
-    }));
+    let video = received
+        .iter()
+        .find(|item| {
+            item.frame.video_codec_id() == Some(VideoCodecCommon::AVC)
+                && item.frame.is_video_key_frame()
+                && item.frame.payload_bytes_len() >= 9_000
+        })
+        .expect("received fragmented AVC keyframe");
+    let events = play_tap.snapshot();
+    let lineage = events
+        .iter()
+        .position(|(_, event)| {
+            matches!(event,
+                TapEvent::Qos(TapQosEvent::FrameLineage {frame_seq, units, ..})
+                    if *frame_seq == video.frame_seq && units.len() >= 6
+            )
+        })
+        .expect("lineage of the received keyframe");
+    let receipts: Vec<_> = events[lineage + 1..]
+        .iter()
+        .filter_map(|(_, event)| match event {
+            TapEvent::Qos(TapQosEvent::FrameDelivery {
+                frame_seq,
+                submission,
+                step,
+            }) if *frame_seq == video.frame_seq => Some((*step, *submission)),
+            _ => None,
+        })
+        .collect();
+    assert!(matches!(
+        receipts.as_slice(),
+        [
+            (TapDeliveryStep::Offered, None),
+            (TapDeliveryStep::Submitted, Some(id)),
+            (TapDeliveryStep::Flushed, Some(done))
+        ] if *id > 0 && id == done
+    ));
     assert!(
         received
             .iter()

@@ -264,8 +264,13 @@ configuration. A citation alone says nothing about which checks ran.
   inspecting only missing direct dependencies on demand. It retains evidence
   for missing or ambiguous fields and hashes only inspected media records.
   Record fingerprints do not identify an entire input or transport session.
-  A length shortfall needs a complete prefix and a bounded payload. Wire
-  coverage is independent and uses verified intersections in receive order.
+  A length shortfall needs a complete prefix and a bounded payload.
+  [`LengthRead`](core/src/inspect/explanation.rs) resolves either endpoint
+  of a recorded `LengthBound` within its own tree. A failed child may have
+  consumed a fraction of a fully available slice. Only `ShortBy` establishes
+  that the parent could not supply the declared bytes. Filtering a page
+  preserves the other endpoint, while cropping it out of the tree drops the pair.
+  Wire coverage is independent and uses verified intersections in receive order.
   Decode order uses the two records compared by the rule, even with audio
   or configuration changes interleaved. The FLV reader also records any
   nanosecond modifier and the preceding access units that advance a sample's
@@ -331,6 +336,21 @@ configuration. A citation alone says nothing about which checks ran.
   to the track analyzer for one record. Configuration order and physical offsets
   are independent. A failed assembly keeps the packet links and blocks decoding
   of the incomplete unit.
+- **RTP receive decisions.** A tap unit identifies the observed input, including
+  an RTX packet before decapsulation. The reorder owner records admission,
+  late arrivals and duplicates. A sequence gap or a repaired detector entry
+  carries no guarantee of frame assembly. Only contributors retained by the
+  depacketizer establish packet-to-frame links. Late links are published in
+  a new snapshot. Unknown contributors never share a timestamp-based guess.
+- **Local delivery.** The capture sink queues a media record synchronously
+  inside `start_send`. The subsequent submission event can refer only to
+  that accepted frame. The driver supplies the original frame sequence and
+  a distinct submission number for every replay. Only a matching flush
+  observation closes the link. Missing events stay unknown, even on close.
+  During teardown the driver calls only `WireTap::try_on_flush_cancelled`.
+  Each wrapper must forward this opt-in hook without waiting for a lock
+  or capacity. A busy recorder can omit the receipt.
+  Transport queries expose the step and records link back to its event IDs.
 - **AVC and HEVC Annex B.** Each parameter set has its own entry. An AUD immediately before
   a slice shares its picture. An intervening parameter set leaves the AUD independently
   selectable. [Sample export](inputs/src/export.rs) retains the selected picture's prefix
@@ -439,6 +459,12 @@ Multi-file batches and other formats publish completed recordings.
 [MP4 ingest](inputs/src/ingest/mp4/inventory.rs) lists tracks before interpreting samples.
 When a sample description is unsupported, the track retains its container metadata
 and accessible byte ranges. Browsing the recording does not require a decoder.
+The [fragment duration index](inputs/src/ingest/mp4/duration.rs) captures the
+adapter's selected declaration before sorting or discarding layout rows.
+It links a frame only when the sample is published. Defaults are scoped by
+initialization or fragment packet and syntax ordinal. Missing media, a layout
+error and an absent duration remain distinguishable. A capture-wide limit
+reports omitted rows even when an individual reverse lookup returns no rows.
 
 The [file adapter](gpui/src/stores/engine_store/files.rs) delivers progress and
 results by task ID. A partial tab retains its identity and selection when the

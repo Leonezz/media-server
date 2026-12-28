@@ -144,6 +144,33 @@ fn individual_bits_reverse_select_two_fields_of_the_same_real_byte() {
 }
 
 #[test]
+fn truncated_prefix_shows_the_reader_width_without_a_declared_length() {
+    // One FLV AVC tag, with only three bytes of the four-byte NAL length.
+    let bytes = b"FLV\x01\x01\0\0\0\x09\0\0\0\0\
+                  \x09\0\0\x08\0\0\x64\0\0\0\0\
+                  \x27\x01\0\0\0\0\0\x01\0\0\0\x13";
+    let session = Inputs::from_bytes("short.flv", bytes.as_slice().into(), None).unwrap();
+    let packet = session.packets[0].id;
+    let mut engine = engine(session);
+    engine.reduce(AppCommand::SelectAnchor(EntityAnchor::Packet(packet)));
+    let view = engine.active_tab().inspect_view.clone().unwrap();
+    let prefix = view.tree.find_by_path("nalu_length").unwrap();
+    assert_eq!(prefix.value, wire_codec::SyntaxValue::Incomplete);
+    assert_eq!(prefix.span.effective_bits, 24);
+    engine.reduce(AppCommand::SelectSyntaxNode(prefix.id));
+    let tab = engine.active_tab();
+    let width = tab.prefix_context(prefix.id).unwrap();
+    assert!(width.contains("4 B"), "{width}");
+    assert!(tab.length_context(prefix.id).is_none());
+    let text = screen(&mut Syntax::default(), tab, false, 100, 16);
+    assert!(
+        text.contains(&width) && text.contains("<truncated>"),
+        "{text}"
+    );
+    assert!(!text.contains("Sample NAL unit length"), "{text}");
+}
+
+#[test]
 fn split_length_field_keeps_media_and_http_addresses_separate() {
     let bytes = demo::build_demo_flv_bytes();
     let start = bytes

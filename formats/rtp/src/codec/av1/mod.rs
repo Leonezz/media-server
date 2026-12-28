@@ -655,6 +655,9 @@ impl RtpAv1Sequencer {
             .ctx(RtpError::Av1SequenceFailed, |error| {
                 frame!("rtp.av1_payload", sequence, bytes).with_reason(error.diagnostic())
             })?;
+        if let Some(current) = &mut self.current_tu {
+            current.first_header.origins.append(&pkt.header.origins);
+        }
         let tu = self
             .current_tu
             .get_or_insert_with(|| InProgressAv1TemporalUnit {

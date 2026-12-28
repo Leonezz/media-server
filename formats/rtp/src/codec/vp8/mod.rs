@@ -208,6 +208,7 @@ impl RtpVp8Sequencer {
             return Ok(());
         }
 
+        state.first_header.origins.append(&pkt.header.origins);
         state.buf.extend_from_slice(&vp8_slice);
         state.expected_next_seq = pkt.header.sequence_number.wrapping_add(1);
 
