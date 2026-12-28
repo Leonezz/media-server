@@ -396,6 +396,15 @@ fn reframed_tiles(
     let mut output = MsbBitWriter::new();
     let seq = frame.config().syntax();
     let size = info.mfh_size_bit.zip(mfh::inherited_size(frame));
+    if let Some((start, width)) = info.open_import_bits {
+        // rav2d reads the key's own ID and skips the OLK import syntax.
+        // §7.4.4 imports were already resolved by the reference state.
+        // Preserve the ID, output flags, order hint and refresh mask.
+        copy_to(&mut input, &mut output, usize::from(start))?;
+        input
+            .skip_bits(u32::from(width))
+            .map_err(Av2CodecError::from)?;
+    }
     if size.is_some() {
         mfh::write_size_flag(frame, &mut input, &mut output)?;
     }
@@ -556,6 +565,7 @@ pub(super) fn annex_b(
     };
     let sequence = restart.then(|| projected.as_ref().unwrap_or_else(|| config.sequence()));
     let joined = (frame.info().tile_groups.len() > 1
+        || frame.info().open_import_bits.is_some()
         || frame.info().explicit_tip_q.is_some()
         || quantization::deltas(frame)?.is_some()
         || mfh::needs_reframe(frame)?
@@ -614,6 +624,7 @@ pub(super) fn check_backend_references(
     quantization::verify(frame, raw)?;
     if seq.prefix.max_tlayer_id == 0
         && tip.is_none()
+        && info.open_import_bits.is_none()
         && !mfh::needs_reframe(frame)?
         && !needs_hint_change(frame, hint)
         && info.global_motion.is_none()
@@ -627,6 +638,11 @@ pub(super) fn check_backend_references(
         .frame_hdr
         .as_ref()
         .ok_or(DecodeError::InconsistentPicture)?;
+    if info.open_import_bits.is_some()
+        && info.long_term_id_plus_1.map(i16::from) != Some(i16::from(hdr.ltr_id) + 1)
+    {
+        return Err(DecodeError::InconsistentPicture);
+    }
     if let Some(prediction) = tip {
         // §7.9.1 can choose two past pictures even with a co-located
         // reference. The backend may pick that picture as its second input.

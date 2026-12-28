@@ -212,6 +212,10 @@ pub struct Av2FrameInfo {
     // restrictions left in the reference buffer by an earlier picture.
     #[wire(skip)]
     pub(crate) restricted_references: u8,
+    // The §5.18.2 OLK import list, including its count, in the original
+    // frame payload. The key's own long_term_id_plus_1 precedes this span.
+    #[wire(skip)]
+    pub(crate) open_import_bits: Option<(u16, u16)>,
     // Original payload coordinate, independent of any projected bit width.
     #[wire(skip)]
     pub(crate) order_hint_bit: Option<u16>,
@@ -434,6 +438,7 @@ impl Av2FrameInfo {
             switch_header: None,
             switch_reference: None,
             restricted_references: 0,
+            open_import_bits: None,
             order_hint_bit: None,
             mfh_size_bit: None,
             segmentation_from_end: None,
@@ -508,6 +513,7 @@ impl Av2FrameInfo {
         let restricted = info.restricted_prediction_switch == Some(true);
         let view = view(restricted);
         if long_bits != 0 && matches!(kind, Kind::OpenLoopKey | Kind::RasFrame) {
+            let start = b.available_bits_up_to(MAX_HEADER_BYTES * 8);
             let count = b.u8_bits(f.num_key_ref_frames, 3)?;
             for i in 0..count {
                 info.ref_long_term_id
@@ -521,6 +527,12 @@ impl Av2FrameInfo {
                             Ok(value as u8)
                         })
                     })?);
+            }
+            if kind == Kind::OpenLoopKey {
+                info.open_import_bits = Some((
+                    Self::header_distance(initial, start)?,
+                    Self::header_distance(start, b.available_bits_up_to(MAX_HEADER_BYTES * 8))?,
+                ));
             }
         }
         if !bridge && kind != Kind::OpenLoopKey {

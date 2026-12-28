@@ -339,7 +339,7 @@ fn identical_payloads_on_different_assembly_branches_do_not_join() {
 
 // Two independent streams, XLayers 0 and 1. The second allocation raises
 // the aggregate level and begins a new CMVS at a CLK (§7.3.2).
-fn operation(changed: bool) -> Av2Obu {
+pub(super) fn operation(changed: bool) -> Av2Obu {
     let mut raw = [0x08, 0x50, 0x04, 0x24, 0x40, 0x00, 0x02, 0x42, 0x70];
     if changed {
         raw[3] ^= 8;

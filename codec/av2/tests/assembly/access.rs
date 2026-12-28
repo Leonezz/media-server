@@ -327,6 +327,99 @@ fn an_open_access_point_can_import_a_hidden_long_term_key() {
     );
 }
 
+#[cfg(feature = "decode")]
+#[test]
+fn an_open_key_renumbering_one_stream_preserves_the_other_streams_inter_references() {
+    use codec_av2::decode::Decoder;
+    use sha2::{Digest, Sha256};
+
+    // Both X streams start with SVT's key. The OLK changes the MSDO
+    // from [0, 1] to [1, 0] but does not start a new CMVS (§7.3.2).
+    let swap = Av2Obu::decode_exact(&[8, 0x50, 4, 0x24, 0x42, 0, 0, 0x42, 0x70][..]).unwrap();
+    let upper = |o| in_extended_layer(o, 1);
+    let mut a = Av2TemporalAssembler::default();
+    let mut decoder = Decoder::default();
+    let mut streams = [Vec::new(), Vec::new()];
+    for (pos, obus) in [
+        vec![
+            td(),
+            output::operation(false),
+            seq(),
+            clk(),
+            upper(seq()),
+            upper(clk()),
+        ],
+        vec![td(), swap, upper(seq()), upper(svt_open())],
+        vec![td(), upper(svt_regular_intra())],
+        vec![td(), regular()],
+        vec![td(), Av2Obu::decode_exact(&IVF[532..551]).unwrap()],
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let unit = assemble(&mut a, obus).unwrap();
+        assert_eq!(unit.is_closed_random_access(), pos == 0);
+        for (index, frame) in unit.frames().iter().enumerate() {
+            let picture = decoder.decode_frame(&unit, index).unwrap().unwrap();
+            let mut bytes = Vec::new();
+            for plane in 0..3 {
+                for row in picture.rows_u8(plane) {
+                    bytes.extend_from_slice(row);
+                }
+            }
+            streams[usize::from(frame.stream_id())].push(bytes);
+        }
+    }
+    // AVM 1.0.0 --num-streams=2 --rawvideo. Stream 1's two inter
+    // pictures release in the opposite order from their coded payloads.
+    streams[1].swap(1, 2);
+    for (pictures, expected) in streams.iter().zip([
+        "25b07b71a87a2e2d357c627325825e5f23d92d8b672feac9e011f430ffb15a1c",
+        "690eb0e77a4fa7811711cec21bac9980a44bec70eb4724a131598876d8055ba0",
+    ]) {
+        assert_eq!(format!("{:x}", Sha256::digest(pictures.concat())), expected);
+    }
+}
+
+#[cfg(feature = "decode")]
+#[test]
+fn open_keys_preserve_the_imported_slots_and_decode_their_own_tile_data() {
+    use codec_av2::decode::{Decoder, OutputMode};
+
+    let key = assemble(
+        &mut Av2TemporalAssembler::default(),
+        vec![td(), seq(), clk()],
+    )
+    .unwrap();
+    let expected = Decoder::default().decode_frame(&key, 0).unwrap().unwrap();
+    for keys in [
+        vec![svt_open()],
+        vec![svt_open_with_repeated_id()],
+        vec![svt_hidden_open(), svt_open_with_two_ids()],
+    ] {
+        let mut a = Av2TemporalAssembler::default();
+        let mut records = vec![td(), seq(), svt_hidden_clk()];
+        records.extend(keys);
+        let first = assemble(&mut a, records).unwrap();
+        let next = assemble(&mut a, vec![td(), svt_regular_intra()]).unwrap();
+        for mode in [OutputMode::Reconstruction, OutputMode::Display] {
+            let mut decoder = Decoder::new(mode);
+            for unit in [&first, &next] {
+                for (i, frame) in unit.frames().iter().enumerate() {
+                    let decoded = decoder
+                        .decode_frame(unit, i)
+                        .unwrap_or_else(|e| panic!("{:?} at {i}: {e:?}", frame.header().obu_type))
+                        .unwrap();
+                    assert_eq!(decoded.size(), expected.size());
+                    for plane in 0..3 {
+                        assert!(decoded.rows_u8(plane).eq(expected.rows_u8(plane)));
+                    }
+                }
+            }
+        }
+    }
+}
+
 #[test]
 #[ignore = "requires the AVM v1.0.0 avmdec reference decoder on PATH"]
 fn avm_confirms_the_imported_key_and_cross_layer_prediction_vectors() {
