@@ -3,7 +3,10 @@
 use super::*;
 use crate::{SubUnit, presentation::PictureId, video::Vp9PictureFormat};
 use codec_vp8::frame::Vp8FrameHeader;
-use codec_vp9::header::{Vp9ColorConfig, Vp9Frame, Vp9FrameHeader, Vp9FrameHeaderKind, Vp9Restart};
+use codec_vp9::header::{
+    Vp9ColorConfig, Vp9Frame, Vp9FrameHeader, Vp9FrameHeaderKind, Vp9Restart, Vp9SizeSource,
+    valid_reference_scale,
+};
 use wire_codec::WireDecode;
 
 #[derive(Debug, Clone, Default)]
@@ -69,16 +72,28 @@ impl Vp9 {
         {
             return true;
         }
-        prediction.references.iter().any(|reference| {
-            let slot = self.slots[usize::from(reference.slot())];
-            let Some(previous) = slot.and_then(|id| self.format(id)) else {
-                return false;
-            };
+        let references = prediction
+            .references
+            .map(|r| self.slots[usize::from(r.slot())].and_then(|id| self.format(id)));
+        if references.iter().flatten().any(|previous| {
             previous.profile != header.profile
                 || self
                     .active_color
                     .zip(previous.color)
                     .is_some_and(|(active, old)| !active.reference_compatible(old))
+        }) {
+            return true;
+        }
+        // An inherited size already fits its supplying reference. With
+        // explicit dimensions, only three known failures prove a conflict.
+        let Vp9SizeSource::Explicit(coded) = prediction.size else {
+            return false;
+        };
+        let current = coded.map(|n| n.get() as usize);
+        references.into_iter().all(|r| {
+            r.and_then(|p| p.size).is_some_and(|size| {
+                !valid_reference_scale(size.coded.map(|n| n.get() as usize), current)
+            })
         })
     }
 }
@@ -156,7 +171,7 @@ impl RecordProducer<'_, Vp9> {
                         .format(id)
                         .filter(|p| p.profile == header.profile)
                         .map(|_| id)
-                        .ok_or(MissingDependency::NotShowable(slot))
+                        .ok_or(MissingDependency::Vp9ProfileMismatch(slot))
                 });
             self.graph.present(action, target);
             return Ok(());

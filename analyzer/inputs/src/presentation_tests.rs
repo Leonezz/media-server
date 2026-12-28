@@ -524,7 +524,7 @@ mod tests {
                 .unwrap()
                 .target
         };
-        assert_eq!(event(1), Err(MissingDependency::NotShowable(0)));
+        assert_eq!(event(1), Err(MissingDependency::Vp9ProfileMismatch(0)));
         assert_eq!(event(0), event(2));
         let bad = indexed_vp9_picture(&session, event(3).unwrap()).unwrap();
         assert_eq!(bad.profile, Vp9Profile::Profile2);
@@ -540,6 +540,43 @@ mod tests {
             indexed_vp9_picture(&session, event(5).unwrap()),
             Some(before)
         );
+    }
+
+    #[test]
+    fn vp9_explicit_size_needs_one_compatible_scale_before_refresh() {
+        // LAST, GOLDEN and ALTREF use slots 0, 1 and 2. Only slot 0 is replaced.
+        let key = [0x82, 0x49, 0x83, 0x42, 0x20, 0, 0xf0, 0, 0xf6, 0];
+        let small = [0x86, 0x00, 0x40, 0x90, 0x00, 0x07, 0x80, 0x03, 0x00];
+        let large = [0x86, 0x00, 0x40, 0x90, 0x00, 0x80, 0x00, 0x07, 0x80];
+        for bad in [&small, &large] {
+            let s = ivf(*b"VP90", &[&key, bad, &[0x88]]);
+            let target = |id| {
+                s.presentation()
+                    .displays_for_record(FrameId(id))
+                    .next()
+                    .unwrap()
+                    .target
+            };
+            let format = indexed_vp9_picture(&s, target(1).unwrap()).unwrap();
+            assert!(format.color.is_none());
+            assert_eq!(target(2), Err(MissingDependency::EmptySlot(0)));
+        }
+        // The limits are inclusive. 512x512 can use only the 256x256
+        // slot, then 8x8 can use either of the two remaining 16x16 slots.
+        let limit = [0x86, 0x00, 0x40, 0x90, 0x00, 0x7f, 0x80, 0x7f, 0x80];
+        let grow = [0x86, 0x00, 0x40, 0x90, 0x00, 0xff, 0x80, 0xff, 0x80];
+        let shrink = [0x86, 0x00, 0x40, 0x90, 0x00, 0x03, 0x80, 0x03, 0x80];
+        let s = ivf(*b"VP90", &[&key, &limit, &grow, &shrink, &[0x88]]);
+        for (id, extent) in [16, 256, 512, 8, 8].into_iter().enumerate() {
+            let event = s
+                .presentation()
+                .displays_for_record(FrameId(id as u32))
+                .next()
+                .unwrap();
+            let format = indexed_vp9_picture(&s, event.target.unwrap()).unwrap();
+            assert!(format.color.is_some());
+            assert_eq!(format.size.unwrap().coded.map(|v| v.get()), [extent; 2]);
+        }
     }
 
     #[test]

@@ -5,7 +5,7 @@ use std::{num::NonZeroU32, ops::Range, sync::Arc};
 
 use wire_codec::BitPos;
 
-use crate::header::{Vp9ColorConfig, Vp9Profile};
+use crate::header::{Vp9ColorConfig, Vp9Profile, valid_reference_scale};
 
 use super::{
     Render,
@@ -96,10 +96,7 @@ impl Reference {
     }
 
     pub(super) fn can_predict(&self, width: usize, height: usize) -> bool {
-        self.width <= 2 * width
-            && self.height <= 2 * height
-            && width <= 16 * self.width
-            && height <= 16 * self.height
+        valid_reference_scale([self.width, self.height], [width, height])
     }
 }
 

@@ -12,7 +12,9 @@ use wire_codec::{
 use crate::errors::{Vp9CodecError, Vp9CodecResult};
 
 mod prediction;
-pub use prediction::{Vp9InterPrediction, Vp9PictureSize, Vp9Reference, Vp9SizeSource};
+pub use prediction::{
+    Vp9InterPrediction, Vp9PictureSize, Vp9Reference, Vp9SizeSource, valid_reference_scale,
+};
 use prediction::{read_frame_and_render_size_cursor, write_frame_and_render_size};
 
 /// Normative 2-bit `frame_marker` at the start of every VP9 frame (`0b10` = `2`, §6.2).
