@@ -3,6 +3,8 @@
 //! A parser owns one SOI through EOI. No table, frame or restart state
 //! carries over to the next image. Coordinates refer to physical bytes
 //! in the supplied image, including byte stuffing in entropy segments.
+#[cfg(feature = "decode")]
+pub mod decode;
 mod error;
 mod header;
 mod image;
