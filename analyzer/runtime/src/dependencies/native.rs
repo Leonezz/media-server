@@ -40,7 +40,26 @@ pub fn trace_native(
     if stop() {
         return Err(DependencyError::Cancelled);
     }
-    let root = replay(session, request, &mut stop);
+    // A callback may spend extra probes on luma masks. Reject uncharged
+    // evidence or an enlarged allowance before adding it to the graph.
+    let replay = |request: Request<'_>, remaining: &mut usize, stop: &mut dyn FnMut() -> bool| {
+        let before = *remaining;
+        let samples = replay(session, request, remaining, stop);
+        if *remaining > before {
+            *remaining = 0;
+            return Err(Link::InputMismatch);
+        }
+        let samples = samples?;
+        let mut charged = before - *remaining;
+        for sample in samples.iter().flatten() {
+            charged = charged
+                .checked_sub(sample.auxiliary_probes())
+                .ok_or(Link::InputMismatch)?;
+        }
+        Ok(samples)
+    };
+    let mut remaining = limits.probes - 1;
+    let root = replay(request, &mut remaining, &mut stop);
     if stop() {
         return Err(DependencyError::Cancelled);
     }
@@ -56,7 +75,7 @@ pub fn trace_native(
             reason,
         })?;
     let mut graph = Graph::from_native(session, request, frame, root, limits)?;
-    let mut probes = Probes::new(limits.probes, std::iter::once(graph.nodes[0].address));
+    let mut probes = Probes::new(remaining + 1, std::iter::once(graph.nodes[0].address));
     let mut first = 0;
     for depth in 1..=limits.depth {
         let end = graph.nodes.len();
@@ -112,7 +131,7 @@ pub fn trace_native(
                     component,
                     positions: Positions::Coded(&points),
                 };
-                let samples = match replay(session, request, &mut stop) {
+                let samples = match replay(request, &mut probes.remaining, &mut stop) {
                     Ok(v) if v.len() == points.len() => v,
                     Ok(_) => vec![Err(Link::InputMismatch); points.len()],
                     Err(reason) => vec![Err(reason); points.len()],
@@ -263,8 +282,8 @@ mod tests {
             assert_eq!(op.edges[0].link, Link::ByteLimit);
         }
         assert!(bounded.json().unwrap().len() <= bytes);
-        let changed = trace(limits, |s, q, stop| {
-            let mut samples = native_samples(s, q, stop)?;
+        let changed = trace(limits, |s, q, remaining, stop| {
+            let mut samples = native_samples(s, q, remaining, stop)?;
             if q.picture == PictureId(3) {
                 let Sources::Average(legs) = &mut samples[0].as_mut().unwrap().sources else {
                     panic!()
@@ -280,16 +299,16 @@ mod tests {
             Link::InputMismatch
         );
         for replay in [
-            (|s, q, stop| {
-                let mut samples = native_samples(s, q, stop)?;
+            (|s, q, remaining, stop| {
+                let mut samples = native_samples(s, q, remaining, stop)?;
                 let Sources::Average(legs) = &mut samples[0].as_mut().unwrap().sources else {
                     panic!()
                 };
                 legs.swap(0, 1);
                 Ok(samples)
             }) as Replay,
-            |s, q, stop| {
-                let mut samples = native_samples(s, q, stop)?;
+            |s, q, remaining, stop| {
+                let mut samples = native_samples(s, q, remaining, stop)?;
                 let Sources::Average(legs) = &mut samples[0].as_mut().unwrap().sources else {
                     panic!()
                 };
@@ -339,7 +358,7 @@ mod tests {
                     display: None,
                 },
             };
-            native_samples(&s, request, &mut || false)
+            native_samples(&s, request, &mut 0, &mut || false)
                 .unwrap()
                 .remove(0)
         };
@@ -449,7 +468,7 @@ mod tests {
             );
         }
 
-        let sample = native_samples(&s, request, &mut || false)
+        let sample = native_samples(&s, request, &mut 0, &mut || false)
             .unwrap()
             .remove(0)
             .unwrap();
@@ -512,10 +531,10 @@ mod tests {
             positions: Positions::Coded(&[(60, 54), (59, 54)]),
             ..request
         };
-        let batch = native_samples(&s, points, &mut || false).unwrap();
+        let batch = native_samples(&s, points, &mut 0, &mut || false).unwrap();
         assert!(matches!(batch[0], Err(Link::OutsideCrop)));
         assert_eq!(batch[1].as_ref().unwrap().value, 79);
-        let sample = native_samples(&s, request, &mut || false)
+        let sample = native_samples(&s, request, &mut 0, &mut || false)
             .unwrap()
             .remove(0)
             .unwrap();
@@ -572,12 +591,12 @@ mod tests {
             request,
             &frame,
             limits,
-            |s, q, stop| {
+            |s, q, remaining, stop| {
                 if let Positions::Coded(points) = q.positions {
                     assert_eq!(q.picture, PictureId(0));
                     assert_eq!(points, &[(3, 5)]);
                 }
-                native_samples(s, q, stop)
+                native_samples(s, q, remaining, stop)
             },
             || false,
         )
@@ -668,14 +687,14 @@ mod tests {
             request,
             &frame,
             limits,
-            |s, q, stop| {
+            |s, q, remaining, stop| {
                 if let Positions::Coded(points) = q.positions {
                     // The one remaining recursive probe belongs to the second
                     // input, even though the first input was read in full.
                     assert_eq!(q.picture, PictureId(2));
                     assert_eq!(points.len(), 1);
                 }
-                native_samples(s, q, stop)
+                native_samples(s, q, remaining, stop)
             },
             || false,
         )
@@ -698,7 +717,7 @@ mod tests {
         assert!(first.iter().any(|e| e.read.extended_from.is_some()));
         assert!(second.iter().any(|e| e.link == Link::Unverified));
         assert!(second.iter().any(|e| e.link == Link::ProbeLimit));
-        let sample = native_samples(&s, request, &mut || false)
+        let sample = native_samples(&s, request, &mut 0, &mut || false)
             .unwrap()
             .remove(0)
             .unwrap();
@@ -775,12 +794,12 @@ mod tests {
             request,
             &frame,
             limits,
-            |s, q, stop| {
+            |s, q, remaining, stop| {
                 if let Positions::Coded(points) = q.positions {
                     assert_eq!(q.picture, PictureId(0));
                     assert_eq!(points.len(), 1);
                 }
-                native_samples(s, q, stop)
+                native_samples(s, q, remaining, stop)
             },
             || false,
         )
@@ -790,7 +809,7 @@ mod tests {
         assert!(matches!(root.blend, Some(Blend::Cwp)));
         assert_eq!(root.operations[0].edges[0].link, Link::Unverified);
         assert_eq!(root.operations[1].edges[0].link, Link::ProbeLimit);
-        let sample = native_samples(&s, request, &mut || false)
+        let sample = native_samples(&s, request, &mut 0, &mut || false)
             .unwrap()
             .remove(0)
             .unwrap();
@@ -852,6 +871,7 @@ mod tests {
                 positions: Positions::Coded(&[(0, 56), (0, 57), (32, 58), (8, 0), (7, 0)]),
                 ..request
             },
+            &mut 0,
             &mut || false,
         )
         .unwrap();
@@ -949,11 +969,287 @@ mod tests {
     }
 
     #[test]
+    fn chroma_difference_mask_charges_each_luma_point_before_source_replay() {
+        let data = include_bytes!("../../../../codec/av2/tests/data/avm-difference-420-10.obu");
+        let (s, request, frame) = av2_probe(data.to_vec(), PictureId(4), (7, 7));
+        let request = Request {
+            component: Component::Cb,
+            ..request
+        };
+        let mut remaining = 3;
+        let batch = native_samples(&s, request, &mut remaining, &mut || false).unwrap();
+        assert!(matches!(batch[0], Err(Link::ProbeLimit)));
+        assert_eq!(remaining, 3);
+        // The 37-wide picture ends partway through the first chroma
+        // footprint, so there is no fourth luma sample to schedule. The
+        // next point reaches reference replay before padding is discovered.
+        let mut remaining = 8;
+        let batch = native_samples(
+            &s,
+            Request {
+                positions: Positions::Coded(&[(18, 8), (16, 8), (3, 3), (0, 0)]),
+                ..request
+            },
+            &mut remaining,
+            &mut || false,
+        )
+        .unwrap();
+        assert!(
+            batch[..2]
+                .iter()
+                .all(|point| matches!(point, Err(Link::OutsideCrop)))
+        );
+        assert_eq!(batch[2].as_ref().unwrap().value, 439);
+        assert!(matches!(batch[3], Err(Link::ProbeLimit)));
+        assert_eq!(remaining, 0);
+        let limits = Limits {
+            probes: 5,
+            depth: 1,
+            ..Limits::default()
+        };
+        let trace = |probes, replay| {
+            trace_native(
+                &s,
+                request,
+                &frame,
+                Limits { probes, ..limits },
+                replay,
+                || false,
+            )
+        };
+        assert!(matches!(
+            trace(4, native_samples as Replay),
+            Err(DependencyError::Region {
+                reason: Link::ProbeLimit,
+                ..
+            })
+        ));
+        let graph = trace(5, native_samples).unwrap();
+        let root = &graph.nodes[0];
+        assert_eq!((root.value, root.operations.len()), (439, 10));
+        for (i, op) in root.operations.iter().enumerate() {
+            assert_eq!(
+                op.component,
+                if i < 2 { Component::Cb } else { Component::Y }
+            );
+            assert!(op.edges.iter().any(|e| e.link == Link::ProbeLimit));
+            assert!(
+                op.edges
+                    .iter()
+                    .all(|e| matches!(e.link, Link::ProbeLimit | Link::LoadedOnly))
+            );
+        }
+        let dishonest = trace(5, |s, q, remaining, stop| {
+            let mut available = *remaining;
+            native_samples(s, q, &mut available, stop)
+        });
+        assert!(matches!(
+            dishonest,
+            Err(DependencyError::Region {
+                reason: Link::InputMismatch,
+                ..
+            })
+        ));
+        let mut remaining = 4;
+        let sample = native_samples(&s, request, &mut remaining, &mut || false)
+            .unwrap()
+            .remove(0)
+            .unwrap();
+        assert_eq!(remaining, 0);
+        assert!(matches!(
+            Graph::from_native(
+                &s,
+                request,
+                &frame,
+                sample.clone(),
+                Limits {
+                    probes: 4,
+                    ..limits
+                }
+            ),
+            Err(DependencyError::Region {
+                reason: Link::ProbeLimit,
+                ..
+            })
+        ));
+        for corruption in 0..6 {
+            let mut bad = sample.clone();
+            let Sources::MaskedChroma { inputs, luma } = &mut bad.sources else {
+                panic!()
+            };
+            match corruption {
+                0 => {
+                    luma.pop();
+                }
+                1 => luma.swap(1, 2),
+                2 => luma[0].value ^= 1,
+                3 => luma[1].inputs.swap(0, 1),
+                4 => {
+                    luma[3].inputs[1].reads.pop();
+                }
+                _ => {
+                    // A complete, but differently bound, luma input is not
+                    // evidence about this block's chosen local reference.
+                    let Operation::Av2CompoundTranslation { prediction, .. } =
+                        &mut inputs[0].operation
+                    else {
+                        panic!()
+                    };
+                    prediction.ref_idx += 3;
+                }
+            }
+            assert!(matches!(
+                Graph::from_native(&s, request, &frame, bad, limits),
+                Err(DependencyError::Region {
+                    reason: Link::InputMismatch,
+                    ..
+                })
+            ));
+        }
+        assert!(matches!(
+            Graph::from_native(
+                &s,
+                request,
+                &frame,
+                sample,
+                Limits {
+                    bytes: 1024,
+                    ..limits
+                }
+            ),
+            Err(DependencyError::ByteLimit { .. })
+        ));
+        assert_eq!(
+            trace(5, native_samples).unwrap().json().unwrap(),
+            graph.json().unwrap()
+        );
+    }
+
+    #[test]
+    fn chroma_mask_failures_do_not_publish_partial_inputs_or_poison_the_next_sample() {
+        let data = include_bytes!("../../../../codec/av2/tests/data/avm-difference-444-8.obu");
+        let (s, request, _) = av2_probe(data.to_vec(), PictureId(3), (0, 0));
+        let request = Request {
+            component: Component::Cr,
+            positions: Positions::Coded(&[(0, 56), (0, 57), (8, 0), (0, 0), (0, 1)]),
+            ..request
+        };
+        let mut remaining = 3;
+        let batch = native_samples(&s, request, &mut remaining, &mut || false).unwrap();
+        assert!(
+            batch[..2]
+                .iter()
+                .all(|p| matches!(p, Err(Link::OutsideCrop)))
+        );
+        assert!(matches!(batch[2], Err(Link::Unverified)));
+        let sample = batch[3].as_ref().unwrap();
+        assert_eq!((sample.value, sample.auxiliary_probes()), (166, 1));
+        assert!(matches!(batch[4], Err(Link::ProbeLimit)));
+        assert_eq!(remaining, 0);
+        let mut remaining = usize::MAX;
+        let batch = native_samples(
+            &s,
+            Request {
+                positions: Positions::Coded(&[(0, 0); MAX_PROBES]),
+                ..request
+            },
+            &mut remaining,
+            &mut || false,
+        )
+        .unwrap();
+        assert!(batch.iter().all(|p| matches!(p, Err(Link::ProbeLimit))));
+    }
+
+    #[test]
+    fn mask_replay_deduplicates_extended_reads_only_within_each_plane() {
+        let data = include_bytes!("../../../../codec/av2/tests/data/avm-difference-444-8.obu");
+        let (s, request, frame) = av2_probe(data.to_vec(), PictureId(3), (0, 0));
+        // AVM reads the same positions in Cb and Y. After the root and
+        // one mask position, five distinct Cb samples leave one Y probe.
+        let graph = trace_native(
+            &s,
+            Request {
+                component: Component::Cb,
+                ..request
+            },
+            &frame,
+            Limits {
+                probes: 8,
+                depth: 1,
+                ..Limits::default()
+            },
+            |s, q, remaining, stop| {
+                if let Positions::Coded(points) = q.positions {
+                    let expected: &[_] = match (q.component, q.picture) {
+                        (Component::Cb, PictureId(0)) => &[(0, 0), (0, 1)],
+                        (Component::Cb, PictureId(1)) => &[(0, 0), (0, 1), (0, 2)],
+                        (Component::Y, PictureId(0)) => &[(0, 0)],
+                        other => panic!("unexpected replay {other:?}"),
+                    };
+                    assert_eq!(points, expected);
+                }
+                native_samples(s, q, remaining, stop)
+            },
+            || false,
+        )
+        .unwrap();
+        let ops = &graph.nodes[0].operations;
+        assert_eq!(ops.len(), 4);
+        for (i, op) in ops.iter().enumerate() {
+            for edge in &op.edges {
+                if edge.link != Link::LoadedOnly {
+                    let exhausted = i == 3 || (i == 2 && edge.read.at != (0, 0));
+                    assert_eq!(edge.link == Link::ProbeLimit, exhausted);
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn horizontal_and_full_resolution_chroma_charge_two_and_one_luma_points() {
+        let half = include_bytes!("../../../../codec/av2/tests/data/avm-difference-422-8.obu");
+        let full = include_bytes!("../../../../codec/av2/tests/data/avm-difference-444-8.obu");
+        for (data, picture, at, count, value) in [
+            (half.as_slice(), PictureId(4), (19, 32), 2, 96),
+            (full.as_slice(), PictureId(3), (0, 0), 1, 183),
+        ] {
+            let (s, request, frame) = av2_probe(data.to_vec(), picture, at);
+            let request = Request {
+                component: Component::Cb,
+                ..request
+            };
+            let trace = |probes| {
+                trace_native(
+                    &s,
+                    request,
+                    &frame,
+                    Limits {
+                        probes,
+                        ..Limits::default()
+                    },
+                    native_samples,
+                    || false,
+                )
+            };
+            assert!(matches!(
+                trace(count),
+                Err(DependencyError::Region {
+                    reason: Link::ProbeLimit,
+                    ..
+                })
+            ));
+            let graph = trace(count + 1).unwrap();
+            assert_eq!(graph.nodes[0].operations.len(), 2 * (count + 1));
+            assert_eq!(graph.nodes[0].value, value);
+        }
+    }
+
+    #[test]
     fn saturated_difference_mask_keeps_the_zero_weight_source() {
         use analyzer_playback::dependencies::ReadRole;
         let bytes = include_bytes!("../../../../codec/av2/tests/data/avm-difference-420-10.obu");
         let (s, request, _) = av2_probe(bytes.to_vec(), PictureId(4), (6, 6));
-        let mut sample = native_samples(&s, request, &mut || false)
+        let mut sample = native_samples(&s, request, &mut 0, &mut || false)
             .unwrap()
             .remove(0)
             .unwrap();
@@ -991,7 +1287,7 @@ mod tests {
             at: sample.coded,
             stage: Boundary::Reference,
         };
-        let node = Node::observe(&s, at, None, sample, 0).unwrap();
+        let node = Node::observe(&s, at, None, sample.clone(), 0).unwrap();
         for input in &node.operations {
             assert!(input.edges.iter().any(|e| e.link == Link::DepthLimit));
             assert!(
@@ -1000,6 +1296,66 @@ mod tests {
                     .iter()
                     .all(|e| (e.read.role == ReadRole::LoadedOnly) == (e.link == Link::LoadedOnly))
             );
+        }
+        // Exercise both signs on a synthetic 4:4:4 projection. The same
+        // measured luma pair determines the mask. Only the zero-weight
+        // color input has no causal edges, and its reads remain visible.
+        use analyzer_playback::{PlaneLayout, dependencies::native::MaskSample};
+        let Sources::Average(pair) = sample.sources else {
+            panic!()
+        };
+        for (inverted, weight, value) in [(true, 0, 0), (false, 64, 1023)] {
+            let mut luma = pair.clone();
+            for (i, leg) in luma.iter_mut().enumerate() {
+                let Operation::Av2CompoundTranslation {
+                    weighting: Some(Av2CompoundWeight::DifferenceMask(mask)),
+                    ..
+                } = &mut leg.operation
+                else {
+                    panic!()
+                };
+                mask.inverted = inverted;
+                mask.weight = [weight, 64 - weight][i];
+            }
+            let mut inputs = luma.clone();
+            for leg in &mut inputs {
+                let Operation::Av2CompoundTranslation { prediction, .. } = &mut leg.operation
+                else {
+                    panic!()
+                };
+                prediction.component_denominators = Some([8, 8]);
+            }
+            let chroma = analyzer_playback::dependencies::native::Sample {
+                layout: PlaneLayout::Yuv444,
+                value,
+                sources: Sources::MaskedChroma {
+                    inputs,
+                    luma: vec![MaskSample {
+                        at: at.at,
+                        value,
+                        inputs: luma,
+                    }],
+                },
+                ..sample
+            };
+            let node = Node::observe(
+                &s,
+                RegionAddress {
+                    component: Component::Cr,
+                    ..at
+                },
+                None,
+                chroma,
+                0,
+            )
+            .unwrap();
+            for (i, op) in node.operations.iter().enumerate() {
+                assert_eq!(op.edges.len(), 64);
+                assert_eq!(
+                    op.edges.iter().all(|e| e.link == Link::LoadedOnly),
+                    i == usize::from(!inverted)
+                );
+            }
         }
     }
 
@@ -1016,7 +1372,7 @@ mod tests {
             positions: Positions::Coded(&[(34, 0), (10, 35), (33, 0), (10, 10)]),
             ..request
         };
-        let batch = native_samples(&s, points, &mut || false).unwrap();
+        let batch = native_samples(&s, points, &mut 0, &mut || false).unwrap();
         assert!(matches!(batch[0], Err(Link::OutsideCrop)));
         assert!(matches!(batch[1], Err(Link::OutsideCrop)));
         assert_eq!(batch[2].as_ref().unwrap().value, 407);
@@ -1151,7 +1507,7 @@ mod tests {
     fn mixed_compound_checks_the_plain_extent_even_when_the_tap_is_interior() {
         let bytes = include_bytes!("../../../../codec/av2/tests/data/avm-scaled-cwp-420-8.obu");
         let (s, request, frame) = av2_probe(bytes.to_vec(), PictureId(2), (16, 16));
-        let mut sample = native_samples(&s, request, &mut || false)
+        let mut sample = native_samples(&s, request, &mut 0, &mut || false)
             .unwrap()
             .remove(0)
             .unwrap();
@@ -1218,7 +1574,7 @@ mod tests {
             }),
             Err(DependencyError::ByteLimit { .. })
         ));
-        let sample = native_samples(&s, request, &mut || false)
+        let sample = native_samples(&s, request, &mut 0, &mut || false)
             .unwrap()
             .remove(0)
             .unwrap();
@@ -1283,7 +1639,7 @@ mod tests {
             positions: Positions::Coded(&[(0, 0), (32, 9), (64, 0)]),
             ..request
         };
-        let result = native_samples(&s, batch, &mut || false).unwrap();
+        let result = native_samples(&s, batch, &mut 0, &mut || false).unwrap();
         assert!(matches!(result[0], Err(Link::Unverified)));
         let good = result[1].as_ref().unwrap();
         assert_eq!(good.value, 607);
@@ -1306,7 +1662,7 @@ mod tests {
             component: Component::Y,
             positions: Positions::Coded(&points),
         };
-        let inputs = native_samples(&s, request, &mut || false).unwrap();
+        let inputs = native_samples(&s, request, &mut 0, &mut || false).unwrap();
         assert!(matches!(inputs[1], Err(Link::OutsideCrop)));
         // AVM 1.0.0 AV2_GET_REFERENCE after IVF record 1. The mask
         // keeps both a hidden key picture and a later deferred producer.
@@ -1386,8 +1742,8 @@ mod tests {
             limited.nodes[0].operations[0].edges[0].link,
             Link::ProbeLimit
         );
-        let changed = trace(2, |s, q, stop| {
-            let mut samples = native_samples(s, q, stop)?;
+        let changed = trace(2, |s, q, remaining, stop| {
+            let mut samples = native_samples(s, q, remaining, stop)?;
             if q.picture == PictureId(2) {
                 let Sources::Single(input) = &mut samples[0].as_mut().unwrap().sources else {
                     panic!()
@@ -1499,11 +1855,11 @@ mod tests {
             positions: Positions::Coded(points),
             ..request
         };
-        let inputs = native_samples(&s, coded(&[(7, 9), (128, 0)]), &mut || false).unwrap();
+        let inputs = native_samples(&s, coded(&[(7, 9), (128, 0)]), &mut 0, &mut || false).unwrap();
         assert_eq!(inputs[0].as_ref().unwrap().value, 50);
         assert!(matches!(inputs[1], Err(Link::OutsideCrop)));
         assert!(matches!(
-            native_samples(&s, coded(&[(0, 0); MAX_PROBES + 1]), &mut || false),
+            native_samples(&s, coded(&[(0, 0); MAX_PROBES + 1]), &mut 0, &mut || false),
             Err(Link::ProbeLimit)
         ));
     }
@@ -1519,7 +1875,7 @@ mod tests {
             ..request
         };
         assert!(matches!(
-            native_samples(&s, wrong, &mut || false),
+            native_samples(&s, wrong, &mut 0, &mut || false),
             Err(Link::InputMismatch)
         ));
         let limits = Limits {
@@ -1531,8 +1887,8 @@ mod tests {
             request,
             &frame,
             limits,
-            |s, q, stop| {
-                let mut samples = native_samples(s, q, stop)?;
+            |s, q, remaining, stop| {
+                let mut samples = native_samples(s, q, remaining, stop)?;
                 if q.picture == PictureId(5) {
                     let sample = samples[0].as_mut().unwrap();
                     sample.value += 1;

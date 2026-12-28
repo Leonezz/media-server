@@ -1177,9 +1177,8 @@ fn difference_masks_use_unrounded_luma_with_independent_reference_grids() {
         }
     }
     for (file, picture) in [(high, "4"), (low, "3")] {
-        // Chroma reuses a luma mask even on 4:4:4. The adjacent luma
-        // leaf also uses a difference mask, but carries coded residuals.
-        for (xy, component) in [("0,0", "cb"), ("0,0", "cr"), ("8,0", "y")] {
+        // The adjacent difference-masked leaf carries coded residuals.
+        for component in ["y", "cb", "cr"] {
             probe(
                 &[
                     "video",
@@ -1188,7 +1187,7 @@ fn difference_masks_use_unrounded_luma_with_independent_reference_grids() {
                     "--picture",
                     picture,
                     "--xy",
-                    xy,
+                    "8,0",
                     "--component",
                     component,
                 ],
@@ -1196,6 +1195,142 @@ fn difference_masks_use_unrounded_luma_with_independent_reference_grids() {
             );
         }
     }
+}
+
+#[test]
+fn chroma_difference_masks_keep_the_complete_luma_footprint() {
+    // AVM 1.0.0. I420 and I444 are the streams above. For I422 use the
+    // same 56x56 signal as I420 sampled at (j,i), with 8 bits,
+    // profile=3, sx=1, sy=0, qp=124, resize-mode=1 and denominators
+    // 10 (keyframe), 8 (inter). avmdec rawvideo SHA-256:
+    // 983323a8a0308830b172a3281a57f1afd010d13f449f837b39100a00ae70e333.
+    let high = "../../codec/av2/tests/data/avm-difference-420-10.obu";
+    let middle = "../../codec/av2/tests/data/avm-difference-422-8.obu";
+    let full = "../../codec/av2/tests/data/avm-difference-444-8.obu";
+    // Rounding the positive masks before inversion gives 442, 345, 97
+    // and 104 on the subsampled points. Even 4:4:4 uses a luma mask.
+    for (file, picture, xy, plane, [x, y], weights, first, raw, output) in [
+        (
+            high,
+            "4",
+            "7,7",
+            "cb",
+            [6, 6],
+            &[23, 23, 24, 24][..],
+            24,
+            [5114, 8175],
+            439,
+        ),
+        (
+            high,
+            "4",
+            "6,0",
+            "cr",
+            [6, 0],
+            &[25, 25, 26, 26],
+            26,
+            [3813, 6609],
+            342,
+        ),
+        (
+            middle,
+            "4",
+            "19,32",
+            "cb",
+            [18, 32],
+            &[25, 26],
+            26,
+            [1344, 1680],
+            96,
+        ),
+        (
+            middle,
+            "4",
+            "18,32",
+            "cr",
+            [18, 32],
+            &[25, 26],
+            26,
+            [1968, 1472],
+            105,
+        ),
+        (full, "3", "0,0", "cb", [0, 0], &[43], 43, [2795, 3223], 183),
+        (full, "3", "0,0", "cr", [0, 0], &[43], 43, [2967, 2025], 166),
+    ] {
+        let r = report(&[
+            "video",
+            "trace",
+            file,
+            "--picture",
+            picture,
+            "--xy",
+            xy,
+            "--component",
+            plane,
+            "--require-complete",
+        ]);
+        let root = &r["data"]["graph"]["nodes"][0];
+        assert_eq!(root["blend"], "difference_mask");
+        assert_eq!(root["value"], output);
+        let ops = root["operations"].as_array().unwrap();
+        assert_eq!(ops.len(), 2 + 2 * weights.len());
+        for (i, op) in ops.iter().enumerate() {
+            let slot = i % 2;
+            assert_eq!(op["ref_list"], slot);
+            assert!(!op["edges"].as_array().unwrap().is_empty());
+            let weight = if i < 2 {
+                assert_eq!(op["component"], if plane == "cb" { "Cb" } else { "Cr" });
+                assert!(op.get("mask_at").is_none());
+                assert_eq!(op["interpolated"], raw[slot]);
+                first
+            } else {
+                let j = i / 2 - 1;
+                assert_eq!(op["component"], "Y");
+                assert_eq!(op["mask_at"], json!([x + j % 2, y + j / 2]));
+                for key in ["picture", "source_unit", "ref_idx", "slot", "delta"] {
+                    assert_eq!(op[key], ops[slot][key]);
+                }
+                weights[j]
+            };
+            let weight = [weight, 64 - weight][slot];
+            assert_eq!(
+                op["difference_mask"],
+                json!({"weight":weight,"denominator":64,"inverted":file != full})
+            );
+        }
+    }
+    // The rightmost chroma cell in the odd-width picture has no full
+    // luma mask. A missing root and an incomplete frontier stay distinct.
+    let trace = |xy| {
+        [
+            "video",
+            "trace",
+            high,
+            "--picture",
+            "4",
+            "--component",
+            "cb",
+            "--xy",
+            xy,
+            "--require-complete",
+        ]
+    };
+    probe(&trace("36,16"), 4);
+    let mut args = trace("7,7").to_vec();
+    args.extend(["--depth", "1"]);
+    let partial = json_status(&args, 5);
+    assert_eq!(partial["status"], "partial");
+    assert_eq!(partial["diagnostics"][0]["code"], "incomplete_dependencies");
+    let inputs = partial["data"]["graph"]["nodes"][0]["operations"]
+        .as_array()
+        .unwrap();
+    assert_eq!(inputs.len(), 10);
+    assert!(
+        inputs[2..]
+            .iter()
+            .flat_map(|op| op["edges"].as_array().unwrap())
+            .any(|read| read["link"] == "probe_limit_reached")
+    );
 }
 
 #[test]

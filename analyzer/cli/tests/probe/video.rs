@@ -624,7 +624,10 @@ fn local_block_maps_distinguish_direct_references_from_sample_dependencies() {
                     "difference_mask"
                 ])
             );
-            assert_eq!(video["trace_difference_mask_components"], json!(["y"]));
+            assert_eq!(
+                video["trace_difference_mask_components"],
+                json!(["y", "cb", "cr"])
+            );
             assert_eq!(video["trace_compound_max_luma_leaf_side"], 64);
             assert_eq!(
                 video["trace_fractional_filters"],

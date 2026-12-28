@@ -1,6 +1,9 @@
 //! Validate the projected AV2 geometry without reproducing the decoder's
 //! filter tables. Only the backend chooses the actual per-block filter.
-use super::{Av2Translation, Blend, Point, ReadRole, SampleRead, SubUnitId};
+use super::{
+    Av2Translation, Blend, Contribution, MaskSample, Operation, Point, ReadRole, SampleRead,
+    SubUnitId,
+};
 use serde::Serialize;
 
 /// Resolved AV2 interpolation filter (§§5.20.7, 7.13.3.18).
@@ -28,7 +31,7 @@ impl Av2ImplicitMask {
     pub const DENOMINATOR: u8 = 2;
 }
 
-/// One luma difference weight. Both inputs carry the same mask_type flag.
+/// One luma-derived difference weight. Both inputs carry the same mask_type flag.
 #[derive(Clone, Copy, Debug, Serialize)]
 pub struct Av2DifferenceMask {
     pub weight: u8,
@@ -208,28 +211,125 @@ impl Av2SamplePrediction {
         }
     }
 
+    /// AV2 §7.13.3.30. Verify the unrounded luma inputs before reducing
+    /// their individual, already inverted masks on the chroma grid.
+    pub(super) fn chroma_mask(
+        inputs: &[Contribution; 2],
+        luma: &[MaskSample],
+        coded: Point,
+        axes: [u8; 2],
+        bit_depth: u8,
+    ) -> Option<u8> {
+        let [w, h] = axes.map(|axis| u32::from(axis / Av2Translation::DENOMINATOR));
+        let n = w * h;
+        if !matches!(n, 1 | 2 | 4) || luma.len() != n as usize {
+            return None;
+        }
+        let mut sum = 0;
+        for (i, point) in (0..n).zip(luma) {
+            if point.at
+                != (
+                    coded.0.checked_mul(w)?.checked_add(i % w)?,
+                    coded.1.checked_mul(h)?.checked_add(i / w)?,
+                )
+                || !matches!(
+                    Self::compound_blend(
+                        &point.inputs,
+                        point.at,
+                        [Av2Translation::DENOMINATOR; 2],
+                        bit_depth,
+                        point.value,
+                        None
+                    ),
+                    Some(Blend::DifferenceMask)
+                )
+            {
+                return None;
+            }
+            for (index, (uv, y)) in inputs.iter().zip(&point.inputs).enumerate() {
+                let masked = |op| match op {
+                    Operation::Av2CompoundTranslation {
+                        weighting: Some(Av2CompoundWeight::DifferenceMask(mask)),
+                        scale,
+                        prediction,
+                        ..
+                    } => Some((mask, scale, prediction)),
+                    _ => None,
+                };
+                let (color, grid, a) = masked(uv.operation)?;
+                let (mask, luma_grid, b) = masked(y.operation)?;
+                if color.inverted != mask.inverted
+                    || uv.reference != y.reference
+                    || (a.source_unit, a.ref_idx, a.slot, a.delta)
+                        != (b.source_unit, b.ref_idx, b.slot, b.delta)
+                    || a.filter.zip(b.filter).is_some_and(|(x, y)| x != y)
+                {
+                    return None;
+                }
+                for (axis, factor) in [w, h].into_iter().enumerate() {
+                    if a.reference_extent[axis].checked_mul(factor)? != b.reference_extent[axis] {
+                        return None;
+                    }
+                    match (grid, luma_grid) {
+                        (None, None) => {}
+                        (Some(c), Some(y))
+                            if c.current_size == y.current_size
+                                && c.reference_size == y.reference_size
+                                && c.block_origin[axis].checked_mul(factor)?
+                                    == y.block_origin[axis]
+                                && c.block_size[axis].checked_mul(factor)?
+                                    == y.block_size[axis] => {}
+                        _ => return None,
+                    }
+                }
+                if index == 0 {
+                    sum += u32::from(mask.weight);
+                }
+            }
+        }
+        Some(((sum + n / 2) / n) as u8)
+    }
+
     /// AV2 §7.13.3.14. Check that the reported pair is consistent with
     /// the verified output. The outer rounding intervals include clipping.
     pub(super) fn compound_blend(
-        &self,
-        other: &Self,
-        inputs: [(Option<Av2CompoundWeight>, Option<Av2ScaledGrid>); 2],
+        pair: &[Contribution; 2],
         coded: Point,
         axes: [u8; 2],
         bit_depth: u8,
         value: u16,
+        chroma_mask: Option<u8>,
     ) -> Option<Blend> {
-        let scales = inputs.map(|(_, grid)| grid);
+        let [
+            Operation::Av2CompoundTranslation {
+                ref_list: 0,
+                weighting: first,
+                scale: first_scale,
+                prediction: x,
+                ..
+            },
+            Operation::Av2CompoundTranslation {
+                ref_list: 1,
+                weighting: second,
+                scale: second_scale,
+                prediction: y,
+                ..
+            },
+        ] = pair.each_ref().map(|leg| leg.operation)
+        else {
+            return None;
+        };
+        let scales = [first_scale, second_scale];
         if !matches!(bit_depth, 8 | 10)
-            || (self.ref_idx == other.ref_idx && self.slot != other.slot)
-            || (self.slot == other.slot && self.source_unit != other.source_unit)
-            || !self.compatible_grids(other, scales, axes)
-            || self.filter.zip(other.filter).is_some_and(|(x, y)| x != y)
+            || (x.ref_idx == y.ref_idx && x.slot != y.slot)
+            || (x.slot == y.slot && x.source_unit != y.source_unit)
+            || !x.compatible_grids(&y, scales, axes)
+            || x.filter.zip(y.filter).is_some_and(|(a, b)| a != b)
         {
             return None;
         }
         use Av2CompoundWeight::{Cwp, DifferenceMask, ImplicitMask};
-        let (blend, weights, denominator) = match inputs.map(|(weight, _)| weight) {
+        let (blend, weights, denominator) = match [first, second] {
             [None, None] => (Blend::EqualAverage, [1, 1], 2),
             [Some(ImplicitMask(a)), Some(ImplicitMask(b))]
                 if scales.iter().all(Option::is_none)
@@ -242,7 +342,7 @@ impl Av2SamplePrediction {
                     let start = p.start(coded, axes);
                     (0..2).all(|i| (0..i64::from(p.reference_extent[i])).contains(&start[i]))
                 };
-                let visible = [on_screen(self), on_screen(other)];
+                let visible = [on_screen(&x), on_screen(&y)];
                 let weights = [a.weight, b.weight];
                 match weights {
                     [0, 2] if visible == [false, true] => {}
@@ -264,12 +364,16 @@ impl Av2SamplePrediction {
                 // §7.13.3.28 rounds the absolute difference once, before
                 // dividing by 16. Check the observed mask even if another
                 // weighting would happen to give the same output value.
-                let diff = (i64::from(self.interpolated) - i64::from(other.interpolated)).abs();
-                let shift = bit_depth - 8 + Self::COMPOUND_BITS;
-                let rounded = (diff + (1 << (shift - 1))) >> shift;
                 let unit = i64::from(Av2DifferenceMask::DENOMINATOR);
-                let m = (38 + rounded / 16).min(unit);
-                let first = if a.inverted { unit - m } else { m };
+                let first = if let Some(mask) = chroma_mask {
+                    i64::from(mask)
+                } else {
+                    let diff = (i64::from(x.interpolated) - i64::from(y.interpolated)).abs();
+                    let shift = bit_depth - 8 + Self::COMPOUND_BITS;
+                    let rounded = (diff + (1 << (shift - 1))) >> shift;
+                    let m = (38 + rounded / 16).min(unit);
+                    if a.inverted { unit - m } else { m }
+                };
                 let weights = [a.weight, b.weight].map(i64::from);
                 if weights != [first, unit - first] {
                     return None;
@@ -301,8 +405,7 @@ impl Av2SamplePrediction {
         let unit = i64::from(denominator) << Self::COMPOUND_BITS;
         let half = unit / 2;
         let center = i64::from(value) * unit;
-        let sum =
-            i64::from(self.interpolated) * weights[0] + i64::from(other.interpolated) * weights[1];
+        let sum = i64::from(x.interpolated) * weights[0] + i64::from(y.interpolated) * weights[1];
         (value <= max
             && (value == 0 || sum >= center - half)
             && (value == max || sum < center + half))

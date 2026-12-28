@@ -45,7 +45,10 @@ pub struct Request<'a> {
     pub positions: Positions<'a>,
 }
 
-pub type Replay = fn(&AnalysisSession, Request<'_>, &mut dyn FnMut() -> bool) -> Samples;
+/// Requested positions are prepaid. A replay also debits the remaining
+/// probes for any auxiliary luma samples needed by a chroma prediction.
+pub type Replay =
+    fn(&AnalysisSession, Request<'_>, &mut usize, &mut dyn FnMut() -> bool) -> Samples;
 pub type Samples = Result<Vec<Result<Sample, Link>>, Link>;
 
 #[derive(Clone, Debug)]
@@ -63,6 +66,61 @@ pub enum Sources {
     Single(Contribution),
     /// Two inputs for H.266 bi-prediction or AV2 compound prediction.
     Average([Contribution; 2]),
+    /// AV2 §7.13.3.30. Color predictions use the mask of the corresponding
+    /// luma samples. These are computations in this picture, not DPB edges.
+    MaskedChroma {
+        inputs: [Contribution; 2],
+        luma: Vec<MaskSample>,
+    },
+}
+
+#[derive(Clone, Debug)]
+pub struct MaskSample {
+    pub at: Point,
+    pub value: u16,
+    pub inputs: [Contribution; 2],
+}
+
+impl Sample {
+    pub fn auxiliary_probes(&self) -> usize {
+        match &self.sources {
+            Sources::MaskedChroma { luma, .. } => luma.len(),
+            _ => 0,
+        }
+    }
+
+    fn matches_mask_values(
+        &self,
+        frame: &DecodedVideoFrame,
+        component: Component,
+        visible: Point,
+    ) -> bool {
+        let Sources::MaskedChroma { luma, .. } = &self.sources else {
+            return true;
+        };
+        // AV2 aligns the top and left crop to the component sampling.
+        // Compare against the selected frame independently of cold replay.
+        let offset = || {
+            let (sx, sy) = self.layout.sampling(component)?;
+            let (x, y) = frame.component_point(component, visible)?;
+            Some((
+                self.coded.0.checked_sub(x)?.checked_mul(1 << sx)?,
+                self.coded.1.checked_sub(y)?.checked_mul(1 << sy)?,
+            ))
+        };
+        let Some((left, top)) = offset() else {
+            return false;
+        };
+        luma.iter().all(|point| {
+            point
+                .at
+                .0
+                .checked_sub(left)
+                .zip(point.at.1.checked_sub(top))
+                .and_then(|at| frame.component_sample(Component::Y, at))
+                == Some(point.value)
+        })
+    }
 }
 
 #[derive(Clone, Debug)]
@@ -149,6 +207,9 @@ pub struct Input {
     pub record: FrameId,
     pub producer: DecodeActionId,
     pub component: Component,
+    /// Coded destination of a luma operation supplying the chroma mask.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub mask_at: Option<Point>,
     #[serde(flatten)]
     pub operation: Operation,
     pub edges: Vec<Edge>,
@@ -233,11 +294,17 @@ impl Node {
         {
             return Err(Link::InputMismatch);
         }
-        let av2_axes = || {
-            Av2Translation::component_denominators(sample.layout, address.component)
+        let av2_axes = |component| {
+            Av2Translation::component_denominators(sample.layout, component)
                 .ok_or(Link::InputMismatch)
         };
-        let input = |leg: Contribution| {
+        let input = |leg: Contribution, mask_at: Option<Point>| {
+            let component = if mask_at.is_some() {
+                Component::Y
+            } else {
+                address.component
+            };
+            let coded = mask_at.unwrap_or(sample.coded);
             let source = producer(leg.reference)?;
             if leg.reference >= address.picture
                 || source.track != owner.track
@@ -272,9 +339,9 @@ impl Node {
                 _ => None,
             };
             if let Some((source_unit, denominator, component_denominators)) = translation {
-                let axes = av2_axes()?;
+                let axes = av2_axes(component)?;
                 if source.units.first() != Some(&source_unit)
-                    || component_denominators != (address.component != Component::Y).then_some(axes)
+                    || component_denominators != (component != Component::Y).then_some(axes)
                     || !matches!(sample.bit_depth, 8 | 10)
                     || denominator != Av2Translation::DENOMINATOR
                 {
@@ -307,28 +374,25 @@ impl Node {
                         },
                         reads,
                     ) if fractional_bits == Av2SamplePrediction::COMPOUND_BITS
-                        && prediction.matches(
-                            sample.coded,
-                            axes,
-                            sample.bit_depth,
-                            reads,
-                            scale,
-                        ) => {}
+                        && prediction.matches(coded, axes, sample.bit_depth, reads, scale) => {}
                     _ => return Err(Link::InputMismatch),
                 }
             }
-            // Only a zero border-mask weight excludes a whole input.
-            // A difference mask depends on both predictions, even at 0/64.
-            let excluded = matches!(
-                leg.operation,
+            // Both luma predictions determine the difference mask. A
+            // zero-weight color prediction only supplied a kernel read.
+            let excluded = match leg.operation {
                 Operation::Av2CompoundTranslation {
-                    weighting: Some(Av2CompoundWeight::ImplicitMask(Av2ImplicitMask {
-                        weight: 0,
-                        ..
-                    })),
+                    weighting: Some(weighting),
                     ..
-                }
-            );
+                } => match weighting {
+                    Av2CompoundWeight::ImplicitMask(mask) => mask.weight == 0,
+                    Av2CompoundWeight::DifferenceMask(mask) => {
+                        component != Component::Y && mask.weight == 0
+                    }
+                    Av2CompoundWeight::Cwp(_) => false,
+                },
+                _ => false,
+            };
             let edges = leg
                 .reads
                 .into_iter()
@@ -345,7 +409,8 @@ impl Node {
                 picture: leg.reference,
                 record: source.record,
                 producer: source.id,
-                component: address.component,
+                component,
+                mask_at,
                 operation: leg.operation,
                 edges,
             })
@@ -355,43 +420,58 @@ impl Node {
                 operation: Operation::Av2CompoundTranslation { .. },
                 ..
             }) => return Err(Link::InputMismatch),
-            Sources::Single(leg) => (None, vec![input(leg)?]),
-            Sources::Average([a, b])
-                if matches!(a.operation, Operation::Av2CompoundTranslation { .. }) =>
+            Sources::Single(leg) => (None, vec![input(leg, None)?]),
+            Sources::Average(pair)
+                if matches!(pair[0].operation, Operation::Av2CompoundTranslation { .. }) =>
             {
-                let (
-                    Operation::Av2CompoundTranslation {
-                        ref_list: 0,
-                        weighting: first,
-                        scale: first_scale,
-                        prediction: x,
-                        ..
-                    },
-                    Operation::Av2CompoundTranslation {
-                        ref_list: 1,
-                        weighting: second,
-                        scale: second_scale,
-                        prediction: y,
-                        ..
-                    },
-                ) = (a.operation, b.operation)
-                else {
-                    return Err(Link::InputMismatch);
-                };
-                let blend = x
-                    .compound_blend(
-                        &y,
-                        [(first, first_scale), (second, second_scale)],
-                        sample.coded,
-                        av2_axes()?,
-                        sample.bit_depth,
-                        sample.value,
-                    )
-                    .ok_or(Link::InputMismatch)?;
+                let blend = Av2SamplePrediction::compound_blend(
+                    &pair,
+                    sample.coded,
+                    av2_axes(address.component)?,
+                    sample.bit_depth,
+                    sample.value,
+                    None,
+                )
+                .ok_or(Link::InputMismatch)?;
                 if matches!(blend, Blend::DifferenceMask) && address.component != Component::Y {
                     return Err(Link::InputMismatch);
                 }
-                (Some(blend), vec![input(a)?, input(b)?])
+                let [a, b] = pair;
+                (Some(blend), vec![input(a, None)?, input(b, None)?])
+            }
+            Sources::MaskedChroma { inputs, luma } => {
+                let axes = av2_axes(address.component)?;
+                if address.component == Component::Y {
+                    return Err(Link::InputMismatch);
+                }
+                let mask = Av2SamplePrediction::chroma_mask(
+                    &inputs,
+                    &luma,
+                    sample.coded,
+                    axes,
+                    sample.bit_depth,
+                )
+                .ok_or(Link::InputMismatch)?;
+                let Some(Blend::DifferenceMask) = Av2SamplePrediction::compound_blend(
+                    &inputs,
+                    sample.coded,
+                    axes,
+                    sample.bit_depth,
+                    sample.value,
+                    Some(mask),
+                ) else {
+                    return Err(Link::InputMismatch);
+                };
+                let mut operations = Vec::with_capacity(2 + 2 * luma.len());
+                for leg in inputs {
+                    operations.push(input(leg, None)?);
+                }
+                for point in luma {
+                    for leg in point.inputs {
+                        operations.push(input(leg, Some(point.at))?);
+                    }
+                }
+                (Some(Blend::DifferenceMask), operations)
             }
             Sources::Average([a, b]) => {
                 let (l0, l1) = match (a.operation, b.operation) {
@@ -413,7 +493,7 @@ impl Node {
                 }
                 (
                     Some(Blend::BidirectionalAverage),
-                    vec![input(a)?, input(b)?],
+                    vec![input(a, None)?, input(b, None)?],
                 )
             }
         };
@@ -482,6 +562,12 @@ impl Graph {
         if limits.side != 1 {
             return Err(DependencyError::InvalidLimits(limits));
         }
+        if sample.auxiliary_probes() >= limits.probes {
+            return Err(DependencyError::Region {
+                frame: owner.id,
+                reason: Link::ProbeLimit,
+            });
+        }
         if frame
             .picture_hash
             .as_ref()
@@ -495,6 +581,7 @@ impl Graph {
         if frame.layout() != sample.layout
             || frame.source_bit_depth() != sample.bit_depth
             || frame.component_at(component, visible.0, visible.1) != Some(sample.value)
+            || !sample.matches_mask_values(frame, component, visible)
         {
             return Err(DependencyError::Region {
                 frame: owner.id,

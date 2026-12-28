@@ -12,8 +12,8 @@ use analyzer_playback::{
         Link, MAX_PROBES, Point, ReadRole, SampleRead,
         native::{
             Av2CompoundWeight, Av2Cwp, Av2CwpSource, Av2DifferenceMask, Av2Filter, Av2ImplicitMask,
-            Av2SamplePrediction, Av2ScaledGrid, Contribution, MAX_INPUT_READS, Operation,
-            Positions, Request, Sample, Samples, Sources,
+            Av2SamplePrediction, Av2ScaledGrid, Contribution, MAX_INPUT_READS, MaskSample,
+            Operation, Positions, Request, Sample, Samples, Sources,
         },
     },
     model::{Av2Translation, BlockRect},
@@ -34,6 +34,7 @@ mod vvc;
 pub fn native_samples(
     session: &AnalysisSession,
     request: Request<'_>,
+    remaining: &mut usize,
     stop: &mut dyn FnMut() -> bool,
 ) -> Samples {
     if matches!(request.positions, Positions::Coded(points) if !(1..=MAX_PROBES).contains(&points.len()))
@@ -43,7 +44,7 @@ pub fn native_samples(
     let target = target(session, request.picture)?;
     let record = session.frame(target.record).ok_or(Link::MissingIndex)?;
     if record.codec == analyzer_inputs::codecs::AV2 {
-        av2_samples(session, request, target, stop)
+        av2_samples(session, request, target, remaining, stop)
     } else if record.codec == analyzer_inputs::codecs::VVC {
         vvc::samples(session, request, target, stop)
     } else {
@@ -215,7 +216,7 @@ impl<T> Probe<T> {
         coded: Point,
         bit_depth: u8,
         layout: PlaneLayout,
-        combine: fn(T, T, &mut [Contribution; 2]) -> Option<u16>,
+        combine: impl FnOnce(T, T, &mut [Contribution; 2]) -> Option<u16>,
     ) -> Result<Sample, Link> {
         let [l0, l1] = self.legs;
         let (sources, predicted) = match (l0.transpose()?, l1.transpose()?) {
@@ -387,8 +388,13 @@ fn combine_av2(
     a: PreparedSample,
     b: PreparedSample,
     inputs: &mut [Contribution; 2],
+    luma: &[[PreparedSample; 2]],
 ) -> Option<u16> {
-    let result = a.combine(b)?;
+    let result = if luma.is_empty() {
+        a.combine(b)?
+    } else {
+        a.combine_with_luma(b, luma)?
+    };
     for (input, blend) in inputs.iter_mut().zip(result.inputs) {
         let Operation::Av2CompoundTranslation { weighting, .. } = &mut input.operation else {
             return None;
@@ -420,6 +426,44 @@ fn combine_av2(
         };
     }
     Some(result.value)
+}
+
+struct Av2Probe {
+    target: Probe<PreparedSample>,
+    luma: Vec<(Point, Probe<PreparedSample>)>,
+}
+
+impl Av2Probe {
+    fn finish(self, coded: Point, bit_depth: u8, layout: PlaneLayout) -> Result<Sample, Link> {
+        let mut pairs = Vec::with_capacity(self.luma.len());
+        let mut luma = Vec::with_capacity(self.luma.len());
+        for (at, probe) in self.luma {
+            let sample = probe.finish(at, bit_depth, layout, |a, b, inputs| {
+                pairs.push([a, b]);
+                combine_av2(a, b, inputs, &[])
+            })?;
+            let Sources::Average(inputs) = sample.sources else {
+                return Err(Link::InputMismatch);
+            };
+            luma.push(MaskSample {
+                at,
+                value: sample.value,
+                inputs,
+            });
+        }
+        let mut sample = self
+            .target
+            .finish(coded, bit_depth, layout, |a, b, inputs| {
+                combine_av2(a, b, inputs, &pairs)
+            })?;
+        if !luma.is_empty() {
+            let Sources::Average(inputs) = sample.sources else {
+                return Err(Link::InputMismatch);
+            };
+            sample.sources = Sources::MaskedChroma { inputs, luma };
+        }
+        Ok(sample)
+    }
 }
 
 fn av2_reads(
@@ -460,6 +504,7 @@ fn av2_samples(
     session: &AnalysisSession,
     request: Request<'_>,
     owner: PictureTarget,
+    remaining: &mut usize,
     stop: &mut dyn FnMut() -> bool,
 ) -> Samples {
     let display = match request.positions {
@@ -485,34 +530,77 @@ fn av2_samples(
     let copy = copy.map(|copy| (unit, copy));
     let bit_depth = current.frame.source_bit_depth();
     let points = current.points(request)?;
-    // Different leaves can select different pictures in the same record.
-    // Keep at most two plans per probe. Resolve both pre-refresh slots
-    // independently even when they lead to the same supplying picture.
+    // Prepare a whole mask footprint before adding any reference requests
+    // to the shared replay groups. Each sample still has exactly two slots
+    // at most, even if both are supplied by the same reconstruction.
+    struct Planned {
+        unit: SubUnitId,
+        value: u16,
+        reads: [Option<(PictureId, Av2Read)>; 2],
+    }
+    let plan = |component, coded| -> Result<Planned, Link> {
+        let value = current.at(component, coded).ok_or(Link::OutsideCrop)?;
+        let (unit, inputs) = av2_reads(copy, map, component, coded).ok_or(Link::Unverified)?;
+        let mut reads = [None, None];
+        for (dst, input) in reads.iter_mut().zip(inputs) {
+            if let Some(read) = input {
+                let reference =
+                    av2_references::resolve(session, action, owner.picture, read.source)
+                        .map_err(|_| Link::MissingReference)?;
+                *dst = Some((reference, read));
+            }
+        }
+        Ok(Planned { unit, value, reads })
+    };
+    let mut capacity = MAX_PROBES - points.len();
     let mut groups = BTreeMap::new();
     let mut probes = points
         .iter()
         .enumerate()
         .map(|(index, &coded)| {
-            let value = current.at(component, coded).ok_or(Link::OutsideCrop)?;
-            let (unit, reads) = av2_reads(copy, map, component, coded).ok_or(Link::Unverified)?;
-            let mut legs = [None, None];
-            for (leg, read) in reads.into_iter().enumerate() {
-                if let Some(read) = read {
-                    legs[leg] = Some(
-                        match av2_references::resolve(session, action, owner.picture, read.source) {
-                            Ok(reference) => {
-                                groups
-                                    .entry(reference)
-                                    .or_insert_with(Vec::new)
-                                    .push((index, leg, read));
-                                Err(Link::Unverified)
-                            }
-                            Err(_) => Err(Link::MissingReference),
-                        },
-                    );
+            let target = plan(component, coded)?;
+            let mut mask = Vec::new();
+            if let Some((_, read)) = &target.reads[0]
+                && let Some((_, input)) = read.translation
+            {
+                let positions = input.mask_luma_points();
+                if positions.len() > capacity.min(*remaining) {
+                    return Err(Link::ProbeLimit);
+                }
+                mask.reserve_exact(positions.len());
+                for at in positions {
+                    let point = plan(Component::Y, at)?;
+                    if point.unit != target.unit {
+                        return Err(Link::InputMismatch);
+                    }
+                    mask.push((at, point));
                 }
             }
-            Ok(Probe { unit, value, legs })
+            // Charge once, before the first source replay. A later failed
+            // read consumed work but must not publish partial evidence.
+            *remaining -= mask.len();
+            capacity -= mask.len();
+            let mut enqueue = |Planned { unit, value, reads }, aux| {
+                let mut legs = [None, None];
+                for (leg, read) in reads.into_iter().enumerate() {
+                    if let Some((reference, read)) = read {
+                        groups
+                            .entry(reference)
+                            .or_insert_with(Vec::new)
+                            .push((index, aux, leg, read));
+                        legs[leg] = Some(Err(Link::Unverified));
+                    }
+                }
+                Probe { unit, value, legs }
+            };
+            Ok(Av2Probe {
+                target: enqueue(target, None),
+                luma: mask
+                    .into_iter()
+                    .enumerate()
+                    .map(|(i, (at, point))| (at, enqueue(point, Some(i))))
+                    .collect(),
+            })
         })
         .collect::<Vec<_>>();
     // Only a whole-picture copy requires identical visible windows. Release
@@ -533,19 +621,26 @@ fn av2_samples(
             }
             Ok(source)
         });
-        for (index, leg, read) in group {
+        for (index, aux, leg, read) in group {
             let probe = probes[index].as_mut().map_err(|reason| *reason)?;
+            let (component, coded, probe) = match aux {
+                Some(i) => {
+                    let (at, point) = &mut probe.luma[i];
+                    (Component::Y, *at, point)
+                }
+                None => (component, points[index], &mut probe.target),
+            };
             probe.legs[leg] = Some(
                 source
                     .as_ref()
                     .map_err(|e| *e)
-                    .and_then(|source| read.predict(source, component, points[index], reference)),
+                    .and_then(|source| read.predict(source, component, coded, reference)),
             );
         }
     }
     Ok(probes
         .into_iter()
         .zip(points.iter().copied())
-        .map(|(probe, coded)| probe?.finish(coded, bit_depth, layout, combine_av2))
+        .map(|(probe, coded)| probe?.finish(coded, bit_depth, layout))
         .collect())
 }
