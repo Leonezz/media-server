@@ -693,6 +693,7 @@ mod tests {
         let mut data = chroma();
         let selection = ReconstructionSelection::default().component(Component::Cb);
         for (layout, point) in [
+            (Yuv411, (31, 2)),
             (Yuv420, (15, 5)),
             (Yuv422, (15, 2)),
             (Yuv440, (7, 5)),

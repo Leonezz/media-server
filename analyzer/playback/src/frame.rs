@@ -11,6 +11,7 @@ pub use planes::{AlphaSample, PlaneError, VideoPlanes};
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, serde::Serialize)]
 pub enum PlaneLayout {
     Monochrome,
+    Yuv411,
     Yuv420,
     Yuv422,
     Yuv440,
@@ -35,6 +36,7 @@ impl PlaneLayout {
         }
         match self {
             Self::Monochrome => None,
+            Self::Yuv411 => Some((2, 0)),
             Self::Yuv420 => Some((1, 1)),
             Self::Yuv422 => Some((1, 0)),
             Self::Yuv440 => Some((0, 1)),
@@ -97,6 +99,7 @@ impl PlaneLayout {
     pub const fn label(self) -> &'static str {
         match self {
             Self::Monochrome => "4:0:0",
+            Self::Yuv411 => "4:1:1",
             Self::Yuv420 => "4:2:0",
             Self::Yuv422 => "4:2:2",
             Self::Yuv440 => "4:4:0",
@@ -758,6 +761,7 @@ mod plane_tests {
             height: 6,
         };
         for layout in [
+            PlaneLayout::Yuv411,
             PlaneLayout::Yuv420,
             PlaneLayout::Yuv422,
             PlaneLayout::Yuv440,
@@ -995,6 +999,7 @@ mod plane_tests {
     #[test]
     fn odd_extents_and_each_subsampling_axis_match_the_uploaded_pixels() {
         for (layout, expected) in [
+            (PlaneLayout::Yuv411, 5),
             (PlaneLayout::Yuv420, 5),
             (PlaneLayout::Yuv422, 8),
             (PlaneLayout::Yuv440, 9),
