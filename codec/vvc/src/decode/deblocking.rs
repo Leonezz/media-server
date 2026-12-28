@@ -267,17 +267,27 @@ fn column_limits(
     };
     let (cells, extra) = leaf_bound(size, format, min_cb, dual)?;
     let raw = cells + extra;
-    // A joint leaf can occur on both component grids in a local
-    // dual tree. Reserve those copies at the same time as the raw
-    // records and every 4x4 grid. Only inter slices need a motion
-    // grid for the boundary-strength decision (§8.8.3.5).
-    // ISP also needs an unsplit chroma view in a joint tree.
-    let projected = cells * if extra == 0 && !isp { 1 } else { 2 };
+    let motion = matches!(coding, ColumnCoding::Inter);
+    // §§7.3.11.4, 7.4.12.4. In a 4:2:0 I slice every split into
+    // a 4x4 CU (QT or TT at area 64, BT at 32) switches to the
+    // luma tree or is already in it. Joint leaves and local chroma
+    // leaves tile the same chroma plane without overlap. Each thus
+    // covers at least two 4x4 cells, or four in a global chroma tree.
+    // ISP keeps one chroma record and implicit 32-sample transforms
+    // also respect these minima. The two component copies together
+    // therefore fit the same upper bound as the raw records.
+    let projected = if !motion && format == VvcChromaFormat::Yuv420 && min_cb == 4 {
+        raw
+    } else if extra == 0 && !isp {
+        cells
+    } else {
+        2 * cells
+    };
     let grid = u64::from(size.0.div_ceil(4)) * u64::from(size.1.div_ceil(4));
     (raw + projected + grid.div_ceil(per_record as u64) <= MAX_CUS as u64).then_some(ColumnLimits {
         raw: raw as usize,
         projected: projected as usize,
-        motion: matches!(coding, ColumnCoding::Inter),
+        motion,
     })
 }
 
@@ -448,27 +458,30 @@ mod tests {
         assert!(!within_work_limit((3840, 2160), 30));
 
         // Pure intra still needs two lookup grids, plus the row and
-        // column masks. At height 2,272 this charges 65,434 slots.
+        // column masks. At height 2,640 this charges 65,472 slots.
         let joint = Intra {
             dual: false,
             isp: false,
         };
-        let fit = column_limits((128, 2272), Yuv420, 4, joint).unwrap();
-        assert_eq!((fit.raw, fit.projected), (27_264, 36_352));
+        let fit = column_limits((128, 2640), Yuv420, 4, joint).unwrap();
+        assert_eq!((fit.raw, fit.projected), (31_680, 31_680));
         assert!(!fit.motion);
-        assert!(column_limits((128, 2280), Yuv420, 4, joint).is_none());
+        assert!(column_limits((128, 2648), Yuv420, 4, joint).is_none());
         let dual = Intra {
             dual: true,
             isp: false,
         };
-        let fit = column_limits((256, 1080), Yuv420, 4, dual).unwrap();
-        assert_eq!((fit.raw, fit.projected), (21_600, 34_560));
+        let fit = column_limits((256, 1568), Yuv420, 4, dual).unwrap();
+        assert_eq!((fit.raw, fit.projected), (31_360, 31_360));
+        assert!(column_limits((256, 1576), Yuv420, 4, dual).is_none());
         assert!(column_limits((128, 7440), Yuv420, 8, dual).is_some());
         assert!(column_limits((128, 7448), Yuv420, 8, dual).is_none());
         let isp = Intra {
             dual: false,
             isp: true,
         };
+        let fit = column_limits((128, 2640), Yuv420, 4, isp).unwrap();
+        assert_eq!((fit.raw, fit.projected), (31_680, 31_680));
         assert!(column_limits((128, 9632), Yuv420, 8, isp).is_some());
         assert!(column_limits((128, 9640), Yuv420, 8, isp).is_none());
     }

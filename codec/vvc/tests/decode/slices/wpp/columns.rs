@@ -104,7 +104,7 @@ fn a_late_bad_row_discards_completed_columns_before_restart() {
 #[test]
 fn a_full_hd_dual_tree_uses_absolute_addresses_through_the_last_partial_row() {
     // 1920x1080, CTU 128, global dual-tree intra. Each adjacent pair
-    // reserves 21,600 original leaves, 34,560 copies and 1,728 grid units.
+    // reserves 21,600 original leaves, 21,600 copies and 1,728 grid units.
     let stream = include_bytes!("../../../vtm-wpp-slices-rolling-hd.vvc");
     let pictures = alongside(stream, 4 * BUDGET);
     assert_eq!(
@@ -184,9 +184,9 @@ fn intra_columns_keep_real_transform_splits_above_the_inter_limit() {
 }
 
 #[test]
-fn the_intra_window_limit_still_preserves_native_samples_and_final_tail_checks() {
-    // The 384x2280 pair needs 65,664 slots even without motion.
-    // Only the native final CABAC position remains available.
+fn local_chroma_and_joint_cus_share_the_same_projection() {
+    // This 384x2280 picture used to fall back to native decoding.
+    // VTM reports 274 joint and 43 separate chroma leaves.
     let bytes = include_bytes!("../../../vtm-wpp-slices-rolling-fallback.vvc");
     let pictures = alongside(bytes, BUDGET);
     assert_eq!(
@@ -194,8 +194,25 @@ fn the_intra_window_limit_still_preserves_native_samples_and_final_tail_checks()
         "249cbd0f5a586791d756e893234eb367ea7e4071f01f8bb23a655676dc638783"
     );
     assert_eq!(
-        pictures[0].block_map(),
-        Err(BlockMapError::Unsupported("tile or slice partitions"))
+        trace_digest(&pictures, true),
+        "c3efefa5d6ea5a6777779d7498eee32c6b558522d84b386430dc07b9076e9893"
+    );
+    // Four distinct 4x4 predictions share one 8x8 chroma region.
+    let map = pictures[0].block_map().unwrap();
+    for (x, y, mode) in [(8, 2272, 0), (12, 2272, 0), (8, 2276, 63), (12, 2276, 64)] {
+        let cu = map.at(x, y).unwrap();
+        assert_eq!(
+            (cu.rect.x, cu.rect.y, cu.rect.width, cu.rect.height),
+            (x, y, 4, 4)
+        );
+        assert_eq!((cu.qp_y, cu.intra_mode), (29, Some(mode)));
+    }
+    check_termination(
+        bytes,
+        0,
+        3005,
+        "VVC slice 5, CABAC subset 34 at slice data RBSP byte 298, local CTU row 34",
+        "byte_alignment_bit_equal_to_zero",
     );
     let extra = [&bytes[..3173], &[1], &bytes[3173..]].concat();
     check_bad_tail(
@@ -203,6 +220,61 @@ fn the_intra_window_limit_still_preserves_native_samples_and_final_tail_checks()
         &extra,
         0,
         "VVC slice 5, CABAC end in slice data RBSP byte 466",
+        None,
+    );
+}
+
+#[test]
+fn global_chroma_and_luma_trees_keep_independent_geometry_at_the_limit() {
+    // 640x1568, CTU 128. VTM reports 369 luma and 291 chroma leaves.
+    let bytes = include_bytes!("../../../vtm-wpp-slices-rolling-chroma-dual.vvc");
+    let pictures = alongside(bytes, 2 * BUDGET);
+    assert_eq!(
+        native_sha256(&pictures[0]),
+        "7b2fc6debaeecda6ee1ed0b6aa8dfa633ab978b4cb398c39065f6b1bfc826e61"
+    );
+    let map = pictures[0].block_map().unwrap();
+    assert_eq!(map.units().len(), 369);
+    let small = map.at(212, 1548).unwrap();
+    assert_eq!(
+        (small.rect.width, small.rect.height, small.intra_mode),
+        (4, 4, Some(50))
+    );
+    let last = map.at(639, 1567).unwrap();
+    assert_eq!((last.slice_index, last.ctu_address), (4, 64));
+    assert_eq!(
+        (last.rect.width, last.rect.height, last.intra_mode),
+        (32, 16, Some(53))
+    );
+    check_termination(
+        bytes,
+        0,
+        5048,
+        "VVC slice 4, CABAC subset 11 at slice data RBSP byte 626, local CTU row 11",
+        "byte_alignment_bit_equal_to_zero",
+    );
+}
+
+#[test]
+fn the_intra_window_limit_still_preserves_native_samples_and_final_tail_checks() {
+    // At 384x2648 the widest pair needs 65,671 slots. Only the
+    // native final CABAC position remains available.
+    let bytes = include_bytes!("../../../vtm-wpp-slices-rolling-chroma-limit.vvc");
+    let pictures = alongside(bytes, 2 * BUDGET);
+    assert_eq!(
+        native_sha256(&pictures[0]),
+        "4c43d1825413f1d876b56ae113581029bb9a81970aa284d2bd13a92b2944aae4"
+    );
+    assert_eq!(
+        pictures[0].block_map(),
+        Err(BlockMapError::Unsupported("tile or slice partitions"))
+    );
+    let extra = [&bytes[..3260], &[1], &bytes[3260..]].concat();
+    check_bad_tail(
+        bytes,
+        &extra,
+        0,
+        "VVC slice 5, CABAC end in slice data RBSP byte 459",
         None,
     );
 }
