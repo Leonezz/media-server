@@ -93,7 +93,7 @@
 | **HLS / LL-HLS 与 MPEG-DASH** | `hls-formats`、`dash-formats`、`http-server` | 复用 CMAF 分片窗口，按协议生成播放列表、MPD、初始化段和媒体分片。分别观测清单和媒体请求 | HLS、MPEG-DASH、CMAF |
 | **RTSP 1.0 / 2.0 推流与拉流** | `rtsp-formats`<br>`rtsp-server`<br>`TCP :8554` | • 推流：`OPTIONS` → `ANNOUNCE`（SDP 解析）→ `SETUP` → `RECORD` → `TEARDOWN`<br>• 拉流：`OPTIONS` → `DESCRIBE`（SDP 生成）→ `SETUP` → `PLAY` → `TEARDOWN`<br>• 全编码 SDP `a=rtpmap` / `a=fmtp` 协商与 RTP 收发：覆盖 `H264`、`H265`、`H266`（单层 VVC）、`VP8`、`VP9`、`AV1`、`mpeg4-generic`（`AAC-hbr`）与 `opus`<br>• 同时支持 **TCP Interleaved（`$` 通道交织）** 与 **UDP 单播** 双模式承载 RTP/RTCP，支持 `Range`（`NPT` / `SMPTE` / `UTC`）与 `RTP-Info` 头解析 | • **IETF RFC 2326** (*Real Time Streaming Protocol — RTSP 1.0*)<br>• **IETF RFC 7826** (*Real-Time Streaming Protocol Version 2.0*)<br>• **IETF RFC 3986** (*URI Generic Syntax*) |
 | **WebRTC HTTP 信令接入（WHIP）与拉流（WHEP）** | `http-server`<br>`webrtc-server`<br>`TCP :8000`（信令）<br>`UDP/TCP :8080`（媒体） | • 标准 HTTP `POST` SDP Offer/Answer 协商，返回 `201 Created`、会话资源 `Location`、`ETag` 与 `Link: <turn/stun>; rel="ice-server"` 头<br>• 支持 `H264`、`H265`、`VP8`、`VP9`、`AV1` 全视频编码与 `opus` 音频动态 Payload Type、`fmtp` 参数匹配及带内序列参数集实时提取<br>• 通过路径定位流（`/webrtc/v1/whip/{app}/{stream}`、`/webrtc/v1/whep/{app}/{stream}`）<br>• 支持 `PATCH`（`application/trickle-ice-sdpfrag`）增量候选注入、零中断 **ICE Restart** 及 `DELETE` 会话销毁 | • **IETF RFC 9725** (*WebRTC-HTTP Ingestion Protocol — WHIP*)<br>• **IETF `draft-ietf-wish-whep`** (*WebRTC HTTP Egress Protocol — WHEP*)<br>• **IETF RFC 8829** (*JSEP: JavaScript Session Establishment Protocol*)<br>• **IETF RFC 8840** (*Trickle ICE SDP Fragmentation*) |
-| **IETF Media over QUIC（MoQ）推拉流** | `moq-formats`<br>`moq-proto`<br>`moq-adapter`<br>`moq-server`<br>`UDP :4443` | • 同一 UDP 端口接入原生 QUIC（仅 ALPN `moqt-23`）和 WebTransport（ALPN `h3`，默认路径 `/moq`，应用协议 `moqt-23`）。WebTransport 要求协商 DATAGRAM 和扩展 CONNECT。草案 17 要求可靠流重置，服务端也识别浏览器明确声明的草案 02 和 07<br>• 双端各用一条单向控制流发送 `SETUP`。每个请求使用独立双向流，更新与响应复用原请求流。支持订阅、逐轨和命名空间发布、按前缀发现命名空间和轨道、轨道状态查询<br>• 媒体采用 MSF-02 Catalog 和 LOC-05 对象。实时交付使用子组流或数据报，Fill 和独立 FETCH 使用带请求 ID 的 FETCH 流<br>• `/rest/v1/server-info` 提供当前证书指纹，供可信本地连接固定证书 | [MOQT-23](https://www.ietf.org/archive/id/draft-ietf-moq-transport-23.html)<br>[MSF-02](https://www.ietf.org/archive/id/draft-ietf-moq-msf-02.html)<br>[LOC-05](https://www.ietf.org/archive/id/draft-ietf-moq-loc-05.html)<br>[WebTransport-17](https://www.ietf.org/archive/id/draft-ietf-webtrans-http3-17.html) |
+| **IETF Media over QUIC（MoQ）推拉流** | `moq-formats`<br>`moq-proto`<br>`moq-adapter`<br>`moq-server`<br>`UDP :4443` | • 同一 UDP 端口接入原生 QUIC（仅 ALPN `moqt-23`）和 WebTransport（ALPN `h3`，默认路径 `/moq`，应用协议 `moqt-23`）。WebTransport 要求协商 DATAGRAM 和扩展 CONNECT。草案 17 要求可靠流重置，服务端也识别浏览器明确声明的草案 02 和 07<br>• 双端各用一条单向控制流发送 `SETUP`。每个请求使用独立双向流，更新与响应复用原请求流。支持订阅、逐轨和命名空间发布、按前缀发现命名空间和轨道、轨道状态查询<br>• 媒体采用 MSF-02 Catalog 和 LOC-05 对象。MSF 实时发布使用子组流，Fill 和独立 FETCH 使用带请求 ID 的 FETCH 流。独立的 MOQT 对象中继也支持数据报<br>• `/rest/v1/server-info` 提供当前证书指纹，供可信本地连接固定证书 | [MOQT-23](https://www.ietf.org/archive/id/draft-ietf-moq-transport-23.html)<br>[MSF-02](https://www.ietf.org/archive/id/draft-ietf-moq-msf-02.html)<br>[LOC-05](https://www.ietf.org/archive/id/draft-ietf-moq-loc-05.html)<br>[WebTransport-17](https://www.ietf.org/archive/id/draft-ietf-webtrans-http3-17.html) |
 
 <a id="media-capabilities"></a>
 
@@ -242,7 +242,8 @@ Studio 是 YAMS Server 的可选浏览器控制台。服务端可独立运行。
 - `--moq-start GROUP:OBJECT` 与 `--moq-end GROUP:OBJECT` 均包含端点。只给终点时从 `0:0` 开始，只给起点时读取至最新位置。显式请求 `0:0` 可能覆盖更早的发布代次。已驱逐的前缀用 `Gone` 表示，独立读取会保留可用记录并报告 `moq.fetch_incomplete`。可用 `--moq-group-order ascending|descending` 选择组顺序，组内对象始终升序。
 - 在推流或拉流命令后加 `--tap-out moq.jsonl` 可核对交付路径。对象记录的 `moq.delivery` 为 `subgroup`、`datagram`、`fill` 或 `fetch`。Fill 的 `request_id` 指向请求补取的订阅或更新，`subscription_id` 始终指向原始订阅或发布。诊断文件保留位置与长度，省略控制帧原文、目录和媒体载荷。
 - 接收 [MSF-02 目录](https://www.ietf.org/archive/id/draft-ietf-moq-msf-02.html#section-5) 时，每组对象 0 是完整快照。缺少中间增量会暂停依赖该目录的交付，并在原订阅上补取一次当前组。修复仍不完整时报告失败。单独读取目录的 FETCH 保持指定范围。
-- [LOC 对象流](https://www.ietf.org/archive/id/draft-ietf-moq-msf-02.html#section-4.1.1) 支持每组一条流和每个对象一条流。独立对象乱序时，每个接收会话最多暂存 64 个对象、8 MiB，等待前序对象最长 5 秒。只补取后面的位置不会消除前面的缺口。Rust 接收端按轨道或对象声明解压 GZIP，同一对象重复声明压缩会被拒绝，单个媒体对象解压前后各不得超过 32 MiB。
+- [LOC 对象流](https://www.ietf.org/archive/id/draft-ietf-moq-msf-02.html#section-4.1.1) 支持每组一条流和每个对象一条流。独立对象乱序时，每个接收会话最多暂存 64 个对象、8 MiB，等待前序对象最长 5 秒。只补取后面的位置不会消除前面的缺口。Rust 接收端按轨道或对象声明解压 GZIP，支持一个 GZIP 文件中的多个成员。重复声明、成员校验失败和无效尾部都会被拒绝。单个媒体对象的压缩输入和所有成员合计解压输出各不得超过 32 MiB。
+- Rust 客户端和服务端为每次 MSF 发布按需分配互不重叠的组号段，每段 256 个。同一进程内，即使时钟回拨，同名重推的组号也会前进。重启后以 Unix 微秒时钟为起点，组号计数器不跨进程持久化。
 - 每条音视频轨道最多缓存 4096 个对象、64 MiB，服务端最多保留 2 组，客户端发布时最多保留 4 组。对象从进入历史缓存起最多保留 30 秒，静默时也会到期。当前目录快照独立保留。到期不会重置轨道最大位置，后续请求会收到 `Gone` 前缀。
 - Rust 发布端在同一会话内为每次订阅分配新轨道别名。收到 `PUBLISH_DONE` 后，接收端会等已打开的数据流结束，对计数中尚未到达的流最多额外等到该消息抵达后 5 秒。对象和子组的发送时限不会缩短这段等待。
 - `SUBSCRIBE_NAMESPACE` 和 `SUBSCRIBE_TRACKS` 可以观察本机已注册的发布。支持空前缀、`yams`、`yams/<app>` 和 `yams/<app>/<stream>`，按完整分量匹配。前缀枚举、具体流和派生轨道分别鉴权，公开播放权限不包含前缀枚举。发现本身不会发起按需回源。更换前缀会重新授权，保留交集中仍获准的发布，同名重推按新发布处理。
@@ -260,8 +261,10 @@ Studio 是 YAMS Server 的可选浏览器控制台。服务端可独立运行。
 - 对象端口按 [MOQT-23 第 7 节](https://www.ietf.org/archive/id/draft-ietf-moq-transport-23.html#section-7) 路由。它保留命名空间分量和轨道名的原始字节、对象位置、优先级、子组、属性字节和载荷。每跳重新分配请求 ID 和轨道别名。对象不会进入 `StreamCenter`，也不会解包为音视频帧。
 - 直接发布用 `PUBLISH`。注册可用的命名空间前缀用 `PUBLISH_NAMESPACE`。有下游订阅时，中继向匹配的发布端订阅同名轨道，共享已经建立的上游订阅。下游可用 `SUBSCRIBE_NAMESPACE` 观察公告，用 `SUBSCRIBE_TRACKS` 接收匹配的发布请求。自定义策略通过 `Action::MoqObject` 按二进制名称和操作授权。公开播放白名单不授予对象转发权限。
 - 获得订阅授权后，发布者可在同一连接上显式 `SUBSCRIBE` 自己直接发布的轨道。自动发现和命名空间回源不会把请求发回原连接。只有本连接供源时，Fill 从缓存读取，缺口用 `Unknown` 标记。
+- 收到足以确定位置的对象头后，中继就更新直播的最大位置。只有完整对象才会进入缓存和下游交付队列。获得授权的发现请求可触发暂停源恢复，等上游确认后再提议轨道。对支持动态分组的源，中继合并尚未满足的 `NEW_GROUP_REQUEST`，随订阅或更新向上游发送。发布方给出的 `EXPIRES` 是预计寿命，零表示未知。授权期限独立生效。
+- [缓存期限](https://www.ietf.org/archive/id/draft-ietf-moq-transport-23.html#section-10.3) `MAX_CACHE_DURATION` 从收到首字节起算。中继按记录检查对象和范围标记的期限，等待确认或 QUIC 发送额度都不会延长该期限。部分命中的历史请求保留有效对象，按缺口回源。若历史响应已经确认，却无法在期限内开始转发下一条记录，中继重置该数据流。直播对象开始转发后仍受独立的交付时限约束。
 - 中继通过 `SUBSCRIBE_TRACKS` 发送派生 `PUBLISH` 时，按当时声明的最大位置确定直播和 Fill 范围。等待 `PUBLISH_OK` 期间会暂存选中的对象及子组结束信号，保留原始交付时限。每个连接的所有待确认轨道共用 64 项、8 MiB 的独立额度，等待确认最长 5 秒。额度不足或无法将完整前缀移入发送队列时，结束受影响的请求。
-- 数据报超过下一跳的实际大小上限时，中继仅丢弃该次转发的对象。其他订阅和后续数据继续交付。本地主动推流仍报告超限错误。
+- 数据报超过下一跳的实际大小上限时，中继仅丢弃该次转发的对象。其他订阅和后续数据继续交付。本地 MSF 推流的音频和视频均走子组流，不受单个数据报大小限制。
 - 每条轨道的内存缓存最多保留 1024 项、8 MiB。`FETCH` 和 Fill 优先使用仍有效的缓存，缺失时可向发布端请求。中继无法证实的范围用 `Unknown` 或 `TimedOut` 表示，只有上游明确返回 `Gone` 才保留此标记。发布结束后，下一次同名发布使用新缓存。
 - 当前实现面向直接连接本机的发布者和订阅者。它不提供持久历史库、自动多跳寻路或循环检测。
 
@@ -404,8 +407,12 @@ cargo build --release -p analyzer-cli --features tui,deep-analysis
 | `query` 对象 | 可查内容 |
 | --- | --- |
 | `tracks`、`records`、`configs`、`units` | 轨道、记录、配置代次和编码单元。`records` 的 `--where` 与 `--select` 共用桌面端字段注册表。动态语法路径有歧义时用 `syntax.unit[N].字段` 限定。跨页重组的编码单元用 `source_ranges` 列出各段字节，`range` 为 `null` |
-| `framing` | FLV 中 AVC、HEVC 样本的长度字段宽度、配置采纳记录和读取结果。用 `--declared-by` 反查实际使用某次声明的样本 |
+| `parameter-changes` | AVC、HEVC 参数表按处理顺序给出的安装、重复、拒绝、忽略和失效结果。`ordinal` 是原始列表中的零基位置。`phase` 区分配置、描述、单个带内 NAL、当前图像之前的批次和延后到后续样本的批次 |
+| `parameters` | 已安装的参数集及使用次数。`--declared-by 记录编号` 按声明列出使用它的完整图像中的切片，另加 `--record` 可限定使用者。`query units` 的 `activation` 给出成功成图的切片依赖。仅完成局部解析时给出 `selection`，不会计入反查 |
+| `framing` | FLV、Matroska 和 MP4 中 AVC、HEVC 样本的长度字段宽度、配置来源和读取结果。用 `--declared-by` 反查配置记录的使用者，或用 `--description 包编号,轨道编号,条目序号` 反查 MP4 样本描述。条目序号从 1 开始 |
 | `packets`、`transport`、`signaling` | 包与记录的关联、传输及信令元数据。传输事件使用独立编号。查询不输出报文正文 |
+| `transport` 中的 `rtp` | RTSP、WHEP 采集按输入单元 `unit` 记录序号跳跃、RTX 解封装和重排窗口的接纳结果。`packet_id` 指向原始输入包。`repaired_gap` 只表示缺口检测器的结果，实际参与组帧的记录见 `records` |
+| `transport` 中的 `delivery` | RTSP、WHEP 拉流以 `frame_seq` 关联帧来源和交付。每次 `submitted` 有独立 `submission`，与对应的 `flushed`、`flush_failed`、`flush_timed_out` 或 `flush_cancelled` 共用编号。`records` 的 `delivery_events` 可反查采集端实际接收的提交和刷新。仅 `offered` 不能证明已发送，仅 `submitted` 不能证明已刷新，`flushed` 只确认本地接收端 |
 | `pictures`、`displays` | 分别按重建和显示顺序列出，保留隐藏图像和重显示来源。需要轨道提供显示索引，例如 VP9 超帧。H.264 的参考关系可通过 `inspect` 查看 |
 | `gops`、`timing`、`issues` | 视频 GOP、时间轴与诊断事件。时间窗口命中任一成员就返回整组 GOP。到达时钟只使用真实采集时间，记录取最早关联包 |
 
@@ -440,15 +447,31 @@ cargo build --release -p analyzer-cli --features tui,deep-analysis
 ./yams-probe inspect --demo --record 11 --layer frame --path nalu_length --explain --format json
 ./yams-probe query framing --demo --record 1 --format json
 ./yams-probe query framing --demo --declared-by 1 --limit 5 --format json
+./yams-probe query units train-passage.mp4 --record 453 --format json
+./yams-probe query parameter-changes train-passage.mp4 --record 0 --format json
+./yams-probe query parameters train-passage.mp4 --declared-by 0 --record 453 --format json
+./yams-probe query durations sample.m4s --limit 10 --format json
 ```
+
+原始样片的记录 #453 使用记录 #0 安装的 PPS 0 和 SPS 0。在 `query units` 里找到这两个声明，在 `parameter-changes` 里核对它们各自在 `avcC` 中的位置，最后用 `--declared-by` 反查同一切片。同一编号被改写后，旧切片仍指向旧版本。MP4 中同时切换样本描述和更新参数集时，`query configs` 的 `source_ranges` 分别列出新描述中的解码记录和参与更新的 NAL。尾部参数在后续样本生效时，来源仍指向原样本。
+
+独立带内 NAL 的头部损坏时，如果仍可识别为 SPS、PPS 或 VPS，`parameter-changes` 保留原单元和 `rejected`，无法确认的参数编号为 `null`。MP4 按整个样本提交。样本被拒绝时保留可检查的语法和诊断，丢弃该样本的试算变更。
+
+`coverage.parameters` 统计整份快照的缺口，独立于分页。
+
+- `uninterpreted_samples` 统计实际选用了无法解释的 AVC 或 HEVC 描述的 MP4 样本，例如原始格式为 `avc1` 的加密样本。未使用的描述不计入。如果不支持的必需样本组阻止了整轨或后续分片的样本定位，只有该轨的所有描述都明确属于 AVC 或 HEVC 时，才计入受阻的样本数。该值大于零时，`parameters`、`parameter-changes`、`units` 和 `configs` 都会报告覆盖不完整。
+- `omitted_changes` 和 `omitted_selections` 是因预算省略的观察次数，`first_omitted_change` 和 `first_omitted_selection` 分别标出最早受影响的记录和单元。
+- 采集不完整、缺少参数来源或图像重建关系不完整时，`parameters` 的 `users` 为 `null`，`known_users` 只计已确认的切片。查询变更和配置来源仅要求变更历史完整。可用 `--require-complete` 让证据不完整的查询返回退出码 5。
 
 `inspect --explain` 为当前页的每个字段返回定义标识、说明、匹配的值表条目和可用的标准版次与条款。不同语法里的同名字段有独立标识。标准引用说明定义的出处，执行了哪些检查以实际诊断为准。自由文本值保持脱敏。桌面端与终端选中字段时使用相同的定义。
 
 - 在第一条结果中取 `issue` 编号，用 `inspect --demo --issue 编号 --explain --format json` 查看对应的 `data.evidence`。记录 #11 的两条诊断各有依据。时间戳检查使用同轨的 #9 和 #11，视频 DTS 从 99 ms 回退到 90 ms。长度检查使用记录 #1 的配置、当前记录边界和长度前缀。两者都无法单独证明网络丢包或解码画面受损。
 - `fields` 列出检查直接引用的字段。成功定位时，`occurrence.media_bits` 是媒体源上的半开位区间。无法唯一定位时标明 `unavailable` 或 `ambiguous`，并将检查标记为 `partial`。`input_records` 按记录号列出本次核对的媒体区间及 SHA-256，范围仅限这些记录。进程内的 `source.snapshot` 标识同一来源的一次发布，跨进程核对还需比较内容和位置。
 - 视频合成偏移的 `explanation.clock` 只关联读取器实际采用的字段。增强型 FLV 多轨标签尚未选定具体轨道时，仍可查看各字段的定义和偏移量。
+- 在长度字段或载荷上查看 `explanation.length_bound`，可取得同一棵语法树内两端的节点、位区间和状态。即使另一端在当前结果页之外，也可以核对它。`short_by` 表示当前边界内缺少的字节数，子解析器尚未运行。`consumed` 表示子解析器实际读取的字节数，读取量小于声明长度时仍须查看载荷的状态。只有保留了完整关系的读取才有这一项。
 - FLV 音频的 DTS 回退检查会在 `data.evidence.clock_adjustments` 中列出影响时间的额外输入。若一个标签内有多个音频帧，`sample_offset` 提供前序帧的媒体字节范围、累计采样数、采样率和实际纳秒偏移。例如 22 ms 的标签中，第二帧之前已有 1,152 个 48 kHz 采样，其 DTS 为 46 ms。增强型标签的 `modifier_ns` 保留显式零值，原始修饰字段可在 `fields` 中核对。
-- `framing.binding` 记录读取器实际采用的宽度，`declared` 指向生效记录，`fallback` 表示读取器默认值。相同宽度的重复声明有独立记录。被拒绝的配置保留在 `last_rejection`，不会获得使用者。尚未记录此类决策的输入返回退出码 4。
+- `framing.binding` 记录读取器实际采用的宽度，`declared` 指向生效记录，`fallback` 表示读取器默认值。相同宽度的重复声明有独立记录。FLV 拒绝新配置后，沿用值会保留 `last_rejection`。Matroska 的 `CodecState` 替换失败会清空当前宽度。MP4 的 `description` 给出初始化包、Analyzer 轨道、样本描述序号和配置记录的媒体字节范围，带内更新参数集不会改变宽度的声明身份。尚未记录此类决策的输入返回退出码 4。
+- `query durations` 按原始分片顺序列出 fMP4 样本的时长和时基。`--moof` 接收分片的包编号，`--record` 接收已发布的帧编号，`--same-source-as` 反查与指定帧共用同一处声明的样本。`source` 指向 `trun`、`tfhd` 或 `trex` 的实际语法位置，同值的不同声明独立计数。`ticks: 0` 是显式零值，`source: null` 表示该行没有可用声明。未发布的行仍可按分片查询，`frame` 为空，按帧、轨道或时间筛选时略过。超过保留上限时结果标为 `partial`，`duration_rows_omitted` 显示整次采集的遗漏总数。
 - 检查声明本身时，若此前已有生效配置，`previous_declaration` 指向直接前态的字段，`input_records` 同时包含前后两条声明的指纹。中间被拒绝的尝试不会成为前态。检查样本时只追踪该次读取所用的配置及相关拒绝记录。
 - `shortfall` 区分声明量、可用量与计算出的缺口。示例中的 4 字节前缀完整，声明 64 字节，正文只剩 4 字节，缺少 60 字节。前缀本身不完整时没有声明值，见 `failures.terminal`。`prefix.wire_rx` 只列出核验过的接收片段，跨 HTTP 分块时各段独立。离线样本的 `wire_coverage` 为 `unavailable`。
 

@@ -4,9 +4,10 @@
 use bytes::BytesMut;
 use moq_quinn_proto::{Side, StreamId};
 
+use moq_formats::errors::MoqFormatError;
 use moq_formats::webtransport::{
-    H3_FRAME_WEBTRANSPORT_BI_STREAM, H3Frame, WebTransportConnectRequest,
-    WebTransportConnectResponse, WebTransportVersion,
+    H3_FRAME_WEBTRANSPORT_BI_STREAM, H3Frame, WebTransportCapsules, WebTransportClose,
+    WebTransportConnectRequest, WebTransportConnectResponse, WebTransportVersion,
     error_code::{
         H3_EXCESSIVE_LOAD, H3_FRAME_ERROR, H3_FRAME_UNEXPECTED, H3_MESSAGE_ERROR, H3_NO_ERROR,
         H3_REQUEST_INCOMPLETE, H3_REQUEST_REJECTED, H3_STREAM_CREATION_ERROR, WT_ALPN_ERROR,
@@ -49,6 +50,11 @@ enum Phase {
     /// The server has queued a successful response. Quinn may still be blocked.
     Responding(StreamId),
     Established(StreamId),
+    // The local side is shutting down. Still receive the peer's capsules.
+    Draining(StreamId),
+    // A capsule ends the session even before FIN. Until FIN, further
+    // CONNECT bytes are a stream error, including a partial frame header.
+    PeerClosed(StreamId),
     Closed,
 }
 
@@ -56,6 +62,8 @@ enum Phase {
 pub(super) struct Connect {
     phase: Phase,
     rx: BytesMut,
+    data_remaining: u64,
+    capsules: WebTransportCapsules,
     // A diagnostic about the response we queued, independent of session readiness.
     pub(super) pending_status: Option<u16>,
 }
@@ -70,7 +78,11 @@ impl Connect {
 
     pub(super) fn stream(&self) -> Option<StreamId> {
         match self.phase {
-            Phase::Headers(id) | Phase::Responding(id) | Phase::Established(id) => Some(id),
+            Phase::Headers(id)
+            | Phase::Responding(id)
+            | Phase::Established(id)
+            | Phase::Draining(id)
+            | Phase::PeerClosed(id) => Some(id),
             _ => None,
         }
     }
@@ -82,7 +94,20 @@ impl Connect {
     }
 
     pub(super) fn is_closed(&self) -> bool {
-        matches!(self.phase, Phase::Closed)
+        matches!(
+            self.phase,
+            Phase::Closed | Phase::Draining(_) | Phase::PeerClosed(_)
+        )
+    }
+
+    pub(super) fn drain(&mut self) {
+        if let Phase::Established(id) = self.phase {
+            self.phase = Phase::Draining(id);
+        }
+    }
+
+    fn receives_capsules(&self) -> bool {
+        matches!(self.phase, Phase::Established(_) | Phase::Draining(_))
     }
 
     pub(super) fn close(&mut self) {
@@ -189,25 +214,53 @@ impl WebTransport {
         fin: bool,
         poll: &mut UnderlayPoll,
     ) -> FramingResult<()> {
-        if self.connect.rx.len().saturating_add(data.len()) > MAX_H3_BUFFER {
-            return Err(invalid(
-                H3_EXCESSIVE_LOAD,
-                "WebTransport CONNECT buffer limit",
-            ));
-        }
-        self.connect.rx.extend_from_slice(data);
-        if self.control.settings.is_none() || matches!(self.connect.phase, Phase::Responding(_)) {
-            // §7.1 gates parsing the request on peer SETTINGS. §3.2 gates
-            // processing optimistic capsule bytes on sending the response.
-            if fin {
+        let mut input = data;
+        loop {
+            if matches!(self.connect.phase, Phase::PeerClosed(_)) {
+                if !input.is_empty() || (fin && self.connect.data_remaining != 0) {
+                    self.reject_trailing(id, poll);
+                }
+                return Ok(());
+            }
+            // Limit unconsumed framing, not DATA throughput. A split header
+            // followed by a full-size read must still make progress.
+            let n = input.len().min(MAX_H3_BUFFER - self.connect.rx.len());
+            if n == 0 && !input.is_empty() {
                 return Err(invalid(
-                    H3_REQUEST_INCOMPLETE,
-                    "CONNECT closed before establishment",
+                    H3_EXCESSIVE_LOAD,
+                    "WebTransport CONNECT buffer limit",
                 ));
             }
-            return Ok(());
+            self.connect.rx.extend_from_slice(&input[..n]);
+            input = &input[n..];
+            if self.control.settings.is_none() || matches!(self.connect.phase, Phase::Responding(_))
+            {
+                // §7.1 gates the request on SETTINGS. §3.2 gates optimistic
+                // capsule processing on sending the successful response.
+                if fin {
+                    return Err(invalid(
+                        H3_REQUEST_INCOMPLETE,
+                        "CONNECT closed before establishment",
+                    ));
+                }
+            } else {
+                self.drive_connect(id, fin && input.is_empty(), poll)?;
+            }
+            if input.is_empty()
+                || poll.failure.is_some()
+                || matches!(self.connect.phase, Phase::Closed)
+            {
+                return Ok(());
+            }
         }
-        self.drive_connect(id, fin, poll)
+    }
+
+    fn reject_trailing(&mut self, id: StreamId, poll: &mut UnderlayPoll) {
+        self.reject_connect(
+            id,
+            MoqFormatError::WebTransportFraming("data after WT_CLOSE_SESSION".into()),
+            poll,
+        );
     }
 
     fn drive_connect(
@@ -216,7 +269,34 @@ impl WebTransport {
         fin: bool,
         poll: &mut UnderlayPoll,
     ) -> FramingResult<()> {
-        while let Some(ty) = ByteReader::from_slice(&self.connect.rx).try_read_quic_varint() {
+        while !self.connect.rx.is_empty() {
+            if self.connect.data_remaining != 0 {
+                let n = self
+                    .connect
+                    .data_remaining
+                    .min(self.connect.rx.len() as u64);
+                let data = self.connect.rx.split_to(n as usize);
+                self.connect.data_remaining -= n;
+                match self.connect.capsules.receive(&data) {
+                    Err(error) => {
+                        self.reject_connect(id, error, poll);
+                        return Ok(());
+                    }
+                    Ok(Some(close)) => {
+                        if !self.connect.rx.is_empty() || (fin && self.connect.data_remaining != 0)
+                        {
+                            self.reject_trailing(id, poll);
+                        } else {
+                            self.peer_close(id, close, poll);
+                        }
+                        return Ok(());
+                    }
+                    Ok(None) => continue,
+                }
+            }
+            let Some(ty) = ByteReader::from_slice(&self.connect.rx).try_read_quic_varint() else {
+                break;
+            };
             if H3Frame::is_reserved_type(ty)
                 || matches!(
                     ty,
@@ -227,13 +307,20 @@ impl WebTransport {
                         | H3Frame::TYPE_PUSH_PROMISE
                         | H3Frame::TYPE_MAX_PUSH_ID
                 )
-                || (ty == H3Frame::TYPE_DATA && self.connect.active().is_none())
-                || (ty == H3Frame::TYPE_HEADERS && self.connect.active().is_some())
+                || (ty == H3Frame::TYPE_DATA && !self.connect.receives_capsules())
+                || (ty == H3Frame::TYPE_HEADERS && self.connect.receives_capsules())
             {
                 return Err(invalid(
                     H3_FRAME_UNEXPECTED,
                     "unexpected frame on CONNECT stream",
                 ));
+            }
+            if ty == H3Frame::TYPE_DATA {
+                let Some(len) = H3Frame::take_data_header(&mut self.connect.rx) else {
+                    break;
+                };
+                self.connect.data_remaining = len;
+                continue;
             }
             let Some(frame) = H3Frame::try_decode_bounded(&mut self.connect.rx, MAX_H3_BUFFER)
                 .map_err(|e| (H3_FRAME_ERROR, e))?
@@ -252,26 +339,50 @@ impl WebTransport {
                             }
                             return self.respond(id, &headers, poll);
                         }
-                        Endpoint::Client(_) => self.on_response(id, &headers, fin, poll)?,
+                        Endpoint::Client(_) => self.on_response(id, &headers, poll)?,
                     }
                     if self.connect.is_closed() {
                         return Ok(());
                     }
                 }
-                H3Frame::Unknown { .. } | H3Frame::Data(_) => {}
+                H3Frame::Unknown { .. } => {}
                 _ => return Err(invalid(H3_FRAME_UNEXPECTED, "unexpected CONNECT frame")),
             }
         }
         if fin {
-            if self.connect.active().is_none() || !self.connect.rx.is_empty() {
+            if !self.connect.receives_capsules()
+                || !self.connect.rx.is_empty()
+                || self.connect.data_remaining != 0
+            {
                 return Err(invalid(H3_FRAME_ERROR, "truncated WebTransport CONNECT"));
             }
-            self.connect.close();
-            poll.events.push(UnderlayEvent::SessionClosed {
-                reason: "WebTransport CONNECT stream closed by peer".into(),
-            });
+            if let Err(error) = self.connect.capsules.finish() {
+                self.reject_connect(id, error, poll);
+            } else {
+                self.peer_close(id, WebTransportClose::new(0, ""), poll);
+            }
         }
         Ok(())
+    }
+
+    fn peer_close(&mut self, id: StreamId, close: WebTransportClose, poll: &mut UnderlayPoll) {
+        self.connect.phase = Phase::PeerClosed(id);
+        // A 2xx and the close can share a read. Never publish buffered early
+        // data or a transient SessionReady in that case.
+        poll.events.clear();
+        poll.events.push(UnderlayEvent::SessionClosed {
+            stream_id: id,
+            code: close.code,
+            reason: close.reason,
+        });
+    }
+
+    fn reject_connect(&mut self, id: StreamId, error: MoqFormatError, poll: &mut UnderlayPoll) {
+        self.connect.phase = Phase::PeerClosed(id);
+        self.connect.rx.clear();
+        poll.events.clear();
+        poll.failure = Some(MoqProtoError::decode(error, "moq.webtransport.capsule"));
+        poll.reject(id, H3_MESSAGE_ERROR);
     }
 
     fn respond(
@@ -324,7 +435,6 @@ impl WebTransport {
         &mut self,
         id: StreamId,
         headers: &[HeaderField],
-        fin: bool,
         poll: &mut UnderlayPoll,
     ) -> FramingResult<()> {
         let response =
@@ -338,12 +448,6 @@ impl WebTransport {
                         "missing or unoffered WebTransport protocol",
                     ));
                 }
-                if fin {
-                    return Err(invalid(
-                        H3_REQUEST_INCOMPLETE,
-                        "CONNECT response already closed",
-                    ));
-                }
                 self.establish(id, poll);
             }
             status => {
@@ -352,9 +456,6 @@ impl WebTransport {
                 self.streams.discard_early();
                 poll.failure = Some(MoqProtoError::ConnectRejected(status));
                 let reason = "WebTransport Extended CONNECT rejected".to_owned();
-                poll.events.push(UnderlayEvent::SessionClosed {
-                    reason: reason.clone(),
-                });
                 poll.actions.push(UnderlayAction::CloseConnection {
                     code: H3_NO_ERROR,
                     reason,

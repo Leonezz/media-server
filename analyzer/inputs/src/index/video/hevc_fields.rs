@@ -236,7 +236,7 @@ impl FieldOrder {
             let source = lists.references.picture(id)?;
             references::selected_hevc(source, |unit| {
                 let nal = record.units.get(unit.0 as usize)?;
-                Some(lists.parameters.get(&track)?.at_unit(nal).hevc())
+                Some(lists.parameters.get(track)?.at_unit(nal).hevc())
             })
         };
         let basis = match (selected(first.id), selected(second.id)) {
@@ -335,6 +335,7 @@ mod tests {
                 generation: 1,
                 supported: true,
                 has_configuration: true,
+                inspection_only: false,
                 in_band: false,
             }),
         };

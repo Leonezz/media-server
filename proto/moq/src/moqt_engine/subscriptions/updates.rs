@@ -18,7 +18,7 @@ use moq_quinn_proto::StreamId;
 use super::{MAX_PENDING_STREAMS, MoqtSessionEngine, Phase, Role, SentUpdate};
 use crate::{
     errors::{MoqProtoError, MoqProtoResult},
-    moqt_engine::{MoqtSessionEvent, TokenScope},
+    moqt_engine::{MoqtSessionEvent, MoqtTransportAction, TokenScope},
 };
 
 impl MoqtSessionEngine {
@@ -97,7 +97,12 @@ impl MoqtSessionEngine {
         let settings = sub.settings.updated(update);
         let fill = settings.fill(update.fill_parameters());
         if let Some(fill) = fill {
-            self.register_fetch(update.request_id, sub.track.clone(), Some(id), fill.order)?;
+            self.register_fetch(
+                update.request_id,
+                sub.track.clone(),
+                Some(id),
+                Some(fill.order),
+            )?;
         }
         let sub = self
             .subscriptions
@@ -222,12 +227,28 @@ impl MoqtSessionEngine {
             .get_mut(&id)
             .expect("active subscription");
         let (update, _) = sub.received.pop_front().expect("head update");
+        let previous_priority = sub.settings.priority;
         sub.settings = sub.settings.updated(&update);
         sub.largest = sub.largest.max(largest);
+        // §5.1.1. Only the driver knows when the first bytes have entered
+        // Quinn. A queued open still has no transport stream ID.
+        if sub.settings.priority != previous_priority
+            && let Phase::Active(track_alias) = sub.phase
+            && self
+                .outbound_subgroups
+                .iter()
+                .any(|(key, stream)| key.track_alias == track_alias && stream.stream_id.is_none())
+        {
+            self.pending_actions
+                .push(MoqtTransportAction::SetPendingSubgroupPriority {
+                    track_alias,
+                    subscriber: sub.settings.priority,
+                });
+        }
         if let Some(fill) = sub.settings.fill(update.fill_parameters())
             && SubscriptionRange::fill(fill.filter, largest).is_some()
         {
-            self.expect_outbound_fill(id, update_id);
+            self.expect_outbound_fill(id, update_id, fill.priority);
         }
         let ok = RequestStreamMessage::RequestOk(RequestOkMessage {
             parameters: largest

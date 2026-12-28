@@ -16,13 +16,13 @@ pub use nal::{
     AvcUnit, HevcAccessUnit, IndexedNal, MissingNal, avc_units, hevc_unit_backing,
     supports_avc_preview_format,
 };
-pub(crate) use nal::{NAL_WATCHES, ordered_nals};
+pub(crate) use nal::{NAL_WATCHES, length_width_field, ordered_nals};
 #[cfg(test)]
 mod tests;
 mod vp;
 
 use crate::index::BuiltinSession;
-use crate::index::parameters::VideoParameters;
+use crate::index::parameters::{SampleContext, VideoParameters};
 use analyzer_core::inspect::{RecordRole, SyntaxProfile, SyntaxScope, UnitProfile, UnitRole};
 use analyzer_core::{
     CodecId, CodecKind, FrameId, FrameKind, InspectTarget, PayloadKind, SnapshotVec, SubUnit,
@@ -115,7 +115,7 @@ pub(crate) struct Binding {
     syntax: &'static [Syntax],
     unit: fn(SubUnitKind) -> Option<UnitProfile>,
     pub roots: &'static [&'static str],
-    pub sample: fn(Bytes, Framing, &VideoParameters) -> Trace,
+    pub sample: fn(Bytes, Framing, SampleContext<'_>) -> Trace,
     pub contextual: fn(&SyntaxNode, &SyntaxNode, &[u8]) -> Option<SubUnitKind>,
     pub mount: Option<Mount>,
 }

@@ -14,9 +14,10 @@ use media_core::sample::{SamplePayload, SampleSource, SourceSpan};
 use mp4_adapter::{
     demux::{Mp4BoxLocation, SampleInterpreter, declared_duration},
     errors::Mp4AdapterError,
-    fragment::{TrackFragmentDefaults, TrackSample, index_fragment},
+    fragment::{TrackFragmentDefaults, TrackSample, index_fragment_with_durations},
     inventory::{Mp4TrackInventory, inventory_moov_tracks},
     timeline::{index_track_samples, ticks_to_ns},
+    track::DecodedTrackConfig,
 };
 use mp4_formats::{
     boxes::{HandlerType, TrackExtendsBox, moov::MovieInventory as Moov},
@@ -257,6 +258,7 @@ pub struct Mp4Stream {
     defaults: HashMap<u32, TrackFragmentDefaults>,
     readers: HashMap<u32, SampleInterpreter>,
     non_local: HashSet<(u32, u32)>,
+    opaque_parameter_slots: HashSet<(u32, u32)>,
     trex: Vec<TrackExtendsBox>,
     fragment: Option<PacketId>,
     pending: Vec<(usize, TrackSample)>,
@@ -313,6 +315,8 @@ impl Mp4Stream {
             let track_id = item.header.as_ref().map(|h| h.track_id);
             let mut descriptions = Vec::with_capacity(item.entries.len());
             let trak = item.movie_index.map(|i| &movie.tracks[i]);
+            let handler = trak.map(|t| t.mdia.hdlr.handler_type);
+            let mut avc_hevc_only = !item.entries.is_empty();
             let (reader, failures) = match trak {
                 Some(track) => {
                     let (reader, errors) =
@@ -324,11 +328,12 @@ impl Mp4Stream {
             for (slot, extent) in item.entries.into_iter().enumerate() {
                 let index = slot as u32 + 1;
                 let entry = trak.and_then(|t| t.mdia.minf.stbl.stsd.entries.get(slot));
+                let decoded = reader.as_ref().and_then(|r| r.description(index));
                 let (codec, admission) = description::classify(
                     &extent,
                     entry,
-                    trak.map(|t| t.mdia.hdlr.handler_type),
-                    reader.as_ref().and_then(|r| r.description(index)),
+                    handler,
+                    decoded,
                     failures.get(slot).and_then(Option::as_ref),
                     draft.container_configs.video,
                 );
@@ -345,6 +350,15 @@ impl Mp4Stream {
                     && let Some(id) = track_id
                 {
                     self.non_local.insert((id, index));
+                }
+                let avc_or_hevc = handler == Some(HandlerType::Video)
+                    && description::is_avc_or_hevc(extent.format, entry);
+                avc_hevc_only &= avc_or_hevc;
+                if avc_or_hevc
+                    && status != Mp4DescriptionStatus::Supported
+                    && let Some(id) = track_id
+                {
+                    self.opaque_parameter_slots.insert((id, index));
                 }
                 let code = match status {
                     Mp4DescriptionStatus::Supported => None,
@@ -378,6 +392,32 @@ impl Mp4Stream {
                     .and_then(|r| r.record(index))
                     .map(|span| span_in(&draft.packets[init.0 as usize], span))
                     .transpose()?;
+                // Samples name an stsd slot, even when a later in-band
+                // parameter update changes the active decoder generation.
+                if status == Mp4DescriptionStatus::Supported
+                    && let Some(DecodedTrackConfig::Video {
+                        codec,
+                        nalu_len_size: Some(width),
+                        ..
+                    }) = decoded
+                    && let Some(field) = crate::video::length_width_field(*codec)
+                    && let Some(media) = &record
+                {
+                    draft
+                        .container_configs
+                        .framing
+                        .get_or_insert_default()
+                        .define_width(
+                            crate::DescriptionId {
+                                packet: init,
+                                track: id,
+                                entry: index,
+                            },
+                            field,
+                            media.clone(),
+                            *width,
+                        );
+                }
                 descriptions.push(Mp4Description {
                     index,
                     format: extent.format.0,
@@ -514,7 +554,9 @@ impl Mp4Stream {
             supported |= draft.container_configs.mp4.descriptions[&id]
                 .iter()
                 .any(|d| d.status == Mp4DescriptionStatus::Supported);
-            self.indexer.tracks.insert((init, track_id), Track::new(id));
+            self.indexer
+                .tracks
+                .insert((init, track_id), Track::new(id, avc_hevc_only));
             for entry in &trak.mdia.minf.stbl.stsd.entries {
                 if let Ok(Some(info)) = mp4_adapter::cenc::CencTrackInfo::from_sample_entry(entry) {
                     let iv_size = info.per_sample_iv_size;
@@ -539,9 +581,16 @@ impl Mp4Stream {
                     .insert((init, track_id), edit);
             }
             self.defaults.insert(track_id, reader.defaults().clone());
+            let table = &trak.mdia.minf.stbl;
             // Keep the declared track and its counts, but do not schedule
             // samples or use the edit as a clock origin for other tracks.
             if reader.defaults().unsupported_essential_group.is_some() {
+                if avc_hevc_only {
+                    draft
+                        .container_configs
+                        .mp4
+                        .note_uninterpreted_parameter_samples(table.stsz.sample_count().into());
+                }
                 continue;
             }
             if let Some((source, frame)) = reader.initial_configuration() {
@@ -555,9 +604,9 @@ impl Mp4Stream {
                         packets: vec![init],
                         frame,
                     },
+                    None,
                 )?;
             }
-            let table = &trak.mdia.minf.stbl;
             let count = table.stsz.sample_count() as usize;
             if count > ((512 * 1024 * 1024) / size_of::<TrackSample>()).saturating_sub(flat.len()) {
                 issue(
@@ -569,12 +618,17 @@ impl Mp4Stream {
                 );
             } else {
                 match index_track_samples(trak, movie.mvhd.timescale) {
-                    Ok(samples) => flat.extend(samples.into_iter().map(|sample| TrackSample {
-                        track_id,
-                        sample,
-                        flags_explicit: table.stss.is_some(),
-                        after_gap: false,
-                    })),
+                    Ok(samples) => {
+                        flat.extend(samples.into_iter().enumerate().map(|(source_row, sample)| {
+                            TrackSample {
+                                track_id,
+                                source_row,
+                                sample,
+                                flags_explicit: table.stss.is_some(),
+                                after_gap: false,
+                            }
+                        }))
+                    }
                     Err(err) => issue(
                         draft,
                         init,
@@ -606,20 +660,23 @@ impl Mp4Stream {
         }
         self.trex = movie.mvex.map(|m| m.trexs).unwrap_or_default();
         flat.sort_by_key(|s| s.sample.dts_ns);
-        self.plan(flat);
+        self.plan(&mut draft.container_configs.mp4, flat);
         Ok(())
     }
 
-    fn plan(&mut self, mut samples: Vec<TrackSample>) {
-        if !self.non_local.is_empty() {
+    fn plan(&mut self, records: &mut super::Mp4Records, mut samples: Vec<TrackSample>) {
+        if !self.non_local.is_empty() || !self.opaque_parameter_slots.is_empty() {
             // Data in another resource has no range in this ByteSource.
             // Keep the declared count and the break in decode continuity.
             let mut gaps = HashSet::new();
             samples.retain_mut(|item| {
-                if self
-                    .non_local
-                    .contains(&(item.track_id, item.sample.sample_description_index))
-                {
+                // Only a resolved sample row selects a slot. The primary
+                // track codec and unused stsd entries cannot establish loss.
+                let slot = (item.track_id, item.sample.sample_description_index);
+                if self.opaque_parameter_slots.contains(&slot) {
+                    records.note_uninterpreted_parameter_samples(1);
+                }
+                if self.non_local.contains(&slot) {
                     gaps.insert(item.track_id);
                     return false;
                 }
@@ -798,7 +855,14 @@ impl Mp4Stream {
                 self.epoch = epoch;
                 self.fragment = Some(packet);
                 self.frag_senc.clear();
-                match index_fragment(payload()?, offset, &mut self.defaults, &self.trex) {
+                let durations = &mut draft.container_configs.mp4.durations;
+                match index_fragment_with_durations(
+                    payload()?,
+                    offset,
+                    &mut self.defaults,
+                    &self.trex,
+                    |binding, layout| durations.observe(init, packet, binding, layout),
+                ) {
                     Ok(index) => {
                         if let Ok(moof) =
                             mp4_formats::boxes::MovieFragmentBox::decode_exact(payload()?)
@@ -828,13 +892,24 @@ impl Mp4Stream {
                                     .defaults
                                     .get(&source)
                                     .and_then(|track| track.unsupported_essential_group)
-                                    && !matches!(
+                                {
+                                    // Excluded trafs contribute no layout rows. Charge
+                                    // each declaration once, including later fragments
+                                    // after the first diagnostic for this track.
+                                    if track.avc_hevc_only {
+                                        draft
+                                            .container_configs
+                                            .mp4
+                                            .note_uninterpreted_parameter_samples(count);
+                                    }
+                                    if matches!(
                                         info.capabilities.reason,
                                         Some(
                                             TrackCapabilityReason::UnsupportedEssentialGroup { .. }
                                         )
-                                    )
-                                {
+                                    ) {
+                                        continue;
+                                    }
                                     info.capabilities.demux_supported = false;
                                     info.capabilities.preview_compatible = false;
                                     info.capabilities.reason =
@@ -875,7 +950,7 @@ impl Mp4Stream {
                             );
                         }
                         self.trailing_gaps = index.trailing_gaps;
-                        self.plan(index.samples);
+                        self.plan(&mut draft.container_configs.mp4, index.samples);
                     }
                     Err(e @ Mp4AdapterError::Format(_)) if file_box => {
                         return Err(e).diagnose(crate::AnalyzerError::Container);
@@ -941,7 +1016,13 @@ impl Mp4Stream {
                         offset: sample.file_offset - offset,
                         size: sample.size,
                     };
-                    self.publish(draft, bytes, init, packet, item, span)?;
+                    let frame = self.publish(draft, bytes, init, packet, item, span)?;
+                    if let Some(moof) = self.fragment {
+                        draft
+                            .container_configs
+                            .mp4
+                            .publish_duration(moof, item.source_row, frame);
+                    }
                 }
             }
             _ => {}
@@ -957,7 +1038,7 @@ impl Mp4Stream {
         packet: PacketId,
         item: TrackSample,
         span: SourceSpan,
-    ) -> AnalyzerResult<()> {
+    ) -> AnalyzerResult<FrameId> {
         let track_id = item.track_id;
         let senc_entry = if self.fragment.is_some() {
             self.frag_senc
@@ -1003,6 +1084,7 @@ impl Mp4Stream {
                                 frame,
                                 packets: packets.clone(),
                             },
+                            None,
                         )?;
                     }
                     let frame_id = self.indexer.push(
@@ -1015,6 +1097,7 @@ impl Mp4Stream {
                             frame: parsed.frame,
                             packets,
                         },
+                        parsed.parameters,
                     )?;
                     let record = draft
                         .container_configs
@@ -1025,7 +1108,7 @@ impl Mp4Stream {
                     record.sync = Some(sync);
                     record.edited_ns = Some(edit);
                     check_sample(draft, reader, packet, frame_id, item);
-                    return Ok(());
+                    return Ok(frame_id);
                 }
                 Err(e) => failure = Some(e),
             }
@@ -1058,10 +1141,12 @@ impl Mp4Stream {
         }
         let record = Mp4Record {
             init,
+            duration_omitted: false,
             sync: Some(sync),
             status,
             edited_ns: Some(edit),
             delivered: false,
+            inspection_only: failure.is_some(),
             discontinuity_sequence: self.epoch,
             source: SampleSource {
                 track_id,
@@ -1084,7 +1169,7 @@ impl Mp4Stream {
                 info.capabilities.demux_supported = true;
                 info.capabilities.syntax_inspectable = true;
             }
-            match local {
+            return match local {
                 description::Local::Av2(desc) => {
                     let location = reader.record(sample.sample_description_index).ok_or(
                         crate::AnalyzerError::InvalidSampleSource {
@@ -1107,6 +1192,7 @@ impl Mp4Stream {
                         &desc,
                     )?;
                     check_sample(draft, reader, packet, frame_id, item);
+                    Ok(frame_id)
                 }
                 description::Local::ProRes => {
                     let frame_id = state.index_record(
@@ -1122,6 +1208,7 @@ impl Mp4Stream {
                         },
                     );
                     check_sample(draft, reader, packet, frame_id, item);
+                    Ok(frame_id)
                 }
                 description::Local::Eac3(config) => {
                     let location = reader.record(sample.sample_description_index).ok_or(
@@ -1144,10 +1231,9 @@ impl Mp4Stream {
                         },
                         location,
                         config,
-                    )?;
+                    )
                 }
-            }
-            return Ok(());
+            };
         }
         let is_corrupted = failure.is_some() || status == Mp4DescriptionStatus::Invalid;
         let label = if is_corrupted {
@@ -1180,15 +1266,12 @@ impl Mp4Stream {
             // A failed codec admission can still yield addressable syntax.
             // Keep these ranges without committing an update or promoting
             // the sample to a playable picture.
-            let active = record
-                .config
-                .and_then(|id| draft.container_configs.mp4.configs.get(&id));
             super::index_units(
                 &mut frame,
                 &mut draft.sub_units,
-                active.and_then(super::Configuration::transport),
+                &record,
                 &mut crate::video::Track::default(),
-                draft.container_configs.video,
+                &mut draft.container_configs,
                 raw,
             );
             frame.kind = FrameKind::Unit;
@@ -1238,7 +1321,7 @@ impl Mp4Stream {
                 ),
             );
         }
-        Ok(())
+        Ok(frame_id)
     }
 }
 

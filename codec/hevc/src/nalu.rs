@@ -4,6 +4,7 @@
 use std::{borrow::Cow, num::NonZeroU8};
 
 use bytes::{Buf, Bytes};
+use codec_h26x::ParameterKind;
 use wire_codec::{
     BitCursor, ByteCursor, ByteReader, ByteWriter, InspectLabel, StructSchema, WireCodecError,
     WireDecode, WireEncode, WireInspect, WireInspectWith, WireSchema, ebsp::unescape_ebsp_to_rbsp,
@@ -224,9 +225,19 @@ impl HevcNaluType {
         matches!(self, Self::IdrWRadl | Self::IdrNLp)
     }
 
+    /// Numbered slots maintained by the HEVC slice decoder.
+    pub const fn parameter_kind(self) -> Option<ParameterKind> {
+        match self {
+            Self::VpsNut => Some(ParameterKind::Vps),
+            Self::SpsNut => Some(ParameterKind::Sps),
+            Self::PpsNut => Some(ParameterKind::Pps),
+            _ => None,
+        }
+    }
+
     #[inline]
     pub const fn is_parameter_set(self) -> bool {
-        matches!(self, Self::VpsNut | Self::SpsNut | Self::PpsNut)
+        self.parameter_kind().is_some()
     }
 }
 

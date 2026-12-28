@@ -1,6 +1,7 @@
 use std::sync::Arc;
 
 use bytes::Bytes;
+use codec_h26x::{ParameterEffect, ParameterKey, ParameterKind};
 use wire_codec::{
     BitEncode, BitHit, BitPos, BitWrite, MsbBitWriter, NodeStatus, WireDecode, WireEncode,
     WireInspect, WireInspectWith,
@@ -101,6 +102,90 @@ fn coded(kind: u64) -> (Bytes, usize) {
         _ => 0x01,
     };
     (Bytes::from([&[h][..], &w.into_ebsp_bytes()].concat()), end)
+}
+
+#[test]
+fn slice_type_aliases_retain_their_picture_constraint_and_exp_golomb_span() {
+    use SliceType::*;
+    use wire_codec::{RefOrigin, RefRole, ValueKey};
+
+    // Non-reference slices with PPS 0, four-bit zero frame_num and POC, and
+    // no weighting, CABAC or deblocking syntax. Each header starts at bit 8.
+    let (sps, mut pps) = params();
+    pps.entropy_coding_mode_flag = false;
+    pps.weighted_bipred_idc = 0;
+    pps.deblocking_filter_control_present_flag = false;
+    let sets = AvcParameterSets::from_avcc(&avcc(&sps, &pps));
+    for (code, expected, width, raw) in [
+        (0, P, 1, &[0x01, 0xe0, 0x06][..]),
+        (1, B, 3, &[0x01, 0xa8, 0x00, 0x60]),
+        (2, I, 3, &[0x01, 0xb8, 0x06]),
+        (3, SP, 5, &[0x01, 0x92, 0x00, 0x58]),
+        (4, SI, 5, &[0x01, 0x96, 0x01, 0xc0]),
+        (5, P, 5, &[0x01, 0x9a, 0x00, 0x60]),
+        (6, B, 5, &[0x01, 0x9e, 0x00, 0x18]),
+        (7, I, 7, &[0x01, 0x88, 0x80, 0x60]),
+        (8, SP, 7, &[0x01, 0x89, 0x80, 0x16]),
+        (9, SI, 7, &[0x01, 0x8a, 0x80, 0x70]),
+    ] {
+        let (parsed, _) = sets.parse_slice(raw).unwrap();
+        let traced = SliceHeader::inspect_ebsp(
+            NaluHeader::try_from(raw[0]).unwrap(),
+            &raw[1..],
+            Some(&sets),
+        );
+        assert_eq!(traced.parsed.unwrap(), parsed);
+        assert_eq!(parsed.slice_type, expected);
+        assert_eq!(parsed.requires_uniform_slice_type, code >= 5);
+        assert_eq!(parsed.slice_type_code(), code);
+        let report = NalUnit::inspect_slice_with(raw, &sets);
+        assert!(report.is_ok());
+        let node = report.tree.find_by_path("slice_header.slice_type").unwrap();
+        assert_eq!(node.span.start.to_wire_bits(), 9);
+        assert_eq!(node.span.effective_bits, width);
+        assert_eq!(
+            report.tree.node_at_bit(node.span.start),
+            BitHit::Node(node.id)
+        );
+        let info = node.value_info().unwrap();
+        assert_eq!(info.key, ValueKey::Exact(code.into()));
+        assert_eq!(info.label, expected.inspect_label().unwrap());
+        assert_eq!(info.summary.unwrap().contains("other slices"), code >= 5);
+        assert!(
+            node.semantics()
+                .sources()
+                .any(|(origin, source)| origin == RefOrigin::Table
+                    && *source
+                        == media_standards::H264_V15
+                            .reference(RefRole::ValueTable, Some("Table 7-6")))
+        );
+    }
+}
+
+#[test]
+fn invalid_and_truncated_slice_type_do_not_resolve_to_a_valid_alias() {
+    let sets = sets();
+    for (body, expected) in [(0x8b, NodeStatus::Invalid), (0x80, NodeStatus::Truncated)] {
+        let raw = [0x01, body];
+        let plain = sets.parse_slice(&raw).unwrap_err();
+        let report = SliceHeader::inspect_ebsp(
+            NaluHeader::try_from(raw[0]).unwrap(),
+            &raw[1..],
+            Some(&sets),
+        );
+        let error = report.parsed.unwrap_err();
+        assert_eq!(
+            std::mem::discriminant(&plain),
+            std::mem::discriminant(&error)
+        );
+        let node = report.tree.find_by_path("slice_type").unwrap();
+        assert_eq!(node.status, expected);
+        assert_eq!(node.span.start.to_wire_bits(), 1);
+        assert!(node.value_info().is_none());
+        if expected == NodeStatus::Invalid {
+            assert_eq!(node.value, SyntaxValue::UInt(10));
+        }
+    }
 }
 
 #[test]
@@ -411,10 +496,66 @@ fn in_band_config_updates_only_its_ids_and_invalidates_incompatible_pps() {
 
     // A new SPS chroma format changes how scaling lists in the PPS are read.
     s.profile_idc_related.as_mut().unwrap().chroma_format_idc = ChromaFormatIdc::Chroma422;
-    active.update_from_avcc(&avcc(&s, &p));
+    let mut effects = Vec::new();
+    active.update_from_avcc_with(&avcc(&s, &p), |ordinal, effect| {
+        effects.push((ordinal, effect))
+    });
+    let pps0 = ParameterKey::new(ParameterKind::Pps, 0);
+    let pps9 = ParameterKey::new(ParameterKind::Pps, 9);
+    let sps0 = ParameterKey::new(ParameterKind::Sps, 0);
+    assert_eq!(
+        effects,
+        [
+            (0, ParameterEffect::Invalidated(pps0)),
+            (0, ParameterEffect::Invalidated(pps9)),
+            (0, ParameterEffect::Installed(sps0)),
+            (1, ParameterEffect::Installed(pps9)),
+        ]
+    );
     assert!(active.decoder_ebsp(0).is_none());
     assert!(active.decoder_ebsp(9).is_some());
     assert!(initial.decoder_ebsp(0).is_some());
+}
+
+#[test]
+fn avcc_reports_skipped_and_repeated_entries_without_moving_their_ordinals() {
+    let (s, p) = params();
+    let mut record = avcc(&s, &p);
+    let mut invalid = record.sequence_parameter_sets[0].clone();
+    invalid.parameter_set.log2_max_frame_num_minus4 = 13;
+    record.sequence_parameter_sets.insert(0, invalid);
+    record.num_of_sequence_parameter_sets += 1;
+    record
+        .picture_parameter_sets
+        .push(record.picture_parameter_sets[0].clone());
+    record.num_of_picture_parameter_sets += 1;
+
+    let mut active = AvcParameterSets::default();
+    let mut effects = Vec::new();
+    active.update_from_avcc_with(&record, |ordinal, effect| effects.push((ordinal, effect)));
+    let pps = ParameterKey::new(ParameterKind::Pps, 0);
+    assert_eq!(
+        effects,
+        [
+            (
+                0,
+                ParameterEffect::Rejected {
+                    kind: ParameterKind::Sps,
+                    id: Some(0)
+                }
+            ),
+            (
+                1,
+                ParameterEffect::Installed(ParameterKey::new(ParameterKind::Sps, 0))
+            ),
+            (2, ParameterEffect::Installed(pps)),
+            (3, ParameterEffect::Unchanged(pps)),
+        ]
+    );
+    assert_eq!(
+        active.annex_b(),
+        AvcParameterSets::from_avcc(&record).annex_b()
+    );
 }
 
 #[test]
@@ -443,10 +584,18 @@ fn strict_parameters_distinguish_missing_dependencies_from_invalid_bytes() {
     use crate::errors::H264CodecError;
     let mut sets = AvcParameterSets::default();
     let pps = NalUnit::decode_exact(PPS).unwrap();
+    let mut effects = Vec::new();
     assert!(matches!(
-        sets.try_observe(&pps),
+        sets.try_observe_with(&pps, |effect| effects.push(effect)),
         Err(H264CodecError::MissingSps { id: 0 })
     ));
+    assert_eq!(
+        effects,
+        [ParameterEffect::Rejected {
+            kind: ParameterKind::Pps,
+            id: Some(0)
+        }]
+    );
     assert!(
         sets.try_observe(&NalUnit::decode_exact(SPS).unwrap())
             .unwrap()
@@ -521,6 +670,45 @@ fn avcc_only_applies_in_band_parameters_to_subsequent_nalus() {
             .is_some()
     );
     assert!(sets.pictures.is_empty());
+}
+
+#[test]
+fn avcc_committed_picture_keeps_its_pps_for_all_slices() {
+    use crate::avcc::AvccSampleParameters;
+    use wire_codec::ByteReader;
+
+    let (s, mut p) = params();
+    let current = AvcParameterSets::from_avcc(&avcc(&s, &p));
+    p.pic_init_qp_minus26 += 1;
+    let next = AvcParameterSets::from_avcc(&avcc(&s, &p));
+    let (slice, _) = coded(7);
+    let replacement = p.try_to_nalu().unwrap().encode_to_bytes().unwrap();
+    let mut sample = Vec::new();
+    for nal in [&slice, &replacement, &slice] {
+        sample.push(nal.len() as u8);
+        sample.extend_from_slice(nal);
+    }
+    let ctx = AvccSampleParameters {
+        picture: &current,
+        deferred: Some((1, &next)),
+    };
+    let mut plain = ByteReader::from_slice(&sample);
+    let parsed = AvccNaluStream::decode_wire_with(&mut plain, (1, ctx)).unwrap();
+    assert_eq!(plain.remaining(), 0);
+    let report = AvccNaluStream::inspect_slice_with(&sample, (1, ctx));
+    assert_eq!(report.parsed.unwrap(), parsed);
+    assert!(report.tree.diagnostics.is_empty());
+    let qp = |tree: &wire_codec::SyntaxTree, index| {
+        tree.find_by_path(&format!("entry[{index}].nalu.slice_header.slice_qp_y"))
+            .unwrap()
+            .value
+            .clone()
+    };
+    assert_eq!(qp(&report.tree, 0), SyntaxValue::Int(21));
+    assert_eq!(qp(&report.tree, 2), SyntaxValue::Int(21));
+    let sequential = AvccNaluStream::inspect_slice_with(&sample, (1, &current));
+    assert_eq!(sequential.parsed.unwrap(), parsed);
+    assert_eq!(qp(&sequential.tree, 2), SyntaxValue::Int(22));
 }
 
 #[test]
@@ -638,10 +826,10 @@ fn escaped_prefix_maps_back_to_physical_byte_and_rejects_bad_escape() {
         report.tree.node_at_bit(BitPos::new(2, 0)),
         BitHit::EmulationPreventionByte { .. }
     ));
-    assert_eq!(
-        report.tree.find_by_path("slice_type").unwrap().value,
-        SyntaxValue::UInt(2)
-    );
+    let node = report.tree.find_by_path("slice_type").unwrap();
+    assert_eq!(node.value, SyntaxValue::UInt(2));
+    assert_eq!(node.span.start.to_wire_bits(), 45 + 8);
+    assert_eq!(node.value_info().unwrap().label, "I");
     let bad = SliceHeader::inspect_ebsp(header, &[0, 0, 3, 8, 0xff], None);
     assert!(bad.tree.diagnostics[0].message.contains("EBSP"));
 }

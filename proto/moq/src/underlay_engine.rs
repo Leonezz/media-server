@@ -5,7 +5,7 @@ mod connect;
 mod control;
 mod streams;
 
-use std::fmt;
+use std::{collections::HashSet, fmt};
 
 use bytes::Bytes;
 use moq_quinn_proto::{Dir, Side, StreamId};
@@ -133,6 +133,8 @@ pub enum UnderlayEvent {
         data: Bytes,
     },
     SessionClosed {
+        stream_id: StreamId,
+        code: u32,
         reason: String,
     },
 }
@@ -382,15 +384,38 @@ impl UnderlayFramingEngine {
 
     /// Only the initiator sends a WT_STREAM prefix (§4.3). Response bytes
     /// on a local request stream already belong to that application stream.
-    pub fn register_local_app_bi_stream(&mut self, id: StreamId) {
+    pub fn register_local_app_stream(&mut self, id: StreamId) {
         if let Some(wt) = &mut self.wt
             && let Some(connect) = wt.connect.active()
             && id != connect
-            && id.dir() == Dir::Bi
             && id.initiator() == wt.endpoint.side()
         {
-            wt.streams.register_local_bi(id);
+            wt.streams.register_local(id);
         }
+    }
+
+    pub(crate) fn release_send(&mut self, id: StreamId) {
+        if let Some(wt) = &mut self.wt {
+            wt.streams.release_send(id);
+        }
+    }
+
+    pub(crate) fn active_connect(&self) -> Option<StreamId> {
+        self.wt.as_ref()?.connect.active()
+    }
+
+    pub(crate) fn associated(&self, id: StreamId) -> bool {
+        self.wt.as_ref().is_some_and(|wt| wt.streams.associated(id))
+    }
+
+    pub(crate) fn take_session_streams(&mut self) -> (HashSet<StreamId>, HashSet<StreamId>) {
+        self.wt
+            .as_mut()
+            .map(|wt| {
+                wt.connect.drain();
+                wt.streams.take_session()
+            })
+            .unwrap_or_default()
     }
 
     /// Called once by the QUIC driver on Connected, after checking ALPN and
@@ -471,7 +496,7 @@ impl UnderlayFramingEngine {
     pub fn handle_stream_data(&mut self, id: StreamId, data: &[u8], fin: bool) -> UnderlayPoll {
         let mut poll = UnderlayPoll::default();
         if let Some(wt) = &mut self.wt {
-            if !wt.connect.is_closed()
+            if (!wt.connect.is_closed() || wt.connect.stream().is_some())
                 && let Err((code, error)) = wt.stream_data(id, data, fin, &mut poll)
             {
                 wt.fail(&mut poll, code, error);

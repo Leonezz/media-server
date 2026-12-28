@@ -160,7 +160,7 @@ fn inspect_builtin(
     let projection = syntax
         .and(media)
         .and_then(|frame| crate::ingest::projected_units(session, frame));
-    let parameters = match projection {
+    let context = match projection {
         // A projection's ordering key belongs to the verified unit. A forged
         // fragment list or a failed source cannot borrow another unit's sets.
         Some(Ok(units)) => units
@@ -168,12 +168,14 @@ fn inspect_builtin(
             .find(|unit| unit.target == target && unit.backing == backing)
             .map_or(&VideoParameters::Missing, |unit| {
                 session.video_parameters(frame, unit.before)
-            }),
+            })
+            .into(),
         None if let ByteBacking::StreamSlice { layer_range, .. } = &backing => {
-            session.video_parameters(frame, layer_range.start)
+            session.physical_parameters(media, layer_range)
         }
-        _ => &VideoParameters::Missing,
+        _ => (&VideoParameters::Missing).into(),
     };
+    let parameters = context.current();
     let (raw_bytes, mut tree, mut error_message) = match target {
         target if let Some(syntax) = crate::audio::by_target(target) => {
             let (tree, error) = (syntax.trace)(
@@ -299,14 +301,14 @@ fn inspect_builtin(
                 let (tree, error) = (binding.sample)(
                     slice.clone(),
                     crate::ingest::matroska::video_framing(&f.codec, &slice, width),
-                    parameters,
+                    context,
                 );
                 (slice.clone(), tree, error)
             } else {
                 from_report(&slice, Raw::inspect_bytes(slice.clone()))
             }
         }
-        crate::targets::MP4_SAMPLE => mp4::inspect_sample(session, frame, &slice, parameters),
+        crate::targets::MP4_SAMPLE => mp4::inspect_sample(session, frame, &slice, context),
         crate::targets::MP4_AV2_CONFIG => mp4::inspect_av2_config(session, frame, &slice),
         crate::targets::MPEGTS_PACKET => {
             from_report(&slice, TsPacket::inspect_bytes(slice.clone()))
@@ -650,7 +652,7 @@ fn inspect_flv_payload(
                 (binding.sample)(
                     body,
                     Framing::Sample(config.nalu_length_size(binding.common?)),
-                    parameters,
+                    parameters.into(),
                 )
             }
         }

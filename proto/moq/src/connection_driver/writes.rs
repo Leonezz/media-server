@@ -13,7 +13,8 @@ use moq_quinn_proto::{Dir, FinishError, StreamId, VarInt, WriteError};
 
 use super::{
     DeferredReset, DeliveryWrites, MoqProtoError, MoqProtoResult, MoqUnderlayKind,
-    OutboundStreamBuffer, OutboundUniContext, QuicMoqConnectionDriver, reliable::Prefix,
+    OutboundStreamBuffer, OutboundUniContext, QuicMoqConnectionDriver, priority::next_uni_open,
+    reliable::Prefix,
 };
 
 #[derive(Debug, PartialEq, Eq)]
@@ -133,6 +134,9 @@ impl QuicMoqConnectionDriver {
             }
         };
         let id = self.conn.streams().open(dir)?;
+        if let Some(ul) = &mut self.underlay {
+            ul.register_local_app_stream(id);
+        }
         let wt_len = prefix.as_ref().map_or(0, Bytes::len);
         if self.conn.peer_supports_reset_stream_at() && (wt_len != 0 || header_len != 0) {
             self.reliable
@@ -189,9 +193,6 @@ impl QuicMoqConnectionDriver {
                 break;
             };
             let item = self.pending_bi_opens.pop_front().unwrap();
-            if let Some(ul) = &mut self.underlay {
-                ul.register_local_app_bi_stream(id);
-            }
             if let Some(moqt) = &mut self.moqt {
                 moqt.register_opened_bi_stream(item.request_id, id);
             }
@@ -212,8 +213,9 @@ impl QuicMoqConnectionDriver {
             }
         }
         while self.close_reason.is_none() && !self.pending_uni_opens.is_empty() {
+            let selected = next_uni_open(&self.pending_uni_opens);
             let header_len = if self.conn.peer_supports_reset_stream_at() {
-                match self.pending_uni_opens[0].header_len() {
+                match self.pending_uni_opens[selected].header_len() {
                     Ok(n) => n,
                     Err(error) => {
                         self.fail_write(now, error);
@@ -226,19 +228,24 @@ impl QuicMoqConnectionDriver {
             let Some((id, prefix)) = self.open_app_stream(now, Dir::Uni, header_len) else {
                 break;
             };
-            let item = self.pending_uni_opens.pop_front().unwrap();
-            let priority = match &item.context {
-                OutboundUniContext::Control => i32::MAX,
-                OutboundUniContext::Subgroup { priority, .. }
-                | OutboundUniContext::Fetch { priority, .. } => *priority,
-            };
-            let _ = self.conn.send_stream(id).set_priority(priority);
-            self.delivery.open(id, &item.context);
+            let item = self.pending_uni_opens.remove(selected).unwrap();
+            let (priority, adjusted) = self.delivery.open(id, &item.context);
+            for (stream, value) in adjusted.into_iter().chain([(id, priority)]) {
+                let _ = self.conn.send_stream(stream).set_priority(value);
+            }
             if let Some(moqt) = &mut self.moqt {
                 moqt.note_outbound_stream(&item.context, id);
                 moqt.register_opened_uni_stream(&item.context, id);
                 if let Some(prefix) = &prefix {
-                    moqt.set_subgroup_prefix(id, prefix.len());
+                    match item.context {
+                        OutboundUniContext::Fetch { request_id, .. } => {
+                            moqt.set_fetch_prefix(request_id, prefix.len())
+                        }
+                        OutboundUniContext::Subgroup { .. } => {
+                            moqt.set_subgroup_prefix(id, prefix.len())
+                        }
+                        OutboundUniContext::Control => {}
+                    }
                 }
             }
             self.enqueue_opening_write(now, id, prefix, item.initial_bytes, item.fin);
@@ -266,6 +273,50 @@ impl QuicMoqConnectionDriver {
         // A completed local FIN is still cancellable until it is acknowledged.
         for id in self.delivery.fetch_streams(request_id) {
             self.reset_outbound(now, id, StreamResetErrorCode::Cancelled);
+        }
+    }
+
+    /// Unlike a cancelled request, an accepted FETCH must still identify
+    /// its errored stream, including a Fill counted by PUBLISH_DONE.
+    pub(super) fn fail_fetch(&mut self, now: Instant, request_id: RequestId) {
+        if self
+            .moqt
+            .as_ref()
+            .and_then(|m| m.fetch_reset_code(request_id))
+            .is_none()
+        {
+            // A cancellation in the same batch supersedes the failed reply.
+            return;
+        }
+        if let Some(pending) = self.pending_uni_opens.iter_mut().find(|item| {
+            matches!(item.context, OutboundUniContext::Fetch { request_id: id, .. } if id == request_id)
+        }) {
+            let len = match pending.header_len() {
+                Ok(len) => len,
+                Err(error) => return self.fail_write(now, error),
+            };
+            pending.initial_bytes = Bytes::copy_from_slice(&pending.initial_bytes[..len]);
+            pending.fin = false;
+            return;
+        }
+        for id in self.delivery.fetch_streams(request_id) {
+            let remaining = self.reliable.prefixes.get(&id).map_or(0, Prefix::remaining);
+            if remaining == 0 {
+                self.finish_failed_fill(now, id, request_id);
+            } else if self
+                .send_buffers
+                .get_mut(&id)
+                .is_some_and(|buf| buf.retain_prefix(remaining))
+            {
+                // Keep the request live until Quinn accepts the last header
+                // byte. Flush then follows the ordinary header-only path.
+                self.flush_stream(now, id);
+            } else {
+                self.fail_write(
+                    now,
+                    MoqProtoError::Protocol("missing reliable fetch prefix"),
+                );
+            }
         }
     }
 
@@ -323,6 +374,9 @@ impl QuicMoqConnectionDriver {
     }
 
     pub(super) fn stop_outbound(&mut self, now: Instant, id: StreamId, raw: Option<VarInt>) {
+        if self.wt_stopped(now, id, raw) {
+            return;
+        }
         if self.release_underlay_stream(now, id) {
             self.send_buffers.remove(&id);
             return;
@@ -340,6 +394,9 @@ impl QuicMoqConnectionDriver {
             self.submit_reset(now, id, raw);
         } else {
             self.reliable.prefixes.remove(&id);
+            if let Some(ul) = &mut self.underlay {
+                ul.release_send(id);
+            }
         }
         if id.dir() == Dir::Bi
             && let Some(code) = raw.or_else(|| self.checked_stream_error(now, code))
@@ -351,7 +408,7 @@ impl QuicMoqConnectionDriver {
                 moqt.end_outbound_stream(id);
             }
             if let Some(request_id) = retired.fetch {
-                moqt.notify_fetch_finished(request_id);
+                moqt.notify_fetch_stopped(request_id);
             }
             moqt.notify_stream_stopped(id);
         }
@@ -390,6 +447,18 @@ impl QuicMoqConnectionDriver {
         let Some(buf) = self.send_buffers.get_mut(&id) else {
             return;
         };
+        let fetch = self.delivery.fetch_request(id);
+        // A writable edge may beat the queued fail/cancel action. Only
+        // a normal data send has FIN pending. A reset still needs its prefix.
+        if buf.fin_pending
+            && let Some(request) = fetch
+            && self
+                .moqt
+                .as_ref()
+                .is_some_and(|m| !m.writable_fetch(request, now))
+        {
+            return;
+        }
         let mut send = self.conn.send_stream(id);
         let mut prefix = self.reliable.prefixes.get_mut(&id);
         match buf.flush(id, &mut self.delivery, |chunk| {
@@ -398,8 +467,12 @@ impl QuicMoqConnectionDriver {
                     if let Some(prefix) = prefix.as_deref_mut() {
                         prefix.advance(written.bytes);
                     }
-                    if subgroup && let Some(engine) = &mut self.moqt {
-                        engine.accepted_subgroup_bytes(id, written.bytes);
+                    if let Some(engine) = &mut self.moqt {
+                        if subgroup {
+                            engine.accepted_subgroup_bytes(id, written.bytes);
+                        } else if let Some(request) = fetch {
+                            engine.accepted_fetch_bytes(request, written.bytes);
+                        }
                     }
                     written.bytes
                 })
@@ -416,6 +489,9 @@ impl QuicMoqConnectionDriver {
                     if id.dir() == Dir::Uni
                         && let Some(moqt) = &mut self.moqt
                     {
+                        if let Some(request) = fetch {
+                            moqt.accepted_fetch_fin(request);
+                        }
                         if let Some(end) = moqt.subgroup_fin_deadline(id) {
                             self.delivery.subgroups.commit_by(id, end);
                         }
@@ -477,7 +553,8 @@ mod tests {
         let request_id = RequestId(128);
         let context = OutboundUniContext::Fetch {
             request_id,
-            priority: 1,
+            priority: Default::default(),
+            fill: None,
         };
         let header = FetchHeader { request_id }.encode_to_bytes().unwrap();
         // Raw QUIC and WT on the first CONNECT stream.
@@ -525,7 +602,8 @@ mod tests {
             fetch,
             &OutboundUniContext::Fetch {
                 request_id: RequestId(8),
-                priority: 1,
+                priority: Default::default(),
+                fill: None,
             },
         );
         writes.open(
@@ -537,7 +615,7 @@ mod tests {
                     subgroup_id: SubgroupId(0),
                 },
                 source: crate::moqt_engine::SubgroupSource::Media(MoqStandardTrackKind::Video),
-                priority: 1,
+                priority: Default::default(),
             },
         );
         for (id, fin, expected) in [(fetch, true, Flush::Finish), (live, false, Flush::Complete)] {

@@ -86,6 +86,11 @@ impl SessionIndex {
                 ..Default::default()
             });
         index.format = format;
+        draft
+            .container_configs
+            .mp4
+            .parameters
+            .bind(&mut index.analyzers);
         index.navigation = Navigation::link(
             has_packet_arrivals,
             draft,
@@ -263,7 +268,20 @@ impl crate::SessionQueries for SessionIndex {
         )
     }
     fn related_packet(&self, record: crate::TransportId) -> Option<crate::PacketId> {
-        self.container_configs.loc_packets.get(&record).copied()
+        self.container_configs
+            .loc_packets
+            .get(&record)
+            .copied()
+            .or_else(|| self.rtp_evidence(record)?.packet_id)
+    }
+    fn rtp_evidence(&self, record: crate::TransportId) -> Option<&crate::RtpEvidence> {
+        self.container_configs.rtp_evidence.get(&record)
+    }
+    fn delivery_evidence(&self, event: crate::TransportId) -> Option<&crate::DeliveryEvidence> {
+        self.container_configs.deliveries.get(&event)
+    }
+    fn delivery_events(&self, record: FrameId) -> Option<&crate::SnapshotVec<crate::TransportId>> {
+        self.container_configs.delivery_events.get(&record)
     }
     fn backlink_width(&self) -> Option<usize> {
         (self.format == crate::formats::FLV).then_some(flv_formats::file::PreviousTagSize::LEN)
@@ -304,6 +322,12 @@ impl crate::ContainerProjection for SessionIndex {
     }
     fn initialization(&self, id: FrameId) -> Option<crate::PacketId> {
         Some(self.container_configs.mp4.frames.get(&id)?.init)
+    }
+    fn configuration_base(
+        &self,
+        configuration: &crate::presentation::Configuration,
+    ) -> Option<std::ops::Range<usize>> {
+        self.container_configs.mp4.configuration_base(configuration)
     }
     fn audible_samples(&self, id: FrameId, output_rate: u32) -> Option<std::ops::Range<usize>> {
         if let Some(span) = self.container_configs.ogg.audible.get(&id) {

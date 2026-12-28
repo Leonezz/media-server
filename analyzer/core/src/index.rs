@@ -601,9 +601,16 @@ impl AnalysisSession {
             .filter(|(t, _, _)| *t == track)
             .min_by_key(|(_, ts, id)| {
                 let distance = ts.abs_diff(pts_ms);
-                self.presentation()
-                    .field_pair(*id)
-                    .and_then(|pair| self.frame(pair.second()))
+                self.presentation_companion(*id)
+                    .map(|other| other.record())
+                    .filter(|&other| {
+                        self.presentation_time_us(other).is_some()
+                            && self
+                                .frame_time(other)
+                                .zip(self.frame_time(*id))
+                                .is_some_and(|(a, b)| a.domain == b.domain)
+                    })
+                    .and_then(|other| self.frame(other))
                     .map_or(distance, |second| {
                         distance.min(second.pts_ms.abs_diff(pts_ms))
                     })
@@ -622,8 +629,8 @@ impl AnalysisSession {
         use std::ops::Bound::{Excluded, Included};
         let from = self
             .presentation()
-            .field_pair(from)
-            .map_or(from, |pair| pair.first());
+            .presentation_owner(self.frame(from)?)
+            .unwrap_or(from);
         let frame = self.frame(from)?;
         let track = frame.track_id;
         let key = (track, frame.pts_ms, from);
