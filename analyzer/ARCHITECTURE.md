@@ -399,6 +399,14 @@ configuration. A citation alone says nothing about which checks ran.
   neither MP4 timestamps nor an associated alpha track. Planning checks the
   entire range before creating a destination and rejects any required visual
   association that the output would lose.
+- **Embedded AV2 opacity.** The [layer resolver](../adapters/mp4/src/av2/embedded.rs)
+  follows the direct colour layer and matching auxiliary layers through stream
+  renumbering. Each sample binds its output instructions to physical OBU IDs.
+  The presentation index keeps auxiliary occurrences available for inspection
+  and excludes them from default playback. Resolve each occurrence through
+  its own clock instruction. An explicit redisplay can release an earlier
+  picture whose opacity belongs to another sample. A missing or ambiguous
+  match prevents compositing. Raw picture selection remains independent.
 - **AV2 alpha tracks.** The [association resolver](inputs/src/ingest/mp4/alpha.rs)
   retains the physical auxiliary track and checks its `auxv` handler, `cdsc`
   link and single alpha channel in `pixi`. A valid pair has one selectable
@@ -998,6 +1006,12 @@ prediction traces or measured reference usage.
   before in-loop filtering and insertion into the DPB. Match the decoded POC, crop
   and plane layout to the indexed producer. Decoded picture hash SEI checks
   use the uncropped component planes and belong to that producer.
+  [Wavefront decoding](../codec/vvc/src/decode/recovery/rows.rs) transfers
+  entropy contexts at row boundaries. Dual-tree intra coding keeps separate
+  split neighbours for luma and chroma. The decoder reads each CTU's ALF
+  controls once before either tree. [Subblock motion](../codec/vvc/src/decode/rpr/subblock.rs)
+  checks the reconstructed motion field against the selected collocated
+  picture and inter-layer slots before a picture can become a reference.
   [Coding unit capture](decode/src/elementary/vvc_blocks.rs) maps luma leaves
   to the visible crop, with a 32 MiB budget per retained picture. Translational
   units expose each selected reference slot and the spatial vector before
