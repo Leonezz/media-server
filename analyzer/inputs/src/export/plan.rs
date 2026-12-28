@@ -530,9 +530,9 @@ mod tests {
                     .mp4_record(input.frames[start_frame + index].id)
                     .unwrap();
                 let new = clip.mp4_record(frame.id).unwrap();
-                assert_eq!(new.audible_samples, old.audible_samples);
+                assert_eq!(new.audible_samples(), old.audible_samples());
                 if index == 0 {
-                    assert_eq!(new.audible_samples.as_ref(), Some(&audible));
+                    assert_eq!(new.audible_samples().as_ref(), Some(&audible));
                 }
             }
         }

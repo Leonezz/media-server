@@ -335,10 +335,10 @@ pub trait ContainerProjection {
     fn audible_samples(&self, _id: FrameId, _output_rate: u32) -> Option<std::ops::Range<usize>> {
         None
     }
-    /// A clipped packet interval independently established by the container
-    /// when the payload could not be validated. Only for locating missing
-    /// time. It cannot establish playable PCM or a decoder sample count.
-    fn declared_audio_samples(
+    /// Independently declared time for a packet without established PCM
+    /// bounds. A fully trimmed packet returns an empty interval. This is
+    /// only for locating missing time, never for authorizing playback.
+    fn missing_audio_samples(
         &self,
         _id: FrameId,
         _output_rate: u32,

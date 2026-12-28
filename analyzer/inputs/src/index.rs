@@ -303,14 +303,14 @@ impl crate::ContainerProjection for SessionIndex {
                     .at(output_rate)
             })
     }
-    fn declared_audio_samples(
+    fn missing_audio_samples(
         &self,
         id: FrameId,
         output_rate: u32,
     ) -> Option<std::ops::Range<usize>> {
         self.container_configs
             .mp4
-            .declared_audio_samples(id, output_rate)
+            .missing_audio_samples(id, output_rate)
     }
     fn timestamp_resolution_ns(&self, frame: &crate::MediaFrame) -> Option<u64> {
         self.container_configs

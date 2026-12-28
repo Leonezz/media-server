@@ -1361,6 +1361,10 @@ signed integers. Only a selected analysis frame keeps [integer PCM](playback/src
 and the physical subframes routed to each output. The native index counts
 samples per channel before presentation edits. The context applies those
 edits once when placing normalized samples on the playback timeline.
+The MP4 index distinguishes an empty presentation edit from a packet
+whose PCM extent is unavailable. Only the latter can reserve a gap from
+its sample clock, limited by the edit. The estimate for an unknown duration
+cannot exceed the preceding block length. Neither case supplies samples.
 Queries use the measured integers directly, including when two values round
 to the same float. The microsecond preview clock requires at least two ticks
 per sample. Higher rates share the existing aggregate window budget.

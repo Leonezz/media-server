@@ -208,6 +208,23 @@ fn assert_multistream_window(s: &AnalysisSession, ids: [FrameId; 3]) {
 }
 
 #[test]
+fn dops_an_empty_priming_packet_does_not_reserve_missing_time() {
+    let s = movie(SURROUND, [&[], PACKETS[1], PACKETS[2]]);
+    let ids = track(&s, 1);
+    assert!(s.frame(ids[0]).unwrap().is_corrupted);
+    assert_eq!(
+        s.queries()
+            .container()
+            .unwrap()
+            .audible_samples(ids[0], 48_000),
+        Some(0..0)
+    );
+    let c = analyze_audio_context(playback().audio(), &s, ids[2], 1, &false.into()).unwrap();
+    assert_eq!(c.samples(), 408);
+    assert!(c.pcm.gaps.is_empty());
+}
+
+#[test]
 fn dops_pre_skip_is_the_only_priming_source_even_with_a_movie_edit() {
     let session = single_audio_chunk(
         b"Opus",
@@ -265,7 +282,7 @@ fn dops_surround_routes_pcm_and_trims_only_the_playback_window() {
         assert_eq!(packet.pts_ns, packet.dts_ns);
         assert_eq!(s.audio_duration_us(id), Some(5_000));
         assert_eq!(
-            packet.audible_samples.as_ref(),
+            packet.audible_samples().as_ref(),
             Some(&[0..0, 72..240, 0..240][i])
         );
         let pcm = decoder
@@ -1621,7 +1638,7 @@ fn dops_family_zero_decodes_a_plain_stereo_packet_without_an_extra_length() {
     let ids = track(&s, 1);
     assert_eq!(s.tracks[0].channels, Some(2));
     assert_eq!(
-        s.mp4_record(ids[0]).unwrap().audible_samples,
+        s.mp4_record(ids[0]).unwrap().audible_samples(),
         Some(120..240)
     );
     let pcm = playback().audio().decode_audio(&s, ids[2]).unwrap();

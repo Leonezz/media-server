@@ -189,16 +189,11 @@ impl Stamp {
     // for time, not for sample indices rounded to the configured core rate.
     fn presentation(self, session: &AnalysisSession) -> Option<Range<usize>> {
         let container = session.queries().container()?;
-        let range = container.audible_samples(self.id, MICROS_PER_SECOND)?;
-        if range.is_empty() {
-            let frame = session.frame(self.id)?;
-            if frame.is_corrupted || frame.is_error_propagated {
-                // A decoder cannot establish any audible samples. Only an
-                // independent container edit can still bound the missing time.
-                return container.declared_audio_samples(self.id, MICROS_PER_SECOND);
-            }
-        }
-        Some(range)
+        // Only the container knows whether an empty PCM interval is an
+        // authored trim or a packet whose decoded extent is unavailable.
+        container
+            .missing_audio_samples(self.id, MICROS_PER_SECOND)
+            .or_else(|| container.audible_samples(self.id, MICROS_PER_SECOND))
     }
 
     fn audible_start(self, session: &AnalysisSession) -> Option<i64> {
@@ -681,11 +676,18 @@ fn decode_window(
     // When its duration is unknown, use the preceding block length only for
     // the display extent. No span is created for the missing PCM.
     if let Some(last) = last_gap {
-        let end = match last.gap_end(session) {
-            Some(end_us) => sample_offset(end_us.min(bounds.end), start_us, pcm.sample_rate),
-            None => (last.sample_offset(start_us, pcm.sample_rate) + last_length as i64)
-                .min(sample_offset(bounds.end, start_us, pcm.sample_rate)),
-        };
+        let boundary = last
+            .gap_end(session)
+            .map_or(bounds.end, |end| end.min(bounds.end));
+        let mut end = sample_offset(boundary, start_us, pcm.sample_rate);
+        if session.audio_duration_us(last.id).is_none_or(|us| us == 0) {
+            // An edit can bound an estimate, but it does not establish
+            // that one packet spans the rest of the movie.
+            let estimate = last
+                .sample_offset(start_us, pcm.sample_rate)
+                .saturating_add(last_length as i64);
+            end = end.min(estimate);
+        }
         let len = pcm_len(last.id, end.max(0) as usize, pcm.layout.len())?;
         pcm.samples.resize(len.max(pcm.samples.len()), 0.);
     }

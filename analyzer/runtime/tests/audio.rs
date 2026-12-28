@@ -239,7 +239,7 @@ fn he_aac_v2_in_mp4_preserves_the_adts_output_and_ps_source_bits() {
     for (&id, source) in ids.iter().zip(adts.frames.iter()) {
         assert_eq!(movie.audio_duration_us(id), Some(42_667));
         assert_eq!(
-            movie.mp4_record(id).unwrap().audible_samples,
+            movie.mp4_record(id).unwrap().audible_samples(),
             Some(0..2_048)
         );
         expected.extend(reference.decode_audio(&adts, source.id).unwrap().samples);
@@ -265,7 +265,7 @@ fn he_aac_v2_in_mp4_preserves_the_adts_output_and_ps_source_bits() {
     let core_id = core_ids[5];
     assert_eq!(core.tracks[0].sample_rate, Some(24_000));
     assert_eq!(
-        core.mp4_record(core_id).unwrap().audible_samples,
+        core.mp4_record(core_id).unwrap().audible_samples(),
         Some(0..1_024)
     );
     let decoded = analyze_audio_context(
@@ -305,6 +305,33 @@ fn he_aac_v2_in_mp4_preserves_the_adts_output_and_ps_source_bits() {
         assert_eq!(clipped.frame_sample(0), Some((frames[0], skip as usize)));
         assert!(clipped.pcm.samples == expected[2 * skip as usize..2 * (skip + play) as usize]);
     }
+
+    // A damaged, fully trimmed sample has no presentation time. Keep
+    // MP4's edit authoritative even though decoding cannot inspect it.
+    let mut padded = packets.clone();
+    padded.extend([&[][..], packets[0]]);
+    let movie = single_audio_chunk(
+        b"mp4a",
+        1,
+        (b"esds", &implicit),
+        2_048,
+        &padded,
+        Some((0, 12_288)),
+    );
+    let frames = track(&movie, 1);
+    assert!(movie.frame(frames[6]).unwrap().is_corrupted);
+    assert_eq!(
+        movie
+            .queries()
+            .container()
+            .unwrap()
+            .audible_samples(frames[6], 48_000),
+        Some(0..0)
+    );
+    let c = analyze_audio_context(playback().audio(), &movie, frames[6], 1, &false.into()).unwrap();
+    assert_eq!(c.samples(), 12_288);
+    assert!(c.pcm.gaps.is_empty());
+    assert!(c.pcm.samples == expected);
 
     // Long enough that a one-second window fits without borrowing time
     // at EOF. An odd output tick cannot be rounded to a 24 kHz core tick.
@@ -2537,8 +2564,8 @@ fn enhanced_ac3_config_changes_and_edits_follow_the_primary_pcm_clock() {
     assert_eq!(record(0).config, record(1).config);
     assert_ne!(record(1).config, record(2).config);
     assert_eq!(record(2).config, record(3).config);
-    assert_eq!(record(0).audible_samples, Some(7..1536));
-    assert_eq!(record(3).audible_samples, Some(0..1525));
+    assert_eq!(record(0).audible_samples(), Some(7..1536));
+    assert_eq!(record(3).audible_samples(), Some(0..1525));
     let mut worker = playback().audio();
     for &id in frames.iter().rev() {
         let pcm = worker.decode_audio(&s, id).unwrap();
@@ -2547,7 +2574,7 @@ fn enhanced_ac3_config_changes_and_edits_follow_the_primary_pcm_clock() {
     let almost = single_audio_chunk(b"ec-3", 1, (b"dec3", dec3), 1535, &packets, None);
     for id in track(&almost, 1) {
         assert_eq!(
-            almost.mp4_record(id).unwrap().audible_samples,
+            almost.mp4_record(id).unwrap().audible_samples(),
             Some(0..1536)
         );
     }

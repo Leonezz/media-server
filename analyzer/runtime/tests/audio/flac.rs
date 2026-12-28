@@ -84,8 +84,7 @@ fn flac_seeks_recover_original_integers_and_left_side_origins() {
     assert_eq!(clip.samples, normalized(48..144));
 }
 
-#[test]
-fn flac_edits_trim_playout_only_once_and_keep_the_untrimmed_selection() {
+fn stereo_packets() -> (Vec<u8>, Vec<&'static [u8]>) {
     let original = open(FLAC);
     let ids = track(&original, 1);
     // dfLa has a FullBox prefix outside the indexed native metadata record.
@@ -96,6 +95,69 @@ fn flac_edits_trim_playout_only_once_and_keep_the_untrimmed_selection() {
         .iter()
         .map(|&id| &FLAC[original.frame(id).unwrap().byte_range.clone()])
         .collect();
+    (config, packets)
+}
+
+#[test]
+fn flac_unconfirmed_short_tail_keeps_its_declared_time_without_claiming_pcm() {
+    let (mut config, packets) = stereo_packets();
+    // FullBox, metadata header, then STREAMINFO. The stream has no
+    // declared total or MD5. A fragmented movie cannot prove a flat end.
+    config[22..42].fill(0);
+    let s = audio_movie(
+        b"fLaC",
+        b"dfLa",
+        &[(2, 64), (1, 23)],
+        &[AudioChunk {
+            channels: 2,
+            sample_size: 24,
+            config: &config,
+            packets: &packets,
+        }],
+        None,
+    );
+    let mut bytes = s.source.slice(0..s.source.len()).unwrap().to_vec();
+    let moov = bytes.windows(4).position(|b| b == b"moov").unwrap() - 4;
+    // The fixture's moov follows mdat. Append mvex/trex with track 1.
+    bytes.extend(b"\0\0\0\x28mvex\0\0\0\x20trex");
+    bytes.extend(
+        [0u32, 1, 1, 64, 0, 0]
+            .into_iter()
+            .flat_map(u32::to_be_bytes),
+    );
+    let len = (bytes.len() - moov) as u32;
+    bytes[moov..moov + 4].copy_from_slice(&len.to_be_bytes());
+    let s = open(bytes);
+    let ids = track(&s, 1);
+    assert!(
+        s.diagnostics
+            .iter()
+            .any(|d| d.code == "MP4_FLAC_BOUNDARY_UNKNOWN" && d.frame_id == Some(ids[2])),
+        "{:?}",
+        s.diagnostics
+    );
+    assert!(!s.frame(ids[2]).unwrap().is_corrupted);
+    assert!(s.mp4_flac_sample(ids[2]).is_none());
+    assert_eq!(
+        s.queries()
+            .container()
+            .unwrap()
+            .audible_samples(ids[2], 48_000),
+        Some(0..0)
+    );
+    for &id in &ids {
+        let c = analyze_audio_context(playback().audio(), &s, id, 1, &false.into()).unwrap();
+        assert_eq!(c.skipped, 1);
+        assert_eq!(c.samples(), 151);
+        assert_eq!(c.pcm.gaps.as_slice(), std::slice::from_ref(&(128..151)));
+        assert_eq!(c.frame_sample(127), Some((ids[1], 63)));
+        assert!(c.span(ids[2]).is_none());
+    }
+}
+
+#[test]
+fn flac_edits_trim_playout_only_once_and_keep_the_untrimmed_selection() {
+    let (config, packets) = stereo_packets();
     let s = audio_movie(
         b"fLaC",
         b"dfLa",
@@ -110,9 +172,12 @@ fn flac_edits_trim_playout_only_once_and_keep_the_untrimmed_selection() {
     );
     let ids = track(&s, 1);
     assert_eq!(ids.len(), 3, "{:?}", s.diagnostics);
-    assert_eq!(s.mp4_record(ids[0]).unwrap().audible_samples, Some(11..64));
-    assert_eq!(s.mp4_record(ids[1]).unwrap().audible_samples, Some(0..46));
-    assert_eq!(s.mp4_record(ids[2]).unwrap().audible_samples, Some(0..0));
+    assert_eq!(
+        s.mp4_record(ids[0]).unwrap().audible_samples(),
+        Some(11..64)
+    );
+    assert_eq!(s.mp4_record(ids[1]).unwrap().audible_samples(), Some(0..46));
+    assert_eq!(s.mp4_record(ids[2]).unwrap().audible_samples(), Some(0..0));
     assert_eq!(s.mp4_flac_sample(ids[2]).unwrap().samples(), 128..151);
     let stop = AtomicBool::new(false);
     let shown = analyze_audio_context(playback().audio(), &s, ids[1], 1, &stop).unwrap();
@@ -200,6 +265,10 @@ fn flac_a_single_block_can_cover_an_interval_more_than_one_second_after_its_pts(
 }
 
 fn long_pair(edit: Option<(u32, u32)>, damage_tail: bool) -> AnalysisSession {
+    long_pair_with_tail(edit, damage_tail, 57_600)
+}
+
+fn long_pair_with_tail(edit: Option<(u32, u32)>, damage_tail: bool, tail: u32) -> AnalysisSession {
     // Two blocks encoded as above, optionally damaging the second CRC-16.
     let config = &[
         0x00, 0x00, 0x00, 0x00, 0x80, 0x00, 0x00, 0x22, 0xe1, 0x00, 0xe1, 0x00, 0x00, 0x00, 0x0d,
@@ -215,14 +284,39 @@ fn long_pair(edit: Option<(u32, u32)>, damage_tail: bool) -> AnalysisSession {
     if damage_tail {
         *second.last_mut().unwrap() ^= 1;
     }
-    single_audio_chunk(
+    audio_movie(
         b"fLaC",
-        1,
-        (b"dfLa", config),
-        57_600,
-        &[first, &second],
+        b"dfLa",
+        &[(1, 57_600), (1, tail)],
+        &[AudioChunk {
+            channels: 1,
+            sample_size: 16,
+            config,
+            packets: &[first, &second],
+        }],
         edit,
     )
+}
+
+#[test]
+fn flac_zero_duration_failure_respects_the_authored_edit_end() {
+    for (end, expected) in [(57_600, 57_600), (60_000, 60_000), (200_000, 115_200)] {
+        let s = long_pair_with_tail(Some((0, end)), false, 0);
+        let ids = track(&s, 1);
+        assert!(s.frame(ids[1]).unwrap().is_corrupted);
+        assert_eq!(s.audio_duration_us(ids[1]), None);
+        let c = analyze_audio_context(playback().audio(), &s, ids[1], 5, &false.into()).unwrap();
+        assert_eq!(c.samples(), expected);
+        assert!(c.span(ids[1]).is_none());
+        if end == 57_600 {
+            assert!(c.pcm.gaps.is_empty());
+        } else {
+            assert_eq!(
+                c.pcm.gaps.as_slice(),
+                std::slice::from_ref(&(57_600..expected))
+            );
+        }
+    }
 }
 
 #[test]
@@ -255,7 +349,7 @@ fn flac_centered_context_begins_at_the_first_audible_sample_of_a_long_edit() {
         let ids = track(&s, 1);
         let id = ids[index];
         assert_eq!(
-            s.mp4_record(ids[source]).unwrap().audible_samples,
+            s.mp4_record(ids[source]).unwrap().audible_samples(),
             Some(first..57_600)
         );
         let start = (source * 57_600 + first) as i64 * 1_000_000 / 48_000;
@@ -323,7 +417,7 @@ fn long_triple(edit: (u32, u32), damage_middle: bool) -> AnalysisSession {
 fn flac_priming_is_not_a_gap_before_a_damaged_first_audible_block() {
     let s = long_triple((57_600, 115_200), true);
     let ids = track(&s, 1);
-    assert_eq!(s.mp4_record(ids[0]).unwrap().audible_samples, Some(0..0));
+    assert_eq!(s.mp4_record(ids[0]).unwrap().audible_samples(), Some(0..0));
     assert!(s.frame(ids[1]).unwrap().is_corrupted);
     for &id in &ids {
         let c =
@@ -341,7 +435,7 @@ fn flac_priming_is_not_a_gap_before_a_damaged_first_audible_block() {
 fn flac_trailing_padding_cannot_hide_the_last_damaged_audible_block() {
     let s = long_triple((0, 115_200), true);
     let ids = track(&s, 1);
-    assert_eq!(s.mp4_record(ids[2]).unwrap().audible_samples, Some(0..0));
+    assert_eq!(s.mp4_record(ids[2]).unwrap().audible_samples(), Some(0..0));
     for &id in &ids {
         let c =
             analyze_audio_context(playback().audio(), &s, id, 5, &AtomicBool::new(false)).unwrap();
@@ -362,8 +456,8 @@ fn flac_selected_padding_uses_the_edited_extent_of_a_damaged_predecessor() {
     // No packet data can be trusted for PCM. The MP4 clock and edit
     // independently place the missing last 2,400 samples.
     assert!(s.frame(ids[1]).unwrap().is_corrupted);
-    assert_eq!(s.mp4_record(ids[1]).unwrap().audible_samples, Some(0..0));
-    assert_eq!(s.mp4_record(ids[2]).unwrap().audible_samples, Some(0..0));
+    assert_eq!(s.mp4_record(ids[1]).unwrap().audible_samples(), Some(0..0));
+    assert_eq!(s.mp4_record(ids[2]).unwrap().audible_samples(), Some(0..0));
     for id in [ids[2], ids[1]] {
         for (seconds, start, first) in [(1, 250_000, 12_000), (5, 0, 0)] {
             let c =
@@ -396,8 +490,11 @@ fn flac_a_fully_trimmed_damaged_packet_does_not_reserve_playback_time() {
 fn flac_borrows_from_the_first_block_when_a_long_padding_packet_follows_the_edit() {
     let s = long_triple((0, 60_000), false);
     let ids = track(&s, 1);
-    assert_eq!(s.mp4_record(ids[1]).unwrap().audible_samples, Some(0..2400));
-    assert_eq!(s.mp4_record(ids[2]).unwrap().audible_samples, Some(0..0));
+    assert_eq!(
+        s.mp4_record(ids[1]).unwrap().audible_samples(),
+        Some(0..2400)
+    );
+    assert_eq!(s.mp4_record(ids[2]).unwrap().audible_samples(), Some(0..0));
     for &id in &ids[1..] {
         let c =
             analyze_audio_context(playback().audio(), &s, id, 1, &AtomicBool::new(false)).unwrap();

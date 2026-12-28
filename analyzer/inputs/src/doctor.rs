@@ -1966,7 +1966,7 @@ mod tests {
                     dts_ns: dts_ms * 1_000_000,
                     pts_ns: pts_ms * 1_000_000,
                     config: None,
-                    audible_samples: None,
+                    audio_samples: Default::default(),
                     presentation: None,
                 },
             );
@@ -2232,7 +2232,7 @@ mod tests {
                 dts_ns: dts_ms * 1_000_000,
                 pts_ns: pts_ms * 1_000_000,
                 config: None,
-                audible_samples: None,
+                audio_samples: Default::default(),
                 presentation: None,
             };
         let push_mp4 = |draft: &mut crate::ingest::IngestDraft,
@@ -2791,7 +2791,7 @@ mod tests {
                     dts_ns: dts_ms * 1_000_000,
                     pts_ns: pts_ms * 1_000_000,
                     config: None,
-                    audible_samples: None,
+                    audio_samples: Default::default(),
                     presentation: None,
                 },
             );
@@ -3172,7 +3172,7 @@ mod tests {
                     dts_ns: dts_ms * 1_000_000,
                     pts_ns: dts_ms * 1_000_000,
                     config: None,
-                    audible_samples: None,
+                    audio_samples: Default::default(),
                     presentation: None,
                 },
             );
