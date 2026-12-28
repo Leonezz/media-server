@@ -451,9 +451,11 @@ fn intra_row_sequence(config: &VvcConfig) -> bool {
         || seq.sps_alf_enabled_flag
         || ((wpp || seq.sps_sao_enabled_flag)
             && seq.prefix.sps_pic_height_max_in_luma_samples > ctu))
-        && row_layout_supported(config)
-        && !seq.sps_ibc_enabled_flag
-        && !chroma_bdpcm(config)
+        && intra_row_layout(config)
+}
+
+fn intra_row_layout(config: &VvcConfig) -> bool {
+    row_layout_supported(config) && !config.sequence().sps_ibc_enabled_flag && !chroma_bdpcm(config)
 }
 
 fn inter_row_tools(config: &VvcConfig) -> bool {
@@ -568,6 +570,11 @@ impl DecodePath {
                 .iter()
                 .flat_map(|s| s.lists.iter().flatten())
         };
+        let intra_tiles = if batch.skipped_rasl {
+            None
+        } else {
+            intra_tile_plan(au, batch.reset)?
+        };
         let path = if batch.reset {
             // An inactive §8.3.4 generated entry can become active later.
             // Keep the walker for the whole CLVS, including real pictures
@@ -589,6 +596,7 @@ impl DecodePath {
                 .prefix
                 .sps_ref_pic_resampling_enabled_flag;
             let leaves = rpr
+                || intra_tiles.is_some()
                 || intra_row_sequence(au.config())
                 || parallel_sbtmvp(au.config())
                 || observe
@@ -696,10 +704,12 @@ impl DecodePath {
                 Sampling::Uniform(shifts) => check_buffers(au.config(), shifts, filters)?,
                 Sampling::PerSample(rows) => filters = check_resampling(au, *rows)?,
             }
-        } else if !batch.skipped_rasl && path == Self::Walker && tiled_intra(au) {
+        } else if path == Self::Walker
+            && let Some(plan) = intra_tiles
+        {
             // Reuse the per-tile syntax reader and filter surface. An
             // intra picture has no active prediction samples to rescale.
-            filters = separate_tiles(au.config())?;
+            filters = plan;
             sampling = Sampling::PerSample(RowSyntax::Subsets);
         } else if filters == FilterPlan::Separate {
             check_buffers(au.config(), &[], filters)?;
@@ -811,19 +821,37 @@ fn supports_local_filters<S>(au: &CodedPicture<'_, S>) -> bool {
         && ph.ph_virtual_boundary_pos_y_minus1.is_empty()
 }
 
-// §7.3.11.9. Intra CUs can exceed the 32-sample transform limit
-// in any tile. Select the same subset reader even without a block map.
-fn tiled_intra<S>(au: &CodedPicture<'_, S>) -> bool {
-    let [slice] = au.slices() else { return false };
+// §§7.3.11.1, 7.3.11.9. Tile boundaries restart entropy decoding
+// independently of the transform limit. Select the same subset reader
+// even without a block map, for sequences with a shared DPB owner.
+fn intra_tile_plan<S>(
+    au: &CodedPicture<'_, S>,
+    reset: bool,
+) -> Result<Option<FilterPlan>, DecodeError> {
+    let [slice] = au.slices() else {
+        return Ok(None);
+    };
     let config = au.config();
     let seq = config.sequence();
-    slice.slice_type() == crate::access::VvcSliceType::I
-        && config.picture().tile_count() > 1
-        && walker_sequence(config).is_ok()
-        && tiled_transforms(config)
-        && intra_row_sequence(config)
-        && seq.sps_act_enabled_flag != Some(true)
-        && supports_tile_filters(au)
+    if slice.slice_type() != crate::access::VvcSliceType::I
+        || config.picture().tile_count() == 1
+        || walker_sequence(config).is_err()
+        || !intra_row_layout(config)
+        || seq.sps_act_enabled_flag == Some(true)
+        || !supports_tile_filters(au)
+        // Only enter mid-sequence if the SPS already required a walker
+        // independently of whether CU evidence was requested.
+        || (!reset && !seq.prefix.sps_ref_pic_resampling_enabled_flag && !intra_row_sequence(config))
+    {
+        return Ok(None);
+    }
+    match separate_tiles(config) {
+        Ok(plan) => Ok(Some(plan)),
+        // Preserve the native path above the extra work or scratch
+        // budget unless large CUs can require 32-sample TU splits.
+        Err(DecodeError::Limit) if !tiled_transforms(config) => Ok(None),
+        Err(err) => Err(err),
+    }
 }
 
 fn supports_tile_filters<S>(au: &CodedPicture<'_, S>) -> bool {

@@ -1007,9 +1007,12 @@ const RPR_TILE_TU: &[u8] = include_bytes!("../vtm-rpr-tile-tu.vvc");
 #[test]
 fn tiled_resampling_uses_one_slice_and_two_real_cabac_subsets() {
     const IDR: &str = "69233642a0e75b82b462e82532b16ba05dd1ac6cc28ab2bd1cfd65b6b80e74ca";
-    for (stream, trace, hashes) in [
+    const IDR_TRACE: &str = "242875dd54d94d98f0a491e9f6b5f1454b9729b458772df4a68ed2d546b31b11";
+    const IDR_SPLIT32: &str = "d6c4ff72feef61fd17056c5d94a551e36feacd1a8123062e09e1c4c808044469";
+    for (stream, intra, trace, hashes) in [
         (
             rpr::WEIGHTED_TILES,
+            IDR_TRACE,
             "684915b794053834067ac28b20edde6780f920bfa1072cbfe7c67f1e3d18c351",
             [
                 IDR,
@@ -1019,6 +1022,7 @@ fn tiled_resampling_uses_one_slice_and_two_real_cabac_subsets() {
         ),
         (
             RPR_EDGES,
+            IDR_TRACE,
             EDGE_TRACE,
             [
                 IDR,
@@ -1028,6 +1032,7 @@ fn tiled_resampling_uses_one_slice_and_two_real_cabac_subsets() {
         ),
         (
             RPR_WPP_SAO,
+            "dcb1b0db60d505fec8c4ac628a28d1c91f8cae548ee20bdd9ed8fff61a0f0c4c",
             "fdd2104467e3c850910deef5beb16a19e0a85c47a7477f153d1dc6b37ae709d7",
             [
                 "874ee1d734de22f52d6e049d6e00f04635ebfc1a804d62c42452c3c9fb605c62",
@@ -1037,6 +1042,7 @@ fn tiled_resampling_uses_one_slice_and_two_real_cabac_subsets() {
         ),
         (
             RPR_SAO_ACROSS,
+            "b5c49ad05d47eee89c1f030e3a4b8378aa15d854e58cbf6fa284478ddbcea356",
             "2c1799d54f1057833ff38c0e0f914ac51a658b210cd13d3ab066dc0fe4ae59f5",
             [
                 "f3bbaa46274206f1937cdca03d06f7f7078002bf8016706b32b04db04dc194a3",
@@ -1046,6 +1052,7 @@ fn tiled_resampling_uses_one_slice_and_two_real_cabac_subsets() {
         ),
         (
             RPR_JOINT_DBF,
+            "1a6638872fe4c9ee7ded971cca5495907b87a56bfcfefc87aa9cbadf023f4989",
             "2b06d3681652de096eff3b0a1a1b0a81bcec71363e8e93cd64f257bded215b92",
             [
                 "a09cfefd55048e5fc58b36274b0950759829f7460e2cb900b01c1b11b02f8f4d",
@@ -1055,6 +1062,7 @@ fn tiled_resampling_uses_one_slice_and_two_real_cabac_subsets() {
         ),
         (
             RPR_TILE_SBT,
+            "afbfbd0dcc795864979a3e93fedf053150d3a5c1db3a3a5c1557476121c232f0",
             "9d55b1ca67a044b1b11fddfb09270335e850c74035d703b4c0ef4ac376051a98",
             [
                 "605bebbf2107d67abeeac0eacfbf6bd61b76b786fd6e2a875c7aad02891b52f0",
@@ -1064,6 +1072,7 @@ fn tiled_resampling_uses_one_slice_and_two_real_cabac_subsets() {
         ),
         (
             RPR_TILE_SKIP,
+            IDR_SPLIT32,
             "97285710227b36118bfe26f77e2b326e840d0f37e7062cc17aa676d53018120a",
             [
                 "38eada88fbabb956e8c661f3dbaeb8dfb1fc893b495ad3b9136863d8f6bf9641",
@@ -1073,6 +1082,7 @@ fn tiled_resampling_uses_one_slice_and_two_real_cabac_subsets() {
         ),
         (
             RPR_TILE_SPLIT32,
+            IDR_SPLIT32,
             "54cca50e38e4be013279d851f6fbf59192527db3a755ed3cb35161582e2b926d",
             [
                 "38eada88fbabb956e8c661f3dbaeb8dfb1fc893b495ad3b9136863d8f6bf9641",
@@ -1082,6 +1092,7 @@ fn tiled_resampling_uses_one_slice_and_two_real_cabac_subsets() {
         ),
         (
             RPR_TILE_TU,
+            "cf19fe073dded9aa104e1b2ea65a5a7b444d9b7876c36c9f92d6af98e665185e",
             "eac0d77f82ccdde7bebea1bc137521a2666d316ab506d332d703ad27d5653bcb",
             [
                 "6414479c9cc00ce70237fa821f401973790a9a612ab8af89688fabdaa0655dd5",
@@ -1091,6 +1102,7 @@ fn tiled_resampling_uses_one_slice_and_two_real_cabac_subsets() {
         ),
         (
             RPR_DBF_SAO,
+            "f3b528a9c79e10cd4d195e9b814249b3eb91c9eb8f4fcab9226dd31c8588750c",
             "5b1b349fac191a917d003be9b027ad55deb7c4306f4fe4686532c58f1dcb27d5",
             [
                 "adb6005925a19e5fcb73b37b7ec194d45c0bdd07d2da6aa75af3b3b5d63a0620",
@@ -1101,19 +1113,7 @@ fn tiled_resampling_uses_one_slice_and_two_real_cabac_subsets() {
     ] {
         let pictures = alongside(stream, BUDGET);
         assert_eq!(pictures.len(), 3);
-        if stream == RPR_TILE_SKIP || stream == RPR_TILE_SPLIT32 {
-            // Both SPSs signal MaxTbSizeY = 32. The VTM trace has the
-            // same 325 intra leaves regardless of the following P slices.
-            assert_eq!(
-                trace_digest(&pictures[..1], true),
-                "d6c4ff72feef61fd17056c5d94a551e36feacd1a8123062e09e1c4c808044469"
-            );
-        } else {
-            assert_eq!(
-                pictures[0].block_map(),
-                Err(BlockMapError::Unsupported("tile or slice partitions"))
-            );
-        }
+        assert_eq!(trace_digest(&pictures[..1], true), intra);
         assert_eq!(trace_digest(&pictures[1..], true), trace);
         let mut order = super::VvcOutputOrder::default();
         let mut support = super::DecodeSupport::default();
@@ -1322,6 +1322,13 @@ const TILE_ALF_FIXED: &[u8] = include_bytes!("../vtm-tile-alf-fixed.vvc");
 const TILE_CC_PH: &[u8] = include_bytes!("../vtm-tile-ccalf-ph.vvc");
 const TILE_I_IMPLICIT: &str = "b91b82cf14b62481f311831d16d75fc6cab103f7394371f5dc4755c3668d1431";
 
+// VTM 24.0. Three one-row tiles each contain one full-size
+// transform in the IDR. The 144x144 gradient uses four tiles,
+// no WPP, SAO or ALF, and no explicit entry offsets.
+const TILE_IMPLICIT_P: &[u8] = include_bytes!("../vtm-tile-implicit-p.vvc");
+const TILE_TB64_P: &[u8] = include_bytes!("../vtm-tile-tb64-p.vvc");
+const TILE_CTU32_B: &[u8] = include_bytes!("../vtm-tile-ctu32-b.vvc");
+
 #[test]
 fn intra_rows_keep_cabac_and_pixels_independent_of_observation() {
     for (stream, ctu, entries, count, trace, digest) in [
@@ -1409,6 +1416,39 @@ fn intra_rows_keep_cabac_and_pixels_independent_of_observation() {
             TILE_I_IMPLICIT,
             "f37e31325fef5183117b8fd562eafb4915ce70a1acf23b16fc1e1ab58df1b5d9",
         ),
+        // Four tiles, 104x88 with partial CTUs and CC-ALF on Cb.
+        (
+            include_bytes!("../vtm-tile-ctu32-ccalf.vvc").as_slice(),
+            32,
+            &[553, 557, 345, 333, 410][..],
+            358,
+            "e7a8eb504a625c630460bcf512d295020ce07371fe8dc90c224d490df6c3b0db",
+            "24770081ff9a8c7b611d41f0c258a1bb7068d1e341b365a0484cd9a8466fe951",
+        ),
+        (
+            TILE_IMPLICIT_P,
+            64,
+            &[][..],
+            54,
+            "2cfea01e54fdf0c0e4dd084d3774d7d24b5b70a417f27dd4c512c96d36280828",
+            "d1179048aaea62dd769188220db9654837aadfd01cd9ceafee30d57b75fd4459",
+        ),
+        (
+            TILE_TB64_P,
+            64,
+            &[258, 14][..],
+            3,
+            "2b09fc97962023a0a61df8e5978eb70bf050b93acdb2d148ed36cff2bffdda39",
+            "7f92ebc6d7e97f009dfcccadd4cbb5874a5ee5e63c4a693104f73cac9adf42d4",
+        ),
+        (
+            TILE_CTU32_B,
+            32,
+            &[184, 11][..],
+            3,
+            "6d39e59e209a26850449357224fa25376a0b8034b91c7ad01061877b0c5c6935",
+            "d90d3b5c0b54ea154541a1b3035cc503c8222e8828072e22da78d2dcbfd8371c",
+        ),
         (
             TILE_ALF_FIXED,
             64,
@@ -1493,6 +1533,24 @@ fn intra_rows_keep_cabac_and_pixels_independent_of_observation() {
             // MIP has no ordinary angular mode.
             assert_eq!(map.at(24, 28).unwrap().intra_mode, None);
         }
+        if stream == TILE_TB64_P || stream == TILE_CTU32_B {
+            let seq = frames[0].config().sequence();
+            assert_eq!(
+                seq.sps_max_luma_transform_size_64_flag,
+                (ctu == 64).then_some(true)
+            );
+            for (x, cu) in (0..).step_by(ctu as usize).zip(map.units()) {
+                assert_eq!(
+                    cu.rect,
+                    Rect {
+                        x,
+                        y: 0,
+                        width: ctu,
+                        height: ctu
+                    }
+                );
+            }
+        }
         let mut tiny = Decoder::with_block_maps(1);
         let mut replay = Decoder::with_block_maps(BUDGET);
         for (frame, expected) in frames.iter().zip(&pictures) {
@@ -1510,6 +1568,35 @@ fn intra_rows_keep_cabac_and_pixels_independent_of_observation() {
             same_picture(expected, &limited);
             same_picture(expected, &hidden);
         }
+    }
+}
+
+#[test]
+fn tiled_intra_with_ibc_or_bdpcm_stays_on_native_dispatch() {
+    // VTM 24.0, 176x80 CTU64 and 104x88 CTU32. Each SPS enables
+    // one of the two tools excluded from separate intra traversal.
+    for (bytes, ibc, digest) in [
+        (
+            include_bytes!("../vtm-tile-bdpcm-i.vvc").as_slice(),
+            false,
+            "6d2d631662cd7aaa83eb4ee2123589d4a341623ed112f0160f6d05356257b47c",
+        ),
+        (
+            include_bytes!("../vtm-tile-ibc-i.vvc").as_slice(),
+            true,
+            "3992b19d7a098819315ba53d8619c0f085c5088509e597608c3f9fd15d20e4fd",
+        ),
+    ] {
+        let au = &assemble(bytes)[0];
+        let seq = au.config().sequence();
+        assert_eq!(seq.sps_ibc_enabled_flag, ibc);
+        assert_eq!(seq.sps_bdpcm_enabled_flag, Some(!ibc));
+        let picture = &alongside(bytes, BUDGET)[0];
+        assert_eq!(native_sha256(picture), digest);
+        assert_eq!(
+            picture.block_map(),
+            Err(BlockMapError::Unsupported("tile or slice partitions"))
+        );
     }
 }
 
@@ -1890,6 +1977,33 @@ fn intra_filtering_uses_the_bound_slice_or_picture_aps() {
 
 #[test]
 fn invalid_intra_row_tail_never_commits_a_reference_even_without_a_map() {
+    check_intra_row_tail(
+        TILE_IMPLICIT_P,
+        350,
+        [3, 194, 0],
+        [
+            "73d33daa4ef6bb7b3622bc69482cdd8353d9ff7ab14e249bd1324e1d568dbbbf",
+            "04aea3eaff81266704d14fba0ba495260abf05158e5df2e3d8f2fffafe6d2389",
+        ],
+    );
+    check_intra_row_tail(
+        TILE_TB64_P,
+        438,
+        [2, 274, 0],
+        [
+            "0b6904e23518ec67d397f044481a7e1909e47f35ff5c4824781757be84de805b",
+            "2dfa1798049a06b946f1055179d5313f788a1178f0dee89ebb57c1bb4a06fd69",
+        ],
+    );
+    check_intra_row_tail(
+        TILE_CTU32_B,
+        399,
+        [2, 197, 0],
+        [
+            "d90d3b5c0b54ea154541a1b3035cc503c8222e8828072e22da78d2dcbfd8371c",
+            "a1b9f020ff40699a969b1e1a9df8f9a471670449d6f8b1488749b3413d7b1d26",
+        ],
+    );
     // The DPH is intact. DecoderApp rejects this last alignment bit
     // after reconstructing the bottom row's partial CTUs.
     check_intra_row_tail(
@@ -1999,6 +2113,10 @@ fn resampled_wpp_rows_use_fixed_filters_then_both_cross_component_aps() {
             "8d54d42418feee25e57afc9cdf970908129506f01a507e76b687f66d87f1c8f8",
             "3249c9344f732d4ae483106c8b6121eb6f1369d6e764629ce8f23ced3f257093",
         ],
+    );
+    assert_eq!(
+        trace_digest(&pictures[..1], true),
+        "d31f58fdb94b7541d714be8b20ae31b890ac32f8261c38121ef4c7fed375e2ad"
     );
     let frames = assemble(stream);
     let fixed = &frames[1].slices()[0];
