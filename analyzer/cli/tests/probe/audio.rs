@@ -43,6 +43,109 @@ fn audio_options_distinguish_unavailable_from_wrong_arguments() {
 }
 
 #[cfg(feature = "deep-analysis")]
+fn lossless_wave(file: &str, from: &str, to: &str, samples: usize) -> Vec<f32> {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("decoded.wav");
+    let response = report(&[
+        "audio",
+        "wav",
+        file,
+        "--track",
+        "0",
+        "--from",
+        from,
+        "--to",
+        to,
+        "-o",
+        path.to_str().unwrap(),
+    ]);
+    let bytes = std::fs::read(path).unwrap();
+    let (words, trailing) = bytes[58..].as_chunks::<4>();
+    assert!(trailing.is_empty());
+    let values: Vec<_> = words.iter().copied().map(f32::from_le_bytes).collect();
+    assert_eq!(response["data"]["samples_per_channel"], samples);
+    values
+}
+
+#[cfg(feature = "deep-analysis")]
+#[test]
+fn alac_wav_crosses_into_the_short_mixed_tail_without_rounding_the_packet_boundary() {
+    let values = lossless_wave(
+        "../decode/tests/alac-stereo-24.m4a",
+        "85000us",
+        "85750us",
+        36,
+    );
+    let expected: Vec<_> = (4080..4116)
+        .flat_map(|n| {
+            let left = (n - 2048) * 3001;
+            [left, left + (n % 197) * 181 - 8192]
+        })
+        .map(|v| v as f32 / 8_388_608.)
+        .collect();
+    assert_eq!(values, expected);
+}
+
+#[cfg(feature = "deep-analysis")]
+#[test]
+fn alac_sample_inputs_match_the_two_independent_folded_tables() {
+    let file = "../decode/tests/alac-stereo-24.m4a";
+    let audio = report(&[
+        "audio",
+        "sample",
+        file,
+        "--record",
+        "1",
+        "--channel",
+        "0",
+        "--sample",
+        "4095",
+    ]);
+    let data = &audio["data"];
+    assert_eq!(
+        data["integer_pcm"],
+        json!({"value":6_143_047,"bits_per_sample":24,"native_index":4095})
+    );
+    assert_eq!(data["rows"].as_array().unwrap().len(), 3);
+    assert!(data["rows"][0].get("sample_code").is_none());
+    for (row, kind, path, start, end) in [
+        (1, "low_bits", "low[8190].low_bits", 71_143, 71_151),
+        (
+            2,
+            "golomb_residual",
+            "residuals[0].sample[4095].code",
+            83_787,
+            83_793,
+        ),
+    ] {
+        let path = format!("elements[0].body.data.{path}");
+        let tree = report(&[
+            "inspect", file, "--record", "1", "--layer", "unit", "--deep", "--path", &path,
+            "--depth", "0",
+        ]);
+        assert_eq!(
+            tree["data"]["rows"][0]["span"]["media_bits"],
+            json!([start, end])
+        );
+        assert_eq!(
+            data["rows"][row]["sample_code"],
+            json!({
+                "kind":kind,"samples":{"start":4095,"end":4096},
+                "sources":[{"record":1,"media_bits":{"start":start,"end":end}}]
+            })
+        );
+    }
+    let hit = report(&[
+        "inspect", file, "--record", "1", "--layer", "unit", "--deep", "--offset", "10473",
+        "--bit", "3", "--depth", "0",
+    ]);
+    assert_eq!(
+        hit["data"]["layers"][0]["hit"]["path"],
+        "encoded.body.elements[0].body.data.residuals[0].sample[4095].code.prefix"
+    );
+}
+
+#[cfg(feature = "deep-analysis")]
 #[test]
 fn flac_coded_inputs_match_deep_inspection_across_folded_tables() {
     let file = "../decode/tests/flac-rows.mp4";
@@ -140,26 +243,7 @@ fn flac_integer_and_wave_exports_follow_the_same_coded_sample() {
             assert_eq!(data["rows"][1]["channels"]["outputs"], json!([1]));
         }
     }
-    let dir = tempfile::tempdir().unwrap();
-    let path = dir.path().join("flac.wav");
-    let response = report(&[
-        "audio",
-        "wav",
-        file,
-        "--track",
-        "0",
-        "--from",
-        "1000us",
-        "--to",
-        "3000us",
-        "-o",
-        path.to_str().unwrap(),
-    ]);
-    assert_eq!(response["data"]["samples_per_channel"], 96);
-    let bytes = std::fs::read(path).unwrap();
-    let (words, trailing) = bytes[58..].as_chunks::<4>();
-    assert!(trailing.is_empty());
-    let values: Vec<_> = words.iter().copied().map(f32::from_le_bytes).collect();
+    let values = lossless_wave(file, "1000us", "3000us", 96);
     let expected: Vec<_> = (48..144)
         .flat_map(|i| [i * 100_003 - 8_000_000, 7_500_001 - i * 97_003])
         .map(|v| v as f32 / 8_388_608.)

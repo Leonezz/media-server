@@ -214,11 +214,15 @@ flowchart TD
    even when other streams occupy intervening pages.
    MP4 and Matroska preserve ProRes and E-AC-3 as file track descriptions.
    [MP4 file audio](inputs/src/ingest/mp4/file_audio.rs) binds the selected
-   E-AC-3 or FLAC description to a configuration generation and applies
+   E-AC-3, FLAC or ALAC description to a configuration generation and applies
    presentation edits after the codec establishes the native sample range.
    [FLAC](inputs/src/ingest/mp4/flac.rs) checks each complete frame against
    STREAMINFO and the track clock. A gap ends the numbering check. Neither a
    capture boundary nor a presentation edit proves the last block is short.
+   [ALAC](inputs/src/ingest/mp4/alac.rs) resolves the decoder cookie and
+   channel layout once per description. It validates absolute packet boundaries
+   against the unedited track clock. Unsupported elements retain their sample
+   bytes and a warning. A malformed packet carries a separate integrity error.
    The [MP4 writer](inputs/src/export/mp4.rs) checks whether it can reproduce
    each selected entry before writing a clip. These local descriptions do not
    extend the server transport registry.
@@ -1375,14 +1379,21 @@ enclosing partition and keep the selectors for each level. The schema
 and block-relative row index apply independently to every coded channel.
 All reads share the request budget.
 
+[ALAC](decode/src/alac.rs) reconstructs each bound packet in coded channel
+order. [Element evidence](decode/src/alac/evidence.rs) routes the predictor
+and residual stream to the outputs selected by the codec's channel matrix.
+Each output keeps its own original low bits. Interleaved planes need only a
+width and stride to locate a selected code. Runs of zero errors share one
+physical length field. Inspection and decoding use the same packet grammar.
+
 For a selected lossless frame, the decoder attaches the codec's sample
 runs to the matching output or shared region. [AudioRegionPage](playback/src/audio.rs)
 resolves only the visible rows for a measured integer sample. Each
 [sample code](playback/src/audio/codes.rs) projects its logical bits through
 the parent region's original fragments. The CLI, TUI and desktop can jump
-to a residual, predictor warm-up, literal, constant or shared zero declaration
+to a residual, low bits, predictor warm-up, literal, constant or shared zero declaration
 without replaying folded syntax tables. These are inputs to reconstruction.
-Prediction and stereo mixing still require the enclosing subframes.
+Prediction and stereo mixing still require the enclosing subframes or elements.
 Playback, waveform generation and verification skip the code index.
 
 [E-AC-3](inputs/src/audio/eac3.rs) keeps an access unit's physical syncframes

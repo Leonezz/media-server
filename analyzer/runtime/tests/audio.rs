@@ -29,6 +29,8 @@ use analyzer_playback::{
 use analyzer_runtime::context::{AudioContextError, analyze_audio_context, decode_audio_interval};
 use tokio_util::bytes::Bytes;
 
+#[path = "audio/alac.rs"]
+mod alac;
 #[path = "audio/flac.rs"]
 mod flac;
 #[path = "audio/opus.rs"]

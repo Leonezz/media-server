@@ -1,5 +1,6 @@
 mod aac;
 mod ac3;
+mod alac;
 mod audio;
 mod av1;
 mod avc;
@@ -30,6 +31,7 @@ mod vp9;
 
 pub use aac::AacDecoder;
 pub use ac3::Ac3Decoder;
+pub use alac::AlacDecoder;
 pub use analyzer_playback::MAX_ANALYSIS_RECORDS;
 pub use analyzer_playback::model::{BlockEvidence, VideoBlock};
 pub use analyzer_playback::model::{
@@ -56,8 +58,8 @@ pub use traits::{AudioDecoder, DecodeState, VideoDecoder};
 /// This installation is explicit and local to the binary that links it.
 pub fn playback() -> analyzer_playback::Playback {
     use analyzer_inputs::codecs::{
-        AAC_ID, AC3_ID, AV1_ID, AVC_ID, EAC3_ID, FLAC_ID, G711_PCMA_ID, G711_PCMU_ID, G722_ID,
-        HEVC_ID, MP3_ID, OPUS_ID, PRORES_ID, VP8_ID, VP9_ID,
+        AAC_ID, AC3_ID, ALAC_ID, AV1_ID, AVC_ID, EAC3_ID, FLAC_ID, G711_PCMA_ID, G711_PCMU_ID,
+        G722_ID, HEVC_ID, MP3_ID, OPUS_ID, PRORES_ID, VP8_ID, VP9_ID,
     };
     use analyzer_playback::{AudioFactory, AudioProgram, AudioProvider, Playback, VideoProvider};
     static VIDEOS: &[VideoProvider] = &[
@@ -127,6 +129,11 @@ pub fn playback() -> analyzer_playback::Playback {
             codec: FLAC_ID,
             inspect_unit: Some(flac::inspect_unit),
             factory: AudioFactory::Fixed(|| Box::new(FlacDecoder)),
+        },
+        AudioProvider {
+            codec: ALAC_ID,
+            inspect_unit: Some(alac::inspect_unit),
+            factory: AudioFactory::Fixed(|| Box::new(AlacDecoder)),
         },
         AudioProvider {
             inspect_unit: Some(aac::inspect_unit),
