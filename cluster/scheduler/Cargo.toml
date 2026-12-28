@@ -1,0 +1,26 @@
+[package]
+name = "yam-scheduler"
+description = "In-memory node directory and media endpoint selection for the YAMS cluster POC"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+authors.workspace = true
+repository.workspace = true
+
+[dependencies]
+axum.workspace = true
+cluster-types.workspace = true
+percent-encoding.workspace = true
+serde.workspace = true
+stream-types.workspace = true
+thiserror.workspace = true
+tokio = { workspace = true, features = ["sync", "time"] }
+tracing.workspace = true
+uuid = { workspace = true, features = ["serde"] }
+yams-diagnostics = { workspace = true, features = ["macros"] }
+
+[dev-dependencies]
+futures.workspace = true
+serde_json.workspace = true
+tokio = { workspace = true, features = ["macros", "test-util"] }
+tower = { workspace = true, features = ["util"] }

@@ -179,8 +179,17 @@ fn apply_modifier_meta(mods: &mut FieldModifiers, meta: &Meta) -> syn::Result<()
     Ok(())
 }
 
+// Rust wraps fragments forwarded by macro_rules! in invisible groups.
+// Preserve the same literal/path grammar and diagnostics after forwarding.
+fn ungroup(mut expr: &Expr) -> &Expr {
+    while let Expr::Group(group) = expr {
+        expr = &group.expr;
+    }
+    expr
+}
+
 fn extract_str_lit(expr: &Expr) -> syn::Result<String> {
-    if let Expr::Lit(el) = expr
+    if let Expr::Lit(el) = ungroup(expr)
         && let Lit::Str(ls) = &el.lit
     {
         return Ok(ls.value());
@@ -350,8 +359,13 @@ fn to_screaming_snake_case(s: &str) -> String {
 ///     and fields sharing a display name in one definition with explicit `id` values.
 ///   - `#[wire(spec = path::SPEC, syntax = "5.1", semantics = "5.2")]`
 ///   - Fields and roots may declare `clause`, `constraint`, `note` or `values = MyEnum`.
+///     A scalar field may declare a shared measure such as `quantity = PayloadBytes`.
 ///     Use `reference(spec = path::OTHER, clause = "4", role = semantics)`
 ///     for another document. A bare spec cites the complete document.
+///   - Every field requires a nonblank first doc line or `doc = "..."` and
+///     a source. Only syntax and semantics are inherited from the schema.
+///     Keep citations in reference attributes and implementation details
+///     out of standard summaries and notes.
 ///   - Use `local` with a summary for a project-defined grouping or diagnostic.
 ///     Local definitions have no external references. A field with `direct_only`
 ///     declares its own references and omits unrelated container clauses.
@@ -384,6 +398,33 @@ struct ParsedSchema {
     items: Vec<SchemaItem>,
 }
 
+impl ParsedSchema {
+    fn definition_errors(&self, ident: &Ident) -> Vec<Error> {
+        let mut errors = Vec::new();
+        for problem in self
+            .root_metadata
+            .definition_problems(self.root_doc.as_deref(), None)
+        {
+            errors.push(Error::new_spanned(
+                ident,
+                format!("wire schema {ident} {problem}"),
+            ));
+        }
+        for item in &self.items {
+            for problem in item
+                .metadata
+                .definition_problems(item.doc.as_deref(), Some(&self.root_metadata))
+            {
+                errors.push(Error::new_spanned(
+                    &item.rust_ident,
+                    format!("wire field {ident}.{} {problem}", item.key()),
+                ));
+            }
+        }
+        errors
+    }
+}
+
 fn parse_schema(input: &DeriveInput) -> syn::Result<ParsedSchema> {
     let struct_ident = &input.ident;
     let mut root_wire_name = to_snake_case(&struct_ident.to_string());
@@ -413,7 +454,7 @@ fn parse_schema(input: &DeriveInput) -> syn::Result<ParsedSchema> {
                 } else if let Meta::NameValue(nv) = meta
                     && nv.path.is_ident("version")
                 {
-                    let Expr::Lit(expr) = &nv.value else {
+                    let Expr::Lit(expr) = ungroup(&nv.value) else {
                         return Err(Error::new_spanned(
                             meta,
                             "expected a positive integer version",
@@ -540,10 +581,11 @@ fn parse_schema(input: &DeriveInput) -> syn::Result<ParsedSchema> {
     }
 
     items.extend(extra_items);
-    root_metadata.validate(root_doc.as_deref(), true)?;
+    root_metadata.validate(root_doc.as_deref(), None)?;
     let mut keys = std::collections::HashSet::new();
     for item in &items {
-        item.metadata.validate(item.doc.as_deref(), false)?;
+        item.metadata
+            .validate(item.doc.as_deref(), Some(&root_metadata))?;
         if !valid_id(item.key()) {
             return Err(Error::new_spanned(
                 &item.rust_ident,
@@ -575,13 +617,19 @@ fn parse_schema(input: &DeriveInput) -> syn::Result<ParsedSchema> {
 }
 
 fn expand_wire_schema(input: &DeriveInput) -> syn::Result<TokenStream2> {
+    let schema = parse_schema(input)?;
+    let mut errors = schema.definition_errors(&input.ident).into_iter();
+    if let Some(mut error) = errors.next() {
+        error.extend(errors);
+        return Err(error);
+    }
     let ParsedSchema {
         schema_key,
         root_wire_name,
         root_doc,
         root_metadata,
         items,
-    } = parse_schema(input)?;
+    } = schema;
     let struct_ident = &input.ident;
     let vis = &input.vis;
     let companion_ident = format_ident!("__{}WireFields", struct_ident);
@@ -724,11 +772,74 @@ mod tests {
     use super::*;
 
     #[test]
+    fn forwarded_macro_fragments_preserve_definition_checks() {
+        use proc_macro2::{Delimiter, Group};
+
+        let forwarded = |tokens| Group::new(Delimiter::None, tokens);
+        let spec = forwarded(quote!(documents::SPEC));
+        let version = forwarded(quote!(2));
+        let clause = forwarded(quote!("5.2"));
+        let doc = forwarded(quote!("Identifies the record."));
+        let summary = forwarded(quote!(#doc));
+        let input = parse_quote! {
+            #[wire(spec = #spec, version = #version)]
+            #[wire_transient(code, semantics = #clause, doc = #summary)]
+            struct Record;
+        };
+        let schema = parse_schema(&input).unwrap();
+        assert_eq!(schema.schema_key, "record@2");
+        assert_eq!(
+            schema.items[0].doc.as_deref(),
+            Some("Identifies the record.")
+        );
+        expand_wire_schema(&input).unwrap();
+
+        for (bad, expected) in [
+            (
+                forwarded(quote!("This parser stores the code.")),
+                "implementation behavior",
+            ),
+            (forwarded(quote!(" ")), "requires a nonempty summary"),
+            (forwarded(quote!(make_summary())), "expected string literal"),
+        ] {
+            let input = parse_quote! {
+                #[wire(spec = #spec)]
+                #[wire_transient(code, doc = #bad)]
+                struct Record;
+            };
+            let error = expand_wire_schema(&input).unwrap_err();
+            assert!(error.to_string().contains(expected), "{error}");
+        }
+
+        let code = forwarded(quote!(1));
+        let range = forwarded(quote!(2..=5));
+        let status = forwarded(quote!(reserved));
+        let table = parse_quote! {
+            #[inspect(table = "events", spec = #spec, clause = #clause)]
+            enum Event {
+                #[inspect(value = #code)] Start,
+                #[inspect(range = #range, status = #status)] Reserved(u8),
+            }
+        };
+        values::expand_inspect_label(&table).unwrap();
+
+        let text = forwarded(quote!("end"));
+        let table = parse_quote! {
+            #[inspect(table = "tokens", spec = #spec)]
+            enum Token {
+                #[inspect(value = #text)] End,
+            }
+        };
+        values::expand_inspect_label(&table).unwrap();
+    }
+
+    #[test]
     fn citations_must_name_a_document_and_a_supported_role() {
         for (input, message) in [
             (
                 parse_quote!(
-                    #[wire_transient(x, syntax = "1")]
+                    #[wire(local, doc = "Example grouping.")]
+                    #[wire_transient(x, syntax = "1", doc = "Position in the record.")]
                     struct S;
                 ),
                 "requires a field or container spec",
@@ -765,6 +876,70 @@ mod tests {
             let err = expand_wire_schema(&input).unwrap_err();
             assert!(err.to_string().contains(message), "{err}");
         }
+    }
+
+    #[test]
+    fn derived_fields_require_summaries_and_resolvable_sources() {
+        for (input, message) in [
+            (
+                parse_quote!(
+                    struct Unbound;
+                ),
+                "schema Unbound requires a source",
+            ),
+            (
+                parse_quote!(
+                    #[wire(spec = A)]
+                    struct Header {
+                        count: u8,
+                    }
+                ),
+                "Header.count requires a nonempty summary",
+            ),
+            (
+                parse_quote!(
+                    #[wire(spec = A)]
+                    #[wire_transient(flag, doc = "  ")]
+                    struct Header;
+                ),
+                "Header.flag requires a nonempty summary",
+            ),
+            (
+                parse_quote!(
+                    #[wire(spec = A, constraint = "3")]
+                    #[wire_scope(payload, doc = "Payload fields.")]
+                    struct Header;
+                ),
+                "Header.payload requires a direct or inherited source",
+            ),
+            (
+                parse_quote!(
+                    #[wire(local, doc = "Example.")]
+                    #[wire_computed(code, values = T, doc = "Code value.")]
+                    struct Header;
+                ),
+                "Header.code requires a direct or inherited source",
+            ),
+            (
+                parse_quote!(
+                    #[wire(spec = A, variant_scopes)]
+                    enum Payload {
+                        Audio,
+                    }
+                ),
+                "Payload.audio requires a nonempty summary",
+            ),
+        ] {
+            let err = expand_wire_schema(&input).unwrap_err();
+            assert!(err.to_string().contains(message), "{err}");
+        }
+        let valid = parse_quote! {
+            #[wire(spec = A, semantics = "3")]
+            #[wire_transient(flag, doc = "Presence of a length prefix.")]
+            #[wire_computed(size, local, doc = "Measured record length.")]
+            struct Packet { #[wire(skip)] cache: usize }
+        };
+        expand_wire_schema(&valid).unwrap();
     }
 
     #[test]
@@ -839,35 +1014,38 @@ mod tests {
     fn definition_keys_are_unambiguous_across_roles() {
         for input in [
             parse_quote!(
-                #[wire(version = 0)]
+                #[wire(spec = A, version = 0)]
                 struct S;
             ),
             parse_quote!(
-                #[wire(id = "s@1")]
+                #[wire(spec = A, id = "s@1")]
                 struct S;
             ),
             parse_quote!(
-                #[wire(name = "a/b")]
+                #[wire(spec = A, name = "a/b")]
                 struct S;
             ),
             parse_quote!(
-                #[wire_computed(derived, id = "raw")]
+                #[wire(spec = A)]
+                #[wire_computed(derived, id = "raw", doc = "Normalized value.")]
                 struct S {
+                    /// Encoded value.
                     raw: u8,
                 }
             ),
             parse_quote!(
-                #[wire_scope(group)]
-                #[wire_transient(flag, rename = "group")]
+                #[wire(spec = A)]
+                #[wire_scope(group, doc = "Record group.")]
+                #[wire_transient(flag, rename = "group", doc = "Presence of a group.")]
                 struct S;
             ),
         ] {
             assert!(expand_wire_schema(&input).is_err());
         }
         let alias = parse_quote! {
-            #[wire(name = "a/b", id = "header")]
-            #[wire_computed(derived, rename = "raw", id = "normalized")]
-            struct S { raw: u8 }
+            #[wire(name = "a/b", id = "header", spec = A)]
+            #[wire_computed(derived, rename = "raw", id = "normalized", doc = "Normalized value.")]
+            struct S { #[wire(doc = "Encoded value.")] raw: u8 }
         };
         expand_wire_schema(&alias).unwrap();
     }

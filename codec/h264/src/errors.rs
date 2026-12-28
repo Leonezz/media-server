@@ -42,8 +42,6 @@ pub enum H264CodecError {
     InvalidExpGolombCode(String),
     #[error("syntax error: {0}")]
     SyntaxError(String),
-    #[error("unknown video format: {0}")]
-    UnknownVideoFormat(u8),
     #[error("unknown chroma format idc: {0}")]
     UnknownChromaFormatIdc(u8),
     #[error("unknown avc decoder configuration version: {0}")]
@@ -91,7 +89,6 @@ impl Diagnostic for H264CodecError {
             .with_origin(origin),
             Self::InvalidExpGolombCode(_) => reason!("h264.exp_golomb"),
             Self::SyntaxError(_) => reason!("h264.syntax"),
-            Self::UnknownVideoFormat(format) => reason!("h264.video_format", format),
             Self::UnknownChromaFormatIdc(idc) => reason!("h264.chroma_format", idc),
             Self::UnknownAvcDecoderConfigurationVersion(version) => {
                 reason!("h264.config_version", version)

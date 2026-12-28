@@ -17,6 +17,35 @@ use media_core::StreamMetadata;
 
 use crate::{FlvMuxOptions, errors::FlvAdapterResult};
 
+impl FlvMuxOptions {
+    /// A replayed or live script describes the entire publication. Keep
+    /// properties only for tracks that this particular output can carry.
+    pub fn prune_metadata(self, meta: &mut StreamMetadata, audio: bool, video: bool) {
+        if !video
+            || meta
+                .video_codec
+                .is_some_and(|codec| !self.supports_video(codec))
+        {
+            meta.video_codec = None;
+            meta.width = None;
+            meta.height = None;
+            meta.frame_rate = None;
+            meta.video_data_rate = None;
+        }
+        if !audio
+            || meta
+                .audio_codec
+                .is_some_and(|codec| !self.supports_audio(codec))
+        {
+            meta.audio_codec = None;
+            meta.audio_sample_rate = None;
+            meta.audio_sample_size = None;
+            meta.audio_channels = None;
+            meta.audio_data_rate = None;
+        }
+    }
+}
+
 /// Keep the AMF declaration and the actual audio tag on the same signaling path.
 pub(super) fn audio_id(
     codec: AudioCodecCommon,
@@ -161,6 +190,49 @@ mod tests {
 
     use super::*;
     use crate::{errors::FlvAdapterError, media_frame_to_flv_tag_with_options};
+
+    #[test]
+    fn metadata_projection_keeps_only_selected_representable_track_properties() {
+        let mux = FlvMuxOptions::enhanced(false);
+        let source = StreamMetadata {
+            video_codec: Some(VideoCodecCommon::AVC),
+            width: Some(640),
+            height: Some(360),
+            frame_rate: Some(24.0),
+            video_data_rate: Some(800.0),
+            audio_codec: Some(AudioCodecCommon::AAC),
+            audio_sample_rate: Some(48_000),
+            audio_sample_size: Some(16),
+            audio_channels: Some(2),
+            audio_data_rate: Some(128.0),
+            duration: Some(15.0),
+            ..Default::default()
+        };
+        for (audio, video) in [(true, false), (false, true), (true, true)] {
+            let mut meta = source.clone();
+            mux.prune_metadata(&mut meta, audio, video);
+            assert_eq!(meta.duration, source.duration);
+            assert_eq!(meta.video_codec, video.then_some(VideoCodecCommon::AVC));
+            assert_eq!(meta.width, video.then_some(640));
+            assert_eq!(meta.height, video.then_some(360));
+            assert_eq!(meta.frame_rate, video.then_some(24.0));
+            assert_eq!(meta.video_data_rate, video.then_some(800.0));
+            assert_eq!(meta.audio_codec, audio.then_some(AudioCodecCommon::AAC));
+            assert_eq!(meta.audio_sample_rate, audio.then_some(48_000));
+            assert_eq!(meta.audio_sample_size, audio.then_some(16));
+            assert_eq!(meta.audio_channels, audio.then_some(2));
+            assert_eq!(meta.audio_data_rate, audio.then_some(128.0));
+        }
+        let mut audio = source.clone();
+        mux.prune_metadata(&mut audio, true, false);
+        for codec in [VideoCodecCommon::VVC, VideoCodecCommon::AV2] {
+            let mut meta = source.clone();
+            meta.video_codec = Some(codec);
+            mux.prune_metadata(&mut meta, true, true);
+            assert_eq!(meta, audio);
+            assert_eq!(decode_script(encode_script(&meta, mux).unwrap()), audio);
+        }
+    }
 
     #[test]
     fn script_tags_follow_the_negotiated_audio_header_format() {

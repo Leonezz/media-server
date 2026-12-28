@@ -4,8 +4,8 @@ use crate::{
     },
     header::RtpHeader,
 };
+use bytes::{BufMut, BytesMut};
 use codec_h264::nalu::NalUnit;
-use tokio_util::bytes::{BufMut, BytesMut};
 use utils::traits::buffer::GenericFragmentComposer;
 use wire_codec::WireDecode;
 

@@ -1,4 +1,5 @@
-use codec_h26x::annexb::{NalPlacement, find_annexb_nalu_ranges};
+use codec_h26x::annexb::NalPlacement;
+use wire_codec::nalu::find_annexb_nalu_ranges;
 
 use crate::{
     errors::{AnalyzerError, AnalyzerResult},
@@ -186,7 +187,7 @@ pub(super) fn ingest_annexb_observed(
     }
 
     if is_hevc {
-        draft.container_configs.annex_b = Some(Box::new(crate::TrackCapabilities {
+        draft.container_configs.video_track = Some(Box::new(crate::TrackCapabilities {
             discovered: true,
             demux_supported: true,
             indexed,

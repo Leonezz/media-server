@@ -15,6 +15,7 @@ framed = ["dep:tokio-util"]
 xml = ["dep:quick-xml", "yams-diagnostics/macros"]
 
 [dependencies]
+crc32fast = { workspace = true }
 yams-diagnostics = { workspace = true }
 bytes = { workspace = true }
 quick-xml = { workspace = true, optional = true }

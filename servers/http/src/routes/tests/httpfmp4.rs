@@ -61,7 +61,7 @@ async fn failure_after_headers_preserves_the_source_and_logs_only_once() {
         .with_max_level(tracing::Level::WARN)
         .with_writer(logs.writer())
         .finish();
-    let _guard = tracing::subscriber::set_default(subscriber);
+    let _guard = yams_diagnostics::testing::set_default!(subscriber);
     let response = crate::routes::media::live_response(
         "video/mp4",
         "test-session".to_owned(),
@@ -101,6 +101,7 @@ async fn cmaf_ingest_post_and_httpfmp4_pull_roundtrip_with_observability() {
         protocols_info: watch::channel(ServerProtocolsInfo::from_http_port(0)).1,
         moq_cert_hashes_getter: None,
         relays: None,
+        node: None,
         playback: Default::default(),
         stream_center: handle.clone(),
         signaling: None,
@@ -659,7 +660,7 @@ async fn stalled_center_times_out_fmp4_subscribe_with_503_and_respects_shorter_g
         .with_max_level(tracing::Level::WARN)
         .with_writer(logs.writer())
         .finish();
-    let _guard = tracing::subscriber::set_default(subscriber);
+    let _guard = yams_diagnostics::testing::set_default!(subscriber);
 
     let err = HttpFmp4Session::new(HttpFmp4SessionConfig::default(), _center.handle(), auth)
         .into_body_stream()

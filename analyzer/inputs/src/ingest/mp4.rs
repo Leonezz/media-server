@@ -3,6 +3,7 @@
 
 use crate::index::BuiltinSession;
 use yams_diagnostics::ResultExt;
+mod av2;
 mod description;
 mod enhanced;
 mod inventory;
@@ -144,7 +145,6 @@ pub(crate) struct Mp4Records {
     pub(crate) frames: imbl::HashMap<FrameId, Mp4Record>,
     descriptions: imbl::HashMap<TrackId, Arc<[Mp4Description]>>,
     positions: imbl::HashMap<PacketId, Mp4BoxPosition>,
-    pub(crate) issues: crate::SnapshotVec<crate::DiagnosticIssue>,
     // Only configurations are retained. The compressed samples already belong to ByteSource.
     configs: imbl::HashMap<FrameId, Configuration>,
     // Track IDs are local to an initialization segment. Edits remain in
@@ -328,6 +328,9 @@ impl Movie for AnalysisSession {
         if frame.kind != FrameKind::Config {
             return crate::targets::MP4_SAMPLE;
         }
+        if frame.codec == crate::codecs::AV2 {
+            return crate::targets::MP4_AV2_CONFIG;
+        }
         frame
             .sub_units
             .first()
@@ -438,6 +441,7 @@ struct Track {
     config: Option<(u64, FrameId)>,
     gop: u32,
     video: video::Track,
+    av2: Option<Box<av2::State>>,
     presentation: Option<AudioPresentation>,
     seen_audio: bool,
 }
@@ -448,6 +452,7 @@ impl Track {
     // Keep seen_audio: an interruption cannot reapply track priming.
     fn invalidate(&mut self) {
         self.config = None;
+        self.av2 = None;
         self.presentation = None;
         self.video.invalidate();
     }
@@ -458,6 +463,7 @@ impl Track {
             config: None,
             gop: 0,
             video: video::Track::default(),
+            av2: None,
             presentation: None,
             seen_audio: false,
         }
@@ -814,6 +820,16 @@ impl Track {
         record: Mp4Record,
         sample: Captured,
     ) -> FrameId {
+        self.index_record_with_units(draft, record, sample, None)
+    }
+
+    fn index_record_with_units(
+        &mut self,
+        draft: &mut IngestDraft,
+        record: Mp4Record,
+        sample: Captured,
+        parsed: Option<av2::Units<'_>>,
+    ) -> FrameId {
         let Captured {
             raw,
             range,
@@ -853,14 +869,18 @@ impl Track {
             is_error_propagated: false,
             summary: String::new(),
         };
-        index_units(
-            &mut indexed,
-            &mut draft.sub_units,
-            config.and_then(Configuration::transport),
-            &mut self.video,
-            draft.container_configs.video,
-            raw,
-        );
+        if let Some(obus) = parsed {
+            obus.index(&mut indexed, &mut draft.sub_units);
+        } else {
+            index_units(
+                &mut indexed,
+                &mut draft.sub_units,
+                config.and_then(Configuration::transport),
+                &mut self.video,
+                draft.container_configs.video,
+                raw,
+            );
+        }
         if indexed.is_corrupted && indexed.kind == FrameKind::VideoKey {
             indexed.kind = FrameKind::VideoDelta;
         }
@@ -870,6 +890,10 @@ impl Track {
         ) && let Some(info) = &mut track.container_info
         {
             let capabilities = &mut info.capabilities;
+            // stsd may start with an unsupported entry. The first successfully
+            // interpreted media sample establishes the track's usable capabilities.
+            capabilities.demux_supported = true;
+            capabilities.syntax_inspectable = true;
             if !capabilities.indexed || capabilities.reason.is_none() {
                 // Only configurations actually used by media constrain preview.
                 capabilities.reason = match config {
@@ -1240,11 +1264,11 @@ mod tests {
                 HevcChromaFormatIdc::Chroma444,
             ] {
                 sps.chroma_format_idc = format;
-                assert_eq!(hevc(sps), None);
+                assert_eq!(hevc(sps.clone()), None);
             }
         }
         sps.bit_depth_luma = HevcBitDepth::BIT8;
-        assert_eq!(hevc(sps), Some(crate::codecs::hevc_format()));
+        assert_eq!(hevc(sps.clone()), Some(crate::codecs::hevc_format()));
         sps.bit_depth_chroma = HevcBitDepth::BIT8;
         sps.separate_colour_plane_flag = true;
         assert_eq!(hevc(sps), Some(crate::codecs::hevc_format()));

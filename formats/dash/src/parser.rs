@@ -82,7 +82,7 @@ fn decode_mpd_inner<'a, C: TextCursor<'a>>(
             _ if attr.name.starts_with("xmlns:") => {}
             "type" => {
                 mpd_type = Some(
-                    c.try_map_str(Mpd::F.mpd_type, attr.raw, |_| MpdType::parse(&attr.value))
+                    c.try_map_token(Mpd::F.mpd_type, attr.raw, &attr.value, MpdType::parse)
                         .map_err(|e| e.at_byte(c.byte_offset_of(attr.raw)))?,
                 )
             }
@@ -633,9 +633,12 @@ fn decode_adaptation_set_cursor<'a, C: TextCursor<'a>>(
         match attr.name {
             "id" => id = Some(parse_uint_cursor(c, f.id, attr, "AdaptationSet@id")?),
             "contentType" => {
-                content_type = Some(c.try_map_str(f.content_type, attr.raw, |_| {
-                    Ok::<_, DashFormatError>(ContentType::parse(&attr.value))
-                })?);
+                content_type = Some(c.try_map_token(
+                    f.content_type,
+                    attr.raw,
+                    &attr.value,
+                    |token| Ok::<_, DashFormatError>(ContentType::parse(token)),
+                )?);
             }
             "mimeType" => mime_type = Some(record_attribute(c, f.mime_type, attr)?),
             "codecs" => codecs = Some(record_attribute(c, f.codecs, attr)?),

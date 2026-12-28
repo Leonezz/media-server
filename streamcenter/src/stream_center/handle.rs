@@ -1,20 +1,39 @@
-use super::requests::{CenterCommand, Cleanup, CleanupTicket, CommandQuota, acquire};
+use super::arrivals::{MembershipChange, PublicationSelector, Trigger};
+use super::requests::{
+    CenterCommand, Charged, Cleanup, CleanupTicket, CommandQuota, TRACK_SNAPSHOT_BYTES, acquire,
+};
+use media_events::{PublicationInfo, StreamCapacity, SubscriptionInfo, Versioned};
 use std::sync::Arc;
-use stream_types::StreamIdentifier;
-use tokio::sync::{OwnedSemaphorePermit, Semaphore, mpsc, oneshot};
+use stream_types::{MAX_STREAM_SEGMENT_BYTES, PublicationKey, StreamIdentifier, SubscriptionId};
+use tokio::sync::{Semaphore, mpsc, oneshot};
 
 use crate::{
     errors::{StreamCenterError, StreamCenterResult},
     events::{
-        LayerSelectionResult, Publication, PublicationKey, PublishRequest, StreamDescription,
-        SubscribeRequest, Subscription, SubscriptionId,
+        LayerSelectionResult, Publication, PublicationObservation, PublishRequest,
+        StreamDescription, SubscribeRequest, Subscription,
     },
 };
 
 type Reply<T> = oneshot::Sender<StreamCenterResult<T>>;
+pub(super) type StateReply<T> = Reply<Charged<Versioned<T>>>;
 
 #[derive(Debug)]
 pub enum StreamCenterEvent {
+    Publications {
+        result_sender: StateReply<Vec<PublicationInfo>>,
+    },
+    Publication {
+        key: PublicationKey,
+        result_sender: StateReply<PublicationInfo>,
+    },
+    Subscriptions {
+        key: PublicationKey,
+        result_sender: StateReply<Vec<SubscriptionInfo>>,
+    },
+    Capacity {
+        result_sender: Reply<StreamCapacity>,
+    },
     Publish {
         trace: observability::PublicationTrace,
         request: PublishRequest,
@@ -24,10 +43,19 @@ pub enum StreamCenterEvent {
         request: SubscribeRequest,
         result_sender: Reply<Subscription>,
     },
+    ObservePublication {
+        stream_id: StreamIdentifier,
+        result_sender: Reply<Option<PublicationObservation>>,
+    },
+    ObservePublications {
+        selector: PublicationSelector,
+        limit: usize,
+        result_sender: Reply<Charged<Vec<PublicationObservation>>>,
+    },
     Describe {
         stream_id: StreamIdentifier,
         preferred_layer: Option<String>,
-        result_sender: Reply<(StreamDescription, OwnedSemaphorePermit)>,
+        result_sender: Reply<Charged<StreamDescription>>,
     },
     SelectLayer {
         key: PublicationKey,
@@ -47,10 +75,28 @@ pub enum StreamCenterEvent {
 impl StreamCenterEvent {
     pub(super) fn reject(self, error: StreamCenterError) {
         match self {
+            Self::Publications { result_sender, .. } => {
+                let _ = result_sender.send(Err(error));
+            }
+            Self::Publication { result_sender, .. } => {
+                let _ = result_sender.send(Err(error));
+            }
+            Self::Subscriptions { result_sender, .. } => {
+                let _ = result_sender.send(Err(error));
+            }
+            Self::Capacity { result_sender, .. } => {
+                let _ = result_sender.send(Err(error));
+            }
             Self::Publish { result_sender, .. } => {
                 let _ = result_sender.send(Err(error));
             }
             Self::Subscribe { result_sender, .. } => {
+                let _ = result_sender.send(Err(error));
+            }
+            Self::ObservePublication { result_sender, .. } => {
+                let _ = result_sender.send(Err(error));
+            }
+            Self::ObservePublications { result_sender, .. } => {
                 let _ = result_sender.send(Err(error));
             }
             Self::Describe { result_sender, .. } => {
@@ -77,7 +123,7 @@ impl StreamCenterEvent {
                     crate::events::SubscribeCondition::Negotiated(..)
                 ) =>
             {
-                24 * 1024
+                TRACK_SNAPSHOT_BYTES
             }
             _ => 4 * 1024,
         }
@@ -85,8 +131,8 @@ impl StreamCenterEvent {
 
     fn reply_bytes(&self) -> u32 {
         match self {
-            // The source charges the extra description bytes before cloning.
-            Self::Subscribe { .. } | Self::SelectLayer { .. } => 24 * 1024,
+            // Owners charge variable-size descriptions and lists before cloning.
+            Self::Subscribe { .. } | Self::SelectLayer { .. } => TRACK_SNAPSHOT_BYTES,
             _ => 4 * 1024,
         }
     }
@@ -122,6 +168,8 @@ impl StreamCenterEvent {
                     && valid_text(&request.endpoint.session_id)
                     && !matches!(&request.protocol,crate::stream_source::PlayProtocol::Custom(name) if name.len()>256)
             }
+            Self::ObservePublication { stream_id, .. } => valid_id(stream_id),
+            Self::ObservePublications { selector, .. } => selector.bounded(),
             Self::Describe {
                 stream_id,
                 preferred_layer,
@@ -130,7 +178,10 @@ impl StreamCenterEvent {
             Self::SelectLayer {
                 key, target_layer, ..
             } => valid_id(&key.stream_id) && valid_text(target_layer),
-            Self::Validate { key, .. } => valid_id(&key.stream_id),
+            Self::Publications { .. } | Self::Capacity { .. } => true,
+            Self::Publication { key, .. }
+            | Self::Subscriptions { key, .. }
+            | Self::Validate { key, .. } => valid_id(&key.stream_id),
         }
     }
 }
@@ -138,7 +189,7 @@ impl StreamCenterEvent {
 pub(crate) enum Dispatch {
     Registry {
         tx: mpsc::Sender<CenterCommand>,
-        arrivals: super::arrivals::Arrivals,
+        arrivals: Arc<super::arrivals::Arrivals>,
         ordinary: Arc<Semaphore>,
         replies: Arc<Semaphore>,
         command_bytes: Arc<Semaphore>,
@@ -149,9 +200,9 @@ pub(crate) enum Dispatch {
 }
 
 impl Dispatch {
-    pub(super) fn published(&self, id: &StreamIdentifier) {
+    pub(super) fn publication_changed(&self, id: &StreamIdentifier, change: MembershipChange) {
         match self {
-            Self::Registry { arrivals, .. } => arrivals.published(id),
+            Self::Registry { arrivals, .. } => arrivals.notify(id, change),
             #[cfg(feature = "test-support")]
             Self::Proxy(_) => {}
         }
@@ -234,13 +285,53 @@ pub(crate) fn request<T: Send + 'static, F: FnOnce(Reply<T>) -> StreamCenterEven
     })
 }
 
+/// One local selector listener permit. A notification only signals that the
+/// registry should be checked again. It never pins a source or a generation.
+#[must_use = "dropping the listener releases its name and global quota"]
+pub struct PublicationListener {
+    interest: super::arrivals::Interest,
+    tx: mpsc::Sender<CenterCommand>,
+}
+
+impl PublicationListener {
+    /// Move to an arrival-only registration without reserving another global
+    /// slot. Failure preserves the previous registration.
+    pub fn retarget(&mut self, id: &StreamIdentifier) -> StreamCenterResult<()> {
+        self.interest.retarget(Trigger::Arrival(id))
+    }
+
+    /// Watch arrivals and withdrawals under the new selector. Discard previous
+    /// waiters after a successful move, then arm before reading the new set.
+    /// Failure preserves the previous registration and its notification mode.
+    pub fn retarget_selector(&mut self, selector: &PublicationSelector) -> StreamCenterResult<()> {
+        self.interest.retarget(Trigger::Changes(selector))
+    }
+
+    /// Arm before reading the registry. A waiter owns no quota and may be
+    /// replaced without a gap in registration. Keep the listener while waiting.
+    pub fn notified(
+        &self,
+    ) -> impl Future<Output = StreamCenterResult<()>> + Send + 'static + use<> {
+        let mut wake = self.interest.wake.clone();
+        wake.mark_unchanged();
+        let tx = self.tx.clone();
+        async move {
+            tokio::select! {
+                _ = tx.closed() => Err(StreamCenterError::Closed),
+                changed = wake.changed() => changed.map_err(|_| StreamCenterError::Closed),
+            }
+        }
+    }
+}
+
 #[derive(Debug, Clone)]
 pub struct StreamCenterHandle(pub(super) Arc<Dispatch>);
 
 impl StreamCenterHandle {
     /// Validate the local command's identity budget before opening upstream I/O.
     pub fn accepts_identifier(id: &StreamIdentifier) -> bool {
-        id.app().len() <= 1024 && id.stream_name().len() <= 1024
+        id.app().len() <= MAX_STREAM_SEGMENT_BYTES
+            && id.stream_name().len() <= MAX_STREAM_SEGMENT_BYTES
     }
 
     #[tracing::instrument(
@@ -307,7 +398,7 @@ impl StreamCenterHandle {
             #[cfg(feature = "test-support")]
             Dispatch::Proxy(_) => return self.subscribe(request).await.map(Some),
         };
-        let mut interest = arrivals.listen(id)?;
+        let mut interest = arrivals.listen(Trigger::Arrival(id))?;
         loop {
             match self.subscribe(request.clone()).await {
                 Err(StreamCenterError::StreamNotFound(_)) => {}
@@ -325,28 +416,93 @@ impl StreamCenterHandle {
         }
     }
 
-    /// Arm a one-shot, per-name wakeup synchronously, before checking the
-    /// current publication. A wakeup is not a claim: recheck the identity.
-    /// Dropping the future returns the listener slot, even before first poll.
-    pub fn publication_arrival<'a>(
-        &'a self,
-        id: &'a StreamIdentifier,
-    ) -> StreamCenterResult<impl Future<Output = StreamCenterResult<()>> + Send + 'a> {
-        if !Self::accepts_identifier(id) {
-            return Err(StreamCenterError::RequestTooLarge);
-        }
+    /// Reserve a per-name wakeup across repeated observations and updates.
+    /// Dropping the listener returns the slot even if a waiter is still queued.
+    pub fn publication_listener(
+        &self,
+        id: &StreamIdentifier,
+    ) -> StreamCenterResult<PublicationListener> {
+        self.listen(Trigger::Arrival(id))
+    }
+
+    /// Reserve one bounded wakeup for both additions and withdrawals. Changes
+    /// may coalesce. Arm [PublicationListener::notified] before reading the set.
+    pub fn publication_changes(
+        &self,
+        selector: &PublicationSelector,
+    ) -> StreamCenterResult<PublicationListener> {
+        self.listen(Trigger::Changes(selector))
+    }
+
+    fn listen(&self, trigger: Trigger<'_>) -> StreamCenterResult<PublicationListener> {
         let (tx, arrivals) = match self.0.as_ref() {
             Dispatch::Registry { tx, arrivals, .. } => (tx, arrivals),
             #[cfg(feature = "test-support")]
             Dispatch::Proxy(_) => return Err(StreamCenterError::Closed),
         };
-        let mut interest = arrivals.listen(id)?;
-        Ok(async move {
-            tokio::select! {
-                _ = tx.closed() => Err(StreamCenterError::Closed),
-                changed = interest.wake.changed() => changed.map_err(|_| StreamCenterError::Closed),
-            }
+        Ok(PublicationListener {
+            interest: arrivals.listen(trigger)?,
+            tx: tx.clone(),
         })
+    }
+
+    /// Arm a one-shot, per-name wakeup synchronously, before checking the
+    /// current publication. A wakeup is not a claim: recheck the identity.
+    /// Dropping the future returns the listener slot, even before first poll.
+    pub fn publication_arrival(
+        &self,
+        id: &StreamIdentifier,
+    ) -> StreamCenterResult<impl Future<Output = StreamCenterResult<()>> + Send + 'static + use<>>
+    {
+        let listener = self.publication_listener(id)?;
+        let arrival = listener.notified();
+        Ok(async move {
+            let _listener = listener;
+            arrival.await
+        })
+    }
+
+    /// Observe the active generation at the registry's FIFO position without
+    /// subscribing, retaining media or opening a source. A missing or closing
+    /// publication returns None. To wait for a successor without losing a
+    /// racing publication, arm [Self::publication_arrival] before this lookup.
+    pub async fn observe_publication(
+        &self,
+        stream_id: &StreamIdentifier,
+    ) -> StreamCenterResult<Option<PublicationObservation>> {
+        if !Self::accepts_identifier(stream_id) {
+            return Err(StreamCenterError::RequestTooLarge);
+        }
+        request(&self.0, |result_sender| {
+            StreamCenterEvent::ObservePublication {
+                stream_id: stream_id.clone(),
+                result_sender,
+            }
+        })?
+        .await
+    }
+
+    /// Sample the active generations matching a selector at one registry FIFO
+    /// position, in unspecified order. No partial result is returned when more
+    /// than `limit` match. Arm [Self::publication_changes] before the read to
+    /// observe subsequent membership changes, including same-name replacement.
+    pub async fn observe_publications(
+        &self,
+        selector: &PublicationSelector,
+        limit: usize,
+    ) -> StreamCenterResult<Vec<PublicationObservation>> {
+        if !selector.bounded() {
+            return Err(StreamCenterError::RequestTooLarge);
+        }
+        request(&self.0, |result_sender| {
+            StreamCenterEvent::ObservePublications {
+                selector: selector.clone(),
+                limit,
+                result_sender,
+            }
+        })?
+        .await
+        .map(|(observations, _bytes)| observations)
     }
 
     pub async fn describe(

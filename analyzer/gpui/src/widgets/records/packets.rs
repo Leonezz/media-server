@@ -134,6 +134,8 @@ impl RecordList {
                     };
                     let source = if sig.redacted_transcript().is_some() {
                         t!("records_redacted")
+                    } else if sig.redacted_frame().is_some() {
+                        t!("records_redacted_frame")
                     } else if sig.byte_range.is_empty() {
                         t!("metadata_only")
                     } else {

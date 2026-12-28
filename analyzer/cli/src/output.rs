@@ -17,8 +17,16 @@ pub enum Format {
     Ndjson,
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum TextLayout {
+    Compact,
+    Nested,
+}
+
 #[derive(Serialize)]
 pub struct Report {
+    #[serde(skip)]
+    text_layout: TextLayout,
     pub schema: String,
     pub status: &'static str,
     pub source: Value,
@@ -40,6 +48,7 @@ impl Report {
         data: Value,
     ) -> Self {
         Self {
+            text_layout: TextLayout::Compact,
             schema: format!("yams.{command}.v1"),
             status: "ok",
             source: session.map_or(Value::Null, source),
@@ -54,6 +63,15 @@ impl Report {
         self.status = "partial";
         self.coverage["complete"] = false.into();
         self.diagnostics.push(diagnostic);
+    }
+
+    pub fn include_evidence_context(&mut self, session: &AnalysisSession) {
+        self.text_layout = TextLayout::Nested;
+        self.source["snapshot"] = json!(session.snapshot_ref());
+        self.source["analyzer_version"] = env!("CARGO_PKG_VERSION").into();
+        if let Some(boundary) = session.capture {
+            self.source["capture"] = json!(boundary);
+        }
     }
 
     pub fn write(
@@ -116,7 +134,7 @@ impl Report {
                         self.status
                     )?;
                 }
-                print_fields(out, &self.data, 0)?;
+                print_fields(out, &self.data, 0, self.text_layout)?;
                 for diagnostic in &self.diagnostics {
                     writeln!(out, "  ! {diagnostic}")?;
                 }
@@ -130,7 +148,12 @@ impl Report {
     }
 }
 
-fn print_fields(out: &mut impl Write, value: &Value, indent: usize) -> std::io::Result<()> {
+fn print_fields(
+    out: &mut impl Write,
+    value: &Value,
+    indent: usize,
+    layout: TextLayout,
+) -> std::io::Result<()> {
     match value {
         Value::Object(fields) => {
             for (key, value) in fields {
@@ -138,18 +161,25 @@ fn print_fields(out: &mut impl Write, value: &Value, indent: usize) -> std::io::
                     continue;
                 }
                 write!(out, "{:indent$}{key}", "")?;
-                if value.is_object() || value.is_array() {
+                let scalar_list = layout == TextLayout::Nested
+                    && value
+                        .as_array()
+                        .is_some_and(|items| items.iter().all(|v| !v.is_object() && !v.is_array()));
+                if !scalar_list && (value.is_object() || value.is_array()) {
                     writeln!(out)?;
-                    print_fields(out, value, indent + 2)?;
+                    print_fields(out, value, indent + 2, layout)?;
                 } else {
                     writeln!(out, "  {value}")?;
                 }
             }
         }
         Value::Array(rows) => {
-            for row in rows {
+            for (index, row) in rows.iter().enumerate() {
                 write!(out, "{:indent$}", "")?;
-                if let Some(fields) = row.as_object() {
+                if layout == TextLayout::Nested && (row.is_object() || row.is_array()) {
+                    writeln!(out, "[{index}]")?;
+                    print_fields(out, row, indent + 2, layout)?;
+                } else if let Some(fields) = row.as_object() {
                     for (key, value) in fields.iter().filter(|(_, v)| !v.is_null()) {
                         write!(out, "{key}={value}  ")?;
                     }

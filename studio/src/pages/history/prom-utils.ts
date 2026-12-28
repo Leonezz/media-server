@@ -1,3 +1,32 @@
+import { monitoringBaseUrl } from '../../core/url-safety.ts';
+
+export type PrometheusDeployment = 'compose' | 'native';
+
+export function prometheusScrapeConfig(
+  httpBaseUrl: string,
+  deployment: PrometheusDeployment,
+): string | null {
+  const base = monitoringBaseUrl(httpBaseUrl);
+  if (!base) return null;
+  const endpoint = new URL(base + '/metrics');
+  // The bundled Compose service maps this name to the host gateway.
+  const loopback = /^(?:localhost\.?|127(?:\.\d+){3}|\[::1\])$/.test(endpoint.hostname);
+  if (deployment === 'compose' && loopback) endpoint.hostname = 'host.docker.internal';
+  return `global:
+  scrape_interval: 5s
+  evaluation_interval: 5s
+
+scrape_configs:
+  - job_name: "yam_server"
+    scheme: ${endpoint.protocol.slice(0, -1)}
+    metrics_path: ${JSON.stringify(endpoint.pathname)}
+    static_configs:
+      - targets: [${JSON.stringify(endpoint.host)}]
+        labels:
+          service: "yam_server"
+          env: "local"`;
+}
+
 export interface ParsedSample {
   labels: string;
   value: number;

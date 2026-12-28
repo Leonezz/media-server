@@ -103,6 +103,7 @@ enum DeliveryPolicy {
 4. 回放不占实时队列容量，引用仍计入预算并在读完、取消或失败后释放。完整回放无法兑现时返回 `ReplayTooLarge`，不留下注册。回放期间实时积压超限时，Ordered 明确报错，允许追帧的 Live 可放弃剩余历史并从有效边界恢复，记录跳过范围。
 5. 源与接收端共享本次订阅的交付状态。Live 裁剪时同步标记旧游标失效，发布新的恢复位置并唤醒读端。每次提交回放帧前核对该标记，检查和取帧与裁剪操作串行化。失效时释放剩余引用，转到恢复位置或报告异常。已经交给下游的帧不撤回，正常 EOF 不使游标失效。
 6. 回放淘汰与活跃解码状态分离。纯音频按自身媒体时间、帧数和字节滚动淘汰。缓存中的历史关键帧被移除不能打断正在正常播放的订阅。
+7. VVC 画面可以引用早先访问单元末尾的参数集（suffix APS）。仅更新 APS 时保留已有 GOP，回放按画面当时的配置交付。若起始画面引用的参数已被淘汰，Ordered 在登记前返回 `MissingVideoDependency`，Live 从仍可独立解码的 GOP 开始，或等待新的随机访问点。保留的参数集计入字节预算，切层和基础配置变更时重建依赖状态。
 
 源向每位订阅者执行同步 `offer`，区分已接受、恢复中、接收端关闭和过载终止。源绝不等待某一位订阅者释放空间。Ordered 可使用有界通道，Live 需要支持整体裁剪的有界队列和读端唤醒。队列访问只做有限的数据操作，禁止在锁内执行协议代码、回调或异步等待。关闭、注册唤醒和检查队列之间不能丢失通知。
 
@@ -138,7 +139,7 @@ stateDiagram-v2
 | --- | --- |
 | [RTMP 发布](../../servers/rtmp/src/session/binding.rs) 与 [会话](../../servers/rtmp/src/session.rs) | 等待容量时暂停继续积累媒体，仍响应取消、超时和写入。按帧数、字节和写水位限制每轮工作，正常结束限时刷新 |
 | [RTSP](../../servers/rtsp/src/session.rs) | TCP 交织媒体与控制共用连接，受控读取并限制暂存。UDP 无法反压发送者，超限按媒体策略处理。保留 RTP/RTCP 与逐轨语义 |
-| [WHIP / WHEP](../../servers/webrtc/src/session.rs) | 初始 Opus 配置和后续帧都必须处理投递结果。实时入口保护配置和恢复点。移除重复追帧，保留 [WebRTC 写队列](../../proto/webrtc/src/transport/outbound.rs) 的控制容量和截止时间 |
+| [WHIP / WHEP](../../servers/webrtc/src/session.rs) | 初始 Opus 配置和后续帧都必须处理投递结果。实时入口保护配置和恢复点。移除重复追帧，保留 [WebRTC 写队列](../../transport/webrtc/src/outbound.rs) 的控制容量和截止时间 |
 | [MoQ 发布](../../servers/moq/src/session/ingest.rs) 与 [播放](../../servers/moq/src/session/egress.rs) | 等待媒体容量不能停掉 QUIC 驱动，发布关闭结束对应绑定。保留 Track、Group、别名、FETCH、FIN 与 Reset。会话路由区分过载和关闭 |
 | [HTTP-FLV](../../servers/http/src/sessions/httpflv/session.rs) | 继续由 Body 按需轮询并拥有订阅。限制每轮工作。首个有效媒体和最老未刷新数据的期限都应唤醒[封装输出](../../servers/http/src/sessions/httpflv/engine.rs)。封装错误通过 Body 报告，正常 EOF 刷新尾部 |
 

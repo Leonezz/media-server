@@ -1,4 +1,4 @@
-use wire_codec::{ByteCursor, StructSchema, WireInspectWith, WireSchema};
+use wire_codec::{ByteCursor, LengthPrefix, StructSchema, WireInspectWith, WireSchema};
 
 use crate::{errors::H264CodecError, nalu::NalUnit, nalu_type::NALUType, slice::AvcParameterSets};
 
@@ -11,6 +11,7 @@ use crate::{errors::H264CodecError, nalu::NalUnit, nalu_type::NALUType, slice::A
 )]
 #[wire_transient(
     nalu_length,
+    quantity = PayloadBytes,
     unit = "bytes",
     doc = "Sample NAL unit length. The active AVC configuration selects the prefix width.",
     semantics = "5.3.3.1"
@@ -53,22 +54,22 @@ impl AvccNaluStream {
     ) -> Result<Self, H264CodecError> {
         let mut local = None;
         let f = &Self::F;
-        if !matches!(length_size, 1 | 2 | 4) {
-            return Err(wire_codec::WireCodecError::InvalidData(
-                "invalid AVC NAL length field width",
-            )
-            .into());
-        }
+        let prefix = match length_size {
+            1 => LengthPrefix::U8,
+            2 => LengthPrefix::U16Be,
+            4 => LengthPrefix::U32Be,
+            _ => {
+                return Err(wire_codec::WireCodecError::InvalidData(
+                    "invalid AVC NAL length field width",
+                )
+                .into());
+            }
+        };
         let mut nalus = Vec::new();
         let mut idx = 0u32;
         while c.has_remaining() {
             let nalu = c.scope_indexed(f.entry, idx, |ec| {
-                let len = match length_size {
-                    1 => usize::from(ec.u8(f.nalu_length)?),
-                    2 => usize::from(ec.u16_be(f.nalu_length)?),
-                    _ => ec.u32_be(f.nalu_length)? as usize,
-                };
-                ec.sub_bytes(f.nalu, len, |nc| {
+                ec.length_prefixed(f.nalu_length, prefix, f.nalu, |nc| {
                     NalUnit::read_nalu(nc, local.as_ref().or(sets))
                 })
             })?;
@@ -86,8 +87,10 @@ impl AvccNaluStream {
 
 #[cfg(test)]
 mod tests {
-    use tokio_util::bytes::Bytes;
-    use wire_codec::WireInspectWith;
+    use bytes::Bytes;
+    use wire_codec::{
+        BitCoding, BitHit, BitPos, NodeStatus, PayloadProgress, SyntaxValue, WireInspectWith,
+    };
 
     use super::*;
 
@@ -104,6 +107,12 @@ mod tests {
             assert_eq!(report.parsed.unwrap().nalus.len(), 1);
             let prefix = report.tree.find_by_path("entry[0].nalu_length").unwrap();
             assert_eq!(prefix.span.byte_range(), 0..usize::from(width));
+            let bound = report.tree.length_bound(prefix.id).unwrap();
+            assert_eq!(
+                bound.payload,
+                report.tree.find_by_path("entry[0].nalu").unwrap().id
+            );
+            assert_eq!(bound.progress, PayloadProgress::Consumed(2));
             let config = crate::avc_decoder_configuration_record::AvcDecoderConfigurationRecord::F
                 .nalu_length
                 .descriptor();
@@ -122,15 +131,41 @@ mod tests {
         let raw = Bytes::from_static(&[0, 2, 0x09, 0xf0, 0]);
         let report = AvccNaluStream::inspect_bytes_with(raw, 2);
         assert!(report.parsed.is_err());
+        let tree = report.tree;
+        assert_eq!(tree.length_bounds.len(), 1);
+        let first = tree.find_by_path("entry[0].nalu").unwrap();
+        assert_eq!(first.status, NodeStatus::Ok);
         assert_eq!(
-            report
-                .tree
-                .find_by_path("entry[1].nalu_length")
-                .unwrap()
-                .span
-                .byte_range(),
-            4..5
+            tree.length_bound(first.id).unwrap().progress,
+            PayloadProgress::Consumed(2)
         );
+        let second = tree.find_by_path("entry[1].nalu_length").unwrap();
+        assert_eq!(second.span.byte_range(), 4..5);
+        assert_eq!(second.coding, BitCoding::BytesBe(2));
+        assert_eq!(second.status, NodeStatus::Truncated);
+        assert!(tree.length_bound(second.id).is_none());
+        assert!(tree.find_by_path("entry[1].nalu").is_none());
+    }
+
+    #[test]
+    fn truncated_payload_links_the_actual_short_range_to_its_declaration() {
+        let raw = Bytes::from_static(&[0, 0x40, 0x65, 1, 2, 3]);
+        let report = AvccNaluStream::inspect_bytes_with(raw, 2);
+        assert!(report.parsed.is_err());
+        let tree = report.tree;
+        let payload = tree.find_by_path("entry[0].nalu").unwrap();
+        assert_eq!(payload.status, NodeStatus::Truncated);
+        assert_eq!(payload.span.byte_range(), 2..6);
+        let bound = tree.length_bound(payload.id).unwrap();
+        assert_eq!(bound.progress, PayloadProgress::ShortBy(60));
+        let prefix = tree.get(bound.prefix).unwrap();
+        assert_eq!(prefix.status, NodeStatus::Ok);
+        assert_eq!(prefix.value, SyntaxValue::UInt(64));
+        assert_eq!(
+            tree.node_at_bit(BitPos::from_byte(1)),
+            BitHit::Node(prefix.id)
+        );
+        assert_eq!(tree.diagnostics[0].node_id, payload.id);
     }
 
     #[test]

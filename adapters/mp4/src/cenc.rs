@@ -20,6 +20,7 @@ use mp4_formats::{
     header::{FullBoxHeader, encode_box},
 };
 use rand::RngCore;
+use zeroize::Zeroize;
 
 use crate::errors::{Mp4AdapterError, Mp4AdapterResult};
 
@@ -90,12 +91,7 @@ impl CencKey {
 
 impl Drop for CencKey {
     fn drop(&mut self) {
-        for b in &mut self.key {
-            // SAFETY: volatile write keeps the zeroing from being optimized away on drop.
-            unsafe {
-                std::ptr::write_volatile(b, 0);
-            }
-        }
+        self.key.zeroize();
     }
 }
 

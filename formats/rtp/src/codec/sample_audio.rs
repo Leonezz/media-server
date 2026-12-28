@@ -6,7 +6,7 @@
 
 #[cfg(feature = "codecs")]
 mod codec {
-    use tokio_util::bytes::Bytes;
+    use bytes::Bytes;
     use utils::random::{random_u16, random_u32};
 
     use crate::{
@@ -251,7 +251,7 @@ mod tests {
     use crate::packet::packetizer::{
         RtpPacketizerAudioItem, RtpPacketizerItem, RtpTrivialPacketPacketizer,
     };
-    use tokio_util::bytes::Bytes;
+    use bytes::Bytes;
 
     #[test]
     fn sample_audio_packetizer_advances_timestamp_linearly_and_randomizes_origin() {

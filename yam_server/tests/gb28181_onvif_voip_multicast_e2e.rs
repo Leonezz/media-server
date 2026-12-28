@@ -200,7 +200,9 @@ async fn run_gb28181_scenario(transport: GbMediaTransport, use_tcp_sip: bool) {
         preferred_media_transport: transport,
         ..Default::default()
     };
+    let hub = observability::ObservabilityHub::with_defaults();
     let gb = Gb28181Server::new(gb_cfg, tx.clone(), auth)
+        .with_observability(hub.clone())
         .prepare()
         .await
         .unwrap();
@@ -252,10 +254,7 @@ async fn run_gb28181_scenario(transport: GbMediaTransport, use_tcp_sip: bool) {
     .expect("GB/T 28181 stream should become live");
 
     // Verify PTZ command flows end-to-end.
-    let expected_ptz = GbPtzCommand {
-        address: 1,
-        action: GbPtzAction::PanRight { speed: 16 },
-    };
+    let expected_ptz = GbPtzCommand::try_new(1, GbPtzAction::PanRight { speed: 16 }).unwrap();
     ctrl.send_ptz(device_id.clone(), channel_id.clone(), expected_ptz)
         .await
         .unwrap();
@@ -277,7 +276,29 @@ async fn run_gb28181_scenario(transport: GbMediaTransport, use_tcp_sip: bool) {
     })
     .await
     .unwrap();
+    let rows = hub.list_nodes(Some("gb28181_session"), false);
+    assert_eq!(rows.len(), 1);
+    let node = &rows[0];
+    assert_eq!(node.snapshot["stream_id"], stream_id.to_string());
+    assert_eq!(
+        node.snapshot["publication_id"],
+        sub.publication().id.to_string()
+    );
+    assert_eq!(node.snapshot["established"], true);
+    assert_eq!(node.snapshot["role"], "publish");
+    assert!(!node.meta.key.is_empty());
+    let detail = hub
+        .get_node(Some("gb28181_session"), &node.meta.key, false)
+        .unwrap();
+    assert!(
+        detail
+            .recent_events
+            .iter()
+            .any(|event| event.kind == "gb28181.dialog_established")
+    );
+    assert!(!node.snapshot.to_string().contains("gb-secret"));
     assert!(got_video);
+    let first_publication = sub.publication().clone();
     sub.close().await.unwrap();
 
     // Pull via RTSP, HTTP-fMP4, HLS/CMAF, and WHEP.
@@ -353,7 +374,36 @@ async fn run_gb28181_scenario(transport: GbMediaTransport, use_tcp_sip: bool) {
         .invite_live(device_id, channel_id, Some(transport))
         .await
         .unwrap();
+    let mut renewed = tx
+        .subscribe(stream_center::events::SubscribeRequest::current(
+            stream_center::stream_source::PlayProtocol::RTSP,
+            stream_id,
+            stream_types::PlaybackOptions::default(),
+        ))
+        .await
+        .unwrap();
+    assert_ne!(renewed.publication(), &first_publication);
+    tokio::time::timeout(Duration::from_secs(5), async {
+        while let Some(frame) = renewed.recv().await.unwrap() {
+            if frame.is_video_key_frame() {
+                return;
+            }
+        }
+        panic!("replacement publication closed before delivering a keyframe");
+    })
+    .await
+    .expect("the re-invited device must keep sending video");
+    renewed.close().await.unwrap();
     ctrl.stop_live(re_info.call_id).await.unwrap();
+    let archived = hub
+        .get_node(Some("gb28181_session"), &node.meta.key, true)
+        .unwrap();
+    assert_eq!(archived.meta.instance_id, node.meta.instance_id);
+    assert_eq!(archived.snapshot["established"], true);
+    assert!(matches!(
+        archived.lifecycle,
+        observability::NodeLifecycle::Closed { .. }
+    ));
 
     sender_stop.cancel();
     dev_stop.cancel();
@@ -462,7 +512,25 @@ async fn voip_g711_g722_and_rfc4733_dtmf_rtsp_and_webrtc_e2e() {
                 tokio::time::sleep(Duration::from_millis(10)).await;
             }
         });
-        tokio::time::sleep(Duration::from_millis(150)).await;
+        // ANNOUNCE can register a publisher before its audio configuration
+        // reaches the source. DESCRIBE needs the same confirmed track as PLAY.
+        let stream = StreamIdentifier::new("voip".to_owned(), name.to_owned()).unwrap();
+        tokio::time::timeout(Duration::from_secs(4), async {
+            loop {
+                match tx.describe(&stream).await {
+                    Ok(desc) if desc.has_audio && desc.audio_config.is_some() => break,
+                    Ok(_) | Err(stream_center::errors::StreamCenterError::StreamNotFound(_)) => {}
+                    Err(error) => panic!("describing {name} failed: {error}"),
+                }
+                assert!(
+                    !push_task.is_finished(),
+                    "RTSP push ended before {name} was ready"
+                );
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .unwrap_or_else(|_| panic!("RTSP audio configuration not ready for {name}"));
 
         let (mut rsink, mut rrx) = frame_channel(16);
         let rurl = rtsp_url.clone();
@@ -1331,9 +1399,10 @@ async fn onvif_ws_discovery_soap_ws_security_ssrf_guard_ptz_and_rtsp_pull() {
     assert_eq!(*ptz_calls.lock().unwrap(), vec!["ContinuousMove", "Stop"]);
 
     let (mut sink, mut rx) = frame_channel(16);
-    let rtsp_client = client.build_rtsp_client(RtspClientConfig::default());
     let pull = tokio::spawn(async move {
-        let _ = rtsp_client.pull(rtsp_uri.as_str(), &mut sink, None).await;
+        let _ = client
+            .pull_rtsp(&rtsp_uri, RtspClientConfig::default(), &mut sink, None)
+            .await;
     });
     let frame = tokio::time::timeout(Duration::from_secs(5), rx.recv())
         .await

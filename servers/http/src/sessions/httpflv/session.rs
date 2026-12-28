@@ -16,7 +16,7 @@ use tokio_util::bytes::Bytes;
 use uuid::Uuid;
 use yams_diagnostics::{ContextError, frame, reason};
 
-use server_utils::playback::{LiveSubscription, Playback};
+use server_utils::playback::{FLV_COMPANION_WAIT, LiveSubscription, Playback};
 use server_utils::{
     auth::{AuthProtocol, AuthorizedRequest, Grant, PlayIntent},
     params::FlvMode,
@@ -32,7 +32,7 @@ use crate::sessions::{
 };
 
 use super::{
-    engine::{FlvStreamMuxConfig, FlvStreamMuxEngine, supports_audio, supports_video},
+    engine::{FlvStreamMuxConfig, FlvStreamMuxEngine, mux_options},
     errors::{HttpFlvSessionError, HttpFlvSessionResult},
     obs::HttpFlvSessionObs,
 };
@@ -143,9 +143,10 @@ impl HttpFlvSession {
             }
         };
         let mode = self.config.mode;
+        let mux = mux_options(mode);
         let mut probe = CodecLookahead::new(&subscription, &options);
         if probe.want_video
-            && probe.video.is_none_or(|codec| supports_video(mode, codec))
+            && probe.video.is_none_or(|codec| mux.supports_video(codec))
             && let Err(error) = subscription.request_keyframe()
         {
             yams_diagnostics::log_failure!(
@@ -157,8 +158,15 @@ impl HttpFlvSession {
                 subscription_id = tracing::field::display(subscription.id())
             );
         }
-        if mode == FlvMode::Standard {
-            let deadline = tokio::time::Instant::now() + Duration::from_millis(150);
+        // An unknown companion is not evidence that we can fall back to
+        // audio. Give it the same bounded discovery window as standard FLV.
+        let awaiting_fallback = probe.want_video
+            && probe.video.is_some_and(|codec| !mux.supports_video(codec))
+            && probe.want_audio
+            && probe.audio.is_none()
+            && options.preferred_layer().is_none();
+        if mode == FlvMode::Standard || awaiting_fallback {
+            let deadline = tokio::time::Instant::now() + FLV_COMPANION_WAIT;
             match probe
                 .complete(&mut subscription, Some(deadline), &mut expiry)
                 .await
@@ -184,27 +192,29 @@ impl HttpFlvSession {
         }
         // Enhanced FLV can start on a quiet stream before the first headers.
         let allow_unknown = mode != FlvMode::Standard;
-        let has_audio = probe.want_audio
-            && probe
-                .audio
-                .map_or(allow_unknown, |codec| supports_audio(mode, codec));
         let has_video = probe.want_video
             && probe
                 .video
-                .map_or(allow_unknown, |codec| supports_video(mode, codec));
+                .map_or(allow_unknown, |codec| mux.supports_video(codec));
+        let has_audio = probe.want_audio
+            && probe
+                .audio
+                .map_or(allow_unknown && (!probe.want_video || has_video), |codec| {
+                    mux.supports_audio(codec)
+                });
         if probe.want_audio && probe.audio.is_some() && !has_audio {
             self.obs.close("unsupported_audio_codec");
             return Err(HttpFlvSessionError::NoCompatibleTracks);
         }
         let pending = probe.pending;
-        if options.negotiate(has_audio, has_video).is_err() {
+        let Ok(selected) = options.negotiate(has_audio, has_video) else {
             self.obs.close("no_compatible_tracks");
             return Err(HttpFlvSessionError::NoCompatibleTracks);
-        }
+        };
         let plan = FlvStreamMuxConfig {
             chunk_size: self.config.chunk_size as usize,
-            has_video,
-            has_audio,
+            playback: selected.options(),
+            known_audio: probe.audio.is_some(),
             mode: self.config.mode,
         };
         let engine = match FlvStreamMuxEngine::new(plan) {
@@ -214,12 +224,13 @@ impl HttpFlvSession {
                 return Err(err);
             }
         };
+        subscription.restrict_tracks(has_audio, has_video);
         self.obs.on_connected(
             subscription.publication(),
             subscription.id(),
-            plan.has_video,
-            plan.has_audio,
-            plan.mode == FlvMode::EnhancedModex,
+            has_video,
+            has_audio,
+            mode == FlvMode::EnhancedModex,
         );
 
         Ok(HttpFlvBodyStream {
@@ -229,6 +240,7 @@ impl HttpFlvSession {
                 shutdown: None,
             },
             flush_due: None,
+            fallback_due: None,
             engine,
             pending,
             subscription: Some(subscription),
@@ -241,6 +253,7 @@ pub struct HttpFlvBodyStream {
     pub(crate) lifetime: crate::sessions::PlaybackLifetime,
     expiry: crate::sessions::GrantDeadline,
     flush_due: Option<Pin<Box<tokio::time::Sleep>>>,
+    fallback_due: Option<Pin<Box<tokio::time::Sleep>>>,
     engine: FlvStreamMuxEngine,
     subscription: Option<LiveSubscription>,
     pending: VecDeque<MediaFrame>,
@@ -269,7 +282,15 @@ impl Stream for HttpFlvBodyStream {
         };
 
         for _ in 0..32 {
-            if let Some(timer) = &mut this.flush_due
+            if let Some(until) = this.engine.audio_deadline() {
+                let timer = this
+                    .fallback_due
+                    .get_or_insert_with(|| Box::pin(tokio::time::sleep_until(until.into())));
+                if timer.as_mut().poll(cx).is_ready() {
+                    this.teardown("no_compatible_tracks");
+                    return Poll::Ready(Some(Err(HttpFlvSessionError::NoCompatibleTracks)));
+                }
+            } else if let Some(timer) = &mut this.flush_due
                 && timer.as_mut().poll(cx).is_ready()
             {
                 this.flush_due = None;
@@ -284,7 +305,12 @@ impl Stream for HttpFlvBodyStream {
             match next {
                 Poll::Pending => return Poll::Pending,
                 Poll::Ready(Ok(Some(frame))) => {
-                    match this.engine.push_frame(frame, &mut this.obs, Instant::now()) {
+                    let now = tokio::time::Instant::now().into_std();
+                    let chunk = this.engine.push_frame(frame, &mut this.obs, now);
+                    if this.engine.audio_deadline().is_none() {
+                        this.fallback_due = None;
+                    }
+                    match chunk {
                         Ok(Some(chunk)) => {
                             this.flush_due = None;
                             return Poll::Ready(Some(Ok(chunk)));
@@ -504,6 +530,204 @@ mod tests {
         assert_eq!(&chunk[..3], b"FLV");
         assert!(chunk.len() > 13);
         publisher.close().await.unwrap();
+        task.abort();
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn incompatible_video_needs_real_audio_before_committing_an_audio_only_header() {
+        use codec_common::FrameType;
+        use codec_common::audio::{AudioCodecCommon, AudioFrameInfo};
+
+        let mut center = StreamCenter::new();
+        let handle = center.handle();
+        let task = tokio::spawn(async move { center.run().await.unwrap() });
+        for codec in [VideoCodecCommon::VVC, VideoCodecCommon::AV2] {
+            let id = StreamIdentifier::new("live".into(), "mixed".into()).unwrap();
+            let mut request = PublishRequest::new(PublishProtocol::RTSP, id.clone());
+            request.track_ids.announced_video_codec = Some(codec);
+            let publisher = handle.publish(request).await.unwrap();
+            let source = handle.describe(&id).await.unwrap();
+            assert!(source.has_audio);
+            assert_eq!(source.snapshot.audio, stream_types::TrackState::Unknown);
+            for query in [None, Some("flv=enhanced-modex"), Some("tracks=video")] {
+                let Err(error) = session(&handle, &id, query).into_body_stream().await else {
+                    panic!("accepted {codec:?} without a fallback");
+                };
+                assert_eq!(
+                    crate::errors::HttpServerError::from(error).status(),
+                    axum::http::StatusCode::NOT_ACCEPTABLE,
+                );
+                assert_eq!(handle.describe(&id).await.unwrap().subscriber_count, 0);
+            }
+
+            // A request which did not select video can start while audio
+            // is unknown. Auto can discover the companion during lookahead.
+            let audio_only = session(&handle, &id, Some("tracks=audio"))
+                .into_body_stream()
+                .await
+                .unwrap();
+            let config = AudioConfig::from(AudioSpecificConfig::parse(&[0x12, 0x08]).unwrap());
+            let format = config.audio_format().unwrap();
+            let (early, ()) = tokio::join!(session(&handle, &id, None).into_body_stream(), async {
+                tokio::time::sleep(Duration::from_millis(20)).await;
+                assert_eq!(handle.describe(&id).await.unwrap().subscriber_count, 2);
+                publisher
+                    .send(MediaFrame::audio_config(0, config).unwrap())
+                    .await
+                    .unwrap();
+            },);
+            let known = session(&handle, &id, None)
+                .into_body_stream()
+                .await
+                .unwrap();
+            assert!(matches!(
+                session(&handle, &id, Some("tracks=video"))
+                    .into_body_stream()
+                    .await,
+                Err(HttpFlvSessionError::NoCompatibleTracks)
+            ));
+            publisher
+                .send(MediaFrame::Audio {
+                    frame_info: AudioFrameInfo::new(
+                        AudioCodecCommon::AAC,
+                        FrameType::CodedFrames,
+                        format.sample_rate,
+                        format.sample_format,
+                        format.channels,
+                        0,
+                    ),
+                    payload: Bytes::from_static(b"\x21\x10"),
+                })
+                .await
+                .unwrap();
+            publisher.close().await.unwrap();
+            for mut body in [audio_only, early.unwrap(), known] {
+                let mut bytes = tokio_util::bytes::BytesMut::new();
+                while let Some(chunk) = body.next().await {
+                    bytes.extend_from_slice(&chunk.unwrap());
+                }
+                let header = FLVHeader::decode_exact(&bytes[..FLVHeader::LEN]).unwrap();
+                assert!(header.has_audio() && !header.has_video());
+                let mut tags = bytes.freeze().slice(FLVHeader::LEN + 4..);
+                let mut demux = flv_adapter::FlvDemuxState::default();
+                let mut frames = Vec::new();
+                while !tags.is_empty() {
+                    let (tag, rest) = FLVTag::decode_prefix(tags).unwrap();
+                    assert_eq!(tag.tag_header.tag_type, FLVTagType::Audio);
+                    frames.extend(flv_adapter::flv_tag_to_media_frames(tag, &mut demux).unwrap());
+                    tags = rest.slice(4..);
+                }
+                assert!(matches!(frames.as_slice(),
+                    [MediaFrame::AudioConfig { .. }, MediaFrame::Audio { payload, .. }]
+                    if payload.as_ref() == b"\x21\x10"));
+            }
+        }
+        task.abort();
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn late_incompatible_video_ends_a_required_track_instead_of_flushing_only_a_header() {
+        use codec_common::{
+            FrameType, MediaFrameTimestamp,
+            video::{VideoFrameInfo, VideoFrameUnit, reader::parse_to_nal_units},
+        };
+        let mut center = StreamCenter::new();
+        let handle = center.handle();
+        let task = tokio::spawn(async move { center.run().await.unwrap() });
+        let vtm = include_bytes!("../../../../../analyzer/inputs/tests/vtm.vvc");
+        let ivf = include_bytes!("../../../../../analyzer/inputs/tests/svt-av2.ivf");
+        for (codec, bytes) in [
+            (VideoCodecCommon::VVC, &vtm[..364]),
+            (VideoCodecCommon::AV2, &ivf[44..286]),
+        ] {
+            let id = StreamIdentifier::new("live".into(), "late".into()).unwrap();
+            let publisher = handle
+                .publish(PublishRequest::new(PublishProtocol::RTSP, id.clone()))
+                .await
+                .unwrap();
+            let mut body = session(&handle, &id, Some("tracks=video"))
+                .into_body_stream()
+                .await
+                .unwrap();
+            let auto = || session(&handle, &id, None).into_body_stream();
+            let mut at_eof = auto().await.unwrap();
+            let payload = parse_to_nal_units(bytes, codec, None).unwrap();
+            let config = match &payload {
+                VideoFrameUnit::Vvc { unit } => VideoConfig::from(unit.config().clone()),
+                VideoFrameUnit::Av2 { unit } => VideoConfig::from(unit.config().unwrap().clone()),
+                _ => unreachable!(),
+            };
+            publisher
+                .send(MediaFrame::Video {
+                    frame_info: VideoFrameInfo::new(
+                        codec,
+                        FrameType::KeyFrame,
+                        MediaFrameTimestamp::with_timestamp_ms(0),
+                    ),
+                    payload,
+                })
+                .await
+                .unwrap();
+            publisher.close().await.unwrap();
+            for body in [&mut body, &mut at_eof] {
+                assert!(matches!(
+                    body.next().await,
+                    Some(Err(HttpFlvSessionError::NoCompatibleTracks))
+                ));
+                assert!(body.next().await.is_none());
+            }
+
+            // Start quiet again. A late decoder without any companion must
+            // time out even if the publisher stays open and sends no samples.
+            let publisher = handle
+                .publish(PublishRequest::new(PublishProtocol::RTSP, id.clone()))
+                .await
+                .unwrap();
+            let mut silent = auto().await.unwrap();
+            let mut late = auto().await.unwrap();
+            let queued = auto().await.unwrap();
+            let video = MediaFrame::VideoConfig {
+                timestamp_nano: 0,
+                config: Box::new(config),
+                layer_id: None,
+            };
+            publisher.send(video.clone()).await.unwrap();
+            let start = tokio::time::Instant::now();
+            let (result, ()) = tokio::join!(
+                tokio::time::timeout(Duration::from_secs(1), silent.next()),
+                async {
+                    tokio::time::sleep(Duration::from_millis(100)).await;
+                    publisher.send(video).await.unwrap();
+                }
+            );
+            assert!(matches!(
+                result,
+                Ok(Some(Err(HttpFlvSessionError::NoCompatibleTracks)))
+            ));
+            assert!((FLV_COMPANION_WAIT..Duration::from_millis(200)).contains(&start.elapsed()));
+            assert!(silent.next().await.is_none());
+
+            // One client has entered the fallback wait. Another will drain
+            // only after EOF. Neither should lose the queued AAC header.
+            assert!(
+                tokio::time::timeout(Duration::from_millis(20), late.next())
+                    .await
+                    .is_err()
+            );
+            assert!(late.engine.audio_deadline().is_some());
+            let audio = AudioConfig::from(AudioSpecificConfig::parse(&[0x12, 0x08]).unwrap());
+            publisher
+                .send(MediaFrame::audio_config(0, audio).unwrap())
+                .await
+                .unwrap();
+            publisher.close().await.unwrap();
+            for mut body in [late, queued] {
+                let bytes = body.next().await.unwrap().unwrap();
+                let (tag, _) = FLVTag::decode_prefix(&bytes[FLVHeader::LEN + 4..]).unwrap();
+                assert_eq!(tag.tag_header.tag_type, FLVTagType::Audio);
+                assert!(body.next().await.is_none());
+            }
+        }
         task.abort();
     }
 
@@ -760,7 +984,7 @@ mod tests {
             .with_max_level(tracing::Level::WARN)
             .with_writer(logs.writer())
             .finish();
-        let _guard = tracing::subscriber::set_default(subscriber);
+        let _guard = yams_diagnostics::testing::set_default!(subscriber);
 
         let err = session(&_center.handle(), &id, None)
             .into_body_stream()

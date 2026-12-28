@@ -1,5 +1,6 @@
 use std::io;
 
+use codec_common::video::VideoCodecCommon;
 use rtmp_formats::{chunk::errors::ChunkMessageError, handshake::errors::HandshakeError};
 use stream_center::errors::StreamCenterError;
 use thiserror::Error;
@@ -45,6 +46,8 @@ pub enum RtmpServerError {
     #[context]
     #[error("RTMP viewer did not negotiate the audio codec")]
     UnsupportedPlaybackAudio,
+    #[error("RTMP cannot carry the selected video codec {0:?}")]
+    UnsupportedPlaybackVideo(VideoCodecCommon),
     #[context]
     #[error("RTMP media tag encoding failed")]
     EncodeFlvTag,
@@ -89,6 +92,10 @@ impl RtmpServerError {
             Self::Aggregate(e) => e.diagnostic_or("rtmp.invalid_aggregate"),
             Self::FlvDemux(e) => e.diagnostic_or("rtmp.flv_demux"),
             Self::FlvMux(e) | Self::UnsupportedPlaybackAudio(e) => e.diagnostic_or("rtmp.flv_mux"),
+            Self::UnsupportedPlaybackVideo(codec) => reason!(
+                "rtmp.unsupported_video_codec",
+                codec = codec.get_codec_name()
+            ),
             Self::EncodeFlvTag(e) => e.diagnostic_or("rtmp.flv_tag"),
             Self::StreamCenterError(error) => error.reason(),
             Self::Publish(error) => error.reason(),

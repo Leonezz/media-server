@@ -6,12 +6,17 @@ use std::{
     time::Instant,
 };
 
+use moq_quinn_proto::{ConnectionHandle, DatagramEvent, Endpoint, EndpointConfig, ServerConfig};
 use observability::ObservabilityHub;
-use quinn_proto::{ConnectionHandle, DatagramEvent, Endpoint, EndpointConfig, ServerConfig};
 use server_utils::{auth::AdmissionService, playback::Playback};
 use socket2::{Domain, Protocol, Socket, Type};
 use stream_center::stream_center::StreamCenterHandle;
-use tokio::{net::UdpSocket, sync::mpsc, task::JoinSet, time};
+use tokio::{
+    net::UdpSocket,
+    sync::{Semaphore, mpsc},
+    task::JoinSet,
+    time,
+};
 use tokio_util::{bytes::BytesMut, sync::CancellationToken};
 use yams_diagnostics::{Diagnostic, FailureCount, ResultExt, frame, log_failure, reason};
 
@@ -20,7 +25,7 @@ use crate::{
     config::MoqServerConfig,
     engine::moqt_engine::MoqtEngineConfig,
     errors::{DatagramError, MoqServerError, MoqServerResult},
-    session::{EndpointFeedback, MoqSessionTask, SessionInput},
+    session::{EndpointFeedback, MoqSessionTask, ObjectRouter, SessionInput, Timelines},
 };
 
 const SESSION_CHANNEL_CAPACITY: usize = 1024;
@@ -29,7 +34,7 @@ const UDP_SOCKET_BUF_SIZE: usize = 4 * 1024 * 1024;
 struct SessionRoute {
     task: tokio::task::AbortHandle,
     datagrams: mpsc::Sender<SessionInput>,
-    control: mpsc::Sender<quinn_proto::ConnectionEvent>,
+    control: mpsc::Sender<moq_quinn_proto::ConnectionEvent>,
     dropped: FailureCount,
 }
 
@@ -74,7 +79,7 @@ fn reap_session(
         sessions.remove(&handle);
         // Join confirms that the old Connection was destroyed. A queued Drained
         // carrying the same task id is henceforth stale, even after handle reuse.
-        endpoint.handle_event(handle, quinn_proto::EndpointEvent::drained());
+        endpoint.handle_event(handle, moq_quinn_proto::EndpointEvent::drained());
     }
 }
 
@@ -91,6 +96,7 @@ pub struct MoqServer {
     obs_hub: ObservabilityHub,
     auth: AdmissionService,
     playback: Playback,
+    timelines: Timelines,
 }
 
 pub struct PreparedMoqServer {
@@ -98,6 +104,8 @@ pub struct PreparedMoqServer {
     quic_server_cfg: Arc<ServerConfig>,
     cert_resolver: Arc<DynamicMoqCertResolver>,
     sockets: BoundMoqSockets,
+    object_sockets: Option<BoundMoqSockets>,
+    capacity: Arc<Semaphore>,
 }
 
 impl MoqServer {
@@ -107,6 +115,7 @@ impl MoqServer {
         auth: AdmissionService,
     ) -> Self {
         Self {
+            timelines: Timelines::new(config.max_concurrent_sessions),
             config,
             center,
             obs_hub: ObservabilityHub::noop(),
@@ -121,6 +130,15 @@ impl MoqServer {
     }
 
     pub async fn prepare(self, startup: &CancellationToken) -> MoqServerResult<PreparedMoqServer> {
+        if self.config.has_port_conflict() {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "duplicate MoQ ports",
+            ))
+            .ctx(MoqServerError::Bind, |error| {
+                frame!("moq.udp.bind", port = self.config.port).with_reason(error.diagnostic())
+            });
+        }
         let (quic, cert_resolver) = tokio::select! {
             biased;
             _ = startup.cancelled() => return Err(MoqServerError::Cancelled),
@@ -132,17 +150,31 @@ impl MoqServer {
             .ctx(MoqServerError::QuicConfig, |_| {
                 frame!("moq.setup").with_reason(reason!("moq.setup_overflow"))
             })?;
-        let sockets = bind_dual_stack_udp(self.config.address, self.config.port).ctx(
-            MoqServerError::Bind,
-            |error| {
+        let bind = |port| {
+            let result = bind_dual_stack_udp(self.config.address, port);
+            result.ctx(MoqServerError::Bind, |error| {
                 frame!(
                     "moq.udp.bind",
                     ipv6 = self.config.address.is_ipv6(),
-                    port = self.config.port
+                    port = port
                 )
                 .with_reason(error.diagnostic())
-            },
-        )?;
+            })
+        };
+        // Bind fixed ports first so an ephemeral allocation cannot claim the other listener.
+        let (sockets, object_sockets) = match (self.config.port, self.config.object_relay_port) {
+            (0, Some(port)) => {
+                let objects = bind(port)?;
+                (bind(0)?, Some(objects))
+            }
+            (port, objects) => (bind(port)?, objects.map(bind).transpose()?),
+        };
+        let capacity = Arc::new(Semaphore::new(
+            self.config
+                .max_concurrent_sessions
+                .get()
+                .min(Semaphore::MAX_PERMITS),
+        ));
         if startup.is_cancelled() {
             return Err(MoqServerError::Cancelled);
         }
@@ -151,6 +183,8 @@ impl MoqServer {
             quic_server_cfg: Arc::new(quic),
             cert_resolver,
             sockets,
+            object_sockets,
+            capacity,
         })
     }
 }
@@ -165,14 +199,46 @@ impl PreparedMoqServer {
         self.sockets.port
     }
 
+    /// The actual UDP port for opaque MOQT objects, if enabled.
+    pub fn object_relay_port(&self) -> Option<u16> {
+        self.object_sockets.as_ref().map(|sockets| sockets.port)
+    }
+
     pub fn cert_hashes_handle(&self) -> MoqCertHashesHandle {
         self.cert_resolver.hashes_handle()
     }
 
     pub async fn run_until(self, shutdown: CancellationToken) -> MoqServerResult<()> {
-        let sockets = &self.sockets;
+        // Only the MoQ endpoints share this cancellation scope. A listener
+        // failure must not cancel the supervisor's other protocol services.
+        let stop = shutdown.child_token();
+        let result = if let Some(objects) = &self.object_sockets {
+            let router = ObjectRouter::new(
+                self.server.auth.clone(),
+                self.server.config.max_concurrent_sessions,
+            );
+            let (media, objects) = tokio::join!(
+                self.run_endpoint(&self.sockets, None, &stop),
+                self.run_endpoint(objects, Some(router), &stop),
+            );
+            media.and(objects)
+        } else {
+            self.run_endpoint(&self.sockets, None, &stop).await
+        };
+        self.server.timelines.shutdown().await;
+        result
+    }
 
+    async fn run_endpoint(
+        &self,
+        sockets: &BoundMoqSockets,
+        mut router: Option<ObjectRouter>,
+        shutdown: &CancellationToken,
+    ) -> MoqServerResult<()> {
+        // Also stop the sibling if the initial certificate check fails.
+        let stop_receiving = shutdown.drop_guard_ref();
         tracing::info!(
+            object_relay = router.is_some(),
             "MoqServer listening on UDP port={} (ephemeral_cert={}, sha256={:?})",
             sockets.port,
             self.cert_resolver.is_ephemeral(),
@@ -183,7 +249,6 @@ impl PreparedMoqServer {
             Arc::new(EndpointConfig::default()),
             Some(self.quic_server_cfg.clone()),
             true,
-            None,
         );
 
         let (ep_tx, mut ep_rx) = mpsc::channel::<EndpointFeedback>(SESSION_CHANNEL_CAPACITY);
@@ -202,8 +267,11 @@ impl PreparedMoqServer {
         let mut recv6 = ReceiveFailures::default();
 
         let mut rotation = Rotation::default();
-        let mut maintain_at = time::Instant::now()
-            + rotation.maintain(&self.cert_resolver, std::time::SystemTime::now())?;
+        // The media listener alone rotates the shared certificate.
+        let mut maintain_at = time::Instant::now();
+        if router.is_none() {
+            maintain_at += rotation.maintain(&self.cert_resolver, std::time::SystemTime::now())?;
+        }
         let shutdown_result = loop {
             let result = tokio::select! {
                 _ = shutdown.cancelled() => break Ok(()),
@@ -234,7 +302,12 @@ impl PreparedMoqServer {
                     }
                     continue;
                 }
-                _ = time::sleep_until(maintain_at) => {
+                () = async {
+                    if let Some(router) = &mut router {
+                        router.advance().await;
+                    }
+                }, if router.is_some() => continue,
+                _ = time::sleep_until(maintain_at), if router.is_none() => {
                     match rotation.maintain(&self.cert_resolver, std::time::SystemTime::now()) {
                         Ok(delay) => maintain_at = time::Instant::now() + delay,
                         Err(error) => break Err(error),
@@ -246,7 +319,13 @@ impl PreparedMoqServer {
                 Ok(packet) => packet,
                 Err(error) => break Err(error),
             };
+            // A datagram and the sibling's stop signal can be ready together.
+            if shutdown.is_cancelled() {
+                break Ok(());
+            }
             self.handle_incoming_datagram(
+                sockets,
+                router.as_mut(),
                 &mut endpoint,
                 &mut sessions,
                 &mut tasks,
@@ -259,6 +338,9 @@ impl PreparedMoqServer {
             )
             .await;
         };
+        // Session cleanup can wait for the stream center. Stop both listeners
+        // before waiting for either endpoint to drain.
+        drop(stop_receiving);
         // Closing each session input lets its own task release stream subscriptions.
         drop(sessions);
         drop(ep_rx);
@@ -267,12 +349,17 @@ impl PreparedMoqServer {
                 yams_diagnostics::log_task_exit!("moq.shutdown", &err);
             }
         }
+        if let Some(router) = router {
+            router.shutdown().await;
+        }
         shutdown_result
     }
 
     #[allow(clippy::too_many_arguments)]
     async fn handle_incoming_datagram(
         &self,
+        sockets: &BoundMoqSockets,
+        router: Option<&mut ObjectRouter>,
         endpoint: &mut Endpoint,
         sessions: &mut SessionRoutes,
         tasks: &mut JoinSet<()>,
@@ -283,7 +370,6 @@ impl PreparedMoqServer {
         resp_buf: &mut Vec<u8>,
         failures: &mut EndpointFailures,
     ) {
-        let sockets = &self.sockets;
         let now = Instant::now();
         resp_buf.clear();
         let data = BytesMut::from(packet);
@@ -302,7 +388,13 @@ impl PreparedMoqServer {
                 }
             }
             DatagramEvent::NewConnection(incoming) => {
-                if tasks.len() >= self.server.config.max_concurrent_sessions.get() {
+                let permit = self
+                    .capacity
+                    .clone()
+                    .try_acquire_owned()
+                    .ok()
+                    .filter(|_| router.as_ref().is_none_or(|r| r.has_capacity()));
+                let Some(permit) = permit else {
                     resp_buf.clear();
                     if let Some(count) = failures.refused.record() {
                         tracing::warn!(
@@ -316,7 +408,7 @@ impl PreparedMoqServer {
                     let transmit = endpoint.refuse(incoming, resp_buf);
                     sockets.send(&transmit, resp_buf, &mut failures.sends).await;
                     return;
-                }
+                };
 
                 resp_buf.clear();
                 match endpoint.accept(incoming, now, resp_buf, None) {
@@ -345,9 +437,14 @@ impl PreparedMoqServer {
                             self.server.center.clone(),
                             self.server.auth.clone(),
                             self.server.playback.clone(),
+                            self.server.timelines.clone(),
                             self.server.obs_hub.clone(),
+                            router.map(|r| r.register(src_addr)),
                         );
-                        let task = tasks.spawn(task.run());
+                        let task = tasks.spawn(async move {
+                            let _permit = permit;
+                            task.run().await;
+                        });
                         sessions.insert(
                             ch,
                             SessionRoute {
@@ -387,7 +484,7 @@ impl BoundMoqSockets {
     // connections or be mistaken for a successful socket write.
     pub(crate) async fn send(
         &self,
-        transmit: &quinn_proto::Transmit,
+        transmit: &moq_quinn_proto::Transmit,
         buf: &[u8],
         failures: &mut FailureCount,
     ) {
@@ -409,7 +506,7 @@ impl BoundMoqSockets {
 
     async fn send_one(
         &self,
-        transmit: &quinn_proto::Transmit,
+        transmit: &moq_quinn_proto::Transmit,
         buf: &[u8],
     ) -> Result<(), DatagramError> {
         let socket = if transmit.destination.is_ipv6() {
@@ -573,6 +670,44 @@ mod datagram_tests {
     use super::*;
 
     #[tokio::test]
+    async fn losing_a_listener_stops_its_sibling_without_cancelling_the_supervisor() {
+        let supervisor = CancellationToken::new();
+        let stop = supervisor.child_token();
+        let center = stream_center::stream_center::StreamCenter::new();
+        let config = MoqServerConfig {
+            address: Ipv4Addr::LOCALHOST.into(),
+            port: 0,
+            object_relay_port: Some(0),
+            ..Default::default()
+        };
+        let auth = AdmissionService::local_development();
+        let router = ObjectRouter::new(auth.clone(), config.max_concurrent_sessions);
+        let server = MoqServer::new(config, center.handle(), auth)
+            .prepare(&supervisor)
+            .await
+            .unwrap();
+        let objects =
+            server.run_endpoint(server.object_sockets.as_ref().unwrap(), Some(router), &stop);
+        tokio::pin!(objects);
+        {
+            let media = server.run_endpoint(&server.sockets, None, &stop);
+            tokio::select! {
+                biased;
+                result = &mut objects => panic!("object listener exited early: {result:?}"),
+                result = media => panic!("media listener exited early: {result:?}"),
+                // Drop just the media receive loop after polling both endpoints.
+                () = std::future::ready(()) => {}
+            }
+        }
+        assert!(stop.is_cancelled());
+        assert!(!supervisor.is_cancelled());
+        time::timeout(std::time::Duration::from_secs(1), objects)
+            .await
+            .expect("object listener did not stop")
+            .unwrap();
+    }
+
+    #[tokio::test]
     async fn unavailable_secondary_keeps_the_primary_socket_usable() {
         let Ok(occupied) = bind_single_udp((Ipv6Addr::UNSPECIFIED, 0).into()) else {
             return;
@@ -593,7 +728,7 @@ mod datagram_tests {
     async fn transmit_validates_family_buffer_and_actual_length() {
         let sockets = bind_dual_stack_udp(Ipv4Addr::LOCALHOST.into(), 0).unwrap();
         let peer = UdpSocket::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
-        let mut tx = quinn_proto::Transmit {
+        let mut tx = moq_quinn_proto::Transmit {
             destination: peer.local_addr().unwrap(),
             ecn: None,
             size: 3,
@@ -628,7 +763,7 @@ mod datagram_tests {
             .with_max_level(tracing::Level::DEBUG)
             .with_writer(logs.writer())
             .finish();
-        let _guard = tracing::subscriber::set_default(subscriber);
+        let _guard = yams_diagnostics::testing::set_default!(subscriber);
         let mut failures = FailureCount::default();
         for _ in 0..7 {
             sockets.send(&tx, b"abc", &mut failures).await;

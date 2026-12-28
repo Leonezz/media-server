@@ -3,7 +3,7 @@
 //! view, and each intersection retains its wire address for inspection.
 use std::ops::Range;
 
-use analyzer_core::{FrameId, FrameKind, MediaFrame, SubUnitKind, WirePart};
+use analyzer_core::{FrameId, FrameKind, MediaFrame, WirePart};
 use rust_i18n::t;
 
 use crate::{
@@ -41,9 +41,9 @@ pub enum RecordPartKind {
     ScriptData,
     Payload,
     Stored,
-    NaluLength,
+    PayloadLength,
     Nalu,
-    TruncatedNalu,
+    TruncatedPayload,
     Obu,
     Configuration,
     StartCode,
@@ -150,7 +150,14 @@ impl SessionState {
             let p = tab.media_projection()?;
             translate(range.clone(), |b| p.to_local(b))
         };
-        if let Some(span) = local(self) {
+        // A frame can initially show its first PES without selecting that
+        // packet. Pin a clicked fragment to its actual packet and frame.
+        let fragmented = self
+            .inspected_frame()
+            .filter(|&frame| self.session.queries().frame_fragments(frame).is_some());
+        if (fragmented.is_none() || self.inspected_packet().is_some())
+            && let Some(span) = local(self)
+        {
             // Keep a mounted HTTP packet and the selected byte domain intact.
             self.inspect_byte_range(span);
             return vec![];
@@ -158,7 +165,12 @@ impl SessionState {
         let Some(anchor) = self.session.media_byte_anchor(range.start) else {
             return vec![];
         };
-        let effects = self.select_anchor(anchor, false);
+        let effects = match (fragmented, anchor) {
+            (Some(frame), analyzer_core::EntityAnchor::Packet(packet)) => {
+                self.select_packet_frame(packet, frame, false)
+            }
+            _ => self.select_anchor(anchor, false),
+        };
         if let Some(span) = local(self) {
             self.inspect_byte_range(span);
         }
@@ -220,14 +232,22 @@ impl SessionState {
         // Configuration arrays and damaged samples can have a length field
         // with no indexed NAL body. Preserve any such fields from the trace.
         let trace_lengths = f.kind == FrameKind::Config || f.is_corrupted;
-        if (self.session.format.layout() == analyzer_core::RecordLayout::Tags || trace_lengths)
+        let header = self
+            .session
+            .format
+            .profile
+            .record_syntax
+            .and_then(|grammar| grammar.header)
+            .map(|spec| spec.descriptor().key);
+        if (header.is_some() || trace_lengths)
             && let (Some(view), Some(p)) = (view, projection.as_ref())
         {
             for node in &view.tree.nodes {
-                if node.span.effective_bits == 0
-                    || !(node.name() == "tag_header"
-                        || trace_lengths && node.name() == "nalu_length")
-                {
+                let is_header = header == Some(node.desc.key);
+                let is_length = trace_lengths
+                    && node.desc.semantics.quantity
+                        == Some(wire_codec::FieldQuantity::PayloadBytes);
+                if node.span.effective_bits == 0 || !(is_header || is_length) {
                     continue;
                 }
                 let Some(span) = translate(node.span.byte_range(), |b| p.to_display(b)) else {
@@ -236,13 +256,13 @@ impl SessionState {
                 if !inside(&f.byte_range, &span) {
                     continue;
                 }
-                if node.name() == "tag_header"
+                if is_header
                     && span.start == f.byte_range.start
                     && span.end <= f.payload_range.start
                 {
                     header_end = Some(span.end);
-                } else if node.name() == "nalu_length" && inside(&f.payload_range, &span) {
-                    prefixes.push(RecordPart::media(RecordPartKind::NaluLength, span));
+                } else if is_length && inside(&f.payload_range, &span) {
+                    prefixes.push(RecordPart::media(RecordPartKind::PayloadLength, span));
                 }
             }
         }
@@ -422,6 +442,14 @@ impl SessionState {
                 RecordPart::media(RecordPartKind::Payload, f.payload_range.clone()),
             ];
         }
+        // A complete prefix can exist even if no payload bytes arrived.
+        // The reader owns the shortfall. Damage or an opaque unit alone
+        // cannot establish that any bytes are missing.
+        let short_tail = self.session.length_shortfall(f.id).map(|(prefix, _)| {
+            let tail = prefix.end..data.end;
+            parts.push(RecordPart::media(RecordPartKind::PayloadLength, prefix));
+            tail
+        });
         for id in &f.sub_units {
             let Some(unit) = self.session.sub_unit(*id) else {
                 continue;
@@ -434,18 +462,22 @@ impl SessionState {
             {
                 continue;
             }
-            let profile = self.session.syntax_profile(unit.inspect_target);
-            let truncated = f.is_corrupted
-                && unit.kind == SubUnitKind::RawPayload
-                && profile.payload == analyzer_core::PayloadKind::EbspNal;
             let kind = match self.session.unit_profile(unit.kind).role {
+                _ if short_tail.as_ref() == Some(&unit.byte_range) => {
+                    RecordPartKind::TruncatedPayload
+                }
                 analyzer_core::UnitRole::Nal => RecordPartKind::Nalu,
                 analyzer_core::UnitRole::Obu => RecordPartKind::Obu,
-                _ if truncated => RecordPartKind::TruncatedNalu,
                 _ if f.kind == FrameKind::Config => RecordPartKind::Configuration,
                 _ => RecordPartKind::Payload,
             };
-            parts.push(RecordPart::media(kind, unit.byte_range.clone()));
+            parts.extend(
+                self.session
+                    .unit_ranges(unit)
+                    .iter()
+                    .cloned()
+                    .map(|range| RecordPart::media(kind, range)),
+            );
         }
         parts.sort_by_key(|part| (part.range.start, part.range.end));
         let mut result = Vec::with_capacity(parts.len() + 1);
@@ -454,6 +486,22 @@ impl SessionState {
             RecordPartKind::Configuration
         } else {
             RecordPartKind::Payload
+        };
+        // Prefixes can straddle PES packets too. Only fill gaps within the
+        // sample, never the intervening packet headers or another stream.
+        let spans = self
+            .session
+            .queries()
+            .sample_fragments(f.id)
+            .unwrap_or_else(|| std::slice::from_ref(data));
+        let gap_parts = |kind, gap: Range<usize>| {
+            let first = spans.partition_point(|span| span.end <= gap.start);
+            spans[first..]
+                .iter()
+                .take_while(move |span| span.start < gap.end)
+                .map(move |span| {
+                    RecordPart::media(kind, gap.start.max(span.start)..gap.end.min(span.end))
+                })
         };
         // A lazily mounted sample has exactly the same framing before and
         // after expansion, including when HTTP splits a length in two.
@@ -466,22 +514,18 @@ impl SessionState {
                 let bytes = cursor..part.range.start;
                 let kind = if annex {
                     RecordPartKind::StartCode
-                } else if matches!(
-                    part.kind,
-                    RecordPartKind::Nalu | RecordPartKind::TruncatedNalu
-                ) && width == Some(bytes.len())
-                {
-                    RecordPartKind::NaluLength
+                } else if part.kind == RecordPartKind::Nalu && width == Some(bytes.len()) {
+                    RecordPartKind::PayloadLength
                 } else {
                     other
                 };
-                result.push(RecordPart::media(kind, bytes));
+                result.extend(gap_parts(kind, bytes));
             }
             cursor = part.range.end;
             result.push(part);
         }
         if cursor < data.end {
-            result.push(RecordPart::media(other, cursor..data.end));
+            result.extend(gap_parts(other, cursor..data.end));
         }
         result
     }
@@ -607,6 +651,24 @@ mod tests {
     }
 
     #[test]
+    fn a_prefix_with_no_payload_is_visible_before_any_tree_is_mounted() {
+        let bytes = b"FLV\x01\x01\0\0\0\x09\0\0\0\0\
+                      \x09\0\0\x09\0\0\0\0\0\0\0\
+                      \x27\x01\0\0\0\0\0\0\x05\0\0\0\x14";
+        let source =
+            analyzer_inputs::Inputs::from_bytes("empty-tail.flv", bytes.as_slice().into(), None)
+                .unwrap();
+        let (engine, _) = WorkspaceEngine::new(vec![("example".into(), None, source)]);
+        let tab = engine.active_tab();
+        let frame = &tab.session.frames[0];
+        let parts = tab.coded_parts(frame, Vec::new());
+        assert!(frame.sub_units.is_empty());
+        assert_eq!(parts.len(), 1);
+        assert_eq!(parts[0].kind, RecordPartKind::PayloadLength);
+        assert_eq!(parts[0].range, frame.payload_range);
+    }
+
+    #[test]
     fn every_stored_part_remains_addressable_in_a_mounted_or_plain_record() {
         let source = demo::http_flv_demo(demo::build_demo_flv_bytes()).unwrap();
         let n = source.frames.len();
@@ -642,6 +704,90 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn interleaved_pes_map_selects_only_the_physical_prefix_and_nal_fragments() {
+        use RecordPartKind::{Nalu, StartCode};
+        use analyzer_core::PacketId;
+
+        // PSM and four interleaved PES. E1 splits the start code, E0 splits
+        // the NAL itself. Each hole contains PES headers and the other SID.
+        let bytes = vec![
+            0, 0, 1, 0xbc, 0, 18, 0xe0, 0xff, 0, 0, 0, 8, 0x1b, 0xe0, 0, 0, 0x1b, 0xe1, 0, 0, 0xfb,
+            0x69, 0x9a, 0xc9, 0, 0, 1, 0xe1, 0, 10, 0x80, 0x80, 5, 0x21, 0, 1, 0, 1, 0, 0, 0, 0, 1,
+            0xe0, 0, 12, 0x80, 0x80, 5, 0x21, 0, 1, 0x46, 0x51, 0, 0, 1, 0x65, 0, 0, 1, 0xe1, 0,
+            12, 0x80, 0x80, 5, 0x21, 0, 1, 0, 1, 1, 0x65, 0x88, 0x84, 0, 0, 1, 0xe0, 0, 10, 0x80,
+            0x80, 5, 0x21, 0, 1, 0x46, 0x51, 0x90, 0x81,
+        ];
+        let source = analyzer_inputs::Inputs::from_source(
+            ByteSource::from_bytes("interleaved.ps", bytes.into()),
+            analyzer_inputs::formats::MPEG_PS,
+        )
+        .unwrap();
+        let (mut engine, _) = WorkspaceEngine::new(vec![("interleaved".into(), None, source)]);
+        for (frame, expected) in [
+            (
+                FrameId(0),
+                [
+                    (StartCode, 38..40, 1),
+                    (StartCode, 72..73, 3),
+                    (Nalu, 73..76, 3),
+                ],
+            ),
+            (
+                FrameId(1),
+                [(StartCode, 54..57, 2), (Nalu, 57..58, 2), (Nalu, 90..92, 4)],
+            ),
+        ] {
+            engine.reduce(AppCommand::OpenInView {
+                view: AnalysisView::Bitstream,
+                anchor: EntityAnchor::Frame(frame),
+            });
+            let map = engine.active_tab().record_map().unwrap();
+            let lane = map
+                .lanes
+                .iter()
+                .find(|row| row.layer == SyntaxLayer::Codec)
+                .unwrap();
+            assert_eq!(lane.parts.len(), expected.len(), "{lane:?}");
+            for (part, (kind, range, packet)) in lane.parts.iter().zip(expected) {
+                assert_eq!((part.kind, &part.range), (kind, &range));
+                engine.reduce(AppCommand::SelectTimingField {
+                    frame,
+                    field: part.field,
+                });
+                let tab = engine.active_tab();
+                assert_eq!(tab.inspected_frame(), Some(frame));
+                assert_eq!(tab.inspected_packet(), Some(PacketId(packet)));
+                assert_eq!(tab.record_map().unwrap().cursor, Some(range.start));
+            }
+        }
+
+        // A reassembled NAL is inspected in local coordinates. Its second
+        // fragment must open the later PES, and Back must restore the NAL.
+        let frame = FrameId(1);
+        let unit = engine.active_tab().session.sub_units_of(frame)[0].id;
+        engine.reduce(AppCommand::OpenInView {
+            view: AnalysisView::Bitstream,
+            anchor: EntityAnchor::SubUnit(unit),
+        });
+        let before = engine.active_tab().current_position();
+        let map = engine.active_tab().record_map().unwrap();
+        let fragment = map
+            .lanes
+            .iter()
+            .flat_map(|row| &row.parts)
+            .find(|part| part.range == (90..92))
+            .unwrap();
+        engine.reduce(AppCommand::SelectTimingField {
+            frame,
+            field: fragment.field,
+        });
+        assert_eq!(engine.active_tab().inspected_packet(), Some(PacketId(4)));
+        assert_eq!(engine.active_tab().record_map().unwrap().cursor, Some(90));
+        engine.reduce(AppCommand::NavigateBack);
+        assert_eq!(engine.active_tab().current_position(), before);
     }
 
     #[test]

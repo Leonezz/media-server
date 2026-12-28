@@ -12,7 +12,6 @@ use codec_common::{
     audio::AudioConfig,
     video::{VideoCodecCommon, VideoFrameUnit},
 };
-use codec_h26x::annexb::find_annexb_nalu_ranges;
 use media_core::MediaFrame as StreamMediaFrame;
 use mpegts_adapter::{
     DemuxTraceEvent, MpegTsDemuxConfig, MpegTsStreamDemuxEngine, PacketSliceRef, PsiEvent,
@@ -27,24 +26,19 @@ use wire_codec::WireDecode;
 use yams_diagnostics::{Diagnostic, ResultExt, frame};
 
 use crate::{
-    ByteBacking, ClockDomain, CodecKind, FrameId, FrameKind, FrameTime, IndexObserver, IndexPhase,
-    InspectTarget, MediaFrame, MediaTrack, PacketId, PacketRecord, SignalingEvent, SignalingId,
-    SourceUnit, SubUnit, SubUnitId, TrackId, TrackKind,
+    ClockDomain, CodecKind, FrameId, FrameKind, FrameTime, IndexObserver, IndexPhase, MediaFrame,
+    MediaTrack, PacketId, PacketRecord, SignalingEvent, SignalingId, SubUnit, SubUnitId, TrackId,
+    TrackKind,
     audio::DemuxedAudio,
     errors::{AnalyzerError, AnalyzerResult},
-    ingest::{ContainerConfigs, IngestDraft, NaluSample, RecordMetadata},
+    ingest::{ContainerConfigs, IngestDraft, RecordMetadata},
     source::ByteSource,
 };
 
-/// Lightweight unit provenance stored inside `ContainerConfigs` and projected on demand.
-#[derive(Debug, Clone)]
-pub struct MpegTsUnitSpec {
-    pub unit: SubUnitId,
-    pub packet: Option<PacketId>,
-    pub target: InspectTarget,
-    pub ranges: Vec<Range<usize>>,
-    pub span: Range<usize>,
-}
+use super::mpeg::{self, MpegUnitSpec, read_ranges, span_of};
+
+mod vvc;
+pub use vvc::{VvcIndex, VvcPesRecord, VvcRecord, VvcTransport, vvc_source};
 
 /// Per-frame MPEG-TS metadata retained for clocks, discontinuity epochs, and multi-packet reads.
 #[derive(Debug, Clone)]
@@ -54,13 +48,14 @@ pub struct MpegTsFrameRecord {
     pub epoch: u64,
     pub config: Option<FrameId>,
     pub is_config: bool,
-    pub projected_units: Vec<MpegTsUnitSpec>,
+    pub projected_units: Vec<MpegUnitSpec>,
     pub audio_fragments: Option<Vec<Range<usize>>>,
 }
 
 #[derive(Debug, Clone, Default)]
 pub(crate) struct MpegTsRecords {
     pub(crate) frames: imbl::HashMap<FrameId, MpegTsFrameRecord>,
+    pub(crate) vvc: imbl::HashMap<FrameId, VvcRecord>,
     pub(crate) signaling_psi: imbl::HashMap<SignalingId, (Bytes, Vec<Range<usize>>)>,
 }
 
@@ -69,31 +64,29 @@ impl MpegTsRecords {
         draft.container_configs.project = Some(project_metadata);
         draft.container_configs.packet_units = Some(|configs, input| {
             let rec = configs.mpegts.frames.get(&input.frame.id)?;
-            if rec.projected_units.is_empty() {
-                return None;
-            }
-            let read = |r: Range<usize>| input.source.slice_bytes(r);
-            let mut out = Vec::with_capacity(rec.projected_units.len());
-            for spec in &rec.projected_units {
-                let backing = match backing_for_ranges(spec.ranges.clone(), &read) {
-                    Ok((backing, _)) => backing,
-                    Err(err) => return Some(Err(err)),
-                };
-                out.push(SourceUnit {
-                    unit: Some(spec.unit),
-                    packet: spec.packet,
-                    target: spec.target,
-                    backing,
-                    before: spec.span.start,
-                    after: spec.span.end,
-                });
-            }
-            Some(Ok(out))
+            mpeg::project(&rec.projected_units, input)
         });
     }
 
-    pub(crate) fn audio_fragments(&self, id: FrameId) -> Option<&[Range<usize>]> {
-        self.frames.get(&id)?.audio_fragments.as_deref()
+    pub(crate) fn sample_fragments(&self, id: FrameId) -> Option<&[Range<usize>]> {
+        self.frames
+            .get(&id)?
+            .audio_fragments
+            .as_deref()
+            .or_else(|| self.vvc.get(&id).map(|au| au.payload.as_slice()))
+    }
+
+    pub(crate) fn vvc_unit(&self, frame: FrameId, unit: SubUnitId) -> Option<&MpegUnitSpec> {
+        let au = self.vvc.get(&frame)?;
+        let offset = unit.0.checked_sub(au.pes.first()?.header.unit.0)? as usize;
+        if let Some(pes) = au.pes.get(offset) {
+            return Some(&pes.header);
+        }
+        self.frames
+            .get(&frame)?
+            .projected_units
+            .get(offset - au.pes.len())
+            .filter(|spec| spec.unit == unit)
     }
 }
 
@@ -139,57 +132,15 @@ fn abs_ranges(
     }))
 }
 
-fn read_ranges<F>(ranges: &[Range<usize>], read: &F) -> AnalyzerResult<Bytes>
-where
-    F: Fn(Range<usize>) -> AnalyzerResult<Bytes>,
-{
-    if let [single] = ranges {
-        return read(single.clone());
-    }
-    let total: usize = ranges.iter().map(Range::len).sum();
-    let mut buf = BytesMut::with_capacity(total);
-    for r in ranges {
-        buf.extend_from_slice(&read(r.clone())?);
-    }
-    Ok(buf.freeze())
-}
-
-fn backing_for_ranges<F>(
-    ranges: Vec<Range<usize>>,
-    read: &F,
-) -> AnalyzerResult<(ByteBacking, Bytes)>
-where
-    F: Fn(Range<usize>) -> AnalyzerResult<Bytes>,
-{
-    let bytes = read_ranges(&ranges, read)?;
-    let backing = if let [single] = ranges.as_slice() {
-        ByteBacking::StreamSlice {
-            outer_range: single.clone(),
-            layer_range: single.clone(),
-        }
-    } else {
-        ByteBacking::Reassembled {
-            bytes: bytes.clone(),
-            source_ranges: ranges,
-        }
-    };
-    Ok((backing, bytes))
-}
-
-fn span_of(ranges: &[Range<usize>]) -> Range<usize> {
-    match (ranges.first(), ranges.last()) {
-        (Some(first), Some(last)) => first.start..last.end,
-        _ => 0..0,
-    }
-}
-
 fn frame_time_90k(pts_ticks: u64) -> FrameTime {
     FrameTime {
-        domain: ClockDomain::MediaPts { timescale: 90_000 },
+        domain: ClockDomain::MediaPts {
+            timescale: mpegts_formats::TIMESCALE as u32,
+        },
         ticks: pts_ticks,
         elapsed_ticks: pts_ticks.into(),
         numerator: 1,
-        denominator: 90_000,
+        denominator: mpegts_formats::TIMESCALE as u32,
     }
 }
 
@@ -197,6 +148,7 @@ fn codec_kind_for_video(video: VideoCodecCommon) -> CodecKind {
     match video {
         VideoCodecCommon::AVC => crate::codecs::AVC,
         VideoCodecCommon::HEVC => crate::codecs::HEVC,
+        VideoCodecCommon::VVC => crate::codecs::VVC,
         other => CodecKind::Unknown(format!("{other:?}")),
     }
 }
@@ -209,7 +161,10 @@ fn ensure_ts_track(
     codec: CodecKind,
     label: String,
 ) -> TrackId {
-    if let Some(&tid) = tracks.get(&(kind, key_id)) {
+    if let Some(&tid) = tracks.get(&(kind, key_id))
+        && (draft.tracks[tid.0 as usize].codec == crate::codecs::VVC)
+            == (codec == crate::codecs::VVC)
+    {
         let track = &mut draft.tracks[tid.0 as usize];
         if track.codec != codec && matches!(kind, TrackKind::Audio | TrackKind::Video) {
             track.codec = codec;
@@ -223,7 +178,7 @@ fn ensure_ts_track(
         kind,
         codec,
         label,
-        timescale: 90_000,
+        timescale: mpegts_formats::TIMESCALE as u32,
         decoder_config: None,
         width: None,
         height: None,
@@ -352,7 +307,7 @@ fn index_video_units<F>(
     pkt_map: &HashMap<u64, PacketId>,
     read: &F,
     sub_ids: &mut Vec<SubUnitId>,
-    projected: &mut Vec<MpegTsUnitSpec>,
+    projected: &mut Vec<MpegUnitSpec>,
 ) -> AnalyzerResult<()>
 where
     F: Fn(Range<usize>) -> AnalyzerResult<Bytes>,
@@ -362,37 +317,21 @@ where
         return Ok(());
     }
     let full_payload = read_ranges(&all_ranges, read)?;
-    let mut sample = NaluSample::default();
-    for (_, nal_range) in find_annexb_nalu_ranges(&full_payload) {
-        if nal_range.is_empty() {
-            continue;
-        }
-        let nal_slices = sub_slices_in_payload(payload_slices, nal_range);
-        let nal_ranges = abs_ranges(pkt_origins, &nal_slices);
-        if nal_ranges.is_empty() {
-            continue;
-        }
-        let nal_bytes = read_ranges(&nal_ranges, read)?;
-        let span = span_of(&nal_ranges);
-        let sub_id = SubUnitId(draft.sub_units.len() as u32);
-        let (mut sub, _) = sample.index(sub_id, frame_id, span.start, &nal_bytes, is_hevc);
-        sub.byte_range = span.clone();
-        let target = sub.inspect_target;
-        draft.sub_units.push(sub);
-        sub_ids.push(sub_id);
-
-        let first_pkt = nal_slices
-            .first()
-            .and_then(|s| pkt_map.get(&s.packet_seq).copied());
-        projected.push(MpegTsUnitSpec {
-            unit: sub_id,
-            packet: first_pkt,
-            target,
-            ranges: nal_ranges,
-            span,
-        });
-    }
-    Ok(())
+    mpeg::index_annex_b(
+        draft,
+        frame_id,
+        is_hevc,
+        &full_payload,
+        |range| {
+            let slices = sub_slices_in_payload(payload_slices, range);
+            let first = slices
+                .first()
+                .and_then(|s| pkt_map.get(&s.packet_seq).copied());
+            (first, abs_ranges(pkt_origins, &slices))
+        },
+        sub_ids,
+        projected,
+    )
 }
 
 /// Index a complete local MPEG-TS (188 B) or M2TS (192 B) recording.
@@ -422,6 +361,7 @@ pub(crate) fn ingest_observed(
     let mut latest_video_cfg: HashMap<TrackId, FrameId> = HashMap::new();
     let mut latest_audio_cfg: HashMap<TrackId, FrameId> = HashMap::new();
     let mut audio_state = DemuxedAudio::default();
+    let mut vvc = VvcIndex::default();
     let mut epoch = 0u64;
     let mut pid_disc_pending: HashSet<u16> = HashSet::new();
     let mut last_frame_dts_us = 0i64;
@@ -500,10 +440,46 @@ pub(crate) fn ingest_observed(
                 let mut projected = Vec::new();
                 let mut audio_fragments = None;
 
+                if let Some(source) = df.vvc_source {
+                    let tid = ensure_ts_track(
+                        &mut draft,
+                        &mut tracks,
+                        TrackKind::Video,
+                        df.pid.get(),
+                        crate::codecs::VVC,
+                        format!("Video (VVC, PID 0x{:04x})", df.pid.get()),
+                    );
+                    let origin = VvcTransport {
+                        media: &df.frame,
+                        packet_ids,
+                        discontinuity_sequence: None,
+                        after_discontinuity: df.after_discontinuity,
+                        pid: df.pid.get(),
+                        pts_ticks_rel: df.pts_ticks_rel,
+                        dts_ticks_rel: df.dts_ticks_rel,
+                        packet_seqs: &df.packet_seqs,
+                        framed_slices: &df.framed_slices,
+                        source: *source,
+                    };
+                    if let Err(error) = vvc.index(
+                        &mut draft,
+                        tid,
+                        latest_video_cfg.get(&tid).copied(),
+                        origin,
+                        &read,
+                    ) {
+                        fatal = Some(error);
+                    }
+                    return;
+                }
+
                 match df.frame {
                     StreamMediaFrame::VideoConfig { config, .. } => {
                         let codec_common = VideoCodecCommon::from(config.as_ref());
-                        if !matches!(codec_common, VideoCodecCommon::AVC | VideoCodecCommon::HEVC) {
+                        if !matches!(
+                            codec_common,
+                            VideoCodecCommon::AVC | VideoCodecCommon::HEVC | VideoCodecCommon::VVC
+                        ) {
                             return;
                         }
                         let codec = codec_kind_for_video(codec_common);
@@ -521,9 +497,15 @@ pub(crate) fn ingest_observed(
                             track.height = Some(height);
                         }
                         latest_video_cfg.insert(tid, frame_id);
-                        draft
-                            .frame_times
-                            .insert(frame_id, frame_time_90k(df.pts_ticks_rel));
+                        let epoch = if codec_common == VideoCodecCommon::VVC {
+                            vvc::register_track(&mut draft, tid);
+                            vvc.epoch_for(tid, df.pid.get(), None, df.after_discontinuity)
+                        } else {
+                            draft
+                                .frame_times
+                                .insert(frame_id, frame_time_90k(df.pts_ticks_rel));
+                            epoch
+                        };
                         draft.frames.push(MediaFrame {
                             id: frame_id,
                             track_id: tid,
@@ -565,6 +547,12 @@ pub(crate) fn ingest_observed(
                         frame_info,
                         payload,
                     } => {
+                        if frame_info.codec_id == VideoCodecCommon::VVC
+                            || matches!(payload, VideoFrameUnit::Vvc { .. })
+                        {
+                            fatal = Some(vvc::invalid_source());
+                            return;
+                        }
                         let is_hevc = matches!(payload, VideoFrameUnit::Hevc { .. });
                         let codec = codec_kind_for_video(frame_info.codec_id);
                         let tid = ensure_ts_track(
@@ -846,6 +834,7 @@ fn codec_common_label(c: VideoCodecCommon) -> &'static str {
     match c {
         VideoCodecCommon::AVC => "H.264",
         VideoCodecCommon::HEVC => "HEVC",
+        VideoCodecCommon::VVC => "VVC",
         _ => "Video",
     }
 }
@@ -871,12 +860,22 @@ pub fn index_delivered_ts_frame<F>(
 where
     F: Fn(Range<usize>) -> AnalyzerResult<Bytes>,
 {
+    if let StreamMediaFrame::Video {
+        frame_info,
+        payload,
+    } = &media
+        && (frame_info.codec_id == VideoCodecCommon::VVC
+            || matches!(payload, VideoFrameUnit::Vvc { .. }))
+    {
+        return Err(vvc::invalid_source());
+    }
     let dts_ns = media.get_decode_timestamp_ns();
     let pts_ns = media.get_presentation_timestamp_ns();
     let dts_ms = (dts_ns / 1_000_000) as i64;
     let pts_ms = (pts_ns / 1_000_000) as i64;
     let cts_ms = pts_ms - dts_ms;
-    let pts_ticks = pts_ns.saturating_mul(90_000) / 1_000_000_000;
+    let pts_ticks =
+        (u128::from(pts_ns) * u128::from(mpegts_formats::TIMESCALE) / 1_000_000_000) as u64;
 
     let mut pkt_origins: HashMap<u64, (usize, usize)> = HashMap::new();
     let mut pkt_map: HashMap<u64, PacketId> = HashMap::new();
@@ -887,7 +886,15 @@ where
     let mut assembling_pes_hdr = false;
     const MAX_PES_HEADER_BYTES: usize = 9 + u8::MAX as usize;
 
-    for &pkt_id in &packet_ids {
+    // A synthesized configuration has no independent PES or wire clock.
+    let vvc_config = matches!(&media, StreamMediaFrame::VideoConfig { config, .. }
+        if VideoCodecCommon::from(config.as_ref()) == VideoCodecCommon::VVC);
+    let wire_packets = if vvc_config {
+        &[][..]
+    } else {
+        packet_ids.as_slice()
+    };
+    for &pkt_id in wire_packets {
         let Some(pkt) = draft.packets.get(pkt_id.0 as usize) else {
             continue;
         };
@@ -969,9 +976,13 @@ where
     let mut sub_ids = Vec::new();
     let mut projected = Vec::new();
     let mut audio_fragments = None;
-    draft
-        .frame_times
-        .insert(frame_id, frame_time_90k(pts_ticks));
+    if vvc_config {
+        vvc::register_track(draft, track_id);
+    } else {
+        draft
+            .frame_times
+            .insert(frame_id, frame_time_90k(pts_ticks));
+    }
 
     let kind = match media {
         StreamMediaFrame::VideoConfig { config, .. } => {

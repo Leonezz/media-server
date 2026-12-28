@@ -795,7 +795,7 @@ fn write_segment_base<W: Write>(out: &mut W, indent: &str, sb: &SegmentBase) -> 
     write!(out, "{indent}  <Initialization")?;
     if let Some(ref url) = init.source_url {
         out.write_str(" sourceURL=\"")?;
-        write_escaped(out, url)?;
+        write_escaped_attribute(out, url)?;
         out.write_char('"')?;
     }
     if let Some(range) = init.range {
@@ -909,4 +909,21 @@ fn write_text_elem<W: Write>(out: &mut W, indent: &str, tag: &str, text: &str) -
     write!(out, "{indent}<{tag}>")?;
     write_escaped(out, text)?;
     writeln!(out, "</{tag}>")
+}
+
+#[test]
+fn initialization_source_url_escapes_attribute_delimiters_and_whitespace() {
+    let sb = SegmentBase {
+        initialization: Some(crate::types::SegmentInitialization {
+            source_url: Some("a\"b&c<d\t\n\r".into()),
+            range: None,
+        }),
+        ..Default::default()
+    };
+    let mut xml = String::new();
+    write_segment_base(&mut xml, "", &sb).unwrap();
+    assert!(
+        xml.contains(r#"sourceURL="a&quot;b&amp;c&lt;d&#x9;&#xA;&#xD;""#),
+        "{xml}"
+    );
 }

@@ -9,11 +9,12 @@ use super::VideoFrameUnit;
 
 /// Validate the entire access unit before appending its first length field.
 /// A codec error later in the batch must also roll back any earlier NALs.
-fn write_nalus<T: WireEncode>(
+fn write_nalus<'a, T: WireEncode + 'a>(
     writer: &mut ByteWriter<'_>,
     packaging: NaluPackaging,
-    units: &[T],
+    units: impl Iterator<Item = &'a T> + Clone,
     encoded_len: impl Fn(&T) -> usize,
+    requires_zero: impl Fn(usize, &T) -> bool,
 ) -> Result<(), CodecCommonError>
 where
     CodecCommonError: From<T::Error>,
@@ -29,7 +30,7 @@ where
                 ));
             }
         };
-        if let Some(value) = units.iter().map(&encoded_len).find(|&size| size > max) {
+        if let Some(value) = units.clone().map(&encoded_len).find(|&size| size > max) {
             return Err(CodecCommonError::Wire(WireCodecError::LengthOverflow {
                 value,
                 max,
@@ -37,11 +38,14 @@ where
         }
     }
     writer.transaction(|writer| {
-        for unit in units {
+        for (index, unit) in units.enumerate() {
             match packaging {
                 NaluPackaging::AnnexB {
                     four_byte_start_code,
-                } => write_annexb_start_code(writer, four_byte_start_code),
+                } => write_annexb_start_code(
+                    writer,
+                    four_byte_start_code || requires_zero(index, unit),
+                ),
                 NaluPackaging::LengthPrefixed { len_bytes } => writer
                     .write_uint_be(len_bytes as usize, encoded_len(unit) as u64)
                     .map_err(CodecCommonError::Wire)?,
@@ -61,12 +65,33 @@ impl WireEncodeWith<NaluPackaging> for VideoFrameUnit {
         packaging: NaluPackaging,
     ) -> Result<(), Self::Error> {
         match self {
-            Self::H264 { nal_units } => {
-                write_nalus(writer, packaging, nal_units, |n| n.encoded_len())?
-            }
-            Self::Hevc { nal_units } => {
-                write_nalus(writer, packaging, nal_units, |n| n.encoded_len())?
-            }
+            Self::H264 { nal_units } => write_nalus(
+                writer,
+                packaging,
+                nal_units.iter(),
+                |n| n.encoded_len(),
+                |_, _| false,
+            )?,
+            Self::Hevc { nal_units } => write_nalus(
+                writer,
+                packaging,
+                nal_units.iter(),
+                |n| n.encoded_len(),
+                |_, _| false,
+            )?,
+            Self::Vvc { unit } => write_nalus(
+                writer,
+                packaging,
+                unit.units().iter().map(|(nal, ())| nal),
+                codec_vvc::VvcNalUnit::encoded_len,
+                |index, nal| nal.header().nal_unit_type.requires_zero_byte(index == 0),
+            )?,
+            Self::Av2 { unit } => writer.transaction(|w| {
+                for located in unit.obus() {
+                    located.obu.encode(w)?;
+                }
+                Ok::<_, CodecCommonError>(())
+            })?,
             Self::Av1 { frame } | Self::Vp8 { frame } | Self::Vp9 { frame } => {
                 writer.write_slice(frame);
             }

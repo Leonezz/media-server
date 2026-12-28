@@ -13,6 +13,6 @@ crate-type = ["lib"]
 media-standards = { workspace = true }
 yams-diagnostics = { workspace = true }
 thiserror = { workspace = true }
-tokio-util = { workspace = true }
+bytes = { workspace = true }
 
 wire-codec = { workspace = true }

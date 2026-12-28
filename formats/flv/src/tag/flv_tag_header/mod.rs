@@ -60,6 +60,7 @@ impl TryFrom<u8> for FLVTagType {
 )]
 #[wire_computed(
     effective_timestamp_ms,
+    unit = "ms",
     doc = "Signed 32-bit tag time in milliseconds formed by TimestampExtended and Timestamp."
 )]
 pub struct FLVTagHeader {
@@ -67,14 +68,27 @@ pub struct FLVTagHeader {
     #[wire(values = FLVTagType)]
     pub tag_type: FLVTagType,
     /// Bytes in the tag body, excluding the tag header and PreviousTagSize.
-    #[wire(unit = "bytes")]
+    #[wire(unit = "bytes", quantity = PayloadBytes)]
     pub data_size: u32,
     /// Raw 32-bit pattern of the signed timestamp in milliseconds relative to the first tag.
     #[wire(unit = "ms")]
     pub timestamp: u32,
     /// 1-bit Filter flag indicating whether an encryption filter header precedes the tag payload.
     pub filter_enabled: bool,
-    // stream_id: u32, // always 0
+}
+
+/// Fixed tag prefix including the observed StreamID. Keep that reserved
+/// field available to transport taps without adding it to authored tags.
+#[derive(Debug)]
+pub struct TagPrefix {
+    pub header: FLVTagHeader,
+    pub stream_id: u32,
+}
+
+impl TagPrefix {
+    pub(crate) fn tag_len(&self) -> u32 {
+        FLVTagHeader::LEN as u32 + self.header.data_size
+    }
 }
 
 impl FLVTagHeader {

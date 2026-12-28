@@ -1,0 +1,7 @@
+[package]
+name = "codec-identity"
+description = "Audio and video codec identities without bitstream or runtime dependencies"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+authors.workspace = true

@@ -57,6 +57,8 @@ impl RtspTargetUrl {
         let host = parsed
             .host_str()
             .filter(|h| !h.is_empty())
+            .map(|h| h.trim_start_matches('[').trim_end_matches(']'))
+            .filter(|h| !h.is_empty())
             .ok_or_else(|| RtspClientError::InvalidUrl("missing host".into()))?
             .to_owned();
         let default_port = if is_tls {
@@ -97,9 +99,48 @@ impl RtspTargetUrl {
     }
 }
 
+/// Check whether `candidate` shares the same RTSP origin `(scheme, host, effective_port)` as
+/// `target` without downgrading `rtsps://` to `rtsp://` or introducing embedded credentials.
+pub fn is_same_rtsp_origin(target: &Url, candidate: &Url) -> bool {
+    if !candidate.username().is_empty() || candidate.password().is_some() {
+        return false;
+    }
+    let Some(target_port) = effective_rtsp_port(target) else {
+        return false;
+    };
+    let Some(cand_port) = effective_rtsp_port(candidate) else {
+        return false;
+    };
+    if target.scheme() == "rtsps" && candidate.scheme() != "rtsps" {
+        return false;
+    }
+    if target.scheme() != candidate.scheme() || target_port != cand_port {
+        return false;
+    }
+    match (target.host_str(), candidate.host_str()) {
+        (Some(th), Some(ch)) => {
+            let th = th.trim_start_matches('[').trim_end_matches(']');
+            let ch = ch.trim_start_matches('[').trim_end_matches(']');
+            !th.is_empty() && th.eq_ignore_ascii_case(ch)
+        }
+        _ => false,
+    }
+}
+
+fn effective_rtsp_port(url: &Url) -> Option<u16> {
+    let default = match url.scheme() {
+        "rtsp" => DEFAULT_RTSP_PORT,
+        "rtsps" => DEFAULT_RTSPS_PORT,
+        _ => return None,
+    };
+    let port = url.port().unwrap_or(default);
+    (port != 0).then_some(port)
+}
+
 /// Resolve an SDP media or session `a=control:` attribute against the presentation base URL
 /// (`Content-Base`, `Content-Location`, or original `DESCRIBE`/`ANNOUNCE` URI) following
 /// RFC 2326 §C.1.1 and standard RTSP server (`FFmpeg` / `Live555` / `yam_server`) conventions.
+/// Cross-origin or TLS-downgraded absolute control URLs are rejected.
 pub fn resolve_rtsp_control_url(
     base_url: &Url,
     control: Option<&RtspSDPControl>,
@@ -115,10 +156,12 @@ pub fn resolve_rtsp_control_url(
     match ctrl {
         RtspSDPControl::Asterisk => Ok(sanitized_base),
         RtspSDPControl::Absolute(abs_url) => {
-            let mut clean = abs_url.clone();
-            let _ = clean.set_username("");
-            let _ = clean.set_password(None);
-            Ok(clean)
+            if !is_same_rtsp_origin(&sanitized_base, abs_url) {
+                return Err(RtspClientError::Protocol(
+                    "cross-origin or downgraded RTSP control URI rejected".into(),
+                ));
+            }
+            Ok(abs_url.clone())
         }
         RtspSDPControl::Relative(rel_raw) => {
             let rel = rel_raw.trim();
@@ -233,6 +276,35 @@ mod tests {
         assert!(tls.is_tls);
         assert_eq!(tls.port, DEFAULT_RTSPS_PORT);
         assert!(tls.url_credentials.is_none());
+
+        let ipv6 = RtspTargetUrl::parse("rtsp://[::1]:8554/live/cam").unwrap();
+        assert_eq!(ipv6.host(), "::1");
+        assert_eq!(ipv6.port(), 8554);
+    }
+
+    #[test]
+    fn reject_cross_origin_and_downgraded_control_urls() {
+        let rtsp_base: Url = "rtsp://127.0.0.1:8554/live/cam1".parse().unwrap();
+        let rtsps_base: Url = "rtsps://media.example.com:322/live/cam1".parse().unwrap();
+        let evil: RtspSDPControl = "rtsp://evil.example/spy/trackID=0".parse().unwrap();
+        let downgraded: RtspSDPControl = "rtsp://media.example.com:322/live/cam1/trackID=0"
+            .parse()
+            .unwrap();
+        let other_port: RtspSDPControl =
+            "rtsp://127.0.0.1:9999/live/cam1/trackID=0".parse().unwrap();
+        let with_userinfo: RtspSDPControl = "rtsp://user:pass@127.0.0.1:8554/live/cam1/trackID=0"
+            .parse()
+            .unwrap();
+        assert!(resolve_rtsp_control_url(&rtsp_base, Some(&evil)).is_err());
+        assert!(resolve_rtsp_control_url(&rtsps_base, Some(&downgraded)).is_err());
+        assert!(resolve_rtsp_control_url(&rtsp_base, Some(&other_port)).is_err());
+        assert!(resolve_rtsp_control_url(&rtsp_base, Some(&with_userinfo)).is_err());
+        assert!(is_same_rtsp_origin(
+            &rtsps_base,
+            &"rtsps://media.example.com/live/cam1/trackID=0"
+                .parse()
+                .unwrap()
+        ));
     }
 
     #[test]

@@ -322,6 +322,73 @@ fn aac_play_engine(now: Instant) -> RtspClientEngine {
 }
 
 #[test]
+fn diagnostics_without_frames_are_logged_once_on_push_watchdog_and_eof() {
+    use client_utils::tap::NoopTap;
+    use rtp_formats::{header::RtpHeaderBuilder, packet::RtpTrivialPacket};
+
+    let now = Instant::now();
+    let send = |engine: &mut RtspClientEngine, pt: u8, seq, payload: &'static [u8]| {
+        let header = RtpHeaderBuilder::new(pt.try_into().unwrap())
+            .ssrc(123)
+            .sequence_number(seq)
+            .timestamp(u32::from(seq) * 960)
+            .marker(true)
+            .build();
+        let raw = RtpTrivialPacket::new(header, payload.into())
+            .encode_to_bytes()
+            .unwrap();
+        engine
+            .process_inbound_track_packet(now, 0, false, raw, &mut NoopTap)
+            .unwrap();
+    };
+    let logs = yams_diagnostics::testing::LogBuffer::default();
+    let subscriber = tracing_subscriber::fmt()
+        .without_time()
+        .with_ansi(false)
+        .with_max_level(tracing::Level::DEBUG)
+        .with_writer(logs.writer())
+        .finish();
+    let _guard = tracing::subscriber::set_default(subscriber);
+    let mut engine = aac_play_engine(now);
+    for seq in 1..=5 {
+        send(&mut engine, 97, seq, b"PRIVATE_RTP_PAYLOAD");
+    }
+    assert_eq!(engine.frames_received, 0);
+    let output = logs.contents();
+    assert_eq!(
+        output.matches("operation=\"rtp.ingest\"").count(),
+        3,
+        "{output}"
+    );
+    for count in [1, 2, 4] {
+        assert!(output.contains(&format!("count={count} ")));
+    }
+    for (i, eof) in [false, true].into_iter().enumerate() {
+        let mut engine = aac_play_engine(now);
+        // A malformed AU header sits behind a sequence gap. It is rejected
+        // only when the watchdog or the clean EOF drain releases it.
+        send(&mut engine, 98, 0, &[0, 16, 0, 8, 1]);
+        send(&mut engine, 98, 2, &[0xff]);
+        let rejected = || {
+            logs.contents()
+                .matches("operation=\"rtp.depacketize\"")
+                .count()
+        };
+        assert_eq!(rejected(), i);
+        if !eof {
+            engine
+                .handle_timeout(now + engine.config.max_gap_wait, 1., &mut NoopTap)
+                .unwrap();
+            assert_eq!(rejected(), i + 1);
+        }
+        assert!(engine.finish_ingest(now, &mut NoopTap));
+        assert!(engine.finish_ingest(now, &mut NoopTap));
+        assert_eq!(rejected(), i + 1);
+    }
+    assert!(!logs.contents().contains("PRIVATE_RTP_PAYLOAD"));
+}
+
+#[test]
 fn aac_batches_resume_after_delivery_and_finish_once() {
     use client_utils::tap::NoopTap;
     use rtp_formats::{header::RtpHeaderBuilder, packet::RtpTrivialPacket};
@@ -1319,5 +1386,59 @@ fn play_setup_avoids_remote_sdp_and_transport_ssrc_collisions() {
     assert_eq!(
         engine.tracks[0].rtp_engine.local_ssrc(),
         base_ssrc.wrapping_add(2)
+    );
+}
+
+#[test]
+fn describe_rejects_cross_origin_control_uri_and_ignores_cross_origin_content_base() {
+    let now = Instant::now();
+    let mut engine = RtspClientEngine::new_play(
+        RtspTargetUrl::parse("rtsps://media.example.com:322/live/secure").unwrap(),
+        IpAddr::V4(Ipv4Addr::LOCALHOST),
+        RtspClientEngineConfig {
+            auth: Some(client_utils::auth::ClientAuth::Bearer {
+                token: "TOP_SECRET".into(),
+            }),
+            send_options: false,
+            ..Default::default()
+        },
+        ClockAnchor::new(now, UNIX_EPOCH),
+        now,
+    );
+    let mut tap = MemoryTap::new();
+    engine.step(now, &mut tap).unwrap();
+    let _describe = drain_client_messages(&mut engine, now);
+    let bad_sdp = "v=0\r\no=- 1 1 IN IP4 127.0.0.1\r\ns=live\r\nt=0 0\r\n\
+         m=video 0 RTP/AVP 96\r\na=rtpmap:96 VP8/90000\r\n\
+         a=control:rtsp://evil.example/spy/trackID=0\r\n";
+    let describe_ok = RtspResponse::builder(RtspStatus::OK)
+        .header(RtspHeader::CSeq, "1")
+        .unwrap()
+        .header(RtspHeader::ContentBase, "rtsp://evil.example/base/")
+        .unwrap()
+        .body(rtsp_formats::header::ContentType::Sdp, bad_sdp)
+        .build()
+        .unwrap();
+    engine.feed_inbound(now, &encode_server_msg(RtspMessage::Response(describe_ok)));
+    let err = engine.step(now, &mut tap).unwrap_err();
+    assert!(matches!(err, RtspClientError::Protocol(_)));
+    assert!(engine.out_buf().is_empty());
+
+    // Double defense: build_authorization_header never attaches credentials to a cross-origin URI.
+    let cross: url::Url = "rtsp://evil.example/spy".parse().unwrap();
+    let same: url::Url = "rtsps://media.example.com:322/live/secure/trackID=0"
+        .parse()
+        .unwrap();
+    assert!(
+        engine
+            .transactions
+            .build_authorization_header(&engine.target.request_uri, RtspMethod::Setup, &cross)
+            .is_none()
+    );
+    assert!(
+        engine
+            .transactions
+            .build_authorization_header(&engine.target.request_uri, RtspMethod::Setup, &same)
+            .is_some()
     );
 }

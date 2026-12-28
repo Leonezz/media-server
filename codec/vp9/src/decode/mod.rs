@@ -20,7 +20,7 @@ mod transform;
 
 use std::sync::Arc;
 
-use tokio_util::bytes::Buf;
+use bytes::Buf;
 use wire_codec::{
     ByteCursor, ByteReader, StructSchema, WireCodecError, WireDecodeWith, WireInspectWith,
 };

@@ -1,7 +1,7 @@
 use std::{io, sync::Arc};
 
 use analyzer_core::LiveProtocol;
-use client_utils::{dial::DialStage, errors::ClientUtilsError};
+use client_utils::{dial::DialStage, errors::NetworkError};
 use thiserror::Error;
 use yams_diagnostics::{
     Diagnostic, DiagnosticReport, Field, Reason, Value, find_source, reason, typed_causes,
@@ -39,6 +39,12 @@ pub enum CaptureIssue {
     Authentication,
     #[error("TLS setup failed")]
     Tls,
+    #[error("QUIC DATAGRAM not negotiated")]
+    MoqDatagramRequired,
+    #[error("QUIC RESET_STREAM_AT not negotiated")]
+    MoqResetStreamAtRequired,
+    #[error("Required HTTP/3 setting for WebTransport not enabled")]
+    MoqWebTransportSettingRequired,
     #[error("Could not resolve stream host")]
     Resolve,
     #[error("Stream capture failed")]
@@ -243,7 +249,7 @@ impl CaptureFailure {
         match reason.code() {
             "mp4.missing_moov" => Issue::MissingInit,
             "mp4.missing_moof" => Issue::MissingFragment,
-            "http.status" => reason
+            "http.status" | "moq.connect_rejected" => reason
                 .fields()
                 .iter()
                 .find_map(|field| match *field {
@@ -271,6 +277,9 @@ impl CaptureFailure {
             | "moq.tls"
             | "moq.quic_config"
             | "webrtc.dtls" => Issue::Tls,
+            "moq.quic_datagram_required" => Issue::MoqDatagramRequired,
+            "moq.reset_stream_at_required" => Issue::MoqResetStreamAtRequired,
+            "moq.webtransport_setting_required" => Issue::MoqWebTransportSettingRequired,
             "moq.transport" | "moq.peer_transport" => reason
                 .fields()
                 .iter()
@@ -284,16 +293,16 @@ impl CaptureFailure {
                 .unwrap_or(Issue::Other),
             "moq.dns" | "moq.no_addresses" => Issue::Resolve,
             "client.dial" => {
-                for error in typed_causes::<ClientUtilsError>(self) {
+                for error in typed_causes::<NetworkError>(self) {
                     match error {
-                        ClientUtilsError::Dial {
+                        NetworkError::Dial {
                             stage: DialStage::Resolve,
                             ..
                         } => return Issue::Resolve,
-                        ClientUtilsError::ServerName(_)
-                        | ClientUtilsError::TlsInit(_)
-                        | ClientUtilsError::EmptySystemRootStore { .. }
-                        | ClientUtilsError::TlsHandshake(_) => return Issue::Tls,
+                        NetworkError::ServerName(_)
+                        | NetworkError::TlsInit(_)
+                        | NetworkError::EmptySystemRootStore { .. }
+                        | NetworkError::TlsHandshake(_) => return Issue::Tls,
                         _ => {}
                     }
                 }
@@ -319,10 +328,10 @@ mod tests {
     #[test]
     fn empty_system_roots_and_quic_crypto_alerts_classify_as_tls_issues() {
         let empty_roots = Err::<(), _>(MoqClientError::ClientUtils(
-            ClientUtilsError::EmptySystemRootStore {
+            client_utils::errors::ClientUtilsError::Network(NetworkError::EmptySystemRootStore {
                 load_errors: 1,
                 rejected: 0,
-            },
+            }),
         ))
         .ctx(CaptureFailure::Moq, |e| {
             frame!("capture.moq").with_reason(e.diagnostic())

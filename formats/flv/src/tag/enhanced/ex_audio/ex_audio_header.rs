@@ -1,7 +1,7 @@
 use std::collections::HashMap;
 
+use bytes::Bytes;
 use codec_common::FrameType;
-use tokio_util::bytes::Bytes;
 use wire_codec::{InspectLabel, WireSchema};
 
 use crate::{

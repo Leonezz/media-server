@@ -17,7 +17,6 @@ use codec_common::{
         VideoFrameUnit, reader::AnnexBCodec,
     },
 };
-use codec_h26x::annexb::find_annexb_nalu_ranges;
 use codec_h264::{
     avc_decoder_configuration_record::AvcDecoderConfigurationRecord,
     nalu::NalUnit,
@@ -32,9 +31,10 @@ use codec_hevc::{
 };
 use media_core::MediaFrame;
 use mpegps_formats::{
-    MpegPsFormatResult, PsPackHeader, PsPesPacket, PsRecord, START_CODE_PREFIX, Timestamp33,
+    MpegPsFormatResult, PES_START_CODE_PREFIX, PsPackHeader, PsPesPacket, PsRecord, Timestamp33,
     stream_id, stream_type,
 };
+use wire_codec::nalu::find_annexb_nalu_ranges;
 use wire_codec::{WireDecode, WireFrame};
 
 use crate::{
@@ -286,9 +286,11 @@ impl MpegPsDemuxer {
                     // A byte stream may begin between records. Scan within
                     // the existing budget and retain a split start prefix.
                     let skip = self.buf[1..]
-                        .windows(START_CODE_PREFIX.len())
-                        .position(|w| w == START_CODE_PREFIX)
-                        .map_or(self.buf.len() - (START_CODE_PREFIX.len() - 1), |i| i + 1);
+                        .windows(PES_START_CODE_PREFIX.len())
+                        .position(|w| w == PES_START_CODE_PREFIX)
+                        .map_or(self.buf.len() - (PES_START_CODE_PREFIX.len() - 1), |i| {
+                            i + 1
+                        });
                     self.resynced_bytes = self.resynced_bytes.saturating_add(skip);
                     if self.resynced_bytes > MAX_RESYNC_BYTES {
                         self.reset_partial();
@@ -844,7 +846,7 @@ impl HevcParameters {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use mpegps_formats::{ProgramStreamMap, PtsDtsFlags};
+    use mpegps_formats::ProgramStreamMap;
     use wire_codec::WireEncode;
 
     const VIDEO: u8 = stream_id::VIDEO_MIN;
@@ -864,8 +866,8 @@ mod tests {
     fn pes(stream_id: u8, data: &[u8]) -> Vec<u8> {
         PsPesPacket {
             stream_id,
-            pes_packet_length: 0,
-            pts_dts_flags: PtsDtsFlags::None,
+            header_flags: Default::default(),
+            extra_header_bytes: Bytes::new(),
             pts: None,
             dts: None,
             payload: Bytes::copy_from_slice(data),
@@ -882,7 +884,7 @@ mod tests {
             HevcSps::minimal_main(dim, dim, Default::default()).to_nalu(),
             HevcPps::default().to_nalu(),
         ] {
-            data.extend_from_slice(&START_CODE_PREFIX);
+            data.extend_from_slice(&PES_START_CODE_PREFIX);
             data.extend_from_slice(&param.encode_to_vec().unwrap());
         }
         data.extend_from_slice(&[0, 0, 1, 0x26, 1, 0xac, 0x72]);
@@ -1016,8 +1018,8 @@ mod tests {
         let clock = demux.clock;
         let mut packet = PsPesPacket {
             stream_id: VIDEO,
-            pes_packet_length: 0,
-            pts_dts_flags: PtsDtsFlags::PtsOnly,
+            header_flags: Default::default(),
+            extra_header_bytes: Bytes::new(),
             pts: Some(Timestamp33::new_masked(last * STEP)),
             dts: None,
             payload: Bytes::from_static(AVC),
@@ -1169,8 +1171,8 @@ mod tests {
         let audio = |payload: Bytes, pts| {
             PsRecord::Pes(PsPesPacket {
                 stream_id: stream_id::AUDIO_MIN,
-                pes_packet_length: 0,
-                pts_dts_flags: PtsDtsFlags::PtsOnly,
+                header_flags: Default::default(),
+                extra_header_bytes: Bytes::new(),
                 pts: Some(Timestamp33::new_masked(pts)),
                 dts: None,
                 payload,
@@ -1315,5 +1317,21 @@ mod tests {
             .expect("G.711 audio frame");
         assert_eq!(audio.format.sample_format, SampleFormat::S16);
         assert_eq!(audio.format.channels, ChannelLayout::Mono);
+    }
+
+    #[test]
+    fn many_small_pes_records_retain_only_the_partial_tail() {
+        let mut stream = Vec::with_capacity(40_008);
+        for _ in 0..2_000 {
+            stream.extend_from_slice(&[0, 0, 1, 0xBE, 0, 14]);
+            stream.extend_from_slice(&[0xff; 14]);
+        }
+        let tail = [0, 0, 1, 0xE0, 0, 16, 0x80, 0];
+        stream.extend_from_slice(&tail);
+        let mut demux = MpegPsDemuxer::new();
+        let mut out = Vec::new();
+        demux.push(&stream, &mut out).unwrap();
+        assert!(out.is_empty());
+        assert_eq!(&demux.buf[..], &tail);
     }
 }

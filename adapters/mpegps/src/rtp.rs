@@ -14,7 +14,8 @@ use crate::{
 };
 
 pub const DEFAULT_MAX_RTP_PAYLOAD_LEN: usize = 1_400;
-const MAX_RFC4571_FRAME_BYTES: usize = 65_535;
+const RFC4571: wire_codec::rfc4571::Rfc4571Framed =
+    wire_codec::rfc4571::Rfc4571Framed::new(u16::MAX);
 const MAX_RFC4571_BUFFER_BYTES: usize = 256 * 1024;
 
 /// Splits complete MPEG-PS Packs into MTU-sized RTP packets (`PT=96` default, 90 kHz clock).
@@ -32,7 +33,7 @@ impl PsRtpPacketizer {
         initial_seq: u16,
         max_payload_len: usize,
     ) -> MpegPsAdapterResult<Self> {
-        if max_payload_len == 0 || max_payload_len > MAX_RFC4571_FRAME_BYTES - 12 {
+        if max_payload_len == 0 || max_payload_len > wire_codec::rfc4571::MAX_PAYLOAD_BYTES - 12 {
             return Err(MpegPsAdapterError::InvalidMaxPayloadLen {
                 len: max_payload_len,
             });
@@ -205,21 +206,15 @@ impl Rfc4571Framer {
         }
     }
 
-    pub fn encode_bytes(payload: &[u8]) -> MpegPsAdapterResult<Bytes> {
-        let len =
-            u16::try_from(payload.len()).map_err(|_| MpegPsAdapterError::InvalidRfc4571Length {
-                len: payload.len(),
-                max: MAX_RFC4571_FRAME_BYTES,
-            })?;
-        let mut out = BytesMut::with_capacity(2 + payload.len());
-        out.extend_from_slice(&len.to_be_bytes());
-        out.extend_from_slice(payload);
-        Ok(out.freeze())
+    /// A TCP FIN ends a complete sequence only at a length-prefixed record boundary.
+    pub fn has_partial_frame(&self) -> bool {
+        !self.buf.is_empty()
     }
 
     pub fn encode_rtp_packet(packet: &RtpTrivialPacket) -> MpegPsAdapterResult<Bytes> {
-        let raw = packet.encode_to_bytes()?;
-        Self::encode_bytes(&raw)
+        let mut out = BytesMut::new();
+        RFC4571.write_frame(&mut out, |writer| packet.encode(writer))?;
+        Ok(out.freeze())
     }
 
     pub fn push(&mut self, data: &[u8]) -> MpegPsAdapterResult<Vec<Bytes>> {
@@ -231,19 +226,10 @@ impl Rfc4571Framer {
         }
         self.buf.extend_from_slice(data);
         let mut frames = Vec::new();
-        while self.buf.len() >= 2 {
-            let len = usize::from(u16::from_be_bytes([self.buf[0], self.buf[1]]));
-            if len == 0 {
-                return Err(MpegPsAdapterError::InvalidRfc4571Length {
-                    len: 0,
-                    max: MAX_RFC4571_FRAME_BYTES,
-                });
+        while let Some(frame) = RFC4571.decode_frame(&mut self.buf)? {
+            if !frame.is_empty() {
+                frames.push(frame.freeze());
             }
-            if self.buf.len() < 2 + len {
-                break;
-            }
-            let _ = self.buf.split_to(2);
-            frames.push(self.buf.split_to(len).freeze());
         }
         Ok(frames)
     }
@@ -583,12 +569,12 @@ mod tests {
 
     #[test]
     fn timestamp_boundary_commits_before_a_bad_packet_and_waits_for_a_clean_pack() {
-        use mpegps_formats::{PsPesPacket, PtsDtsFlags};
+        use mpegps_formats::PsPesPacket;
         let pack = h264_pack();
         let bad = PsPesPacket {
             stream_id: stream_id::AUDIO_MIN,
-            pes_packet_length: 0,
-            pts_dts_flags: PtsDtsFlags::None,
+            header_flags: Default::default(),
+            extra_header_bytes: Bytes::new(),
             pts: None,
             dts: None,
             payload: Bytes::from_static(&[0xff, 0xf1, 0x4c, 0x80, 0, 0xff, 0xfc]),
@@ -687,13 +673,24 @@ mod tests {
     #[test]
     fn rfc4571_framer_incremental_split_decode() {
         let payload = b"rtp-over-tcp-frame";
-        let wire = Rfc4571Framer::encode_bytes(payload).unwrap();
+        let mut wire = BytesMut::new();
+        RFC4571.encode_frame(payload, &mut wire).unwrap();
         let mut framer = Rfc4571Framer::new();
         let mut out = Vec::new();
         for chunk in wire.chunks(3) {
             out.extend(framer.push(chunk).unwrap());
         }
         assert_eq!(out, vec![Bytes::from_static(payload)]);
+        assert!(!framer.has_partial_frame());
+        assert!(framer.push(&[0, 0, 0, 0]).unwrap().is_empty());
+        assert!(!framer.has_partial_frame());
+        assert!(framer.push(&vec![0; MAX_RFC4571_BUFFER_BYTES + 1]).is_err());
+        assert!(!framer.has_partial_frame());
+        for end in 1..wire.len() {
+            let mut cut = Rfc4571Framer::new();
+            assert!(cut.push(&wire[..end]).unwrap().is_empty());
+            assert!(cut.has_partial_frame());
+        }
     }
 
     #[test]

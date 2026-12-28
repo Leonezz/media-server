@@ -11,11 +11,12 @@ use webrtc_formats::sdp_extension::rfc8445::Candidate;
 use webrtc_proto::{
     ice::{IceAgent, IceAgentConfig, IceRole},
     negotiate::build_client_local_candidates,
-    transport::{
-        BoundUdpSockets, IceTunnelPool, TransportId, WriteError, WriteQueue, bind_dual_stack_udp,
-        detect_default_candidate_ips, resolve_ice_servers,
-    },
+    transport::TransportId,
     types::{IceMode, IceServerConfig},
+};
+use webrtc_transport::{
+    BoundUdpSockets, IceTunnelPool, WriteError, WriteQueue, bind_dual_stack_udp,
+    detect_default_candidate_ips, resolve_ice_servers,
 };
 
 use yams_diagnostics::{Diagnostic, ResultExt, frame};

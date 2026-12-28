@@ -1,5 +1,8 @@
 //! Present bounded decoder evidence without interpreting private coding modes.
-use analyzer_core::{AnalysisEntity, AnalysisSession, FrameId, ViewKind, presentation::PictureId};
+use analyzer_core::{
+    AnalysisEntity, AnalysisSession, FrameId, ViewKind,
+    presentation::{PictureId, PictureOutput},
+};
 use analyzer_playback::{
     dependencies::{Point, ReadRole},
     model::BlockRect,
@@ -77,11 +80,14 @@ fn picture_link(
         return placeholder();
     };
     let graph = session.presentation();
-    let Some(action) = graph.picture(id).and_then(|p| graph.action(p.producer)) else {
+    let Some(picture) = graph.picture(id) else {
+        return placeholder();
+    };
+    let Some(action) = graph.action(picture.producer) else {
         return placeholder();
     };
     let mut label = format!("P{} · #{}", id.0, action.record.0);
-    if action.display.is_none() {
+    if picture.output == PictureOutput::Hidden {
         label.push_str(&format!(" · {}", t!("region_hidden")));
     }
     let key = session.frame(action.record).and_then(|record| {
@@ -182,7 +188,9 @@ pub(super) fn hidden(services: &AppServices, id: FrameId, cx: &App) -> Option<Di
     let graph = session.presentation();
     let hidden = || {
         graph.actions_for_record(id).filter_map(|a| match a.kind {
-            ActionKind::Reconstruct(p) if a.display.is_none() => Some((a.id, p)),
+            ActionKind::Reconstruct(p) if graph.picture(p)?.output == PictureOutput::Hidden => {
+                Some((a.id, p))
+            }
             _ => None,
         })
     };

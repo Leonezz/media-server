@@ -3,7 +3,7 @@ import { Check, Copy, Film, Radio, Volume2, X } from 'lucide-react';
 import { Button } from '@/components/ui/primitives';
 import { formatBytes, formatDurationMs, formatTimeClock, protocolBadgeStyle, cn } from '@/lib/utils';
 import { isPackager } from '@/domains/association';
-import { audioFormat, flvAudioHeader } from '@/domains/telemetry';
+import { audioFormat, flvAudioHeader, videoFormat, videoSize } from '@/domains/telemetry';
 import { frameAudioCodec } from '@/core/media/audio-codec';
 import type {
   CmafIngestSessionSnapshot,
@@ -101,24 +101,25 @@ export function MediaChannelConfigModal({
   // 1. Build Video Config Items
   const videoItems: KvItem[] = [];
   if (vc) {
+    const video = videoFormat(vc);
     videoItems.push(
       { label: '视频编码标准', value: vc.codec, highlight: 'ok' },
-      { label: 'Profile / IDC', value: `${vc.profile_name} (profile_idc=${vc.profile_idc})` },
-      { label: 'Level', value: `Level ${(vc.level_idc / 10).toFixed(1)} (level_idc=${vc.level_idc})` },
-      { label: 'SPS 实测分辨率', value: `${vc.width} × ${vc.height}`, highlight: 'accent' },
-      { label: '色度采样 / 位深', value: `${vc.chroma_format ?? 'YUV420'} · ${vc.bit_depth_luma}-bit` },
+      { label: 'Profile / IDC', value: vc.profile_name ? `${vc.profile_name} (profile_idc=${vc.profile_idc})` : '未声明' },
+      { label: 'Level', value: video.levelDetail },
+      { label: '配置分辨率', value: video.dimensions, highlight: 'accent' },
+      { label: '色度采样 / 位深', value: `${vc.chroma_format ?? '未声明'} · ${video.depth}` },
       {
-        label: 'SPS VUI 帧率 / 实测帧率',
+        label: '声明帧率 / 实测帧率',
         value: `${vc.fps_from_sps ? `${vc.fps_from_sps.toFixed(2)} fps` : '未声明'} / 实测 ${(streamSnap?.video_fps ?? 0).toFixed(1)} fps`,
       },
-      { label: 'SPS 比特长度 / PPS', value: `${vc.sps_bits} bits · ${vc.pps_present ? 'PPS 已就绪 ✓' : '无 PPS'}` },
-      { label: '带内 SPS/PPS 更新次数', value: `${vc.update_count} 次` },
+      { label: '配置内容', value: vc.sps_bits > 0 ? `SPS ${vc.sps_bits} bits · ${video.parameters}` : video.parameters },
+      { label: '配置更新次数', value: `${vc.update_count} 次` },
     );
   }
   if (md && (md.video_codec || md.width || md.video_data_rate)) {
     videoItems.push({
       label: '容器 Metadata 声明 (onMetaData)',
-      value: `codec=${md.video_codec ?? '-'} · ${md.width ?? '-'}×${md.height ?? '-'} · fps=${md.frame_rate ?? '-'} · rate=${md.video_data_rate ?? '-'}kbps`,
+      value: `codec=${md.video_codec ?? '-'} · ${videoSize(md)} · fps=${md.frame_rate ?? '-'} · rate=${md.video_data_rate ?? '-'}kbps`,
     });
   }
   if (gs) {
@@ -507,7 +508,7 @@ export function MediaChannelConfigModal({
               <KvGrid items={videoItems} />
             ) : (
               <div className="p-3 rounded bg-zinc-950 border border-zinc-800 text-xs text-zinc-500">
-                当前节点无视频轨道或尚未收到视频编码配置帧 (SPS/PPS)
+                当前节点无视频轨道或尚未收到视频编码配置帧
               </div>
             )}
           </section>

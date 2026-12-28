@@ -1,10 +1,10 @@
 use std::str::FromStr;
 
+use bytes::{Buf, Bytes};
 use sdp_formats::{
     attributes::extension::{NoopSdpExtensionInspector, SdpExtensionInspector},
     session::Sdp,
 };
-use tokio_util::bytes::{Buf, Bytes};
 use wire_codec::{
     ByteReader, ByteWriter, StructSchema, TextCursor, TextInspect, TextInspectWith, WireDecode,
     WireEncode, WireFrame,

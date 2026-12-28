@@ -101,7 +101,12 @@ impl FourCC {
     pub const AVC3: Self = Self(*b"avc3");
     pub const HVC1: Self = Self(*b"hvc1");
     pub const HEV1: Self = Self(*b"hev1");
+    pub const VVC1: Self = Self(*b"vvc1");
+    pub const VVI1: Self = Self(*b"vvi1");
     pub const AV01: Self = Self(*b"av01");
+    /// Out-of-band AV2 entry and the file brand for both AV2 entry flavours.
+    pub const AV02: Self = Self(*b"av02");
+    pub const AU02: Self = Self(*b"au02");
     pub const VP08: Self = Self(*b"vp08");
     pub const VP09: Self = Self(*b"vp09");
     pub const MP4A: Self = Self(*b"mp4a");
@@ -134,12 +139,16 @@ impl FourCC {
     // Codec configuration & visual/audio auxiliary child boxes
     pub const AVCC: Self = Self(*b"avcC");
     pub const HVCC: Self = Self(*b"hvcC");
+    pub const VVCC: Self = Self(*b"vvcC");
     pub const AV1C: Self = Self(*b"av1C");
+    pub const AV2C: Self = Self(*b"av2C");
+    pub const AU2C: Self = Self(*b"au2C");
     pub const VPCC: Self = Self(*b"vpcC");
     pub const WAVE: Self = Self(*b"wave");
     pub const ESDS: Self = Self(*b"esds");
     pub const DOPS: Self = Self(*b"dOps");
     pub const PASP: Self = Self(*b"pasp");
+    pub const PIXI: Self = Self(*b"pixi");
     pub const BTRT: Self = Self(*b"btrt");
     pub const COLR: Self = Self(*b"colr");
     pub const CLAP: Self = Self(*b"clap");

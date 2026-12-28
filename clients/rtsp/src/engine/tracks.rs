@@ -143,6 +143,28 @@ pub(super) struct ClientTrackState {
 }
 
 impl ClientTrackState {
+    fn malformed(
+        &mut self,
+        track_index: usize,
+        rtcp: bool,
+        bytes: usize,
+        error: &rtp_session::errors::RtpSessionError,
+    ) {
+        if let Some(count) = self.drops.record(rtcp) {
+            yams_diagnostics::log_failure!(
+                DEBUG,
+                "rtp.decode",
+                error,
+                yams_diagnostics::Diagnostic::diagnostic_or(error, "rtp.malformed"),
+                "Discarding malformed RTSP client track packet",
+                track_index = track_index,
+                rtcp = rtcp,
+                bytes = bytes,
+                count = count
+            );
+        }
+    }
+
     pub(super) fn deadline(&self, sink_ready: bool) -> Instant {
         let rtcp = self.rtp_engine.poll_timeout();
         match &self.pipeline {
@@ -222,10 +244,8 @@ impl RtspClientEngine {
                 }
                 _ => None,
             };
-            if let Some(out) = flushed
-                && (!out.frames.is_empty() || !out.dtmf_events.is_empty())
-            {
-                self.emit_ingested_frames(now, idx, out, tap);
+            if let Some(out) = flushed {
+                self.handle_ingest_output(now, idx, out, tap);
             }
         }
 
@@ -240,7 +260,7 @@ impl RtspClientEngine {
             if let ClientTrackPipeline::Ingest(ingest) = &mut self.tracks[idx].pipeline {
                 let out = ingest.finish();
                 finished &= !out.more;
-                self.emit_ingested_frames(now, idx, out, tap);
+                self.handle_ingest_output(now, idx, out, tap);
             }
         }
         finished
@@ -685,9 +705,7 @@ impl RtspClientEngine {
                 Ok(plain) => Bytes::from(plain),
                 Err(error) => {
                     let error = rtp_session::errors::RtpSessionError::from(error);
-                    track
-                        .drops
-                        .malformed(track_index, is_rtcp, payload.len(), &error);
+                    track.malformed(track_index, is_rtcp, payload.len(), &error);
                     return Ok(());
                 }
             }
@@ -714,9 +732,7 @@ impl RtspClientEngine {
             let (_, feedback_events) = match track.rtp_engine.on_inbound_rtcp_bytes(now, &payload) {
                 Ok(packet) => packet,
                 Err(error) => {
-                    track
-                        .drops
-                        .malformed(track_index, is_rtcp, payload.len(), &error);
+                    track.malformed(track_index, is_rtcp, payload.len(), &error);
                     return Ok(());
                 }
             };
@@ -789,9 +805,7 @@ impl RtspClientEngine {
         let pkt = match track.rtp_engine.on_inbound_rtp_bytes(now, &payload) {
             Ok(packet) => packet,
             Err(error) => {
-                track
-                    .drops
-                    .malformed(track_index, is_rtcp, payload.len(), &error);
+                track.malformed(track_index, is_rtcp, payload.len(), &error);
                 return Ok(());
             }
         };
@@ -848,19 +862,19 @@ impl RtspClientEngine {
                 track.lineage.record(timestamp, seq, unit_id);
             }
         }
-        if !out.frames.is_empty() || !out.dtmf_events.is_empty() {
-            self.emit_ingested_frames(now, track_index, out, tap);
-        }
+        self.handle_ingest_output(now, track_index, out, tap);
         Ok(())
     }
 
-    fn emit_ingested_frames<T: WireTap>(
+    // A rejected packet can produce a diagnostic without any media or DTMF.
+    fn handle_ingest_output<T: WireTap>(
         &mut self,
         now: Instant,
         track_index: usize,
         out: RtpIngestOutput,
         tap: &mut T,
     ) {
+        yams_diagnostics::log_samples!(out.diagnostics);
         for item in out.frames {
             let frame = item.frame;
             let frame_seq = self.tap_seq.next_frame_seq();

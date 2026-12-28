@@ -344,14 +344,14 @@ async fn cancelled_setup_releases_a_pending_slot_without_waiting_for_the_source(
 }
 
 struct ReservedSource(
-    stream_center::events::PublicationKey,
+    stream_types::PublicationKey,
     Arc<tokio::sync::Semaphore>,
     Arc<std::sync::atomic::AtomicUsize>,
 );
 impl SourceProvider for ReservedSource {
     fn retain(
         &self,
-        _: &stream_center::events::PublicationKey,
+        _: &stream_types::PublicationKey,
     ) -> stream_center::errors::StreamCenterResult<Option<server_utils::playback::SourceLease>>
     {
         panic!("initial playback must acquire by authorized stream")
@@ -379,7 +379,7 @@ async fn whep_waits_for_the_receivable_tracks_and_answers_only_those_sections() 
     impl SourceProvider for Observe {
         fn retain(
             &self,
-            _: &stream_center::events::PublicationKey,
+            _: &stream_types::PublicationKey,
         ) -> stream_center::errors::StreamCenterResult<Option<server_utils::playback::SourceLease>>
         {
             panic!("initial playback must acquire by authorized stream")

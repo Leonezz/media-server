@@ -27,8 +27,10 @@ impl<T: WireTap> Session<'_, T> {
                     // A required catalog subscription failed before the batch was ready.
                     MoqClientEngineEvent::ObjectRejected { error, .. } => return Err(error.into()),
                     MoqClientEngineEvent::PublishFailed(error) => return Err(error.into()),
-                    MoqClientEngineEvent::RequestRejected { code, .. } => {
-                        return Err(MoqClientError::RequestRejected { code });
+                    MoqClientEngineEvent::RequestRejected {
+                        code, retry_after, ..
+                    } => {
+                        return Err(MoqClientError::RequestRejected { code, retry_after });
                     }
                     MoqClientEngineEvent::ProtocolError(error) => {
                         return Err(MoqClientError::Proto(error));
@@ -36,7 +38,15 @@ impl<T: WireTap> Session<'_, T> {
                     MoqClientEngineEvent::Closed(reason) => {
                         return Err(MoqClientError::ConnectionClosed(reason));
                     }
-                    MoqClientEngineEvent::SetupCompleted { .. }
+                    MoqClientEngineEvent::PublishDone { status_code, .. }
+                        if status_code
+                            != moq_formats::transport::error_codes::PublishDoneCode::TrackEnded =>
+                    {
+                        return Err(MoqClientError::PublishDone { status_code });
+                    }
+                    MoqClientEngineEvent::PublishDone { .. }
+                    | MoqClientEngineEvent::FillAborted { .. }
+                    | MoqClientEngineEvent::SetupCompleted { .. }
                     | MoqClientEngineEvent::VideoTrack { .. }
                     | MoqClientEngineEvent::MediaInterrupted { .. }
                     | MoqClientEngineEvent::Frame(_)

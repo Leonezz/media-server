@@ -2,10 +2,11 @@
 
 use std::time::{Duration, Instant};
 
+use bytes::BytesMut;
 use media_core::MediaFrame;
 use mpegts_adapter::{
     DemuxTraceEvent, MpegTsAdapterError, MpegTsDemuxConfig, MpegTsMuxConfig, MpegTsMuxer,
-    MpegTsStreamDemuxEngine, ns_to_ts_ticks_mod33,
+    MpegTsStreamDemuxEngine, ns_to_ticks_mod33,
 };
 use mpegts_formats::TS_PACKET_LEN;
 use rtp_formats::{
@@ -20,7 +21,6 @@ use sdp_formats::{
     attributes::rtpmap::RtpMap,
     session::{SDPMediaDescription, SDPMediaLine, SDPMediaProtocol, SDPMediaType, SDPRangedPort},
 };
-use tokio_util::bytes::BytesMut;
 
 use crate::{errors::RtpAdapterError, sdp::RtpTrackSpec};
 
@@ -110,9 +110,8 @@ impl RtpMp2tMuxBridge {
         if self.scratch.is_empty() {
             return Ok(());
         }
-        let ts_90k =
-            ns_to_ts_ticks_mod33(frame.get_decode_timestamp_ns(), self.base_timestamp_ticks).get()
-                as u32;
+        let ts_90k = ns_to_ticks_mod33(frame.get_decode_timestamp_ns(), self.base_timestamp_ticks)
+            .get() as u32;
         self.packetizer.push_ts_bytes(&self.scratch, ts_90k, out)?;
         Ok(())
     }
@@ -268,12 +267,19 @@ impl RtpMp2tDemuxBridge {
     where
         F: FnMut(DemuxTraceEvent<'_>),
     {
+        let ts_packets_received = &mut self.ts_packets_received;
+        let mut record = |ev: DemuxTraceEvent<'_>| {
+            if matches!(ev, DemuxTraceEvent::Packet(_)) {
+                *ts_packets_received += 1;
+            }
+            on_event(ev);
+        };
         for pkt in packets {
             let seq = pkt.header.sequence_number;
             if let Some(expected) = self.expected_seq
                 && seq != expected
             {
-                self.demux.notify_discontinuity();
+                self.demux.notify_discontinuity_traced(&mut record)?;
             }
             self.expected_seq = Some(seq.wrapping_add(1));
             if pkt.payload.is_empty() {
@@ -290,13 +296,7 @@ impl RtpMp2tDemuxBridge {
                     .into(),
                 ));
             }
-            let ts_packets_received = &mut self.ts_packets_received;
-            self.demux.push_bytes_traced(&pkt.payload, |ev| {
-                if matches!(ev, DemuxTraceEvent::Packet(_)) {
-                    *ts_packets_received += 1;
-                }
-                on_event(ev);
-            })?;
+            self.demux.push_bytes_traced(&pkt.payload, &mut record)?;
         }
         Ok(())
     }
@@ -328,6 +328,7 @@ impl yams_diagnostics::Diagnostic for BridgeError {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use bytes::Bytes;
     use codec_common::{
         FrameType, MediaFrameTimestamp,
         video::{VideoCodecCommon, VideoConfig, VideoFrameInfo, VideoFrameUnit},
@@ -338,7 +339,6 @@ mod tests {
         pps::Pps,
         sps::{Sps, chroma_format_idc::ChromaFormatIdc},
     };
-    use tokio_util::bytes::Bytes;
     use wire_codec::WireDecode;
 
     #[test]

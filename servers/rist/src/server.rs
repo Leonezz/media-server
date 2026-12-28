@@ -26,8 +26,9 @@ use server_utils::auth::{
     AdmissionService, AuthCredential, AuthProtocol, PlayIntent, PublishIntent, RequestMeta,
     authorize,
 };
+use server_utils::playback::Playback;
 use stream_center::{
-    events::{PublishRequest, SubscribeRequest},
+    events::PublishRequest,
     stream_center::StreamCenterHandle,
     stream_source::{PlayProtocol, PublishProtocol},
 };
@@ -39,7 +40,7 @@ use tokio::{
 use tokio_util::sync::CancellationToken;
 use uuid::Uuid;
 use wire_codec::WireDecode;
-use yams_diagnostics::{DiagnosticReport, FailureCount};
+use yams_diagnostics::{Diagnostic, DiagnosticReport, FailureCount};
 
 use crate::{
     config::{RistServerConfig, RistServerMode},
@@ -266,6 +267,7 @@ pub struct PreparedRistServer {
     local_addr: SocketAddr,
     rtcp_local_addr: Option<SocketAddr>,
     center: StreamCenterHandle,
+    playback: Playback,
     admission: AdmissionService,
     obs_hub: Option<ObservabilityHub>,
 }
@@ -298,9 +300,15 @@ impl PreparedRistServer {
             local_addr,
             rtcp_local_addr,
             center,
+            playback: Playback::default(),
             admission,
             obs_hub,
         })
+    }
+
+    pub fn with_playback(mut self, playback: Playback) -> Self {
+        self.playback = playback;
+        self
     }
 
     pub fn local_addr(&self) -> SocketAddr {
@@ -342,7 +350,7 @@ impl PreparedRistServer {
                     match r {
                         Ok((n, peer)) => (Bytes::copy_from_slice(&buf_rtp[..n]), peer, false),
                         Err(err) => {
-                            if let Some(count) = recv_failures.record() {
+                            if let Some(count) = recv_failures.record_at(Instant::now()) {
                                 tracing::debug!(operation = "rist.recv_rtp", count, kind = ?err.kind(), "UDP recv error");
                             }
                             continue;
@@ -358,7 +366,7 @@ impl PreparedRistServer {
                     match r {
                         Ok((n, peer)) => (Bytes::copy_from_slice(&buf_rtcp[..n]), peer, true),
                         Err(err) => {
-                            if let Some(count) = recv_failures.record() {
+                            if let Some(count) = recv_failures.record_at(Instant::now()) {
                                 tracing::debug!(operation = "rist.recv_rtcp", count, kind = ?err.kind(), "UDP recv error");
                             }
                             continue;
@@ -384,7 +392,7 @@ impl PreparedRistServer {
                     InboundDatagram::RtpOrGre { now, bytes: raw }
                 };
                 if tx.try_send(msg).is_err()
-                    && let Some(count) = drop_failures.record()
+                    && let Some(count) = drop_failures.record_at(Instant::now())
                 {
                     tracing::debug!(
                         operation = "rist.session_queue_full",
@@ -413,7 +421,7 @@ impl PreparedRistServer {
             };
 
             let Ok(permit) = session_sem.clone().try_acquire_owned() else {
-                if let Some(count) = drop_failures.record() {
+                if let Some(count) = drop_failures.record_at(Instant::now()) {
                     tracing::debug!(
                         operation = "rist.max_sessions",
                         count,
@@ -451,6 +459,7 @@ impl PreparedRistServer {
             let config = self.config.clone();
             let stream_id = stream_id.clone();
             let center = self.center.clone();
+            let playback = self.playback.clone();
             let admission = self.admission.clone();
             let obs_hub = self.obs_hub.clone();
             let registry = registry.clone();
@@ -485,6 +494,7 @@ impl PreparedRistServer {
                             config,
                             stream_id,
                             center,
+                            playback,
                             admission,
                             obs_hub,
                             registry,
@@ -529,7 +539,7 @@ async fn exec_actions(
                 match peers.rtp_or_gre.send_to(&b, peers.peer_rtp_or_gre).await {
                     Ok(_) => obs.record_tx(),
                     Err(err) => {
-                        if let Some(count) = send_failures.record() {
+                        if let Some(count) = send_failures.record_at(Instant::now()) {
                             tracing::debug!(
                                 operation = "rist.send_rtp",
                                 count,
@@ -545,7 +555,7 @@ async fn exec_actions(
                     match sock.send_to(&b, peer).await {
                         Ok(_) => obs.record_tx(),
                         Err(err) => {
-                            if let Some(count) = send_failures.record() {
+                            if let Some(count) = send_failures.record_at(Instant::now()) {
                                 tracing::debug!(
                                     operation = "rist.send_rtcp",
                                     count,
@@ -611,7 +621,14 @@ async fn run_ingest_session(
     let (_, intent, grant) = auth.into_parts();
     let mut pub_req = PublishRequest::new(PublishProtocol::RIST, intent.stream);
     pub_req.endpoint = EndpointInfo::new(Some(session_id.clone()), Some(peer_rtp));
-    let publication = match center.publish(pub_req).await {
+    pub_req.attributes = grant.attributes.clone();
+    let published = tokio::select! {
+        biased;
+        _ = cancel.cancelled() => return,
+        _ = grant.expired() => return,
+        published = center.publish(pub_req) => published,
+    };
+    let publication = match published {
         Ok(p) => p,
         Err(err) => {
             lock_registry(&registry).set_cooldown(peer_rtp, Instant::now());
@@ -653,9 +670,11 @@ async fn run_ingest_session(
         obs_hub.as_ref(),
         &session_id,
         peer_rtp,
+        &publication.key().stream_id,
         profile_label(config.profile),
         "publish",
     );
+    obs.bind_publication(publication.id());
     let mut cfg = RistSessionConfig::new(config.profile, 0x5249_5354);
     cfg.virt_dst_port = config.virt_dst_port;
     cfg.buffer_ms = config.buffer_ms;
@@ -682,18 +701,26 @@ async fn run_ingest_session(
         Ok(acts) => exec_actions(peers, acts, &obs, &mut ts_out, &mut send_failures).await,
         Err(err) => {
             if tracing::enabled!(tracing::Level::DEBUG) {
-                let report = DiagnosticReport::capture(&err);
+                let report = DiagnosticReport::capture(&err)
+                    .with_fallback(err.diagnostic_or("rist.first_packet"));
                 tracing::debug!(operation = "rist.first_packet", session_id, code = report.code(), error = %report);
             }
             true
         }
     };
 
-    while !closed {
+    let mut ingress = server_utils::ingress::LiveIngress::new(
+        &publication,
+        &cancel,
+        grant.expires_at,
+        &session_id,
+    );
+    'ingest: while !closed {
         for ts in ts_out.drain(..) {
             if let Err(err) = demux.push_bytes(&ts, &mut frames) {
                 if tracing::enabled!(tracing::Level::WARN) {
-                    let report = DiagnosticReport::capture(&err);
+                    let report = DiagnosticReport::capture(&err)
+                        .with_fallback(err.diagnostic_or("rist.ts_demux"));
                     tracing::warn!(
                         operation = "rist.ts_demux",
                         session_id,
@@ -707,12 +734,8 @@ async fn run_ingest_session(
                 break;
             }
             for frame in frames.drain(..) {
-                if matches!(
-                    publication.try_send(frame),
-                    Err(stream_center::events::PublishError::Closed(_))
-                ) {
-                    closed = true;
-                    break;
+                if ingress.send(frame, engine.idle_deadline()).await.is_break() {
+                    break 'ingest;
                 }
             }
         }
@@ -746,10 +769,10 @@ async fn run_ingest_session(
                         .await;
                     }
                     Err(err) => {
-                        if let Some(count) = pkt_failures.record()
+                        if let Some(count) = pkt_failures.record_at(Instant::now())
                             && tracing::enabled!(tracing::Level::DEBUG)
                         {
-                            let report = DiagnosticReport::capture(&err);
+                            let report = DiagnosticReport::capture(&err).with_fallback(err.diagnostic_or("rist.ingest_packet"));
                             tracing::debug!(
                                 operation = "rist.ingest_packet",
                                 session_id,
@@ -785,6 +808,8 @@ async fn run_ingest_session(
             }
         }
     }
+    obs.sync_engine_counters(engine.rexmit_packets, engine.repaired_packets);
+    obs.close("ended");
     if let Err(err) = publication.close().await
         && tracing::enabled!(tracing::Level::DEBUG)
     {
@@ -800,6 +825,7 @@ async fn run_egress_session(
     config: RistServerConfig,
     stream_id: StreamIdentifier,
     center: StreamCenterHandle,
+    playback: Playback,
     admission: AdmissionService,
     obs_hub: Option<ObservabilityHub>,
     registry: SharedRegistry,
@@ -869,6 +895,7 @@ async fn run_egress_session(
         obs_hub.as_ref(),
         &session_id,
         peer_rtp,
+        &intent.stream,
         profile_label(config.profile),
         "play",
     );
@@ -893,6 +920,7 @@ async fn run_egress_session(
                     "failed to generate CSPRNG tokens for RIST egress session"
                 );
             }
+            obs.close("randomness_failed");
             return;
         }
     };
@@ -905,6 +933,8 @@ async fn run_egress_session(
     let mut ts_out = Vec::new();
     let mut ts_buf = BytesMut::new();
     let mut send_failures = FailureCount::default();
+    let mut confirmation_failures = FailureCount::default();
+    let mut mux_failures = FailureCount::default();
     let mut pkt_failures = FailureCount::default();
     let peers = PeerSockets {
         rtp_or_gre: &rtp_or_gre,
@@ -931,6 +961,7 @@ async fn run_egress_session(
                     "failed to build RIST egress echo challenge"
                 );
             }
+            obs.close("challenge_failed");
             return;
         }
     };
@@ -943,6 +974,7 @@ async fn run_egress_session(
     )
     .await
     {
+        obs.close("send_failed");
         return;
     }
     let confirm_deadline =
@@ -950,8 +982,8 @@ async fn run_egress_session(
     let mut confirmed = false;
     while !confirmed {
         tokio::select! {
-            _ = cancel.cancelled() => return,
-            _ = grant.expired() => return,
+            _ = cancel.cancelled() => { obs.close("cancelled"); return; }
+            _ = grant.expired() => { obs.close("expired"); return; }
             _ = tokio::time::sleep_until(confirm_deadline) => {
                 lock_registry(&registry).set_cooldown(peer_rtp, Instant::now());
                 tracing::debug!(
@@ -959,10 +991,10 @@ async fn run_egress_session(
                     session_id,
                     "dropped unconfirmed RIST egress peer before subscribing"
                 );
-                return;
+                obs.close("unconfirmed"); return;
             }
             msg = rx.recv() => {
-                let Some(dgram) = msg else { return; };
+                let Some(dgram) = msg else { obs.close("disconnected"); return; };
                 obs.record_rx();
                 let verified = match dgram {
                     InboundDatagram::RtpOrGre { now, bytes }
@@ -980,7 +1012,7 @@ async fn run_egress_session(
                 };
                 if verified {
                     confirmed = true;
-                } else if let Some(count) = pkt_failures.record() {
+                } else if let Some(count) = confirmation_failures.record_at(Instant::now()) {
                     tracing::debug!(
                         operation = "rist.egress_confirm",
                         session_id,
@@ -992,9 +1024,14 @@ async fn run_egress_session(
         }
     }
 
-    let mut sub_req = SubscribeRequest::current(PlayProtocol::RIST, intent.stream, intent.options);
-    sub_req.endpoint = EndpointInfo::new(Some(session_id.clone()), Some(peer_rtp));
-    let mut sub = match center.subscribe(sub_req).await {
+    let endpoint = EndpointInfo::new(Some(session_id.clone()), Some(peer_rtp));
+    let subscribed = tokio::select! {
+        biased;
+        _ = cancel.cancelled() => { obs.close("cancelled"); return; }
+        _ = grant.expired() => { obs.close("expired"); return; }
+        subscribed = playback.subscribe(&center, PlayProtocol::RIST, intent, endpoint, grant.attributes.clone()) => subscribed,
+    };
+    let mut sub = match subscribed {
         Ok(s) => s,
         Err(err) => {
             lock_registry(&registry).set_cooldown(peer_rtp, Instant::now());
@@ -1008,14 +1045,17 @@ async fn run_egress_session(
                     "failed to subscribe for RIST egress"
                 );
             }
+            obs.close("subscribe_failed");
             return;
         }
     };
+    obs.bind_publication(sub.publication().id);
     let mut muxer = match MpegTsMuxer::new(MpegTsMuxConfig::default()) {
         Ok(m) => m,
         Err(err) => {
             if tracing::enabled!(tracing::Level::ERROR) {
-                let report = DiagnosticReport::capture(&err);
+                let report = DiagnosticReport::capture(&err)
+                    .with_fallback(err.diagnostic_or("rist.mux_init"));
                 tracing::error!(operation = "rist.mux_init", session_id, code = report.code(), error = %report);
             }
             if let Err(close_err) = sub.close().await
@@ -1024,6 +1064,7 @@ async fn run_egress_session(
                 let report = DiagnosticReport::capture(&close_err);
                 tracing::debug!(operation = "rist.subscription_close", session_id, code = report.code(), error = %report);
             }
+            obs.close("mux_failed");
             return;
         }
     };
@@ -1043,10 +1084,10 @@ async fn run_egress_session(
                         }
                         ts_buf.clear();
                         if let Err(err) = muxer.push_frame(&frame, &mut ts_buf) {
-                            if let Some(count) = pkt_failures.record()
+                            if let Some(count) = mux_failures.record_at(Instant::now())
                                 && tracing::enabled!(tracing::Level::DEBUG)
                             {
-                                let report = DiagnosticReport::capture(&err);
+                                let report = DiagnosticReport::capture(&err).with_fallback(err.diagnostic_or("rist.ts_mux"));
                                 tracing::debug!(operation = "rist.ts_mux", session_id, count, code = report.code(), error = %report);
                             }
                             continue;
@@ -1109,10 +1150,10 @@ async fn run_egress_session(
                         .await;
                     }
                     Err(err) => {
-                        if let Some(count) = pkt_failures.record()
+                        if let Some(count) = pkt_failures.record_at(Instant::now())
                             && tracing::enabled!(tracing::Level::DEBUG)
                         {
-                            let report = DiagnosticReport::capture(&err);
+                            let report = DiagnosticReport::capture(&err).with_fallback(err.diagnostic_or("rist.egress_packet"));
                             tracing::debug!(operation = "rist.egress_packet", session_id, count, code = report.code(), error = %report);
                         }
                     }
@@ -1142,6 +1183,8 @@ async fn run_egress_session(
         }
         ts_out.clear();
     }
+    obs.sync_engine_counters(engine.rexmit_packets, engine.repaired_packets);
+    obs.close("ended");
     if let Err(err) = sub.close().await
         && tracing::enabled!(tracing::Level::DEBUG)
     {

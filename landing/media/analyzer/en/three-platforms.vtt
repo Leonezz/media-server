@@ -1,0 +1,51 @@
+WEBVTT
+
+00:00:00.000 --> 00:00:04.000
+[A train approaches]
+We changed one byte. Can you spot it?
+
+00:00:04.000 --> 00:00:07.500 line:4%
+Analyzer flags a jump backwards
+in decode time.
+
+00:00:07.500 --> 00:00:09.500 line:4%
+The warning takes us to record #464.
+
+00:00:09.500 --> 00:00:14.500 line:4%
+On the same video track, decode time
+drops from 5,972 to 5,922 ms.
+
+00:00:14.500 --> 00:00:16.700 line:4%
+The bitstream view highlights the timestamp.
+
+00:00:16.700 --> 00:00:20.250 line:4%
+Only the last byte changed,
+from 0x76 to 0x22.
+
+00:00:20.250 --> 00:00:22.400 line:4%
+Here’s the keyframe at #464.
+
+00:00:22.400 --> 00:00:26.000 line:4%
+Now compare a nearby P-frame’s motion
+vectors with its reference picture.
+
+00:00:26.000 --> 00:00:28.000 line:4%
+Drag to select part of the waveform.
+
+00:00:28.000 --> 00:00:32.000 line:4%
+[Train passing]
+That’s the 3.41-second selection.
+
+00:00:32.000 --> 00:00:34.700 line:4%
+Export a Markdown or JSON report.
+
+00:00:34.700 --> 00:00:37.850 line:4%
+Use the record number to revisit the error.
+
+00:00:37.850 --> 00:00:43.600 line:4%
+macOS, Windows and Ubuntu all flag
+the same 50 ms rollback at #464.
+
+00:00:43.600 --> 00:00:48.000 line:6%
+[Train recedes]
+YAMS Analyzer. From a frame to a byte.

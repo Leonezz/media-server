@@ -1,6 +1,6 @@
 use std::collections::HashMap;
 
-use tokio_util::bytes::Bytes;
+use bytes::Bytes;
 use wire_codec::{InspectLabel, WireSchema};
 
 use crate::{
@@ -249,6 +249,7 @@ pub struct VideoTrackInfo {
 #[wire_transient(
     composition_time,
     unit = "ms",
+    quantity = CompositionOffsetMs,
     doc = "Signed 24-bit composition time offset (PTS minus DTS) present for AVC and HEVC CodedFrames packets.",
     reference(spec = media_standards::ENHANCED_RTMP_V1, role = syntax)
 )]
