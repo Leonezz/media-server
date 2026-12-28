@@ -72,7 +72,7 @@ pub(super) fn inspect(
         );
         tree.output_budget_exhausted = true;
     }
-    let (subtree, codec_error) = (binding.sample)(body, framing, parameters);
+    let (subtree, codec_error) = (binding.sample)(body, framing, parameters.into());
     tree.mount_subtree(payload_id, offset, subtree);
     (raw, tree, error.or(codec_error))
 }

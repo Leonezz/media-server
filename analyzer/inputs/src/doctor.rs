@@ -1944,6 +1944,7 @@ mod tests {
                 frame.id,
                 crate::ingest::mp4::Mp4Record {
                     duration_omitted: false,
+                    inspection_only: false,
                     sync: None,
                     edited_ns: None,
                     delivered: false,
@@ -2211,6 +2212,7 @@ mod tests {
         let mk_mp4_record =
             |seq: u64, dts_ms: u64, pts_ms: u64, dur_ms: u32| crate::ingest::mp4::Mp4Record {
                 duration_omitted: false,
+                inspection_only: false,
                 sync: None,
                 edited_ns: None,
                 delivered: false,
@@ -2771,6 +2773,7 @@ mod tests {
                 frame_id,
                 crate::ingest::mp4::Mp4Record {
                     duration_omitted: false,
+                    inspection_only: false,
                     sync: None,
                     edited_ns: None,
                     delivered: false,
@@ -3153,6 +3156,7 @@ mod tests {
                 frame.id,
                 crate::ingest::mp4::Mp4Record {
                     duration_omitted: false,
+                    inspection_only: false,
                     sync: None,
                     edited_ns: None,
                     delivered: false,

@@ -386,7 +386,16 @@ fn trailing_bits(b: &mut impl BitCursor) -> wire_codec::WireCodecResult<()> {
 
 impl SliceSps {
     pub(crate) fn decode_rbsp<C: BitCursor>(b: &mut C) -> HevcCodecResult<Self> {
+        Self::decode_with_prefix(b, |_| {})
+    }
+
+    /// Only a complete prefix can identify a slot for invalidation on later failure.
+    pub(super) fn decode_with_prefix<C: BitCursor>(
+        b: &mut C,
+        prefix: impl FnOnce(&HevcSps),
+    ) -> HevcCodecResult<Self> {
         let sps = HevcSps::decode_rbsp(b)?;
+        prefix(&sps);
         let f = HevcSps::F;
         let poc_lsb_bits = b.try_map_ue(f.log2_max_pic_order_cnt_lsb_minus4, |v| {
             if v > 12 {
@@ -793,9 +802,18 @@ impl SlicePps {
     /// H.265 §7.3.2.3.1. The PPS can arrive before its SPS, so use the
     /// widest supported bounds for values depending on bit depth or CTB size.
     pub(crate) fn decode_rbsp<C: BitCursor>(b: &mut C) -> HevcCodecResult<Self> {
+        Self::decode_with_prefix(b, |_| {})
+    }
+
+    pub(super) fn decode_with_prefix<C: BitCursor>(
+        b: &mut C,
+        prefix: impl FnOnce(&HevcPps),
+    ) -> HevcCodecResult<Self> {
         let f = Self::F;
+        let pps = HevcPps::decode_rbsp(b)?;
+        prefix(&pps);
         let mut out = Self {
-            pps: HevcPps::decode_rbsp(b)?,
+            pps,
             ..Self::default()
         };
         out.sign_data_hiding_enabled_flag = b.bit(f.sign_data_hiding_enabled_flag)?;

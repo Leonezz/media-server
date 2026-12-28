@@ -264,6 +264,10 @@ mod tests {
     fn hevc_projected_units_use_decode_order_and_only_charge_base_prefixes() {
         use crate::index::{parameters::ParameterTimeline, references::ReferenceIndex};
         use crate::{ByteBacking, ByteSource, RecordContext, SnapshotVec, SourceUnit, SubUnit};
+        use crate::{
+            ParameterKind::{Pps, Sps, Vps},
+            ParameterOutcome::{Ignored, Rejected},
+        };
         use tokio_util::bytes::Bytes;
 
         let session = Inputs::from_bytes("fields.mp4", BASE.into(), None).unwrap();
@@ -272,9 +276,17 @@ mod tests {
         let extra = source.len();
         source.extend_from_slice(&[0x4e, 9]); // readable enhancement-layer header only
         let parameter_headers = source.len();
-        // Enhancement VPS/SPS/PPS and a base SPS. Only the headers
-        // are readable; none of the declared bodies may be gathered.
-        source.extend_from_slice(&[0x40, 9, 0x42, 9, 0x44, 9, 0x42, 1]);
+        // Only the headers are readable. The last PPS has temporal_id_plus1 = 0.
+        let unreadable = [
+            ([0x40, 9], 256, Vps, Ignored),
+            ([0x42, 9], 256, Sps, Ignored),
+            ([0x44, 9], 256, Pps, Ignored),
+            ([0x42, 1], usize::from(u16::MAX) + 1, Sps, Rejected),
+            ([0x44, 0], 256, Pps, Rejected),
+        ];
+        for (header, ..) in unreadable {
+            source.extend_from_slice(&header);
+        }
         let source = ByteSource::from_bytes("projected", source.into());
         let mut units = SnapshotVec::default();
         let mut projected = Vec::new();
@@ -329,7 +341,7 @@ mod tests {
             before = after;
         }
         frame.sub_units = units.iter().rev().map(|u| u.id).collect();
-        let run = |projection: &[SourceUnit]| {
+        let run = |projection: &[SourceUnit], expected: Option<_>| {
             let record = RecordContext {
                 format: crate::formats::MPEG_TS,
                 source: &source,
@@ -343,6 +355,14 @@ mod tests {
             };
             let mut params = ParameterTimeline::default();
             params.observe_projected(record, projection).unwrap();
+            let changes = params.changes_for(frame.id);
+            assert_eq!(changes.len(), 3 + usize::from(expected.is_some()));
+            if let Some(expected) = expected {
+                let change = changes.last().unwrap();
+                assert_eq!((change.kind, change.outcome), expected);
+                assert_eq!(change.unit, None);
+                assert_eq!(change.ordinal as usize, units.len());
+            }
             let slice = &units[5];
             assert!(
                 params
@@ -361,12 +381,13 @@ mod tests {
                 Some(projection),
                 Some(&params),
             );
+            let selected = index.selections.activation(slice.id).unwrap();
+            assert_eq!(selected.pps.unwrap().unit, Some(units[2].id));
+            assert_eq!(selected.sps.unwrap().unit, Some(units[1].id));
+            assert_eq!(selected.vps.unwrap().unit, Some(units[0].id));
             index.picture(frame.id).unwrap().timing().unwrap().clone()
         };
-        for (index, length) in [256, 256, 256, usize::from(u16::MAX) + 1]
-            .into_iter()
-            .enumerate()
-        {
+        for (index, (_, length, kind, outcome)) in unreadable.into_iter().enumerate() {
             let start = parameter_headers + index * HevcNaluHeader::LEN;
             projected.push(SourceUnit {
                 unit: None,
@@ -379,10 +400,10 @@ mod tests {
                     layer_range: start..start + length,
                 },
             });
-            assert!(run(&projected).structure().is_some());
+            assert!(run(&projected, Some((kind, outcome))).structure().is_some());
             projected.pop();
         }
-        let timing = run(&projected);
+        let timing = run(&projected, None);
         let TimingIndication::Signalled(ref signal) = timing.indication else {
             panic!("{timing:?}")
         };
@@ -402,7 +423,7 @@ mod tests {
             outer_range: 48..54,
             layer_range: 48..48 + DEFAULT_MAX_WIRE_FRAME_LEN + 1,
         };
-        let TimingIndication::Failed(error) = run(&projected).indication else {
+        let TimingIndication::Failed(error) = run(&projected, None).indication else {
             panic!()
         };
         assert!(matches!(
@@ -414,7 +435,7 @@ mod tests {
             bytes: Bytes::from_static(&[0x4e, 1, 1, 1, 0x21, 0x80]),
             source_ranges: vec![1346..1349, 1349..1352],
         };
-        let TimingIndication::Failed(error) = run(&projected).indication else {
+        let TimingIndication::Failed(error) = run(&projected, None).indication else {
             panic!()
         };
         assert!(matches!(

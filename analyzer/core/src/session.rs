@@ -436,6 +436,14 @@ pub trait ContainerProjection {
     fn initialization(&self, _id: FrameId) -> Option<PacketId> {
         None
     }
+    /// The decoder record used to seed a derived configuration when its
+    /// container did not emit a separate record for that description.
+    fn configuration_base(
+        &self,
+        _configuration: &crate::presentation::Configuration,
+    ) -> Option<std::ops::Range<usize>> {
+        None
+    }
     /// The audible part of an untrimmed packet in the decoder's output
     /// clock. A container can declare a different rate before reconstruction.
     fn audible_samples(&self, _id: FrameId, _output_rate: u32) -> Option<std::ops::Range<usize>> {

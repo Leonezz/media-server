@@ -1,6 +1,58 @@
 use super::*;
 
 #[test]
+fn uninterpreted_mp4_samples_limit_empty_queries_and_known_parameter_users() {
+    // The generated movie has a truncated avcC and two independent audio tracks.
+    let samples = wire_codec::DEFAULT_TABLE_INLINE_LIMIT + 1;
+    let (opaque, _) = analyzer_inputs::demo::build_three_track_large_ctts_mp4(samples);
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("incomplete.mp4");
+    std::fs::write(&path, &opaque).unwrap();
+    let file = path.to_str().unwrap();
+    let partial = |entity: &str| {
+        let result = json_status(
+            &["query", entity, file, "--track", "0", "--require-complete"],
+            5,
+        );
+        assert_eq!(result["status"], "partial");
+        assert_eq!(result["coverage"]["complete"], false);
+        assert_eq!(
+            result["coverage"]["parameters"]["uninterpreted_samples"],
+            samples
+        );
+        assert_eq!(
+            result["diagnostics"][0]["code"],
+            "parameter_evidence_incomplete"
+        );
+        result
+    };
+    for entity in ["parameters", "parameter-changes", "units", "configs"] {
+        assert_eq!(partial(entity)["data"]["rows"], json!([]));
+    }
+
+    // The HEVC fixture has a trailing moov, so put it first. Each generated
+    // track has one chunk. Move all three offsets past the clear prefix.
+    let clear = include_bytes!("../../../decode/tests/nclx-hevc.mp4");
+    let mut joined = [clear.as_slice(), opaque.as_ref()].concat();
+    for (pos, _) in opaque.windows(4).enumerate().filter(|(_, v)| *v == b"stco") {
+        let count = clear.len() + pos + 8;
+        assert_eq!(&joined[count..count + 4], &1_u32.to_be_bytes());
+        let chunk = count + 4;
+        let offset = u32::from_be_bytes(joined[chunk..chunk + 4].try_into().unwrap());
+        joined[chunk..chunk + 4].copy_from_slice(&(offset + clear.len() as u32).to_be_bytes());
+    }
+    std::fs::write(&path, joined).unwrap();
+    // Selecting just the healthy track must not erase a snapshot-wide gap.
+    let result = partial("parameters");
+    let rows = result["data"]["rows"].as_array().unwrap();
+    assert!(!rows.is_empty());
+    for row in rows {
+        assert_eq!(row.get("users"), Some(&Value::Null));
+        assert_eq!(row["known_users"], 1);
+    }
+}
+
+#[test]
 fn candidate_slots_are_queryable_without_decoding() {
     let capabilities = report(&["capabilities", "--codec", "hevc"]);
     let video = &capabilities["data"]["codecs"][0]["video"];
