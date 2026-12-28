@@ -780,13 +780,21 @@ fn resampled_residuals_share_the_selected_scaling_and_lmcs_sets() {
 // motion and residuals. Disable loop filtering across the two tiles.
 const RPR_EDGES: &[u8] = include_bytes!("../vtm-rpr-wp-edges.vvc");
 
+// QP 26. Modulate all three planes with a moving checkerboard and
+// sawtooth. TileColumnWidthArray=2, TileRowHeightArray=1, SAO and
+// WaveFrontSynchro on. DecoderApp's D_REC_CB_LUMA_LF and CHROMA_LF
+// differ from the final POC 1 on 4819 Y, 1114 Cb and 1110 Cr samples.
+const RPR_WPP_SAO: &[u8] = include_bytes!("../vtm-rpr-wpp-sao.vvc");
+
 #[test]
 fn tiled_resampling_uses_one_slice_and_two_real_cabac_subsets() {
-    for (stream, trace, inter) in [
+    const IDR: &str = "69233642a0e75b82b462e82532b16ba05dd1ac6cc28ab2bd1cfd65b6b80e74ca";
+    for (stream, trace, hashes) in [
         (
             rpr::WEIGHTED_TILES,
             "684915b794053834067ac28b20edde6780f920bfa1072cbfe7c67f1e3d18c351",
             [
+                IDR,
                 "fe2f041478dd4c300643e5e648de2deb0d5e00dd42b66d567d5a23f8edb721dd",
                 "d9eb2cb34a7e70d87ebe42ac302f61f806ece5e1c01a2e19fe660c81269bdf30",
             ],
@@ -795,8 +803,18 @@ fn tiled_resampling_uses_one_slice_and_two_real_cabac_subsets() {
             RPR_EDGES,
             "bc898eb74f0a9281b8c485e9f07d65067e157aeea638d694c55e7bcc4651cb1c",
             [
+                IDR,
                 "c962e0526ce482f7c37c5198f9466e55361d88449b623c694279fc8d05cee03d",
                 "47b858ec324e9c922cfbb9fce917fcf1b43b78d022a8adfb16ca221c91296edb",
+            ],
+        ),
+        (
+            RPR_WPP_SAO,
+            "fdd2104467e3c850910deef5beb16a19e0a85c47a7477f153d1dc6b37ae709d7",
+            [
+                "874ee1d734de22f52d6e049d6e00f04635ebfc1a804d62c42452c3c9fb605c62",
+                "8932c77037d591edd6d4d170c5df7d338a283d8676d3bca4d9b35a021048ecd2",
+                "4ca4cca68cd80815f125b37ef3fb6e7e4fb358f5be61f4951b76a8e7859d445a",
             ],
         ),
     ] {
@@ -810,12 +828,7 @@ fn tiled_resampling_uses_one_slice_and_two_real_cabac_subsets() {
         let mut order = super::VvcOutputOrder::default();
         let mut support = super::DecodeSupport::default();
         let mut zero = Decoder::with_block_maps(0);
-        let idr = "69233642a0e75b82b462e82532b16ba05dd1ac6cc28ab2bd1cfd65b6b80e74ca";
-        for ((au, pic), hash) in assemble(stream)
-            .iter()
-            .zip(&pictures)
-            .zip([idr, inter[0], inter[1]])
-        {
+        for ((au, pic), hash) in assemble(stream).iter().zip(&pictures).zip(hashes) {
             assert_eq!(au.slices().len(), 1);
             assert_eq!(
                 au.slices()[0].controls.sh_entry_point_offset_minus1.len(),
@@ -833,6 +846,60 @@ fn tiled_resampling_uses_one_slice_and_two_real_cabac_subsets() {
             let other = zero.decode(au).unwrap().unwrap();
             assert_eq!(other.block_map(), Err(BlockMapError::BudgetExceeded));
             same_picture(pic, &other);
+        }
+    }
+}
+
+#[test]
+fn rpr_with_wpp_needs_independent_sao_and_a_single_ctu_row_per_tile() {
+    // Keep the same two CTU rows, but partition the picture vertically
+    // as in WEIGHTED_TILES. Each tile now has two real WPP subsets.
+    let tall = include_bytes!("../vtm-rpr-wpp-rows.vvc");
+    for au in assemble(RPR_WPP_SAO) {
+        let sh = &au.slices()[0].controls;
+        assert_eq!(sh.sh_sao_luma_used_flag, Some(true));
+        assert_eq!(sh.sh_sao_chroma_used_flag, Some(true));
+    }
+    let mut crossing = RPR_WPP_SAO.to_vec();
+    crossing[1774] |= 8; // POC 1 pps_loop_filter_across_tiles_enabled_flag
+    for (stream, offsets, reason) in [
+        (&tall[..], 3, "wavefront parallel processing"),
+        (&crossing[..], 1, "RPR tile filters or layout"),
+    ] {
+        let units = without_suffix_sei_from(stream, 1);
+        assert!(
+            units[0]
+                .config()
+                .sequence()
+                .prefix
+                .sample_format
+                .is_some_and(|f| f.sps_entropy_coding_sync_enabled_flag)
+        );
+        let mut order = super::VvcOutputOrder::default();
+        let mut support = super::DecodeSupport::default();
+        let mut decoder = Decoder::default();
+        assert_eq!(units.len(), 3);
+        for (i, au) in units.iter().enumerate() {
+            assert_eq!(
+                au.slices()[0].controls.sh_entry_point_offset_minus1.len(),
+                offsets
+            );
+            let check = support.advance(au, &order.observe(au, ()).unwrap());
+            let pixels = decoder.decode(au);
+            if i == 0 {
+                check.unwrap();
+                assert!(pixels.unwrap().is_some());
+            } else {
+                for failure in [check.err(), pixels.err()] {
+                    if i == 1 {
+                        assert!(
+                            matches!(failure, Some(DecodeError::Unsupported(msg)) if msg == reason)
+                        );
+                    } else {
+                        assert!(matches!(failure, Some(DecodeError::MissingReference)));
+                    }
+                }
+            }
         }
     }
 }

@@ -69,6 +69,7 @@ impl<'a> Sampler<'a> {
             || sh.sh_explicit_scaling_list_used_flag != aps.scaling.is_some()
             || sh.sh_lmcs_used_flag != aps.lmcs.is_some()
             || (layout.pic_height_in_ctbs_y > 1
+                && !super::single_row_tiles(config)
                 && (sh.sh_sao_luma_used_flag
                     || sh.sh_sao_chroma_used_flag
                     || walker.sps().sps_entropy_coding_sync_enabled_flag))

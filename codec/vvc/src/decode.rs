@@ -322,11 +322,22 @@ fn requires_inter_mts_check<S>(au: &CodedPicture<'_, S>) -> bool {
             .any(|s| s.slice_type() != crate::access::VvcSliceType::I)
 }
 
+// §6.5.1 repeats the final explicit tile height up to the picture
+// boundary. One CTU row per tile means no WPP context restoration
+// and no above-row SAO merge, even in a taller coded picture.
+fn single_row_tiles(config: &VvcConfig) -> bool {
+    config
+        .picture()
+        .grid
+        .as_ref()
+        .is_some_and(|grid| grid.pps_tile_row_height_minus1.iter().all(|&h| h == 0))
+}
+
 fn check_rows<S>(au: &CodedPicture<'_, S>, sao: bool) -> Result<(), DecodeError> {
     let config = au.config();
     let (width, height) = config.reference_geometry().coded_size();
     let ctu = 1 << (5 + config.sequence().prefix.sps_log2_ctu_size_minus5);
-    if height <= ctu {
+    if height <= ctu || single_row_tiles(config) {
         return Ok(());
     }
     // With one CTU row there is no following entropy subset even if
