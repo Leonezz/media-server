@@ -1,7 +1,8 @@
 //! One selection and description state for indexed files and both streaming readers.
 mod inventory;
 pub use inventory::{
-    InterpretedSample, ParameterChange, ParameterSnapshot, SampleInterpreter, SampleParameters,
+    DescriptionParameters, InbandConfigOutcome, InterpretedSample, ParameterChange,
+    ParameterSnapshot, SampleInterpreter, SampleParameters,
 };
 
 use std::{
@@ -538,16 +539,21 @@ impl SelectedTrack {
                         && let Some(updated) = sets
                             .observe_with(config, &unit, record)
                             .ctx(Mp4AdapterError::DecodeVideoSample, sample_context)?
-                        && !self
+                    {
+                        let outcome = if self
                             .inband_config
                             .as_deref()
                             .unwrap_or(config)
                             .same_decoder_config(&updated)
-                    {
-                        self.inband_config = Some(Arc::new(updated));
-                        emit_config = true;
+                        {
+                            InbandConfigOutcome::Unchanged
+                        } else {
+                            self.inband_config = Some(Arc::new(updated));
+                            emit_config = true;
+                            InbandConfigOutcome::Published
+                        };
                         if let Some(batch) = output {
-                            batch.published = true;
+                            batch.inband_config = outcome;
                         }
                     }
                 }

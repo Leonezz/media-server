@@ -46,15 +46,35 @@ pub enum ParameterSnapshot {
     Hevc(HevcParameterSets),
 }
 
+/// The selected decoder record has its own ordinal space and evidence
+/// budget. Its operations may already be indexed on a physical config frame.
+#[derive(Clone)]
+pub struct DescriptionParameters {
+    pub snapshot: ParameterSnapshot,
+    pub changes: Vec<ParameterChange>,
+    pub omitted: usize,
+}
+
+/// What the adapter did with the decoder record at the picture boundary.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum InbandConfigOutcome {
+    /// No new record was built. Some dependencies may still be pending.
+    #[default]
+    NoCandidate,
+    /// A complete record matched the active one, settling pending inputs.
+    Unchanged,
+    /// A different record started a new configuration generation.
+    Published,
+}
+
 /// One successful sample's parameter decisions, scoped by its SampleSource.
 /// An absent snapshot means the corresponding boundary made no change.
 #[derive(Clone, Default)]
 pub struct SampleParameters {
     /// Previous state was discarded on a description switch or after loss.
     pub reset: bool,
-    /// A new in-band configuration was emitted for this sample.
-    pub published: bool,
-    /// Operations in codec order, bounded independently of the media path.
+    pub inband_config: InbandConfigOutcome,
+    /// Prefix and tail operations in codec order, excluding initialization.
     pub changes: Vec<ParameterChange>,
     /// Trailing operations omitted from changes. Snapshots remain complete.
     pub omitted: usize,
@@ -62,7 +82,9 @@ pub struct SampleParameters {
     /// exceeded the operation budget.
     pub first_omitted_phase: Option<ParameterPhase>,
     /// Actual initialization from the selected description, including startup.
-    pub description: Option<ParameterSnapshot>,
+    pub description: Option<DescriptionParameters>,
+    /// Earliest physical parameter NAL in the tail, including omitted events.
+    pub first_tail_ordinal: Option<usize>,
     /// State visible to this picture, including any previous deferred update.
     pub current: Option<ParameterSnapshot>,
     /// State after the picture, applicable only to subsequent samples.
@@ -70,18 +92,19 @@ pub struct SampleParameters {
 }
 
 impl SampleParameters {
-    /// Maximum number of individual decisions retained for one sample.
+    /// Each description and each sample has an independent decision budget.
     pub const MAX_CHANGES: usize = 4096;
 
     /// No decision or boundary to add to a sparse history. The enclosing
     /// sample still came through the in-band parameter interpreter.
     pub fn is_empty(&self) -> bool {
         !self.reset
-            && !self.published
+            && self.inband_config == InbandConfigOutcome::NoCandidate
             && self.changes.is_empty()
             && self.omitted == 0
             && self.first_omitted_phase.is_none()
             && self.description.is_none()
+            && self.first_tail_ordinal.is_none()
             && self.current.is_none()
             && self.deferred.is_none()
     }
@@ -93,6 +116,11 @@ impl SampleParameters {
                 ordinal,
                 effect,
             } => {
+                if phase == ParameterPhase::Tail {
+                    // The codec may install an SPS before an earlier PPS.
+                    let first = self.first_tail_ordinal.get_or_insert(ordinal);
+                    *first = (*first).min(ordinal);
+                }
                 if self.changes.len() < Self::MAX_CHANGES {
                     self.changes.push(ParameterChange {
                         phase,
@@ -105,15 +133,25 @@ impl SampleParameters {
                 }
             }
             ParameterEvent::Snapshot { phase, sets } => {
-                let slot = match phase {
-                    ParameterPhase::Description => &mut self.description,
-                    ParameterPhase::Prefix => &mut self.current,
-                    ParameterPhase::Tail => &mut self.deferred,
-                };
-                *slot = Some(match sets {
+                let snapshot = match sets {
                     ParameterSetsRef::Avc(sets) => ParameterSnapshot::Avc(sets.clone()),
                     ParameterSetsRef::Hevc(sets) => ParameterSnapshot::Hevc(sets.clone()),
-                });
+                };
+                match phase {
+                    ParameterPhase::Description => {
+                        // from_config_with closes initialization before any
+                        // sample operation. Move the journal, including gaps,
+                        // so the first sample starts with its full budget.
+                        self.description = Some(DescriptionParameters {
+                            snapshot,
+                            changes: std::mem::take(&mut self.changes),
+                            omitted: std::mem::take(&mut self.omitted),
+                        });
+                        self.first_omitted_phase = None;
+                    }
+                    ParameterPhase::Prefix => self.current = Some(snapshot),
+                    ParameterPhase::Tail => self.deferred = Some(snapshot),
+                }
             }
         }
     }

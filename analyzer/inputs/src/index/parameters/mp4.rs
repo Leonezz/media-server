@@ -13,7 +13,7 @@ use codec_common::video::{
     VideoConfig,
 };
 use imbl::HashMap;
-use mp4_adapter::demux::{ParameterSnapshot as Committed, SampleParameters};
+use mp4_adapter::demux::{InbandConfigOutcome, ParameterSnapshot as Committed, SampleParameters};
 use std::sync::Arc;
 
 impl From<Committed> for VideoParameters {
@@ -155,7 +155,7 @@ impl Track {
         };
         self.pending.clear();
         let mut initial = ParameterSnapshot {
-            sets: base.into(),
+            sets: base.snapshot.into(),
             ..Default::default()
         };
         if let Some((id, owners)) = &self.description
@@ -167,12 +167,8 @@ impl Track {
         // A simultaneous description switch and in-band replacement emits
         // just one synthetic configuration. Its init/track/slot and ordinal
         // locate the original record without inventing a physical unit.
-        let changes = batch
-            .changes
-            .iter()
-            .take_while(|c| c.phase == Phase::Description);
         if let Some(frame) = config {
-            for change in changes {
+            for change in base.changes {
                 timeline.apply(
                     &mut initial,
                     Position {
@@ -185,13 +181,38 @@ impl Track {
                 );
             }
         } else {
-            timeline.omit(at.frame, changes.count());
+            timeline.omit(at.frame, base.changes.len());
         }
-        if batch.first_omitted_phase == Some(Phase::Description) {
+        if base.omitted > 0 {
+            timeline.omit(config.unwrap_or(at.frame), base.omitted);
             initial.slots.clear();
         }
         self.description = Some((description, initial.slots.clone()));
         initial
+    }
+
+    // A complete but identical record also settles the prefix. Slice owners
+    // survive in the snapshot, while the tail starts a fresh set of inputs.
+    fn finish_prefix(
+        &mut self,
+        outcome: InbandConfigOutcome,
+        reset: bool,
+    ) -> Option<InBandConfiguration> {
+        let publication = match outcome {
+            InbandConfigOutcome::NoCandidate => return None,
+            InbandConfigOutcome::Unchanged => None,
+            InbandConfigOutcome::Published => {
+                let mut units: Vec<_> = self.pending.values().copied().collect();
+                units.sort_unstable_by_key(|id| id.0);
+                units.dedup();
+                Some(InBandConfiguration {
+                    reset,
+                    units: units.into(),
+                })
+            }
+        };
+        self.pending.clear();
+        publication
     }
 
     fn commit(
@@ -212,12 +233,7 @@ impl Track {
             after: end,
         };
         let mut next = self.begin(timeline, position, description, config, &mut batch);
-        let first_gap = if batch.first_omitted_phase == Some(Phase::Description) {
-            config.unwrap_or(frame.id)
-        } else {
-            frame.id
-        };
-        timeline.omit(first_gap, batch.omitted);
+        timeline.omit(frame.id, batch.omitted);
         let mut publication = None;
         for (phase, visibility, boundary, snapshot) in [
             (Phase::Prefix, ParameterPhase::Prefix, start, batch.current),
@@ -260,15 +276,8 @@ impl Track {
                 self.pending.clear();
             }
             timeline.record_frame(frame.id, boundary, next.clone());
-            if phase == Phase::Prefix && batch.published {
-                let mut units: Vec<_> = self.pending.values().copied().collect();
-                units.sort_unstable_by_key(|id| id.0);
-                units.dedup();
-                self.pending.clear();
-                publication = Some(InBandConfiguration {
-                    reset: batch.reset,
-                    units: units.into(),
-                });
+            if phase == Phase::Prefix {
+                publication = self.finish_prefix(batch.inband_config, batch.reset);
             }
         }
         publication

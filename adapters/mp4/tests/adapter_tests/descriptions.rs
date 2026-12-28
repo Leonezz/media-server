@@ -528,7 +528,10 @@ fn interpreted_parameters_follow_the_committed_description_and_picture_boundary(
     use codec_common::video::{ParameterEffect, ParameterKey, ParameterKind, ParameterPhase};
     use media_core::sample::{SampleClock, SamplePayload, SourceSpan};
     use mp4_adapter::{
-        demux::{ParameterChange, ParameterSnapshot, SampleInterpreter, SampleParameters},
+        demux::{
+            InbandConfigOutcome, ParameterChange, ParameterSnapshot, SampleInterpreter,
+            SampleParameters,
+        },
         timeline::IndexedSample,
     };
 
@@ -563,18 +566,30 @@ fn interpreted_parameters_follow_the_committed_description_and_picture_boundary(
     let first = interpret(&mut reader, 2, &idr).unwrap();
     assert!(first.configuration.is_none());
     let startup = first.parameters.unwrap();
-    assert!(!startup.reset && !startup.published);
-    assert!(matches!(
-        startup.description,
-        Some(ParameterSnapshot::Avc(_))
-    ));
-    assert_eq!(startup.changes.len(), 2);
+    assert!(!startup.reset && startup.changes.is_empty());
+    assert_eq!(startup.inband_config, InbandConfigOutcome::NoCandidate);
+    let description = startup.description.unwrap();
+    assert!(matches!(description.snapshot, ParameterSnapshot::Avc(_)));
+    assert_eq!(description.changes.len(), 2);
+    assert_eq!(description.omitted, 0);
     assert!(
-        startup
+        description
             .changes
             .iter()
             .all(|c| c.phase == ParameterPhase::Description)
     );
+
+    let original = [
+        (TEST_PPS_NALU.len() as u16).to_be_bytes().as_slice(),
+        TEST_PPS_NALU,
+    ]
+    .concat();
+    let restored = [update.as_slice(), &original, &idr].concat();
+    let unchanged = interpret(&mut reader, 2, &restored).unwrap();
+    assert!(unchanged.configuration.is_none());
+    let unchanged = unchanged.parameters.unwrap();
+    assert_eq!(unchanged.inband_config, InbandConfigOutcome::Unchanged);
+    assert_eq!(unchanged.changes.len(), 2);
 
     // A complete prefix was staged before the malformed tail failed.
     let rejected = [update.as_slice(), &idr, &[0, 1, 0x68]].concat();
@@ -592,19 +607,23 @@ fn interpreted_parameters_follow_the_committed_description_and_picture_boundary(
             effect: ParameterEffect::Installed(pps),
         }]
     );
-    assert!(!pending.published && pending.current.is_none() && pending.deferred.is_some());
+    assert_eq!(pending.inband_config, InbandConfigOutcome::NoCandidate);
+    assert_eq!(pending.first_tail_ordinal, Some(1));
+    assert!(pending.current.is_none() && pending.deferred.is_some());
 
     let next = interpret(&mut reader, 2, &idr).unwrap();
     assert_eq!(next.source.generation, first.source.generation + 1);
     assert_eq!(next.configuration.unwrap().0.payload, SamplePayload::InBand);
     let applied = next.parameters.unwrap();
-    assert!(applied.published && applied.current.is_some() && applied.deferred.is_none());
+    assert_eq!(applied.inband_config, InbandConfigOutcome::Published);
+    assert!(applied.current.is_some() && applied.deferred.is_none());
     assert!(applied.changes.is_empty() && applied.description.is_none());
 
     let same = interpret(&mut reader, 2, &[update.as_slice(), &idr].concat()).unwrap();
     assert!(same.configuration.is_none());
     let duplicate = same.parameters.unwrap();
-    assert!(!duplicate.published && duplicate.current.is_none());
+    assert_eq!(duplicate.inband_config, InbandConfigOutcome::NoCandidate);
+    assert!(duplicate.current.is_none());
     assert_eq!(duplicate.changes[0].effect, ParameterEffect::Unchanged(pps));
     let stable = interpret(&mut reader, 2, &idr).unwrap().parameters.unwrap();
     assert!(stable.is_empty());
@@ -617,13 +636,15 @@ fn interpreted_parameters_follow_the_committed_description_and_picture_boundary(
         SamplePayload::Description(_)
     ));
     let batch = reset.parameters.unwrap();
-    assert!(batch.reset && !batch.published && batch.description.is_some());
+    assert!(batch.reset && batch.description.is_some());
+    assert_eq!(batch.inband_config, InbandConfigOutcome::NoCandidate);
     let fixed = interpret(&mut reader, 1, &len_prefixed_sample(TEST_IDR_NALU)).unwrap();
     assert!(fixed.parameters.is_none());
     let switched = interpret(&mut reader, 2, &update).unwrap();
     assert_eq!(switched.source.description_index, 2);
     let batch = switched.parameters.unwrap();
-    assert!(batch.reset && batch.published && batch.description.is_some());
+    assert!(batch.reset && batch.description.is_some());
+    assert_eq!(batch.inband_config, InbandConfigOutcome::Published);
     assert!(batch.current.is_some());
 
     // Only the last PPS actually changes. The evidence budget may hide its
@@ -637,7 +658,7 @@ fn interpreted_parameters_follow_the_committed_description_and_picture_boundary(
     assert_eq!(batch.changes.len(), SampleParameters::MAX_CHANGES);
     assert_eq!(batch.omitted, 1);
     assert_eq!(batch.first_omitted_phase, Some(ParameterPhase::Prefix));
-    assert!(batch.published);
+    assert_eq!(batch.inband_config, InbandConfigOutcome::Published);
     let Some(ParameterSnapshot::Avc(sets)) = batch.current else {
         panic!()
     };

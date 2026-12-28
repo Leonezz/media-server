@@ -1013,6 +1013,94 @@ mod parameter_batches {
         }
     }
 
+    fn repeat_hevc_pps(entry: &mut SampleEntry, count: usize) -> Bytes {
+        use codec_hevc::nalu::HevcNaluType;
+
+        let SampleEntry::Hevc { hvcc, .. } = entry else {
+            unreachable!()
+        };
+        let mut record = HevcDecoderConfigurationRecord::decode_exact(hvcc.clone()).unwrap();
+        let others: usize = record
+            .arrays
+            .iter()
+            .filter(|a| {
+                a.nal_unit_type.is_parameter_set() && a.nal_unit_type != HevcNaluType::PpsNut
+            })
+            .map(|a| a.nalus.len())
+            .sum();
+        let pictures = record
+            .arrays
+            .iter_mut()
+            .find(|a| a.nal_unit_type == HevcNaluType::PpsNut)
+            .unwrap();
+        let pps = pictures.nalus[0].clone();
+        pictures.nalus = vec![pps.clone(); count - others];
+        *hvcc = record.encode_to_bytes().unwrap();
+        pps
+    }
+
+    #[test]
+    fn indexed_description_does_not_consume_the_first_sample_budget() {
+        use mp4_adapter::demux::SampleParameters;
+
+        let limit = SampleParameters::MAX_CHANGES;
+        for count in [limit - 1, limit, limit + 1] {
+            let (mut entry, _, idr) = hev1_fixture();
+            let pps = repeat_hevc_pps(&mut entry, count);
+            let repeated = [prefixed(&pps), idr.to_vec()].concat();
+            for (first, has_prefix) in [(idr.as_ref(), false), (repeated.as_slice(), true)] {
+                let session = single_video_file(entry.clone(), &[first, &idr]);
+                let frames = samples(&session);
+                let config = session.mp4_record(frames[0].id).unwrap().config.unwrap();
+                assert_eq!(session.parameter_changes(config).len(), count);
+                let changes = session.parameter_changes(frames[0].id);
+                if has_prefix {
+                    assert_eq!(changes.len(), 1);
+                    assert_eq!(changes[0].outcome, ParameterOutcome::Unchanged);
+                    assert_eq!(changes[0].unit, Some(frames[0].sub_units[0]));
+                } else {
+                    assert!(changes.is_empty());
+                }
+                assert!(session.parameter_coverage().is_complete());
+                for frame in frames {
+                    let slice = session.picture_references(frame.id).unwrap().slices[0].sub_unit_id;
+                    let selected = session.parameter_activation(slice).unwrap();
+                    for owner in [selected.vps, selected.sps, selected.pps] {
+                        let owner = owner.unwrap();
+                        assert_eq!(owner.frame, config);
+                        assert_eq!(session.parameter_users(owner).unwrap().len(), 2);
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn synthetic_description_reports_its_own_gap_without_losing_the_prefix() {
+        use mp4_adapter::demux::SampleParameters;
+
+        let (entry, update, idr) = hev1_fixture();
+        let mut second = entry.clone();
+        let limit = SampleParameters::MAX_CHANGES;
+        repeat_hevc_pps(&mut second, limit + 1);
+        let session = switched(entry, second, &idr, &update);
+        let frame = samples(&session)[1];
+        let config = session.mp4_record(frame.id).unwrap().config.unwrap();
+        let coverage = session.parameter_coverage();
+        assert_eq!(coverage.omitted_changes, 1);
+        assert_eq!(coverage.first_omitted_change, Some(config));
+        assert_eq!(session.parameter_changes(config).len(), limit);
+        let prefix = session.parameter_changes(frame.id);
+        assert_eq!(prefix.len(), 1);
+        assert_eq!(prefix[0].unit, Some(frame.sub_units[0]));
+        assert_eq!(prefix[0].phase, ParameterPhase::Prefix);
+        assert_eq!(prefix[0].outcome, ParameterOutcome::Installed);
+        assert_eq!(
+            session.presentation().configurations()[1].units,
+            [frame.sub_units[0]]
+        );
+    }
+
     #[test]
     fn omitted_pps_changes_keep_decoder_state_without_reusing_a_stale_declaration() {
         use mp4_adapter::demux::SampleParameters;
@@ -1133,6 +1221,84 @@ mod parameter_batches {
         assert_eq!(configs.len(), 2);
         assert_eq!(configs[1].units, [frames[2].sub_units[0]]);
         assert!(session.parameter_coverage().changes_complete());
+    }
+
+    #[test]
+    fn restored_sps_remains_selected_but_does_not_cause_a_later_pps_publication() {
+        let (entry, mut sps, mut pps, idr) = avc3_fixture();
+        let idr = prefixed(&idr);
+        let original = prefixed(&sps.try_to_nalu().unwrap().encode_to_bytes().unwrap());
+        sps.level_idc += 1;
+        let changed = prefixed(&sps.try_to_nalu().unwrap().encode_to_bytes().unwrap());
+        pps.pic_init_qp_minus26 += 1;
+        let update = prefixed(&pps.try_to_nalu().unwrap().encode_to_bytes().unwrap());
+        for in_tail in [false, true] {
+            let mut restored = [changed.clone(), original.clone(), idr.clone()].concat();
+            let mut next = Vec::new();
+            if in_tail {
+                restored.extend_from_slice(&update);
+            } else {
+                next.extend_from_slice(&update);
+            }
+            next.extend_from_slice(&idr);
+            let session = single_video_file(entry.clone(), &[&idr, &restored, &next]);
+            let frames = samples(&session);
+            let sps_unit = frames[1].sub_units[1];
+            let pps_unit = if in_tail {
+                frames[1].sub_units[3]
+            } else {
+                frames[2].sub_units[0]
+            };
+            let graph = session.presentation();
+            assert_eq!(graph.configurations().len(), 2);
+            let config = &graph.configurations()[1];
+            assert_eq!(config.record, frames[2].id);
+            assert_eq!(config.units, [pps_unit]);
+            assert!(graph.action_for_unit(sps_unit).is_none());
+            assert_eq!(
+                graph.action_for_unit(pps_unit).unwrap().record,
+                frames[2].id
+            );
+            let spans: Vec<_> = session
+                .configuration_spans(config.id)
+                .map(|s| s.range)
+                .collect();
+            assert_eq!(
+                spans,
+                [session.sub_unit(pps_unit).unwrap().byte_range.clone()]
+            );
+            for frame in &frames[1..] {
+                let slice = session.picture_references(frame.id).unwrap().slices[0].sub_unit_id;
+                let selected = session.parameter_activation(slice).unwrap();
+                assert_eq!(selected.sps.unwrap().unit, Some(sps_unit));
+            }
+        }
+    }
+
+    #[test]
+    fn incomplete_hevc_dependencies_stay_pending_until_a_record_can_be_built() {
+        use codec_hevc::params::{HevcPps, HevcPpsId, HevcSpsId};
+
+        let (entry, sps, idr) = hev1_fixture();
+        let pps = HevcPps {
+            pps_id: HevcPpsId::try_new(1).unwrap(),
+            sps_id: HevcSpsId::try_new(1).unwrap(),
+            ..Default::default()
+        }
+        .to_nalu()
+        .encode_to_bytes()
+        .unwrap();
+        let pending = [prefixed(&pps), idr.to_vec()].concat();
+        let completed = [prefixed(&sps), idr.to_vec()].concat();
+        let session = single_video_file(entry, &[&idr, &pending, &idr, &completed]);
+        let frames = samples(&session);
+        let configs = session.presentation().configurations();
+        assert_eq!(configs.len(), 2);
+        assert_eq!(configs[1].record, frames[3].id);
+        assert_eq!(
+            configs[1].units,
+            [frames[1].sub_units[0], frames[3].sub_units[0]]
+        );
     }
 
     #[test]
