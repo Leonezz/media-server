@@ -390,7 +390,17 @@ mod pixels {
     // 10 bits, three frames. P2 selects single-reference TIP at (0, 0).
     // The 48×48 4:2:2 stripes use 4×7 cells, QP 150 and no lookahead.
     // The first luma split still shares the 64×64 chroma constraints.
-    const CHROMA_BLOCKS: [(&[u8], &str); 5] = [
+    // The 10-bit moving edges use QP 122. The last frame has a local
+    // minimum on the penultimate row of the U (4:2:2) or Y (4:4:4) plane.
+    const CHROMA_BLOCKS: [(&[u8], &str); 7] = [
+        (
+            include_bytes!("../data/avm-422-cdef-edge.obu"),
+            "e7998e1843163b0f4758593a196ba399707d1db5b24679742290e21632ceba5b",
+        ),
+        (
+            include_bytes!("../data/avm-444-cdef-edge.obu"),
+            "2bb3d2fd58dc54c93b2260411d4ff0d8116558ffcc3cf77d9f89b6c1ef8c601b",
+        ),
         (
             include_bytes!("../data/avm-422-coupled-stripe.obu"),
             "8a81c0b18f550fdb059be245e61242f1c36f7927602f5333afb40ca9c6015c70",

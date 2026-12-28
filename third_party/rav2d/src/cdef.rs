@@ -370,7 +370,10 @@ pub fn cdef_filter_block<BD: BitDepth>(
                     let px = Into::<i32>::into(dst[dp + x]);
                     let mut sum = 0i32;
                     let mut max_v = px;
-                    let mut min_v = px;
+                    // AV2 §7.18.3: unavailable taps do not affect either
+                    // bound. Padding is i16::MIN, below every sample as a
+                    // signed maximum candidate and above all as u16.
+                    let mut min_v = px as u16;
                     let mut pri_tap_k = pri_tap;
                     for k in 0..2 {
                         let off1 = CDEF_DIRECTIONS[dir + 2][k] as isize;
@@ -379,9 +382,9 @@ pub fn cdef_filter_block<BD: BitDepth>(
                         sum += pri_tap_k * constrain(p0 - px, pri_strength, pri_shift);
                         sum += pri_tap_k * constrain(p1 - px, pri_strength, pri_shift);
                         pri_tap_k = (pri_tap_k & 3) | 2;
-                        min_v = imin(p0, min_v);
+                        min_v = min_v.min(p0 as u16);
                         max_v = imax(p0, max_v);
-                        min_v = imin(p1, min_v);
+                        min_v = min_v.min(p1 as u16);
                         max_v = imax(p1, max_v);
                         let off2 = CDEF_DIRECTIONS[dir + 4][k] as isize;
                         let off3 = CDEF_DIRECTIONS[dir][k] as isize;
@@ -394,18 +397,18 @@ pub fn cdef_filter_block<BD: BitDepth>(
                         sum += sec_tap * constrain(s1 - px, sec_strength, sec_shift);
                         sum += sec_tap * constrain(s2 - px, sec_strength, sec_shift);
                         sum += sec_tap * constrain(s3 - px, sec_strength, sec_shift);
-                        min_v = imin(s0, min_v);
+                        min_v = min_v.min(s0 as u16);
                         max_v = imax(s0, max_v);
-                        min_v = imin(s1, min_v);
+                        min_v = min_v.min(s1 as u16);
                         max_v = imax(s1, max_v);
-                        min_v = imin(s2, min_v);
+                        min_v = min_v.min(s2 as u16);
                         max_v = imax(s2, max_v);
-                        min_v = imin(s3, min_v);
+                        min_v = min_v.min(s3 as u16);
                         max_v = imax(s3, max_v);
                     }
                     dst[dp + x] = BD::Pixel::from_i32(iclip(
                         px + ((sum - (sum < 0) as i32 + 8) >> 4),
-                        min_v,
+                        i32::from(min_v),
                         max_v,
                     ));
                 }
