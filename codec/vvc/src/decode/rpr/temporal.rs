@@ -1,7 +1,7 @@
 //! H.266 V4 §§8.5.2.9–12. Resolve the selected collocated picture and
 //! preserve its reference POCs for WPP and long-term inter-layer marking.
 use super::{
-    DecodeError, Expected, Result, Sampler, VvcReferenceSource, VvcReferenceTarget,
+    DecodeError, Projection, Result, Sampler, VvcReferenceSource, VvcReferenceTarget,
     VvcSliceReferences, mmvd,
 };
 use oxideav_h266::{
@@ -34,16 +34,16 @@ impl Sampler<'_> {
             .then_some(poc)
     }
 
-    pub(in crate::decode) fn inter_input<R: Copy>(
-        &self,
+    pub(in crate::decode) fn inter_input<'a, R: Copy>(
+        &'a self,
         walker: &CtuWalker<'_, '_>,
         info: &LeafCuInfo,
-        refs: &VvcSliceReferences<R>,
-    ) -> Result<Option<(LeafCuInfo, Expected)>> {
+        refs: &'a VvcSliceReferences<R>,
+    ) -> Result<Option<Projection<'a>>> {
         let Some((list, index)) = self.col_slot else {
             return Ok(self
                 .mmvd_input(walker, info, refs)?
-                .map(Expected::translation));
+                .map(Projection::translation));
         };
         if info.pred_mode != CuPredMode::Inter {
             return Ok(None);
@@ -79,14 +79,14 @@ impl Sampler<'_> {
             {
                 return Err(DecodeError::Unsupported("mixed inter-layer subblock merge"));
             }
-            return super::subblock::prepare(walker, refs, info, &t.input).map(Some);
+            return super::subblock::prepare(walker, refs, info, t.input).map(Some);
         }
         let projected = if info.inter.general_merge_flag {
             t.merge(walker, info, self.mmvd_fullpel)
         } else {
             t.amvp(walker, info, [None; 2], MIXED_PRECISION)
         }?;
-        Ok(projected.map(Expected::translation))
+        Ok(projected.map(Projection::translation))
     }
 
     // The subset reader processes one independent layer and one slice.

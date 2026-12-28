@@ -1,8 +1,9 @@
 //! H.266 V4 §§8.5.5.2–4. Resolve SbCol using the actual zero slots.
 //! Keep this grid for one CU only, including with block maps disabled.
 use super::{
-    Capture, DecodeError, Expected, Rect, Result, VvcReferenceSource, VvcReferenceTarget,
-    VvcSliceReferences, mmvd, predict::LumaFilter, temporal::temporal_merge,
+    Capture, DecodeError, Expected, Projection, Rect, Result, VvcReferenceSource,
+    VvcReferenceTarget, VvcSliceReferences, backend, mmvd, predict::LumaFilter,
+    temporal::temporal_merge,
 };
 use oxideav_h266::{
     affine::{AFFINE_SB_SIZE, AffineCpmvs},
@@ -13,12 +14,13 @@ use oxideav_h266::{
     },
     amvp,
     amvr::AmvrShift,
-    ctu::CtuWalker,
+    ctu::{CtuCu, CtuWalker},
     inter::{
         MotionField, MotionVector, MvField, TemporalMergeInputs, compress_temporal_mv,
         derive_temporal_merge_candidate,
     },
-    leaf_cu::LeafCuInfo,
+    leaf_cu::{LeafCuInfo, LeafCuResidual},
+    reconstruct::PictureBuffer,
     sbtmvp::{
         ColBlockMotion, PictureBoundary, SBCOL_REF_IDX, SBTMVP_SUBBLOCK_SIZE, SbTmvpCenterLoc,
         SbTmvpFuseInputs, SbTmvpGrid, SbTmvpTempMvInputs, clip_col_subblock_location,
@@ -29,6 +31,8 @@ use oxideav_h266::{
 
 const SIDE: u32 = SBTMVP_SUBBLOCK_SIZE as u32;
 const PROJECTION: &str = "mixed SbTMVP motion projection";
+const NONUNIFORM: &str = "mixed SbTMVP nonuniform motion projection";
+const PRECISION: &str = "mixed SbTMVP nonuniform motion precision";
 
 pub(in crate::decode) struct Grid {
     fields: Vec<MvField>,
@@ -37,6 +41,23 @@ pub(in crate::decode) struct Grid {
 }
 
 impl Grid {
+    fn check_split(&self, deblocking_disabled: bool) -> Result<()> {
+        // Each view registers an extra transform edge. Use it only when
+        // deblocking is disabled for this slice (§8.8.3).
+        if !deblocking_disabled || self.prediction != Some(LumaFilter::Normal) {
+            return Err(DecodeError::Unsupported(NONUNIFORM));
+        }
+        let shift = AmvrShift::for_affine(false, 0);
+        for m in &self.fields {
+            if amvp::round_mv_amvr(m.mv_l0, shift) != m.mv_l0
+                || amvp::round_mv_amvr(m.mv_l1, shift) != m.mv_l1
+            {
+                return Err(DecodeError::Unsupported(PRECISION));
+            }
+        }
+        Ok(())
+    }
+
     fn blocks(
         &self,
         rect: Rect,
@@ -247,12 +268,12 @@ impl Collocated<'_> {
     }
 }
 
-pub(super) fn prepare<R: Copy>(
+pub(super) fn prepare<'a, R: Copy>(
     walker: &CtuWalker<'_, '_>,
     refs: &VvcSliceReferences<R>,
     info: &LeafCuInfo,
-    i: &TemporalMergeInputs<'_>,
-) -> Result<(LeafCuInfo, Expected)> {
+    i: TemporalMergeInputs<'a>,
+) -> Result<Projection<'a>> {
     let slots = slots(refs, i.current_poc)?;
     let centre = SbTmvpCenterLoc::derive(i.xcb, i.ycb, i.cb_w, i.cb_h, i.ctb_log2_size_y);
     if [info.cb_width, info.cb_height]
@@ -333,25 +354,102 @@ pub(super) fn prepare<R: Copy>(
     } else {
         LumaFilter::Affine
     });
+    let grid = Grid {
+        fields,
+        history: walker.hmvp_table().entries.clone(),
+        prediction,
+    };
     let view = if changed {
-        let mv = fields[0];
-        if fields.iter().any(|m| *m != mv) {
-            return Err(DecodeError::Unsupported(
-                "mixed SbTMVP nonuniform motion projection",
-            ));
+        let mv = grid.fields[0];
+        if grid.fields.iter().any(|m| *m != mv) {
+            // Recovery has bound the effective SH value after PH/PPS overrides.
+            grid.check_split(walker.slice_header().sh_deblocking_filter_disabled_flag)?;
+            return Ok(Projection::Split(Split {
+                grid,
+                input: i,
+                slots,
+            }));
         }
-        project(field, refs, info, i, slots, mv)?
+        project(field, refs, info, &i, slots, mv, None)?
     } else {
         *info
     };
-    Ok((
-        view,
-        Expected::Subblocks(Grid {
-            fields,
-            history: walker.hmvp_table().entries.clone(),
-            prediction,
-        }),
-    ))
+    Ok(Projection::Leaf(view, Expected::Subblocks(grid)))
+}
+
+pub(in crate::decode) struct Split<'a> {
+    grid: Grid,
+    input: TemporalMergeInputs<'a>,
+    slots: [Slot; 2],
+}
+
+impl Split<'_> {
+    // Write the §8.5.5.3 grid before any neighbouring CU can observe it.
+    // The view has no transform data. The original CU, including all of
+    // its residuals, is reconstructed once in Sampler::reconstruct.
+    pub(in crate::decode) fn reconstruct<R: Copy>(
+        self,
+        walker: &mut CtuWalker<'_, '_>,
+        cu: &CtuCu,
+        info: &LeafCuInfo,
+        refs: &VvcSliceReferences<R>,
+        frame: &mut PictureBuffer,
+    ) -> Result<Expected> {
+        let rect = Rect {
+            x: info.x0,
+            y: info.y0,
+            width: info.cb_width,
+            height: info.cb_height,
+        };
+        let mut view = *cu;
+        view.cu.w = SIDE;
+        view.cu.h = SIDE;
+        let empty = LeafCuResidual::default();
+        let mut part = LeafCuInfo {
+            cb_width: SIDE,
+            cb_height: SIDE,
+            tu_y_coded_flag: false,
+            tu_cb_coded_flag: false,
+            tu_cr_coded_flag: false,
+            tu_joint_cbcr_residual_flag: false,
+            tu_c_res_mode: 0,
+            cu_sbt_flag: false,
+            ..*info
+        };
+        let mut input = TemporalMergeInputs {
+            cb_w: SIDE as i32,
+            cb_h: SIDE as i32,
+            ..self.input
+        };
+        let par = walker.sps().tool_flags.log2_parallel_merge_level_minus2 + 2;
+        for (block, mv) in self.grid.blocks(rect, [SIDE; 2]) {
+            view.cu.x = block.x;
+            view.cu.y = block.y;
+            part.x0 = block.x;
+            part.y0 = block.y;
+            input.xcb = block.x as i32;
+            input.ycb = block.y as i32;
+            let dispatch = project(
+                walker.motion_field(),
+                refs,
+                &part,
+                &input,
+                self.slots,
+                mv,
+                Some((rect, par)),
+            )?;
+            walker
+                .reconstruct_leaf_cu(&view, &dispatch, &empty, frame)
+                .map_err(backend)?;
+            if walker.hmvp_table().entries != self.grid.history {
+                return Err(DecodeError::InconsistentPicture);
+            }
+            if Capture::uniform_motion(walker.motion_field(), block).ok() != Some(mv) {
+                return Err(DecodeError::Unsupported(PROJECTION));
+            }
+        }
+        Ok(Expected::Subblocks(self.grid))
+    }
 }
 
 // The walker exposes no mutation of its motion field. Use two identical
@@ -359,8 +457,9 @@ pub(super) fn prepare<R: Copy>(
 // skip and subblock flags. This writes every 4×4 cell without changing
 // HMVP. The neighbour context ORs the affine and subblock flags. Affine
 // syntax is disabled, so a later coded CU cannot inherit these CPs.
-// §8.8.3.4 uses max(8, nCb / numSb) on both grids with identical edges.
-// For nCb == 8 the boundary filter length is already at most three.
+// For a single view §8.8.3.4 uses max(8, nCb / numSb) on both grids
+// with identical edges and the same length cap. Split views require
+// deblocking to be disabled.
 fn project<R: Copy>(
     field: &MotionField,
     refs: &VvcSliceReferences<R>,
@@ -368,8 +467,11 @@ fn project<R: Copy>(
     input: &TemporalMergeInputs<'_>,
     slots: [Slot; 2],
     wanted: MvField,
+    split: Option<(Rect, u32)>,
 ) -> Result<LeafCuInfo> {
-    let shift = AmvrShift::for_affine(true, 0);
+    // Table 16. The 8×8 views require quarter samples. A single view
+    // can retain the original sixteenth-sample precision.
+    let shift = AmvrShift::for_affine(split.is_none(), 0);
     let mut predictors = [[MotionVector::ZERO; 2]; 2];
     for (list, used) in [wanted.pred_flag_l0, wanted.pred_flag_l1]
         .into_iter()
@@ -390,19 +492,50 @@ fn project<R: Copy>(
         // these; verify every cell before accepting the result.
         let at = |x, y| {
             let m = field.get_at_luma(x, y);
+            let pair = |mv| {
+                let mv = amvp::round_mv_amvr(mv, shift);
+                AffineCpmvs::new_4param(mv, mv)
+            };
             NeighbourAffineQuery {
                 available: m.available && m.mode_inter,
                 pred_flag_l0: m.pred_flag_l0,
                 pred_flag_l1: m.pred_flag_l1,
                 ref_idx_l0: m.ref_idx_l0,
                 ref_idx_l1: m.ref_idx_l1,
-                cpmvs_l0: AffineCpmvs::new_4param(m.mv_l0, m.mv_l0),
-                cpmvs_l1: AffineCpmvs::new_4param(m.mv_l1, m.mv_l1),
+                cpmvs_l0: pair(m.mv_l0),
+                cpmvs_l1: pair(m.mv_l1),
                 ..NeighbourAffineQuery::UNAVAILABLE
             }
         };
         let (x, y) = (input.xcb, input.ycb);
         let (right, bottom) = (x + input.cb_w, y + input.cb_h);
+        // §8.5.5.7. Only prior views in this CU have known constant
+        // control points. A0 is below the raster cursor. A1, B0, B1
+        // and B2 use the same ordered list / POC match as the corners.
+        if let Some((rect, par)) = split {
+            let neighbours = [
+                (x - 1, bottom - 1),
+                (right, y - 1),
+                (right - 1, y - 1),
+                (x - 1, y - 1),
+            ]
+            .map(|(nx, ny)| {
+                if nx < rect.x as i32
+                    || ny < rect.y as i32
+                    || nx >= (rect.x + rect.width) as i32
+                    || (x >> par == nx >> par && y >> par == ny >> par)
+                {
+                    NeighbourAffineQuery::UNAVAILABLE
+                } else {
+                    at(nx, ny)
+                }
+            });
+            let prior = pick_constructed_corner(&neighbours, &ctx);
+            if prior.available {
+                predictors[list] = [prior.mv; 2];
+                continue;
+            }
+        }
         let tl = pick_constructed_corner(&[at(x - 1, y - 1), at(x, y - 1), at(x - 1, y)], &ctx);
         let tr = pick_constructed_corner(&[at(right - 1, y - 1), at(right, y - 1)], &ctx);
         let bl = pick_constructed_corner(&[at(x - 1, bottom - 1), at(x - 1, bottom)], &ctx);
@@ -414,7 +547,7 @@ fn project<R: Copy>(
                 current_ref_poc: ctx.current_ref_poc,
                 ..input.clone()
             })
-            .map(|m| m.mv_l0),
+            .map(|m| amvp::round_mv_amvr(m.mv_l0, shift)),
             ..Default::default()
         });
         let [a, b, _] = candidates[0].cp_mvs;
@@ -564,6 +697,37 @@ mod tests {
             shifts(&field, &refs, 0, [8, 0], 8, 5),
             [MotionVector::ZERO; 2]
         );
+    }
+
+    #[test]
+    fn split_requires_disabled_deblocking_and_quarter_samples_on_both_lists() {
+        let left = MotionVector { x: 28, y: 128 };
+        let l0 = MotionVector { x: -144, y: 0 };
+        let l1 = MotionVector { x: -32, y: 0 };
+        let mut grid = Grid {
+            fields: vec![
+                temporal_merge(None, Some(left)).unwrap(),
+                temporal_merge(Some(l0), Some(l1)).unwrap(),
+            ],
+            history: Vec::new(),
+            prediction: Some(LumaFilter::Normal),
+        };
+        grid.check_split(true).unwrap();
+        assert!(matches!(
+            grid.check_split(false),
+            Err(DecodeError::Unsupported(NONUNIFORM))
+        ));
+        grid.fields[1].mv_l0.y = -2;
+        assert!(matches!(
+            grid.check_split(true),
+            Err(DecodeError::Unsupported(PRECISION))
+        ));
+        grid.fields[1].mv_l0 = l0;
+        grid.fields[0].mv_l1.x += 1;
+        assert!(matches!(
+            grid.check_split(true),
+            Err(DecodeError::Unsupported(PRECISION))
+        ));
     }
 
     #[test]

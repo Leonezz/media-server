@@ -39,6 +39,8 @@ const TMVP_SB_ILRP: &[u8] = include_bytes!("../vtm-tmvp-sb-ilrp.vvc");
 const TMVP_SB_L0: &[u8] = include_bytes!("../vtm-tmvp-sb-l0.vvc");
 const TMVP_SB_MER: &[u8] = include_bytes!("../vtm-tmvp-sb-mer.vvc");
 const TMVP_SB_SPLIT: &[u8] = include_bytes!("../vtm-tmvp-sb-split.vvc");
+// Same QP 46 encoder settings, this time with DeblockingFilterDisable=1.
+const TMVP_SB_QUARTER: &[u8] = include_bytes!("../vtm-tmvp-sb-quarter.vvc");
 // Same VTM configuration with MMVD enabled. Different synthetic motion
 // drives the enhancement CU to select two ILRPs or an ILRP and an STRP.
 const MMVD_ILRP: &[u8] = include_bytes!("../vtm-mmvd-ilrp.vvc");
@@ -182,6 +184,14 @@ fn vtm_native_samples_and_hashes_match_each_pu_including_hidden_layers() {
             ],
         ),
         (
+            TMVP_SB_QUARTER,
+            [64, 96],
+            [
+                "052fe57722b7b256dc67baa6ca7c413ba3a2339f3ef7950c6cc288d83b3e1517",
+                "162aadc1e0eff9b1d783c85c5f8cb37566016a16cb52ad637f2ed120900ef838",
+            ],
+        ),
+        (
             MMVD_ILRP,
             [64, 96],
             [
@@ -278,6 +288,7 @@ fn vtm_native_samples_and_hashes_match_each_pu_including_hidden_layers() {
             TMVP_SB_ILRP,
             TMVP_SB_L0,
             TMVP_SB_MER,
+            TMVP_SB_QUARTER,
         ]
         .contains(&data)
         {
@@ -654,6 +665,59 @@ fn scaled_zero_slots_preserve_subblock_syntax_and_the_next_picture() {
             );
             assert_eq!(map.at(x + width - 1, height - 1).unwrap().rect, cu.rect);
         }
+    }
+}
+
+#[test]
+fn quarter_sample_subblocks_keep_the_original_cu_and_next_collocated_picture() {
+    // VTM 24.0 D_BLOCK_STATISTICS_ALL, 1/16 luma samples. For both
+    // POCs the left 16×64 uses L1 (+28,+128). The other 48×64 uses
+    // L1 (-32,0) and L0 (-144,0) or (-72,0). The entire 64×64 is a
+    // single coded leaf with residual. POC 3 uses POC 2 as ColPic.
+    let aus = projected(TMVP_SB_QUARTER);
+    let mut order = VvcLayeredOutputOrder::default();
+    let mut decoder = LayeredDecoder::with_block_maps(1 << 20);
+    for (i, au) in aus.iter().enumerate() {
+        let base = 2 * i;
+        let batches = order.observe_au(au, &[base, base + 1]).unwrap();
+        if !matches!(i, 2 | 4) {
+            decoder.decode_without_block_maps(au).unwrap();
+            continue;
+        }
+        let upper = au.pictures().nth(1).unwrap();
+        assert_eq!(
+            upper.config().picture().pps_deblocking_filter_disabled_flag,
+            Some(true)
+        );
+        let refs = &batches[1].batch.references[0];
+        let (local, col) = if i == 2 { (1, 3) } else { (5, 5) };
+        assert_eq!(refs.lists[0][0].source.id(), Some(local));
+        assert_eq!(refs.collocated.unwrap().id(), Some(col));
+        let ilrp = refs.lists[1][0];
+        assert_eq!(ilrp.source.id(), Some(base));
+        assert!(ilrp.active && ilrp.scale.unwrap().constraints_active);
+        let pictures = decoder.decode(au).unwrap();
+        let pic = pictures[1].as_ref().unwrap();
+        let map = pic.block_map().unwrap();
+        let cu = map.at(0, 0).unwrap();
+        assert_eq!((cu.rect.width, cu.rect.height), (64, 64));
+        assert_eq!(
+            (cu.motion, cu.skip, cu.merge),
+            (InterMotion::Subblock, false, true)
+        );
+        for y in (0..64).step_by(4) {
+            for x in (0..64).step_by(4) {
+                assert_eq!(map.at(x, y), Some(cu));
+            }
+        }
+        assert!(matches!(
+            pic.hash_checks().next(),
+            Some(HashCheck::Compared {
+                y: true,
+                chroma: Some([true, true]),
+                ..
+            })
+        ));
     }
 }
 

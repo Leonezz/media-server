@@ -19,7 +19,7 @@ use crate::{
         deblocking, may_need_chroma_proof,
         recovery::{Rows, decode_ctu},
         requires_inter_mts_check,
-        rpr::{Expected, Sampler},
+        rpr::{Projection, Sampler},
         walker_sequence,
     },
     output::{VvcReferenceSource, VvcSliceReferences},
@@ -334,15 +334,14 @@ impl Capture {
                     if wpp_edge {
                         let poc = rows.as_ref().ok_or(DecodeError::InconsistentPicture)?.poc;
                         s.wavefront_input(walker, info, references, poc)?
-                            .map(Expected::translation)
+                            .map(Projection::translation)
                     } else {
                         s.inter_input(walker, info, references)?
                     }
                 } else {
                     None
                 };
-                let dispatch = projected.as_ref().map_or(&*info, |(view, _)| view);
-                let mut reconstruct = |frame: &mut PictureBuffer| {
+                let mut reconstruct = |dispatch: &LeafCuInfo, frame: &mut PictureBuffer| {
                     if let Some(deblocking) = &mut self.deblocking {
                         deblocking.reconstruct(walker, cu, dispatch, residual, frame)
                     } else {
@@ -351,23 +350,28 @@ impl Capture {
                             .map_err(backend)
                     }
                 };
-                if wpp_edge && info.pred_mode == CuPredMode::Intra {
-                    let right = placement.map_or(0, |(_, tile)| tile.x)
-                        + (ctu.x_ctb + 1) * layout.ctb_size_y;
-                    let view = IntraColumn::clip(frame, right)?;
-                    reconstruct(view.frame)?;
-                } else {
-                    reconstruct(frame)?;
-                }
+                let expected = match projected {
+                    Some(Projection::Split(split)) => {
+                        Some(split.reconstruct(walker, cu, info, references, frame)?)
+                    }
+                    Some(Projection::Leaf(view, expected)) => {
+                        reconstruct(&view, frame)?;
+                        Some(expected)
+                    }
+                    None => {
+                        if wpp_edge && info.pred_mode == CuPredMode::Intra {
+                            let right = placement.map_or(0, |(_, tile)| tile.x)
+                                + (ctu.x_ctb + 1) * layout.ctb_size_y;
+                            let view = IntraColumn::clip(frame, right)?;
+                            reconstruct(info, view.frame)?;
+                        } else {
+                            reconstruct(info, frame)?;
+                        }
+                        None
+                    }
+                };
                 if let Some(sampler) = sampler.as_deref_mut() {
-                    sampler.reconstruct(
-                        walker,
-                        info,
-                        residual,
-                        frame,
-                        references,
-                        projected.map(|(_, m)| m),
-                    )?;
+                    sampler.reconstruct(walker, info, residual, frame, references, expected)?;
                 }
                 if info.tree != TreeType::DualTreeChroma
                     && let Ok(builder) = &mut self.map

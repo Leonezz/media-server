@@ -37,9 +37,14 @@ pub(in crate::decode) enum Expected {
     Subblocks(subblock::Grid),
 }
 
-impl Expected {
-    pub(in crate::decode) fn translation((view, mv): (LeafCuInfo, MvField)) -> (LeafCuInfo, Self) {
-        (view, Self::Translation(mv))
+pub(in crate::decode) enum Projection<'a> {
+    Leaf(LeafCuInfo, Expected),
+    Split(subblock::Split<'a>),
+}
+
+impl Projection<'_> {
+    pub(in crate::decode) fn translation((view, mv): (LeafCuInfo, MvField)) -> Self {
+        Self::Leaf(view, Expected::Translation(mv))
     }
 }
 

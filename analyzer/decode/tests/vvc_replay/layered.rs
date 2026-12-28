@@ -15,6 +15,8 @@ const TMVP_SB_ILRP: &[u8] = include_bytes!("../../../../codec/vvc/tests/vtm-tmvp
 const TMVP_SB_L0: &[u8] = include_bytes!("../../../../codec/vvc/tests/vtm-tmvp-sb-l0.vvc");
 const TMVP_SB_MER: &[u8] = include_bytes!("../../../../codec/vvc/tests/vtm-tmvp-sb-mer.vvc");
 const TMVP_SB_SPLIT: &[u8] = include_bytes!("../../../../codec/vvc/tests/vtm-tmvp-sb-split.vvc");
+const TMVP_SB_QUARTER: &[u8] =
+    include_bytes!("../../../../codec/vvc/tests/vtm-tmvp-sb-quarter.vvc");
 const MMVD_ILRP: &[u8] = include_bytes!("../../../../codec/vvc/tests/vtm-mmvd-ilrp.vvc");
 const MMVD_MIXED: &[u8] = include_bytes!("../../../../codec/vvc/tests/vtm-mmvd-mixed.vvc");
 const MMVD_NATIVE: &[u8] = include_bytes!("../../../../codec/vvc/tests/vtm-mmvd-native.vvc");
@@ -254,13 +256,17 @@ fn mixed_subblock_replay_preserves_the_cu_and_its_verified_pixels() {
             TMVP_SB_ILRP,
             TMVP_SB_L0,
             TMVP_SB_MER,
+            TMVP_SB_QUARTER,
         ]
         .concat(),
     );
     let mut cursor = playback().video();
     // A cold seek consumes earlier PUs without collecting their block maps.
-    // Seek back across all five CVSs after the in-order decode.
-    for i in (1..50).step_by(2).chain([37, 23, 45, 5, 19, 39, 49]) {
+    // Seek back across all six CVSs after the in-order decode.
+    for i in (1..60)
+        .step_by(2)
+        .chain([37, 23, 45, 59, 5, 19, 39, 49, 55])
+    {
         let DecodeState::Ready(image) = select(&mut cursor, &s, i) else {
             panic!("PU {i}");
         };
@@ -272,6 +278,7 @@ fn mixed_subblock_replay_preserves_the_cu_and_its_verified_pixels() {
             23 | 33 => ((32, 0), (16, 8)),
             37 => ((72, 0), (8, 32)),
             45 => ((16, 0), (16, 8)),
+            55 | 59 => ((0, 0), (64, 64)),
             _ => continue,
         };
         let cu = image
