@@ -389,6 +389,18 @@ impl PresentationIndex {
         .then_some(first.record)
     }
 
+    /// Resolve a source timestamp to its displayed picture. Suppression of
+    /// the owner also applies to every sample supplying that picture.
+    /// Container timestamps remain navigable without a codec index.
+    pub fn presentation_owner(&self, frame: &crate::MediaFrame) -> Option<FrameId> {
+        let owner = self
+            .field_pair(frame.id)
+            .map(|pair| pair.first())
+            .or_else(|| self.continuation_of(frame))
+            .unwrap_or(frame.id);
+        (self.has_display(owner) != Some(false)).then_some(owner)
+    }
+
     /// Actions triggered by this record. A continuation unit can instead
     /// belong to an earlier action, reachable through action_for_unit.
     pub fn actions_for_record(
@@ -634,6 +646,23 @@ impl PresentationIndex {
     }
 }
 
+/// The additional source of a display, independent of its decode order.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PresentationCompanion {
+    /// A separately decoded field woven into the display.
+    PairedField(FrameId),
+    /// The last sample contributing to the same reconstruction action.
+    Continuation(FrameId),
+}
+
+impl PresentationCompanion {
+    pub fn record(self) -> FrameId {
+        match self {
+            Self::PairedField(id) | Self::Continuation(id) => id,
+        }
+    }
+}
+
 impl AnalysisSession {
     pub fn presentation(&self) -> &PresentationIndex {
         &self.navigation().presentation
@@ -664,6 +693,21 @@ impl AnalysisSession {
     pub fn action_last_record(&self, id: DecodeActionId) -> Option<FrameId> {
         let action = self.presentation().action(id)?;
         Some(self.sub_unit(*action.units.last()?)?.frame_id)
+    }
+
+    /// Source extent for an actual display start. A second field is a
+    /// valid seek target but does not open a second display interval.
+    pub fn presentation_companion(&self, owner: FrameId) -> Option<PresentationCompanion> {
+        let graph = self.presentation();
+        if graph.has_display(owner) != Some(true) {
+            return None;
+        }
+        if let Some(pair) = graph.field_pair(owner) {
+            return (pair.first() == owner)
+                .then_some(PresentationCompanion::PairedField(pair.second()));
+        }
+        self.picture_continuation(owner)
+            .map(PresentationCompanion::Continuation)
     }
 
     /// The last continuation supplying a picture owned by this record.

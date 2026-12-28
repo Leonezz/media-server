@@ -154,19 +154,15 @@ pub fn at_time(
             )
         })
         .filter_map(|f| {
-            let distance = clock.read(s, f)?.abs_diff(time.0);
-            // Both source timestamps select the same displayed picture.
-            // DTS and arrival address individual coded records.
-            let owner = if clock != Clock::Pts {
-                f
-            } else if let Some(pair) = s.presentation().field_pair(f.id) {
-                s.frame(pair.first())?
-            } else if s.presentation().has_display(f.id) == Some(false) {
-                return None;
+            let at = clock.read(s, f)?;
+            // On a PTS tie, prefer the earlier source time even when
+            // pictures were decoded out of order. Other clocks keep file order.
+            let (tie, owner) = if clock == Clock::Pts {
+                (at, s.frame(s.presentation().presentation_owner(f)?)?)
             } else {
-                f
+                (0, f)
             };
-            Some((distance, owner))
+            Some(((at.abs_diff(time.0), tie), owner))
         })
         .min_by_key(|p| p.0)
         .map(|p| p.1)

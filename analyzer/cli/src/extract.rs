@@ -142,10 +142,8 @@ impl Request {
                 // fields have distinct decode actions, and either can come first.
                 let id = frame.id;
                 let other = if clock == Clock::Pts {
-                    s.presentation()
-                        .field_pair(id)
-                        .map(|pair| pair.second())
-                        .or_else(|| s.picture_continuation(id))
+                    s.presentation_companion(id)
+                        .map(|other| other.record())
                         .unwrap_or(id)
                 } else {
                     id

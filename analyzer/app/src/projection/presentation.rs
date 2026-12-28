@@ -77,19 +77,17 @@ fn display_duration(
     if first_us <= 0 || frame.kind == FrameKind::Audio {
         return None;
     }
-    let pair = session
-        .presentation()
-        .field_pair(frame.id)
-        .filter(|p| p.first() == frame.id);
-    let last = pair
-        .map(|p| p.second())
-        .or_else(|| session.picture_continuation(frame.id))?;
+    let companion = session.presentation_companion(frame.id)?;
+    let last = companion.record();
     let next = session.frame(last)?;
     let second = session.frame_time(last)?;
     let offset = second
         .checked_micros()?
         .checked_sub(start.checked_micros()?)?;
-    let continuous = if pair.is_some() {
+    let continuous = if matches!(
+        companion,
+        analyzer_core::presentation::PresentationCompanion::PairedField(_)
+    ) {
         analyzer_core::presentation::FieldPair::adjacent_starts(
             u64::try_from(offset).ok()?,
             first_us as u64,
@@ -440,6 +438,23 @@ mod tests {
         assert_eq!(model.frame_items[2].duration_us, Some(20_000));
         assert_eq!(lane.points().len(), 7);
         assert_eq!(lane.covering(25_000).unwrap().id, first.id);
+        assert_eq!(
+            session.nearest_presentation(first.track_id, 25),
+            Some(first.id)
+        );
+        assert_eq!(
+            session.nearest_presentation(first.track_id, 30),
+            Some(first.id)
+        );
+        assert_eq!(
+            session.nearest_presentation(first.track_id, 31),
+            Some(FrameId(3))
+        );
+        assert_eq!(session.step_presentation(FrameId(2), -1, |_| true), None);
+        assert_eq!(
+            session.step_presentation(FrameId(2), 1, |_| true),
+            Some(FrameId(3))
+        );
         assert_eq!(lane.covering(40_000).unwrap().id, FrameId(3));
         assert_eq!(lane.extent(), 0..280_000);
         assert_eq!(lane.covering(279_999).unwrap().id, FrameId(13));

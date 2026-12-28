@@ -972,6 +972,28 @@ fn hevc_field_timing_preserves_the_prefix_location_and_output_flag() {
 
 #[cfg(feature = "deep-analysis")]
 #[test]
+fn avc_paired_fields_select_the_display_without_rewriting_coded_time() {
+    let path = "../decode/tests/paff-samples.mp4";
+    for (time, first) in [
+        ("20ms", 1),
+        ("25ms", 1),
+        ("30ms", 1),
+        ("40ms", 3),
+        ("65ms", 3),
+    ] {
+        let frame = report(&["video", "frame", path, "--time", time, "--clock", "pts"]);
+        assert_eq!(frame["selection"]["record"], first, "{path} at {time}");
+    }
+    let coded = report(&["inspect", path, "--time", "20ms", "--clock", "dts"]);
+    assert_eq!(coded["selection"]["anchor"]["Frame"], 2);
+    probe(
+        &["video", "frame", path, "--time", "20ms", "--clock", "dts"],
+        4,
+    );
+}
+
+#[cfg(feature = "deep-analysis")]
+#[test]
 fn hevc_paired_fields_select_the_display_at_either_timestamp() {
     for path in [
         "../decode/tests/field-tff.mp4",
@@ -980,9 +1002,11 @@ fn hevc_paired_fields_select_the_display_at_either_timestamp() {
         for (time, first) in [
             ("83333us", 1),
             ("125ms", 1),
+            ("145833us", 1),
             ("208333us", 3),
             ("291666us", 7),
             ("375ms", 5),
+            ("395833us", 5),
             ("458333us", 9),
             ("541666us", 12),
         ] {
