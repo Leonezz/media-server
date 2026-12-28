@@ -148,6 +148,138 @@ async fn wait_for_players(
     .unwrap_or_else(|_| panic!("{stream}: expected {players} committed playback subscriptions"))
 }
 
+#[derive(Clone, Copy, Debug)]
+enum Transport {
+    Srt,
+    Rist(RistProfile),
+}
+
+const TRANSPORTS: [Transport; 3] = [
+    Transport::Srt,
+    Transport::Rist(RistProfile::Simple),
+    Transport::Rist(RistProfile::Main),
+];
+
+async fn bind_egress(
+    protocol: Transport,
+    stream: &'static str,
+    mux: Option<mpegts_adapter::MpegTsMuxPlan>,
+    handle: stream_center::stream_center::StreamCenterHandle,
+    hub: ObservabilityHub,
+    cancel: CancellationToken,
+) -> (
+    String,
+    impl Future<Output = ()>,
+    Option<tokio_util::sync::DropGuard>,
+) {
+    use futures::FutureExt;
+
+    let auth = AdmissionService::local_development();
+    match protocol {
+        Transport::Srt => {
+            let server = PreparedSrtServer::bind(
+                SrtServerConfig {
+                    address: Ipv4Addr::LOCALHOST.into(),
+                    port: 0,
+                    latency_ms: 60,
+                    egress_mux: mux.unwrap_or_default(),
+                    ..Default::default()
+                },
+                handle,
+                auth,
+                Some(hub),
+            )
+            .await
+            .unwrap();
+            let url = format!(
+                "srt://{}?mode=caller&streamid=#!::r=live/{stream},m=request&latency=60",
+                server.local_addr()
+            );
+            (
+                url,
+                async move { server.run_until(cancel).await.unwrap() }.left_future(),
+                None,
+            )
+        }
+        Transport::Rist(profile) => {
+            let server = PreparedRistServer::bind(
+                RistServerConfig {
+                    address: Ipv4Addr::LOCALHOST.into(),
+                    port: 0,
+                    mode: RistServerMode::Egress,
+                    profile,
+                    stream: stream.into(),
+                    egress_mux: mux,
+                    ..Default::default()
+                },
+                handle,
+                auth,
+                Some(hub),
+            )
+            .await
+            .unwrap();
+            let name = match profile {
+                RistProfile::Simple => "simple",
+                RistProfile::Main => "main",
+            };
+            // Keep the server-facing socket bound across a Main profile reconnect.
+            let (address, proxy) = if profile == RistProfile::Main {
+                let (peer, token, _) =
+                    spawn_udp_proxy(server.local_addr(), false, false, false).await;
+                (peer, Some(token.drop_guard()))
+            } else {
+                (server.local_addr(), None)
+            };
+            let url = format!("rist://{address}?profile={name}");
+            (
+                url,
+                async move { server.run_until(cancel).await.unwrap() }.right_future(),
+                proxy,
+            )
+        }
+    }
+}
+
+async fn verify_same_peer_recovery(
+    handle: &stream_center::stream_center::StreamCenterHandle,
+    hub: &ObservabilityHub,
+    stream: StreamIdentifier,
+    url: &str,
+) {
+    // The old reader is gone. Leave its address quiet for one cooldown.
+    tokio::time::sleep(Duration::from_millis(600)).await;
+    let source = handle
+        .publish(stream_center::events::PublishRequest::new(
+            PublishProtocol::SRT,
+            stream.clone(),
+        ))
+        .await
+        .unwrap();
+    let (tx, mut frames) = mpsc::channel(16);
+    let (stop, mut control) = mpsc::channel(1);
+    let play = async {
+        RistClient::default()
+            .pull(url, &mut TokioMpscMediaSink::new(tx), Some(&mut control))
+            .await
+            .unwrap();
+    };
+    let publish = async {
+        wait_for_players(handle, stream.stream_name(), 1).await;
+        let fixture = vvc::Fixture::vtm();
+        for frame in fixture.frames() {
+            source.send(frame).await.unwrap();
+        }
+        fixture.expect_gop(&mut frames).await;
+        let sessions = hub.list_nodes(Some("rist_session"), true);
+        assert_eq!(sessions.len(), 2);
+        let peer = |i: usize| sessions[i].snapshot["peer_addr"].as_str().unwrap();
+        assert_eq!(peer(0), peer(1));
+        stop.send(ClientControl::Stop).await.unwrap();
+    };
+    tokio::join!(Box::pin(play), publish);
+    source.close().await.unwrap();
+}
+
 #[tokio::test]
 async fn srt_vvc_ts_push_and_pull_preserve_a_complete_gop() {
     srt_vvc_loopback(vvc::Fixture::vtm()).await;

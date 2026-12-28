@@ -279,6 +279,15 @@ impl MpegTsMuxPlan {
     }
 }
 
+/// Why live playback cannot continue with the selected video.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum VideoRejection {
+    /// The codec has no TS mapping, or the VVC transport rejected the video.
+    Transport,
+    /// A fixed VVC temporal layout requires every selected AU to be representable.
+    TemporalPlan,
+}
+
 impl MpegTsMuxer {
     pub fn new(config: MpegTsMuxConfig) -> MpegTsAdapterResult<Self> {
         Ok(MpegTsMuxPlan::try_new(config, None)?.muxer())
@@ -315,11 +324,21 @@ impl MpegTsMuxer {
         Ok(())
     }
 
-    /// Apply the same assignment check when a track first appears or changes
-    /// during playback. A fixed temporal layout also requires every video AU
-    /// to be representable, even after a valid VVC configuration.
-    pub fn is_video_layout_error(&self, frame: &MediaFrame, error: &MpegTsAdapterError) -> bool {
-        frame.is_video() && (self.requires_vvc() || error.is_unmapped_av2())
+    /// Skipping a rejected VVC picture could send later pictures without their reference.
+    /// An expired audio PES can also fail the VVC clock check, but does not
+    /// invalidate the video. Classify only the frame that failed to commit.
+    pub fn video_rejection(
+        &self,
+        frame: &MediaFrame,
+        error: &MpegTsAdapterError,
+    ) -> Option<VideoRejection> {
+        if !frame.is_video() {
+            return None;
+        }
+        if error.is_unmapped_av2() || matches!(error, MpegTsAdapterError::UnsupportedVvc { .. }) {
+            return Some(VideoRejection::Transport);
+        }
+        self.requires_vvc().then_some(VideoRejection::TemporalPlan)
     }
 
     /// Force PAT and PMT emission ahead of the next media packet (e.g. start of a new segment).

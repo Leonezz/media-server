@@ -11,7 +11,7 @@ use std::{
 
 use bytes::{Bytes, BytesMut};
 use media_core::MediaFrame;
-use mpegts_adapter::{MpegTsDemuxConfig, MpegTsStreamDemuxEngine};
+use mpegts_adapter::{MpegTsDemuxConfig, MpegTsStreamDemuxEngine, VideoRejection};
 use observability::ObservabilityHub;
 use rist_formats::GrePacket;
 use rist_proto::{
@@ -1112,18 +1112,24 @@ async fn run_egress_session(
                     Ok(Some(frame)) => {
                         ts_buf.clear();
                         if let Err(err) = muxer.push_frame(&frame, &mut ts_buf) {
-                            if muxer.is_video_layout_error(&frame, &err) {
-                                if err.is_unmapped_av2() {
+                            let sample = mux_failures.record_at(Instant::now());
+                            let rejection = muxer.video_rejection(&frame, &err);
+                            observability::counter!(
+                                "yams_mpegts_mux_failures_total", "protocol" => "rist",
+                                "outcome" => if rejection.is_some() { "closed" } else { "skipped" }
+                            ).increment(1);
+                            if let Some(rejection) = rejection {
+                                if rejection == VideoRejection::Transport {
                                     route.defer_retry(Retry::AfterSilence);
                                 }
                                 if tracing::enabled!(tracing::Level::WARN) {
                                     let report = DiagnosticReport::capture(&err).with_fallback(err.diagnostic_or("rist.ts_mux"));
-                                    tracing::warn!(operation = "rist.ts_mux", session_id, code = report.code(), error = %report, "cannot deliver the selected MPEG-TS video track");
+                                    tracing::warn!(operation = "rist.ts_mux", session_id, count = mux_failures.total(), code = report.code(), error = %report, "cannot deliver the selected MPEG-TS video track");
                                 }
                                 close_reason = "mux_failed";
                                 break;
                             }
-                            if let Some(count) = mux_failures.record_at(Instant::now())
+                            if let Some(count) = sample
                                 && tracing::enabled!(tracing::Level::DEBUG)
                             {
                                 let report = DiagnosticReport::capture(&err).with_fallback(err.diagnostic_or("rist.ts_mux"));

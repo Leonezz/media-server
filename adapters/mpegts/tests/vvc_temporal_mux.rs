@@ -744,10 +744,16 @@ fn impossible_clock_rate_or_padding_budget_does_not_commit_any_bytes_or_state() 
     };
     let mut ordinary = MpegTsMuxer::new(tiny_interval).unwrap();
     let mut out = BytesMut::new();
+    let header = announce(&access_units(B)[0]);
+    let error = ordinary.push_frame(&header, &mut out).unwrap_err();
     assert!(matches!(
-        ordinary.push_frame(&announce(&access_units(B)[0]), &mut out),
-        Err(MpegTsAdapterError::UnsupportedVvc { pid: BASE, .. })
+        error,
+        MpegTsAdapterError::UnsupportedVvc { pid: BASE, .. }
     ));
+    assert_eq!(
+        ordinary.video_rejection(&header, &error),
+        Some(mpegts_adapter::VideoRejection::Transport)
+    );
     assert!(out.is_empty());
     assert!(matches!(
         MpegTsMuxer::new_with_vvc_temporal_plan(tiny_interval, plan(&[(BASE, 0, 5)])),
@@ -773,12 +779,15 @@ fn check_clock_rollback(build: impl Fn() -> MpegTsMuxer) {
         (&units[1], 11 * 90_000),
         (&units[0], 3600 * 90_000),
     ] {
+        let frame = video(unit, ticks, ticks);
+        let error = mux.push_frame(&frame, &mut out).unwrap_err();
         assert!(
-            matches!(
-                mux.push_frame(&video(unit, ticks, ticks), &mut out),
-                Err(MpegTsAdapterError::UnsupportedVvc { pid: BASE, .. })
-            ),
+            matches!(error, MpegTsAdapterError::UnsupportedVvc { pid: BASE, .. }),
             "DTS {ticks}"
+        );
+        assert_eq!(
+            mux.video_rejection(&frame, &error),
+            Some(mpegts_adapter::VideoRejection::Transport)
         );
         assert_eq!(out, prefix);
     }
@@ -1123,10 +1132,15 @@ fn a_plan_is_opt_in_and_checked_before_emitting_anything() {
         config: Box::new(VideoConfig::Vp8(Vp8VideoConfig::default())),
         layer_id: None,
     };
+    let error = mux.push_frame(&other, &mut out).unwrap_err();
     assert!(matches!(
-        mux.push_frame(&other, &mut out),
-        Err(MpegTsAdapterError::UnsupportedVideoCodec(_))
+        error,
+        MpegTsAdapterError::UnsupportedVideoCodec(_)
     ));
+    assert_eq!(
+        mux.video_rejection(&other, &error),
+        Some(mpegts_adapter::VideoRejection::TemporalPlan)
+    );
     let cra = &access_units(CRA)[0];
     for invalid in [announce(cra), video(cra, 0, 0)] {
         assert!(matches!(
@@ -1835,10 +1849,12 @@ fn an_impossible_audio_burst_or_expired_pts_rolls_back_the_whole_push() {
             }
             for impossible in [aac(0), burst] {
                 let prior = out.clone();
+                let error = mux.push_frame(&impossible, &mut out).unwrap_err();
                 assert!(matches!(
-                    mux.push_frame(&impossible, &mut out),
-                    Err(MpegTsAdapterError::UnsupportedVvc { pid: BASE, .. })
+                    error,
+                    MpegTsAdapterError::UnsupportedVvc { pid: BASE, .. }
                 ));
+                assert_eq!(mux.video_rejection(&impossible, &error), None);
                 assert_eq!(out, prior);
             }
         }

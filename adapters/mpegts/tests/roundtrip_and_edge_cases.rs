@@ -508,7 +508,7 @@ fn inband_parameter_set_update_and_cc_discontinuity_and_budgets_and_rejections()
         layer_id: None,
     };
     let err = vp8_mux.push_frame(&vp8, &mut vp8_out).unwrap_err();
-    assert!(!vp8_mux.is_video_layout_error(&vp8, &err));
+    assert_eq!(vp8_mux.video_rejection(&vp8, &err), None);
     assert!(matches!(
         err,
         MpegTsAdapterError::UnsupportedVideoCodec(VideoCodecCommon::VP8)
@@ -549,7 +549,10 @@ fn av2_assignment_and_unannounced_sample_do_not_mutate_the_audio_mux() {
         ))
     ));
     let error = mux.push_frame(&video, &mut out).unwrap_err();
-    assert!(mux.is_video_layout_error(&video, &error));
+    assert_eq!(
+        mux.video_rejection(&video, &error),
+        Some(mpegts_adapter::VideoRejection::Transport)
+    );
     mux.push_frame(&audio[2], &mut out).unwrap();
 
     let mut audio_only = MpegTsMuxer::new(Default::default()).unwrap();

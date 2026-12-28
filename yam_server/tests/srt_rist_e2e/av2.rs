@@ -2,7 +2,6 @@
 //! connection, including a source whose audio would otherwise mask the error.
 use super::*;
 use codec_common::video::reader::parse_to_nal_units;
-use futures::FutureExt;
 use observability::NodeLifecycle;
 use stream_center::events::{Publication, PublishRequest};
 
@@ -28,18 +27,6 @@ async fn announce_av2(source: &Publication) {
         .unwrap();
 }
 
-#[derive(Clone, Copy, Debug)]
-enum Transport {
-    Srt,
-    Rist(RistProfile),
-}
-
-const TRANSPORTS: [Transport; 3] = [
-    Transport::Srt,
-    Transport::Rist(RistProfile::Simple),
-    Transport::Rist(RistProfile::Main),
-];
-
 #[tokio::test]
 async fn known_av2_cannot_silently_downgrade_to_audio() {
     for protocol in TRANSPORTS {
@@ -60,68 +47,8 @@ async fn verify_rejection(protocol: Transport, known: bool) {
     let stop = CancellationToken::new();
     let cancel = stop.clone();
     let hub = ObservabilityHub::with_defaults();
-    let auth = AdmissionService::local_development();
-    let (url, serve, proxy) = match protocol {
-        Transport::Srt => {
-            let server = PreparedSrtServer::bind(
-                SrtServerConfig {
-                    address: Ipv4Addr::LOCALHOST.into(),
-                    port: 0,
-                    latency_ms: 60,
-                    ..Default::default()
-                },
-                handle.clone(),
-                auth,
-                Some(hub.clone()),
-            )
-            .await
-            .unwrap();
-            let url = format!(
-                "srt://{}?mode=caller&streamid=#!::r=live/av2,m=request&latency=60",
-                server.local_addr()
-            );
-            (
-                url,
-                async move { server.run_until(cancel).await.unwrap() }.left_future(),
-                None,
-            )
-        }
-        Transport::Rist(profile) => {
-            let server = PreparedRistServer::bind(
-                RistServerConfig {
-                    address: Ipv4Addr::LOCALHOST.into(),
-                    port: 0,
-                    mode: RistServerMode::Egress,
-                    profile,
-                    stream: "av2".into(),
-                    ..Default::default()
-                },
-                handle.clone(),
-                auth,
-                Some(hub.clone()),
-            )
-            .await
-            .unwrap();
-            let name = match profile {
-                RistProfile::Simple => "simple",
-                RistProfile::Main => "main",
-            };
-            // Keep the server-facing socket bound across a Main profile reconnect.
-            let (address, proxy) = if profile == RistProfile::Main {
-                let (peer, token, _) =
-                    spawn_udp_proxy(server.local_addr(), false, false, false).await;
-                (peer, Some(token.drop_guard()))
-            } else {
-                (server.local_addr(), None)
-            };
-            let url = format!("rist://{address}?profile={name}");
-            (
-                url,
-                async move { server.run_until(cancel).await.unwrap() }.right_future(),
-                proxy,
-            )
-        }
-    };
+    let (url, serve, proxy) =
+        bind_egress(protocol, "av2", None, handle.clone(), hub.clone(), cancel).await;
 
     let exercise = async {
         let id = StreamIdentifier::new("live".into(), "av2".into()).unwrap();
@@ -254,41 +181,4 @@ async fn verify_rejection(protocol: Transport, known: bool) {
     .await
     .unwrap_or_else(|_| panic!("{protocol:?} did not release the AV2 subscription, known={known}"));
     c.unwrap();
-}
-
-async fn verify_same_peer_recovery(
-    handle: &stream_center::stream_center::StreamCenterHandle,
-    hub: &ObservabilityHub,
-    stream: StreamIdentifier,
-    url: &str,
-) {
-    // The old reader has timed out. Leave its address quiet for one cooldown.
-    tokio::time::sleep(Duration::from_millis(600)).await;
-    let source = handle
-        .publish(PublishRequest::new(PublishProtocol::SRT, stream))
-        .await
-        .unwrap();
-    let (tx, mut frames) = mpsc::channel(16);
-    let (stop, mut control) = mpsc::channel(1);
-    let play = async {
-        RistClient::default()
-            .pull(url, &mut TokioMpscMediaSink::new(tx), Some(&mut control))
-            .await
-            .unwrap();
-    };
-    let publish = async {
-        wait_for_players(handle, "av2", 1).await;
-        let fixture = vvc::Fixture::vtm();
-        for frame in fixture.frames() {
-            source.send(frame).await.unwrap();
-        }
-        fixture.expect_gop(&mut frames).await;
-        let sessions = hub.list_nodes(Some("rist_session"), true);
-        assert_eq!(sessions.len(), 2);
-        let peer = |i: usize| sessions[i].snapshot["peer_addr"].as_str().unwrap();
-        assert_eq!(peer(0), peer(1));
-        stop.send(ClientControl::Stop).await.unwrap();
-    };
-    tokio::join!(Box::pin(play), publish);
-    source.close().await.unwrap();
 }

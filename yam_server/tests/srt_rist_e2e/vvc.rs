@@ -387,6 +387,208 @@ fn ts_payload(direction: TapDir, kind: TapTransportKind, payload: Bytes) -> Opti
     Some(rtp.payload)
 }
 
+// A live RIST reader has no EOF. Count PES starts, including the last
+// picture which can still be waiting for a delimiter at the receiver.
+fn received_dts(tap: &MemoryTap) -> Vec<u64> {
+    tap.snapshot()
+        .into_iter()
+        .filter_map(|(_, event)| {
+            let TapEvent::TransportUnit {
+                direction: TapDir::Rx,
+                kind:
+                    TapTransportKind::MpegTsPacket {
+                        pid: mpegts_adapter::DEFAULT_VIDEO_PID,
+                        payload_unit_start: true,
+                        ..
+                    },
+                payload,
+                ..
+            } = event
+            else {
+                return None;
+            };
+            let packet = TsPacket::decode_exact(payload).unwrap();
+            let (pes, _) = PesHeader::decode_prefix(packet.payload.as_ref()).unwrap();
+            Some(pes.dts.or(pes.pts).unwrap().get())
+        })
+        .collect()
+}
+
+#[derive(Debug, Clone, Copy)]
+enum SecondGop {
+    ResetRid,
+    UnsendableIdr,
+    LateAudio,
+}
+
+#[tokio::test]
+async fn vvc_egress_rejects_unschedulable_pictures_but_skips_expired_audio() {
+    use SecondGop::*;
+    let hub = ObservabilityHub::with_defaults();
+    let _runtime = observability::TelemetryRuntime::start(&hub);
+    for explicit in [false, true] {
+        futures::future::join_all(TRANSPORTS.into_iter().flat_map(|protocol| {
+            [ResetRid, UnsendableIdr, LateAudio].map(|case| check_egress(protocol, explicit, case))
+        }))
+        .await;
+    }
+    let metrics = hub.render_prometheus().unwrap().unwrap();
+    // Other tests in this process can also contribute closed sessions.
+    for (protocol, profiles) in [("srt", 1), ("rist", 2)] {
+        for (outcome, minimum) in [("closed", 4 * profiles), ("skipped", 2 * profiles)] {
+            let value = metrics
+                .lines()
+                .find(|line| {
+                    line.starts_with("yams_mpegts_mux_failures_total{")
+                        && line.contains(&format!("protocol=\"{protocol}\""))
+                        && line.contains(&format!("outcome=\"{outcome}\""))
+                })
+                .unwrap_or_else(|| panic!("no {protocol} mux failures for {outcome}"));
+            assert!(
+                value
+                    .split_whitespace()
+                    .nth(1)
+                    .unwrap()
+                    .parse::<u64>()
+                    .unwrap()
+                    >= minimum,
+                "{value}"
+            );
+        }
+    }
+}
+
+async fn check_egress(protocol: Transport, explicit: bool, case: SecondGop) {
+    use observability::NodeLifecycle;
+    use stream_center::events::PublishRequest;
+
+    let mut center = StreamCenter::new();
+    let handle = center.handle();
+    let stop = CancellationToken::new();
+    let hub = ObservabilityHub::with_defaults();
+    let plan = explicit.then(|| layout(&[(mpegts_adapter::DEFAULT_VIDEO_PID, 0, 0)], 0));
+    let (url, serve, proxy) = bind_egress(
+        protocol,
+        "vtm",
+        plan,
+        handle.clone(),
+        hub.clone(),
+        stop.clone(),
+    )
+    .await;
+    let exercise = async {
+        let id = StreamIdentifier::new("live".into(), "vtm".into()).unwrap();
+        let source = handle
+            .publish(PublishRequest::new(PublishProtocol::SRT, id.clone()))
+            .await
+            .unwrap();
+        let (tx, _rx) = mpsc::channel(16);
+        let (end, mut control) = mpsc::channel(1);
+        let tap = MemoryTap::new();
+        let play = async {
+            let mut sink = TokioMpscMediaSink::new(tx);
+            match protocol {
+                Transport::Srt => {
+                    SrtClient::default()
+                        .with_tap(tap.clone())
+                        .pull(&url, &mut sink, Some(&mut control))
+                        .await
+                        .unwrap()
+                        .cc_discontinuities
+                }
+                Transport::Rist(_) => {
+                    RistClient::default()
+                        .with_tap(tap.clone())
+                        .pull(&url, &mut sink, Some(&mut control))
+                        .await
+                        .unwrap()
+                        .cc_discontinuities
+                }
+            }
+        };
+        let publish = async {
+            wait_for_players(&handle, "vtm", 1).await;
+            let fixture = Fixture::vtm();
+            let switching = !matches!(case, SecondGop::UnsendableIdr);
+            for frame in fixture.frames().take(4) {
+                source
+                    .send(frame.with_video_layer(switching.then(|| "first".into())))
+                    .await
+                    .unwrap();
+            }
+            while received_dts(&tap).len() < 3 {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+            assert_eq!(received_dts(&tap), [0, 3000, 6000]);
+            if switching {
+                // Let the first RID stall so automatic selection moves to the second.
+                tokio::time::sleep(Duration::from_millis(1600)).await;
+            }
+            if matches!(case, SecondGop::LateAudio) {
+                // The first GOP has already committed the program clock past PTS 0.
+                for frame in sample_frames(1).into_iter().filter(MediaFrame::is_audio) {
+                    source.send(frame).await.unwrap();
+                }
+            }
+            let ticks = match case {
+                SecondGop::ResetRid => [0, 0, 3000, 6000],
+                // The IDR cannot fit in one tick. Its P pictures could fit,
+                // but sending them without the IDR would corrupt the GOP.
+                SecondGop::UnsendableIdr => [6001, 6001, 12000, 15000],
+                SecondGop::LateAudio => [180000, 180000, 183000, 186000],
+            };
+            for (frame, tick) in fixture.frames().zip(ticks) {
+                let mut frame = frame.with_video_layer(switching.then(|| "second".into()));
+                let ns = mpegts_adapter::ticks_to_ns_u64(tick).unwrap();
+                frame.set_decode_timestamp_ns(ns);
+                frame.set_presentation_timestamp_ns(ns);
+                source.send(frame).await.unwrap();
+            }
+            if matches!(case, SecondGop::LateAudio) {
+                while received_dts(&tap).len() < 6 {
+                    tokio::time::sleep(Duration::from_millis(10)).await;
+                }
+                assert_eq!(received_dts(&tap), [0, 3000, 6000, 180000, 183000, 186000]);
+                assert_eq!(handle.describe(&id).await.unwrap().subscriber_count, 1);
+            } else {
+                while handle.describe(&id).await.unwrap().subscriber_count != 0
+                    || !hub.list_nodes(None, false).is_empty()
+                {
+                    tokio::time::sleep(Duration::from_millis(10)).await;
+                }
+                if matches!(protocol, Transport::Rist(_)) {
+                    // RR/SDES from this reader must not start a new session.
+                    tokio::time::sleep(Duration::from_millis(750)).await;
+                }
+                let sessions = hub.list_nodes(None, true);
+                assert_eq!(sessions.len(), 1);
+                assert!(
+                    matches!(&sessions[0].lifecycle, NodeLifecycle::Closed { reason, .. } if reason == "mux_failed")
+                );
+                assert_eq!(received_dts(&tap), [0, 3000, 6000]);
+            }
+            let _ = end.send(ClientControl::Stop).await;
+        };
+        let (cc, ()) = tokio::join!(Box::pin(play), publish);
+        assert_eq!(cc, 0);
+        source.close().await.unwrap();
+        if proxy.is_some() && matches!(case, SecondGop::ResetRid) {
+            verify_same_peer_recovery(&handle, &hub, id, &url).await;
+        }
+        stop.cancel();
+    };
+    let (c, (), ()) = timeout(Duration::from_secs(10), async {
+        tokio::join!(
+            center.run_until(stop.cancelled()),
+            serve,
+            Box::pin(exercise)
+        )
+    })
+    .await
+    .unwrap_or_else(|_| panic!("{protocol:?} explicit={explicit} {case:?}"));
+    c.unwrap();
+}
+
 #[test]
 fn rist_vvc_egress_layout_cannot_be_applied_to_ingest() {
     let cfg = RistServerConfig {
