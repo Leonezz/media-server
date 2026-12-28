@@ -827,6 +827,18 @@ mod tests {
     use crate::{EntityAnchor, demo};
 
     #[test]
+    fn stun_magic_cookie_stays_in_the_transport_header() {
+        let request = StunMessage::inspect_slice(&[
+            0x00, 0x01, 0x00, 0x00, 0x21, 0x12, 0xa4, 0x42, 0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11,
+        ]);
+        request.parsed.unwrap();
+        let cookie = request.tree.find_by_path("header.magic_cookie").unwrap();
+        assert_eq!(cookie.span.byte_range(), 4..8);
+        let profile = crate::syntax::profile(Default::default(), crate::targets::STUN_MESSAGE);
+        assert!(!profile.codec_roots.contains(&cookie.name()));
+    }
+
+    #[test]
     fn moqt_projection_keeps_numeric_wire_offsets_and_masks_all_octet_strings() {
         use crate::{WireDirection, ingest::moq::MoqSignaling};
         use wire_codec::{BitCoding, BitHit};
