@@ -24,6 +24,17 @@ pub enum VideoError {
     #[cfg(feature = "decode")]
     #[error("MPEG-2 picture coverage expected macroblock {expected}, found {actual}")]
     Coverage { expected: usize, actual: usize },
+    #[cfg(feature = "decode")]
+    #[error("MPEG-2 motion component {value} outside [{low}, {high}]")]
+    MotionRange { value: i32, low: i32, high: i32 },
+    #[cfg(feature = "decode")]
+    #[error("MPEG-2 motion prediction at ({x}, {y}) exceeds the coded reference grid")]
+    MotionBounds { x: i32, y: i32 },
+    #[cfg(feature = "decode")]
+    #[error("missing MPEG-2 {direction} reference picture")]
+    MissingReference {
+        direction: crate::h262::decode::Direction,
+    },
     #[error("MPEG-2 intra DC {value} exceeds the range for intra_dc_precision {precision}")]
     DcPrediction { value: i16, precision: u8 },
     #[error("unsupported MPEG video {field} value {value}")]
@@ -52,6 +63,20 @@ impl Diagnostic for VideoError {
                 "mpeg_video.coverage",
                 expected = *expected,
                 actual = *actual
+            ),
+            #[cfg(feature = "decode")]
+            Self::MotionRange { value, low, high } => reason!(
+                "mpeg_video.motion_range",
+                value = *value,
+                low = *low,
+                high = *high
+            ),
+            #[cfg(feature = "decode")]
+            Self::MotionBounds { x, y } => reason!("mpeg_video.motion_bounds", x = *x, y = *y),
+            #[cfg(feature = "decode")]
+            Self::MissingReference { direction } => reason!(
+                "mpeg_video.missing_reference",
+                direction = direction.as_str()
             ),
             Self::DcPrediction { value, precision } => reason!(
                 "mpeg_video.dc_prediction",

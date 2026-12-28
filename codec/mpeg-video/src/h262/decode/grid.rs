@@ -1,5 +1,6 @@
 //! Padded reference surface and the block order in H.262 Figures
 //! 6-10–6-12. A field selects alternate rows of the *same* frame.
+mod prediction;
 use codec_dct::SIDE;
 
 use super::{Plane, Residual};
@@ -78,7 +79,7 @@ impl Grid {
         for (i, row) in block.samples().into_iter().enumerate() {
             let offset = (y + i * step) * l.stride + x;
             for (to, sample) in self.data[offset..offset + SIDE].iter_mut().zip(row) {
-                *to = sample.clamp(0, i16::from(u8::MAX)) as u8;
+                *to = (i32::from(*to) + i32::from(sample)).clamp(0, i32::from(u8::MAX)) as u8;
             }
         }
     }

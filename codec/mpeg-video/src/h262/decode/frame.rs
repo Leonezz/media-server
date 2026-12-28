@@ -9,7 +9,9 @@ use yams_diagnostics::{Diagnostic, ResultExt, frame};
 use super::{
     Plane, ResidualSlice,
     grid::{Address, Image},
+    motion::Predictors,
     picture::{Active, Parameters, Picture, Sample},
+    references::References,
 };
 use crate::{
     VideoError, VideoResult,
@@ -104,7 +106,7 @@ impl Decoder {
         })
     }
 
-    /// Reconstruct one I frame or two complementary I fields. Only the
+    /// Reconstruct one I/P/B frame or complementary field pair. Only the
     /// complete frame commits state, including a possible sequence end.
     pub fn decode(
         &mut self,
@@ -113,13 +115,24 @@ impl Decoder {
     ) -> VideoResult<DecodedFrame> {
         check_cancelled(&mut cancelled)?;
         let headers = Headers::decode_exact(raw.clone())?;
-        let sample = Sample::plan(&headers, self.active.as_ref())?;
+        let mut sample = Sample::plan(&headers, self.active.as_ref())?;
         let first = &sample.first;
         check_cancelled(&mut cancelled)?;
         let mut image = sample.active.params.layout.allocate();
-        first.reconstruct(&raw, &mut image, &mut cancelled)?;
+        let history = &sample.active.history;
+        first.reconstruct(
+            &raw,
+            &mut image,
+            history.select(first, None),
+            &mut cancelled,
+        )?;
         if let Some(second) = &sample.second {
-            second.reconstruct(&raw, &mut image, &mut cancelled)?;
+            second.reconstruct(
+                &raw,
+                &mut image,
+                history.select(second, Some(first)),
+                &mut cancelled,
+            )?;
         }
         check_cancelled(&mut cancelled)?;
         let frame = DecodedFrame {
@@ -128,6 +141,10 @@ impl Decoder {
             second: sample.second.as_ref().map(PictureInfo::from),
             image: Arc::new(image),
         };
+        sample
+            .active
+            .history
+            .advance(frame.first.kind, &frame.image);
         self.active = (!sample.ended).then_some(sample.active);
         Ok(frame)
     }
@@ -146,6 +163,7 @@ impl Picture<'_> {
         &self,
         raw: &Bytes,
         image: &mut Image,
+        refs: References<'_>,
         cancelled: &mut impl FnMut() -> bool,
     ) -> VideoResult<()> {
         let mut next = 0;
@@ -160,21 +178,48 @@ impl Picture<'_> {
                         frame!("mpeg_video.unit", index, offset).with_reason(e.diagnostic())
                     })?;
             let row = usize::from(slice.syntax().row());
-            for (mb, blocks) in slice.macroblocks() {
+            let mut predictors = Predictors::new(self.context.coding, self.scan);
+            for (i, (mb, blocks)) in slice.macroblocks().enumerate() {
                 check_cancelled(cancelled)?;
                 let column = usize::from(mb.column());
                 let current = row * columns + column;
-                if current != next {
+                let skipped = if i == 0 {
+                    0
+                } else {
+                    usize::from(mb.increment() - 1)
+                };
+                if current != next + skipped {
                     return Err(VideoError::Coverage {
                         expected: next,
                         actual: current,
                     });
+                }
+                for col in column - skipped..column {
+                    check_cancelled(cancelled)?;
+                    let at = Address {
+                        scan: self.scan,
+                        row,
+                        column: col,
+                    };
+                    predictors
+                        .skipped(self.header.picture_coding_type)
+                        .and_then(|motion| image.predict(at, refs, motion))
+                        .ctx(VideoError::Macroblock, |e| {
+                            frame!("mpeg_video.prediction", row, column = col)
+                                .with_reason(e.diagnostic())
+                        })?;
                 }
                 let address = Address {
                     scan: self.scan,
                     row,
                     column,
                 };
+                predictors
+                    .coded(mb)
+                    .and_then(|motion| image.predict(address, refs, motion))
+                    .ctx(VideoError::Macroblock, |e| {
+                        frame!("mpeg_video.prediction", row, column).with_reason(e.diagnostic())
+                    })?;
                 image.write(address, mb.dct_type.unwrap_or(false), blocks);
                 next = current + 1;
             }

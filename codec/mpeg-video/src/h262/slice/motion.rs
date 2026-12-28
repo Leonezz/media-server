@@ -139,11 +139,7 @@ pub struct Axis {
 impl Axis {
     fn read(b: &mut impl BitCursor, f_code: FCode, shape: Shape) -> VideoResult<Self> {
         let f = Self::F;
-        let width = match f_code {
-            FCode::Unused => return Err(invalid("f_code", u8::from(f_code))),
-            FCode::Reserved(v) => return Err(unsupported("f_code", v)),
-            code => u32::from(u8::from(code)) - 1,
-        };
+        let width = f_code.residual_bits()?;
         let motion_code = b.vlc(f.motion_code, &tables::MOTION)?;
         let motion_residual = if width != 0 && motion_code.value() != 0 {
             Some(b.u8_bits(f.motion_residual, width)?)

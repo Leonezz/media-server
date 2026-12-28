@@ -1,6 +1,9 @@
 //! H.262 code points. Keep a reserved code distinct from a guessed
 //! operating mode. Numeric assignments live here, outside the readers.
-use crate::{VideoError, error::invalid};
+use crate::{
+    VideoError, VideoResult,
+    error::{invalid, unsupported},
+};
 use wire_codec::InspectLabel;
 
 pub use crate::codepoint::Reserved;
@@ -209,6 +212,16 @@ codes!(H262_2012, FCode, "h262.f_code", "Table 7-8", 4, "f_code", {
     9 => F9,
     15 => Unused,
 } reserved [] [10..=14]);
+
+impl FCode {
+    pub(super) fn residual_bits(self) -> VideoResult<u32> {
+        match self {
+            Self::Unused => Err(invalid("f_code", u8::from(self))),
+            Self::Reserved(v) => Err(unsupported("f_code", v)),
+            code => Ok(u32::from(u8::from(code)) - 1),
+        }
+    }
+}
 
 // H.262 (2012) Tables 6-7 to 6-9 predate H.273. Zero is forbidden in
 // all three tables, 3 is reserved and later assignments must remain
