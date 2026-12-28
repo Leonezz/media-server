@@ -52,7 +52,12 @@ pub enum ExtensionData {
 
 #[derive(Debug, Clone, PartialEq, Eq, WireSchema)]
 #[wire(spec=media_standards::H262_2012,syntax="6.2.2.2",semantics="Table 6-2")]
+#[wire_opaque(
+    extension_bits,
+    doc = "Uninterpreted extension bits following the identifier."
+)]
 pub struct ExtensionBits {
+    #[wire(skip)]
     /// Physical bit range in the supplied sample.
     pub extension_bits: Range<usize>,
 }
@@ -98,7 +103,12 @@ impl Extension {
 /// byte offsets in this sample, excluding the prefix and code.
 #[derive(Debug, Clone, PartialEq, Eq, WireSchema)]
 #[wire(spec=media_standards::H262_2012,syntax="6.2.1",semantics="Table 6-1")]
+#[wire_opaque(
+    range,
+    doc = "Coded slice, application bytes or reserved start-code data."
+)]
 pub struct Payload {
+    #[wire(skip)]
     /// Physical positions of the coded data in the supplied byte domain.
     pub range: Range<usize>,
 }

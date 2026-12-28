@@ -637,3 +637,30 @@ fn display_description_uses_the_three_h262_colour_tables() {
         );
     }
 }
+
+#[test]
+fn only_uninterpreted_nonempty_ranges_make_coverage_partial() {
+    let (_, headers) = check(&[SEQUENCE, EXT, GROUP, I, IC].concat());
+    assert!(!headers.is_partial());
+    let (_, empty) = check(&[0, 0, 1, 0xb2]);
+    assert!(!empty.is_partial());
+    let (_, tree) = check(&[
+        0, 0, 1, 0xb2, 42, 0, 0, 1, 0xb0, 1, 2, 0, 0, 1, 0xb5, 0xd5, 0x26, 0, 0, 1, 1, 0x2b, 0xf9,
+        0, 0,
+    ]);
+    assert!(tree.is_partial());
+    assert_eq!(tree.coverage().opaque_ranges, 4);
+    for (path, offset, len) in [
+        ("unit[0].user_data.range", 32, 8),
+        ("unit[1].reserved.range", 72, 16),
+        ("unit[2].extension.extension_bits", 124, 12),
+        ("unit[3].slice.range", 168, 32),
+    ] {
+        let n = tree.find_by_path(path).unwrap();
+        assert!(n.is_opaque());
+        assert_eq!(n.span.start, BitPos::from_total_bits(0, offset));
+        assert_eq!(n.span.effective_bits, len);
+        assert_eq!(tree.node_at_bit(n.span.start), BitHit::Node(n.id));
+        assert_ne!(n.meaning.as_deref(), Some("padding/skipped"));
+    }
+}
