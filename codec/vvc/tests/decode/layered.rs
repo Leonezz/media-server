@@ -6,7 +6,7 @@ use codec_vvc::{
         VvcAccessUnitSplitter, VvcLayerSurvey, VvcLayeredAccessUnit, VvcLayeredAccessUnitAssembler,
         VvcOlsSelection,
     },
-    decode::{LayeredDecodeSupport, LayeredDecoder},
+    decode::{LayeredDecodeError, LayeredDecodeSupport, LayeredDecoder},
     output::VvcLayeredOutputOrder,
 };
 
@@ -20,6 +20,10 @@ const SCALED_ILRP: &[u8] = include_bytes!("../vtm-scaled-ilrp.vvc");
 // OLS 1:4. ALF, affine, Geo, CIIP, TMVP, MMVD, DMVR and BDOF off. The
 // first AUD permits the B slice. The projected base keeps only POCs 0, 4.
 const MIXED_ILRP: &[u8] = include_bytes!("../vtm-mixed-ilrp.vvc");
+// Same VTM configuration with MMVD enabled. Different synthetic motion
+// drives the enhancement CU to select two ILRPs or an ILRP and an STRP.
+const MMVD_ILRP: &[u8] = include_bytes!("../vtm-mmvd-ilrp.vvc");
+const MMVD_MIXED: &[u8] = include_bytes!("../vtm-mmvd-mixed.vvc");
 const SPATIAL: &[u8] = include_bytes!("../vtm-spatial.vvc");
 
 fn projected(data: &[u8]) -> Vec<VvcLayeredAccessUnit> {
@@ -44,6 +48,17 @@ fn projected(data: &[u8]) -> Vec<VvcLayeredAccessUnit> {
     }
     output.extend(assembler.finish().unwrap());
     output
+}
+
+fn failure(
+    result: Result<Vec<Option<Picture>>, LayeredDecodeError>,
+    expected_index: Option<usize>,
+) -> DecodeError {
+    let Err(error) = result else {
+        panic!("unexpected partial or complete AU")
+    };
+    assert_eq!(error.picture_index, expected_index);
+    error.source
 }
 
 #[test]
@@ -81,6 +96,14 @@ fn vtm_native_samples_and_hashes_match_each_pu_including_hidden_layers() {
             [
                 "ec059b1eedad0af38ca38ef57af3c646d1283e09b9ab9f23095de8fc9a2f0a29",
                 "91725e9a055a35332cf3fa18a83d836666bd2bdff685333b20b787a803b951a3",
+            ],
+        ),
+        (
+            MMVD_ILRP,
+            [64, 96],
+            [
+                "e1b4f663110a6144f765cfb198b9cf825b47aa449f02f834dc48e93f5d7cd627",
+                "75970fa2d8c1d5ca64d142010edd3d6f6f73d53e55891388cc23af00e962164f",
             ],
         ),
     ] {
@@ -126,7 +149,7 @@ fn vtm_native_samples_and_hashes_match_each_pu_including_hidden_layers() {
                 }
             }
         }
-        if data == MIXED_ILRP {
+        if data == MIXED_ILRP || data == MMVD_ILRP {
             assert_eq!(pocs, [vec![0, 4], vec![0, 4, 2, 1, 3]]);
         } else {
             assert_eq!(pocs, [vec![0, 1, 2], vec![0, 1, 2]]);
@@ -145,19 +168,19 @@ fn mixed_prediction_requires_the_base_in_the_same_au_and_resets_on_loss() {
     let mut decoder = LayeredDecoder::default();
     decoder.decode(&damaged[0]).unwrap();
     assert!(matches!(
-        decoder.decode(&damaged[1]),
-        Err(DecodeError::Syntax(VvcCodecError::InvalidPicture {
+        failure(decoder.decode(&damaged[1]), None),
+        DecodeError::Syntax(VvcCodecError::InvalidPicture {
             reason: "missing direct reference layer in this AU"
-        }))
+        })
     ));
     assert!(matches!(
-        decoder.decode(&damaged[2]),
-        Err(DecodeError::MissingReference)
+        failure(decoder.decode(&damaged[2]), None),
+        DecodeError::MissingReference
     ));
     let original = projected(MIXED_ILRP);
     assert!(matches!(
-        decoder.decode(&original[1]),
-        Err(DecodeError::MissingReference)
+        failure(decoder.decode(&original[1]), None),
+        DecodeError::MissingReference
     ));
     for au in &original {
         decoder.decode_without_block_maps(au).unwrap();
@@ -173,21 +196,21 @@ fn an_error_in_the_last_pu_discards_the_first_and_every_reference() {
     let mut decoder = LayeredDecoder::default();
     decoder.decode(&broken[0]).unwrap();
     assert!(matches!(
-        decoder.decode(&broken[1]),
-        Err(DecodeError::Backend(_))
+        failure(decoder.decode(&broken[1]), Some(1)),
+        DecodeError::Backend(_)
     ));
     assert!(matches!(
-        decoder.decode(&broken[2]),
-        Err(DecodeError::MissingReference)
+        failure(decoder.decode(&broken[2]), None),
+        DecodeError::MissingReference
     ));
     decoder.decode(&original[0]).unwrap();
     assert!(matches!(
-        decoder.decode(&broken[1]),
-        Err(DecodeError::MissingReference)
+        failure(decoder.decode(&broken[1]), None),
+        DecodeError::MissingReference
     ));
     assert!(matches!(
-        decoder.decode(&original[1]),
-        Err(DecodeError::MissingReference)
+        failure(decoder.decode(&original[1]), None),
+        DecodeError::MissingReference
     ));
     for au in &original {
         assert_eq!(decoder.decode(au).unwrap().len(), 2);
@@ -219,12 +242,12 @@ fn inter_layer_prediction_requires_the_exact_earlier_pu_and_supported_geometry()
     ));
     let mut decoder = LayeredDecoder::default();
     assert!(matches!(
-        decoder.decode(&scaled[0]),
-        Err(DecodeError::Unsupported("reference picture resampling"))
+        failure(decoder.decode(&scaled[0]), Some(1)),
+        DecodeError::Unsupported("reference picture resampling")
     ));
     assert!(matches!(
-        decoder.decode(&scaled[1]),
-        Err(DecodeError::MissingReference)
+        failure(decoder.decode(&scaled[1]), None),
+        DecodeError::MissingReference
     ));
 }
 
@@ -249,28 +272,80 @@ fn scaled_prediction_checks_both_lists_against_the_actual_lower_picture() {
         support.advance(&aus[1], &mixed),
         Err(DecodeError::MissingReference)
     ));
-    support.advance(&aus[0], &first).unwrap();
-    let local = &mut mixed[1].batch.references[0].lists[1][0];
-    local.source = VvcReferenceSource::Picture { id: 1, poc: 0 };
-    let upper = |i: usize| {
-        aus[i]
-            .pictures()
-            .nth(1)
-            .unwrap()
-            .config()
-            .reference_geometry()
-    };
-    local.scale = Some(upper(1).reference_scale(upper(0), true).unwrap());
-    assert!(matches!(
-        support.advance(&aus[1], &mixed),
-        Err(DecodeError::Unsupported("mixed inter-layer MMVD"))
-    ));
     assert!(matches!(
         support.advance(&aus[1], &next),
         Err(DecodeError::MissingReference)
     ));
     support.advance(&aus[0], &first).unwrap();
     support.advance(&aus[1], &next).unwrap();
+}
+
+#[test]
+fn mixed_lists_still_reject_a_collocated_picture_without_long_term_marking() {
+    let aus = projected(ILRP);
+    let mut order = VvcLayeredOutputOrder::default();
+    let first = order.observe_au(&aus[0], &[0, 1]).unwrap();
+    let mut next = order.observe_au(&aus[1], &[2, 3]).unwrap();
+    let local = &mut next[1].batch.references[0].lists[1][0];
+    local.target = VvcReferenceTarget::ShortTerm(0);
+    local.source = VvcReferenceSource::Picture { id: 1, poc: 0 };
+    let mut support = LayeredDecodeSupport::default();
+    support.advance(&aus[0], &first).unwrap();
+    assert!(matches!(
+        support.advance(&aus[1], &next),
+        Err(DecodeError::Unsupported("dependent layer temporal MVP"))
+    ));
+}
+
+#[test]
+fn mmvd_checks_the_selected_base_before_any_layer_is_published() {
+    let good = projected(MMVD_ILRP);
+    let bad = projected(MMVD_MIXED);
+    for budget in [None, Some(0), Some(1 << 20)] {
+        let mut decoder = LayeredDecoder::with_block_maps(budget.unwrap_or_default());
+        decoder.decode_without_block_maps(&bad[0]).unwrap();
+        // VTM D_SYNTAX and D_BLOCK_STATISTICS_ALL, POC 4, (0,0) 64×64:
+        // MMVD L0[1] ILRP, L1[1] STRP. The required horizontal MVs are
+        // -64/+64 in 1/16 units. Treating both as STRPs gives 0/+64.
+        let result = if budget.is_some() {
+            decoder.decode(&bad[1])
+        } else {
+            decoder.decode_without_block_maps(&bad[1])
+        };
+        assert!(matches!(
+            failure(result, Some(1)),
+            DecodeError::Unsupported("mixed inter-layer MMVD")
+        ));
+        assert!(matches!(
+            failure(decoder.decode(&bad[2]), None),
+            DecodeError::MissingReference
+        ));
+        decoder.decode_without_block_maps(&good[0]).unwrap();
+        let output = decoder.decode(&good[1]).unwrap();
+        let upper = output[1].as_ref().unwrap();
+        assert_eq!(
+            native_sha256(upper),
+            "048005be66ff5c902efe22b03fb9d8c1f1ebfc36c3f3f87d613268df30aa1aea"
+        );
+        if budget == Some(1 << 20) {
+            // VTM signals MMVD here too, but both slots point to the
+            // lower picture at POC 4. Equal distances take (557)–(560).
+            let cu = upper.block_map().unwrap().at(72, 0).unwrap();
+            assert_eq!((cu.rect.width, cu.rect.height), (16, 32));
+            let motion = |ref_idx, dx_16| {
+                Some(Translation {
+                    ref_idx,
+                    reference: VvcReferenceSource::Picture { id: (), poc: 4 },
+                    dx_16,
+                    dy_16: 0,
+                })
+            };
+            assert_eq!(
+                cu.motion,
+                InterMotion::Translational([motion(1, -16), motion(0, 0)])
+            );
+        }
+    }
 }
 
 #[test]

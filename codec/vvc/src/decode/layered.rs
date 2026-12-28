@@ -26,13 +26,14 @@ impl LayeredDecodeSupport {
         au: &VvcLayeredAccessUnit<S>,
         batches: &[VvcPictureOutputBatch<T>],
     ) -> Result<(), DecodeError> {
-        self.plan(au, batches).map(drop)
+        self.plan(au, batches, &mut None).map(drop)
     }
 
     fn plan<S, T: Copy + Eq>(
         &mut self,
         au: &VvcLayeredAccessUnit<S>,
         batches: &[VvcPictureOutputBatch<T>],
+        picture_index: &mut Option<usize>,
     ) -> Result<Vec<(DecodePlan, Option<usize>)>, DecodeError> {
         let previous = std::mem::take(self);
         if !au.starts_cvs() && previous.last.is_none_or(|p| !au.follows(&p)) {
@@ -49,7 +50,8 @@ impl LayeredDecodeSupport {
         } else {
             previous.largest
         };
-        for pu in au.pictures() {
+        for (i, pu) in au.pictures().enumerate() {
+            *picture_index = Some(i);
             check_limits(pu.config())?;
             let surface = SampleCount::maximum(pu.config())?;
             largest.luma = largest.luma.max(surface.luma);
@@ -60,6 +62,7 @@ impl LayeredDecodeSupport {
             + batches.len() as u64;
         let mut plans = Vec::with_capacity(batches.len());
         for (i, (pu, transition)) in au.pictures().zip(batches).enumerate() {
+            *picture_index = Some(i);
             let picture = pu.coded_picture();
             let config = pu.config();
             let batch = &transition.batch;
@@ -76,8 +79,9 @@ impl LayeredDecodeSupport {
             }) {
                 return Err(DecodeError::Unsupported("layered suffix APS replay"));
             }
-            let inter_layer = inter_layer_source(au, &batches[..i], transition, pu)?;
             let decode = DecodePath::select(Some(DecodePath::Walker), &picture, batch, true)?;
+            let inter_layer =
+                inter_layer_source(au, &batches[..i], transition, pu, &decode.sampling)?;
             let filters = if deblocking::independent(&picture) {
                 FilterPlan::Separate
             } else {
@@ -88,6 +92,7 @@ impl LayeredDecodeSupport {
         }
         self.last = Some(au.position());
         self.largest = largest;
+        *picture_index = None;
         Ok(plans)
     }
 }
@@ -100,6 +105,7 @@ fn inter_layer_source<S, T: Copy + Eq>(
     earlier: &[VvcPictureOutputBatch<T>],
     transition: &VvcPictureOutputBatch<T>,
     pu: VvcPictureUnit<'_, S>,
+    sampling: &super::Sampling,
 ) -> Result<Option<usize>, DecodeError> {
     let mut selected = None;
     let mut local = false;
@@ -171,7 +177,10 @@ fn inter_layer_source<S, T: Copy + Eq>(
         return Err(DecodeError::Unsupported("dependent layer temporal MVP"));
     }
     if local && selected.is_some() {
-        if pu.config().sequence().sps_mmvd_enabled_flag
+        // Only per-sample RPR observes the resolved MMVD base of every
+        // CU, including prerequisite pictures decoded without block maps.
+        if !matches!(sampling, super::Sampling::PerSample)
+            && pu.config().sequence().sps_mmvd_enabled_flag
             && pu
                 .slices()
                 .iter()
@@ -203,6 +212,18 @@ use std::{
     panic::{AssertUnwindSafe, catch_unwind},
     sync::Arc,
 };
+
+/// A failed AU never returns a partial set of pictures. When known, the
+/// index identifies the failing PU in `VvcLayeredAccessUnit::pictures`.
+#[cfg(feature = "decode")]
+#[derive(Debug, thiserror::Error)]
+#[error("{source}")]
+pub struct LayeredDecodeError {
+    /// Zero-based decoding order, including hidden layers. None for AU errors.
+    pub picture_index: Option<usize>,
+    #[source]
+    pub source: DecodeError,
+}
 
 /// One continuous OLS. Each layer owns a walker DPB. References between
 /// layers borrow a completed picture from the current AU only.
@@ -239,7 +260,7 @@ impl LayeredDecoder {
     pub fn decode<S>(
         &mut self,
         au: &VvcLayeredAccessUnit<S>,
-    ) -> Result<Vec<Option<Picture>>, DecodeError> {
+    ) -> Result<Vec<Option<Picture>>, LayeredDecodeError> {
         self.decode_one(au, self.block_budget)
     }
 
@@ -247,7 +268,7 @@ impl LayeredDecoder {
     pub fn decode_without_block_maps<S>(
         &mut self,
         au: &VvcLayeredAccessUnit<S>,
-    ) -> Result<Vec<Option<Picture>>, DecodeError> {
+    ) -> Result<Vec<Option<Picture>>, LayeredDecodeError> {
         self.decode_one(au, None)
     }
 
@@ -255,16 +276,26 @@ impl LayeredDecoder {
         &mut self,
         au: &VvcLayeredAccessUnit<S>,
         budget: Option<usize>,
-    ) -> Result<Vec<Option<Picture>>, DecodeError> {
-        let result = catch_unwind(AssertUnwindSafe(|| self.reconstruct(au, budget)))
-            .unwrap_or(Err(DecodeError::BackendFailure));
-        result.inspect_err(|_| self.reset())
+    ) -> Result<Vec<Option<Picture>>, LayeredDecodeError> {
+        let mut picture_index = None;
+        catch_unwind(AssertUnwindSafe(|| {
+            self.reconstruct(au, budget, &mut picture_index)
+        }))
+        .unwrap_or(Err(DecodeError::BackendFailure))
+        .map_err(|source| {
+            self.reset();
+            LayeredDecodeError {
+                picture_index,
+                source,
+            }
+        })
     }
 
     fn reconstruct<S>(
         &mut self,
         au: &VvcLayeredAccessUnit<S>,
         mut budget: Option<usize>,
+        picture_index: &mut Option<usize>,
     ) -> Result<Vec<Option<Picture>>, DecodeError> {
         if !au.starts_cvs() && self.support.last.as_ref().is_none_or(|p| !au.follows(p)) {
             return Err(DecodeError::MissingReference);
@@ -276,12 +307,13 @@ impl LayeredDecoder {
             .ok_or(DecodeError::Limit)?;
         let ids = (start..self.serial).collect::<Vec<_>>();
         let batches = self.order.observe_au(au, &ids)?;
-        let plans = self.support.plan(au, &batches)?;
+        let plans = self.support.plan(au, &batches, picture_index)?;
         if au.starts_cvs() {
             self.layers.clear();
         }
         let mut output: Vec<Option<Picture>> = Vec::with_capacity(batches.len());
         for ((pu, transition), (decode, source)) in au.pictures().zip(&batches).zip(plans) {
+            *picture_index = Some(output.len());
             let layer = pu.layer_id();
             if transition.batch.reset {
                 self.layers.insert(layer, Recovery::default());
@@ -328,6 +360,7 @@ impl LayeredDecoder {
             }
             output.push(Some(picture));
         }
+        *picture_index = None;
         if au
             .units()
             .last()

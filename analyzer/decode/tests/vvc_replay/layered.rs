@@ -7,6 +7,8 @@ const GROUPED: &[u8] = include_bytes!("../../../../codec/vvc/tests/vtm-grouped.v
 const ILRP: &[u8] = include_bytes!("../../../../codec/vvc/tests/vtm-ilrp.vvc");
 const SCALED_ILRP: &[u8] = include_bytes!("../../../../codec/vvc/tests/vtm-scaled-ilrp.vvc");
 const MIXED_ILRP: &[u8] = include_bytes!("../../../../codec/vvc/tests/vtm-mixed-ilrp.vvc");
+const MMVD_ILRP: &[u8] = include_bytes!("../../../../codec/vvc/tests/vtm-mmvd-ilrp.vvc");
+const MMVD_MIXED: &[u8] = include_bytes!("../../../../codec/vvc/tests/vtm-mmvd-mixed.vvc");
 const SPATIAL: &[u8] = include_bytes!("../../../../codec/vvc/tests/vtm-spatial.vvc");
 
 fn ended(data: &[u8]) -> Vec<u8> {
@@ -197,6 +199,65 @@ fn mixed_prediction_replays_sparse_layers_and_keeps_both_motion_sources() {
 }
 
 #[test]
+fn mmvd_failure_reports_the_upper_pu_and_does_not_seed_later_predictions() {
+    use codec_vvc::decode::DecodeError;
+    let s = open("mmvd.vvc", [MMVD_MIXED, MMVD_ILRP].concat());
+    let frames = assemblies(&s).unwrap().frames();
+    assert_eq!(frames.len(), 14);
+    let mut cursor = playback().video();
+    let _ = ready(&mut cursor, &s, 1);
+    let rejected = |cursor: &mut VideoCursor, i| {
+        let DecodeState::Undecodable { missing_prereq, .. } = select(cursor, &s, i) else {
+            panic!("replayed mixed MMVD at picture {i}")
+        };
+        // The hidden base at index 2 was decoded successfully. The failing
+        // CU belongs to index 3, even on a replay without CU maps.
+        assert_eq!(missing_prereq.frame_id(), frames[3].record);
+        assert_eq!(missing_prereq.stage(), "picture.decode");
+        assert_eq!(
+            missing_prereq.summary(),
+            "unsupported VVC reconstruction feature: mixed inter-layer MMVD"
+        );
+        assert!(matches!(
+            yams_diagnostics::find_source::<DecodeError>(&missing_prereq),
+            Some(DecodeError::Unsupported("mixed inter-layer MMVD"))
+        ));
+        assert_eq!(
+            yams_diagnostics::DiagnosticReport::capture(&missing_prereq).code(),
+            "vvc.decoder"
+        );
+    };
+    for i in [3, 4, 6, 5] {
+        rejected(&mut cursor, i);
+        rejected(&mut playback().video(), i);
+    }
+    // A fresh CVSS has the same active reference kinds but no CU selects
+    // the failing pair. Hash all five decoded pictures in display order.
+    let mut pictures = Vec::new();
+    for i in [8, 10, 11, 12, 13] {
+        let DecodeState::Ready(image) = select(&mut cursor, &s, i) else {
+            panic!("PU {i}")
+        };
+        assert!(image.picture_hash.as_ref().is_some_and(|h| h.is_verified()));
+        assert_eq!(image.planes, ready(&mut playback().video(), &s, i));
+        pictures.push(image.planes);
+    }
+    let mut hash = Sha256::new();
+    for pos in [0, 3, 2, 4, 1] {
+        for plane in pictures[pos].as_u16().unwrap() {
+            for sample in plane {
+                hash.update(sample.to_le_bytes());
+            }
+        }
+    }
+    // VTM DecoderApp -p 1 -t 4, native 10-bit LE Y/Cb/Cr.
+    assert_eq!(
+        format!("{:x}", hash.finalize()),
+        "ee4635a4f1cde4251e7f8d150cf058fc9f2eeef426ad18cc2199e04434e736f9"
+    );
+}
+
+#[test]
 fn mixed_replay_cannot_resume_from_a_partial_au_after_upper_layer_failure() {
     // Truncate only the second PU's CABAC at POC 4, preserving its RPL
     // and suffix SEI. A fresh CVSS follows the three dependent pictures.
@@ -316,28 +377,42 @@ fn a_delayed_display_across_a_layered_to_independent_switch_uses_the_old_produce
 
 #[test]
 fn later_pu_failure_cannot_publish_the_first_pu_or_reuse_its_checkpoint() {
-    // Only the second PU at POC 1 has truncated CABAC. The AU is indexed.
-    let s = open(
-        "broken.vvc",
-        [&GROUPED[..764], &GROUPED[779..], ILRP].concat(),
-    );
+    // Drop CABAC bytes in one PU of the indexed AU at POC 1. The user
+    // can select either layer, but the failure belongs to the damaged PU.
     let mut cursor = playback().video();
-    let good = ready(&mut cursor, &s, 1);
-    for i in [2, 3, 5, 4, 2] {
-        assert!(
-            matches!(select(&mut cursor, &s, i), DecodeState::Undecodable { .. }),
-            "PU {i}"
+    for (start, end, failed) in [(668, 681, 2), (764, 779, 3)] {
+        let s = open(
+            "broken.vvc",
+            [&GROUPED[..start], &GROUPED[end..], ILRP].concat(),
+        );
+        let good = ready(&mut cursor, &s, 1);
+        for i in [2, 3, 5, 4, 2] {
+            let DecodeState::Undecodable { missing_prereq, .. } = select(&mut cursor, &s, i) else {
+                panic!("PU {i}")
+            };
+            assert_eq!(
+                missing_prereq.frame_id(),
+                assemblies(&s).unwrap().frames()[failed].record
+            );
+            assert_eq!(
+                missing_prereq.summary(),
+                "Could not reconstruct VVC picture"
+            );
+            assert!(matches!(
+                yams_diagnostics::find_source::<codec_vvc::decode::DecodeError>(&missing_prereq),
+                Some(codec_vvc::decode::DecodeError::Backend(_))
+            ));
+        }
+        assert_eq!(ready(&mut cursor, &s, 1), good);
+        assert_eq!(
+            ready(&mut cursor, &s, 7),
+            ready(
+                &mut playback().video(),
+                &open("recover.vvc", ILRP.to_vec()),
+                1
+            )
         );
     }
-    assert_eq!(ready(&mut cursor, &s, 1), good);
-    assert_eq!(
-        ready(&mut cursor, &s, 7),
-        ready(
-            &mut playback().video(),
-            &open("recover.vvc", ILRP.to_vec()),
-            1
-        )
-    );
     let scaled = open("scaled.vvc", ended(SPATIAL));
     assert!(matches!(
         select(&mut cursor, &scaled, 1),

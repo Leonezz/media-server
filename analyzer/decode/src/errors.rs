@@ -111,6 +111,12 @@ impl VideoIssue {
                 Some(error) => error,
                 None => &"Video reference index unavailable",
             },
+            VideoIssue::Vvc(source) => {
+                match find_source::<codec_vvc::decode::DecodeError>(source) {
+                    Some(error @ codec_vvc::decode::DecodeError::Unsupported(_)) => error,
+                    _ => self,
+                }
+            }
             VideoIssue::Hevc(source) => {
                 match find_source::<codec_hevc::decode::DecodeError>(source) {
                     Some(error @ codec_hevc::decode::DecodeError::MissingCtu(_)) => error,

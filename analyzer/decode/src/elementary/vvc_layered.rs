@@ -186,10 +186,17 @@ impl Layered {
                 .enumerate()
                 .any(|(i, b)| b.record == target && (verify || i + 1 < group.len()));
             let pictures = if observe {
-                self.decoder.decode(&au)?
+                self.decoder.decode(&au)
             } else {
-                self.decoder.decode_without_block_maps(&au)?
-            };
+                self.decoder.decode_without_block_maps(&au)
+            }
+            .map_err(|error| {
+                let issue = VideoIssue::from(error.source);
+                match error.picture_index.and_then(|i| group.get(i)) {
+                    Some(binding) => issue.in_record(binding.record),
+                    None => issue,
+                }
+            })?;
             if stop() {
                 return Err(VideoIssue::Cancelled);
             }

@@ -9,7 +9,7 @@ use super::{
 use crate::{
     VvcChromaFormat,
     access::CodedPicture,
-    output::{VvcReferenceSource, VvcSliceReferences},
+    output::{VvcReferenceSource, VvcReferenceTarget, VvcSliceReferences},
 };
 use oxideav_h266::{
     ctu::CtuWalker,
@@ -242,6 +242,29 @@ impl<'a> Sampler<'a> {
         let mv = Capture::uniform_motion(walker.motion_field(), rect)
             .map_err(|_| DecodeError::InconsistentPicture)?;
         let lists = self.selected(refs, mv)?;
+        // §§8.3.3 and 8.5.2.7 (555)–(582). The walker treats both
+        // references as short-term. This only changes MMVD offsets for
+        // a bi-predicted base with one STRP and one long-term ILRP.
+        if inter.merge_data.mmvd_merge_flag
+            && let [Some(l0), l1] = &lists
+        {
+            // selected() has verified both active indices above.
+            let ilrp = |target| matches!(target, VvcReferenceTarget::InterLayer { .. });
+            let first = ilrp(refs.lists[0][l0.index as usize].target);
+            let mixed = if let Some(l1) = l1 {
+                ilrp(refs.lists[1][l1.index as usize].target) != first
+            } else {
+                // §8.5.2.1 can discard L1 *after* MMVD. Only a surviving
+                // ILRP can lose an offset here. A surviving STRP already
+                // gets the raw offset when paired with an ILRP (561–562).
+                first
+                    && matches!((rect.width, rect.height), (4, 8) | (8, 4))
+                    && refs.lists[1].iter().any(|r| r.active && !ilrp(r.target))
+            };
+            if mixed {
+                return Err(DecodeError::Unsupported("mixed inter-layer MMVD"));
+            }
+        }
         if !lists
             .iter()
             .flatten()
