@@ -1051,14 +1051,26 @@ fn native_slice_tiles<S, T>(
     // records, even when the picture dimensions and bit count cannot
     // prove a sparse projection. On overflow only independently proven
     // zero-strength tile boundaries may skip picture-wide filtering.
-    if (joint && !intra) || filter.is_none() || deblocking::independent(au) {
+    if (joint && !intra) || filter.is_none() {
+        return Ok(Some(FilterPlan::Separate));
+    }
+    let needs_window = joint
+        && !deblocking::within_work_limit(config.reference_geometry().coded_size(), slices.len());
+    // For isolated tiles the native filter pass builds a full-picture
+    // motion grid per slice. Only replace it when the column window
+    // can perform every required step without an SAO or ALF pass.
+    if deblocking::independent(au)
+        && (!needs_window
+            || slices
+                .iter()
+                .any(|slice| slice_sao(au, slice) || slice_alf(au, slice)))
+    {
         return Ok(Some(FilterPlan::Separate));
     }
     // A sparse bitstream only bounds the CU storage. Full-picture
     // passes can exceed their work allowance even on a flat I picture.
     // In that case try the direct intra window and its own work bound.
-    if (!joint
-        || deblocking::within_work_limit(config.reference_geometry().coded_size(), slices.len()))
+    if !needs_window
         && deblocking::fits_subsets(
             intra,
             config,

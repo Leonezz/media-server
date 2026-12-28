@@ -1498,3 +1498,112 @@ fn sparse_joint_intra_still_obeys_both_work_limits() {
         assert!(matches!(decoder.decode(frame), Err(DecodeError::Limit)));
     }
 }
+
+#[test]
+fn isolated_columns_filter_their_interiors_but_never_the_shared_edges() {
+    // VTM 24.0 1928x1160, sixteen columns, a partial last CTU on
+    // both axes. The closed vertical pass changes 220,818/32,013/46,488
+    // Y/Cb/Cr samples. None are at the 15 joins. With both flags set
+    // 34,768/17,386/17,400 samples at those joins change.
+    let slices = include_bytes!("../../../vtm-wpp-slices-joint128-closed.vvc");
+    let tiles = include_bytes!("../../../vtm-slices-joint128-tiles-closed.vvc");
+    let open = include_bytes!("../../../vtm-wpp-slices-joint128-open.vvc");
+    for (stream, across_tiles, across_slices) in [
+        (&slices[..], true, false),
+        (&tiles[..], false, true),
+        (&open[..], true, true),
+    ] {
+        let frame = &assemble(stream)[0];
+        let grid = frame.config().picture().grid.as_ref().unwrap();
+        assert_eq!(
+            grid.pps_loop_filter_across_tiles_enabled_flag,
+            Some(across_tiles)
+        );
+        assert_eq!(
+            grid.pps_loop_filter_across_slices_enabled_flag,
+            Some(across_slices)
+        );
+        let batch = VvcOutputOrder::default().observe(frame, ()).unwrap();
+        DecodeSupport::default().advance(frame, &batch).unwrap();
+        let pictures = alongside(stream, 4 * BUDGET);
+        let pic = &pictures[0];
+        let crossing = across_tiles && across_slices;
+        let expected = if crossing {
+            "be09339453ab7aa10135af5d8665b30f880b69b7c7cb9d7210beb1f84c92dcb8"
+        } else {
+            "e99950e8bfea2a9ad2c2e53fa41ebac9fffddfee8af6f1a5b785cebffdb4811f"
+        };
+        assert_eq!(native_sha256(pic), expected);
+        let map = pic.block_map().unwrap();
+        assert_eq!(map.units().len(), 547);
+        let corner = map.at(1927, 1159).unwrap();
+        assert_eq!(
+            (
+                corner.slice_index,
+                corner.ctu_address,
+                corner.rect.width,
+                corner.rect.height
+            ),
+            (15, 159, 8, 8)
+        );
+        let row = pic.rows(0).next().unwrap();
+        // The unfiltered control starts this interior TB edge at
+        // 480,480,500,500. Opening only the seams leaves it unchanged.
+        assert_eq!(&row[62..66], &[488, 489, 491, 492]);
+        if crossing {
+            assert_eq!(&row[126..130], &[508, 509, 511, 512]);
+            assert_eq!(&row[1918..1922], &[508, 508, 508, 508]);
+        } else {
+            assert_eq!(&row[126..130], &[500, 500, 520, 520]);
+            assert_eq!(&row[1918..1922], &[508, 508, 507, 507]);
+        }
+    }
+    check_termination(
+        slices,
+        0,
+        2839,
+        "VVC slice 15, CABAC subset 8 at slice data RBSP byte 55, local CTU row 8",
+        "byte_alignment_bit_equal_to_zero",
+    );
+}
+
+#[test]
+fn closed_window_retains_isp_edges_even_in_the_eight_sample_tail() {
+    // 174 horizontal and 130 vertical ISP CUs. The final 8x8 CU also
+    // has a horizontal split, so the last pair needs both passes.
+    let stream = include_bytes!("../../../vtm-wpp-slices-joint128-closed-isp.vvc");
+    let pictures = alongside(stream, 4 * BUDGET);
+    let pic = &pictures[0];
+    assert_eq!(
+        native_sha256(pic),
+        "52ba4baf3a85aaa278f940675e3e29278a5dd4436676081ca80eb6ca235bb9de"
+    );
+    let map = pic.block_map().unwrap();
+    assert_eq!(map.units().len(), 2112);
+    let cu = map.at(1927, 1159).unwrap();
+    assert_eq!(
+        (cu.rect.width, cu.rect.height, cu.intra_mode),
+        (8, 8, Some(1))
+    );
+}
+
+#[test]
+fn isolated_columns_cannot_bypass_other_filter_or_height_limits() {
+    use codec_vvc::decode::DecodeError;
+    for stream in [
+        &include_bytes!("../../../vtm-wpp-slices-joint128-closed-unfiltered.vvc")[..],
+        &include_bytes!("../../../vtm-wpp-slices-joint128-closed-sao.vvc")[..],
+        &include_bytes!("../../../vtm-wpp-slices-joint128-closed-alf.vvc")[..],
+        &include_bytes!("../../../vtm-slices-joint128-closed-tall.vvc")[..],
+    ] {
+        let frame = &assemble(stream)[0];
+        let batch = VvcOutputOrder::default().observe(frame, ()).unwrap();
+        assert!(matches!(
+            DecodeSupport::default().advance(frame, &batch),
+            Err(DecodeError::Limit)
+        ));
+        for mut decoder in [Decoder::default(), Decoder::with_block_maps(4 * BUDGET)] {
+            assert!(matches!(decoder.decode(frame), Err(DecodeError::Limit)));
+        }
+    }
+}

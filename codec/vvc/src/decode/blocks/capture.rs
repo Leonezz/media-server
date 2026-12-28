@@ -631,14 +631,23 @@ impl Capture {
         Ok(consumed)
     }
 
-    pub(in crate::decode) fn start_columns(
+    pub(in crate::decode) fn start_columns<S>(
         &mut self,
         limits: deblocking::ColumnLimits,
+        au: &CodedPicture<'_, S>,
     ) -> std::result::Result<(), DecodeError> {
+        let isolated = deblocking::independent(au);
+        if isolated {
+            if self.edges.is_some() || !matches!(limits, deblocking::ColumnLimits::Intra { .. }) {
+                return Err(DecodeError::InconsistentPicture);
+            }
+            let (width, height) = au.config().reference_geometry().coded_size();
+            self.edges = Some(TileEdges::new(width, height));
+        }
         self.edges
             .as_mut()
             .ok_or(DecodeError::InconsistentPicture)?
-            .start_columns(limits);
+            .start_columns(limits, isolated);
         Ok(())
     }
 

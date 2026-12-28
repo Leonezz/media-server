@@ -367,11 +367,14 @@ mod tests {
         use oxideav_h266::{deblock::Tu64CbfMap, leaf_cu::InterTu};
 
         let mut edges = TileEdges::new(128, 64);
-        edges.start_columns(ColumnLimits::Projected {
-            raw: 3,
-            projected: 6,
-            motion: false,
-        });
+        edges.start_columns(
+            ColumnLimits::Projected {
+                raw: 3,
+                projected: 6,
+                motion: false,
+            },
+            false,
+        );
         let tiles = &mut edges.projected;
         let cu = LeafCuInfo {
             cb_width: 64,

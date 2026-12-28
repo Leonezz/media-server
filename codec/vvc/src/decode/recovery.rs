@@ -388,7 +388,7 @@ impl Recovery {
             sample_cus,
         )?;
         if let FilterPlan::Columns(limits) = plan.filters {
-            capture.start_columns(limits)?;
+            capture.start_columns(limits, au)?;
         }
         let mut adjusted = Vec::with_capacity(shifts.len());
         for shift in shifts {

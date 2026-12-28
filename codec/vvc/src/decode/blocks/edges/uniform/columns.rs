@@ -78,6 +78,7 @@ impl Direct {
 
 pub(super) struct Window {
     limits: ColumnLimits,
+    isolated: bool,
     origin: u32,
     direct: Direct,
 }
@@ -330,7 +331,11 @@ fn horizontal_luma(cu: DeblockCu) -> DeblockCu {
 }
 
 impl TileEdges {
-    pub(in crate::decode::blocks) fn start_columns(&mut self, limits: ColumnLimits) {
+    pub(in crate::decode::blocks) fn start_columns(
+        &mut self,
+        limits: ColumnLimits,
+        isolated: bool,
+    ) {
         // The directional projection is mandatory here, including
         // all-skip pictures. Release the zero-bS fallback's edge lists
         // before allocating its replacement.
@@ -354,6 +359,7 @@ impl TileEdges {
             failed: None,
             columns: Some(Window {
                 limits,
+                isolated,
                 origin: 0,
                 direct,
             }),
@@ -388,6 +394,7 @@ impl TileEdges {
         if rect.x == 0 {
             return Ok(());
         }
+        let isolated = window.isolated;
         let origin = window.origin;
         let join = rect
             .x
@@ -451,11 +458,16 @@ impl TileEdges {
         // column. Keep the original chroma blocks on their own grid.
         let horizontal = if last && isp { width } else { join };
         let narrow = if isp { completed.min(CELL - 1) } else { 0 };
-        let mut columns = Vec::with_capacity((horizontal / CELL + narrow) as usize);
+        let mut columns = Vec::with_capacity((width / CELL + narrow) as usize);
         columns.extend((0..completed).step_by(CELL as usize));
         columns.extend(completed - narrow..completed);
         let prefix = columns.len();
-        columns.extend((completed..horizontal).step_by(CELL as usize));
+        // §8.8.3.2. A closed tile or slice boundary excludes the
+        // leading luma and chroma edges of the new column. It always
+        // fits: the right column contains at least one 4x4 cell.
+        if isolated {
+            columns.push(join);
+        }
         rows.retain(|&y| y != 0);
 
         // Region decoding has already copied its native planes out of
@@ -471,10 +483,12 @@ impl TileEdges {
             luma,
             chroma,
             grid.as_ref(),
-            &columns[..prefix],
+            &columns,
             if last && !isp { &[] } else { &rows },
         );
         if !last || isp {
+            columns.truncate(prefix);
+            columns.extend((completed..horizontal).step_by(CELL as usize));
             // Horizontal filtering needs every original CU, including
             // the full width of a P-side vertical ISP block. The right
             // column waits for the next vertical boundary unless last.
@@ -614,12 +628,15 @@ mod tests {
             ..left
         };
         let mut edges = TileEdges::new(128, 64);
-        edges.start_columns(ColumnLimits::Intra {
-            capacity: 6,
-            luma: 4,
-            chroma: 3,
-            isp: 2,
-        });
+        edges.start_columns(
+            ColumnLimits::Intra {
+                capacity: 6,
+                luma: 4,
+                chroma: 3,
+                isp: 2,
+            },
+            false,
+        );
         let records = &mut edges.projected;
         assert!(matches!(
             records.push_column(TreeType::DualTreeChroma, left, &[]),
@@ -720,12 +737,15 @@ mod tests {
         let units = [first.clone(), InterTu { x: 32, ..first }];
         for (luma, chroma, capacity) in [(3, 4, 7), (4, 3, 7), (4, 4, 7)] {
             let mut edges = TileEdges::new(128, 64);
-            edges.start_columns(ColumnLimits::Intra {
-                capacity,
-                luma,
-                chroma,
-                isp: 0,
-            });
+            edges.start_columns(
+                ColumnLimits::Intra {
+                    capacity,
+                    luma,
+                    chroma,
+                    isp: 0,
+                },
+                false,
+            );
             let records = &mut edges.projected;
             records
                 .push_column(TreeType::SingleTree, leaf, &units)
