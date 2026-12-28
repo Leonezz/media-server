@@ -690,11 +690,11 @@ mod tests {
             mode: DecodeMode::Video(ChannelView::Rgb),
         };
         let mut last = None;
-        for (selection, expected) in [
-            (key.selection, 44),
-            (VideoSelection::Display(DisplayEventId(2)), 72),
-            (VideoSelection::Picture(PictureId(2)), 44),
-            (VideoSelection::Picture(PictureId(1)), 72),
+        for (selection, producer, expected) in [
+            (key.selection, PictureId(2), 44),
+            (VideoSelection::Display(DisplayEventId(2)), PictureId(1), 72),
+            (VideoSelection::Picture(PictureId(2)), PictureId(2), 44),
+            (VideoSelection::Picture(PictureId(1)), PictureId(1), 72),
         ] {
             let key = DecodeKey { selection, ..key };
             queue.enqueue(key, session.clone(), last);
@@ -703,7 +703,14 @@ mod tests {
             let picture = finish_video(&mut queue, job.run()).picture;
             let frame = picture.state.frame().unwrap();
             assert_eq!(frame.probe_pixel(0, 0).unwrap().luma_y, expected);
-            assert!(frame.blocks.is_none());
+            assert!(frame.block_error.is_none());
+            let leaves = frame.blocks.as_ref().unwrap().av2_blocks().unwrap();
+            let graph = session.presentation();
+            let action = graph.picture(producer).unwrap().producer;
+            assert!(leaves.at(0, 0).is_some());
+            for leaf in leaves.visible() {
+                assert_eq!(graph.action_for_unit(leaf.unit_id).unwrap().id, action);
+            }
             assert!(picture.histogram.is_some());
             assert!(picture.reference_usage.is_none());
             last = Some(picture);
