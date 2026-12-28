@@ -1,6 +1,9 @@
 #[cfg(feature = "decode")]
 #[path = "inverse.rs"]
 mod inverse;
+#[cfg(feature = "decode")]
+#[path = "pictures.rs"]
+mod pictures;
 
 use super::*;
 use codec_mpeg_video::{

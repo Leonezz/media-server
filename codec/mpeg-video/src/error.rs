@@ -18,6 +18,12 @@ pub enum VideoError {
     #[context]
     #[error("MPEG-2 video block reconstruction")]
     Block,
+    #[cfg(feature = "decode")]
+    #[error("MPEG-2 video decode cancelled")]
+    Cancelled,
+    #[cfg(feature = "decode")]
+    #[error("MPEG-2 picture coverage expected macroblock {expected}, found {actual}")]
+    Coverage { expected: usize, actual: usize },
     #[error("MPEG-2 intra DC {value} exceeds the range for intra_dc_precision {precision}")]
     DcPrediction { value: i16, precision: u8 },
     #[error("unsupported MPEG video {field} value {value}")]
@@ -39,6 +45,14 @@ impl Diagnostic for VideoError {
             Self::Wire(err) | Self::Unit(err) | Self::Macroblock(err) | Self::Block(err) => {
                 return err.diagnostic();
             }
+            #[cfg(feature = "decode")]
+            Self::Cancelled => reason!("mpeg_video.cancelled"),
+            #[cfg(feature = "decode")]
+            Self::Coverage { expected, actual } => reason!(
+                "mpeg_video.coverage",
+                expected = *expected,
+                actual = *actual
+            ),
             Self::DcPrediction { value, precision } => reason!(
                 "mpeg_video.dc_prediction",
                 value = *value,

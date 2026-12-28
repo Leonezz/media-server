@@ -1,6 +1,9 @@
 //! Non-scalable H.262 reconstruction. A slice is the reset boundary for
-//! DC and scale state. The output here precedes motion compensation and
-//! clipping to the component sample range (§7.6).
+//! DC and scale state. ResidualSlice exposes signed blocks, while
+//! Decoder returns complete visible component planes.
+mod frame;
+mod grid;
+mod picture;
 mod quant;
 mod residual;
 
@@ -14,6 +17,7 @@ use super::slice::{Macroblock, NonScalable, Prediction, Slice};
 use crate::{VideoError, VideoResult};
 
 pub use super::block::Plane;
+pub use frame::{DecodedFrame, Decoder, PictureInfo};
 pub use quant::Quantisers;
 pub use residual::Residual;
 

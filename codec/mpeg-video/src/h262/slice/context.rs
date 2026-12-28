@@ -8,7 +8,6 @@ use crate::{
     h262::codes::SlicePosition,
 };
 
-const MB_SIDE: u16 = 16;
 const TALL_THRESHOLD: u16 = 2800;
 const BASE_ROWS: u16 = 128;
 
@@ -31,7 +30,7 @@ impl<'a> NonScalable<'a> {
         picture: &PictureHeader,
         coding: &'a PictureCoding,
     ) -> VideoResult<Self> {
-        let (width, height) = seq.dimensions();
+        let (_, height) = seq.dimensions();
         let ext = seq.extension();
         let kind = picture.picture_coding_type;
         let chroma = ext.chroma_format;
@@ -62,19 +61,14 @@ impl<'a> NonScalable<'a> {
                 u8::from(coding.progressive_frame),
             ));
         }
-        // §6.3.3 rounds an interlaced sequence to complete field pairs.
-        let rows = if ext.progressive_sequence {
-            height.div_ceil(MB_SIDE)
-        } else {
-            height.div_ceil(2 * MB_SIDE) * if field { 1 } else { 2 }
-        };
+        let (columns, rows) = seq.macroblock_dimensions();
         Ok(Self {
             coding,
             kind,
             chroma,
             tall: height > TALL_THRESHOLD,
-            columns: width.div_ceil(MB_SIDE),
-            rows,
+            columns,
+            rows: if field { rows / 2 } else { rows },
         })
     }
 

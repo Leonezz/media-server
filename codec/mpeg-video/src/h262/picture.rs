@@ -79,7 +79,7 @@ impl GroupHeader {
 )]
 #[wire_scope(extra, doc = "One extra information octet.")]
 pub struct PictureHeader {
-    /// Ten-bit display-order reference, shared by paired fields.
+    /// Ten-bit display-order reference of the coded picture.
     pub temporal_reference: u16,
     /// Intra, forward-predicted or bidirectionally predicted picture.
     #[wire(values = PictureType)]
