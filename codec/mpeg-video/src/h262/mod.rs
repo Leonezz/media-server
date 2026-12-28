@@ -5,11 +5,13 @@ pub mod block;
 pub mod codes;
 mod picture;
 mod sequence;
+pub mod slice;
 
 use bytes::Buf;
 use std::ops::Range;
 use wire_codec::{
-    BitCursor, ByteCursor, ByteReader, StructSchema, WireDecode, WireInspect, WireSchema,
+    BitCursor, ByteCursor, ByteReader, FieldSpec, ScopeSpec, StructSchema, WireDecode, WireInspect,
+    WireSchema,
 };
 
 pub use codes::{ExtensionId, StartCode};
@@ -173,7 +175,7 @@ impl Unit {
         let f = Self::F;
         start::prefix(c, f.start_code_prefix)?;
         let code = c.try_map_u8(f.start_code, StartCode::try_from)?;
-        let size = start::payload_bytes(c);
+        let size = start::payload_bytes(c)?;
         let body = offset + start::HEADER_BYTES;
         let end = body + size;
         let mut raw = |scope| {
@@ -285,4 +287,38 @@ impl WireInspect for Headers {
         let units = start::units(c, Self::F.leading_zero, Self::F.unit, Unit::read)?;
         Ok(Self { units })
     }
+}
+
+// Normative Annex B tables are checked at constant evaluation.
+const fn codebook<T: Copy, const N: usize>(codes: &[(&str, T)]) -> wire_codec::VlcTable<T, N> {
+    match wire_codec::VlcTable::try_new(codes) {
+        Ok(book) => book,
+        Err(_) => panic!("invalid H.262 codebook"),
+    }
+}
+
+// Picture and slice headers use the same flag-delimited extra octets.
+fn extra_information(
+    b: &mut impl BitCursor,
+    bit: FieldSpec,
+    scope: ScopeSpec,
+    information: FieldSpec,
+    resource: &'static str,
+) -> VideoResult<Vec<u8>> {
+    const MAX_EXTRA: usize = 4096;
+    let mut out = Vec::new();
+    while b.bit(bit)? {
+        if out.len() == MAX_EXTRA {
+            return Err(b.field_error(
+                bit,
+                VideoError::Limit {
+                    resource,
+                    limit: MAX_EXTRA,
+                },
+            ));
+        }
+        let value = b.scope_indexed(scope, out.len() as u32, |b| b.u8_bits(information, 8))?;
+        out.push(value);
+    }
+    Ok(out)
 }

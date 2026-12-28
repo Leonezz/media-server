@@ -103,7 +103,6 @@ impl std::fmt::Debug for PictureHeader {
 
 impl PictureHeader {
     pub(super) fn read(b: &mut impl BitCursor) -> VideoResult<Self> {
-        const MAX_EXTRA: usize = 4096;
         let f = Self::F;
         let temporal_reference = b.bits(f.temporal_reference, 10)? as u16;
         let picture_coding_type =
@@ -134,20 +133,13 @@ impl PictureHeader {
             )?;
             literal(b, f.backward_f_code, 3, 7, "backward_f_code")?;
         }
-        let mut extra_information_picture = Vec::new();
-        while b.bit(f.extra_bit_picture)? {
-            let i = extra_information_picture.len();
-            if i == MAX_EXTRA {
-                return Err(VideoError::Limit {
-                    resource: "picture information bytes",
-                    limit: MAX_EXTRA,
-                });
-            }
-            let byte = b.scope_indexed(f.extra, i as u32, |b| {
-                b.bits(f.extra_information_picture, 8)
-            })?;
-            extra_information_picture.push(byte as u8);
-        }
+        let extra_information_picture = super::extra_information(
+            b,
+            f.extra_bit_picture,
+            f.extra,
+            f.extra_information_picture,
+            "picture information bytes",
+        )?;
         Ok(Self {
             temporal_reference,
             picture_coding_type,

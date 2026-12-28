@@ -68,9 +68,13 @@ pub(crate) fn prefix(c: &mut impl ByteCursor, field: FieldSpec) -> VideoResult<(
 
 /// A partial final code belongs to the next unit, so its missing value
 /// gets its own diagnostic. This lookahead works across Buf chunks.
-pub(crate) fn payload_bytes(c: &impl ByteCursor) -> usize {
+pub(crate) fn payload_bytes(c: &impl ByteCursor) -> VideoResult<usize> {
+    // Standalone prefix readers can have an arbitrarily large suffix.
+    // Include just enough lookahead to recognise a delimiter immediately
+    // after a maximum-sized unit, even across chunk boundaries.
+    const LIMIT: usize = MAX_BYTES - HEADER_BYTES;
     let mut zeros = 0;
-    let size = c.remaining();
+    let size = c.remaining().min(LIMIT + PREFIX.len());
     let accepted = c.peek_prefix_len(size, |byte| {
         if byte == 1 && zeros >= 2 {
             return false;
@@ -82,11 +86,18 @@ pub(crate) fn payload_bytes(c: &impl ByteCursor) -> usize {
         }
         true
     });
-    if accepted == size {
+    let bytes = if accepted == size {
         size
     } else {
         accepted - (PREFIX.len() - 1)
+    };
+    if bytes > LIMIT {
+        return Err(VideoError::Limit {
+            resource: "start-code unit bytes",
+            limit: MAX_BYTES,
+        });
     }
+    Ok(bytes)
 }
 
 pub(crate) fn literal(

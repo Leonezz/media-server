@@ -22,7 +22,7 @@ use bytes::Bytes;
 
 pub use arithmetic::{ArithmeticTrace, SymbolScope};
 pub use bit_cursor::{
-    BitCursor, BitGroupRange, BitReadCursor, InspectBitReader, OwnedLsbBitReader,
+    BitCursor, BitGroupRange, BitReadCursor, InspectBitReader, MsbLookahead, OwnedLsbBitReader,
     OwnedMsbBitReader, OwnedRbspBitReader, RbspBitCursor, TracedBitSource, decode_rbsp,
     inspect_rbsp, inspect_rbsp_prefix,
 };
@@ -913,6 +913,36 @@ mod tests {
     struct RawIdentPkt {
         /// Type code.
         r#type: u8,
+    }
+
+    #[test]
+    fn msb_lookahead_never_commits_data_or_a_diagnostic() {
+        fn window(c: &mut impl ByteCursor) -> crate::WireCodecResult<u64> {
+            let f = RawIdentPkt::F;
+            c.msb_bits(f.bit_group, 2, |b| {
+                assert_eq!(b.u8_bits(f.r#type, 3)?, 5);
+                assert!(b.peek_bits(14).is_err());
+                assert_eq!(b.peek_bits(0)?, 0);
+                assert_eq!(b.peek_bits(10)?, 0x48);
+                assert_eq!(b.peek_bits(13)?, 0x246);
+                b.bits(f.tail, 13)
+            })
+        }
+        let data = Bytes::from_static(&[0xa2, 0x46, 0x55]);
+        let mut plain = ByteReader::from_bytes(data.clone());
+        let mut traced = InspectByteReader::new_root(RawIdentPkt::SCHEMA.root, data);
+        let parsed = window(&mut traced);
+        let (r, tail) = traced.finish_prefix(parsed);
+        assert_eq!(window(&mut plain).unwrap(), 0x246);
+        assert_eq!(r.parsed.unwrap(), 0x246);
+        assert_eq!(&tail[..], &[0x55]);
+        assert_eq!(plain.remaining(), 1);
+        assert!(r.tree.diagnostics.is_empty());
+        assert_eq!(r.tree.nodes.len(), 4);
+        assert_eq!(
+            r.tree.find_by_path("bit_group.tail").unwrap().span.start,
+            BitPos::new(0, 3)
+        );
     }
 
     #[test]

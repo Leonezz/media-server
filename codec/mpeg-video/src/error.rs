@@ -12,6 +12,11 @@ pub enum VideoError {
     #[context]
     #[error("MPEG video start-code unit")]
     Unit,
+    #[context]
+    #[error("MPEG-2 video macroblock")]
+    Macroblock,
+    #[error("unsupported MPEG video {field} value {value}")]
+    Unsupported { field: &'static str, value: u64 },
     #[error("invalid MPEG video {field} value {value}")]
     Invalid { field: &'static str, value: u64 },
     #[error("MPEG video {resource} exceeds the limit of {limit}")]
@@ -26,7 +31,10 @@ pub enum VideoError {
 impl Diagnostic for VideoError {
     fn diagnostic(&self) -> Option<Reason> {
         Some(match self {
-            Self::Wire(err) | Self::Unit(err) => return err.diagnostic(),
+            Self::Wire(err) | Self::Unit(err) | Self::Macroblock(err) => return err.diagnostic(),
+            Self::Unsupported { field, value } => {
+                reason!("mpeg_video.unsupported", field = *field, value = *value)
+            }
             Self::Invalid { field, value } => {
                 reason!("mpeg_video.invalid", field = *field, value = *value)
             }
@@ -40,6 +48,13 @@ impl Diagnostic for VideoError {
 
 pub(crate) fn invalid(field: &'static str, value: impl Into<u64>) -> VideoError {
     VideoError::Invalid {
+        field,
+        value: value.into(),
+    }
+}
+
+pub(crate) fn unsupported(field: &'static str, value: impl Into<u64>) -> VideoError {
+    VideoError::Unsupported {
         field,
         value: value.into(),
     }

@@ -125,6 +125,16 @@ impl<B: AsRef<[u8]>> BitRead for OwnedMsbBitReader<B> {
 
 impl<B: AsRef<[u8]>> BitCursor for OwnedMsbBitReader<B> {}
 
+impl<B: AsRef<[u8]>> super::MsbLookahead for OwnedMsbBitReader<B> {
+    fn peek_bits(&self, count: u32) -> WireCodecResult<u64> {
+        OwnedMsbBitReader {
+            buf: self.buf.as_ref(),
+            bit_pos: self.bit_pos,
+        }
+        .read_bits(count)
+    }
+}
+
 /// Stack-allocated LSB-first bit reader over `[u8; N]` or `Bytes` (RFC 6386 VP8 headers).
 #[derive(Debug, Clone)]
 pub struct OwnedLsbBitReader<B> {

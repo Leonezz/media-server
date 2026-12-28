@@ -1,3 +1,5 @@
+#[path = "h262/slices.rs"]
+mod slices;
 mod support;
 use bytes::Bytes;
 use codec_mpeg_video::h262::{
