@@ -15,7 +15,7 @@ use oxideav_h266::{
     ctu::CtuWalker,
     inter::{
         MotionVector, MvField, ReferencePicture, TemporalMergeInputs, compress_temporal_mv,
-        derive_mmvd_offset, derive_temporal_merge_candidate,
+        derive_mmvd_offset, derive_temporal_collocated_at, derive_temporal_merge_candidate,
     },
     leaf_cu::{CuPredMode, LeafCuInfo},
 };
@@ -53,10 +53,7 @@ impl Sampler<'_> {
         } else {
             return Ok(None);
         };
-        if info.tree != TreeType::SingleTree
-            || merge.ciip_flag
-            || info.inter.non_merge.inter_affine_flag
-        {
+        if info.tree != TreeType::SingleTree || merge.ciip_flag {
             return Err(DecodeError::Unsupported(match scope {
                 Scope::Independent => "independent SbTMVP mode",
                 Scope::Mixed => "mixed inter-layer temporal MVP mode",
@@ -78,6 +75,18 @@ impl Sampler<'_> {
             (scope, binding.target),
             (Scope::Mixed, VvcReferenceTarget::InterLayer { .. })
         );
+        if info.inter.non_merge.inter_affine_flag {
+            if !inter_layer_col {
+                return Err(DecodeError::Unsupported(
+                    "mixed inter-layer temporal MVP mode",
+                ));
+            }
+            let affine = subblock::Affine::explicit(walker, refs, info)?;
+            return Ok(Some(Projection::Leaf(
+                *info,
+                super::Expected::Affine(affine),
+            )));
+        }
         if merge.gpm_flag {
             if !inter_layer_col {
                 return Err(DecodeError::Unsupported(
@@ -385,41 +394,64 @@ pub(super) fn temporal_merge(
 // The validated dependent ColPic has no LTRP or same-layer self-POC,
 // so its own POC in a resolved cell identifies exactly such an ILRP.
 fn long_term(i: &TemporalMergeInputs<'_>) -> Option<MotionVector> {
-    let field = i.col_pic.motion_field.as_ref()?;
-    let at = |x: i32, y: i32| {
-        let (x, y) = (x & !7, y & !7);
-        let raw = field.get_at_luma(x, y);
-        if !raw.available || !raw.mode_inter {
-            return None;
-        }
-        let l1 = match (raw.pred_flag_l0, raw.pred_flag_l1) {
-            (false, false) => return None,
-            (true, false) => false,
-            (false, true) => true,
-            (true, true) => {
-                if i.no_backward_pred {
-                    i.x == 1
-                } else {
-                    i.collocated_from_l0
-                }
-            }
-        };
-        let (p0, p1) = field.ref_pocs_at_luma(x, y)?;
-        let (mv, poc) = if l1 { (raw.mv_l1, p1) } else { (raw.mv_l0, p0) };
-        if poc != i.col_pic.poc {
-            return None;
-        }
-        Some(mmvd::clip(compress_temporal_mv(mv)))
-    };
+    bottom_right(i)
+        .and_then(|(x, y)| long_term_at(i, x, y))
+        .or_else(|| long_term_at(i, i.xcb + i.cb_w / 2, i.ycb + i.cb_h / 2))
+}
+
+fn bottom_right(i: &TemporalMergeInputs<'_>) -> Option<(i32, i32)> {
     let (x, y) = (i.xcb + i.cb_w, i.ycb + i.cb_h);
-    if y >> i.ctb_log2_size_y == i.ycb >> i.ctb_log2_size_y
-        && x < i.pic_w
-        && y < i.pic_h
-        && let Some(v) = at(x, y)
-    {
-        return Some(v);
+    (y >> i.ctb_log2_size_y == i.ycb >> i.ctb_log2_size_y && x < i.pic_w && y < i.pic_h)
+        .then_some((x & !7, y & !7))
+}
+
+fn long_term_at(i: &TemporalMergeInputs<'_>, x: i32, y: i32) -> Option<MotionVector> {
+    let field = i.col_pic.motion_field.as_ref()?;
+    let (x, y) = (x & !7, y & !7);
+    let raw = field.get_at_luma(x, y);
+    if !raw.available || !raw.mode_inter {
+        return None;
     }
-    at(i.xcb + i.cb_w / 2, i.ycb + i.cb_h / 2)
+    let l1 = match (raw.pred_flag_l0, raw.pred_flag_l1) {
+        (false, false) => return None,
+        (true, false) => false,
+        (false, true) => true,
+        (true, true) => {
+            if i.no_backward_pred {
+                i.x == 1
+            } else {
+                i.collocated_from_l0
+            }
+        }
+    };
+    let (p0, p1) = field.ref_pocs_at_luma(x, y)?;
+    let (mv, poc) = if l1 { (raw.mv_l1, p1) } else { (raw.mv_l0, p0) };
+    if poc != i.col_pic.poc {
+        return None;
+    }
+    Some(mmvd::clip(compress_temporal_mv(mv)))
+}
+
+// §8.5.5.6 (770–780). Both active zero slots are bound to the current
+// AU's direct ILRP. Only the bottom-right location contributes here,
+// with neither a centre retry nor AMVR rounding. Return the specified
+// corner and the walker's corner in that order.
+pub(super) fn affine_corners(i: &TemporalMergeInputs<'_>) -> [Option<MvField>; 2] {
+    let Some((x, y)) = bottom_right(i) else {
+        return [None; 2];
+    };
+    let one = |list| {
+        let input = TemporalMergeInputs {
+            x: list,
+            ..i.clone()
+        };
+        [
+            long_term_at(&input, x, y),
+            derive_temporal_collocated_at(&input, x, y).map(|m| m.mv_l0),
+        ]
+    };
+    let (l0, l1) = (one(0), one(1));
+    std::array::from_fn(|n| temporal_merge(l0[n], l1[n]))
 }
 
 #[test]
@@ -456,6 +488,9 @@ fn long_term_selection_checks_the_selected_list_before_trying_the_centre() {
     let br = (4 * field.blocks_w + 4) as usize;
     field.field[br] = temporal_merge(Some(mv(12)), Some(mv(131071))).unwrap();
     field.ref_pocs[br] = (4, 6);
+    let next_row = (8 * field.blocks_w + 4) as usize;
+    field.field[next_row] = temporal_merge(Some(mv(20)), None).unwrap();
+    field.ref_pocs[next_row] = (6, i32::MIN);
     let centre = (2 * field.blocks_w + 2) as usize;
     field.field[centre] = temporal_merge(Some(mv(28)), None).unwrap();
     field.ref_pocs[centre] = (6, i32::MIN);
@@ -481,6 +516,40 @@ fn long_term_selection_checks_the_selected_list_before_trying_the_centre() {
         collocated_from_l0: false,
     };
     assert_eq!(long_term(&i), Some(mv(28)));
+    // §8.5.5.6. In the ILRP case the bottom-right STRP is
+    // unavailable to L0. The centre would produce 28, but only
+    // regular TMVP may retry it. Native zero-distance scaling
+    // instead keeps L0 and drops the L1 ILRP.
+    let mut corner = TemporalMergeInputs {
+        current_poc: col.poc,
+        current_ref_poc: col.poc,
+        col_ref_poc: col.poc,
+        xcb: 4,
+        ycb: 4,
+        ..i.clone()
+    };
+    assert_eq!(
+        affine_corners(&corner),
+        [
+            temporal_merge(None, Some(mv(131071))),
+            temporal_merge(Some(mv(0)), None)
+        ]
+    );
+    // With backward prediction the flag selects the same source
+    // list for both requested slots. No other corner is substituted.
+    corner.no_backward_pred = false;
+    let zero = temporal_merge(Some(mv(0)), Some(mv(0)));
+    assert_eq!(affine_corners(&corner), [None, zero]);
+    corner.collocated_from_l0 = true;
+    let long = temporal_merge(Some(mv(131071)), Some(mv(131071)));
+    assert_eq!(affine_corners(&corner), [long, None]);
+    corner.ycb = 16; // The bottom-right sample lies in the next CTU row.
+    assert_eq!(long_term_at(&corner, 16, 32), Some(mv(20)));
+    assert_eq!(affine_corners(&corner), [None; 2]);
+    corner.ycb = 0;
+    // Test the right boundary before snapping (20,16) to (16,16).
+    corner.pic_w = 20;
+    assert_eq!(affine_corners(&corner), [None; 2]);
     i.x = 1;
     assert_eq!(long_term(&i), Some(mv(131071)));
     i.no_backward_pred = false;

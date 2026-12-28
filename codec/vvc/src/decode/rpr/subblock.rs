@@ -30,7 +30,7 @@ use oxideav_h266::{
 };
 
 mod affine;
-pub(super) use affine::{Footprint, Merge};
+pub(super) use affine::{Affine, Footprint};
 
 const SIDE: u32 = SBTMVP_SUBBLOCK_SIZE as u32;
 const PROJECTION: &str = "mixed SbTMVP motion projection";
@@ -353,14 +353,15 @@ pub(super) fn prepare<'a, R: Copy>(
     if walker.sps().tool_flags.affine_enabled_flag
         && (central.is_none() || info.inter.merge_data.merge_subblock_idx != 0)
     {
-        let (view, merge) = affine::prepare(
+        let (view, prediction) = affine::prepare(
             walker,
             refs,
             info,
             affine,
             [central.is_some(), native.is_some()],
+            &i,
         )?;
-        return Ok(Projection::Leaf(view, Expected::Affine(merge)));
+        return Ok(Projection::Leaf(view, Expected::Affine(prediction)));
     }
     let mut fields = Vec::with_capacity((grid.num_sb_x * grid.num_sb_y) as usize);
     let mut changed = central.is_some() != native.is_some();

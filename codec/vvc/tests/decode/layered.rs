@@ -25,9 +25,14 @@ const CHAIN_COL: &[u8] = include_bytes!("../vtm-ilrp-chain-col.vvc");
 const CHAIN_SBCOL: &[u8] = include_bytes!("../vtm-ilrp-chain-sbcol.vvc");
 const CHAIN_AFFINE: &[u8] = include_bytes!("../vtm-ilrp-chain-affine.vvc");
 // Same shear at QP 24 uses subblock index 1. At QP 31 a slightly
-// smaller shear selects index 2, after SbCol and a spatial candidate.
+// smaller shear selects zero at index 2, after SbCol and Const6.
 const AFFINE_SHIFT: &[u8] = include_bytes!("../vtm-ilrp-chain-affine-shift.vvc");
 const AFFINE_LATER: &[u8] = include_bytes!("../vtm-ilrp-chain-affine-later.vvc");
+// Same VTM setup. QP 26, different rotation rates above and below
+// the middle row, six parameters disabled. QP 31 horizontal shear
+// gives a genuine inherited neighbour instead of a constructed pair.
+const AFFINE_PAIRS: &[u8] = include_bytes!("../vtm-ilrp-chain-affine-pairs.vvc");
+const AFFINE_INHERITED: &[u8] = include_bytes!("../vtm-ilrp-chain-affine-inherited.vvc");
 const CHAIN_LOWER: [&str; 2] = [
     "0db981f9b4189d89761da697204be77b29a4fc85cb9936e9f6c7c9ecf83ee25b",
     "f6960ad7f48ae23fb5c7e88ef29d61137f7180043f2c5c4c4467efdbba434e04",
@@ -656,6 +661,8 @@ fn dependent_colpic_uses_the_signalled_slot_and_both_direct_layer_bindings() {
         CHAIN_AFFINE,
         AFFINE_SHIFT,
         AFFINE_LATER,
+        AFFINE_PAIRS,
+        AFFINE_INHERITED,
     ] {
         let aus = projected(data);
         let mut order = VvcLayeredOutputOrder::default();
@@ -664,6 +671,16 @@ fn dependent_colpic_uses_the_signalled_slot_and_both_direct_layer_bindings() {
             let ids = [3 * i, 3 * i + 1, 3 * i + 2];
             let batches = order.observe_au(au, &ids).unwrap();
             let upper = au.pictures().nth(2).unwrap();
+            if matches!(data, AFFINE_LATER | AFFINE_PAIRS | AFFINE_INHERITED) {
+                let seq = upper.config().sequence();
+                assert_eq!(seq.sps_sbtmvp_enabled_flag, Some(true));
+                assert_eq!(seq.sps_five_minus_max_num_subblock_merge_cand, Some(0));
+                assert_eq!(
+                    seq.sps_6param_affine_enabled_flag,
+                    Some(data == AFFINE_LATER)
+                );
+                assert_eq!(seq.sps_affine_prof_enabled_flag, Some(true));
+            }
             assert_eq!(
                 upper.slices()[0].collocated_reference(upper.picture_header()),
                 Some((1, 0))
@@ -784,6 +801,22 @@ fn dependent_temporal_motion_matches_vtm_with_or_without_the_collocated_map() {
             ],
             "5907a640feb84517ca20120b858f3d4b9883f90f590c2a3af8d6368be49ad94f",
         ),
+        (
+            AFFINE_LATER,
+            [
+                "5af62e6ea4f07d91fb88950329e1ccd075bb654c5935fa574526c91e7cde5451",
+                "f93e3b0529c5f9c06104c4c195260428078d2b88a7f5437904920b9fb16e1c2f",
+            ],
+            "78bdffd70bb910abd24363602aaea8a81bb4e13a43f1df126460dc7deb6baee9",
+        ),
+        (
+            AFFINE_PAIRS,
+            [
+                "403d88497c89a489aa587eae2d0eb228461ff8a492edd924bf863164d42bb962",
+                "884bd7ad75198a99a6251b2e8d794791d1220548133824375f4a9a6f11103115",
+            ],
+            "f56842557487e0b62fee90108537a577709881be6f44615f348e8557ff3548e1",
+        ),
     ] {
         let aus = projected(data);
         let no_hash = without_suffix_sei(data);
@@ -832,6 +865,21 @@ fn dependent_temporal_motion_matches_vtm_with_or_without_the_collocated_map() {
                     // Its top edge at x = 8 changes 230/228 to 227/229.
                     assert_eq!(upper.rows(0).nth(47).unwrap()[8], 227);
                     assert_eq!(upper.rows(0).nth(48).unwrap()[8], 229);
+                } else if i == 0 && data == AFFINE_PAIRS {
+                    // The left edge of Const6 changes 299/300 to
+                    // 298/301. The right edge of Const5 changes
+                    // 431/433 to 430/434. Both survive the later filters.
+                    assert_eq!(upper.rows(0).nth(20).unwrap()[39..=40], [298, 301]);
+                    assert_eq!(upper.rows(0).nth(36).unwrap()[23..=24], [430, 434]);
+                    assert_eq!(upper.rows(0).nth(16).unwrap()[40], 289);
+                    assert_eq!(upper.rows(0).nth(36).unwrap()[16], 402);
+                } else if i == 0 && data == AFFINE_LATER {
+                    // Zero affine padding still has a CU boundary.
+                    assert_eq!(upper.rows(0).next().unwrap()[27..=28], [368, 372]);
+                } else if i == 1 && data == AFFINE_LATER {
+                    // Internal edge of the explicit six-parameter CU.
+                    assert_eq!(upper.rows(0).nth(9).unwrap()[7..=8], [147, 153]);
+                    assert_eq!(upper.rows(0).next().unwrap()[36], 276);
                 }
                 if i < first_map {
                     assert_eq!(upper.block_map(), Err(BlockMapError::Disabled));
@@ -852,6 +900,8 @@ fn dependent_temporal_motion_matches_vtm_with_or_without_the_collocated_map() {
                         check_sbcol(top, i, data == CHAIN_SBCOL);
                     } else if data == CHAIN_AFFINE || data == AFFINE_SHIFT {
                         check_affine(middle, top, i, data == AFFINE_SHIFT);
+                    } else if data == AFFINE_PAIRS || data == AFFINE_LATER {
+                        check_pairs_and_padding(top, i, data == AFFINE_PAIRS);
                     } else if i == 0 {
                         // VTM D_BLOCK_STATISTICS_ALL. At (12,0) the bottom-right
                         // candidate is intra. The centre's L0[0] supplies both
@@ -1031,27 +1081,144 @@ fn check_affine(middle: &BlockMap, top: &BlockMap, i: usize, shifted: bool) {
     assert_eq!(following.motion, uni(next.2));
 }
 
+// VTM D_BLOCK_STATISTICS_ALL. L0[0] and L1[0] both refer to this
+// AU's middle picture. All values below are in sixteenths of a sample.
+fn check_pairs_and_padding(top: &BlockMap, i: usize, pairs: bool) {
+    let vector = |dx_16, dy_16| {
+        Some(Translation {
+            ref_idx: 0,
+            reference: VvcReferenceSource::Picture {
+                id: (),
+                poc: i as i32,
+            },
+            dx_16,
+            dy_16,
+        })
+    };
+    let uni = |dx, dy| InterMotion::Translational([vector(dx, dy), None]);
+    let zero = [vector(0, 0); 2];
+    let affine = |x, y, width, height, skip, merge| {
+        let cu = top.at(x, y).unwrap();
+        let r = cu.rect;
+        assert_eq!((r.x, r.y, r.width, r.height), (x, y, width, height));
+        assert_eq!((cu.skip, cu.merge), (skip, merge));
+        assert_eq!(cu.motion, InterMotion::Subblock);
+    };
+    if i != 0 {
+        if pairs {
+            assert_eq!(
+                top.at(0, 0).unwrap().motion,
+                InterMotion::Translational(zero)
+            );
+            return;
+        }
+        // Explicit L0 AMVP, predictor 1. Six-parameter control points
+        // have zero X and Y = (−104,88,−104), then (−104,92,−108).
+        affine(0, 0, 64, 64, false, false);
+        for y in (0..64u32).step_by(4) {
+            for x in (0..64u32).step_by(4) {
+                let (cx, cy) = (x as i32 + 2, y as i32 + 2);
+                let value = -104 * 16 + 49 * cx - cy;
+                let dy = if i == 1 {
+                    -104 + 3 * cx
+                } else {
+                    value.signum() * ((value.abs() + 7) >> 4)
+                };
+                assert_eq!(top.subblock_at(x, y), Some([vector(0, dy), None]));
+            }
+        }
+        return;
+    }
+    let (x0, y0, w, h) = if pairs {
+        // Four parameters only. The coded lists start with SbCol,
+        // then Const5 and Const6. The walker lacks that first slot.
+        assert_eq!(top.at(39, 15).unwrap().motion, uni(-80, 0));
+        assert_eq!(top.at(39, 23).unwrap().motion, uni(-48, 0));
+        assert_eq!(top.at(15, 35).unwrap().motion, uni(0, 80));
+        assert_eq!(top.at(23, 35).unwrap().motion, uni(0, 48));
+        affine(40, 16, 8, 8, true, true);
+        affine(16, 36, 8, 8, true, true);
+        for dx in [0, 4] {
+            for dy in [0, 4] {
+                let (u, v) = (4 * dy as i32, 4 * dx as i32);
+                assert_eq!(
+                    top.subblock_at(40 + dx, 16 + dy),
+                    Some([vector(-72 + u, -8 - v), None])
+                );
+                assert_eq!(
+                    top.subblock_at(16 + dx, 36 + dy),
+                    Some([vector(8 + u, 72 - v), None])
+                );
+            }
+        }
+        assert_eq!(top.at(40, 24).unwrap().motion, uni(-48, 0));
+        assert_eq!(top.at(16, 44).unwrap().motion, uni(32, 80));
+        (32, 32, 16, 8)
+    } else {
+        // At the top edge only the left pair survives. Coded index
+        // 2 follows SbCol and Const6. The next CU merges the zero pair.
+        assert_eq!(top.at(27, 0).unwrap().motion, uni(0, -32));
+        assert_eq!(
+            top.at(36, 0).unwrap().motion,
+            InterMotion::Translational(zero)
+        );
+        (28, 0, 8, 64)
+    };
+    affine(x0, y0, w, h, false, true);
+    for y in (y0..y0 + h).step_by(4) {
+        for x in (x0..x0 + w).step_by(4) {
+            assert_eq!(top.subblock_at(x, y), Some(zero));
+        }
+    }
+}
+
 #[test]
 fn explicit_prof_disable_keeps_the_same_affine_grid_and_changes_luma() {
+    // Independent DecoderApp -p 2 runs with only the indicated PH bit
+    // set in layer 3 and the original suffix DPHs removed.
+    for (data, poc, bit, expected) in [
+        (
+            CHAIN_AFFINE,
+            0,
+            25,
+            "67f141a35e9a5366dd9cc5e3083cf359722f3f47ca4008c6b4712c94c5433008",
+        ),
+        (
+            AFFINE_PAIRS,
+            0,
+            25,
+            "8ee992cd926f493999c64610ce35c738ab93d346c278945e4daab68f9782a0bd",
+        ),
+        (
+            AFFINE_LATER,
+            1,
+            24,
+            "85b002ab79d0da2c442af4638496d684500363548d36b246be9b2017d4f70b8e",
+        ),
+    ] {
+        check_prof_disabled(data, poc, bit, expected);
+    }
+}
+
+fn check_prof_disabled(data: &'static [u8], poc: usize, expected_bit: usize, expected_hash: &str) {
     use codec_vvc::{
         VvcNaluHeader,
         access::{VvcSliceContext, VvcSliceHeader},
     };
     use wire_codec::WireInspectWith;
-    let original = projected(CHAIN_AFFINE);
-    let upper = original[0].pictures().nth(2).unwrap();
+    let original = projected(data);
+    let upper = original[poc].pictures().nth(2).unwrap();
     assert_eq!(upper.picture_header().ph_prof_disabled_flag, Some(false));
-    let stream = VvcAnnexB::decode_exact(Bytes::from_static(CHAIN_AFFINE)).unwrap();
+    let stream = VvcAnnexB::decode_exact(Bytes::from_static(data)).unwrap();
     let nal = stream
         .units()
         .iter()
-        .find(|u| {
+        .filter(|u| {
             let h = u.nal.header();
             h.nuh_layer_id.get() == 3 && h.nal_unit_type.is_vcl()
         })
+        .nth(poc)
         .unwrap();
-    // VTM D_HEADER, POC 0. This embedded PH signals ph_prof_disabled_flag
-    // at RBSP bit 25. Remove the original DPH before decoding the variant.
     let report = VvcSliceHeader::inspect_bytes_with(
         nal.nal.payload().clone(),
         VvcSliceContext {
@@ -1068,12 +1235,15 @@ fn explicit_prof_disable_keeps_the_same_affine_grid_and_changes_luma() {
         .unwrap()
         .span;
     let bit = span.start.to_wire_bits() as usize;
-    assert_eq!(bit..span.end.to_wire_bits() as usize, 25..26);
-    let mut bytes = CHAIN_AFFINE.to_vec();
+    assert_eq!(
+        bit..span.end.to_wire_bits() as usize,
+        expected_bit..expected_bit + 1
+    );
+    let mut bytes = data.to_vec();
     bytes[nal.nal_range.start + VvcNaluHeader::LEN + bit / 8] |= 0x80 >> (bit % 8);
     let aus = without_suffix_sei(&bytes);
     assert_eq!(
-        aus[0]
+        aus[poc]
             .pictures()
             .nth(2)
             .unwrap()
@@ -1087,22 +1257,31 @@ fn explicit_prof_disable_keeps_the_same_affine_grid_and_changes_luma() {
         let pics = decoder.decode(au).unwrap();
         let upper = pics[2].as_ref().unwrap();
         assert!(upper.hash_checks().next().is_none());
-        if i == 0 {
-            assert_eq!(upper.rows(0).nth(32).unwrap()[44], 360);
+        let top = upper.block_map().unwrap();
+        if data == CHAIN_AFFINE {
+            if i == poc {
+                assert_eq!(upper.rows(0).nth(32).unwrap()[44], 360);
+            }
+            check_affine(
+                pics[1].as_ref().unwrap().block_map().unwrap(),
+                top,
+                i,
+                false,
+            );
+        } else {
+            if i == poc {
+                if data == AFFINE_PAIRS {
+                    assert_eq!(upper.rows(0).nth(16).unwrap()[40], 290);
+                    assert_eq!(upper.rows(0).nth(36).unwrap()[16], 403);
+                } else {
+                    assert_eq!(upper.rows(0).next().unwrap()[36], 277);
+                }
+            }
+            check_pairs_and_padding(top, i, data == AFFINE_PAIRS);
         }
-        check_affine(
-            pics[1].as_ref().unwrap().block_map().unwrap(),
-            upper.block_map().unwrap(),
-            i,
-            false,
-        );
         hash_samples(&mut hash, upper);
     }
-    // Independent DecoderApp -p 2 run with the same PH bit set.
-    assert_eq!(
-        format!("{:x}", hash.finalize()),
-        "67f141a35e9a5366dd9cc5e3083cf359722f3f47ca4008c6b4712c94c5433008"
-    );
+    assert_eq!(format!("{:x}", hash.finalize()), expected_hash);
 }
 
 #[test]
@@ -1111,10 +1290,7 @@ fn multiple_ilrps_and_unverified_affine_candidates_discard_the_entire_au() {
     let mut decoder = LayeredDecoder::with_block_maps(1 << 20);
     for (data, reason) in [
         (CHAIN_MULTI, "multiple inter-layer reference pictures"),
-        (
-            AFFINE_LATER,
-            "inter-layer affine merge outside the first spatial candidate",
-        ),
+        (AFFINE_INHERITED, "inherited inter-layer affine candidate"),
     ] {
         let bad = projected(data);
         let mut order = VvcLayeredOutputOrder::default();
@@ -1131,8 +1307,9 @@ fn multiple_ilrps_and_unverified_affine_candidates_discard_the_entire_au() {
                 );
             }
         } else {
-            // QP 31, VTM POC 0. (28,0) 8×64 selects index 2 with
-            // two zero vectors. Never substitute SbCol or Const1.
+            // VTM POC 0. (32,32) 32×16 inherits the preceding
+            // affine CU at A1 (31,47). Its zero grid does not turn
+            // an inherited model into a padding candidate.
             LayeredDecodeSupport::default()
                 .advance(&bad[0], &batches)
                 .unwrap();

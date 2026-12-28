@@ -54,7 +54,7 @@ pub(super) fn native_ilrp_affine<R>(chroma_idc: u8, refs: &VvcSliceReferences<R>
 pub(in crate::decode) enum Expected {
     Translation(MvField),
     Subblocks(subblock::Grid),
-    Affine(subblock::Merge),
+    Affine(subblock::Affine),
     Geometric(temporal::Geometric),
 }
 
@@ -280,8 +280,8 @@ impl<'a> Sampler<'a> {
         }
         let expected = match expected {
             Some(Expected::Geometric(geometry)) => return geometry.verify(walker, info),
-            Some(Expected::Affine(merge)) => {
-                merge.verify(walker, rect)?;
+            Some(Expected::Affine(affine)) => {
+                affine.verify(walker, rect)?;
                 self.affine.record(walker.motion_field(), rect);
                 return Ok(());
             }

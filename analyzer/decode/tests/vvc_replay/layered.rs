@@ -17,6 +17,10 @@ const AFFINE_SHIFT: &[u8] =
     include_bytes!("../../../../codec/vvc/tests/vtm-ilrp-chain-affine-shift.vvc");
 const AFFINE_LATER: &[u8] =
     include_bytes!("../../../../codec/vvc/tests/vtm-ilrp-chain-affine-later.vvc");
+const AFFINE_PAIRS: &[u8] =
+    include_bytes!("../../../../codec/vvc/tests/vtm-ilrp-chain-affine-pairs.vvc");
+const AFFINE_INHERITED: &[u8] =
+    include_bytes!("../../../../codec/vvc/tests/vtm-ilrp-chain-affine-inherited.vvc");
 const CHAIN_TMVP: &[u8] = include_bytes!("../../../../codec/vvc/tests/vtm-ilrp-chain-tmvp.vvc");
 const CHAIN_LISTS: &[u8] = include_bytes!("../../../../codec/vvc/tests/vtm-ilrp-chain-lists.vvc");
 const SCALED_ILRP: &[u8] = include_bytes!("../../../../codec/vvc/tests/vtm-scaled-ilrp.vvc");
@@ -179,6 +183,8 @@ fn a_chain_replays_both_outputs_with_their_own_motion_sources() {
         CHAIN_SBCOL,
         CHAIN_AFFINE,
         AFFINE_SHIFT,
+        AFFINE_LATER,
+        AFFINE_PAIRS,
     ] {
         replay_chain(data);
     }
@@ -239,6 +245,26 @@ fn replay_chain(data: &[u8]) {
                                 };
                                 assert_eq!(cell.vectors, [Some(vector), None]);
                                 affine_cells += 1;
+                            } else if matches!(
+                                (data, i, r.x, r.y),
+                                (AFFINE_PAIRS, 2, 40, 16)
+                                    | (AFFINE_PAIRS, 2, 16, 36)
+                                    | (AFFINE_LATER, 5 | 8, 0, 0)
+                            ) {
+                                let [Some(mv), None] = cell.vectors else {
+                                    panic!("expected one L0 affine predictor")
+                                };
+                                assert_eq!((cu.skip, cu.merge), (i == 2, i == 2));
+                                assert_eq!(mv.slot, 0);
+                                if (x, y) == (r.x, r.y) {
+                                    let first = match r.x {
+                                        40 => (-72, -8),
+                                        16 => (8, 72),
+                                        _ => (0, -98),
+                                    };
+                                    assert_eq!((mv.dx_16, mv.dy_16), first);
+                                }
+                                affine_cells += 1;
                             } else {
                                 assert!(cell.vectors.iter().all(Option::is_some));
                             }
@@ -254,7 +280,8 @@ fn replay_chain(data: &[u8]) {
             affine_cells,
             match (data, i) {
                 (CHAIN_AFFINE, 2) => 4,
-                (AFFINE_SHIFT, 2) => 8,
+                (AFFINE_SHIFT | AFFINE_PAIRS, 2) => 8,
+                (AFFINE_LATER, 5 | 8) => 256,
                 _ => 0,
             }
         );
@@ -327,7 +354,7 @@ fn a_rejected_top_layer_or_a_damaged_middle_layer_cannot_publish_a_partial_chain
     let mut cursor = playback().video();
     let first = ready(&mut cursor, &baseline, 1);
     let last = ready(&mut cursor, &baseline, 8);
-    for bad in [AFFINE_LATER, CHAIN_MULTI] {
+    for bad in [AFFINE_INHERITED, CHAIN_MULTI] {
         let session = open("limits.vvc", ended(&[bad, CHAIN].concat()));
         let frames = assemblies(&session).unwrap().frames();
         for i in [1, 2, 8] {
@@ -335,7 +362,7 @@ fn a_rejected_top_layer_or_a_damaged_middle_layer_cannot_publish_a_partial_chain
             else {
                 panic!("leaked a partial output at PU {i}")
             };
-            if bad == AFFINE_LATER {
+            if bad == AFFINE_INHERITED {
                 assert_eq!(missing_prereq.frame_id(), frames[2].record);
                 assert_eq!(missing_prereq.stage(), "picture.decode");
                 assert!(matches!(
@@ -343,12 +370,12 @@ fn a_rejected_top_layer_or_a_damaged_middle_layer_cannot_publish_a_partial_chain
                         &missing_prereq
                     ),
                     Some(codec_vvc::decode::DecodeError::Unsupported(
-                        "inter-layer affine merge outside the first spatial candidate"
+                        "inherited inter-layer affine candidate"
                     ))
                 ));
             }
         }
-        if bad == AFFINE_LATER {
+        if bad == AFFINE_INHERITED {
             // The first delayed display targets the middle layer and
             // is triggered by a later AU. The failed PU remains the cause.
             let graph = session.presentation();
