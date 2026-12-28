@@ -292,7 +292,14 @@ impl Recovery {
         } else {
             steps
         };
-        let mut tiles = (tiled || subsets)
+        // §7.3.2.15. Even a single entropy subset needs a stop bit,
+        // zero alignment and whole rbsp_cabac_zero_words. Reuse the
+        // final arithmetic position without restarting the walker.
+        let single = plan.path == super::DecodePath::REQUIRED_WALKER
+            && slices.len() == 1
+            && config.picture().tile_count() == 1
+            && (!sps.sps_entropy_coding_sync_enabled_flag || layout.pic_height_in_ctbs_y == 1);
+        let mut tiles = (tiled || subsets || single)
             .then(|| tiles::Subsets::new(au, first, count))
             .transpose()?;
         let open = |step: usize, syntax: Option<std::ops::Range<usize>>| -> Result<_> {
@@ -480,10 +487,7 @@ impl Recovery {
                 placement,
             )?;
             if let Some(data) = &mut tiles {
-                let last_row = row_layout
-                    .ok_or(DecodeError::InconsistentPicture)?
-                    .pic_height_in_ctbs_y
-                    - 1;
+                let last_row = row_layout.unwrap_or(layout).pic_height_in_ctbs_y - 1;
                 data.finish(consumed)
                     .map_err(|cause| data.failure(last_row, cause))?;
             }

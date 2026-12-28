@@ -3,9 +3,10 @@
 //! the loop filters disabled across the tile edge.
 
 use super::{
-    BUDGET, BlockMapError, Decoder, InterMotion, TILE_CTU32_B, TILE_IMPLICIT_P, TILE_TB64_P,
-    alongside, assemble, assert_motion, changed_samples, check_inter_tile_tail, check_rows, coded,
-    native_sha256, replay_last_with_map, same_picture, trace_digest, without_suffix_sei_from,
+    BUDGET, BlockMapError, DecodeError, Decoder, InterMotion, TILE_CTU32_B, TILE_IMPLICIT_P,
+    TILE_TB64_P, alongside, assemble, assert_motion, changed_samples, check_inter_tile_tail,
+    check_rows, coded, native_sha256, replay_last_with_map, same_picture, trace_digest,
+    without_suffix_sei_from,
 };
 
 // A checkerboard moves left by three and up by two samples. The P
@@ -105,6 +106,10 @@ fn prediction_reads_across_tiles_regardless_of_the_loop_filter_boundary() {
     }
 }
 
+// VTM 24.0 low-delay P, 144x144, CTU 64, no WPP or SAO. All
+// three pictures have an independently generated DPH.
+const UNPARTITIONED: &[u8] = include_bytes!("../../vtm-tile-unpartitioned-p.vvc");
+
 // One 144x144 SPS per stream. Replace PPS 0 at both P pictures
 // (§7.4.3.5), switching between 1x1 and 2x2 tile layouts. Retain
 // only the first DPH. Decode all three pictures afresh in VTM.
@@ -118,7 +123,7 @@ fn replacing_a_pps_keeps_the_refresh_picture_dpb_owner() {
         (
             SWITCH_IN,
             [1, 4, 1],
-            None,
+            "17c9424bceace3559bb7d113449ecd65d498e4f56a4e70f50757c9e7b59ef93b",
             [
                 "9373e61661f5185839a87e4003771699f2c4e5cc8e5cb690e4512a4897f219e5",
                 "781c9901dd9afc0aa0df51361576824b8abba2a6b7de2ff9ffa3261bc053a47a",
@@ -128,7 +133,7 @@ fn replacing_a_pps_keeps_the_refresh_picture_dpb_owner() {
         (
             SWITCH_OUT,
             [4, 1, 4],
-            Some("bc36b1cb7ecce5d350cbce2c2d12bbd07ce00cd5835008b988d20d04d2badffc"),
+            "bc36b1cb7ecce5d350cbce2c2d12bbd07ce00cd5835008b988d20d04d2badffc",
             [
                 "d1179048aaea62dd769188220db9654837aadfd01cd9ceafee30d57b75fd4459",
                 "73d33daa4ef6bb7b3622bc69482cdd8353d9ff7ab14e249bd1324e1d568dbbbf",
@@ -138,7 +143,7 @@ fn replacing_a_pps_keeps_the_refresh_picture_dpb_owner() {
         (
             SWITCH_WPP,
             [1, 4, 1],
-            Some("2ed8da66bd4b6f657c9fe6c1d020808ab9b72c1c54daff6c2d2f68f080907adf"),
+            "2ed8da66bd4b6f657c9fe6c1d020808ab9b72c1c54daff6c2d2f68f080907adf",
             [
                 "512b89795760053c61155b622bee5e762815e4b4f3f90a5e27a83a1c383f64be",
                 "7dc07d72d378d7bb26fe691f8c9ce609e701508bc6d7201c7e13fe11ca47a4d2",
@@ -158,17 +163,81 @@ fn replacing_a_pps_keeps_the_refresh_picture_dpb_owner() {
             assert_eq!(rect.width_in_tiles * rect.height_in_tiles, tiles[i]);
             assert_eq!(native_sha256(&pictures[i]), hashes[i]);
         }
-        if let Some(trace) = trace {
-            assert_eq!(trace_digest(&pictures[1..], true), trace);
-        } else {
-            // No SPS tool required a walker and the IDR used one tile.
-            // Requesting a map cannot switch the DPB at the next PPS.
-            assert_eq!(
-                pictures[1].block_map(),
-                Err(BlockMapError::Unsupported("tile or slice partitions"))
-            );
-        }
+        assert_eq!(trace_digest(&pictures[1..], true), trace);
         replay_last_with_map(&frames, &pictures);
+    }
+}
+
+#[test]
+fn an_unpartitioned_pps_can_be_replaced_before_the_first_tile_split() {
+    // Same IDR and PPS id as SWITCH_IN. Use the VTM no-partition
+    // SPS/PPS and replace that PPS again before the last picture.
+    let switched = [
+        &UNPARTITIONED[..133],
+        &SWITCH_IN[135..437],
+        &UNPARTITIONED[114..133],
+        &SWITCH_IN[458..],
+    ]
+    .concat();
+    let frames = assemble(&switched);
+    assert!(frames[0].config().picture().grid.is_none());
+    let grid = frames[1].config().picture().grid.as_ref().unwrap();
+    let [rect] = grid.rectangular_slices() else {
+        panic!("expected one rectangular slice")
+    };
+    assert_eq!((rect.width_in_tiles, rect.height_in_tiles), (2, 2));
+    assert!(frames[2].config().picture().grid.is_none());
+
+    let control = alongside(UNPARTITIONED, BUDGET);
+    let pictures = alongside(&switched, BUDGET);
+    assert_eq!(pictures.len(), 3);
+    for (a, b) in control.iter().zip(&pictures) {
+        // Both VTM runs reconstruct the same planes through POC 2.
+        assert_eq!(native_sha256(a), native_sha256(b));
+    }
+    assert_eq!(
+        trace_digest(&control[1..], true),
+        "966677ccb70a27b7ab4b25eea92083e612a401db9bd9824cfefe3b1d5e30cec2"
+    );
+    assert_eq!(
+        trace_digest(&pictures[1..], true),
+        "17c9424bceace3559bb7d113449ecd65d498e4f56a4e70f50757c9e7b59ef93b"
+    );
+    replay_last_with_map(&frames, &pictures);
+    check_inter_tile_tail(&switched, 434, 1, [3, 8, 0]);
+    // No entry points and no PPS switch. The middle DPH still matches
+    // after the final CABAC alignment zero is damaged.
+    check_inter_tile_tail(UNPARTITIONED, 407, 1, [0, 0, 2]);
+}
+
+#[test]
+fn a_single_entropy_subset_accepts_only_complete_zero_words_after_alignment() {
+    // VTM accepts two escaped rbsp_cabac_zero_word values at POC 1
+    // and rejects a second stop bit after the aligned slice.
+    let insert = |padding: &[u8]| [&UNPARTITIONED[..408], padding, &UNPARTITIONED[408..]].concat();
+    let padded = insert(&[0, 0, 3, 0, 0, 3]);
+    let pictures = alongside(&padded, BUDGET);
+    for (a, b) in alongside(UNPARTITIONED, BUDGET).iter().zip(&pictures) {
+        same_picture(a, b);
+        assert_eq!(a.block_map(), b.block_map());
+    }
+    let broken = assemble(&insert(&[0x80]));
+    for mut decoder in [Decoder::default(), Decoder::with_block_maps(BUDGET)] {
+        decoder
+            .decode_without_block_map(&broken[0])
+            .unwrap()
+            .unwrap();
+        let Err(DecodeError::Backend(error)) = decoder.decode(&broken[1]) else {
+            panic!("expected a trailing byte error");
+        };
+        assert!(matches!(
+            error.source().unwrap().downcast_ref::<DecodeError>(),
+            Some(DecodeError::InconsistentPicture)
+        ));
+        assert!(matches!(
+            decoder.decode(&broken[2]),
+            Err(DecodeError::MissingReference)
+        ));
     }
 }
 
@@ -221,5 +290,6 @@ fn an_invalid_tile_tail_cannot_supply_a_reference() {
     // VTM rejects each modified byte in BinDecoder::finish.
     check_inter_tile_tail(TILE_IMPLICIT_P, 435, 1, [3, 8, 0]);
     check_inter_tile_tail(WPP_B, 1443, 1, [5, 58, 0]);
+    check_inter_tile_tail(SWITCH_IN, 436, 1, [3, 8, 0]);
     check_inter_tile_tail(SWITCH_WPP, 454, 1, [5, 11, 0]);
 }

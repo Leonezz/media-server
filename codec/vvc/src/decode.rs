@@ -591,6 +591,11 @@ impl DecodePath {
             } else {
                 None
             };
+        let rpr = au
+            .config()
+            .sequence()
+            .prefix
+            .sps_ref_pic_resampling_enabled_flag;
         let path = if batch.reset {
             // An inactive §8.3.4 generated entry can become active later.
             // Keep the walker for the whole CLVS, including real pictures
@@ -608,14 +613,13 @@ impl DecodePath {
             });
             // StreamDecoder cannot change the reference window. Only
             // opt into the walker for a sequence it can safely retain.
-            let rpr = au
-                .config()
-                .sequence()
-                .prefix
-                .sps_ref_pic_resampling_enabled_flag;
             let leaves = rpr
                 || tiles.is_some()
                 || intra_row_sequence(au.config())
+                // §7.4.3.5 permits a later PPS to split either an
+                // implicit or an explicit tile without resetting the DPB.
+                // Keep the CABAC owner even for the initial single subset.
+                || (au.config().picture().tile_count() == 1 && native_row_layout(au.config()))
                 || parallel_sbtmvp(au.config())
                 || au.slices().len() > 1
                 || chroma_bdpcm(au.config())
@@ -666,6 +670,16 @@ impl DecodePath {
                         return Err(DecodeError::MissingReference);
                     }
                 }
+                // §§7.4.3.4 and 8.3.2. An active RPR constraint needs
+                // SPS permission. StreamDecoder cannot bind a change
+                // in dimensions or scaling window even if permitted.
+                if (!rpr || path == Self::Stream)
+                    && entry.scale.is_some_and(|scale| scale.constraints_active)
+                {
+                    return Err(DecodeError::Unsupported(
+                        "stream reference picture resampling",
+                    ));
+                }
                 if path != Self::Stream {
                     match check_walker_reference(entry, !au.config().is_independent_layer())? {
                         Prediction::Native => native = true,
@@ -689,14 +703,6 @@ impl DecodePath {
                             }
                         }
                     }
-                } else if entry.scale.is_some_and(|scale| scale.constraints_active) {
-                    // The assembler fixes the SPS (including subpicture count)
-                    // throughout a CLVS. An active same-layer RPR constraint
-                    // therefore means the coded dimensions or window changed.
-                    // StreamDecoder rejects both when binding a reference.
-                    return Err(DecodeError::Unsupported(
-                        "stream reference picture resampling",
-                    ));
                 }
             }
         }
