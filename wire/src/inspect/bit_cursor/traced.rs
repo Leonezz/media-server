@@ -337,18 +337,20 @@ impl<S: TracedBitSource> BitRead for InspectBitReader<S> {
 }
 
 impl<S: TracedBitSource + Clone> InspectBitReader<S> {
-    fn fold_entries<T, E, F>(
+    fn fold_entries<H, T, E, F>(
         &mut self,
         desc: &'static FieldDescriptor,
         indices: std::ops::Range<u32>,
         total: u32,
+        history: &mut H,
         out: &mut T,
         read: &F,
     ) -> Result<(), E>
     where
         E: fmt::Display,
+        H: Copy,
         T: Default,
-        F: Fn(&mut Self, u32, &mut T) -> Result<(), E>,
+        F: Fn(&mut Self, u32, &mut H, &mut T) -> Result<(), E>,
     {
         if indices.is_empty() {
             return Ok(());
@@ -374,19 +376,22 @@ impl<S: TracedBitSource + Clone> InspectBitReader<S> {
                 );
             }
         };
-        // One source checkpoint per folded range, including for fixed-size
-        // array readers. The usual success path visits each entry once.
+        // One checkpoint per folded range. Restore the decoding history
+        // alongside the source when narrowing a failure to a single row.
+        let mut checkpoint = *history;
         let mut probe = Self::new_silent(self.source.clone(), self.base_byte);
-        let failure = indices
-            .clone()
-            .find_map(|index| read(&mut probe, index, out).err().map(|e| (index, e)));
+        let failure = indices.clone().find_map(|index| {
+            read(&mut probe, index, history, out)
+                .err()
+                .map(|e| (index, e))
+        });
         if let Some((failed, _)) = &failure {
             let mut scratch = T::default();
             // Recover the precise position before the failing row, without
             // committing its speculative data or duplicate escape offsets.
             probe.source = self.source.clone();
             for index in indices.start..*failed {
-                read(&mut probe, index, &mut scratch)?;
+                read(&mut probe, index, &mut checkpoint, &mut scratch)?;
             }
         }
         self.source = probe.source;
@@ -394,7 +399,9 @@ impl<S: TracedBitSource + Clone> InspectBitReader<S> {
             .flush_escapes(self.base_byte, self.builder.ebsp_escapes_mut());
         if let Some((failed, error)) = failure {
             emit(self, failed);
-            let _ = self.run_scope(desc, Some(failed), |c| read(c, failed, &mut T::default()));
+            let _ = self.run_scope(desc, Some(failed), |c| {
+                read(c, failed, &mut checkpoint, &mut T::default())
+            });
             return Err(error);
         }
         emit(self, indices.end);
@@ -464,6 +471,15 @@ impl<S: TracedBitSource + Clone> BitCursor for InspectBitReader<S> {
             BitCoding::Unary,
             |v| SyntaxValue::UInt(u64::from(v)),
             |s| s.read_unary(max),
+        )
+    }
+
+    fn truncated_unary(&mut self, field: FieldSpec, max: u32) -> WireCodecResult<u32> {
+        self.trace_primitive(
+            field,
+            BitCoding::TruncatedUnary(max),
+            |v| SyntaxValue::UInt(u64::from(v)),
+            |s| s.read_truncated_unary(max),
         )
     }
 
@@ -633,25 +649,27 @@ impl<S: TracedBitSource + Clone> BitCursor for InspectBitReader<S> {
         self.run_scope(scope.scope_descriptor(), Some(index), f)
     }
 
-    fn table_rows<Sc, T, E, F>(
+    fn table_rows_with_state<Sc, H, T, E, F>(
         &mut self,
         scope: Sc,
         indices: std::ops::Range<u32>,
+        mut history: H,
         out: &mut T,
         read: F,
     ) -> Result<(), E>
     where
         Sc: ScopeTarget,
         E: fmt::Display,
+        H: Copy,
         T: Default,
-        F: Fn(&mut Self, u32, &mut T) -> Result<(), E>,
+        F: Fn(&mut Self, u32, &mut H, &mut T) -> Result<(), E>,
     {
         if indices.is_empty() {
             return Ok(());
         }
         let Some(options) = &self.options else {
             for index in indices {
-                read(self, index, out)?;
+                read(self, index, &mut history, out)?;
             }
             return Ok(());
         };
@@ -664,6 +682,7 @@ impl<S: TracedBitSource + Clone> BitCursor for InspectBitReader<S> {
             let mut probe = Self::new_silent(self.source.clone(), self.base_byte);
             let mut escapes = Vec::new();
             let mut scratch = T::default();
+            let mut probe_history = history;
             for index in indices.clone() {
                 probe
                     .source
@@ -676,7 +695,7 @@ impl<S: TracedBitSource + Clone> BitCursor for InspectBitReader<S> {
                 // inside a nested table. Keep its page and let the real parse
                 // report the failure with the preceding rows in context.
                 probe.truncated_end = None;
-                let row = read(&mut probe, index, &mut scratch);
+                let row = read(&mut probe, index, &mut probe_history, &mut scratch);
                 let end = match (&row, probe.truncated_end) {
                     (Err(_), Some(end)) => end,
                     _ => probe.current_pos(),
@@ -691,20 +710,27 @@ impl<S: TracedBitSource + Clone> BitCursor for InspectBitReader<S> {
         let end = indices.end;
         let Some(w) = window else {
             for index in indices {
-                self.run_scope(desc, Some(index), |c| read(c, index, out))?;
+                self.run_scope(desc, Some(index), |c| read(c, index, &mut history, out))?;
             }
             return Ok(());
         };
         if w.is_empty() {
-            return self.fold_entries(desc, indices, end, out, &read);
+            return self.fold_entries(desc, indices, end, &mut history, out, &read);
         }
         let visible = w.start as u32..w.end as u32;
-        self.fold_entries(desc, indices.start..visible.start, end, out, &read)?;
+        self.fold_entries(
+            desc,
+            indices.start..visible.start,
+            end,
+            &mut history,
+            out,
+            &read,
+        )?;
         let tail = visible.end..end;
         for index in visible {
-            self.run_scope(desc, Some(index), |c| read(c, index, out))?;
+            self.run_scope(desc, Some(index), |c| read(c, index, &mut history, out))?;
         }
-        self.fold_entries(desc, tail, end, out, &read)
+        self.fold_entries(desc, tail, end, &mut history, out, &read)
     }
 
     fn computed<F>(&mut self, spec: ComputedSpec, f: F)
