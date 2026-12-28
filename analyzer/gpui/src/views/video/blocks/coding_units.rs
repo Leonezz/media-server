@@ -5,7 +5,7 @@ use crate::widgets::inspector::value;
 use analyzer_core::ReferenceSource;
 use analyzer_playback::{
     CodingUnits,
-    model::{CodingMode, CodingUnit, SpatialMotion, SpatialTranslation},
+    model::{CodingMode, CodingUnit, SpatialMotion, SpatialSubblock, SpatialTranslation},
 };
 
 fn qp_color(qp: i8, depth: u8) -> Hsla {
@@ -72,7 +72,7 @@ fn translation(mv: SpatialTranslation) -> String {
     )
 }
 
-pub(in crate::views::video) fn inspect(cu: CodingUnit) -> gpui::Div {
+pub(in crate::views::video) fn inspect(cu: CodingUnit, cell: Option<SpatialSubblock>) -> gpui::Div {
     let mut panel = group()
         .child(heading(t!("pixel_unit")))
         .child(value("CU", rectangle(cu.rect)))
@@ -93,17 +93,24 @@ pub(in crate::views::video) fn inspect(cu: CodingUnit) -> gpui::Div {
     if let Some(mode) = cu.intra_mode {
         panel = panel.child(value("IntraPredModeY", mode.to_string()));
     }
-    match cu.motion {
-        SpatialMotion::NotInter => {}
-        SpatialMotion::Geometric => panel = panel.child(note(t!("video_cu_geometric"))),
-        SpatialMotion::Subblock => panel = panel.child(note(t!("video_cu_subblock"))),
-        SpatialMotion::Translational(vectors) => {
-            panel = panel.child(note(t!("video_cu_motion")));
-            for (list, mv) in vectors.into_iter().enumerate() {
-                if let Some(mv) = mv {
-                    panel = panel.child(value(format!("L{list}[{}]", mv.slot), translation(mv)));
-                }
-            }
+    let vectors = match cu.motion {
+        SpatialMotion::NotInter => return panel,
+        SpatialMotion::Geometric => return panel.child(note(t!("video_cu_geometric"))),
+        SpatialMotion::Subblock => {
+            let Some(cell) = cell else {
+                return panel.child(note(t!("video_cu_subblock")));
+            };
+            panel = panel.child(value(t!("video_cu_subblock_cell"), rectangle(cell.rect)));
+            cell.vectors
+        }
+        SpatialMotion::Translational(vectors) => vectors,
+    };
+    panel = panel.child(note(t!("video_cu_motion")));
+    for (list, mv) in vectors.into_iter().enumerate() {
+        if let Some(mv) = mv {
+            panel = panel.child(value(format!("L{list}[{}]", mv.slot), translation(mv)));
+        } else if cell.is_some() {
+            panel = panel.child(value(format!("L{list}"), t!("mv_unused")));
         }
     }
     panel

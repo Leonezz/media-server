@@ -31,8 +31,10 @@ pub enum Operation {
     /// Inspect captured coding units or AV2 luma blocks, optionally at one point.
     /// AV2 reports AVM base inter modes and identifies refinement in prediction.
     Blocks,
-    /// List native motion. VVC reports pre-DMVR vectors. AV2 reports reference
-    /// slots and measured vectors in eighths of a luma sample before scaling.
+    /// List native motion. VVC reports spatial vectors before reference resampling
+    /// and prediction refinement, one row per visible 4×4 cell for affine and
+    /// SbTMVP. AV2 reports reference slots and measured vectors in eighths of
+    /// a luma sample before scaling.
     Motion,
     /// Inspect indexed candidates or bounded, verified reference usage.
     Refs,

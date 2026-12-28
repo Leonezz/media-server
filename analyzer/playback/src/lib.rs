@@ -73,6 +73,9 @@ pub trait MotionGrid: Send + Sync {
 /// vector alone cannot prove final sample dependencies or pixel coverage.
 pub trait CodingUnits: Send + Sync {
     fn at(&self, x: u32, y: u32) -> Option<CodingUnit>;
+    /// The spatial field at a visible luma point. Only applies to a CU
+    /// marked Subblock. Absent evidence cannot establish an unused list.
+    fn subblock_at(&self, x: u32, y: u32) -> Option<model::SpatialSubblock>;
     /// Iterate visible leaves in decoding order, including partially cropped units.
     fn visible(&self) -> Box<dyn Iterator<Item = CodingUnit> + '_>;
 }

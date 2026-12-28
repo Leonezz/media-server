@@ -140,6 +140,28 @@ fn vvc_delayed_display_follows_the_producers_reference_without_a_decode() {
 }
 
 #[test]
+fn vvc_pinned_subblock_changes_lists_inside_the_same_cu() {
+    let data = include_bytes!("../../../../codec/vvc/tests/vtm-tmvp-sb-split.vvc");
+    let session = Inputs::from_bytes("split.vvc", data.as_slice().into(), None).unwrap();
+    let graph = session.presentation();
+    let source = graph.action(graph.pictures()[5].producer).unwrap().record;
+    let engine = selected(session, source);
+    let tab = engine.active_tab();
+    let picture = decode(&engine, analyzer_decode::playback());
+    let mut video = Video::default();
+    for (x, left, right) in [
+        (31, "L0 unused", "(-24,+0)/16"),
+        (32, "(-144,+0)/16", "(-16,+0)/16"),
+    ] {
+        video.locate(tab, Some(&picture), x, 0).unwrap();
+        let detail = draw(&mut video, &engine, Some(&picture), true, 96, 36);
+        for text in ["CU 64×64 at (0,0)", "Subblock · visible 4×4", left, right] {
+            assert!(detail.contains(text), "{detail}");
+        }
+    }
+}
+
+#[test]
 fn vvc_delayed_display_uses_the_producers_coding_unit_and_syntax() {
     let bytes = include_bytes!("../../../../codec/vvc/tests/vvenc-cu.vvc");
     let session = Inputs::from_bytes("vvenc-cu.vvc", bytes.as_slice().into(), None).unwrap();

@@ -5,7 +5,7 @@ use analyzer_core::{
 };
 use analyzer_playback::{
     BlockMap, ChannelView, DecodeState, DecodedVideoFrame, PictureHashCheck, VideoSelection,
-    model::{CodingUnit, SpatialMotion, SpatialTranslation},
+    model::{CodingUnit, SpatialMotion, SpatialSubblock, SpatialTranslation},
     regions::Displacement,
 };
 use image::{ExtendedColorType, ImageEncoder, codecs::png::PngEncoder};
@@ -196,24 +196,30 @@ pub(super) fn run(
             }
             let map = blocks.for_component(component);
             if let Some(units) = map.coding_units() {
-                let mut non_uniform = false;
-                let project = |cu: CodingUnit| {
-                    non_uniform |= matches!(
-                        cu.motion,
-                        SpatialMotion::Subblock | SpatialMotion::Geometric
-                    );
-                    coding_unit(cu)
+                let motion = q.operation == Operation::Motion;
+                let mut geometric = false;
+                let mut missing = false;
+                let project = |(cu, point): (CodingUnit, Option<(u32, u32)>)| {
+                    let cell = point.and_then(|(x, y)| units.subblock_at(x, y));
+                    geometric |= cu.motion == SpatialMotion::Geometric;
+                    missing |= cu.motion == SpatialMotion::Subblock && cell.is_none();
+                    coding_unit(cu, cell)
                 };
                 report.data = if let Some((x, y)) = q.xy {
                     let cu = units
                         .at(x, y)
                         .ok_or(ProbeError::Unavailable("no coding unit at this location"))?;
-                    q.page.collect_with([cu], project)
+                    q.page.collect_with([(cu, q.xy)], project)
                 } else {
-                    q.page.collect_with(units.visible(), project)
+                    let crop = map.picture_geometry().crop;
+                    let rows = units.visible().flat_map(|cu| coding_rows(cu, crop, motion));
+                    q.page.collect_with(rows, project)
                 };
-                if q.operation == Operation::Motion && non_uniform {
+                if motion && geometric {
                     report.partial(json!({"code":"non_uniform_spatial_motion"}));
+                }
+                if motion && missing {
+                    report.partial(json!({"code":"unverified_subblock_motion"}));
                 }
             } else if let Some(leaves) = map.av2_blocks() {
                 super::av2::rows(leaves, q, &mut report)?;
@@ -243,20 +249,58 @@ fn spatial(mv: SpatialTranslation) -> Value {
     row
 }
 
-pub(super) fn coding_unit(cu: CodingUnit) -> Value {
+// Only the motion listing expands a subblock CU. Skip cropped cells before
+// paginating, and defer vector lookup and JSON construction to this page.
+fn coding_rows(
+    cu: CodingUnit,
+    crop: BlockRect,
+    motion: bool,
+) -> impl Iterator<Item = (CodingUnit, Option<(u32, u32)>)> {
+    let r = cu.coded_rect;
+    let side = SpatialSubblock::SIDE;
+    let expand = motion && cu.motion == SpatialMotion::Subblock;
+    let columns = r.width / side;
+    let count = if expand {
+        columns * (r.height / side)
+    } else {
+        1
+    };
+    (0..count).filter_map(move |i| {
+        if !expand {
+            return Some((cu, None));
+        }
+        let x = r.x + (i % columns) * side;
+        let y = r.y + (i / columns) * side;
+        (x + side > crop.x
+            && x < crop.x + crop.width
+            && y + side > crop.y
+            && y < crop.y + crop.height)
+            .then_some((
+                cu,
+                Some((x.saturating_sub(crop.x), y.saturating_sub(crop.y))),
+            ))
+    })
+}
+
+pub(super) fn coding_unit(cu: CodingUnit, cell: Option<SpatialSubblock>) -> Value {
     let (kind, vectors) = match cu.motion {
         SpatialMotion::NotInter => ("not_inter", [None; 2]),
         SpatialMotion::Translational(vectors) => ("translational", vectors),
         SpatialMotion::Geometric => ("geometric", [None; 2]),
-        SpatialMotion::Subblock => ("subblock", [None; 2]),
+        SpatialMotion::Subblock => ("subblock", cell.map_or([None; 2], |c| c.vectors)),
     };
-    json!({"rect":cu.rect,"unit":cu.rect,"coded_rect":cu.coded_rect,
+    let mut row = json!({"rect":cu.rect,"unit":cu.rect,"coded_rect":cu.coded_rect,
         "grid":cu.ctu,"address":cu.ctu_address,"unit_id":cu.unit_id,"slice":cu.slice_index,
         "mode":cu.mode.label(),"qp_y":cu.qp_y,"slice_qp_y":cu.slice_qp_y,
         "skip":cu.skip,"merge":cu.merge,"intra_mode":cu.intra_mode,
         "qt_depth":cu.qt_depth,"mtt_depth":cu.mtt_depth,
         "motion":kind,"motion_stage":"spatial_pre_dmvr",
-        "l0":vectors[0].map(spatial),"l1":vectors[1].map(spatial)})
+        "l0":vectors[0].map(spatial),"l1":vectors[1].map(spatial)});
+    if let Some(cell) = cell {
+        row["motion_rect"] = json!(cell.rect);
+        row["motion_coded_rect"] = json!(cell.coded_rect);
+    }
+    row
 }
 
 fn motion(v: Option<MotionVector>) -> Value {

@@ -792,15 +792,36 @@ mod tests {
     }
 
     #[test]
-    fn vvc_unavailable_maps_and_subblocks_do_not_prove_zero_usage() {
+    fn vvc_subblock_use_matches_the_original_slice_and_each_luma_list() {
+        let s = stream(
+            include_bytes!("../../../codec/vvc/tests/vtm-tmvp-sb-split.vvc"),
+            analyzer_inputs::formats::VVC_ANNEX_B,
+        );
+        let graph = s.presentation();
+        let producer = |i: usize| graph.action(graph.pictures()[i].producer).unwrap().record;
+        let upper = producer(5);
+        let scan = scan_references(analyzer_decode::playback(), &s, upper, None, || false);
+        assert_eq!(scan.frame(upper).unwrap().status, ScanStatus::Verified);
+        // VTM 24.0 MotionBufLX, upper POC 2. The 64×64 PU has 128
+        // L1-only and 128 bi-predicted cells. The remaining 32×64 and
+        // 96×32 regions are L1-only and L0-only respectively.
+        for (i, cells) in [(1, 320), (4, 384)] {
+            let target = producer(i);
+            let edge = scan.edge(upper, target).unwrap();
+            let coverage = edge.coverage.unwrap();
+            assert_eq!((coverage.used_cells, coverage.total_cells), (cells, 576));
+            assert_eq!((coverage.used, coverage.total), (cells * 16, 96 * 96));
+            assert!(scan.users(target).contains(&upper));
+        }
+        assert!(!scan.users(producer(3)).contains(&upper));
+    }
+
+    #[test]
+    fn vvc_unavailable_maps_do_not_prove_zero_usage() {
         for (data, i) in [
             (
                 include_bytes!("../../../codec/vvc/tests/vvenc-wpp.vvc").as_slice(),
                 0,
-            ),
-            (
-                include_bytes!("../../../codec/vvc/tests/vtm-sbtmvp-a1.vvc").as_slice(),
-                2,
             ),
             (
                 include_bytes!("../../../codec/vvc/tests/vtm-gdr-p.vvc").as_slice(),

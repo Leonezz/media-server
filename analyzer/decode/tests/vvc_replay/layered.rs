@@ -287,17 +287,32 @@ fn mixed_subblock_replay_preserves_the_cu_and_its_verified_pixels() {
             55 | 59 | 65 => ((0, 0), (64, 64)),
             _ => continue,
         };
-        let cu = image
-            .blocks
-            .as_ref()
-            .unwrap()
-            .coding_units()
-            .unwrap()
+        let units = image.blocks.as_ref().unwrap().coding_units().unwrap();
+        let cu = units
             .visible()
             .find(|cu| (cu.coded_rect.x, cu.coded_rect.y) == pos)
             .unwrap();
         assert_eq!((cu.coded_rect.width, cu.coded_rect.height), size);
         assert_eq!(cu.motion, SpatialMotion::Subblock);
+        let cell = units.subblock_at(pos.0, pos.1).unwrap();
+        assert_eq!(cell.unit_id, cu.unit_id);
+        assert_eq!((cell.coded_rect.x, cell.coded_rect.y), pos);
+        if i == 65 {
+            // The selected slots belong to the current CVS, including
+            // the hidden inter-layer picture with the same POC.
+            let frames = assemblies(&s).unwrap().frames();
+            let source = |i: usize| Some(ReferenceSource::Coded(frames[i].record));
+            let at = |x| {
+                units
+                    .subblock_at(x, 0)
+                    .unwrap()
+                    .vectors
+                    .map(|mv| mv.map(|v| v.source))
+            };
+            assert_eq!(at(31), [None, source(64)]);
+            assert_eq!(at(32), [source(61), source(64)]);
+            assert!(units.subblock_at(96, 0).is_none());
+        }
         if i >= 23 {
             assert_eq!((cu.skip, cu.merge), (i == 45, true));
         }

@@ -39,9 +39,33 @@ pub struct SpatialTranslation {
 pub enum SpatialMotion {
     NotInter,
     Translational([Option<SpatialTranslation>; 2]),
-    /// The CU cannot be represented by a single vector for each list.
+    /// Affine or SbTMVP. Query the 4×4 field even when the values coincide.
     Subblock,
     Geometric,
+}
+
+/// One coded 4×4 luma cell of a subblock CU, clipped for display. MvLX is
+/// the spatial field, before sample refinement. A missing list is unused.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct SpatialSubblock {
+    pub rect: BlockRect,
+    pub coded_rect: BlockRect,
+    pub unit_id: analyzer_core::SubUnitId,
+    pub vectors: [Option<SpatialTranslation>; 2],
+}
+
+impl SpatialSubblock {
+    /// H.266 §8.5.5 spatial grid, in coded luma samples.
+    pub const SIDE: u32 = 4;
+
+    pub fn coded_rect_at(x: u32, y: u32) -> BlockRect {
+        BlockRect {
+            x: x / Self::SIDE * Self::SIDE,
+            y: y / Self::SIDE * Self::SIDE,
+            width: Self::SIDE,
+            height: Self::SIDE,
+        }
+    }
 }
 
 /// One decoded luma leaf. The visible CU and CTU are clipped to the crop.

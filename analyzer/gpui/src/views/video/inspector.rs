@@ -531,8 +531,10 @@ impl StageContributor for BlockEvidenceContributor {
         } else if map.motion_grid().is_some() {
             content = content.child(group().child(note(t!("inspector_incomplete"))));
         }
-        if let Some(cu) = map.coding_units().and_then(|units| units.at(x, y)) {
-            content = content.child(blocks::coding_units::inspect(cu));
+        if let Some(units) = map.coding_units()
+            && let Some(cu) = units.at(x, y)
+        {
+            content = content.child(blocks::coding_units::inspect(cu, units.subblock_at(x, y)));
         }
         if let Some(region) = map.region_at(x, y)
             && (map.motion_grid().is_none() || map.regions().is_some())

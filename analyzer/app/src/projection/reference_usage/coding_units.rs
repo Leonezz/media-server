@@ -2,7 +2,7 @@
 //! spatial vector cannot identify the final sample footprint after refinement.
 use analyzer_playback::{
     DecodedVideoFrame,
-    model::{CodingMode, CodingUnit, SpatialMotion},
+    model::{BlockRect, CodingMode, CodingUnit, SpatialMotion, SpatialSubblock},
 };
 
 use super::{PictureGeometry, PictureReferences, ReferenceSource, ReferenceUsage};
@@ -21,45 +21,57 @@ impl ReferenceUsage {
             return None;
         }
         let units = map.coding_units()?;
-        measure(picture, geometry, |x, y| units.at(x, y), cancelled)
+        measure(
+            picture,
+            geometry,
+            |x, y| units.at(x, y),
+            |x, y| units.subblock_at(x, y),
+            cancelled,
+        )
     }
 }
 
-fn selected(picture: &PictureReferences, cu: CodingUnit) -> Option<[Option<usize>; 2]> {
+fn selected(
+    picture: &PictureReferences,
+    cu: CodingUnit,
+    subblock: impl FnOnce() -> Option<SpatialSubblock>,
+) -> Option<[Option<usize>; 2]> {
     let slice = picture.slices.get(cu.slice_index)?;
     if cu.unit_id != slice.sub_unit_id {
         return None;
     }
-    match (cu.mode, cu.motion) {
+    let motion = match (cu.mode, cu.motion) {
         (CodingMode::Intra | CodingMode::Ibc | CodingMode::Palette, SpatialMotion::NotInter) => {
-            Some([None; 2])
+            return Some([None; 2]);
         }
-        (CodingMode::Inter, SpatialMotion::Translational(motion)) if motion != [None; 2] => {
-            let mut slots = [None; 2];
-            for (list, vector) in motion.into_iter().enumerate() {
-                let Some(mv) = vector else { continue };
-                let slot = usize::from(mv.slot);
-                // The decoder checked the actual POC when binding this CU.
-                // A generated picture has no physical edge to publish.
-                if !matches!(mv.source, ReferenceSource::Coded(_))
-                    || slice.source(list, slot)? != mv.source
-                {
-                    return None;
-                }
-                slots[list] = Some(slot);
-            }
-            Some(slots)
+        (CodingMode::Inter, SpatialMotion::Translational(motion)) => motion,
+        (CodingMode::Inter, SpatialMotion::Subblock) => {
+            let cell = subblock()?;
+            (cell.unit_id == cu.unit_id).then_some(cell.vectors)?
         }
-        // A single list choice cannot be inferred for geometric or subblock
-        // prediction from the current coding-unit map.
-        _ => None,
+        // A geometric partition cannot be reduced to a single list choice.
+        _ => return None,
+    };
+    let mut slots = [None; 2];
+    for (list, vector) in motion.into_iter().enumerate() {
+        let Some(mv) = vector else { continue };
+        let slot = usize::from(mv.slot);
+        // The decoder checked the actual POC when binding this CU.
+        // A generated picture has no physical edge to publish.
+        if !matches!(mv.source, ReferenceSource::Coded(_)) || slice.source(list, slot)? != mv.source
+        {
+            return None;
+        }
+        slots[list] = Some(slot);
     }
+    (slots != [None; 2]).then_some(slots)
 }
 
 fn measure(
     picture: &PictureReferences,
     geometry: PictureGeometry,
     mut probe: impl FnMut(u32, u32) -> Option<CodingUnit>,
+    mut subblock: impl FnMut(u32, u32) -> Option<SpatialSubblock>,
     cancelled: impl Fn() -> bool,
 ) -> Option<ReferenceUsage> {
     let crop = geometry.crop;
@@ -75,7 +87,7 @@ fn measure(
     let mut usage = ReferenceUsage::for_picture(picture);
     // The minimum luma CU side is 4 (§7.4.3.4). Visit each coded cell once
     // even when the crop cuts through both the first and the last column.
-    const CELL: u32 = 4;
+    const CELL: u32 = SpatialSubblock::SIDE;
     let mut y = 0;
     while y < crop.height {
         if cancelled() {
@@ -96,7 +108,17 @@ fn measure(
             }
             usage.observe(
                 cu.slice_index,
-                selected(picture, cu)?,
+                selected(picture, cu, || {
+                    let cell = subblock(x, y)?;
+                    let rect = BlockRect {
+                        x,
+                        y,
+                        width,
+                        height,
+                    };
+                    let coded = SpatialSubblock::coded_rect_at(crop.x + x, crop.y + y);
+                    (cell.rect == rect && cell.coded_rect == coded).then_some(cell)
+                })?,
                 u64::from(width * height),
             )?;
             x += width;
@@ -110,7 +132,7 @@ fn measure(
 mod tests {
     use super::*;
     use crate::projection::reference_usage::tests::picture;
-    use analyzer_core::{FrameId, GeneratedReference, SubUnitId, model::BlockRect};
+    use analyzer_core::{FrameId, GeneratedReference, SubUnitId};
     use analyzer_playback::model::SpatialTranslation;
 
     const GEOMETRY: PictureGeometry = PictureGeometry {
@@ -183,7 +205,7 @@ mod tests {
 
     #[test]
     fn vvc_cropped_biprediction_counts_each_slot_and_the_union_per_target() {
-        let used = measure(&two_slices(), GEOMETRY, cu, || false).unwrap();
+        let used = measure(&two_slices(), GEOMETRY, cu, |_, _| None, || false).unwrap();
         let first = used.slot(0, 0, 1).unwrap();
         assert_eq!(
             (first.used, first.total, first.used_cells, first.total_cells),
@@ -203,6 +225,80 @@ mod tests {
                 ),
                 (samples, 42, 4, 6)
             );
+        }
+    }
+
+    #[test]
+    fn vvc_subblock_cells_use_the_exact_visible_area_or_invalidate_the_measurement() {
+        let mut refs = picture();
+        refs.slices[0].generated = Box::new([GeneratedReference {
+            list: 0,
+            slot: 0,
+            poc: 1,
+        }]);
+        let probe = |x, y| {
+            if x == 6 {
+                return cu(x, y);
+            }
+            let mut leaf = cu(0, y)?;
+            leaf.motion = SpatialMotion::Subblock;
+            leaf.rect.width = 6;
+            leaf.coded_rect.width = 8;
+            Some(leaf)
+        };
+        let cell = |x, y| {
+            let source = cu(if x == 0 { 0 } else { 6 }, y)?;
+            let SpatialMotion::Translational(mut vectors) = source.motion else {
+                return None;
+            };
+            if x == 0 && y == 2 {
+                vectors[0] = None;
+            }
+            Some(SpatialSubblock {
+                rect: BlockRect {
+                    x,
+                    y,
+                    width: if x == 0 { 2 } else { 4 },
+                    height: if y == 0 { 2 } else { 4 },
+                },
+                coded_rect: SpatialSubblock::coded_rect_at(x + 2, y + 2),
+                unit_id: source.unit_id,
+                vectors,
+            })
+        };
+        let measured = measure(&refs, GEOMETRY, probe, cell, || false).unwrap();
+        let corner = measured.slot(0, 0, 1).unwrap();
+        assert_eq!((corner.used, corner.total, corner.used_cells), (4, 42, 1));
+        assert_eq!(measured.slot(0, 1, 0).unwrap().used, 12);
+        assert_eq!(measured.target(FrameId(2)).unwrap().used, 42);
+        assert_eq!(measured.target(FrameId(3)).unwrap().used, 30);
+        let last = cell(2, 2).unwrap();
+        let mut generated = last;
+        let mv = generated.vectors[0].as_mut().unwrap();
+        mv.slot = 0;
+        mv.source = ReferenceSource::Generated { poc: 1 };
+        for bad in [
+            None,
+            Some(generated),
+            Some(SpatialSubblock {
+                vectors: [None; 2],
+                ..last
+            }),
+            Some(SpatialSubblock {
+                unit_id: SubUnitId(2),
+                ..last
+            }),
+            Some(SpatialSubblock {
+                rect: last.coded_rect,
+                ..last
+            }),
+            Some(SpatialSubblock {
+                coded_rect: last.rect,
+                ..last
+            }),
+        ] {
+            let damaged = |x, y| if (x, y) == (2, 2) { bad } else { cell(x, y) };
+            assert!(measure(&refs, GEOMETRY, probe, damaged, || false).is_none());
         }
     }
 
@@ -259,7 +355,7 @@ mod tests {
             }),
         ] {
             let probe = |x, y| if (x, y) == (6, 2) { bad } else { cu(x, y) };
-            assert!(measure(&refs, GEOMETRY, probe, || false).is_none());
+            assert!(measure(&refs, GEOMETRY, probe, |_, _| None, || false).is_none());
         }
         let stop = std::cell::Cell::new(false);
         assert!(
@@ -270,6 +366,7 @@ mod tests {
                     stop.set(x == 6);
                     cu(x, y)
                 },
+                |_, _| None,
                 || stop.get()
             )
             .is_none()

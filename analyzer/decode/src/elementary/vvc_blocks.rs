@@ -4,7 +4,8 @@ use analyzer_core::{AnalysisSession, FrameId, ReferenceSource, SliceReferences};
 use analyzer_playback::{
     BlockError, BlockMap, BlockProbe, CodingRegion, CodingUnits,
     model::{
-        BlockRect, CodingMode, CodingUnit, PictureGeometry, SpatialMotion, SpatialTranslation,
+        BlockRect, CodingMode, CodingUnit, PictureGeometry, SpatialMotion, SpatialSubblock,
+        SpatialTranslation,
     },
 };
 use codec_vvc::{
@@ -89,7 +90,7 @@ impl Observation {
                 .slices
                 .get(cu.slice_index)
                 .ok_or(BlockMapError::Inconsistent)?;
-            if let InterMotion::Translational(motion) = cu.motion {
+            let verify = |motion: [Option<vvc::Translation>; 2]| {
                 for (list, vector) in motion.into_iter().enumerate() {
                     let Some(mv) = vector else { continue };
                     let source = slice.source(list, usize::from(mv.ref_idx));
@@ -114,12 +115,44 @@ impl Observation {
                         return Err(BlockMapError::Inconsistent);
                     }
                 }
+                Ok(())
+            };
+            match cu.motion {
+                InterMotion::Translational(motion) => verify(motion)?,
+                InterMotion::Subblock => {
+                    let r = cu.rect;
+                    for y in (r.y..r.y + r.height).step_by(SpatialSubblock::SIDE as usize) {
+                        for x in (r.x..r.x + r.width).step_by(SpatialSubblock::SIDE as usize) {
+                            verify(map.subblock_at(x, y).ok_or(BlockMapError::Inconsistent)?)?;
+                        }
+                    }
+                }
+                InterMotion::NotInter | InterMotion::Geometric => {}
             }
         }
         Ok(Self {
             map: map.clone(),
             slices: refs.slices.clone().into_boxed_slice(),
         })
+    }
+
+    fn vectors(
+        slice: &SliceReferences,
+        motion: [Option<vvc::Translation>; 2],
+    ) -> Option<[Option<SpatialTranslation>; 2]> {
+        let mut result = [None; 2];
+        for (list, vector) in motion.into_iter().enumerate() {
+            if let Some(mv) = vector {
+                result[list] = Some(SpatialTranslation {
+                    slot: mv.ref_idx,
+                    source: slice.source(list, usize::from(mv.ref_idx))?,
+                    poc: mv.reference.poc()?,
+                    dx_16: mv.dx_16,
+                    dy_16: mv.dy_16,
+                });
+            }
+        }
+        Some(result)
     }
 
     fn project(&self, cu: &vvc::CodingUnit) -> Option<CodingUnit> {
@@ -133,19 +166,7 @@ impl Observation {
             InterMotion::Subblock => SpatialMotion::Subblock,
             InterMotion::Geometric => SpatialMotion::Geometric,
             InterMotion::Translational(vectors) => {
-                let mut result = [None; 2];
-                for (list, vector) in vectors.into_iter().enumerate() {
-                    if let Some(mv) = vector {
-                        result[list] = Some(SpatialTranslation {
-                            slot: mv.ref_idx,
-                            source: slice.source(list, usize::from(mv.ref_idx))?,
-                            poc: mv.reference.poc()?,
-                            dx_16: mv.dx_16,
-                            dy_16: mv.dy_16,
-                        });
-                    }
-                }
-                SpatialMotion::Translational(result)
+                SpatialMotion::Translational(Self::vectors(slice, vectors)?)
             }
         };
         Some(CodingUnit {
@@ -180,6 +201,23 @@ impl CodingUnits for Observation {
             return None;
         }
         self.project(self.map.at(x + crop.x, y + crop.y)?)
+    }
+
+    fn subblock_at(&self, x: u32, y: u32) -> Option<SpatialSubblock> {
+        let crop = area(self.map.crop);
+        if x >= crop.width || y >= crop.height {
+            return None;
+        }
+        let (x, y) = (x + crop.x, y + crop.y);
+        let motion = self.map.subblock_at(x, y)?;
+        let slice = self.slices.get(self.map.at(x, y)?.slice_index)?;
+        let coded_rect = SpatialSubblock::coded_rect_at(x, y);
+        Some(SpatialSubblock {
+            rect: visible(coded_rect, crop)?,
+            coded_rect,
+            unit_id: slice.sub_unit_id,
+            vectors: Self::vectors(slice, motion)?,
+        })
     }
 
     fn visible(&self) -> Box<dyn Iterator<Item = CodingUnit> + '_> {

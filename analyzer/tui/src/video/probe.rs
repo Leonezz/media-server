@@ -6,7 +6,7 @@ use analyzer_app::SessionState;
 use analyzer_core::{SubUnitId, model::PredictionCell};
 use analyzer_playback::{
     DecodeState, DecodedVideoFrame,
-    model::{Av2Block, Av2BlockReference, BlockRect, CodingUnit, SpatialMotion},
+    model::{Av2Block, Av2BlockReference, BlockRect, CodingUnit, SpatialMotion, SpatialSubblock},
     prediction::{TracePoint, UnitOrigin},
     reconstruction::Component,
     regions::{EvidenceError, RegionDetails, SampleEvidence},
@@ -154,7 +154,7 @@ impl Probe {
         self.cell = map.prediction_at(x, y);
         if let Some(units) = map.coding_units() {
             if let Some(cu) = units.at(x, y) {
-                self.coding_unit(cu);
+                self.coding_unit(cu, units.subblock_at(x, y));
             }
             return;
         }
@@ -246,7 +246,7 @@ impl Probe {
             .push(Line::from(format!("Superblock {}", rect(block.superblock))));
     }
 
-    fn coding_unit(&mut self, cu: CodingUnit) {
+    fn coding_unit(&mut self, cu: CodingUnit, cell: Option<SpatialSubblock>) {
         let rect = cu.rect;
         self.lines.push(Line::from(format!(
             "CTU #{} · {} · QP {} · slice QP {}",
@@ -267,25 +267,45 @@ impl Probe {
             self.lines
                 .push(Line::from(format!("Skip {} · merge {}", cu.skip, cu.merge)));
         }
-        match cu.motion {
-            SpatialMotion::NotInter => {}
-            SpatialMotion::Translational(vectors) => {
-                for (list, vector) in vectors.into_iter().enumerate() {
-                    if let Some(mv) = vector {
-                        self.lines.push(Line::from(format!(
-                            "L{list}[{}] {} · pre-DMVR ({:+},{:+})/16",
-                            mv.slot, mv.source, mv.dx_16, mv.dy_16
-                        )));
-                    }
-                }
+        let vectors = match cu.motion {
+            SpatialMotion::NotInter => return,
+            SpatialMotion::Translational(vectors) => vectors,
+            SpatialMotion::Geometric => {
+                self.lines.push(Line::styled(
+                    "Geometric partitions · no single CU vector",
+                    DIM,
+                ));
+                return;
             }
-            SpatialMotion::Geometric => self.lines.push(Line::styled(
-                "Geometric partitions · no single CU vector",
-                DIM,
-            )),
-            SpatialMotion::Subblock => self
-                .lines
-                .push(Line::styled("Subblock motion · no single CU vector", DIM)),
+            SpatialMotion::Subblock => {
+                let Some(cell) = cell else {
+                    self.lines
+                        .push(Line::styled("Unverified 4×4 spatial motion", WARNING));
+                    return;
+                };
+                let r = cell.rect;
+                self.lines.push(Line::from(format!(
+                    "Subblock · visible {}×{} at ({},{})",
+                    r.width, r.height, r.x, r.y
+                )));
+                cell.vectors
+            }
+        };
+        for (list, vector) in vectors.into_iter().enumerate() {
+            if let Some(mv) = vector {
+                let stage = if cell.is_some() {
+                    "spatial MvLX"
+                } else {
+                    "pre-DMVR"
+                };
+                self.lines.push(Line::from(format!(
+                    "L{list}[{}] {} · {stage} ({:+},{:+})/16",
+                    mv.slot, mv.source, mv.dx_16, mv.dy_16
+                )));
+            } else if cell.is_some() {
+                self.lines
+                    .push(Line::styled(format!("L{list} unused"), DIM));
+            }
         }
     }
 }

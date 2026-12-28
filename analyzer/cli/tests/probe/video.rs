@@ -693,6 +693,119 @@ fn vvc_leaf_units_are_paged_and_spatial_motion_precedes_dmvr() {
 
 #[cfg(feature = "deep-analysis")]
 #[test]
+fn vvc_subblock_motion_pages_preserve_the_cu_and_both_selected_lists() {
+    let file = "../../codec/vvc/tests/vtm-tmvp-sb-split.vvc";
+    let page = report(&[
+        "video",
+        "motion",
+        file,
+        "--picture",
+        "5",
+        "--cursor",
+        "7",
+        "--limit",
+        "2",
+        "--require-complete",
+    ]);
+    assert_eq!(page["data"]["next_cursor"], 9);
+    let rows = page["data"]["rows"].as_array().unwrap();
+    // VTM 24.0 MotionBufLX. The first half is L1-only. The right half
+    // also selects L0 in this very same CU, and changes L1's displacement.
+    for (i, (point, x, dx)) in [("31,3", 28, -24), ("32,0", 32, -16)]
+        .into_iter()
+        .enumerate()
+    {
+        let row = &rows[i];
+        assert_eq!(row["motion"], "subblock");
+        assert_eq!(row["rect"], json!({"x":0,"y":0,"width":64,"height":64}));
+        assert_eq!(
+            row["motion_rect"],
+            json!({"x":x,"y":0,"width":4,"height":4})
+        );
+        assert_eq!(row["motion_coded_rect"], row["motion_rect"]);
+        assert_eq!(row["l1"]["poc"], 2);
+        assert_eq!(row["l1"]["slot"], 0);
+        assert_eq!(row["l1"]["delta"], json!([dx, 0]));
+        let pixel = report(&[
+            "video",
+            "pixel",
+            file,
+            "--picture",
+            "5",
+            "--xy",
+            point,
+            "--require-complete",
+        ]);
+        assert_eq!(&pixel["data"]["coding_unit"], row);
+    }
+    assert!(rows[0]["l0"].is_null());
+    assert_eq!(rows[1]["l0"]["poc"], 0);
+    assert_eq!(rows[1]["l0"]["slot"], 0);
+    assert_eq!(rows[1]["l0"]["delta"], json!([-144, 0]));
+    assert_eq!(rows[0]["l1"]["reference"], rows[1]["l1"]["reference"]);
+    assert_ne!(rows[1]["l0"]["reference"], rows[1]["l1"]["reference"]);
+    let blocks = report(&["video", "blocks", file, "--picture", "5"]);
+    let leaves = blocks["data"]["rows"].as_array().unwrap();
+    assert_eq!(leaves.len(), 4);
+    assert_eq!(leaves[0]["motion"], "subblock");
+    assert!(leaves[0].get("motion_rect").is_none());
+    assert!(leaves[0]["l0"].is_null() && leaves[0]["l1"].is_null());
+    let point = report(&["video", "blocks", file, "--picture", "5", "--xy", "32,0"]);
+    assert_eq!(point["data"]["rows"][0], rows[1]);
+    probe(
+        &["video", "trace", file, "--picture", "5", "--xy", "32,0"],
+        4,
+    );
+
+    let geo = json_status(
+        &[
+            "video",
+            "motion",
+            "../../codec/vvc/tests/vtm-row-geo-b.vvc",
+            "--picture",
+            "1",
+            "--xy",
+            "72,40",
+            "--require-complete",
+        ],
+        5,
+    );
+    let row = &geo["data"]["rows"][0];
+    assert_eq!(geo["diagnostics"][0]["code"], "non_uniform_spatial_motion");
+    assert_eq!(row["motion"], "geometric");
+    assert!(row["l0"].is_null() && row["l1"].is_null());
+    assert!(row.get("motion_rect").is_none());
+}
+
+#[cfg(feature = "deep-analysis")]
+#[test]
+fn vvc_subblock_slots_keep_their_non_raster_slices() {
+    // VTM 24.0 IndependentSliceIdx and MotionBufLX, POC 4. Both
+    // lists select the same source. Count its 828 cells once.
+    let file = "../../codec/vvc/tests/vtm-slice-grid.vvc";
+    for (xy, slice, unit) in [("104,12", 2, 29), ("80,80", 3, 30)] {
+        let point = report(&["video", "motion", file, "--picture", "4", "--xy", xy]);
+        let row = &point["data"]["rows"][0];
+        assert_eq!(row["slice"], slice);
+        assert_eq!(row["unit_id"], unit);
+        assert_eq!(row["motion"], "subblock");
+        for list in ["l0", "l1"] {
+            assert_eq!(row[list]["reference"], 21);
+            assert_eq!(row[list]["slot"], 0);
+            assert_eq!(row[list]["delta"], json!([32, 16]));
+        }
+    }
+    let measured = report(&["video", "refs", file, "--picture", "4", "--mode", "used"]);
+    let rows = measured["data"]["rows"].as_array().unwrap();
+    assert_eq!(rows.len(), 3);
+    for (target, area) in [(3, 64), (15, 960), (21, 13248)] {
+        let row = rows.iter().find(|r| r["reference"] == target).unwrap();
+        assert_eq!(row["coverage"]["used"], area);
+    }
+}
+
+#[cfg(feature = "deep-analysis")]
+#[test]
 fn vvc_used_references_follow_the_display_producer_and_visible_crop() {
     let file = "../../codec/vvc/tests/vvenc-cu.vvc";
     // VTM: POC 0 is the third reconstruction, predicting from POCs 3 and 1.
@@ -725,9 +838,30 @@ fn vvc_used_references_follow_the_display_producer_and_visible_crop() {
         assert_eq!(row["coverage"]["total"], 188 * 90);
         assert_eq!(row["coverage"]["total_cells"], 47 * 23);
     }
+    // VTM 24.0 MotionBufLX for POC 2. L0[1] and L1[0] resolve to the
+    // same picture. Coverage is a union of their selected luma cells.
+    let measured = report(&[
+        "video",
+        "refs",
+        "../../codec/vvc/tests/vtm-sbtmvp-a1.vvc",
+        "--picture",
+        "2",
+        "--mode",
+        "used",
+        "--require-complete",
+    ]);
+    let mut counts = measured["data"]["rows"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|row| row["coverage"]["used"].as_u64().unwrap())
+        .collect::<Vec<_>>();
+    counts.sort_unstable();
+    assert_eq!(counts, [1920, 2816]);
     for (file, picture) in [
         ("../../codec/vvc/tests/vvenc-wpp.vvc", "0"),
-        ("../../codec/vvc/tests/vtm-sbtmvp-a1.vvc", "2"),
+        ("../../codec/vvc/tests/vtm-gdr-p.vvc", "0"),
+        ("../../codec/vvc/tests/vtm-row-geo-b.vvc", "1"),
     ] {
         let partial = json_status(
             &[

@@ -68,7 +68,8 @@ pub(super) fn probe(
     };
     if let Some(units) = blocks.coding_units() {
         if let Some(cu) = units.at(point.0, point.1) {
-            report.data["coding_unit"] = super::decode::coding_unit(cu);
+            report.data["coding_unit"] =
+                super::decode::coding_unit(cu, units.subblock_at(point.0, point.1));
         }
         return Ok(());
     }
