@@ -1399,52 +1399,222 @@ fn wavefront_amvp_replaces_only_the_affected_reference_list() {
     );
 }
 
+const WPP_TMVP_MMVD: &[u8] = include_bytes!("../vtm-rpr-wpp-b-temporal-mmvd.vvc");
+
 #[test]
-fn unverified_wavefront_prediction_never_commits_to_the_dpb() {
-    for (stream, index, temporal, reason) in [
+fn wavefront_reorders_spatial_and_temporal_candidates_before_selection() {
+    // VTM 24.0, TMVPMode=2. POC 1 and POC 2 have matching scaling
+    // windows, while POC 0 is resampled. POC 1 supplies the motion field.
+    const IDR: &str = "fa2a0dda5e18d6e539d04edfc80b10969c6f5af1a21daf7f9b1c8e3bbacbfb7d";
+    let pictures = check_rows(
+        include_bytes!("../vtm-rpr-wpp-amvp-diff.vvc"),
+        &[18],
+        "6138de948bcb62885c116150a4429c79e132503fecc7ed7c129c8f7a882ac06a",
+        [
+            IDR,
+            "6caa42ac7d0410ce069b0be222d59d1d8aa1458c20e1ea5fe21e0b29ff99112a",
+            "db1394836e2be899be96be564bd506d27c189395f7d2dee4b14ebbe433f6353f",
+        ],
+    );
+    // The requested reference is L0[1]. Only B0 matches, so removing
+    // it promotes Col to slot 0. Its distance doubles from one to two.
+    assert_motion(&pictures[1], (64, 80), 0, 0, [0, -32]);
+    let p = &pictures[2];
+    assert_motion(p, (64, 63), 1, 0, [0, 160]);
+    assert_motion(p, (63, 63), 0, 1, [0, 0]);
+    assert!(!p.block_map().unwrap().at(0, 64).unwrap().merge);
+    assert_motion(p, (0, 64), 1, 0, [0, -64]);
+
+    let pictures = check_rows(
+        include_bytes!("../vtm-rpr-wpp-tmvp-col.vvc"),
+        &[1],
+        "cfa20b987215eaad4434bf4f8b28de70ec58804bfebd0bcce48a1d8c29a80237",
+        [
+            IDR,
+            "85dc5cfd17207d3a0ed74c468763b59f0b4fad51cc614567aaf4b168897d74b5",
+            "a8b7cb19f4d8ccb4a0f066d9cee4337953e0bc781709b13fa6053e3b30872d67",
+        ],
+    );
+    // Merge index 1 selects Col after B1. The unrestricted B0 is +96.
+    assert_motion(&pictures[1], (64, 80), 0, 0, [0, 0]);
+    let p = &pictures[2];
+    assert_motion(p, (64, 63), 0, 1, [0, 96]);
+    assert_motion(p, (63, 63), 0, 1, [0, 32]);
+    assert!(p.block_map().unwrap().at(0, 64).unwrap().merge);
+    assert_motion(p, (0, 64), 0, 1, [0, 0]);
+}
+
+#[test]
+fn wavefront_b_uses_the_signalled_collocated_list_for_both_directions() {
+    // VTM 24.0 low-delay B, one active slot on each list. In both
+    // streams POC 1 is ColPic and POC 0 is resampled.
+    for (stream, col_list, motion, trace, last) in [
         (
-            &include_bytes!("../vtm-rpr-wpp-intra.vvc")[..],
+            WPP_TMVP_MMVD,
+            0,
+            // The bottom-right test is outside the picture. Merge index
+            // 1 selects the centre of ColPic. Apply MMVD to both halves.
+            [coded(0, 1, 0, 32), coded(0, 0, 0, 64)],
+            "3902399627ae94dada1e0c961fdc6d4859d15ae4d322fe0499fbae5ed45fface",
+            "ef93e56afee01b45566b9f1a591992da996c9dd0e71bb3803782e350c8cabe35",
+        ),
+        (
+            &include_bytes!("../vtm-rpr-wpp-b-temporal-amvp.vvc")[..],
             1,
-            false,
-            "WPP above-right intra samples",
-        ),
-        (
-            &include_bytes!("../vtm-rpr-wpp-amvp-diff.vvc")[..],
-            2,
-            true,
-            "WPP above-right AMVP",
-        ),
-        (
-            &include_bytes!("../vtm-rpr-wpp-tmvp-col.vvc")[..],
-            2,
-            true,
-            "WPP temporal merge candidate",
+            // MaxNumMergeCand=1, MMVD=0. The original AMVP flags are
+            // 0 and 1. Removing B0 affects only L0.
+            [coded(0, 0, 0, 0), coded(0, 1, 0, 96)],
+            "a0d87302e28790f7e16b3ff8dff523729805c1a8ae13e0c3b7244944cb53124f",
+            "c3f8b4ebaa0df76e0d3070f9d6f0181cc333563d9fb295081fd2fe19a77f1e59",
         ),
     ] {
         let frames = assemble(stream);
-        let mut order = super::VvcOutputOrder::default();
-        let mut support = super::DecodeSupport::default();
-        for (i, au) in frames.iter().enumerate().take(index + 1) {
-            let batch = order.observe(au, ()).unwrap();
-            assert_eq!(
-                batch.references[0].collocated.is_some(),
-                temporal && i == index
-            );
-            // The restriction depends on a decoded CU.
-            support.advance(au, &batch).unwrap();
-        }
-        for mut decoder in [Decoder::default(), Decoder::with_block_maps(BUDGET)] {
-            for frame in &frames[..index] {
-                decoder.decode(frame).unwrap().unwrap();
-            }
-            assert!(
-                matches!(decoder.decode(&frames[index]),Err(DecodeError::Unsupported(r)) if r==reason)
-            );
+        assert_eq!(
+            frames[2].slices()[0].collocated_reference(frames[2].picture_header()),
+            Some((col_list, 0))
+        );
+        let pictures = check_rows(
+            stream,
+            &[13],
+            trace,
+            [
+                "fa2a0dda5e18d6e539d04edfc80b10969c6f5af1a21daf7f9b1c8e3bbacbfb7d",
+                "716446ff4df8e3b6efc8b642b3a6b95a033860a261dc3b52bb447f3c20a492dd",
+                last,
+            ],
+        );
+        let cu = pictures[2].block_map().unwrap().at(0, 64).unwrap();
+        assert_eq!(cu.merge, col_list == 0);
+        assert_eq!(cu.skip, cu.merge);
+        assert_eq!(cu.motion, InterMotion::Translational(motion.map(Some)));
+    }
+}
+
+#[test]
+fn unverified_wavefront_prediction_never_commits_to_the_dpb() {
+    let frames = assemble(include_bytes!("../vtm-rpr-wpp-intra.vvc"));
+    let mut order = super::VvcOutputOrder::default();
+    let mut support = super::DecodeSupport::default();
+    for au in &frames[..2] {
+        // The restriction depends on a decoded CU.
+        let batch = order.observe(au, ()).unwrap();
+        support.advance(au, &batch).unwrap();
+    }
+    for mut decoder in [Decoder::default(), Decoder::with_block_maps(BUDGET)] {
+        decoder.decode(&frames[0]).unwrap().unwrap();
+        assert!(matches!(
+            decoder.decode(&frames[1]),
+            Err(DecodeError::Unsupported("WPP above-right intra samples"))
+        ));
+        assert!(matches!(
+            decoder.decode(&frames[2]),
+            Err(DecodeError::MissingReference)
+        ));
+        decoder.decode(&frames[0]).unwrap().unwrap();
+    }
+}
+
+#[test]
+fn wavefront_temporal_support_checks_the_slot_and_only_active_distances() {
+    let frames = assemble(WPP_TMVP_MMVD);
+    let mut order = super::VvcOutputOrder::default();
+    let mut support = super::DecodeSupport::default();
+    for au in &frames[..2] {
+        support
+            .advance(au, &order.observe(au, ()).unwrap())
+            .unwrap();
+    }
+    let last = &frames[2];
+    let batch = order.observe(last, ()).unwrap();
+    let check = |candidate: &_| {
+        let mut probe = support;
+        let result = probe.advance(last, candidate);
+        if result.is_err() {
             assert!(matches!(
-                decoder.decode(frames.get(index + 1).unwrap_or(&frames[index])),
+                probe.advance(last, &batch),
                 Err(DecodeError::MissingReference)
             ));
-            decoder.decode(&frames[0]).unwrap().unwrap();
+        }
+        result
+    };
+    check(&batch).unwrap();
+    let mut substituted = batch.clone();
+    substituted.references[0].collocated = Some(substituted.references[0].lists[1][0].source);
+    assert!(matches!(
+        check(&substituted),
+        Err(DecodeError::MissingReference)
+    ));
+    let mut scaled = batch.clone();
+    scaled.references[0].lists[0][0].scale = scaled.references[0].lists[1][0].scale;
+    assert!(matches!(
+        check(&scaled),
+        Err(DecodeError::InconsistentPicture)
+    ));
+    let mut wrong_target = batch.clone();
+    wrong_target.references[0].lists[0][0].target = super::VvcReferenceTarget::ShortTerm(0);
+    assert!(matches!(
+        check(&wrong_target),
+        Err(DecodeError::MissingReference)
+    ));
+
+    for delta in [-32768, -32767, 32767, 32768] {
+        let mut candidate = batch.clone();
+        let mut binding = candidate.references[0].lists[1][0];
+        let poc = batch.poc + delta;
+        binding.target = super::VvcReferenceTarget::ShortTerm(poc);
+        binding.source = VvcReferenceSource::Picture { id: (), poc };
+        candidate.references[0].lists[1][0] = binding;
+        if delta == -32768 || delta == 32768 {
+            assert!(matches!(
+                check(&candidate),
+                Err(DecodeError::InconsistentPicture)
+            ));
+        } else {
+            check(&candidate).unwrap();
+        }
+        // The same outlying POC in an inactive entry contributes to
+        // neither NoBackwardPredFlag nor temporal motion scaling.
+        let mut inactive = batch.clone();
+        binding.active = false;
+        inactive.references[0].lists[1].push(binding);
+        check(&inactive).unwrap();
+    }
+}
+
+#[test]
+fn damaged_wavefront_tail_after_temporal_merge_invalidates_the_dpb() {
+    // VTM rejects the final alignment bit in subset 1 after decoding
+    // the MMVD CU. Replaying the valid last picture now needs a refresh.
+    let valid = assemble(WPP_TMVP_MMVD);
+    let mut bytes = WPP_TMVP_MMVD.to_vec();
+    bytes[1587] ^= 1;
+    let broken = assemble(&bytes);
+    for mut decoder in [Decoder::default(), Decoder::with_block_maps(BUDGET)] {
+        for au in &broken[..2] {
+            decoder.decode(au).unwrap().unwrap();
+        }
+        let Err(DecodeError::Backend(cause)) = decoder.decode(&broken[2]) else {
+            panic!("expected a subset failure");
+        };
+        assert_eq!(
+            cause.to_string(),
+            "VVC CABAC subset 1 at slice data RBSP byte 21, local CTU row 1"
+        );
+        assert!(matches!(
+            cause.source().unwrap().downcast_ref::<DecodeError>(),
+            Some(DecodeError::Syntax(
+                codec_vvc::VvcCodecError::InvalidField {
+                    field: "rbsp_alignment_zero_bit",
+                    ..
+                }
+            ))
+        ));
+        assert!(matches!(
+            decoder.decode(&valid[2]),
+            Err(DecodeError::MissingReference)
+        ));
+        for au in &valid {
+            decoder.decode(au).unwrap().unwrap();
         }
     }
 }

@@ -224,6 +224,16 @@ enum RowSyntax {
 }
 
 impl Sampling {
+    fn wavefront<S>(&self, au: &CodedPicture<'_, S>) -> bool {
+        matches!(self, Self::PerSample(RowSyntax::Subsets))
+            && au
+                .config()
+                .sequence()
+                .prefix
+                .sample_format
+                .is_some_and(|f| f.sps_entropy_coding_sync_enabled_flag)
+    }
+
     fn resamples(&self) -> bool {
         matches!(self, Self::PerSample(_))
     }
@@ -557,12 +567,79 @@ impl DecodePath {
         } else if filters == FilterPlan::Separate {
             check_buffers(au.config(), &[], filters)?;
         }
+        if sampling.wavefront(au) {
+            check_wavefront_references(au, batch)?;
+        }
         Ok(DecodePlan {
             path,
             sampling,
             filters,
         })
     }
+}
+
+// §§7.4.8, 8.3.6 and 8.5.2.12. The subset reader handles one
+// independent-layer slice. Its ColPic must name the signalled active
+// slot with matching geometry. Inactive RPL entries do not participate.
+fn check_wavefront_references<S, T>(
+    au: &CodedPicture<'_, S>,
+    batch: &VvcOutputBatch<T>,
+) -> Result<(), DecodeError> {
+    let [refs] = batch.references.as_slice() else {
+        return Err(DecodeError::InconsistentPicture);
+    };
+    let slice = &au.slices()[0];
+    let slot = slice.collocated_reference(au.picture_header());
+    let (list, index) = match (slot, &refs.collocated) {
+        (None, None) => return Ok(()),
+        (Some(slot), Some(_)) => slot,
+        _ => return Err(DecodeError::MissingReference),
+    };
+    let col = refs.lists[list]
+        .get(index)
+        .filter(|r| r.active)
+        .ok_or(DecodeError::MissingReference)?;
+    if col.scale.is_none_or(|s| s.constraints_active) {
+        return Err(DecodeError::InconsistentPicture);
+    }
+    // The decoder's same-layer DPB is keyed by full POC. Generated
+    // references have no stored field and must retain their marking.
+    match (&col.source, &refs.collocated) {
+        (
+            VvcReferenceSource::Picture { poc, .. },
+            Some(VvcReferenceSource::Picture { poc: p, .. }),
+        )
+        | (VvcReferenceSource::Generated { poc }, Some(VvcReferenceSource::Generated { poc: p }))
+            if p == poc => {}
+        _ => return Err(DecodeError::MissingReference),
+    }
+    for (bindings, count) in refs.lists.iter().zip(slice.active_counts()) {
+        let count = usize::from(count);
+        if bindings.len() < count {
+            return Err(DecodeError::MissingReference);
+        }
+        for (i, binding) in bindings.iter().enumerate() {
+            if binding.active != (i < count) {
+                return Err(DecodeError::MissingReference);
+            }
+            if !binding.active {
+                continue;
+            }
+            let poc = match binding.source {
+                VvcReferenceSource::Picture { poc, .. } | VvcReferenceSource::Generated { poc } => {
+                    poc
+                }
+                VvcReferenceSource::Missing => return Err(DecodeError::MissingReference),
+            };
+            if binding.target != VvcReferenceTarget::ShortTerm(poc) || poc == batch.poc {
+                return Err(DecodeError::MissingReference);
+            }
+            // NoBackwardPredFlag and currPocDiff have opposite signs.
+            diff_pic_order_cnt(poc, batch.poc)?;
+            diff_pic_order_cnt(batch.poc, poc)?;
+        }
+    }
+    Ok(())
 }
 
 fn check_inter_traversal<S>(

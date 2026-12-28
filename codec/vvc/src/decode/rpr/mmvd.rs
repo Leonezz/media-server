@@ -98,8 +98,21 @@ impl Sampler<'_> {
         if !info.y0.is_multiple_of(size) || !(info.x0 + info.cb_width).is_multiple_of(size) {
             return Ok(None);
         }
+        let temporal = || self.wavefront_temporal(walker, info, refs, current_poc);
         if !info.inter.general_merge_flag {
-            return wavefront_amvp(walker, info, refs);
+            let corrections = above_right_changes(
+                walker.motion_field(),
+                info,
+                refs,
+                walker.slice_header().sh_slice_type,
+            )?;
+            if corrections == [None; 2] {
+                return Ok(None);
+            }
+            return match temporal()? {
+                Some(t) => t.amvp(walker, info, corrections, "WPP AMVP precision"),
+                None => wavefront_amvp(walker, info, refs, corrections),
+            };
         }
         let merge = &info.inter.merge_data;
         if info.tree != TreeType::SingleTree
@@ -110,10 +123,15 @@ impl Sampler<'_> {
             return Err(DecodeError::Unsupported("WPP above-right merge mode"));
         }
         let mut candidates = spatial(walker, info);
-        if !remove_above_right(&mut candidates, merge.merge_idx, refs.collocated.is_some())? {
+        if !remove_above_right(&mut candidates, merge.merge_idx)? {
             return Ok(None);
         }
-        let mut field = choose_merge(walker, info, refs, &candidates, None)?;
+        let temporal = temporal()?;
+        let col = match &temporal {
+            Some(t) => t.wavefront_merge(walker.slice_header().sh_slice_type == SliceType::B)?,
+            None => None,
+        };
+        let mut field = choose_merge(walker, info, refs, &candidates, col)?;
         if walker.slice_header().sh_slice_type == SliceType::P {
             if !field.pred_flag_l0 || field.pred_flag_l1 {
                 return Err(DecodeError::InconsistentPicture);
@@ -131,7 +149,10 @@ impl Sampler<'_> {
                 .ok_or(DecodeError::InconsistentPicture)?;
         }
         finish_merge(&mut field, info);
-        project(walker, info, refs, field, "WPP merge precision")
+        match temporal {
+            Some(t) => t.dispatch(walker, info, field, "WPP merge precision"),
+            None => project(walker, info, refs, field, "WPP merge precision"),
+        }
     }
 }
 
@@ -139,19 +160,8 @@ fn wavefront_amvp<R: Copy>(
     walker: &CtuWalker<'_, '_>,
     info: &LeafCuInfo,
     refs: &VvcSliceReferences<R>,
+    corrections: [Option<SpatialMvpCandidate>; 2],
 ) -> Result<Option<(LeafCuInfo, MvField)>> {
-    let corrections = above_right_changes(
-        walker.motion_field(),
-        info,
-        refs,
-        walker.slice_header().sh_slice_type,
-    )?;
-    if corrections == [None; 2] {
-        return Ok(None);
-    }
-    if refs.collocated.is_some() {
-        return Err(DecodeError::Unsupported("WPP above-right AMVP"));
-    }
     let poc = |list, index| active(refs, list, index)?.source.poc();
     let field = amvp_field(info, |list, index, shift, flag| {
         let ctx = AmvpRefContext {
@@ -318,20 +328,13 @@ pub(super) fn amvp_field(
 // Equation (481) orders the spatial candidates B1, A1, B0, A0, B2.
 // Removing B0 leaves the initial prefix and its selected index intact.
 // Four available neighbours can have suppressed B2 under §8.5.2.3.
-fn remove_above_right(
-    candidates: &mut [SpatialMergeCandidate; 5],
-    index: u32,
-    temporal: bool,
-) -> Result<bool> {
+fn remove_above_right(candidates: &mut [SpatialMergeCandidate; 5], index: u32) -> Result<bool> {
     let [b1, a1, b0, a0, _] = candidates;
     if !b0.available || index < u32::from(b1.available) + u32::from(a1.available) {
         return Ok(false);
     }
     if b1.available && a1.available && a0.available {
         return Err(DecodeError::Unsupported("WPP upper-left merge candidate"));
-    }
-    if temporal {
-        return Err(DecodeError::Unsupported("WPP temporal merge candidate"));
     }
     *b0 = SpatialMergeCandidate {
         available: false,
@@ -350,6 +353,14 @@ pub(super) fn active<R>(
         .filter(|r| r.active)
 }
 
+pub(super) fn projection_shift(info: &LeafCuInfo, field: MvField) -> AmvrShift {
+    if info.inter.general_merge_flag {
+        AmvrShift::for_inter(field.hpel_if_idx == 1, 0)
+    } else {
+        info.inter.non_merge.amvr_shift
+    }
+}
+
 fn project<R: Copy>(
     walker: &CtuWalker<'_, '_>,
     info: &LeafCuInfo,
@@ -360,11 +371,7 @@ fn project<R: Copy>(
     // Match the walker's shared translational reconstruction step.
     // Only this dispatch changes. Keep the true syntax for every
     // other operation, including the residual and block map.
-    let shift = if info.inter.general_merge_flag {
-        AmvrShift::for_inter(field.hpel_if_idx == 1, 0)
-    } else {
-        info.inter.non_merge.amvr_shift
-    };
+    let shift = projection_shift(info, field);
     let mvd = |list: RefList, index: i32, mv| {
         let poc = |list, idx| active(refs, list, idx)?.source.poc();
         let ctx = AmvpRefContext {
@@ -847,21 +854,17 @@ mod tests {
             [true, true, false, true, true]
         );
         for idx in 0..2 {
-            assert!(!remove_above_right(&mut all, idx, true).unwrap());
+            assert!(!remove_above_right(&mut all, idx).unwrap());
         }
         assert!(matches!(
-            remove_above_right(&mut all, 2, false),
+            remove_above_right(&mut all, 2),
             Err(DecodeError::Unsupported("WPP upper-left merge candidate"))
         ));
 
         motion.clear_region();
         motion.write_block(44, 80, 4, 4, MvField::UNAVAILABLE);
         let mut three = derive(&motion);
-        assert!(matches!(
-            remove_above_right(&mut three, 2, true),
-            Err(DecodeError::Unsupported("WPP temporal merge candidate"))
-        ));
-        assert!(remove_above_right(&mut three, 2, false).unwrap());
+        assert!(remove_above_right(&mut three, 2).unwrap());
         motion.set_region(0, 0, 96, 96, 64);
         for (actual, expected) in three.into_iter().zip(derive(&motion)) {
             assert_eq!(

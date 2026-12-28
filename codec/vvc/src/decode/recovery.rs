@@ -249,6 +249,26 @@ impl Recovery {
         let tiled = steps > slices.len();
         let slice_index = |step| if tiled { 0 } else { step };
         let subsets = sampling.rows() == super::RowSyntax::Subsets;
+        // §§8.5.2.11–12. WPP can change the selected temporal slot after
+        // excluding B0. Validate the actual ColPic once before reusing
+        // its motion field across all tiles and CUs of this slice.
+        if sampling.wavefront(au)
+            && let Some(VvcReferenceSource::Picture { poc, .. }) = batch.references[0].collocated
+        {
+            let col = self
+                .active_sources(None)
+                .get(VvcReferenceTarget::ShortTerm(poc), poc)?;
+            let field = col
+                .picture
+                .motion_field
+                .as_deref()
+                .ok_or(DecodeError::MissingReference)?;
+            super::layered::check_temporal_field(
+                field,
+                poc,
+                config.reference_geometry().coded_size(),
+            )?;
+        }
         let count = if subsets && sps.sps_entropy_coding_sync_enabled_flag {
             // One subset per CTU row in each tile column (§7.3.11.1).
             (scan.num_tile_columns * layout.pic_height_in_ctbs_y) as usize

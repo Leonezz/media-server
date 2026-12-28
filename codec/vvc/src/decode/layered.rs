@@ -246,7 +246,7 @@ fn plan_inter_layer<S, T: Copy + Eq>(
 // the long-term mismatch, including the centre fallback. Verify the
 // actual export before allowing any access to the walker's fallback POC.
 #[cfg(feature = "decode")]
-fn check_temporal_field(
+pub(super) fn check_temporal_field(
     field: &oxideav_h266::inter::MotionField,
     col_poc: i32,
     (width, height): (u32, u32),
