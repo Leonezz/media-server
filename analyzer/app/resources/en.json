@@ -543,6 +543,8 @@
   "guide_prefix_declared": "Record #%{frame} sets this length field to %{width} B.",
   "guide_prefix_fallback": "The reader used its %{width} B fallback for this length field.",
   "guide_prefix_rejected": "The configuration in record #%{frame} was rejected.",
+  "guide_length_short": "Of %{declared} B declared, %{available} B were available. The reader needed %{missing} B more to start.",
+  "guide_length_consumed": "The child reader consumed %{consumed} B of the %{available} B supplied.",
   "evidence_group_badge": "%{count}× · %{location}",
   "evidence_group_badge_plain": "%{count}×",
   "evidence_group_count": "%{count} occurrences",
