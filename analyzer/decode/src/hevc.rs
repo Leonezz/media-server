@@ -8,8 +8,8 @@ mod inputs;
 mod reconstruct;
 
 use analyzer_core::{
-    AnalysisSession, ByteBacking, FrameId, InspectView, MediaFrame, PictureDetails,
-    PictureReferences, SubUnit, SubUnitKind,
+    AnalysisSession, FrameId, InspectView, MediaFrame, PictureDetails, PictureReferences, SubUnit,
+    SubUnitKind,
 };
 use analyzer_inputs::DecoderParameters;
 use analyzer_playback::{DecodePurpose, MAX_ANALYSIS_RECORDS};
@@ -41,6 +41,19 @@ fn required_anchor(picture: &PictureReferences, id: FrameId) -> Result<FrameId, 
         VideoIssue::Invalid("HEVC RASL skipped at random access: preceding GOP unavailable")
             .at(id, "hevc.seek")
     })
+}
+
+// A non-output picture can still be needed for replay or syntax inspection.
+// Reject only direct display requests, before touching the warm cursor.
+fn required_output_anchor(picture: &PictureReferences, id: FrameId) -> Result<FrameId, FrameError> {
+    let anchor = required_anchor(picture, id)?;
+    if picture.output_suppressed() {
+        return Err(
+            VideoIssue::Invalid("HEVC picture is marked for reference use only")
+                .at(id, "hevc.output"),
+        );
+    }
+    Ok(anchor)
 }
 
 /// A continuous decoder would reconstruct the remaining RASLs, whereas a
@@ -79,11 +92,18 @@ fn plan(anchor: FrameId, probe: bool) -> ReplayPlan<Reconstructor> {
 
 impl crate::video::PictureDecoder for HevcDecoder {
     fn supports_thumbnail(&self, session: &AnalysisSession, id: FrameId) -> bool {
-        session.picture_references(id).is_some_and(|p| {
-            decode_start(p).is_some() && !p.skipped_rasl() && p.missing_slot_count() == 0
-        }) && session
-            .hevc_decoder_parameters(id)
-            .is_some_and(|params| params.supports_reconstruction)
+        let supported = |source| {
+            session.picture_references(source).is_some_and(|p| {
+                decode_start(p).is_some() && !p.output_suppressed() && p.missing_slot_count() == 0
+            }) && session
+                .hevc_decoder_parameters(source)
+                .is_some_and(|params| params.supports_reconstruction)
+        };
+        supported(id)
+            && session
+                .presentation()
+                .field_pair(id)
+                .is_none_or(|pair| pair.first() == id && supported(pair.second()))
     }
 
     fn decode(
@@ -95,26 +115,44 @@ impl crate::video::PictureDecoder for HevcDecoder {
         cancelled: impl FnMut() -> bool,
         blocked: &mut Option<FrameId>,
     ) -> Result<DecodedVideoFrame, FrameError> {
-        let picture = session.picture_references(target.id).ok_or_else(|| {
-            match session.reference_error(target.id) {
-                Some(error) => VideoIssue::from(error.clone()),
-                None => VideoIssue::Invalid("Missing HEVC slice or parameter sets"),
-            }
-            .at(target.id, "hevc.index")
+        // Native analysis, probes and hashes always select one coded
+        // picture. Only display requests can span two independent fields.
+        let pair = (purpose == DecodePurpose::Thumbnail)
+            .then(|| session.presentation().field_pair(target.id))
+            .flatten()
+            .filter(|p| p.first() == target.id);
+        let other = pair.map_or(target.id, |p| p.second());
+        let observe_from = target.id.min(other);
+        let last = session.frame(target.id.max(other)).ok_or_else(|| {
+            VideoIssue::Invalid("Missing HEVC field record").at(other, "hevc.index")
         })?;
-        let anchor = required_anchor(picture, target.id)?;
+        let start = |id| {
+            let picture = session.picture_references(id).ok_or_else(|| {
+                match session.reference_error(id) {
+                    Some(error) => VideoIssue::from(error.clone()),
+                    None => VideoIssue::Invalid("Missing HEVC slice or parameter sets"),
+                }
+                .at(id, "hevc.index")
+            })?;
+            required_output_anchor(picture, id)
+        };
+        let mut anchor = start(target.id)?;
+        if other != target.id {
+            anchor = anchor.min(start(other)?);
+        }
         if self
             .replay
             .as_deref()
-            .is_some_and(|cursor| crosses_unread_rasl(session, target, anchor, cursor))
+            .is_some_and(|cursor| crosses_unread_rasl(session, last, anchor, cursor))
         {
             self.replay = None;
         }
         let mut result = None;
+        let mut earlier = None;
         let seek = Seek {
             session,
-            target,
-            observe_from: target.id,
+            target: last,
+            observe_from,
             goal: ReplayGoal::Picture(purpose),
         };
         seek.run_from(
@@ -123,7 +161,8 @@ impl crate::video::PictureDecoder for HevcDecoder {
             cancelled,
             blocked,
             |decoder, frame, stop| {
-                let request = if frame.id == target.id {
+                let selected = frame.id == target.id || frame.id == other;
+                let request = if selected {
                     Request::Display {
                         blocks: purpose != DecodePurpose::Thumbnail,
                         capture: capture.take(),
@@ -132,12 +171,26 @@ impl crate::video::PictureDecoder for HevcDecoder {
                     Request::Reference
                 };
                 let decoded = decoder.push(session, frame, request, stop)?;
-                if frame.id == target.id {
+                if selected {
                     let picture = decoded.ok_or("No HEVC picture for the requested frame")?;
-                    if !picture.output {
+                    if !picture.decoded.output {
                         return Err("HEVC picture is marked for reference use only".into());
                     }
-                    result = Some(preview(session, frame, picture, purpose, stop)?);
+                    if let Some(pair) = pair {
+                        if frame.id == observe_from {
+                            earlier = Some(picture.decoded.image);
+                        } else {
+                            let saved = earlier.take().ok_or("Missing first decoded HEVC field")?;
+                            let fields = if observe_from == pair.first() {
+                                [&*saved, &*picture.decoded.image]
+                            } else {
+                                [&*picture.decoded.image, &*saved]
+                            };
+                            result = Some(reconstruct::weave(target, pair, fields, stop)?);
+                        }
+                    } else {
+                        result = Some(preview(session, frame, picture, purpose, stop)?);
+                    }
                 }
                 Ok(true)
             },
@@ -166,7 +219,6 @@ pub(super) fn inspect_unit(
             ..
         }
     ) || session.sub_unit(unit.id) != Some(unit)
-        || matches!(focus,Some(InspectFocus::Byte(b)) if b>=unit.byte_range.len())
     {
         return Err(invalid());
     }
@@ -178,10 +230,13 @@ pub(super) fn inspect_unit(
     if stop() {
         return Err(fail(VideoIssue::Cancelled));
     }
-    let range = unit.byte_range.clone();
-    let bytes = session
-        .source
-        .slice_bytes(range.clone())
+    let backing = analyzer_inputs::hevc_unit_backing(session, id, unit.id)
+        .map_err(|e| fail(VideoIssue::from(e)))?;
+    if matches!(focus,Some(InspectFocus::Byte(b)) if b>=backing.byte_len()) {
+        return Err(invalid());
+    }
+    let bytes = backing
+        .bytes(session)
         .map_err(|e| fail(VideoIssue::from(e)))?;
     let mut inspected = None;
     let mut error = None;
@@ -245,10 +300,7 @@ pub(super) fn inspect_unit(
         session,
         unit.inspect_target,
         &unit.label,
-        ByteBacking::StreamSlice {
-            outer_range: range.clone(),
-            layer_range: range,
-        },
+        backing,
         bytes,
         tree,
         error,

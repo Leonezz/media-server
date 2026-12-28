@@ -127,7 +127,10 @@ pub(super) fn same_picture(first: &SliceSegment, next: &SliceSegment) -> bool {
         && first.sps == next.sps
         && first.independent.as_ref().is_some_and(|reference| {
             next.independent.as_ref().is_none_or(|slice| {
-                reference.poc_lsb == slice.poc_lsb && reference.rps == slice.rps
+                reference.poc_lsb == slice.poc_lsb
+                    && reference.rps == slice.rps
+                    && first.coding.as_ref().map(|c| c.output)
+                        == next.coding.as_ref().map(|c| c.output)
             })
         })
 }

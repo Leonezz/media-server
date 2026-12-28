@@ -448,6 +448,7 @@ pub struct DecodingUnit {
 }
 
 /// Non-nested SEI messages use the base temporal layer's schedule counts.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) struct SeiHrd {
     pub(crate) nal_hrd_parameters_present_flag: bool,
     pub(crate) vcl_hrd_parameters_present_flag: bool,

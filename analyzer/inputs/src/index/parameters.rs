@@ -14,7 +14,7 @@ use codec_h264::{
 };
 use codec_hevc::{
     hvcc::HevcDecoderConfigurationRecord,
-    nalu::{HevcNalUnit, HevcNaluType},
+    nalu::{HevcNalUnit, HevcNaluHeader, HevcNaluType},
     slice::HevcParameterSets,
 };
 use serde::Serialize;
@@ -198,6 +198,9 @@ struct ParameterBoundary {
 #[derive(Clone, Debug, Default)]
 pub(crate) struct ParameterTimeline {
     changes: imbl::OrdMap<(FrameId, usize), ParameterBoundary>,
+    // Most readers use the physical offset. Preserve only exceptions, so
+    // a later seek never needs to reassemble a packet to select parameters.
+    positions: imbl::HashMap<crate::SubUnitId, usize>,
     declarations: imbl::HashMap<FrameId, SnapshotVec<ParameterDeclaration>>,
     attempts: imbl::HashMap<FrameId, Arc<Vec<ParameterChange>>>,
     retained: usize,
@@ -241,9 +244,28 @@ impl ParameterTimeline {
         self.at_frame(FrameId(0), start)
     }
 
+    /// Read the evidence and its revision at the same decode position.
+    /// Reassembled units can have a different physical source offset.
+    pub(super) fn unit_snapshot(
+        &self,
+        unit: &SubUnit,
+    ) -> Option<(ParameterRevision, &ParameterSnapshot)> {
+        let start = self
+            .positions
+            .get(&unit.id)
+            .copied()
+            .unwrap_or(unit.byte_range.start);
+        self.revision_at(unit.frame_id, start)
+    }
+
+    pub(super) fn at_unit(&self, unit: &SubUnit) -> &VideoParameters {
+        self.unit_snapshot(unit)
+            .map_or(&VideoParameters::Missing, |(_, snapshot)| &snapshot.sets)
+    }
+
     // Byte position alone cannot order a file with mdat before moov, or
     // two changes that select the same sample description again.
-    pub(super) fn revision_at(
+    fn revision_at(
         &self,
         frame: FrameId,
         start: usize,
@@ -315,6 +337,22 @@ impl ParameterTimeline {
         phase: ParameterPhase,
         effect: ParameterEffect,
     ) {
+        let declaration = self.record_attempt(at, phase, effect);
+        if let ParameterEffect::Installed(key) | ParameterEffect::Invalidated(key) = effect {
+            if let Some(declaration) = declaration {
+                snapshot.slots.insert(key, declaration);
+            } else {
+                snapshot.slots.remove(&key);
+            }
+        }
+    }
+
+    fn record_attempt(
+        &mut self,
+        at: Position,
+        phase: ParameterPhase,
+        effect: ParameterEffect,
+    ) -> Option<ParameterDeclaration> {
         use ParameterEffect as E;
         use ParameterOutcome as O;
         let (kind, id, outcome) = match effect {
@@ -345,19 +383,16 @@ impl ParameterTimeline {
                     kind,
                     id: key.id,
                 };
-                snapshot.slots.insert(key, declaration);
                 self.declarations
                     .entry(at.frame)
                     .or_default()
                     .push(declaration);
-                return;
+                return Some(declaration);
             }
         } else {
             self.omit(at.frame, 1);
         }
-        if let E::Invalidated(key) | E::Installed(key) = effect {
-            snapshot.slots.remove(&key);
-        }
+        None
     }
 
     // The first byte identifies the parameter kind even if the complete
@@ -453,16 +488,36 @@ impl ParameterTimeline {
             if !is_avc && !is_hevc {
                 continue;
             }
-            let bytes = unit.backing.source_bytes(record.source).map_err(|error| {
-                ReferenceError::at(
-                    frame,
-                    "references.read",
-                    unit.unit,
-                    "Parameter set unavailable",
-                    error,
-                )
-            })?;
+            if let Some(id) = unit.unit {
+                let indexed = crate::IndexedNal::checked_unit(record.units, frame.id, id)
+                    .map_err(|error| error.in_frame(frame))?;
+                if indexed.byte_range.start != unit.before {
+                    trial.positions.insert(id, unit.before);
+                }
+            }
+            let read = |n| {
+                unit.backing
+                    .source_prefix(record.source, n)
+                    .map_err(|error| {
+                        ReferenceError::at(
+                            frame,
+                            "references.read",
+                            unit.unit,
+                            "Parameter set unavailable",
+                            error,
+                        )
+                    })
+            };
+            // Keep the layer and length gate on the codec's snapshot
+            // boundary, before reading an ineligible parameter set.
             if is_avc {
+                if !read(1)?
+                    .first()
+                    .is_some_and(|&b| NALUType::from_header_byte(b).parameter_kind().is_some())
+                {
+                    continue;
+                }
+                let bytes = read(unit.backing.byte_len())?;
                 trial.observe_avc(at, bytes).map_err(|error| {
                     ReferenceError::at(
                         frame,
@@ -473,7 +528,23 @@ impl ParameterTimeline {
                     )
                 })?;
             } else {
-                trial.observe_hevc(at, bytes);
+                let prefix = read(HevcNaluHeader::LEN)?;
+                let Some(kind) = prefix
+                    .first()
+                    .and_then(|&b| HevcNaluType::from_header_byte(b).parameter_kind())
+                else {
+                    continue;
+                };
+                let len = unit.backing.byte_len();
+                let skipped = match HevcNaluHeader::from_prefix(&prefix) {
+                    Ok(header) => HevcParameterSets::skipped_parameter_effect(header, len),
+                    Err(_) => Some(ParameterEffect::Rejected { kind, id: None }),
+                };
+                if let Some(effect) = skipped {
+                    trial.record_attempt(at, ParameterPhase::InBand, effect);
+                } else {
+                    trial.observe_hevc(at, read(len)?);
+                }
             }
         }
         *self = trial;
@@ -591,7 +662,16 @@ impl<'a> From<&'a VideoParameters> for SampleContext<'a> {
 }
 
 pub(crate) trait ParameterQuery {
-    fn video_parameters(&self, frame: Option<FrameId>, start: usize) -> &VideoParameters;
+    fn parameter_timeline(&self, frame: FrameId) -> Option<&ParameterTimeline>;
+    fn video_parameters(&self, frame: Option<FrameId>, start: usize) -> &VideoParameters {
+        let Some(id) = frame else {
+            return &VideoParameters::Missing;
+        };
+        self.parameter_timeline(id)
+            .map_or(&VideoParameters::Missing, |timeline| {
+                timeline.at_frame(id, start)
+            })
+    }
     fn physical_parameters(
         &self,
         frame: Option<&MediaFrame>,
@@ -601,15 +681,11 @@ pub(crate) trait ParameterQuery {
 }
 
 impl ParameterQuery for AnalysisSession {
-    fn video_parameters(&self, frame: Option<FrameId>, start: usize) -> &VideoParameters {
-        let Some(frame) = frame.and_then(|id| self.frame(id)) else {
-            return &VideoParameters::Missing;
-        };
-        self.builtin()
-            .and_then(|s| s.video(frame.codec.id()?)?.parameters(frame.track_id))
-            .map_or(&VideoParameters::Missing, |changes| {
-                changes.at_frame(frame.id, start)
-            })
+    fn parameter_timeline(&self, id: FrameId) -> Option<&ParameterTimeline> {
+        let frame = self.frame(id)?;
+        self.builtin()?
+            .video(frame.codec.id()?)?
+            .parameters(frame.track_id)
     }
 
     fn physical_parameters(
@@ -620,10 +696,7 @@ impl ParameterQuery for AnalysisSession {
         let Some(frame) = frame else {
             return (&VideoParameters::Missing).into();
         };
-        let Some(timeline) = self
-            .builtin()
-            .and_then(|s| s.video(frame.codec.id()?)?.parameters(frame.track_id))
-        else {
+        let Some(timeline) = self.parameter_timeline(frame.id) else {
             return (&VideoParameters::Missing).into();
         };
         let current = timeline.at_frame(frame.id, range.start);
@@ -671,12 +744,17 @@ impl ParameterQuery for AnalysisSession {
     fn unit_parameters(&self, unit: &SubUnit) -> &VideoParameters {
         // AVC batches process all SPSs before any PPS, including those
         // earlier on the wire. VCLs always retain the picture's snapshot.
-        if unit.inspect_target == crate::targets::H264_PPS {
+        let Some(timeline) = self.parameter_timeline(unit.frame_id) else {
+            return &VideoParameters::Missing;
+        };
+        if unit.inspect_target == crate::targets::H264_PPS
+            && !timeline.positions.contains_key(&unit.id)
+        {
             return self
                 .physical_parameters(self.frame(unit.frame_id), &unit.byte_range)
                 .current();
         }
-        self.video_parameters(Some(unit.frame_id), unit.byte_range.start)
+        timeline.at_unit(unit)
     }
 }
 

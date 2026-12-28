@@ -300,6 +300,33 @@ configuration. A citation alone says nothing about which checks ran.
   base layer limits preview even if a later picture is self-contained.
   Enhancement-only samples keep their physical records and contribute no
   base-layer presentation.
+  The [picture timing index](inputs/src/index/references/timing.rs) uses the
+  first base-layer slice's active SPS for prefix SEI. With an internal,
+  available base layer, entry zero in the active SPS list selects that layer.
+  The VPS bounds the remaining layer indices. Read a prefix header before
+  charging the base-layer budget. For a reassembled access unit the reader
+  owns both NAL order and parameter lookup positions. Preserve the declared
+  structure, scan type, duplication and seven-bit NAL-local span separately
+  from the sequence's field coding flag. A missing, conflicting or malformed
+  declaration supplies no pairing evidence. Keep each HEVC field's POC, RPS,
+  time and decoded picture hash independent. A suppressed output can still
+  be a reference. Exclude non-output pictures and skipped RASLs from the
+  display decode check, retaining their syntax and reference lists.
+  The [field matcher](inputs/src/index/video/hevc_fields.rs) buffers at
+  most 16 pending fields per track in POC order, with a span of at most 512
+  recording records across tracks. The doctor waits only for second fields
+  which could still lose an independent display. Expiry and finalization
+  release that prefix. Resolve in-band configuration before comparing fields.
+  Repeated metadata preserves the reference tracker's active sequence.
+  Bare Annex B requires explicit association and never acquires synthetic
+  container samples. Match explicit complementary neighbours, or infer phase at a random-access reset with known parity,
+  consecutive POCs and continuous sample times. Preserve repeat indications,
+  reject cross-configuration and discontinuous pairs, and leave unresolved
+  fields independent. The first field in output order owns the display. Each
+  component alternates rows according to the [same source map](core/src/presentation/fields.rs).
+  Preview reconstructs both fields in decode order. Pixel evidence, RPS and
+  picture hashes always belong to individual reconstructions.
+  Hardware display requires a whole progressive picture.
 - **Packet links.** `MediaFrame.packet_ids` covers fragmentation. In the reverse direction,
   `PacketRecord::all_frame_ids()` yields `frame_id` and `extra_frame_ids` to cover aggregation.
   Use [`frame_spans`](core/src/index.rs) for original byte ranges. A single enclosing range

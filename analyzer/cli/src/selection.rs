@@ -153,8 +153,17 @@ pub fn at_time(
                     | analyzer_core::FrameKind::Unit
             )
         })
-        .filter(|f| clock != Clock::Pts || s.presentation().has_display(f.id) != Some(false))
-        .filter_map(|f| Some((clock.read(s, f)?.abs_diff(time.0), f)))
+        .filter_map(|f| {
+            let at = clock.read(s, f)?;
+            // On a PTS tie, prefer the earlier source time even when
+            // pictures were decoded out of order. Other clocks keep file order.
+            let (tie, owner) = if clock == Clock::Pts {
+                (at, s.frame(s.presentation().presentation_owner(f)?)?)
+            } else {
+                (0, f)
+            };
+            Some(((at.abs_diff(time.0), tie), owner))
+        })
         .min_by_key(|p| p.0)
         .map(|p| p.1)
         .ok_or(ProbeError::Unavailable(

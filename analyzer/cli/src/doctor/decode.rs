@@ -197,6 +197,9 @@ pub(super) fn check(
             FrameKind::VideoKey | FrameKind::VideoDelta | FrameKind::Audio
         ) && request.selection.matches(s, f)
             && s.presentation().continuation_of(f).is_none()
+            && !s
+                .picture_references(f.id)
+                .is_some_and(|p| p.output_suppressed())
     }) {
         out.selected += 1;
         if out.selected > limit {

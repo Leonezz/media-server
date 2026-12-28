@@ -1,6 +1,7 @@
 //! Install independent timelines, including reference lists only for
 //! algorithms that actually produce them.
 mod fields;
+mod hevc_fields;
 
 use super::{parameters, references};
 use crate::ingest::presentation::{Algorithm, InBandConfiguration, Producers, RecordProducer};
@@ -40,6 +41,7 @@ pub fn record_preview_compatible(
 pub(crate) struct NalVideo {
     configs: Producers<NalConfig>,
     lists: Lists,
+    field_order: hevc_fields::FieldOrder,
     publications: HashMap<FrameId, InBandConfiguration>,
     hevc: HashMap<TrackId, Option<crate::TrackCapabilityReason>>,
 }
@@ -53,11 +55,28 @@ impl Algorithm for NalConfig {
 }
 
 #[derive(Debug, Clone, Default)]
-struct Lists {
-    parameters: HashMap<TrackId, parameters::ParameterTimeline>,
+struct TrackParameters {
     // A container owns the transitions only for its interpreted tracks.
-    // Other tracks keep their own incremental NAL history on every append.
+    // Other tracks keep an incremental NAL history on every append.
     committed: HashMap<TrackId, parameters::ParameterTimeline>,
+    observed: HashMap<TrackId, parameters::ParameterTimeline>,
+}
+
+impl TrackParameters {
+    fn get(&self, track: TrackId) -> Option<&parameters::ParameterTimeline> {
+        self.committed
+            .get(&track)
+            .or_else(|| self.observed.get(&track))
+    }
+
+    fn timelines(&self) -> impl Iterator<Item = &parameters::ParameterTimeline> {
+        self.observed.values().chain(self.committed.values())
+    }
+}
+
+#[derive(Debug, Clone, Default)]
+struct Lists {
+    parameters: TrackParameters,
     references: references::ReferenceIndex,
     fields: fields::Fields,
     epochs: HashMap<TrackId, u64>,
@@ -74,7 +93,6 @@ impl Lists {
             frame,
             ..
         } = record;
-        let committed = self.committed.get(&frame.track_id);
         let mut projected_units = None;
         if let Some(projection) = record.projected {
             if let Some(epoch) = record.epoch
@@ -84,11 +102,11 @@ impl Lists {
                     .is_some_and(|last| last != epoch)
             {
                 self.references.interrupt(frame.track_id);
-                if let Some(timeline) = self.parameters.get_mut(&frame.track_id) {
+                if let Some(timeline) = self.parameters.observed.get_mut(&frame.track_id) {
                     timeline.discontinuity(frame.id);
                 }
             }
-            let timeline = self.parameters.entry(frame.track_id).or_default();
+            let timeline = self.parameters.observed.entry(frame.track_id).or_default();
             let Ok(units) = projection else {
                 timeline.discontinuity(frame.id);
                 self.references
@@ -110,16 +128,18 @@ impl Lists {
                 return None;
             }
             projected_units = Some(units);
-        } else if committed.is_none() && !record.description.is_some_and(|d| d.inspection_only) {
+        } else if !self.parameters.committed.contains_key(&frame.track_id)
+            && !record.description.is_some_and(|d| d.inspection_only)
+        {
             // A rejected sample can still expose an intact parameter NAL for
             // inspection. Only the interpreter knows whether it committed.
             for unit in record.children() {
                 if parameters::is_parameter_unit(&unit.kind) {
-                    self.parameters.entry(frame.track_id).or_default().observe(
-                        format.profile.configuration_update,
-                        source,
-                        unit,
-                    );
+                    self.parameters
+                        .observed
+                        .entry(frame.track_id)
+                        .or_default()
+                        .observe(format.profile.configuration_update, source, unit);
                     // The record already includes the SPS/PPS sub-units exposed
                     // for navigation. Do not apply them a second time.
                     if matches!(
@@ -131,7 +151,7 @@ impl Lists {
                 }
             }
         }
-        let parameters = committed.or_else(|| self.parameters.get(&frame.track_id));
+        let parameters = self.parameters.get(frame.track_id);
         if frame.codec == crate::codecs::AVC
             && (format == crate::formats::MP4 || format == crate::formats::MATROSKA)
             && record.projected.is_none()
@@ -158,25 +178,22 @@ impl NalVideo {
         timelines: HashMap<TrackId, parameters::ParameterTimeline>,
         publications: HashMap<FrameId, InBandConfiguration>,
     ) {
-        self.lists.committed = timelines;
+        self.lists.parameters.committed = timelines;
         self.publications = publications;
     }
 
-    fn timelines(&self) -> impl Iterator<Item = &parameters::ParameterTimeline> {
+    pub(super) fn first_omitted_change(&self) -> Option<FrameId> {
         self.lists
             .parameters
-            .values()
-            .chain(self.lists.committed.values())
-    }
-
-    pub(super) fn first_omitted_change(&self) -> Option<FrameId> {
-        self.timelines()
+            .timelines()
             .filter_map(parameters::ParameterTimeline::first_omitted)
             .min()
     }
 
     pub(super) fn omitted_parameter_changes(&self) -> usize {
-        self.timelines()
+        self.lists
+            .parameters
+            .timelines()
             .map(parameters::ParameterTimeline::omitted)
             .fold(0, usize::saturating_add)
     }
@@ -198,11 +215,7 @@ impl NalVideo {
         };
         let Some(active) = references::selected_hevc(picture, |id| {
             let first = record.units.get(id.0 as usize)?;
-            Some(
-                self.parameters(frame.track_id)?
-                    .at_frame(first.frame_id, first.byte_range.start)
-                    .hevc(),
-            )
+            Some(self.parameters(frame.track_id)?.at_unit(first).hevc())
         }) else {
             return;
         };
@@ -220,10 +233,7 @@ impl NalVideo {
     }
 
     pub(super) fn parameters(&self, track: TrackId) -> Option<&parameters::ParameterTimeline> {
-        self.lists
-            .committed
-            .get(&track)
-            .or_else(|| self.lists.parameters.get(&track))
+        self.lists.parameters.get(track)
     }
 
     pub(super) fn reference_index(&self) -> &references::ReferenceIndex {
@@ -274,24 +284,34 @@ impl VideoAnalyzer for NalVideo {
         // A container key flag remains visible on the source record. An
         // active reference to an earlier picture rules out a cold restart.
         let id = record.frame.id;
-        if graph.restart(id) == Restart::Candidate
-            && self
-                .lists
-                .references
-                .picture(id)
-                .is_some_and(|picture| picture.slots().flatten().any(|&source| source < id))
-        {
-            graph.set_restart(id, Restart::Dependent);
+        if let Some(picture) = self.lists.references.picture(id) {
+            if picture.output_suppressed() {
+                graph.no_display(id);
+            }
+            if graph.restart(id) == Restart::Candidate
+                && picture.slots().flatten().any(|&source| source < id)
+            {
+                graph.set_restart(id, Restart::Dependent);
+            }
+        }
+        if record.frame.codec == crate::codecs::HEVC {
+            self.field_order.observe(record, &self.lists, graph);
         }
         Ok(recovered)
     }
-    fn pending_start(&self, _: &PresentationIndex) -> Option<usize> {
-        self.lists.fields.pending_start()
+    fn pending_start(&self, graph: &PresentationIndex) -> Option<usize> {
+        self.lists
+            .fields
+            .pending_start()
+            .into_iter()
+            .chain(self.field_order.pending_start(graph))
+            .min()
     }
     fn prefix_unchanged(&self, before: &PresentationIndex, after: &PresentationIndex) -> bool {
         self.lists.fields.prefix_unchanged(before, after)
     }
     fn finish(&mut self, graph: &mut PresentationIndex) {
+        self.field_order = hevc_fields::FieldOrder::default();
         self.lists.fields.finish(&mut self.lists.references, graph)
     }
     fn references(&self) -> Option<&dyn ReferenceLists> {

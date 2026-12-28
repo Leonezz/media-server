@@ -120,36 +120,37 @@ impl Request {
         clock.check(s)?;
         // Keep the enclosing source range on reordered video. Dropping
         // intermediate records can destroy references needed by the clip.
-        let mut matched = s.frames.iter().filter(|f| {
-            tracks.is_none_or(|t| t.contains(f.track_id))
-                && matches!(
-                    f.kind,
-                    FrameKind::VideoKey
-                        | FrameKind::VideoDelta
-                        | FrameKind::Audio
-                        | FrameKind::Unit
-                )
-                && (clock != Clock::Pts || s.presentation().has_display(f.id) != Some(false))
-                && clock
-                    .read(s, f)
-                    .is_some_and(|us| (from.0..to.0).contains(&us))
-        });
-        let first = matched
+        let mut matched = s
+            .frames
+            .iter()
+            .filter(|f| {
+                tracks.is_none_or(|t| t.contains(f.track_id))
+                    && matches!(
+                        f.kind,
+                        FrameKind::VideoKey
+                            | FrameKind::VideoDelta
+                            | FrameKind::Audio
+                            | FrameKind::Unit
+                    )
+                    && (clock != Clock::Pts || s.presentation().has_display(f.id) != Some(false))
+                    && clock
+                        .read(s, f)
+                        .is_some_and(|us| (from.0..to.0).contains(&us))
+            })
+            .map(|frame| {
+                if clock == Clock::Pts {
+                    s.presentation_bounds(frame.id)
+                } else {
+                    (frame.id, frame.id)
+                }
+            });
+        let (first, last) = matched
             .next()
             .ok_or(ProbeError::Unavailable("no matching timed media records"))?;
-        // A display may end on a later sample without its own PTS occurrence.
-        // Account for interleaved tracks, but count only the original matches.
-        let physical_end = |f: &analyzer_core::MediaFrame| {
-            if clock == Clock::Pts {
-                s.picture_continuation(f.id).unwrap_or(f.id)
-            } else {
-                f.id
-            }
-        };
-        let (last, count) = matched.fold((physical_end(first), 1), |(end, count), f| {
-            (end.max(physical_end(f)), count + 1)
+        let (first, last, count) = matched.fold((first, last, 1), |(start, end, count), (a, b)| {
+            (start.min(a), end.max(b), count + 1)
         });
-        Ok((first.id.0 as usize, last.0 as usize, Some(count)))
+        Ok((first.0 as usize, last.0 as usize, Some(count)))
     }
 
     pub fn run(
