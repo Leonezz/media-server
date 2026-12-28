@@ -37,6 +37,14 @@ pub enum Av1CodecError {
     InvalidTemporalId(u8),
     #[error("invalid AV1 2-bit spatial_id {0} (expected 0..=3)")]
     InvalidSpatialId(u8),
+    #[error("invalid AV1 operating point index {0} (expected 0..=31)")]
+    InvalidOperatingPointIndex(u8),
+    #[error("AV1 operating point {index} is not one of the {declared} declared points")]
+    UndeclaredOperatingPoint { index: u8, declared: usize },
+    #[error("invalid AV1 12-bit operating_point_idc {0}")]
+    InvalidOperatingPointIdc(u16),
+    #[error("AV1 operating point {index} repeats operating_point_idc {mask:#05x}")]
+    DuplicateOperatingPointIdc { index: usize, mask: u16 },
     #[error("invalid AV1 4-bit initial_display_delay_minus_1 {0} (expected 0..=15)")]
     InvalidInitialDisplayDelay(u8),
     #[error("AV1 High tier is forbidden for seq_level_idx {0} (< 8 / Level 4.0)")]
@@ -108,6 +116,14 @@ impl Diagnostic for Av1CodecError {
             Self::InvalidLevel(level) => reason!("av1.level", level),
             Self::InvalidTemporalId(temporal_id) => reason!("av1.temporal_id", temporal_id),
             Self::InvalidSpatialId(spatial_id) => reason!("av1.spatial_id", spatial_id),
+            Self::InvalidOperatingPointIndex(index) => reason!("av1.operating_point_index", index),
+            Self::UndeclaredOperatingPoint { index, declared } => {
+                reason!("av1.undeclared_operating_point", index, declared)
+            }
+            Self::InvalidOperatingPointIdc(mask) => reason!("av1.operating_point_idc", mask),
+            Self::DuplicateOperatingPointIdc { index, mask } => {
+                reason!("av1.duplicate_operating_point", index, mask)
+            }
             Self::InvalidInitialDisplayDelay(delay_minus_one) => {
                 reason!("av1.display_delay", delay_minus_one)
             }
