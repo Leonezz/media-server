@@ -64,8 +64,8 @@ fn compare_stats(pictures: &[Picture], expected: &str) {
 }
 
 // For partitioned pictures include IndependentSliceIdx, the raster CTU
-// address and SliceQpY immediately after POC. Subblock prediction has
-// no single pair of reference slots, so its tag is 0xfe.
+// address and SliceQpY immediately after POC. Subblock (0xfe) and
+// geometric (0xfd) prediction have no single pair of reference slots.
 pub(super) fn trace_digest(pictures: &[Picture], partitioned: bool) -> String {
     let mut hash = Sha256::new();
     for pic in pictures {
@@ -114,9 +114,18 @@ pub(super) fn trace_digest(pictures: &[Picture], partitioned: bool) -> String {
                 cu.intra_mode.unwrap_or(u8::MAX),
             ]);
             if cu.mode == Mode::Inter {
-                if partitioned && cu.motion == InterMotion::Subblock {
-                    hash.update([0xfe]);
-                    continue;
+                if partitioned {
+                    match cu.motion {
+                        InterMotion::Subblock => {
+                            hash.update([0xfe]);
+                            continue;
+                        }
+                        InterMotion::Geometric => {
+                            hash.update([0xfd]);
+                            continue;
+                        }
+                        _ => {}
+                    }
                 }
                 let InterMotion::Translational(lists) = cu.motion else {
                     panic!("unexpected type of inter prediction");
@@ -1485,6 +1494,86 @@ fn native_and_resampled_rows_infer_the_transform_limit_at_ctu_size_32() {
     }
 }
 
+// VTM 24.0, CTUSize=64, WaveFrontSynchro=0. All rows share
+// a single CABAC engine and one set of filter decisions.
+const ROW_FILTERS_P: &[u8] = include_bytes!("../vtm-row-filters-p.vvc");
+const ROW_ALF_B: &[u8] = include_bytes!("../vtm-row-alf-b.vvc");
+const ROW_GEO_B: &[u8] = include_bytes!("../vtm-row-geo-b.vvc");
+
+#[test]
+fn continuous_rows_keep_native_prediction_with_picture_and_slice_filters() {
+    let p = check_rows(
+        ROW_FILTERS_P,
+        &[],
+        "5f6185a78e012d4cdf8881ab2575358d737ea28ee10115c2f136ec3fccd47a15",
+        [
+            "0074398db3bc9176a90dab5fc67e6fc0ad87a07a21b74f1df120590e206067f6",
+            "d19ad99060e04e19b8da1b929829520fbf93b8e7dbf2979c2190fa62fb4f95d2",
+            "89b1a4b499b23ab108689a4d606bb566c2014c9616d72198d3bf3e98cddf56d5",
+        ],
+    );
+    let frames = assemble(ROW_FILTERS_P);
+    let ph = frames[1].picture_header();
+    assert_eq!(ph.ph_sao_luma_enabled_flag, Some(true));
+    assert_eq!(
+        (ph.ph_alf_cc_cb_aps_id, ph.ph_alf_cc_cr_aps_id),
+        (Some(7), Some(7))
+    );
+    let last = replay_last_with_map(&frames, &p);
+    assert_motion(&last, (0, 0), 0, 1, [32, 0]);
+
+    // SAO is off in the SPS. CCALF changes components and APS IDs.
+    let b = check_rows(
+        ROW_ALF_B,
+        &[],
+        "aa2218250f427f518b820c531f04df1a2c253fbfd9d4269eb4801e8e0e7fbc45",
+        [
+            "c2c5d63a6065d19185b9ec3420d4115f95319430e9752f9f9d58b259c5fda554",
+            "e5c3798c35c5a00eb4ffca60074583f257952938b1a4947903dadd60a943cc29",
+            "a8e4fae2451767f2356c95e95e254a733b2457753361820f0265ef2e495e48fb",
+        ],
+    );
+    let frames = assemble(ROW_ALF_B);
+    assert!(!frames[0].config().sequence().sps_sao_enabled_flag);
+    assert_eq!(frames[1].slices()[0].sh_alf_cc_cr_aps_id, Some(7));
+    assert_eq!(frames[2].slices()[0].sh_alf_cc_cb_aps_id, Some(6));
+    replay_last_with_map(&frames, &b);
+}
+
+#[test]
+fn continuous_rows_do_not_collapse_geometric_motion_into_a_single_translation() {
+    let pictures = check_rows(
+        ROW_GEO_B,
+        &[],
+        "8a06e74a93c64a53ad1869b624191391f4597e4acf2efbdbb340fe3b2c988f4d",
+        [
+            "91b6394e510a7f334215c31b394583fb9254cc25f399ef06c25d7f3df12654b6",
+            "bff050f62ded68fd7d462ccfc82a9a361b91408853b750104d1e6ff699f9715f",
+            "c6931930661fcf66feaab5aebb7b25d1f717bbf0c9dea8bdef1a54a72c3d0a2b",
+        ],
+    );
+    let frames = assemble(ROW_GEO_B);
+    let seq = frames[0].config().sequence();
+    assert!(seq.sps_dmvr_enabled_flag && seq.sps_bdof_enabled_flag);
+    assert_eq!(frames[2].slices()[0].sh_alf_enabled_flag, Some(false));
+    assert_eq!(
+        frames[2].slices()[0].controls.sh_sao_luma_used_flag,
+        Some(true)
+    );
+    replay_last_with_map(&frames, &pictures);
+    // VTM reports six GeoPartitioning records. Within this 8x8 leaf
+    // MotionBufL0 is (-128, 0) above and (-144, 48) below.
+    let map = pictures[1].block_map().unwrap();
+    assert_eq!(
+        map.units()
+            .iter()
+            .filter(|cu| cu.motion == InterMotion::Geometric)
+            .count(),
+        6
+    );
+    assert_eq!(map.at(72, 40).unwrap().motion, InterMotion::Geometric);
+}
+
 #[test]
 fn row_failure_points_at_the_subset_and_invalidates_the_prediction_chain() {
     let entries = explicit_entries();
@@ -1500,6 +1589,8 @@ fn row_failure_points_at_the_subset_and_invalidates_the_prediction_chain() {
         (WPP_IMPLICIT, 1474, 128, 3, 29, 1), // invalid final offset register
         (WPP_IMPLICIT, 1476, 1, 3, 29, 1),   // rbsp_trailing_bits()
         (WPP_INTRA_CCLM, 1505, 1, 1, 14, 1), // after the top-only CCLM CU
+        (ROW_FILTERS_P, 4620, 1, 0, 0, 2),   // SAO and CCALF in PH
+        (ROW_ALF_B, 5589, 1, 0, 0, 2),       // CCALF without SAO
         (WPP_B32, 2085, 1, 2, 210, 2),       // third row at CTU size 32
         (WPP_RPR_P32, 1651, 1, 1, 53, 1),    // 40x40 reference
         (WPP_CC_P, 4882, 1, 2, 506, 2),      // PH, missing stop bit
@@ -1544,7 +1635,9 @@ fn row_failure_points_at_the_subset_and_invalidates_the_prediction_chain() {
                 1458 => Some("byte_alignment_bit_equal_to_one"),
                 1466 | 1473 | 4773 | 4788 => Some("byte_alignment_bit_equal_to_zero"),
                 4882 | 2085 => Some("rbsp_stop_one_bit"),
-                1476 | 1505 | 1651 | 5302 | 5520 | 6170 => Some("rbsp_alignment_zero_bit"),
+                1476 | 1505 | 1651 | 4620 | 5302 | 5520 | 5589 | 6170 => {
+                    Some("rbsp_alignment_zero_bit")
+                }
                 _ => None,
             } {
                 let error = source.downcast_ref::<DecodeError>().unwrap();

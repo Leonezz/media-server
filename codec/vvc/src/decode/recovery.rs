@@ -250,7 +250,7 @@ impl Recovery {
         let slice_index = |step| if tiled { 0 } else { step };
         // The same CABAC reader owns all accepted subsets, including
         // thumbnails and requests whose map cannot fit the budget.
-        let rows = if first.sh_slice_type == SliceType::I && super::use_subset_reader(au) {
+        let rows = if !sampling.resamples() && shifts.is_empty() && super::native_filter_rows(au) {
             RowSyntax::Subsets
         } else {
             sampling.rows()

@@ -427,31 +427,59 @@ fn intra_row_sequence(config: &VvcConfig) -> bool {
         && !chroma_bdpcm(config)
 }
 
-fn use_subset_reader<S>(au: &CodedPicture<'_, S>) -> bool {
-    let [slice] = au.slices() else { return false };
+fn row_controls_supported<S>(
+    au: &CodedPicture<'_, S>,
+    slice: &crate::access::VvcSliceHeader,
+) -> bool {
+    !au.config().picture().pps_cu_qp_delta_enabled_flag
+        && slice.controls.sh_cu_chroma_qp_offset_enabled_flag != Some(true)
+        && au.picture_header().ph_partition_constraints_override_flag != Some(true)
+}
+
+fn inter_row_tools(config: &VvcConfig) -> bool {
+    let seq = config.sequence();
+    !seq.sps_affine_enabled_flag && seq.sps_sbtmvp_enabled_flag != Some(true)
+}
+
+fn multirow_syntax<S>(au: &CodedPicture<'_, S>, slice: &crate::access::VvcSliceHeader) -> bool {
     let config = au.config();
     let seq = config.sequence();
-    let pps = config.picture();
-    let ph = au.picture_header();
     let (_, height) = config.reference_geometry().coded_size();
     let ctu = 1 << (5 + seq.prefix.sps_log2_ctu_size_minus5);
     let wpp = seq
         .prefix
         .sample_format
         .is_some_and(|f| f.sps_entropy_coding_sync_enabled_flag);
-    let sao = slice_sao(au, slice);
-    let rows = (wpp || sao) && height > ctu && !single_row_tiles(config);
-    let supported = if slice.slice_type() == crate::access::VvcSliceType::I {
-        (rows || slice_alf(au, slice)) && intra_row_sequence(config) && pps.tile_count() == 1
-    } else {
-        rows && row_layout_supported(config)
-            && !seq.sps_affine_enabled_flag
-            && seq.sps_sbtmvp_enabled_flag != Some(true)
-    };
-    supported
-        && !pps.pps_cu_qp_delta_enabled_flag
-        && slice.controls.sh_cu_chroma_qp_offset_enabled_flag != Some(true)
-        && ph.ph_partition_constraints_override_flag != Some(true)
+    (wpp || slice_sao(au, slice)) && height > ctu && !single_row_tiles(config)
+}
+
+fn use_subset_reader<S>(au: &CodedPicture<'_, S>) -> bool {
+    let [slice] = au.slices() else { return false };
+    let config = au.config();
+    row_layout_supported(config)
+        && inter_row_tools(config)
+        && row_controls_supported(au, slice)
+        && multirow_syntax(au, slice)
+}
+
+// With no row synchronization the CABAC reader still owns every
+// SAO/ALF decision. Prediction stays native, including DMVR and BDOF.
+// §6.4.4 corrections for inter WPP require the per-sample path.
+#[cfg(feature = "decode")]
+fn native_filter_rows<S>(au: &CodedPicture<'_, S>) -> bool {
+    let [slice] = au.slices() else { return false };
+    let config = au.config();
+    let seq = config.sequence();
+    let intra = slice.slice_type() == crate::access::VvcSliceType::I;
+    let wpp = seq
+        .prefix
+        .sample_format
+        .is_some_and(|f| f.sps_entropy_coding_sync_enabled_flag);
+    config.picture().tile_count() == 1
+        && intra_row_sequence(config)
+        && row_controls_supported(au, slice)
+        && (intra || (!wpp && inter_row_tools(config) && walker_sequence(config).is_ok()))
+        && (slice_alf(au, slice) || multirow_syntax(au, slice))
 }
 
 // At native resolution the sampler verifies the §6.4.4 prediction
