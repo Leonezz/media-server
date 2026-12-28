@@ -28,6 +28,35 @@ impl Av2ImplicitMask {
     pub const DENOMINATOR: u8 = 2;
 }
 
+/// A skip candidate supplies an already resolved weight. It does not
+/// imply that the transform was skipped.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Av2CwpSource {
+    Explicit,
+    SkipCandidate,
+}
+
+/// One signed CWP numerator. AV2 permits extrapolation with -4 and 20.
+#[derive(Clone, Copy, Debug, Serialize)]
+pub struct Av2Cwp {
+    pub weight: i8,
+    pub denominator: u8,
+    pub source: Av2CwpSource,
+}
+
+impl Av2Cwp {
+    pub const DENOMINATOR: u8 = 16;
+}
+
+/// Mutually exclusive departures from plain averaging (§7.13.3.14).
+#[derive(Clone, Copy, Debug, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Av2CompoundWeight {
+    ImplicitMask(Av2ImplicitMask),
+    Cwp(Av2Cwp),
+}
+
 /// A single filtered prediction or one unrounded input of a compound prediction.
 #[derive(Clone, Copy, Debug, Serialize)]
 pub struct Av2SamplePrediction {
@@ -70,7 +99,7 @@ impl Av2SamplePrediction {
     pub(super) fn compound_blend(
         &self,
         other: &Self,
-        masks: [Option<Av2ImplicitMask>; 2],
+        weighting: [Option<Av2CompoundWeight>; 2],
         coded: Point,
         axes: [u8; 2],
         bit_depth: u8,
@@ -84,9 +113,10 @@ impl Av2SamplePrediction {
         {
             return None;
         }
-        let (blend, weights) = match masks {
-            [None, None] => (Blend::EqualAverage, [1, 1]),
-            [Some(a), Some(b)]
+        use Av2CompoundWeight::{Cwp, ImplicitMask};
+        let (blend, weights, denominator) = match weighting {
+            [None, None] => (Blend::EqualAverage, [1, 1], 2),
+            [Some(ImplicitMask(a)), Some(ImplicitMask(b))]
                 if a.denominator == Av2ImplicitMask::DENOMINATOR
                     && b.denominator == Av2ImplicitMask::DENOMINATOR =>
             {
@@ -104,15 +134,35 @@ impl Av2SamplePrediction {
                     [1, 1] if visible[0] == visible[1] => {}
                     _ => return None,
                 }
-                (Blend::ImplicitMask, weights)
+                (
+                    Blend::ImplicitMask,
+                    weights.map(i64::from),
+                    Av2ImplicitMask::DENOMINATOR,
+                )
+            }
+            [Some(Cwp(a)), Some(Cwp(b))]
+                if a.source == b.source
+                    && a.denominator == Av2Cwp::DENOMINATOR
+                    && b.denominator == Av2Cwp::DENOMINATOR
+                    && i16::from(a.weight) + i16::from(b.weight) == i16::from(Av2Cwp::DENOMINATOR)
+                    // The smaller numerator of each non-equal pair in
+                    // Cwp_Weighting_Factor (§5.20.7).
+                    && matches!(a.weight.min(b.weight), -4 | 4 | 6) =>
+            {
+                (
+                    Blend::Cwp,
+                    [a.weight, b.weight].map(i64::from),
+                    Av2Cwp::DENOMINATOR,
+                )
             }
             _ => return None,
         };
         let max = (1u16 << bit_depth) - 1;
-        let half = 1i64 << Self::COMPOUND_BITS;
-        let center = i64::from(value) * 2 * half;
-        let sum = i64::from(self.interpolated) * i64::from(weights[0])
-            + i64::from(other.interpolated) * i64::from(weights[1]);
+        let unit = i64::from(denominator) << Self::COMPOUND_BITS;
+        let half = unit / 2;
+        let center = i64::from(value) * unit;
+        let sum =
+            i64::from(self.interpolated) * weights[0] + i64::from(other.interpolated) * weights[1];
         (value <= max
             && (value == 0 || sum >= center - half)
             && (value == max || sum < center + half))

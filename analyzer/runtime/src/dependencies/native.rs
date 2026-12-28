@@ -176,7 +176,7 @@ mod tests {
         VideoSelection,
         dependencies::{
             MAX_DEPTH, MAX_PROBES,
-            native::{Operation, Sources},
+            native::{Av2CompoundWeight, Operation, Sources},
         },
         reconstruction::Component,
     };
@@ -508,9 +508,19 @@ mod tests {
             assert_eq!(bytes[19] & 0x20, 0);
             bytes[19] |= 0x20;
         }
-        let s = Inputs::from_source(ByteSource::from_bytes("average.obu", bytes.into()), AV2_OBU)
-            .unwrap();
-        let picture = PictureId(4);
+        compound_probe(bytes, PictureId(4), visible)
+    }
+
+    fn compound_probe(
+        bytes: Vec<u8>,
+        picture: PictureId,
+        visible: (u32, u32),
+    ) -> (AnalysisSession, Request<'static>, DecodedVideoFrame) {
+        let s = Inputs::from_source(
+            ByteSource::from_bytes("compound.obu", bytes.into()),
+            AV2_OBU,
+        )
+        .unwrap();
         let index = s.presentation();
         let record = index
             .action(index.picture(picture).unwrap().producer)
@@ -605,14 +615,14 @@ mod tests {
             leg.reads.pop();
         });
         reject(|leg| {
-            let Operation::Av2CompoundTranslation { implicit_mask, .. } = &mut leg.operation else {
+            let Operation::Av2CompoundTranslation { weighting, .. } = &mut leg.operation else {
                 panic!()
             };
-            *implicit_mask = None;
+            *weighting = None;
         });
         reject(|leg| {
             let Operation::Av2CompoundTranslation {
-                implicit_mask: Some(mask),
+                weighting: Some(Av2CompoundWeight::ImplicitMask(mask)),
                 ..
             } = &mut leg.operation
             else {
@@ -624,7 +634,7 @@ mod tests {
         // cannot make inconsistent mask metadata valid.
         reject(|leg| {
             let Operation::Av2CompoundTranslation {
-                implicit_mask: Some(mask),
+                weighting: Some(Av2CompoundWeight::ImplicitMask(mask)),
                 ..
             } = &mut leg.operation
             else {
@@ -640,6 +650,83 @@ mod tests {
             Graph::from_native(&s, request, &frame, sample, bounded),
             Err(DependencyError::ByteLimit { .. })
         ));
+    }
+
+    #[test]
+    fn av2_negative_weight_requires_a_probe_and_two_consistent_weights() {
+        use analyzer_playback::dependencies::native::{
+            Av2Cwp, Av2CwpSource, Av2ImplicitMask, Blend,
+        };
+        let bytes = include_bytes!("../../../../codec/av2/tests/data/avm-cwp-420-8.obu");
+        let (s, request, frame) = compound_probe(bytes.to_vec(), PictureId(2), (8, 0));
+        let limits = Limits {
+            depth: 1,
+            probes: 2,
+            ..Limits::default()
+        };
+        let graph = trace_native(
+            &s,
+            request,
+            &frame,
+            limits,
+            |s, q, stop| {
+                if let Positions::Coded(points) = q.positions {
+                    assert_eq!(q.picture, PictureId(0));
+                    assert_eq!(points.len(), 1);
+                }
+                native_samples(s, q, stop)
+            },
+            || false,
+        )
+        .unwrap();
+        let root = &graph.nodes[0];
+        assert_eq!(root.value, 122);
+        assert!(matches!(root.blend, Some(Blend::Cwp)));
+        assert_eq!(root.operations[0].edges[0].link, Link::Unverified);
+        assert_eq!(root.operations[1].edges[0].link, Link::ProbeLimit);
+        let sample = native_samples(&s, request, &mut || false)
+            .unwrap()
+            .remove(0)
+            .unwrap();
+        let reject = |weights| {
+            let mut invalid = sample.clone();
+            let Sources::Average(pair) = &mut invalid.sources else {
+                panic!()
+            };
+            for (leg, weight) in pair.iter_mut().zip(weights) {
+                let Operation::Av2CompoundTranslation { weighting, .. } = &mut leg.operation else {
+                    panic!()
+                };
+                *weighting = weight;
+            }
+            assert!(matches!(
+                Graph::from_native(&s, request, &frame, invalid, limits),
+                Err(DependencyError::Region {
+                    reason: Link::InputMismatch,
+                    ..
+                })
+            ));
+        };
+        let cwp = |weight, denominator, source| {
+            Some(Av2CompoundWeight::Cwp(Av2Cwp {
+                weight,
+                denominator,
+                source,
+            }))
+        };
+        let explicit = |weight| cwp(weight, 16, Av2CwpSource::Explicit);
+        reject([None, explicit(20)]);
+        reject([
+            Some(Av2CompoundWeight::ImplicitMask(Av2ImplicitMask {
+                weight: 1,
+                denominator: 2,
+            })),
+            explicit(20),
+        ]);
+        reject([explicit(-4), cwp(20, 16, Av2CwpSource::SkipCandidate)]);
+        reject([explicit(-4), cwp(20, 8, Av2CwpSource::Explicit)]);
+        reject([explicit(5), explicit(11)]);
+        reject([explicit(i8::MIN), explicit(i8::MIN)]);
     }
 
     #[test]
@@ -784,7 +871,7 @@ mod tests {
             let input = &pair[i];
             assert_eq!(input.reference, PictureId(source));
             let Operation::Av2CompoundTranslation {
-                implicit_mask: Some(mask),
+                weighting: Some(Av2CompoundWeight::ImplicitMask(mask)),
                 prediction,
                 ..
             } = input.operation

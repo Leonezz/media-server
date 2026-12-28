@@ -43,9 +43,10 @@ pub enum Operation {
     Pixel,
     /// Follow verified prediction inputs at --xy. AV2 supports whole-picture
     /// inactive BRU copies and unscaled translation with one reference or
-    /// two combined by plain average or implicit border mask. Zero-weight
-    /// inputs keep their reads but end the chain. Excludes wedge and difference
-    /// masks, unequal CWP weights, refinement, residuals and loop filters
+    /// two combined by plain average, implicit border mask or signed CWP
+    /// (explicit or inherited from a skip candidate). Negative weights contribute.
+    /// Zero-weight inputs keep their reads but end the chain. Excludes wedge
+    /// and difference masks, refinement, residuals and loop filters
     /// (8- or 10-bit Y and 4:2:0, 4:2:2 or 4:4:4
     /// Cb/Cr). Chroma needs a single owning luma block. Fractional translation
     /// uses regular, smooth, sharp or bilinear filters. Fractional and compound

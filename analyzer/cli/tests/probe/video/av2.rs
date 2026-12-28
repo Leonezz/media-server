@@ -584,6 +584,124 @@ fn implicit_mask_keeps_the_actual_blend_even_when_an_average_would_match() {
 }
 
 #[test]
+fn signed_cwp_preserves_unrounded_inputs_and_the_actual_weight_source() {
+    // AVM 1.0.0, 48x48 I420. Same flags as AVERAGE except --cpu-used=3,
+    // --enable-cwp=1 and --enable-onesided-comp=1. For display f and plane
+    // p, use AVERAGE's clamped (x,y) on the 10-bit stream, (j,i) on 8-bit.
+    // round(2^(depth-8)*(128+30*sin(.19x+.23y+p)+27*cos(.37x-.21y+p)
+    //                      +15*sin(.60x+.07y+p)+11*t[f]*cos(.11x+.27y+p))).
+    // 8-bit, t=[-4,0,1], limit=3, lag=0, qp=90. avmdec rawvideo SHA-256
+    // e3eb89b79f5a8d2d9c290f42a038b4e06c5a4d8d33b690e5882b6e1b8733707e.
+    // 10-bit, t=[-4,-3,-2,1,4], limit=5, lag=10, qp=148. SHA-256
+    // 66b739ae7fa3cd19120e11e49dce59ccd7d419dea7f3fccd88b99d8edd17c01b.
+    let low = "../../codec/av2/tests/data/avm-cwp-420-8.obu";
+    let high = "../../codec/av2/tests/data/avm-cwp-420-10.obu";
+    // Prepared Q4 values observed at the two AVM convolution inputs. In
+    // particular, rounding each input first would yield 714 instead of 713.
+    for (file, xy, source, prepared, output) in [
+        (
+            low,
+            "8,0",
+            "explicit",
+            [[1408, 1840], [2016, 2080], [2128, 1616]],
+            [122, 131, 93],
+        ),
+        (
+            low,
+            "24,0",
+            "skip_candidate",
+            [[2064, 1424], [2960, 2464], [2784, 2096]],
+            [79, 146, 120],
+        ),
+        (
+            high,
+            "0,8",
+            "explicit",
+            [[12156, 9176], [13970, 10087], [12611, 5318]],
+            [713, 812, 674],
+        ),
+        (
+            high,
+            "0,24",
+            "skip_candidate",
+            [[5472, 9002], [9408, 7058], [6398, 9462]],
+            [397, 551, 448],
+        ),
+    ] {
+        let weights = if file == low { [-4, 20] } else { [12, 4] };
+        for (p, plane) in ["y", "cb", "cr"].into_iter().enumerate() {
+            let r = report(&[
+                "video",
+                "trace",
+                file,
+                "--picture",
+                "2",
+                "--xy",
+                xy,
+                "--component",
+                plane,
+                "--require-complete",
+            ]);
+            let root = &r["data"]["graph"]["nodes"][0];
+            assert_eq!(root["value"], output[p]);
+            assert_eq!(root["value"], r["data"]["samples"]["value"]);
+            assert_eq!(root["bit_depth"], if file == low { 8 } else { 10 });
+            assert_eq!(root["blend"], "cwp");
+            let ops = root["operations"].as_array().unwrap();
+            assert_eq!(ops.len(), 2);
+            for (i, op) in ops.iter().enumerate() {
+                assert_eq!(op["operation"], "av2_compound_translation");
+                assert_eq!(op["ref_list"], i);
+                assert_eq!(op["ref_idx"], i);
+                assert_eq!(op["slot"], i);
+                assert_eq!(op["picture"], i);
+                assert!(op.get("implicit_mask").is_none());
+                assert_eq!(
+                    op["cwp"],
+                    json!({"weight":weights[i], "denominator":16, "source":source})
+                );
+                assert_eq!(op["fractional_bits"], 4);
+                assert_eq!(op["interpolated"], prepared[p][i]);
+                let edges = op["edges"].as_array().unwrap();
+                if file == high {
+                    let phases = if p == 0 {
+                        [[12, 12], [4, 4]]
+                    } else {
+                        [[6, 14], [10, 2]]
+                    };
+                    assert_eq!(op["phase_16"], json!(phases[i]));
+                    assert_eq!(
+                        op["filter"],
+                        if source == "explicit" {
+                            "regular"
+                        } else {
+                            "sharp"
+                        }
+                    );
+                    assert_eq!(edges.len(), 64);
+                    if i == 1 {
+                        assert!(edges.iter().any(|e| e.get("extended_from").is_some()));
+                    }
+                } else {
+                    assert_eq!(edges.len(), 1);
+                    assert_eq!(edges[0]["role"], "integer_sample");
+                }
+                // Negative weights still depend on their input.
+                assert!(edges.iter().any(|e| e["link"] == "depth_limit_reached"));
+            }
+        }
+    }
+    // The same skip candidate also supplies a weight on a leaf with coded
+    // residuals. Its CWP prediction (573) cannot explain the final sample.
+    let pixel = report(&["video", "pixel", high, "--picture", "2", "--xy", "16,0"]);
+    assert_eq!(pixel["data"]["samples"]["y"], 614);
+    probe(
+        &["video", "trace", high, "--picture", "2", "--xy", "16,0"],
+        4,
+    );
+}
+
+#[test]
 fn fractional_recursion_follows_only_the_four_active_chroma_taps() {
     // AVM 1.0.0 display 6 Cb(48,40)=90. Display 4 supplies four
     // nonzero taps that cross a later block boundary on display 1.

@@ -565,7 +565,7 @@ fn local_block_maps_distinguish_direct_references_from_sample_dependencies() {
             );
             assert_eq!(
                 video["trace_blends"],
-                json!(["single_reference", "equal_average", "implicit_mask"])
+                json!(["single_reference", "equal_average", "implicit_mask", "cwp"])
             );
             assert_eq!(video["trace_compound_max_luma_leaf_side"], 64);
             assert_eq!(

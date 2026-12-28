@@ -11,8 +11,9 @@ use analyzer_playback::{
     dependencies::{
         Link, MAX_PROBES, Point, ReadRole, SampleRead,
         native::{
-            Av2Filter, Av2ImplicitMask, Av2SamplePrediction, Contribution, MAX_INPUT_READS,
-            Operation, Positions, Request, Sample, Samples, Sources,
+            Av2CompoundWeight, Av2Cwp, Av2CwpSource, Av2Filter, Av2ImplicitMask,
+            Av2SamplePrediction, Contribution, MAX_INPUT_READS, Operation, Positions, Request,
+            Sample, Samples, Sources,
         },
     },
     model::{Av2Translation, BlockRect},
@@ -329,12 +330,25 @@ impl Av2Read {
             let prepared = plan.prepare(read).ok_or(failure)?;
             let operation = Operation::Av2CompoundTranslation {
                 ref_list,
-                implicit_mask: match blend {
+                weighting: match blend {
                     CompoundBlend::EqualAverage => None,
-                    CompoundBlend::ImplicitMask { weight } => Some(Av2ImplicitMask {
-                        weight,
-                        denominator: Av2ImplicitMask::DENOMINATOR,
-                    }),
+                    CompoundBlend::ImplicitMask { weight } => {
+                        Some(Av2CompoundWeight::ImplicitMask(Av2ImplicitMask {
+                            weight,
+                            denominator: Av2ImplicitMask::DENOMINATOR,
+                        }))
+                    }
+                    CompoundBlend::Cwp { weight, inherited } => {
+                        Some(Av2CompoundWeight::Cwp(Av2Cwp {
+                            weight,
+                            denominator: Av2Cwp::DENOMINATOR,
+                            source: if inherited {
+                                Av2CwpSource::SkipCandidate
+                            } else {
+                                Av2CwpSource::Explicit
+                            },
+                        }))
+                    }
                 },
                 fractional_bits: prepared.fractional_bits(),
                 prediction: prediction(prepared.interpolated()),

@@ -293,7 +293,7 @@ fn video_probes(_codec: &CodecKind, decode: Availability, candidates: bool) -> V
                         "av2_compound_translation"
                     ]);
                     probes["trace_blends"] =
-                        json!(["single_reference", "equal_average", "implicit_mask"]);
+                        json!(["single_reference", "equal_average", "implicit_mask", "cwp"]);
                     probes["trace_compound_max_luma_leaf_side"] =
                         json!(analyzer_decode::AV2_TRACE_FRACTIONAL_MAX_SIDE);
                     probes["trace_fractional_filters"] = json!(Av2Filter::ALL);

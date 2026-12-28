@@ -7,7 +7,9 @@ use analyzer_core::{
 use serde::Serialize;
 
 mod av2;
-pub use av2::{Av2Filter, Av2ImplicitMask, Av2SamplePrediction};
+pub use av2::{
+    Av2CompoundWeight, Av2Cwp, Av2CwpSource, Av2Filter, Av2ImplicitMask, Av2SamplePrediction,
+};
 
 /// Maximum logical samples in one separable prediction kernel.
 pub const MAX_INPUT_READS: usize = 64;
@@ -59,7 +61,7 @@ pub struct Sample {
 pub enum Sources {
     Single(Contribution),
     /// Two inputs for H.266 bi-prediction or AV2 COMPOUND_AVERAGE,
-    /// including an implicit border mask selected on the traced plane.
+    /// including CWP or an implicit border mask on the traced plane.
     Average([Contribution; 2]),
 }
 
@@ -104,8 +106,8 @@ pub enum Operation {
         /// Ordered AV2 RefFrame index, distinct from the local ref_idx and DPB slot.
         ref_list: u8,
         fractional_bits: u8,
-        #[serde(skip_serializing_if = "Option::is_none")]
-        implicit_mask: Option<Av2ImplicitMask>,
+        #[serde(flatten)]
+        weighting: Option<Av2CompoundWeight>,
         #[serde(flatten)]
         prediction: Av2SamplePrediction,
     },
@@ -151,6 +153,8 @@ pub enum Blend {
     EqualAverage,
     /// AV2 §7.13.3.14. The effective weights can also be equal.
     ImplicitMask,
+    /// AV2 §7.13.3.14, unequal signed weights in sixteenths.
+    Cwp,
     /// H.266 §8.5.6.6.2 (980), applied before rounding and clipping.
     BidirectionalAverage,
 }
@@ -300,7 +304,10 @@ impl Node {
             let excluded = matches!(
                 leg.operation,
                 Operation::Av2CompoundTranslation {
-                    implicit_mask: Some(Av2ImplicitMask { weight: 0, .. }),
+                    weighting: Some(Av2CompoundWeight::ImplicitMask(Av2ImplicitMask {
+                        weight: 0,
+                        ..
+                    })),
                     ..
                 }
             );
@@ -337,13 +344,13 @@ impl Node {
                 let (
                     Operation::Av2CompoundTranslation {
                         ref_list: 0,
-                        implicit_mask: first,
+                        weighting: first,
                         prediction: x,
                         ..
                     },
                     Operation::Av2CompoundTranslation {
                         ref_list: 1,
-                        implicit_mask: second,
+                        weighting: second,
                         prediction: y,
                         ..
                     },
