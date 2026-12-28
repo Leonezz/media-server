@@ -5,6 +5,9 @@
 use std::panic::{AssertUnwindSafe, catch_unwind};
 
 #[cfg(feature = "decode")]
+pub use rav2d::block_map;
+
+#[cfg(feature = "decode")]
 use {
     crate::{assembly::Av2FrameConfig, film_grain::Av2FilmGrainObu, obu::Av2Obu},
     bridge::Reconstruction,
@@ -507,6 +510,11 @@ impl Picture {
         (self.crop.2, self.crop.3)
     }
 
+    /// Visible luma window (left, top, width, height) in coded coordinates.
+    pub fn visible_rect(&self) -> (u32, u32, u32, u32) {
+        self.crop
+    }
+
     /// The producer's original coded order hint. A bridge inherits display
     /// order from its source and has no order_hint field of its own.
     pub fn order_hint(&self) -> Option<u16> {
@@ -618,7 +626,36 @@ impl Decoder {
         unit: &Av2TemporalUnit,
         index: usize,
     ) -> Result<Option<Picture>, DecodeError> {
-        let result = catch_unwind(AssertUnwindSafe(|| self.reconstruct(unit, index)))
+        self.decode(unit, index, None)
+    }
+
+    /// Decode one instruction and observe its producer's luma leaves. A map
+    /// error never discards a valid picture or changes the reference history.
+    /// A show-existing instruction has no new picture and no new blocks.
+    pub fn decode_frame_with_blocks(
+        &mut self,
+        unit: &Av2TemporalUnit,
+        index: usize,
+        max_bytes: usize,
+    ) -> Result<Option<ObservedPicture>, DecodeError> {
+        let mut capture = Capture {
+            max_bytes,
+            result: Err(block_map::BlockMapError::Unsupported),
+        };
+        let picture = self.decode(unit, index, Some(&mut capture))?;
+        Ok(picture.map(|picture| ObservedPicture {
+            picture,
+            blocks: capture.result,
+        }))
+    }
+
+    fn decode(
+        &mut self,
+        unit: &Av2TemporalUnit,
+        index: usize,
+        capture: Option<&mut Capture>,
+    ) -> Result<Option<Picture>, DecodeError> {
+        let result = catch_unwind(AssertUnwindSafe(|| self.reconstruct(unit, index, capture)))
             .unwrap_or(Err(DecodeError::BackendFailure));
         match result {
             Ok(pic) => {
@@ -640,6 +677,7 @@ impl Decoder {
         &mut self,
         unit: &Av2TemporalUnit,
         index: usize,
+        capture: Option<&mut Capture>,
     ) -> Result<Option<Picture>, DecodeError> {
         let frame = unit
             .frames()
@@ -670,7 +708,7 @@ impl Decoder {
         self.layers
             .entry(x)
             .or_default()
-            .reconstruct(unit, index, frame, self.output_mode)
+            .reconstruct(unit, index, frame, self.output_mode, capture)
     }
 }
 
@@ -689,6 +727,7 @@ impl LayerDecoder {
         index: usize,
         frame: &Av2CodedFrame,
         output_mode: OutputMode,
+        capture: Option<&mut Capture>,
     ) -> Result<Option<Picture>, DecodeError> {
         if self.active.is_none() {
             if frame.header().obu_type != Av2ObuType::ClosedLoopKey {
@@ -759,7 +798,7 @@ impl LayerDecoder {
         }
         let data = annex_b(unit, index, frame, hint, adjustments)?;
         let decoder = self.active.as_mut().ok_or(DecodeError::MissingReference)?;
-        let picture = backend_picture(decoder, quantization::packet(frame, data)?)?;
+        let picture = backend_picture(decoder, quantization::packet(frame, data)?, capture)?;
         if let Some(prepared) = motion {
             prepared.verify(&picture)?;
         }
@@ -769,13 +808,35 @@ impl LayerDecoder {
     }
 }
 
+/// A reconstruction and a separately budgeted observation, never stored in
+/// the reference slots.
+#[cfg(feature = "decode")]
+pub struct ObservedPicture {
+    pub picture: Picture,
+    pub blocks: Result<block_map::BlockMap, block_map::BlockMapError>,
+}
+
+#[cfg(feature = "decode")]
+struct Capture {
+    max_bytes: usize,
+    result: Result<block_map::BlockMap, block_map::BlockMapError>,
+}
+
 #[cfg(feature = "decode")]
 fn backend_picture(
     decoder: &mut rav2d::Decoder,
     data: Data,
+    capture: Option<&mut Capture>,
 ) -> Result<rav2d::Picture, DecodeError> {
     decoder.send_data(Some(data))?;
-    let picture = decoder.get_picture()?;
+    let picture = match capture {
+        None => decoder.get_picture()?,
+        Some(capture) => {
+            let (picture, blocks) = decoder.get_picture_with_blocks(capture.max_bytes)?;
+            capture.result = blocks;
+            picture
+        }
+    };
     match decoder.get_picture() {
         Err(Rav2dError::Again) => Ok(picture),
         Err(error) => Err(error.into()),

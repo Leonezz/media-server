@@ -76,6 +76,81 @@ fn decode_mode(units: &[Av2TemporalUnit], mode: OutputMode) -> Vec<Picture> {
         .collect()
 }
 
+#[test]
+fn block_map_budget_is_separate_from_reference_and_display_state() {
+    use codec_av2::decode::block_map::BlockMapError;
+
+    let units = assemble(IVF, &[(44, 286), (298, 551)]);
+    let expected = pixel_hash(&decode(&units));
+    for budget in [0, 1, 2048, 1 << 20] {
+        let mut decoder = Decoder::default();
+        let first = decoder
+            .decode_frame_with_blocks(&units[0], 0, budget)
+            .unwrap()
+            .unwrap();
+        if budget < 1 << 20 {
+            assert!(matches!(first.blocks, Err(BlockMapError::BudgetExceeded)));
+        } else {
+            let map = first.blocks.unwrap();
+            assert!(map.retained_bytes() <= budget);
+            assert_eq!(map.at(0, 0).unwrap().q_index, 58);
+        }
+        let second = decoder
+            .decode_frame_with_blocks(&units[1], 0, 1 << 20)
+            .unwrap()
+            .unwrap();
+        let map = second.blocks.unwrap();
+        assert_eq!(map.blocks().len(), 4);
+        assert_eq!(map.at(64, 64).unwrap().references[0].unwrap().slot, 0);
+        let third = decoder.decode_frame(&units[2], 0).unwrap().unwrap();
+        assert_eq!(
+            pixel_hash(&[first.picture, second.picture, third]),
+            expected
+        );
+    }
+}
+
+#[test]
+fn block_capture_does_not_attach_a_previous_leaf_to_tip_or_show_existing() {
+    use codec_av2::{assembly::Av2Output, decode::block_map::BlockMapError};
+
+    let (mut tips, mut repeats) = (0, 0);
+    for source in [
+        include_bytes!("data/avm-alpha-overlay.obu").as_slice(),
+        include_bytes!("data/avm-mlayer-edge.obu").as_slice(),
+    ] {
+        let units = assemble(source, &[(0, source.len())]);
+        let mut decoder = Decoder::default();
+        let mut captured = Vec::new();
+        for unit in &units {
+            for (index, frame) in unit.frames().iter().enumerate() {
+                let result = decoder
+                    .decode_frame_with_blocks(unit, index, 1 << 20)
+                    .unwrap();
+                if frame.output() == Av2Output::ShowExisting {
+                    assert!(result.is_none());
+                    repeats += 1;
+                    continue;
+                }
+                let observed = result.unwrap();
+                if frame.header().obu_type.is_tip_frame() {
+                    assert!(matches!(observed.blocks, Err(BlockMapError::Unsupported)));
+                    tips += 1;
+                } else {
+                    assert!(!observed.blocks.unwrap().blocks().is_empty());
+                }
+                captured.push(observed.picture);
+            }
+        }
+        let expected = decode(&units);
+        assert_eq!(captured.len(), expected.len());
+        for (actual, plain) in captured.iter().zip(&expected) {
+            assert_eq!(grain::visible_bytes(actual), grain::visible_bytes(plain));
+        }
+    }
+    assert!(tips > 0 && repeats > 0);
+}
+
 #[path = "decode/bridge.rs"]
 mod bridge;
 

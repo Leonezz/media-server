@@ -12,7 +12,7 @@ decode = ["dep:codec-aom", "dep:md-5", "dep:rav2d"]
 
 [dependencies]
 codec-aom = { workspace = true, optional = true }
-rav2d = { workspace = true, optional = true }
+rav2d = { workspace = true, optional = true, features = ["block-map"] }
 bytes = { workspace = true }
 codec-video-metadata = { workspace = true }
 md-5 = { workspace = true, optional = true }

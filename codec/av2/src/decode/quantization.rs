@@ -152,7 +152,7 @@ fn matrix_packets_are_independent_across_decoder_thread_counts() {
             ..Default::default()
         })
         .unwrap();
-        let mut raw = backend_picture(&mut decoder, data).unwrap();
+        let mut raw = backend_picture(&mut decoder, data, None).unwrap();
         verify(frame, &raw).unwrap();
         let bytes: Vec<u8> = (0..3)
             .flat_map(|p| raw.plane_rows_bytes(p).flatten().copied())
