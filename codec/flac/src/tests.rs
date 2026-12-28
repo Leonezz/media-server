@@ -1,3 +1,4 @@
+mod comments;
 mod frames;
 
 use crate::{ChannelAssignment, CodedNumber, FlacError, FrameBoundary, FrameHeader, StreamInfo};
@@ -92,14 +93,14 @@ where
         let plain = T::decode(&mut reader).unwrap_err();
         let (report, rest) = T::inspect_prefix(raw.slice(..len));
         assert_eq!(reader.into_inner(), rest, "cut {len}");
-        let eof = |err: FlacError| match err {
-            FlacError::Wire(WireCodecError::UnexpectedEof {
+        let eof = |err: FlacError| match yams_diagnostics::find_source::<WireCodecError>(&err) {
+            Some(WireCodecError::UnexpectedEof {
                 needed,
                 remaining,
                 unit,
                 ..
-            }) => (needed, remaining, unit),
-            other => panic!("cut {len}: {other}"),
+            }) => (*needed, *remaining, *unit),
+            _ => panic!("cut {len}: {err}"),
         };
         assert_eq!(eof(plain), eof(report.parsed.unwrap_err()), "cut {len}");
         let d = report.tree.diagnostics.first().unwrap();
