@@ -137,6 +137,20 @@ impl<'a> Sampler<'a> {
         })
     }
 
+    // §8.8.2.2 precedes the whole-picture deblocking pass. The split
+    // projection only runs with one slice and its bound LMCS mapping.
+    pub(in crate::decode) fn inverse_luma(&self, luma: &mut PicturePlane) {
+        if let Some(mapping) = &self.lmcs {
+            for row in luma.samples.chunks_mut(luma.stride).take(luma.height) {
+                for sample in &mut row[..luma.width] {
+                    let y = u32::from(*sample);
+                    let bin = mapping.map.idx_y_inv(y, mapping.min, mapping.max);
+                    *sample = mapping.map.inverse_map_luma_sample(y, bin) as u16;
+                }
+            }
+        }
+    }
+
     // §8.7.5.3 (1215)–(1218). The aligned point can be inside a CU
     // with a different origin. Record it for intra and inter alike.
     fn record(&mut self, rect: Rect) {

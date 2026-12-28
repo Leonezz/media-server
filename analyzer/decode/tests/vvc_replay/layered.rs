@@ -15,6 +15,8 @@ const TMVP_SB_ILRP: &[u8] = include_bytes!("../../../../codec/vvc/tests/vtm-tmvp
 const TMVP_SB_L0: &[u8] = include_bytes!("../../../../codec/vvc/tests/vtm-tmvp-sb-l0.vvc");
 const TMVP_SB_MER: &[u8] = include_bytes!("../../../../codec/vvc/tests/vtm-tmvp-sb-mer.vvc");
 const TMVP_SB_SPLIT: &[u8] = include_bytes!("../../../../codec/vvc/tests/vtm-tmvp-sb-split.vvc");
+const TMVP_SB_PRECISION: &[u8] =
+    include_bytes!("../../../../codec/vvc/tests/vtm-tmvp-sb-precision.vvc");
 const TMVP_SB_QUARTER: &[u8] =
     include_bytes!("../../../../codec/vvc/tests/vtm-tmvp-sb-quarter.vvc");
 const MMVD_ILRP: &[u8] = include_bytes!("../../../../codec/vvc/tests/vtm-mmvd-ilrp.vvc");
@@ -257,15 +259,16 @@ fn mixed_subblock_replay_preserves_the_cu_and_its_verified_pixels() {
             TMVP_SB_L0,
             TMVP_SB_MER,
             TMVP_SB_QUARTER,
+            TMVP_SB_SPLIT,
         ]
         .concat(),
     );
     let mut cursor = playback().video();
     // A cold seek consumes earlier PUs without collecting their block maps.
-    // Seek back across all six CVSs after the in-order decode.
-    for i in (1..60)
+    // Seek back across all seven CVSs after the in-order decode.
+    for i in (1..70)
         .step_by(2)
-        .chain([37, 23, 45, 59, 5, 19, 39, 49, 55])
+        .chain([37, 23, 45, 59, 69, 5, 19, 39, 49, 55, 65])
     {
         let DecodeState::Ready(image) = select(&mut cursor, &s, i) else {
             panic!("PU {i}");
@@ -278,7 +281,7 @@ fn mixed_subblock_replay_preserves_the_cu_and_its_verified_pixels() {
             23 | 33 => ((32, 0), (16, 8)),
             37 => ((72, 0), (8, 32)),
             45 => ((16, 0), (16, 8)),
-            55 | 59 => ((0, 0), (64, 64)),
+            55 | 59 | 65 => ((0, 0), (64, 64)),
             _ => continue,
         };
         let cu = image
@@ -299,14 +302,51 @@ fn mixed_subblock_replay_preserves_the_cu_and_its_verified_pixels() {
 }
 
 #[test]
+fn delayed_display_uses_the_deblocked_picture_and_its_descendants() {
+    let s = open("subblock-filter.vvc", ended(TMVP_SB_SPLIT));
+    let frames = assemblies(&s).unwrap().frames();
+    let events = s.presentation().displays();
+    assert_eq!((frames.len(), events.len()), (10, 5));
+    let mut cursor = playback().video();
+    let mut hash = Sha256::new();
+    // VTM -p 1 -t 4, 10-bit LE. The first B picture displayed
+    // after the IDR already depends on the corrected POC 2.
+    for (event, i) in events.iter().zip([1, 7, 5, 9, 3]) {
+        let DecodeState::Ready(image) = cursor.decode_selection(
+            &s,
+            frames[9].record,
+            VideoSelection::Display(event.id),
+            || false,
+        ) else {
+            panic!("PU {i}");
+        };
+        assert!(image.picture_hash.as_ref().is_some_and(|h| h.is_verified()));
+        assert_eq!(image.planes, ready(&mut playback().video(), &s, i));
+        for plane in image.planes.as_u16().unwrap() {
+            for sample in plane {
+                hash.update(sample.to_le_bytes());
+            }
+        }
+    }
+    assert_eq!(
+        format!("{:x}", hash.finalize()),
+        "c9d8961c4d4c7217ae462638c738946cedff4e6238a84c19611713c96b6c63f5"
+    );
+}
+
+#[test]
 fn mixed_tmvp_replays_actual_slots_and_recovers_after_an_upper_layer_subblock() {
     use codec_vvc::decode::DecodeError;
-    let s = open("temporal-merge.vvc", [TMVP_SB_SPLIT, TMVP_MIXED].concat());
+    let s = open(
+        "temporal-merge.vvc",
+        [TMVP_SB_PRECISION, TMVP_MIXED].concat(),
+    );
     let frames = assemblies(&s).unwrap().frames();
-    assert_eq!(frames.len(), 20);
+    assert_eq!(frames.len(), 22);
     let mut cursor = playback().video();
-    // The first two AUs precede the nonuniform correction at POC 2.
-    for i in [1, 3] {
+    // POC 3 has sub-quarter motion. A cold jump to POC 5 must still
+    // report the earlier failure in the upper PU of POC 3.
+    for i in [1, 3, 5, 7] {
         assert_eq!(
             ready(&mut cursor, &s, i),
             ready(&mut playback().video(), &s, i)
@@ -316,50 +356,50 @@ fn mixed_tmvp_replays_actual_slots_and_recovers_after_an_upper_layer_subblock() 
         let DecodeState::Undecodable { missing_prereq, .. } = select(cursor, &s, i) else {
             panic!("expected subblock merge refusal for PU {i}");
         };
-        assert_eq!(missing_prereq.frame_id(), frames[5].record);
+        assert_eq!(missing_prereq.frame_id(), frames[9].record);
         assert_eq!(missing_prereq.stage(), "picture.decode");
         assert_eq!(
             missing_prereq.summary(),
-            "unsupported VVC reconstruction feature: mixed SbTMVP nonuniform motion projection"
+            "unsupported VVC reconstruction feature: mixed SbTMVP nonuniform motion precision"
         );
         assert!(matches!(
             yams_diagnostics::find_source::<DecodeError>(&missing_prereq),
             Some(DecodeError::Unsupported(
-                "mixed SbTMVP nonuniform motion projection"
+                "mixed SbTMVP nonuniform motion precision"
             ))
         ));
     };
-    for i in [5, 7, 9, 5] {
+    for i in [9, 11, 9] {
         rejected(&mut cursor, i);
         rejected(&mut playback().video(), i);
     }
     // The base is hidden by the OLS. Its own preview is rejected by
     // selection, before a decoder can try to display part of the AU.
-    let DecodeState::Undecodable { missing_prereq, .. } = select(&mut cursor, &s, 4) else {
+    let DecodeState::Undecodable { missing_prereq, .. } = select(&mut cursor, &s, 8) else {
         panic!("hidden base supplied a standalone preview");
     };
-    assert_eq!(missing_prereq.frame_id(), frames[4].record);
+    assert_eq!(missing_prereq.frame_id(), frames[8].record);
     assert_eq!(
         yams_diagnostics::DiagnosticReport::capture(&missing_prereq).code(),
         "video.selection.hidden"
     );
     // After failure a fresh replay can still reach the last good AU.
     assert_eq!(
-        ready(&mut cursor, &s, 3),
-        ready(&mut playback().video(), &s, 3)
+        ready(&mut cursor, &s, 7),
+        ready(&mut playback().video(), &s, 7)
     );
-    rejected(&mut cursor, 5);
+    rejected(&mut cursor, 11);
     // A new CVS reuses both POCs. The selected ILRP is always the base
     // in this AU, not ColPic, a same-layer picture or the old CVS.
-    for i in [11, 13, 15, 17, 19, 15, 13] {
+    for i in [13, 15, 17, 19, 21, 17, 15] {
         let DecodeState::Ready(image) = select(&mut cursor, &s, i) else {
             panic!("PU {i}");
         };
         assert!(image.picture_hash.as_ref().is_some_and(|h| h.is_verified()));
         assert_eq!(image.planes, ready(&mut playback().video(), &s, i));
         let (list, slot, poc) = match i {
-            13 => (1, 0, 4),
-            15 => (0, 2, 2),
+            15 => (1, 0, 4),
+            17 => (0, 2, 2),
             _ => continue,
         };
         let first = image
@@ -371,7 +411,7 @@ fn mixed_tmvp_replays_actual_slots_and_recovers_after_an_upper_layer_subblock() 
             .visible()
             .next()
             .unwrap();
-        assert_eq!((first.skip, first.merge), (i == 13, i == 13));
+        assert_eq!((first.skip, first.merge), (i == 15, i == 15));
         let SpatialMotion::Translational(motion) = first.motion else {
             panic!()
         };

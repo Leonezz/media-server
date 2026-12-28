@@ -57,10 +57,8 @@ pub(in crate::decode) struct Grid {
 }
 
 impl Grid {
-    fn check_split(&self, deblocking_disabled: bool) -> Result<()> {
-        // Each view registers an extra transform edge. Use it only when
-        // deblocking is disabled for this slice (§8.8.3).
-        if !deblocking_disabled || self.prediction != Some(LumaFilter::Normal) {
+    fn check_split(&self) -> Result<()> {
+        if self.prediction != Some(LumaFilter::Normal) {
             return Err(DecodeError::Unsupported(match self.scope {
                 Scope::Independent => "independent SbTMVP nonuniform motion projection",
                 Scope::Mixed => NONUNIFORM,
@@ -386,8 +384,7 @@ pub(super) fn prepare<'a, R: Copy>(
     let view = if changed {
         let mv = grid.fields[0];
         if grid.fields.iter().any(|m| *m != mv) {
-            // Recovery has bound the effective SH value after PH/PPS overrides.
-            grid.check_split(walker.slice_header().sh_deblocking_filter_disabled_flag)?;
+            grid.check_split()?;
             return Ok(Projection::Split(Split { grid, input: i }));
         }
         project(field, refs, info, &i, scope, mv, None)?
@@ -477,8 +474,8 @@ impl Split<'_> {
 // HMVP. The neighbour context ORs the affine and subblock flags. Affine
 // syntax is disabled, so a later coded CU cannot inherit these CPs.
 // For a single view §8.8.3.4 uses max(8, nCb / numSb) on both grids
-// with identical edges and the same length cap. Split views require
-// deblocking to be disabled.
+// with identical edges and the same length cap. With split views,
+// Capture uses the coded CU and TU edges for the entire filter pass.
 fn project<R: Copy>(
     field: &MotionField,
     refs: &VvcSliceReferences<R>,
@@ -727,7 +724,7 @@ mod tests {
     }
 
     #[test]
-    fn split_requires_disabled_deblocking_and_quarter_samples_on_both_lists() {
+    fn split_requires_sbcol_and_quarter_samples_on_both_lists() {
         let left = MotionVector { x: 28, y: 128 };
         let l0 = MotionVector { x: -144, y: 0 };
         let l1 = MotionVector { x: -32, y: 0 };
@@ -740,25 +737,27 @@ mod tests {
             history: Vec::new(),
             prediction: Some(LumaFilter::Normal),
         };
-        grid.check_split(true).unwrap();
+        grid.check_split().unwrap();
+        grid.prediction = Some(LumaFilter::Affine);
         assert!(matches!(
-            grid.check_split(false),
+            grid.check_split(),
             Err(DecodeError::Unsupported(NONUNIFORM))
         ));
+        grid.prediction = Some(LumaFilter::Normal);
         grid.fields[1].mv_l0.y = -2;
         assert!(matches!(
-            grid.check_split(true),
+            grid.check_split(),
             Err(DecodeError::Unsupported(PRECISION))
         ));
         grid.fields[1].mv_l0 = l0;
         grid.fields[0].mv_l1.x += 1;
         assert!(matches!(
-            grid.check_split(true),
+            grid.check_split(),
             Err(DecodeError::Unsupported(PRECISION))
         ));
         grid.scope = Scope::Independent;
         assert!(matches!(
-            grid.check_split(true),
+            grid.check_split(),
             Err(DecodeError::Unsupported(
                 "independent SbTMVP nonuniform motion precision"
             ))

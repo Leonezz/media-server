@@ -5,7 +5,7 @@
 use oxideav_h266::{
     coding_tree::TreeType,
     ctu::CtuWalker,
-    inter::MotionField,
+    inter::{MotionField, MvField},
     leaf_cu::{CuPredMode, LeafCuInfo, LeafCuResidual},
     reconstruct::PictureBuffer,
 };
@@ -16,13 +16,22 @@ use crate::{
     output::{VvcReferenceSource, VvcSliceReferences},
 };
 
+mod subblocks;
 mod transforms;
 mod uniform;
+pub(super) use subblocks::SubblockEdges;
 use uniform::ProjectedTiles;
 
 type Result<T> = std::result::Result<T, DecodeError>;
 type Motion = [Option<Translation>; 2];
 const FILTER: &str = "RPR cross-tile deblocking";
+
+fn inter_motion<R: Copy>(cell: MvField, refs: &VvcSliceReferences<R>) -> Result<Motion> {
+    if !cell.available || !cell.mode_inter || !(cell.pred_flag_l0 || cell.pred_flag_l1) {
+        return Err(DecodeError::InconsistentPicture);
+    }
+    translations(cell, refs).map_err(|_| DecodeError::InconsistentPicture)
+}
 
 pub(super) struct TileEdges {
     width: u32,
@@ -91,13 +100,7 @@ impl TileEdges {
         field: &MotionField,
         refs: &VvcSliceReferences<R>,
     ) -> Result<()> {
-        let at = |x: u32, y: u32| {
-            let cell = field.get_at_luma(x as i32, y as i32);
-            if !cell.available || !cell.mode_inter || !(cell.pred_flag_l0 || cell.pred_flag_l1) {
-                return Err(DecodeError::InconsistentPicture);
-            }
-            translations(cell, refs).map_err(|_| DecodeError::InconsistentPicture)
-        };
+        let at = |x: u32, y: u32| inter_motion(field.get_at_luma(x as i32, y as i32), refs);
         if !self.needs_filter {
             self.needs_filter |= scan(
                 &mut self.left,

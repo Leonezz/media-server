@@ -10,7 +10,8 @@ use oxideav_h266::{
 
 use super::{
     BlockMap, BlockMapError, Builder, CELL, CodingUnit, InterMotion, Mode, Rect, Result,
-    Translation, edges::TileEdges,
+    Translation,
+    edges::{SubblockEdges, TileEdges},
 };
 use crate::{
     access::CodedPicture,
@@ -184,6 +185,7 @@ pub(in crate::decode) struct Capture {
     deblocking: Option<ChromaDeblocking>,
     inter_mts: bool,
     edges: Option<TileEdges>,
+    subblocks: SubblockEdges,
     crossing_sao: Option<SaoPicture>,
 }
 
@@ -228,6 +230,7 @@ impl Capture {
                 }),
             edges: (crossing && deblocking::enabled(au, &au.slices()[0]))
                 .then(|| TileEdges::new(layout.pic_width_luma, layout.pic_height_luma)),
+            subblocks: SubblockEdges::new(au, resampling && !local),
         })
     }
 
@@ -331,6 +334,7 @@ impl Capture {
                     return Err(DecodeError::Unsupported("explicit inter MTS syntax"));
                 }
                 let projected = if let Some(s) = sampler.as_deref() {
+                    self.subblocks.record(walker, info, residual, s)?;
                     if wpp_edge {
                         let poc = rows.as_ref().ok_or(DecodeError::InconsistentPicture)?.poc;
                         s.wavefront_input(walker, info, references, poc)?
@@ -352,6 +356,10 @@ impl Capture {
                 };
                 let expected = match projected {
                     Some(Projection::Split(split)) => {
+                        // Recovery has bound the PH/PPS overrides to the SH.
+                        if !walker.slice_header().sh_deblocking_filter_disabled_flag {
+                            self.subblocks.select()?;
+                        }
                         Some(split.reconstruct(walker, cu, info, references, frame)?)
                     }
                     Some(Projection::Leaf(view, expected)) => {
@@ -393,10 +401,25 @@ impl Capture {
                 return Err(DecodeError::InconsistentPicture);
             }
         }
-        let Some(rows) = &mut rows else {
+        let consumed = self.finish_slice(walker, rows.as_mut(), references, placement)?;
+        self.subblocks
+            .filter(walker, frame, sampler.as_deref(), references)?;
+        Ok(consumed)
+    }
+
+    fn finish_slice<'a, R: Copy>(
+        &mut self,
+        walker: &mut CtuWalker<'a, 'a>,
+        rows: Option<&mut Rows<'a, '_>>,
+        references: &VvcSliceReferences<R>,
+        placement: Option<(usize, Rect)>,
+    ) -> std::result::Result<u64, DecodeError> {
+        let Some(rows) = rows else {
             walker.finish_slice().map_err(backend)?;
             return Ok(walker.arith_bits_consumed());
         };
+        let full = *walker.layout();
+        let layout = rows.layout;
         // §9.3.4.3.5. A tile and the final slice both use the same
         // terminating bin of one. Only the syntax walker consumes it.
         let (consumed, source) = rows.finish(walker)?;
@@ -440,14 +463,15 @@ impl Capture {
         Ok(consumed)
     }
 
-    // Accepted tiles contribute raw samples. One picture pass runs
-    // vertical edges before horizontal ones, including intersections.
+    // A split grid has already used the original picture edges. Crossing
+    // tiles contribute raw samples to a single pass in finish(). Neither
+    // case can also run the walker's native filter chain.
     pub(in crate::decode) fn deferred_deblocking(&self) -> bool {
-        self.edges.as_ref().is_some_and(TileEdges::deferred)
+        self.edges.as_ref().is_some_and(TileEdges::deferred) || self.subblocks.applied()
     }
 
     // A missing block map is nonfatal. In contrast, even a caller that
-    // disabled collection must complete the required crossing filter.
+    // disabled collection must complete all required in-loop filters.
     pub(in crate::decode) fn finish(
         self,
         walker: &CtuWalker<'_, '_>,
@@ -456,11 +480,15 @@ impl Capture {
         if let Some(edges) = self.edges {
             edges.filter(walker, frame)?;
         }
-        if let Some(sao) = self.crossing_sao {
+        let sao = self
+            .crossing_sao
+            .as_ref()
+            .or_else(|| self.subblocks.applied().then(|| walker.sao_picture()));
+        if let Some(sao) = sao {
             let sh = walker.slice_header();
             apply_sao(
                 frame,
-                &sao,
+                sao,
                 &SaoConfig {
                     luma_used: sh.sh_sao_luma_used_flag,
                     chroma_used: sh.sh_sao_chroma_used_flag,

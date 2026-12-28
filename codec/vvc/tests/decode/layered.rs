@@ -41,6 +41,9 @@ const TMVP_SB_MER: &[u8] = include_bytes!("../vtm-tmvp-sb-mer.vvc");
 const TMVP_SB_SPLIT: &[u8] = include_bytes!("../vtm-tmvp-sb-split.vvc");
 // Same QP 46 encoder settings, this time with DeblockingFilterDisable=1.
 const TMVP_SB_QUARTER: &[u8] = include_bytes!("../vtm-tmvp-sb-quarter.vvc");
+// QP 46, 16×16 merge regions, beta/tC offsets (div2) −8 on all
+// components. A sixth AU follows the sub-quarter motion at POC 3.
+const TMVP_SB_PRECISION: &[u8] = include_bytes!("../vtm-tmvp-sb-precision.vvc");
 // Same VTM configuration with MMVD enabled. Different synthetic motion
 // drives the enhancement CU to select two ILRPs or an ILRP and an STRP.
 const MMVD_ILRP: &[u8] = include_bytes!("../vtm-mmvd-ilrp.vvc");
@@ -184,6 +187,14 @@ fn vtm_native_samples_and_hashes_match_each_pu_including_hidden_layers() {
             ],
         ),
         (
+            TMVP_SB_SPLIT,
+            [64, 96],
+            [
+                "8e7417540a29ce51845d5178a5b2fa2449e156d5dff6e02436e5ea8c5b449e99",
+                "1d9c716203cac1242021d00a5fb6a145ec164f32f7a28289a8e4d2f962b20db4",
+            ],
+        ),
+        (
             TMVP_SB_QUARTER,
             [64, 96],
             [
@@ -288,6 +299,7 @@ fn vtm_native_samples_and_hashes_match_each_pu_including_hidden_layers() {
             TMVP_SB_ILRP,
             TMVP_SB_L0,
             TMVP_SB_MER,
+            TMVP_SB_SPLIT,
             TMVP_SB_QUARTER,
         ]
         .contains(&data)
@@ -722,37 +734,114 @@ fn quarter_sample_subblocks_keep_the_original_cu_and_next_collocated_picture() {
 }
 
 #[test]
-fn a_changed_nonuniform_grid_rejects_the_whole_au_and_invalidates_the_history() {
-    let bad = projected(TMVP_SB_SPLIT);
-    let good = projected(TMVP_GRID);
+fn split_prediction_filters_only_coded_edges_and_retains_the_collocated_picture() {
+    let aus = projected(TMVP_SB_SPLIT);
     let mut order = VvcLayeredOutputOrder::default();
-    order.observe_au(&bad[0], &[0, 1]).unwrap();
-    order.observe_au(&bad[1], &[2, 3]).unwrap();
-    let next = order.observe_au(&bad[2], &[4, 5]).unwrap();
-    let lists = &next[1].batch.references[0].lists;
+    let refs = aus
+        .iter()
+        .enumerate()
+        .map(|(i, au)| {
+            order.observe_au(au, &[2 * i, 2 * i + 1]).unwrap()[1]
+                .batch
+                .references[0]
+                .clone()
+        })
+        .collect::<Vec<_>>();
+    assert_eq!(refs[2].lists[0][0].target, VvcReferenceTarget::ShortTerm(0));
+    let ilrp = refs[2].lists[1][0];
     assert!(matches!(
-        lists[0][0].target,
-        VvcReferenceTarget::ShortTerm(0)
-    ));
-    assert!(matches!(
-        lists[1][0].target,
+        ilrp.target,
         VvcReferenceTarget::InterLayer { poc: 2, .. }
     ));
-    assert!(lists[1][0].scale.unwrap().constraints_active);
-    for budget in [0, 1 << 20] {
+    assert!(ilrp.scale.unwrap().constraints_active);
+    assert_eq!(refs[4].collocated.unwrap().id(), Some(5));
+    let upper = aus[2].pictures().nth(1).unwrap();
+    assert_eq!(
+        upper.config().picture().pps_deblocking_filter_disabled_flag,
+        Some(false)
+    );
+    assert!(upper.picture_header().ph_lmcs_aps_id.is_some());
+
+    // Full maps, zero budget, no maps and a cold seek with only the
+    // target map. The next two enhancement pictures use POC 2.
+    for (first_map, budget) in [(0, 1 << 20), (0, 0), (aus.len(), 1 << 20), (4, 1 << 20)] {
         let mut decoder = LayeredDecoder::with_block_maps(budget);
-        for au in &bad[..2] {
-            assert_eq!(decoder.decode(au).unwrap().len(), 2);
-        }
-        // VTM POC 2 at (0,0), 64×64, selects L1 in every subblock
-        // (-24 or -16) and L0 (-144) in only half of them.
-        assert!(matches!(
-            failure(decoder.decode(&bad[2]), Some(1)),
-            DecodeError::Unsupported("mixed SbTMVP nonuniform motion projection")
-        ));
-        for i in [3, 2] {
+        for (i, au) in aus.iter().enumerate() {
+            let pictures = if i < first_map {
+                decoder.decode_without_block_maps(au)
+            } else {
+                decoder.decode(au)
+            }
+            .unwrap();
+            let pic = pictures[1].as_ref().unwrap();
             assert!(matches!(
-                failure(decoder.decode(&bad[i]), None),
+                pic.hash_checks().next(),
+                Some(HashCheck::Compared {
+                    y: true,
+                    chroma: Some([true, true]),
+                    ..
+                })
+            ));
+            if i < first_map {
+                assert_eq!(pic.block_map(), Err(BlockMapError::Disabled));
+            } else if budget == 0 {
+                assert_eq!(pic.block_map(), Err(BlockMapError::BudgetExceeded));
+            } else if i == 2 {
+                let map = pic.block_map().unwrap();
+                assert_eq!(map.units().len(), 4);
+                // VTM D_BLOCK_STATISTICS_ALL. In the first leaf L1 changes
+                // from −24 to −16 at x=32, where L0 (−144) also starts.
+                // The neighbouring 32×64 uses L1 (+24) throughout.
+                for (x, width) in [(0, 64), (64, 32)] {
+                    let cu = map.at(x, 0).unwrap();
+                    assert_eq!((cu.rect.width, cu.rect.height, cu.qp_y), (width, 64, 54));
+                    assert_eq!(
+                        (cu.motion, cu.skip, cu.merge),
+                        (InterMotion::Subblock, false, true)
+                    );
+                    assert_eq!(map.at(x + width - 1, 63), Some(cu));
+                }
+            } else {
+                assert!(!pic.block_map().unwrap().units().is_empty());
+            }
+            if i == 2 {
+                // D_REC_CB_*_LF, after LMCS inversion. An internal luma
+                // motion edge and the actual bottom / right TU edges.
+                assert_eq!(pic.rows(0).nth(32).unwrap()[32], 844);
+                assert_eq!(pic.rows(0).nth(63).unwrap()[0], 206);
+                assert_eq!(pic.rows(1).nth(7).unwrap()[31], 507);
+                assert_eq!(pic.rows(2).nth(7).unwrap()[31], 568);
+            }
+        }
+    }
+}
+
+#[test]
+fn subquarter_motion_rejects_the_whole_au_and_invalidates_the_history() {
+    let bad = projected(TMVP_SB_PRECISION);
+    let good = projected(TMVP_SB_SPLIT);
+    assert_eq!(bad.len(), 6);
+    for (first_map, budget) in [(0, 1 << 20), (0, 0), (bad.len(), 1 << 20), (4, 1 << 20)] {
+        let mut decoder = LayeredDecoder::with_block_maps(budget);
+        let mut decode = |i: usize| {
+            if i < first_map {
+                decoder.decode_without_block_maps(&bad[i])
+            } else {
+                decoder.decode(&bad[i])
+            }
+        };
+        for i in 0..4 {
+            assert_eq!(decode(i).unwrap().len(), 2);
+        }
+        // VTM POC 3, (0,0) 32×64, L0 uses (72,−2) and (−72,0).
+        // Rounding the first vector to quarter samples changes the grid.
+        assert!(matches!(
+            failure(decode(4), Some(1)),
+            DecodeError::Unsupported("mixed SbTMVP nonuniform motion precision")
+        ));
+        for i in [5, 4] {
+            assert!(matches!(
+                failure(decode(i), None),
                 DecodeError::MissingReference
             ));
         }
@@ -762,7 +851,7 @@ fn a_changed_nonuniform_grid_rejects_the_whole_au_and_invalidates_the_history() 
         let pictures = decoder.decode(&good[4]).unwrap();
         assert_eq!(
             native_sha256(pictures[1].as_ref().unwrap()),
-            "9f05e3e081202b8fed6e29f3b084abd294ecea95ba50d8c22c5d76171c39c5fd"
+            "a9553b8d777241492d7e5ee8b2675816ba0852a9849469e8ec192bcacd265c3d"
         );
     }
 }

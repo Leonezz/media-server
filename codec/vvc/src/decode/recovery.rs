@@ -515,7 +515,7 @@ impl Recovery {
                 &adjusted,
             )?);
         }
-        let verify_chroma = if separate {
+        let verify_chroma = if separate || capture.deferred_deblocking() {
             super::may_need_chroma_proof(au)
         } else {
             let check = capture.needs_chroma_proof(&walker, au, &frame)?;

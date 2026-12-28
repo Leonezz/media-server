@@ -20,7 +20,7 @@ use crate::decode::{
 // Independent of the optional CU map. Keep at most 64K coded
 // leaves. The motion grid allocated after the tile scratch is dropped
 // is bounded by the tile work limit at half the maximum picture area.
-const MAX_CUS: usize = 1 << 16;
+pub(super) const MAX_CUS: usize = 1 << 16;
 
 #[derive(Default)]
 pub(super) struct ProjectedTiles {
@@ -61,58 +61,21 @@ impl ProjectedTiles {
         if !self.deferred() {
             return Ok(());
         }
-        let max = max_tb_size(walker);
-        if !matches!(cu.pred_mode, CuPredMode::Inter | CuPredMode::Intra)
-            || (cu.tree != TreeType::SingleTree && cu.pred_mode != CuPredMode::Intra)
-            || (cu.pred_mode == CuPredMode::Intra
-                && (cu.cb_width.max(cu.cb_height) > max || !tus.inter_tus.is_empty()))
-        {
+        if let Some(leaf) = coded_leaf(walker, cu, tus, sampler)? {
+            self.push(cu.tree, leaf);
+        } else {
             self.stop(DecodeError::Unsupported(FILTER));
-            return Ok(());
         }
-        let (_, qp_y) =
-            Capture::quantizers(walker, cu).map_err(|_| DecodeError::InconsistentPicture)?;
-        self.push(
-            cu,
-            qp_y,
-            sampler.deblock_qps(walker, cu, tus, qp_y)?,
-            Layout::derive(cu, tus, max)?,
-        );
         Ok(())
     }
 
-    fn push(&mut self, cu: &LeafCuInfo, qp_y: i32, qp_c: [i32; 3], layout: Layout) {
+    fn push(&mut self, tree: TreeType, leaf: DeblockCu) {
         if self.cus.len() == MAX_CUS {
             self.stop(DecodeError::Limit);
             return;
         }
-        let (tu64, tb_split) = match layout {
-            Layout::Single => (None, None),
-            Layout::Split(split) => (None, Some(split)),
-            Layout::Tiled(map) => (Some(map), None),
-        };
-        self.trees.push(cu.tree);
-        self.cus.push(DeblockCu {
-            x: cu.x0,
-            y: cu.y0,
-            w: cu.cb_width,
-            h: cu.cb_height,
-            qp_y,
-            qp_c,
-            intra: cu.pred_mode == CuPredMode::Intra,
-            tu_y_coded: cu.tu_y_coded_flag,
-            tu_cb_coded: cu.tu_cb_coded_flag,
-            tu_cr_coded: cu.tu_cr_coded_flag,
-            tu_c_res_mode: cu.tu_c_res_mode,
-            bdpcm_luma: cu.intra_bdpcm_luma,
-            bdpcm_chroma: cu.intra_bdpcm_chroma,
-            plt: false,
-            ciip: false,
-            ibc: false,
-            num_sb: None,
-            tu64,
-            tb_split,
-        });
+        self.trees.push(tree);
+        self.cus.push(leaf);
     }
 
     pub(super) fn finish_tile(&mut self, at: impl Fn(u32, u32) -> Result<Motion>) -> Result<()> {
@@ -202,34 +165,98 @@ impl ProjectedTiles {
             cells_w: w,
             cells_h: h,
         };
-        let sps = walker.sps();
-        let sh = walker.slice_header();
-        let params = DeblockParams {
-            disabled: false,
-            bit_depth: sps.bit_depth_y(),
-            ctb_log2_size_y: layout.ctb_log2_size_y,
-            luma_beta_offset_div2: sh.sh_luma_beta_offset_div2,
-            luma_tc_offset_div2: sh.sh_luma_tc_offset_div2,
-            cb_beta_offset_div2: sh.sh_cb_beta_offset_div2,
-            cb_tc_offset_div2: sh.sh_cb_tc_offset_div2,
-            cr_beta_offset_div2: sh.sh_cr_beta_offset_div2,
-            cr_tc_offset_div2: sh.sh_cr_tc_offset_div2,
-            chroma_qp_offset_cb: walker.pps().pps_cb_qp_offset,
-            chroma_qp_offset_cr: walker.pps().pps_cr_qp_offset,
-            ladf: sps.tool_flags.ladf.as_ref().map(LadfTable::from_sps),
-        };
-        apply_deblocking_clipped(
-            frame,
-            &cus,
-            chroma.as_deref(),
-            Some(&grid),
-            &params,
-            u32::from(sps.sps_chroma_format_idc),
-            &[],
-            &[],
-        );
+        apply(walker, frame, &cus, chroma.as_deref(), &grid);
         Ok(())
     }
+}
+
+pub(super) fn coded_leaf(
+    walker: &CtuWalker<'_, '_>,
+    cu: &LeafCuInfo,
+    tus: &LeafCuResidual,
+    sampler: &Sampler<'_>,
+) -> Result<Option<DeblockCu>> {
+    let max = max_tb_size(walker);
+    if !matches!(cu.pred_mode, CuPredMode::Inter | CuPredMode::Intra)
+        || (cu.tree != TreeType::SingleTree && cu.pred_mode != CuPredMode::Intra)
+        || (cu.pred_mode == CuPredMode::Intra
+            && (cu.cb_width.max(cu.cb_height) > max || !tus.inter_tus.is_empty()))
+    {
+        return Ok(None);
+    }
+    let (_, qp_y) =
+        Capture::quantizers(walker, cu).map_err(|_| DecodeError::InconsistentPicture)?;
+    Ok(Some(record(
+        cu,
+        qp_y,
+        sampler.deblock_qps(walker, cu, tus, qp_y)?,
+        Layout::derive(cu, tus, max)?,
+    )))
+}
+
+pub(super) fn record(cu: &LeafCuInfo, qp_y: i32, qp_c: [i32; 3], layout: Layout) -> DeblockCu {
+    let (tu64, tb_split) = match layout {
+        Layout::Single => (None, None),
+        Layout::Split(split) => (None, Some(split)),
+        Layout::Tiled(map) => (Some(map), None),
+    };
+    DeblockCu {
+        x: cu.x0,
+        y: cu.y0,
+        w: cu.cb_width,
+        h: cu.cb_height,
+        qp_y,
+        qp_c,
+        intra: cu.pred_mode == CuPredMode::Intra,
+        tu_y_coded: cu.tu_y_coded_flag,
+        tu_cb_coded: cu.tu_cb_coded_flag,
+        tu_cr_coded: cu.tu_cr_coded_flag,
+        tu_c_res_mode: cu.tu_c_res_mode,
+        bdpcm_luma: cu.intra_bdpcm_luma,
+        bdpcm_chroma: cu.intra_bdpcm_chroma,
+        plt: false,
+        ciip: false,
+        ibc: false,
+        num_sb: None,
+        tu64,
+        tb_split,
+    }
+}
+
+pub(super) fn apply(
+    walker: &CtuWalker<'_, '_>,
+    frame: &mut PictureBuffer,
+    cus: &[DeblockCu],
+    chroma: Option<&[DeblockCu]>,
+    grid: &DeblockMvGrid,
+) {
+    let layout = walker.layout();
+    let sps = walker.sps();
+    let sh = walker.slice_header();
+    let params = DeblockParams {
+        disabled: false,
+        bit_depth: sps.bit_depth_y(),
+        ctb_log2_size_y: layout.ctb_log2_size_y,
+        luma_beta_offset_div2: sh.sh_luma_beta_offset_div2,
+        luma_tc_offset_div2: sh.sh_luma_tc_offset_div2,
+        cb_beta_offset_div2: sh.sh_cb_beta_offset_div2,
+        cb_tc_offset_div2: sh.sh_cb_tc_offset_div2,
+        cr_beta_offset_div2: sh.sh_cr_beta_offset_div2,
+        cr_tc_offset_div2: sh.sh_cr_tc_offset_div2,
+        chroma_qp_offset_cb: walker.pps().pps_cb_qp_offset,
+        chroma_qp_offset_cr: walker.pps().pps_cr_qp_offset,
+        ladf: sps.tool_flags.ladf.as_ref().map(LadfTable::from_sps),
+    };
+    apply_deblocking_clipped(
+        frame,
+        cus,
+        chroma,
+        Some(grid),
+        &params,
+        u32::from(sps.sps_chroma_format_idc),
+        &[],
+        &[],
+    );
 }
 
 pub(super) fn motion_cell(motion: Motion) -> Option<DeblockMvCell> {
@@ -274,7 +301,7 @@ mod tests {
                 tree,
                 ..Default::default()
             };
-            tiles.push(&cu, 33, [21, 22, 23], Layout::Single);
+            tiles.push(cu.tree, record(&cu, 33, [21, 22, 23], Layout::Single));
         }
         tiles.finish_tile(|_, _| unreachable!("intra")).unwrap();
         let records = tiles.records(true).unwrap();
@@ -296,13 +323,13 @@ mod tests {
         };
         for needs_filter in [false, true] {
             let mut tiles = ProjectedTiles::default();
-            tiles.push(&cu, 33, [21, 22, 23], Layout::Single);
+            tiles.push(cu.tree, record(&cu, 33, [21, 22, 23], Layout::Single));
             tiles.finish_tile(|_, _| unreachable!("intra")).unwrap();
             tiles.cus.resize(MAX_CUS - 1, tiles.cus[0]);
-            tiles.push(&cu, 34, [22, 23, 24], Layout::Single);
+            tiles.push(cu.tree, record(&cu, 34, [22, 23, 24], Layout::Single));
             assert!(tiles.deferred());
             assert_eq!(tiles.cus.len(), MAX_CUS);
-            tiles.push(&cu, 35, [23, 24, 25], Layout::Single);
+            tiles.push(cu.tree, record(&cu, 35, [23, 24, 25], Layout::Single));
             assert!(!tiles.deferred());
             let prefix = tiles.records(needs_filter);
             if needs_filter {
