@@ -412,16 +412,24 @@ fn every_wpp_row_counts_towards_the_intra_bin_bound() {
         );
     }
 
-    // Beyond both proofs only the native final position is visible.
+    // Row 49 exceeds the picture-wide bin bound. Direct column storage
+    // still fits, including the final partial CTU row.
     let over = include_bytes!("../../vtm-wpp-slices-sparse-over.vvc");
     let pictures = alongside(over, BUDGET * 2);
     assert_eq!(
         native_sha256(&pictures[0]),
         "b88b58dd4240cea6d1b7ccec98d64978f19082258b9a751e41ce0f3bded8e707"
     );
-    assert_eq!(
-        pictures[0].block_map(),
-        Err(BlockMapError::Unsupported("tile or slice partitions"))
+    let map = pictures[0].block_map().unwrap();
+    assert_eq!(map.units().len(), 400);
+    let last = map.at(511, 3079).unwrap();
+    assert_eq!((last.slice_index, last.ctu_address), (7, 391));
+    check_termination(
+        over,
+        0,
+        985,
+        "VVC slice 7, CABAC subset 47 at slice data RBSP byte 94, local CTU row 47",
+        "byte_alignment_bit_equal_to_zero",
     );
     let extra = [&over[..988], &[1], &over[988..]].concat();
     check_bad_tail(

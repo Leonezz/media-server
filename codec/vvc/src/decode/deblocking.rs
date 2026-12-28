@@ -123,11 +123,19 @@ impl FilterPlan {
     }
 }
 
-#[derive(Clone, Copy, PartialEq, Eq)]
-pub(super) struct ColumnLimits {
-    pub(super) raw: usize,
-    pub(super) projected: usize,
-    pub(super) motion: bool,
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum ColumnLimits {
+    // Intra-only, unsplit directional views. No raw CU or motion copy.
+    Intra {
+        luma: usize,
+        chroma: usize,
+    },
+    // Inter needs motion. ISP needs the original split for the second pass.
+    Projected {
+        raw: usize,
+        projected: usize,
+        motion: bool,
+    },
 }
 
 impl ColumnLimits {
@@ -276,15 +284,23 @@ fn column_limits(
     // ISP keeps one chroma record and implicit 32-sample transforms
     // also respect these minima. The two component copies together
     // therefore fit the same upper bound as the raw records.
-    let projected = if !motion && format == VvcChromaFormat::Yuv420 && min_cb == 4 {
+    let grid = u64::from(size.0.div_ceil(4)) * u64::from(size.1.div_ceil(4));
+    let grids = grid.div_ceil(per_record as u64);
+    let separate = !motion && format == VvcChromaFormat::Yuv420 && min_cb == 4;
+    if separate && !isp {
+        return (raw + grids <= MAX_CUS as u64).then_some(ColumnLimits::Intra {
+            luma: cells as usize,
+            chroma: extra as usize,
+        });
+    }
+    let projected = if separate {
         raw
     } else if extra == 0 && !isp {
         cells
     } else {
         2 * cells
     };
-    let grid = u64::from(size.0.div_ceil(4)) * u64::from(size.1.div_ceil(4));
-    (raw + projected + grid.div_ceil(per_record as u64) <= MAX_CUS as u64).then_some(ColumnLimits {
+    (raw + projected + grids <= MAX_CUS as u64).then_some(ColumnLimits::Projected {
         raw: raw as usize,
         projected: projected as usize,
         motion,
@@ -445,11 +461,24 @@ mod tests {
         // 17,472 cells, up to 8,736 local chroma leaves, two 17,472
         // component copies and 4,368 grid units use 65,520 slots.
         let fit = column_limits((128, 2184), Yuv420, 4, Inter).unwrap();
-        assert_eq!((fit.raw, fit.projected), (26_208, 34_944));
-        assert!(fit.motion);
+        assert_eq!(
+            fit,
+            ColumnLimits::Projected {
+                raw: 26_208,
+                projected: 34_944,
+                motion: true
+            }
+        );
         assert!(column_limits((128, 2192), Yuv420, 4, Inter).is_none());
         let mono = column_limits((128, 2192), Monochrome, 4, Inter).unwrap();
-        assert_eq!((mono.raw, mono.projected), (17_536, 17_536));
+        assert_eq!(
+            mono,
+            ColumnLimits::Projected {
+                raw: 17_536,
+                projected: 17_536,
+                motion: true
+            }
+        );
         assert!(column_limits((128, 8200), Yuv420, 8, Inter).is_some());
         for format in [Yuv422, Yuv444] {
             assert!(column_limits((128, 800), format, 4, Inter).is_none());
@@ -457,23 +486,34 @@ mod tests {
         assert!(column_limits((u32::MAX, u32::MAX), Yuv420, 4, Inter).is_none());
         assert!(!within_work_limit((3840, 2160), 30));
 
-        // Pure intra still needs two lookup grids, plus the row and
-        // column masks. At height 2,640 this charges 65,472 slots.
+        // Direct component storage still needs both lookup grids and
+        // the row/column masks. At height 5,120 this uses all 65,536 slots.
         let joint = Intra {
             dual: false,
             isp: false,
         };
-        let fit = column_limits((128, 2640), Yuv420, 4, joint).unwrap();
-        assert_eq!((fit.raw, fit.projected), (31_680, 31_680));
-        assert!(!fit.motion);
-        assert!(column_limits((128, 2648), Yuv420, 4, joint).is_none());
+        let fit = column_limits((128, 5120), Yuv420, 4, joint).unwrap();
+        assert_eq!(
+            fit,
+            ColumnLimits::Intra {
+                luma: 40_960,
+                chroma: 20_480
+            }
+        );
+        assert!(column_limits((128, 5128), Yuv420, 4, joint).is_none());
         let dual = Intra {
             dual: true,
             isp: false,
         };
-        let fit = column_limits((256, 1568), Yuv420, 4, dual).unwrap();
-        assert_eq!((fit.raw, fit.projected), (31_360, 31_360));
-        assert!(column_limits((256, 1576), Yuv420, 4, dual).is_none());
+        let fit = column_limits((256, 3032), Yuv420, 4, dual).unwrap();
+        assert_eq!(
+            fit,
+            ColumnLimits::Intra {
+                luma: 48_512,
+                chroma: 12_128
+            }
+        );
+        assert!(column_limits((256, 3040), Yuv420, 4, dual).is_none());
         assert!(column_limits((128, 7440), Yuv420, 8, dual).is_some());
         assert!(column_limits((128, 7448), Yuv420, 8, dual).is_none());
         let isp = Intra {
@@ -481,7 +521,15 @@ mod tests {
             isp: true,
         };
         let fit = column_limits((128, 2640), Yuv420, 4, isp).unwrap();
-        assert_eq!((fit.raw, fit.projected), (31_680, 31_680));
+        assert_eq!(
+            fit,
+            ColumnLimits::Projected {
+                raw: 31_680,
+                projected: 31_680,
+                motion: false
+            }
+        );
+        assert!(column_limits((128, 2648), Yuv420, 4, isp).is_none());
         assert!(column_limits((128, 9632), Yuv420, 8, isp).is_some());
         assert!(column_limits((128, 9640), Yuv420, 8, isp).is_none());
     }

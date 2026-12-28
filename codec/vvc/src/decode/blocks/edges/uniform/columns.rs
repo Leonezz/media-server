@@ -5,8 +5,8 @@
 use oxideav_h266::leaf_cu::InterTu;
 
 use super::{
-    super::TileEdges, CELL, CtuWalker, DeblockCu, DeblockMvCell, DecodeError, PictureBuffer,
-    ProjectedTiles, Result, TreeType, apply_excluding, motion_grid,
+    super::TileEdges, CELL, CtuWalker, DeblockCu, DeblockMvCell, DeblockMvGrid, DecodeError,
+    PictureBuffer, ProjectedTiles, Result, TreeType, apply_excluding, motion_grid,
 };
 use crate::decode::{Rect, deblocking::ColumnLimits};
 
@@ -21,52 +21,187 @@ const _: () = {
     assert!(record >= ColumnLimits::INTRA_CELLS * lookups);
 };
 
+#[derive(Default)]
+struct Components {
+    luma: Vec<DeblockCu>,
+    chroma: Vec<DeblockCu>,
+}
+
+impl Components {
+    // The previous right column becomes the next left one. Translate
+    // just the retained filter records, never the observed CU geometry.
+    fn advance(&mut self, join: u32) {
+        for plane in [&mut self.luma, &mut self.chroma] {
+            plane.retain_mut(|cu| {
+                if cu.x < join {
+                    return false;
+                }
+                cu.x -= join;
+                true
+            });
+        }
+    }
+}
+
 pub(super) struct Window {
-    pub(super) limits: ColumnLimits,
+    limits: ColumnLimits,
     origin: u32,
+    direct: Components,
 }
 
 impl ProjectedTiles {
-    // §§8.8.3.3–5. Directional exclusions act on leading edges only.
-    // An intra transform boundary has bS 2 with the adjacent TB sizes
-    // on both sides. Use the validated TU records as filter geometry,
-    // retaining CU quantizers, component flags and per-TU joint mode.
-    // The original prediction, motion and observation keep CU geometry.
-    pub(super) fn push_intra_transforms(
+    // §§8.8.3.3–5. A transform group must fit both component budgets
+    // before appending its first record. Without ISP the same intra
+    // geometry serves both directions, so build the final grids here.
+    pub(super) fn push_column(
         &mut self,
         tree: TreeType,
-        cu: DeblockCu,
+        mut cu: DeblockCu,
         tus: &[InterTu],
     ) -> Result<()> {
-        let Some(window) = &self.columns else {
-            return Err(DecodeError::InconsistentPicture);
+        let window = self
+            .columns
+            .as_mut()
+            .ok_or(DecodeError::InconsistentPicture)?;
+        let count = if let Some(map) = cu.tu64 {
+            if !cu.intra || map.tile() != 32 || tus.is_empty() {
+                return Err(DecodeError::InconsistentPicture);
+            }
+            tus.len()
+        } else {
+            1
         };
-        if !cu.intra || cu.tu64.is_none_or(|map| map.tile() != 32) || tus.is_empty() {
-            return Err(DecodeError::InconsistentPicture);
+        let luma = tree != TreeType::DualTreeChroma;
+        let chroma = tree != TreeType::DualTreeLuma;
+        match window.limits {
+            ColumnLimits::Intra { luma: y, chroma: c } => {
+                if !cu.intra || cu.tb_split.is_some() || cu.num_sb.is_some() {
+                    return Err(DecodeError::InconsistentPicture);
+                }
+                if (luma && count > y.saturating_sub(window.direct.luma.len()))
+                    || (chroma && count > c.saturating_sub(window.direct.chroma.len()))
+                {
+                    return Err(DecodeError::Limit);
+                }
+                cu.x =
+                    cu.x.checked_sub(window.origin)
+                        .ok_or(DecodeError::InconsistentPicture)?;
+            }
+            ColumnLimits::Projected { raw, .. } => {
+                if count > raw.saturating_sub(self.cus.len()) {
+                    return Err(DecodeError::Limit);
+                }
+            }
         }
-        if tus.len() > window.limits.raw.saturating_sub(self.cus.len()) {
-            return Err(DecodeError::Limit);
+        let mut append = |leaf| match window.limits {
+            ColumnLimits::Intra { .. } => {
+                if luma {
+                    window.direct.luma.push(leaf);
+                }
+                if chroma {
+                    window.direct.chroma.push(leaf);
+                }
+            }
+            ColumnLimits::Projected { .. } => {
+                self.trees.push(tree);
+                self.cus.push(leaf);
+            }
+        };
+        if cu.tu64.is_none() {
+            append(cu);
+            return Ok(());
         }
         // Layout::derive checked these exact rectangles against the
         // implicit transform tree before producing the per-TB map.
         for tu in tus {
-            self.push(
-                tree,
-                DeblockCu {
-                    x: cu.x + tu.x,
-                    y: cu.y + tu.y,
-                    w: tu.w,
-                    h: tu.h,
-                    tu_y_coded: tu.tu_y_coded,
-                    tu_cb_coded: tu.tu_cb_coded,
-                    tu_cr_coded: tu.tu_cr_coded,
-                    tu_c_res_mode: tu.tu_c_res_mode,
-                    tu64: None,
-                    ..cu
-                },
-            );
+            append(DeblockCu {
+                x: cu.x + tu.x,
+                y: cu.y + tu.y,
+                w: tu.w,
+                h: tu.h,
+                tu_y_coded: tu.tu_y_coded,
+                tu_cb_coded: tu.tu_cb_coded,
+                tu_cr_coded: tu.tu_cr_coded,
+                tu_c_res_mode: tu.tu_c_res_mode,
+                tu64: None,
+                ..cu
+            });
         }
         Ok(())
+    }
+
+    fn project_pair(
+        &self,
+        pair: Rect,
+        completed: u32,
+        projected: usize,
+        motion: bool,
+        rows: &mut [u32],
+    ) -> Result<(Components, Option<DeblockMvGrid>, bool)> {
+        let isp = self.cus.iter().any(|cu| cu.tb_split.is_some());
+        let luma_len = self
+            .trees
+            .iter()
+            .filter(|&&t| t != TreeType::DualTreeChroma)
+            .count();
+        let chroma_len = if isp || self.trees.iter().any(|&t| t != TreeType::SingleTree) {
+            self.trees
+                .iter()
+                .filter(|&&t| t != TreeType::DualTreeLuma)
+                .count()
+        } else {
+            0
+        };
+        if luma_len + chroma_len > projected {
+            return Err(DecodeError::Limit);
+        }
+        let mut luma = Vec::with_capacity(luma_len);
+        let mut chroma = Vec::with_capacity(chroma_len);
+        for (&cu, &tree) in self.cus.iter().zip(&self.trees) {
+            // Only validated ISP can still have interior edges here.
+            if cu.x < pair.x
+                || cu.x + cu.w > pair.x + pair.width
+                || cu.y + cu.h > pair.height
+                || (!motion && !cu.intra)
+                || cu.tu64.is_some()
+                || (tree == TreeType::DualTreeChroma && cu.tb_split.is_some())
+                || cu.num_sb.is_some()
+            {
+                return Err(DecodeError::InconsistentPicture);
+            }
+            let cu = DeblockCu {
+                x: cu.x - pair.x,
+                ..cu
+            };
+            rows[(cu.y / CELL) as usize] = cu.y;
+            if tree != TreeType::DualTreeChroma {
+                luma.push(vertical_luma(cu, completed)?);
+            }
+            if tree != TreeType::DualTreeLuma && chroma_len > 0 {
+                chroma.push(DeblockCu {
+                    tb_split: None,
+                    ..cu
+                });
+            }
+        }
+        // §8.8.3.5 settles every intra edge before considering motion.
+        // The projection above checked each CU, including chroma leaves.
+        let grid = if motion {
+            let field = self
+                .trees
+                .iter()
+                .zip(&self.motion)
+                .filter_map(|(&tree, &cell)| (tree != TreeType::DualTreeChroma).then_some(cell));
+            Some(motion_grid(
+                (pair.width / CELL) as usize,
+                (pair.height / CELL) as usize,
+                luma.iter().zip(field),
+            )?)
+        } else {
+            None
+        };
+
+        Ok((Components { luma, chroma }, grid, isp))
     }
 }
 
@@ -106,12 +241,26 @@ impl TileEdges {
         self.left = Vec::new();
         self.above = Vec::new();
         self.needs_filter = true;
+        let (raw, direct) = match limits {
+            ColumnLimits::Intra { luma, chroma } => (
+                0,
+                Components {
+                    luma: Vec::with_capacity(luma),
+                    chroma: Vec::with_capacity(chroma),
+                },
+            ),
+            ColumnLimits::Projected { raw, .. } => (raw, Components::default()),
+        };
         self.projected = ProjectedTiles {
-            cus: Vec::with_capacity(limits.raw),
-            trees: Vec::with_capacity(limits.raw),
-            motion: Vec::with_capacity(limits.raw),
+            cus: Vec::with_capacity(raw),
+            trees: Vec::with_capacity(raw),
+            motion: Vec::with_capacity(raw),
             failed: None,
-            columns: Some(Window { limits, origin: 0 }),
+            columns: Some(Window {
+                limits,
+                origin: 0,
+                direct,
+            }),
         };
     }
 
@@ -154,73 +303,39 @@ impl TileEdges {
         }
         let last = end == self.width;
         let n = records.trees.len();
-        let isp = records.cus.iter().any(|cu| cu.tb_split.is_some());
         let completed = if origin == 0 { 0 } else { join };
-        let luma_len = records
-            .trees
-            .iter()
-            .filter(|&&t| t != TreeType::DualTreeChroma)
-            .count();
-        let chroma_len = if isp || records.trees.iter().any(|&t| t != TreeType::SingleTree) {
-            records
-                .trees
-                .iter()
-                .filter(|&&t| t != TreeType::DualTreeLuma)
-                .count()
-        } else {
-            0
-        };
-        if luma_len + chroma_len > window.limits.projected {
-            return Err(DecodeError::Limit);
-        }
-        let mut luma = Vec::with_capacity(luma_len);
-        let mut chroma = (chroma_len > 0).then(|| Vec::with_capacity(chroma_len));
         let mut rows = vec![0; (self.height / CELL) as usize];
-        for (&cu, &tree) in records.cus.iter().zip(&records.trees) {
-            // Only validated ISP can still have interior edges here.
-            if cu.x < origin
-                || cu.x + cu.w > end
-                || cu.y + cu.h > self.height
-                || (!window.limits.motion && !cu.intra)
-                || cu.tu64.is_some()
-                || (tree == TreeType::DualTreeChroma && cu.tb_split.is_some())
-                || cu.num_sb.is_some()
-            {
-                return Err(DecodeError::InconsistentPicture);
+        let mut temporary;
+        let (planes, grid, isp) = match window.limits {
+            ColumnLimits::Intra { .. } => {
+                let planes = &mut window.direct;
+                if planes.luma.is_empty() || planes.chroma.is_empty() || !records.cus.is_empty() {
+                    return Err(DecodeError::InconsistentPicture);
+                }
+                for cu in planes.luma.iter().chain(&planes.chroma) {
+                    if cu.x + cu.w > width || cu.y + cu.h > self.height {
+                        return Err(DecodeError::InconsistentPicture);
+                    }
+                    rows[(cu.y / CELL) as usize] = cu.y;
+                }
+                (planes, None, false)
             }
-            let cu = DeblockCu {
-                x: cu.x - origin,
-                ..cu
-            };
-            rows[(cu.y / CELL) as usize] = cu.y;
-            if tree != TreeType::DualTreeChroma {
-                luma.push(vertical_luma(cu, completed)?);
+            ColumnLimits::Projected {
+                projected, motion, ..
+            } => {
+                let pair = Rect {
+                    x: origin,
+                    width,
+                    ..rect
+                };
+                let (views, grid, isp) =
+                    records.project_pair(pair, completed, projected, motion, &mut rows)?;
+                temporary = views;
+                (&mut temporary, grid, isp)
             }
-            if tree != TreeType::DualTreeLuma
-                && let Some(grid) = &mut chroma
-            {
-                grid.push(DeblockCu {
-                    tb_split: None,
-                    ..cu
-                });
-            }
-        }
-        // §8.8.3.5 settles every intra edge before considering motion.
-        // The projection above checked each CU, including chroma leaves.
-        let grid = if window.limits.motion {
-            let field = records
-                .trees
-                .iter()
-                .zip(&records.motion)
-                .filter_map(|(&tree, &cell)| (tree != TreeType::DualTreeChroma).then_some(cell));
-            Some(motion_grid(
-                (width / CELL) as usize,
-                (self.height / CELL) as usize,
-                luma.iter().zip(field),
-            )?)
-        } else {
-            None
         };
+        let luma = &mut planes.luma;
+        let chroma = (!planes.chroma.is_empty()).then_some(planes.chroma.as_slice());
         // The exposed P-side transform may be narrower than one
         // 4x4 cell. Its leading edge also belongs to the completed
         // column. Keep the original chroma blocks on their own grid.
@@ -243,8 +358,8 @@ impl TileEdges {
         apply_excluding(
             walker,
             scratch,
-            &luma,
-            chroma.as_deref(),
+            luma,
+            chroma,
             grid.as_ref(),
             &columns[..prefix],
             if last && !isp { &[] } else { &rows },
@@ -273,8 +388,8 @@ impl TileEdges {
             apply_excluding(
                 walker,
                 scratch,
-                &luma[..left(&luma)],
-                chroma.as_deref().map(|cus| &cus[..left(cus)]),
+                &luma[..left(luma)],
+                chroma.map(|cus| &cus[..left(cus)]),
                 grid.as_ref(),
                 &columns,
                 &[],
@@ -293,9 +408,15 @@ impl TileEdges {
         records.cus.drain(..release);
         records.trees.drain(..release);
         records.motion.drain(..release);
-        window.origin = rect.x;
         if last {
             records.columns = None;
+        } else {
+            let window = records
+                .columns
+                .as_mut()
+                .ok_or(DecodeError::InconsistentPicture)?;
+            window.direct.advance(join);
+            window.origin = rect.x;
         }
         Ok(())
     }
@@ -328,4 +449,76 @@ fn copy_columns(
         }
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use oxideav_h266::{deblock::Tu64CbfMap, leaf_cu::LeafCuInfo};
+
+    use super::{
+        super::{Layout, record},
+        *,
+    };
+
+    #[test]
+    fn either_component_can_stop_a_joint_group_before_it_is_written() {
+        let cu = LeafCuInfo {
+            cb_width: 64,
+            cb_height: 32,
+            ..Default::default()
+        };
+        let leaf = record(
+            &cu,
+            30,
+            [31, 32, 33],
+            Layout::Tiled(Tu64CbfMap {
+                tile_log2: 5,
+                ..Default::default()
+            }),
+        );
+        let first = InterTu {
+            w: 32,
+            h: 32,
+            ..Default::default()
+        };
+        let units = [first.clone(), InterTu { x: 32, ..first }];
+        for (luma, chroma) in [(3, 4), (4, 3)] {
+            let mut edges = TileEdges::new(128, 64);
+            edges.start_columns(ColumnLimits::Intra { luma, chroma });
+            let records = &mut edges.projected;
+            records
+                .push_column(TreeType::SingleTree, leaf, &units)
+                .unwrap();
+            assert!(matches!(
+                records.push_column(TreeType::SingleTree, DeblockCu { y: 32, ..leaf }, &units),
+                Err(DecodeError::Limit)
+            ));
+            assert!(matches!(
+                records.push_column(
+                    TreeType::DualTreeLuma,
+                    DeblockCu {
+                        intra: false,
+                        ibc: true,
+                        ..leaf
+                    },
+                    &units
+                ),
+                Err(DecodeError::InconsistentPicture)
+            ));
+            records.finish_tile(|_, _| unreachable!()).unwrap();
+            assert_eq!(
+                (
+                    records.cus.capacity(),
+                    records.trees.capacity(),
+                    records.motion.capacity()
+                ),
+                (0, 0, 0)
+            );
+            let direct = &records.columns.as_ref().unwrap().direct;
+            for plane in [&direct.luma, &direct.chroma] {
+                assert_eq!(plane.len(), 2);
+                assert_eq!((plane[0].x, plane[1].x), (0, 32));
+            }
+        }
+    }
 }

@@ -69,8 +69,8 @@ impl ProjectedTiles {
             return Ok(());
         }
         if let Some(leaf) = coded_leaf(walker, cu, tus, sampler)? {
-            if self.columns.is_some() && leaf.tu64.is_some() {
-                self.push_intra_transforms(cu.tree, leaf, &tus.inter_tus)?;
+            if self.columns.is_some() {
+                self.push_column(cu.tree, leaf, &tus.inter_tus)?;
             } else {
                 self.push(cu.tree, leaf);
             }
@@ -81,7 +81,7 @@ impl ProjectedTiles {
     }
 
     fn push(&mut self, tree: TreeType, leaf: DeblockCu) {
-        if self.cus.len() == self.columns.as_ref().map_or(MAX_CUS, |c| c.limits.raw) {
+        if self.cus.len() == MAX_CUS {
             self.stop(DecodeError::Limit);
             return;
         }
@@ -367,7 +367,7 @@ mod tests {
         use oxideav_h266::{deblock::Tu64CbfMap, leaf_cu::InterTu};
 
         let mut edges = TileEdges::new(128, 64);
-        edges.start_columns(ColumnLimits {
+        edges.start_columns(ColumnLimits::Projected {
             raw: 3,
             projected: 6,
             motion: false,
@@ -389,10 +389,10 @@ mod tests {
             ..Default::default()
         };
         let units = [first.clone(), InterTu { x: 32, ..first }];
-        tiles.push_intra_transforms(cu.tree, leaf, &units).unwrap();
+        tiles.push_column(cu.tree, leaf, &units).unwrap();
         assert_eq!(tiles.cus.len(), 2);
         assert!(matches!(
-            tiles.push_intra_transforms(cu.tree, DeblockCu { y: 32, ..leaf }, &units),
+            tiles.push_column(cu.tree, DeblockCu { y: 32, ..leaf }, &units),
             Err(DecodeError::Limit)
         ));
         assert_eq!((tiles.cus.len(), tiles.trees.len()), (2, 2));
