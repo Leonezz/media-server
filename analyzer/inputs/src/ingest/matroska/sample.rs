@@ -56,6 +56,13 @@ fn codec(track: &Track, prores: Option<ProResSampleEntryKind>) -> CodecKind {
         return opaque();
     }
     match (track.track_type, track.codec_id.as_str()) {
+        (1, matroska_formats::MPEG2_VIDEO_CODEC_ID) => MPEG2_VIDEO,
+        (
+            1,
+            matroska_formats::MPEG4_VISUAL_AP_CODEC_ID
+            | matroska_formats::MPEG4_VISUAL_ASP_CODEC_ID
+            | matroska_formats::MPEG4_VISUAL_SP_CODEC_ID,
+        ) => MPEG4_VISUAL,
         (1, "V_MPEG4/ISO/AVC") => AVC,
         (1, "V_MPEGH/ISO/HEVC") => HEVC,
         (1, matroska_formats::VVC_CODEC_ID) => VVC,
@@ -95,11 +102,14 @@ fn has_config(codec: &CodecKind) -> bool {
     )
 }
 
-// VVC CodecPrivate and CodecState carry a VVCDecoderConfigurationRecord.
-// Until that record is parsed, even a lace that resembles an elementary
-// NAL must remain an opaque container record.
+// A registered track identity alone does not authorize sample parsing.
+// Keep VVC opaque until its configuration establishes NAL framing. MPEG
+// visual families need their own sequence grammar before indexing.
 fn has_sample_syntax(codec: &CodecKind) -> bool {
-    codec.id().is_some() && codec != &VVC
+    !matches!(
+        codec.id(),
+        None | Some(VVC_ID | MPEG2_VIDEO_ID | MPEG4_VISUAL_ID)
+    )
 }
 
 fn separate_alpha(track: &Track) -> bool {

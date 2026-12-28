@@ -1619,6 +1619,156 @@ mod parameter_batches {
     }
 }
 
+fn return_to_first_slot(stbl: &mut SampleTableBox, b: SampleEntry, first: &[u8], second: &[u8]) {
+    stbl.stsd.entries.push(b);
+    stbl.stsc.entries = [1, 2, 1]
+        .into_iter()
+        .enumerate()
+        .map(|(i, slot)| StscEntry {
+            first_chunk: NonZeroU32::new(i as u32 + 1).unwrap(),
+            samples_per_chunk: 1,
+            sample_description_index: NonZeroU32::new(slot).unwrap(),
+        })
+        .collect();
+    stbl.stco.offsets = vec![0, first.len() as u64, (first.len() + second.len()) as u64];
+}
+
+// Two mp4v descriptions can name different coding families even when the
+// first four bytes of each sample agree (sequence header versus GOV).
+fn mp4v_entry(oti: ObjectTypeIndication, config: Option<&'static [u8]>) -> SampleEntry {
+    let mut esds = EsdsBox::decode_exact(
+        &b"\0\0\0\0\x03\x15\0\x01\0\x04\x0d\x20\x11\0\0\0\0\0\0\0\0\0\0\0\x06\x01\x02"[..],
+    )
+    .unwrap();
+    let dc = esds.es_descriptor.decoder_config.as_mut().unwrap();
+    dc.object_type_indication = oti;
+    dc.decoder_specific_info = config.map(Bytes::from_static);
+    SampleEntry::Mp4v {
+        visual: VisualSampleEntryHeader::new(160, 96),
+        esds,
+        pasp: None,
+        btrt: None,
+        visual_ext: Default::default(),
+    }
+}
+
+#[test]
+fn mp4v_keeps_family_and_initialization_per_selected_slot() {
+    use analyzer_inputs::codecs::{MPEG2_VIDEO, MPEG4_VISUAL};
+    use mp4_formats::descriptors::ObjectTypeIndication::{Mpeg2VisualMain, Mpeg4Visual};
+    let dsi = b"\x00\x00\x01\xb0\xf1";
+    let first = b"\0\0\x01\xb3\x0a\0\x60";
+    let second = b"\0\0\x01\xb3\0\0";
+    for swap in [false, true] {
+        let m2 = mp4v_entry(Mpeg2VisualMain, None);
+        let m4 = mp4v_entry(Mpeg4Visual, Some(dsi));
+        let (a, b, p, q, expected, other, oti) = if swap {
+            (
+                m4,
+                m2,
+                &second[..],
+                &first[..],
+                MPEG4_VISUAL,
+                MPEG2_VIDEO,
+                0x20,
+            )
+        } else {
+            (
+                m2,
+                m4,
+                &first[..],
+                &second[..],
+                MPEG2_VIDEO,
+                MPEG4_VISUAL,
+                0x61,
+            )
+        };
+        let s = video_file(a, &[p, q, p], |stbl| return_to_first_slot(stbl, b, p, q));
+        let t = &s.tracks[0];
+        let info = t.container_info.as_ref().unwrap();
+        assert_eq!(t.codec, expected);
+        assert_eq!((t.width, t.height), (Some(160), Some(96)));
+        assert_eq!(info.sample_entry_fourcc.as_deref(), Some("mp4v"));
+        assert_eq!(info.esds_object_type_indication, Some(oti));
+        let caps = s.track_capabilities(t.id).unwrap();
+        assert!(
+            caps.discovered
+                && !caps.syntax_inspectable
+                && !caps.preview_compatible
+                && !caps.demux_supported
+        );
+        assert_eq!(s.indexed_samples(t.id), 0);
+        let desc = s.mp4_descriptions(t.id);
+        assert_eq!(desc.len(), 2);
+        let m2 = &desc[usize::from(swap)];
+        let m4 = &desc[usize::from(!swap)];
+        assert!(
+            desc.iter()
+                .all(|d| d.status == Mp4DescriptionStatus::Unsupported
+                    && d.es.unwrap().stream_type == StreamType::VisualStream)
+        );
+        assert_eq!(m2.es.unwrap().object_type, Mpeg2VisualMain);
+        assert!(m2.record.is_none());
+        assert_eq!(m4.es.unwrap().object_type, Mpeg4Visual);
+        let range = m4.record.clone().unwrap();
+        assert!(m4.range.start <= range.start && m4.range.end >= range.end);
+        assert_eq!(s.source.slice(range).unwrap(), dsi);
+        assert_eq!(s.frames.len(), 3);
+        for (i, (codec, payload)) in [(&expected, p), (&other, q), (&expected, p)]
+            .into_iter()
+            .enumerate()
+        {
+            let f = &s.frames[i];
+            assert_eq!(&f.codec, codec);
+            assert_eq!(f.pts_ms, 40 * i as i64);
+            assert_eq!(f.kind, FrameKind::Unit);
+            assert!(f.sub_units.is_empty() && !f.is_corrupted);
+            assert_eq!(s.source.slice(f.payload_range.clone()).unwrap(), payload);
+        }
+    }
+}
+
+#[test]
+fn mp4v_invalid_and_external_slots_cannot_steal_their_neighbours_configuration() {
+    use analyzer_inputs::codecs::MPEG2_VIDEO;
+    let sample: &[u8] = b"\0\0\x01\xb3";
+    let a = mp4v_entry(ObjectTypeIndication::Mpeg2VisualMain, None);
+    let mut b = mp4v_entry(ObjectTypeIndication::Mpeg4Visual, Some(b"\0\0\x01\xb0"));
+    let (movie, payload) = video_layout(a.clone(), &[sample; 3], |stbl| {
+        return_to_first_slot(stbl, b.clone(), sample, sample)
+    });
+    let mut data = build_mp4(&movie, &payload).to_vec();
+    let second = data
+        .windows(4)
+        .enumerate()
+        .filter(|(_, w)| *w == b"esds")
+        .nth(1)
+        .unwrap()
+        .0;
+    data[second + 8] = 0; // Not an ES_Descriptor.
+    let s = analyzer_inputs::Inputs::from_bytes("bad-slot.mp4", data.into(), None).unwrap();
+    let desc = s.mp4_descriptions(s.tracks[0].id);
+    assert_eq!(desc.len(), 2);
+    assert_eq!(desc[1].status, Mp4DescriptionStatus::Invalid);
+    assert!(desc[1].es.is_none() && desc[1].record.is_none());
+    assert_eq!(s.frames.len(), 3);
+    assert_eq!(s.frames[0].codec, MPEG2_VIDEO);
+    assert!(matches!(s.frames[1].codec, CodecKind::Unknown(_)));
+    assert_eq!(s.frames[2].codec, MPEG2_VIDEO);
+    let SampleEntry::Mp4v { visual, .. } = &mut b else {
+        unreachable!()
+    };
+    visual.data_reference_index = 2;
+    let s = video_file(a, &[sample; 3], |stbl| {
+        return_to_first_slot(stbl, b, sample, sample)
+    });
+    let desc = s.mp4_descriptions(s.tracks[0].id);
+    assert_eq!(desc[1].status, Mp4DescriptionStatus::NonLocal);
+    assert_eq!(s.frames.len(), 2);
+    assert!(s.frames.iter().all(|f| f.codec == MPEG2_VIDEO));
+    assert_eq!(s.frames[1].pts_ms, 80);
+}
+
 #[test]
 fn mixed_video_descriptions_keep_the_avc_samples_inspectable_in_both_orders() {
     use mp4_formats::boxes::VvcSampleEntryKind;
@@ -1639,17 +1789,7 @@ fn mixed_video_descriptions_keep_the_avc_samples_inspectable_in_both_orders() {
             (avc_entry(), vvc, idr.as_slice(), opaque)
         };
         let s = video_file(a, &[first, second, first], |stbl| {
-            stbl.stsd.entries.push(b);
-            stbl.stsc.entries = [1, 2, 1]
-                .into_iter()
-                .enumerate()
-                .map(|(i, slot)| StscEntry {
-                    first_chunk: NonZeroU32::new(i as u32 + 1).unwrap(),
-                    samples_per_chunk: 1,
-                    sample_description_index: NonZeroU32::new(slot).unwrap(),
-                })
-                .collect();
-            stbl.stco.offsets = vec![0, first.len() as u64, (first.len() + second.len()) as u64];
+            return_to_first_slot(stbl, b, first, second);
         });
         let track = s.tracks[0].id;
         let caps = s.track_capabilities(track).unwrap();

@@ -209,6 +209,12 @@ pub fn track_row(s: &AnalysisSession, t: &MediaTrack, verbose: bool) -> Value {
         }
         if let Some(info) = &t.container_info {
             row["encrypted"] = info.encrypted.into();
+            if let Some(fourcc) = &info.sample_entry_fourcc {
+                row["sample_entry"] = json!(fourcc);
+            }
+            if let Some(oti) = info.esds_object_type_indication {
+                row["esds_object_type_indication"] = oti.into();
+            }
             row["declared_samples"] = info.declared_sample_count.into();
         }
     }

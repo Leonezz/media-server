@@ -31,7 +31,7 @@ use crate::{
             VisualSampleExtensions,
         },
     },
-    descriptors::EsdsBox,
+    descriptors::{DecoderConfigDescriptor, EsdsBox},
     errors::{Mp4FormatError, Mp4FormatResult},
     fourcc::FourCC,
     header::{
@@ -938,7 +938,7 @@ impl VvcSampleEntryKind {
     direct_only,
     spec = media_standards::ISO_14496_14_2020,
     syntax = "6.7.2",
-    doc = "Required `EsdsBox` (`esds`) child carrying MPEG-4 descriptors inside an `mp4a` entry."
+    doc = "Required `esds` child carrying MPEG-4 Systems descriptors in `mp4v` or `mp4a`."
 )]
 #[wire_scope(wave, direct_only, spec = media_standards::QTFF, doc = "QuickTime sound description extension carrying the original audio format and decoder configuration.")]
 #[wire_scope(
@@ -1039,6 +1039,15 @@ pub enum SampleEntry {
         kind: QuickTimeVideoKind,
         visual: VisualSampleEntryHeader,
         quicktime: QuickTimeImageDescription,
+        pasp: Option<PixelAspectRatioBox>,
+        btrt: Option<BitRateBox>,
+        visual_ext: VisualSampleExtensions,
+    },
+    /// The ES descriptor identifies the object type. The same FourCC
+    /// can carry MPEG-4 Part 2 or an MPEG-2 Video profile.
+    Mp4v {
+        visual: VisualSampleEntryHeader,
+        esds: EsdsBox,
         pasp: Option<PixelAspectRatioBox>,
         btrt: Option<BitRateBox>,
         visual_ext: VisualSampleExtensions,
@@ -1197,6 +1206,23 @@ impl SampleEntry {
                 kind,
                 visual,
                 quicktime,
+                pasp: children.pasp,
+                btrt: children.btrt,
+                visual_ext: children.visual_ext,
+            });
+        }
+        if format == FourCC::MP4V {
+            let visual = c.scope(f.visual, VisualSampleEntryHeader::decode_wire)?;
+            let mut children = VisualChildren::default();
+            let mut esds = None;
+            children.read(c, format, VisualEntry::Mp4v(&mut esds))?;
+            let esds = esds.ok_or(Mp4FormatError::MissingRequiredBox {
+                parent: format,
+                child: FourCC::ESDS,
+            })?;
+            return Ok(Self::Mp4v {
+                visual,
+                esds,
                 pasp: children.pasp,
                 btrt: children.btrt,
                 visual_ext: children.visual_ext,
@@ -1585,6 +1611,7 @@ impl SampleEntry {
     pub fn data_reference_index(&self) -> u16 {
         match self {
             Self::QuickTimeVideo { visual, .. }
+            | Self::Mp4v { visual, .. }
             | Self::Avc { visual, .. }
             | Self::Hevc { visual, .. }
             | Self::Vvc { visual, .. }
@@ -1620,6 +1647,17 @@ impl SampleEntry {
         }
     }
 
+    /// The descriptor belonging to this description slot, if present.
+    /// The optional initialization bytes are independent of the object type.
+    pub fn es_decoder_config(&self) -> Option<&DecoderConfigDescriptor> {
+        match self {
+            Self::Mp4a { esds, .. } | Self::Mp4v { esds, .. } => {
+                esds.es_descriptor.decoder_config.as_ref()
+            }
+            _ => None,
+        }
+    }
+
     /// The original decoder record payload, excluding box and descriptor headers.
     pub fn decoder_record(&self) -> Option<&Bytes> {
         match self {
@@ -1630,12 +1668,9 @@ impl SampleEntry {
             #[cfg(feature = "av2")]
             Self::Av2 { config, .. } => Some(config.as_bytes()),
             Self::Vp8 { vpcc, .. } | Self::Vp9 { vpcc, .. } => Some(vpcc),
-            Self::Mp4a { esds, .. } => esds
-                .es_descriptor
-                .decoder_config
-                .as_ref()?
-                .decoder_specific_info
-                .as_ref(),
+            Self::Mp4v { .. } | Self::Mp4a { .. } => {
+                self.es_decoder_config()?.decoder_specific_info.as_ref()
+            }
             Self::Opus { dops, .. } => Some(dops),
             Self::Ac3 { dac3, .. } => Some(dac3),
             Self::Eac3 { dec3, .. } => Some(dec3),
@@ -1647,6 +1682,7 @@ impl SampleEntry {
         match self {
             Self::Avc { kind, .. } => kind.fourcc(),
             Self::QuickTimeVideo { kind, .. } => kind.fourcc(),
+            Self::Mp4v { .. } => FourCC::MP4V,
             Self::Eac3 { .. } => FourCC::EC_3,
             Self::Hevc { kind, .. } => kind.fourcc(),
             Self::Vvc { kind, .. } => kind.fourcc(),
@@ -1706,6 +1742,18 @@ impl SampleEntry {
                 visual.write_visual(&mut w, Some(quicktime));
                 write_extensions(&mut w, pasp, btrt, visual_ext)?;
                 quicktime.write_extensions(&mut w)?;
+            }
+            Self::Mp4v {
+                visual,
+                esds,
+                pasp,
+                btrt,
+                visual_ext,
+            } => {
+                let mut w = ByteWriter::new(&mut body);
+                visual.encode(&mut w)?;
+                w.write_slice(&encode_box(FourCC::ESDS, esds)?);
+                write_extensions(&mut w, pasp, btrt, visual_ext)?;
             }
             Self::Avc {
                 visual,
@@ -1979,6 +2027,17 @@ impl SampleEntry {
     ) -> Mp4FormatResult<Self> {
         let orig_format = self.format();
         let (enc_format, visual, audio, children) = match self {
+            Self::Mp4v {
+                visual,
+                esds,
+                pasp,
+                btrt,
+                visual_ext,
+            } => {
+                let mut kids = vec![esds_child(esds)?];
+                push_visual_kids(&mut kids, pasp, btrt, visual_ext)?;
+                (FourCC::ENCV, Some(visual.clone()), None, kids)
+            }
             Self::Avc {
                 visual,
                 avcc,
@@ -2038,9 +2097,7 @@ impl SampleEntry {
                 btrt,
                 chnl,
             } => {
-                let mut esds_buf = BytesMut::new();
-                esds.encode(&mut ByteWriter::new(&mut esds_buf))?;
-                let mut kids = vec![RawBox::new(FourCC::ESDS, esds_buf.freeze())];
+                let mut kids = vec![esds_child(esds)?];
                 push_audio_kids(&mut kids, btrt, chnl)?;
                 (FourCC::ENCA, None, Some(audio.clone()), kids)
             }
@@ -2180,6 +2237,12 @@ fn read_cstr<C: ByteCursor>(
     Ok(s)
 }
 
+fn esds_child(esds: &EsdsBox) -> Mp4FormatResult<RawBox> {
+    let mut buf = BytesMut::new();
+    esds.encode(&mut ByteWriter::new(&mut buf))?;
+    Ok(RawBox::new(FourCC::ESDS, buf.freeze()))
+}
+
 fn push_visual_kids(
     kids: &mut Vec<RawBox>,
     pasp: &Option<PixelAspectRatioBox>,
@@ -2294,6 +2357,7 @@ fn extract_visual_children<C: ByteCursor>(
 
 enum VisualEntry<'a> {
     Record(FourCC),
+    Mp4v(&'a mut Option<EsdsBox>),
     #[cfg(feature = "av2")]
     Av2(Av2SampleEntryKind),
     QuickTime(&'a mut QuickTimeImageDescription),
@@ -2362,6 +2426,7 @@ impl VisualChildren {
         let (required, is_av2) = match entry {
             #[cfg(feature = "av2")]
             VisualEntry::Av2(kind) => (Some(kind.config_fourcc()), true),
+            VisualEntry::Mp4v(_) => (Some(FourCC::ESDS), false),
             VisualEntry::Record(FourCC::VVCC) => (Some(FourCC::VVCC), false),
             _ => (None, false),
         };
@@ -2410,6 +2475,14 @@ impl VisualChildren {
                         self.pixi = Some(sub.scope(f.pixi, Av2PixelInformationBox::decode_wire)?);
                         return finish_exact_sub(sub);
                     }
+                }
+                if let VisualEntry::Mp4v(esds) = &mut entry
+                    && t == FourCC::ESDS
+                {
+                    let parsed = sub.scope(f.esds, EsdsBox::decode_wire)?;
+                    finish_exact_sub(sub)?;
+                    **esds = Some(parsed);
+                    return Ok(());
                 }
                 if let VisualEntry::Record(kind) = &entry
                     && t == *kind

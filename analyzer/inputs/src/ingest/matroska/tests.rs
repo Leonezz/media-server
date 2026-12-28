@@ -242,6 +242,57 @@ fn open_mkv(data: &[&[u8]]) -> crate::AnalysisSession {
 }
 
 #[test]
+fn mpeg_video_track_identity_preserves_raw_laces_without_claiming_picture_syntax() {
+    let private = element(&[0x63, 0xa2], b"\0\0\x01\xb0\xf1");
+    let compressed = element(&[0x62, 0x40], b"\x50\x34\x88\x42\x54\x81\x03\x42\x55\x81!");
+    let transform = element(&[0x6d, 0x80], &compressed);
+    for (id, expected) in [
+        ("V_MPEG2", codecs::MPEG2_VIDEO),
+        ("V_MPEG4/ISO/SP", codecs::MPEG4_VISUAL),
+        ("V_MPEG4/ISO/ASP", codecs::MPEG4_VISUAL),
+        ("V_MPEG4/ISO/AP", codecs::MPEG4_VISUAL),
+    ] {
+        let tracks = tracks(
+            &[
+                entry(1, 1, id.as_bytes(), &private),
+                entry(2, 2, id.as_bytes(), &[]),
+                entry(3, 1, id.as_bytes(), &transform),
+                entry(4, 1, b"V_MPEG4/MS/V3", &[]),
+                entry(5, 1, b"V_MPEG4/ISO/ASP2", &[]),
+                entry(6, 1, b"V_MPEG1", &[]),
+            ]
+            .concat(),
+        );
+        let pair = block(b"\x81\0\x21\x84\x01\0\0\x01\xb3\0\0\x01\xb6");
+        let s = open_mkv(&[&tracks, CLUSTER, b"\xe7\x80", &pair]);
+        let t = &s.tracks[0];
+        assert_eq!(t.codec, expected);
+        let metadata = s.matroska_track(t.id).unwrap();
+        assert_eq!(metadata.codec_id, id);
+        assert!(metadata.codec_private.is_some());
+        assert!(t.decoder_config.is_none());
+        assert!(s.tracks[1..].iter().all(|t| t.codec.id().is_none()));
+        let caps = s.track_capabilities(t.id).unwrap();
+        assert!(caps.discovered && caps.demux_supported && caps.indexed);
+        assert!(!caps.syntax_inspectable && !caps.preview_compatible);
+        assert_eq!(
+            caps.reason,
+            Some(crate::TrackCapabilityReason::NoPreviewDecoder {
+                codec: expected.clone()
+            })
+        );
+        assert_eq!(s.indexed_samples(t.id), 0);
+        assert_eq!(s.frames.len(), 2);
+        for (f, raw) in s.frames.iter().zip([b"\0\0\x01\xb3", b"\0\0\x01\xb6"]) {
+            assert_eq!(f.kind, FrameKind::Unit);
+            assert_eq!(f.codec, expected);
+            assert!(f.sub_units.is_empty() && !f.is_corrupted);
+            assert_eq!(s.source.slice(f.payload_range.clone()).unwrap(), raw);
+        }
+    }
+}
+
+#[test]
 fn vvc_identity_does_not_turn_opaque_laces_into_elementary_nals() {
     use crate::TrackCapabilityReason;
 

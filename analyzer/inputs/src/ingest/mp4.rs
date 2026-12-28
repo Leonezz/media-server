@@ -9,7 +9,7 @@ mod duration;
 mod enhanced;
 mod inventory;
 
-pub use description::{Mp4Description, Mp4DescriptionStatus};
+pub use description::{Mp4Description, Mp4DescriptionStatus, Mp4EsDeclaration};
 pub use duration::{Mp4Duration, Mp4DurationLookup, Mp4DurationSource, Mp4Durations};
 pub use inventory::{MovieInventory, Mp4BoxPosition, Mp4Stream, SampleSync};
 

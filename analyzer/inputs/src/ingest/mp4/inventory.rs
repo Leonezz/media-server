@@ -423,6 +423,12 @@ impl Mp4Stream {
                     format: extent.format.0,
                     range: absolute(&extent.range),
                     record,
+                    es: entry.and_then(|e| e.es_decoder_config()).map(|dc| {
+                        description::Mp4EsDeclaration {
+                            object_type: dc.object_type_indication,
+                            stream_type: dc.stream_type,
+                        }
+                    }),
                     status,
                     color: entry.and_then(description::color),
                     local,
