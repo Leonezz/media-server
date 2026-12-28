@@ -373,6 +373,10 @@ fn consecutive_past_only_tip_outputs_match_avm() {
             &include_bytes!("../data/avm-tip-past.obu")[..],
             "18f71205f02228e2c1f4176ed49bbe9b8a0a857242903c76cbaeb992848f44a4",
         ),
+        (
+            &include_bytes!("../data/avm-tip-explicit-q.obu")[..],
+            "03cdae3090a13cc6f9d8c3cad957038869f1060006a10d186e6b79834b9f76c8",
+        ),
     ] {
         let units = assemble(bytes, &[(0, bytes.len())]);
         for mode in [OutputMode::Reconstruction, OutputMode::Display] {
@@ -385,6 +389,12 @@ fn consecutive_past_only_tip_outputs_match_avm() {
             }
             assert_eq!(format!("{:x}", digest.finalize()), expected);
         }
+        let original: Vec<_> = units
+            .iter()
+            .flat_map(|unit| unit.obus())
+            .flat_map(|r| r.obu.encode_to_vec().unwrap())
+            .collect();
+        assert_eq!(original, bytes);
     }
 }
 
@@ -412,7 +422,7 @@ fn a_coincident_hidden_tip_must_not_replace_the_second_past_picture() {
 }
 
 #[test]
-fn explicit_tip_quantization_is_inspected_but_not_fed_to_an_incompatible_backend() {
+fn explicit_tip_quantization_requires_the_exact_base_index_and_both_ac_deltas() {
     let mut bytes = include_bytes!("../data/avm-tip-past-mono.obu")[..78].to_vec();
     bytes[19] |= 4; // enable_tip_explicit_qp
     bytes.extend_from_slice(&[6, 0x38, 0xe0, 0x4a, 0xc5, 64, 0x40]);
@@ -433,6 +443,31 @@ fn explicit_tip_quantization_is_inspected_but_not_fed_to_an_incompatible_backend
     ] {
         assert!(matches!(
             result,
+            Err(DecodeError::Unsupported("explicit TIP quantization"))
+        ));
+    }
+    // 88 is the rounded mean of 35 and 140. An 8-bit override with this
+    // value gives the same AVM output as the original implicit stream.
+    bytes[83] = 88;
+    let units = assemble(&bytes, &[(0, bytes.len())]);
+    assert_eq!(
+        units[2].frames()[0].info().quantization.unwrap().base_q_idx,
+        88
+    );
+    let plain = include_bytes!("../data/avm-tip-past-mono.obu");
+    let implicit = assemble(plain, &[(0, 84)]);
+    assert_eq!(
+        grain::visible_bytes(&decode(&units)[2]),
+        grain::visible_bytes(&decode(&implicit)[2]),
+    );
+    // The first 10-bit output codes separate U and V AC deltas. Flip
+    // just the low bit of the base, U or V without moving the filter.
+    for (offset, mask) in [(143, 0x20), (144, 0x10), (145, 0x10)] {
+        let mut bytes = include_bytes!("../data/avm-tip-explicit-q.obu").to_vec();
+        bytes[offset] ^= mask;
+        let units = assemble(&bytes, &[(0, bytes.len())]);
+        assert!(matches!(
+            check_unit(&units[2]),
             Err(DecodeError::Unsupported("explicit TIP quantization"))
         ));
     }

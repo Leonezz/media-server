@@ -366,6 +366,75 @@ fn tip_outputs_select_the_last_two_past_pictures_and_keep_the_weight_bits() {
 }
 
 #[test]
+fn explicit_tip_quantization_preserves_each_chroma_delta_and_the_following_flags() {
+    // Repacked AVM 1.0.0 10-bit 4:2:0 ramp. Four explicit TIP outputs
+    // alternate separate and shared chroma and coded and inferred zeros.
+    let bytes = include_bytes!("../data/avm-tip-explicit-q.obu");
+    let units = assemble_records(bytes, &[(0, bytes.len())]);
+    let mut state = Av2ReferenceState::default();
+    for (i, unit) in units.iter().enumerate() {
+        let frame = &unit.frames()[0];
+        if i >= 2 {
+            let record = &unit.obus()[frame.obu_range().start];
+            let payload = record.obu.payload();
+            let ctx = Av2FrameContext {
+                header: frame.header(),
+                sequence: frame.config().sequence(),
+                multi_frame: None,
+                references: Some(&state),
+                first_picture_in_tu: true,
+            };
+            let report = Av2FrameInfo::inspect_bytes_with(payload.clone(), ctx);
+            let info = report.parsed.unwrap();
+            assert_eq!(&info, frame.info());
+            assert_partition(&report.tree, payload.len());
+            let field = |path: &str| {
+                report
+                    .tree
+                    .find_by_path(&format!("frame_header_info.{path}"))
+            };
+            assert!(field("inherited_tip_base_q_idx").is_none());
+            let j = i - 2;
+            let q = info.quantization.unwrap();
+            assert_eq!(q.base_q_idx, [159, 174, 167, 171][j]);
+            assert_eq!(q.diff_uv_delta, j % 2 == 0);
+            assert_eq!(
+                q.delta_q_u_ac.unwrap().delta_q,
+                [Some(0), None, None, Some(0)][j]
+            );
+            assert_eq!(
+                q.delta_q_v_ac.map(|v| v.delta_q),
+                [Some(Some(0)), None, Some(None), None][j]
+            );
+            let base = field("quantization.base_q_idx").unwrap();
+            let start = 34 + 3 * j;
+            assert_eq!(base.value, SyntaxValue::UInt(q.base_q_idx.into()));
+            assert_eq!(base.span.start, BitPos::from_total_bits(0, start));
+            assert_eq!(base.span.end, BitPos::from_total_bits(0, start + 9));
+            assert_eq!(
+                report.tree.node_at_bit(base.span.start),
+                BitHit::Node(base.id)
+            );
+            let filter = field("tip_filter.allow_df_sub_pu").unwrap();
+            assert_eq!(
+                filter.span.start,
+                BitPos::from_total_bits(0, [60, 48, 52, 61][j])
+            );
+            assert_eq!(filter.value, SyntaxValue::Bool(j != 2));
+            assert_eq!(
+                report.tree.node_at_bit(filter.span.start),
+                BitHit::Node(filter.id)
+            );
+            assert_eq!(
+                info.tip_filter.unwrap().apply_deblocking_filter_tip,
+                matches!(j, 0 | 3)
+            );
+        }
+        state.observe(frame, true);
+    }
+}
+
+#[test]
 fn invalid_tip_pairs_are_rejected_at_the_enabling_bit() {
     fn reject(units: &[Av2TemporalUnit], payload: &[u8], field: &str, bit: usize) {
         let mut state = Av2ReferenceState::default();

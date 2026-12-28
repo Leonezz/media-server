@@ -457,6 +457,7 @@ pub(crate) enum SequenceBoundary {
     SegmentConfig,
     OrderHintBits,
     ExplicitFlag,
+    TipExplicitQp,
     RestorationChroma,
     TileConfigStart,
     TileConfigEnd,

@@ -199,6 +199,7 @@ impl Av2SequenceInterConfig {
         let enable_cwp = !single && b.bit(f.enable_cwp)?;
         let enable_imp_msk_bld = !single && b.bit(f.enable_imp_msk_bld)?;
         let enable_df_sub_pu = !single && b.bit(f.enable_df_sub_pu)?;
+        mark(super::SequenceBoundary::TipExplicitQp, b);
         let enable_tip_explicit_qp = enable_tip
             && !disable_tip_output
             && enable_df_sub_pu

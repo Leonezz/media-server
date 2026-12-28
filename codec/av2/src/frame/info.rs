@@ -65,6 +65,15 @@ pub(crate) struct SwitchWiener {
     pub(crate) reference_classes: u8,
 }
 
+/// Original quantization_params() boundary for a TIP output and the
+/// §5.18.2 base index the same pair would imply without the override.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct ExplicitTipQuantization {
+    pub(crate) start_from_end: u16,
+    pub(crate) width: u16,
+    pub(crate) inferred_base_q_idx: u16,
+}
+
 /// A switch reference is excluded from primary selection (§5.18.2) and
 /// has no outgoing edges during motion-field sorting (§7.8).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -180,6 +189,8 @@ pub struct Av2FrameInfo {
     // Ineligible grids have no reuse decision at this position.
     #[wire(skip)]
     pub(crate) tile_reuse_from_end: Option<u16>,
+    #[wire(skip)]
+    pub(crate) explicit_tip_q: Option<ExplicitTipQuantization>,
     // Distances from the end of frame_header() to our_ref and each
     // is_global decision, including inferred identities (§5.18.9.1).
     #[wire(skip)]
@@ -400,6 +411,7 @@ impl Av2FrameInfo {
             header_bits: None,
             post_tile_info_bits: None,
             tile_reuse_from_end: None,
+            explicit_tip_q: None,
             global_motion_bits: [0; 1 + super::references::REFS_PER_FRAME as usize],
             switch_header: None,
             switch_reference: None,
@@ -684,16 +696,19 @@ impl Av2FrameInfo {
         })?;
         self.prediction = Some(prediction);
         let mut tile_reuse = None;
+        let mut explicit_tip_q = None;
         if kind.is_tip_frame() {
+            let [first_q, second_q] = prediction
+                .tip_reference_pair
+                .expect("validated TIP output")
+                .map(|i| refs.pictures[usize::from(i)].base_q_idx);
+            let q = (first_q + second_q).div_ceil(2);
             if seq.sequence_inter_config.enable_tip_explicit_qp {
+                let before = b.available_bits_up_to(MAX_HEADER_BYTES * 8);
                 self.quantization =
                     Some(b.scope(f.quantization, |b| Av2Quantization::parse(b, seq, true))?);
+                explicit_tip_q = Some((before, b.available_bits_up_to(MAX_HEADER_BYTES * 8), q));
             } else {
-                let [first_q, second_q] = prediction
-                    .tip_reference_pair
-                    .expect("validated TIP output")
-                    .map(|i| refs.pictures[usize::from(i)].base_q_idx);
-                let q = (first_q + second_q).div_ceil(2);
                 self.inherited_q = Some(q);
                 b.computed(f.inherited_tip_base_q_idx, || {
                     (SyntaxValue::UInt(q.into()), None)
@@ -724,11 +739,16 @@ impl Av2FrameInfo {
             self.record_primary(b, refs, self.base_q_idx().expect("TIP or BRU quantizer"));
         }
         self.grain(b, seq)?;
+        let end = b.available_bits_up_to(MAX_HEADER_BYTES * 8);
+        if let Some((before, after, inferred_base_q_idx)) = explicit_tip_q {
+            self.explicit_tip_q = Some(ExplicitTipQuantization {
+                start_from_end: Self::header_distance(before, end)?,
+                width: Self::header_distance(before, after)?,
+                inferred_base_q_idx,
+            });
+        }
         if let Some(start) = tile_reuse {
-            self.tile_reuse_from_end = Some(Self::header_distance(
-                start,
-                b.available_bits_up_to(MAX_HEADER_BYTES * 8),
-            )?);
+            self.tile_reuse_from_end = Some(Self::header_distance(start, end)?);
         }
         Ok(())
     }

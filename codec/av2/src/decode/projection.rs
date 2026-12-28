@@ -99,6 +99,7 @@ fn backend_sequence(frame: &Av2CodedFrame) -> Result<Option<Av2Obu>, DecodeError
     let explicit =
         !seq.prefix.single_picture_header_flag && !seq.sequence_inter_config.explicit_ref_frame_map;
     let hint_width = needs_hint_width(seq);
+    let tip_q = seq.sequence_inter_config.enable_tip_explicit_qp;
     let single_size = mfh::inherited_size(frame).filter(|_| seq.prefix.single_picture_header_flag);
     let fixed_table = mfh::fixed_table(seq);
     let local_tiles = mfh::local_tiles(frame)?;
@@ -108,6 +109,7 @@ fn backend_sequence(frame: &Av2CodedFrame) -> Result<Option<Av2Obu>, DecodeError
     if !temporal
         && !explicit
         && !hint_width
+        && !tip_q
         && single_size.is_none()
         && !fixed_table
         && !local_tiles
@@ -122,6 +124,7 @@ fn backend_sequence(frame: &Av2CodedFrame) -> Result<Option<Av2Obu>, DecodeError
     let mut tiles = 0..0;
     let mut hint_bit = 0;
     let mut explicit_bit = 0;
+    let mut tip_q_bit = 0;
     let mut restoration_chroma_bit = 0;
     let mut expected = Av2SequenceHeader::parse_with_boundaries(
         &mut MsbBitReader::new(original.payload()),
@@ -132,6 +135,7 @@ fn backend_sequence(frame: &Av2CodedFrame) -> Result<Option<Av2Obu>, DecodeError
             SequenceBoundary::TemporalEnd => table.end = b.position_bits(),
             SequenceBoundary::OrderHintBits => hint_bit = b.position_bits(),
             SequenceBoundary::ExplicitFlag => explicit_bit = b.position_bits(),
+            SequenceBoundary::TipExplicitQp => tip_q_bit = b.position_bits(),
             SequenceBoundary::RestorationChroma => restoration_chroma_bit = b.position_bits(),
             SequenceBoundary::TileConfigStart => tiles.start = b.position_bits(),
             SequenceBoundary::TileConfigEnd => tiles.end = b.position_bits(),
@@ -188,6 +192,14 @@ fn backend_sequence(frame: &Av2CodedFrame) -> Result<Option<Av2Obu>, DecodeError
         input.skip_bits(1).map_err(Av2CodecError::from)?;
         output.write_bit(true);
         expected.sequence_inter_config.explicit_ref_frame_map = true;
+    }
+    if tip_q {
+        // rav2d skips explicit TIP quantizers. Project the whole sequence
+        // from its restart so no declaration can clear live references.
+        copy_to(&mut input, &mut output, tip_q_bit)?;
+        input.skip_bits(1).map_err(Av2CodecError::from)?;
+        output.write_bit(false);
+        expected.sequence_inter_config.enable_tip_explicit_qp = false;
     }
     if let Some(mut tools) = mono_restoration {
         // §5.18.7.11 signals restoration only for NumPlanes. rav2d reads
@@ -398,6 +410,17 @@ fn reframed_tiles(
         header.obu_type = Av2ObuType::RegularTileGroup;
     }
     let end = usize::from(header.obu_type.is_tile_group()) + header_bits as usize;
+    if let Some(q) = info.explicit_tip_q {
+        // check_frame proved equivalence. Remove only quantization_params()
+        // before §5.18.2's filter flags and any tile_info() or grain syntax.
+        let start = end
+            .checked_sub(usize::from(q.start_from_end))
+            .ok_or_else(invalid)?;
+        copy_to(&mut input, &mut output, start)?;
+        input
+            .skip_bits(u32::from(q.width))
+            .map_err(Av2CodecError::from)?;
+    }
     mfh::write_tiles(frame, end, &mut input, &mut output)?;
     if info.tile_groups.is_empty() {
         // Standalone TIP and inactive frames terminate with trailing_bits().
@@ -516,6 +539,7 @@ pub(super) fn annex_b(
     };
     let sequence = restart.then(|| projected.as_ref().unwrap_or_else(|| config.sequence()));
     let joined = (frame.info().tile_groups.len() > 1
+        || frame.info().explicit_tip_q.is_some()
         || mfh::needs_reframe(frame)?
         || needs_hint_change(frame, hint)
         || needs_reference_map(frame)
@@ -600,6 +624,12 @@ pub(super) fn check_backend_references(
             || hdr.tip.global_wtd_idx != prediction.tip_global_wtd_index.unwrap_or_default()
             || (hdr.tip.hole_fill != 0) != prediction.allow_tip_hole_fill
             || Some(hdr.quant.yac) != info.base_q_idx()
+            || (info.explicit_tip_q.is_some()
+                && (hdr.quant.uac_delta != 0 || hdr.quant.vac_delta != 0))
+            || info.tip_filter.is_some_and(|filter| {
+                (hdr.deblock.sub_pu != 0) != filter.allow_df_sub_pu
+                    || (hdr.tip.apply_filter != 0) != filter.apply_deblocking_filter_tip
+            })
         {
             return Err(DecodeError::InconsistentPicture);
         }

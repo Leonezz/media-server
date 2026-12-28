@@ -105,10 +105,19 @@ fn check_frame(frame: &Av2CodedFrame) -> Result<(), DecodeError> {
         return Err(DecodeError::Unsupported("custom quantization matrix"));
     }
     let info = frame.info();
-    // §5.18.2 places explicit TIP quantization before the filter flags.
-    // The pinned backend skips the quantizer and reads those bits as flags.
-    if frame.header().obu_type.is_tip_frame() && info.quantization.is_some() {
-        return Err(DecodeError::Unsupported("explicit TIP quantization"));
+    // The backend only derives the rounded base index and leaves both
+    // chroma AC deltas zero. Preserve these values even for unfiltered TIP
+    // pictures, since they can be used as references by later frames.
+    if let Some(explicit) = info.explicit_tip_q {
+        let q = info.quantization.ok_or(DecodeError::InconsistentPicture)?;
+        if q.base_q_idx != explicit.inferred_base_q_idx
+            || [q.delta_q_u_ac, q.delta_q_v_ac]
+                .into_iter()
+                .flatten()
+                .any(|d| d.delta_q.unwrap_or_default() != 0)
+        {
+            return Err(DecodeError::Unsupported("explicit TIP quantization"));
+        }
     }
     if s.max_tlayer_id > 0 {
         // Switch/RAS carry explicit T0 references. The backend projection
