@@ -221,9 +221,7 @@ impl<'a, 's> Reader<'a, 's> {
         };
         let init = cfg.init_type() as u8;
         let qp = walker.slice_qp_y().as_init_qp();
-        let mut tools = walker.cu_tool_flags();
-        // The backend defaults to 64 for both absent and zero flags.
-        tools.max_tb_size_y = crate::decode::rpr::max_tb_size(walker);
+        let tools = walker.cu_tool_flags();
         let splits = if tools.slice_is_inter {
             SplitConstraints::inter(sps, layout.pic_width_luma, layout.pic_height_luma)
         } else {

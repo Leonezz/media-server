@@ -29,11 +29,10 @@ use crate::{
     output::{VvcReferenceSource, VvcSliceReferences},
 };
 
-// §§7.3.11.9 and 8.4.5.1 (245)–(250). For MaxTbSizeY 32 the
-// native intra entry checks against 64. For 64 it recurses without
-// marking prior transform blocks available until the entire CU returns.
-// Feed the public entry one TB at a time in syntax order. The original
-// CU stays intact for motion, edge validation and block evidence.
+// §§7.3.11.9 and 8.4.5.1 (245)–(250). Dispatch in syntax order so
+// every TB, including a separate chroma-tree TB, has the original CU's
+// LMCS scale and its own deblocking record. Keep the CU intact for
+// motion, edge validation and block evidence.
 fn intra_tiles(
     walker: &mut CtuWalker<'_, '_>,
     cu: &CtuCu,

@@ -1638,6 +1638,45 @@ fn large_intra_transforms_coexist_with_bdpcm_or_ibc_in_other_cus() {
 }
 
 #[test]
+fn max_tb32_keeps_the_intra_and_ibc_cu_boundaries() {
+    // VTM 24.0, two 64x64 CUs with four 32x32 transforms apiece.
+    // The first predicts across TBs. The second copies from x=0 and
+    // its non-zero residual activates deblocking at x=96.
+    let stream = include_bytes!("../vtm-max-tb32-ibc.vvc");
+    let pictures = alongside(stream, BUDGET);
+    assert_eq!(pictures.len(), 1);
+    let pic = &pictures[0];
+    let map = pic.block_map().unwrap();
+    assert_eq!(map.units().len(), 2);
+    for (x, mode) in [(0, Mode::Intra), (64, Mode::Ibc)] {
+        let unit = map.at(x, 0).unwrap();
+        assert_eq!(
+            (unit.mode, unit.rect.width, unit.rect.height),
+            (mode, 64, 64)
+        );
+        assert!(std::ptr::eq(unit, map.at(x + 63, 63).unwrap()));
+    }
+    assert!(pic.hash_checks().eq([HashCheck::Compared {
+        method: HashMethod::Md5,
+        y: true,
+        chroma: Some([true, true]),
+    }]));
+    let au = &without_suffix_sei_from(stream, 0)[0];
+    let sps = au.config().sequence();
+    assert_eq!(sps.sps_max_luma_transform_size_64_flag, Some(false));
+    assert!(sps.sps_ibc_enabled_flag);
+    let bare = Decoder::with_block_maps(1).decode(au).unwrap().unwrap();
+    assert_eq!(bare.block_map(), Err(BlockMapError::BudgetExceeded));
+    assert_eq!(bare.hash_checks().count(), 0);
+    for picture in [pic, &bare] {
+        assert_eq!(
+            native_sha256(picture),
+            "5bb9c16beb2639d43196473ce30d1a1d2b4bcb991ef8a07dfc5e1e1f275ece99"
+        );
+    }
+}
+
+#[test]
 fn chroma_bdpcm_keeps_both_sides_of_a_single_tree_edge_unfiltered() {
     // Same source and settings as vvenc-cu-rows, keeping LMChroma on.
     // VTM 24.0 shows BDPCMChroma=2 on the 8x8 CU at (104,80). Its

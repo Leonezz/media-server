@@ -410,6 +410,7 @@ fn mapped_columns_keep_implicit_transforms_before_fixed_and_adaptive_filters() {
 const FILTERS_PH: &[u8] = include_bytes!("../../../../vtm-wpp-slices-joint128-lmcs-ccalf-ph.vvc");
 const FILTERS_SH: &[u8] = include_bytes!("../../../../vtm-slices-joint128-lmcs-ccalf.vvc");
 const FILTERED_I: &str = "79e9b901637f9c47e7a08bbea02d1bc3a3eccd3ec2c6ea328c9627ea13292ed7";
+const FILTERED_P: &str = "34d7472d02007b70bd4962899eef080094e981725304e7876ba43335f6490bb0";
 
 #[test]
 fn mapped_edges_use_one_boundary_for_sao_alf_and_cross_component_alf() {
@@ -505,10 +506,7 @@ fn filtered_ph_columns_become_references_only_after_the_last_valid_subset() {
     );
     let mut cold = Decoder::with_block_maps(BUDGET);
     let mut tiny = Decoder::with_block_maps(1);
-    for (frame, hash) in units.iter().zip([
-        FILTERED_I,
-        "34d7472d02007b70bd4962899eef080094e981725304e7876ba43335f6490bb0",
-    ]) {
+    for (frame, hash) in units.iter().zip([FILTERED_I, FILTERED_P]) {
         let bare = cold.decode_without_block_map(frame).unwrap().unwrap();
         let small = tiny.decode(frame).unwrap().unwrap();
         for pic in [&bare, &small] {
@@ -532,6 +530,39 @@ fn filtered_ph_columns_become_references_only_after_the_last_valid_subset() {
         "VVC slice 0, CABAC subset 0 at slice data RBSP byte 0, local CTU row 0",
         Some("end_of_subset_one_bit"),
     );
+}
+
+#[test]
+fn max_tb32_survives_the_switch_from_filtered_columns_to_native_p_slices() {
+    // VTM 24.0, original SH signalling. POC 2 reads tu_y_coded_flag
+    // for each TU of a 64x16 inter CU. At POC 3, the second TB of the
+    // intra CU at (320,112) needs the first TB's left samples for CCLM.
+    let stream = include_bytes!("../../../../vtm-wpp-slices-joint128-lmcs-p.vvc");
+    let hashes = [
+        FILTERED_I,
+        FILTERED_P,
+        "35e81cd13696237653124a3867e7c272182710542b985a58f0d22936ff13a2c7",
+        "e8d4bcd34e38e3a021abdca83269e029be1b23e039118e15d53399383a2e8f3a",
+    ];
+    let pictures = alongside(stream, BUDGET);
+    assert_eq!(pictures.len(), hashes.len());
+    assert_eq!(pictures[0].block_map().unwrap().units().len(), 229);
+    let frames = crate::blocks::without_suffix_sei_from(stream, 0);
+    assert_eq!(frames.len(), hashes.len());
+    let mut replay = Decoder::with_block_maps(1);
+    for (i, frame) in frames.iter().enumerate() {
+        let pic = &pictures[i];
+        assert!(pic.hash_checks().eq([HashCheck::Compared {
+            method: HashMethod::Md5,
+            y: true,
+            chroma: Some([true, true]),
+        }]));
+        let bare = replay.decode_without_block_map(frame).unwrap().unwrap();
+        assert_eq!(bare.hash_checks().count(), 0);
+        for picture in [pic, &bare] {
+            assert_eq!(native_sha256(picture), hashes[i]);
+        }
+    }
 }
 
 #[test]
