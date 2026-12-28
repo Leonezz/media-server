@@ -1,6 +1,9 @@
 //! Single-layer AV2 file binding. The selected description supplies the
 //! external parameter bank. Each physical sample supplies exactly one TU.
 
+mod pair;
+pub use pair::{Av2PairLayout, Av2PairTimeline, Av2PlaneTime};
+
 use bytes::Bytes;
 use codec_av2::{
     assembly::{
@@ -18,6 +21,7 @@ use codec_av2::{
     ops::{Av2OperatingPointLayers, Av2OpsIntent, Av2OpsLayerSource},
     seq::{Av2ChromaFormat, Av2Level, Av2Profile},
 };
+use codec_common::MediaFrameTimestamp;
 use media_core::sample::SampleClock;
 use mp4_formats::boxes::{
     Av2AlphaRole, Av2CodecConfiguration, Av2PixelInformationBox, Av2Sample, Av2SampleEntryKind,
@@ -31,10 +35,82 @@ use wire_codec::{
 
 use crate::errors::{Mp4AdapterError, Mp4AdapterResult};
 
+/// AV2-ISOBMFF §§2.1 and 3.3.1. Check the original sample clock before
+/// edits or rounding. A single output in monotonic mode must have CTS=DTS.
+/// Multilayer presentations require a separate selection.
+pub fn validate_av2_sample_clock(
+    unit: &Av2TemporalUnit,
+    clock: SampleClock,
+) -> Mp4AdapterResult<()> {
+    validate_output_offset(
+        unit,
+        (clock.composition_offset != i64::from(i32::MIN))
+            .then_some(i128::from(clock.composition_offset)),
+        clock.timescale.get(),
+    )
+}
+
+pub(crate) fn validate_av2_frame_timestamp(
+    unit: &Av2TemporalUnit,
+    timestamp: MediaFrameTimestamp,
+) -> Mp4AdapterResult<()> {
+    // The non-output sentinel belongs to ctts, not to media nanoseconds.
+    validate_output_offset(
+        unit,
+        Some(i128::from(timestamp.pts()) - i128::from(timestamp.dts())),
+        1_000_000_000,
+    )
+}
+
+fn validate_output_offset(
+    unit: &Av2TemporalUnit,
+    offset: Option<i128>,
+    timescale: u32,
+) -> Mp4AdapterResult<()> {
+    if offset == Some(0) {
+        return Ok(());
+    }
+    let mut output = None;
+    for frame in unit.frames() {
+        if frame.header().xlayer_id() != 0
+            || frame.header().mlayer_id() != 0
+            || frame.config().syntax().prefix.max_mlayer_id != 0
+            || frame.layer_selection().is_some_and(|s| s.msdo().is_some())
+        {
+            return Ok(());
+        }
+        if frame.output() != Av2Output::NotOutput && output.replace(frame).is_some() {
+            return Ok(());
+        }
+    }
+    if let Some(frame) = output {
+        let offset = offset.ok_or_else(|| {
+            Mp4AdapterError::InvalidSampleTable(
+                "AV2 output frame has the ctts non-output marker".into(),
+            )
+        })?;
+        if frame.config().syntax().prefix.monotonic_output_order_flag {
+            return Err(Mp4AdapterError::InvalidSampleTable(format!(
+                "monotonic AV2 output requires CTS=DTS, got an offset of {offset} at timescale {timescale}"
+            )));
+        }
+    }
+    Ok(())
+}
+
 /// Exact correspondence for synchronous AV2 colour and auxiliary samples.
 /// Compare original ticks before conversion to a shared presentation clock.
 /// Zero-duration and non-output samples cannot establish a visible pair.
 pub fn matching_av2_sample_clocks(colour: SampleClock, alpha: SampleClock) -> bool {
+    matching_decode_clocks(colour, alpha) && matching_composition_time(colour, alpha)
+}
+
+fn matching_composition_time(colour: SampleClock, alpha: SampleClock) -> bool {
+    colour.pts() * i128::from(alpha.timescale.get())
+        == alpha.pts() * i128::from(colour.timescale.get())
+}
+
+fn matching_decode_clocks(colour: SampleClock, alpha: SampleClock) -> bool {
     let comparable =
         |c: SampleClock| c.duration != 0 && c.composition_offset != i64::from(i32::MIN);
     // The widest term is a u64 DTS times a u32 timescale.
@@ -44,10 +120,6 @@ pub fn matching_av2_sample_clocks(colour: SampleClock, alpha: SampleClock) -> bo
     comparable(colour)
         && comparable(alpha)
         && equal(i128::from(colour.dts), i128::from(alpha.dts))
-        && equal(
-            i128::from(colour.composition_offset),
-            i128::from(alpha.composition_offset),
-        )
         && equal(i128::from(colour.duration), i128::from(alpha.duration))
 }
 
@@ -644,12 +716,20 @@ pub fn validate_av2_paired_plane(
             "AV2 external alpha requires a monochrome plane".into(),
         ));
     }
-    if let [frame] = unit.frames()
-        && frame.output() == Av2Output::Immediate
-        && frame.header().xlayer_id() == 0
-        && frame.header().mlayer_id() == 0
-        && let Some(size) = frame.display_size()
-    {
+    let unsupported = || {
+        Mp4AdapterError::UnsupportedCodec(
+            "AV2 alpha pairing requires one resolved output instruction in a single-layer sample"
+                .into(),
+        )
+    };
+    let mut output = None;
+    for frame in unit.frames() {
+        if frame.header().xlayer_id() != 0
+            || frame.header().mlayer_id() != 0
+            || frame.info().missing_reference_history()
+        {
+            return Err(unsupported());
+        }
         if let Some(layers) = frame.layer_selection()
             && (layers.msdo().is_some()
                 || layers.local_atlas().is_some()
@@ -664,11 +744,14 @@ pub fn validate_av2_paired_plane(
                 single_layer_for(source.obu(), role)?;
             }
         }
-        return Ok(size);
+        if frame.output() != Av2Output::NotOutput {
+            if output.is_some() {
+                return Err(unsupported());
+            }
+            output = Some(frame.display_size().ok_or_else(unsupported)?);
+        }
     }
-    Err(Mp4AdapterError::UnsupportedCodec(
-        "AV2 alpha pairing requires one immediately displayed picture per sample".into(),
-    ))
+    output.ok_or_else(unsupported)
 }
 
 pub(crate) fn validate_pixels(

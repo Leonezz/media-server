@@ -27,11 +27,7 @@ pub fn record_preview_compatible(
             && session.track_capabilities(frame.track_id).is_none_or(|c| {
                 c.indexed
                     && c.preview_compatible
-                    && (c.demux_supported
-                        || session
-                            .mp4_av2_alpha(frame.track_id)
-                            .and_then(|binding| binding.auxiliary_sample(frame.id))
-                            .is_some())
+                    && (c.demux_supported || session.mp4_av2_preview_alpha(frame.id).is_some())
             })
             && (if frame.codec == crate::codecs::VVC {
                 session

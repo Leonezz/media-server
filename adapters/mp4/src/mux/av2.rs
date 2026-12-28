@@ -12,7 +12,11 @@ use codec_av2::{
     assembly::{Av2AssemblyPosition, Av2FrameConfig, Av2TemporalAssembler, Av2TemporalUnit},
     seq::Av2ChromaFormat,
 };
-use codec_common::video::VideoCodecCommon;
+use codec_common::{
+    FrameType,
+    video::{VideoCodecCommon, VideoFrameInfo},
+};
+use media_core::sample::SampleClock;
 use mp4_formats::boxes::{
     Av2AlphaRole, Av2CodecConfiguration, Av2PixelChannel, Av2PixelInformationBox,
     Av2SampleEntryKind, InBandAv2CodecConfigurationBox, PixelChannelId, PixelSubsampling,
@@ -30,6 +34,65 @@ use crate::{
 pub(super) struct Av2Track {
     kind: Av2SampleEntryKind,
     plan: Option<Box<Plan>>,
+}
+
+/// ISO/IEC 14496-12 §§8.6.1.1, 8.6.1.3 and AV2-ISOBMFF §2.1.
+/// A flat track normalizes its earliest negative CTS at finalization.
+/// Keep the extrema in the same relative ticks as prepare_track_timing,
+/// across every change of sample description or in-band sequence.
+#[derive(Clone, Copy, Debug, Default)]
+pub(crate) struct Av2FileClock {
+    first: i64,
+    offsets: Option<(i64, i64)>,
+    monotonic: bool,
+}
+
+impl Av2FileClock {
+    /// Stage one candidate. The caller commits it with the media bytes.
+    pub(crate) fn next(
+        mut self,
+        dts_ticks: u64,
+        pts_ticks: i64,
+        monotonic: bool,
+    ) -> Mp4AdapterResult<Self> {
+        let offset =
+            i64::try_from(i128::from(pts_ticks) - i128::from(dts_ticks)).map_err(|_| {
+                Mp4AdapterError::InvalidSampleTable("AV2 composition offset overflows i64".into())
+            })?;
+        self.first = self.first.min(pts_ticks);
+        self.monotonic |= monotonic;
+        if (monotonic && offset != 0) || (self.monotonic && self.first < 0) {
+            return Err(Mp4AdapterError::InvalidSampleTable(
+                "normalizing the composition timeline would shift a monotonic AV2 sample".into(),
+            ));
+        }
+        let (min, max) = self.offsets.unwrap_or((offset, offset));
+        self.offsets = Some((min.min(offset), max.max(offset)));
+        Ok(self)
+    }
+
+    /// The final origin and ctts version depend on the entire track.
+    /// A later negative CTS can still move an offset into range.
+    pub(crate) fn finish(self) -> Mp4AdapterResult<()> {
+        let Some((min, max)) = self.offsets else {
+            return Ok(());
+        };
+        let min = i128::from(min) - i128::from(self.first);
+        let max = i128::from(max) - i128::from(self.first);
+        let upper = if min < 0 {
+            i128::from(i32::MAX)
+        } else {
+            i128::from(u32::MAX)
+        };
+        // The lowest signed value is reserved for a non-output sample.
+        if min <= i128::from(crate::timeline::VideoEdit::NON_OUTPUT_OFFSET) || max > upper {
+            return Err(Mp4AdapterError::InvalidSampleTable(format!(
+                "AV2 composition offsets {min}..={max} cannot represent output samples in ctts v{}",
+                u8::from(min < 0)
+            )));
+        }
+        Ok(())
+    }
 }
 
 struct Plan {
@@ -195,10 +258,29 @@ impl Av2Track {
         })
     }
 
+    pub fn file_clock(
+        &self,
+        clock: Av2FileClock,
+        dts: u64,
+        pts: i64,
+    ) -> Mp4AdapterResult<Av2FileClock> {
+        // Plan::finish has matched the activated sequence to this config.
+        // An au2C or an individual zero offset cannot establish its mode.
+        clock.next(
+            dts,
+            pts,
+            self.current()?
+                .expected
+                .syntax()
+                .prefix
+                .monotonic_output_order_flag,
+        )
+    }
+
     pub fn prepare(
         &self,
         unit: &Av2TemporalUnit,
-        is_sync: bool,
+        info: &VideoFrameInfo,
         current: Option<&MuxVideoConfig>,
     ) -> Mp4AdapterResult<Prepared> {
         let plan = self.current()?;
@@ -238,7 +320,7 @@ impl Av2Track {
             binding,
             presentation: plan.presentation_for(&projected)?,
         };
-        plan.finish(projected, continuation, payload, is_sync, current)
+        plan.finish(projected, continuation, payload, info, current)
     }
 
     /// A raw remux sample already has the MP4 representation. Never repair
@@ -247,7 +329,8 @@ impl Av2Track {
         &self,
         config: &Av2FrameConfig,
         payload: Bytes,
-        is_sync: bool,
+        clock: SampleClock,
+        info: &VideoFrameInfo,
         current: Option<&MuxVideoConfig>,
     ) -> Mp4AdapterResult<Prepared> {
         let plan = self.current()?;
@@ -258,6 +341,9 @@ impl Av2Track {
         };
         let mut assembler = plan.candidate(binding)?;
         let unit = av2::decode(&mut assembler, binding, pixels, 0, payload.clone())?;
+        // The remuxer can receive rebased or rounded nanoseconds. Neither
+        // can establish that the original ctts/trun offset was zero.
+        av2::validate_av2_sample_clock(&unit, clock)?;
         if binding.kind() == Av2SampleEntryKind::Au02 {
             projection::check_in_band_copy(&unit, config)?;
         }
@@ -280,7 +366,7 @@ impl Av2Track {
             binding: binding.clone(),
             presentation,
         };
-        plan.finish(unit, continuation, payload, is_sync, current)
+        plan.finish(unit, continuation, payload, info, current)
     }
 
     pub fn commit(&mut self, continuation: Continuation) {
@@ -344,7 +430,7 @@ impl Plan {
         unit: Av2TemporalUnit,
         continuation: Continuation,
         payload: Bytes,
-        is_sync: bool,
+        info: &VideoFrameInfo,
         current: Option<&MuxVideoConfig>,
     ) -> Mp4AdapterResult<Prepared> {
         // The input presentation was checked against the frozen plan before
@@ -352,6 +438,10 @@ impl Plan {
         if !self.expected.same_coding_parameters(av2::active(&unit)?) {
             return Err(Mp4AdapterError::Av2ConfigurationMismatch);
         }
+        // Check the timestamp to be written before quantization or
+        // publishing any change to the active description and history.
+        av2::validate_av2_frame_timestamp(&unit, info.timestamp)?;
+        let is_sync = info.frame_type == FrameType::KeyFrame;
         if unit.is_closed_random_access() != is_sync {
             return Err(Mp4AdapterError::Av2SyncMismatch);
         }

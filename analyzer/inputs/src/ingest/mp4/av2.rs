@@ -10,7 +10,7 @@ use media_core::sample::{SamplePayload, SampleSource, SourceSpan};
 use mp4_adapter::{
     demux::{InterpretedSample, SampleInterpreter},
     errors::Mp4AdapterError,
-    track::validate_av2_sample_dimensions,
+    track::{validate_av2_sample_clock, validate_av2_sample_dimensions},
 };
 use mp4_formats::{
     boxes::{Av2CodecConfiguration, Av2PixelInformationBox, Av2Sample, FileTypeBox, SampleEntry},
@@ -433,7 +433,13 @@ impl Track {
         } else {
             FrameKind::VideoDelta
         };
-        if visual_error.is_some() || pixel_error.is_some() {
+        // Validate the original composition offset before any edit or
+        // conversion to the movie clock, on both interpretation paths.
+        let clock_error = record
+            .clock()
+            .and_then(|clock| validate_av2_sample_clock(&tu, clock).err());
+        sample.damaged |= clock_error.is_some();
+        if visual_error.is_some() || pixel_error.is_some() || clock_error.is_some() {
             record.status = super::Mp4DescriptionStatus::Invalid;
         }
         if let Some(link) = draft.container_configs.mp4.av2_alpha.get_mut(&self.id) {
@@ -448,6 +454,15 @@ impl Track {
         let first = SubUnitId(draft.sub_units.len() as u32);
         let id =
             self.index_record_with_units(draft, record, sample, Some(Units::Sample(tu.obus())));
+        if let Some(error) = clock_error {
+            inventory::issue(
+                draft,
+                packet,
+                Some(id),
+                "MP4_AV2_SAMPLE_CLOCK",
+                inventory::reason(&error),
+            );
+        }
         if let Some(error) = pixel_error {
             super::alpha::invalidate(draft, self.id);
             inventory::issue(

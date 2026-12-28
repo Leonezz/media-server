@@ -17,14 +17,19 @@ pub(super) fn extract(bytes: &[u8]) -> Vec<Bytes> {
             MediaFrame::Video { .. } => {
                 let source = item.source.unwrap();
                 assert_eq!(source.description_index, 1);
-                let SamplePayload::Data { span, .. } = source.payload else {
+                let SamplePayload::Data { span, clock } = source.payload else {
                     panic!()
                 };
                 let at = reader.boxes()[item.media_box.unwrap()].start + span.offset;
                 let raw = &bytes[at as usize..][..span.size as usize];
                 output.push(
                     extractor
-                        .extract_sample(header.as_ref().unwrap(), at, Bytes::copy_from_slice(raw))
+                        .extract_sample(
+                            header.as_ref().unwrap(),
+                            at,
+                            clock,
+                            Bytes::copy_from_slice(raw),
+                        )
                         .unwrap(),
                 );
             }
@@ -97,11 +102,11 @@ fn cancelled_open_stream() -> Vec<u8> {
     assert!(!source.same_metadata_state(&cold));
     let header = configuration(&first);
     assert!(matches!(
-        extractor.extract_sample(&header, 400, open.clone()),
+        extractor.extract_sample(&header, 400, sample_clock(1), open.clone()),
         Err(Mp4AdapterError::UnsupportedCodec(_))
     ));
     let first_out = extractor
-        .extract_sample(&header, 100, key.clone().into())
+        .extract_sample(&header, 100, sample_clock(0), key.clone().into())
         .unwrap();
     assert_eq!(
         first_out,
@@ -109,18 +114,18 @@ fn cancelled_open_stream() -> Vec<u8> {
     );
     assert!(
         extractor
-            .extract_sample(&configuration(&gray()), 400, open.clone())
+            .extract_sample(&configuration(&gray()), 400, sample_clock(1), open.clone())
             .is_err()
     );
     // A physical inline copy that revives the cancelled value is not
     // optional under §3.3.2. The failed attempt cannot advance the bank.
     let revived = [BASIC, &IVF[46..68], &open].concat();
     assert!(matches!(
-        extractor.extract_sample(&header, 400, revived.into()),
+        extractor.extract_sample(&header, 400, sample_clock(1), revived.into()),
         Err(Mp4AdapterError::Av2ConfigurationMismatch)
     ));
     let next_out = extractor
-        .extract_sample(&header, 400, open.clone())
+        .extract_sample(&header, 400, sample_clock(1), open.clone())
         .unwrap();
     assert_eq!(next_out, [&IVF[44..68], &open[..]].concat());
     let mut projected = Av2TemporalAssembler::default();
@@ -140,7 +145,12 @@ fn cancelled_open_stream() -> Vec<u8> {
     assert!(source.same_metadata_state(&projected));
     // A genuine new CVS must receive the external declaration again.
     let restarted = extractor
-        .extract_sample(&header, 700, Bytes::from_static(&IVF[68..286]))
+        .extract_sample(
+            &header,
+            700,
+            sample_clock(2),
+            Bytes::from_static(&IVF[68..286]),
+        )
         .unwrap();
     assert_eq!(restarted, [&IVF[44..46], BASIC, &IVF[46..286]].concat());
     [first_out, next_out].concat()
@@ -172,9 +182,11 @@ fn an_open_key_still_depends_on_an_in_band_replacement() {
         LOCAL
     );
     let header = configuration(&first);
-    let key_out = extractor.extract_sample(&header, 100, key.into()).unwrap();
+    let key_out = extractor
+        .extract_sample(&header, 100, sample_clock(0), key.into())
+        .unwrap();
     let open_out = extractor
-        .extract_sample(&header, 400, open.clone())
+        .extract_sample(&header, 400, sample_clock(1), open.clone())
         .unwrap();
     assert_eq!(open_out, [&IVF[44..68], &open[..]].concat());
     let mut projected = Av2TemporalAssembler::default();
@@ -207,10 +219,15 @@ fn an_open_key_with_uncancelled_external_metadata_keeps_its_cold_start_value() {
     assert_eq!(next.frames()[0].metadata().len(), 1);
     let header = configuration(&first);
     extractor
-        .extract_sample(&header, 100, Bytes::from_static(&IVF[68..286]))
+        .extract_sample(
+            &header,
+            100,
+            sample_clock(0),
+            Bytes::from_static(&IVF[68..286]),
+        )
         .unwrap();
     let out = extractor
-        .extract_sample(&header, 400, open.clone())
+        .extract_sample(&header, 400, sample_clock(1), open.clone())
         .unwrap();
     assert_eq!(out, [&IVF[44..46], BASIC, &IVF[46..68], &open[..]].concat());
 }
@@ -256,7 +273,7 @@ fn inline_copy_uses_the_configuration_leb128_but_frame_lengths_are_physical() {
         };
         let payload = [inline, &picture].concat();
         let unit = extractor
-            .extract_sample(header, 46, payload.into())
+            .extract_sample(header, 46, sample_clock(0), payload.into())
             .unwrap();
         assert_eq!(unit, [&IVF[44..46], &sequence, &picture].concat());
         assert_eq!(Av2ObuStream::decode_exact(unit).unwrap().obus.len(), 3);
@@ -316,7 +333,7 @@ fn redundant_hdr_boxes_require_matching_active_metadata_even_after_a_cancellatio
     for (cll, mdcv, name) in [(&[][..], MDCV, "clli"), (CLL, &[][..], "mdcv")] {
         let key = [&IVF[46..286], cll, mdcv].concat();
         assert!(matches!(
-            extractor.extract_sample(header, 46, key.into()),
+            extractor.extract_sample(header, 46, sample_clock(0), key.into()),
             Err(Mp4AdapterError::UnsupportedCodec(reason)) if reason.contains(name)
         ));
     }
@@ -325,19 +342,26 @@ fn redundant_hdr_boxes_require_matching_active_metadata_even_after_a_cancellatio
     let last = changed.len() - 2;
     changed[last] ^= 1;
     assert!(matches!(
-        extractor.extract_sample(header, 46, changed.into()),
+        extractor.extract_sample(header, 46, sample_clock(0), changed.into()),
         Err(Mp4AdapterError::UnsupportedCodec(reason)) if reason.contains("mdcv")
     ));
-    let first = extractor.extract_sample(header, 46, key.into()).unwrap();
+    let first = extractor
+        .extract_sample(header, 46, sample_clock(0), key.into())
+        .unwrap();
     assert_eq!(first, [&IVF[44..286], CLL, MDCV].concat());
     let cancelled = [CANCEL, &IVF[300..530]].concat();
     assert!(matches!(
-        extractor.extract_sample(header, 400, cancelled.into()),
+        extractor.extract_sample(header, 400, sample_clock(1), cancelled.into()),
         Err(Mp4AdapterError::UnsupportedCodec(reason)) if reason.contains("clli")
     ));
     assert_eq!(
         extractor
-            .extract_sample(header, 400, Bytes::from_static(&IVF[300..530]))
+            .extract_sample(
+                header,
+                400,
+                sample_clock(1),
+                Bytes::from_static(&IVF[300..530])
+            )
             .unwrap(),
         &IVF[298..530]
     );
@@ -375,7 +399,7 @@ fn delimiter_and_external_bank_are_charged_before_an_elementary_unit_is_committe
     sample.extend_from_slice(&IVF[68..286]);
     let sample = Bytes::from(sample);
     let error = extractor
-        .extract_sample(header, 64, sample.clone())
+        .extract_sample(header, 64, sample_clock(0), sample.clone())
         .unwrap_err();
     assert!(matches!(
         yams_diagnostics::find_source::<Av2CodecError>(&error),
@@ -385,7 +409,9 @@ fn delimiter_and_external_bank_are_charged_before_an_elementary_unit_is_committe
         })
     ));
     let retry = sample.slice(2..);
-    let accepted = extractor.extract_sample(header, 66, retry.clone()).unwrap();
+    let accepted = extractor
+        .extract_sample(header, 66, sample_clock(0), retry.clone())
+        .unwrap();
     assert!(accepted.ends_with(&retry));
     assert_eq!(
         Av2ObuStream::decode_exact(accepted).unwrap().obus.len(),
@@ -406,56 +432,78 @@ fn missing_history_and_failed_samples_never_advance_either_assembler() {
         let delta = Bytes::from_static(&IVF[300..530]);
         assert!(
             extractor
-                .extract_sample(&header, 300, delta.clone())
+                .extract_sample(&header, 300, sample_clock(1), delta.clone())
                 .is_err()
         );
         if kind == Au02 {
             assert!(
                 extractor
-                    .extract_sample(&header, 68, Bytes::from_static(&IVF[68..286]))
+                    .extract_sample(
+                        &header,
+                        68,
+                        sample_clock(0),
+                        Bytes::from_static(&IVF[68..286])
+                    )
                     .is_err()
             );
         }
         assert!(
             extractor
-                .extract_sample(&configuration(&gray()), 46, key.clone())
+                .extract_sample(&configuration(&gray()), 46, sample_clock(0), key.clone())
                 .is_err()
         );
         assert!(
             extractor
-                .extract_sample(&header, u64::MAX, key.clone())
+                .extract_sample(&header, u64::MAX, sample_clock(0), key.clone())
                 .is_err()
         );
         assert!(
             extractor
-                .extract_sample(&header, 44, Bytes::from_static(&IVF[44..286]))
+                .extract_sample(
+                    &header,
+                    44,
+                    sample_clock(0),
+                    Bytes::from_static(&IVF[44..286])
+                )
                 .is_err()
         );
         assert_eq!(
             extractor
-                .extract_sample(&header, start as u64, key)
+                .extract_sample(&header, start as u64, sample_clock(0), key)
                 .unwrap(),
             &IVF[44..286]
         );
         assert!(
             extractor
-                .extract_sample(&header, 300, delta.slice(..delta.len() - 1))
+                .extract_sample(
+                    &header,
+                    300,
+                    sample_clock(1),
+                    delta.slice(..delta.len() - 1)
+                )
                 .is_err()
         );
         // A late configuration mismatch follows a successful parse. A
         // retry must still see the exact references from the closed key.
         assert!(
             extractor
-                .extract_sample(&configuration(&gray()), 300, delta.clone())
+                .extract_sample(&configuration(&gray()), 300, sample_clock(1), delta.clone())
                 .is_err()
         );
         assert_eq!(
-            extractor.extract_sample(&header, 300, delta).unwrap(),
+            extractor
+                .extract_sample(&header, 300, sample_clock(1), delta)
+                .unwrap(),
             &IVF[298..530]
         );
         assert_eq!(
             extractor
-                .extract_sample(&header, 532, Bytes::from_static(&IVF[532..551]))
+                .extract_sample(
+                    &header,
+                    532,
+                    sample_clock(2),
+                    Bytes::from_static(&IVF[532..551])
+                )
                 .unwrap(),
             &IVF[530..551]
         );

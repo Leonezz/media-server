@@ -32,6 +32,8 @@ use wire_codec::{SyntaxValue, WireDecode, WireEncode};
 
 #[path = "mp4_track_inventory/av2_alpha.rs"]
 mod av2_alpha;
+#[path = "mp4_track_inventory/av2_alpha_groups.rs"]
+mod av2_alpha_groups;
 #[path = "mp4_track_inventory/av2_description.rs"]
 mod av2_description;
 #[path = "mp4_track_inventory/av2_export.rs"]

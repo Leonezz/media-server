@@ -1,6 +1,9 @@
 //! AV2-ISOBMFF §3.5.1.1. Independently encoded 64 × 64 AVM lossless
 //! sources. The monochrome frame has 16-pixel bars of 0, 85, 170 and 255.
 
+#[path = "pair/reorder.rs"]
+mod reorder;
+
 use super::*;
 use mp4_adapter::mux::{Av2AlphaEntry, Av2PairSample, Av2PairValidator, Av2RemuxEntry};
 use mp4_formats::boxes::{Av2AlphaRole, HandlerType, moov::MovieInventory};
@@ -328,10 +331,6 @@ fn distinct_physical_slots_do_not_collapse_and_audio_keeps_its_own_clock() {
         if i == 2 {
             pair.alpha_entry = &other_alpha;
         }
-        pair.colour.clock.composition_offset = 5;
-        pair.alpha.clock.composition_offset = 450;
-        pair.colour.pts_ns += 5_000_000;
-        pair.alpha.pts_ns += 5_000_000;
         mux.write_av2_pair(pair).unwrap();
     }
     mux.write_frame(&aac_frame(21_333_333, ChannelLayout::Stereo))
@@ -344,7 +343,7 @@ fn distinct_physical_slots_do_not_collapse_and_audio_keeps_its_own_clock() {
         panic!()
     };
     assert_eq!(m.mvhd.next_track_id, 4);
-    assert!(c.edts.is_some() && c.mdia.minf.stbl.ctts.is_some());
+    assert!(c.edts.is_some() && c.mdia.minf.stbl.ctts.is_none());
     assert_eq!(c.edts, a.edts);
     assert_eq!(c.mdia.mdhd, a.mdia.mdhd);
     assert_eq!(c.mdia.minf.stbl.ctts, a.mdia.minf.stbl.ctts);

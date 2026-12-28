@@ -58,6 +58,31 @@ pub struct VideoEdit {
     composition: Arc<[i128]>,
 }
 
+// Keep composition and edit boundaries in their common tick domain up
+// to the last operation. Movie and media timescales each fit in u32.
+struct DisplayInterval {
+    start: i128,
+    end: Option<i128>,
+    unclipped: i128,
+    scale: i128,
+    trimmed: bool,
+}
+
+impl DisplayInterval {
+    fn matches(&self, other: &Self) -> bool {
+        // The complete cross-product may need more than 128 bits. Compare
+        // seconds separately so each remainder is strictly below 2^64.
+        let equal = |a: i128, b: i128| {
+            a.div_euclid(self.scale) == b.div_euclid(other.scale)
+                && a.rem_euclid(self.scale) as u128 * other.scale as u128
+                    == b.rem_euclid(other.scale) as u128 * self.scale as u128
+        };
+        equal(self.start, other.start)
+            && equal(self.unclipped, other.unclipped)
+            && self.end.zip(other.end).is_some_and(|(a, b)| equal(a, b))
+    }
+}
+
 impl VideoEdit {
     /// §8.6.1.1. A signed CTTS marks non-output samples with this offset.
     pub const NON_OUTPUT_OFFSET: i64 = i32::MIN as i64;
@@ -261,14 +286,14 @@ impl VideoEdit {
         }
     }
 
-    pub fn sample(&self, clock: SampleClock) -> VideoSampleEdit {
+    fn interval(&self, clock: SampleClock) -> Result<DisplayInterval, VideoSampleEdit> {
         if clock.timescale != self.media_scale {
-            return VideoSampleEdit::Unsupported(
+            return Err(VideoSampleEdit::Unsupported(
                 "video edit and sample use different media clocks",
-            );
+            ));
         }
         if clock.composition_offset == Self::NON_OUTPUT_OFFSET {
-            return VideoSampleEdit::Excluded;
+            return Err(VideoSampleEdit::Excluded);
         }
         let cts = clock.pts();
         let end = self.composition_end(clock);
@@ -281,32 +306,67 @@ impl VideoEdit {
         let right = end.map(relative);
         let limit = self.duration.map(|d| i128::from(d) * media);
         if right.is_some_and(|r| r <= 0) || limit.is_some_and(|r| left >= r) {
-            return VideoSampleEdit::Excluded;
+            return Err(VideoSampleEdit::Excluded);
         }
         if end.is_none() && (left < 0 || limit.is_some()) {
-            return VideoSampleEdit::Unsupported(
+            return Err(VideoSampleEdit::Unsupported(
                 "unknown composition end at a video edit boundary",
-            );
+            ));
         }
         let trimmed = left < 0 || right.zip(limit).is_some_and(|(end, upper)| end > upper);
-        let ns = |relative| {
-            let value: i128 = i128::from(self.delay) * media + relative;
-            let scaled = (value as u128) * 1_000_000_000 / (media * movie) as u128;
+        let delay = i128::from(self.delay) * media;
+        Ok(DisplayInterval {
+            start: delay + left.max(0),
+            end: right.map(|r| delay + limit.map_or(r, |upper| r.min(upper))),
+            unclipped: delay + left,
+            scale: media * movie,
+            trimmed,
+        })
+    }
+
+    /// Compare both visible bounds and the sample origin in movie time.
+    /// A plain decode interval suffices only for an unedited, unreordered
+    /// sample. An unknown end cannot establish correspondence.
+    pub fn same_presentation(
+        left: (Option<&Self>, SampleClock),
+        right: (Option<&Self>, SampleClock),
+    ) -> bool {
+        let resolve = |(edit, clock): (Option<&Self>, SampleClock)| {
+            if let Some(edit) = edit {
+                return edit.interval(clock).ok();
+            }
+            (clock.composition_offset == 0 && clock.duration != 0).then(|| DisplayInterval {
+                start: clock.pts(),
+                end: Some(clock.pts() + i128::from(clock.duration)),
+                unclipped: clock.pts(),
+                scale: i128::from(clock.timescale.get()),
+                trimmed: false,
+            })
+        };
+        resolve(left)
+            .zip(resolve(right))
+            .is_some_and(|(l, r)| l.matches(&r))
+    }
+
+    pub fn sample(&self, clock: SampleClock) -> VideoSampleEdit {
+        let interval = match self.interval(clock) {
+            Ok(value) => value,
+            Err(other) => return other,
+        };
+        let ns = |value: i128| {
+            let scaled = (value as u128) * 1_000_000_000 / interval.scale as u128;
             u64::try_from(scaled)
         };
-        let Ok(start_ns) = ns(left.max(0)) else {
+        let Ok(start_ns) = ns(interval.start) else {
             return VideoSampleEdit::Unsupported("video edit start exceeds the nanosecond clock");
         };
-        let Ok(end_ns) = right
-            .map(|r| ns(limit.map_or(r, |upper| r.min(upper))))
-            .transpose()
-        else {
+        let Ok(end_ns) = interval.end.map(ns).transpose() else {
             return VideoSampleEdit::Unsupported("video edit end exceeds the nanosecond clock");
         };
         VideoSampleEdit::Visible {
             start_ns,
             end_ns,
-            trimmed,
+            trimmed: interval.trimmed,
         }
     }
 }

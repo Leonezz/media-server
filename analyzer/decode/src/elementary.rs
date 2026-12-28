@@ -66,13 +66,57 @@ struct Image {
     blocks: Option<Result<BlockMap, BlockError>>,
 }
 
+/// Resolve once before either decoder advances. The display trigger,
+/// composition clock and coded producer can be three different records.
+#[derive(Clone, Copy)]
+struct Selection<'a> {
+    record: &'a MediaFrame,
+    purpose: DecodePurpose,
+    target: PictureTarget,
+}
+
+impl<'a> Selection<'a> {
+    fn new(
+        s: &AnalysisSession,
+        record: &'a MediaFrame,
+        purpose: DecodePurpose,
+    ) -> Result<Self, FrameError> {
+        let target = PictureTarget::display(s, record.id, purpose)
+            .map_err(|e| e.at(record.id, "picture.select"))?;
+        Ok(Self {
+            record,
+            purpose,
+            target,
+        })
+    }
+
+    fn supports_thumbnail(self, s: &AnalysisSession) -> bool {
+        let p = self.target;
+        s.nearest_restart_before(p.record).is_some()
+            && s.frame(p.record)
+                .is_some_and(|f| !f.is_corrupted && !f.is_error_propagated)
+            && s.presentation()
+                .action(p.producer)
+                .and_then(|a| a.units.first())
+                .zip(assemblies(s))
+                .is_some_and(|(&first, index)| {
+                    index.for_record(p.record).any(|f| {
+                        f.coded.contains(&(first.0 as usize)) && f.reconstruction_supported
+                    })
+                })
+    }
+}
+
 /// The replay owner commits a checkpoint only after all pictures in the
 /// record are consumed. For an early selection the remaining bytes belong
 /// to a different picture and are never needed to decode this one.
 fn replay<D: Default>(
     session: &AnalysisSession,
-    record: &MediaFrame,
-    purpose: DecodePurpose,
+    Selection {
+        record,
+        purpose,
+        target: selection,
+    }: Selection<'_>,
     cursor: &mut Option<Box<Replay<D>>>,
     cancelled: impl FnMut() -> bool,
     blocked: &mut Option<FrameId>,
@@ -84,8 +128,6 @@ fn replay<D: Default>(
     ) -> Result<Option<Image>, VideoIssue>,
 ) -> Result<DecodedVideoFrame, FrameError> {
     let invalid = |summary| VideoIssue::Invalid(summary).at(record.id, "picture.select");
-    let selection = PictureTarget::display(session, record.id, purpose)
-        .map_err(|e| e.at(record.id, "picture.select"))?;
     let target = session
         .frame(selection.record)
         .filter(|f| f.track_id == record.track_id && f.codec == record.codec)
@@ -178,19 +220,8 @@ fn replay<D: Default>(
 }
 
 fn supports_thumbnail(s: &AnalysisSession, id: FrameId) -> bool {
-    PictureTarget::display(s, id, DecodePurpose::Thumbnail).is_ok_and(|p| {
-        s.nearest_restart_before(p.record).is_some()
-            && s.frame(p.record)
-                .is_some_and(|f| !f.is_corrupted && !f.is_error_propagated)
-            && s.presentation()
-                .action(p.producer)
-                .and_then(|a| a.units.first())
-                .zip(assemblies(s))
-                .is_some_and(|(&first, index)| {
-                    index.for_record(p.record).any(|f| {
-                        f.coded.contains(&(first.0 as usize)) && f.reconstruction_supported
-                    })
-                })
+    s.frame(id).is_some_and(|f| {
+        Selection::new(s, f, DecodePurpose::Thumbnail).is_ok_and(|p| p.supports_thumbnail(s))
     })
 }
 
@@ -805,8 +836,7 @@ impl PictureDecoder for VvcDecoder {
     ) -> Result<DecodedVideoFrame, FrameError> {
         replay(
             s,
-            frame,
-            purpose,
+            Selection::new(s, frame, purpose)?,
             &mut self.0,
             cancelled,
             blocked,
@@ -824,16 +854,14 @@ impl PictureDecoder for VvcDecoder {
 
 fn av2_replay(
     s: &AnalysisSession,
-    frame: &MediaFrame,
-    purpose: DecodePurpose,
+    selection: Selection<'_>,
     cursor: &mut Option<Box<Replay<Av2>>>,
     cancelled: &mut dyn FnMut() -> bool,
     blocked: &mut Option<FrameId>,
 ) -> Result<DecodedVideoFrame, FrameError> {
     replay(
         s,
-        frame,
-        purpose,
+        selection,
         cursor,
         cancelled,
         blocked,
@@ -841,27 +869,67 @@ fn av2_replay(
             decoder.push(
                 input,
                 chosen,
-                !matches!(purpose, DecodePurpose::Thumbnail),
+                !matches!(selection.purpose, DecodePurpose::Thumbnail),
                 stop,
             )
         },
     )
 }
 
-fn opacity(s: &AnalysisSession, frame: &MediaFrame) -> Option<FrameId> {
-    s.mp4_av2_alpha(frame.track_id)?.auxiliary_sample(frame.id)
+/// In MP4, implicit output uses its own coded sample clock. A show-existing
+/// action uses its own CTS even if it also releases its original producer.
+fn opacity<'a>(
+    s: &'a AnalysisSession,
+    colour: Selection<'_>,
+) -> Result<Option<Selection<'a>>, FrameError> {
+    use analyzer_core::presentation::ActionKind;
+    if s.mp4_av2_alpha(colour.record.track_id).is_none() {
+        return Ok(None);
+    }
+    let clock = colour
+        .target
+        .event
+        .and_then(|e| s.display_clock_record(e))
+        .unwrap_or(colour.target.record);
+    let invalid = || VideoIssue::SeparateAlpha.at(clock, "av2.alpha");
+    let id = s.mp4_av2_preview_alpha(clock).ok_or_else(invalid)?;
+    let graph = s.presentation();
+    let event = graph
+        .actions_for_record(id)
+        .find_map(|a| match a.kind {
+            ActionKind::Reconstruct(picture) => graph.reconstruction_display(picture),
+            ActionKind::ShowExisting { .. } => a.display.and_then(|d| graph.display(d)),
+            _ => None,
+        })
+        .filter(|d| s.display_clock_record(d.id) == Some(id))
+        .ok_or_else(invalid)?;
+    let record = graph
+        .action(event.trigger)
+        .and_then(|a| s.frame(a.record))
+        .ok_or_else(invalid)?;
+    let mut target = PictureTarget::reconstruction(s, event.target.map_err(|_| invalid())?)
+        .map_err(|e| VideoIssue::Invalid(e).at(id, "av2.alpha"))?;
+    target.trigger = Some(event.trigger);
+    target.event = colour.target.event.map(|_| event.id);
+    Ok(Some(Selection {
+        record,
+        purpose: colour.purpose,
+        target,
+    }))
 }
 
 impl PictureDecoder for Av2Decoder {
     fn accepts_separate_alpha(&self, s: &AnalysisSession, frame: &MediaFrame) -> bool {
-        opacity(s, frame).is_some()
+        s.mp4_av2_preview_alpha(frame.id).is_some()
     }
 
     fn supports_thumbnail(&self, s: &AnalysisSession, id: FrameId) -> bool {
-        supports_thumbnail(s, id)
-            && s.frame(id)
-                .and_then(|f| opacity(s, f))
-                .is_none_or(|a| supports_thumbnail(s, a))
+        s.frame(id).is_some_and(|f| {
+            Selection::new(s, f, DecodePurpose::Thumbnail).is_ok_and(|c| {
+                c.supports_thumbnail(s)
+                    && opacity(s, c).is_ok_and(|a| a.is_none_or(|a| a.supports_thumbnail(s)))
+            })
+        })
     }
 
     fn decode(
@@ -873,37 +941,16 @@ impl PictureDecoder for Av2Decoder {
         mut cancelled: impl FnMut() -> bool,
         blocked: &mut Option<FrameId>,
     ) -> Result<DecodedVideoFrame, FrameError> {
-        let mut image = av2_replay(s, frame, purpose, &mut self.colour, &mut cancelled, blocked)?;
-        let Some(id) = opacity(s, frame) else {
+        let colour = Selection::new(s, frame, purpose)?;
+        let alpha = opacity(s, colour)?;
+        let mut image = av2_replay(s, colour, &mut self.colour, &mut cancelled, blocked)?;
+        let Some(alpha) = alpha else {
             self.alpha = None;
             return Ok(image);
         };
-        let invalid = || VideoIssue::SeparateAlpha.at(id, "av2.alpha");
-        let auxiliary = s.frame(id).ok_or_else(invalid)?;
-        // IDs of output occurrences, picture IDs and seek anchors are
-        // local to the corresponding track. Only the sample link crosses
-        // tracks. An auxiliary failure cannot poison a colour GOP scan.
-        let selection = match purpose {
-            DecodePurpose::Picture(_) => {
-                let picture = s
-                    .presentation()
-                    .displays_for_record(id)
-                    .next()
-                    .and_then(|d| d.target.as_ref().ok().copied())
-                    .ok_or_else(invalid)?;
-                DecodePurpose::Picture(picture)
-            }
-            DecodePurpose::Preview(_) | DecodePurpose::Display(_) => DecodePurpose::Preview(None),
-            other => other,
-        };
-        let mask = av2_replay(
-            s,
-            auxiliary,
-            selection,
-            &mut self.alpha,
-            &mut cancelled,
-            &mut None,
-        )?;
+        // Never use the mask's failure to mark a colour GOP as damaged.
+        let id = alpha.record.id;
+        let mask = av2_replay(s, alpha, &mut self.alpha, &mut cancelled, &mut None)?;
         if mask.picture_hash.as_ref().is_some_and(|h| {
             matches!(
                 h,

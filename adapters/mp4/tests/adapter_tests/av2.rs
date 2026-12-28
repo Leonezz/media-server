@@ -2,6 +2,8 @@
 //! records contain three temporal units, including a delayed display.
 #[path = "av2/annex_b.rs"]
 mod annex_b;
+#[path = "av2/clock.rs"]
+mod clock;
 #[path = "av2/content.rs"]
 mod content;
 #[path = "av2/manifest.rs"]
@@ -381,15 +383,22 @@ fn external_multi_frame_header_stays_in_the_sample_and_supplies_display_size() {
     }
 }
 
+fn sample_clock(index: u64) -> SampleClock {
+    SampleClock {
+        timescale: NonZeroU32::new(1_000).unwrap(),
+        dts: index * 40,
+        composition_offset: 0,
+        duration: 40,
+    }
+}
+
 fn raw(payload: &'static [u8], index: u64, is_sync: bool) -> RemuxSample {
     let pts = [0, 2, 1][index as usize];
     RemuxSample {
         payload: Bytes::from_static(payload),
         clock: SampleClock {
-            timescale: NonZeroU32::new(1_000).unwrap(),
-            dts: index * 40,
             composition_offset: (pts as i64 - index as i64) * 40,
-            duration: 40,
+            ..sample_clock(index)
         },
         dts_ns: index * STEP,
         pts_ns: pts * STEP,

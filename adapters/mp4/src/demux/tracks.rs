@@ -556,6 +556,11 @@ impl SelectedTrack {
                         sample.file_offset,
                         raw,
                     )?;
+                    // Inspection keeps the raw clock and TU together for the
+                    // same validation as file-only descriptions in the analyzer.
+                    if matches!(usage, SampleUse::Deliver { .. }) {
+                        crate::av2::validate_av2_sample_clock(&unit, sample.clock)?;
+                    }
                     if let Err(error) =
                         crate::track::validate_av2_sample_dimensions(&unit, *width, *height)
                     {
@@ -588,7 +593,9 @@ impl SelectedTrack {
                         codec = VideoCodecCommon::AV2.get_codec_name(),
                         file_offset = sample.file_offset,
                         bytes = sample.size,
-                        dts_ns
+                        timescale = sample.clock.timescale.get(),
+                        dts_ticks = sample.clock.dts,
+                        composition_offset = sample.clock.composition_offset
                     )
                     .with_reason(e.diagnostic())
                 })?;

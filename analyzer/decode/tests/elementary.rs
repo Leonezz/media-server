@@ -840,3 +840,81 @@ fn av2_auxiliary_opacity_follows_the_picture_for_preview_seek_and_thumbnail() {
         );
     }
 }
+
+// SVT colour samples have composition times 0, 80, 40 ms. The independent
+// AVM monochrome samples have composition times 0, 40, 80 ms.
+#[test]
+fn av2_auxiliary_tracks_the_display_clock_across_reordered_pictures() {
+    use analyzer_inputs::{ExportRange, MovieInventory, TrackId, export_sample_bytes};
+    for (file, count_expected, video_digest, mask_digest) in [
+        (
+            &include_bytes!("../../inputs/tests/av2-alpha-svt.mp4")[..],
+            3,
+            AV2_HASH,
+            "876767d7962807ab71a7e07fa646e7f5432240979e193fdf1a6096001b3ae341",
+        ),
+        // Twelve AVM colour samples and an independent monochrome sequence
+        // with hidden references and four explicit show-existing frames.
+        (
+            &include_bytes!("../../inputs/tests/av2-alpha-overlay.mp4")[..],
+            12,
+            "056c227d3ed206aee6650bb809bfbe5600db822d62e24e34247b9411a54226d0",
+            "13d65f48e32005b559c716c11a0e1e13786340f9a9f22f50437e40498802469d",
+        ),
+    ] {
+        let check = |s: &AnalysisSession| {
+            let graph = s.presentation();
+            let mut cursor = playback().video();
+            let mut colour = Sha256::new();
+            let mut alpha = Sha256::new();
+            let mut count = 0;
+            let mut last = 0;
+            for event in graph.displays().iter() {
+                let trigger = graph.action(event.trigger).unwrap().record;
+                let f = s.frame(trigger).unwrap();
+                if f.track_id != TrackId(0) {
+                    continue;
+                }
+                let owner = s.display_clock_record(event.id).unwrap();
+                let mask = s.mp4_av2_preview_alpha(owner).unwrap_or_else(|| {
+                    panic!("unpaired sample {owner:?}, diagnostics {:?}", s.diagnostics)
+                });
+                assert_eq!(s.frame(owner).unwrap().pts_ms, count * 40);
+                assert_eq!(s.frame(mask).unwrap().pts_ms, count * 40);
+                let select = VideoSelection::Display(event.id);
+                let image = ready(cursor.decode_selection(s, trigger, select, || false));
+                assert_eq!(image.pts_ms, count * 40);
+                digest(&mut colour, &image, 8);
+                let (depth, samples) = image.planes.alpha().unwrap();
+                assert_eq!(depth, 8);
+                alpha.update(
+                    samples
+                        .iter()
+                        .map(|&v| u8::try_from(v).unwrap())
+                        .collect::<Vec<_>>(),
+                );
+                let fresh = ready(
+                    playback()
+                        .video()
+                        .decode_selection(s, trigger, select, || false),
+                );
+                assert_eq!(fresh.planes.alpha(), image.planes.alpha());
+                count += 1;
+                last = last.max(f.index);
+            }
+            assert_eq!(count, count_expected);
+            // avmdec --rawvideo results, in output order, before multiplexing.
+            assert_eq!(format!("{:x}", colour.finalize()), video_digest);
+            assert_eq!(format!("{:x}", alpha.finalize()), mask_digest);
+            ExportRange {
+                start_frame: 0,
+                end_frame: last,
+                snap_to_gop_idr: true,
+            }
+        };
+        let source = open("overlays.mp4", file);
+        let range = check(&source);
+        let exported = export_sample_bytes(&source, range).unwrap();
+        check(&open("copy.mp4", exported));
+    }
+}

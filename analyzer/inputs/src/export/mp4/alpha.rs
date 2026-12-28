@@ -42,7 +42,7 @@ impl<'a> Linked<'a> {
         let end = pairs.partition_point(|&(id, _)| id <= last);
         let mut earliest = (
             first,
-            self.binding.auxiliary_sample(first).ok_or_else(missing)?,
+            self.binding.coded_auxiliary(first).ok_or_else(missing)?,
         );
         let previous = |track: &TrackIndex, id: FrameId| {
             let order = &track.av2_preroll;
@@ -118,6 +118,7 @@ impl<'a> Linked<'a> {
                 .ok_or_else(missing)?;
             state.validate(input).diagnose(AnalyzerError::Container)?;
         }
+        state.finish().diagnose(AnalyzerError::Container)?;
         Ok((bytes, configs))
     }
 }

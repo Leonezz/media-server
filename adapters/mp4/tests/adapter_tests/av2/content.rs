@@ -557,7 +557,7 @@ fn a_later_closed_key_cannot_restore_an_inherited_ops_on_its_own() {
     let mut mux = Mp4Muxer::new(&mut target);
     mux.write_av2_remux_config(&entry, &header).unwrap();
     assert!(matches!(
-        extractor.extract_sample(&header, 500, Bytes::from_static(key)),
+        extractor.extract_sample(&header, 500, sample_clock(1), Bytes::from_static(key)),
         Err(Mp4AdapterError::Av2ConfigurationMismatch)
     ));
     assert!(matches!(
@@ -568,7 +568,12 @@ fn a_later_closed_key_cannot_restore_an_inherited_ops_on_its_own() {
     for (i, payload) in [first, Bytes::from_static(key)].into_iter().enumerate() {
         output.push(
             extractor
-                .extract_sample(&header, 100 + i as u64 * 400, payload.clone())
+                .extract_sample(
+                    &header,
+                    100 + i as u64 * 400,
+                    sample_clock(i as u64),
+                    payload.clone(),
+                )
                 .unwrap(),
         );
         mux.write_sample(

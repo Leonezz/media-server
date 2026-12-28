@@ -5,15 +5,19 @@
 use std::{collections::BTreeMap, num::NonZeroU32};
 
 use bytes::Bytes;
-use codec_av2::assembly::Av2TemporalAssembler;
-use media_core::{MediaFrame, sample::SampleClock};
+use codec_av2::{
+    assembly::{Av2Output, Av2OutputOrder, Av2TemporalAssembler, Av2TemporalUnit},
+    frame::{Av2FrameSources, Av2ReferenceSources},
+};
+use codec_common::MediaFrameTimestamp;
+use media_core::MediaFrame;
 use mp4_formats::boxes::{Av2AlphaRole, Av2SampleEntryKind, SampleEntry};
 
 use super::{Av2RemuxEntry, projection};
 use crate::{
-    av2,
+    av2::{self, Av2PairTimeline, Av2PlaneTime},
     errors::{Mp4AdapterError, Mp4AdapterResult},
-    mux::{MuxVideoConfig, RemuxSample, VIDEO_TIMESCALE, timing},
+    mux::{MuxVideoConfig, RemuxSample, VIDEO_TIMESCALE, av2::Av2FileClock, timing},
     timeline::u_ticks_to_ns,
 };
 
@@ -31,7 +35,8 @@ impl Av2AlphaEntry {
 }
 
 /// One physical sample from each track, after checking source references
-/// and edits. Both samples must have the same original and retimed clocks.
+/// and edits. DTS and duration match in decoding order. CTS and picture
+/// properties are matched independently, in actual output order.
 pub struct Av2PairSample<'a> {
     pub colour_entry: &'a Av2RemuxEntry,
     pub colour_config: &'a MediaFrame,
@@ -46,6 +51,7 @@ pub struct Av2PairSample<'a> {
 pub struct Av2PairValidator {
     colour: Track,
     alpha: Track,
+    timeline: Av2PairTimeline<u64>,
     clock: Option<Clock>,
     layer: Option<String>,
 }
@@ -54,15 +60,68 @@ pub struct Av2PairValidator {
 struct Track {
     slots: BTreeMap<NonZeroU32, (NonZeroU32, Av2RemuxEntry)>,
     active: Option<(NonZeroU32, Av2TemporalAssembler)>,
+    output: Output,
+    file_clock: Av2FileClock,
+}
+
+#[derive(Clone, Default)]
+struct Output {
+    order: Av2OutputOrder<u64>,
+    references: Av2ReferenceSources<()>,
+}
+
+impl Output {
+    fn observe(
+        &mut self,
+        unit: &Av2TemporalUnit,
+        id: u64,
+        changed: bool,
+    ) -> Mp4AdapterResult<Vec<u64>> {
+        let missing = || {
+            Mp4AdapterError::UnsupportedCodec(
+                "AV2 alpha pairing requires a known reference and output history".into(),
+            )
+        };
+        let mut released = if changed {
+            std::mem::take(&mut self.order).finish_before_reconfiguration(unit)
+        } else {
+            Vec::new()
+        };
+        if changed || unit.ends_previous_multistream() {
+            self.references.reset();
+        }
+        let batches = self.order.observe_unit(unit, |_| id).ok_or_else(missing)?;
+        for (i, (frame, batch)) in unit.frames().iter().zip(batches).enumerate() {
+            match self
+                .references
+                .observe(frame, i == 0, ())
+                .ok_or_else(missing)?
+            {
+                Av2FrameSources::References(refs) if refs.iter().any(Option::is_none) => {
+                    return Err(missing());
+                }
+                _ => {}
+            }
+            released.extend(batch.before);
+            if matches!(
+                frame.output(),
+                Av2Output::Immediate | Av2Output::ShowExisting
+            ) {
+                released.push(id);
+            }
+            released.extend(batch.after);
+        }
+        Ok(released)
+    }
 }
 
 #[derive(Clone, Copy)]
 struct Clock {
-    colour: SampleClock,
-    alpha_timescale: NonZeroU32,
     origin_ns: u64,
     dts: u64,
     pts: i64,
+    alpha_pts: i64,
+    last_display: Option<i64>,
 }
 
 impl Clock {
@@ -74,12 +133,7 @@ impl Clock {
                     .into(),
             )
         };
-        if !av2::matching_av2_sample_clocks(c.clock, a.clock)
-            || c.presentation.is_some()
-            || a.presentation.is_some()
-            || c.dts_ns != a.dts_ns
-            || c.pts_ns != a.pts_ns
-        {
+        if c.presentation.is_some() || a.presentation.is_some() {
             return Err(mismatch());
         }
         let origin_ns = previous.map_or(c.dts_ns, |p| p.origin_ns);
@@ -87,29 +141,36 @@ impl Clock {
             c.dts_ns.checked_sub(origin_ns).ok_or_else(mismatch)?,
             VIDEO_TIMESCALE,
         );
-        let pts = timing::rescale_signed_ns_to_ticks(
-            i128::from(c.pts_ns) - i128::from(origin_ns),
-            VIDEO_TIMESCALE,
-        );
         if let Some(prev) = previous
-            && (prev.colour.timescale != c.clock.timescale
-                || prev.alpha_timescale != a.clock.timescale
-                || prev.colour.dts.checked_add(u64::from(prev.colour.duration))
-                    != Some(c.clock.dts)
-                || c.clock.pts() <= prev.colour.pts()
-                || pts <= prev.pts
-                || dts <= prev.dts
-                || dts - prev.dts > u64::from(u32::MAX))
+            && (dts <= prev.dts || dts - prev.dts > u64::from(u32::MAX))
         {
             return Err(mismatch());
         }
         Ok(Self {
-            colour: c.clock,
-            alpha_timescale: a.clock.timescale,
             origin_ns,
             dts,
-            pts,
+            pts: Self::project(origin_ns, c.pts_ns),
+            alpha_pts: Self::project(origin_ns, a.pts_ns),
+            last_display: previous.and_then(|p| p.last_display),
         })
+    }
+
+    fn project(origin_ns: u64, pts_ns: u64) -> i64 {
+        timing::rescale_signed_ns_to_ticks(
+            i128::from(pts_ns) - i128::from(origin_ns),
+            VIDEO_TIMESCALE,
+        )
+    }
+
+    fn present(&mut self, pts_ns: u64) -> Mp4AdapterResult<()> {
+        let pts = Self::project(self.origin_ns, pts_ns);
+        if self.last_display.is_some_and(|prev| pts <= prev) {
+            return Err(Mp4AdapterError::InvalidSampleTable(
+                "AV2 presentation times collide or regress on the output video clock".into(),
+            ));
+        }
+        self.last_display = Some(pts);
+        Ok(())
     }
 }
 
@@ -118,12 +179,13 @@ pub(in crate::mux) struct PreparedPair {
     pub(in crate::mux) alpha: PreparedTrack,
     pub(in crate::mux) duration: u32,
     clock: Clock,
+    timeline: Av2PairTimeline<u64>,
     layer: Option<String>,
 }
 
 impl PreparedPair {
-    pub(in crate::mux) fn ticks(&self) -> (u64, i64) {
-        (self.clock.dts, self.clock.pts)
+    pub(in crate::mux) fn ticks(&self) -> (u64, i64, i64) {
+        (self.clock.dts, self.clock.pts, self.clock.alpha_pts)
     }
 }
 
@@ -132,7 +194,10 @@ pub(in crate::mux) struct PreparedTrack {
     pub(in crate::mux) description: Option<MuxVideoConfig>,
     source: Av2RemuxEntry,
     assembler: Av2TemporalAssembler,
-    dimensions: (u32, u32),
+    output: Output,
+    file_clock: Av2FileClock,
+    time: Av2PlaneTime<u64>,
+    released: Vec<u64>,
 }
 
 impl Track {
@@ -141,6 +206,7 @@ impl Track {
         source: &Av2RemuxEntry,
         sample: &RemuxSample,
         colour: Option<&MediaFrame>,
+        ticks: (u64, i64),
     ) -> Mp4AdapterResult<PreparedTrack> {
         let index = source.description_index;
         let slot = match self.slots.get(&index) {
@@ -192,12 +258,39 @@ impl Track {
             return Err(Mp4AdapterError::Av2SyncMismatch);
         }
         let description = source.description(&unit, changed, layer)?;
+        av2::validate_av2_sample_clock(&unit, sample.clock)?;
+        av2::validate_av2_frame_timestamp(
+            &unit,
+            MediaFrameTimestamp::new(sample.pts_ns, sample.dts_ns),
+        )?;
+        let dimensions = av2::validate_av2_paired_plane(source.pixels(), &unit, role)?;
+        let file_clock = self.file_clock.next(
+            ticks.0,
+            ticks.1,
+            av2::active(&unit)?
+                .syntax()
+                .prefix
+                .monotonic_output_order_flag,
+        )?;
+        let time = Av2PlaneTime {
+            id: sample.clock.dts,
+            clock: sample.clock,
+            dts_ns: sample.dts_ns,
+            pts_ns: sample.pts_ns,
+            dimensions,
+            aspect: aspect(source)?,
+        };
+        let mut output = self.output.clone();
+        let released = output.observe(&unit, time.id, changed)?;
         Ok(PreparedTrack {
             slot,
             description,
             source: source.clone(),
             assembler,
-            dimensions: av2::validate_av2_paired_plane(source.pixels(), &unit, role)?,
+            output,
+            file_clock,
+            time,
+            released,
         })
     }
 
@@ -207,10 +300,12 @@ impl Track {
             .entry(index)
             .or_insert((track.slot, track.source));
         self.active = Some((index, track.assembler));
+        self.output = track.output;
+        self.file_clock = track.file_clock;
     }
 }
 
-fn aspect(entry: &Av2RemuxEntry) -> Mp4AdapterResult<(u64, u64)> {
+fn aspect(entry: &Av2RemuxEntry) -> Mp4AdapterResult<(u32, u32)> {
     let SampleEntry::Av2 {
         visual_ext, pasp, ..
     } = entry.source.entry()
@@ -222,7 +317,7 @@ fn aspect(entry: &Av2RemuxEntry) -> Mp4AdapterResult<(u64, u64)> {
             "AV2 alpha remux cannot align clean apertures or field sequences".into(),
         ));
     }
-    Ok(pasp.map_or((1, 1), |p| (u64::from(p.h_spacing), u64::from(p.v_spacing))))
+    Ok(pasp.map_or((1, 1), |p| (p.h_spacing, p.v_spacing)))
 }
 
 impl Av2PairValidator {
@@ -234,29 +329,46 @@ impl Av2PairValidator {
         Ok(())
     }
 
+    /// Require every submitted sample to have exactly one matched output.
+    /// A clip ending with a queued implicit picture is incomplete.
+    pub fn finish(&self) -> Mp4AdapterResult<()> {
+        self.timeline.finish()?;
+        self.colour.file_clock.finish()?;
+        self.alpha.file_clock.finish()
+    }
+
     pub(in crate::mux) fn prepare(
         &self,
         pair: &Av2PairSample<'_>,
     ) -> Mp4AdapterResult<PreparedPair> {
-        let clock = Clock::next(self.clock, pair)?;
+        let mut clock = Clock::next(self.clock, pair)?;
         let duration = timing::video_duration(u_ticks_to_ns(
-            u64::from(clock.colour.duration),
-            clock.colour.timescale,
+            u64::from(pair.colour.clock.duration),
+            pair.colour.clock.timescale,
         ))?
         .ok_or_else(|| {
             Mp4AdapterError::InvalidSampleTable("AV2 pair duration is below one nanosecond".into())
         })?;
-        let colour =
-            self.colour
-                .prepare(pair.colour_entry, &pair.colour, Some(pair.colour_config))?;
-        let alpha = self.alpha.prepare(&pair.alpha_entry.0, &pair.alpha, None)?;
-        let (w, h) = aspect(&colour.source)?;
-        let (aw, ah) = aspect(&alpha.source)?;
-        if colour.dimensions != alpha.dimensions || w * ah != aw * h {
-            return Err(Mp4AdapterError::UnsupportedCodec(
-                "AV2 colour and alpha picture dimensions or pixel aspect ratios differ".into(),
-            ));
-        }
+        let colour = self.colour.prepare(
+            pair.colour_entry,
+            &pair.colour,
+            Some(pair.colour_config),
+            (clock.dts, clock.pts),
+        )?;
+        let alpha = self.alpha.prepare(
+            &pair.alpha_entry.0,
+            &pair.alpha,
+            None,
+            (clock.dts, clock.alpha_pts),
+        )?;
+        let mut timeline = self.timeline.clone();
+        timeline.advance(
+            colour.time,
+            alpha.time,
+            colour.released.iter().copied(),
+            alpha.released.iter().copied(),
+            |c, _| clock.present(c.pts_ns),
+        )?;
         let MediaFrame::VideoConfig { layer_id, .. } = pair.colour_config else {
             unreachable!("checked colour configuration")
         };
@@ -268,12 +380,14 @@ impl Av2PairValidator {
             alpha,
             duration,
             clock,
+            timeline,
             layer: layer_id.clone(),
         })
     }
 
     pub(in crate::mux) fn commit(&mut self, prepared: PreparedPair) {
         self.clock = Some(prepared.clock);
+        self.timeline = prepared.timeline;
         self.layer = prepared.layer;
         self.colour.commit(prepared.colour);
         self.alpha.commit(prepared.alpha);

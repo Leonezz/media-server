@@ -124,6 +124,10 @@ impl Av2StreamPlan {
                 .extract_sample(
                     session.mp4_config(frame.id).ok_or_else(missing)?,
                     frame.payload_range.start as u64,
+                    session
+                        .mp4_record(frame.id)
+                        .and_then(|record| record.clock())
+                        .ok_or_else(missing)?,
                     session.source.slice_bytes(frame.payload_range.clone())?,
                 )
                 .diagnose(AnalyzerError::Container)?;
@@ -162,6 +166,9 @@ pub(super) struct TrackIndex {
     samples: SnapshotVec<(FrameId, usize)>,
     invalid: SnapshotVec<FrameId>,
     cuts: SnapshotVec<FrameId>,
+    // A fragment with zero duration can be followed by the same DTS.
+    // Only flat-file export requires a positive non-final stts delta.
+    av2_zero_steps: SnapshotVec<FrameId>,
     // A long empty edit can exclude thousands of samples. Keep only state
     // changes, including the transition back to a fully visible sample.
     edits: SnapshotVec<(FrameId, EditImpact)>,
@@ -239,6 +246,14 @@ impl TrackIndex {
                     || *codec != frame.codec)
             {
                 self.cuts.push(frame.id);
+            }
+            if frame.codec == crate::codecs::AV2
+                && self
+                    .previous
+                    .as_ref()
+                    .is_some_and(|(dts, _, _)| *dts == r.dts_ns)
+            {
+                self.av2_zero_steps.push(frame.id);
             }
             self.previous = Some((r.dts_ns, r.discontinuity_sequence, frame.codec.clone()));
         }
@@ -649,6 +664,13 @@ pub(super) fn plan(
             AnalyzerError::InvalidRange("MP4 sample bytes exceed platform limits".into())
         })?;
         if session.frame(first).ok_or_else(missing)?.codec == crate::codecs::AV2 {
+            let step = entries.av2_zero_steps.partition_point(|&id| id <= first);
+            if let Some(id) = entries.av2_zero_steps.get(step).filter(|&&id| id <= last) {
+                return Err(AnalyzerError::InvalidRange(format!(
+                    "AV2 sample #{} would have a zero decoding time step in the MP4 sample table",
+                    id.0
+                )));
+            }
             check_av2_range(session, track.id, first, last)?;
             config_count += entries.plan_av2(session, first, last, &mut av2, checkpoint)?;
             if let Some(pair) = &linked {
@@ -795,6 +817,15 @@ pub(super) fn emit(
     output: &mut (impl Write + Seek),
 ) -> AnalyzerResult<usize> {
     let mut mux = Mp4Muxer::new(output);
+    if !movie.alpha.is_empty() {
+        let layout = movie
+            .tracks
+            .video
+            .and_then(|id| session.mp4_av2_alpha(id))
+            .and_then(|pair| pair.layout)
+            .ok_or_else(missing)?;
+        mux = mux.with_av2_pair_layout(layout);
+    }
     if let Some(edit) = movie.video_edit {
         mux = mux.with_video_presentation(edit);
     }
@@ -808,7 +839,7 @@ pub(super) fn emit(
             FrameKind::VideoKey | FrameKind::VideoDelta if !movie.alpha.is_empty() => {
                 let mask = session
                     .mp4_av2_alpha(frame.track_id)
-                    .and_then(|link| link.auxiliary_sample(frame.id))
+                    .and_then(|link| link.coded_auxiliary(frame.id))
                     .ok_or_else(missing)?;
                 mux.write_av2_pair(alpha::pair(
                     session,

@@ -147,6 +147,24 @@ fn align(edit: Mp4VideoEdit, delta: i128) -> Mp4VideoEdit {
 }
 
 impl Mp4Records {
+    pub(super) fn same_presentation(&self, a: FrameId, b: FrameId) -> bool {
+        let resolve = |id| {
+            let record = self.frames.get(&id)?;
+            let edit = self
+                .video_edits
+                .get(&(record.init, record.source.track_id))
+                .map(|entry| entry.plan.as_ref())
+                .transpose()
+                .ok()?;
+            Some((edit, record.clock()?))
+        };
+        self.clock_alignment.get(&a).copied().unwrap_or_default()
+            == self.clock_alignment.get(&b).copied().unwrap_or_default()
+            && resolve(a)
+                .zip(resolve(b))
+                .is_some_and(|(a, b)| VideoEdit::same_presentation(a, b))
+    }
+
     /// An intact VFR picture can outlast its decoding interval, or finish
     /// earlier. The next composition timestamp may be outside a later cut.
     pub(crate) fn needs_retiming(&self, record: &Mp4Record) -> bool {

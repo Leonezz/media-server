@@ -563,6 +563,9 @@ fn check_headers(bytes: &[u8], kind: Av2SampleEntryKind) -> Vec<MediaFrame> {
 
 #[test]
 fn late_ops_and_layer_sources_survive_both_physical_bindings_and_remux() {
+    use mp4_adapter::track::{validate_av2_paired_plane, validate_av2_sample_clock};
+    use mp4_formats::boxes::Av2AlphaRole;
+
     for external in [true, false] {
         let mut assembler = Av2TemporalAssembler::default();
         let mut records = headers();
@@ -572,6 +575,12 @@ fn late_ops_and_layer_sources_survive_both_physical_bindings_and_remux() {
         }
         records.push(obu(&IVF[68..286]));
         let first = assembler.assemble_external_unit(100, records).unwrap();
+        // The single input has one presentation clock. Its active atlas
+        // still requires composition before pairing an external mask.
+        let mut clock = raw(&[], 0, true).clock;
+        clock.composition_offset = i64::from(i32::MIN);
+        assert!(validate_av2_sample_clock(&first, clock).is_err());
+        assert!(validate_av2_paired_plane(None, &first, Av2AlphaRole::Colour).is_err());
         let next = assembler
             .assemble_external_unit(500, vec![obu(BRT), obu(&IVF[300..530])])
             .unwrap();

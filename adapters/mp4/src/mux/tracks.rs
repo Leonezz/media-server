@@ -198,6 +198,16 @@ impl FragmentMux {
         let dts_ns = clock.decode_time(raw_dts_ns)?;
         let pts_ns = clock.presentation_time(raw_pts_ns)?;
         let cts_ticks = rescale_signed_ns_to_ticks(pts_ns - i128::from(dts_ns), VIDEO_TIMESCALE);
+        // A trun stores this offset directly, without the flat writer's
+        // final origin shift. Rounding must not turn a visible TU into
+        // the signed non-output marker (§§8.6.1.1 and 8.8.8).
+        if frame_info.codec_id == VideoCodecCommon::AV2
+            && cts_ticks == crate::timeline::VideoEdit::NON_OUTPUT_OFFSET
+        {
+            return Err(Mp4AdapterError::InvalidFragment(
+                "AV2 output would use the trun non-output marker".into(),
+            ));
+        }
         if !(i64::from(i32::MIN)..=i64::from(u32::MAX)).contains(&cts_ticks) {
             return Err(Mp4AdapterError::InvalidFragment(format!(
                 "video composition offset {cts_ticks} does not fit ISO BMFF trun"
@@ -354,11 +364,9 @@ impl FragmentMux {
                                 .chain(unit.obus().iter().map(|r| &r.obu)),
                         )?;
                     }
-                    let prepared = self.av2.prepare(
-                        unit,
-                        frame_info.frame_type == FrameType::KeyFrame,
-                        self.video_cfg.as_ref(),
-                    )?;
+                    let prepared = self
+                        .av2
+                        .prepare(unit, frame_info, self.video_cfg.as_ref())?;
                     if prepared.description.is_some()
                         && (self.initialized() || self.video_cfg.is_some())
                     {

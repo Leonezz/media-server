@@ -11,7 +11,7 @@ use codec_av2::{
     obu::{Av2Obu, Av2ObuHeader, Av2ObuType as Kind},
 };
 use codec_common::video::VideoConfig;
-use media_core::MediaFrame;
+use media_core::{MediaFrame, sample::SampleClock};
 use mp4_formats::boxes::{
     Av2CodecConfiguration, Av2PixelInformationBox, Av2Sample, Av2SampleEntryKind, Av2SourceEntry,
     ColourType, SampleEntry,
@@ -133,12 +133,14 @@ impl Av2AnnexBExtractor {
 
     /// Return exactly one Annex B temporal unit, starting with its delimiter.
     /// `config` is the reader's effective AV2 VideoConfig for this sample.
-    /// `source_offset` identifies the first physical sample byte. Any error
+    /// `source_offset` identifies the first physical sample byte. Pass the
+    /// original track `clock` before edits or time conversion. Any error
     /// leaves both histories and the output position unchanged for a retry.
     pub fn extract_sample(
         &mut self,
         config: &MediaFrame,
         source_offset: u64,
+        clock: SampleClock,
         payload: Bytes,
     ) -> Mp4AdapterResult<Bytes> {
         let MediaFrame::VideoConfig { config, .. } = config else {
@@ -156,6 +158,7 @@ impl Av2AnnexBExtractor {
             source_offset,
             payload,
         )?;
+        av2::validate_av2_sample_clock(&input, clock)?;
         validate_av2_sample_dimensions(&input, self.dimensions.0, self.dimensions.1)?;
         let input = av2::apply_content(input, self.content, self.has_nclx)?;
         if first && !input.is_closed_random_access() {

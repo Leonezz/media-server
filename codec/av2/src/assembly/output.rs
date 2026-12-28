@@ -30,7 +30,7 @@ impl<T> Av2ImplicitOutputs<T> {
 /// A stream can be absent from any number of units without losing its pending
 /// pictures (§7.3.1). All embedded layers participate. The caller chooses
 /// which texture and auxiliary pictures to present (§7.21.1).
-#[derive(Debug)]
+#[derive(Debug, Clone)]
 pub struct Av2OutputOrder<T> {
     position: Option<Av2AssemblyPosition>,
     layers: BTreeMap<u8, Box<LayerOutput<T>>>,
@@ -97,6 +97,10 @@ impl<T> Default for LayerOutput<T> {
 }
 
 impl<T> Av2OutputOrder<T> {
+    /// Each pending reconstruction owns at least one reference slot in
+    /// its extended layer. Multiple slots can refer to the same picture.
+    pub const MAX_PENDING_PER_LAYER: usize = crate::frame::NUM_REF_FRAMES;
+
     /// Discard pending displays without emitting output.
     pub fn reset(&mut self) {
         *self = Self::default();

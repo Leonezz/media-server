@@ -502,7 +502,7 @@ fn malformed_references_keep_every_physical_colour_target_in_discovery() {
     }
 }
 
-const PAIRED: &[u8] = include_bytes!("../av2-alpha.mp4");
+pub(super) const PAIRED: &[u8] = include_bytes!("../av2-alpha.mp4");
 
 #[test]
 fn synchronous_alpha_follows_the_colour_track_even_outside_the_selected_records() {
@@ -580,7 +580,7 @@ fn synchronous_alpha_follows_the_colour_track_even_outside_the_selected_records(
     }
 }
 
-fn paired_movie() -> MovieBox {
+pub(super) fn paired_movie() -> MovieBox {
     let body = PAIRED.windows(4).position(|w| w == b"moov").unwrap() + 4;
     MovieBox::decode_exact(Bytes::from_static(&PAIRED[body..])).unwrap()
 }
@@ -688,4 +688,177 @@ fn an_intra_colour_sample_rewinds_to_the_auxiliary_reference_chain() {
     assert_eq!(plan.output.start_frame, first);
     let data = export_sample_bytes(&original, range).unwrap();
     check(&Inputs::from_bytes("trim.mp4", data, None).unwrap());
+}
+
+#[test]
+fn paired_alpha_uses_presentation_order_but_keeps_the_coded_sequences_on_export() {
+    use analyzer_inputs::export_sample_bytes;
+    // Colour is reordered, alpha has four show-existing instructions.
+    let check = |data| {
+        let s = Inputs::from_bytes("overlay.mp4", data, None).unwrap();
+        let samples = |track| {
+            s.frames
+                .iter()
+                .filter(move |f| {
+                    f.track_id == track
+                        && matches!(f.kind, FrameKind::VideoKey | FrameKind::VideoDelta)
+                })
+                .collect::<Vec<_>>()
+        };
+        let colour = samples(TrackId(0));
+        let alpha = samples(TrackId(1));
+        let association = s.mp4_av2_alpha(TrackId(0)).unwrap();
+        assert_eq!((colour.len(), alpha.len()), (12, 12));
+        for (&i, video) in [0, 11, 5, 2, 1, 3, 4, 8, 6, 7, 9, 10].iter().zip(&colour) {
+            assert_eq!(
+                association.auxiliary_sample(video.id),
+                Some(alpha[i].id),
+                "{:?}",
+                s.diagnostics
+            );
+            assert_eq!(video.pts_ms, alpha[i].pts_ms);
+        }
+        let range = ExportRange {
+            start_frame: colour[0].index,
+            end_frame: colour[11].index,
+            snap_to_gop_idr: false,
+        };
+        // A cut ending on an unreleased sample cannot stand alone.
+        assert!(
+            s.export_plan(ExportRange {
+                end_frame: colour[1].index,
+                ..range
+            })
+            .is_err()
+        );
+        let raw = colour
+            .iter()
+            .chain(&alpha)
+            .map(|f| s.source.slice_bytes(f.payload_range.clone()).unwrap())
+            .collect::<Vec<_>>();
+        (s, range, raw)
+    };
+    let (s, range, original) = check(Bytes::from_static(include_bytes!(
+        "../av2-alpha-overlay.mp4"
+    )));
+    let (_, _, remuxed) = check(export_sample_bytes(&s, range).unwrap());
+    assert_eq!(remuxed, original);
+}
+
+#[test]
+fn alpha_compares_unrounded_edits_and_preserves_the_display_transform() {
+    use analyzer_inputs::export_sample_bytes;
+    use mp4_formats::boxes::{EditBox, EditListBox, EditListEntry};
+    let mut movie = paired_movie();
+    let scale = NonZeroU32::new(2_000_000_000).unwrap();
+    movie.mvhd.timescale = scale;
+    let matrix = [0, 65536, 0, -65536, 0, 0, 4194304, 0, 1073741824];
+    let edit = |segment_duration, media_time| EditListEntry {
+        segment_duration,
+        media_time,
+        media_rate_integer: 1,
+        media_rate_fraction: 0,
+    };
+    for track in &mut movie.tracks {
+        track.tkhd.matrix = matrix;
+        track.tkhd.width_fixed = 128 << 16;
+        track.mdia.mdhd.timescale = scale;
+        track.mdia.mdhd.duration = 80_000_000;
+        track.mdia.minf.stbl.stts.entries[0].sample_delta = 80_000_000;
+        track.edts = Some(EditBox {
+            elst: Some(EditListBox {
+                full_header: FullBoxHeader::new(1, 0),
+                entries: vec![edit(40_000_000, 0)],
+            }),
+        });
+    }
+    let check = |m: &MovieBox, expected| {
+        let data = file_with_samples(m, &[&PAIRED[28..63], &PAIRED[63..89]]);
+        let s = Inputs::from_bytes("edited.mp4", data, None).unwrap();
+        let c = s
+            .frames
+            .iter()
+            .find(|f| f.track_id == TrackId(0) && f.kind == FrameKind::VideoKey)
+            .unwrap();
+        assert_eq!(
+            s.mp4_av2_alpha(c.track_id)
+                .unwrap()
+                .auxiliary_sample(c.id)
+                .is_some(),
+            expected,
+            "{:?}",
+            s.diagnostics
+        );
+        let exported = export_sample_bytes(
+            &s,
+            ExportRange {
+                start_frame: c.index,
+                end_frame: c.index,
+                snap_to_gop_idr: false,
+            },
+        );
+        assert_eq!(exported.is_ok(), expected, "{:?}", exported.as_ref().err());
+        if let Ok(file) = exported {
+            let pos = file.windows(4).position(|w| w == b"moov").unwrap() + 4;
+            let copy = MovieBox::decode_exact(file.slice(pos..)).unwrap();
+            assert_eq!(copy.tracks.len(), 2);
+            for track in &copy.tracks {
+                assert_eq!(track.tkhd.matrix, matrix);
+                assert_eq!(track.tkhd.width_fixed, 128 << 16);
+            }
+        }
+    };
+    check(&movie, true);
+    // A one-tick empty edit delays only the opacity by half a nanosecond.
+    movie.tracks[1]
+        .edts
+        .as_mut()
+        .unwrap()
+        .elst
+        .as_mut()
+        .unwrap()
+        .entries
+        .insert(0, edit(1, -1));
+    check(&movie, false);
+}
+
+#[test]
+fn matching_clocks_cannot_override_a_monotonic_sequence() {
+    use mp4_formats::boxes::{CompositionOffsetBox, CttsEntries, CttsEntryV1};
+    let mut movie = paired_movie();
+    for track in &mut movie.tracks {
+        track.mdia.minf.stbl.ctts = Some(CompositionOffsetBox {
+            full_header: FullBoxHeader::new(1, 0),
+            entries: CttsEntries::V1(vec![CttsEntryV1 {
+                sample_count: 1,
+                sample_offset: 5,
+            }]),
+        });
+    }
+    let data = file_with_samples(&movie, &[&PAIRED[28..63], &PAIRED[63..89]]);
+    let s = Inputs::from_bytes("shifted.mp4", data, None).unwrap();
+    assert!(has_issue(&s, "MP4_AV2_SAMPLE_CLOCK"), "{:?}", s.diagnostics);
+    let c = s
+        .frames
+        .iter()
+        .find(|f| f.track_id == TrackId(0) && f.kind == FrameKind::VideoDelta)
+        .unwrap();
+    assert!(c.is_corrupted);
+    assert_eq!(
+        s.mp4_record(c.id)
+            .unwrap()
+            .clock()
+            .unwrap()
+            .composition_offset,
+        5
+    );
+    assert!(!record_preview_compatible(&s, c));
+    assert!(
+        s.export_plan(ExportRange {
+            start_frame: c.index,
+            end_frame: c.index,
+            snap_to_gop_idr: false
+        })
+        .is_err()
+    );
 }

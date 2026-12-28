@@ -63,7 +63,12 @@ fn init() -> Vec<u8> {
     build_mp4(&movie, &[]).to_vec()
 }
 
-fn fragment(seq: u32, slot: u32, tfdt: Option<u64>, samples: &[(&[u8], u32)]) -> MovieFragmentBox {
+pub(super) fn fragment(
+    seq: u32,
+    slot: u32,
+    tfdt: Option<u64>,
+    samples: &[(&[u8], u32)],
+) -> MovieFragmentBox {
     let runs = samples
         .iter()
         .enumerate()
@@ -208,11 +213,18 @@ fn rollback_and_overlap_cut_pending_display_and_export_at_the_recovered_key() {
 }
 
 #[test]
+fn equal_fragment_dts_survives_inspection_but_cannot_form_a_flat_sample_table() {
+    let s = recording(2, Some(40), false, 0);
+    let full = check_timeline(&s, 40, false);
+    assert!(s.export_plan(full).is_err());
+    assert!(export_sample_bytes(&s, full).is_err());
+}
+
+#[test]
 fn implicit_continuation_and_legal_tfdt_extensions_keep_the_delayed_picture() {
     for (seq, time, empty, last_duration, expected) in [
         (2, None, false, STEP, 80),
         (2, Some(80), false, STEP, 80),
-        (2, Some(40), false, 0, 40),
         (3, Some(120), false, STEP, 120),
         (2, Some(120), true, 0, 120),
     ] {

@@ -19,7 +19,7 @@ use mp4_adapter::{
     timeline::{index_track_samples, ticks_to_ns},
 };
 use mp4_formats::{
-    boxes::{HandlerType, TrackExtendsBox, moov::MovieInventory as Moov},
+    boxes::{Av2AlphaRole, HandlerType, TrackExtendsBox, moov::MovieInventory as Moov},
     fourcc::FourCC,
     header::BoxHeader,
 };
@@ -68,6 +68,12 @@ pub trait MovieInventory {
     fn mp4_av2_tracks(&self) -> impl Iterator<Item = &crate::MediaTrack>;
     /// A linked track requires its counterpart even when the declaration is damaged.
     fn mp4_av2_alpha(&self, track: TrackId) -> Option<&super::Mp4Av2Alpha>;
+    /// Match the displayed colour sample to its opacity plane only when
+    /// both samples' visual properties can be applied by the preview.
+    fn mp4_av2_preview_alpha(&self, colour: FrameId) -> Option<FrameId>;
+    /// Only a resolved auxiliary track is accounted for by a colour track.
+    /// Keep incomplete and invalid associations visible to diagnostics.
+    fn mp4_paired_auxiliary(&self, track: TrackId) -> bool;
     fn mp4_box_position(&self, packet: PacketId) -> Option<Mp4BoxPosition>;
     fn mp4_descriptions(&self, id: TrackId) -> &[Mp4Description];
     fn mp4_description(&self, id: FrameId) -> Option<&Mp4Description>;
@@ -76,6 +82,27 @@ pub trait MovieInventory {
 impl MovieInventory for AnalysisSession {
     fn mp4_av2_alpha(&self, track: TrackId) -> Option<&super::Mp4Av2Alpha> {
         self.builtin()?.container_configs.mp4.av2_alpha.get(&track)
+    }
+
+    fn mp4_av2_preview_alpha(&self, colour: FrameId) -> Option<FrameId> {
+        let track = self.frame(colour)?.track_id;
+        let mask = self.mp4_av2_alpha(track)?.auxiliary_sample(colour)?;
+        let auxiliary = self.frame(mask)?.track_id;
+        // Keep the physical pair for inspection and range-specific export
+        // diagnostics even when its visual mapping prevents composition.
+        let supported = |track, id| self.mp4_unsupported_visual_group(track, id, id).is_none();
+        (supported(track, colour) && supported(auxiliary, mask)).then_some(mask)
+    }
+
+    fn mp4_paired_auxiliary(&self, track: TrackId) -> bool {
+        self.mp4_av2_alpha(track).is_some_and(|link| {
+            link.role == Av2AlphaRole::Auxiliary
+                && link.valid
+                && link.related_tracks.iter().any(|&id| {
+                    self.mp4_av2_alpha(id)
+                        .is_some_and(super::Mp4Av2Alpha::paired)
+                })
+        })
     }
 
     fn mp4_av2_tracks(&self) -> impl Iterator<Item = &crate::MediaTrack> {
@@ -650,7 +677,11 @@ impl Mp4Stream {
                 )?;
             }
             let table = &trak.mdia.minf.stbl;
-            let mut groups = (trak.mdia.hdlr.handler_type == HandlerType::Video).then(|| {
+            let mut groups = matches!(
+                trak.mdia.hdlr.handler_type,
+                HandlerType::Video | HandlerType::AuxiliaryVideo
+            )
+            .then(|| {
                 let defaults = VisualGroupDefaults::new(table);
                 self.visual_groups.insert(track_id, defaults);
                 defaults.samples(table)

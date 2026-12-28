@@ -261,7 +261,12 @@ fn output_must_fit_the_selected_entry_before_delivery_extraction_or_copy() {
         let mut extractor = Av2AnnexBExtractor::decode_exact(bad.clone()).unwrap();
         mismatch(
             &extractor
-                .extract_sample(header, start as u64, Bytes::from_static(key))
+                .extract_sample(
+                    header,
+                    start as u64,
+                    sample_clock(0),
+                    Bytes::from_static(key),
+                )
                 .unwrap_err(),
         );
         let bad = Av2RemuxEntry::decode_exact(bad, 1).unwrap();
@@ -514,15 +519,17 @@ fn unselected_global_metadata_cannot_be_removed_or_added_by_a_matching_sequence(
     let mut extractor =
         mp4_adapter::demux::Av2AnnexBExtractor::decode_exact(original.clone()).unwrap();
     extractor
-        .extract_sample(header, 100, media.clone())
+        .extract_sample(header, 100, sample_clock(0), media.clone())
         .unwrap();
     let delta = Bytes::from_static(&IVF[300..530]);
     assert!(matches!(
-        extractor.extract_sample(&av2_frames()[0], 400, delta.clone()),
+        extractor.extract_sample(&av2_frames()[0], 400, sample_clock(1), delta.clone()),
         Err(Mp4AdapterError::Av2ConfigurationMismatch)
     ));
     assert_eq!(
-        extractor.extract_sample(header, 400, delta).unwrap(),
+        extractor
+            .extract_sample(header, 400, sample_clock(1), delta)
+            .unwrap(),
         &IVF[298..530]
     );
     mux.write_sample(

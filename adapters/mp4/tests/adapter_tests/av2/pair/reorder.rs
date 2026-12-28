@@ -1,0 +1,468 @@
+//! The two AVM planes have different reconstruction and output schedules.
+//! Ranges exclude IVF framing and temporal delimiters. CTS values are in
+//! presentation order, as independently established by the AVM decoder.
+
+use super::*;
+use mp4_adapter::track::{Av2PairTimeline, Av2PlaneTime, validate_av2_sample_clock};
+use mp4_formats::boxes::CttsEntries;
+
+const MASK: &[u8] = include_bytes!("../../../../../../codec/av2/tests/data/avm-alpha-128.obu");
+const OVERLAY: &[u8] = include_bytes!("../../../../../../codec/av2/tests/data/avm-overlay.ivf");
+const MASK_OVERLAY: &[u8] =
+    include_bytes!("../../../../../../codec/av2/tests/data/avm-alpha-overlay.obu");
+
+struct Source {
+    colour_entry: Av2RemuxEntry,
+    alpha_entry: Av2AlphaEntry,
+    header: MediaFrame,
+    samples: Vec<(&'static [u8], &'static [u8], u64)>,
+}
+
+impl Source {
+    fn new(
+        colour: &'static [u8],
+        alpha: &'static [u8],
+        ranges: &[(usize, usize, usize, usize, u64)],
+    ) -> Self {
+        let samples: Vec<_> = ranges
+            .iter()
+            .map(|&(c, end, a, stop, pts)| (&colour[c..end], &alpha[a..stop], pts))
+            .collect();
+        let mut body = VisualSampleEntryHeader::new(128, 96)
+            .encode_to_vec()
+            .unwrap();
+        body.extend(encode_raw_box(FourCC::PIXI, &[0, 0, 0, 1, 1, 8, 0xa0]).unwrap());
+        body.extend(encode_raw_box(FourCC::AU2C, &[1, 15]).unwrap());
+        let unit = Av2TemporalAssembler::default()
+            .assemble_external_unit(0, Av2ObuStream::decode_exact(samples[0].0).unwrap().obus)
+            .unwrap();
+        Self {
+            colour_entry: Av2RemuxEntry::decode_exact(remux::source(Au02, false), 1).unwrap(),
+            alpha_entry: Av2AlphaEntry::decode_exact(
+                encode_raw_box(FourCC::AU02, &body).unwrap(),
+                1,
+            )
+            .unwrap(),
+            header: configuration(&unit),
+            samples,
+        }
+    }
+
+    fn svt() -> Self {
+        Self::new(
+            IVF,
+            MASK,
+            &[
+                (46, 286, 2, 55, 0),
+                (300, 530, 57, 74, 2),
+                (532, 551, 76, 93, 1),
+            ],
+        )
+    }
+
+    fn avm() -> Self {
+        // Colour TU 0 includes a hidden key. Alpha TU 1 has three hidden
+        // pictures before its immediate frame. TUs 2, 5, 8 and 11 are SEFs.
+        Self::new(
+            OVERLAY,
+            MASK_OVERLAY,
+            &[
+                (46, 343, 2, 55, 0),
+                (357, 449, 57, 798, 11),
+                (451, 508, 800, 803, 5),
+                (510, 573, 805, 815, 2),
+                (575, 604, 817, 827, 1),
+                (618, 631, 829, 832, 3),
+                (645, 689, 834, 858, 4),
+                (703, 734, 860, 870, 8),
+                (736, 765, 872, 875, 6),
+                (779, 806, 877, 884, 7),
+                (820, 860, 886, 896, 9),
+                (874, 905, 898, 901, 10),
+            ],
+        )
+    }
+
+    fn pair(&self, index: usize) -> Av2PairSample<'_> {
+        let (c, a, composition) = self.samples[index];
+        let i = index as u64;
+        let sample = |payload, pts: u64, step: u32| RemuxSample {
+            payload: Bytes::from_static(payload),
+            clock: SampleClock {
+                timescale: NonZeroU32::new(25 * step).unwrap(),
+                dts: i * u64::from(step),
+                composition_offset: (pts as i64 - i as i64) * i64::from(step),
+                duration: step,
+            },
+            dts_ns: i * STEP,
+            pts_ns: pts * STEP,
+            is_sync: index == 0,
+            presentation: None,
+        };
+        Av2PairSample {
+            colour_entry: &self.colour_entry,
+            alpha_entry: &self.alpha_entry,
+            colour_config: &self.header,
+            colour: sample(c, composition, 40),
+            alpha: sample(a, i, 3600),
+        }
+    }
+
+    fn key(&self, dts_ns: u64, pts_ns: u64, monotonic_mask: bool) -> Av2PairSample<'_> {
+        let mut pair = self.pair(0);
+        if !monotonic_mask {
+            // Independently encoded AVM key with --monotonic-output-order=0.
+            // Only this sequence header bit differs from MASK's first TU.
+            let mut mask = pair.alpha.payload.to_vec();
+            mask[5] = 0x06;
+            pair.alpha.payload = mask.into();
+        }
+        for sample in [&mut pair.colour, &mut pair.alpha] {
+            sample.clock = SampleClock {
+                timescale: NonZeroU32::new(1_000_000_000).unwrap(),
+                dts: dts_ns,
+                composition_offset: pts_ns as i64 - dts_ns as i64,
+                duration: STEP as u32,
+            };
+            sample.dts_ns = dts_ns;
+            sample.pts_ns = pts_ns;
+        }
+        pair
+    }
+}
+
+#[test]
+fn reordered_colour_and_hidden_alpha_keep_each_physical_sample_and_its_own_cts() {
+    for source in [Source::svt(), Source::avm()] {
+        let mut preview = Av2PairValidator::default();
+        let mut out = Cursor::new(Vec::new());
+        let mut mux = Mp4Muxer::new(&mut out);
+        for i in 0..source.samples.len() {
+            preview.validate(source.pair(i)).unwrap();
+            mux.write_av2_pair(source.pair(i)).unwrap();
+        }
+        preview.finish().unwrap();
+        assert_eq!(
+            mux.finish().unwrap().video_frames as usize,
+            source.samples.len()
+        );
+        let wire = out.into_inner();
+        let (_, m) = init(&wire);
+        let [colour, alpha] = &m.tracks[..] else {
+            panic!()
+        };
+        assert_eq!(colour.mdia.mdhd, alpha.mdia.mdhd);
+        assert_eq!(
+            colour.mdia.mdhd.duration,
+            3600 * source.samples.len() as u64
+        );
+        assert_eq!(colour.edts, alpha.edts);
+        assert!(alpha.mdia.minf.stbl.ctts.is_none());
+        let CttsEntries::V1(entries) = &colour.mdia.minf.stbl.ctts.as_ref().unwrap().entries else {
+            panic!("expected signed composition offsets");
+        };
+        let offsets: Vec<_> = entries
+            .iter()
+            .flat_map(|e| std::iter::repeat_n(e.sample_offset, e.sample_count as usize))
+            .collect();
+        assert_eq!(offsets.len(), source.samples.len());
+        for (i, &(c, a, pts)) in source.samples.iter().enumerate() {
+            assert_eq!(offsets[i], 3600 * (pts as i32 - i as i32));
+            for (track, payload) in [(colour, c), (alpha, a)] {
+                let table = &track.mdia.minf.stbl;
+                let start = table.stco.offsets[i] as usize;
+                let len = table.stsz.size_at(i).unwrap() as usize;
+                assert_eq!(&wire[start..start + len], payload);
+            }
+        }
+    }
+}
+
+#[test]
+fn incomplete_implicit_tail_is_never_flushed_at_a_clip_boundary() {
+    let f = Source::svt();
+    let mut preview = Av2PairValidator::default();
+    assert!(preview.finish().is_err());
+    let mut out = Cursor::new(Vec::new());
+    let mut mux = Mp4Muxer::new(&mut out);
+    for i in 0..2 {
+        preview.validate(f.pair(i)).unwrap();
+        mux.write_av2_pair(f.pair(i)).unwrap();
+    }
+    assert!(preview.finish().is_err());
+    assert!(mux.finish().is_err());
+    let wire = out.into_inner();
+    assert!(!wire.windows(4).any(|b| b == b"moov"));
+    preview.validate(f.pair(2)).unwrap();
+    preview.finish().unwrap();
+}
+
+#[test]
+fn a_delayed_mismatch_rolls_back_both_reference_banks_and_output_queues() {
+    let f = Source::svt();
+    let mut preview = Av2PairValidator::default();
+    let mut out = Cursor::new(Vec::new());
+    let mut mux = Mp4Muxer::new(&mut out);
+    for i in 0..2 {
+        preview.validate(f.pair(i)).unwrap();
+        mux.write_av2_pair(f.pair(i)).unwrap();
+    }
+    for source_clock in [true, false] {
+        let bad = || {
+            let mut p = f.pair(2);
+            if source_clock {
+                p.colour.clock.composition_offset += 1;
+            } else {
+                p.colour.pts_ns += 1;
+            }
+            p
+        };
+        assert!(preview.validate(bad()).is_err());
+        assert!(mux.write_av2_pair(bad()).is_err());
+        assert!(preview.finish().is_err());
+    }
+    preview.validate(f.pair(2)).unwrap();
+    preview.finish().unwrap();
+    mux.write_av2_pair(f.pair(2)).unwrap();
+    assert_eq!(mux.finish().unwrap().video_frames, 3);
+    let (_, m) = init(&out.into_inner());
+    assert!(
+        m.tracks
+            .iter()
+            .all(|t| t.mdia.minf.stbl.stsz.sample_count() == 3)
+    );
+}
+
+#[test]
+fn only_a_closed_successor_can_release_an_old_description_before_a_slot_switch() {
+    let f = Source::svt();
+    let other = Av2RemuxEntry::decode_exact(remux::source(Au02, false), 2).unwrap();
+    let mut preview = Av2PairValidator::default();
+    preview.validate(f.pair(0)).unwrap();
+    let mut pending = f.pair(1);
+    pending.colour.clock.composition_offset = 0;
+    pending.colour.pts_ns = STEP;
+    preview.validate(pending).unwrap();
+    let mut bad = f.pair(2);
+    bad.colour_entry = &other;
+    assert!(preview.validate(bad).is_err());
+    assert!(preview.finish().is_err());
+    let mut successor = f.pair(2);
+    successor.colour_entry = &other;
+    successor.colour.payload = f.pair(0).colour.payload;
+    successor.colour.is_sync = true;
+    successor.colour.clock.composition_offset = 0;
+    successor.colour.pts_ns = STEP * 2;
+    preview.validate(successor).unwrap();
+    preview.finish().unwrap();
+}
+
+#[test]
+fn sef_requires_the_original_hidden_producer() {
+    let f = Source::avm();
+    let mut preview = Av2PairValidator::default();
+    preview.validate(f.pair(0)).unwrap();
+    let mut missing = f.pair(1);
+    missing.alpha.payload = f.pair(2).alpha.payload;
+    assert!(preview.validate(missing).is_err());
+    for i in 1..f.samples.len() {
+        preview.validate(f.pair(i)).unwrap();
+    }
+    preview.finish().unwrap();
+}
+
+#[test]
+fn output_mode_checks_the_source_ticks_before_retiming() {
+    let mono = parse_gray(&MASK[..55]);
+    let reordered = parse_gray(&IVF[44..286]);
+    let f = Source::svt();
+    let mut clock = f.pair(0).alpha.clock;
+    validate_av2_sample_clock(&mono, clock).unwrap();
+    for delta in [-1, 1] {
+        clock.composition_offset = delta;
+        validate_av2_sample_clock(&reordered, clock).unwrap();
+        let err = validate_av2_sample_clock(&mono, clock).unwrap_err();
+        assert!(err.to_string().contains("monotonic"));
+        let mut bad = f.pair(0);
+        bad.alpha.clock = clock;
+        assert!(Av2PairValidator::default().validate(bad).is_err());
+    }
+    clock.composition_offset = i64::from(i32::MIN);
+    for unit in [&mono, &reordered] {
+        let err = validate_av2_sample_clock(unit, clock).unwrap_err();
+        assert!(err.to_string().contains("non-output"));
+    }
+    // Both planes must respect their own output modes, even if applying
+    // the same illegal shift would keep the two timestamps equal.
+    let f = Fixture::new(Au02, Av02);
+    for raw in [false, true] {
+        let mut p = f.sample(0, 40);
+        p.colour.pts_ns += 5_000_000;
+        p.alpha.pts_ns += 5_000_000;
+        if raw {
+            p.colour.clock.composition_offset = 5;
+            p.alpha.clock.composition_offset = 450;
+        }
+        assert!(Av2PairValidator::default().validate(p).is_err());
+    }
+}
+
+fn time(id: u64, pts: u64) -> Av2PlaneTime<u64> {
+    Av2PlaneTime {
+        id,
+        clock: SampleClock {
+            timescale: NonZeroU32::new(1_000_000_000).unwrap(),
+            dts: id,
+            composition_offset: pts as i64 - id as i64,
+            duration: 1,
+        },
+        dts_ns: id,
+        pts_ns: pts,
+        dimensions: (128, 96),
+        aspect: (1, 1),
+    }
+}
+
+#[test]
+fn source_pairing_is_exact_and_does_not_assume_the_writer_timescale() {
+    let mut timeline = Av2PairTimeline::default();
+    let start = time(0, 0);
+    assert_eq!(timeline.push(start, start, [0], [0]).unwrap(), [(0, 0)]);
+    assert!(
+        timeline
+            .push(time(1, 2), time(1, 1), [], [1])
+            .unwrap()
+            .is_empty()
+    );
+    for bad in [vec![2, 1, 1], vec![1, 2], vec![0], vec![3]] {
+        assert!(timeline.push(time(2, 1), time(2, 2), bad, [2]).is_err());
+    }
+    let mut mismatch = time(2, 1);
+    mismatch.clock.composition_offset = 0;
+    assert!(timeline.push(mismatch, time(2, 2), [2, 1], [2]).is_err());
+    assert!(timeline.finish().is_err());
+    assert_eq!(
+        timeline.push(time(2, 1), time(2, 2), [2, 1], [2]).unwrap(),
+        [(2, 1), (1, 2)]
+    );
+    timeline.finish().unwrap();
+
+    let f = Fixture::new(Au02, Av02);
+    let narrow = |id| {
+        let mut p = f.sample(0, 40);
+        for sample in [&mut p.colour, &mut p.alpha] {
+            sample.clock = time(id, id).clock;
+            sample.dts_ns = id;
+            sample.pts_ns = id;
+        }
+        p
+    };
+    let mut preview = Av2PairValidator::default();
+    preview.validate(narrow(0)).unwrap();
+    assert!(preview.validate(narrow(1)).is_err());
+}
+
+#[test]
+fn projected_presentations_must_remain_distinct_even_with_well_spaced_dts() {
+    let source = Source::svt();
+    let mut preview = Av2PairValidator::default();
+    preview.validate(source.key(0, 0, false)).unwrap();
+    assert!(preview.validate(source.key(STEP, 1, false)).is_err());
+    preview.validate(source.key(STEP, STEP, false)).unwrap();
+    preview.finish().unwrap();
+}
+
+#[test]
+fn negative_nanosecond_offsets_do_not_alias_the_ctts_sentinel() {
+    let source = Source::svt();
+    let mut key = source.key(1 << 31, 0, false);
+    for sample in [&mut key.colour, &mut key.alpha] {
+        sample.clock = SampleClock {
+            timescale: NonZeroU32::new(1_953_125).unwrap(),
+            dts: 4_194_304,
+            composition_offset: -4_194_304,
+            duration: 78_125,
+        };
+    }
+    let mut preview = Av2PairValidator::default();
+    preview.validate(key).unwrap();
+    preview.finish().unwrap();
+}
+
+#[test]
+fn avoiding_a_negative_track_origin_must_not_shift_later_monotonic_samples() {
+    let source = Source::svt();
+    let mut preview = Av2PairValidator::default();
+    preview.validate(source.key(STEP, 0, false)).unwrap();
+    let error = preview
+        .validate(source.key(2 * STEP, 2 * STEP, true))
+        .unwrap_err();
+    assert!(error.to_string().contains("monotonic"));
+    preview
+        .validate(source.key(2 * STEP, 2 * STEP, false))
+        .unwrap();
+    preview.finish().unwrap();
+}
+
+#[test]
+fn source_offsets_can_overflow_ctts_after_rescaling_to_the_file_clock() {
+    let source = Source::svt();
+    let bad = || {
+        let mut key = source.key(0, 50_000_000_000_000, false);
+        for sample in [&mut key.colour, &mut key.alpha] {
+            sample.clock = SampleClock {
+                timescale: NonZeroU32::new(1000).unwrap(),
+                dts: 0,
+                composition_offset: 50_000_000,
+                duration: 40,
+            };
+        }
+        key
+    };
+    let mut preview = Av2PairValidator::default();
+    preview.validate(bad()).unwrap();
+    assert!(preview.finish().unwrap_err().to_string().contains("ctts"));
+    let mut out = Cursor::new(Vec::new());
+    let mut mux = Mp4Muxer::new(&mut out);
+    mux.write_av2_pair(bad()).unwrap();
+    assert!(mux.finish().is_err());
+    assert!(!out.into_inner().windows(4).any(|w| w == b"moov"));
+}
+
+#[test]
+fn paired_tracks_copy_only_the_shared_display_transform() {
+    use mp4_adapter::track::Av2PairLayout;
+    use mp4_formats::boxes::{TrackHeaderBox, TrackHeaderFlags};
+    let f = Fixture::new(Au02, Av02);
+    for ratio in [false, true] {
+        let mut source = TrackHeaderBox::default_video(73, 128, 64, 8000);
+        source.width_fixed += 0x1234;
+        source.height_fixed += 0x5678;
+        source.matrix = [0, -(1 << 16), 0, 1 << 16, 0, 0, 0, 128 << 16, 1 << 30];
+        source.full_header.flags = if ratio {
+            TrackHeaderFlags::SIZE_IS_ASPECT_RATIO
+        } else {
+            0
+        };
+        let layout = Av2PairLayout::from(&source);
+        let mut out = Cursor::new(Vec::new());
+        let mut mux = Mp4Muxer::new(&mut out).with_av2_pair_layout(layout);
+        mux.write_av2_pair(f.sample(0, 40)).unwrap();
+        mux.finish().unwrap();
+        let (_, m) = init(&out.into_inner());
+        assert_eq!(m.tracks.len(), 2);
+        for (index, t) in m.tracks.iter().enumerate() {
+            assert_eq!(Av2PairLayout::from(&t.tkhd), layout);
+            assert_eq!(t.tkhd.matrix, source.matrix);
+            assert_eq!(t.tkhd.width_fixed, source.width_fixed);
+            assert_eq!(t.tkhd.height_fixed, source.height_fixed);
+            assert_eq!(
+                t.tkhd.full_header.flags & TrackHeaderFlags::SIZE_IS_ASPECT_RATIO,
+                source.full_header.flags
+            );
+            assert!(t.tkhd.is_enabled());
+            assert_eq!(t.tkhd.track_id, index as u32 + 1);
+            assert_ne!(t.tkhd.duration, source.duration);
+        }
+    }
+}

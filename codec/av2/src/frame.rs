@@ -34,9 +34,9 @@ pub use quantization::{
     Av2Segmentation,
 };
 pub use references::{Av2FrameSources, Av2ReferenceSources};
+pub(crate) use references::{NUM_REF_FRAMES, OutputTransition, leading};
 #[cfg(feature = "decode")]
-pub(crate) use references::{NUM_REF_FRAMES, REFS_PER_FRAME, distance as relative_distance};
-pub(crate) use references::{OutputTransition, leading};
+pub(crate) use references::{REFS_PER_FRAME, distance as relative_distance};
 pub use restoration::{
     Av2Restoration, Av2RestorationPlane, Av2RestorationType, Av2WienerClass, Av2WienerMatch,
 };

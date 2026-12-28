@@ -19,7 +19,7 @@ fn entry() -> SampleEntry {
     )
 }
 
-fn description(kind: FourCC, default: u32) -> SampleGroupDescriptionBox {
+pub(super) fn description(kind: FourCC, default: u32) -> SampleGroupDescriptionBox {
     let payload = match kind {
         FourCC::ILCE => Bytes::from_static(b"\x40"),
         FourCC::CASG => Bytes::from(
@@ -39,7 +39,7 @@ fn description(kind: FourCC, default: u32) -> SampleGroupDescriptionBox {
     }
 }
 
-fn runs(kind: FourCC, values: &[(u32, u32)]) -> SampleGroupMapping {
+pub(super) fn runs(kind: FourCC, values: &[(u32, u32)]) -> SampleGroupMapping {
     SampleGroupMapping::Runs(SampleToGroupBox {
         full_header: FullBoxHeader::new(0, 0),
         grouping_type: kind,

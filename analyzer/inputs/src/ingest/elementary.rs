@@ -204,6 +204,14 @@ fn av2_layer_color(
 }
 
 impl AssemblyIndex {
+    /// Producers released by the codec around this physical instruction.
+    pub(super) fn implicit_outputs(&self, trigger: SubUnitId) -> (&[SubUnitId], &[SubUnitId]) {
+        self.implicit
+            .get(&trigger)
+            .map(|batch| (batch.before.as_slice(), batch.after.as_slice()))
+            .unwrap_or_default()
+    }
+
     /// Only an explicit recording-reader override is retained here. The
     /// effective selection, including defaults, belongs to each VVC frame.
     pub fn requested_vvc_operating_point(&self) -> Option<crate::VvcOperatingPoint> {
@@ -922,11 +930,7 @@ impl AssemblyIndex {
                 .filter(|u| picture_input(u.kind) && !self.vvc_discarded(u.id))
                 .map(|u| u.id)
                 .collect();
-            let (before, after) = self
-                .implicit
-                .get(&trigger)
-                .map(|batch| (batch.before.as_slice(), batch.after.as_slice()))
-                .unwrap_or_default();
+            let (before, after) = self.implicit_outputs(trigger);
             if let Some(slot) = slot {
                 let action = graph.push(
                     frame.id,

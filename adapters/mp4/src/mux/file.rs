@@ -16,7 +16,7 @@ use super::{
 };
 use crate::{
     errors::{Mp4AdapterError, Mp4AdapterResult},
-    track::{encode_video_sample_entry, supports_audio_codec},
+    track::{Av2PairLayout, encode_video_sample_entry, supports_audio_codec},
 };
 use bytes::Bytes;
 use codec_common::{
@@ -347,9 +347,8 @@ fn write_mdat_header_64<W: Write>(writer: &mut W, total_box_size: u64) -> Mp4Ada
     Ok(())
 }
 
-// The colour track owns the media clock and edit. Copy only the proven
-// timing tables, never its chunk offsets, sample sizes, sync flags or slots.
-#[derive(Clone)]
+// The colour track owns the media interval and edit. Each track retains
+// its own decode-to-composition mapping, sync samples and chunk layout.
 struct VideoTiming {
     tkhd: TrackHeaderBox,
     mdhd: MediaHeaderBox,
@@ -359,6 +358,24 @@ struct VideoTiming {
 }
 
 impl VideoTiming {
+    fn new(
+        tkhd: TrackHeaderBox,
+        mdhd: MediaHeaderBox,
+        edts: Option<EditBox>,
+        timings: SampleTimings,
+    ) -> Mp4AdapterResult<Self> {
+        Ok(Self {
+            tkhd,
+            mdhd,
+            edts,
+            stts: rle_stts(&timings.durations)?,
+            ctts: timings
+                .ctts
+                .map(|(neg, offs)| rle_ctts(neg, &offs))
+                .transpose()?,
+        })
+    }
+
     fn track(
         self,
         samples: &[StdSampleRecord],
@@ -479,7 +496,9 @@ pub struct Mp4Muxer<W: Write + Seek> {
 
     video_cfg: Option<MuxVideoConfig>,
     av2: Av2Track,
+    av2_clock: super::av2::Av2FileClock,
     pair: PairState,
+    pair_layout: Option<Av2PairLayout>,
     video_entries: Vec<SampleEntry>,
     video_active_desc_index: NonZeroU32,
     audio_cfg: Option<MuxAudioConfig>,
@@ -516,7 +535,9 @@ impl<W: Write + Seek> Mp4Muxer<W> {
             header_written: false,
             video_cfg: None,
             av2: Av2Track::new(kind),
+            av2_clock: super::av2::Av2FileClock::default(),
             pair: PairState::Unpaired,
+            pair_layout: None,
             video_entries: Vec::new(),
             video_active_desc_index: one,
             audio_cfg: None,
@@ -541,6 +562,14 @@ impl<W: Write + Seek> Mp4Muxer<W> {
     /// presenting only the specified composition interval in the movie.
     pub fn with_video_presentation(mut self, edit: VideoPresentation) -> Self {
         self.video_presentation = Some(edit);
+        self
+    }
+
+    /// Preserve the common source display transform in both AV2 track
+    /// headers. The caller checks layout equality before associating tracks.
+    /// Standalone video and audio have no auxiliary layout.
+    pub fn with_av2_pair_layout(mut self, layout: Av2PairLayout) -> Self {
+        self.pair_layout = Some(layout);
         self
     }
 
@@ -589,10 +618,25 @@ impl<W: Write + Seek> Mp4Muxer<W> {
         let rel_pts_ns = i128::from(info.timestamp.pts()) - i128::from(track_start_ns);
 
         let mut dts_ticks = rescale_ns_to_ticks(rel_dts_ns, VIDEO_TIMESCALE);
-        if dts_ticks < self.video_last_dts_ticks {
-            dts_ticks = self.video_last_dts_ticks;
-        }
         let pts_ticks = rescale_signed_ns_to_ticks(rel_pts_ns, VIDEO_TIMESCALE);
+        let av2_clock = if info.codec_id == VideoCodecCommon::AV2 {
+            // §8.6.1.1. Clamping DTS alone could create a nonzero offset
+            // and make the preceding stts delta zero before the last row.
+            if self.video_first_dts_ns.is_some()
+                && dts_ticks
+                    .checked_sub(self.video_last_dts_ticks)
+                    .is_none_or(|step| step == 0 || step > u64::from(u32::MAX))
+            {
+                return Err(Mp4AdapterError::InvalidSampleTable(format!(
+                    "AV2 DTS {dts_ticks} is not a positive stts step from {} at timescale {VIDEO_TIMESCALE}",
+                    self.video_last_dts_ticks
+                )));
+            }
+            self.av2.file_clock(self.av2_clock, dts_ticks, pts_ticks)?
+        } else {
+            dts_ticks = dts_ticks.max(self.video_last_dts_ticks);
+            self.av2_clock
+        };
 
         let size = u32::try_from(payload.len()).map_err(|_| {
             Mp4AdapterError::InvalidSampleTable("video sample exceeds 4 GiB".to_owned())
@@ -600,6 +644,7 @@ impl<W: Write + Seek> Mp4Muxer<W> {
         self.ensure_file_header()?;
         let file_offset = self.bytes_written;
         self.writer.write_all(payload)?;
+        self.av2_clock = av2_clock;
         self.video_first_dts_ns = Some(track_start_ns);
         self.video_last_dts_ticks = dts_ticks;
         self.video_cadence = self.video_cadence.after(dts_ns).0;
@@ -761,7 +806,7 @@ impl<W: Write + Seek> Mp4Muxer<W> {
         self.writer.write_all(&pair.colour.payload)?;
         self.writer.write_all(&pair.alpha.payload)?;
 
-        let (dts_ticks, pts_ticks) = prepared.ticks();
+        let (dts_ticks, pts_ticks, alpha_pts_ticks) = prepared.ticks();
         let colour = StdSampleRecord {
             file_offset: self.bytes_written,
             size,
@@ -774,6 +819,7 @@ impl<W: Write + Seek> Mp4Muxer<W> {
         track.samples.push(StdSampleRecord {
             file_offset: self.bytes_written + u64::from(size),
             size: alpha_size,
+            pts_ticks: alpha_pts_ticks,
             is_sync: pair.alpha.is_sync,
             sample_description_index: prepared.alpha.slot,
             ..colour
@@ -865,7 +911,8 @@ impl<W: Write + Seek> Mp4Muxer<W> {
                     let prepared = self.av2.prepare_raw(
                         expected,
                         sample.payload,
-                        sample.is_sync,
+                        sample.clock,
+                        &info,
                         self.video_cfg.as_ref(),
                     )?;
                     return self.write_av2_sample(&info, prepared, duration_ticks);
@@ -1045,11 +1092,9 @@ impl<W: Write + Seek> Mp4Muxer<W> {
                     let VideoFrameUnit::Av2 { unit } = payload else {
                         unreachable!()
                     };
-                    let prepared = self.av2.prepare(
-                        unit,
-                        frame_info.frame_type == FrameType::KeyFrame,
-                        self.video_cfg.as_ref(),
-                    )?;
+                    let prepared = self
+                        .av2
+                        .prepare(unit, frame_info, self.video_cfg.as_ref())?;
                     return self.write_av2_sample(frame_info, prepared, None);
                 }
                 if let Some(cfg) = &self.video_cfg {
@@ -1103,11 +1148,15 @@ impl<W: Write + Seek> Mp4Muxer<W> {
     /// Finalize the `mdat` header size and write trailing `moov` box.
     pub fn finish(mut self) -> Mp4AdapterResult<Mp4MuxStats> {
         self.pair.check(false)?;
+        if let PairState::Active(track) = &self.pair {
+            track.validator.finish()?;
+        }
         if !self.pending_video.is_empty() || !self.pending_audio.is_empty() {
             return Err(Mp4AdapterError::InvalidSampleTable(
                 "end of input while waiting for track configuration".into(),
             ));
         }
+        self.av2_clock.finish()?;
         if self.av2.configured() && self.video_samples.is_empty() {
             return Err(Mp4AdapterError::InvalidSampleTable(
                 "AV2 initialization has no video sample".into(),
@@ -1226,11 +1275,6 @@ impl<W: Write + Seek> Mp4Muxer<W> {
                 self.video_presentation
                     .map_or(TrackEdit::None, TrackEdit::Video),
             )?;
-            let SampleTimings {
-                durations,
-                ctts: ctts_info,
-                ..
-            } = plan.timings;
             let media_duration_ticks = plan.media_end;
             max_movie_duration = max_movie_duration.max(tkhd_duration);
 
@@ -1240,6 +1284,9 @@ impl<W: Write + Seek> Mp4Muxer<W> {
                 vcfg.height.min(u32::from(u16::MAX)) as u16,
                 tkhd_duration,
             );
+            if let (PairState::Active(_), Some(layout)) = (&self.pair, self.pair_layout) {
+                layout.apply(&mut tkhd);
+            }
             if tkhd.duration > u64::from(u32::MAX) {
                 tkhd.full_header.version = 1;
             }
@@ -1254,17 +1301,36 @@ impl<W: Write + Seek> Mp4Muxer<W> {
                 duration: media_duration_ticks,
                 language: *b"und",
             };
-            let timing = VideoTiming {
-                tkhd,
-                mdhd,
-                edts,
-                stts: rle_stts(&durations)?,
-                ctts: ctts_info
-                    .map(|(neg, offs)| rle_ctts(neg, &offs))
-                    .transpose()?,
-            };
+            let timing = VideoTiming::new(tkhd, mdhd, edts, plan.timings)?;
             let auxiliary = if let PairState::Active(track) = self.pair {
-                let mut alpha = timing.clone();
+                // The same presentation instant may belong to a different
+                // sample on each track. The colour interval determines the
+                // terminal duration when the last alpha picture presents last.
+                let invalid = || {
+                    Mp4AdapterError::InvalidSampleTable(
+                        "AV2 colour and alpha composition intervals differ".into(),
+                    )
+                };
+                let span = u64::try_from(plan.span_ticks)
+                    .ok()
+                    .and_then(NonZeroU64::new)
+                    .ok_or_else(invalid)?;
+                let alpha_plan = prepare_track_timing(
+                    &track.samples,
+                    self.video_first_dts_ns.unwrap_or(0),
+                    self.video_cadence.step_ticks(VIDEO_TIMESCALE),
+                    timescale,
+                    Some(span),
+                )?;
+                if alpha_plan.media_end != media_duration_ticks {
+                    return Err(invalid());
+                }
+                let mut alpha = VideoTiming::new(
+                    timing.tkhd.clone(),
+                    timing.mdhd.clone(),
+                    timing.edts.clone(),
+                    alpha_plan.timings,
+                )?;
                 let colour_id = next_track_id;
                 next_track_id += 1;
                 alpha.tkhd.track_id = next_track_id;
