@@ -4,7 +4,6 @@
 mod frame;
 mod grid;
 mod motion;
-mod picture;
 mod quant;
 mod references;
 mod residual;

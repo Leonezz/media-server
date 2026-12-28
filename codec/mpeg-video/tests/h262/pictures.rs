@@ -177,6 +177,15 @@ fn matrix_changes_commit_only_with_a_complete_frame_and_reset_at_the_next_sequen
         plane(decode(&mut decoder, &[I, IC, &ac]).unwrap())
     );
     let changed = plane(decode(&mut decoder, &[I, IC, USER, &update, USER, &ac]).unwrap());
+    // A seek to the next I picture must restore the preceding update
+    // even when no sequence header is repeated at the seek point.
+    use codec_mpeg_video::h262::access::{AccessUnit, Configuration};
+    let base = Configuration::from_headers(&Headers::decode_exact(cfg.clone()).unwrap()).unwrap();
+    let raw = [I, IC, USER, &update, USER, &ac].concat();
+    let parsed = Headers::decode_exact(&raw[..]).unwrap();
+    let plan = AccessUnit::plan(&parsed, Some(&base)).unwrap();
+    let mut seek = Decoder::from_configuration(plan.next_configuration().unwrap().clone());
+    assert_eq!(changed, plane(decode(&mut seek, &[I, IC, &ac]).unwrap()));
     assert_ne!(changed, baseline);
     assert_eq!(changed, plane(decode(&mut decoder, &[I, IC, &ac]).unwrap()));
     assert_eq!(

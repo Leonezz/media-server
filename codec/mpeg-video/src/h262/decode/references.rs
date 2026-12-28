@@ -6,9 +6,11 @@ use std::sync::Arc;
 use super::{
     grid::{Image, Parity, Scan},
     motion::{Direction, Source},
-    picture::Picture,
 };
-use crate::{VideoError, VideoResult, h262::codes::PictureType};
+use crate::{
+    VideoError, VideoResult,
+    h262::{access::Picture, codes::PictureType},
+};
 
 #[derive(Clone, Default)]
 pub(super) enum History {

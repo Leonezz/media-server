@@ -1,3 +1,5 @@
+#[path = "access.rs"]
+mod access;
 #[cfg(feature = "decode")]
 #[path = "inverse.rs"]
 mod inverse;

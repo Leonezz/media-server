@@ -7,15 +7,18 @@ use wire_codec::WireDecode;
 use yams_diagnostics::{Diagnostic, ResultExt, frame};
 
 use super::{
-    Plane, ResidualSlice,
+    Plane, Quantisers, ResidualSlice,
     grid::{Address, Image},
     motion::Predictors,
-    picture::{Active, Parameters, Picture, Sample},
-    references::References,
+    references::{History, References},
 };
 use crate::{
     VideoError, VideoResult,
-    h262::{Headers, PictureCoding, Sequence, SequenceDisplay, codes::PictureType},
+    h262::{
+        Headers, PictureCoding, Sequence, SequenceDisplay,
+        access::{AccessUnit, Configuration, Parameters, Picture},
+        codes::PictureType,
+    },
 };
 
 /// One picture's coding flags and display-order reference. Low-delay
@@ -82,6 +85,11 @@ pub struct Decoder {
     active: Option<Active>,
 }
 
+struct Active {
+    configuration: Configuration,
+    history: History,
+}
+
 impl fmt::Debug for Decoder {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("Decoder")
@@ -90,7 +98,7 @@ impl fmt::Debug for Decoder {
                 &self
                     .active
                     .as_ref()
-                    .map(|a| a.params.sequence().dimensions()),
+                    .map(|a| a.configuration.sequence().dimensions()),
             )
             .finish_non_exhaustive()
     }
@@ -101,9 +109,20 @@ impl Decoder {
     /// Group, picture and slice units are not configuration data.
     pub fn from_config(raw: Bytes) -> VideoResult<Self> {
         let headers = Headers::decode_exact(raw)?;
-        Ok(Self {
-            active: Some(Active::from_headers(&headers)?),
-        })
+        Ok(Self::from_configuration(Configuration::from_headers(
+            &headers,
+        )?))
+    }
+
+    /// Resume at a random-access point, with the matrix downloads
+    /// effective before this sample. No reference pictures are fabricated.
+    pub fn from_configuration(configuration: Configuration) -> Self {
+        Self {
+            active: Some(Active {
+                configuration,
+                history: History::Empty,
+            }),
+        }
     }
 
     /// Reconstruct one I/P/B frame or complementary field pair. Only the
@@ -115,18 +134,21 @@ impl Decoder {
     ) -> VideoResult<DecodedFrame> {
         check_cancelled(&mut cancelled)?;
         let headers = Headers::decode_exact(raw.clone())?;
-        let mut sample = Sample::plan(&headers, self.active.as_ref())?;
-        let first = &sample.first;
+        let sample = AccessUnit::plan(&headers, self.active.as_ref().map(|a| &a.configuration))?;
+        let first = sample.first_picture();
         check_cancelled(&mut cancelled)?;
-        let mut image = sample.active.params.layout.allocate();
-        let history = &sample.active.history;
+        let mut image = first.config.params.layout.allocate();
+        let mut history = match &self.active {
+            Some(active) if !sample.resets_references() => active.history.clone(),
+            _ => History::Empty,
+        };
         first.reconstruct(
             &raw,
             &mut image,
             history.select(first, None),
             &mut cancelled,
         )?;
-        if let Some(second) = &sample.second {
+        if let Some(second) = sample.second_field() {
             second.reconstruct(
                 &raw,
                 &mut image,
@@ -136,16 +158,18 @@ impl Decoder {
         }
         check_cancelled(&mut cancelled)?;
         let frame = DecodedFrame {
-            params: sample.active.params.clone(),
-            first: PictureInfo::from(&sample.first),
-            second: sample.second.as_ref().map(PictureInfo::from),
+            params: first.config.params.clone(),
+            first: PictureInfo::from(first),
+            second: sample.second_field().map(PictureInfo::from),
             image: Arc::new(image),
         };
-        sample
-            .active
-            .history
-            .advance(frame.first.kind, &frame.image);
-        self.active = (!sample.ended).then_some(sample.active);
+        self.active = sample.next_configuration().map(|configuration| {
+            history.advance(frame.first.kind, &frame.image);
+            Active {
+                configuration: configuration.clone(),
+                history,
+            }
+        });
         Ok(frame)
     }
 }
@@ -166,17 +190,17 @@ impl Picture<'_> {
         refs: References<'_>,
         cancelled: &mut impl FnMut() -> bool,
     ) -> VideoResult<()> {
+        let tables = Quantisers::prepare(&self.config.tables)?;
         let mut next = 0;
         let columns = usize::from(self.context.columns());
         for (i, unit) in self.slices.iter().enumerate() {
             check_cancelled(cancelled)?;
             let index = self.start + i;
             let offset = unit.range.start;
-            let slice =
-                ResidualSlice::decode(raw.slice(unit.range.clone()), self.context, &self.tables)
-                    .ctx(VideoError::Unit, |e| {
-                        frame!("mpeg_video.unit", index, offset).with_reason(e.diagnostic())
-                    })?;
+            let slice = ResidualSlice::decode(raw.slice(unit.range.clone()), self.context, &tables)
+                .ctx(VideoError::Unit, |e| {
+                    frame!("mpeg_video.unit", index, offset).with_reason(e.diagnostic())
+                })?;
             let row = usize::from(slice.syntax().row());
             let mut predictors = Predictors::new(self.context.coding, self.scan);
             for (i, (mb, blocks)) in slice.macroblocks().enumerate() {

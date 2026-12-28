@@ -2,12 +2,12 @@
 //! default zig-zag, even in a picture using the alternate coefficient scan.
 use super::Plane;
 use crate::h262::{
-    QuantMatrixExtension, QuantiserMatrix, Sequence, codes::ChromaFormat, sequence::MatrixKind,
+    QuantMatrixExtension, QuantiserMatrix, Sequence,
+    codes::ChromaFormat,
+    matrices::{Downloads, Matrices, Pair},
+    sequence::MatrixKind,
 };
-use crate::{
-    VideoResult,
-    error::{invalid, unsupported},
-};
+use crate::{VideoResult, error::invalid};
 use codec_dct::{AREA, ZIG_ZAG};
 use std::fmt;
 
@@ -19,98 +19,71 @@ const DEFAULT_INTRA: Weights = [
 ];
 const DEFAULT_NON_INTRA: Weights = [16; AREA];
 
-#[derive(Clone, Copy, PartialEq, Eq)]
-struct Pair {
-    intra: Weights,
-    non_intra: Weights,
-}
-
-impl Pair {
-    fn download(&mut self, kind: MatrixKind, table: &QuantiserMatrix) -> VideoResult<()> {
-        let slot = match kind {
-            MatrixKind::Intra => &mut self.intra,
-            MatrixKind::NonIntra => &mut self.non_intra,
-        };
-        for (scan, &pos) in ZIG_ZAG.iter().enumerate() {
-            slot[pos] = kind.check(scan, table.coefficient[scan])?;
-        }
-        Ok(())
+fn download(kind: MatrixKind, table: &QuantiserMatrix) -> VideoResult<Weights> {
+    let mut out = [0; AREA];
+    for (scan, &pos) in ZIG_ZAG.iter().enumerate() {
+        out[pos] = kind.check(scan, table.coefficient[scan])?;
     }
+    Ok(out)
 }
 
 /// Effective matrices at one point in the video sequence. A new sequence
 /// header always resets any preceding picture-level overrides.
 #[derive(Clone, PartialEq, Eq)]
-pub struct Quantisers {
-    common: Pair,
-    separate: Option<Pair>,
-}
+pub struct Quantisers(Matrices<Weights>);
 
 impl fmt::Debug for Quantisers {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("Quantisers")
-            .field("separate_chroma", &self.separate.is_some())
+            .field("separate_chroma", &self.0.separate.is_some())
             .finish_non_exhaustive()
     }
 }
 
 impl Quantisers {
     pub fn try_new(sequence: Sequence<'_>) -> VideoResult<Self> {
-        let mut common = Pair {
-            intra: DEFAULT_INTRA,
-            non_intra: DEFAULT_NON_INTRA,
-        };
-        let header = sequence.header();
-        if let Some(m) = header.intra_quantiser_matrix.as_deref() {
-            common.download(MatrixKind::Intra, m)?;
-        }
-        if let Some(m) = header.non_intra_quantiser_matrix.as_deref() {
-            common.download(MatrixKind::NonIntra, m)?;
-        }
-        let separate = match sequence.extension().chroma_format {
-            ChromaFormat::Yuv420 => None,
-            ChromaFormat::Yuv422 | ChromaFormat::Yuv444 => Some(common),
-            ChromaFormat::Reserved(v) => return Err(unsupported("chroma_format", v)),
-        };
-        Ok(Self { common, separate })
+        Ok(Self(Matrices::try_new(
+            sequence,
+            Pair {
+                intra: DEFAULT_INTRA,
+                non_intra: DEFAULT_NON_INTRA,
+            },
+            download,
+        )?))
     }
 
     /// Apply all four updates in bitstream order. A common update
     /// replaces the corresponding chroma values too, unless the same
     /// extension subsequently supersedes them. The original is immutable.
     pub fn updated(&self, update: &QuantMatrixExtension) -> VideoResult<Self> {
-        let mut next = self.clone();
-        if let Some(m) = update.intra_quantiser_matrix.as_deref() {
-            next.common.download(MatrixKind::Intra, m)?;
-            if let Some(c) = &mut next.separate {
-                c.intra = next.common.intra;
-            }
-        }
-        if let Some(m) = update.non_intra_quantiser_matrix.as_deref() {
-            next.common.download(MatrixKind::NonIntra, m)?;
-            if let Some(c) = &mut next.separate {
-                c.non_intra = next.common.non_intra;
-            }
-        }
-        if let Some(m) = update.chroma_intra_quantiser_matrix.as_deref() {
-            let c = next
-                .separate
-                .as_mut()
-                .ok_or_else(|| invalid("load_chroma_intra_quantiser_matrix", 1u8))?;
-            c.download(MatrixKind::Intra, m)?;
-        }
-        if let Some(m) = update.chroma_non_intra_quantiser_matrix.as_deref() {
-            let c = next
-                .separate
-                .as_mut()
-                .ok_or_else(|| invalid("load_chroma_non_intra_quantiser_matrix", 1u8))?;
-            c.download(MatrixKind::NonIntra, m)?;
-        }
-        Ok(next)
+        self.0.updated(update, download).map(Self)
+    }
+
+    pub(super) fn prepare(raw: &Downloads) -> VideoResult<Self> {
+        let pair = |p: &Pair<Option<QuantiserMatrix>>| -> VideoResult<_> {
+            Ok(Pair {
+                intra: p
+                    .intra
+                    .as_ref()
+                    .map(|m| download(MatrixKind::Intra, m))
+                    .transpose()?
+                    .unwrap_or(DEFAULT_INTRA),
+                non_intra: p
+                    .non_intra
+                    .as_ref()
+                    .map(|m| download(MatrixKind::NonIntra, m))
+                    .transpose()?
+                    .unwrap_or(DEFAULT_NON_INTRA),
+            })
+        };
+        Ok(Self(Matrices {
+            common: pair(&raw.common)?,
+            separate: raw.separate.as_ref().map(pair).transpose()?,
+        }))
     }
 
     pub(super) fn check(&self, chroma: ChromaFormat) -> VideoResult<()> {
-        if self.separate.is_some() != (chroma != ChromaFormat::Yuv420) {
+        if self.0.separate.is_some() != (chroma != ChromaFormat::Yuv420) {
             return Err(invalid("quantiser chroma format", u8::from(chroma)));
         }
         Ok(())
@@ -118,8 +91,8 @@ impl Quantisers {
 
     pub(super) fn weights(&self, component: Plane, intra: bool) -> &Weights {
         let tables = match component {
-            Plane::Luma => &self.common,
-            Plane::Cb | Plane::Cr => self.separate.as_ref().unwrap_or(&self.common),
+            Plane::Luma => &self.0.common,
+            Plane::Cb | Plane::Cr => self.0.separate.as_ref().unwrap_or(&self.0.common),
         };
         if intra {
             &tables.intra
