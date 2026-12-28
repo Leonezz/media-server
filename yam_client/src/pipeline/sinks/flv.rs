@@ -22,19 +22,14 @@ pub fn spawn_flv_file_sink(
     mode: FlvOutputMode,
     cancel: CancellationToken,
 ) -> MediaSinkHandle {
-    spawn_recording(path, cancel, move |stage, mut rx, stop| {
-        write_flv(
-            stage.writer()?,
-            std::iter::from_fn(|| rx.blocking_recv()),
-            mode,
-            &stop,
-        )
+    spawn_recording(path, cancel, move |stage, rx, stop| {
+        write_flv(stage.writer()?, rx, mode, &stop)
     })
 }
 
 fn write_flv(
     writer: &mut impl Write,
-    frames: impl IntoIterator<Item = MediaFrame>,
+    frames: impl IntoIterator<Item = ClientResult<MediaFrame>>,
     mode: FlvOutputMode,
     stop: &CancellationToken,
 ) -> ClientResult<SinkReport> {
@@ -53,6 +48,7 @@ fn write_flv(
     };
 
     for frame in frames {
+        let frame = frame?;
         // Standard mode filters enhanced-only video. Let the muxer reject
         // codecs that have no FLV representation, even after valid audio.
         if matches!(mode, FlvOutputMode::Standard)
@@ -291,7 +287,7 @@ mod tests {
         let mut bytes = Vec::new();
         let report = write_flv(
             &mut bytes,
-            frames,
+            frames.into_iter().map(Ok),
             FlvOutputMode::EnhancedModex,
             &CancellationToken::new(),
         )
@@ -325,7 +321,7 @@ mod tests {
         let mut recording = Vec::new();
         let report = write_flv(
             &mut recording,
-            frames,
+            frames.into_iter().map(Ok),
             FlvOutputMode::Standard,
             &CancellationToken::new(),
         )
@@ -428,7 +424,7 @@ mod tests {
         let mut bytes = Vec::new();
         let report = write_flv(
             &mut bytes,
-            [script(90), config, script(120), oversize, first],
+            [script(90), config, script(120), oversize, first].map(Ok),
             FlvOutputMode::Standard,
             &CancellationToken::new(),
         )
@@ -460,7 +456,7 @@ mod tests {
         let mut bytes = Vec::new();
         let report = write_flv(
             &mut bytes,
-            [config, first],
+            [config, first].map(Ok),
             FlvOutputMode::Standard,
             &CancellationToken::new(),
         )
@@ -494,7 +490,7 @@ mod tests {
         let write = |frames: Vec<MediaFrame>| {
             write_flv(
                 &mut Vec::new(),
-                frames,
+                frames.into_iter().map(Ok),
                 FlvOutputMode::Enhanced,
                 &CancellationToken::new(),
             )

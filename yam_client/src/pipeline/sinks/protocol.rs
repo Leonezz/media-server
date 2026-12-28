@@ -442,7 +442,7 @@ fn spawn_push_sink<T: WireTap + Clone + Sync>(
     });
 
     Ok(MediaSinkHandle {
-        tx: frame_tx,
+        tx: frame_tx.into(),
         task,
         kind: SinkKind::Network {
             abort: abort_handle,

@@ -7,10 +7,8 @@ use std::{
     time::Instant,
 };
 
-use media_core::MediaFrame;
 use same_file::Handle;
 use tempfile::{NamedTempFile, TempDir, TempPath};
-use tokio::sync::mpsc;
 use tokio_util::sync::CancellationToken;
 
 use yams_diagnostics::{Diagnostic, ResultExt, frame};
@@ -18,7 +16,10 @@ use yams_diagnostics::{Diagnostic, ResultExt, frame};
 use crate::{
     cli::{FileOutputFormat, FlvOutputMode},
     errors::{ClientError, ClientResult, RollbackFailure},
-    pipeline::{MediaSinkHandle, SinkCompletion, SinkKind, SinkReport},
+    pipeline::{
+        MediaSinkHandle, SinkCompletion, SinkKind, SinkReport,
+        output::{RecordingFrames, recording_channel},
+    },
     tap::PreparedTap,
 };
 
@@ -324,13 +325,13 @@ pub(super) fn spawn_recording(
     cancel: CancellationToken,
     write: impl FnOnce(
         &mut RecordingStage,
-        mpsc::Receiver<MediaFrame>,
+        RecordingFrames,
         CancellationToken,
     ) -> ClientResult<SinkReport>
     + Send
     + 'static,
 ) -> MediaSinkHandle {
-    let (tx, rx) = mpsc::channel(128);
+    let (tx, rx) = recording_channel();
     let stop = cancel.child_token();
     let worker_stop = stop.clone();
     let task = tokio::task::spawn_blocking(move || {

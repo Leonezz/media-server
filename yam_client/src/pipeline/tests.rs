@@ -291,7 +291,7 @@ async fn explicit_cancellation_stops_a_connecting_sink_even_when_its_control_que
     let _bridge = spawn_cancel_bridge(cancel.clone(), hard_cancel.clone(), ctrl_tx, ());
     let (tx, _rx) = mpsc::channel(1);
     let sink = MediaSinkHandle {
-        tx,
+        tx: tx.into(),
         kind: SinkKind::Network {
             abort: CancellationToken::new(),
         },
@@ -324,7 +324,7 @@ async fn network_eof_closes_input_immediately_and_waits_for_protocol_completion(
         .unwrap();
     }
     let sink = MediaSinkHandle {
-        tx,
+        tx: tx.into(),
         kind: SinkKind::Network {
             abort: CancellationToken::new(),
         },
@@ -349,7 +349,7 @@ async fn cancellation_aborts_and_reaps_an_unresponsive_protocol() {
     let (tx, rx) = mpsc::channel(1);
     let observer = tx.clone();
     let sink = MediaSinkHandle {
-        tx,
+        tx: tx.into(),
         kind: SinkKind::Network {
             abort: CancellationToken::new(),
         },
@@ -378,7 +378,7 @@ async fn reaching_frame_limit_allows_network_confirmation() {
     };
     let (tx, mut rx) = mpsc::channel(1);
     let sink = MediaSinkHandle {
-        tx,
+        tx: tx.into(),
         kind: SinkKind::Network {
             abort: CancellationToken::new(),
         },
@@ -416,7 +416,7 @@ async fn close_during_reservation(
     let (tx, output) = mpsc::channel(1);
     tx.try_send(frame).unwrap();
     let sink = MediaSinkHandle {
-        tx,
+        tx: tx.into(),
         kind: SinkKind::Network {
             abort: CancellationToken::new(),
         },
@@ -518,7 +518,7 @@ async fn source_failure_immediately_aborts_sibling_push_sinks_and_preserves_root
     let sink_abort = hard_abort.clone();
     let (sink_tx, mut sink_rx) = mpsc::channel(4);
     let push_sink = MediaSinkHandle {
-        tx: sink_tx,
+        tx: sink_tx.into(),
         kind: SinkKind::Network { abort: hard_abort },
         task: tokio::spawn(async move {
             loop {
@@ -590,7 +590,7 @@ async fn sink_failure_aborts_earlier_indexed_sibling_and_preserves_non_cancelled
         let sink0_abort = hard_abort.clone();
         let (tx0, mut rx0) = mpsc::channel(4);
         let sink0 = MediaSinkHandle {
-            tx: tx0,
+            tx: tx0.into(),
             kind: SinkKind::Network { abort: hard_abort },
             task: tokio::spawn(async move {
                 loop {
@@ -625,7 +625,7 @@ async fn sink_failure_aborts_earlier_indexed_sibling_and_preserves_non_cancelled
         let (tx1, mut rx1) = mpsc::channel(4);
         let closing = CancellationToken::new();
         let sink1 = MediaSinkHandle {
-            tx: tx1,
+            tx: tx1.into(),
             kind: SinkKind::Network {
                 abort: closing.clone(),
             },
@@ -701,6 +701,62 @@ fn metadata() -> MediaFrame {
     }
 }
 
+#[tokio::test]
+async fn oversized_recording_frame_never_reaches_a_previously_reserved_sibling() {
+    use client_utils::errors::ClientUtilsError;
+    use media_core::{
+        TimedStreamEvent,
+        delivery::{DeliveryError, DeliveryPolicy},
+    };
+
+    let cancel = CancellationToken::new();
+    let mut frame = metadata();
+    let MediaFrame::Metadata { metadata, .. } = &mut frame else {
+        unreachable!()
+    };
+    // Zero media payload, but the event alone consumes the entire budget.
+    metadata.timed_event = Some(TimedStreamEvent {
+        scheme_id_uri: "urn:test".into(),
+        value: String::new(),
+        id: 0,
+        duration_ns: None,
+        message_data: vec![0; DeliveryPolicy::ordered().limits().max_bytes()].into(),
+    });
+    let (input, rx) = mpsc::channel(1);
+    input.try_send(frame).unwrap();
+    drop(input);
+    let source = MediaSourceHandle {
+        stop: cancel.child_token(),
+        rx,
+        capabilities: Default::default(),
+        task: tokio::spawn(async { Ok(SourceReport::default()) }),
+    };
+    let (tx, mut output) = mpsc::channel(1);
+    let (observed, received) = tokio::sync::oneshot::channel();
+    let first = MediaSinkHandle {
+        tx: tx.into(),
+        kind: SinkKind::Local,
+        task: tokio::spawn(async move {
+            observed.send(output.recv().await.is_some()).unwrap();
+            Ok(SinkCompletion::Complete(SinkReport::default()))
+        }),
+    };
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("existing.mp4");
+    std::fs::write(&path, b"keep").unwrap();
+    let recording = spawn_mp4_file_sink(path.clone(), cancel.clone());
+    let error = run_fanout_pump(source, vec![first, recording], None, None, cancel)
+        .await
+        .unwrap_err();
+    assert!(matches!(
+        error,
+        ClientError::ClientUtils(ClientUtilsError::Delivery(DeliveryError::FrameTooLarge))
+    ));
+    assert!(!received.await.unwrap());
+    assert_eq!(std::fs::read(&path).unwrap(), b"keep");
+    assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 1);
+}
+
 #[tokio::test(start_paused = true)]
 async fn later_sink_failure_while_waiting_for_the_first_permit() {
     let cancel = CancellationToken::new();
@@ -722,7 +778,7 @@ async fn later_sink_failure_while_waiting_for_the_first_permit() {
     let abort0 = CancellationToken::new();
     let sink_abort = abort0.clone();
     let sink0 = MediaSinkHandle {
-        tx: tx0,
+        tx: tx0.into(),
         kind: SinkKind::Network {
             abort: abort0.clone(),
         },
@@ -735,7 +791,7 @@ async fn later_sink_failure_while_waiting_for_the_first_permit() {
     let (tx1, rx1) = mpsc::channel(1);
     let (fail, go) = tokio::sync::oneshot::channel::<()>();
     let sink1 = MediaSinkHandle {
-        tx: tx1,
+        tx: tx1.into(),
         kind: SinkKind::Network {
             abort: CancellationToken::new(),
         },
@@ -781,7 +837,7 @@ async fn cleanup_timeout_should_not_hide_first_failure() {
     };
     let (tx0, mut rx0) = mpsc::channel(1);
     let sink0 = MediaSinkHandle {
-        tx: tx0,
+        tx: tx0.into(),
         kind: SinkKind::Network {
             abort: CancellationToken::new(),
         },
@@ -792,7 +848,7 @@ async fn cleanup_timeout_should_not_hide_first_failure() {
     };
     let (tx1, mut rx1) = mpsc::channel(1);
     let sink1 = MediaSinkHandle {
-        tx: tx1,
+        tx: tx1.into(),
         kind: SinkKind::Network {
             abort: CancellationToken::new(),
         },
@@ -829,7 +885,7 @@ async fn failed_output_reaps_a_source_stuck_during_shutdown() {
     let source_task = source.task.abort_handle();
     let (tx, rx) = mpsc::channel(1);
     let sink = MediaSinkHandle {
-        tx,
+        tx: tx.into(),
         kind: SinkKind::Network {
             abort: CancellationToken::new(),
         },

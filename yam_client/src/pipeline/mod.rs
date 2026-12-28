@@ -1,5 +1,7 @@
 mod driver;
+mod output;
 pub(crate) use driver::run_with_tap;
+pub use output::MediaSinkSender;
 
 pub mod sinks;
 pub mod sources;
@@ -151,7 +153,7 @@ enum SinkKind {
 }
 
 pub struct MediaSinkHandle {
-    pub tx: mpsc::Sender<MediaFrame>,
+    pub tx: MediaSinkSender,
     task: JoinHandle<ClientResult<SinkCompletion>>,
     kind: SinkKind,
 }
@@ -163,7 +165,7 @@ impl MediaSinkHandle {
         self,
         cancel: &CancellationToken,
     ) -> (
-        mpsc::Sender<MediaFrame>,
+        MediaSinkSender,
         impl Future<Output = ClientResult<SinkCompletion>>,
     ) {
         let join = async move {

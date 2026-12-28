@@ -2,6 +2,7 @@
 //! The forwarding future only reserves and commits whole frames.
 use std::time::{Duration, Instant};
 
+use client_utils::errors::ClientUtilsError;
 use futures::{StreamExt, stream::FuturesUnordered};
 use media_core::MediaFrame;
 use tokio::sync::mpsc;
@@ -14,21 +15,20 @@ use crate::{
 };
 
 use super::{
-    MediaSinkHandle, MediaSourceHandle, PipelineReport, SinkCompletion, SinkKind, SourceReport,
-    finish_sinks, join_stoppable,
+    MediaSinkHandle, MediaSinkSender, MediaSourceHandle, PipelineReport, SinkCompletion, SinkKind,
+    SourceReport, finish_sinks, join_stoppable,
 };
-
-type Output = mpsc::Sender<MediaFrame>;
 
 enum ForwardEnd {
     Eof,
     Limit,
     OutputClosed(usize),
+    Failed(ClientUtilsError),
 }
 
 async fn forward(
     input: &mut mpsc::Receiver<MediaFrame>,
-    outputs: &[Output],
+    outputs: &[MediaSinkSender],
     max_frames: Option<u64>,
     frames: &mut u64,
 ) -> ForwardEnd {
@@ -40,10 +40,11 @@ async fn forward(
         // No await after the final reservation. A deadline cannot split a
         // single frame across outputs, even if a preceding output was full.
         for (index, tx) in outputs.iter().enumerate() {
-            let Ok(permit) = tx.reserve().await else {
-                return ForwardEnd::OutputClosed(index);
-            };
-            permits.push(permit);
+            match tx.reserve(&frame).await {
+                Ok(permit) => permits.push(permit),
+                Err(ClientUtilsError::SinkClosed) => return ForwardEnd::OutputClosed(index),
+                Err(error) => return ForwardEnd::Failed(error),
+            }
         }
         let last = permits.pop().expect("nonempty output set");
         for permit in permits.drain(..) {
@@ -249,6 +250,11 @@ pub(crate) async fn run_with_tap(
                 ForwardEnd::Limit => {
                     limit_stopped = true;
                     source.stop.cancel();
+                    break;
+                }
+                ForwardEnd::Failed(error) => {
+                    outcomes.error = Some(error.into());
+                    abort(None);
                     break;
                 }
                 ForwardEnd::OutputClosed(index) => {

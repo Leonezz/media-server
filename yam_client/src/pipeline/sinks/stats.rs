@@ -240,7 +240,7 @@ pub fn spawn_stats_sink(kind: &'static str) -> MediaSinkHandle {
     });
 
     MediaSinkHandle {
-        tx,
+        tx: tx.into(),
         task,
         kind: SinkKind::Local,
     }

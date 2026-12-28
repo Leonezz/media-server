@@ -13,14 +13,14 @@ use crate::{
 use super::recording::{RecordingStage, spawn_recording};
 
 pub fn spawn_ts_file_sink(path: PathBuf, cancel: CancellationToken) -> MediaSinkHandle {
-    spawn_recording(path, cancel, move |writer, mut rx, stop| {
-        write_ts(writer, std::iter::from_fn(|| rx.blocking_recv()), &stop)
+    spawn_recording(path, cancel, move |writer, rx, stop| {
+        write_ts(writer, rx, &stop)
     })
 }
 
 fn write_ts(
     stage: &mut RecordingStage,
-    frames: impl IntoIterator<Item = MediaFrame>,
+    frames: impl IntoIterator<Item = ClientResult<MediaFrame>>,
     stop: &CancellationToken,
 ) -> ClientResult<SinkReport> {
     let mut mux = MpegTsMuxer::new(MpegTsMuxConfig::default())?;
@@ -30,6 +30,7 @@ fn write_ts(
     let mut keyframes = 0u64;
 
     for frame in frames {
+        let frame = frame?;
         if stop.is_cancelled() {
             return Err(ClientError::ClientUtils(
                 client_utils::errors::ClientUtilsError::Cancelled,
