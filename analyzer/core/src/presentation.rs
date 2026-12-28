@@ -699,7 +699,7 @@ impl AnalysisSession {
     /// valid seek target but does not open a second display interval.
     pub fn presentation_companion(&self, owner: FrameId) -> Option<PresentationCompanion> {
         let graph = self.presentation();
-        if graph.has_display(owner) != Some(true) {
+        if graph.has_display(owner) == Some(false) {
             return None;
         }
         if let Some(pair) = graph.field_pair(owner) {
@@ -708,6 +708,27 @@ impl AnalysisSession {
         }
         self.picture_continuation(owner)
             .map(PresentationCompanion::Continuation)
+    }
+
+    /// Inclusive physical record bounds of one display start. A paired
+    /// field can precede the owner in decode order.
+    pub fn presentation_bounds(&self, owner: FrameId) -> (FrameId, FrameId) {
+        let other = self
+            .presentation_companion(owner)
+            .map_or(owner, |part| part.record());
+        (owner.min(other), owner.max(other))
+    }
+
+    /// Only comparable source timestamps can participate in a time lookup.
+    /// An untimed continuation still contributes to the physical extent.
+    pub fn timed_presentation_companion(
+        &self,
+        owner: FrameId,
+    ) -> Option<(PresentationCompanion, FrameTime)> {
+        let part = self.presentation_companion(owner)?;
+        let time = self.frame_time(part.record())?;
+        (time.domain == self.frame_time(owner)?.domain && self.format.has_pts(Some(&time)))
+            .then_some((part, time))
     }
 
     /// The last continuation supplying a picture owned by this record.

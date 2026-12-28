@@ -138,17 +138,11 @@ impl Request {
                         .is_some_and(|us| (from.0..to.0).contains(&us))
             })
             .map(|frame| {
-                // One AVC picture can continue in the next sample. HEVC
-                // fields have distinct decode actions, and either can come first.
-                let id = frame.id;
-                let other = if clock == Clock::Pts {
-                    s.presentation_companion(id)
-                        .map(|other| other.record())
-                        .unwrap_or(id)
+                if clock == Clock::Pts {
+                    s.presentation_bounds(frame.id)
                 } else {
-                    id
-                };
-                (id.min(other), id.max(other))
+                    (frame.id, frame.id)
+                }
             });
         let (first, last) = matched
             .next()

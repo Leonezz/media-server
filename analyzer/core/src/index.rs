@@ -601,16 +601,8 @@ impl AnalysisSession {
             .filter(|(t, _, _)| *t == track)
             .min_by_key(|(_, ts, id)| {
                 let distance = ts.abs_diff(pts_ms);
-                self.presentation_companion(*id)
-                    .map(|other| other.record())
-                    .filter(|&other| {
-                        self.presentation_time_us(other).is_some()
-                            && self
-                                .frame_time(other)
-                                .zip(self.frame_time(*id))
-                                .is_some_and(|(a, b)| a.domain == b.domain)
-                    })
-                    .and_then(|other| self.frame(other))
+                self.timed_presentation_companion(*id)
+                    .and_then(|(other, _)| self.frame(other.record()))
                     .map_or(distance, |second| {
                         distance.min(second.pts_ms.abs_diff(pts_ms))
                     })
