@@ -1,6 +1,6 @@
 //! RFC 9639 §8.8. Picture descriptions are informational. Never dereference
 //! an external reference or allocate an image from the declared dimensions.
-use crate::FlacError;
+use crate::{FlacError, metadata::MAX_BLOCK_BYTES};
 use bytes::{Buf, Bytes};
 use std::fmt;
 use wire_codec::{
@@ -9,8 +9,6 @@ use wire_codec::{
 };
 
 const URI_MARKER: &str = "-->";
-// RFC 9639 §8.1 uses a 24-bit block length, including all the length words.
-const MAX_BLOCK_BYTES: usize = (1 << 24) - 1;
 // Type, three lengths, and four informational image properties.
 const FIXED_BYTES: usize = size_of::<[u32; 8]>();
 
@@ -190,10 +188,21 @@ impl WireInspect for Picture {
     type Error = FlacError;
     const SCHEMA: &'static StructSchema = &Self::SCHEMA;
     fn decode_wire<C: ByteCursor>(c: &mut C) -> Result<Self, FlacError> {
+        Self::read(c, |_| Ok(()))
+    }
+}
+impl Picture {
+    pub(crate) fn read(
+        c: &mut impl ByteCursor,
+        check: impl FnOnce(PictureType) -> Result<(), FlacError>,
+    ) -> Result<Self, FlacError> {
         let f = Self::F;
         let mut budget = MAX_BLOCK_BYTES - FIXED_BYTES;
-        let picture_type =
-            c.try_map_u32_be(f.picture_type, |v| Ok::<_, FlacError>(PictureType::from(v)))?;
+        let picture_type = c.try_map_u32_be(f.picture_type, |v| {
+            let ty = PictureType::from(v);
+            check(ty)?;
+            Ok::<_, FlacError>(ty)
+        })?;
         let len = Self::length(c, f.media_type_length, &mut budget)?;
         let media_type = c.try_map_bytes(f.media_type, len, |bytes| {
             if !bytes.iter().all(|b| matches!(b, 0x20..=0x7e)) {
