@@ -372,7 +372,7 @@ fn full_width_intra_columns_check_wpp_before_returning_uhd_pixels() {
 #[test]
 fn uhd_isp_columns_share_preflight_and_keep_directional_filter_order() {
     // CTU 128, MaxTbSizeY 32, 260 ISP CUs. Each 2160-line column
-    // pair costs at most 63,936 slots including preserved splits.
+    // pair costs at most 46,656 slots including preserved splits.
     let bytes = include_bytes!("../../../vtm-wpp-slices-rolling-isp-uhd.vvc");
     let frame = &assemble(bytes)[0];
     let sps = frame.config().sequence();
@@ -734,10 +734,10 @@ fn isp_storage_is_bounded_even_when_no_split_is_used() {
     let first = map.at(0, 0).unwrap();
     assert_eq!((first.rect.width, first.rect.height), (64, 64));
 
-    // The worst case for two CTU-64 columns costs 65,453 slots
-    // at 3,896 lines and 65,588 at 3,904. The latter stays native.
+    // Both CTU-64 pictures now fit. An ISP backup no longer needs a
+    // separate allocation while an unsplit luma cell is still free.
     let fit = include_bytes!("../../../vtm-wpp-slices-rolling-isp-limit.vvc");
-    let over = include_bytes!("../../../vtm-wpp-slices-rolling-isp-overflow.vvc");
+    let taller = include_bytes!("../../../vtm-wpp-slices-rolling-isp-overflow.vvc");
     let pictures = alongside(fit, 2 * BUDGET);
     assert_eq!(
         native_sha256(&pictures[0]),
@@ -746,15 +746,14 @@ fn isp_storage_is_bounded_even_when_no_split_is_used() {
     let map = pictures[0].block_map().unwrap();
     assert_eq!(map.units().len(), 632);
     assert_eq!(map.at(383, 3895).unwrap().ctu_address, 365);
-    let pictures = alongside(over, 2 * BUDGET);
+    let pictures = alongside(taller, 2 * BUDGET);
     assert_eq!(
         native_sha256(&pictures[0]),
         "632a02184e9b467117974b145019e750c2467186282aebacd5c38ec5ba788600"
     );
-    assert_eq!(
-        pictures[0].block_map(),
-        Err(BlockMapError::Unsupported("tile or slice partitions"))
-    );
+    let map = pictures[0].block_map().unwrap();
+    assert_eq!(map.units().len(), 445);
+    assert_eq!(map.at(383, 3903).unwrap().ctu_address, 365);
 }
 
 #[test]
@@ -1044,4 +1043,54 @@ fn column_filters_cannot_silently_borrow_another_slices_aps() {
         assert_eq!(frames.len(), 1);
         super::super::unsupported(&frames[0], "per-slice loop-filter parameters");
     }
+}
+
+#[test]
+fn split_and_unsplit_luma_share_the_same_column_storage() {
+    // VTM 24.0, 384x2160 and 280x2560. The first picture has
+    // 21 horizontal and 17 vertical ISP CUs. Its final three blocks
+    // are 4x8. The second fills the 65,536-slot window budget
+    // on its first two columns, then ends in a 24-pixel-wide tile.
+    let uhd = include_bytes!("../../../vtm-wpp-slices-joint128-isp-2160.vvc");
+    let limit = include_bytes!("../../../vtm-wpp-slices-joint128-isp-limit.vvc");
+    for (stream, hash, trace, count) in [
+        (
+            &uhd[..],
+            "dea6341638a611778145bfb4dee6ba9208ac78ebeea448461be272f567982683",
+            "521844f125a5d5c2cb50c726ffe2e4767552efc4113c2343c74cd5b7016e7c99",
+            379,
+        ),
+        (
+            &limit[..],
+            "4a8f8415b8c8460528cfc91f2ba26fea03e4d870e199b2bd755db5be561c4523",
+            "025ee0ba2448d788a9dfb49a0fa950471d225e5e7728d2dfc03d8011a1a4922c",
+            449,
+        ),
+    ] {
+        let frame = &assemble(stream)[0];
+        let batch = VvcOutputOrder::default().observe(frame, ()).unwrap();
+        DecodeSupport::default().advance(frame, &batch).unwrap();
+        let pictures = alongside(stream, BUDGET);
+        assert_eq!(native_sha256(&pictures[0]), hash);
+        assert_eq!(trace_digest(&pictures, true), trace);
+        let map = pictures[0].block_map().unwrap();
+        assert_eq!(map.units().len(), count);
+        let cu = map.at(128, 128).unwrap();
+        assert_eq!(
+            (cu.rect.width, cu.rect.height, cu.slice_index),
+            (128, 128, 1)
+        );
+
+        let mut tiny = Decoder::with_block_maps(1);
+        let pic = tiny.decode(frame).unwrap().unwrap();
+        assert_eq!(pic.block_map(), Err(BlockMapError::BudgetExceeded));
+        assert_eq!(native_sha256(&pic), hash);
+    }
+    check_termination(
+        uhd,
+        0,
+        4465,
+        "VVC slice 2, CABAC subset 15 at slice data RBSP byte 1123, local CTU row 15",
+        "byte_alignment_bit_equal_to_zero",
+    );
 }

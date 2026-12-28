@@ -18,8 +18,10 @@ const _: () = {
     let record = size_of::<DeblockCu>() + size_of::<DeblockMvCell>() + size_of::<TreeType>();
     let lookups = 2 * size_of::<Option<u32>>() + 1;
     assert!(record >= ColumnLimits::INTER_CELLS * (size_of::<DeblockMvCell>() + lookups));
-    assert!(record >= ColumnLimits::INTRA_CELLS * lookups);
-    assert!(record >= size_of::<(usize, DeblockCu)>());
+    // At most one direction-change index per two luma cells.
+    let indices = size_of::<u16>().div_ceil(2);
+    assert!(record >= ColumnLimits::INTRA_CELLS * (lookups + indices));
+    assert!(crate::decode::deblocking::MAX_CUS <= u16::MAX as usize + 1);
 };
 
 #[derive(Default)]
@@ -248,14 +250,15 @@ fn vertical_luma(mut cu: DeblockCu, completed: u32) -> Result<DeblockCu> {
     Ok(cu)
 }
 
-// Each direct component list is also the input to the next window.
-// Stage only actual split CUs. Validate the complete set before
-// replacing any persistent record with its vertical view.
+// Each ISP CU covers at least two 4x4 luma cells. Stage its second
+// view in the unused tail of the same cell allocation. A u16 index
+// suffices even at MAX_CUS. Validate all views before swapping any.
 fn direct_isp(
-    luma: &mut [DeblockCu],
+    luma: &mut Vec<DeblockCu>,
     completed: u32,
+    cells: usize,
     limit: usize,
-) -> Result<Vec<(usize, DeblockCu)>> {
+) -> Result<Vec<u16>> {
     if limit == 0 {
         return Ok(Vec::new());
     }
@@ -264,17 +267,28 @@ fn direct_isp(
         .enumerate()
         .filter(|(_, cu)| cu.tb_split.is_some());
     let count = split.clone().count();
-    if count > limit {
+    let visible = luma.len();
+    if count > limit || count > cells.min(luma.capacity()).saturating_sub(visible) {
         return Err(DecodeError::Limit);
     }
-    let mut originals = Vec::with_capacity(count);
-    for (index, &cu) in split {
-        originals.push((index, vertical_luma(cu, completed)?));
+    let mut indices = Vec::with_capacity(count);
+    for (index, _) in split {
+        indices.push(u16::try_from(index).map_err(|_| DecodeError::Limit)?);
     }
-    for (index, cu) in &mut originals {
-        std::mem::swap(&mut luma[*index], cu);
+    for &index in &indices {
+        match vertical_luma(luma[usize::from(index)], completed) {
+            Ok(cu) => luma.push(cu),
+            Err(error) => {
+                luma.truncate(visible);
+                return Err(error);
+            }
+        }
     }
-    Ok(originals)
+    let (active, saved) = luma.split_at_mut(visible);
+    for (&index, cu) in indices.iter().zip(saved) {
+        std::mem::swap(&mut active[usize::from(index)], cu);
+    }
+    Ok(indices)
 }
 
 fn horizontal_luma(cu: DeblockCu) -> DeblockCu {
@@ -357,9 +371,11 @@ impl TileEdges {
         let completed = if origin == 0 { 0 } else { join };
         let mut rows = vec![0; (self.height / CELL) as usize];
         let mut temporary;
-        let mut originals = Vec::new();
+        let mut indices = Vec::new();
         let (planes, grid, isp) = match window.limits {
-            ColumnLimits::Intra { isp, .. } => {
+            ColumnLimits::Intra {
+                luma: cells, isp, ..
+            } => {
                 let planes = &mut window.direct;
                 if planes.luma.is_empty() || planes.chroma.is_empty() || !records.cus.is_empty() {
                     return Err(DecodeError::InconsistentPicture);
@@ -370,8 +386,8 @@ impl TileEdges {
                     }
                     rows[(cu.y / CELL) as usize] = cu.y;
                 }
-                originals = direct_isp(&mut planes.luma, completed, isp)?;
-                (planes, None, !originals.is_empty())
+                indices = direct_isp(&mut planes.luma, completed, cells, isp)?;
+                (planes, None, !indices.is_empty())
             }
             ColumnLimits::Projected {
                 projected, motion, ..
@@ -387,7 +403,12 @@ impl TileEdges {
                 (&mut temporary, grid, isp)
             }
         };
-        let luma = &mut planes.luma;
+        let visible = planes.luma.len() - indices.len();
+        let (luma, saved) = planes.luma.split_at_mut(visible);
+        let originals = indices
+            .iter()
+            .map(|&index| usize::from(index))
+            .zip(saved.iter().copied());
         let chroma = (!planes.chroma.is_empty()).then_some(planes.chroma.as_slice());
         // The exposed P-side transform may be narrower than one
         // 4x4 cell. Its leading edge also belongs to the completed
@@ -422,7 +443,7 @@ impl TileEdges {
             // the full width of a P-side vertical ISP block. The right
             // column waits for the next vertical boundary unless last.
             if isp {
-                for &(index, cu) in &originals {
+                for (index, cu) in originals.clone() {
                     luma[index] = horizontal_luma(cu);
                 }
                 let source = records
@@ -455,6 +476,7 @@ impl TileEdges {
         for (index, cu) in originals {
             luma[index] = cu;
         }
+        planes.luma.truncate(visible);
         scratch.luma.width = frame.luma.width;
         scratch.cb.width = frame.cb.width;
         scratch.cr.width = frame.cr.width;
@@ -558,7 +580,7 @@ mod tests {
         };
         let mut edges = TileEdges::new(128, 64);
         edges.start_columns(ColumnLimits::Intra {
-            luma: 2,
+            luma: 4,
             chroma: 2,
             isp: 2,
         });
@@ -577,13 +599,21 @@ mod tests {
         let direct = &mut records.columns.as_mut().unwrap().direct;
         assert!(direct.chroma.iter().all(|cu| cu.tb_split.is_none()));
         let luma = &mut direct.luma;
-        assert!(matches!(direct_isp(luma, 64, 1), Err(DecodeError::Limit)));
+        let capacity = luma.capacity();
+        assert!(matches!(
+            direct_isp(luma, 64, 4, 1),
+            Err(DecodeError::Limit)
+        ));
+        assert!(matches!(
+            direct_isp(luma, 64, 3, 2),
+            Err(DecodeError::Limit)
+        ));
         luma[1].tb_split = Some(TbSplit {
             luma_only: false,
             ..split
         });
         assert!(matches!(
-            direct_isp(luma, 64, 2),
+            direct_isp(luma, 64, 4, 2),
             Err(DecodeError::InconsistentPicture)
         ));
         assert_eq!(
@@ -591,12 +621,15 @@ mod tests {
             (56, 8, Some(split))
         );
         luma[1] = right;
-        let saved = direct_isp(luma, 64, 2).unwrap();
-        assert_eq!(saved.len(), 2);
+        assert_eq!(luma.len(), 2);
+        let indices = direct_isp(luma, 64, 4, 2).unwrap();
+        assert_eq!(luma.capacity(), capacity);
+        assert_eq!(indices, [0, 1]);
+        let (luma, saved) = luma.split_at(2);
         assert_eq!((luma[0].x, luma[0].w, luma[0].tu_y_coded), (60, 4, true));
         assert!(luma.iter().all(|cu| cu.tb_split.is_none()));
-        assert_eq!(saved[0].1.tb_split, Some(split));
-        assert_eq!(horizontal_luma(saved[1].1).tb_split, right.tb_split);
+        assert_eq!(saved[0].tb_split, Some(split));
+        assert_eq!(horizontal_luma(saved[1]).tb_split, right.tb_split);
     }
 
     #[test]

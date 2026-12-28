@@ -125,7 +125,7 @@ impl FilterPlan {
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum ColumnLimits {
-    // Direct component records. Only actual ISP leaves need both views.
+    // Direct component records. ISP views share the luma allocation.
     Intra {
         luma: usize,
         chroma: usize,
@@ -292,9 +292,11 @@ fn column_limits(
         // §7.3.11.5, equations (53) and (55). An ISP CU must be
         // larger than the minimum 4x4 transform block. Each original
         // preserved between the two directions covers at least two
-        // complete luma cells, even on a partial CTU boundary.
+        // complete luma cells, even on a partial CTU boundary. Its
+        // second view fits in the luma cell left free by the split.
+        // The lookup-grid allowance also covers the u16 view indices.
         let splits = if isp { cells / 2 } else { 0 };
-        return (raw + splits + grids <= MAX_CUS as u64).then_some(ColumnLimits::Intra {
+        return (raw + grids <= MAX_CUS as u64).then_some(ColumnLimits::Intra {
             luma: cells as usize,
             chroma: extra as usize,
             isp: splits as usize,
@@ -547,16 +549,20 @@ mod tests {
             dual: false,
             isp: true,
         };
-        let fit = column_limits((128, 3896), Yuv420, 4, isp).unwrap();
+        // At the 65,536-record limit every second luma slot can hold
+        // an original ISP CU instead of a separate 4x4 leaf.
+        let fit = column_limits((128, 5120), Yuv420, 4, isp).unwrap();
         assert_eq!(
             fit,
             ColumnLimits::Intra {
-                luma: 31_168,
-                chroma: 15_584,
-                isp: 15_584
+                luma: 40_960,
+                chroma: 20_480,
+                isp: 20_480
             }
         );
-        assert!(column_limits((128, 3904), Yuv420, 4, isp).is_none());
+        assert!(column_limits((128, 5128), Yuv420, 4, isp).is_none());
+        assert_eq!(column_limits((256, 2560), Yuv420, 4, isp), Some(fit));
+        assert!(column_limits((256, 2568), Yuv420, 4, isp).is_none());
         let dual_isp = Intra {
             dual: true,
             isp: true,
@@ -575,8 +581,8 @@ mod tests {
             (3840, 2160),
             30
         ));
-        assert!(column_limits((256, 2208), Yuv420, 4, dual_isp).is_some());
-        assert!(column_limits((256, 2216), Yuv420, 4, dual_isp).is_none());
+        assert!(column_limits((256, 3032), Yuv420, 4, dual_isp).is_some());
+        assert!(column_limits((256, 3040), Yuv420, 4, dual_isp).is_none());
         assert!(column_limits((128, 9632), Yuv420, 8, isp).is_some());
         assert!(column_limits((128, 9640), Yuv420, 8, isp).is_none());
     }
