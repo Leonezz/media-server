@@ -221,6 +221,19 @@ fn tile_start_mask(hdr: &FrameHeader) -> u16 {
     inner(&t.col_start_sb[..], t.cols as usize) | inner(&t.row_start_sb[..], t.rows as usize)
 }
 
+// AV2 §6.17.7.8: only reuse of the block flags requires matching
+// reconstructed MI dimensions and 256-sample CCSO units. Coefficients
+// alone may be inherited across different picture sizes.
+fn ccso_reference_valid(current: &FrameHeader, reference: &FrameHeader, plane: usize) -> bool {
+    const UNIT_256: u8 = 4; // in 64-sample units
+    let grid = |hdr: &FrameHeader| ((hdr.width + 7) >> 3, (hdr.height + 7) >> 3);
+    reference.ccso.p[plane].enabled != 0
+        && (current.ccso.p[plane].sb_reuse == 0
+            || (grid(current) == grid(reference)
+                && current.ccso.b64size == UNIT_256
+                && reference.ccso.b64size == UNIT_256))
+}
+
 pub fn parse_tile_info_frmhdr(hdr: &mut FrameHeader, seqhdr: &SequenceHeader, gb: &mut GetBits) {
     hdr.sb128 = if hdr.is_inter_or_switch() {
         seqhdr.sb128
@@ -1743,6 +1756,23 @@ pub fn parse_frame_hdr(
             }
         }
 
+        // As for GDF: 256px by default, the superblock when asked, and shrunk
+        // so a unit never straddles a tile boundary.
+        hdr.ccso.b64size = 1
+            << if seqhdr.ccso_unit_matches_sbsz {
+                hdr.sb128
+            } else {
+                2
+            };
+        if !seqhdr.ccso_unit_matches_sbsz && hdr.sb128 < 2 {
+            let mask = tile_start_mask(&hdr);
+            if mask & 3 != 0 && hdr.sb128 == 0 {
+                hdr.ccso.b64size = 2 - (mask & 1) as u8;
+            } else if mask & 1 != 0 {
+                hdr.ccso.b64size = 2;
+            }
+        }
+
         // ccso
         if hdr.all_lossless == 0 && seqhdr.ccso {
             hdr.ccso.enabled = (seqhdr.reduced_still_picture_header || gb.get_bit() != 0) as u8;
@@ -1774,14 +1804,8 @@ pub fn parse_frame_hdr(
                                 .frame_hdr
                                 .as_ref()
                                 .ok_or(Rav2dError::InvalidData)?;
-                            if hdr.ccso.p[p].reuse != 0 {
-                                let w4 = (hdr.width + 3) >> 2;
-                                let h4 = (hdr.height + 3) >> 2;
-                                let rw4 = (refhdr.width + 3) >> 2;
-                                let rh4 = (refhdr.height + 3) >> 2;
-                                if w4 != rw4 || h4 != rh4 || refhdr.ccso.p[p].enabled == 0 {
-                                    return Err(Rav2dError::InvalidData);
-                                }
+                            if !ccso_reference_valid(&hdr, refhdr, p) {
+                                return Err(Rav2dError::InvalidData);
                             }
                         }
                     }
@@ -1846,22 +1870,6 @@ pub fn parse_frame_hdr(
                         hdr.ccso.p[p].filter_off = rp.filter_off;
                     }
                 }
-            }
-        }
-        // As for GDF: 256px by default, the superblock when asked, and shrunk
-        // so a unit never straddles a tile boundary.
-        hdr.ccso.b64size = 1
-            << if seqhdr.ccso_unit_matches_sbsz {
-                hdr.sb128
-            } else {
-                2
-            };
-        if !seqhdr.ccso_unit_matches_sbsz && hdr.sb128 < 2 {
-            let mask = tile_start_mask(&hdr);
-            if mask & 3 != 0 && hdr.sb128 == 0 {
-                hdr.ccso.b64size = 2 - (mask & 1) as u8;
-            } else if mask & 1 != 0 {
-                hdr.ccso.b64size = 2;
             }
         }
 
@@ -3260,6 +3268,33 @@ mod tests {
             refs[*idx].p.frame_hdr = Some(Arc::new(fh.clone()));
         }
         refs
+    }
+
+    #[test]
+    fn ccso_coefficients_and_block_flags_have_distinct_reuse_rules() {
+        let mut reference = FrameHeader {
+            width: 80,
+            height: 48,
+            ..Default::default()
+        };
+        reference.ccso.p[0].enabled = 1;
+        reference.ccso.b64size = 4;
+        let mut current = reference.clone();
+        current.width = 160;
+        current.height = 96;
+        current.ccso.p[0].reuse = 1;
+        assert!(ccso_reference_valid(&current, &reference, 0));
+        assert!(!ccso_reference_valid(&current, &reference, 1));
+        current.ccso.p[0].sb_reuse = 1;
+        assert!(!ccso_reference_valid(&current, &reference, 0));
+        current.width = 76;
+        current.height = 44;
+        assert!(ccso_reference_valid(&current, &reference, 0));
+        current.ccso.p[0].reuse = 0;
+        reference.ccso.b64size = 2;
+        assert!(!ccso_reference_valid(&current, &reference, 0));
+        current.ccso.b64size = 2;
+        assert!(!ccso_reference_valid(&current, &reference, 0));
     }
 
     #[test]
