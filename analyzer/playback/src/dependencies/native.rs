@@ -7,7 +7,7 @@ use analyzer_core::{
 use serde::Serialize;
 
 mod av2;
-pub use av2::{Av2Filter, Av2Fractional};
+pub use av2::{Av2Filter, Av2SamplePrediction};
 
 /// Maximum logical samples in one separable prediction kernel.
 pub const MAX_INPUT_READS: usize = 64;
@@ -97,7 +97,14 @@ pub enum Operation {
         #[serde(skip_serializing_if = "Option::is_none")]
         component_denominators: Option<[u8; 2]>,
     },
-    Av2FractionalTranslation(Av2Fractional),
+    Av2FractionalTranslation(Av2SamplePrediction),
+    Av2CompoundTranslation {
+        /// Ordered AV2 RefFrame index, distinct from the local ref_idx and DPB slot.
+        ref_list: u8,
+        fractional_bits: u8,
+        #[serde(flatten)]
+        prediction: Av2SamplePrediction,
+    },
     VvcSkip(VvcPrediction),
     VvcAmvpNoResidual(VvcPrediction),
 }
@@ -136,6 +143,8 @@ pub struct Input {
 #[derive(Clone, Copy, Debug, Serialize)]
 #[serde(rename_all = "snake_case")]
 pub enum Blend {
+    /// AV2 §7.13.3.14, two equal weights before final rounding and clipping.
+    EqualAverage,
     /// H.266 §8.5.6.6.2 (980), applied before rounding and clipping.
     BidirectionalAverage,
 }
@@ -230,12 +239,22 @@ impl Node {
                 component_denominators,
                 ..
             }
-            | Operation::Av2FractionalTranslation(Av2Fractional {
+            | Operation::Av2FractionalTranslation(Av2SamplePrediction {
                 source_unit,
                 denominator,
                 component_denominators,
                 ..
-            }) = leg.operation
+            })
+            | Operation::Av2CompoundTranslation {
+                prediction:
+                    Av2SamplePrediction {
+                        source_unit,
+                        denominator,
+                        component_denominators,
+                        ..
+                    },
+                ..
+            } = leg.operation
             {
                 let axes = Av2Translation::component_denominators(sample.layout, address.component)
                     .ok_or(Link::InputMismatch)?;
@@ -252,8 +271,18 @@ impl Node {
                             && read.value == sample.value
                             && matches_translation(sample.coded, delta, axes, *read) => {}
                     (Operation::Av2FractionalTranslation(op), reads)
-                        if op.interpolated == sample.value
+                        if op.filter.is_some()
+                            && op.interpolated == i32::from(sample.value)
                             && op.matches(sample.coded, axes, sample.bit_depth, reads) => {}
+                    (
+                        Operation::Av2CompoundTranslation {
+                            prediction,
+                            fractional_bits,
+                            ..
+                        },
+                        reads,
+                    ) if fractional_bits == Av2SamplePrediction::COMPOUND_BITS
+                        && prediction.matches(sample.coded, axes, sample.bit_depth, reads) => {}
                     _ => return Err(Link::InputMismatch),
                 }
             }
@@ -279,7 +308,34 @@ impl Node {
             })
         };
         let (blend, operations) = match sample.sources {
+            Sources::Single(Contribution {
+                operation: Operation::Av2CompoundTranslation { .. },
+                ..
+            }) => return Err(Link::InputMismatch),
             Sources::Single(leg) => (None, vec![input(leg)?]),
+            Sources::Average([a, b])
+                if matches!(a.operation, Operation::Av2CompoundTranslation { .. }) =>
+            {
+                let (
+                    Operation::Av2CompoundTranslation {
+                        ref_list: 0,
+                        prediction: x,
+                        ..
+                    },
+                    Operation::Av2CompoundTranslation {
+                        ref_list: 1,
+                        prediction: y,
+                        ..
+                    },
+                ) = (a.operation, b.operation)
+                else {
+                    return Err(Link::InputMismatch);
+                };
+                if !x.matches_average(&y, sample.bit_depth, sample.value) {
+                    return Err(Link::InputMismatch);
+                }
+                (Some(Blend::EqualAverage), vec![input(a)?, input(b)?])
+            }
             Sources::Average([a, b]) => {
                 let (l0, l1) = match (a.operation, b.operation) {
                     (Operation::VvcSkip(l0), Operation::VvcSkip(l1))

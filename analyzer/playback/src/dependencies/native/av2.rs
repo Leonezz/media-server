@@ -17,9 +17,9 @@ impl Av2Filter {
     pub const ALL: [Self; 4] = [Self::Regular, Self::Smooth, Self::Sharp, Self::Bilinear];
 }
 
-/// A single-reference prediction independently checked against reconstruction.
+/// A single filtered prediction or one unrounded input of a compound prediction.
 #[derive(Clone, Copy, Debug, Serialize)]
-pub struct Av2Fractional {
+pub struct Av2SamplePrediction {
     pub ref_idx: u8,
     pub slot: u8,
     pub source_unit: SubUnitId,
@@ -28,18 +28,44 @@ pub struct Av2Fractional {
     pub denominator: u8,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub component_denominators: Option<[u8; 2]>,
-    pub filter: Av2Filter,
+    /// Integer compound inputs have no interpolation filter.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub filter: Option<Av2Filter>,
     /// Non-negative sixteenths of a sample on this plane.
     pub phase_16: [u8; 2],
     /// Scale of each signed FIR axis.
     pub coefficient_denominator: u8,
-    pub interpolated: u16,
+    /// In sample units for a single prediction. For a compound input the
+    /// signed value retains the operation's fractional bits, before clipping.
+    pub interpolated: i32,
     /// Reference plane extent used for extension, before visible cropping.
     pub reference_extent: [u32; 2],
 }
 
-impl Av2Fractional {
+impl Av2SamplePrediction {
     pub const COEFFICIENT_DENOMINATOR: u8 = 64;
+    // AV2 §7.13.3.16 for compound inputs at the supported 8 and 10 bits.
+    pub(super) const COMPOUND_BITS: u8 = 4;
+
+    /// AV2 §7.13.3.14. Check that the reported pair is consistent with
+    /// the verified output. The outer rounding intervals include clipping.
+    pub(super) fn matches_average(&self, other: &Self, bit_depth: u8, value: u16) -> bool {
+        if !matches!(bit_depth, 8 | 10)
+            || (self.ref_idx == other.ref_idx && self.slot != other.slot)
+            || (self.slot == other.slot && self.source_unit != other.source_unit)
+            || self.reference_extent != other.reference_extent
+            || self.filter.zip(other.filter).is_some_and(|(x, y)| x != y)
+        {
+            return false;
+        }
+        let max = (1u16 << bit_depth) - 1;
+        let half = 1i64 << Self::COMPOUND_BITS;
+        let center = i64::from(value) * 2 * half;
+        let sum = i64::from(self.interpolated) + i64::from(other.interpolated);
+        value <= max
+            && (value == 0 || sum >= center - half)
+            && (value == max || sum < center + half)
+    }
 
     pub(super) fn matches(
         &self,
@@ -48,11 +74,13 @@ impl Av2Fractional {
         bit_depth: u8,
         reads: &[SampleRead],
     ) -> bool {
-        if self.phase_16 == [0, 0] || self.coefficient_denominator != Self::COEFFICIENT_DENOMINATOR
+        let integer = self.phase_16 == [0, 0];
+        if integer != self.filter.is_none()
+            || self.coefficient_denominator != Self::COEFFICIENT_DENOMINATOR
         {
             return false;
         }
-        let span = if self.filter == Av2Filter::Bilinear {
+        let span = if self.filter == Some(Av2Filter::Bilinear) {
             2
         } else {
             8
@@ -92,6 +120,10 @@ impl Av2Fractional {
                 || read.value >= 1u16 << bit_depth
             {
                 return false;
+            }
+            if integer {
+                return read.role == ReadRole::IntegerSample
+                    && self.interpolated == i32::from(read.value) << Self::COMPOUND_BITS;
             }
             match read.role {
                 ReadRole::Fir(pair) => {

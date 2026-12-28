@@ -2,21 +2,19 @@
 //! picture once. A source outside its exported crop is not observable.
 use std::collections::BTreeMap;
 
-use analyzer_core::{AnalysisSession, FrameId, SubUnitId, presentation::PictureId};
+use analyzer_core::{AnalysisSession, FrameId, presentation::PictureId};
 use analyzer_playback::{
     DecodeState, PlaneLayout,
     dependencies::{
-        Link, Point, ReadRole, SampleRead,
-        native::{
-            Contribution, Operation, Request, Sample, Samples, Sources, VvcPrediction, VvcWeight,
-        },
+        Link, ReadRole, SampleRead,
+        native::{Contribution, Operation, Request, Samples, VvcPrediction, VvcWeight},
     },
     model::PictureGeometry,
     reconstruction::Component,
 };
 use codec_vvc::decode::{FilteredSample, UniMode, UniPlane, UniPrediction};
 
-use super::{Picture, PictureTarget, Selection, failed, target, verify};
+use super::{Leg, Picture, PictureTarget, Probe, Selection, failed, target, verify};
 use crate::elementary::vvc_blocks::Observation;
 
 fn load(
@@ -140,46 +138,15 @@ pub(super) fn samples(
     Ok(probes
         .into_iter()
         .zip(points.iter().copied())
-        .map(|(probe, coded)| probe?.finish(&current, coded))
-        .collect())
-}
-
-enum Leg {
-    Single(Contribution, u16),
-    Average(Contribution, FilteredSample),
-}
-
-struct Probe {
-    unit: SubUnitId,
-    value: u16,
-    legs: [Option<Result<Leg, Link>>; 2],
-}
-
-impl Probe {
-    fn finish(self, current: &Picture, coded: Point) -> Result<Sample, Link> {
-        let [l0, l1] = self.legs;
-        let (sources, predicted) = match (l0.transpose()?, l1.transpose()?) {
-            (Some(Leg::Single(input, value)), None) | (None, Some(Leg::Single(input, value))) => {
-                (Sources::Single(input), value)
-            }
-            (Some(Leg::Average(a, x)), Some(Leg::Average(b, y))) => (
-                Sources::Average([a, b]),
-                x.average(y).ok_or(Link::InputMismatch)?,
-            ),
-            _ => return Err(Link::InputMismatch),
-        };
-        if predicted != self.value {
-            return Err(Link::InputMismatch);
-        }
-        Ok(Sample {
-            unit: self.unit,
-            coded,
-            value: self.value,
-            bit_depth: current.frame.source_bit_depth(),
-            layout: current.frame.layout(),
-            sources,
+        .map(|(probe, coded)| {
+            probe?.finish(
+                coded,
+                current.frame.source_bit_depth(),
+                current.frame.layout(),
+                FilteredSample::average,
+            )
         })
-    }
+        .collect())
 }
 
 fn read_leg(
@@ -187,7 +154,7 @@ fn read_leg(
     prediction: UniPrediction,
     reference: PictureId,
     source: &Picture,
-) -> Result<Leg, Link> {
+) -> Result<Leg<FilteredSample>, Link> {
     let mut reads = Vec::new();
     let weight = prediction.weight().map(|w| VvcWeight {
         signalled: w.signalled,

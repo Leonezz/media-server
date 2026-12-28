@@ -130,7 +130,7 @@ fn integer_luma_keeps_the_actual_edge_read_and_rejects_coincidental_matches() {
     for (file, id, xy, component) in [
         (mono, "1", "0,0", "cr"),       // no chroma plane
         (filtered, "2", "16,48", "cb"), // shared chroma block, integer Y and MV
-        (overlay, "7", "0,0", "y"),     // compound
+        (overlay, "7", "0,0", "y"),     // compound with coded residual
         (tiles, "3", "192,0", "y"),     // partial BRU
         (groups, "4", "192,192", "y"),  // weighted, 95 -> 97
         (groups, "4", "220,192", "y"),  // same weighted block, 50 -> 50
@@ -304,6 +304,238 @@ fn fractional_sampling_uses_plane_phases_and_rejects_residuals() {
             4,
         );
     }
+}
+
+// AVM 1.0.0 synthetic 64x64 YUV420p10le. For f=0..4, p=0..2 and
+// plane position (j,i), t=f-2, d=8 for Y or 16 for Cb/Cr. Clamp each of
+// x=j+11t/d, y=i-17t/d to its plane extent before evaluating the signal.
+// round(4*(128+37*sin(.19x+.23y+p)+34*cos(.37x-.21y+p)
+//             +23*sin(.60x+.07y+p)+12t*cos(.11x+.27y+p))).
+// avmenc --obu --passes=1 --threads=1 --limit=5 --cpu-used=6 --lag-in-frames=10
+// --kf-max-dist=99 --test-decode=fatal --i420 --profile=0 --width=64 --height=64
+// --input-chroma-subsampling-x=1 --input-chroma-subsampling-y=1 --bit-depth=10
+// --input-bit-depth=10 --end-usage=q --qp=132 and --enable-<tool>=0 for
+// opfl-refine, refinemv, cwp, interinter-wedge, diff-wtd-comp, imp-msk-bld,
+// tip, bawp, global-motion, deblocking, cdef, gdf, ccso and restoration.
+// avmdec --rawvideo --skip-film-grain --output-bit-depth=10, SHA-256
+// bc4471cf1fac83fc63a19c3736889591cbdfd9236f6c33a519b99409f82afce1.
+const AVERAGE: &str = "../../codec/av2/tests/data/avm-average-420-10.obu";
+
+#[test]
+fn compound_prediction_combines_unrounded_inputs_on_each_plane() {
+    let pictures = report(&["query", "pictures", AVERAGE]);
+    let rows = &pictures["data"]["rows"];
+    // AVM displays 0 and 4 supply display 2. The last pair lists the
+    // first samples read from those independently decoded planes.
+    for (component, values, expected, first) in [
+        ("y", [8475, 10958], 607, [400, 334]),
+        ("cb", [7755, 5208], 405, [531, 545]),
+        ("cr", [7935, 8105], 501, [497, 404]),
+    ] {
+        let r = report(&[
+            "video",
+            "trace",
+            AVERAGE,
+            "--picture",
+            "2",
+            "--xy",
+            "32,9",
+            "--component",
+            component,
+            "--require-complete",
+        ]);
+        let root = &r["data"]["graph"]["nodes"][0];
+        assert_eq!(root["value"], expected);
+        assert_eq!(root["value"], r["data"]["samples"]["value"]);
+        assert_eq!(root["bit_depth"], 10);
+        assert_eq!(root["blend"], "equal_average");
+        let ops = root["operations"].as_array().unwrap();
+        assert_eq!(ops.len(), 2);
+        let luma = component == "y";
+        let phases = if luma {
+            [[2, 0], [14, 4]]
+        } else {
+            [[9, 0], [7, 2]]
+        };
+        let positions = if luma {
+            [[32, 5], [25, 10]]
+        } else {
+            [[14, 2], [11, 3]]
+        };
+        for (i, op) in ops.iter().enumerate() {
+            assert_eq!(op["operation"], "av2_compound_translation");
+            assert_eq!(op["ref_list"], i);
+            assert_eq!(op["ref_idx"], i);
+            assert_eq!(op["slot"], i);
+            assert_eq!(op["picture"], i);
+            assert_eq!(op["producer"], rows[i]["action"]);
+            assert_eq!(op["source_unit"], rows[i]["unit_ids"][0]);
+            assert_eq!(op["filter"], "regular");
+            assert_eq!(op["delta"], json!([[25, -32], [-25, 34]][i]));
+            assert_eq!(op["phase_16"], json!(phases[i]));
+            assert_eq!(op["interpolated"], values[i]);
+            assert_eq!(op["fractional_bits"], 4);
+            let edges = op["edges"].as_array().unwrap();
+            assert_eq!(edges.len(), [8, 64][i]);
+            assert_eq!(edges[0]["at"], json!(positions[i]));
+            assert_eq!(edges[0]["value"], first[i]);
+        }
+        let [a, b] = values.map(|v| (v + 8) >> 4);
+        assert_eq!((a + b + 1) >> 1, expected + 1);
+    }
+}
+
+#[test]
+fn compound_planes_keep_individual_phases_slots_and_edge_extension() {
+    let trace = |picture, component| {
+        report(&[
+            "video",
+            "trace",
+            AVERAGE,
+            "--picture",
+            picture,
+            "--xy",
+            "0,0",
+            "--component",
+            component,
+            "--require-complete",
+        ])
+    };
+    // AVM display 1. Both Y reads are integer, the same vectors have
+    // horizontal half-sample phases on the chroma planes.
+    let luma = trace("3", "y");
+    let root = &luma["data"]["graph"]["nodes"][0];
+    assert_eq!(root["value"], 713);
+    for (i, op) in root["operations"].as_array().unwrap().iter().enumerate() {
+        assert_eq!(op["picture"], [0, 2][i]);
+        assert_eq!(op["ref_idx"], i);
+        assert_eq!(op["slot"], [0, 2][i]);
+        assert!(op.get("filter").is_none());
+        assert_eq!(op["phase_16"], json!([0, 0]));
+        let expected = [706, 720][i];
+        assert_eq!(op["interpolated"], expected << 4);
+        let edge = &op["edges"][0];
+        assert_eq!(edge["value"], expected);
+        assert_eq!(edge["role"], "integer_sample");
+        assert_eq!(edge["at"], json!([[1, 0], [0, 2]][i]));
+        assert_eq!(edge["extended_from"], json!([[1, -2], [-1, 2]][i]));
+    }
+    let chroma = trace("3", "cb");
+    let root = &chroma["data"]["graph"]["nodes"][0];
+    assert_eq!(root["value"], 839);
+    for op in root["operations"].as_array().unwrap() {
+        assert_eq!(op["filter"], "sharp");
+        assert_eq!(op["phase_16"], json!([8, 0]));
+        assert_eq!(op["component_denominators"], json!([16, 16]));
+        assert_eq!(op["edges"].as_array().unwrap().len(), 8);
+    }
+    // AVM display 3. Two overlapping edge footprints still name two
+    // independent source pictures. The read limit applies to each input.
+    let both = trace("4", "y");
+    let root = &both["data"]["graph"]["nodes"][0];
+    assert_eq!(root["value"], 780);
+    for (i, op) in root["operations"].as_array().unwrap().iter().enumerate() {
+        assert_eq!(op["slot"], i + 1);
+        assert_eq!(op["interpolated"], [13418, 11548][i]);
+        let edges = op["edges"].as_array().unwrap();
+        assert_eq!(edges.len(), 64);
+        assert_eq!(edges[0]["extended_from"], json!([[-5, -2], [-2, -5]][i]));
+        assert_eq!(edges[0]["at"], json!([0, 0]));
+        assert_eq!(edges[0]["value"], [839, 648][i]);
+    }
+}
+
+#[test]
+fn compound_recursion_keeps_the_second_path_when_the_first_stops() {
+    let file = "../../codec/av2/tests/data/avm-overlay.ivf";
+    let pictures = report(&["query", "pictures", file]);
+    let rows = &pictures["data"]["rows"];
+    assert_eq!(rows[0]["output"], "hidden");
+    // AVM displays 2 and 4. Display 2 is a deferred producer, whose two
+    // chains meet at the same hidden key-picture sample (0,32). Display
+    // 4 averages different samples from displays 5 and 3.
+    for (display, xy, sources, values, expected) in [
+        ("2", "32,64", [0, 3], [128, 128], 128),
+        ("4", "16,0", [3, 6], [184, 128], 156),
+    ] {
+        let result = json_status(
+            &[
+                "video",
+                "trace",
+                file,
+                "--display",
+                display,
+                "--xy",
+                xy,
+                "--depth",
+                "1",
+                "--require-complete",
+            ],
+            5,
+        );
+        assert_eq!(result["status"], "partial");
+        let nodes = result["data"]["graph"]["nodes"].as_array().unwrap();
+        assert_eq!(nodes.len(), 2);
+        assert_eq!(nodes[0]["value"], expected);
+        assert_eq!(nodes[0]["trigger"], result["selection"]["action"]);
+        let inputs = &nodes[0]["operations"];
+        for (i, picture) in sources.into_iter().enumerate() {
+            assert_eq!(inputs[i]["picture"], picture);
+            assert_eq!(inputs[i]["source_unit"], rows[picture]["unit_ids"][0]);
+            assert_eq!(inputs[i]["edges"][0]["value"], values[i]);
+        }
+        assert_eq!(inputs[0]["edges"][0]["link"], "unverified");
+        assert_eq!(inputs[1]["edges"][0]["link"], json!({"node":1}));
+        assert_eq!(nodes[1]["address"]["picture"], sources[1]);
+        if display == "2" {
+            assert_ne!(nodes[0]["trigger"], nodes[0]["producer"]);
+            let shared = &nodes[1]["operations"][0];
+            assert_eq!(shared["picture"], inputs[0]["picture"]);
+            assert_eq!(shared["edges"][0]["at"], inputs[0]["edges"][0]["at"]);
+        }
+    }
+}
+
+#[test]
+fn implicit_mask_rejects_a_coincident_pixel_but_keeps_the_interior_average() {
+    // AV2 §7.13.3.14. Set only enable_imp_msk_bld (media bit 154).
+    // AVM display 3 Y(0,0) remains 780 despite using the mask. Y(4,4)
+    // in the same leaf changes from 652 to 661.
+    let mut data = std::fs::read(AVERAGE).unwrap();
+    assert_eq!(data[19] & 0x20, 0);
+    data[19] |= 0x20;
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("masked.obu");
+    std::fs::write(&path, data).unwrap();
+    let masked = path.to_str().unwrap();
+    let pixel = |file, xy| report(&["video", "pixel", file, "--picture", "4", "--xy", xy]);
+    let before = pixel(AVERAGE, "0,0");
+    let after = pixel(masked, "0,0");
+    for result in [&before, &after] {
+        assert_eq!(result["data"]["samples"]["y"], 780);
+    }
+    assert_eq!(before["data"]["av2_block"], after["data"]["av2_block"]);
+    assert_eq!(pixel(AVERAGE, "4,4")["data"]["samples"]["y"], 652);
+    assert_eq!(pixel(masked, "4,4")["data"]["samples"]["y"], 661);
+    let rejected = probe(
+        &[
+            "video",
+            "trace",
+            masked,
+            "--picture",
+            "4",
+            "--xy",
+            "0,0",
+            "--format",
+            "json",
+        ],
+        4,
+    );
+    assert!(rejected.is_empty());
+    let accepted = report(&["video", "trace", masked, "--picture", "2", "--xy", "32,9"]);
+    let node = &accepted["data"]["graph"]["nodes"][0];
+    assert_eq!(node["blend"], "equal_average");
+    assert_eq!(node["value"], 607);
 }
 
 #[test]

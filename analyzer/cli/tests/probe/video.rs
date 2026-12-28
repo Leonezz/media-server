@@ -40,6 +40,8 @@ fn av2_blocks_require_a_decoder_build() {
         "trace_modes",
         "trace_fractional_filters",
         "trace_fractional_max_luma_leaf_side",
+        "trace_compound_max_luma_leaf_side",
+        "trace_blends",
         "trace_translation_components",
         "trace_translation_bit_depths",
         "trace_chroma_layouts",
@@ -557,9 +559,15 @@ fn local_block_maps_distinguish_direct_references_from_sample_dependencies() {
                 json!([
                     "av2_inactive_copy",
                     "av2_integer_translation",
-                    "av2_fractional_translation"
+                    "av2_fractional_translation",
+                    "av2_compound_translation"
                 ])
             );
+            assert_eq!(
+                video["trace_blends"],
+                json!(["single_reference", "equal_average"])
+            );
+            assert_eq!(video["trace_compound_max_luma_leaf_side"], 64);
             assert_eq!(
                 video["trace_fractional_filters"],
                 json!(["regular", "smooth", "sharp", "bilinear"])

@@ -200,9 +200,13 @@ impl Observation {
         &self,
         component: Component,
         (x, y): (u32, u32),
-    ) -> Option<(Av2Block, native::SamplePlan)> {
-        let (block, plan) = self.map.sample_at(component as usize, x, y)?;
-        Some((self.project(block)?, plan))
+    ) -> Option<(Av2Block, native::SamplePlan, Option<native::SamplePlan>)> {
+        let plane = component as usize;
+        if let Some((block, plan)) = self.map.sample_at(plane, x, y) {
+            return Some((self.project(block)?, plan, None));
+        }
+        let (block, [a, b]) = self.map.average_at(plane, x, y)?;
+        Some((self.project(block)?, a, Some(b)))
     }
 
     fn project(&self, block: &native::Block) -> Option<Av2Block> {

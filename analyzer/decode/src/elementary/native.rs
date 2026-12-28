@@ -7,18 +7,18 @@ use analyzer_core::{
     presentation::{DisplayEventId, PictureId},
 };
 use analyzer_playback::{
-    DecodedVideoFrame, FrameError,
+    DecodedVideoFrame, FrameError, PlaneLayout,
     dependencies::{
         Link, MAX_PROBES, Point, ReadRole, SampleRead,
         native::{
-            Av2Filter, Av2Fractional, Contribution, MAX_INPUT_READS, Operation, Positions, Request,
-            Sample, Samples, Sources,
+            Av2Filter, Av2SamplePrediction, Contribution, MAX_INPUT_READS, Operation, Positions,
+            Request, Sample, Samples, Sources,
         },
     },
     model::{Av2Translation, BlockRect},
     reconstruction::Component,
 };
-use codec_av2::decode::block_map::{FilterMode, SamplePlan};
+use codec_av2::decode::block_map::{FilterMode, PreparedSample, SamplePlan, SampleTap};
 
 use super::{
     Av2, Av2Render, DecodePurpose, FrameSyntax, PictureTarget, Selection, av2_blocks,
@@ -195,8 +195,51 @@ fn av2_picture(
     ))
 }
 
-struct Av2Read {
+enum Leg<T> {
+    Single(Contribution, u16),
+    Average(Contribution, T),
+}
+
+struct Probe<T> {
     unit: SubUnitId,
+    value: u16,
+    legs: [Option<Result<Leg<T>, Link>>; 2],
+}
+
+impl<T> Probe<T> {
+    fn finish(
+        self,
+        coded: Point,
+        bit_depth: u8,
+        layout: PlaneLayout,
+        average: fn(T, T) -> Option<u16>,
+    ) -> Result<Sample, Link> {
+        let [l0, l1] = self.legs;
+        let (sources, predicted) = match (l0.transpose()?, l1.transpose()?) {
+            (Some(Leg::Single(input, value)), None) | (None, Some(Leg::Single(input, value))) => {
+                (Sources::Single(input), value)
+            }
+            (Some(Leg::Average(a, x)), Some(Leg::Average(b, y))) => (
+                Sources::Average([a, b]),
+                average(x, y).ok_or(Link::InputMismatch)?,
+            ),
+            _ => return Err(Link::InputMismatch),
+        };
+        if predicted != self.value {
+            return Err(Link::InputMismatch);
+        }
+        Ok(Sample {
+            unit: self.unit,
+            coded,
+            value: self.value,
+            bit_depth,
+            layout,
+            sources,
+        })
+    }
+}
+
+struct Av2Read {
     source: SubUnitId,
     ref_idx: u8,
     slot: u8,
@@ -209,19 +252,27 @@ impl Av2Read {
         source: &Picture,
         component: Component,
         coded: Point,
-    ) -> Result<(Operation, Vec<SampleRead>, u16), Link> {
+        reference: PictureId,
+    ) -> Result<Leg<PreparedSample>, Link> {
+        let input = |operation, reads| Contribution {
+            reference,
+            operation,
+            reads,
+        };
         let ref_idx = self.ref_idx;
         let slot = self.slot;
         let source_unit = self.source;
         let Some((mv, plan)) = self.translation else {
             let value = source.at(component, coded).ok_or(Link::OutsideCrop)?;
-            return Ok((
-                Operation::Av2InactiveCopy {
-                    ref_idx,
-                    slot,
-                    source_unit,
-                },
-                vec![SampleRead::new(coded, value, ReadRole::IntegerSample)],
+            return Ok(Leg::Single(
+                input(
+                    Operation::Av2InactiveCopy {
+                        ref_idx,
+                        slot,
+                        source_unit,
+                    },
+                    vec![SampleRead::new(coded, value, ReadRole::IntegerSample)],
+                ),
                 value,
             ));
         };
@@ -231,49 +282,59 @@ impl Av2Read {
         }
         let mut reads = Vec::with_capacity(count);
         let mut failure = Link::PredictionFailed;
-        let predicted = plan
-            .predict(|tap| {
-                let Some(value) = source.at(component, tap.at) else {
-                    failure = Link::OutsideCrop;
-                    return None;
-                };
-                let role = match tap.weights.map(i16::from) {
-                    _ if plan.filter().is_none() => ReadRole::IntegerSample,
-                    [0, _] | [_, 0] => ReadRole::LoadedOnly,
-                    pair => ReadRole::Fir(pair),
-                };
-                let mut read = SampleRead::new(tap.at, value, role);
-                read.extended_from = tap.extended_from;
-                reads.push(read);
-                Some(value)
-            })
-            .ok_or(failure)?;
+        let read = |tap: SampleTap| {
+            let Some(value) = source.at(component, tap.at) else {
+                failure = Link::OutsideCrop;
+                return None;
+            };
+            let role = match tap.weights.map(i16::from) {
+                _ if plan.filter().is_none() => ReadRole::IntegerSample,
+                [0, _] | [_, 0] => ReadRole::LoadedOnly,
+                pair => ReadRole::Fir(pair),
+            };
+            let mut read = SampleRead::new(tap.at, value, role);
+            read.extended_from = tap.extended_from;
+            reads.push(read);
+            Some(value)
+        };
         let axes = Av2Translation::component_denominators(source.frame.layout(), component)
             .ok_or(Link::Unverified)?;
         let component_denominators = (component != Component::Y).then_some(axes);
         let delta = [mv.dx_8, mv.dy_8];
         let denominator = Av2Translation::DENOMINATOR;
-        let operation = if let Some(mode) = plan.filter() {
-            let filter = match mode {
-                FilterMode::Regular8Tap => Av2Filter::Regular,
-                FilterMode::Smooth8Tap => Av2Filter::Smooth,
-                FilterMode::Sharp8Tap => Av2Filter::Sharp,
-                FilterMode::Bilinear => Av2Filter::Bilinear,
-                FilterMode::Switchable => return Err(Link::Unverified),
+        let filter = match plan.filter() {
+            Some(FilterMode::Regular8Tap) => Some(Av2Filter::Regular),
+            Some(FilterMode::Smooth8Tap) => Some(Av2Filter::Smooth),
+            Some(FilterMode::Sharp8Tap) => Some(Av2Filter::Sharp),
+            Some(FilterMode::Bilinear) => Some(Av2Filter::Bilinear),
+            Some(FilterMode::Switchable) => return Err(Link::Unverified),
+            None => None,
+        };
+        let prediction = |interpolated| Av2SamplePrediction {
+            ref_idx,
+            slot,
+            source_unit,
+            delta,
+            denominator,
+            component_denominators,
+            phase_16: plan.phase(),
+            filter,
+            coefficient_denominator: Av2SamplePrediction::COEFFICIENT_DENOMINATOR,
+            reference_extent: plan.reference_extent(),
+            interpolated,
+        };
+        if let Some(ref_list) = plan.average_input() {
+            let prepared = plan.prepare(read).ok_or(failure)?;
+            let operation = Operation::Av2CompoundTranslation {
+                ref_list,
+                fractional_bits: prepared.fractional_bits(),
+                prediction: prediction(prepared.interpolated()),
             };
-            Operation::Av2FractionalTranslation(Av2Fractional {
-                ref_idx,
-                slot,
-                source_unit,
-                delta,
-                denominator,
-                component_denominators,
-                phase_16: plan.phase(),
-                filter,
-                coefficient_denominator: Av2Fractional::COEFFICIENT_DENOMINATOR,
-                reference_extent: plan.reference_extent(),
-                interpolated: predicted,
-            })
+            return Ok(Leg::Average(input(operation, reads), prepared));
+        }
+        let predicted = plan.predict(read).ok_or(failure)?;
+        let operation = if filter.is_some() {
+            Operation::Av2FractionalTranslation(prediction(i32::from(predicted)))
         } else {
             Operation::Av2IntegerTranslation {
                 ref_idx,
@@ -284,35 +345,39 @@ impl Av2Read {
                 component_denominators,
             }
         };
-        Ok((operation, reads, predicted))
+        Ok(Leg::Single(input(operation, reads), predicted))
     }
 }
 
-fn av2_read(
+fn av2_reads(
     copy: Option<(SubUnitId, av2_references::InactiveCopy)>,
     map: Option<&av2_blocks::Observation>,
     component: Component,
     coded: Point,
-) -> Option<Av2Read> {
+) -> Option<(SubUnitId, [Option<Av2Read>; 2])> {
     if let Some((unit, copy)) = copy {
-        return Some(Av2Read {
-            unit,
+        let read = Av2Read {
             source: copy.source,
             ref_idx: copy.ref_idx,
             slot: copy.slot,
             translation: None,
-        });
+        };
+        return Some((unit, [Some(read), None]));
     }
-    let (block, plan) = map?.sample_at(component, coded)?;
-    let r = block.references[0]?;
-    let mv = r.translation?;
-    Some(Av2Read {
-        unit: block.unit_id,
-        source: r.source,
-        ref_idx: r.ref_idx,
-        slot: r.slot,
-        translation: Some((mv, plan)),
-    })
+    let (block, first, second) = map?.sample_at(component, coded)?;
+    let mut reads = [None, None];
+    for (i, plan) in [Some(first), second].into_iter().enumerate() {
+        if let Some(plan) = plan {
+            let r = block.references[i]?;
+            reads[i] = Some(Av2Read {
+                source: r.source,
+                ref_idx: r.ref_idx,
+                slot: r.slot,
+                translation: Some((r.translation?, plan)),
+            });
+        }
+    }
+    Some((block.unit_id, reads))
 }
 
 fn av2_samples(
@@ -345,27 +410,35 @@ fn av2_samples(
     let bit_depth = current.frame.source_bit_depth();
     let points = current.points(request)?;
     // Different leaves can select different pictures in the same record.
-    // Keep one plan per probe and replay each producer once, without maps.
+    // Keep at most two plans per probe. Resolve both pre-refresh slots
+    // independently even when they lead to the same supplying picture.
     let mut groups = BTreeMap::new();
-    let mut results = vec![Err(Link::Unverified); points.len()];
-    for (index, &coded) in points.iter().enumerate() {
-        let Some(value) = current.at(component, coded) else {
-            results[index] = Err(Link::OutsideCrop);
-            continue;
-        };
-        let Some(read) = av2_read(copy, map, component, coded) else {
-            continue;
-        };
-        let Ok(reference) = av2_references::resolve(session, action, owner.picture, read.source)
-        else {
-            results[index] = Err(Link::MissingReference);
-            continue;
-        };
-        groups
-            .entry(reference)
-            .or_insert_with(Vec::new)
-            .push((index, value, read));
-    }
+    let mut probes = points
+        .iter()
+        .enumerate()
+        .map(|(index, &coded)| {
+            let value = current.at(component, coded).ok_or(Link::OutsideCrop)?;
+            let (unit, reads) = av2_reads(copy, map, component, coded).ok_or(Link::Unverified)?;
+            let mut legs = [None, None];
+            for (leg, read) in reads.into_iter().enumerate() {
+                if let Some(read) = read {
+                    legs[leg] = Some(
+                        match av2_references::resolve(session, action, owner.picture, read.source) {
+                            Ok(reference) => {
+                                groups
+                                    .entry(reference)
+                                    .or_insert_with(Vec::new)
+                                    .push((index, leg, read));
+                                Err(Link::Unverified)
+                            }
+                            Err(_) => Err(Link::MissingReference),
+                        },
+                    );
+                }
+            }
+            Ok(Probe { unit, value, legs })
+        })
+        .collect::<Vec<_>>();
     // Only a whole-picture copy requires identical visible windows. Release
     // the current pixels and block map before reconstructing any source.
     let copy_crop = copy.map(|_| current.crop);
@@ -384,27 +457,19 @@ fn av2_samples(
             }
             Ok(source)
         });
-        for (index, value, read) in group {
-            results[index] = source.as_ref().map_err(|e| *e).and_then(|source| {
-                let (operation, reads, predicted) =
-                    read.predict(source, component, points[index])?;
-                if predicted != value {
-                    return Err(Link::InputMismatch);
-                }
-                Ok(Sample {
-                    unit: read.unit,
-                    coded: points[index],
-                    value,
-                    bit_depth,
-                    layout,
-                    sources: Sources::Single(Contribution {
-                        reference,
-                        operation,
-                        reads,
-                    }),
-                })
-            });
+        for (index, leg, read) in group {
+            let probe = probes[index].as_mut().map_err(|reason| *reason)?;
+            probe.legs[leg] = Some(
+                source
+                    .as_ref()
+                    .map_err(|e| *e)
+                    .and_then(|source| read.predict(source, component, points[index], reference)),
+            );
         }
     }
-    Ok(results)
+    Ok(probes
+        .into_iter()
+        .zip(points.iter().copied())
+        .map(|(probe, coded)| probe?.finish(coded, bit_depth, layout, PreparedSample::average))
+        .collect())
 }

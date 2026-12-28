@@ -498,6 +498,147 @@ mod tests {
     }
 
     #[test]
+    fn compound_av2_budgets_both_footprints_and_rejects_incomplete_pairs() {
+        use analyzer_playback::dependencies::{
+            ReadRole,
+            native::{Blend, MAX_INPUT_READS},
+        };
+        let bytes = include_bytes!("../../../../codec/av2/tests/data/avm-average-420-10.obu");
+        let mut s = Inputs::from_source(
+            ByteSource::from_bytes("average.obu", bytes.as_slice().into()),
+            AV2_OBU,
+        )
+        .unwrap();
+        let picture = PictureId(4);
+        let index = s.presentation();
+        let record = index
+            .action(index.picture(picture).unwrap().producer)
+            .unwrap()
+            .record;
+        let DecodeState::Ready(frame) = playback().video().decode_selection(
+            &s,
+            record,
+            VideoSelection::Picture(picture),
+            || false,
+        ) else {
+            panic!()
+        };
+        let request = Request {
+            picture,
+            component: Component::Y,
+            positions: Positions::Lock {
+                visible: (0, 0),
+                display: None,
+            },
+        };
+        let trace = |limits| trace_native(&s, request, &frame, limits, native_samples, || false);
+        let limits = Limits {
+            depth: 1,
+            probes: 1,
+            ..Limits::default()
+        };
+        let full = trace(limits).unwrap();
+        let root = &full.nodes[0];
+        assert_eq!(root.value, 780);
+        assert!(matches!(root.blend, Some(Blend::EqualAverage)));
+        assert_eq!(root.operations.len(), 2);
+        for input in &root.operations {
+            assert_eq!(input.edges.len(), MAX_INPUT_READS);
+            assert!(input.edges.iter().any(|e| e.link == Link::ProbeLimit));
+            assert!(input.edges.iter().any(|e| e.link == Link::LoadedOnly));
+            for edge in &input.edges {
+                assert_eq!(
+                    edge.link,
+                    if edge.read.role == ReadRole::LoadedOnly {
+                        Link::LoadedOnly
+                    } else {
+                        Link::ProbeLimit
+                    }
+                );
+            }
+        }
+        // One footprint would fit, both must be accounted together.
+        assert!(matches!(
+            trace(Limits {
+                bytes: full.json().unwrap().len() * 3 / 4,
+                ..limits
+            }),
+            Err(DependencyError::ByteLimit { .. })
+        ));
+        let sample = native_samples(&s, request, &mut || false)
+            .unwrap()
+            .remove(0)
+            .unwrap();
+        let Sources::Average(pair) = sample.sources.clone() else {
+            panic!()
+        };
+        let reject = |sources| {
+            let mut invalid = sample.clone();
+            invalid.sources = sources;
+            assert!(matches!(
+                Graph::from_native(&s, request, &frame, invalid, limits),
+                Err(DependencyError::Region {
+                    reason: Link::InputMismatch,
+                    ..
+                })
+            ));
+        };
+        reject(Sources::Single(pair[0].clone()));
+        reject(Sources::Average([pair[1].clone(), pair[0].clone()]));
+        reject(Sources::Average([pair[0].clone(), pair[0].clone()]));
+        let mut extra = pair.clone();
+        extra[1].reads.push(pair[1].reads[0]);
+        reject(Sources::Average(extra));
+        let mut wrong = pair.clone();
+        wrong[1].reference = pair[0].reference;
+        reject(Sources::Average(wrong));
+        let mut wrong = pair.clone();
+        let Operation::Av2CompoundTranslation { prediction, .. } = &mut wrong[1].operation else {
+            panic!()
+        };
+        prediction.interpolated = i32::MAX;
+        reject(Sources::Average(wrong));
+        let mut wrong = pair;
+        let Operation::Av2CompoundTranslation {
+            fractional_bits, ..
+        } = &mut wrong[1].operation
+        else {
+            panic!()
+        };
+        *fractional_bits = 0;
+        reject(Sources::Average(wrong));
+        let damaged = root.operations[1].record.0 as usize;
+        s.frames[damaged].is_corrupted = true;
+        assert!(matches!(
+            Graph::from_native(&s, request, &frame, sample, limits),
+            Err(DependencyError::Region {
+                reason: Link::Damaged,
+                ..
+            })
+        ));
+        let replay = |s: &AnalysisSession| {
+            trace_native(s, request, &frame, limits, native_samples, || false)
+        };
+        assert!(matches!(replay(&s), Err(DependencyError::Region { .. })));
+        s.frames[damaged].is_corrupted = false;
+        assert_eq!(replay(&s).unwrap().json().unwrap(), full.json().unwrap());
+
+        // The first probe has residuals. A later point still has two valid
+        // source pictures and must not inherit a neighbouring failure.
+        let batch = Request {
+            picture: PictureId(2),
+            positions: Positions::Coded(&[(0, 0), (32, 9), (64, 0)]),
+            ..request
+        };
+        let result = native_samples(&s, batch, &mut || false).unwrap();
+        assert!(matches!(result[0], Err(Link::Unverified)));
+        let good = result[1].as_ref().unwrap();
+        assert_eq!(good.value, 607);
+        assert!(matches!(good.sources, Sources::Average(_)));
+        assert!(matches!(result[2], Err(Link::OutsideCrop)));
+    }
+
+    #[test]
     fn integer_luma_batches_resolve_each_picture_in_one_record_and_preserve_failures() {
         let s = Inputs::from_bytes("overlay.ivf", OVERLAY.into(), None).unwrap();
         let picture = PictureId(5);
