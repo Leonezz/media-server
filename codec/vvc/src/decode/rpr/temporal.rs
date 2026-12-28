@@ -91,7 +91,7 @@ impl Sampler<'_> {
             let local = matches!(binding.target, VvcReferenceTarget::ShortTerm(_))
                 && !tools.affine_enabled_flag;
             if !tools.sbtmvp_enabled_flag
-                || merge.merge_subblock_idx != 0
+                || (merge.merge_subblock_idx != 0 && !tools.affine_enabled_flag)
                 || !(local || inter_layer_col)
             {
                 return Err(DecodeError::Unsupported(match scope {
@@ -102,7 +102,7 @@ impl Sampler<'_> {
                     Scope::Mixed => "mixed inter-layer subblock merge",
                 }));
             }
-            return subblock::prepare(walker, refs, info, t.input, scope).map(Some);
+            return subblock::prepare(walker, refs, info, t.input, scope, &self.affine).map(Some);
         }
         let projected = if info.inter.general_merge_flag {
             t.merge(walker, info, self.mmvd_fullpel)

@@ -29,6 +29,9 @@ use oxideav_h266::{
     slice_header::SliceType,
 };
 
+mod affine;
+pub(super) use affine::{Footprint, Merge};
+
 const SIDE: u32 = SBTMVP_SUBBLOCK_SIZE as u32;
 const PROJECTION: &str = "mixed SbTMVP motion projection";
 const NONUNIFORM: &str = "mixed SbTMVP nonuniform motion projection";
@@ -291,6 +294,7 @@ pub(super) fn prepare<'a, R: Copy>(
     info: &LeafCuInfo,
     i: TemporalMergeInputs<'a>,
     scope: Scope,
+    affine: &Footprint,
 ) -> Result<Projection<'a>> {
     let slots = slots(refs, i.current_poc)?;
     let centre = SbTmvpCenterLoc::derive(i.xcb, i.ycb, i.cb_w, i.cb_h, i.ctb_log2_size_y);
@@ -340,17 +344,24 @@ pub(super) fn prepare<'a, R: Copy>(
     // §8.5.5.2 (685). Only an available SbCol precedes every inherited
     // and constructed affine candidate. With affine enabled, index zero
     // alone does not identify SbCol or imply zero padding.
-    if central.is_none() && walker.sps().tool_flags.affine_enabled_flag {
-        return Err(DecodeError::Unsupported(
-            "unavailable SbCol with affine enabled",
-        ));
-    }
     let same = raw == shift && slots.iter().all(|slot| !slot.long_term);
     let native = if same {
         central
     } else {
         col.at(pos, raw, false)?
     };
+    if walker.sps().tool_flags.affine_enabled_flag
+        && (central.is_none() || info.inter.merge_data.merge_subblock_idx != 0)
+    {
+        let (view, merge) = affine::prepare(
+            walker,
+            refs,
+            info,
+            affine,
+            [central.is_some(), native.is_some()],
+        )?;
+        return Ok(Projection::Leaf(view, Expected::Affine(merge)));
+    }
     let mut fields = Vec::with_capacity((grid.num_sb_x * grid.num_sb_y) as usize);
     let mut changed = central.is_some() != native.is_some();
     let mut scaled = false;
@@ -476,9 +487,8 @@ impl Split<'_> {
 // The walker exposes no mutation of its motion field. Use two identical
 // control points solely for reconstruction, preserving the original
 // skip and subblock flags. This writes every 4×4 cell without changing
-// HMVP. The neighbour context ORs the affine and subblock flags. Affine
-// syntax is either disabled or limited to a verified first SbCol.
-// No later coded CU may select an inherited control point.
+// HMVP. The neighbour context ORs the affine and subblock flags.
+// Keep projected cells out of later inherited-candidate derivations.
 // For a single view §8.8.3.4 uses max(8, nCb / numSb) on both grids
 // with identical edges and the same length cap. With split views,
 // Capture uses the coded CU and TU edges for the entire filter pass.
@@ -594,7 +604,7 @@ mod tests {
     use super::*;
     use crate::{VvcLayerId, access::VvcReferenceScale, output::VvcReferenceBinding};
 
-    fn mixed() -> VvcSliceReferences<()> {
+    pub(super) fn mixed() -> VvcSliceReferences<()> {
         let st = VvcReferenceBinding {
             target: VvcReferenceTarget::ShortTerm(0),
             source: VvcReferenceSource::Picture { id: (), poc: 0 },
@@ -617,6 +627,37 @@ mod tests {
         VvcSliceReferences {
             lists: [vec![st, ilrp], vec![st, ilrp]],
             collocated: Some(st.source),
+        }
+    }
+
+    #[test]
+    fn native_affine_needs_only_unscaled_ilrps_in_both_active_lists() {
+        use super::super::native_ilrp_affine;
+        use crate::VvcChromaFormat::{Monochrome, Yuv420, Yuv422, Yuv444};
+        let eligible = |refs: &VvcSliceReferences<()>| native_ilrp_affine(Yuv420 as u8, refs);
+        let mut refs = mixed();
+        let ilrp = refs.lists[1][1];
+        assert!(!eligible(&refs));
+        refs.collocated = Some(ilrp.source);
+        refs.lists = [vec![ilrp; 2], vec![ilrp; 2]];
+        assert!(eligible(&refs));
+        for other in [Monochrome, Yuv422, Yuv444] {
+            assert!(!native_ilrp_affine(other as u8, &refs));
+        }
+        for list in 0..2 {
+            // Even a unit ratio with displaced windows activates RPR.
+            for ratio in [1 << 14, 1 << 13] {
+                let mut scaled = refs.clone();
+                let scale = scaled.lists[list][1].scale.as_mut().unwrap();
+                scale.x = ratio;
+                scale.constraints_active = true;
+                scale.translation = (ratio == 1 << 14).then_some([4, 0]);
+                assert!(!eligible(&scaled));
+                scaled.lists[list][1].scale = None;
+                assert!(!eligible(&scaled));
+                scaled.lists[list][1].active = false;
+                assert!(eligible(&scaled));
+            }
         }
     }
 

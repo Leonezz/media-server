@@ -12,6 +12,10 @@ const CHAIN_MULTI: &[u8] = include_bytes!("../../../../codec/vvc/tests/vtm-ilrp-
 const CHAIN_COL: &[u8] = include_bytes!("../../../../codec/vvc/tests/vtm-ilrp-chain-col.vvc");
 const CHAIN_SBCOL: &[u8] = include_bytes!("../../../../codec/vvc/tests/vtm-ilrp-chain-sbcol.vvc");
 const CHAIN_AFFINE: &[u8] = include_bytes!("../../../../codec/vvc/tests/vtm-ilrp-chain-affine.vvc");
+const AFFINE_SHIFT: &[u8] =
+    include_bytes!("../../../../codec/vvc/tests/vtm-ilrp-chain-affine-shift.vvc");
+const AFFINE_LATER: &[u8] =
+    include_bytes!("../../../../codec/vvc/tests/vtm-ilrp-chain-affine-later.vvc");
 const CHAIN_TMVP: &[u8] = include_bytes!("../../../../codec/vvc/tests/vtm-ilrp-chain-tmvp.vvc");
 const CHAIN_LISTS: &[u8] = include_bytes!("../../../../codec/vvc/tests/vtm-ilrp-chain-lists.vvc");
 const SCALED_ILRP: &[u8] = include_bytes!("../../../../codec/vvc/tests/vtm-scaled-ilrp.vvc");
@@ -701,13 +705,15 @@ fn a_dependent_colpic_keeps_the_real_list_order_and_a_candidate_until_cu_decode(
         CHAIN_COL,
         CHAIN_SBCOL,
         CHAIN_AFFINE,
+        AFFINE_SHIFT,
+        AFFINE_LATER,
         CHAIN_TMVP,
         CHAIN_LISTS,
     ] {
         let session = raw(with_eob(data));
         let caps = session.track_capabilities(session.tracks[0].id).unwrap();
         // Two ILRPs in one picture are known at indexing time. Telling
-        // the first SbCol from the first affine candidate needs a CU walk.
+        // an available SbCol from a spatial affine candidate needs a CU walk.
         let candidate = data != CHAIN_MULTI;
         assert!(caps.indexed && caps.syntax_inspectable);
         assert_eq!(caps.preview_compatible, candidate);

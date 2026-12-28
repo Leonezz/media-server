@@ -33,8 +33,8 @@ impl SubblockEdges {
         let [sh] = au.slices() else {
             return Self::Native(DecodeError::Unsupported(FILTER));
         };
-        // With affine enabled, only the inter-layer ColPic path proves
-        // that every selected subblock merge is the first available SbCol.
+        // With affine enabled, only the inter-layer ColPic path checks
+        // the selected SbCol or spatial affine grid before filtering.
         let inter_layer_col = || {
             let ph = au.picture_header();
             let (list, index) = sh.collocated_reference(ph)?;
@@ -138,8 +138,8 @@ fn coded_leaf(
     let mut leaf =
         uniform::coded_leaf(walker, cu, tus, sampler)?.ok_or(DecodeError::Unsupported(FILTER))?;
     if merge.merge_subblock_flag {
-        // §8.8.3.4 uses the 8-sample grid for both SbCol and affine
-        // zero padding. At width/height 8 the two numSb > 1 tests
+        // §8.8.3.4 uses the 8-sample edge grid for SbCol and affine,
+        // including zero padding. At size 8 the two numSb > 1 tests
         // differ, but a TB that short already limits the filter to
         // three taps before the five-tap cap (1229, 1240).
         let side = SBTMVP_SUBBLOCK_SIZE as u32;

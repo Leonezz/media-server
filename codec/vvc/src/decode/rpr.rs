@@ -33,9 +33,25 @@ mod temporal;
 
 type Result<T> = std::result::Result<T, DecodeError>;
 
+// §8.5.5.9. Layered preflight bound the actual direct PU for each
+// slot. The walker has one PROF switch for the whole slice. Preserve
+// the PH for this 4:2:0 B path only when every active slot is native.
+pub(super) fn native_ilrp_affine<R>(chroma_idc: u8, refs: &VvcSliceReferences<R>) -> bool {
+    chroma_idc == VvcChromaFormat::Yuv420 as u8
+        && matches!(refs.collocated, Some(VvcReferenceSource::Picture { .. }))
+        && refs.lists.iter().all(|list| {
+            list.first().is_some_and(|r| r.active)
+                && list.iter().filter(|r| r.active).all(|r| {
+                    matches!(r.target, VvcReferenceTarget::InterLayer { .. })
+                        && r.scale.is_some_and(|s| !s.constraints_active)
+                })
+        })
+}
+
 pub(in crate::decode) enum Expected {
     Translation(MvField),
     Subblocks(subblock::Grid),
+    Affine(subblock::Merge),
     Geometric(temporal::Geometric),
 }
 
@@ -74,6 +90,7 @@ pub(super) struct Sampler<'a> {
     size: u32,
     cols: u32,
     origins: Vec<Option<[u32; 2]>>,
+    affine: subblock::Footprint,
 }
 
 impl<'a> Sampler<'a> {
@@ -136,6 +153,7 @@ impl<'a> Sampler<'a> {
             size,
             cols,
             origins: vec![None; (rows * cols) as usize],
+            affine: subblock::Footprint::default(),
         })
     }
 
@@ -275,11 +293,19 @@ impl<'a> Sampler<'a> {
         }
         let expected = match expected {
             Some(Expected::Geometric(geometry)) => return geometry.verify(walker, info),
+            Some(Expected::Affine(merge)) => {
+                merge.verify(walker, rect)?;
+                self.affine.record(walker.motion_field(), rect);
+                return Ok(());
+            }
             Some(Expected::Subblocks(grid)) => {
                 grid.verify(walker.motion_field(), &walker.hmvp_table().entries, rect)?;
                 let Some(filter) = grid.prediction else {
                     return Ok(());
                 };
+                if walker.sps().tool_flags.affine_enabled_flag {
+                    self.affine.record(walker.motion_field(), rect);
+                }
                 return self.reconstruct_samples(
                     walker,
                     info,

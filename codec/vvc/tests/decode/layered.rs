@@ -24,6 +24,10 @@ const CHAIN_COL: &[u8] = include_bytes!("../vtm-ilrp-chain-col.vvc");
 // 9/16. QP 27 uses a vertical shear and allows affine and SbTMVP.
 const CHAIN_SBCOL: &[u8] = include_bytes!("../vtm-ilrp-chain-sbcol.vvc");
 const CHAIN_AFFINE: &[u8] = include_bytes!("../vtm-ilrp-chain-affine.vvc");
+// Same shear at QP 24 uses subblock index 1. At QP 31 a slightly
+// smaller shear selects index 2, after SbCol and a spatial candidate.
+const AFFINE_SHIFT: &[u8] = include_bytes!("../vtm-ilrp-chain-affine-shift.vvc");
+const AFFINE_LATER: &[u8] = include_bytes!("../vtm-ilrp-chain-affine-later.vvc");
 const CHAIN_LOWER: [&str; 2] = [
     "0db981f9b4189d89761da697204be77b29a4fc85cb9936e9f6c7c9ecf83ee25b",
     "f6960ad7f48ae23fb5c7e88ef29d61137f7180043f2c5c4c4467efdbba434e04",
@@ -644,7 +648,15 @@ fn a_dependent_ilrp_reads_the_middle_picture_in_this_au_on_both_lists() {
 
 #[test]
 fn dependent_colpic_uses_the_signalled_slot_and_both_direct_layer_bindings() {
-    for data in [CHAIN_TMVP, CHAIN_LISTS, CHAIN_COL, CHAIN_SBCOL] {
+    for data in [
+        CHAIN_TMVP,
+        CHAIN_LISTS,
+        CHAIN_COL,
+        CHAIN_SBCOL,
+        CHAIN_AFFINE,
+        AFFINE_SHIFT,
+        AFFINE_LATER,
+    ] {
         let aus = projected(data);
         let mut order = VvcLayeredOutputOrder::default();
         let mut support = LayeredDecodeSupport::default();
@@ -664,7 +676,7 @@ fn dependent_colpic_uses_the_signalled_slot_and_both_direct_layer_bindings() {
                 refs.collocated.unwrap().id(),
                 Some(if local { ids[2] - 3 } else { ids[1] })
             );
-            let all_ilrp = data == CHAIN_COL || data == CHAIN_SBCOL;
+            let all_ilrp = data != CHAIN_TMVP && data != CHAIN_LISTS;
             assert_eq!(
                 middle.lists[0][usize::from(!all_ilrp && i > 0)].source.id(),
                 Some(ids[0])
@@ -756,6 +768,22 @@ fn dependent_temporal_motion_matches_vtm_with_or_without_the_collocated_map() {
             ],
             "6f4bbad31b89e00b727a40aa75bde405e2c8e2284a8c7d8be327d4ad381cebab",
         ),
+        (
+            CHAIN_AFFINE,
+            [
+                "4e30a3ea44cb045f2c22d7a94c5fb073a9cdc21fe6e966b96fe41d708163f67b",
+                "d9a51448098b82b5cee7a7e1ebae8e029d879cc86234360cfc701c655524ed19",
+            ],
+            "a7dc69f308a4e84d001f17f90f81cf14657f93f317b205da0b755e1b99ddf64e",
+        ),
+        (
+            AFFINE_SHIFT,
+            [
+                "dd178ba3ceebdf780427a0fb3fcec4ab43ca0cdf08d4ce6361c662cced167131",
+                "391f7c9cb5d7750cbbb28447c25ad780f766b01c9dfd43a0d8ffdf45b13170b3",
+            ],
+            "5907a640feb84517ca20120b858f3d4b9883f90f590c2a3af8d6368be49ad94f",
+        ),
     ] {
         let aus = projected(data);
         let no_hash = without_suffix_sei(data);
@@ -795,6 +823,15 @@ fn dependent_temporal_motion_matches_vtm_with_or_without_the_collocated_map() {
                 } else if data == CHAIN_SBCOL {
                     let pair = [[736, 758], [746, 729], [728, 566]][i];
                     assert_eq!(upper.rows(0).nth(32).unwrap()[39..=40], pair);
+                } else if i == 0 && data == CHAIN_AFFINE {
+                    // D_REC_CB_LUMA after inverse LMCS → D_REC_CB_LUMA_LF.
+                    // The affine CU's right edge changes 534/537 to 532/539.
+                    assert_eq!(upper.rows(0).nth(33).unwrap()[51..=52], [532, 539]);
+                    assert_eq!(upper.rows(0).nth(32).unwrap()[44], 359);
+                } else if i == 0 && data == AFFINE_SHIFT {
+                    // Its top edge at x = 8 changes 230/228 to 227/229.
+                    assert_eq!(upper.rows(0).nth(47).unwrap()[8], 227);
+                    assert_eq!(upper.rows(0).nth(48).unwrap()[8], 229);
                 }
                 if i < first_map {
                     assert_eq!(upper.block_map(), Err(BlockMapError::Disabled));
@@ -813,6 +850,8 @@ fn dependent_temporal_motion_matches_vtm_with_or_without_the_collocated_map() {
                     };
                     if data == CHAIN_COL || data == CHAIN_SBCOL {
                         check_sbcol(top, i, data == CHAIN_SBCOL);
+                    } else if data == CHAIN_AFFINE || data == AFFINE_SHIFT {
+                        check_affine(middle, top, i, data == AFFINE_SHIFT);
                     } else if i == 0 {
                         // VTM D_BLOCK_STATISTICS_ALL. At (12,0) the bottom-right
                         // candidate is intra. The centre's L0[0] supplies both
@@ -930,13 +969,152 @@ fn check_sbcol(top: &BlockMap, i: usize, fine: bool) {
     }
 }
 
+// VTM D_BLOCK_STATISTICS_ALL. Both slots on the upper layer name the
+// same direct ILRP. Only the first QP 27 CU uses both slots for SbCol.
+fn check_affine(middle: &BlockMap, top: &BlockMap, i: usize, shifted: bool) {
+    let vector = |dx_16, dy_16| {
+        Some(Translation {
+            ref_idx: 0,
+            reference: VvcReferenceSource::Picture {
+                id: (),
+                poc: i as i32,
+            },
+            dx_16,
+            dy_16,
+        })
+    };
+    let (x, y, height, left, right, next, later) = if shifted {
+        (8, 48, 16, -88, -72, (16, 48, -64), [-80, -64])
+    } else {
+        (44, 32, 8, 30, 42, (44, 40, 24), [48, 32])
+    };
+    let uni = |dy| InterMotion::Translational([vector(0, dy), None]);
+    if i != 0 {
+        assert_eq!(top.at(x, y).unwrap().motion, uni(later[i - 1]));
+        return;
+    }
+    let both = [vector(16, 0); 2];
+    if shifted {
+        // SbCol consumes index 0. The bottom right lies outside the
+        // picture, so only the spatial control points feed Const1.
+        assert_eq!(
+            middle.at(8, 48).unwrap().motion,
+            InterMotion::Translational(both)
+        );
+    } else {
+        for pos in [(48, 32), (48, 40)] {
+            assert_eq!(
+                middle.at(pos.0, pos.1).unwrap().motion,
+                InterMotion::NotInter
+            );
+        }
+        for y in (32..64).step_by(4) {
+            for x in [32, 36] {
+                assert_eq!(top.subblock_at(x, y), Some(both));
+            }
+        }
+    }
+    let cu = top.at(x, y).unwrap();
+    assert!(cu.skip && cu.merge);
+    assert_eq!(cu.motion, InterMotion::Subblock);
+    assert_eq!(
+        (cu.rect.x, cu.rect.y, cu.rect.width, cu.rect.height),
+        (x, y, 8, height)
+    );
+    for row in (y..y + height).step_by(4) {
+        for (col, dy) in [(x, left), (x + 4, right)] {
+            assert_eq!(top.subblock_at(col, row), Some([vector(0, dy), None]));
+        }
+    }
+    let following = top.at(next.0, next.1).unwrap();
+    assert!(following.merge);
+    assert_eq!(following.motion, uni(next.2));
+}
+
 #[test]
-fn multiple_ilrps_and_affine_instead_of_sbcol_discard_the_entire_au() {
+fn explicit_prof_disable_keeps_the_same_affine_grid_and_changes_luma() {
+    use codec_vvc::{
+        VvcNaluHeader,
+        access::{VvcSliceContext, VvcSliceHeader},
+    };
+    use wire_codec::WireInspectWith;
+    let original = projected(CHAIN_AFFINE);
+    let upper = original[0].pictures().nth(2).unwrap();
+    assert_eq!(upper.picture_header().ph_prof_disabled_flag, Some(false));
+    let stream = VvcAnnexB::decode_exact(Bytes::from_static(CHAIN_AFFINE)).unwrap();
+    let nal = stream
+        .units()
+        .iter()
+        .find(|u| {
+            let h = u.nal.header();
+            h.nuh_layer_id.get() == 3 && h.nal_unit_type.is_vcl()
+        })
+        .unwrap();
+    // VTM D_HEADER, POC 0. This embedded PH signals ph_prof_disabled_flag
+    // at RBSP bit 25. Remove the original DPH before decoding the variant.
+    let report = VvcSliceHeader::inspect_bytes_with(
+        nal.nal.payload().clone(),
+        VvcSliceContext {
+            config: upper.config(),
+            kind: nal.nal.header().nal_unit_type,
+            temporal_id: nal.nal.header().temporal_id(),
+            picture_header: None,
+        },
+    );
+    assert_eq!(report.parsed.unwrap(), upper.slices()[0]);
+    let span = report
+        .tree
+        .find_by_path("ebsp.rbsp.picture_header_rbsp.ph_prof_disabled_flag")
+        .unwrap()
+        .span;
+    let bit = span.start.to_wire_bits() as usize;
+    assert_eq!(bit..span.end.to_wire_bits() as usize, 25..26);
+    let mut bytes = CHAIN_AFFINE.to_vec();
+    bytes[nal.nal_range.start + VvcNaluHeader::LEN + bit / 8] |= 0x80 >> (bit % 8);
+    let aus = without_suffix_sei(&bytes);
+    assert_eq!(
+        aus[0]
+            .pictures()
+            .nth(2)
+            .unwrap()
+            .picture_header()
+            .ph_prof_disabled_flag,
+        Some(true)
+    );
+    let mut decoder = LayeredDecoder::with_block_maps(1 << 20);
+    let mut hash = Sha256::new();
+    for (i, au) in aus.iter().enumerate() {
+        let pics = decoder.decode(au).unwrap();
+        let upper = pics[2].as_ref().unwrap();
+        assert!(upper.hash_checks().next().is_none());
+        if i == 0 {
+            assert_eq!(upper.rows(0).nth(32).unwrap()[44], 360);
+        }
+        check_affine(
+            pics[1].as_ref().unwrap().block_map().unwrap(),
+            upper.block_map().unwrap(),
+            i,
+            false,
+        );
+        hash_samples(&mut hash, upper);
+    }
+    // Independent DecoderApp -p 2 run with the same PH bit set.
+    assert_eq!(
+        format!("{:x}", hash.finalize()),
+        "67f141a35e9a5366dd9cc5e3083cf359722f3f47ca4008c6b4712c94c5433008"
+    );
+}
+
+#[test]
+fn multiple_ilrps_and_unverified_affine_candidates_discard_the_entire_au() {
     let good = projected(CHAIN);
     let mut decoder = LayeredDecoder::with_block_maps(1 << 20);
     for (data, reason) in [
         (CHAIN_MULTI, "multiple inter-layer reference pictures"),
-        (CHAIN_AFFINE, "unavailable SbCol with affine enabled"),
+        (
+            AFFINE_LATER,
+            "inter-layer affine merge outside the first spatial candidate",
+        ),
     ] {
         let bad = projected(data);
         let mut order = VvcLayeredOutputOrder::default();
@@ -953,9 +1131,8 @@ fn multiple_ilrps_and_affine_instead_of_sbcol_discard_the_entire_au() {
                 );
             }
         } else {
-            // VTM POC 0. (32,32) and (44,32) both use index 0. Only
-            // the former is SbCol. The latter is six-parameter affine
-            // with L0 vertical motion 30/16 and 42/16 in adjacent cells.
+            // QP 31, VTM POC 0. (28,0) 8×64 selects index 2 with
+            // two zero vectors. Never substitute SbCol or Const1.
             LayeredDecodeSupport::default()
                 .advance(&bad[0], &batches)
                 .unwrap();

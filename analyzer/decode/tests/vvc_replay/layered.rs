@@ -13,6 +13,10 @@ const CHAIN_MULTI: &[u8] = include_bytes!("../../../../codec/vvc/tests/vtm-ilrp-
 const CHAIN_COL: &[u8] = include_bytes!("../../../../codec/vvc/tests/vtm-ilrp-chain-col.vvc");
 const CHAIN_SBCOL: &[u8] = include_bytes!("../../../../codec/vvc/tests/vtm-ilrp-chain-sbcol.vvc");
 const CHAIN_AFFINE: &[u8] = include_bytes!("../../../../codec/vvc/tests/vtm-ilrp-chain-affine.vvc");
+const AFFINE_SHIFT: &[u8] =
+    include_bytes!("../../../../codec/vvc/tests/vtm-ilrp-chain-affine-shift.vvc");
+const AFFINE_LATER: &[u8] =
+    include_bytes!("../../../../codec/vvc/tests/vtm-ilrp-chain-affine-later.vvc");
 const CHAIN_TMVP: &[u8] = include_bytes!("../../../../codec/vvc/tests/vtm-ilrp-chain-tmvp.vvc");
 const CHAIN_LISTS: &[u8] = include_bytes!("../../../../codec/vvc/tests/vtm-ilrp-chain-lists.vvc");
 const SCALED_ILRP: &[u8] = include_bytes!("../../../../codec/vvc/tests/vtm-scaled-ilrp.vvc");
@@ -167,7 +171,15 @@ fn each_output_is_selectable_in_the_middle_of_an_au_or_at_its_delayed_display() 
 
 #[test]
 fn a_chain_replays_both_outputs_with_their_own_motion_sources() {
-    for data in [CHAIN, CHAIN_TMVP, CHAIN_LISTS, CHAIN_COL, CHAIN_SBCOL] {
+    for data in [
+        CHAIN,
+        CHAIN_TMVP,
+        CHAIN_LISTS,
+        CHAIN_COL,
+        CHAIN_SBCOL,
+        CHAIN_AFFINE,
+        AFFINE_SHIFT,
+    ] {
         replay_chain(data);
     }
 }
@@ -200,6 +212,7 @@ fn replay_chain(data: &[u8]) {
             }
         };
         let units = map.coding_units().unwrap();
+        let mut affine_cells = 0;
         for cu in units.visible() {
             assert_eq!(cu.unit_id, SubUnitId(frames[i].coded.start as u32));
             match cu.motion {
@@ -210,7 +223,25 @@ fn replay_chain(data: &[u8]) {
                         for x in (r.x..r.x + r.width).step_by(4) {
                             let cell = units.subblock_at(x, y).unwrap();
                             assert_eq!(cell.unit_id, cu.unit_id);
-                            assert!(cell.vectors.iter().all(Option::is_some));
+                            let vertical = match (data, i, r.x, r.y) {
+                                (CHAIN_AFFINE, 2, 44, 32) => Some([30, 42]),
+                                (AFFINE_SHIFT, 2, 8, 48) => Some([-88, -72]),
+                                _ => None,
+                            };
+                            if let Some(dy) = vertical {
+                                assert!(cu.skip && cu.merge);
+                                let vector = SpatialTranslation {
+                                    source: ReferenceSource::Coded(frames[1].record),
+                                    poc: 0,
+                                    slot: 0,
+                                    dx_16: 0,
+                                    dy_16: dy[((x - r.x) / 4) as usize],
+                                };
+                                assert_eq!(cell.vectors, [Some(vector), None]);
+                                affine_cells += 1;
+                            } else {
+                                assert!(cell.vectors.iter().all(Option::is_some));
+                            }
                             check(cell.vectors);
                         }
                     }
@@ -219,6 +250,14 @@ fn replay_chain(data: &[u8]) {
             }
         }
         assert!(vectors > 0);
+        assert_eq!(
+            affine_cells,
+            match (data, i) {
+                (CHAIN_AFFINE, 2) => 4,
+                (AFFINE_SHIFT, 2) => 8,
+                _ => 0,
+            }
+        );
         if data == CHAIN_SBCOL && i % 3 == 2 {
             for (x, y, dx) in [(48, 32, -5), (32, 48, 9)] {
                 let cell = units.subblock_at(x, y).unwrap();
@@ -288,7 +327,7 @@ fn a_rejected_top_layer_or_a_damaged_middle_layer_cannot_publish_a_partial_chain
     let mut cursor = playback().video();
     let first = ready(&mut cursor, &baseline, 1);
     let last = ready(&mut cursor, &baseline, 8);
-    for bad in [CHAIN_AFFINE, CHAIN_MULTI] {
+    for bad in [AFFINE_LATER, CHAIN_MULTI] {
         let session = open("limits.vvc", ended(&[bad, CHAIN].concat()));
         let frames = assemblies(&session).unwrap().frames();
         for i in [1, 2, 8] {
@@ -296,7 +335,7 @@ fn a_rejected_top_layer_or_a_damaged_middle_layer_cannot_publish_a_partial_chain
             else {
                 panic!("leaked a partial output at PU {i}")
             };
-            if bad == CHAIN_AFFINE {
+            if bad == AFFINE_LATER {
                 assert_eq!(missing_prereq.frame_id(), frames[2].record);
                 assert_eq!(missing_prereq.stage(), "picture.decode");
                 assert!(matches!(
@@ -304,12 +343,12 @@ fn a_rejected_top_layer_or_a_damaged_middle_layer_cannot_publish_a_partial_chain
                         &missing_prereq
                     ),
                     Some(codec_vvc::decode::DecodeError::Unsupported(
-                        "unavailable SbCol with affine enabled"
+                        "inter-layer affine merge outside the first spatial candidate"
                     ))
                 ));
             }
         }
-        if bad == CHAIN_AFFINE {
+        if bad == AFFINE_LATER {
             // The first delayed display targets the middle layer and
             // is triggered by a later AU. The failed PU remains the cause.
             let graph = session.presentation();

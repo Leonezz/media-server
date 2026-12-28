@@ -369,7 +369,17 @@ impl Recovery {
                 // same picture, preflight already required them to be off.
                 walker.set_ph_dmvr_disabled(true);
                 walker.set_ph_bdof_disabled(true);
-                walker.set_ph_prof_disabled(true);
+                // PerSample also verifies native motion in a dependent
+                // layer. Keep the signalled PROF state in that case.
+                if inter_layer.is_none()
+                    || !shifts.is_empty()
+                    || !super::rpr::native_ilrp_affine(
+                        sps.sps_chroma_format_idc,
+                        &batch.references[slice_index(step)],
+                    )
+                {
+                    walker.set_ph_prof_disabled(true);
+                }
                 set_ref_wraparound(0);
             }
             Ok(walker)
