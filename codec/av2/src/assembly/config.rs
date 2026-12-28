@@ -421,6 +421,9 @@ pub(super) struct Layer {
     leading: Option<Box<Leading>>,
     active: Option<Parameter>,
     seen_layers: u8,
+    // Before activation keep each new M or higher T at its first
+    // occurrence. At most seven M and three T increases are possible.
+    prefix_layers: Vec<(Av2ObuHeader, usize)>,
 }
 
 /// Leading-only declarations must not become dependencies of regular frames
@@ -579,6 +582,7 @@ impl Parameters {
                     .chain(layer.metadata.parameters())
                     .chain(layer.leading.iter().flat_map(|l| l.metadata.parameters()))
                     .map(|header| header.offset)
+                    .chain(layer.prefix_layers.iter().map(|&(_, offset)| offset))
             })
             .chain(self.operating_points.offsets())
             .chain(self.routing.offsets())
@@ -609,7 +613,18 @@ impl Parameters {
                 continue;
             }
             let layer = result.external.entry(h.xlayer_id()).or_default();
-            layer.observe(h).map_err(|e| e.at(record.offset))?;
+            // An external bank is not a TU prefix (§7.3.8.1). Unused
+            // MFH, QM and film-grain slots can target other layers.
+            // Validate their dependencies when referenced. SH and direct
+            // CI instead bind to the layer at sequence activation.
+            if matches!(
+                h.obu_type,
+                Av2ObuType::SequenceHeader | Av2ObuType::ContentInterpretation
+            ) {
+                layer
+                    .observe(h, record.offset)
+                    .map_err(|e| e.at(record.offset))?;
+            }
             match h.obu_type {
                 Av2ObuType::SequenceHeader => layer.define_sequence(record, Origin::External)?,
                 Av2ObuType::MultiFrameHeader => layer.define_multi(record, Origin::External)?,
@@ -906,6 +921,7 @@ impl Parameters {
             available.matrices = std::mem::take(&mut layer.matrices);
             available.active = layer.active.take();
             available.seen_layers |= layer.seen_layers;
+            available.prefix_layers = std::mem::take(&mut layer.prefix_layers);
             // §7.3.8.11 resets CI on CLK and OLK, not a switch frame.
             if kind == Av2ObuType::RasFrame {
                 // A matching in-band repetition cannot make a declaration
@@ -1120,16 +1136,14 @@ impl Layer {
         }
         let seq = sequence.obu.sequence_syntax().expect("sequence OBU");
         let header = record.obu.header();
-        // External CI need not follow the sequence in the supplied bank.
-        // Check against the actual activated header, preserving its CI offset.
-        if self.active.is_none()
-            && let Some(ci) = self
-                .content
-                .direct
-                .values()
-                .find(|ci| !seq.prefix.contains_layer(ci.obu.header()))
-        {
-            return Err(Problem::LayerDependency.at(ci.offset));
+        // §§6.2.2, 6.4.1. Both external and in-band OBUs can precede
+        // the selected header. Its own M0 always consumes one layer.
+        let mut seen = 1;
+        for (h, offset) in std::mem::take(&mut self.prefix_layers) {
+            seen |= 1 << h.mlayer_id();
+            if !Self::layers_allowed(&seq.prefix, h, seen) {
+                return Err(Problem::LayerDependency.at(offset));
+            }
         }
         if !Self::layers_allowed(&seq.prefix, header, self.seen_layers)
             || multi_frame
@@ -1169,13 +1183,21 @@ impl Layer {
 
     /// §6.4.1 counts every OBU, including trailing padding. Before activation
     /// the first frame will check this set against the sequence it selects.
-    pub(super) fn observe(&mut self, header: Av2ObuHeader) -> Result<(), Problem> {
+    pub(super) fn observe(&mut self, header: Av2ObuHeader, offset: usize) -> Result<(), Problem> {
         let seen = self.seen_layers | (1 << header.mlayer_id());
         if let Some(active) = &self.active {
             let seq = active.obu.sequence_header().expect("active sequence");
             if !Self::layers_allowed(seq, header, seen) {
                 return Err(Problem::LayerDependency);
             }
+        } else if (header.mlayer_id() != 0 && seen != self.seen_layers)
+            || (header.tlayer_id() != 0
+                && self
+                    .prefix_layers
+                    .iter()
+                    .all(|(h, _)| h.tlayer_id() < header.tlayer_id()))
+        {
+            self.prefix_layers.push((header, offset));
         }
         self.seen_layers = seen;
         Ok(())

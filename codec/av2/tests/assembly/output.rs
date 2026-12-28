@@ -1003,6 +1003,45 @@ fn svt_tiles_across_three_embedded_layers_use_the_last_m_as_the_successor_bounda
 }
 
 #[test]
+fn prefix_limits_use_the_activated_sequence_and_report_the_original_obu() {
+    let two = svt_embedded_sequence(false, 2);
+    let key = svt_embedded_key(0);
+    let header = two.sequence_header().unwrap();
+    let pad = |t, m| {
+        let header = Av2ObuHeader::try_new(Kind::Padding, t, Some((m, 0))).unwrap();
+        Av2Obu::try_new(header, Bytes::new()).unwrap()
+    };
+    let mut assembler = Av2TemporalAssembler::default();
+    for invalid in [
+        pad(0, header.max_mlayer_id + 1),
+        pad(header.max_tlayer_id + 1, 0),
+    ] {
+        // M0 and one other layer fit the count. Only the selected ID
+        // limits make the earlier padding illegal.
+        let start = td().encoded_len() + two.encoded_len();
+        let error = assemble(
+            &mut assembler,
+            vec![td(), two.clone(), invalid, pad(0, 0), key.clone()],
+        )
+        .unwrap_err();
+        assert_eq!(error.assembly_offset(), Some(start));
+        assert!(matches!(
+            error,
+            Av2CodecError::Assembly {
+                problem: Problem::LayerDependency,
+                ..
+            }
+        ));
+        // Failed selection must not add a layer to the next CVS.
+        assemble(
+            &mut assembler,
+            vec![td(), two.clone(), pad(0, header.max_mlayer_id), key.clone()],
+        )
+        .unwrap();
+    }
+}
+
+#[test]
 fn every_obu_counts_toward_the_active_embedded_layer_limit() {
     let mut a = Av2TemporalAssembler::default();
     let one = svt_embedded_sequence(false, 1);

@@ -616,6 +616,16 @@ fn planes_and_layer_ids_are_checked_only_when_the_level_is_selected() {
         Problem::QuantizationMatrixPlanes(0),
     );
     let update = at_layer(obu(COLOR), 1, 0, 0);
+    // A dormant external level isn't an OBU in the coded sequence.
+    // An in-band QM and its frame must first agree on T and M.
+    rejected(
+        a.assemble_external_unit(0, vec![sequence(), update.clone(), key(2)]),
+        sequence().encoded_len() + update.encoded_len(),
+        Problem::ObuOrder,
+    );
+    a.install_external_parameters(0, &[sequence(), at_layer(obu(COLOR), 0, 1, 0)])
+        .unwrap();
+    let _ = a.assemble_external_unit(90, vec![key(2)]).unwrap();
     a.install_external_parameters(0, &[sequence(), update])
         .unwrap();
     let _ = a.assemble_external_unit(100, vec![key(2)]).unwrap();

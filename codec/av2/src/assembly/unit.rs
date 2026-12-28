@@ -536,7 +536,7 @@ impl Unit {
         let err = |problem: Problem| problem.at(record.offset);
         let global = x == GLOBAL_XLAYER_ID;
         if !global {
-            parameters.layer(x).observe(h).map_err(err)?;
+            parameters.layer(x).observe(h, record.offset).map_err(err)?;
         }
         if matches!(kind, Kind::Reserved(_)) || (global && kind == Kind::Padding) {
             return Ok(());
