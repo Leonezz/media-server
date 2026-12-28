@@ -19,8 +19,7 @@ use super::{
 use crate::{
     access::CodedPicture,
     decode::{
-        CHROMA_EDGE, DecodeError, MAX_LUMA_SAMPLES, RowSyntax, backend, check_rows, chroma_bdpcm,
-        deblocking, large_intra_tree, may_need_chroma_proof,
+        DecodeError, RowSyntax, backend, check_rows, deblocking, large_intra_tree,
         recovery::{Rows, decode_ctu},
         requires_inter_mts_check,
         rpr::{ColumnScale, Projection, Sampler, TransformUnit, max_tb_size},
@@ -29,18 +28,17 @@ use crate::{
     output::{VvcReferenceSource, VvcSliceReferences},
 };
 
-// §§7.3.11.9 and 8.4.5.1 (245)–(250). Dispatch in syntax order so
-// every TB, including a separate chroma-tree TB, has the original CU's
-// LMCS scale and its own deblocking record. Keep the CU intact for
-// motion, edge validation and block evidence.
+// §§7.3.11.9 and 8.4.5.1 (245)–(250). Only isolated columns with
+// externally derived LMCS bins need to rebind the scale per TB.
+// Otherwise the walker owns the full CU, including its IBC buffer
+// update and both component trees' deblocking records.
 fn intra_tiles(
     walker: &mut CtuWalker<'_, '_>,
     cu: &CtuCu,
     info: &LeafCuInfo,
     residual: &LeafCuResidual,
     frame: &mut PictureBuffer,
-    mut deblocking: Option<&mut ChromaDeblocking>,
-    mut scale: Option<&mut ColumnScale<'_>>,
+    scale: Option<&mut ColumnScale<'_>>,
 ) -> std::result::Result<(), DecodeError> {
     let global_dual = walker.slice_header().sh_slice_type == SliceType::I
         && walker
@@ -54,7 +52,7 @@ fn intra_tiles(
         || info.mts_idx != 0
         || info.transform_skip_luma
         || info.intra_bdpcm_luma
-        || (info.intra_bdpcm_chroma && info.tree != TreeType::DualTreeChroma)
+        || (info.intra_bdpcm_chroma && info.tree == TreeType::DualTreeLuma)
     {
         return Err(DecodeError::Unsupported("intra transform tree"));
     }
@@ -65,6 +63,11 @@ fn intra_tiles(
         height: cu.cu.h,
     };
     let units = TransformUnit::layout(rect, max_tb_size(walker), info, residual)?;
+    let Some(scale) = scale else {
+        return walker
+            .reconstruct_leaf_cu(cu, info, residual, frame)
+            .map_err(backend);
+    };
     let mut levels = LeafCuResidual::default();
     for (unit, tu) in units.zip(&residual.inter_tus) {
         let mut local = *cu;
@@ -90,14 +93,7 @@ fn intra_tiles(
         levels.luma_levels.clone_from(&tu.luma_levels);
         levels.cb_levels.clone_from(&tu.cb_levels);
         levels.cr_levels.clone_from(&tu.cr_levels);
-        // The filter sees a separate luma rectangle per dispatch, even
-        // when another CU in this picture uses chroma BDPCM.
-        if let Some(filter) = &mut deblocking {
-            filter.record(dispatch.tree, dispatch.intra_bdpcm_chroma)?;
-        }
-        if let Some(scale) = &mut scale {
-            scale.bind(walker, &dispatch)?;
-        }
+        scale.bind(walker, &dispatch)?;
         walker
             .reconstruct_leaf_cu(&local, &dispatch, &levels, frame)
             .map_err(backend)?;
@@ -169,62 +165,6 @@ fn check_traversal<T>(
 /// The pinned OxideAV decoder matches luma rectangles against separate chroma
 /// records with a linear search. Bound the extra work from component
 /// dispatch to four probes per sample of a maximum-size picture.
-#[derive(Default)]
-struct ChromaDeblocking {
-    luma: u64,
-    separate: u64,
-}
-
-impl ChromaDeblocking {
-    const MAX_PROBES: u64 = 4 * MAX_LUMA_SAMPLES;
-
-    fn record(&mut self, tree: TreeType, bdpcm: bool) -> std::result::Result<bool, DecodeError> {
-        let split = bdpcm && tree == TreeType::SingleTree;
-        self.luma += u64::from(tree != TreeType::DualTreeChroma);
-        self.separate += u64::from(split);
-        if self.luma.saturating_mul(self.separate) > Self::MAX_PROBES {
-            return Err(DecodeError::Limit);
-        }
-        Ok(split)
-    }
-
-    fn reconstruct(
-        &mut self,
-        walker: &mut CtuWalker<'_, '_>,
-        cu: &CtuCu,
-        info: &LeafCuInfo,
-        residual: &LeafCuResidual,
-        frame: &mut PictureBuffer,
-    ) -> std::result::Result<(), DecodeError> {
-        if !self.record(info.tree, info.intra_bdpcm_chroma)? {
-            return walker
-                .reconstruct_leaf_cu(cu, info, residual, frame)
-                .map_err(backend);
-        }
-        // §§8.8.3.1 and 8.8.3.5 exclude edges with chroma BDPCM on
-        // both sides. The combined reconstruction path drops this flag
-        // from its deblocking record. Dispatch the planes separately
-        // with the original QP and residual. Each plane is reconstructed
-        // once. The sole syntax record remains a single-tree CU.
-        if info.pred_mode != CuPredMode::Intra {
-            return Err(DecodeError::InconsistentPicture);
-        }
-        for tree in [TreeType::DualTreeLuma, TreeType::DualTreeChroma] {
-            let component = LeafCuInfo { tree, ..*info };
-            walker
-                .reconstruct_leaf_cu(cu, &component, residual, frame)
-                .map_err(backend)?;
-        }
-        Ok(())
-    }
-}
-
-/// §6.4.4 limits every prior row to the current CTU column under WPP.
-/// The public leaf entry skips the backend's CTU prologue. Restrict
-/// sample availability through its visible plane widths, retaining the
-/// full strides and storage. The backend then performs §8.4.5.2.8–9
-/// substitution before filtering, and §8.4.5.2.14 counts only real
-/// neighbours for CCLM. Inter prediction and loop filters see full width.
 struct IntraColumn<'a> {
     frame: &'a mut PictureBuffer,
     widths: [usize; 3],
@@ -269,7 +209,6 @@ pub(in crate::decode) struct Capture {
     map: Result<Builder>,
     dmvr: bool,
     bdof: bool,
-    deblocking: Option<ChromaDeblocking>,
     inter_mts: bool,
     large_intra: bool,
     edges: Option<TileEdges>,
@@ -293,11 +232,6 @@ impl Capture {
         if (inter_mts || resampling || rows == RowSyntax::Subsets) && traversal.is_err() {
             return Err(DecodeError::InconsistentPicture);
         }
-        let deblocking = (traversal.is_ok()
-            && chroma_bdpcm(au.config())
-            && !walker.pps().pps_deblocking_filter_disabled_flag
-            && !walker.slice_header().sh_deblocking_filter_disabled_flag)
-            .then(ChromaDeblocking::default);
         let layout = walker.layout();
         let large_intra = traversal.is_ok()
             && (rows == RowSyntax::Subsets
@@ -351,7 +285,6 @@ impl Capture {
                 && au.picture_header().ph_dmvr_disabled_flag != Some(true),
             bdof: walker.sps().tool_flags.bdof_enabled_flag
                 && au.picture_header().ph_bdof_disabled_flag != Some(true),
-            deblocking,
             inter_mts,
             large_intra,
             deferred_sao: (defer_sao && au.slices().iter().any(|s| slice_sao(au, s))).then(|| {
@@ -364,38 +297,7 @@ impl Capture {
     }
 
     pub(in crate::decode) fn walks_cus(&self, resampling: bool) -> bool {
-        self.inter_mts
-            || self.large_intra
-            || self.deblocking.is_some()
-            || self.map.is_ok()
-            || resampling
-    }
-
-    // The native slice dispatcher has no public leaf callback. When
-    // it was used, exclude safe cases on the actual reconstructed
-    // planes before considering the DPH fallback.
-    pub(in crate::decode) fn needs_chroma_proof<T>(
-        &self,
-        walker: &CtuWalker<'_, '_>,
-        au: &CodedPicture<'_, T>,
-        frame: &PictureBuffer,
-    ) -> std::result::Result<bool, DecodeError> {
-        if self.deblocking.is_some() || !may_need_chroma_proof(au) {
-            return Ok(false);
-        }
-        // §8.8.3.6.10 eqs. 1411–1423. Strong taps sum to eight;
-        // the weak delta is zero. Clipping around a constant sample
-        // cannot change it for any QP or tC. Check both complete
-        // planes before the first vertical edge, SAO and ALF.
-        if [&frame.cb, &frame.cr]
-            .iter()
-            .all(|p| p.samples.windows(2).all(|w| w[0] == w[1]))
-        {
-            return Ok(false);
-        }
-        let fmt = au.config().sequence().prefix.sps_chroma_format_idc;
-        let (width, height) = au.config().reference_geometry().coded_size();
-        suspect_chroma_edge(walker.motion_field(), width, height, fmt.units())
+        self.inter_mts || self.large_intra || self.map.is_ok() || resampling
     }
 
     pub(in crate::decode) fn decode_slice<'a, R: Copy>(
@@ -503,17 +405,7 @@ impl Capture {
                         && !residual.inter_tus.is_empty()
                         && (max_tb_size(walker) == 32 || self.large_intra)
                     {
-                        intra_tiles(
-                            walker,
-                            cu,
-                            dispatch,
-                            residual,
-                            frame,
-                            self.deblocking.as_mut(),
-                            scale.as_deref_mut(),
-                        )
-                    } else if let Some(deblocking) = &mut self.deblocking {
-                        deblocking.reconstruct(walker, cu, dispatch, residual, frame)
+                        intra_tiles(walker, cu, dispatch, residual, frame, scale.as_deref_mut())
                     } else {
                         if let Some(scale) = &mut scale {
                             scale.bind(walker, dispatch)?;
@@ -772,56 +664,6 @@ impl Capture {
     }
 }
 
-// §§8.8.3.1, 8.8.3.5. In the backend, only Inter and IBC write motion
-// cells. The missing BDPCM flag belongs to a single-tree Intra CU,
-// hence at least one side has no motion record. The other side must
-// not be Inter. An IBC luma block can share an independently coded
-// Intra chroma block in a local dual tree (§7.3.11.4). Residual
-// presence is irrelevant. Read the full 4×4 grid; the spatial access
-// method still enforces the final CTU's tile and WPP boundaries.
-fn suspect_chroma_edge(
-    motion: &MotionField,
-    width: u32,
-    height: u32,
-    (sx, sy): (u32, u32),
-) -> std::result::Result<bool, DecodeError> {
-    let w = motion.blocks_w as usize;
-    let h = motion.blocks_h as usize;
-    if w == 0
-        || motion.blocks_w != width.div_ceil(CELL)
-        || motion.blocks_h != height.div_ceil(CELL)
-        || w.checked_mul(h) != Some(motion.field.len())
-    {
-        return Err(DecodeError::InconsistentPicture);
-    }
-    let x_step = (CHROMA_EDGE * sx / CELL) as usize;
-    let y_step = (CHROMA_EDGE * sy / CELL) as usize;
-    let suspect = |p: &MvField, q: &MvField| {
-        // §7.4.12.4 sets ModeTypeCondition to zero for 4:4:4.
-        // No local dual tree can hide Intra chroma under IBC there.
-        (!p.available && !q.available)
-            || (sx > 1 && p.available != q.available && !p.mode_inter && !q.mode_inter)
-    };
-    for (y, row) in motion.field.chunks_exact(w).enumerate() {
-        if (x_step..w)
-            .step_by(x_step)
-            .any(|x| suspect(&row[x - 1], &row[x]))
-        {
-            return Ok(true);
-        }
-        if y != 0 && y.is_multiple_of(y_step) {
-            let above = &motion.field[(y - 1) * w..y * w];
-            if above.iter().zip(row).any(|(p, q)| suspect(p, q)) {
-                return Ok(true);
-            }
-        }
-    }
-    Ok(false)
-}
-
-// The backend returns after the inter chroma residual, without
-// consuming mts_idx. Check the first such CU before using it or any
-// later syntax. Both a zero and a nonzero index consume CABAC bins.
 fn has_inter_mts_idx(info: &LeafCuInfo, levels: &[i32]) -> std::result::Result<bool, DecodeError> {
     if info.pred_mode != CuPredMode::Inter
         || info.tree == TreeType::DualTreeChroma
@@ -1025,63 +867,6 @@ mod tests {
     }
 
     #[test]
-    fn chroma_deblocking_checks_both_sides_on_the_component_grid() {
-        let inter = MvField {
-            mode_inter: true,
-            available: true,
-            pred_flag_l0: true,
-            ..MvField::UNAVAILABLE
-        };
-        let ibc = MvField {
-            available: true,
-            ..MvField::UNAVAILABLE
-        };
-        let mut field = MotionField::new(32, 32);
-        // The spatial view of this CTU hides its neighbours. The full
-        // picture still needs both sides of a WPP or tile boundary.
-        field.set_region(16, 16, 32, 32, 32);
-        for (p, q, suspect) in [
-            (inter, inter, false),
-            (ibc, ibc, false),
-            (MvField::UNAVAILABLE, inter, false),
-            (inter, MvField::UNAVAILABLE, false),
-            (MvField::UNAVAILABLE, ibc, true),
-            (ibc, MvField::UNAVAILABLE, true),
-            (MvField::UNAVAILABLE, MvField::UNAVAILABLE, true),
-        ] {
-            for (x, y) in [(12, 16), (16, 12)] {
-                field.field.fill(inter);
-                field.write_block(x, y, 4, 4, p);
-                field.write_block(16, 16, 4, 4, q);
-                assert_eq!(
-                    suspect_chroma_edge(&field, 32, 32, (1, 1)).unwrap(),
-                    !p.available && !q.available
-                );
-                assert_eq!(
-                    suspect_chroma_edge(&field, 32, 32, (2, 2)).unwrap(),
-                    suspect
-                );
-            }
-        }
-        for (x, y, formats) in [(4, 8, [true, false, false]), (8, 4, [true, true, false])] {
-            field.field.fill(inter);
-            field.write_block(x, y, 4, 4, MvField::UNAVAILABLE);
-            field.write_block(8, 8, 4, 4, MvField::UNAVAILABLE);
-            for (subsampling, suspect) in [(1, 1), (2, 1), (2, 2)].into_iter().zip(formats) {
-                assert_eq!(
-                    suspect_chroma_edge(&field, 32, 32, subsampling).unwrap(),
-                    suspect
-                );
-            }
-        }
-        field.field.pop();
-        assert!(matches!(
-            suspect_chroma_edge(&field, 32, 32, (2, 2)),
-            Err(DecodeError::InconsistentPicture)
-        ));
-    }
-
-    #[test]
     fn amvp_requires_absence_of_the_whole_transform_tree() {
         let info = LeafCuInfo {
             pred_mode: CuPredMode::Inter,
@@ -1173,19 +958,5 @@ mod tests {
         ] {
             assert!(!has_inter_mts_idx(&absent, &coeffs).unwrap());
         }
-    }
-
-    #[test]
-    fn bound_the_extra_chroma_rectangle_search_before_filtering() {
-        let mut work = ChromaDeblocking {
-            luma: ChromaDeblocking::MAX_PROBES / 4096 - 1,
-            separate: 4095,
-        };
-        assert!(work.record(TreeType::SingleTree, true).unwrap());
-        assert!(!work.record(TreeType::DualTreeChroma, true).unwrap());
-        assert!(matches!(
-            work.record(TreeType::DualTreeLuma, false),
-            Err(DecodeError::Limit)
-        ));
     }
 }

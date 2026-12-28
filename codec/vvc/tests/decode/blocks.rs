@@ -1677,6 +1677,37 @@ fn max_tb32_keeps_the_intra_and_ibc_cu_boundaries() {
 }
 
 #[test]
+fn single_tree_bdpcm_preserves_cu_boundaries_across_multiple_transforms() {
+    // VTM 24.0 low-delay P, 128x128 4:2:0, QP 23. Vertical BDPCM
+    // on both top chroma CUs. Each has four 16x16 chroma transforms.
+    let bytes = include_bytes!("../vtm-single-tb32-bdpcm.vvc");
+    let frames = alongside(bytes, BUDGET);
+    let pic = &frames[0];
+    let map = pic.block_map().unwrap();
+    assert_eq!(map.units().len(), 4);
+    for x in [0, 64] {
+        let leaf = map.at(x, 0).unwrap();
+        assert_eq!(leaf.mode, Mode::Intra);
+        assert!(std::ptr::eq(leaf, map.at(x + 63, 63).unwrap()));
+    }
+    assert!(pic.hash_checks().eq([HashCheck::Compared {
+        method: HashMethod::Md5,
+        y: true,
+        chroma: Some([true, true]),
+    }]));
+    let bare = &without_suffix_sei_from(bytes, 0)[0];
+    let limited = Decoder::with_block_maps(1).decode(bare).unwrap().unwrap();
+    assert_eq!(limited.block_map(), Err(BlockMapError::BudgetExceeded));
+    assert!(limited.hash_checks().next().is_none());
+    for picture in [pic, &limited] {
+        assert_eq!(
+            native_sha256(picture),
+            "40b10d079454eaf2233b95a396d6b8330ed052f222e07ab9204d7a19d4d2c4e0"
+        );
+    }
+}
+
+#[test]
 fn chroma_bdpcm_keeps_both_sides_of_a_single_tree_edge_unfiltered() {
     // Same source and settings as vvenc-cu-rows, keeping LMChroma on.
     // VTM 24.0 shows BDPCMChroma=2 on the 8x8 CU at (104,80). Its
@@ -2934,6 +2965,35 @@ fn tiled_intra_with_ibc_or_bdpcm_stays_on_native_dispatch() {
             Err(BlockMapError::Unsupported("tile or slice partitions"))
         );
     }
+}
+
+#[test]
+fn native_tile_bdpcm_reports_hash_failures_independently_of_reconstruction() {
+    let bytes = include_bytes!("../vtm-tile-bdpcm-i.vvc");
+    let bare = &without_suffix_sei_from(bytes, 0)[0];
+    let mut order = super::VvcOutputOrder::default();
+    let batch = order.observe(bare, ()).unwrap();
+    super::DecodeSupport::default()
+        .advance(bare, &batch)
+        .unwrap();
+    let plain = Decoder::default().decode(bare).unwrap().unwrap();
+    assert!(plain.hash_checks().next().is_none());
+    assert_eq!(
+        native_sha256(&plain),
+        "6d2d631662cd7aaa83eb4ee2123589d4a341623ed112f0160f6d05356257b47c"
+    );
+
+    // Flip only the final MD5 octet for Cr in the suffix SEI.
+    let mut wrong = bytes.to_vec();
+    wrong[bytes.len() - 2] ^= 0x10;
+    let pictures = alongside(&wrong, BUDGET);
+    let changed = &pictures[0];
+    assert_eq!(native_sha256(changed), native_sha256(&plain));
+    assert!(changed.hash_checks().eq([HashCheck::Compared {
+        method: HashMethod::Md5,
+        y: true,
+        chroma: Some([true, false]),
+    }]));
 }
 
 #[test]

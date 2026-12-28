@@ -52,10 +52,6 @@ use crate::{VvcAssemblyPosition, VvcSuffixHistory, output::VvcOutputOrder};
 // Keep the same per-image and retained-sample bounds as the HEVC path.
 const MAX_LUMA_SAMPLES: u64 = 35_651_584;
 const MAX_SIDE: u32 = 16_888;
-// §8.8.3.1. Chroma edges are aligned in chroma coordinates.
-const CHROMA_EDGE: u32 = 8;
-const UNVERIFIED_BDPCM: &str = "unverified single-tree chroma BDPCM deblocking";
-
 #[derive(Debug, thiserror::Error)]
 pub enum DecodeError {
     #[error("VVC reconstruction requires a valid refresh picture and its parameters")]
@@ -64,11 +60,6 @@ pub enum DecodeError {
     Limit,
     #[error("unsupported VVC reconstruction feature: {0}")]
     Unsupported(&'static str),
-    /// All decoded-picture hash results when required to verify a filter
-    /// boundary the backend cannot expose. No picture is committed.
-    #[cfg(feature = "decode")]
-    #[error("VVC single-tree chroma deblocking could not be verified ({0:?})")]
-    UnverifiedChroma(Box<[HashCheck]>),
     #[error("invalid VVC access unit or picture order")]
     Syntax(#[from] VvcCodecError),
     #[error("VVC reconstruction failed")]
@@ -352,6 +343,7 @@ fn chroma_bdpcm(config: &VvcConfig) -> bool {
         && seq.prefix.sps_chroma_format_idc != VvcChromaFormat::Monochrome
 }
 
+#[cfg(feature = "decode")]
 fn picture_hashes<T>(au: &CodedPicture<'_, T>) -> codec_h26x::VvcPictureHashes {
     au.units().iter().fold(
         codec_h26x::VvcPictureHashes::default(),
@@ -360,42 +352,6 @@ fn picture_hashes<T>(au: &CodedPicture<'_, T>) -> codec_h26x::VvcPictureHashes {
             _ => hashes,
         },
     )
-}
-
-// §§7.3.11.5, 7.4.3.8, 7.4.8 and 8.8.3.1. Only a single-tree
-// chroma block can lose its BDPCM flag in the combined reconstruction.
-// A global dual tree in an I slice says nothing about P or B slices.
-fn may_need_chroma_proof<T>(au: &CodedPicture<'_, T>) -> bool {
-    let config = au.config();
-    if !chroma_bdpcm(config) {
-        return false;
-    }
-    let sps = config.sequence();
-    let (sx, sy) = sps.prefix.sps_chroma_format_idc.units();
-    let (width, height) = config.reference_geometry().coded_size();
-    if width <= CHROMA_EDGE * sx && height <= CHROMA_EDGE * sy {
-        return false;
-    }
-    let max_ts = 1
-        << (2 + sps
-            .sps_log2_transform_skip_max_size_minus2
-            .unwrap_or_default());
-    let min_cb = 1 << (2 + sps.sps_log2_min_luma_coding_block_size_minus2);
-    if min_cb > max_ts * sx.min(sy) {
-        return false;
-    }
-    // Even a disabled slice can supply the P side of a boundary
-    // filtered by another slice. Check these two conditions separately.
-    let single_tree = sps.sps_qtbtt_dual_tree_intra_flag != Some(true)
-        || au
-            .slices()
-            .iter()
-            .any(|s| s.slice_type() != crate::access::VvcSliceType::I);
-    single_tree
-        && au
-            .slices()
-            .iter()
-            .any(|slice| deblocking::enabled(au, slice))
 }
 
 // The explicit inter MTS flag allows mts_idx, but only the decoded
@@ -528,8 +484,8 @@ fn subset_layout(config: &VvcConfig, slice: &crate::access::VvcSliceHeader) -> b
         && seq.sps_qtbtt_dual_tree_intra_flag == Some(true);
     seq.prefix.sps_chroma_format_idc == VvcChromaFormat::Yuv420
         && row_tools_supported(config)
-        // Only the separate chroma tree retains BDPCM on every
-        // deblocking record when the CU spans multiple TUs.
+        // Keep combined-tree BDPCM with multiple TUs on the
+        // native subset path.
         && (dual || !tiled_transforms(config) || !chroma_bdpcm(config))
 }
 
@@ -696,15 +652,6 @@ impl DecodePath {
         let mut filters = FilterPlan::Picture;
         if !batch.skipped_rasl {
             filters = deblocking::plan(au, batch, path != Self::Stream, tiles)?;
-            // StreamDecoder does not return a motion field. For a Walker
-            // the decoded motion and pre-filter planes can still prove
-            // that no affected edge exists, even with no DPH.
-            if (path == Self::Stream || filters.separate())
-                && may_need_chroma_proof(au)
-                && picture_hashes(au).iter().next().is_none()
-            {
-                return Err(DecodeError::Unsupported(UNVERIFIED_BDPCM));
-            }
             if requires_inter_mts_check(au) {
                 let reason = "explicit inter MTS outside coding-unit traversal";
                 if path == Self::Stream {
@@ -916,8 +863,7 @@ fn check_inter_traversal<S>(
 
 fn supports_local_filters<S>(au: &CodedPicture<'_, S>) -> bool {
     let ph = au.picture_header();
-    !may_need_chroma_proof(au)
-        && !au.config().sequence().virtual_boundaries_present()
+    !au.config().sequence().virtual_boundaries_present()
         && ph.ph_virtual_boundary_pos_x_minus1.is_empty()
         && ph.ph_virtual_boundary_pos_y_minus1.is_empty()
 }
@@ -1325,7 +1271,7 @@ impl From<DecodedPicture> for Reconstruction {
 pub struct Picture {
     decoded: Reconstruction,
     chroma: VvcChromaFormat,
-    hashes: hash::PictureHashes,
+    hashes: codec_h26x::VvcPictureHashes,
 }
 
 #[cfg(feature = "decode")]
@@ -1334,7 +1280,6 @@ impl Picture {
         decoded: Reconstruction,
         au: &CodedPicture<'_, T>,
         poc: i32,
-        verify_chroma: bool,
     ) -> Result<Self, DecodeError> {
         let config = au.config();
         let sps = &config.sequence().prefix;
@@ -1376,15 +1321,11 @@ impl Picture {
                 return Err(DecodeError::InconsistentPicture);
             }
         }
-        let mut picture = Self {
+        Ok(Self {
             decoded,
             chroma,
-            hashes: hash::PictureHashes::Declared(picture_hashes(au)),
-        };
-        if verify_chroma {
-            picture.verify_chroma()?;
-        }
-        Ok(picture)
+            hashes: picture_hashes(au),
+        })
     }
 
     pub fn poc(&self) -> i32 {
@@ -1598,7 +1539,7 @@ impl Decoder {
                         )
                     });
                 }
-                Picture::checked(picture, au, batch.poc, may_need_chroma_proof(au)).map(Some)
+                Picture::checked(picture, au, batch.poc).map(Some)
             }
             _ => Err(DecodeError::InconsistentPicture),
         }

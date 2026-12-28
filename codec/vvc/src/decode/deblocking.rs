@@ -67,6 +67,7 @@ pub(super) fn effective<T>(au: &CodedPicture<'_, T>, slice: &VvcSliceHeader) -> 
     ])
 }
 
+#[cfg(feature = "decode")]
 pub(super) fn enabled<T>(au: &CodedPicture<'_, T>, slice: &VvcSliceHeader) -> bool {
     effective(au, slice).is_some()
 }

@@ -647,15 +647,11 @@ impl Recovery {
                 &adjusted,
             )?);
         }
-        let verify_chroma = if separate || capture.deferred_deblocking() {
-            super::may_need_chroma_proof(au)
-        } else {
-            let check = capture.needs_chroma_proof(&walker, au, &frame)?;
+        if !separate && !capture.deferred_deblocking() {
             walker
                 .apply_in_loop_filters_with_alf(&mut frame, &filters)
                 .map_err(backend)?;
-            check
-        };
+        }
         // Each independent column is also a full tile. Use the same
         // sample bounds to gate SAO neighbours, ALF and CC-ALF.
         let edges = ((capture.deferred_sao() || tiled_alf.is_some())
@@ -679,7 +675,7 @@ impl Recovery {
             ),
             blocks,
         };
-        let picture = Picture::checked(decoded, au, batch.poc, verify_chroma)?;
+        let picture = Picture::checked(decoded, au, batch.poc)?;
         if retain {
             self.pictures.push(Stored {
                 origin: config.reference_geometry().scaling_origin(),

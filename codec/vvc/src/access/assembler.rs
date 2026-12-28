@@ -304,7 +304,7 @@ impl VvcAccessUnit<()> {
 
 impl<T> VvcAccessUnit<T> {
     pub fn units(&self) -> &[(VvcNalUnit, T)] {
-        &self.units
+        self.coded_picture().units()
     }
     pub fn into_units(self) -> Vec<(VvcNalUnit, T)> {
         self.units
