@@ -1,3 +1,4 @@
+use codec_h26x::ParameterKind;
 use wire_codec::InspectLabel;
 
 use crate::errors::H264CodecError;
@@ -91,6 +92,15 @@ impl TryFrom<u8> for NALUType {
 }
 
 impl NALUType {
+    /// Numbered slots maintained by the primary AVC slice decoder.
+    pub const fn parameter_kind(self) -> Option<ParameterKind> {
+        match self {
+            Self::SPS => Some(ParameterKind::Sps),
+            Self::PPS => Some(ParameterKind::Pps),
+            _ => None,
+        }
+    }
+
     /// VCL also includes partitions and extensions that the primary slice
     /// parser may reject. They must not be silently treated as metadata.
     pub const fn is_vcl(self) -> bool {

@@ -19,7 +19,7 @@ mod tests;
 mod vp;
 
 use crate::index::BuiltinSession;
-use crate::index::parameters::VideoParameters;
+use crate::index::parameters::{SampleContext, VideoParameters};
 use analyzer_core::inspect::{RecordRole, SyntaxProfile, SyntaxScope, UnitProfile, UnitRole};
 use analyzer_core::{
     CodecId, CodecKind, FrameId, FrameKind, InspectTarget, PayloadKind, SnapshotVec, SubUnit,
@@ -112,7 +112,7 @@ pub(crate) struct Binding {
     syntax: &'static [Syntax],
     unit: fn(SubUnitKind) -> Option<UnitProfile>,
     pub roots: &'static [&'static str],
-    pub sample: fn(Bytes, Framing, &VideoParameters) -> Trace,
+    pub sample: fn(Bytes, Framing, SampleContext<'_>) -> Trace,
     pub contextual: fn(&SyntaxNode, &SyntaxNode, &[u8]) -> Option<SubUnitKind>,
     pub mount: Option<Mount>,
 }

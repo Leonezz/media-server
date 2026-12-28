@@ -5,6 +5,7 @@
 use std::sync::Arc;
 
 use bytes::Bytes;
+use codec_h26x::{ParameterEffect, ParameterKey, ParameterKind};
 use wire_codec::{RbspBitReader, WireDecode, WireEncode};
 
 use crate::{
@@ -41,32 +42,40 @@ struct StoredSet<T> {
 
 fn update<T: Clone, const N: usize>(
     table: &mut SetTable<T, N>,
-    id: u8,
+    key: ParameterKey,
     value: T,
     nalu: &HevcNalUnit,
-) -> bool {
+) -> ParameterEffect {
     let table = table.get_or_insert_with(|| Arc::new(std::array::from_fn(|_| None)));
-    let i = usize::from(id);
+    let i = usize::from(key.id);
     if table[i].as_ref().is_some_and(|old| old.nalu == *nalu) {
-        return false;
+        return ParameterEffect::Unchanged(key);
     }
     Arc::make_mut(table)[i] = Some(StoredSet {
         parsed: Arc::new(value),
         nalu: HevcNalUnit::new(nalu.header, Bytes::copy_from_slice(&nalu.payload)),
     });
-    true
+    ParameterEffect::Installed(key)
 }
 
 // The prefix still identifies the set when a later extension is unsupported.
 // Invalidate only that ID so subsequent pictures cannot use stale parameters.
-fn invalidate<T: Clone, const N: usize>(table: &mut SetTable<T, N>, id: u8) -> bool {
-    let Some(entries) = table else { return false };
-    let slot = usize::from(id);
-    if entries[slot].is_none() {
-        return false;
+fn invalidate<T: Clone, const N: usize>(
+    table: &mut SetTable<T, N>,
+    key: ParameterKey,
+) -> ParameterEffect {
+    let slot = usize::from(key.id);
+    if let Some(entries) = table
+        && entries[slot].is_some()
+    {
+        Arc::make_mut(entries)[slot] = None;
+        ParameterEffect::Invalidated(key)
+    } else {
+        ParameterEffect::Rejected {
+            kind: key.kind,
+            id: Some(key.id),
+        }
     }
-    Arc::make_mut(entries)[slot] = None;
-    true
 }
 
 /// Availability of layer zero in the active parameter-set snapshot.
@@ -185,19 +194,39 @@ impl HevcParameterSets {
     /// Apply the supplied parameter sets by ID, retaining absent IDs for
     /// incremental updates. Use `from_hvcc` for a complete replacement.
     pub fn update_from_hvcc(&mut self, record: &HevcDecoderConfigurationRecord) {
+        self.update_from_hvcc_with(record, |_, _| {});
+    }
+
+    /// The ordinal counts NALs across all original hvcC arrays, including
+    /// non-parameter arrays, ignored layers and invalid NALs.
+    pub fn update_from_hvcc_with(
+        &mut self,
+        record: &HevcDecoderConfigurationRecord,
+        mut emit: impl FnMut(usize, ParameterEffect),
+    ) {
+        let mut start = 0;
         for array in &record.arrays {
-            for raw in &array.nalus {
+            let kind = array.nal_unit_type.parameter_kind();
+            for (index, raw) in array.nalus.iter().enumerate() {
+                let ordinal = start + index;
                 let Ok(nalu) = HevcNalUnit::decode_exact(raw.clone()) else {
+                    if let Some(kind) = kind {
+                        emit(ordinal, ParameterEffect::Rejected { kind, id: None });
+                    }
                     continue;
                 };
                 if nalu.header.layer_id != HevcLayerId::BASE {
                     self.mixed_record = true;
-                } else if array.nal_unit_type.is_parameter_set()
-                    && nalu.header.nal_unit_type == array.nal_unit_type
-                {
-                    self.observe(&nalu);
+                }
+                if let Some(kind) = kind {
+                    if nalu.header.nal_unit_type != array.nal_unit_type {
+                        emit(ordinal, ParameterEffect::Rejected { kind, id: None });
+                    } else {
+                        self.observe_with(&nalu, |effect| emit(ordinal, effect));
+                    }
                 }
             }
+            start += array.nalus.len();
         }
     }
 
@@ -308,29 +337,57 @@ impl HevcParameterSets {
     }
 
     pub fn observe(&mut self, nalu: &HevcNalUnit) -> bool {
-        if nalu.header.layer_id != HevcLayerId::BASE
-            || nalu.payload.len() > usize::from(u16::MAX) - 2
-        {
+        self.observe_with(nalu, |_| {})
+    }
+
+    /// Report the selected layer's actual decision. Unsupported tools can
+    /// invalidate a known slot without installing the incoming parameter set.
+    pub fn observe_with(
+        &mut self,
+        nalu: &HevcNalUnit,
+        mut emit: impl FnMut(ParameterEffect),
+    ) -> bool {
+        let Some(kind) = nalu.header.nal_unit_type.parameter_kind() else {
             return false;
-        }
-        match nalu.header.nal_unit_type {
-            HevcNaluType::VpsNut => HevcVps::from_nalu(nalu)
-                .is_ok_and(|v| update(&mut self.vps, v.vps_id.get(), v, nalu)),
-            HevcNaluType::SpsNut => {
-                match SliceSps::decode_rbsp(&mut RbspBitReader::new(&nalu.payload)) {
-                    Ok(s) => update(&mut self.sps, s.sps.sps_id.get(), s, nalu),
-                    Err(_) => HevcSps::from_nalu(nalu)
-                        .is_ok_and(|s| invalidate(&mut self.sps, s.sps_id.get())),
+        };
+        let effect = if nalu.header.layer_id != HevcLayerId::BASE {
+            ParameterEffect::Ignored(kind)
+        } else if nalu.payload.len() > usize::from(u16::MAX) - 2 {
+            ParameterEffect::Rejected { kind, id: None }
+        } else {
+            self.apply(kind, nalu)
+        };
+        emit(effect);
+        effect.changed()
+    }
+
+    fn apply(&mut self, kind: ParameterKind, nalu: &HevcNalUnit) -> ParameterEffect {
+        let key = |id| ParameterKey::new(kind, id);
+        let rejected = ParameterEffect::Rejected { kind, id: None };
+        let mut prefix = None;
+        let mut reader = RbspBitReader::new(&nalu.payload);
+        match kind {
+            ParameterKind::Vps => HevcVps::decode_rbsp(&mut reader).map_or(rejected, |v| {
+                update(&mut self.vps, key(v.vps_id.get()), v, nalu)
+            }),
+            ParameterKind::Sps => {
+                let result = SliceSps::decode_with_prefix(&mut reader, |s| {
+                    prefix = Some(key(s.sps_id.get()))
+                });
+                match result {
+                    Ok(s) => update(&mut self.sps, key(s.sps.sps_id.get()), s, nalu),
+                    Err(_) => prefix.map_or(rejected, |key| invalidate(&mut self.sps, key)),
                 }
             }
-            HevcNaluType::PpsNut => {
-                match SlicePps::decode_rbsp(&mut RbspBitReader::new(&nalu.payload)) {
-                    Ok(p) => update(&mut self.pps, p.pps.pps_id.get(), p, nalu),
-                    Err(_) => HevcPps::from_nalu(nalu)
-                        .is_ok_and(|p| invalidate(&mut self.pps, p.pps_id.get())),
+            ParameterKind::Pps => {
+                let result = SlicePps::decode_with_prefix(&mut reader, |p| {
+                    prefix = Some(key(p.pps_id.get()))
+                });
+                match result {
+                    Ok(p) => update(&mut self.pps, key(p.pps.pps_id.get()), p, nalu),
+                    Err(_) => prefix.map_or(rejected, |key| invalidate(&mut self.pps, key)),
                 }
             }
-            _ => false,
         }
     }
 }
@@ -389,6 +446,51 @@ mod tests {
     }
 
     #[test]
+    fn hvcc_keeps_original_positions_through_unrelated_arrays_and_bad_entries() {
+        let mut cfg = config();
+        let a = &mut cfg.arrays;
+        a.insert(
+            1,
+            HevcParameterSetArray {
+                array_completeness: false,
+                nal_unit_type: HevcNaluType::PrefixSeiNut,
+                nalus: vec![Bytes::from_static(&[0x4e, 1, 0x80])],
+            },
+        );
+        let misplaced = a[0].nalus[0].clone();
+        let sps = &mut a[2].nalus;
+        sps.insert(0, misplaced);
+        sps.insert(0, Bytes::new());
+        let mut observed = HevcParameterSets::default();
+        let mut changes = Vec::new();
+        observed.update_from_hvcc_with(&cfg, |ordinal, effect| changes.push((ordinal, effect)));
+        let rejected = ParameterEffect::Rejected {
+            kind: ParameterKind::Sps,
+            id: None,
+        };
+        assert_eq!(
+            changes,
+            [
+                (
+                    0,
+                    ParameterEffect::Installed(ParameterKey::new(ParameterKind::Vps, 0))
+                ),
+                (2, rejected),
+                (3, rejected),
+                (
+                    4,
+                    ParameterEffect::Installed(ParameterKey::new(ParameterKind::Sps, 0))
+                ),
+                (
+                    5,
+                    ParameterEffect::Installed(ParameterKey::new(ParameterKind::Pps, 0))
+                ),
+            ]
+        );
+        assert_eq!(observed, HevcParameterSets::from_hvcc(&config()));
+    }
+
+    #[test]
     fn updating_a_layered_record_follows_the_first_base_pps_in_wire_order() {
         let mut cfg = config();
         let other = Bytes::from_static(&[0x44, 9, 0x80]);
@@ -398,12 +500,75 @@ mod tests {
             .find(|a| a.nal_unit_type == HevcNaluType::PpsNut)
             .unwrap();
         pps.nalus.insert(0, other.clone());
-        let sets = HevcParameterSets::from_hvcc(&cfg);
+        let mut sets = HevcParameterSets::default();
+        use ParameterEffect::{Ignored, Installed, Unchanged};
+        use ParameterKind::{Pps, Sps, Vps};
+        let mut events = Vec::new();
+        sets.update_from_hvcc_with(&cfg, |ordinal, effect| events.push((ordinal, effect)));
+        assert_eq!(
+            events,
+            [
+                (0, Installed(ParameterKey::new(Vps, 0))),
+                (1, Installed(ParameterKey::new(Sps, 0))),
+                (2, Ignored(Pps)),
+                (3, Installed(ParameterKey::new(Pps, 0))),
+            ]
+        );
+        events.clear();
+        sets.update_from_hvcc_with(&cfg, |ordinal, effect| events.push((ordinal, effect)));
+        assert_eq!(
+            events,
+            [
+                (0, Unchanged(ParameterKey::new(Vps, 0))),
+                (1, Unchanged(ParameterKey::new(Sps, 0))),
+                (2, Ignored(Pps)),
+                (3, Unchanged(ParameterKey::new(Pps, 0))),
+            ]
+        );
+        assert_eq!(sets, HevcParameterSets::from_hvcc(&cfg));
         let params = sets.decoder_parameters(0).unwrap();
         assert_eq!(params.base_layer, BaseLayer::SingleLayer);
         assert!(!params.single_layer_configuration);
         assert_eq!(cfg.first_raw_of_type(HevcNaluType::PpsNut), Some(&other));
         assert_eq!(sets.decoder_record(&cfg).unwrap().as_ref(), Some(&cfg));
+    }
+
+    #[test]
+    fn truncated_sets_invalidate_exactly_when_the_original_prefix_parser_succeeds() {
+        let base = config();
+        let initial = HevcParameterSets::from_hvcc(&base);
+        for ty in [HevcNaluType::SpsNut, HevcNaluType::PpsNut] {
+            let full = base.first_nalu_of_type(ty).unwrap().unwrap();
+            let kind = ty.parameter_kind().unwrap();
+            let key = ParameterKey::new(kind, 0);
+            let mut saw_invalidation = false;
+            for end in 0..full.payload.len() {
+                let nalu = HevcNalUnit::new(full.header, full.payload.slice(..end));
+                let complete = match ty {
+                    HevcNaluType::SpsNut => HevcSps::from_nalu(&nalu).is_ok(),
+                    HevcNaluType::PpsNut => HevcPps::from_nalu(&nalu).is_ok(),
+                    _ => unreachable!(),
+                };
+                let mut sets = initial.clone();
+                let mut effects = Vec::new();
+                assert_eq!(
+                    sets.observe_with(&nalu, |effect| effects.push(effect)),
+                    complete
+                );
+                if complete {
+                    saw_invalidation = true;
+                    assert_eq!(effects, [ParameterEffect::Invalidated(key)]);
+                    assert!(sets.decoder_parameters(0).is_none());
+                    effects.clear();
+                    assert!(!sets.observe_with(&nalu, |effect| effects.push(effect)));
+                    assert_eq!(effects, [ParameterEffect::Rejected { kind, id: Some(0) }]);
+                } else {
+                    assert_eq!(effects, [ParameterEffect::Rejected { kind, id: None }]);
+                    assert_eq!(sets, initial);
+                }
+            }
+            assert!(saw_invalidation);
+        }
     }
 
     #[test]
@@ -413,7 +578,20 @@ mod tests {
         let mut newer = sets.clone();
         // Same PPS 0, this time carrying a POC reset extension.
         let unsupported = Bytes::from_static(&[0x44, 1, 0xc5, 0xf5, 0x81, 0x15, 2, 0xa0]);
-        assert!(newer.observe_bytes(unsupported.clone()));
+        let invalid = HevcNalUnit::decode_exact(unsupported.clone()).unwrap();
+        let mut effects = Vec::new();
+        assert!(newer.observe_with(&invalid, |effect| effects.push(effect)));
+        assert!(!newer.observe_with(&invalid, |effect| effects.push(effect)));
+        assert_eq!(
+            effects,
+            [
+                ParameterEffect::Invalidated(ParameterKey::new(ParameterKind::Pps, 0)),
+                ParameterEffect::Rejected {
+                    kind: ParameterKind::Pps,
+                    id: Some(0)
+                },
+            ]
+        );
         assert!(!newer.observe_bytes(unsupported));
         assert!(newer.decoder_parameters(0).is_none());
         assert!(newer.decoder_record(&base).unwrap().is_none());

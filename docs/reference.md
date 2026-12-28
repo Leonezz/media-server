@@ -407,6 +407,8 @@ cargo build --release -p analyzer-cli --features tui,deep-analysis
 | `query` 对象 | 可查内容 |
 | --- | --- |
 | `tracks`、`records`、`configs`、`units` | 轨道、记录、配置代次和编码单元。`records` 的 `--where` 与 `--select` 共用桌面端字段注册表。动态语法路径有歧义时用 `syntax.unit[N].字段` 限定。跨页重组的编码单元用 `source_ranges` 列出各段字节，`range` 为 `null` |
+| `parameter-changes` | AVC、HEVC 参数表按处理顺序给出的安装、重复、拒绝、忽略和失效结果。`ordinal` 是原始列表中的零基位置。`phase` 区分配置、描述、单个带内 NAL、当前图像之前的批次和延后到后续样本的批次 |
+| `parameters` | 已安装的参数集及使用次数。`--declared-by 记录编号` 按声明列出使用它的完整图像中的切片，另加 `--record` 可限定使用者。`query units` 的 `activation` 给出成功成图的切片依赖。仅完成局部解析时给出 `selection`，不会计入反查 |
 | `framing` | FLV、Matroska 和 MP4 中 AVC、HEVC 样本的长度字段宽度、配置来源和读取结果。用 `--declared-by` 反查配置记录的使用者，或用 `--description 包编号,轨道编号,条目序号` 反查 MP4 样本描述。条目序号从 1 开始 |
 | `packets`、`transport`、`signaling` | 包与记录的关联、传输及信令元数据。传输事件使用独立编号。查询不输出报文正文 |
 | `transport` 中的 `rtp` | RTSP、WHEP 采集按输入单元 `unit` 记录序号跳跃、RTX 解封装和重排窗口的接纳结果。`packet_id` 指向原始输入包。`repaired_gap` 只表示缺口检测器的结果，实际参与组帧的记录见 `records` |
@@ -445,8 +447,21 @@ cargo build --release -p analyzer-cli --features tui,deep-analysis
 ./yams-probe inspect --demo --record 11 --layer frame --path nalu_length --explain --format json
 ./yams-probe query framing --demo --record 1 --format json
 ./yams-probe query framing --demo --declared-by 1 --limit 5 --format json
+./yams-probe query units train-passage.mp4 --record 453 --format json
+./yams-probe query parameter-changes train-passage.mp4 --record 0 --format json
+./yams-probe query parameters train-passage.mp4 --declared-by 0 --record 453 --format json
 ./yams-probe query durations sample.m4s --limit 10 --format json
 ```
+
+原始样片的记录 #453 使用记录 #0 安装的 PPS 0 和 SPS 0。在 `query units` 里找到这两个声明，在 `parameter-changes` 里核对它们各自在 `avcC` 中的位置，最后用 `--declared-by` 反查同一切片。同一编号被改写后，旧切片仍指向旧版本。MP4 中同时切换样本描述和更新参数集时，`query configs` 的 `source_ranges` 分别列出新描述中的解码记录和参与更新的 NAL。尾部参数在后续样本生效时，来源仍指向原样本。
+
+独立带内 NAL 的头部损坏时，如果仍可识别为 SPS、PPS 或 VPS，`parameter-changes` 保留原单元和 `rejected`，无法确认的参数编号为 `null`。MP4 按整个样本提交。样本被拒绝时保留可检查的语法和诊断，丢弃该样本的试算变更。
+
+`coverage.parameters` 统计整份快照的缺口，独立于分页。
+
+- `uninterpreted_samples` 统计实际选用了无法解释的 AVC 或 HEVC 描述的 MP4 样本，例如原始格式为 `avc1` 的加密样本。未使用的描述不计入。如果不支持的必需样本组阻止了整轨或后续分片的样本定位，只有该轨的所有描述都明确属于 AVC 或 HEVC 时，才计入受阻的样本数。该值大于零时，`parameters`、`parameter-changes`、`units` 和 `configs` 都会报告覆盖不完整。
+- `omitted_changes` 和 `omitted_selections` 是因预算省略的观察次数，`first_omitted_change` 和 `first_omitted_selection` 分别标出最早受影响的记录和单元。
+- 采集不完整、缺少参数来源或图像重建关系不完整时，`parameters` 的 `users` 为 `null`，`known_users` 只计已确认的切片。查询变更和配置来源仅要求变更历史完整。可用 `--require-complete` 让证据不完整的查询返回退出码 5。
 
 `inspect --explain` 为当前页的每个字段返回定义标识、说明、匹配的值表条目和可用的标准版次与条款。不同语法里的同名字段有独立标识。标准引用说明定义的出处，执行了哪些检查以实际诊断为准。自由文本值保持脱敏。桌面端与终端选中字段时使用相同的定义。
 

@@ -1068,6 +1068,27 @@ own failure status even when some records were indexed successfully.
   with its SDP configuration. Later RTP updates replace only the IDs they carry.
   FLV sequence headers replace the full configuration. The picture tracker checks
   the active SPS on the next slice, preserving references across repeated headers.
+  A successful installation owns a version identified by its record, physical
+  unit or original ordinal, kind and ID. Repetitions leave the owner intact.
+  Invalidations clear only the affected slots.
+- The [MP4 index](inputs/src/index/parameters/mp4.rs) consumes the interpreter's
+  committed AVC3 and HEV1 batches during ingest. It binds persistent tables to
+  the installed video provider before linking records. The prefix snapshot is
+  visible to the current picture. A tail starts at the end of this sample and
+  can supply a configuration in the next one. A description switch resets the
+  chain. When the switch and update produce one configuration, its direct spans
+  include the selected decoder record and the contributing NALs. AVC1 and HVC1
+  sample bytes remain inspectable without replacing the description's slots.
+- [Slice selections](inputs/src/index/references/selections.rs) intern the
+  version chain and store a compact key in a sparse copy-on-write page.
+  `DecoderParameters::parameter_selection` survives a failed picture or an
+  unpaired field. Only a complete picture promotes a selection to
+  `parameter_activation` and adds reverse links. A missing VPS remains absent.
+  The interpreter retains up to 4,096 decisions per sample. A parameter timeline
+  retains up to 65,536 decisions. Each codec index admits up to 1,048,576
+  selections, 8,192 pages of 256 slots and 16,384 distinct chains.
+  `parameter_coverage` reports the first omitted IDs and the counts for the
+  entire snapshot. Losing origins never changes decoding state or field pairing.
 - [`ByteSourceBuilder`](core/src/source.rs) shares immutable chunks across revisions.
   Prefer `slice_bytes` for inspection. It shares a single chunk or copies only the requested
   range across chunks. A borrowed cross-chunk `slice` can materialize the entire capture.
