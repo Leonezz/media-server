@@ -6,7 +6,7 @@ use wire_codec::{ByteCursor, LengthPrefix, WireCodecError, WireSchema};
 use yams_diagnostics::{Diagnostic, ResultExt, frame};
 
 use crate::{
-    FrameHeader, HuffmanTable, Jfif, Marker, QuantizationTable, ScanHeader,
+    Adobe, FrameHeader, HuffmanTable, Jfif, Marker, QuantizationTable, ScanHeader,
     error::{JpegError, JpegResult, invalid},
     marker::{PREFIX, STUFFING},
 };
@@ -95,6 +95,7 @@ pub enum SegmentData {
     },
     Restart(EntropySegment),
     Jfif(Jfif),
+    Adobe(Adobe),
     Application(Payload),
     Comment(Payload),
 }
@@ -242,6 +243,11 @@ impl Segment {
                 if marker.application_number() == Some(0) && Jfif::matches(c) =>
             {
                 Data::Jfif(Jfif::read(c, start)?)
+            }
+            Marker::Application(_)
+                if marker.application_number() == Some(Adobe::APP) && Adobe::matches(c) =>
+            {
+                Data::Adobe(Adobe::read(c, start)?)
             }
             Marker::Application(_) | Marker::Com => {
                 let len = c.remaining();

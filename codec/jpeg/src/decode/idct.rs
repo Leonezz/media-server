@@ -14,7 +14,7 @@ const BASIS: [[i64; SIDE]; SIDE / 2] = [
 ];
 
 // T.81 Figure A.6. Tables and coded coefficients have matching zig-zag order.
-const RASTER: [usize; BLOCK_LEN] = [
+pub(super) const RASTER: [usize; BLOCK_LEN] = [
     0, 1, 8, 16, 9, 2, 3, 10, 17, 24, 32, 25, 18, 11, 4, 5, 12, 19, 26, 33, 40, 48, 41, 34, 27, 20,
     13, 6, 7, 14, 21, 28, 35, 42, 49, 56, 57, 50, 43, 36, 29, 22, 15, 23, 30, 37, 44, 51, 58, 59,
     52, 45, 38, 31, 39, 46, 53, 60, 61, 54, 47, 55, 62, 63,
@@ -49,26 +49,39 @@ pub(super) fn reconstruct(
     table: &QuantizationTable,
     precision: Precision,
 ) -> [[u16; SIDE]; SIDE] {
+    let midpoint = 1i64 << (precision as u8 - 1);
+    let sample = |value: i64| (value + midpoint).clamp(0, 2 * midpoint - 1) as u16;
+    inverse(coefficients, table, precision).map(|row| row.map(sample))
+}
+
+pub(super) fn dequantize(level: i16, step: u16) -> i32 {
+    i32::from(level) * i32::from(step)
+}
+
+/// Spatial residual before the level shift and sample-domain saturation.
+pub(super) fn inverse(
+    coefficients: &Block,
+    table: &QuantizationTable,
+    precision: Precision,
+) -> [[i64; SIDE]; SIDE] {
     let retained = match precision {
         Precision::Eight => 2,
         Precision::Twelve => 1,
     };
-    let midpoint = 1i64 << (precision as u8 - 1);
-    let sample = |value: i64| (value + midpoint).clamp(0, 2 * midpoint - 1) as u16;
     if coefficients[1..].iter().all(|&v| v == 0) {
-        let dc = i64::from(coefficients[0]) * i64::from(table.values[0]);
-        return [[sample(rounded(dc, NORMALIZATION_BITS)); SIDE]; SIDE];
+        let dc = i64::from(dequantize(coefficients[0], table.values[0]));
+        return [[rounded(dc, NORMALIZATION_BITS); SIDE]; SIDE];
     }
     // Signed 16-bit coefficients times unsigned 16-bit quantizers fit
     // below 2^31. Even the second unrounded Q13 sum fits in i64.
     let mut columns = [[0; SIDE]; SIDE];
     for (z, &i) in RASTER.iter().enumerate() {
-        columns[i % SIDE][i / SIDE] = i64::from(coefficients[z]) * i64::from(table.values[z]);
+        columns[i % SIDE][i / SIDE] = i64::from(dequantize(coefficients[z], table.values[z]));
     }
     let columns = columns.map(|column| pass(column, FRACTION_BITS - retained));
     std::array::from_fn(|y| {
         let row = std::array::from_fn(|x| columns[x][y]);
-        pass(row, FRACTION_BITS + retained + NORMALIZATION_BITS).map(sample)
+        pass(row, FRACTION_BITS + retained + NORMALIZATION_BITS)
     })
 }
 

@@ -294,6 +294,24 @@ fn independent_sequential_progressive_and_separate_scan_component_samples() {
                         result.image.frame().components[i].quantizer
                     );
                     assert!(!block.scans.is_empty());
+                    let (levels, scaled) = block.transform_input();
+                    for (i, &pos) in codec_jpeg::decode::BlockTrace::SCAN_TO_RASTER
+                        .iter()
+                        .enumerate()
+                    {
+                        assert_eq!(levels[pos], i32::from(block.coefficients[i]));
+                        assert_eq!(
+                            scaled[pos],
+                            levels[pos] * i32::from(block.quantization.values[i])
+                        );
+                    }
+                    let mid = 1i64 << (precision as u8 - 1);
+                    assert_eq!(
+                        block
+                            .residual()
+                            .map(|row| row.map(|v| (v + mid).clamp(0, 2 * mid - 1) as u16)),
+                        block.samples()
+                    );
                     for (v, row) in block.samples().iter().take(plane.height - y).enumerate() {
                         let start = (y + v) * plane.width + x;
                         let n = (plane.width - x).min(8);
@@ -325,4 +343,32 @@ fn repeating_a_quantizer_is_distinct_from_altering_it_between_scans() {
             ..
         }
     ));
+}
+
+#[test]
+fn raw_planes_keep_rgb_order_and_gray_precision() {
+    for (jpeg, reference, count, precision) in [
+        (
+            include_bytes!("../data/rgb.jpg").as_slice(),
+            include_bytes!("../data/rgb.raw").as_slice(),
+            3,
+            Precision::Eight,
+        ),
+        (
+            include_bytes!("../data/gray12.jpg").as_slice(),
+            include_bytes!("../data/gray12.raw").as_slice(),
+            1,
+            Precision::Twelve,
+        ),
+    ] {
+        let result = decode(Bytes::from_static(jpeg), &mut || false).unwrap();
+        assert_eq!(result.image.frame().precision, precision);
+        assert_eq!(result.planes.len(), count);
+        let actual: Vec<_> = result
+            .planes
+            .iter()
+            .flat_map(|p| p.samples.iter().flat_map(|v| v.to_le_bytes()))
+            .collect();
+        assert_eq!(actual, reference);
+    }
 }

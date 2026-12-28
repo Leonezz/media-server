@@ -281,7 +281,8 @@ impl ImageState {
                 }
                 self.lines = Some(n);
             }
-            Boundary | Restart(_) | Huffman(_) | Jfif(_) | Comment(_) | Application(_) => {}
+            Boundary | Restart(_) | Huffman(_) | Jfif(_) | Adobe(_) | Comment(_)
+            | Application(_) => {}
         }
         Ok(())
     }
