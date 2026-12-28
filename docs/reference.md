@@ -640,6 +640,7 @@ MP4 的 `mp4v` 样本项可以承载多种编码。`yams-probe info 文件名 --
 - 用 `yams-probe query records 文件名` 找到记录号，再用 `yams-probe inspect 文件名 --record 记录号` 回查头字段与原始位范围。MPEG-2 可查序列、GOP、图像头和已解析的扩展。MPEG-4 Visual 可查视觉对象、对象层（VOL）、图像组和对象平面（VOP）头。VOP 时钟按该样本开始时及样本内已生效的 VOL 解释。
 - 初始化数据存在时单列为配置记录，样本保留容器时间。切换描述、替换配置或遇到损坏记录后，后续图像必须重新获得有效的序列或对象层参数。仅有头部时仍可检查原始字节和字段。MPEG-4 Visual 暂不提供像素重建。两种编码暂不支持裁剪导出和转推。
 - [MPEG-2 画面](../analyzer/decode/src/mpeg2.rs)　可预览 MP4 和 Matroska 中非可伸缩的 8 位 I、P、B 图像，每个样本须包含一帧或一对互补场。随机定位按解码顺序重建所需参考画面，显示使用容器 PTS。开放 GOP 的前导 B 帧可能依赖上一组。缺少参考画面时会报告错误。用启用 `deep-analysis` 的 `yams-probe video pixel 文件名 --display 0 --xy 0,0` 读取原生分量值，也可查看直方图和导出单帧。暂不提供宏块、运动、已用参考关系和像素依赖查询。
+- [MPEG-2 切片](../analyzer/decode/src/mpeg2/inspect.rs)　启用 `deep-analysis` 后，`yams-probe inspect 文件名 --record 记录号 --layer unit --deep` 默认展开第一片，可加 `--byte 字节偏移` 选择另一片。偏移从该样本的第一个字节算起，包含起始码。可查看片内量化参数、宏块类型、运动码和变换系数的原始位范围。未展开的切片保留字节范围，未校验其内容。
 
 本地读取和裁剪导出有各自的格式限制。Motion JPEG、ProRes 和 E-AC-3 轨道可在分析器中查看和解码，暂不支持写回 MP4 裁剪片段或通过服务器转推。
 

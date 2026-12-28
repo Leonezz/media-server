@@ -71,6 +71,7 @@ pub(crate) struct Syntax {
     pub trace: fn(Bytes, &VideoParameters) -> Trace,
     // A shared configuration may be inspected without any track context.
     pub standalone: Option<fn(Bytes) -> Trace>,
+    pub contextual_payload: fn(&SyntaxNode, &SyntaxNode) -> bool,
 }
 
 impl Syntax {
@@ -90,6 +91,7 @@ impl Syntax {
             prefix: 0,
             trace,
             standalone: None,
+            contextual_payload: |_, _| false,
         }
     }
     pub fn profile(&self) -> SyntaxProfile {

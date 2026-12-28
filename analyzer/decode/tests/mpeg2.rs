@@ -292,3 +292,156 @@ fn a_skipped_mp4_sample_retires_warm_references_without_a_configuration_record()
         assert!(cursor.decode_frame(&s, intra).frame().is_some());
     }
 }
+
+#[test]
+fn slice_pages_preserve_frame_coordinates_and_never_read_the_next_slice() {
+    use analyzer_core::{EntityAnchor, inspect_lineage_node};
+    use wire_codec::{BitHit, BitPos, InspectFocus, NodeStatus, SyntaxValue};
+    let mut raw = two_rows(32);
+    let second = raw.len() - 16;
+    let first = second - 16;
+    for damaged in [false, true] {
+        if damaged {
+            raw[first + 4] = 0;
+        }
+        let s = h262_matroska(&raw);
+        let id = s.frames[0].sub_units[0];
+        let unit = s.sub_unit(id).unwrap();
+        let reader = analyzer_decode::playback().unit_inspector(&s, id).unwrap();
+        for anchor in [
+            EntityAnchor::Frame(unit.frame_id),
+            EntityAnchor::SubUnit(id),
+        ] {
+            let lineage = s.resolve_lineage(anchor);
+            let initial = inspect_lineage_node(&s, lineage.active_node().unwrap()).unwrap();
+            let region = initial.region_for_unit(&s, id).unwrap();
+            assert!(!initial.unit_loaded(id));
+            let page = reader(&s, unit, None, &mut || false).unwrap();
+            let first_page = initial.with_unit_page(&s, region, page).unwrap();
+            assert_eq!(initial.raw_bytes, first_page.raw_bytes);
+            assert_eq!(first_page.unit_error(id).is_some(), damaged);
+            let scale = first_page
+                .tree
+                .find_by_path("data.quantiser_scale_code")
+                .unwrap();
+            assert_eq!(
+                scale.status,
+                if damaged {
+                    NodeStatus::Invalid
+                } else {
+                    NodeStatus::Ok
+                }
+            );
+            assert_eq!(
+                scale.span.start,
+                BitPos::new(region.start + (first + 4) as u32, 0)
+            );
+            assert_eq!(scale.span.wire_bits(), 5);
+            if damaged {
+                assert!(
+                    first_page
+                        .tree
+                        .diagnostics
+                        .iter()
+                        .any(|d| d.span == scale.span)
+                );
+            }
+            let focus = Some(InspectFocus::Byte(second + 6));
+            let detail = reader(&s, unit, focus, &mut || false).unwrap();
+            let branch = first_page.region_for_unit(&s, id).unwrap();
+            let second_page = first_page.with_unit_page(&s, branch, detail).unwrap();
+            assert!(second_page.unit_error(id).is_none());
+            assert_eq!(initial.raw_bytes, second_page.raw_bytes);
+            let tree = &second_page.tree;
+            let scale = tree.find_by_path("data.quantiser_scale_code").unwrap();
+            assert_eq!(scale.value, SyntaxValue::UInt(3));
+            assert_eq!(
+                scale.span.start,
+                BitPos::new(branch.start + (second + 4) as u32, 0)
+            );
+            let dc = tree
+                .find_by_path("data.macroblock[0].block[0].dc.dct_dc_size")
+                .unwrap();
+            assert_eq!(
+                dc.span.start,
+                BitPos::new(branch.start + (second + 5) as u32, 0)
+            );
+            assert!(matches!(tree.node_at_bit(dc.span.start),BitHit::Node(n) if n==dc.id));
+            assert!(
+                tree.find_by_path("unit[0].sequence_header.horizontal_size_value")
+                    .is_some()
+            );
+            assert!(
+                tree.find_by_path("data.macroblock[0].macroblock_type")
+                    .is_some()
+            );
+            assert_eq!(
+                tree.nodes
+                    .iter()
+                    .filter(|n| n.name() == "slice_vertical_position")
+                    .count(),
+                1
+            );
+        }
+        assert!(reader(&s, unit, Some(InspectFocus::Byte(raw.len())), &mut || false).is_err());
+        assert!(reader(&s, unit, None, &mut || true).is_err());
+        let mut wrong = unit.clone();
+        wrong.byte_range.start += 1;
+        assert!(reader(&s, &wrong, None, &mut || false).is_err());
+    }
+}
+
+#[test]
+fn the_second_field_selects_its_own_slice_even_at_the_start_code() {
+    use wire_codec::{BitPos, InspectFocus};
+    let original = two_rows(32);
+    let mut pair = original[..22].to_vec();
+    for picture_structure in [0xf1, 0xf2] {
+        pair.extend_from_slice(&original[22..36]);
+        pair.extend([picture_structure, 0, 0]);
+        pair.extend_from_slice(&original[39..55]);
+    }
+    let s = h262_matroska(&pair);
+    let id = s.frames[0].sub_units[0];
+    let unit = s.sub_unit(id).unwrap();
+    let read = analyzer_decode::playback().unit_inspector(&s, id).unwrap();
+    for offset in [39, 72] {
+        let page = read(&s, unit, Some(InspectFocus::Byte(offset)), &mut || false).unwrap();
+        assert_eq!(page.error_message, None);
+        let scale = page.tree.find_by_path("data.quantiser_scale_code").unwrap();
+        assert_eq!(scale.span.start, BitPos::new(offset as u32 + 4, 0));
+        assert_eq!(
+            page.tree
+                .nodes
+                .iter()
+                .filter(|n| n.name() == "picture_structure")
+                .count(),
+            2
+        );
+    }
+}
+
+#[test]
+fn coded_syntax_needs_parameters_but_not_reference_pixels() {
+    let mut damaged = MP4.to_vec();
+    let known = Inputs::from_bytes("known.mp4", Bytes::from_static(MP4), None).unwrap();
+    let slice = &mut damaged[known.frames[0].payload_range.clone()];
+    let at = slice.windows(4).position(|w| w == b"\0\0\x01\x01").unwrap();
+    slice[at + 4] = 0;
+    let s = Inputs::from_bytes("damaged.mp4", damaged.into(), None).unwrap();
+    let playback = analyzer_decode::playback();
+    let mut cursor = playback.video();
+    for frame in s.frames.iter().skip(1).take(2) {
+        assert!(cursor.decode_frame(&s, frame.id).frame().is_none());
+        let id = frame.sub_units[0];
+        let read = playback.unit_inspector(&s, id).unwrap();
+        let page = read(&s, s.sub_unit(id).unwrap(), None, &mut || false).unwrap();
+        assert_eq!(page.error_message, None);
+        assert!(
+            page.tree
+                .find_by_path("data.quantiser_scale_code")
+                .is_some()
+        );
+        assert_eq!(page.tree.coverage().opaque_ranges, 0);
+    }
+}

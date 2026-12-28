@@ -230,6 +230,11 @@ flowchart TD
    The [native provider](decode/src/mpeg2.rs) uses bounded replay to
    reconstruct the necessary I/P references and the selected picture.
    Reference planes belong to the decoder and never enter the index.
+   [Slice inspection](decode/src/mpeg2/inspect.rs) uses the same incoming
+   parameters without replaying pixels. It replaces one complete start-code
+   unit at a time, including the prefix. Other slices keep their opaque byte
+   ranges. The syntax binding distinguishes them from application data and
+   lets the workbench request another page by byte.
    The [MP4 writer](inputs/src/export/mp4.rs) checks whether it can reproduce
    each selected entry before writing a clip. These local descriptions do not
    extend the server transport registry.

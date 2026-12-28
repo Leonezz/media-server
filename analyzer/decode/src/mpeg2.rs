@@ -1,5 +1,8 @@
 //! H.262 file replay. The input index owns sample/configuration identity,
 //! Seek owns the replay window, and the codec owns both reference pictures.
+mod inspect;
+pub(super) use inspect::inspect_unit;
+
 use analyzer_core::{AnalysisSession, FrameId, MediaFrame};
 use analyzer_inputs::indexed_h262_sample;
 use analyzer_playback::{

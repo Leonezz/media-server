@@ -1002,10 +1002,82 @@ fn default_build_does_not_pretend_to_have_contextual_syntax() {
 
 #[cfg(feature = "deep-analysis")]
 #[test]
+fn h262_slice_selection_is_local_to_the_sample_and_retains_opaque_siblings() {
+    // FFmpeg mpeg2video, constant 32x48 YUV420P at q=3. Insert eight
+    // user-data bytes including their start code before the GOP, then remux.
+    let file = "../decode/tests/h262-slices.mkv";
+    let read = |focus: &[&str]| {
+        let mut cmd = vec![
+            "inspect",
+            file,
+            "--record",
+            "1",
+            "--layer",
+            "unit",
+            "--deep",
+            "--path",
+            "data.quantiser_scale_code",
+            "--depth",
+            "0",
+        ];
+        cmd.extend_from_slice(focus);
+        report(&cmd)
+    };
+    for (pos, report) in [
+        (59, read(&[])),
+        (72, read(&["--byte", "68"])),
+        (85, read(&["--byte", "90"])),
+    ] {
+        assert_eq!(report["coverage"]["unit_reads"], 1);
+        let rows = report["data"]["rows"].as_array().unwrap();
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0]["value"], 3);
+        assert_eq!(rows[0]["span"]["bits"], json!([pos * 8, pos * 8 + 5]));
+        assert_eq!(
+            rows[0]["span"]["media_bits"],
+            json!([(383 + pos) * 8, (383 + pos) * 8 + 5])
+        );
+        assert!(
+            report["diagnostics"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|d| d["code"] == "opaque_payload")
+        );
+    }
+    let sample = report(&[
+        "inspect",
+        "../decode/tests/h262-replay.mkv",
+        "--record",
+        "1",
+        "--layer",
+        "all",
+        "--deep",
+        "--limit",
+        "2",
+    ]);
+    assert_eq!(sample["coverage"]["unit_reads"], 1);
+    // The SimpleBlock still owns an opaque container payload. Both
+    // projections of the coded sample reuse the independent complete page.
+    assert_eq!(
+        sample["diagnostics"],
+        json!([{"code":"opaque_payload","tree":0}])
+    );
+    for layer in [1, 2] {
+        assert_eq!(sample["data"]["layers"][layer]["contextual"], true);
+        assert_eq!(sample["data"]["trees"][layer]["opaque_ranges"], 0);
+    }
+    let user_data = read(&["--byte", "26"]);
+    assert_eq!(user_data["coverage"]["matched_nodes"], 0);
+}
+
+#[cfg(feature = "deep-analysis")]
+#[test]
 fn contextual_reads_follow_all_registered_backends_and_reuse_the_page() {
     for (file, record, expected) in [
         ("../decode/tests/avc_cabac.h264", "2", 1),
         ("../decode/tests/translation.h265", "3", 1),
+        ("../decode/tests/h262-replay.mp4", "0", 1),
         ("../decode/tests/vp8.ivf", "0", 1),
         (VP9, "1", 2),
         ("../decode/tests/av1-tiles.ivf", "0", 3),

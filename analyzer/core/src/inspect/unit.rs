@@ -137,6 +137,29 @@ impl InspectView {
         self.unit_pages.get(&id)?.as_deref()
     }
 
+    /// Does this raw field still require a byte-selected read within an
+    /// already loaded unit? Its grammar distinguishes such payloads from
+    /// user data and other permanently opaque ranges.
+    pub fn page_payload(&self, session: &AnalysisSession, id: SubUnitId, field: NodeId) -> bool {
+        if !self.unit_loaded(id) {
+            return false;
+        }
+        let Some(node) = self.tree.get(field) else {
+            return false;
+        };
+        let Some(parent) = node.parent.and_then(|p| self.tree.get(p)) else {
+            return false;
+        };
+        let Some(unit) = session.sub_unit(id) else {
+            return false;
+        };
+        matches!(node.value, SyntaxValue::BytesRange { .. })
+            && session
+                .queries()
+                .inspector()
+                .is_some_and(|i| i.contextual_payload(unit.inspect_target, parent, node))
+    }
+
     /// Build a candidate off the UI thread. A failed join leaves the original
     /// record intact. A damaged unit can still contribute its verified prefix.
     pub fn with_unit_page(

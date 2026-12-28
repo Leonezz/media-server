@@ -245,6 +245,7 @@ impl Unit {
 /// may omit all picture data and inter samples may omit the sequence.
 #[derive(Debug, Clone, PartialEq, Eq, WireSchema)]
 #[wire(spec=media_standards::H262_2012,syntax="6.2.2",semantics="6.3.2")]
+#[wire_scope(bitstream, doc = "The complete bounded record in transmission order.")]
 #[wire_transient(leading_zero, doc = "Zero octets preceding the first prefix.")]
 #[wire_scope(
     unit,
@@ -289,8 +290,10 @@ impl WireInspect for Headers {
     type Error = VideoError;
     const SCHEMA: &'static StructSchema = &Self::SCHEMA;
     fn decode_wire<C: ByteCursor>(c: &mut C) -> VideoResult<Self> {
-        let units = start::units(c, Self::F.leading_zero, Self::F.unit, Unit::read)?;
-        Ok(Self { units })
+        c.scope(Self::F.bitstream, |c| {
+            let units = start::units(c, Self::F.leading_zero, Self::F.unit, Unit::read)?;
+            Ok(Self { units })
+        })
     }
 }
 
