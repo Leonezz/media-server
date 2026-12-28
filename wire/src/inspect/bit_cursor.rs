@@ -65,7 +65,8 @@ pub trait BitCursor: BitRead {
     }
 
     /// Read one prefix-free codeword. The trace retains its exact input
-    /// bits, including leading zeroes in the field span, and its meaning.
+    /// bits, including leading zeroes in the field span. The standard
+    /// inspection tree also attaches the symbol's optional label.
     #[inline]
     fn vlc<T: Copy + InspectLabel, const N: usize>(
         &mut self,

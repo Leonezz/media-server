@@ -54,6 +54,7 @@ impl InspectLabel for DcSize {
 #[wire(spec = media_standards::H262_2012, syntax = "6.2.6", semantics = "7.2.1")]
 pub struct IntraDc {
     /// Number of differential bits, decoded with Table B.12 or B.13.
+    #[wire(binary)]
     dct_dc_size: DcSize,
     /// Unsigned differential field before the half-range mapping.
     dct_dc_differential: u16,
@@ -136,7 +137,7 @@ pub struct Normal {
     #[wire(skip)]
     pair: Pair,
     /// A set bit makes the table's non-zero level negative.
-    pub sign: bool,
+    sign: bool,
 }
 
 /// Table B.16 reserves the most negative 12-bit word. Keep it distinct
@@ -193,6 +194,7 @@ pub struct Block {
     #[wire(skip)]
     dc: Option<IntraDc>,
     /// Run and magnitude, escape or end-of-block codeword.
+    #[wire(binary)]
     dct_coeff: [Option<Coefficient>; BLOCK_SIZE],
 }
 
@@ -232,6 +234,9 @@ impl Block {
                 Ok(Some(Coefficient::Normal(Normal { pair, sign })))
             }
             Code::Escape => {
+                // A full scan admits only EOB. The escape prefix is
+                // conclusive even if its run is missing.
+                check(0).map_err(|error| b.field_error(Self::F.dct_coeff, error))?;
                 let f = Escape::F;
                 let run = b.u8_bits(f.run, RUN_BITS)?;
                 check(run).map_err(|error| b.field_error(f.run, error))?;

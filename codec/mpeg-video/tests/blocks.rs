@@ -254,6 +254,12 @@ fn largest_dc_differences_and_the_longest_codewords_keep_their_exact_spans() {
     assert_eq!(b.dc().unwrap().delta(), -2047);
     assert_eq!(values(&b), [(31, 1)]);
     field(&t, "block.coefficient[0].dct_coeff", 20, 16, 27);
+    assert_eq!(
+        t.find_by_path("block.coefficient[0].dct_coeff")
+            .unwrap()
+            .formatted_value(),
+        "0b0000000000011011"
+    );
     let raw = bytes("1111111111 11111111111 0110 1111111");
     let (b, _) = parsed(raw.clone(), CHROMA, 25);
     assert_eq!(b.dc().unwrap().delta(), 2047);
@@ -296,5 +302,30 @@ fn consecutive_ffmpeg_blocks_have_no_byte_alignment_between_components() {
         }
         assert!(b.remaining_bits() < 8);
         assert_eq!(b.read_bits(b.remaining_bits() as u32).unwrap(), 0);
+    }
+}
+
+#[test]
+fn after_a_complete_scan_an_escape_is_invalid_before_its_run() {
+    for raw in [&b"\x07\xf0\x01\x04"[..], &b"\x07\xf0\x01\x04\x00"[..]] {
+        let mut bits = MsbBitReader::new(raw);
+        let error = Block::decode_traced_bits_with(&mut bits, INTER).unwrap_err();
+        assert!(
+            matches!(
+                error,
+                VideoError::Invalid {
+                    field: "coefficient position",
+                    value: 64
+                }
+            ),
+            "{error:?}"
+        );
+        assert_eq!(bits.position_bits(), 30);
+        let tree = rejected(Bytes::copy_from_slice(raw), INTER);
+        let node = tree.find_by_path("block.coefficient[1].dct_coeff").unwrap();
+        assert_eq!(node.status, NodeStatus::Invalid);
+        assert_eq!(node.span, tree.diagnostics[0].span);
+        assert_eq!(node.span.byte_range(), 3..4);
+        assert!(tree.find_by_path("block.coefficient[1].run").is_none());
     }
 }
