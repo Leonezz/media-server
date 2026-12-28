@@ -724,6 +724,66 @@ fn a_missing_recovering_picture_is_never_replaced_by_an_unavailable_reference() 
 }
 
 #[test]
+fn monochrome_and_high_depth_predictions_keep_component_hashes_independent() {
+    // VTM 24.0 high-bit-depth build, 64x64 IDR/P/P, QP 30. DecoderApp
+    // reconstructions widened to little-endian u16, with no row padding.
+    for (data, depth, format, offset, hashes) in [
+        (
+            include_bytes!("vtm-mono8-p.vvc").as_slice(),
+            8,
+            VvcChromaFormat::Monochrome,
+            286,
+            [
+                "e7abcc5225d73694eab5a54815990ad4d57a6b73373b415b838ebc39096b5df5",
+                "d7383d447db03f84204ec688cf7ab8d7ab7cbe507852005f719959bcd560964c",
+                "be6cbdd05235a329ebeec0d4b47427b3771d82af22640489e0107aea92870faf",
+            ],
+        ),
+        (
+            include_bytes!("vtm-420-12bit-p.vvc").as_slice(),
+            12,
+            VvcChromaFormat::Yuv420,
+            412,
+            [
+                "5c84274dc4a39571a9e7ddd59387aefa1fb197d03561c353023923508f0996b0",
+                "ba1253f1b49a77bb4211adc2bfae9edb7cbecfc29c41743b229db13501952296",
+                "dd4c5a382a3478e8fa266100ebddac6c60a35bc2df70676926fdc9f8ca776358",
+            ],
+        ),
+    ] {
+        // Flip the first byte of the POC 1 decoded picture hash (Y for
+        // monochrome, Cb for 4:2:0). POC 2 must still use the same samples.
+        let mut damaged = data.to_vec();
+        damaged[offset] ^= 1;
+        let mut decoder = Decoder::with_block_maps(0);
+        let original = blocks::alongside(data, 256 * 1024);
+        assert_eq!(original.len(), hashes.len());
+        let units = assemble(&damaged);
+        assert_eq!(units.len(), original.len());
+        let colour = format != VvcChromaFormat::Monochrome;
+        for (poc, ((pic, au), expected)) in original.iter().zip(units).zip(hashes).enumerate() {
+            assert_eq!(pic.poc(), poc as i32);
+            assert_eq!(pic.size(), (64, 64));
+            assert_eq!(pic.bit_depth(), depth);
+            assert_eq!(pic.chroma_format(), format);
+            assert_eq!(native_sha256(pic), expected);
+            assert!(pic.hash_checks().eq([HashCheck::Compared {
+                method: HashMethod::Md5,
+                y: true,
+                chroma: colour.then_some([true, true]),
+            }]));
+            let other = decoder.decode(&au).unwrap().unwrap();
+            assert_eq!(native_sha256(&other), expected);
+            assert!(other.hash_checks().eq([HashCheck::Compared {
+                method: HashMethod::Md5,
+                y: colour || poc != 1,
+                chroma: colour.then_some([poc != 1, true]),
+            }]));
+        }
+    }
+}
+
+#[test]
 fn vvenc_native_planes_match_ffmpeg_across_coding_tools() {
     // VVenC 1.14.0 --preset faster -q 29 -r 24, synthetic samples.
     // FFmpeg rawvideo hashes, sorted by POC within each coded sequence,
