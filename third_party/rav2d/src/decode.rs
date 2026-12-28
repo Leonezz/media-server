@@ -5337,7 +5337,10 @@ fn decode_b<BD: crate::pixel::BitDepth>(
             msac.dbg_rng()
         );
     }
-    // Pre-compute cross-SB boundary neighbour context values.
+    // AV2 §5.20.4 add_neighbor: append only available positions, in
+    // bottom-left, above-right, left, above order. An overhanging block
+    // can have just one neighbour. Leave unused context contributions
+    // neutral in both the buffered (NNumBuf) and same-SB-row (NNum) lists.
     // The C code uses nx[2] pointers into a/l; here we read out
     // the values we need before any mutable operations.
     let (
@@ -5413,7 +5416,7 @@ fn decode_b<BD: crate::pixel::BitDepth>(
             xoff[idx] = by4;
             idx += 1;
         }
-        if idx < 2 {
+        if idx < 2 && have_top {
             sm[idx] = a.skip_mode[bx4];
             st[idx] = a.skip_txfm[bx4];
             intra_vals[idx] = if a.intra[bx4] != 0 && a.intrabc[bx4] == 0 {
@@ -5427,20 +5430,7 @@ fn decode_b<BD: crate::pixel::BitDepth>(
             amvd_v[idx] = a.amvd[bx4];
             ct[idx] = a.comp_type[bx4];
             xoff[idx] = bx4;
-            if idx == 0 {
-                sm[1] = sm[0];
-                st[1] = st[0];
-                intra_vals[1] = intra_vals[0];
-                ibc_vals[1] = ibc_vals[0];
-                r0[1] = r0[0];
-                r1[1] = r1[0];
-                amvd_v[1] = amvd_v[0];
-                ct[1] = ct[0];
-                xoff[1] = xoff[0];
-            }
-            if have_top {
-                idx += 1;
-            }
+            idx += 1;
         }
         (sm, st, intra_vals, ibc_vals, xoff, idx, r0, r1, amvd_v, ct)
     };
@@ -5661,17 +5651,6 @@ fn decode_b<BD: crate::pixel::BitDepth>(
             nref0[idx] = a.r#ref[0][bx4];
             nref1[idx] = a.r#ref[1][bx4];
             nflt[idx] = a.filter[bx4];
-            if idx == 0 {
-                fsc[1] = fsc[0];
-                mrl[1] = mrl[0];
-                mmrl[1] = mmrl[0];
-                ibc[1] = ibc[0];
-                mid[1] = mid[0];
-                mvp[1] = mvp[0];
-                mm[1] = mm[0];
-                mp[1] = mp[0];
-                dp[1] = dp[0];
-            }
         }
         (
             fsc, mrl, mmrl, ibc, mid, mvp, mm, mp, dp, boff, nref0, nref1, nflt,

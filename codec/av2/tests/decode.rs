@@ -318,6 +318,73 @@ fn reconstructed(bytes: &'static [u8], records: &[(usize, usize)], count: usize,
     assert_eq!(pixel_hash(&pictures), digest);
 }
 
+struct PartialEdge {
+    data: &'static [u8],
+    depth: u8,
+    size: (u32, u32),
+    count: usize,
+    digest: &'static str,
+}
+
+// AVM v1.0.0, 4:2:0. The first two are M0 extractions from the scalable
+// encoder, the last is an avmenc 10-bit moving pattern (QP 138, lag 0).
+// A block at column zero straddles the right edge, leaving only the
+// immediate above neighbour for mrl_index or skip_txfm (§5.20.4).
+const PARTIAL_EDGE: &[PartialEdge] = &[
+    PartialEdge {
+        data: include_bytes!("data/avm-edge-24x24.obu"),
+        depth: 8,
+        size: (24, 24),
+        count: 1,
+        digest: "d5f2fa92803956c85e51dc8c9b2818715d0d88925d8eaa8063cc03d6afae500f",
+    },
+    PartialEdge {
+        data: include_bytes!("data/avm-edge-48x32.obu"),
+        depth: 8,
+        size: (48, 32),
+        count: 2,
+        digest: "2aadcd817ee5a9177488ce98d77a09e44728eb347a7863d6bb9ede9b3c72ac6b",
+    },
+    PartialEdge {
+        data: include_bytes!("data/avm-edge-24x48-10.obu"),
+        depth: 10,
+        size: (24, 48),
+        count: 3,
+        digest: "30ed80b3d19d991787155c648791a538b7c461cca2cbe04556aeeac7a783b879",
+    },
+];
+
+#[test]
+fn partial_edge_blocks_count_each_available_neighbour_once() {
+    for case in PARTIAL_EDGE {
+        let pictures = decode(&assemble(case.data, &[(0, case.data.len())]));
+        assert_eq!(pictures.len(), case.count);
+        for p in &pictures {
+            assert_eq!(p.size(), case.size);
+            assert_eq!(p.bit_depth(), case.depth);
+        }
+        assert_eq!(pixel_hash(&pictures), case.digest, "{:?}", case.size);
+    }
+}
+
+#[test]
+#[ignore = "requires the AVM v1.0.0 avmdec reference decoder on PATH"]
+fn partial_edge_blocks_match_avm() {
+    for case in PARTIAL_EDGE {
+        let units = assemble(case.data, &[(0, case.data.len())]);
+        let bytes = grain::avm_output(&units, OutputMode::Reconstruction);
+        assert_eq!(
+            format!("{:x}", Sha256::digest(&bytes)),
+            case.digest,
+            "{:?}",
+            case.size
+        );
+        let mut got = Vec::new();
+        for_each_chunk(&decode(&units), |row| got.extend_from_slice(row));
+        assert_eq!(got, bytes, "{:?}", case.size);
+    }
+}
+
 #[test]
 fn single_ten_bit_key() {
     reconstructed(
