@@ -237,7 +237,7 @@ impl Mp4Records {
             .map_or(0..u128::MAX, |edit| edit.audio_interval(output_rate));
         // Even when a sample has no duration, the end of its edit may
         // bound the gap or prove the packet is outside the presentation.
-        clip_samples(sample.clock()?, output_rate, window)
+        clip_samples(sample.clock()?, output_rate, window, None)
     }
 
     pub(crate) fn audible_samples_at(&self, id: FrameId, output_rate: u32) -> Option<Range<usize>> {
@@ -270,7 +270,7 @@ impl Mp4Records {
             } else {
                 interval
             };
-            return clip_samples(sample.clock()?, output_rate, window);
+            return clip_samples(sample.clock()?, output_rate, window, Some(config));
         }
         audible_samples(
             sample.clock()?,
@@ -1047,7 +1047,7 @@ fn audible_samples(
         (Some(config), Some(_)) => decoded_window(skip..stop, config, rate),
         _ => skip..stop,
     };
-    clip_samples(clock, rate, window)
+    clip_samples(clock, rate, window, config)
 }
 
 // Translate an actual edit to the raw decoder's sample coordinates. Keep the
@@ -1078,7 +1078,12 @@ fn decoded_window(window: Range<u128>, config: &AudioConfig, output_rate: u32) -
     window.start + offset..window.end.saturating_add(offset)
 }
 
-fn clip_samples(clock: SampleClock, rate: u32, window: Range<u128>) -> Option<Range<usize>> {
+fn clip_samples(
+    clock: SampleClock,
+    rate: u32,
+    window: Range<u128>,
+    config: Option<&AudioConfig>,
+) -> Option<Range<usize>> {
     let start = to_pcm(clock, rate, clock.dts.into());
     let end = if clock.duration > 0 {
         to_pcm(
@@ -1086,6 +1091,14 @@ fn clip_samples(clock: SampleClock, rate: u32, window: Range<u128>) -> Option<Ra
             rate,
             u128::from(clock.dts) + u128::from(clock.duration),
         )
+    } else if let Some(AudioConfig::AAC(asc)) = config
+        && let Some(samples) = asc.output_samples_per_frame()
+        && let Some(hz) = asc.output_sample_rate().and_then(NonZeroU32::new)
+    {
+        // An MP4 AAC access unit has one raw data block. A missing duration
+        // cannot extend it to the end of the edit. Scale the block at its
+        // own clock, including when SBR is only identified during decoding.
+        start + scale_ticks(u128::from(samples), hz, rate)
     } else {
         u128::MAX
     };
@@ -1442,6 +1455,36 @@ mod tests {
         assert_eq!(
             audible_samples(clock, 48000, None, Some(&config)),
             Some(0..960)
+        );
+        // A real stts duration takes precedence. Without one use the ASC
+        // before intersecting the edit, including delay and complete trims.
+        let unknown = SampleClock {
+            duration: 0,
+            ..clock
+        };
+        assert_eq!(
+            audible_samples(unknown, 48_000, None, Some(&config)),
+            Some(0..960)
+        );
+        let after = AudioPresentation {
+            skip_samples: 480,
+            play_samples: 240_u64.try_into().ok(),
+        };
+        assert_eq!(
+            audible_samples(unknown, 48_000, Some((after, 24_000)), Some(&config)),
+            Some(0..0)
+        );
+        assert_eq!(
+            audible_samples(
+                SampleClock {
+                    duration: 959,
+                    ..clock
+                },
+                48_000,
+                None,
+                Some(&config)
+            ),
+            Some(0..1_918)
         );
     }
 

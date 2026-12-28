@@ -199,27 +199,82 @@ fn compressed(s: &AnalysisSession, ids: &[FrameId]) -> Vec<u8> {
     result
 }
 
-#[test]
-fn he_aac_v2_in_mp4_preserves_the_adts_output_and_ps_source_bits() {
-    use wire_codec::BitHit;
-
-    let adts = Inputs::from_bytes(
+fn he_aac_adts() -> AnalysisSession {
+    Inputs::from_bytes(
         "ps.aac",
         Bytes::from_static(include_bytes!("../../decode/src/test_he_aac_v2.aac")),
         None,
     )
-    .unwrap();
-    let packets: Vec<_> = adts
-        .frames
+    .unwrap()
+}
+
+fn adts_packets(adts: &AnalysisSession) -> Vec<&[u8]> {
+    adts.frames
         .iter()
         .map(|f| adts.source.slice(f.payload_range.clone()).unwrap())
-        .collect();
-    // ES_Descriptor / MPEG-4 Audio DecoderConfig / explicit PS ASC /
-    // predefined SLConfig. The mono 24 kHz core produces 48 kHz stereo.
-    let esds = [
-        0, 0, 0, 0, 3, 27, 0, 0, 0, 4, 19, 0x40, 0x15, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 5, 4, 0xeb,
-        0x09, 0x88, 0, 6, 1, 2,
-    ];
+        .collect()
+}
+
+// ES_Descriptor / MPEG-4 Audio DecoderConfig / explicit PS ASC /
+// predefined SLConfig. The mono 24 kHz core produces 48 kHz stereo.
+const PS_ESDS: [u8; 33] = [
+    0, 0, 0, 0, 3, 27, 0, 0, 0, 4, 19, 0x40, 0x15, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 5, 4, 0xeb,
+    0x09, 0x88, 0, 6, 1, 2,
+];
+
+fn implicit_ps_esds() -> Vec<u8> {
+    let mut implicit = PS_ESDS.to_vec();
+    implicit[5] -= 2; // ES_Descriptor
+    implicit[10] -= 2; // DecoderConfigDescriptor
+    implicit[25] = 2; // DecoderSpecificInfo
+    implicit.splice(26..30, [0x13, 0x08]);
+    implicit
+}
+
+#[test]
+fn aac_zero_duration_tail_cannot_claim_the_whole_remaining_edit() {
+    let adts = he_aac_adts();
+    let mut packets = adts_packets(&adts);
+    packets.push(&[0]); // Single-channel element missing its channel data.
+    for (end, samples) in [(12_288, 12_288), (12_799, 12_799), (200_000, 14_336)] {
+        let movie = audio_movie(
+            b"mp4a",
+            b"esds",
+            &[(6, 2_048), (1, 0)],
+            &[AudioChunk {
+                channels: 1,
+                sample_size: 16,
+                config: &implicit_ps_esds(),
+                packets: &packets,
+            }],
+            Some((0, end)),
+        );
+        let ids = track(&movie, 1);
+        let tail = ids[6];
+        assert!(playback().audio().decode_audio(&movie, tail).is_err());
+        assert_eq!(movie.mp4_record(tail).unwrap().clock().unwrap().duration, 0);
+        assert_eq!(movie.audio_duration_us(tail), Some(42_667));
+        let c = analyze_audio_context(playback().audio(), &movie, tail, 1, &false.into()).unwrap();
+        assert_eq!(c.samples(), samples, "edit ends at {end}");
+        assert!(c.span(tail).is_none());
+        if samples > 12_288 {
+            assert_eq!(
+                c.pcm.gaps.as_slice(),
+                std::slice::from_ref(&(12_288..samples))
+            );
+        } else {
+            assert!(c.pcm.gaps.is_empty());
+        }
+    }
+}
+
+#[test]
+fn he_aac_v2_in_mp4_preserves_the_adts_output_and_ps_source_bits() {
+    use wire_codec::BitHit;
+
+    let adts = he_aac_adts();
+    let packets = adts_packets(&adts);
+    let esds = PS_ESDS;
     let movie = single_audio_chunk(b"mp4a", 2, (b"esds", &esds), 2_048, &packets, None);
     let ids = track(&movie, 1);
     assert_eq!(ids.len(), 6);
@@ -255,11 +310,7 @@ fn he_aac_v2_in_mp4_preserves_the_adts_output_and_ps_source_bits() {
 
     // Same packets. The ASC declares only the mono 24 kHz LC core.
     // The SBR/PS extension becomes known when a packet is decoded.
-    let mut implicit = esds.to_vec();
-    implicit[5] -= 2; // ES_Descriptor
-    implicit[10] -= 2; // DecoderConfigDescriptor
-    implicit[25] = 2; // DecoderSpecificInfo
-    implicit.splice(26..30, [0x13, 0x08]);
+    let implicit = implicit_ps_esds();
     let core = single_audio_chunk(b"mp4a", 1, (b"esds", &implicit), 2_048, &packets, None);
     let core_ids = track(&core, 1);
     let core_id = core_ids[5];
