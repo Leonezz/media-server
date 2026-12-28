@@ -38,7 +38,12 @@ fn intra_tiles(
     residual: &LeafCuResidual,
     frame: &mut PictureBuffer,
 ) -> std::result::Result<(), DecodeError> {
-    if info.tree != TreeType::SingleTree
+    let global_dual = walker.slice_header().sh_slice_type == SliceType::I
+        && walker
+            .sps()
+            .partition_constraints
+            .qtbtt_dual_tree_intra_flag;
+    if (info.tree != TreeType::SingleTree && !global_dual)
         || info.isp_split != IspSplitType::NoSplit
         || info.cu_sbt_flag
         || info.lfnst_idx != 0

@@ -1993,7 +1993,7 @@ fn chroma_group_limits_follow_the_active_resampled_picture() {
 }
 
 // VTM 24.0 low-delay, synthetic moving gradients. Log2MaxTbSize=5,
-// DualITree=0. The statistics digest counts original CUs, including
+// single or dual tree. The digest counts original luma CUs, including
 // those with no coded Y, and never the transform partitions.
 fn check_tb32(
     stream: &[u8],
@@ -2195,6 +2195,199 @@ fn omitted_tiled_luma_flag_cannot_commit_a_picture_even_without_a_hash() {
                 let fresh = decoder.decode(&frames[0]).unwrap().unwrap();
                 same_picture(&first, &fresh);
             }
+        }
+    }
+}
+
+// VTM 24.0, 10-bit 4:2:0, DualITree=1 and Log2MaxTbSize=5.
+// D_BLOCK_STATISTICS_ALL supplies the original luma CU trace. The
+// chroma tree has its own splits and must not add overlapping CUs.
+#[test]
+fn dual_transform_trees_share_the_cabac_stream_and_keep_component_boundaries() {
+    // 144x144 CTU64, MIP and CCLM on the first 64x64 region.
+    // Every component has four TBs. Damage the last WPP row after
+    // both trees and ensure that neither pixels nor context survive.
+    let stream = include_bytes!("../vtm-wpp-tb32-dual-p.vvc");
+    let p = check_tb32(
+        stream,
+        &[37, 31],
+        "bc6a637349b03131a42feedb9477d3f1e338f4616902d8d6a044c21095ab8c1d",
+        "2d7a74b0a3f60ca8db7777846bde3efdde155843101bbf22309b46091402bdd4",
+        [
+            "29c478cf26f4d06cbed05ddecce2926f77152bd64f0f9cbc4637e9d5947534ac",
+            "40933fcac39bd41cf962818c42c1e12ef7512f8e38ef03c0c225c218fa30dbfb",
+            "6e027d669b3be057b66883aed38a215117cd4416c1adeff174d3d11d04866bd8",
+        ],
+    );
+    let y = p[0].block_map().unwrap().at(63, 63).unwrap();
+    assert_eq!((y.rect.width, y.rect.height, y.intra_mode), (64, 64, None));
+    check_intra_row_tail(
+        stream,
+        246,
+        81,
+        [
+            "40933fcac39bd41cf962818c42c1e12ef7512f8e38ef03c0c225c218fa30dbfb",
+            "6e027d669b3be057b66883aed38a215117cd4416c1adeff174d3d11d04866bd8",
+        ],
+    );
+
+    // 104x88 with no wavefronts. Both trees split implicitly at
+    // the right and bottom edges, including the final 8x8 corner.
+    let edge = check_tb32(
+        include_bytes!("../vtm-dual-tb32-edge.vvc"),
+        &[],
+        "71afa1e421d87667f59e47ed98a4b6f5bcb6ec1fe7c69fec4d2bf4dc8967fa7d",
+        "2fd69f8d13a28e52a35a7cb234520d03f9200a73f52f4f1a36178a3a90dda7ba",
+        [
+            "4a2a8a4384478afe2fd1e6d120191a66e6221d70682fec6a314637a929a4ca56",
+            "8e05657aa890cda3f7b42444a85af78293c5991802a4a0c95dfb429aeb444ac0",
+            "9ed05542bde54366b4b507abe656e04c60e58e6187bf70ae75a983260bc59f17",
+        ],
+    );
+    let corner = edge[0].block_map().unwrap().at(103, 87).unwrap();
+    assert_eq!(
+        (corner.rect.width, corner.rect.height, corner.qt_depth),
+        (8, 8, 3)
+    );
+}
+
+#[test]
+fn dual_chroma_uses_the_original_cu_centre_for_mode_and_qp() {
+    // CTU128, implicit WPP offsets and two following B pictures.
+    // At (0,64) the 64x64 chroma CU uses IntraPredModeC=50.
+    // Sampling the first TB centre would remap that mode to 66.
+    let b = check_tb32(
+        include_bytes!("../vtm-wpp-tb32-dual-b.vvc"),
+        &[],
+        "adcd786c6653a0de5af72c97e9761655fc82fe77a556dc8380af0d4c89e6ea8a",
+        "6bff844eab302053542c0b44742a6ca713f4cddecfc31af5af290b7f5923c9e1",
+        [
+            "5c50664c5a8e53025870626a8db1a18b9bce107943a57a09e7edbbf6807bc84d",
+            "2e975fd27b79feddfe4249c9479818063cd0f7152e64f87d5bc6d9eba3251576",
+            "8e70d2ee8fc72d1c7a6ad21a961f6e3aa00e6b14ea0317a4052bae4219822c9e",
+        ],
+    );
+    let map = b[0].block_map().unwrap();
+    assert_eq!(map.ctu_size, 128);
+    assert_eq!(map.at(16, 80).unwrap().intra_mode, Some(50));
+    assert_eq!(map.at(32, 96).unwrap().intra_mode, Some(0));
+
+    // A checkerboard in the top-left quarter changes the local
+    // QpY. VTM reports QP_Chroma=22 for the entire first chroma CU.
+    let qp = check_tb32(
+        include_bytes!("../vtm-dual-tb32-qp.vvc"),
+        &[178, 163],
+        "71b35c81108c6415b4fad741dcc2d6f1c0e6a677e2698e843e9b12bf175abc73",
+        "88d87eab5ff0099ad0799ad66c1a88fcdccdf634e6c9f3cb675fb1e606e87a08",
+        [
+            "13d2e3c0663c3a5813179c1157bac9e598b5b4e3907a754bc589c45dcd5d6ae6",
+            "3b96424c25f7401d40c40af958ae24bdc01f55fb7e7b996516ef14acbcf9361a",
+            "85b27777de3a979f210586af3f5a18297389d3889e070e2a26f16d3c611b4b95",
+        ],
+    );
+    let map = qp[0].block_map().unwrap();
+    assert_eq!(map.at(16, 16).unwrap().qp_y, 30);
+    assert_eq!(map.at(32, 32).unwrap().qp_y, 22);
+}
+
+#[test]
+fn dual_chroma_offsets_and_transform_skip_follow_the_first_coded_tu() {
+    // Sparse chroma impulses. The first TU has no residual. At
+    // (16,0) only Cr uses TS, at (16,16) both components do. The
+    // 64x64 luma CU has no coded Y, even with MaxTsSize=32.
+    let stream = include_bytes!("../vtm-dual-tb32-chroma.vvc");
+    let chroma = check_tb32(
+        stream,
+        &[160],
+        "093d0dd5e65e367ead84842dadac1f3052c3fe44d43abedf19814b24d62b1f58",
+        "c5fe67d663bee04fa47eacaeb67660ca4c86090fd1635d713a415d45845f6416",
+        [
+            "deb8ae5d4ba87df960d1ac29f26d1ab32af36a1552ecc760dfa738a48dac3c9c",
+            "0c18c91177373e17f7be9c8ebe28a9c4a5302afc69095c3d17153cba255a48f6",
+            "55d4f6d73ffbaf887633731f466256e9833a9b079cc58f3b0e7f6f109eb75644",
+        ],
+    );
+    assert_eq!(
+        assemble(stream)[0]
+            .config()
+            .sequence()
+            .sps_log2_transform_skip_max_size_minus2,
+        Some(3)
+    );
+    assert_eq!(
+        chroma[0]
+            .block_map()
+            .unwrap()
+            .at(63, 63)
+            .unwrap()
+            .rect
+            .width,
+        64
+    );
+
+    // Both 64x8 and 8x64 chroma CUs in luma coordinates. At
+    // (0,64) the second TU reads adjustment 1, shared with the next
+    // CUs at (0,80) and (0,96). The rightmost pair uses adjustment 2
+    // in the first CTU row.
+    let rect = include_bytes!("../vtm-dual-tb32-rect.vvc");
+    check_tb32(
+        rect,
+        &[279, 279],
+        "4a5391f717934bc6b402ead92e673c8eda479f23193274cb5946d5341f67eab6",
+        "f4a1937bbd7fb0e1deba3baea08c5a39d1517060c62ae9d480ecbdf2857b9ce7",
+        [
+            "5308f11ecbcc9c375cc2eec8406d55243199efd9fc5c13b6af57a2256d4f8fae",
+            "8eb7320faf23afa7b4a7d8a50febc56374956ab958989346cecf4a0e8b93568f",
+            "4c57a09b29083e0643791a40a9b0f10f7020e26ffe757a9a1b466c9a354d51c9",
+        ],
+    );
+    let frames = assemble(rect);
+    assert_eq!(frames[0].config().picture().pps_cb_qp_offset_list, [3, -4]);
+    assert_eq!(
+        frames[0]
+            .picture_header()
+            .ph_cu_chroma_qp_offset_subdiv_intra_slice,
+        Some(0)
+    );
+}
+
+#[test]
+fn dual_luma_cannot_skip_an_actual_transform_flag_in_the_fourth_tu() {
+    // VTM produces identical YUV for these two streams. Only the
+    // second one signals a zero Y transform_skip_flag at (32,32).
+    let valid = include_bytes!("../vtm-dual-tb32-luma.vvc");
+    let good = check_tb32(
+        valid,
+        &[175],
+        "11c3f0efeddd95be57776821f59ab671f375e2b8011b6aeb039707498e3fb8c8",
+        "1838423f09a7b2180dc6f48bf2ae9178c7c46c03afbb1862f35853ff02e89f91",
+        [
+            "76b7e0e7b8a4a6b59cecc61238cc043bf6954d1bd8d7206b0817df9aa116972d",
+            "1622a9cbe3027c1fb45ca8ec8760e7c97d6e06c1e4d5a00c9b33dd6cc76809bd",
+            "c30e2ff0423122c16bec7f30e10dbac0af749c2c12bf07cae1b5c824e11b2502",
+        ],
+    );
+    let stream = include_bytes!("../vtm-dual-tb32-ts32.vvc");
+    let first = &assemble(valid)[0];
+    for frames in [assemble(stream), without_suffix_sei_from(stream, 0)] {
+        assert_eq!(
+            frames[0].config().sequence().sps_qtbtt_dual_tree_intra_flag,
+            Some(true)
+        );
+        for mut decoder in [
+            Decoder::default(),
+            Decoder::with_block_maps(1),
+            Decoder::with_block_maps(BUDGET),
+        ] {
+            assert!(matches!(
+                decoder.decode(&frames[0]),
+                Err(DecodeError::Unsupported("tiled luma transform skip syntax"))
+            ));
+            assert!(matches!(
+                decoder.decode_without_block_map(&frames[1]),
+                Err(DecodeError::MissingReference)
+            ));
+            same_picture(&good[0], &decoder.decode(first).unwrap().unwrap());
         }
     }
 }

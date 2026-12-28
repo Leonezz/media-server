@@ -435,8 +435,7 @@ fn row_layout_supported(config: &VvcConfig) -> bool {
     let seq = config.sequence();
     config.is_independent_layer()
         && seq.prefix.sps_chroma_format_idc == VvcChromaFormat::Yuv420
-        && (!tiled_transforms(config)
-            || (seq.sps_qtbtt_dual_tree_intra_flag != Some(true) && !chroma_bdpcm(config)))
+        && (!tiled_transforms(config) || !chroma_bdpcm(config))
         && !seq.sps_palette_enabled_flag
 }
 

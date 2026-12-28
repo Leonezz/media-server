@@ -482,38 +482,12 @@ impl<'a, 's> Reader<'a, 's> {
         if let Some(qp) = &self.qp {
             qp.prepare(&mut tools, &mut info);
         }
-        let mut reader = LeafCuReader::new(&mut self.arith, &mut self.ctx.leaf, tools)
-            .with_tree_type(tree)
-            .with_mode_type(modes as u8);
         if tree == TreeType::DualTreeChroma {
-            if cu.x + cu.w > self.splits.pic_w || cu.y + cu.h > self.splits.pic_h {
-                return Err(DecodeError::InconsistentPicture);
-            }
-            // §8.4.4. The co-located luma mode is sampled at the
-            // centre. Without a global dual tree the SPS controls CCLM.
-            let centre = self.neighbours.index(cu.x + cu.w / 2, cu.y + cu.h / 2);
-            let mode = self.neighbours.cells[centre].mode;
-            if mode.pred_mode != Some(CuPredMode::Intra) {
-                return Err(DecodeError::InconsistentPicture);
-            }
-            let luma = if mode.mip {
-                INTRA_PLANAR
-            } else {
-                mode.intra_pred_mode_y
-            };
-            reader
-                .decode_dual_chroma(
-                    &mut info,
-                    &mut residual,
-                    luma,
-                    self.tools.cclm_enabled && cclm,
-                )
-                .map_err(backend)?;
-            // §8.7.1. A chroma leaf uses QpY at its luma centre
-            // without advancing the luma predictor.
-            info.cu_qp_delta_val = i32::from(self.neighbours.cells[centre].qp_delta);
+            self.read_chroma(tools, &mut info, &mut residual, modes, cclm)?;
         } else {
-            reader
+            LeafCuReader::new(&mut self.arith, &mut self.ctx.leaf, tools)
+                .with_tree_type(tree)
+                .with_mode_type(modes as u8)
                 .decode(&mut info, &mut residual, &self.neighbours.leaf(cu))
                 .map_err(backend)?;
         }
