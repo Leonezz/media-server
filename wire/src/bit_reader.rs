@@ -94,11 +94,26 @@ pub trait BitRead {
         Ok(self.read_bits(count)? as u32)
     }
 
-    fn skip_bits(&mut self, mut count: u32) -> WireCodecResult<()> {
-        while count > 0 {
-            let step = count.min(64);
-            let _ = self.read_bits(step)?;
-            count -= step;
+    /// Discard a logical range. Streaming sources can reach EOF partway
+    /// through a read. Report the whole request, including complete chunks.
+    fn skip_bits(&mut self, count: u32) -> WireCodecResult<()> {
+        let mut skipped = 0;
+        while skipped < count {
+            let step = (count - skipped).min(u64::BITS);
+            self.read_bits(step).map_err(|mut error| {
+                if let WireCodecError::UnexpectedEof {
+                    needed,
+                    remaining,
+                    unit: "bits",
+                    ..
+                } = &mut error
+                {
+                    *needed = count as usize;
+                    *remaining += skipped as usize;
+                }
+                error
+            })?;
+            skipped += step;
         }
         Ok(())
     }
@@ -195,6 +210,22 @@ pub trait BitRead {
     }
 }
 
+/// Fixed buffers have no escape state. Match a single read's commit
+/// boundary even when the requested range is wider than a machine word.
+#[inline]
+pub(crate) fn skip_contiguous(
+    total: usize,
+    position: &mut usize,
+    count: u32,
+) -> WireCodecResult<()> {
+    let available = total.saturating_sub(*position);
+    if count as usize > available {
+        return Err(WireCodecError::eof_bits(count as usize, available));
+    }
+    *position += count as usize;
+    Ok(())
+}
+
 /// MSB-first (big-endian bit order) reader over `&[u8]` — used by H.264, HEVC, VP9, AV1, AAC.
 #[derive(Debug, Clone)]
 pub struct MsbBitReader<'a> {
@@ -286,6 +317,11 @@ impl<'a> BitRead for MsbBitReader<'a> {
         if rem != 0 {
             self.bit_pos = (self.bit_pos + (8 - rem)).min(self.total_bits());
         }
+    }
+
+    #[inline]
+    fn skip_bits(&mut self, count: u32) -> WireCodecResult<()> {
+        skip_contiguous(self.total_bits(), &mut self.bit_pos, count)
     }
 
     #[inline]
@@ -383,6 +419,11 @@ impl<'a> BitRead for LsbBitReader<'a> {
         if rem != 0 {
             self.bit_pos = (self.bit_pos + (8 - rem)).min(self.total_bits());
         }
+    }
+
+    #[inline]
+    fn skip_bits(&mut self, count: u32) -> WireCodecResult<()> {
+        skip_contiguous(self.total_bits(), &mut self.bit_pos, count)
     }
 
     #[inline]

@@ -302,6 +302,15 @@ impl<S: TracedBitSource> BitRead for InspectBitReader<S> {
         Ok(v)
     }
 
+    fn skip_bits(&mut self, count: u32) -> WireCodecResult<()> {
+        let result = self.source.skip_bits(count);
+        if !self.silent {
+            self.source
+                .flush_escapes(self.base_byte, self.builder.ebsp_escapes_mut());
+        }
+        result
+    }
+
     #[inline]
     fn is_byte_aligned(&self) -> bool {
         self.source.is_byte_aligned()
@@ -348,7 +357,14 @@ impl<S: TracedBitSource> BitCursor for InspectBitReader<S> {
         groups: BitGroupRange,
         count: u32,
     ) -> WireCodecResult<()> {
-        let ((), span) = self.read_spanned(scope, BitCoding::Group, |s| s.skip_bits(count))?;
+        // A group implied by an earlier symbol owns no physical bits.
+        // Leave any escape at this boundary to the next actual read.
+        let span = if count == 0 {
+            BitSpan::empty(self.current_pos(), S::BIT_ORDER)
+        } else {
+            self.read_spanned(scope, BitCoding::Group, |s| s.skip_bits(count))?
+                .1
+        };
         if !self.silent {
             self.builder.push_node(
                 scope.scope_descriptor(),

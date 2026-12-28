@@ -285,6 +285,11 @@ impl<R: BitRead + ?Sized> BitRead for BitReadCursor<'_, R> {
     }
 
     #[inline(always)]
+    fn skip_bits(&mut self, count: u32) -> WireCodecResult<()> {
+        self.0.skip_bits(count)
+    }
+
+    #[inline(always)]
     fn is_byte_aligned(&self) -> bool {
         self.0.is_byte_aligned()
     }

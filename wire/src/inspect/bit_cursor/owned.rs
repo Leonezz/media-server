@@ -1,6 +1,6 @@
 //! Owned MSB-first and LSB-first bit sources with direct wire coordinates.
 use crate::{
-    bit_reader::BitRead,
+    bit_reader::{BitRead, skip_contiguous},
     errors::{WireCodecError, WireCodecResult},
     inspect::tree::{BitOrder, BitPos},
 };
@@ -89,6 +89,11 @@ impl<B: AsRef<[u8]>> BitRead for OwnedMsbBitReader<B> {
         if rem != 0 {
             self.bit_pos = (self.bit_pos + (8 - rem)).min(self.total_bits());
         }
+    }
+
+    #[inline]
+    fn skip_bits(&mut self, count: u32) -> WireCodecResult<()> {
+        skip_contiguous(self.total_bits(), &mut self.bit_pos, count)
     }
 
     #[inline]
@@ -188,6 +193,11 @@ impl<B: AsRef<[u8]>> BitRead for OwnedLsbBitReader<B> {
         if rem != 0 {
             self.bit_pos = (self.bit_pos + (8 - rem)).min(self.total_bits());
         }
+    }
+
+    #[inline]
+    fn skip_bits(&mut self, count: u32) -> WireCodecResult<()> {
+        skip_contiguous(self.total_bits(), &mut self.bit_pos, count)
     }
 
     #[inline]
