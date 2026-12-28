@@ -142,6 +142,21 @@ pub enum MoqtTransportAction {
     },
 }
 
+fn initiated_locally(role: MoqEndpointRole, id: StreamId) -> bool {
+    matches!(
+        (role, id.initiator()),
+        (MoqEndpointRole::Client, moq_quinn_proto::Side::Client)
+            | (MoqEndpointRole::Server, moq_quinn_proto::Side::Server)
+    )
+}
+
+/// A responder's FIN can follow the reply in a separate write (FETCH).
+/// A bare FIN acknowledging the peer's completed response can drain lazily.
+pub(crate) fn terminal_reply(role: MoqEndpointRole, id: StreamId, bytes: &[u8], fin: bool) -> bool {
+    fin && id.dir() == moq_quinn_proto::Dir::Bi
+        && (!bytes.is_empty() || !initiated_locally(role, id))
+}
+
 #[derive(Clone, PartialEq, Eq)]
 pub enum MoqtSessionEvent {
     Discovery(DiscoveryEvent),
@@ -571,8 +586,8 @@ impl MoqtSessionEngine {
             MoqtTransportAction::WriteStream {
                 stream_id,
                 bytes,
-                fin: true,
-            } => stream_id.dir() == moq_quinn_proto::Dir::Bi && !bytes.is_empty(),
+                fin,
+            } => terminal_reply(self.role, *stream_id, bytes, *fin),
             _ => false,
         }) || self
             .outbound_subgroups
@@ -643,11 +658,7 @@ impl MoqtSessionEngine {
 
         // A late FIN or response after cancellation still belongs to a local
         // stream. Never register it as a new peer request.
-        let local = matches!(
-            (self.role, stream_id.initiator()),
-            (MoqEndpointRole::Client, moq_quinn_proto::Side::Client)
-                | (MoqEndpointRole::Server, moq_quinn_proto::Side::Server)
-        );
+        let local = initiated_locally(self.role, stream_id);
         if !self.control.established() {
             self.defer_stream(stream_id, data, fin);
             return;

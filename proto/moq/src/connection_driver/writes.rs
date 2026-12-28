@@ -351,7 +351,7 @@ impl QuicMoqConnectionDriver {
                 moqt.end_outbound_stream(id);
             }
             if let Some(request_id) = retired.fetch {
-                moqt.notify_fetch_finished(request_id);
+                moqt.notify_fetch_stopped(request_id);
             }
             moqt.notify_stream_stopped(id);
         }

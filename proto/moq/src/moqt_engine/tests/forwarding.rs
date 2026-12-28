@@ -331,7 +331,6 @@ fn implicit_publisher_priority_and_malformed_properties_are_track_local() {
         matches!(rx.drain_events().as_slice(),[MoqtSessionEvent::Object{request_id,event:ObjectEvent::MalformedTrack}] if *request_id==request)
     );
     assert!(!rx.is_closed());
-    rx.cancel_upstream(request, StreamResetErrorCode::MalformedTrack);
     assert!(!rx.subscriptions.contains_key(&request));
     assert!(rx.drain_actions().iter().any(|a| matches!(
         a,

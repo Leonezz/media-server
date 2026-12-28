@@ -15,14 +15,14 @@ use moq_adapter::egress::{SubscriptionRange, SubscriptionSettings};
 use moq_formats::{
     primitives::{FullTrackName, Location, PublisherPriority, RequestId, TrackAlias},
     transport::{
-        error_codes::{PublishDoneCode, RequestErrorCode},
+        error_codes::{PublishDoneCode, RequestErrorCode, StreamResetErrorCode},
         messages::{PublishStateNotifyMessage, RequestUpdateMessage},
         params::{LocationFilter, MessageParameter, TrackPropertySummary},
     },
 };
 use moq_quinn_proto::StreamId;
 
-use super::{MAX_PENDING_STREAMS, MoqtSessionEngine};
+use super::{MAX_PENDING_STREAMS, MoqtSessionEngine, MoqtSessionEvent, ObjectEvent, ObjectMode};
 use crate::errors::{MoqProtoError, MoqProtoResult};
 pub(super) use delivery::OutboundDelivery;
 pub(super) use inbound::{LiveObject, SubgroupRecipients};
@@ -223,6 +223,45 @@ impl MoqtSessionEngine {
                     request_id: id,
                     state: msg,
                 });
+        }
+    }
+
+    /// §12.1 scopes the failure to the sending publisher and full track
+    /// name. Include pending subscriptions, all aliases and standalone
+    /// FETCHes. Retiring a parent already stops its associated Fills.
+    pub(super) fn cancel_malformed_track(&mut self, track: &FullTrackName) {
+        let affected: Vec<_> = self
+            .subscriptions
+            .iter()
+            .filter_map(|(&id, sub)| {
+                (sub.role == Role::Subscriber && sub.track == *track)
+                    .then_some((id, sub.phase.alias().is_some()))
+            })
+            .chain(self.inbound_fetches.iter().filter_map(|(&id, fetch)| {
+                (fetch.subscription.is_none() && fetch.track == *track).then_some((id, false))
+            }))
+            .collect();
+        for (request_id, established) in affected {
+            let peer = self.peer_req_id_to_stream.contains_key(&request_id);
+            self.cancel_upstream(request_id, StreamResetErrorCode::MalformedTrack);
+            let event = if established && self.cfg.object_mode == ObjectMode::Opaque {
+                // The relay also has to withdraw the cache and terminate
+                // downstream readers. Preserve the offending source ID.
+                MoqtSessionEvent::Object {
+                    request_id,
+                    event: ObjectEvent::MalformedTrack,
+                }
+            } else if peer {
+                MoqtSessionEvent::RequestCancelled { request_id }
+            } else {
+                MoqtSessionEvent::RequestRejected {
+                    request_id,
+                    error_code: RequestErrorCode::MalformedTrack,
+                    retry_after: None,
+                    reason_bytes: 0,
+                }
+            };
+            self.pending_events.push(event);
         }
     }
 

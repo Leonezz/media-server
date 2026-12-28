@@ -1065,7 +1065,7 @@ impl QuicMoqConnectionDriver {
                         if self.reset_in_progress(stream_id) {
                             continue;
                         }
-                        self.delivery.track_write(stream_id, &bytes, fin);
+                        self.delivery.track_write(self.role, stream_id, &bytes, fin);
                         self.enqueue_stream_write(now, stream_id, bytes, fin);
                     }
                     MoqtTransportAction::SetStreamPriority {
