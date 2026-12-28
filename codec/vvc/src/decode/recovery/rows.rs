@@ -325,7 +325,7 @@ impl<'a, 's> Reader<'a, 's> {
         if parent != Modes::All {
             return Ok(parent);
         }
-        // §7.4.12.4 ModeTypeCondition for P slices in 4:2:0.
+        // §7.4.12.4 ModeTypeCondition for inter slices in 4:2:0.
         let area = cu.w * cu.h;
         match split {
             Split::Qt | Split::Tt(_) if area == 64 => return Ok(Modes::Intra),
@@ -374,7 +374,7 @@ impl<'a, 's> Reader<'a, 's> {
                 return Err(DecodeError::InconsistentPicture);
             }
             // §8.4.4. The co-located luma mode is sampled at the
-            // centre, and a P slice uses the SPS CCLM enable directly.
+            // centre, and inter slices use the SPS CCLM enable directly.
             let centre = self.neighbours.index(cu.x + cu.w / 2, cu.y + cu.h / 2);
             let mode = self.neighbours.cells[centre].mode;
             if mode.pred_mode != Some(CuPredMode::Intra) {

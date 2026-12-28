@@ -78,6 +78,14 @@ pub enum DecodeError {
     InconsistentPicture,
 }
 
+// H.266 §8.3.1 (208). Each DiffPicOrderCnt used for prediction
+// must fit in a signed 16-bit value, including across a POC wrap.
+fn diff_pic_order_cnt(poc: i32, reference: i32) -> Result<i32, DecodeError> {
+    i16::try_from(i64::from(poc) - i64::from(reference))
+        .map(i32::from)
+        .map_err(|_| DecodeError::InconsistentPicture)
+}
+
 /// Evaluate the selected configuration without linking the pixel backend.
 pub fn check_limits(config: &VvcConfig) -> Result<(), DecodeError> {
     if config.picture().prefix.pps_mixed_nalu_types_in_pic_flag {
@@ -381,7 +389,7 @@ fn use_subset_reader<S>(au: &CodedPicture<'_, S>) -> bool {
     (wpp || sao)
         && height > ctu
         && !single_row_tiles(config)
-        && slice.slice_type() == crate::access::VvcSliceType::P
+        && slice.slice_type() != crate::access::VvcSliceType::I
         && seq.prefix.sps_chroma_format_idc == VvcChromaFormat::Yuv420
         && seq.sps_max_luma_transform_size_64_flag == Some(true)
         && config.is_independent_layer()

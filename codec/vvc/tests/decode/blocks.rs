@@ -1272,22 +1272,110 @@ fn wide_wpp_amvp_recognizes_different_slots_for_one_picture() {
     assert_motion(p, (0, 64), 1, 1, [0, 64]);
 }
 
+// VTM 24.0 low-delay B, 96x96 4:2:0, CTUSize=64 and SAO. The
+// two WPP streams below have one active slot per list in POC 2.
+// L0 references POC 1 and L1 references POC 0. The explicit case
+// disables MMVD and sets MaxNumMergeCand=1.
+#[test]
+fn wide_wpp_b_slices_select_and_scale_each_reference_before_updating_history() {
+    const IDR: &str = "fa2a0dda5e18d6e539d04edfc80b10969c6f5af1a21daf7f9b1c8e3bbacbfb7d";
+    for (stream, offset, merge, trace, pixels) in [
+        (
+            &include_bytes!("../vtm-rpr-wpp-b-mmvd.vvc")[..],
+            14,
+            true,
+            "8b1efe04c4a883361cda47be5421f7935476cf3d750ba09a77be489a7a8562c0",
+            [
+                IDR,
+                "dbcc3ea865adb6ecb45215ab1866b6320a075343a24234a1a01b6007c5d853de",
+                "c7bb18525e5505f614d66f4b3e6eeaeb400d462e86b55fc2f4694308050ff21f",
+            ],
+        ),
+        (
+            &include_bytes!("../vtm-rpr-wpp-b-amvp.vvc")[..],
+            13,
+            false,
+            "c45fefbc527ca81b194d438f930d9364e83e92309c07882b419ffdb1f158b35f",
+            [
+                IDR,
+                "716446ff4df8e3b6efc8b642b3a6b95a033860a261dc3b52bb447f3c20a492dd",
+                "f69db98c3d4f9f6753a1ace5acfbd6d48d5d00cb6c9867dd44d505cbd96c4902",
+            ],
+        ),
+    ] {
+        let pictures = check_rows(stream, &[offset], trace, pixels);
+        if merge {
+            // The unrestricted walker instead selects B0, producing
+            // uni-L0 (+64) and painting the next row and POC incorrectly.
+            assert_motion(&pictures[1], (64, 63), 0, 0, [0, 96]);
+            assert_eq!(
+                pictures[1].block_map().unwrap().at(0, 64).unwrap().motion,
+                InterMotion::Translational([Some(coded(0, 0, 0, -32)); 2])
+            );
+        }
+        let unit = pictures[2].block_map().unwrap().at(0, 64).unwrap();
+        assert_eq!(unit.merge, merge);
+        assert_eq!(unit.skip, merge);
+        assert_eq!(
+            unit.motion,
+            InterMotion::Translational([Some(coded(0, 1, 0, -32)), Some(coded(0, 0, 0, -64))])
+        );
+    }
+}
+
+#[test]
+fn b_slice_sao_uses_the_signalled_row_and_tile_boundaries() {
+    // Two one-column WPP tiles in the first stream. A single CABAC
+    // engine across both rows, with WPP disabled, in the second.
+    check_rows(
+        include_bytes!("../vtm-rpr-wpp-b-tiles.vvc"),
+        &[9, 7, 5],
+        "9d2c9dcbc6db7fb23ad9c559eb5fc7f8ae758beb95a91da7883ebcb396034b6c",
+        [
+            "1a1e2c1f1e7e86ff152b077325e70e62dcfd4a12639a5f0e5eb495ea9046a612",
+            "b695953bbaea1a93d22d339bc606e67de44cd3b6e9ad353a894d808ded59d952",
+            "dbb019a0c01c3963cdc06d41411566d91f4dc5c61f30e4337c548effa76dac82",
+        ],
+    );
+    check_rows(
+        include_bytes!("../vtm-rpr-sao-b.vvc"),
+        &[],
+        "cbd246cd60aefca4a560b121026c2d008d0cd67841e18ced9b51d2107ed9d5fe",
+        [
+            "13f8a7242bd08319ad62b153647250aef0e1cbdd55234ade2b356cbee5fb7c11",
+            "65059303924fd5950c780a90e405fc24303dba5861e9902f0c4882fa59539eae",
+            "c647443403cce4ecb4303e903542b37d175f09587bdf699b69b6ac8a49521522",
+        ],
+    );
+}
+
 #[test]
 fn unverified_wavefront_prediction_never_commits_to_the_dpb() {
-    for (stream, index, reason) in [
+    for (stream, index, temporal, reason) in [
         (
             &include_bytes!("../vtm-rpr-wpp-intra.vvc")[..],
             1,
+            false,
             "WPP above-right intra samples",
         ),
         (
             &include_bytes!("../vtm-rpr-wpp-amvp-diff.vvc")[..],
             2,
+            true,
+            "WPP above-right AMVP",
+        ),
+        (
+            // B0 changes only the L1 predictor, taking its motion
+            // from (0, 32) to (0, 96). Both lists must be verified.
+            &include_bytes!("../vtm-rpr-wpp-b-amvp-diff.vvc")[..],
+            2,
+            false,
             "WPP above-right AMVP",
         ),
         (
             &include_bytes!("../vtm-rpr-wpp-tmvp-col.vvc")[..],
             2,
+            true,
             "WPP temporal merge candidate",
         ),
     ] {
@@ -1296,7 +1384,10 @@ fn unverified_wavefront_prediction_never_commits_to_the_dpb() {
         let mut support = super::DecodeSupport::default();
         for (i, au) in frames.iter().enumerate().take(index + 1) {
             let batch = order.observe(au, ()).unwrap();
-            assert_eq!(batch.references[0].collocated.is_some(), i == 2);
+            assert_eq!(
+                batch.references[0].collocated.is_some(),
+                temporal && i == index
+            );
             // The restriction depends on a decoded CU.
             support.advance(au, &batch).unwrap();
         }

@@ -3,7 +3,7 @@
 //! the slice data. No independent-layer bitstream is synthesized.
 use super::{
     DecodeError, DecodePath, DecodePlan, FilterPlan, SampleCount, VvcReferenceSource,
-    VvcReferenceTarget, check_limits, deblocking, walker_sequence,
+    VvcReferenceTarget, check_limits, deblocking, diff_pic_order_cnt, walker_sequence,
 };
 use crate::{
     VvcAssemblyPosition, VvcNaluType,
@@ -199,7 +199,7 @@ fn plan_inter_layer<S, T: Copy + Eq>(
                 }
             }
             for entry in refs.lists.iter().flatten().filter(|e| e.active) {
-                check_distance(
+                diff_pic_order_cnt(
                     batch.poc,
                     entry.source.poc().ok_or(DecodeError::MissingReference)?,
                 )?;
@@ -231,20 +231,13 @@ fn plan_inter_layer<S, T: Copy + Eq>(
                     "mixed inter-layer MMVD"
                 }));
             }
-            // Column row syntax is restricted to independent P slices.
+            // The subset reader requires an independent layer.
             let rows = super::RowSyntax::Walker;
             decode.filters = super::check_resampling(&pu.coded_picture(), rows)?;
             decode.sampling = super::Sampling::PerSample(rows);
         }
     }
     Ok(selected)
-}
-
-// §8.3.1 (208) bounds every DiffPicOrderCnt used in prediction.
-fn check_distance(poc: i32, reference: i32) -> Result<(), DecodeError> {
-    i16::try_from(i64::from(poc) - i64::from(reference))
-        .map(|_| ())
-        .map_err(|_| DecodeError::InconsistentPicture)
 }
 
 // §§8.3.3 and 8.5.2.12. A reference at ColPic's own POC must be
@@ -279,7 +272,7 @@ fn check_temporal_field(
                         "ambiguous collocated reference POC",
                     ));
                 }
-                check_distance(col_poc, poc)?;
+                diff_pic_order_cnt(col_poc, poc)?;
             }
         }
     }

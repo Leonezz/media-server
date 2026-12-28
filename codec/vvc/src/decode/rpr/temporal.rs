@@ -10,8 +10,8 @@ use oxideav_h266::{
     coding_tree::TreeType,
     ctu::CtuWalker,
     inter::{
-        MotionVector, MvField, TemporalMergeInputs, apply_mmvd_to_base_with_poc,
-        compress_temporal_mv, derive_mmvd_offset, derive_temporal_merge_candidate,
+        MotionVector, MvField, TemporalMergeInputs, compress_temporal_mv, derive_mmvd_offset,
+        derive_temporal_merge_candidate,
     },
     leaf_cu::{CuPredMode, InterPredDir, LeafCuInfo},
 };
@@ -130,7 +130,9 @@ impl<R: Copy> Temporal<'_, R> {
         if merge.mmvd_merge_flag {
             let offset =
                 derive_mmvd_offset(merge.mmvd_distance_idx, merge.mmvd_direction_idx, fullpel);
-            let Some(refined) = self.refine(field, offset, same_base)? else {
+            let Some(refined) =
+                mmvd::refine_mmvd(self.refs, self.input.current_poc, field, offset, same_base)?
+            else {
                 return Ok(None);
             };
             field = refined;
@@ -240,42 +242,6 @@ impl<R: Copy> Temporal<'_, R> {
             let col = mv.map(|v| round_mv_amvr(v, shift));
             select_mvp(&build_mvp_cand_list(spatial, col, &history), flag)
         }))
-    }
-
-    fn refine(
-        &self,
-        mut field: MvField,
-        off: MotionVector,
-        same_base: bool,
-    ) -> Result<Option<MvField>> {
-        let distance = |list, index, used| {
-            if !used {
-                return Ok((0, false));
-            }
-            let r = mmvd::active(self.refs, list, index).ok_or(DecodeError::MissingReference)?;
-            let poc = r.source.poc().ok_or(DecodeError::MissingReference)?;
-            let delta = self
-                .input
-                .current_poc
-                .checked_sub(poc)
-                .ok_or(DecodeError::InconsistentPicture)?;
-            Ok::<_, DecodeError>((
-                delta,
-                matches!(r.target, VvcReferenceTarget::InterLayer { .. }),
-            ))
-        };
-        let (d0, lt0) = distance(0, field.ref_idx_l0, field.pred_flag_l0)?;
-        let (d1, lt1) = distance(1, field.ref_idx_l1, field.pred_flag_l1)?;
-        if field.pred_flag_l0 && field.pred_flag_l1 && lt0 != lt1 {
-            mmvd::mixed_offsets(&mut field, off, lt0);
-        } else if same_base {
-            return Ok(None);
-        } else {
-            field = apply_mmvd_to_base_with_poc(&field, off, d0, d1, lt0, lt1);
-            field.mv_l0 = mmvd::clip(field.mv_l0);
-            field.mv_l1 = mmvd::clip(field.mv_l1);
-        }
-        Ok(Some(field))
     }
 
     fn dispatch(

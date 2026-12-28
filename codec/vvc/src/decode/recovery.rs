@@ -79,6 +79,7 @@ impl<'a> PredictionSources<'a> {
 // also reinitializes CABAC. Keep the single real CABAC / QG state here,
 // outside the prediction walker, for the duration of this one slice.
 pub(super) struct Rows<'a, 's> {
+    pub(super) poc: i32,
     pub(super) layout: CtuLayout,
     syntax: RowReader<'a, 's>,
     header: &'a StatefulSliceHeader,
@@ -389,6 +390,7 @@ impl Recovery {
                     )?)),
                 };
                 Some(Rows {
+                    poc: batch.poc,
                     syntax,
                     layout,
                     header: sh,

@@ -292,7 +292,8 @@ impl Capture {
                 }
                 let projected = if let Some(s) = sampler.as_deref() {
                     if wpp_edge {
-                        s.wavefront_input(walker, info, references)?
+                        let poc = rows.as_ref().ok_or(DecodeError::InconsistentPicture)?.poc;
+                        s.wavefront_input(walker, info, references, poc)?
                     } else {
                         s.inter_input(walker, info, references)?
                     }

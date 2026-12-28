@@ -2,7 +2,7 @@
 //! lacks both the WPP upper-right boundary and long-term ILRP marking.
 //! Derive the actual motion before updating the motion field, HMVP and DBF.
 use super::{DecodeError, Result, Sampler, VvcReferenceTarget, VvcSliceReferences};
-use crate::output::VvcReferenceBinding;
+use crate::{decode::diff_pic_order_cnt, output::VvcReferenceBinding};
 use oxideav_h266::{
     amvp::{
         AmvpRefContext, RefList, derive_final_mv, derive_hmvp_mvp_candidates,
@@ -13,8 +13,8 @@ use oxideav_h266::{
     ctu::CtuWalker,
     inter::{
         MotionField, MotionVector, MvField, NonMergeInterData, SpatialMergeCandidate,
-        build_merge_cand_list, build_merge_cand_list_b, derive_mmvd_offset,
-        derive_spatial_merge_candidates,
+        apply_mmvd_to_base_with_poc, build_merge_cand_list, build_merge_cand_list_b,
+        derive_mmvd_offset, derive_spatial_merge_candidates,
     },
     leaf_cu::{CuPredMode, InterPredDir, LeafCuInfo},
     slice_header::SliceType,
@@ -85,8 +85,9 @@ impl Sampler<'_> {
         walker: &CtuWalker<'_, '_>,
         info: &LeafCuInfo,
         refs: &VvcSliceReferences<R>,
+        current_poc: i32,
     ) -> Result<Option<(LeafCuInfo, MvField)>> {
-        if walker.slice_header().sh_slice_type != SliceType::P {
+        if walker.slice_header().sh_slice_type == SliceType::I {
             return Err(DecodeError::Unsupported("WPP row prediction"));
         }
         if info.pred_mode != CuPredMode::Inter {
@@ -97,7 +98,12 @@ impl Sampler<'_> {
             return Ok(None);
         }
         if !info.inter.general_merge_flag {
-            check_wavefront_amvp(walker.motion_field(), info, refs)?;
+            check_wavefront_amvp(
+                walker.motion_field(),
+                info,
+                refs,
+                walker.slice_header().sh_slice_type,
+            )?;
             return Ok(None);
         }
         let merge = &info.inter.merge_data;
@@ -112,78 +118,91 @@ impl Sampler<'_> {
         if !remove_above_right(&mut candidates, merge.merge_idx, refs.collocated.is_some())? {
             return Ok(None);
         }
-        let active = refs.lists[0].iter().filter(|r| r.active).count();
-        let list = build_merge_cand_list(
-            &candidates,
-            walker.cu_tool_flags().max_num_merge_cand,
-            None,
-            Some(walker.hmvp_table()),
-            active as u32,
-        );
-        let mut field = *list
-            .get(merge.merge_idx as usize)
-            .ok_or(DecodeError::InconsistentPicture)?;
-        if !field.pred_flag_l0 || field.pred_flag_l1 {
-            return Err(DecodeError::InconsistentPicture);
+        let mut field = choose_merge(walker, info, refs, &candidates, None)?;
+        if walker.slice_header().sh_slice_type == SliceType::P {
+            if !field.pred_flag_l0 || field.pred_flag_l1 {
+                return Err(DecodeError::InconsistentPicture);
+            }
+            // The backend's P-slice zero padding leaves this slot at 0.
+            field.ref_idx_l1 = -1;
         }
-        // §8.5.2.7 (581–584). A unidirectional base gets the raw offset.
         if merge.mmvd_merge_flag {
             let delta = derive_mmvd_offset(
                 merge.mmvd_distance_idx,
                 merge.mmvd_direction_idx,
                 self.mmvd_fullpel,
             );
-            field.mv_l0 = add_offset(field.mv_l0, delta, false);
+            field = refine_mmvd(refs, current_poc, field, delta, false)?
+                .ok_or(DecodeError::InconsistentPicture)?;
         }
-        field.cu_skip_flag = info.inter.cu_skip_flag;
-        field.ref_idx_l1 = -1;
+        finish_merge(&mut field, info);
         project(walker, info, refs, field, "WPP merge precision")
     }
 }
 
-// §§8.5.2.9–10. In a P slice, B0, B1, B2 are searched in order
-// for the same reference picture (590). Repeated RPL entries can
-// have different indices for that picture. Preserve the *whole*
-// spatial input so temporal suppression and HMVP truncation (steps 3–5)
-// stay identical for either mvp_l0_flag.
+// §§8.5.2.9–10. B0, B1, B2 are searched in order. For each
+// neighbour prefer list X, then Y, naming the same picture (590–591).
+// Preserve the entire B group for every used list, so the temporal
+// and HMVP slots are identical for either value of mvp_lX_flag.
 fn check_wavefront_amvp<R: Copy>(
     motion: &MotionField,
     info: &LeafCuInfo,
     refs: &VvcSliceReferences<R>,
+    slice: SliceType,
 ) -> Result<()> {
     let mode = &info.inter.non_merge;
+    let bi = slice == SliceType::B;
     if info.tree != TreeType::SingleTree
-        || mode.pred_dir != InterPredDir::PredL0
+        || (!bi && mode.pred_dir != InterPredDir::PredL0)
         || mode.inter_affine_flag
     {
         return Err(DecodeError::Unsupported("WPP above-right AMVP"));
     }
-    let poc = |idx| {
-        active(refs, 0, idx)
+    let poc = |list, idx| {
+        active(refs, list, idx)
             .and_then(|r| r.source.poc())
             .ok_or(DecodeError::MissingReference)
     };
-    let target = poc(mode.ref_idx_l0)?;
     let x = info.x0 as i32;
     let right = x + info.cb_width as i32;
     let y = info.y0 as i32 - 1;
-    let at = |x| -> Result<Option<MotionVector>> {
-        let n = motion.get_at_luma(x, y);
-        if !n.available || !n.mode_inter {
-            return Ok(None);
+    let check = |list: usize, index| {
+        let target = poc(list, index)?;
+        let at = |x| -> Result<Option<MotionVector>> {
+            let n = motion.get_at_luma(x, y);
+            if !n.available || !n.mode_inter {
+                return Ok(None);
+            }
+            if !(n.pred_flag_l0 || n.pred_flag_l1) || (!bi && n.pred_flag_l1) {
+                return Err(DecodeError::InconsistentPicture);
+            }
+            let entries = [
+                (n.pred_flag_l0, n.ref_idx_l0, n.mv_l0),
+                (n.pred_flag_l1, n.ref_idx_l1, n.mv_l1),
+            ];
+            for candidate in [list, 1 - list] {
+                let (used, idx, mv) = entries[candidate];
+                if used && poc(candidate, idx)? == target {
+                    return Ok(Some(mv));
+                }
+            }
+            Ok(None)
+        };
+        let Some(b0) = at(right)? else { return Ok(()) };
+        let surviving = match at(right - 1)? {
+            Some(b1) => Some(b1),
+            None => at(x - 1)?,
+        };
+        if surviving != Some(b0) {
+            return Err(DecodeError::Unsupported("WPP above-right AMVP"));
         }
-        if !n.pred_flag_l0 || n.pred_flag_l1 {
-            return Err(DecodeError::InconsistentPicture);
-        }
-        Ok((poc(n.ref_idx_l0)? == target).then_some(n.mv_l0))
+        Ok(())
     };
-    let Some(b0) = at(right)? else { return Ok(()) };
-    let surviving = match at(right - 1)? {
-        Some(b1) => Some(b1),
-        None => at(x - 1)?,
-    };
-    if surviving != Some(b0) {
-        return Err(DecodeError::Unsupported("WPP above-right AMVP"));
+    if mode.pred_dir != InterPredDir::PredL1 {
+        check(0, mode.ref_idx_l0)?;
+    }
+    if mode.pred_dir != InterPredDir::PredL0 {
+        check(1, mode.ref_idx_l1)?;
     }
     Ok(())
 }
@@ -301,17 +320,33 @@ pub(super) fn merge_base<R>(
 ) -> Result<MvField> {
     // Reuse the walker's spatial-neighbour and history candidates before
     // reconstructing this leaf. Both lists retain their original order.
-    let spatial = spatial(walker, info);
+    choose_merge(walker, info, refs, &spatial(walker, info), temporal)
+}
+
+fn choose_merge<R>(
+    walker: &CtuWalker<'_, '_>,
+    info: &LeafCuInfo,
+    refs: &VvcSliceReferences<R>,
+    spatial: &[SpatialMergeCandidate; 5],
+    temporal: Option<MvField>,
+) -> Result<MvField> {
     let [l0, l1] = refs
         .lists
         .each_ref()
         .map(|l| l.iter().filter(|r| r.active).count());
-    let candidates = build_merge_cand_list_b(
-        &spatial,
+    let bi = walker.slice_header().sh_slice_type == SliceType::B;
+    let build = if bi {
+        build_merge_cand_list_b
+    } else {
+        build_merge_cand_list
+    };
+    let count = if bi { l0.min(l1) } else { l0 };
+    let candidates = build(
+        spatial,
         walker.cu_tool_flags().max_num_merge_cand,
         temporal,
         Some(walker.hmvp_table()),
-        l0.min(l1) as u32,
+        count as u32,
     );
     candidates
         .get(info.inter.merge_data.merge_idx as usize)
@@ -319,7 +354,48 @@ pub(super) fn merge_base<R>(
         .ok_or(DecodeError::InconsistentPicture)
 }
 
-pub(super) fn mixed_offsets(field: &mut MvField, delta: MotionVector, ilrp0: bool) {
+// §§8.3.1 (208), 8.5.2.7. Use the selected slots and the full POC.
+// An unchanged base needs correction only for mixed ILRP marking.
+pub(super) fn refine_mmvd<R: Copy>(
+    refs: &VvcSliceReferences<R>,
+    current_poc: i32,
+    mut field: MvField,
+    off: MotionVector,
+    same_base: bool,
+) -> Result<Option<MvField>> {
+    let bi = field.pred_flag_l0 && field.pred_flag_l1;
+    let distance = |list, index, used| {
+        if !used {
+            return Ok((0, false));
+        }
+        let r = active(refs, list, index).ok_or(DecodeError::MissingReference)?;
+        let poc = r.source.poc().ok_or(DecodeError::MissingReference)?;
+        // Equations (555)–(556) apply only to a bi-predicted base.
+        let delta = if bi {
+            diff_pic_order_cnt(current_poc, poc)?
+        } else {
+            0
+        };
+        Ok::<_, DecodeError>((
+            delta,
+            matches!(r.target, VvcReferenceTarget::InterLayer { .. }),
+        ))
+    };
+    let (d0, lt0) = distance(0, field.ref_idx_l0, field.pred_flag_l0)?;
+    let (d1, lt1) = distance(1, field.ref_idx_l1, field.pred_flag_l1)?;
+    if bi && lt0 != lt1 {
+        mixed_offsets(&mut field, off, lt0);
+    } else if same_base {
+        return Ok(None);
+    } else {
+        field = apply_mmvd_to_base_with_poc(&field, off, d0, d1, lt0, lt1);
+        field.mv_l0 = clip(field.mv_l0);
+        field.mv_l1 = clip(field.mv_l1);
+    }
+    Ok(Some(field))
+}
+
+fn mixed_offsets(field: &mut MvField, delta: MotionVector, ilrp0: bool) {
     field.mv_l0 = add_offset(field.mv_l0, delta, ilrp0);
     field.mv_l1 = add_offset(field.mv_l1, delta, !ilrp0);
 }
@@ -407,16 +483,18 @@ pub(super) fn checked_delta(
 mod tests {
     use super::*;
 
-    #[test]
-    fn wavefront_amvp_matches_pictures_and_preserves_history_slots() {
-        use crate::output::VvcReferenceSource;
-        use oxideav_h266::{amvp::build_mvp_cand_list, inter::HmvpTable};
-        let reference = |poc| VvcReferenceBinding {
+    fn reference(poc: i32) -> VvcReferenceBinding<i32> {
+        VvcReferenceBinding {
             target: VvcReferenceTarget::ShortTerm(poc),
-            source: VvcReferenceSource::Picture { id: poc, poc },
+            source: crate::output::VvcReferenceSource::Picture { id: poc, poc },
             active: true,
             scale: None,
-        };
+        }
+    }
+
+    #[test]
+    fn wavefront_amvp_matches_pictures_and_preserves_history_slots() {
+        use oxideav_h266::{amvp::build_mvp_cand_list, inter::HmvpTable};
         let refs = VvcSliceReferences {
             lists: [vec![reference(4), reference(5), reference(4)], vec![]],
             collocated: None,
@@ -479,13 +557,119 @@ mod tests {
             }
             let raw = list(&field);
             assert_eq!(
-                check_wavefront_amvp(&field, &info, &refs).is_ok(),
+                check_wavefront_amvp(&field, &info, &refs, SliceType::P).is_ok(),
                 unchanged
             );
             field.set_region(0, 0, 96, 96, 64);
             assert_eq!(list(&field), expected);
             assert_eq!(raw == expected, unchanged);
         }
+    }
+
+    #[test]
+    fn b_amvp_prefers_the_requested_list_before_matching_the_opposite_list() {
+        let refs = VvcSliceReferences {
+            lists: [vec![reference(4)], vec![reference(4), reference(5)]],
+            collocated: None,
+        };
+        let mut info = LeafCuInfo {
+            x0: 0,
+            y0: 64,
+            cb_width: 64,
+            cb_height: 16,
+            tree: TreeType::SingleTree,
+            pred_mode: CuPredMode::Inter,
+            ..Default::default()
+        };
+        info.inter.non_merge.ref_idx_l0 = 0;
+        info.inter.non_merge.ref_idx_l1 = 0;
+        let mut field = MotionField::new(96, 96);
+        let neighbour = MvField {
+            available: true,
+            mode_inter: true,
+            pred_flag_l0: true,
+            ref_idx_l0: 0,
+            mv_l0: MotionVector { x: 8, y: 0 },
+            pred_flag_l1: true,
+            ref_idx_l1: 0,
+            mv_l1: MotionVector { x: -8, y: 0 },
+            ..MvField::UNAVAILABLE
+        };
+        field.write_block(64, 60, 4, 4, neighbour);
+        field.write_block(
+            60,
+            60,
+            4,
+            4,
+            MvField {
+                ref_idx_l1: 1,
+                ..neighbour
+            },
+        );
+        // L1 at B1 names a different POC. Its fallback is L0, which
+        // matches B0 for PredL0, but changes the predictor for PredL1.
+        for dir in [
+            InterPredDir::PredL0,
+            InterPredDir::PredL1,
+            InterPredDir::PredBi,
+        ] {
+            info.inter.non_merge.pred_dir = dir;
+            assert_eq!(
+                check_wavefront_amvp(&field, &info, &refs, SliceType::B).is_ok(),
+                dir == InterPredDir::PredL0
+            );
+        }
+        field.write_block(
+            64,
+            60,
+            4,
+            4,
+            MvField {
+                pred_flag_l1: false,
+                ref_idx_l1: -1,
+                mv_l1: MotionVector::ZERO,
+                ..neighbour
+            },
+        );
+        check_wavefront_amvp(&field, &info, &refs, SliceType::B).unwrap();
+    }
+
+    #[test]
+    fn mmvd_checks_only_distances_used_by_a_bidirectional_base() {
+        let mut refs = VvcSliceReferences {
+            lists: [vec![reference(1)], vec![reference(0)]],
+            collocated: None,
+        };
+        let base = MvField {
+            pred_flag_l0: true,
+            ref_idx_l0: 0,
+            pred_flag_l1: true,
+            ref_idx_l1: 0,
+            ..MvField::UNAVAILABLE
+        };
+        let delta = MotionVector { x: 0, y: 64 };
+        let refined = refine_mmvd(&refs, 2, base, delta, false).unwrap().unwrap();
+        assert_eq!((refined.mv_l0.y, refined.mv_l1.y), (32, 64));
+        refs.lists[1][0] = reference(3);
+        let refined = refine_mmvd(&refs, 2, base, delta, false).unwrap().unwrap();
+        assert_eq!((refined.mv_l0.y, refined.mv_l1.y), (64, -64));
+        refs.lists[1][0] = reference(i32::MIN);
+        assert!(matches!(
+            refine_mmvd(&refs, 2, base, delta, false),
+            Err(DecodeError::InconsistentPicture)
+        ));
+        let uni = MvField {
+            pred_flag_l0: false,
+            ref_idx_l0: -1,
+            ..base
+        };
+        let refined = refine_mmvd(&refs, 2, uni, delta, false).unwrap().unwrap();
+        assert_eq!((refined.mv_l0.y, refined.mv_l1.y), (0, 64));
+        refs.lists[1][0].active = false;
+        assert!(matches!(
+            refine_mmvd(&refs, 2, uni, delta, false),
+            Err(DecodeError::MissingReference)
+        ));
     }
 
     #[test]
