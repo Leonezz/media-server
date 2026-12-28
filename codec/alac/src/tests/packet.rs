@@ -1,3 +1,6 @@
+#[cfg(feature = "decode")]
+mod pcm;
+
 use std::{collections::VecDeque, ops::Range};
 
 use bytes::{Bytes, BytesMut};

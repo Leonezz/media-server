@@ -2,6 +2,8 @@
 //! configuration and of each independent packet.
 mod audio;
 mod config;
+#[cfg(feature = "decode")]
+mod decode;
 mod error;
 mod layout;
 mod packet;
