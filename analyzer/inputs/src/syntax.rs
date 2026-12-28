@@ -370,24 +370,26 @@ pub(crate) fn profile(video: crate::video::Bindings, target: InspectTarget) -> S
             target,
             crate::targets::FLV_TAG | crate::targets::ISOBMFF_BOX
         ),
-        codec_roots: &[
-            "sample_data",
-            "audio_specific_config",
-            "aac_audio_specific_config",
-            "opus_packet",
-            "opus_head",
-            "opus_specific_box",
-            "aac_raw_data_block",
-            "mp3_frame",
-            "ac3_syncframe",
-            "ac3_specific_box",
-            "ec3_specific_box",
-            "eac3_packet",
-            "flac_metadata",
-            "flac_frame",
-            "alac_cookie",
-            "alac_packet",
-        ],
+        codec_roots: const {
+            &[
+                "sample_data",
+                "audio_specific_config",
+                "aac_audio_specific_config",
+                "opus_packet",
+                "opus_head",
+                "opus_specific_box",
+                "aac_raw_data_block",
+                "mp3_frame",
+                "ac3_syncframe",
+                "ac3_specific_box",
+                "ec3_specific_box",
+                "eac3_packet",
+                codec_flac::Metadata::SCHEMA.name(),
+                codec_flac::Frame::SCHEMA.name(),
+                codec_alac::MagicCookie::SCHEMA.name(),
+                codec_alac::Packet::SCHEMA.name(),
+            ]
+        },
     }
 }
 

@@ -67,51 +67,58 @@ impl Packet {
         }
     }
 
-    fn warning(&self, record: &Mp4Record, offset: usize) -> Option<(&'static str, String)> {
+    fn warnings(
+        &self,
+        track_id: u32,
+        offset: usize,
+        sync: Option<super::SampleSync>,
+        mut emit: impl FnMut(&'static str, String),
+    ) {
         // ETSI TS 102 366 Annex F.2. Retain complete primary samples
         // for inspection and playback even in a short final group.
         const GROUP_BLOCKS: u8 = 6;
-        let track_id = record.source.track_id;
         match self {
-            Self::Eac3 { blocks, .. } if *blocks != GROUP_BLOCKS => Some((
+            Self::Eac3 { blocks, .. } if *blocks != GROUP_BLOCKS => emit(
                 "MP4_EAC3_PARTIAL_SAMPLE",
                 format!(
                     "Track {track_id}, {blocks} blocks in an E-AC-3 sample, expected {GROUP_BLOCKS}"
                 ),
-            )),
-            Self::UnsupportedAlac(e) => Some((
+            ),
+            Self::UnsupportedAlac(e) => emit(
                 "MP4_UNSUPPORTED_ALAC_SAMPLE",
                 format!("Track {track_id}, byte {offset}. {}", inventory::reason(e)),
-            )),
+            ),
             Self::Alac {
                 exceeded_limit: Some(limit),
                 ..
-            } => Some((
+            } => emit(
                 "MP4_ALAC_MAX_FRAME_BYTES",
                 format!(
                     "Track {track_id}, ALAC packet at {offset} exceeds the declared maximum of {limit} bytes"
                 ),
-            )),
-            Self::Flac(_) | Self::Alac { .. } if record.sync.is_some_and(|s| !s.is_sync) => {
-                let codec = if matches!(self, Self::Flac(_)) {
-                    "FLAC"
-                } else {
-                    "ALAC"
-                };
-                Some((
-                    "MP4_SYNC_CONFLICT",
-                    format!(
-                        "Track {track_id}, independently decodable {codec} sample at {offset} marked non-sync"
-                    ),
-                ))
-            }
-            Self::UnconfirmedFlac => Some((
+            ),
+            Self::UnconfirmedFlac => emit(
                 "MP4_FLAC_BOUNDARY_UNKNOWN",
                 format!(
                     "Track {track_id}, cannot confirm that the short FLAC block at {offset} is final"
                 ),
-            )),
-            _ => None,
+            ),
+            _ => {}
+        }
+        // Sync signalling and a codec-specific warning can disagree with
+        // the same packet independently.
+        if sync.is_some_and(|s| !s.is_sync) {
+            let codec = match self {
+                Self::Flac(_) => "FLAC",
+                Self::Alac { .. } => "ALAC",
+                _ => return,
+            };
+            emit(
+                "MP4_SYNC_CONFLICT",
+                format!(
+                    "Track {track_id}, independently decodable {codec} sample at {offset} marked non-sync"
+                ),
+            );
         }
     }
 }
@@ -229,30 +236,33 @@ impl Track {
                 Err(e) => Err(inventory::reason(&e)),
             },
         };
-        let diagnostic = match &checked {
-            Ok(p) => {
-                record.audio_samples = match p.samples() {
-                    Some(count) => {
-                        let start = to_pcm(clock, rate, clock.dts.into());
-                        let window = edit.map_or(0..u128::MAX, |e| e.audio_interval(rate));
-                        intersect_samples(start, start + u128::from(count), window)
-                            .map(Mp4AudioSamples::Indexed)
-                            .unwrap_or_default()
-                    }
-                    None => Mp4AudioSamples::Unavailable,
-                };
-                p.warning(&record, sample.range.start)
-            }
-            Err(detail) => {
+        record.audio_samples = match &checked {
+            Ok(p) => match p.samples() {
+                Some(count) => {
+                    let start = to_pcm(clock, rate, clock.dts.into());
+                    let window = edit.map_or(0..u128::MAX, |e| e.audio_interval(rate));
+                    intersect_samples(start, start + u128::from(count), window)
+                        .map(Mp4AudioSamples::Indexed)
+                        .unwrap_or_default()
+                }
+                None => Mp4AudioSamples::Unavailable,
+            },
+            Err(_) => {
                 sample.damaged = true;
-                record.audio_samples = Mp4AudioSamples::Unavailable;
-                Some((
-                    "MP4_INVALID_SAMPLE",
-                    format!("Track {track_id}, byte {}. {detail}", sample.range.start),
-                ))
+                Mp4AudioSamples::Unavailable
             }
         };
+        let offset = sample.range.start;
+        let sync = record.sync;
         let id = self.index_record(draft, record, sample);
+        let mut emit = |code, detail| inventory::issue(draft, packet, Some(id), code, detail);
+        match &checked {
+            Ok(p) => p.warnings(track_id, offset, sync, emit),
+            Err(detail) => emit(
+                "MP4_INVALID_SAMPLE",
+                format!("Track {track_id}, byte {offset}. {detail}"),
+            ),
+        }
         match checked {
             Ok(Packet::Flac(frame)) => {
                 draft.container_configs.mp4.flac_samples.insert(id, frame);
@@ -271,9 +281,6 @@ impl Track {
                 }
             }
             _ => {}
-        }
-        if let Some((code, detail)) = diagnostic {
-            inventory::issue(draft, packet, Some(id), code, detail);
         }
         Ok(())
     }

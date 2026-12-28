@@ -1434,6 +1434,62 @@ mod alac {
     }
 
     #[test]
+    fn moov_classifies_the_mounted_cookie_as_codec_syntax() {
+        let s = open(audio_file(entry(&COOKIE, None), &[(FRAME, 1)], |_| {}));
+        let moov = s.track(TRACK).unwrap().init_packet.unwrap();
+        let stack = s.resolve_lineage(EntityAnchor::Packet(moov));
+        let view = inspect_lineage_node(&s, stack.active_node().unwrap()).unwrap();
+        let cookie = view
+            .tree
+            .nodes
+            .iter()
+            .find(|n| n.desc == codec_alac::MagicCookie::SCHEMA.root.descriptor())
+            .unwrap();
+        let field = view
+            .tree
+            .nodes
+            .iter()
+            .find(|n| n.name() == "codec_config")
+            .unwrap();
+        assert_eq!(cookie.span, field.span);
+        assert_eq!(cookie.span.byte_range().len(), COOKIE.len());
+        assert!(
+            view.profile.codec_roots.contains(&cookie.name()),
+            "{}",
+            cookie.name()
+        );
+    }
+
+    #[test]
+    fn sync_conflicts_are_independent_of_the_declared_max_packet_size() {
+        let mut cookie = COOKIE;
+        cookie[12..16].copy_from_slice(&16_u32.to_be_bytes());
+        let s = open(audio_file(
+            entry(&cookie, None),
+            &[(FRAME, 1), (FRAME, 1)],
+            |m| {
+                m.tracks[0].mdia.minf.stbl.stss = Some(mp4_formats::boxes::SyncSampleBox {
+                    full_header: FullBoxHeader::new(0, 0),
+                    sample_numbers: vec![NonZeroU32::new(1).unwrap()],
+                });
+            },
+        ));
+        let ids = s.track_frames(TRACK);
+        for (id, sync_conflicts) in [(ids[1], 0), (ids[2], 1)] {
+            assert!(!s.frame(id).unwrap().is_corrupted);
+            let count = |code: &str| {
+                s.diagnostics
+                    .iter()
+                    .filter(|d| d.frame_id == Some(id) && d.code == code)
+                    .count()
+            };
+            assert_eq!(count("MP4_ALAC_MAX_FRAME_BYTES"), 1);
+            assert_eq!(count("MP4_SYNC_CONFLICT"), sync_conflicts);
+        }
+        assert!(s.track_capabilities(TRACK).unwrap().preview_compatible);
+    }
+
+    #[test]
     fn missing_cookie_is_diagnostic_but_an_understated_byte_limit_keeps_the_packet() {
         let mut cookie = COOKIE;
         // Some muxers advertise a maximum a few bytes below the actual
