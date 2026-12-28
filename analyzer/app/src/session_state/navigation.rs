@@ -896,10 +896,10 @@ impl SessionState {
     /// Resolve the range once. Arrival of later records does not silently
     /// extend a user's pending export or change its source-order bounds.
     pub fn select_time_range(&mut self, from: i64, to: i64) {
-        if let Some(range) = self
-            .presentation_lanes()
-            .records(from, to, |id| self.frame_visible(id))
-        {
+        if let Some(range) = self.presentation_lanes().records(from, to, |id| {
+            self.frame_visible(id)
+                .then(|| self.session.presentation_clip_end(id))
+        }) {
             self.set_frame_range(range);
             self.navigation.selected_times = Some((from.min(to), from.max(to)));
         } else {

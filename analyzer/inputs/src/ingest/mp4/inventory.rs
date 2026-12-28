@@ -71,12 +71,29 @@ pub trait MovieInventory {
     /// Match the displayed colour sample to its opacity plane only when
     /// both samples' visual properties can be applied by the preview.
     fn mp4_av2_preview_alpha(&self, colour: FrameId) -> Option<FrameId>;
-    /// Only a resolved auxiliary track is accounted for by a colour track.
-    /// Keep incomplete and invalid associations visible to diagnostics.
-    fn mp4_paired_auxiliary(&self, track: TrackId) -> bool;
     fn mp4_box_position(&self, packet: PacketId) -> Option<Mp4BoxPosition>;
     fn mp4_descriptions(&self, id: TrackId) -> &[Mp4Description];
     fn mp4_description(&self, id: FrameId) -> Option<&Mp4Description>;
+}
+
+impl super::Mp4Records {
+    pub(crate) fn paired_clip_end(&self, track: TrackId, end: FrameId) -> FrameId {
+        self.av2_alpha
+            .get(&track)
+            .map_or(end, |link| link.clip_end(end))
+    }
+
+    pub(crate) fn is_paired_auxiliary(&self, track: TrackId) -> bool {
+        self.av2_alpha.get(&track).is_some_and(|link| {
+            link.role == Av2AlphaRole::Auxiliary
+                && link.valid
+                && link.related_tracks.iter().any(|id| {
+                    self.av2_alpha
+                        .get(id)
+                        .is_some_and(super::Mp4Av2Alpha::paired)
+                })
+        })
+    }
 }
 
 impl MovieInventory for AnalysisSession {
@@ -92,17 +109,6 @@ impl MovieInventory for AnalysisSession {
         // diagnostics even when its visual mapping prevents composition.
         let supported = |track, id| self.mp4_unsupported_visual_group(track, id, id).is_none();
         (supported(track, colour) && supported(auxiliary, mask)).then_some(mask)
-    }
-
-    fn mp4_paired_auxiliary(&self, track: TrackId) -> bool {
-        self.mp4_av2_alpha(track).is_some_and(|link| {
-            link.role == Av2AlphaRole::Auxiliary
-                && link.valid
-                && link.related_tracks.iter().any(|&id| {
-                    self.mp4_av2_alpha(id)
-                        .is_some_and(super::Mp4Av2Alpha::paired)
-                })
-        })
     }
 
     fn mp4_av2_tracks(&self) -> impl Iterator<Item = &crate::MediaTrack> {

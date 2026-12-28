@@ -204,13 +204,18 @@ impl<T: Copy + Eq> Av2PairTimeline<T> {
         Ok(())
     }
 
+    /// True when a cut after this sample leaves neither plane waiting for
+    /// an output instruction or a matching display on the other track.
+    pub fn is_complete(&self) -> bool {
+        [&self.colour, &self.alpha]
+            .into_iter()
+            .all(|s| s.previous.is_some() && s.pending.is_empty() && s.released.is_empty())
+    }
+
     /// A cut or EOF supplies no decoder output instruction. Never infer a
     /// display from a remaining reference or a physical sample count.
     pub fn finish(&self) -> Mp4AdapterResult<()> {
-        if [&self.colour, &self.alpha]
-            .into_iter()
-            .all(|s| s.previous.is_some() && s.pending.is_empty() && s.released.is_empty())
-        {
+        if self.is_complete() {
             Ok(())
         } else {
             Err(unavailable())

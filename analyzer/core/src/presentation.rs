@@ -765,6 +765,23 @@ impl AnalysisSession {
         end
     }
 
+    /// Identify auxiliary tracks included in the primary presentation.
+    pub fn is_paired_auxiliary(&self, track: TrackId) -> bool {
+        self.queries()
+            .container()
+            .is_some_and(|c| c.is_paired_auxiliary(track))
+    }
+
+    /// Extend a presentation-time cut through the necessary release
+    /// instructions on the main track and any paired auxiliary planes.
+    pub fn presentation_clip_end(&self, owner: FrameId) -> FrameId {
+        let end = self.presentation_end_record(owner);
+        match (self.queries().container(), self.frame(owner)) {
+            (Some(container), Some(frame)) => container.paired_clip_end(frame.track_id, end),
+            _ => end,
+        }
+    }
+
     /// Each origin remains in its own source coordinate system. Never
     /// replace disjoint units with their bounding byte range.
     pub fn action_spans(&self, id: DecodeActionId) -> impl Iterator<Item = SourceSpan> + '_ {

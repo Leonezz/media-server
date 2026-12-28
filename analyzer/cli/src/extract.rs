@@ -98,10 +98,18 @@ impl Request {
                 ));
             }
         }
+        if self
+            .video_track
+            .is_some_and(|id| s.is_paired_auxiliary(TrackId(id)))
+        {
+            return Err(ProbeError::Usage(
+                "select the colour track to export video with its auxiliary opacity track",
+            ));
+        }
         if self.av2_annex_b {
-            let mut candidates = s
-                .mp4_av2_tracks()
-                .filter(|track| self.video_track.is_none_or(|id| track.id == TrackId(id)));
+            let mut candidates = s.mp4_av2_tracks().filter(|track| {
+                crate::selection::matches_media_track(s, self.video_track, track.id)
+            });
             let video = candidates.next().ok_or(ProbeError::Unavailable(
                 "--av2-annex-b requires an AV2 video track in MP4",
             ))?;
@@ -148,6 +156,7 @@ impl Request {
         let mut matched = 0;
         for frame in &s.frames {
             if tracks.is_some_and(|t| !t.contains(frame.track_id))
+                || s.is_paired_auxiliary(frame.track_id)
                 || !matches!(
                     frame.kind,
                     FrameKind::VideoKey
@@ -177,7 +186,7 @@ impl Request {
                 continue;
             }
             let last = if clock == Clock::Pts {
-                s.presentation_end_record(frame.id)
+                s.presentation_clip_end(frame.id)
             } else {
                 frame.id
             };

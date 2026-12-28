@@ -31,9 +31,22 @@ pub struct Mp4Av2Alpha {
     samples: Arc<[(FrameId, FrameId)]>,
     // Only allocate a permutation when the two decode orders differ.
     presented: Option<Arc<[FrameId]>>,
+    // Half-open ranges of colour samples that cannot end a complete clip.
+    // The right endpoint is the first subsequent complete pair prefix.
+    pending_ranges: Arc<[(FrameId, FrameId)]>,
 }
 
 impl Mp4Av2Alpha {
+    pub(super) fn clip_end(&self, colour: FrameId) -> FrameId {
+        let i = self
+            .pending_ranges
+            .partition_point(|&(_, end)| end <= colour);
+        match self.pending_ranges.get(i) {
+            Some(&(start, end)) if colour >= start => end,
+            _ => colour,
+        }
+    }
+
     /// The auxiliary record displayed with a colour sample in a fully
     /// matched file. A live prefix cannot establish this correspondence.
     pub fn auxiliary_sample(&self, colour: FrameId) -> Option<FrameId> {
@@ -236,6 +249,7 @@ pub(super) fn index(
                 layout,
                 samples: Arc::default(),
                 presented: None,
+                pending_ranges: Arc::default(),
             },
         );
     }
@@ -399,6 +413,8 @@ pub(super) fn pair_samples(
         let mut colour_outputs = Vec::new();
         let mut alpha_outputs = Vec::new();
         let mut presented = None;
+        let mut pending_ranges = Vec::new();
+        let mut pending_start = None;
         let mp4 = &draft.container_configs.mp4;
         let mut pairs = Vec::with_capacity(colour.len());
         for (i, (&c, &a)) in colour.iter().zip(alpha).enumerate() {
@@ -437,6 +453,13 @@ pub(super) fn pair_samples(
                     presented.get_or_insert_with(|| alpha.clone())[index] = mask;
                 }
             }
+            if timeline.is_complete() {
+                if let Some(start) = pending_start.take() {
+                    pending_ranges.push((start, c));
+                }
+            } else {
+                pending_start.get_or_insert(c);
+            }
             reconstructible &= left.reconstructible && right.reconstructible;
             pairs.push((c, a));
         }
@@ -455,6 +478,7 @@ pub(super) fn pair_samples(
         let binding = draft.container_configs.mp4.av2_alpha.get_mut(&id).unwrap();
         binding.samples = pairs.into();
         binding.presented = presented.map(Into::into);
+        binding.pending_ranges = pending_ranges.into();
         // This is a paired local file capability. A one-track transport
         // cannot deliver the same picture.
         if reconstructible {

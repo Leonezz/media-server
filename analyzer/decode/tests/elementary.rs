@@ -861,6 +861,14 @@ fn av2_auxiliary_tracks_the_display_clock_across_reordered_pictures() {
             "056c227d3ed206aee6650bb809bfbe5600db822d62e24e34247b9411a54226d0",
             "13d65f48e32005b559c716c11a0e1e13786340f9a9f22f50437e40498802469d",
         ),
+        // The same AVM planes with immediate colour output and delayed
+        // opacity. The opacity producer and its release can be different.
+        (
+            &include_bytes!("../../inputs/tests/av2-alpha-late.mp4")[..],
+            12,
+            "056c227d3ed206aee6650bb809bfbe5600db822d62e24e34247b9411a54226d0",
+            "13d65f48e32005b559c716c11a0e1e13786340f9a9f22f50437e40498802469d",
+        ),
     ] {
         let check = |s: &AnalysisSession| {
             let graph = s.presentation();

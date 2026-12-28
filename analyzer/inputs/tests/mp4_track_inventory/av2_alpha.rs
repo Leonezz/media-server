@@ -691,6 +691,40 @@ fn an_intra_colour_sample_rewinds_to_the_auxiliary_reference_chain() {
 }
 
 #[test]
+fn av2_time_cuts_wait_for_opacity_even_when_the_colour_was_released_immediately() {
+    let s = Inputs::from_bytes(
+        "late.mp4",
+        Bytes::from_static(include_bytes!("../av2-alpha-late.mp4")),
+        None,
+    )
+    .unwrap();
+    let videos = s
+        .frames
+        .iter()
+        .filter(|f| f.track_id == TrackId(0) && f.kind != FrameKind::Config)
+        .collect::<Vec<_>>();
+    assert_eq!(videos.len(), 12);
+    assert!(s.is_paired_auxiliary(TrackId(1)));
+    assert_eq!(s.presentation_clip_end(videos[0].id), videos[0].id);
+    for f in &videos[1..] {
+        assert_eq!(s.presentation_end_record(f.id), f.id);
+        assert_eq!(s.presentation_clip_end(f.id), videos[11].id);
+    }
+    let range = ExportRange {
+        start_frame: videos[0].index,
+        end_frame: videos[1].index,
+        snap_to_gop_idr: false,
+    };
+    // Explicit record cuts must not silently widen.
+    assert!(s.export_plan(range).is_err());
+    let expanded = ExportRange {
+        end_frame: s.presentation_clip_end(videos[1].id).0 as usize,
+        ..range
+    };
+    assert!(analyzer_inputs::export_sample_bytes(&s, expanded).is_ok());
+}
+
+#[test]
 fn paired_alpha_uses_presentation_order_but_keeps_the_coded_sequences_on_export() {
     use analyzer_inputs::export_sample_bytes;
     // Colour is reordered, alpha has four show-existing instructions.

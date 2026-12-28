@@ -1,6 +1,8 @@
 use std::{collections::HashMap, ops::Range};
 
-use analyzer_core::{AnalysisSession, FrameId, FrameKind, MediaFrame, TrackId, TrackKind};
+use analyzer_core::{
+    AnalysisSession, FrameId, FrameKind, MediaFrame, MediaTrack, TrackId, TrackKind,
+};
 use clap::{Args, ValueEnum};
 use serde::Serialize;
 use serde_json::{Value, json};
@@ -77,6 +79,16 @@ fn media(f: &MediaFrame) -> Option<TrackKind> {
     }
 }
 
+// An explicitly selected auxiliary video has a sample clock, even though
+// the inventory does not advertise it as a standalone video track.
+fn timing_kind(s: &AnalysisSession, track: &MediaTrack) -> TrackKind {
+    if s.is_paired_auxiliary(track.id) {
+        TrackKind::Video
+    } else {
+        track.kind
+    }
+}
+
 /// Build once per comparison, with at most one entry for a given time and
 /// media kind. Keep the earliest global ID as the deterministic tie breaker.
 struct Index {
@@ -122,9 +134,9 @@ impl Index {
         let mut rows = HashMap::new();
         for kind in kinds {
             let tracks = s.tracks.iter().filter(|t| {
-                t.kind == *kind
+                timing_kind(s, t) == *kind
                     && s.indexed_samples(t.id) > 0
-                    && sources.filter.right_track.is_none_or(|id| t.id.0 == id)
+                    && selection::matches_media_track(s, sources.filter.right_track, t.id)
             });
             let mut ordered = Vec::new();
             for (index, track) in tracks.enumerate() {
@@ -223,14 +235,14 @@ impl Sources<'_> {
             .filter
             .right_track
             .and_then(|id| self.right.track(TrackId(id)))
-            .map(|t| t.kind);
+            .map(|t| timing_kind(self.right, t));
         let kinds = [TrackKind::Video, TrackKind::Audio]
             .into_iter()
             .filter(|kind| {
                 preferred.is_none_or(|v| v == *kind)
                     && left.tracks.iter().any(|t| {
-                        t.kind == *kind
-                            && self.filter.left_track.is_none_or(|id| id == t.id.0)
+                        timing_kind(left, t) == *kind
+                            && selection::matches_media_track(left, self.filter.left_track, t.id)
                             && left.indexed_samples(t.id) > 0
                     })
             })
@@ -244,7 +256,7 @@ impl Sources<'_> {
             .frames
             .iter()
             .filter(|f| {
-                self.filter.left_track.is_none_or(|t| f.track_id.0 == t)
+                selection::matches_media_track(left, self.filter.left_track, f.track_id)
                     && media(f).is_some_and(|k| kinds.contains(&k))
                     && records.is_none_or(|r| r.contains(&f.id.0))
                     && (axis != Alignment::Pts

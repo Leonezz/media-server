@@ -320,6 +320,8 @@ pub(super) fn check(
             f.kind,
             FrameKind::VideoKey | FrameKind::VideoDelta | FrameKind::Audio
         ) && request.selection.matches(s, f)
+            && (request.selection.record.is_some()
+                || crate::selection::matches_media_track(s, request.selection.track, f.track_id))
             && s.presentation().continuation_of(f).is_none()
     }) {
         out.selected += 1;

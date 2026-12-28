@@ -30,8 +30,8 @@ fn movie(count: usize) -> MovieBox {
 fn check(s: &AnalysisSession, grouped: TrackId, expected: &[Option<FourCC>]) {
     let colour = TrackId(0);
     let alpha = TrackId(1);
-    assert!(!s.mp4_paired_auxiliary(colour));
-    assert!(s.mp4_paired_auxiliary(alpha), "{:?}", s.diagnostics);
+    assert!(!s.is_paired_auxiliary(colour));
+    assert!(s.is_paired_auxiliary(alpha), "{:?}", s.diagnostics);
     let link = s.mp4_av2_alpha(colour).unwrap();
     let frames: Vec<_> = s
         .frames
@@ -182,10 +182,10 @@ fn an_unresolved_auxiliary_track_is_not_counted_as_paired() {
     let bytes = file_with_samples(&movie, &samples());
     let s = Inputs::from_bytes("unmatched.mp4", bytes, None).unwrap();
     assert!(s.mp4_av2_alpha(TrackId(1)).unwrap().valid);
-    assert!(!s.mp4_paired_auxiliary(TrackId(1)));
+    assert!(!s.is_paired_auxiliary(TrackId(1)));
     movie.tracks[1].tkhd.width_fixed -= 1;
     movie.tracks[1].tref = None;
     let bytes = file_with_samples(&movie, &samples());
     let s = Inputs::from_bytes("unresolved.mp4", bytes, None).unwrap();
-    assert!(!s.mp4_paired_auxiliary(TrackId(1)));
+    assert!(!s.is_paired_auxiliary(TrackId(1)));
 }

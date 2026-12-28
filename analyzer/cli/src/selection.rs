@@ -21,6 +21,12 @@ pub fn require_track(s: &AnalysisSession, track: Option<u32>) -> Result<(), Prob
     Ok(())
 }
 
+/// A paired opacity track contributes to the primary picture. Keep the
+/// physical stream addressable for explicit inspection and comparison.
+pub fn matches_media_track(s: &AnalysisSession, track: Option<u32>, id: TrackId) -> bool {
+    track.map_or_else(|| !s.is_paired_auxiliary(id), |wanted| wanted == id.0)
+}
+
 pub fn media_track(
     s: &AnalysisSession,
     track: Option<u32>,
@@ -28,7 +34,9 @@ pub fn media_track(
 ) -> Result<TrackId, ProbeError> {
     require_track(s, track)?;
     let mut matches = s.tracks.iter().filter(|t| {
-        t.kind == kind && track.map_or_else(|| s.indexed_samples(t.id) > 0, |id| t.id.0 == id)
+        t.kind == kind
+            && matches_media_track(s, track, t.id)
+            && (track.is_some() || s.indexed_samples(t.id) > 0)
     });
     let first = matches
         .next()
@@ -131,10 +139,9 @@ pub fn at_time(
 ) -> Result<&MediaFrame, ProbeError> {
     require_track(s, track)?;
     clock.check(s)?;
-    let mut tracks = s
-        .tracks
-        .iter()
-        .filter(|t| track.map_or_else(|| s.indexed_samples(t.id) != 0, |id| t.id.0 == id));
+    let mut tracks = s.tracks.iter().filter(|t| {
+        matches_media_track(s, track, t.id) && (track.is_some() || s.indexed_samples(t.id) != 0)
+    });
     let t = tracks
         .next()
         .ok_or(ProbeError::Unavailable("no indexed media track"))?;

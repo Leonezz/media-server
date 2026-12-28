@@ -1,6 +1,83 @@
 use super::*;
 
 #[test]
+fn av2_paired_video_is_one_timed_track_and_keeps_the_opacity_prerequisites() {
+    for (file, count) in [
+        ("../inputs/tests/av2-alpha.mp4", 1),
+        ("../inputs/tests/av2-alpha-svt.mp4", 3),
+        ("../inputs/tests/av2-alpha-late.mp4", 12),
+    ] {
+        let timing = report(&["compare", "timing", file, file]);
+        let rows = timing["data"]["rows"].as_array().unwrap();
+        assert_eq!(rows.len(), count, "{file}");
+        for row in rows {
+            assert_eq!(row["left"]["record"], row["right"]["record"]);
+        }
+        let plan = report(&[
+            "extract",
+            file,
+            "--clock",
+            "pts",
+            "--from",
+            "0ms",
+            "--to",
+            "40ms",
+            "--dry-run",
+        ]);
+        assert_eq!(plan["data"]["matched_timed_records"], 1);
+        #[cfg(feature = "deep-analysis")]
+        {
+            let doctor = report(&[
+                "doctor",
+                file,
+                "--decode",
+                "--require-complete",
+                "--fail-on",
+                "error",
+            ]);
+            assert_eq!(doctor["coverage"]["decode"]["checked"], count);
+        }
+    }
+    let late = "../inputs/tests/av2-alpha-late.mp4";
+    let clip = report(&[
+        "extract",
+        late,
+        "--clock",
+        "pts",
+        "--from",
+        "0ms",
+        "--to",
+        "80ms",
+        "--dry-run",
+    ]);
+    assert_eq!(clip["data"]["matched_timed_records"], 2);
+    assert_eq!(clip["data"]["output"]["records"], 12);
+    probe(
+        &[
+            "extract",
+            late,
+            "--video-track",
+            "1",
+            "--records",
+            "0..10",
+            "--dry-run",
+        ],
+        2,
+    );
+    let mask = report(&[
+        "compare",
+        "timing",
+        late,
+        late,
+        "--left-track",
+        "1",
+        "--right-track",
+        "1",
+    ]);
+    assert_eq!(mask["data"]["rows"].as_array().unwrap().len(), 12);
+}
+
+#[test]
 fn delayed_vvc_display_queries_the_producers_candidate_lists() {
     let file = "../../codec/vvc/tests/vvenc-b.vvc";
     for (display, picture) in [3, 2, 4, 1, 6, 5, 7].into_iter().enumerate() {

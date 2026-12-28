@@ -272,6 +272,13 @@ impl crate::SessionQueries for SessionIndex {
 }
 
 impl crate::ContainerProjection for SessionIndex {
+    fn is_paired_auxiliary(&self, id: crate::TrackId) -> bool {
+        self.container_configs.mp4.is_paired_auxiliary(id)
+    }
+    fn paired_clip_end(&self, track: crate::TrackId, end: FrameId) -> FrameId {
+        self.container_configs.mp4.paired_clip_end(track, end)
+    }
+
     fn track_capabilities(&self, id: crate::TrackId) -> Option<&crate::TrackCapabilities> {
         self.container_configs
             .matroska

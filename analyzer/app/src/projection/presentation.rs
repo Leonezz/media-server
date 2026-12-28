@@ -486,12 +486,12 @@ impl PresentationLanes<'_> {
             .reduce(|l, r| l.start.min(r.start)..l.end.max(r.end))
     }
     /// A time selection maps to the smallest continuous source interval
-    /// covering all matching records, including reordered B frames.
+    /// covering all matching samples and the records that release them.
     pub(crate) fn records(
         &self,
         first: i64,
         last: i64,
-        visible: impl Fn(FrameId) -> bool,
+        end_record: impl Fn(FrameId) -> Option<FrameId>,
     ) -> Option<(usize, usize)> {
         let (lo, hi) = (first.min(last), first.max(last));
         self.video
@@ -500,9 +500,8 @@ impl PresentationLanes<'_> {
             .flat_map(|track| track.visible(lo..hi))
             // Durations can differ across a configuration boundary. A short
             // audio frame can have ended even if an earlier one overlaps.
-            .filter(|p| (p.at >= lo || p.end() > lo) && visible(p.id))
-            .map(|p| p.id.0 as usize)
-            .map(|id| (id, id))
+            .filter(|p| p.at >= lo || p.end() > lo)
+            .filter_map(|p| end_record(p.id).map(|last| (p.id.0 as usize, last.0 as usize)))
             .reduce(|a, b| (a.0.min(b.0), a.1.max(b.1)))
     }
 }
@@ -632,6 +631,7 @@ impl SessionState {
         let selected = self.presentation_position().map(|(track, _)| track);
         let visible = |lane: &PresentationTrack| {
             !self.filter.hidden_tracks.contains(&lane.id)
+                && !self.session.is_paired_auxiliary(lane.id)
                 && match lane.kind {
                     TrackKind::Video => self.timeline_type_filter.video,
                     TrackKind::Audio => self.timeline_type_filter.audio,
@@ -935,6 +935,15 @@ mod tests {
             mode: crate::SyncMode::Pts,
             locked: true,
         }));
+        // The last interval is timed by the earlier sample, but its
+        // picture becomes available only at the next sample.
+        let tab = engine.active_tab_mut();
+        tab.select_time_range(80_000, 119_999);
+        assert_eq!(
+            tab.frame_range(),
+            Some((earlier.0 as usize, release.0 as usize))
+        );
+        tab.clear_range();
         let tab = engine.active_tab();
         let steps: Vec<_> = tab.video_steps(track, None).collect();
         assert_eq!(steps.len(), 3);
@@ -1086,21 +1095,21 @@ mod tests {
         };
         // Audio #6 starts before the drag but still plays at 54 ms.
         assert_eq!(track.hit(54_000).unwrap().id, FrameId(6));
-        assert_eq!(lanes.records(66_000, 54_000, |_| true), Some((6, 9)));
+        assert_eq!(lanes.records(66_000, 54_000, Some), Some((6, 9)));
         assert_eq!(
             PresentationLanes {
                 video: Some(video),
                 audio: Vec::new()
             }
-            .records(66_000, 54_000, |_| true),
+            .records(66_000, 54_000, Some),
             Some((7, 9))
         );
         assert_eq!(
-            lanes.records(66_000, 54_000, |id| id == FrameId(9)),
+            lanes.records(66_000, 54_000, |id| (id == FrameId(9)).then_some(id)),
             Some((9, 9))
         );
-        assert_eq!(lanes.records(1_000, 4_000, |_| true), Some((4, 4)));
-        assert_eq!(lanes.records(1_000, 4_000, |_| false), None);
-        assert_eq!(lanes.records(126_000, 140_000, |_| true), None);
+        assert_eq!(lanes.records(1_000, 4_000, Some), Some((4, 4)));
+        assert_eq!(lanes.records(1_000, 4_000, |_| None), None);
+        assert_eq!(lanes.records(126_000, 140_000, Some), None);
     }
 }
