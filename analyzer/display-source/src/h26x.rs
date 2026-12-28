@@ -1,6 +1,8 @@
 //! A length-prefixed hardware access unit needs the exact active description,
 //! coded sampling and visible dimensions. Keep the codec lookups here.
-use analyzer_core::{AnalysisSession, FrameId, FrameKind, PictureDetails};
+use analyzer_core::{
+    AnalysisSession, FrameId, FrameKind, PictureDetails, PictureReferences, SubUnitId,
+};
 use analyzer_inputs::{DecoderParameters, Movie, codecs};
 
 use bytes::Bytes;
@@ -28,6 +30,15 @@ pub enum H26xProfile {
     },
 }
 
+/// A whole frame whose 4:2:0 chroma rows follow the frame grid.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum FrameScan {
+    Progressive,
+    /// The AVC sequence permits fields, but the selected slices code an
+    /// ordinary frame without adaptive field-coded macroblock pairs.
+    AvcFrameInFieldSequence,
+}
+
 /// Original avcC or hvcC record and the visible 4:2:0 sample layout.
 #[derive(Debug, Clone, PartialEq, Eq)]
 #[non_exhaustive]
@@ -36,6 +47,7 @@ pub struct H26x420 {
     pub size: [u32; 2],
     pub depth: u8,
     pub profile: H26xProfile,
+    pub scan: FrameScan,
 }
 
 /// Original EBSPs in decoder order, with NAL headers but no length prefixes.
@@ -60,14 +72,55 @@ fn avc_slice(
     id: FrameId,
 ) -> Option<(SliceHeader, &Sps, &AvcParameterSets)> {
     let first = session.picture_references(id)?.slices.first()?.sub_unit_id;
+    let parameters = session.avc_parameter_sets(first)?;
+    let (header, sps) = avc_header(session, first, parameters)?;
+    Some((header, sps, parameters))
+}
+
+fn avc_header<'a>(
+    session: &AnalysisSession,
+    first: SubUnitId,
+    parameters: &'a AvcParameterSets,
+) -> Option<(SliceHeader, &'a Sps)> {
     let range = &session.sub_unit(first)?.byte_range;
     if range.len() > MAX_SAMPLE {
         return None;
     }
     let nal = session.source.slice_bytes(range.clone()).ok()?;
+    parameters.parse_slice(&nal).ok()
+}
+
+// The index already checked picture identity and SPS compatibility across
+// slices. Use the SPS selected by the first slice.
+fn avc_scan(header: &SliceHeader, sps: &Sps) -> Option<FrameScan> {
+    match (
+        sps.frame_mbs_only(),
+        header.field_pic_flag,
+        sps.mb_adaptive_frame_field_flag,
+    ) {
+        (true, None, None) => Some(FrameScan::Progressive),
+        (false, Some(false), Some(false)) => Some(FrameScan::AvcFrameInFieldSequence),
+        // Separate fields need weaving. MBAFF requires a per-pair chroma map.
+        _ => None,
+    }
+}
+
+pub(super) fn check_avc_frame(
+    session: &AnalysisSession,
+    picture: &PictureReferences,
+) -> Option<()> {
+    // Independent fields need weaving, and each independent colour plane
+    // needs its own prediction state.
+    if picture.field_pair() || picture.slices.iter().any(|s| s.colour_plane_id.is_some()) {
+        return None;
+    }
+    let first = picture.slices.first()?.sub_unit_id;
     let parameters = session.avc_parameter_sets(first)?;
-    let (header, sps) = parameters.parse_slice(&nal).ok()?;
-    Some((header, sps, parameters))
+    if parameters.may_contain_fields() {
+        let (header, sps) = avc_header(session, first, parameters)?;
+        avc_scan(&header, sps)?;
+    }
+    Some(())
 }
 
 pub(super) fn avc_gbr8_size(session: &AnalysisSession, id: FrameId) -> Option<[u16; 2]> {
@@ -206,7 +259,7 @@ impl ActiveParameters {
 struct Picture {
     size: [u32; 2],
     independent: bool,
-    planar_depth: Option<u8>,
+    planar: Option<(u8, FrameScan)>,
     profile: H26xProfile,
 }
 
@@ -238,10 +291,11 @@ impl Picture {
                             sps.constraint_set5_flag,
                         ],
                     },
-                    planar_depth: (sps.frame_mbs_only()
-                        && luma == chroma
-                        && sps.get_chroma_format_idc().map_or(1, u8::from) == 1)
-                        .then_some(depth),
+                    planar: avc_scan(&header, sps)
+                        .filter(|_| {
+                            luma == chroma && sps.get_chroma_format_idc().map_or(1, u8::from) == 1
+                        })
+                        .map(|scan| (depth, scan)),
                 })
             }
             codecs::HEVC_ID => {
@@ -258,9 +312,9 @@ impl Picture {
                         idc: ptl.general_profile_idc.as_u8(),
                         compatibility: ptl.general_profile_compatibility_flags,
                     },
-                    planar_depth: (sps.chroma_format_idc.as_u8() == 1
+                    planar: (sps.chroma_format_idc.as_u8() == 1
                         && sps.bit_depth_luma == sps.bit_depth_chroma)
-                        .then_some(sps.bit_depth_luma.get()),
+                        .then_some((sps.bit_depth_luma.get(), FrameScan::Progressive)),
                 })
             }
             _ => None,
@@ -297,7 +351,7 @@ impl Request<'_> {
         let initialization = self.session.sample_bytes(config, MAX_ENTRY).ok()?;
         let picture = Picture::at(self.session, self.target)?;
         let [w, h] = picture.size;
-        let depth = picture.planar_depth?;
+        let (depth, scan) = picture.planar?;
         if initialization.is_empty() || !valid_size(w.try_into().ok()?, h.try_into().ok()?) {
             return None;
         }
@@ -306,6 +360,7 @@ impl Request<'_> {
             size: picture.size,
             depth,
             profile: picture.profile,
+            scan,
         })
     }
 }
@@ -315,6 +370,56 @@ mod tests {
     use super::*;
     use analyzer_inputs::Inputs;
     use codec_h264::sps::FrameCropping;
+
+    #[test]
+    fn replay_checks_each_active_sequence_before_submitting_the_preroll() {
+        for (data, frame, depth_420) in [
+            (
+                include_bytes!("../../../codec/h264/tests/fixtures/paff-frame-cabac.264")
+                    .as_slice(),
+                true,
+                Some(8),
+            ),
+            (
+                include_bytes!("../../../codec/h264/tests/fixtures/paff-frame-cavlc.264")
+                    .as_slice(),
+                // This is a complete 10-bit 4:2:2 frame. Only the 4:2:0 path declines it.
+                true,
+                None,
+            ),
+            (
+                include_bytes!("../../../codec/h264/tests/fixtures/mbaff-skip-cabac.264")
+                    .as_slice(),
+                false,
+                None,
+            ),
+            (
+                include_bytes!("../../../codec/h264/tests/fixtures/mbaff-skip-cavlc.264")
+                    .as_slice(),
+                false,
+                None,
+            ),
+        ] {
+            let session = Inputs::from_bytes("frames.h264", data.into(), None).unwrap();
+            let mut count = 0;
+            for f in session
+                .frames
+                .iter()
+                .filter(|f| matches!(f.kind, FrameKind::VideoKey | FrameKind::VideoDelta))
+            {
+                let picture = session.picture_references(f.id).unwrap();
+                assert!(!picture.field_pair());
+                let shape = Picture::at(&session, f.id).unwrap();
+                assert_eq!(
+                    shape.planar,
+                    depth_420.map(|d| (d, FrameScan::AvcFrameInFieldSequence))
+                );
+                assert_eq!(check_avc_frame(&session, picture).is_some(), frame);
+                count += 1;
+            }
+            assert!(count > 1);
+        }
+    }
 
     #[test]
     fn gbr_rejects_unrenderable_coded_sizes_before_replay() {

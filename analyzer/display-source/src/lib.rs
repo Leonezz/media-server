@@ -16,7 +16,9 @@ mod limits;
 pub use description::{Description, RequiredOutput};
 use description::{InBand, Initialization};
 pub use framed::{FrameProfile, FrameSample, Framed420};
-pub use h26x::{ActiveParameters, H26x420, H26xProfile, ParameterSets, prefer_native_cold_still};
+pub use h26x::{
+    ActiveParameters, FrameScan, H26x420, H26xProfile, ParameterSets, prefer_native_cold_still,
+};
 
 use limits::MAX_SAMPLE;
 pub use limits::{MAX_REPLAY_BYTES, REPLAY_TIMEOUT, ReplayCooldown};
@@ -321,14 +323,9 @@ impl<'a> Request<'a> {
             let (pts, dts) = self.description.timestamps(session, id)?;
             match &self.key.format {
                 b"avc1" | b"avc3" => {
-                    // One sample describes one coded picture at its timestamp.
-                    // Independent fields need two submissions and weaving.
                     let picture = session.picture_references(id)?;
-                    // Each independent plane needs its own prediction state.
-                    if picture.field_pair()
-                        || !references_available(picture, start, id)
-                        || picture.slices.iter().any(|s| s.colour_plane_id.is_some())
-                    {
+                    h26x::check_avc_frame(session, picture)?;
+                    if !references_available(picture, start, id) {
                         return None;
                     }
                 }

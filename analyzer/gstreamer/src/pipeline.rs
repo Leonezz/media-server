@@ -176,7 +176,7 @@ impl Pipeline {
         self.pipeline
             .set_state(gst::State::Playing)
             .map_err(Failure::Start)?;
-        let size = batch.input.size();
+        let layout = output::Layout::for_batch(&batch);
         let mut pending = batch.timeline;
         for unit in batch.units {
             limit.check()?;
@@ -200,32 +200,27 @@ impl Pipeline {
                 let buffer = sample.buffer().ok_or(Failure::Missing)?;
                 let picture = pending.take(output::original_time(buffer, &self.tag)?)?;
                 if let Some(color) = picture.color {
-                    let frame = match output::convert(
-                        &sample,
-                        size,
-                        batch.output,
-                        picture.id,
-                        color,
-                        bounds,
-                        limit,
-                    ) {
-                        Ok(frame) => DisplayResult::Rendered(frame),
-                        Err(error @ Failure::UnverifiedLuma) => {
-                            // A full-range black picture is indistinguishable
-                            // from a failed VA readback. Omit only this image
-                            // and still require exact identities through EOS.
-                            log_failure!(
-                                DEBUG,
-                                "analyzer.display.gstreamer",
-                                &error,
-                                error.diagnostic_or("video.gstreamer.unverified_luma"),
-                                "Skipping unverifiable VA picture",
-                                record = picture.id.0
-                            );
-                            DisplayResult::NativeFallback
-                        }
-                        Err(error) => return Err(error.on_sample(picture.id, "gstreamer.convert")),
-                    };
+                    let frame =
+                        match output::convert(&sample, layout, picture.id, color, bounds, limit) {
+                            Ok(frame) => DisplayResult::Rendered(frame),
+                            Err(error @ Failure::UnverifiedLuma) => {
+                                // A full-range black picture is indistinguishable
+                                // from a failed VA readback. Omit only this image
+                                // and still require exact identities through EOS.
+                                log_failure!(
+                                    DEBUG,
+                                    "analyzer.display.gstreamer",
+                                    &error,
+                                    error.diagnostic_or("video.gstreamer.unverified_luma"),
+                                    "Skipping unverifiable VA picture",
+                                    record = picture.id.0
+                                );
+                                DisplayResult::NativeFallback
+                            }
+                            Err(error) => {
+                                return Err(error.on_sample(picture.id, "gstreamer.convert"));
+                            }
+                        };
                     images.insert(picture.id, frame);
                 }
             }

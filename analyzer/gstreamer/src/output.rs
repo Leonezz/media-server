@@ -1,6 +1,7 @@
 //! Bind original source time to the actual decoded buffer. Never infer it
 //! from output order or a timestamp the device decoder may have repaired.
 use analyzer_core::FrameId;
+use analyzer_display_source::FrameScan;
 use analyzer_playback::{
     ColorConversion,
     display::{BiPlanar420, DisplayBounds, DisplaySurface, PlaneFormat},
@@ -8,7 +9,31 @@ use analyzer_playback::{
 use gstreamer as gst;
 use gstreamer_video::{self as video, prelude::*};
 
-use super::{Failure, pipeline::Deadline};
+use super::{
+    Failure,
+    pipeline::Deadline,
+    window::{Batch, Input},
+};
+
+#[derive(Debug, Clone, Copy)]
+pub(super) struct Layout {
+    pub size: [u32; 2],
+    pub format: PlaneFormat,
+    pub scan: FrameScan,
+}
+
+impl Layout {
+    pub fn for_batch(batch: &Batch) -> Self {
+        Self {
+            size: batch.input.size(),
+            format: batch.output,
+            scan: match &batch.input {
+                Input::Nalu(_, shape) => shape.scan,
+                Input::Frame(_) => FrameScan::Progressive,
+            },
+        }
+    }
+}
 
 pub(super) fn original_time(buffer: &gst::BufferRef, tag: &gst::CapsRef) -> Result<u64, Failure> {
     if buffer.flags().intersects(
@@ -90,8 +115,7 @@ fn va_readback_checks_visible_rows_not_stride_padding() {
 
 pub(super) fn convert(
     sample: &gst::SampleRef,
-    size: [u32; 2],
-    output: PlaneFormat,
+    layout: Layout,
     id: FrameId,
     color: ColorConversion,
     bounds: DisplayBounds,
@@ -100,6 +124,19 @@ pub(super) fn convert(
     let buffer = sample.buffer().ok_or(Failure::Missing)?;
     let caps = sample.caps().ok_or(Failure::Missing)?;
     let info = video::VideoInfo::from_caps(caps).map_err(Failure::Mapping)?;
+    let Layout {
+        size,
+        format: output,
+        scan,
+    } = layout;
+    // VA and D3D11 can mark every frame in a field-capable sequence as
+    // interlaced. Only the validated whole-frame AVC path can accept Mixed.
+    let mixed = match info.interlace_mode() {
+        video::VideoInterlaceMode::Progressive => false,
+        video::VideoInterlaceMode::Mixed if scan == FrameScan::AvcFrameInFieldSequence => true,
+        _ => return Err(Failure::Layout),
+    };
+    let flags = buffer.video_flags();
     let expected = match output {
         PlaneFormat::Nv12 => video::VideoFormat::Nv12,
         PlaneFormat::P010Le => video::VideoFormat::P01010le,
@@ -107,7 +144,8 @@ pub(super) fn convert(
     if !info.is_valid()
         || info.format() != expected
         || [info.width(), info.height()] != size
-        || info.is_interlaced()
+        || flags.intersects(video::VideoBufferFlags::ONEFIELD | video::VideoBufferFlags::RFF)
+        || (!mixed && flags.contains(video::VideoBufferFlags::INTERLACED))
         || info.n_planes() != 2
         || buffer
             .meta::<video::VideoCropMeta>()
@@ -119,8 +157,9 @@ pub(super) fn convert(
     let map = |limit: &mut Deadline<'_>| {
         let frame = video::VideoFrameRef::from_buffer_ref_readable(buffer, &info)
             .map_err(Failure::Mapping)?;
-        if frame.is_interlaced()
+        if (!mixed && frame.is_interlaced())
             || frame.is_onefield()
+            || frame.is_rff()
             || [frame.width(), frame.height()] != size
             || frame.format() != expected
             || frame.n_planes() != 2

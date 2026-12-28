@@ -175,7 +175,6 @@ fn check(
     // Every record, then a backward seek on a different grid. Check
     // individual batches and their prefetched displays against native RGB.
     let full = DisplayBounds::new(256, 160);
-    let thumb = DisplayBounds::new(63, 41);
     let mut remaining = displays
         .iter()
         .copied()
@@ -211,6 +210,15 @@ fn check(
             compare(image.surface().unwrap(), &references[&record], record, full);
         }
     }
+    check_thumbnails(session, &displays, &references);
+}
+
+fn check_thumbnails(
+    session: &AnalysisSession,
+    displays: &[FrameId],
+    references: &std::collections::HashMap<FrameId, Vec<u8>>,
+) {
+    let thumb = DisplayBounds::new(63, 41);
     let mut renderer = Renderer::default();
     for slot in [displays.len() - 1, 0, 1, 7, 3] {
         let id = displays[slot];
@@ -240,6 +248,54 @@ fn check(
             "filtered thumbnail {id:?}"
         );
     }
+}
+
+#[test]
+#[ignore = "requires an AVC hardware plugin that decodes frames in field-capable sequences"]
+fn avc_frame_in_field_sequence() {
+    // Alternating luma and Cb lines expose swapped fields and an incorrect
+    // field-based chroma lookup. Two GOPs include reordered B frames.
+    let bytes = include_bytes!("../../../display-source/tests/support/avc-frame.mp4").as_slice();
+    let session = Inputs::from_bytes("frame.mp4", bytes.into(), None).unwrap();
+    let mut ids = session
+        .frames
+        .iter()
+        .filter(|f| matches!(f.kind, FrameKind::VideoKey | FrameKind::VideoDelta))
+        .map(|f| f.id)
+        .collect::<Vec<_>>();
+    assert_eq!(ids.len(), 12);
+    ids.sort_by_key(|&id| session.presentation_time_us(id).unwrap());
+    assert!(!ids.is_sorted());
+    let bounds = DisplayBounds::new(256, 160);
+    let mut references = std::collections::HashMap::new();
+    let mut native = playback().video();
+    let mut renderer = Renderer::default();
+    let request = Request::new(&session, ids[0]).unwrap();
+    let batch = Batch::prepare(&session, &request, ids[0], &mut || false).unwrap();
+    eprintln!(
+        "AVC frame in mixed sequence on {}",
+        pipeline::factory(&batch.input).unwrap()
+    );
+    for &id in &ids {
+        let state = native.decode_frame(&session, id);
+        let DecodeState::Ready(frame) = state else {
+            panic!("native record {id:?}: {state:?}");
+        };
+        let expected = frame.to_bgra(ChannelView::Rgb);
+        let image = renderer
+            .render(&session, id, bounds, &mut || false)
+            .unwrap_or_else(|| panic!("hardware record {id:?}"));
+        compare(image, &expected, id, bounds);
+        references.insert(id, expected);
+    }
+    for i in [11, 0, 7, 2, 9] {
+        let id = ids[i];
+        let image = Renderer::default()
+            .render(&session, id, bounds, &mut || false)
+            .unwrap();
+        compare(image, &references[&id], id, bounds);
+    }
+    check_thumbnails(&session, &ids, &references);
 }
 
 fn exercise(profile: FrameProfile, delayed: bool) {

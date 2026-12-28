@@ -1,5 +1,5 @@
 use analyzer_core::{FrameId, FrameKind};
-use analyzer_display_source::{Description, FrameProfile, Request, RequiredOutput};
+use analyzer_display_source::{Description, FrameProfile, FrameScan, Request, RequiredOutput};
 use analyzer_inputs::Inputs;
 
 mod support;
@@ -1322,4 +1322,27 @@ fn hevc_replay_declines_a_missing_vps_or_a_foreign_sample_layer() {
             .and_then(|r| r.plan(None, &mut || false))
             .is_none()
     );
+}
+
+// libx264 fake-interlaced=1, two slices per picture, reordered B pictures.
+// Every slice is a frame even though the sequence permits field pictures.
+#[test]
+fn avc_frame_pictures_remain_eligible_in_a_field_capable_sequence() {
+    let bytes = include_bytes!("support/avc-frame.mp4").as_slice();
+    let session = Inputs::from_bytes("frame.mp4", bytes.into(), None).unwrap();
+    let frames = session
+        .frames
+        .iter()
+        .filter(|f| matches!(f.kind, FrameKind::VideoKey | FrameKind::VideoDelta))
+        .collect::<Vec<_>>();
+    assert_eq!(frames.len(), 12);
+    for frame in frames {
+        let request = Request::new(&session, frame.id).unwrap();
+        let shape = request.h26x_420().expect("a complete non-adaptive frame");
+        assert_eq!(shape.size, [256, 160]);
+        assert_eq!(shape.depth, 8);
+        assert_eq!(shape.scan, FrameScan::AvcFrameInFieldSequence);
+        let replay = request.plan(None, &mut || false).unwrap();
+        assert_eq!(replay.samples.last().unwrap().id, frame.id);
+    }
 }

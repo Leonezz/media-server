@@ -125,6 +125,7 @@ impl Input {
             let candidate = next.h26x_420()?;
             if candidate.size != shape.size
                 || candidate.depth != shape.depth
+                || candidate.scan != shape.scan
                 || candidate.profile != shape.profile
             {
                 return None;

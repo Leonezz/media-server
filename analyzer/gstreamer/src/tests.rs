@@ -110,8 +110,11 @@ fn mapped_samples_must_match_the_indexed_geometry_precision_and_range() {
         let color = ColorConversion::new(VideoColor::new(1, 1, 1, full), DefaultMatrix::Bt709);
         output::convert(
             sample,
-            size,
-            format,
+            output::Layout {
+                size,
+                format,
+                scan: analyzer_display_source::FrameScan::Progressive,
+            },
             FrameId(2),
             color,
             DisplayBounds::new(4, 2),
@@ -144,6 +147,64 @@ fn mapped_samples_must_match_the_indexed_geometry_precision_and_range() {
             convert(&raw, expected, [4, 2], false, true),
             Err(Failure::Cancelled)
         ));
+    }
+}
+
+#[test]
+fn mixed_caps_require_a_proven_frame_and_never_admit_a_single_or_repeated_field() {
+    use analyzer_core::VideoColor;
+    use analyzer_display_source::FrameScan;
+    use analyzer_playback::{ColorConversion, DefaultMatrix, display::PlaneFormat};
+    use gstreamer_video::{
+        VideoBufferFlags as Flags, VideoFormat, VideoInfo, VideoInterlaceMode as Mode, prelude::*,
+    };
+    gst::init().unwrap();
+    let check = |scan, mode, flags| {
+        let info = VideoInfo::builder(VideoFormat::Nv12, 4, 4)
+            .interlace_mode(mode)
+            .build()
+            .unwrap();
+        let caps = info.to_caps().unwrap();
+        let mut buffer = gst::Buffer::from_mut_slice(vec![128_u8; info.size()]);
+        buffer.get_mut().unwrap().set_video_flags(flags);
+        let sample = gst::Sample::builder().buffer(&buffer).caps(&caps).build();
+        output::convert(
+            &sample,
+            output::Layout {
+                size: [4, 4],
+                format: PlaneFormat::Nv12,
+                scan,
+            },
+            FrameId(1),
+            ColorConversion::new(VideoColor::new(1, 1, 1, false), DefaultMatrix::Bt709),
+            DisplayBounds::new(4, 4),
+            &mut pipeline::Deadline::start(&mut || false),
+        )
+    };
+    let frame = FrameScan::AvcFrameInFieldSequence;
+    for flags in [Flags::empty(), Flags::INTERLACED] {
+        assert!(check(frame, Mode::Mixed, flags).is_ok());
+        assert!(matches!(
+            check(FrameScan::Progressive, Mode::Mixed, flags),
+            Err(Failure::Layout)
+        ));
+    }
+    assert!(check(frame, Mode::Progressive, Flags::empty()).is_ok());
+    for (mode, flags) in [
+        (Mode::Progressive, Flags::INTERLACED),
+        (Mode::Interleaved, Flags::INTERLACED),
+        (Mode::Fields, Flags::empty()),
+        (Mode::Mixed, Flags::INTERLACED | Flags::ONEFIELD),
+        (
+            Mode::Mixed,
+            Flags::INTERLACED | Flags::TFF | Flags::ONEFIELD,
+        ),
+        (Mode::Mixed, Flags::RFF),
+    ] {
+        assert!(
+            matches!(check(frame, mode, flags), Err(Failure::Layout)),
+            "{mode:?}, {flags:?}"
+        );
     }
 }
 
