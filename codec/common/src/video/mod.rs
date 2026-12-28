@@ -1,5 +1,8 @@
 mod parameter_sets;
-pub use parameter_sets::{InbandAvcParameterSets, InbandParameterSets};
+pub use codec_h26x::{ParameterEffect, ParameterKey, ParameterKind};
+pub use parameter_sets::{
+    InbandAvcParameterSets, InbandParameterSets, ParameterEvent, ParameterPhase, ParameterSetsRef,
+};
 pub mod reader;
 pub mod writer;
 
@@ -947,6 +950,229 @@ mod tests {
             updated.pic_init_qp_minus26
         );
         assert!(sets.observe(None, &[picture]).unwrap().is_none());
+    }
+
+    #[test]
+    fn avc_events_preserve_input_ordinals_and_snapshot_before_a_delayed_replacement() {
+        use ParameterEffect::{Installed, Unchanged};
+        use ParameterPhase::{Description, Prefix, Tail};
+
+        let (sps, pps) = avc_pair();
+        let mut p = Pps::try_from((ChromaFormatIdc::Chroma420, &pps)).unwrap();
+        let s = Sps::try_from(&sps).unwrap();
+        let base = VideoConfig::from(AvcDecoderConfigurationRecord::try_from((&s, &p)).unwrap());
+        let initial = p.try_to_nalu().unwrap();
+        p.pic_init_qp_minus26 += 1;
+        let replacement = p.try_to_nalu().unwrap();
+        let picture = NalUnit::decode_exact(Bytes::from_static(&[0x65, 0x88])).unwrap();
+        let sample = VideoFrameUnit::H264 {
+            nal_units: vec![
+                replacement.clone(),
+                s.try_to_nalu().unwrap(),
+                picture.clone(),
+                initial.clone(),
+            ],
+        };
+        let next = VideoFrameUnit::H264 {
+            nal_units: vec![picture],
+        };
+
+        let mut changes = Vec::new();
+        let mut snapshots = Vec::new();
+        let mut record = |event: ParameterEvent<'_>| match event {
+            ParameterEvent::Change {
+                phase,
+                ordinal,
+                effect,
+            } => changes.push((phase, ordinal, effect)),
+            ParameterEvent::Snapshot {
+                phase,
+                sets: ParameterSetsRef::Avc(sets),
+            } => snapshots.push((phase, changes.len(), sets.clone())),
+            _ => panic!("wrong codec"),
+        };
+        let mut observed = InbandParameterSets::from_config_with(&base, &mut record).unwrap();
+        let mut plain = InbandParameterSets::from_config(&base).unwrap();
+        for unit in [&sample, &next] {
+            let actual = observed
+                .observe_with(&base, unit, &mut record)
+                .unwrap()
+                .unwrap();
+            assert!(actual.same_decoder_config(&plain.observe(&base, unit).unwrap().unwrap()));
+        }
+        assert!(
+            observed
+                .observe_with(&base, &next, |_| panic!("no pending changes"))
+                .unwrap()
+                .is_none()
+        );
+        let sps = ParameterKey::new(ParameterKind::Sps, 0);
+        let pps = ParameterKey::new(ParameterKind::Pps, 0);
+        assert_eq!(
+            changes,
+            [
+                (Description, 0, Installed(sps)),
+                (Description, 1, Installed(pps)),
+                (Prefix, 1, Unchanged(sps)),
+                (Prefix, 0, Installed(pps)),
+                (Tail, 3, Installed(pps)),
+            ]
+        );
+        let pictures: Vec<_> = snapshots
+            .iter()
+            .map(|(phase, count, sets)| (*phase, *count, sets.decoder_ebsp(0).unwrap().1))
+            .collect();
+        assert_eq!(
+            pictures,
+            [
+                (Description, 2, initial.body.as_ref()),
+                (Prefix, 4, replacement.body.as_ref()),
+                (Tail, 5, initial.body.as_ref()),
+                (Prefix, 5, initial.body.as_ref()),
+            ]
+        );
+    }
+
+    #[test]
+    fn failed_avc_tail_keeps_the_previous_slot_and_reports_the_original_index() {
+        let (sps, pps) = avc_pair();
+        let mut p = Pps::try_from((ChromaFormatIdc::Chroma420, &pps)).unwrap();
+        let s = Sps::try_from(&sps).unwrap();
+        let base = VideoConfig::from(AvcDecoderConfigurationRecord::try_from((&s, &p)).unwrap());
+        let initial = p.try_to_nalu().unwrap();
+        p.pic_init_qp_minus26 += 1;
+        let sample = VideoFrameUnit::H264 {
+            nal_units: vec![
+                p.try_to_nalu().unwrap(),
+                NalUnit::decode_exact(Bytes::from_static(&[0x65, 0x88])).unwrap(),
+                NalUnit::decode_exact(Bytes::from_static(&[0x68])).unwrap(),
+            ],
+        };
+        let mut observed = InbandParameterSets::from_config(&base).unwrap();
+        let mut plain = observed.clone();
+        let mut changes = Vec::new();
+        let error = observed
+            .observe_with(&base, &sample, |event| {
+                if let ParameterEvent::Change {
+                    phase,
+                    ordinal,
+                    effect,
+                } = event
+                {
+                    changes.push((phase, ordinal, effect));
+                }
+            })
+            .unwrap_err();
+        let expected = plain.observe(&base, &sample).unwrap_err();
+        assert_eq!(error.to_string(), expected.to_string());
+        assert_eq!(
+            changes,
+            [
+                (
+                    ParameterPhase::Prefix,
+                    0,
+                    ParameterEffect::Installed(ParameterKey::new(ParameterKind::Pps, 0))
+                ),
+                (
+                    ParameterPhase::Tail,
+                    2,
+                    ParameterEffect::Rejected {
+                        kind: ParameterKind::Pps,
+                        id: None
+                    }
+                ),
+            ]
+        );
+        let repeat = VideoFrameUnit::H264 {
+            nal_units: vec![initial],
+        };
+        assert!(observed.observe(&base, &repeat).unwrap().is_none());
+        assert!(plain.observe(&base, &repeat).unwrap().is_none());
+    }
+
+    #[test]
+    fn hevc_invalidation_and_delayed_recovery_follow_the_first_base_picture() {
+        use ParameterPhase::{Description, Prefix, Tail};
+        use codec_hevc::nalu::{HevcLayerId, HevcNalUnit};
+        use std::num::NonZeroU32;
+
+        let dim = NonZeroU32::new(64).unwrap();
+        let sps = HevcSps::minimal_main(dim, dim, Default::default());
+        let pps = HevcPps::default().to_nalu();
+        let record = HevcDecoderConfigurationRecord::try_from_parameter_sets(
+            vec![],
+            vec![sps.to_nalu().encode_to_bytes().unwrap()],
+            vec![pps.encode_to_bytes().unwrap()],
+            &sps,
+        )
+        .unwrap();
+        let base = VideoConfig::try_from(record).unwrap();
+        let picture =
+            HevcNalUnit::decode_exact(Bytes::from_static(&[0x26, 1, 0xef, 0xca, 0xba])).unwrap();
+        let mut upper = picture.clone();
+        upper.header.layer_id = HevcLayerId::try_new(1).unwrap();
+        // PPS 0 with an unsupported POC reset extension.
+        let unsupported = HevcNalUnit::decode_exact(Bytes::from_static(&[
+            0x44, 1, 0xc5, 0xf5, 0x81, 0x15, 2, 0xa0,
+        ]))
+        .unwrap();
+        let sample = VideoFrameUnit::Hevc {
+            nal_units: vec![upper, unsupported, picture.clone(), pps],
+        };
+        let mut changes = Vec::new();
+        let mut snapshots = Vec::new();
+        let mut capture = |event: ParameterEvent<'_>| match event {
+            ParameterEvent::Change {
+                phase,
+                ordinal,
+                effect,
+            } => changes.push((phase, ordinal, effect)),
+            ParameterEvent::Snapshot {
+                phase,
+                sets: ParameterSetsRef::Hevc(sets),
+            } => snapshots.push((phase, sets.decoder_parameters(0).is_some())),
+            _ => panic!("wrong codec"),
+        };
+        let mut observed = InbandParameterSets::from_config_with(&base, &mut capture).unwrap();
+        let mut plain = InbandParameterSets::from_config(&base).unwrap();
+        assert!(
+            observed
+                .observe_with(&base, &sample, &mut capture)
+                .unwrap()
+                .is_none()
+        );
+        assert!(plain.observe(&base, &sample).unwrap().is_none());
+        let next = VideoFrameUnit::Hevc {
+            nal_units: vec![picture],
+        };
+        let config = observed
+            .observe_with(&base, &next, &mut capture)
+            .unwrap()
+            .unwrap();
+        assert!(config.same_decoder_config(&plain.observe(&base, &next).unwrap().unwrap()));
+        let slot = ParameterKey::new(ParameterKind::Pps, 0);
+        assert_eq!(
+            changes,
+            [
+                (
+                    Description,
+                    0,
+                    ParameterEffect::Installed(ParameterKey::new(ParameterKind::Sps, 0))
+                ),
+                (Description, 1, ParameterEffect::Installed(slot)),
+                (Prefix, 1, ParameterEffect::Invalidated(slot)),
+                (Tail, 3, ParameterEffect::Installed(slot)),
+            ]
+        );
+        assert_eq!(
+            snapshots,
+            [
+                (Description, true),
+                (Prefix, false),
+                (Tail, true),
+                (Prefix, true)
+            ]
+        );
     }
 
     #[test]
