@@ -513,6 +513,206 @@ fn avc3_description_init() -> Vec<u8> {
     wire
 }
 
+fn avc3_pps_update() -> Vec<u8> {
+    let mut pps = higher_level_avcc()
+        .picture_parameter_sets
+        .remove(0)
+        .parameter_set;
+    pps.pic_init_qp_minus26 += 1;
+    let updated = pps.try_to_nalu().unwrap().encode_to_bytes().unwrap();
+    [(updated.len() as u16).to_be_bytes().as_slice(), &updated].concat()
+}
+
+#[test]
+fn interpreted_parameters_follow_the_committed_description_and_picture_boundary() {
+    use codec_common::video::{ParameterEffect, ParameterKey, ParameterKind, ParameterPhase};
+    use media_core::sample::{SampleClock, SamplePayload, SourceSpan};
+    use mp4_adapter::{
+        demux::{
+            InbandConfigOutcome, ParameterChange, ParameterSnapshot, SampleInterpreter,
+            SampleParameters,
+        },
+        timeline::IndexedSample,
+    };
+
+    let (_, raw) = extract_top_level_boxes(&avc3_description_init()).remove(1);
+    let movie = MovieBox::decode_exact(raw.clone()).unwrap();
+    let (mut reader, _) = SampleInterpreter::new(&movie, &movie.tracks[0], &raw, 8);
+    let interpret = |reader: &mut SampleInterpreter, index: u32, bytes: &[u8]| {
+        let size = bytes.len() as u32;
+        reader.interpret(
+            Bytes::copy_from_slice(bytes),
+            IndexedSample {
+                file_offset: 8,
+                size,
+                clock: SampleClock {
+                    timescale: NonZeroU32::new(90_000).unwrap(),
+                    dts: 0,
+                    composition_offset: 0,
+                    duration: 3000,
+                },
+                dts_ns: 0,
+                pts_ns: 0,
+                duration_ns: 33_333_333,
+                is_sync: true,
+                sample_description_index: index,
+            },
+            SourceSpan { offset: 8, size },
+            0,
+        )
+    };
+    let idr = two_byte_idr();
+    let update = avc3_pps_update();
+    let first = interpret(&mut reader, 2, &idr).unwrap();
+    assert!(first.configuration.is_none());
+    let startup = first.parameters.unwrap();
+    assert!(!startup.reset && startup.changes.is_empty());
+    assert_eq!(startup.inband_config, InbandConfigOutcome::NoCandidate);
+    let description = startup.description.unwrap();
+    assert!(matches!(description.snapshot, ParameterSnapshot::Avc(_)));
+    assert_eq!(description.changes.len(), 2);
+    assert_eq!(description.omitted, 0);
+    assert!(
+        description
+            .changes
+            .iter()
+            .all(|c| c.phase == ParameterPhase::Description)
+    );
+
+    let original = [
+        (TEST_PPS_NALU.len() as u16).to_be_bytes().as_slice(),
+        TEST_PPS_NALU,
+    ]
+    .concat();
+    let restored = [update.as_slice(), &original, &idr].concat();
+    let unchanged = interpret(&mut reader, 2, &restored).unwrap();
+    assert!(unchanged.configuration.is_none());
+    let unchanged = unchanged.parameters.unwrap();
+    assert_eq!(unchanged.inband_config, InbandConfigOutcome::Unchanged);
+    assert_eq!(unchanged.changes.len(), 2);
+
+    // A complete prefix was staged before the malformed tail failed.
+    let rejected = [update.as_slice(), &idr, &[0, 1, 0x68]].concat();
+    assert!(interpret(&mut reader, 2, &rejected).is_err());
+    let tail = interpret(&mut reader, 2, &[idr.as_slice(), &update].concat()).unwrap();
+    assert_eq!(tail.source.generation, first.source.generation);
+    assert!(tail.configuration.is_none());
+    let pending = tail.parameters.unwrap();
+    let pps = ParameterKey::new(ParameterKind::Pps, 0);
+    assert_eq!(
+        pending.changes,
+        [ParameterChange {
+            phase: ParameterPhase::Tail,
+            ordinal: 1,
+            effect: ParameterEffect::Installed(pps),
+        }]
+    );
+    assert_eq!(pending.inband_config, InbandConfigOutcome::NoCandidate);
+    assert_eq!(pending.first_tail_ordinal, Some(1));
+    assert!(pending.current.is_none() && pending.deferred.is_some());
+
+    let next = interpret(&mut reader, 2, &idr).unwrap();
+    assert_eq!(next.source.generation, first.source.generation + 1);
+    assert_eq!(next.configuration.unwrap().0.payload, SamplePayload::InBand);
+    let applied = next.parameters.unwrap();
+    assert_eq!(applied.inband_config, InbandConfigOutcome::Published);
+    assert!(applied.current.is_some() && applied.deferred.is_none());
+    assert!(applied.changes.is_empty() && applied.description.is_none());
+
+    let same = interpret(&mut reader, 2, &[update.as_slice(), &idr].concat()).unwrap();
+    assert!(same.configuration.is_none());
+    let duplicate = same.parameters.unwrap();
+    assert_eq!(duplicate.inband_config, InbandConfigOutcome::NoCandidate);
+    assert!(duplicate.current.is_none());
+    assert_eq!(duplicate.changes[0].effect, ParameterEffect::Unchanged(pps));
+    let stable = interpret(&mut reader, 2, &idr).unwrap().parameters.unwrap();
+    assert!(stable.is_empty());
+    assert_eq!(stable.changes.capacity(), 0);
+
+    reader.invalidate();
+    let reset = interpret(&mut reader, 2, &idr).unwrap();
+    assert!(matches!(
+        reset.configuration.unwrap().0.payload,
+        SamplePayload::Description(_)
+    ));
+    let batch = reset.parameters.unwrap();
+    assert!(batch.reset && batch.description.is_some());
+    assert_eq!(batch.inband_config, InbandConfigOutcome::NoCandidate);
+    let fixed = interpret(&mut reader, 1, &len_prefixed_sample(TEST_IDR_NALU)).unwrap();
+    assert!(fixed.parameters.is_none());
+    let switched = interpret(&mut reader, 2, &update).unwrap();
+    assert_eq!(switched.source.description_index, 2);
+    let batch = switched.parameters.unwrap();
+    assert!(batch.reset && batch.description.is_some());
+    assert_eq!(batch.inband_config, InbandConfigOutcome::Published);
+    assert!(batch.current.is_some());
+
+    // Only the last PPS actually changes. The evidence budget may hide its
+    // ordinal, but must not hide the update from the decoder or its snapshot.
+    let mut many = update.repeat(SampleParameters::MAX_CHANGES);
+    many.extend_from_slice(&(TEST_PPS_NALU.len() as u16).to_be_bytes());
+    many.extend_from_slice(TEST_PPS_NALU);
+    let limited = interpret(&mut reader, 2, &many).unwrap();
+    assert!(limited.configuration.is_some());
+    let batch = limited.parameters.unwrap();
+    assert_eq!(batch.changes.len(), SampleParameters::MAX_CHANGES);
+    assert_eq!(batch.omitted, 1);
+    assert_eq!(batch.first_omitted_phase, Some(ParameterPhase::Prefix));
+    assert_eq!(batch.inband_config, InbandConfigOutcome::Published);
+    let Some(ParameterSnapshot::Avc(sets)) = batch.current else {
+        panic!()
+    };
+    assert_eq!(sets.decoder_ebsp(0).unwrap().1, &TEST_PPS_NALU[1..]);
+}
+
+#[test]
+fn failed_mdat_discards_inband_configuration_and_aligned_sources() {
+    let mut live = Fmp4StreamDemuxEngine::new(Default::default());
+    let mut frames = Vec::new();
+    live.push_bytes(&avc3_description_init(), &mut frames)
+        .unwrap();
+    frames.clear();
+    let mut sources = Vec::new();
+    let sample = [avc3_pps_update(), two_byte_idr()].concat();
+    let mut broken = description_fragment(1, Some(2), &sample, true);
+    // The video update succeeds, but the following audio extent is incomplete.
+    let mdat = u32::from_be_bytes(broken[..4].try_into().unwrap()) as usize;
+    broken.pop();
+    let len = (broken.len() - mdat) as u32;
+    broken[mdat..mdat + 4].copy_from_slice(&len.to_be_bytes());
+    let mut reported = None;
+    assert!(
+        live.push_bytes_with_sources(&broken, &mut frames, Some(&mut sources), |kind, _, out| {
+            if kind == FourCC::MDAT {
+                reported = Some(out.len());
+            }
+        })
+        .is_err()
+    );
+    assert_eq!(reported, Some(0));
+    assert!(frames.is_empty() && sources.is_empty());
+    live.push_bytes_with_sources(
+        &description_fragment(2, Some(2), &sample, true),
+        &mut frames,
+        Some(&mut sources),
+        |_, _, _| {},
+    )
+    .unwrap();
+    live.finish_eof().unwrap();
+    assert_eq!(sources.len(), frames.len());
+    let config = frames
+        .iter()
+        .position(|frame| matches!(frame, MediaFrame::VideoConfig { .. }))
+        .unwrap();
+    assert!(matches!(frames[config + 1], MediaFrame::Video { .. }));
+    assert_eq!(
+        sources[config].unwrap().payload,
+        media_core::sample::SamplePayload::InBand
+    );
+    assert_eq!(sources[config].unwrap().generation, 1);
+    assert_eq!(sources[config + 1].unwrap().generation, 1);
+}
+
 #[test]
 fn damaged_avc3_pps_preserves_sample_and_parameter_coordinates() {
     use codec_h264::errors::H264CodecError;
@@ -556,14 +756,7 @@ fn damaged_avc3_pps_preserves_sample_and_parameter_coordinates() {
 #[test]
 fn avc3_pps_only_update_uses_declared_sps_and_resets_with_description() {
     let mut wire = avc3_description_init();
-    let mut pps = higher_level_avcc()
-        .picture_parameter_sets
-        .remove(0)
-        .parameter_set;
-    pps.pic_init_qp_minus26 += 1;
-    let updated = pps.try_to_nalu().unwrap().encode_to_bytes().unwrap();
-    let mut sample = (updated.len() as u16).to_be_bytes().to_vec();
-    sample.extend_from_slice(&updated);
+    let mut sample = avc3_pps_update();
     sample.extend(two_byte_idr());
     wire.extend(description_fragment(1, Some(2), &sample, true));
     wire.extend(description_fragment(2, Some(2), &sample, true));

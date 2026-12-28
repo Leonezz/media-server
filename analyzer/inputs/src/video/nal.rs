@@ -9,8 +9,11 @@ use crate::{
     targets as t, units as u,
 };
 use codec_h264::{
-    avc_decoder_configuration_record::AvcDecoderConfigurationRecord, avcc::AvccNaluStream,
-    nalu::NalUnit, nalu_header::NaluHeader, sps::Sps,
+    avc_decoder_configuration_record::AvcDecoderConfigurationRecord,
+    avcc::{AvccNaluStream, AvccSampleParameters},
+    nalu::NalUnit,
+    nalu_header::NaluHeader,
+    sps::Sps,
 };
 use codec_hevc::{
     hvcc::{HevcDecoderConfigurationRecord, HvccNaluStream},
@@ -31,7 +34,7 @@ pub(crate) fn length_width_field(codec: VideoCodecCommon) -> Option<FieldSpec> {
     }
 }
 
-/// An AVC NAL with exactly the parameter sets in force at its start.
+/// An AVC NAL with the parameter sets used to interpret that unit.
 /// A reconstructed NAL has no contiguous indexed unit to navigate to.
 pub struct AvcUnit<'a> {
     pub frame_id: crate::FrameId,
@@ -268,23 +271,28 @@ pub fn avc_units(
             .then(|| {
                 (
                     Some(id),
-                    unit.byte_range.start,
+                    session.unit_parameters(unit),
                     session.source.slice_bytes(unit.byte_range.clone()),
                 )
             })
         });
-    let assembled = projection
-        .into_iter()
-        .flatten()
-        .map(|unit| (unit.unit, unit.before, unit.backing.bytes(session)));
-    Ok(indexed.chain(assembled).map(move |(unit, start, bytes)| {
-        Ok(AvcUnit {
-            frame_id: frame.id,
-            unit,
-            bytes: bytes?,
-            parameters: session.video_parameters(Some(frame.id), start).avc(),
-        })
-    }))
+    let assembled = projection.into_iter().flatten().map(move |unit| {
+        (
+            unit.unit,
+            session.video_parameters(Some(frame.id), unit.before),
+            unit.backing.bytes(session),
+        )
+    });
+    Ok(indexed
+        .chain(assembled)
+        .map(move |(unit, parameters, bytes)| {
+            Ok(AvcUnit {
+                frame_id: frame.id,
+                unit,
+                bytes: bytes?,
+                parameters: parameters.avc(),
+            })
+        }))
 }
 
 pub(crate) const NAL_WATCHES: &[&str] = &[
@@ -356,12 +364,21 @@ pub(super) const AVC: Binding = Binding {
         "nal_unit",
         "avc_nalu",
     ],
-    sample: |raw, framing, p| match framing {
-        Framing::Unit => trace(NalUnit::inspect_bytes_with(raw, p.avc())),
-        Framing::Sample(width) => trace(AvccNaluStream::inspect_bytes_with(
-            raw,
-            (width.unwrap_or(0), p.avc()),
-        )),
+    sample: |raw, framing, p| match (framing, p) {
+        (Framing::Unit, _) => trace(NalUnit::inspect_bytes_with(raw, p.current().avc())),
+        (Framing::Sample(width), SampleContext::Committed { picture, deferred }) => {
+            let sets = AvccSampleParameters {
+                picture: picture.avc(),
+                deferred: deferred.map(|(first, tail)| (first, tail.avc())),
+            };
+            trace(AvccNaluStream::inspect_bytes_with(
+                raw,
+                (width.unwrap_or(0), sets),
+            ))
+        }
+        (Framing::Sample(width), SampleContext::Sequential(sets)) => trace(
+            AvccNaluStream::inspect_bytes_with(raw, (width.unwrap_or(0), sets.avc())),
+        ),
     },
     contextual: |_, node, bytes| {
         if node.desc != NalUnit::F.body.descriptor() {
@@ -426,10 +443,10 @@ pub(super) const HEVC: Binding = Binding {
         "hevc_nalu",
     ],
     sample: |raw, framing, p| match framing {
-        Framing::Unit => trace(HevcNalUnit::inspect_bytes_with(raw, p.hevc())),
+        Framing::Unit => trace(HevcNalUnit::inspect_bytes_with(raw, p.current().hevc())),
         Framing::Sample(width) => trace(HvccNaluStream::inspect_bytes_with(
             raw,
-            (width.unwrap_or(0), p.hevc()),
+            (width.unwrap_or(0), p.current().hevc()),
         )),
     },
     contextual: |_, node, bytes| {

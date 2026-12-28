@@ -3,7 +3,7 @@
 mod fields;
 
 use super::{parameters, references};
-use crate::ingest::presentation::{Algorithm, Producers, RecordProducer};
+use crate::ingest::presentation::{Algorithm, InBandConfiguration, Producers, RecordProducer};
 use analyzer_core::{
     AnalyzerResult, FrameId, Key, RecordContext, ReferenceLists, TrackId, VideoAnalyzer,
     ViewDescriptor, ViewKind,
@@ -40,15 +40,13 @@ pub fn record_preview_compatible(
 pub(crate) struct NalVideo {
     configs: Producers<NalConfig>,
     lists: Lists,
+    publications: HashMap<FrameId, InBandConfiguration>,
     hevc: HashMap<TrackId, Option<crate::TrackCapabilityReason>>,
 }
 
 #[derive(Debug, Clone, Default)]
 struct NalConfig;
 impl Algorithm for NalConfig {
-    fn in_band_parameter(kind: &crate::SubUnitKind) -> bool {
-        parameters::is_parameter_unit(kind)
-    }
     fn process(_: &mut RecordProducer<'_, Self>, _: RecordContext<'_>) -> AnalyzerResult<()> {
         Ok(())
     }
@@ -57,6 +55,9 @@ impl Algorithm for NalConfig {
 #[derive(Debug, Clone, Default)]
 struct Lists {
     parameters: HashMap<TrackId, parameters::ParameterTimeline>,
+    // A container owns the transitions only for its interpreted tracks.
+    // Other tracks keep their own incremental NAL history on every append.
+    committed: HashMap<TrackId, parameters::ParameterTimeline>,
     references: references::ReferenceIndex,
     fields: fields::Fields,
     epochs: HashMap<TrackId, u64>,
@@ -73,6 +74,7 @@ impl Lists {
             frame,
             ..
         } = record;
+        let committed = self.committed.get(&frame.track_id);
         let mut projected_units = None;
         if let Some(projection) = record.projected {
             if let Some(epoch) = record.epoch
@@ -102,12 +104,15 @@ impl Lists {
                 // A synthetic slice header has no physical unit ID. Keep its
                 // parameter history, but never publish a partial slice list.
                 if frame.kind != crate::FrameKind::Config {
+                    self.references.note_unindexed_record();
                     self.references.interrupt(frame.track_id);
                 }
                 return None;
             }
             projected_units = Some(units);
-        } else {
+        } else if committed.is_none() && !record.description.is_some_and(|d| d.inspection_only) {
+            // A rejected sample can still expose an intact parameter NAL for
+            // inspection. Only the interpreter knows whether it committed.
             for unit in record.children() {
                 if parameters::is_parameter_unit(&unit.kind) {
                     self.parameters.entry(frame.track_id).or_default().observe(
@@ -126,7 +131,7 @@ impl Lists {
                 }
             }
         }
-        let parameters = self.parameters.get(&frame.track_id);
+        let parameters = committed.or_else(|| self.parameters.get(&frame.track_id));
         if frame.codec == crate::codecs::AVC
             && (format == crate::formats::MP4 || format == crate::formats::MATROSKA)
             && record.projected.is_none()
@@ -148,6 +153,34 @@ impl Lists {
 }
 
 impl NalVideo {
+    pub(super) fn bind_mp4(
+        &mut self,
+        timelines: HashMap<TrackId, parameters::ParameterTimeline>,
+        publications: HashMap<FrameId, InBandConfiguration>,
+    ) {
+        self.lists.committed = timelines;
+        self.publications = publications;
+    }
+
+    fn timelines(&self) -> impl Iterator<Item = &parameters::ParameterTimeline> {
+        self.lists
+            .parameters
+            .values()
+            .chain(self.lists.committed.values())
+    }
+
+    pub(super) fn first_omitted_change(&self) -> Option<FrameId> {
+        self.timelines()
+            .filter_map(parameters::ParameterTimeline::first_omitted)
+            .min()
+    }
+
+    pub(super) fn omitted_parameter_changes(&self) -> usize {
+        self.timelines()
+            .map(parameters::ParameterTimeline::omitted)
+            .fold(0, usize::saturating_add)
+    }
+
     // Keep one result per resolved track. Missing entries still use the
     // declaration, e.g. damaged pictures without a usable slice header.
     fn observe_hevc(&mut self, record: RecordContext<'_>) {
@@ -183,7 +216,14 @@ impl NalVideo {
     }
 
     pub(super) fn parameters(&self, track: TrackId) -> Option<&parameters::ParameterTimeline> {
-        self.lists.parameters.get(&track)
+        self.lists
+            .committed
+            .get(&track)
+            .or_else(|| self.lists.parameters.get(&track))
+    }
+
+    pub(super) fn reference_index(&self) -> &references::ReferenceIndex {
+        &self.lists.references
     }
 }
 
@@ -223,7 +263,8 @@ impl VideoAnalyzer for NalVideo {
         record: RecordContext<'_>,
         graph: &mut PresentationIndex,
     ) -> AnalyzerResult<Option<FrameId>> {
-        self.configs.record(graph, record)?;
+        let update = self.publications.get(&record.frame.id);
+        self.configs.record_with_update(graph, record, update)?;
         let recovered = self.lists.observe(record, graph);
         self.observe_hevc(record);
         // A container key flag remains visible on the source record. An

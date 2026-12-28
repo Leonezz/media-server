@@ -6,7 +6,9 @@ use analyzer_core::{
     presentation::{ActionKind, PictureOutput},
     schema::{SyntaxLookup, lookup_syntax},
 };
-use analyzer_inputs::{Movie, ingest::mp4::Mp4Duration};
+use analyzer_inputs::{
+    DecoderParameters, Movie, MovieInventory, ParameterPhase, ingest::mp4::Mp4Duration,
+};
 use clap::{Args, ValueEnum};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
@@ -27,6 +29,11 @@ pub enum Entity {
     Transport,
     Signaling,
     Units,
+    /// Installed AVC/HEVC parameter sets, or their individual slice consumers.
+    Parameters,
+    /// AVC/HEVC parameter change attempts in their original observation order.
+    #[serde(rename = "parameter-changes")]
+    ParameterChanges,
     Configs,
     /// Actual sample-prefix width declarations, bindings and framing failures.
     Framing,
@@ -56,7 +63,7 @@ pub struct Query {
     /// Filter issues by diagnostic code.
     #[arg(long)]
     pub code: Option<String>,
-    /// Only samples that used this declaration record (query framing).
+    /// Select consumers of this declaration record (query framing or parameters).
     #[arg(long, value_name = "RECORD")]
     pub declared_by: Option<u32>,
     /// Samples using an exact description, given its packet, analyzer track and one-based entry.
@@ -162,8 +169,12 @@ impl Query {
         if self.entity != Entity::Issues && self.code.is_some() {
             return Err(ProbeError::Usage("--code applies to query issues"));
         }
-        if self.entity != Entity::Framing && self.declared_by.is_some() {
-            return Err(ProbeError::Usage("--declared-by applies to query framing"));
+        if !matches!(self.entity, Entity::Framing | Entity::Parameters)
+            && self.declared_by.is_some()
+        {
+            return Err(ProbeError::Usage(
+                "--declared-by applies to query framing or parameters",
+            ));
         }
         if self.entity != Entity::Framing && self.description.is_some() {
             return Err(ProbeError::Usage("--description applies to query framing"));
@@ -258,10 +269,32 @@ impl Plan<'_> {
             selection["same_source_as"] = record.into();
         }
         let mut report = Report::new("query", session, selection, data);
-        if matches!(q.entity, Entity::Framing | Entity::Durations)
-            && let Some(session) = session
+        if matches!(
+            q.entity,
+            Entity::Framing
+                | Entity::Durations
+                | Entity::Parameters
+                | Entity::ParameterChanges
+                | Entity::Units
+                | Entity::Configs
+        ) && let Some(session) = session
         {
             report.include_evidence_context(session);
+        }
+        if matches!(
+            q.entity,
+            Entity::Parameters | Entity::ParameterChanges | Entity::Units | Entity::Configs
+        ) && let Some(session) = session
+        {
+            let coverage = session.parameter_coverage();
+            report.coverage["parameters"] = json!(coverage);
+            let complete = match q.entity {
+                Entity::Configs | Entity::ParameterChanges => coverage.changes_complete(),
+                _ => coverage.is_complete(),
+            };
+            if !complete {
+                report.partial(json!({"code":"parameter_evidence_incomplete","scope":"snapshot","gaps":coverage}));
+            }
         }
         if q.entity == Entity::Durations
             && let Some(index) = session.and_then(Movie::mp4_durations)
@@ -356,6 +389,11 @@ impl Plan<'_> {
                 let mut row = json!({"record":f.id,"track":f.track_id,"sub_unit":i,"unit_id":id,
                     "kind":unit.kind,"target":unit.inspect_target,
                     "action":graph.action_for_unit(*id).map(|a| a.id.0)});
+                if let Some(activation) = s.parameter_activation(*id) {
+                    row["activation"] = json!(activation);
+                } else if let Some(selection) = s.parameter_selection(*id) {
+                    row["selection"] = json!(selection);
+                }
                 if let [range] = ranges {
                     row["range"] = json!(range);
                 } else {
@@ -364,13 +402,24 @@ impl Plan<'_> {
                 }
                 Some(row)
             }))),
+            Entity::ParameterChanges => page.collect(records().flat_map(|f| {
+                s.parameter_changes(f.id).iter().map(move |change| {
+                    let mut row = json!({"record": f.id, "track": f.track_id, "change": change});
+                    if change.phase == ParameterPhase::Description {
+                        add_description(&mut row, s, f.id, change.ordinal as usize);
+                    }
+                    row
+                })
+            })),
+            Entity::Parameters => parameter_rows(s, q)?,
             Entity::Configs => page.collect(records().flat_map(|f| {
                 let updates = graph.actions_for_record(f.id).filter_map(|a| match a.kind {
                     ActionKind::Configure(id) => graph.configuration(id),
                     _ => None,
                 }).map(|c| json!({"config":c.id.0,"record":c.record,"track":c.track,
                     "cause":format!("{:?}",c.cause),"generation":c.generation,
-                    "previous":c.previous.map(|v| v.0),"description":c.description,"unit_ids":c.units}));
+                    "previous":c.previous.map(|v| v.0),"description":c.description,"unit_ids":c.units,
+                    "source_ranges":s.configuration_spans(c.id).map(|span| span.range).collect::<Vec<_>>()}));
                 let mut updates = updates.peekable();
                 let raw = f.kind == FrameKind::Config && updates.peek().is_none();
                 updates.chain(raw.then(|| json!({"record":f.id,"track":f.track_id,"unit_ids":f.sub_units})))
@@ -416,6 +465,90 @@ impl Plan<'_> {
                     "threshold_ms":d.threshold_ms,"evidence":d.evidence}))),
         })
     }
+}
+
+/// A synthetic configuration has no contiguous payload. Its original
+/// decoder record is inside the selected stsd entry, ordered by NAL ordinal.
+fn add_description(row: &mut Value, session: &AnalysisSession, frame: FrameId, ordinal: usize) {
+    if session
+        .frame(frame)
+        .is_some_and(|f| f.kind == FrameKind::Config)
+        && let Some(record) = session.mp4_record(frame)
+        && let Some(description) = session.mp4_description(frame)
+    {
+        row["description"] = json!({
+            "init":record.init, "description_index":record.source.description_index,
+            "record_range":description.record, "ordinal":ordinal,
+        });
+    }
+}
+
+fn parameter_rows(session: &AnalysisSession, q: &Query) -> Result<Value, ProbeError> {
+    let coverage = session.parameter_coverage();
+    let filter = &q.selection;
+    if let Some(id) = q.declared_by {
+        let frame = FrameId(id);
+        let declarations = session.parameter_declarations(frame);
+        // A valid record whose change history was clipped cannot be ruled
+        // out as a declaration. An out-of-range selector is still an error.
+        let may_be_omitted = coverage.unavailable
+            || coverage
+                .first_omitted_change
+                .is_some_and(|first| frame >= first);
+        if declarations.is_none() && (session.frame(frame).is_none() || !may_be_omitted) {
+            return Err(ProbeError::Usage("expected a parameter declaration record"));
+        }
+        return Ok(q
+            .page
+            .collect(declarations.into_iter().flatten().flat_map(|&declaration| {
+                session
+                    .parameter_users(declaration)
+                    .into_iter()
+                    .flatten()
+                    .filter_map(move |&unit| {
+                        let frame = session.frame(session.sub_unit(unit)?.frame_id)?;
+                        filter.matches(session, frame).then(|| {
+                            let mut row = json!({
+                                "declaration":declaration, "record":frame.id,
+                                "track":frame.track_id, "unit_id":unit,
+                            });
+                            add_description(
+                                &mut row,
+                                session,
+                                declaration.frame,
+                                declaration.ordinal,
+                            );
+                            row
+                        })
+                    })
+            })));
+    }
+    Ok(q.page.collect(
+        session
+            .frames
+            .iter()
+            .filter(|f| filter.matches(session, f))
+            .flat_map(|f| {
+                session
+                    .parameter_declarations(f.id)
+                    .into_iter()
+                    .flatten()
+                    .map(move |&declaration| {
+                        let count = session
+                            .parameter_users(declaration)
+                            .map_or(0, |users| users.len());
+                        let mut row = json!({
+                            "record":f.id, "track":f.track_id, "declaration":declaration,
+                            "users":coverage.is_complete().then_some(count),
+                        });
+                        add_description(&mut row, session, declaration.frame, declaration.ordinal);
+                        if !coverage.is_complete() {
+                            row["known_users"] = count.into();
+                        }
+                        row
+                    })
+            }),
+    ))
 }
 
 fn duration_rows(session: &AnalysisSession, q: &Query) -> Result<Value, ProbeError> {
