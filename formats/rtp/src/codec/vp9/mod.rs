@@ -212,6 +212,7 @@ impl RtpVp9Sequencer {
             return Ok(());
         }
 
+        state.first_header.origins.append(&pkt.header.origins);
         state.buf.extend_from_slice(&vp9_slice);
         state.expected_next_seq = pkt.header.sequence_number.wrapping_add(1);
 

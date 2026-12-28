@@ -5,7 +5,7 @@ use std::{
     collections::{HashMap, VecDeque},
     num::NonZeroUsize,
     sync::{Arc, Mutex, Weak},
-    time::{Instant, SystemTime, UNIX_EPOCH},
+    time::{Instant, SystemTime},
 };
 
 use moq_adapter::{
@@ -17,7 +17,7 @@ use moq_adapter::{
     errors::MoqAdapterError,
 };
 use moq_formats::{
-    primitives::{GroupId, Location, TrackNamespace},
+    primitives::{Location, TrackNamespace},
     transport::{
         error_codes::{PublishDoneCode, RequestErrorCode},
         params::LocationFilter,
@@ -35,9 +35,6 @@ use tokio::{
 };
 use yams_diagnostics::{FailureCount, log_failure, log_task_exit};
 
-// A service-local allocator never needs to keep a tombstone per retired name.
-// A clock that exhausts its reservation stops before exposing another clock's ID.
-const GROUP_RESERVATION: u64 = 1 << 32;
 const CACHED_GROUPS: usize = 2;
 pub(super) const MAX_EVENTS: usize = 2048;
 const MAX_EVENT_BYTES: usize = 32 * 1024 * 1024;
@@ -52,7 +49,6 @@ struct TimelineKey {
 
 struct Registry {
     limit: usize,
-    next_group: u64,
     entries: HashMap<TimelineKey, Weak<Shared>>,
     owners: JoinSet<()>,
 }
@@ -62,14 +58,8 @@ pub(crate) struct Timelines(Arc<Mutex<Registry>>);
 
 impl Timelines {
     pub(crate) fn new(limit: NonZeroUsize) -> Self {
-        // Time distinguishes fresh service instances. Within this service only
-        // the checked counter advances the clock, even if wall time rolls back.
-        let epoch = SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .unwrap_or_default();
         Self(Arc::new(Mutex::new(Registry {
             limit: limit.get(),
-            next_group: epoch.as_micros().try_into().unwrap_or(u64::MAX),
             entries: HashMap::new(),
             owners: JoinSet::new(),
         })))
@@ -133,16 +123,9 @@ impl Timelines {
         if registry.entries.len() >= registry.limit || registry.owners.len() >= registry.limit {
             return Err(StreamCenterError::Busy);
         }
-        let initial = registry.next_group;
-        let end = initial
-            .checked_add(GROUP_RESERVATION)
-            .ok_or(StreamCenterError::Busy)?;
-        registry.next_group = end;
-        let window = Arc::new(Mutex::new(Window::new(
-            &subscription,
-            GroupId(initial),
-            end,
-        )));
+        let packager = MoqEgressEngine::for_publication(CACHED_GROUPS, SystemTime::now())
+            .map_err(|_| StreamCenterError::Busy)?;
+        let window = Arc::new(Mutex::new(Window::new(&subscription, packager)));
         let (changed, wake) = watch::channel(false);
         // A pending PLI already covers any concurrent readers of this RID.
         let (keyframe, controls) = mpsc::channel(1);
@@ -474,7 +457,6 @@ impl Tracks {
 
 struct Window {
     packager: MoqEgressEngine,
-    group_end: u64,
     tracks: Tracks,
     events: VecDeque<Arc<Event>>,
     retained: usize,
@@ -521,10 +503,9 @@ impl Window {
         }
     }
 
-    fn new(subscription: &Subscription, start: GroupId, group_end: u64) -> Self {
+    fn new(subscription: &Subscription, packager: MoqEgressEngine) -> Self {
         Self {
-            packager: MoqEgressEngine::with_initial_group(CACHED_GROUPS, start),
-            group_end,
+            packager,
             tracks: Tracks::announced(subscription.snapshot()),
             events: VecDeque::new(),
             retained: 0,
@@ -610,10 +591,6 @@ impl Window {
             }
         };
         for event in events {
-            if matches!(&event, MoqEgressEvent::Object(obj) if obj.group_id.0 >= self.group_end) {
-                self.end = Some(PublishDoneCode::InternalError);
-                return;
-            }
             self.append(now, Delivery::Media(event), &frame);
         }
     }

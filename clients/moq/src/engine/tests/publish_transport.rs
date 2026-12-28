@@ -1,7 +1,10 @@
 use moq_formats::transport::{
     data_streams::{FetchRangeKind, FetchStreamState, SubgroupObjectRecord, UniStreamHeader},
     error_codes::StreamResetErrorCode,
-    messages::{RequestOkMessage, RequestStreamMessage, RequestUpdateMessage, SubscribeRequest},
+    messages::{
+        PublishRequest, RequestOkMessage, RequestStreamMessage, RequestUpdateMessage,
+        SubscribeRequest, TrackStatusRequest,
+    },
 };
 use moq_quinn_proto::{Dir, VarInt};
 use wire_codec::{WireDecode, WireDecodeWith, WireEncode};
@@ -9,7 +12,7 @@ use wire_codec::{WireDecode, WireDecodeWith, WireEncode};
 use super::{transport::QuicLink, *};
 
 impl QuicLink {
-    fn accept_publish(&mut self) {
+    fn accept_publish(&mut self) -> PublishRequest {
         self.exchange();
         let id = self.peer.streams().accept(Dir::Bi).unwrap();
         let RequestStreamMessage::Publish(request) =
@@ -21,6 +24,29 @@ impl QuicLink {
         let ok = RequestStreamMessage::RequestOk(RequestOkMessage::default());
         self.write(id, ok.encode_to_bytes().unwrap());
         self.exchange();
+        request
+    }
+
+    fn video_status(&mut self) -> Location {
+        let status = self.peer.streams().open(Dir::Bi).unwrap();
+        self.write(
+            status,
+            RequestStreamMessage::TrackStatus(TrackStatusRequest {
+                request_id: RequestId::SERVER_INITIAL,
+                track: FullTrackName::new(self.client.namespace.clone(), "video"),
+                parameters: Vec::new(),
+            })
+            .encode_to_bytes()
+            .unwrap(),
+        );
+        self.exchange();
+        let RequestStreamMessage::RequestOk(ok) =
+            RequestStreamMessage::decode_exact(self.received(status)).unwrap()
+        else {
+            panic!("expected track status OK");
+        };
+        assert!(ok.properties().unwrap().dynamic_groups);
+        ok.largest_object().unwrap()
     }
 
     fn received_fetch(&mut self, id: RequestId, order: GroupOrder) -> Vec<FetchObjectRecord> {
@@ -137,82 +163,100 @@ fn keyframe(timestamp_ms: u64, size: usize) -> MediaFrame {
 }
 
 #[tokio::test]
-async fn local_datagram_rejection_stops_publication_and_preserves_the_quic_cause() {
-    use moq_formats::transport::{data_streams::ObjectDatagram, error_codes::SessionErrorCode};
-    use moq_quinn_proto::SendDatagramError;
-    use yams_diagnostics::{DiagnosticReport, find_source};
+async fn restarting_the_same_publication_advances_every_track_past_the_last_group() {
+    async fn publish() -> (TrackNamespace, GroupId, GroupId) {
+        let mut link = QuicLink::before_setup(MoqPublishMode::PublishTracks).await;
+        link.complete_setup();
+        link.push_config();
+        link.accept_publish();
+        for ts in [0, 33, 66] {
+            link.client
+                .push_frame(link.now, &keyframe(ts, 256))
+                .unwrap();
+        }
+        link.accept_publish();
+        link.client.begin_graceful_push_drain(link.now);
+        link.exchange();
+        let mut groups = Vec::new();
+        while let Some(id) = link.peer.streams().accept(Dir::Uni) {
+            let (UniStreamHeader::Subgroup(header), bytes) =
+                UniStreamHeader::decode_prefix(link.received(id)).unwrap()
+            else {
+                panic!("expected a subgroup");
+            };
+            SubgroupObjectRecord::decode_with_exact(bytes, header.has_properties).unwrap();
+            groups.push(header.group_id);
+        }
+        let [catalog, first, second, last] = groups[..] else {
+            panic!("expected one Catalog and three video groups, got {groups:?}");
+        };
+        assert_eq!(catalog, first);
+        assert_eq!(second.0, first.0 + 1);
+        assert_eq!(last.0, second.0 + 1);
+        (link.client.namespace, first, last)
+    }
 
-    let mut link = QuicLink::before_setup_mode(MoqSessionMode::Push {
-        publish_mode: MoqPublishMode::PublishTracks,
-        audio_over_datagram: true,
-    })
-    .await;
+    let (namespace, _, last) = publish().await;
+    let (restarted, first, _) = publish().await;
+    assert_eq!(namespace, restarted);
+    assert!(first > last, "restarted at {first:?} after {last:?}");
+}
+
+#[tokio::test]
+async fn opus_delivery_matches_the_catalog_group_mapping_even_above_path_mtu() {
+    use moq_formats::msf::{MsfCatalogDocument, MsfStreamMapping};
+
+    let mut link = QuicLink::before_setup(MoqPublishMode::PublishTracks).await;
     link.complete_setup();
-    let audio = |timestamp, payload| MediaFrame::Audio {
+    let payload = Bytes::from(vec![0x84; 4096]);
+    let audio = MediaFrame::Audio {
         frame_info: AudioFrameInfo::new(
             AudioCodecCommon::OPUS,
             FrameType::CodedFrames,
             SampleRate::Hz48000,
             SampleFormat::S16,
             ChannelLayout::Stereo,
-            timestamp,
+            0,
         ),
-        payload,
+        payload: payload.clone(),
     };
-    let first = Bytes::from_static(&[0x84, 1]);
-    link.client
-        .push_frame(link.now, &audio(0, first.clone()))
-        .unwrap();
-    link.accept_publish(); // Catalog
-    link.accept_publish(); // Audio
-    let accepted = ObjectDatagram::decode_exact(link.peer.datagrams().recv().unwrap()).unwrap();
-    assert_eq!(accepted.payload, first);
-    let _ = link.client.poll_events();
-
-    // The peer supports DATAGRAM, but this object cannot fit on the local path.
-    let oversized = audio(20_000_000, Bytes::from("PRIVATE_PAYLOAD".repeat(256)));
-    let error = link.client.push_frame(link.now, &oversized).unwrap_err();
-    let MoqClientError::PublishFailed(PublishFailure::Datagram(cause)) = &error else {
-        panic!("expected a publication datagram failure, got {error:?}");
-    };
-    assert_eq!(
-        find_source::<SendDatagramError>(&error),
-        Some(&SendDatagramError::TooLarge)
-    );
-    let report = DiagnosticReport::capture(&error);
-    assert_eq!(report.code(), "quic.datagram_too_large");
-    assert_eq!(report.frames()[0].operation(), "moq.send_datagram");
-    assert!(
-        report.frames()[0]
-            .location()
-            .file()
-            .ends_with("connection_driver.rs")
-    );
-    let text = report.to_string();
-    assert!(text.contains(&format!("alias={}", accepted.track_alias.0)));
-    assert!(text.contains("group_id=0 object_id=1"));
-    assert!(text.contains("max_bytes=") && text.contains(" bytes="));
-    assert!(!format!("{text} {error} {error:?}").contains("PRIVATE_PAYLOAD"));
-    assert!(!link.client.can_accept_push_frame());
-    assert!(matches!(
-        link.client.push_frame(link.now, &oversized),
-        Err(MoqClientError::PublishFailed(PublishFailure::Datagram(repeated)))
-            if Arc::ptr_eq(cause, &repeated)
-    ));
-    link.client.begin_graceful_push_drain(link.now);
-    assert!(!link.client.is_push_drain_complete());
-    let events = link.client.poll_events();
-    let [
-        MoqClientEngineEvent::PublishFailed(failure),
-        MoqClientEngineEvent::Closed(ConnectionClose::Local(code)),
-    ] = events.as_slice()
+    link.client.push_frame(link.now, &audio).unwrap();
+    link.accept_publish();
+    let catalog = link.peer.streams().accept(Dir::Uni).unwrap();
+    let (UniStreamHeader::Subgroup(header), bytes) =
+        UniStreamHeader::decode_prefix(link.received(catalog)).unwrap()
     else {
-        panic!("expected one publication failure followed by close, got {events:?}");
+        panic!("expected a Catalog subgroup");
     };
-    assert_eq!(*code, SessionErrorCode::InternalError.to_code());
-    assert_eq!(DiagnosticReport::capture(failure), report);
-    link.client.drive(link.now);
-    assert!(link.client.poll_events().is_empty());
+    let obj = SubgroupObjectRecord::decode_with_exact(bytes, header.has_properties).unwrap();
+    let MsfCatalogDocument::Snapshot(snapshot) =
+        MsfCatalogDocument::from_json_slice(&obj.payload).unwrap()
+    else {
+        panic!("expected a Catalog snapshot");
+    };
+    let track = &snapshot.tracks[0];
+    assert_eq!(track.name, "audio");
+    assert_eq!(track.stream_mapping().unwrap(), MsfStreamMapping::Group);
+
+    link.accept_publish();
+    link.client.begin_graceful_push_drain(link.now);
+    link.exchange();
+    assert!(link.peer.datagrams().recv().is_none());
+    let media = link
+        .peer
+        .streams()
+        .accept(Dir::Uni)
+        .expect("missing audio subgroup");
+    let (UniStreamHeader::Subgroup(audio), bytes) =
+        UniStreamHeader::decode_prefix(link.received(media)).unwrap()
+    else {
+        panic!("expected an audio subgroup");
+    };
+    assert_eq!(audio.group_id, header.group_id);
+    assert_eq!(audio.resolved_subgroup_id(None).0, 0);
+    let obj = SubgroupObjectRecord::decode_with_exact(bytes, audio.has_properties).unwrap();
+    assert_eq!(obj.payload, payload);
+    assert!(link.peer.streams().accept(Dir::Uni).is_none());
 }
 
 #[tokio::test]
@@ -220,7 +264,7 @@ async fn delayed_publish_acceptance_does_not_evict_queued_complete_gops() {
     let mut link = QuicLink::before_setup(MoqPublishMode::PublishTracks).await;
     link.complete_setup();
     link.push_config();
-    link.accept_publish();
+    let first = link.accept_publish().largest_object().unwrap().group;
     let _catalog = link.peer.streams().accept(Dir::Uni).unwrap();
 
     // More complete GOPs than the default two unfinished groups can accumulate
@@ -247,7 +291,7 @@ async fn delayed_publish_acceptance_does_not_evict_queued_complete_gops() {
         assert_eq!(object.payload.len(), 256);
         groups.push(header.group_id);
     }
-    assert_eq!(groups, [GroupId(0), GroupId(1), GroupId(2)]);
+    assert_eq!(groups, [first, first.next(), first.next().next()]);
     assert!(
         link.client.is_push_drain_complete(),
         "{:?}",
@@ -396,33 +440,11 @@ async fn queued_publisher_uses_independent_request_streams_and_typed_track_prope
 
 #[tokio::test]
 async fn track_status_and_update_use_one_snapshot_for_pause_fill_and_new_group() {
-    use moq_formats::transport::messages::TrackStatusRequest;
-
     let mut link = QuicLink::announced_video(2).await;
     let video = FullTrackName::new(link.client.namespace.clone(), "video");
-    let largest = Location {
-        group: GroupId(1),
-        object: ObjectId(0),
-    };
-    let status = link.peer.streams().open(Dir::Bi).unwrap();
-    link.write(
-        status,
-        RequestStreamMessage::TrackStatus(TrackStatusRequest {
-            request_id: RequestId::SERVER_INITIAL,
-            track: video.clone(),
-            parameters: Vec::new(),
-        })
-        .encode_to_bytes()
-        .unwrap(),
-    );
-    link.exchange();
-    let RequestStreamMessage::RequestOk(ok) =
-        RequestStreamMessage::decode_exact(link.received(status)).unwrap()
-    else {
-        panic!("expected track status OK");
-    };
-    assert_eq!(ok.largest_object(), Some(largest));
-    assert!(ok.properties().unwrap().dynamic_groups);
+    let largest = link.video_status();
+    assert_eq!(largest.object, ObjectId(0));
+    let first = largest.group.0 - 1;
 
     let sub = link.peer.streams().open(Dir::Bi).unwrap();
     let fill = MessageParameter::FillParameters(vec![
@@ -465,10 +487,13 @@ async fn track_status_and_update_use_one_snapshot_for_pause_fill_and_new_group()
             5,
             vec![
                 MessageParameter::Paused(false),
-                MessageParameter::NewGroupRequest(1),
+                MessageParameter::NewGroupRequest(largest.group.0),
             ],
         ),
-        (7, vec![MessageParameter::NewGroupRequest(2), fill]),
+        (
+            7,
+            vec![MessageParameter::NewGroupRequest(largest.group.0 + 1), fill],
+        ),
     ] {
         link.write(
             sub,
@@ -498,15 +523,15 @@ async fn track_status_and_update_use_one_snapshot_for_pause_fill_and_new_group()
         records.as_slice(),
         [
             FetchObjectRecord::Object {
-                group_id: GroupId(1),
+                group_id: newest,
                 ..
             },
             FetchObjectRecord::Object {
-                group_id: GroupId(0),
+                group_id: oldest,
                 ..
             },
             FetchObjectRecord::EndOfGroup,
-        ]
+        ] if *newest == largest.group && oldest.0 == first
     ));
     let tapped: Vec<_> = link
         .client
@@ -532,7 +557,7 @@ async fn track_status_and_update_use_one_snapshot_for_pause_fill_and_new_group()
             _ => None,
         })
         .collect();
-    assert_eq!(tapped, [1, 0]);
+    assert_eq!(tapped, [largest.group.0, first]);
     assert_eq!(link.client.frames_published(), 2);
     assert!(link.peer.streams().accept(Dir::Uni).is_none());
 
@@ -677,13 +702,9 @@ async fn rejected_update_retires_a_local_publish_without_reopening_its_alias() {
 }
 
 #[tokio::test]
-async fn datagram_audio_has_no_subgroup_in_fetch_fill_or_wiretap() {
+async fn audio_subgroup_is_preserved_in_fetch_fill_and_wiretap() {
     use moq_formats::transport::messages::FetchRequest;
-    let mut link = QuicLink::before_setup_mode(MoqSessionMode::Push {
-        publish_mode: MoqPublishMode::PublishTracks,
-        audio_over_datagram: true,
-    })
-    .await;
+    let mut link = QuicLink::before_setup(MoqPublishMode::PublishTracks).await;
     link.complete_setup();
     let payload = Bytes::from_static(&[0x84, 1]);
     link.client
@@ -718,14 +739,15 @@ async fn datagram_audio_has_no_subgroup_in_fetch_fill_or_wiretap() {
             .unwrap(),
     );
     link.exchange();
-    assert!(link.peer.datagrams().recv().is_some());
+    assert!(link.peer.datagrams().recv().is_none());
+    let live = link.peer.streams().accept(Dir::Uni).unwrap();
     let subscription_id = request.request_id.0;
     assert!(link.client.tap().snapshot().iter().any(|(_, event)| matches!(
         event,
         TapEvent::TransportUnit {
             direction: TapDir::Tx,
             kind: TapTransportKind::MoqObject {
-                request_id, delivery: TapMoqDelivery::Datagram { track_alias }, ..
+                request_id, delivery: TapMoqDelivery::Subgroup { track_alias, subgroup_id: 0 }, ..
             },
             payload: bytes, ..
         } if *request_id == subscription_id && *track_alias == request.track_alias.0 && *bytes == payload
@@ -754,14 +776,16 @@ async fn datagram_audio_has_no_subgroup_in_fetch_fill_or_wiretap() {
         let (id, expected) = if stream == fetch {
             (
                 RequestId::SERVER_INITIAL,
-                TapMoqDelivery::Fetch { subgroup_id: None },
+                TapMoqDelivery::Fetch {
+                    subgroup_id: Some(0),
+                },
             )
         } else {
             (
                 RequestId(3),
                 TapMoqDelivery::Fill {
                     subscription_id,
-                    subgroup_id: None,
+                    subgroup_id: Some(0),
                 },
             )
         };
@@ -774,7 +798,7 @@ async fn datagram_audio_has_no_subgroup_in_fetch_fill_or_wiretap() {
         ));
         let records = link.received_fetch(id, GroupOrder::Ascending);
         assert!(
-            matches!(records.first(), Some(FetchObjectRecord::Object { subgroup_id: None, payload: bytes, .. }) if *bytes == payload)
+            matches!(records.last(), Some(FetchObjectRecord::Object { subgroup_id: Some(SubgroupId(0)), payload: bytes, .. }) if *bytes == payload)
         );
         assert!(
             link.client
@@ -792,6 +816,17 @@ async fn datagram_audio_has_no_subgroup_in_fetch_fill_or_wiretap() {
             } if *request_id == id.0 && *delivery == expected && *bytes == payload))
         );
     }
+    link.client.begin_graceful_push_drain(link.now);
+    link.exchange();
+    let (UniStreamHeader::Subgroup(header), bytes) =
+        UniStreamHeader::decode_prefix(link.received(live)).unwrap()
+    else {
+        panic!("expected an audio subgroup");
+    };
+    assert_eq!(header.track_alias, request.track_alias);
+    assert_eq!(header.resolved_subgroup_id(None), SubgroupId(0));
+    let obj = SubgroupObjectRecord::decode_with_exact(bytes, header.has_properties).unwrap();
+    assert_eq!(obj.payload, payload);
     assert_eq!(link.client.frames_published(), 1);
 }
 
@@ -801,6 +836,8 @@ async fn idle_publisher_expires_history_but_reports_the_last_assigned_location()
     use moq_formats::transport::messages::FetchRequest;
 
     let mut link = QuicLink::announced_video(1).await;
+    let largest = link.video_status();
+    assert_eq!(largest.object, ObjectId(0));
     let deadline = link.client.publisher.deadline().expect("media timer armed");
     assert_eq!(link.client.next_deadline(None), Some(deadline));
     assert!(deadline <= link.now + MAX_CACHED_MEDIA_AGE);
@@ -815,7 +852,7 @@ async fn idle_publisher_expires_history_but_reports_the_last_assigned_location()
     link.write(
         fetch,
         RequestStreamMessage::Fetch(FetchRequest {
-            request_id: RequestId::SERVER_INITIAL,
+            request_id: RequestId(3),
             track: FullTrackName::new(link.client.namespace.clone(), "video"),
             parameters: Vec::new(),
         })
@@ -825,15 +862,15 @@ async fn idle_publisher_expires_history_but_reports_the_last_assigned_location()
     link.exchange();
     assert!(matches!(
         RequestStreamMessage::decode_exact(link.received(fetch)).unwrap(),
-        RequestStreamMessage::RequestOk(ok) if ok.largest_object() == Some(Location::ZERO)
+        RequestStreamMessage::RequestOk(ok) if ok.largest_object() == Some(largest)
     ));
     assert!(matches!(
-        link.received_fetch(RequestId::SERVER_INITIAL, GroupOrder::Ascending)
+        link.received_fetch(RequestId(3), GroupOrder::Ascending)
             .as_slice(),
         [FetchObjectRecord::EndOfRange {
             kind: FetchRangeKind::Gone,
-            end: Location::ZERO
-        }]
+            end
+        }] if *end == largest
     ));
     assert_eq!(link.client.frames_published(), 0);
 }
@@ -855,20 +892,24 @@ async fn evicted_prefix_is_gone_and_retained_history_precedes_live_delivery() {
         .unwrap(),
     );
     link.exchange();
-    assert!(matches!(
-        RequestStreamMessage::decode_exact(link.received(fetch)).unwrap(),
-        RequestStreamMessage::RequestOk(ok) if ok.largest_object().unwrap().group == GroupId(5)
-    ));
+    let RequestStreamMessage::RequestOk(ok) =
+        RequestStreamMessage::decode_exact(link.received(fetch)).unwrap()
+    else {
+        panic!("expected successful FETCH");
+    };
+    let largest = ok.largest_object().unwrap();
+    assert_eq!(largest.object, ObjectId(0));
+    let first = largest.group.0 - 5;
     let history = link.received_fetch(RequestId::SERVER_INITIAL, GroupOrder::Ascending);
     assert!(matches!(
         history.first(),
         Some(FetchObjectRecord::EndOfRange {
             kind: FetchRangeKind::Gone,
             end: Location {
-                group: GroupId(1),
+                group,
                 object: ObjectId(0)
             },
-        })
+        }) if group.0 == first + 1
     ));
     let retained: Vec<_> = history
         .iter()
@@ -877,7 +918,7 @@ async fn evicted_prefix_is_gone_and_retained_history_precedes_live_delivery() {
             _ => None,
         })
         .collect();
-    assert_eq!(retained, [2, 3, 4, 5]);
+    assert_eq!(retained, [2, 3, 4, 5].map(|offset| first + offset));
     assert_eq!(
         history
             .iter()
@@ -909,7 +950,7 @@ async fn evicted_prefix_is_gone_and_retained_history_precedes_live_delivery() {
     else {
         panic!("unavailable history cannot reject a live subscription");
     };
-    assert_eq!(ok.largest_object().unwrap().group, GroupId(5));
+    assert_eq!(ok.largest_object(), Some(largest));
     let fill = link.received_fetch(RequestId(3), GroupOrder::Ascending);
     assert_eq!(fill, history);
     assert_eq!(link.client.frames_published(), 4);
@@ -925,7 +966,7 @@ async fn evicted_prefix_is_gone_and_retained_history_precedes_live_delivery() {
         panic!("expected continuing live delivery");
     };
     assert_eq!(header.track_alias, ok.track_alias);
-    assert_eq!(header.group_id, GroupId(6));
+    assert_eq!(header.group_id, largest.group.next());
     assert_eq!(link.client.frames_published(), 5);
 }
 
@@ -1180,7 +1221,7 @@ async fn catalog_coalesces_at_pending_limit_and_skips_catalog_group_ended() {
         Err(MoqClientError::PublishFailed(PublishFailure::QueueFull))
     ));
 
-    // AudioConfig emits GroupEnded(Catalog, 0) + Object(Catalog, 1); coalescing must succeed.
+    // AudioConfig closes the first Catalog group and replaces its queued object.
     link.client
         .push_frame(
             link.now,
@@ -1196,7 +1237,7 @@ async fn catalog_coalesces_at_pending_limit_and_skips_catalog_group_ended() {
         )
         .unwrap();
 
-    link.accept_publish(); // Accepts "catalog".
+    let first = link.accept_publish().largest_object().unwrap().group;
     let mut catalogs = Vec::new();
     while let Some(id) = link.peer.streams().accept(Dir::Uni) {
         let (UniStreamHeader::Subgroup(header), bytes) =
@@ -1213,7 +1254,7 @@ async fn catalog_coalesces_at_pending_limit_and_skips_catalog_group_ended() {
         catalogs.push((header.group_id, snap));
     }
     assert_eq!(catalogs.len(), 1);
-    assert_eq!(catalogs[0].0, GroupId(1));
+    assert_eq!(catalogs[0].0, first.next());
     let names: Vec<&str> = catalogs[0]
         .1
         .tracks
@@ -1368,7 +1409,10 @@ async fn publish_tracks_waits_for_catalog_accept_and_sends_catalog_before_media(
         uni_streams.push((header.track_alias, header.group_id, markers));
     }
     assert_eq!(uni_streams[0].0, cat_req.track_alias);
-    assert_eq!(uni_streams[0].1, GroupId(1));
+    assert_eq!(
+        uni_streams[0].1,
+        cat_req.largest_object().unwrap().group.next()
+    );
     assert!(
         uni_streams
             .iter()
@@ -1514,7 +1558,7 @@ async fn frames_published_counts_only_submitted_media_objects() {
     );
     announce.exchange();
     announce.push_config();
-    // Push a 3-frame GOP: (group 0, object 0), (0, 1), (0, 2).
+    // Push three objects in the first GOP.
     announce
         .client
         .push_frame(announce.now, &keyframe(0, 512))
@@ -1530,18 +1574,22 @@ async fn frames_published_counts_only_submitted_media_objects() {
     announce.exchange();
     assert_eq!(announce.client.frames_published(), 0);
 
-    // 1) Peer standalone FETCH for (0, 0)..=(0, 0) publishes object (0, 0) once via fulfill_fetch.
+    // Use the actual first group signaled by this publisher. A standalone
+    // FETCH of object zero counts exactly once.
+    let largest = announce.video_status();
+    assert_eq!(largest.object, ObjectId(2));
+    let start = Location {
+        group: largest.group,
+        object: ObjectId(0),
+    };
     let fetch_bi = announce.peer.streams().open(Dir::Bi).unwrap();
     announce.write(
         fetch_bi,
         RequestStreamMessage::Fetch(FetchRequest {
-            request_id: RequestId::SERVER_INITIAL,
+            request_id: RequestId(3),
             track: FullTrackName::new(announce.client.namespace.clone(), "video"),
             parameters: vec![MessageParameter::LocationFilter(
-                LocationFilter::AbsoluteRange {
-                    start: Location::ZERO,
-                    end: Location::ZERO,
-                },
+                LocationFilter::AbsoluteRange { start, end: start },
             )],
         })
         .encode_to_bytes()
@@ -1550,18 +1598,18 @@ async fn frames_published_counts_only_submitted_media_objects() {
     announce.exchange();
     assert_eq!(announce.client.frames_published(), 1);
 
-    // 2) First SUBSCRIBE starts at (0, 1) via AbsoluteStart -> sends (0, 1) and (0, 2) -> total 3.
+    // Subscribe from object one to fill the remaining two objects.
     let sub1_bi = announce.peer.streams().open(Dir::Bi).unwrap();
     announce.write(
         sub1_bi,
         RequestStreamMessage::Subscribe(SubscribeRequest {
-            request_id: RequestId(3),
+            request_id: RequestId(5),
             track: FullTrackName::new(announce.client.namespace.clone(), "video"),
             parameters: vec![
                 MessageParameter::FillParameters(Vec::new()),
                 MessageParameter::LocationFilter(LocationFilter::AbsoluteStart {
                     start: Location {
-                        group: GroupId(0),
+                        group: start.group,
                         object: ObjectId(1),
                     },
                 }),
@@ -1583,16 +1631,16 @@ async fn frames_published_counts_only_submitted_media_objects() {
     // live even when the per-alias video window is only two groups.
     for (req_id, params) in [
         (
-            RequestId(5),
+            RequestId(7),
             vec![
                 MessageParameter::FillParameters(Vec::new()),
                 MessageParameter::LocationFilter(LocationFilter::AbsoluteGroupRange {
-                    start: Location::ZERO,
-                    end_group: GroupId(0),
+                    start,
+                    end_group: start.group,
                 }),
             ],
         ),
-        (RequestId(7), Vec::new()),
+        (RequestId(9), Vec::new()),
     ] {
         let sub_bi = announce.peer.streams().open(Dir::Bi).unwrap();
         announce.write(
@@ -1647,12 +1695,12 @@ async fn frames_published_counts_only_submitted_media_objects() {
     }
     assert_eq!(streams.len(), 5);
     for alias in [aliases[0], aliases[2]] {
-        assert!(streams.contains(&(alias, GroupId(1), vec![ObjectId(0)])));
+        assert!(streams.contains(&(alias, start.group.next(), vec![ObjectId(0)])));
     }
     // Only object 3 was published live. All earlier records arrived on
     // separate FETCH streams and must never reappear in these subgroups.
     for alias in aliases {
-        assert!(streams.contains(&(alias, GroupId(0), vec![ObjectId(3)])));
+        assert!(streams.contains(&(alias, start.group, vec![ObjectId(3)])));
     }
 }
 

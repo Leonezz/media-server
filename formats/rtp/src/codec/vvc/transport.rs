@@ -253,6 +253,7 @@ impl VvcDepacketizer {
         {
             self.current = None;
         }
+        let continuing = self.current.is_some();
         let au = self.current.get_or_insert_with(|| AccessUnit {
             first: h.clone(),
             units: Vec::new(),
@@ -267,6 +268,11 @@ impl VvcDepacketizer {
         }
         let payload = VvcRtpPacket::decode_with_exact(packet.payload.clone(), VvcDonMode::InOrder)?;
         au.receive(payload.payload, h.sequence_number)?;
+        // The first header already owns the initial contribution. Join
+        // subsequent inputs only once their payload has been accepted.
+        if continuing {
+            au.first.origins.append(&h.origins);
+        }
         if !h.marker {
             return Ok(None);
         }
