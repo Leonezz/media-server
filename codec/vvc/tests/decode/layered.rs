@@ -28,6 +28,11 @@ const TMVP_LOCAL: &[u8] = include_bytes!("../vtm-tmvp-local.vvc");
 // temporal levels. QP 36 and SbTMVP off, then QP 31 and SbTMVP on.
 const TMVP_MIXED: &[u8] = include_bytes!("../vtm-tmvp-mixed.vvc");
 const TMVP_SUBBLOCK: &[u8] = include_bytes!("../vtm-tmvp-subblock.vvc");
+// VTM 24.0 with SbTMVP. The QP 31 upper layer has alternating
+// horizontal velocities in eight-row bands. QP 20 uses the original
+// motion and selects a scaled ILRP for subblock prediction at POC 4.
+const TMVP_GRID: &[u8] = include_bytes!("../vtm-tmvp-grid.vvc");
+const TMVP_SB_ILRP: &[u8] = include_bytes!("../vtm-tmvp-sb-ilrp.vvc");
 // Same VTM configuration with MMVD enabled. Different synthetic motion
 // drives the enhancement CU to select two ILRPs or an ILRP and an STRP.
 const MMVD_ILRP: &[u8] = include_bytes!("../vtm-mmvd-ilrp.vvc");
@@ -131,6 +136,22 @@ fn vtm_native_samples_and_hashes_match_each_pu_including_hidden_layers() {
             ],
         ),
         (
+            TMVP_SUBBLOCK,
+            [64, 96],
+            [
+                "8d5be2027b9c2a2c28b6f78f45123e86625d5f17ee6e21bc6f75f38dec2da74b",
+                "f601ed1fcbcaaaae4eaebabf3fefa6255beaaf0fb9d90ebc413ebb7bc677fc4b",
+            ],
+        ),
+        (
+            TMVP_GRID,
+            [64, 96],
+            [
+                "8d5be2027b9c2a2c28b6f78f45123e86625d5f17ee6e21bc6f75f38dec2da74b",
+                "10124968104fa864b052ca9281587b12cd7920c08752c0fdd24d4614352f01cb",
+            ],
+        ),
+        (
             MMVD_ILRP,
             [64, 96],
             [
@@ -220,7 +241,7 @@ fn vtm_native_samples_and_hashes_match_each_pu_including_hidden_layers() {
                 }
             }
         }
-        if data == TMVP_MIXED {
+        if [TMVP_MIXED, TMVP_SUBBLOCK, TMVP_GRID].contains(&data) {
             assert_eq!(pocs, [vec![0, 4, 2, 1, 3], vec![0, 4, 2, 1, 3]]);
         } else if data == TMVP_LOCAL {
             assert_eq!(pocs, [vec![0], vec![0, 4, 2, 1, 3]]);
@@ -484,33 +505,90 @@ fn mixed_temporal_merge_and_amvp_use_the_signalled_inter_layer_slots() {
 }
 
 #[test]
-fn actual_subblock_merge_rejects_the_whole_au_and_invalidates_the_history() {
-    let bad = projected(TMVP_SUBBLOCK);
-    let good = projected(TMVP_MIXED);
+fn subblock_merge_checks_both_zero_slots_and_preserves_nonuniform_motion() {
+    let good = projected(TMVP_GRID);
+    let mut order = VvcLayeredOutputOrder::default();
+    let mut decoder = LayeredDecoder::with_block_maps(1 << 20);
+    let mut count = 0;
+    for (i, au) in good.iter().enumerate() {
+        let batches = order.observe_au(au, &[2 * i, 2 * i + 1]).unwrap();
+        let decoded = decoder.decode(au).unwrap();
+        let pic = decoded[1].as_ref().unwrap();
+        let map = pic.block_map().unwrap();
+        let here = map
+            .units()
+            .iter()
+            .filter(|cu| cu.motion == InterMotion::Subblock)
+            .count();
+        if here == 0 {
+            continue;
+        }
+        count += here;
+        let refs = &batches[1].batch.references[0];
+        for list in &refs.lists {
+            let r = &list[0];
+            assert!(r.active && matches!(r.target, VvcReferenceTarget::ShortTerm(_)));
+            assert!(!r.scale.unwrap().constraints_active);
+        }
+        assert!(
+            refs.lists
+                .iter()
+                .flatten()
+                .any(|r| r.active && matches!(r.target, VvcReferenceTarget::InterLayer { .. }))
+        );
+        if pic.poc() == 3 {
+            // VTM MotionBuf at (64,16) uses only L0 in the top eight
+            // rows, then both lists. Never report one vector for the CU.
+            let cu = map.at(64, 16).unwrap();
+            assert_eq!(
+                (cu.rect.width, cu.rect.height, cu.motion),
+                (32, 16, InterMotion::Subblock)
+            );
+            assert_eq!(map.at(95, 31).unwrap().rect, cu.rect);
+        }
+    }
+    assert_eq!(count, 26);
+}
+
+#[test]
+fn a_scaled_subblock_slot_rejects_the_whole_au_and_invalidates_the_history() {
+    let bad = projected(TMVP_SB_ILRP);
+    let good = projected(TMVP_GRID);
+    let mut order = VvcLayeredOutputOrder::default();
+    order.observe_au(&bad[0], &[0, 1]).unwrap();
+    let next = order.observe_au(&bad[1], &[2, 3]).unwrap();
+    let lists = &next[1].batch.references[0].lists;
+    assert!(matches!(
+        lists[0][0].target,
+        VvcReferenceTarget::ShortTerm(0)
+    ));
+    assert!(matches!(
+        lists[1][0].target,
+        VvcReferenceTarget::InterLayer { poc: 4, .. }
+    ));
+    assert!(lists[1][0].scale.unwrap().constraints_active);
     for budget in [0, 1 << 20] {
         let mut decoder = LayeredDecoder::with_block_maps(budget);
-        // The SPS permits SbTMVP in both pictures. Only the next AU
-        // actually selects subblock merge in the enhancement layer.
-        for au in &bad[..2] {
-            assert_eq!(decoder.decode(au).unwrap().len(), 2);
-        }
+        assert_eq!(decoder.decode(&bad[0]).unwrap().len(), 2);
+        // VTM POC 4 at (32,0), 16×8, uses L1 alone with horizontal
+        // motion +24/16. The native walker would use two zero vectors.
         assert!(matches!(
-            failure(decoder.decode(&bad[2]), Some(1)),
-            DecodeError::Unsupported("mixed inter-layer SbTMVP")
+            failure(decoder.decode(&bad[1]), Some(1)),
+            DecodeError::Unsupported("mixed SbTMVP requires an unscaled STRP in L1[0]")
         ));
-        for i in [3, 2] {
+        for i in [2, 1] {
             assert!(matches!(
                 failure(decoder.decode(&bad[i]), None),
                 DecodeError::MissingReference
             ));
         }
-        for au in &good[..2] {
+        for au in &good[..4] {
             decoder.decode_without_block_maps(au).unwrap();
         }
-        let pictures = decoder.decode(&good[2]).unwrap();
+        let pictures = decoder.decode(&good[4]).unwrap();
         assert_eq!(
             native_sha256(pictures[1].as_ref().unwrap()),
-            "5fc8248badb690c7bd9919a44233168111445f16d043ec52441efe71c49c9ff4"
+            "9f05e3e081202b8fed6e29f3b084abd294ecea95ba50d8c22c5d76171c39c5fd"
         );
     }
 }

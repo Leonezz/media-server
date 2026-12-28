@@ -27,6 +27,7 @@ mod filters;
 mod mmvd;
 mod predict;
 mod residual;
+mod subblock;
 mod temporal;
 
 type Result<T> = std::result::Result<T, DecodeError>;
@@ -232,6 +233,12 @@ impl<'a> Sampler<'a> {
             return Ok(());
         }
         let inter = &info.inter;
+        if inter.merge_data.merge_subblock_flag && self.mixed_temporal_poc(refs).is_some() {
+            // The two reference slots were checked before dispatch. No
+            // subblock needs resampling. Validate the entire field before
+            // any neighbour, filter or retained picture can use it.
+            return subblock::verify_grid(walker.motion_field(), rect);
+        }
         if inter.merge_data.gpm_flag
             || inter.merge_data.merge_subblock_flag
             || inter.non_merge.inter_affine_flag

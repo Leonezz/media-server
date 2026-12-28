@@ -17,6 +17,18 @@ use oxideav_h266::{
 };
 
 impl Sampler<'_> {
+    pub(super) fn mixed_temporal_poc<R>(&self, refs: &VvcSliceReferences<R>) -> Option<i32> {
+        self.col_slot?;
+        let mut active = refs.lists.iter().flatten().filter(|r| r.active);
+        let poc = active.clone().find_map(|r| match r.target {
+            VvcReferenceTarget::InterLayer { poc, .. } => Some(poc),
+            _ => None,
+        })?;
+        active
+            .any(|r| matches!(r.target, VvcReferenceTarget::ShortTerm(_)))
+            .then_some(poc)
+    }
+
     pub(in crate::decode) fn inter_input<R: Copy>(
         &self,
         walker: &CtuWalker<'_, '_>,
@@ -29,30 +41,10 @@ impl Sampler<'_> {
         if info.pred_mode != CuPredMode::Inter {
             return Ok(None);
         }
-        let active = refs.lists.iter().flatten().filter(|r| r.active);
-        let Some(poc) = active.clone().find_map(|r| match r.target {
-            VvcReferenceTarget::InterLayer { poc, .. } => Some(poc),
-            _ => None,
-        }) else {
+        let Some(poc) = self.mixed_temporal_poc(refs) else {
             return Ok(None);
         };
-        if !active
-            .clone()
-            .any(|r| matches!(r.target, VvcReferenceTarget::ShortTerm(_)))
-        {
-            return Ok(None);
-        }
         let merge = &info.inter.merge_data;
-        if merge.merge_subblock_flag {
-            let tools = &walker.sps().tool_flags;
-            return Err(DecodeError::Unsupported(
-                if tools.sbtmvp_enabled_flag && !tools.affine_enabled_flag {
-                    "mixed inter-layer SbTMVP"
-                } else {
-                    "mixed inter-layer subblock merge"
-                },
-            ));
-        }
         if info.tree != TreeType::SingleTree
             || merge.ciip_flag
             || merge.gpm_flag
@@ -70,6 +62,26 @@ impl Sampler<'_> {
             binding.target,
             binding.source.poc().ok_or(DecodeError::MissingReference)?,
         )?;
+        if merge.merge_subblock_flag {
+            let tools = &walker.sps().tool_flags;
+            if !tools.sbtmvp_enabled_flag
+                || tools.affine_enabled_flag
+                || merge.merge_subblock_idx != 0
+                || !matches!(binding.target, VvcReferenceTarget::ShortTerm(_))
+            {
+                return Err(DecodeError::Unsupported("mixed inter-layer subblock merge"));
+            }
+            super::subblock::check_slots(refs)?;
+            super::subblock::check_a1(
+                walker.motion_field(),
+                refs,
+                col.picture.poc,
+                [info.x0, info.y0],
+                info.cb_height,
+                tools.log2_parallel_merge_level_minus2 + 2,
+            )?;
+            return Ok(None);
+        }
         let layout = walker.layout();
         let t = Temporal {
             refs,
@@ -88,8 +100,11 @@ impl Sampler<'_> {
                 // Mirror the walker's fallback argument. No cell can use it.
                 col_ref_poc: poc,
                 x: 0,
-                no_backward_pred: active
-                    .clone()
+                no_backward_pred: refs
+                    .lists
+                    .iter()
+                    .flatten()
+                    .filter(|r| r.active)
                     .all(|r| r.source.poc().is_some_and(|p| p <= poc)),
                 collocated_from_l0: list == 0,
             },
