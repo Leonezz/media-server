@@ -79,6 +79,23 @@ impl Av2LayerSource {
         same_parameter(&self.definition, &other.definition)
     }
 
+    // Only after lookup in the same current namespace. A local LCR's
+    // T and M are zero (§6.2.2), and §7.6 may have reassigned its X.
+    // Keep the exact original OBU for provenance and same_parameters.
+    pub(super) fn same_in_namespace(&self, other: &Self) -> bool {
+        let (a, b) = (self.obu(), other.obu());
+        if a.header() == b.header() {
+            return self.same(other);
+        }
+        matches!(
+            (
+                a.layer_configuration_record(),
+                b.layer_configuration_record()
+            ),
+            (Some(Record::Local(_)), Some(Record::Local(_)))
+        ) && a.payload() == b.payload()
+    }
+
     pub(super) fn retained_heap_bytes(&self) -> usize {
         charge(&self.definition)
     }
@@ -165,6 +182,15 @@ impl Av2LayerSelection {
 
     pub(super) fn primary(&self) -> Option<&Av2LayerSource> {
         self.local().or_else(|| self.global())
+    }
+
+    pub(super) fn same_active_records(&self, other: &Self) -> bool {
+        let local = match (self.local(), other.local()) {
+            (Some(a), Some(b)) => a.same_in_namespace(b),
+            (None, None) => true,
+            _ => false,
+        };
+        local && same_optional(self.global(), other.global())
     }
 
     /// Compare definitions while ignoring their original byte positions.

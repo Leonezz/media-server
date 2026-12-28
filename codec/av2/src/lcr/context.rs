@@ -167,7 +167,18 @@ impl Bank {
         Ok(selected)
     }
 
-    fn replaced_by(&self, source: &Av2LayerSource) -> Option<&Av2LayerSource> {
+    // §7.6 moves the namespace while stored OBUs keep their original X.
+    // Global declarations can be referenced from any namespace.
+    fn affected(x: u8) -> std::ops::Range<usize> {
+        if x == GLOBAL {
+            0..NAMESPACES
+        } else {
+            let i = usize::from(x);
+            i..i + 1
+        }
+    }
+
+    fn replaced_by(&self, source: &Av2LayerSource) -> Option<(u8, Av2LayerSource)> {
         let obu = source.obu();
         let x = obu.header().xlayer_id();
         let slot = match obu.header().obu_type {
@@ -178,21 +189,19 @@ impl Bank {
                 .and_then(Av2LayerSelection::primary),
             _ => unreachable!("layer parameter type"),
         };
-        slot.filter(|old| !source.same(old))
+        slot.filter(|old| !source.same_in_namespace(old))
+            .map(|old| (x, old.clone()))
     }
 
     // A replacement must not leave indirect references to a superseded
     // declaration in other slots. Frames already handed out own their copies.
-    fn forget(&mut self, old: &Av2LayerSource) {
-        let x = old.obu().header().xlayer_id();
-        for (index, namespace) in self.layers.iter_mut().enumerate() {
-            if x != GLOBAL && index != usize::from(x) {
-                continue;
-            }
+    fn forget(&mut self, x: u8, old: &Av2LayerSource) {
+        let replaced = |s: &Av2LayerSource| old.same_in_namespace(s);
+        for namespace in &mut self.layers[Self::affected(x)] {
             let Some(scope) = &mut namespace.live else {
                 continue;
             };
-            if !scope.sources().any(|s| old.same(s)) {
+            if !scope.sources().any(replaced) {
                 continue;
             }
             let scope = Arc::make_mut(scope);
@@ -201,15 +210,12 @@ impl Bank {
                 .iter_mut()
                 .chain(std::iter::once(&mut scope.msdo))
             {
-                if slot.as_ref().is_some_and(|s| old.same(s)) {
+                if slot.as_ref().is_some_and(replaced) {
                     *slot = None;
                 }
             }
             for slot in scope.records.iter_mut().chain(&mut scope.sequences) {
-                if slot
-                    .as_ref()
-                    .is_some_and(|s| s.sources().any(|s| old.same(s)))
-                {
+                if slot.as_ref().is_some_and(|s| s.sources().any(replaced)) {
                     *slot = None;
                 }
             }
@@ -312,11 +318,11 @@ impl Unit {
             return;
         }
         let initial = self.pending_external.as_ref().unwrap_or(external);
-        if let Some(old) = initial.replaced_by(source).cloned() {
+        if let Some((x, old)) = initial.replaced_by(source) {
             let pending = self
                 .pending_external
                 .get_or_insert_with(|| external.clone());
-            Arc::make_mut(pending).forget(&old);
+            Arc::make_mut(pending).forget(x, &old);
         }
     }
 
@@ -657,7 +663,7 @@ impl Av2LayerContext {
             Kind::LayerConfigurationRecord => {
                 let source = Av2LayerSource::new(record, unit);
                 let id = source.record().id();
-                for ns in &bank.layers {
+                for ns in &bank.layers[Bank::affected(x)] {
                     let Some(active) = ns.live.as_deref().and_then(|s| s.active.as_ref()) else {
                         continue;
                     };
@@ -666,19 +672,15 @@ impl Av2LayerContext {
                     } else {
                         active.local()
                     };
-                    if old.is_some_and(|s| {
-                        s.obu().header().xlayer_id() == x
-                            && s.record().id() == id
-                            && !s.same(&source)
-                    }) {
+                    if old.is_some_and(|s| s.record().id() == id && !s.same_in_namespace(&source)) {
                         return Err(Problem::LayerConfigChange.at(record.offset));
                     }
                 }
                 let binding = bank.new_record(&self.external, source)?;
                 let source = binding.primary().expect("LCR definition");
                 self.unit.supersede(&self.external, source);
-                if let Some(old) = bank.replaced_by(source).cloned() {
-                    bank.forget(&old);
+                if let Some((x, old)) = bank.replaced_by(source) {
+                    bank.forget(x, &old);
                 }
                 bank.scope_mut(x).records[usize::from(id)] = Some(binding);
             }
@@ -754,8 +756,7 @@ impl Av2LayerContext {
             }
         }
         if let Some(previous) = scope.and_then(|s| s.active.as_ref())
-            && (!same_optional(previous.local(), selected.local())
-                || !same_optional(previous.global(), selected.global()))
+            && !previous.same_active_records(&selected)
         {
             return Err(Problem::LayerConfigChange.at(offset));
         }

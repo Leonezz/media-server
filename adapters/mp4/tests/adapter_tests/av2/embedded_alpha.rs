@@ -176,6 +176,19 @@ fn sequences() -> (Vec<u8>, Vec<u8>) {
     (colour, alpha)
 }
 
+fn first_pair(texture: &[u8], colour: &[u8], alpha: &[u8]) -> Vec<u8> {
+    [
+        &X[2..11],
+        texture,
+        colour,
+        &X[33..251],
+        X_ALPHA,
+        alpha,
+        &X[276..291],
+    ]
+    .concat()
+}
+
 fn external(records: &[&[u8]]) -> Av2CodecConfiguration {
     let mut bytes = vec![0, (records.len() - 1) as u8];
     for record in records {
@@ -194,16 +207,7 @@ fn sparse_streams_keep_their_logical_roles_across_a_partial_restart() {
         &[X_PAIR]
     );
 
-    let first = [
-        msdo,
-        X_TEXTURE,
-        &colour,
-        &X[33..251],
-        X_ALPHA,
-        &alpha,
-        &X[276..291],
-    ]
-    .concat();
+    let first = first_pair(X_TEXTURE, &colour, &alpha);
     let restart = [msdo, X_TEXTURE, &colour, &X[577..795]].concat();
     let pictures = [&X[33..251], &X[276..291]].concat();
     for (config, label) in [(config(Au02, &[]), 1), (out, 1), (config(Au02, &[]), 2)] {
@@ -369,38 +373,85 @@ fn dormant_records_and_a_previous_entry_cannot_supply_the_missing_pair() {
     }
 }
 
+fn renamed(raw: &[u8], x: u8) -> Vec<u8> {
+    let obu = Av2Obu::decode_exact(raw).unwrap();
+    let h = obu.header();
+    let next = Av2ObuHeader::try_new(h.obu_type, h.tlayer_id(), Some((h.mlayer_id(), x))).unwrap();
+    Av2Obu::try_new(next, obu.payload().clone())
+        .unwrap()
+        .encode_to_vec()
+        .unwrap()
+}
+
+fn renamed_msdo() -> Vec<u8> {
+    let mut msdo = X[2..11].to_vec();
+    msdo[4] = 0x42; // stream 0 now X1
+    msdo[6] = 4; // stream 1 now X2
+    msdo
+}
+
+#[test]
+fn texture_can_restart_at_the_previous_alpha_label_with_the_same_local_id() {
+    let (colour, alpha) = sequences();
+    let first = first_pair(X_TEXTURE, &colour, &alpha);
+    let restart = [
+        renamed_msdo(),
+        renamed(X_TEXTURE, 1),
+        renamed(&colour, 1),
+        renamed(&X[33..251], 1),
+    ]
+    .concat();
+    let inter = renamed(&X[525..544], 2);
+
+    let config = config(Au02, &[]);
+    let mut state = Av2EmbeddedAlpha::new(&config, Some(&pixi())).unwrap();
+    let mut assembler = Av2TemporalAssembler::default();
+    let mut direct = None;
+    for (i, (bytes, tx, ax)) in [
+        (first, Some(0), Some(1)),
+        (restart, Some(1), None),
+        (inter, None, Some(2)),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let unit = decode_av2_file_sample(
+            &mut assembler,
+            &config,
+            1_000 * (i as u64 + 1),
+            bytes.into(),
+        )
+        .unwrap_or_else(|error| panic!("TU {i}: {error:?}"));
+        let current = Av2DirectLayer::resolve(direct, &unit).unwrap();
+        direct = Some(current);
+        assert_eq!(current.physical(&unit), tx.map(|x| (x, 0)));
+        assert_eq!(OTHER.physical(&unit), ax.map(|x| (x, 0)));
+        state.observe(&unit, direct).unwrap();
+        assert_eq!(state.pairs(), &[X_PAIR]);
+        if i != 0 {
+            let frame = &unit.frames()[0];
+            let source = frame.layer_selection().unwrap().local().unwrap();
+            assert_eq!(frame.stream_id(), if i == 1 { 0 } else { 1 });
+            assert_eq!(source.offset(), if i == 1 { 2_009 } else { 1_259 });
+            assert_eq!(source.obu().header().xlayer_id(), 1);
+            if i == 2 {
+                assert_eq!(source.obu().encode_to_vec().unwrap(), X_ALPHA);
+                assert_eq!(frame.config().sequence_offset(), 1_271);
+            }
+        }
+    }
+}
+
 #[test]
 fn an_absent_direct_layer_keeps_its_original_lcr_colour_when_both_labels_move() {
     use codec_av2::content::Av2Color;
     let (colour, alpha) = sequences();
     let mut texture = X_TEXTURE.to_vec();
     texture[4] = 0x33; // Embedded-layer map and full-range BT.709
-    let first = [
-        &X[2..11],
-        &texture,
-        &colour,
-        &X[33..251],
-        X_ALPHA,
-        &alpha,
-        &X[276..291],
-    ]
-    .concat();
+    let first = first_pair(&texture, &colour, &alpha);
 
-    let renamed = |raw: &[u8], x| {
-        let obu = Av2Obu::decode_exact(raw).unwrap();
-        let h = obu.header();
-        let next =
-            Av2ObuHeader::try_new(h.obu_type, h.tlayer_id(), Some((h.mlayer_id(), x))).unwrap();
-        Av2Obu::try_new(next, obu.payload().clone())
-            .unwrap()
-            .encode_to_vec()
-            .unwrap()
-    };
-    let mut msdo = X[2..11].to_vec();
-    msdo[4] = 0x42; // stream 0 now X1
-    msdo[6] = 4; // stream 1 now X2
     let restart = [
-        msdo,
+        renamed_msdo(),
         renamed(X_ALPHA, 2),
         renamed(&alpha, 2),
         renamed(&X[276..291], 2),

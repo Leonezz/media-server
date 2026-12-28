@@ -636,6 +636,158 @@ fn active_context(values: &[&[u8]]) -> Av2LayerContext {
     ctx
 }
 
+// Local record 1 without a global reference.
+const LOCAL: &[u8] = &[5, 0x40, 4, 0, 0, 0x40];
+
+fn swapped_msdo() -> Vec<u8> {
+    let mut swap = MSDO.to_vec();
+    swap[4] = 0x42; // stream 0 moves to X1
+    swap[6] = 0; // stream 1 moves to X0
+    swap
+}
+
+#[test]
+fn a_moved_active_local_still_blocks_replacement_and_its_global_remains_shared() {
+    let mut ctx = active_context(&[MSDO, TWO_LAYERS, AVM_LOCAL, AVM_SEQUENCE, AVM_KEY]);
+    let next = located(&[&swapped_msdo(), AVM_KEY]);
+    assert_eq!(ctx.begin_temporal_unit(&next).unwrap(), [(0, 1), (1, 0)]);
+    ctx.define(&next[0], false).unwrap();
+    let mut global = TWO_LAYERS.to_vec();
+    global[8] ^= 4; // different purpose
+    for obu in [
+        in_layer(1, LOCAL),
+        Av2Obu::decode_exact(global.as_slice()).unwrap(),
+    ] {
+        let changed = Av2LocatedObu { offset: 500, obu };
+        assert!(matches!(
+            ctx.clone().define(&changed, false),
+            Err(Av2CodecError::Assembly {
+                offset: 500,
+                problem: Problem::LayerConfigChange
+            })
+        ));
+    }
+}
+
+#[test]
+fn a_moved_local_retransmission_preserves_the_original_until_the_next_sequence_header() {
+    let mut ctx = active_context(&[MSDO, LOCAL, AVM_SEQUENCE, AVM_KEY]);
+    let next = located(&[&swapped_msdo(), AVM_KEY]);
+    ctx.begin_temporal_unit(&next).unwrap();
+    ctx.define(&next[0], false).unwrap();
+    let repeat = Av2LocatedObu {
+        offset: 600,
+        obu: in_layer(1, LOCAL),
+    };
+    ctx.define(&repeat, false).unwrap();
+    let seq = Av2LocatedObu {
+        offset: 700,
+        obu: in_layer(1, AVM_SEQUENCE),
+    };
+    let activate = |ctx: &mut Av2LayerContext| {
+        ctx.activate(
+            in_layer(1, AVM_INTER).header(),
+            seq.obu.sequence_syntax().unwrap(),
+            800,
+        )
+        .unwrap()
+        .unwrap()
+    };
+    let original = activate(&mut ctx);
+    let old = original.local().unwrap();
+    assert_eq!(old.offset(), 10 + MSDO.len());
+    assert_eq!(old.obu().encode_to_vec().unwrap(), LOCAL);
+    ctx.define(&seq, false).unwrap();
+    let current = activate(&mut ctx);
+    assert_eq!(current.local().unwrap().offset(), repeat.offset);
+    assert_eq!(current.local().unwrap().obu().header().xlayer_id(), 1);
+    assert!(!original.same_parameters(&current));
+    ctx.finish_temporal_unit().unwrap();
+
+    // A second reassignment must resolve the new SH's X1 source at X2,
+    // while the still-active declaration originally came from X0.
+    let mut again = swapped_msdo();
+    again[4] = 0x44;
+    let next = located(&[&again, AVM_KEY]);
+    assert_eq!(ctx.begin_temporal_unit(&next).unwrap(), [(1, 2)]);
+    ctx.define(&next[0], false).unwrap();
+    let moved = ctx
+        .activate(
+            in_layer(2, AVM_INTER).header(),
+            seq.obu.sequence_syntax().unwrap(),
+            1_200,
+        )
+        .unwrap()
+        .unwrap();
+    assert_eq!(moved.local().unwrap().offset(), repeat.offset);
+    assert_eq!(moved.local().unwrap().obu().header().xlayer_id(), 1);
+    let changed = Av2LocatedObu {
+        offset: 1_300,
+        obu: in_layer(2, &[5, 0x40, 4, 0, 0x23, 0x40]),
+    };
+    assert!(matches!(
+        ctx.define(&changed, false),
+        Err(Av2CodecError::Assembly {
+            offset: 1_300,
+            problem: Problem::LayerConfigChange
+        })
+    ));
+}
+
+#[test]
+fn replacing_a_moved_local_invalidates_only_its_own_sequence_bindings() {
+    // X0 uses sequence 0. Sequence 1 refers to a dormant local record.
+    let mut plain = AVM_SEQUENCE.to_vec();
+    plain[4] = 0; // seq_lcr_id = 0
+    let mut dormant = AVM_SEQUENCE.to_vec();
+    // Change seq_header_id from uvlc(0) to uvlc(1), using two padding bits.
+    for i in (3..dormant.len()).rev() {
+        dormant[i] = (dormant[i] >> 2) | (dormant[i - 1] << 6);
+    }
+    dormant[2] = 0x40;
+    let mut ctx = active_context(&[MSDO, LOCAL, &plain, &dormant, AVM_KEY]);
+    let old = 10 + MSDO.len();
+    assert!(ctx.offsets().any(|o| o == old));
+
+    // Stream 1 restarts at X0 with a byte-identical declaration. The old
+    // X0 binding now belongs to stream 0 at X1, even though its OBU says X0.
+    let mut next = located(&[&swapped_msdo(), LOCAL, AVM_SEQUENCE, AVM_KEY]);
+    for record in &mut next {
+        record.offset += 1_000;
+    }
+    assert_eq!(ctx.begin_temporal_unit(&next).unwrap(), [(0, 1), (1, 0)]);
+    for record in &next[..3] {
+        ctx.define(record, false).unwrap();
+    }
+    let changed = Av2LocatedObu {
+        offset: 1_500,
+        obu: in_layer(1, &[5, 0x40, 4, 0, 0x23, 0x40]),
+    };
+    ctx.define(&changed, false).unwrap();
+    assert!(!ctx.offsets().any(|o| o == old));
+    let bound = ctx
+        .activate(
+            next[3].obu.header(),
+            next[2].obu.sequence_syntax().unwrap(),
+            next[3].offset,
+        )
+        .unwrap()
+        .unwrap();
+    assert_eq!(bound.local().unwrap().offset(), next[1].offset);
+    let sequence = Av2Obu::decode_exact(dormant.as_slice()).unwrap();
+    assert!(matches!(
+        ctx.activate(
+            in_layer(1, AVM_INTER).header(),
+            sequence.sequence_syntax().unwrap(),
+            2_000
+        ),
+        Err(Av2CodecError::Assembly {
+            offset: 2_000,
+            problem: Problem::UnresolvedLayerConfig(1)
+        })
+    ));
+}
+
 #[test]
 fn multistream_boundaries_use_the_selected_sequence_and_resource_allocation() {
     let mut ctx = active_context(&[MSDO, TWO_LAYERS, AVM_SEQUENCE, AVM_KEY]);
