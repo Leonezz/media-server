@@ -179,7 +179,7 @@ fn inter_layer_source<S, T: Copy + Eq>(
     if local && selected.is_some() {
         // Only per-sample RPR observes the resolved MMVD base of every
         // CU, including prerequisite pictures decoded without block maps.
-        if !matches!(sampling, super::Sampling::PerSample)
+        if !sampling.resamples()
             && pu.config().sequence().sps_mmvd_enabled_flag
             && pu
                 .slices()

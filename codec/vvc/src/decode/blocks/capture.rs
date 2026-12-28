@@ -15,8 +15,11 @@ use super::{
 use crate::{
     access::CodedPicture,
     decode::{
-        CHROMA_EDGE, DecodeError, MAX_LUMA_SAMPLES, backend, check_rows, chroma_bdpcm, deblocking,
-        may_need_chroma_proof, recovery::Rows, requires_inter_mts_check, rpr::Sampler,
+        CHROMA_EDGE, DecodeError, MAX_LUMA_SAMPLES, RowSyntax, Sampling, backend, check_rows,
+        chroma_bdpcm, deblocking, may_need_chroma_proof,
+        recovery::{Rows, decode_ctu},
+        requires_inter_mts_check,
+        rpr::Sampler,
         walker_sequence,
     },
     output::{VvcReferenceSource, VvcSliceReferences},
@@ -28,6 +31,7 @@ fn check_traversal<T>(
     walker: &CtuWalker<'_, '_>,
     au: &CodedPicture<'_, T>,
     local: bool,
+    rows: RowSyntax,
 ) -> Result<()> {
     let config = au.config();
     walker_sequence(config).map_err(BlockMapError::Unsupported)?;
@@ -40,12 +44,15 @@ fn check_traversal<T>(
         return Err(BlockMapError::Unsupported("ALF CTU syntax"));
     }
     if !local {
-        check_rows(au, sh.sh_sao_luma_used_flag || sh.sh_sao_chroma_used_flag).map_err(|err| {
-            match err {
-                DecodeError::Limit => BlockMapError::BudgetExceeded,
-                DecodeError::Unsupported(reason) => BlockMapError::Unsupported(reason),
-                _ => BlockMapError::Inconsistent,
-            }
+        check_rows(
+            au,
+            sh.sh_sao_luma_used_flag || sh.sh_sao_chroma_used_flag,
+            rows,
+        )
+        .map_err(|err| match err {
+            DecodeError::Limit => BlockMapError::BudgetExceeded,
+            DecodeError::Unsupported(reason) => BlockMapError::Unsupported(reason),
+            _ => BlockMapError::Inconsistent,
         })?;
     }
     if sh.sh_slice_type == SliceType::I
@@ -148,10 +155,11 @@ impl Capture {
         crop: Rect,
         budget: Option<usize>,
         local: bool,
+        sampling: &Sampling,
     ) -> std::result::Result<Self, DecodeError> {
-        let traversal = check_traversal(walker, au, local);
+        let traversal = check_traversal(walker, au, local, sampling.rows());
         let inter_mts = requires_inter_mts_check(au);
-        if inter_mts && traversal.is_err() {
+        if (inter_mts || sampling.resamples()) && traversal.is_err() {
             return Err(DecodeError::InconsistentPicture);
         }
         let deblocking = (traversal.is_ok()
@@ -217,7 +225,7 @@ impl Capture {
     pub(in crate::decode) fn decode_slice<'a, R: Copy>(
         &mut self,
         walker: &mut CtuWalker<'a, 'a>,
-        mut rows: Option<Rows<'a>>,
+        mut rows: Option<Rows<'a, '_>>,
         frame: &mut PictureBuffer,
         references: &VvcSliceReferences<R>,
         mut sampler: Option<&mut Sampler<'_>>,
@@ -229,27 +237,24 @@ impl Capture {
             return Ok(walker.arith_bits_consumed());
         }
 
-        // One tile or strip. No subset termination or entropy
-        // context transfer can occur at a row boundary (§7.3.11.1).
+        // Rows owns the CABAC stream, including any WPP subsets.
         // Restore the backend's per-thread sampling state even after a different
         // format or subpicture was decoded on this worker.
         set_ref_subpic_clip(None);
         let (sw, sh) = chroma_subsampling(u32::from(walker.sps().sps_chroma_format_idc));
         set_chroma_subsampling(sw as u32, sh as u32);
         let full = *walker.layout();
-        let layout = rows.as_ref().map_or(full, |r| *r.syntax.layout());
+        let layout = rows.as_ref().map_or(full, |r| r.layout);
         let prediction_start = rows.as_ref().map(|_| walker.arith_bits_consumed());
         for ctu in CtuIter::raster(&layout) {
-            let syntax = if let Some(rows) = &mut rows {
+            let (mut cus, mut infos, residuals) = if let Some(rows) = &mut rows {
                 if ctu.x_ctb == 0 && ctu.y_ctb != 0 {
                     rows.restart_prediction(walker)?;
                 }
-                &mut rows.syntax
+                rows.decode(&ctu)?
             } else {
-                &mut *walker
+                decode_ctu(walker, &ctu)?
             };
-            syntax.decode_sao_for_ctu(&ctu).map_err(backend)?;
-            let (mut cus, mut infos, residuals) = syntax.decode_ctu_full(&ctu).map_err(backend)?;
             if cus.len() != infos.len() || cus.len() != residuals.len() {
                 return Err(DecodeError::InconsistentPicture);
             }
@@ -331,7 +336,7 @@ impl Capture {
         };
         // §9.3.4.3.5. A tile and the final slice both use the same
         // terminating bin of one. Only the syntax walker consumes it.
-        rows.syntax.finish_slice().map_err(backend)?;
+        let (consumed, source) = rows.finish()?;
         if let Some(edges) = &mut self.edges {
             let (_, tile) = placement.ok_or(DecodeError::InconsistentPicture)?;
             edges.finish_tile(tile, walker.motion_field(), references)?;
@@ -340,7 +345,6 @@ impl Capture {
             && (walker.slice_header().sh_sao_luma_used_flag
                 || walker.slice_header().sh_sao_chroma_used_flag)
         {
-            let source = rows.syntax.sao_picture();
             // §8.8.4.2. EO classification may need the unfiltered
             // neighbour samples across this tile. Accumulate the CTU
             // parameters while the prediction walker retains an empty
@@ -367,7 +371,10 @@ impl Capture {
                 return Err(DecodeError::InconsistentPicture);
             }
         }
-        Ok(rows.syntax.arith_bits_consumed())
+        if placement.is_none() && !source.is_all_not_applied() {
+            walker.set_sao_picture(source.clone()).map_err(backend)?;
+        }
+        Ok(consumed)
     }
 
     // Accepted tiles contribute raw samples. One picture pass runs

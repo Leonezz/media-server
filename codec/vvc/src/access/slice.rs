@@ -274,6 +274,27 @@ pub struct VvcSliceControls {
 }
 
 impl VvcSliceControls {
+    // §§7.3.2.17 and 7.3.11.1. Used by the slice header and by
+    // all non-final CABAC subsets.
+    pub(crate) fn byte_alignment(b: &mut impl BitCursor) -> VvcCodecResult<u32> {
+        let f = &Self::F;
+        b.try_map_bit(f.byte_alignment_bit_equal_to_one, |v| {
+            if v {
+                Ok(v)
+            } else {
+                Err(VvcCodecError::invalid(f.byte_alignment_bit_equal_to_one, v))
+            }
+        })?;
+        // Keep the distance back to the last offset for deferred, physical
+        // bounds checks. Alignment always starts with one bit, even at a byte.
+        let mut alignment_bits = 1;
+        while !b.is_byte_aligned() {
+            zero(b, f.byte_alignment_bit_equal_to_zero)?;
+            alignment_bits += 1;
+        }
+        Ok(alignment_bits)
+    }
+
     pub(super) fn retained_heap_bytes(&self) -> usize {
         VvcReferenceSelection::retained_heap_bytes(&self.lists)
             + self
@@ -501,20 +522,7 @@ impl VvcSliceControls {
                 })?);
             }
         }
-        b.try_map_bit(f.byte_alignment_bit_equal_to_one, |v| {
-            if v {
-                Ok(v)
-            } else {
-                Err(VvcCodecError::invalid(f.byte_alignment_bit_equal_to_one, v))
-            }
-        })?;
-        // Keep the distance back to the last offset for deferred, physical
-        // bounds checks. Alignment always starts with one bit, even at a byte.
-        let mut alignment_bits = 1;
-        while !b.is_byte_aligned() {
-            zero(b, f.byte_alignment_bit_equal_to_zero)?;
-            alignment_bits += 1;
-        }
+        let alignment_bits = Self::byte_alignment(b)?;
         let controls = Self {
             dbf_suffix_bits,
             lists,

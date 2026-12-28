@@ -5,7 +5,7 @@ use oxideav_h266::{
     ctu::CtuLayout, inter::MotionField, reconstruct::PictureBuffer, tile_scan::TileScan,
 };
 
-use super::{DecodeError, Rect, ReferenceShift, Result, SliceType, StatefulSliceHeader};
+use super::{DecodeError, Rect, Result, SliceType, StatefulSliceHeader};
 use crate::{
     VvcChromaFormat,
     access::CodedPicture,
@@ -28,7 +28,7 @@ pub(super) fn local_views<T>(
     layout: &CtuLayout,
     scan: &TileScan,
     slices: &[StatefulSliceHeader],
-    shifts: &[ReferenceShift],
+    sampling: &decode::Sampling,
     require_tiles: bool,
 ) -> Result<Option<Vec<Local>>> {
     let config = au.config();
@@ -55,7 +55,7 @@ pub(super) fn local_views<T>(
                 || sh.sh_alf_enabled_flag
                 || sh.sh_lmcs_used_flag
         })
-        || decode::check_buffers(config, shifts, FilterPlan::Separate).is_err()
+        || decode::check_buffers(config, sampling.shifts(), FilterPlan::Separate).is_err()
     {
         return Ok(None);
     }
@@ -75,6 +75,9 @@ pub(super) fn local_views<T>(
     let mut push = |rect: Rect, sh: &StatefulSliceHeader| {
         if rect.height > layout.ctb_size_y
             && (wpp || sh.sh_sao_luma_used_flag || sh.sh_sao_chroma_used_flag)
+            && !(require_tiles
+                && sampling.rows() == decode::RowSyntax::Column
+                && rect.width <= layout.ctb_size_y)
         {
             return false;
         }

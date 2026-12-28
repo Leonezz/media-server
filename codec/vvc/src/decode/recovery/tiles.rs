@@ -1,6 +1,6 @@
-//! H.266 V4 §§7.3.11.1, 7.4.8 and 9.3.4.3.5. A tile starts a
-//! fresh CABAC engine. Its terminating bin determines the actual
-//! RBSP boundary even when entry point offsets are not signalled.
+//! H.266 V4 §§7.3.11.1, 7.4.8 and 9.3.4.3.5. Each tile or WPP
+//! subset starts a fresh CABAC engine. Its terminating bin determines
+//! the actual RBSP boundary even without entry point offsets.
 use std::ops::Range;
 
 use wire_codec::{
@@ -11,18 +11,31 @@ use wire_codec::{
 use super::{CodedPicture, DecodeError, Result, StatefulSliceHeader};
 use crate::{VvcCodecError, VvcCodecResult};
 
+// The only byte position known here is the start of the subset
+// relative to slice_data() after removal of emulation-prevention bytes.
+#[derive(Debug, thiserror::Error)]
+#[error("VVC CABAC subset {index} at slice data RBSP byte {start}, local CTU row {row}")]
+struct SubsetFailure {
+    index: usize,
+    start: usize,
+    row: u32,
+    #[source]
+    cause: DecodeError,
+}
+
 pub(super) struct Subsets<'a> {
     payload: &'a [u8],
     ends: Vec<usize>,
     start: usize,
     count: usize,
+    index: usize,
 }
 
 // §7.4.8 counts entry offsets in the original EBSP, including
 // emulation-prevention bytes. The SH and each subset end with a
 // nonzero alignment byte. No escape straddles these boundaries.
 fn entry_ends<T>(au: &CodedPicture<'_, T>, count: usize) -> VvcCodecResult<Vec<usize>> {
-    let invalid = || VvcCodecError::picture("inconsistent tile entry boundaries");
+    let invalid = || VvcCodecError::picture("inconsistent entropy subset boundaries");
     let [slice] = au.slices() else {
         return Err(invalid());
     };
@@ -70,33 +83,70 @@ impl<'a> Subsets<'a> {
             ends: entry_ends(au, count)?,
             start: 0,
             count,
+            index: 0,
         })
     }
 
-    pub(super) fn range(&self, index: usize) -> Range<usize> {
-        self.start..self.ends.get(index).copied().unwrap_or(self.payload.len())
+    pub(super) fn range(&self) -> Range<usize> {
+        self.start
+            ..self
+                .ends
+                .get(self.index)
+                .copied()
+                .unwrap_or(self.payload.len())
     }
 
-    pub(super) fn finish(&mut self, index: usize, consumed: u64) -> Result<()> {
+    pub(super) fn is_last(&self) -> bool {
+        self.index + 1 == self.count
+    }
+
+    pub(super) fn failure(&self, row: u32, cause: DecodeError) -> DecodeError {
+        match cause {
+            DecodeError::Limit | DecodeError::Unsupported(_) => cause,
+            _ => super::backend(SubsetFailure {
+                index: self.index,
+                start: self.start,
+                row,
+                cause,
+            }),
+        }
+    }
+
+    pub(super) fn data(&self) -> Result<&'a [u8]> {
+        self.payload
+            .get(self.range())
+            .ok_or(DecodeError::InconsistentPicture)
+    }
+
+    pub(super) fn finish(&mut self, consumed: u64) -> Result<()> {
+        let index = self.index;
+        if index >= self.count || consumed == 0 {
+            return Err(DecodeError::InconsistentPicture);
+        }
         let invalid = || DecodeError::InconsistentPicture;
         let size = usize::try_from(consumed.div_ceil(8)).map_err(|_| invalid())?;
-        let data = self.payload.get(self.range(index)).ok_or_else(invalid)?;
+        let data = self.data()?;
         let (coded, tail) = data.split_at_checked(size).ok_or_else(invalid)?;
         // The last bit shifted into ivlOffset is the alignment one.
         let last = coded.last().ok_or_else(invalid)?;
         let mut bits = MsbBitReader::new(std::slice::from_ref(last));
         bits.skip_bits(((consumed - 1) % 8) as u32)
             .map_err(VvcCodecError::from)?;
-        // byte_alignment() and rbsp_trailing_bits() have the same
-        // one-and-zero pattern in the final byte.
-        crate::syntax::trailing_bits(&mut bits)?;
-        if (index < self.ends.len() && !tail.is_empty())
-            || (index + 1 == self.count
-                && (!tail.len().is_multiple_of(2) || tail.iter().any(|&v| v != 0)))
-        {
+        if self.is_last() {
+            crate::syntax::trailing_bits(&mut bits)?;
+        } else {
+            crate::access::VvcSliceControls::byte_alignment(&mut bits)?;
+        }
+        if index < self.ends.len() && !tail.is_empty() {
+            return Err(
+                VvcCodecError::picture("CABAC subset shorter than its entry point offset").into(),
+            );
+        }
+        if self.is_last() && (!tail.len().is_multiple_of(2) || tail.iter().any(|&v| v != 0)) {
             return Err(invalid());
         }
         self.start += size;
+        self.index += 1;
         Ok(())
     }
 }
@@ -139,9 +189,10 @@ mod tests {
                 ends: vec![2],
                 start: 0,
                 count: 2,
+                index: 0,
             };
-            data.finish(0, 9)?;
-            data.finish(1, 11)
+            data.finish(9)?;
+            data.finish(11)
         };
         assert!(check(&[12, 0x80, 33, 0x20, 0, 0]).is_ok());
         assert!(check(&[12, 0x80, 33, 0x20, 0]).is_err());

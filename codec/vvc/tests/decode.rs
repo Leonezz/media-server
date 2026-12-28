@@ -576,50 +576,45 @@ fn stream_preflight_checks_only_active_resampled_references() {
 }
 
 #[test]
-fn resampling_checks_only_the_rows_of_the_current_picture() {
-    for (bytes, stop, reason) in [
-        (rpr::WPP, 2, "wavefront parallel processing"),
-        (rpr::SAO, 1, "multi-row SAO CTU syntax"),
+fn single_column_resampling_preserves_all_rows_and_references() {
+    // D_BLOCK_STATISTICS_ALL for both P pictures, including fractional
+    // L0 MVs and references to both the previous picture and the IDR.
+    for (bytes, reason, counts, trace) in [
+        (
+            rpr::WPP,
+            "wavefront parallel processing",
+            [5, 24],
+            "e79bd8064adf31de4377e183898c1b9e7dc9a37b0e0e40415dea067a5bd67563",
+        ),
+        (
+            rpr::SAO,
+            "multi-row SAO CTU syntax",
+            [5, 29],
+            "73c890e02102691899b31d030b7af15788471d08690295746548cb2d7e3fc632",
+        ),
     ] {
         let mut order = VvcOutputOrder::default();
         let mut support = DecodeSupport::default();
-        let mut plain = Decoder::default();
-        let mut observed = Decoder::with_block_maps(128 * 1024);
-        let frames = assemble(bytes);
-        assert_eq!(frames.len(), 3);
-        for (i, au) in frames.iter().enumerate() {
+        let pictures = blocks::alongside(bytes, 128 * 1024);
+        assert_eq!(pictures.len(), 3);
+        assert_eq!(
+            pictures[0].block_map(),
+            Err(BlockMapError::Unsupported(reason))
+        );
+        assert_eq!(blocks::trace_digest(&pictures[1..], true), trace);
+        for (i, (au, pic)) in assemble(bytes).iter().zip(&pictures).enumerate() {
+            support
+                .advance(au, &order.observe(au, ()).unwrap())
+                .unwrap();
             let entries = &au.slices()[0].controls.sh_entry_point_offset_minus1;
-            assert_eq!(entries.len(), usize::from(stop == 2 && i != 1));
-            let batch = order.observe(au, ()).unwrap();
-            let plan = support.advance(au, &batch);
-            let a = plain.decode(au);
-            let b = observed.decode(au);
-            if i < stop {
-                plan.unwrap();
-                let a = a.unwrap().unwrap();
-                let b = b.unwrap().unwrap();
-                for component in 0..3 {
-                    assert!(a.rows(component).eq(b.rows(component)));
-                }
-                assert!(b.hash_checks().eq([HashCheck::Compared {
-                    method: HashMethod::Md5,
-                    y: true,
-                    chroma: Some([true, true]),
-                }]));
-                if i == 0 {
-                    assert_eq!(b.block_map(), Err(BlockMapError::Unsupported(reason)));
-                } else {
-                    assert_eq!(b.size(), (64, 96));
-                    assert!(b.block_map().is_ok());
-                }
-            } else {
-                for err in [plan.err(), a.err(), b.err()] {
-                    if i == stop {
-                        assert!(matches!(err, Some(DecodeError::Unsupported(r)) if r == reason));
-                    } else {
-                        assert!(matches!(err, Some(DecodeError::MissingReference)));
-                    }
-                }
+            assert_eq!(entries.len(), usize::from(bytes == rpr::WPP && i != 1));
+            assert!(pic.hash_checks().eq([HashCheck::Compared {
+                method: HashMethod::Md5,
+                y: true,
+                chroma: Some([true, true]),
+            }]));
+            if i != 0 {
+                assert_eq!(pic.block_map().unwrap().units().len(), counts[i - 1]);
             }
         }
     }

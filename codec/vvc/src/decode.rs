@@ -206,14 +206,32 @@ struct DecodePlan {
 
 enum Sampling {
     Uniform(Vec<ReferenceShift>),
-    PerSample,
+    PerSample(RowSyntax),
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum RowSyntax {
+    Walker,
+    Column,
 }
 
 impl Sampling {
+    fn resamples(&self) -> bool {
+        matches!(self, Self::PerSample(_))
+    }
+
+    #[cfg(feature = "decode")]
+    fn rows(&self) -> RowSyntax {
+        match self {
+            Self::Uniform(_) => RowSyntax::Walker,
+            Self::PerSample(rows) => *rows,
+        }
+    }
+
     fn shifts(&self) -> &[ReferenceShift] {
         match self {
             Self::Uniform(shifts) => shifts,
-            Self::PerSample => &[],
+            Self::PerSample(_) => &[],
         }
     }
 }
@@ -333,11 +351,61 @@ fn single_row_tiles(config: &VvcConfig) -> bool {
         .is_some_and(|grid| grid.pps_tile_row_height_minus1.iter().all(|&h| h == 0))
 }
 
-fn check_rows<S>(au: &CodedPicture<'_, S>, sao: bool) -> Result<(), DecodeError> {
+fn slice_sao<S>(au: &CodedPicture<'_, S>, slice: &crate::access::VvcSliceHeader) -> bool {
+    let ph = au.picture_header();
+    slice
+        .controls
+        .sh_sao_luma_used_flag
+        .or(ph.ph_sao_luma_enabled_flag)
+        == Some(true)
+        || slice
+            .controls
+            .sh_sao_chroma_used_flag
+            .or(ph.ph_sao_chroma_enabled_flag)
+            == Some(true)
+}
+
+fn single_column_resampling<S>(au: &CodedPicture<'_, S>) -> bool {
+    let [slice] = au.slices() else { return false };
+    let config = au.config();
+    let seq = config.sequence();
+    let pps = config.picture();
+    let ph = au.picture_header();
+    let (width, height) = config.reference_geometry().coded_size();
+    let ctu = 1 << (5 + seq.prefix.sps_log2_ctu_size_minus5);
+    let wpp = seq
+        .prefix
+        .sample_format
+        .is_some_and(|f| f.sps_entropy_coding_sync_enabled_flag);
+    let sao = slice_sao(au, slice);
+    // A wider WPP tile additionally caps prediction availability at
+    // the end of the current CTU column (§6.4.4).
+    (wpp || sao)
+        && height > ctu
+        && !single_row_tiles(config)
+        && (width <= ctu
+            || pps.grid.as_ref().is_some_and(|grid| {
+                grid.pps_tile_column_width_minus1
+                    .iter()
+                    .all(|&width| width == 0)
+            }))
+        && slice.slice_type() == crate::access::VvcSliceType::P
+        && seq.prefix.sps_chroma_format_idc == VvcChromaFormat::Yuv420
+        && seq.sps_max_luma_transform_size_64_flag == Some(true)
+        && config.is_independent_layer()
+        && !seq.sps_palette_enabled_flag
+        && !seq.sps_affine_enabled_flag
+        && seq.sps_sbtmvp_enabled_flag != Some(true)
+        && !pps.pps_cu_qp_delta_enabled_flag
+        && slice.controls.sh_cu_chroma_qp_offset_enabled_flag != Some(true)
+        && ph.ph_partition_constraints_override_flag != Some(true)
+}
+
+fn check_rows<S>(au: &CodedPicture<'_, S>, sao: bool, rows: RowSyntax) -> Result<(), DecodeError> {
     let config = au.config();
     let (width, height) = config.reference_geometry().coded_size();
     let ctu = 1 << (5 + config.sequence().prefix.sps_log2_ctu_size_minus5);
-    if height <= ctu || single_row_tiles(config) {
+    if height <= ctu || single_row_tiles(config) || rows == RowSyntax::Column {
         return Ok(());
     }
     // With one CTU row there is no following entropy subset even if
@@ -350,8 +418,7 @@ fn check_rows<S>(au: &CodedPicture<'_, S>, sao: bool) -> Result<(), DecodeError>
     {
         return Err(DecodeError::Unsupported("wavefront parallel processing"));
     }
-    // The public SAO reader tests an internal FirstCtbRowInSlice bit
-    // which only the whole-slice entry point can clear.
+    // The backend's CTU-at-a-time entry cannot clear FirstCtbRowInSlice.
     if sao {
         return Err(DecodeError::Unsupported("multi-row SAO CTU syntax"));
     }
@@ -427,7 +494,7 @@ impl DecodePath {
                 if path != Self::Walker {
                     return Err(DecodeError::Unsupported(reason));
                 }
-                check_inter_traversal(au, reason)?;
+                check_inter_traversal(au, reason, RowSyntax::Walker)?;
                 if au.config().picture().tile_count() != 1 {
                     return Err(DecodeError::Unsupported(reason));
                 }
@@ -444,7 +511,15 @@ impl DecodePath {
                 if path == Self::Walker {
                     match check_walker_reference(entry, !au.config().is_independent_layer())? {
                         Prediction::Native => native = true,
-                        Prediction::Resample => sampling = Sampling::PerSample,
+                        Prediction::Resample => {
+                            if !sampling.resamples() {
+                                sampling = Sampling::PerSample(if single_column_resampling(au) {
+                                    RowSyntax::Column
+                                } else {
+                                    RowSyntax::Walker
+                                });
+                            }
+                        }
                         Prediction::Shift(shift) => {
                             if let Sampling::Uniform(shifts) = &mut sampling
                                 && !shifts.contains(&shift)
@@ -477,7 +552,7 @@ impl DecodePath {
             }
             match &sampling {
                 Sampling::Uniform(shifts) => check_buffers(au.config(), shifts, filters)?,
-                Sampling::PerSample => filters = check_resampling(au)?,
+                Sampling::PerSample(rows) => filters = check_resampling(au, *rows)?,
             }
         } else if filters == FilterPlan::Separate {
             check_buffers(au.config(), &[], filters)?;
@@ -493,6 +568,7 @@ impl DecodePath {
 fn check_inter_traversal<S>(
     au: &CodedPicture<'_, S>,
     reason: &'static str,
+    rows: RowSyntax,
 ) -> Result<(), DecodeError> {
     let config = au.config();
     let ph = au.picture_header();
@@ -501,17 +577,8 @@ fn check_inter_traversal<S>(
             "multi-slice coding-unit traversal",
         ));
     };
-    let sao = slice
-        .controls
-        .sh_sao_luma_used_flag
-        .or(ph.ph_sao_luma_enabled_flag)
-        == Some(true)
-        || slice
-            .controls
-            .sh_sao_chroma_used_flag
-            .or(ph.ph_sao_chroma_enabled_flag)
-            == Some(true);
-    check_rows(au, sao)?;
+    let sao = slice_sao(au, slice);
+    check_rows(au, sao, rows)?;
     if walker_sequence(config).is_err()
         || slice.slice_type() == crate::access::VvcSliceType::I
         || slice.sh_alf_enabled_flag.or(ph.ph_alf_enabled_flag) == Some(true)
@@ -529,11 +596,14 @@ fn supports_local_filters<S>(au: &CodedPicture<'_, S>) -> bool {
         && ph.ph_virtual_boundary_pos_y_minus1.is_empty()
 }
 
-fn check_resampling<S>(au: &CodedPicture<'_, S>) -> Result<FilterPlan, DecodeError> {
+fn check_resampling<S>(
+    au: &CodedPicture<'_, S>,
+    rows: RowSyntax,
+) -> Result<FilterPlan, DecodeError> {
     let config = au.config();
     let seq = config.sequence();
     let ph = au.picture_header();
-    check_inter_traversal(au, "reference picture resampling")?;
+    check_inter_traversal(au, "reference picture resampling", rows)?;
     if seq.sps_ibc_enabled_flag || seq.sps_act_enabled_flag == Some(true) {
         return Err(DecodeError::Unsupported("reference picture resampling"));
     }

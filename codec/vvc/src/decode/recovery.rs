@@ -1,6 +1,7 @@
 //! Pixel references for a cold GDR (H.266 V4 §§8.3.2–4) and CU observation.
 //! The stream decoder cannot accept unavailable references. Drive the same
 //! CTU walker with the active lists and POCs already resolved by the codec.
+mod column;
 mod region;
 mod tiles;
 use std::sync::Arc;
@@ -9,13 +10,15 @@ use oxideav_h266::{
     alf::AlfApsBinding,
     alf_syntax::AlfSyntaxConfig,
     aps::{AdaptationParameterSet, AlfApsData, parse_aps},
-    ctu::{CtuLayout, CtuWalker},
+    ctu::{CtuCu, CtuLayout, CtuPos, CtuWalker},
     inter::{ExplicitWpTables, ReferencePicture, set_ref_wraparound},
+    leaf_cu::{LeafCuInfo, LeafCuResidual},
     lmcs::LmcsData,
     nal::NalUnitType,
     picture_header::{PictureHeader, parse_picture_header_stateful},
     pps::{PicParameterSet, parse_pps},
     reconstruct::PictureBuffer,
+    sao::SaoPicture,
     scaling_list::ScalingListData,
     slice_header::{
         PhAlfState, PhState, SliceType, StatefulSliceHeader, parse_slice_header_stateful_with_scan,
@@ -26,8 +29,8 @@ use oxideav_h266::{
 use wire_codec::ebsp::unescape_ebsp_to_rbsp;
 
 use super::{
-    DecodeError, DecodePlan, FilterPlan, Picture, Reconstruction, Rect, ReferenceShift, Sampling,
-    backend, blocks::Capture, deblocking, headers, rpr::Sampler,
+    DecodeError, DecodePlan, FilterPlan, Picture, Reconstruction, Rect, ReferenceShift, backend,
+    blocks::Capture, deblocking, headers, rpr::Sampler,
 };
 use crate::{
     VvcChromaFormat, VvcConfig, VvcNaluType,
@@ -75,13 +78,38 @@ impl<'a> PredictionSources<'a> {
 // each row. The only public reset preserving reconstructed neighbours
 // also reinitializes CABAC. Keep the single real CABAC / QG state here,
 // outside the prediction walker, for the duration of this one slice.
-pub(super) struct Rows<'a> {
-    pub(super) syntax: CtuWalker<'a, 'a>,
+pub(super) struct Rows<'a, 's> {
+    pub(super) layout: CtuLayout,
+    syntax: RowReader<'a, 's>,
     header: &'a StatefulSliceHeader,
     qp_delta: i32,
 }
 
-impl<'a> Rows<'a> {
+enum RowReader<'a, 's> {
+    Walker(&'s mut CtuWalker<'a, 'a>),
+    Column(Box<column::Column<'a, 's>>),
+}
+
+pub(super) type Leaves = (Vec<CtuCu>, Vec<LeafCuInfo>, Vec<LeafCuResidual>);
+
+impl<'a> Rows<'a, '_> {
+    pub(super) fn decode(&mut self, ctu: &CtuPos) -> Result<Leaves> {
+        match &mut self.syntax {
+            RowReader::Walker(reader) => decode_ctu(reader, ctu),
+            RowReader::Column(reader) => reader.decode(ctu),
+        }
+    }
+
+    pub(super) fn finish(&mut self) -> Result<(u64, &SaoPicture)> {
+        match &mut self.syntax {
+            RowReader::Walker(reader) => {
+                reader.finish_slice().map_err(backend)?;
+                Ok((reader.arith_bits_consumed(), reader.sao_picture()))
+            }
+            RowReader::Column(reader) => reader.finish(),
+        }
+    }
+
     pub(super) fn restart_prediction(&self, walker: &mut CtuWalker<'a, 'a>) -> Result<()> {
         // No bin is read on this walker, including the terminate bin.
         // The unchanged header keeps prediction and all in-loop filters
@@ -90,6 +118,11 @@ impl<'a> Rows<'a> {
             .continue_slice(self.header, self.qp_delta, &self.header.trailing_bits)
             .map_err(backend)
     }
+}
+
+pub(super) fn decode_ctu(reader: &mut CtuWalker<'_, '_>, ctu: &CtuPos) -> Result<Leaves> {
+    reader.decode_sao_for_ctu(ctu).map_err(backend)?;
+    reader.decode_ctu_full(ctu).map_err(backend)
 }
 
 impl Recovery {
@@ -198,10 +231,9 @@ impl Recovery {
         let first = &slices[0];
         let sampling = &plan.sampling;
         let shifts = sampling.shifts();
-        let require_tiles =
-            matches!(sampling, Sampling::PerSample) && au.config().picture().tile_count() > 1;
+        let require_tiles = sampling.resamples() && au.config().picture().tile_count() > 1;
         let local = if require_tiles || budget.is_some_and(|n| n > 0) {
-            region::local_views(au, &layout, &scan, &slices, shifts, require_tiles)?
+            region::local_views(au, &layout, &scan, &slices, sampling, require_tiles)?
         } else {
             None
         };
@@ -212,8 +244,14 @@ impl Recovery {
         let steps = local.as_ref().map_or(slices.len(), Vec::len);
         let tiled = steps > slices.len();
         let slice_index = |step| if tiled { 0 } else { step };
-        let mut tiles = tiled
-            .then(|| tiles::Subsets::new(au, first, steps))
+        let column = sampling.rows() == super::RowSyntax::Column;
+        let count = if column && sps.sps_entropy_coding_sync_enabled_flag {
+            (layout.pic_width_in_ctbs_y * layout.pic_height_in_ctbs_y) as usize
+        } else {
+            steps
+        };
+        let mut tiles = (tiled || column)
+            .then(|| tiles::Subsets::new(au, first, count))
             .transpose()?;
         let open = |step: usize, syntax: Option<std::ops::Range<usize>>| -> Result<_> {
             let sh = &slices[slice_index(step)];
@@ -238,7 +276,7 @@ impl Recovery {
                 walker.set_ph_dmvr_disabled(true);
                 walker.set_ph_bdof_disabled(true);
             }
-            if !shifts.is_empty() || matches!(sampling, Sampling::PerSample) {
+            if !shifts.is_empty() || sampling.resamples() {
                 // §§8.5.1, 8.5.5.9, 8.5.6.1 and 8.5.6.3.1 disable these
                 // tools for scaled pictures. With native references in the
                 // same picture, preflight already required them to be off.
@@ -249,8 +287,12 @@ impl Recovery {
             }
             Ok(walker)
         };
-        let mut walker = open(0, None)?;
-        let mut capture = Capture::new(&walker, au, surface.crop, budget, local.is_some())?;
+        let mut walker = open(0, None).map_err(|cause| match &tiles {
+            Some(data) if column => data.failure(0, cause),
+            _ => cause,
+        })?;
+        let mut capture =
+            Capture::new(&walker, au, surface.crop, budget, local.is_some(), sampling)?;
         let mut adjusted = Vec::with_capacity(shifts.len());
         for shift in shifts {
             // Same-layer STRPs never share this AU's POC (§8.3.1).
@@ -301,29 +343,27 @@ impl Recovery {
                     .map_err(backend)?;
             }
             let placement = local.as_ref().map(|views| (i, views[step].rect));
-            let mut rows = if placement.is_some()
-                || (capture.walks_cus(matches!(sampling, Sampling::PerSample))
+            let row_layout = if placement.is_some()
+                || (capture.walks_cus(sampling.resamples())
                     && layout.pic_height_in_ctbs_y > 1
                     && super::needs_row_history(au))
             {
-                Some(Rows {
-                    syntax: open(
-                        step,
-                        Some(match &tiles {
-                            Some(data) => data.range(step),
-                            None => 0..sh.trailing_bits.len(),
-                        }),
-                    )?,
-                    header: sh,
-                    qp_delta: ph.ph_qp_delta,
-                })
+                Some(local.as_ref().map_or(layout, |views| views[step].layout))
+            } else {
+                None
+            };
+            let mut syntax = if row_layout.is_some() && !column {
+                let range = tiles
+                    .as_ref()
+                    .map_or(0..sh.trailing_bits.len(), tiles::Subsets::range);
+                Some(open(step, Some(range))?)
             } else {
                 None
             };
             let [l0, l1] = &batch.references[i].lists;
             let col = au.slices()[i].collocated_reference(au.picture_header());
             let weights = prediction_weights(&pps, &ph, sh)?;
-            for walker in std::iter::once(&mut walker).chain(rows.as_mut().map(|r| &mut r.syntax)) {
+            for walker in std::iter::once(&mut walker).chain(syntax.iter_mut()) {
                 configure_slice(walker, &pps, &ph, sh, &filters)?;
                 walker.set_explicit_wp(weights.clone());
                 walker.set_ref_pic_list_l0(self.list(l0, inter_layer, &surface, &adjusted)?);
@@ -335,7 +375,25 @@ impl Recovery {
                     col.map_or(0, |(_, index)| index as u32),
                 );
             }
-            let mut sampler = if matches!(sampling, Sampling::PerSample) {
+            let rows = if let Some(layout) = row_layout {
+                let syntax = match syntax.as_mut() {
+                    Some(reader) => RowReader::Walker(reader),
+                    None => RowReader::Column(Box::new(column::Column::new(
+                        &walker,
+                        layout,
+                        tiles.as_mut().ok_or(DecodeError::InconsistentPicture)?,
+                    )?)),
+                };
+                Some(Rows {
+                    syntax,
+                    layout,
+                    header: sh,
+                    qp_delta: ph.ph_qp_delta,
+                })
+            } else {
+                None
+            };
+            let mut sampler = if sampling.resamples() {
                 Some(Sampler::new(
                     au,
                     &walker,
@@ -358,7 +416,12 @@ impl Recovery {
                 placement,
             )?;
             if let Some(data) = &mut tiles {
-                data.finish(step, consumed)?;
+                let last_row = row_layout
+                    .ok_or(DecodeError::InconsistentPicture)?
+                    .pic_height_in_ctbs_y
+                    - 1;
+                data.finish(consumed)
+                    .map_err(|cause| data.failure(last_row, cause))?;
             }
             if let Some(work) = &mut scratch {
                 let rect = match placement {

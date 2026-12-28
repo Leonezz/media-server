@@ -929,43 +929,176 @@ fn tiled_resampling_uses_one_slice_and_two_real_cabac_subsets() {
     }
 }
 
+// VTM 24.0 low-delay P. Two one-column tiles, two WPP rows per
+// tile. The original flat control has no suffix hashes on P frames.
+const WPP_TILES: &[u8] = include_bytes!("../vtm-rpr-wpp-rows.vvc");
+// Use RPR_JOINT_DBF's 96x96 input at QP 31 with vertical tiles,
+// no CU quantizer adjustments, weighted prediction and SAO. WPP
+// context 294 (SaoMergeFlag) is 1 at both second-row starts on POC 1
+// in VTM's D_CABAC trace. DPHs use the three DecoderApp outputs.
+const WPP_IMPLICIT: &[u8] = include_bytes!("../vtm-rpr-wpp-implicit.vvc");
+
+fn explicit_entries() -> Vec<u8> {
+    // These four byte runs are the only differences in DecoderApp's
+    // verified control encoded with EntryPointsPresent=1 (SPS + 3 SH).
+    let bytes = WPP_IMPLICIT;
+    [
+        &bytes[..16],
+        &[0xf4],
+        &bytes[17..164],
+        &[0xf8, 0xa8, 0, 0xfd, 0x47, 0xa0],
+        &bytes[165..1444],
+        &[0x72, 0x6b, 0xb4],
+        &bytes[1445..1581],
+        &[0x39, 0x3a, 0x66],
+        &bytes[1582..],
+    ]
+    .concat()
+}
+
 #[test]
-fn rpr_with_wpp_needs_a_single_ctu_row_per_tile() {
-    // Both vertical tiles have two real WPP subsets.
-    let units = assemble(include_bytes!("../vtm-rpr-wpp-rows.vvc"));
-    assert_eq!(units.len(), 3);
-    assert!(
-        units[0]
-            .config()
-            .sequence()
-            .prefix
-            .sample_format
-            .is_some_and(|f| f.sps_entropy_coding_sync_enabled_flag)
-    );
-    let mut order = super::VvcOutputOrder::default();
-    let mut support = super::DecodeSupport::default();
-    let mut decoder = Decoder::default();
-    for (i, au) in units.iter().enumerate() {
+fn wpp_rows_restart_cabac_and_merge_sao_before_reference_reuse() {
+    const SAO_TRACE: &str = "0d189be03721e5c11b324c22c00cc7e2ec129efae5c16fa41bebee695d9850cf";
+    const SAO_PLANES: [&str; 3] = [
+        "1a1e2c1f1e7e86ff152b077325e70e62dcfd4a12639a5f0e5eb495ea9046a612",
+        "f93845bdd521c38d1bf772a09420085b510e1f7848b261db7ad144bf5d2a439e",
+        "a6eff74160d8ffd96d84c8281dfbaa260ccdbc41fbc0dd2f41f0d19ff1f0ed60",
+    ];
+    let entries = explicit_entries();
+    for (stream, offsets, trace, pixels) in [
+        (
+            WPP_TILES,
+            &[1, 1, 1][..],
+            "684915b794053834067ac28b20edde6780f920bfa1072cbfe7c67f1e3d18c351",
+            [
+                "69233642a0e75b82b462e82532b16ba05dd1ac6cc28ab2bd1cfd65b6b80e74ca",
+                "fe2f041478dd4c300643e5e648de2deb0d5e00dd42b66d567d5a23f8edb721dd",
+                "d9eb2cb34a7e70d87ebe42ac302f61f806ece5e1c01a2e19fe660c81269bdf30",
+            ],
+        ),
+        (WPP_IMPLICIT, &[][..], SAO_TRACE, SAO_PLANES),
+        (&entries[..], &[13, 7, 6][..], SAO_TRACE, SAO_PLANES),
+    ] {
+        let frames = assemble(stream);
+        let pictures = alongside(stream, BUDGET);
+        assert_eq!(frames.len(), 3);
         assert_eq!(
-            au.slices()[0].controls.sh_entry_point_offset_minus1.len(),
-            3
+            frames[1].slices()[0].controls.sh_entry_point_offset_minus1,
+            offsets
         );
-        let check = support.advance(au, &order.observe(au, ()).unwrap());
-        let pixels = decoder.decode(au);
-        if i == 0 {
-            check.unwrap();
-            assert!(pixels.unwrap().is_some());
-        } else {
-            for failure in [check.err(), pixels.err()] {
-                if i == 1 {
-                    assert!(matches!(
-                        failure,
-                        Some(DecodeError::Unsupported("wavefront parallel processing"))
-                    ));
-                } else {
-                    assert!(matches!(failure, Some(DecodeError::MissingReference)));
-                }
+        assert_eq!(trace_digest(&pictures[1..], true), trace);
+        let mut order = super::VvcOutputOrder::default();
+        let mut support = super::DecodeSupport::default();
+        let mut tiny = Decoder::with_block_maps(1);
+        for (i, (au, pic)) in frames.iter().zip(&pictures).enumerate() {
+            support
+                .advance(au, &order.observe(au, ()).unwrap())
+                .unwrap();
+            assert_eq!(native_sha256(pic), pixels[i]);
+            if i == 0 || stream != WPP_TILES {
+                assert!(pic.hash_checks().eq([HashCheck::Compared {
+                    method: HashMethod::Md5,
+                    y: true,
+                    chroma: Some([true, true])
+                }]));
             }
+            let bare = tiny.decode(au).unwrap().unwrap();
+            if i > 0 {
+                assert_eq!(bare.block_map(), Err(BlockMapError::BudgetExceeded));
+            }
+            same_picture(pic, &bare);
+        }
+    }
+}
+
+#[test]
+fn wpp_failure_points_at_the_subset_and_invalidates_the_prediction_chain() {
+    let entries = explicit_entries();
+    // POC 1 entry lengths in bytes are 14, 8, 7 and 3. Keep every
+    // declared offset in bounds. VTM rejects all eight mutations.
+    for (stream, byte, mask, subset, start, row) in [
+        (&entries[..], 1450, 8, 0, 0, 0),    // first entry one byte early
+        (&entries[..], 1451, 8, 2, 22, 0),   // third entry one byte late
+        (WPP_IMPLICIT, 1445, 1, 0, 0, 0),    // invalid first offset register
+        (WPP_IMPLICIT, 1458, 2, 0, 0, 0),    // alignment one after first row
+        (WPP_IMPLICIT, 1466, 1, 1, 14, 1),   // padding after first tile
+        (WPP_IMPLICIT, 1473, 1, 2, 22, 0),   // padding after third subset
+        (WPP_IMPLICIT, 1474, 128, 3, 29, 1), // invalid final offset register
+        (WPP_IMPLICIT, 1476, 1, 3, 29, 1),   // rbsp_trailing_bits()
+    ] {
+        let mut damaged = stream.to_vec();
+        damaged[byte] ^= mask;
+        let frames = assemble(&damaged);
+        for mut decoder in [Decoder::default(), Decoder::with_block_maps(BUDGET)] {
+            decoder.decode(&frames[0]).unwrap().unwrap();
+            let error = decoder.decode(&frames[1]).err().unwrap();
+            let DecodeError::Backend(cause) = error else {
+                panic!("unexpected failure at {byte}: {error:?}")
+            };
+            assert_eq!(
+                cause.to_string(),
+                format!(
+                    "VVC CABAC subset {subset} at slice data RBSP byte {start}, local CTU row {row}"
+                )
+            );
+            let source = cause.source().unwrap();
+            if let Some(expected) = match byte {
+                1458 => Some("byte_alignment_bit_equal_to_one"),
+                1466 | 1473 => Some("byte_alignment_bit_equal_to_zero"),
+                1476 => Some("rbsp_alignment_zero_bit"),
+                _ => None,
+            } {
+                let error = source.downcast_ref::<DecodeError>().unwrap();
+                assert!(
+                    matches!(error,DecodeError::Syntax(codec_vvc::VvcCodecError::InvalidField{field,..}) if *field == expected)
+                );
+            }
+            assert!(matches!(
+                decoder.decode(&frames[2]),
+                Err(DecodeError::MissingReference)
+            ));
+        }
+    }
+}
+
+#[test]
+fn unsupported_wpp_columns_and_mode_constraints_never_reach_the_dpb() {
+    // Same encoder as WPP_IMPLICIT. The wide stream has one 2x2
+    // tile. The second stream uses a denser checkerboard with ISP,
+    // exposing mode-constrained subtrees only at entropy decoding.
+    for (stream, reason, known) in [
+        (
+            &include_bytes!("../vtm-rpr-wpp-wide.vvc")[..],
+            "wavefront parallel processing",
+            true,
+        ),
+        (
+            &include_bytes!("../vtm-rpr-wpp-dense.vvc")[..],
+            "mode-constrained RPR row",
+            false,
+        ),
+    ] {
+        let frames = assemble(stream);
+        let mut order = super::VvcOutputOrder::default();
+        let mut support = super::DecodeSupport::default();
+        support
+            .advance(&frames[0], &order.observe(&frames[0], ()).unwrap())
+            .unwrap();
+        let check = support.advance(&frames[1], &order.observe(&frames[1], ()).unwrap());
+        if known {
+            assert!(matches!(check,Err(DecodeError::Unsupported(r)) if r==reason));
+        } else {
+            check.unwrap();
+        }
+        for mut decoder in [Decoder::default(), Decoder::with_block_maps(BUDGET)] {
+            decoder.decode(&frames[0]).unwrap().unwrap();
+            assert!(
+                matches!(decoder.decode(&frames[1]),Err(DecodeError::Unsupported(r)) if r==reason)
+            );
+            assert!(matches!(
+                decoder.decode(&frames[2]),
+                Err(DecodeError::MissingReference)
+            ));
         }
     }
 }

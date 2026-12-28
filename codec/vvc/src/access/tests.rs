@@ -877,6 +877,40 @@ fn slice_entry_points_are_bounded_in_the_escaped_byte_domain() {
     let escaped = VvcSliceHeader::inspect_bytes_with(units[4].payload().clone(), ctx);
     assert_eq!(&escaped.parsed.unwrap(), &au.slices()[1]);
     assert_coverage(&escaped.tree, units[4].payload().len());
+    // The entry ends at bit 14. Alignment occupies bits 14 and 15
+    // before the two escaped entropy subsets.
+    for (bit, field) in [
+        (14, VvcSliceControls::F.byte_alignment_bit_equal_to_one),
+        (15, VvcSliceControls::F.byte_alignment_bit_equal_to_zero),
+    ] {
+        let path = format!("ebsp.rbsp.slice_controls.{}", field.descriptor().name);
+        let valid = escaped.tree.find_by_path(&path).unwrap();
+        assert_eq!(valid.desc, field.descriptor());
+        assert_eq!(
+            (valid.span.start.to_wire_bits(), valid.span.effective_bits),
+            (bit, 1)
+        );
+        let broken = edited(&units[4], |bytes| bytes[1] ^= 1 << (15 - bit));
+        let mut plain = ByteReader::from_bytes(broken.payload().clone());
+        let error = VvcSliceHeader::decode_wire_with(&mut plain, ctx).unwrap_err();
+        let (report, rest) = VvcSliceHeader::inspect_prefix_with(broken.payload().clone(), ctx);
+        assert_eq!(plain.remaining(), rest.len());
+        assert_eq!(report.parsed.unwrap_err().to_string(), error.to_string());
+        let bad = report.tree.find_by_path(&path).unwrap();
+        assert_eq!(bad.span, valid.span);
+        assert_eq!(bad.status, NodeStatus::Invalid);
+        assert_eq!(
+            report.tree.node_at_bit(bad.span.start),
+            BitHit::Node(bad.id)
+        );
+        assert!(
+            report
+                .tree
+                .diagnostics
+                .iter()
+                .any(|d| d.node_id == bad.id && d.span == bad.span)
+        );
+    }
     units[4] = nal(VvcNaluType::IdrNLp, &[0x49, 0x76, 1, 2, 3, 4, 1, 0x80]);
     let bad = VvcSliceHeader::inspect_bytes_with(units[4].payload().clone(), ctx);
     let error = VvcAccessUnit::try_new(None, units).unwrap_err();

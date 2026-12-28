@@ -589,8 +589,8 @@ fn vtm_switches_picture_sizes_on_one_replay_path() {
     for (bytes, supported) in [
         (rpr::RESOLUTION_SWITCH, 3),
         (rpr::ROWS, 3),
-        (rpr::WPP, 2),
-        (rpr::SAO, 1),
+        (rpr::WPP, 3),
+        (rpr::SAO, 3),
     ] {
         check_switches(bytes, supported);
     }
