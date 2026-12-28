@@ -463,7 +463,7 @@ impl Capture {
                         } else if unit.ctu_address != ctu.ctu_addr_rs {
                             return Err(BlockMapError::Inconsistent);
                         }
-                        builder.push(unit)
+                        builder.record(unit, walker.motion_field(), references)
                     });
                     if let Err(error) = recorded {
                         self.map = Err(error);

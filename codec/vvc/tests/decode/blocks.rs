@@ -160,6 +160,60 @@ fn coded(ref_idx: u8, poc: i32, dx_16: i32, dy_16: i32) -> Translation {
     }
 }
 
+#[test]
+fn affine_cells_match_vtm_before_prof_and_keep_the_original_cu() {
+    // Synthetic 128×128 sinusoids with a 5% zoom and rotation. VTM 24.0
+    // encoder_lowdelay_P_vtm.cfg, QP 28, PROF, no SbTMVP, RPR, MTS, SBT,
+    // dual tree or in-loop filters. POC 1 has 14 four- and 25 six-parameter
+    // affine CUs. All 39 have non-uniform MotionBufL0 in DecoderApp.
+    let data = include_bytes!("../vtm-affine-prof.vvc");
+    let pictures = alongside(data, BUDGET);
+    let p = &pictures[1];
+    assert!(p.hash_checks().eq([HashCheck::Compared {
+        method: HashMethod::Md5,
+        y: true,
+        chroma: Some([true, true]),
+    }]));
+    let map = p.block_map().unwrap();
+    assert_eq!(
+        map.units()
+            .iter()
+            .filter(|cu| cu.motion == InterMotion::Subblock)
+            .count(),
+        39
+    );
+    // D_BLOCK_STATISTICS_ALL in coded 4×4 raster order: 0 for other
+    // modes, 1 followed by the signed little-endian MotionBufL0 pair.
+    let mut hash = Sha256::new();
+    for y in (0..128).step_by(4) {
+        for x in (0..128).step_by(4) {
+            let cu = map.at(x, y).unwrap();
+            let field = map.subblock_at(x + 3, y + 3);
+            assert_eq!(cu.motion == InterMotion::Subblock, field.is_some());
+            if let Some(field) = field {
+                let [Some(mv), None] = field else {
+                    panic!("expected only L0")
+                };
+                assert_eq!(mv, coded(0, 0, mv.dx_16, mv.dy_16));
+                hash.update([1]);
+                hash.update(mv.dx_16.to_le_bytes());
+                hash.update(mv.dy_16.to_le_bytes());
+            } else {
+                hash.update([0]);
+            }
+        }
+    }
+    assert_eq!(
+        format!("{:x}", hash.finalize()),
+        "fb63a58f6de2ab07c2628a9721f6fc9149cb8b4b0ac16f4b13b9a48f235e5031"
+    );
+    // The same P picture still reconstructs exactly when its fields do not fit.
+    assert_eq!(
+        alongside(data, 16 * 1024)[1].block_map(),
+        Err(BlockMapError::BudgetExceeded)
+    );
+}
+
 // VTM 24.0, 64×64 synthetic motion, random access GOP16, QP 20,
 // Log2ParallelMergeLevel=6, SbTMVP=1, no affine, ALF, DBF or RPR.
 const SBTMVP_A1: &[u8] = include_bytes!("../vtm-sbtmvp-a1.vvc");
@@ -186,6 +240,16 @@ fn same_region_a1_cannot_move_the_independent_collocated_block() {
         (InterMotion::Subblock, true, false)
     );
     assert_eq!(map.at(47, 47), Some(cu));
+    assert!(map.subblock_at(31, 47).is_none());
+    for y in (32..48).step_by(4) {
+        for x in (32..48).step_by(4) {
+            assert_eq!(
+                map.subblock_at(x + 3, y + 3),
+                Some([Some(coded(0, 0, 96, 0)), None])
+            );
+        }
+    }
+    assert!(map.subblock_at(64, 0).is_none());
 
     // Verify the native YUV even without DPH or space for the CU map.
     // Both following pictures select the corrected POC 2 as ColPic.

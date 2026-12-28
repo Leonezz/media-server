@@ -7,6 +7,7 @@ use crate::output::VvcReferenceSource;
 
 mod capture;
 mod edges;
+mod subblocks;
 pub(super) use capture::Capture;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, thiserror::Error)]
@@ -57,7 +58,7 @@ pub enum InterMotion {
     Translational([Option<Translation>; 2]),
     /// Geometric partitions cannot be represented by one field per CU.
     Geometric,
-    /// Affine or subblock temporal motion prediction.
+    /// Affine or subblock temporal motion prediction. See [BlockMap::subblock_at].
     Subblock,
 }
 
@@ -113,8 +114,17 @@ const EMPTY: u32 = u32::MAX;
 #[derive(PartialEq, Eq)]
 struct Index {
     stride: usize,
+    // A picture has at most one CU and one field per cell. [0, cells)
+    // addresses units directly, [cells, 2*cells) addresses spatial fields.
     addresses: Vec<u32>,
     units: Vec<CodingUnit>,
+    fields: Vec<SpatialField>,
+}
+
+#[derive(PartialEq, Eq)]
+struct SpatialField {
+    unit: u32,
+    vectors: [Option<Translation>; 2],
 }
 
 impl BlockMap {
@@ -126,6 +136,15 @@ impl BlockMap {
 
     /// Query coded picture coordinates, including the area outside the crop.
     pub fn at(&self, x: u32, y: u32) -> Option<&CodingUnit> {
+        let address = self.address(x, y)?;
+        let unit = match address.checked_sub(self.index.addresses.len()) {
+            Some(field) => self.index.fields.get(field)?.unit as usize,
+            None => address,
+        };
+        self.index.units.get(unit)
+    }
+
+    fn address(&self, x: u32, y: u32) -> Option<usize> {
         if x >= self.coded_width || y >= self.coded_height {
             return None;
         }
@@ -137,12 +156,19 @@ impl BlockMap {
         let address = ((y / CELL) as usize)
             .checked_mul(index.stride)?
             .checked_add(column)?;
-        index.units.get(*index.addresses.get(address)? as usize)
+        Some(*index.addresses.get(address)? as usize)
     }
 
     /// Shared storage charged once against the per-picture limit.
     pub fn retained_bytes(&self) -> usize {
-        index_bytes(self.index.addresses.capacity(), self.index.units.capacity())
+        self.index.retained_bytes()
+    }
+}
+
+impl Index {
+    fn retained_bytes(&self) -> usize {
+        index_bytes(self.addresses.capacity(), self.units.capacity())
+            + self.fields.capacity() * size_of::<SpatialField>()
     }
 }
 
@@ -161,7 +187,26 @@ struct Builder {
     height: u32,
     ctu: u32,
     crop: Rect,
-    limit: usize,
+    budget: usize,
+}
+
+// Charge allocated capacity, not the number of elements filled so far.
+fn reserve<T>(storage: &mut Vec<T>, end: usize, max: usize, free: usize) -> Result<()> {
+    if end <= storage.capacity() {
+        return Ok(());
+    }
+    let limit = max.min(storage.capacity().saturating_add(free / size_of::<T>()));
+    if end > limit {
+        return Err(BlockMapError::BudgetExceeded);
+    }
+    let target = (2 * storage.len()).max(end).min(limit);
+    storage
+        .try_reserve_exact(target - storage.len())
+        .map_err(|_| BlockMapError::BudgetExceeded)?;
+    if storage.capacity() > limit {
+        return Err(BlockMapError::BudgetExceeded);
+    }
+    Ok(())
 }
 
 impl Builder {
@@ -182,27 +227,29 @@ impl Builder {
         }
         let stride = (width / CELL) as usize;
         let cells = stride * (height / CELL) as usize;
-        if index_bytes(cells, 1) > budget {
+        if cells > EMPTY as usize / 2 || index_bytes(cells, 1) > budget {
             return Err(BlockMapError::BudgetExceeded);
         }
         let mut addresses = Vec::new();
         addresses
             .try_reserve_exact(cells)
             .map_err(|_| BlockMapError::BudgetExceeded)?;
-        let limit =
-            budget.saturating_sub(index_bytes(addresses.capacity(), 0)) / size_of::<CodingUnit>();
+        if index_bytes(addresses.capacity(), 1) > budget {
+            return Err(BlockMapError::BudgetExceeded);
+        }
         addresses.resize(cells, EMPTY);
         Ok(Self {
             index: Index {
                 stride,
                 addresses,
                 units: Vec::new(),
+                fields: Vec::new(),
             },
             width,
             height,
             ctu,
             crop,
-            limit: limit.min(cells),
+            budget,
         })
     }
 
@@ -228,23 +275,15 @@ impl Builder {
         {
             return Err(BlockMapError::Inconsistent);
         }
+        let free = self.budget.saturating_sub(self.index.retained_bytes());
         let Index {
             stride,
             addresses,
             units,
+            ..
         } = &mut self.index;
-        if units.len() == self.limit {
-            return Err(BlockMapError::BudgetExceeded);
-        }
-        if units.len() == units.capacity() {
-            let target = (2 * units.len()).max(1).min(self.limit);
-            units
-                .try_reserve_exact(target - units.len())
-                .map_err(|_| BlockMapError::BudgetExceeded)?;
-            if units.capacity() > self.limit {
-                return Err(BlockMapError::BudgetExceeded);
-            }
-        }
+        let end = units.len() + 1;
+        reserve(units, end, addresses.len(), free)?;
         for row in y / CELL..bottom / CELL {
             let base = row as usize * *stride;
             let cells = &mut addresses[base + (x / CELL) as usize..base + (right / CELL) as usize];
@@ -317,6 +356,93 @@ mod tests {
         let mut map = Builder::new(64, 8, 32, CROP, usize::MAX).unwrap();
         assert_eq!(map.push(unit(28)), Err(BlockMapError::Inconsistent));
         assert_eq!(map.push(unit(32)), Err(BlockMapError::Inconsistent));
+    }
+
+    #[test]
+    fn subblock_storage_is_budgeted_and_every_selected_slot_must_resolve() {
+        use crate::output::{VvcReferenceBinding, VvcReferenceTarget, VvcSliceReferences};
+        use oxideav_h266::inter::{MotionField, MvField};
+
+        let binding = VvcReferenceBinding::<()> {
+            target: VvcReferenceTarget::ShortTerm(2),
+            source: VvcReferenceSource::Generated { poc: 2 },
+            active: true,
+            scale: None,
+        };
+        let mut field = MotionField::new(16, 8);
+        let mv = MvField {
+            available: true,
+            mode_inter: true,
+            pred_flag_l1: true,
+            ref_idx_l1: 0,
+            ..Default::default()
+        };
+        let record = |field: &MotionField, budget, reference| {
+            let mut builder = Builder::new(16, 8, 32, CROP, budget)?;
+            let refs = VvcSliceReferences {
+                lists: [vec![], vec![reference]],
+                collocated: None,
+            };
+            builder.record(unit(0), field, &refs)?;
+            builder.record(
+                CodingUnit {
+                    mode: Mode::Inter,
+                    intra_mode: None,
+                    motion: InterMotion::Subblock,
+                    ..unit(8)
+                },
+                field,
+                &refs,
+            )?;
+            builder.finish()
+        };
+        let budget = index_bytes(8, 2) + size_of::<SpatialField>();
+        field.write_block(8, 0, 8, 8, mv);
+        let map = record(&field, budget, binding).unwrap();
+        assert_eq!(map.retained_bytes(), budget);
+        assert_eq!(map.subblock_at(7, 0), None);
+        let [unused, selected] = map.subblock_at(15, 7).unwrap();
+        assert_eq!(unused, None);
+        assert_eq!(selected.unwrap().reference, binding.source);
+        assert_eq!(
+            record(&field, budget - 1, binding),
+            Err(BlockMapError::BudgetExceeded)
+        );
+        for invalid in [
+            VvcReferenceBinding {
+                active: false,
+                ..binding
+            },
+            VvcReferenceBinding {
+                source: VvcReferenceSource::Missing,
+                ..binding
+            },
+        ] {
+            assert_eq!(
+                record(&field, budget, invalid),
+                Err(BlockMapError::Inconsistent)
+            );
+        }
+        for invalid in [
+            MvField {
+                pred_flag_l1: false,
+                ..mv
+            },
+            MvField {
+                available: false,
+                ..mv
+            },
+            MvField {
+                ref_idx_l1: 1,
+                ..mv
+            },
+        ] {
+            field.write_block(12, 4, 4, 4, invalid);
+            assert_eq!(
+                record(&field, budget, binding),
+                Err(BlockMapError::Inconsistent)
+            );
+        }
     }
 
     #[test]

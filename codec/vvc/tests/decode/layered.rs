@@ -699,6 +699,18 @@ fn scaled_zero_slots_preserve_subblock_syntax_and_the_next_picture() {
                 (InterMotion::Subblock, skip, true)
             );
             assert_eq!(map.at(x + width - 1, height - 1).unwrap().rect, cu.rect);
+            if at == 3 {
+                // AffineType=0. Zero displacement still selects both lists.
+                for py in (0..height).step_by(4) {
+                    for px in (x..x + width).step_by(4) {
+                        let fields = map.subblock_at(px, py).unwrap();
+                        assert_eq!(
+                            fields.map(|field| field.map(|v| (v.ref_idx, v.dx_16, v.dy_16))),
+                            [Some((0, 0, 0)); 2]
+                        );
+                    }
+                }
+            }
         }
     }
 }
@@ -815,6 +827,14 @@ fn split_prediction_filters_only_coded_edges_and_retains_the_collocated_picture(
                 // VTM D_BLOCK_STATISTICS_ALL. In the first leaf L1 changes
                 // from −24 to −16 at x=32, where L0 (−144) also starts.
                 // The neighbouring 32×64 uses L1 (+24) throughout.
+                let motion = |x| {
+                    map.subblock_at(x, 0).unwrap().map(|v| {
+                        v.map(|v| (v.ref_idx, v.reference.poc().unwrap(), v.dx_16, v.dy_16))
+                    })
+                };
+                assert_eq!(motion(31), [None, Some((0, 2, -24, 0))]);
+                assert_eq!(motion(32), [Some((0, 0, -144, 0)), Some((0, 2, -16, 0))]);
+                assert_eq!(motion(95), [None, Some((0, 2, 24, 0))]);
                 for (x, width) in [(0, 64), (64, 32)] {
                     let cu = map.at(x, 0).unwrap();
                     assert_eq!((cu.rect.width, cu.rect.height, cu.qp_y), (width, 64, 54));
