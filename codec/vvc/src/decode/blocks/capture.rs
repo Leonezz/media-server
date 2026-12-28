@@ -370,7 +370,13 @@ impl Capture {
                     }
                 };
                 if let Some(sampler) = sampler.as_deref_mut() {
-                    sampler.reconstruct(walker, info, residual, frame, references, expected)?;
+                    sampler.reconstruct(
+                        walker,
+                        (cu, info, residual),
+                        frame,
+                        references,
+                        expected,
+                    )?;
                 }
                 if info.tree != TreeType::DualTreeChroma
                     && let Ok(builder) = &mut self.map

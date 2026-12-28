@@ -12,18 +12,15 @@ use crate::{
     output::{VvcReferenceSource, VvcReferenceTarget, VvcSliceReferences},
 };
 use oxideav_h266::{
-    ctu::CtuWalker,
+    ctu::{CtuCu, CtuWalker},
     inter::{ExplicitWpTables, MotionVector, MvField},
     leaf_cu::{CuPredMode, LeafCuInfo, LeafCuResidual},
-    lmcs::LmcsDerived,
     picture_header::PictureHeader,
     reconstruct::{PictureBuffer, PicturePlane},
-    scaling_list::ScalingListData,
     slice_header::SliceType,
 };
 use predict::{LumaFilter, Prediction, Reference};
 pub(super) use predict::{chroma_filter, luma_filter, separable, uni_precision, uni_sample};
-use residual::Residual;
 pub(super) use residual::{Unit as TransformUnit, max_tb_size};
 mod filters;
 mod lmcs;
@@ -76,16 +73,11 @@ pub(super) struct Sampler<'a> {
     current: [i64; 2],
     chroma: VvcChromaFormat,
     collocated: [bool; 2],
-    joint_sign: bool,
     mmvd_fullpel: bool,
     col_slot: Option<(usize, usize)>,
     subblock_poc: Option<i32>,
     chroma_qps: Vec<Vec<i32>>,
     lmcs: Option<Mapping>,
-    scaling: Option<&'a ScalingListData>,
-    size: u32,
-    cols: u32,
-    origins: Vec<Option<[u32; 2]>>,
     projected_sbcol: subblock::ProjectedSbCol,
 }
 
@@ -102,7 +94,6 @@ impl<'a> Sampler<'a> {
         let config = au.config();
         let seq = config.sequence();
         let sh = walker.slice_header();
-        let layout = walker.layout();
         if sh.sh_alf_enabled_flag != super::slice_alf(au, &au.slices()[0])
             || sh.sh_explicit_scaling_list_used_flag != aps.scaling.is_some()
             || sh.sh_lmcs_used_flag != aps.lmcs.is_some()
@@ -117,9 +108,6 @@ impl<'a> Sampler<'a> {
             .iter()
             .map(|table| table.build(6 * sps.sps_bitdepth_minus8 as i32))
             .collect();
-        let size = layout.ctb_size_y.min(64);
-        let cols = layout.pic_width_luma.div_ceil(size);
-        let rows = layout.pic_height_luma.div_ceil(size);
         Ok(Self {
             pictures,
             unavailable,
@@ -130,22 +118,11 @@ impl<'a> Sampler<'a> {
                 seq.sps_chroma_horizontal_collocated_flag.unwrap_or(true),
                 seq.sps_chroma_vertical_collocated_flag.unwrap_or(true),
             ],
-            joint_sign: ph.ph_joint_cbcr_sign_flag,
             mmvd_fullpel: ph.ph_mmvd_fullpel_only_flag,
             col_slot: au.slices()[0].collocated_reference(au.picture_header()),
             subblock_poc,
             chroma_qps,
             lmcs,
-            scaling: aps.scaling,
-            size,
-            cols,
-            // Only inter reconstruction can look up a mapped origin.
-            // Pure I slices still use this sampler for deblocking QPs.
-            origins: if sh.sh_slice_type == SliceType::I {
-                Vec::new()
-            } else {
-                vec![None; (rows * cols) as usize]
-            },
             projected_sbcol: subblock::ProjectedSbCol::default(),
         })
     }
@@ -164,30 +141,6 @@ impl<'a> Sampler<'a> {
                 },
             );
         }
-    }
-
-    // §8.7.5.3 (1215)–(1218). The aligned point can be inside a CU
-    // with a different origin. Record it for intra and inter alike.
-    fn record(&mut self, rect: Rect) {
-        for y in rect.y.div_ceil(self.size)..(rect.y + rect.height).div_ceil(self.size) {
-            for x in rect.x.div_ceil(self.size)..(rect.x + rect.width).div_ceil(self.size) {
-                self.origins[(y * self.cols + x) as usize] = Some([rect.x, rect.y]);
-            }
-        }
-    }
-    fn chroma_scale(
-        &self,
-        rect: Rect,
-        luma: &PicturePlane,
-        n: usize,
-    ) -> Result<Option<(&LmcsDerived, u32)>> {
-        let Some(mapping) = self.lmcs.as_ref().filter(|l| l.chroma && n > 4) else {
-            return Ok(None);
-        };
-        let idx = rect.y / self.size * self.cols + rect.x / self.size;
-        let origin = self.origins[idx as usize].ok_or(DecodeError::InconsistentPicture)?;
-        let bin = mapping.chroma_bin(luma, self.size, origin, 0);
-        Ok(Some((&mapping.map, mapping.map.chroma_var_scale(bin))))
     }
 
     fn selected<R: Copy>(
@@ -241,12 +194,12 @@ impl<'a> Sampler<'a> {
     pub(super) fn reconstruct<R: Copy>(
         &mut self,
         walker: &CtuWalker<'_, '_>,
-        info: &LeafCuInfo,
-        levels: &LeafCuResidual,
+        leaf: (&CtuCu, &LeafCuInfo, &LeafCuResidual),
         frame: &mut PictureBuffer,
         refs: &VvcSliceReferences<R>,
         expected: Option<Expected>,
     ) -> Result<()> {
+        let (_, info, _) = leaf;
         let rect = Rect {
             x: info.x0,
             y: info.y0,
@@ -261,16 +214,11 @@ impl<'a> Sampler<'a> {
         {
             return Err(DecodeError::InconsistentPicture);
         }
-        if self.origins.is_empty() {
-            return if info.pred_mode == CuPredMode::Inter {
-                Err(DecodeError::InconsistentPicture)
-            } else {
-                Ok(())
-            };
-        }
-        self.record(rect);
         if info.pred_mode != CuPredMode::Inter {
             return Ok(());
+        }
+        if walker.slice_header().sh_slice_type == SliceType::I {
+            return Err(DecodeError::InconsistentPicture);
         }
         let inter = &info.inter;
         // With native independent references only the selected SbTMVP
@@ -289,32 +237,18 @@ impl<'a> Sampler<'a> {
                 if walker.sps().tool_flags.affine_enabled_flag {
                     self.projected_sbcol.record(walker.motion_field(), rect);
                 }
-                return self.reconstruct_samples(
-                    walker,
-                    info,
-                    levels,
-                    frame,
-                    rect,
-                    |component, dst| {
-                        let (sx, sy) = if component == 0 {
-                            (1, 1)
-                        } else {
-                            self.chroma.units()
-                        };
-                        for (block, mv) in grid.predictions(rect, [sx, sy]) {
-                            let lists = self.selected(refs, mv, filter)?;
-                            predict::write(
-                                &lists,
-                                mv.bcw_idx,
-                                block,
-                                component,
-                                self.weights,
-                                dst,
-                            )?;
-                        }
-                        Ok(())
-                    },
-                );
+                return self.reconstruct_samples(walker, leaf, frame, rect, |component, dst| {
+                    let (sx, sy) = if component == 0 {
+                        (1, 1)
+                    } else {
+                        self.chroma.units()
+                    };
+                    for (block, mv) in grid.predictions(rect, [sx, sy]) {
+                        let lists = self.selected(refs, mv, filter)?;
+                        predict::write(&lists, mv.bcw_idx, block, component, self.weights, dst)?;
+                    }
+                    Ok(())
+                });
             }
             Some(Expected::Translation(mv)) => Some(mv),
             None => None,
@@ -380,7 +314,7 @@ impl<'a> Sampler<'a> {
         {
             return Ok(());
         }
-        self.reconstruct_samples(walker, info, levels, frame, rect, |component, dst| {
+        self.reconstruct_samples(walker, leaf, frame, rect, |component, dst| {
             predict::write(&lists, mv.bcw_idx, rect, component, self.weights, dst)
         })
     }
@@ -388,8 +322,7 @@ impl<'a> Sampler<'a> {
     fn reconstruct_samples(
         &self,
         walker: &CtuWalker<'_, '_>,
-        info: &LeafCuInfo,
-        levels: &LeafCuResidual,
+        (cu, info, levels): (&CtuCu, &LeafCuInfo, &LeafCuResidual),
         frame: &mut PictureBuffer,
         rect: Rect,
         predict: impl Fn(u32, &mut PicturePlane) -> Result<()>,
@@ -399,62 +332,18 @@ impl<'a> Sampler<'a> {
                 "RPR transform partition or kernel",
             ));
         }
-        let (sw, sh) = self.chroma.units();
-        let residual = Residual {
-            walker,
-            info,
-            levels,
-            joint_sign: self.joint_sign,
-            chroma_qps: &self.chroma_qps,
-            scaling: self.scaling,
-        };
-        let planes = if self.chroma == VvcChromaFormat::Monochrome {
-            1
-        } else {
-            3
-        };
-        let units = residual.units(rect)?;
-        for c in 0..planes {
-            let (dst, luma) = match c {
-                0 => (&mut frame.luma, None),
-                1 => (&mut frame.cb, Some(&frame.luma)),
-                _ => (&mut frame.cr, Some(&frame.luma)),
-            };
-            predict(c, dst)?;
-            let chroma = luma.is_some();
-            let [sx, sy] = if chroma { [sw, sh] } else { [1; 2] };
-            let max = (1i64 << dst.bit_depth) - 1;
-            for unit in units.clone() {
-                let rect = unit.rect;
-                let (w, h) = ((rect.width / sx) as usize, (rect.height / sy) as usize);
-                let res = residual.plane(&unit, c, w, h)?;
-                if res.is_none() && (chroma || self.lmcs.is_none()) {
-                    continue;
-                }
-                let chroma_scale = if let Some(luma) = luma {
-                    self.chroma_scale(rect, luma, w * h)?
-                } else {
-                    None
-                };
-                for i in 0..h {
-                    let dst_row =
-                        ((rect.y / sy) as usize + i) * dst.stride + (rect.x / sx) as usize;
-                    for j in 0..w {
-                        let k = i * w + j;
-                        let p = dst.samples[dst_row + j];
-                        let r = res.as_ref().map_or(0, |v| i64::from(v[k]));
-                        let sample = if let Some((map, scale)) = chroma_scale {
-                            i64::from(map.scale_chroma_residual_sample(i64::from(p), r, scale))
-                        } else if let Some(mapping) = self.lmcs.as_ref().filter(|_| !chroma) {
-                            mapping.map.forward_map_luma_sample(p as u32) + r
-                        } else {
-                            i64::from(p) + r
-                        };
-                        dst.samples[dst_row + j] = sample.clamp(0, max) as u16;
-                    }
-                }
-            }
+        self.validate_residual(walker, rect, info, levels)?;
+
+        // §8.5.6.3 only changes the prediction. Fill every component
+        // before the walker's shared §§8.5.8 and 8.7 path applies LMCS,
+        // the selected scaling matrix and the cross-component ACT.
+        predict(0, &mut frame.luma)?;
+        if self.chroma != VvcChromaFormat::Monochrome {
+            predict(1, &mut frame.cb)?;
+            predict(2, &mut frame.cr)?;
         }
-        Ok(())
+        walker
+            .reconstruct_inter_from_prediction(cu, info, levels, frame)
+            .map_err(backend)
     }
 }

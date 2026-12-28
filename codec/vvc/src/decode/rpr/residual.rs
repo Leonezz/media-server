@@ -1,29 +1,12 @@
-//! H.266 §§8.7.1–4. The CTU walker exposes decoded levels and the
-//! effective QG delta. Its public transform functions operate on one TB.
-use super::{Capture, DecodeError, Rect, Result, backend};
+//! H.266 §§7.3.11.9, 8.5.9 and 8.8.3.6.4. Validate the parsed
+//! transform layout and use its coded blocks for deblocking.
+use super::{Capture, DecodeError, Rect, Result, VvcChromaFormat, backend};
 use oxideav_h266::{
     ctu::CtuWalker,
-    dequant::{
-        DequantParams, PredModeKind, dequantize_tb_flat, dequantize_tb_with_scaling_list,
-        expand_scaling_matrix, log2_matrix_size, scaling_matrix_id,
-    },
     leaf_cu::{LeafCuInfo, LeafCuResidual},
-    scaling_list::ScalingListData,
     sps::ChromaQpTable,
-    transform::{
-        CodedTransform, TrType, TuCResMode, derive_coded_c_idx, mts_idx_to_tr_types,
-        sbt_num_fourths_tb0, sbt_tr_types, scaling_and_transformation, transform_tree_tiles,
-    },
+    transform::{TuCResMode, derive_coded_c_idx, sbt_num_fourths_tb0, transform_tree_tiles},
 };
-
-pub(super) struct Residual<'a, 'b, 'c> {
-    pub walker: &'a CtuWalker<'b, 'c>,
-    pub info: &'a LeafCuInfo,
-    pub levels: &'a LeafCuResidual,
-    pub joint_sign: bool,
-    pub chroma_qps: &'a [Vec<i32>],
-    pub scaling: Option<&'a ScalingListData>,
-}
 
 /// A transform unit holds one or three transform blocks. Coordinates
 /// stay in luma samples until selecting an individual component.
@@ -31,7 +14,6 @@ pub(super) struct Residual<'a, 'b, 'c> {
 pub(in crate::decode) struct Unit<'a> {
     pub rect: Rect,
     pub(in crate::decode) coded: [bool; 3],
-    skip: [bool; 3],
     levels: [&'a [i32]; 3],
     pub(in crate::decode) mode: u8,
 }
@@ -42,7 +24,6 @@ impl Unit<'_> {
         let blank = Self {
             rect: self.rect,
             coded: [false; 3],
-            skip: [false; 3],
             levels: [&[]; 3],
             mode: 0,
         };
@@ -94,11 +75,6 @@ impl<'a> Unit<'a> {
                 info.tu_cb_coded_flag,
                 info.tu_cr_coded_flag,
             ],
-            skip: [
-                info.transform_skip_luma,
-                info.transform_skip_cb,
-                info.transform_skip_cr,
-            ],
             levels: [&levels.luma_levels, &levels.cb_levels, &levels.cr_levels],
             mode: info.tu_c_res_mode,
         };
@@ -135,11 +111,6 @@ impl<'a> Unit<'a> {
                 height: tu.h,
             },
             coded: [tu.tu_y_coded, tu.tu_cb_coded, tu.tu_cr_coded],
-            skip: [
-                tu.transform_skip_luma,
-                tu.transform_skip_cb,
-                tu.transform_skip_cr,
-            ],
             levels: [&tu.luma_levels, &tu.cb_levels, &tu.cr_levels],
             mode: tu.tu_c_res_mode,
         });
@@ -147,98 +118,51 @@ impl<'a> Unit<'a> {
     }
 }
 
-impl<'a> Residual<'a, '_, '_> {
-    pub(super) fn units(&self, rect: Rect) -> Result<impl Iterator<Item = Unit<'a>> + Clone> {
-        Unit::layout(rect, max_tb_size(self.walker), self.info, self.levels)
-    }
-
-    fn qp(&self, coded: u32, joint: bool) -> Result<i32> {
-        let sps = self.walker.sps();
-        let offset = 6 * sps.sps_bitdepth_minus8 as i32;
-        let (_, qp) = Capture::quantizers(self.walker, self.info)
-            .map_err(|_| DecodeError::InconsistentPicture)?;
-        if coded == 0 {
-            return Ok(offset + qp);
-        }
-        Ok(offset + chroma_qp(self.walker, self.info, self.chroma_qps, qp, coded, joint)?)
-    }
-
-    pub(super) fn plane(
-        &self,
-        unit: &Unit<'_>,
-        component: u32,
-        w: usize,
-        h: usize,
-    ) -> Result<Option<Vec<i32>>> {
-        let info = self.info;
-        let mode = if component == 0 {
-            TuCResMode::None
-        } else {
-            TuCResMode::from_raw(unit.mode).map_err(backend)?
-        };
-        let coded = derive_coded_c_idx(component, mode);
-        let levels = unit.levels[coded as usize];
-        let skip = unit.skip[coded as usize];
-        if !unit.coded[coded as usize] && levels.is_empty() && mode == TuCResMode::None {
-            return Ok(None);
-        }
-        if levels.len() != w * h {
-            return Err(DecodeError::InconsistentPicture);
-        }
-        let sps = self.walker.sps();
-        let params = DequantParams {
-            bit_depth: sps.bit_depth_y(),
-            log2_transform_range: self.walker.log2_transform_range(),
-            n_tb_w: w as u32,
-            n_tb_h: h as u32,
-            qp: self.qp(coded, mode == TuCResMode::CbCrCoded)?,
-            qp_prime_ts_min: 4 + 6 * sps.tool_flags.min_qp_prime_ts as i32,
-            dep_quant: self.walker.slice_header().sh_dep_quant_used_flag,
-            transform_skip: skip,
-            bdpcm: false,
-            bdpcm_dir: false,
-        };
-        let coeffs = dequantize(self.scaling, coded, levels, &params)?;
-        let transform = if skip {
-            CodedTransform::Skip
-        } else {
-            // §8.7.4.1, Tables 39–40. A resampled prediction changes
-            // neither the coded luma kernel pair nor chroma's DCT-II.
-            let (tr_type_hor, tr_type_ver) = if component == 0
-                && info.cu_sbt_flag
-                && sps.tool_flags.mts_enabled_flag
-                && w.max(h) <= 32
-            {
-                sbt_tr_types(info.cu_sbt_horizontal_flag, info.cu_sbt_pos_flag)
-            } else if component == 0 {
-                mts_idx_to_tr_types(info.mts_idx).ok_or(DecodeError::InconsistentPicture)?
-            } else {
-                (TrType::DctII, TrType::DctII)
-            };
-            CodedTransform::Transform {
-                non_zero_w: w.min(if tr_type_hor == TrType::DctII { 32 } else { 16 }),
-                non_zero_h: h.min(if tr_type_ver == TrType::DctII { 32 } else { 16 }),
-                tr_type_hor,
-                tr_type_ver,
-            }
-        };
-        let samples = scaling_and_transformation(
-            component,
-            mode,
-            self.joint_sign,
-            w,
-            h,
-            &coeffs,
-            transform,
-            params.bit_depth,
-            params.log2_transform_range,
-        )
-        .map_err(backend)?;
-        Ok(Some(samples))
-    }
-}
-
 impl super::Sampler<'_> {
+    // Keep these checks independent of both edge capture and map budgets.
+    // A missing coded TB must not silently become prediction-only output.
+    pub(super) fn validate_residual(
+        &self,
+        walker: &CtuWalker<'_, '_>,
+        rect: Rect,
+        info: &LeafCuInfo,
+        levels: &LeafCuResidual,
+    ) -> Result<()> {
+        let (_, qp) =
+            Capture::quantizers(walker, info).map_err(|_| DecodeError::InconsistentPicture)?;
+        self.deblock_qps(walker, info, levels, qp)?;
+        let (sw, sh) = self.chroma.units();
+        for unit in Unit::layout(rect, max_tb_size(walker), info, levels)? {
+            let area = unit.rect.width * unit.rect.height;
+            let valid = |idx: usize, n: u32| {
+                let values = unit.levels[idx];
+                if unit.coded[idx] {
+                    values.len() == n as usize
+                } else {
+                    values.is_empty()
+                }
+            };
+            if !valid(0, area) {
+                return Err(DecodeError::InconsistentPicture);
+            }
+            if self.chroma == VvcChromaFormat::Monochrome {
+                continue;
+            }
+            let mode = TuCResMode::from_raw(unit.mode).map_err(backend)?;
+            let samples = area / (sw * sh);
+            let ok = if mode == TuCResMode::None {
+                valid(1, samples) && valid(2, samples)
+            } else {
+                let idx = derive_coded_c_idx(1, mode) as usize;
+                unit.coded[idx] && valid(idx, samples)
+            };
+            if !ok {
+                return Err(DecodeError::InconsistentPicture);
+            }
+        }
+        Ok(())
+    }
+
     /// §8.8.3.6.4 consumes Qp′X minus QpBdOffset. The deblocking kernel
     /// accesses the third slot only for a joint CbCr TB in mode 2.
     pub(in crate::decode) fn deblock_qps(
@@ -309,69 +233,9 @@ fn chroma_qp(
     Ok((mapped + delta).clamp(-offset, 63))
 }
 
-/// §8.7.3, Table 38 and (1148)–(1150). These CUs are inter without
-/// ACT or LFNST. Joint chroma selects the coded plane's matrix for both
-/// output components. Transform skip always uses the flat factor.
-fn dequantize(
-    scaling: Option<&ScalingListData>,
-    coded: u32,
-    levels: &[i32],
-    params: &DequantParams,
-) -> Result<Vec<i32>> {
-    let Some(scaling) = scaling.filter(|_| !params.transform_skip) else {
-        return dequantize_tb_flat(levels, params).map_err(backend);
-    };
-    let (w, h) = (params.n_tb_w, params.n_tb_h);
-    let id = scaling_matrix_id(PredModeKind::InterOrIbc, coded, w, h)
-        .ok_or(DecodeError::InconsistentPicture)?;
-    let matrix = scaling
-        .scaling_matrix_rec
-        .get(id as usize)
-        .ok_or(DecodeError::InconsistentPicture)?;
-    const FIRST_DC_MATRIX: u32 = 14;
-    let dc = id
-        .checked_sub(FIRST_DC_MATRIX)
-        .map(|index| scaling.scaling_matrix_dc_rec[index as usize]);
-    let expanded =
-        expand_scaling_matrix(matrix, log2_matrix_size(id), w, h, dc).map_err(backend)?;
-    dequantize_tb_with_scaling_list(levels, &expanded, params).map_err(backend)
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[test]
-    fn explicit_scaling_selects_the_coded_plane_and_bypasses_transform_skip() {
-        let mut scaling = ScalingListData::flat16();
-        // Table 38. An inter 16x8 chroma block selects #18 (Cb) or
-        // #19 (Cr). At x=2,y=1 the expanded entry is (1,1).
-        scaling.scaling_matrix_rec[18][9] = 32;
-        scaling.scaling_matrix_dc_rec[4] = 8;
-        let levels = [2; 128];
-        let mut params = DequantParams::chroma_8bit(16, 8, 30);
-        let flat = dequantize(None, 1, &levels, &params).unwrap();
-        let cb = dequantize(Some(&scaling), 1, &levels, &params).unwrap();
-        assert!(cb[0] < flat[0]);
-        assert_eq!(cb[1], flat[1]);
-        assert!(cb[18] > flat[18]);
-        assert_eq!(cb[18], cb[19]);
-        assert_eq!(
-            dequantize(Some(&scaling), 2, &levels, &params).unwrap(),
-            flat
-        );
-
-        scaling.scaling_matrix_rec.truncate(18);
-        assert!(matches!(
-            dequantize(Some(&scaling), 1, &levels, &params),
-            Err(DecodeError::InconsistentPicture)
-        ));
-        params.transform_skip = true;
-        assert_eq!(
-            dequantize(Some(&scaling), 1, &levels, &params).unwrap(),
-            dequantize_tb_flat(&levels, &params).unwrap()
-        );
-    }
 
     #[test]
     fn sbt_splits_the_prediction_once_and_only_one_side_has_coefficients() {
@@ -384,7 +248,6 @@ mod tests {
         let source = Unit {
             rect,
             coded: [true; 3],
-            skip: [false; 3],
             levels: [&[7]; 3],
             mode: 2,
         };

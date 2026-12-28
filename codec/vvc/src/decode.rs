@@ -1044,7 +1044,7 @@ fn check_resampling<S>(
     let config = au.config();
     let seq = config.sequence();
     check_inter_traversal(au, "reference picture resampling", rows)?;
-    if seq.sps_ibc_enabled_flag || seq.sps_act_enabled_flag == Some(true) {
+    if seq.sps_ibc_enabled_flag {
         return Err(DecodeError::Unsupported("reference picture resampling"));
     }
     if config.picture().tile_count() == 1 {

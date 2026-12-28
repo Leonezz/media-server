@@ -197,3 +197,70 @@ fn wavefront_bdpcm_and_ibc_keep_act_local_to_each_cu() {
         "93e6fec0528f767a4c9423e74c2a6a94cf7f64edfe71f4aaa3affef0ac68964a",
     );
 }
+
+#[test]
+fn resampled_inter_uses_the_scaling_list_for_the_actual_cu_colour_space() {
+    // Each pair changes only the designated colour space. In the first
+    // pair the SPS permits ACT but every CU uses the original planes.
+    // The next pair also has ACT and non-ACT blocks in the same picture.
+    verify(
+        include_bytes!("../../vtm-act-rpr-matrix-zero.vvc"),
+        10,
+        &["0000", "0", "0000"],
+        "cc7f4dc2221618683aa1306658f1007ec3b091fb680adfa110dc97de63e883da",
+    );
+    verify(
+        include_bytes!("../../vtm-act-rpr-matrix-zero-designated.vvc"),
+        10,
+        &["0000", "0", "0000"],
+        "18c479b0ad5f3640dc1883d399d1694a5f3ae57e092c4af32416c280f62a2f05",
+    );
+    verify(
+        include_bytes!("../../vtm-act-rpr-matrix-active.vvc"),
+        10,
+        &["1111", "1", "1110"],
+        "8b91e6ed2251437de979e79d5280c9af893449b711f9df88c0fb15d723ff67ab",
+    );
+    verify(
+        include_bytes!("../../vtm-act-rpr-matrix-active-designated.vvc"),
+        10,
+        &["1111", "1", "1110"],
+        "277d8c5e92c64ea7399a56717140bc5ee90c4da2d92691b84e3e6c49999ed51d",
+    );
+}
+
+#[test]
+fn resampled_inter_applies_residual_tools_before_inverse_act() {
+    // 64x64 -> 32x32 -> 64x64. Exercise mixed full-size and scaled B
+    // references, SBT, joint CbCr, transform skip and SBT with LMCS.
+    verify(
+        include_bytes!("../../vtm-act-rpr-bi.vvc"),
+        10,
+        &["0000", "1", "1111"],
+        "c53761274c0f7a66c30514d50362048357e6e1120774f4855b33c7f00b6bfe5b",
+    );
+    verify(
+        include_bytes!("../../vtm-act-rpr-sbt.vvc"),
+        10,
+        &["0000", "1", "0000"],
+        "917c0cf9a88bfa2aa759a1a2484edbd2827a13e79f253c8d6cacc843cd303e02",
+    );
+    verify(
+        include_bytes!("../../vtm-act-rpr-joint.vvc"),
+        10,
+        &["0000", "1", "0000"],
+        "167705d759eb09ac708f1dccb3b8d5e51e18f43a701ae38925c117004611609c",
+    );
+    verify(
+        include_bytes!("../../vtm-act-rpr-ts-cg.vvc"),
+        10,
+        &["0000", "1", "1111"],
+        "05ecdedaf3512db5786b794454fb189f6f3c92e1577fe7d36cd6ff2c8d0c98bf",
+    );
+    verify(
+        include_bytes!("../../vtm-act-rpr-sbt-lmcs.vvc"),
+        10,
+        &["0000", "1", "0000"],
+        "b901db51e34f3a1bf7cab99224b54b4974ab7fb78b35337addcfc05c7fded7f3",
+    );
+}
