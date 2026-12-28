@@ -65,24 +65,28 @@ pub enum Operation {
         slot: u8,
         source_unit: SubUnitId,
     },
-    /// H.266 V4 §§8.5.6.3.2, 8.5.6.3.4. The signed delta and phase
-    /// use 1/16 luma or 1/32 chroma sample units. Chroma numerators
-    /// include the horizontal and vertical subsampling factors.
-    VvcSkip {
-        slice: usize,
-        list: usize,
-        slot: u8,
-        poc: i32,
-        delta: [i32; 2],
-        denominator: u8,
-        #[serde(skip_serializing_if = "Option::is_none")]
-        hpel_if_idx: Option<u8>,
-        phase: [u8; 2],
-        interpolated: i32,
-        fractional_bits: u32,
-        #[serde(skip_serializing_if = "Option::is_none")]
-        weight: Option<VvcWeight>,
-    },
+    VvcSkip(VvcPrediction),
+    VvcAmvpNoResidual(VvcPrediction),
+}
+
+/// H.266 V4 §§8.5.6.3.2, 8.5.6.3.4. The signed delta and phase
+/// use 1/16 luma or 1/32 chroma sample units. Chroma numerators
+/// include the horizontal and vertical subsampling factors.
+#[derive(Clone, Copy, Debug, Serialize)]
+pub struct VvcPrediction {
+    pub slice: usize,
+    pub list: usize,
+    pub slot: u8,
+    pub poc: i32,
+    pub delta: [i32; 2],
+    pub denominator: u8,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub hpel_if_idx: Option<u8>,
+    pub phase: [u8; 2],
+    pub interpolated: i32,
+    pub fractional_bits: u32,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub weight: Option<VvcWeight>,
 }
 
 #[derive(Clone, Debug, Serialize)]

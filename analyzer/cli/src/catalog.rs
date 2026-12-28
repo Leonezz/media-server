@@ -288,7 +288,8 @@ fn video_probes(_codec: &CodecKind, decode: Availability, candidates: bool) -> V
                         PlaneLayout::Yuv444
                     ]);
                     probes["trace_weighted_bit_depths"] = json!([8, 10, 12]);
-                    "vvc_unfiltered_uni_skip"
+                    probes["trace_modes"] = json!(["vvc_skip", "vvc_amvp_no_residual"]);
+                    "vvc_unfiltered_uni_prediction"
                 }
                 .into();
                 probes["max_trace_depth"] = analyzer_playback::dependencies::MAX_DEPTH.into();

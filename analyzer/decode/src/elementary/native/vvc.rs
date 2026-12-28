@@ -7,12 +7,12 @@ use analyzer_playback::{
     DecodeState, PlaneLayout,
     dependencies::{
         Link, Point, ReadRole, SampleRead,
-        native::{Operation, Request, Sample, Samples, VvcWeight},
+        native::{Operation, Request, Sample, Samples, VvcPrediction, VvcWeight},
     },
     model::PictureGeometry,
     reconstruction::Component,
 };
-use codec_vvc::decode::{Skip, SkipPlane};
+use codec_vvc::decode::{UniMode, UniPlane, UniPrediction};
 
 use super::{Picture, PictureTarget, Selection, failed, target, verify};
 use crate::elementary::vvc_blocks::Observation;
@@ -68,12 +68,12 @@ pub(super) fn samples(
     }
     let component = request.component;
     let plane = match (component, current.frame.layout()) {
-        (Component::Y, _) => SkipPlane::Luma,
+        (Component::Y, _) => UniPlane::Luma,
         (Component::Cb, PlaneLayout::Yuv420 | PlaneLayout::Yuv422 | PlaneLayout::Yuv444) => {
-            SkipPlane::Cb
+            UniPlane::Cb
         }
         (Component::Cr, PlaneLayout::Yuv420 | PlaneLayout::Yuv422 | PlaneLayout::Yuv444) => {
-            SkipPlane::Cr
+            UniPlane::Cr
         }
         _ => return Err(Link::Unverified),
     };
@@ -89,11 +89,11 @@ pub(super) fn samples(
     for (index, &at) in points.iter().enumerate() {
         if current.at(component, at).is_none() {
             result[index] = Err(Link::OutsideCrop);
-        } else if let Some((skip, unit, record)) = map.skip_at(plane, at) {
+        } else if let Some((prediction, unit, record)) = map.uni_at(plane, at) {
             groups
                 .entry(record)
                 .or_insert_with(Vec::new)
-                .push((index, skip, unit));
+                .push((index, prediction, unit));
         }
     }
     for (record, group) in groups {
@@ -111,11 +111,17 @@ pub(super) fn samples(
             }
             Ok((id, frame))
         });
-        for (index, skip, unit) in group {
+        for (index, prediction, unit) in group {
             result[index] = match &source {
-                Ok((id, source)) => {
-                    sample(&current, component, points[index], skip, unit, *id, source)
-                }
+                Ok((id, source)) => sample(
+                    &current,
+                    component,
+                    points[index],
+                    prediction,
+                    unit,
+                    *id,
+                    source,
+                ),
                 Err(reason) => Err(*reason),
             };
         }
@@ -127,24 +133,24 @@ fn sample(
     current: &Picture,
     component: Component,
     coded: Point,
-    skip: Skip,
+    prediction: UniPrediction,
     unit: SubUnitId,
     reference: PictureId,
     source: &Picture,
 ) -> Result<Sample, Link> {
     let value = current.at(component, coded).ok_or(Link::OutsideCrop)?;
-    if skip.bit_depth != current.frame.source_bit_depth() {
+    if prediction.bit_depth != current.frame.source_bit_depth() {
         return Err(Link::InputMismatch);
     }
     let mut reads = Vec::new();
-    let weight = skip.weight().map(|w| VvcWeight {
+    let weight = prediction.weight().map(|w| VvcWeight {
         signalled: w.signalled,
         log2_denom: w.log2_denom,
         weight: w.weight,
         offset: w.offset,
     });
     let mut failure = Link::InputMismatch;
-    let result = skip
+    let result = prediction
         .predict(|tap| {
             let Some(value) = source.at(component, tap.at) else {
                 failure = Link::OutsideCrop;
@@ -167,24 +173,32 @@ fn sample(
     if result.value != value {
         return Err(Link::InputMismatch);
     }
-    let operation = Operation::VvcSkip {
-        slice: skip.slice_index,
-        list: skip.list,
-        slot: skip.motion.ref_idx,
-        poc: skip.motion.reference.poc().ok_or(Link::MissingReference)?,
+    let inputs = VvcPrediction {
+        slice: prediction.slice_index,
+        list: prediction.list,
+        slot: prediction.motion.ref_idx,
+        poc: prediction
+            .motion
+            .reference
+            .poc()
+            .ok_or(Link::MissingReference)?,
         delta: result.delta,
         denominator: result.denominator,
-        hpel_if_idx: skip.hpel_if_idx,
+        hpel_if_idx: prediction.hpel_if_idx,
         phase: result.phase,
         interpolated: result.interpolated,
         fractional_bits: result.fractional_bits,
         weight,
     };
+    let operation = match prediction.mode {
+        UniMode::Skip => Operation::VvcSkip(inputs),
+        UniMode::Amvp => Operation::VvcAmvpNoResidual(inputs),
+    };
     Ok(Sample {
         unit,
         coded,
         value,
-        bit_depth: skip.bit_depth,
+        bit_depth: prediction.bit_depth,
         layout: current.frame.layout(),
         reference,
         operation,

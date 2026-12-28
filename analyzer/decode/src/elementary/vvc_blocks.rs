@@ -66,17 +66,17 @@ fn area(r: vvc::Rect) -> BlockRect {
 
 impl Observation {
     /// Bind to the same slice list and POC checked while capturing this CU.
-    pub(super) fn skip_at(
+    pub(super) fn uni_at(
         &self,
-        plane: vvc::SkipPlane,
+        plane: vvc::UniPlane,
         (x, y): (u32, u32),
-    ) -> Option<(vvc::Skip, analyzer_core::SubUnitId, FrameId)> {
-        let skip = self.map.skip_at(plane, x, y)?;
-        let slice = self.slices.get(skip.slice_index)?;
+    ) -> Option<(vvc::UniPrediction, analyzer_core::SubUnitId, FrameId)> {
+        let prediction = self.map.uni_at(plane, x, y)?;
+        let slice = self.slices.get(prediction.slice_index)?;
         let reference = slice
-            .source(skip.list, usize::from(skip.motion.ref_idx))?
+            .source(prediction.list, usize::from(prediction.motion.ref_idx))?
             .frame_id()?;
-        Some((skip, slice.sub_unit_id, reference))
+        Some((prediction, slice.sub_unit_id, reference))
     }
 
     fn bind(

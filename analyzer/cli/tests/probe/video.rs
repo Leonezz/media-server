@@ -542,7 +542,11 @@ fn local_block_maps_distinguish_direct_references_from_sample_dependencies() {
             assert_eq!(video["coordinate_space"], "visible_luma");
             assert_eq!(video["trace_model"], "av2_inactive_bru_copy");
         } else {
-            assert_eq!(video["trace_model"], "vvc_unfiltered_uni_skip");
+            assert_eq!(video["trace_model"], "vvc_unfiltered_uni_prediction");
+            assert_eq!(
+                video["trace_modes"],
+                json!(["vvc_skip", "vvc_amvp_no_residual"])
+            );
             assert_eq!(video["trace_weighted_bit_depths"], json!([8, 10, 12]));
             assert_eq!(
                 video["trace_chroma_layouts"],
@@ -850,6 +854,64 @@ fn vvc_skip_trace_uses_coded_chroma_positions_and_actual_filter_reads() {
         inferred["data"]["graph"]["nodes"][0]["operations"][0]["weight"],
         json!({"signalled":false,"log2_denom":6,"weight":64,"offset":0})
     );
+}
+
+#[cfg(feature = "deep-analysis")]
+#[test]
+fn vvc_amvp_requires_uncoded_syntax_even_when_one_value_matches() {
+    let file = "../../codec/vvc/tests/vtm-skip-420-wp.vvc";
+    for (c, first, internal, value) in [
+        ("y", 582, 9175, 610),
+        ("cb", 381, 5993, 444),
+        ("cr", 575, 9289, 488),
+    ] {
+        let result = report(&[
+            "video",
+            "trace",
+            file,
+            "--picture",
+            "2",
+            "--xy",
+            "40,32",
+            "--component",
+            c,
+            "--require-complete",
+        ]);
+        let node = &result["data"]["graph"]["nodes"][0];
+        let op = &node["operations"][0];
+        assert_eq!(op["operation"], "vvc_amvp_no_residual");
+        assert_eq!(op["list"], 1);
+        assert_eq!(op["poc"], 2);
+        assert_eq!(op["delta"], json!([-36, -8]));
+        assert_eq!(op["edges"][0]["value"], first);
+        assert_eq!(op["interpolated"], internal);
+        assert_eq!(node["value"], value);
+    }
+    let file = "../../codec/vvc/tests/vtm-skip-zero-wp.vvc";
+    let result = report(&skip_query(file, "8,0", "y"));
+    let op = &result["data"]["graph"]["nodes"][0]["operations"][0];
+    assert_eq!(op["operation"], "vvc_amvp_no_residual");
+    assert!(op.get("weight").is_none());
+    assert_eq!(op["interpolated"], 13408);
+    for (c, internal) in [("cb", 6621), ("cr", 9473)] {
+        let mut query = skip_query(file, "8,0", c).to_vec();
+        query.extend(["--depth", "3", "--require-complete"]);
+        let result = report(&query);
+        let nodes = result["data"]["graph"]["nodes"].as_array().unwrap();
+        assert_eq!(nodes.len(), 1);
+        let op = &nodes[0]["operations"][0];
+        assert_eq!(op["operation"], "vvc_amvp_no_residual");
+        assert_eq!(op["weight"]["weight"], 0);
+        assert_eq!(op["interpolated"], internal);
+        let reads = op["edges"].as_array().unwrap();
+        assert_eq!(reads.len(), 16);
+        assert!(reads.iter().all(|read| read["link"] == "loaded_only"));
+    }
+    // RootCbf=1. The Y prediction and output both equal 85 here.
+    let file = "../../codec/vvc/tests/vtm-skip-422-wp.vvc";
+    for c in ["y", "cb", "cr"] {
+        probe(&skip_query(file, "94,4", c), 4);
+    }
 }
 
 #[cfg(feature = "deep-analysis")]

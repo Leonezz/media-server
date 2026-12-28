@@ -13,7 +13,7 @@ use oxideav_h266::{
 
 use super::{
     BlockMap, BlockMapError, Builder, CELL, CodingUnit, InterMotion, Mode, Rect, Result,
-    SkipFormat, Translation,
+    Translation, UniFormat,
     edges::{SubblockEdges, TileEdges},
 };
 use crate::{
@@ -300,10 +300,10 @@ impl Capture {
                 {
                     // Use the active SPS. The backend also gives its
                     // monochrome placeholder planes a 2x2 footprint.
-                    builder.skip_format =
+                    builder.uni_format =
                         u8::try_from(walker.sps().bit_depth_y())
                             .ok()
-                            .map(|depth| SkipFormat {
+                            .map(|depth| UniFormat {
                                 depth,
                                 chroma: config.sequence().prefix.sps_chroma_format_idc,
                             });
@@ -490,13 +490,17 @@ impl Capture {
                         } else if unit.ctu_address != ctu.ctu_addr_rs {
                             return Err(BlockMapError::Inconsistent);
                         }
-                        unit.skip_planes = builder.eligible_planes(
-                            &unit,
-                            references,
-                            weights,
-                            info.tree == TreeType::SingleTree,
-                            walker.motion_field(),
-                        )?;
+                        if builder.uni_format.is_some()
+                            && (unit.skip || uncoded_amvp(info, residual))
+                        {
+                            unit.uni_planes = builder.eligible_planes(
+                                &unit,
+                                references,
+                                weights,
+                                info.tree == TreeType::SingleTree,
+                                walker.motion_field(),
+                            )?;
+                        }
                         builder.record(unit, walker.motion_field(), references)
                     });
                     if let Err(error) = recorded {
@@ -726,6 +730,37 @@ fn has_inter_mts_idx(info: &LeafCuInfo, levels: &[i32]) -> std::result::Result<b
     Ok(ac)
 }
 
+// H.266 V4 §§7.3.11.5, 7.3.11.10 and 7.4.12.10. For non-merge
+// inter, the walker reads cu_coded_flag. If set, an oversized CU
+// records every TU, SBT sets its own flag, and a single ordinary TU
+// must have a chroma CBF or an inferred luma CBF. Empty coefficient
+// arrays alone cannot prove absence of the transform tree.
+fn uncoded_amvp(info: &LeafCuInfo, residual: &LeafCuResidual) -> bool {
+    info.pred_mode == CuPredMode::Inter
+        && info.tree == TreeType::SingleTree
+        && !info.inter.cu_skip_flag
+        && !info.inter.general_merge_flag
+        && !info.inter.non_merge.inter_affine_flag
+        && info.isp_split == IspSplitType::NoSplit
+        && !info.cu_sbt_flag
+        && !info.tu_y_coded_flag
+        && !info.tu_cb_coded_flag
+        && !info.tu_cr_coded_flag
+        && !info.tu_joint_cbcr_residual_flag
+        && info.tu_c_res_mode == 0
+        && !info.transform_skip_luma
+        && !info.transform_skip_cb
+        && !info.transform_skip_cr
+        && info.lfnst_idx == 0
+        && info.mts_idx == 0
+        && residual.inter_tus.is_empty()
+        && residual.luma_subparts.is_empty()
+        && residual.luma_levels.is_empty()
+        && residual.cb_levels.is_empty()
+        && residual.cr_levels.is_empty()
+        && residual.palette.is_none()
+}
+
 fn leaf<R: Copy>(
     walker: &CtuWalker<'_, '_>,
     ctu_cu: &CtuCu,
@@ -772,7 +807,7 @@ fn leaf<R: Copy>(
         mtt_depth: u8::try_from(cu.mtt_depth).map_err(|_| BlockMapError::Inconsistent)?,
         motion,
         hpel_if_idx,
-        skip_planes: super::skip::Eligible::None,
+        uni_planes: super::uni::Eligible::None,
     })
 }
 
@@ -921,6 +956,54 @@ mod tests {
             suspect_chroma_edge(&field, 32, 32, (2, 2)),
             Err(DecodeError::InconsistentPicture)
         ));
+    }
+
+    #[test]
+    fn amvp_requires_absence_of_the_whole_transform_tree() {
+        let info = LeafCuInfo {
+            pred_mode: CuPredMode::Inter,
+            cb_width: 16,
+            cb_height: 16,
+            ..Default::default()
+        };
+        let empty = LeafCuResidual::default();
+        assert!(uncoded_amvp(&info, &empty));
+        for coded in [
+            LeafCuInfo {
+                tu_y_coded_flag: true,
+                ..info
+            },
+            LeafCuInfo {
+                tu_cb_coded_flag: true,
+                ..info
+            },
+            LeafCuInfo {
+                tu_cr_coded_flag: true,
+                ..info
+            },
+            LeafCuInfo {
+                tu_joint_cbcr_residual_flag: true,
+                ..info
+            },
+            LeafCuInfo {
+                cu_sbt_flag: true,
+                ..info
+            },
+            LeafCuInfo {
+                tree: TreeType::DualTreeLuma,
+                ..info
+            },
+        ] {
+            assert!(!uncoded_amvp(&coded, &empty));
+        }
+        // Multi-TB syntax can leave all CU-level CBFs false, and
+        // an array of zeroes is still a present transform payload.
+        let mut residual = LeafCuResidual::default();
+        residual.inter_tus.push(Default::default());
+        assert!(!uncoded_amvp(&info, &residual));
+        residual.inter_tus.clear();
+        residual.luma_levels.resize(256, 0);
+        assert!(!uncoded_amvp(&info, &residual));
     }
 
     #[test]

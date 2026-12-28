@@ -7,10 +7,10 @@ use crate::{VvcChromaFormat, output::VvcReferenceSource};
 
 mod capture;
 mod edges;
-mod skip;
 mod subblocks;
+mod uni;
 pub(super) use capture::Capture;
-pub use skip::{Skip, SkipPlane, SkipPrediction, SkipTap, SkipWeight};
+pub use uni::{UniMode, UniPlane, UniPrediction, UniSample, UniTap, UniWeight};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, thiserror::Error)]
 pub enum BlockMapError {
@@ -89,7 +89,7 @@ pub struct CodingUnit {
     pub hpel_if_idx: Option<u8>,
     // The selected slot, its weight table and picture filters were
     // checked while the slice's actual prediction inputs were available.
-    skip_planes: skip::Eligible,
+    uni_planes: uni::Eligible,
 }
 
 /// The visible image starts at (crop.x, crop.y) in the coded picture.
@@ -100,12 +100,12 @@ pub struct BlockMap {
     pub coded_height: u32,
     pub ctu_size: u32,
     pub crop: Rect,
-    skip_format: Option<SkipFormat>,
+    uni_format: Option<UniFormat>,
     index: Arc<Index>,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
-struct SkipFormat {
+struct UniFormat {
     depth: u8,
     chroma: VvcChromaFormat,
 }
@@ -134,7 +134,7 @@ struct Index {
     addresses: Vec<u32>,
     units: Vec<CodingUnit>,
     fields: Vec<SpatialField>,
-    weights: Vec<skip::WeightSlot>,
+    weights: Vec<uni::WeightSlot>,
 }
 
 #[derive(PartialEq, Eq)]
@@ -185,7 +185,7 @@ impl Index {
     fn retained_bytes(&self) -> usize {
         index_bytes(self.addresses.capacity(), self.units.capacity())
             + self.fields.capacity() * size_of::<SpatialField>()
-            + self.weights.capacity() * size_of::<skip::WeightSlot>()
+            + self.weights.capacity() * size_of::<uni::WeightSlot>()
     }
 }
 
@@ -201,7 +201,7 @@ fn index_bytes(cells: usize, units: usize) -> usize {
 struct Builder {
     index: Index,
     /// A necessary picture-level condition. Each PU must also qualify.
-    skip_format: Option<SkipFormat>,
+    uni_format: Option<UniFormat>,
     width: u32,
     height: u32,
     ctu: u32,
@@ -265,7 +265,7 @@ impl Builder {
                 fields: Vec::new(),
                 weights: Vec::new(),
             },
-            skip_format: None,
+            uni_format: None,
             width,
             height,
             ctu,
@@ -326,7 +326,7 @@ impl Builder {
             coded_height: self.height,
             ctu_size: self.ctu,
             crop: self.crop,
-            skip_format: self.skip_format,
+            uni_format: self.uni_format,
             index: Arc::new(self.index),
         })
     }
@@ -363,7 +363,7 @@ mod tests {
             mtt_depth: 0,
             motion: InterMotion::NotInter,
             hpel_if_idx: None,
-            skip_planes: skip::Eligible::None,
+            uni_planes: uni::Eligible::None,
         }
     }
 
@@ -520,7 +520,7 @@ mod tests {
         ];
         let record = |budget, depth, bcw_idx| -> Result<BlockMap> {
             let mut builder = Builder::new(64, 8, 64, CROP, budget)?;
-            builder.skip_format = Some(SkipFormat {
+            builder.uni_format = Some(UniFormat {
                 depth,
                 chroma: VvcChromaFormat::Yuv444,
             });
@@ -548,7 +548,7 @@ mod tests {
                     hpel_if_idx: Some(0),
                     ..unit(x)
                 };
-                cu.skip_planes = builder.eligible_planes(
+                cu.uni_planes = builder.eligible_planes(
                     &cu,
                     &refs,
                     Some(&weights[slice_index]),
@@ -560,7 +560,7 @@ mod tests {
             builder.finish()
         };
         let base = index_bytes(32, slots.len());
-        let budget = base + 4 * size_of::<skip::WeightSlot>();
+        let budget = base + 4 * size_of::<uni::WeightSlot>();
         let map = record(budget, 10, 0).unwrap();
         assert_eq!(map.retained_bytes(), budget);
         assert_eq!(map.index.weights.len(), 4);
@@ -570,11 +570,11 @@ mod tests {
         );
         for (i, offset) in [3, 2, 1, 2, 1, 3, 4, 4].into_iter().enumerate() {
             for (plane, denom, factor) in [
-                (SkipPlane::Luma, 2, 1),
-                (SkipPlane::Cb, 3, -1),
-                (SkipPlane::Cr, 3, 2),
+                (UniPlane::Luma, 2, 1),
+                (UniPlane::Cb, 3, -1),
+                (UniPlane::Cr, 3, 2),
             ] {
-                let op = map.skip_at(plane, 8 * i as u32, 0).unwrap();
+                let op = map.uni_at(plane, 8 * i as u32, 0).unwrap();
                 let weight = op.weight().unwrap();
                 assert_eq!(weight.log2_denom, denom);
                 assert_eq!(weight.offset, factor * offset * 4);
@@ -586,8 +586,8 @@ mod tests {
         }
         for map in [record(base, 16, 0).unwrap(), record(base, 10, 1).unwrap()] {
             assert!(map.index.weights.is_empty());
-            assert!(map.skip_at(SkipPlane::Luma, 0, 0).is_none());
-            assert!(map.skip_at(SkipPlane::Cr, 0, 0).is_none());
+            assert!(map.uni_at(UniPlane::Luma, 0, 0).is_none());
+            assert!(map.uni_at(UniPlane::Cr, 0, 0).is_none());
         }
     }
 

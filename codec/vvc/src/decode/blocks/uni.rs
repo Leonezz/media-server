@@ -1,5 +1,5 @@
 //! H.266 V4 §§8.5.2.13, 8.5.6.3.2, 8.5.6.3.4 and 8.5.6.6, Tables 27, 33.
-//! A verified skip CU has no residual. A single translational list excludes
+//! A verified CU has no coded residual. A single translational list excludes
 //! DMVR, BDOF and PROF. The picture admission proof excludes in-loop filters.
 use super::{
     BlockMap, Builder, CodingUnit, InterMotion, Mode, Result, Translation, VvcReferenceSource,
@@ -18,7 +18,15 @@ pub(super) enum Eligible {
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum SkipPlane {
+pub enum UniMode {
+    /// cu_skip_flag is set, so cu_coded_flag is inferred to be zero.
+    Skip,
+    /// Non-merge AMVP with a proved zero cu_coded_flag.
+    Amvp,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum UniPlane {
     Luma,
     Cb,
     Cr,
@@ -26,7 +34,7 @@ pub enum SkipPlane {
 
 /// Effective parameters used by §8.5.6.6.3 for this component.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct SkipWeight {
+pub struct UniWeight {
     /// A luma-only flag also routes chroma through explicit composition
     /// with its inferred identity parameters.
     pub signalled: bool,
@@ -41,25 +49,26 @@ pub struct SkipWeight {
 #[derive(PartialEq, Eq)]
 pub(super) struct WeightSlot {
     key: (usize, usize, u8),
-    planes: [SkipWeight; 3],
+    planes: [UniWeight; 3],
 }
 
 #[derive(Clone, Copy, Debug)]
-pub struct Skip {
+pub struct UniPrediction {
+    pub mode: UniMode,
     pub slice_index: usize,
     pub list: usize,
     pub motion: Translation,
     pub bit_depth: u8,
     /// Only luma has an alternative half-sample interpolation filter.
     pub hpel_if_idx: Option<u8>,
-    weight: Option<SkipWeight>,
+    weight: Option<UniWeight>,
     motion_scale: [i32; 2],
     point: [u32; 2],
     size: [u32; 2],
 }
 
 #[derive(Clone, Copy, Debug)]
-pub struct SkipTap {
+pub struct UniTap {
     /// Requested component coordinates before picture-edge extension.
     pub requested: (i32, i32),
     pub at: (u32, u32),
@@ -68,9 +77,9 @@ pub struct SkipTap {
 }
 
 #[derive(Clone, Copy, Debug)]
-pub struct SkipPrediction {
+pub struct UniSample {
     /// Signed displacement in the requested component's sample grid.
-    /// The original spatial MV remains in 1/16 luma units on [Skip].
+    /// The original spatial MV remains in 1/16 luma units on [UniPrediction].
     pub delta: [i32; 2],
     /// Motion and phase precision in the requested component's sample grid.
     pub denominator: u8,
@@ -81,16 +90,19 @@ pub struct SkipPrediction {
 }
 
 impl CodingUnit {
-    fn skip_motion(&self) -> Option<(usize, Translation)> {
-        if self.mode != Mode::Inter || !self.skip || !self.merge {
-            return None;
-        }
+    fn uni_motion(&self) -> Option<(UniMode, usize, Translation)> {
+        let mode = match (self.mode, self.skip, self.merge) {
+            (Mode::Inter, true, true) => UniMode::Skip,
+            (Mode::Inter, false, false) => UniMode::Amvp,
+            _ => return None,
+        };
         let (list, motion) = match self.motion {
             InterMotion::Translational([Some(mv), None]) => (0, mv),
             InterMotion::Translational([None, Some(mv)]) => (1, mv),
             _ => return None,
         };
-        matches!(motion.reference, VvcReferenceSource::Picture { .. }).then_some((list, motion))
+        matches!(motion.reference, VvcReferenceSource::Picture { .. })
+            .then_some((mode, list, motion))
     }
 }
 
@@ -103,10 +115,10 @@ impl Builder {
         single_tree: bool,
         field: &MotionField,
     ) -> Result<Eligible> {
-        let Some(format) = self.skip_format else {
+        let Some(format) = self.uni_format else {
             return Ok(Eligible::None);
         };
-        let Some((list, mv)) = unit.skip_motion() else {
+        let Some((_, list, mv)) = unit.uni_motion() else {
             return Ok(Eligible::None);
         };
         // §§7.4.9, 8.5.6.3 and 8.5.6.6.1. A shifted window can have
@@ -148,7 +160,7 @@ impl Builder {
                         (entry.chroma_flag, weights.chroma_log2_denom)
                     };
                     let params = weights.params(list, idx, c as u32, u32::from(format.depth));
-                    SkipWeight {
+                    UniWeight {
                         signalled,
                         log2_denom,
                         weight: params.weight,
@@ -170,25 +182,23 @@ impl BlockMap {
     /// Query coded component coordinates. Only a physical, single-list,
     /// same-resolution prediction with a proved path to the final
     /// component sample is eligible. Explicit WP requires 8, 10 or 12 bits.
-    pub fn skip_at(&self, plane: SkipPlane, x: u32, y: u32) -> Option<Skip> {
-        let format = self.skip_format?;
+    pub fn uni_at(&self, plane: UniPlane, x: u32, y: u32) -> Option<UniPrediction> {
+        let format = self.uni_format?;
         let (sw, sh) = match plane {
-            SkipPlane::Luma => (1, 1),
+            UniPlane::Luma => (1, 1),
             _ if format.chroma == VvcChromaFormat::Monochrome => return None,
-            SkipPlane::Cb | SkipPlane::Cr => format.chroma.units(),
+            UniPlane::Cb | UniPlane::Cr => format.chroma.units(),
         };
         let unit = self.at(x.checked_mul(sw)?, y.checked_mul(sh)?)?;
         let hpel = unit.hpel_if_idx.filter(|&index| index <= 1)?;
         // (606)–(607). Convert 1/16 luma MV numerators to 1/32 chroma
         // per axis, before splitting the signed integer and fractional parts.
-        let (hpel_if_idx, motion_scale) = match (plane, unit.skip_planes) {
-            (SkipPlane::Luma, Eligible::Luma | Eligible::All) => (Some(hpel), [1, 1]),
-            (SkipPlane::Cb | SkipPlane::Cr, Eligible::All) => {
-                (None, [2 / sw as i32, 2 / sh as i32])
-            }
+        let (hpel_if_idx, motion_scale) = match (plane, unit.uni_planes) {
+            (UniPlane::Luma, Eligible::Luma | Eligible::All) => (Some(hpel), [1, 1]),
+            (UniPlane::Cb | UniPlane::Cr, Eligible::All) => (None, [2 / sw as i32, 2 / sh as i32]),
             _ => return None,
         };
-        let (list, motion) = unit.skip_motion()?;
+        let (mode, list, motion) = unit.uni_motion()?;
         let key = (unit.slice_index, list, motion.ref_idx);
         let weight = self
             .index
@@ -196,8 +206,9 @@ impl BlockMap {
             .binary_search_by_key(&key, |s| s.key)
             .ok()
             .map(|i| self.index.weights[i].planes[plane as usize])
-            .filter(|w| plane != SkipPlane::Luma || w.signalled);
-        Some(Skip {
+            .filter(|w| plane != UniPlane::Luma || w.signalled);
+        Some(UniPrediction {
+            mode,
             slice_index: unit.slice_index,
             list,
             motion,
@@ -211,16 +222,16 @@ impl BlockMap {
     }
 }
 
-impl Skip {
+impl UniPrediction {
     /// Present only when the decoder used explicit composition.
-    pub fn weight(&self) -> Option<SkipWeight> {
+    pub fn weight(&self) -> Option<UniWeight> {
         self.weight
     }
 
     /// Supply final DPB samples in coded component coordinates. Identity axes
     /// load one position, fractional axes all eight (Y) or four (Cb, Cr).
     /// A missing read rejects the whole operation, including edge taps.
-    pub fn predict(&self, read: impl FnMut(SkipTap) -> Option<u16>) -> Option<SkipPrediction> {
+    pub fn predict(&self, read: impl FnMut(UniTap) -> Option<u16>) -> Option<UniSample> {
         match self.hpel_if_idx {
             Some(index) => self.filter(16, |p| rpr::luma_filter(p, index == 1), read),
             None => self.filter(32, rpr::chroma_filter, read),
@@ -231,8 +242,8 @@ impl Skip {
         &self,
         denominator: u8,
         coefficients: impl Fn(usize) -> &'static [i16; N],
-        mut read: impl FnMut(SkipTap) -> Option<u16>,
-    ) -> Option<SkipPrediction> {
+        mut read: impl FnMut(UniTap) -> Option<u16>,
+    ) -> Option<UniSample> {
         if !(8..=16).contains(&self.bit_depth) {
             return None;
         }
@@ -266,7 +277,7 @@ impl Skip {
             let (ry, y) = position(1, j);
             for i in range(0) {
                 let (rx, x) = position(0, i);
-                let sample = read(SkipTap {
+                let sample = read(UniTap {
                     requested: (rx, ry),
                     at: (x, y),
                     weights: [cx[i], cy[j]],
@@ -303,7 +314,7 @@ impl Skip {
         } else {
             rpr::uni_sample(interpolated, depth)
         };
-        Some(SkipPrediction {
+        Some(UniSample {
             delta: mv,
             denominator,
             phase,
@@ -344,7 +355,8 @@ mod tests {
                         (None, [1, 2]),
                         (None, [2, 2]),
                     ] {
-                        let op = Skip {
+                        let op = UniPrediction {
+                            mode: UniMode::Skip,
                             slice_index: 0,
                             list: 1,
                             motion: Translation {
