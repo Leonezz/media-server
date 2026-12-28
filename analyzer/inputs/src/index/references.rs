@@ -473,6 +473,9 @@ pub(super) fn selected_hevc<'a>(
 }
 
 pub trait DecoderParameters {
+    /// Parameter snapshot at the first indexed slice, before later NALs in
+    /// the picture. This may change independently of the sample description.
+    fn parameter_revision(&self, id: FrameId) -> Option<crate::ParameterRevision>;
     /// Resolve at the start of this NAL. An in-band update only affects
     /// subsequent units, even when several updates occupy the same record.
     fn avc_parameter_sets(&self, unit: SubUnitId) -> Option<&codec_h264::slice::AvcParameterSets>;
@@ -489,6 +492,14 @@ pub trait DecoderParameters {
 }
 
 impl DecoderParameters for AnalysisSession {
+    fn parameter_revision(&self, id: FrameId) -> Option<crate::ParameterRevision> {
+        let first = self.picture_references(id)?.slices.first()?.sub_unit_id;
+        let unit = self.sub_unit(first)?;
+        let (revision, sets) =
+            self.parameter_snapshot(Some(unit.frame_id), unit.byte_range.start)?;
+        (!matches!(sets, VideoParameters::Missing)).then_some(revision)
+    }
+
     fn avc_parameter_sets(&self, id: SubUnitId) -> Option<&codec_h264::slice::AvcParameterSets> {
         let unit = self.sub_unit(id)?;
         if !matches!(

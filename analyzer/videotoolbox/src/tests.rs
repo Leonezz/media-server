@@ -234,3 +234,118 @@ fn hardware_prores_keeps_independent_alpha_on_seek_and_resize() {
         }
     }
 }
+
+#[test]
+#[ignore = "requires Metal, hardware AVC and hardware HEVC Main 10"]
+fn in_band_changes_reopen_at_the_active_pps_and_seek_to_exact_surfaces() {
+    use analyzer_playback::display::DisplayBackend;
+    let mut renderer = super::Renderer::default();
+    for bytes in [
+        include_bytes!("../../display-source/tests/support/avc3-changes.mp4").as_slice(),
+        include_bytes!("../../display-source/tests/support/hev1-changes.mp4").as_slice(),
+    ] {
+        let session = Inputs::from_bytes("changes.mp4", bytes.into(), None).unwrap();
+        let ids: Vec<_> = session
+            .frames
+            .iter()
+            .filter(|f| matches!(f.kind, FrameKind::VideoKey | FrameKind::VideoDelta))
+            .map(|f| f.id)
+            .collect();
+        assert_eq!(ids.len(), 6);
+        for limit in [256, 48] {
+            let bounds = DisplayBounds::new(limit, limit);
+            let mut pictures = Vec::new();
+            for (index, &id) in ids.iter().enumerate() {
+                let (w, h, pixels) = renderer
+                    .render(&session, id, bounds, &mut || false)
+                    .expect("confirmed hardware surface")
+                    .into_bgra();
+                if limit == 256 {
+                    assert_eq!((w, h), if index < 4 { (96, 64) } else { (128, 80) });
+                }
+                // RGB source sequence is red, blue, green. Verify a visible
+                // colour change even when only the PPS has changed.
+                let channel = [2, 0, 1][index / 2];
+                assert!(pixels.as_chunks::<4>().0.iter().all(|p| {
+                    p[3] == 255 && p[channel] > 90 && (0..3).all(|c| c == channel || p[c] < 40)
+                }));
+                pictures.push((w, h, pixels));
+            }
+            // Cancel after the first sample has already been submitted.
+            // Its partial decode state must never become a resume point.
+            let request = Request::for_active_parameters(&session, ids[3]).unwrap();
+            let plan = request.plan(None, &mut || false).unwrap();
+            assert_eq!(plan.samples.len(), 2);
+            let mut checks = 0;
+            let result = renderer.replay(
+                &request,
+                plan,
+                bounds,
+                super::Instant::now() + super::REPLAY_TIMEOUT,
+                &mut || {
+                    checks += 1;
+                    checks == 2
+                },
+            );
+            assert!(matches!(result, Err(super::Failure::Cancelled)));
+            assert!(renderer.active.is_none());
+            for index in [3, 0, 5, 2, 1, 4] {
+                let id = ids[index];
+                assert!(
+                    renderer
+                        .render(&session, id, bounds, &mut || true)
+                        .is_none()
+                );
+                let actual = renderer
+                    .render(&session, id, bounds, &mut || false)
+                    .expect("hardware seek")
+                    .into_bgra();
+                assert_eq!(actual, pictures[index]);
+            }
+        }
+    }
+}
+
+#[test]
+#[ignore = "requires Metal and hardware AVC High 4:4:4 Predictive"]
+fn metal_preserves_full_range_gbr_on_seek_and_resize() {
+    // Four libx264rgb frames, eight swatches, one column of swatches
+    // rotated per picture. FFmpeg rgb24 and native decode agree exactly.
+    const RGB: [[u8; 3]; 8] = [
+        [0, 0, 0],
+        [255, 255, 255],
+        [255, 0, 0],
+        [0, 255, 0],
+        [0, 0, 255],
+        [127, 127, 127],
+        [1, 254, 3],
+        [233, 17, 98],
+    ];
+    let bytes = include_bytes!("../../display-source/tests/support/avc-gbr.mp4").as_slice();
+    let session = Inputs::from_bytes("gbr.mp4", bytes.into(), None).unwrap();
+    let ids: Vec<_> = session
+        .frames
+        .iter()
+        .filter(|f| matches!(f.kind, FrameKind::VideoKey | FrameKind::VideoDelta))
+        .map(|f| f.id)
+        .collect();
+    assert_eq!(ids.len(), 4);
+    let mut cursor = Playback::default().with_display(create).display();
+    for limit in [256, 113, 32] {
+        let bounds = DisplayBounds::new(limit, limit);
+        for i in [0, 1, 2, 3, 1, 3, 0] {
+            let (w, h, bgra) = cursor
+                .render(&session, ids[i], bounds, || false)
+                .expect("hardware display")
+                .into_bgra();
+            assert_eq!((w, h), (limit, limit.div_ceil(2)));
+            for (index, pixel) in bgra.as_chunks::<4>().0.iter().enumerate() {
+                let x = index % w as usize;
+                let column = (2 * x + 1) * RGB.len() / (2 * w as usize);
+                let [r, g, b] = RGB[(column + i) % RGB.len()];
+                assert_eq!(*pixel, [b, g, r, 255], "frame {i}, pixel {index}");
+            }
+        }
+        assert!(cursor.render(&session, ids[1], bounds, || true).is_none());
+    }
+}

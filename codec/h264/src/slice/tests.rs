@@ -387,6 +387,10 @@ fn decoder_configuration_replays_every_parameter_set_in_dependency_order() {
         expected.extend_from_slice(nal);
     }
     assert_eq!(sets.annex_b(), expected);
+    let selected = sets.decoder_nalus(9).unwrap();
+    assert_eq!(selected[0].encode_to_bytes().unwrap(), another_sps);
+    assert_eq!(selected[1].encode_to_bytes().unwrap(), another_pps);
+    assert!(sets.decoder_nalus(8).is_none());
 }
 
 #[test]
