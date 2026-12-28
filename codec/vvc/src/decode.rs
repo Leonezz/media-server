@@ -452,12 +452,8 @@ fn intra_row_sequence(config: &VvcConfig) -> bool {
         && !chroma_bdpcm(config)
 }
 
-fn row_controls_supported<S>(
-    au: &CodedPicture<'_, S>,
-    slice: &crate::access::VvcSliceHeader,
-) -> bool {
-    !au.config().picture().pps_cu_qp_delta_enabled_flag
-        && slice.controls.sh_cu_chroma_qp_offset_enabled_flag != Some(true)
+fn row_controls_supported(slice: &crate::access::VvcSliceHeader) -> bool {
+    slice.controls.sh_cu_chroma_qp_offset_enabled_flag != Some(true)
 }
 
 fn inter_row_tools(config: &VvcConfig) -> bool {
@@ -482,7 +478,7 @@ fn use_subset_reader<S>(au: &CodedPicture<'_, S>) -> bool {
     let config = au.config();
     row_layout_supported(config)
         && inter_row_tools(config)
-        && row_controls_supported(au, slice)
+        && row_controls_supported(slice)
         && multirow_syntax(au, slice)
 }
 
@@ -501,7 +497,7 @@ fn native_filter_rows<S>(au: &CodedPicture<'_, S>) -> bool {
         .is_some_and(|f| f.sps_entropy_coding_sync_enabled_flag);
     config.picture().tile_count() == 1
         && intra_row_sequence(config)
-        && row_controls_supported(au, slice)
+        && row_controls_supported(slice)
         && (intra || (!wpp && inter_row_tools(config) && walker_sequence(config).is_ok()))
         && (slice_alf(au, slice) || multirow_syntax(au, slice))
 }

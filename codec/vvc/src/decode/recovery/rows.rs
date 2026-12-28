@@ -5,6 +5,7 @@
 //! Both use the same public leaf reader as ordinary reconstruction.
 
 mod dual;
+mod qp;
 
 use dual::{Cclm, Chroma};
 use oxideav_h266::{
@@ -33,6 +34,8 @@ struct Cell {
     depth: u32,
     skip: bool,
     mode: IntraNeighbour,
+    // Effective QpY − SliceQpY. Both are in −48..=63.
+    qp_delta: i8,
 }
 
 struct Neighbours {
@@ -85,6 +88,7 @@ impl Neighbours {
             height: cu.h,
             depth: cu.cqt_depth,
             skip: info.inter.cu_skip_flag,
+            qp_delta: info.cu_qp_delta_val as i8,
             mode: IntraNeighbour {
                 intra_pred_mode_y: info.intra_pred_mode_y,
                 mip: info.intra_mip_flag,
@@ -148,6 +152,7 @@ pub(super) struct Reader<'a, 's> {
     splits: SplitConstraints,
     neighbours: Neighbours,
     tools: CuToolFlags,
+    qp: Option<qp::Groups>,
     chroma: Option<Chroma>,
 }
 
@@ -157,6 +162,7 @@ impl<'a, 's> Reader<'a, 's> {
         layout: CtuLayout,
         data: &'s mut Subsets<'a>,
         alf: Option<AlfSyntaxConfig>,
+        qp_subdiv: Option<u32>,
     ) -> Result<Self> {
         if !matches!(layout.ctb_size_y, 32 | 64 | 128) {
             return Err(DecodeError::InconsistentPicture);
@@ -205,6 +211,9 @@ impl<'a, 's> Reader<'a, 's> {
             splits,
             neighbours: Neighbours::new(layout.ctb_size_y, layout.pic_width_in_ctbs_y),
             tools,
+            qp: qp_subdiv.map(|subdiv| {
+                qp::Groups::new(subdiv, walker.slice_qp_y().0, sps.sps_bitdepth_minus8)
+            }),
             chroma: (!tools.slice_is_inter && tools.qtbtt_dual_tree_intra).then(|| Chroma {
                 splits: SplitConstraints::intra_chroma(
                     sps,
@@ -290,6 +299,14 @@ impl<'a, 's> Reader<'a, 's> {
         };
         let mut leaves = Leaves::default();
         self.neighbours.begin(ctu.x_ctb);
+        // §7.3.11.3. A 128x128 implicit QT can share a single
+        // quantization group across its four luma/chroma pairs.
+        if self.chroma.is_some()
+            && size > 64
+            && let Some(qp) = &mut self.qp
+        {
+            qp.enter(root, false, &self.neighbours);
+        }
         if let Some(chroma) = &mut self.chroma {
             chroma.neighbours.begin(ctu.x_ctb);
             self.read_dual(root, &mut leaves)?;
@@ -352,6 +369,11 @@ impl<'a, 's> Reader<'a, 's> {
         }
         if cu.w < 4 || cu.h < 4 {
             return Err(DecodeError::InconsistentPicture);
+        }
+        if parent.kind() != TreeType::DualTreeChroma
+            && let Some(qp) = &mut self.qp
+        {
+            qp.enter(cu, middle_tt.is_some(), &self.neighbours);
         }
         // Each branch at least halves one dimension. A 128x128
         // root can descend at most ten levels before the 4x4 floor.
@@ -450,7 +472,9 @@ impl<'a, 's> Reader<'a, 's> {
             ..LeafCuInfo::default()
         };
         let mut residual = LeafCuResidual::default();
-        let mut reader = LeafCuReader::new(&mut self.arith, &mut self.ctx.leaf, self.tools)
+        let mut tools = self.tools;
+        tools.cu_qp_delta_already_coded = self.qp.as_ref().is_some_and(|qp| qp.coded());
+        let mut reader = LeafCuReader::new(&mut self.arith, &mut self.ctx.leaf, tools)
             .with_tree_type(tree)
             .with_mode_type(modes as u8);
         if tree == TreeType::DualTreeChroma {
@@ -477,6 +501,9 @@ impl<'a, 's> Reader<'a, 's> {
                     self.tools.cclm_enabled && cclm,
                 )
                 .map_err(backend)?;
+            // §8.7.1. A chroma leaf uses QpY at its luma centre
+            // without advancing the luma predictor.
+            info.cu_qp_delta_val = i32::from(self.neighbours.cells[centre].qp_delta);
             if let Some(chroma) = &mut self.chroma {
                 chroma.neighbours.commit(cu, &info);
             }
@@ -484,6 +511,9 @@ impl<'a, 's> Reader<'a, 's> {
             reader
                 .decode(&mut info, &mut residual, &self.neighbours.leaf(cu))
                 .map_err(backend)?;
+            if let Some(qp) = &mut self.qp {
+                qp.commit(&mut info)?;
+            }
             self.neighbours.commit(cu, &info);
         }
         let size = self.size;

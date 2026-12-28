@@ -414,8 +414,16 @@ impl Recovery {
             let col = au.slices()[i].collocated_reference(au.picture_header());
             let weights = prediction_weights(&pps, &ph, sh)?;
             let alf = alf_syntax(sps.sps_chroma_format_idc, sh, &filters);
+            let qp_subdiv = if sh.sh_slice_type == SliceType::I {
+                au.picture_header().ph_cu_qp_delta_subdiv_intra_slice
+            } else {
+                au.picture_header().ph_cu_qp_delta_subdiv_inter_slice
+            };
+            if qp_subdiv.is_some() != pps.pps_cu_qp_delta_enabled_flag {
+                return Err(DecodeError::InconsistentPicture);
+            }
             for walker in std::iter::once(&mut walker).chain(syntax.iter_mut()) {
-                configure_slice(walker, &pps, &ph, sh);
+                configure_slice(walker, qp_subdiv, &ph, sh);
                 if !subsets && let Some(cfg) = alf {
                     walker.set_alf_decode(cfg);
                 }
@@ -437,6 +445,7 @@ impl Recovery {
                         layout,
                         tiles.as_mut().ok_or(DecodeError::InconsistentPicture)?,
                         alf,
+                        qp_subdiv,
                     )?)),
                 };
                 Some(Rows {
@@ -955,17 +964,13 @@ fn prediction_weights(
 
 fn configure_slice(
     walker: &mut CtuWalker<'_, '_>,
-    pps: &PicParameterSet,
+    qp_subdiv: Option<u32>,
     ph: &PictureHeader,
     sh: &StatefulSliceHeader,
 ) {
     let intra = sh.sh_slice_type == SliceType::I;
-    if pps.pps_cu_qp_delta_enabled_flag {
-        walker.set_cu_qp_delta_subdiv(if intra {
-            ph.ph_cu_qp_delta_subdiv_intra_slice
-        } else {
-            ph.ph_cu_qp_delta_subdiv_inter_slice
-        });
+    if let Some(subdiv) = qp_subdiv {
+        walker.set_cu_qp_delta_subdiv(subdiv);
     }
     if sh.sh_cu_chroma_qp_offset_enabled_flag {
         walker.set_cu_chroma_qp_offset_subdiv(if intra {

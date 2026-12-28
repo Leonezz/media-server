@@ -1759,48 +1759,146 @@ fn picture_partition_overrides_are_local_to_the_signalled_wavefront_picture() {
     }
 }
 
+// VTM 24.0 AdaptiveQP=1, MaxQPAdaptationRange=8 on a moving 9x9
+// checkerboard next to low-texture strips. The 136x144 B stream
+// uses implicit WPP boundaries, a separate PH and dual intra trees.
+// The 80x80 P stream switches to 40x40 and back with explicit lengths.
+// The 160x128 B stream uses an embedded PH and no row synchronization.
+const WPP_QG_B: &[u8] = include_bytes!("../vtm-wpp-qg-b.vvc");
+const WPP_QG_RPR: &[u8] = include_bytes!("../vtm-wpp-qg-rpr.vvc");
+const ROW_QG_B: &[u8] = include_bytes!("../vtm-row-qg-b.vvc");
+
 #[test]
-fn changing_only_the_picture_split_limit_invalidates_the_first_cabac_row() {
+fn wavefront_quantization_groups_follow_luma_order_and_the_previous_row() {
+    let pictures = check_rows(
+        WPP_QG_B,
+        &[],
+        "0d2937e4e437872649139fe630d2c24eaca2ef117945b9fca2f41d9d31f9b7db",
+        [
+            "cf140d5c3fd49c6f54b6be5334ed1f2cfa6d67bcd87323dd1e8ab51e9796a7d2",
+            "8ad2800479dfb0d030ec84b79a1d0235270cfc4b85705dde2dc28aca73eb688b",
+            "3a68097affa931017ce0263324766b0dbc6c8c262555997e7b46646a097ba14b",
+        ],
+    );
+    assert_eq!(
+        trace_digest(&pictures[..1], true),
+        "c1166a7a172c63e0e4705344cfc37defca7895ebbebef7999a64c3faf549b73d"
+    );
+    let frames = assemble(WPP_QG_B);
+    assert_eq!(
+        frames[0].picture_header().ph_cu_qp_delta_subdiv_intra_slice,
+        Some(2)
+    );
+    assert_eq!(
+        frames[1].picture_header().ph_cu_qp_delta_subdiv_inter_slice,
+        Some(2)
+    );
+    let map = pictures[1].block_map().unwrap();
+    // The 32x32 group starts with skips, then changes from 40 to 32
+    // at its first residual. Later skips in the same group retain 32.
+    for (x, y, skip, qp) in [
+        (32, 0, true, 40),
+        (32, 16, false, 32),
+        (52, 16, true, 32),
+        (0, 32, true, 36),
+        (64, 0, true, 42),
+        // Row one predicts from (0,63), not the last QP of row zero.
+        (0, 64, true, 36),
+        (0, 128, true, 36),
+    ] {
+        let cu = map.at(x, y).unwrap();
+        assert_eq!((cu.skip, cu.slice_qp_y, cu.qp_y), (skip, 40, qp));
+    }
+    replay_last_with_map(&frames, &pictures);
+}
+
+#[test]
+fn quantization_groups_survive_resolution_changes_and_continuous_rows() {
+    let scaled = check_rows(
+        WPP_QG_RPR,
+        &[60],
+        "63f7bb253b3ceb698a77fe0304d1dbb32efa29d46de331df9f214baf911e54e6",
+        [
+            "1355bec2cb703b7ebe95c21924da8cb6fb2a4ca4ff8536377b93df5656ff80a1",
+            "01090660993b742f937a1463a3c3a2d17bbc1e27ca25699f8e9a5219c4a1ff99",
+            "959511a1637ab31810421089b4aaddd784c923456670bf840efb7c2556fba722",
+        ],
+    );
+    assert_eq!(
+        trace_digest(&scaled[..1], true),
+        "d00cf47e7c7a298e692b39da6543595bd0afc0868818d4fde6883f81175136be"
+    );
+    let last = replay_last_with_map(&assemble(WPP_QG_RPR), &scaled);
+    let map = last.block_map().unwrap();
+    assert_eq!(map.ctu_size, 32);
+    assert_eq!(map.at(0, 0).unwrap().qp_y, 28);
+    assert_eq!(map.at(32, 16).unwrap().qp_y, 40);
+    assert_motion(&last, (0, 0), 0, 1, [-128, 0]);
+
+    let continuous = check_rows(
+        ROW_QG_B,
+        &[],
+        "b0006baee5e0adc6c5ba1cf1afb00ec1896e7f7c7d1f435eb204e8b659f05a51",
+        [
+            "2daa3334720f010d679473f43d927f15cd3a391d5b97090a943b1861ead8cb8f",
+            "96c18882bdb4a774303520c7449bd571583222b31c9b8395d158a458c51be81c",
+            "010fa630f4cc9e91b84a16e57c101acb73859a7bc54ab74c1a9af8c4777577c3",
+        ],
+    );
+    assert_eq!(
+        trace_digest(&continuous[..1], true),
+        "0ce4f88598b3322af87c0cfc1af75c80b20119ffe8655dfa4280be4e931cfb03"
+    );
+    let frames = assemble(ROW_QG_B);
+    assert_eq!(
+        frames[1].picture_header().ph_cu_qp_delta_subdiv_inter_slice,
+        Some(3)
+    );
+    replay_last_with_map(&frames, &continuous);
+}
+
+fn check_mismatched_row_control(
+    bytes: &'static [u8],
+    index: usize,
+    path: &str,
+    start: usize,
+    value: fn(&codec_vvc::access::VvcPictureHeader) -> Option<u32>,
+) {
     use codec_vvc::{VvcAnnexB, VvcNaluHeader, access::VvcPictureHeader};
     use wire_codec::{WireDecode, WireInspectWith};
 
-    let frames = assemble(PARTITION_PH);
-    let stream = VvcAnnexB::decode_exact(bytes::Bytes::from_static(PARTITION_PH)).unwrap();
+    let frames = assemble(bytes);
+    let stream = VvcAnnexB::decode_exact(bytes::Bytes::from_static(bytes)).unwrap();
     let unit = stream
         .units()
         .iter()
         .filter(|u| u.nal.header().nal_unit_type == VvcNaluType::PhNut)
-        .nth(5)
+        .nth(index)
         .unwrap();
     let report =
-        VvcPictureHeader::inspect_bytes_with(unit.nal.payload().clone(), frames[5].config());
-    assert_eq!(&report.parsed.unwrap(), frames[5].picture_header());
-    let span = report
-        .tree
-        .find_by_path("rbsp.ph_log2_diff_max_bt_min_qt_inter_slice")
-        .unwrap()
-        .span;
+        VvcPictureHeader::inspect_bytes_with(unit.nal.payload().clone(), frames[index].config());
+    assert_eq!(&report.parsed.unwrap(), frames[index].picture_header());
+    let span = report.tree.find_by_path(path).unwrap().span;
     assert_eq!(
-        (span.start.to_wire_bits(), span.end.to_wire_bits()),
-        (22, 25)
+        (
+            span.start.to_wire_bits() as usize,
+            span.end.to_wire_bits() as usize
+        ),
+        (start, start + 3)
     );
     // Change only the final bit of ue(v) 011 to 010. DecoderApp
     // rejects the unchanged CABAC data at the end of its first row.
-    let mut damaged = PARTITION_PH.to_vec();
+    let mut damaged = bytes.to_vec();
     let last = span.end.to_wire_bits() as usize - 1;
     damaged[unit.nal_range.start + VvcNaluHeader::LEN + last / 8] ^= 0x80 >> (last % 8);
     let broken = assemble(&damaged);
-    assert_eq!(
-        broken[5]
-            .picture_header()
-            .ph_log2_diff_max_bt_min_qt_inter_slice,
-        Some(1)
-    );
+    assert_eq!(value(frames[index].picture_header()), Some(2));
+    assert_eq!(value(broken[index].picture_header()), Some(1));
     for mut decoder in [Decoder::default(), Decoder::with_block_maps(BUDGET)] {
-        for frame in &broken[..5] {
+        for frame in &broken[..index] {
             decoder.decode_without_block_map(frame).unwrap().unwrap();
         }
-        let Err(DecodeError::Backend(cause)) = decoder.decode(&broken[5]) else {
+        let Err(DecodeError::Backend(cause)) = decoder.decode(&broken[index]) else {
             panic!("unexpected result for a mismatched PH")
         };
         assert_eq!(
@@ -1817,11 +1915,33 @@ fn changing_only_the_picture_split_limit_invalidates_the_first_cabac_row() {
             ))
         ));
         assert!(matches!(
-            decoder.decode(&frames[6]),
+            decoder.decode(&frames[index + 1]),
             Err(DecodeError::MissingReference)
         ));
         assert!(decoder.decode(&frames[0]).unwrap().is_some());
     }
+}
+
+#[test]
+fn changing_only_the_picture_split_limit_invalidates_the_first_cabac_row() {
+    check_mismatched_row_control(
+        PARTITION_PH,
+        5,
+        "rbsp.ph_log2_diff_max_bt_min_qt_inter_slice",
+        22,
+        |ph| ph.ph_log2_diff_max_bt_min_qt_inter_slice,
+    );
+}
+
+#[test]
+fn changing_only_the_quantization_group_depth_invalidates_the_first_cabac_row() {
+    check_mismatched_row_control(
+        WPP_QG_B,
+        1,
+        "rbsp.ph_cu_qp_delta_subdiv_inter_slice",
+        14,
+        |ph| ph.ph_cu_qp_delta_subdiv_inter_slice,
+    );
 }
 
 #[test]
