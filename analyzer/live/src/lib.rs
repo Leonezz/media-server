@@ -18,7 +18,7 @@ impl Recordings {
     pub fn with_options(
         options: &analyzer_inputs::InputOptions,
     ) -> &dyn analyzer_core::RecordingReader {
-        if options.vvc_operating_point().is_some() {
+        if *options != analyzer_inputs::InputOptions::default() {
             options
         } else {
             &Self
@@ -74,6 +74,20 @@ mod tests {
     use tokio_util::bytes::Bytes;
 
     use super::*;
+
+    #[test]
+    fn explicit_av2_end_is_forwarded_only_to_recording_readers() {
+        let options = analyzer_inputs::InputOptions::default().with_av2_complete_stream();
+        let reader = Recordings::with_options(&options);
+        let path = std::path::Path::new(concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/../inputs/tests/svt-av2.ivf"
+        ));
+        let session = reader.open(path, &mut ()).unwrap();
+        let assembly = analyzer_inputs::ingest::elementary::assemblies(&session).unwrap();
+        assert!(assembly.av2_complete_stream());
+        assert!(reader.pair(path, path, &mut ()).unwrap().is_none());
+    }
 
     fn sample_flv() -> Bytes {
         let demo_sess =

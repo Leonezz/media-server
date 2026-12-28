@@ -3,6 +3,7 @@ use ivf_formats::{AV2_FOURCC, IvfFrameHeader, IvfHeader, IvfHeaderError};
 use wire_codec::{ByteReader, WireCodecError, WireDecode};
 use yams_diagnostics::ResultExt;
 
+use super::elementary::Av2End;
 use crate::video;
 use crate::{
     errors::AnalyzerResult,
@@ -84,11 +85,20 @@ pub(crate) fn read(
     observer: &mut dyn crate::IndexObserver,
     bindings: video::Bindings,
 ) -> AnalyzerResult<IngestDraft> {
+    read_at(source, observer, bindings, Av2End::Recording)
+}
+
+pub(crate) fn read_at(
+    source: &ByteSource,
+    observer: &mut dyn crate::IndexObserver,
+    bindings: video::Bindings,
+    end: Av2End,
+) -> AnalyzerResult<IngestDraft> {
     let bytes = source.as_slice();
     let header = match IvfHeader::decode(&mut ByteReader::from_slice(bytes)) {
         Ok(header) => header,
         Err(IvfHeaderError::Wire(WireCodecError::UnexpectedEof { .. }))
-            if bytes.starts_with(b"DKIF") =>
+            if end == Av2End::Recording && bytes.starts_with(b"DKIF") =>
         {
             return Ok(IngestDraft {
                 container_header_range: Some(0..bytes.len()),
@@ -110,6 +120,11 @@ pub(crate) fn read(
         b"VP90" => bindings.identify(VideoCodecCommon::VP9),
         other => CodecKind::Unknown(String::from_utf8_lossy(other).into_owned()),
     };
+    if end == Av2End::Bitstream && codec != crate::codecs::AV2 {
+        return Err(crate::AnalyzerError::UnsupportedFormat(
+            "Complete AV2 requires an AV02 IVF recording".into(),
+        ));
+    }
     let width = u32::from(header.width);
     let height = u32::from(header.height);
     let time_base = header.time_base();
@@ -148,7 +163,7 @@ pub(crate) fn read(
         // only the selected and cropped codec dimensions for the track.
         draft.tracks[0].width = None;
         draft.tracks[0].height = None;
-        super::elementary::Av2Index::default()
+        super::elementary::Av2Index::new(end)
     });
     let mut gop_index = 0u32;
     let mut track = video::Track::default();
@@ -161,6 +176,11 @@ pub(crate) fn read(
         })?;
         let mut reader = ByteReader::from_slice(&bytes[offset..]);
         let Ok(frame) = IvfFrameHeader::decode(&mut reader) else {
+            if end == Av2End::Bitstream {
+                return Err(crate::AnalyzerError::InvalidRange(format!(
+                    "Incomplete IVF frame header at byte {offset}"
+                )));
+            }
             let index = draft.packets.len();
             draft.packets.push(PacketRecord {
                 id: PacketId(index as u32),
@@ -180,6 +200,11 @@ pub(crate) fn read(
         let payload_start = bytes.len() - reader.remaining();
         let declared_end = payload_start.saturating_add(frame.frame_size as usize);
         let truncated = declared_end > bytes.len();
+        if truncated && end == Av2End::Bitstream {
+            return Err(crate::AnalyzerError::InvalidRange(format!(
+                "Incomplete IVF frame payload at byte {payload_start}"
+            )));
+        }
         let payload_end = declared_end.min(bytes.len());
         let frame_range = offset..payload_end;
         let payload_range = payload_start..payload_end;
@@ -310,7 +335,7 @@ pub(crate) fn read(
     }
 
     if let Some(assembler) = av2 {
-        assembler.finish(&mut draft);
+        assembler.finish(&mut draft)?;
     }
     Ok(draft)
 }

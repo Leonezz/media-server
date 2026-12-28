@@ -99,7 +99,7 @@ impl SessionIndex {
                         }
                     }
                 }
-                configs.video_assembly.project(record, presentation);
+                configs.video_assembly.project(record, presentation)?;
                 let time = draft.frame_times.get(&frame.id);
                 if matches!(metadata.output, crate::ingest::RecordOutput::Suppress) {
                     presentation.suppress_output(frame.id);

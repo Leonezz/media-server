@@ -27,6 +27,8 @@ use wire_codec::{SyntaxValue, WireEncode};
 const VVC: &[u8] = include_bytes!("vtm.vvc");
 const IVF: &[u8] = include_bytes!("svt-av2.ivf");
 
+#[path = "elementary_video/av2_complete.rs"]
+mod av2_complete;
 #[path = "elementary_video/av2_inspection.rs"]
 mod av2_inspection;
 

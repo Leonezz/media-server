@@ -102,7 +102,9 @@ pub struct DecodeAction {
     pub configuration: Option<ConfigurationId>,
     pub units: Vec<SubUnitId>,
     pub kind: ActionKind,
-    /// The action's own immediate display or show-existing instruction.
+    /// The action's own occurrence at this anchor, including a terminal
+    /// release of its own reconstruction. See `is_direct_display` for
+    /// occurrences established by the instruction itself.
     /// Use `displays_for_action` to include output released from earlier pictures.
     pub display: Option<DisplayEventId>,
 }
@@ -132,13 +134,27 @@ pub struct Picture {
     pub output: PictureOutput,
 }
 
+/// What established an occurrence in presentation order.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq, serde::Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum DisplayRelease {
+    /// A decode or display instruction, including its implicit releases.
+    #[default]
+    Instruction,
+    /// The end of a complete bitstream released a pending reconstruction.
+    EndOfBitstream,
+}
+
 /// One presentation occurrence in trigger order. An implicit output keeps
 /// the composition time of its coded sample. Explicit redisplay uses the
 /// sample with the display instruction.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct DisplayEvent {
     pub id: DisplayEventId,
+    /// For a terminal release this is the last frame instruction, used
+    /// only as a navigation anchor. It does not supply the picture's clock.
     pub trigger: DecodeActionId,
+    pub release: DisplayRelease,
     pub target: Result<PictureId, MissingDependency>,
 }
 
@@ -239,14 +255,24 @@ impl PresentationIndex {
             .or_else(|| self.redisplays(id).next())
     }
 
+    fn direct_display_action(&self, id: DisplayEventId) -> Option<&DecodeAction> {
+        let event = self.display(id)?;
+        let action = self.action(event.trigger)?;
+        (event.release == DisplayRelease::Instruction && action.display == Some(id))
+            .then_some(action)
+    }
+
+    /// The trigger instruction's own display. A terminal occurrence can
+    /// share both its anchor and picture with that instruction.
+    pub fn is_direct_display(&self, id: DisplayEventId) -> bool {
+        self.direct_display_action(id).is_some()
+    }
+
     /// Only the show-existing instruction's own occurrence is explicit.
     /// The same action may also release a pending output of the same picture.
     pub fn is_explicit_redisplay(&self, id: DisplayEventId) -> bool {
-        self.display(id)
-            .and_then(|event| self.action(event.trigger))
-            .is_some_and(|a| {
-                matches!(a.kind, ActionKind::ShowExisting { .. }) && a.display == Some(id)
-            })
+        self.direct_display_action(id)
+            .is_some_and(|a| matches!(a.kind, ActionKind::ShowExisting { .. }))
     }
 
     /// The output signalled by the reconstruction, excluding independent
@@ -664,35 +690,82 @@ impl PresentationIndex {
         after: &[SubUnitId],
     ) {
         let track = self.actions[trigger.0 as usize].track;
-        let resolve = |units: &[SubUnitId]| {
-            units
-                .iter()
-                .map(|&unit| {
-                    let action = self.action_for_unit(unit)?;
-                    let ActionKind::Reconstruct(picture) = action.kind else {
-                        return None;
-                    };
-                    (action.track == track
-                        && self.picture(picture)?.output == PictureOutput::Implicit)
-                        .then_some(picture)
-                })
-                .collect::<Option<Vec<_>>>()
-        };
-        let (before, after) = resolve(before).zip(resolve(after)).unwrap_or_default();
+        let (before, after) = self
+            .resolve_implicit(track, before)
+            .zip(self.resolve_implicit(track, after))
+            .unwrap_or_default();
         let start = self.displays.len();
         for &prior in &before {
-            self.append_implicit(trigger, prior);
+            self.append_implicit(trigger, prior, DisplayRelease::Instruction);
         }
         if let Some(picture) = current {
             self.present(trigger, Ok(picture));
         }
         for &prior in &after {
-            self.append_implicit(trigger, prior);
+            self.append_implicit(trigger, prior, DisplayRelease::Instruction);
         }
         if !before.is_empty() || !after.is_empty() {
             self.display_groups
                 .insert(trigger, start..self.displays.len());
         }
+    }
+
+    fn resolve_implicit(&self, track: TrackId, units: &[SubUnitId]) -> Option<Vec<PictureId>> {
+        units
+            .iter()
+            .map(|&unit| {
+                let action = self.action_for_unit(unit)?;
+                let ActionKind::Reconstruct(picture) = action.kind else {
+                    return None;
+                };
+                (action.track == track && self.picture(picture)?.output == PictureOutput::Implicit)
+                    .then_some(picture)
+            })
+            .collect()
+    }
+
+    /// Append the codec's final batch while the last frame instruction is
+    /// still current. Its displays stay first, with their original causes.
+    /// Reject an incomplete or repeated batch before publishing any part.
+    #[must_use]
+    pub fn finish_implicit_outputs(&mut self, anchor: DecodeActionId, units: &[SubUnitId]) -> bool {
+        let Some(action) = self.actions.last().filter(|a| a.id == anchor) else {
+            return false;
+        };
+        if !matches!(
+            action.kind,
+            ActionKind::Reconstruct(_) | ActionKind::ShowExisting { .. }
+        ) || units.len() > self.pictures.len()
+        {
+            return false;
+        }
+        if units.is_empty() {
+            return true;
+        }
+        let Some(pictures) = self.resolve_implicit(action.track, units) else {
+            return false;
+        };
+        let mut seen = std::collections::HashSet::with_capacity(pictures.len());
+        for &picture in &pictures {
+            let producer = self.pictures[picture.0 as usize].producer;
+            let clock = self.actions[producer.0 as usize].record;
+            if !seen.insert(picture)
+                || self.reconstruction_display(picture).is_some()
+                || self.records[clock.0 as usize].excluded_clock
+            {
+                return false;
+            }
+        }
+        let start = self
+            .displays_for_action(anchor)
+            .next()
+            .map_or(self.displays.len(), |e| e.id.0 as usize);
+        for picture in pictures {
+            self.append_implicit(anchor, picture, DisplayRelease::EndOfBitstream);
+        }
+        self.display_groups
+            .insert(anchor, start..self.displays.len());
+        true
     }
 
     pub fn present(
@@ -701,13 +774,18 @@ impl PresentationIndex {
         target: Result<PictureId, MissingDependency>,
     ) {
         debug_assert!(self.actions[trigger.0 as usize].display.is_none());
-        let id = self.append_display(trigger, target, trigger);
+        let id = self.append_display(trigger, target, trigger, DisplayRelease::Instruction);
         self.actions[trigger.0 as usize].display = id;
     }
 
-    fn append_implicit(&mut self, trigger: DecodeActionId, picture: PictureId) {
+    fn append_implicit(
+        &mut self,
+        trigger: DecodeActionId,
+        picture: PictureId,
+        release: DisplayRelease,
+    ) {
         let producer = self.pictures[picture.0 as usize].producer;
-        self.append_display(trigger, Ok(picture), producer);
+        self.append_display(trigger, Ok(picture), producer, release);
     }
 
     fn append_display(
@@ -715,6 +793,7 @@ impl PresentationIndex {
         trigger: DecodeActionId,
         target: Result<PictureId, MissingDependency>,
         clock: DecodeActionId,
+        release: DisplayRelease,
     ) -> Option<DisplayEventId> {
         let record = self.actions[trigger.0 as usize].record;
         let time = self.actions[clock.0 as usize].record;
@@ -739,6 +818,7 @@ impl PresentationIndex {
         self.displays.push(DisplayEvent {
             id,
             trigger,
+            release,
             target,
         });
         Some(id)
@@ -926,6 +1006,98 @@ mod tests {
         let actual = graph.reconstruction_display(picture.id).unwrap();
         assert_eq!(actual.id, DisplayEventId(2));
         assert!(!graph.is_explicit_redisplay(actual.id));
+    }
+
+    #[test]
+    fn a_sole_display_at_its_producer_can_require_the_end_of_the_bitstream() {
+        for (output, direct) in [
+            (PictureOutput::Immediate, true),
+            (PictureOutput::Implicit, false),
+        ] {
+            let mut graph = PresentationIndex::default();
+            graph.begin(FrameId(0), Restart::Candidate);
+            let unit = SubUnitId(0);
+            let producer = graph.push(
+                FrameId(0),
+                TrackId(0),
+                None,
+                ActionKind::Unresolved(MissingDependency::MissingPayload),
+                vec![unit],
+            );
+            graph.complete_with_output(producer, None, output);
+            if !direct {
+                assert!(graph.finish_implicit_outputs(producer, &[unit]));
+            }
+            let event = graph.instruction_display(producer).unwrap();
+            assert_eq!(event.trigger, producer);
+            assert_eq!(graph.action(producer).unwrap().display, Some(event.id));
+            assert_eq!(graph.displays_for_action(producer).count(), 1);
+            assert_eq!(graph.is_direct_display(event.id), direct);
+            assert_eq!(graph.display_instruction(event.id).unwrap().id, producer);
+            assert_eq!(
+                serde_json::json!(event.release),
+                if direct {
+                    "instruction"
+                } else {
+                    "end_of_bitstream"
+                }
+            );
+        }
+        assert_eq!(DisplayRelease::default(), DisplayRelease::Instruction);
+    }
+
+    #[test]
+    fn terminal_batch_is_atomic_and_keeps_the_last_instructions_redisplay() {
+        let mut graph = PresentationIndex::default();
+        for (id, output) in [
+            PictureOutput::Implicit,
+            PictureOutput::Hidden,
+            PictureOutput::Implicit,
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let record = FrameId(id as u32);
+            graph.begin(record, Restart::Unknown);
+            let action = graph.push(
+                record,
+                TrackId(0),
+                None,
+                ActionKind::Unresolved(MissingDependency::MissingPayload),
+                vec![SubUnitId(record.0)],
+            );
+            graph.complete_with_output(action, None, output);
+        }
+        graph.begin(FrameId(3), Restart::Unknown);
+        let show = graph.push(
+            FrameId(3),
+            TrackId(0),
+            None,
+            ActionKind::ShowExisting { slot: 1 },
+            vec![SubUnitId(3)],
+        );
+        graph.present_with_implicit_outputs(show, Some(PictureId(0)), &[SubUnitId(2)], &[]);
+        for bad in [0, 1, 2, 3, 4] {
+            assert!(!graph.finish_implicit_outputs(show, &[SubUnitId(0), SubUnitId(bad)]));
+            assert_eq!(graph.displays().len(), 2);
+            assert!(graph.reconstruction_display(PictureId(0)).is_none());
+        }
+        assert!(graph.finish_implicit_outputs(show, &[SubUnitId(0)]));
+        let events: Vec<_> = graph.displays_for_action(show).collect();
+        assert_eq!(events.len(), 3);
+        assert_eq!(events[0].release, DisplayRelease::Instruction);
+        assert_eq!(events[1].release, DisplayRelease::Instruction);
+        assert_eq!(events[2].release, DisplayRelease::EndOfBitstream);
+        assert_eq!(events[1].target, events[2].target);
+        assert_eq!(graph.instruction_display(show), Some(events[1]));
+        assert_eq!(graph.reconstruction_display(PictureId(0)), Some(events[2]));
+        assert_eq!(
+            graph.display_instruction(events[2].id).unwrap().record,
+            FrameId(0)
+        );
+        assert!(!graph.is_explicit_redisplay(events[2].id));
+        assert!(!graph.finish_implicit_outputs(show, &[SubUnitId(0)]));
+        assert_eq!(graph.displays().len(), 3);
     }
 
     #[test]

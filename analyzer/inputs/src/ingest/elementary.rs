@@ -20,7 +20,7 @@ use wire_codec::{
     WireDecode,
     nalu::{find_annexb_nalu_ranges, has_annexb_prefix},
 };
-use yams_diagnostics::Diagnostic;
+use yams_diagnostics::{Diagnostic, ResultExt};
 
 mod av2_metadata;
 mod vvc_projection;
@@ -117,6 +117,8 @@ pub struct FrameAssembly {
 #[derive(Debug, Clone, Default)]
 pub struct AssemblyIndex {
     frames: SnapshotVec<FrameAssembly>,
+    // Some(empty) also records a complete stream, even without a final release.
+    av2_end: Option<Box<[SubUnitId]>>,
     // First coded unit of the trigger -> first coded units of earlier pictures.
     implicit: imbl::HashMap<SubUnitId, ImplicitOutputs>,
     av2_snapshots: imbl::HashMap<SubUnitId, Av2ReferenceSnapshot>,
@@ -238,6 +240,11 @@ fn av2_layer_color(
 }
 
 impl AssemblyIndex {
+    /// True only for a recording opened with an explicit AV2 §7.1 end.
+    pub fn av2_complete_stream(&self) -> bool {
+        self.av2_end.is_some()
+    }
+
     /// Producers released by the codec around this physical instruction.
     pub(super) fn implicit_outputs(&self, trigger: SubUnitId) -> (&[SubUnitId], &[SubUnitId]) {
         self.implicit
@@ -888,14 +895,18 @@ impl AssemblyIndex {
         Some(begin..self.frames.len())
     }
 
-    pub(crate) fn project(&self, record: RecordContext<'_>, graph: &mut PresentationIndex) {
+    pub(crate) fn project(
+        &self,
+        record: RecordContext<'_>,
+        graph: &mut PresentationIndex,
+    ) -> AnalyzerResult<()> {
         let frame = record.frame;
         if self.frames.is_empty()
             || (frame.codec != codecs::VVC && frame.codec != codecs::AV2)
             || frame.is_corrupted
             || matches!(record.projected, Some(Err(_)))
         {
-            return;
+            return Ok(());
         }
         let mut all_hidden = None;
         for assembled in self.for_record(frame.id) {
@@ -1021,6 +1032,20 @@ impl AssemblyIndex {
             );
             graph.complete_with_implicit_outputs(action, Some(layer), output, before, after);
         }
+        if let Some(pending) = &self.av2_end
+            && let Some(last) = self.frames.last().filter(|f| f.record == frame.id)
+        {
+            // The final OBU can be metadata, padding or a tile continuation.
+            // Anchor the batch to the last real frame instruction, after its
+            // ordinary outputs and before linking this record's navigation.
+            let anchor = record.units[last.coded.start].id;
+            let action = graph.action_for_unit(anchor).map(|a| a.id);
+            if !action.is_some_and(|id| graph.finish_implicit_outputs(id, pending)) {
+                return Err(AnalyzerError::InvalidRange(
+                    "Cannot resolve the final AV2 display batch".into(),
+                ));
+            }
+        }
         // A tile or slice tail can be in a different physical record. Only
         // suppress that record if the entire record belongs to a known group
         // and at least one coded input continues an earlier picture.
@@ -1049,6 +1074,7 @@ impl AssemblyIndex {
         if hidden_record || (all_hidden.is_none() && continuation()) {
             graph.no_display(frame.id);
         }
+        Ok(())
     }
 }
 
@@ -1303,12 +1329,20 @@ pub(super) fn av2(
     source: &ByteSource,
     observer: &mut dyn IndexObserver,
 ) -> AnalyzerResult<IngestDraft> {
+    av2_at(source, observer, Av2End::Recording)
+}
+
+pub(crate) fn av2_at(
+    source: &ByteSource,
+    observer: &mut dyn IndexObserver,
+    end: Av2End,
+) -> AnalyzerResult<IngestDraft> {
     let data = source.as_slice();
     if data.is_empty() {
         return Err(AnalyzerError::EmptyInput("AV2"));
     }
     let mut stream = Stream::new(source, codecs::AV2, "AV2 OBU", targets::AV2_OBU);
-    let mut assembler = Av2Index::default();
+    let mut assembler = Av2Index::new(end);
     let mut start = 0;
     while start < data.len() {
         let end = start + video::av2_unit_len(&data[start..]);
@@ -1316,7 +1350,7 @@ pub(super) fn av2(
         assembler.record(source, &mut stream.draft)?;
         start = end;
     }
-    assembler.finish(&mut stream.draft);
+    assembler.finish(&mut stream.draft)?;
     Ok(stream.draft)
 }
 
@@ -1590,15 +1624,29 @@ fn unit_at(units: &SnapshotVec<SubUnit>, offset: usize) -> Option<SubUnitId> {
         .map(|u| u.id)
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Av2End {
+    Recording,
+    Bitstream,
+}
+
 /// The same assembler spans raw OBUs and successive IVF payloads. A physical
 /// record boundary is not a flush. Only the codec delimiter or EOF can commit.
-#[derive(Default)]
 pub(super) struct Av2Index {
     assembler: Av2TemporalAssembler,
     order: Av2History,
+    end: Av2End,
 }
 
 impl Av2Index {
+    pub(super) fn new(end: Av2End) -> Self {
+        Self {
+            assembler: Av2TemporalAssembler::default(),
+            order: Av2History::default(),
+            end,
+        }
+    }
+
     fn reset(&mut self) {
         self.assembler.reset();
         self.order.reset();
@@ -1611,6 +1659,12 @@ impl Av2Index {
     ) -> AnalyzerResult<()> {
         let frame = draft.frames.last().expect("indexed AV2 record");
         let damaged = frame.is_corrupted;
+        if self.end == Av2End::Bitstream && (damaged || frame.sub_units.is_empty()) {
+            return Err(AnalyzerError::InvalidRange(format!(
+                "Damaged or empty AV2 record #{}",
+                frame.id.0
+            )));
+        }
         let end = draft.sub_units.len();
         for i in end - frame.sub_units.len()..end {
             let unit = &draft.sub_units[i];
@@ -1622,6 +1676,12 @@ impl Av2Index {
                 }
             ) {
                 // The syntax reader retained a broken OBU or an unexamined tail.
+                if self.end == Av2End::Bitstream {
+                    return Err(AnalyzerError::InvalidRange(format!(
+                        "Incomplete AV2 indexing at byte {}",
+                        unit.byte_range.start
+                    )));
+                }
                 self.reset();
                 continue;
             }
@@ -1630,6 +1690,9 @@ impl Av2Index {
             let bytes = source.slice_bytes(unit.byte_range.clone())?;
             let obu = match Av2Obu::decode_exact(bytes) {
                 Ok(obu) => obu,
+                Err(error) if self.end == Av2End::Bitstream => {
+                    return Err(error).diagnose(AnalyzerError::InvalidRecord);
+                }
                 Err(error) => {
                     self.reset();
                     unresolved(draft, id, &error);
@@ -1637,7 +1700,7 @@ impl Av2Index {
                 }
             };
             let result = self.assembler.push(offset, obu);
-            self.result(draft, id, result);
+            self.result(draft, id, result)?;
         }
         if damaged {
             // A truncated last payload can still begin with the delimiter
@@ -1647,12 +1710,26 @@ impl Av2Index {
         Ok(())
     }
 
-    pub(super) fn finish(mut self, draft: &mut IngestDraft) {
+    pub(super) fn finish(mut self, draft: &mut IngestDraft) -> AnalyzerResult<()> {
         if let Some(id) = draft.sub_units.last().map(|u| u.id) {
-            let result = self.assembler.finish();
-            self.result(draft, id, result);
+            let result = match self.end {
+                Av2End::Recording => self.assembler.finish(),
+                Av2End::Bitstream => std::mem::take(&mut self.assembler).finish_bitstream(),
+            };
+            self.result(draft, id, result)?;
+        }
+        if self.end == Av2End::Bitstream {
+            if self.order.last.is_none() {
+                return Err(AnalyzerError::EmptyInput("AV2"));
+            }
+            // AV2 §§7.1 and 7.21.5. Only an explicit complete stream permits
+            // draining the bounded queues. Neither a delimiter nor an IVF
+            // record count establishes this boundary.
+            draft.container_configs.video_assembly.av2_end =
+                Some(self.order.into_output().finish().into_boxed_slice());
         }
         finalize(draft);
+        Ok(())
     }
 
     fn result(
@@ -1660,10 +1737,13 @@ impl Av2Index {
         draft: &mut IngestDraft,
         trigger: SubUnitId,
         result: Result<Option<Av2TemporalUnit>, Av2CodecError>,
-    ) {
+    ) -> AnalyzerResult<()> {
         match result {
-            Ok(Some(tu)) => commit_av2(draft, tu, &mut self.order),
+            Ok(Some(tu)) => commit_av2(draft, tu, &mut self.order, self.end)?,
             Ok(None) => {}
+            Err(error) if self.end == Av2End::Bitstream => {
+                return Err(error).diagnose(AnalyzerError::InvalidRecord);
+            }
             Err(error) => {
                 // On a failed delimiter push the assembler already retained
                 // that delimiter for the next TU. Do not discard it again.
@@ -1674,16 +1754,31 @@ impl Av2Index {
                 unresolved(draft, failed.unwrap_or(trigger), &error);
             }
         }
+        Ok(())
     }
 }
 
-fn commit_av2(draft: &mut IngestDraft, tu: Av2TemporalUnit, order: &mut Av2History) {
+fn commit_av2(
+    draft: &mut IngestDraft,
+    tu: Av2TemporalUnit,
+    order: &mut Av2History,
+    end: Av2End,
+) -> AnalyzerResult<()> {
     let units = &draft.sub_units;
     let first = unit_at(units, tu.obus()[0].offset).expect("indexed delimiter");
+    let incomplete = || {
+        AnalyzerError::InvalidRange(format!(
+            "Incomplete AV2 temporal unit or reference history at byte {}",
+            tu.obus()[0].offset
+        ))
+    };
+    if end == Av2End::Bitstream && order.last.is_none() && !tu.is_closed_random_access() {
+        return Err(incomplete());
+    }
     let last = units[first.0 as usize + tu.obus().len() - 1].frame_id;
     if draft.frames[last.0 as usize].is_corrupted {
         order.reset();
-        return;
+        return Ok(());
     }
     let Some(added) = draft.container_configs.video_assembly.attach_av2(
         units,
@@ -1694,20 +1789,36 @@ fn commit_av2(draft: &mut IngestDraft, tu: Av2TemporalUnit, order: &mut Av2Histo
         |offset| unit_at(units, offset),
     ) else {
         order.reset();
-        return;
+        if end == Av2End::Bitstream {
+            return Err(incomplete());
+        }
+        return Ok(());
     };
-    dimensions(draft, tu.display_size());
     for (i, (frame, index)) in tu.frames().iter().zip(added).enumerate() {
         let assembled = &draft.container_configs.video_assembly.frames[index];
         let row = &mut draft.frames[assembled.record.0 as usize];
-        let resolved = frame.output() != Av2Output::ShowExisting
-            || matches!(
-                draft
-                    .container_configs
-                    .video_assembly
-                    .av2_sources(SubUnitId(assembled.coded.start as u32)),
-                Some(Av2FrameSources::ShowExisting(_))
-            );
+        let show = frame.output() == Av2Output::ShowExisting;
+        let sources = if show || end == Av2End::Bitstream {
+            draft
+                .container_configs
+                .video_assembly
+                .av2_sources(units[assembled.coded.start].id)
+        } else {
+            None
+        };
+        let resolved = !show || matches!(sources, Some(Av2FrameSources::ShowExisting(_)));
+        if end == Av2End::Bitstream
+            && (!resolved
+                || frame.info().missing_reference_history()
+                || frame.info().display_order_hint().is_none()
+                || frame.info().refresh_mask().is_none()
+                || !sources.is_some_and(|s| match s {
+                    Av2FrameSources::ShowExisting(_) => true,
+                    Av2FrameSources::References(refs) => refs.iter().all(Option::is_some),
+                }))
+        {
+            return Err(incomplete());
+        }
         if row.kind == FrameKind::Unit && resolved {
             // An access point later in an IVF record cannot make the whole
             // record independently restartable, nor can a fragmented prefix.
@@ -1720,6 +1831,8 @@ fn commit_av2(draft: &mut IngestDraft, tu: Av2TemporalUnit, order: &mut Av2Histo
             };
         }
     }
+    dimensions(draft, tu.display_size());
+    Ok(())
 }
 
 fn finalize(draft: &mut IngestDraft) {

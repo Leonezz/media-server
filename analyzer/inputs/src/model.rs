@@ -13,9 +13,22 @@ use tokio_util::bytes::Bytes;
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
 pub struct InputOptions {
     vvc_operating_point: Option<VvcOperatingPoint>,
+    av2_complete_stream: bool,
 }
 
 impl InputOptions {
+    /// Declare that all OBUs of an AV2 bitstream are present (AV2 §7.1).
+    /// Only Annex B AV2 and AV02 IVF recordings can use this declaration.
+    /// Opening a recording without it leaves unreleased outputs pending.
+    pub fn with_av2_complete_stream(mut self) -> Self {
+        self.av2_complete_stream = true;
+        self
+    }
+
+    pub fn av2_complete_stream(self) -> bool {
+        self.av2_complete_stream
+    }
+
     pub fn with_vvc_operating_point(mut self, point: VvcOperatingPoint) -> Self {
         self.vvc_operating_point = Some(point);
         self
