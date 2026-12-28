@@ -10,7 +10,7 @@ where
     F: Future<Output = Result<(), E>>,
     E: Error + Diagnostic + 'static,
 {
-    match run_until(name, serve, tokio::signal::ctrl_c()).await {
+    match run_until(name, serve, crate::shutdown::signal()).await {
         Ok(()) => ExitCode::SUCCESS,
         Err(Failure::Service(error)) => {
             let report =
@@ -53,8 +53,10 @@ where
     let run = serve(shutdown.clone());
     tokio::pin!(run);
     let signal = tokio::select! {
-        result = &mut run => return result.map_err(Failure::Service),
+        // Register the host's signal handlers before a service can announce readiness.
+        biased;
         signal = stop => signal,
+        result = &mut run => return result.map_err(Failure::Service),
     };
     shutdown.cancel();
     let result = run.await;
@@ -78,6 +80,20 @@ where
 mod tests {
     use super::*;
     use std::cell::Cell;
+
+    #[tokio::test]
+    async fn stop_is_armed_before_the_service_can_become_ready() {
+        let armed = Cell::new(false);
+        let stop = async {
+            armed.set(true);
+            std::future::pending().await
+        };
+        let serve = |_| async {
+            assert!(armed.get());
+            Ok::<_, io::Error>(())
+        };
+        assert!(run_until("test", serve, stop).await.is_ok());
+    }
 
     #[tokio::test]
     async fn stop_drains_the_service_and_preserves_the_first_failure() {

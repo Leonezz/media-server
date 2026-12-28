@@ -4,7 +4,7 @@ use std::{error::Error, io, process::ExitCode};
 use tokio_util::sync::CancellationToken;
 use tracing_subscriber::{EnvFilter, layer::SubscriberExt, util::SubscriberInitExt};
 
-use crate::{logger, signal};
+use crate::{logger, service};
 
 pub async fn run<F, E>(name: &'static str, serve: impl FnOnce(CancellationToken) -> F) -> ExitCode
 where
@@ -29,5 +29,5 @@ where
         ));
         return ExitCode::FAILURE;
     }
-    signal::run(name, serve).await
+    service::run(name, serve).await
 }

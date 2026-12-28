@@ -15,6 +15,7 @@ use yams_diagnostics::{Diagnostic, DiagnosticReport, log_failure};
 use crate::logger::LoggerError;
 
 mod logger;
+mod shutdown;
 
 fn main() {
     let config = yam_server::config::AppConfig::load(yam_server::cli::AppCli::parse())
@@ -74,7 +75,7 @@ async fn async_main<'scope>(
     }
 
     let obs_hub = ObservabilityHub::with_defaults();
-    let outcome = yam_server::app_run_with_observability(config, obs_hub).await;
+    let outcome = yam_server::app_run_with_observability(config, obs_hub, shutdown::signal()).await;
     if let Err(error) = &outcome {
         if !error.already_reported() {
             log_failure!(

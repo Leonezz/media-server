@@ -13,7 +13,6 @@ use stream_center::stream_center::StreamCenter;
 use stream_relay::{RelayListener, RelayService};
 use tokio::{
     net::TcpListener,
-    signal,
     sync::watch,
     task::JoinSet,
     time::{Instant, timeout_at},
@@ -37,17 +36,23 @@ const NODE_WATCH_GRACE: Duration = Duration::from_millis(250);
 // Included in each stage's budget so aborting never grants a fresh deadline.
 const REAP_RESERVE: Duration = Duration::from_millis(100);
 
-pub async fn app_run(config: AppConfig) -> AppResult<()> {
+/// Run until the host requests shutdown or a required service exits.
+/// A failed stop source also triggers cleanup and is returned as the primary error.
+pub async fn app_run(
+    config: AppConfig,
+    shutdown: impl Future<Output = io::Result<()>>,
+) -> AppResult<()> {
     let obs_hub = ObservabilityHub::with_defaults();
-    app_run_with_observability(config, obs_hub).await
+    app_run_with_observability(config, obs_hub, shutdown).await
 }
 
+/// Like [`app_run`], using the host's observability hub.
 pub async fn app_run_with_observability(
     config: AppConfig,
     obs_hub: ObservabilityHub,
+    shutdown: impl Future<Output = io::Result<()>>,
 ) -> AppResult<()> {
     let _telemetry = observability::TelemetryRuntime::start(&obs_hub);
-    let shutdown = shutdown_signal();
     tokio::pin!(shutdown);
     // Dropping the startup future releases any resources acquired so far.
     let app = tokio::select! {
@@ -56,19 +61,6 @@ pub async fn app_run_with_observability(
         prepared = Application::start(config, obs_hub) => prepared?,
     };
     app.run_until(shutdown).await
-}
-
-async fn shutdown_signal() -> io::Result<()> {
-    #[cfg(unix)]
-    {
-        let mut term = signal::unix::signal(signal::unix::SignalKind::terminate())?;
-        tokio::select! {
-            result = signal::ctrl_c() => result,
-            _ = term.recv() => Ok(()),
-        }
-    }
-    #[cfg(not(unix))]
-    signal::ctrl_c().await
 }
 
 type Services = JoinSet<AppResult<&'static str>>;
@@ -986,6 +978,43 @@ mod tests {
             _ => None,
         })
         .unwrap()
+    }
+
+    #[tokio::test]
+    async fn host_stop_failure_preempts_startup_and_keeps_its_source() {
+        let (sender, reader) = tokio::sync::oneshot::channel();
+        let stop = async { Err(io::Error::from(io::ErrorKind::PermissionDenied)) };
+        let error = app_run(local_config().with_state_reader(sender), stop)
+            .await
+            .unwrap_err();
+        assert!(matches!(error, AppError::Signal(_)));
+        assert_eq!(
+            yams_diagnostics::find_source::<io::Error>(&error)
+                .unwrap()
+                .kind(),
+            io::ErrorKind::PermissionDenied
+        );
+        assert!(reader.await.is_err());
+    }
+
+    #[tokio::test]
+    async fn embedded_host_can_stop_a_ready_server_without_process_signals() {
+        let (sender, ready) = tokio::sync::oneshot::channel();
+        let config = local_config().with_state_reader(sender);
+        let mut reader = None;
+        let stop = async {
+            let state = ready.await.unwrap();
+            assert_eq!(state.server().unwrap().state.value, ServerState::Ready);
+            reader = Some(state);
+            Ok(())
+        };
+        timeout(Duration::from_secs(5), app_run(config, stop))
+            .await
+            .unwrap()
+            .unwrap();
+        let stopped = reader.unwrap().server().unwrap();
+        assert_eq!(stopped.state.value, ServerState::Stopped);
+        assert!(stopped.listeners.is_empty());
     }
 
     #[tokio::test]
