@@ -7,7 +7,7 @@ use wire_codec::{BitCursor, FieldSpec, WireSchema};
 
 use super::{DecodeResult, error::invalid};
 
-#[derive(WireSchema)]
+#[derive(Clone, WireSchema)]
 #[wire(spec = media_standards::T81_1992, syntax = "Annex B.1.1.5", semantics = "Annex F.1.2.3")]
 #[wire_transient(stuffing, doc = "Zero octet following an encoded FF byte.")]
 #[wire_transient(pad, doc = "One bit aligning the end of an entropy-coded segment.")]

@@ -915,7 +915,13 @@ sampling before allocating coefficient planes. A progressive block can
 span many scans. The retained grid locates its image. An explicit replay
 reports each physical range and verifies the selected component block
 against the native plane. [Intra display ownership](decode/src/intra.rs)
-and replay validation are shared with ProRes.
+and replay validation are shared with ProRes. Both providers use the exact
+indexed sample as the byte domain of their contextual inspector. For JPEG,
+the [entropy inspector](../codec/jpeg/src/decode/page.rs) validates the
+scans in order and retains the input state of each MCU touching the chosen
+byte. The inspector replays those MCUs through the production bit grammar
+without updating the decoded planes again. An error in a later restart
+interval retains both the selected fields and the first failure.
 
 [ProRes](decode/src/prores.rs) pictures carry their own headers. MOV stores
 a complete frame while Matroska stores the body following the size and

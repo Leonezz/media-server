@@ -2,7 +2,7 @@
 //! It mutates only the local reconstruction, which is discarded on error.
 use std::ops::Range;
 
-use bytes::Buf;
+use bytes::{Buf, Bytes};
 use wire_codec::{
     BitCursor, ByteCursor, ByteReader, StructSchema, WireDecodeWith, WireInspectWith, WireSchema,
 };
@@ -13,9 +13,9 @@ use crate::{Precision, tables::BLOCK_LEN};
 use super::{
     BlockScan, DecodeError, DecodeResult,
     block::BlockReader,
-    entropy::Bits,
     error::invalid,
     idct::Block,
+    page::{Detail, Inspector, Replay, State, Window},
     plan::{Plan, Scan},
     trace::Target,
 };
@@ -25,11 +25,17 @@ pub(super) struct Coefficients {
     pub blocks: Vec<Block>,
 }
 
+pub(super) enum Request<'a> {
+    Picture,
+    Block(&'a mut Target),
+    Inspect(Inspector<'a>),
+}
+
 pub(super) fn read(
-    raw: &[u8],
+    raw: &Bytes,
     plan: &Plan<'_>,
     precision: Precision,
-    mut target: Option<&mut Target>,
+    mut request: Request<'_>,
     cancelled: &mut dyn FnMut() -> bool,
 ) -> DecodeResult<Vec<Coefficients>> {
     let mut planes = Vec::with_capacity(plan.planes.len());
@@ -45,31 +51,66 @@ pub(super) fn read(
     for (number, scan) in plan.scans.iter().enumerate() {
         for (interval, (mcus, range)) in scan.intervals().enumerate() {
             let start = range.start;
-            let ctx = Interval {
+            let pass = match &request {
+                Request::Picture => Pass::Apply,
+                Request::Block(t) => Pass::Trace(t.component, t.block),
+                Request::Inspect(view) => Pass::Record(view.window(&range)),
+            };
+            let mut ctx = Interval {
                 scan,
                 number,
                 interval,
-                mcus,
+                mcus: mcus.clone(),
                 start,
                 precision,
                 planes: &mut planes,
-                target: target.as_ref().map(|t| (t.component, t.block)),
+                pass,
                 cancelled,
             };
-            let result = CodedInterval::decode_with_exact(&raw[range], ctx);
+            let result = CodedInterval::decode_with_exact(&raw[range.clone()], &mut ctx);
             if matches!(result, Err(DecodeError::Cancelled)) {
                 return Err(DecodeError::Cancelled);
+            }
+            if let (Request::Inspect(view), Pass::Record(page)) = (&mut request, ctx.pass) {
+                let detail = if page.selected() || result.is_err() {
+                    ctx.pass = Pass::Replay(page.replay(mcus.clone(), scan.mcus.len()));
+                    let detail =
+                        CodedInterval::inspect_bytes_with(raw.slice(range.clone()), &mut ctx);
+                    if matches!(detail.parsed, Err(DecodeError::Cancelled)) {
+                        return Err(DecodeError::Cancelled);
+                    }
+                    if result.is_ok() {
+                        detail.parsed?;
+                        Detail::Validated(detail.tree)
+                    } else {
+                        Detail::Failed(detail.tree)
+                    }
+                } else {
+                    Detail::Folded
+                };
+                let projection = view.attach(range, mcus, scan.mcus.len(), detail);
+                // A tree budget error must not replace a bitstream failure.
+                if result.is_ok() {
+                    projection?;
+                }
             }
             let result = result.ctx(DecodeError::Interval, |error| {
                 frame!("jpeg.entropy", scan = number, interval, offset = start)
                     .with_reason(error.diagnostic())
             })?;
-            if let (Some(target), Some(trace)) = (&mut target, result.trace) {
+            if let (Request::Block(target), Some(trace)) = (&mut request, result.trace) {
                 target.scans.push(trace);
             }
         }
     }
     Ok(planes)
+}
+
+enum Pass {
+    Apply,
+    Trace(usize, usize),
+    Record(Window),
+    Replay(Replay),
 }
 
 struct Interval<'a> {
@@ -80,7 +121,7 @@ struct Interval<'a> {
     start: usize,
     precision: Precision,
     planes: &'a mut [Coefficients],
-    target: Option<(usize, usize)>,
+    pass: Pass,
     cancelled: &'a mut dyn FnMut() -> bool,
 }
 
@@ -98,31 +139,43 @@ struct CodedInterval {
     trace: Option<BlockScan>,
 }
 
-impl WireDecodeWith<Interval<'_>> for CodedInterval {
+impl WireDecodeWith<&mut Interval<'_>> for CodedInterval {
     type Error = DecodeError;
     fn decode_with<B: Buf + Clone>(
         reader: &mut ByteReader<B>,
-        ctx: Interval<'_>,
+        ctx: &mut Interval<'_>,
     ) -> DecodeResult<Self> {
         Self::decode_wire_with(reader, ctx)
     }
 }
 
-impl WireInspectWith<Interval<'_>> for CodedInterval {
+impl WireInspectWith<&mut Interval<'_>> for CodedInterval {
     type Error = DecodeError;
     const SCHEMA: &'static StructSchema = &Self::SCHEMA;
 
-    fn decode_wire_with<C: ByteCursor>(c: &mut C, ctx: Interval<'_>) -> DecodeResult<Self> {
+    fn decode_wire_with<C: ByteCursor>(c: &mut C, ctx: &mut Interval<'_>) -> DecodeResult<Self> {
         let f = Self::F;
         c.msb_bits(f.data, c.remaining(), |b| {
-            let mut bits = Bits::at(ctx.start);
-            let mut predictors = [0; super::layout::MAX_COMPONENTS];
-            let mut pending = None;
+            let mut state = State::at(ctx.start);
             let mut trace = None;
-            for mcu in ctx.mcus {
+            let mut mcus = ctx.mcus.clone();
+            loop {
+                let mcu = match &mut ctx.pass {
+                    Pass::Replay(page) => page.advance(b, f.mcu, &mut state)?,
+                    _ => mcus.next(),
+                };
+                let Some(mcu) = mcu else { break };
                 if (ctx.cancelled)() {
                     return Err(DecodeError::Cancelled);
                 }
+                if let Pass::Record(view) = &mut ctx.pass {
+                    view.begin(mcu, &state);
+                }
+                let State {
+                    bits,
+                    predictors,
+                    pending,
+                } = &mut state;
                 let (x, y) = ctx.scan.mcus.position(mcu);
                 b.scope_indexed(f.mcu, mcu as u32, |b| {
                     for (i, selector) in ctx.scan.selectors.iter().enumerate() {
@@ -133,7 +186,8 @@ impl WireInspectWith<Interval<'_>> for CodedInterval {
                             for n in 0..units.len() {
                                 let (u, v) = units.position(n);
                                 let slot = (y * units.rows + v) * plane.stride + x * units.cols + u;
-                                let selected = ctx.target == Some((component, slot));
+                                let selected =
+                                    matches!(ctx.pass, Pass::Trace(c,n) if (c,n)==(component,slot));
                                 if selected {
                                     let start = bits.position();
                                     trace = Some(BlockScan {
@@ -146,19 +200,31 @@ impl WireInspectWith<Interval<'_>> for CodedInterval {
                                         tokens: Vec::new(),
                                     });
                                 }
+                                let mut restored;
+                                let block = match &mut ctx.pass {
+                                    Pass::Apply | Pass::Trace(..) => &mut plane.blocks[slot],
+                                    Pass::Record(page) => {
+                                        page.save(&plane.blocks[slot]);
+                                        &mut plane.blocks[slot]
+                                    }
+                                    Pass::Replay(page) => {
+                                        restored = page.block()?;
+                                        &mut restored
+                                    }
+                                };
                                 b.scope_indexed(f.block, n as u32, |b| {
                                     BlockReader {
                                         header: ctx.scan.header,
                                         precision: ctx.precision,
-                                        bits: &mut bits,
+                                        bits,
                                         trace: trace.as_mut().filter(|_| selected),
                                     }
                                     .read(
                                         b,
                                         selector.coding,
-                                        &mut plane.blocks[slot],
+                                        block,
                                         &mut predictors[component],
-                                        &mut pending,
+                                        pending,
                                     )
                                 })?;
                                 if selected && let Some(event) = &mut trace {
@@ -170,11 +236,17 @@ impl WireInspectWith<Interval<'_>> for CodedInterval {
                     }
                     Ok::<_, DecodeError>(())
                 })?;
+                if let Pass::Record(view) = &mut ctx.pass {
+                    view.commit(state.bits.position());
+                }
             }
-            if pending.is_some() {
+            if let Pass::Record(view) = &mut ctx.pass {
+                view.tail(&state);
+            }
+            if state.pending.is_some() {
                 return Err(invalid("eob_run_past_interval", ctx.interval as i64));
             }
-            bits.finish(b)?;
+            state.bits.finish(b)?;
             Ok(Self { trace })
         })
     }
@@ -199,7 +271,7 @@ mod tests {
             start: 920,
             precision: Precision::Twelve,
             planes,
-            target: Some((0, 3)),
+            pass: Pass::Trace(0, 3),
             cancelled,
         }
     }
@@ -233,12 +305,14 @@ mod tests {
         segmented.drain(..lead);
         segmented.extend(&bytes[1..]);
         assert_eq!(segmented.as_slices().0.len(), 1);
-        let expected =
-            CodedInterval::decode_with_exact(segmented, context(scan, &mut plain, &mut || false))
-                .unwrap();
+        let expected = CodedInterval::decode_with_exact(
+            segmented,
+            &mut context(scan, &mut plain, &mut || false),
+        )
+        .unwrap();
         let report = CodedInterval::inspect_bytes_with(
             bytes.clone(),
-            context(scan, &mut traced, &mut || false),
+            &mut context(scan, &mut traced, &mut || false),
         );
         let actual = report.parsed.unwrap();
         assert_eq!(actual.trace, expected.trace);
@@ -277,12 +351,16 @@ mod tests {
             let mut plain = fresh();
             let mut traced = fresh();
             let mut reader = ByteReader::from_bytes(raw.clone());
-            let error =
-                CodedInterval::decode_with(&mut reader, context(scan, &mut plain, &mut || false))
-                    .err()
-                    .unwrap();
-            let (report, tail) =
-                CodedInterval::inspect_prefix_with(raw, context(scan, &mut traced, &mut || false));
+            let error = CodedInterval::decode_with(
+                &mut reader,
+                &mut context(scan, &mut plain, &mut || false),
+            )
+            .err()
+            .unwrap();
+            let (report, tail) = CodedInterval::inspect_prefix_with(
+                raw,
+                &mut context(scan, &mut traced, &mut || false),
+            );
             assert_eq!(tail, reader.into_inner());
             assert_eq!(
                 error.diagnostic(),

@@ -6,6 +6,7 @@ mod error;
 mod huffman;
 mod idct;
 mod layout;
+mod page;
 mod plan;
 mod scan;
 mod trace;
@@ -20,6 +21,7 @@ use crate::JpegImage;
 pub use entropy::{AdditionalBits, Correction};
 pub use error::{DecodeError, DecodeResult};
 pub use huffman::Codeword;
+pub use page::inspect;
 pub use trace::{BlockScan, BlockTrace, Token};
 
 use idct::SIDE;
@@ -102,7 +104,7 @@ fn reconstruct(
 ) -> DecodeResult<DecodedImage> {
     let plan = Plan::prepare(&image)?;
     let precision = image.frame().precision;
-    let coefficients = scan::read(&raw, &plan, precision, None, cancelled)?;
+    let coefficients = scan::read(&raw, &plan, precision, scan::Request::Picture, cancelled)?;
     let mut planes = Vec::with_capacity(coefficients.len());
     for ((layout, quantizer), input) in plan.planes.into_iter().zip(coefficients) {
         if cancelled() {
@@ -169,7 +171,7 @@ pub fn trace_block(
         &raw,
         &plan,
         image.frame().precision,
-        Some(&mut target),
+        scan::Request::Block(&mut target),
         cancelled,
     )?;
     Ok(BlockTrace {

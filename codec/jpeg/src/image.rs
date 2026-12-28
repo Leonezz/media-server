@@ -19,6 +19,7 @@ const MAX_SEGMENTS: usize = 262_144;
 /// alone is not proof that a decoder can reconstruct the samples.
 #[derive(Debug, Clone, PartialEq, Eq, WireSchema)]
 #[wire(spec = media_standards::T81_1992, syntax = "Annex B.2.1", semantics = "Annex B.2.1")]
+#[wire_scope(codestream, doc = "Complete compressed image from SOI through EOI.")]
 #[wire_scope(segment, doc = "Marker and its parameters, in physical order.")]
 pub struct JpegImage {
     #[wire(skip)]
@@ -84,6 +85,12 @@ impl WireInspect for JpegImage {
     type Error = JpegError;
     const SCHEMA: &'static StructSchema = &Self::SCHEMA;
     fn decode_wire<C: ByteCursor>(c: &mut C) -> JpegResult<Self> {
+        c.scope(Self::F.codestream, Self::read_codestream)
+    }
+}
+
+impl JpegImage {
+    fn read_codestream<C: ByteCursor>(c: &mut C) -> JpegResult<Self> {
         let size = c.remaining();
         let mut state = ImageState::default();
         let mut segments = Vec::new();

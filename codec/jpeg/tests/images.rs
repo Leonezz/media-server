@@ -389,6 +389,10 @@ fn only_identified_jfif_app0_owns_a_thumbnail() {
 #[path = "images/decode.rs"]
 mod decode;
 
+#[cfg(feature = "decode")]
+#[path = "images/inspect.rs"]
+mod inspect;
+
 // cjpeg 3.2.1 -rgb and -grayscale -precision 12. Same seeded P6 generator
 // as the 19×11 vectors in images/decode.rs, with 11×7 and -quality 85.
 // The first 8 columns of the grayscale input are zero for a black DC block.

@@ -61,14 +61,14 @@ fn restart_resets_dc_and_preserves_the_location_of_both_intervals() {
     assert_eq!(trace.samples(), [[130; 8]; 8]);
 }
 
-fn progressive_header() -> Vec<u8> {
+pub(super) fn progressive_header() -> Vec<u8> {
     let mut bytes = grey();
     bytes.truncate(142);
     bytes[130] = 0xc2;
     bytes
 }
 
-fn scan(bytes: &mut Vec<u8>, band: [u8; 3], data: &[u8]) {
+pub(super) fn scan(bytes: &mut Vec<u8>, band: [u8; 3], data: &[u8]) {
     bytes.extend([0xff, 0xda, 0, 8, 1, 1, 0]);
     bytes.extend(band);
     bytes.extend(data);
