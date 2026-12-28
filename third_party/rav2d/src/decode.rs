@@ -4317,6 +4317,15 @@ pub fn decode_frame(
     Ok(())
 }
 
+/// AV2 §7.13.3.16. A scaled reference still uses the global warp matrix.
+/// Its scale selects the extended filter at prediction time.
+fn global_warp_allowed(header: &FrameHeader, index: usize) -> bool {
+    let mut gm = header.gmv.m[index];
+    gm.wm_type > crate::headers::WarpedMotionType::Translation
+        && header.force_integer_mv == 0
+        && crate::warpmv::get_shear_params(&mut gm) == 0
+}
+
 /// Build a `FrameContext` from the decoder context's parsed headers and tile
 /// data, then run the single-threaded decode.
 ///
@@ -4411,9 +4420,7 @@ pub fn submit_frame(c: &mut crate::internal::DecoderContext, n_tc: i32) -> Resul
 
     // ---- Reference-frame setup (decode.c:5406-5443) ------------------------
     // Validate each signalled reference, share its picture into `fc.refp[i]`,
-    // and compute the per-ref scaling / global-warp-allowed flags. Single-ref
-    // bring-up: scaled references (svc != 0) are validated but the scaled-MC
-    // path is a follow-up; an unequal-dimension ref triggers the deferral note.
+    // and compute its scale and global warp eligibility.
     let mut ref_coded_width = [0i32; 7];
     if is_inter_or_switch {
         for i in 0..7 {
@@ -4455,11 +4462,7 @@ pub fn submit_frame(c: &mut crate::internal::DecoderContext, n_tc: i32) -> Resul
                 fc.svc[i][0].scale = 0;
                 fc.svc[i][1].scale = 0;
             }
-            let mut gm = frame_hdr.gmv.m[i];
-            fc.gmv_warp_allowed[i] = (gm.wm_type > crate::headers::WarpedMotionType::Translation
-                && frame_hdr.force_integer_mv == 0
-                && crate::warpmv::get_shear_params(&mut gm) == 0
-                && fc.svc[i][0].scale == 0) as u8;
+            fc.gmv_warp_allowed[i] = global_warp_allowed(&frame_hdr, i) as u8;
         }
     }
 
@@ -9835,7 +9838,7 @@ fn bawp_plane<BD: crate::pixel::BitDepth>(
 /// Motion-compensate one plane of a single reference into `dst` (8bpc), mirroring
 /// the unscaled branch of `mc()` (recon_tmpl.c:1569-1610). `mvx`/`mvy` are the
 /// block MV (1/8-pel luma units). Uses the proper separable 8-tap / bilinear
-/// primitives from `mc.rs`. Scaled references (svc.scale != 0) are not handled.
+/// primitives from `mc.rs`. Scaled references use `inter_mc_plane_scaled`.
 #[allow(clippy::too_many_arguments)]
 fn inter_mc_plane_8bpc<BD: crate::pixel::BitDepth>(
     bd: BD,
@@ -10021,6 +10024,12 @@ enum ScaledDst<'a, P> {
     Prep(&'a mut [i16], usize),
 }
 
+/// AV2 §7.13.3.17, Q4 position to Q10, including the filter rounding bias.
+fn scaled_position(val: i32, scale: i32) -> i32 {
+    let tmp = val as i64 * scale as i64 + (scale as i64 - 0x4000) * 8;
+    apply_sign64((tmp.abs() + 128) >> 8, tmp) + 32
+}
+
 /// Scaled-reference motion compensation for one plane. Port of the
 /// `refp != &f->cur` branch of dav2d's `mc()` (recon_tmpl.c): computes the
 /// scaled source window, emulates the edge into a scratch buffer when it
@@ -10064,12 +10073,8 @@ fn inter_mc_plane_scaled<BD: crate::pixel::BitDepth>(
 
     let orig_pos_x = (bx * h_mul << 4) + mvx * (1 << (plss_hor == 0) as i32);
     let orig_pos_y = (by * v_mul << 4) + mvy * (1 << (plss_ver == 0) as i32);
-    let scale_mv = |val: i32, scale: i32| -> i32 {
-        let tmp = val as i64 * scale as i64 + (scale as i64 - 0x4000) * 8;
-        crate::intops::apply_sign64((tmp.abs() + 128) >> 8, tmp) + 32
-    };
-    let pos_x = scale_mv(orig_pos_x, svc[0].scale);
-    let pos_y = scale_mv(orig_pos_y, svc[1].scale);
+    let pos_x = scaled_position(orig_pos_x, svc[0].scale);
+    let pos_y = scaled_position(orig_pos_y, svc[1].scale);
     let step_x = svc[0].step;
     let step_y = svc[1].step;
 
@@ -10078,12 +10083,7 @@ fn inter_mc_plane_scaled<BD: crate::pixel::BitDepth>(
     let right = ((pos_x + (bw4 * h_mul - 1) * step_x) >> 10) + 1;
     let bottom = ((pos_y + (bh4 * v_mul - 1) * step_y) >> 10) + 1;
 
-    // Reference plane dimensions use the PLANE subsampling in both the round-up
-    // and the shift (dav2d mc(): `(w + ss_hor) >> ss_hor` with plane ss), so
-    // luma is exactly `w`, not `w + frame_ss`. Mixing frame and plane ss here
-    // left luma one column/row too wide and corrupted the right/bottom emu clamp.
-    let rw = (ref_pic.p.w + plss_hor) >> plss_hor;
-    let rh = (ref_pic.p.h + plss_ver) >> plss_ver;
+    let (rw, rh) = ref_plane_extent(ref_pic, plss_hor, plss_ver);
     let w = (bw4 * h_mul) as usize;
     let h = (bh4 * v_mul) as usize;
 
@@ -10325,34 +10325,17 @@ fn ref_plane_rows(pic: &crate::picture::Picture, pl: usize) -> usize {
     (((pic.p.h + 7) & !7) >> ss_ver) as usize
 }
 
-/// The area a warp may read from `ref_pic`, in samples of plane `pl`.
-///
-/// dav2d clips warp reads to the current frame (`f->bw * 4`, `f->bh * 4`) and
-/// has no scaled warp ("no scaled support", recon_tmpl.c). AV2 allows warping
-/// from a reference of another size, and dav2d then reads past the reference
-/// buffer. For such a reference clip to what it actually holds instead; for an
-/// unscaled one the extent is the current frame's, so output stays bit-exact.
-fn warp_ref_extent(
-    ref_pic: &crate::picture::Picture,
-    plss_hor: i32,
-    plss_ver: i32,
-    frame_w: i32,
-    frame_h: i32,
-    ref_scaled: bool,
-) -> (i32, i32) {
-    if !ref_scaled {
-        return (frame_w, frame_h);
-    }
-    let ref_w = (ref_pic.p.w + plss_hor) >> plss_hor;
-    let ref_h = (ref_pic.p.h + plss_ver) >> plss_ver;
-    (imin(frame_w, ref_w), imin(frame_h, ref_h))
+/// AV2 §7.13.3.18 and §7.13.3.20 clip to the reconstructed MI grid.
+/// The scale itself uses the unrounded coded dimensions.
+fn ref_plane_extent(pic: &crate::picture::Picture, ss_hor: i32, ss_ver: i32) -> (i32, i32) {
+    (
+        ((pic.p.w + 7) & !7) >> ss_hor,
+        ((pic.p.h + 7) & !7) >> ss_ver,
+    )
 }
 
-/// Warp-affine motion compensation for a block plane (recon_tmpl.c
-/// `warp_affine`, affine path). Predicts the block in 8x8 sub-tiles using the
-/// derived warp matrix `wmp`. Only the affine sub-path is implemented (block is
-/// >= 8px and `wmp.affine`); callers gate on those conditions, falling back to
-/// translational MC otherwise. 8bpc luma + chroma (with subsampling).
+/// 8x8 affine kernel for unscaled references. Smaller blocks, scaled
+/// references and matrices outside the shear limits use the extended filter.
 #[allow(clippy::too_many_arguments)]
 fn warp_affine_plane_8bpc<BD: crate::pixel::BitDepth>(
     bd: BD,
@@ -10366,23 +10349,13 @@ fn warp_affine_plane_8bpc<BD: crate::pixel::BitDepth>(
     wmp: &crate::headers::WarpedMotionParams,
     ss_hor: i32,
     ss_ver: i32,
-    frame_bw: i32,
-    frame_bh: i32,
-    ref_scaled: bool,
 ) {
     let plss_ver = if pl != 0 { ss_ver } else { 0 };
     let plss_hor = if pl != 0 { ss_hor } else { 0 };
     let h_mul = 4 >> plss_hor;
     let v_mul = 4 >> plss_ver;
     let mat = &wmp.matrix;
-    let (width, height) = warp_ref_extent(
-        ref_pic,
-        plss_hor,
-        plss_ver,
-        frame_bw * 4 >> plss_hor,
-        frame_bh * 4 >> plss_ver,
-        ref_scaled,
-    );
+    let (width, height) = ref_plane_extent(ref_pic, plss_hor, plss_ver);
     let ref_stride =
         ref_pic.stride[(pl != 0) as usize].unsigned_abs() / std::mem::size_of::<BD::Pixel>();
     let ref_data: &[BD::Pixel] = match ref_pic.data[pl] {
@@ -10470,6 +10443,129 @@ fn warp_affine_plane_8bpc<BD: crate::pixel::BitDepth>(
     }
 }
 
+/// AV2 §7.13.3.20. A scaled warp uses the extended filter even for a
+/// shear-valid matrix. Each 8x8 window clips its 4x4 predictions to the
+/// area selected by the window's motion vector.
+#[allow(clippy::too_many_arguments)]
+fn scaled_ext_warp<BD: BitDepth>(
+    bd: BD,
+    mut out: ScaledDst<'_, BD::Pixel>,
+    src: &[BD::Pixel],
+    stride: usize,
+    reference: [i32; 2],
+    origin: [i32; 2],
+    block: [i32; 2],
+    frame: [i32; 2],
+    sub: [i32; 2],
+    mat: &[i32; 6],
+    svc: [ScalableMotionParams; 2],
+) {
+    const MV_BORDER: i32 = 128;
+    const MV_LIMIT: i64 = (1 << 16) - 1;
+    // Four samples at a step of at most two, plus the padded filter.
+    const EDGE: usize = 3 * 2 + 8;
+    let mut edge = [BD::Pixel::default(); EDGE * EDGE];
+    let project = |x: i32, y: i32| {
+        let x = i64::from(origin[0] + (x << sub[0]));
+        let y = i64::from(origin[1] + (y << sub[1]));
+        [
+            i64::from(mat[2]) * x + i64::from(mat[3]) * y + i64::from(mat[0]),
+            i64::from(mat[4]) * x + i64::from(mat[5]) * y + i64::from(mat[1]),
+        ]
+    };
+    let [sw, sh] = block.map(|v| v.min(8));
+    let [dx, dy] = svc.map(|s| s.step);
+    for y in (0..block[1]).step_by(8) {
+        for x in (0..block[0]).step_by(8) {
+            let center = project(x + sw / 2, y + sh / 2);
+            let bounds = |axis: usize, offset: i32, span: i32| {
+                let ss = sub[axis];
+                let base = origin[axis];
+                let coord = base + ((offset + span / 2) << ss);
+                // get_sub_block_warp_mv(..., rnd = 0), in eighth-pixels.
+                let delta = (center[axis] - (i64::from(coord) << 16)) >> 13;
+                let mv = iclip(
+                    delta.clamp(-MV_LIMIT, MV_LIMIT) as i32,
+                    -(base + (block[axis] << ss)) * 8 - MV_BORDER,
+                    (frame[axis] - base) * 8 + MV_BORDER,
+                );
+                let orig = (((base >> ss) + offset) << 4) + ((2 * mv) >> ss);
+                let start = scaled_position(orig, svc[axis].scale);
+                let last = start + svc[axis].step * (span - 1);
+                let end = reference[axis] - 1;
+                (
+                    iclip((start >> 10) - 3, 0, end),
+                    iclip((last >> 10) + 4, 0, end),
+                )
+            };
+            let (left, right) = bounds(0, x, sw);
+            let (top, bottom) = bounds(1, y, sh);
+            for yy in (y..y + sh).step_by(4) {
+                for xx in (x..x + sw).step_by(4) {
+                    let dst = project(xx + 2, yy + 2);
+                    let position = |axis: usize| {
+                        let q16 = (dst[axis] >> sub[axis]) - (2 << 16);
+                        let scaled = q16 * i64::from(svc[axis].scale);
+                        let val = (scaled + (1 << 13) - i64::from(scaled < 0)) >> 14;
+                        // The steps are multiples of 64 in Q16, so one bias
+                        // rounds every sample to its nearest 1/64 phase.
+                        ((val + (1 << 9)) >> 6) as i32
+                    };
+                    let px = position(0);
+                    let py = position(1);
+                    let mx = px & 0x3ff;
+                    let my = py & 0x3ff;
+                    crate::mc::emu_edge(
+                        (((mx + 3 * dx) >> 10) + 8) as usize,
+                        (((my + 3 * dy) >> 10) + 8) as usize,
+                        (right - left + 1) as usize,
+                        (bottom - top + 1) as usize,
+                        ((px >> 10) - 3 - left) as isize,
+                        ((py >> 10) - 3 - top) as isize,
+                        &mut edge,
+                        EDGE,
+                        &src[top as usize * stride + left as usize..],
+                        stride,
+                    );
+                    const START: usize = 3 * EDGE + 3;
+                    match &mut out {
+                        ScaledDst::Put(p, s) => crate::mc::put_8tap_scaled(
+                            bd,
+                            &mut p[yy as usize * *s + xx as usize..],
+                            *s,
+                            &edge,
+                            START,
+                            EDGE as isize,
+                            4,
+                            4,
+                            mx,
+                            my,
+                            dx,
+                            dy,
+                            crate::mc::EXT_WARP,
+                        ),
+                        ScaledDst::Prep(p, s) => crate::mc::prep_8tap_scaled(
+                            bd,
+                            &mut p[yy as usize * *s + xx as usize..],
+                            *s,
+                            &edge,
+                            START,
+                            EDGE as isize,
+                            4,
+                            4,
+                            mx,
+                            my,
+                            dx,
+                            dy,
+                            crate::mc::EXT_WARP,
+                        ),
+                    }
+                }
+            }
+        }
+    }
+}
+
 /// Non-affine / small-block warp MC (dav2d `ext_warp`, recon_tmpl.c:1720). Used
 /// for warp blocks where the 8x8 affine kernel does not apply: non-affine warp
 /// types, or after subsampling a block becomes < 8 in either dimension (e.g.
@@ -10490,21 +10586,14 @@ fn ext_warp_plane_8bpc<BD: crate::pixel::BitDepth>(
     ss_ver: i32,
     frame_bw: i32,
     frame_bh: i32,
-    ref_scaled: bool,
+    svc: [ScalableMotionParams; 2],
 ) {
     let plss_ver = if pl != 0 { ss_ver } else { 0 };
     let plss_hor = if pl != 0 { ss_hor } else { 0 };
     let h_mul = 4 >> plss_hor;
     let v_mul = 4 >> plss_ver;
     let mat = &wmp.matrix;
-    let (w, h) = warp_ref_extent(
-        ref_pic,
-        plss_hor,
-        plss_ver,
-        frame_bw * 4 >> plss_hor,
-        frame_bh * 4 >> plss_ver,
-        ref_scaled,
-    );
+    let (w, h) = ref_plane_extent(ref_pic, plss_hor, plss_ver);
     let ref_stride =
         ref_pic.stride[(pl != 0) as usize].unsigned_abs() / std::mem::size_of::<BD::Pixel>();
     let ref_data: &[BD::Pixel] = match ref_pic.data[pl] {
@@ -10519,6 +10608,21 @@ fn ext_warp_plane_8bpc<BD: crate::pixel::BitDepth>(
 
     let blk_w = b_dim[0] as i32 * h_mul;
     let blk_h = b_dim[1] as i32 * v_mul;
+    if svc[0].scale != 0 {
+        return scaled_ext_warp(
+            bd,
+            ScaledDst::Put(dst, dst_stride),
+            ref_data,
+            ref_stride,
+            [w, h],
+            [bx * 4, by * 4],
+            [blk_w, blk_h],
+            [frame_bw * 4, frame_bh * 4],
+            [plss_hor, plss_ver],
+            mat,
+            svc,
+        );
+    }
     let sw = imin(blk_w, 8);
     let hsw = sw >> 1;
     let sh = imin(blk_h, 8);
@@ -10642,28 +10746,24 @@ fn warp_affine_plane_prep_8bpc<BD: crate::pixel::BitDepth>(
     ss_ver: i32,
     frame_bw: i32,
     frame_bh: i32,
-    ref_scaled: bool,
+    svc: [ScalableMotionParams; 2],
 ) {
     let plss_ver = if pl != 0 { ss_ver } else { 0 };
     let plss_hor = if pl != 0 { ss_hor } else { 0 };
     let h_mul = 4 >> plss_hor;
     let v_mul = 4 >> plss_ver;
-    if wmp.affine == 0 || imin(b_dim[0] as i32 * h_mul, b_dim[1] as i32 * v_mul) < 8 {
+    if svc[0].scale != 0
+        || wmp.affine == 0
+        || imin(b_dim[0] as i32 * h_mul, b_dim[1] as i32 * v_mul) < 8
+    {
         ext_warp_plane_prep_8bpc::<BD>(
             bd, tmp, tmp_stride, ref_pic, pl, bx, by, b_dim, wmp, ss_hor, ss_ver, frame_bw,
-            frame_bh, ref_scaled,
+            frame_bh, svc,
         );
         return;
     }
     let mat = &wmp.matrix;
-    let (width, height) = warp_ref_extent(
-        ref_pic,
-        plss_hor,
-        plss_ver,
-        frame_bw * 4 >> plss_hor,
-        frame_bh * 4 >> plss_ver,
-        ref_scaled,
-    );
+    let (width, height) = ref_plane_extent(ref_pic, plss_hor, plss_ver);
     let ref_stride =
         ref_pic.stride[(pl != 0) as usize].unsigned_abs() / std::mem::size_of::<BD::Pixel>();
     let ref_data: &[BD::Pixel] = match ref_pic.data[pl] {
@@ -10771,21 +10871,14 @@ fn ext_warp_plane_prep_8bpc<BD: crate::pixel::BitDepth>(
     ss_ver: i32,
     frame_bw: i32,
     frame_bh: i32,
-    ref_scaled: bool,
+    svc: [ScalableMotionParams; 2],
 ) {
     let plss_ver = if pl != 0 { ss_ver } else { 0 };
     let plss_hor = if pl != 0 { ss_hor } else { 0 };
     let h_mul = 4 >> plss_hor;
     let v_mul = 4 >> plss_ver;
     let mat = &wmp.matrix;
-    let (w, h) = warp_ref_extent(
-        ref_pic,
-        plss_hor,
-        plss_ver,
-        frame_bw * 4 >> plss_hor,
-        frame_bh * 4 >> plss_ver,
-        ref_scaled,
-    );
+    let (w, h) = ref_plane_extent(ref_pic, plss_hor, plss_ver);
     let ref_stride =
         ref_pic.stride[(pl != 0) as usize].unsigned_abs() / std::mem::size_of::<BD::Pixel>();
     let ref_data: &[BD::Pixel] = match ref_pic.data[pl] {
@@ -10800,6 +10893,21 @@ fn ext_warp_plane_prep_8bpc<BD: crate::pixel::BitDepth>(
 
     let blk_w = b_dim[0] as i32 * h_mul;
     let blk_h = b_dim[1] as i32 * v_mul;
+    if svc[0].scale != 0 {
+        return scaled_ext_warp(
+            bd,
+            ScaledDst::Prep(tmp, tmp_stride),
+            ref_data,
+            ref_stride,
+            [w, h],
+            [bx * 4, by * 4],
+            [blk_w, blk_h],
+            [frame_bw * 4, frame_bh * 4],
+            [plss_hor, plss_ver],
+            mat,
+            svc,
+        );
+    }
     let sw = imin(blk_w, 8);
     let hsw = sw >> 1;
     let sh = imin(blk_h, 8);
@@ -12092,8 +12200,7 @@ fn splat_tworef_mv<BD: crate::pixel::BitDepth>(
 ///    that seg mask.
 /// OPFL/refine-MV blocks (inter_mode >= OPFL_NEARMV_NEARMV, or refine_mv on an
 /// AVG block) fill `tmp[0]`/`tmp[1]` via `opfl_pred_luma` / `rmv_uvpred` instead
-/// of the plain two-reference MC loop; warp-compound / TIP / scaled refs are
-/// handled elsewhere. After blend, the parsed residual is added with the same
+/// of the two-reference MC loop. After blending, add the residual with the same
 /// per-TU walk as the single-ref path.
 #[allow(clippy::too_many_arguments)]
 fn recon_b_inter_compound<BD: crate::pixel::BitDepth>(
@@ -12222,15 +12329,10 @@ fn recon_b_inter_compound_unit<BD: crate::pixel::BitDepth>(
         let bw4d = bdim[0] as i32;
         let bh4d = bdim[1] as i32;
         for i in 0..2 {
-            let mut gmv = recon.frm_hdr.gmv.m[refs[i] as usize];
-            let gmv_warp_allowed = gmv.wm_type > crate::headers::WarpedMotionType::Translation
-                && force_integer_mv == 0
-                && crate::warpmv::get_shear_params(&mut gmv) == 0
-                && recon.svc[refs[i] as usize][0].scale == 0;
             let warp = force_integer_mv == 0
                 && ((inter_mode == CompInterPredMode::GlobalMvGlobalMv as u8
                     && imin(bw4d, bh4d) > 1
-                    && gmv_warp_allowed)
+                    && global_warp_allowed(recon.frm_hdr, refs[i] as usize))
                     || (motion_mode == MotionMode::WarpCausal as u8
                         && recon.warpmv[i].wm_type > crate::headers::WarpedMotionType::Invalid));
             warp_use[i] = warp;
@@ -12276,7 +12378,7 @@ fn recon_b_inter_compound_unit<BD: crate::pixel::BitDepth>(
                         ss_ver,
                         fi.bw,
                         fi.bh,
-                        recon.svc[refs[i] as usize][0].scale != 0,
+                        recon.svc[refs[i] as usize],
                     );
                 } else {
                     inter_mc_plane_prep_8bpc(
@@ -12647,7 +12749,7 @@ fn recon_b_inter_compound_unit<BD: crate::pixel::BitDepth>(
                             ss_ver,
                             fi.bw,
                             fi.bh,
-                            recon.svc[refs[i] as usize][0].scale != 0,
+                            recon.svc[refs[i] as usize],
                         );
                     } else {
                         inter_mc_plane_prep_8bpc(
@@ -14945,8 +15047,7 @@ fn recon_b_inter<BD: crate::pixel::BitDepth>(
     let ss_ver = recon.frame.ss_ver;
 
     // Compound (two-ref) prediction: predict both refs into i16 tmp buffers and
-    // blend per `comp_type` (recon_tmpl.c:3180-3267). Scaled refs / TIP / OPFL /
-    // warp-compound are not present in the bring-up clip and are deferred.
+    // blend per `comp_type` (recon_tmpl.c:3180-3267).
     let is_compound = ref1 >= 0 && (ref1 as usize) < 7;
     if is_compound {
         return recon_b_inter_compound(
@@ -14985,15 +15086,10 @@ fn recon_b_inter<BD: crate::pixel::BitDepth>(
         let bdim = &BLOCK_DIMENSIONS[lbs as u8 as usize];
         let bw4 = bdim[0] as i32;
         let bh4 = bdim[1] as i32;
-        let mut gmv = recon.frm_hdr.gmv.m[ref0 as usize];
-        let gmv_warp_allowed = gmv.wm_type > crate::headers::WarpedMotionType::Translation
-            && recon.frm_hdr.force_integer_mv == 0
-            && crate::warpmv::get_shear_params(&mut gmv) == 0
-            && recon.svc[ref0 as usize][0].scale == 0;
         recon.frm_hdr.force_integer_mv == 0
             && ((inter_mode == crate::levels::InterPredMode::GlobalMv as u8
                 && imin(bw4, bh4) > 1
-                && gmv_warp_allowed)
+                && global_warp_allowed(recon.frm_hdr, ref0 as usize))
                 || (motion_mode >= MotionMode::WarpCausal as u8
                     && recon.warpmv[0].wm_type > crate::headers::WarpedMotionType::Invalid))
     };
@@ -15036,7 +15132,7 @@ fn recon_b_inter<BD: crate::pixel::BitDepth>(
             // dav2d warp_affine (recon_tmpl.c:1817): the 8x8 affine kernel only
             // applies for affine warps where the (subsampled) block is >= 8 in
             // both dims; otherwise ext_warp.
-            if wmp.affine != 0 && imin(bw4 * 4, bh4 * 4) >= 8 {
+            if !ref_scaled && wmp.affine != 0 && imin(bw4 * 4, bh4 * 4) >= 8 {
                 warp_affine_plane_8bpc(
                     bd,
                     &mut recon.dst_y[dst_off..],
@@ -15049,9 +15145,6 @@ fn recon_b_inter<BD: crate::pixel::BitDepth>(
                     &wmp,
                     ss_hor,
                     ss_ver,
-                    fi.bw,
-                    fi.bh,
-                    ref_scaled,
                 );
             } else {
                 ext_warp_plane_8bpc(
@@ -15068,7 +15161,7 @@ fn recon_b_inter<BD: crate::pixel::BitDepth>(
                     ss_ver,
                     fi.bw,
                     fi.bh,
-                    ref_scaled,
+                    recon.svc[ref0 as usize],
                 );
             }
         } else {
@@ -15275,7 +15368,9 @@ fn recon_b_inter<BD: crate::pixel::BitDepth>(
         };
         // Chroma warp eligibility for the 8x8 affine kernel uses the chroma
         // block dims after subsampling (dav2d warp_affine, recon_tmpl.c:1817).
-        let c_affine = c_wmp.affine != 0 && imin(cbw4 * (4 >> ss_hor), cbh4 * (4 >> ss_ver)) >= 8;
+        let c_affine = !ref_scaled
+            && c_wmp.affine != 0
+            && imin(cbw4 * (4 >> ss_hor), cbh4 * (4 >> ss_ver)) >= 8;
         for pl in (1..3).filter(|_| !sub8x8 && do_chroma_mc) {
             let dst_off = 4 * ((cby >> ss_ver) as usize * uv_stride + (cbx >> ss_hor) as usize);
             let dst: &mut [BD::Pixel] = if pl == 1 {
@@ -15287,12 +15382,23 @@ fn recon_b_inter<BD: crate::pixel::BitDepth>(
                 if c_affine {
                     warp_affine_plane_8bpc(
                         bd, dst, uv_stride, &refp, pl, cbx, cby, cb_dim, &c_wmp, ss_hor, ss_ver,
-                        fi.bw, fi.bh, ref_scaled,
                     );
                 } else {
                     ext_warp_plane_8bpc(
-                        bd, dst, uv_stride, &refp, pl, cbx, cby, cb_dim, &c_wmp, ss_hor, ss_ver,
-                        fi.bw, fi.bh, ref_scaled,
+                        bd,
+                        dst,
+                        uv_stride,
+                        &refp,
+                        pl,
+                        cbx,
+                        cby,
+                        cb_dim,
+                        &c_wmp,
+                        ss_hor,
+                        ss_ver,
+                        fi.bw,
+                        fi.bh,
+                        recon.svc[ref0 as usize],
                     );
                 }
             } else {

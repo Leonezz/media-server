@@ -17,7 +17,9 @@ const TIP: &[u8] = include_bytes!("../data/avm-mlayer-tip.obu");
 const ORDERING: &[u8] = include_bytes!("../data/avm-mlayer-ordering.obu");
 const TIE: &[u8] = include_bytes!("../data/avm-mlayer-tie.obu");
 const SCALED: &[u8] = include_bytes!("../data/avm-mlayer-scaled.obu");
-const MISMATCH: &[u8] = include_bytes!("../data/avm-mlayer-mismatch.obu");
+const SCALED_WARP: &[u8] = include_bytes!("../data/avm-mlayer-mismatch.obu");
+const SCALED_EDGE: &[u8] = include_bytes!("../data/avm-mlayer-edge.obu");
+const SCALED_WIDE: &[u8] = include_bytes!("../data/avm-mlayer-wide.obu");
 const FOUR: &str = "a549bf871390547c90e7cc2430c8d4d043f1e3ebb1c5e29ed5cf6ef43db6d8f3";
 const FIVE: &str = "2c6e9c6c0956bd1f402365cb4c144f668323bbac6f4dd7aca8e0696a2973ae3b";
 const SCALED_HASH: &str = "57ccb16fd72bd35e260f7ac93a29c80c2eb3746632bf7a4db4abc966253ce0ca";
@@ -550,11 +552,57 @@ fn scaled_redisplay_checks_the_actual_producer_even_at_full_output_size() {
 }
 
 #[test]
+fn scaled_warp_uses_the_reference_grid_and_preserves_following_predictions() {
+    // AVM 1.0.0 scalable_encoder, two M layers with 2:1 scaling.
+    // The 28x28 reference occupies a 32x32 MI grid. The following
+    // pictures also use the reconstructed enhancement layer.
+    for (data, width, height, count, digest) in [
+        (
+            SCALED_WARP,
+            96,
+            96,
+            1,
+            "ee4698a233987132442deb9169019959ffef82e9c135bf3c6537741a170bc096",
+        ),
+        (
+            SCALED_EDGE,
+            56,
+            56,
+            4,
+            "834a22eb0d8f138ae1c5ba2853c70213876a94c59a9f8e532a9ea9a06c5bb698",
+        ),
+        (
+            SCALED_WIDE,
+            160,
+            96,
+            1,
+            "fcf4f6db57f751d5fffbac673d8ad93bd97667cb24467a5c9b2e596576a533e5",
+        ),
+    ] {
+        let stream = units(data);
+        assert_eq!(stream.len(), count);
+        assert_eq!(
+            stream[0].frames()[1].info().reference_slots(),
+            Some(&[0][..])
+        );
+        for mode in [OutputMode::Reconstruction, OutputMode::Display] {
+            let pictures = decode_mode(&stream, mode);
+            assert_eq!(pictures.len(), 2 * count);
+            for layers in pictures.chunks_exact(2) {
+                assert_eq!(layers[0].size(), (width / 2, height / 2));
+                assert_eq!(layers[1].size(), (width, height));
+            }
+            assert_eq!(pixel_hash(&pictures), digest);
+        }
+    }
+}
+
+#[test]
 fn scaled_prediction_disagreement_never_commits_the_wrong_picture() {
-    // AVM verifies both original declarations. With the pinned backend
-    // the first 48x48 reconstruction is exact, but the following 96x96
-    // picture disagrees in Y, U and V.
-    let stream = units(MISMATCH);
+    // Corrupt only the enhancement layer's V-plane hash.
+    let mut damaged_warp = SCALED_WARP.to_vec();
+    damaged_warp[SCALED_WARP.len() - 2] ^= 1;
+    let stream = units(&damaged_warp);
     check_unit(&stream[0]).unwrap();
     let good = units(SCALED);
     let mut changed = SCALED[..168].to_vec();
@@ -594,6 +642,9 @@ fn every_embedded_layer_matches_the_independent_decoder() {
         ORDERING.to_vec(),
         TIE.to_vec(),
         SCALED.to_vec(),
+        SCALED_WARP.to_vec(),
+        SCALED_EDGE.to_vec(),
+        SCALED_WIDE.to_vec(),
         three_keys(),
         explicit_slot(),
         dependencies(),
@@ -612,9 +663,4 @@ fn every_embedded_layer_matches_the_independent_decoder() {
             assert_eq!(a, b);
         }
     }
-    let reference = grain::avm_output(&units(MISMATCH), OutputMode::Reconstruction);
-    assert_eq!(
-        format!("{:x}", Sha256::digest(reference)),
-        "ee4698a233987132442deb9169019959ffef82e9c135bf3c6537741a170bc096"
-    );
 }

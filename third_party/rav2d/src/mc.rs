@@ -382,11 +382,23 @@ pub fn sad_nxn<P: Pixel>(
     sad >> bd_min8
 }
 
+/// Select the 64-phase extended warp filter in the shared convolution kernels.
+pub(crate) const EXT_WARP: i32 = -1;
+
+// For a Q10 position, return the phase shift and filter normalization bits.
+fn scaled_filter_precision(filter_type: i32) -> (i32, i32) {
+    if filter_type == EXT_WARP {
+        (4, 7)
+    } else {
+        (6, 6)
+    }
+}
+
 fn get_h_filter(mx: i32, filter_type: i32, w: usize) -> Option<[i8; 8]> {
     if mx == 0 {
         return None;
     }
-    let f = if filter_type == -1 {
+    let f = if filter_type == EXT_WARP {
         EXT_WARP_FILTER[(mx - 1) as usize]
     } else if w > 4 {
         MC_SUBPEL_FILTERS[filter_type as usize][(mx - 1) as usize]
@@ -400,7 +412,7 @@ fn get_v_filter(my: i32, filter_type: i32, h: usize) -> Option<[i8; 8]> {
     if my == 0 {
         return None;
     }
-    let f = if filter_type == -1 {
+    let f = if filter_type == EXT_WARP {
         EXT_WARP_FILTER[(my - 1) as usize]
     } else if h > 4 {
         MC_SUBPEL_FILTERS[filter_type as usize][(my - 1) as usize]
@@ -1331,6 +1343,7 @@ pub fn put_8tap_scaled<BD: BitDepth>(
     dy: i32,
     filter_type: i32,
 ) {
+    let (phase_shift, bits) = scaled_filter_precision(filter_type);
     let intermediate_bits: i32 = intermediate_bits(bd);
     let intermediate_rnd: i32 = 1 << (intermediate_bits - 1);
     let mut mid = [[0i16; 64]; 8];
@@ -1346,7 +1359,7 @@ pub fn put_8tap_scaled<BD: BitDepth>(
 
     for _y in 0..h {
         let src_y = my >> 10;
-        let fv = get_v_filter((my & 0x3ff) >> 6, filter_type, h);
+        let fv = get_v_filter((my & 0x3ff) >> phase_shift, filter_type, h);
 
         while in_y < src_y {
             let old = order[0];
@@ -1359,10 +1372,10 @@ pub fn put_8tap_scaled<BD: BitDepth>(
             let mut ioff = 0usize;
             let row = order[7];
             for x in 0..w {
-                let fh = get_h_filter(imx >> 6, filter_type, w);
+                let fh = get_h_filter(imx >> phase_shift, filter_type, w);
                 mid[row][x] = if let Some(ref f) = fh {
                     let c = src_p + ioff;
-                    let sh = 6 - intermediate_bits;
+                    let sh = bits - intermediate_bits;
                     // dav2d DAV2D_FILTER_8TAP_RND rounds before the shift.
                     ((filter_8tap_px(src, c, f, 1) + ((1 << sh) >> 1)) >> sh) as i16
                 } else {
@@ -1380,7 +1393,8 @@ pub fn put_8tap_scaled<BD: BitDepth>(
         for x in 0..w {
             dst[dst_p + x] = if let Some(ref f) = fv {
                 let sum = filter_8tap_ring(&mid, &order, x, f);
-                bd.pixel_clip((sum + (1 << (5 + intermediate_bits))) >> (6 + intermediate_bits))
+                let sh = bits + intermediate_bits;
+                bd.pixel_clip((sum + (1 << (sh - 1))) >> sh)
             } else {
                 bd.pixel_clip((mid[order[3]][x] as i32 + intermediate_rnd) >> intermediate_bits)
             };
@@ -1439,6 +1453,7 @@ pub fn prep_8tap_scaled<BD: BitDepth>(
     dy: i32,
     filter_type: i32,
 ) {
+    let (phase_shift, bits) = scaled_filter_precision(filter_type);
     let intermediate_bits: i32 = intermediate_bits(bd);
     let bias = prep_bias(bd) as i16;
     let mut mid = [[0i16; 64]; 8];
@@ -1454,7 +1469,7 @@ pub fn prep_8tap_scaled<BD: BitDepth>(
 
     for _y in 0..h {
         let src_y = my >> 10;
-        let fv = get_v_filter((my & 0x3ff) >> 6, filter_type, h);
+        let fv = get_v_filter((my & 0x3ff) >> phase_shift, filter_type, h);
 
         while in_y < src_y {
             let old = order[0];
@@ -1467,10 +1482,10 @@ pub fn prep_8tap_scaled<BD: BitDepth>(
             let mut ioff = 0usize;
             let row = order[7];
             for x in 0..w {
-                let fh = get_h_filter(imx >> 6, filter_type, w);
+                let fh = get_h_filter(imx >> phase_shift, filter_type, w);
                 mid[row][x] = if let Some(ref f) = fh {
                     let c = src_p + ioff;
-                    let sh = 6 - intermediate_bits;
+                    let sh = bits - intermediate_bits;
                     // dav2d DAV2D_FILTER_8TAP_RND rounds before the shift.
                     ((filter_8tap_px(src, c, f, 1) + ((1 << sh) >> 1)) >> sh) as i16
                 } else {
@@ -1488,7 +1503,7 @@ pub fn prep_8tap_scaled<BD: BitDepth>(
         for x in 0..w {
             tmp[tmp_p + x] = if let Some(ref f) = fv {
                 let sum = filter_8tap_ring(&mid, &order, x, f);
-                ((sum + (1 << 5)) >> 6) as i16 - bias
+                ((sum + (1 << (bits - 1))) >> bits) as i16 - bias
             } else {
                 mid[order[3]][x] - bias
             };
