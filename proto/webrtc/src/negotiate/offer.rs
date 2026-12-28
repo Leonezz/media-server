@@ -16,7 +16,7 @@ use super::{
     NegotiatedRtx, NegotiatedSession, NegotiatedSimulcastLayer, NegotiatedTrack,
     NegotiatedVideoFec, OfferExtensions, ServerDescriptionParams, SessionRole,
     WhepClientOfferParams, WhipClientOfferParams, build_local_candidates,
-    codec::{OPUS_FMTP, VIDEO_CODECS, default_video_fmtp, whip_audio_codec},
+    codec::{OPUS_FMTP, VIDEO_CODECS, default_video_fmtp, webrtc_video_codec, whip_audio_codec},
     media::LocalDescription,
     tracks::{collect_tracks_msid_semantic, resolve_outbound_msids},
 };
@@ -339,6 +339,8 @@ pub fn build_whip_client_offer_with_extensions(
     let stream_id = sanitize_msid_token(params.stream_id, "yams-whip");
     let mut video = params
         .video_codec
+        .map(|codec| webrtc_video_codec(codec.into()))
+        .transpose()?
         .map(|codec| whip_video_track(&params, codec, &stream_id));
     let mut used_ssrcs = Vec::new();
     if let Some(v) = &video {
@@ -429,12 +431,15 @@ pub fn build_whep_client_offer_with_extensions(
         ));
     }
 
-    let video = params.want_video.then(|| {
-        whep_video_track(
-            params.preferred_video_codec.unwrap_or(VIDEO_CODECS[0]),
+    let video = if params.want_video {
+        let preferred = params.preferred_video_codec.unwrap_or(VIDEO_CODECS[0]);
+        Some(whep_video_track(
+            webrtc_video_codec(preferred.into())?,
             Vec::new(),
-        )
-    });
+        ))
+    } else {
+        None
+    };
     let mut used_ssrcs = Vec::new();
     if let Some(v) = &video {
         used_ssrcs.push(v.ssrc);
@@ -500,11 +505,12 @@ pub fn generate_whep_offer_with_extensions(
     let local_candidates =
         build_local_candidates(params.candidate_ips, params.udp_port, params.tcp_port);
 
-    let video = params.has_video.then(|| {
+    let video = if params.has_video {
         let codec = params
             .whep_msid
             .preferred_video_codec
-            .and_then(|c| RtpVideoCodec::try_from(c).ok())
+            .map(webrtc_video_codec)
+            .transpose()?
             .unwrap_or(VIDEO_CODECS[0]);
         let msids = resolve_outbound_msids(
             &params.whep_msid.video_msids,
@@ -512,8 +518,10 @@ pub fn generate_whep_offer_with_extensions(
             &cname,
             "video-0",
         );
-        whep_video_track(codec, msids)
-    });
+        Some(whep_video_track(codec, msids))
+    } else {
+        None
+    };
     let mut used_ssrcs = Vec::new();
     if let Some(v) = &video {
         used_ssrcs.push(v.ssrc);

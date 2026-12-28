@@ -50,6 +50,14 @@ pub enum CodecCommonError {
     #[context(from = codec_hevc::errors::HevcCodecError, diagnostic)]
     #[error("HEVC decode failed")]
     HevcCodec,
+    #[context(from = codec_vvc::VvcCodecError, diagnostic)]
+    #[error("VVC codec operation failed")]
+    VvcCodec,
+    #[context(from = codec_av2::errors::Av2CodecError, diagnostic)]
+    #[error("AV2 codec operation failed")]
+    Av2Codec,
+    #[error("expected exactly one complete {0} unit")]
+    ExpectedSingleVideoUnit(&'static str),
     #[error("opus codec error: {0}")]
     OpusCodec(#[from] codec_opus::errors::OpusCodecError),
     #[context(from = codec_mp3::Mp3Error, diagnostic)]
@@ -109,6 +117,9 @@ impl Diagnostic for CodecCommonError {
                 target_id = *target_id
             ),
             Self::InvalidCodecId(id) => reason!("codec.invalid_id", id = *id),
+            Self::ExpectedSingleVideoUnit(unit) => {
+                reason!("codec.expected_single_video_unit", unit = *unit)
+            }
             Self::InvalidNaluSizeLengthMinueOne(n) => {
                 reason!("codec.invalid_nalu_width", length_minus_one = *n)
             }
@@ -126,6 +137,8 @@ impl Diagnostic for CodecCommonError {
             | Self::Ac3Frame(e)
             | Self::EncodeH264ParameterSet(e)
             | Self::HevcCodec(e)
+            | Self::VvcCodec(e)
+            | Self::Av2Codec(e)
             | Self::Vp8Codec(e)
             | Self::Vp9Codec(e)
             | Self::Av1Codec(e) => return e.diagnostic(),

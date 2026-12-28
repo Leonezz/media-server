@@ -13,6 +13,7 @@
 | What do you want to do? | Start with |
 | --- | --- |
 | Route a camera or encoder feed to browsers and players without transcoding | [YAMS Server](#yams-server) · `yam_server` with the optional [Studio console](#yams-studio) |
+| Try RTMP publish and HTTP-FLV playback scheduling on two nodes | [Cluster PoC](docs/reference.md#集群调度-poc) · build `yam_agent` and `yam_scheduler` from source |
 | Publish a file, record a stream or test a set of protocol pairs in CI | [YAMS Client](#yams-client) · `yam_client` |
 | Inspect the timing, reference pictures, bitstream and audio at one instant | [YAMS Analyzer](#yams-analyzer) · desktop |
 | Inspect a frame in the terminal, capture a live stream or generate a JSON report | [yams-probe](#yams-probe) · CLI and TUI |
@@ -30,6 +31,10 @@ Start [YAMS Server](https://yams.zhuwenq.cc/en/#server) with the [loopback-only 
 ```sh
 ./yam_server -c config/config.example.ini
 ```
+
+A local agent can [read node state](docs/reference.md#节点状态与实时同步) at `GET /rest/v1/node` or follow publications, subscriptions and relay jobs over SSE at `GET /rest/v1/node/watch`.
+
+To test scheduling locally, run `cargo build -p yams --bin yam_server --bin yam_agent --bin yam_scheduler` followed by `python3 tests/cluster_poc.py` with FFmpeg installed. Each agent discovers the media ports over HTTP. Clients ask the scheduler for a URL and stream directly to or from the selected server. The scheduler has no authentication. Use it only on a trusted test network.
 
 <a id="yams-studio"></a>
 
@@ -89,7 +94,13 @@ In a third terminal, record five seconds of the stream to a new file. The record
   --min-video-frames 1 --min-audio-frames 1 -o capture.flv
 ```
 
-Check `assertions_passed` and the audio and video counts. Press **Ctrl+C** in the publisher terminal, then in the server terminal.
+Check `assertions_passed` and the audio and video counts. While `live/demo` is still publishing, you can also fetch the latest video group over native QUIC. The client gets the certificate fingerprint from the local server, reads the track’s largest object with `TRACK_STATUS` and fetches that group through the reported object. Set `--moq-start GROUP:OBJECT` to request a specific position. A gap in the requested history is reported as an incomplete FETCH.
+
+```sh
+./yam_client --moq-server-info http://127.0.0.1:8000 pull moqt://127.0.0.1:4443/moq/live/demo --moq-fetch standalone
+```
+
+Press **Ctrl+C** in the publisher terminal, then in the server terminal.
 
 ### YAMS Analyzer
 
@@ -135,6 +146,8 @@ Run the [CLI](https://yams.zhuwenq.cc/en/#download-probe) beside the original sa
 
 The original clip has 927 records and six keyframes. The report shows zero errors and warnings. The export starts at keyframe #310. To see an intentional timestamp regression, run `./yams-probe doctor --demo --format json` and look for `DTS_ROLLBACK`.
 
+To trace the separate length error in demo record #11, run `./yams-probe inspect --demo --record 11 --layer frame --path nalu_length --explain --format json`. The field declares 64 bytes and the sample contains four. Use `./yams-probe query framing --demo --declared-by 1` to list samples that used the prefix width from record #1.
+
 Check the [available analysis commands](docs/reference.md#从命令行查询索引) on a specific record. The packaging workflow and the source build below enable both `tui` and `deep-analysis`. Check `./yams-probe --help` for features in an older binary. With `--features tui` alone you can browse records, inspect syntax and export reports without the decoders.
 
 ```sh
@@ -152,20 +165,36 @@ The [36-second film](landing/media/analyzer/en/promo.mp4?raw=1) shows [v0.1.0-al
 
 | Protocol | Server | Client | Analyzer live capture |
 | --- | --- | --- | --- |
-| RTMP / Enhanced RTMP | Ingest, serve | Push, pull | Yes |
-| RTSP | Ingest, serve | Push, pull | Yes |
+| RTMP / Enhanced RTMP / RTMPS | Ingest, serve | Push, pull | Yes |
+| RTSP / RTSPS | Ingest, serve | Push, pull | Yes |
 | WebRTC · WHIP | Ingest | Push | — |
-| WebRTC · WHEP | Serve | Pull | — |
+| WebRTC · WHEP | Serve | Pull | Yes |
 | Media over QUIC | Ingest, serve | Push, pull | Yes |
 | CMAF | Ingest | Push | — |
 | HTTP-FLV / HTTP-fMP4 | Serve | Pull | Yes |
 | HLS / MPEG-DASH | Serve | Pull | Yes |
+| SRT | Ingest, serve | Push, pull | Yes |
+| RIST Simple / Main | Ingest or serve per listener | Push, pull | Yes |
+| MPEG-TS over HTTP(S) | — | Pull | Yes |
+| MPEG-TS over UDP / RTP | — | Receive | — |
+| GB/T 28181 | Register devices and invite PS over RTP | Publish as a SIP device | — |
+| ONVIF | — | Resolve a camera profile and pull RTSP | — |
 
-In the [server’s Studio console](#yams-studio), you can inspect RTMP and RTSP sessions, generate client commands, publish over WHIP, upload fragmented MP4 for CMAF, and publish or play MoQ over WebTransport. The players support WHEP layer switching, HTTP-FLV, HTTP-fMP4, HLS and DASH.
+For live HTTP(S) input, pass the protocol explicitly, for example `--protocol whep` or `--protocol httpts`. The [example configuration](config/config.example.ini) keeps the optional listeners off. Enable HTTPS and HTTP/3 (H3) together to serve HTTP routes over TCP and QUIC on the same port. WebSocket playback uses WS or WSS for FLV and fragmented MP4.
+
+- **Distribution.** Relay pulls from an origin or pushes to a destination. A pull job can start on demand. VOD serves archived CMAF files with byte ranges. CMAF supports CENC protection with the `cenc` and `cbcs` schemes.
+- **Inspection.** Analyzer reads MPEG-TS, MPEG-PS, Matroska (MKV/WebM) and Ogg recordings. The codec libraries include G.711 A-law and μ-law, G.722 and ProRes. Container parsing and sample decoding have separate support limits.
+- **Application APIs.** The WebRTC client exposes DataChannel messages. The SFrame library parses protected frames and has an optional `crypto` feature. See the [technical reference](docs/reference.md#media-capabilities) for the scope of each tool.
+
+MoQ uses MOQT-23 with MSF-02 catalogs and LOC-05 media objects. Native QUIC accepts only `moqt-23` as the TLS ALPN. Over HTTP/3 (`h3`), WebTransport must select `moqt-23`. The Rust client uses WebTransport draft 17 with reliable stream resets (`RESET_STREAM_AT`). The server also accepts browsers that explicitly advertise draft 02 or 07 and send a trusted Origin. Authorized subscribers can discover local namespaces and tracks by application or by full stream name. Enumerating a prefix requires a separate grant.
+
+For applications that publish opaque MOQT objects, set `object_relay_port = 4444` under `[moq_server]` to enable the experimental [object relay](docs/reference.md#moqt-object-relay). It uses a separate UDP port and preserves binary track names, object properties and payloads. Studio and cross-protocol playback continue to use the media port. The relay is disabled by default.
+
+In the [server’s Studio console](#yams-studio), you can inspect RTMP and RTSP sessions, generate client commands, publish over WHIP and upload fragmented MP4 for CMAF. To publish or play MoQ, the browser must support the WebTransport features above and the relevant WebCodecs encoders or decoders. The players support WHEP layer switching, HTTP-FLV, HTTP-fMP4, HLS and DASH.
 
 **Server repackages encoded frames without transcoding.** HLS and DASH share a CMAF segment window. A route works when the source codecs fit the destination protocol, container and player. For example, HTTP-fMP4 can carry both tracks of the H.264/AAC train clip. WHEP negotiates Opus audio, so the same source plays with video only over WHEP.
 
-The workspace supports H.264, HEVC, VP8, VP9 and AV1 video, plus AAC, Opus, MP3 and AC-3 audio on selected paths. Analyzer also opens [local recordings and elementary streams](docs/reference.md#analyzer), including MP4, FLV, IVF, MP3, AC-3 and local HLS/DASH recordings. [Explore endpoints](https://yams.zhuwenq.cc/en/#protocols) · [Codec and protocol matrix (中文)](docs/reference.md#跨协议实时互转支持矩阵)
+The workspace supports H.264, HEVC, VP8, VP9 and AV1 video, plus AAC, Opus, MP3 and AC-3 audio on selected paths. Analyzer also opens [local recordings and elementary streams](docs/reference.md#analyzer), including MP4, FLV, IVF, MP3, AC-3 and local HLS/DASH recordings. Single-layer VVC works over RTSP, in local MPEG-TS files and over SRT or RIST (Simple and Main profiles) carrying MPEG-TS. Analyzer indexes VVC pictures and AV2 temporal units, including AV2 in IVF and experimental MP4 files. VVC in MP4 and Matroska has track and sample information only. Neither codec has native playback. AV2 live delivery is unavailable. [Explore endpoints](https://yams.zhuwenq.cc/en/#protocols) · [Codec and protocol matrix (中文)](docs/reference.md#跨协议实时互转支持矩阵)
 
 ## How it fits together
 

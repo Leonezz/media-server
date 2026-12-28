@@ -28,7 +28,10 @@ use super::{ExportTracks, PreparedExport};
 #[derive(Debug, Clone, Default)]
 pub(super) struct TrackIndex {
     samples: SnapshotVec<(FrameId, usize)>,
+    // Source validity is fixed at ingest. Delayed diagnostics may add or
+    // remove damage on an earlier sample, independently of structural errors.
     invalid: SnapshotVec<FrameId>,
+    damaged: imbl::OrdSet<FrameId>,
     cuts: SnapshotVec<FrameId>,
     previous: Option<(u64, Option<u64>, CodecKind)>,
 }
@@ -43,9 +46,10 @@ impl TrackIndex {
         let bytes = self.samples.last().map_or(0, |v| v.1);
         let total = bytes.checked_add(frame.payload_range.len());
         self.samples.push((frame.id, total.unwrap_or(usize::MAX)));
+        if super::plan::damaged(frame) {
+            self.damaged.insert(frame.id);
+        }
         if total.is_none()
-            || frame.is_corrupted
-            || frame.is_error_propagated
             || frame.payload_range.is_empty()
             || frame.payload_range.end > source_len
             || !matches!(
@@ -63,6 +67,14 @@ impl TrackIndex {
                 self.cuts.push(frame.id);
             }
             self.previous = Some((r.dts_ns, r.discontinuity_sequence, frame.codec.clone()));
+        }
+    }
+
+    pub(super) fn update_damage(&mut self, frame: &MediaFrame) {
+        if super::plan::damaged(frame) {
+            self.damaged.insert(frame.id);
+        } else {
+            self.damaged.remove(&frame.id);
         }
     }
 
@@ -86,7 +98,13 @@ impl TrackIndex {
 
     fn check(&self, first: FrameId, last: FrameId) -> AnalyzerResult<()> {
         let bad = self.invalid.partition_point(|&id| id < first);
-        if let Some(id) = self.invalid.get(bad).filter(|&&id| id <= last) {
+        let invalid = self
+            .invalid
+            .get(bad)
+            .into_iter()
+            .chain(self.damaged.get_next(&first))
+            .min();
+        if let Some(id) = invalid.filter(|&&id| id <= last) {
             return Err(AnalyzerError::InvalidRange(format!(
                 "MP4 sample #{} is damaged, unsupported or has no effective configuration",
                 id.0

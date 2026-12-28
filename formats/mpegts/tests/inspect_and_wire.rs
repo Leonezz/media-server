@@ -3,12 +3,16 @@ use mpegts_formats::{
     AdaptationField, AdaptationFieldControl, M2tsPacket, MpegTsFormatError, OpusAudioHeader,
     PCR_BASE_MASK_33, PatProgram, PatSection, Pcr, PesHeader, PesPacket, Pid, PmtSection,
     PmtStream, TS_204_PACKET_LEN, TS_PACKET_LEN, TS_SYNC_BYTE, Timestamp33, Ts204Packet,
-    TsDescriptor, TsPacket, TsPacketStride, crc32_mpeg2, detect_ts_stride,
-    detect_ts_stride_streaming, find_sync_offset, stream_id, stream_type,
+    TsDescriptor, TsPacket, TsPacketStride, detect_ts_stride, detect_ts_stride_streaming,
+    find_sync_offset, stream_id, stream_type,
 };
+use wire_codec::crc::crc32_mpeg2;
 use wire_codec::{
     BitHit, ByteWriter, NodeStatus, SyntaxNode, SyntaxTree, WireDecode, WireEncode, WireInspect,
 };
+
+#[path = "inspect_and_wire/vvc.rs"]
+mod vvc;
 
 fn encode_bytes<T: WireEncode>(value: &T) -> Bytes
 where
@@ -70,13 +74,9 @@ fn ts_packet_with_adaptation_pcr_and_stuffing_has_contiguous_inspect_tree() {
     let af = AdaptationField {
         discontinuity_indicator: true,
         random_access_indicator: true,
-        pcr_flag: true,
         pcr: Some(Pcr::new(12_345_678, 123).unwrap()),
-        opcr_flag: true,
         opcr: Some(Pcr::new(500, 45).unwrap()),
-        splicing_point_flag: true,
         splice_countdown: Some(-5),
-        transport_private_data_flag: true,
         transport_private_data: Some(Bytes::from_static(&[0xDE, 0xAD])),
         ..AdaptationField::default()
     };
@@ -335,6 +335,59 @@ fn pes_header_and_opus_control_header_inspect_and_prefix_equivalence() {
     let opus_report = OpusAudioHeader::inspect_bytes(opus_raw);
     assert_eq!(opus_report.parsed.unwrap(), opus_hdr);
     assert_contiguous_coverage(&opus_report.tree);
+}
+
+#[test]
+fn pes_rejects_a_decoding_timestamp_without_a_presentation_timestamp() {
+    let dts = Some(Timestamp33::new_masked(10));
+    assert!(matches!(
+        PesHeader::with_timestamps(stream_id::VIDEO_MIN, 1, None, dts, false),
+        Err(MpegTsFormatError::ForbiddenPtsDtsFlags)
+    ));
+    let mut header = PesHeader::with_timestamps(stream_id::VIDEO_MIN, 1, dts, dts, false).unwrap();
+    header.pts = None;
+    let mut buffer = BytesMut::from(&[0xee][..]);
+    assert!(matches!(
+        header.encode(&mut ByteWriter::new(&mut buffer)),
+        Err(MpegTsFormatError::ForbiddenPtsDtsFlags)
+    ));
+    assert_eq!(buffer.as_ref(), &[0xee]);
+}
+
+#[test]
+fn pes_timestamp_fields_share_a_checked_incremental_wire_boundary() {
+    let raw = [0, 0, 1, 0xe0, 0, 8, 0x80, 0x80, 5, 0x21, 0, 1, 0, 1];
+    let report = PesHeader::inspect_slice(&raw);
+    let plain = PesHeader::decode_exact(&raw[..]).unwrap();
+    assert_eq!(report.parsed.unwrap(), plain);
+    assert_eq!(plain.pts.unwrap().get(), 0);
+    assert_eq!(&encode_bytes(&plain)[..], raw);
+    assert_contiguous_coverage(&report.tree);
+    for cut in 0..raw.len() {
+        assert!(PesHeader::decode_exact(&raw[..cut]).is_err(), "cut {cut}");
+        assert!(PesHeader::inspect_slice(&raw[..cut]).parsed.is_err());
+    }
+    for (offset, mask, path) in [
+        (9, 0x10, "optional_fields.pts.guard"),
+        (9, 1, "optional_fields.pts.marker_1"),
+        (11, 1, "optional_fields.pts.marker_2"),
+        (13, 1, "optional_fields.pts.marker_3"),
+    ] {
+        let mut broken = raw;
+        broken[offset] ^= mask;
+        let report = PesHeader::inspect_slice(&broken);
+        assert!(matches!(
+            report.parsed,
+            Err(MpegTsFormatError::PesMarkerBits)
+        ));
+        assert!(matches!(
+            PesHeader::decode_exact(&broken[..]),
+            Err(MpegTsFormatError::PesMarkerBits)
+        ));
+        let field = report.tree.find_by_path(path).unwrap();
+        assert_eq!(field.status, NodeStatus::Invalid);
+        assert_eq!(field.span.byte_range(), offset..offset + 1);
+    }
 }
 
 #[test]

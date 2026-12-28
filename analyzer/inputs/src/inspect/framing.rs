@@ -3,77 +3,7 @@ use crate::{AnalysisSession, InspectTarget};
 use codec_h26x::annexb::AnnexB;
 use ivf_formats::{IvfFrame, IvfHeader};
 use tokio_util::bytes::Bytes;
-use wire_codec::{
-    ByteCursor, StructSchema, SyntaxTree, WireCodecError, WireInspect, WireInspectWith, WireSchema,
-};
-
-/// The format decoder consumes the fixed header. The file's DataOffset
-/// also accounts for any extension, which belongs to this same tree.
-#[derive(WireSchema)]
-#[wire(name = "flv_header")]
-#[wire_transient(extension)]
-pub(super) struct FileHeader;
-
-impl WireInspect for FileHeader {
-    type Error = flv_formats::errors::FLVError;
-    const SCHEMA: &'static StructSchema = &Self::SCHEMA;
-
-    fn decode_wire<C: ByteCursor>(c: &mut C) -> Result<Self, Self::Error> {
-        use flv_formats::header::FLVHeader;
-        let header = FLVHeader::decode_wire(c)?;
-        let extension = (header.data_offset() as usize).saturating_sub(FLVHeader::LEN);
-        if extension > 0 {
-            c.advance(Self::F.extension, extension)?;
-        }
-        Ok(Self)
-    }
-}
-
-#[derive(WireSchema)]
-#[wire(name = "flv")]
-pub(super) struct BackPointer {
-    #[wire(unit = "bytes")]
-    previous_tag_size: u32,
-}
-
-impl WireInspect for BackPointer {
-    type Error = WireCodecError;
-    const SCHEMA: &'static StructSchema = &Self::SCHEMA;
-
-    fn decode_wire<C: ByteCursor>(c: &mut C) -> Result<Self, Self::Error> {
-        Ok(Self {
-            previous_tag_size: c.u32_be(Self::F.previous_tag_size)?,
-        })
-    }
-}
-
-pub(super) fn previous_size(
-    session: &AnalysisSession,
-    backing: &crate::ByteBacking,
-    slice: &Bytes,
-) -> (Bytes, SyntaxTree, Option<String>) {
-    let report = BackPointer::inspect_bytes(slice.clone());
-    let error = match report.parsed {
-        Err(e) => Some(e.to_string()),
-        Ok(value) => {
-            let expected = match backing {
-                crate::ByteBacking::StreamSlice { layer_range, .. } => {
-                    session.source_gap(layer_range.start).and_then(|(_, n)| n)
-                }
-                _ => None,
-            };
-            expected
-                .filter(|&n| n != value.previous_tag_size as usize)
-                .map(|n| {
-                    format!(
-                        "PreviousTagSize is {} B, expected {n} B",
-                        value.previous_tag_size
-                    )
-                })
-        }
-    };
-    (slice.clone(), report.tree, error)
-}
+use wire_codec::{SyntaxTree, WireInspect, WireInspectWith};
 
 pub(super) fn inspect(
     session: &AnalysisSession,
@@ -82,6 +12,17 @@ pub(super) fn inspect(
     frame: Option<crate::FrameId>,
     parameters: &super::VideoParameters,
 ) -> (Bytes, SyntaxTree, Option<String>) {
+    if target == crate::targets::ANNEX_B
+        && let Some(record) = frame.and_then(|id| session.frame(id))
+        && record.codec == crate::codecs::VVC
+    {
+        // H.266 Annex B validates zero_byte against the NAL type and
+        // stream position. A selected non-initial NAL is a fragment.
+        return super::from_report(
+            slice,
+            codec_vvc::VvcAnnexB::inspect_fragment(slice.clone(), record.index == 0),
+        );
+    }
     let (raw, mut tree, error) = match target {
         crate::targets::IVF_HEADER => {
             return super::from_report(slice, IvfHeader::inspect_bytes(slice.clone()));
@@ -91,7 +32,10 @@ pub(super) fn inspect(
         }
         crate::targets::ANNEX_B => super::from_report(
             slice,
-            AnnexB::inspect_bytes_with(slice.clone(), AnnexB::payload_range(slice)),
+            AnnexB::inspect_bytes_with(
+                slice.clone(),
+                wire_codec::nalu::annexb_payload_range(slice),
+            ),
         ),
         _ => unreachable!("framing target"),
     };
@@ -99,15 +43,18 @@ pub(super) fn inspect(
     let Some(payload) = tree.find_by_path("payload") else {
         return (raw, tree, error);
     };
+    let payload_id = payload.id;
     let range = payload.span.byte_range();
     if range.is_empty() && error.is_some() {
         return (raw, tree, error);
     }
     let offset = range.start as u32;
-    let body = raw.slice(range);
-    let codec = frame.and_then(|id| session.frame(id)).map(|f| &f.codec);
+    let mut body = raw.slice(range);
+    let Some(record) = frame.and_then(|id| session.frame(id)) else {
+        return (raw, tree, error);
+    };
     let bindings = crate::video::Bindings::from_session(session);
-    let Some(binding) = codec.and_then(|c| bindings.get(c)) else {
+    let Some(binding) = bindings.get(&record.codec) else {
         return (raw, tree, error);
     };
     let framing = if target == crate::targets::ANNEX_B {
@@ -115,8 +62,18 @@ pub(super) fn inspect(
     } else {
         crate::video::Framing::Sample(None)
     };
+    // The container still covers the complete received payload. Replaying
+    // the codec over the omitted tail would turn a local cap into a parse error.
+    if let Some(tail) = crate::video::uninspected_tail(&session.sub_units, &record.sub_units) {
+        body.truncate(
+            tail.byte_range
+                .start
+                .saturating_sub(record.payload_range.start),
+        );
+        tree.output_budget_exhausted = true;
+    }
     let (subtree, codec_error) = (binding.sample)(body, framing, parameters);
-    tree.mount_subtree(payload.id, offset, subtree);
+    tree.mount_subtree(payload_id, offset, subtree);
     (raw, tree, error.or(codec_error))
 }
 

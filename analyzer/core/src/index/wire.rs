@@ -24,7 +24,7 @@ impl WireDirection {
     }
 }
 
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize)]
 pub struct WireSegment {
     pub record: TransportId,
     pub wire: Range<usize>,

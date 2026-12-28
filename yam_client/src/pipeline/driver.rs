@@ -10,12 +10,12 @@ use yams_diagnostics::log_failure;
 
 use crate::{
     errors::{ClientError, ClientResult},
-    tap::ClientTap,
+    tap::TapRecording,
 };
 
 use super::{
     MediaSinkHandle, MediaSourceHandle, PipelineReport, SinkCompletion, SinkKind, SourceReport,
-    finish_sinks, join_result, join_stoppable,
+    finish_sinks, join_stoppable,
 };
 
 type Output = mpsc::Sender<MediaFrame>;
@@ -145,7 +145,7 @@ pub(crate) async fn run_with_tap(
     duration: Option<Duration>,
     max_frames: Option<u64>,
     cancel: CancellationToken,
-    tap: ClientTap,
+    tap: TapRecording,
 ) -> ClientResult<PipelineReport> {
     let started = Instant::now();
     let has_recording = sinks
@@ -294,10 +294,7 @@ pub(crate) async fn run_with_tap(
         Err(primary) => {
             // A tap can fail during drain, after another worker has failed.
             // Close its staging file without ever publishing a partial batch.
-            if matches!(tap, ClientTap::Jsonl(_))
-                && let Err(error) =
-                    join_result(tokio::task::spawn_blocking(move || tap.finish()).await)
-            {
+            if let Err(error) = tap.finish().await {
                 if primary.is_cancelled() {
                     return Err(error);
                 }
@@ -312,7 +309,8 @@ pub(crate) async fn run_with_tap(
             return Err(primary);
         }
     };
-    let sinks = finish_sinks(completed, has_recording, cancel, tap).await?;
+    let capture = tap.finish().await?;
+    let sinks = finish_sinks(completed, has_recording, cancel, capture).await?;
     Ok(PipelineReport {
         source,
         sinks,

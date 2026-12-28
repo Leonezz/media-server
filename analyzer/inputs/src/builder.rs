@@ -9,6 +9,13 @@ use std::{
     sync::Arc,
 };
 
+/// The projected frames and their export plan form one immutable view.
+struct IndexedRecords {
+    index: SessionIndex,
+    frames: SnapshotVec<crate::MediaFrame>,
+    stable_prefix: bool,
+}
+
 /// Consume an append-only draft. Files finish once and live captures publish immutable snapshots.
 /// Start a new builder when replacing or evicting the already analyzed prefix.
 #[derive(Debug)]
@@ -19,7 +26,7 @@ pub struct SessionBuilder {
     format: InputFormat,
     revision: u64,
     frames_seen: usize,
-    mp4_issues_seen: usize,
+    container_issues_seen: usize,
     packets_seen: usize,
     doctor: StreamDoctor,
     issues: Vec<DiagnosticIssue>,
@@ -43,7 +50,7 @@ impl SessionBuilder {
             format,
             revision: 0,
             frames_seen: 0,
-            mp4_issues_seen: 0,
+            container_issues_seen: 0,
             packets_seen: 0,
             doctor: StreamDoctor::default(),
             issues: Vec::new(),
@@ -81,7 +88,8 @@ impl SessionBuilder {
     }
 
     fn matches_published(s: &AnalysisSession, source: &ByteSource, draft: &IngestDraft) -> bool {
-        s.container_header_range == draft.container_header_range
+        s.capture == draft.capture
+            && s.container_header_range == draft.container_header_range
             && s.tracks == draft.tracks
             && s.frames.len() == draft.frames.len()
             && s.packets.len() == draft.packets.len()
@@ -121,7 +129,7 @@ impl SessionBuilder {
     ) {
         let previous = if std::mem::take(&mut self.replay_pending) {
             self.frames_seen = 0;
-            self.mp4_issues_seen = 0;
+            self.container_issues_seen = 0;
             self.packets_seen = 0;
             self.doctor = StreamDoctor::default();
             std::mem::take(&mut self.issues)
@@ -159,8 +167,8 @@ impl SessionBuilder {
         if finalize {
             self.doctor.finish(&config, &mut self.issues);
         }
-        // Annex B has a fixed one-to-one NAL/packet mapping, so retain the
-        // offending slice packet even when an AUD or SEI precedes it.
+        // Keep the offending slice's packet for raw Annex B and MPEG-PS.
+        // In PS the ingester tracks the first PES carrying the slice bytes.
         if !self.format.uses_start_codes() {
             for issue in &mut self.issues[before_frames..] {
                 issue.packet_id = None;
@@ -175,13 +183,13 @@ impl SessionBuilder {
         for issue in &mut self.issues[before_packets..] {
             issue.frame_id = None;
         }
-        let physical = &draft.container_configs.mp4.issues;
-        for issue in physical.range(self.mp4_issues_seen..) {
+        let physical = &draft.container_configs.issues;
+        for issue in physical.range(self.container_issues_seen..) {
             let mut issue = issue.clone();
             issue.id = DiagnosticId(self.issues.len() as u32);
             self.issues.push(issue);
         }
-        self.mp4_issues_seen = physical.len();
+        self.container_issues_seen = physical.len();
         if !previous.is_empty() {
             // Late damage can replace a missing-reference warning with a
             // corruption error. Reserve surviving anchors before filling gaps
@@ -255,7 +263,7 @@ impl SessionBuilder {
         draft: &mut IngestDraft,
     ) -> crate::AnalyzerResult<Option<AnalysisSession>> {
         if self.replay_pending
-            || self.mp4_issues_seen != draft.container_configs.mp4.issues.len()
+            || self.container_issues_seen != draft.container_configs.issues.len()
             || self.frames_seen != draft.frames.len()
             || self.packets_seen != draft.packets.len()
             || self
@@ -281,11 +289,15 @@ impl SessionBuilder {
         let base = previous
             .as_ref()
             .filter(|s| Self::can_extend(s, &source, draft));
-        let index = base
-            .expect("checked extendable snapshot above")
-            .builtin()
-            .expect("published by this builder")
-            .clone();
+        let snapshot = base.expect("checked extendable snapshot above");
+        let index = IndexedRecords {
+            index: snapshot
+                .builtin()
+                .expect("published by this builder")
+                .clone(),
+            frames: snapshot.frames.clone(),
+            stable_prefix: true,
+        };
         let (diagnostics, stable) = self.build_diagnostics(draft, base);
         let session = self.publish(source, draft.clone(), index, diagnostics, base, stable);
         self.published = Some(session.clone());
@@ -313,31 +325,23 @@ impl SessionBuilder {
             .as_ref()
             .filter(|s| Self::can_extend(s, &source, draft));
         let revision = self.revision;
-        let (index, stable_frames) =
-            match self.index_records(&source, draft, base, observer, finalize) {
-                Ok(index) => index,
-                Err(error) => {
-                    // A provider can reject the append before the doctor runs.
-                    // Cancellation after diagnostics requires replay on the next
-                    // attempt, but a failed attempt never publishes a revision.
-                    if self.revision != revision {
-                        self.revision = revision;
-                        self.reset_diagnostics();
-                    } else {
-                        self.published = previous;
-                    }
-                    return Err(error);
+        let index = match self.index_records(&source, draft, base, observer, finalize) {
+            Ok(index) => index,
+            Err(error) => {
+                // A provider can reject the append before the doctor runs.
+                // Cancellation after diagnostics requires replay on the next
+                // attempt, but a failed attempt never publishes a revision.
+                if self.revision != revision {
+                    self.revision = revision;
+                    self.reset_diagnostics();
+                } else {
+                    self.published = previous;
                 }
-            };
+                return Err(error);
+            }
+        };
         let (diagnostics, stable) = self.build_diagnostics(draft, base);
-        let session = self.publish(
-            source,
-            draft.clone(),
-            index,
-            diagnostics,
-            base,
-            stable && stable_frames,
-        );
+        let session = self.publish(source, draft.clone(), index, diagnostics, base, stable);
         self.published = Some(session.clone());
         Ok(session)
     }
@@ -357,7 +361,7 @@ impl SessionBuilder {
         mut draft: IngestDraft,
         diagnostics: SnapshotVec<DiagnosticIssue>,
     ) -> crate::AnalyzerResult<AnalysisSession> {
-        let (index, _) = self.index_records(&source, &mut draft, None, &mut (), true)?;
+        let index = self.index_records(&source, &mut draft, None, &mut (), true)?;
         Ok(self.publish(source, draft, index, diagnostics, None, false))
     }
 
@@ -371,17 +375,9 @@ impl SessionBuilder {
         let base = previous
             .as_ref()
             .filter(|s| Self::can_extend(s, &source, &draft));
-        let (index, stable_frames) =
-            self.index_records(&source, &mut draft, base, observer, true)?;
+        let index = self.index_records(&source, &mut draft, base, observer, true)?;
         let (diagnostics, stable) = self.build_diagnostics(&draft, base);
-        Ok(self.publish(
-            source,
-            draft,
-            index,
-            diagnostics,
-            base,
-            stable && stable_frames,
-        ))
+        Ok(self.publish(source, draft, index, diagnostics, base, stable))
     }
 
     fn index_records(
@@ -391,7 +387,7 @@ impl SessionBuilder {
         base: Option<&AnalysisSession>,
         observer: &mut dyn crate::IndexObserver,
         finalize: bool,
-    ) -> crate::AnalyzerResult<(SessionIndex, bool)> {
+    ) -> crate::AnalyzerResult<IndexedRecords> {
         let mut index = SessionIndex::build_media(
             self.format,
             self.has_packet_arrivals(),
@@ -406,22 +402,34 @@ impl SessionBuilder {
             index.analyzers.finish(&mut index.navigation.presentation);
         }
         let diagnosed = self.frames_seen;
-        let mut stable_frames = true;
         self.advance(source, draft, &index, finalize);
+
+        // Project rejected headers onto the snapshot, never the capture.
+        // Export and publication must see the same flags, including when a
+        // different track holds up the doctor at an earlier pending record.
+        let mut frames = draft.frames.clone();
+        let rejected = &index.navigation.presentation.rejected;
+        for &id in rejected {
+            let frame = &mut frames[id.0 as usize];
+            frame.is_corrupted = true;
+            frame.is_error_propagated = false;
+        }
+        let mut stable_prefix = true;
         if let Some(old) = base {
-            for i in diagnosed..self.frames_seen.min(old.frames.len()) {
-                let (before, after) = (&old.frames[i], &draft.frames[i]);
-                // A pending suffix can gain propagated damage without a
-                // new issue or a new presentation decision on this track.
-                stable_frames &= before.is_corrupted == after.is_corrupted
+            let advanced = diagnosed..self.frames_seen.min(old.frames.len());
+            let newly_rejected = rejected
+                .range(old.presentation().rejected.len()..)
+                .map(|id| id.0 as usize)
+                .filter(|&i| i < old.frames.len() && !advanced.contains(&i));
+            for i in advanced.clone().chain(newly_rejected) {
+                let (before, after) = (&old.frames[i], &frames[i]);
+                // Delayed damage can change an existing row without a new issue.
+                stable_prefix &= before.is_corrupted == after.is_corrupted
                     && before.is_error_propagated == after.is_error_propagated;
-                index.export.reconcile_damage(before, after);
+                index.export.reconcile_damage(self.format, before, after);
             }
         }
-        // The doctor sets is_error_propagated. Full export blocks and
-        // partial blocks must count exactly the same post-diagnostic flags.
-        // Incremental publication processes only the newly appended suffix.
-        for frame in draft.frames.range(base.map_or(0, |s| s.frames.len())..) {
+        for frame in frames.range(base.map_or(0, |s| s.frames.len())..) {
             if frame.index.is_multiple_of(128) {
                 observer.checkpoint(crate::IndexPhase::Diagnostics)?;
             }
@@ -432,29 +440,31 @@ impl SessionBuilder {
                 draft.container_configs.mp4.frames.get(&frame.id),
             );
         }
-        Ok((index, stable_frames))
+        Ok(IndexedRecords {
+            index,
+            frames,
+            stable_prefix,
+        })
     }
 
     fn publish(
         &self,
         source: ByteSource,
         mut draft: IngestDraft,
-        mut index: SessionIndex,
+        records: IndexedRecords,
         diagnostics: SnapshotVec<DiagnosticIssue>,
         base: Option<&AnalysisSession>,
         stable: bool,
     ) -> AnalysisSession {
+        let IndexedRecords {
+            mut index,
+            frames,
+            stable_prefix: stable_frames,
+        } = records;
         index
             .navigation
             .append_issues(diagnostics.range(base.map_or(0, |s| s.diagnostics.len())..));
-        // Header validation can require context supplied by earlier units.
-        // Project that damage onto this snapshot only. The next replay must
-        // still see the original units and the configuration they carried.
-        for &id in &index.navigation.presentation.rejected {
-            let frame = &mut draft.frames[id.0 as usize];
-            frame.is_corrupted = true;
-            frame.is_error_propagated = false;
-        }
+        draft.frames = frames;
         index
             .navigation
             .set_diagnostic_groups(crate::doctor::group_diagnostics_for_records(
@@ -477,6 +487,7 @@ impl SessionBuilder {
         );
         let stable_prefix = base.filter(|s| {
             stable
+                && stable_frames
                 && s.builtin().is_some_and(|prev| {
                     prev.analyzers
                         .prefix_unchanged(s.presentation(), &index.navigation.presentation)
@@ -518,37 +529,55 @@ mod tests {
 
     #[test]
     fn hevc_releasing_a_pending_field_republishes_silent_damage_on_another_track() {
-        use crate::{FrameKind, TrackId};
-        let bytes = include_bytes!("../../decode/tests/field-tff.mp4");
+        // field-tff.mp4 remuxed with -map 0:v -map 0:v -c copy -tag:v hvc1
+        // -t 0.08 -use_editlist 0 -video_track_timescale 24000.
+        let bytes = include_bytes!("../../decode/tests/field-dual.mp4");
         let source = ByteSource::from_bytes("fields.mp4", bytes.as_slice().into());
         let mut draft = ingest_source(&source, MP4).unwrap();
-        let _ = draft.frames.split_off(8);
-        // A damaged GOP on the other track straddles record 6 (POC 5).
-        // It has already produced its only issue at the broken keyframe.
-        let mut other = draft.tracks[0].clone();
-        other.id = TrackId(1);
-        draft.tracks.push(other);
-        for i in [4, 7] {
-            draft.frames[i].track_id = TrackId(1);
-        }
-        draft.frames[4].kind = FrameKind::VideoKey;
-        draft.frames[4].is_corrupted = true;
+        // The two configurations precede the two keyframes. Both POC 3
+        // pictures arrive before POC 2. Damage on track 1 was already
+        // reported while track 0 still holds the progress of the doctor.
+        let _ = draft.frames.split_off(6);
+        assert_eq!(draft.frames[3].kind, crate::FrameKind::VideoKey);
+        assert_eq!(draft.frames[3].track_id, draft.frames[5].track_id);
+        assert_ne!(draft.frames[4].track_id, draft.frames[5].track_id);
+        draft.frames[3].is_corrupted = true;
         let mut builder = SessionBuilder::new(MP4, SessionOrigin::Recording);
         let before = builder
             .snapshot_appended(source.clone(), &mut draft)
             .unwrap();
-        assert_eq!(builder.frames_seen, 6);
-        assert!(!before.frames[7].is_error_propagated);
+        assert_eq!(builder.frames_seen, 4);
+        assert!(!before.frames[5].is_error_propagated);
+        let once = SessionBuilder::new(MP4, SessionOrigin::Recording)
+            .finish(source.clone(), draft.clone())
+            .unwrap();
         let after = builder.snapshot_final(source, &mut draft).unwrap();
-        assert_eq!(builder.frames_seen, 8);
-        assert!(after.frames[7].is_error_propagated);
-        assert!(!before.frames[7].is_error_propagated);
+        assert_eq!(builder.frames_seen, 6);
+        assert!(after.frames[5].is_error_propagated);
+        assert!(!before.frames[5].is_error_propagated);
         assert!(
             after.diagnostics.iter().eq(before.diagnostics.iter()),
             "{:?}",
             after.diagnostics
         );
         assert_eq!(after.append_base_revision(), None);
+        let clip = crate::ExportRange {
+            start_frame: 5,
+            end_frame: 5,
+            snap_to_gop_idr: false,
+        };
+        before.export_plan(clip).unwrap();
+        let error = after.export_plan(clip).unwrap_err();
+        assert_eq!(
+            error.to_string(),
+            once.export_plan(clip).unwrap_err().to_string()
+        );
+        assert!(
+            matches!(error, crate::AnalyzerError::InvalidRange(ref message) if message.contains("sample #5")),
+            "{error}"
+        );
+        // Correcting the index in the second snapshot must not affect the first.
+        before.export_plan(clip).unwrap();
     }
 
     #[test]

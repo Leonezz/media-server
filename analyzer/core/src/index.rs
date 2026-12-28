@@ -678,9 +678,17 @@ impl AnalysisSession {
             .copied()
     }
 
-    /// Slices include all tracks, so even an audio mark rewinds to the latest
-    /// clean video keyframe in capture order. Keep preview and export identical.
+    /// For exporters that support alignment, even an audio mark rewinds to
+    /// the latest clean video keyframe in capture order. Preview and export
+    /// share the same policy, independent of keyframe navigation.
     pub fn export_start_frame(&self, start: usize) -> usize {
+        if self
+            .queries()
+            .exporter()
+            .is_some_and(|exporter| !exporter.supports_keyframe_alignment())
+        {
+            return start;
+        }
         self.navigation()
             .clean_keys
             .values()
@@ -743,9 +751,26 @@ impl AnalysisSession {
         })
     }
 
-    /// Bound inspection of unknown runs independently of file size. FLV
-    /// back-pointers occupy exactly the four bytes after a complete header
-    /// or tag. Never infer a packet from an arbitrary four-byte gap.
+    /// Expected back-pointer at an exact record boundary, including EOF
+    /// where there may be no pointer bytes left to select.
+    pub fn expected_backlink(&self, start: usize) -> Option<usize> {
+        self.queries().backlink_width()?;
+        if self
+            .container_header_range
+            .as_ref()
+            .is_some_and(|header| header.end == start)
+        {
+            return Some(0);
+        }
+        let n = self.packets.partition_point(|p| p.byte_range.end <= start);
+        self.packets
+            .get(n.checked_sub(1)?)
+            .filter(|p| p.byte_range.end == start && self.queries().backlink_packet(p))
+            .map(|p| p.byte_range.len())
+    }
+
+    /// Bound unknown runs independently of file size. Only recognize a
+    /// back-pointer at a known boundary, even if EOF cuts it short.
     pub fn source_gap(&self, offset: usize) -> Option<(Range<usize>, Option<usize>)> {
         const PAGE: usize = 4096;
         if offset >= self.source.len() {
@@ -763,26 +788,14 @@ impl AnalysisSession {
         let end = regions
             .get(next)
             .map_or(self.source.len(), |r| r.range.start.min(self.source.len()));
-        if end - start >= 4 && self.queries().has_backlinks() {
-            let expected = if self
-                .container_header_range
-                .as_ref()
-                .is_some_and(|header| header.end == start)
-            {
-                Some(0)
-            } else {
-                let n = self.packets.partition_point(|p| p.byte_range.end <= start);
-                n.checked_sub(1)
-                    .and_then(|i| self.packets.get(i))
-                    .filter(|p| p.byte_range.end == start && self.queries().backlink_packet(p))
-                    .map(|p| p.byte_range.len())
-            };
-            if expected.is_some() {
-                if offset - start < 4 {
-                    return Some((start..start + 4, expected));
-                }
-                start += 4;
+        if let Some(width) = self.queries().backlink_width()
+            && let Some(expected) = self.expected_backlink(start)
+        {
+            let available = width.min(end - start);
+            if offset - start < available {
+                return Some((start..start + available, Some(expected)));
             }
+            start += available;
         }
         start += (offset - start) / PAGE * PAGE;
         Some((start..end.min(start.saturating_add(PAGE)), None))

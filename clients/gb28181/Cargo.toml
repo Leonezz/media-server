@@ -12,6 +12,7 @@ crate-type = ["lib"]
 
 [dependencies]
 bytes = { workspace = true }
+client-utils = { workspace = true, default-features = false }
 media-core = { workspace = true }
 mpegps-adapter = { workspace = true }
 rtp-formats = { workspace = true }
@@ -26,4 +27,5 @@ wire-codec = { workspace = true }
 yams-diagnostics = { workspace = true, features = ["macros"] }
 
 [dev-dependencies]
+client-utils = { workspace = true, default-features = false, features = ["test-support"] }
 yams-diagnostics = { workspace = true, features = ["test-support"] }

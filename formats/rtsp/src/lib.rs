@@ -1,14 +1,13 @@
 use std::{fmt, str::FromStr};
 
+use bytes::{Buf, BytesMut};
 use consts::{common::SPACE_STR, methods::RtspMethod, version::RtspVersion};
 use errors::RtspMessageError;
 use interleaved::{DOLLAR_SIGN, RtspInterleavedPacket};
 use request::RtspRequest;
 use response::RtspResponse;
-use tokio_util::{
-    bytes::{Buf, BytesMut},
-    codec::{Decoder, Encoder},
-};
+#[cfg(feature = "framed")]
+use tokio_util::codec::{Decoder, Encoder};
 use util::try_read_line;
 use wire_codec::{ByteReader, ByteWriter, FramedWireCodec, WireDecode, WireEncode, WireFrame};
 
@@ -190,21 +189,13 @@ impl RtspMessageFramed {
     }
 }
 
-impl Encoder<RtspMessage> for RtspMessageFramed {
-    type Error = RtspMessageError;
-
-    fn encode(&mut self, item: RtspMessage, dst: &mut BytesMut) -> Result<(), Self::Error> {
-        FramedWireCodec::<RtspMessage>::new().encode(item, dst)
-    }
-}
-
-impl Decoder for RtspMessageFramed {
-    type Error = RtspMessageError;
-    type Item = RtspMessage;
-
-    fn decode(&mut self, src: &mut BytesMut) -> Result<Option<Self::Item>, Self::Error> {
+impl RtspMessageFramed {
+    pub fn decode_frame(
+        &mut self,
+        src: &mut BytesMut,
+    ) -> Result<Option<RtspMessage>, RtspMessageError> {
         if src.first() == Some(&DOLLAR_SIGN) {
-            return FramedWireCodec::<RtspMessage>::new().decode(src);
+            return FramedWireCodec::<RtspMessage>::new().decode_frame(src);
         }
         let Some(len) = self.text_length(src)? else {
             return Ok(None);
@@ -219,9 +210,28 @@ impl Decoder for RtspMessageFramed {
     }
 }
 
+#[cfg(feature = "framed")]
+impl Encoder<RtspMessage> for RtspMessageFramed {
+    type Error = RtspMessageError;
+
+    fn encode(&mut self, item: RtspMessage, dst: &mut BytesMut) -> Result<(), Self::Error> {
+        FramedWireCodec::<RtspMessage>::new().encode(item, dst)
+    }
+}
+
+#[cfg(feature = "framed")]
+impl Decoder for RtspMessageFramed {
+    type Error = RtspMessageError;
+    type Item = RtspMessage;
+
+    fn decode(&mut self, src: &mut BytesMut) -> Result<Option<Self::Item>, Self::Error> {
+        self.decode_frame(src)
+    }
+}
+
 #[cfg(test)]
 mod tests {
-    use tokio_util::{bytes::BytesMut, codec::Decoder};
+    use bytes::BytesMut;
 
     use crate::{
         RtspMessage, RtspMessageFramed,
@@ -299,18 +309,18 @@ m=video 0 RTP/AVP 96\r\n";
             b"RTSP/1.0 200 OK\r\ncseq: 8\r\nX-SessionCookie: token\r\ncontent-LENGTH: 2\r\n\r\na"
         {
             buf.extend_from_slice(&[*b]);
-            assert!(codec.decode(&mut buf).unwrap().is_none());
+            assert!(codec.decode_frame(&mut buf).unwrap().is_none());
         }
         assert_eq!(codec.scanned, buf.len() - 1);
         buf.extend_from_slice(b"bRTSP/1.0 200 OK\r\n\r\n");
-        let Some(RtspMessage::Response(response)) = codec.decode(&mut buf).unwrap() else {
+        let Some(RtspMessage::Response(response)) = codec.decode_frame(&mut buf).unwrap() else {
             panic!()
         };
         assert_eq!(response.headers().cseq(), Some(8));
         assert_eq!(response.body_text().unwrap(), Some("ab"));
-        assert!(codec.decode(&mut buf).unwrap().is_some());
+        assert!(codec.decode_frame(&mut buf).unwrap().is_some());
         buf.extend_from_slice(b"RTSP/1.0 200 OK\r\n   \r\n\r\n");
-        assert!(codec.decode(&mut buf).is_err());
+        assert!(codec.decode_frame(&mut buf).is_err());
     }
 
     #[test]
@@ -336,13 +346,13 @@ m=video 0 RTP/AVP 96\r\n";
 
         // Segment 1: only headers arrive
         buf.extend_from_slice(ANNOUNCE_HEADERS.as_bytes());
-        let first = codec.decode(&mut buf).unwrap();
+        let first = codec.decode_frame(&mut buf).unwrap();
         assert!(first.is_none());
         assert_eq!(buf.len(), ANNOUNCE_HEADERS.len());
 
         // Segment 2: SDP body arrives
         buf.extend_from_slice(ANNOUNCE_BODY.as_bytes());
-        let second = codec.decode(&mut buf).unwrap();
+        let second = codec.decode_frame(&mut buf).unwrap();
         assert!(buf.is_empty());
 
         match second {
@@ -365,14 +375,14 @@ m=video 0 RTP/AVP 96\r\n";
 
             buf.extend_from_slice(&full.as_bytes()[..split]);
             let first = codec
-                .decode(&mut buf)
+                .decode_frame(&mut buf)
                 .unwrap_or_else(|e| panic!("failed at split {}: {:?}", split, e));
             assert!(first.is_none(), "expected None at split {}", split);
             assert_eq!(buf.len(), split, "buffer mutated early at split {}", split);
 
             buf.extend_from_slice(&full.as_bytes()[split..]);
             let second = codec
-                .decode(&mut buf)
+                .decode_frame(&mut buf)
                 .unwrap_or_else(|e| panic!("failed on second segment at split {}: {:?}", split, e));
             assert!(buf.is_empty(), "leftover bytes at split {}", split);
 
@@ -394,7 +404,7 @@ Content-Length: 0\r\n\r\n";
 
         let mut codec = RtspMessageFramed::default();
         let mut buf = BytesMut::from(raw);
-        let msg = codec.decode(&mut buf).unwrap();
+        let msg = codec.decode_frame(&mut buf).unwrap();
         assert!(buf.is_empty());
         match msg {
             Some(RtspMessage::Request(req)) => {
@@ -420,11 +430,11 @@ Content-Length: 120\r\n\r\n";
         let mut buf = BytesMut::new();
 
         buf.extend_from_slice(headers.as_bytes());
-        assert!(codec.decode(&mut buf).unwrap().is_none());
+        assert!(codec.decode_frame(&mut buf).unwrap().is_none());
         assert_eq!(buf.len(), headers.len());
 
         buf.extend_from_slice(ANNOUNCE_BODY.as_bytes());
-        let msg = codec.decode(&mut buf).unwrap();
+        let msg = codec.decode_frame(&mut buf).unwrap();
         assert!(buf.is_empty());
         match msg {
             Some(RtspMessage::Response(res)) => {
@@ -441,11 +451,11 @@ Content-Length: 120\r\n\r\n";
         let mut buf = BytesMut::new();
 
         buf.extend_from_slice(&packet[..5]);
-        assert!(codec.decode(&mut buf).unwrap().is_none());
+        assert!(codec.decode_frame(&mut buf).unwrap().is_none());
         assert_eq!(buf.len(), 5);
 
         buf.extend_from_slice(&packet[5..]);
-        let msg = codec.decode(&mut buf).unwrap();
+        let msg = codec.decode_frame(&mut buf).unwrap();
         assert!(buf.is_empty());
         match msg {
             Some(RtspMessage::Interleaved(pkt)) => {
@@ -458,14 +468,14 @@ Content-Length: 120\r\n\r\n";
 
     #[test]
     fn encode_and_decode_interleaved_preserves_binary_payload() {
-        use tokio_util::{bytes::Bytes, codec::Encoder};
+        use bytes::Bytes;
 
         let raw_rtp = vec![0x80, 0xe0, 0x12, 0x34, 0xff, 0xfe, 0x00, 0xab, 0xcd, 0xef];
         let mut codec = RtspMessageFramed::default();
         let mut buf = BytesMut::new();
-        codec
-            .encode(
-                RtspMessage::Interleaved(
+        wire_codec::FramedWireCodec::new()
+            .encode_frame(
+                &RtspMessage::Interleaved(
                     crate::interleaved::RtspInterleavedPacket::try_new(
                         2,
                         Bytes::from(raw_rtp.clone()),
@@ -479,7 +489,7 @@ Content-Length: 120\r\n\r\n";
         assert_eq!(&buf[..4], &[b'$', 2, 0, raw_rtp.len() as u8]);
         assert_eq!(&buf[4..], raw_rtp.as_slice());
 
-        let decoded = codec.decode(&mut buf).unwrap();
+        let decoded = codec.decode_frame(&mut buf).unwrap();
         assert!(buf.is_empty());
         match decoded {
             Some(RtspMessage::Interleaved(pkt)) => {

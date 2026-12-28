@@ -3,7 +3,7 @@
 use analyzer_core::{
     AnalysisSession, FieldRegistry, FieldValue, FilterExpr, FrameId, FrameKind, MediaFrame,
     TrackKind,
-    presentation::ActionKind,
+    presentation::{ActionKind, PictureOutput},
     schema::{SyntaxLookup, lookup_syntax},
 };
 use clap::{Args, ValueEnum};
@@ -27,6 +27,8 @@ pub enum Entity {
     Signaling,
     Units,
     Configs,
+    /// Actual sample-prefix width declarations, bindings and framing failures.
+    Framing,
     Pictures,
     Displays,
     Gops,
@@ -51,6 +53,9 @@ pub struct Query {
     /// Filter issues by diagnostic code.
     #[arg(long)]
     pub code: Option<String>,
+    /// Only samples that used this declaration record (query framing).
+    #[arg(long, value_name = "RECORD")]
+    pub declared_by: Option<u32>,
     #[command(flatten)]
     pub page: Page,
     #[arg(long, value_enum, default_value_t)]
@@ -127,6 +132,9 @@ impl Query {
         if self.entity != Entity::Issues && self.code.is_some() {
             return Err(ProbeError::Usage("--code applies to query issues"));
         }
+        if self.entity != Entity::Framing && self.declared_by.is_some() {
+            return Err(ProbeError::Usage("--declared-by applies to query framing"));
+        }
         if self.entity != Entity::Records && (self.predicate.is_some() || !self.select.is_empty()) {
             return Err(ProbeError::Usage(
                 "--where and --select apply to query records",
@@ -190,14 +198,22 @@ impl Plan<'_> {
                     ));
                 }
             }
-            self.rows(s)
+            self.rows(s)?
         };
         let mut selection = json!(q.selection);
         selection["entity"] = json!(q.entity);
         selection["select"] = json!(q.select);
         selection["cursor"] = q.page.cursor.into();
         selection["limit"] = q.page.limit.into();
+        if let Some(record) = q.declared_by {
+            selection["declared_by"] = record.into();
+        }
         let mut report = Report::new("query", session, selection, data);
+        if q.entity == Entity::Framing
+            && let Some(session) = session
+        {
+            report.include_evidence_context(session);
+        }
         let incomplete = report.data["rows"]
             .as_array()
             .into_iter()
@@ -210,20 +226,39 @@ impl Plan<'_> {
         Ok(report)
     }
 
-    fn rows(&self, s: &AnalysisSession) -> Value {
+    fn rows(&self, s: &AnalysisSession) -> Result<Value, ProbeError> {
         let q = self.query;
         let filter = &q.selection;
         let page = &q.page;
         let graph = s.presentation();
         let accept = |id: FrameId| s.frame(id).is_some_and(|f| filter.matches(s, f));
         let records = || s.frames.iter().filter(|f| filter.matches(s, f));
-        match q.entity {
+        Ok(match q.entity {
             Entity::Fields => unreachable!("no session required"),
             Entity::Tracks => page.collect(s.tracks.iter()
                 .filter(|t| filter.track.is_none_or(|id| t.id.0 == id)).map(|t| track_row(s,t,true))),
             Entity::Records => page.collect(records().filter(|f| self.predicate.as_ref().is_none_or(|p| p.matches(f,s)))
                 .map(|f| record_row(s,f,&q.select))),
             Entity::Timing => page.collect(records().map(|f| timing(s,f))),
+            Entity::Framing => {
+                let index = s.framing().ok_or(ProbeError::Unavailable(
+                    "this input has no recorded sample framing decisions",
+                ))?;
+                let row = |f: &MediaFrame| json!({
+                    "record":f.id, "track":f.track_id, "framing":s.framing_evidence(f.id)
+                });
+                if let Some(id) = q.declared_by {
+                    let users = index.widths.users(FrameId(id)).ok_or(ProbeError::Usage(
+                        "expected a framing declaration record",
+                    ))?;
+                    page.collect(users.iter().filter_map(|&id| s.frame(id))
+                        .filter(|f| filter.matches(s, f)).map(row))
+                } else {
+                    page.collect(records().filter(|f|
+                        index.widths.change(f.id).is_some() || index.widths.binding(f.id).is_some()
+                    ).map(row))
+                }
+            }
             Entity::Packets => page.collect(s.packets.iter()
                 .filter(|p| !filter.constrained() || p.all_frame_ids().any(accept))
                 .map(|p| json!({"packet":p.id, "protocol":p.protocol,"sequence":p.seq,
@@ -266,18 +301,34 @@ impl Plan<'_> {
             })),
             Entity::Pictures => page.collect(graph.pictures().iter().filter_map(|p| {
                 let a = graph.action(p.producer)?;
+                // A deferred first presentation belongs to this picture. A
+                // later show-existing request does not change a hidden action.
+                let display = if p.output == PictureOutput::Implicit {
+                    graph.first_display_for_picture(p.id).map(|event| event.id)
+                } else {
+                    a.display
+                };
                 accept(a.record).then(|| json!({"picture":p.id.0,"action":a.id.0,"record":a.record,
                     "track":a.track,"config":a.configuration.map(|c|c.0),"unit_ids":a.units,
-                    "display":a.display.map(|v| v.0),"temporal":p.layer.map(|l|l.temporal),
+                    "display":display.map(|v| v.0),"output":p.output,"temporal":p.layer.map(|l|l.temporal),
                     "spatial":p.layer.map(|l|l.spatial)}))
             })),
             Entity::Displays => page.collect(graph.displays().iter().filter_map(|d| {
                 let a = graph.action(d.trigger)?;
+                let trigger = s.frame(a.record)?;
+                // One trigger can release pictures with different composition times.
+                let pts_us = s.display_time(d.id).and_then(|t| t.checked_micros());
+                if !filter.matches_row(trigger, |clock| match clock {
+                    Clock::Pts => pts_us,
+                    Clock::Dts | Clock::Arrival => clock.read(s, trigger),
+                }) {
+                    return None;
+                }
                 let target = d.target.ok();
                 let producer = target.and_then(|id|graph.picture(id)).and_then(|p|graph.action(p.producer));
-                accept(a.record).then(|| json!({"display":d.id.0,"action":a.id.0,"record":a.record,
+                Some(json!({"display":d.id.0,"action":a.id.0,"record":a.record,
                     "track":a.track,"picture":target.map(|v|v.0),"origin_record":producer.map(|p|p.record),
-                    "pts_us":s.display_time(d.id).and_then(|t|t.checked_micros()),
+                    "pts_us":pts_us,
                     "missing":d.target.err().map(|e|e.to_string())}))
             })),
             Entity::Gops => page.collect(gops(s,filter)),
@@ -286,8 +337,8 @@ impl Plan<'_> {
                 .filter(|d|filter.matches_issue(s,d))
                 .map(|d| json!({"issue":d.id,"code":d.code,"severity":d.severity,"record":d.frame_id,
                     "packet":d.packet_id,"timestamp_ms":d.timestamp_ms,"measured_ms":d.measured_ms,
-                    "threshold_ms":d.threshold_ms}))),
-        }
+                    "threshold_ms":d.threshold_ms,"evidence":d.evidence}))),
+        })
     }
 }
 

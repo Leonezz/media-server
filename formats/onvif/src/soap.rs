@@ -4,8 +4,8 @@
 use std::fmt::Write as _;
 
 use wire_codec::{
-    StructSchema, TextCursor, TextInspect, WireSchema,
-    xml::{XmlReader, write_escaped},
+    StructSchema, SyntaxValue, TextCursor, TextInspect, WireSchema,
+    xml::{StartTag, XmlReader, write_escaped},
 };
 
 use crate::{
@@ -14,20 +14,31 @@ use crate::{
     ws_security::UsernameToken,
 };
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Clone, PartialEq, Eq, WireSchema)]
+#[wire(spec=media_standards::ONVIF_CORE_SPEC)]
 pub struct DeviceInformation {
+    /// Manufacturer of the responding device.
     pub manufacturer: String,
+    /// Model designation of the device.
     pub model: String,
+    /// Installed firmware version.
     pub firmware_version: String,
+    /// Serial number assigned to this device.
     pub serial_number: String,
+    /// Identifier of the hardware platform.
     pub hardware_id: String,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Clone, PartialEq, Eq, WireSchema)]
+#[wire(spec=media_standards::ONVIF_CORE_SPEC)]
 pub struct OnvifService {
+    /// Namespace identifying the service specification.
     pub namespace: String,
+    /// Address of the service endpoint.
     pub xaddr: String,
+    /// Major version of the service specification.
     pub version_major: Option<u32>,
+    /// Minor version of the service specification.
     pub version_minor: Option<u32>,
 }
 
@@ -37,17 +48,29 @@ pub enum MediaProfileVersion {
     ProfileT,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Clone, PartialEq, Eq, WireSchema)]
+#[wire(spec=media_standards::ONVIF_CORE_SPEC)]
+#[wire_computed(
+    profile_version,
+    doc = "Profile generation from the media namespace of GetProfilesResponse."
+)]
 pub struct MediaProfile {
+    /// Unique token identifying the media profile.
     pub token: String,
+    /// Display name of this profile.
     pub name: String,
+    #[wire(skip)]
     pub version: MediaProfileVersion,
+    /// Video encoder encoding format.
     pub video_encoding: Option<String>,
+    /// Audio encoder encoding format.
     pub audio_encoding: Option<String>,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Clone, PartialEq, Eq, WireSchema)]
+#[wire(spec=media_standards::ONVIF_CORE_SPEC)]
 pub struct StreamUri {
+    /// URI for initiating a media streaming session.
     pub uri: String,
 }
 
@@ -71,9 +94,43 @@ pub enum SoapResponseBody {
     doc = "SOAP 1.2 envelope carrying an ONVIF response or fault."
 )]
 #[wire_scope(item, doc = "Repeated service or media profile response element.")]
+#[wire_scope(fault, doc = "SOAP fault returned instead of operation data.")]
+#[wire_opaque(extension, doc = "Uninterpreted SOAP header or response extension.")]
 pub struct SoapResponseEnvelope {
-    #[wire(skip)]
+    /// Result of one ONVIF operation.
     pub body: SoapResponseBody,
+}
+
+impl std::fmt::Debug for DeviceInformation {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("DeviceInformation")
+            .field("manufacturer", &self.manufacturer)
+            .field("model", &self.model)
+            .field("firmware_version", &self.firmware_version)
+            .finish_non_exhaustive()
+    }
+}
+impl std::fmt::Debug for OnvifService {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("OnvifService")
+            .field("version_major", &self.version_major)
+            .field("version_minor", &self.version_minor)
+            .finish_non_exhaustive()
+    }
+}
+impl std::fmt::Debug for MediaProfile {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("MediaProfile")
+            .field("version", &self.version)
+            .field("video_encoding", &self.video_encoding)
+            .field("audio_encoding", &self.audio_encoding)
+            .finish_non_exhaustive()
+    }
+}
+impl std::fmt::Debug for StreamUri {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("StreamUri").finish_non_exhaustive()
+    }
 }
 
 pub fn build_soap_request(
@@ -196,317 +253,423 @@ impl TextInspect for SoapResponseEnvelope {
         let root = xml
             .next_child(c, f.token)?
             .ok_or(OnvifFormatError::InvalidXml("empty SOAP envelope"))?;
-        let mut body_result: Option<SoapResponseBody> = None;
-        let mut fault: Option<(String, Option<String>, String)> = None;
 
-        xml.element(c, f.envelope, None, root, |ec, reader, _| {
-            while let Some(section) = reader.next_child(ec, f.token)? {
-                if section.local_name() != "Body" {
-                    let _ = reader.skip(ec, &section, f.token)?;
-                    continue;
-                }
-                let mut profiles = Vec::new();
-                let mut services = Vec::new();
-                while let Some(op) = reader.next_child(ec, f.token)? {
-                    match op.local_name() {
-                        "Fault" => {
-                            let mut code = String::new();
-                            let mut subcode = None;
-                            let mut reason = String::new();
-                            while let Some(fc) = reader.next_child(ec, f.token)? {
-                                match fc.local_name() {
-                                    "Code" => {
-                                        while let Some(cc) = reader.next_child(ec, f.token)? {
-                                            match cc.local_name() {
-                                                "Value" => code = reader.text(ec, f.token)?.1,
-                                                "Subcode" => {
-                                                    while let Some(sc) =
-                                                        reader.next_child(ec, f.token)?
-                                                    {
-                                                        if sc.local_name() == "Value" {
-                                                            subcode =
-                                                                Some(reader.text(ec, f.token)?.1);
-                                                        } else {
-                                                            let _ =
-                                                                reader.skip(ec, &sc, f.token)?;
-                                                        }
-                                                    }
-                                                }
-                                                _ => {
-                                                    let _ = reader.skip(ec, &cc, f.token)?;
-                                                }
-                                            }
-                                        }
-                                    }
-                                    "Reason" => {
-                                        while let Some(rc) = reader.next_child(ec, f.token)? {
-                                            if rc.local_name() == "Text" {
-                                                reason = reader.text(ec, f.token)?.1;
-                                            } else {
-                                                let _ = reader.skip(ec, &rc, f.token)?;
-                                            }
-                                        }
-                                    }
-                                    _ => {
-                                        let _ = reader.skip(ec, &fc, f.token)?;
-                                    }
-                                }
-                            }
-                            fault = Some((code, subcode, reason));
-                        }
-                        "GetDeviceInformationResponse" => {
-                            let mut info = DeviceInformation {
-                                manufacturer: String::new(),
-                                model: String::new(),
-                                firmware_version: String::new(),
-                                serial_number: String::new(),
-                                hardware_id: String::new(),
-                            };
-                            while let Some(ch) = reader.next_child(ec, f.token)? {
-                                match ch.local_name() {
-                                    "Manufacturer" => {
-                                        info.manufacturer = reader.text(ec, f.token)?.1
-                                    }
-                                    "Model" => info.model = reader.text(ec, f.token)?.1,
-                                    "FirmwareVersion" => {
-                                        info.firmware_version = reader.text(ec, f.token)?.1
-                                    }
-                                    "SerialNumber" => {
-                                        info.serial_number = reader.text(ec, f.token)?.1
-                                    }
-                                    "HardwareId" => info.hardware_id = reader.text(ec, f.token)?.1,
-                                    _ => {
-                                        let _ = reader.skip(ec, &ch, f.token)?;
-                                    }
-                                }
-                            }
-                            body_result = Some(SoapResponseBody::DeviceInformation(info));
-                        }
-                        "GetServicesResponse" => {
-                            while let Some(svc_tag) = reader.next_child(ec, f.token)? {
-                                if svc_tag.local_name() == "Service" {
-                                    let idx = services.len() as u32;
-                                    let mut svc = OnvifService {
-                                        namespace: String::new(),
-                                        xaddr: String::new(),
-                                        version_major: None,
-                                        version_minor: None,
-                                    };
-                                    reader.element(
-                                        ec,
-                                        f.item,
-                                        Some(idx),
-                                        svc_tag,
-                                        |sc, sr, _| {
-                                            while let Some(ch) = sr.next_child(sc, f.token)? {
-                                                match ch.local_name() {
-                                                    "Namespace" => {
-                                                        svc.namespace = sr.text(sc, f.token)?.1
-                                                    }
-                                                    "XAddr" => svc.xaddr = sr.text(sc, f.token)?.1,
-                                                    "Version" => {
-                                                        while let Some(vc) =
-                                                            sr.next_child(sc, f.token)?
-                                                        {
-                                                            match vc.local_name() {
-                                                                "Major" => {
-                                                                    svc.version_major = sr
-                                                                        .text(sc, f.token)?
-                                                                        .1
-                                                                        .parse()
-                                                                        .ok()
-                                                                }
-                                                                "Minor" => {
-                                                                    svc.version_minor = sr
-                                                                        .text(sc, f.token)?
-                                                                        .1
-                                                                        .parse()
-                                                                        .ok()
-                                                                }
-                                                                _ => {
-                                                                    let _ =
-                                                                        sr.skip(sc, &vc, f.token)?;
-                                                                }
-                                                            }
-                                                        }
-                                                    }
-                                                    _ => {
-                                                        let _ = sr.skip(sc, &ch, f.token)?;
-                                                    }
-                                                }
-                                            }
-                                            Ok::<_, OnvifFormatError>(())
-                                        },
-                                    )?;
-                                    services.push(svc);
-                                } else {
-                                    let _ = reader.skip(ec, &svc_tag, f.token)?;
-                                }
-                            }
-                            body_result = Some(SoapResponseBody::Services(services.clone()));
-                        }
-                        "GetProfilesResponse" => {
-                            let version = if op.name.starts_with("tr2:") {
-                                MediaProfileVersion::ProfileT
-                            } else {
-                                MediaProfileVersion::ProfileS
-                            };
-                            while let Some(p_tag) = reader.next_child(ec, f.token)? {
-                                if p_tag.local_name() == "Profiles" {
-                                    let idx = profiles.len() as u32;
-                                    let token_attr = p_tag
-                                        .attrs
-                                        .iter()
-                                        .find(|a| a.name == "token")
-                                        .map(|a| a.value.to_string())
-                                        .unwrap_or_default();
-                                    let mut profile = MediaProfile {
-                                        token: token_attr,
-                                        name: String::new(),
-                                        version,
-                                        video_encoding: None,
-                                        audio_encoding: None,
-                                    };
-                                    reader.element(ec, f.item, Some(idx), p_tag, |pc, pr, _| {
-                                        while let Some(ch) = pr.next_child(pc, f.token)? {
-                                            match ch.local_name() {
-                                                "Name" => profile.name = pr.text(pc, f.token)?.1,
-                                                "VideoEncoderConfiguration" => {
-                                                    while let Some(vc) =
-                                                        pr.next_child(pc, f.token)?
-                                                    {
-                                                        if vc.local_name() == "Encoding" {
-                                                            profile.video_encoding =
-                                                                Some(pr.text(pc, f.token)?.1);
-                                                        } else {
-                                                            let _ = pr.skip(pc, &vc, f.token)?;
-                                                        }
-                                                    }
-                                                }
-                                                "AudioEncoderConfiguration" => {
-                                                    while let Some(ac) =
-                                                        pr.next_child(pc, f.token)?
-                                                    {
-                                                        if ac.local_name() == "Encoding" {
-                                                            profile.audio_encoding =
-                                                                Some(pr.text(pc, f.token)?.1);
-                                                        } else {
-                                                            let _ = pr.skip(pc, &ac, f.token)?;
-                                                        }
-                                                    }
-                                                }
-                                                "Configurations" => {
-                                                    while let Some(cc) =
-                                                        pr.next_child(pc, f.token)?
-                                                    {
-                                                        match cc.local_name() {
-                                                            "VideoEncoder" => {
-                                                                while let Some(vc) =
-                                                                    pr.next_child(pc, f.token)?
-                                                                {
-                                                                    if vc.local_name() == "Encoding"
-                                                                    {
-                                                                        profile.video_encoding =
-                                                                            Some(
-                                                                                pr.text(
-                                                                                    pc, f.token,
-                                                                                )?
-                                                                                .1,
-                                                                            );
-                                                                    } else {
-                                                                        let _ = pr.skip(
-                                                                            pc, &vc, f.token,
-                                                                        )?;
-                                                                    }
-                                                                }
-                                                            }
-                                                            "AudioEncoder" => {
-                                                                while let Some(ac) =
-                                                                    pr.next_child(pc, f.token)?
-                                                                {
-                                                                    if ac.local_name() == "Encoding"
-                                                                    {
-                                                                        profile.audio_encoding =
-                                                                            Some(
-                                                                                pr.text(
-                                                                                    pc, f.token,
-                                                                                )?
-                                                                                .1,
-                                                                            );
-                                                                    } else {
-                                                                        let _ = pr.skip(
-                                                                            pc, &ac, f.token,
-                                                                        )?;
-                                                                    }
-                                                                }
-                                                            }
-                                                            _ => {
-                                                                let _ =
-                                                                    pr.skip(pc, &cc, f.token)?;
-                                                            }
-                                                        }
-                                                    }
-                                                }
-                                                _ => {
-                                                    let _ = pr.skip(pc, &ch, f.token)?;
-                                                }
-                                            }
-                                        }
-                                        Ok::<_, OnvifFormatError>(())
-                                    })?;
-                                    profiles.push(profile);
-                                } else {
-                                    let _ = reader.skip(ec, &p_tag, f.token)?;
-                                }
-                            }
-                            body_result = Some(SoapResponseBody::Profiles(profiles.clone()));
-                        }
-                        "GetStreamUriResponse" => {
-                            let mut uri = String::new();
-                            while let Some(ch) = reader.next_child(ec, f.token)? {
-                                match ch.local_name() {
-                                    "Uri" => uri = reader.text(ec, f.token)?.1,
-                                    "MediaUri" => {
-                                        while let Some(mc) = reader.next_child(ec, f.token)? {
-                                            if mc.local_name() == "Uri" {
-                                                uri = reader.text(ec, f.token)?.1;
-                                            } else {
-                                                let _ = reader.skip(ec, &mc, f.token)?;
-                                            }
-                                        }
-                                    }
-                                    _ => {
-                                        let _ = reader.skip(ec, &ch, f.token)?;
-                                    }
-                                }
-                            }
-                            body_result = Some(SoapResponseBody::StreamUri(StreamUri { uri }));
-                        }
-                        "ContinuousMoveResponse" | "StopResponse" | "GotoPresetResponse" => {
-                            let _ = reader.skip(ec, &op, f.token)?;
-                            body_result = Some(SoapResponseBody::EmptyOk);
-                        }
-                        _ => {
-                            let _ = reader.skip(ec, &op, f.token)?;
-                            if body_result.is_none() {
-                                body_result = Some(SoapResponseBody::EmptyOk);
-                            }
-                        }
+        let mut body = SoapResponseBody::EmptyOk;
+        let mut fault = None;
+        xml.element(c, f.envelope, None, root, |c, r, root| {
+            r.children(
+                c,
+                &root,
+                f.token,
+                |c, r, section| -> OnvifFormatResult<()> {
+                    if section.local_name() != "Body" {
+                        r.extension(c, section, f.extension)?;
+                        return Ok(());
                     }
-                }
-            }
-            Ok::<_, OnvifFormatError>(())
+                    r.element(c, f.body, None, section, |c, r, section| {
+                        r.children(c, &section, f.token, |c, r, op| -> OnvifFormatResult<()> {
+                            match op.local_name() {
+                                "Fault" => {
+                                    fault = Some(r.element(c, f.fault, None, op, Fault::read)?)
+                                }
+                                "GetDeviceInformationResponse" => {
+                                    body = SoapResponseBody::DeviceInformation(
+                                        DeviceInformation::read(c, r, &op)?,
+                                    )
+                                }
+                                "GetServicesResponse" => {
+                                    body = SoapResponseBody::Services(read_items(
+                                        c,
+                                        r,
+                                        &op,
+                                        |_, tag| Ok(tag.local_name() == "Service"),
+                                        OnvifService::read,
+                                    )?)
+                                }
+                                "GetProfilesResponse" => {
+                                    // Resolve before reading children. Prefixes can be aliases, and
+                                    // descendant namespace declarations can shadow this binding.
+                                    let version = match r.element_namespace(&op)?.as_deref() {
+                                        Some(MEDIA2_NAMESPACE) => MediaProfileVersion::ProfileT,
+                                        Some(MEDIA1_NAMESPACE) | None => {
+                                            MediaProfileVersion::ProfileS
+                                        }
+                                        Some(_) => {
+                                            r.extension(c, op, f.extension)?;
+                                            return Ok(());
+                                        }
+                                    };
+                                    body = SoapResponseBody::Profiles(read_items(
+                                        c,
+                                        r,
+                                        &op,
+                                        |r, tag| {
+                                            Ok(tag.local_name() == "Profiles"
+                                                && in_namespace(r, tag, version.media_namespace())?)
+                                        },
+                                        |c, r, item| MediaProfile::read(c, r, item, version),
+                                    )?);
+                                }
+                                "GetStreamUriResponse" => {
+                                    body = SoapResponseBody::StreamUri(StreamUri::read(c, r, &op)?)
+                                }
+                                "ContinuousMoveResponse"
+                                | "StopResponse"
+                                | "GotoPresetResponse" => {
+                                    r.extension(c, op, f.extension)?;
+                                    body = SoapResponseBody::EmptyOk;
+                                }
+                                _ => r.extension(c, op, f.extension)?,
+                            }
+                            Ok(())
+                        })
+                    })
+                },
+            )
         })?;
         xml.finish(c, f.token)?;
-        if let Some((code, subcode, reason)) = fault {
+        if let Some(Fault {
+            code,
+            subcode,
+            reason,
+        }) = fault
+        {
             return Err(OnvifFormatError::SoapFault {
                 code,
                 subcode,
                 reason,
             });
         }
-        Ok(Self {
-            body: body_result.unwrap_or(SoapResponseBody::EmptyOk),
+        Ok(Self { body })
+    }
+}
+
+const MEDIA1_NAMESPACE: &str = "http://www.onvif.org/ver10/media/wsdl";
+const MEDIA2_NAMESPACE: &str = "http://www.onvif.org/ver20/media/wsdl";
+const SCHEMA_NAMESPACE: &str = "http://www.onvif.org/ver10/schema";
+const SOAP_NAMESPACE: &str = "http://www.w3.org/2003/05/soap-envelope";
+
+// Some devices omit namespace declarations on their unprefixed children.
+// A bound name, however, must belong to the expected vocabulary.
+fn in_namespace(r: &XmlReader<'_>, tag: &StartTag<'_>, expected: &str) -> OnvifFormatResult<bool> {
+    Ok(r.element_namespace(tag)?
+        .as_deref()
+        .is_none_or(|ns| ns == expected))
+}
+
+impl MediaProfileVersion {
+    fn media_namespace(self) -> &'static str {
+        match self {
+            Self::ProfileS => MEDIA1_NAMESPACE,
+            Self::ProfileT => MEDIA2_NAMESPACE,
+        }
+    }
+
+    // Media1 uses tt:Profile. Media2 defines tr2:MediaProfile and tr2:ConfigurationSet.
+    fn field_namespace(self) -> &'static str {
+        match self {
+            Self::ProfileS => SCHEMA_NAMESPACE,
+            Self::ProfileT => MEDIA2_NAMESPACE,
+        }
+    }
+}
+
+fn read_items<'a, C: TextCursor<'a>, T>(
+    c: &mut C,
+    r: &mut XmlReader<'a>,
+    op: &StartTag<'a>,
+    is_item: impl Fn(&XmlReader<'a>, &StartTag<'a>) -> OnvifFormatResult<bool>,
+    mut item: impl FnMut(&mut C, &mut XmlReader<'a>, StartTag<'a>) -> OnvifFormatResult<T>,
+) -> OnvifFormatResult<Vec<T>> {
+    let f = SoapResponseEnvelope::F;
+    let mut items = Vec::new();
+    r.children(c, op, f.token, |c, r, tag| -> OnvifFormatResult<()> {
+        if is_item(r, &tag)? {
+            items.push(r.element(c, f.item, Some(items.len() as u32), tag, &mut item)?);
+        } else {
+            r.extension(c, tag, f.extension)?;
+        }
+        Ok(())
+    })?;
+    Ok(items)
+}
+
+impl DeviceInformation {
+    fn read<'a>(
+        c: &mut impl TextCursor<'a>,
+        r: &mut XmlReader<'a>,
+        op: &StartTag<'a>,
+    ) -> OnvifFormatResult<Self> {
+        let f = Self::F;
+        let doc = SoapResponseEnvelope::F;
+        let mut info = Self {
+            manufacturer: String::new(),
+            model: String::new(),
+            firmware_version: String::new(),
+            serial_number: String::new(),
+            hardware_id: String::new(),
+        };
+        r.children(c, op, doc.token, |c, r, tag| -> OnvifFormatResult<()> {
+            match tag.local_name() {
+                "Manufacturer" => info.manufacturer = r.text_field(c, &tag, f.manufacturer)?,
+                "Model" => info.model = r.text_field(c, &tag, f.model)?,
+                "FirmwareVersion" => {
+                    info.firmware_version = r.text_field(c, &tag, f.firmware_version)?
+                }
+                "SerialNumber" => {
+                    info.serial_number = r.redacted_field(c, &tag, f.serial_number)?
+                }
+                "HardwareId" => info.hardware_id = r.redacted_field(c, &tag, f.hardware_id)?,
+                _ => r.extension(c, tag, doc.extension)?,
+            }
+            Ok(())
+        })?;
+        Ok(info)
+    }
+}
+
+impl OnvifService {
+    fn read<'a>(
+        c: &mut impl TextCursor<'a>,
+        r: &mut XmlReader<'a>,
+        item: StartTag<'a>,
+    ) -> OnvifFormatResult<Self> {
+        let f = Self::F;
+        let doc = SoapResponseEnvelope::F;
+        let mut svc = Self {
+            namespace: String::new(),
+            xaddr: String::new(),
+            version_major: None,
+            version_minor: None,
+        };
+        r.children(c, &item, doc.token, |c, r, tag| -> OnvifFormatResult<()> {
+            match tag.local_name() {
+                "Namespace" => svc.namespace = r.text_field(c, &tag, f.namespace)?,
+                "XAddr" => svc.xaddr = r.redacted_field(c, &tag, f.xaddr)?,
+                "Version" => {
+                    r.children(c, &tag, doc.token, |c, r, v| -> OnvifFormatResult<()> {
+                        let (dest, field) = match v.local_name() {
+                            "Major" => (&mut svc.version_major, f.version_major),
+                            "Minor" => (&mut svc.version_minor, f.version_minor),
+                            _ => {
+                                r.extension(c, v, doc.extension)?;
+                                return Ok(());
+                            }
+                        };
+                        let (raw, value) = r.scalar(c, &v, field)?;
+                        *dest = Some(c.try_map_uint_str(field, raw, |_| {
+                            let version = value.parse::<u32>().map_err(|_| {
+                                OnvifFormatError::InvalidXml("invalid service version component")
+                            })?;
+                            Ok::<_, OnvifFormatError>((u64::from(version), version))
+                        })?);
+                        Ok(())
+                    })?
+                }
+                _ => r.extension(c, tag, doc.extension)?,
+            }
+            Ok(())
+        })?;
+        Ok(svc)
+    }
+}
+
+impl MediaProfile {
+    fn read<'a>(
+        c: &mut impl TextCursor<'a>,
+        r: &mut XmlReader<'a>,
+        item: StartTag<'a>,
+        version: MediaProfileVersion,
+    ) -> OnvifFormatResult<Self> {
+        let f = Self::F;
+        let doc = SoapResponseEnvelope::F;
+        let mut token = String::new();
+        if let Some(attr) = item.attrs.iter().find(|a| a.name == "token") {
+            token = c.try_map_redacted_str(f.token, attr.raw, |_| {
+                Ok::<_, OnvifFormatError>(attr.value.to_string())
+            })?;
+        }
+        c.computed(f.profile_version, || {
+            let name = match version {
+                MediaProfileVersion::ProfileS => "Profile S",
+                MediaProfileVersion::ProfileT => "Profile T",
+            };
+            (SyntaxValue::Text(name.into()), None)
+        });
+        let mut profile = Self {
+            token,
+            name: String::new(),
+            version,
+            video_encoding: None,
+            audio_encoding: None,
+        };
+        r.children(c, &item, doc.token, |c, r, tag| -> OnvifFormatResult<()> {
+            match (version, tag.local_name()) {
+                (_, "Name") if in_namespace(r, &tag, version.field_namespace())? => {
+                    profile.name = r.text_field(c, &tag, f.name)?;
+                }
+                (MediaProfileVersion::ProfileT, "Configurations")
+                    if in_namespace(r, &tag, MEDIA2_NAMESPACE)? =>
+                {
+                    r.children(c, &tag, doc.token, |c, r, encoder| {
+                        profile.read_encoder(c, r, encoder)
+                    })?;
+                }
+                (MediaProfileVersion::ProfileS, _) => profile.read_encoder(c, r, tag)?,
+                _ => r.extension(c, tag, doc.extension)?,
+            }
+            Ok(())
+        })?;
+        Ok(profile)
+    }
+
+    fn read_encoder<'a>(
+        &mut self,
+        c: &mut impl TextCursor<'a>,
+        r: &mut XmlReader<'a>,
+        encoder: StartTag<'a>,
+    ) -> OnvifFormatResult<()> {
+        let doc = SoapResponseEnvelope::F;
+        if !in_namespace(r, &encoder, self.version.field_namespace())? {
+            r.extension(c, encoder, doc.extension)?;
+            return Ok(());
+        }
+        let (dest, field) = match (self.version, encoder.local_name()) {
+            (MediaProfileVersion::ProfileS, "VideoEncoderConfiguration")
+            | (MediaProfileVersion::ProfileT, "VideoEncoder") => {
+                (&mut self.video_encoding, Self::F.video_encoding)
+            }
+            (MediaProfileVersion::ProfileS, "AudioEncoderConfiguration")
+            | (MediaProfileVersion::ProfileT, "AudioEncoder") => {
+                (&mut self.audio_encoding, Self::F.audio_encoding)
+            }
+            _ => {
+                r.extension(c, encoder, doc.extension)?;
+                return Ok(());
+            }
+        };
+        r.children(c, &encoder, doc.token, |c, r, tag| {
+            // The encoder types are defined by tt. Some Media2 devices also
+            // qualify their Encoding children with the service namespace.
+            if tag.local_name() == "Encoding"
+                && r.element_namespace(&tag)?
+                    .as_deref()
+                    .is_none_or(|ns| ns == SCHEMA_NAMESPACE || ns == self.version.field_namespace())
+            {
+                *dest = Some(r.text_field(c, &tag, field)?);
+            } else {
+                r.extension(c, tag, doc.extension)?;
+            }
+            Ok(())
         })
+    }
+}
+
+impl StreamUri {
+    fn read<'a>(
+        c: &mut impl TextCursor<'a>,
+        r: &mut XmlReader<'a>,
+        op: &StartTag<'a>,
+    ) -> OnvifFormatResult<Self> {
+        let doc = SoapResponseEnvelope::F;
+        let mut uri = String::new();
+        r.children(c, op, doc.token, |c, r, tag| -> OnvifFormatResult<()> {
+            match tag.local_name() {
+                "Uri" => uri = r.redacted_field(c, &tag, Self::F.uri)?,
+                "MediaUri" => {
+                    r.children(c, &tag, doc.token, |c, r, field| -> OnvifFormatResult<()> {
+                        if field.local_name() == "Uri" {
+                            uri = r.redacted_field(c, &field, Self::F.uri)?;
+                        } else {
+                            r.extension(c, field, doc.extension)?;
+                        }
+                        Ok(())
+                    })?
+                }
+                _ => r.extension(c, tag, doc.extension)?,
+            }
+            Ok(())
+        })?;
+        Ok(Self { uri })
+    }
+}
+
+#[derive(Default, WireSchema)]
+#[wire(spec=media_standards::SOAP_1_2_PART1,syntax="5.4")]
+#[wire_scope(translation, doc = "An additional localized SOAP fault reason.")]
+struct Fault {
+    /// Top-level SOAP fault code.
+    code: String,
+    /// More specific fault classification.
+    subcode: Option<String>,
+    /// Human-readable text explaining the fault.
+    reason: String,
+}
+
+impl Fault {
+    fn read<'a>(
+        c: &mut impl TextCursor<'a>,
+        r: &mut XmlReader<'a>,
+        op: StartTag<'a>,
+    ) -> OnvifFormatResult<Self> {
+        let doc = SoapResponseEnvelope::F;
+        let f = Self::F;
+        let mut fault = Self::default();
+        let mut reason_count = 0;
+        r.children(c, &op, doc.token, |c, r, tag| -> OnvifFormatResult<()> {
+            match tag.local_name() {
+                "Code" => {
+                    r.children(c, &tag, doc.token, |c, r, part| -> OnvifFormatResult<()> {
+                        match part.local_name() {
+                            "Value" => fault.code = r.redacted_field(c, &part, f.code)?,
+                            "Subcode" => r.children(
+                                c,
+                                &part,
+                                doc.token,
+                                |c, r, sub| -> OnvifFormatResult<()> {
+                                    if sub.local_name() == "Value" {
+                                        fault.subcode = Some(r.redacted_field(c, &sub, f.subcode)?);
+                                    } else {
+                                        r.extension(c, sub, doc.extension)?;
+                                    }
+                                    Ok(())
+                                },
+                            )?,
+                            _ => r.extension(c, part, doc.extension)?,
+                        }
+                        Ok(())
+                    })?
+                }
+                "Reason" if in_namespace(r, &tag, SOAP_NAMESPACE)? => {
+                    r.children(c, &tag, doc.token, |c, r, text| -> OnvifFormatResult<()> {
+                        if text.local_name() != "Text" || !in_namespace(r, &text, SOAP_NAMESPACE)? {
+                            r.extension(c, text, doc.extension)?;
+                            return Ok(());
+                        }
+                        // SOAP 1.2 §5.4.2 permits several languages. With no preferred
+                        // locale, return the first text and keep fault.reason unique.
+                        if reason_count == 0 {
+                            fault.reason = r.redacted_field(c, &text, f.reason)?;
+                        } else {
+                            r.element(
+                                c,
+                                f.translation,
+                                Some(reason_count - 1),
+                                text,
+                                |c, r, text| -> OnvifFormatResult<()> {
+                                    r.redacted_field(c, &text, f.reason)?;
+                                    Ok(())
+                                },
+                            )?;
+                        }
+                        reason_count += 1;
+                        Ok(())
+                    })?
+                }
+                _ => r.extension(c, tag, doc.extension)?,
+            }
+            Ok(())
+        })?;
+        Ok(fault)
     }
 }

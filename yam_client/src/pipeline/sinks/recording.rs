@@ -19,7 +19,7 @@ use crate::{
     cli::{FileOutputFormat, FlvOutputMode},
     errors::{ClientError, ClientResult, RollbackFailure},
     pipeline::{MediaSinkHandle, SinkCompletion, SinkKind, SinkReport},
-    tap::ClientTap,
+    tap::PreparedTap,
 };
 
 use super::{
@@ -68,7 +68,7 @@ pub(crate) fn prepare_outputs<'a>(
     input: Option<&Path>,
     outputs: impl IntoIterator<Item = &'a Path>,
     path: Option<&'a Path>,
-) -> ClientResult<ClientTap> {
+) -> ClientResult<PreparedTap> {
     // Only media outputs interpret "-" as stdout.
     let path = path.map(|p| {
         if p == Path::new("-") {
@@ -78,7 +78,7 @@ pub(crate) fn prepare_outputs<'a>(
         }
     });
     validate_targets(input, outputs.into_iter().chain(path))?;
-    ClientTap::stage(path)
+    PreparedTap::stage(path)
 }
 
 /// Check the entire output set before starting a source, and again after a long recording.
@@ -292,13 +292,34 @@ fn install(files: Vec<PreparedRecording>, mut undo: Vec<Replacement>) -> ClientR
     Ok(())
 }
 
+/// Containers can wait until the first muxed bytes before touching the filesystem.
+pub(super) struct RecordingStage {
+    target: PathBuf,
+    file: Option<StagedRecording>,
+}
+
+impl RecordingStage {
+    pub(super) fn writer(&mut self) -> ClientResult<&mut BufWriter<fs::File>> {
+        let file = match &mut self.file {
+            Some(file) => file,
+            slot @ None => slot.insert(
+                StagedRecording::open(self.target.clone())
+                    .ctx(ClientError::RecordingOpen, |e| {
+                        frame!("recording.stage").with_reason(e.diagnostic())
+                    })?,
+            ),
+        };
+        Ok(&mut file.writer)
+    }
+}
+
 /// All containers use the same staging and cleanup path. The blocking worker returns as soon
 /// as its file is ready, even while a sibling is still waiting for a network acknowledgement.
 pub(super) fn spawn_recording(
     target: PathBuf,
     cancel: CancellationToken,
     write: impl FnOnce(
-        &mut BufWriter<fs::File>,
+        &mut RecordingStage,
         mpsc::Receiver<MediaFrame>,
         CancellationToken,
     ) -> ClientResult<SinkReport>
@@ -310,13 +331,13 @@ pub(super) fn spawn_recording(
     let worker_stop = stop.clone();
     let task = tokio::task::spawn_blocking(move || {
         let started = Instant::now();
-        let mut staged = StagedRecording::open(target).ctx(ClientError::RecordingOpen, |e| {
-            frame!("recording.stage").with_reason(e.diagnostic())
-        })?;
-        let mut report = match write(&mut staged.writer, rx, worker_stop) {
+        let mut staged = RecordingStage { target, file: None };
+        let mut report = match write(&mut staged, rx, worker_stop) {
             Ok(report) => report,
             Err(error) => {
-                staged.discard();
+                if let Some(file) = staged.file {
+                    file.discard();
+                }
                 return Err(error);
             }
         };
@@ -325,7 +346,10 @@ pub(super) fn spawn_recording(
             report.elapsed_ms = started.elapsed().as_millis() as u64;
             return Ok(SinkCompletion::Complete(report));
         }
-        let file = staged.finish()?;
+        let file = staged
+            .file
+            .ok_or_else(|| io::Error::other("recording reported bytes before opening the output"))?
+            .finish()?;
         report.elapsed_ms = started.elapsed().as_millis() as u64;
         Ok(SinkCompletion::Prepared(file, report))
     });

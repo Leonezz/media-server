@@ -217,6 +217,7 @@ impl HttpFmp4Session {
         let InitialTracks {
             has_audio,
             has_video,
+            check_late_video,
             pending,
         } = match resolve_fmp4_tracks(
             &mut subscription,
@@ -285,6 +286,7 @@ impl HttpFmp4Session {
             first_buffered_at: None,
             engine,
             subscription: Some(subscription),
+            check_late_video,
             pending,
             obs: self.obs,
         })
@@ -298,6 +300,7 @@ pub struct HttpFmp4BodyStream {
     first_buffered_at: Option<tokio::time::Instant>,
     engine: Fmp4StreamMuxEngine,
     subscription: Option<LiveSubscription>,
+    check_late_video: bool,
     pending: VecDeque<MediaFrame>,
     obs: HttpFmp4SessionObs,
 }
@@ -406,6 +409,12 @@ impl Stream for HttpFmp4BodyStream {
             };
             match next {
                 Poll::Pending => return Poll::Pending,
+                Poll::Ready(Ok(Some(frame)))
+                    if this.check_late_video && Fmp4Profile::rejects_video_frame(&frame) =>
+                {
+                    this.teardown("no_compatible_tracks");
+                    return Poll::Ready(Some(Err(HttpFmp4SessionError::NoCompatibleTracks)));
+                }
                 Poll::Ready(Ok(Some(frame))) => match this.engine.push_frame_traced(&frame).ctx(
                     HttpFmp4SessionError::Mux,
                     |error| {

@@ -85,6 +85,13 @@ pub(crate) fn capture_reason(language: &str, issue: &analyzer_live::CaptureIssue
         CaptureIssue::Refused => t!("capture_refused", locale = language),
         CaptureIssue::Authentication => t!("capture_auth", locale = language),
         CaptureIssue::Tls => t!("capture_tls", locale = language),
+        CaptureIssue::MoqDatagramRequired => t!("capture_moq_datagram", locale = language),
+        CaptureIssue::MoqResetStreamAtRequired => {
+            t!("capture_moq_reset_stream_at", locale = language)
+        }
+        CaptureIssue::MoqWebTransportSettingRequired => {
+            t!("capture_moq_webtransport_setting", locale = language)
+        }
         CaptureIssue::Resolve => t!("capture_host", locale = language),
         CaptureIssue::Limit { .. } => t!("capture_limit", locale = language),
         CaptureIssue::Other => t!("capture_failed", locale = language),
@@ -931,6 +938,28 @@ mod tests {
     use analyzer_inputs::{
         ByteSource, EntityAnchor, FrameKind, SessionBuilder, SessionOrigin, demo, ingest,
     };
+
+    #[test]
+    fn moq_handshake_hints_identify_the_capability_in_both_locales() {
+        use analyzer_live::CaptureIssue;
+
+        for (issue, capability) in [
+            (CaptureIssue::MoqDatagramRequired, "QUIC DATAGRAM"),
+            (
+                CaptureIssue::MoqResetStreamAtRequired,
+                "QUIC RESET_STREAM_AT",
+            ),
+            (CaptureIssue::MoqWebTransportSettingRequired, "WebTransport"),
+        ] {
+            let en = capture_reason("en", &issue);
+            let zh = capture_reason("zh-CN", &issue);
+            assert_eq!(en, issue.to_string());
+            assert_ne!(zh, en);
+            for hint in [en, zh] {
+                assert!(hint.contains(capability), "{hint}");
+            }
+        }
+    }
 
     #[test]
     fn display_only_cache_tracks_the_selected_record_and_leaves_probes_empty() {

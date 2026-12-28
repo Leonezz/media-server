@@ -199,6 +199,15 @@ define_media_types!(
         refs!(RFC7798)
     ),
     (
+        VIDEO_H266,
+        Video,
+        "video",
+        "H266",
+        Some(90_000),
+        None,
+        refs!(RFC9328 => "7.1")
+    ),
+    (
         VIDEO_VP8,
         Video,
         "video",
@@ -373,6 +382,8 @@ pub const MIME_APPLICATION_TRICKLE_ICE_SDPFRAG: &str = APPLICATION_TRICKLE_ICE_S
 pub const SUBTYPE_H264: &str = VIDEO_H264::SUBTYPE;
 /// RFC 7798 §7.1: `video/H265` IANA media subtype (`"H265"`).
 pub const SUBTYPE_H265: &str = VIDEO_H265::SUBTYPE;
+/// RFC 9328 §7.1: `video/H266` IANA media subtype.
+pub const SUBTYPE_H266: &str = VIDEO_H266::SUBTYPE;
 /// RFC 7741 §7.1: `video/VP8` IANA media subtype (`"VP8"`).
 pub const SUBTYPE_VP8: &str = VIDEO_VP8::SUBTYPE;
 /// RFC 9628 §7.1: `video/VP9` IANA media subtype (`"VP9"`).
@@ -461,6 +472,13 @@ mod tests {
             from_type_and_subtype(MediaTopLevelType::Video, "h265"),
             Some(&VIDEO_H265::INFO)
         );
+        assert_eq!(
+            from_type_and_subtype(MediaTopLevelType::Video, "h266"),
+            Some(&VIDEO_H266::INFO)
+        );
+        assert_eq!(VIDEO_H266::RTP_CLOCK_RATE, Some(90_000));
+        assert_eq!(VIDEO_H266::MIME_TYPE, "video/H266");
+        assert!(from_type_and_subtype(MediaTopLevelType::Video, "VVC").is_none());
         // "HEVC" is NOT an IANA-registered media subtype; RFC 7798 §7.1 registers only "H265".
         assert!(from_type_and_subtype(MediaTopLevelType::Video, "HEVC").is_none());
         assert_eq!(

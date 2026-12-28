@@ -199,8 +199,41 @@ impl DiagnosticSeverity {
     }
 }
 
+/// A structural check over a range of source bytes with no record owner.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum ContainerProblem {
+    ValueMismatch { expected: u32, actual: u32 },
+    Truncated { required_bytes: usize },
+    Invalid,
+}
+
+/// Inputs selected by the diagnosing rule. A diagnostic on the same frame
+/// does not automatically share its evidence. Resolve record references
+/// against the snapshot carrying this issue.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum DiagnosticEvidence {
+    /// Half-open interval in the media source. An empty interval at EOF
+    /// means that none of the required bytes arrived.
+    Container {
+        target: InspectTarget,
+        start: usize,
+        end: usize,
+        problem: ContainerProblem,
+    },
+    RecordIntegrity,
+    DecodeOrder {
+        previous: FrameId,
+        previous_us: i64,
+        current_us: i64,
+    },
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct DiagnosticIssue {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub evidence: Option<DiagnosticEvidence>,
     pub id: DiagnosticId,
     pub code: String,
     pub severity: DiagnosticSeverity,
@@ -334,6 +367,12 @@ pub enum TrackCapabilityReason {
     InvalidDecoderConfig {
         code: String,
     },
+    /// A systems layer declares a stream_type that the adapter cannot demux.
+    UnsupportedElementaryStream {
+        stream_type: u8,
+    },
+    /// No current declaration or verified in-band codec evidence.
+    UnidentifiedElementaryStream,
     SkippedByPlaybackSelection,
     EmptyTrack,
     NoMediaFragmentsYet,
@@ -405,6 +444,10 @@ impl TrackCapabilityReason {
             Self::InvalidDecoderConfig { code } => {
                 format!("Invalid decoder configuration ({code})")
             }
+            Self::UnsupportedElementaryStream { stream_type } => {
+                format!("Unsupported elementary stream type 0x{stream_type:02X}")
+            }
+            Self::UnidentifiedElementaryStream => "Unidentified elementary stream".to_owned(),
             Self::SkippedByPlaybackSelection => "Skipped by playback selection".to_owned(),
             Self::EmptyTrack => "No samples declared".to_owned(),
             Self::NoMediaFragmentsYet => "Init only; no media fragments yet".to_owned(),
@@ -854,6 +897,8 @@ pub enum SignalingEvidence {
     Metadata,
     Withheld,
     Redacted(String),
+    /// Same-length binary projection with sensitive octets masked.
+    RedactedFrame(Bytes),
 }
 impl std::fmt::Debug for SignalingEvidence {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
@@ -861,6 +906,7 @@ impl std::fmt::Debug for SignalingEvidence {
             Self::Metadata => "Metadata",
             Self::Withheld => "Withheld",
             Self::Redacted(_) => "Redacted",
+            Self::RedactedFrame(_) => "RedactedFrame",
         })
     }
 }
@@ -882,6 +928,17 @@ pub struct SignalingEvent {
 }
 
 impl SignalingEvent {
+    pub fn redacted_frame(&self) -> Option<&Bytes> {
+        match &self.evidence {
+            SignalingEvidence::RedactedFrame(bytes)
+                if self.byte_range.is_empty() && !bytes.is_empty() =>
+            {
+                Some(bytes)
+            }
+            _ => None,
+        }
+    }
+
     /// A nonempty source range takes precedence over a local transcript.
     pub fn redacted_transcript(&self) -> Option<&str> {
         match &self.evidence {
@@ -893,11 +950,16 @@ impl SignalingEvent {
     }
 
     pub fn no_bytes_reason(&self) -> Option<&'static str> {
-        if !self.byte_range.is_empty() || self.redacted_transcript().is_some() {
+        if !self.byte_range.is_empty()
+            || self.redacted_transcript().is_some()
+            || self.redacted_frame().is_some()
+        {
             return None;
         }
         Some(match self.evidence {
-            SignalingEvidence::Withheld | SignalingEvidence::Redacted(_) => {
+            SignalingEvidence::Withheld
+            | SignalingEvidence::Redacted(_)
+            | SignalingEvidence::RedactedFrame(_) => {
                 "Summary only. Message bytes were omitted to protect credentials and stream keys."
             }
             SignalingEvidence::Metadata => {
@@ -952,6 +1014,8 @@ pub struct AnalysisSession {
     // number alone must never extend the decoder's cache lifetime.
     pub(crate) stable_revisions: Range<u64>,
     pub origin: SessionOrigin,
+    /// Only a live collector can supply admission and termination evidence.
+    pub capture: Option<crate::CaptureBoundary>,
     /// Only capture timestamps are arrival measurements. File demuxers may
     /// populate packet time from the media clock for ordering.
     pub has_packet_arrivals: bool,
@@ -1020,9 +1084,16 @@ impl AnalysisSession {
         self.queries().maps_transport_bytes(self.origin)
     }
 
-    /// Tags and top-level boxes are disjoint in source byte order. Resolve in
-    /// the current snapshot as later chunks may have completed more packets.
+    /// Resolve an explicit metadata link or a range of disjoint tags and
+    /// top-level boxes. Later chunks may have completed more packets.
     pub fn transport_packet_range(&self, id: TransportId) -> Range<usize> {
+        if let Some(packet) = self
+            .queries()
+            .related_packet(id)
+            .and_then(|id| self.packet(id))
+        {
+            return packet.index..packet.index + 1;
+        }
         if !self.supports_wire_mapping() {
             return 0..0;
         }
@@ -1095,9 +1166,7 @@ impl AnalysisSession {
         if event.byte_range.is_empty() {
             return event.redacted_transcript();
         }
-        if self.syntax_profile(event.inspect_target).payload == crate::PayloadKind::TextUtf8
-            || self.queries().is_text_event(event)
-        {
+        if self.syntax_profile(event.inspect_target).payload == crate::PayloadKind::TextUtf8 {
             return std::str::from_utf8(self.source.slice(event.byte_range.clone()).ok()?).ok();
         }
         None

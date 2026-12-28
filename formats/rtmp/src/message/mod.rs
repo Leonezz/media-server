@@ -1,6 +1,6 @@
 use std::fmt::Debug;
 
-use tokio_util::bytes::Bytes;
+use bytes::Bytes;
 use wire_codec::WireSchema;
 
 use crate::{

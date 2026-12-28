@@ -1108,7 +1108,7 @@ impl WireInspect for Vp9Frame {
 impl WireDecode for Vp9Frame {
     type Error = Vp9CodecError;
 
-    fn decode<B: tokio_util::bytes::Buf + Clone>(c: &mut ByteReader<B>) -> Vp9CodecResult<Self> {
+    fn decode<B: bytes::Buf + Clone>(c: &mut ByteReader<B>) -> Vp9CodecResult<Self> {
         Self::decode_wire(c)
     }
 }

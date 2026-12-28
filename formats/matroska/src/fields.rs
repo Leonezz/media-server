@@ -6,18 +6,13 @@ use wire_codec::{ByteCursor, FieldSpec, SyntaxValue, WireCodecError, WireSchema}
 
 use crate::{ElementHeader, MatroskaError as Error, Result};
 
-#[derive(WireSchema)]
+/// A global checksum or an unrecognized child. The range is relative to
+/// the enclosing record body even for extensions in nested elements.
+#[derive(Debug, Clone, PartialEq, Eq, WireSchema)]
 #[wire(spec = media_standards::RFC8794, syntax = "7.7")]
 #[wire(name = "matroska_children")]
 #[wire_scope(child, doc = "One nested EBML element, including its header and data.")]
-#[wire_scope(
-    header,
-    syntax = "5",
-    syntax = "6",
-    doc = "Element ID and encoded byte length of the child."
-)]
-#[wire_scope(value, doc = "Child element data bounded by its declared size.")]
-#[wire_transient(
+#[wire_opaque(
     extension,
     doc = "Data of an extension element delimited by its EBML header."
 )]
@@ -26,46 +21,118 @@ use crate::{ElementHeader, MatroskaError as Error, Result};
     semantics = "11.3.2",
     doc = "Padding bytes occupying space that readers can ignore."
 )]
-#[wire_transient(
-    crc32,
-    semantics = "11.3.1",
-    doc = "CRC-32 over the parent element data excluding the CRC-32 element itself."
-)]
-struct Children;
+pub struct ExtraElement {
+    #[wire(
+        syntax = "5",
+        syntax = "6",
+        doc = "Element ID and encoded byte length of the child."
+    )]
+    pub header: ElementHeader,
+    #[wire(doc = "Child element data bounded by its declared size.")]
+    pub value: Range<usize>,
+    #[wire(
+        semantics = "11.3.1",
+        doc = "CRC-32 of parent data excluding the checksum element."
+    )]
+    pub crc32: Option<u32>,
+}
 
-pub(super) fn children<C: ByteCursor>(
-    c: &mut C,
+const MAX_CHILDREN: u32 = 4096;
+pub(super) const VOID_ID: u32 = 0xec;
+pub(super) const CRC32_ID: u32 = 0xbf;
+
+/// A borrowed traversal. Each level carries its own origin, while the
+/// record owns a single list of unrecognized ranges and checksums.
+pub(super) struct Children<'a> {
     max_size_width: u8,
-    mut field: impl FnMut(u32, Range<usize>, &mut C::Sub) -> Result<()>,
-) -> Result<()> {
-    let f = Children::F;
-    let total = c.remaining();
-    let mut index = 0;
-    while c.has_remaining() {
-        if index == 4096 {
+    header: ElementHeader,
+    start: usize,
+    extras: &'a mut Vec<ExtraElement>,
+}
+
+impl<'a> Children<'a> {
+    pub(super) fn new(
+        max_size_width: u8,
+        header: ElementHeader,
+        extras: &'a mut Vec<ExtraElement>,
+    ) -> Self {
+        Self {
+            max_size_width,
+            header,
+            start: 0,
+            extras,
+        }
+    }
+
+    pub(super) fn range(&self, len: usize) -> Range<usize> {
+        // Every enclosing sub-cursor has already checked the complete extent.
+        self.start..self.start + len
+    }
+
+    pub(super) fn read<C: ByteCursor>(
+        &mut self,
+        c: &mut C,
+        mut field: impl FnMut(u32, Range<usize>, &mut C::Sub, &mut Children<'_>) -> Result<()>,
+    ) -> Result<()> {
+        let f = ExtraElement::F;
+        let total = c.remaining();
+        let mut index = 0;
+        while c.has_remaining() {
+            if index == MAX_CHILDREN {
+                return Err(Error::Limit {
+                    what: "child elements",
+                    limit: MAX_CHILDREN as usize,
+                });
+            }
+            c.scope_indexed(f.child, index, |c| -> Result<()> {
+                let h = c.scope(f.header, |c| ElementHeader::read(c, self.max_size_width))?;
+                let len = h.known_length()?;
+                let start = total - c.remaining();
+                c.sub_bytes(f.value, len, |v| {
+                    let mut child = Children {
+                        max_size_width: self.max_size_width,
+                        header: h,
+                        start: self.start + start,
+                        extras: self.extras,
+                    };
+                    match h.id {
+                        VOID_ID => v.advance(f.void, len)?,
+                        CRC32_ID => {
+                            let crc32 = v.u32_le(f.crc32)?;
+                            child.retain(child.range(len), Some(crc32))?;
+                        }
+                        id => field(id, start..start + len, v, &mut child)?,
+                    }
+                    finish(v)
+                })
+            })?;
+            index += 1;
+        }
+        Ok(())
+    }
+
+    fn retain(&mut self, value: Range<usize>, crc32: Option<u32>) -> Result<()> {
+        // The child limit applies per master. Bound retained descriptors across
+        // every level of this record as well, including deeply nested extensions.
+        if self.extras.len() >= MAX_CHILDREN as usize {
             return Err(Error::Limit {
-                what: "child elements",
-                limit: 4096,
+                what: "supplemental elements per record",
+                limit: MAX_CHILDREN as usize,
             });
         }
-        c.scope_indexed(f.child, index, |c| -> Result<()> {
-            let h = c.scope(f.header, |c| ElementHeader::read(c, max_size_width))?;
-            let len = h.known_length()?;
-            let start = total - c.remaining();
-            c.sub_bytes(f.value, len, |v| {
-                match h.id {
-                    0xec => v.advance(f.void, len)?,
-                    0xbf => {
-                        v.u32_le(f.crc32)?;
-                    }
-                    id => field(id, start..start + len, v)?,
-                }
-                finish(v)
-            })
-        })?;
-        index += 1;
+        self.extras.push(ExtraElement {
+            header: self.header,
+            value,
+            crc32,
+        });
+        Ok(())
     }
-    Ok(())
+
+    pub(super) fn extension(&mut self, c: &mut impl ByteCursor) -> Result<()> {
+        let value = self.range(c.remaining());
+        extension(c)?;
+        self.retain(value, None)
+    }
 }
 
 pub(super) fn finish(c: &impl ByteCursor) -> Result<()> {
@@ -77,7 +144,7 @@ pub(super) fn finish(c: &impl ByteCursor) -> Result<()> {
 
 /// Keep an unsupported element local to its ID and declared range.
 pub(super) fn extension(c: &mut impl ByteCursor) -> Result<()> {
-    c.advance(Children::F.extension, c.remaining())?;
+    c.advance(ExtraElement::F.extension, c.remaining())?;
     Ok(())
 }
 

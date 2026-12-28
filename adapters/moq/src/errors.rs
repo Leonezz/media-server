@@ -56,6 +56,8 @@ pub enum MoqAdapterError {
     Wire(#[from] wire_codec::WireCodecError),
     #[error("unsupported or missing codec configuration: {0}")]
     UnsupportedCodec(&'static str),
+    #[error("the video codec cannot be represented by this MSF/LOC implementation")]
+    UnsupportedVideoCodec,
     #[error("the audio codec cannot be represented by this MSF/LOC implementation")]
     UnsupportedAudioCodec,
     #[error("unknown ingest track at {group}/{object}")]
@@ -64,6 +66,18 @@ pub enum MoqAdapterError {
     Timestamp { group: u64, object: u64 },
     #[error("pre-catalog queue exceeded its object or byte budget")]
     PreCatalogLimit,
+    #[error("out-of-order MSF subgroups exceeded the object, byte or time budget")]
+    ObjectOrderLimit,
+    #[error("catalog update at {group}/{object} requires a preceding object")]
+    CatalogGap { group: u64, object: u64 },
+    #[error("invalid catalog group: {0}")]
+    InvalidCatalogGroup(&'static str),
+    #[error("invalid or oversized MSF payload or conflicting compression properties")]
+    InvalidCompression,
+    #[error("publisher exceeded its media capacity")]
+    MediaCapacity,
+    #[error("publisher exhausted the group or object ID space")]
+    LocationExhausted,
     #[error("catalog delta before snapshot")]
     DeltaBeforeSnapshot,
     #[error("invalid MSF track at index {index} ({issue})")]
@@ -96,11 +110,22 @@ impl MoqAdapterError {
                 reason!("moq.timestamp", group = *group, object = *object)
             }
             Self::PreCatalogLimit => reason!("moq.pre_catalog_limit"),
+            Self::ObjectOrderLimit => reason!("moq.object_order_limit"),
+            Self::CatalogGap { group, object } => {
+                reason!("moq.catalog_gap", group = *group, object = *object)
+            }
+            Self::InvalidCatalogGroup(issue) => {
+                reason!("moq.invalid_catalog_group", issue = *issue)
+            }
+            Self::InvalidCompression => reason!("moq.invalid_compression"),
+            Self::MediaCapacity => reason!("moq.media_capacity"),
+            Self::LocationExhausted => reason!("moq.location_exhausted"),
             Self::DeltaBeforeSnapshot => reason!("moq.delta_before_snapshot"),
             Self::InvalidTrack { index, issue } => {
                 reason!("moq.invalid_track", index = *index, issue = *issue)
             }
             Self::UnsupportedCodec(issue) => reason!("moq.unsupported_codec", issue = *issue),
+            Self::UnsupportedVideoCodec => reason!("moq.unsupported_video_codec"),
             Self::UnsupportedAudioCodec => reason!("moq.unsupported_audio_codec"),
             Self::Wire(e) => e.diagnostic_or("moq.wire"),
             Self::CodecCommon(e) => e.diagnostic_or("moq.codec"),

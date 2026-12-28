@@ -6,7 +6,6 @@ use std::{
     time::Duration,
 };
 
-use client_utils::tls::ClientTlsConfig;
 use gb28181_server::Gb28181ServerConfig;
 use http_server::sessions::{
     cmaf_packager::{CmafPackagerConfig, CmafPackagerConfigError},
@@ -36,6 +35,7 @@ use srt_server::SrtServerConfig;
 use stream_relay::{RelayListener, RelayPlan};
 use webrtc_server::config::{ExplicitIps, WebRtcServerConfig};
 use yams_diagnostics::{Diagnostic, reason};
+use yams_net::tls::ClientTlsConfig;
 
 use crate::{
     cli::AppCli,
@@ -92,6 +92,7 @@ pub struct AppConfig {
     access: Option<AdmissionService>,
     pub(crate) relays: RelayPlan,
     pub(crate) media_events: media_event_dispatch::Reporter,
+    pub(crate) state_reader: Option<tokio::sync::oneshot::Sender<crate::ServerReader>>,
     relay_origin: &'static str,
     logger: LoggerSection,
     pub(crate) rtmp_server: Service<SocketAddr>,
@@ -163,6 +164,18 @@ impl AppConfig {
         self
     }
 
+    /// Deliver read-only capabilities once startup has committed. Failed or
+    /// cancelled startup closes the sender. A dropped receiver never blocks
+    /// startup or changes the server lifetime.
+    #[must_use]
+    pub fn with_state_reader(
+        mut self,
+        sender: tokio::sync::oneshot::Sender<crate::ServerReader>,
+    ) -> Self {
+        self.state_reader = Some(sender);
+        self
+    }
+
     /// Trusted embedded deployments may install a checked static plan.
     pub fn with_relays(mut self, plan: RelayPlan) -> Self {
         self.relays = plan;
@@ -181,6 +194,18 @@ impl AppConfig {
                 cause,
             )
         })
+    }
+
+    pub(crate) fn check_moq_listeners(
+        &self,
+        address: IpAddr,
+        media_port: u16,
+        object_relay_port: Option<u16>,
+    ) -> AppResult<()> {
+        for port in std::iter::once(media_port).chain(object_relay_port) {
+            self.check_relay_listener(RelayListener::Moq(SocketAddr::new(address, port)))?;
+        }
+        Ok(())
     }
 
     pub fn with_cmaf_packager_config(mut self, config: CmafPackagerConfig) -> Self {
@@ -247,13 +272,19 @@ impl AppConfig {
             ));
         };
         let service = access.clone();
-        if self.rtsp_server.enable
+        if (self.rtsp_server.enable || self.rtsps_server.enable)
             && self.rtsp_multicast.is_some()
             && service.is_local_development()
         {
             return Err(invalid(
                 "rtsp_server.multicast.enable",
                 "local-development mode forbids RTSP multicast output",
+            ));
+        }
+        if !self.rtsp_server.enable && self.rtsps_server.enable && self.rtsp_multicast.is_some() {
+            return Err(invalid(
+                "rtsp_server.multicast.enable",
+                "multicast requires a plain RTSP listener, RTSPS rejects multicast SETUP",
             ));
         }
         let tcp = [
@@ -282,7 +313,7 @@ impl AppConfig {
             }
         }
         if let Some(moq) = self.moq() {
-            self.check_relay_listener(RelayListener::Moq(SocketAddr::new(moq.address, moq.port)))?;
+            self.check_moq_listeners(moq.address, moq.port, moq.object_relay_port)?;
         }
         if let Some(srt) = self.srt() {
             self.check_relay_listener(RelayListener::Srt(SocketAddr::new(srt.address, srt.port)))?;
@@ -517,6 +548,7 @@ impl TryFrom<RawAppConfig> for AppConfig {
             access,
             relays: raw.relay_plan()?,
             media_events: Default::default(),
+            state_reader: None,
             relay_origin: raw.origin("relay.jobs"),
             listeners: Default::default(),
             logger: LoggerSection {
@@ -948,6 +980,12 @@ impl RawAppConfig {
         let mut cfg = Gb28181ServerConfig::default();
         cfg.address = self.get("gb28181_server.address", address)?;
         cfg.sip_port = self.get("gb28181_server.port", cfg.sip_port)?;
+        const MEDIA_IP: &str = "gb28181_server.announced_media_ip";
+        cfg.announced_media_ip = self
+            .value(MEDIA_IP)
+            .filter(|v| !v.is_empty())
+            .map(|_| self.get(MEDIA_IP, cfg.address))
+            .transpose()?;
         if let Some(id_str) = self.value("gb28181_server.server_id") {
             cfg.server_id = id_str.parse().map_err(|error| {
                 self.invalid_value(
@@ -1084,9 +1122,10 @@ impl RawAppConfig {
                 })?
             }
         };
-        Ok(MoqServerConfig {
+        let config = MoqServerConfig {
             address: self.get("moq_server.address", address)?,
             port: self.get("moq_server.port", defaults.port)?,
+            object_relay_port: self.optional("moq_server.object_relay_port")?,
             webtransport_path: self
                 .get("moq_server.webtransport_path", defaults.webtransport_path)?,
             certificate,
@@ -1110,7 +1149,14 @@ impl RawAppConfig {
                 })?,
             },
             idle_timeout,
-        })
+        };
+        if config.has_port_conflict() {
+            return Err(self.error(
+                "moq_server.object_relay_port",
+                "object relay and media require distinct UDP ports",
+            ));
+        }
+        Ok(config)
     }
 
     fn srt(&self, address: IpAddr) -> AppResult<SrtServerConfig> {
@@ -1203,22 +1249,53 @@ impl RawAppConfig {
         } else {
             defaults.endpoint
         };
+        let prometheus_url =
+            self.monitoring_url("observability.prometheus_url", "http://127.0.0.1:9090")?;
+        let grafana_url =
+            self.monitoring_url("observability.grafana_url", "http://127.0.0.1:3000")?;
+        let grafana_embed_url = self.monitoring_url(
+            "observability.grafana_embed_url",
+            "http://127.0.0.1:3000/d/yams-overview/yams-media-server?orgId=1&kiosk",
+        )?;
+        let jaeger_url =
+            self.monitoring_url("observability.jaeger_url", "http://127.0.0.1:16686")?;
         Ok(ObservabilitySection {
             otlp: OtlpConfig {
                 enabled: self.get("observability.otlp_enable", defaults.enabled)?,
                 endpoint,
                 service_name: self.get("observability.service_name", defaults.service_name)?,
             },
-            prometheus_url: self.get(
-                "observability.prometheus_url",
-                "http://127.0.0.1:9090".into(),
-            )?,
-            grafana_url: self.get("observability.grafana_url", "http://127.0.0.1:3000".into())?,
-            grafana_embed_url: self.get(
-                "observability.grafana_embed_url",
-                "http://127.0.0.1:3000/d/yams-overview/yams-media-server?orgId=1&kiosk".into(),
-            )?,
-            jaeger_url: self.get("observability.jaeger_url", "http://127.0.0.1:16686".into())?,
+            prometheus_url,
+            grafana_url,
+            grafana_embed_url,
+            jaeger_url,
         })
+    }
+
+    fn monitoring_url(&self, field: &'static str, default: &str) -> AppResult<String> {
+        let raw: String = self.get(field, default.to_owned())?;
+        let trimmed = raw.trim();
+        if trimmed.is_empty() {
+            return Ok(String::new());
+        }
+        let parsed = url::Url::parse(trimmed).map_err(|error| {
+            self.invalid_value(
+                field,
+                "expected an http:// or https:// URL without embedded credentials",
+                error,
+                reason!("config.monitoring_url"),
+            )
+        })?;
+        if !matches!(parsed.scheme(), "http" | "https")
+            || parsed.host_str().is_none()
+            || !parsed.username().is_empty()
+            || parsed.password().is_some()
+        {
+            return Err(self.error(
+                field,
+                "expected an http:// or https:// URL without embedded credentials",
+            ));
+        }
+        Ok(trimmed.to_owned())
     }
 }

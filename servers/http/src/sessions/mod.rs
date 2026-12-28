@@ -42,8 +42,8 @@ impl GrantDeadline {
             .is_some_and(|timer| timer.deadline() <= Instant::now())
     }
 
-    /// Drop any late centre reply before it can activate the session.
-    async fn run<F: Future>(&mut self, work: F) -> Option<F::Output> {
+    /// Do not start work after expiry or return a value that arrived too late.
+    pub(crate) async fn run<F: Future>(&mut self, work: F) -> Option<F::Output> {
         if self.0.is_none() {
             return Some(work.await);
         }

@@ -2,10 +2,10 @@
 
 use std::borrow::Cow;
 
-use tokio_util::bytes::{Buf, Bytes};
+use bytes::{Buf, Bytes};
 use wire_codec::{
-    BitCursor, ByteCursor, ByteReader, ByteWriter, InspectLabel, StructSchema, SyntaxValue,
-    WireCodecError, WireDecode, WireEncode, WireInspect, WireInspectWith, WireSchema,
+    BitCursor, ByteCursor, ByteReader, ByteWriter, InspectLabel, LengthPrefix, StructSchema,
+    SyntaxValue, WireCodecError, WireDecode, WireEncode, WireInspect, WireInspectWith, WireSchema,
 };
 
 use yams_diagnostics::{Diagnostic, ResultExt, frame};
@@ -66,6 +66,7 @@ impl HevcNaluLengthSize {
 )]
 #[wire_transient(
     nalu_length,
+    quantity = PayloadBytes,
     unit = "bytes",
     doc = "Sample NAL unit length. The HEVC configuration selects the prefix width."
 )]
@@ -99,18 +100,17 @@ impl WireInspectWith<(u8, &HevcParameterSets)> for HvccNaluStream {
         if !(1..=4).contains(&length_size) {
             return Err(WireCodecError::InvalidData("invalid HEVC NAL length field width").into());
         }
-        let width = HevcNaluLengthSize::try_from_minus_one(length_size - 1)?;
+        let prefix = match HevcNaluLengthSize::try_from_minus_one(length_size - 1)? {
+            HevcNaluLengthSize::OneByte => LengthPrefix::U8,
+            HevcNaluLengthSize::TwoBytes => LengthPrefix::U16Be,
+            HevcNaluLengthSize::FourBytes => LengthPrefix::U32Be,
+        };
         let f = &Self::F;
         let mut nalus = Vec::new();
         // Attempt even a partial prefix so the cursor records its exact failing span.
         while c.has_remaining() {
             let nalu = c.scope_indexed(f.entry, nalus.len() as u32, |entry| {
-                let len = match width {
-                    HevcNaluLengthSize::OneByte => usize::from(entry.u8(f.nalu_length)?),
-                    HevcNaluLengthSize::TwoBytes => usize::from(entry.u16_be(f.nalu_length)?),
-                    HevcNaluLengthSize::FourBytes => entry.u32_be(f.nalu_length)? as usize,
-                };
-                entry.sub_bytes(f.nalu, len, |nc| {
+                entry.length_prefixed(f.nalu_length, prefix, f.nalu, |nc| {
                     HevcNalUnit::decode_wire_with(nc, active.as_ref())
                 })
             })?;
@@ -356,6 +356,7 @@ impl InspectLabel for HevcTemporalLayerCount {}
 )]
 #[wire_transient(
     nal_unit_length,
+    quantity = PayloadBytes,
     unit = "bytes",
     doc = "Fixed 16-bit length of an array element."
 )]
@@ -499,7 +500,7 @@ impl HevcDecoderConfigurationRecord {
             });
         }
         let record = Self {
-            profile_tier_level: parsed_sps.profile_tier_level,
+            profile_tier_level: parsed_sps.profile_tier_level.general,
             min_spatial_segmentation_idc: HevcSpatialSegmentationIdc::ZERO,
             parallelism_type: HevcParallelismType::MixedOrUnknown,
             chroma_format: parsed_sps.chroma_format_idc,
@@ -508,7 +509,7 @@ impl HevcDecoderConfigurationRecord {
             avg_frame_rate: 0,
             constant_frame_rate: HevcConstantFrameRate::Unknown,
             num_temporal_layers: HevcTemporalLayerCount::from_3bits(
-                parsed_sps.max_sub_layers_minus1.get() + 1,
+                parsed_sps.max_sub_layers_minus1().get() + 1,
             ),
             temporal_id_nested: parsed_sps.temporal_id_nesting_flag,
             length_size: HevcNaluLengthSize::FourBytes,

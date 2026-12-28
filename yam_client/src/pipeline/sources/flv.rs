@@ -77,7 +77,7 @@ pub fn spawn_flv_source(
                     break;
                 }
                 total_bytes += n as u64;
-                demux
+                let decoded = demux
                     .push_bytes(&buf[..n], Instant::now(), &mut tap, &mut out)
                     .ctx(ClientError::FlvInput, |error| {
                         frame!(
@@ -86,13 +86,16 @@ pub fn spawn_flv_source(
                             bytes_read = total_bytes
                         )
                         .with_reason(error.diagnostic())
-                    })?;
+                    });
 
+                // An error in the same read must not discard already committed tags.
                 for SequencedMediaFrame { frame, .. } in out.drain(..) {
                     if !pacer.send(frame, pace, &cancel, &tx).await {
+                        decoded?;
                         break 'input;
                     }
                 }
+                decoded?;
             }
 
             if !loop_input || is_stdin || cancel.is_cancelled() {

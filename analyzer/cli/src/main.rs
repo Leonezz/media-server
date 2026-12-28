@@ -522,7 +522,7 @@ fn run(cli: Cli, mut writer: impl Write) -> Result<(), ProbeError> {
                 let out = render_inspect_report(
                     &session,
                     request.anchor(&session)?,
-                    request.sub_unit,
+                    request.focus(),
                     request.layer_index(),
                     &request.expand,
                     request.byte,
@@ -691,7 +691,7 @@ fn render_findings(
 fn render_inspect_report(
     session: &AnalysisSession,
     selection: EntityAnchor,
-    sub_unit_idx: Option<usize>,
+    focus: Option<inspect::Focus>,
     layer_idx: Option<usize>,
     expand: &[String],
     byte_offset: Option<usize>,
@@ -708,7 +708,9 @@ fn render_inspect_report(
         ))
         .into());
     }
-    let anchor = if let (EntityAnchor::Frame(frame_id), Some(su_idx)) = (selection, sub_unit_idx) {
+    let anchor = if let (EntityAnchor::Frame(frame_id), Some(inspect::Focus::SubUnit(su_idx))) =
+        (selection, focus)
+    {
         let subs = session.sub_units_of(frame_id);
         let sub = subs.get(su_idx).ok_or_else(|| {
             AnalyzerError::InvalidRange(format!(
@@ -819,41 +821,100 @@ fn render_inspect_report(
     }
     if let EntityAnchor::Frame(frame_id) = selection {
         append_frame_context(&mut out, session, frame_id);
-        append_presentation(&mut out, session, anchor);
     }
+    append_presentation(&mut out, session, anchor, focus);
     out.push_str(&format_view_text(&view));
     Ok(out)
 }
 
-fn append_presentation(out: &mut String, session: &AnalysisSession, anchor: EntityAnchor) {
-    use analyzer_core::presentation::{ActionKind, DecodeAction};
+fn append_presentation(
+    out: &mut String,
+    session: &AnalysisSession,
+    anchor: EntityAnchor,
+    focus: Option<inspect::Focus>,
+) {
+    use analyzer_core::{
+        AnalysisEntity,
+        presentation::{ActionKind, DecodeAction, DisplayEvent, PictureOutput},
+    };
 
     let graph = session.presentation();
-    let mut describe = |action: &DecodeAction| {
-        if let Some(display) = action.display.and_then(|id| graph.display(id)) {
-            out.push_str(&format!(
-                "Display #{} · trigger record #{} · ",
-                display.id.0, action.record.0
-            ));
-            match display.target {
-                Ok(id) => {
-                    let picture = graph.picture(id).expect("indexed display target");
-                    let origin = graph.action(picture.producer).expect("indexed producer");
-                    out.push_str(&format!(
-                        "picture #{} from record #{}",
-                        id.0, origin.record.0
-                    ));
-                    if let Some(span) = session.action_spans(origin.id).next() {
-                        out.push_str(&format!(" · first unit at byte {}", span.range.start));
-                    }
-                    out.push('\n');
+    let describe_event = |out: &mut String, display: &DisplayEvent| {
+        let trigger = graph
+            .action(display.trigger)
+            .expect("indexed display trigger");
+        out.push_str(&format!(
+            "Display #{} · trigger record #{} · ",
+            display.id.0, trigger.record.0
+        ));
+        match display.target {
+            Ok(id) => {
+                let picture = graph.picture(id).expect("indexed display target");
+                let origin = graph.action(picture.producer).expect("indexed producer");
+                out.push_str(&format!(
+                    "picture #{} from record #{}",
+                    id.0, origin.record.0
+                ));
+                if let Some(span) = session.action_spans(origin.id).next() {
+                    out.push_str(&format!(" · first unit at byte {}", span.range.start));
                 }
-                Err(reason) => out.push_str(&format!("{reason}\n")),
+                out.push('\n');
             }
-        } else if let ActionKind::Reconstruct(id) = action.kind {
+            Err(reason) => out.push_str(&format!("{reason}\n")),
+        }
+    };
+    let describe_picture = |out: &mut String, id, listing: Option<FrameId>| {
+        let picture = graph.picture(id).expect("indexed picture");
+        let producer = graph.action(picture.producer).expect("indexed producer");
+        if matches!(
+            picture.output,
+            PictureOutput::Immediate | PictureOutput::Implicit
+        ) && let Some(event) = graph.first_display_for_picture(id)
+        {
+            // A record lists its trigger's events once, in output order.
+            if listing != graph.action(event.trigger).map(|a| a.record) {
+                describe_event(out, event);
+            }
+            return;
+        }
+        let status = match picture.output {
+            PictureOutput::Hidden => "Hidden picture",
+            PictureOutput::Implicit => "Implicit output pending for picture",
+            _ => "Display unconfirmed for picture",
+        };
+        out.push_str(&format!(
+            "{status} #{} from record #{}\n",
+            id.0, producer.record.0
+        ));
+    };
+    match focus {
+        Some(inspect::Focus::Presentation(AnalysisEntity::Picture(id))) => {
+            return describe_picture(out, id, None);
+        }
+        Some(inspect::Focus::Presentation(AnalysisEntity::Display(id))) => {
+            return describe_event(out, graph.display(id).expect("indexed display"));
+        }
+        _ => {}
+    }
+    let mut describe = |action: &DecodeAction| {
+        for event in graph.displays_for_action(action.id) {
+            describe_event(out, event);
+        }
+        // A reconstruction can release earlier pictures while still awaiting
+        // its own display. Only a primary display accounts for the action itself.
+        if action.display.is_some() {
+            return;
+        }
+        if let ActionKind::Reconstruct(id) = action.kind {
+            let listing = match anchor {
+                EntityAnchor::Frame(record) => Some(record),
+                _ => None,
+            };
+            describe_picture(out, id, listing);
+        } else if let ActionKind::ShowExisting { slot } = action.kind {
             out.push_str(&format!(
-                "Hidden picture #{} from record #{}\n",
-                id.0, action.record.0
+                "Display request for slot {slot} in record #{} · reference unconfirmed\n",
+                action.record.0
             ));
         } else if let ActionKind::Unresolved(reason) = action.kind {
             out.push_str(&format!(
@@ -1000,6 +1061,73 @@ fn append_frame_context(out: &mut String, session: &AnalysisSession, frame_id: F
 mod tests {
     use super::*;
     use analyzer_core::{PacketId, TrackId};
+
+    #[test]
+    fn av2_display_query_filters_composition_time_but_keeps_trigger_identity() {
+        use analyzer_inputs::{
+            ByteSource, ClockDomain, Clocks, FormatProfile, FrameTime, InputFormat, SessionBuilder,
+            SessionOrigin, formats::AV2_OBU, ingest::ingest_source,
+        };
+        // Give the real SVT coded pictures the composition times from the
+        // reordered MP4 test, keeping the raw stream's distinct record IDs.
+        static PROFILE: FormatProfile = FormatProfile {
+            clocks: Clocks::Presentation,
+            ..*AV2_OBU.profile
+        };
+        const TIMED: InputFormat = InputFormat::new("TimedAv2", &PROFILE);
+        let ivf = include_bytes!("../../inputs/tests/svt-av2.ivf");
+        let source =
+            ByteSource::from_bytes("sample.av2", [&ivf[44..286], &ivf[298..]].concat().into());
+        let mut draft = ingest_source(&source, AV2_OBU).unwrap();
+        for (record, ticks) in [(2, 0), (4, 80), (6, 40)] {
+            draft.frame_times.insert(
+                FrameId(record),
+                FrameTime {
+                    domain: ClockDomain::MediaPts { timescale: 1000 },
+                    ticks,
+                    elapsed_ticks: ticks.into(),
+                    numerator: 1,
+                    denominator: 1000,
+                },
+            );
+        }
+        let session = SessionBuilder::new(TIMED, SessionOrigin::Recording)
+            .finish(source, draft)
+            .unwrap();
+        let rows = |record: &str, from: &str, to: &str| {
+            let cli = Cli::try_parse_from([
+                "yams-probe",
+                "query",
+                "displays",
+                "--track",
+                "0",
+                "--record",
+                record,
+                "--from",
+                from,
+                "--to",
+                to,
+            ])
+            .unwrap();
+            let Command::Query(q) = cli.command else {
+                unreachable!()
+            };
+            q.prepare_indexed()
+                .unwrap()
+                .execute(Some(&session))
+                .unwrap()
+                .data["rows"]
+                .clone()
+        };
+        for (from, to, picture, pts) in [("40ms", "41ms", 2, 40_000), ("80ms", "81ms", 1, 80_000)] {
+            let matched = rows("6", from, to);
+            assert_eq!(matched.as_array().unwrap().len(), 1, "{matched}");
+            assert_eq!(matched[0]["picture"], picture);
+            assert_eq!(matched[0]["pts_us"], pts);
+            assert_eq!(matched[0]["record"], 6);
+        }
+        assert!(rows("4", "80ms", "81ms").as_array().unwrap().is_empty());
+    }
 
     #[test]
     fn extract_keeps_zero_based_mp4_track_ids_and_omitted_kinds() {
@@ -1335,7 +1463,7 @@ mod tests {
         let sps_txt = render_inspect_report(
             &session,
             EntityAnchor::Frame(FrameId(1)),
-            Some(1),
+            Some(inspect::Focus::SubUnit(1)),
             Some(1),
             &[],
             None,

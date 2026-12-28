@@ -10,7 +10,8 @@ use yams_diagnostics::{ResultExt, frame};
 
 pub async fn app_run(config: AppConfig, shutdown: CancellationToken) -> Result<(), AppError> {
     let cert_source = CertificateSource::try_from((config.tls_cert, config.tls_key))
-        .map_err(ServerTlsError::from)?;
+        .map_err(ServerTlsError::CertificatePair)
+        .diagnose(AppError::Tls)?;
     let mut server = stun_server_core::server::STUNServer::new(
         config.protocol,
         std::net::SocketAddr::new(config.local_addr, config.local_port),

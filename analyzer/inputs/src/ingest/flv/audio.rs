@@ -6,7 +6,7 @@ use flv_adapter::FlvDemuxState;
 use flv_formats::tag::{
     FLVTag,
     audio_tag_header::{AudioTagHeader, SoundRate, SoundType},
-    enhanced::ex_audio::ex_audio_header::AudioPacketType,
+    enhanced::ex_audio::ex_audio_header::{AudioPacketType, ExAudioTagHeader},
     flv_tag_body::FLVTagBody,
 };
 use media_core::MediaFrame as Encoded;
@@ -16,7 +16,7 @@ use yams_diagnostics::Diagnostic;
 
 use super::ensure_track;
 use crate::{
-    ClockDomain, FrameTime,
+    ClockAdjustment, ClockDomain, ClockModifier, FrameTime, SampleOffset,
     audio::{FrameInfo, Framing, Syntax, binding, identify},
     ingest::IngestDraft,
     model::{
@@ -37,7 +37,7 @@ pub(crate) struct AudioClassification {
     pub(crate) codec: CodecKind,
     pub(crate) kind: FrameKind,
     multitrack: bool,
-    offset_ns: Option<u32>,
+    modifier_ns: Option<ClockModifier>,
     summary: String,
 }
 
@@ -57,7 +57,7 @@ pub(crate) fn classify_audio_header(header: &AudioTagHeader) -> AudioClassificat
                 codec,
                 kind,
                 multitrack: false,
-                offset_ns: None,
+                modifier_ns: None,
                 summary,
             }
         }
@@ -98,7 +98,10 @@ pub(crate) fn classify_audio_header(header: &AudioTagHeader) -> AudioClassificat
                 codec,
                 kind,
                 multitrack,
-                offset_ns: ex.packet_mod_ex.timestamp_nano,
+                modifier_ns: ex.packet_mod_ex.timestamp_nano.map(|value| ClockModifier {
+                    field: ExAudioTagHeader::F.timestamp_nano,
+                    value,
+                }),
                 summary,
             }
         }
@@ -215,11 +218,10 @@ impl AudioIndex {
         let mut audio = classify_audio_header(header);
         let filtered = tag.tag_header.filter_enabled;
         // Translate raw AU ticks once, preserving sub-ms offsets across zero.
-        let clock_shift_ns = (i64::from(tag.tag_header.signed_timestamp_ms())
-            - i64::from(tag.tag_header.timestamp))
-            * 1_000_000;
+        let base_ms = i64::from(tag.tag_header.signed_timestamp_ms());
+        let clock_shift_ns = (base_ms - i64::from(tag.tag_header.timestamp)) * 1_000_000;
         let timestamp_ns = u64::from(tag.tag_header.timestamp) * 1_000_000
-            + u64::from(audio.offset_ns.unwrap_or_default());
+            + u64::from(audio.modifier_ns.map_or(0, |modifier| modifier.value));
         // The FLV grammar reads the remaining tag bytes after the (possibly
         // filtered or extended) audio header. Keep the real end even if empty.
         let payload = body.clone();
@@ -260,7 +262,7 @@ impl AudioIndex {
             codec,
             kind,
             multitrack,
-            offset_ns,
+            modifier_ns,
             mut summary,
         } = audio;
         let track = &mut draft.tracks[track_id.0 as usize];
@@ -374,7 +376,8 @@ impl AudioIndex {
             kind,
             gop_index,
             corrupted,
-            has_offset: offset_ns.is_some(),
+            base_ms,
+            modifier_ns,
             clock_shift_ns,
         };
         if samples.is_empty() {
@@ -383,6 +386,7 @@ impl AudioIndex {
                 Record {
                     range: range.end - payload.len()..range.end,
                     timestamp_ns,
+                    sample_offset: None,
                     duration_ms,
                     syntax,
                     summary: output.packet.summary.clone(),
@@ -390,13 +394,26 @@ impl AudioIndex {
             );
         } else {
             let syntax = binding.and_then(|b| b.sample);
+            let payload_start = range.end - payload.len();
+            let mut elapsed_samples = 0;
             for unit in samples {
                 let info = unit.info;
+                // The adapter has validated all units in this tag against one
+                // sample clock. Keep its actual timestamp delta and the exact
+                // contributing prefix, without summing rounded durations.
+                let sample_offset = (elapsed_samples != 0).then(|| SampleOffset {
+                    media: payload_start..unit.range.start,
+                    elapsed_samples,
+                    sample_rate_hz: info.rate,
+                    offset_ns: unit.timestamp_ns - timestamp_ns,
+                });
+                elapsed_samples += u64::from(info.samples);
                 output.append(
                     draft,
                     Record {
                         range: unit.range,
                         timestamp_ns: unit.timestamp_ns,
+                        sample_offset,
                         duration_ms: Some(i64::from(info.samples) * 1000 / i64::from(info.rate)),
                         syntax,
                         summary: format!(
@@ -423,7 +440,8 @@ struct TagOutput {
     kind: FrameKind,
     gop_index: u32,
     corrupted: bool,
-    has_offset: bool,
+    base_ms: i64,
+    modifier_ns: Option<ClockModifier>,
     clock_shift_ns: i64,
 }
 
@@ -439,7 +457,17 @@ impl TagOutput {
         // A plain tag timestamp has millisecond precision. Preserve that
         // resolution across tags while retaining all intra-tag sample offsets.
         let elapsed_ns = record.timestamp_ns as i64 + self.clock_shift_ns;
-        if self.has_offset || !packet.extra_frame_ids.is_empty() {
+        if self.modifier_ns.is_some() || record.sample_offset.is_some() {
+            draft
+                .container_configs
+                .flv
+                .adjustments
+                .push(ClockAdjustment {
+                    record: id,
+                    base_ms: self.base_ms,
+                    modifier_ns: self.modifier_ns,
+                    sample_offset: record.sample_offset,
+                });
             draft.frame_times.insert(
                 id,
                 FrameTime {
@@ -494,6 +522,7 @@ impl TagOutput {
 struct Record {
     range: Range<usize>,
     timestamp_ns: u64,
+    sample_offset: Option<SampleOffset>,
     duration_ms: Option<i64>,
     syntax: Option<&'static Syntax>,
     summary: String,

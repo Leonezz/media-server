@@ -28,6 +28,7 @@ use mp4_adapter::{
 use stream_types::StreamIdentifier;
 use tokio::io::{AsyncReadExt, AsyncSeekExt, AsyncWriteExt};
 use uuid::Uuid;
+use yams_diagnostics::{Diagnostic, log_failure};
 
 pub const VOD_ARCHIVE_FILENAME: &str = "archive.cmfv";
 pub const VOD_HLS_PLAYLIST_FILENAME: &str = "index.m3u8";
@@ -280,10 +281,11 @@ impl VodArchiveManager {
             Err(err) => {
                 // Preserve the existing ledger entry when disk reconciliation fails rather
                 // than silently dropping the stream's accounted bytes to zero.
-                tracing::warn!(
-                    operation = "vod.reconcile_stream_bytes",
-                    error_kind = ?err.kind(),
-                    error = %err,
+                log_failure!(
+                    WARN,
+                    "vod.reconcile_stream_bytes",
+                    &err,
+                    err.diagnostic_or("vod.reconcile_stream_bytes"),
                     "failed to reconcile VOD stream bytes after finalize failure; preserving existing ledger entry"
                 );
                 self.rollback_reservation(reserved_extra);

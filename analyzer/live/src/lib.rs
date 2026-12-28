@@ -51,8 +51,8 @@ mod tests {
     use client_utils::{
         sink::SequencedMediaFrame,
         tap::{
-            HttpBodyKind, TapDir, TapEvent, TapHandshakeEvent, TapQosEvent, TapSignalingEvent,
-            TapTransportKind, TapUnitId,
+            HttpBodyKind, TapDir, TapEvent, TapHandshakeEvent, TapMoqDelivery, TapQosEvent,
+            TapSignalingEvent, TapTransportKind, TapUnitId,
         },
     };
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
@@ -540,23 +540,13 @@ mod tests {
         }
     }
 
-    #[test]
-    fn rtsp_interleaved_video_tracks_keep_their_own_parameter_sets_and_gops() {
+    fn capture_interleaved(
+        sdp: &'static str,
+        tracks: u8,
+        send: impl FnOnce(&mut std::net::TcpStream) + Send + 'static,
+    ) -> AnalysisSession {
         use std::io::{BufRead, BufReader, Write};
 
-        use analyzer_core::FrameKind;
-        use wire_codec::SyntaxValue;
-
-        // The audio m-line shifts both video SETUP indices. Each H.264 track
-        // uses SPS/PPS 0, PT 96 and the same RTP timestamps and sequence numbers,
-        // but frame_num widths are 4/8 bits and initial QPs are 26/29.
-        const PPS_1: &[u8] = &[0x68, 0x53, 0x8f, 0x20];
-        let sdp = "v=0\r\no=- 0 0 IN IP4 127.0.0.1\r\ns=tracks\r\nt=0 0\r\na=control:*\r\n\
-                   m=audio 0 RTP/AVP 111\r\na=rtpmap:111 opus/48000/2\r\na=control:audio\r\n\
-                   m=video 0 RTP/AVP 96\r\na=rtpmap:96 H264/90000\r\n\
-                   a=fmtp:96 profile-level-id=42001e;packetization-mode=1;sprop-parameter-sets=Z0IAHtoFB+Q=,aM48gA==\r\na=control:a\r\n\
-                   m=video 0 RTP/AVP 96\r\na=rtpmap:96 H264/90000\r\n\
-                   a=fmtp:96 profile-level-id=42001e;sprop-parameter-sets=Z0IAHpWgUH5A,aM4NyA==\r\na=control:b\r\n";
         let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
         let url = format!("rtsp://{}/tracks", listener.local_addr().unwrap());
         let server = std::thread::spawn(move || {
@@ -566,7 +556,7 @@ mod tests {
                 .set_read_timeout(Some(Duration::from_secs(3)))
                 .unwrap();
             let mut rtsp = BufReader::new(socket);
-            for seq in 1..=6 {
+            for seq in 1..=3 + tracks {
                 let mut line = String::new();
                 loop {
                     line.clear();
@@ -584,7 +574,7 @@ mod tests {
                         "Content-Type: application/sdp\r\nContent-Length: {}\r\n\r\n{sdp}",
                         sdp.len()
                     ),
-                    3..=5 => {
+                    seq if seq <= tracks + 2 => {
                         let ch = (seq - 3) * 2;
                         write!(
                             socket,
@@ -596,6 +586,174 @@ mod tests {
                 }
                 .unwrap();
             }
+            send(rtsp.get_mut());
+        });
+        let handle = LiveCaptureHandle::start(url).unwrap();
+        wait_for_eof(&handle);
+        server.join().unwrap();
+        let session = handle.snapshot().unwrap();
+        assert!(!session.tracks.is_empty(), "{:?}", handle.status());
+        session
+    }
+
+    #[test]
+    fn rtsp_vvc_links_coded_pictures_to_complete_interleaved_packet_groups() {
+        use analyzer_core::{
+            FrameKind,
+            presentation::{ConfigurationCause, PictureId},
+        };
+        use analyzer_inputs::{
+            codecs,
+            ingest::elementary::{FrameSyntax, assemblies},
+        };
+        use std::io::Write;
+
+        const VTM: &[u8] = include_bytes!("../../inputs/tests/vtm.vvc");
+        // Independent VTM Annex B payload boundaries. One NAL per RTP packet,
+        // one marker per AU, including the trailing decoded-picture hash SEI.
+        const NALS: [(usize, usize); 13] = [
+            (4, 7),
+            (11, 124),
+            (128, 144),
+            (148, 162),
+            (166, 187),
+            (190, 306),
+            (309, 364),
+            (368, 371),
+            (374, 404),
+            (407, 462),
+            (466, 469),
+            (472, 497),
+            (500, VTM.len()),
+        ];
+        let sdp = "v=0\r\no=- 0 0 IN IP4 127.0.0.1\r\ns=vtm\r\nt=0 0\r\na=control:*\r\n\
+                   m=video 0 RTP/AVP 96\r\na=rtpmap:96 H266/90000\r\na=control:video\r\n";
+        // Follow the original stream with a new IDR and a same-ID PPS
+        // update. Neither the SPS nor the two APS are retransmitted.
+        let mut replacement = VTM[128..144].to_vec();
+        replacement[7] ^= 0x08;
+        let packets = NALS.map(|(start, end)| &VTM[start..end]);
+        let session = capture_interleaved(sdp, 1, move |socket| {
+            for (seq, nal) in packets
+                .into_iter()
+                .chain([replacement.as_slice(), &VTM[190..306]])
+                .enumerate()
+            {
+                let marked = matches!(seq, 6 | 9 | 12 | 14);
+                let timestamp: u32 = match seq {
+                    0..=6 => 90_000,
+                    7..=9 => 93_000,
+                    10..=12 => 96_000,
+                    _ => 99_000,
+                };
+                let len = u16::try_from(12 + nal.len()).unwrap();
+                socket.write_all(&[b'$', 0]).unwrap();
+                socket.write_all(&len.to_be_bytes()).unwrap();
+                socket
+                    .write_all(&[0x80, if marked { 0xe0 } else { 0x60 }, 0, seq as u8 + 1])
+                    .unwrap();
+                socket.write_all(&timestamp.to_be_bytes()).unwrap();
+                socket.write_all(&1_u32.to_be_bytes()).unwrap();
+                socket.write_all(nal).unwrap();
+            }
+        });
+        assert_eq!(session.tracks.len(), 1);
+        let track = &session.tracks[0];
+        assert_eq!(track.codec, codecs::VVC);
+        assert_eq!(track.width.zip(track.height), Some((128, 96)));
+        assert_eq!(session.sub_units.len(), NALS.len() + 2);
+        for (unit, (start, end)) in session.sub_units.iter().zip(NALS) {
+            assert_eq!(
+                session
+                    .source
+                    .slice_bytes(unit.byte_range.clone())
+                    .unwrap()
+                    .as_ref(),
+                &VTM[start..end]
+            );
+        }
+        let index = assemblies(&session).unwrap();
+        let graph = session.presentation();
+        assert_eq!(index.frames().len(), 4);
+        assert_eq!(graph.pictures().len(), 4);
+        // The adapter first announces a typed config without media bytes.
+        // Only the in-band generation has physical parameter-set origins.
+        assert_eq!(graph.configurations().len(), 4);
+        let announced = &graph.configurations()[0];
+        assert_eq!(announced.cause, ConfigurationCause::SequenceHeader);
+        assert!(announced.units.is_empty());
+        assert!(
+            session
+                .frame(announced.record)
+                .unwrap()
+                .byte_range
+                .is_empty()
+        );
+        let config = &graph.configurations()[1];
+        assert_eq!(config.cause, ConfigurationCause::InBand);
+        assert_eq!(config.record, index.frames()[0].record);
+        assert!(config.units.iter().map(|u| u.0).eq([1, 2, 4, 3]));
+        let update = &graph.configurations()[3];
+        assert!(graph.configurations()[2].units.is_empty());
+        assert_eq!(update.cause, ConfigurationCause::InBand);
+        assert!(update.units.iter().map(|u| u.0).eq([1, 13, 4, 3]));
+        let stack = session.resolve_lineage(EntityAnchor::TrackConfig(track.id));
+        let selected = stack.active_node().expect("active in-band SPS");
+        assert_eq!(selected.sub_unit_id, Some(config.units[0]));
+        let sps = inspect_lineage_node(&session, selected).unwrap();
+        assert_eq!(sps.raw_bytes.as_ref(), &VTM[11..124]);
+        assert!(sps.error_message.is_none(), "{:?}", sps.error_message);
+        for (i, group) in [0..7, 7..10, 10..13, 13..15].into_iter().enumerate() {
+            let frame = &index.frames()[i];
+            assert_eq!(frame.group, group);
+            let FrameSyntax::Vvc { poc_lsb, .. } = frame.syntax else {
+                panic!()
+            };
+            assert_eq!(usize::from(poc_lsb), [0, 1, 2, 0][i]);
+            let picture = graph.picture(PictureId(i as u32)).unwrap();
+            let action = graph.action(picture.producer).unwrap();
+            assert_eq!(
+                action.configuration,
+                Some(if i == 3 { update.id } else { config.id })
+            );
+            assert_eq!(action.record, frame.record);
+            let record = session.frame(frame.record).unwrap();
+            assert!(!record.is_corrupted);
+            assert_eq!(record.kind == FrameKind::VideoKey, i == 0 || i == 3);
+            let lineage = session.resolve_lineage(EntityAnchor::Frame(frame.record));
+            let selected = lineage.active_node().expect("coded NAL, skipping AUD");
+            assert_eq!(
+                selected.sub_unit_id,
+                Some(session.sub_units[[5, 8, 11, 14][i]].id)
+            );
+            assert_eq!(
+                session.frame_time(frame.record).unwrap().ticks,
+                [0, 33_333_333, 66_666_666, 100_000_000][i]
+            );
+            let packets = session.packets_of(frame.record);
+            assert_eq!(packets.len(), frame.group.len());
+            assert!(packets.iter().all(|p| p.protocol == "RTP(00000001)"));
+        }
+    }
+
+    #[test]
+    fn rtsp_interleaved_video_tracks_keep_their_own_parameter_sets_and_gops() {
+        use std::io::Write;
+
+        use analyzer_core::FrameKind;
+        use wire_codec::SyntaxValue;
+
+        // The audio m-line shifts both video SETUP indices. Each H.264 track
+        // uses SPS/PPS 0, PT 96 and the same RTP timestamps and sequence numbers,
+        // but frame_num widths are 4/8 bits and initial QPs are 26/29.
+        const PPS_1: &[u8] = &[0x68, 0x53, 0x8f, 0x20];
+        let sdp = "v=0\r\no=- 0 0 IN IP4 127.0.0.1\r\ns=tracks\r\nt=0 0\r\na=control:*\r\n\
+                   m=audio 0 RTP/AVP 111\r\na=rtpmap:111 opus/48000/2\r\na=control:audio\r\n\
+                   m=video 0 RTP/AVP 96\r\na=rtpmap:96 H264/90000\r\n\
+                   a=fmtp:96 profile-level-id=42001e;packetization-mode=1;sprop-parameter-sets=Z0IAHtoFB+Q=,aM48gA==\r\na=control:a\r\n\
+                   m=video 0 RTP/AVP 96\r\na=rtpmap:96 H264/90000\r\n\
+                   a=fmtp:96 profile-level-id=42001e;sprop-parameter-sets=Z0IAHpWgUH5A,aM4NyA==\r\na=control:b\r\n";
+        let session = capture_interleaved(sdp, 3, |socket| {
             // B arrives first. A starts another GOP while B sends a P slice.
             // A later timestamp lets the depacketizer release the last slices.
             let a: &[u8] = &[0x65, 0xb8, 0x4a, 0x80];
@@ -609,7 +767,6 @@ mod tests {
                 .enumerate()
             {
                 for (track, nal) in [2u8, 1].into_iter().zip(pair) {
-                    let socket = rtsp.get_mut();
                     let size = (12 + nal.len()) as u8;
                     socket
                         .write_all(&[b'$', track * 2, 0, size, 0x80, 0xe0, 0, seq as u8 + 1])
@@ -622,11 +779,7 @@ mod tests {
                 }
             }
         });
-        let handle = LiveCaptureHandle::start(url).unwrap();
-        wait_for_eof(&handle);
-        server.join().unwrap();
-        let session = handle.snapshot().unwrap();
-        assert_eq!(session.tracks.len(), 2, "{:?}", handle.status());
+        assert_eq!(session.tracks.len(), 2);
         let mut gops = Vec::new();
         let mut updated = None;
         for frame in &session.frames {
@@ -1513,6 +1666,109 @@ mod tests {
     }
 
     #[test]
+    fn moqt_control_and_catalog_have_only_local_inspection_bytes() {
+        let mut acc = accumulator::LiveSessionAccumulator::new("live", InputFormat::UNKNOWN);
+        let now = Instant::now();
+        for (stream_id, direction, raw) in [
+            (2, TapDir::Tx, &b"\xaf\x00\x0a\x01\x08/PRIVATE"[..]),
+            (0, TapDir::Rx, &b"\x04\x02\x02\x00"[..]),
+            (0, TapDir::Tx, &b"\x1e\x07PRIVATE"[..]),
+        ] {
+            acc.push_tap_event(
+                now,
+                TapEvent::Signaling(TapSignalingEvent::MoqtControl {
+                    stream_id,
+                    direction,
+                    msg_kind: "PRIVATE",
+                    raw_bytes: Bytes::from_static(raw),
+                }),
+            );
+        }
+        let catalog = r#"{"version":"draft-02","tracks":[{"name":"PRIVATE","packaging":"loc","isLive":true}]}"#;
+        acc.push_tap_event(
+            now,
+            TapEvent::Signaling(TapSignalingEvent::MsfCatalog {
+                direction: TapDir::Tx,
+                namespace: "PRIVATE".into(),
+                raw_json: Bytes::from_static(catalog.as_bytes()),
+            }),
+        );
+        let session = acc.snapshot().unwrap();
+        assert_eq!(session.source.len(), 0);
+        assert_eq!(session.signaling.len(), 4);
+        assert_eq!(session.signaling[3].direction, "Tx");
+        assert!(!format!("{:?}", session.signaling).contains("PRIVATE"));
+        assert!(matches!(
+            analyzer_app::project_stage_data(
+                Default::default(),
+                &session,
+                EntityAnchor::Signaling(session.signaling[0].id)
+            ),
+            analyzer_app::StageDataKind::Signaling {
+                direction: analyzer_app::SignalingDirection::ClientToServer,
+                preview: None,
+                ..
+            }
+        ));
+        for (index, name, expected, kind) in [
+            (
+                0,
+                "SETUP",
+                &b"\xaf\x00\x0a\x01\x08/xxxxxxx"[..],
+                PayloadKind::Binary,
+            ),
+            (
+                1,
+                "SUBSCRIBE_OK",
+                &b"\x04\x02\x02\x00"[..],
+                PayloadKind::Binary,
+            ),
+            (3, "MSF", catalog.as_bytes(), PayloadKind::TextUtf8),
+        ] {
+            let event = &session.signaling[index];
+            assert!(event.summary.contains(name), "{}", event.summary);
+            assert!(event.byte_range.is_empty());
+            assert!(event.no_bytes_reason().is_none());
+            let stack = session.resolve_lineage(EntityAnchor::Signaling(event.id));
+            let node = stack.active_node().unwrap();
+            assert_eq!(node.byte_range, 0..expected.len());
+            let view = inspect_lineage_node(&session, node).unwrap();
+            assert!(matches!(view.backing, ByteBacking::Redacted { .. }));
+            assert_eq!(view.error_message, None);
+            assert_eq!(view.payload_kind, kind);
+            assert_eq!(view.raw_bytes.as_ref(), expected);
+            if index == 3 {
+                assert_eq!(view.target, analyzer_inputs::targets::MSF_CATALOG);
+                let name = view.tree.find_by_path("tracks.item[0].name").unwrap();
+                assert_eq!(&view.raw_bytes[name.span.byte_range()], br#""PRIVATE""#);
+                assert!(!format!("{:?}", view.tree).contains("PRIVATE"));
+            }
+            assert!(
+                view.tree
+                    .find_by_path(if index == 3 {
+                        "version"
+                    } else {
+                        "message_length"
+                    })
+                    .is_some()
+            );
+        }
+        let withheld = &session.signaling[2];
+        assert!(withheld.no_bytes_reason().is_some());
+        assert!(
+            session
+                .resolve_lineage(EntityAnchor::Signaling(withheld.id))
+                .active_node()
+                .is_none()
+        );
+        assert_eq!(session.signaling_text(session.signaling[0].id), None);
+        assert_eq!(
+            session.signaling_text(session.signaling[3].id),
+            Some(catalog)
+        );
+    }
+
+    #[test]
     fn signaling_metadata_omits_sdp_catalog_and_unrecognized_command_text() {
         let mut acc = accumulator::LiveSessionAccumulator::new("capture", InputFormat::UNKNOWN);
         let sdp = "v=0\r\ns=PRIVATE\r\n";
@@ -1524,6 +1780,7 @@ mod tests {
                 sdp_text: sdp.into(),
             },
             TapSignalingEvent::MsfCatalog {
+                direction: TapDir::Rx,
                 namespace: "PRIVATE".into(),
                 raw_json: Bytes::from_static(catalog.as_bytes()),
             },
@@ -1541,10 +1798,9 @@ mod tests {
         }
         let session = acc.snapshot().unwrap();
         assert_eq!(session.signaling_text(session.signaling[0].id), Some(sdp));
-        assert_eq!(
-            session.signaling_text(session.signaling[1].id),
-            Some(catalog)
-        );
+        // Invalid input cannot be mistaken for an inspected MSF-02 snapshot.
+        assert_eq!(session.signaling_text(session.signaling[1].id), None);
+        assert!(session.signaling[1].no_bytes_reason().is_some());
         assert_eq!(session.signaling_text(session.signaling[2].id), None);
         assert!(!format!("{:?}", session.signaling).contains("PRIVATE"));
     }
@@ -1793,6 +2049,155 @@ mod tests {
             missing_fragments: missing,
             is_keyframe: true,
         })
+    }
+
+    #[test]
+    fn moq_object_preserves_delivery_identity_and_exact_loc_bytes() {
+        let mut acc = accumulator::LiveSessionAccumulator::new("live", InputFormat::UNKNOWN);
+        let now = Instant::now();
+        let loc = Bytes::from_static(&[8, 0xcf, 0x42, 0x40, 8, 0x80, 1]);
+        for (id, delivery, object_id, loc_header) in [
+            (
+                10,
+                TapMoqDelivery::Fetch {
+                    subgroup_id: Some(0),
+                },
+                u64::MAX,
+                loc.clone(),
+            ),
+            (
+                11,
+                TapMoqDelivery::Datagram {
+                    track_alias: u64::MAX,
+                },
+                5,
+                Bytes::new(),
+            ),
+            (
+                12,
+                TapMoqDelivery::Fetch { subgroup_id: None },
+                6,
+                Bytes::new(),
+            ),
+            (
+                13,
+                TapMoqDelivery::Fill {
+                    subscription_id: 2,
+                    subgroup_id: None,
+                },
+                7,
+                Bytes::new(),
+            ),
+            (
+                14,
+                TapMoqDelivery::Fill {
+                    subscription_id: 2,
+                    subgroup_id: Some(1),
+                },
+                8,
+                Bytes::new(),
+            ),
+            (
+                15,
+                TapMoqDelivery::Subgroup {
+                    track_alias: 4,
+                    subgroup_id: 2,
+                },
+                9,
+                Bytes::new(),
+            ),
+        ] {
+            acc.push_tap_event(
+                now,
+                TapEvent::TransportUnit {
+                    id: TapUnitId(id),
+                    direction: TapDir::Rx,
+                    kind: TapTransportKind::MoqObject {
+                        request_id: u64::MAX - 1,
+                        delivery,
+                        group_id: 6,
+                        object_id,
+                        status: 0,
+                        loc_header,
+                    },
+                    payload: Bytes::from_static(&[1, 2, 3]),
+                },
+            );
+        }
+        acc.push_media_frame(media(11));
+        acc.push_tap_event(now, lineage(11, &[10], 0));
+        let session = acc.snapshot().unwrap();
+        assert_eq!(session.packets.len(), 6);
+        assert_eq!(session.packets[0].frame_id, Some(FrameId(0)));
+        assert_eq!(session.frames[0].packet_ids, [PacketId(0)]);
+        assert_eq!(session.packets[0].seq, None);
+        assert_eq!(session.packets[1].seq, Some(5));
+        assert_eq!(session.packets[0].byte_range, 0..3);
+        assert_eq!(session.packets[1].byte_range, 3..6);
+        assert!(session.packets[0].summary.contains(
+            "request=18446744073709551614 FETCH group=6 subgroup=0 object=18446744073709551615"
+        ));
+        assert!(
+            session.packets[1]
+                .summary
+                .contains("alias=18446744073709551615 group=6 datagram object=5")
+        );
+        for (packet, expected) in session.packets.iter().skip(2).zip([
+            "FETCH group=6 subgroup=none object=6",
+            "request=18446744073709551614 Fill subscription=2 group=6 subgroup=none object=7",
+            "Fill subscription=2 group=6 subgroup=1 object=8",
+            "alias=4 group=6 subgroup=2 object=9",
+        ]) {
+            assert!(packet.summary.contains(expected), "{}", packet.summary);
+            assert!(!packet.summary.contains("datagram"));
+        }
+        assert_eq!(session.transport.len(), 1);
+        let event = &session.transport[0];
+        assert!(event.byte_range.is_empty());
+        assert_eq!(event.wire.as_ref().unwrap().media_range(), None);
+        assert_eq!(session.transport_packet_range(event.id), 0..1);
+        assert!(session.transport_packet_at(event.id, 0).is_none());
+        let stack = session.resolve_lineage(EntityAnchor::Transport(event.id));
+        assert_eq!(stack.active_node().unwrap().packet_id, Some(PacketId(0)));
+        assert_eq!(stack.active_node().unwrap().frame_id, Some(FrameId(0)));
+        let view = inspect_lineage_node(&session, stack.active_node().unwrap()).unwrap();
+        assert!(matches!(view.backing, ByteBacking::Transport { .. }));
+        assert_eq!(view.raw_bytes, loc);
+        assert_eq!(view.payload_kind, PayloadKind::Binary);
+        assert_eq!(view.error_message, None);
+        assert_eq!(
+            view.tree
+                .find_by_path("properties.entry[1].value")
+                .unwrap()
+                .span
+                .byte_range(),
+            5..7,
+        );
+        // The byte cursor remains in LOC coordinates even when the packet
+        // and the reconstructed media frame are both selected.
+        let anchor = EntityAnchor::Transport(event.id);
+        let (mut tab, _) = analyzer_app::SessionState::new(
+            analyzer_app::SessionId(1),
+            "live".into(),
+            None,
+            true,
+            session,
+        );
+        tab.select_anchor(anchor, true);
+        tab.select_byte_offset(5);
+        assert_eq!(tab.selection.anchor, anchor);
+        assert_eq!(tab.selection.selected_packet, Some(PacketId(0)));
+        assert_eq!(tab.selection.selected_frame, Some(FrameId(0)));
+        assert_eq!(tab.selection.selected_byte_offset, Some(5));
+        let view = tab.inspect_view.as_ref().unwrap();
+        assert_eq!(view.raw_bytes, loc);
+        assert_eq!(
+            view.tree
+                .get(tab.selection.selected_node_id.unwrap())
+                .unwrap()
+                .name(),
+            "value",
+        );
     }
 
     #[test]

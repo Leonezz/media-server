@@ -1,95 +1,136 @@
-use std::collections::HashMap;
-
-use codec_identity::VideoCodecCommon;
 use media_events::{
     Consumer, EventKind, MediaEvent, PrimaryTracks, PublicationEnd, Publisher, ServerState,
-    SubscriptionEnd, relay,
+    SourceState, StateRevision, SubscriptionEnd, Versioned, VideoLayers, relay,
 };
-use stream_types::{PublicationKey, SubscriptionId, TrackState};
+use std::time::SystemTime;
+use stream_types::{PublicationKey, SubscriptionId};
 use uuid::Uuid;
 
 use crate::Reporter;
 
+/// The position of one committed change. Only the owner advances it.
+/// Typed reporters build payloads lazily, after checking route capacity.
+#[must_use]
+pub struct Commit<'a> {
+    pub(crate) reporter: &'a Reporter,
+    pub(crate) revision: StateRevision,
+}
+
 impl Reporter {
-    pub fn published(&self, key: &PublicationKey, publisher: Publisher, tracks: PrimaryTracks) {
-        self.send(EventKind::Publication, || MediaEvent::Published {
-            key: key.clone(),
-            publisher,
-            tracks,
-        });
+    /// For owners that already serialize state in a command loop, e.g. the
+    /// publication directory. Advance even if no observer is installed.
+    pub fn commit(&self, revision: &mut StateRevision) -> Commit<'_> {
+        Commit {
+            reporter: self,
+            revision: revision.advance(),
+        }
     }
+}
 
-    pub fn closing(&self, key: &PublicationKey) {
-        self.send(EventKind::Publication, || MediaEvent::Closing {
-            key: key.clone(),
-        });
-    }
-
-    pub fn unpublished(&self, key: &PublicationKey, reason: PublicationEnd) {
-        self.send(EventKind::Publication, || MediaEvent::Unpublished {
-            key: key.clone(),
-            reason,
-        });
-    }
-
-    pub fn tracks_changed(
-        &self,
+impl Commit<'_> {
+    pub fn published(
+        self,
         key: &PublicationKey,
-        tracks: PrimaryTracks,
-        layers: &HashMap<String, TrackState<VideoCodecCommon>>,
+        publisher: Publisher,
+        started_at: SystemTime,
+        initial: &SourceState,
     ) {
-        self.send(EventKind::Tracks, || MediaEvent::TracksChanged {
-            key: key.clone(),
-            tracks,
-            layers: layers.clone(),
-        });
+        self.reporter
+            .send(EventKind::Publication, || MediaEvent::Published {
+                catalog_revision: self.revision,
+                key: key.clone(),
+                publisher,
+                started_at,
+                tracks: initial.tracks.clone(),
+                layers: initial.layers.clone(),
+            });
+    }
+
+    pub fn closing(self, key: &PublicationKey) {
+        self.reporter
+            .send(EventKind::Publication, || MediaEvent::Closing {
+                catalog_revision: self.revision,
+                key: key.clone(),
+            });
+    }
+
+    pub fn unpublished(self, key: &PublicationKey, reason: PublicationEnd) {
+        self.reporter
+            .send(EventKind::Publication, || MediaEvent::Unpublished {
+                catalog_revision: self.revision,
+                key: key.clone(),
+                reason,
+            });
+    }
+
+    pub fn tracks_changed(self, key: &PublicationKey, tracks: PrimaryTracks, layers: VideoLayers) {
+        self.reporter
+            .send(EventKind::Tracks, || MediaEvent::TracksChanged {
+                state_revision: self.revision,
+                key: key.clone(),
+                tracks,
+                layers,
+            });
     }
 
     pub fn subscribed(
-        &self,
+        self,
         key: &PublicationKey,
         id: SubscriptionId,
         consumer: Consumer,
         count: usize,
     ) {
-        self.send(EventKind::Subscription, || MediaEvent::Subscribed {
-            key: key.clone(),
-            id,
-            consumer,
-            count,
-        });
+        self.reporter
+            .send(EventKind::Subscription, || MediaEvent::Subscribed {
+                state_revision: self.revision,
+                key: key.clone(),
+                id,
+                consumer,
+                count,
+            });
     }
 
     pub fn unsubscribed(
-        &self,
+        self,
         key: &PublicationKey,
         id: SubscriptionId,
         reason: SubscriptionEnd,
         count: usize,
     ) {
-        self.send(EventKind::Subscription, || MediaEvent::Unsubscribed {
-            key: key.clone(),
-            id,
-            reason,
-            count,
-        });
+        self.reporter
+            .send(EventKind::Subscription, || MediaEvent::Unsubscribed {
+                state_revision: self.revision,
+                key: key.clone(),
+                id,
+                reason,
+                count,
+            });
     }
 
-    pub fn relay_changed(&self, job: &relay::Job, state: relay::State) {
-        self.send(EventKind::Relay, || MediaEvent::RelayChanged {
-            job: job.clone(),
-            state,
-        });
+    pub fn relay_changed(self, job: &relay::Job, state: relay::State) {
+        self.reporter
+            .send(EventKind::Relay, || MediaEvent::RelayChanged {
+                state_revision: self.revision,
+                job: job.clone(),
+                state,
+            });
     }
 
-    pub fn relay_removed(&self, id: &str, revision: Uuid) {
-        self.send(EventKind::Relay, || MediaEvent::RelayRemoved {
-            id: id.to_owned(),
-            revision,
-        });
+    pub fn relay_removed(self, id: &str, revision: Uuid) {
+        self.reporter
+            .send(EventKind::Relay, || MediaEvent::RelayRemoved {
+                catalog_revision: self.revision,
+                id: id.to_owned(),
+                revision,
+            });
     }
 
-    pub fn server(&self, state: ServerState) {
-        self.send(EventKind::Server, || MediaEvent::Server(state));
+    pub fn server(self, state: ServerState) {
+        self.reporter.send(EventKind::Server, || {
+            MediaEvent::Server(Versioned {
+                revision: self.revision,
+                value: state,
+            })
+        });
     }
 }

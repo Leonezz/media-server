@@ -19,7 +19,7 @@ pub use engine::{
 pub use errors::{SrtProtoError, SrtProtoResult};
 pub use send_buffer::{BufferedPacket, SendBuffer};
 pub use syn_cookie::SynCookieGenerator;
-pub use tsbpd::{TsbpdReceiver, compact_nak_entries};
+pub use tsbpd::{SrtDelivery, TsbpdReceiver, compact_nak_entries};
 pub use url::{
     DEFAULT_SRT_LATENCY_MS, DEFAULT_SRT_TIMEOUT_MS, SrtMode, SrtTargetUrl, normalize_srt_url,
 };
@@ -212,7 +212,7 @@ mod tests {
             .unwrap()
             .into_iter()
             .filter_map(|a| match a {
-                SrtAction::DeliverPayload(b) => Some(b),
+                SrtAction::DeliverPayload(b) => Some(b.payload),
                 _ => None,
             })
             .collect();
@@ -238,6 +238,7 @@ mod tests {
 
     #[test]
     fn srt_url_parser_validates_and_redacts() {
+        assert_eq!(SrtTargetUrl::parse("srt://[::1]:9000").unwrap().host, "::1");
         let u = SrtTargetUrl::parse(
             "srt://127.0.0.1:9000?mode=caller&streamid=#!::r=live/cam,m=publish&passphrase=TOP_SECRET_123&pbkeylen=32&latency=200",
         )
@@ -268,6 +269,35 @@ mod tests {
             multi_hash.stream_id.as_deref(),
             Some("#!::r=live/a#b,m=publish")
         );
+    }
+
+    #[test]
+    fn shutdown_releases_early_packets_only_up_to_the_first_gap() {
+        let now = Instant::now();
+        let mut r = TsbpdReceiver::new(
+            32,
+            Duration::from_secs(1),
+            true,
+            SeqNumber::new(100).unwrap(),
+        );
+        for (seq, payload) in [(100, b"a"), (101, b"b"), (103, b"d")] {
+            r.insert(
+                SeqNumber::new(seq).unwrap(),
+                seq,
+                Bytes::from_static(payload),
+                now,
+            )
+            .unwrap();
+        }
+        assert!(r.poll_deliver(now).is_empty());
+        assert_eq!(
+            r.finish()
+                .into_iter()
+                .map(|p| p.payload)
+                .collect::<Vec<_>>(),
+            [Bytes::from_static(b"a"), Bytes::from_static(b"b")]
+        );
+        assert!(r.finish().is_empty());
     }
 
     #[test]
@@ -311,12 +341,10 @@ mod tests {
         assert_eq!(r.next_ack_seq(), SeqNumber::new(104).unwrap());
         let out = r.poll_deliver(t0 + Duration::from_millis(200));
         assert_eq!(
-            out.into_iter().collect::<Vec<_>>(),
-            vec![
-                Bytes::from_static(b"a"),
-                Bytes::from_static(b"b"),
-                Bytes::from_static(b"d"),
-            ]
+            out.into_iter()
+                .map(|p| (p.payload[0], p.skipped_before))
+                .collect::<Vec<_>>(),
+            [(b'a', 0), (b'b', 0), (b'd', 1)]
         );
         assert_eq!(r.next_deliver_seq(), SeqNumber::new(104).unwrap());
 
@@ -552,7 +580,7 @@ mod tests {
             .unwrap()
             .into_iter()
             .filter_map(|a| match a {
-                SrtAction::DeliverPayload(b) => Some(b),
+                SrtAction::DeliverPayload(b) => Some(b.payload),
                 _ => None,
             })
             .collect();
@@ -747,6 +775,160 @@ mod tests {
             .unwrap();
         caller.on_packet(rsp, t0).unwrap();
         (caller, listener)
+    }
+
+    #[test]
+    fn late_handshake_rejection_does_not_close_or_refresh_a_connected_session() {
+        let now = Instant::now();
+        let ip = IpAddr::V4(Ipv4Addr::LOCALHOST);
+        let (mut caller, _) = connect_pair(
+            SrtSessionConfig::caller(10, ip, ip),
+            SrtSessionConfig::listener(20, ip, ip),
+            100,
+            now,
+        );
+        let deadline = caller.idle_deadline();
+        let late =
+            SrtSessionEngine::build_rejection(20, 10, srt_formats::SrtRejectReason::Backlog, ip, 0);
+        assert!(
+            caller
+                .on_packet(late, now + Duration::from_millis(5))
+                .unwrap()
+                .is_empty()
+        );
+        assert_eq!(caller.state(), SrtState::Connected);
+        assert_eq!(caller.idle_deadline(), deadline);
+    }
+
+    #[test]
+    fn shutdown_distinguishes_contiguous_eof_from_unrecovered_loss() {
+        let now = Instant::now();
+        let ip = IpAddr::V4(Ipv4Addr::LOCALHOST);
+        for gap in [false, true] {
+            let (mut sender, mut receiver) = connect_pair(
+                SrtSessionConfig::caller(101, ip, ip),
+                SrtSessionConfig::listener(202, ip, ip),
+                100,
+                now,
+            );
+            for payload in [b"a", b"b", b"c"] {
+                let SrtAction::SendPacket(packet) = sender
+                    .send_payload(Bytes::from_static(payload), now)
+                    .unwrap()
+                    .remove(0)
+                else {
+                    panic!("expected a data packet")
+                };
+                if !gap || payload != b"b" {
+                    receiver.on_packet(packet, now).unwrap();
+                }
+            }
+            let SrtAction::SendPacket(fin) = sender.close(now).remove(0) else {
+                panic!("expected shutdown")
+            };
+            let actions = receiver.on_packet(fin, now).unwrap();
+            assert!(matches!(actions.last(), Some(SrtAction::Closed(None))));
+            let prefix: Vec<_> = actions
+                .into_iter()
+                .filter_map(|a| match a {
+                    SrtAction::DeliverPayload(item) => Some(item.payload[0]),
+                    _ => None,
+                })
+                .collect();
+            assert_eq!(prefix, if gap { &b"a"[..] } else { &b"abc"[..] });
+            assert_eq!(receiver.has_receive_gap(), gap);
+        }
+    }
+
+    #[test]
+    fn sender_drop_at_shutdown_cannot_certify_a_clean_tail() {
+        let now = Instant::now();
+        let ip = IpAddr::V4(Ipv4Addr::LOCALHOST);
+        let (mut sender, mut receiver) = connect_pair(
+            SrtSessionConfig::caller(101, ip, ip),
+            SrtSessionConfig::listener(202, ip, ip),
+            100,
+            now,
+        );
+        let SrtAction::SendPacket(first) = sender
+            .send_payload(Bytes::from_static(b"prefix"), now)
+            .unwrap()
+            .remove(0)
+        else {
+            panic!("expected data")
+        };
+        receiver.on_packet(first, now).unwrap();
+        // Acknowledge only the prefix. No subsequent data arrives to open a NAK gap.
+        let ack_at = now + Duration::from_millis(25);
+        for action in receiver.poll(ack_at).unwrap() {
+            if let SrtAction::SendPacket(packet) = action {
+                sender.on_packet(packet, ack_at).unwrap();
+            }
+        }
+        sender
+            .send_payload(Bytes::from_static(b"lost"), ack_at)
+            .unwrap();
+        let late = now + Duration::from_millis(500);
+        let mut actions = receiver.poll(late).unwrap();
+        let drop_req = sender.poll(late).unwrap().into_iter().find_map(|action| match action {
+            SrtAction::SendPacket(SrtPacket::Control(ctrl))
+                if matches!(&ctrl.cif, SrtControlCif::DropReq(dr) if dr.first_seq.get() == 101 && dr.last_seq.get() == 101) => Some(SrtPacket::Control(ctrl)),
+            _ => None,
+        }).expect("sender must expire the unacknowledged tail");
+        receiver.on_packet(drop_req, late).unwrap();
+        let SrtAction::SendPacket(fin) = sender.close(late).remove(0) else {
+            panic!("expected shutdown")
+        };
+        actions.extend(receiver.on_packet(fin, late).unwrap());
+        assert_eq!(
+            actions
+                .iter()
+                .filter(|action| matches!(action, SrtAction::DeliverPayload(_)))
+                .count(),
+            1
+        );
+        assert!(receiver.has_receive_gap());
+    }
+
+    #[test]
+    fn skipped_positions_are_reported_once_in_delivery_order() {
+        let now = Instant::now();
+        let seq = |n| SeqNumber::new(n).unwrap();
+        let mut r = TsbpdReceiver::new(32, Duration::ZERO, true, seq(100));
+        // A request may precede the very first packet. Late arrivals cannot
+        // rewind the skipped range or clear the pending loss.
+        r.apply_drop_req(seq(100), seq(101));
+        for n in [100, 102, 104, 105] {
+            r.insert(seq(n), 0, Bytes::from(vec![n as u8]), now)
+                .unwrap();
+        }
+        assert_eq!(
+            r.poll_deliver(now)
+                .into_iter()
+                .map(|p| (p.payload[0], p.skipped_before))
+                .collect::<Vec<_>>(),
+            [(102, 2), (104, 1), (105, 0)]
+        );
+        assert!(!r.has_incomplete_tail());
+        // An out-of-order tail request records a loss even without a later
+        // packet. Repeating it does not make the skipped range any larger.
+        for _ in 0..2 {
+            r.apply_drop_req(seq(107), seq(107));
+        }
+        assert!(r.finish().is_empty());
+        assert!(r.has_incomplete_tail());
+        for n in [106, 108] {
+            r.insert(seq(n), 0, Bytes::from(vec![n as u8]), now)
+                .unwrap();
+        }
+        assert_eq!(
+            r.finish()
+                .into_iter()
+                .map(|p| (p.payload[0], p.skipped_before))
+                .collect::<Vec<_>>(),
+            [(106, 0), (108, 1)]
+        );
+        assert!(!r.has_incomplete_tail());
     }
 
     #[test]
@@ -1301,7 +1483,7 @@ mod tests {
         delivered.extend(caller.poll(t0 + Duration::from_millis(200)).unwrap());
         assert!(delivered.iter().any(|a| matches!(
             a,
-            SrtAction::DeliverPayload(p) if p.as_ref() == b"listener-odd-ok"
+            SrtAction::DeliverPayload(p) if p.payload.as_ref() == b"listener-odd-ok"
         )));
 
         // Also verify KeySpec::InvalidOrBoth clears pending state for Odd slot.

@@ -20,7 +20,7 @@ pub use plan::{Activation, MAX_JOBS, PlanError, RelayListener, RelayPlan, Transf
 pub use rtsp_client::engine::RtspTransportPreference;
 pub use service::{
     ControlError, DemandCoordinator, DemandError, DemandLease, JobMonitor, JobStatus, JobWaitError,
-    RelayHandle, RelayService, ServiceError,
+    RelayHandle, RelayReader, RelayService, ServiceError,
 };
 pub use session::{SessionEnd, SessionReport};
 pub use webrtc_client::client::WhepSignalingMode;

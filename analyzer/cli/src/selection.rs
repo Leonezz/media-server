@@ -237,6 +237,10 @@ impl Selection {
     }
 
     pub fn matches(&self, s: &AnalysisSession, frame: &MediaFrame) -> bool {
+        self.matches_row(frame, |clock| clock.read(s, frame))
+    }
+
+    pub fn matches_row(&self, frame: &MediaFrame, time: impl FnOnce(Clock) -> Option<i64>) -> bool {
         if self.track.is_some_and(|t| t != frame.track_id.0)
             || self.record.is_some_and(|id| id != frame.id.0)
             || self
@@ -246,12 +250,7 @@ impl Selection {
         {
             return false;
         }
-        !self.timed()
-            || self
-                .clock
-                .unwrap_or_default()
-                .read(s, frame)
-                .is_some_and(|v| self.contains_time(v))
+        !self.timed() || time(self.clock.unwrap_or_default()).is_some_and(|v| self.contains_time(v))
     }
 
     pub fn matches_issue(

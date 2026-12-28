@@ -84,7 +84,7 @@ impl Picture {
                     return None;
                 };
                 let sps = session.hevc_decoder_parameters(id)?.sequence;
-                let ptl = &sps.profile_tier_level;
+                let ptl = &sps.profile_tier_level.general;
                 Some(Self {
                     size: [sps.cropped_width(), sps.cropped_height()],
                     independent: decode_start == Some(id),

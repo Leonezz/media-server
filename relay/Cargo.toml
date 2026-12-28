@@ -13,7 +13,7 @@ rand = { workspace = true }
 serde = { workspace = true }
 thiserror = { workspace = true }
 tokio = { workspace = true, features = ["macros", "sync", "time"] }
-tokio-util = { workspace = true }
+tokio-util = { workspace = true, features = ["rt"] }
 tracing = { workspace = true }
 url = { workspace = true }
 uuid = { workspace = true, features = ["v7"] }
@@ -28,6 +28,7 @@ httpfmp4-client = { workspace = true }
 media-core = { workspace = true }
 media-events = { workspace = true }
 media-event-dispatch = { workspace = true }
+mpegts-client = { workspace = true, default-features = false }
 moq-client = { workspace = true }
 moq-formats = { workspace = true }
 moq-proto = { workspace = true }

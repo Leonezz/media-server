@@ -3,7 +3,7 @@
 
 use std::ops::Range;
 
-use tokio_util::bytes::Bytes;
+use bytes::Bytes;
 use wire_codec::{
     ByteCursor, ByteReader, InspectOptions, InspectReport, NodeStatus, StructSchema,
     WireCodecError, WireInspectWith,
@@ -66,7 +66,7 @@ impl WireInspectWith<&Decoder> for AccessUnit {
         })?;
         let header = frame.header;
         if header.profile != 1
-            || header.sample_rate != decoder.config.sample_rate()
+            || header.sampling_frequency_index.hz() != decoder.config.sample_rate()
             || header.channel_configuration != decoder.config.layout()
             || decoder.config.samples_per_frame() != 1024
         {

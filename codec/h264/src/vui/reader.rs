@@ -51,7 +51,6 @@ impl HrdParameters {
             cursor.bits(f.dpb_output_delay_length_minus1, 5)? as u8;
         let time_offset_length = cursor.bits(f.time_offset_length, 5)? as u8;
         Ok(Self {
-            cpb_cnt_minus1,
             bit_rate_scale,
             cpb_size_scale,
             sched_sels,
@@ -119,7 +118,8 @@ impl ColourDescription {
 impl VideoSignalType {
     pub fn decode_bits_cursor<C: BitCursor>(cursor: &mut C) -> Result<Self, H264CodecError> {
         let f = &Self::F;
-        let video_format: VideoFormat = (cursor.bits(f.video_format, 3)? as u8).try_into()?;
+        let video_format =
+            cursor.try_map_bits(f.video_format, 3, |v| VideoFormat::try_from(v as u8))?;
         let video_full_range_flag = cursor.bit(f.video_full_range_flag)?;
         let colour_description_present_flag = cursor.bit(f.colour_description_present_flag)?;
         let colour_description = if colour_description_present_flag {
@@ -130,7 +130,6 @@ impl VideoSignalType {
         Ok(Self {
             video_format,
             video_full_range_flag,
-            colour_description_present_flag,
             colour_description,
         })
     }
@@ -238,23 +237,15 @@ impl VuiParameters {
             None
         };
         Ok(Self {
-            aspect_ratio_info_present_flag,
             aspect_ratio_info,
-            overscan_info_present_flag,
             overscan_appropriate_flag,
-            video_signal_type_present_flag,
             video_signal_type,
-            chroma_loc_info_present_flag,
             chroma_loc_info,
-            timing_info_present_flag,
             timing_info,
-            nal_hrd_parameters_present_flag,
             nal_hrd_parameters,
-            vcl_hrd_parameters_present_flag,
             vcl_hrd_parameters,
             low_delay_hrd_flag,
             pic_struct_present_flag,
-            bitstream_restriction_flag,
             bitstream_restriction,
         })
     }

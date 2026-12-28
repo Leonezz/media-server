@@ -1,4 +1,4 @@
-use tokio_util::bytes::Buf;
+use bytes::Buf;
 use wire_codec::ByteReader;
 
 use crate::{consts::common::LF, errors::RtspMessageError};

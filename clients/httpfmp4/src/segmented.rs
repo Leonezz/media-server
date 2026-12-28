@@ -11,6 +11,7 @@ use client_utils::{
         SessionOptions, settle_delivery,
     },
 };
+use mp4_adapter::demux::Mp4FileInfo;
 use tokio::sync::mpsc::{self, error::TryRecvError};
 use yams_diagnostics::{Diagnostic, FailureCount, log_failure};
 
@@ -23,7 +24,47 @@ pub use driver::{
 pub use source::{
     ResourceBody, ResourceKind, ResourceRequest, ResourceResponse, SegmentPurpose, SegmentSource,
 };
-pub use track::{AccessPointProbe, MediaProgress, SegmentContinuation, TrackInput};
+pub use track::{
+    AccessPointProbe, MediaProgress, MpegTsVideoTail, SegmentContinuation, TrackInput,
+};
+
+/// Combine selected tracks and their diagnostic facts. The correction belongs
+/// to the selected audio source. Track rejections concern both inputs.
+pub fn combined_file_info(
+    primary: Option<&Mp4FileInfo>,
+    external: Option<&Mp4FileInfo>,
+) -> Option<Mp4FileInfo> {
+    let (Some(primary), Some(external)) = (primary, external) else {
+        return primary.or(external).cloned();
+    };
+    let mut merged = primary.clone();
+    if merged.audio_codec.is_none() {
+        merged.audio_codec = external.audio_codec;
+        merged.audio_track_id = external.audio_track_id;
+        merged.sample_rate = external.sample_rate;
+        merged.channels = external.channels;
+        merged.last_ac3_correction = external.last_ac3_correction;
+    }
+    if merged.video_codec.is_none() {
+        merged.video_codec = external.video_codec;
+        merged.video_track_id = external.video_track_id;
+        merged.width = external.width;
+        merged.height = external.height;
+    }
+    merged.is_fragmented |= external.is_fragmented;
+    if let Some(other) = &external.skipped_tracks {
+        if let Some(first) = &mut merged.skipped_tracks {
+            let skipped = std::sync::Arc::make_mut(first);
+            skipped.count = skipped.count.saturating_add(other.count);
+        } else {
+            merged.skipped_tracks = Some(other.clone());
+        }
+    }
+    merged
+        .skipped_essential_groups
+        .extend_from_slice(&external.skipped_essential_groups);
+    Some(merged)
+}
 
 /// Failures of optional layer changes that the owner has decided to absorb.
 /// Never pass a candidate URL, representation ID or layer preference here.

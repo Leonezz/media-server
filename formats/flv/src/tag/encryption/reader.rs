@@ -1,4 +1,4 @@
-use tokio_util::bytes::Buf;
+use bytes::Buf;
 use wire_codec::{ByteCursor, ByteReader, StructSchema, SyntaxValue, WireDecode, WireInspect};
 
 use crate::errors::FLVError;
@@ -91,7 +91,7 @@ impl WireDecode for SelectiveEncryptionFilterParams {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use tokio_util::bytes::BytesMut;
+    use bytes::BytesMut;
     use wire_codec::{ByteWriter, WireEncode};
 
     #[test]

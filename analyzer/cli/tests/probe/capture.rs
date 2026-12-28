@@ -12,14 +12,15 @@ use super::*;
 
 enum Response {
     Flv,
+    Wire(Vec<u8>),
     HoldOpen,
     Split(mpsc::Receiver<()>),
     Rejected,
 }
 
-fn with_stream<T>(response: Response, run: impl FnOnce(&str) -> T) -> T {
+fn clean_flv() -> Vec<u8> {
     let input = Inputs::from_bytes("sample.flv", demo::build_demo_flv_bytes(), None).unwrap();
-    let bytes = export_sample_bytes(
+    export_sample_bytes(
         &input,
         ExportRange {
             start_frame: 0,
@@ -27,7 +28,16 @@ fn with_stream<T>(response: Response, run: impl FnOnce(&str) -> T) -> T {
             snap_to_gop_idr: false,
         },
     )
-    .unwrap();
+    .unwrap()
+    .into()
+}
+
+fn with_stream<T>(response: Response, run: impl FnOnce(&str) -> T) -> T {
+    // Prepare the fixture before the client's capture deadline starts.
+    let bytes = match &response {
+        Response::Wire(_) | Response::Rejected => Vec::new(),
+        Response::Flv | Response::HoldOpen | Response::Split(_) => clean_flv(),
+    };
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
     let url = format!(
         "http://{}/PRIVATE.flv?token=PRIVATE",
@@ -35,7 +45,9 @@ fn with_stream<T>(response: Response, run: impl FnOnce(&str) -> T) -> T {
     );
     listener.set_nonblocking(true).unwrap();
     let server = thread::spawn(move || {
-        let deadline = Instant::now() + Duration::from_secs(8);
+        // Allow a cold-started probe time to load before accepting. The
+        // connected stream and the actual capture keep independent deadlines.
+        let deadline = Instant::now() + Duration::from_secs(30);
         let mut stream = loop {
             match listener.accept() {
                 Ok((stream, _)) => break stream,
@@ -64,6 +76,10 @@ fn with_stream<T>(response: Response, run: impl FnOnce(&str) -> T) -> T {
                     b"HTTP/1.1 404 PRIVATE\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
                 )
                 .unwrap();
+            return;
+        }
+        if let Response::Wire(raw) = response {
+            stream.write_all(&raw).unwrap();
             return;
         }
         let hold = matches!(response, Response::HoldOpen);
@@ -108,6 +124,9 @@ fn events(body: &str) -> Vec<Value> {
     let mut last = None;
     for event in &events[1..events.len() - 2] {
         assert_eq!(event["event"], "snapshot");
+        assert_eq!(event["usage"], event["boundary"]["usage"]);
+        assert_eq!(event["snapshot"]["revision"], event["revision"]);
+        assert_eq!(event["snapshot"]["source_id"], end["snapshot"]["source_id"]);
         let revision = event["revision"].as_u64().unwrap();
         assert!(last.is_none_or(|n| n < revision));
         if event["mode"] == "append" {
@@ -118,6 +137,8 @@ fn events(body: &str) -> Vec<Value> {
         last = Some(revision);
     }
     assert_eq!(last, end["revision"].as_u64());
+    assert_eq!(events[events.len() - 3]["boundary"], end["boundary"]);
+    assert!(end["boundary"]["end"].is_string());
     events
 }
 
@@ -137,7 +158,8 @@ fn follow_flushes_revisions_and_runs_one_plan_on_the_final_prefix() {
             json!({"version":1,"queries":[
                 {"id":"meta","command":"info"},
                 {"id":"rows","command":"query.records"},
-                {"id":"wire","command":"inspect","domain":"tx","offset":0}
+                {"id":"wire","command":"inspect","domain":"tx","offset":0,"explain":true},
+                {"id":"bindings","command":"query.framing","limit":2}
             ]})
             .to_string(),
             0,
@@ -146,10 +168,19 @@ fn follow_flushes_revisions_and_runs_one_plan_on_the_final_prefix() {
     let events = events(&body);
     let last = events.last().unwrap();
     assert_eq!(last["reason"], "eof");
+    assert_eq!(last["boundary"]["end"], "completed");
+    assert!(last["boundary"]["first_rejected"].is_null());
     assert_eq!(last["coverage"]["complete"], true);
     let report = &events[events.len() - 2]["data"];
     assert_eq!(report["source"]["revision"], last["revision"]);
     assert_eq!(report["schema"], "yams.run.v1");
+    let wire = &report["data"]["rows"][2]["result"];
+    assert_eq!(wire["source"]["capture"], last["boundary"]);
+    assert_eq!(wire["source"]["snapshot"], last["snapshot"]);
+    assert!(wire["data"]["rows"][0]["explanation"]["key"].is_string());
+    let framing = &report["data"]["rows"][3]["result"];
+    assert_eq!(framing["source"]["snapshot"], last["snapshot"]);
+    assert_eq!(framing["data"]["rows"].as_array().unwrap().len(), 2);
     assert_eq!(
         report["data"]["rows"][1]["result"]["data"]["rows"]
             .as_array()
@@ -157,6 +188,157 @@ fn follow_flushes_revisions_and_runs_one_plan_on_the_final_prefix() {
             .len(),
         10
     );
+}
+
+fn failed_capture(raw: Vec<u8>) -> Value {
+    let body = with_stream(Response::Wire(raw), |url| {
+        plan::from_stdin(
+            &["capture", url, "--protocol", "httpflv", "--plan", "-"],
+            json!({"version":1,"queries":[
+                {"id":"origin","command":"query.framing","record":11,"declared_by":1},
+                {"id":"field","command":"inspect","record":11,"layer":"all","path":"nalu_length","explain":true}
+            ]}).to_string(),
+            // The tap retained the bytes before the client rejected the sample.
+            1,
+        )
+    });
+    let report: Value = serde_json::from_str(&body).unwrap();
+    let rows = &report["data"]["rows"];
+    let origin = &rows[0]["result"];
+    let field = &rows[1]["result"];
+    assert_eq!(report["capture"]["boundary"]["end"], "failed");
+    assert!(report["capture"]["boundary"]["first_rejected"].is_null());
+    assert_eq!(origin["status"], "ok");
+    assert_eq!(field["status"], "partial");
+    assert_eq!(origin["source"]["snapshot"], report["capture"]["snapshot"]);
+    assert_eq!(field["source"]["capture"], report["capture"]["boundary"]);
+    let framing = &origin["data"]["rows"][0]["framing"];
+    assert_eq!(field["data"]["evidence"]["framing"], *framing);
+    assert_eq!(framing["declaration"]["record"], 1);
+    assert_eq!(framing["shortfall"]["missing_bytes"]["value"], 60);
+    assert!(
+        field["data"]["rows"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(
+                |row| row["explanation"]["key"] == framing["binding"]["value"]["field"]
+                    && row["explanation"]["quantity"] == "PayloadBytes"
+            )
+    );
+    field["data"]["evidence"].clone()
+}
+
+#[test]
+fn failed_capture_preserves_the_prefix_across_every_http_partition() {
+    let bytes = demo::build_demo_flv_bytes();
+    let start = bytes
+        .windows(8)
+        .position(|w| w == b"\0\0\0\x40\x41\x9a\xee\xff")
+        .unwrap();
+    let mut fingerprints = None;
+    // Each of the three boundaries inside the four-byte length can split
+    // an HTTP chunk. Compute the expected RX positions as the server writes.
+    for mask in 0..8 {
+        let mut raw = b"HTTP/1.1 200 OK\r\nContent-Type: video/x-flv\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\n".to_vec();
+        let mut expected = Vec::new();
+        let mut from = 0;
+        let cuts = (0..3)
+            .filter(|bit| mask & (1 << bit) != 0)
+            .map(|bit| start + bit + 1);
+        for to in cuts.chain([bytes.len()]) {
+            write!(&mut raw, "{:X}\r\n", to - from).unwrap();
+            let media = from.max(start)..to.min(start + 4);
+            let wire_start = raw.len() + (media.start - from);
+            expected.push((media.clone(), wire_start..wire_start + media.len()));
+            raw.extend_from_slice(&bytes[from..to]);
+            raw.extend_from_slice(b"\r\n");
+            from = to;
+        }
+        raw.extend_from_slice(b"0\r\n\r\n");
+        let evidence = failed_capture(raw);
+        let hashes = &evidence["input_records"];
+        assert_eq!(hashes.as_array().unwrap().len(), 2);
+        assert_eq!(fingerprints.get_or_insert_with(|| hashes.clone()), hashes);
+        let prefix = &evidence["framing"]["shortfall"]["prefix"];
+        assert_eq!(prefix["wire_coverage"], "exact");
+        assert_eq!(prefix["media"], json!(start..start + 4));
+        let segments = prefix["wire_rx"].as_array().unwrap();
+        assert_eq!(segments.len(), expected.len());
+        for (segment, (media, wire)) in segments.iter().zip(expected) {
+            assert_eq!(segment["media"], json!(media), "partition {mask:03b}");
+            assert_eq!(segment["wire"], json!(wire), "partition {mask:03b}");
+        }
+    }
+}
+
+#[test]
+fn the_last_tag_distinguishes_exact_budget_rejection_and_truncation() {
+    // With transport stripped, the ten tags and FLV envelope are the
+    // entire budget. The last PreviousTagSize excludes its own four bytes.
+    let bytes = clean_flv();
+    let size = bytes.len();
+    let last = u32::from_be_bytes(bytes[size - 4..].try_into().unwrap()) as usize + 4;
+    let capture = |response, max_bytes: usize, max_records: usize, exit| {
+        with_stream(response, |url| {
+            json_status(
+                &[
+                    "capture",
+                    url,
+                    "--protocol",
+                    "httpflv",
+                    "--strip-transport",
+                    "--max-bytes",
+                    &max_bytes.to_string(),
+                    "--max-records",
+                    &max_records.to_string(),
+                    "--require-complete",
+                ],
+                exit,
+            )
+        })
+    };
+    for (max_bytes, max_records, exceeded) in [
+        (size, 10, None),
+        (size - 1, 10, Some("bytes")),
+        (size, 9, Some("records")),
+        (size - 1, 9, Some("both")),
+    ] {
+        let exit = if exceeded.is_some() { 5 } else { 0 };
+        let result = capture(Response::Flv, max_bytes, max_records, exit);
+        let boundary = &result["capture"]["boundary"];
+        let usage = &boundary["usage"];
+        assert_eq!(boundary["accepted_inputs"], usage["records"]);
+        if let Some(reason) = exceeded {
+            assert_eq!(boundary["end"], "limit");
+            assert_eq!(usage["records"], 9);
+            assert_eq!(usage["bytes"], size - last);
+            assert_eq!(
+                boundary["first_rejected"],
+                json!({"input":"transport","exceeded":reason,"records":1,"bytes":last})
+            );
+        } else {
+            assert_eq!(boundary["end"], "completed");
+            assert_eq!(usage["records"], 10);
+            assert_eq!(usage["bytes"], size);
+            assert!(boundary["first_rejected"].is_null());
+        }
+    }
+
+    // Deliver a complete HTTP body with the last byte of PreviousTagSize
+    // missing. The retained prefix is identical to the limit cases above.
+    let mut raw = format!(
+        "HTTP/1.1 200 OK\r\nContent-Type: video/x-flv\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+        size - 1
+    )
+    .into_bytes();
+    raw.extend_from_slice(&bytes[..size - 1]);
+    let result = capture(Response::Wire(raw), size, 10, 1);
+    let boundary = &result["capture"]["boundary"];
+    assert_eq!(boundary["end"], "failed");
+    assert_eq!(boundary["usage"]["records"], 9);
+    assert_eq!(boundary["usage"]["bytes"], size - last);
+    assert!(boundary["first_rejected"].is_null());
 }
 
 #[test]
@@ -181,6 +363,9 @@ fn capture_limits_keep_a_partial_report_and_honor_strict_mode() {
         assert!(result["diagnostics"].is_array());
         let cap = &result["capture"];
         assert_eq!(cap["reason"], "limit");
+        assert_eq!(cap["boundary"]["end"], "limit");
+        assert_eq!(cap["boundary"]["first_rejected"]["exceeded"], "records");
+        assert_eq!(cap["usage"], cap["boundary"]["usage"]);
         assert_eq!(cap["status"], "partial");
         assert!(cap["usage"]["records"].as_u64().unwrap() <= 3);
         assert_eq!(cap["coverage"]["complete"], false);

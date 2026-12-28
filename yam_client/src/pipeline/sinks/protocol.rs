@@ -3,6 +3,7 @@ use std::time::{Duration, Instant};
 use client_utils::{
     http::{DefaultHttpBackend, redact_url_for_debug},
     sink::{ClientControl, SessionOptions},
+    tap::WireTap,
 };
 use cmaf_client::client::{CmafClient, CmafClientConfig};
 use media_core::MediaFrame;
@@ -65,6 +66,17 @@ pub struct ProtocolPushConfig {
 pub fn spawn_protocol_push_sink(
     cfg: ProtocolPushConfig,
     tap: ClientTap,
+    cancel: CancellationToken,
+) -> ClientResult<MediaSinkHandle> {
+    match tap {
+        ClientTap::Noop(tap) => spawn_push_sink(cfg, tap, cancel),
+        ClientTap::Jsonl(tap) => spawn_push_sink(cfg, tap, cancel),
+    }
+}
+
+fn spawn_push_sink<T: WireTap + Clone + Sync>(
+    cfg: ProtocolPushConfig,
+    tap: T,
     cancel: CancellationToken,
 ) -> ClientResult<MediaSinkHandle> {
     validate_timeout("connect_timeout", cfg.global.connect_timeout)?;
@@ -298,20 +310,27 @@ pub fn spawn_protocol_push_sink(
                 })
             }
             Endpoint::Srt(ref target) => {
-                let mut push = srt_client::SrtPushSession::connect(
+                let connect = srt_client::SrtPushSession::connect_with_tap(
                     target.clone(),
                     srt_client::SrtClientConfig {
                         session,
-                        read_idle_timeout: cfg.global.idle_timeout,
+                        connect_timeout: cfg.global.connect_timeout,
+                    read_idle_timeout: cfg.global.idle_timeout,
                         ..Default::default()
                     },
-                )
-                .await?;
+                    tap,
+                );
+                let mut push = tokio::select! {
+                    biased;
+                    _ = cancel.cancelled() => return Err(client_utils::errors::ClientUtilsError::Cancelled.into()),
+                    result = connect => result?,
+                };
                 let mut frames_consumed = 0u64;
                 let mut bytes_sent = 0u64;
                 loop {
                     tokio::select! {
                         _ = cancel.cancelled() => break,
+                        _ = hard_cancel.cancelled() => return Err(client_utils::errors::ClientUtilsError::Cancelled.into()),
                         maybe = frame_rx.recv() => {
                             let Some(frame) = maybe else { break; };
                             bytes_sent += frame.payload_bytes_len() as u64;
@@ -337,20 +356,27 @@ pub fn spawn_protocol_push_sink(
                 })
             }
             Endpoint::Rist(ref target) => {
-                let mut push = rist_client::RistPushSession::connect(
+                let connect = rist_client::RistPushSession::connect_with_tap(
                     target.clone(),
                     rist_client::RistClientConfig {
                         session,
-                        read_idle_timeout: cfg.global.idle_timeout,
+                        connect_timeout: cfg.global.connect_timeout,
+                    read_idle_timeout: cfg.global.idle_timeout,
                         ..Default::default()
                     },
-                )
-                .await?;
+                    tap,
+                );
+                let mut push = tokio::select! {
+                    biased;
+                    _ = cancel.cancelled() => return Err(client_utils::errors::ClientUtilsError::Cancelled.into()),
+                    result = connect => result?,
+                };
                 let mut frames_consumed = 0u64;
                 let mut bytes_sent = 0u64;
                 loop {
                     tokio::select! {
                         _ = cancel.cancelled() => break,
+                        _ = hard_cancel.cancelled() => return Err(client_utils::errors::ClientUtilsError::Cancelled.into()),
                         maybe = frame_rx.recv() => {
                             let Some(frame) = maybe else { break; };
                             bytes_sent += frame.payload_bytes_len() as u64;
@@ -379,6 +405,7 @@ pub fn spawn_protocol_push_sink(
                 let password = target.password.clone().unwrap_or_default();
                 let client_cfg = gb28181_client::Gb28181ClientConfig::from_target(&target, password);
                 let report = gb28181_client::Gb28181DeviceClient::new(client_cfg)
+                    .with_tap(tap)
                     .run(frame_rx, cancel)
                     .await?;
                 Ok(SinkReport {

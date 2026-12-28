@@ -5,7 +5,7 @@
 //! `0b110_bb_fff` (`superframe_marker = 0b110`, `bytes_per_framesize_minus_1 = bb`,
 //! `frames_in_superframe_minus_1 = fff`).
 
-use tokio_util::bytes::{Bytes, BytesMut};
+use bytes::{Bytes, BytesMut};
 use wire_codec::{
     ByteCursor, ByteReader, ByteWriter, InspectReport, StructSchema, WireDecode, WireInspect,
     WireSchema,
@@ -222,9 +222,7 @@ impl WireDecode for Vp9Superframe {
     type Error = Vp9CodecError;
 
     #[inline]
-    fn decode<B: tokio_util::bytes::Buf + Clone>(
-        reader: &mut ByteReader<B>,
-    ) -> Result<Self, Self::Error> {
+    fn decode<B: bytes::Buf + Clone>(reader: &mut ByteReader<B>) -> Result<Self, Self::Error> {
         Self::decode_wire(reader)
     }
 }

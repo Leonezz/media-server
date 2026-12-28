@@ -1,6 +1,6 @@
 use std::ops::Range;
 
-use tokio_util::bytes::Buf;
+use bytes::Buf;
 use wire_codec::{BitCursor, ByteCursor, ByteReader, StructSchema, WireDecode, WireInspect};
 
 use crate::{

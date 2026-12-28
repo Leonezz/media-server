@@ -7,7 +7,6 @@ license.workspace = true
 authors.workspace = true
 
 [dependencies]
-codec-identity = { workspace = true }
 media-events = { workspace = true }
 stream-types = { workspace = true }
 tokio = { workspace = true, features = ["sync"] }

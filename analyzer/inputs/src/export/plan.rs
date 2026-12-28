@@ -2,8 +2,13 @@
 //! recording visits bounded partial blocks and the source headers. Cumulative
 //! counts also pinpoint a first picture or damaged record without a full scan.
 use crate::IvfSession;
+use flv_formats::{
+    file::{self, PreviousTagSize},
+    header::FLVHeader,
+    tag::{FLVTag, flv_tag_header::FLVTagHeader},
+};
 use std::ops::Range;
-use wire_codec::WireEncode;
+use wire_codec::{WireEncode, WireFrame};
 use yams_diagnostics::ResultExt;
 
 use super::{ExportRange, ExportRequest, ExportTracks, mp4};
@@ -25,7 +30,7 @@ struct Totals {
     pictures: usize,
 }
 
-fn damaged(frame: &MediaFrame) -> bool {
+pub(super) fn damaged(frame: &MediaFrame) -> bool {
     frame.is_corrupted || frame.is_error_propagated
 }
 fn picture(frame: &MediaFrame) -> bool {
@@ -58,7 +63,7 @@ pub(crate) struct ExportIndex {
 }
 
 pub(super) fn valid_tag(tag: &[u8], len: usize) -> bool {
-    tag.len() >= 4 && len == 11 + u32::from_be_bytes([0, tag[1], tag[2], tag[3]]) as usize
+    matches!(FLVTag::peek_frame_len(tag), Ok(Some(expected)) if expected == len)
 }
 
 impl ExportIndex {
@@ -78,27 +83,16 @@ impl ExportIndex {
             }
             return;
         }
-        if !matches!(
-            format,
-            crate::formats::FLV
-                | crate::formats::IVF
-                | crate::formats::ADTS
-                | crate::formats::MP3
-                | crate::formats::AC3
-                | crate::formats::EAC3
-                | crate::formats::AVC_ANNEX_B
-                | crate::formats::HEVC_ANNEX_B
-                | crate::formats::AV1_OBU
-        ) {
+        if !super::uses_block_index(format) {
             return;
         }
         let r = &frame.byte_range;
         if r.start > r.end
             || r.end > source.len()
             || (format == crate::formats::FLV
-                && (r.len() < 11
+                && (r.len() < FLVTagHeader::LEN
                     || !source
-                        .slice_bytes(r.start..r.start + 4)
+                        .slice_bytes(r.start..r.start + FLVTagHeader::LEN)
                         .is_ok_and(|b| valid_tag(&b, r.len()))))
         {
             self.invalid.push(frame.id);
@@ -111,8 +105,24 @@ impl ExportIndex {
 
     /// A previously pending record was already included in the byte and
     /// picture counts. Only its damage flag can change at the next boundary.
-    pub(crate) fn reconcile_damage(&mut self, old: &MediaFrame, new: &MediaFrame) {
+    pub(crate) fn reconcile_damage(
+        &mut self,
+        format: InputFormat,
+        old: &MediaFrame,
+        new: &MediaFrame,
+    ) {
         if damaged(old) == damaged(new) {
+            return;
+        }
+        if format == crate::formats::MP4 {
+            if new.kind != FrameKind::Config
+                && let Some(track) = self.mp4.get_mut(&new.track_id)
+            {
+                track.update_damage(new);
+            }
+            return;
+        }
+        if !super::uses_block_index(format) {
             return;
         }
         let adjust = |totals: &mut Totals| {
@@ -255,16 +265,13 @@ pub(super) fn prepare(
                     }
                 }
             }
-            let raw = session.source.slice_bytes(0..9)?;
-            let header = session
-                .container_header_range
-                .as_ref()
-                .filter(|r| {
-                    r.start == 0 && r.end >= 9 && r.end <= session.source.len().saturating_sub(4)
-                })
-                .filter(|r| {
-                    raw.starts_with(b"FLV")
-                        && u32::from_be_bytes(raw[5..9].try_into().unwrap()) as usize == r.end
+            let raw = session.source.slice_bytes(0..FLVHeader::LEN)?;
+            let header = file::preamble(&raw)
+                .ok()
+                .flatten()
+                .filter(|record| {
+                    record.wire_len() <= session.source.len()
+                        && session.container_header_range == Some(0..record.content_len)
                 })
                 .ok_or_else(|| {
                     AnalyzerError::InvalidRange("invalid FLV header or data offset".to_owned())
@@ -279,13 +286,13 @@ pub(super) fn prepare(
                 .collect();
             configs.sort_by_key(|f| f.index);
             config_count = configs.len();
-            total_bytes += header.end + 4 + 4 * (b.tags - a.tags);
+            total_bytes += header.wire_len() + PreviousTagSize::LEN * (b.tags - a.tags);
             for config in &configs {
                 index.validate(config.index, config.index)?;
-                total_bytes += config.byte_range.len() + 4;
+                total_bytes += config.byte_range.len() + PreviousTagSize::LEN;
             }
             Layout::Flv {
-                header: header.end,
+                header: header.content_len,
                 configs: configs.into_iter().map(|f| f.id).collect(),
             }
         }
@@ -333,6 +340,9 @@ pub(super) fn prepare(
                 span: start..stop,
             }
         }
+        // Configuration provenance is inspectable. Do not inject or reorder
+        // any of those units in a physical selection.
+        crate::formats::VVC_ANNEX_B | crate::formats::AV2_OBU => Layout::Raw,
         crate::formats::AV1_OBU => {
             config_count = a.configs;
             total_bytes += a.config_bytes;
@@ -626,6 +636,31 @@ mod tests {
                     }
                 }
             }
+        }
+    }
+
+    #[test]
+    fn delayed_damage_skips_unindexed_transport_records() {
+        let bytes = include_bytes!("../../../decode/tests/field-fragments.ts");
+        let session =
+            crate::Inputs::from_bytes("fields.ts", bytes.as_slice().into(), None).unwrap();
+        assert_eq!(session.format, crate::formats::MPEG_TS);
+        let mut record = session.frames[1].clone();
+        record.is_corrupted = false;
+        record.is_error_propagated = false;
+        for format in [session.format, crate::formats::RTSP] {
+            let mut export = ExportIndex::default();
+            for i in 0..=BLOCK {
+                record.index = i;
+                record.id = FrameId(i as u32);
+                export.push(format, &session.source, &record, None);
+            }
+            let mut late = record.clone();
+            late.is_error_propagated = true;
+            export.reconcile_damage(format, &record, &late);
+            assert_eq!(export.totals.damaged, 0);
+            export.reconcile_damage(format, &late, &record);
+            assert!(export.blocks.is_empty());
         }
     }
 
