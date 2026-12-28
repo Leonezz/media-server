@@ -1,6 +1,8 @@
 //! A single FLAC frame in a caller-established byte range. The checksum
 //! covers the actual encoded frame, including any subframe alignment bits.
-use crate::{FlacError, FrameBoundary, FrameHeader, StreamInfo, Subframe};
+use crate::{
+    FlacError, FrameBoundary, FrameHeader, SampleCode, StreamInfo, Subframe, samples::Recorder,
+};
 use bytes::{Buf, Bytes};
 use std::{fmt, ops::Range};
 use wire_codec::{
@@ -79,6 +81,16 @@ impl WireInspectWith<&StreamInfo> for Frame {
     type Error = FlacError;
     const SCHEMA: &'static StructSchema = &Self::SCHEMA;
     fn decode_wire_with<C: ByteCursor>(c: &mut C, info: &StreamInfo) -> Result<Self, FlacError> {
+        Self::read(c, info, None)
+    }
+}
+
+impl Frame {
+    pub(crate) fn read<C: ByteCursor>(
+        c: &mut C,
+        info: &StreamInfo,
+        mut channels: Option<&mut Vec<Vec<SampleCode>>>,
+    ) -> Result<Self, FlacError> {
         let f = Self::F;
         let start = c.current_byte_offset();
         let len = c.remaining();
@@ -97,9 +109,16 @@ impl WireInspectWith<&StreamInfo> for Frame {
             let crc = c.msb_bits(f.body, c.remaining(), |b| {
                 for channel in 0..assignment.channels() {
                     let width = assignment.channel_bits(channel, precision);
+                    let mut recorder = channels
+                        .as_ref()
+                        .map(|_| Recorder::new(len * 8, header.block_size()));
                     let subframe = b.scope_indexed(f.subframes, channel.into(), |b| {
-                        Subframe::read(b, header.block_size(), width, len * 8)
+                        Subframe::read(b, header.block_size(), width, len * 8, recorder.as_mut())
                     })?;
+                    if let (Some(channels), Some(recorder)) = (&mut channels, recorder) {
+                        debug_assert_eq!(recorder.codes.len(), usize::from(header.block_size()));
+                        channels.push(recorder.codes);
+                    }
                     subframes.push(subframe);
                 }
                 while !b.is_byte_aligned() {

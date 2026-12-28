@@ -358,6 +358,11 @@ impl<'a> BitRead for MsbBitReader<'a> {
         self.remaining_bits() >= count
     }
 
+    #[inline]
+    fn available_bits_up_to(&self, limit: usize) -> usize {
+        self.remaining_bits().min(limit)
+    }
+
     fn read_bytes_vec(&mut self, len: usize) -> WireCodecResult<Vec<u8>> {
         let needed_bits = len.checked_mul(8).ok_or(WireCodecError::LengthOverflow {
             value: len,
@@ -597,6 +602,20 @@ impl<'a> BitRead for RbspBitReader<'a> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn msb_remaining_bits_respect_a_cap_at_unaligned_positions() {
+        let mut reader = MsbBitReader::new(&[0x37, 0x8c, 0xba]);
+        for remaining in (0..=24).rev() {
+            for limit in [0, 1, 7, 8, 13, 24, usize::MAX] {
+                assert_eq!(reader.available_bits_up_to(limit), remaining.min(limit));
+                assert_eq!(reader.position_bits(), 24 - remaining);
+            }
+            if remaining != 0 {
+                reader.read_bit().unwrap();
+            }
+        }
+    }
 
     #[test]
     fn default_read_bytes_vec_rejects_oversized_length_before_allocating() {

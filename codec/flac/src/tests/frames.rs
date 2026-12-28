@@ -5,8 +5,8 @@ mod pcm;
 
 use super::{EXAMPLE, check_coverage};
 use crate::{
-    ChannelAssignment, FlacError, Frame, FrameBoundary, ResidualCoding, ResidualMethod, Samples,
-    StreamInfo,
+    ChannelAssignment, FlacError, Frame, FrameBoundary, IndexedFrame, ResidualCoding,
+    ResidualMethod, SampleField, Samples, StreamInfo,
 };
 use bytes::{Bytes, BytesMut};
 use std::collections::VecDeque;
@@ -41,6 +41,47 @@ const D3_LPC: &[u8] = &[
     0x27, 0xcb, 0x6d, 0x09, 0x08, 0x31, 0x45, 0x2b, 0xdc, 0x28, 0x22, 0x22, 0x80, 0x57, 0xa3,
 ];
 
+fn check_codes(indexed: &IndexedFrame, tree: &SyntaxTree) {
+    let block = usize::from(indexed.frame().header().block_size());
+    let subframes = indexed.frame().subframes();
+    assert!(indexed.channel(subframes.len()).is_none());
+    for (channel, sub) in subframes.iter().enumerate() {
+        let codes = indexed.channel(channel).unwrap();
+        assert_eq!(codes.len(), block);
+        for (i, code) in codes.iter().enumerate() {
+            let (kind, suffix) = match sub.samples() {
+                Samples::Constant(_) => (SampleField::Constant, "samples".to_string()),
+                Samples::Verbatim(_) => (SampleField::Verbatim, format!("sample[{i}].samples")),
+                Samples::Predicted(p) if i < p.warm_up().len() => {
+                    (SampleField::WarmUp, format!("samples.sample[{i}].warm_up"))
+                }
+                Samples::Predicted(p) => {
+                    let partitions = p.residual().partitions();
+                    let n = i / (block / partitions.len());
+                    let coding = partitions[n].coding();
+                    let field = match coding {
+                        ResidualCoding::Raw(0) => "raw_width".into(),
+                        _ => format!("sample[{i}].values"),
+                    };
+                    (
+                        SampleField::Residual(coding),
+                        format!("samples.residual.partitions[{n}].{field}"),
+                    )
+                }
+            };
+            let path = format!("subframes[{channel}].{suffix}");
+            let node = tree.find_by_path(&path).unwrap_or_else(|| panic!("{path}"));
+            assert_eq!(kind, code.field, "{path}");
+            assert_eq!(
+                code.bits,
+                node.span.start.to_wire_bits() as u32..node.span.end.to_wire_bits() as u32,
+                "{path}"
+            );
+            assert_eq!(tree.node_at_bit(node.span.start), BitHit::Node(node.id));
+        }
+    }
+}
+
 fn check_frame(info: &[u8], input: &[u8]) -> (Frame, SyntaxTree) {
     let info = StreamInfo::decode_exact(info).unwrap();
     let raw = Bytes::copy_from_slice(input);
@@ -48,6 +89,12 @@ fn check_frame(info: &[u8], input: &[u8]) -> (Frame, SyntaxTree) {
     let value = report.parsed.unwrap();
     assert_eq!(value, Frame::decode_with_exact(raw.clone(), &info).unwrap());
     check_coverage(&report.tree, raw.len());
+    let indexed = IndexedFrame::decode_with_exact(raw.clone(), &info).unwrap();
+    assert_eq!(indexed.frame(), &value);
+    check_codes(&indexed, &report.tree);
+    let traced = IndexedFrame::inspect_bytes_with(raw.clone(), &info);
+    assert_eq!(traced.parsed.unwrap(), indexed);
+    assert_eq!(traced.tree.nodes, report.tree.nodes);
     let mut output = BytesMut::from(&[0x55][..]);
     value.encode(&mut ByteWriter::new(&mut output)).unwrap();
     assert_eq!(output[0], 0x55);
@@ -60,11 +107,17 @@ fn check_frame(info: &[u8], input: &[u8]) -> (Frame, SyntaxTree) {
             buf.push_front(byte);
         }
         buf.extend(&raw[split..]);
+        assert_eq!(
+            IndexedFrame::decode_with_exact(buf.clone(), &info).unwrap(),
+            indexed
+        );
         assert_eq!(Frame::decode_with_exact(buf, &info).unwrap(), value);
     }
     for len in 0..raw.len() {
         let mut reader = ByteReader::new(raw.slice(..len));
         let plain = Frame::decode_with(&mut reader, &info).unwrap_err();
+        let error = IndexedFrame::decode_with_exact(raw.slice(..len), &info).unwrap_err();
+        assert_eq!(error.to_string(), plain.to_string(), "cut {len}");
         let (partial, rest) = Frame::inspect_prefix_with(raw.slice(..len), &info);
         assert_eq!(reader.into_inner(), rest, "cut {len}");
         assert!(
@@ -84,6 +137,7 @@ fn check_frame(info: &[u8], input: &[u8]) -> (Frame, SyntaxTree) {
     }
     let extra = Bytes::from([input, &[0, 1]].concat());
     for result in [
+        IndexedFrame::decode_with_exact(extra.clone(), &info).map(|x| x.into_parts().0),
         Frame::decode_with_exact(extra.clone(), &info),
         Frame::inspect_bytes_with(extra, &info).parsed,
     ] {
@@ -146,6 +200,9 @@ fn fixed_side_right_and_short_tail_have_contiguous_sample_ranges() {
     assert_eq!(first.coding, BitCoding::SignedRice(11));
     assert_eq!(first.span.start, BitPos::new(11, 3));
     assert_eq!(first.span.end, BitPos::new(13, 2));
+    let info = StreamInfo::decode_exact(D2_INFO).unwrap();
+    let indexed = IndexedFrame::decode_with_exact(D2_FIXED, &info).unwrap();
+    assert_eq!(indexed.channel(0).unwrap()[1].bits, 91..106);
     assert_eq!(tree.node_at_bit(BitPos::new(12, 0)), BitHit::Node(first.id));
     let (tail, _) = check_frame(D2_INFO, D2_LAST);
     assert_eq!(tail.sample_range(FrameBoundary::Last).unwrap(), 16..19);
@@ -402,6 +459,20 @@ fn folding_partitions_preserves_all_channels_without_nested_allocations() {
     }
     let selection = TableSelection::containing_byte(raw.len() - 3, 8);
     let options = InspectOptions::default().with_table_selection(selection);
+    let indexed = IndexedFrame::decode_with_exact(raw.clone(), &info).unwrap();
+    let report = IndexedFrame::inspect_bytes_with_options(raw.clone(), &info, options.clone());
+    assert_eq!(report.parsed.unwrap(), indexed);
+    let last = &indexed.channel(7).unwrap()[16383];
+    assert_eq!(last.field, SampleField::Residual(ResidualCoding::Rice(0)));
+    assert_eq!(last.bits.len(), 1);
+    let mut corrupt = raw.to_vec();
+    *corrupt.last_mut().unwrap() ^= 1;
+    let failure = IndexedFrame::inspect_bytes_with(Bytes::from(corrupt), &info);
+    assert!(matches!(failure.parsed, Err(FlacError::FrameCrc { .. })));
+    assert_eq!(
+        failure.tree.find_by_path("crc16").unwrap().status,
+        NodeStatus::Invalid
+    );
     let selected = Frame::inspect_bytes_with_options(raw, &info, options);
     assert_eq!(selected.parsed.unwrap(), frame);
     assert!(

@@ -1,6 +1,9 @@
 //! RFC 9639 §9.2.7. Partitions share one flat residual vector. Escape
 //! width zero represents a run of zeroes with no sample bits on the wire.
-use crate::{FlacError, ResidualMethod};
+use crate::{
+    FlacError, ResidualMethod, SampleField,
+    samples::{Recorder, capture},
+};
 use wire_codec::{BitCursor, WireSchema};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, WireSchema)]
@@ -25,7 +28,12 @@ impl Partition {
             None => ResidualCoding::Rice(self.parameter),
         }
     }
-    fn read(b: &mut impl BitCursor, method: ResidualMethod) -> Result<Self, FlacError> {
+    fn read(
+        b: &mut impl BitCursor,
+        method: ResidualMethod,
+        count: u16,
+        recorder: Option<&mut Recorder>,
+    ) -> Result<Self, FlacError> {
         let width = match method {
             ResidualMethod::Rice4 => 4,
             ResidualMethod::Rice5 => 5,
@@ -33,7 +41,15 @@ impl Partition {
         let parameter = b.u8_bits(Self::F.parameter, width)?;
         let escape = (1 << width) - 1;
         let raw_width = (parameter == escape)
-            .then(|| b.u8_bits(Self::F.raw_width, 5))
+            .then(|| {
+                capture(
+                    b,
+                    recorder,
+                    count,
+                    |b| b.u8_bits(Self::F.raw_width, 5),
+                    |width| (*width == 0).then_some(SampleField::Residual(ResidualCoding::Raw(0))),
+                )
+            })
             .transpose()?;
         Ok(Self {
             parameter,
@@ -65,7 +81,12 @@ impl Residual {
     pub fn values(&self) -> &[i32] {
         &self.values
     }
-    pub(crate) fn read(b: &mut impl BitCursor, block: u16, order: u8) -> Result<Self, FlacError> {
+    pub(crate) fn read(
+        b: &mut impl BitCursor,
+        block: u16,
+        order: u8,
+        recorder: Option<&mut Recorder>,
+    ) -> Result<Self, FlacError> {
         let f = Self::F;
         let method = b.try_map_bits(f.method, 2, |v| ResidualMethod::try_from(v as u8))?;
         let count = b.try_map_bits(f.partition_order, 4, |exponent| {
@@ -84,36 +105,48 @@ impl Residual {
         let size = block / count;
         let mut columns = (
             Vec::with_capacity(usize::from(count)),
-            Vec::with_capacity(usize::from(block - u16::from(order))),
+            (
+                Vec::with_capacity(usize::from(block - u16::from(order))),
+                recorder,
+            ),
         );
         b.table_rows(
             f.partitions,
             0..u32::from(count),
             &mut columns,
-            |b, index, (partitions, values)| {
+            |b, index, (partitions, samples)| {
                 let part = index as u16;
                 let start = (part * size).max(u16::from(order));
                 let end = (part + 1) * size;
-                let partition = Partition::read(b, method)?;
+                let partition = Partition::read(b, method, end - start, samples.1.as_deref_mut())?;
                 let coding = partition.coding();
                 if coding == ResidualCoding::Raw(0) {
-                    values.extend(std::iter::repeat_n(0, usize::from(end - start)));
+                    samples
+                        .0
+                        .extend(std::iter::repeat_n(0, usize::from(end - start)));
                 } else {
-                    b.extend_table(
+                    b.table_rows(
                         f.sample,
                         u32::from(start)..u32::from(end),
-                        values,
-                        |b, _| {
-                            let value = match coding {
-                                ResidualCoding::Raw(width) => {
-                                    b.signed_bits(f.values, width.into())? as i32
-                                }
-                                ResidualCoding::Rice(k) => b.signed_rice(f.values, k)?,
-                            };
+                        samples,
+                        |b, _, (values, recorder)| {
+                            let value = capture(
+                                b,
+                                recorder.as_deref_mut(),
+                                1,
+                                |b| match coding {
+                                    ResidualCoding::Raw(width) => {
+                                        Ok(b.signed_bits(f.values, width.into())? as i32)
+                                    }
+                                    ResidualCoding::Rice(k) => b.signed_rice(f.values, k),
+                                },
+                                |_| Some(SampleField::Residual(coding)),
+                            )?;
                             if value == i32::MIN {
                                 return Err(b.field_error(f.values, FlacError::ResidualLimit));
                             }
-                            Ok(value)
+                            values.push(value);
+                            Ok(())
                         },
                     )?;
                 }
@@ -121,7 +154,7 @@ impl Residual {
                 Ok::<_, FlacError>(())
             },
         )?;
-        let (partitions, values) = columns;
+        let (partitions, (values, _)) = columns;
         Ok(Self {
             method,
             partitions,
