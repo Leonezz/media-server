@@ -15,6 +15,9 @@ use sha2::{Digest, Sha256};
 use tokio_util::bytes::Bytes;
 use wire_codec::WireEncode;
 
+#[path = "elementary/av2_chroma.rs"]
+mod av2_chroma;
+
 #[allow(dead_code)]
 #[path = "../../inputs/tests/mpegts/vvc_fixture.rs"]
 mod vvc_fixture;

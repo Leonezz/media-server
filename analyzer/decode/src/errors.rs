@@ -50,7 +50,7 @@ pub(crate) enum VideoIssue {
     #[error("{}", av1_failure(.0).1)]
     Av1,
     #[context(from = codec_av2::decode::DecodeError)]
-    #[error("Could not reconstruct AV2 picture")]
+    #[error("{}", av2_failure(.0).1)]
     Av2,
     #[context(from = codec_vvc::decode::DecodeError)]
     #[error("Could not reconstruct VVC picture")]
@@ -192,7 +192,7 @@ impl Diagnostic for VideoIssue {
             Self::Missing(_) => reason!("video.missing_dependency"),
             Self::VpConfig(_) => reason!("vp.config"),
             Self::Av1(source) => reason!(av1_failure(source).0),
-            Self::Av2(_) => reason!("av2.decoder"),
+            Self::Av2(source) => reason!(av2_failure(source).0),
             Self::Vvc(_) => reason!("vvc.decoder"),
             Self::VvcHash(_) => reason!("vvc.hash_invalid"),
             Self::Vp9(source) => reason!(vp9_failure(source).0),
@@ -264,6 +264,17 @@ fn av1_failure(source: &ContextError) -> (&'static str, &'static str) {
             ("video.cancelled", "Video seek cancelled")
         }
         _ => ("av1.decoder", "Invalid AV1 picture data"),
+    }
+}
+
+fn av2_failure(source: &ContextError) -> (&'static str, &'static str) {
+    use codec_av2::decode::DecodeError;
+    match find_source::<DecodeError>(source) {
+        Some(DecodeError::RawHashMismatch) => (
+            "picture_hash.mismatch",
+            "AV2 reconstruction does not match the raw picture MD5",
+        ),
+        _ => ("av2.decoder", "Could not reconstruct AV2 picture"),
     }
 }
 

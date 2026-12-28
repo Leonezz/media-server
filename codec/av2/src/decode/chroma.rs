@@ -39,17 +39,31 @@ pub(super) struct RawHashes<'a> {
 /// Only layouts supported by the bridge cache keep shadow reference
 /// pictures. Other layouts retain the verified digests for show-existing.
 pub(super) fn keeps_reference_pixels(seq: &Av2SequenceHeader) -> bool {
-    matches!(
-        seq.prefix.chroma_format_idc,
-        Av2ChromaFormat::Monochrome | Av2ChromaFormat::Yuv420
-    )
+    !requires_raw_hash(seq.prefix.chroma_format_idc)
+}
+
+fn requires_raw_hash(format: Av2ChromaFormat) -> bool {
+    match format {
+        Av2ChromaFormat::Monochrome | Av2ChromaFormat::Yuv420 => false,
+        Av2ChromaFormat::Yuv422 | Av2ChromaFormat::Yuv444 => true,
+    }
+}
+
+#[cfg(feature = "decode")]
+impl super::Picture {
+    /// Whether the backend needs proof of the reconstructed samples.
+    /// Replaying a producer directly skips the show-existing instruction.
+    /// In that case also check its active raw hashes before applying grain.
+    pub fn requires_raw_hash(&self) -> bool {
+        requires_raw_hash(self.chroma_format())
+    }
 }
 
 /// The assembler has already applied layer selection, cancellation and
 /// replacement. Only one-picture declarations can vouch for this producer.
 /// A show-existing instruction can add a check on the selected producer.
 pub(super) fn required(frame: &Av2CodedFrame) -> Result<Option<RawHashes<'_>>, DecodeError> {
-    if keeps_reference_pixels(frame.config().syntax()) {
+    if !requires_raw_hash(frame.config().syntax().prefix.chroma_format_idc) {
         return Ok(None);
     }
     if frame.info().bridge_frame_ref_idx.is_some() {
@@ -100,16 +114,8 @@ pub(super) fn required(frame: &Av2CodedFrame) -> Result<Option<RawHashes<'_>>, D
 #[cfg(feature = "decode")]
 impl RawHashes<'_> {
     pub(super) fn verify(&self, actual: &super::hash::FrameHashes) -> Result<(), DecodeError> {
-        use super::hash::HashCheck;
         for expected in [self.frame, self.planes].into_iter().flatten() {
-            match actual.verify(expected) {
-                HashCheck::Frame { matches: true }
-                | HashCheck::Planes {
-                    y: true,
-                    chroma: Some([true, true]),
-                } => {}
-                _ => return Err(DecodeError::RawHashMismatch),
-            }
+            actual.verify_required_raw(expected)?;
         }
         Ok(())
     }

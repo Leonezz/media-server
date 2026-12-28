@@ -306,6 +306,7 @@ fn av2_hash<'a>(
     picture: &av2::Picture,
     record: FrameId,
     declarations: impl Iterator<Item = &'a Av2DecodedFrameHash>,
+    require_raw: bool,
     result: &mut Option<PictureHashCheck>,
     stop: &mut dyn FnMut() -> bool,
 ) -> Result<(), VideoIssue> {
@@ -315,7 +316,8 @@ fn av2_hash<'a>(
         if stop() {
             return Err(VideoIssue::Cancelled);
         }
-        if let Av2HashType::Reserved(_) = expected.hash_type {
+        let required = require_raw && !expected.has_grain;
+        if !required && let Av2HashType::Reserved(_) = expected.hash_type {
             retain_verdict(
                 result,
                 PictureHashCheck::Unsupported {
@@ -329,7 +331,14 @@ fn av2_hash<'a>(
             None => hashes.insert(picture.frame_hashes(stop)?.ok_or(VideoIssue::Cancelled)?),
         };
         let method = PictureHashMethod::Md5;
-        let check = match actual.verify(expected) {
+        let comparison = if required {
+            actual
+                .verify_required_raw(expected)
+                .map_err(|error| VideoIssue::from(error).in_record(record))?
+        } else {
+            actual.verify(expected)
+        };
+        let check = match comparison {
             HashCheck::Frame { matches } => PictureHashCheck::Frame { method, matches },
             HashCheck::Planes { y, chroma } => PictureHashCheck::Compared { method, y, chroma },
             HashCheck::Unsupported { hash_type } => PictureHashCheck::Unsupported { hash_type },
@@ -600,6 +609,48 @@ struct PendingAv2 {
     next: usize,
 }
 
+#[derive(Clone, Copy)]
+enum Av2Render<'a> {
+    Reconstruction,
+    Display,
+    Redisplay(&'a FrameAssembly),
+}
+
+impl<'a> Av2Render<'a> {
+    fn resolve(s: &'a AnalysisSession, target: PictureTarget) -> Result<Self, VideoIssue> {
+        let Some(event) = target.event else {
+            return Ok(Self::Reconstruction);
+        };
+        let graph = s.presentation();
+        // An implicit output released by an SEF still uses its own producer's
+        // grain and metadata. Only the explicit occurrence uses the SEF.
+        if !graph.is_explicit_redisplay(event) {
+            return Ok(Self::Display);
+        }
+        let action = target
+            .trigger
+            .and_then(|id| graph.action(id))
+            .ok_or("Missing AV2 show-existing action")?;
+        let unit = action
+            .units
+            .first()
+            .ok_or("Missing AV2 show-existing input")?;
+        let frame = assemblies(s)
+            .and_then(|index| {
+                index
+                    .for_record(action.record)
+                    .find(|frame| frame.coded.contains(&(unit.0 as usize)))
+            })
+            .ok_or("Missing AV2 show-existing syntax")?;
+        // Direct replay stops at the producer, so the decoder never sees
+        // this instruction. Check its admission and active declarations too.
+        if !frame.reconstruction_supported {
+            return Err("Unsupported AV2 show-existing instruction or raw hash declaration".into());
+        }
+        Ok(Self::Redisplay(frame))
+    }
+}
+
 impl Av2 {
     fn assemble(
         &mut self,
@@ -707,7 +758,7 @@ impl Av2 {
     fn push(
         &mut self,
         input: Record<'_>,
-        selected: Option<PictureTarget>,
+        selected: Option<Av2Render<'_>>,
         verify: bool,
         stop: &mut dyn FnMut() -> bool,
     ) -> Result<Option<Image>, VideoIssue> {
@@ -744,29 +795,10 @@ impl Av2 {
             return Ok(None);
         };
         let pic = pic.ok_or("An AV2 show-existing action has no new reconstruction")?;
-        // An explicit show-existing instruction can change or disable grain.
-        // An implicit output released by that same instruction still uses its
-        // own producer's model. Reference storage always stays ungrained.
-        let graph = input.session.presentation();
-        let output = if selected
-            .event
-            .is_some_and(|id| graph.is_explicit_redisplay(id))
-        {
-            let action = selected
-                .trigger
-                .and_then(|id| graph.action(id))
-                .ok_or("Missing AV2 show-existing action")?;
-            let unit = action
-                .units
-                .first()
-                .ok_or("Missing AV2 show-existing input")?;
-            input
-                .index
-                .for_record(action.record)
-                .find(|frame| frame.coded.contains(&(unit.0 as usize)))
-                .ok_or("Missing AV2 show-existing syntax")?
-        } else {
-            input.assembly
+        let (output, display, require_raw) = match selected {
+            Av2Render::Reconstruction => (input.assembly, false, false),
+            Av2Render::Display => (input.assembly, true, false),
+            Av2Render::Redisplay(frame) => (frame, true, pic.requires_raw_hash()),
         };
         let FrameSyntax::Av2 {
             color, film_grain, ..
@@ -774,14 +806,17 @@ impl Av2 {
         else {
             return Err("Expected an AV2 temporal unit".into());
         };
-        let declarations = verify
+        // Thumbnails omit optional inspection, never required raw checks.
+        let declarations = (verify || require_raw)
             .then(|| {
                 input
                     .index
                     .av2_metadata(SubUnitId(output.coded.start as u32))
             })
             .flatten()
-            .map_or(&[][..], |metadata| &metadata.hashes);
+            .map_or(&[][..], |metadata| &metadata.hashes)
+            .iter()
+            .filter(|h| verify || !h.has_grain);
         let mut hash = None;
         let layout = match pic.chroma_format() {
             codec_av2::seq::Av2ChromaFormat::Monochrome => PlaneLayout::Monochrome,
@@ -789,10 +824,9 @@ impl Av2 {
             codec_av2::seq::Av2ChromaFormat::Yuv422 => PlaneLayout::Yuv422,
             codec_av2::seq::Av2ChromaFormat::Yuv444 => PlaneLayout::Yuv444,
         };
-        let display = selected.event.is_some();
         let need_display = display
             || declarations
-                .iter()
+                .clone()
                 .any(|h| h.has_grain && h.hash_type == Av2HashType::Md5);
         // A picture request returns the reconstruction even if its declaration
         // covers the grained output. Save it before consuming the picture.
@@ -807,7 +841,8 @@ impl Av2 {
             av2_hash(
                 &pic,
                 output.record,
-                declarations.iter().filter(|h| !h.has_grain),
+                declarations.clone().filter(|h| !h.has_grain),
+                require_raw,
                 &mut hash,
                 stop,
             )?;
@@ -826,7 +861,8 @@ impl Av2 {
         av2_hash(
             &pic,
             output.record,
-            declarations.iter().filter(|h| !split || h.has_grain),
+            declarations.filter(|h| !split || h.has_grain),
+            require_raw,
             &mut hash,
             stop,
         )?;
@@ -836,7 +872,7 @@ impl Av2 {
         };
         Ok(Some(Image {
             planes,
-            hash,
+            hash: if verify { hash } else { None },
             blocks: None,
             color: ColorConversion::new(
                 color.map(analyzer_inputs::av2_signal).unwrap_or_default(),
@@ -912,6 +948,8 @@ fn av2_replay(
     cancelled: &mut dyn FnMut() -> bool,
     blocked: &mut Option<FrameId>,
 ) -> Result<DecodedVideoFrame, FrameError> {
+    let render = Av2Render::resolve(s, selection.target)
+        .map_err(|error| error.at(selection.record.id, "av2.show_existing"))?;
     replay(
         s,
         selection,
@@ -921,7 +959,7 @@ fn av2_replay(
         |decoder, input, chosen, stop| {
             decoder.push(
                 input,
-                chosen,
+                chosen.map(|_| render),
                 !matches!(selection.purpose, DecodePurpose::Thumbnail),
                 stop,
             )
@@ -988,11 +1026,12 @@ impl PictureDecoder for Av2Decoder {
     }
 
     fn supports_thumbnail(&self, s: &AnalysisSession, id: FrameId) -> bool {
+        let supported = |selection: Selection<'_>| {
+            selection.supports_thumbnail(s) && Av2Render::resolve(s, selection.target).is_ok()
+        };
         s.frame(id).is_some_and(|f| {
-            Selection::new(s, f, DecodePurpose::Thumbnail).is_ok_and(|c| {
-                c.supports_thumbnail(s)
-                    && opacity(s, c).is_ok_and(|a| a.is_none_or(|a| a.supports_thumbnail(s)))
-            })
+            Selection::new(s, f, DecodePurpose::Thumbnail)
+                .is_ok_and(|c| supported(c) && opacity(s, c).is_ok_and(|a| a.is_none_or(supported)))
         })
     }
 

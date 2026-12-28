@@ -68,6 +68,28 @@ impl FrameHashes {
         }
     }
 
+    /// Require one ungrained declaration to prove all three colour planes.
+    /// Use for every active raw hash on a show-existing instruction when
+    /// [`Picture::requires_raw_hash`] is true and the producer is replayed
+    /// independently. The instruction must first pass [`super::check_unit`].
+    pub fn verify_required_raw(
+        &self,
+        expected: &Av2DecodedFrameHash,
+    ) -> Result<HashCheck, DecodeError> {
+        if expected.has_grain || !matches!(self.digests, Digests::Color { .. }) {
+            return Err(DecodeError::RawHashMismatch);
+        }
+        let check = self.verify(expected);
+        match check {
+            HashCheck::Frame { matches: true }
+            | HashCheck::Planes {
+                y: true,
+                chroma: Some([true, true]),
+            } => Ok(check),
+            _ => Err(DecodeError::RawHashMismatch),
+        }
+    }
+
     /// Compare without visiting the picture again. The monochrome flag
     /// selects the number of entries only for per-plane declarations.
     pub fn verify(&self, expected: &Av2DecodedFrameHash) -> HashCheck {
