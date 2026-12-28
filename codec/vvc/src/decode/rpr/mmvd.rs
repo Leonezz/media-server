@@ -1,4 +1,4 @@
-//! H.266 V4 §§6.4.4, 8.3.3 and 8.5.2.2–7. The public prediction walker
+//! H.266 V4 §§6.4.4, 8.3.3 and 8.5.2.2–7 and 8.5.2.9–10. The public prediction walker
 //! lacks both the WPP upper-right boundary and long-term ILRP marking.
 //! Derive the actual motion before updating the motion field, HMVP and DBF.
 use super::{DecodeError, Result, Sampler, VvcReferenceTarget, VvcSliceReferences};
@@ -12,8 +12,9 @@ use oxideav_h266::{
     coding_tree::TreeType,
     ctu::CtuWalker,
     inter::{
-        MotionVector, MvField, NonMergeInterData, SpatialMergeCandidate, build_merge_cand_list,
-        build_merge_cand_list_b, derive_mmvd_offset, derive_spatial_merge_candidates,
+        MotionField, MotionVector, MvField, NonMergeInterData, SpatialMergeCandidate,
+        build_merge_cand_list, build_merge_cand_list_b, derive_mmvd_offset,
+        derive_spatial_merge_candidates,
     },
     leaf_cu::{CuPredMode, InterPredDir, LeafCuInfo},
     slice_header::SliceType,
@@ -85,7 +86,7 @@ impl Sampler<'_> {
     }
 
     // §6.4.4. Only B0 can lie beyond this WPP column for a translational
-    // merge. Its position (xCb + cbWidth, yCb - 1) reaches an already
+    // CU. Its position (xCb + cbWidth, yCb - 1) reaches an already
     // decoded neighbour exactly at the CTU's top-right corner.
     pub(in crate::decode) fn wavefront_input<R: Copy>(
         &self,
@@ -104,7 +105,8 @@ impl Sampler<'_> {
             return Ok(None);
         }
         if !info.inter.general_merge_flag {
-            return Err(DecodeError::Unsupported("WPP above-right AMVP"));
+            check_wavefront_amvp(walker.motion_field(), info, refs)?;
+            return Ok(None);
         }
         let merge = &info.inter.merge_data;
         if info.tree != TreeType::SingleTree
@@ -145,6 +147,53 @@ impl Sampler<'_> {
         field.ref_idx_l1 = -1;
         project(walker, info, refs, field, "WPP merge precision")
     }
+}
+
+// §§8.5.2.9–10. In a P slice, B0, B1, B2 are searched in order
+// for the same reference picture (590). Repeated RPL entries can
+// have different indices for that picture. Preserve the *whole*
+// spatial input so temporal suppression and HMVP truncation (steps 3–5)
+// stay identical for either mvp_l0_flag.
+fn check_wavefront_amvp<R: Copy>(
+    motion: &MotionField,
+    info: &LeafCuInfo,
+    refs: &VvcSliceReferences<R>,
+) -> Result<()> {
+    let mode = &info.inter.non_merge;
+    if info.tree != TreeType::SingleTree
+        || mode.pred_dir != InterPredDir::PredL0
+        || mode.inter_affine_flag
+    {
+        return Err(DecodeError::Unsupported("WPP above-right AMVP"));
+    }
+    let poc = |idx| {
+        active(refs, 0, idx)
+            .and_then(|r| r.source.poc())
+            .ok_or(DecodeError::MissingReference)
+    };
+    let target = poc(mode.ref_idx_l0)?;
+    let x = info.x0 as i32;
+    let right = x + info.cb_width as i32;
+    let y = info.y0 as i32 - 1;
+    let at = |x| -> Result<Option<MotionVector>> {
+        let n = motion.get_at_luma(x, y);
+        if !n.available || !n.mode_inter {
+            return Ok(None);
+        }
+        if !n.pred_flag_l0 || n.pred_flag_l1 {
+            return Err(DecodeError::InconsistentPicture);
+        }
+        Ok((poc(n.ref_idx_l0)? == target).then_some(n.mv_l0))
+    };
+    let Some(b0) = at(right)? else { return Ok(()) };
+    let surviving = match at(right - 1)? {
+        Some(b1) => Some(b1),
+        None => at(x - 1)?,
+    };
+    if surviving != Some(b0) {
+        return Err(DecodeError::Unsupported("WPP above-right AMVP"));
+    }
+    Ok(())
 }
 
 // Equation (481) orders the spatial candidates B1, A1, B0, A0, B2.
@@ -321,8 +370,88 @@ mod tests {
     use super::*;
 
     #[test]
+    fn wavefront_amvp_matches_pictures_and_preserves_history_slots() {
+        use crate::output::VvcReferenceSource;
+        use oxideav_h266::{amvp::build_mvp_cand_list, inter::HmvpTable};
+        let reference = |poc| VvcReferenceBinding {
+            target: VvcReferenceTarget::ShortTerm(poc),
+            source: VvcReferenceSource::Picture { id: poc, poc },
+            active: true,
+            scale: None,
+        };
+        let refs = VvcSliceReferences {
+            lists: [vec![reference(4), reference(5), reference(4)], vec![]],
+            collocated: None,
+        };
+        let mut info = LeafCuInfo {
+            x0: 48,
+            y0: 64,
+            cb_width: 16,
+            cb_height: 8,
+            tree: TreeType::SingleTree,
+            pred_mode: CuPredMode::Inter,
+            ..Default::default()
+        };
+        info.inter.non_merge.pred_dir = InterPredDir::PredL0;
+        info.inter.non_merge.ref_idx_l0 = 0;
+        info.inter.non_merge.mvp_l0_flag = 1;
+        let mv = |x| MotionVector { x, y: 0 };
+        let source = |i, v| MvField {
+            available: true,
+            mode_inter: true,
+            pred_flag_l0: true,
+            ref_idx_l0: i,
+            mv_l0: mv(v),
+            ..MvField::UNAVAILABLE
+        };
+        let mut history = HmvpTable::new();
+        // Only the first four HMVP entries participate. The fifth
+        // would match the target, but cannot fill a vacant slot.
+        for (i, v) in [(1, 4), (2, 12), (1, 16), (1, 20), (0, 28)] {
+            history.update_with(source(i, v));
+        }
+        let poc = |idx| active(&refs, 0, idx)?.source.poc();
+        let ctx = AmvpRefContext {
+            list: RefList::L0,
+            current_ref_poc: 4,
+            poc_of_l0_ref: &poc,
+            poc_of_l1_ref: &|_| None,
+        };
+        let list = |field: &MotionField| {
+            let [a, b] = derive_spatial_mvp_candidates(48, 64, 16, 8, field, &ctx);
+            assert!(!a.available);
+            let rest = derive_hmvp_mvp_candidates(
+                &history,
+                &ctx,
+                AmvrShift::for_inter(false, 0),
+                2 - usize::from(b.available),
+            );
+            build_mvp_cand_list([a, b], None, &rest)
+        };
+        let mut field = MotionField::new(96, 96);
+        for (b0, b1, b2, unchanged, expected) in [
+            (2, 0, 1, true, [mv(24), mv(12)]), // B0 and B1 alias the same POC
+            (2, 1, 0, true, [mv(24), mv(12)]), // B1 excluded, B2 matches
+            (2, 1, 1, false, [mv(12), mv(0)]), // Same motion, other POC
+            (1, 1, 1, true, [mv(12), mv(0)]),  // B0 never enters the list
+        ] {
+            field.clear_region();
+            for (x, index) in [(64, b0), (60, b1), (44, b2)] {
+                field.write_block(x, 60, 4, 4, source(index, 24));
+            }
+            let raw = list(&field);
+            assert_eq!(
+                check_wavefront_amvp(&field, &info, &refs).is_ok(),
+                unchanged
+            );
+            field.set_region(0, 0, 96, 96, 64);
+            assert_eq!(list(&field), expected);
+            assert_eq!(raw == expected, unchanged);
+        }
+    }
+
+    #[test]
     fn wavefront_preserves_the_prefix_and_checks_whether_b2_would_reappear() {
-        use oxideav_h266::inter::MotionField;
         let mut motion = MotionField::new(96, 96);
         let points = [(60, 60), (44, 76), (64, 60), (44, 80), (44, 60)]; // B1, A1, B0, A0, B2
         for (i, (x, y)) in points.into_iter().enumerate() {

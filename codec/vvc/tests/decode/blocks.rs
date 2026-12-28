@@ -1035,9 +1035,18 @@ fn check_rows(stream: &[u8], offsets: &[u32], trace: &str, pixels: [&str; 3]) ->
     let mut support = super::DecodeSupport::default();
     let mut tiny = Decoder::with_block_maps(1);
     for (i, (au, pic)) in frames.iter().zip(&pictures).enumerate() {
-        support
-            .advance(au, &order.observe(au, ()).unwrap())
-            .unwrap();
+        let batch = order.observe(au, ()).unwrap();
+        support.advance(au, &batch).unwrap();
+        if stream == WPP_AMVP && i == 2 {
+            // VTM keeps two active slots for the same scaled picture.
+            assert!(
+                batch.references[0].lists[0]
+                    .iter()
+                    .filter(|r| r.active)
+                    .map(|r| r.source.poc())
+                    .eq([Some(1), Some(0), Some(0)])
+            );
+        }
         assert_eq!(native_sha256(pic), pixels[i]);
         if i == 0 || stream != WPP_TILES {
             assert!(pic.hash_checks().eq([HashCheck::Compared {
@@ -1154,6 +1163,7 @@ fn each_tile_starts_new_contexts_and_has_one_subset_per_row() {
 // TMVPMode=2 uses POC 1 as the unscaled ColPic for POC 2 only.
 const WPP_MMVD: &[u8] = include_bytes!("../vtm-rpr-wpp-mmvd.vvc");
 const WPP_MERGE: &[u8] = include_bytes!("../vtm-rpr-wpp-merge.vvc");
+const WPP_AMVP: &[u8] = include_bytes!("../vtm-rpr-wpp-amvp.vvc");
 const WPP_PREFIX: &[u8] = include_bytes!("../vtm-rpr-wpp-tmvp-prefix.vvc");
 
 #[test]
@@ -1195,6 +1205,17 @@ fn wide_wpp_restores_first_ctu_contexts_and_excludes_above_right_motion() {
             0,
         ),
         (
+            WPP_AMVP,
+            "c8a78dd44519231702e3fab49fc44c00ea3230438c68091e2a80658611f922b6",
+            [
+                IDR,
+                FIRST,
+                "b5f0d10947dc7eb8799bbc3155c064baa020fda8429b6bcff1f78da64b4aa839",
+            ],
+            96,
+            -32,
+        ),
+        (
             WPP_PREFIX,
             "fcd9b8f9f02ff2e7e719a0d2e91245db0c33718f6e3d72cdef46479db6c37669",
             [
@@ -1213,6 +1234,14 @@ fn wide_wpp_restores_first_ctu_contexts_and_excludes_above_right_motion() {
         assert_motion(p, (0, 64), 0, 0, [0, current]);
         let syntax = p.block_map().unwrap().at(0, 64).unwrap();
         assert!(syntax.merge);
+        if stream == WPP_AMVP {
+            let second = &pictures[2];
+            for x in [63, 64] {
+                assert_motion(second, (x, 63), 1, 0, [0, 128]);
+            }
+            assert_motion(second, (0, 64), 1, 0, [0, -64]);
+            assert!(!second.block_map().unwrap().at(0, 64).unwrap().merge);
+        }
         if stream == WPP_PREFIX {
             // POC 2 chooses A1 before B0 and the temporal candidate.
             assert_motion(&pictures[2], (48, 64), 1, 0, [0, -32]);
@@ -1227,6 +1256,11 @@ fn unverified_wavefront_prediction_never_commits_to_the_dpb() {
             &include_bytes!("../vtm-rpr-wpp-intra.vvc")[..],
             1,
             "WPP above-right intra samples",
+        ),
+        (
+            &include_bytes!("../vtm-rpr-wpp-amvp-diff.vvc")[..],
+            2,
+            "WPP above-right AMVP",
         ),
         (
             &include_bytes!("../vtm-rpr-wpp-tmvp-col.vvc")[..],
