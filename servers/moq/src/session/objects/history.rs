@@ -1,5 +1,8 @@
 //! One independent upstream FETCH, shared by historical requests and fills.
 //! Its response and data streams can finish in either order (§3.2).
+mod coverage;
+pub(super) use coverage::{Coverage, Extent};
+
 use std::time::{Duration, Instant};
 
 use moq_adapter::egress::SubscriptionRange;
@@ -15,7 +18,9 @@ use moq_formats::{
 };
 use tokio_util::bytes::Bytes;
 
-use super::cache::{Cache, MAX_BYTES, MAX_ITEMS as MAX_RECORDS, MalformedTrack, append_missing};
+use super::cache::{
+    Cache, MAX_BYTES, MAX_ITEMS as MAX_RECORDS, MalformedTrack, append_missing, missing_ends,
+};
 
 type Entry = (FetchObjectRecord, Bytes);
 type Progress = Result<Option<FetchResult>, RequestErrorCode>;
@@ -60,13 +65,50 @@ pub(super) struct FetchResult {
     expiry: Option<Expiry>,
 }
 
-struct Expiry {
-    start: Location,
-    end: Location,
-    order: GroupOrder,
-    duration: Duration,
-    received_at: Vec<Instant>,
-    finished_at: Option<Instant>,
+enum Expiry {
+    Origin {
+        start: Location,
+        end: Location,
+        order: GroupOrder,
+        duration: Duration,
+        received_at: Vec<Instant>,
+        finished_at: Option<Instant>,
+    },
+    Merged {
+        end: Location,
+        deadlines: Vec<Option<Instant>>,
+        fin: Option<Instant>,
+    },
+}
+
+impl Expiry {
+    fn end(&self) -> Location {
+        match self {
+            Self::Origin { end, .. } | Self::Merged { end, .. } => *end,
+        }
+    }
+
+    fn deadline(&self, index: usize, record: &FetchObjectRecord) -> Option<Instant> {
+        match self {
+            Self::Origin { .. }
+                if matches!(
+                    record,
+                    FetchObjectRecord::EndOfRange {
+                        kind: FetchRangeKind::Unknown | FetchRangeKind::TimedOut,
+                        ..
+                    }
+                ) =>
+            {
+                None
+            }
+            Self::Origin {
+                duration,
+                received_at,
+                ..
+            } => received_at.get(index)?.checked_add(*duration),
+            Self::Merged { deadlines, .. } => deadlines[index],
+        }
+    }
 }
 
 pub(super) fn location(record: &FetchObjectRecord) -> Option<Location> {
@@ -290,10 +332,6 @@ impl PendingFetch {
         }
     }
 
-    pub(super) fn buffered_records(&self) -> usize {
-        self.0.as_ref().map_or(0, |pending| pending.records.len())
-    }
-
     pub(super) fn timed_out(&mut self) -> Result<FetchResult, RequestErrorCode> {
         self.interrupted(FetchRangeKind::TimedOut, RequestErrorCode::Timeout)
     }
@@ -340,7 +378,7 @@ impl Collecting {
             largest: snapshot.largest.filter(|last| *last <= snapshot.end),
             track_properties: snapshot.track_properties,
             records: self.records,
-            expiry: snapshot.max_cache_duration.map(|duration| Expiry {
+            expiry: snapshot.max_cache_duration.map(|duration| Expiry::Origin {
                 start: snapshot.start,
                 end: snapshot.end,
                 order: self.order,
@@ -353,6 +391,44 @@ impl Collecting {
 }
 
 impl FetchResult {
+    /// One first-byte deadline per serialized record. A missing vector
+    /// means that no object or negative evidence is time-limited.
+    pub(super) fn start_deadlines(&self) -> Vec<Option<Instant>> {
+        let Some(expiry) = &self.expiry else {
+            return Vec::new();
+        };
+        self.records
+            .iter()
+            .enumerate()
+            .map(|(index, (record, _))| expiry.deadline(index, record))
+            .collect()
+    }
+
+    /// Only a FIN covering an implicit trailing gap proves non-existence.
+    /// A FIN immediately after a complete range has no cache lifetime.
+    pub(super) fn fin_deadline(&self) -> Option<Instant> {
+        match self.expiry.as_ref()? {
+            Expiry::Merged { fin, .. } => *fin,
+            Expiry::Origin {
+                start,
+                end,
+                order,
+                duration,
+                finished_at,
+                ..
+            } => {
+                let at = (*finished_at)?;
+                if missing_ends(&self.records, *start, *end, *order)
+                    .iter()
+                    .all(Option::is_none)
+                {
+                    return None;
+                }
+                at.checked_add(*duration)
+            }
+        }
+    }
+
     pub(super) fn cached(
         largest: Option<Location>,
         track_properties: Vec<RawKeyValuePair>,
@@ -372,23 +448,25 @@ impl FetchResult {
 
     /// Publish evidence only after the FETCH response confirmed its extent
     /// and property lifetime, even when the data stream finished first.
-    pub(super) fn remember(&self, cache: &mut Cache, now: Instant) -> Result<(), MalformedTrack> {
+    fn remember(&self, cache: &mut Cache, now: Instant) -> Result<(), MalformedTrack> {
         let mut previous = None;
         for (index, (record, raw)) in self.records.iter().enumerate() {
-            let received = self
-                .expiry
-                .as_ref()
-                .and_then(|expiry| expiry.received_at.get(index))
-                .copied()
-                .unwrap_or(now);
-            cache.observe_fetch(
-                record,
-                raw,
-                received,
-                previous,
-                self.expiry.as_ref().map(|expiry| expiry.duration),
-                now,
-            )?;
+            let (received, limit) = match &self.expiry {
+                Some(Expiry::Origin {
+                    received_at,
+                    duration,
+                    ..
+                }) => (
+                    received_at.get(index).copied().unwrap_or(now),
+                    Some(*duration),
+                ),
+                _ => (now, None),
+            };
+            // The coverage owner knows both bounds, including descending
+            // transitions and gaps at the beginning of the requested range.
+            if !matches!(record, FetchObjectRecord::EndOfRange { .. }) {
+                cache.observe_fetch(record, raw, received, previous, limit, now)?;
+            }
             previous = location(record);
         }
         Ok(())
@@ -409,8 +487,11 @@ impl FetchResult {
                 .iter()
                 .map(|(record, raw)| record_bytes(record, raw))
                 .sum::<usize>()
-            + self.expiry.as_ref().map_or(0, |expiry| {
-                expiry.received_at.capacity() * size_of::<Instant>()
+            + self.expiry.as_ref().map_or(0, |expiry| match expiry {
+                Expiry::Origin { received_at, .. } => received_at.capacity() * size_of::<Instant>(),
+                Expiry::Merged { deadlines, .. } => {
+                    deadlines.capacity() * size_of::<Option<Instant>>()
+                }
             })
     }
 
@@ -436,17 +517,19 @@ impl FetchResult {
         let Some(expiry) = &mut self.expiry else {
             return Ok(self);
         };
-        let stale = |at| now.saturating_duration_since(at) >= expiry.duration;
+        let bound = expiry.end();
         let mut previous = None;
         let mut seen = 0;
         let mut kept = 0;
         self.records.retain_mut(|(record, raw)| {
             // Locally synthesized suffixes have no upstream arrival time.
-            let Some(&at) = expiry.received_at.get(seen) else {
+            if matches!(expiry, Expiry::Origin { received_at, .. } if seen >= received_at.len()) {
                 return true;
-            };
+            }
+            let expired = expiry
+                .deadline(seen, record)
+                .is_some_and(|until| until <= now);
             seen += 1;
-            let expired = stale(at);
             if let Some(end) = location(record) {
                 previous = Some((end, expired));
                 if expired
@@ -473,7 +556,7 @@ impl FetchResult {
                     group: object.group,
                     object: ObjectId(u64::MAX),
                 }
-                .min(expiry.end);
+                .min(bound);
                 if end <= object {
                     return false;
                 }
@@ -484,23 +567,42 @@ impl FetchResult {
                 };
                 *record = FetchObjectRecord::EndOfRange { kind, end };
             }
-            expiry.received_at[kept] = at;
+            match expiry {
+                Expiry::Origin { received_at, .. } => received_at[kept] = received_at[seen - 1],
+                Expiry::Merged { deadlines, .. } => {
+                    deadlines[kept] = if expired { None } else { deadlines[seen - 1] };
+                }
+            }
             kept += 1;
             true
         });
-        expiry.received_at.truncate(kept);
+        let Expiry::Origin {
+            received_at,
+            finished_at,
+            duration,
+            start,
+            end,
+            order,
+        } = expiry
+        else {
+            if let Expiry::Merged { deadlines, .. } = expiry {
+                deadlines.truncate(kept);
+            }
+            return Ok(self);
+        };
+        received_at.truncate(kept);
         // Only FIN proves an unmarked trailing gap, even on a header-only stream.
-        if expiry.finished_at.is_some_and(stale) {
+        if finished_at.is_some_and(|at| now.saturating_duration_since(at) >= *duration) {
             if !append_missing(
                 &mut self.records,
-                expiry.start,
-                expiry.end,
-                expiry.order,
+                *start,
+                *end,
+                *order,
                 FetchRangeKind::Unknown,
             ) {
                 return Err(RequestErrorCode::ExcessiveLoad);
             }
-            expiry.finished_at = None;
+            *finished_at = None;
         }
         Ok(self)
     }
@@ -559,6 +661,212 @@ mod tests {
         for (record, raw) in &result.records {
             state.validate_opaque(record, raw).unwrap();
         }
+    }
+
+    #[test]
+    fn an_expired_local_hit_can_be_fetched_but_a_zero_lifetime_response_is_not_retried() {
+        let now = Instant::now();
+        let later = now + Duration::from_millis(10);
+        let window = Extent {
+            start: at(1, 0),
+            end: at(1, 1),
+        };
+        let mut cache = Cache::default();
+        let (body, raw) = object(window.end);
+        cache
+            .observe_fetch(&body, &raw, now, None, Some(Duration::from_millis(5)), now)
+            .unwrap();
+        let mut selection = Coverage::new(window);
+        selection.refresh(cache.coverage(window, now), now).unwrap();
+        for point in [window.start, window.end] {
+            let hole = Extent {
+                start: point,
+                end: point,
+            };
+            assert_eq!(selection.missing(Ascending), Some(hole));
+            let mut pending = PendingFetch::new(range(point, point), Ascending);
+            pending.accepted(None, ttl(0)).unwrap();
+            receive(&mut pending, gap(Gone, point), later);
+            let response = pending.finished(later).unwrap().unwrap();
+            selection
+                .include(&mut cache, hole, Ascending, response, later)
+                .unwrap();
+            selection
+                .refresh(cache.coverage(window, later), later)
+                .unwrap();
+        }
+        assert_eq!(selection.missing(Ascending), None);
+        let response = selection.finish(Ascending, None, vec![], Unknown).unwrap();
+        assert_eq!(
+            response.records,
+            [gap(Unknown, window.start), gap(Unknown, window.end)]
+        );
+    }
+
+    #[test]
+    fn compacted_records_and_fin_keep_the_earliest_implicit_proof_deadline() {
+        let now = Instant::now();
+        let time = |ms| now + Duration::from_millis(ms);
+        let mut pending = PendingFetch::new(range(at(5, 0), at(5, 8)), Ascending);
+        pending.accepted(None, ttl(20)).unwrap();
+        for (index, entry) in [
+            gap(NonExistent, at(5, 0)),
+            gap(NonExistent, at(5, 1)),
+            object(at(5, 2)),
+            gap(NonExistent, at(5, 3)),
+            gap(Gone, at(5, 4)),
+            gap(Unknown, at(5, 5)),
+            gap(TimedOut, at(5, 6)),
+            gap(NonExistent, at(5, 7)),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            receive(&mut pending, entry, time(index as u64));
+        }
+        let mut answer = pending
+            .finished(time(8))
+            .unwrap()
+            .unwrap()
+            .into_fresh(time(9))
+            .unwrap();
+        assert_eq!(answer.fin_deadline(), Some(time(28)));
+        for _ in 0..2 {
+            answer.compact();
+            assert_eq!(
+                answer.records,
+                [
+                    object(at(5, 2)),
+                    gap(NonExistent, at(5, 3)),
+                    gap(Gone, at(5, 4)),
+                    gap(Unknown, at(5, 5)),
+                    gap(TimedOut, at(5, 6)),
+                ]
+            );
+            assert_eq!(
+                answer.start_deadlines(),
+                [Some(time(20)), Some(time(23)), Some(time(24)), None, None]
+            );
+            assert_eq!(answer.fin_deadline(), Some(time(27)));
+            check_order(Ascending, &answer);
+        }
+    }
+
+    #[test]
+    fn explicit_end_of_requested_range_gives_fin_no_additional_deadline() {
+        let now = Instant::now();
+        let end = at(1, 7);
+        for last in [
+            object(end),
+            gap(Gone, end),
+            gap(Unknown, end),
+            gap(TimedOut, end),
+        ] {
+            let mut pending = PendingFetch::new(range(at(1, 2), end), Ascending);
+            pending.accepted(None, ttl(10)).unwrap();
+            receive(&mut pending, last, now);
+            let mut answer = pending.finished(now).unwrap().unwrap();
+            answer.compact();
+            assert_eq!(answer.fin_deadline(), None);
+        }
+    }
+
+    #[test]
+    fn descending_sparse_fills_preserve_raw_properties_end_markers_and_per_record_expiry() {
+        let first = Instant::now();
+        let later = first + Duration::from_millis(1);
+        let latest = at(4, 2);
+        let cached = at(3, 5);
+        let window = Extent {
+            start: at(1, 3),
+            end: latest,
+        };
+        let mut cache = Cache::default();
+        let (body, raw) = object(cached);
+        cache
+            .observe_fetch(&body, &raw, first, None, None, first)
+            .unwrap();
+        cache
+            .observe_fetch(&EndOfGroup, &Bytes::new(), first, Some(cached), None, first)
+            .unwrap();
+        let mut selection = Coverage::new(window);
+        selection
+            .refresh(cache.coverage(window, first), first)
+            .unwrap();
+        for (hole, records, largest, properties) in [
+            (
+                Extent {
+                    start: at(4, 0),
+                    end: latest,
+                },
+                vec![
+                    gap(Gone, at(4, 1)),
+                    object(latest),
+                    (EndOfTrack, Bytes::new()),
+                ],
+                Some(latest),
+                ttl(2),
+            ),
+            (
+                Extent {
+                    start: window.start,
+                    end: at(3, 4),
+                },
+                vec![gap(Gone, window.start)],
+                None,
+                vec![],
+            ),
+        ] {
+            assert_eq!(selection.missing(Descending), Some(hole));
+            let mut pending = PendingFetch::new(range(hole.start, hole.end), Descending);
+            pending.accepted(largest, properties).unwrap();
+            for (i, entry) in records.into_iter().enumerate() {
+                receive(&mut pending, entry, if i == 0 { first } else { later });
+            }
+            let response = pending.finished(later).unwrap().unwrap();
+            selection
+                .include(&mut cache, hole, Descending, response, later)
+                .unwrap();
+            selection
+                .refresh(cache.coverage(window, later), later)
+                .unwrap();
+        }
+        assert_eq!(selection.missing(Descending), None);
+        let mut result = selection
+            .finish(Descending, Some(latest), vec![], Unknown)
+            .unwrap()
+            .into_fresh(first + Duration::from_millis(2))
+            .unwrap();
+        result.compact();
+        assert_eq!(
+            result.records,
+            [
+                gap(Unknown, at(4, 1)),
+                object(latest),
+                (EndOfTrack, Bytes::new()),
+                gap(Gone, at(3, 4)),
+                object(cached),
+                (EndOfGroup, Bytes::new()),
+                gap(Gone, at(2, u64::MAX)),
+                gap(Gone, window.start),
+            ]
+        );
+        let later_expiry = Some(later + Duration::from_millis(2));
+        assert_eq!(
+            result.start_deadlines(),
+            [
+                None,
+                later_expiry,
+                later_expiry,
+                None,
+                None,
+                None,
+                None,
+                None
+            ]
+        );
+        assert_eq!(result.fin_deadline(), None);
+        check_order(Descending, &result);
     }
 
     #[test]
@@ -630,8 +938,11 @@ mod tests {
             .unwrap();
         assert!(result.records.is_empty());
         assert_eq!(result.largest, None);
+        assert_eq!(result.fin_deadline(), Some(now + Duration::from_millis(2)));
         let aged = result.into_fresh(now + Duration::from_millis(2)).unwrap();
         assert_eq!(aged.records, [gap(Unknown, end)]);
+        assert_eq!(aged.fin_deadline(), None);
+        assert_eq!(aged.start_deadlines(), [None]);
     }
 
     #[test]

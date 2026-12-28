@@ -4,12 +4,21 @@ use crate::errors::H264CodecError;
 
 #[repr(u8)]
 #[derive(Debug, Clone, Copy, PartialEq, Eq, InspectLabel)]
+#[inspect(
+    table = "h264.chroma_format_idc",
+    spec = media_standards::H264_V15,
+    clause = "Table 6-1"
+)]
 pub enum ChromaFormatIdc {
+    /// Monochrome samples without chroma arrays.
     Monochrome = 0,
+    /// Chroma has half the luma resolution horizontally and vertically.
     #[inspect(label = "4:2:0")]
     Chroma420 = 1,
+    /// Chroma has half the horizontal luma resolution and full vertical resolution.
     #[inspect(label = "4:2:2")]
     Chroma422 = 2,
+    /// All three components have the same sampling resolution.
     #[inspect(label = "4:4:4")]
     Chroma444 = 3,
 }
@@ -31,10 +40,10 @@ impl TryFrom<u8> for ChromaFormatIdc {
 
     fn try_from(value: u8) -> Result<Self, Self::Error> {
         match value {
-            0 => Ok(ChromaFormatIdc::Monochrome),
-            1 => Ok(ChromaFormatIdc::Chroma420),
-            2 => Ok(ChromaFormatIdc::Chroma422),
-            3 => Ok(ChromaFormatIdc::Chroma444),
+            v if v == Self::Monochrome as u8 => Ok(Self::Monochrome),
+            v if v == Self::Chroma420 as u8 => Ok(Self::Chroma420),
+            v if v == Self::Chroma422 as u8 => Ok(Self::Chroma422),
+            v if v == Self::Chroma444 as u8 => Ok(Self::Chroma444),
             _ => Err(Self::Error::UnknownChromaFormatIdc(value)),
         }
     }
@@ -42,11 +51,6 @@ impl TryFrom<u8> for ChromaFormatIdc {
 
 impl From<ChromaFormatIdc> for u8 {
     fn from(value: ChromaFormatIdc) -> Self {
-        match value {
-            ChromaFormatIdc::Monochrome => 0,
-            ChromaFormatIdc::Chroma420 => 1,
-            ChromaFormatIdc::Chroma422 => 2,
-            ChromaFormatIdc::Chroma444 => 3,
-        }
+        value as u8
     }
 }

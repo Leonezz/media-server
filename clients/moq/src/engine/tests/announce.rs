@@ -212,6 +212,13 @@ async fn publish_short_gop(audio_first: bool, delayed_audio: bool) {
     assert!(catalog_acked_before_media);
     assert!(video_subscribed);
     assert!(audio_subscribed);
-    assert_eq!(received, ["catalog", "video", "audio"]);
+    if delayed_audio {
+        // The audio request was sent only after the video FIN was acknowledged.
+        assert_eq!(received, ["catalog", "video", "audio"]);
+    } else {
+        // In the same flight, the audio Fill (priority 16) precedes video (32)
+        // regardless of which frame the publisher received first.
+        assert_eq!(received, ["catalog", "audio", "video"]);
+    }
     assert!(cli.is_push_drain_complete());
 }

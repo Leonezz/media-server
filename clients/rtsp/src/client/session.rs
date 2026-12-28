@@ -67,7 +67,7 @@ pub(super) enum MediaProgress {
     Keyframe,
     End,
 }
-impl<S: FrameSink> Media for DeliveryDriver<S> {
+impl<S: FrameSink, T: WireTap> Media for DeliveryDriver<S, T> {
     fn set_video_track(&mut self, active: bool) {
         DeliveryDriver::set_video_track(self, active);
     }

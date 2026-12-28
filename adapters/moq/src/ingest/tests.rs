@@ -117,6 +117,11 @@ fn gzip(input: &[u8]) -> Vec<u8> {
     encoder.finish().unwrap()
 }
 
+fn gzip_members(input: &[u8]) -> Vec<u8> {
+    let (first, second) = input.split_at(input.len() / 2);
+    [gzip(first), gzip(second)].concat()
+}
+
 fn compression(n: u64) -> LocProperty {
     LocProperty::Unknown(RawKeyValuePair::even(MSF_COMPRESSION, n).unwrap())
 }
@@ -135,15 +140,21 @@ fn catalog_compression_is_exclusive_and_checks_the_entire_gzip_object() {
     );
     receive(&mut engine, 1, 0, &[immutable], &compressed).unwrap();
     receive(&mut engine, 1, 1, &[compression(0)], UPDATE).unwrap();
-    let mut concatenated = compressed.clone();
-    concatenated.extend_from_slice(&compressed);
+    let members = gzip_members(SNAPSHOT);
+    let mut bad_tail = members.clone();
+    bad_tail.extend_from_slice(b"trailing");
     let mut incorrect_check = compressed.clone();
     let crc = incorrect_check.len() - 8;
     incorrect_check[crc] ^= 0x01;
+    let mut bad_second = members.clone();
+    let crc = bad_second.len() - 8;
+    bad_second[crc] ^= 0x01;
     for bad in [
         &compressed[..compressed.len() - 1],
         &incorrect_check,
-        &concatenated,
+        &members[..members.len() - 1],
+        &bad_second,
+        &bad_tail,
         &gzip(&vec![b' '; MAX_CATALOG_BYTES + 1]),
     ] {
         assert!(matches!(
@@ -166,7 +177,7 @@ fn catalog_compression_is_exclusive_and_checks_the_entire_gzip_object() {
     let name = FullTrackName::new(TrackNamespace(vec![]), "catalog");
     engine.set_track_properties(&name, &gzip_prop).unwrap();
     assert!(receive(&mut engine, 2, 0, &gzip_prop, &compressed).is_err());
-    receive(&mut engine, 2, 0, &[], &compressed).unwrap();
+    receive(&mut engine, 2, 0, &[], &members).unwrap();
     assert_eq!(engine.catalog().unwrap().tracks[0].name, "source");
 }
 
@@ -179,7 +190,7 @@ const AUDIO_CATALOG: &[u8] = br#"{"version":"draft-02","tracks":[
 fn media_compression_is_resolved_before_decoding_and_never_leaks_compressed_audio() {
     let name = FullTrackName::new(TrackNamespace(vec![]), "sound");
     let raw = Bytes::from_static(&[1, 2, 3, 4]);
-    let coded = Bytes::from(gzip(&raw));
+    let coded = Bytes::from(gzip_members(&raw));
     let init = LocProperty::AudioConfig(Bytes::from_static(&[0x12, 0x10]));
     let pts = LocProperty::Timestamp(123);
     for on_track in [true, false] {
@@ -240,7 +251,14 @@ fn media_compression_is_resolved_before_decoding_and_never_leaks_compressed_audi
             );
         }
     }
-    let payload = Bytes::from(gzip(&[0; 4097]));
+    let payload = Bytes::from(gzip_members(&[0; 4096]));
+    assert_eq!(
+        msf_payload(payload, Some(MsfCompression::Gzip), &[], 4096)
+            .unwrap()
+            .len(),
+        4096
+    );
+    let payload = Bytes::from(gzip_members(&[0; 4097]));
     assert!(matches!(
         msf_payload(payload, Some(MsfCompression::Gzip), &[], 4096),
         Err(MoqAdapterError::InvalidCompression)

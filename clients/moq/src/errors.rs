@@ -48,8 +48,6 @@ pub enum PublishFailure {
     // error. Share the actual source without copying the object payload.
     #[error("MoQ object encoding failed")]
     Encoding(#[source] Arc<moq_proto::errors::MoqProtoError>),
-    #[error("MoQ publication datagram could not be sent")]
-    Datagram(#[source] Arc<moq_proto::errors::MoqProtoError>),
     #[error("MoQ publication subgroup {key:?} stopped ({code:?})")]
     StreamStopped {
         key: OutboundSubgroupKey,
@@ -229,9 +227,9 @@ impl Diagnostic for MoqClientError {
             }
             Self::Timeout(stage) => reason!("client.timeout", stage = stage.label()),
             Self::PublishFailed(error) => match error {
-                PublishFailure::Encoding(error)
-                | PublishFailure::Request(error)
-                | PublishFailure::Datagram(error) => return error.diagnostic(),
+                PublishFailure::Encoding(error) | PublishFailure::Request(error) => {
+                    return error.diagnostic();
+                }
                 PublishFailure::StreamStopped { code, .. } => {
                     reason!("moq.publish_stopped", status = code.to_code())
                 }
