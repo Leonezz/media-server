@@ -594,6 +594,18 @@ pub fn update_temporal(
     }
 }
 
+/// AV2 §5.20.7.27. Test the chroma coding block, even if it contains
+/// multiple smaller transforms. Dimensions here count luma 4×4 units.
+pub(crate) fn cctx_allowed(layout: PixelLayout, bs: usize) -> bool {
+    let dim = BLOCK_DIMENSIONS[bs];
+    match layout {
+        PixelLayout::I400 => false,
+        PixelLayout::I420 => true,
+        PixelLayout::I422 => dim[0] < 16 || dim[1] < 8,
+        PixelLayout::I444 => dim[0] < 8 || dim[1] < 8,
+    }
+}
+
 pub struct DecodeCoefParams<'a> {
     pub tx: usize,
     pub bs: usize,
@@ -1400,7 +1412,7 @@ pub fn decode_coefs(
         && p.plane == 1
         && eob >= p.intra as i32
         && !p.lossless
-        && (p.layout == PixelLayout::I420 || t_dim.max < 8)
+        && cctx_allowed(p.layout, p.bs)
     {
         let cctx = msac.decode_symbol_adapt(mode.cctx(), 6);
         *txtp |= (cctx << 8) as u16;

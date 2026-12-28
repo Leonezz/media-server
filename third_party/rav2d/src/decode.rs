@@ -9784,8 +9784,11 @@ fn bawp_plane<BD: crate::pixel::BitDepth>(
     // The template neighbours must be in the current tile.
     let have_left = bx > fi.tile_col_start;
     let have_above = by > fi.tile_row_start;
-    let lw4 = (imin(crate::intops::ulog2(w4 as u32), 2) - ss_hor) as usize;
-    let lh4 = (imin(crate::intops::ulog2(h4 as u32), 2) - ss_ver) as usize;
+    // §7.13.3.25 caps each edge at 8 chroma samples, including the
+    // full-resolution axes in 4:2:2 and 4:4:4. Luma uses up to 16.
+    let limit = if chroma { 1 } else { 2 };
+    let lw4 = (crate::intops::ulog2(w4 as u32) - ss_hor).clamp(0, limit) as usize;
+    let lh4 = (crate::intops::ulog2(h4 as u32) - ss_ver).clamp(0, limit) as usize;
     let idx = (have_above && have_left) as usize;
     let n_above_l2 = have_above as i32 * N_EDGE_SAMPLES[idx][lh4][lw4][0] as i32;
     let n_left_l2 = have_left as i32 * N_EDGE_SAMPLES[idx][lh4][lw4][1] as i32;
@@ -11567,7 +11570,8 @@ fn inter_chroma_residual_8bpc<BD: crate::pixel::BitDepth>(
 
     // CCTX + inverse transform add per TU (recon_tmpl.c:3882-3925).
     let cctx_enabled = recon.frame.seq_cctx
-        && (recon.frame.layout == crate::headers::PixelLayout::I420 || uv_t_dim.max < 8);
+        && !lossless
+        && crate::recon::cctx_allowed(recon.frame.layout, b.cbs as usize);
     let uv_stride = recon.frame.uv_stride_px;
     let mut y = 0;
     while y < ch4ss {
@@ -14012,7 +14016,12 @@ fn recon_b_inter_tip<BD: crate::pixel::BitDepth>(
                             h,
                         );
                     }
-                    crate::recon::scaleup_8pel_mv_for_chroma(&mut cmv, layout);
+                    // rmv_uvpred takes 1/16-plane motion. Single-reference
+                    // TIP calls inter_mc_plane_8bpc directly with a 1/8-luma
+                    // vector and that path applies subsampling itself.
+                    if is_bidir {
+                        crate::recon::scaleup_8pel_mv_for_chroma(&mut cmv, layout);
+                    }
                 }
                 // store rmv grid: [0]=cmv (post-process), [1]=chroma-scaled base
                 recon.scratch.rmv[rmv_idx][0] = cmv;
@@ -16863,7 +16872,8 @@ fn recon_b_intra_chroma_phase<BD: crate::pixel::BitDepth>(
 
             // CCTX cross-component transform (recon_tmpl.c:3882-3905).
             let cctx_enabled = recon.frame.seq_cctx
-                && (recon.frame.layout == crate::headers::PixelLayout::I420 || uv_t_dim.max < 8);
+                && !lossless
+                && crate::recon::cctx_allowed(recon.frame.layout, cbs as usize);
             // decode_coefs reads the CCTX type once U has `eob >= intra`, so
             // an IntraBC block (not `is_intra` here) carries one even for a
             // lone DC coefficient, and avm applies it (`skip_cctx` is 0 for

@@ -1,6 +1,6 @@
 //! AVM v1.0.0 --obu --passes=1 --cpu-used=9 --threads=1 --lag-in-frames=0
 //! --end-usage=q --qp=138 --frame-hash=raw with --enable-tip=0 for inter.
-//! All mismatch vectors keep the original encoder's declared digests.
+//! The CCTX, BAWP and TIP regressions keep the encoder's original raw hashes.
 
 use codec_av2::{
     assembly::{Av2TemporalAssembler, Av2TemporalUnit},
@@ -385,23 +385,46 @@ mod pixels {
             .unwrap();
     }
 
+    // avmdec --verify=fatal --skip-film-grain, with the following
+    // AVM v1.0.0 streams. The ramp uses the default TIP mode, 64×64,
+    // 10 bits, three frames. P2 selects single-reference TIP at (0, 0).
+    const CHROMA_BLOCKS: [(&[u8], &str); 3] = [
+        (
+            CCTX,
+            "6ce70928cd7cbf147dc04b91e81b3bc8e48cc1a80cb74bdef26dfff9c75f592f",
+        ),
+        (
+            BAWP,
+            "2f3587a2fc12a3c3b76931f0e97c857a0453d42ccc2ddf5c662413cd90f52b52",
+        ),
+        (
+            include_bytes!("../data/avm-444-tip-ramp.obu"),
+            "a6b7efcc68750a9d98c5d62f24195dbab15239f53e3bbb865b30d9b078633ad7",
+        ),
+    ];
+
     #[test]
-    fn incorrect_native_reconstructions_are_not_returned_and_discard_history() {
-        // 88a632e reads a CCTX symbol on the 32x32 chroma block in the
-        // 4:4:4 inter frame. The 4:2:2 BAWP template for a 4x16 chroma
-        // block must have height at most 8 (§7.13.3.25).
-        for stream in [CCTX, BAWP] {
+    fn chroma_block_dimensions_templates_and_single_reference_tip_match_avm() {
+        for (stream, expected) in CHROMA_BLOCKS {
             let units = assemble(stream);
             for unit in &units {
                 check_unit(unit).unwrap();
             }
             for mode in [OutputMode::Reconstruction, OutputMode::Display] {
+                let pictures = decode_mode(&units, mode);
+                assert_eq!(pictures.len(), units.len());
+                let bytes: Vec<_> = pictures.iter().flat_map(visible_bytes).collect();
+                assert_eq!(format!("{:x}", Sha256::digest(bytes)), expected);
+
+                // A bad declaration on P1 must still invalidate reference history.
+                let mut damaged = stream.to_vec();
+                let hash = &units[1].frames()[0].metadata()[0];
+                damaged[hash.payload_range().unwrap().start + 1] ^= 1;
+                let broken = assemble(&damaged);
                 let mut decoder = Decoder::new(mode);
-                decoder.decode_frame(&units[0], 0).unwrap().unwrap();
-                assert!(matches!(
-                    decoder.decode_frame(&units[1], 0),
-                    Err(DecodeError::RawHashMismatch)
-                ));
+                decoder.decode_frame(&broken[0], 0).unwrap().unwrap();
+                let error = decoder.decode_frame(&broken[1], 0).err().unwrap();
+                assert!(matches!(error, DecodeError::RawHashMismatch), "{error}");
                 assert!(matches!(
                     decoder.decode_frame(units.last().unwrap(), 0),
                     Err(DecodeError::MissingReference)
@@ -526,7 +549,7 @@ mod pixels {
 
     #[test]
     #[ignore = "requires the AVM v1.0.0 avmdec reference decoder on PATH"]
-    fn compare_visible_rows_and_known_mismatches_with_avm() {
+    fn compare_visible_rows_and_chroma_predictions_with_avm() {
         for case in CASES {
             let units = assemble(case.stream);
             for mode in [OutputMode::Reconstruction, OutputMode::Display] {
@@ -549,15 +572,11 @@ mod pixels {
         let reference = |data: &[u8]| avm_output(&assemble(data), OutputMode::Reconstruction);
         let mut without = CCTX.to_vec();
         without[21] ^= 1;
-        let original = reference(CCTX);
-        assert_eq!(original, reference(&without));
-        assert_eq!(
-            format!("{:x}", Sha256::digest(original)),
-            "6ce70928cd7cbf147dc04b91e81b3bc8e48cc1a80cb74bdef26dfff9c75f592f"
-        );
-        assert_eq!(
-            format!("{:x}", Sha256::digest(reference(BAWP))),
-            "2f3587a2fc12a3c3b76931f0e97c857a0453d42ccc2ddf5c662413cd90f52b52"
-        );
+        assert_eq!(reference(CCTX), reference(&without));
+        for (stream, _) in CHROMA_BLOCKS {
+            let pictures = decode_mode(&assemble(stream), OutputMode::Reconstruction);
+            let bytes: Vec<_> = pictures.iter().flat_map(visible_bytes).collect();
+            assert_eq!(bytes, reference(stream));
+        }
     }
 }
