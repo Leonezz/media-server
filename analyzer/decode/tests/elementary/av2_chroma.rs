@@ -180,7 +180,11 @@ fn invalid_raw_redisplay_never_returns_pixels_or_poisons_the_producer() {
                 (false, 0x0a, vec![y], false),   // luma alone
                 (false, 0x10, vec![raw], false), // reserved algorithm
             ] {
-                let mut data = sample.producer();
+                let mut data = if whole_first {
+                    sample.producer()
+                } else {
+                    sample.key.to_vec()
+                };
                 data.extend(sef);
                 if whole_first {
                     declare(&mut data, 0, &[raw]);
@@ -249,7 +253,7 @@ fn cold_and_warm_seeks_verify_the_inter_slot_before_optional_display_checks() {
     ] {
         let mut data = sample.producer();
         data.extend(INTER);
-        declare(&mut data, 0, &[RAW_INTER]);
+        // Only the SEF can declare the raw hash of slot 1.
         declare(&mut data, 4, &[DISPLAY_INTER]);
         data.extend([1, 8, 6, 0x30, 0xc8, 0x14, 9, 0x1a, 0x40]);
         if let Some(digest) = raw {
@@ -308,45 +312,78 @@ fn cold_and_warm_seeks_verify_the_inter_slot_before_optional_display_checks() {
 }
 
 #[test]
-fn every_selection_still_needs_a_verified_producer() {
+fn a_redisplay_can_supply_the_first_raw_declaration() {
     for sample in SAMPLES {
-        for raw in [None, Some(sample.md5[RAW] ^ 1)] {
+        for display in [false, true] {
             let mut data = sample.key.to_vec();
-            if let Some(digest) = raw {
-                declare(&mut data, 0, &[digest]);
+            if display {
+                declare(&mut data, 4, &[sample.md5[KEY]]);
             }
-            declare(&mut data, 4, &[sample.md5[KEY]]);
             data.extend(WITH_GRAIN);
             declare(&mut data, 0, &[sample.md5[RAW]]);
-            declare(&mut data, 4, &[sample.md5[REPEAT]]);
-            let s = open("bad-producer.obu", data);
+            let s = open("producer.obu", data);
             let graph = s.presentation();
+            assert_eq!(graph.displays().len(), 2);
             let producer = graph.action(graph.pictures()[0].producer).unwrap().record;
             let picture = VideoSelection::Picture(graph.pictures()[0].id);
             let mut video = playback().video();
-            let DecodeState::Undecodable { missing_prereq, .. } =
-                video.decode_selection(&s, producer, picture, || false)
-            else {
-                panic!("Unverified AV2 producer returned pixels");
-            };
-            assert_eq!(missing_prereq.frame_id(), producer);
-            let code = if raw.is_some() {
-                "picture_hash.mismatch"
-            } else {
-                "av2.decoder"
-            };
-            assert_eq!(DiagnosticReport::capture(&missing_prereq).code(), code);
-            for event in graph.displays() {
+            let frame = ready(video.decode_selection(&s, producer, picture, || false));
+            assert_eq!(sample.digest(&frame), sample.sha256[RAW]);
+            assert_eq!(
+                frame.picture_hash.map(|h| h.is_verified()),
+                display.then_some(true)
+            );
+            for (event, expected) in graph.displays().iter().zip([KEY, REPEAT]) {
                 let id = graph.action(event.trigger).unwrap().record;
-                let display = VideoSelection::Display(event.id);
-                assert!(
-                    video
-                        .decode_selection(&s, id, display, || false)
-                        .frame()
-                        .is_none()
+                let selection = VideoSelection::Display(event.id);
+                let shown = ready(video.decode_selection(&s, id, selection, || false));
+                assert_eq!(sample.digest(&shown), sample.sha256[expected]);
+                assert_eq!(
+                    shown.picture_hash.map(|h| h.is_verified()),
+                    (display || expected == REPEAT).then_some(true)
                 );
-                assert!(video.decode_thumbnail(&s, id, || false).frame().is_none());
+                let thumbnail = ready(video.decode_thumbnail(&s, id, || false));
+                assert_eq!(thumbnail.planes, shown.planes);
+                assert_eq!(thumbnail.picture_hash, None);
             }
+        }
+    }
+}
+
+#[test]
+fn an_incorrect_producer_raw_hash_blocks_every_selection() {
+    for sample in SAMPLES {
+        let mut data = sample.key.to_vec();
+        declare(&mut data, 0, &[sample.md5[RAW] ^ 1]);
+        declare(&mut data, 4, &[sample.md5[KEY]]);
+        data.extend(WITH_GRAIN);
+        declare(&mut data, 0, &[sample.md5[RAW]]);
+        declare(&mut data, 4, &[sample.md5[REPEAT]]);
+        let s = open("bad-producer.obu", data);
+        let graph = s.presentation();
+        let producer = graph.action(graph.pictures()[0].producer).unwrap().record;
+        let picture = VideoSelection::Picture(graph.pictures()[0].id);
+        let mut video = playback().video();
+        let DecodeState::Undecodable { missing_prereq, .. } =
+            video.decode_selection(&s, producer, picture, || false)
+        else {
+            panic!("AV2 producer with an incorrect raw hash returned pixels");
+        };
+        assert_eq!(missing_prereq.frame_id(), producer);
+        assert_eq!(
+            DiagnosticReport::capture(&missing_prereq).code(),
+            "picture_hash.mismatch"
+        );
+        for event in graph.displays() {
+            let id = graph.action(event.trigger).unwrap().record;
+            let display = VideoSelection::Display(event.id);
+            assert!(
+                video
+                    .decode_selection(&s, id, display, || false)
+                    .frame()
+                    .is_none()
+            );
+            assert!(video.decode_thumbnail(&s, id, || false).frame().is_none());
         }
     }
 }

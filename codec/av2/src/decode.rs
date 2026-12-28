@@ -357,7 +357,7 @@ pub struct Picture {
     crop: (u32, u32, u32, u32),
     chroma: Av2ChromaFormat,
     order_hint: Option<u16>,
-    raw_hash_policy: Option<chroma::RawHashPolicy>,
+    check_redisplay_hashes: bool,
 }
 
 // Keep the allocation-free backend path inline. When synthesis is needed,
@@ -428,7 +428,7 @@ impl Picture {
             crop,
             chroma,
             order_hint,
-            raw_hash_policy: expected.as_ref().map(|raw| raw.policy),
+            check_redisplay_hashes: expected.is_some(),
         };
         if let Some(expected) = expected {
             let actual = picture

@@ -1,11 +1,9 @@
-//! Check §6.16.13 raw declarations before applying film grain. High-chroma
-//! producers require complete evidence. Reduced and scaled embedded
-//! pictures in other layouts can supply optional evidence at redisplay.
+//! Check active §6.16.13 raw declarations before applying film grain.
+//! The first declaration may arrive on a show-existing instruction.
 
 use super::{Av2ChromaFormat, Av2CodedFrame, Av2SequenceHeader, DecodeError};
-use crate::{
-    assembly::Av2Output,
-    metadata::{Av2DecodedFrameHash, Av2HashType, Av2MetadataPayload, Av2MetadataPersistence},
+use crate::metadata::{
+    Av2DecodedFrameHash, Av2HashType, Av2MetadataPayload, Av2MetadataPersistence,
 };
 
 /// Table 6.2. Horizontal and vertical shifts are independent. Luma always
@@ -30,14 +28,7 @@ impl Subsampling {
     }
 }
 
-#[derive(Clone, Copy, PartialEq, Eq)]
-pub(super) enum RawHashPolicy {
-    IfPresent,
-    Required,
-}
-
 pub(super) struct RawHashes<'a> {
-    pub(super) policy: RawHashPolicy,
     frame: Option<&'a Av2DecodedFrameHash>,
     planes: Option<&'a Av2DecodedFrameHash>,
 }
@@ -58,36 +49,26 @@ pub(super) fn high_chroma(format: Av2ChromaFormat) -> bool {
 
 #[cfg(feature = "decode")]
 impl super::Picture {
-    /// Whether the producer must supply a complete raw hash for admission.
-    pub fn requires_raw_hash(&self) -> bool {
-        self.raw_hash_policy == Some(RawHashPolicy::Required)
-    }
-
     /// When replay skips the show-existing instruction, check each of
     /// its raw declarations against this producer before applying grain.
     /// The instruction may supply the first declaration for the picture.
     pub fn checks_redisplay_hashes(&self) -> bool {
-        self.raw_hash_policy.is_some()
+        self.check_redisplay_hashes
     }
 }
 
 /// The assembler has already applied layer selection, cancellation and
-/// replacement. Only one-picture declarations can vouch for this producer.
-/// A show-existing instruction can add a check on the selected producer.
+/// replacement. Return `Some` even without a declaration when the decoder
+/// must retain the producer's digests for a later show-existing instruction.
 pub(super) fn raw_hashes(frame: &Av2CodedFrame) -> Result<Option<RawHashes<'_>>, DecodeError> {
     let prefix = &frame.config().syntax().prefix;
-    let policy = if high_chroma(prefix.chroma_format_idc) {
-        RawHashPolicy::Required
-    } else if super::mlayer::scaled_output(frame) {
-        RawHashPolicy::IfPresent
-    } else {
+    if !high_chroma(prefix.chroma_format_idc) && !super::mlayer::scaled_output(frame) {
         return Ok(None);
-    };
+    }
     if frame.info().bridge_frame_ref_idx.is_some() {
         return Err(DecodeError::Unsupported("4:2:2 or 4:4:4 bridge picture"));
     }
     let mut raw = RawHashes {
-        policy,
         frame: None,
         planes: None,
     };
@@ -124,15 +105,6 @@ pub(super) fn raw_hashes(frame: &Av2CodedFrame) -> Result<Option<RawHashes<'_>>,
                 "conflicting raw decoded frame hashes",
             ));
         }
-    }
-    if raw.policy == RawHashPolicy::Required
-        && frame.output() != Av2Output::ShowExisting
-        && raw.frame.is_none()
-        && raw.planes.is_none()
-    {
-        return Err(DecodeError::Unsupported(
-            "4:2:2 or 4:4:4 requires a raw decoded frame hash for every producer",
-        ));
     }
     Ok(Some(raw))
 }

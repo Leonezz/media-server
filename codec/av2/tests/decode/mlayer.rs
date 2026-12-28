@@ -275,7 +275,7 @@ fn projected_dependencies_keep_the_original_wire_and_ordered_producers() {
             ]
         );
         let pictures = decode(&stream);
-        assert!(pictures.iter().all(|pic| !pic.requires_raw_hash()));
+        assert!(pictures.iter().all(|pic| !pic.checks_redisplay_hashes()));
         assert_eq!(pixel_hash(&pictures), FOUR);
     }
 }
@@ -484,13 +484,6 @@ fn coincident_compound_references_keep_their_saved_order_and_optflow_syntax() {
     );
 }
 
-fn without_hashes(data: &[u8]) -> Vec<u8> {
-    // The only metadata in these fixtures is the raw frame hash.
-    let mut stream = Av2ObuStream::decode_exact(data).unwrap();
-    stream.obus.retain(|obu| obu.metadata().is_none());
-    stream.encode_to_vec().unwrap()
-}
-
 #[test]
 fn reduced_and_scaled_producers_accept_optional_raw_hashes() {
     let stream = units(SCALED);
@@ -507,7 +500,6 @@ fn reduced_and_scaled_producers_accept_optional_raw_hashes() {
         let pictures = decode_mode(&stream, mode);
         assert_eq!(pictures.len(), 6);
         assert!(pictures.iter().all(Picture::checks_redisplay_hashes));
-        assert!(pictures.iter().all(|p| !p.requires_raw_hash()));
         assert_eq!(pixel_hash(&pictures), SCALED_HASH);
     }
     // An unrelated smaller slot is live at M1, but its independent key

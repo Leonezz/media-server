@@ -195,8 +195,12 @@ fn key_with_metadata(metadata: &[u8]) -> Av2TemporalUnit {
 }
 
 #[test]
-fn admission_requires_current_raw_evidence_covering_all_three_planes() {
+fn admission_checks_only_active_raw_declarations_and_requires_all_planes() {
     let hash = &CCTX[26..53];
+    check_unit(&key_with_metadata(&[])).unwrap();
+    let mut display_only = hash.to_vec();
+    display_only[9] = 4;
+    check_unit(&key_with_metadata(&display_only)).unwrap();
     check_unit(&key_with_metadata(hash)).unwrap();
     check_unit(&key_with_metadata(&hash.repeat(2))).unwrap();
     let mut equivalent = hash.repeat(2);
@@ -211,7 +215,6 @@ fn admission_requires_current_raw_evidence_covering_all_three_planes() {
         ))
     ));
     for (index, flags) in [
-        (9, 0x04), // post-grain only
         (9, 0x0a), // per-plane, luma only
         (9, 0x10), // reserved algorithm
         (7, 0x44), // BASIC_PERSISTENCE
@@ -227,31 +230,29 @@ fn admission_requires_current_raw_evidence_covering_all_three_planes() {
     let cancel = [4, 0x20, 0xaa, 5, 0x80];
     let cancelled = assemble(&[&CCTX[..72], &cancel].concat());
     assert!(cancelled[0].frames()[0].metadata().is_empty());
-    for unit in [&key_with_metadata(&[]), &cancelled[0]] {
-        assert!(matches!(check_unit(unit), Err(DecodeError::Unsupported(_))));
-    }
+    check_unit(&cancelled[0]).unwrap();
 
     // The 4:2:2 key's complete raw hashes do not cover a later producer.
     let data = [&GRAIN_422_8[..287], &GRAIN_422_8[346..]].concat();
     let [key, inter] = assemble(&data).try_into().unwrap();
     check_unit(&key).unwrap();
-    assert!(matches!(
-        check_unit(&inter),
-        Err(DecodeError::Unsupported(_))
-    ));
+    assert!(inter.frames()[0].metadata().is_empty());
+    check_unit(&inter).unwrap();
 }
 
 #[test]
-fn a_verified_key_cannot_supply_a_high_chroma_bridge() {
+fn high_chroma_bridges_are_unsupported_with_or_without_hashes() {
     // AVM outputs the original 32×32 key and the 16×16 slot-0 bridge.
     let bridge_and_sef = [1, 8, 4, 0x4c, 0x8c, 0x3d, 0xf0, 3, 0x30, 0xc0, 0x0c];
-    let units = assemble(&[&CCTX[..72], &bridge_and_sef].concat());
-    check_unit(&units[0]).unwrap();
-    assert_eq!(units[1].frames()[0].display_size(), Some((16, 16)));
-    assert!(matches!(
-        check_unit(&units[1]),
-        Err(DecodeError::Unsupported("4:2:2 or 4:4:4 bridge picture"))
-    ));
+    for metadata in [&CCTX[26..53], &[]] {
+        let units = assemble(&[&CCTX[..26], metadata, &CCTX[53..72], &bridge_and_sef].concat());
+        check_unit(&units[0]).unwrap();
+        assert_eq!(units[1].frames()[0].display_size(), Some((16, 16)));
+        assert!(matches!(
+            check_unit(&units[1]),
+            Err(DecodeError::Unsupported("4:2:2 or 4:4:4 bridge picture"))
+        ));
+    }
 }
 
 #[cfg(feature = "decode")]
@@ -259,6 +260,7 @@ mod pixels {
     use super::super::{
         decode_mode,
         grain::{avm_output, ordered, visible_bytes},
+        without_hashes,
     };
     use super::*;
     use codec_av2::{
@@ -316,6 +318,7 @@ mod pixels {
             assert_eq!(pic.bit_depth(), case.depth);
             assert_eq!(pic.chroma_format(), case.chroma);
             assert_eq!(pic.output_mode(), mode);
+            assert!(pic.checks_redisplay_hashes());
         }
         pictures.iter().flat_map(visible_bytes).collect()
     }
@@ -324,6 +327,7 @@ mod pixels {
     fn odd_visible_planes_are_verified_before_grain_in_both_bit_depths() {
         for case in CASES {
             let units = assemble(case.stream);
+            let bare = assemble(&without_hashes(case.stream));
             // Table A.1 also permits both layouts in the configurable
             // profile. Preserve the crop, sample depth and tile bytes.
             let mut configurable = case.stream.to_vec();
@@ -342,6 +346,7 @@ mod pixels {
                 (OutputMode::Display, case.display),
             ] {
                 let raw = output(&case, &units, mode);
+                assert_eq!(raw, output(&case, &bare, mode));
                 assert_eq!(raw, output(&case, &configurable, mode));
                 assert_eq!(format!("{:x}", Sha256::digest(raw)), digest);
             }
@@ -495,7 +500,7 @@ mod pixels {
         );
     }
 
-    fn repeat(slot: u8, declaration: Option<u8>) -> Vec<Av2TemporalUnit> {
+    fn repeat(producers: &[u8], slot: u8, declaration: Option<u8>) -> Vec<Av2TemporalUnit> {
         let raw = match declaration {
             None => &[][..],
             Some(0) => &GRAIN_422_8[143..202],
@@ -504,22 +509,24 @@ mod pixels {
         };
         // Explicit order hint 2 and a new grain seed, 0x1234.
         let sef = [6, 0x30, 0xc0 | (slot << 3), 0x14, 0x09, 0x1a, 0x40];
-        assemble(&[GRAIN_422_8, &[1, 8], raw, &sef].concat())
+        assemble(&[producers, &[1, 8], raw, &sef].concat())
     }
 
     #[test]
-    fn show_existing_reuses_only_the_selected_verified_producer() {
-        for slot in [0, 1] {
-            for declaration in [None, Some(slot), Some(1 - slot)] {
-                let units = repeat(slot, declaration);
-                let mut decoder = Decoder::new(OutputMode::Display);
-                decoder.decode_frame(&units[0], 0).unwrap().unwrap();
-                decoder.decode_frame(&units[1], 0).unwrap().unwrap();
-                let result = decoder.decode_frame(&units[2], 0);
-                if declaration == Some(1 - slot) {
-                    assert!(matches!(result, Err(DecodeError::RawHashMismatch)));
-                } else {
-                    assert!(result.unwrap().is_none());
+    fn show_existing_checks_the_selected_slot_even_on_the_first_declaration() {
+        for producers in [GRAIN_422_8, &without_hashes(GRAIN_422_8)] {
+            for slot in [0, 1] {
+                for declaration in [None, Some(slot), Some(1 - slot)] {
+                    let units = repeat(producers, slot, declaration);
+                    let mut decoder = Decoder::new(OutputMode::Display);
+                    decoder.decode_frame(&units[0], 0).unwrap().unwrap();
+                    decoder.decode_frame(&units[1], 0).unwrap().unwrap();
+                    let result = decoder.decode_frame(&units[2], 0);
+                    if declaration == Some(1 - slot) {
+                        assert!(matches!(result, Err(DecodeError::RawHashMismatch)));
+                    } else {
+                        assert!(result.unwrap().is_none());
+                    }
                 }
             }
         }
@@ -588,13 +595,15 @@ mod pixels {
     #[ignore = "requires the AVM v1.0.0 avmdec reference decoder on PATH"]
     fn compare_visible_rows_and_chroma_predictions_with_avm() {
         for case in CASES {
-            let units = assemble(case.stream);
-            for mode in [OutputMode::Reconstruction, OutputMode::Display] {
-                assert_eq!(output(&case, &units, mode), avm_output(&units, mode));
+            for data in [case.stream, &without_hashes(case.stream)] {
+                let units = assemble(data);
+                for mode in [OutputMode::Reconstruction, OutputMode::Display] {
+                    assert_eq!(output(&case, &units, mode), avm_output(&units, mode));
+                }
             }
         }
         for slot in [0, 1] {
-            let units = repeat(slot, Some(slot));
+            let units = repeat(&without_hashes(GRAIN_422_8), slot, Some(slot));
             let mut pictures = decode_mode(&units, OutputMode::Reconstruction);
             let producer = pictures.remove(usize::from(slot));
             let frame = &units[2].frames()[0];

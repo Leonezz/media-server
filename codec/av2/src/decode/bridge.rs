@@ -196,7 +196,7 @@ impl References {
             crop,
             chroma: seq.prefix.chroma_format_idc,
             order_hint: info.order_hint,
-            raw_hash_policy: None,
+            check_redisplay_hashes: false,
         })
     }
 }

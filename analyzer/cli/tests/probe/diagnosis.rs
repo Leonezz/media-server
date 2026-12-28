@@ -537,6 +537,64 @@ fn av2_doctor_does_not_skip_a_broken_producer_when_the_final_display_is_good() {
 
 #[cfg(feature = "deep-analysis")]
 #[test]
+fn av2_high_chroma_pixels_need_no_declaration_and_doctor_reports_only_real_checks() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("chroma.av2");
+    let file = path.to_str().unwrap();
+    let pixel = || {
+        report(&[
+            "video",
+            "pixel",
+            file,
+            "--picture",
+            "0",
+            "--xy",
+            "0,0",
+            "--require-complete",
+        ])
+    };
+    // AVM 1.0.0 10-bit keys. Remove only the prefix metadata group.
+    for (key, hash) in [
+        (
+            &include_bytes!("../../../../codec/av2/tests/data/avm-422-cdef-edge.obu")[..590],
+            27..54,
+        ),
+        (
+            &include_bytes!("../../../../codec/av2/tests/data/avm-444-cdef-edge.obu")[..752],
+            26..53,
+        ),
+    ] {
+        std::fs::write(&path, key).unwrap();
+        let declared = pixel();
+        assert_eq!(
+            declared["data"]["frame"]["picture_hash"]["status"],
+            "verified"
+        );
+
+        let bare = [&key[..hash.start], &key[hash.end..]].concat();
+        std::fs::write(&path, bare).unwrap();
+        let plain = pixel();
+        assert_eq!(plain["data"]["samples"], declared["data"]["samples"]);
+        assert!(plain["data"]["frame"].get("picture_hash").is_none());
+        let doc = report(&["doctor", file, "--decode", "--require-complete"]);
+        let decode = &doc["coverage"]["decode"];
+        assert_eq!(decode["checked"], 1);
+        assert_eq!(decode["failed"], 0);
+        assert!(decode.get("picture_hashes").is_none());
+
+        let mut damaged = key.to_vec();
+        damaged[hash.end - 2] ^= 1;
+        std::fs::write(&path, damaged).unwrap();
+        let doc = json_status(&["doctor", file, "--decode", "--fail-on", "error"], 3);
+        let decode = &doc["coverage"]["decode"];
+        assert_eq!(decode["failed"], 1);
+        assert_eq!(decode["exceptions"][0]["reason"], "picture_hash.mismatch");
+        assert!(decode.get("picture_hashes").is_none());
+    }
+}
+
+#[cfg(feature = "deep-analysis")]
+#[test]
 fn av2_whole_frame_hash_verifies_pixels_without_assigning_component_results() {
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("hash.av2");

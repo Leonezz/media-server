@@ -27,6 +27,15 @@ fn assemble(bytes: &[u8], ranges: &[(usize, usize)]) -> Vec<Av2TemporalUnit> {
     units
 }
 
+fn without_hashes(data: &[u8]) -> Vec<u8> {
+    use wire_codec::WireEncode;
+
+    // The only metadata in these fixtures is the raw frame hash.
+    let mut stream = Av2ObuStream::decode_exact(data).unwrap();
+    stream.obus.retain(|obu| obu.metadata().is_none());
+    stream.encode_to_vec().unwrap()
+}
+
 fn pixel_hash(pictures: &[Picture]) -> String {
     let mut hash = Sha256::new();
     for_each_chunk(pictures, |bytes| hash.update(bytes));
