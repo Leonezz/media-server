@@ -1359,15 +1359,7 @@ fn resampled_rows_keep_alf_and_cross_component_filters_in_the_reference_picture(
     ] {
         let pictures = check_rows(stream, offsets, trace, pixels);
         let frames = assemble(stream);
-        let mut replay = Decoder::with_block_maps(BUDGET);
-        for (i, frame) in frames[..2].iter().enumerate() {
-            let bare = replay.decode_without_block_map(frame).unwrap().unwrap();
-            assert_eq!(bare.block_map(), Err(BlockMapError::Disabled));
-            same_picture(&pictures[i], &bare);
-        }
-        let last = replay.decode(&frames[2]).unwrap().unwrap();
-        same_picture(&pictures[2], &last);
-        assert_eq!(last.block_map(), pictures[2].block_map());
+        let last = replay_last_with_map(&frames, &pictures);
         assert_motion(&last, (0, 0), 0, 1, [32, 0]);
         let sh = &frames[2].slices()[0];
         assert_eq!(sh.sh_alf_cc_cr_aps_id, Some(6));
@@ -1379,6 +1371,75 @@ fn resampled_rows_keep_alf_and_cross_component_filters_in_the_reference_picture(
             assert_eq!(sh.sh_alf_aps_id_chroma, Some(7));
         }
     }
+}
+
+fn replay_last_with_map(frames: &[VvcAccessUnit], pictures: &[Picture]) -> Picture {
+    let mut replay = Decoder::with_block_maps(BUDGET);
+    for (i, frame) in frames[..2].iter().enumerate() {
+        let bare = replay.decode_without_block_map(frame).unwrap().unwrap();
+        assert_eq!(bare.block_map(), Err(BlockMapError::Disabled));
+        same_picture(&pictures[i], &bare);
+    }
+    let last = replay.decode(&frames[2]).unwrap().unwrap();
+    same_picture(&pictures[2], &last);
+    assert_eq!(last.block_map(), pictures[2].block_map());
+    last
+}
+
+// VTM 24.0 low-delay, 144x144 with partial CTUs at the right and
+// bottom, WaveFrontSynchro=1. P: explicit row lengths, SAO and ALF
+// in PH. B: implicit lengths, TMVP and ALF in SH with collocated L1.
+const WPP_CC_P: &[u8] = include_bytes!("../vtm-wpp-ccalf-p.vvc");
+const WPP_CC_B: &[u8] = include_bytes!("../vtm-wpp-ccalf-b.vvc");
+
+#[test]
+fn native_wavefront_keeps_aps_and_motion_when_only_the_last_picture_is_observed() {
+    let p = check_rows(
+        WPP_CC_P,
+        &[283, 221],
+        "4cb8028312b311f67948977653f1cf6684319e2dd3c3d601714f175ce7b1acc3",
+        [
+            "3edb3efab36fe87fda89ccd4ddd88393ed933573a2fe82fea543e874c76474fb",
+            "2dff6809ed1a8f9005d455f46bf1f2702c41fabf572ea13b5182e4f3a608667c",
+            "3145f41e6578783391ffbcca409a72bfeb8c24607bb854f52d652d854c74a0af",
+        ],
+    );
+    let frames = assemble(WPP_CC_P);
+    let ph = frames[1].picture_header();
+    assert_eq!(frames[1].slices()[0].sh_alf_enabled_flag, None);
+    assert_eq!(
+        (ph.ph_alf_cc_cb_aps_id, ph.ph_alf_cc_cr_aps_id),
+        (Some(7), Some(7))
+    );
+    let last = replay_last_with_map(&frames, &p);
+    assert_motion(&last, (0, 0), 0, 1, [32, 0]);
+    assert_motion(&last, (80, 0), 1, 0, [-368, 576]);
+
+    let b = check_rows(
+        WPP_CC_B,
+        &[],
+        "9aa22c2d28518adaa4ccbd3f1cecfe0626a08db747b1502a14022e88d65ddb7b",
+        [
+            "0cb10683878cfa230dd1fc162c3531487aacc05f1678396abd721e835a8593b6",
+            "9ec953738b684376c6a673e4b967d7a5ebdeef5b5e03c1eb6c62399773558c9d",
+            "c185885f53c1298f42f85c792f363befc6e61a9ac5bd1219fd0373482433c60f",
+        ],
+    );
+    let frames = assemble(WPP_CC_B);
+    assert_eq!(frames[1].slices()[0].sh_alf_cc_cr_aps_id, Some(7));
+    assert_eq!(frames[2].slices()[0].sh_alf_cc_cb_aps_id, Some(6));
+    let last = replay_last_with_map(&frames, &b);
+    assert_motion(&last, (76, 0), 1, 0, [-64, 576]);
+    let mv = Translation {
+        ref_idx: 0,
+        reference: VvcReferenceSource::Picture { id: (), poc: 1 },
+        dx_16: 32,
+        dy_16: 0,
+    };
+    assert_eq!(
+        last.block_map().unwrap().at(0, 0).unwrap().motion,
+        InterMotion::Translational([Some(mv); 2])
+    );
 }
 
 #[test]
@@ -1396,6 +1457,8 @@ fn row_failure_points_at_the_subset_and_invalidates_the_prediction_chain() {
         (WPP_IMPLICIT, 1474, 128, 3, 29, 1), // invalid final offset register
         (WPP_IMPLICIT, 1476, 1, 3, 29, 1),   // rbsp_trailing_bits()
         (WPP_INTRA_CCLM, 1505, 1, 1, 14, 1), // after the top-only CCLM CU
+        (WPP_CC_P, 4882, 1, 2, 506, 2),      // PH, missing stop bit
+        (WPP_CC_B, 5520, 1, 2, 355, 2),      // SH, malformed trailing bits
         (RPR_CC_P, 6170, 1, 1, 205, 1),      // Cr CCALF, explicit entry
         (RPR_CC_B, 5302, 1, 1, 144, 1),      // luma ALF, implicit entry
         (WPP_DENSE, 1691, 1, 0, 0, 0),       // CTU row ends before tile
@@ -1407,9 +1470,18 @@ fn row_failure_points_at_the_subset_and_invalidates_the_prediction_chain() {
         let mut damaged = stream.to_vec();
         damaged[byte] ^= mask;
         let frames = assemble(&damaged);
-        for mut decoder in [Decoder::default(), Decoder::with_block_maps(BUDGET)] {
+        for (mut decoder, observe) in [
+            (Decoder::default(), true),
+            (Decoder::with_block_maps(BUDGET), true),
+            (Decoder::with_block_maps(BUDGET), false),
+        ] {
             decoder.decode(&frames[0]).unwrap().unwrap();
-            let error = decoder.decode(&frames[1]).err().unwrap();
+            let result = if observe {
+                decoder.decode(&frames[1])
+            } else {
+                decoder.decode_without_block_map(&frames[1])
+            };
+            let error = result.err().unwrap();
             let DecodeError::Backend(cause) = error else {
                 panic!("unexpected failure at {byte}: {error:?}")
             };
@@ -1426,7 +1498,8 @@ fn row_failure_points_at_the_subset_and_invalidates_the_prediction_chain() {
                 1403 => Some("end_of_slice_one_bit"),
                 1458 => Some("byte_alignment_bit_equal_to_one"),
                 1466 | 1473 | 4773 | 4788 => Some("byte_alignment_bit_equal_to_zero"),
-                1476 | 1505 | 6170 | 5302 => Some("rbsp_alignment_zero_bit"),
+                4882 => Some("rbsp_stop_one_bit"),
+                1476 | 1505 | 6170 | 5302 | 5520 => Some("rbsp_alignment_zero_bit"),
                 _ => None,
             } {
                 let error = source.downcast_ref::<DecodeError>().unwrap();

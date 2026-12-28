@@ -448,6 +448,26 @@ fn use_subset_reader<S>(au: &CodedPicture<'_, S>) -> bool {
         && ph.ph_partition_constraints_override_flag != Some(true)
 }
 
+// At native resolution the sampler verifies the §6.4.4 prediction
+// boundary, then retains the walker's samples. Select it only when
+// disabling the scaled-reference tools has no effect on this picture.
+fn native_wavefront<S>(au: &CodedPicture<'_, S>) -> bool {
+    let config = au.config();
+    let seq = config.sequence();
+    config.picture().tile_count() == 1
+        && seq
+            .prefix
+            .sample_format
+            .is_some_and(|f| f.sps_entropy_coding_sync_enabled_flag)
+        && walker_sequence(config).is_ok()
+        && intra_row_sequence(config)
+        && use_subset_reader(au)
+        && seq.sps_act_enabled_flag != Some(true)
+        && !seq.sps_ciip_enabled_flag
+        && seq.sps_gpm_enabled_flag != Some(true)
+        && mixed_references_supported(au)
+}
+
 fn check_rows<S>(au: &CodedPicture<'_, S>, sao: bool, rows: RowSyntax) -> Result<(), DecodeError> {
     let config = au.config();
     let (width, height) = config.reference_geometry().coded_size();
@@ -604,6 +624,8 @@ impl DecodePath {
             }
         } else if filters == FilterPlan::Separate {
             check_buffers(au.config(), &[], filters)?;
+        } else if native && native_wavefront(au) {
+            sampling = Sampling::PerSample(RowSyntax::Subsets);
         }
         if sampling.wavefront(au) {
             check_wavefront_references(au, batch)?;
