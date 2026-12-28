@@ -1,10 +1,10 @@
 //! Visual objects and video signal information. Object and layer
 //! identifiers have distinct priority fields and version tables.
 use super::codes::{
-    ColourPrimaries, MatrixCoefficients, ObjectType, TransferCharacteristics, Version, VideoFormat,
+    ColourPrimaries, MatrixCoefficients, ObjectType, Priority, TransferCharacteristics, Version,
+    VideoFormat,
 };
-use crate::{VideoResult, error::invalid};
-use std::num::NonZeroU8;
+use crate::VideoResult;
 use wire_codec::{BitCursor, FieldSpec, WireSchema};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, WireSchema)]
@@ -14,17 +14,12 @@ pub struct ObjectIdentifier {
     #[wire(values=Version)]
     pub visual_object_verid: Version,
     /// Decoding priority, where one is the highest.
-    pub visual_object_priority: NonZeroU8,
+    #[wire(values=Priority)]
+    pub visual_object_priority: Priority,
 }
 
-pub(super) fn priority(
-    b: &mut impl BitCursor,
-    field: FieldSpec,
-    name: &'static str,
-) -> VideoResult<NonZeroU8> {
-    b.try_map_bits(field, 3, |v| {
-        NonZeroU8::new(v as u8).ok_or_else(|| invalid(name, v))
-    })
+pub(super) fn priority(b: &mut impl BitCursor, field: FieldSpec) -> VideoResult<Priority> {
+    b.try_map_bits(field, Priority::BITS, |v| Priority::try_from(v as u8))
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, WireSchema)]
@@ -121,11 +116,7 @@ impl VisualObject {
                         Version::BITS,
                         |v| Version::try_from(v as u8),
                     )?,
-                    visual_object_priority: priority(
-                        b,
-                        h.visual_object_priority,
-                        "visual_object_priority",
-                    )?,
+                    visual_object_priority: priority(b, h.visual_object_priority)?,
                 })
             })?)
         } else {

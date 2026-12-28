@@ -79,13 +79,16 @@ fn configuration_and_decode_order_have_independent_physical_coordinates() {
         panic!()
     };
     assert_eq!(object.visual_object_type, ObjectType::Video);
-    assert_eq!(object.identifier.unwrap().visual_object_priority.get(), 1);
+    assert_eq!(
+        object.identifier.unwrap().visual_object_priority,
+        codec_mpeg_video::visual::codes::Priority::Highest
+    );
     assert!(object.signal.is_none());
     let vol = layer(&description, 3);
     assert_eq!(vol.video_object_type_indication, LayerType::AdvancedSimple);
     let params = vol.body.available().unwrap();
     assert_eq!(
-        params.identifier.unwrap().video_object_layer_verid,
+        vol.identifier.unwrap().video_object_layer_verid,
         LayerVersion::Five
     );
     assert_eq!(params.aspect_ratio_info, AspectRatio::Square);
@@ -429,7 +432,6 @@ fn each_known_header_is_bounded_at_the_next_prefix() {
         &[0, 0, 1, 0xff],
         &[0, 0, 1, 0xb1, 1],
         &[0, 0, 1, 0xb0, 1, 0],
-        &[0, 0, 1, 0xb5, 0xa8, 0x13],
         &[0, 0, 1, 0xb3, 0xc0, 0x10, 7],
         &[0, 0, 1, 0xb3, 0, 0x10, 0],
     ] {
@@ -707,4 +709,113 @@ fn an_exhausted_tree_does_not_change_layer_activation_or_skip_validation() {
         "mpeg_video.invalid"
     );
     assert!(Headers::decode_with_exact(&bytes[..], ctx).is_err());
+}
+
+#[test]
+fn absent_layer_identifier_inherits_the_visual_object_across_packets() {
+    // The same rectangular layer as VOL, without its version and priority.
+    const INHERITED: &[u8] = b"\0\0\x01\x20\x08\x84\x40\x03\x28\x28\x20\x60\xa0\xc1";
+    let empty = Context::default();
+    let ctx = check(&[VISUAL, OBJECT].concat(), empty).0.context();
+    let (cfg, tree) = check(INHERITED, ctx);
+    assert_eq!(cfg.context().resolution().unwrap().ticks_per_second(), 12);
+    assert!(!tree.is_partial());
+    let v = layer(&cfg, 0).body.available().unwrap();
+    assert_eq!(
+        v.rectangle
+            .available()
+            .unwrap()
+            .tools
+            .available()
+            .unwrap()
+            .quarter_sample,
+        Some(false)
+    );
+    assert!(plane(&check(P, cfg.context()).0, 0).available().is_ok());
+    let reserved = check(b"\0\0\x01\xb5\xb1\x13", ctx).0.context();
+    let inherited = check(INHERITED, reserved).0;
+    assert_eq!(
+        inherited.context().resolution(),
+        Err(DeferredReason::UnknownLayer)
+    );
+    let overridden = check(VOL, reserved).0.context();
+    assert_eq!(overridden.resolution().unwrap().ticks_per_second(), 12);
+    assert_eq!(
+        check(INHERITED, overridden).0.context().resolution(),
+        Err(DeferredReason::UnknownLayer)
+    );
+    // A sequence boundary restores version 1, even if the next layer
+    // starts without an explicit Visual Object.
+    for reset in [SEQUENCE, END, &[0, 0, 1, 0xb4], &[0, 0, 1, 0xb5, 9]] {
+        let ctx = check(reset, ctx).0.context();
+        assert_eq!(ctx, check(reset, empty).0.context());
+    }
+}
+
+#[test]
+fn unsupported_versions_do_not_activate_a_layout_or_poison_its_replacement() {
+    let active = check(VOL, Context::default()).0.context();
+    for (byte, reason) in [
+        (0xd0, DeferredReason::Studio),
+        (0xd8, DeferredReason::UnknownLayer),
+    ] {
+        let mut raw = VOL.to_vec();
+        raw[5] = byte;
+        let (cfg, tree) = check(&raw, active);
+        assert_eq!(cfg.context().resolution(), Err(reason));
+        assert_eq!(tree.coverage().opaque_ranges, 1);
+        assert_eq!(
+            plane(&check(I, cfg.context()).0, 0).available(),
+            Err(reason)
+        );
+        assert_eq!(check(VOL, cfg.context()).0.context(), active);
+    }
+    for raw in [
+        b"\0\0\x01\x20\x07\x80\x00".as_slice(),
+        b"\0\0\x01\xb5\xa1\x13",
+    ] {
+        let cfg = check(raw, active).0;
+        let (group, tree) = check(b"\0\0\x01\xb3\0\x08\0\x0f", cfg.context());
+        let Header::Group(Section::Deferred(d)) = &group.units()[0].header else {
+            panic!()
+        };
+        assert_eq!(d.reason, DeferredReason::Studio);
+        assert_eq!(d.unparsed_bits, 32..64);
+        assert_eq!(tree.coverage().opaque_ranges, 1);
+    }
+}
+
+#[test]
+fn reserved_priorities_and_zero_fixed_increment_retain_their_wire_values() {
+    let empty = Context::default();
+    for (data, path, start) in [
+        (
+            b"\0\0\x01\xb5\xa8\x13".as_slice(),
+            "unit[0].visual_object.identifier.visual_object_priority",
+            37,
+        ),
+        (
+            b"\0\0\x01\x20\x08\xd4\x0d\x08\0\x65\x05\x04\x0c\x14\x18\x3f",
+            "unit[0].video_object_layer.identifier.video_object_layer_priority",
+            46,
+        ),
+    ] {
+        let (packet, tree) = check(data, empty);
+        field(&tree, path, start, 3, 0);
+        let value = match &packet.units()[0].header {
+            Header::VisualObject(Section::Parsed(v)) => {
+                v.identifier.unwrap().visual_object_priority
+            }
+            Header::Layer(l) => l.identifier.unwrap().video_object_layer_priority,
+            _ => panic!(),
+        };
+        assert!(matches!(
+            value,
+            codec_mpeg_video::visual::codes::Priority::Reserved(_)
+        ));
+        assert_eq!(u8::from(value), 0);
+    }
+    let (cfg, _) = check(b"\0\0\x01\x20\0\x84\x40\x03\x30\x83\x02\x08\x0a\x31", empty);
+    let timing = layer(&cfg, 0).body.available().unwrap().timing;
+    assert_eq!(timing.fixed_vop_time_increment, Some(0));
 }

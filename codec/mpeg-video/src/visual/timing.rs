@@ -75,7 +75,8 @@ impl Resolution {
 pub struct Timing {
     /// Number of subsecond ticks per second.
     pub vop_time_increment_resolution: Resolution,
-    /// Fixed tick interval between successive displayed planes.
+    /// Signalled tick interval in [0, resolution). Zero is retained as
+    /// syntax and cannot serve as a denominator for frame-rate estimates.
     pub fixed_vop_time_increment: Option<u16>,
 }
 impl Timing {

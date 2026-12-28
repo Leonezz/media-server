@@ -1,8 +1,8 @@
 //! Video object layer syntax. Only a fully parsed rectangular layer can
 //! supply the context for the next video object plane.
 use super::{
-    DeferredReason, Section,
-    codes::{AspectRatio, ChromaFormat, LayerType, LayerVersion, Shape, Sprite},
+    Context, DeferredReason, Section,
+    codes::{AspectRatio, ChromaFormat, LayerType, LayerVersion, Priority, Shape, Sprite},
     marker,
     object::priority,
     plane::Layout,
@@ -20,7 +20,22 @@ pub struct LayerIdentifier {
     #[wire(values=LayerVersion)]
     pub video_object_layer_verid: LayerVersion,
     /// Layer priority, with one denoting highest priority.
-    pub video_object_layer_priority: NonZeroU8,
+    #[wire(values=Priority)]
+    pub video_object_layer_priority: Priority,
+}
+
+impl LayerIdentifier {
+    fn read(b: &mut impl BitCursor) -> VideoResult<Self> {
+        let f = Self::F;
+        Ok(Self {
+            video_object_layer_verid: b.try_map_bits(
+                f.video_object_layer_verid,
+                LayerVersion::BITS,
+                |v| LayerVersion::try_from(v as u8),
+            )?,
+            video_object_layer_priority: priority(b, f.video_object_layer_priority)?,
+        })
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, WireSchema)]
@@ -327,10 +342,6 @@ impl Rectangle {
 #[derive(Debug, Clone, PartialEq, Eq, WireSchema)]
 #[wire(spec=media_standards::ISO_14496_2_2004,syntax="6.2.3",semantics="6.3.3")]
 #[wire_transient(
-    is_object_layer_identifier,
-    doc = "Explicit version and priority follow."
-)]
-#[wire_transient(
     vol_control_parameters,
     doc = "Chroma, low delay and buffer model follow."
 )]
@@ -339,8 +350,6 @@ impl Rectangle {
     doc = "Parameters specific to rectangular pictures."
 )]
 pub struct VideoLayer {
-    /// Layer version and priority, if transmitted.
-    pub identifier: Option<LayerIdentifier>,
     /// Pixel aspect ratio code.
     #[wire(values=AspectRatio)]
     pub aspect_ratio_info: AspectRatio,
@@ -360,28 +369,8 @@ pub struct VideoLayer {
 }
 
 impl VideoLayer {
-    fn read(b: &mut impl BitCursor, end: usize) -> VideoResult<Self> {
+    fn read(b: &mut impl BitCursor, version: LayerVersion, end: usize) -> VideoResult<Self> {
         let f = Self::F;
-        let identifier = if b.bit(f.is_object_layer_identifier)? {
-            Some(b.scope(f.identifier, |b| {
-                let m = LayerIdentifier::F;
-                Ok::<_, crate::VideoError>(LayerIdentifier {
-                    video_object_layer_verid: b.try_map_bits(
-                        m.video_object_layer_verid,
-                        LayerVersion::BITS,
-                        |v| LayerVersion::try_from(v as u8),
-                    )?,
-                    video_object_layer_priority: priority(
-                        b,
-                        m.video_object_layer_priority,
-                        "video_object_layer_priority",
-                    )?,
-                })
-            })?)
-        } else {
-            None
-        };
-        let version = identifier.map_or(LayerVersion::One, |i| i.video_object_layer_verid);
         let aspect_ratio_info = b.try_map_bits(f.aspect_ratio_info, AspectRatio::BITS, |v| {
             AspectRatio::try_from(v as u8)
         })?;
@@ -410,7 +399,6 @@ impl VideoLayer {
             Section::defer(b, end, DeferredReason::NonRectangular)?
         };
         Ok(Self {
-            identifier,
             aspect_ratio_info,
             extended_par,
             control,
@@ -424,6 +412,10 @@ impl VideoLayer {
 
 #[derive(Debug, Clone, PartialEq, Eq, WireSchema)]
 #[wire(spec=media_standards::ISO_14496_2_2004,syntax="6.2.3",semantics="6.3.3")]
+#[wire_transient(
+    is_object_layer_identifier,
+    doc = "Explicit version and priority follow."
+)]
 #[wire_scope(video_layer, doc = "Visual object layer parameters.")]
 pub struct Layer {
     /// Signals independent access to this layer.
@@ -431,31 +423,51 @@ pub struct Layer {
     /// Selects the layer coding tools.
     #[wire(values=LayerType)]
     pub video_object_type_indication: LayerType,
+    /// Explicit version and priority. An implicit version is inherited
+    /// from the enclosing visual object, never the previous layer.
+    pub identifier: Option<LayerIdentifier>,
     #[wire(skip)]
     pub body: Section<VideoLayer>,
 }
 impl Layer {
-    pub(super) fn read(b: &mut impl BitCursor, studio: bool, end: usize) -> VideoResult<Self> {
+    pub(super) fn read(b: &mut impl BitCursor, context: Context, end: usize) -> VideoResult<Self> {
         let f = Self::F;
         let random_accessible_vol = b.bit(f.random_accessible_vol)?;
         let video_object_type_indication =
             b.try_map_bits(f.video_object_type_indication, LayerType::BITS, |v| {
                 LayerType::try_from(v as u8)
             })?;
-        let body = match video_object_type_indication {
-            LayerType::SimpleStudio | LayerType::CoreStudio => {
-                Section::defer(b, end, DeferredReason::Studio)?
-            }
-            _ if studio => Section::defer(b, end, DeferredReason::Studio)?,
-            LayerType::Reserved(_) => Section::defer(b, end, DeferredReason::UnknownLayer)?,
-            LayerType::FineGranularityScalable => {
-                Section::defer(b, end, DeferredReason::Scalability)?
-            }
-            _ => Section::Parsed(b.scope(f.video_layer, |b| VideoLayer::read(b, end))?),
+        let early = match video_object_type_indication {
+            LayerType::SimpleStudio | LayerType::CoreStudio => Some(DeferredReason::Studio),
+            _ if context.studio_sequence() => Some(DeferredReason::Studio),
+            LayerType::Reserved(_) => Some(DeferredReason::UnknownLayer),
+            LayerType::FineGranularityScalable => Some(DeferredReason::Scalability),
+            _ => None,
+        };
+        let (identifier, body) = if let Some(reason) = early {
+            (None, Section::defer(b, end, reason)?)
+        } else {
+            let identifier = b
+                .bit(f.is_object_layer_identifier)?
+                .then(|| b.scope(f.identifier, LayerIdentifier::read))
+                .transpose()?;
+            let version = match identifier {
+                Some(id) => id.video_object_layer_verid,
+                None => LayerVersion::try_from(u8::from(context.object_version))?,
+            };
+            let body = match version {
+                LayerVersion::Studio => Section::defer(b, end, DeferredReason::Studio)?,
+                LayerVersion::Reserved(_) => Section::defer(b, end, DeferredReason::UnknownLayer)?,
+                LayerVersion::One | LayerVersion::Two | LayerVersion::Five => {
+                    Section::Parsed(b.scope(f.video_layer, |b| VideoLayer::read(b, version, end))?)
+                }
+            };
+            (identifier, body)
         };
         Ok(Self {
             random_accessible_vol,
             video_object_type_indication,
+            identifier,
             body,
         })
     }

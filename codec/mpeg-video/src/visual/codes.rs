@@ -240,6 +240,16 @@ codes!(ISO_14496_2_2004, Version, "mpeg4_visual.visual_object_verid", "6.3.2", 4
     5 => Five,
 } reserved [0, 3] [6..=15]);
 
+codes!(ISO_14496_2_2004, Priority, "mpeg4_visual.priority", "6.3.2", 3, "priority", {
+    1 => Highest,
+    2 => Two,
+    3 => Three,
+    4 => Four,
+    5 => Five,
+    6 => Six,
+    7 => Lowest,
+} reserved [0] []);
+
 codes!(ISO_14496_2_2004, ObjectType, "mpeg4_visual.visual_object_type", "6.3.2", 4, "visual_object_type", {
     1 => Video,
     2 => StillTexture,

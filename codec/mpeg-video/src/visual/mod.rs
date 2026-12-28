@@ -124,12 +124,14 @@ pub struct Sequence {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Context {
     profile: Option<ProfileLevel>,
+    object_version: codes::Version,
     layout: Result<plane::Layout, DeferredReason>,
 }
 impl Default for Context {
     fn default() -> Self {
         Self {
             profile: None,
+            object_version: codes::Version::One,
             layout: Err(DeferredReason::MissingLayer),
         }
     }
@@ -141,27 +143,35 @@ impl Context {
     pub fn resolution(self) -> Result<Resolution, DeferredReason> {
         self.layout.map(|l| l.resolution)
     }
-    fn studio(self) -> bool {
+    fn studio_sequence(self) -> bool {
         self.profile.is_some_and(ProfileLevel::studio)
+    }
+    fn reset_layer(&mut self) {
+        self.layout = Err(
+            if self.studio_sequence() || self.object_version == codes::Version::Studio {
+                DeferredReason::Studio
+            } else {
+                DeferredReason::MissingLayer
+            },
+        );
     }
     fn apply(&mut self, unit: &Unit) {
         match &unit.header {
             Header::Sequence(sequence) => {
                 self.profile = Some(sequence.profile_and_level_indication);
-                self.layout = Err(if self.studio() {
-                    DeferredReason::Studio
-                } else {
-                    DeferredReason::MissingLayer
-                });
+                self.object_version = codes::Version::One;
+                self.reset_layer();
             }
             Header::SequenceEnd | Header::SessionError => *self = Self::default(),
-            Header::VisualObject(_) | Header::VideoObject => {
-                self.layout = Err(if self.studio() {
-                    DeferredReason::Studio
-                } else {
-                    DeferredReason::MissingLayer
-                });
+            Header::VisualObject(object) => {
+                self.object_version = object
+                    .available()
+                    .ok()
+                    .and_then(|o| o.identifier)
+                    .map_or(codes::Version::One, |id| id.visual_object_verid);
+                self.reset_layer();
             }
+            Header::VideoObject => self.reset_layer(),
             Header::Layer(layer) => self.layout = layer.layout(),
             _ => {}
         }
@@ -239,7 +249,7 @@ impl Unit {
             }
             StartCode::VisualObject => {
                 Header::VisualObject(c.msb_bits(f.visual_object, size, |b| {
-                    if context.studio() {
+                    if context.studio_sequence() {
                         return Section::defer(b, bit_end, DeferredReason::Studio);
                     }
                     let value = VisualObject::read(b)?;
@@ -248,10 +258,10 @@ impl Unit {
                 })?)
             }
             StartCode::Layer(_) => Header::Layer(c.msb_bits(f.video_object_layer, size, |b| {
-                Layer::read(b, context.studio(), bit_end)
+                Layer::read(b, context, bit_end)
             })?),
             StartCode::Group => Header::Group(c.msb_bits(f.group_of_vop, size, |b| {
-                if context.studio() {
+                if matches!(context.layout, Err(DeferredReason::Studio)) {
                     return Section::defer(b, bit_end, DeferredReason::Studio);
                 }
                 let value = Group::read(b)?;
