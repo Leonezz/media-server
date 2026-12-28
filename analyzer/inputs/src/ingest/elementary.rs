@@ -182,6 +182,33 @@ pub fn assemblies(session: &AnalysisSession) -> Option<&AssemblyIndex> {
     Some(&session.builtin()?.container_configs.video_assembly)
 }
 
+/// A record-level colour query is unambiguous only for one output, or
+/// one reconstruction when no picture is displayed. An explicit SEF has
+/// its own presentation settings. An implicit release keeps its producer's.
+pub(crate) fn av2_output_for_record(
+    session: &AnalysisSession,
+    id: FrameId,
+) -> Option<&FrameAssembly> {
+    let graph = session.presentation();
+    let mut displays = graph.displays_for_record(id);
+    let action = match displays.next() {
+        Some(event) if displays.next().is_none() => {
+            let picture = graph.picture(event.target.ok()?)?;
+            if graph.is_explicit_redisplay(event.id) {
+                event.trigger
+            } else {
+                picture.producer
+            }
+        }
+        Some(_) => return None,
+        None => graph.picture(graph.sole_reconstruction(id)?)?.producer,
+    };
+    let first = *graph.action(action)?.units.first()?;
+    assemblies(session)?
+        .for_unit(first)
+        .find(|f| f.coded.start == first.0 as usize)
+}
+
 // AV2 §§6.8.10, 6.10.1 and 6.10.6. A full-stream probe selects no
 // particular operating point. Only report a common description, allowing
 // another applicable declaration to supply unspecified CICP components.

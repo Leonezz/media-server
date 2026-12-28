@@ -877,7 +877,11 @@ impl Av2 {
             color: ColorConversion::new(
                 color.map(analyzer_inputs::av2_signal).unwrap_or_default(),
                 DefaultMatrix::Bt709,
-            ),
+            )
+            .with_container(analyzer_inputs::ingest::av2_container_color(
+                input.session,
+                output,
+            )),
             label: format!("AV2 · {} · {}b", layout.label(), pic.bit_depth()),
         }))
     }

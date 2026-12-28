@@ -21,6 +21,9 @@ mod av2_chroma;
 #[path = "elementary/av2_mlayer.rs"]
 mod av2_mlayer;
 
+#[path = "elementary/av2_mp4.rs"]
+mod av2_mp4;
+
 #[allow(dead_code)]
 #[path = "../../inputs/tests/mpegts/vvc_fixture.rs"]
 mod vvc_fixture;

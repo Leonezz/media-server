@@ -117,27 +117,8 @@ pub fn indexed_video_color(session: &AnalysisSession, id: FrameId) -> Option<Vid
             ))
         }
         codecs::AV2_ID => {
-            use crate::ingest::elementary::{FrameSyntax, assemblies};
-            // An explicit show-existing picture uses that instruction's
-            // presentation settings. An implicit release keeps its producer's.
-            let graph = session.presentation();
-            let mut displays = graph.displays_for_record(id);
-            let action = match displays.next() {
-                Some(event) if displays.next().is_none() => {
-                    let picture = graph.picture(event.target.ok()?)?;
-                    if graph.is_explicit_redisplay(event.id) {
-                        event.trigger
-                    } else {
-                        picture.producer
-                    }
-                }
-                Some(_) => return None,
-                None => graph.picture(graph.sole_reconstruction(id)?)?.producer,
-            };
-            let first = *graph.action(action)?.units.first()?;
-            let frame = assemblies(session)?
-                .for_unit(first)
-                .find(|f| f.coded.start == first.0 as usize)?;
+            use crate::ingest::elementary::{FrameSyntax, av2_output_for_record};
+            let frame = av2_output_for_record(session, id)?;
             let FrameSyntax::Av2 { color, .. } = frame.syntax else {
                 return None;
             };

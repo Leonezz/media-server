@@ -45,11 +45,32 @@ pub fn requires_separate_alpha(session: &crate::AnalysisSession, id: crate::Trac
             .is_some_and(matroska::separate_alpha)
 }
 
+/// AV2-ISOBMFF §3.2.3 applies sample-entry properties to the direct
+/// layer. Resolve its physical X/M numbers in the presentation sample,
+/// which may predate both a renumbering and the sample that released it.
+pub fn av2_container_color(
+    session: &crate::AnalysisSession,
+    output: &elementary::FrameAssembly,
+) -> Option<crate::VideoColor> {
+    use self::mp4::MovieInventory;
+    let elementary::FrameSyntax::Av2 { header, .. } = output.syntax else {
+        return None;
+    };
+    let direct = session.mp4_record(output.record)?.av2_direct_layer?;
+    if (header.xlayer_id(), header.mlayer_id()) != direct {
+        return None;
+    }
+    session.mp4_description(output.record)?.color
+}
+
 /// Colour information belongs to the sample's actual description, even
 /// when another description of its track is now active.
 pub fn video_color(session: &crate::AnalysisSession, id: FrameId) -> Option<crate::VideoColor> {
     use self::matroska::MatroskaSession;
     use self::mp4::MovieInventory;
+    if session.frame(id)?.codec == crate::codecs::AV2 {
+        return av2_container_color(session, elementary::av2_output_for_record(session, id)?);
+    }
     if let Some(desc) = session.mp4_description(id) {
         return desc.color;
     }

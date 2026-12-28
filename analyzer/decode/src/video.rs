@@ -135,8 +135,12 @@ impl<T: PictureDecoder> Decoder<T> {
             .0
             .decode(session, frame, purpose, capture, cancelled, blocked)
             .map(|mut picture| {
-                let container = analyzer_inputs::ingest::video_color(session, frame.id);
-                picture.color = picture.color.with_container(container);
+                // AV2 resolves the selected layer and its description at
+                // the output action. A record can release multiple pictures.
+                if frame.codec != analyzer_inputs::codecs::AV2 {
+                    let container = analyzer_inputs::ingest::video_color(session, frame.id);
+                    picture.color = picture.color.with_container(container);
+                }
                 picture
             });
         match decoded {
