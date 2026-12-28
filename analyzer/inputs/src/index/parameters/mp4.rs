@@ -3,8 +3,8 @@
 //! or replay the adapter's journal in the published analysis session.
 
 use super::{
-    Owners, ParameterEffect, ParameterPhase, ParameterSnapshot, ParameterTimeline, Position,
-    VideoParameters,
+    BoundaryKind, Owners, ParameterEffect, ParameterPhase, ParameterSnapshot, ParameterTimeline,
+    Position, VideoParameters,
 };
 use crate::ingest::presentation::InBandConfiguration;
 use crate::{DescriptionId, FrameId, MediaFrame, SubUnitId, TrackId, codecs};
@@ -275,7 +275,12 @@ impl Track {
                 next.slots.clear();
                 self.pending.clear();
             }
-            timeline.record_frame(frame.id, boundary, next.clone());
+            let kind = match (phase, batch.first_tail_ordinal) {
+                (Phase::Prefix, _) => BoundaryKind::Picture,
+                (Phase::Tail, Some(first)) => BoundaryKind::Tail(first),
+                _ => BoundaryKind::Sequential,
+            };
+            timeline.record_boundary(frame.id, boundary, next.clone(), kind);
             if phase == Phase::Prefix {
                 publication = self.finish_prefix(batch.inband_config, batch.reset);
             }

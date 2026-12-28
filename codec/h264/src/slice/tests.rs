@@ -673,6 +673,45 @@ fn avcc_only_applies_in_band_parameters_to_subsequent_nalus() {
 }
 
 #[test]
+fn avcc_committed_picture_keeps_its_pps_for_all_slices() {
+    use crate::avcc::AvccSampleParameters;
+    use wire_codec::ByteReader;
+
+    let (s, mut p) = params();
+    let current = AvcParameterSets::from_avcc(&avcc(&s, &p));
+    p.pic_init_qp_minus26 += 1;
+    let next = AvcParameterSets::from_avcc(&avcc(&s, &p));
+    let (slice, _) = coded(7);
+    let replacement = p.try_to_nalu().unwrap().encode_to_bytes().unwrap();
+    let mut sample = Vec::new();
+    for nal in [&slice, &replacement, &slice] {
+        sample.push(nal.len() as u8);
+        sample.extend_from_slice(nal);
+    }
+    let ctx = AvccSampleParameters {
+        picture: &current,
+        deferred: Some((1, &next)),
+    };
+    let mut plain = ByteReader::from_slice(&sample);
+    let parsed = AvccNaluStream::decode_wire_with(&mut plain, (1, ctx)).unwrap();
+    assert_eq!(plain.remaining(), 0);
+    let report = AvccNaluStream::inspect_slice_with(&sample, (1, ctx));
+    assert_eq!(report.parsed.unwrap(), parsed);
+    assert!(report.tree.diagnostics.is_empty());
+    let qp = |tree: &wire_codec::SyntaxTree, index| {
+        tree.find_by_path(&format!("entry[{index}].nalu.slice_header.slice_qp_y"))
+            .unwrap()
+            .value
+            .clone()
+    };
+    assert_eq!(qp(&report.tree, 0), SyntaxValue::Int(21));
+    assert_eq!(qp(&report.tree, 2), SyntaxValue::Int(21));
+    let sequential = AvccNaluStream::inspect_slice_with(&sample, (1, &current));
+    assert_eq!(sequential.parsed.unwrap(), parsed);
+    assert_eq!(qp(&sequential.tree, 2), SyntaxValue::Int(22));
+}
+
+#[test]
 fn avcc_uses_the_referenced_sps_for_high_444_scaling_lists() {
     let (mut s, mut p) = params();
     s.seq_parameter_set_id = 1;

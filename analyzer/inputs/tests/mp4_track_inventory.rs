@@ -1386,6 +1386,152 @@ mod parameter_batches {
         );
     }
 
+    fn high_444_pair(mut sps: Sps, mut pps: Pps, id: u8) -> (Bytes, Bytes) {
+        use wire_codec::{BitEncode, BitWrite, MsbBitWriter};
+
+        let high = wire_codec::nalu::split_annexb_nalus(Bytes::from_static(include_bytes!(
+            "../../decode/tests/pq-avc.h264"
+        )));
+        let mut profile = Sps::from_complete_ebsp(&high[0][NalUnit::HEADER_LEN..])
+            .unwrap()
+            .profile_idc_related
+            .unwrap();
+        profile.chroma_format_idc = ChromaFormatIdc::Chroma444;
+        profile.separate_colour_plane_flag = Some(false);
+        sps.profile_idc = 244;
+        sps.profile_idc_related = Some(profile);
+        sps.seq_parameter_set_id = id;
+        let sps = sps.try_to_nalu().unwrap().encode_to_bytes().unwrap();
+        pps.pic_parameter_set_id = id;
+        pps.seq_parameter_set_id = id;
+        pps.more_data = None;
+        let mut bits = MsbBitWriter::new();
+        pps.encode_bits(&mut bits).unwrap();
+        bits.write_bit(true); // transform_8x8_flag
+        bits.write_bit(true); // pic_scaling_matrix_present_flag
+        bits.write_bits(12, 0).unwrap(); // twelve 4:4:4 scaling list flags
+        bits.write_se(2).unwrap();
+        bits.write_rbsp_trailing_bits();
+        let pps = [&[0x68][..], &bits.into_ebsp_bytes()].concat();
+        (sps, pps.into())
+    }
+
+    fn assert_444_pps_inspection(session: &AnalysisSession, frame: &MediaFrame, index: usize) {
+        assert!(!frame.is_corrupted);
+        for anchor in [
+            EntityAnchor::SubUnit(frame.sub_units[index]),
+            EntityAnchor::Frame(frame.id),
+        ] {
+            let stack = session.resolve_lineage(anchor);
+            let view = inspect_lineage_node(session, stack.active_node().unwrap()).unwrap();
+            assert_eq!(view.error_message, None);
+            assert_eq!(
+                view.tree
+                    .find_by_path("second_chroma_qp_index_offset")
+                    .map(|n| &n.value),
+                Some(&SyntaxValue::Int(2)),
+                "{anchor:?}: {:?}",
+                view.tree.diagnostics
+            );
+        }
+    }
+
+    #[test]
+    fn avc3_prefix_pps_uses_the_last_sps_in_its_batch() {
+        let (entry, mut sps, pps, idr) = avc3_fixture();
+        let idr = prefixed(&idr);
+        sps.seq_parameter_set_id = 1;
+        let earlier = sps.try_to_nalu().unwrap().encode_to_bytes().unwrap();
+        let (last, pps) = high_444_pair(sps, pps, 1);
+        let sample = [
+            prefixed(&earlier),
+            prefixed(&pps),
+            prefixed(&last),
+            idr.clone(),
+        ]
+        .concat();
+        let session = single_video_file(entry, &[&idr, &sample, &idr]);
+        assert_444_pps_inspection(&session, samples(&session)[1], 1);
+    }
+
+    #[test]
+    fn avc3_tail_pps_inspection_uses_the_sps_from_its_own_batch() {
+        let (entry, sps, pps, idr) = avc3_fixture();
+        let idr = prefixed(&idr);
+        let (sps, pps) = high_444_pair(sps, pps, 1);
+        for (first, second, pps_index) in [(&pps, &sps, 1), (&sps, &pps, 2)] {
+            let sample = [idr.clone(), prefixed(first), prefixed(second)].concat();
+            let session = single_video_file(entry.clone(), &[&idr, &sample, &idr]);
+            let frames = samples(&session);
+            let frame = frames[1];
+            let unit = frame.sub_units[pps_index];
+            let current = session.avc_decoder_parameters(frame.id).unwrap();
+            assert!(current.decoder_ebsp(1).is_none());
+            let next = session.avc_decoder_parameters(frames[2].id).unwrap();
+            assert_eq!(next.decoder_ebsp(1), Some((&sps[1..], &pps[1..])));
+            assert_444_pps_inspection(&session, frame, pps_index);
+            let sets = session.avc_parameter_sets(unit).unwrap();
+            let parsed = sets
+                .inspect_pps(pps.slice(NalUnit::HEADER_LEN..))
+                .parsed
+                .unwrap();
+            assert_eq!(parsed.more_data.unwrap().second_chroma_qp_index_offset, 2);
+            let encoded = analyzer_inputs::avc_units(&session, frame.id)
+                .unwrap()
+                .nth(pps_index)
+                .unwrap()
+                .unwrap();
+            assert!(std::ptr::eq(encoded.parameters, sets));
+        }
+    }
+
+    #[test]
+    fn avc3_tail_pps_inspection_survives_omission_but_not_a_failed_transaction() {
+        use mp4_adapter::demux::SampleParameters;
+
+        let (entry, sps, pps, idr) = avc3_fixture();
+        let idr = prefixed(&idr);
+        let original = pps.try_to_nalu().unwrap().encode_to_bytes().unwrap();
+        let (sps, pps) = high_444_pair(sps, pps, 0);
+        let mut sample = prefixed(&original).repeat(SampleParameters::MAX_CHANGES);
+        sample.extend_from_slice(&idr);
+        sample.extend(prefixed(&pps));
+        sample.extend(prefixed(&sps));
+        sample.extend_from_slice(&idr);
+        let mut failed = sample.clone();
+        failed.extend(prefixed(&[0x68]));
+        let session = single_video_file(entry, &[&idr, &failed, &sample, &idr]);
+        let frames = samples(&session);
+        let rejected = frames[1];
+        assert!(rejected.is_corrupted);
+        assert!(session.parameter_changes(rejected.id).is_empty());
+        let frame = frames[2];
+        let n = SampleParameters::MAX_CHANGES;
+        assert_eq!(session.parameter_changes(frame.id).len(), n);
+        // The chroma change invalidates PPS 0 before installing SPS 0 and PPS 0.
+        assert_eq!(session.parameter_coverage().omitted_changes, 3);
+        for index in [n, n + 3] {
+            let sets = session.avc_parameter_sets(frame.sub_units[index]).unwrap();
+            assert_eq!(sets.decoder_ebsp(0).unwrap().1, &original[1..]);
+        }
+        let unit = frame.sub_units[n + 1];
+        let sets = session.avc_parameter_sets(unit).unwrap();
+        assert_eq!(sets.decoder_ebsp(0), Some((&sps[1..], &pps[1..])));
+        let stack = session.resolve_lineage(EntityAnchor::SubUnit(unit));
+        let view = inspect_lineage_node(&session, stack.active_node().unwrap()).unwrap();
+        assert_eq!(view.error_message, None);
+        assert_eq!(
+            view.tree
+                .find_by_path("second_chroma_qp_index_offset")
+                .unwrap()
+                .value,
+            SyntaxValue::Int(2)
+        );
+        let invalid = rejected.sub_units[n + 1];
+        let previous = session.avc_parameter_sets(invalid).unwrap();
+        assert_eq!(previous.decoder_ebsp(0).unwrap().1, &original[1..]);
+    }
+
     #[test]
     fn consecutive_tails_resolve_to_the_pps_from_the_previous_sample() {
         let (entry, _, mut pps, idr) = avc3_fixture();

@@ -22,8 +22,8 @@ use tokio_util::bytes::Bytes;
 use wire_codec::WireDecode;
 
 use crate::{
-    AnalysisSession, ByteSource, ConfigurationUpdate, FrameId, SnapshotVec, SubUnit, SubUnitId,
-    SubUnitKind,
+    AnalysisSession, ByteSource, ConfigurationUpdate, FrameId, MediaFrame, SnapshotVec, SubUnit,
+    SubUnitId, SubUnitKind,
 };
 
 #[derive(Debug, Clone, Default)]
@@ -173,10 +173,25 @@ struct Position {
     after: usize,
 }
 
+/// The phase boundary belongs to this record only. A following sample
+/// inherits the decoder state without inheriting an earlier NAL ordinal.
+#[derive(Clone, Copy, Debug)]
+enum BoundaryKind {
+    Sequential,
+    Picture,
+    Tail(usize),
+}
+
+#[derive(Clone, Debug)]
+struct ParameterBoundary {
+    snapshot: ParameterSnapshot,
+    kind: BoundaryKind,
+}
+
 /// One entry per change, shared by recording, packet and HTTP inspection.
 #[derive(Clone, Debug, Default)]
 pub(crate) struct ParameterTimeline {
-    changes: imbl::OrdMap<(FrameId, usize), ParameterSnapshot>,
+    changes: imbl::OrdMap<(FrameId, usize), ParameterBoundary>,
     declarations: imbl::HashMap<FrameId, SnapshotVec<ParameterDeclaration>>,
     attempts: imbl::HashMap<FrameId, Arc<Vec<ParameterChange>>>,
     retained: usize,
@@ -225,7 +240,7 @@ impl ParameterTimeline {
     pub(super) fn snapshot(&self, frame: FrameId, start: usize) -> Option<&ParameterSnapshot> {
         self.changes
             .get_prev(&(frame, start))
-            .map(|(_, value)| value)
+            .map(|(_, boundary)| &boundary.snapshot)
     }
 
     pub(crate) fn at_frame(&self, frame: FrameId, start: usize) -> &VideoParameters {
@@ -246,6 +261,16 @@ impl ParameterTimeline {
     }
 
     fn record_frame(&mut self, frame: FrameId, offset: usize, next: ParameterSnapshot) {
+        self.record_boundary(frame, offset, next, BoundaryKind::Sequential);
+    }
+
+    fn record_boundary(
+        &mut self,
+        frame: FrameId,
+        offset: usize,
+        next: ParameterSnapshot,
+        kind: BoundaryKind,
+    ) {
         // An in-band NAL can end at the start of a configuration record.
         // The later snapshot owns that offset. Late inserts stay in wire order.
         let previous = self.at_frame(frame, offset);
@@ -256,7 +281,13 @@ impl ParameterTimeline {
             _ => false,
         };
         if !unchanged {
-            self.changes.insert((frame, offset), next);
+            self.changes.insert(
+                (frame, offset),
+                ParameterBoundary {
+                    snapshot: next,
+                    kind,
+                },
+            );
         }
     }
 
@@ -520,8 +551,40 @@ impl ParameterTimeline {
     }
 }
 
+/// A sample's picture state and, when present, its deferred parameter batch.
+/// An individual unit only carries the table used to interpret that unit.
+#[derive(Clone, Copy)]
+pub(crate) enum SampleContext<'a> {
+    Sequential(&'a VideoParameters),
+    Committed {
+        picture: &'a VideoParameters,
+        deferred: Option<(usize, &'a VideoParameters)>,
+    },
+}
+
+impl<'a> SampleContext<'a> {
+    pub(crate) fn current(self) -> &'a VideoParameters {
+        match self {
+            Self::Sequential(sets) => sets,
+            Self::Committed { picture, .. } => picture,
+        }
+    }
+}
+
+impl<'a> From<&'a VideoParameters> for SampleContext<'a> {
+    fn from(current: &'a VideoParameters) -> Self {
+        Self::Sequential(current)
+    }
+}
+
 pub(crate) trait ParameterQuery {
     fn video_parameters(&self, frame: Option<FrameId>, start: usize) -> &VideoParameters;
+    fn physical_parameters(
+        &self,
+        frame: Option<&MediaFrame>,
+        range: &std::ops::Range<usize>,
+    ) -> SampleContext<'_>;
+    fn unit_parameters(&self, unit: &SubUnit) -> &VideoParameters;
 }
 
 impl ParameterQuery for AnalysisSession {
@@ -534,6 +597,73 @@ impl ParameterQuery for AnalysisSession {
             .map_or(&VideoParameters::Missing, |changes| {
                 changes.at_frame(frame.id, start)
             })
+    }
+
+    fn physical_parameters(
+        &self,
+        frame: Option<&MediaFrame>,
+        range: &std::ops::Range<usize>,
+    ) -> SampleContext<'_> {
+        let Some(frame) = frame else {
+            return (&VideoParameters::Missing).into();
+        };
+        let Some(timeline) = self
+            .builtin()
+            .and_then(|s| s.video(frame.codec.id()?)?.parameters(frame.track_id))
+        else {
+            return (&VideoParameters::Missing).into();
+        };
+        let current = timeline.at_frame(frame.id, range.start);
+        // Only exact boundaries on this sample establish batching. A failed
+        // transaction cannot inherit the preceding sample's physical order.
+        let deferred = timeline
+            .changes
+            .get(&(frame.id, frame.payload_range.end))
+            .and_then(|boundary| match boundary.kind {
+                BoundaryKind::Tail(first) => Some((first, &boundary.snapshot.sets)),
+                _ => None,
+            });
+        if *range == frame.payload_range {
+            // Even without a tail, replaying an earlier SPS in physical
+            // order can undo the last SPS chosen by the prefix batch.
+            if deferred.is_some()
+                || timeline
+                    .changes
+                    .get(&(frame.id, range.start))
+                    .is_some_and(|boundary| matches!(boundary.kind, BoundaryKind::Picture))
+            {
+                return SampleContext::Committed {
+                    picture: current,
+                    deferred,
+                };
+            }
+            return current.into();
+        }
+        // Only an exact match in the physical tail can use its SPS table.
+        // The inspector receives a byte range, without the sub-unit ID.
+        if let Some((first, tail)) = deferred
+            && let Some(ids) = frame.sub_units.get(first..)
+            && let Ok(i) = ids.binary_search_by_key(&range.start, |&id| {
+                self.sub_unit(id).map_or(usize::MAX, |u| u.byte_range.start)
+            })
+            && let Some(unit) = self.sub_unit(ids[i])
+            && unit.byte_range == *range
+            && unit.inspect_target == crate::targets::H264_PPS
+        {
+            return tail.into();
+        }
+        current.into()
+    }
+
+    fn unit_parameters(&self, unit: &SubUnit) -> &VideoParameters {
+        // AVC batches process all SPSs before any PPS, including those
+        // earlier on the wire. VCLs always retain the picture's snapshot.
+        if unit.inspect_target == crate::targets::H264_PPS {
+            return self
+                .physical_parameters(self.frame(unit.frame_id), &unit.byte_range)
+                .current();
+        }
+        self.video_parameters(Some(unit.frame_id), unit.byte_range.start)
     }
 }
 

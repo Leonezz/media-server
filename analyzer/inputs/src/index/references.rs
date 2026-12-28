@@ -562,7 +562,8 @@ pub trait DecoderParameters {
     -> Option<&SnapshotVec<SubUnitId>>;
     /// Resolve the snapshot at this NAL's position. An individual NAL takes
     /// effect at its end. A sample interpreter may instead commit prefix and
-    /// tail batches on opposite sides of the coded picture.
+    /// tail batches on opposite sides of the coded picture. PPS inspection
+    /// uses the SPS table of its own batch even when the SPS follows it.
     fn avc_parameter_sets(&self, unit: SubUnitId) -> Option<&codec_h264::slice::AvcParameterSets>;
     fn hevc_parameter_sets(&self, unit: SubUnitId)
     -> Option<&codec_hevc::slice::HevcParameterSets>;
@@ -655,7 +656,7 @@ impl DecoderParameters for AnalysisSession {
         ) {
             return None;
         }
-        match self.video_parameters(Some(unit.frame_id), unit.byte_range.start) {
+        match self.unit_parameters(unit) {
             VideoParameters::Avc(sets) => Some(sets),
             _ => None,
         }
