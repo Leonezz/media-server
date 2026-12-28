@@ -6,7 +6,7 @@ use std::ops::Range;
 
 use bytes::Bytes;
 use wire_codec::{
-    BitCursor, BitGroupRange, Graft, InspectReport, ScopeSpec, SyntaxTree, WireInspect,
+    BitCursor, BitGroupRange, Graft, GraftError, InspectReport, ScopeSpec, SyntaxTree, WireInspect,
 };
 
 use crate::{EntropySegment, JpegImage};
@@ -25,6 +25,12 @@ pub fn inspect(
     focus: Option<usize>,
     cancelled: &mut dyn FnMut() -> bool,
 ) -> InspectReport<JpegImage, DecodeError> {
+    if cancelled() {
+        return InspectReport {
+            parsed: Err(DecodeError::Cancelled),
+            tree: SyntaxTree::default(),
+        };
+    }
     let InspectReport { parsed, mut tree } = JpegImage::inspect_bytes(raw.clone());
     let parsed = (|| {
         if cancelled() {
@@ -66,6 +72,14 @@ pub(super) struct Inspector<'a> {
     next: usize,
 }
 
+/// Only successfully decoded MCUs can become folded ranges. A failed
+/// interval keeps its raw bytes if there is no room for the failure tree.
+pub(super) enum Detail {
+    Folded,
+    Validated(SyntaxTree),
+    Failed(SyntaxTree),
+}
+
 impl Inspector<'_> {
     pub fn window(&self, range: &Range<usize>) -> Window {
         let focus = match self.focus {
@@ -80,7 +94,7 @@ impl Inspector<'_> {
         range: Range<usize>,
         mcus: Range<usize>,
         total: usize,
-        detail: Option<SyntaxTree>,
+        detail: Detail,
     ) -> DecodeResult<()> {
         let fields = &mut self.tree.nodes[self.next..];
         let Some(index) = fields
@@ -98,21 +112,29 @@ impl Inspector<'_> {
         if field.span.byte_range() != range {
             return Err(invalid("entropy_offset", range.start as i64));
         }
-        if let Some(detail) = detail {
-            let parent = field.id;
+        let parent = field.id;
+        let validated = !matches!(&detail, Detail::Failed(_));
+        if let Detail::Validated(detail) | Detail::Failed(detail) = detail {
             let root = detail
                 .root()
                 .ok_or_else(|| invalid("entropy_root", range.start as i64))?;
-            self.tree.try_graft(
+            match self.tree.try_graft(
                 parent,
                 Graft::Selected {
                     tree: &detail,
                     roots: &[root.id],
                     byte_shift: range.start as u32,
                 },
-            )?;
-        } else {
-            field.value = groups(mcus, total)?.into();
+            ) {
+                Ok(_) => return Ok(()),
+                Err(GraftError::Budget | GraftError::Depth) => {
+                    self.tree.mark_output_budget_exhausted()
+                }
+                Err(e) => return Err(e.into()),
+            }
+        }
+        if validated {
+            self.tree.nodes[parent.index()].value = groups(mcus, total)?.into();
         }
         Ok(())
     }

@@ -15,7 +15,7 @@ use super::{
     block::BlockReader,
     error::invalid,
     idct::Block,
-    page::{Inspector, Replay, State, Window},
+    page::{Detail, Inspector, Replay, State, Window},
     plan::{Plan, Scan},
     trace::Target,
 };
@@ -81,10 +81,12 @@ pub(super) fn read(
                     }
                     if result.is_ok() {
                         detail.parsed?;
+                        Detail::Validated(detail.tree)
+                    } else {
+                        Detail::Failed(detail.tree)
                     }
-                    Some(detail.tree)
                 } else {
-                    None
+                    Detail::Folded
                 };
                 let projection = view.attach(range, mcus, scan.mcus.len(), detail);
                 // A tree budget error must not replace a bitstream failure.

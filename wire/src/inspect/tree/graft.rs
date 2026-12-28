@@ -65,6 +65,22 @@ impl Diagnostic for GraftError {
 }
 
 impl SyntaxTree {
+    /// Record that an optional projection would exceed the tree budget.
+    /// A failed [Self::try_graft] leaves the tree untouched. A caller that
+    /// keeps the partial view can report that limit here without changing
+    /// the underlying parse result or duplicating a prior diagnostic.
+    pub fn mark_output_budget_exhausted(&mut self) {
+        self.output_budget_exhausted = true;
+        if !self.has_budget_diagnostic() {
+            let end = self.root().map_or(BitPos::from_byte(0), |r| r.span.end);
+            self.diagnostics.push(SyntaxDiagnostic {
+                node_id: NodeId(0),
+                span: BitSpan::empty(end, BitOrder::Msb0),
+                message: super::BUDGET_EXHAUSTED_MESSAGE.into(),
+            });
+        }
+    }
+
     /// Clear a branch on a private candidate before replacing its children
     /// with [Self::try_graft]. A lazy branch may have been appended after
     /// unrelated siblings. Keep all their links and return the id translation
@@ -258,15 +274,7 @@ impl SyntaxTree {
             }
         }
         if src.output_budget_exhausted {
-            self.output_budget_exhausted = true;
-            if !self.has_budget_diagnostic() {
-                let end = self.root().map_or(BitPos::from_byte(0), |r| r.span.end);
-                self.diagnostics.push(SyntaxDiagnostic {
-                    node_id: NodeId(0),
-                    span: BitSpan::empty(end, BitOrder::Msb0),
-                    message: super::BUDGET_EXHAUSTED_MESSAGE.into(),
-                });
-            }
+            self.mark_output_budget_exhausted();
         }
     }
 }

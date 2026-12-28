@@ -17,10 +17,10 @@ fn open(samples: &[&[u8]]) -> AnalysisSession {
         \x86\x87V_MJPEG\x1f\x43\xb6\x75\xff\xe7\x80"
         .to_vec();
     for (i, raw) in samples.iter().enumerate() {
-        let len = u16::try_from(raw.len() + 4).unwrap();
-        assert!(len < 0x3fff);
+        let len = u32::try_from(raw.len() + 4).unwrap();
+        assert!(len < 0x1f_ffff);
         file.push(0xa3);
-        file.extend((len | 0x4000).to_be_bytes());
+        file.extend_from_slice(&(len | 0x20_0000).to_be_bytes()[1..]);
         file.push(0x81);
         file.extend((40 * i as i16).to_be_bytes());
         file.push(0x80);
@@ -364,4 +364,22 @@ fn byte_focused_inspection_projects_jpeg_entropy_in_the_owning_record() {
         );
         assert!(read(&s, unit, None, &mut || true).is_err());
     }
+}
+
+#[test]
+fn inspection_budget_is_not_a_jpeg_unit_error() {
+    let mut data = vector!("rgb").0.to_vec();
+    let end = data.len() - 2;
+    data.splice(
+        end..end,
+        std::iter::repeat_n([0xff, 0xfe, 0, 2], 32768).flatten(),
+    );
+    let s = open(&[&data]);
+    let id = s.frames[0].sub_units[0];
+    let unit = s.sub_unit(id).unwrap();
+    let read = analyzer_decode::playback().unit_inspector(&s, id).unwrap();
+    let page = read(&s, unit, None, &mut || false).unwrap();
+    assert_eq!(page.error_message, None);
+    assert!(page.tree.output_budget_exhausted);
+    assert_eq!(page.tree.diagnostics.len(), 1);
 }
