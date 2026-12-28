@@ -932,3 +932,116 @@ fn column_slices_preserve_joint_intra_cus_in_inter_pictures() {
         None,
     );
 }
+
+const CCALF_P: &[u8] = include_bytes!("../../../vtm-slices-joint128-ccalf-p.vvc");
+const CCALF_I_HASH: &str = "21eff921241ee250d1e553745411d4bb844b796484dd8782976d6f22af6c46bf";
+
+#[test]
+fn every_column_uses_the_active_alf_sets_after_sao_before_reference_use() {
+    // VTM 24.0, 384x384, three 128-wide slices. The coded APS IDs
+    // move from 7 to 6 after a referenced P picture. The CC filters
+    // read pre-ALF luma, including SAO changes, at both boundaries.
+    let pictures = alongside(CCALF_P, BUDGET);
+    assert_eq!(
+        trace_digest(&pictures, true),
+        "e2be494edb42d713929a8bbcd8179b41c79fda885fab0c06fa4fef440fcba0c6"
+    );
+    let mut replay = Decoder::with_block_maps(BUDGET);
+    let frames = assemble(CCALF_P);
+    assert_eq!(frames.len(), 3);
+    for ((frame, pic), (aps, hash)) in frames.iter().zip(&pictures).zip([
+        (7, CCALF_I_HASH),
+        (
+            7,
+            "52b354e7b23fc371e2c89efee19f3cff12a37370fd853ca45954270e86196499",
+        ),
+        (
+            6,
+            "4b83a947da8c419e2afd478d9764b349d86a5c01890acfde321a56717b40ff30",
+        ),
+    ]) {
+        assert_eq!(frame.slices().len(), 3);
+        for sh in frame.slices() {
+            assert_eq!(sh.sh_alf_aps_id_luma, [aps]);
+            assert_eq!(sh.sh_alf_aps_id_chroma, Some(aps));
+            assert_eq!(sh.sh_alf_cc_cb_aps_id, Some(aps));
+            assert_eq!(sh.sh_alf_cc_cr_aps_id, Some(aps));
+        }
+        assert_eq!(native_sha256(pic), hash);
+        let bare = replay.decode_without_block_map(frame).unwrap().unwrap();
+        assert_eq!(native_sha256(&bare), hash);
+        assert_eq!(bare.block_map(), Err(BlockMapError::Disabled));
+    }
+}
+
+#[test]
+fn ph_filters_clip_at_either_a_slice_or_a_tile_boundary() {
+    // VTM 24.0 signalled disabled CC filters in the PH while coding
+    // their CTU syntax. Enable both with APS 7 and realign the PH.
+    // DecoderApp then matches the encoder reconstruction byte for byte.
+    let open = include_bytes!("../../../vtm-wpp-slices-joint128-ccalf-ph.vvc");
+    let closed = include_bytes!("../../../vtm-wpp-slices-joint128-ccalf-ph-off.vvc");
+    // The two independent VTM encodings differ only in these PPS flags.
+    let mut tiles = *closed;
+    tiles[126] ^= 0x20;
+    tiles[127] ^= 0x04;
+    let closed_hash = "defaa4388ba7f00f893e351f73c0a167833c9a12333ca92e074dc9c0d0255dc7";
+    for (bytes, tile, slice, hash) in [
+        (&open[..], true, true, CCALF_I_HASH),
+        (closed, true, false, closed_hash),
+        (&tiles, false, true, closed_hash),
+    ] {
+        let frame = &assemble(bytes)[0];
+        let pps = frame.config().picture();
+        let grid = pps.grid.as_ref().unwrap();
+        assert_eq!(grid.pps_loop_filter_across_tiles_enabled_flag, Some(tile));
+        assert_eq!(grid.pps_loop_filter_across_slices_enabled_flag, Some(slice));
+        assert_eq!(pps.pps_alf_info_in_ph_flag, Some(true));
+        assert_eq!(pps.pps_sao_info_in_ph_flag, Some(true));
+        let ph = frame.picture_header();
+        assert_eq!(ph.ph_alf_aps_id_luma, [7]);
+        assert_eq!(ph.ph_alf_aps_id_chroma, Some(7));
+        assert_eq!(ph.ph_alf_cc_cb_aps_id, Some(7));
+        assert_eq!(ph.ph_alf_cc_cr_aps_id, Some(7));
+        assert!(
+            frame
+                .slices()
+                .iter()
+                .all(|sh| sh.sh_alf_enabled_flag.is_none())
+        );
+        let pictures = alongside(bytes, BUDGET);
+        assert_eq!(native_sha256(&pictures[0]), hash);
+        assert_eq!(
+            trace_digest(&pictures, true),
+            "5fdc65a4c032138f8d7730871fa1d5501aad95cde22f27f912846dffe2224f57"
+        );
+    }
+    // Restore the original PH. DecoderApp rejects the first row.
+    assert_eq!(&open[250..255], &[0x88, 0x04, 0xff, 0xff, 0x9c]);
+    let broken = [&open[..253], &[0x87], &open[255..]].concat();
+    check_bad_tail(
+        open,
+        &broken,
+        0,
+        "VVC slice 0, CABAC subset 0 at slice data RBSP byte 0, local CTU row 0",
+        Some("end_of_subset_one_bit"),
+    );
+}
+
+#[test]
+fn column_filters_cannot_silently_borrow_another_slices_aps() {
+    // Repeat APS 7 under ID 6. Redirect just one luma, chroma or
+    // cross-component reference in the middle slice. VTM decodes all
+    // four streams identically, but the shared filter requires one binding.
+    let mut aps = CCALF_P[137..245].to_vec();
+    assert_eq!(aps[6], 7);
+    aps[6] = 6;
+    for (byte, mask) in [(1722, 0x20), (1722, 1), (1723, 0x10), (1723, 1)] {
+        let mut bytes = CCALF_P[..4691].to_vec();
+        bytes[byte] ^= mask;
+        bytes.splice(245..245, aps.iter().copied());
+        let frames = assemble(&bytes);
+        assert_eq!(frames.len(), 1);
+        super::super::unsupported(&frames[0], "per-slice loop-filter parameters");
+    }
+}

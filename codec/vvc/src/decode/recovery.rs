@@ -420,10 +420,11 @@ impl Recovery {
                 .then(|| alf_aps(&aps, first.sh_alf_cc_cr_aps_id))
                 .transpose()?,
         };
-        // A single rectangular slice shares one complete ALF grid. The
-        // tile walkers retain empty grids, so their local DBF/SAO pass
-        // never applies ALF to the scratch picture.
-        let mut tiled_alf = (tiled && subsets && first.sh_alf_enabled_flag)
+        // §§7.3.11.2, 8.8.5. One rectangular slice covering all tiles
+        // or one slice per tile with matching effective ALF parameters.
+        // Collect CTU decisions at picture coordinates. Empty local grids
+        // keep scratch DBF/SAO from applying ALF before the picture pass.
+        let mut tiled_alf = (subsets && steps > 1 && first.sh_alf_enabled_flag)
             .then(|| AlfPicture::empty(layout.pic_width_in_ctbs_y, layout.pic_height_in_ctbs_y));
         let mut frame = surface.allocate(0);
         let retain = !au.picture_header().prefix.ph_non_ref_pic_flag;

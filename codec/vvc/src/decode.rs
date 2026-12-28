@@ -1018,8 +1018,7 @@ fn native_slice_tiles<S, T>(
             || slice.collocated_reference(ph).is_some()
             || refs.collocated.is_some()
             || slice_lmcs(au, slice)
-            || (!joint && slice_sao(au, slice))
-            || slice_alf(au, slice)
+            || (!joint && (slice_sao(au, slice) || slice_alf(au, slice)))
             || deblocking::effective(au, slice) != filter
         {
             return None;
