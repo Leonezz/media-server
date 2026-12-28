@@ -3,7 +3,7 @@
 //! Locality and protection take precedence over every codec decision.
 use std::{ops::Range, sync::Arc};
 
-use super::{FlacConfig, file_audio::FileAudio};
+use super::{AlacConfig, FlacConfig, file_audio::FileAudio};
 use codec_ac3::Eac3Config;
 use wire_codec::WireDecode;
 use yams_diagnostics::{Diagnostic, Reason, reason, typed_causes, with_context};
@@ -69,6 +69,12 @@ impl Mp4Description {
             _ => None,
         }
     }
+    pub fn alac_config(&self) -> Option<&AlacConfig> {
+        match self.file_audio()? {
+            FileAudio::Alac(config) => Some(config),
+            _ => None,
+        }
+    }
 
     /// Bounded initialization data for this exact sample description.
     pub(crate) fn av2_config(&self) -> Option<&mp4_formats::boxes::Av2CodecConfiguration> {
@@ -124,6 +130,20 @@ pub(super) enum LocalDescriptionError {
     #[error("Invalid FLAC metadata")]
     #[context(from=codec_flac::FlacError,diagnostic)]
     Flac,
+    #[error("Invalid Apple Lossless magic cookie")]
+    #[context(from=codec_alac::AlacError,diagnostic)]
+    Alac,
+    #[error("Multiple Apple Lossless channel layouts")]
+    DuplicateAlacLayout,
+    #[error("Unsupported Apple Lossless channel layout")]
+    AlacLayout {
+        record: mp4_formats::fourcc::FourCC,
+        value: u32,
+    },
+    #[error("Channel declaration disagrees with the Apple Lossless cookie")]
+    AlacChannels { declared: u16, channels: u8 },
+    #[error("Explicit sampling rate conflicts with the Apple Lossless cookie")]
+    AlacRate { entry_hz: f64, hz: u32 },
     #[error("FLAC audio sample entry disagrees with STREAMINFO")]
     FlacEntry {
         entry_channels: u16,
@@ -146,6 +166,12 @@ pub(super) enum LocalDescriptionError {
 
 impl LocalDescriptionError {
     pub(super) fn status(&self) -> Mp4DescriptionStatus {
+        if matches!(self, Self::AlacLayout { .. })
+            || typed_causes::<codec_alac::AlacError>(self)
+                .any(codec_alac::AlacError::is_unsupported)
+        {
+            return Mp4DescriptionStatus::Unsupported;
+        }
         if typed_causes::<codec_flac::FlacError>(self).any(|cause| {
             matches!(
                 cause,
@@ -166,6 +192,28 @@ impl Diagnostic for LocalDescriptionError {
         Some(match self {
             Self::Dec3(source) => source.diagnostic_or("mp4.dec3"),
             Self::Flac(source) => source.diagnostic_or("mp4.flac_metadata"),
+            Self::Alac(source) => source.diagnostic_or("mp4.alac_cookie"),
+            Self::DuplicateAlacLayout => reason!("mp4.alac_multiple_layouts"),
+            Self::AlacLayout { record, value } => reason!(
+                "mp4.alac_layout",
+                record = u32::from_be_bytes(record.0),
+                value = *value
+            ),
+            Self::AlacChannels { declared, channels } => {
+                reason!(
+                    "mp4.alac_channels",
+                    declared = *declared,
+                    channels = *channels
+                )
+            }
+            Self::AlacRate { entry_hz, hz } => {
+                reason!(
+                    "mp4.alac_rate",
+                    entry_hz = *entry_hz as u32,
+                    fractional = entry_hz.fract() != 0.0,
+                    hz = *hz
+                )
+            }
             Self::FlacEntry {
                 entry_channels,
                 channels,
@@ -265,7 +313,7 @@ pub(super) fn classify(
     let codec = match (entry, decoded) {
         (Some(SampleEntry::Eac3 { .. }), _) => codecs::EAC3,
         (Some(SampleEntry::Flac { .. }), _) => super::audio_codec(AudioCodecCommon::FLAC),
-        (Some(SampleEntry::Alac { .. }), _) => codecs::ALAC,
+        _ if extent.format == mp4_formats::fourcc::FourCC::ALAC => codecs::ALAC,
         (Some(SampleEntry::ProRes { .. }), _) => codecs::PRORES,
         (Some(SampleEntry::Vvc { .. }), _) => codecs::VVC,
         (Some(SampleEntry::Av2 { .. }), _) => codecs::AV2,
@@ -283,7 +331,9 @@ pub(super) fn classify(
                 matches!(
                     cause,
                     mp4_formats::errors::Mp4FormatError::UnsupportedVersion {
-                        box_type: mp4_formats::fourcc::FourCC::DFLA,
+                        box_type: mp4_formats::fourcc::FourCC::DFLA
+                            | mp4_formats::fourcc::FourCC::ALAC
+                            | mp4_formats::fourcc::FourCC::CHAN,
                         ..
                     }
                 )
@@ -302,6 +352,18 @@ pub(super) fn classify(
         ) =>
         {
             Status::Unsupported
+        }
+        Some(SampleEntry::Alac {
+            audio,
+            alac,
+            chan,
+            chnl,
+            ..
+        }) => {
+            let config = check_handler(handler, HandlerType::Audio)
+                .and_then(|()| AlacConfig::parse(audio, alac, chan.as_ref(), chnl.as_ref()))
+                .map(|v| Local::Audio(FileAudio::Alac(Arc::new(v))));
+            return (codec, Admission::File(config));
         }
         Some(SampleEntry::Flac { audio, dfla, .. }) => {
             let config = check_handler(handler, HandlerType::Audio)

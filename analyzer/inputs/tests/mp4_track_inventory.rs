@@ -1222,6 +1222,391 @@ fn audio_fragment(entry: SampleEntry) -> Vec<u8> {
     result
 }
 
+fn audio_file(
+    entry: SampleEntry,
+    samples: &[(&[u8], u32)],
+    change: impl FnOnce(&mut MovieBox),
+) -> Bytes {
+    let sizes = samples.iter().map(|(raw, _)| raw.len() as u32).collect();
+    let mut stbl = single_stbl(entry, sizes, 0, 0);
+    stbl.stts.entries = samples
+        .iter()
+        .map(|&(_, sample_delta)| SttsEntry {
+            sample_count: 1,
+            sample_delta,
+        })
+        .collect();
+    let duration = samples.iter().map(|&(_, dt)| u64::from(dt)).sum();
+    let mut movie = MovieBox {
+        mvhd: MovieHeaderBox::default(),
+        tracks: vec![make_track(
+            TrackHeaderBox::default_audio(1, duration),
+            HandlerType::Audio,
+            "Audio",
+            *b"und",
+            48000,
+            duration,
+            stbl,
+        )],
+        mvex: None,
+        udta: None,
+        meta: None,
+        pssh: Vec::new(),
+    };
+    change(&mut movie);
+    let payload = samples
+        .iter()
+        .flat_map(|(data, _)| data.iter().copied())
+        .collect::<Vec<_>>();
+    let offset = build_mp4(&movie, &payload).len() - payload.len();
+    movie.tracks[0].mdia.minf.stbl.stco.offsets[0] = offset as u64;
+    build_mp4(&movie, &payload)
+}
+
+mod alac {
+    use super::*;
+    use analyzer_inputs::{codecs::ALAC, ingest::mp4::AlacLayout};
+    use codec_alac::ChannelLayoutTag;
+    use mp4_formats::boxes::{AlacSpecificBox, QuickTimeChannelLayout};
+
+    const TRACK: TrackId = TrackId(0);
+    const COOKIE: [u8; 24] = [
+        0, 0, 16, 0, 0, 16, 40, 10, 14, 3, 0, 255, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0xbb, 0x80,
+    ];
+    // One SCE and one CPE, each with an explicit count of one, carrying
+    // literal 16-bit samples 0x8001, 0x1122 and 0x3344. END plus seven pad bits.
+    const FRAME: &[u8] = &[
+        0x00, 0x00, 0x12, 0x00, 0x00, 0x00, 0x03, 0x00, 0x02, 0x40, 0x00, 0x24, 0x00, 0x00, 0x00,
+        0x04, 0x44, 0x88, 0xcd, 0x13, 0x80,
+    ];
+
+    fn layout(tag: u16, count: u16) -> [u8; 16] {
+        let mut payload = [0; 16];
+        payload[4..6].copy_from_slice(&tag.to_be_bytes());
+        payload[6..8].copy_from_slice(&count.to_be_bytes());
+        payload
+    }
+
+    fn entry(cookie: &[u8], chan: Option<[u8; 16]>) -> SampleEntry {
+        SampleEntry::Alac {
+            // Core Audio writes compatibility fields on the outer entry.
+            audio: AudioSampleEntryHeader::new(2, 44100),
+            alac: AlacSpecificBox::try_new(Bytes::copy_from_slice(cookie)).unwrap(),
+            chan: chan.map(|raw| QuickTimeChannelLayout::decode_exact(raw.as_slice()).unwrap()),
+            btrt: None,
+            chnl: None,
+        }
+    }
+    fn open(data: Bytes) -> analyzer_inputs::AnalysisSession {
+        analyzer_inputs::Inputs::from_bytes("audio.m4a", data, None).unwrap()
+    }
+
+    #[test]
+    fn quicktime_v2_explicit_rate_and_channel_count_must_agree_with_the_cookie() {
+        // FFmpeg MOV sound description v2. The legacy 16.16 field is
+        // the compatibility value 1 Hz, followed by the actual double.
+        let mut raw = [
+            0, 0, 0, 0, 0, 0, 0, 1, 0, 2, 0, 0, 0, 0, 0, 0, 0, 3, 0, 16, 255, 254, 0, 0, 0, 1, 0,
+            0, 0, 0, 0, 72, 64, 191, 64, 0, 0, 0, 0, 0, 0, 0, 0, 3, 127, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+            0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+        ];
+        use Mp4DescriptionStatus::{Invalid, Supported};
+        for (rate, channels, status) in [
+            (48_000_f64, 3u32, Supported),
+            (48_000.25, 3, Invalid),
+            (96_000., 3, Invalid),
+            (48_000., 4, Invalid),
+        ] {
+            raw[32..40].copy_from_slice(&rate.to_be_bytes());
+            raw[40..44].copy_from_slice(&channels.to_be_bytes());
+            let mut e = entry(&COOKIE, None);
+            let SampleEntry::Alac { audio, .. } = &mut e else {
+                unreachable!()
+            };
+            *audio = AudioSampleEntryHeader::decode_exact(raw.as_slice()).unwrap();
+            let s = open(audio_file(e, &[(FRAME, 1)], |_| {}));
+            assert_eq!(
+                s.mp4_descriptions(TRACK)[0].status,
+                status,
+                "{rate} Hz, {channels} ch"
+            );
+        }
+    }
+
+    #[test]
+    fn effective_cookie_and_channel_order_survive_the_compatibility_header() {
+        let mut extended = COOKIE.to_vec();
+        extended.extend(b"\0\0\0\x18chan");
+        extended.extend(layout(113, 3));
+        let center_first = AlacLayout::Named(ChannelLayoutTag::Mpeg3_0B);
+        for (raw, chan, order) in [
+            (&COOKIE[..], None, AlacLayout::Discrete),
+            (&COOKIE, Some(layout(113, 3)), AlacLayout::Mpeg3_0A),
+            (&COOKIE, Some(layout(114, 3)), center_first),
+            (&extended, None, center_first),
+        ] {
+            let s = open(audio_file(entry(raw, chan), &[(FRAME, 1)], |_| {}));
+            let desc = &s.mp4_descriptions(TRACK)[0];
+            assert_eq!(
+                desc.status,
+                Mp4DescriptionStatus::Supported,
+                "{:?}",
+                s.diagnostics
+            );
+            assert_eq!(desc.codec, ALAC);
+            let c = desc.alac_config().unwrap();
+            assert_eq!(c.layout(), order);
+            assert_eq!(c.specific().bit_depth.get(), 16);
+            let info = s.track(TRACK).unwrap();
+            assert_eq!((info.sample_rate, info.channels), (Some(48_000), Some(3)));
+            let caps = s.track_capabilities(TRACK).unwrap();
+            assert!(caps.indexed && caps.syntax_inspectable && caps.preview_compatible);
+            let ids = s.track_frames(TRACK);
+            assert_eq!(ids.len(), 2, "{:?}", s.diagnostics);
+            let header = s.frame(ids[0]).unwrap();
+            assert_eq!(header.kind, FrameKind::Config);
+            assert_eq!(desc.record.as_ref(), Some(&header.byte_range));
+            assert_eq!(s.source.slice(header.byte_range.clone()).unwrap(), raw);
+            let packet = s.frame(ids[1]).unwrap();
+            assert!(!packet.is_corrupted, "{:?}", s.diagnostics);
+            let mp4 = s.mp4_record(ids[1]).unwrap();
+            assert_eq!(mp4.config, Some(header.id));
+            assert_eq!(mp4.audible_samples(), Some(0..1));
+            assert!(s.mp4_config(packet.id).is_none());
+            for (f, field) in [(header, "bit_depth"), (packet, "explicit_count")] {
+                let unit = s.sub_units_of(f.id)[0];
+                assert_eq!(unit.byte_range, f.byte_range);
+                for anchor in [EntityAnchor::Frame(f.id), EntityAnchor::SubUnit(unit.id)] {
+                    let stack = s.resolve_lineage(anchor);
+                    let view = inspect_lineage_node(&s, stack.active_node().unwrap()).unwrap();
+                    assert_eq!(view.error_message, None);
+                    assert!(
+                        view.tree.nodes.iter().any(|n| n.name() == field),
+                        "{}",
+                        view.tree
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn unavailable_layouts_and_contradictions_retain_the_description_and_reason() {
+        use Mp4DescriptionStatus::{Invalid, Unsupported};
+        let mut future = COOKIE;
+        future[4] = 1;
+        let mut too_many = COOKIE;
+        too_many[9] = 9;
+        let mut explicit = entry(&COOKIE, None);
+        let SampleEntry::Alac { audio, .. } = &mut explicit else {
+            unreachable!()
+        };
+        *audio = AudioSampleEntryHeader::with_sampling_rate_box(3, 96_000).unwrap();
+        let mut extended = COOKIE.to_vec();
+        extended.extend(b"\0\0\0\x18chan");
+        extended.extend(layout(113, 3));
+        for (e, status) in [
+            (entry(&future, None), Unsupported),
+            (entry(&too_many, None), Unsupported),
+            (entry(&COOKIE, Some(layout(0x7fff, 3))), Unsupported),
+            (entry(&COOKIE, Some(layout(101, 2))), Invalid),
+            (entry(&extended, Some(layout(114, 3))), Invalid),
+            (entry(&COOKIE[..23], None), Invalid),
+            (explicit, Invalid),
+        ] {
+            let s = open(audio_file(e, &[(FRAME, 1)], |_| {}));
+            let desc = &s.mp4_descriptions(TRACK)[0];
+            assert_eq!(desc.codec, ALAC);
+            assert_eq!(desc.status, status, "{:?}", s.diagnostics);
+            assert!(desc.alac_config().is_none());
+            assert!(!s.track_capabilities(TRACK).unwrap().preview_compatible);
+            let code = if status == Invalid {
+                "MP4_INVALID_DESCRIPTION"
+            } else {
+                "MP4_UNSUPPORTED_DESCRIPTION"
+            };
+            assert!(
+                s.diagnostics.iter().any(|d| d.code == code),
+                "{:?}",
+                s.diagnostics
+            );
+        }
+    }
+
+    #[test]
+    fn moov_classifies_the_mounted_cookie_as_codec_syntax() {
+        let s = open(audio_file(entry(&COOKIE, None), &[(FRAME, 1)], |_| {}));
+        let moov = s.track(TRACK).unwrap().init_packet.unwrap();
+        let stack = s.resolve_lineage(EntityAnchor::Packet(moov));
+        let view = inspect_lineage_node(&s, stack.active_node().unwrap()).unwrap();
+        let cookie = view
+            .tree
+            .nodes
+            .iter()
+            .find(|n| n.desc == codec_alac::MagicCookie::SCHEMA.root.descriptor())
+            .unwrap();
+        let field = view
+            .tree
+            .nodes
+            .iter()
+            .find(|n| n.name() == "codec_config")
+            .unwrap();
+        assert_eq!(cookie.span, field.span);
+        assert_eq!(cookie.span.byte_range().len(), COOKIE.len());
+        assert!(
+            view.profile.codec_roots.contains(&cookie.name()),
+            "{}",
+            cookie.name()
+        );
+    }
+
+    #[test]
+    fn sync_conflicts_are_independent_of_the_declared_max_packet_size() {
+        let mut cookie = COOKIE;
+        cookie[12..16].copy_from_slice(&16_u32.to_be_bytes());
+        let s = open(audio_file(
+            entry(&cookie, None),
+            &[(FRAME, 1), (FRAME, 1)],
+            |m| {
+                m.tracks[0].mdia.minf.stbl.stss = Some(mp4_formats::boxes::SyncSampleBox {
+                    full_header: FullBoxHeader::new(0, 0),
+                    sample_numbers: vec![NonZeroU32::new(1).unwrap()],
+                });
+            },
+        ));
+        let ids = s.track_frames(TRACK);
+        for (id, sync_conflicts) in [(ids[1], 0), (ids[2], 1)] {
+            assert!(!s.frame(id).unwrap().is_corrupted);
+            let count = |code: &str| {
+                s.diagnostics
+                    .iter()
+                    .filter(|d| d.frame_id == Some(id) && d.code == code)
+                    .count()
+            };
+            assert_eq!(count("MP4_ALAC_MAX_FRAME_BYTES"), 1);
+            assert_eq!(count("MP4_SYNC_CONFLICT"), sync_conflicts);
+        }
+        assert!(s.track_capabilities(TRACK).unwrap().preview_compatible);
+    }
+
+    #[test]
+    fn missing_cookie_is_diagnostic_but_an_understated_byte_limit_keeps_the_packet() {
+        let mut cookie = COOKIE;
+        // Some muxers advertise a maximum a few bytes below the actual
+        // length. The container sample still supplies the hard boundary.
+        cookie[12..16].copy_from_slice(&16_u32.to_be_bytes());
+        let bytes = audio_file(entry(&cookie, None), &[(FRAME, 1)], |_| {});
+        let s = open(bytes.clone());
+        let id = s.track_frames(TRACK)[1];
+        assert!(!s.frame(id).unwrap().is_corrupted);
+        assert!(s.track_capabilities(TRACK).unwrap().preview_compatible);
+        assert!(
+            s.diagnostics
+                .iter()
+                .any(|d| d.code == "MP4_ALAC_MAX_FRAME_BYTES" && d.frame_id == Some(id))
+        );
+        let raw = s.mp4_descriptions(TRACK)[0].record.as_ref().unwrap();
+        let mut missing = bytes.to_vec();
+        let kind = &mut missing[raw.start - 8..raw.start - 4];
+        assert_eq!(kind, b"alac");
+        kind.copy_from_slice(b"free");
+        let m = open(missing.into());
+        let desc = &m.mp4_descriptions(TRACK)[0];
+        assert_eq!(desc.codec, ALAC);
+        assert_eq!(desc.status, Mp4DescriptionStatus::Invalid);
+        assert!(desc.alac_config().is_none());
+        assert!(
+            m.diagnostics.iter().any(
+                |d| d.code == "MP4_INVALID_DESCRIPTION" && d.detail.contains("mp4.missing_box")
+            ),
+            "{:?}",
+            m.diagnostics
+        );
+    }
+
+    #[test]
+    fn native_indices_follow_absolute_packet_boundaries_on_a_different_clock() {
+        use media_core::sample::SampleClock;
+        let samples = [(FRAME, 2), (FRAME, 2), (FRAME, 2), (FRAME, 2), (FRAME, 1)];
+        let s = open(audio_file(entry(&COOKIE, None), &samples, |m| {
+            m.tracks[0].mdia.mdhd.timescale = NonZeroU32::new(90_000).unwrap();
+        }));
+        let ids = s.track_frames(TRACK);
+        assert_eq!(ids.len(), 6, "{:?}", s.diagnostics);
+        let cfg = s.mp4_descriptions(TRACK)[0].alac_config().unwrap();
+        let data = Bytes::from_static(FRAME);
+        for i in 0..5 {
+            let id = ids[i + 1];
+            assert!(!s.frame(id).unwrap().is_corrupted, "{:?}", s.diagnostics);
+            let record = s.mp4_record(id).unwrap();
+            let (_, range) = cfg.packet(data.clone(), record.clock().unwrap()).unwrap();
+            assert_eq!(range, i as u64..i as u64 + 1);
+            assert_eq!(record.audible_samples(), Some(0..1));
+        }
+        let sample = |timebase, dts, duration| {
+            cfg.packet(
+                data.clone(),
+                SampleClock {
+                    timescale: NonZeroU32::new(timebase).unwrap(),
+                    dts,
+                    duration,
+                    composition_offset: 0,
+                },
+            )
+        };
+        // Exact positions at double rate, an off-grid start and a bad duration.
+        assert_eq!(sample(96_000, 18, 2).unwrap().1, 9..10);
+        assert!(sample(96_000, 19, 2).unwrap_err().is_unsupported());
+        assert!(!sample(96_000, 18, 3).unwrap_err().is_unsupported());
+        assert!(sample(48_000, u64::MAX, 1).unwrap_err().is_unsupported());
+        // A coarse timestamp alone cannot identify one of several native samples.
+        assert!(sample(32_000, 0, 1).unwrap_err().is_unsupported());
+        assert!(!sample(32_000, 0, 3).unwrap_err().is_unsupported());
+    }
+
+    #[test]
+    fn unsupported_elements_and_bad_packets_have_different_diagnostics_and_keep_the_next_sample() {
+        let samples = [
+            (FRAME, 1),
+            (&[0x40][..], 1),
+            (&FRAME[..12], 1),
+            (FRAME, 2),
+            (FRAME, 1),
+        ];
+        let s = open(audio_file(entry(&COOKIE, None), &samples, |_| {}));
+        let ids = s.track_frames(TRACK);
+        assert_eq!(ids.len(), 6, "{:?}", s.diagnostics);
+        for (i, damaged) in [(1, false), (2, false), (3, true), (4, true), (5, false)] {
+            assert_eq!(
+                s.frame(ids[i]).unwrap().is_corrupted,
+                damaged,
+                "{i}: {:?}",
+                s.diagnostics
+            );
+        }
+        for (i, code) in [
+            (2, "MP4_UNSUPPORTED_ALAC_SAMPLE"),
+            (3, "MP4_INVALID_SAMPLE"),
+            (4, "MP4_INVALID_SAMPLE"),
+        ] {
+            assert!(
+                s.diagnostics
+                    .iter()
+                    .any(|d| d.frame_id == Some(ids[i]) && d.code == code),
+                "{:?}",
+                s.diagnostics
+            );
+        }
+        let caps = s.track_capabilities(TRACK).unwrap();
+        assert!(!caps.preview_compatible);
+        assert!(matches!(
+            caps.reason,
+            Some(TrackCapabilityReason::PreviewLimit(_))
+        ));
+        assert_eq!(s.mp4_record(ids[5]).unwrap().audible_samples(), Some(0..1));
+    }
+}
+
 mod flac {
     use super::*;
     // FFmpeg, 65 stereo silent samples at 48 kHz. The FullBox prefix is not FLAC syntax.
@@ -1264,40 +1649,7 @@ mod flac {
         samples: &[(&[u8], u32)],
         change: impl FnOnce(&mut MovieBox),
     ) -> Bytes {
-        let sizes = samples.iter().map(|(raw, _)| raw.len() as u32).collect();
-        let mut stbl = single_stbl(entry(metadata.into()), sizes, 65, 0);
-        stbl.stts.entries = samples
-            .iter()
-            .map(|&(_, sample_delta)| SttsEntry {
-                sample_count: 1,
-                sample_delta,
-            })
-            .collect();
-        let duration = samples.iter().map(|&(_, dt)| u64::from(dt)).sum();
-        let mut movie = MovieBox {
-            mvhd: MovieHeaderBox::default(),
-            tracks: vec![make_track(
-                TrackHeaderBox::default_audio(1, duration),
-                HandlerType::Audio,
-                "Audio",
-                *b"und",
-                48000,
-                duration,
-                stbl,
-            )],
-            mvex: None,
-            udta: None,
-            meta: None,
-            pssh: Vec::new(),
-        };
-        change(&mut movie);
-        let payload = samples
-            .iter()
-            .flat_map(|(data, _)| data.iter().copied())
-            .collect::<Vec<_>>();
-        let offset = build_mp4(&movie, &payload).len() - payload.len();
-        movie.tracks[0].mdia.minf.stbl.stco.offsets[0] = offset as u64;
-        build_mp4(&movie, &payload)
+        audio_file(entry(metadata.into()), samples, change)
     }
     fn fragmented(movie: &mut MovieBox) {
         movie.mvex = Some(MovieExtendsBox {

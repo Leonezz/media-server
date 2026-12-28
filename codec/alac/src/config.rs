@@ -149,7 +149,7 @@ impl WireEncode for SpecificConfig {
 /// Pass one bounded cookie. A 24-byte prefix is valid on its own, so the
 /// container must determine the end before decoding the optional layout.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, WireSchema)]
-#[wire(reference(spec=media_standards::ALAC_COOKIE, role=syntax), note="Apple Lossless Magic Cookie", doc="Specific configuration and optional explicit channel order.")]
+#[wire(name="alac_cookie", reference(spec=media_standards::ALAC_COOKIE, role=syntax), note="Apple Lossless Magic Cookie", doc="Specific configuration and optional explicit channel order.")]
 pub struct MagicCookie {
     /// Mandatory ALACSpecificConfig record.
     specific: SpecificConfig,

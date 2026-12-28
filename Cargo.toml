@@ -205,6 +205,7 @@ yams-diagnostics-macros = { path = "diagnostics/macros" }
 codec-aac = { path = "codec/aac" }
 codec-ac3 = { path = "codec/ac3" }
 codec-flac = { path = "codec/flac", default-features = false }
+codec-alac = { path = "codec/alac", default-features = false }
 codec-g711 = { path = "codec/g711", default-features = false }
 codec-g722 = { path = "codec/g722", default-features = false }
 codec-mp3 = { path = "codec/mp3" }

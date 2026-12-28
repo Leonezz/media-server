@@ -109,6 +109,8 @@ pub(super) fn issue(
                 | "MP4_MISSING_INIT"
                 | "MP4_EAC3_PARTIAL_SAMPLE"
                 | "MP4_FLAC_BOUNDARY_UNKNOWN"
+                | "MP4_ALAC_MAX_FRAME_BYTES"
+                | "MP4_UNSUPPORTED_ALAC_SAMPLE"
                 | "MP4_AV2_UNRESOLVED"
         ) {
             DiagnosticSeverity::Warning

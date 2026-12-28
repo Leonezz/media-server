@@ -45,6 +45,8 @@ pub mod targets {
     pub const EAC3_PACKET: InspectTarget = InspectTarget::named("Eac3Packet");
     pub const FLAC_METADATA: InspectTarget = InspectTarget::named("FlacMetadata");
     pub const FLAC_FRAME: InspectTarget = InspectTarget::named("FlacFrame");
+    pub const ALAC_COOKIE: InspectTarget = InspectTarget::named("AlacCookie");
+    pub const ALAC_PACKET: InspectTarget = InspectTarget::named("AlacPacket");
     pub const EC3_SPECIFIC_BOX: InspectTarget = InspectTarget::named("Ec3SpecificBox");
     pub const AC3_FRAME: InspectTarget = InspectTarget::named("Ac3Syncframe");
     pub const AC3_SPECIFIC_BOX: InspectTarget = InspectTarget::named("Ac3SpecificBox");
@@ -122,6 +124,8 @@ pub mod units {
     pub const EAC3_PACKET: SubUnitKind = SubUnitKind::named("Eac3Packet");
     pub const FLAC_METADATA: SubUnitKind = SubUnitKind::named("FlacMetadata");
     pub const FLAC_FRAME: SubUnitKind = SubUnitKind::named("FlacFrame");
+    pub const ALAC_COOKIE: SubUnitKind = SubUnitKind::named("AlacCookie");
+    pub const ALAC_PACKET: SubUnitKind = SubUnitKind::named("AlacPacket");
     pub const EC3_SPECIFIC_BOX: SubUnitKind = SubUnitKind::named("Ec3SpecificBox");
     pub const AC3_FRAME: SubUnitKind = SubUnitKind::named("Ac3Syncframe");
     pub const AC3_SPECIFIC_BOX: SubUnitKind = SubUnitKind::named("Ac3SpecificBox");
@@ -366,22 +370,26 @@ pub(crate) fn profile(video: crate::video::Bindings, target: InspectTarget) -> S
             target,
             crate::targets::FLV_TAG | crate::targets::ISOBMFF_BOX
         ),
-        codec_roots: &[
-            "sample_data",
-            "audio_specific_config",
-            "aac_audio_specific_config",
-            "opus_packet",
-            "opus_head",
-            "opus_specific_box",
-            "aac_raw_data_block",
-            "mp3_frame",
-            "ac3_syncframe",
-            "ac3_specific_box",
-            "ec3_specific_box",
-            "eac3_packet",
-            "flac_metadata",
-            "flac_frame",
-        ],
+        codec_roots: const {
+            &[
+                "sample_data",
+                "audio_specific_config",
+                "aac_audio_specific_config",
+                "opus_packet",
+                "opus_head",
+                "opus_specific_box",
+                "aac_raw_data_block",
+                "mp3_frame",
+                "ac3_syncframe",
+                "ac3_specific_box",
+                "ec3_specific_box",
+                "eac3_packet",
+                codec_flac::Metadata::SCHEMA.name(),
+                codec_flac::Frame::SCHEMA.name(),
+                codec_alac::MagicCookie::SCHEMA.name(),
+                codec_alac::Packet::SCHEMA.name(),
+            ]
+        },
     }
 }
 

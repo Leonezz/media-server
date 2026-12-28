@@ -3,10 +3,12 @@
 
 use crate::index::BuiltinSession;
 use yams_diagnostics::ResultExt;
+mod alac;
 mod av2;
 mod description;
 mod file_audio;
 mod flac;
+pub use alac::{AlacConfig, AlacLayout, AlacSampleError};
 use file_audio::FileAudio;
 pub use flac::{FlacConfig, FlacSample};
 mod inventory;
