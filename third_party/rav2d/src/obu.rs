@@ -1075,7 +1075,6 @@ pub fn parse_frame_hdr(
                     };
                 }
             }
-            find_tip_ref_frames(&mut hdr, seqhdr, refs)?;
         } else {
             hdr.opfl_refine_type = if seqhdr.opfl_refine < 3 {
                 seqhdr.opfl_refine
@@ -1086,6 +1085,9 @@ pub fn parse_frame_hdr(
             };
         }
 
+        if hdr.use_ref_frame_mvs != 0 {
+            find_motion_field_refs(&mut hdr, seqhdr, refs)?;
+        }
         if hdr.tip.frame_mode == 2 {
             if seqhdr.db_sub_pu {
                 hdr.deblock.sub_pu = gb.get_bit() as u8;
@@ -2527,56 +2529,53 @@ pub fn get_ref_frames(
     imin(7, n_refs)
 }
 
-pub fn find_tip_ref_frames(
+fn find_motion_field_refs(
     hdr: &mut FrameHeader,
     seqhdr: &SequenceHeader,
     refs: &[RefState; crate::headers::NUM_REF_FRAMES],
 ) -> Result<()> {
     let n_refs = hdr.n_ref_frames as usize;
-    // n_refs >= 2 is required to pick two TIP references; the index arithmetic
-    // below underflows for 0 and is degenerate for 1.
     if n_refs < 2 {
-        hdr.tip.r#ref[0] = 0;
-        hdr.tip.r#ref[1] = 0;
+        hdr.tip.r#ref = [0, 0];
         return Ok(());
     }
 
     let poc = hdr.frame_offset as i32;
     let nbits = seqhdr.order_hint_n_bits as i32;
-    let mut order = [0u8; 7];
-    let mut refdist = [0i8; 7];
-    let mut n_past = 0usize;
-
-    for n in 0..n_refs {
+    let mut distance = [0; REFS_PER_FRAME];
+    let order = &mut hdr.motion_field_order[..n_refs];
+    for (n, index) in order.iter_mut().enumerate() {
         let refpoc = ref_slot(refs, hdr.refidx[n] as i32)?
             .p
             .frame_hdr
             .as_ref()
             .ok_or(Rav2dError::InvalidData)?
             .frame_offset;
-        let dist = get_poc_diff(nbits, refpoc as i32, poc);
-        refdist[n] = dist as i8;
-        let mut m = n;
-        while m > 0 && (refdist[order[m - 1] as usize] as i32) > dist {
-            order[m] = order[m - 1];
-            m -= 1;
-        }
-        order[m] = n as u8;
-        if dist < 0 {
-            n_past += 1;
+        distance[n] = get_poc_diff(nbits, refpoc as i32, poc);
+        *index = n as u8;
+    }
+    // §7.9.1 uses this exact swap order for ties. Both TIP and the
+    // remaining projections use distances before MV scaling clips to 31.
+    for i in 0..n_refs {
+        for j in i + 1..n_refs {
+            if distance[order[j] as usize] < distance[order[i] as usize] {
+                order.swap(i, j);
+            }
         }
     }
-
-    if n_past == n_refs {
-        hdr.tip.r#ref[0] = order[n_refs - 1] as i8;
-        hdr.tip.r#ref[1] = order[n_refs - 2] as i8;
-    } else if n_past == 0 {
-        hdr.tip.r#ref[0] = order[0] as i8;
-        hdr.tip.r#ref[1] = order[1] as i8;
+    // A coincident picture is not a future reference (§7.8). It can
+    // still follow the last past picture if a strict future also exists.
+    let n_past = order.partition_point(|&r| distance[r as usize] < 0);
+    let has_future = distance[..n_refs].iter().any(|&d| d > 0);
+    hdr.tip.r#ref = if n_past > 0 && has_future {
+        [order[n_past - 1] as i8, order[n_past] as i8]
+    } else if n_past >= 2 {
+        [order[n_past - 1] as i8, order[n_past - 2] as i8]
+    } else if hdr.tip.frame_mode != 0 {
+        return Err(Rav2dError::InvalidData);
     } else {
-        hdr.tip.r#ref[0] = order[n_past - 1] as i8;
-        hdr.tip.r#ref[1] = order[n_past] as i8;
-    }
+        [0, 0]
+    };
     Ok(())
 }
 
@@ -3376,33 +3375,46 @@ mod tests {
         hdr.tip.r#ref = [-1, -1];
         let seqhdr = SequenceHeader::default();
         let refs: [RefState; crate::headers::NUM_REF_FRAMES] = Default::default();
-        find_tip_ref_frames(&mut hdr, &seqhdr, &refs).unwrap();
+        find_motion_field_refs(&mut hdr, &seqhdr, &refs).unwrap();
         assert_eq!(hdr.tip.r#ref[0], 0);
         assert_eq!(hdr.tip.r#ref[1], 0);
     }
 
     #[test]
-    fn test_find_tip_ref_frames_past_and_future() {
+    fn test_motion_field_order_and_tip_pair() {
         let mut hdr = FrameHeader::default();
-        hdr.frame_offset = 4;
+        hdr.frame_offset = 2;
         hdr.n_ref_frames = 3;
-        hdr.refidx[0] = 0;
-        hdr.refidx[1] = 1;
-        hdr.refidx[2] = 2;
+        hdr.refidx[..3].copy_from_slice(&[0, 1, 2]);
+        hdr.tip.frame_mode = 2;
         let mut seqhdr = SequenceHeader::default();
         seqhdr.order_hint_n_bits = 8;
-        let refs = make_refs_with(&[
-            (0, make_ref_hdr(2, FrameType::Inter, 320, 240, 50)), // past (poc=2 < 4)
-            (1, make_ref_hdr(6, FrameType::Inter, 320, 240, 50)), // future (poc=6 > 4)
-            (2, make_ref_hdr(3, FrameType::Inter, 320, 240, 50)), // past (poc=3 < 4)
-        ]);
-        find_tip_ref_frames(&mut hdr, &seqhdr, &refs).unwrap();
-        // mixed: n_past=2, picks order[n_past-1] and order[n_past]
-        // sorted by dist: ref0(poc2,dist=-2), ref2(poc3,dist=-1), ref1(poc6,dist=2)
-        // n_past=2 → tip.ref[0] = order[1] = closest past, tip.ref[1] = order[2] = closest future
-        assert!(hdr.tip.r#ref[0] >= 0 && hdr.tip.r#ref[0] < 3);
-        assert!(hdr.tip.r#ref[1] >= 0 && hdr.tip.r#ref[1] < 3);
-        assert_ne!(hdr.tip.r#ref[0], hdr.tip.r#ref[1]);
+        let references = |[a, b, c]: [u8; 3]| {
+            make_refs_with(&[
+                (0, make_ref_hdr(a, FrameType::Inter, 320, 240, 50)),
+                (1, make_ref_hdr(b, FrameType::Inter, 320, 240, 50)),
+                (2, make_ref_hdr(c, FrameType::Inter, 320, 240, 50)),
+            ])
+        };
+        for (hints, order, pair) in [
+            ([0, 4, 1], [0, 2, 1], [2, 1]),     // strict past and future
+            ([2, 1, 0], [2, 1, 0], [1, 2]),     // coincident, two past
+            ([1, 2, 3], [0, 1, 2], [0, 1]),     // coincident, both sides
+            ([1, 1, 0], [2, 1, 0], [0, 1]),     // swapping reverses a tie
+            ([218, 174, 2], [1, 0, 2], [0, 1]), // distances -40, -84, 0
+        ] {
+            find_motion_field_refs(&mut hdr, &seqhdr, &references(hints)).unwrap();
+            assert_eq!(hdr.motion_field_order[..3], order);
+            assert_eq!(hdr.tip.r#ref, pair);
+        }
+        let refs = references([2, 2, 1]);
+        assert!(matches!(
+            find_motion_field_refs(&mut hdr, &seqhdr, &refs),
+            Err(Rav2dError::InvalidData)
+        ));
+        hdr.tip.frame_mode = 0;
+        find_motion_field_refs(&mut hdr, &seqhdr, &refs).unwrap();
+        assert_eq!(hdr.tip.r#ref, [0, 0]);
     }
 
     #[test]

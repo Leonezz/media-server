@@ -3143,16 +3143,7 @@ pub fn init_frame(
     rf.n_mfmvs = 0;
     rf.mfmv_mask = 0;
     if frm_hdr.use_ref_frame_mvs != 0 && nbits != 0 {
-        let mut order = [0u8; 7];
-        for n in 0..n_refs {
-            let pocdiff = rf.pocdiff[n];
-            let mut m = n;
-            while m > 0 && pocdiff > rf.pocdiff[order[m - 1] as usize] {
-                order[m] = order[m - 1];
-                m -= 1;
-            }
-            order[m] = n as u8;
-        }
+        let order = &frm_hdr.motion_field_order;
         let mut first_fut = 0usize;
         while first_fut < n_refs && rf.ref_sign[order[first_fut] as usize] != 0 {
             first_fut += 1;
@@ -3179,10 +3170,7 @@ pub fn init_frame(
                 }
             }
 
-            if seq_hdr.tip
-                && (rf.ref_sign[unsafe { rf.tip.r#ref.r[0] } as usize] != 0
-                    || rf.ref_sign[unsafe { rf.tip.r#ref.r[1] } as usize] != 0)
-            {
+            if seq_hdr.tip && frm_hdr.tip.r#ref[0] != frm_hdr.tip.r#ref[1] {
                 let tip_ref = unsafe { rf.tip.r#ref.r };
                 let o = (rev_topo_order[tip_ref[0] as usize] > rev_topo_order[tip_ref[1] as usize])
                     as usize;

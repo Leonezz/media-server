@@ -730,6 +730,8 @@ pub struct FrameHeader {
     pub max_bvp_drl_bits: u8,
     pub max_drl_bits: u8,
     pub refidx: [i8; REFS_PER_FRAME],
+    /// §7.9.1 sortRef, indexed over the active prefix of refidx.
+    pub motion_field_order: [u8; REFS_PER_FRAME],
     pub has_future_refs: u8,
     pub has_past_refs: u8,
     pub has_bothside_refs: u8,
