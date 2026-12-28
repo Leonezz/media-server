@@ -223,6 +223,7 @@ pub struct RtspClientEngine {
     session_timeout: Duration,
     keepalive_deadline: Option<Instant>,
     tracks: Vec<ClientTrackState>,
+    interleave: rtp_adapter::engine::RtpAvInterleave<Option<tracks::ResolvedPackets>>,
     pending_sample: Option<PendingSample>,
     interleaved_channels: HashMap<u8, (usize, bool)>,
     unknown_channels: yams_diagnostics::FailureCount,
@@ -358,6 +359,7 @@ impl RtspClientEngine {
             session_timeout: Duration::from_secs(DEFAULT_SESSION_TIMEOUT_SECS),
             keepalive_deadline: None,
             tracks: Vec::new(),
+            interleave: Default::default(),
             pending_sample: None,
             interleaved_channels: HashMap::new(),
             unknown_channels: Default::default(),
@@ -549,6 +551,11 @@ impl RtspClientEngine {
         for track in &self.tracks {
             consider(track.deadline(self.read_idle_since.is_some()));
         }
+        if self.read_idle_since.is_some()
+            && let Some(deadline) = self.interleave.poll_timeout()
+        {
+            consider(deadline);
+        }
         if let Some(ka) = self.keepalive_deadline {
             consider(ka);
         }
@@ -616,6 +623,9 @@ impl RtspClientEngine {
         }
 
         self.cancel_pending_sample();
+        // Explicit stop cancels held ingress. Clean EOF takes the separate
+        // finish_ingest path and drains every pending sample first.
+        self.interleave = Default::default();
         self.send_bye(now, tap);
         self.transactions.cancel();
         self.keepalive_deadline = None;

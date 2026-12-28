@@ -156,6 +156,7 @@ pub struct RtspServerEngine {
     waiting_for_video_keyframe: bool,
     pending_request_at: Option<Instant>,
     tracks: Vec<RtspTrackState>,
+    interleave: rtp_adapter::engine::RtpAvInterleave<()>,
     interleaved_channels: InterleavedChannels,
     unknown_channels: yams_diagnostics::FailureCount,
 }
@@ -198,6 +199,7 @@ impl RtspServerEngine {
             waiting_for_video_keyframe: false,
             pending_request_at: None,
             tracks: Vec::new(),
+            interleave: Default::default(),
             interleaved_channels: InterleavedChannels::default(),
             unknown_channels: Default::default(),
         }
@@ -298,6 +300,7 @@ impl RtspServerEngine {
     pub fn reset_presentation(&mut self) {
         self.pending_samples.clear();
         self.tracks.clear();
+        self.interleave = Default::default();
         self.interleaved_channels = InterleavedChannels::default();
         self.session_id = None;
         self.idle_deadline = None;

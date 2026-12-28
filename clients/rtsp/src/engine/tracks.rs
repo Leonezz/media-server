@@ -7,7 +7,10 @@ use std::{
 
 use client_utils::{
     sink::SequencedMediaFrame,
-    tap::{RtpWireTransport, TapDir, TapEvent, TapQosEvent, TapTransportKind, TapUnitId, WireTap},
+    tap::{
+        RtpWireTransport, TapDir, TapEvent, TapQosEvent, TapSequencer, TapTransportKind, TapUnitId,
+        WireTap,
+    },
 };
 use media_core::MediaFrame;
 use rtp_adapter::engine::{
@@ -50,7 +53,7 @@ enum ClientTrackPipeline {
 }
 
 type LineagePackets = SmallVec<[(u16, TapUnitId); 4]>;
-type ResolvedPackets = (SmallVec<[TapUnitId; 4]>, u16);
+pub(super) type ResolvedPackets = (SmallVec<[TapUnitId; 4]>, u16);
 
 /// Keep recent packet groups for frame assembly, plus the sources of units
 /// still held by the transport or codec. Only consulted with WireTap enabled.
@@ -367,6 +370,18 @@ impl RtspClientEngine {
             }
         }
 
+        if self.read_idle_since.is_some() {
+            self.interleave.expire(
+                now,
+                Self::emit_ingress(
+                    now,
+                    tap,
+                    &mut self.tap_seq,
+                    &mut self.frames_received,
+                    &mut self.events,
+                ),
+            );
+        }
         Ok(())
     }
 
@@ -380,6 +395,15 @@ impl RtspClientEngine {
                 finished &= !out.more;
                 self.handle_ingest_output(now, idx, out, tap);
             }
+        }
+        if finished {
+            self.interleave.finish(Self::emit_ingress(
+                now,
+                tap,
+                &mut self.tap_seq,
+                &mut self.frames_received,
+                &mut self.events,
+            ));
         }
         finished
     }
@@ -784,6 +808,9 @@ impl RtspClientEngine {
             transport: negotiated_transport.clone(),
         });
 
+        if let ClientTrackPipeline::Ingest(ingest) = &pipeline {
+            self.interleave.add_track(ingest);
+        }
         self.tracks.push(ClientTrackState {
             descriptor,
             transport: negotiated_transport,
@@ -854,7 +881,7 @@ impl RtspClientEngine {
                     }
                 };
             if let ClientTrackPipeline::Ingest(ingest) = &mut track.pipeline
-                && let Some(out) = ingest.on_rtcp_bye(now, &compound)
+                && let Some(out) = self.interleave.on_rtcp_bye(ingest, now, &compound)
             {
                 self.handle_ingest_output(now, track_index, out, tap);
             }
@@ -1007,15 +1034,51 @@ impl RtspClientEngine {
         if out.draining_ssrc.is_none() && !out.frames.is_empty() {
             track.draining_lineage = None;
         }
-        for item in out.frames {
-            let frame_seq = self.tap_seq.next_frame_seq();
-            if T::ENABLED {
-                let is_keyframe = item.frame.is_video_key_frame();
+        let ClientTrackPipeline::Ingest(ingest) = &track.pipeline else {
+            unreachable!("media output belongs to an ingest track")
+        };
+        self.interleave.push(
+            now,
+            ingest,
+            out,
+            |item| {
+                if !T::ENABLED {
+                    return (None, 0);
+                }
                 let (units, missing_fragments) = track
                     .draining_lineage
                     .as_deref_mut()
                     .unwrap_or(&mut track.lineage)
-                    .resolve_frame(&item);
+                    .resolve_frame(item);
+                let heap = if units.spilled() {
+                    units.capacity().saturating_mul(size_of::<TapUnitId>())
+                } else {
+                    0
+                };
+                (Some((units, missing_fragments)), heap)
+            },
+            Self::emit_ingress(
+                now,
+                tap,
+                &mut self.tap_seq,
+                &mut self.frames_received,
+                &mut self.events,
+            ),
+        );
+    }
+
+    // Assign IDs in delivery order. Packet evidence was resolved against
+    // the original track before it could advance or switch SSRC.
+    fn emit_ingress<'a, T: WireTap>(
+        now: Instant,
+        tap: &'a mut T,
+        tap_seq: &'a mut TapSequencer,
+        frames_received: &'a mut u64,
+        events: &'a mut VecDeque<RtspClientEvent>,
+    ) -> impl FnMut(Instant, MediaFrame, Option<ResolvedPackets>) + 'a {
+        move |received_at, frame, lineage| {
+            let frame_seq = tap_seq.next_frame_seq();
+            if let Some((units, missing_fragments)) = lineage {
                 tap.on_event(
                     now,
                     TapEvent::Qos(TapQosEvent::FrameLineage {
@@ -1023,27 +1086,16 @@ impl RtspClientEngine {
                         frame_seq,
                         units,
                         missing_fragments,
-                        is_keyframe,
+                        is_keyframe: frame.is_video_key_frame(),
                     }),
                 );
             }
-            self.frames_received = self.frames_received.saturating_add(1);
-            self.events
-                .push_back(RtspClientEvent::MediaFrame(SequencedMediaFrame {
-                    frame_seq,
-                    received_at: now,
-                    frame: item.frame,
-                }));
-        }
-        for ev in out.dtmf_events {
-            let frame_seq = self.tap_seq.next_frame_seq();
-            self.frames_received = self.frames_received.saturating_add(1);
-            self.events
-                .push_back(RtspClientEvent::MediaFrame(SequencedMediaFrame {
-                    frame_seq,
-                    received_at: now,
-                    frame: RtpIngestTrackEngine::dtmf_event_to_frame(ev.event, ev.timestamp_nano),
-                }));
+            *frames_received = frames_received.saturating_add(1);
+            events.push_back(RtspClientEvent::MediaFrame(SequencedMediaFrame {
+                frame_seq,
+                received_at,
+                frame,
+            }));
         }
     }
 

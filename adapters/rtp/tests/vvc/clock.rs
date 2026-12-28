@@ -212,3 +212,137 @@ fn a_too_short_growth_interval_drains_only_the_valid_prefix() {
         );
     }
 }
+
+#[test]
+fn interleaved_audio_and_reordered_vvc_preserve_a_muxable_program_clock() {
+    use codec_aac::mpeg4_configuration::audio_specific_config::AudioSpecificConfig;
+    use codec_common::audio::{
+        AudioCodecCommon, AudioConfig, AudioFrameInfo, ChannelLayout, SampleFormat, SampleRate,
+    };
+
+    let source = assemble(VVENC_B);
+    for fps in [24_u64, 25, 30] {
+        for (config, samples, payload) in [
+            (
+                AudioConfig::Opus(Default::default()),
+                960_u64,
+                Bytes::from_static(&[0xf8, 0xff, 0xfe]),
+            ),
+            (
+                AudioConfig::AAC(Box::new(AudioSpecificConfig::parse(&[0x11, 0x90]).unwrap())),
+                1024,
+                Bytes::from_static(&[0x21, 0x10, 0x05, 0x00]),
+            ),
+        ] {
+            let codec = AudioCodecCommon::from(&config);
+            let params = RtpMediaParameters::from_audio_config(&config).unwrap();
+            let mut audio_tx =
+                RtpEgressTrackEngine::from_sdp(8, &params.rtpmap, params.fmtp.as_ref(), 1200)
+                    .unwrap();
+            let mut audio_rx = RtpIngestTrackEngine::from_sdp(
+                SDPMediaType::Audio,
+                &params.rtpmap,
+                params.fmtp.as_ref(),
+                64,
+                GAP,
+            )
+            .unwrap();
+            let spec = declared_track(&RtpVvcFmtp::default());
+            let mut video_tx = spec.packetizer(7, MTU).unwrap();
+            let mut video_rx = receiver(&spec);
+            let mut join = rtp_adapter::engine::RtpAvInterleave::<()>::default();
+            join.add_track(&audio_rx);
+            join.add_track(&video_rx);
+            let now = Instant::now();
+            let mut frames = Vec::new();
+            let stamp = |f: &MediaFrame| {
+                (
+                    f.is_video(),
+                    f.is_sequence_header(),
+                    f.get_decode_timestamp_ns(),
+                    f.get_presentation_timestamp_ns(),
+                )
+            };
+            let mut original = Vec::new();
+            let mut receive = |when: u64, track: &mut RtpIngestTrackEngine, packet| {
+                let now = now + Duration::from_nanos(when);
+                let out = track.push_rtp(now, packet).unwrap();
+                assert!(out.rejected_packets.is_empty() && out.rejected_units.is_empty());
+                original.extend(out.frames.iter().map(|f| stamp(&f.frame)));
+                join.push(
+                    now,
+                    track,
+                    out,
+                    |_| ((), 0),
+                    |_, frame, ()| frames.push(frame),
+                );
+            };
+            let mut audio_sample = 0u64;
+            for (i, unit) in source.iter().cycle().take(24).enumerate() {
+                let at = (i as u64) * 1_000_000_000 / fps;
+                while audio_sample * 1_000_000_000 / 48_000 <= at {
+                    let ts = audio_sample * 1_000_000_000 / 48_000;
+                    audio_tx
+                        .begin_frame(MediaFrame::Audio {
+                            frame_info: AudioFrameInfo::new(
+                                codec,
+                                FrameType::CodedFrames,
+                                SampleRate::Hz48000,
+                                SampleFormat::S16,
+                                ChannelLayout::Stereo,
+                                ts,
+                            ),
+                            payload: payload.clone(),
+                        })
+                        .unwrap();
+                    for packet in audio_tx.take_batch(16, 8192).unwrap() {
+                        receive(ts, &mut audio_rx, packet);
+                    }
+                    audio_sample += samples;
+                }
+                let rank = (i / source.len() * (source.len() + 1)) as u64
+                    + u64::from(unit.picture_header().ph_pic_order_cnt_lsb);
+                for mut packet in packetize(&mut video_tx, unit, 0) {
+                    packet.header.timestamp = u32::try_from(rank * 90_000 / fps).unwrap();
+                    receive(at, &mut video_rx, packet);
+                }
+            }
+            join.finish(|_, frame, ()| frames.push(frame));
+            assert!(join.poll_timeout().is_none());
+            for video in [false, true] {
+                assert!(
+                    frames
+                        .iter()
+                        .map(stamp)
+                        .filter(|f| f.0 == video)
+                        .eq(original.iter().copied().filter(|f| f.0 == video))
+                );
+            }
+            let mut mux = MpegTsMuxer::new(Default::default()).unwrap();
+            let mut bytes = BytesMut::new();
+            let mut last_dts = 0;
+            let mut videos = 0;
+            let mut audios = 0;
+            for frame in &frames {
+                mux.push_frame(frame, &mut bytes).unwrap();
+                if !frame.is_sequence_header() {
+                    let dts = frame.get_decode_timestamp_ns();
+                    assert!(dts >= last_dts, "{fps} {codec:?}: {last_dts} -> {dts}");
+                    last_dts = dts;
+                    if frame.is_audio() {
+                        assert!(
+                            videos > 0,
+                            "the first audio AU must clear the keyframe gate"
+                        );
+                        audios += 1;
+                    } else {
+                        assert!(frame.is_video());
+                        videos += 1;
+                    }
+                }
+            }
+            assert_eq!(videos, 24);
+            assert_eq!(audios * samples, audio_sample);
+        }
+    }
+}

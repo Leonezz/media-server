@@ -414,7 +414,8 @@ impl StagedSetup<'_> {
         if let Some(pair) = server_transport.interleaved {
             engine.interleaved_channels.register(pair, track_index);
         }
-        engine.mode = if track.is_record() {
+        engine.mode = if let Some(ingest) = track.record_ingest() {
+            engine.interleave.add_track(ingest);
             RtspEngineMode::PublishSetup
         } else {
             RtspEngineMode::PlaySetup

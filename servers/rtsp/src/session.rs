@@ -406,7 +406,7 @@ where
 
     async fn finish_recording(&mut self) -> RtspServerResult<()> {
         loop {
-            let (frames, finished) = self.engine.finish_recording();
+            let (frames, finished) = self.engine.finish_recording(engine_now());
             self.publish_ingress(frames).await?;
             if finished {
                 return Ok(());

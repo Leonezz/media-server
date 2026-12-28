@@ -51,7 +51,10 @@ use yams_diagnostics::{
     reason,
 };
 
+mod interleave;
 mod vvc_clock;
+
+pub use interleave::RtpAvInterleave;
 
 use crate::{
     errors::{RtpAdapterError, RtpAdapterResult},

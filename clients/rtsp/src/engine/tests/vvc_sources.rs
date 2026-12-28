@@ -186,3 +186,287 @@ fn in_order_au_keeps_its_prefix_until_repair_past_the_timestamp_history() {
         assert_eq!(frame, &[*packet]);
     }
 }
+
+fn vvc_opus_engine(now: Instant, don: bool) -> RtspClientEngine {
+    let fmtp = if don {
+        "a=fmtp:108 sprop-max-don-diff=1024;sprop-depack-buf-bytes=65536\r\n"
+    } else {
+        ""
+    };
+    let mut engine = play_engine_with_sdp(
+        now,
+        &format!(
+            "v=0\r\no=- 1 1 IN IP4 127.0.0.1\r\ns=av\r\nt=0 0\r\n\
+        m=video 0 RTP/AVP 108\r\na=rtpmap:108 H266/90000\r\n{fmtp}a=control:track1\r\n\
+        m=audio 0 RTP/AVP 111\r\na=rtpmap:111 opus/48000/2\r\na=control:track2\r\n"
+        ),
+    );
+    let setup = RtspResponse::builder(RtspStatus::OK)
+        .header(RtspHeader::Transport, "RTP/AVP/TCP;unicast;interleaved=2-3")
+        .unwrap()
+        .build()
+        .unwrap();
+    engine.commit_track_setup(now, 1, &setup).unwrap();
+    engine
+}
+
+fn opus_packet(i: u16) -> Bytes {
+    use rtp_formats::{header::RtpHeaderBuilder, packet::RtpTrivialPacket};
+    let header = RtpHeaderBuilder::new(111.try_into().unwrap())
+        .ssrc(124)
+        .sequence_number(i)
+        .timestamp(u32::from(i) * 960)
+        .marker(i == 0)
+        .build();
+    RtpTrivialPacket::new(header, Bytes::from_static(&[0xf8, 0xff, 0xfe]))
+        .encode_to_bytes()
+        .unwrap()
+}
+
+#[test]
+fn missing_vvc_preserves_fast_start_backpressure_and_original_audio_evidence() {
+    let now = Instant::now();
+    let mut engine = vvc_opus_engine(now, false);
+    let mut tap = MemoryTap::new();
+    // Span more timestamps than the per-track lineage history.
+    for i in 0..40 {
+        engine
+            .process_inbound_track_packet(
+                now + Duration::from_millis(u64::from(i) * 20),
+                1,
+                false,
+                opus_packet(i),
+                &mut tap,
+            )
+            .unwrap();
+    }
+    assert_eq!(engine.frames_received(), 1); // declaration can precede the keyframe
+    let due = engine.interleave.poll_timeout().unwrap();
+    assert_eq!(due, now + Duration::from_secs(1));
+    engine.pause_read_idle();
+    engine.poll_tracks(due, 1.0, &mut tap).unwrap();
+    assert_eq!(engine.frames_received(), 1);
+    engine.resume_read_idle(due);
+    engine.poll_tracks(due, 1.0, &mut tap).unwrap();
+    assert_eq!(engine.frames_received(), 41);
+    assert!(engine.interleave.poll_timeout().is_none());
+    engine
+        .process_inbound_track_packet(due, 1, false, opus_packet(40), &mut tap)
+        .unwrap();
+    assert_eq!(engine.frames_received(), 42); // still no video, no second stall
+    let (packets, evidence) = lineage(&tap);
+    assert_eq!(packets.len(), 41);
+    assert_eq!(evidence.len(), 42);
+    let media = engine.events.iter().filter_map(|e| match e {
+        RtspClientEvent::MediaFrame(f) => Some(f),
+        _ => None,
+    });
+    for (i, f) in media.enumerate() {
+        assert_eq!(f.frame_seq, i as u64);
+        if i == 0 {
+            assert!(f.frame.is_sequence_header());
+            continue;
+        }
+        assert_eq!(evidence[i].as_slice(), [packets[i - 1]]);
+        let at = if i == 41 {
+            due
+        } else {
+            now + Duration::from_millis((i - 1) as u64 * 20)
+        };
+        assert_eq!(f.received_at, at);
+    }
+}
+
+fn av_bye(id: u8) -> Bytes {
+    Bytes::from(vec![
+        0x80, 201, 0, 1, 0, 0, 0, id, 0x81, 202, 0, 2, 0, 0, 0, id, 1, 1, b'x', 0, 0x81, 203, 0, 1,
+        0, 0, 0, id,
+    ])
+}
+
+#[test]
+fn matching_bye_unblocks_only_the_wait_for_the_departed_track() {
+    let now = Instant::now();
+    let key = VvcRtpPayload::Aggregation(vtm_nals()[..7].to_vec());
+    let video = |i: u16| vvc_trace_packet(123, i, u32::from(i) * 3000, true, None, key.clone());
+    for first in [0, 1] {
+        let mut engine = vvc_opus_engine(now, false);
+        let mut tap = MemoryTap::new();
+        for (idx, packet) in [(0, video(0)), (1, opus_packet(0)), (1, opus_packet(1))] {
+            engine
+                .process_inbound_track_packet(now, idx, false, packet, &mut tap)
+                .unwrap();
+        }
+        let before = engine.frames_received();
+        assert!(engine.interleave.poll_timeout().is_some());
+        engine
+            .process_inbound_track_packet(now, first, true, av_bye(125), &mut tap)
+            .unwrap();
+        assert_eq!(engine.frames_received(), before);
+        engine
+            .process_inbound_track_packet(now, first, true, av_bye(123 + first as u8), &mut tap)
+            .unwrap();
+        if first == 1 {
+            // Audio is ahead. Its last packet still follows video at zero.
+            assert_eq!(engine.frames_received(), before);
+            engine
+                .process_inbound_track_packet(now, 0, false, video(1), &mut tap)
+                .unwrap();
+        } else {
+            engine
+                .process_inbound_track_packet(now, 1, false, opus_packet(2), &mut tap)
+                .unwrap();
+        }
+        assert!(engine.interleave.poll_timeout().is_none());
+        let settled = engine.frames_received();
+        assert!(settled >= before + 2);
+        assert!(engine.finish_ingest(now, &mut tap));
+        assert_eq!(engine.frames_received(), settled);
+    }
+}
+
+#[test]
+fn audio_bye_preserves_an_outstanding_gap_and_dts_order() {
+    let now = Instant::now();
+    let mut engine = vvc_opus_engine(now, false);
+    let mut tap = MemoryTap::new();
+    let key = VvcRtpPayload::Aggregation(vtm_nals()[..7].to_vec());
+    let video = |i: u16| vvc_trace_packet(123, i, u32::from(i) * 3000, true, None, key.clone());
+    for (idx, packet) in [
+        (1, opus_packet(0)),
+        (0, video(0)),
+        (0, video(1)),
+        (0, video(2)),
+        (1, opus_packet(2)),
+    ] {
+        engine
+            .process_inbound_track_packet(now, idx, false, packet, &mut tap)
+            .unwrap();
+    }
+    let before = engine.frames_received();
+    let due = engine.poll_timeout().unwrap();
+    assert!(due < engine.interleave.poll_timeout().unwrap());
+    engine
+        .process_inbound_track_packet(now, 1, true, av_bye(124), &mut tap)
+        .unwrap();
+    assert_eq!(engine.frames_received(), before);
+    engine.poll_tracks(due, 1.0, &mut tap).unwrap();
+    assert!(engine.interleave.poll_timeout().is_none());
+    let dts: Vec<_> = engine
+        .events
+        .iter()
+        .filter_map(|event| match event {
+            RtspClientEvent::MediaFrame(f) if !f.frame.is_sequence_header() => {
+                Some((f.frame.is_video(), f.frame.get_decode_timestamp_ms()))
+            }
+            _ => None,
+        })
+        .collect();
+    assert_eq!(
+        dts,
+        [(true, 0), (false, 0), (true, 33), (false, 40), (true, 66)]
+    );
+}
+
+#[test]
+fn av_queue_keeps_source_and_configuration_on_reused_vvc_packet_keys() {
+    let now = Instant::now();
+    let mut engine = vvc_opus_engine(now, false);
+    let mut tap = MemoryTap::new();
+    let key = VvcRtpPayload::Aggregation(vtm_nals()[..7].to_vec());
+    let video =
+        |ssrc, i: u16| vvc_trace_packet(ssrc, i, u32::from(i) * 3000, true, None, key.clone());
+    for (idx, rtcp, packet) in [
+        (0, false, video(123, 0)),
+        (1, false, opus_packet(0)),
+        (0, false, video(123, 1)),
+        (0, true, av_bye(123)),
+        (0, false, video(125, 1)),
+    ] {
+        engine
+            .process_inbound_track_packet(now, idx, rtcp, packet, &mut tap)
+            .unwrap();
+    }
+    assert!(engine.interleave.poll_timeout().is_some());
+    assert!(engine.finish_ingest(now, &mut tap));
+    assert!(engine.finish_ingest(now, &mut tap));
+    let (packets, evidence) = lineage(&tap);
+    let delivered: Vec<_> = engine
+        .events
+        .iter()
+        .filter_map(|e| match e {
+            RtspClientEvent::MediaFrame(f) if f.frame.is_video() => Some((
+                f.frame.is_sequence_header(),
+                evidence[f.frame_seq as usize].as_slice(),
+            )),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(packets.len(), 4);
+    let [a, b, c] = [&packets[0..1], &packets[2..3], &packets[3..4]];
+    assert_eq!(
+        delivered,
+        [(true, a), (false, a), (false, b), (true, c), (false, c)]
+    );
+}
+
+#[test]
+fn explicit_teardown_discards_the_wait_without_assigning_a_frame_sequence() {
+    let now = Instant::now();
+    let mut engine = vvc_opus_engine(now, false);
+    let mut tap = MemoryTap::new();
+    engine
+        .process_inbound_track_packet(now, 1, false, opus_packet(0), &mut tap)
+        .unwrap();
+    assert!(engine.interleave.poll_timeout().is_some());
+    let before = engine.frames_received();
+    engine.initiate_teardown(now, &mut tap).unwrap();
+    engine.initiate_teardown(now, &mut tap).unwrap();
+    assert!(engine.interleave.poll_timeout().is_none());
+    assert_eq!(engine.frames_received(), before);
+    assert_eq!(lineage(&tap).1.len() as u64, before);
+}
+
+#[test]
+fn vvc_bye_and_repeated_eof_keep_audio_behind_unfinished_don_batches() {
+    let now = Instant::now();
+    let mut engine = vvc_opus_engine(now, true);
+    let mut tap = MemoryTap::new();
+    let key = VvcRtpPayload::Aggregation(vtm_nals()[..7].to_vec());
+    for i in 0..70 {
+        let packet = vvc_trace_packet(123, i, u32::from(i) * 3000, true, Some(i * 7), key.clone());
+        engine
+            .process_inbound_track_packet(now, 0, false, packet, &mut tap)
+            .unwrap();
+    }
+    for i in 0..120 {
+        engine
+            .process_inbound_track_packet(now, 1, false, opus_packet(i), &mut tap)
+            .unwrap();
+    }
+    engine
+        .process_inbound_track_packet(now, 1, true, av_bye(124), &mut tap)
+        .unwrap();
+    engine
+        .process_inbound_track_packet(now, 0, true, av_bye(123), &mut tap)
+        .unwrap();
+    assert!(engine.interleave.poll_timeout().is_some());
+    assert!(!engine.finish_ingest(now, &mut tap));
+    assert!(engine.interleave.poll_timeout().is_some());
+    assert!(engine.finish_ingest(now, &mut tap));
+    assert!(engine.finish_ingest(now, &mut tap));
+    assert!(engine.interleave.poll_timeout().is_none());
+    let mut delivered = [0; 2];
+    let mut last = 0;
+    for event in &engine.events {
+        if let RtspClientEvent::MediaFrame(f) = event
+            && !f.frame.is_sequence_header()
+        {
+            let dts = f.frame.get_decode_timestamp_ns();
+            assert!(dts >= last, "DTS {dts} after {last}");
+            last = dts;
+            delivered[usize::from(f.frame.is_video())] += 1;
+        }
+    }
+    assert_eq!(delivered, [120, 70]);
+}

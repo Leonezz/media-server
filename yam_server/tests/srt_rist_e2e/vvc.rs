@@ -720,11 +720,25 @@ async fn rtsp_reordered_vvc_records_two_complete_gops_in_decode_order() {
         RtspTransportPreference::TcpInterleaved,
         RtspTransportPreference::UdpUnicast,
     ] {
-        rtsp_record_reordered(transport).await;
+        rtsp_record_reordered(transport, false).await;
     }
 }
 
-async fn rtsp_record_reordered(transport: rtsp_client::engine::RtspTransportPreference) {
+#[tokio::test]
+async fn rtsp_reordered_vvc_and_aac_reach_ts_in_decode_order() {
+    use rtsp_client::engine::RtspTransportPreference;
+    for transport in [
+        RtspTransportPreference::TcpInterleaved,
+        RtspTransportPreference::UdpUnicast,
+    ] {
+        rtsp_record_reordered(transport, true).await;
+    }
+}
+
+async fn rtsp_record_reordered(
+    transport: rtsp_client::engine::RtspTransportPreference,
+    audio: bool,
+) {
     use rtsp_client::client::{RtspClient, RtspClientConfig};
     use rtsp_client::engine::RtspClientEngineConfig;
     use rtsp_server::server::RtspServer;
@@ -764,7 +778,7 @@ async fn rtsp_record_reordered(transport: rtsp_client::engine::RtspTransportPref
             while !handle
                 .describe(&id)
                 .await
-                .is_ok_and(|d| d.video_config.is_some())
+                .is_ok_and(|d| d.video_config.is_some() && (!audio || d.audio_config.is_some()))
             {
                 tokio::time::sleep(Duration::from_millis(5)).await;
             }
@@ -776,8 +790,23 @@ async fn rtsp_record_reordered(transport: rtsp_client::engine::RtspTransportPref
         };
         let record = async {
             let n = 2 * fixture.pictures.len();
-            let mut frames = fixture.frames().take(1 + n);
-            for f in frames.by_ref().take(2) {
+            const AAC_PACKETS: u64 = 44;
+            let mut frames: Vec<_> = fixture.frames().take(1 + n).collect();
+            if audio {
+                let mut aac = sample_frames(1).into_iter().filter(MediaFrame::is_audio);
+                frames.push(aac.next().unwrap());
+                let sample = aac.next().unwrap();
+                // 48 kHz AAC-LC, 1024 samples per AU. Keep the clock
+                // moving beyond the final VVC presentation timestamp.
+                for i in 0..AAC_PACKETS {
+                    let mut packet = sample.clone();
+                    packet.set_presentation_timestamp_ns(i * 1024 * 1_000_000_000 / 48_000);
+                    frames.push(packet);
+                }
+                frames.sort_by_key(|f| (!f.is_sequence_header(), f.get_decode_timestamp_ns()));
+            }
+            let mut frames = frames.into_iter();
+            for f in frames.by_ref().take(if audio { 4 } else { 2 }) {
                 tx.send(f).await.unwrap();
             }
             wait_for_players(&handle, "vvc-ts", 1).await;
@@ -789,9 +818,29 @@ async fn rtsp_record_reordered(transport: rtsp_client::engine::RtspTransportPref
             let mut last = None;
             let mut anchor = None;
             let mut count = 0;
-            while count < n {
+            let mut audio_count = 0;
+            let mut audio_config = false;
+            let mut program_dts = 0;
+            while count < n || (audio && audio_count < AAC_PACKETS) {
                 let frame = rx.recv().await.unwrap();
+                if !frame.is_sequence_header() {
+                    let dts = frame.get_decode_timestamp_ns();
+                    assert!(dts >= program_dts, "DTS {dts} after {program_dts}");
+                    program_dts = dts;
+                }
                 mux.push_frame(&frame, &mut bytes).unwrap();
+                if let MediaFrame::AudioConfig { config, .. } = &frame {
+                    assert!(audio && matches!(config.as_ref(), AudioConfig::AAC(_)));
+                    audio_config = true;
+                    continue;
+                }
+                if let MediaFrame::Audio { .. } = &frame {
+                    assert!(audio_config && count > 0);
+                    let expected = audio_count * 1024 * 1_000_000_000 / 48_000;
+                    assert!(frame.get_decode_timestamp_ns().abs_diff(expected) <= 1);
+                    audio_count += 1;
+                    continue;
+                }
                 if let MediaFrame::VideoConfig { config, .. } = &frame {
                     fixture.check_config(config);
                     continue;
