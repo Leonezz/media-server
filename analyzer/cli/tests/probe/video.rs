@@ -640,3 +640,38 @@ fn region_dependencies_use_hidden_producers_and_preserve_native_values() {
     }
     assert_eq!(nodes[0]["origin"], trace["data"]["origin"]);
 }
+
+#[cfg(feature = "deep-analysis")]
+#[test]
+fn h262_native_pixels_are_complete_without_claiming_prediction_evidence() {
+    for input in [
+        "../decode/tests/h262-replay.mp4",
+        "../decode/tests/h262-replay.mkv",
+    ] {
+        let pixel = report(&[
+            "video",
+            "pixel",
+            input,
+            "--display",
+            "5",
+            "--xy",
+            "12,8",
+            "--require-complete",
+        ]);
+        let samples = &pixel["data"]["samples"];
+        assert_eq!(samples["y"], 168);
+        assert_eq!(samples["cb"], 102);
+        assert_eq!(samples["cr"], 148);
+        assert!(pixel["data"].get("unit_id").is_none());
+        for operation in ["motion", "blocks", "trace"] {
+            probe(
+                &["video", operation, input, "--display", "5", "--xy", "12,8"],
+                4,
+            );
+        }
+        probe(
+            &["video", "refs", input, "--display", "5", "--mode", "used"],
+            4,
+        );
+    }
+}

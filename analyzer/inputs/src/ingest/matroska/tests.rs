@@ -288,12 +288,16 @@ fn mpeg_video_track_identity_limits_header_inspection_to_plain_video_laces() {
         let caps = s.track_capabilities(t.id).unwrap();
         assert!(caps.discovered && caps.demux_supported && !caps.indexed);
         assert!(caps.syntax_inspectable && !caps.preview_compatible);
-        assert_eq!(
-            caps.reason,
-            Some(crate::TrackCapabilityReason::NoPreviewDecoder {
-                codec: expected.clone()
-            })
-        );
+        if expected == codecs::MPEG2_VIDEO {
+            assert!(codecs::pending_h262_picture(caps.reason.as_ref()));
+        } else {
+            assert_eq!(
+                caps.reason,
+                Some(crate::TrackCapabilityReason::NoPreviewDecoder {
+                    codec: expected.clone()
+                })
+            );
+        }
         assert_eq!(s.indexed_samples(t.id), 0);
         assert_eq!(s.frames.len(), 3);
         assert_eq!(s.frames[0].kind, FrameKind::Config);
@@ -305,7 +309,18 @@ fn mpeg_video_track_identity_limits_header_inspection_to_plain_video_laces() {
             s.frames[1].payload_range.end,
             s.frames[2].payload_range.start
         );
-        assert!(s.presentation().actions().is_empty());
+        if expected == codecs::MPEG2_VIDEO {
+            use crate::presentation::{ActionKind, MissingDependency};
+            let graph = s.presentation();
+            assert_eq!(graph.actions().len(), 2);
+            assert!(matches!(graph.actions()[0].kind, ActionKind::Configure(_)));
+            assert_eq!(
+                graph.actions()[1].kind,
+                ActionKind::Unresolved(MissingDependency::DamagedInput)
+            );
+        } else {
+            assert!(s.presentation().actions().is_empty());
+        }
         assert!(s.presentation().pictures().is_empty());
         assert!(s.presentation().displays().is_empty());
         for (i, raw) in [&init[..8], good].into_iter().enumerate() {
@@ -343,6 +358,58 @@ fn mpeg_video_track_identity_limits_header_inspection_to_plain_video_laces() {
             }
             assert_eq!(s.source.slice(f.payload_range.clone()).unwrap(), raw);
         }
+    }
+}
+
+#[test]
+fn h262_hidden_references_and_laces_respect_codec_state_and_in_band_recovery() {
+    use crate::indexed_h262_sample;
+    const SEQUENCE: &[u8] =
+        b"\0\0\x01\xb3\x01\0\x10\x13\xff\xff\xe0\x18\0\0\x01\xb5\x14\x8a\0\x01\0\0";
+    const INTRA:&[u8]=b"\0\0\x01\0\0\x0f\xff\xf8\0\0\x01\xb5\x8f\xff\xf3\x41\x80\0\0\x01\x01\x1b\xf8\xfd\xf4\x0b\xcf\xdf\x40\xbe\x66\xfa\x88";
+    const PREDICTED:&[u8]=b"\0\0\x01\0\0\xd7\xff\xfb\x80\0\0\x01\xb5\x81\x1f\xf3\x41\x80\0\0\x01\x01\x1a\x98\0\x45\0\x11\x40\x04\x50\x01\x14\x02\x08\x01\xcc";
+    let t = tracks(&entry(1, 1, b"V_MPEG2", &element(&[0x63, 0xa2], SEQUENCE)));
+    // The block flags intentionally disagree with the picture headers.
+    let hidden = block(&[&[0x81, 0, 0, 0x08][..], INTRA].concat());
+    let predicted = block(&[&[0x81, 0, 40, 0x80][..], PREDICTED].concat());
+    let dependent = element(&[0xa1], &[&[0x81, 0, 80, 0][..], PREDICTED].concat());
+    let invalid = element(
+        &[0xa0],
+        &[dependent, element(&[0xa4], &SEQUENCE[..8])].concat(),
+    );
+    let pair = block(
+        &[
+            &[0x81, 0, 120, 0x82, 1, (SEQUENCE.len() + INTRA.len()) as u8][..],
+            SEQUENCE,
+            INTRA,
+            PREDICTED,
+        ]
+        .concat(),
+    );
+    let s = open_mkv(&[
+        &t,
+        CLUSTER,
+        b"\xe7\x80",
+        &hidden,
+        &predicted,
+        &invalid,
+        &pair,
+    ]);
+    let frames = &s.frames;
+    assert_eq!(frames.len(), 7);
+    assert_eq!(frames[1].kind, FrameKind::VideoKey);
+    assert_eq!(s.presentation().has_display(frames[1].id), Some(false));
+    assert_eq!(frames[2].kind, FrameKind::VideoDelta);
+    assert_eq!(s.presentation().has_display(frames[2].id), Some(true));
+    assert!(frames[3].is_corrupted);
+    assert_eq!(frames[4].kind, FrameKind::Unit);
+    assert!(!frames[4].is_corrupted, "{}", frames[4].summary);
+    assert!(indexed_h262_sample(&s, frames[4].id).is_none());
+    assert_eq!(frames[5].packet_ids, frames[6].packet_ids);
+    for (i, key) in [(1, 1), (2, 1), (5, 5), (6, 5)] {
+        let input = indexed_h262_sample(&s, frames[i].id).unwrap();
+        assert_eq!(input.replay_anchor(), Some(frames[key].id));
+        assert_eq!(input.configuration().is_some(), i != 5);
     }
 }
 

@@ -16,9 +16,7 @@ fn config_and_picture_have_disjoint_boundaries_and_share_the_unit_coordinates() 
     assert!(Configuration::from_headers(&pic).is_err());
     assert!(matches!(
         AccessUnit::plan(&pic, None),
-        Err(VideoError::Missing {
-            syntax: "active sequence"
-        })
+        Err(VideoError::MissingSequence)
     ));
     let plan = AccessUnit::plan(&pic, Some(&config)).unwrap();
     assert_eq!(plan.next_configuration(), Some(&config));

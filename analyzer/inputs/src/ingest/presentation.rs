@@ -67,6 +67,28 @@ impl Algorithm for IntraVideo {
     }
 }
 
+/// One complete H.262 frame or field pair is one reconstruction.
+/// Sample timing and suppression stay with the container.
+#[derive(Debug, Clone, Default)]
+pub(crate) struct H262;
+impl Algorithm for H262 {
+    fn process(p: &mut RecordProducer<'_, Self>, record: RecordContext<'_>) -> AnalyzerResult<()> {
+        if matches!(p.frame.kind, FrameKind::VideoKey | FrameKind::VideoDelta)
+            && let Some(unit) = record.children().find(|u| {
+                u.kind == crate::units::MPEG2_HEADERS && u.byte_range == p.frame.payload_range
+            })
+        {
+            let active = p
+                .graph
+                .sample_for_record(p.frame.id)
+                .and_then(|s| s.configuration);
+            p.graph
+                .reconstruct(p.frame.id, p.frame.track_id, active, unit.id, None, true);
+        }
+        Ok(())
+    }
+}
+
 impl Algorithm for () {
     fn process(_: &mut RecordProducer<'_, Self>, _: RecordContext<'_>) -> AnalyzerResult<()> {
         Ok(())

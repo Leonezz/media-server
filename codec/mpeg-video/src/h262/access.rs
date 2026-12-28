@@ -151,9 +151,7 @@ impl<'a> AccessUnit<'a> {
             reset = current.is_none_or(|previous| !next.params.repeats(&previous.params));
             next
         } else {
-            current.cloned().ok_or(VideoError::Missing {
-                syntax: "active sequence",
-            })?
+            current.cloned().ok_or(VideoError::MissingSequence)?
         };
         let group = if let Some(Header::Group(group)) = input.peek() {
             input.next += 1;

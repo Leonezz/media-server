@@ -32,6 +32,7 @@ pub(crate) enum VideoParameters {
     Missing,
     Avc(Arc<AvcParameterSets>),
     Hevc(Arc<HevcParameterSets>),
+    H262(crate::video::H262Sample),
     Visual(codec_mpeg_video::visual::Context),
 }
 
@@ -326,6 +327,7 @@ impl ParameterTimeline {
             (VideoParameters::Missing, VideoParameters::Missing) => true,
             (VideoParameters::Avc(a), VideoParameters::Avc(b)) => Arc::ptr_eq(a, b),
             (VideoParameters::Hevc(a), VideoParameters::Hevc(b)) => Arc::ptr_eq(a, b),
+            (VideoParameters::H262(a), VideoParameters::H262(b)) => a == b,
             (VideoParameters::Visual(a), VideoParameters::Visual(b)) => a == b,
             _ => false,
         };
@@ -755,7 +757,9 @@ mod tests {
             [0, 1].map(|id| match params {
                 VideoParameters::Avc(sets) => sets.decoder_ebsp(id).is_some(),
                 VideoParameters::Hevc(sets) => sets.decoder_parameters(id).is_some(),
-                VideoParameters::Missing | VideoParameters::Visual(_) => false,
+                VideoParameters::H262(_)
+                | VideoParameters::Missing
+                | VideoParameters::Visual(_) => false,
             })
         };
         for (kind, inspect_target, records) in [

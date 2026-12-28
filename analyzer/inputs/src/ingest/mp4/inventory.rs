@@ -254,8 +254,12 @@ fn header_only_limit(descriptions: &[Mp4Description]) -> Option<TrackCapabilityR
         return None;
     };
     matches!(desc.local, Some(description::Local::MpegHeaders)).then(|| {
-        TrackCapabilityReason::NoPreviewDecoder {
-            codec: desc.codec.clone(),
+        if desc.codec == crate::codecs::MPEG2_VIDEO {
+            crate::codecs::h262_picture_required()
+        } else {
+            TrackCapabilityReason::NoPreviewDecoder {
+                codec: desc.codec.clone(),
+            }
         }
     })
 }
