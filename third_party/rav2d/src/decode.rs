@@ -18197,10 +18197,11 @@ pub fn decode_sb<BD: crate::pixel::BitDepth>(
                         // real subsampling is not allowed (4:2:2 16x64 VERT
                         // would give 4x64), which can leave one direction.
                         // With 4:2:0 the 4:2:0 measure above already covers it.
-                        // Any tree that carries chroma (the chroma tree or a
-                        // shared one); a chroma half under 4 samples merges
-                        // with its neighbour, so only full-size halves count.
-                        let real_ss_tree = cbs != BlockSize::Invalid
+                        // AV2 §5.20.3.2 check_chroma: the luma tree still
+                        // constrains chroma splits at 64x64 and above.
+                        // Sub-4 sample chroma blocks merge with a neighbour.
+                        let coupled = bw4 >= 16 && bh4 >= 16;
+                        let real_ss_tree = (cbs != BlockSize::Invalid || coupled)
                             && fi.has_chroma_layout
                             && !(fi.ss_hor != 0 && fi.ss_ver != 0);
                         let chroma_size_ok = |w: i32, h: i32| -> bool {
@@ -18291,15 +18292,7 @@ pub fn decode_sb<BD: crate::pixel::BitDepth>(
                                     } else {
                                         (bw4 * 4, bh4 * 4 / div)
                                     };
-                                    let (cw, ch) = (w >> fi.ss_hor, h >> fi.ss_ver);
-                                    // avm has no 4x64 or 64x4 (the table here does).
-                                    cw < 4
-                                        || ch < 4
-                                        || (cw, ch) != (4, 64)
-                                            && (cw, ch) != (64, 4)
-                                            && BLOCK_DIMENSIONS.iter().any(|d| {
-                                                d[0] as i32 * 4 == cw && d[1] as i32 * 4 == ch
-                                            })
+                                    chroma_size_ok(w, h)
                                 };
                                 has_hv3 &= chroma_ok(4);
                                 has_hv4ab &= chroma_ok(8);

@@ -388,7 +388,17 @@ mod pixels {
     // avmdec --verify=fatal --skip-film-grain, with the following
     // AVM v1.0.0 streams. The ramp uses the default TIP mode, 64×64,
     // 10 bits, three frames. P2 selects single-reference TIP at (0, 0).
-    const CHROMA_BLOCKS: [(&[u8], &str); 3] = [
+    // The 48×48 4:2:2 stripes use 4×7 cells, QP 150 and no lookahead.
+    // The first luma split still shares the 64×64 chroma constraints.
+    const CHROMA_BLOCKS: [(&[u8], &str); 5] = [
+        (
+            include_bytes!("../data/avm-422-coupled-stripe.obu"),
+            "8a81c0b18f550fdb059be245e61242f1c36f7927602f5333afb40ca9c6015c70",
+        ),
+        (
+            include_bytes!("../data/avm-422-coupled-stripe-10.obu"),
+            "d121afb22da32c689e653076ab8bbccc9a4cddb3054da19b833155a79f5b7d99",
+        ),
         (
             CCTX,
             "6ce70928cd7cbf147dc04b91e81b3bc8e48cc1a80cb74bdef26dfff9c75f592f",
