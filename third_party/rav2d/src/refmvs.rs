@@ -3058,27 +3058,30 @@ pub fn init_frame(
 
     let mut ref2ref = [[0i8; 7]; 7];
     let mut ref2cur = [[0i8; 7]; 7];
-    let mut refref2curref_idx = [[0i8; 7]; 7];
+    let mut refref2curref_idx = [[-1i8; 7]; 7];
     let mut have_ref_sign = [[0u8; 2]; 7];
+    // AV2 §7.9.1: only the saved reference list is significant. Padding
+    // can alias a real hint, and overlays cannot be dependency targets.
+    let saved = |i: usize| &ref_ref_poc[i][..usize::from(refcnt[i]).min(ref_ref_poc[i].len())];
+    let overlay: [bool; 7] = std::array::from_fn(|i| saved(i).contains(&ref_poc[i]));
 
     for i in 0..n_refs {
         let poc_diff = get_poc_diff(nbits, ref_poc[i] as i32, poc);
         rf.ref_sign[i] = (poc_diff < 0) as u8;
         rf.pocdiff[i] = iclip(get_poc_diff(nbits, poc, ref_poc[i] as i32), -31, 31) as i8;
         rf.abspocdiff[i] = rf.pocdiff[i].unsigned_abs();
-        let rn = if refcnt[i] != 0 { 7 } else { 0 };
-        for n in 0..rn {
-            ref2ref[i][n] = get_poc_diff(nbits, ref_poc[i] as i32, ref_ref_poc[i][n] as i32) as i8;
+        for (n, &hint) in saved(i).iter().enumerate() {
+            ref2ref[i][n] = get_poc_diff(nbits, ref_poc[i] as i32, hint as i32) as i8;
             if ref2ref[i][n] > 0 {
                 have_ref_sign[i][0] = 1;
             }
             if ref2ref[i][n] < 0 {
                 have_ref_sign[i][1] = 1;
             }
-            ref2cur[i][n] = get_poc_diff(nbits, poc, ref_ref_poc[i][n] as i32) as i8;
+            ref2cur[i][n] = get_poc_diff(nbits, poc, hint as i32) as i8;
             let mut m = 0;
             while m < n_refs {
-                if ref_ref_poc[i][n] == ref_poc[m] {
+                if hint == ref_poc[m] && !overlay[m] {
                     break;
                 }
                 m += 1;

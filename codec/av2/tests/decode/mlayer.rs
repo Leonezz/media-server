@@ -6,7 +6,7 @@
 
 use super::*;
 use codec_av2::{
-    assembly::{Av2AssemblyError, Av2Output},
+    assembly::{Av2AssemblyError, Av2Output, Av2OutputOrder},
     decode::{ReconstructionHistory, check_unit},
     errors::Av2CodecError,
     frame::{Av2FrameContext, Av2FrameInfo, Av2FrameSources, Av2ReferenceSources},
@@ -117,16 +117,39 @@ fn independent_key() -> Vec<u8> {
     bytes
 }
 
+fn reordered_tip() -> Vec<u8> {
+    // The same AVM ramp with six input pictures and 17 frames of
+    // lookahead. Split before each M1 picture with a temporal delimiter.
+    [
+        &TIP[..74],
+        &[1, 8],
+        &TIP[74..86],
+        &[
+            1, 8, 0x1d, 0x1c, 0xf4, 0x14, 0x99, 0x0d, 0x21, 0xcf, 1, 0x80, 0xdf, 0x5f, 0x3a, 0xb3,
+            0xd7, 0xa0, 0x46, 0xfc, 0xd3, 0xc2, 3, 0xd4, 0x80, 0x5f, 0x9d, 0xdb, 0xba, 0x3e, 0xff,
+            0xb0, 1, 8, 4, 0x38, 0xd0, 0x25, 0x7d, 1, 8, 4, 0x38, 0xe0, 0x2b, 0xed, 1, 8, 0x10,
+            0x9c, 0x20, 0xf4, 0x14, 0xcf, 8, 0x69, 8, 6, 0, 0xad, 0x59, 0xce, 0x3a, 0x6e, 0xa0, 1,
+            8, 5, 0xb8, 0x20, 0xd0, 0x26, 0xfd, 1, 8, 5, 0xb8, 0x20, 0xe0, 0x2e, 0xe5, 1, 8, 4,
+            0x38, 0xe0, 0x6d, 0xed, 1, 8, 5, 0xb8, 0x20, 0xe0, 0x6f, 0xfa, 1, 8, 4, 0x38, 0xe0,
+            0x8e, 0xfe, 1, 8, 5, 0xb8, 0x20, 0xe0, 0x8b, 0xfa,
+        ],
+    ]
+    .concat()
+}
+
 fn rendered(stream: &[Av2TemporalUnit], mode: OutputMode) -> (Vec<usize>, Vec<u8>) {
     let mut decoder = Decoder::new(mode);
     let mut sources = Av2ReferenceSources::default();
+    let mut order = Av2OutputOrder::default();
     let mut pictures = Vec::new();
     let mut shown = Vec::new();
     for unit in stream {
-        for (i, frame) in unit.frames().iter().enumerate() {
+        let releases = order.observe_unit(unit, |i| pictures.len() + i).unwrap();
+        for (i, (frame, release)) in unit.frames().iter().zip(releases).enumerate() {
             let id = pictures.len();
             let source = sources.observe(frame, i == 0, id).unwrap();
             let pic = decoder.decode_frame(unit, i).unwrap();
+            shown.extend(release.before);
             match source {
                 Av2FrameSources::ShowExisting(slot) => {
                     assert!(pic.is_none());
@@ -141,6 +164,7 @@ fn rendered(stream: &[Av2TemporalUnit], mode: OutputMode) -> (Vec<usize>, Vec<u8
                 }
             }
             pictures.push(pic);
+            shown.extend(release.after);
         }
     }
     let bytes = shown
@@ -352,6 +376,26 @@ fn a_same_hint_sibling_cannot_replace_the_second_past_tip_reference() {
 }
 
 #[test]
+fn reordered_tip_skips_overlay_edges_and_keeps_coincident_motion_unrefined() {
+    let stream = units(&reordered_tip());
+    let hidden = stream[6].frames()[0].info();
+    assert_eq!(hidden.reference_slots(), Some(&[2, 3, 0, 4, 1][..]));
+    assert_eq!(hidden.prediction.unwrap().tip_reference_pair, Some([1, 0]));
+    let immediate = stream[7].frames()[0].info();
+    assert_eq!(immediate.reference_slots(), Some(&[3, 5, 0, 2, 4, 1][..]));
+    assert_eq!(
+        immediate.prediction.unwrap().tip_reference_pair,
+        Some([2, 0])
+    );
+    let (ids, bytes) = rendered(&stream, OutputMode::Reconstruction);
+    assert_eq!(ids, [0, 1, 4, 7, 3, 6, 8, 9, 10, 11, 2, 5]);
+    assert_eq!(
+        format!("{:x}", Sha256::digest(bytes)),
+        "6f404830d8886d551c8866b3e2dcdc46cc0c9db14e301fefc138af8107b28400"
+    );
+}
+
+#[test]
 fn reduced_producers_and_their_selected_references_require_independent_proof() {
     let stream = units(SCALED);
     assert!(stream[0].is_closed_random_access());
@@ -480,6 +524,7 @@ fn scaled_prediction_disagreement_never_commits_the_wrong_picture() {
 fn every_embedded_layer_matches_the_independent_decoder() {
     for data in [
         TIP.to_vec(),
+        reordered_tip(),
         SCALED.to_vec(),
         three_keys(),
         explicit_slot(),

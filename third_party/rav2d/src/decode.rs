@@ -13834,7 +13834,9 @@ fn recon_b_inter_tip<BD: crate::pixel::BitDepth>(
                         }
                     }
                     let mut dd = crate::recon::OpflMvDeltaBlock::default();
-                    let sad = if !opfl || (is_256 && frame_mode == 1) {
+                    // AV2 §7.13.3.9 leaves both optical-flow offsets zero
+                    // for a coincident reference. Keep the original TIP grid.
+                    let sad = if !opfl || d0 == 0 || d1 == 0 || (is_256 && frame_mode == 1) {
                         0
                     } else {
                         let o0 = ((4 + dy) * p_stride as i32 + (4 + dx)) as usize;
