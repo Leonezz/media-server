@@ -1014,7 +1014,9 @@ prediction traces or measured reference usage.
   and plane layout to the indexed producer. Decoded picture hash SEI checks
   use the uncropped component planes and belong to that producer.
   [Wavefront decoding](../codec/vvc/src/decode/recovery/rows.rs) transfers
-  entropy contexts at row boundaries. Dual-tree intra coding keeps separate
+  entropy contexts at row boundaries. A picture-local view applies signalled
+  partition overrides to the row reader and reconstruction walker together.
+  Dual-tree intra coding keeps separate
   split neighbours for luma and chroma. The decoder reads each CTU's ALF
   controls once before either tree. [Subblock motion](../codec/vvc/src/decode/rpr/subblock.rs)
   checks the reconstructed motion field against the selected collocated
@@ -1038,8 +1040,9 @@ prediction traces or measured reference usage.
   joins complete tile groups without changing the source index. Multi-frame
   headers can change the coded dimensions, segmentation table or tile grid.
   The backend copy must preserve each effective boundary. [Bridge pictures](../codec/av2/src/decode/bridge.rs)
-  use ungrained references and can feed another bridge. Ordinary prediction
-  from a bridge and reads requiring unavailable source padding are rejected. Picture
+  use ungrained references, including coded edges, and can feed ordinary inter
+  prediction or another bridge. Backwards reference updates (BRU) preserve inactive
+  tiles and reconstruct the active regions before the reference is committed. Picture
   selection returns the reconstruction before film grain synthesis. Display
   selection applies the model and seed of the actual display instruction
   after cropping. SEF can add, replace or remove grain on a fresh display
@@ -1049,7 +1052,7 @@ prediction traces or measured reference usage.
   mask a failing plane or establish a separate result for each component.
   [Custom quantization](../codec/av2/src/decode/quantization.rs) follows the
   selected level and plane, including segment-specific choices. Both modes
-  reject BRU tile activation, unsupported grid changes and prediction
+  reject unsupported grid changes and prediction
   distances above 127.
   The [selection tests](cli/tests/probe/video.rs) cover delayed and repeated
   presentations, including two displays triggered by one IVF record.
