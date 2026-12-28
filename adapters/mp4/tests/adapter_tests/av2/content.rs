@@ -194,7 +194,7 @@ fn unrepresentable_interpretations_cannot_replace_the_prepared_plan() {
         &[0x20, 0, 0x21, 0xe0, 0x24],           // AV2 reserves transfer 15
         &[0x10, 0xa4],                          // different positions for the two fields
         &[0x80, 0x40],                          // interlaced field
-        &[0x04, 0, 0, 0, 1, 0, 0, 0, 30, 0x20], // display timing
+        &[0x84, 0, 0, 0, 1, 0, 0, 0, 30, 0x20], // interlaced with a display clock
     ] {
         let unit = interpreted(payload);
         assert!(mux.write_frame(&configuration(&unit)).is_err());
@@ -225,7 +225,7 @@ const CLEAR_1: &[u8] = &[3, 0x48, 8, 0x40];
 const NO_COLOR: &[u8] = &[8, 0x48, 9, 0, 0, 2, 0, 0x44, 0x40];
 
 // The SVT sequence extended to T0 and T1, with the default dependencies.
-fn temporal_key(ops: &[u8]) -> Vec<u8> {
+pub(super) fn temporal_key(ops: &[u8]) -> Vec<u8> {
     let sequence: &[u8] = &[
         0x16, 4, 0x80, 0x0a, 4, 0x19, 0xbf, 0xdf, 0x54, 0x20, 0xf1, 0x77, 0x34, 0x98, 0xc5, 0x95,
         0x8b, 0xf7, 0xa6, 0xe6, 0x8a, 0xd0, 0x80,

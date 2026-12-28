@@ -268,9 +268,11 @@ impl Presentation {
         let Some(ci) = config.content_interpretation() else {
             return Ok(result);
         };
-        if ci.ci_scan_type_idc != Av2ScanType::Unspecified || ci.timing_info.is_some() {
+        // The timed track checks timing_info at each presentation instant.
+        // It is not a static property of the visual sample entry (§3.3.3).
+        if ci.ci_scan_type_idc != Av2ScanType::Unspecified {
             return Err(Mp4AdapterError::UnsupportedCodec(
-                "AV2 scan or display timing requires additional container signalling".into(),
+                "AV2 scan type requires additional container signalling".into(),
             ));
         }
         if let Some(description) = ci.color_description {

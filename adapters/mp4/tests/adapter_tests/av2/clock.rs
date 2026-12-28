@@ -1,6 +1,9 @@
 //! AV2-ISOBMFF §2.1. The output belongs to this TU, even if it refers to
 //! an earlier picture or its display will be triggered by another sample.
 
+#[path = "clock/display.rs"]
+mod display;
+
 use super::*;
 use codec_av2::assembly::Av2Output;
 use mp4_adapter::{

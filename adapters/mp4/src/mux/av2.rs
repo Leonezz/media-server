@@ -1,6 +1,7 @@
 //! An AV2 file description is incomplete until a sample activates the
 //! announced headers and establishes its cropped display dimensions.
 
+mod display;
 mod projection;
 mod remux;
 pub use remux::{
@@ -36,6 +37,7 @@ use crate::{
 /// State is committed after writing a sample or appending it to a fragment.
 pub(super) struct Av2Track {
     kind: Av2SampleEntryKind,
+    clock: display::Clock,
     plan: Option<Box<Plan>>,
 }
 
@@ -138,7 +140,7 @@ struct Plan {
     binding: Arc<Av2CodecConfiguration>,
     presentation: av2::Presentation,
     target: Target,
-    active: Option<Continuation>,
+    active: Option<Decoder>,
 }
 
 enum Target {
@@ -157,11 +159,17 @@ impl Target {
 
 // A raw MP4 sample has no upstream assembly identity. Preserve its physical
 // parameter bank without claiming it was assembled by the typed source.
-pub(super) struct Continuation {
+struct Decoder {
     assembler: Av2TemporalAssembler,
     source: Option<Av2AssemblyPosition>,
     binding: Arc<Av2CodecConfiguration>,
     presentation: av2::Presentation,
+}
+
+pub(super) struct Continuation {
+    decoder: Decoder,
+    clock: display::Clock,
+    pub(super) duration_ns: Option<std::num::NonZeroU64>,
 }
 
 pub(super) struct Prepared {
@@ -172,11 +180,13 @@ pub(super) struct Prepared {
 
 impl super::FragmentMux {
     /// The initialization describes only a fixed av2C sequence or au2C
-    /// maxima. MFH selection and subsequent changes also depend on media.
+    /// maxima. MFH selection, the CI clock carried by sample timestamps and
+    /// subsequent configuration changes also depend on media.
     pub(crate) fn av2_config_requires_sample(&self) -> bool {
         self.av2.plan.as_ref().is_some_and(|plan| {
             self.av2.kind == Av2SampleEntryKind::Au02
                 || plan.expected.multi_frame().is_some()
+                || display::timing(&plan.expected).is_some()
                 || plan.active.is_some()
         })
     }
@@ -184,7 +194,11 @@ impl super::FragmentMux {
 
 impl Av2Track {
     pub fn new(kind: Av2SampleEntryKind) -> Self {
-        Self { kind, plan: None }
+        Self {
+            kind,
+            clock: display::Clock::Empty,
+            plan: None,
+        }
     }
 
     pub fn other_layer(&self, layer: Option<&str>) -> bool {
@@ -197,6 +211,12 @@ impl Av2Track {
         self.plan.is_some()
     }
 
+    pub(super) fn has_display_clock(&self) -> bool {
+        self.plan
+            .as_ref()
+            .is_some_and(|p| display::timing(&p.expected).is_some())
+    }
+
     pub fn configure(
         &mut self,
         config: &Av2FrameConfig,
@@ -205,11 +225,18 @@ impl Av2Track {
     ) -> Mp4AdapterResult<bool> {
         if let Some(plan) = &self.plan {
             plan.target.projected()?;
+            if !matches!(self.clock, display::Clock::Empty)
+                && display::timing(&plan.expected) != display::timing(config)
+            {
+                return Err(Mp4AdapterError::VideoConfigurationChanged);
+            }
         }
+        display::validate_config(config)?;
         let presentation = av2::Presentation::from_config(config)?;
         if let Some(p) = &self.plan
             && p.expected.same_coding_parameters(config)
             && p.expected.same_external_parameters(config)
+            && display::timing(&p.expected) == display::timing(config)
             && p.presentation == presentation
         {
             return Ok(false);
@@ -332,6 +359,12 @@ impl Av2Track {
         {
             return Err(Mp4AdapterError::Av2Discontinuity);
         }
+        let (clock, duration_ns) = self.clock.prepare(activated, unit, info.timestamp)?;
+        if display::timing(activated).is_some() {
+            // A preflight can stop here, before a fragment translates this
+            // track to the common origin and checks the translated endpoint.
+            super::timing::VideoDuration::checked(info.timestamp.dts(), duration_ns)?;
+        }
         let records = projection::project(unit, self.kind)?;
         let binding = if self.kind == Av2SampleEntryKind::Av02 && unit.is_closed_random_access() {
             projection::out_of_band(activated, &records, Some(plan.binding()))?
@@ -352,10 +385,14 @@ impl Av2Track {
         }
         av2::verify_projection(unit, &projected)?;
         let continuation = Continuation {
-            assembler,
-            source: Some(unit.position()),
-            binding,
-            presentation: plan.presentation_for(&projected)?,
+            decoder: Decoder {
+                assembler,
+                source: Some(unit.position()),
+                binding,
+                presentation: plan.presentation_for(&projected)?,
+            },
+            clock,
+            duration_ns,
         };
         plan.finish(projected, continuation, payload, info, current)
     }
@@ -372,6 +409,11 @@ impl Av2Track {
     ) -> Mp4AdapterResult<Prepared> {
         let plan = self.current()?;
         plan.validate_input(config)?;
+        // A physical sample has no CI. Never attach a caller's unrelated
+        // bitstream timing declaration to a raw container copy.
+        if display::timing(config).is_some() {
+            return Err(Mp4AdapterError::Av2ConfigurationMismatch);
+        }
         let (binding, pixels) = match &plan.target {
             Target::Projected(pixels) => (plan.binding(), Some(pixels)),
             Target::Source(source) => (&plan.binding, source.entry.pixels()),
@@ -398,16 +440,21 @@ impl Av2Track {
             }
         };
         let continuation = Continuation {
-            assembler,
-            source: None,
-            binding: binding.clone(),
-            presentation,
+            decoder: Decoder {
+                assembler,
+                source: None,
+                binding: binding.clone(),
+                presentation,
+            },
+            clock: display::Clock::Samples,
+            duration_ns: info.timestamp.decode_duration_ns(),
         };
         plan.finish(unit, continuation, payload, info, current)
     }
 
     pub fn commit(&mut self, continuation: Continuation) {
-        self.plan.as_mut().expect("prepared AV2 track").active = Some(continuation);
+        self.clock = continuation.clock;
+        self.plan.as_mut().expect("prepared AV2 track").active = Some(continuation.decoder);
     }
 }
 
@@ -425,6 +472,7 @@ impl Plan {
         }
         if !self.expected.same_coding_parameters(config)
             || !self.expected.same_external_parameters(config)
+            || display::timing(&self.expected) != display::timing(config)
             || self.presentation != av2::Presentation::from_config(config)?
         {
             return Err(Mp4AdapterError::Av2ConfigurationMismatch);
@@ -482,8 +530,9 @@ impl Plan {
         if unit.is_closed_random_access() != is_sync {
             return Err(Mp4AdapterError::Av2SyncMismatch);
         }
+        let decoder = &continuation.decoder;
         if let Target::Source(source) = &self.target {
-            let changed = self.binding_changed(&continuation.binding);
+            let changed = self.binding_changed(&decoder.binding);
             return Ok(Prepared {
                 payload,
                 description: source
@@ -500,8 +549,8 @@ impl Plan {
         });
         let size = unit.display_size();
         let changed = self.active.as_ref().is_none_or(|prior| {
-            !Arc::ptr_eq(&prior.binding, &continuation.binding)
-                || prior.presentation != continuation.presentation
+            !Arc::ptr_eq(&prior.binding, &decoder.binding)
+                || prior.presentation != decoder.presentation
         });
         let description = if changed || (size.is_some() && size != previous) {
             if !is_sync {
@@ -515,7 +564,7 @@ impl Plan {
                     "AV2 display dimensions require decoder state".into(),
                 )
             })?;
-            Some(self.description(width, height, &continuation)?)
+            Some(self.description(width, height, decoder)?)
         } else {
             None
         };
@@ -530,7 +579,7 @@ impl Plan {
         &self,
         width: u32,
         height: u32,
-        continuation: &Continuation,
+        continuation: &Decoder,
     ) -> Mp4AdapterResult<MuxVideoConfig> {
         let dimension = |n| {
             u16::try_from(n).map_err(|_| {

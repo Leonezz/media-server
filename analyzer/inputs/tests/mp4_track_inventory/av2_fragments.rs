@@ -386,3 +386,63 @@ fn several_trafs_of_one_track_use_decode_order_for_overlap_and_the_next_clock() 
         }
     }
 }
+
+#[test]
+fn media_ticks_drive_fractional_av2_export_without_inventing_a_ci_clock() {
+    use analyzer_inputs::ingest::elementary::{FrameSyntax, assemblies};
+    // The movie and media clocks differ. Two 1001/24000 intervals and a
+    // shorter tail do not identify any particular AV2 timing_info syntax.
+    let mut bytes = init_at(24_000);
+    let samples = [(0, 1001), (1001, 1001), (2002, 408)];
+    for (i, (dts, duration)) in samples.into_iter().enumerate() {
+        append(
+            &mut bytes,
+            i as u32 + 1,
+            1,
+            Some(dts),
+            &[(&IVF[68..286], duration)],
+        );
+    }
+    let s = Inputs::from_bytes("fractional.mp4", bytes.into(), None).unwrap();
+    let frames = assemblies(&s).unwrap().frames();
+    assert_eq!(frames.len(), samples.len(), "{:?}", s.diagnostics);
+    for (frame, (dts, duration)) in frames.iter().zip(samples) {
+        let record = s.mp4_record(frame.record).unwrap();
+        let clock = record.clock().unwrap();
+        assert_eq!(
+            (clock.timescale.get(), clock.dts, clock.duration),
+            (24_000, dts, duration)
+        );
+        assert_eq!(clock.pts(), i128::from(dts));
+        assert_eq!(record.dts_ns, dts * 1_000_000_000 / 24_000);
+        assert_eq!(record.pts_ns, record.dts_ns);
+        assert!(matches!(
+            frame.syntax,
+            FrameSyntax::Av2 { content: None, .. }
+        ));
+    }
+    let range = ExportRange {
+        start_frame: s.frame(frames[0].record).unwrap().index,
+        end_frame: s.frame(frames[2].record).unwrap().index,
+        snap_to_gop_idr: false,
+    };
+    let raw = export_sample_bytes(&s, range.av2_annex_b(s.tracks[0].id)).unwrap();
+    assert_eq!(raw.as_ref(), IVF[44..286].repeat(3));
+    let flat = export_sample_bytes(&s, range).unwrap();
+    let roundtrip = Inputs::from_bytes("flat.mp4", flat, None).unwrap();
+    let clocks: Vec<_> = roundtrip
+        .frames
+        .iter()
+        .filter_map(|f| roundtrip.mp4_record(f.id)?.clock())
+        .collect();
+    assert_eq!(clocks.len(), 3);
+    for (clock, (dts, duration)) in clocks.iter().zip(samples) {
+        let scale = u128::from(clock.timescale.get());
+        let end = u128::from(clock.dts) + u128::from(clock.duration);
+        let expected_end = u128::from(dts + u64::from(duration)) * scale;
+        assert!((u128::from(clock.dts) * 24_000).abs_diff(u128::from(dts) * scale) <= 12_000);
+        assert!((end * 24_000).abs_diff(expected_end) <= 12_000);
+        assert_eq!(clock.pts(), i128::from(clock.dts));
+    }
+    assert_eq!(clocks[2].duration * 1000, 17 * clocks[2].timescale.get());
+}
