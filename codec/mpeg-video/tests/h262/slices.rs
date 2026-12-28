@@ -554,3 +554,43 @@ fn tree_budget_cannot_bypass_the_final_macroblock_or_hide_its_decode_error() {
             .fields()
     );
 }
+
+#[test]
+fn escape_prefix_distinguishes_incomplete_from_first_impossible_bit() {
+    let mut seq = SEQUENCE.to_vec();
+    seq[4] = 0x28; // 640 pixels or 40 macroblocks per row
+    let input = Input::new(&seq, EXT, P, PC);
+    let path = "data.macroblock[0].macroblock_escape";
+    for (header, available) in [
+        ("00001 0", 10),
+        ("00001 1 0 0 000000 0", 9),
+        ("00001 1 0 0 000000 1 10110101 0", 8),
+        ("00001 1 0 0 000000 1 10110101 1 10110101 0", 7),
+    ] {
+        let raw = payload(1, &format!("{header} 00000001000 1 001 1 1"));
+        let (slice, _) = input.read(&raw);
+        assert_eq!(slice.macroblocks()[0].column(), 33);
+        let start = 32 + header.split_whitespace().map(str::len).sum::<usize>();
+        let end = start + available;
+        assert!(end.is_multiple_of(8));
+        let t = input.error(&raw[..end / 8]);
+        let n = t.find_by_path(path).unwrap_or_else(|| panic!("{t}"));
+        assert_eq!(n.status, NodeStatus::Truncated);
+        assert_eq!(n.span.start, BitPos::from_total_bits(0, start));
+        assert_eq!(n.span.end, BitPos::from_total_bits(0, end));
+        assert_eq!(n.span, t.diagnostics[0].span);
+    }
+    for (word, consumed) in [
+        ("00000000000", 8),
+        ("00000001111", 9),
+        ("00000001010", 10),
+        ("00000001001", 11),
+    ] {
+        let t = input.error(&payload(1, &format!("00001 0 {word} 1 001 1 1")));
+        let n = t.find_by_path(path).unwrap_or_else(|| panic!("{t}"));
+        assert_eq!(n.status, NodeStatus::Invalid);
+        assert_eq!(n.span.start, BitPos::from_total_bits(0, 38));
+        assert_eq!(n.span.wire_bits(), consumed);
+        assert_eq!(n.span, t.diagnostics[0].span);
+    }
+}

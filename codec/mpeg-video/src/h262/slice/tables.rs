@@ -1,7 +1,7 @@
 //! ITU-T H.262 (02/2012) Annex B. The scalable alphabets B.5–B.8
 //! cannot be selected by the non-scalable picture context.
 use super::macroblock::{
-    Increment,
+    AddressCode::{self, Escape, Increment},
     MacroblockType::{self, *},
     Pattern,
 };
@@ -9,12 +9,11 @@ use super::motion::{Differential, MotionCode};
 use crate::h262::codebook;
 use wire_codec::VlcTable;
 
-// Table B.1. Escape is consumed as a separate fixed word, before a
-// mandatory positive increment. MPEG-1 stuffing is not in this alphabet.
-pub(super) const ESCAPE: u64 = 0b000_0000_1000;
-pub(super) const ESCAPE_BITS: u32 = 11;
+// Table B.1. Seven leading zeroes uniquely select the escape branch.
+// This prefix only identifies its field. The full tree decides validity.
+pub(super) const ESCAPE_PREFIX_BITS: u32 = 7;
 pub(super) const ESCAPE_INCREMENT: u16 = 33;
-pub(super) static INCREMENT: VlcTable<Increment, 34> = codebook(&[
+pub(super) static ADDRESS: VlcTable<AddressCode, 38> = codebook(&[
     ("1", Increment(1)),
     ("011", Increment(2)),
     ("010", Increment(3)),
@@ -48,6 +47,7 @@ pub(super) static INCREMENT: VlcTable<Increment, 34> = codebook(&[
     ("00000011010", Increment(31)),
     ("00000011001", Increment(32)),
     ("00000011000", Increment(33)),
+    ("00000001000", Escape),
 ]);
 
 // Table B.2.

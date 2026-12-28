@@ -68,11 +68,17 @@ impl MacroblockType {
 }
 
 #[derive(Debug, Clone, Copy)]
-pub(super) struct Increment(pub(super) u8);
+pub(super) enum AddressCode {
+    Increment(u8),
+    Escape,
+}
 
-impl InspectLabel for Increment {
+impl InspectLabel for AddressCode {
     fn inspect_label(&self) -> Option<Cow<'static, str>> {
-        Some(self.0.to_string().into())
+        Some(match self {
+            Self::Increment(n) => n.to_string().into(),
+            Self::Escape => "macroblock_escape".into(),
+        })
     }
 }
 
@@ -231,26 +237,27 @@ impl Macroblock {
             ctx.columns() - first
         };
         let mut escaped = 0;
-        while b.has_bits(tables::ESCAPE_BITS as usize)
-            && b.peek_bits(tables::ESCAPE_BITS)? == tables::ESCAPE
-        {
-            start::literal(
-                b,
-                f.macroblock_escape,
-                tables::ESCAPE_BITS,
-                tables::ESCAPE,
-                "macroblock_escape",
-            )?;
-            escaped += tables::ESCAPE_INCREMENT;
-            if escaped >= limit {
-                return Err(b.field_error(
-                    f.macroblock_escape,
-                    invalid("macroblock_address_increment", escaped + 1),
-                ));
+        let increment = loop {
+            let field = if b.has_bits(tables::ESCAPE_PREFIX_BITS as usize)
+                && b.peek_bits(tables::ESCAPE_PREFIX_BITS)? == 0
+            {
+                f.macroblock_escape
+            } else {
+                f.macroblock_address_increment
+            };
+            match b.vlc(field, &tables::ADDRESS)? {
+                AddressCode::Increment(n) => break escaped + u16::from(n),
+                AddressCode::Escape => {
+                    escaped += tables::ESCAPE_INCREMENT;
+                    if escaped >= limit {
+                        return Err(b.field_error(
+                            field,
+                            invalid("macroblock_address_increment", escaped + 1),
+                        ));
+                    }
+                }
             }
-        }
-        let increment =
-            escaped + u16::from(b.vlc(f.macroblock_address_increment, &tables::INCREMENT)?.0);
+        };
         if increment > limit {
             return Err(b.field_error(
                 f.macroblock_address_increment,
