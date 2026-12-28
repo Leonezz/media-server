@@ -350,6 +350,28 @@ impl<T> VvcAccessUnitSplitter<T> {
             *self = Self::default();
             return Err(VvcCodecError::picture("AU prefix precedes AUD or OPI"));
         }
+        self.finish_access_unit_tracked(at, on_previous)
+    }
+
+    /// The caller has an authoritative AU boundary. Keep parameter slots,
+    /// deferred OPI constraints and POC history for the following AU.
+    pub(super) fn finish_access_unit_tracked(
+        &mut self,
+        mut at: impl FnMut(&T),
+        on_previous: impl FnOnce(VvcCodecError) -> VvcCodecResult<()>,
+    ) -> VvcCodecResult<Option<VvcPhysicalAccessUnit<T>>> {
+        if self.pending.is_empty() {
+            return Ok(None);
+        }
+        if self.previous.is_none() || self.candidate.is_some() || self.standalone.is_some() {
+            let index = self
+                .standalone
+                .or_else(|| self.candidate.map(|c| c.0))
+                .unwrap_or(self.pending.len() - 1);
+            at(&self.pending[index].1);
+            *self = Self::default();
+            return Err(VvcCodecError::picture("incomplete final physical AU"));
+        }
         let previous = std::mem::take(&mut self.pending);
         self.bytes = 0;
         self.delimited_after = self.previous.take();
@@ -412,39 +434,23 @@ impl<T> VvcAccessUnitSplitter<T> {
         on_previous: impl FnOnce(VvcCodecError) -> VvcCodecResult<()>,
         terminal: impl FnOnce(Option<&T>),
     ) -> VvcCodecResult<Option<VvcPhysicalAccessUnit<T>>> {
-        if self.pending.is_empty() {
-            // finish_before_tracked can have released the last AU without
-            // consuming the proposed delimiter. EOF still closes this CVS.
-            self.sequence.info.finish_cvs().inspect_err(|_| {
-                terminal(None);
-                *self = Self::default();
-            })?;
-            return Ok(None);
-        }
-        let valid =
-            self.previous.is_some() && self.candidate.is_none() && self.standalone.is_none();
-        let remaining = std::mem::take(&mut self.pending);
-        let result = if valid {
-            self.complete(remaining, &mut at, on_previous)
-                .and_then(|au| {
-                    self.sequence.info.finish_cvs().inspect_err(|_| {
-                        if let Some(source) = au.pending_opi_source() {
-                            at(source);
-                        }
-                        terminal(au.pending_opi_source());
-                    })?;
-                    Ok(au)
-                })
-        } else {
-            let index = self
-                .standalone
-                .or_else(|| self.candidate.map(|c| c.0))
-                .unwrap_or(remaining.len() - 1);
-            at(&remaining[index].1);
-            Err(VvcCodecError::picture("incomplete final physical AU"))
+        let au = self.finish_access_unit_tracked(&mut at, on_previous)?;
+        let result = self.sequence.info.finish_cvs().inspect_err(|_| {
+            // A previously delimited AU can have left a pending constraint
+            // even when there are no more NALs buffered at EOF.
+            let source = au
+                .as_ref()
+                .and_then(VvcPhysicalAccessUnit::pending_opi_source);
+            if let Some(source) = source {
+                at(source);
+            }
+            terminal(source);
+        });
+        *self = Self {
+            ended: self.ended,
+            ..Self::default()
         };
-        *self = Self::default();
-        result.map(Some)
+        result.map(|()| au)
     }
 
     fn complete(

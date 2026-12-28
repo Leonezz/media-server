@@ -7,7 +7,8 @@ use super::{
     recovery::{ResidualAps, Stored},
 };
 use crate::{
-    VvcAccessUnit, VvcChromaFormat,
+    VvcChromaFormat,
+    access::CodedPicture,
     output::{VvcReferenceSource, VvcSliceReferences},
 };
 use oxideav_h266::{
@@ -52,7 +53,7 @@ pub(super) struct Sampler<'a> {
 
 impl<'a> Sampler<'a> {
     pub(super) fn new<S>(
-        au: &VvcAccessUnit<S>,
+        au: &CodedPicture<'_, S>,
         walker: &CtuWalker<'_, '_>,
         pictures: &'a [Stored],
         unavailable: Option<&'a PictureBuffer>,
@@ -154,9 +155,9 @@ impl<'a> Sampler<'a> {
         Ok(Some((&mapping.map, mapping.map.chroma_var_scale(bin))))
     }
 
-    fn selected(
+    fn selected<R: Copy>(
         &self,
-        refs: &VvcSliceReferences<()>,
+        refs: &VvcSliceReferences<R>,
         mv: MvField,
     ) -> Result<[Option<Reference<'a>>; 2]> {
         let (sw, sh) = self.chroma.units();
@@ -205,13 +206,13 @@ impl<'a> Sampler<'a> {
         ])
     }
 
-    pub(super) fn reconstruct(
+    pub(super) fn reconstruct<R: Copy>(
         &mut self,
         walker: &CtuWalker<'_, '_>,
         info: &LeafCuInfo,
         levels: &LeafCuResidual,
         frame: &mut PictureBuffer,
-        refs: &VvcSliceReferences<()>,
+        refs: &VvcSliceReferences<R>,
     ) -> Result<()> {
         let rect = Rect {
             x: info.x0,

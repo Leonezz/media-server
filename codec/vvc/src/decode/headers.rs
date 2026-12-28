@@ -11,11 +11,11 @@ use wire_codec::{
     inspect::{OwnedRbspBitReader, TracedBitSource},
 };
 
-use super::{VvcAccessUnit, deblocking};
+use super::{CodedPicture, deblocking};
 use crate::{VvcCodecError, VvcCodecResult, VvcNalUnit, VvcNaluType};
 
 pub(super) fn encode<T>(
-    au: &VvcAccessUnit<T>,
+    au: &CodedPicture<'_, T>,
     nal: &VvcNalUnit,
     slice: usize,
 ) -> VvcCodecResult<Bytes> {
@@ -30,7 +30,7 @@ pub(super) fn encode<T>(
 }
 
 pub(super) fn rbsp<'a, T>(
-    au: &VvcAccessUnit<T>,
+    au: &CodedPicture<'_, T>,
     nal: &'a VvcNalUnit,
     slice: usize,
 ) -> VvcCodecResult<Cow<'a, [u8]>> {
@@ -44,7 +44,7 @@ pub(super) fn rbsp<'a, T>(
 // Both fixes can apply to the same PPS. Positions and lengths are
 // measured in the source RBSP even after an earlier insertion.
 fn rewrite<'a, T>(
-    au: &VvcAccessUnit<T>,
+    au: &CodedPicture<'_, T>,
     nal: &'a VvcNalUnit,
     index: usize,
 ) -> VvcCodecResult<Option<(Vec<u8>, &'a [u8])>> {

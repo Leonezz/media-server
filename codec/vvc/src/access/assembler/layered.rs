@@ -80,6 +80,12 @@ impl<T> Clone for VvcPictureUnit<'_, T> {
     }
 }
 impl<'a, T> VvcPictureUnit<'a, T> {
+    pub(crate) fn coded_picture(&self) -> super::CodedPicture<'a, T> {
+        super::CodedPicture {
+            units: self.units,
+            picture: &self.entry.picture,
+        }
+    }
     pub fn units(&self) -> &'a [(VvcNalUnit, T)] {
         self.units
     }
@@ -209,6 +215,16 @@ impl<T> VvcLayeredAccessUnitAssembler<T> {
         self.splitter
             .finish_before_tracked(next, &mut at, Err)
             .and_then(|au| au.map(|au| self.assemble(au, at)).transpose())
+            .inspect_err(|_| self.reset())
+    }
+
+    /// Commit one complete projected group at an externally established AU
+    /// boundary. Unlike [Self::finish], this keeps the CVS active. The next
+    /// first VCL must also confirm the boundary (§7.4.2.4.3).
+    pub fn finish_access_unit(&mut self) -> VvcCodecResult<Option<VvcLayeredAccessUnit<T>>> {
+        self.splitter
+            .finish_access_unit_tracked(|_| {}, Err)
+            .and_then(|au| au.map(|au| self.assemble(au, |_| {})).transpose())
             .inspect_err(|_| self.reset())
     }
 

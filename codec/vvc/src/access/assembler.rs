@@ -174,6 +174,57 @@ fn check_aud_slice(a: &crate::VvcAud, slice: &VvcSliceHeader) -> VvcCodecResult<
     Ok(())
 }
 
+/// The actual coded picture in either an independent AU or a PU of a
+/// layered AU. The output order and reference history belong to its owner.
+pub(crate) struct CodedPicture<'a, T> {
+    units: &'a [(VvcNalUnit, T)],
+    picture: &'a Picture,
+}
+
+impl<'a, T> CodedPicture<'a, T> {
+    pub(crate) fn units(&self) -> &'a [(VvcNalUnit, T)] {
+        self.units
+    }
+    pub(crate) fn config(&self) -> &'a VvcConfig {
+        &self.picture.config
+    }
+    pub(crate) fn picture_header(&self) -> &'a VvcPictureHeader {
+        self.picture.picture_header()
+    }
+    pub(crate) fn slices(&self) -> &'a [VvcSliceHeader] {
+        &self.picture.slices
+    }
+    pub(crate) fn random_access(&self) -> VvcRandomAccess {
+        self.picture.random_access()
+    }
+    /// Test an APS from the activated configuration, after the assembler
+    /// has restricted its layer and TemporalId (§7.4.3.6).
+    pub(crate) fn references_aps(&self, nal: &VvcNalUnit) -> bool {
+        let VvcSyntax::Aps(aps) = nal.syntax() else {
+            return false;
+        };
+        let id = aps.aps_adaptation_parameter_set_id;
+        match aps.aps_params_type {
+            VvcApsType::Lmcs => self.picture_header().ph_lmcs_aps_id == Some(id),
+            VvcApsType::Scaling => self.picture_header().ph_scaling_list_aps_id == Some(id),
+            VvcApsType::Alf => {
+                let ph = self.picture_header();
+                ph.ph_alf_aps_id_luma.contains(&id)
+                    || ph.ph_alf_aps_id_chroma == Some(id)
+                    || ph.ph_alf_cc_cb_aps_id == Some(id)
+                    || ph.ph_alf_cc_cr_aps_id == Some(id)
+                    || self.slices().iter().any(|slice| {
+                        slice.sh_alf_aps_id_luma.contains(&id)
+                            || slice.sh_alf_aps_id_chroma == Some(id)
+                            || slice.sh_alf_cc_cb_aps_id == Some(id)
+                            || slice.sh_alf_cc_cr_aps_id == Some(id)
+                    })
+            }
+            VvcApsType::Reserved(_) => false,
+        }
+    }
+}
+
 /// Identity of a committed picture in a parameter-set history. Keeps no
 /// media, configuration or chain of earlier pictures alive.
 #[derive(Clone, Debug)]
@@ -254,34 +305,15 @@ impl<T> VvcAccessUnit<T> {
     pub fn config(&self) -> &VvcConfig {
         &self.picture.config
     }
+    pub(crate) fn coded_picture(&self) -> CodedPicture<'_, T> {
+        CodedPicture {
+            units: &self.units,
+            picture: &self.picture,
+        }
+    }
     /// Does the current picture reference this APS slot (§7.4.3.6)?
-    /// The stored configuration can also contain slots for later pictures.
     pub fn references_aps(&self, nal: &VvcNalUnit) -> bool {
-        let VvcSyntax::Aps(aps) = nal.syntax() else {
-            return false;
-        };
-        if nal.header().nuh_layer_id != self.layer_id() {
-            return false;
-        }
-        let id = aps.aps_adaptation_parameter_set_id;
-        match aps.aps_params_type {
-            VvcApsType::Lmcs => self.picture_header().ph_lmcs_aps_id == Some(id),
-            VvcApsType::Scaling => self.picture_header().ph_scaling_list_aps_id == Some(id),
-            VvcApsType::Alf => {
-                let ph = self.picture_header();
-                ph.ph_alf_aps_id_luma.contains(&id)
-                    || ph.ph_alf_aps_id_chroma == Some(id)
-                    || ph.ph_alf_cc_cb_aps_id == Some(id)
-                    || ph.ph_alf_cc_cr_aps_id == Some(id)
-                    || self.slices().iter().any(|slice| {
-                        slice.sh_alf_aps_id_luma.contains(&id)
-                            || slice.sh_alf_aps_id_chroma == Some(id)
-                            || slice.sh_alf_cc_cb_aps_id == Some(id)
-                            || slice.sh_alf_cc_cr_aps_id == Some(id)
-                    })
-            }
-            VvcApsType::Reserved(_) => false,
-        }
+        nal.header().nuh_layer_id == self.layer_id() && self.coded_picture().references_aps(nal)
     }
     /// Suffix APS dependencies which a receiver must already have obtained
     /// from earlier pictures. The current picture's own suffixes come later.

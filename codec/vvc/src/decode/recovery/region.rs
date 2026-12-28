@@ -7,7 +7,8 @@ use oxideav_h266::{
 
 use super::{DecodeError, Rect, Result, SliceType, StatefulSliceHeader};
 use crate::{
-    VvcAccessUnit, VvcChromaFormat,
+    VvcChromaFormat,
+    access::CodedPicture,
     decode::{self, FilterPlan, deblocking},
 };
 
@@ -23,7 +24,7 @@ pub(super) struct Local {
 // absolute picture positions. A fresh walker per slice leaves every
 // other sample and spatial motion candidate marked unavailable.
 pub(super) fn local_slices<T>(
-    au: &VvcAccessUnit<T>,
+    au: &CodedPicture<'_, T>,
     layout: &CtuLayout,
     scan: &TileScan,
     slices: &[StatefulSliceHeader],
@@ -89,7 +90,7 @@ pub(super) fn local_slices<T>(
 // Match the backend's actual CTU dispatch to the assembler's resolved
 // §6.5.1 rectangle, including implicit strips and tile-index deltas.
 pub(super) fn bounds<T>(
-    au: &VvcAccessUnit<T>,
+    au: &CodedPicture<'_, T>,
     layout: &CtuLayout,
     scan: &TileScan,
     index: u32,

@@ -13,20 +13,20 @@ use super::{
     Translation,
 };
 use crate::{
-    VvcAccessUnit,
+    access::CodedPicture,
     decode::{
         CHROMA_EDGE, DecodeError, MAX_LUMA_SAMPLES, backend, check_rows, chroma_bdpcm,
         may_need_chroma_proof, recovery::Rows, requires_inter_mts_check, rpr::Sampler,
         walker_sequence,
     },
-    output::VvcSliceReferences,
+    output::{VvcReferenceSource, VvcSliceReferences},
 };
 
 /// The backend's tile, ALF and global dual-tree dispatchers are private.
 /// Never skip syntax or decode a slice a second time to recover it.
 fn check_traversal<T>(
     walker: &CtuWalker<'_, '_>,
-    au: &VvcAccessUnit<T>,
+    au: &CodedPicture<'_, T>,
     local: bool,
 ) -> Result<()> {
     let config = au.config();
@@ -142,7 +142,7 @@ pub(in crate::decode) struct Capture {
 impl Capture {
     pub(in crate::decode) fn new<T>(
         walker: &CtuWalker<'_, '_>,
-        au: &VvcAccessUnit<T>,
+        au: &CodedPicture<'_, T>,
         crop: Rect,
         budget: Option<usize>,
         local: bool,
@@ -183,7 +183,7 @@ impl Capture {
     pub(in crate::decode) fn needs_chroma_proof<T>(
         &self,
         walker: &CtuWalker<'_, '_>,
-        au: &VvcAccessUnit<T>,
+        au: &CodedPicture<'_, T>,
         frame: &PictureBuffer,
     ) -> std::result::Result<bool, DecodeError> {
         if self.deblocking.is_some() || !may_need_chroma_proof(au) {
@@ -204,12 +204,12 @@ impl Capture {
         suspect_chroma_edge(walker.motion_field(), width, height, fmt.units())
     }
 
-    pub(in crate::decode) fn decode_slice<'a>(
+    pub(in crate::decode) fn decode_slice<'a, R: Copy>(
         &mut self,
         walker: &mut CtuWalker<'a, 'a>,
         mut rows: Option<Rows<'a>>,
         frame: &mut PictureBuffer,
-        references: &VvcSliceReferences<()>,
+        references: &VvcSliceReferences<R>,
         mut sampler: Option<&mut Sampler<'_>>,
         placement: Option<(usize, Rect)>,
     ) -> std::result::Result<(), DecodeError> {
@@ -424,11 +424,11 @@ fn has_inter_mts_idx(info: &LeafCuInfo, levels: &[i32]) -> std::result::Result<b
     Ok(ac)
 }
 
-fn leaf(
+fn leaf<R: Copy>(
     walker: &CtuWalker<'_, '_>,
     ctu_cu: &CtuCu,
     info: &LeafCuInfo,
-    references: &VvcSliceReferences<()>,
+    references: &VvcSliceReferences<R>,
 ) -> Result<CodingUnit> {
     let cu = ctu_cu.cu;
     if (cu.x, cu.y, cu.w, cu.h) != (info.x0, info.y0, info.cb_width, info.cb_height) {
@@ -481,11 +481,11 @@ fn leaf(
     })
 }
 
-fn motion(
+fn motion<R: Copy>(
     field: &MotionField,
     rect: Rect,
     info: &LeafCuInfo,
-    references: &VvcSliceReferences<()>,
+    references: &VvcSliceReferences<R>,
 ) -> Result<InterMotion> {
     if info.pred_mode != CuPredMode::Inter {
         return Ok(InterMotion::NotInter);
@@ -510,7 +510,13 @@ fn motion(
             .ok_or(BlockMapError::Inconsistent)?;
         Ok(Some(Translation {
             ref_idx,
-            reference: binding.source,
+            reference: match binding.source {
+                VvcReferenceSource::Picture { poc, .. } => {
+                    VvcReferenceSource::Picture { id: (), poc }
+                }
+                VvcReferenceSource::Generated { poc } => VvcReferenceSource::Generated { poc },
+                VvcReferenceSource::Missing => return Err(BlockMapError::Inconsistent),
+            },
             dx_16: mv.x,
             dy_16: mv.y,
         }))

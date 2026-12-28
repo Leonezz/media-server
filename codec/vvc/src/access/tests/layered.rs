@@ -194,6 +194,121 @@ fn grouped(
 }
 
 #[test]
+fn an_indexed_au_boundary_keeps_real_parameter_slots_and_validates_the_next_vcl() {
+    let (survey, input) = physical(GROUPED);
+    let VvcOlsSelection::Layered(plan) = survey.select_ols(&input[0], None, None).unwrap() else {
+        panic!()
+    };
+    let groups: Vec<_> = input
+        .into_iter()
+        .map(|au| plan.extract_au(au).unwrap())
+        .collect();
+    let mut reader = plan.assembler().unwrap();
+    let mut history = Vec::new();
+    for group in &groups {
+        for (n, t) in group {
+            assert!(reader.push(n.clone(), t.clone()).unwrap().is_none());
+        }
+        let au = reader.finish_access_unit().unwrap().unwrap();
+        assert!(reader.finish_access_unit().unwrap().is_none());
+        assert_eq!(au.units(), group);
+        assert_eq!(au.operating_point(), plan.operating_point());
+        history.push(au);
+    }
+    assert!(
+        history[0]
+            .units()
+            .iter()
+            .any(|(n, _)| n.header().nal_unit_type == VvcNaluType::OpiNut)
+    );
+    for pair in history.windows(2) {
+        assert!(pair[1].follows(&pair[0].position()));
+        for (prior, next) in pair[0].pictures().zip(pair[1].pictures()) {
+            assert!(!next.config().aps().is_empty());
+            assert_eq!(next.config().aps(), prior.config().aps());
+            assert_eq!(next.poc(), prior.poc() + 1);
+        }
+    }
+    assert!(reader.finish().unwrap().is_none());
+    // EOF ended the history, so a non-CVSS cannot reuse the old SPS.
+    assert!(
+        groups[1]
+            .iter()
+            .any(|(n, t)| reader.push(n.clone(), t.clone()).is_err())
+    );
+    let mut reader = plan.assembler().unwrap();
+    for (n, t) in &groups[0] {
+        assert!(reader.push(n.clone(), t.clone()).unwrap().is_none());
+    }
+    reader.finish_access_unit().unwrap().unwrap();
+    let (aud, t) = &groups[1][0];
+    reader.push(aud.clone(), t.clone()).unwrap();
+    assert!(reader.finish_access_unit().is_err());
+    assert!(
+        groups[1]
+            .iter()
+            .any(|(n, t)| reader.push(n.clone(), t.clone()).is_err())
+    );
+    for (n, t) in &groups[0] {
+        assert!(reader.push(n.clone(), t.clone()).unwrap().is_none());
+    }
+    assert!(
+        !reader
+            .finish_access_unit()
+            .unwrap()
+            .unwrap()
+            .follows(&history[0].position())
+    );
+
+    // An external boundary cannot turn the next layer of this very AU
+    // into the start of a different AU with the same POC.
+    let mut reader = plan.assembler().unwrap();
+    let mut pus = history[0].pictures();
+    for (n, t) in pus.next().unwrap().units() {
+        assert!(reader.push(n.clone(), t.clone()).unwrap().is_none());
+    }
+    reader.finish_access_unit().unwrap().unwrap();
+    assert!(pus.next().unwrap().units().iter().any(|(n, t)| matches!(
+        reader.push(n.clone(), t.clone()),
+        Err(VvcCodecError::InvalidPicture {
+            reason: "delimiter inside a physical AU"
+        })
+    )));
+}
+
+#[test]
+fn a_delimited_au_can_defer_an_inherited_opi_until_the_true_end() {
+    let b = include_bytes!("../../../tests/vtm-ols.vvc");
+    let mut first = b[..389].to_vec();
+    first[13] = 0xe5; // The first OPI selects only layer 0.
+    let bytes = [first.as_slice(), &b[..7], &b[14..748]].concat();
+    let stream = VvcAnnexB::decode_exact(Bytes::from(bytes)).unwrap();
+    let mut splitter = VvcAccessUnitSplitter::default();
+    let input = stream.units();
+    for (i, n) in input.iter().enumerate() {
+        if i == 9 {
+            let au = splitter
+                .finish_access_unit_tracked(|_| {}, Err)
+                .unwrap()
+                .unwrap();
+            assert_eq!(au.pending_opi_source(), None);
+        }
+        assert!(splitter.push(n.nal.clone(), i).unwrap().is_none());
+    }
+    let au = splitter
+        .finish_access_unit_tracked(|_| {}, Err)
+        .unwrap()
+        .unwrap();
+    assert_eq!(au.pending_opi_source(), Some(&21));
+    assert!(matches!(
+        splitter.finish(),
+        Err(VvcCodecError::InvalidPicture {
+            reason: "CVS layer outside signalled OPI"
+        })
+    ));
+}
+
+#[test]
 fn vtm_independent_group_keeps_both_output_layers() {
     let output = grouped(GROUPED, None);
     assert_eq!(output.len(), 3);

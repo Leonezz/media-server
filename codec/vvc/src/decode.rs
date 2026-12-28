@@ -1,4 +1,4 @@
-//! Optional software reconstruction of committed single-layer access units.
+//! Optional software reconstruction of committed access units.
 //! Results follow coding order. A caller seeking to a presentation event
 //! must replay its producer, including intervening suppressed pictures.
 
@@ -17,7 +17,11 @@ use oxideav_h266::{
 #[cfg(feature = "decode")]
 mod blocks;
 mod deblocking;
+mod layered;
 use deblocking::FilterPlan;
+pub use layered::LayeredDecodeSupport;
+#[cfg(feature = "decode")]
+pub use layered::LayeredDecoder;
 #[cfg(feature = "decode")]
 mod hash;
 #[cfg(feature = "decode")]
@@ -33,7 +37,7 @@ pub use hash::{HashCheck, HashError, HashMethod};
 
 use crate::{
     VvcAccessUnit, VvcChromaFormat, VvcCodecError, VvcConfig, VvcNaluType, VvcRandomAccess,
-    access::MAX_DPB_PICTURES,
+    access::{CodedPicture, MAX_DPB_PICTURES},
     output::{
         VvcOutputBatch, VvcPictureOutput, VvcReferenceBinding, VvcReferenceSource,
         VvcReferenceTarget,
@@ -89,52 +93,79 @@ fn check_buffers(
     shifts: &[ReferenceShift],
     plan: FilterPlan,
 ) -> Result<(), DecodeError> {
-    let seq = config.sequence();
-    let sps = &seq.prefix;
-    let footprint = |w: u32, h: u32| {
-        let pixels = u64::from(w) * u64::from(h);
-        if w > MAX_SIDE || h > MAX_SIDE || pixels > MAX_LUMA_SAMPLES {
-            return Err(DecodeError::Limit);
-        }
-        // The backend allocates two unused 4:2:0 planes for monochrome.
-        let (sx, sy) = match sps.sps_chroma_format_idc {
-            VvcChromaFormat::Monochrome => (2, 2),
-            chroma => chroma.units(),
-        };
-        let per_plane = u64::from(w.div_ceil(sx)) * u64::from(h.div_ceil(sy));
-        Ok((pixels, pixels + 2 * per_plane))
-    };
-    let (pixels, samples) = footprint(
-        sps.sps_pic_width_max_in_luma_samples,
-        sps.sps_pic_height_max_in_luma_samples,
-    )?;
-    let retained = seq
+    let retained = config
+        .sequence()
         .dpb_parameters
         .last()
         .map_or(u64::from(MAX_DPB_PICTURES), |p| {
             u64::from(p.dpb_max_dec_pic_buffering_minus1) + 1
         });
-    let (mut luma, mut total) = (pixels * retained, samples * retained);
-    if plan == FilterPlan::Separate {
+    SampleCount::maximum(config)?.check(retained, config, shifts, plan)
+}
+
+#[derive(Debug, Clone, Copy, Default)]
+struct SampleCount {
+    luma: u64,
+    total: u64,
+}
+
+impl SampleCount {
+    fn maximum(config: &VvcConfig) -> Result<Self, DecodeError> {
+        let sps = &config.sequence().prefix;
+        Self::surface(
+            config,
+            (
+                sps.sps_pic_width_max_in_luma_samples,
+                sps.sps_pic_height_max_in_luma_samples,
+            ),
+        )
+    }
+
+    fn surface(config: &VvcConfig, (w, h): (u32, u32)) -> Result<Self, DecodeError> {
+        let luma = u64::from(w) * u64::from(h);
+        if w > MAX_SIDE || h > MAX_SIDE || luma > MAX_LUMA_SAMPLES {
+            return Err(DecodeError::Limit);
+        }
+        // The backend allocates two unused 4:2:0 planes for monochrome.
+        let (sx, sy) = match config.sequence().prefix.sps_chroma_format_idc {
+            VvcChromaFormat::Monochrome => (2, 2),
+            chroma => chroma.units(),
+        };
+        let per_plane = u64::from(w.div_ceil(sx)) * u64::from(h.div_ceil(sy));
+        Ok(Self {
+            luma,
+            total: luma + 2 * per_plane,
+        })
+    }
+
+    // The DPB and PU counts are bounded by the selected parameter sets.
+    // Only one PU's translations and separate filter surface coexist.
+    fn check(
+        self,
+        count: u64,
+        config: &VvcConfig,
+        shifts: &[ReferenceShift],
+        plan: FilterPlan,
+    ) -> Result<(), DecodeError> {
+        let (mut luma, mut total) = (self.luma * count, self.total * count);
+        let mut add = |size| {
+            let extra = Self::surface(config, size)?;
+            luma += extra.luma;
+            total += extra.total;
+            Ok::<_, DecodeError>(())
+        };
         let (width, height) = config.reference_geometry().coded_size();
-        let (p, s) = footprint(width, height)?;
-        luma += p;
-        total += s;
+        if plan == FilterPlan::Separate {
+            add((width, height))?;
+        }
+        for shift in shifts {
+            add(shift.dimensions(width, height)?)?;
+        }
+        if luma > 6 * MAX_LUMA_SAMPLES || total > 9 * MAX_LUMA_SAMPLES {
+            return Err(DecodeError::Limit);
+        }
+        Ok(())
     }
-    for shift in shifts {
-        let pps = &config.picture().prefix;
-        let (w, h) = shift.dimensions(
-            pps.pps_pic_width_in_luma_samples,
-            pps.pps_pic_height_in_luma_samples,
-        )?;
-        let (p, s) = footprint(w, h)?;
-        luma += p;
-        total += s;
-    }
-    if luma > 6 * MAX_LUMA_SAMPLES || total > 9 * MAX_LUMA_SAMPLES {
-        return Err(DecodeError::Limit);
-    }
-    Ok(())
 }
 
 /// Reference capabilities of one continuous software replay. This mirrors
@@ -169,9 +200,7 @@ impl ReferenceShift {
 
 struct DecodePlan {
     path: DecodePath,
-    #[cfg(feature = "decode")]
     sampling: Sampling,
-    #[cfg(feature = "decode")]
     filters: FilterPlan,
 }
 
@@ -181,7 +210,6 @@ enum Sampling {
 }
 
 impl Sampling {
-    #[cfg(feature = "decode")]
     fn shifts(&self) -> &[ReferenceShift] {
         match self {
             Self::Uniform(shifts) => shifts,
@@ -205,7 +233,7 @@ impl DecodeSupport {
         batch: &VvcOutputBatch<T>,
     ) -> Result<(), DecodeError> {
         let previous = self.0.take();
-        self.0 = Some(DecodePath::select(previous, au, batch, false)?.path);
+        self.0 = Some(DecodePath::select(previous, &au.coded_picture(), batch, false)?.path);
         Ok(())
     }
 }
@@ -216,7 +244,9 @@ fn walker_sequence(config: &VvcConfig) -> Result<(), &'static str> {
     let seq = config.sequence();
     if seq.sps_long_term_ref_pics_flag {
         Err("long-term reference marking")
-    } else if seq.sps_inter_layer_prediction_enabled_flag == Some(true) {
+    } else if config.is_independent_layer()
+        && seq.sps_inter_layer_prediction_enabled_flag == Some(true)
+    {
         Err("inter-layer prediction")
     } else if seq.subpictures.is_some() {
         Err("subpicture boundaries")
@@ -225,7 +255,7 @@ fn walker_sequence(config: &VvcConfig) -> Result<(), &'static str> {
     }
 }
 
-fn needs_row_history<S>(au: &VvcAccessUnit<S>) -> bool {
+fn needs_row_history<S>(au: &CodedPicture<'_, S>) -> bool {
     au.slices()[0].slice_type() != crate::access::VvcSliceType::I
         || au.config().sequence().sps_ibc_enabled_flag
 }
@@ -236,7 +266,7 @@ fn chroma_bdpcm(config: &VvcConfig) -> bool {
         && seq.prefix.sps_chroma_format_idc != VvcChromaFormat::Monochrome
 }
 
-fn picture_hashes<T>(au: &VvcAccessUnit<T>) -> codec_h26x::VvcPictureHashes {
+fn picture_hashes<T>(au: &CodedPicture<'_, T>) -> codec_h26x::VvcPictureHashes {
     au.units().iter().fold(
         codec_h26x::VvcPictureHashes::default(),
         |hashes, (nal, _)| match nal.syntax() {
@@ -249,7 +279,7 @@ fn picture_hashes<T>(au: &VvcAccessUnit<T>) -> codec_h26x::VvcPictureHashes {
 // §§7.3.11.5, 7.4.3.8, 7.4.8 and 8.8.3.1. Only a single-tree
 // chroma block can lose its BDPCM flag in the combined reconstruction.
 // A global dual tree in an I slice says nothing about P or B slices.
-fn may_need_chroma_proof<T>(au: &VvcAccessUnit<T>) -> bool {
+fn may_need_chroma_proof<T>(au: &CodedPicture<'_, T>) -> bool {
     let config = au.config();
     if !chroma_bdpcm(config) {
         return false;
@@ -284,7 +314,7 @@ fn may_need_chroma_proof<T>(au: &VvcAccessUnit<T>) -> bool {
 
 // The explicit inter MTS flag allows mts_idx, but only the decoded
 // luma coefficients can establish its presence (§7.3.11.5).
-fn requires_inter_mts_check<S>(au: &VvcAccessUnit<S>) -> bool {
+fn requires_inter_mts_check<S>(au: &CodedPicture<'_, S>) -> bool {
     au.config().sequence().sps_explicit_mts_inter_enabled_flag == Some(true)
         && au
             .slices()
@@ -292,7 +322,7 @@ fn requires_inter_mts_check<S>(au: &VvcAccessUnit<S>) -> bool {
             .any(|s| s.slice_type() != crate::access::VvcSliceType::I)
 }
 
-fn check_rows<S>(au: &VvcAccessUnit<S>, sao: bool) -> Result<(), DecodeError> {
+fn check_rows<S>(au: &CodedPicture<'_, S>, sao: bool) -> Result<(), DecodeError> {
     let config = au.config();
     let (width, height) = config.reference_geometry().coded_size();
     let ctu = 1 << (5 + config.sequence().prefix.sps_log2_ctu_size_minus5);
@@ -324,7 +354,7 @@ fn check_rows<S>(au: &VvcAccessUnit<S>, sao: bool) -> Result<(), DecodeError> {
 impl DecodePath {
     fn select<S, T>(
         previous: Option<Self>,
-        au: &VvcAccessUnit<S>,
+        au: &CodedPicture<'_, S>,
         batch: &VvcOutputBatch<T>,
         observe: bool,
     ) -> Result<DecodePlan, DecodeError> {
@@ -398,7 +428,7 @@ impl DecodePath {
                     }
                 }
                 if path == Self::Walker {
-                    match check_walker_reference(entry)? {
+                    match check_walker_reference(entry, !au.config().is_independent_layer())? {
                         Prediction::Native => native = true,
                         Prediction::Resample => sampling = Sampling::PerSample,
                         Prediction::Shift(shift) => {
@@ -440,16 +470,14 @@ impl DecodePath {
         }
         Ok(DecodePlan {
             path,
-            #[cfg(feature = "decode")]
             sampling,
-            #[cfg(feature = "decode")]
             filters,
         })
     }
 }
 
 fn check_inter_traversal<S>(
-    au: &VvcAccessUnit<S>,
+    au: &CodedPicture<'_, S>,
     reason: &'static str,
 ) -> Result<(), DecodeError> {
     let config = au.config();
@@ -482,7 +510,7 @@ fn check_inter_traversal<S>(
     Ok(())
 }
 
-fn check_resampling<S>(au: &VvcAccessUnit<S>) -> Result<(), DecodeError> {
+fn check_resampling<S>(au: &CodedPicture<'_, S>) -> Result<(), DecodeError> {
     let config = au.config();
     check_inter_traversal(au, "reference picture resampling")?;
     if config.sequence().sps_ibc_enabled_flag
@@ -493,7 +521,7 @@ fn check_resampling<S>(au: &VvcAccessUnit<S>) -> Result<(), DecodeError> {
     Ok(())
 }
 
-fn mixed_references_supported<S>(au: &VvcAccessUnit<S>) -> bool {
+fn mixed_references_supported<S>(au: &CodedPicture<'_, S>) -> bool {
     let sps = au.config().sequence();
     let ph = au.picture_header();
     !au.config().picture().pps_ref_wraparound_enabled_flag
@@ -503,9 +531,13 @@ fn mixed_references_supported<S>(au: &VvcAccessUnit<S>) -> bool {
             || ph.ph_prof_disabled_flag == Some(true))
 }
 
-fn check_walker_reference<T>(entry: &VvcReferenceBinding<T>) -> Result<Prediction, DecodeError> {
+fn check_walker_reference<T>(
+    entry: &VvcReferenceBinding<T>,
+    layered: bool,
+) -> Result<Prediction, DecodeError> {
     match entry.target {
         VvcReferenceTarget::ShortTerm(_) => {}
+        VvcReferenceTarget::InterLayer { .. } if layered => {}
         VvcReferenceTarget::LongTerm(_) | VvcReferenceTarget::LongTermLsb(_) => {
             return Err(DecodeError::Unsupported(
                 "GDR long-term reference prediction",
@@ -584,7 +616,7 @@ pub struct Picture {
 impl Picture {
     fn checked<T>(
         decoded: Reconstruction,
-        au: &VvcAccessUnit<T>,
+        au: &CodedPicture<'_, T>,
         poc: i32,
         verify_chroma: bool,
     ) -> Result<Self, DecodeError> {
@@ -772,6 +804,7 @@ impl Decoder {
         let config = au.config();
         check_limits(config)?;
         let batch = self.order.observe(au, ())?;
+        let au = &au.coded_picture();
         let previous = self.active.as_ref().map(|backend| match backend {
             Backend::Stream(_) => DecodePath::Stream,
             Backend::Walker(_) => DecodePath::Walker,
@@ -798,7 +831,7 @@ impl Decoder {
                 if batch.skipped_rasl {
                     return Ok(None);
                 }
-                return recovery.decode(au, &batch, &plan, budget).map(Some);
+                return recovery.decode(au, &batch, None, &plan, budget).map(Some);
             }
         };
 

@@ -1,0 +1,205 @@
+//! VTM 24.0, OLS 1. The hidden ILRP base is also decoded independently
+//! at OLS 0 to compare every sample of both layers.
+use super::*;
+use codec_vvc::{
+    access::{
+        VvcAccessUnitSplitter, VvcLayerSurvey, VvcLayeredAccessUnit, VvcLayeredAccessUnitAssembler,
+        VvcOlsSelection,
+    },
+    decode::{LayeredDecodeSupport, LayeredDecoder},
+    output::VvcLayeredOutputOrder,
+};
+
+const GROUPED: &[u8] = include_bytes!("../vtm-grouped.vvc");
+const ILRP: &[u8] = include_bytes!("../vtm-ilrp.vvc");
+const SPATIAL: &[u8] = include_bytes!("../vtm-spatial.vvc");
+
+fn projected(data: &[u8]) -> Vec<VvcLayeredAccessUnit> {
+    let stream = VvcAnnexB::decode_exact(Bytes::copy_from_slice(data)).unwrap();
+    let mut splitter = VvcAccessUnitSplitter::default();
+    let mut survey = VvcLayerSurvey::default();
+    let mut input = Vec::new();
+    for unit in stream.units() {
+        survey.observe(unit.nal.header());
+        input.extend(splitter.push(unit.nal.clone(), ()).unwrap());
+    }
+    input.extend(splitter.finish().unwrap());
+    let VvcOlsSelection::Layered(plan) = survey.select_ols(&input[0], None, None).unwrap() else {
+        panic!()
+    };
+    let mut assembler = VvcLayeredAccessUnitAssembler::try_new(plan.clone()).unwrap();
+    let mut output = Vec::new();
+    for au in input {
+        for (nal, _) in plan.extract_au(au).unwrap() {
+            output.extend(assembler.push(nal, ()).unwrap());
+        }
+    }
+    output.extend(assembler.finish().unwrap());
+    output
+}
+
+#[test]
+fn vtm_native_samples_and_hashes_match_each_pu_including_hidden_layers() {
+    for (data, expected) in [
+        (
+            GROUPED,
+            [
+                "45cb6628ff9f6cba68b907e7c29bf9df045ee182f20688570d05ce0c5e706ff8",
+                "d0b732ac9df9a799354c1d053e93e9019e352c106294dcfff925726f69f826ba",
+            ],
+        ),
+        (
+            ILRP,
+            [
+                "1bac7175cd8b58079f60abcb897c3f36f2831f368a02b605c23622577d35e795",
+                "3d07adade822a3a9654df8e64b4c389a8b4c4b66d80a16404a7105f5be6a7c33",
+            ],
+        ),
+    ] {
+        let mut hashes = [Sha256::new(), Sha256::new()];
+        let mut decoder = LayeredDecoder::with_block_maps(1 << 20);
+        let mut support = LayeredDecodeSupport::default();
+        let mut order = VvcLayeredOutputOrder::default();
+        let aus = projected(data);
+        assert_eq!(aus.len(), 3);
+        for (i, au) in aus.iter().enumerate() {
+            let batches = order.observe_au(au, &[2 * i, 2 * i + 1]).unwrap();
+            support.advance(au, &batches).unwrap();
+            let pictures = decoder.decode(au).unwrap();
+            assert_eq!(pictures.len(), 2);
+            for (pu, picture) in au.pictures().zip(pictures) {
+                let pic = picture.unwrap();
+                let layer = usize::from(pu.layer_id().get());
+                assert_eq!(pic.poc(), i as i32);
+                assert_eq!(pic.bit_depth(), 10);
+                assert_eq!(pic.size(), (64, 64));
+                assert_eq!(pic.chroma_format(), VvcChromaFormat::Yuv420);
+                assert_eq!(
+                    pic.hash_checks().collect::<Vec<_>>(),
+                    [HashCheck::Compared {
+                        method: HashMethod::Md5,
+                        y: true,
+                        chroma: Some([true, true]),
+                    }]
+                );
+                if !pu.is_output_layer() {
+                    assert_eq!(pic.block_map(), Err(BlockMapError::Disabled));
+                } else if i > 0 || !pu.is_independent_layer() {
+                    assert!(!pic.block_map().unwrap().units().is_empty());
+                }
+                for channel in 0..3 {
+                    for row in pic.rows(channel) {
+                        for sample in row {
+                            hashes[layer].update(sample.to_le_bytes());
+                        }
+                    }
+                }
+            }
+        }
+        assert_eq!(
+            hashes.map(|hash| format!("{:x}", hash.finalize())),
+            expected
+        );
+    }
+}
+
+#[test]
+fn an_error_in_the_last_pu_discards_the_first_and_every_reference() {
+    // Drop CABAC bytes in layer 1 of AU 1, leaving its actual header and
+    // final byte intact. The splitter, assembler and DPB still accept it.
+    let broken = projected(&[&GROUPED[..764], &GROUPED[779..]].concat());
+    let original = projected(GROUPED);
+    let mut decoder = LayeredDecoder::default();
+    decoder.decode(&broken[0]).unwrap();
+    assert!(matches!(
+        decoder.decode(&broken[1]),
+        Err(DecodeError::Backend(_))
+    ));
+    assert!(matches!(
+        decoder.decode(&broken[2]),
+        Err(DecodeError::MissingReference)
+    ));
+    decoder.decode(&original[0]).unwrap();
+    assert!(matches!(
+        decoder.decode(&broken[1]),
+        Err(DecodeError::MissingReference)
+    ));
+    assert!(matches!(
+        decoder.decode(&original[1]),
+        Err(DecodeError::MissingReference)
+    ));
+    for au in &original {
+        assert_eq!(decoder.decode(au).unwrap().len(), 2);
+    }
+}
+
+#[test]
+fn inter_layer_prediction_requires_the_exact_earlier_pu_and_supported_geometry() {
+    let mut support = LayeredDecodeSupport::default();
+    let mut order = VvcLayeredOutputOrder::default();
+    let aus = projected(ILRP);
+    let mut first = order.observe_au(&aus[0], &[0, 1]).unwrap();
+    first[1].batch.references[0].lists[0][0].source = VvcReferenceSource::Picture { id: 1, poc: 0 };
+    assert!(matches!(
+        support.advance(&aus[0], &first),
+        Err(DecodeError::MissingReference)
+    ));
+    let next = order.observe_au(&aus[1], &[2, 3]).unwrap();
+    assert!(matches!(
+        support.advance(&aus[1], &next),
+        Err(DecodeError::MissingReference)
+    ));
+    let scaled = projected(SPATIAL);
+    let first = order.observe_au(&scaled[0], &[0, 1]).unwrap();
+    assert!(matches!(
+        support.advance(&scaled[0], &first),
+        Err(DecodeError::Unsupported(_))
+    ));
+    let mut decoder = LayeredDecoder::default();
+    assert!(matches!(
+        decoder.decode(&scaled[0]),
+        Err(DecodeError::Unsupported(_))
+    ));
+    assert!(matches!(
+        decoder.decode(&scaled[1]),
+        Err(DecodeError::MissingReference)
+    ));
+}
+
+#[test]
+fn the_block_map_budget_is_shared_even_when_the_previous_au_was_unobserved() {
+    let aus = projected(GROUPED);
+    let mut decoder = LayeredDecoder::with_block_maps(1 << 20);
+    decoder.decode_without_block_maps(&aus[0]).unwrap();
+    let full = decoder.decode(&aus[1]).unwrap();
+    let bytes = full[0]
+        .as_ref()
+        .unwrap()
+        .block_map()
+        .unwrap()
+        .retained_bytes();
+    let mut limited = LayeredDecoder::with_block_maps(bytes);
+    limited.decode_without_block_maps(&aus[0]).unwrap();
+    let out = limited.decode(&aus[1]).unwrap();
+    assert_eq!(
+        out[0]
+            .as_ref()
+            .unwrap()
+            .block_map()
+            .unwrap()
+            .retained_bytes(),
+        bytes
+    );
+    assert_eq!(
+        out[1].as_ref().unwrap().block_map(),
+        Err(BlockMapError::BudgetExceeded)
+    );
+    assert!(out[1].as_ref().unwrap().hash_checks().all(|check| matches!(
+        check,
+        HashCheck::Compared {
+            y: true,
+            chroma: Some([true, true]),
+            ..
+        }
+    )));
+}

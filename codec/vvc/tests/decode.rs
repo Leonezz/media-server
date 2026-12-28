@@ -16,6 +16,8 @@ use wire_codec::WireDecode;
 mod blocks;
 #[path = "decode/deblocking.rs"]
 mod deblocking;
+#[path = "decode/layered.rs"]
+mod layered;
 #[path = "support/refresh.rs"]
 mod refresh;
 #[path = "support/rpr.rs"]

@@ -2,6 +2,7 @@
 mod aps;
 pub use aps::{VvcAdaptationParameters, VvcAlfData, VvcApsData, VvcLmcsData, VvcScalingList};
 mod assembler;
+pub(crate) use assembler::CodedPicture;
 pub use assembler::{
     VvcAccessUnit, VvcAccessUnitAssembler, VvcAssemblyPosition, VvcLayeredAccessUnit,
     VvcLayeredAccessUnitAssembler, VvcPictureUnit, VvcRandomAccess, VvcSuffixHistory,

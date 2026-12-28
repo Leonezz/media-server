@@ -5,13 +5,13 @@
 //! It also leaves PH chroma offsets at zero when they should inherit
 //! the signalled luma offsets. The PPS inheritance path handles both.
 use super::{DecodeError, MAX_LUMA_SAMPLES};
-use crate::{VvcAccessUnit, access::VvcSliceHeader, output::VvcOutputBatch};
+use crate::{access::CodedPicture, access::VvcSliceHeader, output::VvcOutputBatch};
 
 pub(super) type Offsets = [i32; 6];
 
 /// None denotes a disabled filter. Only a signalled override takes
 /// precedence. The missing disabled bit on that path infers false.
-pub(super) fn effective<T>(au: &VvcAccessUnit<T>, slice: &VvcSliceHeader) -> Option<Offsets> {
+pub(super) fn effective<T>(au: &CodedPicture<'_, T>, slice: &VvcSliceHeader) -> Option<Offsets> {
     let ph = au.picture_header();
     let pps = au.config().picture();
     let sh = &slice.controls;
@@ -64,13 +64,13 @@ pub(super) fn effective<T>(au: &VvcAccessUnit<T>, slice: &VvcSliceHeader) -> Opt
     ])
 }
 
-pub(super) fn enabled<T>(au: &VvcAccessUnit<T>, slice: &VvcSliceHeader) -> bool {
+pub(super) fn enabled<T>(au: &CodedPicture<'_, T>, slice: &VvcSliceHeader) -> bool {
     effective(au, slice).is_some()
 }
 
 #[cfg(feature = "decode")]
 pub(super) fn replacement<T>(
-    au: &VvcAccessUnit<T>,
+    au: &CodedPicture<'_, T>,
     current: Option<&VvcSliceHeader>,
 ) -> Option<Offsets> {
     let pps = au.config().picture();
@@ -115,7 +115,7 @@ pub(super) enum FilterPlan {
 
 // §8.8.1. If a tile contains several slices, closing only the tile
 // boundaries does not isolate the strips inside that tile.
-pub(super) fn independent<T>(au: &VvcAccessUnit<T>) -> bool {
+pub(super) fn independent<T>(au: &CodedPicture<'_, T>) -> bool {
     au.slices().len() > 1
         && au.config().picture().grid.as_ref().is_some_and(|grid| {
             grid.rectangular_slices().len() == au.slices().len()
@@ -137,7 +137,7 @@ pub(super) fn within_work_limit((width, height): (u32, u32), slices: usize) -> b
 }
 
 pub(super) fn plan<S, T>(
-    au: &VvcAccessUnit<S>,
+    au: &CodedPicture<'_, S>,
     batch: &VvcOutputBatch<T>,
     walker: bool,
 ) -> Result<FilterPlan, DecodeError> {

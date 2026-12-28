@@ -29,7 +29,8 @@ use super::{
     backend, blocks::Capture, deblocking, headers, rpr::Sampler,
 };
 use crate::{
-    VvcAccessUnit, VvcChromaFormat, VvcConfig, VvcNaluType,
+    VvcChromaFormat, VvcConfig, VvcNaluType,
+    access::CodedPicture,
     access::VvcSliceType,
     output::{VvcOutputBatch, VvcReferenceBinding, VvcReferenceSource},
 };
@@ -72,9 +73,10 @@ impl<'a> Rows<'a> {
 }
 
 impl Recovery {
-    fn list(
+    fn list<R: Copy>(
         &mut self,
-        entries: &[VvcReferenceBinding<()>],
+        entries: &[VvcReferenceBinding<R>],
+        inter_layer: Option<&ReferencePicture>,
         surface: &Surface,
         adjusted: &[ReferencePicture],
     ) -> Result<Vec<ReferencePicture>> {
@@ -84,7 +86,11 @@ impl Recovery {
             .map(|r| {
                 match r.source {
                     VvcReferenceSource::Picture { poc, .. } => {
-                        if !adjusted.is_empty() && r.scale.is_some_and(|s| s.constraints_active) {
+                        if matches!(r.target, super::VvcReferenceTarget::InterLayer { .. }) {
+                            inter_layer.filter(|p| p.poc == poc)
+                        } else if !adjusted.is_empty()
+                            && r.scale.is_some_and(|s| s.constraints_active)
+                        {
                             adjusted.iter().find(|p| p.poc == poc)
                         } else {
                             self.pictures
@@ -114,24 +120,28 @@ impl Recovery {
             .collect()
     }
 
-    pub(super) fn decode<T>(
-        &mut self,
-        au: &VvcAccessUnit<T>,
-        batch: &VvcOutputBatch<()>,
-        plan: &DecodePlan,
-        budget: Option<usize>,
-    ) -> Result<Picture> {
+    pub(super) fn retain<R: Copy>(&mut self, batch: &VvcOutputBatch<R>) {
         // §8.3.3. All slices have the same retained set. Evict unused
         // samples before allocating the new picture. Inactive entries
         // keep their samples without becoming prediction candidates.
         let entries = || batch.references[0].lists.iter().flatten();
         self.pictures.retain(|picture| {
-            entries().any(|r| matches!(r.source, VvcReferenceSource::Picture { poc, .. } if poc == picture.picture.poc))
+            entries().any(|r| !matches!(r.target, super::VvcReferenceTarget::InterLayer {..}) && matches!(r.source, VvcReferenceSource::Picture { poc, .. } if poc == picture.picture.poc))
         });
         if !entries().any(|r| matches!(r.source, VvcReferenceSource::Generated { .. })) {
             self.unavailable = None;
         }
+    }
 
+    pub(super) fn decode<T, R: Copy>(
+        &mut self,
+        au: &CodedPicture<'_, T>,
+        batch: &VvcOutputBatch<R>,
+        inter_layer: Option<&ReferencePicture>,
+        plan: &DecodePlan,
+        budget: Option<usize>,
+    ) -> Result<Picture> {
+        self.retain(batch);
         let config = au.config();
         let surface = Surface::new(config);
         let sps = parse_sps(&unescape_ebsp_to_rbsp(config.sps().payload())).map_err(backend)?;
@@ -183,6 +193,12 @@ impl Recovery {
                 walker.set_tile_scan(Arc::clone(&scan));
             }
             configure_picture(&mut walker, &sps, &pps, &ph, residual_aps)?;
+            if inter_layer.is_some() {
+                // §§8.5.1 and 8.5.6.1 require two STRPs. This path has
+                // only ILRPs, even when both POC differences are zero.
+                walker.set_ph_dmvr_disabled(true);
+                walker.set_ph_bdof_disabled(true);
+            }
             if !shifts.is_empty() || matches!(sampling, Sampling::PerSample) {
                 // §§8.5.1, 8.5.5.9, 8.5.6.1 and 8.5.6.3.1 disable these
                 // tools for scaled pictures. With native references in the
@@ -261,8 +277,8 @@ impl Recovery {
             for walker in std::iter::once(&mut walker).chain(rows.as_mut().map(|r| &mut r.syntax)) {
                 configure_slice(walker, &pps, &ph, sh, &filters)?;
                 walker.set_explicit_wp(weights.clone());
-                walker.set_ref_pic_list_l0(self.list(l0, &surface, &adjusted)?);
-                walker.set_ref_pic_list_l1(self.list(l1, &surface, &adjusted)?);
+                walker.set_ref_pic_list_l0(self.list(l0, inter_layer, &surface, &adjusted)?);
+                walker.set_ref_pic_list_l1(self.list(l1, inter_layer, &surface, &adjusted)?);
                 walker.set_temporal_mvp(
                     batch.poc,
                     col.is_some(),
@@ -313,11 +329,13 @@ impl Recovery {
             // any slice that signalled a shorter active list.
             walker.set_ref_pic_list_l0(self.list(
                 &batch.references[i].lists[0],
+                inter_layer,
                 &surface,
                 &adjusted,
             )?);
             walker.set_ref_pic_list_l1(self.list(
                 &batch.references[j].lists[1],
+                inter_layer,
                 &surface,
                 &adjusted,
             )?);
@@ -453,7 +471,7 @@ impl Surface {
 // Cross-check its CABAC boundary and active counts against the assembled
 // slices. Reference selection and complete POC remain codec decisions.
 fn parse_headers<T>(
-    au: &VvcAccessUnit<T>,
+    au: &CodedPicture<'_, T>,
     sps: &SeqParameterSet,
     pps: &PicParameterSet,
     scan: &TileScan,
