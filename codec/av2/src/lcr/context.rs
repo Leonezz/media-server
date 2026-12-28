@@ -791,9 +791,11 @@ impl Av2LayerContext {
                 .and_then(Av2Obu::multi_frame_header),
         );
         for src in selected.local().into_iter().chain(selected.global()) {
-            src.record()
-                .validate_frame_context(h, size)
-                .map_err(|e| e.at_frame(offset))?;
+            if let Some(layer) = src.xlayer_info(h.xlayer_id()) {
+                layer
+                    .validate_frame_context(h, size)
+                    .map_err(|e| e.at_frame(offset))?;
+            }
         }
         if selected.constrain_hints()
             && frame.output() != Av2Output::NotOutput

@@ -6,7 +6,7 @@ use codec_av2::{
     atlas::Av2AtlasLayout,
     lcr::{
         Av2LayerConfigurationRecord, Av2LayerContext, Av2LayerSelection, Av2LcrAuxiliaryType,
-        Av2LcrEmbeddedLayer, Av2LcrLayerType, Av2LcrViewType,
+        Av2LcrEmbeddedLayer, Av2LcrLayerType, Av2LcrViewType, Av2LcrXLayerInfo,
     },
 };
 use mp4_formats::boxes::{
@@ -169,13 +169,10 @@ impl Declaration {
 }
 
 fn declarations(
-    record: &Av2LayerConfigurationRecord,
-    x: u8,
+    info: Option<&Av2LcrXLayerInfo>,
     stream_id: u8,
 ) -> impl Iterator<Item = Declaration> + '_ {
-    record
-        .xlayer(x)
-        .and_then(|info| info.lcr_embedded_layer_info.as_ref())
+    info.and_then(|info| info.lcr_embedded_layer_info.as_ref())
         .into_iter()
         .flat_map(move |map| {
             (0..u8::BITS as u8).filter_map(move |mlayer_id| {
@@ -193,21 +190,13 @@ fn declarations(
 
 fn local(
     selection: Option<&Av2LayerSelection>,
+    x: u8,
     stream_id: u8,
 ) -> impl Iterator<Item = Declaration> + '_ {
-    selection
+    let info = selection
         .and_then(Av2LayerSelection::local)
-        .into_iter()
-        .flat_map(move |source| {
-            // A retained local record still carries its original X after a
-            // simultaneous reassignment of the MSDO's labels.
-            let obu = source.obu();
-            declarations(
-                obu.layer_configuration_record().expect("local LCR"),
-                obu.header().xlayer_id(),
-                stream_id,
-            )
-        })
+        .and_then(|s| s.xlayer_info(x));
+    declarations(info, stream_id)
 }
 
 // A global record can describe a layer in an extended stream absent from
@@ -224,7 +213,7 @@ fn add_global(layers: &mut Vec<Declaration>, selection: &Av2LayerSelection) {
         let Some(stream) = selection.stream_index(x) else {
             continue;
         };
-        for layer in declarations(record, x, stream) {
+        for layer in declarations(record.xlayer(x), stream) {
             if let Some(old) = layers.iter_mut().find(|d| d.layer == layer.layer) {
                 if !old.same_view(layer)
                     || old.role != layer.role
@@ -307,7 +296,11 @@ impl InBand {
             let bit = 1 << stream;
             if present & bit == 0 {
                 present |= bit;
-                layers.extend(local(frame.layer_selection(), stream));
+                layers.extend(local(
+                    frame.layer_selection(),
+                    frame.header().xlayer_id(),
+                    stream,
+                ));
             }
         }
         let empty = Av2LayerSelection::default();
@@ -391,7 +384,7 @@ fn configuration_pairs(
         let stream = current.stream_index(x).ok_or_else(|| {
             Mp4AdapterError::InvalidSampleTable("AV2 sequence outside the configured MSDO".into())
         })?;
-        let candidates = local(Some(&current), stream);
+        let candidates = local(Some(&current), x, stream);
         let bit = 1 << stream;
         if seen & bit == 0 {
             layers.extend(candidates);

@@ -1,6 +1,6 @@
 //! Immutable AV2 §§6.6, 6.8 and 7.3.8 layer bindings at frame activation.
 
-use super::{Av2GlobalLcr, Av2LayerConfigurationRecord as Record, Av2LcrInterop};
+use super::{Av2GlobalLcr, Av2LayerConfigurationRecord as Record, Av2LcrInterop, Av2LcrXLayerInfo};
 use crate::{
     assembly::{
         Av2LocatedObu,
@@ -9,7 +9,7 @@ use crate::{
     atlas::Av2AtlasSegment,
     errors::{Av2CodecError, Av2CodecResult},
     msdo::Av2Msdo,
-    obu::Av2Obu,
+    obu::{Av2Obu, GLOBAL_XLAYER_ID},
     seq::Av2SequenceHeader,
 };
 
@@ -47,6 +47,28 @@ impl Av2LayerSource {
     /// Whether this definition was supplied externally.
     pub fn is_external(&self) -> bool {
         self.definition.origin == Origin::External
+    }
+
+    // The assembler moves the complete local namespace on an MSDO
+    // reassignment (§§7.3.2, 7.6). It never rewrites the source OBU.
+    // A global record, in contrast, is indexed by the active X.
+    fn declared_xlayer(&self, active_x: u8) -> u8 {
+        match self.obu().header().xlayer_id() {
+            GLOBAL_XLAYER_ID => active_x,
+            original => original,
+        }
+    }
+
+    /// Description from this frame's selected LCR. Pass the frame's
+    /// current X, even when its local declaration predates a reassignment.
+    /// For a standalone record, use Av2LayerConfigurationRecord::xlayer.
+    pub fn xlayer_info(&self, active_x: u8) -> Option<&Av2LcrXLayerInfo> {
+        if active_x >= GLOBAL_XLAYER_ID {
+            return None;
+        }
+        self.obu()
+            .layer_configuration_record()?
+            .xlayer(self.declared_xlayer(active_x))
     }
 
     pub(super) fn available(&self, access: u64) -> bool {
@@ -111,7 +133,7 @@ impl Av2LayerSelection {
     /// Unlike a coded frame, an atlas input or a sparse layer may not
     /// belong to the selected MSDO.
     pub fn stream_index(&self, x: u8) -> Option<u8> {
-        if x >= crate::obu::GLOBAL_XLAYER_ID {
+        if x >= GLOBAL_XLAYER_ID {
             return None;
         }
         self.msdo()
@@ -169,7 +191,7 @@ impl Av2LayerSelection {
             let (Some(source), Some(atlas)) = (source, atlas) else {
                 continue;
             };
-            let Some(info) = source.record().xlayer(x) else {
+            let Some(info) = source.xlayer_info(x) else {
                 continue;
             };
             let check = |field, id| {
@@ -243,7 +265,9 @@ impl Av2LayerSelection {
 
     pub(super) fn validate(&self, x: u8, seq: &Av2SequenceHeader) -> Av2CodecResult<()> {
         for source in self.global().into_iter().chain(self.local()) {
-            source.record().validate_sequence(x, seq)?;
+            source
+                .record()
+                .validate_sequence(source.declared_xlayer(x), seq)?;
         }
         self.check_atlas(x)?;
         if let Some(msdo) = self.msdo() {

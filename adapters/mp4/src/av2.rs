@@ -380,9 +380,7 @@ pub(crate) fn frame_color(
     if let Some(selected) = frame.layer_selection() {
         for record in selected.local().into_iter().chain(selected.global()) {
             if let Some(info) = record
-                .obu()
-                .layer_configuration_record()
-                .and_then(|l| l.xlayer(frame.header().xlayer_id()))
+                .xlayer_info(frame.header().xlayer_id())
                 .and_then(|x| x.lcr_xlayer_color_info)
             {
                 observe(info.color())?;

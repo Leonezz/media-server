@@ -310,9 +310,7 @@ impl Av2PixelInformationBox {
         };
         for source in selection.local().into_iter().chain(selection.global()) {
             let Some(layer) = source
-                .obu()
-                .layer_configuration_record()
-                .and_then(|record| record.xlayer(frame.header().xlayer_id()))
+                .xlayer_info(frame.header().xlayer_id())
                 .and_then(|x| x.lcr_embedded_layer_info.as_ref())
                 .and_then(|layers| layers.layer(frame.header().mlayer_id()))
             else {

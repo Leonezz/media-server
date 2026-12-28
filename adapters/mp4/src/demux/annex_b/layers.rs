@@ -105,9 +105,7 @@ impl Av2DirectLayer {
             if let Some(selection) = base.layer_selection() {
                 for source in selection.local().into_iter().chain(selection.global()) {
                     if let Some(info) = source
-                        .obu()
-                        .layer_configuration_record()
-                        .and_then(|r| r.xlayer(h.xlayer_id()))
+                        .xlayer_info(h.xlayer_id())
                         .and_then(|x| x.lcr_embedded_layer_info.as_ref())
                         && info.lcr_mlayer_map.trailing_zeros() != u32::from(direct.embedded)
                     {

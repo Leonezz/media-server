@@ -206,7 +206,12 @@ fn sparse_streams_keep_their_logical_roles_across_a_partial_restart() {
     .concat();
     let restart = [msdo, X_TEXTURE, &colour, &X[577..795]].concat();
     let pictures = [&X[33..251], &X[276..291]].concat();
-    for config in [config(Au02, &[]), out] {
+    for (config, label) in [(config(Au02, &[]), 1), (out, 1), (config(Au02, &[]), 2)] {
+        // At X0's restart the absent second stream may be reassigned.
+        let mut restart = restart.clone();
+        restart[6] = label << 1;
+        let mut both = X[797..1045].to_vec();
+        both[1029 - 797] = label;
         let mut state = Av2EmbeddedAlpha::new(&config, Some(&pixi())).unwrap();
         let mut assembler = Av2TemporalAssembler::default();
         let mut direct = None;
@@ -223,7 +228,7 @@ fn sparse_streams_keep_their_logical_roles_across_a_partial_restart() {
             (&X[293..523], Some(0), None),
             (&X[525..544], None, Some(1)),
             (restart, Some(0), None),
-            (&X[797..1045], Some(0), Some(1)),
+            (&both, Some(0), Some(label)),
             (&X[1047..], Some(0), None),
         ]
         .into_iter()
@@ -241,6 +246,31 @@ fn sparse_streams_keep_their_logical_roles_across_a_partial_restart() {
             assert_eq!(state.pairs(), &[X_PAIR], "TU {i}, {:?}", config.kind());
             assert_eq!(TEXTURE.physical(&unit), tx.map(|x| (x, 0)));
             assert_eq!(OTHER.physical(&unit), ax.map(|x| (x, 0)));
+            if i == 4 && label == 2 {
+                let frame = &unit.frames()[1];
+                assert_eq!(frame.header().xlayer_id(), 2);
+                assert_eq!(frame.stream_id(), 1);
+                let source = frame.layer_selection().unwrap().local().unwrap();
+                assert_eq!(source.offset(), 1_259);
+                assert_eq!(source.obu().header().xlayer_id(), 1);
+                assert_eq!(frame.config().sequence_offset(), 1_271);
+                let record = source.obu().layer_configuration_record().unwrap();
+                assert_eq!(source.xlayer_info(2), record.xlayer(1));
+                assert!(record.xlayer(2).is_none());
+                assert!(
+                    record
+                        .validate_sequence(2, frame.config().syntax())
+                        .is_err()
+                );
+                assert!(record.validate_frame(frame.header(), 64, 64).is_err());
+                // Unchanged bit depth, but the selected LCR declares alpha.
+                let wrong =
+                    Av2PixelInformationBox::decode_exact(&[0, 0, 0, 1, 1, 8, 0x40][..]).unwrap();
+                wrong
+                    .validate_sequence(&frame.config().syntax().prefix)
+                    .unwrap();
+                assert!(wrong.validate_layer(frame).is_err());
+            }
             if i == 2 && config.kind() == Au02 {
                 // A newly selected entry has no prior texture declaration.
                 let mut fresh = Av2EmbeddedAlpha::new(&config, Some(&pixi())).unwrap();
@@ -336,5 +366,84 @@ fn dormant_records_and_a_previous_entry_cannot_supply_the_missing_pair() {
         // Sample evidence never rewrites the out-of-band declaration.
         fixed.observe(&unit, direct).unwrap();
         assert_eq!(fixed.pairs(), &[PAIR]);
+    }
+}
+
+#[test]
+fn an_absent_direct_layer_keeps_its_original_lcr_colour_when_both_labels_move() {
+    use codec_av2::content::Av2Color;
+    let (colour, alpha) = sequences();
+    let mut texture = X_TEXTURE.to_vec();
+    texture[4] = 0x33; // Embedded-layer map and full-range BT.709
+    let first = [
+        &X[2..11],
+        &texture,
+        &colour,
+        &X[33..251],
+        X_ALPHA,
+        &alpha,
+        &X[276..291],
+    ]
+    .concat();
+
+    let renamed = |raw: &[u8], x| {
+        let obu = Av2Obu::decode_exact(raw).unwrap();
+        let h = obu.header();
+        let next =
+            Av2ObuHeader::try_new(h.obu_type, h.tlayer_id(), Some((h.mlayer_id(), x))).unwrap();
+        Av2Obu::try_new(next, obu.payload().clone())
+            .unwrap()
+            .encode_to_vec()
+            .unwrap()
+    };
+    let mut msdo = X[2..11].to_vec();
+    msdo[4] = 0x42; // stream 0 now X1
+    msdo[6] = 4; // stream 1 now X2
+    let restart = [
+        msdo,
+        renamed(X_ALPHA, 2),
+        renamed(&alpha, 2),
+        renamed(&X[276..291], 2),
+    ]
+    .concat();
+    let inter = renamed(&X[293..523], 1);
+
+    let config = config(Au02, &[]);
+    let mut state = Av2EmbeddedAlpha::new(&config, Some(&pixi())).unwrap();
+    let mut assembler = Av2TemporalAssembler::default();
+    let mut direct = None;
+    for (i, (bytes, physical)) in [
+        (first, Some((0, 0))),
+        (restart, None),
+        (inter, Some((1, 0))),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let unit = decode_av2_file_sample(
+            &mut assembler,
+            &config,
+            1_000 * (i as u64 + 1),
+            bytes.into(),
+        )
+        .unwrap();
+        let current = Av2DirectLayer::resolve(direct, &unit).unwrap();
+        direct = Some(current);
+        assert_eq!(current.physical(&unit), physical);
+        state.observe(&unit, direct).unwrap();
+        assert_eq!(state.pairs(), &[X_PAIR]);
+        if physical.is_some() {
+            current
+                .validate_color(&unit, Av2Color::try_new(1, 1, 1, true).unwrap())
+                .unwrap();
+            assert!(
+                current
+                    .validate_color(&unit, Av2Color::try_new(1, 1, 1, false).unwrap())
+                    .is_err()
+            );
+            let source = unit.frames()[0].layer_selection().unwrap().local().unwrap();
+            assert_eq!(source.offset(), 1_009);
+            assert_eq!(source.obu().header().xlayer_id(), 0);
+        }
     }
 }

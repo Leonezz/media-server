@@ -429,9 +429,15 @@ impl Av2LayerConfigurationRecord {
         width: u32,
         height: u32,
     ) -> Av2CodecResult<()> {
-        self.validate_frame_context(header, Some((width, height)))
+        self.require_xlayer(header.xlayer_id())?;
+        if let Some(info) = self.xlayer(header.xlayer_id()) {
+            info.validate_frame_context(header, Some((width, height)))?;
+        }
+        Ok(())
     }
+}
 
+impl Av2LcrXLayerInfo {
     // A join with incomplete references can lack a frame size. Its layer
     // identifiers are always known and must still satisfy the selected maps.
     pub(super) fn validate_frame_context(
@@ -439,15 +445,11 @@ impl Av2LayerConfigurationRecord {
         header: Av2ObuHeader,
         size: Option<(u32, u32)>,
     ) -> Av2CodecResult<()> {
-        self.require_xlayer(header.xlayer_id())?;
-        let Some(info) = self.xlayer(header.xlayer_id()) else {
-            return Ok(());
-        };
-        if let (Some(rep), Some((width, height))) = (info.lcr_rep_info, size) {
+        if let (Some(rep), Some((width, height))) = (self.lcr_rep_info, size) {
             require(width <= rep.lcr_max_pic_width, "FrameWidth", width)?;
             require(height <= rep.lcr_max_pic_height, "FrameHeight", height)?;
         }
-        if let Some(embedded) = &info.lcr_embedded_layer_info {
+        if let Some(embedded) = &self.lcr_embedded_layer_info {
             let layer = embedded
                 .layer(header.mlayer_id())
                 .ok_or_else(|| Av2CodecError::invalid("obu_mlayer_id", header.mlayer_id()))?;
