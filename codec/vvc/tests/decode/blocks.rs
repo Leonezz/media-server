@@ -1064,6 +1064,138 @@ fn check_rows(stream: &[u8], offsets: &[u32], trace: &str, pixels: [&str; 3]) ->
     pictures
 }
 
+// VTM 24.0 low-delay P, 10-bit 4:2:0, DualITree=0, no ALF or CU QP
+// deltas. A 9x9 checkerboard with moving luma and chroma gradients.
+// WPP_I (152x136) has three CTU rows, SAO, two explicit offsets,
+// a separate PH and two following P pictures. WPP_I32 (96x120)
+// has implicit offsets, an embedded PH, MIP and ISP. SAO_I128
+// (104x152) has a single CTU column and keeps one CABAC stream.
+const WPP_I: &[u8] = include_bytes!("../vtm-wpp-i.vvc");
+const WPP_I32: &[u8] = include_bytes!("../vtm-wpp-i32.vvc");
+const SAO_I128: &[u8] = include_bytes!("../vtm-sao-i128.vvc");
+
+#[test]
+fn single_tree_intra_rows_keep_cabac_and_pixels_independent_of_observation() {
+    for (stream, ctu, entries, count, trace, digest) in [
+        (
+            WPP_I,
+            64,
+            &[1475, 1385][..],
+            745,
+            "84edd43a82137c9966f7b1a3a80a67e58d88a774619b04e2ef0141da1a067f26",
+            "4a9f3b54bb41fac1f2765c166269b6c2cc9da6a2d4448b5b2b096fbe8caad41b",
+        ),
+        (
+            WPP_I32,
+            32,
+            &[][..],
+            404,
+            "47dc53e5dd5655b989e41814eb8de29f445ac1c30983654b50c0374f83a6f900",
+            "7b8558bc935f26b0a3c859224c5a5653ff06db1f9beef818cdd8d41e9a5c24be",
+        ),
+        (
+            SAO_I128,
+            128,
+            &[][..],
+            485,
+            "b3ff26207ad1f3caa28247f3fed23c9a9ec9baf14f2b538987d2e4ae9f00acdc",
+            "9bcb590001f2192d2f120e94293def85a0aeac0ea8ed3f76e56a6641b25283cf",
+        ),
+    ] {
+        let pictures = alongside(stream, BUDGET);
+        let frames = assemble(stream);
+        assert_eq!(
+            frames[0].slices()[0].controls.sh_entry_point_offset_minus1,
+            entries
+        );
+        assert_eq!(trace_digest(&pictures[..1], true), trace);
+        assert_eq!(native_sha256(&pictures[0]), digest);
+        let map = pictures[0].block_map().unwrap();
+        assert_eq!((map.ctu_size, map.units().len()), (ctu, count));
+        assert!(
+            map.units()
+                .iter()
+                .all(|cu| { cu.mode == Mode::Intra && cu.motion == InterMotion::NotInter })
+        );
+        if stream == WPP_I32 {
+            // MIP has no ordinary angular mode.
+            assert_eq!(map.at(24, 28).unwrap().intra_mode, None);
+        }
+        let mut tiny = Decoder::with_block_maps(1);
+        let mut replay = Decoder::with_block_maps(BUDGET);
+        for (frame, expected) in frames.iter().zip(&pictures) {
+            assert!(expected.hash_checks().eq([HashCheck::Compared {
+                method: HashMethod::Md5,
+                y: true,
+                chroma: Some([true, true]),
+            }]));
+            let limited = tiny.decode(frame).unwrap().unwrap();
+            let hidden = replay.decode_without_block_map(frame).unwrap().unwrap();
+            if expected.poc() == 0 {
+                assert_eq!(limited.block_map(), Err(BlockMapError::BudgetExceeded));
+            }
+            assert_eq!(hidden.block_map(), Err(BlockMapError::Disabled));
+            same_picture(expected, &limited);
+            same_picture(expected, &hidden);
+        }
+    }
+}
+
+#[test]
+fn invalid_intra_row_tail_never_commits_a_reference_even_without_a_map() {
+    // The DPH is intact. DecoderApp rejects this last alignment bit
+    // after reconstructing the bottom row's partial CTUs.
+    let mut damaged = WPP_I.to_vec();
+    damaged[3188] ^= 1;
+    let broken = assemble(&damaged);
+    let valid = assemble(WPP_I);
+    for (mut decoder, observe) in [
+        (Decoder::default(), true),
+        (Decoder::with_block_maps(BUDGET), true),
+        (Decoder::with_block_maps(BUDGET), false),
+        (Decoder::with_block_maps(1), true),
+    ] {
+        let result = if observe {
+            decoder.decode(&broken[0])
+        } else {
+            decoder.decode_without_block_map(&broken[0])
+        };
+        let Err(DecodeError::Backend(cause)) = result else {
+            panic!("expected an invalid CABAC subset");
+        };
+        assert_eq!(
+            cause.to_string(),
+            "VVC CABAC subset 2 at slice data RBSP byte 2862, local CTU row 2"
+        );
+        assert!(matches!(
+            cause.source().unwrap().downcast_ref::<DecodeError>(),
+            Some(DecodeError::Syntax(
+                codec_vvc::VvcCodecError::InvalidField {
+                    field: "rbsp_alignment_zero_bit",
+                    ..
+                }
+            ))
+        ));
+        assert!(matches!(
+            decoder.decode(&broken[1]),
+            Err(DecodeError::MissingReference)
+        ));
+        decoder
+            .decode_without_block_map(&valid[0])
+            .unwrap()
+            .unwrap();
+        for (frame, digest) in valid[1..].iter().zip([
+            "62ee65e4dd3e4c24058f1a16c3143f3fba2cd5ba10f01ae238a605b5dafcd392",
+            "b56db3089d7965fec1583ad7aa37a94d9a54578cfa60d67d7f344e07ec577e1e",
+        ]) {
+            assert_eq!(
+                native_sha256(&decoder.decode(frame).unwrap().unwrap()),
+                digest
+            );
+        }
+    }
+}
+
 #[test]
 fn row_failure_points_at_the_subset_and_invalidates_the_prediction_chain() {
     let entries = explicit_entries();

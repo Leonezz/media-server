@@ -29,8 +29,8 @@ use oxideav_h266::{
 use wire_codec::ebsp::unescape_ebsp_to_rbsp;
 
 use super::{
-    DecodeError, DecodePlan, FilterPlan, Picture, Reconstruction, Rect, ReferenceShift, backend,
-    blocks::Capture, deblocking, headers, rpr::Sampler,
+    DecodeError, DecodePlan, FilterPlan, Picture, Reconstruction, Rect, ReferenceShift, RowSyntax,
+    backend, blocks::Capture, deblocking, headers, rpr::Sampler,
 };
 use crate::{
     VvcChromaFormat, VvcConfig, VvcNaluType,
@@ -248,7 +248,13 @@ impl Recovery {
         let steps = local.as_ref().map_or(slices.len(), Vec::len);
         let tiled = steps > slices.len();
         let slice_index = |step| if tiled { 0 } else { step };
-        let subsets = sampling.rows() == super::RowSyntax::Subsets;
+        // The same CABAC reader owns all accepted subsets, including
+        // thumbnails and requests whose map cannot fit the budget.
+        let rows = if first.sh_slice_type == SliceType::I && super::use_subset_reader(au) {
+            RowSyntax::Subsets
+        } else {
+            sampling.rows()
+        };
         // §§8.5.2.11–12. WPP can change the selected temporal slot after
         // excluding B0. Validate the actual ColPic once before reusing
         // its motion field across all tiles and CUs of this slice.
@@ -269,6 +275,7 @@ impl Recovery {
                 config.reference_geometry().coded_size(),
             )?;
         }
+        let subsets = rows == RowSyntax::Subsets;
         let count = if subsets && sps.sps_entropy_coding_sync_enabled_flag {
             // One subset per CTU row in each tile column (§7.3.11.1).
             (scan.num_tile_columns * layout.pic_height_in_ctbs_y) as usize
@@ -316,8 +323,15 @@ impl Recovery {
             Some(data) if subsets => data.failure(0, cause),
             _ => cause,
         })?;
-        let mut capture =
-            Capture::new(&walker, au, surface.crop, budget, local.is_some(), sampling)?;
+        let mut capture = Capture::new(
+            &walker,
+            au,
+            surface.crop,
+            budget,
+            local.is_some(),
+            rows,
+            sampling.resamples(),
+        )?;
         let mut adjusted = Vec::with_capacity(shifts.len());
         for shift in shifts {
             // Same-layer STRPs never share this AU's POC (§8.3.1).
@@ -369,6 +383,7 @@ impl Recovery {
             }
             let placement = local.as_ref().map(|views| (i, views[step].rect));
             let row_layout = if placement.is_some()
+                || subsets
                 || (capture.walks_cus(sampling.resamples())
                     && layout.pic_height_in_ctbs_y > 1
                     && super::needs_row_history(au))

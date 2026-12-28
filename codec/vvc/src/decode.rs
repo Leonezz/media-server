@@ -383,6 +383,27 @@ fn slice_sao<S>(au: &CodedPicture<'_, S>, slice: &crate::access::VvcSliceHeader)
             == Some(true)
 }
 
+// Fix the DPB owner at refresh. A later PPS or slice can change the
+// active tile grid, QP controls and SAO flags within this sequence.
+fn intra_row_sequence(config: &VvcConfig) -> bool {
+    let seq = config.sequence();
+    let ctu = 1 << (5 + seq.prefix.sps_log2_ctu_size_minus5);
+    let wpp = seq
+        .prefix
+        .sample_format
+        .is_some_and(|f| f.sps_entropy_coding_sync_enabled_flag);
+    (wpp || seq.sps_sao_enabled_flag)
+        && seq.prefix.sps_pic_height_max_in_luma_samples > ctu
+        && config.is_independent_layer()
+        && seq.prefix.sps_chroma_format_idc == VvcChromaFormat::Yuv420
+        // At CTU size 32 the SPS omits the flag and MaxTbSizeY is 32.
+        && (ctu == 32 || seq.sps_max_luma_transform_size_64_flag == Some(true))
+        && seq.sps_qtbtt_dual_tree_intra_flag != Some(true)
+        && !seq.sps_ibc_enabled_flag
+        && !seq.sps_palette_enabled_flag
+        && !chroma_bdpcm(config)
+}
+
 fn use_subset_reader<S>(au: &CodedPicture<'_, S>) -> bool {
     let [slice] = au.slices() else { return false };
     let config = au.config();
@@ -396,16 +417,22 @@ fn use_subset_reader<S>(au: &CodedPicture<'_, S>) -> bool {
         .sample_format
         .is_some_and(|f| f.sps_entropy_coding_sync_enabled_flag);
     let sao = slice_sao(au, slice);
+    let supported = if slice.slice_type() == crate::access::VvcSliceType::I {
+        intra_row_sequence(config)
+            && pps.tile_count() == 1
+            && slice.sh_alf_enabled_flag.or(ph.ph_alf_enabled_flag) != Some(true)
+    } else {
+        config.is_independent_layer()
+            && seq.prefix.sps_chroma_format_idc == VvcChromaFormat::Yuv420
+            && seq.sps_max_luma_transform_size_64_flag == Some(true)
+            && !seq.sps_palette_enabled_flag
+            && !seq.sps_affine_enabled_flag
+            && seq.sps_sbtmvp_enabled_flag != Some(true)
+    };
     (wpp || sao)
         && height > ctu
         && !single_row_tiles(config)
-        && slice.slice_type() != crate::access::VvcSliceType::I
-        && seq.prefix.sps_chroma_format_idc == VvcChromaFormat::Yuv420
-        && seq.sps_max_luma_transform_size_64_flag == Some(true)
-        && config.is_independent_layer()
-        && !seq.sps_palette_enabled_flag
-        && !seq.sps_affine_enabled_flag
-        && seq.sps_sbtmvp_enabled_flag != Some(true)
+        && supported
         && !pps.pps_cu_qp_delta_enabled_flag
         && slice.controls.sh_cu_chroma_qp_offset_enabled_flag != Some(true)
         && ph.ph_partition_constraints_override_flag != Some(true)
@@ -473,6 +500,7 @@ impl DecodePath {
                 .prefix
                 .sps_ref_pic_resampling_enabled_flag;
             let leaves = rpr
+                || intra_row_sequence(au.config())
                 || observe
                 || au.slices().len() > 1
                 || chroma_bdpcm(au.config())

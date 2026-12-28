@@ -149,7 +149,7 @@ impl<'a, 's> Reader<'a, 's> {
         layout: CtuLayout,
         data: &'s mut Subsets<'a>,
     ) -> Result<Self> {
-        if !matches!(layout.ctb_size_y, 64 | 128) {
+        if !matches!(layout.ctb_size_y, 32 | 64 | 128) {
             return Err(DecodeError::InconsistentPicture);
         }
         let sps = walker.sps();
@@ -164,6 +164,12 @@ impl<'a, 's> Reader<'a, 's> {
         };
         let init = cfg.init_type() as u8;
         let qp = walker.slice_qp_y().as_init_qp();
+        let tools = walker.cu_tool_flags();
+        let splits = if tools.slice_is_inter {
+            SplitConstraints::inter(sps, layout.pic_width_luma, layout.pic_height_luma)
+        } else {
+            SplitConstraints::intra_luma(sps, layout.pic_width_luma, layout.pic_height_luma)
+        };
         Ok(Self {
             arith: Self::engine(data, 0)?,
             size: layout.ctb_size_y,
@@ -178,9 +184,9 @@ impl<'a, 's> Reader<'a, 's> {
                 leaf: LeafCuCtxs::init_with_init_type(qp, init),
             },
             sync: None,
-            splits: SplitConstraints::inter(sps, layout.pic_width_luma, layout.pic_height_luma),
+            splits,
             neighbours: Neighbours::new(layout.ctb_size_y, layout.pic_width_in_ctbs_y),
-            tools: walker.cu_tool_flags(),
+            tools,
         })
     }
 
@@ -325,7 +331,7 @@ impl<'a, 's> Reader<'a, 's> {
         if parent != Modes::All {
             return Ok(parent);
         }
-        // §7.4.12.4 ModeTypeCondition for inter slices in 4:2:0.
+        // §7.4.12.4 ModeTypeCondition for single-tree 4:2:0.
         let area = cu.w * cu.h;
         match split {
             Split::Qt | Split::Tt(_) if area == 64 => return Ok(Modes::Intra),
@@ -333,6 +339,11 @@ impl<'a, 's> Reader<'a, 's> {
             Split::Bt(v) if area == 64 || v && cu.w == 8 => (),
             Split::Tt(v) if area == 128 || v && cu.w == 16 => (),
             _ => return Ok(Modes::All),
+        }
+        // For these splits an I slice infers MODE_TYPE_INTRA (condition 1).
+        // Only an inter slice signals non_inter_flag (condition 2).
+        if !self.tools.slice_is_inter {
+            return Ok(Modes::Intra);
         }
         // Equation (1552) is common to non_inter_flag and pred_mode_flag.
         let n = self.neighbours.leaf(cu);
@@ -374,7 +385,7 @@ impl<'a, 's> Reader<'a, 's> {
                 return Err(DecodeError::InconsistentPicture);
             }
             // §8.4.4. The co-located luma mode is sampled at the
-            // centre, and inter slices use the SPS CCLM enable directly.
+            // centre. Without a global dual tree the SPS controls CCLM.
             let centre = self.neighbours.index(cu.x + cu.w / 2, cu.y + cu.h / 2);
             let mode = self.neighbours.cells[centre].mode;
             if mode.pred_mode != Some(CuPredMode::Intra) {

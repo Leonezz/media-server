@@ -15,8 +15,8 @@ use super::{
 use crate::{
     access::CodedPicture,
     decode::{
-        CHROMA_EDGE, DecodeError, MAX_LUMA_SAMPLES, RowSyntax, Sampling, backend, check_rows,
-        chroma_bdpcm, deblocking, may_need_chroma_proof,
+        CHROMA_EDGE, DecodeError, MAX_LUMA_SAMPLES, RowSyntax, backend, check_rows, chroma_bdpcm,
+        deblocking, may_need_chroma_proof,
         recovery::{Rows, decode_ctu},
         requires_inter_mts_check,
         rpr::Sampler,
@@ -193,11 +193,12 @@ impl Capture {
         crop: Rect,
         budget: Option<usize>,
         local: bool,
-        sampling: &Sampling,
+        rows: RowSyntax,
+        resampling: bool,
     ) -> std::result::Result<Self, DecodeError> {
-        let traversal = check_traversal(walker, au, local, sampling.rows());
+        let traversal = check_traversal(walker, au, local, rows);
         let inter_mts = requires_inter_mts_check(au);
-        if (inter_mts || sampling.resamples()) && traversal.is_err() {
+        if (inter_mts || resampling || rows == RowSyntax::Subsets) && traversal.is_err() {
             return Err(DecodeError::InconsistentPicture);
         }
         let deblocking = (traversal.is_ok()
@@ -269,7 +270,7 @@ impl Capture {
         mut sampler: Option<&mut Sampler<'_>>,
         placement: Option<(usize, Rect)>,
     ) -> std::result::Result<u64, DecodeError> {
-        if placement.is_none() && !self.walks_cus(sampler.is_some()) {
+        if placement.is_none() && rows.is_none() && !self.walks_cus(sampler.is_some()) {
             walker.decode_picture_into(frame).map_err(backend)?;
             walker.finish_slice().map_err(backend)?;
             return Ok(walker.arith_bits_consumed());
