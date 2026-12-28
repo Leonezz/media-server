@@ -344,6 +344,32 @@ fn hevc_limit(c: &VideoConfig) -> Option<TrackCapabilityReason> {
         .is_none_or(|v| codec_hevc::slice::BaseLayer::from_vps(v).present());
     codecs::hevc_limit(base, hevc.sps.as_ref())
 }
+/// Use the indexed sample's actual NAL boundaries, including the active
+/// length width. The enclosing reader must have accepted the entire sample.
+pub(crate) fn avc_picture_access(
+    payload: &[u8],
+    start: usize,
+    units: &SnapshotVec<SubUnit>,
+    children: &[SubUnitId],
+) -> Option<codec_h264::nalu::PictureAccess<SubUnitId>> {
+    codec_h264::nalu::picture_access(children.iter().map(|&id| {
+        let unit = &units[id.0 as usize];
+        let SubUnitKind::Tagged {
+            schema: u::H264_NALU,
+            code,
+        } = unit.kind
+        else {
+            unreachable!("complete AVC sample contains only indexed NAL units")
+        };
+        let body = unit.byte_range.start - start + NalUnit::HEADER_LEN..unit.byte_range.end - start;
+        (
+            id,
+            codec_h264::nalu_type::NALUType::from_header_byte(code),
+            &payload[body],
+        )
+    }))
+}
+
 fn index_sample(packet: Packet<'_>, hevc: bool) -> Outcome {
     match packet.framing {
         Framing::Unit if !packet.bytes.is_empty() => {
@@ -376,6 +402,7 @@ fn index_sample(packet: Packet<'_>, hevc: bool) -> Outcome {
                 FrameKind::VideoDelta
             };
             let mut result = Outcome::new(kind, sample.damaged);
+            result.hevc_base_vcl = sample.hevc_base_vcl.zip(sample.hevc.base_vcl());
             result.prefix = Some(PrefixRead::Sample {
                 field: if hevc {
                     HvccNaluStream::F.nalu_length

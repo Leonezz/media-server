@@ -45,17 +45,52 @@ pub fn vpcc_from_vp9_intra_info(
     Ok(record)
 }
 
+impl Vp9FrameHeader {
+    /// Compare only properties signalled by this header. A redisplay still
+    /// carries a profile, but does not repeat depth or sampling information.
+    pub fn validate_vpcc(&self, record: &VpCodecConfigurationRecord) -> Vp9CodecResult<()> {
+        if self.profile.as_u8() != record.profile.as_u8() {
+            return Err(Vp9CodecError::ConfigurationMismatch {
+                field: "profile",
+                actual: self.profile.as_u8(),
+                expected: record.profile.as_u8(),
+            });
+        }
+        if let Some(info) = self.intra_info() {
+            let color = info.color_config;
+            if color.bit_depth != record.bit_depth {
+                return Err(Vp9CodecError::ConfigurationMismatch {
+                    field: "bitDepth",
+                    actual: color.bit_depth.as_u8(),
+                    expected: record.bit_depth.as_u8(),
+                });
+            }
+            if !color.matches_vpcc_sampling(record.chroma_subsampling) {
+                return Err(Vp9CodecError::ConfigurationMismatch {
+                    field: "chromaSubsampling",
+                    actual: color.vpcc_chroma_subsampling()?.as_u8(),
+                    expected: record.chroma_subsampling.as_u8(),
+                });
+            }
+        }
+        Ok(())
+    }
+}
+
 /// Validate every uncompressed header in a VP9 sample, returning the first
 /// for frame classification. A bad indexed frame retains its position.
 pub fn inspect_vp9_sample(raw: &Bytes) -> Vp9CodecResult<Vp9FrameHeader> {
-    visit_vp9_sample(raw, |_, _| {})
+    visit_vp9_sample(raw, |_, _| {}, |_, _| Ok(()))
 }
 
 /// Visit every proven subframe extent, including those after a damaged
 /// header. The remaining suffix, if present, is the superframe index.
+/// Then run the caller's contextual checks in decoding order. Neither
+/// syntax nor check failures retract already published ranges.
 pub fn visit_vp9_sample(
     raw: &Bytes,
     mut visit: impl FnMut(usize, std::ops::Range<usize>),
+    mut check: impl FnMut(usize, &Vp9FrameHeader) -> Vp9CodecResult<()>,
 ) -> Vp9CodecResult<Vp9FrameHeader> {
     let subframes = split_superframe(raw.clone())?;
     let mut offset = 0;
@@ -65,7 +100,10 @@ pub fn visit_vp9_sample(
     }
     let mut headers = subframes.iter().enumerate().map(|(index, frame)| {
         Vp9Frame::decode_exact(frame.clone())
-            .map(|frame| frame.header)
+            .and_then(|frame| {
+                check(index, &frame.header)?;
+                Ok(frame.header)
+            })
             .map_err(|source| {
                 if frame.len() == raw.len() {
                     source

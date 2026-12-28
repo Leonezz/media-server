@@ -331,26 +331,30 @@ fn recovery_point(b: &mut SeiReader<'_>) -> WireCodecResult<RecoveryPoint> {
     })
 }
 
-pub(crate) fn immediate_recovery<'a>(messages: impl Iterator<Item = &'a [u8]>) -> bool {
+pub(crate) fn immediate_recovery<'a, S: Copy>(
+    messages: impl Iterator<Item = (S, &'a [u8])>,
+) -> Option<S> {
     let mut recovery = None;
-    for ebsp in messages {
+    for (id, ebsp) in messages {
         let result = codec_h26x::visit_sei(ebsp, &mut || false, |b, message| {
             if message.kind != RECOVERY_POINT {
                 return Ok(SeiRemainder::Opaque);
             }
             let point = recovery_point(b)?;
-            if recovery.replace(point).is_some_and(|prev| prev != point) {
+            if recovery
+                .replace((id, point))
+                .is_some_and(|(_, prev)| prev != point)
+            {
                 return Err(WireCodecError::InvalidData(
                     "conflicting AVC recovery points",
                 ));
             }
             Ok(SeiRemainder::Extension)
         });
-        if result.is_err() {
-            return false;
-        }
+        result.ok()?;
     }
-    recovery.is_some_and(|p| p.recovery_frame_cnt == 0 && p.changing_slice_group_idc == 0)
+    let (source, point) = recovery?;
+    (point.recovery_frame_cnt == 0 && point.changing_slice_group_idc == 0).then_some(source)
 }
 
 #[cfg(test)]
@@ -651,7 +655,7 @@ mod tests {
 
     #[test]
     fn immediate_recovery_belongs_to_the_first_picture_and_needs_a_complete_sei() {
-        use crate::nalu::is_random_access;
+        use crate::nalu::{PictureAccess, is_random_access, picture_access};
 
         let nal = |bytes: &'static [u8]| NalUnit::decode_exact(bytes).unwrap();
         // x264 open-gop and intra-refresh respectively, 0 and 14 frames to recovery.
@@ -659,6 +663,21 @@ mod tests {
         let gradual = nal(&[6, 6, 2, 0x1f, 0x10, 0x80]);
         let non_idr = nal(&[0x41, 0x9a, 0x24, 0x6c]);
         let idr = nal(&[0x65, 0x88, 0x84, 0, 0x10]);
+        // Equal declarations still have distinct physical origins. The
+        // final matching recovery point is the one retained by the reader.
+        let repeated = [&immediate, &immediate, &non_idr];
+        assert_eq!(
+            picture_access(
+                repeated
+                    .iter()
+                    .enumerate()
+                    .map(|(id, nal)| { (id, nal.header.nal_unit_type, nal.body.as_ref()) })
+            ),
+            Some(PictureAccess {
+                first_vcl: 2,
+                restart: Some(1)
+            })
+        );
         assert!(is_random_access(&[immediate.clone(), non_idr.clone()]));
         assert!(is_random_access(std::slice::from_ref(&idr)));
         assert!(!is_random_access(&[non_idr.clone(), idr]));

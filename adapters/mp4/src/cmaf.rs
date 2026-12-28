@@ -295,7 +295,7 @@ impl CmafSegmenter {
         if self.mux.initialized() || pending_init.is_some() || self.mux.pending_samples() == 0 {
             return Ok(());
         }
-        let prepared = self.mux.prepare_init()?;
+        let prepared = self.mux.prepare_init(None)?;
         let bytes = prepared.bytes.clone();
         let video = self.mux.video_cfg.as_ref();
         let audio = self.mux.audio_cfg.as_ref();
@@ -329,7 +329,7 @@ impl CmafSegmenter {
     fn flush_part(
         &mut self,
         pending_init: &mut Option<PreparedInit>,
-        boundary: Boundary,
+        boundary: Boundary<'_>,
         events: &mut Vec<CmafEvent>,
     ) -> Mp4AdapterResult<()> {
         let mut fragments = self.mux.flush_with_init(pending_init.as_ref(), boundary)?;

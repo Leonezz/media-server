@@ -242,9 +242,6 @@ impl FlvDemuxState {
             {
                 return Err(FlvAdapterError::AudioConfigMismatch(declared));
             }
-            if index == 0 && self.inband_audio.as_ref().is_none_or(changed) {
-                out.push(MediaFrame::audio_config(timestamp_nano, config.clone())?);
-            }
             // A tag holds at most 256 frames of 1536 samples at >= 8 kHz.
             let offset = elapsed_samples * 1_000_000_000 / rate;
             elapsed_samples += u64::from(samples);
@@ -266,7 +263,21 @@ impl FlvDemuxState {
                 frame_info: info,
                 payload: payload.slice(..payload.len() - rest.len()),
             });
+            // An E-AC-3 tag may carry several rates. Publish only after the
+            // last packet has validated, using the peak for this entire tag.
+            let publish_config = rest.is_empty() && self.inband_audio.as_ref().is_none_or(changed);
+            let config = match (candidate, config) {
+                (Some(AudioConfig::Eac3(peak)), AudioConfig::Eac3(current))
+                    if peak.data_rate_kbps() > current.data_rate_kbps() =>
+                {
+                    AudioConfig::Eac3(peak)
+                }
+                (_, current) => current,
+            };
             if rest.is_empty() {
+                if publish_config {
+                    out.insert(0, MediaFrame::audio_config(timestamp_nano, config.clone())?);
+                }
                 self.audio_format = Some((codec, format));
                 self.inband_audio = Some(config);
                 return Ok(out);

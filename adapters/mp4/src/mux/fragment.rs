@@ -136,15 +136,18 @@ pub(crate) struct FragmentMux {
 }
 
 #[derive(Default)]
-pub(crate) struct Boundary {
+pub(crate) struct Boundary<'a> {
+    /// A validated sample may trigger the very first cut. Its peak must
+    /// already fit the initialization segment produced for that cut.
+    pub(crate) raised_peak: Option<&'a MuxAudioConfig>,
     next_video: Option<u64>,
     next_audio: Option<u64>,
     audio_before: Option<u64>,
     startup_prefix: Option<usize>,
 }
 
-impl Boundary {
-    pub(crate) fn before(pending: &PendingSample) -> Self {
+impl<'a> Boundary<'a> {
+    pub(crate) fn before(pending: &'a PendingSample) -> Self {
         let next = (!pending.sample.gap_before).then_some(pending.sample.dts_ns);
         match pending.track {
             Track::Video { .. } => Self {
@@ -153,6 +156,7 @@ impl Boundary {
             },
             Track::Audio { .. } => Self {
                 next_audio: next,
+                raised_peak: pending.raised_peak.as_deref(),
                 ..Self::default()
             },
         }
@@ -283,7 +287,7 @@ impl FragmentMux {
     /// Audio starting at the next video DTS normally travels with the
     /// next sample. A hard cut must leave enough room for that sample, even
     /// when every buffered packet would otherwise stay on the new side.
-    pub(crate) fn video_cut(&self, next: &PendingSample) -> Boundary {
+    pub(crate) fn video_cut<'a>(&self, next: &'a PendingSample) -> Boundary<'a> {
         let dts = next.sample.dts_ns;
         let available = self.payload_limit.saturating_sub(next.sample.payload.len());
         if self.pending_bytes > available {
@@ -439,7 +443,10 @@ impl FragmentMux {
         Ok((edit, local_dts - common_dts))
     }
 
-    pub(crate) fn prepare_init(&self) -> Mp4AdapterResult<PreparedInit> {
+    pub(crate) fn prepare_init(
+        &self,
+        raised_peak: Option<&MuxAudioConfig>,
+    ) -> Mp4AdapterResult<PreparedInit> {
         let brands: &[FourCC] = match self.kind {
             // No Segment Index is written for these streams, so neither
             // initialization claims the indexed DASH file brand.
@@ -462,7 +469,7 @@ impl FragmentMux {
         }
         let (bytes, video_id, audio_id) = build_fragmented_init_segment(
             self.video_cfg.as_ref(),
-            self.audio_cfg.as_ref(),
+            raised_peak.or(self.audio_cfg.as_ref()),
             brands,
             edits,
             self.cenc.as_ref(),
@@ -485,7 +492,7 @@ impl FragmentMux {
     pub(crate) fn flush_with_init(
         &mut self,
         init: Option<&PreparedInit>,
-        boundary: Boundary,
+        boundary: Boundary<'_>,
     ) -> Mp4AdapterResult<Vec<Fragment>> {
         let Some(first_ns) = self.first_ns() else {
             return Ok(Vec::new());

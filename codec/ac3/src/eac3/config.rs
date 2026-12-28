@@ -180,20 +180,58 @@ pub struct Eac3Config {
 }
 
 impl Eac3Config {
+    /// Annex F.6.2.2 sums the simultaneous substream rates, then takes
+    /// the peak across time. A six-block sample can span several rates.
+    /// Round once to integral kb/s after summing. At 44.1 kHz an encoder
+    /// alternates adjacent word counts even for a constant nominal rate.
+    fn packet_peak(packet: &Eac3Packet) -> Result<u16, Ac3Error> {
+        const MAX_DATA_RATE: u64 = (1 << 13) - 1;
+        let mut peak = 0;
+        let mut first = 0;
+        for group in packet.frames().chunk_by(|_, next| !next.is_primary()) {
+            let bytes: u64 = group.iter().map(|frame| frame.frame_size() as u64).sum();
+            let denominator = u64::from(group[0].samples_per_frame()) * 1000;
+            let rate =
+                (bytes * 8 * u64::from(packet.sample_rate()) + denominator / 2) / denominator;
+            if rate > MAX_DATA_RATE {
+                return Err(Ac3Error::Packet {
+                    frame: first,
+                    field: "data_rate",
+                    actual: rate as u32,
+                    expected: MAX_DATA_RATE as u32,
+                });
+            }
+            peak = peak.max(rate);
+            first += group.len();
+        }
+        Ok(peak as u16)
+    }
+
+    /// Prepare a larger peak for an already validated sample. Never reduce
+    /// a declared maximum or replace service associations and extensions.
+    pub fn raised_peak_for(&self, packet: &Eac3Packet) -> Result<Option<Self>, Ac3Error> {
+        let data_rate = Self::packet_peak(packet)?;
+        Ok((data_rate > self.data_rate).then(|| Self {
+            data_rate,
+            ..self.clone()
+        }))
+    }
+
+    /// A repeated declaration cannot lower an observed peak. All other
+    /// dec3 fields, including out-of-band extensions, must match exactly.
+    pub fn covers_declaration(&self, other: &Self) -> bool {
+        self.data_rate >= other.data_rate
+            && self.streams == other.streams
+            && self.extension_flags == other.extension_flags
+            && self.complexity_index_type_a == other.complexity_index_type_a
+            && self.reserved_bytes == other.reserved_bytes
+    }
+
     /// Derive the service description from a bounded in-band access unit.
     /// Annex F.6.2.7's association with an external main programme cannot
     /// be inferred from BSI. Never replace a container's dec3 with this value.
     pub fn from_packet(packet: &Eac3Packet) -> Result<Self, Ac3Error> {
-        const MAX_DATA_RATE: u32 = (1 << 13) - 1;
-        let rate = packet.bit_rate().div_ceil(1000);
-        if rate > MAX_DATA_RATE {
-            return Err(Ac3Error::Packet {
-                frame: 0,
-                field: "data_rate",
-                actual: rate,
-                expected: MAX_DATA_RATE,
-            });
-        }
+        let data_rate = Self::packet_peak(packet)?;
         let streams = packet
             .services()
             .map(|(_, frame, dependent)| {
@@ -217,7 +255,7 @@ impl Eac3Config {
             .filter_map(|frame| frame.bsi().complexity_index_type_a)
             .max();
         Ok(Self {
-            data_rate: rate as u16,
+            data_rate,
             streams,
             extension_flags: complexity_index_type_a.map(|_| 1),
             complexity_index_type_a,

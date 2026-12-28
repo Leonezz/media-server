@@ -655,6 +655,9 @@ impl Mp4Delivery {
             let Some(record) = mp4.frames.get(&raw.id) else {
                 continue;
             };
+            if record.inspection_only {
+                continue;
+            }
             let packet = *raw.packet_ids.last().ok_or_else(missing)?;
             self.keys
                 .insert((record.init, packet, record.source), raw.id);

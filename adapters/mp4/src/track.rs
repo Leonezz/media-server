@@ -483,10 +483,11 @@ impl MpegAudioDeclaration {
 pub(crate) fn validate_eac3_sample(
     config: &Eac3Config,
     payload: &Bytes,
-) -> Result<(), codec_ac3::Ac3Error> {
+) -> Result<Eac3Packet, codec_ac3::Ac3Error> {
     let packet = Eac3Packet::decode_exact(payload.clone())?;
     packet.validate_crc()?;
-    packet.validate_iso_sample(config)
+    packet.validate_iso_sample(config)?;
+    Ok(packet)
 }
 
 /// Audio profiles enabled on the CMAF delivery paths. Plain fMP4 has a

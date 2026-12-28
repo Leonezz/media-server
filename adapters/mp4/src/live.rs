@@ -203,14 +203,14 @@ impl Fmp4StreamMuxEngine {
 
     fn emit_pending_chunks(
         &mut self,
-        boundary: Boundary,
+        boundary: Boundary<'_>,
         chunks: &mut Vec<Fmp4EmittedChunk>,
     ) -> Mp4AdapterResult<()> {
         if self.pending_samples() == 0 {
             return Ok(());
         }
         let prepared_init = (!self.init_emitted())
-            .then(|| self.mux.prepare_init())
+            .then(|| self.mux.prepare_init(boundary.raised_peak))
             .transpose()?;
         let fragments = self.mux.flush_with_init(prepared_init.as_ref(), boundary)?;
         if let Some(init) = prepared_init {

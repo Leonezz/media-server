@@ -539,6 +539,68 @@ fn interleaved_streams_keep_independent_offsets_without_any_delivery_callbacks()
 }
 
 #[test]
+fn http_eac3_delivery_uses_the_audio_generation_after_video_initialization() {
+    use codec_common::{
+        FrameType,
+        audio::{AudioCodecCommon, AudioConfig, AudioFrameInfo},
+    };
+    use media_core::MediaFrame;
+
+    let payload = Bytes::from_static(include_bytes!("../../../../codec/ac3/tests/mono.eac3"));
+    let config = AudioConfig::from_inband_frame(AudioCodecCommon::EAC3, payload.clone()).unwrap();
+    let format = config.audio_format().unwrap();
+    let mut frames = sample_frames();
+    let mut count = 0;
+    for item in &mut frames {
+        item.frame = match &item.frame {
+            MediaFrame::AudioConfig { .. } => MediaFrame::audio_config(0, config.clone()).unwrap(),
+            MediaFrame::Audio { .. } => {
+                let frame_info = AudioFrameInfo::new(
+                    AudioCodecCommon::EAC3,
+                    FrameType::CodedFrames,
+                    format.sample_rate,
+                    format.sample_format,
+                    format.channels,
+                    count * 32_000_000,
+                );
+                count += 1;
+                MediaFrame::Audio {
+                    frame_info,
+                    payload: payload.clone(),
+                }
+            }
+            _ => continue,
+        };
+    }
+    assert!(count > 1);
+    let bytes = mux_fmp4(frames);
+    for strip in [false, true] {
+        let s = chunked(&bytes, Some(bytes.len() / 2), strip);
+        let audio = s
+            .frames
+            .iter()
+            .filter(|f| f.codec == analyzer_inputs::codecs::EAC3);
+        let mut audio = audio.peekable();
+        let config = audio.peek().unwrap();
+        assert_eq!(config.kind, FrameKind::Config);
+        let id = config.id;
+        assert!(id.0 > 0);
+        let mut delivered = 0;
+        for frame in audio {
+            let record = s.mp4_record(frame.id).unwrap();
+            assert!(record.delivered, "missing delivery for {:?}", frame.id);
+            assert_eq!(record.source.generation, 1);
+            assert_eq!(record.config, Some(id));
+            if frame.kind == FrameKind::Audio {
+                assert_eq!(s.sample_bytes(frame, payload.len()).unwrap(), payload);
+                delivered += 1;
+            }
+        }
+        assert_eq!(delivered, count);
+    }
+}
+
+#[test]
 fn paired_http_links_delivered_samples_while_both_responses_have_partial_boxes() {
     use client_utils::tap::{HttpResponseLane, MemoryTap, TapFrameSource, TapQosEvent};
     use httpfmp4_client::engine::HttpFmp4DemuxEngine;

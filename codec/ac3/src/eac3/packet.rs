@@ -14,8 +14,8 @@ use crate::Ac3Error;
 
 const MAX_GROUP_FRAMES: usize = 8 * (1 + 8);
 
-/// A bounded aggregate may have consecutive access units. Stop at the first
-/// new primary after six blocks, including any synchronous siblings before it.
+/// A bounded aggregate may have consecutive access units. Take whole
+/// synchronous groups up to six blocks without splitting a group.
 /// The ordinary packet decoder instead requires the supplied extent to be one unit.
 #[derive(Clone, Copy, Debug)]
 pub struct Eac3Aggregate;
@@ -205,10 +205,12 @@ impl Eac3Packet {
         c.scope(f.substreams, |c| {
             let mut group = Group::default();
             loop {
-                let (len, primary) = Eac3Frame::window(c);
-                if aggregate.is_some() && packet.blocks == Self::ISO_BLOCKS && primary {
+                let remaining = aggregate
+                    .filter(|_| packet.blocks != 0)
+                    .map(|_| Self::ISO_BLOCKS - packet.blocks);
+                let Some((len, primary)) = Eac3Frame::window(c, remaining) else {
                     break;
-                }
+                };
                 let index = packet.frames.len();
                 c.scope_indexed(f.frame, index as u32, |c| {
                     let frame = c.sub_bytes(f.syncframe, len, |sub| read(sub, primary))?;

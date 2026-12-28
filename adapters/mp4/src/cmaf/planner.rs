@@ -121,7 +121,7 @@ impl CmafSegmenter {
 
     /// Audio can cross a video cut only while the incoming picture advances
     /// the published frontier. A forced cut during catch-up must release it.
-    pub(super) fn cut_boundary(&self, next: &PendingSample) -> Boundary {
+    pub(super) fn cut_boundary<'a>(&self, next: &'a PendingSample) -> Boundary<'a> {
         if matches!(next.track, Track::Video { .. }) && !self.catching_up(next) {
             self.mux.video_cut(next)
         } else {

@@ -1264,6 +1264,17 @@ fn test_enhanced_flv_vp9_sequence_header_and_coded_frame_wire_roundtrip() {
     assert!(wire_frames(&mut state, &cfg_frame).is_empty());
 
     let raw_vp9_kf = Bytes::from(kf_hdr.encode_prefix_with_tail(&[0x33, 0x44]).unwrap());
+    // The second indexed header advertises profile 1, unlike SequenceStart.
+    // A rejected sample must not consume the pending keyframe configuration.
+    let mixed =
+        codec_vp9::superframe::pack_superframe(&[raw_vp9_kf.clone(), Bytes::from_static(&[0xa8])])
+            .unwrap();
+    let body = Bytes::from([&b"\x91vp09"[..], &mixed].concat());
+    let error = state.demux_body(FLVTagType::Video, 20, body).unwrap_err();
+    assert_eq!(
+        error.diagnostic().unwrap().code(),
+        "vp9.configuration_mismatch"
+    );
     let vid_frame = MediaFrame::Video {
         frame_info: VideoFrameInfo::new(
             VideoCodecCommon::VP9,
@@ -1802,6 +1813,36 @@ fn mp3_8khz_wire_id_cannot_bypass_mp3_validation() {
                 AudioCodecCommon::MP38KHZ
             ))
         ));
+    }
+}
+
+#[test]
+fn eac3_vbr_tag_advertises_its_peak_once_in_either_order() {
+    let raw = include_bytes!("../../../codec/ac3/tests/mono.eac3");
+    // Same mono service with 2048 additional fill bytes, 576 kb/s.
+    let mut large = raw[..raw.len() - 2].to_vec();
+    large[2..4].copy_from_slice(&0x047f_u16.to_be_bytes());
+    large.resize(large.len() + 2048, 0);
+    large.extend_from_slice(&0xfa0f_u16.to_be_bytes());
+    for (a, b) in [
+        (raw.as_slice(), large.as_slice()),
+        (large.as_slice(), raw.as_slice()),
+    ] {
+        let mut state = FlvDemuxState::default();
+        let body = Bytes::from([b"\x91ec-3".as_slice(), a, b].concat());
+        let frames = state
+            .demux_body(FLVTagType::Audio, 0, body.clone())
+            .unwrap();
+        assert!(matches!(frames.as_slice(), [
+            MediaFrame::AudioConfig { config, .. },
+            MediaFrame::Audio { payload: first, .. },
+            MediaFrame::Audio { payload: second, .. },
+        ] if matches!(config.as_ref(), AudioConfig::Eac3(c) if c.data_rate_kbps() == 576)
+            && first.as_ref() == a && second.as_ref() == b));
+        assert_eq!(
+            state.demux_body(FLVTagType::Audio, 64, body).unwrap().len(),
+            2
+        );
     }
 }
 

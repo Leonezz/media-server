@@ -328,7 +328,7 @@ impl SelectedTrack {
                         codec_ac3::Eac3Packet::ISO_SAMPLE_TICKS,
                     )));
                 }
-                return crate::track::validate_eac3_sample(cfg, raw).ctx(
+                return crate::track::validate_eac3_sample(cfg, raw).map(drop).ctx(
                     Mp4AdapterError::DecodeAudioSample,
                     |error| {
                         frame!(

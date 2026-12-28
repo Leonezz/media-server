@@ -409,6 +409,11 @@ fn inventory_uses_audio_object_evidence_and_demuxes_only_supported_descriptions(
     assert_eq!(inventory.demux_config().audio_track_id, Some(7));
     inventory.is_fragmented = false;
     inventory.tracks[6].sample_count = 0;
+    let empty = inventory.demux_config();
+    assert!(!empty.include_audio && !empty.include_video);
+    assert_eq!(empty.audio_track_id, None);
+    assert_eq!(empty.video_track_id, None);
+    inventory.is_fragmented = true;
     let config = inventory.demux_config();
     assert_eq!(config.audio_track_id, Some(7));
     assert!(config.include_audio && !config.include_video);

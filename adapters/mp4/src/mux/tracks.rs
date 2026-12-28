@@ -56,6 +56,7 @@ pub(crate) enum Input {
 /// closing any fragment that precedes this sample.
 pub(crate) struct PendingSample {
     clock: TrackClock,
+    pub(super) raised_peak: Option<Box<super::MuxAudioConfig>>,
     pub(crate) track: Track,
     pub(crate) sample: BufferedSample,
 }
@@ -232,14 +233,15 @@ impl FragmentMux {
             }
             MediaFrame::AudioConfig { config, .. } if audio => {
                 let next = build_mux_audio_config(config)?;
-                if self
-                    .audio_cfg
-                    .as_ref()
-                    .is_some_and(|cfg| cfg.entry == next.entry && cfg.timescale == next.timescale)
-                {
-                    return Ok(Input::Ignored);
+                if let Some(current) = &self.audio_cfg {
+                    if current.covers(&next) {
+                        return Ok(Input::Ignored);
+                    }
+                    if !self.audio.samples.is_empty() && !next.covers(current) {
+                        return Err(Mp4AdapterError::AudioConfigurationChanged);
+                    }
                 }
-                if self.initialized() || !self.audio.samples.is_empty() {
+                if self.initialized() {
                     return Err(Mp4AdapterError::AudioConfigurationChanged);
                 }
                 self.audio_cfg = Some(next);
@@ -280,6 +282,7 @@ impl FragmentMux {
                 let (cadence, gap) = self.video_cadence.after(dts_ns);
                 Ok(Input::Sample(PendingSample {
                     clock,
+                    raised_peak: None,
                     track: Track::Video { cadence },
                     sample: BufferedSample {
                         ingested_at: frame_info.ingested_at,
@@ -301,6 +304,11 @@ impl FragmentMux {
                 };
                 require_codec(cfg.codec, frame_info.codec_id)?;
                 let packet = cfg.validate_sample(payload)?;
+                if packet.raised_peak.is_some() && self.initialized() {
+                    // The dec3 maximum in a published init cannot be
+                    // increased in place. Reject before touching either track.
+                    return Err(Mp4AdapterError::AudioConfigurationChanged);
+                }
                 let raw_ts = frame_info.timestamp_nano;
                 let clock = self.audio.clock.unwrap_or_else(|| {
                     let video_end = self.base_ns.map(|base| {
@@ -328,6 +336,7 @@ impl FragmentMux {
                     .is_some_and(|tail| dts_ns.saturating_sub(tail.end_ns) >= tail.step_ns);
                 Ok(Input::Sample(PendingSample {
                     clock,
+                    raised_peak: packet.raised_peak,
                     track: Track::Audio {
                         step_ns,
                         edit: cfg.audio_edit(frame_info)?,
@@ -365,6 +374,9 @@ impl FragmentMux {
                 self.video.samples.push(pending.sample);
             }
             Track::Audio { step_ns, edit } => {
+                if let Some(next) = pending.raised_peak {
+                    self.audio_cfg = Some(*next);
+                }
                 // A source edit belongs to the recording. An open
                 // live publication may loop or replace that source.
                 if matches!(self.selection, TrackSelection::Configured { .. })

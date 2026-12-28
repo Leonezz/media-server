@@ -308,6 +308,26 @@ mod tests {
                                     info.color_config.matches_vpcc_sampling(sampling),
                                     expected
                                 );
+                                if let Ok(mut declaration) = record.as_ref().copied() {
+                                    declaration.chroma_subsampling = sampling;
+                                    assert_eq!(
+                                        header.validate_vpcc(&declaration).is_ok(),
+                                        expected
+                                    );
+                                }
+                            }
+                            if let Ok(mut declaration) = record
+                                && bit_depth == Bit10
+                            {
+                                declaration.bit_depth = Bit12;
+                                assert!(matches!(
+                                    header.validate_vpcc(&declaration),
+                                    Err(Vp9CodecError::ConfigurationMismatch {
+                                        field: "bitDepth",
+                                        actual: 10,
+                                        expected: 12,
+                                    })
+                                ));
                             }
                         }
                     }
@@ -464,11 +484,37 @@ mod tests {
 
     #[test]
     fn sample_validation_matches_inspection_for_late_and_indexed_errors() {
-        use crate::config::inspect_vp9_sample;
+        use crate::config::{inspect_vp9_sample, visit_vp9_sample};
         use wire_codec::NodeStatus;
-        let late = Bytes::from_static(&[0x8b, 0, 0xc1, 1, 1, 0xc1]);
+        let late = Bytes::from_static(&[0x8b, 0, 0xa8, 0xc2, 1, 1, 1, 0xc2]);
         let report = Vp9Superframe::inspect_sample(late.clone());
+        let mut ranges = Vec::new();
+        let visited = visit_vp9_sample(
+            &late,
+            |index, range| ranges.push((index, range)),
+            |_, _| Ok(()),
+        );
+        assert_eq!(ranges, [(0, 0..1), (1, 1..2), (2, 2..3)]);
+        assert_eq!(
+            report
+                .tree
+                .find_by_path("frames[2].vp9_frame.header_bits.profile_low_bit")
+                .unwrap()
+                .span
+                .byte_range(),
+            2..3
+        );
+        assert_eq!(
+            report
+                .tree
+                .find_by_path("superframe_index")
+                .unwrap()
+                .span
+                .byte_range(),
+            3..8
+        );
         for error in [
+            visited.unwrap_err(),
             report.parsed.unwrap_err(),
             inspect_vp9_sample(&late).unwrap_err(),
         ] {

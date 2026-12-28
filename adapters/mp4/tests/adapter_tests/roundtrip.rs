@@ -108,6 +108,40 @@ fn flat_empty_track_is_reported_and_cannot_shadow_a_populated_alternate() {
 }
 
 #[test]
+fn flat_inventory_playback_omits_only_the_empty_kind() {
+    use mp4_adapter::demux::Mp4File;
+
+    for empty in [0, 1] {
+        let data = edit_fast_start(flat_movie(false, false), |movie| {
+            let track = &mut movie.tracks[empty];
+            track.tkhd.duration = 0;
+            track.mdia.mdhd.duration = 0;
+            track.edts = None;
+            let stbl = &mut track.mdia.minf.stbl;
+            *stbl = empty_stbl(stbl.stsd.entries[0].clone());
+        });
+        let mut file = Mp4File::scan(Cursor::new(&data)).unwrap();
+        let inventory = file.inventory_tracks().unwrap().remove(0);
+        assert_eq!(inventory.tracks.len(), 2);
+        assert_eq!(inventory.tracks[empty].sample_count, 0);
+        let config = inventory.demux_config();
+        assert_eq!(config.video_track_id, (empty == 1).then_some(1));
+        assert_eq!(config.audio_track_id, (empty == 0).then_some(2));
+        assert_eq!(config.include_video, empty == 1);
+        assert_eq!(config.include_audio, empty == 0);
+        let mut demux = file.demux(config).unwrap();
+        let mut count = 0;
+        while let Some(frame) = demux.next_frame().unwrap() {
+            if !frame.is_metadata() && !frame.is_sequence_header() {
+                assert_eq!(frame.is_audio(), empty == 0);
+                count += 1;
+            }
+        }
+        assert!(count > 0);
+    }
+}
+
+#[test]
 fn all_empty_flat_movie_is_not_a_fragment_initialization_on_stdin() {
     use mp4_adapter::errors::Mp4AdapterError;
 

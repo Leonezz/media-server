@@ -245,7 +245,7 @@ impl Mp4MoovTrackInventory {
         })
     }
 
-    /// Prefer populated tracks for flat files. Fragmented initializations may
+    /// Only populated tracks can play in flat files. Fragmented initializations may
     /// have no sample counts yet. Preserve file order within each enabled group.
     /// An absent candidate must disable the kind to prevent automatic selection of an
     /// incompatible description by the playback demuxer.
@@ -253,13 +253,12 @@ impl Mp4MoovTrackInventory {
         let select = |kind| {
             self.tracks
                 .iter()
-                .filter(|track| track.kind == kind && track.capabilities.demux_supported)
-                .min_by_key(|track| {
-                    (
-                        !self.is_fragmented && track.sample_count == 0,
-                        !track.flags.enabled,
-                    )
+                .filter(|track| {
+                    track.kind == kind
+                        && track.capabilities.demux_supported
+                        && (self.is_fragmented || track.sample_count != 0)
                 })
+                .min_by_key(|track| !track.flags.enabled)
                 .map(|track| track.track_id)
         };
         let video_track_id = select(Mp4TrackKind::Video);

@@ -411,38 +411,42 @@ impl<W: Write + Seek> Mp4Muxer<W> {
         let packet = acfg.validate_sample(payload)?;
         let edit = acfg.audio_edit(info)?;
         let intrinsic_ticks = acfg.sample_ticks(info, packet.ticks);
+        let size = u32::try_from(payload.len()).map_err(|_| {
+            Mp4AdapterError::InvalidSampleTable("audio sample exceeds 4 GiB".to_owned())
+        })?;
+        let track_start_ns = self.audio_first_dts_ns.unwrap_or(info.timestamp_nano);
+        let rel_dts_ns = info.timestamp_nano.saturating_sub(track_start_ns);
+        let dts_ticks = rescale_ns_to_ticks(rel_dts_ns, timescale).max(self.audio_last_dts_ticks);
+        let pts_ticks = i64::try_from(dts_ticks).map_err(|_| {
+            Mp4AdapterError::InvalidSampleTable(
+                "audio sample timestamp exceeds i64 ticks".to_owned(),
+            )
+        })?;
         self.ensure_file_header()?;
+        let file_offset = self.bytes_written;
+        self.writer.write_all(payload)?;
+        // The file's moov is still private. Update this description only
+        // after its sample has actually reached mdat.
+        if let Some(next) = packet.raised_peak {
+            let active = self.audio_active_desc_index.get() as usize - 1;
+            self.audio_entries[active] = next.entry.clone();
+            self.audio_cfg = Some(*next);
+        }
         if self.audio_samples.is_empty() {
             self.audio_presentation = edit;
         } else if edit.is_some() {
             // A concatenation is no longer the original finite sequence.
             self.audio_presentation = None;
         }
-        let track_start_ns = *self.audio_first_dts_ns.get_or_insert(info.timestamp_nano);
-        let rel_dts_ns = info.timestamp_nano.saturating_sub(track_start_ns);
-
-        let mut dts_ticks = rescale_ns_to_ticks(rel_dts_ns, timescale);
-        if dts_ticks < self.audio_last_dts_ticks {
-            dts_ticks = self.audio_last_dts_ticks;
-        }
+        self.audio_first_dts_ns = Some(track_start_ns);
         self.audio_last_dts_ticks = dts_ticks;
-
-        let size = u32::try_from(payload.len()).map_err(|_| {
-            Mp4AdapterError::InvalidSampleTable("audio sample exceeds 4 GiB".to_owned())
-        })?;
-        let file_offset = self.bytes_written;
-        self.writer.write_all(payload)?;
         self.mdat_payload_bytes += u64::from(size);
         self.bytes_written += u64::from(size);
         self.audio_samples.push(StdSampleRecord {
             file_offset,
             size,
             dts_ticks,
-            pts_ticks: i64::try_from(dts_ticks).map_err(|_| {
-                Mp4AdapterError::InvalidSampleTable(
-                    "audio sample timestamp exceeds i64 ticks".to_owned(),
-                )
-            })?,
+            pts_ticks,
             is_sync: packet.is_sync,
             intrinsic_duration_ticks: Some(intrinsic_ticks),
             sample_description_index: self.audio_active_desc_index,
@@ -612,6 +616,9 @@ impl<W: Write + Seek> Mp4Muxer<W> {
                 } else {
                     if let Some(existing) = &self.audio_cfg {
                         require_codec(existing.codec, acfg.codec)?;
+                        if existing.codec == AudioCodecCommon::EAC3 && existing.covers(&acfg) {
+                            return Ok(());
+                        }
                         if existing.timescale != acfg.timescale {
                             return Err(Mp4AdapterError::UnsupportedCodec(format!(
                                 "incompatible mid-stream audio timescale change ({} -> {})",

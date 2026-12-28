@@ -65,6 +65,57 @@ fn packets_index_synchronous_services_and_match_the_configuration() {
 }
 
 #[test]
+fn aggregate_stops_before_the_next_group_would_exceed_six_blocks() {
+    let short = [unit(0, 0, 2), unit(1, 0, 2)].concat();
+    let long = [unit(0, 0, 3), unit(1, 0, 3)].concat();
+    for (first, next, blocks) in [(&short, &long, 3), (&long, &short, 6)] {
+        let input = Bytes::from([first.as_slice(), next].concat());
+        let (packet, tail) = Eac3Packet::decode_with_prefix(input.clone(), Eac3Aggregate).unwrap();
+        let (report, suffix) = Eac3Packet::inspect_prefix_with(input.clone(), Eac3Aggregate);
+        assert_eq!(report.parsed.unwrap(), packet);
+        assert_eq!(packet.blocks(), blocks);
+        assert_eq!(packet.frames().len(), 2);
+        assert_eq!(tail, next.as_slice());
+        assert_eq!(suffix, tail);
+        assert_eq!(tail.as_ptr(), input[first.len()..].as_ptr());
+        coverage(&report.tree, first.len());
+        assert!(Eac3Packet::decode_exact(input).is_err());
+    }
+}
+
+#[test]
+fn dec3_peak_tracks_synchronous_groups_instead_of_averaging_the_packet() {
+    // Same-sized groups span one, two and three blocks at 48 kHz.
+    // The first has an independent and a dependent stream at 96 kb/s each.
+    let input = (0..3)
+        .flat_map(|code| [unit(0, 0, code), unit(1, 0, code)])
+        .flatten()
+        .collect::<Vec<_>>();
+    let packet = Eac3Packet::decode_exact(input.as_slice()).unwrap();
+    assert_eq!(packet.bit_rate(), 96_000);
+    let cfg = Eac3Config::from_packet(&packet).unwrap();
+    assert_eq!(cfg.data_rate_kbps(), 192);
+    packet.validate_iso_sample(&cfg).unwrap();
+}
+
+#[test]
+fn fractional_word_padding_at_44100_hz_keeps_the_nominal_dec3_rate() {
+    // FFmpeg's 64 kb/s, 44.1 kHz stream alternates 139 and 140 words
+    // per six blocks. Its dec3 advertises 64 throughout.
+    for words in [139_u16, 140] {
+        let mut raw = ENHANCED[..ENHANCED.len() - 2].to_vec();
+        raw[2..4].copy_from_slice(&(words - 1).to_be_bytes());
+        raw[4] = 0x72; // fscod=1, six blocks, mono, no LFE
+        raw.resize(usize::from(words) * 2 - 2, 0);
+        raw.extend_from_slice(&wire_codec::crc::crc16_8005(0, &raw[2..]).to_be_bytes());
+        let packet = Eac3Packet::decode_exact(raw.as_slice()).unwrap();
+        packet.validate_crc().unwrap();
+        let cfg = Eac3Config::from_packet(&packet).unwrap();
+        assert_eq!(cfg.data_rate_kbps(), 64);
+    }
+}
+
+#[test]
 fn aggregate_boundary_includes_all_synchronous_substreams_and_preserves_the_next_primary() {
     let group = [unit(0, 0, 2), unit(1, 0, 2), unit(0, 1, 2)].concat();
     let input = Bytes::from(group.repeat(3));

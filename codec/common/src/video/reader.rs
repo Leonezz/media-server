@@ -8,7 +8,11 @@ use codec_vp8::{
     frame::{Vp8Frame, Vp8FrameHeader},
     vpcc::{VpCodec, VpCodecConfigurationRecord},
 };
-use codec_vp9::{config::inspect_vp9_sample, header::Vp9FrameHeader};
+use codec_vp9::{
+    config::{visit_vp9_sample, vpcc_from_vp9_intra_info},
+    errors::Vp9CodecResult,
+    header::{Vp9FrameHeader, Vp9FrameHeaderKind},
+};
 use wire_codec::{
     ByteReader, NaluPackaging, WireDecode,
     nalu::{
@@ -108,30 +112,30 @@ impl VpTrack {
                 (VideoFrameUnit::Vp8 { frame: bytes }, picture)
             }
             VpCodec::Vp9 => {
-                let header = vp9_header(&bytes)?;
-                if let Some(record) = declared
-                    && (record.profile != header.profile.into()
-                        || header.intra_info().is_some_and(|info| {
-                            info.color_config.bit_depth != record.bit_depth
-                                || !info
-                                    .color_config
-                                    .matches_vpcc_sampling(record.chroma_subsampling)
-                        }))
-                {
-                    return Err(CodecCommonError::InvalidParameterSets(
-                        "VP9 header conflicts with vpcC",
-                    ));
-                }
-                let picture =
-                    if let Some(info) = header.intra_info().filter(|_| header.is_keyframe()) {
+                // A leading keyframe can replace an in-band configuration.
+                // Keep it provisional until every indexed header agrees.
+                let mut effective = match self.source {
+                    VpSource::Declared { record, .. } => Some(record),
+                    VpSource::InBand(previous) => previous.map(|(record, _)| record),
+                };
+                let mut picture = None;
+                vp9_headers(&bytes, |index, header| {
+                    if index == 0
+                        && let Vp9FrameHeaderKind::KeyFrame { info, .. } = &header.kind
+                    {
                         let record = match declared {
                             Some(record) => record,
-                            None => Vp9VideoConfig::from_intra_info(header.profile, info)?.vpcc,
+                            None => vpcc_from_vp9_intra_info(header.profile, info, None)?,
                         };
-                        Some((record, (info.render_width.get(), info.render_height.get())))
-                    } else {
-                        None
-                    };
+                        effective = Some(record);
+                        picture =
+                            Some((record, (info.render_width.get(), info.render_height.get())));
+                    }
+                    if let Some(record) = &effective {
+                        header.validate_vpcc(record)?;
+                    }
+                    Ok(())
+                })?;
                 (VideoFrameUnit::Vp9 { frame: bytes }, picture)
             }
         };
@@ -174,11 +178,15 @@ fn vp8_header(bytes: &Bytes) -> CodecCommonResult<Vp8FrameHeader> {
         .header)
 }
 
-fn vp9_header(bytes: &Bytes) -> CodecCommonResult<Vp9FrameHeader> {
-    inspect_vp9_sample(bytes).ctx(CodecCommonError::Vp9Codec, |e| {
+fn vp9_headers(
+    bytes: &Bytes,
+    check: impl FnMut(usize, &Vp9FrameHeader) -> Vp9CodecResult<()>,
+) -> CodecCommonResult<()> {
+    visit_vp9_sample(bytes, |_, _| {}, check).ctx(CodecCommonError::Vp9Codec, |e| {
         frame!("codec.decode_sample", codec = "VP9", bytes = bytes.len())
             .with_reason(e.diagnostic())
-    })
+    })?;
+    Ok(())
 }
 
 /// Candidates for unlabelled Annex B video. A start code alone is shared
@@ -435,7 +443,7 @@ pub fn parse_nal_units_zero_copy(
             Ok(VideoFrameUnit::Vp8 { frame: bytes })
         }
         VideoCodecCommon::VP9 => {
-            vp9_header(&bytes)?;
+            vp9_headers(&bytes, |_, _| Ok(()))?;
             Ok(VideoFrameUnit::Vp9 { frame: bytes })
         }
         VideoCodecCommon::AV1 => {
@@ -472,6 +480,85 @@ mod tests {
 
     use super::*;
     use wire_codec::WireEncode;
+
+    #[test]
+    fn vp9_track_checks_every_indexed_header_without_restricting_raw_syntax() {
+        use codec_vp9::{config::inspect_vp9_sample, superframe::Vp9Superframe};
+        use yams_diagnostics::DiagnosticReport;
+
+        // Two show_existing_frame headers, profiles 0 then 1. Both are
+        // individually legal and the index describes both extents.
+        let raw = Bytes::from_static(&[0x88, 0xa8, 0xc1, 1, 1, 0xc1]);
+        assert!(inspect_vp9_sample(&raw).is_ok());
+        let report = Vp9Superframe::inspect_sample(raw.clone());
+        assert!(report.parsed.is_ok());
+        assert_eq!(
+            report
+                .tree
+                .find_by_path("frames[1].vp9_frame.header_bits.profile_low_bit")
+                .unwrap()
+                .span
+                .byte_range(),
+            1..2
+        );
+        let mut track = VpTrack::from_config(&VideoConfig::Vp9(Vp9VideoConfig::default())).unwrap();
+        let Err(error) = track.decode(raw) else {
+            panic!("second profile conflicts with vpcC")
+        };
+        let report = DiagnosticReport::capture(&error);
+        assert_eq!(report.code(), "vp9.configuration_mismatch");
+        assert!(report.to_string().contains("frame_index=1"), "{report}");
+        assert!(!track.ready());
+    }
+
+    #[test]
+    fn vp9_in_band_switches_only_after_the_whole_keyframe_sample_validates() {
+        use codec_vp9::{
+            header::{Vp9FrameHeaderKind, Vp9Profile},
+            superframe::pack_superframe,
+        };
+        // libvpx 64x48 profile 0 keyframe prefix.
+        let first =
+            Bytes::from_static(&[0x82, 0x49, 0x83, 0x42, 0, 3, 0xf0, 2, 0xf6, 6, 0x38, 0x24]);
+        let mut header = Vp9FrameHeader::inspect(&first).unwrap();
+        header.profile = Vp9Profile::Profile1;
+        let Vp9FrameHeaderKind::KeyFrame { info, .. } = &mut header.kind else {
+            unreachable!()
+        };
+        info.color_config.subsampling_x = false;
+        info.color_config.subsampling_y = false;
+        let second = Bytes::from(header.encode_prefix_with_tail(&[0]).unwrap());
+        let p0 = Bytes::from_static(&[0x88]);
+        let p1 = Bytes::from_static(&[0xa8]);
+        let mut track = VpTrack::in_band(VpCodec::Vp9);
+        assert!(matches!(
+            track.decode(first.clone()).unwrap(),
+            VpSample::Frame {
+                config: Some(_),
+                ..
+            }
+        ));
+        assert!(track.decode(p1.clone()).is_err());
+        let mixed = pack_superframe(&[second.clone(), p0.clone()]).unwrap();
+        assert!(track.decode(mixed).is_err());
+        assert!(matches!(
+            track.decode(first).unwrap(),
+            VpSample::Frame { config: None, .. }
+        ));
+        let switched = pack_superframe(&[second, p1.clone()]).unwrap();
+        assert!(matches!(track.decode(switched).unwrap(), VpSample::Frame {
+            keyframe: true, config: Some(VideoConfig::Vp9(cfg)), ..
+        } if cfg.vpcc.profile.as_u8() == 1));
+        assert!(track.decode(p0).is_err());
+        assert!(matches!(
+            track.decode(p1).unwrap(),
+            VpSample::Frame {
+                config: None,
+                keyframe: false,
+                ..
+            }
+        ));
+    }
 
     #[test]
     fn continuation_checks_the_entire_visible_window_but_not_a_cut_header() {

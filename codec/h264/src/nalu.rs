@@ -33,22 +33,42 @@ impl NalUnit {
 /// A restart requires a picture. An open GOP can start with an immediate
 /// recovery point (H.264 Annex D), but a gradual refresh needs preroll.
 pub fn is_random_access(nal_units: &[NalUnit]) -> bool {
-    let Some(index) = nal_units
-        .iter()
-        .position(|nal| nal.header.nal_unit_type.is_vcl())
-    else {
-        return false;
-    };
-    match nal_units[index].header.nal_unit_type {
-        NALUType::IDRSlice => true,
+    picture_access(
+        nal_units
+            .iter()
+            .map(|nal| ((), nal.header.nal_unit_type, nal.body.as_ref())),
+    )
+    .is_some_and(|picture| picture.restart.is_some())
+}
+
+/// The first VCL selects the picture. A restart is justified either by
+/// that IDR itself or by a verified recovery point in a preceding SEI.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct PictureAccess<S> {
+    pub first_vcl: S,
+    pub restart: Option<S>,
+}
+
+/// Each tuple carries the caller's NAL identity, type and headerless EBSP.
+/// A borrowed iterator allows indexed samples to retain their physical
+/// identities without rebuilding a second vector of NAL units.
+pub fn picture_access<'a, S: Copy>(
+    units: impl Iterator<Item = (S, NALUType, &'a [u8])> + Clone,
+) -> Option<PictureAccess<S>> {
+    let (index, (first_vcl, kind, _)) = units
+        .clone()
+        .enumerate()
+        .find(|(_, (_, kind, _))| kind.is_vcl())?;
+    let restart = match kind {
+        NALUType::IDRSlice => Some(first_vcl),
         NALUType::NonIDRSlice => crate::sei::immediate_recovery(
-            nal_units[..index]
-                .iter()
-                .filter(|nal| nal.header.nal_unit_type == NALUType::SEI)
-                .map(|nal| nal.body.as_ref()),
+            units
+                .take(index)
+                .filter_map(|(id, kind, body)| (kind == NALUType::SEI).then_some((id, body))),
         ),
-        _ => false,
-    }
+        _ => None,
+    };
+    Some(PictureAccess { first_vcl, restart })
 }
 
 impl fmt::Debug for NalUnit {

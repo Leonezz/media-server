@@ -147,14 +147,28 @@ pub(crate) struct MuxAudioConfig {
 struct ValidatedAudioSample {
     ticks: u32,
     is_sync: bool,
+    /// Prepared only on a rising E-AC-3 peak. Commit with the sample,
+    /// never from a failed validation or a rejected pending frame.
+    raised_peak: Option<Box<MuxAudioConfig>>,
 }
 
 impl MuxAudioConfig {
+    fn covers(&self, next: &Self) -> bool {
+        self.timescale == next.timescale
+            && match (self.config.as_ref(), next.config.as_ref()) {
+                (AudioConfig::Eac3(current), AudioConfig::Eac3(other)) => {
+                    current.covers_declaration(other)
+                }
+                _ => self.entry == next.entry,
+            }
+    }
+
     /// Derive duration and sync flags from the same validated access unit.
     fn validate_sample(&self, payload: &Bytes) -> Mp4AdapterResult<ValidatedAudioSample> {
         let mut sample = ValidatedAudioSample {
             ticks: self.default_sample_ticks,
             is_sync: true,
+            raised_peak: None,
         };
         let mismatch = || Mp4AdapterError::AudioConfigMismatch {
             codec: self.codec.get_codec_name(),
@@ -176,7 +190,13 @@ impl MuxAudioConfig {
                     return Err(mismatch());
                 }
             }
-            AudioConfig::Eac3(cfg) => crate::track::validate_eac3_sample(cfg, payload)?,
+            AudioConfig::Eac3(cfg) => {
+                let packet = crate::track::validate_eac3_sample(cfg, payload)?;
+                if let Some(next) = cfg.raised_peak_for(&packet)? {
+                    sample.raised_peak =
+                        Some(Box::new(build_mux_audio_config(&AudioConfig::Eac3(next))?));
+                }
+            }
             _ => {
                 if let Some(streams) = self.opus_streams {
                     sample.ticks = OpusAccessUnit::samples_48k(payload, streams)?;
@@ -324,12 +344,12 @@ impl<W: Write> Fmp4Muxer<W> {
         self
     }
 
-    fn flush_fragment(&mut self, boundary: Boundary) -> Mp4AdapterResult<()> {
+    fn flush_fragment(&mut self, boundary: Boundary<'_>) -> Mp4AdapterResult<()> {
         if self.mux.pending_samples() == 0 {
             return Ok(());
         }
         let prepared_init = (!self.mux.initialized())
-            .then(|| self.mux.prepare_init())
+            .then(|| self.mux.prepare_init(boundary.raised_peak))
             .transpose()?;
         let fragments = self.mux.flush_with_init(prepared_init.as_ref(), boundary)?;
         if let Some(init) = prepared_init {
