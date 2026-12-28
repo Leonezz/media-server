@@ -142,6 +142,9 @@ pub enum Restart {
     Unknown,
     Damaged,
     MissingConfiguration,
+    /// The selected substream retains no picture header from this sample.
+    /// Its physical sync/delta flag cannot establish or consume a reference.
+    Filtered,
     Dependent,
     Candidate,
 }

@@ -637,19 +637,19 @@ impl StreamDoctor {
                         threshold_ms: None,
                     });
                 } else if track_kind == TrackKind::Video && !invalid_header {
-                    match frame.kind {
-                        FrameKind::Config => {
+                    // A physical sync sample may contain no picture in the
+                    // selected layers, or only a dependent picture. Prefer
+                    // the producer's classification when one is available.
+                    match (restart, frame.kind) {
+                        (Some(Restart::Filtered), _) => {}
+                        (_, FrameKind::Config) => {
                             state.seen_anchor = true;
                         }
-                        FrameKind::VideoDelta if restart == Some(Restart::Candidate) => {
-                            state.seen_anchor = true;
-                            state.broken_gop = false;
-                        }
-                        FrameKind::VideoKey => {
+                        (Some(Restart::Candidate), _) | (None, FrameKind::VideoKey) => {
                             state.seen_anchor = true;
                             state.broken_gop = frame.is_corrupted;
                         }
-                        FrameKind::VideoDelta => {
+                        (Some(Restart::Dependent), _) | (None, FrameKind::VideoDelta) => {
                             if !state.seen_anchor {
                                 state.broken_gop = true;
                                 frame.is_error_propagated = true;

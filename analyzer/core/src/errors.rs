@@ -86,6 +86,12 @@ pub enum AnalyzerError {
     #[error("no NAL units found in {bytes} bytes of Annex-B input")]
     MissingNalUnits { bytes: usize },
 
+    #[context]
+    #[error("cannot apply the video selection")]
+    VideoSelection,
+    #[error("no validated video configuration for the selected codec on track #{track}")]
+    MissingVideoConfiguration { track: u32 },
+
     #[error("invalid byte or frame range: {0}")]
     InvalidRange(String),
     #[error(
@@ -161,6 +167,10 @@ impl Diagnostic for AnalyzerError {
                 reason!("flv.header_offset", offset = *offset, bytes = *bytes)
             }
             Self::MissingNalUnits { bytes } => reason!("annexb.missing_units", bytes = *bytes),
+            Self::VideoSelection(source) => source.diagnostic_or("analyzer.video_selection"),
+            Self::MissingVideoConfiguration { track } => {
+                reason!("analyzer.video_configuration_missing", track = *track)
+            }
             Self::InvalidRange(_) => reason!("analyzer.invalid_range"),
             Self::AmbiguousTracks { first, second } => reason!(
                 "analyzer.ambiguous_mp4_tracks",

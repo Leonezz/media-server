@@ -541,3 +541,35 @@ fn split_fields_require_native_weaving_and_have_no_second_display() {
         assert_eq!((pairs, continuations), (expected, expected));
     }
 }
+
+#[test]
+fn an_explicit_av1_selection_cannot_submit_unfiltered_samples() {
+    // Supply the sequence through av1C only. The device path otherwise
+    // accepts this intact single-picture record.
+    let ivf = include_bytes!("../../decode/tests/av1.ivf");
+    let len = u32::from_le_bytes(ivf[32..36].try_into().unwrap()) as usize;
+    let key = &ivf[44..44 + len];
+    assert_eq!(&key[..4], &[0x12, 0, 0x0a, 10]);
+    let init = [&[0x81, 0, 0x0c, 0][..], &key[2..14]].concat();
+    let mut entry = b"\xd7\x81\x01\x73\xc5\x81\x01\x83\x81\x01".to_vec();
+    entry.extend(element(&[0x86], b"V_AV1"));
+    entry.extend(element(&[0x63, 0xa2], &init));
+    entry.extend(element(&[0xe0], b"\xb0\x81\x42\xba\x81\x32"));
+    let mut bytes = b"\x1a\x45\xdf\xa3\x87\x42\x82\x84webm\x18\x53\x80\x67\xff".to_vec();
+    bytes.extend(element(b"\x16\x54\xae\x6b", &element(&[0xae], &entry)));
+    bytes.extend(b"\x1f\x43\xb6\x75\xff\xe7\x81\0");
+    bytes.extend(element(
+        &[0xa3],
+        &[&[0x81, 0, 0, 0x80][..], &key[14..]].concat(),
+    ));
+    let s = Inputs::from_bytes("av1.webm", bytes.into(), None).unwrap();
+    let frame = s.frames.last().unwrap();
+    let id = frame.id;
+    assert!(Request::new(&s, id).is_some());
+    let selected = analyzer_inputs::RecordingOptions::default()
+        .with_av1_operating_point(frame.track_id, Default::default())
+        .index_source(s.source, s.format)
+        .unwrap();
+    assert_eq!(selected.presentation().displays().len(), 1);
+    assert!(Request::new(&selected, id).is_none());
+}

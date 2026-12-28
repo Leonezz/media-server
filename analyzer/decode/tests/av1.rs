@@ -1327,3 +1327,70 @@ fn raw_tile_groups_keep_distinct_byte_ranges_across_unrelated_obus() {
     check_origin(&session, &f, (127, 32), left.id, 412, 7336..7343);
     check_origin(&session, &f, (128, 32), right.id, 416, 1353..1483);
 }
+
+// libaom 3.15.3 realtime SVC, testsrc2 64x64 at 24 fps. Both spatial
+// layers share each IVF record, with T0/T1 alternating. The raw reference
+// is dav1d --oppoint 0 --alllayers 1 and aomdec --oppoint=0 --all-layers,
+// checked byte-for-byte, including the 32x32 reconstruction preceding 64x64.
+#[test]
+fn scalable_av1_operating_points_preserve_nested_reconstructions() {
+    use analyzer_core::{ByteSource, TrackId};
+    use analyzer_inputs::{RecordingOptions, formats};
+    use codec_av1::seq::Av1OperatingPointIndex;
+    let source = ByteSource::from_bytes("svc.ivf", include_bytes!("av1-svc.ivf").as_slice().into());
+    let planes = include_bytes!("av1-svc.yuv");
+    let mut cursor = playback().video();
+    const SMALL: usize = 32 * 32 * 3 / 2;
+    const PAIR: usize = SMALL + 64 * 64 * 3 / 2;
+    // Reuse one cursor across selections, including the same record and
+    // action numbers with different picture identities.
+    for (index, step, layers) in [(0, 1, 2), (3, 2, 1), (1, 2, 2), (2, 1, 1)] {
+        let selected = RecordingOptions::default()
+            .with_av1_operating_point(TrackId(0), Av1OperatingPointIndex::try_new(index).unwrap())
+            .index_source(source.clone(), formats::IVF)
+            .unwrap();
+        let graph = selected.presentation();
+        assert_eq!(graph.displays().len(), 8 / step * layers);
+        assert_eq!(graph.pictures().len(), graph.displays().len());
+        let target = FrameId(6);
+        let mut polls = 0;
+        let interrupted = cursor.decode_selection(&selected, target, None, || {
+            polls += 1;
+            polls >= 3
+        });
+        assert!(polls >= 3 && !matches!(interrupted, DecodeState::Ready(_)));
+        // Repair after cancellation must start from this source's selected
+        // references. Exercise a backward seek after the sequential pass.
+        for i in (0..8).step_by(step).chain([0, 6]) {
+            let id = FrameId(i as u32);
+            let actions = graph
+                .displays_for_record(id)
+                .map(|d| d.trigger)
+                .collect::<Vec<_>>();
+            assert_eq!(actions.len(), layers);
+            for (layer, action) in actions.iter().enumerate() {
+                if i == 6 {
+                    let unit_id = graph.action(*action).unwrap().units[0];
+                    let unit = selected.sub_unit(unit_id).unwrap();
+                    let inspect = playback().unit_inspector(&selected, unit_id).unwrap();
+                    let view = inspect(&selected, unit, None, &mut || false).unwrap();
+                    assert_eq!(view.error_message, None);
+                }
+                let f = ready(cursor.decode_selection(&selected, id, Some(*action), || false));
+                let size = if layer == 0 { 32 } else { 64 };
+                check(&f, 0, &planes[i * PAIR + layer * SMALL..], size, size, 8);
+            }
+            // Record selection resolves the last retained spatial layer.
+            let f = ready(cursor.decode_frame(&selected, id));
+            let size = if layers == 1 { 32 } else { 64 };
+            check(
+                &f,
+                0,
+                &planes[i * PAIR + (layers - 1) * SMALL..],
+                size,
+                size,
+                8,
+            );
+        }
+    }
+}
