@@ -141,6 +141,8 @@ documents! {
         None),
     (ALAC_COOKIE, Apple, Specification, "Apple Lossless Magic Cookie", "c38887c5", "Apple Lossless Magic Cookie Description",
         Some("https://github.com/macosforge/alac/blob/c38887c5c5e64a4b31108733bd79ca9b2496d987/ALACMagicCookieDescription.txt")),
+    (ALAC_REFERENCE, Apple, ReferenceImplementation, "Apple Lossless Audio Codec", "c38887c5", "Apple Lossless audio packet syntax and reconstruction",
+        Some("https://github.com/macosforge/alac/tree/c38887c5c5e64a4b31108733bd79ca9b2496d987/codec")),
     (QUICKTIME, Apple, TechnicalNote, "Apple TN2162", "1999-12-14", "Uncompressed Y´CbCr Video in QuickTime Files",
         Some("https://developer.apple.com/library/archive/technotes/tn2162/_index.html")),
     (QTFF, Apple, Specification, "QuickTime File Format", "2016-09-13", "QuickTime File Format",
