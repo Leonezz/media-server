@@ -7,6 +7,7 @@ const GROUPED: &[u8] = include_bytes!("../../../../codec/vvc/tests/vtm-grouped.v
 const ILRP: &[u8] = include_bytes!("../../../../codec/vvc/tests/vtm-ilrp.vvc");
 const SCALED_ILRP: &[u8] = include_bytes!("../../../../codec/vvc/tests/vtm-scaled-ilrp.vvc");
 const MIXED_ILRP: &[u8] = include_bytes!("../../../../codec/vvc/tests/vtm-mixed-ilrp.vvc");
+const TMVP_LOCAL: &[u8] = include_bytes!("../../../../codec/vvc/tests/vtm-tmvp-local.vvc");
 const MMVD_ILRP: &[u8] = include_bytes!("../../../../codec/vvc/tests/vtm-mmvd-ilrp.vvc");
 const MMVD_MIXED: &[u8] = include_bytes!("../../../../codec/vvc/tests/vtm-mmvd-mixed.vvc");
 const MMVD_NATIVE: &[u8] = include_bytes!("../../../../codec/vvc/tests/vtm-mmvd-native.vvc");
@@ -199,6 +200,41 @@ fn mixed_prediction_replays_sparse_layers_and_keeps_both_motion_sources() {
         format!("{:x}", hash.finalize()),
         "5e89d2179b3f16e3c83956950bcbc1ddc261aedc2ca4df52ad3d6fb2319715ca"
     );
+}
+
+#[test]
+fn temporal_prediction_replays_a_fresh_layer_history_after_a_new_cvs() {
+    let s = open("temporal.vvc", [TMVP_LOCAL, TMVP_LOCAL].concat());
+    let frames = assemblies(&s).unwrap().frames();
+    assert_eq!(frames.len(), 12);
+    let mut cursor = playback().video();
+    for base in [0, 6, 0] {
+        for i in 1..=5 {
+            let index = base + i;
+            let DecodeState::Ready(image) = select(&mut cursor, &s, index) else {
+                panic!("PU {index}")
+            };
+            assert!(image.picture_hash.as_ref().is_some_and(|h| h.is_verified()));
+            assert_eq!(image.planes, ready(&mut playback().video(), &s, index));
+            if i == 4 {
+                let first = image
+                    .blocks
+                    .as_ref()
+                    .unwrap()
+                    .coding_units()
+                    .unwrap()
+                    .visible()
+                    .next()
+                    .unwrap();
+                let SpatialMotion::Translational([Some(l0), Some(l1)]) = first.motion else {
+                    panic!()
+                };
+                assert_eq!((l0.poc, l0.dx_16, l1.poc, l1.dx_16), (0, 72, 2, -72));
+                assert_eq!(l0.source, ReferenceSource::Coded(frames[base + 1].record));
+                assert_eq!(l1.source, ReferenceSource::Coded(frames[base + 3].record));
+            }
+        }
+    }
 }
 
 #[test]

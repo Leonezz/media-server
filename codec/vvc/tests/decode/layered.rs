@@ -20,6 +20,10 @@ const SCALED_ILRP: &[u8] = include_bytes!("../vtm-scaled-ilrp.vvc");
 // OLS 1:4. ALF, affine, Geo, CIIP, TMVP, MMVD, DMVR and BDOF off. The
 // first AUD permits the B slice. The projected base keeps only POCs 0, 4.
 const MIXED_ILRP: &[u8] = include_bytes!("../vtm-mixed-ilrp.vvc");
+// Same 64² / 96² GOP, TMVP enabled, MaxTidILRefPicsPlusOneLayerId1=1.
+// Only the first AU retains the base. Its scaled ILRP motion is not a
+// short-term temporal candidate for the next picture (§8.5.2.12).
+const TMVP_LOCAL: &[u8] = include_bytes!("../vtm-tmvp-local.vvc");
 // Same VTM configuration with MMVD enabled. Different synthetic motion
 // drives the enhancement CU to select two ILRPs or an ILRP and an STRP.
 const MMVD_ILRP: &[u8] = include_bytes!("../vtm-mmvd-ilrp.vvc");
@@ -104,6 +108,14 @@ fn vtm_native_samples_and_hashes_match_each_pu_including_hidden_layers() {
             [
                 "ec059b1eedad0af38ca38ef57af3c646d1283e09b9ab9f23095de8fc9a2f0a29",
                 "91725e9a055a35332cf3fa18a83d836666bd2bdff685333b20b787a803b951a3",
+            ],
+        ),
+        (
+            TMVP_LOCAL,
+            [64, 96],
+            [
+                "bfc2f4a541595af21298095079bfc3e5322553d7936c81f22a2493343b351496",
+                "e0dc873a086674271c64fb7c218f9e0d79188d70db8c89546c814b6e319f699a",
             ],
         ),
         (
@@ -196,7 +208,9 @@ fn vtm_native_samples_and_hashes_match_each_pu_including_hidden_layers() {
                 }
             }
         }
-        if [MIXED_ILRP, MMVD_ILRP, MMVD_MIXED, MMVD_NATIVE, MMVD_HISTORY].contains(&data) {
+        if data == TMVP_LOCAL {
+            assert_eq!(pocs, [vec![0], vec![0, 4, 2, 1, 3]]);
+        } else if [MIXED_ILRP, MMVD_ILRP, MMVD_MIXED, MMVD_NATIVE, MMVD_HISTORY].contains(&data) {
             assert_eq!(pocs, [vec![0, 4], vec![0, 4, 2, 1, 3]]);
         } else {
             assert_eq!(pocs, [vec![0, 1, 2], vec![0, 1, 2]]);
@@ -325,6 +339,71 @@ fn scaled_prediction_checks_both_lists_against_the_actual_lower_picture() {
     ));
     support.advance(&aus[0], &first).unwrap();
     support.advance(&aus[1], &next).unwrap();
+}
+
+#[test]
+fn dependent_temporal_prediction_uses_the_bound_colpic_and_resets_on_a_gap() {
+    let aus = projected(TMVP_LOCAL);
+    let mut order = VvcLayeredOutputOrder::default();
+    let mut support = LayeredDecodeSupport::default();
+    let first = order.observe_au(&aus[0], &[0, 1]).unwrap();
+    support.advance(&aus[0], &first).unwrap();
+    let mut second = order.observe_au(&aus[1], &[2]).unwrap();
+    let refs = &second[0].batch.references[0];
+    assert_eq!(
+        refs.collocated,
+        Some(VvcReferenceSource::Picture { id: 1, poc: 0 })
+    );
+    // The hidden base has the same POC, with a different record.
+    second[0].batch.references[0].collocated = Some(VvcReferenceSource::Picture { id: 0, poc: 0 });
+    assert!(matches!(
+        support.advance(&aus[1], &second),
+        Err(DecodeError::MissingReference)
+    ));
+    second[0].batch.references[0].collocated = Some(VvcReferenceSource::Picture { id: 1, poc: 0 });
+    assert!(matches!(
+        support.advance(&aus[1], &second),
+        Err(DecodeError::MissingReference)
+    ));
+    support.advance(&aus[0], &first).unwrap();
+    support.advance(&aus[1], &second).unwrap();
+
+    let mut decoder = LayeredDecoder::with_block_maps(1 << 20);
+    decoder.decode_without_block_maps(&aus[0]).unwrap();
+    assert!(matches!(
+        failure(decoder.decode(&aus[2]), None),
+        DecodeError::MissingReference
+    ));
+    assert!(matches!(
+        failure(decoder.decode(&aus[1]), None),
+        DecodeError::MissingReference
+    ));
+    for au in &aus[..3] {
+        decoder.decode_without_block_maps(au).unwrap();
+    }
+    let result = decoder.decode(&aus[3]).unwrap();
+    let pic = result[0].as_ref().unwrap();
+    assert_eq!(pic.poc(), 1);
+    // VTM D_BLOCK_STATISTICS_ALL. With no spatial neighbours or HMVP
+    // the first 64×16 CU selects temporal merge candidate zero.
+    let cu = pic.block_map().unwrap().at(0, 0).unwrap();
+    assert_eq!(
+        (cu.rect.width, cu.rect.height, cu.skip, cu.merge),
+        (64, 16, true, true)
+    );
+    assert_eq!(
+        cu.motion,
+        InterMotion::Translational([(0, 72), (2, -72)].map(|(poc, dx_16)| Some(Translation {
+            ref_idx: 0,
+            reference: VvcReferenceSource::Picture { id: (), poc },
+            dx_16,
+            dy_16: 0,
+        })))
+    );
+    assert_eq!(
+        native_sha256(pic),
+        "8c60b4c3c9839707d40a6b476d1b4180633140775d27b26dd9697f1e2c4dc7a9"
+    );
 }
 
 #[test]

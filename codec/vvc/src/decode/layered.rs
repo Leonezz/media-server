@@ -169,10 +169,30 @@ fn plan_inter_layer<S, T: Copy + Eq>(
             return Err(DecodeError::InconsistentPicture);
         }
     }
-    // §§8.3.3 and 8.5.2.12. A collocated field stores POCs, but the
-    // walker's temporal MVP cannot distinguish the ILRP's long-term mark.
     if local && pu.picture_header().ph_temporal_mvp_enabled_flag == Some(true) {
-        return Err(DecodeError::Unsupported("dependent layer temporal MVP"));
+        if selected.is_some() {
+            return Err(DecodeError::Unsupported("dependent layer temporal MVP"));
+        }
+        // §§7.4.8 and 8.3.6. A different slot can name ColPic in each
+        // slice. Use the signalled slot and its exact bound source.
+        for (slice, refs) in pu.slices().iter().zip(&batch.references) {
+            let Some((list, index)) = slice.collocated_reference(pu.picture_header()) else {
+                continue;
+            };
+            let col = refs.lists[list]
+                .get(index)
+                .filter(|r| r.active && Some(r.source) == refs.collocated)
+                .ok_or(DecodeError::MissingReference)?;
+            if col.scale.is_none_or(|s| s.constraints_active) {
+                return Err(DecodeError::InconsistentPicture);
+            }
+            for entry in refs.lists.iter().flatten().filter(|e| e.active) {
+                check_distance(
+                    batch.poc,
+                    entry.source.poc().ok_or(DecodeError::MissingReference)?,
+                )?;
+            }
+        }
     }
     if local && selected.is_some() {
         if !super::mixed_references_supported(&pu.coded_picture()) {
@@ -202,6 +222,94 @@ fn plan_inter_layer<S, T: Copy + Eq>(
         }
     }
     Ok(selected)
+}
+
+// §8.3.1 (208) bounds every DiffPicOrderCnt used in prediction.
+fn check_distance(poc: i32, reference: i32) -> Result<(), DecodeError> {
+    i16::try_from(i64::from(poc) - i64::from(reference))
+        .map(|_| ())
+        .map_err(|_| DecodeError::InconsistentPicture)
+}
+
+// §§8.3.3 and 8.5.2.12. A reference at ColPic's own POC must be
+// an ILRP: a same-layer picture cannot have that POC. For an STRP
+// request the walker's zero-distance exclusion therefore implements
+// the long-term mismatch, including the centre fallback. Verify the
+// actual export before allowing any access to the walker's fallback POC.
+#[cfg(feature = "decode")]
+fn check_temporal_field(
+    field: &oxideav_h266::inter::MotionField,
+    col_poc: i32,
+    (width, height): (u32, u32),
+) -> Result<(), DecodeError> {
+    // The exported motion grid has one entry per 4×4 luma block.
+    let (cols, rows) = (width.div_ceil(4), height.div_ceil(4));
+    if (field.blocks_w, field.blocks_h) != (cols, rows)
+        || field.field.len() as u64 != u64::from(cols) * u64::from(rows)
+        || field.ref_pocs.len() != field.field.len()
+    {
+        return Err(DecodeError::InconsistentPicture);
+    }
+    for (cell, &(l0, l1)) in field.field.iter().zip(&field.ref_pocs) {
+        if !cell.available || !cell.mode_inter {
+            continue;
+        }
+        for (used, poc) in [(cell.pred_flag_l0, l0), (cell.pred_flag_l1, l1)] {
+            if used {
+                // This valid §8.3.1 value also represents an unresolved
+                // list entry in the exported motion field.
+                if poc == i32::MIN {
+                    return Err(DecodeError::Unsupported(
+                        "ambiguous collocated reference POC",
+                    ));
+                }
+                check_distance(col_poc, poc)?;
+            }
+        }
+    }
+    Ok(())
+}
+
+#[cfg(all(test, feature = "decode"))]
+#[test]
+fn temporal_motion_requires_resolved_per_cell_distances() {
+    use oxideav_h266::inter::MotionField;
+
+    let mut field = MotionField::new(8, 4);
+    let cell = &mut field.field[1];
+    cell.available = true;
+    cell.mode_inter = true;
+    cell.pred_flag_l1 = true;
+    cell.ref_idx_l1 = 0;
+    let check = |m: &MotionField| check_temporal_field(m, 2, (8, 4));
+    assert!(matches!(
+        check(&field),
+        Err(DecodeError::InconsistentPicture)
+    ));
+    field.ref_pocs = vec![(i32::MIN, i32::MIN); 2];
+    assert!(matches!(
+        check(&field),
+        Err(DecodeError::Unsupported(
+            "ambiguous collocated reference POC"
+        ))
+    ));
+    // A real ILRP in ColPic (distance zero) is unavailable for STRP
+    // prediction. Inactive lists need no resolved POC.
+    for poc in [2, 2 - i32::from(i16::MAX), 2 - i32::from(i16::MIN)] {
+        field.ref_pocs[1].1 = poc;
+        check(&field).unwrap();
+    }
+    field.ref_pocs[1].1 += 1;
+    assert!(matches!(
+        check(&field),
+        Err(DecodeError::InconsistentPicture)
+    ));
+    field.field[1].pred_flag_l0 = true;
+    field.ref_pocs[1] = (i32::MAX, 1);
+    assert!(matches!(
+        check(&field),
+        Err(DecodeError::InconsistentPicture)
+    ));
 }
 
 #[cfg(feature = "decode")]
@@ -333,6 +441,24 @@ impl LayeredDecoder {
                 recovery.retain(&transition.batch);
                 output.push(None);
                 continue;
+            }
+            if !pu.is_independent_layer()
+                && let Some(VvcReferenceSource::Picture { poc, .. }) = transition
+                    .batch
+                    .references
+                    .iter()
+                    .find_map(|s| s.collocated)
+                && poc != pu.poc()
+            {
+                let col = recovery
+                    .active_sources(None)
+                    .get(VvcReferenceTarget::ShortTerm(poc), poc)?;
+                let field = col
+                    .picture
+                    .motion_field
+                    .as_deref()
+                    .ok_or(DecodeError::MissingReference)?;
+                check_temporal_field(field, poc, pu.config().reference_geometry().coded_size())?;
             }
             let inter_layer = source
                 .map(|i| {

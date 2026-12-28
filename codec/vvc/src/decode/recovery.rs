@@ -126,7 +126,10 @@ pub(super) fn decode_ctu(reader: &mut CtuWalker<'_, '_>, ctu: &CtuPos) -> Result
 }
 
 impl Recovery {
-    fn active_sources<'a>(&'a self, inter_layer: Option<&'a Stored>) -> PredictionSources<'a> {
+    pub(super) fn active_sources<'a>(
+        &'a self,
+        inter_layer: Option<&'a Stored>,
+    ) -> PredictionSources<'a> {
         PredictionSources {
             local: &self.pictures,
             inter_layer,
