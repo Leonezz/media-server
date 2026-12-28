@@ -409,7 +409,7 @@ fn vtm_spatial_ols_preserves_sparse_temporal_layer_selection_and_full_au_ranges(
             .as_ref()
             .unwrap()
             .summary()
-            .contains("scaled inter-layer references")
+            .contains("reference picture resampling")
     );
     assert!(index.frames().iter().all(|f| !f.reconstruction_supported));
     assert_eq!(

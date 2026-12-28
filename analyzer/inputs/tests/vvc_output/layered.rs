@@ -4,6 +4,7 @@ use analyzer_inputs::ingest::elementary::FrameAssembly;
 
 const GROUPED: &[u8] = include_bytes!("../../../../codec/vvc/tests/vtm-grouped.vvc");
 const ILRP: &[u8] = include_bytes!("../../../../codec/vvc/tests/vtm-ilrp.vvc");
+const SCALED_ILRP: &[u8] = include_bytes!("../../../../codec/vvc/tests/vtm-scaled-ilrp.vvc");
 const SPATIAL: &[u8] = include_bytes!("../../../../codec/vvc/tests/vtm-spatial.vvc");
 const INDEPENDENT: &[u8] = include_bytes!("../../../../codec/vvc/tests/vtm-ols.vvc");
 
@@ -352,6 +353,7 @@ fn layered_outputs_have_distinct_records_no_synthetic_clock_and_one_verified_anc
             &[(0, 0), (1, 0), (0, 1), (1, 1), (0, 2), (1, 2)][..],
         ),
         (ILRP, 6, &[(1, 0), (1, 1), (1, 2)]),
+        (SCALED_ILRP, 6, &[(1, 0), (1, 1), (1, 2)]),
         (SPATIAL, 7, &[(1, 0), (1, 1), (1, 2), (1, 3), (1, 4)]),
     ] {
         for eob in [false, true] {
@@ -485,28 +487,45 @@ fn both_lists_resolve_to_the_same_hidden_pu_without_duplicate_dependents() {
 
 #[test]
 fn spatial_rpr_retains_list_slot_and_the_physical_layer_zero_record() {
-    let session = raw(SPATIAL.to_vec());
-    let index = assemblies(&session).unwrap();
-    let frames = index.frames();
-    let mut seen = Vec::new();
-    for (i, frame) in frames.iter().enumerate() {
-        let refs = session.picture_references(frame.record).unwrap();
-        let (layer, poc) = key(frame);
-        for slice in &refs.slices {
-            for scale in index.vvc_resampled_references(slice.sub_unit_id) {
-                assert_eq!(layer, 1);
-                let lower = &frames[i - 1];
-                assert_eq!(key(lower), (0, poc));
-                assert!(scale.active && scale.scale.constraints_active);
-                assert_eq!((scale.scale.x, scale.scale.y), (10_923, 10_923));
-                assert_eq!(scale.poc, poc);
-                assert_eq!(scale.frame, Some(lower.record));
-                assert_eq!(slice.lists[scale.list][scale.index], scale.frame);
-                seen.push((poc, scale.list, scale.index));
+    for (data, expected) in [
+        (SPATIAL, &[(0, 0, 0), (0, 1, 0), (4, 0, 1), (4, 1, 0)][..]),
+        (
+            SCALED_ILRP,
+            &[
+                (0, 0, 0),
+                (0, 1, 0),
+                (1, 0, 0),
+                (1, 1, 0),
+                (2, 0, 0),
+                (2, 1, 0),
+            ],
+        ),
+    ] {
+        let session = raw(data.to_vec());
+        let index = assemblies(&session).unwrap();
+        let frames = index.frames();
+        let mut seen = Vec::new();
+        for (i, frame) in frames.iter().enumerate() {
+            let refs = session.picture_references(frame.record).unwrap();
+            let (layer, poc) = key(frame);
+            for slice in &refs.slices {
+                for scale in index.vvc_resampled_references(slice.sub_unit_id) {
+                    assert_eq!(layer, 1);
+                    let lower = &frames[i - 1];
+                    assert_eq!(key(lower), (0, poc));
+                    assert_eq!(lower.group, frame.group);
+                    assert!(lower.coded.end <= frame.coded.start);
+                    assert!(scale.active && scale.scale.constraints_active);
+                    assert_eq!((scale.scale.x, scale.scale.y), (10_923, 10_923));
+                    assert_eq!(scale.poc, poc);
+                    assert_eq!(scale.frame, Some(lower.record));
+                    assert_eq!(slice.lists[scale.list][scale.index], scale.frame);
+                    seen.push((poc, scale.list, scale.index));
+                }
             }
         }
+        assert_eq!(seen, expected);
     }
-    assert_eq!(seen, [(0, 0, 0), (0, 1, 0), (4, 0, 1), (4, 1, 0)]);
 }
 
 #[test]

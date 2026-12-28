@@ -6,7 +6,9 @@ use super::{
     VvcReferenceTarget, check_limits, deblocking, walker_sequence,
 };
 use crate::{
-    VvcAssemblyPosition, VvcNaluType, access::VvcLayeredAccessUnit, output::VvcPictureOutputBatch,
+    VvcAssemblyPosition, VvcNaluType,
+    access::{VvcLayeredAccessUnit, VvcPictureUnit},
+    output::VvcPictureOutputBatch,
 };
 
 /// Preflight an OLS without linking the pixel backend or retaining samples.
@@ -74,8 +76,7 @@ impl LayeredDecodeSupport {
             }) {
                 return Err(DecodeError::Unsupported("layered suffix APS replay"));
             }
-            let inter_layer =
-                inter_layer_source(au, &batches[..i], transition, pu.is_independent_layer())?;
+            let inter_layer = inter_layer_source(au, &batches[..i], transition, pu)?;
             let decode = DecodePath::select(Some(DecodePath::Walker), &picture, batch, true)?;
             let filters = if deblocking::independent(&picture) {
                 FilterPlan::Separate
@@ -92,14 +93,14 @@ impl LayeredDecodeSupport {
 }
 
 // The walker identifies references by POC. For a dependent layer accept
-// only one unscaled, independent lower-layer source across all active
+// only one independent lower-layer source across all active
 // lists. Mixing same-layer and long-term ILRP prediction needs additional
 // reference-kind information in temporal and motion-vector derivation.
 fn inter_layer_source<S, T: Copy + Eq>(
     au: &VvcLayeredAccessUnit<S>,
     earlier: &[VvcPictureOutputBatch<T>],
     transition: &VvcPictureOutputBatch<T>,
-    independent: bool,
+    pu: VvcPictureUnit<'_, S>,
 ) -> Result<Option<usize>, DecodeError> {
     let mut selected = None;
     let batch = &transition.batch;
@@ -110,7 +111,7 @@ fn inter_layer_source<S, T: Copy + Eq>(
         .filter(|r| r.active)
     {
         let VvcReferenceTarget::InterLayer { layer_id, poc } = binding.target else {
-            if !independent {
+            if !pu.is_independent_layer() {
                 return Err(DecodeError::Unsupported(
                     "dependent layer with same-layer references",
                 ));
@@ -128,33 +129,39 @@ fn inter_layer_source<S, T: Copy + Eq>(
             .iter()
             .position(|s| s.id == id && s.layer_id == layer_id && s.batch.poc == poc)
             .ok_or(DecodeError::MissingReference)?;
-        if independent
+        if pu.is_independent_layer()
             || poc != source_poc
             || poc != batch.poc
             || earlier[source].batch.skipped_rasl
         {
             return Err(DecodeError::MissingReference);
         }
-        if !au
-            .pictures()
-            .nth(source)
-            .expect("earlier PU")
-            .is_independent_layer()
+        let lower = au.pictures().nth(source).expect("earlier PU");
+        if !lower.is_independent_layer()
             || selected
                 .replace(source)
                 .is_some_and(|other| other != source)
-            || binding.scale.is_none_or(|s| s.constraints_active)
         {
             return Err(DecodeError::Unsupported(
-                "multiple, dependent or scaled inter-layer references",
+                "multiple or dependent inter-layer references",
             ));
+        }
+        let scale = pu
+            .config()
+            .reference_geometry()
+            .reference_scale(lower.config().reference_geometry(), true)?;
+        if binding.scale != Some(scale) {
+            return Err(DecodeError::InconsistentPicture);
         }
     }
     Ok(selected)
 }
 
 #[cfg(feature = "decode")]
-use super::{Picture, recovery::Recovery};
+use super::{
+    Picture,
+    recovery::{Recovery, Stored},
+};
 #[cfg(feature = "decode")]
 use crate::{VvcLayerId, output::VvcLayeredOutputOrder};
 #[cfg(feature = "decode")]
@@ -263,10 +270,14 @@ impl LayeredDecoder {
                     // §8.3.3 marks the ILRP long-term while predicting this PU.
                     // §8.5.2.12 rejects all collocated vectors from an independent
                     // layer whose references are all short-term.
-                    Ok::<_, DecodeError>(ReferencePicture {
-                        poc: pic.poc(),
-                        frame: Arc::clone(&pic.decoded.frame),
-                        motion_field: None,
+                    let lower = au.pictures().nth(i).expect("earlier PU");
+                    Ok::<_, DecodeError>(Stored {
+                        origin: lower.config().reference_geometry().scaling_origin(),
+                        picture: ReferencePicture {
+                            poc: pic.poc(),
+                            frame: Arc::clone(&pic.decoded.frame),
+                            motion_field: None,
+                        },
                     })
                 })
                 .transpose()?;

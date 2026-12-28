@@ -74,10 +74,17 @@ impl<'a> Rows<'a> {
 }
 
 impl Recovery {
+    // LayeredDecodeSupport proves all active entries in this PU refer to
+    // one independent lower layer. Borrow its coded samples and scaling
+    // origin for this prediction only, never insert it into the layer DPB.
+    fn active_sources<'a>(&'a self, inter_layer: Option<&'a Stored>) -> &'a [Stored] {
+        inter_layer.map_or(&self.pictures, std::slice::from_ref)
+    }
+
     fn list<R: Copy>(
         &mut self,
         entries: &[VvcReferenceBinding<R>],
-        inter_layer: Option<&ReferencePicture>,
+        inter_layer: Option<&Stored>,
         surface: &Surface,
         adjusted: &[ReferencePicture],
     ) -> Result<Vec<ReferencePicture>> {
@@ -87,14 +94,15 @@ impl Recovery {
             .map(|r| {
                 match r.source {
                     VvcReferenceSource::Picture { poc, .. } => {
-                        if matches!(r.target, super::VvcReferenceTarget::InterLayer { .. }) {
-                            inter_layer.filter(|p| p.poc == poc)
-                        } else if !adjusted.is_empty()
-                            && r.scale.is_some_and(|s| s.constraints_active)
+                        if matches!(r.target, super::VvcReferenceTarget::InterLayer { .. })
+                            != inter_layer.is_some()
                         {
+                            return Err(DecodeError::MissingReference);
+                        }
+                        if !adjusted.is_empty() && r.scale.is_some_and(|s| s.constraints_active) {
                             adjusted.iter().find(|p| p.poc == poc)
                         } else {
-                            self.pictures
+                            self.active_sources(inter_layer)
                                 .iter()
                                 .find(|p| p.picture.poc == poc)
                                 .map(|p| &p.picture)
@@ -138,7 +146,7 @@ impl Recovery {
         &mut self,
         au: &CodedPicture<'_, T>,
         batch: &VvcOutputBatch<R>,
-        inter_layer: Option<&ReferencePicture>,
+        inter_layer: Option<&Stored>,
         plan: &DecodePlan,
         budget: Option<usize>,
     ) -> Result<Picture> {
@@ -231,7 +239,7 @@ impl Recovery {
         let mut adjusted = Vec::with_capacity(shifts.len());
         for shift in shifts {
             let source = self
-                .pictures
+                .active_sources(inter_layer)
                 .iter()
                 .map(|p| &p.picture)
                 .find(|p| p.poc == shift.poc)
@@ -314,7 +322,7 @@ impl Recovery {
                 Some(Sampler::new(
                     au,
                     &walker,
-                    &self.pictures,
+                    self.active_sources(inter_layer),
                     self.unavailable.as_deref(),
                     weights.as_ref(),
                     &ph,

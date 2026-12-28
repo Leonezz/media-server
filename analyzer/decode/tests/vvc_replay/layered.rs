@@ -5,6 +5,7 @@ use analyzer_playback::model::SpatialMotion;
 
 const GROUPED: &[u8] = include_bytes!("../../../../codec/vvc/tests/vtm-grouped.vvc");
 const ILRP: &[u8] = include_bytes!("../../../../codec/vvc/tests/vtm-ilrp.vvc");
+const SCALED_ILRP: &[u8] = include_bytes!("../../../../codec/vvc/tests/vtm-scaled-ilrp.vvc");
 const SPATIAL: &[u8] = include_bytes!("../../../../codec/vvc/tests/vtm-spatial.vvc");
 
 fn ended(data: &[u8]) -> Vec<u8> {
@@ -33,7 +34,15 @@ fn each_output_is_selectable_in_the_middle_of_an_au_or_at_its_delayed_display() 
                 Some("3d07adade822a3a9654df8e64b4c389a8b4c4b66d80a16404a7105f5be6a7c33"),
             ],
         ),
+        (
+            SCALED_ILRP,
+            [
+                None,
+                Some("169818df3d0d23f77e81c4e0329ca69721c3b40ffe400af16d5bae5b6e4001a7"),
+            ],
+        ),
     ] {
+        let hidden_base = expected[0].is_none();
         let s = open("multi.vvc", ended(data));
         let frames = assemblies(&s).unwrap().frames();
         let graph = s.presentation();
@@ -54,8 +63,10 @@ fn each_output_is_selectable_in_the_middle_of_an_au_or_at_its_delayed_display() 
                 panic!("PU {i} not ready")
             };
             assert!(image.picture_hash.as_ref().is_some_and(|h| h.is_verified()));
+            let side = if data == SCALED_ILRP { 96 } else { 64 };
+            assert_eq!((image.width(), image.height()), (side, side));
             assert_eq!(image.planes, ready(&mut playback().video(), &s, i));
-            if i >= 2 || data == ILRP {
+            if i >= 2 || hidden_base {
                 let map = image.blocks.as_ref().unwrap();
                 for cu in map.coding_units().unwrap().visible() {
                     assert_eq!(cu.unit_id, SubUnitId(assembly.coded.start as u32));
@@ -64,7 +75,7 @@ fn each_output_is_selectable_in_the_middle_of_an_au_or_at_its_delayed_display() 
                             let ReferenceSource::Coded(id) = mv.source else {
                                 panic!()
                             };
-                            if data == ILRP {
+                            if hidden_base {
                                 assert_eq!(id, frames[i - 1].record);
                                 assert_eq!(mv.poc, (i / 2) as i32);
                             } else {
@@ -124,24 +135,26 @@ fn each_output_is_selectable_in_the_middle_of_an_au_or_at_its_delayed_display() 
 }
 
 #[test]
-fn cancelling_a_replay_with_a_pending_second_pu_allows_a_cold_retry() {
-    let s = open("cancel.vvc", ended(GROUPED));
-    let mut cursor = playback().video();
-    let frames = assemblies(&s).unwrap().frames();
-    let _ = ready(&mut cursor, &s, 0);
-    let second = VideoSelection::Picture(s.presentation().pictures()[1].id);
-    let mut polls = 0;
-    let state = cursor.decode_selection(&s, frames[1].record, second, || {
-        polls += 1;
-        polls >= 5
-    });
-    assert!(matches!(state, DecodeState::Undecodable { .. }));
-    assert!(polls >= 5);
-    for i in [1, 3, 2, 5] {
-        assert_eq!(
-            ready(&mut cursor, &s, i),
-            ready(&mut playback().video(), &s, i)
-        );
+fn cancelling_replay_with_a_pending_or_hidden_pu_allows_a_cold_retry() {
+    for (data, start, retry) in [(GROUPED, 0, [1, 3, 2, 5]), (SCALED_ILRP, 1, [3, 5, 1, 3])] {
+        let s = open("cancel.vvc", ended(data));
+        let mut cursor = playback().video();
+        let frames = assemblies(&s).unwrap().frames();
+        let _ = ready(&mut cursor, &s, start);
+        let second = VideoSelection::Picture(s.presentation().pictures()[retry[0]].id);
+        let mut polls = 0;
+        let state = cursor.decode_selection(&s, frames[retry[0]].record, second, || {
+            polls += 1;
+            polls >= 5
+        });
+        assert!(matches!(state, DecodeState::Undecodable { .. }));
+        assert!(polls >= 5);
+        for i in retry {
+            assert_eq!(
+                ready(&mut cursor, &s, i),
+                ready(&mut playback().video(), &s, i)
+            );
+        }
     }
 }
 
