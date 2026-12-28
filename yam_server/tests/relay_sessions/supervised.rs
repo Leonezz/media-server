@@ -1195,3 +1195,6 @@ async fn whep_source_eof_drains_the_relay_without_an_idle_timeout() {
         tokio::join!(origin.tasks.shutdown(), edge.tasks.shutdown());
     }
 }
+
+#[path = "cmaf_tracks.rs"]
+mod cmaf_tracks;
