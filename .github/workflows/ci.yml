@@ -236,7 +236,7 @@ jobs:
           cargo test --target-dir "$MIN_TARGET" -p codec-video-metadata --no-default-features
           check_deps sframe-formats 'codec-[a-z0-9-]+|media-core|stream-center|tokio|tokio-util|analyzer-[a-z-]+' --features crypto
           cargo test --target-dir "$MIN_TARGET" -p sframe-formats --features crypto
-          for package in codec-mp3 codec-flac codec-ac3 codec-prores codec-g711 codec-g722 codec-vvc codec-av2; do
+          for package in codec-mp3 codec-flac codec-alac codec-ac3 codec-prores codec-g711 codec-g722 codec-vvc codec-av2; do
             check_deps "$package" 'codec-common|media-core|stream-center|tokio|tokio-util' --no-default-features
             cargo test --target-dir "$MIN_TARGET" -p "$package" --no-default-features
           done
@@ -322,11 +322,11 @@ jobs:
             cargo test -p "$crate" --no-default-features
             cargo test -p "$crate" --features decode
           done
-          for crate in yam_server ivf-formats id3-formats matroska-formats ogg-formats mp4-formats mpegts-formats mpegps-formats sip-formats onvif-formats analyzer-cli analyzer-inputs analyzer-live codec-h264 codec-hevc codec-vvc codec-prores codec-vp8 codec-vp9 codec-av1 codec-av2 codec-mp3 codec-flac codec-ac3 codec-opus codec-aac codec-g711 codec-g722; do
+          for crate in yam_server ivf-formats id3-formats matroska-formats ogg-formats mp4-formats mpegts-formats mpegps-formats sip-formats onvif-formats analyzer-cli analyzer-inputs analyzer-live codec-h264 codec-hevc codec-vvc codec-prores codec-vp8 codec-vp9 codec-av1 codec-av2 codec-mp3 codec-flac codec-alac codec-ac3 codec-opus codec-aac codec-g711 codec-g722; do
             check_deps "$crate" "$NATIVE_BACKENDS"
             graph=$(cargo tree -p "$crate" -e normal --prefix none --format '{p} {f}')
             while IFS= read -r line; do
-              if [[ "$line" =~ ^codec-(h264|hevc|vvc|prores|vp[89]|av[12]|mp3|flac|ac3|opus|aac|g711|g722)[[:space:]]v.*[[:space:],]decode([[:space:],]|$) ]]; then
+              if [[ "$line" =~ ^codec-(h264|hevc|vvc|prores|vp[89]|av[12]|mp3|flac|alac|ac3|opus|aac|g711|g722)[[:space:]]v.*[[:space:],]decode([[:space:],]|$) ]]; then
                 echo "Unexpected full decoder in $crate ($line)"
                 exit 1
               fi

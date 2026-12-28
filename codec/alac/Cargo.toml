@@ -1,0 +1,17 @@
+[package]
+name = "codec-alac"
+description = "Apple Lossless configuration and bitstream syntax"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+authors.workspace = true
+
+[features]
+default = []
+
+[dependencies]
+bytes = { workspace = true }
+media-standards = { workspace = true }
+thiserror = { workspace = true }
+wire-codec = { workspace = true }
+yams-diagnostics = { workspace = true, features = ["macros"] }
