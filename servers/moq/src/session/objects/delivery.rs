@@ -1,10 +1,10 @@
 //! Session half of the relay. Only this owner sees a mutable protocol engine.
 //! Commands are FIFO even when a response and its first objects arrive together.
 use super::*;
-use moq_proto::moqt_engine::ForwardedObject;
+use moq_proto::moqt_engine::{ForwardedObject, ForwardingDeadlines};
 
 pub(super) enum Start {
-    Subscribe(FullTrackName, SubscriberPriority),
+    Subscribe(FullTrackName, SubscriberPriority, Option<u64>),
     Fetch(
         FullTrackName,
         LocationFilter,
@@ -19,12 +19,12 @@ pub(super) enum Start {
 impl Start {
     fn issue(self, engine: &mut Engine) -> Option<RequestId> {
         match self {
-            Self::Subscribe(track, priority) => engine.send_subscribe(
+            Self::Subscribe(track, priority, new_group) => engine.send_subscribe(
                 track,
                 priority,
                 Some(GroupOrder::Ascending),
                 LocationFilter::None,
-                vec![],
+                new_group.into_iter().map(Param::NewGroupRequest).collect(),
             ),
             Self::Status(track, deadline) => {
                 if deadline <= Deadline::now() {
@@ -62,7 +62,7 @@ pub(super) enum Live {
         SubscriberPriority,
         GroupOrder,
         Option<Deadline>,
-        Option<Instant>,
+        ForwardingDeadlines,
     ),
     Boundary(
         (
@@ -83,6 +83,33 @@ impl Live {
     }
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum UpstreamUpdate {
+    Resume(Option<u64>),
+    NewGroup(u64),
+}
+
+impl UpstreamUpdate {
+    pub(super) fn new_group(self) -> Option<u64> {
+        match self {
+            Self::Resume(group) => group,
+            Self::NewGroup(group) => Some(group),
+        }
+    }
+
+    pub(super) fn parameters(self) -> Vec<Param> {
+        let mut params = match self {
+            Self::Resume(_) => vec![
+                Param::Paused(false),
+                Param::LocationFilter(LocationFilter::None),
+            ],
+            Self::NewGroup(_) => Vec::new(),
+        };
+        params.extend(self.new_group().map(Param::NewGroupRequest));
+        params
+    }
+}
+
 pub(super) enum Action {
     Start(Ticket, Start),
     Reject(RequestId, Option<RequestId>, Code, &'static str),
@@ -90,7 +117,7 @@ pub(super) enum Action {
     Publish(RequestId, FullTrackName, TrackAlias),
     Subscribe(RequestId, FullTrackName, Option<Location>, Properties),
     Update(RequestId, RequestId, Option<Location>),
-    Resume(RequestId),
+    UpstreamUpdate(RequestId, UpstreamUpdate),
     Status(RequestId, Option<Location>, Properties, Option<Deadline>),
     Discovery(RequestId, Option<RequestId>),
     Announce(RequestId, TrackNamespace, bool),
@@ -99,6 +126,7 @@ pub(super) enum Action {
     Live(RequestId, Live),
     History(Box<fetch::Reply>),
     AbortFill(RequestId),
+    MalformedFetches(Box<[RequestId]>),
     Done(RequestId, Done),
     Cancel(RequestId, Reset),
 }
@@ -108,6 +136,7 @@ impl Action {
         match self {
             Self::Live(_, delivery) => delivery.bytes(),
             Self::History(reply) => reply.bytes(),
+            Self::MalformedFetches(ids) => size_of::<Self>() + std::mem::size_of_val(ids.as_ref()),
             // Every control message has a 16-bit payload length. Bound the
             // queue even for large properties, names and nested parameters.
             Self::Subscribe(..) | Self::Publish(..) | Self::Status(..) | Self::Start(..) => {
@@ -157,6 +186,10 @@ impl Session {
                 return;
             }
             Event::RequestCancelled { request_id }
+            | Event::Object {
+                request_id,
+                event: ObjectEvent::MalformedTrack,
+            }
             | Event::PublishDone { request_id, .. }
             | Event::RequestRejected { request_id, .. } => {
                 self.readers.remove(request_id);
@@ -175,6 +208,10 @@ impl Session {
                 self.publishers.insert(*request_id);
                 u16::MAX as usize
             }
+            Event::Object {
+                event: ObjectEvent::Started { .. },
+                ..
+            } => size_of::<Event>(),
             Event::Object {
                 event: ObjectEvent::Live { object, .. },
                 ..
@@ -236,6 +273,10 @@ impl Session {
                 engine.reject_discovery_update(id, update, Code::ExpiredAuthToken);
                 self.retired(id);
             }
+            Action::UpstreamUpdate(id, _) => {
+                engine.cancel_upstream(id, Reset::Cancelled);
+                self.retired(id);
+            }
             Action::Update(id, update, _) => {
                 engine.reject_update(id, update, Code::ExpiredAuthToken);
                 self.retired(id);
@@ -286,12 +327,16 @@ impl Session {
                     self.retired(id);
                 }
             }
-            Action::Resume(id) => {
-                let params = vec![
-                    Param::Paused(false),
-                    Param::LocationFilter(LocationFilter::None),
-                ];
-                if !matches!(engine.send_request_update(id, params), Ok(Some(_))) {
+            Action::UpstreamUpdate(id, change) => {
+                if let Ok(Some(update_id)) = engine.send_request_update(id, change.parameters()) {
+                    self.submit(
+                        Command::UpdateStarted {
+                            request_id: id,
+                            update_id,
+                        },
+                        size_of::<Command>(),
+                    );
+                } else {
                     engine.cancel_upstream(id, Reset::Cancelled);
                     self.retired(id);
                 }
@@ -360,7 +405,21 @@ impl Session {
                     engine.finish_subgroup_stream(key, deadline);
                 }
             }
-            Action::History(reply) => reply.deliver(engine),
+            Action::History(reply) => {
+                // The driver owns completed sends until FIN ACK or reset.
+                // Bound the index by those still live at the next insertion.
+                self.history_flights
+                    .retain(|&id, _| engine.has_outbound_fetch(id));
+                if let Some((id, flight)) = reply.deliver(engine) {
+                    self.history_flights.insert(id, flight);
+                }
+            }
+            Action::MalformedFetches(ids) => {
+                for id in ids {
+                    self.history_flights.remove(&id);
+                    engine.fail_malformed_fetch(id);
+                }
+            }
             Action::AbortFill(id) => engine.abort_fill(id),
             Action::Done(id, code) => {
                 engine.finish_subscription(id, code);

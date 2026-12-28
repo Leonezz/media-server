@@ -15,7 +15,7 @@ use std::{
     net::SocketAddr,
     num::NonZeroUsize,
     ops::ControlFlow,
-    sync::Arc,
+    sync::{Arc, Weak},
     time::{Duration, Instant},
 };
 
@@ -83,6 +83,7 @@ struct Peer {
     out: mpsc::Sender<Envelope<Action>>,
     budget: Arc<Semaphore>,
     offers: OfferBudget,
+    history_flights: HashMap<RequestId, Weak<fetch::Flight>>,
     stop: CancellationToken,
 }
 
@@ -123,6 +124,10 @@ enum Command {
     Started {
         ticket: Ticket,
         id: Option<RequestId>,
+    },
+    UpdateStarted {
+        request_id: RequestId,
+        update_id: RequestId,
     },
     Confirmed(RequestId),
     Retired(RequestId),
@@ -165,6 +170,7 @@ enum Purpose {
         owner: Key,
         track: FullTrackName,
         grant: Grant,
+        groups: routes::GroupRequests,
     },
     Offer {
         watch: Key,
@@ -259,6 +265,7 @@ impl Router {
                 stop: stop.clone(),
                 budget: Arc::new(Semaphore::new(OUTBOX_BYTES)),
                 offers: OfferBudget::new(),
+                history_flights: HashMap::new(),
             },
         );
         Session {
@@ -274,6 +281,7 @@ impl Router {
             budget: self.budget.clone(),
             readers: HashMap::new(),
             publishers: HashSet::new(),
+            history_flights: HashMap::new(),
         }
     }
 
@@ -327,6 +335,7 @@ impl Router {
                 match input {
                     Some(Input::Command(peer, cmd, _slot)) if self.peers.contains_key(&peer) => match cmd.value {
                         Command::Started { ticket, id } => self.started(peer, ticket, id),
+                        Command::UpdateStarted { request_id: id, update_id } => self.update_started(Key { peer, id }, update_id),
                         Command::Event(event) => self.event(peer, event),
                         Command::Confirmed(id) => self.confirmed(Key {peer, id}),
                         Command::Retired(id) => self.retire(Key {peer, id}, Done::GoingAway),
@@ -376,6 +385,7 @@ pub(crate) struct Session {
     actions: mpsc::Receiver<Envelope<Action>>,
     readers: HashMap<RequestId, TrackAlias>,
     publishers: HashSet<RequestId>,
+    history_flights: HashMap<RequestId, Arc<fetch::Flight>>,
 }
 
 impl Drop for Session {

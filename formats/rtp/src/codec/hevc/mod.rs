@@ -777,6 +777,9 @@ impl RtpHevcSequencer {
             .ctx(RtpError::HevcSequenceFailed, |error| {
                 frame!("rtp.hevc_payload", sequence, bytes).with_reason(error.diagnostic())
             })?;
+        if let Some(current) = &mut self.current_au {
+            current.first_header.origins.append(&pkt.header.origins);
+        }
         let au = self
             .current_au
             .get_or_insert_with(|| InProgressHevcAccessUnit {

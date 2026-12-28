@@ -336,6 +336,58 @@ pub struct TapSampleSource {
     pub discontinuity_sequence: Option<u64>,
 }
 
+/// One observed RTP input. A generation starts at the first accepted unit
+/// of a track's reorder window. Retired sources and unbound RTX probes need
+/// not have an identifiable generation. No payload bytes are retained here.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct TapRtpSource {
+    pub unit: TapUnitId,
+    pub track_key: u64,
+    pub media_ssrc: Option<u32>,
+    pub generation: Option<TapUnitId>,
+}
+
+/// A decision at the shared receive window, before payload processing.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TapRtpAdmission {
+    Accepted,
+    Resynchronized,
+    AlreadyBuffered,
+    BehindWindow,
+    RetiredSource,
+    UnexpectedPayloadType,
+    IngestFailed,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TapRtxSkip {
+    PaddingProbe,
+    Malformed,
+}
+
+/// Local delivery observations. A successful flush is a receipt from the
+/// selected sink only. A driver can replay a retained configuration frame.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TapDeliveryStep {
+    /// The offer returned success. A live policy may have discarded the
+    /// frame or may trim it later. This does not establish queue residency.
+    Offered,
+    /// The delivery policy or a closed driver refused the offer.
+    OfferRejected,
+    /// The sink rejected start_send for this frame.
+    SubmitFailed,
+    /// The sink accepted start_send. The flush is still outstanding.
+    Submitted,
+    /// The sink completed poll_flush successfully.
+    Flushed,
+    /// The sink returned an error from poll_flush.
+    FlushFailed,
+    /// The driver's flush or drain deadline expired with a submission outstanding.
+    FlushTimedOut,
+    /// The driver was released before a flush result was observed.
+    FlushCancelled,
+}
+
 /// Source facts only the demuxer can supply at the point it commits a frame.
 #[cfg(feature = "media-lineage")]
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -406,20 +458,46 @@ impl TapVvcSource {
 /// Tier 4: Transport-level QoS & assembled `MediaFrame` lineage correlation events.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum TapQosEvent {
+    /// A forward jump between admitted inputs, not a claim of permanent loss.
     SequenceGap {
-        track_key: u64,
-        expected_seq: u64,
-        actual_seq: u64,
+        source: TapRtpSource,
+        expected_seq: u16,
+        actual_seq: u16,
+    },
+    RtpAdmission {
+        source: TapRtpSource,
+        seq: u16,
+        decision: TapRtpAdmission,
     },
     Feedback {
         kind: &'static str,
         direction: TapDir,
         detail: String,
     },
+    /// RFC 4588 decapsulation succeeded. The loss detector and the reorder
+    /// window can disagree, and neither is a receipt from a media sink.
     RtxRecovered {
-        media_ssrc: u32,
+        source: TapRtpSource,
+        rtx_ssrc: u32,
         rtx_seq: u16,
         recovered_seq: u16,
+        repaired_gap: bool,
+    },
+    RtxSkipped {
+        source: TapRtpSource,
+        rtx_ssrc: u32,
+        rtx_seq: u16,
+        reason: TapRtxSkip,
+    },
+    /// Session-local identity carried by the delivered frame. Some frames
+    /// (for example telephone events) have no corresponding lineage event.
+    FrameDelivery {
+        frame_seq: u64,
+        /// One-based start_send success count in this driver. A replay
+        /// retains its frame_seq but acquires a new submission number.
+        /// Offers and failed submissions have no number.
+        submission: Option<u64>,
+        step: TapDeliveryStep,
     },
     FrameLineage {
         frame_seq: u64,
@@ -462,6 +540,13 @@ pub trait WireTap: Send + 'static {
     #[inline(always)]
     fn on_event(&mut self, _now: Instant, _event: TapEvent) {}
 
+    /// Best-effort terminal observation from a driver's destructor. Never wait
+    /// for a lock or capacity, do I/O, or call an untrusted callback here.
+    /// Opt in explicitly: ordinary `on_event` implementations may block.
+    /// A missing receipt leaves the outcome of the submission unknown.
+    #[inline(always)]
+    fn try_on_flush_cancelled(&mut self, _now: Instant, _frame_seq: u64, _submission: u64) {}
+
     #[inline(always)]
     fn on_http_body(&mut self, _now: Instant, _kind: HttpBodyKind, _raw: Bytes) {}
 
@@ -499,6 +584,19 @@ impl<T: WireTap> WireTap for Arc<Mutex<T>> {
             && let Ok(mut guard) = self.lock()
         {
             guard.on_event(now, event);
+        }
+    }
+
+    #[inline]
+    fn try_on_flush_cancelled(&mut self, now: Instant, frame_seq: u64, submission: u64) {
+        if T::ENABLED
+            && let Ok(mut guard) = self.try_lock()
+        {
+            // Catch inside each guard so a failing observer cannot poison
+            // even the innermost shared tap during teardown.
+            let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                guard.try_on_flush_cancelled(now, frame_seq, submission);
+            }));
         }
     }
 
@@ -582,6 +680,12 @@ impl WireTap for MemoryTap {
             .expect("MemoryTap mutex poisoned")
             .push((now, event));
     }
+
+    fn try_on_flush_cancelled(&mut self, now: Instant, frame_seq: u64, submission: u64) {
+        if let Ok(mut events) = self.events.try_lock() {
+            events.push((now, TapEvent::flush_cancelled(frame_seq, submission)));
+        }
+    }
 }
 
 /// A single producer is deliberate. Extra senders would each reserve an extra
@@ -630,6 +734,14 @@ impl BoundedTap {
 }
 
 impl TapEvent {
+    pub fn flush_cancelled(frame_seq: u64, submission: u64) -> Self {
+        Self::Qos(TapQosEvent::FrameDelivery {
+            frame_seq,
+            submission: Some(submission),
+            step: TapDeliveryStep::FlushCancelled,
+        })
+    }
+
     fn retained_size(&self) -> usize {
         use TapHandshakeEvent as H;
         use TapSignalingEvent as S;
@@ -729,6 +841,10 @@ impl WireTap for BoundedTap {
     fn wants_keylog(&self) -> bool {
         self.keylog
     }
+    fn try_on_flush_cancelled(&mut self, now: Instant, frame_seq: u64, submission: u64) {
+        self.on_event(now, TapEvent::flush_cancelled(frame_seq, submission));
+    }
+
     fn on_event(&mut self, now: Instant, mut event: TapEvent) {
         if self.truncated.load(std::sync::atomic::Ordering::Acquire) {
             return;
@@ -750,6 +866,21 @@ impl WireTap for BoundedTap {
             self.remaining -= cost;
         }
     }
+}
+
+#[cfg(test)]
+#[test]
+fn cancelled_flush_obeys_the_bounded_tap_prefix() {
+    let now = Instant::now();
+    let (mut tap, mut rx) = BoundedTap::capture(std::num::NonZeroUsize::MIN, usize::MAX);
+    tap.try_on_flush_cancelled(now, 12, 1);
+    tap.try_on_flush_cancelled(now, 12, 2);
+    assert!(rx.truncated());
+    assert_eq!(
+        futures::executor::block_on(rx.recv()),
+        Some((now, TapEvent::flush_cancelled(12, 1)))
+    );
+    assert!(futures::executor::block_on(rx.recv()).is_none());
 }
 
 #[cfg(test)]

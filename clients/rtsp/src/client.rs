@@ -1,10 +1,14 @@
 //! Thin single-loop Tokio driver (`RtspClient`) driving [`RtspClientEngine`](crate::engine::RtspClientEngine) over TCP (`rtsp://`),
 //! TLS (`rtsps://`), and per-track even/odd UDP RTP/RTCP unicast socket pairs.
 
-use std::{net::SocketAddr, time::Duration};
+use std::{
+    net::SocketAddr,
+    sync::{Arc, Mutex},
+    time::Duration,
+};
 
 use client_utils::{
-    sink::{ClientControl, FrameSink},
+    sink::{ClientControl, DeliveryDriver, FrameSink},
     tap::{NoopTap, WireTap},
     tls::ClientTlsConfig,
 };
@@ -148,9 +152,22 @@ impl<T: WireTap> RtspClient<T> {
         control_rx: Option<&mut mpsc::Receiver<ClientControl>>,
     ) -> RtspClientResult<RtspSessionReport> {
         self.validate_target(&target)?;
-        let delivery =
-            client_utils::sink::DeliveryDriver::new(sink, self.config.session.delivery, true)?;
-        self.run_session(target, delivery, control_rx).await
+        let policy = self.config.session.delivery;
+        if T::ENABLED {
+            // The protocol and sink must publish to the same session even
+            // for taps which cannot be cloned. No shared allocation for NoopTap.
+            let tap = Arc::new(Mutex::new(self.tap));
+            let delivery = DeliveryDriver::new_with_tap(sink, policy, true, &tap)?;
+            RtspClient {
+                config: self.config,
+                tap,
+            }
+            .run_session(target, delivery, control_rx)
+            .await
+        } else {
+            let delivery = DeliveryDriver::new(sink, policy, true)?;
+            self.run_session(target, delivery, control_rx).await
+        }
     }
 
     /// Push (`ANNOUNCE -> SETUP;mode=RECORD -> RECORD`) live [`MediaFrame`]s from `frames_rx`,

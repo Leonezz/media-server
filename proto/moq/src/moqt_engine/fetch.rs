@@ -1,12 +1,17 @@
 //! A standalone FETCH has its own bidi response. A fill belongs to an
 //! existing subscription or update and can only fail on its data stream.
+use std::time::Instant;
+
 use bytes::{Bytes, BytesMut};
 use moq_adapter::egress::FetchWindow;
 use moq_formats::{
-    primitives::{FullTrackName, Location, ObjectId, RequestId},
+    primitives::{
+        FullTrackName, GroupId, Location, ObjectId, PublisherPriority, RequestId,
+        SubscriberPriority,
+    },
     transport::{
         data_streams::{FetchHeader, FetchObjectRecord, FetchRangeKind, FetchStreamState},
-        error_codes::{RequestErrorCode, SessionErrorCode},
+        error_codes::{RequestErrorCode, SessionErrorCode, StreamResetErrorCode},
         kvp::{RawKeyValuePair, RawParamValue},
         messages::{
             DEFAULT_MAX_CONTROL_MESSAGE_SIZE, MSG_FETCH, RequestOkMessage, RequestStreamMessage,
@@ -17,31 +22,53 @@ use moq_formats::{
 use wire_codec::{ByteWriter, WireEncode};
 
 use super::{
-    InboundFetch, MAX_PENDING_STREAMS, MAX_QUEUED_STREAM_BYTES, MoqtSessionEngine,
-    MoqtTransportAction, OutboundUniContext,
+    FillPosition, InboundFetch, MAX_PENDING_STREAMS, MAX_QUEUED_STREAM_BYTES, MoqtSessionEngine,
+    MoqtTransportAction, OutboundUniContext, StreamPriority, deadlines::StreamDeadlines,
 };
 use crate::errors::{MoqProtoError, MoqProtoResult};
-
-const FETCH_PRIORITY: i32 = 500_000;
 
 #[derive(Debug)]
 pub(super) struct OutboundFetch {
     pub(super) subscription: Option<RequestId>,
+    // A later REQUEST_UPDATE cannot change an already accepted Fill (§9.19.15).
+    subscriber: SubscriberPriority,
     stage: Stage,
+    pub(super) deadlines: StreamDeadlines,
+}
+
+struct EncodedFetch {
+    bytes: Bytes,
+    deadlines: StreamDeadlines,
+    first: Option<FirstObject>,
+}
+
+struct FirstObject {
+    group: GroupId,
+    publisher: PublisherPriority,
+    order: GroupOrder,
+}
+
+/// Absolute latest start times for a relay's already ordered FETCH records
+/// (§10.3). An empty vector means no per-record limit. A cached absence at
+/// the end of a range can be represented solely by FIN.
+#[derive(Debug, Default)]
+pub struct FetchDeadlines {
+    pub start_by: Vec<Option<Instant>>,
+    pub fin_by: Option<Instant>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Stage {
     AwaitingFill,
     Sending,
-    ResetAfterHeader,
+    ResetAfterHeader(StreamResetErrorCode),
 }
 
 enum FetchSource<'a> {
     Media(&'a FetchWindow),
     /// Already in the requested order. A range marker describes a gap
     /// relative to its predecessor, so even a stable sort could change it.
-    Relay(&'a [(FetchObjectRecord, Bytes)]),
+    Relay(&'a [(FetchObjectRecord, Bytes)], FetchDeadlines),
 }
 
 fn encode_fetch_ok(
@@ -88,7 +115,9 @@ fn encode_fetch(
     order: GroupOrder,
     source: FetchSource<'_>,
     budget: usize,
-) -> MoqProtoResult<Bytes> {
+) -> MoqProtoResult<EncodedFetch> {
+    let mut first = None;
+    let mut deadlines = StreamDeadlines::default();
     let mut data = BytesMut::new();
     let mut writer = ByteWriter::new(&mut data);
     FetchHeader { request_id }.encode(&mut writer)?;
@@ -96,9 +125,29 @@ fn encode_fetch(
         return Err(MoqProtoError::RequestUnavailable);
     }
     let mut state = FetchStreamState::new(order);
-    let mut append = |record: &FetchObjectRecord, raw: Option<&Bytes>| -> MoqProtoResult<()> {
+    let mut append = |record: &FetchObjectRecord,
+                      raw: Option<&Bytes>,
+                      start_by: Option<Instant>|
+     -> MoqProtoResult<()> {
+        if !deadlines.start_record(writer.len(), start_by) {
+            return Err(MoqProtoError::RequestUnavailable);
+        }
         let payload_len = match record {
-            FetchObjectRecord::Object { payload, .. } => payload.len(),
+            FetchObjectRecord::Object {
+                payload,
+                group_id,
+                publisher_priority,
+                ..
+            } => {
+                // A FETCH can start with a range marker. Use the first
+                // schedulable object in actual wire order, including DESC.
+                first.get_or_insert(FirstObject {
+                    group: *group_id,
+                    publisher: *publisher_priority,
+                    order,
+                });
+                payload.len()
+            }
             _ => 0,
         };
         // Charge the large slices before copying them, then check the
@@ -116,14 +165,24 @@ fn encode_fetch(
         Ok(())
     };
     match source {
-        FetchSource::Media(window) => append_window(order, window, |record| append(&record, None))?,
-        FetchSource::Relay(records) => {
-            for (record, raw) in records {
-                append(record, Some(raw))?;
+        FetchSource::Media(window) => {
+            append_window(order, window, |record| append(&record, None, None))?
+        }
+        FetchSource::Relay(records, limits) => {
+            if !limits.start_by.is_empty() && limits.start_by.len() != records.len() {
+                return Err(MoqProtoError::RequestUnavailable);
             }
+            for (i, (record, raw)) in records.iter().enumerate() {
+                append(record, Some(raw), limits.start_by.get(i).copied().flatten())?;
+            }
+            deadlines.fin = limits.fin_by;
         }
     }
-    Ok(data.freeze())
+    Ok(EncodedFetch {
+        bytes: data.freeze(),
+        deadlines,
+        first,
+    })
 }
 
 /// Media windows are stored in ascending order. Descending order reverses
@@ -160,7 +219,7 @@ fn append_window(
         for object in group {
             append(FetchObjectRecord::Object {
                 group_id: object.group_id,
-                subgroup_id: window.subgroup_id(),
+                subgroup_id: Some(moq_adapter::egress::PackagedMoqObject::SUBGROUP_ID),
                 object_id: object.object_id,
                 publisher_priority: object.publisher_priority,
                 properties: object.properties.clone(),
@@ -206,7 +265,7 @@ impl MoqtSessionEngine {
         id: RequestId,
         track: FullTrackName,
         subscription: Option<RequestId>,
-        order: GroupOrder,
+        order: Option<GroupOrder>,
     ) -> MoqProtoResult<()> {
         if self.inbound_fetches.len() >= MAX_PENDING_STREAMS
             || self.inbound_fetches.contains_key(&id)
@@ -218,14 +277,20 @@ impl MoqtSessionEngine {
             InboundFetch {
                 track,
                 subscription,
-                state: FetchStreamState::new(order),
+                state: order.map(FetchStreamState::new),
+                deferred_reads: Vec::new(),
                 stream_id: None,
             },
         );
         Ok(())
     }
 
-    pub(super) fn expect_outbound_fill(&mut self, subscription: RequestId, id: RequestId) {
+    pub(super) fn expect_outbound_fill(
+        &mut self,
+        subscription: RequestId,
+        id: RequestId,
+        subscriber: SubscriberPriority,
+    ) {
         if self.outbound_fetches.len() >= MAX_PENDING_STREAMS {
             return self.fail_session(
                 SessionErrorCode::InternalError,
@@ -236,7 +301,9 @@ impl MoqtSessionEngine {
             id,
             OutboundFetch {
                 subscription: Some(subscription),
+                subscriber,
                 stage: Stage::AwaitingFill,
+                deadlines: StreamDeadlines::default(),
             },
         );
     }
@@ -269,13 +336,14 @@ impl MoqtSessionEngine {
         largest: Option<Location>,
         track_properties: Vec<RawKeyValuePair>,
         records: &[(FetchObjectRecord, Bytes)],
+        deadlines: FetchDeadlines,
     ) -> bool {
         self.respond_fetch(
             id,
             order,
             largest,
             track_properties,
-            FetchSource::Relay(records),
+            FetchSource::Relay(records, deadlines),
         )
     }
 
@@ -306,7 +374,11 @@ impl MoqtSessionEngine {
             }
         };
         let budget = self.fetch_byte_budget().saturating_sub(ok.len());
-        let bytes = match encode_fetch(id, order, source, budget) {
+        let EncodedFetch {
+            bytes,
+            deadlines,
+            first,
+        } = match encode_fetch(id, order, source, budget) {
             Ok(bytes) => bytes,
             Err(error) => {
                 let code = match error {
@@ -317,18 +389,22 @@ impl MoqtSessionEngine {
                 return false;
             }
         };
-        if !self.write_encoded_response(sid, name, ok, true) {
+        // §3.2.4 keeps the request stream cancellable while the data
+        // stream is queued or in flight, including after an initiator FIN.
+        if !self.write_encoded_response(sid, name, ok, false) {
             return false;
         }
-        self.finish_peer_request(id);
+        self.establish_peer_stream(sid);
         self.outbound_fetches.insert(
             id,
             OutboundFetch {
                 subscription: None,
+                subscriber: self.peer_req_streams[&sid].fetch_priority,
                 stage: Stage::Sending,
+                deadlines,
             },
         );
-        self.queue_fetch_stream(id, bytes, true);
+        self.queue_fetch_stream(id, bytes, true, first);
         true
     }
 
@@ -343,8 +419,9 @@ impl MoqtSessionEngine {
         id: RequestId,
         order: GroupOrder,
         records: &[(FetchObjectRecord, Bytes)],
+        deadlines: FetchDeadlines,
     ) -> bool {
-        self.respond_fill(id, order, FetchSource::Relay(records))
+        self.respond_fill(id, order, FetchSource::Relay(records, deadlines))
     }
 
     fn respond_fill(&mut self, id: RequestId, order: GroupOrder, source: FetchSource<'_>) -> bool {
@@ -356,12 +433,15 @@ impl MoqtSessionEngine {
             return false;
         }
         match encode_fetch(id, order, source, self.fetch_byte_budget()) {
-            Ok(bytes) => {
-                self.outbound_fetches
-                    .get_mut(&id)
-                    .expect("registered fill")
-                    .stage = Stage::Sending;
-                self.queue_fetch_stream(id, bytes, true);
+            Ok(EncodedFetch {
+                bytes,
+                deadlines,
+                first,
+            }) => {
+                let fetch = self.outbound_fetches.get_mut(&id).expect("registered fill");
+                fetch.stage = Stage::Sending;
+                fetch.deadlines = deadlines;
+                self.queue_fetch_stream(id, bytes, true, first);
                 true
             }
             Err(_) => {
@@ -408,25 +488,146 @@ impl MoqtSessionEngine {
     /// §3.4.1. When no media can be supplied, the subscriber still needs
     /// the FETCH_HEADER to attribute the reset to this particular fill.
     pub fn abort_fill(&mut self, id: RequestId) {
+        if self
+            .outbound_fetches
+            .get(&id)
+            .is_some_and(|f| f.stage == Stage::AwaitingFill)
+        {
+            self.fail_fetch(id, StreamResetErrorCode::InternalError);
+        }
+    }
+
+    /// Includes data handed to QUIC until FIN acknowledgement, STOP or reset.
+    pub fn has_outbound_fetch(&self, id: RequestId) -> bool {
+        self.outbound_fetches.contains_key(&id)
+    }
+
+    /// §12.1 requires a reset even after a downstream FETCH or Fill was
+    /// accepted. The relay identifies the exact affected request.
+    pub fn fail_malformed_fetch(&mut self, id: RequestId) {
+        self.fail_fetch(id, StreamResetErrorCode::MalformedTrack);
+    }
+
+    pub(crate) fn fetch_reset_code(&self, id: RequestId) -> Option<StreamResetErrorCode> {
+        match self.outbound_fetches.get(&id)?.stage {
+            Stage::ResetAfterHeader(code) => Some(code),
+            _ => None,
+        }
+    }
+
+    pub(super) fn expire_fetches(&mut self) {
+        let expired: Vec<_> = self
+            .outbound_fetches
+            .iter()
+            .filter_map(|(&id, f)| {
+                f.deadlines
+                    .next()
+                    .is_some_and(|at| at <= self.now)
+                    .then_some(id)
+            })
+            .collect();
+        for id in expired {
+            // Neither a stale object nor a clean FIN can replace the promised
+            // response. Preserve the FETCH_HEADER so the peer can identify it.
+            self.fail_fetch(id, StreamResetErrorCode::InternalError);
+        }
+    }
+
+    pub(crate) fn writable_fetch(&self, id: RequestId, now: Instant) -> bool {
+        self.outbound_fetches.get(&id).is_some_and(|f| {
+            f.stage == Stage::Sending && f.deadlines.next().is_none_or(|at| at > now)
+        })
+    }
+
+    pub(crate) fn set_fetch_prefix(&mut self, id: RequestId, len: usize) {
+        if let Some(f) = self.outbound_fetches.get_mut(&id) {
+            f.deadlines.set_prefix(len);
+        }
+    }
+
+    pub(crate) fn accepted_fetch_bytes(&mut self, id: RequestId, len: usize) {
+        if let Some(f) = self.outbound_fetches.get_mut(&id) {
+            f.deadlines.written(len);
+        }
+    }
+
+    pub(crate) fn accepted_fetch_fin(&mut self, id: RequestId) {
+        if let Some(f) = self.outbound_fetches.get_mut(&id) {
+            f.deadlines.fin = None;
+        }
+    }
+
+    fn fail_fetch(&mut self, id: RequestId, code: StreamResetErrorCode) {
         let Some(fetch) = self.outbound_fetches.get_mut(&id) else {
             return;
         };
-        if fetch.stage != Stage::AwaitingFill {
+        let previous = fetch.stage;
+        if matches!(previous, Stage::ResetAfterHeader(_)) {
             return;
         }
-        let Ok(bytes) = (FetchHeader { request_id: id }).encode_to_bytes() else {
-            return self.fail_session(SessionErrorCode::InternalError, "cannot encode fill header");
+        fetch.stage = Stage::ResetAfterHeader(code);
+        fetch.deadlines = StreamDeadlines::default();
+        let pending = self.pending_actions.iter_mut().find(|action| {
+            matches!(action,
+            MoqtTransportAction::OpenUniDataStream {
+                context: OutboundUniContext::Fetch { request_id, .. }, ..
+            } if *request_id == id)
+        });
+        if previous == Stage::Sending && pending.is_none() {
+            self.pending_actions
+                .push(MoqtTransportAction::FailFetch { request_id: id });
+            return;
+        }
+        let Ok(header) = (FetchHeader { request_id: id }).encode_to_bytes() else {
+            return self.fail_session(
+                SessionErrorCode::InternalError,
+                "cannot encode fetch header",
+            );
         };
-        fetch.stage = Stage::ResetAfterHeader;
-        self.queue_fetch_stream(id, bytes, false);
+        if let Some(MoqtTransportAction::OpenUniDataStream {
+            initial_bytes, fin, ..
+        }) = pending
+        {
+            *initial_bytes = header;
+            *fin = false;
+        } else {
+            self.queue_fetch_stream(id, header, false, None);
+        }
     }
 
-    fn queue_fetch_stream(&mut self, request_id: RequestId, initial_bytes: Bytes, fin: bool) {
+    fn queue_fetch_stream(
+        &mut self,
+        request_id: RequestId,
+        initial_bytes: Bytes,
+        fin: bool,
+        first: Option<FirstObject>,
+    ) {
+        let fetch = &self.outbound_fetches[&request_id];
+        let priority = StreamPriority {
+            subscriber: fetch.subscriber,
+            publisher: first
+                .as_ref()
+                .map(|object| object.publisher)
+                .unwrap_or_default(),
+            order: first
+                .as_ref()
+                .map(|object| object.order)
+                .unwrap_or_default(),
+        };
+        let fill = fetch
+            .subscription
+            .and_then(|id| self.subscriptions.get(&id)?.alias())
+            .zip(first)
+            .map(|(track_alias, object)| FillPosition {
+                track_alias,
+                group_id: object.group,
+            });
         self.pending_actions
             .push(MoqtTransportAction::OpenUniDataStream {
                 context: OutboundUniContext::Fetch {
                     request_id,
-                    priority: FETCH_PRIORITY,
+                    priority,
+                    fill,
                 },
                 initial_bytes,
                 fin,
@@ -451,8 +652,25 @@ impl MoqtSessionEngine {
         }
     }
 
+    /// A peer STOP on a standalone data stream cancels the request too.
+    /// A Fill has an independent lifetime and leaves the parent open.
+    pub(crate) fn notify_fetch_stopped(&mut self, id: RequestId) {
+        if let Some(fetch) = self.outbound_fetches.remove(&id)
+            && fetch.subscription.is_none()
+            && let Some(&sid) = self.peer_req_id_to_stream.get(&id)
+        {
+            self.cancel_peer_stream(sid);
+        }
+    }
+
     pub(crate) fn notify_fetch_finished(&mut self, id: RequestId) {
-        self.outbound_fetches.remove(&id);
+        if let Some(fetch) = self.outbound_fetches.remove(&id)
+            && fetch.subscription.is_none()
+            && let Some(&sid) = self.peer_req_id_to_stream.get(&id)
+        {
+            self.send_fin(sid);
+            self.finish_peer_request(id);
+        }
     }
 }
 
@@ -484,9 +702,10 @@ mod tests {
             encode_fetch(
                 RequestId(u64::MAX),
                 GroupOrder::Ascending,
-                FetchSource::Relay(&records),
+                FetchSource::Relay(&records, FetchDeadlines::default()),
                 budget,
             )
+            .map(|encoded| encoded.bytes)
         };
         let wire = encode(MAX_QUEUED_STREAM_BYTES).unwrap();
         for budget in 0..wire.len() {
@@ -506,7 +725,7 @@ mod tests {
             object: ObjectId(3),
         };
         let window = publisher.fetch_window(MoqStandardTrackKind::Video, Location::ZERO, last);
-        let wire = encode_fetch(
+        let EncodedFetch { bytes: wire, .. } = encode_fetch(
             RequestId(2),
             GroupOrder::Descending,
             FetchSource::Media(&window),

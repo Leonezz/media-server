@@ -140,6 +140,45 @@ pub(super) fn subscribed_publisher<const N: usize>() -> (MoqtSessionEngine, [Tra
 }
 
 #[test]
+fn scheduled_media_uses_the_subscription_and_the_actual_subgroup_header() {
+    let (mut client, mut publisher) = pair();
+    let subscriber = SubscriberPriority(5);
+    let id = client.send_server_subscribe(track(), subscriber).unwrap();
+    open(&mut client, &mut publisher, id);
+    let alias = publisher
+        .accept_subscribe(id, &track(), None, vec![])
+        .unwrap();
+    publisher.poll();
+    let obj = PackagedMoqObject {
+        track: MoqStandardTrackKind::Video,
+        group_id: GroupId(1_800_000_000_000_000),
+        object_id: ObjectId(0),
+        publisher_priority: PublisherPriority(96),
+        properties: vec![],
+        payload: Bytes::from_static(b"keyframe"),
+        is_keyframe: true,
+    };
+    assert!(
+        publisher
+            .send_subgroup_object(alias, &obj, GroupOrder::Ascending)
+            .unwrap()
+    );
+    let actions = publisher.drain_actions();
+    let [
+        MoqtTransportAction::OpenUniDataStream {
+            context: OutboundUniContext::Subgroup { priority, .. },
+            ..
+        },
+    ] = actions.as_slice()
+    else {
+        panic!("{actions:?}")
+    };
+    assert_eq!(priority.subscriber, subscriber);
+    assert_eq!(priority.publisher, obj.publisher_priority);
+    assert_eq!(priority.order, GroupOrder::Ascending);
+}
+
+#[test]
 fn video_window_eviction_and_backpressure_are_scoped_to_one_alias() {
     let (mut publisher, [first, second]) = subscribed_publisher();
     publisher.cfg.max_pending_video_groups = std::num::NonZeroUsize::new(2).unwrap();

@@ -943,7 +943,8 @@ mod tests {
                 },
             ));
             let now = time::Instant::now().into_std();
-            let mut media = playback::new(&mut sink, &client.config.session, false).unwrap();
+            let mut media =
+                playback::new(&mut sink, &client.config.session, false, &client.tap).unwrap();
             queue_blocked_prefix(&mut media).await;
             let mut session = build_mock_session(
                 now,
@@ -1279,7 +1280,8 @@ mod tests {
             } else {
                 let (frame_tx, mut frame_rx) = mpsc::channel(4);
                 let mut sink = client_utils::sink::TokioMpscMediaSink::new(frame_tx);
-                let mut media = playback::new(&mut sink, &client.config.session, false).unwrap();
+                let mut media =
+                    playback::new(&mut sink, &client.config.session, false, &client.tap).unwrap();
                 media
                     .on_event(WebRtcClientEvent::MediaFrame(Box::new(
                         client_utils::sink::SequencedMediaFrame {

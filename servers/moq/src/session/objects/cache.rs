@@ -1,5 +1,6 @@
 //! One bounded object history per full track name. An absent cache entry
 //! means Unknown. Only explicit publisher evidence can close a gap (§3.2.3).
+use super::history::{Coverage, Extent};
 use std::{
     collections::{BTreeMap, VecDeque, hash_map::RandomState},
     hash::BuildHasher,
@@ -30,6 +31,7 @@ pub(super) struct Cache {
     arrival: VecDeque<Arrival>,
     body_bytes: usize,
     largest: Option<Location>,
+    #[cfg(test)]
     selection_expires: Option<Instant>,
     hashes: RandomState,
 }
@@ -37,10 +39,11 @@ pub(super) struct Cache {
 enum Arrival {
     Object(Location),
     Absent(Proof<(Location, Location)>),
+    Gone(Proof<(Location, Location)>),
 }
 
 #[derive(Default, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
-enum End {
+pub(super) enum End {
     #[default]
     Open,
     Group,
@@ -165,7 +168,8 @@ impl Cache {
 
     /// Deadline of the last selection, including any implicit gaps and
     /// emitted end markers. Hand this to the sender alongside the batch.
-    pub(super) fn earliest_expiry(&self) -> Option<Instant> {
+    #[cfg(test)]
+    fn earliest_expiry(&self) -> Option<Instant> {
         self.selection_expires
     }
 
@@ -208,6 +212,7 @@ impl Cache {
     ) -> Result<(bool, ObjectPropertySummary), MalformedTrack> {
         match event {
             ObjectEvent::MalformedTrack => Err(MalformedTrack),
+            ObjectEvent::Started { .. } => Ok((false, ObjectPropertySummary::default())),
             ObjectEvent::Live {
                 object,
                 received_at,
@@ -348,6 +353,15 @@ impl Cache {
             Some(_) => return Err(MalformedTrack),
             None => end,
         };
+        self.absent_range(start, end, expires)
+    }
+
+    fn absent_range(
+        &mut self,
+        start: Location,
+        end: Location,
+        expires: Option<Instant>,
+    ) -> Result<(), MalformedTrack> {
         if self
             .entries
             .range(start..=end)
@@ -562,79 +576,28 @@ impl Cache {
 
 // Lexicographic (group, object) order is the full unsigned 128-bit domain.
 // Work on interval endpoints only, even for a range spanning 2^64 groups.
-fn index(at: Location) -> u128 {
+pub(super) fn index(at: Location) -> u128 {
     (u128::from(at.group.0) << u64::BITS) | u128::from(at.object.0)
 }
 
-fn position(index: u128) -> Location {
+pub(super) fn position(index: u128) -> Location {
     Location {
         group: GroupId((index >> u64::BITS) as u64),
         object: ObjectId(index as u64),
     }
 }
 
-fn last_in(group: GroupId) -> Location {
+pub(super) fn last_in(group: GroupId) -> Location {
     Location {
         group,
         object: ObjectId(u64::MAX),
     }
 }
 
-#[derive(Clone, Copy)]
-enum Evidence<'a> {
-    Available(&'a Entry),
-    Absent(Option<Instant>),
-    Missing,
-}
-
-#[derive(Clone, Copy)]
-struct Interval<'a> {
-    start: u128,
-    end: u128,
-    evidence: Evidence<'a>,
-}
-
-impl<'a> Interval<'a> {
-    fn absent(start: u128, end: u128, expires: Option<Instant>) -> Self {
-        Self {
-            start,
-            end,
-            evidence: Evidence::Absent(expires),
-        }
-    }
-
-    /// Descending order reverses groups, never the objects in a group.
-    /// A run through whole groups needs just one end-of-range indicator.
-    fn ordered(self, order: GroupOrder, output: &mut Vec<Self>) {
-        let lo = position(self.start).group;
-        let hi = position(self.end).group;
-        if order == GroupOrder::Ascending || lo == hi {
-            output.push(self);
-            return;
-        }
-        let left = index(last_in(lo));
-        let right = index(Location {
-            group: hi,
-            object: ObjectId(0),
-        });
-        output.push(Self { end: left, ..self });
-        if left + 1 < right {
-            output.push(Self {
-                start: left + 1,
-                end: index(last_in(GroupId(lo.0 + 1))),
-                ..self
-            });
-        }
-        output.push(Self {
-            start: right,
-            ..self
-        });
-    }
-}
-
 impl Cache {
     /// A complete selection is safe to serialize with implicit absent gaps.
     /// Any unknown span must first be offered to the upstream fetch owner.
+    #[cfg(test)]
     pub(super) fn fetch(
         &mut self,
         start: Location,
@@ -645,7 +608,8 @@ impl Cache {
         self.select(start, end, order, now, None)
     }
 
-    pub(super) fn fetch_with_gaps(
+    #[cfg(test)]
+    fn fetch_with_gaps(
         &mut self,
         start: Location,
         end: Location,
@@ -657,6 +621,131 @@ impl Cache {
             .unwrap_or_default()
     }
 
+    /// A history request knows both ends of the interval, even for the
+    /// first indicator in a response. Only authoritative answers are retained.
+    pub(super) fn remember_gap(
+        &mut self,
+        range: Extent,
+        kind: FetchRangeKind,
+        expires: Option<Instant>,
+    ) -> Result<(), MalformedTrack> {
+        let Extent { start, end } = range;
+        if kind == FetchRangeKind::NonExistent {
+            return self.absent_range(start, end, expires);
+        }
+        if kind == FetchRangeKind::Gone {
+            let proof = Proof {
+                value: (start, end),
+                expires,
+            };
+            for item in &mut self.arrival {
+                if let Arrival::Gone(prior) = item
+                    && prior.value == proof.value
+                {
+                    prior.include(proof);
+                    return Ok(());
+                }
+            }
+            self.remember(Arrival::Gone(proof));
+            self.trim_bodies();
+        }
+        Ok(())
+    }
+
+    /// Present every still-valid proof with its individual lifetime. The
+    /// history owner orders the result and requests only uncovered ranges.
+    pub(super) fn coverage(&mut self, window: Extent, now: Instant) -> Coverage {
+        let mut facts = Coverage::new(window);
+        let mut ends = BTreeMap::new();
+        for item in &self.arrival {
+            let (proof, kind) = match item {
+                Arrival::Object(_) => continue,
+                Arrival::Absent(proof) => (proof, FetchRangeKind::NonExistent),
+                Arrival::Gone(proof) => (proof, FetchRangeKind::Gone),
+            };
+            if proof.fresh(now) {
+                facts.gap(proof.value.0, proof.value.1, kind, proof.expires);
+            }
+        }
+        let mut absent = |start, end, expires| {
+            facts.gap(
+                position(start),
+                position(end),
+                FetchRangeKind::NonExistent,
+                expires,
+            );
+        };
+        for (&at, entry) in &mut self.entries {
+            if !entry.fresh(now) {
+                self.body_bytes -= entry.remove_body();
+            }
+            let id = index(at);
+            if entry.prior_groups.fresh(now)
+                && let Some(gap) = entry.prior_groups.value.filter(|n| *n != 0)
+            {
+                let base = id - u128::from(at.object.0);
+                absent(
+                    base - (u128::from(gap) << u64::BITS),
+                    base - 1,
+                    entry.prior_groups.expires,
+                );
+            }
+            if entry.prior_objects.fresh(now)
+                && let Some(gap) = entry.prior_objects.value.filter(|n| *n != 0)
+            {
+                absent(id - u128::from(gap), id - 1, entry.prior_objects.expires);
+            }
+            let normal = entry.status == ObjectStatus::Normal;
+            if entry.end.value != End::Open && entry.end.fresh(now) {
+                // Subscription status is exclusive. FETCH and FIN name
+                // the last actual object instead.
+                let bound = if entry.end.value == End::Track {
+                    u128::MAX
+                } else {
+                    index(last_in(at.group))
+                };
+                if let Some(first) = id.checked_add(u128::from(normal)).filter(|n| *n <= bound) {
+                    absent(first, bound, entry.end.expires);
+                }
+                if let Some(last) = id.checked_sub(u128::from(!normal))
+                    && (entry.end.value == End::Track || position(last).group == at.group)
+                {
+                    ends.entry(last)
+                        .and_modify(|prior: &mut Proof<End>| prior.include(entry.end))
+                        .or_insert(entry.end);
+                }
+            }
+        }
+        for (&at, entry) in self.entries.range(window.start..=window.end) {
+            let Some(body) = entry
+                .body
+                .as_ref()
+                .filter(|_| entry.status == ObjectStatus::Normal)
+            else {
+                continue;
+            };
+            let boundary = ends
+                .get(&index(at))
+                .map_or((End::Open, None), |end| (end.value, end.expires));
+            let record = FetchObjectRecord::Object {
+                group_id: at.group,
+                subgroup_id: entry.subgroup,
+                object_id: at.object,
+                publisher_priority: entry.priority,
+                properties: Vec::new(),
+                payload: body.payload.clone(),
+            };
+            facts.object(
+                at,
+                (record, body.properties.clone()),
+                entry.expires,
+                boundary,
+            );
+        }
+        facts
+    }
+
+    #[cfg(test)]
     fn select(
         &mut self,
         start: Location,
@@ -669,166 +758,27 @@ impl Cache {
         if start > end {
             return None;
         }
-        let mut facts = Vec::new();
-        let mut ends = BTreeMap::new();
-        for item in &self.arrival {
-            if let Arrival::Absent(proof) = item
-                && proof.fresh(now)
-            {
-                let (first, last) = proof.value;
-                facts.push(Interval::absent(index(first), index(last), proof.expires));
-            }
+        let window = Extent { start, end };
+        let mut selection = Coverage::new(window);
+        selection.refresh(self.coverage(window, now), now).ok()?;
+        if missing.is_none() && selection.missing(order).is_some() {
+            return None;
         }
-        for (&at, entry) in &mut self.entries {
-            if !entry.fresh(now) {
-                self.body_bytes -= entry.remove_body();
-            }
-            let id = index(at);
-            if entry.prior_groups.fresh(now)
-                && let Some(gap) = entry.prior_groups.value.filter(|n| *n != 0)
-            {
-                let base = id - u128::from(at.object.0);
-                facts.push(Interval::absent(
-                    base - (u128::from(gap) << u64::BITS),
-                    base - 1,
-                    entry.prior_groups.expires,
-                ));
-            }
-            if entry.prior_objects.fresh(now)
-                && let Some(gap) = entry.prior_objects.value.filter(|n| *n != 0)
-            {
-                facts.push(Interval::absent(
-                    id - u128::from(gap),
-                    id - 1,
-                    entry.prior_objects.expires,
-                ));
-            }
-            let normal = entry.status == ObjectStatus::Normal;
-            if entry.end.value != End::Open && entry.end.fresh(now) {
-                // A subscription status is an exclusive bound, whereas a
-                // FETCH indicator or FIN names the last actual object.
-                let bound = if entry.end.value == End::Track {
-                    u128::MAX
-                } else {
-                    index(last_in(at.group))
-                };
-                if let Some(first) = id.checked_add(u128::from(normal)).filter(|n| *n <= bound) {
-                    facts.push(Interval::absent(first, bound, entry.end.expires));
-                }
-                if let Some(last) = id.checked_sub(u128::from(!normal))
-                    && (entry.end.value == End::Track || position(last).group == at.group)
-                {
-                    ends.entry(last)
-                        .and_modify(|prior: &mut Proof<End>| prior.include(entry.end))
-                        .or_insert(entry.end);
-                }
-            }
-            if normal && entry.body.is_some() {
-                facts.push(Interval {
-                    start: id,
-                    end: id,
-                    evidence: Evidence::Available(entry),
-                });
-            }
-        }
-        facts.sort_unstable_by_key(|f| f.start);
-        let mut ordered = Vec::new();
-        let limit = index(end);
-        let mut next = Some(index(start));
-        for fact in facts {
-            let Some(cursor) = next else { break };
-            if fact.end < cursor || fact.start > limit {
-                continue;
-            }
-            if fact.start > cursor {
-                missing?;
-                Interval {
-                    start: cursor,
-                    end: fact.start - 1,
-                    evidence: Evidence::Missing,
-                }
-                .ordered(order, &mut ordered);
-            }
-            let stop = fact.end.min(limit);
-            Interval {
-                start: fact.start.max(cursor),
-                end: stop,
-                ..fact
-            }
-            .ordered(order, &mut ordered);
-            next = stop.checked_add(1).filter(|n| *n <= limit);
-        }
-        if let Some(cursor) = next {
-            missing?;
-            Interval {
-                start: cursor,
-                end: limit,
-                evidence: Evidence::Missing,
-            }
-            .ordered(order, &mut ordered);
-        }
-        if order == GroupOrder::Descending {
-            ordered.sort_unstable_by_key(|part| {
-                let at = position(part.start);
-                (std::cmp::Reverse(at.group), at.object)
-            });
-        }
-        let mut records = Vec::new();
-        let mut absent = None;
-        let mut expires: Option<Instant> = None;
-        let mut include_expiry =
-            |at: Option<Instant>| expires = expires.into_iter().chain(at).min();
-        for part in ordered {
-            let at = position(part.end);
-            match part.evidence {
-                Evidence::Absent(deadline) => {
-                    include_expiry(deadline);
-                    absent = Some(at);
-                }
-                Evidence::Missing => {
-                    // Default gaps preceding real objects need no indicator.
-                    // Before an unknown span, explicitly split a known absent prefix.
-                    if let Some(through) = absent.take()
-                        && !matches!(records.last(), Some((FetchObjectRecord::EndOfGroup | FetchObjectRecord::EndOfTrack, _))
-                            if previous_location(&records).is_some_and(|prior| prior.group == through.group))
-                    {
-                        mark(&mut records, through, FetchRangeKind::NonExistent);
-                    }
-                    mark(&mut records, at, missing?);
-                }
-                Evidence::Available(entry) => {
-                    absent = None;
-                    include_expiry(entry.expires);
-                    let body = entry.body.as_ref().expect("available object");
-                    records.push((
-                        FetchObjectRecord::Object {
-                            group_id: at.group,
-                            subgroup_id: entry.subgroup,
-                            object_id: at.object,
-                            publisher_priority: entry.priority,
-                            properties: Vec::new(),
-                            payload: body.payload.clone(),
-                        },
-                        body.properties.clone(),
-                    ));
-                    if let Some(end) = ends.get(&part.end) {
-                        include_expiry(end.expires);
-                        let marker = match end.value {
-                            End::Track => FetchObjectRecord::EndOfTrack,
-                            End::Group => FetchObjectRecord::EndOfGroup,
-                            End::Open => unreachable!("only explicit ends are indexed"),
-                        };
-                        records.push((marker, Bytes::new()));
-                    }
-                }
-            }
-        }
-        self.selection_expires = expires;
-        Some(records)
+        self.selection_expires = selection.earliest_expiry();
+        let mut result = selection
+            .finish(
+                order,
+                None,
+                vec![],
+                missing.unwrap_or(FetchRangeKind::Unknown),
+            )
+            .ok()?;
+        result.compact();
+        Some(result.records)
     }
 }
 
-pub(super) fn previous_location(records: &[(FetchObjectRecord, Bytes)]) -> Option<Location> {
+fn previous_location(records: &[(FetchObjectRecord, Bytes)]) -> Option<Location> {
     match &records.last()?.0 {
         FetchObjectRecord::Object {
             group_id,
@@ -854,26 +804,24 @@ fn mark(records: &mut Records, end: Location, kind: FetchRangeKind) {
     records.push((FetchObjectRecord::EndOfRange { kind, end }, Bytes::new()));
 }
 
-/// Finish a verified upstream prefix after failure or timeout. Never infer
-/// Gone from unavailable data. An end marker already covers its group tail.
-/// If the suffix would exceed the record budget, leave the prefix untouched.
-pub(super) fn append_missing(
-    records: &mut Records,
+/// A clean FIN proves these trailing gaps. On interruption the very same
+/// gaps need explicit markers. An end indicator already covers its group.
+pub(super) fn missing_ends(
+    records: &[(FetchObjectRecord, Bytes)],
     start: Location,
     end: Location,
     order: GroupOrder,
-    kind: FetchRangeKind,
-) -> bool {
+) -> [Option<Location>; 2] {
     if start > end {
-        return true;
+        return [None, None];
     }
     let prior = previous_location(records);
-    let (tail, earlier) = if order == GroupOrder::Ascending || start.group == end.group {
+    if order == GroupOrder::Ascending || start.group == end.group {
         let complete = matches!(records.last(), Some((FetchObjectRecord::EndOfTrack, _)));
-        (
+        [
             (!complete && prior.is_none_or(|at| at < end)).then_some(end),
             None,
-        )
+        ]
     } else {
         let group = prior.map_or(end.group, |at| at.group);
         let limit = if group == end.group {
@@ -881,17 +829,30 @@ pub(super) fn append_missing(
         } else {
             last_in(group)
         };
-        (
+        [
             prior.is_none_or(|at| at < limit).then_some(limit),
             (group > start.group).then_some(last_in(start.group)),
-        )
-    };
-    let required = usize::from(tail.is_some()) + usize::from(earlier.is_some());
+        ]
+    }
+}
+
+/// Finish a verified upstream prefix after failure or timeout. Never infer
+/// Gone from unavailable data. If the suffix would exceed the record budget,
+/// leave the prefix untouched.
+pub(super) fn append_missing(
+    records: &mut Records,
+    start: Location,
+    end: Location,
+    order: GroupOrder,
+    kind: FetchRangeKind,
+) -> bool {
+    let missing = missing_ends(records, start, end, order);
+    let required = missing.iter().flatten().count();
     if required > MAX_ITEMS.saturating_sub(records.len()) {
         return false;
     }
     records.reserve_exact(required);
-    for at in [tail, earlier].into_iter().flatten() {
+    for at in missing.into_iter().flatten() {
         mark(records, at, kind);
     }
     true

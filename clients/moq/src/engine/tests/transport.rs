@@ -27,7 +27,7 @@ impl QuicLink {
         Self::connect(
             MoqSessionMode::Push {
                 publish_mode: MoqPublishMode::PublishTracks,
-                audio_over_datagram: false,
+                started_at: SystemTime::UNIX_EPOCH,
             },
             true,
             None,
@@ -108,7 +108,7 @@ impl QuicLink {
     pub(super) async fn before_setup(mode: MoqPublishMode) -> Self {
         Self::before_setup_mode(MoqSessionMode::Push {
             publish_mode: mode,
-            audio_over_datagram: false,
+            started_at: SystemTime::UNIX_EPOCH,
         })
         .await
     }
