@@ -9,9 +9,13 @@ use oxideav_h266::{
     },
     leaf_cu::{CuPredMode, LeafCuInfo, LeafCuResidual},
     reconstruct::PictureBuffer,
+    slice_header::SliceType,
 };
 
-use super::{CELL, DecodeError, FILTER, Motion, Result, VvcReferenceSource, transforms::Layout};
+use super::{
+    CELL, DecodeError, FILTER, Motion, Result, VvcReferenceSource,
+    transforms::{IntraGrid, Layout},
+};
 use crate::decode::{
     blocks::Capture,
     rpr::{Sampler, max_tb_size},
@@ -104,8 +108,8 @@ impl ProjectedTiles {
         if self.cus.len() != self.motion.len() || self.cus.len() != self.trees.len() {
             return Err(DecodeError::InconsistentPicture);
         }
-        // §7.3.11.4. A local dual tree replaces the chroma partitions
-        // of its region only. Both grids include every single-tree CU.
+        // §7.3.11.4. Each tree contributes its own partitions. In a
+        // local dual tree both grids also include every single-tree CU.
         let mut chroma = None;
         if self.trees.iter().any(|&t| t != TreeType::SingleTree) {
             let mut components = Vec::with_capacity(self.cus.len());
@@ -181,7 +185,19 @@ pub(super) fn coded_leaf(
         .partition
         .as_ref()
         .is_some_and(|p| p.num_tiles_in_pic > 1);
-    let Some(layout) = Layout::derive(cu, tus, max_tb_size(walker), tiled)? else {
+    let intra = if !tiled {
+        IntraGrid::Disabled
+    } else if walker.slice_header().sh_slice_type == SliceType::I
+        && walker
+            .sps()
+            .partition_constraints
+            .qtbtt_dual_tree_intra_flag
+    {
+        IntraGrid::Dual
+    } else {
+        IntraGrid::Joint
+    };
+    let Some(layout) = Layout::derive(cu, tus, max_tb_size(walker), intra)? else {
         return Ok(None);
     };
     let (_, qp_y) =

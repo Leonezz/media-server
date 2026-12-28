@@ -12,6 +12,24 @@ use oxideav_h266::{
 use super::{DecodeError, Rect, Result};
 use crate::decode::rpr::TransformUnit;
 
+// Oversized intra TUs require a per-tile walker. A dual-tree SPS
+// activates separate luma and chroma grids only in I slices.
+pub(super) enum IntraGrid {
+    Disabled,
+    Joint,
+    Dual,
+}
+
+impl IntraGrid {
+    fn includes(self, tree: TreeType) -> bool {
+        match self {
+            Self::Disabled => false,
+            Self::Joint => tree == TreeType::SingleTree,
+            Self::Dual => tree != TreeType::SingleTree,
+        }
+    }
+}
+
 pub(super) enum Layout {
     Single,
     Split(TbSplit),
@@ -23,7 +41,7 @@ impl Layout {
         info: &LeafCuInfo,
         residual: &LeafCuResidual,
         max: u32,
-        tiled: bool,
+        intra: IntraGrid,
     ) -> Result<Option<Self>> {
         let oversized = info.cb_width.max(info.cb_height) > max;
         match (info.pred_mode, info.tree) {
@@ -32,12 +50,15 @@ impl Layout {
                     isp_layout(info, residual)?.map_or(Self::Single, Self::Split),
                 ));
             }
-            // §§7.3.11.9 and 8.4.5.1. Across RPR tiles, intra
+            // §§7.3.11.9 and 8.4.5.1. Across tiles, intra
             // predictions above MaxTbSizeY use the same grid as inter.
             // Require the complete transform leaves used by intra_tiles.
             // The single-tile SbTMVP pass keeps its own admission limit.
-            (CuPredMode::Intra, TreeType::SingleTree)
-                if tiled && oversized && max == 32 && !residual.inter_tus.is_empty() => {}
+            (CuPredMode::Intra, tree)
+                if intra.includes(tree)
+                    && oversized
+                    && max == 32
+                    && !residual.inter_tus.is_empty() => {}
             (CuPredMode::Inter, TreeType::SingleTree) => {}
             _ => return Ok(None),
         }
@@ -96,7 +117,13 @@ impl Layout {
             if x >= map.y[0].len() || y >= map.y.len() {
                 return Err(DecodeError::InconsistentPicture);
             }
-            [map.y[y][x], map.cb[y][x], map.cr[y][x], map.jc2[y][x]] = flags(&unit);
+            let coded = flags(&unit);
+            if (info.tree == TreeType::DualTreeLuma && coded[1..].contains(&true))
+                || (info.tree == TreeType::DualTreeChroma && coded[0])
+            {
+                return Err(DecodeError::InconsistentPicture);
+            }
+            [map.y[y][x], map.cb[y][x], map.cr[y][x], map.jc2[y][x]] = coded;
         }
         Ok(Some(Self::Tiled(map)))
     }
@@ -187,7 +214,9 @@ mod tests {
                 .collect(),
             ..Default::default()
         };
-        let Some(Layout::Split(split)) = Layout::derive(&info, &levels, 64, false).unwrap() else {
+        let Some(Layout::Split(split)) =
+            Layout::derive(&info, &levels, 64, IntraGrid::Disabled).unwrap()
+        else {
             panic!("ISP")
         };
         assert!(split.luma_only && !split.vertical);
@@ -195,7 +224,7 @@ mod tests {
         assert_eq!(split.y_coded, [true, false, true, false]);
         levels.luma_subparts[2].y_offset = 2;
         assert!(matches!(
-            Layout::derive(&info, &levels, 64, false),
+            Layout::derive(&info, &levels, 64, IntraGrid::Disabled),
             Err(DecodeError::InconsistentPicture)
         ));
     }
@@ -217,7 +246,7 @@ mod tests {
             ..Default::default()
         };
         let Some(Layout::Split(split)) =
-            Layout::derive(&info, &LeafCuResidual::default(), 64, false).unwrap()
+            Layout::derive(&info, &LeafCuResidual::default(), 64, IntraGrid::Disabled).unwrap()
         else {
             panic!("SBT")
         };
@@ -260,7 +289,9 @@ mod tests {
             ],
             ..Default::default()
         };
-        let Some(Layout::Tiled(map)) = Layout::derive(&info, &levels, 32, true).unwrap() else {
+        let Some(Layout::Tiled(map)) =
+            Layout::derive(&info, &levels, 32, IntraGrid::Joint).unwrap()
+        else {
             panic!("missing intra transform grid")
         };
         assert_eq!(map.tile(), 32);
@@ -268,29 +299,95 @@ mod tests {
         for component in [map.cb, map.cr, map.jc2] {
             assert!(!component[0][0] && component[1][0]);
         }
-        assert!(Layout::derive(&info, &levels, 32, false).unwrap().is_none());
         assert!(
-            Layout::derive(&info, &LeafCuResidual::default(), 32, true)
+            Layout::derive(&info, &levels, 32, IntraGrid::Disabled)
+                .unwrap()
+                .is_none()
+        );
+        assert!(
+            Layout::derive(&info, &LeafCuResidual::default(), 32, IntraGrid::Joint)
                 .unwrap()
                 .is_none()
         );
         for tree in [TreeType::DualTreeLuma, TreeType::DualTreeChroma] {
             let dual = LeafCuInfo { tree, ..info };
-            assert!(Layout::derive(&dual, &levels, 32, true).unwrap().is_none());
+            assert!(
+                Layout::derive(&dual, &levels, 32, IntraGrid::Joint)
+                    .unwrap()
+                    .is_none()
+            );
         }
         let isp = LeafCuInfo {
             isp_split: IspSplitType::HorSplit,
             ..info
         };
         assert!(matches!(
-            Layout::derive(&isp, &levels, 32, true),
+            Layout::derive(&isp, &levels, 32, IntraGrid::Joint),
             Err(DecodeError::InconsistentPicture)
         ));
         levels.inter_tus.pop();
         assert!(matches!(
-            Layout::derive(&info, &levels, 32, true),
+            Layout::derive(&info, &levels, 32, IntraGrid::Joint),
             Err(DecodeError::InconsistentPicture)
         ));
+    }
+
+    #[test]
+    fn global_dual_intra_uses_only_the_components_coded_in_each_tree() {
+        let mut cu = LeafCuInfo {
+            tree: TreeType::DualTreeLuma,
+            pred_mode: CuPredMode::Intra,
+            cb_width: 64,
+            cb_height: 32,
+            ..Default::default()
+        };
+        let mut levels = LeafCuResidual {
+            inter_tus: vec![
+                InterTu {
+                    w: 32,
+                    h: 32,
+                    tu_y_coded: true,
+                    ..Default::default()
+                },
+                InterTu {
+                    x: 32,
+                    w: 32,
+                    h: 32,
+                    ..Default::default()
+                },
+            ],
+            ..Default::default()
+        };
+        let derive = |cu: &LeafCuInfo, levels: &LeafCuResidual| {
+            Layout::derive(cu, levels, 32, IntraGrid::Dual)
+        };
+        let Some(Layout::Tiled(y)) = derive(&cu, &levels).unwrap() else {
+            panic!("missing luma transform grid")
+        };
+        assert!(y.y[0][0] && !y.y[0][1]);
+        cu.tree = TreeType::DualTreeChroma;
+        assert!(matches!(
+            derive(&cu, &levels),
+            Err(DecodeError::InconsistentPicture)
+        ));
+        levels.inter_tus[0].tu_y_coded = false;
+        levels.inter_tus[1].tu_cb_coded = true;
+        levels.inter_tus[1].tu_cr_coded = true;
+        levels.inter_tus[1].joint_cbcr = true;
+        levels.inter_tus[1].tu_c_res_mode = TuCResMode::CbCrCoded.raw();
+        let Some(Layout::Tiled(c)) = derive(&cu, &levels).unwrap() else {
+            panic!("missing chroma transform grid")
+        };
+        for component in [c.cb, c.cr, c.jc2] {
+            assert!(!component[0][0] && component[0][1]);
+        }
+        cu.tree = TreeType::DualTreeLuma;
+        assert!(matches!(
+            derive(&cu, &levels),
+            Err(DecodeError::InconsistentPicture)
+        ));
+        cu.tree = TreeType::SingleTree;
+        assert!(derive(&cu, &levels).unwrap().is_none());
     }
 
     #[test]
@@ -327,7 +424,9 @@ mod tests {
             ],
             ..Default::default()
         };
-        let Some(Layout::Tiled(map)) = Layout::derive(&info, &levels, 64, false).unwrap() else {
+        let Some(Layout::Tiled(map)) =
+            Layout::derive(&info, &levels, 64, IntraGrid::Disabled).unwrap()
+        else {
             panic!("implicit split")
         };
         assert_eq!(map.tile(), 64);
@@ -337,7 +436,7 @@ mod tests {
         assert_eq!(map.jc2[0], [false, true, false, false]);
         levels.inter_tus[1].x = 0;
         assert!(matches!(
-            Layout::derive(&info, &levels, 64, false),
+            Layout::derive(&info, &levels, 64, IntraGrid::Disabled),
             Err(DecodeError::InconsistentPicture)
         ));
     }

@@ -42,8 +42,11 @@ pub(super) fn local_views<T>(
     } else {
         slices.len()
     };
-    // RPR checks crossing deblocking edges during reconstruction
-    // and defers SAO to the assembled picture.
+    // Only the subset reader traverses both trees of each intra CTU.
+    // In particular, an optional block map cannot switch the reader.
+    let subsets = require_tiles && sampling.rows() == decode::RowSyntax::Subsets;
+    // Check crossing deblocking edges during reconstruction and defer
+    // SAO to the assembled picture.
     let crossing = !deblocking::independent(au);
     if (crossing && (!require_tiles || !tiled))
         || !deblocking::within_work_limit(config.reference_geometry().coded_size(), count)
@@ -51,7 +54,9 @@ pub(super) fn local_views<T>(
         || seq.sps_ibc_enabled_flag
         || !decode::supports_local_filters(au)
         || slices.iter().any(|sh| {
-            (sh.sh_slice_type == SliceType::I && seq.sps_qtbtt_dual_tree_intra_flag == Some(true))
+            (!subsets
+                && sh.sh_slice_type == SliceType::I
+                && seq.sps_qtbtt_dual_tree_intra_flag == Some(true))
                 || sh.sh_alf_enabled_flag
                 || sh.sh_lmcs_used_flag
         })
@@ -75,7 +80,7 @@ pub(super) fn local_views<T>(
     let mut push = |rect: Rect, sh: &StatefulSliceHeader| {
         if rect.height > layout.ctb_size_y
             && (wpp || sh.sh_sao_luma_used_flag || sh.sh_sao_chroma_used_flag)
-            && !(require_tiles && sampling.rows() == decode::RowSyntax::Subsets)
+            && !subsets
         {
             return false;
         }

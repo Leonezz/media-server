@@ -823,7 +823,6 @@ fn tiled_intra<S>(au: &CodedPicture<'_, S>) -> bool {
         && walker_sequence(config).is_ok()
         && tiled_transforms(config)
         && intra_row_sequence(config)
-        && seq.sps_qtbtt_dual_tree_intra_flag != Some(true)
         && seq.sps_act_enabled_flag != Some(true)
         && !slice_alf(au, slice)
         && supports_tile_filters(au)

@@ -1323,6 +1323,26 @@ fn intra_rows_keep_cabac_and_pixels_independent_of_observation() {
             "db71552d06b62c90eb453a83a4425cbe1110362c03d110a8f120e77a74ac50ae",
             "2ac59716be1451321569245c5d30ce4d5b4cfce28d45d0c05fca46ba27ced655",
         ),
+        // VTM 24.0 global dual tree, 304x288 CTU128. The chroma
+        // tree has its own 64x32 CUs and uses QP indices and CCLM.
+        (
+            include_bytes!("../vtm-dual-tb32-tile-qp.vvc").as_slice(),
+            128,
+            &[197, 103, 36, 25, 44][..],
+            88,
+            "a055ccb97158b6c57795adb777a9bdba80d2d12f68ee8265e48ae786ab7e718c",
+            "a3b01558dc67d83bea5e2eaa66fb81db51af662fa6ce65faefe8e2628acb6265",
+        ),
+        // Same luma partitions as the 192x160 single-tree pair,
+        // with implicit tile boundaries and no WPP.
+        (
+            include_bytes!("../vtm-dual-tb32-tile-rows.vvc").as_slice(),
+            64,
+            &[][..],
+            58,
+            TILE_I_IMPLICIT,
+            "f37e31325fef5183117b8fd562eafb4915ce70a1acf23b16fc1e1ab58df1b5d9",
+        ),
         (
             TILE_I_QP,
             64,
@@ -1447,34 +1467,114 @@ fn tiled_intra_skip_syntax_depends_on_the_transform_limit() {
     // The first 64x64 CU codes Y residuals in its 32x32 TUs. VTM
     // produces identical pictures with MaxTsSize = 16 and 32. Only
     // the latter has a transform_skip_flag to consume for each Y TU.
-    let supported = include_bytes!("../vtm-tb32-tile-ts16.vvc");
-    let first = &assemble(supported)[0];
-    let pictures = alongside(supported, BUDGET);
-    assert_eq!(
-        trace_digest(&pictures, true),
-        "d16cc992b07e2b0f33bf556dd8691fd09614b8fd679e41b7c2d366bf2f429590"
-    );
-    assert_eq!(
-        native_sha256(&pictures[0]),
-        "17ca887a9772758117ae62a427edfa367c3e74893a006b64837843c416af1ead"
-    );
-    let stream = include_bytes!("../vtm-tb32-tile-ts32.vvc");
-    for frames in [assemble(stream), without_suffix_sei_from(stream, 0)] {
-        for mut decoder in [
-            Decoder::default(),
-            Decoder::with_block_maps(0),
-            Decoder::with_block_maps(BUDGET),
-        ] {
-            assert!(matches!(
-                decoder.decode(&frames[0]),
-                Err(DecodeError::Unsupported("tiled luma transform skip syntax"))
-            ));
-            same_picture(
-                &pictures[0],
-                &decoder.decode_without_block_map(first).unwrap().unwrap(),
-            );
+    for (supported, stream, trace, pixels) in [
+        (
+            include_bytes!("../vtm-tb32-tile-ts16.vvc").as_slice(),
+            include_bytes!("../vtm-tb32-tile-ts32.vvc").as_slice(),
+            "d16cc992b07e2b0f33bf556dd8691fd09614b8fd679e41b7c2d366bf2f429590",
+            "17ca887a9772758117ae62a427edfa367c3e74893a006b64837843c416af1ead",
+        ),
+        (
+            include_bytes!("../vtm-dual-tb32-tile-ts16.vvc").as_slice(),
+            include_bytes!("../vtm-dual-tb32-tile-ts32.vvc").as_slice(),
+            "77a06bc362421ae9f0174dd17fafcadf63b48ef2e9a76cbd75efc5f334f90771",
+            "46f95bc68d3a0fa83a9d38db0662321320da0ec4880319ab77e29e2af252558d",
+        ),
+    ] {
+        let first = &assemble(supported)[0];
+        let pictures = alongside(supported, BUDGET);
+        assert_eq!(trace_digest(&pictures, true), trace);
+        assert_eq!(native_sha256(&pictures[0]), pixels);
+        for frames in [assemble(stream), without_suffix_sei_from(stream, 0)] {
+            for mut decoder in [
+                Decoder::default(),
+                Decoder::with_block_maps(0),
+                Decoder::with_block_maps(BUDGET),
+            ] {
+                assert!(matches!(
+                    decoder.decode(&frames[0]),
+                    Err(DecodeError::Unsupported("tiled luma transform skip syntax"))
+                ));
+                same_picture(
+                    &pictures[0],
+                    &decoder.decode_without_block_map(first).unwrap().unwrap(),
+                );
+            }
         }
     }
+}
+
+#[test]
+fn dual_intra_tiles_filter_both_trees_before_the_next_reference() {
+    // VTM 24.0, 192x192 → 96x96 → 192x192 → 96x96. The first
+    // picture has 56 luma CUs and nine 64x64 chroma CUs (luma units).
+    // Six WPP subsets across four tiles have no explicit lengths.
+    let stream = include_bytes!("../vtm-dual-tb32-tile-rpr.vvc");
+    let pixels = [
+        "533794a884675c9ee146cc4c04ace8e973d21585fd0bbb2b90049a637b237ad2",
+        "dfa88d354121ecd38613781bc84aa4e3974bcbf72a7725e635ea64a6c08313d4",
+        "4365df59e5ca36053936b9e0f1479106177f55343b36bf278e69b42754ecc440",
+        "bfb5cf784e9345b569527f58987487814a0f920b2541b4f346840fb5bd82f727",
+    ];
+    let pictures = check_rows(
+        stream,
+        &[],
+        "137140d104fb49f8344064fa2f72eab4da71e033ce4d120ae98bb466126466bb",
+        pixels,
+    );
+    assert_eq!(
+        trace_digest(&pictures[..1], true),
+        "181bbf68e3ae46bbcb99a1920f93be75453068cb979e68798060ae1c89ed6707"
+    );
+    let map = pictures[0].block_map().unwrap();
+    assert_eq!(map.units().len(), 56);
+    assert_eq!(
+        map.at(191, 191).unwrap().rect,
+        Rect {
+            x: 128,
+            y: 128,
+            width: 64,
+            height: 64
+        }
+    );
+    let frames = assemble(stream);
+    assert_eq!(
+        frames[0].config().sequence().sps_qtbtt_dual_tree_intra_flag,
+        Some(true)
+    );
+    // DecoderApp control with cross-tile filtering off. Only the
+    // larger pictures have tiles. Smaller pictures inherit the change
+    // through the two prediction lists, even on a map-free replay.
+    let mut isolated = stream.to_vec();
+    isolated[168] ^= 0x80;
+    let alternate = without_suffix_sei_from(&isolated, 0);
+    let mut control = Decoder::default();
+    let mut replay = Decoder::with_block_maps(BUDGET);
+    let changes = [
+        [2241, 930, 930],
+        [751, 308, 308],
+        [3395, 1233, 1233],
+        [938, 302, 302],
+    ];
+    for (i, frame) in frames.iter().enumerate() {
+        if i % 2 == 0 {
+            let grid = alternate[i].config().picture().grid.as_ref().unwrap();
+            assert_eq!(grid.pps_loop_filter_across_tiles_enabled_flag, Some(false));
+        } else {
+            assert!(alternate[i].config().picture().grid.is_none());
+        }
+        let local = control.decode(&alternate[i]).unwrap().unwrap();
+        assert_eq!(changed_samples(&pictures[i], &local), changes[i]);
+        let replayed = if i == 3 {
+            let last = replay.decode(frame).unwrap().unwrap();
+            assert_eq!(pictures[i].block_map(), last.block_map());
+            last
+        } else {
+            replay.decode_without_block_map(frame).unwrap().unwrap()
+        };
+        same_picture(&pictures[i], &replayed);
+    }
+    check_intra_row_tail(stream, 446, [5, 242, 0], [pixels[1], pixels[2], pixels[3]]);
 }
 
 #[test]
@@ -1578,11 +1678,11 @@ fn invalid_intra_row_tail_never_commits_a_reference_even_without_a_map() {
     );
 }
 
-fn check_intra_row_tail(
+fn check_intra_row_tail<const N: usize>(
     stream: &[u8],
     offset: usize,
     [subset, start, row]: [usize; 3],
-    digests: [&str; 2],
+    digests: [&str; N],
 ) {
     let mut damaged = stream.to_vec();
     damaged[offset] ^= 1;
