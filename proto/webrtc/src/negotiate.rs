@@ -27,7 +27,7 @@ mod respond;
 mod tracks;
 
 pub use answer::{apply_client_offer_answer, apply_whep_answer};
-pub use codec::{is_webrtc_audio_codec, whip_audio_codec};
+pub use codec::{is_webrtc_audio_codec, webrtc_video_codec, whip_audio_codec};
 pub use offer::{
     build_whep_client_offer, build_whep_client_offer_with_extensions, build_whip_client_offer,
     build_whip_client_offer_with_extensions, generate_whep_offer,
@@ -55,6 +55,15 @@ pub struct NegotiatedDataChannel {
     pub local_sctp_port: u16,
     pub remote_sctp_port: u16,
     pub max_message_size: u64,
+}
+
+/// Convert an SDP repair payload type at the same protocol boundary on
+/// both endpoints. Invalid values are negotiation errors even when the
+/// caller also accepts RTP errors directly for packet operations.
+pub fn fec_payload_type(
+    pt: u8,
+) -> crate::errors::WebRtcProtoResult<rtp_formats::header::PayloadType> {
+    Ok(rtp_formats::header::PayloadType::try_from(pt)?)
 }
 
 /// Negotiated video Forward Error Correction scheme (`RED+ULPFEC` or `FlexFEC-03`).
@@ -97,6 +106,10 @@ pub struct NegotiatedRtx {
     /// Optional `rtx-time` advertised in `a=fmtp:<rtx_pt> apt=<pt>;rtx-time=<ms>`.
     pub rtx_time_ms: Option<u32>,
 }
+
+/// Maximum simultaneous receive tracks for a single WHIP video media section.
+/// Independent of the SDP byte budget. Each accepted layer owns a reorder window.
+pub const MAX_SIMULCAST_LAYERS: usize = 8;
 
 /// Negotiated Simulcast layer metadata on a WHIP video track.
 #[derive(Clone, PartialEq, Eq)]
@@ -149,7 +162,8 @@ pub struct NegotiatedTrack<C = RtpCodec> {
     pub rids: Vec<Rid>,
     /// `a=simulcast` attribute.
     pub simulcast: Option<Simulcast>,
-    /// Ordered Simulcast layers negotiated on this track (empty for single-layer streams).
+    /// Ordered simulcast slots. An answer may retain just one named layer.
+    /// Empty for an ordinary track without simulcast.
     pub simulcast_layers: Vec<NegotiatedSimulcastLayer>,
 }
 

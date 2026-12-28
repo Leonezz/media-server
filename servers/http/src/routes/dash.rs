@@ -575,15 +575,15 @@ mod tests {
         use yams_diagnostics::{DiagnosticReport, find_source};
 
         let mut snapshot = dummy_snapshot(42, 1, 0, &[1000]);
-        let mut asc = AudioSpecificConfig::parse(&[0x17, 0x80, 0xbb, 0x80, 0x10]).unwrap();
-        asc.sampling_frequency = None;
+        // A complete ASC with a reserved rate index has no output clock.
+        let asc = AudioSpecificConfig::parse(&[0x16, 0x90]).unwrap();
         snapshot.init.has_audio = true;
         snapshot.init.audio_config = Some(AudioConfig::from(asc).into());
         let error = build_mpd(vec![("main".into(), "stream/".into(), snapshot)], "").unwrap_err();
         assert_eq!(error.status(), StatusCode::INTERNAL_SERVER_ERROR);
         assert!(matches!(
             find_source::<CodecCommonError>(&error),
-            Some(CodecCommonError::InvalidSamplingFrequencyIndex(15))
+            Some(CodecCommonError::InvalidSamplingFrequencyIndex(13))
         ));
         assert_eq!(
             DiagnosticReport::capture(&error).code(),

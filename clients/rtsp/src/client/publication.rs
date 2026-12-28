@@ -3,9 +3,10 @@ use std::{collections::VecDeque, time::Duration};
 
 use codec_common::{
     audio::{AudioCodecCommon, AudioConfig, OpusConfig},
-    video::{VideoCodecCommon, VideoConfig, Vp8VideoConfig, Vp9VideoConfig},
+    video::{VideoCodecCommon, VideoConfig, VideoFrameUnit, Vp8VideoConfig, Vp9VideoConfig},
 };
 use media_core::MediaFrame;
+use rtp_formats::payload_types::RtpVideoCodec;
 use tokio::{
     sync::mpsc,
     time::{Instant, timeout_at},
@@ -94,11 +95,15 @@ impl<'a> Publication<'a> {
                 MediaFrame::Metadata { metadata, .. } => {
                     // In fragmented MP4 the sample entry can identify an audio
                     // track before its first sample identifies the MPEG layer.
-                    expected_video |= metadata.video_codec.is_some();
+                    if let Some(codec) = metadata.video_codec {
+                        RtpVideoCodec::try_from(codec)?;
+                        expected_video = true;
+                    }
                     expected_audio |= metadata.audio_codec.is_some()
                         || metadata.audio_sample_rate.is_some_and(|hz| hz > 0);
                 }
                 MediaFrame::VideoConfig { config, .. } => {
+                    RtpVideoCodec::try_from(VideoCodecCommon::from(config.as_ref()))?;
                     if tracks.video.is_none() {
                         tracks.video = Some((**config).clone());
                     }
@@ -108,13 +113,22 @@ impl<'a> Publication<'a> {
                         tracks.audio = Some((**config).clone());
                     }
                 }
-                MediaFrame::Video { frame_info, .. } => {
+                MediaFrame::Video {
+                    frame_info,
+                    payload,
+                } => {
+                    rtp_adapter::video_payload_codec(frame_info.codec_id, payload)?;
                     if tracks.video.is_none() {
-                        match frame_info.codec_id {
-                            VideoCodecCommon::VP8 => {
+                        match payload {
+                            VideoFrameUnit::Vvc { unit } => {
+                                // An assembled AU owns its validated parameter sets,
+                                // even if the source omitted a separate config frame.
+                                tracks.video = Some(VideoConfig::from(unit.config().clone()));
+                            }
+                            VideoFrameUnit::Vp8 { .. } => {
                                 tracks.video = Some(VideoConfig::Vp8(Vp8VideoConfig::default()));
                             }
-                            VideoCodecCommon::VP9 => {
+                            VideoFrameUnit::Vp9 { .. } => {
                                 tracks.video = Some(VideoConfig::Vp9(Vp9VideoConfig::default()));
                             }
                             _ => {}

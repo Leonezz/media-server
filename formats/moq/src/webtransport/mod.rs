@@ -1,11 +1,25 @@
-//! Zero-I/O HTTP/3 Extended CONNECT and WebTransport stream/datagram framing (`draft-ietf-webtrans-http3`).
+//! HTTP/3 WebTransport framing. The native endpoints use draft-17. Browser
+//! CONNECT negotiation also recognizes the draft-02 and draft-07 signals.
 
+mod connect;
+mod protocol;
 pub mod qpack;
+mod streams;
+#[cfg(test)]
+mod tests;
 
-use tokio_util::{
-    bytes::{Buf, Bytes, BytesMut},
-    codec::Decoder,
+pub use connect::{
+    WebTransportConnectRequest, WebTransportConnectResponse, valid_authority, valid_origin,
+    valid_path,
 };
+pub use streams::{
+    WebTransportDatagram, WebTransportStreamHeader, WebTransportStreamKind, decode_wt_datagram,
+    encode_wt_datagram, write_wt_bi_header, write_wt_uni_header,
+};
+
+use std::collections::HashSet;
+
+use bytes::{Buf, Bytes, BytesMut};
 use wire_codec::{
     ByteCursor, ByteReader, ByteWriter, FramedWireCodec, StructSchema, WireDecode, WireEncode,
     WireFrame, WireInspect, WireSchema,
@@ -13,10 +27,8 @@ use wire_codec::{
 
 use crate::{
     errors::{MoqFormatError, MoqFormatResult},
-    varint::{
-        QUIC_VARINT_MAX, QuicVarInt, read_varint_u64, read_varint_u64_cursor, write_varint_u64,
-    },
-    webtransport::qpack::{HeaderField, decode_qpack_headers, encode_qpack_headers},
+    varint::{QUIC_VARINT_MAX, QuicVarInt, read_varint_u64_cursor, write_varint_u64},
+    webtransport::qpack::{HeaderField, decode_field_section, encode_qpack_headers},
 };
 
 /// Unidirectional HTTP/3 stream types.
@@ -63,19 +75,89 @@ impl H3UniStreamType {
 /// Signal value prefixing bidirectional WebTransport streams (`0x41`).
 pub const H3_FRAME_WEBTRANSPORT_BI_STREAM: u64 = 0x41;
 
+/// The HTTP/3 WebTransport wire version is independent of the negotiated MOQT version.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum WebTransportVersion {
+    Draft02,
+    Draft07,
+    Draft17,
+}
+
+// draft-ietf-webtrans-http3-02 §8.2 and -07 §8.2. The server accepts one
+// session and RFC 9297 DATAGRAM, even on these browser CONNECT profiles.
+pub const H3_SETTING_ENABLE_WEBTRANSPORT_DRAFT02: u64 = 0x2b60_3742;
+pub const H3_SETTING_WT_MAX_SESSIONS_DRAFT07: u64 = 0xc671_706a;
+
 /// Normative HTTP/3 `SETTINGS` identifiers used for WebTransport negotiation.
 pub const H3_SETTING_QPACK_MAX_TABLE_CAPACITY: u64 = 0x01;
 pub const H3_SETTING_MAX_FIELD_SECTION_SIZE: u64 = 0x06;
 pub const H3_SETTING_QPACK_BLOCKED_STREAMS: u64 = 0x07;
 pub const H3_SETTING_ENABLE_CONNECT_PROTOCOL: u64 = 0x08;
 pub const H3_SETTING_H3_DATAGRAM: u64 = 0x33;
-pub const H3_SETTING_ENABLE_WEBTRANSPORT_DRAFT04: u64 = 0x2b60_3742;
-pub const H3_SETTING_WEBTRANSPORT_MAX_SESSIONS: u64 = 0xc671_706a;
-pub const H3_SETTING_WT_MAX_SESSIONS_DRAFT14: u64 = 0x14e9_cd29;
-pub const H3_SETTING_WT_ENABLED: u64 = 0x2c7c_f000;
+// draft-ietf-webtrans-http3-17 §9.2. YAMS dedicates the connection to
+// one session and does not enable optional session-level flow control (§5.1).
+pub const H3_SETTING_WT_ENABLED: u64 = 0x20b8_933b;
+pub const H3_SETTING_WT_INITIAL_MAX_STREAMS_UNI: u64 = 0x2b64;
+pub const H3_SETTING_WT_INITIAL_MAX_STREAMS_BIDI: u64 = 0x2b65;
+pub const H3_SETTING_WT_INITIAL_MAX_DATA: u64 = 0x2b61;
+
+/// RFC 9114 §4.2.2 uncompressed field section limit, including QPACK overhead.
+pub const MAX_FIELD_SECTION_SIZE: u64 = 16 * 1024;
+const MAX_SETTINGS: usize = 256;
+
+/// Protocol error codes used by the single-session WebTransport endpoint.
+pub mod error_code {
+    // RFC 9114 §8.1.
+    pub const H3_NO_ERROR: u64 = 0x0100;
+    pub const H3_STREAM_CREATION_ERROR: u64 = 0x0103;
+    pub const H3_CLOSED_CRITICAL_STREAM: u64 = 0x0104;
+    pub const H3_FRAME_UNEXPECTED: u64 = 0x0105;
+    pub const H3_FRAME_ERROR: u64 = 0x0106;
+    pub const H3_EXCESSIVE_LOAD: u64 = 0x0107;
+    pub const H3_ID_ERROR: u64 = 0x0108;
+    pub const H3_SETTINGS_ERROR: u64 = 0x0109;
+    pub const H3_MISSING_SETTINGS: u64 = 0x010a;
+    pub const H3_REQUEST_REJECTED: u64 = 0x010b;
+    pub const H3_REQUEST_INCOMPLETE: u64 = 0x010d;
+    pub const H3_MESSAGE_ERROR: u64 = 0x010e;
+    // draft-ietf-webtrans-http3-17 §9.5.
+    pub const WT_BUFFERED_STREAM_REJECTED: u64 = 0x3994_bd84;
+    pub const WT_SESSION_GONE: u64 = 0x170d_7b68;
+    pub const WT_FLOW_CONTROL_ERROR: u64 = 0x045d_4487;
+    pub const WT_ALPN_ERROR: u64 = 0x0817_b3dd;
+    pub const WT_REQUIREMENTS_NOT_MET: u64 = 0x212c_0d48;
+}
+
+fn framing(reason: &'static str) -> MoqFormatError {
+    MoqFormatError::WebTransportFraming(reason.to_owned())
+}
+
+/// draft-ietf-webtrans-http3-17 §§4.4, 9.5. Keep the reserved HTTP/3
+/// error code after each block of 30 WebTransport application errors free.
+const WT_APPLICATION_ERROR_FIRST: u64 = 0x52e4_a40f_a8db;
+const WT_APPLICATION_ERROR_LAST: u64 = 0x52e5_ac98_3162;
+const H3_RESERVED_STRIDE: u64 = 0x1f;
+const H3_RESERVED_FIRST: u64 = 0x21;
+
+pub const fn wt_stream_error_to_h3(code: u32) -> u64 {
+    let code = code as u64;
+    WT_APPLICATION_ERROR_FIRST + code + code / (H3_RESERVED_STRIDE - 1)
+}
+
+/// None means a reset without a WebTransport application error.
+pub const fn h3_stream_error_to_wt(code: u64) -> Option<u32> {
+    if code < WT_APPLICATION_ERROR_FIRST
+        || code > WT_APPLICATION_ERROR_LAST
+        || (code - H3_RESERVED_FIRST).is_multiple_of(H3_RESERVED_STRIDE)
+    {
+        return None;
+    }
+    let shifted = code - WT_APPLICATION_ERROR_FIRST;
+    Some((shifted - shifted / H3_RESERVED_STRIDE) as u32)
+}
 
 /// Strongly-typed HTTP/3 Control / Request stream frame.
-#[derive(Debug, Clone, PartialEq, Eq, WireSchema)]
+#[derive(Clone, PartialEq, Eq, WireSchema)]
 #[wire(name = "h3_frame", spec = media_standards::RFC9114, syntax = "7.1")]
 #[wire_transient(
     frame_type,
@@ -95,6 +177,8 @@ pub const H3_SETTING_WT_ENABLED: u64 = 0x2c7c_f000;
     syntax = "7.2.4",
     constraint = "7.2.4.1",
     reference(spec = media_standards::WEBTRANSPORT_HTTP3_17, clause = "3.1", role = semantics),
+    reference(spec = media_standards::WEBTRANSPORT_HTTP3_07, clause = "8.2", role = value_table),
+    reference(spec = media_standards::WEBTRANSPORT_HTTP3_02, clause = "8.2", role = value_table),
     doc = "HTTP/3 SETTINGS identifier varint (including WebTransport capability settings).",
     note = "HTTP/2 setting identifiers 0x02 through 0x05 are reserved in HTTP/3."
 )]
@@ -102,6 +186,8 @@ pub const H3_SETTING_WT_ENABLED: u64 = 0x2c7c_f000;
     setting_val,
     syntax = "7.2.4",
     reference(spec = media_standards::WEBTRANSPORT_HTTP3_17, clause = "3.1", role = semantics),
+    reference(spec = media_standards::WEBTRANSPORT_HTTP3_07, clause = "8.2", role = value_table),
+    reference(spec = media_standards::WEBTRANSPORT_HTTP3_02, clause = "8.2", role = value_table),
     doc = "HTTP/3 SETTINGS value varint paired with setting_id."
 )]
 #[wire_transient(
@@ -117,57 +203,88 @@ pub enum H3Frame {
     Unknown { frame_type: u64, payload: Bytes },
 }
 
+impl std::fmt::Debug for H3Frame {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Data(data) => f.debug_struct("Data").field("len", &data.len()).finish(),
+            Self::Headers(headers) => f
+                .debug_struct("Headers")
+                .field("count", &headers.len())
+                .finish(),
+            Self::Settings(settings) => f.debug_tuple("Settings").field(settings).finish(),
+            Self::Goaway(id) => f.debug_tuple("Goaway").field(id).finish(),
+            Self::Unknown {
+                frame_type,
+                payload,
+            } => f
+                .debug_struct("Unknown")
+                .field("frame_type", frame_type)
+                .field("len", &payload.len())
+                .finish(),
+        }
+    }
+}
+
 impl H3Frame {
     pub const TYPE_DATA: u64 = 0x00;
     pub const TYPE_HEADERS: u64 = 0x01;
+    pub const TYPE_CANCEL_PUSH: u64 = 0x03;
     pub const TYPE_SETTINGS: u64 = 0x04;
+    pub const TYPE_PUSH_PROMISE: u64 = 0x05;
     pub const TYPE_GOAWAY: u64 = 0x07;
+    pub const TYPE_MAX_PUSH_ID: u64 = 0x0d;
 
-    /// Build the canonical HTTP/3 Control Stream initial bytes (`StreamType(0x00)` + `SETTINGS`)
-    /// advertising Extended CONNECT, H3 Datagrams, and WebTransport support.
-    pub fn encode_control_stream_init() -> Bytes {
-        let mut buf = BytesMut::with_capacity(64);
-        let mut writer = ByteWriter::new(&mut buf);
-        write_varint_u64(&mut writer, H3UniStreamType::ID_CONTROL).unwrap();
-        let settings = Self::Settings(vec![
-            (H3_SETTING_QPACK_MAX_TABLE_CAPACITY, 0),
-            (H3_SETTING_MAX_FIELD_SECTION_SIZE, 16384),
-            (H3_SETTING_QPACK_BLOCKED_STREAMS, 0),
-            (H3_SETTING_ENABLE_CONNECT_PROTOCOL, 1),
-            (H3_SETTING_H3_DATAGRAM, 1),
-            (H3_SETTING_ENABLE_WEBTRANSPORT_DRAFT04, 1),
-            (H3_SETTING_WEBTRANSPORT_MAX_SESSIONS, 16),
-            (H3_SETTING_WT_MAX_SESSIONS_DRAFT14, 16),
-            (H3_SETTING_WT_ENABLED, 1),
-        ]);
-        settings.encode(&mut writer).unwrap();
-        buf.freeze()
+    /// HTTP/2 frame types that are forbidden in HTTP/3 (RFC 9114 §7.2.8).
+    pub const fn is_reserved_type(id: u64) -> bool {
+        matches!(id, 0x02 | 0x06 | 0x08 | 0x09)
     }
 
-    /// Build a standard RFC 9114 HTTP/3 Control Stream init (`StreamType(0x00)` + zero-dynamic-table
-    /// `SETTINGS`) without requiring WebTransport extensions.
+    /// One session per connection. A server cannot offer draft-17 to a
+    /// peer that did not negotiate QUIC reliable reset (draft-17 §3.1).
+    pub fn encode_server_control_stream_init(reset_stream_at: bool) -> Bytes {
+        let mut extensions = vec![
+            (H3_SETTING_ENABLE_CONNECT_PROTOCOL, 1),
+            (H3_SETTING_H3_DATAGRAM, 1),
+            (H3_SETTING_ENABLE_WEBTRANSPORT_DRAFT02, 1),
+            (H3_SETTING_WT_MAX_SESSIONS_DRAFT07, 1),
+        ];
+        if reset_stream_at {
+            extensions.push((H3_SETTING_WT_ENABLED, 1));
+        }
+        Self::control_stream(&extensions)
+    }
+
+    pub fn encode_client_control_stream_init() -> Bytes {
+        Self::control_stream(&[(H3_SETTING_H3_DATAGRAM, 1), (H3_SETTING_WT_ENABLED, 1)])
+    }
+
+    /// A plain HTTP/3 connection advertises no WebTransport capability.
     pub fn encode_http3_control_stream_init() -> Bytes {
+        Self::control_stream(&[])
+    }
+
+    fn control_stream(extensions: &[(u64, u64)]) -> Bytes {
         let mut buf = BytesMut::with_capacity(32);
         let mut writer = ByteWriter::new(&mut buf);
         write_varint_u64(&mut writer, H3UniStreamType::ID_CONTROL).unwrap();
-        let settings = Self::Settings(vec![
+        let mut settings = vec![
             (H3_SETTING_QPACK_MAX_TABLE_CAPACITY, 0),
-            (H3_SETTING_MAX_FIELD_SECTION_SIZE, 16384),
+            (H3_SETTING_MAX_FIELD_SECTION_SIZE, MAX_FIELD_SECTION_SIZE),
             (H3_SETTING_QPACK_BLOCKED_STREAMS, 0),
-        ]);
-        settings.encode(&mut writer).unwrap();
+        ];
+        settings.extend_from_slice(extensions);
+        Self::Settings(settings).encode(&mut writer).unwrap();
         buf.freeze()
     }
 
-    /// Backwards-compatible alias for [`Self::encode_control_stream_init`].
-    #[inline]
-    pub fn encode_server_control_stream_init() -> Bytes {
-        Self::encode_control_stream_init()
+    /// Bound the declared length before the framed decoder reserves a buffer.
+    pub fn try_decode_bounded(buf: &mut BytesMut, limit: usize) -> MoqFormatResult<Option<Self>> {
+        FramedWireCodec::<Self>::with_max_frame_len(limit).decode_frame(buf)
     }
 
     #[inline]
     pub fn try_decode(buf: &mut BytesMut) -> MoqFormatResult<Option<Self>> {
-        FramedWireCodec::<Self>::new().decode(buf)
+        FramedWireCodec::<Self>::new().decode_frame(buf)
     }
 }
 
@@ -235,32 +352,51 @@ impl WireInspect for H3Frame {
     fn decode_wire<C: ByteCursor>(cursor: &mut C) -> Result<Self, Self::Error> {
         let f = &Self::F;
         let frame_type = read_varint_u64_cursor(cursor, f.frame_type, "h3.frame_type")?;
-        let frame_len = read_varint_u64_cursor(cursor, f.frame_length, "h3.frame_length")? as usize;
+        let frame_len = cursor.try_map_quic_varint(f.frame_length, |n| {
+            usize::try_from(n).map_err(|_| framing("HTTP/3 frame length overflow"))
+        })?;
         cursor
             .sub_bytes(f.frame_payload, frame_len, |payload| match frame_type {
                 Self::TYPE_DATA => Ok(Self::Data(payload.remaining_bytes(f.frame_payload))),
-                Self::TYPE_HEADERS => {
-                    let bytes = payload.remaining_bytes(f.frame_payload);
-                    let mut r = ByteReader::new(bytes);
-                    let headers = decode_qpack_headers(&mut r)?;
-                    Ok(Self::Headers(headers))
-                }
+                Self::TYPE_HEADERS => decode_field_section(payload).map(Self::Headers),
                 Self::TYPE_SETTINGS => {
                     let mut settings = Vec::new();
+                    let mut seen = HashSet::new();
                     while payload.has_remaining() {
-                        let k = read_varint_u64_cursor(payload, f.setting_id, "h3.settings.id")?;
-                        if matches!(k, 0x02..=0x05) {
-                            return Err(MoqFormatError::WebTransportFraming(format!(
-                                "reserved HTTP/2 setting {k:#x} in HTTP/3 SETTINGS"
-                            )));
+                        if settings.len() == MAX_SETTINGS {
+                            return Err(framing("too many HTTP/3 settings"));
                         }
-                        let v = read_varint_u64_cursor(payload, f.setting_val, "h3.settings.val")?;
+                        let k = payload.try_map_quic_varint(f.setting_id, |id| {
+                            if matches!(id, 0x02..=0x05) {
+                                return Err(framing("reserved HTTP/2 setting in HTTP/3 SETTINGS"));
+                            }
+                            if !seen.insert(id) {
+                                return Err(framing("duplicate HTTP/3 setting"));
+                            }
+                            Ok(id)
+                        })?;
+                        let v = payload.try_map_quic_varint(f.setting_val, |value| {
+                            if matches!(
+                                k,
+                                H3_SETTING_ENABLE_CONNECT_PROTOCOL
+                                    | H3_SETTING_H3_DATAGRAM
+                                    | H3_SETTING_WT_ENABLED
+                                    | H3_SETTING_ENABLE_WEBTRANSPORT_DRAFT02
+                            ) && value > 1
+                            {
+                                return Err(framing("invalid boolean HTTP/3 setting"));
+                            }
+                            Ok(value)
+                        })?;
                         settings.push((k, v));
                     }
                     Ok(Self::Settings(settings))
                 }
                 Self::TYPE_GOAWAY => {
                     let id = read_varint_u64_cursor(payload, f.goaway_id, "h3.goaway.id")?;
+                    if payload.has_remaining() {
+                        return Err(framing("trailing bytes in GOAWAY"));
+                    }
                     Ok(Self::Goaway(id))
                 }
                 other => Ok(Self::Unknown {
@@ -290,178 +426,10 @@ impl WireFrame for H3Frame {
             return Ok(None);
         };
         let header_len = buf.len() - peek.remaining();
-        Ok(Some(header_len + (frame_len as usize)))
+        let len = usize::try_from(frame_len)
+            .ok()
+            .and_then(|len| len.checked_add(header_len))
+            .ok_or_else(|| framing("HTTP/3 frame length overflow"))?;
+        Ok(Some(len))
     }
-}
-
-/// Validated WebTransport Extended CONNECT request parameters.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct WebTransportConnectRequest {
-    pub authority: String,
-    pub path: String,
-    pub available_protocols: Vec<String>,
-}
-
-impl WebTransportConnectRequest {
-    pub fn from_headers(headers: &[HeaderField]) -> MoqFormatResult<Self> {
-        let mut method = None;
-        let mut protocol = None;
-        let mut scheme = None;
-        let mut authority = None;
-        let mut path = None;
-        let mut available_protocols = Vec::new();
-
-        for h in headers {
-            match h.name.as_str() {
-                ":method" => method = Some(h.value.as_str()),
-                ":protocol" => protocol = Some(h.value.as_str()),
-                ":scheme" => scheme = Some(h.value.as_str()),
-                ":authority" => authority = Some(h.value.clone()),
-                ":path" => path = Some(h.value.clone()),
-                "wt-available-protocols" => {
-                    for item in h.value.split(',') {
-                        let cleaned = item.trim().trim_matches('"');
-                        if !cleaned.is_empty() {
-                            available_protocols.push(cleaned.to_owned());
-                        }
-                    }
-                }
-                _ => {}
-            }
-        }
-
-        if method != Some("CONNECT") {
-            return Err(MoqFormatError::WebTransportFraming(format!(
-                "expected :method = CONNECT, got {method:?}"
-            )));
-        }
-        if !matches!(protocol, Some("webtransport" | "webtransport-h3")) {
-            return Err(MoqFormatError::WebTransportFraming(format!(
-                "expected :protocol = webtransport, got {protocol:?}"
-            )));
-        }
-        if scheme != Some("https") {
-            return Err(MoqFormatError::WebTransportFraming(format!(
-                "expected :scheme = https, got {scheme:?}"
-            )));
-        }
-
-        Ok(Self {
-            authority: authority.unwrap_or_default(),
-            path: path.unwrap_or_else(|| "/".to_owned()),
-            available_protocols,
-        })
-    }
-
-    /// Encode a client HTTP/3 Extended `CONNECT` (`:protocol = webtransport`) `HEADERS` frame.
-    pub fn encode_request(&self) -> MoqFormatResult<Bytes> {
-        let path = if self.path.is_empty() {
-            "/"
-        } else {
-            self.path.as_str()
-        };
-        let mut headers = vec![
-            HeaderField::new(":method", "CONNECT"),
-            HeaderField::new(":protocol", "webtransport"),
-            HeaderField::new(":scheme", "https"),
-            HeaderField::new(":authority", self.authority.clone()),
-            HeaderField::new(":path", path),
-            HeaderField::new("sec-webtransport-http3-draft02", "1"),
-        ];
-        if !self.available_protocols.is_empty() {
-            let formatted = self
-                .available_protocols
-                .iter()
-                .map(|p| format!("\"{p}\""))
-                .collect::<Vec<_>>()
-                .join(", ");
-            headers.push(HeaderField::new("wt-available-protocols", formatted));
-        }
-        H3Frame::Headers(headers).encode_to_bytes()
-    }
-
-    pub fn encode_accept_response(selected_protocol: Option<&str>) -> MoqFormatResult<Bytes> {
-        let mut headers = vec![
-            HeaderField::new(":status", "200"),
-            HeaderField::new("sec-webtransport-http3-draft", "draft02"),
-        ];
-        if let Some(proto) = selected_protocol {
-            headers.push(HeaderField::new("wt-protocol", format!("\"{proto}\"")));
-        }
-        H3Frame::Headers(headers).encode_to_bytes()
-    }
-}
-
-/// Parsed server HTTP/3 response headers to a client WebTransport Extended `CONNECT` request.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct WebTransportConnectResponse {
-    pub status: u16,
-    pub selected_protocol: Option<String>,
-}
-
-impl WebTransportConnectResponse {
-    pub fn from_headers(headers: &[HeaderField]) -> MoqFormatResult<Self> {
-        let mut status = None;
-        let mut selected_protocol = None;
-
-        for h in headers {
-            match h.name.as_str() {
-                ":status" => {
-                    let code = h.value.parse::<u16>().map_err(|_| {
-                        MoqFormatError::WebTransportFraming(format!(
-                            "invalid :status header '{}'",
-                            h.value
-                        ))
-                    })?;
-                    status = Some(code);
-                }
-                "wt-protocol" => {
-                    let cleaned = h.value.trim().trim_matches('"');
-                    if !cleaned.is_empty() {
-                        selected_protocol = Some(cleaned.to_owned());
-                    }
-                }
-                _ => {}
-            }
-        }
-
-        let status = status.ok_or_else(|| {
-            MoqFormatError::WebTransportFraming(
-                "WebTransport CONNECT response missing :status pseudo-header".to_owned(),
-            )
-        })?;
-        Ok(Self {
-            status,
-            selected_protocol,
-        })
-    }
-}
-
-/// Write WebTransport unidirectional stream prefix (`0x54` + `session_id`).
-pub fn write_wt_uni_header(session_id: u64, writer: &mut ByteWriter<'_>) -> MoqFormatResult<()> {
-    write_varint_u64(writer, H3UniStreamType::ID_WEBTRANSPORT_UNI)?;
-    write_varint_u64(writer, session_id)
-}
-
-/// Write WebTransport bidirectional stream prefix (`0x41` + `session_id`).
-pub fn write_wt_bi_header(session_id: u64, writer: &mut ByteWriter<'_>) -> MoqFormatResult<()> {
-    write_varint_u64(writer, H3_FRAME_WEBTRANSPORT_BI_STREAM)?;
-    write_varint_u64(writer, session_id)
-}
-
-/// Prepend RFC 9297 Quarter Stream ID (`session_id / 4`) to an HTTP/3 WebTransport datagram.
-pub fn encode_wt_datagram(session_id: u64, payload: &[u8]) -> MoqFormatResult<Bytes> {
-    let qid = session_id / 4;
-    let mut buf = BytesMut::with_capacity(QuicVarInt::encoded_len(qid) + payload.len());
-    let mut writer = ByteWriter::new(&mut buf);
-    write_varint_u64(&mut writer, qid)?;
-    writer.write_slice(payload);
-    Ok(buf.freeze())
-}
-
-/// Strip RFC 9297 Quarter Stream ID from an incoming HTTP/3 WebTransport datagram, returning `(session_id, payload)`.
-pub fn decode_wt_datagram(dgram: Bytes) -> MoqFormatResult<(u64, Bytes)> {
-    let mut reader = ByteReader::from_bytes(dgram);
-    let qid = read_varint_u64(&mut reader, "wt_datagram.quarter_stream_id")?;
-    Ok((qid * 4, reader.read_remaining_bytes()))
 }

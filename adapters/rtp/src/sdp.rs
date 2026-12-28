@@ -24,6 +24,7 @@ use rtp_formats::{
         sample_audio::SampleAudioKind,
         vp8::RtpVp8Fmtp,
         vp9::RtpVp9Fmtp,
+        vvc::RtpVvcFmtp,
     },
     errors::RtpError,
     payload_types::{
@@ -32,7 +33,10 @@ use rtp_formats::{
     },
 };
 use sdp_formats::{
-    attributes::{SDPAttribute, fmtp::FormatParameters, rtpmap::RtpMap},
+    attributes::{
+        SDPAttribute, extension::SdpAttributeExtension, fmtp::FormatParameters, rfc5576::Ssrc,
+        rtpmap::RtpMap,
+    },
     builder::SdpMediaBuilder,
     session::{SDPMediaDescription, SDPMediaProtocol, SDPMediaType},
 };
@@ -133,18 +137,22 @@ impl RtpMediaParameters {
 
     pub fn from_video_config(config: &VideoConfig) -> RtpAdapterResult<Self> {
         config.validate_parameter_sets()?;
-        let codec = RtpVideoCodec::try_from(VideoCodecCommon::from(config))?;
-        let payload_type = codec.default_payload_type();
         let params = match config {
             VideoConfig::H264(h264) => RtpH264FmtpBuilder::try_from(h264.as_ref())?
                 .packetization_mode(PacketizationMode::NonInterleaved)
                 .build()
                 .to_string(),
             VideoConfig::Hevc(hevc) => RtpHevcFmtp::try_from(hevc.as_ref())?.to_string(),
+            VideoConfig::Vvc(vvc) => RtpVvcFmtp::try_from(vvc.as_ref())?.to_string(),
             VideoConfig::Av1(av1) => RtpAv1Fmtp::from(&av1.av1c).to_string(),
+            VideoConfig::Av2(_) => {
+                return Err(RtpError::UnsupportedVideoCodec(VideoCodecCommon::AV2).into());
+            }
             VideoConfig::Vp8(_) => String::new(),
             VideoConfig::Vp9(vp9) => format!("profile-id={}", vp9.vpcc.profile.as_u8()),
         };
+        let codec = RtpVideoCodec::try_from(VideoCodecCommon::from(config))?;
+        let payload_type = codec.default_payload_type();
         Ok(Self {
             media_type: SDPMediaType::Video,
             rtpmap: RtpMap {
@@ -259,8 +267,17 @@ impl RtpTrackSpec {
         let mut first_error = None;
         for candidate in media.rtp_payloads()? {
             let map = candidate.map;
-            match Self::validate(Some(&media.media_line.media_type), map, candidate.fmtp) {
-                Ok(_) => {
+            let selected = Self::validate(Some(&media.media_line.media_type), map, candidate.fmtp)
+                .and_then(|payload| match payload {
+                    PreparedPayload::Vvc(_) => Self::check_vvc_sources(media, map.payload_type)
+                        .ctx(RtpAdapterError::InvalidPayload, |error| {
+                            frame!("rtp.validate_vvc_sources", pt = map.payload_type)
+                                .with_reason(error.diagnostic())
+                        }),
+                    _ => Ok(()),
+                });
+            match selected {
+                Ok(()) => {
                     return Ok(Some(Self {
                         map: map.clone(),
                         fmtp: candidate.fmtp.cloned(),
@@ -273,6 +290,17 @@ impl RtpTrackSpec {
             }
         }
         first_error.map_or(Ok(None), Err)
+    }
+
+    // RFC 9328 §7.3.1 confines source-level parameter sets to one SSRC.
+    // A track-wide reader cannot safely use them, including after an SSRC switch.
+    fn check_vvc_sources(media: &SDPMediaDescription, pt: u8) -> RtpAdapterResult<()> {
+        for attr in media.attributes.iter().filter(|a| Ssrc::match_attribute(a)) {
+            if Ssrc::format_parameters(attr)?.is_some_and(|f| f.fmt == pt) {
+                return Err(RtpError::VvcConfiguration("source-specific fmtp").into());
+            }
+        }
+        Ok(())
     }
 
     /// Select an RFC 2250 `MP2T` payload specification from an SDP media section,
@@ -499,11 +527,30 @@ impl RtpTrackSpec {
         map: &RtpMap,
         fmtp: Option<&FormatParameters>,
     ) -> RtpAdapterResult<PreparedPayload> {
-        let codec = map.encoding_name.parse::<RtpCodec>()?;
-        PreparedPayload::parse(codec, kind, map, fmtp).ctx(RtpAdapterError::InvalidPayload, |e| {
+        // AV2 has no RTP binding. Keep a typed rejection for a known codec
+        // while allowing a later, usable PT in the same media section.
+        let (name, payload) = match map.encoding_name.parse::<RtpCodec>() {
+            Ok(codec) => (
+                codec.as_sdp_name(),
+                PreparedPayload::parse(codec, kind, map, fmtp),
+            ),
+            Err(_)
+                if map
+                    .encoding_name
+                    .trim()
+                    .eq_ignore_ascii_case(VideoCodecCommon::AV2.get_codec_name()) =>
+            {
+                (
+                    VideoCodecCommon::AV2.get_codec_name(),
+                    Err(RtpError::UnsupportedVideoCodec(VideoCodecCommon::AV2).into()),
+                )
+            }
+            Err(error) => return Err(error.into()),
+        };
+        payload.ctx(RtpAdapterError::InvalidPayload, |e| {
             frame!(
                 "rtp.validate_payload",
-                codec = codec.as_sdp_name(),
+                codec = name,
                 pt = map.payload_type,
                 clock_rate = map.clock_rate
             )
@@ -520,6 +567,7 @@ pub(crate) enum PreparedPayload {
         config: Option<Box<VideoConfig>>,
     },
     Hevc(Option<Box<VideoConfig>>),
+    Vvc(Option<codec_vvc::VvcConfig>),
     Vp8,
     Vp9,
     Av1,
@@ -563,6 +611,9 @@ impl PreparedPayload {
             RtpCodec::Video(video) => {
                 if kind.is_some_and(|k| !matches!(k, SDPMediaType::Video)) {
                     return Err(invalid("media_type"));
+                }
+                if video == RtpVideoCodec::H266 && !is_dynamic_payload_type(map.payload_type) {
+                    return Err(invalid("payload_type"));
                 }
                 if map.clock_rate != u64::from(video.clock_rate()) {
                     return Err(invalid("clock_rate"));
@@ -718,6 +769,13 @@ impl PreparedPayload {
                 };
                 Self::Hevc(config.map(|c| Box::new(c.into())))
             }
+            RtpVideoCodec::H266 => {
+                let params = fmtp
+                    .map(|f| f.params.parse::<RtpVvcFmtp>())
+                    .transpose()?
+                    .unwrap_or_default();
+                Self::Vvc(params.to_declarative_video_config()?)
+            }
             RtpVideoCodec::Vp8 => {
                 if let Some(f) = fmtp {
                     f.params.parse::<RtpVp8Fmtp>()?;
@@ -744,6 +802,47 @@ impl PreparedPayload {
 mod tests {
     use super::*;
     use sdp_formats::session::Sdp;
+
+    #[test]
+    fn only_the_registered_h266_name_selects_vvc_and_av2_has_no_rtp_binding() {
+        for name in ["H266", "VVC", "AV2"] {
+            for alternative in [false, true] {
+                let offers = if alternative { "96 97" } else { "96" };
+                let extra = if alternative {
+                    "a=rtpmap:97 VP8/90000\r\n"
+                } else {
+                    ""
+                };
+                let text = format!(
+                    "v=0\r\no=- 1 1 IN IP4 127.0.0.1\r\ns=-\r\nt=0 0\r\n\
+                     m=video 9 RTP/AVP {offers}\r\n\
+                     a=rtpmap:96 {name}/90000\r\n\
+                     a=fmtp:96 sprop-max-don-diff=0\r\n{extra}"
+                );
+                let sdp = Sdp::reader().read_from(&text).unwrap();
+                let media = &sdp.media_description[0];
+                let selected = RtpTrackSpec::select(media);
+                if name == "H266" {
+                    let selected = selected.unwrap().unwrap();
+                    assert_eq!(selected.map.payload_type, 96);
+                    assert_eq!(selected.map.encoding_name, "H266");
+                    assert_eq!(selected.fmtp.unwrap().fmt, 96);
+                } else if alternative {
+                    let selected = selected.unwrap().unwrap();
+                    assert_eq!(selected.map.payload_type, 97);
+                    assert_eq!(selected.map.encoding_name, "VP8");
+                    assert!(selected.fmtp.is_none());
+                } else if name == "AV2" {
+                    assert!(matches!(
+                        yams_diagnostics::find_source::<RtpError>(&selected.unwrap_err()),
+                        Some(RtpError::UnsupportedVideoCodec(VideoCodecCommon::AV2)),
+                    ));
+                } else {
+                    assert!(selected.unwrap().is_none());
+                }
+            }
+        }
+    }
 
     #[test]
     fn validate_fec_associations_checks_red_ulpfec_and_flexfec_constraints() {

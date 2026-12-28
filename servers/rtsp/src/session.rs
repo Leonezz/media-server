@@ -5,6 +5,7 @@ use rtp_session::clock::ClockAnchor;
 use server_utils::auth::AdmissionService;
 use server_utils::auth::{AuthorizedRequest, DescribeIntent, PublishIntent};
 use server_utils::playback::{LiveSubscription, Playback, SourceLease};
+use server_utils::tcp::OutboundWriter;
 use stream_center::{
     control::StreamControl,
     errors::StreamCenterResult,
@@ -13,7 +14,7 @@ use stream_center::{
     stream_center::StreamCenterHandle,
 };
 use tokio::{
-    io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, ReadHalf, WriteHalf},
+    io::{AsyncRead, AsyncReadExt, AsyncWrite, ReadHalf, WriteHalf},
     net::TcpStream,
 };
 use utils::random::uniform_random_f64;
@@ -64,7 +65,11 @@ enum ActiveRtspRole {
     },
     Playing(LiveSubscription),
     /// Holds group leases alive for RAII member release and watches upstream close.
-    PlayingMulticast(Vec<MulticastMemberLease>),
+    PlayingMulticast {
+        leases: Vec<MulticastMemberLease>,
+        // Keep this viewer’s demand lease until group membership is released.
+        _source: Option<SourceLease>,
+    },
 }
 
 // A control deadline or server shutdown can interrupt TEARDOWN or rollback
@@ -101,7 +106,7 @@ pub struct RtspSession<IO = TcpStream> {
     center: StreamCenterHandle,
     playback: Playback,
     reader: ReadHalf<IO>,
-    writer: WriteHalf<IO>,
+    writer: OutboundWriter<WriteHalf<IO>>,
     peer_addr: SocketAddr,
     engine: RtspServerEngine,
     role: ActiveRtspRole,
@@ -134,7 +139,7 @@ where
             center,
             playback: Playback::default(),
             reader,
-            writer,
+            writer: OutboundWriter::new(writer),
             peer_addr,
             engine,
             role: ActiveRtspRole::Idle,
@@ -292,7 +297,7 @@ where
                     }
                     Err(err) => return Err(err.into()),
                 },
-                res = self.writer.write(self.engine.out_buf()), if has_tcp_outbound => {
+                res = self.writer.commit_prefix(self.engine.out_buf()), if has_tcp_outbound => {
                     advance_tcp_write(&mut self.engine, res?)?;
                     write_deadline=None;
                 }
@@ -437,7 +442,7 @@ where
             ActiveRtspRole::Idle
             | ActiveRtspRole::Announced(_)
             | ActiveRtspRole::Described { .. }
-            | ActiveRtspRole::PlayingMulticast(_) => self.release.resume().await?,
+            | ActiveRtspRole::PlayingMulticast { .. } => self.release.resume().await?,
         }
         Ok(())
     }
@@ -454,7 +459,7 @@ where
 
     async fn flush_tcp(&mut self) -> io::Result<()> {
         while self.engine.has_pending_outbound() {
-            let n = self.writer.write(self.engine.out_buf()).await?;
+            let n = self.writer.commit_prefix(self.engine.out_buf()).await?;
             advance_tcp_write(&mut self.engine, n)?;
         }
         self.writer.flush().await
@@ -480,7 +485,7 @@ async fn poll_role_channel(
             Some(ctrl) => RolePollOutcome::PublisherControl(ctrl),
             None => RolePollOutcome::PublicationEnded,
         },
-        ActiveRtspRole::PlayingMulticast(leases) if !leases.is_empty() => {
+        ActiveRtspRole::PlayingMulticast { leases, .. } if !leases.is_empty() => {
             wait_any_multicast_closed(leases).await;
             RolePollOutcome::PlayBatch(0)
         }

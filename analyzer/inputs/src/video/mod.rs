@@ -7,7 +7,9 @@ pub use color::{av1_signal, h26x_signal, indexed_video_color, prores_signal, vp9
 pub use prores::{indexed_prores_header, prores_framing};
 pub use vp::Vp9Restart;
 mod demuxed;
+mod elementary;
 pub use demuxed::{DemuxedVideo, VideoInput, VideoRecord};
+pub(crate) use elementary::av2_unit_len;
 mod nal;
 mod prores;
 pub use nal::{
@@ -98,6 +100,8 @@ impl Syntax {
     }
 }
 
+type PreviewCheck = fn(&VideoConfig) -> Option<TrackCapabilityReason>;
+
 #[derive(Debug)]
 pub(crate) struct Binding {
     pub codec: CodecKind,
@@ -105,7 +109,8 @@ pub(crate) struct Binding {
     pub common: Option<VideoCodecCommon>,
     install: fn(&mut TrackAnalyzers, CodecId) -> Result<(), RegistrationError>,
     create: fn() -> Box<dyn AccessUnits>,
-    limit: fn(&VideoConfig) -> Option<TrackCapabilityReason>,
+    // None means no decoder exists, even if the container has no transport config.
+    limit: Option<PreviewCheck>,
     pub configuration: Option<Syntax>,
     syntax: &'static [Syntax],
     unit: fn(SubUnitKind) -> Option<UnitProfile>,
@@ -130,6 +135,11 @@ impl Binding {
         self.codec.id().expect("registered video identity")
     }
     pub fn preview_limit(&self, config: Option<&Encoded>) -> Option<TrackCapabilityReason> {
+        let Some(check) = self.limit else {
+            return Some(TrackCapabilityReason::NoPreviewDecoder {
+                codec: self.codec.clone(),
+            });
+        };
         // An in-band parameter set can make a sample decodable later.
         let Some(Encoded::VideoConfig { config, .. }) = config else {
             return None;
@@ -139,7 +149,7 @@ impl Binding {
                 code: "incompatible_video_config".into(),
             });
         }
-        (self.limit)(config)
+        check(config)
     }
     pub fn syntax(&self, target: InspectTarget) -> Option<&Syntax> {
         self.configuration
@@ -156,9 +166,11 @@ impl Default for Bindings {
         static BUILTINS: &[Binding] = &[
             nal::AVC,
             nal::HEVC,
+            elementary::VVC,
             vp::VP8,
             vp::VP9,
             av1::AV1,
+            elementary::AV2,
             prores::PRORES,
         ];
         Self(BUILTINS)
@@ -259,11 +271,35 @@ impl Packet<'_> {
     }
 }
 
+/// A capped reader indexes one final byte range without interpreting it.
+/// Use that same boundary for diagnostics and on-demand packet inspection.
+pub(crate) fn uninspected_tail<'a>(
+    units: &'a SnapshotVec<SubUnit>,
+    children: &[SubUnitId],
+) -> Option<&'a SubUnit> {
+    units
+        .get(children.last()?.0 as usize)
+        .filter(|unit| unit.kind == crate::units::UNINSPECTED_TAIL)
+}
+
+/// Returned by the grammar that actually consumed a declaration or sample.
+/// Standalone units and readers without a length prefix produce no event.
+pub(crate) enum PrefixRead {
+    Declaration {
+        field: wire_codec::FieldSpec,
+        width: Option<u8>,
+    },
+    Sample {
+        field: wire_codec::FieldSpec,
+        failures: analyzer_core::LengthFailures,
+    },
+}
+
 pub(crate) struct Outcome {
     pub kind: FrameKind,
     pub damaged: bool,
     pub dimensions: Option<(u32, u32)>,
-    pub length_size: Option<u8>,
+    pub prefix: Option<PrefixRead>,
     pub preview_limit: Option<TrackCapabilityReason>,
 }
 impl Outcome {
@@ -272,7 +308,7 @@ impl Outcome {
             kind,
             damaged,
             dimensions: None,
-            length_size: None,
+            prefix: None,
             preview_limit: None,
         }
     }

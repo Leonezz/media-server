@@ -1,6 +1,7 @@
 mod cors;
 pub(crate) mod delivery;
 mod egress;
+pub(crate) mod watch_delivery;
 
 use delivery::{ListenerDelivery, PendingRequest, Protocol};
 
@@ -37,6 +38,7 @@ pub struct HttpServerContext {
     pub protocols_info: watch::Receiver<ServerProtocolsInfo>,
     pub moq_cert_hashes_getter: Option<DynamicCertHashesGetter>,
     pub relays: Option<Arc<dyn RelayManagement>>,
+    pub node: Option<crate::node::NodeEndpoint>,
     pub playback: Playback,
     pub stream_center: StreamCenterHandle,
     pub signaling: Option<webrtc_signaling::WebRtcSignaling>,
@@ -49,7 +51,34 @@ pub struct HttpServerContext {
     pub httpflv_chunk_size: std::num::NonZeroU32,
 }
 
-/// Per-listener limits are shared by all clones of the router. Requests
+/// Idle node agents must not consume media or management query slots.
+pub(crate) const NODE_WATCH_LIMIT: usize = 8;
+
+/// Only the host needs to wait for the final node notification. No access
+/// to the router, listeners or other admission lanes is required.
+pub struct NodeWatchDrain(Arc<Semaphore>);
+
+impl NodeWatchDrain {
+    /// Taking the entire lane queues behind active bodies and prevents
+    /// new admission. A deadline bounds even a permanently blocked peer.
+    pub async fn drain_until(self, deadline: tokio::time::Instant) {
+        let drained =
+            tokio::time::timeout_at(deadline, self.0.acquire_many(NODE_WATCH_LIMIT as u32)).await;
+        self.0.close();
+        // A closed lane has already stopped admitting watches.
+        if let Err(error) = drained {
+            tracing::warn!(
+                operation = "http.node.drain",
+                code = "node.drain_timeout",
+                remaining = NODE_WATCH_LIMIT.saturating_sub(self.0.available_permits()),
+                %error,
+                "Ending node watch drain at the shutdown deadline"
+            );
+        }
+    }
+}
+
+/// Limits are shared by all routers using this capacity. Requests
 /// that stream live data hold the lease until EOF, failure or early drop.
 #[derive(Clone)]
 pub struct Capacity {
@@ -58,6 +87,7 @@ pub struct Capacity {
     ws_control: Arc<Semaphore>,
     delete: Arc<Semaphore>,
     streams: Arc<Semaphore>,
+    node_watches: Arc<Semaphore>,
     ingest: Arc<Semaphore>,
     queries: Arc<Semaphore>,
     profile: Arc<Semaphore>,
@@ -67,6 +97,7 @@ impl Capacity {
         Self {
             opens: Arc::new(Semaphore::new(opens)),
             streams: Arc::new(Semaphore::new(streams)),
+            node_watches: Arc::new(Semaphore::new(NODE_WATCH_LIMIT)),
             ingest: Arc::new(Semaphore::new(64)),
             control: Arc::new(Semaphore::new(32)),
             ws_control: Arc::new(Semaphore::new(64)),
@@ -78,6 +109,15 @@ impl Capacity {
 
     pub fn available_streams(&self) -> usize {
         self.streams.available_permits()
+    }
+
+    pub fn node_watch_drain(&self) -> NodeWatchDrain {
+        NodeWatchDrain(self.node_watches.clone())
+    }
+
+    #[cfg(test)]
+    pub(crate) fn available_node_watches(&self) -> usize {
+        self.node_watches.available_permits()
     }
 }
 
@@ -149,17 +189,20 @@ async fn limit_request(
         .get::<MatchedPath>()
         .map_or("", |p| p.as_str());
     let media = Protocol::from_route(route);
-    let sse = route == "/rest/v1/events/stream";
+    let sse = matches!(route, "/rest/v1/events/stream" | routes::NODE_WATCH_PATH);
     let is_vod = route == "/vod/v1/{app}/{stream}/{file}";
     let streaming = sse
         || (is_vod && req.method() == Method::GET)
         || matches!(media, Some(Protocol::Flv | Protocol::Fmp4 | Protocol::Dash));
     // Axum GET handlers otherwise run the full subscription/profile for HEAD.
-    if req.method() == Method::HEAD && (media.is_some() || sse || route == "/debug/pprof/profile") {
+    if req.method() == Method::HEAD
+        && (media.is_some() || sse || matches!(route, "/debug/pprof/profile" | routes::NODE_PATH))
+    {
         return Err(StatusCode::METHOD_NOT_ALLOWED);
     }
     let lane = match (req.method(), route) {
         (&Method::GET, "/debug/pprof/profile") => capacity.profile,
+        (&Method::GET, routes::NODE_WATCH_PATH) => capacity.node_watches,
         (&Method::GET, "/webrtc/v1/resource/{session_id}/ws") => capacity.ws_control,
         (&Method::DELETE, "/webrtc/v1/resource/{session_id}/layer") => capacity.control,
         (&Method::DELETE, "/webrtc/v1/resource/{session_id}" | "/rest/v1/relays/{id}")
@@ -312,6 +355,8 @@ pub struct HttpServer {
     tls: Option<ServerTlsAcceptor>,
     capacity: Capacity,
     owns_packager_shutdown: bool,
+    /// Only a standalone listener owns its discovery snapshot.
+    local_discovery: Option<watch::Sender<ServerProtocolsInfo>>,
 }
 
 impl HttpServer {
@@ -326,13 +371,16 @@ impl HttpServer {
         auth: AdmissionService,
     ) -> std::io::Result<Self> {
         auth.check_listener(listener.local_addr()?.ip())?;
-        let protocols_info = ServerProtocolsInfo::from_http_port(listener.local_addr()?.port());
+        let (local_discovery, protocols_info) = watch::channel(
+            ServerProtocolsInfo::from_http_port(listener.local_addr()?.port()),
+        );
         Ok(Self {
             listener,
             context: HttpServerContext {
-                protocols_info: watch::channel(protocols_info).1,
+                protocols_info,
                 moq_cert_hashes_getter: None,
                 relays: None,
+                node: None,
                 playback: Default::default(),
                 stream_center,
                 signaling,
@@ -347,10 +395,18 @@ impl HttpServer {
             tls: None,
             capacity: Self::default_capacity(),
             owns_packager_shutdown: true,
+            local_discovery: Some(local_discovery),
         })
     }
 
     pub fn with_tls(mut self, tls: ServerTlsAcceptor) -> Self {
+        if let Some(local) = &self.local_discovery {
+            local.send_modify(|info| {
+                if info.http.enabled {
+                    info.https = std::mem::take(&mut info.http);
+                }
+            });
+        }
         self.tls = Some(tls);
         self
     }
@@ -433,6 +489,7 @@ impl HttpServer {
         mut self,
         protocols_info: watch::Receiver<ServerProtocolsInfo>,
     ) -> Self {
+        self.local_discovery = None;
         self.context.protocols_info = protocols_info;
         self
     }
@@ -449,6 +506,11 @@ impl HttpServer {
 
     pub fn with_relay_management(mut self, relays: Arc<dyn RelayManagement>) -> Self {
         self.context.relays = Some(relays);
+        self
+    }
+
+    pub fn with_node(mut self, node: crate::node::NodeEndpoint) -> Self {
+        self.context.node = Some(node);
         self
     }
 
@@ -469,6 +531,8 @@ impl HttpServer {
     ) -> axum::Router {
         let router = axum::Router::new()
             .route("/rest/v1/hello", get(routes::hello::hello))
+            .route(routes::NODE_PATH, get(routes::node::snapshot))
+            .route(routes::NODE_WATCH_PATH, get(routes::node::watch))
             .route("/metrics", get(routes::observability::serve_prometheus))
             .route(
                 "/rest/v1/server-info",
@@ -615,7 +679,16 @@ impl HttpServer {
         }
     }
 
-    pub async fn run_until(self, shutdown: CancellationToken) -> HttpServerResult<()> {
+    pub(crate) async fn serve_h1_or_h2<IO>(
+        io: IO,
+        is_h2: bool,
+        peer: std::net::SocketAddr,
+        app: axum::Router,
+        stop: CancellationToken,
+        observe_writes: bool,
+    ) where
+        IO: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin + Send + 'static,
+    {
         use axum::{body::Body, extract::ConnectInfo};
         use hyper::{
             server::conn::{http1, http2},
@@ -626,7 +699,6 @@ impl HttpServer {
         use std::time::Duration;
         use tokio::task::JoinSet;
         use tower::ServiceExt;
-        use yams_diagnostics::{Diagnostic, FailureCount, log_failure};
 
         #[derive(Clone)]
         struct ConnectionExecutor(Arc<Mutex<JoinSet<()>>>);
@@ -655,10 +727,77 @@ impl HttpServer {
                 let mut tasks = self.0.lock().unwrap_or_else(|e| e.into_inner());
                 while tasks.try_join_next().is_some() {}
                 tasks.spawn(async move {
-                    let _ = fut.await;
+                    // Hyper owns one task per H2 stream. Dropping just this
+                    // future resets that stream, leaving siblings running.
+                    drop(watch_delivery::drive(fut).await);
                 });
             }
         }
+
+        let shutdown = stop.clone();
+        let service = service_fn(move |req: hyper::Request<hyper::body::Incoming>| {
+            let app = app.clone();
+            let stop = stop.clone();
+            async move {
+                let mut req = req.map(Body::new);
+                req.extensions_mut().insert(ConnectInfo(peer));
+                req.extensions_mut().insert(stop.clone());
+                app.oneshot(req)
+                    .await
+                    .map(|response| watch_delivery::protect(response, is_h2, &stop))
+            }
+        });
+        let socket = egress::observe_socket(io, observe_writes);
+        let result = if is_h2 {
+            let exec = ConnectionExecutor::new();
+            let conn = http2::Builder::new(exec.clone())
+                .timer(TokioTimer::new())
+                .max_concurrent_streams(128)
+                .max_header_list_size(16 * 1024)
+                .max_send_buf_size(256 * 1024)
+                .keep_alive_interval(Some(Duration::from_secs(30)))
+                .keep_alive_timeout(Duration::from_secs(10))
+                .serve_connection(TokioIo::new(socket), service);
+            tokio::pin!(conn);
+            let res = tokio::select! {
+                result = &mut conn => result,
+                _ = shutdown.cancelled() => {
+                    conn.as_mut().graceful_shutdown();
+                    conn.await
+                }
+            };
+            exec.abort_all();
+            res
+        } else {
+            let conn = http1::Builder::new()
+                .timer(TokioTimer::new())
+                .header_read_timeout(Duration::from_secs(10))
+                .max_buf_size(64 * 1024)
+                .serve_connection(TokioIo::new(socket), service)
+                .with_upgrades();
+            tokio::pin!(conn);
+            let Some(result) = watch_delivery::drive(async {
+                tokio::select! {
+                    result = &mut conn => result,
+                    _ = shutdown.cancelled() => {
+                        conn.as_mut().graceful_shutdown();
+                        conn.await
+                    }
+                }
+            })
+            .await
+            else {
+                return;
+            };
+            result
+        };
+        if let Err(error) = result {
+            tracing::debug!(%peer, h2 = is_h2, closed = error.is_closed(), "HTTP connection ended");
+        }
+    }
+
+    pub async fn run_until(self, shutdown: CancellationToken) -> HttpServerResult<()> {
+        use yams_diagnostics::{Diagnostic, FailureCount, log_failure};
 
         struct PackagerShutdownGuard {
             packager: Option<CmafPackagerManager>,
@@ -675,69 +814,6 @@ impl HttpServer {
             }
         }
 
-        async fn serve_h1_or_h2<IO>(
-            io: IO,
-            is_h2: bool,
-            peer: std::net::SocketAddr,
-            app: axum::Router,
-            stop: CancellationToken,
-            observe_writes: bool,
-        ) where
-            IO: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin + Send + 'static,
-        {
-            let shutdown = stop.clone();
-            let service = service_fn(move |req: hyper::Request<hyper::body::Incoming>| {
-                let app = app.clone();
-                let stop = stop.clone();
-                async move {
-                    let mut req = req.map(Body::new);
-                    req.extensions_mut().insert(ConnectInfo(peer));
-                    req.extensions_mut().insert(stop);
-                    app.oneshot(req).await
-                }
-            });
-            let socket = egress::observe_socket(io, observe_writes);
-            let result = if is_h2 {
-                let exec = ConnectionExecutor::new();
-                let conn = http2::Builder::new(exec.clone())
-                    .timer(TokioTimer::new())
-                    .max_concurrent_streams(128)
-                    .max_header_list_size(16 * 1024)
-                    .max_send_buf_size(256 * 1024)
-                    .keep_alive_interval(Some(Duration::from_secs(30)))
-                    .keep_alive_timeout(Duration::from_secs(10))
-                    .serve_connection(TokioIo::new(socket), service);
-                tokio::pin!(conn);
-                let res = tokio::select! {
-                    result = &mut conn => result,
-                    _ = shutdown.cancelled() => {
-                        conn.as_mut().graceful_shutdown();
-                        conn.await
-                    }
-                };
-                exec.abort_all();
-                res
-            } else {
-                let conn = http1::Builder::new()
-                    .timer(TokioTimer::new())
-                    .header_read_timeout(Duration::from_secs(10))
-                    .max_buf_size(64 * 1024)
-                    .serve_connection(TokioIo::new(socket), service)
-                    .with_upgrades();
-                tokio::pin!(conn);
-                tokio::select! {
-                    result = &mut conn => result,
-                    _ = shutdown.cancelled() => {
-                        conn.as_mut().graceful_shutdown();
-                        conn.await
-                    }
-                }
-            };
-            if let Err(error) = result {
-                tracing::debug!(%peer, h2 = is_h2, closed = error.is_closed(), "HTTP connection ended");
-            }
-        }
-
         let packager = self.context.cmaf_packager.clone();
         let owns_packager_shutdown = self.owns_packager_shutdown;
         let observe_writes = self.context.observability.is_active();
@@ -749,7 +825,7 @@ impl HttpServer {
         tokio::select! {
             biased;
             _ = shutdown.cancelled() => return Ok(()),
-            published = discovery.wait_for(|info| info.http.enabled || info.https.enabled) => drop(published?),
+            published = discovery.wait_for(ServerProtocolsInfo::has_http_media) => drop(published?),
         }
         drop(discovery);
         let shutdown_bridge = owns_packager_shutdown.then(|| {
@@ -776,8 +852,15 @@ impl HttpServer {
                         Some(acceptor) => match acceptor.accept(socket, &stop).await {
                             Ok(tls_stream) => {
                                 let is_h2 = tls_stream.negotiated_alpn() == Some(b"h2");
-                                serve_h1_or_h2(tls_stream, is_h2, peer, app, stop, observe_writes)
-                                    .await;
+                                Self::serve_h1_or_h2(
+                                    tls_stream,
+                                    is_h2,
+                                    peer,
+                                    app,
+                                    stop,
+                                    observe_writes,
+                                )
+                                .await;
                             }
                             Err(server_utils::tls::ServerTlsError::Cancelled) => {}
                             Err(error) => {
@@ -798,7 +881,8 @@ impl HttpServer {
                             }
                         },
                         None => {
-                            serve_h1_or_h2(socket, false, peer, app, stop, observe_writes).await;
+                            Self::serve_h1_or_h2(socket, false, peer, app, stop, observe_writes)
+                                .await;
                         }
                     }
                 }
@@ -1004,6 +1088,8 @@ mod tests {
             ("GET", "/rest/v1/events", 403),
             ("GET", "/rest/v1/relays", 403),
             ("GET", "/rest/v1/events/stream", 403),
+            ("GET", "/rest/v1/node", 403),
+            ("GET", "/rest/v1/node/watch", 403),
             ("GET", "/metrics", 403),
             ("GET", "/debug/pprof/profile", 403),
         ] {
@@ -1383,6 +1469,7 @@ mod tests {
             protocols_info: watch::channel(ServerProtocolsInfo::from_http_port(0)).1,
             moq_cert_hashes_getter: None,
             relays: None,
+            node: None,
             playback: Default::default(),
             stream_center: handle.clone(),
             signaling: None,
@@ -1693,15 +1780,27 @@ mod tests {
                 HttpServer::build_router(ctx).layer(axum::Extension(axum::extract::ConnectInfo(
                     "127.0.0.1:4242".parse::<std::net::SocketAddr>().unwrap(),
                 )));
-            let resp = router
-                .oneshot(
-                    Request::get("/vod/v1/live/demo/archive.cmfv")
+            let get = |file: &str| {
+                router.clone().oneshot(
+                    Request::get(format!("/vod/v1/live/demo/{file}"))
                         .body(Body::empty())
                         .unwrap(),
                 )
-                .await
-                .unwrap();
-            assert_eq!(resp.status(), StatusCode::OK);
+            };
+            assert_eq!(get("archive.cmfv").await.unwrap().status(), StatusCode::OK);
+
+            // A missing name at the common component limit may still be legal
+            // on this filesystem. Check the actual lookup before asserting 4xx.
+            for len in [255, 256] {
+                let file = "a".repeat(len);
+                let error = stream_dir.join(&file).canonicalize().unwrap_err();
+                let expected = match error.kind() {
+                    std::io::ErrorKind::NotFound => StatusCode::NOT_FOUND,
+                    std::io::ErrorKind::InvalidFilename => StatusCode::BAD_REQUEST,
+                    other => panic!("unexpected lookup error for {len}-byte name: {other:?}"),
+                };
+                assert_eq!(get(&file).await.unwrap().status(), expected, "len={len}");
+            }
         }
     }
 
@@ -1723,6 +1822,7 @@ mod tests {
             ws_control: Arc::new(Semaphore::new(1)),
             delete: Arc::new(Semaphore::new(1)),
             streams: Arc::new(Semaphore::new(1)),
+            node_watches: Arc::new(Semaphore::new(1)),
             ingest: Arc::new(Semaphore::new(1)),
             queries: Arc::new(Semaphore::new(1)),
             profile: Arc::new(Semaphore::new(1)),

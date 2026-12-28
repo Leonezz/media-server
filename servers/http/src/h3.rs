@@ -27,10 +27,10 @@ use quinn_proto::{
     WriteError,
 };
 use rustls::{ServerConfig as RustlsServerConfig, server::ResolvesServerCert};
-use server_utils::tls::ValidatedCertBundle;
+use server_utils::{tls::ValidatedCertBundle, udp::is_transient_udp_recv_error};
 use tokio::{
     net::UdpSocket,
-    sync::{Notify, OwnedSemaphorePermit, Semaphore, mpsc},
+    sync::{Notify, OwnedSemaphorePermit, Semaphore, mpsc, oneshot},
     task::{AbortHandle, JoinSet},
     time,
 };
@@ -40,11 +40,11 @@ use tokio_util::{
 };
 use tower::ServiceExt as _;
 use wire_codec::{ByteReader, ByteWriter, WireEncode};
-use yams_diagnostics::{ContextError, FailureCount, frame, reason};
+use yams_diagnostics::{ContextError, Diagnostic, FailureCount, frame, log_failure, reason};
 
 use crate::{
     errors::{HttpServerError, HttpServerResult},
-    server::{Capacity, HttpServer, HttpServerContext},
+    server::{Capacity, HttpServer, HttpServerContext, watch_delivery},
 };
 
 const H3_ALPN: &[u8] = b"h3";
@@ -54,6 +54,7 @@ const H3_STREAM_CREATION_ERROR: u32 = 0x0103;
 const H3_FRAME_UNEXPECTED: u32 = 0x0105;
 const H3_FRAME_ERROR: u32 = 0x0106;
 const H3_MISSING_SETTINGS: u32 = 0x010a;
+const H3_REQUEST_CANCELLED: u32 = 0x010c;
 const H3_MESSAGE_ERROR: u32 = 0x010e;
 
 const MAX_H3_SESSIONS: usize = 1024;
@@ -68,6 +69,7 @@ const H3_REQUEST_CHUNK_BYTES: usize = 16 * 1024;
 const H3_REQUEST_BODY_QUEUE_CAP: usize = 4;
 const H3_RESPONSE_CHUNK_BYTES: usize = 64 * 1024;
 const SESSION_CHANNEL_CAP: usize = 512;
+const ENDPOINT_FEEDBACK_CHANNEL_CAP: usize = MAX_H3_SESSIONS;
 const STREAM_RESP_CHANNEL_CAP: usize = 64;
 const SHUTDOWN_DRAIN_TIMEOUT: Duration = Duration::from_secs(2);
 
@@ -75,6 +77,60 @@ struct EndpointFeedback {
     handle: ConnectionHandle,
     generation: tokio::task::Id,
     event: EndpointEvent,
+    reply: oneshot::Sender<Option<Box<ConnectionEvent>>>,
+}
+
+enum FeedbackResult {
+    Resume(Option<Box<ConnectionEvent>>),
+    Finished,
+}
+
+// Only UDP datagrams may be dropped on overload. Each task keeps at most one
+// endpoint exchange alive across select! rounds, including the return channel
+// for connection ID updates. Never pop the next event before this one completes.
+async fn exchange_feedback(
+    tx: &mpsc::Sender<EndpointFeedback>,
+    handle: ConnectionHandle,
+    generation: tokio::task::Id,
+    event: EndpointEvent,
+) -> FeedbackResult {
+    let drained = event.is_drained();
+    let (reply, response) = oneshot::channel();
+    if tx
+        .send(EndpointFeedback {
+            handle,
+            generation,
+            event,
+            reply,
+        })
+        .await
+        .is_err()
+    {
+        return FeedbackResult::Finished;
+    }
+    match response.await {
+        Ok(event) if !drained => FeedbackResult::Resume(event),
+        _ => FeedbackResult::Finished,
+    }
+}
+
+fn handle_feedback(
+    endpoint: &mut Endpoint,
+    sessions: &mut HashMap<ConnectionHandle, SessionRoute>,
+    fb: EndpointFeedback,
+) {
+    if sessions
+        .get(&fb.handle)
+        .is_none_or(|route| route.task.id() != fb.generation)
+    {
+        return;
+    }
+    let drained = fb.event.is_drained();
+    let response = endpoint.handle_event(fb.handle, fb.event);
+    if drained {
+        sessions.remove(&fb.handle);
+    }
+    let _ = fb.reply.send(response.map(Box::new));
 }
 
 enum SessionInput {
@@ -92,7 +148,7 @@ impl SessionRoute {
         match self.events.try_send(input) {
             Ok(()) => {}
             Err(mpsc::error::TrySendError::Full(_)) => {
-                if let Some(count) = self.dropped.record() {
+                if let Some(count) = self.dropped.record_at(Instant::now()) {
                     tracing::warn!(
                         operation = "h3.route",
                         code = "h3.event_queue_full",
@@ -108,8 +164,14 @@ impl SessionRoute {
 
 struct OutboundChunk {
     bytes: Bytes,
+    watch: Option<watch_delivery::Progress>,
     _stream_permit: Option<OwnedSemaphorePermit>,
     _conn_permit: Option<OwnedSemaphorePermit>,
+}
+
+enum HandlerExit {
+    Finished,
+    WatchExpired,
 }
 
 enum StreamResponseMsg {
@@ -141,6 +203,7 @@ impl OutboundStreamBuf {
         self.push(
             OutboundChunk {
                 bytes,
+                watch: None,
                 _stream_permit: None,
                 _conn_permit: None,
             },
@@ -316,13 +379,14 @@ impl PreparedHttp3Server {
             true,
             None,
         );
-        let (ep_tx, mut ep_rx) = mpsc::channel::<EndpointFeedback>(SESSION_CHANNEL_CAP);
+        let (ep_tx, mut ep_rx) = mpsc::channel::<EndpointFeedback>(ENDPOINT_FEEDBACK_CHANNEL_CAP);
         let mut tasks = JoinSet::new();
         let mut sessions: HashMap<ConnectionHandle, SessionRoute> = HashMap::new();
         let conn_shutdown = CancellationToken::new();
         let mut recv_buf = vec![0u8; 65536];
         let mut resp_buf = Vec::with_capacity(4096);
         let mut refused = FailureCount::default();
+        let mut recv_failures = FailureCount::default();
 
         loop {
             tokio::select! {
@@ -333,7 +397,19 @@ impl PreparedHttp3Server {
                 recv = self.socket.recv_from(&mut recv_buf) => {
                     let (n, src_addr) = match recv {
                         Ok(pair) => pair,
-                        Err(err) if err.kind() == io::ErrorKind::WouldBlock => continue,
+                        Err(err) if is_transient_udp_recv_error(&err) => {
+                            if let Some(count) = recv_failures.record_at(Instant::now()) {
+                                log_failure!(
+                                    WARN,
+                                    "h3.udp.recv",
+                                    &err,
+                                    err.diagnostic_or("io.failure"),
+                                    "transient HTTP/3 UDP recv error ignored",
+                                    count = count
+                                );
+                            }
+                            continue;
+                        }
                         Err(err) => return Err(err.into()),
                     };
                     let now = Instant::now();
@@ -360,7 +436,7 @@ impl PreparedHttp3Server {
                         DatagramEvent::NewConnection(incoming) => {
                             if tasks.len() >= MAX_H3_SESSIONS {
                                 resp_buf.clear();
-                                if let Some(count) = refused.record() {
+                                if let Some(count) = refused.record_at(now) {
                                     tracing::warn!(
                                         operation = "h3.accept",
                                         code = "h3.session_limit",
@@ -398,37 +474,24 @@ impl PreparedHttp3Server {
                         }
                     }
                 }
-                Some(fb) = ep_rx.recv() => {
-                    let Some(route) = sessions.get(&fb.handle).filter(|r| r.task.id() == fb.generation) else {
-                        continue;
-                    };
-                    let drained = fb.event.is_drained();
-                    if let Some(ev) = endpoint.handle_event(fb.handle, fb.event) {
-                        route.events.try_send(SessionInput::ConnectionEvent(Box::new(ev))).ok();
-                    }
-                    if drained {
-                        sessions.remove(&fb.handle);
-                    }
-                }
+                Some(fb) = ep_rx.recv() => handle_feedback(&mut endpoint, &mut sessions, fb),
             }
         }
 
         conn_shutdown.cancel();
         let drain_deadline = time::Instant::now() + SHUTDOWN_DRAIN_TIMEOUT;
         while !tasks.is_empty() {
-            match time::timeout_at(drain_deadline, tasks.join_next()).await {
-                Ok(Some(Ok(()))) => {}
-                Ok(Some(Err(err))) => yams_diagnostics::log_task_exit!("h3.session", &err),
-                Ok(None) => break,
-                Err(_) => {
+            tokio::select! {
+                biased;
+                _ = time::sleep_until(drain_deadline) => {
                     tasks.abort_all();
-                    while let Some(res) = tasks.join_next().await {
-                        if let Err(err) = res {
-                            yams_diagnostics::log_task_exit!("h3.session", &err);
-                        }
+                    while let Some(result) = tasks.join_next_with_id().await {
+                        reap_session(&mut endpoint, &mut sessions, result);
                     }
                     break;
                 }
+                Some(result) = tasks.join_next_with_id() => reap_session(&mut endpoint, &mut sessions, result),
+                Some(fb) = ep_rx.recv() => handle_feedback(&mut endpoint, &mut sessions, fb),
             }
         }
         Ok(())
@@ -553,6 +616,9 @@ fn flush_outbound_buf(
         match ops.write_bytes(&front.bytes) {
             Ok(0) => return FlushOutcome::Keep,
             Ok(n) => {
+                if let Some(progress) = &front.watch {
+                    progress.accepted();
+                }
                 front.bytes.advance(n);
                 buf.queued_bytes = buf.queued_bytes.saturating_sub(n);
                 *total_bytes = total_bytes.saturating_sub(n);
@@ -899,6 +965,7 @@ async fn run_h3_connection(
     let mut active_handlers: HashMap<StreamId, ActiveStreamHandler> = HashMap::new();
     let mut sent_goaway = false;
     let mut drain_until: Option<time::Instant> = None;
+    let mut feedback = None;
 
     loop {
         let now = Instant::now();
@@ -956,22 +1023,12 @@ async fn run_h3_connection(
             tx_buf.clear();
         }
 
-        // Forward EndpointEvents back to endpoint task.
-        let mut drained = false;
-        while let Some(ep_ev) = conn.poll_endpoint_events() {
-            if ep_ev.is_drained() {
-                drained = true;
-            }
-            let _ = ep_tx
-                .send(EndpointFeedback {
-                    handle,
-                    generation,
-                    event: ep_ev,
-                })
-                .await;
-        }
-        if drained {
-            break;
+        if feedback.is_none()
+            && let Some(event) = conn.poll_endpoint_events()
+        {
+            feedback = Some(Box::pin(exchange_feedback(
+                &ep_tx, handle, generation, event,
+            )));
         }
 
         if let Some(deadline) = drain_until
@@ -986,11 +1043,7 @@ async fn run_h3_connection(
         }
 
         let quic_deadline = conn.poll_timeout().map(time::Instant::from_std);
-        let wake_deadline = match (quic_deadline, drain_until) {
-            (Some(a), Some(b)) => Some(a.min(b)),
-            (Some(a), None) | (None, Some(a)) => Some(a),
-            (None, None) => None,
-        };
+        let wake_deadline = [quic_deadline, drain_until].into_iter().flatten().min();
 
         let demand_fut = body_demand.notified();
         tokio::pin!(demand_fut);
@@ -1061,7 +1114,15 @@ async fn run_h3_connection(
                     );
                 }
             }
-            Some(input) = ev_rx.recv() => {
+            result = async { feedback.as_mut().expect("guarded feedback").await }, if feedback.is_some() => {
+                feedback = None;
+                match result {
+                    FeedbackResult::Resume(Some(event)) => conn.handle_event(*event),
+                    FeedbackResult::Resume(None) => {}
+                    FeedbackResult::Finished => break,
+                }
+            }
+            Some(input) = ev_rx.recv(), if feedback.is_none() => {
                 match input {
                     SessionInput::ConnectionEvent(ev) => conn.handle_event(*ev),
                 }
@@ -1076,7 +1137,15 @@ async fn run_h3_connection(
             }
             Some(done) = handlers.join_next_with_id(), if !handlers.is_empty() => {
                 match done {
-                    Ok((_done_id, (_sid, ()))) => {
+                    Ok((task_id, (sid, HandlerExit::WatchExpired))) => {
+                        // The response queue itself may be blocked. Reset from
+                        // the driver and discard any late queued DATA for sid.
+                        if active_handlers.get(&sid).is_some_and(|h| h.task_id == task_id) {
+                            conn.send_stream(sid).reset_stream(VarInt::from_u32(H3_REQUEST_CANCELLED));
+                            abort_stream(sid, &mut conn, &mut requests, &mut outbound, &mut active_handlers, &mut total_outbound_bytes);
+                        }
+                    }
+                    Ok((_done_id, (_sid, HandlerExit::Finished))) => {
                         // Normal exit keeps `active_handlers` entry until `End`/`Reset` is drained
                         // from `resp_rx`, preventing fast responses from being dropped.
                     }
@@ -1377,6 +1446,7 @@ async fn send_h3_chunk(
         sid,
         chunk: OutboundChunk {
             bytes: encoded,
+            watch: watch_delivery::current(),
             _stream_permit: Some(stream_permit),
             _conn_permit: Some(conn_permit),
         },
@@ -1385,6 +1455,114 @@ async fn send_h3_chunk(
         biased;
         _ = cancel.cancelled() => false,
         res = resp_tx.send(msg) => res.is_ok(),
+    }
+}
+
+async fn deliver_response(
+    sid: StreamId,
+    app: axum::Router,
+    req: Request<Body>,
+    resp_tx: mpsc::Sender<StreamResponseMsg>,
+    conn_budget: Arc<Semaphore>,
+    handler_cancel: CancellationToken,
+) -> HandlerExit {
+    let transfer = async {
+        let Ok(response) = app.oneshot(req).await;
+        let (parts, mut body) =
+            watch_delivery::protect(response, false, &handler_cancel).into_parts();
+        let mut h3_headers = Vec::with_capacity(parts.headers.len() + 1);
+        h3_headers.push(HeaderField::new(
+            ":status",
+            parts.status.as_u16().to_string(),
+        ));
+        for (k, v) in &parts.headers {
+            let name = k.as_str();
+            if is_forbidden_connection_header(name) || name == "te" {
+                continue;
+            }
+            if let Ok(val) = v.to_str() {
+                h3_headers.push(HeaderField::new(name, val));
+            }
+        }
+        let mut head_bytes = BytesMut::with_capacity(128);
+        if H3Frame::Headers(h3_headers)
+            .encode(&mut ByteWriter::new(&mut head_bytes))
+            .is_err()
+            || head_bytes.len() > MAX_H3_HEADERS_BYTES
+        {
+            let _ = resp_tx
+                .send(StreamResponseMsg::Reset {
+                    sid,
+                    code: H3_INTERNAL_ERROR,
+                })
+                .await;
+            return;
+        }
+        let stream_budget = Arc::new(Semaphore::new(MAX_H3_STREAM_OUTBOUND_BYTES));
+        if !send_h3_chunk(
+            sid,
+            head_bytes.freeze(),
+            &resp_tx,
+            &stream_budget,
+            &conn_budget,
+            &handler_cancel,
+        )
+        .await
+        {
+            return;
+        }
+        while let Some(frame_res) = body.frame().await {
+            match frame_res {
+                Ok(frame) => {
+                    if let Ok(mut data) = frame.into_data() {
+                        while !data.is_empty() {
+                            let take = data.len().min(H3_RESPONSE_CHUNK_BYTES);
+                            let slice = data.split_to(take);
+                            let mut encoded = BytesMut::with_capacity(slice.len() + 16);
+                            if H3Frame::Data(slice)
+                                .encode(&mut ByteWriter::new(&mut encoded))
+                                .is_err()
+                            {
+                                let _ = resp_tx
+                                    .send(StreamResponseMsg::Reset {
+                                        sid,
+                                        code: H3_INTERNAL_ERROR,
+                                    })
+                                    .await;
+                                return;
+                            }
+                            if !send_h3_chunk(
+                                sid,
+                                encoded.freeze(),
+                                &resp_tx,
+                                &stream_budget,
+                                &conn_budget,
+                                &handler_cancel,
+                            )
+                            .await
+                            {
+                                return;
+                            }
+                        }
+                    }
+                }
+                Err(_) => {
+                    let _ = resp_tx
+                        .send(StreamResponseMsg::Reset {
+                            sid,
+                            code: H3_INTERNAL_ERROR,
+                        })
+                        .await;
+                    return;
+                }
+            }
+        }
+        drop(body);
+        let _ = resp_tx.send(StreamResponseMsg::End { sid }).await;
+    };
+    match watch_delivery::drive(transfer).await {
+        Some(()) => HandlerExit::Finished,
+        None => HandlerExit::WatchExpired,
     }
 }
 
@@ -1402,7 +1580,7 @@ fn drain_request_stream(
     resp_tx: &mpsc::Sender<StreamResponseMsg>,
     conn_budget: &Arc<Semaphore>,
     body_demand: &Arc<Notify>,
-    handlers: &mut JoinSet<(StreamId, ())>,
+    handlers: &mut JoinSet<(StreamId, HandlerExit)>,
 ) {
     let mut reset_error: Option<u32> = None;
     let mut peer_reset = false;
@@ -1521,97 +1699,8 @@ fn drain_request_stream(
         let conn_budget = conn_budget.clone();
         let handler_cancel = stream_cancel.clone();
         let abort = handlers.spawn(async move {
-            let Ok(response) = app.oneshot(req).await;
-            let (parts, mut body) = response.into_parts();
-            let mut h3_headers = Vec::with_capacity(parts.headers.len() + 1);
-            h3_headers.push(HeaderField::new(
-                ":status",
-                parts.status.as_u16().to_string(),
-            ));
-            for (k, v) in &parts.headers {
-                let name = k.as_str();
-                if is_forbidden_connection_header(name) || name == "te" {
-                    continue;
-                }
-                if let Ok(val) = v.to_str() {
-                    h3_headers.push(HeaderField::new(name, val));
-                }
-            }
-            let mut head_bytes = BytesMut::with_capacity(128);
-            if H3Frame::Headers(h3_headers)
-                .encode(&mut ByteWriter::new(&mut head_bytes))
-                .is_err()
-                || head_bytes.len() > MAX_H3_HEADERS_BYTES
-            {
-                let _ = resp_tx
-                    .send(StreamResponseMsg::Reset {
-                        sid,
-                        code: H3_INTERNAL_ERROR,
-                    })
-                    .await;
-                return (sid, ());
-            }
-            let stream_budget = Arc::new(Semaphore::new(MAX_H3_STREAM_OUTBOUND_BYTES));
-            if !send_h3_chunk(
-                sid,
-                head_bytes.freeze(),
-                &resp_tx,
-                &stream_budget,
-                &conn_budget,
-                &handler_cancel,
-            )
-            .await
-            {
-                return (sid, ());
-            }
-            while let Some(frame_res) = body.frame().await {
-                match frame_res {
-                    Ok(frame) => {
-                        if let Ok(mut data) = frame.into_data() {
-                            while !data.is_empty() {
-                                let take = data.len().min(H3_RESPONSE_CHUNK_BYTES);
-                                let slice = data.split_to(take);
-                                let mut encoded = BytesMut::with_capacity(slice.len() + 16);
-                                if H3Frame::Data(slice)
-                                    .encode(&mut ByteWriter::new(&mut encoded))
-                                    .is_err()
-                                {
-                                    let _ = resp_tx
-                                        .send(StreamResponseMsg::Reset {
-                                            sid,
-                                            code: H3_INTERNAL_ERROR,
-                                        })
-                                        .await;
-                                    return (sid, ());
-                                }
-                                if !send_h3_chunk(
-                                    sid,
-                                    encoded.freeze(),
-                                    &resp_tx,
-                                    &stream_budget,
-                                    &conn_budget,
-                                    &handler_cancel,
-                                )
-                                .await
-                                {
-                                    return (sid, ());
-                                }
-                            }
-                        }
-                    }
-                    Err(_) => {
-                        let _ = resp_tx
-                            .send(StreamResponseMsg::Reset {
-                                sid,
-                                code: H3_INTERNAL_ERROR,
-                            })
-                            .await;
-                        return (sid, ());
-                    }
-                }
-            }
-            let _ = resp_tx.send(StreamResponseMsg::End { sid }).await;
-            (sid, ())
+            let exit = deliver_response(sid, app, req, resp_tx, conn_budget, handler_cancel).await;
+            (sid, exit)
         });
         let task_id = abort.id();
         active_handlers.insert(
@@ -1847,6 +1936,49 @@ const _: StatusCode = StatusCode::OK;
 mod tests {
     use super::*;
 
+    #[tokio::test]
+    async fn saturated_feedback_resumes_in_order_and_waits_for_drained_ack() {
+        let (tx, mut rx) = mpsc::channel(1);
+        let generation = tokio::spawn(async {}).id();
+        let (reply, _response) = oneshot::channel();
+        tx.try_send(EndpointFeedback {
+            handle: ConnectionHandle(1),
+            generation,
+            event: EndpointEvent::drained(),
+            reply,
+        })
+        .unwrap();
+        let mut pending = Box::pin(exchange_feedback(
+            &tx,
+            ConnectionHandle(2),
+            generation,
+            EndpointEvent::drained(),
+        ));
+        assert!(futures::poll!(&mut pending).is_pending());
+        assert_eq!(rx.recv().await.unwrap().handle, ConnectionHandle(1));
+        assert!(futures::poll!(&mut pending).is_pending());
+        let next = rx.recv().await.unwrap();
+        assert_eq!(next.handle, ConnectionHandle(2));
+        assert_eq!(next.generation, generation);
+        assert!(next.event.is_drained());
+        assert!(futures::poll!(&mut pending).is_pending());
+        next.reply.send(None).unwrap();
+        assert!(matches!(pending.await, FeedbackResult::Finished));
+        assert!(rx.try_recv().is_err());
+
+        drop(rx);
+        assert!(matches!(
+            exchange_feedback(
+                &tx,
+                ConnectionHandle(3),
+                generation,
+                EndpointEvent::drained()
+            )
+            .await,
+            FeedbackResult::Finished
+        ));
+    }
+
     #[test]
     fn write_error_blocked_preserves_pending_bytes_and_fin() {
         struct MockWrite {
@@ -2045,6 +2177,48 @@ mod tests {
         let first = resp_rx.recv().await.unwrap();
         drop(first);
         assert!(blocked.await.unwrap());
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn h3_watch_expires_even_when_the_response_queue_cannot_accept_a_reset() {
+        use crate::routes::tests::node::{service, short_grant};
+        use crate::server::NODE_WATCH_LIMIT;
+
+        let capacity = Capacity::new(1, 1);
+        let (mut center, app) = service(short_grant(), capacity.clone()).await;
+        let stop = CancellationToken::new();
+        let check = async {
+            let sid = StreamId::new(quinn_proto::Side::Client, Dir::Bi, 0);
+            let (tx, mut rx) = mpsc::channel(1);
+            let budget = Arc::new(Semaphore::new(MAX_H3_CONN_OUTBOUND_BYTES));
+            let mut req = Request::get(crate::routes::NODE_WATCH_PATH)
+                .body(Body::empty())
+                .unwrap();
+            req.extensions_mut()
+                .insert(ConnectInfo("127.0.0.1:42".parse::<SocketAddr>().unwrap()));
+            req.extensions_mut().insert(stop.clone());
+            let handler = deliver_response(sid, app, req, tx, budget.clone(), stop.clone());
+            tokio::pin!(handler);
+            let headers = tokio::select! {
+                msg = rx.recv() => msg.unwrap(),
+                _ = &mut handler => panic!("watch terminated before headers"),
+            };
+            assert!(matches!(headers, StreamResponseMsg::Data { .. }));
+            assert!(futures::poll!(&mut handler).is_pending());
+            assert_eq!(rx.len(), 1);
+            assert_eq!(capacity.available_node_watches(), NODE_WATCH_LIMIT - 1);
+            tokio::time::advance(Duration::from_millis(50)).await;
+            assert!(matches!(
+                futures::poll!(&mut handler),
+                Poll::Ready(HandlerExit::WatchExpired)
+            ));
+            assert_eq!(capacity.available_node_watches(), NODE_WATCH_LIMIT);
+            drop((headers, rx));
+            assert_eq!(budget.available_permits(), MAX_H3_CONN_OUTBOUND_BYTES);
+            stop.cancel();
+        };
+        let (_, exit) = tokio::join!(check, center.run_until(stop.cancelled()));
+        exit.unwrap();
     }
 
     #[tokio::test]

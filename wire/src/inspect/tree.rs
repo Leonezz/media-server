@@ -263,6 +263,38 @@ impl Coverage {
     }
 }
 
+/// Progress measured by the cursor that actually attempted a length-prefixed payload.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PayloadProgress {
+    /// Missing bytes at this boundary. No child ran and only the prefix was committed.
+    ShortBy(u32),
+    /// Bytes consumed by the child, even on error. The parent committed the
+    /// complete declared slice before entering the child.
+    Consumed(u32),
+}
+
+/// One execution of [`ByteCursor::length_prefixed`](crate::ByteCursor::length_prefixed)
+/// with a complete length field. Both identifiers belong to the same tree.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct LengthBound {
+    /// Unsigned declared payload size. The node's coding carries the prefix width.
+    pub prefix: NodeId,
+    /// Bounded scope, or the attempted span of the available bytes on short input.
+    pub payload: NodeId,
+    /// Inspect the payload node's status separately for the child's outcome.
+    pub progress: PayloadProgress,
+}
+
+impl LengthBound {
+    fn remap(self, ids: &[Option<NodeId>]) -> Option<Self> {
+        Some(Self {
+            prefix: ids.get(self.prefix.index()).copied().flatten()?,
+            payload: ids.get(self.payload.index()).copied().flatten()?,
+            ..self
+        })
+    }
+}
+
 /// Arena-allocated syntax tree produced by on-demand wire/bitstream/text inspection.
 #[derive(Debug, Default, Clone)]
 pub struct SyntaxTree {
@@ -270,6 +302,9 @@ pub struct SyntaxTree {
     /// Sorted physical byte offsets of skipped `0x00 0x00 0x03` emulation-prevention bytes.
     pub ebsp_escapes: Vec<u32>,
     pub diagnostics: Vec<SyntaxDiagnostic>,
+    /// Sparse, at most one per prefix/payload pair. Incomplete prefixes have
+    /// a truncated field and no bound. Selecting one endpoint alone drops the relation.
+    pub length_bounds: Vec<LengthBound>,
     /// Transformed-buffer child syntax trees (e.g. Base64-decoded SPS NALUs inside SDP `a=fmtp`).
     pub attachments: Vec<SyntaxAttachment>,
     /// True when output hit a syntax-tree safety budget (`MAX_NODES`, `MAX_DEPTH`,
@@ -289,6 +324,14 @@ impl SyntaxTree {
     #[inline]
     pub fn get(&self, id: NodeId) -> Option<&SyntaxNode> {
         self.nodes.get(id.index())
+    }
+
+    /// Find a length operation by either endpoint. For bulk queries iterate
+    /// [Self::length_bounds] once. Neither names nor equal lengths identify a pair.
+    pub fn length_bound(&self, id: NodeId) -> Option<&LengthBound> {
+        self.length_bounds
+            .iter()
+            .find(|b| b.prefix == id || b.payload == id)
     }
 
     /// Return all currently unexpanded [`SyntaxValue::OmittedRange`] nodes.
@@ -555,6 +598,12 @@ impl SyntaxTree {
             }
             self.nodes.push(node);
         }
+        self.length_bounds
+            .extend(subtree.length_bounds.into_iter().map(|b| LengthBound {
+                prefix: NodeId(b.prefix.0 + id_shift),
+                payload: NodeId(b.payload.0 + id_shift),
+                ..b
+            }));
         let mut newly_inserted_before = 0u32;
         for esc in subtree.ebsp_escapes {
             let shifted = esc + base_byte_offset;

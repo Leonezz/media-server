@@ -10,6 +10,15 @@ pub enum Direction {
     Push,
 }
 
+impl Direction {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Pull => "pull",
+            Self::Push => "push",
+        }
+    }
+}
+
 #[derive(Clone, Copy, Debug, Deserialize, PartialEq, Eq, Hash)]
 #[serde(rename_all = "lowercase")]
 pub enum Protocol {
@@ -64,6 +73,22 @@ pub enum JobPhase {
     Stopped,
 }
 
+impl JobPhase {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Pending => "pending",
+            Self::Dormant => "dormant",
+            Self::Waiting => "waiting",
+            Self::Connecting => "connecting",
+            Self::Delivering => "delivering",
+            Self::Releasing => "releasing",
+            Self::Backoff => "backoff",
+            Self::Failed => "failed",
+            Self::Stopped => "stopped",
+        }
+    }
+}
+
 /// One client attempt, also attached to its local publication or subscription.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub struct Session {
@@ -77,6 +102,9 @@ pub struct Session {
 /// The ID is public. A restart or recreation allocates a new revision.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Job {
+    /// The registry position at which this incarnation was installed.
+    /// Configured jobs are present in the initial directory at zero.
+    pub admitted_at: crate::StateRevision,
     pub id: String,
     pub revision: Uuid,
     pub local: StreamIdentifier,

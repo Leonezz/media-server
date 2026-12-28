@@ -1,5 +1,6 @@
 //! Sync-frame audio after the shared RTP reorder window. A single incomplete
 //! frame can span packets. Aggregates are validated atomically before delivery.
+use bytes::{Bytes, BytesMut};
 use codec_common::audio::{AudioCodecCommon, AudioConfig, AudioFormat, MpegVersion};
 use codec_mp3::Mp3Header;
 use media_core::MediaFrame;
@@ -12,7 +13,6 @@ use rtp_formats::{
         sequencer::{RtpBufferAudioItem, RtpBufferItem, RtpBufferedSequencer},
     },
 };
-use tokio_util::bytes::{Bytes, BytesMut};
 use wire_codec::WireDecode;
 use yams_diagnostics::{Diagnostic, ResultExt, frame};
 

@@ -247,7 +247,7 @@ impl RtspClientEngine {
         anchor: ClockAnchor,
         now: Instant,
     ) -> Self {
-        Self::new_inner(target, peer_ip, DialogRole::Play, None, config, anchor, now)
+        Self::from_publish_plan(target, peer_ip, None, config, anchor, now)
     }
 
     /// Construct a new Push (`ANNOUNCE -> SETUP;mode=RECORD -> RECORD`) Sans-I/O client engine.
@@ -259,6 +259,23 @@ impl RtspClientEngine {
         anchor: ClockAnchor,
         now: Instant,
     ) -> RtspClientResult<Self> {
+        let plan = Self::prepare_publish(&target, publish_tracks, &config)?;
+        Ok(Self::from_publish_plan(
+            target,
+            peer_ip,
+            Some(plan),
+            config,
+            anchor,
+            now,
+        ))
+    }
+
+    /// Resolve the advertised codecs and transport before opening a socket.
+    pub(crate) fn prepare_publish(
+        target: &RtspTargetUrl,
+        publish_tracks: &RtspPublishTracks,
+        config: &RtspClientEngineConfig,
+    ) -> RtspClientResult<RtspPresentationPlan> {
         if config.transport == RtspTransportPreference::UdpMulticast {
             return Err(RtspClientError::UnsupportedTransport {
                 method: "SETUP",
@@ -275,28 +292,23 @@ impl RtspClientEngine {
             config.srtp,
             RtspSrtpPolicy::Required | RtspSrtpPolicy::PreferOnTls
         ) && target.is_tls;
-        let plan =
-            build_announce_presentation_with_srtp(&target.request_uri, publish_tracks, use_savpf)?;
-        Ok(Self::new_inner(
-            target,
-            peer_ip,
-            DialogRole::Publish,
-            Some(plan),
-            config,
-            anchor,
-            now,
-        ))
+        build_announce_presentation_with_srtp(&target.request_uri, publish_tracks, use_savpf)
     }
 
-    fn new_inner(
+    /// A player has no presentation until DESCRIBE succeeds.
+    pub(crate) fn from_publish_plan(
         mut target: RtspTargetUrl,
         peer_ip: IpAddr,
-        role: DialogRole,
         presentation: Option<RtspPresentationPlan>,
         config: RtspClientEngineConfig,
         anchor: ClockAnchor,
         now: Instant,
     ) -> Self {
+        let role = if presentation.is_some() {
+            DialogRole::Publish
+        } else {
+            DialogRole::Play
+        };
         let credentials = target.url_credentials.take();
         let auth = config.auth.clone().or_else(|| {
             credentials

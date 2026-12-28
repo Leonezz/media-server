@@ -8,6 +8,7 @@ export interface ProtocolEndpointInfo {
 export interface MoqEndpointInfo {
   enabled: boolean;
   port: number;
+  object_relay_port?: number;
   webtransport_path: string;
   cert_sha256_hashes: string[];
 }
@@ -32,6 +33,13 @@ export interface MonitoringEndpointsInfo {
 export interface ServerProtocolsInfo {
   version: string;
   http: ProtocolEndpointInfo;
+  https?: ProtocolEndpointInfo;
+  http3?: ProtocolEndpointInfo;
+  rtmps?: ProtocolEndpointInfo;
+  rtsps?: ProtocolEndpointInfo;
+  srt?: ProtocolEndpointInfo;
+  rist?: ProtocolEndpointInfo;
+  gb28181?: ProtocolEndpointInfo;
   http_media?: { playback: string[]; publish: string[] };
   rtmp: ProtocolEndpointInfo;
   rtsp: ProtocolEndpointInfo;

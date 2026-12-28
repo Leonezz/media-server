@@ -4,10 +4,11 @@ use std::{
     time::{Instant, SystemTime, UNIX_EPOCH},
 };
 
+use server_utils::tcp::OutboundWriter;
 use server_utils::{auth::AdmissionService, playback::Playback};
 use stream_center::stream_center::StreamCenterHandle;
 use tokio::{
-    io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, ReadHalf, WriteHalf},
+    io::{AsyncRead, AsyncReadExt, AsyncWrite, ReadHalf, WriteHalf},
     net::TcpStream,
 };
 
@@ -33,7 +34,7 @@ const EGRESS_BATCH_CAP: usize = 1;
 pub struct RtmpSession<IO = TcpStream> {
     peer_addr: Option<SocketAddr>,
     reader: ReadHalf<IO>,
-    writer: WriteHalf<IO>,
+    writer: OutboundWriter<WriteHalf<IO>>,
     engine: RtmpSessionEngine,
     role: ActiveStreamRole,
     rejected_requests: FailureCount,
@@ -73,7 +74,7 @@ impl<IO: AsyncRead + AsyncWrite + Unpin + Send> RtmpSession<IO> {
         Self {
             peer_addr,
             reader,
-            writer,
+            writer: OutboundWriter::new(writer),
             engine: RtmpSessionEngine::new(config, Instant::now()),
             role: ActiveStreamRole::Idle,
             rejected_requests: FailureCount::default(),
@@ -161,6 +162,14 @@ impl<IO: AsyncRead + AsyncWrite + Unpin + Send> RtmpSession<IO> {
             }
             self.obs.sync_engine(&self.engine.stats());
 
+            let pending_audio = self.engine.pending_audio();
+            if let Some((until, codec)) = pending_audio
+                && Instant::now() >= until
+            {
+                self.reject_playback(Instant::now(), PlayRejection::UnsupportedVideo)
+                    .await;
+                return Err(RtmpServerError::UnsupportedPlaybackVideo(codec));
+            }
             match self.engine.handle_timeout(Instant::now()) {
                 Some(RtmpTimeoutKind::ReadIdle) => {
                     tracing::debug!(
@@ -184,6 +193,7 @@ impl<IO: AsyncRead + AsyncWrite + Unpin + Send> RtmpSession<IO> {
                 .engine
                 .poll_timeout()
                 .into_iter()
+                .chain(pending_audio.map(|(until, _)| until))
                 .chain(
                     self.grant
                         .as_ref()
@@ -207,7 +217,7 @@ impl<IO: AsyncRead + AsyncWrite + Unpin + Send> RtmpSession<IO> {
                 let role = &mut self.role;
 
                 tokio::select! {
-                    write_res = wr.write(out_slice), if has_outbound => {
+                    write_res = wr.commit_prefix(out_slice), if has_outbound => {
                         match write_res {
                             Ok(0) => return Err(io::Error::from(io::ErrorKind::WriteZero).into()),
                             Ok(n) => LoopAction::OutboundWritten(n),
@@ -251,6 +261,11 @@ impl<IO: AsyncRead + AsyncWrite + Unpin + Send> RtmpSession<IO> {
                     self.obs.sync_engine(&self.engine.stats());
                 }
                 LoopAction::PlayFramesReceived(0) => {
+                    if let Some((_, codec)) = pending_audio {
+                        self.reject_playback(Instant::now(), PlayRejection::UnsupportedVideo)
+                            .await;
+                        return Err(RtmpServerError::UnsupportedPlaybackVideo(codec));
+                    }
                     let flushed = self.flush_all_outbound().await;
                     if flushed.as_ref().is_err_and(Self::is_peer_disconnect) {
                         tracing::debug!(
@@ -280,10 +295,16 @@ impl<IO: AsyncRead + AsyncWrite + Unpin + Send> RtmpSession<IO> {
                 }
                 LoopAction::PlayFramesReceived(_count) => {
                     let now = Instant::now();
-                    for frame in egress_batch.drain(..) {
-                        let queued = match self.engine.push_egress_frame(now, &frame) {
+                    for mut frame in egress_batch.drain(..) {
+                        let queued = match self.engine.push_egress_frame(now, &mut frame) {
                             Err(error @ RtmpServerError::UnsupportedPlaybackAudio(_)) => {
-                                self.reject_playback_audio(now).await;
+                                self.reject_playback(now, PlayRejection::UnsupportedAudio)
+                                    .await;
+                                return Err(error);
+                            }
+                            Err(error @ RtmpServerError::UnsupportedPlaybackVideo(_)) => {
+                                self.reject_playback(now, PlayRejection::UnsupportedVideo)
+                                    .await;
                                 return Err(error);
                             }
                             result => result?,
@@ -331,7 +352,7 @@ impl<IO: AsyncRead + AsyncWrite + Unpin + Send> RtmpSession<IO> {
 
     async fn drive_external<T>(
         read: &mut ReadHalf<IO>,
-        write: &mut WriteHalf<IO>,
+        write: &mut OutboundWriter<WriteHalf<IO>>,
         engine: &mut RtmpSessionEngine,
         obs: &mut RtmpSessionObs,
         expiry: Option<tokio::time::Instant>,
@@ -365,7 +386,7 @@ impl<IO: AsyncRead + AsyncWrite + Unpin + Send> RtmpSession<IO> {
                     return Err(RtmpServerError::OperationTimeout { stage });
                 }
                 value=&mut operation=>return Ok(value),
-                n=write.write(engine.out_buf()),if engine.has_pending_outbound()=>{
+                n=write.commit_prefix(engine.out_buf()),if engine.has_pending_outbound()=>{
                     let n=n?;
                     if n==0{return Err(io::Error::from(io::ErrorKind::WriteZero).into());}
                     engine.on_outbound_written(Instant::now(),n);
@@ -430,11 +451,8 @@ impl<IO: AsyncRead + AsyncWrite + Unpin + Send> RtmpSession<IO> {
 
     // Codec discovery can follow Play.Start, including after a track change.
     // Send Play.Failed before closing so a viewer cannot mistake EOF for success.
-    async fn reject_playback_audio(&mut self, now: Instant) {
-        match self
-            .engine
-            .reject_play(now, PlayRejection::UnsupportedAudio)
-        {
+    async fn reject_playback(&mut self, now: Instant, rejection: PlayRejection) {
+        match self.engine.reject_play(now, rejection) {
             Ok(()) => self.flush_after_exit().await,
             Err(error) => log_failure!(
                 WARN,
@@ -472,7 +490,7 @@ impl<IO: AsyncRead + AsyncWrite + Unpin + Send> RtmpSession<IO> {
     }
     async fn flush_remaining(&mut self) -> io::Result<()> {
         while self.engine.has_pending_outbound() {
-            let n = self.writer.write(self.engine.out_buf()).await?;
+            let n = self.writer.commit_prefix(self.engine.out_buf()).await?;
             if n == 0 {
                 return Err(io::ErrorKind::WriteZero.into());
             }

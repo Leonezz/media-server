@@ -62,7 +62,8 @@ export function commandMediaIssue(
 ): MediaIssue | undefined {
   if (kind === 'cmaf_pub' && preset === 'mp3_128k') return 'cmafMp3';
   if ((kind === 'rtsp_tcp' || kind === 'rtsp_udp') && preset === 'ac3_192k') return 'ffmpegRtpAc3';
-  const protocol = httpPlaybackCommands.find(entry => entry.id === kind)?.protocol;
+  const protocol = kind === 'rtsp_play' ? 'rtsp' : kind === 'rtmp_play' ? 'rtmp'
+    : httpPlaybackCommands.find(entry => entry.id === kind)?.protocol;
   if (protocol) return playbackIssue(protocol, media, playback, 'ffplay');
 }
 

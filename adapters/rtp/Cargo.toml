@@ -12,8 +12,7 @@ crate-type = ["lib"]
 [dependencies]
 yams-diagnostics = { workspace = true, features = ["macros"] }
 thiserror = { workspace = true }
-tokio-util = { workspace = true, features = ["codec"] }
-tracing = { workspace = true }
+bytes = { workspace = true }
 
 codec-aac = { workspace = true }
 codec-av1 = { workspace = true }
@@ -23,6 +22,7 @@ codec-hevc = { workspace = true }
 codec-mp3 = { workspace = true }
 codec-vp8 = { workspace = true }
 codec-vp9 = { workspace = true }
+codec-vvc = { workspace = true }
 iana-formats = { workspace = true }
 mpegts-adapter = { workspace = true }
 mpegts-formats = { workspace = true }

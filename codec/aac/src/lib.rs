@@ -8,7 +8,7 @@ pub mod raw_data_block;
 #[cfg(test)]
 mod tests {
     use crate::mpeg4_configuration::audio_specific_config::{
-        AudioSpecificConfig, audio_object_type::AudioObjectType,
+        AudioSpecificConfig, HierarchicalExtension, audio_object_type::AudioObjectType,
         sampling_frequency_index::SamplingFrequencyIndex,
     };
 
@@ -18,7 +18,10 @@ mod tests {
         let raw = [0x11u8, 0x90];
         let asc = AudioSpecificConfig::parse(&raw).unwrap();
         assert_eq!(asc.audio_object_type, AudioObjectType::AACLC);
-        assert_eq!(asc.sampling_frequency_index, SamplingFrequencyIndex::F48000);
+        assert_eq!(
+            asc.sampling_frequency.index(),
+            SamplingFrequencyIndex::F48000
+        );
         assert_eq!(asc.channel_configuration, 2);
         assert_eq!(&asc.to_bytes().unwrap()[..], &raw[..]);
     }
@@ -72,10 +75,14 @@ mod tests {
         // [0b0010_1011, 0b0001_0001, 0b1000_1000, 0b0000_0000] = [0x2B, 0x11, 0x88, 0x00]
         let raw = [0x2Bu8, 0x11, 0x88, 0x00];
         let asc = AudioSpecificConfig::parse(&raw).unwrap();
-        assert_eq!(asc.extension_audio_object_type, AudioObjectType::SBR);
+        assert!(matches!(
+            asc.hierarchical_extension,
+            Some(HierarchicalExtension::Sbr(_))
+        ));
         assert_eq!(asc.audio_object_type, AudioObjectType::AACLC);
         assert_eq!(
-            asc.extension_sampling_frequency_index,
+            asc.hierarchical_extension
+                .map(|ext| ext.frequency().index()),
             Some(SamplingFrequencyIndex::F48000)
         );
         assert_eq!(&asc.to_bytes().unwrap()[..], &raw[..]);

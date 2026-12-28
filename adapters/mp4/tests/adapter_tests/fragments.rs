@@ -1,3 +1,13 @@
+use std::collections::HashMap;
+
+use mp4_adapter::{
+    errors::Mp4AdapterError,
+    fragment::{
+        SampleDuration, TrackFragmentDefaults, index_fragment, index_fragment_with_durations,
+        resolve_moof_samples, resolve_moof_samples_with_durations,
+    },
+};
+
 use super::*;
 
 #[test]
@@ -658,4 +668,253 @@ fn hybrid_mp4_with_stbl_samples_followed_by_moof_fragment() {
     assert_eq!(dts_list[0], (FrameType::KeyFrame, 0));
     assert_eq!(dts_list[1].0, FrameType::CodedFrames);
     assert!(dts_list[1].1 > 0);
+}
+
+fn duration_track(track_id: u32) -> TrackFragmentDefaults {
+    TrackFragmentDefaults {
+        track_id,
+        timescale: NonZeroU32::new(48_000).unwrap(),
+        edit_shift_ns: 0,
+        next_dts_ticks: Some(7),
+        stsd_entry_count: 1,
+        unsupported_essential_group: None,
+    }
+}
+
+fn duration_moof() -> MovieFragmentBox {
+    let wire = make_fmp4_fragment_default_base_moof(1, 2_048, &[(vec![0], 0, true)], 0, &[vec![0]]);
+    let (_, payload) = extract_top_level_boxes(&wire).remove(0);
+    MovieFragmentBox::decode_exact(payload).unwrap()
+}
+
+fn duration_run(offset: Option<i32>, duration: Option<u32>, size: Option<u32>) -> TrackRunBox {
+    TrackRunBox {
+        full_header: FullBoxHeader::new(0, 0),
+        sample_count: 1,
+        data_offset: offset,
+        first_sample_flags: None,
+        samples: vec![TrunSample {
+            duration,
+            size,
+            ..Default::default()
+        }],
+    }
+}
+
+fn duration_defaults(track_id: u32, default_sample_duration: u32) -> TrackExtendsBox {
+    TrackExtendsBox {
+        full_header: FullBoxHeader::new(0, 0),
+        track_id,
+        default_sample_description_index: 1,
+        default_sample_duration,
+        default_sample_size: 0,
+        default_sample_flags: SampleFlags::default(),
+    }
+}
+
+#[test]
+fn fragment_duration_binds_the_original_rows_before_dts_sorting() {
+    use SampleDuration::{Fragment, Sample, Track};
+
+    let offset = 1u64 << 34;
+    let mut moof = duration_moof();
+    let video = &mut moof.trafs[0];
+    video.tfhd.default_sample_duration = Some(1_024);
+    let mut explicit = duration_run(Some(100), Some(0), Some(1));
+    explicit.samples.push(TrunSample {
+        duration: Some(1_024),
+        size: Some(1),
+        ..Default::default()
+    });
+    explicit.sample_count = 2;
+    video.truns = vec![explicit, duration_run(None, None, Some(1))];
+    let mut later = video.clone();
+    later.tfdt = None;
+    later.tfhd.default_sample_duration = None;
+    later.truns = vec![duration_run(Some(103), None, Some(1))];
+    moof.trafs[1].tfhd.default_sample_duration = None;
+    moof.trafs.push(later.clone());
+    later.tfhd.default_sample_duration = Some(0);
+    later.truns[0].data_offset = Some(104);
+    moof.trafs.push(later);
+    // The supplied table is in a different order than the fragment. Preserve
+    // the actual first match even when a later entry has the same value.
+    let trex = [
+        duration_defaults(2, 0),
+        duration_defaults(1, 1_024),
+        duration_defaults(1, 1_024),
+    ];
+    let mut video = duration_track(1);
+    let mut audio = duration_track(2);
+    let mut tracks = HashMap::from([(1, video.clone()), (2, audio.clone())]);
+    let mut observed = Vec::new();
+    let strict = resolve_moof_samples_with_durations(
+        &moof,
+        offset,
+        Some(&mut video),
+        Some(&mut audio),
+        &trex,
+        |usage, result| observed.push((usage, *result.unwrap())),
+    )
+    .unwrap();
+    let mut indexed = Vec::new();
+    let index = index_fragment_with_durations(
+        moof.encode_to_bytes().unwrap(),
+        offset,
+        &mut tracks,
+        &trex,
+        |usage, result| indexed.push((usage, *result.unwrap())),
+    )
+    .unwrap();
+    assert_eq!(observed, indexed);
+    assert_eq!(
+        observed
+            .iter()
+            .map(|(d, _)| (d.track_id, d.traf, d.run, d.sample, d.duration))
+            .collect::<Vec<_>>(),
+        [
+            (1, 0, 0, 0, Sample(0)),
+            (1, 0, 0, 1, Sample(1_024)),
+            (1, 0, 1, 0, Fragment(1_024)),
+            (2, 1, 0, 0, Track { trex: 0, ticks: 0 }),
+            (
+                1,
+                2,
+                0,
+                0,
+                Track {
+                    trex: 1,
+                    ticks: 1_024
+                }
+            ),
+            (1, 3, 0, 0, Fragment(0)),
+        ]
+    );
+    for (usage, row) in &observed {
+        assert_eq!(usage.moof_offset, offset);
+        assert_eq!(usage.timescale, row.sample.clock.timescale);
+        assert_eq!(usage.duration.ticks(), Some(row.sample.clock.duration));
+        assert_eq!(usage.dts_ticks, Some(row.sample.clock.dts));
+        assert_eq!(usage.file_offset, Some(row.sample.file_offset));
+        assert_eq!(usage.size, Some(row.sample.size));
+    }
+    for (position, source) in [3, 0, 1, 2, 4, 5].into_iter().enumerate() {
+        assert_eq!(index.samples[position], observed[source].1);
+        assert_eq!(strict[position].sample, observed[source].1.sample);
+    }
+    assert_eq!(video.next_dts_ticks, Some(5_120));
+    assert_eq!(audio.next_dts_ticks, Some(0));
+    assert_eq!(tracks[&1].next_dts_ticks, video.next_dts_ticks);
+    assert_eq!(tracks[&2].next_dts_ticks, audio.next_dts_ticks);
+}
+
+#[test]
+fn fragment_duration_and_offsets_survive_independent_gaps_and_recoveries() {
+    use SampleDuration::{Missing, Sample};
+
+    let mut moof = duration_moof();
+    moof.trafs.truncate(1);
+    let first = &mut moof.trafs[0];
+    first.tfhd.default_sample_duration = None;
+    first.truns = vec![
+        duration_run(Some(100), Some(5), Some(1)),
+        duration_run(None, None, Some(1)),
+        duration_run(None, Some(0), Some(1)),
+    ];
+    let mut second = first.clone();
+    second.tfdt.as_mut().unwrap().base_media_decode_time = 50;
+    second.tfhd.full_header.flags &= !TfhdFlags::DEFAULT_BASE_IS_MOOF;
+    second.truns = vec![
+        duration_run(None, Some(2), Some(1)),
+        duration_run(None, Some(3), None),
+        duration_run(None, Some(3), Some(1)),
+        duration_run(Some(40), Some(3), Some(1)),
+    ];
+    moof.trafs.push(second);
+    let mut video = duration_track(1);
+    let mut tracks = HashMap::from([(1, video.clone())]);
+    let mut prefix = Vec::new();
+    let err =
+        resolve_moof_samples_with_durations(&moof, 0, Some(&mut video), None, &[], |usage, row| {
+            prefix.push((usage, row.map_err(|issue| issue.reason).copied()))
+        })
+        .unwrap_err();
+    assert!(matches!(err, Mp4AdapterError::FragmentLayout(issue)
+        if (issue.traf, issue.run, issue.sample, issue.reason) == (0, 1, 0, "missing sample duration")));
+    assert_eq!(video.next_dts_ticks, Some(7));
+    assert_eq!(prefix.len(), 2);
+    let payload = moof.encode_to_bytes().unwrap();
+    let mut observed = Vec::new();
+    let index =
+        index_fragment_with_durations(payload.clone(), 0, &mut tracks, &[], |usage, row| {
+            observed.push((usage, row.map_err(|issue| issue.reason).copied()))
+        })
+        .unwrap();
+    assert_eq!(&observed[..2], &prefix);
+    assert_eq!(
+        observed
+            .iter()
+            .map(|(d, row)| (d.file_offset, d.dts_ticks, d.duration, row.is_ok()))
+            .collect::<Vec<_>>(),
+        [
+            (Some(100), Some(2_048), Sample(5), true),
+            (Some(101), Some(2_053), Missing, false),
+            (Some(102), None, Sample(0), false),
+            (Some(103), Some(50), Sample(2), true),
+            (Some(104), Some(52), Sample(3), false),
+            (None, Some(55), Sample(3), false),
+            (Some(143), Some(58), Sample(3), true),
+        ]
+    );
+    assert_eq!(observed[1].0.duration.ticks(), None);
+    assert_eq!(observed[4].0.size, None);
+    assert_eq!(index.issues.len(), 2);
+    assert!(index.trailing_gaps.is_empty());
+    assert_eq!(index.samples.len(), 3);
+    assert!(index.samples[0].after_gap && index.samples[1].after_gap);
+    assert_eq!(tracks[&1].next_dts_ticks, Some(61));
+
+    // With observation disabled the same rows, bounded issues and advances survive.
+    let mut plain = HashMap::from([(1, duration_track(1))]);
+    let unobserved = index_fragment(payload, 0, &mut plain, &[]).unwrap();
+    assert_eq!(unobserved.samples, index.samples);
+    assert_eq!(unobserved.issues.len(), index.issues.len());
+    assert_eq!(plain[&1].next_dts_ticks, tracks[&1].next_dts_ticks);
+    assert!(matches!(
+        resolve_moof_samples(&moof, 0, Some(&mut video), None, &[]),
+        Err(Mp4AdapterError::FragmentLayout(issue)) if issue.reason == "missing sample duration"
+    ));
+    assert_eq!(video.next_dts_ticks, Some(7));
+}
+
+#[test]
+fn fragment_duration_distinguishes_missing_defaults_from_truncated_input() {
+    let mut moof = duration_moof();
+    moof.trafs[0].tfhd.default_sample_duration = None;
+    let payload = moof.encode_to_bytes().unwrap();
+    // Only the unselected audio track has a default. The selected video
+    // track cannot borrow it, including when that default is zero.
+    let trex = [duration_defaults(2, 0)];
+    let mut tracks = HashMap::from([(1, duration_track(1))]);
+    let incomplete = payload.slice(..payload.len() - 1);
+    assert!(
+        index_fragment_with_durations(incomplete, 0, &mut tracks, &trex, |_, _| {
+            panic!("an incomplete moof never reached layout");
+        })
+        .is_err()
+    );
+    assert_eq!(tracks[&1].next_dts_ticks, Some(7));
+
+    let mut uses = Vec::new();
+    let index = index_fragment_with_durations(payload, 0, &mut tracks, &trex, |usage, row| {
+        uses.push((usage.track_id, usage.duration, row.unwrap_err().reason));
+    })
+    .unwrap();
+    assert_eq!(
+        uses,
+        [(1, SampleDuration::Missing, "missing sample duration")]
+    );
+    assert_eq!(tracks[&1].next_dts_ticks, None);
+    assert!(index.samples.is_empty());
+    assert_eq!(index.issues.len(), 1);
 }

@@ -1,4 +1,4 @@
-use tokio_util::bytes::Bytes;
+use bytes::Bytes;
 
 /// Pure codec-level RTP payloadizer contract (for H.264 / HEVC / VP8 / VP9 / AV1 / Opus / AAC).
 ///
@@ -62,9 +62,9 @@ mod media {
         header::{PayloadType, RtpHeader, RtpHeaderBuilder},
         packet::RtpTrivialPacket,
     };
+    use bytes::{Bytes, BytesMut};
     use codec_h264::nalu::NalUnit;
     use codec_hevc::nalu::HevcNalUnit;
-    use tokio_util::bytes::{Bytes, BytesMut};
     use utils::random::{random_u16, random_u32};
     use wire_codec::{ByteWriter, WireEncode};
 
@@ -183,6 +183,13 @@ mod media {
         pub nalus: Vec<HevcNalUnit>,
     }
 
+    /// A configuration change is staged without consuming a media timestamp or sequence.
+    #[derive(Debug)]
+    pub enum RtpTrivialPacketizerVvcItem {
+        Config(Box<codec_vvc::VvcConfig>),
+        AccessUnit(Box<codec_vvc::VvcAccessUnit<()>>),
+    }
+
     #[derive(Debug)]
     pub struct RtpTrivialPacketizerVp8Item {
         pub frames: Vec<Bytes>,
@@ -212,6 +219,7 @@ mod media {
     pub enum RtpPacketizerVideoItem {
         H264(RtpTrivialPacketizerH264Item),
         Hevc(RtpTrivialPacketizerHevcItem),
+        Vvc(RtpTrivialPacketizerVvcItem),
         Av1(RtpTrivialPacketizerAv1Item),
         Vp8(RtpTrivialPacketizerVp8Item),
         Vp9(RtpTrivialPacketizerVp9Item),
@@ -246,6 +254,10 @@ mod media {
         /// Abandon the current unbuilt sample after a failed build. Codecs that
         /// assemble packets atomically in packetize() have no such sample.
         fn discard_unbuilt(&mut self) {}
+        /// A built sample was abandoned before its last packet was handed off.
+        /// Invalidate assumptions about the receiver's cached in-band state.
+        /// Sequence numbers of already handed-off packets remain committed.
+        fn discard_built(&mut self) {}
     }
 }
 

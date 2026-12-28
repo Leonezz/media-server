@@ -14,8 +14,8 @@ use wire_codec::WireDecode;
 
 use crate::{
     demux::{
-        DemuxTracks, Mp4DemuxConfig, Mp4FileInfo, PendingFragment, discard_box_payload,
-        read_box_payload,
+        DemuxTracks, MAX_IN_MEMORY_BOX_BYTES, Mp4DemuxConfig, Mp4FileInfo, PendingFragment,
+        discard_box_payload, read_bounded_to_end, read_box_payload,
     },
     errors::{Mp4AdapterError, Mp4AdapterResult},
 };
@@ -48,6 +48,7 @@ impl<R: Read> Read for CountingReader<R> {
 pub struct Fmp4StreamDemuxer<R> {
     reader: CountingReader<R>,
     file_info: Mp4FileInfo,
+    diagnostics: crate::demux::DemuxDiagnostics,
     queued: VecDeque<MediaFrame>,
     tracks: DemuxTracks,
     eof_reached: bool,
@@ -91,10 +92,13 @@ impl<R: Read> Fmp4StreamDemuxer<R> {
         let moov = moov.ok_or(Mp4AdapterError::MissingMoov)?;
         let (tracks, file_info, startup_frames) =
             DemuxTracks::open_stream(&moov, &config, ftyp.map(|f| f.major_brand.to_string()))?;
+        let mut diagnostics = crate::demux::DemuxDiagnostics::default();
+        diagnostics.init(&file_info);
 
         Ok(Self {
             reader,
             file_info,
+            diagnostics,
             queued: VecDeque::from(startup_frames),
             tracks,
             eof_reached: false,
@@ -103,6 +107,11 @@ impl<R: Read> Fmp4StreamDemuxer<R> {
 
     pub fn file_info(&self) -> &Mp4FileInfo {
         &self.file_info
+    }
+
+    /// Drain newly committed warnings without changing the file summary.
+    pub fn take_diagnostics(&mut self) -> yams_diagnostics::DiagnosticSamples {
+        self.diagnostics.take()
     }
 
     pub fn bytes_read(&self) -> u64 {
@@ -134,9 +143,12 @@ impl<R: Read> Fmp4StreamDemuxer<R> {
                     bytes,
                     crate::fragment::MAX_FILE_FRAGMENT_SAMPLES,
                 )?;
-                let pending =
-                    self.tracks
-                        .prepare_fragment(&moof, box_start, &mut self.file_info)?;
+                let pending = self.tracks.prepare_fragment(
+                    &moof,
+                    box_start,
+                    &mut self.file_info,
+                    &mut self.diagnostics,
+                )?;
                 if !pending.has_payload() {
                     self.tracks = pending.finish_empty();
                     continue;
@@ -169,10 +181,13 @@ impl<R: Read> Fmp4StreamDemuxer<R> {
                 let mdat_bytes: Bytes = match header.payload_size {
                     Some(sz) => read_box_payload(&mut self.reader, FourCC::MDAT, sz)?,
                     None => {
-                        let mut rest = Vec::new();
-                        self.reader.read_to_end(&mut rest)?;
+                        let bytes = read_bounded_to_end(
+                            &mut self.reader,
+                            FourCC::MDAT,
+                            MAX_IN_MEMORY_BOX_BYTES,
+                        )?;
                         self.eof_reached = true;
-                        Bytes::from(rest)
+                        bytes
                     }
                 };
                 let mut frames = Vec::new();
@@ -181,6 +196,7 @@ impl<R: Read> Fmp4StreamDemuxer<R> {
                     mdat_bytes,
                     &mut frames,
                     &mut self.file_info,
+                    &mut self.diagnostics,
                     None,
                 )?;
                 self.queued = frames.into();
@@ -199,5 +215,58 @@ impl<R: Read> Fmp4StreamDemuxer<R> {
                 }
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::io::Cursor;
+
+    #[test]
+    fn box_reads_resume_after_interruption_without_crossing_the_record() {
+        struct Choppy(bool, Cursor<Vec<u8>>);
+        impl Read for Choppy {
+            fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+                self.0 = !self.0;
+                if self.0 {
+                    Err(io::ErrorKind::Interrupted.into())
+                } else {
+                    let len = buf.len().min(1);
+                    self.1.read(&mut buf[..len])
+                }
+            }
+        }
+        let mut reader = Choppy(false, Cursor::new(vec![1, 2, 3, 4, 5]));
+        assert_eq!(
+            read_box_payload(&mut reader, FourCC::MOOF, 2)
+                .unwrap()
+                .as_ref(),
+            [1, 2]
+        );
+        assert_eq!(
+            read_bounded_to_end(&mut reader, FourCC::MDAT, 3)
+                .unwrap()
+                .as_ref(),
+            [3, 4, 5]
+        );
+    }
+
+    #[test]
+    fn read_box_payload_rejects_short_eof_without_giant_preallocation() {
+        let mut reader = Cursor::new(Vec::<u8>::new());
+        let err = read_box_payload(&mut reader, FourCC::MOOF, 500 * 1024 * 1024).unwrap_err();
+        assert!(matches!(err, Mp4AdapterError::Io(e) if e.kind() == io::ErrorKind::UnexpectedEof));
+    }
+
+    #[test]
+    fn read_bounded_to_end_rejects_oversized_open_ended_mdat() {
+        let mut reader = Cursor::new(vec![0u8; 64]);
+        let err = read_bounded_to_end(&mut reader, FourCC::MDAT, 32).unwrap_err();
+        assert!(matches!(err, Mp4AdapterError::InvalidFragment(_)));
+        assert_eq!(reader.position(), 33);
+        let mut ok_reader = Cursor::new(vec![7u8; 32]);
+        let ok = read_bounded_to_end(&mut ok_reader, FourCC::MDAT, 32).unwrap();
+        assert_eq!(ok.len(), 32);
     }
 }

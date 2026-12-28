@@ -230,7 +230,7 @@ impl<B: HttpClientBackend, T: WireTap> HttpTsClient<B, T> {
                         last_video_track == Some(false),
                     )
                     .await;
-                    if demux.has_pending_discontinuity() && last_video_track != Some(false) {
+                    if demux.take_video_discontinuity() && last_video_track != Some(false) {
                         delivery.require_video_keyframe();
                     }
                     let _ = settle_delivery("httpts.eof", decoded, offered)?;
@@ -263,7 +263,7 @@ impl<B: HttpClientBackend, T: WireTap> HttpTsClient<B, T> {
                         last_video_track == Some(false),
                     )
                     .await;
-                    if demux.has_pending_discontinuity() && last_video_track != Some(false) {
+                    if demux.take_video_discontinuity() && last_video_track != Some(false) {
                         delivery.require_video_keyframe();
                     }
                     if !settle_delivery("httpts.prefix", decoded, offered)? {

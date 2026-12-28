@@ -67,8 +67,8 @@ struct Published {
 }
 use wire_codec::{ByteCursor, StructSchema, WireCodecError, WireInspect, WireSchema};
 #[derive(WireSchema)]
-#[wire(name = "symbol")]
-#[wire_transient(code)]
+#[wire(name = "symbol", local, doc = "Symbol declared by the host.")]
+#[wire_transient(code, local, doc = "Symbol code in the host input.")]
 struct Symbol;
 impl WireInspect for Symbol {
     type Error = WireCodecError;

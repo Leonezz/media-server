@@ -191,11 +191,32 @@ pub trait TextCursor<'a>: Sized {
 
     /// Validate/convert text token `sub`, recording `T::inspect_label()` on `Ok` or pinning
     /// `NodeStatus::Invalid` + diagnostic to `sub`'s exact byte range on `Err`.
+    #[inline]
     fn try_map_str<T, E, F>(&mut self, field: FieldSpec, sub: &'a str, f: F) -> Result<T, E>
     where
         T: InspectLabel,
         E: fmt::Display,
-        F: FnOnce(&'a str) -> Result<T, E>;
+        F: FnOnce(&'a str) -> Result<T, E>,
+    {
+        self.try_map_token(field, sub, sub, f)
+    }
+
+    /// Parse a grammar-normalized token (e.g. an XML attribute after entity
+    /// expansion). Only `source` identifies bytes in the input. On success
+    /// the text value used for table lookup is the token passed to `parse`,
+    /// even if the result has a different display label or an alias. On
+    /// failure the invalid node retains the original spelling and range.
+    fn try_map_token<'t, T, E, F>(
+        &mut self,
+        field: FieldSpec,
+        source: &'a str,
+        token: &'t str,
+        parse: F,
+    ) -> Result<T, E>
+    where
+        T: InspectLabel,
+        E: fmt::Display,
+        F: FnOnce(&'t str) -> Result<T, E>;
 
     /// Indexed variant of [`Self::try_map_str`].
     fn try_map_str_indexed<T, E, F>(
@@ -209,6 +230,28 @@ pub trait TextCursor<'a>: Sized {
         T: InspectLabel,
         E: fmt::Display,
         F: FnOnce(&'a str) -> Result<T, E>;
+
+    /// Validate a sensitive token and retain only its physical range. Neither
+    /// the substring, its label, nor conversion error text enters the tree.
+    fn try_map_redacted_str<T, E>(
+        &mut self,
+        field: FieldSpec,
+        sub: &'a str,
+        parse: impl FnOnce(&'a str) -> Result<T, E>,
+    ) -> Result<T, E> {
+        map_redacted_str(self, field, None, sub, parse)
+    }
+
+    /// Indexed variant of [`Self::try_map_redacted_str`] for repeated sensitive fields.
+    fn try_map_redacted_str_indexed<T, E>(
+        &mut self,
+        field: FieldSpec,
+        index: u32,
+        sub: &'a str,
+        parse: impl FnOnce(&'a str) -> Result<T, E>,
+    ) -> Result<T, E> {
+        map_redacted_str(self, field, Some(index), sub, parse)
+    }
 
     /// Parse/validate an unsigned integer text token `sub`, storing `SyntaxValue::UInt(raw)` on `Ok`
     /// (honoring `#[wire(hex)]` / `unit` metadata) or `NodeStatus::Invalid` on `Err`.
@@ -317,7 +360,7 @@ pub trait TextCursor<'a>: Sized {
         T: TryFrom<u8> + InspectLabel,
         E: fmt::Display + From<TextFieldError> + From<T::Error>,
     {
-        self.map_decimal_byte(field, token, |v| T::try_from(v).map_err(E::from))
+        self.map_decimal_byte(field, token, |v| Ok(T::try_from(v)?))
     }
 
     /// Parse a signed integer `N` (`i8`, `i16`, `i32`, `i64`) directly via [`std::str::FromStr`],
@@ -395,6 +438,39 @@ pub trait TextCursor<'a>: Sized {
         F: FnOnce(&mut InspectTextReader<'a>),
     {
     }
+}
+
+fn map_redacted_str<'a, T, E>(
+    cursor: &mut impl TextCursor<'a>,
+    field: FieldSpec,
+    index: Option<u32>,
+    sub: &'a str,
+    parse: impl FnOnce(&'a str) -> Result<T, E>,
+) -> Result<T, E> {
+    let result = parse(sub);
+    cursor.inspect_with_tracer(|reader| {
+        let span = reader.span_of(sub);
+        let status = if result.is_ok() {
+            NodeStatus::Ok
+        } else {
+            NodeStatus::Invalid
+        };
+        let id = reader.builder.push_node(
+            field.descriptor(),
+            index,
+            span,
+            BitCoding::Text,
+            SyntaxValue::Text(Cow::Borrowed("[redacted]")),
+            None,
+            status,
+        );
+        if result.is_err() {
+            reader
+                .builder
+                .push_diagnostic(id, span, "invalid redacted field".to_owned());
+        }
+    });
+    result
 }
 
 /// Zero-allocation production text reader (`TRACING = false`).
@@ -532,13 +608,19 @@ impl<'a> TextCursor<'a> for PlainTextReader<'a> {
     }
 
     #[inline(always)]
-    fn try_map_str<T, E, F>(&mut self, _field: FieldSpec, sub: &'a str, f: F) -> Result<T, E>
+    fn try_map_token<'t, T, E, F>(
+        &mut self,
+        _field: FieldSpec,
+        _source: &'a str,
+        token: &'t str,
+        parse: F,
+    ) -> Result<T, E>
     where
         T: InspectLabel,
         E: fmt::Display,
-        F: FnOnce(&'a str) -> Result<T, E>,
+        F: FnOnce(&'t str) -> Result<T, E>,
     {
-        f(sub)
+        parse(token)
     }
 
     #[inline(always)]
@@ -870,17 +952,23 @@ impl<'a> TextCursor<'a> for InspectTextReader<'a> {
         sub
     }
 
-    fn try_map_str<T, E, F>(&mut self, field: FieldSpec, sub: &'a str, f: F) -> Result<T, E>
+    fn try_map_token<'t, T, E, F>(
+        &mut self,
+        field: FieldSpec,
+        source: &'a str,
+        token: &'t str,
+        parse: F,
+    ) -> Result<T, E>
     where
         T: InspectLabel,
         E: fmt::Display,
-        F: FnOnce(&'a str) -> Result<T, E>,
+        F: FnOnce(&'t str) -> Result<T, E>,
     {
         self.map_typed_str(
             field,
             None,
-            sub,
-            |s| f(s).map(|v| (s, v)),
+            source,
+            |_| parse(token).map(|v| (token, v)),
             |s| SyntaxValue::Text(Cow::Owned(s.to_owned())),
         )
     }
@@ -989,10 +1077,35 @@ mod tests {
     use crate::WireSchema;
 
     #[derive(WireSchema)]
-    #[wire_scope(entry)]
-    #[wire_transient(duration)]
-    #[wire_transient(other)]
+    #[wire(local, doc = "Timing entries in the test input.")]
+    #[wire_scope(entry, local, doc = "One timing entry.")]
+    #[wire_transient(duration, local, doc = "Duration of this entry.")]
+    #[wire_transient(other, local, doc = "Unrelated timing field.")]
     struct Timing {}
+
+    #[test]
+    fn indexed_redacted_tokens_preserve_positions_without_exposing_values_or_errors() {
+        fn read<'a>(c: &mut impl TextCursor<'a>) -> Result<(), &'a str> {
+            let (left, right) = c.remaining_str().split_once('·').unwrap();
+            c.try_map_redacted_str(Timing::F.other, left, |_| Ok(()))?;
+            c.try_map_redacted_str_indexed(Timing::F.duration, 0, right, Err)
+        }
+        let input = "PRIVATE·PRIVATE";
+        let mut plain = PlainTextReader::new(input);
+        let mut traced = InspectTextReader::new_root(Timing::SCHEMA.root, input);
+        let result = read(&mut traced);
+        assert_eq!(read(&mut plain), result);
+        assert_eq!(plain.current_offset(), traced.current_offset());
+        let report = traced.finish(result);
+        assert_eq!(report.parsed, Err("PRIVATE"));
+        let first = report.tree.find_by_path("other").unwrap();
+        assert_eq!(first.span.byte_range(), 0.."PRIVATE".len());
+        let second = report.tree.find_by_path("duration[0]").unwrap();
+        assert_eq!(second.span.byte_range(), "PRIVATE·".len()..input.len());
+        assert_eq!(second.status, NodeStatus::Invalid);
+        assert_eq!(report.tree.diagnostics[0].node_id, second.id);
+        assert!(!format!("{:?}", report.tree).contains("PRIVATE"));
+    }
 
     #[test]
     fn deferred_error_reaches_only_the_matching_descendant_and_survives_clipping() {

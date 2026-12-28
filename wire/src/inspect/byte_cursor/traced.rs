@@ -538,7 +538,8 @@ impl InspectByteReader {
 #[test]
 fn optional_subtrees_stop_building_when_the_parent_omits_output() {
     #[derive(crate::WireSchema)]
-    #[wire_transient(byte)]
+    #[wire(local, doc = "Byte trace test record.")]
+    #[wire_transient(byte, local, doc = "Byte read inside a folded range.")]
     struct Record;
 
     let bytes = Bytes::from_static(&[7, 8]);

@@ -21,6 +21,92 @@ use crate::{
 use super::{build_cmaf_vp8_aac_wire, request};
 
 #[tokio::test(start_paused = true)]
+async fn cmaf_rejects_vvc_and_av2_before_claiming_a_mixed_publication() {
+    use codec_common::audio::AudioCodecCommon;
+    use mp4_adapter::live::{Fmp4StreamDemuxConfig, Fmp4StreamDemuxEngine};
+    use mp4_formats::{
+        boxes::{
+            Av2CodecConfiguration, Av2SampleEntryKind, MovieBox, SampleEntry,
+            VisualSampleEntryHeader, VvcSampleEntryKind,
+        },
+        fourcc::FourCC,
+        header::{encode_box, parse_child_boxes},
+    };
+    use wire_codec::{WireDecode, WireDecodeWith};
+
+    let (handle, task) = super::spawn_center();
+    let packager = CmafPackagerManager::default();
+    let app = super::cmaf_app(&handle, &packager);
+    // A premature attempt to claim the name would return 409 instead of 400.
+    let sid = StreamIdentifier::new("live".into(), "mixed".into()).unwrap();
+    let owner = handle
+        .publish(PublishRequest::new(PublishProtocol::RTSP, sid))
+        .await
+        .unwrap();
+    let boxes = parse_child_boxes(build_cmaf_vp8_aac_wire().into()).unwrap();
+    let ftyp = boxes[0].encode_to_bytes().unwrap();
+    let mut movie = MovieBox::decode_exact(boxes[1].payload.clone()).unwrap();
+    for entry in [
+        SampleEntry::Vvc {
+            kind: VvcSampleEntryKind::Vvc1,
+            visual: VisualSampleEntryHeader::new(320, 180),
+            vvcc: Bytes::from_static(&[0, 0, 0, 0, 0xff]),
+            pasp: None,
+            btrt: None,
+            visual_ext: Default::default(),
+        },
+        SampleEntry::Av2 {
+            visual: VisualSampleEntryHeader::new(320, 180),
+            config: Av2CodecConfiguration::decode_with_exact(
+                Bytes::from_static(&[0, 0]),
+                Av2SampleEntryKind::Au02,
+            )
+            .unwrap(),
+            pixi: None,
+            additional_colr: Vec::new(),
+            pasp: None,
+            btrt: None,
+            visual_ext: Default::default(),
+        },
+    ] {
+        movie.tracks[0].mdia.minf.stbl.stsd.entries[0] = entry;
+        let init = [ftyp.clone(), encode_box(FourCC::MOOV, &movie).unwrap()].concat();
+        let mut strict = Fmp4StreamDemuxEngine::new_cmaf(Default::default());
+        let mut out = Vec::new();
+        assert!(matches!(
+            strict.push_bytes(&init, &mut out),
+            Err(mp4_adapter::errors::Mp4AdapterError::UnsupportedCodec(_))
+        ));
+        assert!(out.is_empty() && strict.file_info().is_none());
+        // Local inspection and an explicitly audio-only reader retain the AAC track.
+        let mut audio_only = Fmp4StreamDemuxConfig::default();
+        audio_only.demux.include_video = false;
+        for mut demux in [
+            Fmp4StreamDemuxEngine::new(Default::default()),
+            Fmp4StreamDemuxEngine::new_cmaf(audio_only),
+        ] {
+            demux.push_bytes(&init, &mut Vec::new()).unwrap();
+            let info = demux.file_info().unwrap();
+            assert_eq!(info.audio_codec, Some(AudioCodecCommon::AAC));
+            assert!(info.video_codec.is_none());
+        }
+        let response = app
+            .clone()
+            .oneshot(request(
+                Method::POST,
+                "/cmaf/v1/live/mixed",
+                Body::from(init),
+            ))
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+    }
+    owner.close().await.unwrap();
+    packager.shutdown_and_wait().await;
+    task.abort();
+}
+
+#[tokio::test(start_paused = true)]
 async fn ac3_ingest_and_shared_manifests_keep_the_six_channel_layout_and_sample_clock() {
     use std::time::Duration;
 
@@ -188,6 +274,7 @@ async fn httpfmp4_and_cmaf_ingest_auth_methods_and_conflict() {
         protocols_info: watch::channel(ServerProtocolsInfo::from_http_port(0)).1,
         moq_cert_hashes_getter: None,
         relays: None,
+        node: None,
         playback: Default::default(),
         stream_center: handle.clone(),
         signaling: None,
@@ -226,6 +313,7 @@ async fn httpfmp4_and_cmaf_ingest_auth_methods_and_conflict() {
         protocols_info: watch::channel(ServerProtocolsInfo::from_http_port(0)).1,
         moq_cert_hashes_getter: None,
         relays: None,
+        node: None,
         playback: Default::default(),
         stream_center: handle.clone(),
         signaling: None,
@@ -302,6 +390,7 @@ async fn cmaf_ingest_rejects_reinit_moov_and_observability_respects_noop_and_dom
         protocols_info: watch::channel(ServerProtocolsInfo::from_http_port(0)).1,
         moq_cert_hashes_getter: None,
         relays: None,
+        node: None,
         playback: Default::default(),
         stream_center: handle.clone(),
         signaling: None,

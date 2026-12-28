@@ -256,7 +256,7 @@ impl SessionDescriptionReader {
         let (_line, val) = Self::next_line_with_prefix(c, b"u=")?;
         let parsed = c
             .try_map_str(f.uri, val, |v| {
-                Url::parse(v).map(ParsedValue).map_err(SDPError::from)
+                Ok::<_, SDPError>(ParsedValue(Url::parse(v)?))
             })?
             .0;
         self.session_description.uri = Some(parsed);

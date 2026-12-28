@@ -14,7 +14,9 @@ fn uses_block_index(format: crate::InputFormat) -> bool {
         crate::formats::FLV
             | crate::formats::AVC_ANNEX_B
             | crate::formats::HEVC_ANNEX_B
+            | crate::formats::VVC_ANNEX_B
             | crate::formats::AV1_OBU
+            | crate::formats::AV2_OBU
             | crate::formats::IVF
             | crate::formats::ADTS
             | crate::formats::MP3
@@ -24,6 +26,15 @@ fn uses_block_index(format: crate::InputFormat) -> bool {
 }
 
 impl ClipExporter for SessionIndex {
+    fn supports_keyframe_alignment(&self) -> bool {
+        // A bare VVC/AV2 key marks the first coded NAL/OBU. Rewinding to
+        // that unit would omit its delimiter and preceding parameters.
+        !matches!(
+            self.format,
+            crate::formats::VVC_ANNEX_B | crate::formats::AV2_OBU
+        )
+    }
+
     fn capability(&self, session: &AnalysisSession) -> ExportCapability {
         use ExportCapability::*;
         match (session.origin, session.format) {
@@ -61,7 +72,7 @@ impl ClipWriter for Layout {
             Layout::Mp4(tracks) => return mp4::emit(session, plan.output, *tracks, &mut output),
             Layout::Flv { header, configs } => {
                 output.write_all(&source.slice_bytes(0..*header)?)?;
-                output.write_all(&[0; 4])?;
+                output.write_all(&[0; flv_formats::file::PreviousTagSize::LEN])?;
                 let mut last = None;
                 for frame in configs
                     .iter()

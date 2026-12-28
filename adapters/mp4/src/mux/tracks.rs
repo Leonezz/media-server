@@ -12,6 +12,7 @@ use super::{
     BufferedSample, FragmentMux, MuxVideoConfig, VIDEO_TIMESCALE, build_mux_audio_config,
     encode_video_sample_payload, require_codec,
     timing::{AudioEdit, Cadence, rescale_signed_ns_to_ticks, rescale_ticks_to_ns},
+    validate_video_sample_codec,
 };
 
 pub(crate) enum TrackSelection {
@@ -235,6 +236,7 @@ impl FragmentMux {
                 payload,
             } if video => {
                 let Some(cfg) = &self.video_cfg else {
+                    validate_video_sample_codec(frame_info.codec_id, payload)?;
                     return self.unconfigured_sample("video");
                 };
                 if cfg.selected_layer != frame_info.layer_id {

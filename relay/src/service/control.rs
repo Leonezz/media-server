@@ -1,6 +1,7 @@
 //! The owner serializes mutations. The public handle never carries addresses.
 use std::{sync::Arc, time::Duration};
 
+use media_events::Versioned;
 use tokio::{
     sync::{OwnedSemaphorePermit, Semaphore, mpsc, oneshot, watch},
     time::{Instant, timeout_at},
@@ -95,21 +96,41 @@ impl Command {
     }
 }
 
-/// A snapshot has no job ownership and contains no routing credentials.
+/// Read-only registry capability. No command sender, job ownership, or
+/// routing credentials. A replacement changes both membership and job identity.
+#[derive(Clone)]
+pub struct RelayReader(watch::Receiver<Versioned<Vec<JobMonitor>>>);
+
+impl RelayReader {
+    pub fn jobs(&self) -> Versioned<Vec<JobMonitor>> {
+        self.0.borrow().clone()
+    }
+
+    pub fn watch(&self, id: &str) -> Option<JobMonitor> {
+        self.0.borrow().value.iter().find(|j| j.id == id).cloned()
+    }
+
+    pub fn is_closed(&self) -> bool {
+        self.0.has_changed().is_err()
+    }
+}
+
 #[derive(Clone)]
 pub struct RelayHandle {
-    jobs: watch::Receiver<Vec<JobMonitor>>,
+    directory: RelayReader,
     tx: mpsc::Sender<Command>,
     commands: Arc<Semaphore>,
     cleanups: Arc<Semaphore>,
 }
 
 impl RelayHandle {
-    pub(super) fn new(jobs: watch::Receiver<Vec<JobMonitor>>) -> (Self, mpsc::Receiver<Command>) {
+    pub(super) fn new(
+        jobs: watch::Receiver<Versioned<Vec<JobMonitor>>>,
+    ) -> (Self, mpsc::Receiver<Command>) {
         let (tx, rx) = mpsc::channel(COMMANDS + CLEANUPS);
         (
             Self {
-                jobs,
+                directory: RelayReader(jobs),
                 tx,
                 commands: Arc::new(Semaphore::new(COMMANDS)),
                 cleanups: Arc::new(Semaphore::new(CLEANUPS)),
@@ -118,12 +139,16 @@ impl RelayHandle {
         )
     }
 
+    pub fn reader(&self) -> RelayReader {
+        self.directory.clone()
+    }
+
     pub fn monitors(&self) -> Vec<JobMonitor> {
-        self.jobs.borrow().clone()
+        self.directory.jobs().value
     }
 
     pub fn watch(&self, id: &str) -> Option<JobMonitor> {
-        self.jobs.borrow().iter().find(|j| j.id == id).cloned()
+        self.directory.watch(id)
     }
 
     /// Replaying the same ID and template never starts another worker.
@@ -195,7 +220,7 @@ mod tests {
 
     #[tokio::test(start_paused = true)]
     async fn capacity_follows_commands_and_cleanup_has_its_own_reservation() {
-        let (_directory, jobs) = watch::channel(Vec::new());
+        let (_directory, jobs) = watch::channel(Versioned::default());
         let (handle, mut owner) = RelayHandle::new(jobs);
         let deadline = Instant::now() + MAX_WAIT;
         let mut pending = Vec::new();

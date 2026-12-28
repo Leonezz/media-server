@@ -1,6 +1,6 @@
 use std::fmt;
 
-use tokio_util::bytes::Bytes;
+use bytes::Bytes;
 use wire_codec::WireSchema;
 
 use crate::nalu_header::NaluHeader;

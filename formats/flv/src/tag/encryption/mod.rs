@@ -129,7 +129,7 @@ pub struct EncryptionTagHeader {
     pub length: u32,
 }
 
-use tokio_util::either::Either;
+use either::Either;
 
 #[derive(Debug)]
 pub struct FilterParams {

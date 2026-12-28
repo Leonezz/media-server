@@ -134,7 +134,7 @@ fn default_pull_args(source: String, output: Option<std::path::PathBuf>) -> Pull
         ice_restart_after: None,
         ice_restart_rebind: false,
         moq_underlay: MoqUnderlayChoice::Auto,
-        moq_fetch: None,
+        moq: Default::default(),
     }
 }
 
@@ -608,6 +608,30 @@ async fn local_flv_requires_a_complete_eof_before_looping_or_publishing_outputs(
     .await
     .expect("full source channel must be interruptible");
 
+    // Both the complete prefix and the damaged record fit in one read.
+    // Only the final back-pointer is wrong. Preserve earlier video frames
+    // before returning the original input error.
+    let mut damaged = bytes.clone();
+    *damaged.last_mut().unwrap() ^= 1;
+    fs::write(&input, damaged).unwrap();
+    let mut source = yam_client::pipeline::sources::flv::spawn_flv_source(
+        args.input.clone(),
+        false,
+        PaceMode::Asap,
+        CancellationToken::new(),
+    )
+    .unwrap();
+    let mut accepted = 0;
+    while let Some(frame) = source.rx.recv().await {
+        accepted += usize::from(matches!(frame, MediaFrame::Video { .. }));
+    }
+    assert_eq!(accepted, 29);
+    let error = source.task.await.unwrap().unwrap_err();
+    assert!(matches!(
+        yams_diagnostics::find_source::<HttpFlvClientError>(&error),
+        Some(HttpFlvClientError::InvalidPreviousTagSize { .. })
+    ));
+
     let tag_offset = bytes.len() as u64;
     bytes.extend_from_slice(&[9, 0, 0]);
     fs::write(&output, b"original movie").unwrap();
@@ -699,7 +723,9 @@ async fn short_input_eof_does_not_replace_protocol_setup_with_write_idle_timeout
             | ("rtsp", ClientError::Rtsp(RtspClientError::ClientUtils(cause))) => {
                 assert!(matches!(
                     cause,
-                    ClientUtilsError::DialTimeout(DialStage::Protocol)
+                    ClientUtilsError::Network(client_utils::errors::NetworkError::DialTimeout(
+                        DialStage::Protocol
+                    ))
                 ));
             }
             ("http", ClientError::WebRtc(_)) => assert!(
@@ -1314,7 +1340,7 @@ async fn pull_duration_stop_moq_discovery_fetch_cancel_and_overall_timeout_prese
     //    AND `--timeout` ALWAYS preserves `ClientError::Timeout("overall pull")` even with 0-frame recordings!
     {
         let mut dur_args = default_pull_args(format!("moqt://{udp_addr}/moq/live/cam"), None);
-        dur_args.moq_fetch = Some(MoqFetchModeChoice::Standalone);
+        dur_args.moq.moq_fetch = Some(MoqFetchModeChoice::Standalone);
         dur_args.duration = Some(Duration::from_millis(60));
         let global = GlobalOpts {
             insecure: true,
@@ -1336,7 +1362,7 @@ async fn pull_duration_stop_moq_discovery_fetch_cancel_and_overall_timeout_prese
             format!("moqt://{udp_addr}/moq/live/cam"),
             Some(existing_flv.clone()),
         );
-        timeout_args.moq_fetch = Some(MoqFetchModeChoice::Standalone);
+        timeout_args.moq.moq_fetch = Some(MoqFetchModeChoice::Standalone);
         timeout_args.timeout = Some(Duration::from_millis(60));
         let t1 = Instant::now();
         let err = commands::pull::execute(global, timeout_args)
