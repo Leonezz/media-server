@@ -336,6 +336,207 @@ mod tests {
         assert_eq!(gaps, [Some(FrameId(3))]);
     }
 
+    fn select_av1(session: &AnalysisSession, point: u8) -> AnalyzerResult<AnalysisSession> {
+        use codec_av1::seq::Av1OperatingPointIndex;
+        RecordingOptions::default()
+            .with_av1_operating_point(TrackId(0), Av1OperatingPointIndex::try_new(point).unwrap())
+            .index_source(session.source.clone(), session.format)
+    }
+
+    #[test]
+    fn av1_operating_points_filter_actions_and_clocks_without_moving_obus() {
+        let raw = include_bytes!("../../decode/tests/av1-svc.ivf").as_slice();
+        let all = Inputs::from_bytes("svc.ivf", raw.into(), None).unwrap();
+        assert_eq!(all.presentation().displays().len(), 16);
+        assert_eq!(
+            ingest::av1::selected_operating_point(&all, TrackId(0)),
+            None
+        );
+        let sequence = ingest::av1::sequence(&all, ConfigurationId(0)).unwrap();
+        assert!(
+            sequence
+                .operating_points()
+                .map(|op| op.idc.get())
+                .eq([0x303, 0x301, 0x103, 0x101])
+        );
+        let mut previous = all.source_id;
+        for (index, step, layers) in [(0, 1, 2), (1, 2, 2), (2, 1, 1), (3, 2, 1)] {
+            let selected = select_av1(&all, index).unwrap();
+            assert_ne!(selected.source_id, previous);
+            previous = selected.source_id;
+            let point = ingest::av1::selected_operating_point(&selected, TrackId(0)).unwrap();
+            assert_eq!(point.get(), index);
+            assert_eq!(all.sub_units.len(), selected.sub_units.len());
+            for (a, b) in all.sub_units.iter().zip(selected.sub_units.iter()) {
+                assert_eq!(
+                    (a.id, a.frame_id, &a.byte_range),
+                    (b.id, b.frame_id, &b.byte_range)
+                );
+            }
+            let g = selected.presentation();
+            assert_eq!(g.samples().len(), 8);
+            for i in 0..8 {
+                let id = FrameId(i);
+                let keep = i % step == 0;
+                assert_eq!(g.has_display(id), Some(keep));
+                assert_eq!(selected.ivf_record(id).unwrap().timestamp, u64::from(i));
+                if !keep {
+                    assert_eq!(g.actions_for_record(id).count(), 0);
+                    assert_ne!(
+                        selected
+                            .nearest_presentation(TrackId(0), selected.frames[i as usize].pts_ms),
+                        Some(id)
+                    );
+                    continue;
+                }
+                assert_eq!(g.displays_for_record(id).count(), layers);
+                for (spatial, d) in g.displays_for_record(id).enumerate() {
+                    let time = selected.display_time(d.id).unwrap();
+                    assert_eq!(
+                        (time.ticks, time.numerator, time.denominator),
+                        (u64::from(i), 1, 24)
+                    );
+                    let p = g.picture(d.target.unwrap()).unwrap();
+                    assert_eq!(
+                        p.layer,
+                        Some(PictureLayer {
+                            temporal: (i % 2) as u8,
+                            spatial: spatial as u8
+                        })
+                    );
+                    let original = all
+                        .presentation()
+                        .displays_for_record(id)
+                        .nth(spatial)
+                        .unwrap();
+                    assert_eq!(
+                        selected.action_spans(d.trigger).next().unwrap().range,
+                        all.action_spans(original.trigger).next().unwrap().range
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn av1_operating_point_is_checked_again_at_a_new_sequence() {
+        use codec_av1::{errors::Av1CodecError, seq::Av1OperatingPointIndex};
+        let raw = include_bytes!("../../decode/tests/av1-svc.ivf").as_slice();
+        let svc = Inputs::from_bytes("svc.ivf", raw.into(), None).unwrap();
+        let first = &raw[svc.frames[0].payload_range.clone()];
+        let switched = ivf(*b"AV01", &[first, SEQUENCE]);
+        let error = select_av1(&switched, 3).unwrap_err();
+        assert!(
+            yams_diagnostics::typed_causes::<Av1CodecError>(&error).any(|e| matches!(
+                e,
+                Av1CodecError::UndeclaredOperatingPoint {
+                    index: 3,
+                    declared: 1
+                }
+            ))
+        );
+        assert_eq!(
+            select_av1(&switched, 0)
+                .unwrap()
+                .presentation()
+                .configurations()
+                .len(),
+            2
+        );
+        let missing = RecordingOptions::default()
+            .with_av1_operating_point(TrackId(1), Av1OperatingPointIndex::FIRST)
+            .index_source(svc.source, formats::IVF);
+        assert!(matches!(
+            missing,
+            Err(AnalyzerError::MissingVideoConfiguration { track: 1 })
+        ));
+    }
+
+    #[test]
+    fn av1_operating_point_omits_foreign_keys_hidden_refreshes_and_redisplay() {
+        // One declared point, T0/S0. Base-layer syntax with no extension
+        // is also retained. The other frames carry a T1 extension.
+        let mut seq = SEQUENCE.to_vec();
+        seq[3..5].copy_from_slice(&[1, 1]);
+        let base = [&seq[..], &[0x32, 4, 0x14, 0, 0xa1, 0xe0]].concat();
+        let foreign_key = [0x36, 0x20, 4, 0x14, 0, 0xa1, 0xe0];
+        let hidden = [0x36, 0x20, 4, 0x28, 2, 0x90, 0];
+        let foreign_show = [0x1e, 0x20, 1, 0xf8];
+        let all = ivf(
+            *b"AV01",
+            &[&base, &foreign_key, &hidden, &foreign_show, SHOW_SEVEN],
+        );
+        let selected = select_av1(&all, 0).unwrap();
+        let g = selected.presentation();
+        assert_eq!(g.pictures().len(), 1);
+        assert_eq!(g.displays().len(), 2);
+        assert_eq!(
+            selected.nearest_restart_before(FrameId(4)),
+            Some(FrameId(0))
+        );
+        for i in 1..=3 {
+            assert_eq!(g.has_display(FrameId(i)), Some(false));
+            assert_eq!(g.actions_for_record(FrameId(i)).count(), 0);
+        }
+        assert_eq!(
+            g.displays()[1].target,
+            Err(MissingDependency::NotShowable(7))
+        );
+        assert_eq!(selected.display_time(g.displays()[1].id).unwrap().ticks, 4);
+        // With the original all-layers mask the same explicit selection
+        // includes the hidden refresh and both uses of slot 7.
+        let all = ivf(
+            *b"AV01",
+            &[SEQUENCE, &foreign_key, &hidden, &foreign_show, SHOW_SEVEN],
+        );
+        let kept = select_av1(&all, 0).unwrap();
+        assert_eq!(kept.presentation().pictures().len(), 2);
+        assert_eq!(kept.presentation().displays()[2].target, Ok(PictureId(1)));
+    }
+
+    #[test]
+    fn av1_filtered_sync_does_not_establish_a_doctor_anchor() {
+        // Only T0/S0 survives. A physical sync sample can contain just
+        // the T1 key, or also a T0 inter picture missing its reference.
+        let mut seq = SEQUENCE.to_vec();
+        seq[3..5].copy_from_slice(&[1, 1]);
+        let foreign_key = [0x36, 0x20, 4, 0x14, 0, 0xa1, 0xe0];
+        let inter = [0x32, 4, 0x30, 3, 0, 0];
+        let key = [0x32, 4, 0x14, 0, 0xa1, 0xe0];
+        let excluded = [&seq[..], &foreign_key].concat();
+        let mixed = [&foreign_key[..], &inter].concat();
+        let input = ivf(*b"AV01", &[&excluded, &mixed, &inter, &key, &inter]);
+        let selected = select_av1(&input, 0).unwrap();
+        let graph = selected.presentation();
+        assert_eq!(selected.frames[0].kind, FrameKind::VideoKey);
+        assert_eq!(selected.frames[1].kind, FrameKind::VideoKey);
+        assert_eq!(graph.has_display(FrameId(0)), Some(false));
+        assert_eq!(graph.restart(FrameId(0)), Restart::Filtered);
+        assert_eq!(graph.restart(FrameId(1)), Restart::Dependent);
+        assert_eq!(selected.nearest_restart_before(FrameId(2)), None);
+        assert_eq!(
+            selected.nearest_restart_before(FrameId(4)),
+            Some(FrameId(3))
+        );
+        assert_eq!(
+            selected
+                .diagnostics
+                .iter()
+                .filter(|d| d.code == "MISSING_DECODER_CONFIG")
+                .map(|d| d.frame_id)
+                .collect::<Vec<_>>(),
+            [Some(FrameId(1)), Some(FrameId(2))]
+        );
+        assert_eq!(
+            selected
+                .frames
+                .iter()
+                .map(|f| f.is_error_propagated)
+                .collect::<Vec<_>>(),
+            [false, true, true, false, false]
+        );
+    }
+
     #[test]
     fn non_picture_av1_samples_do_not_create_a_delta_or_a_presentation() {
         let session = ivf(

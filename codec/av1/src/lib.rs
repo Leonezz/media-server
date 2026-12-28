@@ -302,18 +302,125 @@ mod tests {
     }
 
     #[test]
-    fn sequence_and_checked_config_match_at_every_cut_and_split() {
+    fn duplicate_operating_point_fails_at_the_second_mask() {
+        // Two IDC 0xa05 declarations, no decoder model and a delay only on point 0.
+        let bytes = [
+            0x02, 0x1a, 0x05, 0x05, 0x68, 0x14, 0x07, 0x7f, 0xf8, 0xf1, 0xab, 0xe6, 0x01,
+        ];
+        let report = Av1SequenceHeader::inspect_payload(&bytes);
+        for err in [
+            Av1SequenceHeader::parse_payload(&bytes).unwrap_err(),
+            report.parsed.unwrap_err(),
+        ] {
+            assert!(matches!(
+                err,
+                Av1CodecError::DuplicateOperatingPointIdc {
+                    index: 1,
+                    mask: 0xa05
+                }
+            ));
+        }
+        let bad = report
+            .tree
+            .find_by_path("operating_point[1].operating_point_idc")
+            .unwrap();
+        assert_eq!(bad.span.start, BitPos::new(4, 2));
+        assert_eq!(bad.span.end, BitPos::new(5, 6));
+        assert_eq!(bad.status, wire_codec::NodeStatus::Invalid);
+        assert_eq!(report.tree.diagnostics[0].span, bad.span);
+    }
+
+    #[test]
+    fn operating_point_masks_select_obus_and_preserve_their_wire_coordinates() {
+        use crate::seq::{Av1OperatingPointIdc, Av1OperatingPointIndex};
+
+        // Two independent declarations with the same level. Only the
+        // first has a display delay, so the second mask starts at bit 34.
+        let raw = [
+            0x02, 0x1a, 0x05, 0x05, 0x44, 0x04, 0x07, 0x7f, 0xf8, 0xf1, 0xab, 0xe6, 0x01,
+        ];
+        check_sequence_splits(&raw, BitPos::new(12, 7));
+        let report = Av1SequenceHeader::inspect_payload(&raw);
+        let mut seq = report.parsed.unwrap();
+        assert_eq!(&seq.to_obu().unwrap().payload[..], &raw);
+        let points = seq.operating_points().collect::<Vec<_>>();
+        assert_eq!(points.len(), 2);
+        let first = seq
+            .select_operating_point(Av1OperatingPointIndex::FIRST)
+            .unwrap();
+        let second = seq.select_operating_point(1.try_into().unwrap()).unwrap();
+        assert_eq!(points, [first, second]);
+        assert_eq!(
+            first
+                .idc
+                .temporal_layers()
+                .map(Av1TemporalId::get)
+                .collect::<Vec<_>>(),
+            [0, 2]
+        );
+        assert_eq!(
+            first
+                .idc
+                .spatial_layers()
+                .map(Av1SpatialId::get)
+                .collect::<Vec<_>>(),
+            [1, 3]
+        );
+        assert_eq!(second.idc.get(), 0x101);
+        let tree = &report.tree;
+        for (i, mask, start, end) in [
+            (0, 0xa05, BitPos::new(1, 4), BitPos::new(3, 0)),
+            (1, 0x101, BitPos::new(4, 2), BitPos::new(5, 6)),
+        ] {
+            let node = tree
+                .find_by_path(&format!("operating_point[{i}].operating_point_idc"))
+                .unwrap();
+            assert_eq!(node.value, wire_codec::SyntaxValue::UInt(mask));
+            assert_eq!((node.span.start, node.span.end), (start, end));
+            assert_eq!(tree.node_at_bit(start), BitHit::Node(node.id));
+        }
+        let mut frame = Av1ObuHeader::new(Av1ObuType::Frame);
+        assert!(first.idc.includes_obu(&frame));
+        for temporal in 0..8 {
+            for spatial in 0..4 {
+                let layer = Av1ObuExtensionHeader::try_from_ids(temporal, spatial).unwrap();
+                frame.extension = Some(layer);
+                let selected = matches!(temporal, 0 | 2) && matches!(spatial, 1 | 3);
+                assert_eq!(first.idc.includes_obu(&frame), selected);
+                assert_eq!(
+                    second.idc.includes_obu(&frame),
+                    temporal == 0 && spatial == 0
+                );
+                assert!(Av1OperatingPointIdc::ALL.includes_obu(&frame));
+            }
+        }
+        // The last extension was (7, 3), excluded by both masks.
+        for obu_type in [Av1ObuType::SequenceHeader, Av1ObuType::TemporalDelimiter] {
+            assert!(first.idc.includes_obu(&Av1ObuHeader { obu_type, ..frame }));
+        }
+        assert!(matches!(
+            seq.select_operating_point(2.try_into().unwrap()),
+            Err(Av1CodecError::UndeclaredOperatingPoint {
+                index: 2,
+                declared: 2
+            })
+        ));
+        assert!(Av1OperatingPointIndex::try_new(32).is_err());
+        assert!(Av1OperatingPointIdc::try_new(1 << 12).is_err());
+        seq.tools.additional_operating_points.push(second);
+        assert!(matches!(
+            seq.to_obu(),
+            Err(Av1CodecError::DuplicateOperatingPointIdc {
+                index: 2,
+                mask: 0x101
+            })
+        ));
+    }
+
+    fn check_sequence_splits(raw: &[u8], trailing_start: BitPos) {
         use std::collections::VecDeque;
         use yams_diagnostics::Diagnostic;
 
-        let raw = [0x02, 0, 0, 5, 0x5d, 0xff, 0xe3, 0xc6, 0xaf, 0x98, 4];
-        let sequence = Av1SequenceHeader::parse_payload(&raw).unwrap();
-        let config = Av1CodecConfigurationRecord::from_parsed_sequence_header(&sequence)
-            .unwrap()
-            .encode_to_bytes()
-            .unwrap();
-        assert_eq!(&config[4..6], &[0x0a, 11]);
-        assert_eq!(&config[6..], &raw);
         for cut in 0..=raw.len() {
             let (traced, rest) =
                 Av1SequenceHeader::inspect_prefix(Bytes::copy_from_slice(&raw[..cut]));
@@ -321,7 +428,7 @@ mod tests {
             assert!(rest.is_empty());
             if cut == raw.len() {
                 let trailing = traced.tree.find_by_path("trailing_one_bit").unwrap();
-                assert_eq!(trailing.span.start, BitPos::new(10, 5));
+                assert_eq!(trailing.span.start, trailing_start);
                 assert_eq!(
                     traced.tree.node_at_bit(trailing.span.start),
                     BitHit::Node(trailing.id)
@@ -351,6 +458,22 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn sequence_and_checked_config_match_at_every_cut_and_split() {
+        use std::collections::VecDeque;
+        use yams_diagnostics::Diagnostic;
+
+        let raw = [0x02, 0, 0, 5, 0x5d, 0xff, 0xe3, 0xc6, 0xaf, 0x98, 4];
+        let sequence = Av1SequenceHeader::parse_payload(&raw).unwrap();
+        let config = Av1CodecConfigurationRecord::from_parsed_sequence_header(&sequence)
+            .unwrap()
+            .encode_to_bytes()
+            .unwrap();
+        assert_eq!(&config[4..6], &[0x0a, 11]);
+        assert_eq!(&config[6..], &raw);
+        check_sequence_splits(&raw, BitPos::new(10, 5));
         for cut in 0..=config.len() {
             let raw = config.slice(..cut);
             let checked = Av1CodecConfigurationRecord::inspect_checked(raw.clone());

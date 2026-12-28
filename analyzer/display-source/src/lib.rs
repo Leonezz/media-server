@@ -220,6 +220,17 @@ impl<'a> Request<'a> {
                 }
                 (*decode_start)?
             }
+            // A device replay submits whole samples. It cannot yet honor
+            // an operating point that omitted OBUs from the action graph.
+            codecs::AV1_ID
+                if analyzer_inputs::ingest::av1::selected_operating_point(
+                    session,
+                    frame.track_id,
+                )
+                .is_some() =>
+            {
+                return None;
+            }
             codecs::AV1_ID | codecs::VP8_ID | codecs::VP9_ID | codecs::PRORES_ID => {
                 // Multiple internal actions are fine, multiple outputs are not.
                 let index = session.presentation();

@@ -327,6 +327,14 @@ configuration. A citation alone says nothing about which checks ran.
   Preview reconstructs both fields in decode order. Pixel evidence, RPS and
   picture hashes always belong to individual reconstructions.
   Hardware display requires a whole progressive picture.
+  For AV1, [recording options](inputs/src/model.rs) bind an operating point to
+  one track before indexing. Each sequence resolves that index against its
+  own declarations. The [producer](inputs/src/ingest/presentation/av1.rs)
+  retains the original records and byte ranges. Only selected OBUs update
+  references, picture assembly and display times. A filtered sync sample
+  cannot start a replay. Switching points creates a fresh analysis snapshot,
+  so resolve picture and display IDs again. Hardware sample replay stays
+  disabled on the selected track until it can apply the same filter.
 - **Packet links.** `MediaFrame.packet_ids` covers fragmentation. In the reverse direction,
   `PacketRecord::all_frame_ids()` yields `frame_id` and `extra_frame_ids` to cover aggregation.
   Use [`frame_spans`](core/src/index.rs) for original byte ranges. A single enclosing range

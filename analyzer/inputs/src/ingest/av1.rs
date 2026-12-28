@@ -1,3 +1,4 @@
+pub use codec_av1::seq::{Av1OperatingPointIdc, Av1OperatingPointIndex};
 use codec_av1::{
     errors::Av1CodecResult,
     obu::{Av1Obu, Av1ObuStream, Av1ObuType},
@@ -23,6 +24,15 @@ use super::presentation::{Av1, Producers};
 fn index(session: &crate::AnalysisSession) -> Option<&Producers<Av1>> {
     let analyzer = session.builtin()?.analyzers.video(crate::codecs::AV1_ID)?;
     (analyzer as &dyn std::any::Any).downcast_ref()
+}
+
+/// A track's explicit selection, validated at each sequence change.
+/// The mask belongs to the sequence at the requested configuration.
+pub fn selected_operating_point(
+    session: &crate::AnalysisSession,
+    track: TrackId,
+) -> Option<Av1OperatingPointIndex> {
+    index(session)?.selected_operating_point(track)
 }
 
 /// The validated sequence active at this configuration, even if the

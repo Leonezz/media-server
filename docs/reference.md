@@ -482,6 +482,18 @@ cargo build --release -p analyzer-cli --features tui,deep-analysis
 - VP8、VP9 和 AV1 可以用 `--picture` 选择重建图像，或用 `--display` 选择显示事件。隐藏图像仍能查引用关系。三者支持输出当前采样点的直接输入，AVC / HEVC 可继续追踪最多三层。查看 `capabilities --codec vp9 --format json` 中的 `motion_model` 和 `max_trace_depth`。
 - 输出文件须使用新路径。遇到同名文件、输入文件或它们的链接时，命令保留已有内容并返回错误。损坏的图像可能仍有可用预览。`video frame --require-complete` 会报告损坏并跳过 PNG 写入，`data.written` 为 `false`，退出码为 5。
 
+轻量构建也能列出 AV1 序列声明的操作点。下面以仓库中的双时域、双空域样本为例。后两条命令需要 `deep-analysis`。
+
+```bash
+./yams-probe video operating-points analyzer/decode/tests/av1-svc.ivf --format json
+./yams-probe video pixel analyzer/decode/tests/av1-svc.ivf --track 0 --av1-operating-point 0 --record 6 --xy 16,16 --format json
+./yams-probe video trace analyzer/decode/tests/av1-svc.ivf --track 0 --av1-operating-point 3 --record 6 --xy 16,16 --depth 1 --format json
+```
+
+- 每一行给出轨道、配置、声明所在记录、零基操作点序号 `index` 和层掩码 `idc`。`temporal_ids` 和 `spatial_ids` 是允许通过的层号。掩码 0 允许所有层，实际码流可能只出现其中一部分。没有扩展头的 OBU 仍保留。
+- `--av1-operating-point` 使用序号，必须指定 `--track`。工具在建立参考关系前应用选择。每次序列变化都会重新核对序号，缺少声明时返回参数错误。省略该选项会保留全部层。
+- 记录编号与原始字节位置不变。切换后要重新选择 `--picture` 或 `--display`。记录中有多次显示时，`--record` 使用最后一次。上例中操作点 0 的最后一幅是 64×64，Y 值为 56。操作点 3 只保留 T0/S0，画面为 32×32，Y 值为 50。
+
 #### 音频采样、频谱和 WAV
 
 ```bash
@@ -562,6 +574,7 @@ HE-AAC 在首次收到 SBR 头之前可以先播放核心音频。此时 `doctor
 
 - 结果按请求顺序出现在 `data.rows`，每项携带 `id`、`command`、`status`、`exit_code` 和 `result` 或 `error`。可用 `--format ndjson` 逐条读取。计划先校验所有参数，运行时单项失败仍继续，进程返回第一个非零退出码。
 - 请求通过点号指定子命令，长选项用下划线表示，例如 `decode_limit`。支持 `info`、`capabilities`、`doctor`、`query.*`、`inspect`、只读的 `video.*`、`audio.*` 和 `extract.plan`。禁止切换输入、建立连接、嵌套计划和写文件。每个计划最多 1 MiB、64 个唯一请求 ID，结果数据按 16 MiB 预算计量。
+- 通过 `video.operating_points` 列出 AV1 操作点。可在 `run` 命令上指定 `--track 0 --av1-operating-point 3`，让整个计划或常驻会话共用选层后的索引。单条请求无法改变选层，`capture --plan` 也不接受选层参数。
 - 常驻模式 `./yams-probe run train-passage.mp4 --stdio` 按行接收上面 `queries` 中的单个对象。每行最多 1 MiB，单项结果预算 16 MiB。每次立即回复一行 JSON。无效输入或不可用功能仅影响本行。标准输入正常结束时进程退出 0，逐项查看 `exit_code`。
 
 #### 跟踪直播与分析最终快照

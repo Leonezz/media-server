@@ -90,7 +90,9 @@ impl VideoAnalyzer for Visibility {
 fn one_binding_drives_both_envelopes_through_lineage_and_syntax() {
     let bindings = CUSTOM;
     let mut analyzers = TrackAnalyzers::default();
-    bindings.install(&mut analyzers).unwrap();
+    bindings
+        .install(&mut analyzers, crate::RecordingOptions::default())
+        .unwrap();
     let records: [&[u8]; 3] = [&[0x21, 0, 0, 0], &[0x31, 0, 0, 0], &[0x21]];
     let mut ivf = IvfHeader {
         version: 0,
@@ -596,11 +598,11 @@ mod demuxed_vvc {
 fn duplicate_identity_or_input_fails_without_installing_a_prefix() {
     let mut analyzers = TrackAnalyzers::default();
     assert_eq!(
-        DUPLICATE_ID.install(&mut analyzers),
+        DUPLICATE_ID.install(&mut analyzers, crate::RecordingOptions::default()),
         Err(RegistrationError::Duplicate(CODEC))
     );
     assert_eq!(
-        DUPLICATE_INPUT.install(&mut analyzers),
+        DUPLICATE_INPUT.install(&mut analyzers, crate::RecordingOptions::default()),
         Err(RegistrationError::DuplicateInput {
             first: CODEC,
             second: crate::codecs::VP8_ID
@@ -608,6 +610,8 @@ fn duplicate_identity_or_input_fails_without_installing_a_prefix() {
     );
     assert!(analyzers.video(CODEC).is_none());
     assert!(analyzers.video(crate::codecs::VP8_ID).is_none());
-    CUSTOM.install(&mut analyzers).unwrap();
+    CUSTOM
+        .install(&mut analyzers, crate::RecordingOptions::default())
+        .unwrap();
     assert!(analyzers.video(CODEC).is_some());
 }
