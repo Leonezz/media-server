@@ -130,25 +130,26 @@ pub(super) fn deltas(frame: &Av2CodedFrame) -> Result<Option<[i16; 5]>, DecodeEr
     };
     let project = needs_projection(modes);
     let ten_bit = seq.prefix.bit_depth_idc == Av2BitDepth::Ten;
-    if !project && !ten_bit {
-        return Ok(None);
-    }
     let q = info.quantization.ok_or(DecodeError::InconsistentPicture)?;
-    let mut deltas = q.effective_deltas(modes);
+    let original = q.effective_deltas(modes);
+    let mut deltas = original;
     let segments = &tools.segments;
     let (min, max) = segments.qindex_bounds;
     const BACKEND_MAX: i16 = u8::MAX as i16;
     // §7.14.2 permits 10-bit indices through 303. rav2d's dq_lookup
     // saturates at 255 even on the direct, unmodified bitstream path.
-    if q.base_q_idx > BACKEND_MAX as u16
-        || max > BACKEND_MAX
-        || (ten_bit && deltas.iter().any(|&d| max + d > BACKEND_MAX))
+    if (project || ten_bit)
+        && (q.base_q_idx > BACKEND_MAX as u16
+            || max > BACKEND_MAX
+            || (ten_bit && deltas.iter().any(|&d| max + d > BACKEND_MAX)))
     {
         return Err(DecodeError::Unsupported(
             "quantizer index above backend range",
         ));
     }
-    if !project {
+    // Even with no sequence offsets, a negative frame delta can make
+    // rav2d select index 0 where §7.14.2 requires index 1.
+    if !project && !deltas.iter().any(|&d| d < 0) {
         return Ok(None);
     }
     if segments.coded_lossless() {
@@ -194,7 +195,7 @@ pub(super) fn deltas(frame: &Av2CodedFrame) -> Result<Option<[i16; 5]>, DecodeEr
             "effective quantizer delta outside signed field",
         ));
     }
-    Ok(Some(deltas))
+    Ok((project || deltas != original).then_some(deltas))
 }
 
 #[cfg(feature = "decode")]
@@ -268,16 +269,26 @@ pub(super) fn write_frame(
         .checked_sub(Av2Quantization::base_bits(seq))
         .ok_or(DecodeError::InconsistentPicture)?;
     input.skip_bits(skip).map_err(Av2CodecError::from)?;
-    delta(output, ydc)?;
-    if modes.base_uv_ac_delta_q.is_some() {
-        if modes.separate_uv_delta_q {
-            output.write_bit(q.diff_uv_delta);
-        }
-        delta(output, udc)?;
-        delta(output, uac)?;
-        if q.diff_uv_delta {
-            delta(output, vdc)?;
-            delta(output, vac)?;
+    // On the direct sequence path keep the original delta enable bits.
+    // Only write_sequence enables all available planes unconditionally.
+    let project = needs_projection(modes);
+    if project || modes.y_dc_delta_q_enabled {
+        delta(output, ydc)?;
+    }
+    let chroma = project && modes.base_uv_ac_delta_q.is_some();
+    let dc = chroma || modes.uv_dc_delta_q_enabled;
+    let ac = chroma || modes.uv_ac_delta_q_enabled;
+    if (dc || ac) && modes.separate_uv_delta_q {
+        output.write_bit(q.diff_uv_delta);
+    }
+    for (enabled, value) in [
+        (dc, udc),
+        (ac, uac),
+        (dc && q.diff_uv_delta, vdc),
+        (ac && q.diff_uv_delta, vac),
+    ] {
+        if enabled {
+            delta(output, value)?;
         }
     }
     Ok(())

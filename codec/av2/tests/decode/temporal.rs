@@ -476,7 +476,10 @@ fn explicit_tip_requires_the_exact_base_and_equivalent_chroma_filter_thresholds(
 
 #[test]
 fn projected_quantizers_match_avm_without_rewriting_the_assembled_stream() {
-    for (bytes, expected) in quantizer_streams() {
+    for (bytes, expected) in quantizer_streams()
+        .into_iter()
+        .chain(direct_minimum_streams())
+    {
         let units = assemble(&bytes, &[(0, bytes.len())]);
         for unit in &units {
             check_unit(unit).unwrap();
@@ -498,6 +501,38 @@ const SHARED_Q: &[u8] = include_bytes!("../data/avm-q-shared.obu");
 const MAX_Q: &[u8] = include_bytes!("../data/avm-q-max.obu");
 const DIRECT_Q: &[u8] = include_bytes!("../data/avm-q-direct.obu");
 const BLOCK_Q: &[u8] = include_bytes!("../data/avm-q-block.obu");
+
+// Sequence bases are all zero, Y DC is absent, and UV DC and AC are
+// both explicit. §7.14.2 makes indices 0 and 1 coincide only after clipping
+// a nonzero base. Index 2 must still produce a different reconstruction.
+fn direct_minimum_streams() -> [(Vec<u8>, &'static str); 6] {
+    const EIGHT: &str = "4c9d530f3259d36857668edaca24d808cbd6272da60719b3fffb9ad4bfc74d47";
+    const TEN: &str = "4cf814c11302ae3d6b930bb9db23fbf4bd1f7402f431d0ce1fc058f4d15d9498";
+    let eight = |delta: [u8; 2]| {
+        let mut bytes = include_bytes!("../data/avm-q-direct-min8.obu").to_vec();
+        bytes[22..24].copy_from_slice(&delta);
+        bytes
+    };
+    let ten = |delta: [u8; 2]| {
+        let mut bytes = include_bytes!("../data/avm-q-direct-min10.obu").to_vec();
+        bytes[22..24].copy_from_slice(&delta);
+        bytes
+    };
+    [
+        (eight([0x8d, 0x80]), EIGHT), // 40 - 40
+        (eight([0x9d, 0x90]), EIGHT), // 40 - 39
+        (
+            eight([0xad, 0xa0]),
+            "894bd0bf67f5350737c37e53371fda8d90917026c6fb690be236275e5cf6fa3c",
+        ),
+        (ten([0x46, 0x40]), TEN), // 56 - 56
+        (ten([0x4e, 0x48]), TEN), // 56 - 55
+        (
+            ten([0x56, 0x50]),
+            "697620ef62f44f9d24a55b465e07229a4b72d3a7e0c458e450c0153441668792",
+        ),
+    ]
+}
 
 // AVM 1.0.0 two-tile 128x16 ramps. Only the sequence offsets, frame
 // quantizer syntax and alignment changed. The tile bytes are untouched.
@@ -712,6 +747,7 @@ fn out_of_range_offsets_and_different_tip_filters_fail_before_submission() {
 fn original_quantizer_streams_match_avm_including_backend_limits() {
     for (bytes, expected) in quantizer_streams()
         .into_iter()
+        .chain(direct_minimum_streams())
         .chain(unsupported_quantizers().map(|(bytes, _, _, hash)| (bytes, hash)))
     {
         let units = assemble(&bytes, &[(0, bytes.len())]);
