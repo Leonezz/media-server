@@ -378,7 +378,7 @@ impl MpegTsMuxer {
                     MediaFrame::VideoConfig { .. } | MediaFrame::AudioConfig { .. }
                 )
             {
-                self.program_map()?;
+                self.program_map(self.config.video_pid)?;
             }
             Ok(())
         });
@@ -590,6 +590,7 @@ impl MpegTsMuxer {
         &mut self,
         ts_ns: u64,
         force: bool,
+        pcr_pid: Pid,
         out: &mut BytesMut,
     ) -> MpegTsAdapterResult<()> {
         let interval_due = self
@@ -606,7 +607,7 @@ impl MpegTsMuxer {
                 pid: self.config.pmt_pid,
             }],
         )?;
-        let pmt = self.program_map()?;
+        let pmt = self.program_map(pcr_pid)?;
         emit_psi_section(Pid::PAT, &mut self.pat_cc, &pat, out)?;
         emit_psi_section(self.config.pmt_pid, &mut self.pmt_cc, &pmt, out)?;
         self.psi_dirty = false;
@@ -614,12 +615,7 @@ impl MpegTsMuxer {
         Ok(())
     }
 
-    fn program_map(&self) -> MpegTsAdapterResult<PmtSection> {
-        let pcr_pid = if self.video.is_some() {
-            self.config.video_pid
-        } else {
-            self.config.audio_pid
-        };
+    fn program_map(&self, pcr_pid: Pid) -> MpegTsAdapterResult<PmtSection> {
         let mut streams = Vec::new();
         if let Some(video) = &self.video {
             if let Some(temporal) = &self.vvc_temporal {
@@ -644,15 +640,7 @@ impl MpegTsMuxer {
         )?)
     }
 
-    fn should_emit_pcr(&self, is_video_pid: bool, ts_ns: u64, force: bool) -> bool {
-        let pcr_pid_matches = if self.video.is_some() {
-            is_video_pid
-        } else {
-            !is_video_pid
-        };
-        if !pcr_pid_matches {
-            return false;
-        }
+    fn should_emit_pcr(&self, ts_ns: u64, force: bool) -> bool {
         force
             || self
                 .last_pcr_ns
@@ -679,6 +667,12 @@ impl MpegTsMuxer {
     ) -> MpegTsAdapterResult<()> {
         // Build the complete Annex-B AU before touching PAT/PMT, CCs, or `out`.
         self.check_video_assignment(codec)?;
+        // An audio PMT can already include a pending video declaration.
+        // Move PCR_PID only when this video PES can actually take over.
+        let from_audio = self.vvc_clock.audio_anchor();
+        if from_audio {
+            self.bump_pmt();
+        }
         let (au, is_keyframe, index) = match (codec, payload) {
             (VideoCodecCommon::AVC, VideoFrameUnit::H264 { nal_units }) => {
                 (self.build_h264_au(is_keyframe, nal_units)?, is_keyframe, 0)
@@ -704,7 +698,7 @@ impl MpegTsMuxer {
             false,
         )?;
         let start = out.len();
-        self.maybe_emit_psi(dts_ns, is_keyframe, out)?;
+        self.maybe_emit_psi(dts_ns, is_keyframe, self.config.video_pid, out)?;
         if codec == VideoCodecCommon::VVC {
             let decode =
                 self.vvc_clock
@@ -715,27 +709,30 @@ impl MpegTsMuxer {
             } else {
                 (self.config.video_pid, &mut self.video_cc, None)
             };
-            let clocks =
-                self.vvc_clock
-                    .schedule(index, decode, &header, au.len(), is_keyframe, base_cc)?;
+            let clocks = self.vvc_clock.schedule(
+                decode,
+                &header,
+                au.len(),
+                is_keyframe,
+                base_cc,
+                self.audio.is_some(),
+            )?;
             // The next non-VVC video uses its own PCR cadence.
             self.last_pcr_ns = None;
-            return emit_pes(
-                pid,
-                cc,
-                header,
-                is_keyframe,
-                clocks.opening,
-                Some(clocks),
-                &au,
-                out,
-            );
+            return emit_pes(pid, cc, header, is_keyframe, None, Some(clocks), &au, out);
         }
         let pcr = self
-            .should_emit_pcr(true, dts_ns, is_keyframe)
+            .should_emit_pcr(dts_ns, is_keyframe || from_audio)
             .then(|| self.pcr_at(dts_ns));
         if let Some(clock) = pcr {
-            self.vvc_clock.external_clock(dts_ns, clock);
+            self.vvc_clock.account_other(out.len() - start)?;
+            self.vvc_clock.switch_video(
+                dts_ns,
+                clock,
+                self.config.video_pid,
+                self.video_cc,
+                out,
+            )?;
             self.last_pcr_ns = Some(dts_ns);
         }
         emit_pes(
@@ -1125,15 +1122,30 @@ impl MpegTsMuxer {
             .as_ref()
             .map_or(pes_id, AudioTrackState::pes_stream_id);
         let start = out.len();
-        self.maybe_emit_psi(ts_ns, false, out)?;
+        let on_audio = self.video.is_none()
+            || self.vvc_clock.audio_anchor()
+            || (matches!(self.video, Some(VideoTrackState::Vvc { .. }))
+                && self.vvc_clock.initial());
+        let pcr_pid = if on_audio {
+            self.config.audio_pid
+        } else {
+            self.config.video_pid
+        };
+        self.maybe_emit_psi(ts_ns, false, pcr_pid, out)?;
         let pts = ns_to_ticks_mod33(ts_ns, self.config.base_timestamp_ticks);
-        let pcr = self
-            .should_emit_pcr(false, ts_ns, false)
-            .then(|| self.pcr_at(ts_ns));
-        if let Some(clock) = pcr {
-            self.vvc_clock.external_clock(ts_ns, clock);
+        self.vvc_clock.account_other(out.len() - start)?;
+        let cc = self
+            .vvc_temporal
+            .as_ref()
+            .map_or(self.video_cc, vvc::TemporalMux::base_cc);
+        let pending = self.vvc_clock.before_audio(ts_ns, pts, cc, out)?;
+        let pcr = if on_audio && self.should_emit_pcr(ts_ns, false) {
             self.last_pcr_ns = Some(ts_ns);
-        }
+            Some(self.vvc_clock.audio_clock(ts_ns, self.pcr_at(ts_ns)))
+        } else {
+            None
+        };
+        let pes_start = out.len();
         emit_pes(
             self.config.audio_pid,
             &mut self.audio_cc,
@@ -1144,7 +1156,13 @@ impl MpegTsMuxer {
             &framed,
             out,
         )?;
-        self.vvc_clock.account_other(out.len() - start)
+        if let Some(deadline) = pending {
+            self.vvc_clock
+                .after_audio(deadline, out.len() - pes_start, cc, out)?;
+        } else if on_audio {
+            self.vvc_clock.account_other(out.len() - pes_start)?;
+        }
+        Ok(())
     }
 }
 
@@ -1299,8 +1317,10 @@ fn emit_pes(
     let mut adaptation = first_adaptation(random_access, pcr);
     let mut packets = 0;
     loop {
-        if let Some(batch) = &mut clocks {
-            batch.write_due(packets, *cc, out)?;
+        if let Some(batch) = &mut clocks
+            && let Some(clock) = batch.write_due(packets, *cc, out)?
+        {
+            adaptation = first_adaptation(packets == 0 && random_access, Some(clock));
         }
         if offset == pes.len() {
             break;

@@ -57,6 +57,11 @@ pub(super) struct VvcClock {
     interval: i128,
     last_dts: Option<(u64, Timestamp33, i128)>,
     anchor: ClockAnchor,
+    // A PCR in the last TS packet precedes the end of its PES.
+    tail_deadline: Option<i128>,
+    audio: Option<AudioRun>,
+    audio_free: Option<i128>,
+    last_period: Option<BytePeriod>,
     pending: Option<Arc<VecDeque<BufferedAu>>>,
 }
 
@@ -89,12 +94,22 @@ fn unsupported(pid: Pid, reason: &'static str) -> Error {
 // ticks until serialization, including when the first PCR precedes zero.
 const SECOND: i128 = PCR_TIMESCALE as i128;
 const PCR_MAX_INTERVAL: i128 = SECOND / 10;
+// At startup the next AUD, and therefore the first completed picture,
+// can lag behind audio by more than one PES. Keep room for that overlap
+// and for the initial PES drained at the lowest VVC level.
+const AUDIO_PREROLL: i128 = PCR_MAX_INTERVAL * 3 / 2;
 const STD_MAX_DELAY: i128 = 10 * SECOND;
 const TB_BYTES: i128 = 512;
 const BYTE_WORK: i128 = 8 * SECOND;
 // Last bit of PCR_base, counting the sync byte as byte zero. The two
 // adaptation field bytes precede the five bytes containing the 33 bits.
 const PCR_OFFSET: usize = TS_HEADER_LEN + 2 + 33_usize.div_ceil(8) - 1;
+const CLOCK_TAIL: usize = TS_PACKET_LEN - 1 - PCR_OFFSET;
+// H.222.0 V9 §§2.4.2.4, 2.4.3.7. Audio PTS is its decoding
+// deadline. Use the slowest ADTS/other audio TB leak rate (1–2 channels).
+const AUDIO_RATE: i128 = 2_000_000;
+const AUDIO_BYTE: i128 = BYTE_WORK / AUDIO_RATE;
+const AUDIO_DRAIN: i128 = TB_BYTES * AUDIO_BYTE;
 // A single input must not generate unbounded clock-only padding. Covers
 // the entire normal STD delay at the default 40 ms clock interval.
 const MAX_CLOCK_PACKETS: usize = 256;
@@ -113,6 +128,11 @@ pub(super) fn clock_interval(ns: u64) -> i128 {
 #[derive(Clone, Copy)]
 enum ClockAnchor {
     Initial,
+    Audio {
+        ns: u64,
+        clock: Pcr,
+        packets: usize,
+    },
     External {
         ns: u64,
         clock: Pcr,
@@ -120,8 +140,58 @@ enum ClockAnchor {
     Video {
         ticks: i128,
         other: usize,
+        lead: i128,
         segment_start: bool,
     },
+}
+
+// Between PCRs every byte shares the same slope (equations 2-4 and
+// 2-5). Keep only the tightest bound on it, not a queue of audio PESs.
+#[derive(Clone, Copy)]
+struct BytePeriod {
+    ticks: i128,
+    bytes: usize,
+}
+
+impl BytePeriod {
+    fn duration(self, bytes: usize) -> i128 {
+        self.ticks * bytes as i128 / self.bytes as i128
+    }
+
+    fn allows(self, ticks: i128, bytes: usize) -> bool {
+        ticks * self.bytes as i128 <= self.ticks * bytes as i128
+    }
+}
+
+// Audio and PSI can alternate within a PCR interval. Only audio bytes
+// consume the audio TB. Track the actual count plus the first and last
+// positions, so every interleaving has a constant bookkeeping cost.
+#[derive(Clone, Copy)]
+struct AudioRun {
+    first: usize,
+    last: usize,
+    bytes: usize,
+    limit: BytePeriod,
+}
+
+impl AudioRun {
+    fn finish(self, start: i128, period: BytePeriod, prior: Option<i128>) -> Option<i128> {
+        if !self.limit.allows(period.ticks, period.bytes) {
+            return None;
+        }
+        let first = start + period.duration(self.first);
+        let last = start + period.duration(self.last);
+        let prior = prior.unwrap_or(first);
+        // The earliest possible burst bounds peak occupancy, and the
+        // latest possible burst bounds the work left at the next PCR.
+        // Any intervening non-audio packet only creates more drain time.
+        let growth =
+            ((self.bytes - 1) as i128 * AUDIO_BYTE - period.duration(self.bytes - 1)).max(0);
+        if (prior - first).max(0) + AUDIO_BYTE + growth > AUDIO_DRAIN {
+            return None;
+        }
+        Some((prior + self.bytes as i128 * AUDIO_BYTE).max(last + AUDIO_BYTE + growth + 1))
+    }
 }
 
 #[derive(Clone, Copy)]
@@ -131,10 +201,16 @@ struct BufferedAu {
     decode: i128,
 }
 
+pub(super) struct DecodePosition {
+    index: usize,
+    decode: i128,
+}
+
 #[derive(Clone, Default)]
 struct TransportBuffer {
-    /// Time by which all previously arrived bytes will have left TB.
-    free: Option<i128>,
+    /// Time by which all previously arrived bytes will have left TB
+    /// and the rate used to compute that instant.
+    free: Option<(i128, i128)>,
     busy_since: Option<i128>,
 }
 
@@ -144,7 +220,12 @@ impl TransportBuffer {
     // Round arrivals outwards and service upwards, never per TS packet.
     fn feed(&mut self, pid: Pid, rate: u64, first: i128, last: i128, bytes: usize) -> Result<()> {
         let rate = i128::from(rate);
-        let prior = self.free.unwrap_or(first);
+        // An SPS can change the leak rate between two consecutive pictures.
+        // Carry the residual work in bits, not the old drain duration.
+        let prior = self.free.map_or(first, |(until, old_rate)| {
+            let work = (until - first).max(0) * old_rate;
+            first + (work + rate - 1) / rate
+        });
         let queued = (prior - first).max(0) * rate + BYTE_WORK;
         let continuous = prior.max(first + 1) * rate + bytes as i128 * BYTE_WORK;
         let empty = (last + 1) * rate + BYTE_WORK;
@@ -165,28 +246,70 @@ impl TransportBuffer {
         if continuous <= last * rate + BYTE_WORK {
             self.busy_since = Some(last);
         }
-        self.free = Some(free);
+        self.free = Some((free, rate));
+        Ok(())
+    }
+
+    fn feed_tail(
+        &mut self,
+        pid: Pid,
+        first: i128,
+        last: i128,
+        deadline: Option<i128>,
+    ) -> Result<()> {
+        // The PCR packet still belongs to the preceding configuration.
+        let (_, rate) = self.free.expect("clock prefix already charged");
+        self.feed(pid, rate as u64, first, last, CLOCK_TAIL)?;
+        if let Some(decode) = deadline
+            && let Some((free, _)) = self.free
+            && (decode - free) * rate < BYTE_WORK
+        {
+            return Err(unsupported(pid, "VVC payload would arrive after its DTS"));
+        }
         Ok(())
     }
 }
 
-/// The PCR packet after the last payload closes this AU's arrival
-/// interval even at EOF. Intermediate clocks use the same base PID.
+/// Clock locations are counted in payload packets, so inserting an
+/// adaptation-only packet never shifts the PES cursor or its CC.
+#[derive(Clone, Copy)]
+enum Placement {
+    ClockOnly,
+    Payload,
+}
+
 pub(super) struct ClockBatch {
     base: Pid,
     base_cc: Option<u8>,
-    pub(super) opening: Option<Pcr>,
-    markers: smallvec::SmallVec<[(usize, Pcr); 2]>,
+    markers: smallvec::SmallVec<[(usize, Pcr, Placement); 2]>,
     next: usize,
 }
 
 impl ClockBatch {
+    fn new(base: Pid, base_cc: Option<u8>) -> Self {
+        Self {
+            base,
+            base_cc,
+            markers: smallvec::SmallVec::new(),
+            next: 0,
+        }
+    }
+
     // §2.4.3.3: no payload, no continuity increment. While emitting a
     // base PES the CC advances with each payload, not just at AU end.
-    pub(super) fn write_due(&mut self, packets: usize, cc: u8, out: &mut BytesMut) -> Result<()> {
-        while let Some(&(before, pcr)) = self.markers.get(self.next)
+    pub(super) fn write_due(
+        &mut self,
+        packets: usize,
+        cc: u8,
+        out: &mut BytesMut,
+    ) -> Result<Option<Pcr>> {
+        while let Some(&(before, pcr, placement)) = self.markers.get(self.next)
             && before == packets
         {
+            self.next += 1;
+            if matches!(placement, Placement::Payload) {
+                return Ok(Some(pcr));
+            }
             let af = AdaptationField {
                 pcr: Some(pcr),
                 ..Default::default()
@@ -194,9 +317,8 @@ impl ClockBatch {
             let counter = self.base_cc.unwrap_or(cc).wrapping_sub(1);
             let (packet, _) = TsPacket::pack_payload(self.base, false, counter, Some(af), &[])?;
             packet.encode(&mut ByteWriter::new(out))?;
-            self.next += 1;
         }
-        Ok(())
+        Ok(None)
     }
 
     pub(super) fn complete(&self) -> bool {
@@ -446,6 +568,10 @@ impl TemporalMux {
             base_cc,
         )
     }
+
+    pub(super) fn base_cc(&self) -> u8 {
+        self.representations[0].next_cc
+    }
 }
 
 impl VvcClock {
@@ -455,6 +581,10 @@ impl VvcClock {
             interval: clock_interval(interval_ns),
             last_dts: None,
             anchor: ClockAnchor::Initial,
+            tail_deadline: None,
+            audio: None,
+            audio_free: None,
+            last_period: None,
             pending: None,
         }
     }
@@ -556,7 +686,7 @@ impl VvcClock {
         pts_ns: u64,
         dts: Timestamp33,
         pts: Timestamp33,
-    ) -> Result<i128> {
+    ) -> Result<DecodePosition> {
         // Check in the actual PES timebase, where distinct nanosecond
         // instants can coincide. An omitted DTS is represented by PTS.
         let pid = self.pids[index].pid;
@@ -582,24 +712,105 @@ impl VvcClock {
             |(_, last, extended)| extended + signed_mod33_diff(dts.get(), last.get()),
         );
         self.last_dts = Some((dts_ns, dts, decoded));
-        Ok(decoded * i128::from(PCR_EXTENSION_MOD))
+        Ok(DecodePosition {
+            index,
+            decode: decoded * i128::from(PCR_EXTENSION_MOD),
+        })
     }
 
-    // A previous video codec or audio-only PMT may already have put
-    // a PCR on the wire. A segment boundary cannot erase that clock.
-    pub(super) fn external_clock(&mut self, ns: u64, clock: Pcr) {
+    pub(super) fn initial(&self) -> bool {
+        matches!(self.anchor, ClockAnchor::Initial)
+    }
+
+    pub(super) fn audio_anchor(&self) -> bool {
+        matches!(self.anchor, ClockAnchor::Audio { .. })
+    }
+
+    // The first VVC picture may be delivered after several audio frames
+    // with equal or later PTS. Reserve a bounded preroll on the audio
+    // clock; never shift a PTS or rewrite bytes already handed to a sink.
+    pub(super) fn audio_clock(&mut self, ns: u64, at: Pcr) -> Pcr {
+        let clock = pcr(i128::from(at.ticks_27mhz()) - AUDIO_PREROLL);
+        self.anchor = ClockAnchor::Audio {
+            ns,
+            clock,
+            packets: 0,
+        };
+        clock
+    }
+
+    fn external_clock(&mut self, ns: u64, clock: Pcr) {
         if matches!(self.anchor, ClockAnchor::Video { .. }) {
             self.pids = Arc::default();
             self.pending = None;
             self.last_dts = None;
+            self.audio = None;
+            self.audio_free = None;
+            self.last_period = None;
         }
         self.anchor = ClockAnchor::External { ns, clock };
+    }
+
+    // A coding change on the same PID does not signal a PCR discontinuity.
+    // Bridge to the actual clock of the first AVC/HEVC packet, including
+    // the old VVC lead, then retire the old queue and its leak parameters.
+    pub(super) fn switch_video(
+        &mut self,
+        ns: u64,
+        clock: Pcr,
+        pid: Pid,
+        cc: u8,
+        out: &mut BytesMut,
+    ) -> Result<()> {
+        if let ClockAnchor::Video { ticks, other, .. } = self.anchor {
+            let (previous_ns, _, _) = self.last_dts.expect("active VVC timeline");
+            let span = (i128::from(clock.ticks_27mhz()) - ticks)
+                .rem_euclid(i128::from(PCR_TICKS_27MHZ_MOD));
+            let base = self.pids[0].pid;
+            if ns <= previous_ns
+                || i128::from(ns - previous_ns) * SECOND / 1_000_000_000
+                    > STD_MAX_DELAY + self.interval
+            {
+                return Err(unsupported(
+                    base,
+                    "video switch would break the program clock",
+                ));
+            }
+            let mut batch = ClockBatch::new(base, None);
+            self.bridge(&mut batch, ticks, ticks + span, other)?;
+            batch.write_due(0, cc, out)?;
+            self.tail_deadline = None;
+        } else if let ClockAnchor::Audio {
+            clock: previous, ..
+        } = self.anchor
+        {
+            // The audio clock has a preroll. Do not introduce a gap when
+            // an AVC or HEVC stream turns out to be the first video.
+            let begin = i128::from(previous.ticks_27mhz());
+            let span = (i128::from(clock.ticks_27mhz()) - begin)
+                .rem_euclid(i128::from(PCR_TICKS_27MHZ_MOD));
+            let count = (span + PCR_MAX_INTERVAL - 1) / PCR_MAX_INTERVAL;
+            if !(1..=MAX_CLOCK_PACKETS as i128).contains(&count) {
+                return Err(Error::TimestampOutOfRange);
+            }
+            let mut batch = ClockBatch::new(pid, None);
+            for n in 1..count {
+                batch
+                    .markers
+                    .push((0, pcr(begin + span * n / count), Placement::ClockOnly));
+            }
+            batch.write_due(0, cc, out)?;
+        }
+        self.external_clock(ns, clock);
+        Ok(())
     }
 
     // Output buffers can be cleared or replaced after every push. Count
     // only bytes committed by this muxer between consecutive video writes.
     pub(super) fn account_other(&mut self, bytes: usize) -> Result<()> {
-        if let ClockAnchor::Video { other, .. } = &mut self.anchor {
+        if let ClockAnchor::Video { other, .. } | ClockAnchor::Audio { packets: other, .. } =
+            &mut self.anchor
+        {
             *other = other
                 .checked_add(bytes / TS_PACKET_LEN)
                 .filter(|&n| n <= usize::MAX / TS_PACKET_LEN / 2)
@@ -608,12 +819,160 @@ impl VvcClock {
         Ok(())
     }
 
+    // During a video pause keep the base PID ticking. Leave room for
+    // pictures delayed behind audio by PES/access unit assembly.
+    pub(super) fn before_audio(
+        &mut self,
+        ns: u64,
+        pts: Timestamp33,
+        cc: u8,
+        out: &mut BytesMut,
+    ) -> Result<Option<i128>> {
+        let ClockAnchor::Video { ticks, .. } = self.anchor else {
+            return Ok(None);
+        };
+        let (video_ns, video_dts, decoded) = self.last_dts.expect("active VVC timeline");
+        let deadline = (decoded + signed_mod33_diff(pts.get(), video_dts.get()))
+            * i128::from(PCR_EXTENSION_MOD);
+        let base = self.pids[0].pid;
+        if ns.abs_diff(video_ns)
+            > nonnegative_ticks_to_ns(HALF_MODULO_33).expect("33-bit timestamp fits nanoseconds")
+            || deadline - ticks <= AUDIO_BYTE
+        {
+            return Err(unsupported(
+                base,
+                "audio PES cannot meet its decoding deadline",
+            ));
+        }
+        // A picture buffered behind audio has not necessarily stalled.
+        // Keep its transmission window until audio has passed its DTS
+        // by the preroll. Individual audio deadlines still apply below.
+        let target = deadline - AUDIO_PREROLL;
+        if target > decoded * i128::from(PCR_EXTENSION_MOD) && target - ticks >= self.interval {
+            self.close_audio(target, cc, out)?;
+        }
+        Ok(Some(deadline))
+    }
+
+    pub(super) fn after_audio(
+        &mut self,
+        deadline: i128,
+        bytes: usize,
+        cc: u8,
+        out: &mut BytesMut,
+    ) -> Result<()> {
+        self.account_other(bytes)?;
+        let ClockAnchor::Video { ticks, other, .. } = self.anchor else {
+            unreachable!()
+        };
+        let last = CLOCK_TAIL + other * TS_PACKET_LEN;
+        let count = self.audio.map_or(0, |run| run.bytes) + bytes;
+        let backlog = (self.audio_free.unwrap_or(ticks) - ticks).max(0);
+        let drain = (backlog + count as i128 * AUDIO_BYTE).min(AUDIO_DRAIN);
+        let budget = deadline - ticks - drain;
+        if budget <= 0 {
+            return Err(unsupported(
+                self.pids[0].pid,
+                "audio PES cannot drain before its PTS",
+            ));
+        }
+        let limit = BytePeriod {
+            ticks: budget,
+            bytes: last,
+        };
+        let run = self.audio.get_or_insert(AudioRun {
+            first: last + 1 - bytes,
+            last,
+            bytes: 0,
+            limit,
+        });
+        run.bytes = count;
+        run.last = last;
+        if run.limit.allows(budget, last) {
+            run.limit = limit;
+        }
+        let prior = self.last_period.expect("committed PCR pair");
+        if run.finish(ticks, prior, self.audio_free).is_none() {
+            // A sink can stop here. Close a tail that would arrive late
+            // or overflow at the last measured rate. Advance only enough
+            // for the audio bytes and one packet on the base PID so that
+            // the next picture still has its transmission window.
+            let span = (other + 1) * TS_PACKET_LEN;
+            let available = run.limit.duration(span).min(self.interval);
+            let rate = i128::from(self.pids[0].limits.bit_rate());
+            let base = (TS_PACKET_LEN as i128 * BYTE_WORK + rate - 1) / rate;
+            let service = (span as i128 * AUDIO_BYTE).max(base).min(available);
+            self.close_audio(ticks + service, cc, out)?;
+        }
+        Ok(())
+    }
+
+    fn close_audio(&mut self, to: i128, cc: u8, out: &mut BytesMut) -> Result<()> {
+        let ClockAnchor::Video {
+            ticks,
+            other,
+            lead,
+            segment_start,
+        } = self.anchor
+        else {
+            unreachable!()
+        };
+        let mut batch = ClockBatch::new(self.pids[0].pid, None);
+        self.bridge(&mut batch, ticks, to, other)?;
+        self.check_clock_tail(to)?;
+        batch.markers.push((0, pcr(to), Placement::ClockOnly));
+        batch.write_due(0, cc, out)?;
+        self.anchor = ClockAnchor::Video {
+            ticks: to,
+            other: 0,
+            lead,
+            segment_start,
+        };
+        Ok(())
+    }
+
+    fn clock_limit(&self, packets: usize) -> i128 {
+        self.audio.map_or(self.interval, |run| {
+            run.limit
+                .duration(packets * TS_PACKET_LEN)
+                .min(self.interval)
+        })
+    }
+
+    // A sink can stop after any successful push. At EOF extrapolate the
+    // rest of the PCR packet with the measured rate. Only the next actual
+    // interval commits this work to the transport buffer.
+    fn check_clock_tail(&self, at: i128) -> Result<()> {
+        let period = self.last_period.expect("committed PCR pair");
+        let base = &self.pids[0];
+        base.transport.clone().feed_tail(
+            base.pid,
+            at + period.duration(1),
+            at + period.duration(CLOCK_TAIL),
+            self.tail_deadline,
+        )
+    }
+
     fn check_interval(&mut self, index: usize, interval: &Interval) -> Result<()> {
-        let tail = TS_PACKET_LEN - 1 - PCR_OFFSET;
-        let prior = tail + interval.other_packets * TS_PACKET_LEN;
+        let ticks = interval.end - interval.start;
+        let bytes = interval.bytes();
+        let period = BytePeriod { ticks, bytes };
+        if let Some(audio) = self.audio.take() {
+            let finish = audio
+                .finish(interval.start, period, self.audio_free)
+                .ok_or_else(|| {
+                    unsupported(
+                        self.pids[0].pid,
+                        "audio PES exceeds its transport buffer or decoding deadline",
+                    )
+                })?;
+            self.audio_free = Some(finish);
+        }
+        self.last_period = Some(period);
+        let prior = CLOCK_TAIL + interval.other_packets * TS_PACKET_LEN;
         let body = interval.pes_packets * TS_PACKET_LEN;
-        let mut feed = |i: usize, start: usize, bytes: usize| {
-            let stream = &mut Arc::make_mut(&mut self.pids)[i];
+        let streams = Arc::make_mut(&mut self.pids);
+        let feed = |stream: &mut ClockPid, start: usize, bytes: usize| {
             stream.transport.feed(
                 stream.pid,
                 stream.limits.bit_rate(),
@@ -625,14 +984,27 @@ impl VvcClock {
         // Adjacent bytes on the base PID form a single linear run.
         // Splitting it at TS boundaries would round service repeatedly
         // and eventually make a queue draining at Rx appear busy.
-        if index == 0 && interval.other_packets == 0 {
-            return feed(0, 1, interval.bytes());
+        let base = &mut streams[0];
+        if index == 0
+            && interval.other_packets == 0
+            && self.tail_deadline.is_none()
+            && base
+                .transport
+                .free
+                .is_some_and(|(_, r)| r == i128::from(base.limits.bit_rate()))
+        {
+            return feed(base, 1, interval.bytes());
         }
-        feed(0, 1, tail)?;
+        base.transport.feed_tail(
+            base.pid,
+            interval.arrival(1),
+            interval.arrival(CLOCK_TAIL),
+            self.tail_deadline.take(),
+        )?;
         if body != 0 {
-            feed(index, prior + 1, body)?;
+            feed(&mut streams[index], prior + 1, body)?;
         }
-        feed(0, prior + body + 1, PCR_OFFSET + 1)
+        feed(&mut streams[0], prior + body + 1, PCR_OFFSET + 1)
     }
 
     fn check_capacity(
@@ -686,26 +1058,28 @@ impl VvcClock {
     /// stuffing. Nothing depends on a future frame or on a frame rate.
     pub(super) fn schedule(
         &mut self,
-        index: usize,
-        decode: i128,
+        DecodePosition { index, decode }: DecodePosition,
         header: &PesHeader,
         payload_len: usize,
         random_access: bool,
         base_cc: Option<u8>,
+        mixed: bool,
     ) -> Result<ClockBatch> {
         let pid = self.pids[index].pid;
         let base = self.pids[0].pid;
-        let (previous, mut other, boundary) = match self.anchor {
+        let (previous, mut other, boundary, prior_lead) = match self.anchor {
             ClockAnchor::Video {
                 ticks,
                 other,
                 segment_start,
+                lead,
             } => (
                 Some(ticks),
                 other,
                 segment_start || (random_access && index == 0),
+                lead,
             ),
-            _ => (None, 0, true),
+            _ => (None, 0, true, 0),
         };
         if boundary && index != 0 {
             return Err(unsupported(
@@ -723,7 +1097,29 @@ impl VvcClock {
         // Rx <= Rbx for every contributing stream. The last ES byte
         // needs at most one full TB drain and one byte at the MB leak
         // rate. PES headers are removed instantaneously at that stage.
-        let lead = ((TB_BYTES + 1) * BYTE_WORK + rate - 1) / rate;
+        // Keep the reserved drain time across an SPS update. Reclaiming
+        // it on a faster picture could leave no transmission window if
+        // the next picture returns to the previous level.
+        // Interleaving can put multiple audio PESs between video pictures.
+        // Budget half the maximum PCR interval plus an audio TB drain.
+        // When another PID has started the clock, cap this reservation at
+        // half the remaining time. If audio starts later, add at most half
+        // the next picture's interval to the previously reserved lead.
+        let interleave = match self.anchor {
+            _ if !mixed => AUDIO_DRAIN + 1,
+            ClockAnchor::Initial => AUDIO_DRAIN + PCR_MAX_INTERVAL / 2,
+            ClockAnchor::Audio { clock, .. } | ClockAnchor::External { clock, .. } => {
+                let left = (decode - i128::from(clock.ticks_27mhz()))
+                    .rem_euclid(i128::from(PCR_TICKS_27MHZ_MOD));
+                (left / 2).min(AUDIO_DRAIN + PCR_MAX_INTERVAL / 2)
+            }
+            ClockAnchor::Video { ticks, .. } => {
+                (AUDIO_DRAIN + self.interval / 2).min((decode - ticks + prior_lead) / 2)
+            }
+        };
+        let lead = prior_lead
+            .max(interleave)
+            .max(((TB_BYTES + 1) * BYTE_WORK + rate - 1) / rate);
         let end = decode - lead;
         // When one intermediate PCR is due, carry it on the first base
         // payload. A separate clock-only packet can overflow a low-rate TB.
@@ -734,17 +1130,25 @@ impl VvcClock {
         let inline = boundary || (index == 0 && split);
         let af = super::first_adaptation(random_access, inline.then_some(pcr(0)));
         let overhead = af.map(|a| a.total_len()).transpose()?.unwrap_or(0);
-        let packets = (payload_len + header.encoded_len() + overhead).div_ceil(TS_MAX_PAYLOAD_LEN);
-        let mut batch = ClockBatch {
-            base,
-            base_cc,
-            opening: None,
-            markers: smallvec::SmallVec::new(),
-            next: 0,
-        };
-        let remaining = packets - usize::from(inline);
+        let pes_space = payload_len + header.encoded_len() + overhead;
+        let packets = pes_space.div_ceil(TS_MAX_PAYLOAD_LEN);
+        let mut batch = ClockBatch::new(base, base_cc);
         let step = (TS_PACKET_LEN as i128 * BYTE_WORK + rate - 1) / rate;
-        let (start, count) = if let Some(last) = previous {
+        // Prefer existing stuffing when a separate closing PCR would
+        // exceed the drain window. In a split interval with audio, leave
+        // room for one more PCR to close a pending burst between pictures.
+        let clock_packets = 1 + usize::from(mixed && split);
+        let closing = index == 0
+            && packets > usize::from(inline)
+            && previous.is_some_and(|last| (packets + clock_packets) as i128 * step > end - last)
+            && packets * TS_MAX_PAYLOAD_LEN - pes_space
+                >= AdaptationField {
+                    pcr: Some(pcr(0)),
+                    ..Default::default()
+                }
+                .total_len()?;
+        let remaining = packets - usize::from(inline) - usize::from(closing);
+        let (start, count, pace) = if let Some(last) = previous {
             if end <= last {
                 return Err(unsupported(pid, "VVC PCR would not advance"));
             }
@@ -753,28 +1157,46 @@ impl VvcClock {
                 // Weight each side by the packets entering the base TB.
                 // Audio/PSI affect the wire rate but do not consume its
                 // drain budget. The bridge checks their actual positions.
-                start += (end - last) / (1 + packets) as i128;
+                start += (end - last) / (1 + packets - usize::from(closing)) as i128;
                 if split {
                     // Keep both intervals in budget even for a large IDR.
                     start = start.max(end - self.interval);
                 }
+                if self.audio.is_some() {
+                    start = start.min(last + self.clock_limit(other + 1));
+                }
                 self.bridge(&mut batch, last, start, other)?;
                 other = 0;
+            } else if self.audio.is_some() {
+                let count = (end - start + self.interval - 1) / self.interval;
+                let first_packets = 1 + other + (remaining as i128 / count) as usize;
+                if (end - start) / count > self.clock_limit(first_packets) {
+                    start = last + self.clock_limit(1 + other).min((end - last) / 2);
+                    self.bridge(&mut batch, last, start, other)?;
+                    batch.markers.push((0, pcr(start), Placement::ClockOnly));
+                    other = 0;
+                }
             }
-            (start, (end - start + self.interval - 1) / self.interval)
+            (
+                start,
+                (end - start + self.interval - 1) / self.interval,
+                None,
+            )
         } else {
-            self.first_window(end, remaining, step)?
+            self.first_window(&mut batch, end, remaining, step)?
         };
         if count < 1 || count + batch.markers.len() as i128 > MAX_CLOCK_PACKETS as i128 {
             return Err(unsupported(pid, "VVC PCR packet budget exceeded"));
         }
         self.check_capacity(index, payload_len, start, decode)?;
-        batch.opening = inline.then_some(pcr(start));
+        if inline {
+            batch.markers.push((0, pcr(start), Placement::Payload));
+        }
         let mut from = start;
         let mut written = 0;
         for n in 1..=count {
             let until = (remaining as i128 * n / count) as usize;
-            let to = if previous.is_none() {
+            let to = if let Some(step) = pace {
                 start + (until as i128 + n) * step
             } else {
                 start + (end - start) * n / count
@@ -787,24 +1209,24 @@ impl VvcClock {
             };
             self.check_interval(index, &span)?;
             if n == count {
-                // At EOF extrapolate the final PCR packet's stuffing.
-                // Otherwise the next measured interval charges it once.
-                let tail = TS_PACKET_LEN - 1 - PCR_OFFSET;
-                self.pids[0].transport.clone().feed(
-                    base,
-                    self.pids[0].limits.bit_rate(),
-                    span.arrival(span.bytes() + 1),
-                    span.arrival(span.bytes() + tail),
-                    tail,
-                )?;
+                self.tail_deadline = closing.then_some(decode);
+                self.check_clock_tail(to)?;
             }
-            batch.markers.push((until + usize::from(inline), pcr(to)));
+            let placement = if closing && n == count {
+                Placement::Payload
+            } else {
+                Placement::ClockOnly
+            };
+            batch
+                .markers
+                .push((until + usize::from(inline), pcr(to), placement));
             written = until;
             from = to;
             other = 0;
         }
         self.anchor = ClockAnchor::Video {
             ticks: end,
+            lead,
             other: 0,
             segment_start: false,
         };
@@ -813,7 +1235,13 @@ impl VvcClock {
 
     // Seed the first interval at or below the slowest Rx, adding the
     // clock-only packets themselves to the byte budget.
-    fn first_window(&mut self, end: i128, remaining: usize, step: i128) -> Result<(i128, i128)> {
+    fn first_window(
+        &mut self,
+        batch: &mut ClockBatch,
+        end: i128,
+        remaining: usize,
+        mut step: i128,
+    ) -> Result<(i128, i128, Option<i128>)> {
         let base = self.pids[0].pid;
         let per_interval = self.interval / step;
         let count = if remaining == 0 {
@@ -826,22 +1254,56 @@ impl VvcClock {
         } else {
             (remaining as i128 + per_interval - 2) / (per_interval - 1)
         };
-        let start = end - (remaining as i128 + count) * step;
-        let first = if let ClockAnchor::External { ns, clock } = self.anchor {
+        let slots = remaining as i128 + count;
+        let mut start = end - slots * step;
+        let first = if let ClockAnchor::External { ns, clock }
+        | ClockAnchor::Audio { ns, clock, .. } = self.anchor
+        {
             let now = self.last_dts.expect("advanced video DTS").0;
-            let gap = (start - i128::from(clock.ticks_27mhz()))
-                .rem_euclid(i128::from(PCR_TICKS_27MHZ_MOD));
-            if now <= ns
-                || i128::from(now - ns) * SECOND / 1_000_000_000 > STD_MAX_DELAY + self.interval
-                || !(1..=self.interval).contains(&gap)
+            let available =
+                (end - i128::from(clock.ticks_27mhz())).rem_euclid(i128::from(PCR_TICKS_27MHZ_MOD));
+            if (!self.audio_anchor() && now <= ns)
+                || i128::from(now.abs_diff(ns)) * SECOND / 1_000_000_000
+                    > STD_MAX_DELAY + self.interval
+                || !(1..=STD_MAX_DELAY + self.interval).contains(&available)
             {
                 return Err(unsupported(
                     base,
                     "VVC delivery cannot continue the existing program clock",
                 ));
             }
-            // Account for the entire prefix even if the preceding
-            // clock's interval leaves no time to drain any of it.
+            // Shorten a cold-start window only against the time actually
+            // available. The same per-PID TB checks still apply.
+            let previous = end - available;
+            // Make room for the already committed audio tail. At this
+            // slope even treating intervening PSI as audio cannot fill TB.
+            let prefix = match self.anchor {
+                ClockAnchor::Audio { packets, .. } => {
+                    packets as i128 * TS_PACKET_LEN as i128 * AUDIO_BYTE
+                }
+                _ => 1,
+            };
+            if start < previous + prefix {
+                step = (available - prefix) / slots;
+                if step <= 0 {
+                    return Err(unsupported(base, "VVC PCR would not advance"));
+                }
+                start = end - slots * step;
+            }
+            let intervals = (start - previous + self.interval - 1) / self.interval;
+            if intervals > MAX_CLOCK_PACKETS as i128 || (start - previous) / intervals < prefix {
+                return Err(unsupported(base, "VVC segment PCR packet budget exceeded"));
+            }
+            if intervals > 1 {
+                let to = previous + (start - previous) / intervals;
+                let stream = &mut Arc::make_mut(&mut self.pids)[0];
+                stream
+                    .transport
+                    .feed(base, stream.limits.bit_rate(), to, to, PCR_OFFSET + 1)?;
+                batch.markers.push((0, pcr(to), Placement::ClockOnly));
+                self.bridge(batch, to, start, 0)?;
+                return Ok((start, count, Some(step)));
+            }
             start
         } else {
             start - (PCR_OFFSET as i128 * step + TS_PACKET_LEN as i128 - 1) / TS_PACKET_LEN as i128
@@ -850,16 +1312,32 @@ impl VvcClock {
         stream
             .transport
             .feed(base, stream.limits.bit_rate(), first, start, PCR_OFFSET + 1)?;
-        Ok((start, count))
+        Ok((start, count, Some(step)))
     }
 
     fn bridge(
         &mut self,
         batch: &mut ClockBatch,
-        last: i128,
+        mut last: i128,
         start: i128,
         mut other: usize,
     ) -> Result<()> {
+        let limit = self.clock_limit(1 + other);
+        if start - last > limit && limit < self.interval {
+            let to = last + limit;
+            self.check_interval(
+                0,
+                &Interval {
+                    start: last,
+                    end: to,
+                    other_packets: other,
+                    pes_packets: 0,
+                },
+            )?;
+            batch.markers.push((0, pcr(to), Placement::ClockOnly));
+            last = to;
+            other = 0;
+        }
         let count = (start - last + self.interval - 1) / self.interval;
         if count < 1 || count > MAX_CLOCK_PACKETS as i128 {
             return Err(unsupported(
@@ -880,7 +1358,7 @@ impl VvcClock {
                 },
             )?;
             if n < count {
-                batch.markers.push((0, pcr(to)));
+                batch.markers.push((0, pcr(to), Placement::ClockOnly));
             }
             from = to;
             other = 0;
