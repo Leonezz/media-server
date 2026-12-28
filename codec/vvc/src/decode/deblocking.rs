@@ -7,184 +7,118 @@
 use super::DecodeError;
 use crate::{VvcAccessUnit, access::VvcSliceHeader};
 
-type Offsets = [Option<i32>; 6];
+pub(super) type Offsets = [i32; 6];
 
-fn offsets<T>(au: &VvcAccessUnit<T>, slice: &VvcSliceHeader) -> Option<Offsets> {
+/// None denotes a disabled filter. Only a signalled override takes
+/// precedence. The missing disabled bit on that path infers false.
+fn effective<T>(au: &VvcAccessUnit<T>, slice: &VvcSliceHeader) -> Option<Offsets> {
     let ph = au.picture_header();
-    if ph.ph_deblocking_params_present_flag == Some(true) {
-        if ph.ph_deblocking_filter_disabled_flag == Some(true)
-            || (ph.ph_deblocking_filter_disabled_flag == Some(false)
-                && ph.ph_luma_beta_offset_div2 == Some(0)
-                && ph.ph_luma_tc_offset_div2 == Some(0))
-        {
-            return None;
-        }
-        return Some([
-            ph.ph_luma_beta_offset_div2,
-            ph.ph_luma_tc_offset_div2,
-            ph.ph_cb_beta_offset_div2,
-            ph.ph_cb_tc_offset_div2,
-            ph.ph_cr_beta_offset_div2,
-            ph.ph_cr_tc_offset_div2,
-        ]);
-    }
+    let pps = au.config().picture();
     let sh = &slice.controls;
-    (sh.sh_deblocking_params_present_flag == Some(true)).then_some([
-        sh.sh_luma_beta_offset_div2,
-        sh.sh_luma_tc_offset_div2,
-        sh.sh_cb_beta_offset_div2,
-        sh.sh_cb_tc_offset_div2,
-        sh.sh_cr_beta_offset_div2,
-        sh.sh_cr_tc_offset_div2,
+    let (disabled, [y_b, y_t, cb_b, cb_t, cr_b, cr_t]) =
+        if sh.sh_deblocking_params_present_flag == Some(true) {
+            (
+                sh.sh_deblocking_filter_disabled_flag,
+                [
+                    sh.sh_luma_beta_offset_div2,
+                    sh.sh_luma_tc_offset_div2,
+                    sh.sh_cb_beta_offset_div2,
+                    sh.sh_cb_tc_offset_div2,
+                    sh.sh_cr_beta_offset_div2,
+                    sh.sh_cr_tc_offset_div2,
+                ],
+            )
+        } else if ph.ph_deblocking_params_present_flag == Some(true) {
+            (
+                ph.ph_deblocking_filter_disabled_flag,
+                [
+                    ph.ph_luma_beta_offset_div2,
+                    ph.ph_luma_tc_offset_div2,
+                    ph.ph_cb_beta_offset_div2,
+                    ph.ph_cb_tc_offset_div2,
+                    ph.ph_cr_beta_offset_div2,
+                    ph.ph_cr_tc_offset_div2,
+                ],
+            )
+        } else {
+            (
+                pps.pps_deblocking_filter_disabled_flag,
+                [
+                    pps.pps_luma_beta_offset_div2,
+                    pps.pps_luma_tc_offset_div2,
+                    pps.pps_cb_beta_offset_div2,
+                    pps.pps_cb_tc_offset_div2,
+                    pps.pps_cr_beta_offset_div2,
+                    pps.pps_cr_tc_offset_div2,
+                ],
+            )
+        };
+    let (beta, tc) = (y_b.unwrap_or(0), y_t.unwrap_or(0));
+    (disabled != Some(true)).then_some([
+        beta,
+        tc,
+        cb_b.unwrap_or(beta),
+        cb_t.unwrap_or(tc),
+        cr_b.unwrap_or(beta),
+        cr_t.unwrap_or(tc),
     ])
 }
 
-pub(super) fn check<T>(au: &VvcAccessUnit<T>) -> Result<(), DecodeError> {
-    if au.config().picture().dbf_suffix_bits.is_some()
-        && au
-            .slices()
-            .windows(2)
-            .any(|pair| offsets(au, &pair[0]) != offsets(au, &pair[1]))
-    {
-        return Err(DecodeError::Unsupported("per-slice deblocking overrides"));
-    }
-    Ok(())
+pub(super) fn enabled<T>(au: &VvcAccessUnit<T>, slice: &VvcSliceHeader) -> bool {
+    effective(au, slice).is_some()
 }
 
 #[cfg(feature = "decode")]
-pub(super) use view::{encode, rbsp};
-
-#[cfg(feature = "decode")]
-mod view {
-    use std::borrow::Cow;
-
-    use bytes::{Bytes, BytesMut};
-    use wire_codec::{
-        BitRead, BitWrite, MsbBitWriter, RbspBitCursor, RbspByteCursor, WireEncode,
-        ebsp::{escape_rbsp_to_ebsp_into, unescape_ebsp_to_rbsp},
-        inspect::{OwnedRbspBitReader, TracedBitSource},
+pub(super) fn replacement<T>(
+    au: &VvcAccessUnit<T>,
+    current: Option<&VvcSliceHeader>,
+) -> Option<Offsets> {
+    let pps = au.config().picture();
+    pps.dbf_suffix_bits?;
+    // A skipped RASL never runs the filter pass, but StreamDecoder
+    // still parses its headers. Enable the temporary PPS whenever any
+    // slice overrides it. Each SH consumes its own coded offset widths.
+    let values = match current {
+        Some(slice) => effective(au, slice)?,
+        None => au.slices().iter().find_map(|s| effective(au, s))?,
     };
+    let inferred_chroma = au.picture_header().dbf_suffix_bits.is_some() && values[..2] != [0, 0];
+    (pps.pps_deblocking_filter_disabled_flag == Some(true) || inferred_chroma).then_some(values)
+}
 
-    use super::{VvcAccessUnit, offsets};
-    use crate::{VvcCodecError, VvcCodecResult, VvcNalUnit, VvcNaluType};
+// CtuWalker::continue_slice uses a single picture-wide filter pass.
+// All slices share the PPS and PH. Values routed through either one
+// are already common, so only compare the effective SH overrides.
+// LMCS can genuinely vary per slice and is deliberately excluded.
+fn same_filters(a: &VvcSliceHeader, b: &VvcSliceHeader) -> bool {
+    let (x, y) = (&a.controls, &b.controls);
+    x.sh_sao_luma_used_flag == y.sh_sao_luma_used_flag
+        && x.sh_sao_chroma_used_flag == y.sh_sao_chroma_used_flag
+        && a.sh_alf_enabled_flag == b.sh_alf_enabled_flag
+        && a.sh_alf_aps_id_luma == b.sh_alf_aps_id_luma
+        && a.sh_alf_cb_enabled_flag == b.sh_alf_cb_enabled_flag
+        && a.sh_alf_cr_enabled_flag == b.sh_alf_cr_enabled_flag
+        && a.sh_alf_aps_id_chroma == b.sh_alf_aps_id_chroma
+        && a.sh_alf_cc_cb_aps_id == b.sh_alf_cc_cb_aps_id
+        && a.sh_alf_cc_cr_aps_id == b.sh_alf_cc_cr_aps_id
+        && a.sh_explicit_scaling_list_used_flag == b.sh_explicit_scaling_list_used_flag
+        && x.sh_cb_qp_offset.unwrap_or(0) == y.sh_cb_qp_offset.unwrap_or(0)
+        && x.sh_cr_qp_offset.unwrap_or(0) == y.sh_cr_qp_offset.unwrap_or(0)
+}
 
-    pub(in crate::decode) fn encode<T>(
-        au: &VvcAccessUnit<T>,
-        nal: &VvcNalUnit,
-        slice: usize,
-    ) -> VvcCodecResult<Bytes> {
-        let Some((header, data)) = rewrite(au, nal, slice)? else {
-            return nal.encode_to_bytes();
-        };
-        let mut out = BytesMut::with_capacity(nal.encoded_len());
-        out.extend_from_slice(&nal.header().to_bytes()?);
-        escape_rbsp_to_ebsp_into(&header, &mut out);
-        out.extend_from_slice(data);
-        Ok(out.freeze())
+pub(super) fn check<T>(au: &VvcAccessUnit<T>) -> Result<(), DecodeError> {
+    if au.slices().len() < 2 {
+        return Ok(());
     }
-
-    pub(in crate::decode) fn rbsp<'a, T>(
-        au: &VvcAccessUnit<T>,
-        nal: &'a VvcNalUnit,
-        slice: usize,
-    ) -> VvcCodecResult<Cow<'a, [u8]>> {
-        let Some((mut header, data)) = rewrite(au, nal, slice)? else {
-            return Ok(unescape_ebsp_to_rbsp(nal.payload()));
-        };
-        header.extend_from_slice(&unescape_ebsp_to_rbsp(data));
-        Ok(Cow::Owned(header))
-    }
-
-    // Move the common override into the PPS injected for this picture.
-    // The backend then inherits the exact signalled offsets, including
-    // inferred chroma values. No original NAL or Wire position is changed.
-    fn rewrite<'a, T>(
-        au: &VvcAccessUnit<T>,
-        nal: &'a VvcNalUnit,
-        index: usize,
-    ) -> VvcCodecResult<Option<(Vec<u8>, &'a [u8])>> {
-        let pps = au.config().picture();
-        let Some(pps_suffix) = pps.dbf_suffix_bits else {
-            return Ok(None);
-        };
-        let ty = nal.header().nal_unit_type;
-        let (suffix, data_bits) = match ty {
-            VvcNaluType::PpsNut => (Some(pps_suffix), 0),
-            VvcNaluType::PhNut => (au.picture_header().dbf_suffix_bits, 0),
-            _ if ty.is_vcl() => {
-                let slice = au.slices().get(index).ok_or_else(inconsistent)?;
-                (slice.controls.dbf_suffix_bits, slice.unparsed_rbsp_bits)
-            }
-            _ => return Ok(None),
-        };
-        let (Some(suffix), Some(values)) = (suffix, offsets(au, &au.slices()[0])) else {
-            return Ok(None);
-        };
-        let disabled = pps.pps_deblocking_filter_disabled_flag == Some(true);
-        let mut source = OwnedRbspBitReader::new(nal.payload().as_ref());
-        let total = source.remaining_rbsp_bits()?;
-        let head = total.checked_sub(data_bits).ok_or_else(inconsistent)?;
-        let info = u32::from(ty == VvcNaluType::PpsNut && pps.pps_dbf_info_in_ph_flag.is_some());
-        let prefix = total
-            .checked_sub(suffix.get() + 1 + info)
-            .ok_or_else(inconsistent)?;
-        let mut out = MsbBitWriter::new();
-        source.with_rbsp_bytes((head / 8) as usize, |source| -> VvcCodecResult<()> {
-            copy(source, &mut out, prefix)?;
-            if source.read_bit()? != (ty != VvcNaluType::PpsNut || disabled) {
-                return Err(inconsistent());
-            }
-            out.write_bit(false);
-            if ty == VvcNaluType::PpsNut {
-                copy(source, &mut out, info)?;
-                if !disabled {
-                    skip_offsets(
-                        source,
-                        [pps.pps_luma_beta_offset_div2, pps.pps_luma_tc_offset_div2],
-                    )?;
-                }
-                for value in values.into_iter().flatten() {
-                    out.write_se(value.into())?;
-                }
-            } else {
-                // Only an enabled PPS carries an explicit PH disabled bit.
-                source.skip_bits(u32::from(!disabled))?;
-                skip_offsets(source, values)?;
-            }
-            let tail = source.rbsp_data_bits()?.ok_or_else(inconsistent)?;
-            copy(source, &mut out, tail)?;
-            source.skip_bits(source.remaining_rbsp_bits()?)?;
-            out.write_rbsp_trailing_bits();
-            Ok(())
-        })?;
-        // Both alignment markers end in a nonzero byte. No escape crosses
-        // this boundary, so all entry offsets still address the very same
-        // original EBSP subsets, including terminal cabac_zero_word escapes.
-        let data = &nal.payload()[source.wire_pos(0).byte as usize..];
-        Ok(Some((out.into_vec(), data)))
-    }
-
-    fn inconsistent() -> VvcCodecError {
-        VvcCodecError::picture("inconsistent deblocking header boundary")
-    }
-
-    fn skip_offsets<const N: usize>(
-        source: &mut impl BitRead,
-        values: [Option<i32>; N],
-    ) -> VvcCodecResult<()> {
-        let mut coded = MsbBitWriter::new();
-        for value in values.into_iter().flatten() {
-            coded.write_se(value.into())?;
+    let first = &au.slices()[0];
+    let common = effective(au, first);
+    for slice in &au.slices()[1..] {
+        if common != effective(au, slice) {
+            return Err(DecodeError::Unsupported("per-slice deblocking overrides"));
         }
-        Ok(source.skip_bits(coded.bits_written() as u32)?)
-    }
-
-    fn copy(b: &mut impl BitRead, out: &mut MsbBitWriter, mut n: u32) -> VvcCodecResult<()> {
-        while n != 0 {
-            let width = n.min(u64::BITS);
-            out.write_bits(width, b.read_bits(width)?)?;
-            n -= width;
+        if !same_filters(first, slice) {
+            return Err(DecodeError::Unsupported("per-slice loop-filter parameters"));
         }
-        Ok(())
     }
+    Ok(())
 }

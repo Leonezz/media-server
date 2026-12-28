@@ -20,6 +20,8 @@ mod deblocking;
 mod refresh;
 #[path = "support/rpr.rs"]
 mod rpr;
+#[path = "decode/slices.rs"]
+mod slices;
 
 const VTM: &[u8] = include_bytes!("../../../analyzer/inputs/tests/vtm.vvc");
 // Generated with VVenC 1.14.0, --preset faster -t 1 --qp 28 -r 30,

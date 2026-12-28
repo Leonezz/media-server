@@ -18,7 +18,7 @@ const WPP: &[u8] = include_bytes!("../vtm-dbf-wpp.vvc");
 // now signals only the two luma offsets with the PPS filter enabled.
 const LUMA: &[u8] = include_bytes!("../vtm-dbf-luma.vvc");
 
-fn verify(bytes: &[u8], dph: bool, expected: &str) {
+pub(super) fn verify(bytes: &[u8], dph: bool, expected: &str) {
     let units = assemble(bytes);
     assert_eq!(units.len(), 3);
     let mut order = VvcOutputOrder::default();

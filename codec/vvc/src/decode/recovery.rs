@@ -25,7 +25,7 @@ use wire_codec::ebsp::unescape_ebsp_to_rbsp;
 
 use super::{
     DecodeError, Picture, Reconstruction, Rect, ReferenceShift, Sampling, backend, blocks::Capture,
-    deblocking, rpr::Sampler,
+    headers, rpr::Sampler,
 };
 use crate::{
     VvcAccessUnit, VvcChromaFormat, VvcConfig, VvcNaluType,
@@ -134,7 +134,7 @@ impl Recovery {
         let config = au.config();
         let surface = Surface::new(config);
         let sps = parse_sps(&unescape_ebsp_to_rbsp(config.sps().payload())).map_err(backend)?;
-        let pps = parse_pps(&deblocking::rbsp(au, config.pps(), 0)?).map_err(backend)?;
+        let pps = parse_pps(&headers::rbsp(au, config.pps(), 0)?).map_err(backend)?;
         if (surface.width, surface.height)
             != (
                 pps.pps_pic_width_in_luma_samples,
@@ -151,7 +151,7 @@ impl Recovery {
         {
             return Err(DecodeError::InconsistentPicture);
         }
-        let (ph, slices) = headers(au, &sps, &pps, &scan)?;
+        let (ph, slices) = parse_headers(au, &sps, &pps, &scan)?;
         let aps = config
             .aps()
             .iter()
@@ -398,7 +398,7 @@ impl Surface {
 // Translate only the committed NALs to the backend's CTU input types.
 // Cross-check its CABAC boundary and active counts against the assembled
 // slices. Reference selection and complete POC remain codec decisions.
-fn headers<T>(
+fn parse_headers<T>(
     au: &VvcAccessUnit<T>,
     sps: &SeqParameterSet,
     pps: &PicParameterSet,
@@ -410,7 +410,7 @@ fn headers<T>(
         let ty = nal.header().nal_unit_type;
         if ty == VvcNaluType::PhNut {
             ph = Some(
-                parse_picture_header_stateful(&deblocking::rbsp(au, nal, 0)?, sps, pps)
+                parse_picture_header_stateful(&headers::rbsp(au, nal, 0)?, sps, pps)
                     .map_err(backend)?,
             );
         } else if ty.is_vcl() {
@@ -437,7 +437,7 @@ fn headers<T>(
                 }
             }
             let mut sh = parse_slice_header_stateful_with_scan(
-                &deblocking::rbsp(au, nal, slices.len())?,
+                &headers::rbsp(au, nal, slices.len())?,
                 sps,
                 pps,
                 &state,
@@ -451,6 +451,7 @@ fn headers<T>(
                 VvcSliceType::B => SliceType::B,
             };
             if sh.sh_slice_type != kind
+                || sh.pic_level_slice_idx != slice.picture_address()
                 || sh.sh_entry_point_offsets.iter().copied().ne(slice
                     .controls
                     .sh_entry_point_offset_minus1

@@ -20,6 +20,8 @@ mod deblocking;
 #[cfg(feature = "decode")]
 mod hash;
 #[cfg(feature = "decode")]
+mod headers;
+#[cfg(feature = "decode")]
 mod recovery;
 #[cfg(feature = "decode")]
 mod rpr;
@@ -253,11 +255,6 @@ fn may_need_chroma_proof<T>(au: &VvcAccessUnit<T>) -> bool {
     if min_cb > max_ts * sx.min(sy) {
         return false;
     }
-    let ph = au.picture_header();
-    let pps_disabled = config.picture().pps_deblocking_filter_disabled_flag == Some(true);
-    let ph_disabled = ph
-        .ph_deblocking_filter_disabled_flag
-        .unwrap_or(pps_disabled && ph.ph_deblocking_params_present_flag != Some(true));
     // Even a disabled slice can supply the P side of a boundary
     // filtered by another slice. Check these two conditions separately.
     let single_tree = sps.sps_qtbtt_dual_tree_intra_flag != Some(true)
@@ -266,13 +263,10 @@ fn may_need_chroma_proof<T>(au: &VvcAccessUnit<T>) -> bool {
             .iter()
             .any(|s| s.slice_type() != crate::access::VvcSliceType::I);
     single_tree
-        && au.slices().iter().any(|s| {
-            let sh = &s.controls;
-            !sh.sh_deblocking_filter_disabled_flag.unwrap_or(
-                ph_disabled
-                    && !(pps_disabled && sh.sh_deblocking_params_present_flag == Some(true)),
-            )
-        })
+        && au
+            .slices()
+            .iter()
+            .any(|slice| deblocking::enabled(au, slice))
 }
 
 // The explicit inter MTS flag allows mts_idx, but only the decoded
@@ -321,7 +315,6 @@ impl DecodePath {
         batch: &VvcOutputBatch<T>,
         observe: bool,
     ) -> Result<DecodePlan, DecodeError> {
-        deblocking::check(au)?;
         let entries = || {
             batch
                 .references
@@ -363,6 +356,7 @@ impl DecodePath {
         let mut sampling = Sampling::Uniform(Vec::new());
         let mut native = false;
         if !batch.skipped_rasl {
+            deblocking::check(au)?;
             // StreamDecoder does not return a motion field. For a Walker
             // the decoded motion and pre-filter planes can still prove
             // that no affected edge exists, even with no DPH.
@@ -813,7 +807,7 @@ impl Decoder {
         };
         let mut slice = 0;
         for nal in sets.chain(remaining) {
-            let data = deblocking::encode(au, nal, slice)?;
+            let data = headers::encode(au, nal, slice)?;
             slice += usize::from(nal.header().nal_unit_type.is_vcl());
             decoder.push_nal(&data, &mut receive).map_err(backend)?;
         }
