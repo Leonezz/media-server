@@ -8,7 +8,7 @@ use analyzer_playback::{
     DecodedVideoFrame, FrameError,
     dependencies::{
         Link, MAX_PROBES, Point, ReadRole, SampleRead,
-        native::{Operation, Positions, Request, Sample, Samples},
+        native::{Contribution, Operation, Positions, Request, Sample, Samples, Sources},
     },
     model::BlockRect,
     reconstruction::Component,
@@ -234,13 +234,15 @@ fn av2_samples(
                 value,
                 bit_depth,
                 layout,
-                reference,
-                operation: Operation::Av2InactiveCopy {
-                    ref_idx: copy.ref_idx,
-                    slot: copy.slot,
-                    source_unit: copy.source,
-                },
-                reads: vec![SampleRead::new(coded, input, ReadRole::IntegerSample)],
+                sources: Sources::Single(Contribution {
+                    reference,
+                    operation: Operation::Av2InactiveCopy {
+                        ref_idx: copy.ref_idx,
+                        slot: copy.slot,
+                        source_unit: copy.source,
+                    },
+                    reads: vec![SampleRead::new(coded, input, ReadRole::IntegerSample)],
+                }),
             })
         })
         .collect())

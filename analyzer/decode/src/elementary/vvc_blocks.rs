@@ -55,6 +55,11 @@ pub(super) struct Observation {
     slices: Box<[SliceReferences]>,
 }
 
+pub(super) struct Prediction {
+    pub unit: analyzer_core::SubUnitId,
+    pub inputs: [Option<(vvc::UniPrediction, FrameId)>; 2],
+}
+
 fn area(r: vvc::Rect) -> BlockRect {
     BlockRect {
         x: r.x,
@@ -66,17 +71,26 @@ fn area(r: vvc::Rect) -> BlockRect {
 
 impl Observation {
     /// Bind to the same slice list and POC checked while capturing this CU.
-    pub(super) fn uni_at(
+    pub(super) fn prediction_at(
         &self,
         plane: vvc::UniPlane,
         (x, y): (u32, u32),
-    ) -> Option<(vvc::UniPrediction, analyzer_core::SubUnitId, FrameId)> {
-        let prediction = self.map.uni_at(plane, x, y)?;
-        let slice = self.slices.get(prediction.slice_index)?;
-        let reference = slice
-            .source(prediction.list, usize::from(prediction.motion.ref_idx))?
-            .frame_id()?;
-        Some((prediction, slice.sub_unit_id, reference))
+    ) -> Option<Prediction> {
+        let lists = self.map.prediction_at(plane, x, y)?;
+        let slice = self
+            .slices
+            .get(lists.iter().flatten().next()?.slice_index)?;
+        let mut inputs = [None; 2];
+        for prediction in lists.into_iter().flatten() {
+            let reference = slice
+                .source(prediction.list, usize::from(prediction.motion.ref_idx))?
+                .frame_id()?;
+            inputs[prediction.list] = Some((prediction, reference));
+        }
+        Some(Prediction {
+            unit: slice.sub_unit_id,
+            inputs,
+        })
     }
 
     fn bind(

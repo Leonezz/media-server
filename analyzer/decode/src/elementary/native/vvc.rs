@@ -7,12 +7,14 @@ use analyzer_playback::{
     DecodeState, PlaneLayout,
     dependencies::{
         Link, Point, ReadRole, SampleRead,
-        native::{Operation, Request, Sample, Samples, VvcPrediction, VvcWeight},
+        native::{
+            Contribution, Operation, Request, Sample, Samples, Sources, VvcPrediction, VvcWeight,
+        },
     },
     model::PictureGeometry,
     reconstruction::Component,
 };
-use codec_vvc::decode::{UniMode, UniPlane, UniPrediction};
+use codec_vvc::decode::{FilteredSample, UniMode, UniPlane, UniPrediction};
 
 use super::{Picture, PictureTarget, Selection, failed, target, verify};
 use crate::elementary::vvc_blocks::Observation;
@@ -84,18 +86,31 @@ pub(super) fn samples(
         .and_then(|b| b.native::<Observation>())
         .ok_or(Link::Unverified)?;
     let points = current.points(request)?;
-    let mut result = vec![Err(Link::Unverified); points.len()];
+    // Each request contributes at most two lists, with at most one 8x8
+    // kernel per list. Keep the reads, never the source frame, between batches.
     let mut groups = BTreeMap::new();
-    for (index, &at) in points.iter().enumerate() {
-        if current.at(component, at).is_none() {
-            result[index] = Err(Link::OutsideCrop);
-        } else if let Some((prediction, unit, record)) = map.uni_at(plane, at) {
-            groups
-                .entry(record)
-                .or_insert_with(Vec::new)
-                .push((index, prediction, unit));
-        }
-    }
+    let mut probes = points
+        .iter()
+        .enumerate()
+        .map(|(index, &at)| {
+            let value = current.at(component, at).ok_or(Link::OutsideCrop)?;
+            let plan = map.prediction_at(plane, at).ok_or(Link::Unverified)?;
+            let legs = plan.inputs.map(|input| {
+                input.map(|(prediction, record)| {
+                    groups
+                        .entry(record)
+                        .or_insert_with(Vec::new)
+                        .push((index, prediction));
+                    Err(Link::Unverified)
+                })
+            });
+            Ok(Probe {
+                unit: plan.unit,
+                value,
+                legs,
+            })
+        })
+        .collect::<Vec<_>>();
     for (record, group) in groups {
         if stop() {
             return Err(Link::DecodeFailed);
@@ -111,37 +126,68 @@ pub(super) fn samples(
             }
             Ok((id, frame))
         });
-        for (index, prediction, unit) in group {
-            result[index] = match &source {
-                Ok((id, source)) => sample(
-                    &current,
-                    component,
-                    points[index],
-                    prediction,
-                    unit,
-                    *id,
-                    source,
-                ),
+        for (index, prediction) in group {
+            let probe = probes[index].as_mut().map_err(|reason| *reason)?;
+            probe.legs[prediction.list] = Some(match &source {
+                Ok((id, source)) if prediction.bit_depth == current.frame.source_bit_depth() => {
+                    read_leg(component, prediction, *id, source)
+                }
+                Ok(_) => Err(Link::InputMismatch),
                 Err(reason) => Err(*reason),
-            };
+            });
         }
     }
-    Ok(result)
+    Ok(probes
+        .into_iter()
+        .zip(points.iter().copied())
+        .map(|(probe, coded)| probe?.finish(&current, coded))
+        .collect())
 }
 
-fn sample(
-    current: &Picture,
-    component: Component,
-    coded: Point,
-    prediction: UniPrediction,
+enum Leg {
+    Single(Contribution, u16),
+    Average(Contribution, FilteredSample),
+}
+
+struct Probe {
     unit: SubUnitId,
+    value: u16,
+    legs: [Option<Result<Leg, Link>>; 2],
+}
+
+impl Probe {
+    fn finish(self, current: &Picture, coded: Point) -> Result<Sample, Link> {
+        let [l0, l1] = self.legs;
+        let (sources, predicted) = match (l0.transpose()?, l1.transpose()?) {
+            (Some(Leg::Single(input, value)), None) | (None, Some(Leg::Single(input, value))) => {
+                (Sources::Single(input), value)
+            }
+            (Some(Leg::Average(a, x)), Some(Leg::Average(b, y))) => (
+                Sources::Average([a, b]),
+                x.average(y).ok_or(Link::InputMismatch)?,
+            ),
+            _ => return Err(Link::InputMismatch),
+        };
+        if predicted != self.value {
+            return Err(Link::InputMismatch);
+        }
+        Ok(Sample {
+            unit: self.unit,
+            coded,
+            value: self.value,
+            bit_depth: current.frame.source_bit_depth(),
+            layout: current.frame.layout(),
+            sources,
+        })
+    }
+}
+
+fn read_leg(
+    component: Component,
+    prediction: UniPrediction,
     reference: PictureId,
     source: &Picture,
-) -> Result<Sample, Link> {
-    let value = current.at(component, coded).ok_or(Link::OutsideCrop)?;
-    if prediction.bit_depth != current.frame.source_bit_depth() {
-        return Err(Link::InputMismatch);
-    }
+) -> Result<Leg, Link> {
     let mut reads = Vec::new();
     let weight = prediction.weight().map(|w| VvcWeight {
         signalled: w.signalled,
@@ -150,29 +196,30 @@ fn sample(
         offset: w.offset,
     });
     let mut failure = Link::InputMismatch;
-    let result = prediction
-        .predict(|tap| {
-            let Some(value) = source.at(component, tap.at) else {
-                failure = Link::OutsideCrop;
-                return None;
-            };
-            let role = match tap.weights {
-                _ if weight.is_some_and(|w| w.weight == 0) => ReadRole::LoadedOnly,
-                [64, 64] => ReadRole::IntegerSample,
-                [0, _] | [_, 0] => ReadRole::LoadedOnly,
-                weights => ReadRole::Fir(weights),
-            };
-            let mut read = SampleRead::new(tap.at, value, role);
-            if (tap.at.0 as i32, tap.at.1 as i32) != tap.requested {
-                read.extended_from = Some(tap.requested);
-            }
-            reads.push(read);
-            Some(value)
-        })
-        .ok_or(failure)?;
-    if result.value != value {
-        return Err(Link::InputMismatch);
-    }
+    let read = |tap: codec_vvc::decode::UniTap| {
+        let Some(value) = source.at(component, tap.at) else {
+            failure = Link::OutsideCrop;
+            return None;
+        };
+        let role = match tap.weights {
+            _ if weight.is_some_and(|w| w.weight == 0) => ReadRole::LoadedOnly,
+            [64, 64] => ReadRole::IntegerSample,
+            [0, _] | [_, 0] => ReadRole::LoadedOnly,
+            weights => ReadRole::Fir(weights),
+        };
+        let mut read = SampleRead::new(tap.at, value, role);
+        if (tap.at.0 as i32, tap.at.1 as i32) != tap.requested {
+            read.extended_from = Some(tap.requested);
+        }
+        reads.push(read);
+        Some(value)
+    };
+    let (result, value) = if prediction.is_bidirectional() {
+        (prediction.interpolate(read).ok_or(failure)?, None)
+    } else {
+        let prediction = prediction.predict(read).ok_or(failure)?;
+        (prediction.filter, Some(prediction.value))
+    };
     let inputs = VvcPrediction {
         slice: prediction.slice_index,
         list: prediction.list,
@@ -186,7 +233,7 @@ fn sample(
         denominator: result.denominator,
         hpel_if_idx: prediction.hpel_if_idx,
         phase: result.phase,
-        interpolated: result.interpolated,
+        interpolated: result.interpolated(),
         fractional_bits: result.fractional_bits,
         weight,
     };
@@ -194,14 +241,13 @@ fn sample(
         UniMode::Skip => Operation::VvcSkip(inputs),
         UniMode::Amvp => Operation::VvcAmvpNoResidual(inputs),
     };
-    Ok(Sample {
-        unit,
-        coded,
-        value,
-        bit_depth: prediction.bit_depth,
-        layout: current.frame.layout(),
+    let input = Contribution {
         reference,
         operation,
         reads,
+    };
+    Ok(match value {
+        Some(value) => Leg::Single(input, value),
+        None => Leg::Average(input, result),
     })
 }

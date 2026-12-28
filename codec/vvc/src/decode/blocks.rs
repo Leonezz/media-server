@@ -10,7 +10,7 @@ mod edges;
 mod subblocks;
 mod uni;
 pub(super) use capture::Capture;
-pub use uni::{UniMode, UniPlane, UniPrediction, UniSample, UniTap, UniWeight};
+pub use uni::{FilteredSample, UniMode, UniPlane, UniPrediction, UniSample, UniTap, UniWeight};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, thiserror::Error)]
 pub enum BlockMapError {
@@ -469,13 +469,11 @@ mod tests {
         }
     }
 
-    #[test]
-    fn weight_slots_distinguish_aliased_lists_and_slices_with_exact_capacity() {
+    fn aliased_lists() -> crate::output::VvcSliceReferences<()> {
         use crate::{
             access::VvcReferenceScale,
             output::{VvcReferenceBinding, VvcReferenceTarget, VvcSliceReferences},
         };
-        use oxideav_h266::inter::{ExplicitWpTables, MotionField, MvField, WpRefEntry};
 
         let binding = VvcReferenceBinding {
             target: VvcReferenceTarget::ShortTerm(0),
@@ -488,10 +486,81 @@ mod tests {
                 translation: Some([0, 0]),
             }),
         };
-        let refs = VvcSliceReferences {
+        VvcSliceReferences {
             lists: [vec![binding; 2], vec![binding]],
             collocated: None,
+        }
+    }
+
+    #[test]
+    fn default_average_checks_both_selected_slots_but_ignores_other_entries() {
+        use oxideav_h266::inter::{ExplicitWpTables, MotionField, MvField, WpRefEntry};
+
+        let check =
+            |refs: &crate::output::VvcSliceReferences<()>, weights: &ExplicitWpTables, bcw_idx| {
+                let mut builder = Builder::new(16, 8, 32, CROP, usize::MAX).unwrap();
+                builder.uni_format = Some(UniFormat {
+                    depth: 10,
+                    chroma: VvcChromaFormat::Yuv420,
+                });
+                let mut field = MotionField::new(16, 8);
+                let mv = MvField {
+                    available: true,
+                    mode_inter: true,
+                    pred_flag_l0: true,
+                    pred_flag_l1: true,
+                    ref_idx_l0: 1,
+                    ref_idx_l1: 0,
+                    bcw_idx,
+                    ..Default::default()
+                };
+                field.write_block(0, 0, 8, 8, mv);
+                let cu = CodingUnit {
+                    mode: Mode::Inter,
+                    skip: true,
+                    merge: true,
+                    hpel_if_idx: Some(0),
+                    motion: InterMotion::Translational(capture::translations(mv, refs).unwrap()),
+                    ..unit(0)
+                };
+                let tools = uni::Refinements {
+                    poc: 1,
+                    dmvr: true,
+                    bdof: true,
+                    sym_mvd: false,
+                };
+                let eligible = builder
+                    .eligible_planes(&cu, refs, Some(weights), true, &field, tools)
+                    .unwrap();
+                assert!(builder.index.weights.is_empty());
+                eligible
+            };
+        let mut refs = aliased_lists();
+        let mut weights = ExplicitWpTables {
+            l0: vec![WpRefEntry::default(); 2],
+            l1: vec![WpRefEntry::default()],
+            ..Default::default()
         };
+        weights.l0[0].luma_flag = true;
+        assert_eq!(check(&refs, &weights, 0), uni::Eligible::All);
+        assert_eq!(check(&refs, &weights, 1), uni::Eligible::None);
+        weights.l1[0].chroma_flag = true;
+        assert_eq!(check(&refs, &weights, 0), uni::Eligible::None);
+        weights.l1[0].chroma_flag = false;
+        weights.l0[1].luma_flag = true;
+        assert_eq!(check(&refs, &weights, 0), uni::Eligible::None);
+        weights.l0[1].luma_flag = false;
+        refs.lists[1][0].scale.as_mut().unwrap().constraints_active = true;
+        assert_eq!(check(&refs, &weights, 0), uni::Eligible::None);
+        refs.lists[1][0].scale.as_mut().unwrap().constraints_active = false;
+        refs.lists[1][0].source = VvcReferenceSource::Generated { poc: 0 };
+        assert_eq!(check(&refs, &weights, 0), uni::Eligible::None);
+    }
+
+    #[test]
+    fn weight_slots_distinguish_aliased_lists_and_slices_with_exact_capacity() {
+        use oxideav_h266::inter::{ExplicitWpTables, MotionField, MvField, WpRefEntry};
+        let refs = aliased_lists();
         let entry = |offset| WpRefEntry {
             luma_flag: true,
             chroma_flag: true,
@@ -554,6 +623,12 @@ mod tests {
                     Some(&weights[slice_index]),
                     true,
                     &field,
+                    uni::Refinements {
+                        poc: 1,
+                        dmvr: false,
+                        bdof: false,
+                        sym_mvd: false,
+                    },
                 )?;
                 builder.push(cu)?;
             }

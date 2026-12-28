@@ -65,17 +65,18 @@ pub fn trace_native(
         }
         let mut batches = Batches::new();
         for (node, entry) in graph.nodes.iter().enumerate().skip(first) {
-            let op = &entry.operations[0];
-            for (edge, read) in op.edges.iter().enumerate() {
-                if read.link == Link::DepthLimit {
-                    batches.push(
-                        (op.picture, op.component),
-                        InputIndex {
-                            node,
-                            operation: 0,
-                            edge,
-                        },
-                    );
+            for (operation, op) in entry.operations.iter().enumerate() {
+                for (edge, read) in op.edges.iter().enumerate() {
+                    if read.link == Link::DepthLimit {
+                        batches.push(
+                            (op.picture, op.component),
+                            InputIndex {
+                                node,
+                                operation,
+                                edge,
+                            },
+                        );
+                    }
                 }
             }
         }
@@ -84,7 +85,7 @@ pub fn trace_native(
             if stop() {
                 return Err(DependencyError::Cancelled);
             }
-            let op = &graph.nodes[batch[0].node].operations[0];
+            let op = &graph.nodes[batch[0].node].operations[batch[0].operation];
             let (picture, component) = (op.picture, op.component);
             let address = |at| RegionAddress {
                 picture,
@@ -95,7 +96,7 @@ pub fn trace_native(
             let mut points = Vec::new();
             let mut links = HashMap::new();
             for index in &batch {
-                let at = graph.nodes[index.node].operations[0].edges[index.edge]
+                let at = graph.nodes[index.node].operations[index.operation].edges[index.edge]
                     .read
                     .at;
                 links.entry(at).or_insert_with(|| {
@@ -128,7 +129,9 @@ pub fn trace_native(
                             if s.layout != graph.layout
                                 || s.bit_depth != graph.nodes[0].bit_depth
                                 || !batch.iter().any(|i| {
-                                    let r = graph.nodes[i.node].operations[0].edges[i.edge].read;
+                                    let r = graph.nodes[i.node].operations[i.operation].edges
+                                        [i.edge]
+                                        .read;
                                     r.at == at && r.value == s.value
                                 })
                             {
@@ -144,12 +147,13 @@ pub fn trace_native(
                 }
             }
             for index in batch {
-                let read = graph.nodes[index.node].operations[0].edges[index.edge].read;
+                let edge = &graph.nodes[index.node].operations[index.operation].edges[index.edge];
+                let read = edge.read;
                 let link = match links[&read.at] {
                     Link::Node(i) if graph.nodes[i].value != read.value => Link::InputMismatch,
                     link => link,
                 };
-                graph.nodes[index.node].operations[0].edges[index.edge].link = link;
+                graph.nodes[index.node].operations[index.operation].edges[index.edge].link = link;
             }
         }
     }
@@ -170,7 +174,7 @@ mod tests {
     use analyzer_inputs::{Inputs, formats::AV2_OBU};
     use analyzer_playback::{
         VideoSelection,
-        dependencies::{MAX_DEPTH, MAX_PROBES},
+        dependencies::{MAX_DEPTH, MAX_PROBES, native::Sources},
         reconstruction::Component,
     };
 
@@ -204,6 +208,105 @@ mod tests {
             },
         };
         (s, request, frame)
+    }
+
+    #[test]
+    fn aliased_lists_share_a_probe_but_validate_each_read() {
+        let data = include_bytes!("../../../../codec/vvc/tests/vtm-bi-references.vvc");
+        let s = Inputs::from_source(
+            ByteSource::from_bytes("bi.vvc", data.as_slice().into()),
+            analyzer_inputs::formats::VVC_ANNEX_B,
+        )
+        .unwrap();
+        let picture = PictureId(3);
+        let graph = s.presentation();
+        let record = graph
+            .action(graph.picture(picture).unwrap().producer)
+            .unwrap()
+            .record;
+        let DecodeState::Ready(frame) = playback().video().decode_selection(
+            &s,
+            record,
+            VideoSelection::Picture(picture),
+            || false,
+        ) else {
+            panic!()
+        };
+        let request = Request {
+            picture,
+            component: Component::Y,
+            positions: Positions::Lock {
+                visible: (7, 9),
+                display: None,
+            },
+        };
+        let limits = Limits {
+            depth: 1,
+            probes: 2,
+            ..Limits::default()
+        };
+        let trace = |limits, replay| trace_native(&s, request, &frame, limits, replay, || false);
+        let full = trace(limits, native_samples as Replay).unwrap();
+        assert_eq!(full.nodes.len(), 2);
+        assert_eq!(full.nodes[0].operations.len(), 2);
+        for op in &full.nodes[0].operations {
+            assert_eq!(op.edges[0].link, Link::Node(1));
+        }
+        let root = trace(Limits { depth: 0, ..limits }, native_samples).unwrap();
+        let bytes = root.json().unwrap().len() + 16;
+        let bounded = trace(Limits { bytes, ..limits }, native_samples).unwrap();
+        assert_eq!(bounded.nodes.len(), 1);
+        for op in &bounded.nodes[0].operations {
+            assert_eq!(op.edges[0].link, Link::ByteLimit);
+        }
+        assert!(bounded.json().unwrap().len() <= bytes);
+        let changed = trace(limits, |s, q, stop| {
+            let mut samples = native_samples(s, q, stop)?;
+            if q.picture == PictureId(3) {
+                let Sources::Average(legs) = &mut samples[0].as_mut().unwrap().sources else {
+                    panic!()
+                };
+                legs[1].reads[0].value += 1;
+            }
+            Ok(samples)
+        })
+        .unwrap();
+        assert_eq!(changed.nodes[0].operations[0].edges[0].link, Link::Node(1));
+        assert_eq!(
+            changed.nodes[0].operations[1].edges[0].link,
+            Link::InputMismatch
+        );
+        for replay in [
+            (|s, q, stop| {
+                let mut samples = native_samples(s, q, stop)?;
+                let Sources::Average(legs) = &mut samples[0].as_mut().unwrap().sources else {
+                    panic!()
+                };
+                legs.swap(0, 1);
+                Ok(samples)
+            }) as Replay,
+            |s, q, stop| {
+                let mut samples = native_samples(s, q, stop)?;
+                let Sources::Average(legs) = &mut samples[0].as_mut().unwrap().sources else {
+                    panic!()
+                };
+                let duplicate = legs[1].reads[0];
+                legs[1].reads.resize(65, duplicate);
+                Ok(samples)
+            },
+        ] {
+            assert!(matches!(
+                trace(limits, replay),
+                Err(DependencyError::Region {
+                    reason: Link::InputMismatch,
+                    ..
+                })
+            ));
+        }
+        assert_eq!(
+            trace(limits, native_samples).unwrap().json().unwrap(),
+            full.json().unwrap()
+        );
     }
 
     #[test]
@@ -333,7 +436,10 @@ mod tests {
                 if q.picture == PictureId(5) {
                     let sample = samples[0].as_mut().unwrap();
                     sample.value += 1;
-                    sample.reads[0].value = sample.value;
+                    let Sources::Single(source) = &mut sample.sources else {
+                        panic!()
+                    };
+                    source.reads[0].value = sample.value;
                 }
                 Ok(samples)
             },

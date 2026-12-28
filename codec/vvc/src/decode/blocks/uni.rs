@@ -1,14 +1,78 @@
 //! H.266 V4 §§8.5.2.13, 8.5.6.3.2, 8.5.6.3.4 and 8.5.6.6, Tables 27, 33.
-//! A verified CU has no coded residual. A single translational list excludes
-//! DMVR, BDOF and PROF. The picture admission proof excludes in-loop filters.
+//! Each leg uses a uniform translation. The picture and CU proofs exclude
+//! in-loop filters, residuals and decoder-side motion refinements.
 use super::{
     BlockMap, Builder, CodingUnit, InterMotion, Mode, Result, Translation, VvcReferenceSource,
     reserve,
 };
 use crate::{VvcChromaFormat, decode::rpr, output::VvcSliceReferences};
 use oxideav_h266::inter::{
-    ExplicitWpParams, ExplicitWpTables, MotionField, explicit_weighted_sample_pred,
+    ExplicitWpParams, ExplicitWpTables, MotionField, blend_bi_hp_into,
+    explicit_weighted_sample_pred,
 };
+use oxideav_h266::{bdof::bdof_used_flag, dmvr::dmvr_used_flag, reconstruct::PicturePlane};
+
+pub(super) struct Refinements {
+    pub poc: i32,
+    pub dmvr: bool,
+    pub bdof: bool,
+    pub sym_mvd: bool,
+}
+
+impl Refinements {
+    // §§8.5.1, 8.5.6.1. The caller has proven two unscaled, unweighted,
+    // translational lists with no CIIP. Match the walker's POC arithmetic
+    // and conservative STRP treatment. Never use its pre-DMVR spatial
+    // vectors to describe refined samples, even if the final value agrees.
+    fn used(self, unit: &CodingUnit, [l0, l1]: [i32; 2]) -> bool {
+        let symmetric = self.poc.wrapping_sub(l0) == l1.wrapping_sub(self.poc);
+        let (w, h) = (unit.rect.width, unit.rect.height);
+        dmvr_used_flag(
+            self.dmvr,
+            false,
+            unit.merge,
+            true,
+            true,
+            symmetric,
+            true,
+            true,
+            0,
+            false,
+            self.sym_mvd,
+            false,
+            0,
+            false,
+            false,
+            false,
+            false,
+            w,
+            h,
+            0,
+        ) || (self.bdof
+            && bdof_used_flag(
+                false,
+                true,
+                true,
+                symmetric,
+                true,
+                true,
+                0,
+                false,
+                self.sym_mvd,
+                false,
+                0,
+                false,
+                false,
+                false,
+                false,
+                w,
+                h,
+                false,
+                false,
+                0,
+            ))
+    }
+}
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum Eligible {
@@ -62,6 +126,7 @@ pub struct UniPrediction {
     /// Only luma has an alternative half-sample interpolation filter.
     pub hpel_if_idx: Option<u8>,
     weight: Option<UniWeight>,
+    pair: bool,
     motion_scale: [i32; 2],
     point: [u32; 2],
     size: [u32; 2],
@@ -78,31 +143,74 @@ pub struct UniTap {
 
 #[derive(Clone, Copy, Debug)]
 pub struct UniSample {
+    pub filter: FilteredSample,
+    pub value: u16,
+}
+
+/// High-precision output of one list. Combine both lists before rounding.
+#[derive(Clone, Copy, Debug)]
+pub struct FilteredSample {
     /// Signed displacement in the requested component's sample grid.
     /// The original spatial MV remains in 1/16 luma units on [UniPrediction].
     pub delta: [i32; 2],
     /// Motion and phase precision in the requested component's sample grid.
     pub denominator: u8,
     pub phase: [u8; 2],
-    pub interpolated: i32,
+    interpolated: i32,
     pub fractional_bits: u32,
-    pub value: u16,
+    bit_depth: u8,
+    pair_list: Option<u8>,
+}
+
+impl FilteredSample {
+    pub fn interpolated(&self) -> i32 {
+        self.interpolated
+    }
+
+    /// H.266 §8.5.6.6.2 (980). Both inputs must be unweighted.
+    pub fn average(self, other: Self) -> Option<u16> {
+        if (self.pair_list, other.pair_list) != (Some(0), Some(1))
+            || self.bit_depth != other.bit_depth
+            || self.denominator != other.denominator
+        {
+            return None;
+        }
+        let depth = u32::from(self.bit_depth);
+        let mut sample = PicturePlane::filled_bd(1, 1, 0, depth);
+        blend_bi_hp_into(
+            &mut sample,
+            0,
+            0,
+            1,
+            1,
+            &[self.interpolated],
+            &[other.interpolated],
+            0,
+            depth,
+        );
+        sample.samples.first().copied()
+    }
 }
 
 impl CodingUnit {
-    fn uni_motion(&self) -> Option<(UniMode, usize, Translation)> {
+    fn translations(&self) -> Option<(UniMode, [Option<Translation>; 2])> {
         let mode = match (self.mode, self.skip, self.merge) {
             (Mode::Inter, true, true) => UniMode::Skip,
             (Mode::Inter, false, false) => UniMode::Amvp,
             _ => return None,
         };
-        let (list, motion) = match self.motion {
-            InterMotion::Translational([Some(mv), None]) => (0, mv),
-            InterMotion::Translational([None, Some(mv)]) => (1, mv),
-            _ => return None,
+        let InterMotion::Translational(lists) = self.motion else {
+            return None;
         };
-        matches!(motion.reference, VvcReferenceSource::Picture { .. })
-            .then_some((mode, list, motion))
+        if lists == [None; 2]
+            || lists
+                .iter()
+                .flatten()
+                .any(|mv| !matches!(mv.reference, VvcReferenceSource::Picture { .. }))
+        {
+            return None;
+        }
+        Some((mode, lists))
     }
 }
 
@@ -114,19 +222,24 @@ impl Builder {
         weights: Option<&ExplicitWpTables>,
         single_tree: bool,
         field: &MotionField,
+        refinements: Refinements,
     ) -> Result<Eligible> {
         let Some(format) = self.uni_format else {
             return Ok(Eligible::None);
         };
-        let Some((_, list, mv)) = unit.uni_motion() else {
+        let Some((_, lists)) = unit.translations() else {
             return Ok(Eligible::None);
         };
         // §§7.4.9, 8.5.6.3 and 8.5.6.6.1. A shifted window can have
         // unit ratios. Check the effective scaling of the selected slot.
         if unit.hpel_if_idx.is_none_or(|i| i > 1)
-            || !references.lists[list]
-                .get(usize::from(mv.ref_idx))
-                .is_some_and(|r| r.active && r.scale.is_some_and(|s| !s.constraints_active))
+            || lists.iter().enumerate().any(|(list, mv)| {
+                mv.is_some_and(|mv| {
+                    !references.lists[list]
+                        .get(usize::from(mv.ref_idx))
+                        .is_some_and(|r| r.active && r.scale.is_some_and(|s| !s.constraints_active))
+                })
+            })
             || field
                 .get_at_luma(unit.rect.x as i32, unit.rect.y as i32)
                 .bcw_idx
@@ -134,6 +247,28 @@ impl Builder {
         {
             return Ok(Eligible::None);
         }
+        let (list, mv) = match lists {
+            [Some(mv), None] => (0, mv),
+            [None, Some(mv)] => (1, mv),
+            [Some(a), Some(b)] => {
+                let weighted = [a, b].into_iter().enumerate().any(|(list, mv)| {
+                    weights
+                        .and_then(|w| w.entry(list, i32::from(mv.ref_idx)))
+                        .is_some_and(|w| w.luma_flag || w.chroma_flag)
+                });
+                let (Some(l0), Some(l1)) = (a.reference.poc(), b.reference.poc()) else {
+                    return Ok(Eligible::None);
+                };
+                return Ok(if weighted || refinements.used(unit, [l0, l1]) {
+                    Eligible::None
+                } else if single_tree {
+                    Eligible::All
+                } else {
+                    Eligible::Luma
+                });
+            }
+            [None, None] => return Ok(Eligible::None),
+        };
         // The decoder uses explicit chroma composition if either weight
         // is signalled. Chroma-only weights still use the default Y path.
         let idx = i32::from(mv.ref_idx);
@@ -183,6 +318,20 @@ impl BlockMap {
     /// same-resolution prediction with a proved path to the final
     /// component sample is eligible. Explicit WP requires 8, 10 or 12 bits.
     pub fn uni_at(&self, plane: UniPlane, x: u32, y: u32) -> Option<UniPrediction> {
+        match self.prediction_at(plane, x, y)? {
+            [Some(leg), None] | [None, Some(leg)] => Some(leg),
+            _ => None,
+        }
+    }
+
+    /// Active prediction legs indexed by the original list. Two active
+    /// lists require [FilteredSample::average], never per-list rounding.
+    pub fn prediction_at(
+        &self,
+        plane: UniPlane,
+        x: u32,
+        y: u32,
+    ) -> Option<[Option<UniPrediction>; 2]> {
         let format = self.uni_format?;
         let (sw, sh) = match plane {
             UniPlane::Luma => (1, 1),
@@ -198,31 +347,40 @@ impl BlockMap {
             (UniPlane::Cb | UniPlane::Cr, Eligible::All) => (None, [2 / sw as i32, 2 / sh as i32]),
             _ => return None,
         };
-        let (mode, list, motion) = unit.uni_motion()?;
-        let key = (unit.slice_index, list, motion.ref_idx);
-        let weight = self
-            .index
-            .weights
-            .binary_search_by_key(&key, |s| s.key)
-            .ok()
-            .map(|i| self.index.weights[i].planes[plane as usize])
-            .filter(|w| plane != UniPlane::Luma || w.signalled);
-        Some(UniPrediction {
-            mode,
-            slice_index: unit.slice_index,
-            list,
-            motion,
-            bit_depth: format.depth,
-            hpel_if_idx,
-            weight,
-            motion_scale,
-            point: [x, y],
-            size: [self.coded_width / sw, self.coded_height / sh],
-        })
+        let (mode, lists) = unit.translations()?;
+        Some(std::array::from_fn(|list| {
+            let motion = lists[list]?;
+            let key = (unit.slice_index, list, motion.ref_idx);
+            let weight = self
+                .index
+                .weights
+                .binary_search_by_key(&key, |s| s.key)
+                .ok()
+                .map(|i| self.index.weights[i].planes[plane as usize])
+                .filter(|w| plane != UniPlane::Luma || w.signalled);
+            Some(UniPrediction {
+                mode,
+                slice_index: unit.slice_index,
+                list,
+                motion,
+                bit_depth: format.depth,
+                hpel_if_idx,
+                weight,
+                pair: lists.iter().all(Option::is_some),
+                motion_scale,
+                point: [x, y],
+                size: [self.coded_width / sw, self.coded_height / sh],
+            })
+        }))
     }
 }
 
 impl UniPrediction {
+    /// A directional leg of a two-list average has no standalone output.
+    pub fn is_bidirectional(&self) -> bool {
+        self.pair
+    }
+
     /// Present only when the decoder used explicit composition.
     pub fn weight(&self) -> Option<UniWeight> {
         self.weight
@@ -232,6 +390,43 @@ impl UniPrediction {
     /// load one position, fractional axes all eight (Y) or four (Cb, Cr).
     /// A missing read rejects the whole operation, including edge taps.
     pub fn predict(&self, read: impl FnMut(UniTap) -> Option<u16>) -> Option<UniSample> {
+        if self.pair {
+            return None;
+        }
+        let filter = self.interpolate(read)?;
+        let depth = u32::from(self.bit_depth);
+        let interpolated = filter.interpolated;
+        let value = if let Some(w) = self.weight {
+            let input = [interpolated];
+            let params = ExplicitWpParams {
+                weight: w.weight,
+                offset: w.offset,
+            };
+            *explicit_weighted_sample_pred(
+                1,
+                1,
+                (self.list == 0).then_some(&input[..]),
+                (self.list == 1).then_some(&input[..]),
+                self.list == 0,
+                self.list == 1,
+                w.log2_denom,
+                params,
+                params,
+                depth,
+            )
+            .ok()?
+            .first()?
+        } else {
+            rpr::uni_sample(interpolated, depth)
+        };
+        Some(UniSample {
+            filter,
+            value: value as u16,
+        })
+    }
+
+    /// Read a single list without rounding or applying composition weights.
+    pub fn interpolate(&self, read: impl FnMut(UniTap) -> Option<u16>) -> Option<FilteredSample> {
         match self.hpel_if_idx {
             Some(index) => self.filter(16, |p| rpr::luma_filter(p, index == 1), read),
             None => self.filter(32, rpr::chroma_filter, read),
@@ -243,7 +438,7 @@ impl UniPrediction {
         denominator: u8,
         coefficients: impl Fn(usize) -> &'static [i16; N],
         mut read: impl FnMut(UniTap) -> Option<u16>,
-    ) -> Option<UniSample> {
+    ) -> Option<FilteredSample> {
         if !(8..=16).contains(&self.bit_depth) {
             return None;
         }
@@ -291,36 +486,14 @@ impl UniPrediction {
         let depth = u32::from(self.bit_depth);
         let interpolated = rpr::separable(cx, cy, (depth - 8).min(4), |i, j| taps[j][i]);
         let fractional_bits = rpr::uni_precision(depth);
-        let value = if let Some(w) = self.weight {
-            let input = [interpolated];
-            let params = ExplicitWpParams {
-                weight: w.weight,
-                offset: w.offset,
-            };
-            *explicit_weighted_sample_pred(
-                1,
-                1,
-                (self.list == 0).then_some(&input[..]),
-                (self.list == 1).then_some(&input[..]),
-                self.list == 0,
-                self.list == 1,
-                w.log2_denom,
-                params,
-                params,
-                depth,
-            )
-            .ok()?
-            .first()?
-        } else {
-            rpr::uni_sample(interpolated, depth)
-        };
-        Some(UniSample {
+        Some(FilteredSample {
             delta: mv,
             denominator,
             phase,
             interpolated,
             fractional_bits,
-            value: value as u16,
+            bit_depth: self.bit_depth,
+            pair_list: self.pair.then_some(self.list as u8),
         })
     }
 }
@@ -368,6 +541,7 @@ mod tests {
                             bit_depth: depth as u8,
                             hpel_if_idx,
                             weight: None,
+                            pair: false,
                             motion_scale,
                             point: [x, y],
                             size: [9, 7],
@@ -402,10 +576,10 @@ mod tests {
                             (31, 4)
                         };
                         let count = |m: i32| if m & mask == 0 { 1 } else { width };
-                        let [mx, my] = prediction.delta;
+                        let [mx, my] = prediction.filter.delta;
                         assert_eq!(taps.len(), count(mx) * count(my));
-                        assert_eq!(prediction.denominator, (mask + 1) as u8);
-                        assert_eq!(prediction.phase, [mx, my].map(|v| (v & mask) as u8));
+                        assert_eq!(prediction.filter.denominator, (mask + 1) as u8);
+                        assert_eq!(prediction.filter.phase, [mx, my].map(|v| (v & mask) as u8));
                         if taps.iter().any(|t| t.weights.contains(&0)) {
                             assert!(
                                 op.predict(|t| (!t.weights.contains(&0)).then_some(0))

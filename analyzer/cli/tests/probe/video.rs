@@ -542,7 +542,11 @@ fn local_block_maps_distinguish_direct_references_from_sample_dependencies() {
             assert_eq!(video["coordinate_space"], "visible_luma");
             assert_eq!(video["trace_model"], "av2_inactive_bru_copy");
         } else {
-            assert_eq!(video["trace_model"], "vvc_unfiltered_uni_prediction");
+            assert_eq!(video["trace_model"], "vvc_unfiltered_translation");
+            assert_eq!(
+                video["trace_blends"],
+                json!(["single_list", "bidirectional_average"])
+            );
             assert_eq!(
                 video["trace_modes"],
                 json!(["vvc_skip", "vvc_amvp_no_residual"])
@@ -571,6 +575,114 @@ fn local_block_maps_distinguish_direct_references_from_sample_dependencies() {
             &["video", "refs", file, "--picture", "0", "--mode", "used"],
             0,
         );
+    }
+}
+
+#[cfg(feature = "deep-analysis")]
+#[test]
+fn vvc_two_list_average_uses_both_unrounded_inputs_and_reports_each_frontier() {
+    let file = "../../codec/vvc/tests/vtm-bi-skip.vvc";
+    for (component, xy, phase, values, output, count) in [
+        ("y", "11,7", [[8, 6], [8, 10]], [5963, 8601], 455, 64),
+        ("cb", "18,14", [[8, 22], [24, 10]], [5618, 7800], 419, 16),
+        ("cr", "20,14", [[8, 22], [24, 10]], [6651, 8746], 481, 16),
+    ] {
+        let result = report(&[
+            "video",
+            "trace",
+            file,
+            "--picture",
+            "2",
+            "--xy",
+            xy,
+            "--component",
+            component,
+            "--require-complete",
+        ]);
+        let node = &result["data"]["graph"]["nodes"][0];
+        assert_eq!(node["value"], output);
+        assert_eq!(node["blend"], "bidirectional_average");
+        let ops = node["operations"].as_array().unwrap();
+        assert_eq!(ops.len(), 2);
+        for (i, op) in ops.iter().enumerate() {
+            assert_eq!(op["list"], i);
+            assert_eq!(op["picture"], i);
+            assert_eq!(op["poc"], 2 * i);
+            assert_eq!(op["operation"], "vvc_skip");
+            assert_eq!(op["slot"], 0);
+            assert_eq!(op["phase"], json!(phase[i]));
+            assert_eq!(op["interpolated"], values[i]);
+            assert_eq!(op["edges"].as_array().unwrap().len(), count);
+        }
+    }
+    // In the low-delay sequence, POC 2 can recurse into POC 1. Only
+    // the L1 source (POC 0, intra) has no supported subgraph at depth 1.
+    let file = "../../codec/vvc/tests/vtm-bi-references.vvc";
+    let trace = |picture, depth, status| {
+        json_status(
+            &[
+                "video",
+                "trace",
+                file,
+                "--picture",
+                picture,
+                "--xy",
+                "7,9",
+                "--depth",
+                depth,
+                "--require-complete",
+            ],
+            status,
+        )
+    };
+    let complete = trace("3", "1", 0);
+    let nodes = complete["data"]["graph"]["nodes"].as_array().unwrap();
+    assert_eq!(nodes.len(), 2);
+    for op in nodes[0]["operations"].as_array().unwrap() {
+        assert_eq!(op["edges"][0]["link"]["node"], 1);
+    }
+    let partial = trace("2", "1", 5);
+    let inputs = &partial["data"]["graph"]["nodes"][0]["operations"];
+    assert_eq!(inputs[0]["edges"][0]["link"]["node"], 1);
+    assert_eq!(inputs[1]["edges"][0]["link"], "unverified");
+}
+
+#[cfg(feature = "deep-analysis")]
+#[test]
+fn vvc_bidirectional_amvp_requires_zero_root_cbf_and_no_refinement() {
+    let file = "../../codec/vvc/tests/vtm-bi-amvp.vvc";
+    for (plane, output, hp) in [
+        ("y", 451, [7168, 7248]),
+        ("cb", 495, [8048, 7776]),
+        ("cr", 548, [8720, 8800]),
+    ] {
+        let result = report(&[
+            "video",
+            "trace",
+            file,
+            "--picture",
+            "2",
+            "--xy",
+            "2,10",
+            "--component",
+            plane,
+            "--require-complete",
+        ]);
+        let node = &result["data"]["graph"]["nodes"][0];
+        assert_eq!(node["value"], output);
+        for i in 0..2 {
+            let op = &node["operations"][i];
+            assert_eq!(op["operation"], "vvc_amvp_no_residual");
+            assert_eq!(op["delta"], json!([0, if i == 0 { -64 } else { 64 }]));
+            assert_eq!(op["interpolated"], hp[i]);
+        }
+    }
+    for (file, xy) in [
+        (file, "2,4"),
+        ("../../codec/vvc/tests/vtm-bi-dmvr.vvc", "4,16"),
+        ("../../codec/vvc/tests/vtm-bi-bdof.vvc", "0,0"),
+    ] {
+        probe(&["video", "trace", file, "--picture", "2", "--xy", xy], 4);
     }
 }
 

@@ -191,11 +191,11 @@ fn skip_luma_replays_actual_table_27_taps_and_rejects_unproved_cus() {
                     Some(value)
                 })
                 .unwrap();
-            assert_eq!(sample.phase, [7, 11]);
-            assert_eq!(sample.fractional_bits, 4);
+            assert_eq!(sample.filter.phase, [7, 11]);
+            assert_eq!(sample.filter.fractional_bits, 4);
             assert_eq!(sample.value, output[y as usize][x as usize]);
             if (x, y) == (12, 104) {
-                assert_eq!((sample.interpolated, sample.value), (4152, 260));
+                assert_eq!((sample.filter.interpolated(), sample.value), (4152, 260));
             }
         }
     }
@@ -603,9 +603,9 @@ fn check_uni_samples(
                 continue;
             };
             let scale = if component == 0 { 1 } else { 2 };
-            assert_eq!(p.denominator, 16 * scale as u8);
+            assert_eq!(p.filter.denominator, 16 * scale as u8);
             assert_eq!(
-                p.delta,
+                p.filter.delta,
                 [
                     op.motion.dx_16 * scale / sw as i32,
                     op.motion.dy_16 * scale / sh as i32
@@ -616,10 +616,10 @@ fn check_uni_samples(
             counts[2] += taps.len();
             digest.update(x.to_le_bytes());
             digest.update(y.to_le_bytes());
-            digest.update(p.delta[0].to_le_bytes());
-            digest.update(p.delta[1].to_le_bytes());
-            digest.update(p.phase);
-            digest.update(p.interpolated.to_le_bytes());
+            digest.update(p.filter.delta[0].to_le_bytes());
+            digest.update(p.filter.delta[1].to_le_bytes());
+            digest.update(p.filter.phase);
+            digest.update(p.filter.interpolated().to_le_bytes());
             digest.update(p.value.to_le_bytes());
             for (tap, value) in &taps {
                 digest.update(tap.at.0.to_le_bytes());
@@ -632,6 +632,124 @@ fn check_uni_samples(
     }
     assert_eq!(counts, expected_counts);
     assert_eq!(format!("{:x}", digest.finalize()), expected);
+}
+
+#[test]
+fn two_lists_are_combined_before_rounding_on_every_plane() {
+    // VTM 24.0, 128x128 10-bit 4:2:0 moving sinusoids, QP 28, GOP 2
+    // in decode order 0,2,1. No filters, BDOF, DMVR, BCW or WP. The
+    // independent digests use MotionBufL0/1 and VTM's filter tables with
+    // DecoderApp reference pixels (also identical to FFmpeg 9.1).
+    let frames = alongside(include_bytes!("../vtm-bi-skip.vvc"), BUDGET);
+    assert_eq!(
+        frames.iter().map(Picture::poc).collect::<Vec<_>>(),
+        [0, 2, 1]
+    );
+    let map = frames[2].block_map().unwrap();
+    assert!(map.uni_at(UniPlane::Luma, 11, 7).is_none());
+    for (component, (plane, expected)) in [
+        (
+            UniPlane::Luma,
+            "82fb3f8d2a2d97179df0eb33ea63b3e4bda4025f58eadbeb844afb3b52ba07a7",
+        ),
+        (
+            UniPlane::Cb,
+            "c01d0964673323d5fbb1d1c4681bb0331b020e6c8279bde6d3d20de6c7091eeb",
+        ),
+        (
+            UniPlane::Cr,
+            "7da0752d12db36bc451581dd9ccb5a34dd5b97dfb4f867297927a915514fda15",
+        ),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let mut digest = Sha256::new();
+        let refs = [0, 1].map(|i| frames[i].rows(component).collect::<Vec<_>>());
+        let mut taps = Vec::with_capacity(64);
+        for (y, row) in frames[2].rows(component).enumerate() {
+            let y = y as u32;
+            for (x, &sample) in row.iter().enumerate() {
+                let x = x as u32;
+                digest.update(x.to_le_bytes());
+                digest.update(y.to_le_bytes());
+                digest.update(sample.to_le_bytes());
+                let [Some(l0), Some(l1)] = map.prediction_at(plane, x, y).unwrap() else {
+                    panic!()
+                };
+                assert_eq!((l0.list, l1.list), (0, 1));
+                let [a, b] = [l0, l1].map(|op| {
+                    assert_eq!(op.mode, UniMode::Skip);
+                    assert_eq!(op.motion.reference.poc(), Some(frames[op.list].poc()));
+                    taps.clear();
+                    let filter = op
+                        .interpolate(|tap| {
+                            let value = refs[op.list][tap.at.1 as usize][tap.at.0 as usize];
+                            taps.push((tap, value));
+                            Some(value)
+                        })
+                        .unwrap();
+                    assert_eq!(taps.len(), if component == 0 { 64 } else { 16 });
+                    digest.update(filter.delta[0].to_le_bytes());
+                    digest.update(filter.delta[1].to_le_bytes());
+                    digest.update(filter.phase);
+                    digest.update(filter.interpolated().to_le_bytes());
+                    for (tap, value) in &taps {
+                        digest.update(tap.at.0.to_le_bytes());
+                        digest.update(tap.at.1.to_le_bytes());
+                        digest.update(tap.weights[0].to_le_bytes());
+                        digest.update(tap.weights[1].to_le_bytes());
+                        digest.update(value.to_le_bytes());
+                    }
+                    filter
+                });
+                assert_eq!(a.average(b), Some(sample));
+                if (component, x, y) == (0, 11, 7) {
+                    assert!(l0.predict(|_| panic!()).is_none());
+                    assert!(a.average(a).is_none());
+                    assert!(b.average(a).is_none());
+                    // Averaging two already rounded samples would give 456.
+                    assert_eq!(
+                        (a.interpolated(), b.interpolated(), sample),
+                        (5963, 8601, 455)
+                    );
+                }
+            }
+        }
+        assert_eq!(format!("{:x}", digest.finalize()), expected);
+    }
+}
+
+#[test]
+fn bidirectional_prediction_refuses_actual_refinement_but_allows_same_side_references() {
+    // As above with BDOF/DMVR enabled. At (0,0) the MMVD skip runs
+    // BDOF: the unrefined average is 489 instead of 485.
+    let frames = alongside(include_bytes!("../vtm-bi-bdof.vvc"), BUDGET);
+    let map = frames[2].block_map().unwrap();
+    assert_eq!(frames[2].rows(0).next().unwrap()[0], 485);
+    assert!(map.at(0, 0).unwrap().skip);
+    for plane in [UniPlane::Luma, UniPlane::Cb, UniPlane::Cr] {
+        assert!(map.prediction_at(plane, 0, 0).is_none());
+    }
+    // DMVR only. The MMVD skip above the boundary is not refined,
+    // while the next skip uses DMVR (472 before refinement, 471 after).
+    let frames = alongside(include_bytes!("../vtm-bi-dmvr.vvc"), BUDGET);
+    let map = frames[2].block_map().unwrap();
+    assert_eq!(frames[2].rows(0).nth(16).unwrap()[4], 471);
+    assert!(map.prediction_at(UniPlane::Luma, 4, 15).is_some());
+    assert!(map.prediction_at(UniPlane::Luma, 4, 16).is_none());
+    assert!(map.prediction_at(UniPlane::Cb, 2, 8).is_none());
+    // Low-delay VTM GOP 4. Both tools remain enabled in the sequence.
+    // POC 1 and 3 use two slots resolving to the same picture.
+    let frames = alongside(include_bytes!("../vtm-bi-references.vvc"), BUDGET);
+    for (frame, expected) in frames[1..].iter().zip([[0, 0], [1, 0], [2, 2]]) {
+        let map = frame.block_map().unwrap();
+        let lists = map.prediction_at(UniPlane::Luma, 0, 0).unwrap();
+        assert_eq!(
+            lists.map(|leg| leg.unwrap().motion.reference.poc().unwrap()),
+            expected
+        );
+    }
 }
 
 #[test]
@@ -805,7 +923,7 @@ fn skip_zero_weight_still_reads_every_fractional_input() {
             })
             .unwrap();
         assert_eq!(reads, 16);
-        assert_eq!(value.interpolated, internal);
+        assert_eq!(value.filter.interpolated(), internal);
         assert_eq!(value.value, 400);
         assert_eq!(value.value, pictures[1].rows(c).nth(4).unwrap()[4]);
         assert!(
@@ -1025,7 +1143,11 @@ fn skip_chain_has_a_single_integer_read_and_each_picture_uses_its_predecessor() 
             .unwrap();
         assert_eq!(count, 1);
         assert_eq!(
-            (result.phase, result.interpolated, result.value),
+            (
+                result.filter.phase,
+                result.filter.interpolated(),
+                result.value
+            ),
             ([0, 0], 5376, 336)
         );
         assert_eq!(result.value, pair[1].rows(0).last().unwrap()[63]);

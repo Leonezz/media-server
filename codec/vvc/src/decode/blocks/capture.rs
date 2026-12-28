@@ -251,6 +251,8 @@ impl Drop for IntraColumn<'_> {
 /// while the walker still finishes every CU, slice and loop filter.
 pub(in crate::decode) struct Capture {
     map: Result<Builder>,
+    dmvr: bool,
+    bdof: bool,
     deblocking: Option<ChromaDeblocking>,
     inter_mts: bool,
     edges: Option<TileEdges>,
@@ -315,6 +317,10 @@ impl Capture {
         let sh = walker.slice_header();
         Ok(Self {
             map,
+            dmvr: walker.sps().tool_flags.dmvr_enabled_flag
+                && au.picture_header().ph_dmvr_disabled_flag != Some(true),
+            bdof: walker.sps().tool_flags.bdof_enabled_flag
+                && au.picture_header().ph_bdof_disabled_flag != Some(true),
             deblocking,
             inter_mts,
             crossing_sao: (crossing && (sh.sh_sao_luma_used_flag || sh.sh_sao_chroma_used_flag))
@@ -363,7 +369,7 @@ impl Capture {
         walker: &mut CtuWalker<'a, 'a>,
         mut rows: Option<Rows<'a, '_>>,
         frame: &mut PictureBuffer,
-        (references, weights): (&VvcSliceReferences<R>, Option<&ExplicitWpTables>),
+        (references, weights, poc): (&VvcSliceReferences<R>, Option<&ExplicitWpTables>, i32),
         mut sampler: Option<&mut Sampler<'_>>,
         placement: Option<(usize, Rect)>,
     ) -> std::result::Result<u64, DecodeError> {
@@ -499,6 +505,12 @@ impl Capture {
                                 weights,
                                 info.tree == TreeType::SingleTree,
                                 walker.motion_field(),
+                                super::uni::Refinements {
+                                    poc,
+                                    dmvr: self.dmvr && !info.inter.merge_data.mmvd_merge_flag,
+                                    bdof: self.bdof,
+                                    sym_mvd: !unit.merge && info.inter.non_merge.sym_mvd_flag,
+                                },
                             )?;
                         }
                         builder.record(unit, walker.motion_field(), references)

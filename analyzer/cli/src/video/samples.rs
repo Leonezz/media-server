@@ -73,7 +73,7 @@ pub(super) fn probe(
                     ProbeError::Unavailable(if model == VideoProbes::Av2Blocks {
                         "AV2 trace requires a verified whole-picture inactive BRU copy without display grain"
                     } else {
-                        "VVC trace requires verified unfiltered, unscaled single-list translation (Skip or AMVP without coded residuals) for Y or 4:2:0, 4:2:2 or 4:4:4 Cb/Cr. Explicit weights require 8, 10 or 12 bits"
+                        "VVC trace requires verified unfiltered, unscaled translation (Skip or AMVP without coded residuals) for Y or 4:2:0, 4:2:2 or 4:4:4 Cb/Cr. Two lists require default averaging without DMVR or BDOF. Explicit weights require one list and 8, 10 or 12 bits"
                     }),
                 DependencyError::Region { reason: Link::OutsideCrop, .. } =>
                     ProbeError::Unavailable("a required reference sample lies outside the decoded crop"),
@@ -84,7 +84,8 @@ pub(super) fn probe(
             if graph
                 .nodes
                 .iter()
-                .flat_map(|node| &node.operations[0].edges)
+                .flat_map(|node| &node.operations)
+                .flat_map(|input| &input.edges)
                 .any(|edge| edge.link.incomplete() && edge.link != Link::DepthLimit)
             {
                 report.partial(json!({"code":"incomplete_dependencies"}));

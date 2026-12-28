@@ -518,7 +518,7 @@ impl Recovery {
                 &mut walker,
                 rows,
                 scratch.as_mut().unwrap_or(&mut frame),
-                (&batch.references[i], weights.as_ref()),
+                (&batch.references[i], weights.as_ref(), batch.poc),
                 sampler.as_mut(),
                 placement,
             )?;

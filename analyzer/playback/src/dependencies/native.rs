@@ -1,5 +1,5 @@
-//! A verified operation with a single supplying picture. A whole-frame
-//! copy has no coded block, residual, or pre-filter prediction to report.
+//! A verified copy or translation. Two selected lists can supply the same
+//! picture. Keep the separate operations even if their sample reads alias.
 use analyzer_core::{
     AnalysisSession, FrameId, SubUnitId,
     presentation::{ActionKind, DecodeActionId, DisplayEventId, PictureId},
@@ -42,6 +42,17 @@ pub struct Sample {
     pub bit_depth: u8,
     pub layout: PlaneLayout,
     pub value: u16,
+    pub sources: Sources,
+}
+
+#[derive(Clone, Debug)]
+pub enum Sources {
+    Single(Contribution),
+    Average([Contribution; 2]),
+}
+
+#[derive(Clone, Debug)]
+pub struct Contribution {
     pub reference: PictureId,
     pub operation: Operation,
     pub reads: Vec<SampleRead>,
@@ -100,6 +111,13 @@ pub struct Input {
     pub edges: Vec<Edge>,
 }
 
+#[derive(Clone, Copy, Debug, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Blend {
+    /// H.266 §8.5.6.6.2 (980), applied before rounding and clipping.
+    BidirectionalAverage,
+}
+
 #[derive(Clone, Debug, Serialize)]
 pub struct Node {
     pub depth: u8,
@@ -111,7 +129,9 @@ pub struct Node {
     pub unit: SubUnitId,
     pub bit_depth: u8,
     pub value: u16,
-    pub operations: [Input; 1],
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub blend: Option<Blend>,
+    pub operations: Vec<Input>,
 }
 
 pub type Graph = DependencyGraph<Node>;
@@ -138,31 +158,79 @@ impl Node {
             Ok(action)
         };
         let owner = producer(address.picture)?;
-        let source = producer(sample.reference)?;
         if address.at != sample.coded
             || !owner.units.contains(&sample.unit)
-            || sample.reference >= address.picture
-            || source.track != owner.track
-            || sample.reads.is_empty()
-            || sample.reads.len() > 64
             || display.is_some() != (address.stage == Boundary::Display)
         {
             return Err(Link::InputMismatch);
         }
-        match sample.operation {
-            Operation::Av2InactiveCopy { source_unit, .. }
-                if source.units.first() != Some(&source_unit)
-                    || sample.reads
+        let input = |leg: Contribution| {
+            let source = producer(leg.reference)?;
+            if leg.reference >= address.picture
+                || source.track != owner.track
+                || leg.reads.is_empty()
+                || leg.reads.len() > 64
+            {
+                return Err(Link::InputMismatch);
+            }
+            if let Operation::Av2InactiveCopy { source_unit, .. } = leg.operation
+                && (source.units.first() != Some(&source_unit)
+                    || leg.reads
                         != [SampleRead::new(
                             sample.coded,
                             sample.value,
                             ReadRole::IntegerSample,
-                        )] =>
+                        )])
             {
                 return Err(Link::InputMismatch);
             }
-            _ => {}
-        }
+            let edges = leg
+                .reads
+                .into_iter()
+                .map(|read| Edge {
+                    link: if read.role == ReadRole::LoadedOnly {
+                        Link::LoadedOnly
+                    } else {
+                        Link::DepthLimit
+                    },
+                    read,
+                })
+                .collect();
+            Ok(Input {
+                picture: leg.reference,
+                record: source.record,
+                producer: source.id,
+                component: address.component,
+                operation: leg.operation,
+                edges,
+            })
+        };
+        let (blend, operations) = match sample.sources {
+            Sources::Single(leg) => (None, vec![input(leg)?]),
+            Sources::Average([a, b]) => {
+                let (l0, l1) = match (a.operation, b.operation) {
+                    (Operation::VvcSkip(l0), Operation::VvcSkip(l1))
+                    | (Operation::VvcAmvpNoResidual(l0), Operation::VvcAmvpNoResidual(l1)) => {
+                        (l0, l1)
+                    }
+                    _ => return Err(Link::InputMismatch),
+                };
+                if (l0.list, l1.list) != (0, 1)
+                    || l0.slice != l1.slice
+                    || l0.weight.is_some()
+                    || l1.weight.is_some()
+                    || l0.denominator != l1.denominator
+                    || l0.fractional_bits != l1.fractional_bits
+                    || (a.reference == b.reference) != (l0.poc == l1.poc)
+                {
+                    return Err(Link::InputMismatch);
+                }
+                (
+                    Some(Blend::BidirectionalAverage),
+                    vec![input(a)?, input(b)?],
+                )
+            }
+        };
         let trigger = display
             .map(|id| {
                 let event = graph
@@ -180,18 +248,6 @@ impl Node {
                 Ok(event.trigger)
             })
             .transpose()?;
-        let edges = sample
-            .reads
-            .into_iter()
-            .map(|read| Edge {
-                link: if read.role == ReadRole::LoadedOnly {
-                    Link::LoadedOnly
-                } else {
-                    Link::DepthLimit
-                },
-                read,
-            })
-            .collect();
         Ok(Self {
             depth,
             address,
@@ -201,14 +257,8 @@ impl Node {
             unit: sample.unit,
             bit_depth: sample.bit_depth,
             value: sample.value,
-            operations: [Input {
-                picture: sample.reference,
-                record: source.record,
-                producer: source.id,
-                component: address.component,
-                operation: sample.operation,
-                edges,
-            }],
+            blend,
+            operations,
         })
     }
 }
