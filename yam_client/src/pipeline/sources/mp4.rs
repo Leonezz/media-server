@@ -2,7 +2,6 @@ use std::{
     fs::File,
     io::{BufReader, Read, Seek},
     path::Path,
-    time::Instant,
 };
 
 use media_core::MediaFrame;
@@ -20,8 +19,8 @@ use crate::{
     cli::PaceMode,
     errors::{ClientError, ClientResult},
     pipeline::{
-        MediaSourceHandle, SingleTrack, SourceReport, join_result,
-        sources::pacing::{LoopPacer, LoopSpan, shift_frame_timestamp},
+        MediaSourceHandle, SingleTrack,
+        sources::pacing::{LoopSpan, shift_frame_timestamp},
     },
 };
 
@@ -281,46 +280,14 @@ fn spawn_reader(
     cancel: CancellationToken,
     read: impl FnOnce(Frames, CancellationToken) -> ClientResult<ReadSummary> + Send + 'static,
 ) -> MediaSourceHandle {
-    let (tx, rx) = mpsc::channel(64);
-    let stop = cancel.child_token();
-    let cancel = stop.clone();
-    let task = tokio::spawn(async move {
-        let started = Instant::now();
-        let mut pacer = LoopPacer::new();
-        let (raw_tx, mut raw_rx) = mpsc::channel(32);
-        let reader_cancel = cancel.clone();
-        let reader = tokio::task::spawn_blocking(move || read(raw_tx, reader_cancel));
-        // The reader supplies one continuous timeline. Keep one wall-clock
-        // anchor so the final sample of each pass is paced too.
-        while let Some(frame) = tokio::select! {
-            biased;
-            _ = cancel.cancelled() => None,
-            recv = raw_rx.recv() => recv,
-        } {
-            if !pacer.send(frame, pace, &cancel, &tx).await {
-                break;
-            }
-        }
-        // Closing the receiver releases a blocked producer. Only the join
-        // tells us whether it reached EOF, failed to demux or panicked.
-        drop(raw_rx);
-        let summary = join_result(reader.await)?;
-        Ok(SourceReport {
-            kind: "mp4".into(),
-            target: Some(input),
-            frames_emitted: pacer.frames_emitted(),
-            bytes_received: Some(summary.bytes_received),
-            elapsed_ms: started.elapsed().as_millis() as u64,
-            detail: Some(info_to_detail(&summary.info)),
+    super::pacing::spawn_reader(input, pace, cancel, 32, move |frames, stop| {
+        let summary = read(frames, stop)?;
+        Ok(super::pacing::FileSummary {
+            kind: "mp4",
+            bytes_received: summary.bytes_received,
+            detail: info_to_detail(&summary.info),
         })
-    });
-
-    MediaSourceHandle {
-        stop,
-        rx,
-        task,
-        capabilities: Default::default(),
-    }
+    })
 }
 
 #[cfg(test)]
@@ -568,7 +535,7 @@ mod tests {
                 .is_panic()
         );
         let message = error.public_message();
-        assert!(message.contains("panic=true") && message.contains("sources/mp4.rs"));
+        assert!(message.contains("panic=true") && message.contains("sources/pacing.rs"));
         assert!(!format!("{message} {error:?}").contains("PRIVATE_"));
     }
 

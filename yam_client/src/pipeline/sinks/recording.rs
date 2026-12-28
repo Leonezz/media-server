@@ -42,6 +42,10 @@ impl FileOutput {
         })
     }
 
+    pub(crate) fn format(&self) -> FileOutputFormat {
+        self.format
+    }
+
     pub(crate) fn path(&self) -> &Path {
         &self.path
     }

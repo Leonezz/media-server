@@ -7,6 +7,7 @@ use tokio_util::sync::CancellationToken;
 use crate::{
     cli::PaceMode,
     errors::{ClientError, ClientResult},
+    pipeline::{MediaSourceHandle, SourceReport, join_result},
 };
 
 /// MPEG-TS has no per-sample duration. Estimate the missing tail once at
@@ -111,6 +112,64 @@ pub fn shift_frame_timestamp(frame: &mut MediaFrame, delta_ns: u64) {
         | MediaFrame::Metadata { timestamp_nano, .. } => {
             *timestamp_nano = timestamp_nano.saturating_add(delta_ns);
         }
+    }
+}
+
+pub(super) struct FileSummary {
+    pub kind: &'static str,
+    pub bytes_received: u64,
+    pub detail: serde_json::Value,
+}
+
+/// Keep blocking demux off the runtime and use one clock anchor across passes.
+pub(super) fn spawn_reader(
+    input: String,
+    pace: PaceMode,
+    cancel: CancellationToken,
+    read_ahead: usize,
+    read: impl FnOnce(mpsc::Sender<MediaFrame>, CancellationToken) -> ClientResult<FileSummary>
+    + Send
+    + 'static,
+) -> MediaSourceHandle {
+    let (tx, rx) = mpsc::channel(read_ahead * 2);
+    let stop = cancel.child_token();
+    let cancel = stop.clone();
+    let task = tokio::spawn(async move {
+        let started = Instant::now();
+        let mut pacer = LoopPacer::new();
+        let (raw_tx, mut raw_rx) = mpsc::channel(read_ahead);
+        let reader_cancel = cancel.clone();
+        let reader = tokio::task::spawn_blocking(move || read(raw_tx, reader_cancel));
+        // The reader supplies one continuous timeline. Keep one wall-clock
+        // anchor so the final sample of each pass is paced too.
+        while let Some(frame) = tokio::select! {
+            biased;
+            _ = cancel.cancelled() => None,
+            recv = raw_rx.recv() => recv,
+        } {
+            if !pacer.send(frame, pace, &cancel, &tx).await {
+                break;
+            }
+        }
+        // Closing the receiver releases a blocked producer. Only the join
+        // tells us whether it reached EOF, failed to demux or panicked.
+        drop(raw_rx);
+        let summary = join_result(reader.await)?;
+        Ok(SourceReport {
+            kind: summary.kind.into(),
+            target: Some(input),
+            frames_emitted: pacer.frames_emitted(),
+            bytes_received: Some(summary.bytes_received),
+            elapsed_ms: started.elapsed().as_millis() as u64,
+            detail: Some(summary.detail),
+        })
+    });
+
+    MediaSourceHandle {
+        stop,
+        rx,
+        task,
+        capabilities: Default::default(),
     }
 }
 

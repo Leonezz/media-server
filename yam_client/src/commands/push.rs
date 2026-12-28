@@ -12,13 +12,22 @@ use crate::{
             protocol::{ProtocolPushConfig, spawn_protocol_push_sink},
             recording::prepare_outputs,
         },
-        sources::{FileSource, synthetic::spawn_synthetic_source},
+        sources::{FileSource, IvfInput, synthetic::spawn_synthetic_source},
         validate_timeout,
     },
     target::{Direction, Endpoint, PreparedTarget},
 };
 
 pub async fn execute(global: GlobalOpts, args: PushArgs) -> ClientResult<PipelineReport> {
+    let cancel = CancellationToken::new();
+    with_ctrl_c(&cancel, execute_inner(global, args, cancel.clone())).await
+}
+
+async fn execute_inner(
+    global: GlobalOpts,
+    args: PushArgs,
+    cancel: CancellationToken,
+) -> ClientResult<PipelineReport> {
     let target =
         PreparedTarget::parse(&args.target, args.protocol.map(Into::into), Direction::Push)?;
     validate_timeout("connect_timeout", global.connect_timeout)?;
@@ -34,10 +43,25 @@ pub async fn execute(global: GlobalOpts, args: PushArgs) -> ClientResult<Pipelin
         PushSourceKind::Flv => Some(FileInputFormat::Flv),
         PushSourceKind::Mp4 => Some(FileInputFormat::Mp4),
         PushSourceKind::Ts => Some(FileInputFormat::Ts),
+        PushSourceKind::Ivf => Some(FileInputFormat::Ivf),
     };
+    if format.is_none() && args.input.as_deref().is_some_and(IvfInput::has_extension) {
+        return Err(ClientError::InvalidArgument(
+            "IVF files require --source ivf --ivf-pts-as-dts <LAST_DURATION_TICKS>".into(),
+        ));
+    }
+    if args.ivf_pts_as_dts.is_some() && format != Some(FileInputFormat::Ivf) {
+        return Err(ClientError::InvalidArgument(
+            "--ivf-pts-as-dts requires --source ivf".into(),
+        ));
+    }
+    if format == Some(FileInputFormat::Ivf) && !matches!(target.endpoint, Endpoint::Cmaf(_)) {
+        return Err(ClientError::InvalidArgument(
+            "AV2 IVF publishing requires --protocol cmaf".into(),
+        ));
+    }
     let input = format.and(args.input.as_deref()).map(Path::new);
     let tap = prepare_outputs(input, [], global.tap_out.as_deref())?;
-    let cancel = CancellationToken::new();
     let setup_guard = cancel.clone().drop_guard();
 
     let source = if let Some(format) = format {
@@ -46,12 +70,14 @@ pub async fn execute(global: GlobalOpts, args: PushArgs) -> ClientResult<Pipelin
             input: args.input.ok_or_else(|| {
                 ClientError::InvalidArgument("file sources require --input <PATH_OR_->".into())
             })?,
+            ivf: args.ivf_pts_as_dts.map(IvfInput::Cmaf),
             loop_input: args.loop_input,
             pace: args.pace,
             video_track: args.video_track,
             audio_track: args.audio_track,
         }
-        .spawn(&global, cancel.clone())?
+        .spawn(&global, cancel.clone())
+        .await?
     } else {
         let mut synthetic = args.synthetic.clone();
         if synthetic.audio.is_none() && matches!(target.endpoint, Endpoint::Gb28181(_)) {
@@ -77,8 +103,7 @@ pub async fn execute(global: GlobalOpts, args: PushArgs) -> ClientResult<Pipelin
     let sink = spawn_protocol_push_sink(push_cfg, tap.producer(), cancel.clone())?;
     let tap = tap.start()?;
     let _ = setup_guard.disarm();
-    let pipeline = run_with_tap(source, vec![sink], args.duration, None, cancel.clone(), tap);
-    with_ctrl_c(&cancel, pipeline).await
+    run_with_tap(source, vec![sink], args.duration, None, cancel, tap).await
 }
 
 pub async fn run(global: GlobalOpts, args: PushArgs) -> ClientResult<()> {

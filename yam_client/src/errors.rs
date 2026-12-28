@@ -183,6 +183,10 @@ pub enum ClientError {
     NoTsMedia,
 
     #[context]
+    #[error("local AV2 IVF input failed")]
+    IvfInput,
+
+    #[context]
     #[error("local MP4 input failed")]
     Mp4Input,
 
@@ -348,6 +352,7 @@ impl ClientError {
             }
             Self::HttpFlv(error) => error.diagnostic_or("client.httpflv"),
             Self::HttpFmp4(error) => error.diagnostic_or("client.httpfmp4"),
+            Self::IvfInput(error) => error.diagnostic_or("ivf.input"),
             Self::TsInput(error) => error.diagnostic_or("mpegts.input"),
             Self::MpegTs(error) => error.diagnostic_or("client.mpegts"),
             Self::MpegTsAdapter(error) => error.diagnostic_or("client.mpegts_adapter"),

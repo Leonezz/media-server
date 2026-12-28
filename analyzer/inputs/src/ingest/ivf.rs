@@ -1,5 +1,5 @@
 use crate::index::BuiltinSession;
-use ivf_formats::{IvfFrameHeader, IvfHeader, IvfHeaderError};
+use ivf_formats::{AV2_FOURCC, IvfFrameHeader, IvfHeader, IvfHeaderError};
 use wire_codec::{ByteReader, WireCodecError, WireDecode};
 use yams_diagnostics::ResultExt;
 
@@ -103,7 +103,6 @@ pub(crate) fn read(
         }
     };
     // SVT-AV2 0.1 writes AV02 and a sequence of Annex B OBUs per IVF record.
-    const AV2_FOURCC: &[u8; 4] = b"AV02";
     let codec = match &header.fourcc {
         b"AV01" => bindings.identify(VideoCodecCommon::AV1),
         AV2_FOURCC => bindings.identify(VideoCodecCommon::AV2),

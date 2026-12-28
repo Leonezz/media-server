@@ -1,7 +1,7 @@
 use std::{
     ffi::OsStr,
     net::SocketAddr,
-    num::{ParseFloatError, ParseIntError},
+    num::{NonZeroU64, ParseFloatError, ParseIntError},
     path::PathBuf,
     time::{Duration, TryFromFloatSecsError},
 };
@@ -197,7 +197,9 @@ pub enum OutputFormat {
 
 #[derive(Debug, Clone, Subcommand)]
 pub enum Command {
-    /// Push a synthetic, FLV, MP4/fMP4, or MPEG-TS source to RTMP, RTSP, SRT, RIST, CMAF, WHIP, MoQ, or GB/T 28181
+    /// Push a synthetic, FLV, MP4/fMP4, MPEG-TS, or AV02 IVF source to a compatible ingest protocol
+    ///
+    /// Targets include RTMP, RTSP, SRT, RIST, CMAF, WHIP, MoQ, or GB/T 28181. AV02 IVF requires CMAF.
     ///
     /// WHIP auto-detection negotiates tracks from media samples and configuration.
     /// A new track after negotiation ends the command with webrtc.whip_tracks_changed.
@@ -205,7 +207,7 @@ pub enum Command {
     Push(PushArgs),
     /// Pull media from HTTP-FLV, HTTP-fMP4, MPEG-TS, HLS, DASH, RTMP, RTSP, WHEP, or MoQ with assertions and optional file capture
     Pull(Box<PullArgs>),
-    /// Connect any input source (synthetic, FLV/MP4/MPEG-TS/stdin, or live pull URL) to one or more output sinks
+    /// Connect an input source (synthetic, FLV/MP4/MPEG-TS/AV02 IVF, stdin, or live pull URL) to one or more output sinks
     ///
     /// If an auto-detected WHIP output receives a new track after negotiation,
     /// webrtc.whip_tracks_changed stops all outputs. Existing recording files
@@ -245,6 +247,7 @@ pub enum PushSourceKind {
     Flv,
     Mp4,
     Ts,
+    Ivf,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
@@ -252,6 +255,7 @@ pub enum FileInputFormat {
     Flv,
     Mp4,
     Ts,
+    Ivf,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
@@ -414,6 +418,11 @@ impl Default for SyntheticArgs {
     }
 }
 
+const IVF_CLOCK_HELP: &str = "Required only for experimental AV02 IVF files. IVF carries only PTS. \
+    Explicitly assign DTS = PTS and supply the last picture duration in IVF timebase ticks. \
+    Requires strictly increasing PTS, single-layer video starting at a closed keyframe, \
+    one leading temporal delimiter and one immediately displayed picture per record.";
+
 debug_options!(
     PushArgs, protocol, source, loop_input, pace, duration, ice_policy
 );
@@ -432,17 +441,21 @@ pub struct PushArgs {
     #[arg(long, value_enum, default_value_t = PushSourceKind::Synthetic)]
     pub source: PushSourceKind,
 
-    /// File path (FLV, MP4, fMP4, or MPEG-TS), or `-` for stdin (FLV, streaming fMP4, or MPEG-TS).
+    /// File path (FLV, MP4, fMP4, MPEG-TS, or AV02 IVF), or `-` for stdin (FLV, streaming fMP4, or MPEG-TS).
     /// For VVC in MPEG-TS use `--source ts --input sample.ts` with RTSP, SRT, or RIST.
-    /// For experimental single-layer AV2 files use `--source mp4 --protocol cmaf`.
+    /// For experimental single-layer AV2 use `--protocol cmaf` with `--source mp4` or `--source ivf --ivf-pts-as-dts N`.
+    /// IVF requires a regular file and is checked in full before publishing.
     #[arg(short, long, value_name = "PATH_OR_-")]
     pub input: Option<String>,
 
-    /// Loop FLV, MP4, fMP4, or MPEG-TS file input
+    #[arg(long, value_name = "LAST_DURATION_TICKS", help = IVF_CLOCK_HELP)]
+    pub ivf_pts_as_dts: Option<NonZeroU64>,
+
+    /// Loop local file input
     #[arg(long = "loop")]
     pub loop_input: bool,
 
-    /// Pacing mode for FLV/MP4/fMP4/MPEG-TS file or stdin input
+    /// Pacing mode for file or stdin input
     #[arg(long, value_enum, default_value_t = PaceMode::Realtime)]
     pub pace: PaceMode,
 
@@ -618,7 +631,7 @@ debug_options!(
 
 #[derive(Clone, Args)]
 pub struct PipeArgs {
-    /// Input source (`synthetic`, `file.flv`, `file.mp4`, `file.ts`, `-` for stdin, or live pull URL)
+    /// Input source (`synthetic`, `file.flv`, `file.mp4`, `file.ts`, `file.ivf`, `-` for stdin, or live pull URL)
     #[arg(short, long, value_name = "INPUT")]
     pub input: String,
 
@@ -629,6 +642,9 @@ pub struct PipeArgs {
 
     /// Override the local input container (`.ts` selects MPEG-TS, stdin defaults to FLV).
     /// Use `--in-format ts -i -` for MPEG-TS on stdin.
+    /// AV02 IVF requires `--in-format ivf --ivf-pts-as-dts N` and a regular
+    /// file. The full file is checked before any output is opened.
+    /// Valid IVF outputs are MP4, fMP4, CMAF, stats and discard.
     #[arg(long, value_enum)]
     pub in_format: Option<FileInputFormat>,
 
@@ -644,11 +660,14 @@ pub struct PipeArgs {
     #[arg(long, value_enum)]
     pub out_protocol: Option<ProtocolChoice>,
 
-    /// Loop FLV, MP4, or MPEG-TS file input
+    #[arg(long, value_name = "LAST_DURATION_TICKS", help = IVF_CLOCK_HELP)]
+    pub ivf_pts_as_dts: Option<NonZeroU64>,
+
+    /// Loop local file input
     #[arg(long = "loop")]
     pub loop_input: bool,
 
-    /// Pacing mode for FLV/MP4/MPEG-TS file or stdin input
+    /// Pacing mode for file or stdin input
     #[arg(long, value_enum, default_value_t = PaceMode::Realtime)]
     pub pace: PaceMode,
 

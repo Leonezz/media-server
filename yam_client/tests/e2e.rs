@@ -447,6 +447,7 @@ async fn push_and_pull_with_assertions_and_flv_capture() {
             protocol: None,
             source: PushSourceKind::Synthetic,
             input: None,
+            ivf_pts_as_dts: None,
             loop_input: false,
             pace: PaceMode::Realtime,
             video_track: None,
@@ -559,6 +560,7 @@ async fn pipe_relays_live_stream_to_multiple_sinks() {
             protocol: None,
             source: PushSourceKind::Synthetic,
             input: None,
+            ivf_pts_as_dts: None,
             loop_input: false,
             pace: PaceMode::Realtime,
             video_track: None,
@@ -587,6 +589,7 @@ async fn pipe_relays_live_stream_to_multiple_sinks() {
             out_format: None,
             in_protocol: None,
             out_protocol: None,
+            ivf_pts_as_dts: None,
             loop_input: false,
             pace: PaceMode::Realtime,
             video_track: None,
@@ -1231,6 +1234,7 @@ async fn e2e_mp4_input_push_and_pipe() {
             out_format: None,
             in_protocol: None,
             out_protocol: None,
+            ivf_pts_as_dts: None,
             loop_input: false,
             pace: PaceMode::Asap,
             video_track: None,
@@ -1263,6 +1267,7 @@ async fn e2e_mp4_input_push_and_pipe() {
             protocol: None,
             source: PushSourceKind::Mp4,
             input: Some(mp4_path.display().to_string()),
+            ivf_pts_as_dts: None,
             loop_input: true,
             pace: PaceMode::Realtime,
             video_track: None,
@@ -1703,6 +1708,7 @@ async fn e2e_fmp4_input_push_and_pipe() {
             out_format: None,
             in_protocol: None,
             out_protocol: None,
+            ivf_pts_as_dts: None,
             loop_input: false,
             pace: PaceMode::Asap,
             video_track: None,
@@ -1739,6 +1745,7 @@ async fn e2e_fmp4_input_push_and_pipe() {
             protocol: None,
             source: PushSourceKind::Mp4,
             input: Some(fmp4_path.display().to_string()),
+            ivf_pts_as_dts: None,
             loop_input: true,
             pace: PaceMode::Realtime,
             video_track: None,
@@ -1834,6 +1841,7 @@ async fn e2e_pull_and_pipe_output_mp4_and_fmp4() {
             out_format: None,
             in_protocol: None,
             out_protocol: None,
+            ivf_pts_as_dts: None,
             loop_input: false,
             pace: PaceMode::Realtime,
             video_track: None,
@@ -1887,6 +1895,7 @@ async fn e2e_pull_and_pipe_output_mp4_and_fmp4() {
             protocol: None,
             source: PushSourceKind::Synthetic,
             input: None,
+            ivf_pts_as_dts: None,
             loop_input: false,
             pace: PaceMode::Realtime,
             video_track: None,
@@ -2021,10 +2030,25 @@ async fn short_video_only_av2_files_publish_over_cmaf_before_eof() {
     fragmented.finish().unwrap();
 
     let srv = TestServer::start().await;
-    for (stream, input) in [("push", mp4), ("pipe", fmp4)] {
+    let av02 = dir.path().join("source.ivf");
+    std::fs::write(&av02, local_ivf::key_sequence(SAMPLES as u32)).unwrap();
+    for (stream, input) in [("push", mp4), ("pipe", fmp4), ("ivf", av02)] {
         let ingest = format!("{}/cmaf/v1/live/{stream}", srv.http_base());
         let input = input.to_str().unwrap();
         let cli = match stream {
+            "ivf" => ClientCli::try_parse_from([
+                "yam_client",
+                "push",
+                &ingest,
+                "--protocol",
+                "cmaf",
+                "--source",
+                "ivf",
+                "--input",
+                input,
+                "--ivf-pts-as-dts",
+                "1",
+            ]),
             "push" => ClientCli::try_parse_from([
                 "yam_client",
                 "push",
@@ -2088,7 +2112,11 @@ async fn short_video_only_av2_files_publish_over_cmaf_before_eof() {
         .unwrap();
         let source = sent.source.detail.unwrap();
         assert_eq!(source["video_codec"], "AV2");
-        assert_eq!(source["is_fragmented"], stream == "pipe");
+        if stream == "ivf" {
+            assert_eq!(source["ivf_pts_as_dts"], true);
+        } else {
+            assert_eq!(source["is_fragmented"], stream == "pipe");
+        }
         assert!(source["audio_track_id"].is_null());
         let upload = &sent.sinks[0];
         assert_eq!(upload.kind, "cmaf-push");
@@ -2116,6 +2144,7 @@ async fn e2e_cmaf_ingest_and_httpfmp4_pull_cross_protocol() {
             protocol: Some(yam_client::cli::ProtocolChoice::Cmaf),
             source: PushSourceKind::Synthetic,
             input: None,
+            ivf_pts_as_dts: None,
             loop_input: false,
             pace: PaceMode::Realtime,
             video_track: None,
@@ -2226,6 +2255,7 @@ async fn e2e_cmaf_ingest_and_httpfmp4_pull_cross_protocol() {
             protocol: None,
             source: PushSourceKind::Synthetic,
             input: None,
+            ivf_pts_as_dts: None,
             loop_input: false,
             pace: PaceMode::Realtime,
             video_track: None,
@@ -2320,6 +2350,7 @@ async fn e2e_hls_pull_and_cross_protocol() {
             protocol: Some(yam_client::cli::ProtocolChoice::Cmaf),
             source: PushSourceKind::Synthetic,
             input: None,
+            ivf_pts_as_dts: None,
             loop_input: false,
             pace: PaceMode::Realtime,
             video_track: None,
@@ -2431,6 +2462,7 @@ async fn e2e_dash_pull_and_cross_protocol() {
             protocol: Some(yam_client::cli::ProtocolChoice::Cmaf),
             source: PushSourceKind::Synthetic,
             input: None,
+            ivf_pts_as_dts: None,
             loop_input: false,
             pace: PaceMode::Realtime,
             video_track: None,
@@ -2658,6 +2690,7 @@ async fn webrtc_and_moq_reports_cover_bounded_runs_user_cancellation_and_empty_i
                     protocol,
                     source: PushSourceKind::Flv,
                     input: Some(empty_flv.display().to_string()),
+                    ivf_pts_as_dts: None,
                     loop_input: false,
                     pace: PaceMode::Asap,
                     video_track: None,
@@ -2716,6 +2749,7 @@ async fn webrtc_and_moq_reports_cover_bounded_runs_user_cancellation_and_empty_i
                     protocol,
                     source: PushSourceKind::Synthetic,
                     input: None,
+                    ivf_pts_as_dts: None,
                     loop_input: false,
                     pace: PaceMode::Realtime,
                     video_track: None,
@@ -3002,6 +3036,7 @@ async fn synthetic_gb28181_push_defaults_to_pcmu_and_explicit_opus_fails_closed(
         protocol: None,
         source: PushSourceKind::Synthetic,
         input: None,
+        ivf_pts_as_dts: None,
         loop_input: false,
         pace: PaceMode::Realtime,
         video_track: None,
@@ -3047,6 +3082,9 @@ async fn synthetic_gb28181_push_defaults_to_pcmu_and_explicit_opus_fails_closed(
 
     tasks.shutdown().await;
 }
+
+#[path = "e2e/local_ivf.rs"]
+mod local_ivf;
 
 #[path = "e2e/local_ts.rs"]
 mod local_ts;
