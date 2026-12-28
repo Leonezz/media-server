@@ -86,10 +86,25 @@ fn deadline(start: Instant, limit: Duration) -> Option<Instant> {
     }
 }
 
+/// Independent cutoffs for the same downstream object. Cache freshness
+/// constrains the first accepted record byte (§10.3). Delivery timeout
+/// constrains the last (§5.2). Datagram submission is atomic.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct ForwardingDeadlines {
+    pub start_by: Option<Instant>,
+    pub finish_by: Option<Instant>,
+}
+
+impl ForwardingDeadlines {
+    pub(super) fn earliest(self) -> Option<Instant> {
+        self.start_by.into_iter().chain(self.finish_by).min()
+    }
+}
+
 /// Offsets are MOQT bytes, excluding the WebTransport stream prefix. QUIC
 /// only accepts a contiguous prefix, even when the driver batches records.
 #[derive(Debug, Default)]
-pub(super) struct SubgroupDeadlines {
+pub(super) struct StreamDeadlines {
     queued: u64,
     accepted: u64,
     prefix: usize,
@@ -97,9 +112,24 @@ pub(super) struct SubgroupDeadlines {
     pub(super) fin: Option<Instant>,
 }
 
-impl SubgroupDeadlines {
-    pub(super) fn queue(&mut self, bytes: usize, expires: Option<Instant>) -> bool {
+impl StreamDeadlines {
+    pub(super) fn queue(
+        &mut self,
+        header: usize,
+        bytes: usize,
+        deadlines: ForwardingDeadlines,
+    ) -> bool {
+        debug_assert!(header < bytes);
+        let first = self.queued.saturating_add(header as u64).saturating_add(1);
         self.queued = self.queued.saturating_add(bytes as u64);
+        self.until(first, deadlines.start_by) && self.until(self.queued, deadlines.finish_by)
+    }
+
+    pub(super) fn start_record(&mut self, offset: usize, expires: Option<Instant>) -> bool {
+        self.until(offset as u64 + 1, expires)
+    }
+
+    fn until(&mut self, end: u64, expires: Option<Instant>) -> bool {
         if let Some(at) = expires {
             // A later object with a shorter deadline subsumes all earlier,
             // less restrictive entries. Expiry always resets the whole stream.
@@ -109,12 +139,16 @@ impl SubgroupDeadlines {
             if self.writes.len() >= MAX_PENDING_STREAMS {
                 return false;
             }
-            self.writes.push_back((self.queued, at));
+            self.writes.push_back((end, at));
         }
         true
     }
 
-    fn written(&mut self, bytes: usize) {
+    pub(super) fn set_prefix(&mut self, bytes: usize) {
+        self.prefix = bytes;
+    }
+
+    pub(super) fn written(&mut self, bytes: usize) {
         let skip = bytes.min(self.prefix);
         self.prefix -= skip;
         self.accepted = self.accepted.saturating_add((bytes - skip) as u64);
@@ -138,14 +172,14 @@ impl SubgroupDeadlines {
 }
 
 impl MoqtSessionEngine {
-    fn clocks(&mut self, id: StreamId) -> Option<&mut SubgroupDeadlines> {
+    fn clocks(&mut self, id: StreamId) -> Option<&mut StreamDeadlines> {
         let key = self.uni_stream_to_subgroup.get(&id)?;
         Some(&mut self.outbound_subgroups.get_mut(key)?.deadlines)
     }
 
     pub(crate) fn set_subgroup_prefix(&mut self, id: StreamId, bytes: usize) {
         if let Some(clocks) = self.clocks(id) {
-            clocks.prefix = bytes;
+            clocks.set_prefix(bytes);
         }
     }
 
@@ -167,6 +201,7 @@ impl MoqtSessionEngine {
     }
 
     pub(super) fn expire_forwarding(&mut self) {
+        self.expire_fetches();
         let expired: Vec<_> = self
             .outbound_subgroups
             .iter()

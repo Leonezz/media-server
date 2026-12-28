@@ -335,6 +335,97 @@ fn a_fetch_can_use_the_full_vi64_coordinate_range() {
     );
 }
 
+#[test]
+fn malformed_publish_done_ends_sibling_fetch_without_resetting_its_own_request() {
+    for direct_publish in [false, true] {
+        let (mut publisher, mut subscriber) = pair();
+        let (id, sid) = if direct_publish {
+            let (id, alias) = publisher.send_publish(track(), vec![], vec![]).unwrap();
+            let sid = open(&mut publisher, &mut subscriber, id);
+            subscriber.accept_publish(id, track(), alias);
+            subscriber.drain_actions();
+            (id, sid)
+        } else {
+            std::mem::swap(&mut subscriber, &mut publisher);
+            let id = subscriber
+                .send_server_subscribe(track(), Default::default())
+                .unwrap();
+            let sid = open(&mut subscriber, &mut publisher, id);
+            publisher
+                .accept_subscribe(id, &track(), None, vec![])
+                .unwrap();
+            let MoqtTransportAction::WriteStream { bytes, .. } =
+                publisher.drain_actions().pop().unwrap()
+            else {
+                panic!("missing SUBSCRIBE_OK")
+            };
+            subscriber.handle_bi_stream_data(sid, &bytes, false);
+            subscriber.drain_events();
+            (id, sid)
+        };
+        let fetch = subscriber
+            .send_fetch(
+                track(),
+                LocationFilter::None,
+                Default::default(),
+                GroupOrder::Ascending,
+                vec![],
+            )
+            .unwrap();
+        let fetch_sid = StreamId::new(
+            if direct_publish {
+                Side::Server
+            } else {
+                Side::Client
+            },
+            Dir::Bi,
+            fetch.0 / 2,
+        );
+        subscriber.drain_actions();
+        subscriber.register_opened_bi_stream(fetch, fetch_sid);
+        // A malformed track must terminate immediately, regardless of the
+        // advertised count. The original request still completes by FIN.
+        subscriber.handle_bi_stream_data(sid, &[0x0b, 3, 0x12, 1, 0], true);
+        let poll = subscriber.poll();
+        assert_eq!(poll.events.len(), 2, "{poll:?}");
+        assert!(poll.events.contains(&MoqtSessionEvent::PublishDone {
+            request_id: id,
+            status_code: PublishDoneCode::MalformedTrack,
+            stream_count: 1,
+        }));
+        assert!(poll.events.iter().any(|event| matches!(event,
+            MoqtSessionEvent::RequestRejected {
+                request_id, error_code: RequestErrorCode::MalformedTrack, ..
+            } if *request_id == fetch
+        )));
+        assert!(poll.actions.contains(&MoqtTransportAction::StopSending {
+            stream_id: fetch_sid,
+            code: StreamResetErrorCode::MalformedTrack,
+        }));
+        let terminal: Vec<_> = poll
+            .actions
+            .into_iter()
+            .filter(|action| {
+                matches!(action,
+                    MoqtTransportAction::WriteStream { stream_id, .. } |
+                    MoqtTransportAction::ResetStream { stream_id, .. } |
+                    MoqtTransportAction::StopSending { stream_id, .. } if *stream_id == sid
+                )
+            })
+            .collect();
+        assert_eq!(
+            terminal,
+            [MoqtTransportAction::WriteStream {
+                stream_id: sid,
+                bytes: Bytes::new(),
+                fin: true,
+            }]
+        );
+        assert!(!subscriber.is_closed());
+        assert!(!subscriber.has_draining_subscriptions());
+    }
+}
+
 fn open_object_fetch(
     client: &mut MoqtSessionEngine,
     server: &mut MoqtSessionEngine,
@@ -410,8 +501,15 @@ fn object_fetch_preserves_descending_gaps_end_markers_and_property_octets() {
         (FetchObjectRecord::EndOfGroup, Bytes::new()),
     ];
     let properties = vec![RawKeyValuePair::odd(0x61, Bytes::from_static(b"track")).unwrap()];
-    assert!(server.accept_object_fetch(id, order, largest, properties.clone(), &records));
-    assert!(!server.accept_object_fetch(id, order, largest, vec![], &records));
+    assert!(server.accept_object_fetch(
+        id,
+        order,
+        largest,
+        properties.clone(),
+        &records,
+        Default::default()
+    ));
+    assert!(!server.accept_object_fetch(id, order, largest, vec![], &records, Default::default()));
     let actions = server.drain_actions();
     let [
         MoqtTransportAction::WriteStream {
@@ -497,7 +595,14 @@ fn object_fetch_rejects_invalid_batches_and_track_properties_on_only_the_request
         ),
     ] {
         let (id, sid) = open_object_fetch(&mut client, &mut server, order);
-        assert!(!server.accept_object_fetch(id, order, None, properties, &[record.clone(), tail]));
+        assert!(!server.accept_object_fetch(
+            id,
+            order,
+            None,
+            properties,
+            &[record.clone(), tail],
+            Default::default()
+        ));
         let actions = server.drain_actions();
         let [
             MoqtTransportAction::WriteStream {
@@ -526,7 +631,7 @@ fn empty_object_fetch_fin_and_cancellation_follow_the_original_request() {
     let order = GroupOrder::Ascending;
     let (cancelled, sid) = open_object_fetch(&mut client, &mut server, order);
     server.notify_stream_stopped(sid);
-    assert!(!server.accept_object_fetch(cancelled, order, None, vec![], &[]));
+    assert!(!server.accept_object_fetch(cancelled, order, None, vec![], &[], Default::default()));
     assert!(server.outbound_fetches.is_empty());
     server.poll();
 
@@ -538,7 +643,7 @@ fn empty_object_fetch_fin_and_cancellation_follow_the_original_request() {
         .send_fetch(track(), filter, Default::default(), order, vec![])
         .unwrap();
     let sid = open(&mut client, &mut server, id);
-    assert!(server.accept_object_fetch(id, order, None, vec![], &[]));
+    assert!(server.accept_object_fetch(id, order, None, vec![], &[], Default::default()));
     let actions = server.drain_actions();
     let [
         MoqtTransportAction::WriteStream { fin: false, .. },
@@ -586,7 +691,8 @@ fn queued_streams_share_the_fetch_byte_limit_before_the_driver_polls() {
         order,
         Some(Location::ZERO),
         vec![],
-        &[relay_record(0, 0, None)]
+        &[relay_record(0, 0, None)],
+        Default::default()
     ));
     let actions = server.drain_actions();
     assert_eq!(actions.len(), MAX_PENDING_STREAMS + 1);
@@ -618,7 +724,7 @@ fn object_fill_failure_resets_after_the_header_and_leaves_the_subscription_activ
             .unwrap();
         let sid = open(&mut client, &mut server, id);
         let mut records = vec![relay_record(0, 0, Some(7))];
-        assert!(!server.fulfill_object_fill(id, order, &records));
+        assert!(!server.fulfill_object_fill(id, order, &records, Default::default()));
         server
             .accept_subscribe(id, &track(), Some(Location::ZERO), vec![])
             .unwrap();
@@ -635,8 +741,11 @@ fn object_fill_failure_resets_after_the_header_and_leaves_the_subscription_activ
                 Bytes::from_static(&[0x60, 6]),
             ));
         }
-        assert_eq!(server.fulfill_object_fill(id, order, &records), valid);
-        assert!(!server.fulfill_object_fill(id, order, &records));
+        assert_eq!(
+            server.fulfill_object_fill(id, order, &records, Default::default()),
+            valid
+        );
+        assert!(!server.fulfill_object_fill(id, order, &records, Default::default()));
         let actions = server.drain_actions();
         let [
             MoqtTransportAction::OpenUniDataStream {
@@ -708,7 +817,12 @@ fn publish_done_waits_for_the_promised_fill_even_if_the_upstream_is_still_pendin
     client.handle_bi_stream_data(sid, &bytes, fin);
     client.drain_events();
     server.finish_subscription(id, PublishDoneCode::TrackEnded);
-    assert!(!server.fulfill_object_fill(id, GroupOrder::Ascending, &[relay_record(0, 0, None)]));
+    assert!(!server.fulfill_object_fill(
+        id,
+        GroupOrder::Ascending,
+        &[relay_record(0, 0, None)],
+        Default::default()
+    ));
     let actions = server.drain_actions();
     let [
         MoqtTransportAction::OpenUniDataStream {
@@ -777,7 +891,7 @@ fn a_half_closed_fetch_can_still_stop_the_in_flight_response() {
         .unwrap();
     let sid = deliver_request(&mut client, &mut server, id, true);
     assert_eq!(server.poll().events.len(), 1);
-    assert!(server.accept_object_fetch(id, order, None, vec![], &[]));
+    assert!(server.accept_object_fetch(id, order, None, vec![], &[], Default::default()));
     let actions = server.drain_actions();
     assert!(matches!(
         actions.as_slice(),
@@ -800,7 +914,7 @@ fn a_stopped_fetch_data_stream_resets_its_request_once() {
     let (mut client, mut server) = pair();
     let order = GroupOrder::Ascending;
     let (id, sid) = open_object_fetch(&mut client, &mut server, order);
-    assert!(server.accept_object_fetch(id, order, None, vec![], &[]));
+    assert!(server.accept_object_fetch(id, order, None, vec![], &[], Default::default()));
     server.drain_actions();
     server.notify_fetch_stopped(id);
     server.notify_stream_stopped(sid);
@@ -822,7 +936,7 @@ fn unsupported_fetch_update_aborts_the_data_without_resetting_the_session() {
     let (mut client, mut server) = pair();
     let order = GroupOrder::Ascending;
     let (id, sid) = open_object_fetch(&mut client, &mut server, order);
-    assert!(server.accept_object_fetch(id, order, None, vec![], &[]));
+    assert!(server.accept_object_fetch(id, order, None, vec![], &[], Default::default()));
     server.drain_actions();
     let update = RequestStreamMessage::RequestUpdate(RequestUpdateMessage {
         request_id: RequestId(2),
@@ -842,4 +956,157 @@ fn unsupported_fetch_update_aborts_the_data_without_resetting_the_session() {
     } if *stream_id == sid && matches!(RequestStreamMessage::decode_exact(bytes.clone()).unwrap(),
         RequestStreamMessage::RequestError(error) if error.error_code == RequestErrorCode::NotSupported))));
     assert!(!server.peer_request_active(id));
+}
+
+#[test]
+fn malformed_history_withdraws_queued_bytes_and_never_reopens_an_accepted_stream() {
+    use wire_codec::WireEncode;
+
+    for fill in [false, true] {
+        for handed_off in [false, true] {
+            let (mut client, mut server) = pair();
+            let order = GroupOrder::Ascending;
+            let records = [relay_record(0, 0, None)];
+            let (id, sid) = if fill {
+                let id = client
+                    .send_server_subscribe(track(), Default::default())
+                    .unwrap();
+                let sid = open(&mut client, &mut server, id);
+                server
+                    .accept_subscribe(id, &track(), Some(Location::ZERO), vec![])
+                    .unwrap();
+                assert!(server.fulfill_object_fill(id, order, &records, Default::default()));
+                (id, sid)
+            } else {
+                let (id, sid) = open_object_fetch(&mut client, &mut server, order);
+                assert!(server.accept_object_fetch(
+                    id,
+                    order,
+                    Some(Location::ZERO),
+                    vec![],
+                    &records,
+                    Default::default()
+                ));
+                (id, sid)
+            };
+            if handed_off {
+                server.drain_actions();
+            }
+            assert!(server.has_outbound_fetch(id));
+            server.fail_malformed_fetch(id);
+            server.fail_malformed_fetch(id);
+            let actions = server.drain_actions();
+            if handed_off {
+                assert_eq!(actions, [MoqtTransportAction::FailFetch { request_id: id }]);
+            } else {
+                let header = FetchHeader { request_id: id }.encode_to_bytes().unwrap();
+                assert!(
+                    matches!(
+                        actions.as_slice(),
+                        [.., MoqtTransportAction::WriteStream { fin: false, .. },
+                         MoqtTransportAction::OpenUniDataStream { initial_bytes, fin: false, .. }]
+                         if *initial_bytes == header
+                    ),
+                    "{actions:?}"
+                );
+            }
+            assert_eq!(
+                server.fetch_reset_code(id),
+                Some(StreamResetErrorCode::MalformedTrack)
+            );
+            server.notify_fetch_finished(id);
+            server.fail_malformed_fetch(id);
+            assert!(!server.has_outbound_fetch(id));
+            let terminal = server.drain_actions();
+            if fill {
+                assert!(terminal.is_empty());
+                assert!(server.peer_request_active(id));
+            } else {
+                assert!(matches!(terminal.as_slice(),
+                     [MoqtTransportAction::WriteStream { stream_id, bytes, fin: true }]
+                     if *stream_id == sid && bytes.is_empty()));
+            }
+        }
+    }
+}
+
+#[test]
+fn cached_history_starts_each_record_separately_and_only_fin_proves_a_trailing_gap() {
+    use wire_codec::WireEncode;
+    for fin_accepted in [false, true] {
+        let (mut client, mut server) = pair();
+        let order = GroupOrder::Ascending;
+        let (id, _) = open_object_fetch(&mut client, &mut server, order);
+        let first = server.now + Duration::from_millis(3);
+        let second = first + Duration::from_millis(8);
+        let fin = second + Duration::from_millis(6);
+        let deadlines = FetchDeadlines {
+            start_by: vec![Some(first), Some(second)],
+            fin_by: Some(fin),
+        };
+        let records = [relay_record(0, 0, None), relay_record(0, 1, None)];
+        assert!(server.accept_object_fetch(id, order, None, vec![], &records, deadlines));
+        let actions = server.drain_actions();
+        let Some(MoqtTransportAction::OpenUniDataStream { initial_bytes, .. }) = actions.last()
+        else {
+            panic!("{actions:?}")
+        };
+        let n = FetchHeader { request_id: id }
+            .encode_to_bytes()
+            .unwrap()
+            .len();
+        server.set_fetch_prefix(id, 3);
+        server.accepted_fetch_bytes(id, n + 3);
+        assert_eq!(server.next_timeout(), Some(first));
+        server.accepted_fetch_bytes(id, 1);
+        assert_eq!(server.next_timeout(), Some(second));
+        server.handle_timeout(first);
+        assert!(server.writable_fetch(id, first));
+        server.accepted_fetch_bytes(id, initial_bytes.len() - n - 1);
+        assert_eq!(server.next_timeout(), Some(fin));
+        if fin_accepted {
+            server.accepted_fetch_fin(id);
+        }
+        server.handle_timeout(fin);
+        assert_eq!(server.next_timeout(), None);
+        if fin_accepted {
+            assert!(server.drain_actions().is_empty());
+        } else {
+            assert_eq!(
+                server.drain_actions(),
+                [MoqtTransportAction::FailFetch { request_id: id }]
+            );
+            assert_eq!(
+                server.fetch_reset_code(id),
+                Some(StreamResetErrorCode::InternalError)
+            );
+        }
+        server.notify_fetch_finished(id);
+        assert!(!server.has_outbound_fetch(id));
+    }
+}
+
+#[test]
+fn a_cached_empty_response_must_not_report_expired_absence_as_success() {
+    use wire_codec::WireEncode;
+    let (mut client, mut server) = pair();
+    let order = GroupOrder::Ascending;
+    let (id, _) = open_object_fetch(&mut client, &mut server, order);
+    let now = server.now;
+    let deadlines = FetchDeadlines {
+        start_by: vec![],
+        fin_by: Some(now),
+    };
+    assert!(server.accept_object_fetch(id, order, None, vec![], &[], deadlines));
+    let wire = FetchHeader { request_id: id }.encode_to_bytes().unwrap();
+    assert!(
+        matches!(server.drain_actions().last(), Some(MoqtTransportAction::OpenUniDataStream {
+        initial_bytes, fin: false, ..
+    }) if initial_bytes == &wire)
+    );
+    assert_eq!(
+        server.fetch_reset_code(id),
+        Some(StreamResetErrorCode::InternalError)
+    );
+    assert_eq!(server.next_timeout(), None);
 }

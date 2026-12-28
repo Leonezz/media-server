@@ -91,7 +91,7 @@ impl Prefix {
         self.accepted += n.min(self.remaining());
     }
 
-    fn remaining(&self) -> usize {
+    pub(super) fn remaining(&self) -> usize {
         self.total - self.accepted
     }
 }
@@ -105,9 +105,13 @@ pub(super) struct DeferredReset {
 impl OutboundStreamBuffer {
     /// Detach a cancelled payload even when a flow-control window splits the
     /// WT prefix or MOQT header. A short slice could pin a whole GOP.
-    fn defer_reset(&mut self, reset: DeferredReset, mut remaining: usize) -> bool {
-        self.fin_pending = false;
+    fn defer_reset(&mut self, reset: DeferredReset, remaining: usize) -> bool {
         self.reset = Some(reset);
+        self.retain_prefix(remaining)
+    }
+
+    pub(super) fn retain_prefix(&mut self, mut remaining: usize) -> bool {
+        self.fin_pending = false;
         for bytes in self.partial.iter_mut().chain(self.chunks.iter_mut()) {
             if bytes.len() > remaining {
                 *bytes = Bytes::copy_from_slice(&bytes[..remaining]);
@@ -121,7 +125,12 @@ impl OutboundStreamBuffer {
 
 impl QuicMoqConnectionDriver {
     pub(super) fn finish_failed_fill(&mut self, now: Instant, id: StreamId, request: RequestId) {
-        self.reset_outbound(now, id, StreamResetErrorCode::InternalError);
+        let code = self
+            .moqt
+            .as_ref()
+            .and_then(|moqt| moqt.fetch_reset_code(request))
+            .unwrap_or(StreamResetErrorCode::InternalError);
+        self.reset_outbound(now, id, code);
         if let Some(moqt) = &mut self.moqt {
             moqt.notify_fetch_finished(request);
         }

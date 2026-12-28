@@ -73,6 +73,12 @@ pub(in crate::moqt_engine) struct LiveObject {
     pub payload: Bytes,
 }
 
+impl super::Subscription {
+    fn receives(&self, at: Location) -> bool {
+        !self.settings.paused && self.live.permits(at, at)
+    }
+}
+
 impl MoqtSessionEngine {
     pub(in crate::moqt_engine) fn bind_inbound_alias(
         &mut self,
@@ -191,6 +197,25 @@ impl MoqtSessionEngine {
         }
     }
 
+    pub(in crate::moqt_engine) fn note_live_start(
+        &mut self,
+        recipients: &SubgroupRecipients,
+        location: Location,
+    ) {
+        for &request_id in recipients.requests() {
+            if self
+                .subscriptions
+                .get(&request_id)
+                .is_some_and(|sub| sub.receives(location))
+            {
+                self.pending_events.push(MoqtSessionEvent::Object {
+                    request_id,
+                    event: ObjectEvent::Started { location },
+                });
+            }
+        }
+    }
+
     pub(in crate::moqt_engine) fn deliver_live_object(
         &mut self,
         mut object: LiveObject,
@@ -208,9 +233,9 @@ impl MoqtSessionEngine {
             .iter()
             .copied()
             .filter(|id| {
-                self.subscriptions.get(id).is_some_and(|sub| {
-                    !sub.settings.paused && sub.live.permits(object.location, object.location)
-                })
+                self.subscriptions
+                    .get(id)
+                    .is_some_and(|sub| sub.receives(object.location))
             })
             .peekable();
         let Some(&first) = matches.peek() else {

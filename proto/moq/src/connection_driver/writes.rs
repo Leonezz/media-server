@@ -238,7 +238,15 @@ impl QuicMoqConnectionDriver {
                 moqt.note_outbound_stream(&item.context, id);
                 moqt.register_opened_uni_stream(&item.context, id);
                 if let Some(prefix) = &prefix {
-                    moqt.set_subgroup_prefix(id, prefix.len());
+                    match item.context {
+                        OutboundUniContext::Fetch { request_id, .. } => {
+                            moqt.set_fetch_prefix(request_id, prefix.len())
+                        }
+                        OutboundUniContext::Subgroup { .. } => {
+                            moqt.set_subgroup_prefix(id, prefix.len())
+                        }
+                        OutboundUniContext::Control => {}
+                    }
                 }
             }
             self.enqueue_opening_write(now, id, prefix, item.initial_bytes, item.fin);
@@ -266,6 +274,50 @@ impl QuicMoqConnectionDriver {
         // A completed local FIN is still cancellable until it is acknowledged.
         for id in self.delivery.fetch_streams(request_id) {
             self.reset_outbound(now, id, StreamResetErrorCode::Cancelled);
+        }
+    }
+
+    /// Unlike a cancelled request, an accepted FETCH must still identify
+    /// its errored stream, including a Fill counted by PUBLISH_DONE.
+    pub(super) fn fail_fetch(&mut self, now: Instant, request_id: RequestId) {
+        if self
+            .moqt
+            .as_ref()
+            .and_then(|m| m.fetch_reset_code(request_id))
+            .is_none()
+        {
+            // A cancellation in the same batch supersedes the failed reply.
+            return;
+        }
+        if let Some(pending) = self.pending_uni_opens.iter_mut().find(|item| {
+            matches!(item.context, OutboundUniContext::Fetch { request_id: id, .. } if id == request_id)
+        }) {
+            let len = match pending.header_len() {
+                Ok(len) => len,
+                Err(error) => return self.fail_write(now, error),
+            };
+            pending.initial_bytes = Bytes::copy_from_slice(&pending.initial_bytes[..len]);
+            pending.fin = false;
+            return;
+        }
+        for id in self.delivery.fetch_streams(request_id) {
+            let remaining = self.reliable.prefixes.get(&id).map_or(0, Prefix::remaining);
+            if remaining == 0 {
+                self.finish_failed_fill(now, id, request_id);
+            } else if self
+                .send_buffers
+                .get_mut(&id)
+                .is_some_and(|buf| buf.retain_prefix(remaining))
+            {
+                // Keep the request live until Quinn accepts the last header
+                // byte. Flush then follows the ordinary header-only path.
+                self.flush_stream(now, id);
+            } else {
+                self.fail_write(
+                    now,
+                    MoqProtoError::Protocol("missing reliable fetch prefix"),
+                );
+            }
         }
     }
 
@@ -390,6 +442,18 @@ impl QuicMoqConnectionDriver {
         let Some(buf) = self.send_buffers.get_mut(&id) else {
             return;
         };
+        let fetch = self.delivery.fetch_request(id);
+        // A writable edge may beat the queued fail/cancel action. Only
+        // a normal data send has FIN pending. A reset still needs its prefix.
+        if buf.fin_pending
+            && let Some(request) = fetch
+            && self
+                .moqt
+                .as_ref()
+                .is_some_and(|m| !m.writable_fetch(request, now))
+        {
+            return;
+        }
         let mut send = self.conn.send_stream(id);
         let mut prefix = self.reliable.prefixes.get_mut(&id);
         match buf.flush(id, &mut self.delivery, |chunk| {
@@ -398,8 +462,12 @@ impl QuicMoqConnectionDriver {
                     if let Some(prefix) = prefix.as_deref_mut() {
                         prefix.advance(written.bytes);
                     }
-                    if subgroup && let Some(engine) = &mut self.moqt {
-                        engine.accepted_subgroup_bytes(id, written.bytes);
+                    if let Some(engine) = &mut self.moqt {
+                        if subgroup {
+                            engine.accepted_subgroup_bytes(id, written.bytes);
+                        } else if let Some(request) = fetch {
+                            engine.accepted_fetch_bytes(request, written.bytes);
+                        }
                     }
                     written.bytes
                 })
@@ -416,6 +484,9 @@ impl QuicMoqConnectionDriver {
                     if id.dir() == Dir::Uni
                         && let Some(moqt) = &mut self.moqt
                     {
+                        if let Some(request) = fetch {
+                            moqt.accepted_fetch_fin(request);
+                        }
                         if let Some(end) = moqt.subgroup_fin_deadline(id) {
                             self.delivery.subgroups.commit_by(id, end);
                         }

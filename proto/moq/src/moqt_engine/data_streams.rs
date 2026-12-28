@@ -77,6 +77,7 @@ enum Delivery {
 #[derive(Debug, Default)]
 pub(super) struct SubgroupTimes {
     scanned: usize,
+    announced: bool,
     headers: VecDeque<HeaderRun>,
 }
 
@@ -120,6 +121,7 @@ impl InboundUniState {
 
     fn take_subgroup_times(&mut self, len: usize, now: Instant) -> (Instant, Instant) {
         let times = &mut self.subgroup_times;
+        times.announced = false;
         let Some(run) = times.headers.front_mut() else {
             return (self.record_start.take().unwrap_or(now), now);
         };
@@ -184,6 +186,11 @@ impl MoqtSessionEngine {
                             subscription,
                         });
                         self.end_inbound_stream(subscription, id);
+                    } else if code == StreamResetErrorCode::MalformedTrack {
+                        // §12.1 applies to every request for this name from
+                        // the same publisher, even before FETCH receives OK.
+                        let track = fetch.track.clone();
+                        self.cancel_malformed_track(&track);
                     } else {
                         self.reject_reset_request(request_id);
                     }
@@ -556,6 +563,23 @@ impl MoqtSessionEngine {
             let Some((record, raw_properties)) = record else {
                 if self.cfg.object_mode == ObjectMode::Opaque {
                     state.note_subgroup_times(header.has_properties, read_at);
+                    if !state.subgroup_times.announced
+                        && !state.subgroup_times.headers.is_empty()
+                        && let Some(object) = SubgroupObjectRecord::pending_object_id(
+                            header.has_properties,
+                            &state.buf,
+                            state.previous_object,
+                        )?
+                    {
+                        state.subgroup_times.announced = true;
+                        self.note_live_start(
+                            &state.recipients,
+                            Location {
+                                group: header.group_id,
+                                object,
+                            },
+                        );
+                    }
                 }
                 break;
             };
@@ -1366,6 +1390,53 @@ mod tests {
         assert!(client.inbound_fetches.is_empty());
         assert!(client.inbound_uni.is_empty());
         assert!(client.ignored_inbound_uni.is_empty());
+        assert!(!client.is_closed());
+    }
+
+    #[test]
+    fn malformed_fetch_reset_cancels_only_the_same_publishers_full_track_name() {
+        use moq_formats::{
+            primitives::{FullTrackName, TrackNamespace},
+            transport::error_codes::RequestErrorCode,
+        };
+
+        let (mut client, _) = pair();
+        client.cfg.object_mode = ObjectMode::Opaque;
+        let subscription = subscribe_with_fill(&mut client);
+        let first = fetch(&mut client);
+        let second = fetch(&mut client);
+        let unrelated = client
+            .send_fetch(
+                FullTrackName::new(TrackNamespace::from_yams_stream("other", "camera"), "video"),
+                LocationFilter::None,
+                Default::default(),
+                GroupOrder::Ascending,
+                vec![],
+            )
+            .unwrap();
+        bind(&mut client, unrelated);
+        // FETCH_HEADER can arrive before the corresponding REQUEST_OK.
+        client.handle_uni_stream_data(data(0), &[5, first.0 as u8], false);
+        client.handle_stream_reset(data(0), StreamResetErrorCode::MalformedTrack);
+        let poll = client.poll();
+        assert_eq!(poll.events.len(), 3, "{poll:?}");
+        assert!(poll.events.contains(&MoqtSessionEvent::Object {
+            request_id: subscription,
+            event: ObjectEvent::MalformedTrack,
+        }));
+        for id in [first, second] {
+            assert!(poll.events.iter().any(|event| matches!(event,
+                MoqtSessionEvent::RequestRejected {
+                    request_id, error_code: RequestErrorCode::MalformedTrack, ..
+                } if *request_id == id
+            )));
+            assert!(poll.actions.contains(&MoqtTransportAction::StopSending {
+                stream_id: StreamId::new(Side::Client, Dir::Bi, id.0 / 2),
+                code: StreamResetErrorCode::MalformedTrack,
+            }));
+        }
+        assert_eq!(client.inbound_fetches.len(), 1);
+        assert!(client.inbound_fetches.contains_key(&unrelated));
         assert!(!client.is_closed());
     }
 

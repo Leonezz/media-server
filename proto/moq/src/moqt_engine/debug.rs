@@ -87,6 +87,7 @@ impl fmt::Debug for MoqtTransportAction {
             Self::CancelFetch { request_id } => {
                 f.debug_tuple("CancelFetch").field(request_id).finish()
             }
+            Self::FailFetch { request_id } => f.debug_tuple("FailFetch").field(request_id).finish(),
             Self::SendDatagram {
                 track_alias,
                 location,

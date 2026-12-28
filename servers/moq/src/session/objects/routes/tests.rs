@@ -1,4 +1,6 @@
+mod new_groups;
 mod offers;
+mod retention;
 
 use super::*;
 use moq_formats::{
@@ -212,7 +214,7 @@ async fn namespace_sources_aggregate_until_last_reader_and_keep_independent_gran
     quiet(&mut a);
     quiet(&mut b);
     for publisher in [&mut first, &mut second] {
-        let Action::Start(ticket, Start::Subscribe(track, priority)) = next(publisher) else {
+        let Action::Start(ticket, Start::Subscribe(track, priority, None)) = next(publisher) else {
             panic!()
         };
         assert_eq!(track, name());
@@ -367,6 +369,65 @@ async fn a_publishers_own_reader_never_keeps_its_derived_upstream_alive() {
 }
 
 #[tokio::test]
+async fn explicit_malformed_signal_withdraws_mixed_generation_but_spares_other_publishers() {
+    for signal in [
+        Event::PublishDone {
+            request_id: RequestId(0),
+            status_code: Done::MalformedTrack,
+            stream_count: 1,
+        },
+        Event::Object {
+            request_id: RequestId(0),
+            event: ObjectEvent::MalformedTrack,
+        },
+        Event::RequestRejected {
+            request_id: RequestId(0),
+            error_code: Code::MalformedTrack,
+            retry_after: None,
+            reason_bytes: 0,
+        },
+    ] {
+        let mut router = router();
+        let (mut bad, mut good, mut viewer) =
+            (peer(&mut router), peer(&mut router), peer(&mut router));
+        let first = publish(&mut router, &mut bad, vec![]).await;
+        let second = publish(&mut router, &mut good, vec![]).await;
+        let generation = router.tracks[&name()].generation;
+        let reader = subscribe(&mut router, &viewer, 0, vec![]).await;
+        assert!(matches!(next(&mut viewer), Action::Subscribe(..)));
+        router.receive(first, object(0, 10));
+        expect_object(&mut viewer, 0);
+        router.event(bad.id, Box::new(signal));
+        assert!(
+            matches!(next(&mut viewer), Action::Done(id, Done::MalformedTrack) if id == reader.id)
+        );
+        assert!(!router.sources.contains_key(&first));
+        assert!(router.sources.contains_key(&second));
+        assert_ne!(router.tracks[&name()].generation, generation);
+        assert_eq!(router.snapshot(viewer.id, &name()).unwrap().0, None);
+        quiet(&mut bad);
+        quiet(&mut good);
+        quiet(&mut viewer);
+        subscribe(&mut router, &viewer, 2, vec![]).await;
+        assert!(matches!(next(&mut viewer), Action::Subscribe(..)));
+        // A stale signal cannot poison the replacement generation.
+        router.event(
+            bad.id,
+            Box::new(Event::PublishDone {
+                request_id: first.id,
+                status_code: Done::MalformedTrack,
+                stream_count: 1,
+            }),
+        );
+        router.receive(first, object(0, 11));
+        router.receive(second, object(0, 12));
+        expect_object(&mut viewer, 0);
+        quiet(&mut viewer);
+        quiet(&mut good);
+    }
+}
+
+#[tokio::test]
 async fn conflicted_object_terminates_every_route_and_republish_has_a_new_cache() {
     let mut router = router();
     let (mut a, mut b, mut viewer) = (peer(&mut router), peer(&mut router), peer(&mut router));
@@ -409,7 +470,9 @@ async fn explicit_self_subscription_waits_for_confirmation_and_cancels_independe
     let reader = subscribe(&mut router, &publisher, 2, vec![]).await;
     quiet(&mut publisher);
     router.confirmed(source);
-    assert!(matches!(next(&mut publisher), Action::Resume(id) if id == source.id));
+    assert!(
+        matches!(next(&mut publisher), Action::UpstreamUpdate(id, UpstreamUpdate::Resume(None)) if id == source.id)
+    );
     quiet(&mut publisher);
     router.source_state(source, None, &[Param::Paused(false)]);
     assert!(matches!(next(&mut publisher), Action::Subscribe(id, _, None, _) if id == reader.id));
@@ -722,7 +785,10 @@ async fn updates_freeze_relative_location_and_paused_sources_are_resumed_before_
         vec![Param::LocationFilter(LocationFilter::NextObject)],
     )
     .await;
-    assert!(matches!(next(&mut upstream), Action::Resume(_)));
+    assert!(matches!(
+        next(&mut upstream),
+        Action::UpstreamUpdate(_, UpstreamUpdate::Resume(None))
+    ));
     quiet(&mut viewer);
     router.source_state(source, Some(location(3)), &[Param::Paused(false)]);
     assert!(matches!(next(&mut viewer),Action::Subscribe(_,_,Some(loc),_) if loc==location(3)));
@@ -847,7 +913,7 @@ async fn first_object_timeouts_apply_even_when_the_reader_filters_out_that_objec
     later.raw_properties = Bytes::from_static(&[2, 1, 4, 2]);
     router.receive(owner, second);
     assert!(
-        matches!(next(&mut viewer), Action::Live(_, Live::Object(_, _, _, _, Some(at))) if at == header + ms(15))
+        matches!(next(&mut viewer), Action::Live(_, Live::Object(_, _, _, _, ForwardingDeadlines { finish_by: Some(at), .. })) if at == header + ms(15))
     );
     change(
         &mut router,
@@ -869,7 +935,7 @@ async fn first_object_timeouts_apply_even_when_the_reader_filters_out_that_objec
     };
     router.receive(owner, third);
     assert!(
-        matches!(next(&mut viewer), Action::Live(_, Live::Object(_, _, _, _, Some(at))) if at == header_received_at + ms(3))
+        matches!(next(&mut viewer), Action::Live(_, Live::Object(_, _, _, _, ForwardingDeadlines { finish_by: Some(at), .. })) if at == header_received_at + ms(3))
     );
     let fin = end(2, None);
     let ObjectEvent::SubgroupEnded { received_at, .. } = fin else {
@@ -934,4 +1000,43 @@ async fn an_excluded_source_cannot_leak_its_largest_location_through_the_cache()
     router.receive(source, object(9, 11));
     assert_eq!(router.snapshot(a.id, &name()).unwrap().0, None);
     assert_eq!(router.snapshot(b.id, &name()).unwrap().0, Some(location(9)));
+}
+
+#[tokio::test(start_paused = true)]
+async fn publish_expires_is_advisory_and_never_replaces_the_authorization_deadline() {
+    for hint in [
+        Duration::ZERO,
+        Duration::from_millis(5),
+        Duration::from_secs(60),
+    ] {
+        let mut router = router();
+        let mut publisher = peer(&mut router);
+        let source = key(&publisher, 0);
+        let mut auth = grant(&router, &publisher).await;
+        let expiry = Deadline::now() + Duration::from_secs(10);
+        auth.expires_at = Some(expiry);
+        router.publish(
+            source,
+            PublishRequest {
+                request_id: source.id,
+                track: name(),
+                track_alias: TrackAlias(8),
+                parameters: vec![Param::Expires(hint)],
+                track_properties: vec![],
+            },
+            auth,
+        );
+        let acceptance = publisher.actions.try_recv().unwrap();
+        assert_eq!(acceptance.expiry, Some(expiry));
+        router.confirmed(source);
+        router.expire(Deadline::now() + Duration::from_secs(1));
+        assert!(router.sources[&source].established());
+        quiet(&mut publisher);
+        router.expire(expiry);
+        assert!(!router.sources.contains_key(&source));
+        assert!(matches!(
+            next(&mut publisher),
+            Action::Cancel(_, Reset::ExpiredAuthToken)
+        ));
+    }
 }

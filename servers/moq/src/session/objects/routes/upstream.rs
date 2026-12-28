@@ -74,17 +74,13 @@ impl Router {
         &mut self,
         key: Key,
         request: PublishRequest,
-        mut grant: Grant,
+        grant: Grant,
     ) {
         if !self.can_source(key.peer, &request.track) {
             return self.reject(key, None, Code::ExcessiveLoad, "publisher limit reached");
         }
-        if let Some(expiry) = request.parameters.iter().find_map(|param| match param {
-            Param::Expires(duration) => Deadline::now().checked_add(*duration),
-            _ => None,
-        }) {
-            grant.expires_at = Some(grant.expires_at.map_or(expiry, |d| d.min(expiry)));
-        }
+        // §9.19.16. EXPIRES is advisory, including zero (unknown lifetime).
+        // The local grant and the publisher's terminal event remain authoritative.
         let settings = SubscriptionSettings::from_parameters(&request.parameters);
         let state =
             match Snapshot::new(request.largest_object(), request.track_properties, settings) {
@@ -123,36 +119,108 @@ impl Router {
             properties: std::mem::take(&mut state.properties),
             summary: std::mem::take(&mut state.summary),
             settings: state.settings,
-            resuming: None,
+            groups: std::mem::take(&mut state.groups),
+            updating: None,
         });
         self.connect(&track);
         self.refresh_discovery();
         self.accept_waiting(&track);
     }
 
-    pub(super) fn connect(&mut self, track: &FullTrackName) {
-        let mut peers = HashSet::new();
-        let mut resume = Vec::new();
-        for (key, source) in self.sources.iter_mut().filter(|(_, s)| s.track == *track) {
-            peers.insert(key.peer);
-            if let SourcePhase::Established(state) = &mut source.phase
+    /// §§7.5, 7.7. A candidate authorized by SUBSCRIBE_TRACKS may be the
+    /// only demand for a paused PUBLISH. Obtain a current Largest Object
+    /// before offering it, even without an ordinary downstream reader.
+    pub(in crate::session::objects) fn resume_for_discovery(
+        &mut self,
+        subscriber: PeerId,
+        track: &FullTrackName,
+    ) {
+        for (&key, source) in &mut self.sources {
+            if SourceScope::External(subscriber).includes(key)
+                && source.owner.is_none()
+                && source.track == *track
+                && !source.grant.is_expired()
+                && let SourcePhase::Established(state) = &mut source.phase
                 && !state.unrestricted()
-                && state.resuming.is_none()
-                && self
-                    .readers
-                    .iter()
-                    .any(|(k, r)| r.track == *track && SourceScope::Subscriber(*k).includes(*key))
+                && let Some(change) = state.next_update()
+                && let Some(peer) = self.peers.get(&key.peer)
             {
-                state.resuming = Some(Deadline::now() + TIMEOUT);
-                resume.push(*key);
+                peer.send_until(
+                    Action::UpstreamUpdate(key.id, change),
+                    source.grant.expires_at,
+                );
             }
         }
-        for key in resume {
-            self.send(key.peer, Action::Resume(key.id));
+    }
+
+    pub(super) fn connect(&mut self, track: &FullTrackName) {
+        self.connect_with_request(track, None);
+    }
+
+    pub(super) fn connect_with_request(
+        &mut self,
+        track: &FullTrackName,
+        update: Option<(Key, u64)>,
+    ) {
+        let mut peers = HashSet::new();
+        let readers = &self.readers;
+        let demand = || {
+            readers.iter().filter_map(|(&key, reader)| {
+                if reader.track != *track || reader.grant.is_expired() {
+                    return None;
+                }
+                let group = match reader.phase {
+                    ReaderPhase::Waiting { new_group, .. } => new_group,
+                    ReaderPhase::Offered { .. } => return None,
+                    ReaderPhase::Active(_) => {
+                        update.filter(|(parent, _)| *parent == key).map(|(_, n)| n)
+                    }
+                };
+                Some((key, reader.priority, group))
+            })
+        };
+        let mut updates = Vec::new();
+        for (key, source) in self.sources.iter_mut().filter(|(_, s)| s.track == *track) {
+            peers.insert(key.peer);
+            if source.grant.is_expired() {
+                continue;
+            }
+            let Some(requested) = demand()
+                .filter(|(k, ..)| SourceScope::Subscriber(*k).includes(*key))
+                .map(|(_, _, group)| group)
+                .max()
+            else {
+                continue;
+            };
+            match &mut source.phase {
+                SourcePhase::Subscribing(_, groups) => groups.queue(requested),
+                SourcePhase::Confirming(state, _) => state.groups.queue(requested),
+                SourcePhase::Established(state) => {
+                    state.groups.queue(requested);
+                    if let Some(change) = state.next_update() {
+                        updates.push((*key, change, source.grant.expires_at));
+                    }
+                }
+            }
         }
-        for opening in self.opening.values() {
-            if matches!(&opening.purpose, Purpose::Subscribe {track:name,..} if name == track) {
+        for (key, change, expiry) in updates {
+            self.send_until(key.peer, Action::UpstreamUpdate(key.id, change), expiry);
+        }
+        for opening in self.opening.values_mut() {
+            if let Purpose::Subscribe {
+                track: name,
+                groups,
+                ..
+            } = &mut opening.purpose
+                && name == track
+            {
                 peers.insert(opening.peer);
+                groups.queue(
+                    demand()
+                        .filter(|(k, ..)| k.peer != opening.peer)
+                        .filter_map(|(_, _, group)| group)
+                        .max(),
+                );
             }
         }
         let publishers: Vec<_> = self
@@ -165,17 +233,15 @@ impl Router {
                     return None;
                 }
                 let grant = self.publisher_grant(owner, track)?;
-                let priority = self
-                    .readers
-                    .iter()
-                    .filter(|(key, reader)| key.peer != owner.peer && reader.track == *track)
-                    .map(|(_, reader)| reader.priority)
-                    .min()?;
+                let (priority, new_group) = demand()
+                    .filter(|(key, ..)| key.peer != owner.peer)
+                    .map(|(_, priority, group)| (priority, group))
+                    .reduce(|(priority, group), (p, g)| (priority.min(p), group.max(g)))?;
                 peers.insert(owner.peer);
-                Some((owner, priority, grant))
+                Some((owner, priority, grant, new_group))
             })
             .collect();
-        for (owner, priority, grant) in publishers {
+        for (owner, priority, grant, new_group) in publishers {
             if self.can_source(owner.peer, track) {
                 self.start(
                     owner.peer,
@@ -183,8 +249,12 @@ impl Router {
                         owner,
                         grant,
                         track: track.clone(),
+                        groups: GroupRequests {
+                            outstanding: new_group,
+                            queued: None,
+                        },
                     },
-                    Start::Subscribe(track.clone(), priority),
+                    Start::Subscribe(track.clone(), priority, new_group),
                 );
             }
         }
@@ -195,6 +265,7 @@ impl Router {
         owner: Key,
         track: FullTrackName,
         initial: Grant,
+        groups: GroupRequests,
         key: Option<Key>,
     ) {
         let Some(key) = key else {
@@ -227,7 +298,7 @@ impl Router {
                 track,
                 owner: Some(owner),
                 grant,
-                phase: SourcePhase::Subscribing(Deadline::now() + TIMEOUT),
+                phase: SourcePhase::Subscribing(Deadline::now() + TIMEOUT, groups),
             },
         );
     }
@@ -243,14 +314,56 @@ impl Router {
             self.send(key.peer, Action::Cancel(key.id, Reset::Cancelled));
             return;
         };
-        if source.track != track || !matches!(source.phase, SourcePhase::Subscribing(_)) {
+        let SourcePhase::Subscribing(_, groups) = &mut source.phase else {
+            return self.stop_source(key, Reset::InternalError, Done::InternalError);
+        };
+        if source.track != track {
             return self.stop_source(key, Reset::InternalError, Done::InternalError);
         }
-        let Ok(state) = Snapshot::new(largest, properties, SubscriptionSettings::default()) else {
+        let Ok(mut state) = Snapshot::new(largest, properties, SubscriptionSettings::default())
+        else {
             return self.malformed(&track);
         };
+        state.groups = std::mem::take(groups);
         source.phase = SourcePhase::Established(state);
         self.accept_waiting(&track);
+        self.connect(&track);
+    }
+
+    pub(in crate::session::objects) fn update_started(&mut self, key: Key, id: RequestId) {
+        if let Some(Source {
+            phase: SourcePhase::Established(state),
+            ..
+        }) = self.sources.get_mut(&key)
+            && let Some(update) = &mut state.updating
+            && update.id.is_none()
+        {
+            update.id = Some(id);
+            if let Some(group) = update.change.new_group() {
+                state.groups.sent(group);
+            }
+        }
+    }
+
+    pub(in crate::session::objects) fn update_accepted(
+        &mut self,
+        key: Key,
+        id: RequestId,
+        largest: Option<Location>,
+    ) {
+        let Some(Source {
+            phase: SourcePhase::Established(state),
+            ..
+        }) = self.sources.get_mut(&key)
+        else {
+            return;
+        };
+        let Some(update) = state.updating.take_if(|update| update.id == Some(id)) else {
+            return;
+        };
+        // A newer group may have arrived before this response. Only the
+        // actual send records an outstanding request, never its ACK.
+        self.source_state(key, largest, &update.change.parameters());
     }
 
     pub(in crate::session::objects) fn source_state(
@@ -265,7 +378,9 @@ impl Router {
         let SourcePhase::Established(state) = &mut source.phase else {
             return;
         };
-        state.largest = state.largest.max(largest);
+        if let Some(at) = largest {
+            state.observe_largest(at);
+        }
         for p in params {
             match p {
                 Param::Paused(paused) => state.settings.paused = *paused,
@@ -273,21 +388,15 @@ impl Router {
                 _ => {}
             }
         }
-        if state.unrestricted() {
-            state.resuming = None;
-        }
         let track = source.track.clone();
-        self.connect(&track);
         self.refresh_discovery();
         self.accept_waiting(&track);
+        self.connect(&track);
     }
 
     pub(in crate::session::objects) fn source_rejected(&mut self, key: Key, code: Code) {
-        if let Some(source) = self.sources.get(&key)
-            && code == Code::MalformedTrack
-        {
-            let track = source.track.clone();
-            return self.malformed(&track);
+        if code == Code::MalformedTrack {
+            return self.malformed_source(key);
         }
         self.remove_source(key, Done::GoingAway, code);
     }

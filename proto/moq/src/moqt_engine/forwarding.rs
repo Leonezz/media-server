@@ -88,6 +88,11 @@ impl fmt::Debug for ForwardedObject {
 
 #[derive(Clone, PartialEq, Eq)]
 pub enum ObjectEvent {
+    /// A fragmented live record has a location but no complete payload yet.
+    /// Only advance LARGEST_OBJECT. A later Live event owns delivery.
+    Started {
+        location: Location,
+    },
     Live {
         object: ForwardedObject,
         /// A source stream is scoped to its session. Datagrams have no stream.
@@ -119,6 +124,7 @@ pub enum ObjectEvent {
 impl fmt::Debug for ObjectEvent {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
+            Self::Started { location } => f.debug_tuple("Started").field(location).finish(),
             Self::Live { object, .. } => object.fmt(f),
             Self::SubgroupEnded {
                 stream_id,
@@ -153,8 +159,9 @@ impl MoqtSessionEngine {
         object: &ForwardedObject,
         subscriber: SubscriberPriority,
         order: GroupOrder,
-        expires_at: Option<Instant>,
+        deadlines: super::ForwardingDeadlines,
     ) -> MoqProtoResult<bool> {
+        let expires_at = deadlines.earliest();
         if self.closed {
             return Ok(false);
         }
@@ -241,6 +248,7 @@ impl MoqtSessionEngine {
             .encode(&mut writer)?;
             location.object.0
         };
+        let header_len = writer.len();
         validate_opaque_properties(&object.raw_properties, location)?;
         SubgroupObjectRecord {
             object_id_delta: delta,
@@ -263,7 +271,7 @@ impl MoqtSessionEngine {
                 .get_mut(&key)
                 .expect("queued subgroup")
                 .deadlines
-                .queue(bytes, expires_at)
+                .queue(header_len, bytes, deadlines)
         {
             self.interrupt_forwarding(key, StreamResetErrorCode::ExcessiveLoad);
             return Ok(false);

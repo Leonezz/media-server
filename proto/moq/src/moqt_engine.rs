@@ -35,11 +35,12 @@ pub use auth::TokenScope;
 use control::SessionControl;
 mod data_streams;
 mod deadlines;
-pub use deadlines::DeliveryTimeouts;
+pub use deadlines::{DeliveryTimeouts, ForwardingDeadlines};
 mod debug;
 mod discovery;
 pub use discovery::DiscoveryEvent;
 mod fetch;
+pub use fetch::FetchDeadlines;
 mod forwarding;
 pub use forwarding::{
     DatagramSource, ForwardedObject, ObjectDelivery, ObjectEvent, ObjectMode, SubgroupSource,
@@ -121,6 +122,11 @@ pub enum MoqtTransportAction {
         key: OutboundSubgroupKey,
     },
     CancelFetch {
+        request_id: RequestId,
+    },
+    /// A relay must abort a malformed track's FETCH or Fill even if stream
+    /// credit has not yet been granted. Preserve its identifying header.
+    FailFetch {
         request_id: RequestId,
     },
     /// Send STOP_SENDING on an inbound stream.
@@ -350,7 +356,7 @@ struct InboundUniEnd {
 
 #[derive(Debug)]
 struct ActiveOutboundSubgroup {
-    deadlines: deadlines::SubgroupDeadlines,
+    deadlines: deadlines::StreamDeadlines,
     source: SubgroupSource,
     stream_id: Option<StreamId>,
     pending_buf: BytesMut,
@@ -619,6 +625,11 @@ impl MoqtSessionEngine {
                 self.outbound_subgroups
                     .values()
                     .filter_map(|s| s.deadlines.next()),
+            )
+            .chain(
+                self.outbound_fetches
+                    .values()
+                    .filter_map(|f| f.deadlines.next()),
             )
             .min()
     }
