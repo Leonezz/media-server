@@ -195,7 +195,7 @@ pub enum Header {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, WireSchema)]
-#[wire(spec=media_standards::ISO_14496_2_2004,syntax="6.2.1",semantics="6.3")]
+#[wire(id="visual_unit",spec=media_standards::ISO_14496_2_2004,syntax="6.2.1",semantics="6.3")]
 #[wire_transient(start_code_prefix, doc = "Fixed three-octet prefix 00 00 01.")]
 #[wire_transient(zero_bit, doc = "Start of next_start_code alignment.")]
 #[wire_transient(one_bit, doc = "Fill bit completing the next_start_code alignment.")]
@@ -314,7 +314,7 @@ impl Unit {
 /// One bounded description or sample. An incomplete parse never yields
 /// a context that can change the meaning of a later sample.
 #[derive(Debug, Clone, PartialEq, Eq, WireSchema)]
-#[wire(spec=media_standards::ISO_14496_2_2004,syntax="6.2",semantics="6.3")]
+#[wire(id="visual_headers",spec=media_standards::ISO_14496_2_2004,syntax="6.2",semantics="6.3")]
 #[wire_transient(leading_zero, doc = "Zero octets before the first prefix.")]
 #[wire_scope(unit, doc = "A start code and the complete span it owns.")]
 pub struct Headers {
