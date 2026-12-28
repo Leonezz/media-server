@@ -7,7 +7,7 @@
 
 use std::{borrow::Cow, fmt};
 
-use tokio_util::bytes::Bytes;
+use bytes::Bytes;
 use wire_codec::{
     ArithmeticTrace, BitCoding, BitCursor, BitRead, ByteCursor, ComputedSpec, FieldSpec,
     InspectLabel, InspectOptions, InspectReport, RbspBitCursor, ScopeSpec, ScopeTarget,
@@ -119,10 +119,10 @@ impl WireInspectWith<Request<'_, '_>> for DecodedPicture {
                 }
                 trace.start_after_prefix(source.wire_pos(0).to_wire_bits() as usize);
                 cursor.mount_subtree_here(offset, report.tree);
-                let resolved = report
-                    .parsed
-                    .map_err(DecodeError::from)
-                    .and_then(|(syntax, sps)| resolve(input, syntax, sps));
+                let resolved = match report.parsed {
+                    Ok((syntax, sps)) => resolve(input, syntax, sps),
+                    Err(error) => Err(error.into()),
+                };
                 (resolved, source, prefix_escapes)
             }
             Err(e) => {
@@ -277,6 +277,14 @@ impl super::slice_data::NalCursor for Paged<'_> {
 }
 
 impl RbspBitCursor for Paged<'_> {
+    fn has_rbsp_stop_bit(&self) -> bool {
+        self.source.has_rbsp_stop_bit()
+    }
+
+    fn remaining_rbsp_bits(&self) -> WireCodecResult<u32> {
+        self.source.remaining_rbsp_bits()
+    }
+
     fn more_rbsp_data(&self) -> bool {
         self.source.more_rbsp_data()
     }

@@ -14,7 +14,7 @@ use hls_formats::{
 };
 use httpfmp4_client::{
     engine::HttpFmp4DemuxEngine,
-    segmented::{LayerFailures, MediaProgress, SegmentPurpose},
+    segmented::{LayerFailures, MediaProgress, MpegTsVideoTail, SegmentPurpose},
 };
 use media_core::{
     MediaFrame, StreamMetadata, SubtitleFormat, TimedStreamEvent, TimedSubtitleSample,
@@ -103,6 +103,12 @@ pub enum HlsAction {
         delay: Duration,
         url: Url,
     },
+    /// Drain only pictures proven closed on the old timeline. The step
+    /// belonging to the new sequence remains queued until acknowledged.
+    FinishTimeline {
+        role: HlsTrackRole,
+        next_sequence: u64,
+    },
     /// A declared full-segment gap (`#EXT-X-GAP`) in ordered playback, after the valid prefix.
     MissingSegment {
         role: HlsTrackRole,
@@ -159,6 +165,14 @@ impl fmt::Debug for HlsAction {
                 .field("role", role)
                 .field("delay", delay)
                 .finish_non_exhaustive(),
+            Self::FinishTimeline {
+                role,
+                next_sequence,
+            } => f
+                .debug_struct("FinishTimeline")
+                .field("role", role)
+                .field("next_sequence", next_sequence)
+                .finish(),
             Self::MissingSegment { role, msn } => f
                 .debug_struct("MissingSegment")
                 .field("role", role)
@@ -180,6 +194,7 @@ impl HlsAction {
     pub fn role(&self) -> Option<HlsTrackRole> {
         match self {
             Self::FetchInit { role, .. }
+            | Self::FinishTimeline { role, .. }
             | Self::FetchPart { role, .. }
             | Self::MissingSegment { role, .. }
             | Self::MissingPart { role, .. }
@@ -391,6 +406,7 @@ struct HlsTrackState {
     latest_observed_map: Option<(u64, HlsInit)>,
     progress: Option<SampleProgress>,
     response_progress: Option<SampleProgress>,
+    ts_tail: MpegTsVideoTail,
     consumed_segments: HashSet<u64>,
     consumed_parts: HashSet<(u64, u32)>,
     last_consumed_msn: Option<u64>,
@@ -430,6 +446,7 @@ impl HlsTrackState {
             latest_observed_map: None,
             progress: None,
             response_progress: None,
+            ts_tail: MpegTsVideoTail::default(),
             consumed_segments: HashSet::new(),
             consumed_parts: HashSet::new(),
             last_consumed_msn: None,
@@ -477,6 +494,13 @@ impl HlsTrackState {
         let video = self.may_have_video();
         self.awaiting_independent_part = video;
         self.awaiting_video_keyframe = video;
+    }
+
+    fn skip_media(&mut self) {
+        // No continuity counter is guaranteed to expose a whole missing
+        // segment. Never join a buffered PES or picture across that gap.
+        self.demux.reset_transport();
+        self.require_random_access();
     }
 
     fn note_discontinuity_sequence(&mut self, disc_seq: u64) {
@@ -660,13 +684,13 @@ impl HlsTrackState {
 
 #[derive(Default)]
 struct HlsSidecarState {
-    subtitle_playlist_url: Option<Url>,
-    subtitle_language: Option<String>,
+    subtitles: Option<selection::SubtitleRendition>,
     subtitle_end_list: bool,
     pending_subtitle_playlist: Option<Url>,
     pending_subtitle_segments: VecDeque<(u64, Url)>,
-    seen_subtitle_segments: HashSet<u64>,
-    seen_subtitle_order: VecDeque<u64>,
+    // Segments are fetched serially in playlist order. Keep the completed
+    // prefix across reloads even when a DVR playlist exceeds the cue cache.
+    subtitle_completed_through: Option<u64>,
     seen_subtitle_cues: HashSet<(u64, u64, Option<String>, String)>,
     seen_subtitle_cue_order: VecDeque<(u64, u64, Option<String>, String)>,
     seen_date_ranges: HashSet<String>,
@@ -782,6 +806,20 @@ impl HlsPullEngine {
         self.sidecars.pending_metadata.pop_front()
     }
 
+    fn commit_subtitles(&mut self, next: Option<selection::SubtitleRendition>) {
+        let sc = &mut self.sidecars;
+        if sc.subtitles == next {
+            return;
+        }
+        sc.subtitle_completed_through = None;
+        sc.subtitle_end_list = false;
+        sc.pending_subtitle_segments.clear();
+        sc.seen_subtitle_cues.clear();
+        sc.seen_subtitle_cue_order.clear();
+        sc.pending_subtitle_playlist = next.as_ref().map(|rendition| rendition.url.clone());
+        sc.subtitles = next;
+    }
+
     pub fn take_pending_subtitle_playlist(&mut self) -> Option<Url> {
         self.sidecars.pending_subtitle_playlist.take()
     }
@@ -814,24 +852,30 @@ impl HlsPullEngine {
             validate_hls_key(key, None)?;
         }
         let sc = &mut *self.sidecars;
+        let through = sc
+            .pending_subtitle_segments
+            .back()
+            .map(|(seq, _)| *seq)
+            .max(sc.subtitle_completed_through);
+        let additions = media
+            .segments
+            .iter()
+            .filter(|seg| Some(seg.sequence) > through)
+            .map(|seg| Ok((seg.sequence, resolve_hls_url(fetched_url, &seg.uri)?)))
+            .collect::<HlsClientResult<Vec<_>>>()?;
         sc.subtitle_end_list = media.end_list;
-        for seg in &media.segments {
-            if sc.seen_subtitle_segments.insert(seg.sequence) {
-                sc.seen_subtitle_order.push_back(seg.sequence);
-                while sc.seen_subtitle_order.len() > MAX_SEEN_EVENT_IDS {
-                    if let Some(old) = sc.seen_subtitle_order.pop_front() {
-                        sc.seen_subtitle_segments.remove(&old);
-                    }
-                }
-                let url = resolve_hls_url(fetched_url, &seg.uri)?;
-                sc.pending_subtitle_segments.push_back((seg.sequence, url));
-            }
-        }
+        sc.pending_subtitle_segments.extend(additions);
         Ok(())
     }
 
+    pub(crate) fn note_subtitle_segment_fetched(&mut self, seq: u64) {
+        let through = &mut self.sidecars.subtitle_completed_through;
+        *through = (*through).max(Some(seq));
+    }
+
     #[inline(never)]
-    pub fn schedule_subtitle_vtt(&mut self, _seq: u64, body: &str) -> HlsClientResult<()> {
+    pub fn schedule_subtitle_vtt(&mut self, seq: u64, body: &str) -> HlsClientResult<()> {
+        self.note_subtitle_segment_fetched(seq);
         let sc = &mut *self.sidecars;
         let doc = match WebVttDocument::parse(body) {
             Ok(doc) => doc,
@@ -876,7 +920,7 @@ impl HlsPullEngine {
                             .saturating_mul(1_000_000),
                         cue_id: cue.id,
                         settings: cue.settings,
-                        language: sc.subtitle_language.clone(),
+                        language: sc.subtitles.as_ref().and_then(|r| r.language.clone()),
                         payload: Bytes::from(cue.payload),
                     }),
                     ..Default::default()
@@ -1029,31 +1073,10 @@ impl HlsPullEngine {
 
     /// Returns merged track info across the primary and optional external audio demuxers.
     pub fn combined_file_info(&self) -> Option<Mp4FileInfo> {
-        match (
+        httpfmp4_client::segmented::combined_file_info(
             self.primary.demux.file_info(),
             self.audio.as_ref().and_then(|a| a.demux.file_info()),
-        ) {
-            (Some(p), Some(a)) => {
-                let mut merged = p.clone();
-                if merged.audio_codec.is_none() {
-                    merged.audio_codec = a.audio_codec;
-                    merged.audio_track_id = a.audio_track_id;
-                    merged.sample_rate = a.sample_rate;
-                    merged.channels = a.channels;
-                }
-                if merged.video_codec.is_none() {
-                    merged.video_codec = a.video_codec;
-                    merged.video_track_id = a.video_track_id;
-                    merged.width = a.width;
-                    merged.height = a.height;
-                }
-                merged.is_fragmented |= a.is_fragmented;
-                Some(merged)
-            }
-            (Some(p), None) => Some(p.clone()),
-            (None, Some(a)) => Some(a.clone()),
-            (None, None) => None,
-        }
+        )
     }
 
     #[inline]
@@ -1152,17 +1175,13 @@ impl HlsPullEngine {
                 }
                 let (primary_url, audio_url) =
                     resolve_master_targets(self.preferred_layer.as_deref(), fetched_url, &master)?;
-                if self.pull_subtitles
-                    && let Some((sub_url, sub_lang)) = resolve_subtitle_rendition(
+                if self.pull_subtitles {
+                    let subtitles = resolve_subtitle_rendition(
                         self.preferred_layer.as_deref(),
                         fetched_url,
                         &master,
-                    )?
-                {
-                    self.sidecars.subtitle_playlist_url = Some(sub_url.clone());
-                    self.sidecars.subtitle_language = sub_lang;
-                    self.sidecars.subtitle_end_list = false;
-                    self.sidecars.pending_subtitle_playlist = Some(sub_url);
+                    )?;
+                    self.commit_subtitles(subtitles);
                 }
                 self.master_url = Some(fetched_url.clone());
                 self.master = Some(master);
@@ -1208,11 +1227,11 @@ impl HlsPullEngine {
                 self.schedule_media_playlist(role, fetched_url, &media)?;
                 if role == HlsTrackRole::Primary {
                     self.record_date_ranges(&media);
-                    if let Some(sub_url) = self.sidecars.subtitle_playlist_url.clone()
+                    if let Some(subtitles) = &self.sidecars.subtitles
                         && !self.sidecars.subtitle_end_list
                         && self.sidecars.pending_subtitle_playlist.is_none()
                     {
-                        self.sidecars.pending_subtitle_playlist = Some(sub_url);
+                        self.sidecars.pending_subtitle_playlist = Some(subtitles.url.clone());
                     }
                     self.promote_audio_reload_if_starved();
                 }
@@ -1254,6 +1273,20 @@ impl HlsPullEngine {
 
     pub fn next_action(&mut self) -> HlsAction {
         while let Some(step) = self.next_ready_step() {
+            if let Some(role) = step.role()
+                && let Some(next_sequence) = step.discontinuity_sequence()
+                && let Some(track) = self.track_mut(role)
+                && track
+                    .active_discontinuity_sequence
+                    .is_some_and(|old| old != next_sequence)
+                && track.demux.has_pending_vvc()
+            {
+                self.queue.push_front(step);
+                return HlsAction::FinishTimeline {
+                    role,
+                    next_sequence,
+                };
+            }
             let next = match step {
                 Step::Init {
                     role,
@@ -1288,7 +1321,7 @@ impl HlsPullEngine {
                         track.missing_segment_attempts.remove(&msn);
                         track.missing_part_attempts.retain(|&(m, _), _| m != msn);
                         track.mark_segment_consumed(msn);
-                        track.require_random_access();
+                        track.skip_media();
                         self.segments_skipped += 1;
                         continue;
                     }
@@ -1321,7 +1354,7 @@ impl HlsPullEngine {
                     if gap || (!ordered && track.awaiting_independent_part && !independent) {
                         track.missing_part_attempts.remove(&(msn, part));
                         track.mark_part_consumed(msn, part);
-                        track.require_random_access();
+                        track.skip_media();
                         self.parts_skipped += 1;
                         continue;
                     }

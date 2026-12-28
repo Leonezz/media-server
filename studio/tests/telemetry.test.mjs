@@ -1,7 +1,35 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { domainFor, projectNode, summarizeSessions, downstreamHealth } from '../src/domains/telemetry.ts';
+import { domainFor, projectNode, summarizeSessions, downstreamHealth, videoFormat, videoSize } from '../src/domains/telemetry.ts';
 import { RingSeriesRegistry } from '../src/core/ring-series.ts';
+
+test('video configuration reports active parameters and preserves codec-specific levels', () => {
+  const vvc = { codec: 'VVC', profile_name: 'Profile 1', level_idc: 35, tier: 'High', width: 1920, height: 1080,
+    bit_depth_luma: 10, vps_present: false, pps_present: true };
+  const video = videoFormat(vvc);
+  assert.equal(video.summary, 'VVC Profile 1 · 1920×1080');
+  assert.equal(video.parameters, 'SPS ✓ · PPS ✓');
+  assert.equal(video.level, 'level_idc=35 High');
+  assert.equal(video.depth, '10-bit');
+  assert.equal(videoFormat({ ...vvc, vps_present: true }).parameters, 'VPS ✓ · SPS ✓ · PPS ✓');
+  assert.equal(videoFormat({ ...vvc, level_label: '2.1' }).levelDetail, 'L2.1 High (level_idc=35)');
+  const noPtl = videoFormat({ ...vvc, profile_name: '', level_idc: 0, tier: undefined, bit_depth_luma: 0 });
+  assert.equal(noPtl.name, 'VVC');
+  assert.equal(noPtl.levelDetail, '未声明');
+  assert.equal(noPtl.depth, '位深待定');
+
+  const av2 = videoFormat({ codec: 'AV2', profile_name: 'Main420Ip0', level_idc: 0, tier: 'Main',
+    width: 0, height: 0, pps_present: false, bit_depth_luma: 8 });
+  assert.equal(av2.summary, 'AV2 Main420Ip0 · 分辨率待定');
+  assert.equal(av2.parameters, '序列头 ✓');
+  assert.equal(av2.level, 'seq_level_idx=0 Main');
+  assert.equal(videoSize({ width: 1280 }), '分辨率待定');
+  assert.equal(videoFormat({ codec: 'H264', level_idc: 41 }).level, 'L4.1');
+  assert.equal(videoFormat({ codec: 'HEVC', level_idc: 123, level_label: '4.1' }).level, 'L4.1');
+  assert.equal(videoFormat({ codec: 'AV1', level_idc: 0, level_label: '2.0' }).parameters, 'av1C ✓');
+  for (const codec of ['VP8', 'VP9']) assert.equal(videoFormat({ codec }).parameters, 'vpcC ✓');
+  assert.equal(videoFormat({ codec: 'PRIVATE' }).parameters, '已收到配置');
+});
 
 const node = (kind, snapshot, key = kind) => ({
   meta: { kind, key, instance_id: 'runtime.' + key },

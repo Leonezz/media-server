@@ -1,4 +1,4 @@
-use tokio_util::bytes::Bytes;
+use bytes::Bytes;
 
 use super::*;
 use crate::chunk::{errors::ChunkMessageError, reader::Reader};

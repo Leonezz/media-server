@@ -53,38 +53,29 @@ mod test {
             }),
             vui_parameters_present_flag: true,
             vui_parameters: Some(VuiParameters {
-                aspect_ratio_info_present_flag: true,
                 aspect_ratio_info: Some(AspectRatioInfo {
                     aspect_ratio_idc: crate::vui::AspectRatioIdc::Square,
                     aspect_ratio_info_extended_sar: None,
                 }),
-                overscan_info_present_flag: false,
                 overscan_appropriate_flag: None,
-                video_signal_type_present_flag: true,
                 video_signal_type: Some(VideoSignalType {
                     video_format: crate::vui::VideoFormat::Unspecified,
                     video_full_range_flag: false,
-                    colour_description_present_flag: true,
                     colour_description: Some(ColourDescription {
                         colour_primaries: 1,
                         transfer_characteristics: 1,
                         matrix_coefficients: 1,
                     }),
                 }),
-                chroma_loc_info_present_flag: false,
                 chroma_loc_info: None,
-                timing_info_present_flag: true,
                 timing_info: Some(TimingInfo {
                     num_units_in_tick: 1,
                     time_scale: 60,
                     fixed_frame_rate_flag: true,
                 }),
-                nal_hrd_parameters_present_flag: false,
                 nal_hrd_parameters: None,
-                vcl_hrd_parameters_present_flag: false,
                 vcl_hrd_parameters: None,
                 pic_struct_present_flag: false,
-                bitstream_restriction_flag: true,
                 bitstream_restriction: Some(BitstreamRestriction {
                     motion_vectors_over_pic_boundaries_flag: true,
                     max_bytes_per_pic_denom: 0,

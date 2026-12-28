@@ -26,3 +26,5 @@ pub mod ulpfec;
 pub mod vp8;
 #[cfg(feature = "codecs")]
 pub mod vp9;
+#[cfg(feature = "codecs")]
+pub mod vvc;

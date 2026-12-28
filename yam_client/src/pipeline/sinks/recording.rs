@@ -19,7 +19,7 @@ use crate::{
     cli::{FileOutputFormat, FlvOutputMode},
     errors::{ClientError, ClientResult, RollbackFailure},
     pipeline::{MediaSinkHandle, SinkCompletion, SinkKind, SinkReport},
-    tap::ClientTap,
+    tap::PreparedTap,
 };
 
 use super::{
@@ -68,7 +68,7 @@ pub(crate) fn prepare_outputs<'a>(
     input: Option<&Path>,
     outputs: impl IntoIterator<Item = &'a Path>,
     path: Option<&'a Path>,
-) -> ClientResult<ClientTap> {
+) -> ClientResult<PreparedTap> {
     // Only media outputs interpret "-" as stdout.
     let path = path.map(|p| {
         if p == Path::new("-") {
@@ -78,7 +78,7 @@ pub(crate) fn prepare_outputs<'a>(
         }
     });
     validate_targets(input, outputs.into_iter().chain(path))?;
-    ClientTap::stage(path)
+    PreparedTap::stage(path)
 }
 
 /// Check the entire output set before starting a source, and again after a long recording.
@@ -197,48 +197,48 @@ impl StagedRecording {
 /// without copying its media or taking the old name offline during preparation.
 struct Replacement {
     target: PathBuf,
-    new_file: Handle,
-    original: Option<TempDir>,
+    staging: TempDir,
+    had_original: bool,
 }
 
 impl Replacement {
     fn prepare(file: &PreparedRecording) -> io::Result<Self> {
-        let original = if file.target.try_exists()? {
-            let dir = tempfile::Builder::new()
-                .prefix(".yams-tmp-")
-                .tempdir_in(parent(&file.target))?;
-            fs::hard_link(&file.target, dir.path().join("original"))?;
-            Some(dir)
-        } else {
-            None
-        };
+        let staging = tempfile::Builder::new()
+            .prefix(".yams-tmp-")
+            .tempdir_in(parent(&file.target))?;
+        fs::hard_link(&file.temporary, staging.path().join("staged"))?;
+        let had_original = file.target.try_exists()?;
+        if had_original {
+            fs::hard_link(&file.target, staging.path().join("original"))?;
+        }
         Ok(Self {
             target: file.target.clone(),
-            new_file: Handle::from_path(&file.temporary)?,
-            original,
+            staging,
+            had_original,
         })
     }
 
     fn restore(self) -> Result<(), RollbackFailure> {
         // Never undo a replacement made by a different writer. A failed
         // identity check must also preserve the original backup.
-        let ours = Handle::from_path(&self.target).and_then(|current| {
-            if current == self.new_file {
+        let staged = self.staging.path().join("staged");
+        let ours = same_file::is_same_file(&self.target, &staged).and_then(|same| {
+            if same {
                 Ok(())
             } else {
                 Err(io::Error::other("output changed during rollback"))
             }
         });
-        match self.original {
-            Some(dir) => ours
-                .and_then(|()| fs::rename(dir.path().join("original"), &self.target))
+        let _ = fs::remove_file(&staged);
+        if self.had_original {
+            ours.and_then(|()| fs::rename(self.staging.path().join("original"), &self.target))
                 .map_err(|source| RollbackFailure::Retained {
-                    backup: dir.keep().join("original"),
+                    backup: self.staging.keep().join("original"),
                     source,
-                }),
-            None => ours
-                .and_then(|()| fs::remove_file(&self.target))
-                .map_err(RollbackFailure::Remove),
+                })
+        } else {
+            ours.and_then(|()| fs::remove_file(&self.target))
+                .map_err(RollbackFailure::Remove)
         }
     }
 }
@@ -268,7 +268,7 @@ fn install(files: Vec<PreparedRecording>, mut undo: Vec<Replacement>) -> ClientR
     for (index, file) in files.into_iter().enumerate() {
         // Two different spellings may alias on this filesystem even if neither
         // destination existed during preflight. Only replace a known predecessor.
-        let result = if undo.get(index).is_some_and(|r| r.original.is_none()) {
+        let result = if undo.get(index).is_some_and(|r| !r.had_original) {
             file.temporary.persist_noclobber(&file.target)
         } else {
             file.temporary.persist(&file.target)
@@ -292,13 +292,34 @@ fn install(files: Vec<PreparedRecording>, mut undo: Vec<Replacement>) -> ClientR
     Ok(())
 }
 
+/// Containers can wait until the first muxed bytes before touching the filesystem.
+pub(super) struct RecordingStage {
+    target: PathBuf,
+    file: Option<StagedRecording>,
+}
+
+impl RecordingStage {
+    pub(super) fn writer(&mut self) -> ClientResult<&mut BufWriter<fs::File>> {
+        let file = match &mut self.file {
+            Some(file) => file,
+            slot @ None => slot.insert(
+                StagedRecording::open(self.target.clone())
+                    .ctx(ClientError::RecordingOpen, |e| {
+                        frame!("recording.stage").with_reason(e.diagnostic())
+                    })?,
+            ),
+        };
+        Ok(&mut file.writer)
+    }
+}
+
 /// All containers use the same staging and cleanup path. The blocking worker returns as soon
 /// as its file is ready, even while a sibling is still waiting for a network acknowledgement.
 pub(super) fn spawn_recording(
     target: PathBuf,
     cancel: CancellationToken,
     write: impl FnOnce(
-        &mut BufWriter<fs::File>,
+        &mut RecordingStage,
         mpsc::Receiver<MediaFrame>,
         CancellationToken,
     ) -> ClientResult<SinkReport>
@@ -310,13 +331,13 @@ pub(super) fn spawn_recording(
     let worker_stop = stop.clone();
     let task = tokio::task::spawn_blocking(move || {
         let started = Instant::now();
-        let mut staged = StagedRecording::open(target).ctx(ClientError::RecordingOpen, |e| {
-            frame!("recording.stage").with_reason(e.diagnostic())
-        })?;
-        let mut report = match write(&mut staged.writer, rx, worker_stop) {
+        let mut staged = RecordingStage { target, file: None };
+        let mut report = match write(&mut staged, rx, worker_stop) {
             Ok(report) => report,
             Err(error) => {
-                staged.discard();
+                if let Some(file) = staged.file {
+                    file.discard();
+                }
                 return Err(error);
             }
         };
@@ -325,7 +346,10 @@ pub(super) fn spawn_recording(
             report.elapsed_ms = started.elapsed().as_millis() as u64;
             return Ok(SinkCompletion::Complete(report));
         }
-        let file = staged.finish()?;
+        let file = staged
+            .file
+            .ok_or_else(|| io::Error::other("recording reported bytes before opening the output"))?
+            .finish()?;
         report.elapsed_ms = started.elapsed().as_millis() as u64;
         Ok(SinkCompletion::Prepared(file, report))
     });

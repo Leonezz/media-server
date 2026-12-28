@@ -78,6 +78,16 @@ impl WebCodecsCodec {
         )
     }
 
+    pub fn is_audio(&self) -> bool {
+        match self {
+            Self::Opus | Self::Mp4a { .. } | Self::Flac | Self::Pcm => true,
+            Self::Custom(id) => ["mp3", ".mp3", "ac-3", "ec-3"]
+                .iter()
+                .any(|name| id.eq_ignore_ascii_case(name)),
+            _ => false,
+        }
+    }
+
     pub const fn is_avc3_inband(&self) -> bool {
         matches!(self, Self::Avc3 { .. })
     }

@@ -20,6 +20,14 @@ pub(super) const VIDEO_CODECS: [RtpVideoCodec; 5] = [
 ];
 pub(super) const OPUS_FMTP: &str = "minptime=10;useinbandfec=1";
 
+/// RTP transport support alone does not establish WebRTC negotiation support.
+pub fn webrtc_video_codec(codec: VideoCodecCommon) -> WebRtcProtoResult<RtpVideoCodec> {
+    RtpVideoCodec::try_from(codec)
+        .ok()
+        .filter(|candidate| VIDEO_CODECS.contains(candidate))
+        .ok_or(WebRtcProtoError::UnsupportedVideo(codec))
+}
+
 /// WebRTC audio codecs negotiated directly without forced transcoding.
 pub fn is_webrtc_audio_codec(codec: AudioCodecCommon) -> bool {
     matches!(
@@ -81,7 +89,7 @@ pub(super) fn default_video_fmtp(codec: RtpVideoCodec) -> Option<String> {
         RtpVideoCodec::H264 => Some(
             "level-asymmetry-allowed=1;packetization-mode=1;profile-level-id=42e01f".to_owned(),
         ),
-        RtpVideoCodec::H265 | RtpVideoCodec::Vp8 => None,
+        RtpVideoCodec::H265 | RtpVideoCodec::H266 | RtpVideoCodec::Vp8 => None,
         RtpVideoCodec::Vp9 => Some("profile-id=0".to_owned()),
         RtpVideoCodec::Av1 => Some("level-idx=8;profile=0;tier=0".to_owned()),
     }
@@ -107,7 +115,10 @@ pub(super) fn rtp_payloads(
 fn video_candidate(candidate: &RtpPayload<'_>) -> Option<(u8, RtpVideoCodec, Option<String>)> {
     let map = candidate.map;
     let codec = map.encoding_name.parse::<RtpVideoCodec>().ok()?;
-    if map.clock_rate != u64::from(codec.clock_rate()) || map.encoding_params.is_some() {
+    if !VIDEO_CODECS.contains(&codec)
+        || map.clock_rate != u64::from(codec.clock_rate())
+        || map.encoding_params.is_some()
+    {
         return None;
     }
     let params = candidate.fmtp.map(|f| f.params.clone());
@@ -139,7 +150,7 @@ pub(super) fn match_video_codec(
     payloads: &[RtpPayload<'_>],
     preferred: Option<VideoCodecCommon>,
 ) -> Option<(u8, RtpVideoCodec, Option<String>)> {
-    let preferred = preferred.map(RtpVideoCodec::try_from).transpose().ok()?;
+    let preferred = preferred.map(webrtc_video_codec).transpose().ok()?;
     payloads
         .iter()
         .filter_map(video_candidate)

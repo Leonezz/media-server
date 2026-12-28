@@ -9,9 +9,10 @@ repository.workspace = true
 
 [features]
 default = []
-crypto = ["dep:aes", "dep:aes-gcm", "dep:ctr", "dep:hmac", "dep:ring", "dep:sha2"]
+crypto = ["dep:zeroize", "dep:aes", "dep:aes-gcm", "dep:ctr", "dep:hmac", "dep:ring", "dep:sha2"]
 
 [dependencies]
+zeroize = { workspace = true, optional = true }
 aes = { workspace = true, optional = true }
 aes-gcm = { workspace = true, optional = true }
 bytes = { workspace = true }

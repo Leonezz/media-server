@@ -430,7 +430,7 @@ mod tests {
     #[test]
     fn fmo_foreground_rectangles_use_the_active_picture_width() {
         use crate::slice::AvcParameterSets;
-        use tokio_util::bytes::Bytes;
+        use bytes::Bytes;
         use wire_codec::WireDecode;
 
         // At six columns the second rectangle starts at 7 (column 1)

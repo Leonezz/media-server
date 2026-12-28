@@ -5,7 +5,7 @@ mod routing;
 use routing::Routing;
 pub use routing::Speaker;
 
-use tokio_util::bytes::Buf;
+use bytes::Buf;
 use wire_codec::{
     BitCursor, ByteCursor, ByteReader, StructSchema, SyntaxNode, WireDecode, WireInspect,
     WireSchema,
@@ -16,7 +16,7 @@ use crate::{
     errors::{AACCodecError, AACCodecResult},
     mpeg4_configuration::audio_specific_config::{
         AudioSpecificConfig, SpecificConfig, audio_object_type::AudioObjectType,
-        sampling_frequency_index::SamplingFrequencyIndex,
+        sampling_frequency_index::KnownFrequencyIndex,
     },
 };
 
@@ -69,8 +69,9 @@ impl TryFrom<&AudioSpecificConfig> for LcConfig {
         }
         let layout = asc.channel_configuration;
         let sample_rate = asc
-            .core_sample_rate()
-            .filter(|&hz| SamplingFrequencyIndex::get_sampling_frequency_index(hz).is_some())
+            .sampling_frequency
+            .as_indexed()
+            .map(KnownFrequencyIndex::hz)
             .ok_or(LcConfigError::SampleRate)?;
         let routing = if layout == 0 {
             let pce = ga
@@ -82,11 +83,14 @@ impl TryFrom<&AudioSpecificConfig> for LcConfig {
             Routing::indexed(layout)?
         };
         let ps = asc.signals_ps();
-        let sbr = asc.sbr_frequency().is_some();
+        let sbr = asc
+            .sbr_frequency()
+            .map_err(|_| LcConfigError::SampleRate)?
+            .is_some();
         let output_rate = if sbr {
             // The decoder needs a band table at twice the core rate. This
             // implementation limit does not change the clock in the ASC.
-            if SamplingFrequencyIndex::get_sampling_frequency_index(sample_rate * 2).is_none() {
+            if KnownFrequencyIndex::from_hz(sample_rate * 2).is_none() {
                 return Err(LcConfigError::SampleRate);
             }
             Some(asc.output_sample_rate().ok_or(LcConfigError::SampleRate)?)
@@ -375,7 +379,7 @@ impl WireDecode for RawDataBlockPrefix {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use tokio_util::bytes::Bytes;
+    use bytes::Bytes;
     use wire_codec::{BitHit, BitPos, SyntaxValue};
 
     #[test]

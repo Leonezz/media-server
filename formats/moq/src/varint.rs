@@ -1,5 +1,5 @@
+use bytes::Buf;
 use serde::{Deserialize, Serialize};
-use tokio_util::bytes::{Buf, Bytes};
 pub use wire_codec::QUIC_VARINT_MAX;
 use wire_codec::{
     ByteCursor, ByteReader, ByteWriter, FieldSpec, StructSchema, WireDecode, WireEncode, WireFrame,
@@ -175,33 +175,6 @@ pub fn read_varint_u64_cursor<C: ByteCursor>(
         .map_err(|e| MoqFormatError::wire_field(ctx, e))
 }
 
-/// Read a QUIC varint length-prefixed [`Bytes`] from `cursor`.
-pub fn read_varint_bytes_cursor<C: ByteCursor>(
-    cursor: &mut C,
-    len_field: FieldSpec,
-    bytes_field: FieldSpec,
-    ctx: &'static str,
-) -> MoqFormatResult<Bytes> {
-    let len = read_varint_u64_cursor(cursor, len_field, ctx)? as usize;
-    cursor
-        .bytes(bytes_field, len)
-        .map_err(|e| MoqFormatError::wire_field(ctx, e))
-}
-
-/// Read a QUIC varint length-prefixed UTF-8 string from `cursor`.
-pub fn read_varint_string_cursor<C: ByteCursor>(
-    cursor: &mut C,
-    len_field: FieldSpec,
-    bytes_field: FieldSpec,
-    field_name: &'static str,
-) -> MoqFormatResult<String> {
-    let raw = read_varint_bytes_cursor(cursor, len_field, bytes_field, field_name)?;
-    String::from_utf8(raw.to_vec()).map_err(|source| MoqFormatError::InvalidUtf8 {
-        field: field_name,
-        source: source.utf8_error(),
-    })
-}
-
 /// Read a 62-bit QUIC varint from `reader`, tagging EOF errors with `ctx`.
 #[inline]
 pub fn read_varint_u64<B: Buf + Clone>(
@@ -211,46 +184,4 @@ pub fn read_varint_u64<B: Buf + Clone>(
     reader
         .read_quic_varint()
         .map_err(|e| MoqFormatError::wire_field(ctx, e))
-}
-
-/// Write a QUIC varint length-prefixed byte slice.
-#[inline]
-pub fn write_varint_bytes(writer: &mut ByteWriter<'_>, bytes: &[u8]) -> MoqFormatResult<()> {
-    write_varint_u64(writer, bytes.len() as u64)?;
-    writer.write_slice(bytes);
-    Ok(())
-}
-
-/// Read a QUIC varint length-prefixed [`Bytes`] from `reader` (zero-copy when `B = Bytes`).
-pub fn read_varint_bytes<B: Buf + Clone>(
-    reader: &mut ByteReader<B>,
-    ctx: &'static str,
-) -> MoqFormatResult<Bytes> {
-    let len = read_varint_u64(reader, ctx)? as usize;
-    reader
-        .read_bytes(len)
-        .map_err(|e| MoqFormatError::wire_field(ctx, e))
-}
-
-/// Write a QUIC varint length-prefixed UTF-8 string.
-#[inline]
-pub fn write_varint_str(writer: &mut ByteWriter<'_>, s: &str) -> MoqFormatResult<()> {
-    write_varint_bytes(writer, s.as_bytes())
-}
-
-/// Read a QUIC varint length-prefixed UTF-8 string.
-pub fn read_varint_string<B: Buf + Clone>(
-    reader: &mut ByteReader<B>,
-    field: &'static str,
-) -> MoqFormatResult<String> {
-    let raw = read_varint_bytes(reader, field)?;
-    String::from_utf8(raw.to_vec()).map_err(|source| MoqFormatError::InvalidUtf8 {
-        field,
-        source: source.utf8_error(),
-    })
-}
-
-#[inline]
-pub const fn varint_bytes_encoded_len(bytes: &[u8]) -> usize {
-    QuicVarInt::encoded_len(bytes.len() as u64) + bytes.len()
 }

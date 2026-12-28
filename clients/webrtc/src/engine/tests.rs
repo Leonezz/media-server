@@ -381,6 +381,58 @@ fn sans_io_whep_client_engine_rtx_recovery_frame_lineage_and_keylog_gating() {
 }
 
 #[test]
+fn whep_samples_fec_failures_again_after_a_quiet_minute() {
+    use rtp_formats::{
+        header::{PayloadType, RtpHeaderBuilder},
+        packet::RtpTrivialPacket,
+    };
+    use rtp_session::fec::FecReceiver;
+    use webrtc_proto::negotiate::NegotiatedVideoFec;
+
+    let WhepPair {
+        mut cli_engine,
+        now,
+        ..
+    } = connect_whep(1200, false, client_utils::tap::NoopTap);
+    let red_pt = 116;
+    cli_engine.negotiated.video_fec = Some(NegotiatedVideoFec::RedUlpFec {
+        red_pt,
+        ulpfec_pt: 117,
+    });
+    let video = cli_engine.media.receive_track(true).unwrap();
+    video.fec_rx = Some(FecReceiver::new(video.remote_ssrc));
+    let header = RtpHeaderBuilder::new(PayloadType::try_from(red_pt).unwrap())
+        .ssrc(video.remote_ssrc.unwrap_or(1))
+        .build();
+    let empty_red = RtpTrivialPacket::new(header, Bytes::new());
+    let logs = yams_diagnostics::testing::LogBuffer::default();
+    let subscriber = tracing_subscriber::fmt()
+        .without_time()
+        .with_ansi(false)
+        .with_writer(logs.writer())
+        .finish();
+    let _guard = yams_diagnostics::testing::set_default!(subscriber);
+
+    for seconds in [0, 0, 0, 0, 0, 60] {
+        cli_engine
+            .handle_incoming_whep_rtp(
+                now + Duration::from_secs(seconds),
+                empty_red.clone(),
+                false,
+                TapUnitId(1),
+            )
+            .unwrap();
+    }
+    let report = logs.contents();
+    let samples: Vec<_> = report
+        .lines()
+        .filter(|line| line.contains("whep.fec"))
+        .collect();
+    assert_eq!(samples.len(), 4, "{report}");
+    assert!(samples.last().unwrap().contains("count=6"), "{report}");
+}
+
+#[test]
 fn replayed_or_invalid_srtp_packet_is_dropped_without_closing_session() {
     let WhepPair {
         mut cli_engine,
@@ -677,16 +729,11 @@ fn client_without_rtcp_rsize_wraps_feedback_in_minimal_compound_and_drops_standa
     assert_eq!(cli_engine.invalid_rtcp.total(), 1);
 }
 
-#[test]
-fn whip_frames_published_excludes_config_unnegotiated_and_unfinished_batches() {
-    use codec_common::{
-        audio::{
-            AudioCodecCommon, AudioConfig, AudioFormat, AudioFrameInfo, ChannelLayout, OpusConfig,
-            SampleFormat, SampleRate,
-        },
-        video::{VideoConfig, Vp8VideoConfig},
-    };
-    use media_core::StreamMetadata;
+fn connect_whip(
+    layers: &[WhipSimulcastLayerSpec],
+    answer: impl FnOnce(&str) -> String,
+) -> (WebRtcClientEngine, Instant) {
+    use codec_common::video::{VideoConfig, Vp8VideoConfig};
 
     let t0 = Instant::now();
     let anchor = ClockAnchor::new(t0, UNIX_EPOCH + Duration::from_secs(1_750_000_000));
@@ -716,8 +763,8 @@ fn whip_frames_published_excludes_config_unnegotiated_and_unfinished_batches() {
         stream_id: "whip-stream",
         video_codec: Some(RtpVideoCodec::Vp8),
         video_fmtp: None,
-        enable_video_rtx: false,
-        simulcast_layers: &[],
+        enable_video_rtx: !layers.is_empty(),
+        simulcast_layers: layers,
         audio_codec: None,
         enable_trickle: false,
     })
@@ -741,7 +788,7 @@ fn whip_frames_published_excludes_config_unnegotiated_and_unfinished_batches() {
     })
     .unwrap();
     srv_ice.set_remote_credentials(srv_neg.remote_ufrag.clone(), srv_neg.remote_pwd.clone());
-    apply_client_offer_answer(&mut cli_neg, &srv_neg.answer_sdp).unwrap();
+    apply_client_offer_answer(&mut cli_neg, &answer(&srv_neg.answer_sdp)).unwrap();
 
     let mut cli_engine = WebRtcClientEngine::new(
         t0,
@@ -810,6 +857,133 @@ fn whip_frames_published_excludes_config_unnegotiated_and_unfinished_batches() {
     }
     assert!(cli_engine.can_send_media());
 
+    (cli_engine, now)
+}
+
+fn whip_video_frame(layer: Option<&str>) -> MediaFrame {
+    MediaFrame::Video {
+        frame_info: VideoFrameInfo::new(
+            VideoCodecCommon::VP8,
+            FrameType::KeyFrame,
+            MediaFrameTimestamp::with_timestamp_ms(33),
+        ),
+        payload: VideoFrameUnit::Vp8 {
+            frame: Bytes::from_static(&[0x10, 0, 0, 0x9D, 1, 0x2A, 0x40, 1, 0xF0, 0]),
+        },
+    }
+    .with_video_layer(layer.map(str::to_owned))
+}
+
+fn assert_sent_whip_layers(client: &mut WebRtcClientEngine, expected: &[WhipSimulcastLayerSpec]) {
+    let id = client.negotiated().extmap.rtp_stream_id.unwrap();
+    let mut sent = std::iter::from_fn(|| client.pop_transmit()).filter_map(|tx| tx.history);
+    for layer in expected {
+        let packet = sent.next().expect("missing WHIP RTP packet");
+        assert_eq!(packet.header.ssrc, layer.ssrc);
+        assert_eq!(
+            packet.header.get_extension_payload(id).as_deref(),
+            Some(layer.rid.as_bytes())
+        );
+    }
+    assert!(sent.next().is_none());
+}
+
+#[test]
+fn whip_simulcast_publishes_only_answered_layers() {
+    use webrtc_proto::negotiate::MAX_SIMULCAST_LAYERS;
+
+    let layers: Vec<_> = (0..=MAX_SIMULCAST_LAYERS)
+        .map(|i| {
+            let ssrc = 1000 + i as u32 * 10;
+            WhipSimulcastLayerSpec::new(format!("r{i}"), ssrc, Some(ssrc + 1))
+        })
+        .collect();
+    let (mut client, now) = connect_whip(&layers, str::to_owned);
+    let video = client.negotiated().video.as_ref().unwrap();
+    assert_eq!(video.simulcast_layers.len(), MAX_SIMULCAST_LAYERS);
+    assert_eq!(video.rids.len(), MAX_SIMULCAST_LAYERS);
+    assert_eq!(
+        video.simulcast.as_ref().unwrap().send.len(),
+        MAX_SIMULCAST_LAYERS
+    );
+    let rejected = layers.last().unwrap();
+    assert!(!client.mux_engine.has_track(rejected.ssrc));
+    assert!(!client.mux_engine.has_track(rejected.rtx_ssrc.unwrap()));
+    for rid in [Some(rejected.rid.as_str()), Some("unknown"), None] {
+        client.push_media_frame(now, whip_video_frame(rid)).unwrap();
+        assert_eq!(client.frames_published(), 0);
+        assert!(!client.has_pending_media());
+    }
+    assert!(!std::iter::from_fn(|| client.pop_transmit()).any(|tx| tx.is_media));
+    for accepted in &layers[..MAX_SIMULCAST_LAYERS] {
+        assert!(client.mux_engine.has_track(accepted.ssrc));
+        assert!(client.mux_engine.has_track(accepted.rtx_ssrc.unwrap()));
+        client
+            .push_media_frame(now, whip_video_frame(Some(&accepted.rid)))
+            .unwrap();
+    }
+    assert_eq!(client.frames_published(), MAX_SIMULCAST_LAYERS as u64);
+    assert_sent_whip_layers(&mut client, &layers[..MAX_SIMULCAST_LAYERS]);
+}
+
+#[test]
+fn whip_simulcast_single_accepted_rid_keeps_its_source_and_repair_track() {
+    let layers = [
+        WhipSimulcastLayerSpec::new("low", 11, Some(12)),
+        WhipSimulcastLayerSpec::new("high", 21, Some(22)),
+    ];
+    for pause_first in [false, true] {
+        let (mut client, now) = connect_whip(&layers, |sdp| {
+            if pause_first {
+                sdp.replace("a=simulcast:recv low;high", "a=simulcast:recv ~low;high")
+            } else {
+                sdp.replace("a=rid:low recv\r\n", "")
+                    .replace("a=simulcast:recv low;high", "a=simulcast:recv high")
+            }
+        });
+        let video = client.negotiated().video.as_ref().unwrap();
+        assert_eq!(video.ssrc, 21);
+        assert_eq!(video.rtx.unwrap().ssrc, 22);
+        assert!(!client.mux_engine.has_track(11) && !client.mux_engine.has_track(12));
+        assert!(client.mux_engine.has_track(21) && client.mux_engine.has_track(22));
+        let ClientMedia::Publish(tx) = &client.media else {
+            unreachable!()
+        };
+        assert_eq!(tx.layers.len(), 1);
+        assert_eq!(tx.rid(21), Some("high"));
+        for rid in [Some("low"), Some("other"), None] {
+            client.push_media_frame(now, whip_video_frame(rid)).unwrap();
+        }
+        assert_eq!(client.frames_published(), 0);
+        client
+            .push_media_frame(now, whip_video_frame(Some("high")))
+            .unwrap();
+        assert_eq!(client.frames_published(), 1);
+        assert_sent_whip_layers(&mut client, &layers[1..]);
+    }
+}
+
+#[test]
+fn whip_single_unlabelled_track_can_publish_a_locally_labelled_source() {
+    let (mut client, now) = connect_whip(&[], str::to_owned);
+    client
+        .push_media_frame(now, whip_video_frame(Some("local")))
+        .unwrap();
+    assert_eq!(client.frames_published(), 1);
+}
+
+#[test]
+fn whip_frames_published_excludes_config_unnegotiated_and_unfinished_batches() {
+    use codec_common::{
+        audio::{
+            AudioCodecCommon, AudioConfig, AudioFormat, AudioFrameInfo, ChannelLayout, OpusConfig,
+            SampleFormat, SampleRate,
+        },
+        video::{VideoConfig, Vp8VideoConfig},
+    };
+    use media_core::StreamMetadata;
+
+    let (mut cli_engine, mut now) = connect_whip(&[], str::to_owned);
     // Metadata, AudioConfig, VideoConfig, and unnegotiated Audio frames do not increment frames_published.
     for ignored in [
         MediaFrame::Metadata {

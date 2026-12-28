@@ -1128,3 +1128,167 @@ a=ssrc:1001 cname:audio\r\n",
             if metadata.dtmf.is_some_and(|d| d.event == 5 && d.end)
     ));
 }
+
+#[test]
+fn whip_ignores_unnegotiated_simulcast_rids_even_on_bound_sources() {
+    let t0 = Instant::now();
+    let anchor = ClockAnchor::new(t0, UNIX_EPOCH + Duration::from_secs(1_750_000_000));
+    let srv_cert = ServerCertificate::generate().unwrap();
+    let pub_cert = ServerCertificate::generate().unwrap();
+    let hub = observability::ObservabilityHub::new(observability::ObservabilityConfig::default());
+
+    let offer = format!(
+        "v=0\r\n\
+o=- 1 1 IN IP4 127.0.0.1\r\n\
+s=-\r\n\
+t=0 0\r\n\
+a=group:BUNDLE 0\r\n\
+m=video 9 UDP/TLS/RTP/SAVPF 96\r\n\
+c=IN IP4 0.0.0.0\r\n\
+a=mid:0\r\n\
+a=rtcp-mux\r\n\
+a=ice-ufrag:pubUfrag\r\n\
+a=ice-pwd:pubPassword123456789012\r\n\
+a=fingerprint:sha-256 {}\r\n\
+a=setup:actpass\r\n\
+a=rtpmap:96 VP8/90000\r\n",
+        pub_cert.sha256_fingerprint
+    );
+    let mut ice = IceAgent::new(t0, IceAgentConfig::default());
+    let neg = negotiate_sdp(NegotiateParams {
+        role: SessionRole::WhipPublish,
+        offer_sdp: &offer,
+        local_ufrag: ice.local_ufrag(),
+        local_pwd: ice.local_pwd(),
+        cert_fingerprint: &srv_cert.sha256_fingerprint,
+        candidate_ips: &[IpAddr::V4(Ipv4Addr::LOCALHOST)],
+        udp_port: 8080,
+        tcp_port: None,
+        ice_mode: IceMode::Lite,
+        has_video: true,
+        has_audio: false,
+        whep_msid: WhepMsidConfig::default(),
+    })
+    .unwrap();
+    ice.set_remote_credentials(neg.remote_ufrag.clone(), neg.remote_pwd.clone());
+    let obs = WebRtcSessionObs::register(
+        &hub,
+        "whip-rid-cap".into(),
+        "live/rid".into(),
+        IceMode::Lite,
+        IceRole::Controlled,
+        &neg,
+        &[],
+        8080,
+    );
+    let mut engine = WebRtcPeerEngine::new(
+        "whip-rid-cap".into(),
+        anchor,
+        ice,
+        srv_cert.dtls_cert.clone(),
+        neg,
+        (Vec::new(), None),
+        obs,
+    )
+    .unwrap();
+    assert_eq!(engine.ingress.video_layers.len(), 1);
+    for i in 0..100u32 {
+        assert!(
+            engine
+                .resolve_primary_layer_index(0x5000 + i, Some(&format!("evil-{i}")))
+                .is_none()
+        );
+    }
+    assert_eq!(engine.ingress.video_layers.len(), 1);
+
+    assert_eq!(engine.resolve_primary_layer_index(11, Some("main")), None);
+    assert_eq!(engine.resolve_primary_layer_index(11, None), Some(0));
+    assert_eq!(
+        engine.resolve_primary_layer_index(11, Some("unknown")),
+        None
+    );
+    assert_eq!(engine.ingress.video_layers[0].primary_ssrc, Some(11));
+}
+
+#[test]
+fn whep_commits_only_the_extensions_accepted_by_the_answer() {
+    use crate::negotiate::{
+        OfferExtensions, ServerDescriptionParams, WhepClientAnswerParams,
+        generate_whep_offer_with_extensions, negotiate_whep_server_offer_as_client,
+    };
+    let now = Instant::now();
+    let cert = ServerCertificate::generate().unwrap();
+    let client = ServerCertificate::generate().unwrap();
+    for keep_audio_and_data in [false, true] {
+        let ice = IceAgent::new(now, IceAgentConfig::default());
+        let offer = generate_whep_offer_with_extensions(
+            ServerDescriptionParams {
+                local_ufrag: ice.local_ufrag(),
+                local_pwd: ice.local_pwd(),
+                cert_fingerprint: &cert.sha256_fingerprint,
+                candidate_ips: &[],
+                udp_port: 8000,
+                tcp_port: None,
+                ice_mode: IceMode::Lite,
+                has_video: true,
+                has_audio: true,
+                whep_msid: WhepMsidConfig::default(),
+            },
+            OfferExtensions {
+                video_fec: true,
+                audio_red: true,
+                datachannel: true,
+            },
+        )
+        .unwrap();
+        let answer = negotiate_whep_server_offer_as_client(WhepClientAnswerParams {
+            server_offer_sdp: &offer.answer_sdp,
+            local_ufrag: "playerUfrag",
+            local_pwd: "playerPassword123456789012",
+            cert_fingerprint: &client.sha256_fingerprint,
+            local_candidates: &[],
+            want_video: true,
+            want_audio: true,
+        })
+        .unwrap();
+        let obs = WebRtcSessionObs::register(
+            &observability::ObservabilityHub::noop(),
+            "whep-ext".into(),
+            "live/ext".into(),
+            IceMode::Lite,
+            IceRole::Controlled,
+            &offer,
+            &[],
+            8000,
+        );
+        let mut peer = WebRtcPeerEngine::new(
+            "whep-ext".into(),
+            ClockAnchor::new(now, UNIX_EPOCH),
+            ice,
+            cert.dtls_cert.clone(),
+            offer,
+            (Vec::new(), None),
+            obs,
+        )
+        .unwrap();
+        assert_eq!(peer.egress.has_extension_tx(), (true, true, true));
+        assert!(peer.sctp.is_some());
+        peer.sctp_drain_pending = Some(now);
+
+        let mut accepted = peer.prepare_answer(None, &answer.local_sdp).unwrap();
+        assert!(accepted.video.is_some() && accepted.audio.is_some());
+        accepted.video_fec = None;
+        if !keep_audio_and_data {
+            accepted.audio_fec = None;
+            accepted.audio.as_mut().unwrap().telephone_event = None;
+            accepted.datachannel = None;
+        }
+        peer.commit_answer(now, accepted).unwrap();
+        assert_eq!(
+            peer.egress.has_extension_tx(),
+            (false, keep_audio_and_data, keep_audio_and_data)
+        );
+        assert_eq!(peer.sctp.is_some(), keep_audio_and_data);
+        assert_eq!(peer.sctp_drain_pending.is_some(), keep_audio_and_data);
+    }
+}

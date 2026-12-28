@@ -1,5 +1,6 @@
 use std::time::{Duration, Instant};
 
+use bytes::Bytes;
 use codec_common::{
     FrameType,
     audio::{AudioCodecCommon, AudioConfig, AudioFrameInfo, ChannelLayout, Mp3Config, MpegVersion},
@@ -23,7 +24,6 @@ use rtp_formats::{
     },
 };
 use sdp_formats::{attributes::rtpmap::RtpMap, session::SDPMediaType};
-use tokio_util::bytes::Bytes;
 use wire_codec::{WireDecode, WireEncode};
 use yams_diagnostics::{Diagnostic, find_source};
 
@@ -387,6 +387,12 @@ fn mpa_offset_errors_do_not_poison_dynamic_pt_or_config_changes() {
     ));
     let wrong_pt = rx.push_rtp(now, part(14, 2, 1, 0, data.clone())).unwrap();
     assert!(wrong_pt.frames.is_empty());
+    let [sample] = wrong_pt.diagnostics.samples() else {
+        panic!("missing payload rejection sample")
+    };
+    assert_eq!(sample.context.operation(), "rtp.ingest");
+    assert_eq!(sample.report.code(), "rtp.unexpected_payload_type");
+    assert_eq!(sample.count, 2);
     assert!(matches!(
         wrong_pt.rejected_packets[0].1,
         RtpError::UnexpectedPayloadType {

@@ -130,7 +130,7 @@ impl Reader {
             self.limit = doc.size_limit;
         } else if id == SEGMENT && self.segment_end.is_none() {
             self.segment_end = Some(master_end(&record, next, end)?.unwrap_or(end));
-        } else if id != 0xec {
+        } else if id != crate::fields::VOID_ID {
             if outside || self.segment_end.is_none() || matches!(id, EBML | SEGMENT) {
                 return Err(Error::Unexpected { id });
             }

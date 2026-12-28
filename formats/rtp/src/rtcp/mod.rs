@@ -1,5 +1,6 @@
 use app::RtcpAppPacket;
 use bye::RtcpByePacket;
+use bytes::Buf;
 use common_header::RtcpCommonHeader;
 use feedback::RtcpFeedbackPacket;
 use payload_types::RtcpPayloadType;
@@ -7,7 +8,6 @@ use receiver_report::RtcpReceiverReport;
 use report_block::ReportBlock;
 use sdes::RtcpSourceDescriptionPacket;
 use sender_report::{RtcpSenderReport, SenderInfo};
-use tokio_util::bytes::Buf;
 use wire_codec::{
     ByteCursor, ByteReader, ByteWriter, StructSchema, WireDecode, WireDecodeWith, WireEncode,
     WireInspect, WireInspectWith, WireSchema,

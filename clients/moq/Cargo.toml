@@ -11,7 +11,7 @@ crate-type = ["lib"]
 
 [dependencies]
 yams-diagnostics = { workspace = true, features = ["macros"] }
-quinn-proto = { workspace = true }
+moq-quinn-proto = { workspace = true }
 rustls = { workspace = true }
 smallvec = { workspace = true }
 thiserror = { workspace = true }

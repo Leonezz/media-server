@@ -1,28 +1,66 @@
-use tokio_util::bytes::{Buf, Bytes};
-use wire_codec::{ByteReader, ByteWriter};
+use std::time::Duration;
+
+use bytes::Bytes;
+use wire_codec::{
+    ByteCursor, ByteReader, ByteWriter, InspectLabel, SyntaxValue, WireInspect, WireSchema,
+};
 
 use crate::{
     errors::{MoqFormatError, MoqFormatResult},
-    varint::{read_varint_u64, write_varint_u64},
+    loc::{LocProperty, VideoFrameMarking},
+    primitives::Location,
+    transport::params::TrackPropertySummary,
 };
 
-/// Maximum number of Key-Value-Pairs allowed in a single parameter or property block.
-pub const MAX_KVP_COUNT: usize = 128;
+/// Bounded local resource limit. Includes every possible two-octet pair
+/// in a default-size control message, including unrecognized setup options.
+const MAX_KVP_COUNT: usize = super::messages::DEFAULT_MAX_CONTROL_MESSAGE_SIZE as usize / 2;
+const MAX_VALUE_LENGTH: u64 = u16::MAX as u64;
 
 /// Wire value of a MOQT `Key-Value-Pair`:
 /// - Even keys (`key % 2 == 0`) carry a `vi64` integer.
 /// - Odd keys (`key % 2 == 1`) carry a `vi64`-length-prefixed byte slice.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Clone, PartialEq, Eq)]
 pub enum RawParamValue {
     VarInt(u64),
     Bytes(Bytes),
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+impl std::fmt::Debug for RawParamValue {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::VarInt(_) => f.write_str("VarInt(..)"),
+            Self::Bytes(bytes) => f.debug_tuple("BytesLen").field(&bytes.len()).finish(),
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, WireSchema)]
+#[wire(name = "moq_key_value_pair", spec = media_standards::MOQT_23, syntax = "8.3")]
+#[wire_scope(entry, doc = "One ordered key and its parity-dependent value.")]
+#[wire_transient(
+    block_len,
+    unit = "bytes",
+    doc = "Byte length of the complete properties block."
+)]
+#[wire_scope(properties, doc = "Ordered properties associated with one object.")]
+#[wire_transient(
+    length,
+    unit = "bytes",
+    doc = "Length of the octet string for an odd key."
+)]
+#[wire_computed(
+    resolved_key,
+    doc = "Absolute key after adding the preceding key to the encoded delta."
+)]
 pub struct RawKeyValuePair {
+    /// Absolute key. On the wire this field carries a delta from the preceding key.
     pub key: u64,
+    /// Integer for an even absolute key, length-prefixed octets for an odd key.
     pub value: RawParamValue,
 }
+
+impl InspectLabel for RawKeyValuePair {}
 
 impl RawKeyValuePair {
     pub fn even(key: u64, val: u64) -> MoqFormatResult<Self> {
@@ -43,16 +81,18 @@ impl RawKeyValuePair {
                 "expected odd key for Bytes value, got {key:#x}"
             )));
         }
+        let bytes = bytes.into();
+        value_length(bytes.len() as u64)?;
         Ok(Self {
             key,
-            value: RawParamValue::Bytes(bytes.into()),
+            value: RawParamValue::Bytes(bytes),
         })
     }
 
     pub fn validate(&self) -> MoqFormatResult<()> {
         match (self.key & 1 == 0, &self.value) {
             (true, RawParamValue::VarInt(_)) => Ok(()),
-            (false, RawParamValue::Bytes(_)) => Ok(()),
+            (false, RawParamValue::Bytes(b)) => value_length(b.len() as u64).map(|_| ()),
             (true, RawParamValue::Bytes(_)) => Err(MoqFormatError::KeyValueFormatting(format!(
                 "even key {:#x} cannot hold Bytes value",
                 self.key
@@ -65,276 +105,362 @@ impl RawKeyValuePair {
     }
 }
 
-/// Draft-14 FETCH carries absolute extension types. Draft-16 parameters and
-/// draft-23 properties use deltas but differ in their integer encoding.
-#[derive(Clone, Copy, PartialEq, Eq)]
-enum Layout {
-    FetchExtensions,
-    CountedParameters,
-    Properties,
+fn value_length(length: u64) -> MoqFormatResult<usize> {
+    if length > MAX_VALUE_LENGTH {
+        return Err(MoqFormatError::FieldLengthExceeded {
+            field: "kvp.value",
+            length,
+            max: MAX_VALUE_LENGTH,
+        });
+    }
+    Ok(length as usize)
 }
 
-impl Layout {
-    fn read<B: Buf + Clone>(
-        self,
-        reader: &mut ByteReader<B>,
-        ctx: &'static str,
-    ) -> MoqFormatResult<u64> {
-        if self == Self::Properties {
-            reader
-                .read_vi64()
-                .map_err(|e| MoqFormatError::wire_field(ctx, e))
-        } else {
-            read_varint_u64(reader, ctx)
-        }
+fn check_count(count: usize) -> MoqFormatResult<()> {
+    if count > MAX_KVP_COUNT {
+        return Err(MoqFormatError::FieldLengthExceeded {
+            field: "kvp.count",
+            length: count as u64,
+            max: MAX_KVP_COUNT as u64,
+        });
     }
-
-    fn write(self, writer: &mut ByteWriter<'_>, value: u64) -> MoqFormatResult<()> {
-        if self == Self::Properties {
-            writer.write_vi64(value);
-            Ok(())
-        } else {
-            write_varint_u64(writer, value)
-        }
-    }
-
-    fn width(self, value: u64) -> usize {
-        if self == Self::Properties {
-            wire_codec::vi64_len(value)
-        } else {
-            wire_codec::quic_varint_len(value)
-        }
-    }
-
-    fn check_length(self, length: u64) -> MoqFormatResult<usize> {
-        let max = u64::from(u16::MAX);
-        if length > max {
-            return Err(if self == Self::Properties {
-                MoqFormatError::FieldLengthExceeded {
-                    field: "kvp.value",
-                    length,
-                    max,
-                }
-            } else {
-                MoqFormatError::MessageTooLarge(usize::try_from(length).unwrap_or(usize::MAX))
-            });
-        }
-        Ok(length as usize)
-    }
-
-    fn ordered(self, pairs: &[RawKeyValuePair]) -> Vec<&RawKeyValuePair> {
-        let mut items: Vec<_> = pairs.iter().collect();
-        if self != Self::FetchExtensions {
-            items.sort_by_key(|p| p.key);
-        }
-        items
-    }
-
-    fn entries<'a>(
-        self,
-        items: &'a [&'a RawKeyValuePair],
-    ) -> impl Iterator<Item = (u64, &'a RawParamValue)> {
-        let mut prev = 0;
-        items.iter().map(move |pair| {
-            let key = pair.key - prev;
-            if self != Self::FetchExtensions {
-                prev = pair.key;
-            }
-            (key, &pair.value)
-        })
-    }
-
-    fn body_len(self, items: &[&RawKeyValuePair]) -> usize {
-        self.entries(items)
-            .map(|(key, value)| {
-                self.width(key)
-                    + match value {
-                        RawParamValue::VarInt(v) => self.width(*v),
-                        RawParamValue::Bytes(b) => self.width(b.len() as u64) + b.len(),
-                    }
-            })
-            .sum()
-    }
-
-    fn encode(
-        self,
-        pairs: &[RawKeyValuePair],
-        writer: &mut ByteWriter<'_>,
-        with_length: bool,
-    ) -> MoqFormatResult<()> {
-        if pairs.len() > MAX_KVP_COUNT {
-            return Err(MoqFormatError::KeyValueFormatting(format!(
-                "too many pairs: {}",
-                pairs.len()
-            )));
-        }
-        for pair in pairs {
-            pair.validate()?;
-            if let RawParamValue::Bytes(b) = &pair.value {
-                self.check_length(b.len() as u64)?;
-            }
-        }
-        let items = self.ordered(pairs);
-        writer.transaction(|writer| {
-            if with_length {
-                self.write(writer, self.body_len(&items) as u64)?;
-            } else if self == Self::CountedParameters {
-                self.write(writer, items.len() as u64)?;
-            }
-            for (key, value) in self.entries(&items) {
-                self.write(writer, key)?;
-                match value {
-                    RawParamValue::VarInt(v) => self.write(writer, *v)?,
-                    RawParamValue::Bytes(b) => {
-                        self.write(writer, b.len() as u64)?;
-                        writer.write_slice(b);
-                    }
-                }
-            }
-            Ok(())
-        })
-    }
-
-    fn decode<B: Buf + Clone>(
-        self,
-        reader: &mut ByteReader<B>,
-        ctx: &'static str,
-    ) -> MoqFormatResult<Vec<RawKeyValuePair>> {
-        let block_len = reader.remaining();
-        let count = if self == Self::CountedParameters {
-            let n = self.read(reader, ctx)?;
-            if n > MAX_KVP_COUNT as u64 {
-                return Err(MoqFormatError::KeyValueFormatting(format!(
-                    "parameter count {n} exceeds limit {MAX_KVP_COUNT} in {ctx}"
-                )));
-            }
-            Some(n as usize)
-        } else {
-            None
-        };
-        let mut out = Vec::with_capacity(count.unwrap_or(0));
-        let mut base = 0u64;
-        while count.map_or_else(|| reader.has_remaining(), |n| out.len() < n) {
-            if out.len() >= MAX_KVP_COUNT {
-                return Err(MoqFormatError::KeyValueFormatting(format!(
-                    "property count exceeds limit {MAX_KVP_COUNT} in {ctx}"
-                )));
-            }
-            let delta = self.read(reader, ctx).map_err(|e| match e {
-                MoqFormatError::UnexpectedEof { field, source }
-                    if self != Self::FetchExtensions =>
-                {
-                    MoqFormatError::TruncatedDeltaKey { field, source }
-                }
-                other => other,
-            })?;
-            let key = base
-                .checked_add(delta)
-                .ok_or(MoqFormatError::DeltaEncodingOverflow { base, delta })?;
-            if self != Self::FetchExtensions {
-                base = key;
-            }
-            let value = if key & 1 == 0 {
-                self.read(reader, ctx).map(RawParamValue::VarInt)
-            } else {
-                self.read(reader, ctx).and_then(|length| {
-                    let len = self.check_length(length)?;
-                    reader
-                        .read_bytes(len)
-                        .map(RawParamValue::Bytes)
-                        .map_err(|e| MoqFormatError::wire_field(ctx, e))
-                })
-            }
-            .map_err(|error| match error {
-                MoqFormatError::UnexpectedEof { field, source } => {
-                    MoqFormatError::TruncatedKeyValue {
-                        field,
-                        key,
-                        block_offset: block_len - reader.remaining(),
-                        source,
-                    }
-                }
-                other => other,
-            })?;
-            out.push(RawKeyValuePair { key, value });
-        }
-        Ok(out)
-    }
+    Ok(())
 }
 
-pub(super) fn encode_fetch_extensions(
-    pairs: &[RawKeyValuePair],
-    writer: &mut ByteWriter<'_>,
-) -> MoqFormatResult<()> {
-    Layout::FetchExtensions.encode(pairs, writer, true)
-}
-
-pub(super) fn decode_fetch_extensions<B: Buf + Clone>(
-    reader: &mut ByteReader<B>,
-) -> MoqFormatResult<Vec<RawKeyValuePair>> {
-    Layout::FetchExtensions.decode(reader, "fetch_object.properties")
-}
-
-/// Encode `Num Parameters (i)` followed by delta-encoded `Key-Value-Pair` entries.
-pub fn encode_counted_kvps(
-    pairs: &[RawKeyValuePair],
-    writer: &mut ByteWriter<'_>,
-) -> MoqFormatResult<()> {
-    Layout::CountedParameters.encode(pairs, writer, false)
-}
-
-/// Decode `Num Parameters (i)` followed by delta-encoded `Key-Value-Pair` entries.
-pub fn decode_counted_kvps<B: Buf + Clone>(
-    reader: &mut ByteReader<B>,
-    ctx: &'static str,
-) -> MoqFormatResult<Vec<RawKeyValuePair>> {
-    Layout::CountedParameters.decode(reader, ctx)
-}
-
-/// Encode `Properties Length (vi64)` (byte length) followed by delta-encoded `Key-Value-Pair` entries
-/// in a single pass without allocating an intermediate scratch buffer.
-pub fn encode_length_prefixed_kvps(
-    pairs: &[RawKeyValuePair],
-    writer: &mut ByteWriter<'_>,
-) -> MoqFormatResult<()> {
-    Layout::Properties.encode(pairs, writer, true)
-}
-
-/// Decode `Properties Length (vi64)` (byte length) followed by delta-encoded `Key-Value-Pair` entries.
-pub fn decode_length_prefixed_kvps<B: Buf + Clone>(
-    reader: &mut ByteReader<B>,
-    ctx: &'static str,
-) -> MoqFormatResult<Vec<RawKeyValuePair>> {
-    let n = Layout::Properties.read(reader, ctx)?;
-    let len = usize::try_from(n).map_err(|_| MoqFormatError::FieldLengthExceeded {
-        field: ctx,
-        length: n,
-        max: usize::MAX as u64,
-    })?;
-    let mut sub = reader
-        .split_sub_reader(len)
-        .map_err(|e| MoqFormatError::wire_field(ctx, e))?;
-    decode_single_stream_kvps(&mut sub, ctx)
-}
-
-/// Encode delta-encoded `Key-Value-Pair` entries spanning the entire target buffer (no leading count).
+/// §8.3 — byte-delimited pairs always use vi64 deltas. Message Parameters
+/// have their own per-type grammar and are deliberately not accepted here.
 pub fn encode_single_stream_kvps(
     pairs: &[RawKeyValuePair],
     writer: &mut ByteWriter<'_>,
 ) -> MoqFormatResult<()> {
-    Layout::Properties.encode(pairs, writer, false)
+    check_count(pairs.len())?;
+    for pair in pairs {
+        pair.validate()?;
+    }
+    // Preserve the order of repeated keys. The common, already ordered case
+    // needs neither a second pass over the body nor a scratch buffer.
+    if pairs.is_sorted_by_key(|p| p.key) {
+        write_entries(pairs.iter(), writer);
+    } else {
+        let mut sorted: Vec<_> = pairs.iter().collect();
+        sorted.sort_by_key(|p| p.key);
+        write_entries(sorted, writer);
+    }
+    Ok(())
 }
 
-/// Decode delta-encoded `Key-Value-Pair` entries spanning until the end of `reader`.
-pub fn decode_single_stream_kvps<B: Buf + Clone>(
-    reader: &mut ByteReader<B>,
+fn write_entries<'a>(
+    entries: impl IntoIterator<Item = &'a RawKeyValuePair>,
+    writer: &mut ByteWriter<'_>,
+) {
+    let mut previous = 0;
+    for pair in entries {
+        writer.write_vi64(pair.key - previous);
+        previous = pair.key;
+        match &pair.value {
+            RawParamValue::VarInt(value) => writer.write_vi64(*value),
+            RawParamValue::Bytes(value) => {
+                writer.write_vi64(value.len() as u64);
+                writer.write_slice(value);
+            }
+        }
+    }
+}
+
+/// The enclosing object, message or immutable-properties block owns the byte
+/// boundary. A malformed pair must never consume a byte from a following block.
+pub(crate) fn decode_key_value_pairs<C: ByteCursor, T>(
+    reader: &mut C,
+    ctx: &'static str,
+    mut value: impl FnMut(&mut C, u64, Option<usize>) -> MoqFormatResult<T>,
+) -> MoqFormatResult<Vec<T>> {
+    let f = &RawKeyValuePair::F;
+    let block_len = reader.remaining();
+    let mut out = Vec::new();
+    let mut base = 0u64;
+    while reader.has_remaining() {
+        check_count(out.len() + 1)?;
+        let next = reader.scope_indexed(f.entry, out.len() as u32, |c| {
+            let key = c
+                .try_map_vi64(f.key, |delta| {
+                    base.checked_add(delta)
+                        .ok_or(MoqFormatError::DeltaEncodingOverflow { base, delta })
+                })
+                .map_err(|error| match error.at_field(ctx) {
+                    MoqFormatError::UnexpectedEof { field, source } => {
+                        MoqFormatError::TruncatedDeltaKey { field, source }
+                    }
+                    other => other,
+                })?;
+            base = key;
+            c.computed(f.resolved_key, || (SyntaxValue::UInt(key), None));
+            let length = if key & 1 == 0 {
+                Ok(None)
+            } else {
+                c.try_map_vi64(f.length, value_length).map(Some)
+            };
+            length
+                .and_then(|size| value(c, key, size))
+                .map_err(|error| match error.at_field(ctx) {
+                    MoqFormatError::UnexpectedEof { field, source } => {
+                        MoqFormatError::TruncatedKeyValue {
+                            field,
+                            key,
+                            block_offset: block_len - c.remaining(),
+                            source,
+                        }
+                    }
+                    other => other,
+                })
+        })?;
+        out.push(next);
+    }
+    Ok(out)
+}
+
+pub(crate) fn decode_value<C: ByteCursor, T: InspectLabel>(
+    c: &mut C,
+    key: u64,
+    length: Option<usize>,
+    convert: impl FnOnce(RawKeyValuePair) -> MoqFormatResult<T>,
+) -> MoqFormatResult<T> {
+    let field = RawKeyValuePair::F.value;
+    match length {
+        Some(len) => c.try_map_bytes(field, len, |bytes| {
+            convert(RawKeyValuePair {
+                key,
+                value: RawParamValue::Bytes(bytes),
+            })
+        }),
+        None => c.try_map_vi64(field, |v| {
+            convert(RawKeyValuePair {
+                key,
+                value: RawParamValue::VarInt(v),
+            })
+        }),
+    }
+}
+
+pub(crate) fn decode_loc_properties<C: ByteCursor>(
+    reader: &mut C,
+) -> MoqFormatResult<Vec<LocProperty>> {
+    decode_key_value_pairs(reader, "loc_object_properties", |c, key, len| {
+        // Preserve an extended (four-octet) frame marking as an unknown property.
+        if key == LocProperty::ID_VIDEO_FRAME_MARKING
+            && let Some(size) = len
+            && size != 4
+        {
+            c.sub_bytes(
+                RawKeyValuePair::F.value,
+                size,
+                VideoFrameMarking::decode_wire,
+            )
+            .map(LocProperty::VideoFrameMarking)
+        } else {
+            decode_value(c, key, len, LocProperty::from_raw)
+        }
+    })
+}
+
+pub fn decode_single_stream_kvps<C: ByteCursor>(
+    reader: &mut C,
     ctx: &'static str,
 ) -> MoqFormatResult<Vec<RawKeyValuePair>> {
-    Layout::Properties.decode(reader, ctx)
+    decode_key_value_pairs(reader, ctx, |c, key, len| decode_value(c, key, len, Ok))
 }
 
-/// Exact encoded byte count of a delta-encoded KVP list with a leading `count` varint.
-pub fn counted_kvps_encoded_len(pairs: &[RawKeyValuePair]) -> usize {
-    let layout = Layout::CountedParameters;
-    layout.width(pairs.len() as u64) + layout.body_len(&layout.ordered(pairs))
+/// Relay-visible object facts from both property lists (§§10.1–10.2, 10.7–10.9).
+/// The immutable bytes are a slice of the received body, without its length.
+#[derive(Default, Clone, PartialEq, Eq)]
+pub struct ObjectPropertySummary {
+    pub immutable: Option<Bytes>,
+    /// Explicit zero overrides a nonzero track-level value (§5.2).
+    pub object_delivery_timeout: Option<Duration>,
+    pub subgroup_delivery_timeout: Option<Duration>,
+    pub prior_group_id_gap: Option<u64>,
+    pub prior_object_id_gap: Option<u64>,
+}
+
+impl std::fmt::Debug for ObjectPropertySummary {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("ObjectPropertySummary")
+            .field("immutable_len", &self.immutable.as_ref().map(Bytes::len))
+            .field("object_delivery_timeout", &self.object_delivery_timeout)
+            .field("subgroup_delivery_timeout", &self.subgroup_delivery_timeout)
+            .field("prior_group_id_gap", &self.prior_group_id_gap)
+            .field("prior_object_id_gap", &self.prior_object_id_gap)
+            .finish()
+    }
+}
+
+impl ObjectPropertySummary {
+    /// Check and summarize one already delimited body at its absolute location.
+    pub fn parse(raw: &Bytes, location: Location) -> MoqFormatResult<Self> {
+        super::data_streams::checked_object_len(0, raw.len() as u64)?;
+        let (_, summary) = decode_opaque_properties(
+            &mut ByteReader::new(raw.clone()),
+            Some(location),
+            |_| Ok(()),
+        )?;
+        Ok(summary)
+    }
+}
+
+/// MOQT-23 §§8.4, 10.1–10.9. Mutable and immutable properties share
+/// uniqueness and scope rules, but have independent delta-key histories.
+/// Only the outer list is retained. A validation-only projection to `()`
+/// lets the writer check a received body without allocating a second list.
+pub(crate) fn decode_opaque_properties<C: ByteCursor, T>(
+    reader: &mut C,
+    location: Option<Location>,
+    mut project: impl FnMut(RawKeyValuePair) -> MoqFormatResult<T>,
+) -> MoqFormatResult<(Vec<T>, ObjectPropertySummary)> {
+    let mut rules = ObjectPropertyRules {
+        seen: 0,
+        location,
+        summary: ObjectPropertySummary::default(),
+    };
+    let pairs = decode_key_value_pairs(reader, "object_properties", |c, key, len| {
+        if let (TrackPropertySummary::IMMUTABLE_PROPERTIES, Some(size)) = (key, len) {
+            rules
+                .record(key)
+                .map_err(|e| c.field_error(RawKeyValuePair::F.key, e))?;
+            let (bytes, _) = c.sub_bytes_with_raw(RawKeyValuePair::F.value, size, |nested| {
+                // Never recurse on an inner wrapper. Keep malformed inner
+                // KVPs local to the affected track (§10.7).
+                decode_key_value_pairs(nested, "immutable.object_properties", |c, key, len| {
+                    rules.read_value(c, key, len).map(drop)
+                })
+                .map_err(|error| match error {
+                    MoqFormatError::MalformedObjectProperty { .. } => error,
+                    source => MoqFormatError::MalformedObjectProperty {
+                        key,
+                        reason: "malformed immutable properties",
+                        track_alias: None,
+                        source: Some(Box::new(source)),
+                    },
+                })
+            })?;
+            rules.summary.immutable = Some(bytes.clone());
+            project(RawKeyValuePair::odd(key, bytes)?)
+        } else {
+            project(rules.read_value(c, key, len)?)
+        }
+    })?;
+    Ok((pairs, rules.summary))
+}
+
+struct ObjectPropertyRules {
+    seen: u64,
+    location: Option<Location>,
+    summary: ObjectPropertySummary,
+}
+
+impl ObjectPropertyRules {
+    fn invalid(key: u64, reason: &'static str) -> MoqFormatError {
+        MoqFormatError::MalformedObjectProperty {
+            key,
+            reason,
+            track_alias: None,
+            source: None,
+        }
+    }
+
+    fn record(&mut self, key: u64) -> MoqFormatResult<()> {
+        use TrackPropertySummary as P;
+        match key {
+            P::DEFAULT_PUBLISHER_PRIORITY
+            | P::DEFAULT_PUBLISHER_GROUP_ORDER
+            | P::DYNAMIC_GROUPS
+            | P::MAX_CACHE_DURATION => {
+                return Err(Self::invalid(key, "track-only property on an object"));
+            }
+            P::OBJECT_DELIVERY_TIMEOUT
+            | P::SUBGROUP_DELIVERY_TIMEOUT
+            | P::IMMUTABLE_PROPERTIES
+            | P::PRIOR_GROUP_ID_GAP
+            | P::PRIOR_OBJECT_ID_GAP => {
+                let mask = 1u64 << key;
+                if self.seen & mask != 0 {
+                    return Err(Self::invalid(key, "duplicate or nested object property"));
+                }
+                self.seen |= mask;
+            }
+            // Unknown (including application and LOC) keys can repeat.
+            _ => {}
+        }
+        Ok(())
+    }
+
+    fn read_value<C: ByteCursor>(
+        &mut self,
+        c: &mut C,
+        key: u64,
+        length: Option<usize>,
+    ) -> MoqFormatResult<RawKeyValuePair> {
+        decode_value(c, key, length, |pair| {
+            self.record(key)?;
+            if let (Some(location), RawParamValue::VarInt(value)) = (self.location, &pair.value) {
+                match key {
+                    TrackPropertySummary::OBJECT_DELIVERY_TIMEOUT => {
+                        self.summary.object_delivery_timeout = Some(Duration::from_millis(*value));
+                    }
+                    TrackPropertySummary::SUBGROUP_DELIVERY_TIMEOUT => {
+                        self.summary.subgroup_delivery_timeout =
+                            Some(Duration::from_millis(*value));
+                    }
+                    TrackPropertySummary::PRIOR_GROUP_ID_GAP => {
+                        if *value > location.group.0 {
+                            return Err(Self::invalid(key, "prior group gap exceeds Group ID"));
+                        }
+                        self.summary.prior_group_id_gap = Some(*value);
+                    }
+                    TrackPropertySummary::PRIOR_OBJECT_ID_GAP => {
+                        if *value > location.object.0 {
+                            return Err(Self::invalid(key, "prior object gap exceeds Object ID"));
+                        }
+                        self.summary.prior_object_id_gap = Some(*value);
+                    }
+                    _ => {}
+                }
+            }
+            Ok(pair)
+        })
+    }
+}
+
+/// Object Properties have a byte length, not an element count (§11.1.2).
+pub fn encode_length_prefixed_kvps(
+    pairs: &[RawKeyValuePair],
+    writer: &mut ByteWriter<'_>,
+) -> MoqFormatResult<()> {
+    writer.try_with_vi64_len(usize::MAX, |w| encode_single_stream_kvps(pairs, w))?;
+    Ok(())
+}
+
+pub fn decode_length_prefixed_kvps<C: ByteCursor>(
+    reader: &mut C,
+    ctx: &'static str,
+) -> MoqFormatResult<Vec<RawKeyValuePair>> {
+    length_prefixed(reader, ctx, |sub| decode_single_stream_kvps(sub, ctx))
+}
+
+pub(crate) fn length_prefixed<C: ByteCursor, T>(
+    reader: &mut C,
+    ctx: &'static str,
+    decode: impl FnOnce(&mut C::Sub) -> MoqFormatResult<T>,
+) -> MoqFormatResult<T> {
+    let f = &RawKeyValuePair::F;
+    let len = reader
+        .try_map_vi64(f.block_len, |n| {
+            usize::try_from(n).map_err(|_| MoqFormatError::FieldLengthExceeded {
+                field: ctx,
+                length: n,
+                max: usize::MAX as u64,
+            })
+        })
+        .map_err(|e| e.at_field(ctx))?;
+    reader
+        .sub_bytes(f.properties, len, decode)
+        .map_err(|e| e.at_field(ctx))
 }

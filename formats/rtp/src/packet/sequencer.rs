@@ -134,7 +134,7 @@ mod media {
             av1::RtpAv1BufferItem, h264::packet::sequencer::RtpH264BufferItem,
             hevc::RtpHevcBufferItem, mpeg4_generic::packet::sequencer::RtpMpeg4GenericBufferItem,
             opus::RtpOpusBufferItem, sample_audio::SampleAudioKind, vp8::RtpVp8BufferItem,
-            vp9::RtpVp9BufferItem,
+            vp9::RtpVp9BufferItem, vvc::RtpVvcBufferItem,
         },
         errors::RtpError,
     };
@@ -142,6 +142,7 @@ mod media {
     pub enum RtpBufferVideoItem {
         H264(RtpH264BufferItem),
         Hevc(RtpHevcBufferItem),
+        Vvc(RtpVvcBufferItem),
         Av1(RtpAv1BufferItem),
         Vp8(RtpVp8BufferItem),
         Vp9(RtpVp9BufferItem),
@@ -160,14 +161,14 @@ mod media {
             sequence_number: u16,
             config: codec_common::audio::AudioConfig,
             format: codec_common::audio::AudioFormat,
-            payload: tokio_util::bytes::Bytes,
+            payload: bytes::Bytes,
         },
         /// Sample-based audio (`PCMU`, `PCMA`, `G722`).
         SampleAudio {
             kind: SampleAudioKind,
             timestamp: u32,
             sequence_number: u16,
-            payload: tokio_util::bytes::Bytes,
+            payload: bytes::Bytes,
         },
     }
 
@@ -205,6 +206,7 @@ mod media {
                 Self::Video(video) => match video {
                     RtpBufferVideoItem::H264(h264) => h264.rtp_header.timestamp,
                     RtpBufferVideoItem::Hevc(hevc) => hevc.rtp_header.timestamp,
+                    RtpBufferVideoItem::Vvc(vvc) => vvc.rtp_header.timestamp,
                     RtpBufferVideoItem::Av1(av1) => av1.rtp_header.timestamp,
                     RtpBufferVideoItem::Vp8(vp8) => vp8.rtp_header.timestamp,
                     RtpBufferVideoItem::Vp9(vp9) => vp9.rtp_header.timestamp,
@@ -226,6 +228,7 @@ mod media {
                 Self::Video(video) => match video {
                     RtpBufferVideoItem::H264(h264) => h264.rtp_header.sequence_number,
                     RtpBufferVideoItem::Hevc(hevc) => hevc.rtp_header.sequence_number,
+                    RtpBufferVideoItem::Vvc(vvc) => vvc.rtp_header.sequence_number,
                     RtpBufferVideoItem::Av1(av1) => av1.rtp_header.sequence_number,
                     RtpBufferVideoItem::Vp8(vp8) => vp8.rtp_header.sequence_number,
                     RtpBufferVideoItem::Vp9(vp9) => vp9.rtp_header.sequence_number,
@@ -621,7 +624,7 @@ impl RtpTrivialSequencer {
 mod tests {
     use super::*;
     use crate::header::RtpHeaderBuilder;
-    use tokio_util::bytes::Bytes;
+    use bytes::Bytes;
 
     fn pkt(seq: u16) -> RtpTrivialPacket {
         let hdr = RtpHeaderBuilder::new(Default::default())

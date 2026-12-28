@@ -221,38 +221,13 @@ impl SessionState {
     fn refresh_snapshot_selection(&mut self, previous: &AnalysisSession) -> Vec<AppEffect> {
         let current = &self.session;
         let selection = &self.selection;
-        // Contextual pages (including failures) depend on earlier records.
-        // Stable payload coordinates alone do not validate that history.
-        let stale_units = !current.extends_revision(previous.revision)
-            && (self.attachment_depth() != 0
-                || self.unit_request.is_some()
-                || self.unit_failure.is_some()
-                || self
-                    .inspect_view
-                    .as_ref()
-                    .is_some_and(|v| v.has_unit_pages())
-                || self
-                    .packet_branch
-                    .as_ref()
-                    .is_some_and(|b| b.parent.has_unit_pages()));
+        // Even ordinary fields can depend on earlier declarations. Retain
+        // their tree only across a certified append. A replay must resolve
+        // the field and any mounted pages against the new history.
+        let stable_prefix = current.extends_revision(previous.revision);
         // A chunk may be published before its last tag or box is complete. Attach
         // just the new spans, preserving mounted fields, the byte cursor and folds.
-        if let EntityAnchor::Transport(id) = selection.anchor {
-            // A box can arrive before delivery associates its samples. Its
-            // byte coordinates stay stable but the opened tree needs new rows.
-            let changed_samples = current.format.layout() == analyzer_core::RecordLayout::Samples
-                && !current.extends_revision(previous.revision)
-                && self
-                    .inspected_packet()
-                    .is_some_and(|packet| previous.packet(packet) != current.packet(packet));
-            if stale_units || changed_samples {
-                let field = self.current_position().field;
-                self.refresh_inspect_view();
-                if let Some(field) = field {
-                    self.restore_field(&field);
-                }
-                return Vec::new();
-            }
+        if stable_prefix && let EntityAnchor::Transport(id) = selection.anchor {
             if current.transport_packet_range(id) != previous.transport_packet_range(id)
                 && let Some(view) = self
                     .packet_branch
@@ -272,7 +247,7 @@ impl SessionState {
                 || previous.nearest_restart_before(id) != current.nearest_restart_before(id)
                 // Loss in the preceding GOP can turn a pinned HEVC RASL
                 // into a skipped picture even when the CRA is unchanged.
-                || (!current.extends_revision(previous.revision)
+                || (!stable_prefix
                     && (previous.picture_references(id) != current.picture_references(id)
                         || previous.reference_error(id) != current.reference_error(id)
                         || replay_damage_changed(previous, current, id)))
@@ -298,7 +273,7 @@ impl SessionState {
         let config_changed = matches!(selection.anchor, EntityAnchor::TrackConfig(id)
             if previous.track(id) != current.track(id)
                 || previous.track_configs(id).first() != current.track_configs(id).first());
-        if !stale_units
+        if stable_prefix
             && !frame_changed
             && !packet_changed
             && !issue_changed
@@ -323,7 +298,7 @@ impl SessionState {
             selection.selected_frame,
         );
         updated.restore_layer(selection, current);
-        let keep_inspector = !stale_units
+        let keep_inspector = stable_prefix
             && !header_changed
             && !(packet_changed && current.format.layout() == analyzer_core::RecordLayout::Samples)
             && updated
@@ -345,7 +320,11 @@ impl SessionState {
         if !keep_inspector {
             self.refresh_inspect_view();
             if let Some(field) = pin {
+                // Restoring a field is not a new user navigation. Keep
+                // follow and any suspended A/B follow preference intact.
+                let live = std::mem::take(&mut self.live);
                 self.restore_field(&field);
+                self.live = live;
             }
         }
         if frame_changed
@@ -481,6 +460,92 @@ mod tests {
     }
 
     #[test]
+    fn pinned_explanations_survive_an_append_and_a_stop_without_new_media() {
+        use analyzer_core::{CaptureBoundary, CaptureEnd, CaptureUsage, SourceId};
+
+        let mut live = Capture::new();
+        let frame = FrameId(11);
+        let end = live.samples.frames[frame.0 as usize + 1].byte_range.start;
+        let prefix =
+            ByteSource::from_bytes("capture.flv", live.source.slice_bytes(0..end).unwrap());
+        let mut initial = ingest::flv::ingest_flv(&prefix).unwrap();
+        let first = live
+            .builder
+            .snapshot_appended(prefix, &mut initial)
+            .unwrap();
+        let mut tab = SessionState::new(SessionId(1), "capture".into(), None, true, first).0;
+        tab.trace_frame(frame, false);
+        let (field, lengths) = tab.damaged_length().unwrap();
+        assert_eq!(lengths.missing_bytes.value, 60);
+        let original = tab.inspect_view.clone().unwrap();
+        let context = tab.prefix_context(field).unwrap();
+        let clock = |tab: &SessionState| {
+            let view = tab.inspect_view.as_ref().unwrap();
+            view.tree
+                .nodes
+                .iter()
+                .find_map(|n| view.composition_clock(&tab.session, frame, n.id))
+                .unwrap()
+        };
+        let initial_clock = clock(&tab);
+        let byte = original.tree.get(field).unwrap().span.byte_range().start;
+        assert_eq!(tab.select_local_position(byte, Some(3)), Some(field));
+        let pin = tab.current_position();
+        let verify = |tab: &SessionState| {
+            assert_eq!(tab.current_position(), pin);
+            assert_eq!(tab.damaged_length(), Some((field, lengths)));
+            assert_eq!(tab.prefix_context(field).unwrap(), context);
+            assert_eq!(clock(tab), initial_clock);
+        };
+
+        live.draft = live.samples.clone();
+        let records = live.draft.packets.len();
+        live.draft.capture = Some(CaptureBoundary {
+            usage: CaptureUsage {
+                bytes: live.source.len(),
+                records,
+                limits: Default::default(),
+            },
+            accepted_inputs: records,
+            first_rejected: None,
+            end: None,
+        });
+        let appended = live.snapshot();
+        assert!(appended.extends_revision(tab.session.revision));
+        let mut uncertified = tab.session.as_ref().clone();
+        uncertified.revision = appended.revision;
+        assert!(original.damaged_length(&uncertified, frame).is_none());
+        // Foreign sessions may certify exactly the same revision numbers.
+        let mut foreign = appended.clone();
+        foreign.source_id = SourceId::allocate();
+        assert!(original.damaged_length(&foreign, frame).is_none());
+        assert!(original.prefix_context(&foreign, frame, field).is_none());
+        tab.apply_live_snapshot(PreparedSession::new(foreign), true, false);
+        assert!(tab.live.is_live);
+        assert!(original.belongs_to(&tab.session));
+
+        let prepared = tab.live_snapshot_base().prepare(Arc::new(appended));
+        tab.apply_live_snapshot(prepared, false, false);
+        assert!(Arc::ptr_eq(&original, tab.inspect_view.as_ref().unwrap()));
+        assert!(!original.belongs_to(&tab.session));
+        verify(&tab);
+
+        tab.live.stop();
+        live.draft.capture.as_mut().unwrap().end = Some(CaptureEnd::StopRequested);
+        let last = live
+            .builder
+            .snapshot_final(live.source, &mut live.draft)
+            .unwrap();
+        let prepared = tab.live_snapshot_base().prepare(Arc::new(last));
+        tab.apply_live_snapshot(prepared, true, false);
+        assert_eq!(
+            tab.session.capture.unwrap().end,
+            Some(CaptureEnd::StopRequested)
+        );
+        verify(&tab);
+    }
+
+    #[test]
     fn pinned_http_tree_keeps_mounted_amf_and_hex_selection_as_more_packets_arrive() {
         use analyzer_inputs::{HttpPartKind, TransportEvent, TransportId, WireRecord};
         let mut live = Capture::new();
@@ -537,6 +602,11 @@ mod tests {
         tab.navigate_back();
         assert_eq!(tab.current_position(), pinned);
         assert_eq!(tab.selection.selected_byte_offset, Some(byte));
+        live.builder.mark_prefix_changed();
+        let replay = tab.live_snapshot_base().prepare(Arc::new(live.snapshot()));
+        tab.apply_live_snapshot(replay, false, false);
+        assert!(tab.inspect_view.as_ref().unwrap().belongs_to(&tab.session));
+        assert_eq!(tab.current_position(), pinned);
         tab.toggle_path_collapsed(view.target, "body".into());
         assert_eq!(tab.selection.selected_node_id, view.transport_payload());
         assert!(!tab.visible_syntax_nodes().contains(&text.id));
@@ -818,6 +888,7 @@ mod tests {
         assert!(replay.projection.is_some());
         tab.apply_live_snapshot(replay, false, false);
         assert!(tab.timeline_model.frame_items[0].is_corrupted);
+        assert!(tab.live.following);
         assert_eq!(tab.filter.append_base_revision(), None);
         assert_equivalent(&tab);
     }

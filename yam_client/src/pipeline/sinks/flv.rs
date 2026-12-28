@@ -23,9 +23,9 @@ pub fn spawn_flv_file_sink(
     mode: FlvOutputMode,
     cancel: CancellationToken,
 ) -> MediaSinkHandle {
-    spawn_recording(path, cancel, move |writer, mut rx, stop| {
+    spawn_recording(path, cancel, move |stage, mut rx, stop| {
         write_flv(
-            writer,
+            stage.writer()?,
             std::iter::from_fn(|| rx.blocking_recv()),
             mode,
             &stop,
@@ -437,7 +437,7 @@ mod tests {
             .with_max_level(tracing::Level::WARN)
             .with_writer(logs.writer())
             .finish();
-        let _guard = tracing::subscriber::set_default(subscriber);
+        let _guard = yams_diagnostics::testing::set_default!(subscriber);
         let [narrow, oversize, valid] = avc_recording_frames();
         let write = |frames: Vec<MediaFrame>| {
             write_flv(

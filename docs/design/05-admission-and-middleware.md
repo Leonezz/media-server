@@ -78,7 +78,7 @@ struct AuthorizedRequest<T> {
 
 - `Principal` 的稳定身份由签发者和主体 ID 组成，另带已验证声明和有效期。`Internal` 仅由可信组装代码产生。匿名是明确的主体类别，不能用于判断两个请求是否属于同一个人。
 - `MediaAction` 含 Publish、Describe、Play。流、请求轨道、方向、回放范围和选层限制在需要时参与决策。MoQ 还需携带原生请求种类、命名空间、轨道与范围。禁止把一个流的允许结果推广到所有轨道和历史。
-- `WebRtcAction` 区分按流发现 ICE 服务，以及针对特定资源的 UpdateSession、RestartIce、SelectLayer、ResetLayer、DeleteSession。`ManagementAction` 区分服务信息、概览、列举与读取流或会话、历史与实时事件、抓取指标和启动 CPU Profile。
+- `WebRtcAction` 区分按流发现 ICE 服务，以及针对特定资源的 UpdateSession、RestartIce、SelectLayer、ResetLayer、DeleteSession。`ManagementAction` 区分服务信息、概览、列举与读取流或会话、历史与实时事件、抓取指标和启动 CPU Profile。读取[节点快照与实时状态](12-stream-relay-and-clustering.md#65-节点状态与-agent) 分别使用 `ReadNode` 与 `WatchNode`，要求已认证或内部主体和整节点授权。单流权限或观测事件订阅权不能替代这两项授权。
 - 从载荷生成鉴权目标。成功时移动同一个载荷，禁止外部拼装 `Grant`、替换目标或扩大选项。凭据临时借给认证器。策略只能批准已登记的公开业务属性，不能把任意声明复制进中心或日志。
 - 授权有效期取认证、策略和父级授权允许的最早期限。外部绝对时间经校验转换为本地单调期限。长期对象保留完成工作所需的主体标识、范围和期限。中心只取资源键、端点、获准选项与必要属性。
 
@@ -168,7 +168,7 @@ Studio 通过 `GET /rest/v1/moq-endpoint` 获取启用状态、端口、WebTrans
 | --- | --- |
 | RTMP | [Session 绑定](../../servers/rtmp/src/session/binding.rs) 保存 PendingPublish / PendingPlay、事务与回复信息。Engine 不再仅凭同名确认发布。仅当主体、完整目标、范围、发布代次与有效期一致时才确认同一操作。显式目标凭据先验证。等待时暂停依赖该结果的命令，继续推进有界网络输出、时钟与停止 |
 | RTSP | DESCRIBE 和 ANNOUNCE 必须先得到有效聚合目标，固定轨道控制地址与方向。[SETUP](../../servers/rtsp/src/engine/setup.rs) 校验实际轨道属于该目标，RECORD 复核发布许可，PLAY 按当前请求授权。Digest 使用真实请求输入。外部操作遵循会话所有权，TEARDOWN 和断开共用幂等释放 |
-| MoQ | 原生令牌保留类型和字节，授权别名与轨道别名分开管理。按请求种类、命名空间、轨道及范围授权，不回退到传输路径。Joining FETCH 必须依附有效的父授权并限制范围。[请求取消](../../proto/moq/src/moqt_engine/peer_requests.rs) 或 FIN 先使请求失效，晚到结果不得安装别名、接受请求或绑定订阅 |
+| MoQ | 原生令牌保留类型和字节，授权别名与轨道别名分开管理。按请求种类、命名空间、轨道及范围授权，不回退到传输路径。独立 FETCH、TRACK_STATUS 和订阅中的 Fill 分别鉴权。[REQUEST_UPDATE](../../servers/moq/src/session/binding/admission.rs) 复核原轨道、代次和最早的授权到期时间。正常 FIN 表示该方向不再发送消息。收到[请求重置](../../proto/moq/src/moqt_engine/data_streams.rs) 后撤销待处理请求，晚到结果不得安装别名或绑定订阅 |
 
 移除 [RTSP 通用回调链](https://github.com/Leonezz/media-server/blob/f6c333266bd8af3223a40b5247291fb71947539b/servers/rtsp/src/middleware/mod.rs)。把 [响应头生成](https://github.com/Leonezz/media-server/blob/f6c333266bd8af3223a40b5247291fb71947539b/servers/rtsp/src/middleware/response_header_appender.rs) 放在最终响应构造处，[探针](../../servers/rtsp/src/obs/probes.rs) 只读取已提交状态及实际响应。业务拒绝统一进入准入流程。
 

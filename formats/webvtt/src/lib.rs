@@ -244,6 +244,7 @@ impl fmt::Display for WebVttDocument {
         f.write_str("\n\n")?;
         for block in &self.blocks {
             match block {
+                WebVttBlock::Note(t) if t.is_empty() => f.write_str("NOTE\n\n")?,
                 WebVttBlock::Note(t) => write!(f, "NOTE {t}\n\n")?,
                 WebVttBlock::Style(t) => write!(f, "STYLE\n{t}\n\n")?,
                 WebVttBlock::Region(t) => write!(f, "REGION\n{t}\n\n")?,
@@ -344,10 +345,17 @@ fn decode_webvtt_cursor<'a, C: TextCursor<'a>>(c: &mut C) -> WebVttResult<WebVtt
         let block_end = last_line.as_ptr() as usize + last_line.len() - full.as_ptr() as usize;
         let block_slice = &full[block_start..block_end];
         if first == "NOTE" || first.starts_with("NOTE ") || first.starts_with("NOTE\t") {
-            let body = if lines.len() == 1 {
-                first.strip_prefix("NOTE").unwrap_or("").trim().to_owned()
-            } else {
-                lines[1..].join("\n")
+            // Consume the separator only. Leading whitespace on the first
+            // comment line and all continuation lines belong to the comment.
+            let inline = first
+                .strip_prefix("NOTE")
+                .and_then(|s| s.strip_prefix([' ', '\t']));
+            let body = match inline {
+                Some(text) if !text.is_empty() => {
+                    lines[0] = text;
+                    lines.join("\n")
+                }
+                _ => lines[1..].join("\n"),
             };
             c.record_str_indexed(f.block, block_idx, block_slice);
             block_idx += 1;
@@ -489,6 +497,22 @@ impl WireEncode for WebVttDocument {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn note_preserves_inline_text_and_continuations_across_line_endings() {
+        for (source, comment) in [
+            ("NOTE line1\nline2", "line1\nline2"),
+            ("NOTE\t  first  \r\nsecond", "  first  \nsecond"),
+            ("NOTE\nplain\nnext", "plain\nnext"),
+            ("NOTE", ""),
+        ] {
+            let input = format!("WEBVTT\n\n{source}\n\n");
+            let doc = WebVttDocument::inspect_text(&input).parsed.unwrap();
+            assert_eq!(doc.blocks, [WebVttBlock::Note(comment.to_owned())]);
+            let rendered = doc.to_vtt();
+            assert_eq!(WebVttDocument::parse(&rendered).unwrap().blocks, doc.blocks);
+        }
+    }
 
     #[test]
     fn webvtt_roundtrip_and_text_inspect_spans() {

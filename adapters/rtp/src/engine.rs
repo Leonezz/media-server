@@ -26,13 +26,14 @@ use rtp_formats::{
         },
         vp8::{RtpVp8Packetizer, RtpVp8Sequencer},
         vp9::{RtpVp9Packetizer, RtpVp9Sequencer},
+        vvc::{RtpVvcPacketizer, RtpVvcSequencer},
     },
     packet::{
         RtpTrivialPacket,
         packetizer::RtpTrivialPacketPacketizer,
         sequencer::{
-            RtpBufferAudioItem, RtpBufferItem, RtpBufferedSequencer, RtpTrivialSequencer,
-            SequencerGapWatchdog,
+            RtpBufferAudioItem, RtpBufferItem, RtpBufferVideoItem, RtpBufferedSequencer,
+            RtpTrivialSequencer, SequencerGapWatchdog,
         },
     },
 };
@@ -43,7 +44,10 @@ use sdp_formats::{
 
 use wire_codec::{TextInspect, WireEncode};
 
-use yams_diagnostics::{Diagnostic, FailureCount, ResultExt, frame, log_failure};
+use yams_diagnostics::{
+    Diagnostic, DiagnosticReport, DiagnosticSamples, FailureCount, ResultExt, SampleLevel, frame,
+    reason,
+};
 
 use crate::{
     errors::{RtpAdapterError, RtpAdapterResult},
@@ -71,6 +75,9 @@ pub struct RtpIngestDtmfEvent {
 
 #[derive(Debug, Default)]
 pub struct RtpIngestOutput {
+    /// Recoverable, rate-limited failures for the session owner. Original errors
+    /// remain available independently in rejected_packets and rejected_units.
+    pub diagnostics: DiagnosticSamples,
     pub frames: Vec<RtpIngestFrame>,
     /// Source of the input packet admitted to the transport window by
     /// this push. None for duplicates, discarded input and polls. A codec
@@ -288,21 +295,23 @@ impl RtpIngestTrackEngine {
             .is_some_and(|state| received == state.payload_type);
         if received != expected && !is_dtmf {
             let error = rtp_formats::errors::RtpError::UnexpectedPayloadType { expected, received };
+            let mut out = RtpIngestOutput::default();
             if let Some(count) = self.rejected.record() {
-                tracing::debug!(
-                    operation = "rtp.ingest",
-                    code = "rtp.unexpected_payload_type",
-                    sequence = packet.header.sequence_number,
-                    expected,
-                    received,
+                out.diagnostics.record(
+                    SampleLevel::Detail,
+                    frame!(
+                        "rtp.ingest",
+                        sequence = packet.header.sequence_number,
+                        expected,
+                        received
+                    ),
+                    DiagnosticReport::from_reason(reason!("rtp.unexpected_payload_type")),
                     count,
-                    "RTP packet did not match the negotiated track"
                 );
             }
-            return Ok(RtpIngestOutput {
-                rejected_packets: vec![(packet.header.sequence_number, error)],
-                ..Default::default()
-            });
+            out.rejected_packets
+                .push((packet.header.sequence_number, error));
+            return Ok(out);
         }
         let ssrc = packet.header.ssrc;
         if let Some(previous) = self.ssrc
@@ -451,13 +460,17 @@ impl RtpIngestTrackEngine {
                             }
                             None => {
                                 if let Some(count) = self.invalid_time.record() {
-                                    tracing::debug!(
-                                        operation = "rtp.presentation_time",
-                                        code = "rtp.dtmf_time_range",
-                                        item_rtp_ts = ev.rtp_timestamp,
-                                        clock_rate = ev.clock_rate,
+                                    out.diagnostics.record(
+                                        SampleLevel::Detail,
+                                        frame!(
+                                            "rtp.presentation_time",
+                                            item_rtp_ts = ev.rtp_timestamp,
+                                            clock_rate = ev.clock_rate
+                                        ),
+                                        DiagnosticReport::from_reason(reason!(
+                                            "rtp.dtmf_time_range"
+                                        )),
                                         count,
-                                        "RFC 4733 DTMF timestamp outside media timeline"
                                     );
                                 }
                             }
@@ -466,17 +479,12 @@ impl RtpIngestTrackEngine {
                     Ok(None) => {}
                     Err(error) => {
                         if let Some(count) = self.rejected.record() {
-                            log_failure!(
-                                DEBUG,
-                                "rtp.dtmf",
-                                &error,
-                                error.diagnostic_or("rtp.dtmf"),
-                                "RTP rejected invalid RFC 4733 DTMF packet",
-                                ssrc = ssrc,
-                                pt = pt,
-                                rtp_timestamp = timestamp,
-                                sequence = sequence,
-                                count = count
+                            out.diagnostics.record(
+                                SampleLevel::Detail,
+                                frame!("rtp.dtmf", ssrc, pt, rtp_timestamp = timestamp, sequence),
+                                DiagnosticReport::capture(&error)
+                                    .with_fallback(error.diagnostic_or("rtp.dtmf")),
+                                count,
                             );
                         }
                         out.rejected_packets.push((sequence, error));
@@ -492,17 +500,18 @@ impl RtpIngestTrackEngine {
             }
             if let Err(error) = self.depacketizer.enqueue(pkt) {
                 if let Some(count) = self.rejected.record() {
-                    log_failure!(
-                        DEBUG,
-                        "rtp.depacketize",
-                        &error,
-                        error.diagnostic_or("rtp.rejected"),
-                        "RTP depacketizer rejected a packet",
-                        ssrc = ssrc,
-                        pt = pt,
-                        rtp_timestamp = timestamp,
-                        sequence = sequence,
-                        count = count
+                    out.diagnostics.record(
+                        SampleLevel::Detail,
+                        frame!(
+                            "rtp.depacketize",
+                            ssrc,
+                            pt,
+                            rtp_timestamp = timestamp,
+                            sequence
+                        ),
+                        DiagnosticReport::capture(&error)
+                            .with_fallback(error.diagnostic_or("rtp.rejected")),
+                        count,
                     );
                 }
                 out.rejected_packets.push((sequence, error));
@@ -558,14 +567,12 @@ impl RtpIngestTrackEngine {
                     Ok(config) => config,
                     Err(error) => {
                         if let Some(count) = self.rejected_config.record() {
-                            log_failure!(
-                                WARN,
-                                "rtp.read_configuration",
-                                &error,
-                                error.diagnostic_or("rtp.configuration"),
-                                "RTP discarded an access unit with invalid video configuration",
-                                rtp_timestamp = item_rtp_ts,
-                                count = count
+                            out.diagnostics.record(
+                                SampleLevel::Warning,
+                                frame!("rtp.read_configuration", rtp_timestamp = item_rtp_ts),
+                                DiagnosticReport::capture(&error)
+                                    .with_fallback(error.diagnostic_or("rtp.configuration")),
+                                count,
                             );
                         }
                         out.rejected_units.push((item_rtp_ts, error));
@@ -577,13 +584,15 @@ impl RtpIngestTrackEngine {
             });
             let Some(pts_ns) = clock.presentation_ns(item_rtp_ts, self.clock_rate) else {
                 if let Some(count) = self.invalid_time.record() {
-                    tracing::debug!(
-                        operation = "rtp.presentation_time",
-                        code = "rtp.time_range",
-                        item_rtp_ts,
-                        clock_rate = self.clock_rate,
+                    out.diagnostics.record(
+                        SampleLevel::Detail,
+                        frame!(
+                            "rtp.presentation_time",
+                            item_rtp_ts = item_rtp_ts,
+                            clock_rate = self.clock_rate
+                        ),
+                        DiagnosticReport::from_reason(reason!("rtp.time_range")),
                         count,
-                        "RTP timestamp outside media timeline"
                     );
                 }
                 continue;
@@ -609,18 +618,31 @@ impl RtpIngestTrackEngine {
                     config: Box::new(config.clone()),
                 }));
             }
-            if let Some(initial_cfg) = self.pending_initial_config.take() {
+            // RFC 9328 does not signal APS in SDP. If the first VVC AU
+            // completes the snapshot, publish only the configuration it uses.
+            let vvc = matches!(&item, RtpBufferItem::Video(RtpBufferVideoItem::Vvc(_)));
+            if let Some(initial_cfg) = self.pending_initial_config.take()
+                && !(vvc && inband.is_some())
+            {
                 out.frames.push(RtpIngestFrame {
                     frame: initial_cfg,
                     rtp_timestamp: None,
                     packet_timestamp: None,
                 });
             }
-            if let Some((sig, config_frame)) = inband {
-                if let MediaFrame::VideoConfig { ref config, .. } = config_frame
-                    && let Some(dims) = config.dimensions()
+            if let Some((sig, mut config_frame)) = inband {
+                if let MediaFrame::VideoConfig {
+                    config,
+                    timestamp_nano,
+                    ..
+                } = &mut config_frame
                 {
-                    self.last_dimensions = Some(dims);
+                    if vvc {
+                        *timestamp_nano = pts_ns;
+                    }
+                    if let Some(dims) = config.dimensions() {
+                        self.last_dimensions = Some(dims);
+                    }
                 }
                 self.last_inband_config_sig = Some(sig);
                 out.inband_config_updated = true;
@@ -666,6 +688,10 @@ impl RtpIngestTrackEngine {
             PreparedPayload::Hevc(config) => Ok((
                 Box::new(RtpHevcSequencer::new_passthru()),
                 config.map(video),
+            )),
+            PreparedPayload::Vvc(config) => Ok((
+                Box::new(RtpVvcSequencer::new_passthru(config.clone())),
+                config.map(|cfg| video(Box::new(cfg.into()))),
             )),
             PreparedPayload::Vp8 => Ok((Box::new(RtpVp8Sequencer::new_passthru()), None)),
             PreparedPayload::Vp9 => Ok((Box::new(RtpVp9Sequencer::new_passthru()), None)),
@@ -810,6 +836,9 @@ impl RtpEgressTrackEngine {
                 Box::new(p)
             }
             PreparedPayload::Hevc(_) => Box::new(RtpHevcPacketizer::new(mtu, ssrc, payload_type)),
+            PreparedPayload::Vvc(config) => Box::new(
+                RtpVvcPacketizer::new(mtu, ssrc, payload_type).with_negotiated_config(config),
+            ),
             PreparedPayload::Vp8 => Box::new(RtpVp8Packetizer::new(mtu, ssrc, payload_type)),
             PreparedPayload::Vp9 => Box::new(RtpVp9Packetizer::new(mtu, ssrc, payload_type)),
             PreparedPayload::Av1 => Box::new(RtpAv1Packetizer::new(mtu, ssrc, payload_type)),
@@ -1171,9 +1200,11 @@ impl RtpEgressTrackEngine {
             return Ok(());
         };
         if packets.len() > MAX_SAMPLE_PACKETS {
+            self.packetizer.discard_built();
             return Err(RtpAdapterError::SampleTooLarge);
         }
         if packets.iter().any(|packet| packet.encoded_len() > self.mtu) {
+            self.packetizer.discard_built();
             return Err(rtp_formats::errors::RtpError::MTUTooSmall(self.mtu).into());
         }
         // Correct continuity only at layer splices. Negative PTS deltas within a layer are valid.
@@ -1210,7 +1241,9 @@ impl RtpEgressTrackEngine {
     }
 
     pub fn cancel_pending(&mut self) {
-        self.pending = None;
+        if self.pending.take().is_some() {
+            self.packetizer.discard_built();
+        }
     }
 
     /// A budget failure is retryable. The first packet and the sequence counter
@@ -1282,6 +1315,7 @@ impl RtpEgressTrackEngine {
 
 #[cfg(test)]
 mod tests {
+    use bytes::Bytes;
     use codec_common::{
         FrameType, MediaFrameTimestamp,
         audio::{AudioCodecCommon, AudioFrameInfo, ChannelLayout, SampleFormat, SampleRate},
@@ -1294,7 +1328,6 @@ mod tests {
         pps::Pps,
         sps::{Sps, chroma_format_idc::ChromaFormatIdc},
     };
-    use tokio_util::bytes::Bytes;
     use wire_codec::{WireDecode, WireEncode};
     use yams_diagnostics::{DiagnosticReport, find_source};
 

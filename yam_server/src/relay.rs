@@ -4,15 +4,12 @@ use http_server::config::{
     RelayCommand, RelayJobInfo, RelayManagement, RelayRejection, RelayRejectionKind, RelayReply,
 };
 use server_utils::playback::{Playback, Registration, SourceLease, SourceProvider, SourceReply};
-use stream_center::{
-    errors::{StreamCenterError, StreamCenterResult},
-    events::PublicationKey,
-};
+use stream_center::errors::{StreamCenterError, StreamCenterResult};
 use stream_relay::{
-    ControlError, DemandCoordinator, DemandError, DemandLease, Direction, JobMonitor, JobPhase,
-    PlanError, RelayHandle, RelayService,
+    ControlError, DemandCoordinator, DemandError, DemandLease, JobMonitor, PlanError, RelayHandle,
+    RelayService,
 };
-use stream_types::{StreamIdentifier, TrackSelection};
+use stream_types::{PublicationKey, StreamIdentifier, TrackSelection};
 use tokio::time::Instant;
 use yams_diagnostics::{Diagnostic, ResultExt, frame};
 
@@ -75,31 +72,17 @@ pub(crate) struct Management(pub(crate) RelayHandle);
 fn project(job: JobMonitor) -> RelayJobInfo {
     let now = Instant::now();
     let status = job.snapshot();
-    let phase = match status.phase {
-        JobPhase::Pending => "pending",
-        JobPhase::Dormant => "dormant",
-        JobPhase::Waiting => "waiting",
-        JobPhase::Connecting => "connecting",
-        JobPhase::Delivering => "delivering",
-        JobPhase::Releasing => "releasing",
-        JobPhase::Backoff => "backoff",
-        JobPhase::Failed => "failed",
-        JobPhase::Stopped => "stopped",
-    };
     RelayJobInfo {
         demand: job.demand(),
         id: job.id,
         revision: job.revision,
         managed: job.template.is_some(),
         template: job.template,
-        direction: match job.direction {
-            Direction::Pull => "pull",
-            Direction::Push => "push",
-        },
+        direction: job.direction.as_str(),
         protocol: job.protocol.as_str(),
         app: job.local.app().to_owned(),
         stream: job.local.stream_name().to_owned(),
-        phase,
+        phase: status.phase.as_str(),
         attempts: status.attempts,
         retries: status.retries,
         session_id: status.session_id.map(|id| id.to_string()),

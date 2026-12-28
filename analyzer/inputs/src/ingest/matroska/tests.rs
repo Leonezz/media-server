@@ -242,6 +242,55 @@ fn open_mkv(data: &[&[u8]]) -> crate::AnalysisSession {
 }
 
 #[test]
+fn vvc_identity_does_not_turn_opaque_laces_into_elementary_nals() {
+    use crate::TrackCapabilityReason;
+
+    let private = element(&[0x63, 0xa2], b"\xff");
+    let tracks = tracks(
+        &[
+            entry(1, 1, b"V_MPEGI/ISO/VVC", &private),
+            entry(2, 1, b"V_MPEGI/ISO/VVC", &[]),
+            entry(3, 2, b"V_MPEGI/ISO/VVC", &[]),
+        ]
+        .concat(),
+    );
+    // Fixed lacing with two plausible VVC NAL headers and a sync flag.
+    let laces = block(b"\x81\0\x21\x84\x01\x00\xa1\x80\x00\xa1\x80");
+    let no_private = block(b"\x82\0\x43\x80\x00\xa1\x80");
+    let s = open_mkv(&[&tracks, CLUSTER, b"\xe7\x80", &laces, &no_private]);
+    assert_eq!(s.frames.len(), 3);
+    assert!(s.sub_units.is_empty());
+    for track in &s.tracks[..2] {
+        assert_eq!(track.codec, codecs::VVC);
+        let caps = s.track_capabilities(track.id).unwrap();
+        assert!(caps.discovered && caps.demux_supported && caps.indexed);
+        assert!(!caps.syntax_inspectable && !caps.preview_compatible);
+        assert!(matches!(
+            caps.reason,
+            Some(TrackCapabilityReason::PreviewLimit(_))
+        ));
+        assert_eq!(s.indexed_samples(track.id), 0);
+    }
+    assert!(s.tracks[2].codec.id().is_none());
+    assert!(
+        s.matroska_track(s.tracks[0].id)
+            .unwrap()
+            .codec_private
+            .is_some()
+    );
+    assert_eq!(s.frame_time(FrameId(0)).unwrap().elapsed_ticks, 33_000_000);
+    assert_eq!(s.frame_time(FrameId(2)).unwrap().elapsed_ticks, 67_000_000);
+    for f in &s.frames {
+        assert_eq!(f.kind, FrameKind::Unit);
+        assert!(!f.is_corrupted);
+        assert_eq!(
+            s.source.slice(f.payload_range.clone()).unwrap(),
+            b"\x00\xa1\x80"
+        );
+    }
+}
+
+#[test]
 fn hevc_preview_ignores_the_description_of_an_enhancement_only_block() {
     use crate::DecoderParameters;
     use codec_hevc::hvcc::HevcDecoderConfigurationRecord;

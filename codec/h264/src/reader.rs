@@ -1,4 +1,4 @@
-use tokio_util::bytes::Buf;
+use bytes::Buf;
 use wire_codec::{
     BitCursor, ByteCursor, ByteReader, FieldSpec, InspectLabel, StructSchema, WireDecode,
     WireDecodeWith, WireInspect, WireInspectWith,
@@ -97,8 +97,8 @@ impl NalUnit {
                 NALUType::NonIDRSlice | NALUType::IDRSlice => {
                     SliceHeader::inspect_ebsp(header, &body, sets).tree
                 }
-                NALUType::SEI => crate::sei::inspect(&body, sets),
-                NALUType::AccessUnitDelimiter => codec_h26x::inspect_aud(&body, false),
+                NALUType::SEI => crate::sei::inspect(&body, sets).tree,
+                NALUType::AccessUnitDelimiter => codec_h26x::inspect_aud(&body, false).tree,
                 _ => return Ok(Self { header, body }),
             };
             cursor.mount_subtree_here(body_start as u32, tree);
@@ -279,10 +279,7 @@ mod tests {
         };
         assert_eq!(field, "num_ref_idx_l0_default_active_minus1");
         assert_eq!(actual, 256);
-        assert!(
-            origin.file().replace('\\', "/").ends_with("pps/reader.rs")
-                || origin.file() == "reader.rs"
-        );
+        assert!(origin.ends_with("pps/reader.rs") || origin.file() == "reader.rs");
         assert!(origin.line() > 0);
         assert_eq!(
             error.diagnostic(),

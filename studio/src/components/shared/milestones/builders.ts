@@ -1,6 +1,6 @@
 import { shortId } from '../../../lib/utils.ts';
 import { frameAudioCodec } from '../../../core/media/audio-codec.ts';
-import { audioFormat } from '../../../domains/telemetry.ts';
+import { audioFormat, videoFormat } from '../../../domains/telemetry.ts';
 import { isPackager, subscriptionCounts } from '../../../domains/association.ts';
 import { buildFragmentedMilestones } from './fragmented.ts';
 import type {
@@ -16,6 +16,7 @@ import {
   buildHttpFlvMilestones,
   buildRtmpMilestones,
   buildRtspMilestones,
+  buildTransportMilestones,
   buildWebRtcMilestones,
 } from './protocol-builders.ts';
 
@@ -31,6 +32,7 @@ export interface MilestoneStep {
 
 export interface FirstFrameTiming {
   done: boolean;
+  sinceSubscriptionMs?: number;
   relMs?: number;
   atUnixMs?: number;
 }
@@ -92,72 +94,50 @@ export function buildMilestoneSteps(params: {
   const closedAt = report.lifecycle.state === 'closed' ? report.lifecycle.closed_unix_ms : undefined;
   const streamSnap = parentStream?.snapshot;
 
+  const datagram = report.meta.kind === 'srt_session' || report.meta.kind === 'rist_session';
+  const datagramViewer = datagram && (report.snapshot as { role?: string } | null)?.role === 'play';
   const firstVideoEv = findFirstEvent(
     mergedEvents,
-    (e) => e.kind === 'session.first_video_frame' || e.kind === 'stream.first_video_frame',
+    (e) => e.kind === 'session.first_video_frame' || (!datagramViewer && e.kind === 'stream.first_video_frame'),
   );
   const firstAudioEv = findFirstEvent(
     mergedEvents,
-    (e) => e.kind === 'session.first_audio_frame' || e.kind === 'stream.first_audio_frame',
+    (e) => e.kind === 'session.first_audio_frame' || (!datagramViewer && e.kind === 'stream.first_audio_frame'),
   );
 
-  const resolveFirstVideoMs = (
-    hasVideoFrames: boolean,
+  const resolveFirstFrame = (
+    event: EventRecord | undefined,
+    sinceSubscription: number | undefined,
+    sincePublication: number | undefined,
+    hasFrames: boolean,
     isPublisher: boolean,
   ): FirstFrameTiming => {
-    if (firstVideoEv) {
-      const rel =
-        typeof firstVideoEv.fields.elapsed_ms === 'number'
-          ? firstVideoEv.fields.elapsed_ms
-          : firstVideoEv.timestamp_unix_ms - t0;
-      return { done: true, relMs: rel, atUnixMs: firstVideoEv.timestamp_unix_ms };
-    }
-    if (!isPublisher && subscriberSnap?.first_video_ms !== undefined) {
+    if (event) {
+      const elapsed = typeof event.fields.elapsed_ms === 'number' ? event.fields.elapsed_ms : undefined;
+      const atUnixMs = event.timestamp_unix_ms;
+      // A datagram session can spend time handshaking before joining the stream.
+      // Its first-media event measures elapsed_ms from subscription or publication.
       return {
         done: true,
-        relMs: subscriberSnap.first_video_ms,
-        atUnixMs: t0 + subscriberSnap.first_video_ms,
+        atUnixMs,
+        relMs: datagram ? Math.max(0, atUnixMs - t0) : (elapsed ?? atUnixMs - t0),
+        sinceSubscriptionMs: datagramViewer ? elapsed : undefined,
       };
     }
-    if (isPublisher && streamSnap?.first_video_frame_ms !== undefined) {
-      const base = parentStream?.meta.created_unix_ms ?? t0;
-      return {
-        done: true,
-        relMs: Math.max(0, base + streamSnap.first_video_frame_ms - t0),
-        atUnixMs: base + streamSnap.first_video_frame_ms,
-      };
+    if (!isPublisher && typeof sinceSubscription === 'number') {
+      if (datagram) return { done: true, sinceSubscriptionMs: sinceSubscription };
+      return { done: true, relMs: sinceSubscription, atUnixMs: t0 + sinceSubscription };
     }
-    return { done: hasVideoFrames };
+    if (isPublisher && sincePublication !== undefined) {
+      const atUnixMs = (parentStream?.meta.created_unix_ms ?? t0) + sincePublication;
+      return { done: true, relMs: Math.max(0, atUnixMs - t0), atUnixMs };
+    }
+    return { done: hasFrames };
   };
-
-  const resolveFirstAudioMs = (
-    hasAudioFrames: boolean,
-    isPublisher: boolean,
-  ): FirstFrameTiming => {
-    if (firstAudioEv) {
-      const rel =
-        typeof firstAudioEv.fields.elapsed_ms === 'number'
-          ? firstAudioEv.fields.elapsed_ms
-          : firstAudioEv.timestamp_unix_ms - t0;
-      return { done: true, relMs: rel, atUnixMs: firstAudioEv.timestamp_unix_ms };
-    }
-    if (!isPublisher && subscriberSnap?.first_audio_ms !== undefined) {
-      return {
-        done: true,
-        relMs: subscriberSnap.first_audio_ms,
-        atUnixMs: t0 + subscriberSnap.first_audio_ms,
-      };
-    }
-    if (isPublisher && streamSnap?.first_audio_frame_ms !== undefined) {
-      const base = parentStream?.meta.created_unix_ms ?? t0;
-      return {
-        done: true,
-        relMs: Math.max(0, base + streamSnap.first_audio_frame_ms - t0),
-        atUnixMs: base + streamSnap.first_audio_frame_ms,
-      };
-    }
-    return { done: hasAudioFrames };
-  };
+  const resolveFirstVideoMs = (hasFrames: boolean, isPublisher: boolean) =>
+    resolveFirstFrame(firstVideoEv, subscriberSnap?.first_video_ms, streamSnap?.first_video_frame_ms, hasFrames, isPublisher);
+  const resolveFirstAudioMs = (hasFrames: boolean, isPublisher: boolean) =>
+    resolveFirstFrame(firstAudioEv, subscriberSnap?.first_audio_ms, streamSnap?.first_audio_frame_ms, hasFrames, isPublisher);
 
   const ctx = {
     report,
@@ -176,6 +156,10 @@ export function buildMilestoneSteps(params: {
       return buildWebRtcMilestones(ctx);
     case 'rtmp_session':
       return buildRtmpMilestones(ctx);
+    case 'srt_session':
+    case 'rist_session':
+    case 'gb28181_session':
+      return buildTransportMilestones(ctx);
     case 'rtsp_session':
       return buildRtspMilestones(ctx);
     case 'httpflv_session':
@@ -190,6 +174,7 @@ export function buildMilestoneSteps(params: {
       const pubEv = findFirstEvent(mergedEvents, (e) => e.kind === 'stream.published');
       const vCfgEv = findFirstEvent(mergedEvents, (e) => e.kind === 'stream.video_config_updated');
       const aCfgEv = findFirstEvent(mergedEvents, (e) => e.kind === 'stream.audio_config_updated');
+      const video = s.video_config && videoFormat(s.video_config);
       const audio = s.audio_config;
       const audioCodec = frameAudioCodec(audio?.codec) ?? audio?.codec;
       const subEv = findFirstEvent(mergedEvents, (e) => e.kind === 'stream.subscriber_joined');
@@ -205,11 +190,11 @@ export function buildMilestoneSteps(params: {
         },
         {
           id: 'v-cfg',
-          title: '视频编码头解析 (SPS / PPS)',
-          detail: s.video_config
-            ? `${s.video_config.codec} ${s.video_config.profile_name} L${(s.video_config.level_idc / 10).toFixed(1)} · ${s.video_config.width}×${s.video_config.height} · ${s.video_config.bit_depth_luma}-bit`
-            : '等待视频序列头',
-          status: s.video_config ? 'done' : 'active',
+          title: '视频编码配置解析',
+          detail: video
+            ? [video.summary, video.level, video.depth, video.parameters].filter(Boolean).join(' · ')
+            : '等待视频配置',
+          status: video ? 'done' : 'active',
           atUnixMs: vCfgEv?.timestamp_unix_ms,
           relMs: vCfgEv ? vCfgEv.timestamp_unix_ms - t0 : undefined,
         },

@@ -208,7 +208,7 @@ impl DigestChallengeManager {
         &self.realm
     }
 
-    pub fn issue_challenge(&mut self, now: Instant, stale: bool) -> String {
+    fn allocate_nonce(&mut self, now: Instant, qop_required: bool) -> String {
         self.evict_expired(now);
         while self.nonces.len() >= Self::MAX_ACTIVE_NONCES {
             if let Some(oldest) = self.order.pop_front() {
@@ -228,14 +228,27 @@ impl DigestChallengeManager {
                 expires_at: now + self.nonce_ttl,
                 last_nc: 0,
                 used: false,
-                qop_required: true,
+                qop_required,
             },
         );
+        nonce
+    }
+
+    pub fn issue_challenge(&mut self, now: Instant, stale: bool) -> String {
+        let nonce = self.allocate_nonce(now, true);
         let stale_str = if stale { ", stale=true" } else { "" };
         format!(
             "Digest realm=\"{}\", nonce=\"{nonce}\", qop=\"auth\", algorithm={}{stale_str}",
             self.realm,
             self.algorithm.as_str()
+        )
+    }
+
+    /// Issue a GB/T 35114 asymmetric challenge carrying a single-use CSPRNG nonce.
+    pub fn issue_gb35114_challenge(&mut self, now: Instant) -> String {
+        let nonce = self.allocate_nonce(now, false);
+        format!(
+            "Capability algorithm=\"A:SM2;H:SM3;S:SM1/OFB/PKCS5;SI:SM3-SM2\", nonce=\"{nonce}\""
         )
     }
 
@@ -247,7 +260,7 @@ impl DigestChallengeManager {
         request_uri: &str,
         body: &str,
         expected_username: &str,
-        password: &str,
+        password: Option<&str>,
         auth: &SipAuthHeader,
     ) -> SipProtoResult<()> {
         let nonce = auth.nonce.as_deref().ok_or(SipProtoError::AuthFailed {
@@ -287,6 +300,9 @@ impl DigestChallengeManager {
                 reason: "unsupported auth scheme",
             });
         }
+        let password = password.ok_or(SipProtoError::AuthFailed {
+            reason: "digest password authentication not enabled",
+        })?;
         let username = auth.username.as_deref().ok_or(SipProtoError::AuthFailed {
             reason: "missing username",
         })?;

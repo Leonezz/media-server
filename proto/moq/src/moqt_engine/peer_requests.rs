@@ -1,477 +1,682 @@
-use quinn_proto::StreamId;
-use tokio_util::bytes::{Bytes, BytesMut};
+//! Incoming requests are keyed by stream. Only the initiator and each
+//! REQUEST_UPDATE carry an ID. A peer FIN never serves as a cancellation.
+use std::collections::BTreeMap;
 
-use moq_adapter::egress::{MoqStandardTrackKind, PackagedMoqObject};
+/// Minimum backoff for peer requests rejected by transient local pressure.
+const TRANSIENT_RETRY_MS: u64 = 1_000;
+
+use bytes::{Bytes, BytesMut};
 use moq_formats::{
-    primitives::{FullTrackName, Location, RequestId, SubgroupId, SubscriberPriority, TrackAlias},
+    primitives::{FullTrackName, Location, RequestId, TrackAlias, TrackNamespace},
     transport::{
-        data_streams::{FetchHeader, FetchObjectRecord, ObjectStatus},
-        error_codes::{RequestErrorCode, SessionErrorCode},
+        error_codes::{RequestErrorCode, SessionErrorCode, StreamResetErrorCode},
+        kvp::RawKeyValuePair,
         messages::{
-            ControlStreamMessage, RequestErrorMessage, RequestOkMessage, RequestStreamMessage,
-            SubscribeOkMessage,
+            MSG_FETCH, MSG_PUBLISH, MSG_PUBLISH_NAMESPACE, MSG_SUBSCRIBE, MSG_SUBSCRIBE_NAMESPACE,
+            MSG_SUBSCRIBE_TRACKS, MSG_TRACK_STATUS, RequestErrorMessage, RequestOkMessage,
+            RequestStreamMessage, SubscribeOkMessage,
         },
-        params::{GroupOrder, MessageParameter, SubscriptionFilter},
+        params::{MessageParameter, TrackPropertySummary},
     },
 };
-use wire_codec::{ByteWriter, WireEncode};
+use moq_quinn_proto::StreamId;
+use wire_codec::WireEncode;
 
 use super::{
-    MoqtSessionEngine, MoqtSessionEvent, MoqtTransportAction, OutboundUniContext,
-    decode_request_messages,
+    DiscoveryEvent, MAX_PENDING_STREAMS, MoqtSessionEngine, MoqtSessionEvent, MoqtTransportAction,
+    TokenScope, decode_request_messages, subscriptions::Role,
 };
-use crate::underlay_engine::MoqEndpointRole;
+use crate::{errors::MoqProtoError, underlay_engine::MoqEndpointRole};
+
+/// Disjoint inclusive ranges in the peer's ID space (divided by two).
+/// Gaps are legal: requests on other streams may arrive later or be reset
+/// before their first byte. Sequential requests occupy one entry forever.
+#[derive(Debug)]
+pub(super) struct PeerRequestIds {
+    expect_client: bool,
+    ranges: BTreeMap<u64, u64>,
+}
+
+impl PeerRequestIds {
+    pub(super) fn new(role: MoqEndpointRole) -> Self {
+        Self {
+            expect_client: role == MoqEndpointRole::Server,
+            ranges: BTreeMap::new(),
+        }
+    }
+
+    fn insert(&mut self, id: RequestId) -> Result<(), SessionErrorCode> {
+        if id.is_client_initiated() != self.expect_client {
+            return Err(SessionErrorCode::InvalidRequestId);
+        }
+        let n = id.0 / 2;
+        let mut start = n;
+        if let Some((&first, &last)) = self.ranges.range(..=n).next_back() {
+            if last >= n {
+                return Err(SessionErrorCode::InvalidRequestId);
+            }
+            if last + 1 == n {
+                start = first;
+            }
+        }
+        let end = self.ranges.remove(&(n + 1)).unwrap_or(n);
+        if start == n && self.ranges.len() >= MAX_PENDING_STREAMS {
+            return Err(SessionErrorCode::InternalError);
+        }
+        self.ranges.insert(start, end);
+        Ok(())
+    }
+}
+
+#[derive(Debug, Default)]
+pub(super) struct PeerStream {
+    buf: BytesMut,
+    binding: Option<(RequestId, u64)>,
+    update_scope: Option<TokenScope>,
+    stage: PeerStage,
+    peer_fin: bool,
+}
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+enum PeerStage {
+    #[default]
+    Pending,
+    Established,
+    Done,
+}
+
+pub(super) fn namespace(msg: &RequestStreamMessage) -> Option<&TrackNamespace> {
+    match msg {
+        RequestStreamMessage::Subscribe(m) => Some(&m.track.namespace),
+        RequestStreamMessage::Publish(m) => Some(&m.track.namespace),
+        RequestStreamMessage::PublishNamespace(m) => Some(&m.namespace),
+        RequestStreamMessage::SubscribeNamespace(m) => Some(&m.namespace_prefix),
+        RequestStreamMessage::SubscribeTracks(m) => Some(&m.namespace_prefix),
+        RequestStreamMessage::Fetch(m) => Some(&m.track.namespace),
+        RequestStreamMessage::TrackStatus(m) => Some(&m.track.namespace),
+        _ => None,
+    }
+}
 
 impl MoqtSessionEngine {
-    /// Accept a peer `PUBLISH_NAMESPACE` request with `REQUEST_OK`.
-    pub fn accept_publish_namespace(&mut self, request_id: RequestId) {
-        let Some(&stream_id) = self.peer_req_id_to_stream.get(&request_id) else {
-            return;
-        };
-        let msg = RequestStreamMessage::RequestOk(RequestOkMessage {
-            request_id,
-            parameters: Vec::new(),
-        });
-        if let Ok(bytes) = msg.encode_to_bytes() {
-            self.record_tx_trace(stream_id, "REQUEST_OK", &bytes);
-            self.pending_actions.push(MoqtTransportAction::WriteStream {
-                stream_id,
-                bytes,
-                fin: false,
-            });
+    pub(super) fn register_peer_id(&mut self, id: RequestId) -> bool {
+        if let Err(code) = self.seen_peer_request_ids.insert(id) {
+            self.fail_session(code, "invalid or duplicate peer request ID");
+            return false;
         }
+        self.requests_rx += 1;
+        true
     }
 
-    /// Accept a peer `PUBLISH` request and register its inbound `TrackAlias`.
-    pub fn accept_publish(
-        &mut self,
-        request_id: RequestId,
-        track: FullTrackName,
-        alias: TrackAlias,
-    ) {
-        let Some(&stream_id) = self.peer_req_id_to_stream.get(&request_id) else {
-            return;
-        };
-        if self.inbound_alias_to_track.contains_key(&alias) {
-            self.fail_session(
-                SessionErrorCode::DuplicateTrackAlias,
-                format!("duplicate inbound track_alias {}", alias.0),
-            );
-            return;
-        }
-        self.inbound_alias_to_track.insert(
-            alias,
-            super::InboundTrack {
-                track,
-                request_id: Some(request_id),
-            },
-        );
-        self.replay_pending_uni_streams_for_alias(alias);
-        let msg =
-            RequestStreamMessage::PublishOk(moq_formats::transport::messages::PublishOkMessage {
-                request_id,
-                forward: true,
-                subscriber_priority: SubscriberPriority(32),
-                group_order: GroupOrder::Ascending,
-                filter: SubscriptionFilter::LatestObject,
-                parameters: Vec::new(),
-            });
-        if let Ok(bytes) = msg.encode_to_bytes() {
-            self.record_tx_trace(stream_id, "PUBLISH_OK", &bytes);
-            self.pending_actions.push(MoqtTransportAction::WriteStream {
-                stream_id,
-                bytes,
-                fin: false,
-            });
-        }
+    pub(super) fn pending_peer_stream(&self, id: RequestId, kind: u64) -> Option<StreamId> {
+        let &sid = self.peer_req_id_to_stream.get(&id)?;
+        let state = self.peer_req_streams.get(&sid)?;
+        (state.binding == Some((id, kind)) && state.stage == PeerStage::Pending).then_some(sid)
     }
 
-    /// Each matching subscription needs its own object sequence, including
-    /// when it starts with a replay of a group that is still open.
-    pub fn accept_subscribe(
+    pub(super) fn write_response(
         &mut self,
-        request_id: RequestId,
-        track: &FullTrackName,
-        kind: MoqStandardTrackKind,
-    ) -> Option<TrackAlias> {
-        let &stream_id = self.peer_req_id_to_stream.get(&request_id)?;
-        let aliases = self
-            .egress_track_aliases
-            .get(track)
-            .map_or(&[][..], Vec::as_slice);
-        let reusable = aliases.iter().position(|&(owner, alias)| {
-            owner.is_client_initiated() == request_id.is_client_initiated()
-                && !self.peer_req_id_to_stream.contains_key(&owner)
-                && !self
-                    .outbound_subgroups
-                    .keys()
-                    .any(|key| key.track_alias == alias)
-                && !self
-                    .stopped_subgroups
-                    .iter()
-                    .any(|key| key.track_alias == alias)
-        });
-        let alias = if let Some(index) = reusable {
-            aliases[index].1
-        } else {
-            // Reserve at least one usable group per video subscription. Opening
-            // more would immediately evict a sibling's current live subgroup.
-            let limit = match kind {
-                MoqStandardTrackKind::Video => self.cfg.max_pending_video_groups.get(),
-                _ => super::MAX_PENDING_STREAMS,
-            };
-            if aliases.len() >= limit {
-                self.reject_request(
-                    request_id,
-                    RequestErrorCode::NotSupported,
-                    "subscription capacity reached",
-                );
-                return None;
+        stream_id: StreamId,
+        msg: RequestStreamMessage,
+        fin: bool,
+    ) -> bool {
+        if self.closed {
+            return false;
+        }
+        let bytes = match msg.encode_to_bytes() {
+            Ok(bytes) => bytes,
+            Err(error) => {
+                self.failure = Some(MoqProtoError::Format(error));
+                self.fail_session(SessionErrorCode::InternalError, "cannot encode response");
+                return false;
             }
-            TrackAlias(self.next_egress_alias)
         };
-        let ok = RequestStreamMessage::SubscribeOk(SubscribeOkMessage {
-            request_id,
-            track_alias: alias,
-            parameters: vec![MessageParameter::PublisherPriority(
-                kind.default_publisher_priority(),
-            )],
-        });
-        let Ok(bytes) = ok.encode_to_bytes() else {
-            self.reject_request(
-                request_id,
-                RequestErrorCode::InternalError,
-                "invalid SUBSCRIBE response",
-            );
-            return None;
-        };
-        let aliases = self.egress_track_aliases.entry(track.clone()).or_default();
-        if let Some(index) = reusable {
-            aliases[index].0 = request_id;
-        } else {
-            aliases.push((request_id, alias));
-            self.next_egress_alias += 1;
+        self.write_encoded_response(stream_id, msg.message_name(), bytes, fin)
+    }
+
+    /// Used for both locally constructed responses and transactional replies
+    /// that must be encoded in full before a separate data stream is committed.
+    pub(super) fn write_encoded_response(
+        &mut self,
+        stream_id: StreamId,
+        msg_kind: &'static str,
+        bytes: Bytes,
+        fin: bool,
+    ) -> bool {
+        if self.closed {
+            return false;
         }
-        self.record_tx_trace(stream_id, "SUBSCRIBE_OK", &bytes);
-        // Queue the binding ahead of cached media, which can exceed the
-        // receiver's pre-alias buffer in this turn.
-        self.pending_actions
-            .push(MoqtTransportAction::SetStreamPriority {
-                stream_id,
-                priority: super::SUBSCRIBE_REPLY_PRIORITY,
-            });
+        self.record_tx_trace(stream_id, msg_kind, &bytes);
         self.pending_actions.push(MoqtTransportAction::WriteStream {
             stream_id,
             bytes,
-            fin: false,
+            fin,
         });
+        true
+    }
+
+    pub(super) fn accept_peer_stream(&mut self, sid: StreamId, msg: RequestStreamMessage) -> bool {
+        if !self.write_response(sid, msg, false) {
+            return false;
+        }
+        self.peer_req_streams
+            .get_mut(&sid)
+            .expect("pending peer stream")
+            .stage = PeerStage::Established;
+        true
+    }
+
+    pub(super) fn finish_peer_request(&mut self, id: RequestId) {
+        self.close_discovery(id);
+        let Some(sid) = self.peer_req_id_to_stream.remove(&id) else {
+            return;
+        };
+        if let Some(state) = self.peer_req_streams.get_mut(&sid) {
+            state.stage = PeerStage::Done;
+            if state.peer_fin {
+                self.peer_req_streams.remove(&sid);
+            }
+        }
+    }
+
+    pub fn accept_publish_namespace(&mut self, id: RequestId) {
+        if let Some(sid) = self.pending_peer_stream(id, MSG_PUBLISH_NAMESPACE) {
+            self.accept_peer_stream(
+                sid,
+                RequestStreamMessage::RequestOk(RequestOkMessage::default()),
+            );
+        }
+    }
+
+    pub fn accept_track_status(
+        &mut self,
+        id: RequestId,
+        largest: Option<Location>,
+        track_properties: Vec<RawKeyValuePair>,
+    ) {
+        let Some(sid) = self.pending_peer_stream(id, MSG_TRACK_STATUS) else {
+            return;
+        };
+        if self.write_response(
+            sid,
+            RequestStreamMessage::RequestOk(RequestOkMessage {
+                parameters: largest
+                    .map(MessageParameter::LargestObject)
+                    .into_iter()
+                    .collect(),
+                track_properties,
+            }),
+            true,
+        ) {
+            self.finish_peer_request(id);
+        }
+    }
+
+    pub fn accept_publish(&mut self, id: RequestId, track: FullTrackName, alias: TrackAlias) {
+        let Some(sid) = self.pending_peer_stream(id, MSG_PUBLISH) else {
+            return;
+        };
+        if self
+            .inbound_alias_to_track
+            .get(&alias)
+            .is_some_and(|p| p.track != track && p.active())
+        {
+            return self.fail_session(
+                SessionErrorCode::DuplicateTrackAlias,
+                "duplicate inbound track alias",
+            );
+        }
+        if !self.accept_peer_stream(
+            sid,
+            RequestStreamMessage::RequestOk(RequestOkMessage::default()),
+        ) {
+            return;
+        }
+        self.bind_inbound_alias(id, alias, &track);
+        self.establish_inbound_publish(id, alias);
+        self.replay_pending_uni_streams_for_alias(alias);
+    }
+
+    /// The admission response must still match the pending track. Every
+    /// accepted subscription gets a fresh alias, even on the same track.
+    pub fn accept_subscribe(
+        &mut self,
+        id: RequestId,
+        track: &FullTrackName,
+        largest: Option<Location>,
+        track_properties: Vec<RawKeyValuePair>,
+    ) -> Option<TrackAlias> {
+        let sid = self.pending_peer_stream(id, MSG_SUBSCRIBE)?;
+        if !self.pending_egress_track(id, track) {
+            return None;
+        }
+        let Ok(alias) = self.plan_egress_alias() else {
+            self.reject_request(
+                id,
+                RequestErrorCode::Unavailable,
+                "subscription capacity reached",
+            );
+            return None;
+        };
+        let summary = match TrackPropertySummary::parse(&track_properties) {
+            Ok(p) if !p.malformed => p,
+            _ => {
+                self.reject_request(
+                    id,
+                    RequestErrorCode::InternalError,
+                    "invalid track properties",
+                );
+                return None;
+            }
+        };
+        let msg = RequestStreamMessage::SubscribeOk(SubscribeOkMessage {
+            track_alias: alias,
+            parameters: largest
+                .map(MessageParameter::LargestObject)
+                .into_iter()
+                .collect(),
+            track_properties,
+        });
+        // Make the binding schedulable before the first cached object.
+        self.pending_actions
+            .push(MoqtTransportAction::SetStreamPriority {
+                stream_id: sid,
+                priority: super::SUBSCRIBE_REPLY_PRIORITY,
+            });
+        if !self.accept_peer_stream(sid, msg) {
+            return None;
+        }
+        self.commit_egress_alias(alias);
+        self.establish_subscription(id, alias, largest, &summary);
         Some(alias)
     }
 
-    /// Reject any peer-initiated bidirectional request with `REQUEST_ERROR` and close the request stream.
     pub fn reject_request(
         &mut self,
-        request_id: RequestId,
+        id: RequestId,
         error_code: RequestErrorCode,
         reason: impl Into<String>,
     ) {
-        if self.closed {
-            return;
-        }
-        let Some(stream_id) = self.peer_req_id_to_stream.remove(&request_id) else {
+        let Some(&sid) = self.peer_req_id_to_stream.get(&id) else {
             return;
         };
-        let err = RequestStreamMessage::RequestError(RequestErrorMessage {
-            request_id,
-            error_code,
-            retry_interval_ms: None,
-            reason_phrase: reason.into(),
-        });
-        if let Ok(bytes) = err.encode_to_bytes() {
-            self.record_tx_trace(stream_id, "REQUEST_ERROR", &bytes);
-            self.pending_actions.push(MoqtTransportAction::WriteStream {
-                stream_id,
-                bytes,
-                fin: true,
-            });
-        }
-    }
-
-    /// Serve a peer `FETCH` request with a slice of cached objects over a dedicated `FETCH_HEADER` stream.
-    ///
-    /// Returns `true` when `FETCH_OK` and the outbound `FETCH_HEADER` data stream were accepted and
-    /// queued for transmission.
-    pub fn fulfill_fetch(
-        &mut self,
-        request_id: RequestId,
-        group_order: GroupOrder,
-        end_location: Location,
-        objects: &[PackagedMoqObject],
-    ) -> bool {
-        if !self.peer_request_active(request_id) {
-            return false;
-        }
-        let group_order = match group_order {
-            GroupOrder::Default => GroupOrder::Ascending,
-            explicit => explicit,
-        };
-        let mut data_buf = BytesMut::with_capacity(256);
+        if self
+            .peer_req_streams
+            .get(&sid)
+            .is_none_or(|s| s.stage != PeerStage::Pending)
         {
-            let mut writer = ByteWriter::new(&mut data_buf);
-            if (FetchHeader { request_id }).encode(&mut writer).is_err() {
-                self.reject_request(
-                    request_id,
-                    RequestErrorCode::InternalError,
-                    "invalid FETCH header",
-                );
-                return false;
-            }
-            // Reverse whole groups only. Object IDs within a group stay ascending.
-            let mut groups = objects.chunk_by(|a, b| a.group_id == b.group_id);
-            let ordered = std::iter::from_fn(|| match group_order {
-                GroupOrder::Descending => groups.next_back(),
-                _ => groups.next(),
-            });
-            for obj in ordered.flatten() {
-                let rec = FetchObjectRecord {
-                    group_id: obj.group_id,
-                    subgroup_id: SubgroupId(0),
-                    object_id: obj.object_id,
-                    publisher_priority: obj.publisher_priority,
-                    properties: obj.properties.clone(),
-                    status: ObjectStatus::Normal,
-                    payload: obj.payload.clone(),
-                };
-                let reject = if writer.len().saturating_add(rec.payload.len())
-                    > super::MAX_QUEUED_STREAM_BYTES
-                {
-                    Some("FETCH exceeds send budget")
-                } else if rec.encode(&mut writer).is_err() {
-                    Some("invalid FETCH object")
-                } else if writer.len() > super::MAX_QUEUED_STREAM_BYTES {
-                    Some("FETCH exceeds send budget")
-                } else {
-                    None
-                };
-                if let Some(reason) = reject {
-                    self.reject_request(request_id, RequestErrorCode::InternalError, reason);
-                    return false;
-                }
-            }
+            return;
         }
-
-        let ok = RequestStreamMessage::FetchOk(moq_formats::transport::messages::FetchOkMessage {
-            request_id,
-            group_order,
-            end_of_track: false,
-            end_location,
-            parameters: Vec::new(),
+        let msg = RequestStreamMessage::RequestError(RequestErrorMessage {
+            error_code,
+            retry_interval_ms: match error_code {
+                RequestErrorCode::ExcessiveLoad
+                | RequestErrorCode::Unavailable
+                | RequestErrorCode::Timeout => Some(TRANSIENT_RETRY_MS),
+                _ => None,
+            },
+            reason_phrase: reason.into(),
+            details: Vec::new(),
         });
-        // Keep the request stream available for REQUEST_ERROR until both encodings succeed.
-        let Ok(bytes) = ok.encode_to_bytes() else {
-            self.reject_request(
-                request_id,
-                RequestErrorCode::InternalError,
-                "invalid FETCH response",
-            );
-            return false;
-        };
-        let Some(req_stream) = self.peer_req_id_to_stream.remove(&request_id) else {
-            return false;
-        };
-        self.record_tx_trace(req_stream, "FETCH_OK", &bytes);
-        self.pending_actions.push(MoqtTransportAction::WriteStream {
-            stream_id: req_stream,
-            bytes,
-            fin: true,
-        });
-
-        self.pending_actions
-            .push(MoqtTransportAction::OpenUniDataStream {
-                context: OutboundUniContext::Fetch {
-                    request_id,
-                    priority: 500_000,
-                },
-                initial_bytes: data_buf.freeze(),
-                fin: true,
-            });
-        true
+        if self.write_response(sid, msg, true) {
+            self.finish_peer_request(id);
+            self.retire_request(id);
+        }
     }
 
     pub(super) fn process_peer_initiated_req_stream(
         &mut self,
-        stream_id: StreamId,
+        sid: StreamId,
         data: &[u8],
         fin: bool,
     ) {
-        let entry = self
-            .peer_req_streams
-            .entry(stream_id)
-            .or_insert_with(|| (None, BytesMut::new()));
-        let messages = decode_request_messages(
-            &mut entry.1,
+        if self.peer_req_streams.len() >= MAX_PENDING_STREAMS
+            && !self.peer_req_streams.contains_key(&sid)
+        {
+            return self.fail_session(SessionErrorCode::InternalError, "too many request streams");
+        }
+        let stream = self.peer_req_streams.entry(sid).or_default();
+        let messages = match decode_request_messages(
+            &mut stream.buf,
             data,
             fin,
-            stream_id,
+            sid,
             self.record_wire_traces.then_some(&mut self.wire_traces),
-        );
-        let messages = match messages {
+        ) {
             Ok(messages) => messages,
             Err(error) => return self.fail_decode(error, "moq.request"),
         };
-
         for msg in messages {
-            let req_id = msg.request_id();
-            let bound_id = self.peer_req_streams.get(&stream_id).and_then(|e| e.0);
-
-            if bound_id.is_none() {
-                if !msg.is_request_initiator() {
-                    self.fail_session(
-                        SessionErrorCode::ProtocolViolation,
-                        "non-initiator message at start of peer request stream",
+            if self.closed {
+                return;
+            }
+            let Some(stream) = self.peer_req_streams.get_mut(&sid) else {
+                return;
+            };
+            let Some((id, kind)) = stream.binding else {
+                self.initiate_peer_request(sid, msg);
+                continue;
+            };
+            let stage = stream.stage;
+            if matches!(msg, RequestStreamMessage::Goaway(_)) {
+                return self.fail_session(
+                    SessionErrorCode::ProtocolViolation,
+                    "GOAWAY from request initiator",
+                );
+            }
+            if matches!(kind, MSG_SUBSCRIBE_NAMESPACE | MSG_SUBSCRIBE_TRACKS)
+                && let RequestStreamMessage::RequestUpdate(update) = &msg
+                && let Some(prefix) = update.parameters.iter().find_map(|p| match p {
+                    MessageParameter::TrackNamespacePrefix(prefix) => Some(prefix),
+                    _ => None,
+                })
+            {
+                // Preserve the last prefix in wire order for token aliases
+                // on updates racing a rejected or retired discovery.
+                stream.update_scope = Some(TokenScope::Play(prefix.clone()));
+            }
+            if stage == PeerStage::Done {
+                // The peer may have sent updates before seeing our rejection.
+                // Ignore their application effects, but process compression in
+                // wire order so a REGISTER can still be used on another stream.
+                let (RequestStreamMessage::RequestUpdate(mut update), Some(scope)) =
+                    (msg, stream.update_scope.clone())
+                else {
+                    return self.fail_session(
+                        SessionErrorCode::UnexpectedMessage,
+                        "message after request completion",
                     );
-                    return;
-                }
-                let valid_parity = match self.role {
-                    MoqEndpointRole::Server => req_id.is_client_initiated(),
-                    MoqEndpointRole::Client => req_id.is_server_initiated(),
                 };
-                if !valid_parity {
-                    self.fail_session(
-                        SessionErrorCode::InvalidRequestId,
-                        format!("peer sent invalid-parity RequestId {}", req_id.0),
-                    );
+                if !self.register_peer_id(update.request_id) {
                     return;
                 }
-                if req_id.0 >= self.max_peer_request_id {
-                    self.fail_session(
-                        SessionErrorCode::TooManyRequests,
-                        format!(
-                            "RequestId {} >= max_peer_request_id {}",
-                            req_id.0, self.max_peer_request_id
-                        ),
-                    );
-                    return;
+                if let Err(error) = update.validate_for(kind) {
+                    return self.fail_decode(error, "moq.request_update");
                 }
-                if !self.seen_peer_request_ids.insert(req_id) {
-                    self.fail_session(
-                        SessionErrorCode::InvalidRequestId,
-                        format!("duplicate peer RequestId {}", req_id.0),
-                    );
-                    return;
-                }
-
-                self.requests_rx += 1;
-                if let Some(slot) = self.peer_req_streams.get_mut(&stream_id) {
-                    slot.0 = Some(req_id);
-                }
-                self.peer_req_id_to_stream.insert(req_id, stream_id);
-
-                // Replenish MAX_REQUEST_ID credit proactively
-                if self.requests_rx.is_multiple_of(32) {
-                    self.max_peer_request_id = self.max_peer_request_id.saturating_add(64);
-                    if let Ok(bytes) =
-                        ControlStreamMessage::MaxRequestId(RequestId(self.max_peer_request_id))
-                            .encode_to_bytes()
-                        && let Some(ctrl) = self.control_stream
-                    {
-                        self.record_tx_trace(ctrl, "MAX_REQUEST_ID", &bytes);
-                        self.pending_actions.push(MoqtTransportAction::WriteStream {
-                            stream_id: ctrl,
-                            bytes,
-                            fin: false,
-                        });
-                    }
-                }
-
-                match msg {
-                    RequestStreamMessage::PublishNamespace(request) => {
-                        self.pending_events
-                            .push(MoqtSessionEvent::PublishNamespaceRequested {
-                                stream_id,
-                                request,
-                            });
-                    }
-                    RequestStreamMessage::Publish(request) => {
-                        self.pending_events
-                            .push(MoqtSessionEvent::PublishRequested { stream_id, request });
-                    }
-                    RequestStreamMessage::Subscribe(request) => {
-                        if request
-                            .parameters
-                            .iter()
-                            .any(|p| matches!(p, MessageParameter::NewGroupRequest(_)))
-                        {
-                            self.pending_events.push(
-                                MoqtSessionEvent::SubscriberRequestedNewGroup {
-                                    request_id: req_id,
-                                },
-                            );
-                        }
-                        self.pending_events
-                            .push(MoqtSessionEvent::SubscribeRequested { stream_id, request });
-                    }
-                    RequestStreamMessage::Fetch(request) => {
-                        self.pending_events
-                            .push(MoqtSessionEvent::FetchRequested { stream_id, request });
-                    }
-                    RequestStreamMessage::SubscribeNamespace(_)
-                    | RequestStreamMessage::TrackStatus(_) => {
-                        self.accept_publish_namespace(req_id);
-                    }
-                    _ => {}
-                }
-            } else {
-                if bound_id != Some(req_id) {
-                    self.fail_session(
-                        SessionErrorCode::InvalidRequestId,
-                        "mismatched RequestId on follow-up message",
-                    );
-                    return;
-                }
-                // A rejection or FETCH_OK already closed our half of the stream.
-                if self.peer_req_id_to_stream.contains_key(&req_id)
-                    && let RequestStreamMessage::RequestUpdate(upd) = msg
+                let _ = self.receive_update_tokens(scope, &mut update);
+                continue;
+            }
+            match msg {
+                RequestStreamMessage::RequestUpdate(update)
+                    if matches!(kind, MSG_SUBSCRIBE_NAMESPACE | MSG_SUBSCRIBE_TRACKS) =>
                 {
-                    if upd
-                        .parameters
-                        .iter()
-                        .any(|p| matches!(p, MessageParameter::NewGroupRequest(_)))
-                    {
-                        self.pending_events
-                            .push(MoqtSessionEvent::SubscriberRequestedNewGroup {
-                                request_id: req_id,
-                            });
+                    self.receive_discovery_update(id, update);
+                }
+                RequestStreamMessage::RequestUpdate(update)
+                    if matches!(kind, MSG_SUBSCRIBE | MSG_PUBLISH) =>
+                {
+                    self.receive_update(id, update);
+                }
+                RequestStreamMessage::RequestUpdate(mut update)
+                    if matches!(kind, MSG_FETCH | MSG_PUBLISH_NAMESPACE) =>
+                {
+                    let scope = stream.update_scope.clone().expect("updatable resource");
+                    if !self.register_peer_id(update.request_id) {
+                        return;
                     }
-                    self.accept_publish_namespace(req_id);
+                    if let Err(error) = update.validate_for(kind) {
+                        return self.fail_decode(error, "moq.request_update");
+                    }
+                    let error_code = match self.receive_update_tokens(scope, &mut update) {
+                        Ok(()) => RequestErrorCode::NotSupported,
+                        Err(_) if self.closed => return,
+                        Err(code) => code,
+                    };
+                    if stage == PeerStage::Pending {
+                        self.reject_request(
+                            id,
+                            error_code,
+                            "request cannot be changed during admission",
+                        );
+                    } else {
+                        let err = RequestErrorMessage {
+                            error_code,
+                            retry_interval_ms: None,
+                            reason_phrase: String::new(),
+                            details: vec![],
+                        };
+                        if self.write_response(sid, RequestStreamMessage::RequestError(err), true) {
+                            self.finish_peer_request(id);
+                            self.pending_events
+                                .push(MoqtSessionEvent::RequestCancelled { request_id: id });
+                        }
+                    }
+                }
+                RequestStreamMessage::PublishDone(done)
+                    if kind == MSG_PUBLISH && stage == PeerStage::Established =>
+                {
+                    self.receive_publish_done(id, done);
+                    self.send_fin(sid);
+                    self.finish_peer_request(id);
+                }
+                RequestStreamMessage::PublishStateNotify(_) if kind == MSG_SUBSCRIBE => {
+                    return self.fail_session(
+                        SessionErrorCode::RoleViolation,
+                        "subscriber sent PUBLISH_STATE_NOTIFY",
+                    );
+                }
+                RequestStreamMessage::PublishStateNotify(msg)
+                    if kind == MSG_PUBLISH && stage == PeerStage::Established =>
+                {
+                    self.receive_publish_state(id, msg);
+                }
+                msg @ (RequestStreamMessage::RequestOk(_)
+                | RequestStreamMessage::RequestError(_))
+                    if kind == MSG_PUBLISH && stage == PeerStage::Established =>
+                {
+                    self.update_response(id, msg)
+                }
+                _ => {
+                    return self.fail_session(
+                        SessionErrorCode::UnexpectedMessage,
+                        "message not valid on this request stream",
+                    );
                 }
             }
         }
-
-        if fin {
-            self.cancel_peer_stream(stream_id);
+        if fin
+            && !self.closed
+            && let Some(stream) = self.peer_req_streams.get_mut(&sid)
+        {
+            stream.peer_fin = true;
+            if stream.stage == PeerStage::Done || stream.binding.is_none() {
+                self.peer_req_streams.remove(&sid);
+            } else if matches!(stream.binding, Some((_, MSG_PUBLISH))) {
+                // PUBLISH is the sole initiating message whose sender owes
+                // a later PUBLISH_DONE even when there will be no updates.
+                self.cancel_peer_stream(sid);
+            }
         }
     }
 
-    pub(super) fn cancel_peer_stream(&mut self, stream_id: StreamId) {
-        if let Some((Some(req_id), _)) = self.peer_req_streams.remove(&stream_id)
-            && self.peer_req_id_to_stream.remove(&req_id).is_some()
-        {
-            if let Some((&alias, binding)) = self
-                .inbound_alias_to_track
-                .iter_mut()
-                .find(|(_, binding)| binding.request_id == Some(req_id))
-            {
-                binding.request_id = None;
-                self.evict_subgroups(Some(alias));
+    fn initiate_peer_request(&mut self, sid: StreamId, mut msg: RequestStreamMessage) {
+        let Some(id) = msg.request_id().filter(|_| msg.is_request_initiator()) else {
+            return self.fail_session(
+                SessionErrorCode::UnexpectedMessage,
+                "request initiator required",
+            );
+        };
+        if !self.register_peer_id(id) {
+            return;
+        }
+        let stream = self.peer_req_streams.get_mut(&sid).expect("request stream");
+        stream.binding = Some((id, msg.message_type()));
+        stream.update_scope = match &msg {
+            RequestStreamMessage::Subscribe(request) => {
+                Some(TokenScope::Play(request.track.namespace.clone()))
             }
-            self.pending_actions.push(MoqtTransportAction::WriteStream {
-                stream_id,
-                bytes: Bytes::new(),
-                fin: true,
-            });
+            RequestStreamMessage::SubscribeNamespace(request) => {
+                Some(TokenScope::Play(request.namespace_prefix.clone()))
+            }
+            RequestStreamMessage::SubscribeTracks(request) => {
+                Some(TokenScope::Play(request.namespace_prefix.clone()))
+            }
+            RequestStreamMessage::Publish(request) => {
+                Some(TokenScope::Publish(request.track.namespace.clone()))
+            }
+            RequestStreamMessage::Fetch(request) => {
+                Some(TokenScope::Play(request.track.namespace.clone()))
+            }
+            RequestStreamMessage::PublishNamespace(request) => {
+                Some(TokenScope::Publish(request.namespace.clone()))
+            }
+            _ => None,
+        };
+        self.peer_req_id_to_stream.insert(id, sid);
+        if let Err(code) = self.receive_request_tokens(&mut msg) {
+            if !self.closed {
+                self.reject_request(id, code, "invalid authorization token");
+            }
+            return;
+        }
+        if !self.control.accepting() {
+            return self.reject_request(id, RequestErrorCode::GoingAway, "session draining");
+        }
+        if namespace(&msg).is_some_and(TrackNamespace::is_unavailable_to_application) {
+            return self.reject_request(
+                id,
+                RequestErrorCode::DoesNotExist,
+                "unavailable namespace",
+            );
+        }
+        if let Err(code) = msg.validate_filter_ranges(0) {
+            return self.reject_request(id, code, "unsupported filter");
+        }
+        let event = match msg {
+            RequestStreamMessage::PublishNamespace(request) => {
+                MoqtSessionEvent::PublishNamespaceRequested {
+                    stream_id: sid,
+                    request,
+                }
+            }
+            RequestStreamMessage::Publish(request) => {
+                if !self.validate_publish_parent(&request) {
+                    return;
+                }
+                if self
+                    .inbound_alias_to_track
+                    .get(&request.track_alias)
+                    .is_some_and(|a| a.track != request.track && a.active())
+                {
+                    return self.fail_session(
+                        SessionErrorCode::DuplicateTrackAlias,
+                        "duplicate PUBLISH track alias",
+                    );
+                }
+                let summary = match TrackPropertySummary::parse(&request.track_properties) {
+                    Ok(p) if p.malformed => {
+                        return self.reject_request(
+                            id,
+                            RequestErrorCode::MalformedTrack,
+                            "malformed track",
+                        );
+                    }
+                    Ok(p) if !p.mandatory_types.is_empty() => {
+                        return self.reject_request(
+                            id,
+                            RequestErrorCode::UnsupportedExtension,
+                            "unsupported track properties",
+                        );
+                    }
+                    Ok(p) => p,
+                    Err(error) => return self.fail_decode(error, "moq.publish.properties"),
+                };
+                if self
+                    .begin_subscription(
+                        id,
+                        request.track.clone(),
+                        &request.parameters,
+                        Role::Subscriber,
+                    )
+                    .is_err()
+                {
+                    return self.reject_request(
+                        id,
+                        RequestErrorCode::ExcessiveLoad,
+                        "subscription capacity reached",
+                    );
+                }
+                self.set_publish_properties(id, request.largest_object(), &summary);
+                MoqtSessionEvent::PublishRequested {
+                    stream_id: sid,
+                    request,
+                }
+            }
+            RequestStreamMessage::Subscribe(request) => {
+                if self
+                    .begin_subscription(
+                        id,
+                        request.track.clone(),
+                        &request.parameters,
+                        Role::Publisher,
+                    )
+                    .is_err()
+                {
+                    return self.reject_request(
+                        id,
+                        RequestErrorCode::ExcessiveLoad,
+                        "subscription capacity reached",
+                    );
+                }
+                MoqtSessionEvent::SubscribeRequested {
+                    stream_id: sid,
+                    request,
+                }
+            }
+            RequestStreamMessage::Fetch(request) => {
+                if request.filter().is_relative() {
+                    return self.reject_request(
+                        id,
+                        RequestErrorCode::InvalidRange,
+                        "invalid FETCH location filter",
+                    );
+                }
+                MoqtSessionEvent::FetchRequested {
+                    stream_id: sid,
+                    request,
+                }
+            }
+            RequestStreamMessage::TrackStatus(request) => MoqtSessionEvent::TrackStatusRequested {
+                stream_id: sid,
+                request,
+            },
+            RequestStreamMessage::SubscribeNamespace(request) => {
+                self.begin_peer_discovery(id, MSG_SUBSCRIBE_NAMESPACE, &request.namespace_prefix);
+                MoqtSessionEvent::Discovery(DiscoveryEvent::SubscribeNamespaceRequested {
+                    stream_id: sid,
+                    request,
+                })
+            }
+            RequestStreamMessage::SubscribeTracks(request) => {
+                self.begin_peer_discovery(id, MSG_SUBSCRIBE_TRACKS, &request.namespace_prefix);
+                MoqtSessionEvent::Discovery(DiscoveryEvent::SubscribeTracksRequested {
+                    stream_id: sid,
+                    request,
+                })
+            }
+            _ => {
+                return self
+                    .fail_session(SessionErrorCode::UnexpectedMessage, "invalid request type");
+            }
+        };
+        self.pending_events.push(event);
+    }
+
+    pub(super) fn cancel_peer_stream(&mut self, sid: StreamId) {
+        let Some(stream) = self.peer_req_streams.remove(&sid) else {
+            return;
+        };
+        let Some((id, kind)) = stream.binding else {
+            return;
+        };
+        if kind == MSG_FETCH && self.outbound_fetches.contains_key(&id) {
+            self.cancel_outbound_fetch(id);
+        }
+        if self.peer_req_id_to_stream.remove(&id).is_some() {
+            self.retire_request(id);
+            self.abort_request_stream(sid, StreamResetErrorCode::Cancelled);
             self.pending_events
-                .push(MoqtSessionEvent::RequestCancelled { request_id: req_id });
+                .push(MoqtSessionEvent::RequestCancelled { request_id: id });
         }
     }
 }

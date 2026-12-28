@@ -12,7 +12,7 @@ crate-type = ["lib"]
 [dependencies]
 media-standards = { workspace = true }
 thiserror = { workspace = true }
-tokio-util = { workspace = true, features = ["full"] }
+bytes = { workspace = true }
 url = { workspace = true }
 
 iana-formats = { workspace = true }

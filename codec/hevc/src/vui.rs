@@ -1,265 +1,371 @@
-//! H.265 Annex E. Trace the SPS VUI, retaining the sample colour declaration
-//! and the timing model needed for buffering-period and picture SEIs.
+//! H.265 Annex E. The stored syntax includes all temporal CPB schedules.
+//! Buffering-period and picture-timing SEIs only need a projection of layer zero.
 
-use codec_h26x::{ColourDescription, VideoSignal};
-use wire_codec::{BitCursor, WireCodecError, WireCodecResult, WireSchema};
+use std::num::NonZeroU32;
+
+use codec_h26x::{
+    ColourDescription, VideoSignal,
+    vui::{AspectRatioIdc, VideoFormat},
+};
+use wire_codec::{BitCursor, FieldSpec, WireCodecError, WireCodecResult, WireSchema};
 
 use crate::slice::ue;
 
 const MAX_UE: u64 = u32::MAX as u64 - 1;
+const MAX_CPB_CNT_MINUS1: u64 = 31;
 
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, WireSchema)]
+#[derive(Clone, Debug, PartialEq, Eq, WireSchema)]
 #[wire(spec = media_standards::H265_V10, syntax = "Annex E.2.1", semantics = "Annex E.3.1")]
 #[wire_transient(
     aspect_ratio_info_present_flag,
     doc = "1-bit flag indicating whether aspect_ratio_idc (and optional extended SAR) follows."
 )]
 #[wire_transient(
-    aspect_ratio_idc,
-    doc = "8-bit sample aspect ratio indicator. Value 255 (Extended_SAR) causes sar_width and sar_height to follow."
-)]
-#[wire_transient(
-    sar_width,
-    doc = "16-bit horizontal sample aspect ratio numerator, present only when aspect_ratio_idc is 255."
-)]
-#[wire_transient(
-    sar_height,
-    doc = "16-bit vertical sample aspect ratio denominator, present only when aspect_ratio_idc is 255."
-)]
-#[wire_transient(
     overscan_info_present_flag,
     doc = "1-bit flag indicating whether overscan_appropriate_flag follows."
-)]
-#[wire_transient(
-    overscan_appropriate_flag,
-    doc = "1-bit flag indicating whether cropped pictures are suitable for overscan display (1) or should avoid overscan (0)."
 )]
 #[wire_transient(
     video_signal_type_present_flag,
     doc = "1-bit flag indicating whether video_format, video_full_range_flag, and colour description flags follow."
 )]
 #[wire_transient(
-    video_format,
-    doc = "3-bit pre-coding video representation format (0 = Component, 1 = PAL, 2 = NTSC, 3 = SECAM, 4 = MAC, 5 = Unspecified)."
-)]
-#[wire_transient(
-    colour_description_present_flag,
-    doc = "1-bit flag indicating whether colour_primaries, transfer_characteristics, and matrix_coeffs follow."
-)]
-#[wire_transient(
-    video_full_range_flag,
-    doc = "Indicates full-range sample values when set and restricted-range sample values when clear."
-)]
-#[wire_transient(
-    colour_primaries,
-    doc = "8-bit CICP colour primaries code specifying source chromaticity coordinates."
-)]
-#[wire_transient(
-    transfer_characteristics,
-    doc = "8-bit CICP transfer characteristics code specifying the opto-electronic transfer function."
-)]
-#[wire_transient(
-    matrix_coeffs,
-    doc = "Identifies the matrix used to derive luma and chroma from the colour components."
-)]
-#[wire_transient(
     chroma_loc_info_present_flag,
     doc = "1-bit flag indicating whether top- and bottom-field 4:2:0 chroma sample siting codes follow."
-)]
-#[wire_transient(
-    chroma_sample_loc_type_top_field,
-    doc = "4:2:0 chroma sample siting type for top fields or progressive frames (ue(v), 0..=5)."
-)]
-#[wire_transient(
-    chroma_sample_loc_type_bottom_field,
-    doc = "4:2:0 chroma sample siting type for bottom fields (ue(v), 0..=5)."
-)]
-#[wire_transient(
-    neutral_chroma_indication_flag,
-    doc = "1-bit flag indicating whether decoded chroma values have no shift relative to neutral chroma (1) or unspecified (0)."
-)]
-#[wire_transient(
-    field_seq_flag,
-    doc = "1-bit flag indicating whether coded pictures represent fields (1) or frames (0)."
 )]
 #[wire_transient(
     default_display_window_flag,
     doc = "1-bit flag indicating whether default display window cropping offsets follow."
 )]
 #[wire_transient(
-    def_disp_win_left_offset,
-    doc = "Left default display window offset in SubWidthC luma-sample units (ue(v))."
-)]
-#[wire_transient(
-    def_disp_win_right_offset,
-    doc = "Right default display window offset in SubWidthC luma-sample units (ue(v))."
-)]
-#[wire_transient(
-    def_disp_win_top_offset,
-    doc = "Top default display window offset in SubHeightC luma-sample units (ue(v))."
-)]
-#[wire_transient(
-    def_disp_win_bottom_offset,
-    doc = "Bottom default display window offset in SubHeightC luma-sample units (ue(v))."
-)]
-#[wire_transient(
     vui_timing_info_present_flag,
     doc = "1-bit flag indicating whether VUI clock timing, POC proportionality, and HRD presence flags follow."
-)]
-#[wire_transient(
-    vui_num_units_in_tick,
-    doc = "Non-zero 32-bit clock units per tick at vui_time_scale Hz (tick duration = vui_num_units_in_tick / vui_time_scale seconds)."
-)]
-#[wire_transient(
-    vui_time_scale,
-    doc = "Non-zero 32-bit timing clock frequency in time units per second (Hz)."
-)]
-#[wire_transient(
-    vui_poc_proportional_to_timing_flag,
-    doc = "1-bit flag indicating whether POC differences are proportional to output times and vui_num_ticks_poc_diff_one_minus1 follows."
-)]
-#[wire_transient(
-    vui_num_ticks_poc_diff_one_minus1,
-    doc = "Number of clock ticks per unit POC difference minus 1 (ue(v), ticks = value + 1)."
-)]
-#[wire_transient(
-    vui_hrd_parameters_present_flag,
-    doc = "1-bit flag indicating whether the VUI hrd_parameters structure follows."
-)]
-#[wire_scope(
-    hrd_parameters,
-    doc = "Hypothetical Reference Decoder timing, delay bit-widths, and per-sub-layer CPB schedule parameters."
 )]
 #[wire_transient(
     bitstream_restriction_flag,
     doc = "1-bit flag indicating whether bitstream restriction parameters follow."
 )]
+pub struct Vui {
+    /// Sample aspect ratio including explicitly signaled dimensions.
+    pub aspect_ratio: Option<AspectRatio>,
+    /// 1-bit flag indicating whether cropped pictures are suitable for overscan display (1) or should avoid overscan (0).
+    pub overscan_appropriate_flag: Option<bool>,
+    /// Source signal format, range and optional colour primaries.
+    pub video_signal: Option<Signal>,
+    /// Chroma sample location for top and bottom fields.
+    pub chroma_loc: Option<ChromaLocation>,
+    /// 1-bit flag indicating whether decoded chroma values have no shift relative to neutral chroma (1) or unspecified (0).
+    pub neutral_chroma_indication_flag: bool,
+    /// 1-bit flag indicating whether coded pictures represent fields (1) or frames (0).
+    pub field_seq_flag: bool,
+    /// Whether picture timing SEI carries pic_struct, source_scan_type and duplicate_flag.
+    pub frame_field_info_present_flag: bool,
+    /// Recommended display cropping offsets.
+    pub default_display_window: Option<DisplayWindow>,
+    /// Clock parameters, POC timing and HRD syntax.
+    pub timing: Option<Timing>,
+    /// Bitstream restriction parameters.
+    pub bitstream_restriction: Option<Restrictions>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, WireSchema)]
+#[wire(spec = media_standards::H265_V10, syntax = "Annex E.2.1", semantics = "Annex E.3.1")]
+pub struct AspectRatio {
+    /// 8-bit sample aspect ratio indicator. Value 255 (Extended_SAR) causes sar_width and sar_height to follow.
+    pub aspect_ratio_idc: AspectRatioIdc,
+    /// Extended SAR dimensions for aspect_ratio_idc 255.
+    pub extended: Option<ExtendedSar>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, WireSchema)]
+#[wire(spec = media_standards::H265_V10, syntax = "Annex E.2.1", semantics = "Annex E.3.1")]
+pub struct ExtendedSar {
+    /// 16-bit horizontal sample aspect ratio numerator, present only when aspect_ratio_idc is 255.
+    pub sar_width: u16,
+    /// 16-bit vertical sample aspect ratio denominator, present only when aspect_ratio_idc is 255.
+    pub sar_height: u16,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, WireSchema)]
+#[wire(spec = media_standards::H265_V10, syntax = "Annex E.2.1", semantics = "Annex E.3.1")]
 #[wire_transient(
-    tiles_fixed_structure_flag,
-    doc = "1-bit flag indicating whether all active PPSs in the sequence share identical tile boundaries and tile loop-filter settings."
+    colour_description_present_flag,
+    doc = "1-bit flag indicating whether colour_primaries, transfer_characteristics, and matrix_coeffs follow."
+)]
+pub struct Signal {
+    /// 3-bit pre-coding video representation format (0 = Component, 1 = PAL, 2 = NTSC, 3 = SECAM, 4 = MAC, 5 = Unspecified).
+    pub video_format: VideoFormat,
+    /// Indicates full-range sample values when set and restricted-range sample values when clear.
+    pub video_full_range_flag: bool,
+    /// Explicit H.273 colour description.
+    pub colour: Option<Colour>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, WireSchema)]
+#[wire(spec = media_standards::H265_V10, syntax = "Annex E.2.1", semantics = "Annex E.3.1")]
+pub struct Colour {
+    /// 8-bit CICP colour primaries code specifying source chromaticity coordinates.
+    pub colour_primaries: u8,
+    /// 8-bit CICP transfer characteristics code specifying the opto-electronic transfer function.
+    pub transfer_characteristics: u8,
+    /// Identifies the matrix used to derive luma and chroma from the colour components.
+    pub matrix_coeffs: u8,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, WireSchema)]
+#[wire(spec = media_standards::H265_V10, syntax = "Annex E.2.1", semantics = "Annex E.3.1")]
+pub struct ChromaLocation {
+    /// 4:2:0 chroma sample siting type for top fields or progressive frames (ue(v), 0..=5).
+    pub chroma_sample_loc_type_top_field: u8,
+    /// 4:2:0 chroma sample siting type for bottom fields (ue(v), 0..=5).
+    pub chroma_sample_loc_type_bottom_field: u8,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, WireSchema)]
+#[wire(spec = media_standards::H265_V10, syntax = "Annex E.2.1", semantics = "Annex E.3.1")]
+pub struct DisplayWindow {
+    /// Left default display window offset in SubWidthC luma-sample units (ue(v)).
+    pub def_disp_win_left_offset: u32,
+    /// Right default display window offset in SubWidthC luma-sample units (ue(v)).
+    pub def_disp_win_right_offset: u32,
+    /// Top default display window offset in SubHeightC luma-sample units (ue(v)).
+    pub def_disp_win_top_offset: u32,
+    /// Bottom default display window offset in SubHeightC luma-sample units (ue(v)).
+    pub def_disp_win_bottom_offset: u32,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, WireSchema)]
+#[wire(spec = media_standards::H265_V10, syntax = "Annex E.2.1", semantics = "Annex E.3.1")]
+#[wire_transient(
+    vui_poc_proportional_to_timing_flag,
+    doc = "1-bit flag indicating whether POC differences are proportional to output times and vui_num_ticks_poc_diff_one_minus1 follows."
 )]
 #[wire_transient(
-    motion_vectors_over_pic_boundaries_flag,
-    doc = "1-bit flag indicating whether motion vectors may reference samples outside picture boundaries (1) or stay within them (0)."
+    vui_hrd_parameters_present_flag,
+    doc = "1-bit flag indicating whether the VUI hrd_parameters structure follows."
 )]
-#[wire_transient(
-    restricted_ref_pic_lists_flag,
-    doc = "1-bit flag indicating whether all inter slices of a picture share identical reference picture lists (1) or may vary (0)."
-)]
-#[wire_transient(
-    min_spatial_segmentation_idc,
-    doc = "Minimum spatial segmentation indicator (ue(v), 0..=4095). 0 means no bound, non-zero values cap independent spatial segment area."
-)]
-#[wire_transient(
-    max_bytes_per_pic_denom,
-    doc = "Divisor limiting the combined VCL NAL unit size of a picture in bytes. Zero disables this bound."
-)]
-#[wire_transient(
-    max_bits_per_min_cu_denom,
-    doc = "Divisor limiting the coded bits of a coding unit based on the minimum coding unit size. Zero disables this bound."
-)]
-#[wire_transient(
-    log2_max_mv_length_horizontal,
-    doc = "Log2 maximum horizontal motion vector length in integer luma samples (ue(v), 0..=16)."
-)]
-#[wire_transient(
-    log2_max_mv_length_vertical,
-    doc = "Log2 maximum vertical motion vector length in integer luma samples (ue(v), 0..=15)."
-)]
-pub(crate) struct Vui {
-    #[wire(skip)]
-    pub(crate) video_signal: Option<VideoSignal>,
-    /// 1-bit flag indicating whether pic_struct, source_scan_type, and duplicate_flag appear in picture timing SEI messages.
-    pub(crate) frame_field_info_present_flag: bool,
-    #[wire(skip)]
-    pub(crate) hrd: Option<Hrd>,
+pub struct Timing {
+    /// Non-zero 32-bit clock units per tick at vui_time_scale Hz (tick duration = vui_num_units_in_tick / vui_time_scale seconds).
+    pub vui_num_units_in_tick: NonZeroU32,
+    /// Non-zero 32-bit timing clock frequency in time units per second (Hz).
+    pub vui_time_scale: NonZeroU32,
+    /// Number of clock ticks per unit POC difference minus 1 (ue(v), ticks = value + 1).
+    pub vui_num_ticks_poc_diff_one_minus1: Option<u32>,
+    /// Hypothetical Reference Decoder timing, delay bit-widths, and per-sub-layer CPB schedule parameters.
+    pub hrd_parameters: Option<Hrd>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, WireSchema)]
+#[wire(spec = media_standards::H265_V10, syntax = "Annex E.2.1", semantics = "Annex E.3.1")]
+pub struct Restrictions {
+    /// 1-bit flag indicating whether all active PPSs in the sequence share identical tile boundaries and tile loop-filter settings.
+    pub tiles_fixed_structure_flag: bool,
+    /// 1-bit flag indicating whether motion vectors may reference samples outside picture boundaries (1) or stay within them (0).
+    pub motion_vectors_over_pic_boundaries_flag: bool,
+    /// 1-bit flag indicating whether all inter slices of a picture share identical reference picture lists (1) or may vary (0).
+    pub restricted_ref_pic_lists_flag: bool,
+    /// Minimum spatial segmentation indicator (ue(v), 0..=4095). 0 means no bound, non-zero values cap independent spatial segment area.
+    pub min_spatial_segmentation_idc: u16,
+    /// Divisor limiting the combined VCL NAL unit size of a picture in bytes. Zero disables this bound.
+    pub max_bytes_per_pic_denom: u8,
+    /// Divisor limiting the coded bits of a coding unit based on the minimum coding unit size. Zero disables this bound.
+    pub max_bits_per_min_cu_denom: u8,
+    /// Log2 maximum horizontal motion vector length in integer luma samples (ue(v), 0..=16).
+    pub log2_max_mv_length_horizontal: u8,
+    /// Log2 maximum vertical motion vector length in integer luma samples (ue(v), 0..=15).
+    pub log2_max_mv_length_vertical: u8,
 }
 
 impl Vui {
     pub(crate) fn decode(b: &mut impl BitCursor, max_layer: u32) -> WireCodecResult<Self> {
         let f = Self::F;
-        if b.bit(f.aspect_ratio_info_present_flag)? && b.bits(f.aspect_ratio_idc, 8)? == 255 {
-            b.bits(f.sar_width, 16)?;
-            b.bits(f.sar_height, 16)?;
-        }
-        if b.bit(f.overscan_info_present_flag)? {
-            b.bit(f.overscan_appropriate_flag)?;
-        }
-        let video_signal = if b.bit(f.video_signal_type_present_flag)? {
-            b.bits(f.video_format, 3)?;
-            let full_range = b.bit(f.video_full_range_flag)?;
-            let colour = if b.bit(f.colour_description_present_flag)? {
-                Some(ColourDescription {
-                    primaries: b.u8_bits(f.colour_primaries, 8)?,
-                    transfer: b.u8_bits(f.transfer_characteristics, 8)?,
-                    matrix: b.u8_bits(f.matrix_coeffs, 8)?,
+        let aspect_ratio = if b.bit(f.aspect_ratio_info_present_flag)? {
+            let aspect_ratio_idc =
+                AspectRatioIdc::from(b.u8_bits(AspectRatio::F.aspect_ratio_idc, 8)?);
+            let extended = if aspect_ratio_idc == AspectRatioIdc::ExtendedSAR {
+                Some(ExtendedSar {
+                    sar_width: b.u16_bits(ExtendedSar::F.sar_width, 16)?,
+                    sar_height: b.u16_bits(ExtendedSar::F.sar_height, 16)?,
                 })
             } else {
                 None
             };
-            Some(VideoSignal { full_range, colour })
+            Some(AspectRatio {
+                aspect_ratio_idc,
+                extended,
+            })
         } else {
             None
         };
-        if b.bit(f.chroma_loc_info_present_flag)? {
-            ue(b, f.chroma_sample_loc_type_top_field, 5)?;
-            ue(b, f.chroma_sample_loc_type_bottom_field, 5)?;
-        }
-        b.bit(f.neutral_chroma_indication_flag)?;
-        b.bit(f.field_seq_flag)?;
+        let overscan_appropriate_flag = b
+            .bit(f.overscan_info_present_flag)?
+            .then(|| b.bit(f.overscan_appropriate_flag))
+            .transpose()?;
+        let video_signal = if b.bit(f.video_signal_type_present_flag)? {
+            let v = Signal::F;
+            let video_format =
+                b.try_map_bits(v.video_format, 3, |n| VideoFormat::try_from(n as u8))?;
+            let video_full_range_flag = b.bit(v.video_full_range_flag)?;
+            let colour = if b.bit(v.colour_description_present_flag)? {
+                let c = Colour::F;
+                Some(Colour {
+                    colour_primaries: b.u8_bits(c.colour_primaries, 8)?,
+                    transfer_characteristics: b.u8_bits(c.transfer_characteristics, 8)?,
+                    matrix_coeffs: b.u8_bits(c.matrix_coeffs, 8)?,
+                })
+            } else {
+                None
+            };
+            Some(Signal {
+                video_format,
+                video_full_range_flag,
+                colour,
+            })
+        } else {
+            None
+        };
+        let chroma_loc = if b.bit(f.chroma_loc_info_present_flag)? {
+            let c = ChromaLocation::F;
+            Some(ChromaLocation {
+                chroma_sample_loc_type_top_field: ue(b, c.chroma_sample_loc_type_top_field, 5)?
+                    as u8,
+                chroma_sample_loc_type_bottom_field: ue(
+                    b,
+                    c.chroma_sample_loc_type_bottom_field,
+                    5,
+                )? as u8,
+            })
+        } else {
+            None
+        };
+        let neutral_chroma_indication_flag = b.bit(f.neutral_chroma_indication_flag)?;
+        let field_seq_flag = b.bit(f.field_seq_flag)?;
         let frame_field_info_present_flag = b.bit(f.frame_field_info_present_flag)?;
-        if b.bit(f.default_display_window_flag)? {
-            ue(b, f.def_disp_win_left_offset, MAX_UE)?;
-            ue(b, f.def_disp_win_right_offset, MAX_UE)?;
-            ue(b, f.def_disp_win_top_offset, MAX_UE)?;
-            ue(b, f.def_disp_win_bottom_offset, MAX_UE)?;
-        }
-        let mut hrd = None;
-        if b.bit(f.vui_timing_info_present_flag)? {
-            for field in [f.vui_num_units_in_tick, f.vui_time_scale] {
-                b.try_map_bits(field, 32, |v| {
-                    (v != 0).then_some(v).ok_or(WireCodecError::InvalidData(
-                        "zero HEVC timing clock parameter",
-                    ))
-                })?;
-            }
-            if b.bit(f.vui_poc_proportional_to_timing_flag)? {
-                ue(b, f.vui_num_ticks_poc_diff_one_minus1, MAX_UE)?;
-            }
-            if b.bit(f.vui_hrd_parameters_present_flag)? {
-                hrd = b.scope(f.hrd_parameters, |b| Hrd::decode(b, max_layer))?;
-            }
-        }
-        if b.bit(f.bitstream_restriction_flag)? {
-            b.bit(f.tiles_fixed_structure_flag)?;
-            b.bit(f.motion_vectors_over_pic_boundaries_flag)?;
-            b.bit(f.restricted_ref_pic_lists_flag)?;
-            ue(b, f.min_spatial_segmentation_idc, 4095)?;
-            ue(b, f.max_bytes_per_pic_denom, 16)?;
-            ue(b, f.max_bits_per_min_cu_denom, 16)?;
-            ue(b, f.log2_max_mv_length_horizontal, 16)?;
-            ue(b, f.log2_max_mv_length_vertical, 15)?;
-        }
+        let default_display_window = if b.bit(f.default_display_window_flag)? {
+            let w = DisplayWindow::F;
+            Some(DisplayWindow {
+                def_disp_win_left_offset: ue(b, w.def_disp_win_left_offset, MAX_UE)? as u32,
+                def_disp_win_right_offset: ue(b, w.def_disp_win_right_offset, MAX_UE)? as u32,
+                def_disp_win_top_offset: ue(b, w.def_disp_win_top_offset, MAX_UE)? as u32,
+                def_disp_win_bottom_offset: ue(b, w.def_disp_win_bottom_offset, MAX_UE)? as u32,
+            })
+        } else {
+            None
+        };
+        let timing = b
+            .bit(f.vui_timing_info_present_flag)?
+            .then(|| Timing::decode(b, max_layer))
+            .transpose()?;
+        let bitstream_restriction = if b.bit(f.bitstream_restriction_flag)? {
+            let r = Restrictions::F;
+            Some(Restrictions {
+                tiles_fixed_structure_flag: b.bit(r.tiles_fixed_structure_flag)?,
+                motion_vectors_over_pic_boundaries_flag: b
+                    .bit(r.motion_vectors_over_pic_boundaries_flag)?,
+                restricted_ref_pic_lists_flag: b.bit(r.restricted_ref_pic_lists_flag)?,
+                min_spatial_segmentation_idc: ue(b, r.min_spatial_segmentation_idc, 4095)? as u16,
+                max_bytes_per_pic_denom: ue(b, r.max_bytes_per_pic_denom, 16)? as u8,
+                max_bits_per_min_cu_denom: ue(b, r.max_bits_per_min_cu_denom, 16)? as u8,
+                log2_max_mv_length_horizontal: ue(b, r.log2_max_mv_length_horizontal, 16)? as u8,
+                log2_max_mv_length_vertical: ue(b, r.log2_max_mv_length_vertical, 15)? as u8,
+            })
+        } else {
+            None
+        };
         Ok(Self {
+            aspect_ratio,
+            overscan_appropriate_flag,
             video_signal,
+            chroma_loc,
+            neutral_chroma_indication_flag,
+            field_seq_flag,
             frame_field_info_present_flag,
-            hrd,
+            default_display_window,
+            timing,
+            bitstream_restriction,
+        })
+    }
+
+    pub fn signal(&self) -> Option<VideoSignal> {
+        self.video_signal.map(|s| VideoSignal {
+            full_range: s.video_full_range_flag,
+            colour: s.colour.map(|c| ColourDescription {
+                primaries: c.colour_primaries,
+                transfer: c.transfer_characteristics,
+                matrix: c.matrix_coeffs,
+            }),
+        })
+    }
+
+    pub(crate) fn sei_hrd(&self) -> Option<SeiHrd> {
+        let hrd = self.timing.as_ref()?.hrd_parameters.as_ref()?;
+        let common = hrd.common?;
+        let layer = hrd.sub_layer.first()?;
+        Some(SeiHrd {
+            initial_bits: common.initial_bits,
+            delays: common.delays,
+            nal_hrd_parameters_present_flag: !layer.nal_sub_layer_hrd_parameters.is_empty(),
+            vcl_hrd_parameters_present_flag: !layer.vcl_sub_layer_hrd_parameters.is_empty(),
+            cpb_count: layer
+                .nal_sub_layer_hrd_parameters
+                .len()
+                .max(layer.vcl_sub_layer_hrd_parameters.len()) as u32,
         })
     }
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) struct SubPicture {
-    pub(crate) du_increment_bits: u32,
-    pub(crate) in_pic_timing: bool,
-    pub(crate) dpb_delay_du_bits: u32,
+impl Timing {
+    fn decode(b: &mut impl BitCursor, max_layer: u32) -> WireCodecResult<Self> {
+        fn clock(b: &mut impl BitCursor, field: FieldSpec) -> WireCodecResult<NonZeroU32> {
+            b.try_map_bits(field, 32, |v| {
+                NonZeroU32::new(v as u32).ok_or(WireCodecError::InvalidData(
+                    "zero HEVC timing clock parameter",
+                ))
+            })
+        }
+        let f = Self::F;
+        Ok(Self {
+            vui_num_units_in_tick: clock(b, f.vui_num_units_in_tick)?,
+            vui_time_scale: clock(b, f.vui_time_scale)?,
+            vui_num_ticks_poc_diff_one_minus1: if b.bit(f.vui_poc_proportional_to_timing_flag)? {
+                Some(ue(b, f.vui_num_ticks_poc_diff_one_minus1, MAX_UE)? as u32)
+            } else {
+                None
+            },
+            hrd_parameters: if b.bit(f.vui_hrd_parameters_present_flag)? {
+                Some(b.scope(f.hrd_parameters, |b| Hrd::decode(b, max_layer))?)
+            } else {
+                None
+            },
+        })
+    }
+}
+#[derive(Clone, Copy, Debug, PartialEq, Eq, WireSchema)]
+#[wire(spec = media_standards::H265_V10, syntax = "Annex E.2.2", semantics = "Annex E.3.2")]
+pub struct SubPicture {
+    /// 8-bit clock tick divisor minus 2 (sub-tick = clock tick / (value + 2)) for sub-picture CPB timing.
+    pub tick_divisor_minus2: u8,
+    /// 5-bit bit-width minus 1 (1..=32 bits) of decoding-unit CPB removal delay increments in picture timing SEI.
+    #[wire(rename = "du_cpb_removal_delay_increment_length_minus1")]
+    pub du_increment_bits: u32,
+    /// 1-bit flag indicating whether sub-picture CPB removal parameters appear in picture timing SEI messages (1) or DU info SEI (0).
+    #[wire(rename = "sub_pic_cpb_params_in_pic_timing_sei_flag")]
+    pub in_pic_timing: bool,
+    /// 5-bit bit-width minus 1 (1..=32 bits) of pic_dpb_output_du_delay in picture timing SEI messages.
+    #[wire(rename = "dpb_output_delay_du_length_minus1")]
+    pub dpb_delay_du_bits: u32,
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) struct Delays {
-    pub(crate) au_bits: u32,
-    pub(crate) dpb_bits: u32,
-    pub(crate) sub_pic: Option<SubPicture>,
+#[derive(Clone, Copy, Debug, PartialEq, Eq, WireSchema)]
+#[wire(spec = media_standards::H265_V10, syntax = "Annex E.2.2", semantics = "Annex E.3.2")]
+pub struct Delays {
+    /// 5-bit bit-width minus 1 (1..=32 bits) of access-unit CPB removal delay and delay-offset fields in SEI messages.
+    #[wire(rename = "au_cpb_removal_delay_length_minus1")]
+    pub au_bits: u32,
+    /// 5-bit bit-width minus 1 (1..=32 bits) of DPB output delay and delay-offset fields in SEI messages.
+    #[wire(rename = "dpb_output_delay_length_minus1")]
+    pub dpb_bits: u32,
+    /// Decoding-unit timing for sub-picture HRD.
+    pub sub_pic: Option<SubPicture>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, WireSchema)]
@@ -268,212 +374,208 @@ pub(crate) struct Delays {
     sub_pic_hrd_params_present_flag,
     doc = "1-bit flag enabling sub-picture (decoding-unit) HRD parameters, DU scale/delay lengths, and DU CPB schedules."
 )]
+pub struct CommonHrd {
+    /// 4-bit scale exponent (2^(6 + value)) converting bit_rate_value_minus1 and bit_rate_du_value_minus1 to bits/s.
+    pub bit_rate_scale: u8,
+    /// 4-bit scale exponent (2^(4 + value)) converting cpb_size_value_minus1 to CPB size in bits.
+    pub cpb_size_scale: u8,
+    /// 4-bit scale exponent (2^(4 + value)) converting cpb_size_du_value_minus1 to sub-picture CPB size in bits.
+    pub cpb_size_du_scale: Option<u8>,
+    /// 5-bit bit-width minus 1 (1..=32 bits) of initial CPB removal delay and offset fields in buffering-period SEI.
+    #[wire(rename = "initial_cpb_removal_delay_length_minus1")]
+    pub initial_bits: u32,
+    /// Delay widths shared by all sub-layers.
+    pub delays: Delays,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, WireSchema)]
+#[wire(spec = media_standards::H265_V10, syntax = "Annex E.2.2", semantics = "Annex E.3.2")]
 #[wire_transient(
-    tick_divisor_minus2,
-    doc = "8-bit clock tick divisor minus 2 (sub-tick = clock tick / (value + 2)) for sub-picture CPB timing."
-)]
-#[wire_transient(
-    du_cpb_removal_delay_increment_length_minus1,
-    doc = "5-bit bit-width minus 1 (1..=32 bits) of decoding-unit CPB removal delay increments in picture timing SEI."
-)]
-#[wire_transient(
-    sub_pic_cpb_params_in_pic_timing_sei_flag,
-    doc = "1-bit flag indicating whether sub-picture CPB removal parameters appear in picture timing SEI messages (1) or DU info SEI (0)."
-)]
-#[wire_transient(
-    dpb_output_delay_du_length_minus1,
-    doc = "5-bit bit-width minus 1 (1..=32 bits) of pic_dpb_output_du_delay in picture timing SEI messages."
-)]
-#[wire_transient(
-    bit_rate_scale,
-    doc = "4-bit scale exponent (2^(6 + value)) converting bit_rate_value_minus1 and bit_rate_du_value_minus1 to bits/s."
-)]
-#[wire_transient(
-    cpb_size_scale,
-    doc = "4-bit scale exponent (2^(4 + value)) converting cpb_size_value_minus1 to CPB size in bits."
+    nal_hrd_parameters_present_flag,
+    doc = "Whether NAL CPB schedules are present for every layer."
 )]
 #[wire_transient(
-    cpb_size_du_scale,
-    doc = "4-bit scale exponent (2^(4 + value)) converting cpb_size_du_value_minus1 to sub-picture CPB size in bits."
+    vcl_hrd_parameters_present_flag,
+    doc = "Whether VCL CPB schedules are present for every layer."
 )]
-#[wire_transient(
-    initial_cpb_removal_delay_length_minus1,
-    doc = "5-bit bit-width minus 1 (1..=32 bits) of initial CPB removal delay and offset fields in buffering-period SEI."
-)]
-#[wire_transient(
-    au_cpb_removal_delay_length_minus1,
-    doc = "5-bit bit-width minus 1 (1..=32 bits) of access-unit CPB removal delay and delay-offset fields in SEI messages."
-)]
-#[wire_transient(
-    dpb_output_delay_length_minus1,
-    doc = "5-bit bit-width minus 1 (1..=32 bits) of DPB output delay and delay-offset fields in SEI messages."
-)]
-#[wire_scope(
-    sub_layer,
-    doc = "Per-sub-layer HRD rate flags, CPB count, and optional NAL/VCL CPB schedules, indexed by temporal sub-layer ID (0..=max)."
-)]
-#[wire_transient(
-    fixed_pic_rate_general_flag,
-    doc = "1-bit flag indicating fixed picture rate across the sequence. When 1, fixed_pic_rate_within_cvs_flag is omitted and elemental_duration_in_tc_minus1 follows."
-)]
-#[wire_transient(
-    fixed_pic_rate_within_cvs_flag,
-    doc = "Conditional 1-bit flag (when fixed_pic_rate_general_flag is 0) indicating fixed picture rate within each CVS."
-)]
-#[wire_transient(
-    elemental_duration_in_tc_minus1,
-    doc = "Time between consecutive pictures at a fixed picture rate, expressed in clock ticks minus one."
-)]
-#[wire_transient(
-    low_delay_hrd_flag,
-    doc = "Conditional 1-bit low-delay HRD mode flag (when picture rate is not fixed). When 1, omits cpb_cnt_minus1 and sets CPB count to 1."
-)]
-#[wire_transient(
-    cpb_cnt_minus1,
-    doc = "Number of alternative CPB schedules for this sub-layer minus one. Low-delay HRD omits this code and uses one schedule."
-)]
-#[wire_scope(
-    nal_sub_layer_hrd_parameters,
-    doc = "NAL-level CPB delivery schedule entry indexed by schedule index (0..cpb_count), present when nal_hrd_parameters_present_flag is 1."
-)]
-#[wire_scope(
-    vcl_sub_layer_hrd_parameters,
-    doc = "VCL-level CPB delivery schedule entry indexed by schedule index (0..cpb_count), present when vcl_hrd_parameters_present_flag is 1."
-)]
-#[wire_transient(
-    bit_rate_value_minus1,
-    doc = "Maximum CPB input bit rate mantissa minus 1 (ue(v)). Actual rate is (value + 1) * 2^(6 + bit_rate_scale) bits/s."
-)]
-#[wire_transient(
-    cpb_size_value_minus1,
-    doc = "CPB buffer size mantissa minus 1 (ue(v)). Actual size is (value + 1) * 2^(4 + cpb_size_scale) bits."
-)]
-#[wire_transient(
-    cpb_size_du_value_minus1,
-    doc = "Sub-picture CPB buffer size mantissa minus 1 (ue(v)). Actual size is (value + 1) * 2^(4 + cpb_size_du_scale) bits."
-)]
-#[wire_transient(
-    bit_rate_du_value_minus1,
-    doc = "Sub-picture CPB input bit rate mantissa minus 1 (ue(v)). Actual rate is (value + 1) * 2^(6 + bit_rate_scale) bits/s."
-)]
-#[wire_transient(
-    cbr_flag,
-    doc = "1-bit flag selecting constant bit rate (1) or intermittent/variable bit rate (0) operation for this CPB schedule."
-)]
-pub(crate) struct Hrd {
-    /// 1-bit flag enabling NAL-level CPB schedule parameters and NAL buffering-period SEI entries.
+pub struct Hrd {
+    /// Common HRD scales and delays if at least one schedule type is present.
+    pub common: Option<CommonHrd>,
+    /// Per-sub-layer HRD rate flags, CPB count, and optional NAL/VCL CPB schedules, indexed by temporal sub-layer ID (0..=max).
+    pub sub_layer: Vec<HrdLayer>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, WireSchema)]
+#[wire(spec = media_standards::H265_V10, syntax = "Annex E.2.2", semantics = "Annex E.3.2")]
+pub struct HrdLayer {
+    /// 1-bit flag indicating fixed picture rate across the sequence. When 1, fixed_pic_rate_within_cvs_flag is omitted and elemental_duration_in_tc_minus1 follows.
+    pub fixed_pic_rate_general_flag: bool,
+    /// Conditional 1-bit flag (when fixed_pic_rate_general_flag is 0) indicating fixed picture rate within each CVS.
+    pub fixed_pic_rate_within_cvs_flag: Option<bool>,
+    /// Time between consecutive pictures at a fixed picture rate, expressed in clock ticks minus one.
+    pub elemental_duration_in_tc_minus1: Option<u16>,
+    /// Conditional 1-bit low-delay HRD mode flag (when picture rate is not fixed). When 1, omits cpb_cnt_minus1 and sets CPB count to 1.
+    pub low_delay_hrd_flag: Option<bool>,
+    /// Explicit count minus one only when neither NAL nor VCL carries a schedule. Otherwise the table length supplies the count.
+    #[wire(rename = "cpb_cnt_minus1")]
+    pub unscheduled_cpb_cnt_minus1: Option<u8>,
+    /// NAL-level CPB delivery schedule entry indexed by schedule index (0..cpb_count), present when nal_hrd_parameters_present_flag is 1.
+    pub nal_sub_layer_hrd_parameters: Vec<CpbSchedule>,
+    /// VCL-level CPB delivery schedule entry indexed by schedule index (0..cpb_count), present when vcl_hrd_parameters_present_flag is 1.
+    pub vcl_sub_layer_hrd_parameters: Vec<CpbSchedule>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, WireSchema)]
+#[wire(spec = media_standards::H265_V10, syntax = "Annex E.2.2", semantics = "Annex E.3.2")]
+pub struct CpbSchedule {
+    /// Maximum CPB input bit rate mantissa minus 1 (ue(v)). Actual rate is (value + 1) * 2^(6 + bit_rate_scale) bits/s.
+    pub bit_rate_value_minus1: u32,
+    /// CPB buffer size mantissa minus 1 (ue(v)). Actual size is (value + 1) * 2^(4 + cpb_size_scale) bits.
+    pub cpb_size_value_minus1: u32,
+    /// Sub-picture HRD size and bit rate of a decoding unit.
+    pub decoding_unit: Option<DecodingUnit>,
+    /// 1-bit flag selecting constant bit rate (1) or intermittent/variable bit rate (0) operation for this CPB schedule.
+    pub cbr_flag: bool,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, WireSchema)]
+#[wire(spec = media_standards::H265_V10, syntax = "Annex E.2.2", semantics = "Annex E.3.2")]
+pub struct DecodingUnit {
+    /// Sub-picture CPB buffer size mantissa minus 1 (ue(v)). Actual size is (value + 1) * 2^(4 + cpb_size_du_scale) bits.
+    pub cpb_size_du_value_minus1: u32,
+    /// Sub-picture CPB input bit rate mantissa minus 1 (ue(v)). Actual rate is (value + 1) * 2^(6 + bit_rate_scale) bits/s.
+    pub bit_rate_du_value_minus1: u32,
+}
+
+/// Non-nested SEI messages use the base temporal layer's schedule counts.
+pub(crate) struct SeiHrd {
     pub(crate) nal_hrd_parameters_present_flag: bool,
-    /// 1-bit flag enabling VCL-level CPB schedule parameters and VCL buffering-period SEI entries.
     pub(crate) vcl_hrd_parameters_present_flag: bool,
-    #[wire(skip)]
     pub(crate) initial_bits: u32,
-    #[wire(skip)]
     pub(crate) delays: Delays,
-    #[wire(skip)]
     pub(crate) cpb_count: u32,
 }
 
-impl Hrd {
-    fn decode(b: &mut impl BitCursor, max_layer: u32) -> WireCodecResult<Option<Self>> {
+impl CommonHrd {
+    fn decode(b: &mut impl BitCursor) -> WireCodecResult<Self> {
         let f = Self::F;
-        let nal = b.bit(f.nal_hrd_parameters_present_flag)?;
-        let vcl = b.bit(f.vcl_hrd_parameters_present_flag)?;
-        let mut hrd = if nal || vcl {
-            let sub_pic = if b.bit(f.sub_pic_hrd_params_present_flag)? {
-                b.bits(f.tick_divisor_minus2, 8)?;
-                Some(SubPicture {
-                    du_increment_bits: b
-                        .u32_bits(f.du_cpb_removal_delay_increment_length_minus1, 5)?
-                        + 1,
-                    in_pic_timing: b.bit(f.sub_pic_cpb_params_in_pic_timing_sei_flag)?,
-                    dpb_delay_du_bits: b.u32_bits(f.dpb_output_delay_du_length_minus1, 5)? + 1,
-                })
-            } else {
-                None
-            };
-            b.bits(f.bit_rate_scale, 4)?;
-            b.bits(f.cpb_size_scale, 4)?;
-            if sub_pic.is_some() {
-                b.bits(f.cpb_size_du_scale, 4)?;
-            }
-            Some(Self {
-                nal_hrd_parameters_present_flag: nal,
-                vcl_hrd_parameters_present_flag: vcl,
-                initial_bits: b.u32_bits(f.initial_cpb_removal_delay_length_minus1, 5)? + 1,
-                delays: Delays {
-                    au_bits: b.u32_bits(f.au_cpb_removal_delay_length_minus1, 5)? + 1,
-                    dpb_bits: b.u32_bits(f.dpb_output_delay_length_minus1, 5)? + 1,
-                    sub_pic,
-                },
-                cpb_count: 0,
+        let sub_pic = if b.bit(f.sub_pic_hrd_params_present_flag)? {
+            let p = SubPicture::F;
+            Some(SubPicture {
+                tick_divisor_minus2: b.u8_bits(p.tick_divisor_minus2, 8)?,
+                du_increment_bits: b.u32_bits(p.du_increment_bits, 5)? + 1,
+                in_pic_timing: b.bit(p.in_pic_timing)?,
+                dpb_delay_du_bits: b.u32_bits(p.dpb_delay_du_bits, 5)? + 1,
             })
         } else {
             None
         };
-
-        // Fixed-rate syntax is still present when both HRD flags are zero.
-        // max_layer comes from the validated 0..=6 SPS sub-layer count.
-        for i in 0..=max_layer {
-            let count = b.scope_indexed(f.sub_layer, i, |b| -> WireCodecResult<_> {
-                let fixed = b.bit(f.fixed_pic_rate_general_flag)?
-                    || b.bit(f.fixed_pic_rate_within_cvs_flag)?;
-                let low_delay = if fixed {
-                    ue(b, f.elemental_duration_in_tc_minus1, 2047)?;
-                    false
-                } else {
-                    b.bit(f.low_delay_hrd_flag)?
-                };
-                let count = if low_delay {
-                    1
-                } else {
-                    ue(b, f.cpb_cnt_minus1, 31)? as u32 + 1
-                };
-                if let Some(hrd) = &hrd {
-                    hrd.schedules(b, count)?;
-                }
-                Ok(count)
-            })?;
-            // Non-nested, base-layer buffering periods use CPB entries for
-            // temporal sub-layer zero. The other sub-layers remain traceable.
-            if i == 0
-                && let Some(hrd) = &mut hrd
-            {
-                hrd.cpb_count = count;
-            }
-        }
-        Ok(hrd)
-    }
-
-    fn schedules(&self, b: &mut impl BitCursor, count: u32) -> WireCodecResult<()> {
-        let f = Self::F;
-        for (present, scope) in [
-            (
-                self.nal_hrd_parameters_present_flag,
-                f.nal_sub_layer_hrd_parameters,
-            ),
-            (
-                self.vcl_hrd_parameters_present_flag,
-                f.vcl_sub_layer_hrd_parameters,
-            ),
-        ] {
-            if present {
-                for i in 0..count {
-                    b.scope_indexed(scope, i, |b| {
-                        ue(b, f.bit_rate_value_minus1, MAX_UE)?;
-                        ue(b, f.cpb_size_value_minus1, MAX_UE)?;
-                        if self.delays.sub_pic.is_some() {
-                            ue(b, f.cpb_size_du_value_minus1, MAX_UE)?;
-                            ue(b, f.bit_rate_du_value_minus1, MAX_UE)?;
-                        }
-                        b.bit(f.cbr_flag)
-                    })?;
-                }
-            }
-        }
-        Ok(())
+        let d = Delays::F;
+        Ok(Self {
+            bit_rate_scale: b.u8_bits(f.bit_rate_scale, 4)?,
+            cpb_size_scale: b.u8_bits(f.cpb_size_scale, 4)?,
+            cpb_size_du_scale: sub_pic
+                .map(|_| b.u8_bits(f.cpb_size_du_scale, 4))
+                .transpose()?,
+            initial_bits: b.u32_bits(f.initial_bits, 5)? + 1,
+            delays: Delays {
+                au_bits: b.u32_bits(d.au_bits, 5)? + 1,
+                dpb_bits: b.u32_bits(d.dpb_bits, 5)? + 1,
+                sub_pic,
+            },
+        })
     }
 }
 
+impl Hrd {
+    fn decode(b: &mut impl BitCursor, max_layer: u32) -> WireCodecResult<Self> {
+        let f = Self::F;
+        let nal = b.bit(f.nal_hrd_parameters_present_flag)?;
+        let vcl = b.bit(f.vcl_hrd_parameters_present_flag)?;
+        let common = (nal || vcl).then(|| CommonHrd::decode(b)).transpose()?;
+        // Fixed-rate syntax is present even when there are no CPB tables.
+        // The SPS has already limited the highest temporal layer to six.
+        let mut sub_layer = Vec::with_capacity(max_layer as usize + 1);
+        for i in 0..=max_layer {
+            sub_layer.push(b.scope_indexed(f.sub_layer, i, |b| {
+                HrdLayer::decode(
+                    b,
+                    nal,
+                    vcl,
+                    common.is_some_and(|c| c.delays.sub_pic.is_some()),
+                )
+            })?);
+        }
+        Ok(Self { common, sub_layer })
+    }
+}
+
+impl HrdLayer {
+    fn decode(
+        b: &mut impl BitCursor,
+        nal: bool,
+        vcl: bool,
+        sub_pic: bool,
+    ) -> WireCodecResult<Self> {
+        let f = Self::F;
+        let fixed_pic_rate_general_flag = b.bit(f.fixed_pic_rate_general_flag)?;
+        let fixed_pic_rate_within_cvs_flag = (!fixed_pic_rate_general_flag)
+            .then(|| b.bit(f.fixed_pic_rate_within_cvs_flag))
+            .transpose()?;
+        let fixed = fixed_pic_rate_within_cvs_flag.unwrap_or(true);
+        let elemental_duration_in_tc_minus1 = if fixed {
+            Some(ue(b, f.elemental_duration_in_tc_minus1, 2047)? as u16)
+        } else {
+            None
+        };
+        let low_delay_hrd_flag = (!fixed).then(|| b.bit(f.low_delay_hrd_flag)).transpose()?;
+        let cpb_cnt_minus1 = if low_delay_hrd_flag == Some(true) {
+            None
+        } else {
+            Some(ue(b, f.unscheduled_cpb_cnt_minus1, MAX_CPB_CNT_MINUS1)? as u8)
+        };
+        let count = u32::from(cpb_cnt_minus1.unwrap_or(0)) + 1;
+        let mut schedules = |present, scope| -> WireCodecResult<Vec<CpbSchedule>> {
+            if !present {
+                return Ok(Vec::new());
+            }
+            let mut entries = Vec::with_capacity(count as usize);
+            for i in 0..count {
+                entries.push(b.scope_indexed(scope, i, |b| CpbSchedule::decode(b, sub_pic))?);
+            }
+            Ok(entries)
+        };
+        Ok(Self {
+            fixed_pic_rate_general_flag,
+            fixed_pic_rate_within_cvs_flag,
+            elemental_duration_in_tc_minus1,
+            low_delay_hrd_flag,
+            unscheduled_cpb_cnt_minus1: if nal || vcl { None } else { cpb_cnt_minus1 },
+            nal_sub_layer_hrd_parameters: schedules(nal, f.nal_sub_layer_hrd_parameters)?,
+            vcl_sub_layer_hrd_parameters: schedules(vcl, f.vcl_sub_layer_hrd_parameters)?,
+        })
+    }
+}
+
+impl CpbSchedule {
+    fn decode(b: &mut impl BitCursor, sub_pic: bool) -> WireCodecResult<Self> {
+        let f = Self::F;
+        Ok(Self {
+            bit_rate_value_minus1: ue(b, f.bit_rate_value_minus1, MAX_UE)? as u32,
+            cpb_size_value_minus1: ue(b, f.cpb_size_value_minus1, MAX_UE)? as u32,
+            decoding_unit: if sub_pic {
+                let d = DecodingUnit::F;
+                Some(DecodingUnit {
+                    cpb_size_du_value_minus1: ue(b, d.cpb_size_du_value_minus1, MAX_UE)? as u32,
+                    bit_rate_du_value_minus1: ue(b, d.bit_rate_du_value_minus1, MAX_UE)? as u32,
+                })
+            } else {
+                None
+            },
+            cbr_flag: b.bit(f.cbr_flag)?,
+        })
+    }
+}
 #[cfg(test)]
 mod tests {
     use wire_codec::{BitHit, BitPos, BitWrite, MsbBitWriter, NodeStatus, inspect_rbsp};
@@ -516,7 +618,7 @@ mod tests {
         let report = inspect_rbsp(SliceSps::F.vui_parameters, &bytes, |b| Vui::decode(b, 0));
         let vui = report.parsed.unwrap();
         assert_eq!(
-            vui.video_signal,
+            vui.signal(),
             Some(VideoSignal {
                 full_range: true,
                 colour: Some(ColourDescription {
@@ -527,7 +629,39 @@ mod tests {
             })
         );
         assert!(vui.frame_field_info_present_flag);
-        assert!(vui.hrd.is_none());
+        assert!(vui.sei_hrd().is_none());
+        let sar = vui.aspect_ratio.unwrap().extended.unwrap();
+        assert_eq!((sar.sar_width, sar.sar_height), (4, 3));
+        assert_eq!(vui.overscan_appropriate_flag, Some(false));
+        assert_eq!(
+            vui.chroma_loc.unwrap().chroma_sample_loc_type_bottom_field,
+            2
+        );
+        assert_eq!(
+            vui.default_display_window
+                .unwrap()
+                .def_disp_win_bottom_offset,
+            3
+        );
+        assert_eq!(
+            vui.bitstream_restriction
+                .unwrap()
+                .min_spatial_segmentation_idc,
+            100
+        );
+        let timing = vui.timing.unwrap();
+        assert_eq!(
+            (
+                timing.vui_num_units_in_tick.get(),
+                timing.vui_time_scale.get()
+            ),
+            (1, 50)
+        );
+        assert_eq!(timing.vui_num_ticks_poc_diff_one_minus1, Some(1));
+        let hrd = timing.hrd_parameters.unwrap();
+        assert!(hrd.common.is_none());
+        assert_eq!(hrd.sub_layer[0].elemental_duration_in_tc_minus1, Some(1));
+        assert_eq!(hrd.sub_layer[0].unscheduled_cpb_cnt_minus1, Some(0));
         let tree = report.tree;
         assert!(tree.diagnostics.is_empty(), "{tree}");
         assert_eq!(tree.root().unwrap().span.effective_bits as usize, bits);

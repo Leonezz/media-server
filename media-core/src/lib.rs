@@ -124,6 +124,12 @@ impl MediaFrame {
                         }
                         VideoConfig::Hevc(c) => {
                             size_of_val(c.as_ref())
+                                + c.vps
+                                    .as_ref()
+                                    .map_or(0, |v| size_of_val(v.profile_tier_level.sub_layers()))
+                                + c.sps
+                                    .as_ref()
+                                    .map_or(0, |s| size_of_val(s.profile_tier_level.sub_layers()))
                                 + c.hvcc.as_ref().map_or(0, |h| {
                                     h.arrays
                                         .iter()
@@ -138,13 +144,15 @@ impl MediaFrame {
                                 })
                         }
                         VideoConfig::Av1(c) => size_of_val(c.as_ref()) + c.av1c.config_obus.len(),
+                        VideoConfig::Vvc(c) => size_of_val(c.as_ref()) + c.retained_heap_bytes(),
+                        VideoConfig::Av2(c) => size_of_val(c.as_ref()) + c.retained_heap_bytes(),
                         VideoConfig::Vp8(_) | VideoConfig::Vp9(_) => 0,
                     }
             }
             Self::AudioConfig { config, .. } => {
                 size_of::<AudioConfig>()
                     + match config.as_ref() {
-                        AudioConfig::AAC(c) => size_of_val(c.as_ref()),
+                        AudioConfig::AAC(c) => size_of_val(c.as_ref()) + c.retained_heap_bytes(),
                         AudioConfig::Mp3(_)
                         | AudioConfig::Ac3(_)
                         | AudioConfig::G711(_)
@@ -180,6 +188,14 @@ impl MediaFrame {
                     })
             }
             Self::Audio { payload, .. } => payload.len(),
+            Self::Video {
+                payload: VideoFrameUnit::Vvc { unit },
+                ..
+            } => size_of_val(unit.as_ref()) + unit.retained_heap_bytes(),
+            Self::Video {
+                payload: VideoFrameUnit::Av2 { unit },
+                ..
+            } => size_of_val(unit.as_ref()) + unit.retained_heap_bytes(),
             Self::Video { payload, .. } => {
                 payload.bytes_cnt(0)
                     + match payload {
@@ -291,9 +307,15 @@ impl MediaFrame {
         }
     }
 
-    pub fn set_presentation_timestamp_ms(&mut self, pts_ms: u64) {
-        let ts = pts_ms.checked_mul(1_000_000).unwrap();
+    /// Try to set the presentation timestamp from milliseconds, returning `None` on `u64` overflow.
+    pub fn try_set_presentation_timestamp_ms(&mut self, pts_ms: u64) -> Option<()> {
+        let ts = pts_ms.checked_mul(1_000_000)?;
         self.set_presentation_timestamp_ns(ts);
+        Some(())
+    }
+
+    pub fn set_presentation_timestamp_ms(&mut self, pts_ms: u64) {
+        self.set_presentation_timestamp_ns(pts_ms.saturating_mul(1_000_000));
     }
 
     pub fn set_decode_timestamp_ns(&mut self, dts_nano: u64) {
@@ -314,9 +336,15 @@ impl MediaFrame {
         }
     }
 
-    pub fn set_decode_timestamp_ms(&mut self, dts_ms: u64) {
-        let ts = dts_ms.checked_mul(1_000_000).unwrap();
+    /// Try to set the decode timestamp from milliseconds, returning `None` on `u64` overflow.
+    pub fn try_set_decode_timestamp_ms(&mut self, dts_ms: u64) -> Option<()> {
+        let ts = dts_ms.checked_mul(1_000_000)?;
         self.set_decode_timestamp_ns(ts);
+        Some(())
+    }
+
+    pub fn set_decode_timestamp_ms(&mut self, dts_ms: u64) {
+        self.set_decode_timestamp_ns(dts_ms.saturating_mul(1_000_000));
     }
 
     #[inline]
@@ -342,12 +370,23 @@ impl MediaFrame {
 
     #[inline]
     pub fn is_video_key_frame(&self) -> bool {
-        match self {
-            MediaFrame::Video {
-                frame_info,
-                payload: _,
-            } => frame_info.frame_type == FrameType::KeyFrame,
-            _ => false,
+        let Self::Video {
+            frame_info,
+            payload,
+        } = self
+        else {
+            return false;
+        };
+        if frame_info.frame_type != FrameType::KeyFrame {
+            return false;
+        }
+        // A sync flag cannot turn a dependent picture into a replay boundary.
+        match (frame_info.codec_id, payload) {
+            (VideoCodecCommon::VVC | VideoCodecCommon::AV2, _)
+            | (_, VideoFrameUnit::Vvc { .. } | VideoFrameUnit::Av2 { .. }) => {
+                payload.codec_id() == frame_info.codec_id && payload.is_random_access()
+            }
+            _ => true,
         }
     }
 
@@ -481,6 +520,94 @@ mod retained_tests {
     use codec_opus::head::OpusChannelMapping;
 
     #[test]
+    fn assembled_video_charges_saved_parameters_and_checks_replay_boundaries() {
+        use codec_common::{MediaFrameTimestamp, video::reader::parse_to_nal_units};
+        use codec_vvc::{VvcAccessUnitAssembler, VvcAnnexB};
+        use wire_codec::WireDecode;
+
+        let sample = |payload: VideoFrameUnit| MediaFrame::Video {
+            frame_info: VideoFrameInfo::new(
+                payload.codec_id(),
+                FrameType::KeyFrame,
+                MediaFrameTimestamp::with_timestamp_ms(0),
+            ),
+            payload,
+        };
+        let check = |payload: VideoFrameUnit, config: VideoConfig, charge: usize| {
+            let bytes = payload.bytes_cnt(0);
+            let mut frame = sample(payload);
+            assert!(frame.is_video_key_frame());
+            assert!(frame.retained_bytes() > size_of::<MediaFrame>() + bytes);
+            let MediaFrame::Video { frame_info, .. } = &mut frame else {
+                unreachable!()
+            };
+            frame_info.codec_id = VideoCodecCommon::AVC;
+            assert!(!frame.is_video_key_frame());
+            let init = MediaFrame::VideoConfig {
+                timestamp_nano: 0,
+                config: Box::new(config),
+                layer_id: None,
+            };
+            assert!(charge > 0);
+            assert_eq!(
+                init.retained_bytes(),
+                size_of::<MediaFrame>() + size_of::<VideoConfig>() + charge
+            );
+        };
+
+        let data = include_bytes!("../../analyzer/inputs/tests/svt-av2.ivf");
+        let av2 = parse_to_nal_units(&data[44..286], VideoCodecCommon::AV2, None).unwrap();
+        let VideoFrameUnit::Av2 { unit } = &av2 else {
+            unreachable!()
+        };
+        let cfg = unit.config().unwrap().clone();
+        let charge = size_of_val(&cfg) + cfg.retained_heap_bytes();
+        check(av2, cfg.into(), charge);
+
+        let raw = Bytes::from_static(include_bytes!("../../analyzer/inputs/tests/vtm.vvc"));
+        let stream = VvcAnnexB::decode_exact(raw).unwrap();
+        let mut assembler = VvcAccessUnitAssembler::default();
+        let mut pictures = stream
+            .units()
+            .iter()
+            .filter_map(|u| assembler.push(u.nal.clone(), ()).unwrap());
+        let first = pictures.next().unwrap();
+        let cfg = first.config().clone();
+        let charge = size_of_val(&cfg) + cfg.retained_heap_bytes();
+        check(
+            VideoFrameUnit::Vvc {
+                unit: Box::new(first),
+            },
+            cfg.into(),
+            charge,
+        );
+        let trail = sample(VideoFrameUnit::Vvc {
+            unit: Box::new(pictures.next().unwrap()),
+        });
+        assert!(!trail.is_video_key_frame());
+        assert!(!trail.coded_video_timing().unwrap().keyframe);
+    }
+
+    #[test]
+    fn aac_structured_audio_charges_symbol_names_in_addition_to_the_asc() {
+        use codec_aac::mpeg4_configuration::audio_specific_config::AudioSpecificConfig;
+        let retained = |len: u8| {
+            // AOT 15, one symbol table, one name consisting of repeated ASCII 'A'.
+            let mut raw = vec![0x7a, 0x15, 0, 1, (len << 4) | 4];
+            raw.extend(std::iter::repeat_n(0x14, usize::from(len - 1)));
+            raw.push(0x10);
+            let cfg = AudioConfig::AAC(Box::new(AudioSpecificConfig::parse(&raw).unwrap()));
+            MediaFrame::AudioConfig {
+                timestamp_nano: 0,
+                audio_format: cfg.audio_format().unwrap(),
+                config: Box::new(cfg),
+            }
+            .retained_bytes()
+        };
+        assert_eq!(retained(15) - retained(1), 14);
+    }
+
+    #[test]
     fn reserved_opus_mapping_is_charged_by_payload_length() {
         let config = |len| {
             let cfg = AudioConfig::Opus(OpusConfig {
@@ -502,5 +629,26 @@ mod retained_tests {
             config(1024).retained_bytes() - config(0).retained_bytes(),
             1024
         );
+    }
+
+    #[test]
+    fn timestamp_ms_setters_saturate_and_try_setters_report_overflow() {
+        let mut frame = MediaFrame::Audio {
+            frame_info: AudioFrameInfo::new(
+                AudioCodecCommon::OPUS,
+                FrameType::KeyFrame,
+                codec_common::audio::SampleRate::Hz48000,
+                codec_common::audio::SampleFormat::S16,
+                codec_common::audio::ChannelLayout::Stereo,
+                0,
+            ),
+            payload: Bytes::new(),
+        };
+        assert_eq!(frame.try_set_presentation_timestamp_ms(u64::MAX), None);
+        assert_eq!(frame.try_set_decode_timestamp_ms(u64::MAX), None);
+        frame.set_presentation_timestamp_ms(u64::MAX);
+        assert_eq!(frame.get_presentation_timestamp_ns(), u64::MAX);
+        frame.set_decode_timestamp_ms(u64::MAX);
+        assert_eq!(frame.get_decode_timestamp_ns(), u64::MAX);
     }
 }

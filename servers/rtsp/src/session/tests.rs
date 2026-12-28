@@ -20,7 +20,7 @@ use stream_center::{
     test_support::{self, StreamCenterEvent},
 };
 use stream_types::StreamIdentifier;
-use tokio::io::DuplexStream;
+use tokio::io::{AsyncWriteExt, DuplexStream};
 use tokio_util::{bytes::Bytes, codec::Framed};
 use wire_codec::{WireDecode, WireEncode};
 
@@ -603,7 +603,7 @@ async fn bad_announce_is_sampled_and_cannot_commit_a_presentation() {
         .with_max_level(tracing::Level::DEBUG)
         .with_writer(logs.writer())
         .finish();
-    let _guard = tracing::subscriber::set_default(subscriber);
+    let _guard = yams_diagnostics::testing::set_default!(subscriber);
     let center = spawn_stream_center();
     let mut client = spawn_rtsp_session(center.clone());
     for i in 0..7 {
@@ -650,7 +650,7 @@ async fn setup_reports_one_sampled_cause_without_committing_or_echoing_parameter
         .with_max_level(tracing::Level::DEBUG)
         .with_writer(logs.writer())
         .finish();
-    let _guard = tracing::subscriber::set_default(subscriber);
+    let _guard = yams_diagnostics::testing::set_default!(subscriber);
     let center = spawn_stream_center();
     for (extra, expected, reason) in [
         (
@@ -708,6 +708,50 @@ async fn setup_reports_one_sampled_cause_without_committing_or_echoing_parameter
         }
         assert!(!output.contains("PRIVATE_"));
         assert!(!output.contains("Z0IAKeNQ"));
+    }
+}
+
+#[tokio::test]
+async fn unsupported_h266_modes_and_av2_cannot_commit_a_record_track() {
+    let center = spawn_stream_center();
+    for description in [
+        "H266/48000",
+        "H266/90000/2",
+        "H266/90000\r\na=fmtp:96 sprop-max-don-diff=1;sprop-depack-buf-bytes=512",
+        "H266/90000\r\na=fmtp:96 sprop-ols-id=1",
+        "H266/90000\r\na=fmtp:96 level-id=67",
+        "H266/90000\r\na=ssrc:7 fmtp:96 sprop-sps=PRIVATE_SET;sprop-pps=PRIVATE_PPS",
+        "AV2/90000",
+    ] {
+        let mut client = spawn_rtsp_session(center.clone());
+        let sdp = format!(
+            "v=0\r\no=- 1 1 IN IP4 127.0.0.1\r\ns=live\r\nt=0 0\r\n\
+             m=video 0 RTP/AVP 96\r\na=rtpmap:96 {description}\r\na=control:streamid=0\r\n"
+        );
+        let announce = control(RtspMethod::Announce, "source")
+            .body(rtsp_formats::header::ContentType::Sdp, sdp)
+            .build()
+            .unwrap();
+        assert_eq!(
+            send_and_recv_response(&mut client, announce).await.status(),
+            RtspStatus::OK
+        );
+        let setup = control(RtspMethod::Setup, "source/streamid=0")
+            .header(RtspHeader::Transport, RECORD_TRANSPORT)
+            .unwrap()
+            .build()
+            .unwrap();
+        let response = send_and_recv_response(&mut client, setup).await;
+        assert_eq!(
+            response.status(),
+            RtspStatus::UnsupportedMediaType,
+            "{description}"
+        );
+        assert!(response.headers().get_unique(RtspHeader::Session).is_none());
+        assert!(matches!(
+            center.describe(&test_id()).await,
+            Err(StreamCenterError::StreamNotFound(_))
+        ));
     }
 }
 
@@ -1147,7 +1191,7 @@ async fn describe_bounds_cold_lookahead_and_shares_one_fin_deadline() {
     impl SourceProvider for Stalled {
         fn retain(
             &self,
-            _: &stream_center::events::PublicationKey,
+            _: &stream_types::PublicationKey,
         ) -> stream_center::errors::StreamCenterResult<Option<server_utils::playback::SourceLease>>
         {
             panic!("initial playback must acquire by authorized stream")
@@ -1255,6 +1299,15 @@ async fn describe_preserves_pipelined_control_in_request_order() {
 
 #[tokio::test(start_paused = true)]
 async fn describe_holds_one_source_through_play_and_cannot_renew_its_grant() {
+    assert_playback_source_lifetime(false).await;
+}
+
+#[tokio::test]
+async fn multicast_play_retains_the_describe_source_until_teardown() {
+    assert_playback_source_lifetime(true).await;
+}
+
+async fn assert_playback_source_lifetime(multicast: bool) {
     use server_utils::{
         auth::{AuthFuture, AuthRequest, Authenticator, Identity, RequireIdentity},
         playback::{Playback, SourceLease, SourceProvider, SourceReply},
@@ -1274,11 +1327,11 @@ async fn describe_holds_one_source_through_play_and_cannot_renew_its_grant() {
             Box::pin(async { Ok(id) })
         }
     }
-    struct Source(stream_center::events::PublicationKey, Arc<Semaphore>);
+    struct Source(stream_types::PublicationKey, Arc<Semaphore>);
     impl SourceProvider for Source {
         fn retain(
             &self,
-            _: &stream_center::events::PublicationKey,
+            _: &stream_types::PublicationKey,
         ) -> stream_center::errors::StreamCenterResult<Option<server_utils::playback::SourceLease>>
         {
             panic!("initial playback must acquire by authorized stream")
@@ -1318,15 +1371,39 @@ async fn describe_holds_one_source_through_play_and_cannot_renew_its_grant() {
     );
     session.cleanup_stream_role().await.unwrap();
     assert_eq!(slot.available_permits(), 1);
-    start_player(&mut session, PLAY_TRANSPORT).await;
+    let stop = tokio_util::sync::CancellationToken::new();
+    let registry = if multicast {
+        let cfg = crate::multicast::RtspMulticastConfig::try_new(
+            "239.255.92.1".parse().unwrap(),
+            1.try_into().unwrap(),
+            26400,
+            1,
+            std::net::Ipv4Addr::LOCALHOST,
+            true,
+        )
+        .unwrap();
+        let registry = crate::multicast::MulticastRegistry::new(cfg, center.clone(), stop.clone());
+        session = session.with_multicast(registry.clone());
+        start_player(&mut session, "RTP/AVP;multicast").await;
+        Some(registry)
+    } else {
+        start_player(&mut session, PLAY_TRANSPORT).await;
+        None
+    };
     assert_eq!(session.expires_at, Some(deadline));
     assert_eq!(slot.available_permits(), 0);
-    assert_eq!(
-        center.describe(&test_id()).await.unwrap().subscriber_count,
-        1
-    );
+    if !multicast {
+        assert_eq!(
+            center.describe(&test_id()).await.unwrap().subscriber_count,
+            1
+        );
+    }
     session.cleanup_stream_role().await.unwrap();
     assert_eq!(slot.available_permits(), 1);
+    stop.cancel();
+    if let Some(registry) = registry {
+        registry.drain().await;
+    }
     publisher.close().await.unwrap();
 }
 
@@ -1642,7 +1719,7 @@ async fn shutdown_during_role_cleanup_keeps_the_session_failure_and_waits_for_re
         .with_max_level(tracing::Level::WARN)
         .with_writer(logs.writer())
         .finish();
-    let _guard = tracing::subscriber::set_default(subscriber);
+    let _guard = yams_diagnostics::testing::set_default!(subscriber);
     let stop = CancellationToken::new();
     let mut serving = Box::pin(crate::server::serve_session(session, stop.clone()));
     tokio::task::yield_now().await;
