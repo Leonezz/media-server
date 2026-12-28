@@ -384,3 +384,7 @@ fn only_identified_jfif_app0_owns_a_thumbnail() {
     };
     assert_eq!(payload.range, 6..23);
 }
+
+#[cfg(feature = "decode")]
+#[path = "images/decode.rs"]
+mod decode;
