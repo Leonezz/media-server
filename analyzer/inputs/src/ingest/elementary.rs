@@ -140,6 +140,9 @@ pub struct AssemblyIndex {
     declared_vvc_slots: imbl::HashMap<SubUnitId, VvcSlots>,
     // Only restart points with earlier parameter origins need an entry.
     vvc_restarts: imbl::HashMap<FrameId, VvcSlots>,
+    // The active VPS source already belongs to the first PU's parameter
+    // snapshot. Share the bounded header census across its CVS starts.
+    vvc_layered: imbl::HashMap<FrameId, Arc<codec_vvc::access::VvcLayerSurvey>>,
 }
 
 /// One track owns the display scheduler and the reference slots for each
@@ -334,6 +337,24 @@ impl AssemblyIndex {
                 VvcRestartParameter::Unit(id) => (id.0 as usize) < first,
                 VvcRestartParameter::Declared { .. } => true,
             })
+    }
+
+    /// The leading PU of a replayable layered CVSS. Read its own physical
+    /// VPS and reuse the original §C.6 survey, even after a VPS ID is reused.
+    pub fn vvc_layered_restart(
+        &self,
+        start: FrameId,
+    ) -> Option<(SubUnitId, codec_vvc::access::VvcLayerSurvey)> {
+        let survey = self.vvc_layered.get(&start)?;
+        let FrameSyntax::Vvc {
+            parameters: Some(sets),
+            ..
+        } = &self.for_record(start).next()?.syntax
+        else {
+            return None;
+        };
+        // The selected VPS is always present and first for a layered OLS.
+        Some((*sets.first()?, **survey))
     }
 
     /// Every frame in the AU/TU containing this physical NAL or OBU.
@@ -561,13 +582,14 @@ impl AssemblyIndex {
     }
 
     /// Publish only after attaching every projected PU and its physical
-    /// parameter origins. Multi-layer reconstruction is not available.
+    /// parameter origins. A hidden reference can be a replay anchor without
+    /// itself being eligible for display.
     pub(crate) fn bind_vvc_layered_output(
         &mut self,
         tracker: &mut VvcLayeredReferenceTracker,
         frames: Range<usize>,
         au: &codec_vvc::access::VvcLayeredAccessUnit<SubUnitId>,
-    ) {
+    ) -> Option<codec_vvc::decode::DecodeError> {
         let ids = self
             .frames
             .range(frames.clone())
@@ -576,12 +598,14 @@ impl AssemblyIndex {
                 unit: SubUnitId(frame.coded.start as u32),
             })
             .collect::<Vec<_>>();
-        let Some(batches) = tracker.observe(&mut self.vvc_references, au, &ids) else {
-            return;
-        };
-        for (index, result) in frames.zip(batches) {
+        let observation = tracker.observe(&mut self.vvc_references, au, &ids)?;
+        for (index, result) in frames.zip(observation.batches) {
+            self.frames[index].reconstruction_supported =
+                self.vvc_references.replay_start(result.id.frame).is_some()
+                    && result.batch.output != VvcPictureOutput::Hidden;
             self.apply_vvc_output(index, result.batch);
         }
+        observation.decode_error
     }
 
     fn apply_vvc_output(

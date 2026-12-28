@@ -9,6 +9,7 @@ use crate::{
     access::{VvcDpbParameters, config::same_vps_content, splitter::PhysicalPu},
 };
 use std::borrow::Cow;
+use wire_codec::{ByteReader, WireInspect};
 
 #[derive(Clone, Debug)]
 pub enum VvcOlsSelection {
@@ -87,6 +88,28 @@ pub struct VvcOlsPlan {
 }
 
 impl VvcOlsPlan {
+    /// Rebind an already selected multi-layer OLS to the exact VPS used
+    /// at its CVSS, using the recording's original VCL header survey. This
+    /// is a replay of §8.1.1, not a new external sublayer request (§C.6).
+    pub fn restore(
+        vps: &VvcNalUnit,
+        target: VvcOperatingPoint,
+        survey: VvcLayerSurvey,
+    ) -> VvcCodecResult<Self> {
+        if !matches!(vps.syntax(), crate::VvcSyntax::Vps(_)) {
+            return Err(VvcCodecError::picture("missing selected OLS VPS"));
+        }
+        super::check_budget(vps.encoded_len())?;
+        let video =
+            VvcVideoParameters::decode_wire(&mut ByteReader::from_bytes(vps.payload().clone()))?;
+        let index = target.ols_index();
+        video.operating_point(Some(index), Some(target.highest_tid()))?;
+        if !video.output_layer_sets[usize::from(index)].is_multilayer() {
+            return Err(VvcCodecError::picture("expected a multi-layer OLS"));
+        }
+        Self::explicit(vps, target, &video, survey, false)
+    }
+
     pub(super) fn explicit(
         vps: &VvcNalUnit,
         target: VvcOperatingPoint,

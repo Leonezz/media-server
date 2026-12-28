@@ -34,6 +34,34 @@ fn targets(s: &AnalysisSession) -> Vec<u32> {
 }
 
 #[test]
+fn a_layered_restart_requires_its_vps_operating_point_and_original_layer_survey() {
+    use codec_vvc::access::{VvcLayerSurvey, VvcOlsPlan, VvcOperatingPoint};
+
+    let s = raw(GROUPED.to_vec());
+    let index = assemblies(&s).unwrap();
+    let first = &index.frames()[0];
+    let (source, survey) = index.vvc_layered_restart(first.record).unwrap();
+    assert_eq!(source, SubUnitId(2));
+    assert!(
+        index
+            .vvc_layered_restart(index.frames()[1].record)
+            .is_none()
+    );
+    let stream = VvcAnnexB::decode_exact(Bytes::from_static(GROUPED)).unwrap();
+    let vps = &stream.units()[source.0 as usize].nal;
+    let sps = &stream.units()[3].nal;
+    let target = VvcOperatingPoint::try_new(1, 0).unwrap();
+    let restored = VvcOlsPlan::restore(vps, target, survey).unwrap();
+    assert_eq!(restored.operating_point(), target);
+    assert!(VvcOlsPlan::restore(sps, target, survey).is_err());
+    assert!(VvcOlsPlan::restore(vps, target, VvcLayerSurvey::default()).is_err());
+    for (ols, htid) in [(0, 0), (2, 0), (1, 1)] {
+        let invalid = VvcOperatingPoint::try_new(ols, htid).unwrap();
+        assert!(VvcOlsPlan::restore(vps, invalid, survey).is_err());
+    }
+}
+
+#[test]
 fn htid_switch_releases_prior_outputs_before_the_new_cvss() {
     let first = spatial_first_au();
     let bytes = [SPATIAL, &first].concat();
@@ -316,7 +344,7 @@ fn key(frame: &FrameAssembly) -> (u8, i32) {
 }
 
 #[test]
-fn layered_outputs_have_distinct_records_and_no_synthetic_clock_or_replay_start() {
+fn layered_outputs_have_distinct_records_no_synthetic_clock_and_one_verified_anchor() {
     for (data, count, expected) in [
         (
             GROUPED,
@@ -344,6 +372,7 @@ fn layered_outputs_have_distinct_records_and_no_synthetic_clock_or_replay_start(
                 let action = graph.action(picture.producer).unwrap();
                 assert_eq!(action.record, frame.record);
                 assert_eq!(picture.layer.unwrap().spatial, layer);
+                assert_eq!(picture.layer.unwrap().extended, None);
                 let refs = session.picture_references(frame.record).unwrap();
                 assert_eq!(refs.poc, i64::from(poc));
                 assert_eq!(
@@ -363,19 +392,29 @@ fn layered_outputs_have_distinct_records_and_no_synthetic_clock_or_replay_start(
                             .after
                     );
                 }
-                assert!(matches!(
-                    refs.details,
-                    PictureDetails::ReferenceSet {
-                        decode_start: None,
-                        ..
-                    }
-                ));
-                assert!(!frame.reconstruction_supported);
-                assert!(!record_preview_compatible(
-                    &session,
-                    session.frame(frame.record).unwrap()
-                ));
-                assert_ne!(graph.restart(frame.record), Restart::Candidate);
+                let start = (data != SPATIAL).then_some(frames[0].record);
+                let PictureDetails::ReferenceSet { decode_start, .. } = refs.details else {
+                    panic!()
+                };
+                assert_eq!(decode_start, start);
+                assert_eq!(session.nearest_restart_before(frame.record), start);
+                let visible = start.is_some() && expected.contains(&(layer, poc));
+                assert_eq!(frame.reconstruction_supported, visible);
+                assert_eq!(
+                    record_preview_compatible(&session, session.frame(frame.record).unwrap()),
+                    visible
+                );
+                assert_eq!(
+                    graph.restart(frame.record) == Restart::Candidate,
+                    start == Some(frame.record)
+                );
+                let restart = assemblies(&session)
+                    .unwrap()
+                    .vvc_layered_restart(frame.record);
+                assert_eq!(
+                    restart.map(|(id, _)| id),
+                    (start == Some(frame.record)).then_some(SubUnitId(2))
+                );
                 if !expected.contains(&(layer, poc)) {
                     assert_eq!(picture.output, PictureOutput::Hidden);
                     assert!(graph.first_display_for_picture(picture.id).is_none());

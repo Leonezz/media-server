@@ -42,6 +42,9 @@ mod vvc_fixture;
 #[path = "../../../codec/vvc/tests/support/refresh.rs"]
 mod refresh;
 
+#[path = "vvc_replay/layered.rs"]
+mod layered;
+
 use vvc_fixture::{BASE, FIRST_END, SECOND_END, VTM, transport};
 
 fn open(name: &str, data: Vec<u8>) -> AnalysisSession {

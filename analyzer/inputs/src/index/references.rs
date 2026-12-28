@@ -405,12 +405,20 @@ impl VvcReferenceTracker {
 }
 
 /// Tracks one projected multi-layer OLS across complete, consecutive AUs.
-/// The reconstruction backend accepts only single-layer access units.
+/// All PUs share the first physical VCL of their replayable CVSS as an
+/// anchor, including a hidden lower layer needed by later PUs.
 #[derive(Debug, Clone, Default)]
 pub(crate) struct VvcLayeredReferenceTracker {
     order: VvcLayeredOutputOrder<VvcPictureId>,
+    support: codec_vvc::decode::LayeredDecodeSupport,
+    decode_start: Option<FrameId>,
     position: Option<VvcAssemblyPosition>,
     previous: Arc<[DpbEntry]>,
+}
+
+pub(crate) struct VvcLayeredObservation {
+    pub batches: Vec<VvcPictureOutputBatch<VvcPictureId>>,
+    pub decode_error: Option<codec_vvc::decode::DecodeError>,
 }
 
 impl VvcLayeredReferenceTracker {
@@ -430,7 +438,7 @@ impl VvcLayeredReferenceTracker {
         index: &mut VvcReferenceIndex,
         au: &VvcLayeredAccessUnit<SubUnitId>,
         ids: &[VvcPictureId],
-    ) -> Option<Vec<VvcPictureOutputBatch<VvcPictureId>>> {
+    ) -> Option<VvcLayeredObservation> {
         if self.position.as_ref().is_some_and(|p| !au.follows(p)) {
             *self = Self::default();
         }
@@ -457,6 +465,14 @@ impl VvcLayeredReferenceTracker {
             }
         };
         self.position = Some(au.position());
+        // The caller has already bound every active set to its physical
+        // origin. Preflight the entire AU before publishing its first PU.
+        let decode_error = self.support.advance(au, &batches).err();
+        if decode_error.is_some() {
+            self.decode_start = None;
+        } else if au.starts_cvs() {
+            self.decode_start = Some(ids[0].frame);
+        }
         for (i, (pu, result)) in au.pictures().zip(&batches).enumerate() {
             // A CLVSS of just one layer retains the remaining layers' DPB.
             // Only the first PU of the CVSS resets the complete OLS.
@@ -476,11 +492,14 @@ impl VvcLayeredReferenceTracker {
                 },
                 &result.batch,
                 dpb,
-                None,
+                self.decode_start,
                 |i| pu.units()[i].1,
             );
         }
-        Some(batches)
+        Some(VvcLayeredObservation {
+            batches,
+            decode_error,
+        })
     }
 }
 

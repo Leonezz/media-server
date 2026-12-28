@@ -1,0 +1,208 @@
+//! A layered AU is one reconstruction transaction even though Annex B
+//! indexes each PU on a distinct physical record. Consume pending results
+//! in that order, never by POC alone.
+use std::collections::VecDeque;
+
+use super::{FrameId, FrameSyntax, Record, SubUnitId, VideoIssue, VvcNalUnit, vvc, vvc_blocks};
+use codec_h26x::VideoSignal;
+use codec_vvc::access::{
+    VvcLayerSurvey, VvcLayeredAccessUnit, VvcLayeredAccessUnitAssembler, VvcOlsPlan,
+};
+
+struct Binding {
+    record: FrameId,
+    first: SubUnitId,
+    signal: Option<VideoSignal>,
+}
+
+pub(super) struct Layered {
+    anchor: FrameId,
+    vps: SubUnitId,
+    survey: VvcLayerSurvey,
+    reader: Option<VvcLayeredAccessUnitAssembler<SubUnitId>>,
+    decoder: vvc::LayeredDecoder,
+    pending: VecDeque<(Binding, Option<vvc::Picture>)>,
+}
+
+impl Layered {
+    pub(super) fn new(anchor: FrameId, vps: SubUnitId, survey: VvcLayerSurvey) -> Self {
+        Self {
+            anchor,
+            vps,
+            survey,
+            reader: None,
+            decoder: vvc::LayeredDecoder::with_block_maps(vvc_blocks::MAX_BYTES),
+            pending: VecDeque::new(),
+        }
+    }
+
+    fn assemble(
+        &mut self,
+        input: &Record<'_>,
+        stop: &mut dyn FnMut() -> bool,
+    ) -> Result<VvcLayeredAccessUnit<SubUnitId>, VideoIssue> {
+        let frame = input.assembly;
+        let FrameSyntax::Vvc {
+            operating_point, ..
+        } = frame.syntax
+        else {
+            return Err("Expected a layered VVC access unit".into());
+        };
+        // Only a cold start has to look up the selected VPS before the AUD
+        // can be passed to the projected assembler. Read each NAL once.
+        let mut initial = Vec::new();
+        let cold = self.reader.is_none();
+        if cold {
+            let sets = input.vvc_restart_sets(stop)?;
+            input.vvc_group(stop, |id, nal| {
+                initial.push((id, nal));
+                Ok(())
+            })?;
+            let vps = if (self.vps.0 as usize) < frame.group.start {
+                sets.iter()
+                    .find(|(id, _)| *id == Some(self.vps))
+                    .map(|(_, n)| n)
+            } else {
+                initial
+                    .iter()
+                    .take_while(|(_, n)| !n.header().nal_unit_type.is_vcl())
+                    .find(|(id, _)| *id == self.vps)
+                    .map(|(_, n)| n)
+            }
+            .ok_or("Missing selected VVC VPS at the replay anchor")?;
+            let plan = VvcOlsPlan::restore(vps, operating_point, self.survey)
+                .map_err(vvc::DecodeError::from)?;
+            self.reader = Some(
+                VvcLayeredAccessUnitAssembler::try_with_parameter_sets(
+                    plan,
+                    sets.iter().map(|(_, n)| n),
+                )
+                .map_err(vvc::DecodeError::from)?,
+            );
+        }
+        let reader = self.reader.as_mut().expect("restored OLS");
+        let mut complete = None;
+        let mut feed = |id: SubUnitId, nal: VvcNalUnit| -> Result<(), VideoIssue> {
+            if complete.is_some() {
+                return Err("Unexpected VVC NAL after a committed layered AU".into());
+            }
+            // EOB commits the final group on push. Without EOB the actual
+            // indexed boundary below commits it while preserving the CVS.
+            complete = reader.push(nal, id).map_err(vvc::DecodeError::from)?;
+            Ok(())
+        };
+        if cold {
+            for (id, nal) in initial {
+                if stop() {
+                    return Err(VideoIssue::Cancelled);
+                }
+                feed(id, nal)?;
+            }
+        } else {
+            input.vvc_group(stop, feed)?;
+        }
+        let au = match complete {
+            Some(au) => au,
+            None => reader
+                .finish_access_unit()
+                .map_err(vvc::DecodeError::from)?
+                .ok_or("Incomplete layered VVC access unit")?,
+        };
+        if au.operating_point() != operating_point || au.starts_cvs() != cold {
+            return Err("Replayed VVC operating point or CVS changed".into());
+        }
+        Ok(au)
+    }
+
+    // Verify every PU against the immutable index before reconstructing
+    // any of them. POC is unique only within a layer.
+    fn bind(
+        &self,
+        input: &Record<'_>,
+        au: &VvcLayeredAccessUnit<SubUnitId>,
+        stop: &mut dyn FnMut() -> bool,
+    ) -> Result<Vec<Binding>, VideoIssue> {
+        let first = SubUnitId(input.assembly.coded.start as u32);
+        let mut frames = input.index.for_unit(first);
+        let mut group = Vec::with_capacity(au.pictures().len());
+        for pu in au.pictures() {
+            if stop() {
+                return Err(VideoIssue::Cancelled);
+            }
+            let frame = frames.next().ok_or("Missing indexed VVC picture unit")?;
+            if frame.group != input.assembly.group
+                || !frame.matches_vvc_picture_unit(
+                    &input.session.sub_units,
+                    &pu,
+                    au.operating_point(),
+                )
+                || input
+                    .session
+                    .frame(frame.record)
+                    .is_none_or(|r| r.is_corrupted || r.is_error_propagated)
+                || input
+                    .session
+                    .reference_lists(frame.record)
+                    .and_then(|l| l.replay_start(input.session, frame.record))
+                    != Some(self.anchor)
+            {
+                return Err("VVC replay disagrees with the indexed picture unit".into());
+            }
+            group.push(Binding {
+                record: frame.record,
+                first: SubUnitId(frame.coded.start as u32),
+                signal: pu.config().sequence().vui.as_ref().and_then(|v| v.signal()),
+            });
+        }
+        if frames.next().is_some()
+            || group
+                .first()
+                .is_none_or(|b| b.record != input.assembly.record)
+        {
+            return Err("VVC replay did not start on the first picture unit".into());
+        }
+        Ok(group)
+    }
+
+    pub(super) fn push(
+        &mut self,
+        input: &Record<'_>,
+        anchor: FrameId,
+        target: FrameId,
+        verify: bool,
+        stop: &mut dyn FnMut() -> bool,
+    ) -> Result<(Option<vvc::Picture>, Option<VideoSignal>), VideoIssue> {
+        if anchor != self.anchor {
+            return Err("VVC layer replay crossed its indexed CVSS".into());
+        }
+        let first = SubUnitId(input.assembly.coded.start as u32);
+        if self.pending.is_empty() {
+            let au = self.assemble(input, stop)?;
+            let group = self.bind(input, &au, stop)?;
+            // Preserve evidence for a subsequent seek into this same
+            // AU even when its first PU was requested as a thumbnail.
+            let observe = group
+                .iter()
+                .enumerate()
+                .any(|(i, b)| b.record == target && (verify || i + 1 < group.len()));
+            let pictures = if observe {
+                self.decoder.decode(&au)?
+            } else {
+                self.decoder.decode_without_block_maps(&au)?
+            };
+            if stop() {
+                return Err(VideoIssue::Cancelled);
+            }
+            if pictures.len() != group.len() {
+                return Err("Incomplete layered VVC reconstruction".into());
+            }
+            self.pending.extend(group.into_iter().zip(pictures));
+        }
+        let (binding, picture) = self
+            .pending
+            .pop_front()
+            .filter(|(b, _)| b.record == input.assembly.record && b.first == first)
+            .ok_or("Missing pending VVC picture unit")?;
+        Ok((picture, binding.signal))
+    }
+}

@@ -3,6 +3,7 @@
 //! record would use the wrong picture for a reordered stream.
 
 mod vvc_blocks;
+mod vvc_layered;
 
 use analyzer_core::{AnalysisSession, FrameId, FrameKind, MediaFrame, SubUnitId};
 use analyzer_inputs::ingest::elementary::{AssemblyIndex, FrameAssembly, FrameSyntax, assemblies};
@@ -225,12 +226,20 @@ fn supports_thumbnail(s: &AnalysisSession, id: FrameId) -> bool {
     })
 }
 
-struct Vvc {
+#[derive(Default)]
+enum Vvc {
+    #[default]
+    Cold,
+    Independent(Box<Independent>),
+    Layered(Box<vvc_layered::Layered>),
+}
+
+struct Independent {
     assembler: Option<(FrameId, VvcAccessUnitAssembler)>,
     decoder: vvc::Decoder,
 }
 
-impl Default for Vvc {
+impl Default for Independent {
     fn default() -> Self {
         Self {
             assembler: None,
@@ -336,16 +345,85 @@ fn av2_hash<'a>(
     Ok(())
 }
 
-impl Vvc {
+impl Record<'_> {
+    fn vvc_restart_sets(
+        &self,
+        stop: &mut dyn FnMut() -> bool,
+    ) -> Result<Vec<(Option<SubUnitId>, VvcNalUnit)>, VideoIssue> {
+        use analyzer_inputs::ingest::elementary::VvcRestartParameter;
+        let mut sets = Vec::new();
+        let mut remaining = codec_vvc::VvcConfig::MAX_PARAMETER_BYTES;
+        for parameter in self.index.vvc_restart_parameters(self.assembly) {
+            if stop() {
+                return Err(VideoIssue::Cancelled);
+            }
+            sets.push(match parameter {
+                VvcRestartParameter::Unit(id) => {
+                    let bytes = self.bytes(id, &mut remaining)?;
+                    (
+                        Some(id),
+                        VvcNalUnit::decode_exact(bytes).map_err(vvc::DecodeError::from)?,
+                    )
+                }
+                VvcRestartParameter::Declared { nal, .. } => {
+                    remaining = remaining
+                        .checked_sub(nal.encoded_len())
+                        .ok_or("VVC restart parameter sets exceed byte limit")?;
+                    (None, nal.clone())
+                }
+            });
+        }
+        Ok(sets)
+    }
+
+    fn vvc_group(
+        &self,
+        stop: &mut dyn FnMut() -> bool,
+        mut push: impl FnMut(SubUnitId, VvcNalUnit) -> Result<(), VideoIssue>,
+    ) -> Result<(), VideoIssue> {
+        use analyzer_inputs::ingest::{elementary::VvcProjection, mpegts::vvc_source};
+        let frame = self.assembly;
+        let mut remaining = VvcAccessUnitAssembler::<()>::MAX_UNIT_BYTES;
+        let transport = vvc_source(self.session, frame.record);
+        for (index, i) in frame.group.clone().enumerate() {
+            if stop() {
+                return Err(VideoIssue::Cancelled);
+            }
+            // MPEG-TS can repeat an AUD and its parameter sets. Keep those
+            // bytes inspectable, but replay exactly the demuxer's logical AU.
+            if let Some(ts) = transport
+                && ts
+                    .nals
+                    .get(index)
+                    .ok_or("Missing VVC NAL source")?
+                    .unit_index
+                    .is_none()
+            {
+                continue;
+            }
+            let id = SubUnitId(i as u32);
+            let projection = self.index.vvc_projection(id);
+            if projection == VvcProjection::Excluded {
+                continue;
+            }
+            let bytes = self.bytes(id, &mut remaining)?;
+            let mut nal = VvcNalUnit::decode_exact(bytes).map_err(vvc::DecodeError::from)?;
+            if let VvcProjection::Rewritten(rewrite) = projection {
+                nal = rewrite.apply(&nal).map_err(vvc::DecodeError::from)?;
+            }
+            push(id, nal)?;
+        }
+        Ok(())
+    }
+}
+
+impl Independent {
     fn assemble(
         &mut self,
         record: &Record<'_>,
         stop: &mut dyn FnMut() -> bool,
     ) -> Result<VvcAccessUnit, VideoIssue> {
-        use analyzer_inputs::ingest::{
-            elementary::{VvcProjection, VvcRestartParameter},
-            mpegts::vvc_source,
-        };
+        use analyzer_inputs::ingest::elementary::VvcRestartParameter;
 
         let frame = record.assembly;
         let FrameSyntax::Vvc {
@@ -378,59 +456,14 @@ impl Vvc {
         } else {
             // Restore earlier slots, including those an IDR does not itself
             // activate. These parameters do not precede the AUD on the wire.
-            let mut sets = Vec::new();
-            let mut remaining = codec_vvc::VvcConfig::MAX_PARAMETER_BYTES;
-            for parameter in record.index.vvc_restart_parameters(frame) {
-                if stop() {
-                    return Err(VideoIssue::Cancelled);
-                }
-                sets.push(match parameter {
-                    VvcRestartParameter::Unit(id) => {
-                        let bytes = record.bytes(id, &mut remaining)?;
-                        VvcNalUnit::decode_exact(bytes).map_err(vvc::DecodeError::from)?
-                    }
-                    VvcRestartParameter::Declared { nal, .. } => {
-                        remaining = remaining
-                            .checked_sub(nal.encoded_len())
-                            .ok_or("VVC restart parameter sets exceed byte limit")?;
-                        nal.clone()
-                    }
-                });
-            }
-            VvcAccessUnitAssembler::try_with_parameter_sets(&sets)
+            let sets = record.vvc_restart_sets(stop)?;
+            VvcAccessUnitAssembler::try_with_parameter_sets(sets.iter().map(|(_, nal)| nal))
                 .map_err(vvc::DecodeError::from)?
         };
         // A seek can start after the original OPI. Use each AU's actual
         // selection so a later CVS may supersede the initial choice.
         let mut parser = parser.with_operating_point(operating_point);
-        let mut remaining = VvcAccessUnitAssembler::<()>::MAX_UNIT_BYTES;
-        let transport = vvc_source(record.session, frame.record);
-        for (index, i) in frame.group.clone().enumerate() {
-            if stop() {
-                return Err(VideoIssue::Cancelled);
-            }
-            // MPEG-TS can repeat an AUD and its parameter sets. Keep those
-            // bytes inspectable, but replay exactly the demuxer's logical AU.
-            if let Some(ts) = transport
-                && ts
-                    .nals
-                    .get(index)
-                    .ok_or("Missing VVC NAL source")?
-                    .unit_index
-                    .is_none()
-            {
-                continue;
-            }
-            let id = SubUnitId(i as u32);
-            let projection = record.index.vvc_projection(id);
-            if projection == VvcProjection::Excluded {
-                continue;
-            }
-            let bytes = record.bytes(id, &mut remaining)?;
-            let mut nal = VvcNalUnit::decode_exact(bytes).map_err(vvc::DecodeError::from)?;
-            if let VvcProjection::Rewritten(rewrite) = projection {
-                nal = rewrite.apply(&nal).map_err(vvc::DecodeError::from)?;
-            }
+        record.vvc_group(stop, |_, nal| {
             if parser
                 .push(nal, ())
                 .map_err(vvc::DecodeError::from)?
@@ -438,7 +471,8 @@ impl Vvc {
             {
                 return Err("Multiple pictures in one indexed VVC access unit".into());
             }
-        }
+            Ok(())
+        })?;
         let unit = parser
             .finish_access_unit()
             .map_err(vvc::DecodeError::from)?
@@ -449,11 +483,14 @@ impl Vvc {
         self.assembler = Some((frame.record, parser));
         Ok(unit)
     }
+}
 
+impl Vvc {
     fn push(
         &mut self,
         input: Record<'_>,
         chosen: bool,
+        target: FrameId,
         verify: bool,
         stop: &mut dyn FnMut() -> bool,
     ) -> Result<Option<Image>, VideoIssue> {
@@ -478,16 +515,31 @@ impl Vvc {
         let start = lists
             .replay_start(input.session, id)
             .ok_or("No verified VVC restart point")?;
-        if self.assembler.is_none() && start != id {
-            return Err("Incomplete VVC replay history".into());
+        if matches!(self, Self::Cold) {
+            if start != id {
+                return Err("Incomplete VVC replay history".into());
+            }
+            *self = if let Some((vps, survey)) = input.index.vvc_layered_restart(start) {
+                Self::Layered(Box::new(vvc_layered::Layered::new(start, vps, survey)))
+            } else {
+                Self::Independent(Box::default())
+            };
         }
-        let au = self.assemble(&input, stop)?;
-        // Select the observation-capable backend at refresh, retaining a
-        // map only for the inspected picture. Thumbnails need pixels alone.
-        let picture = if chosen && verify {
-            self.decoder.decode(&au)?
-        } else {
-            self.decoder.decode_without_block_map(&au)?
+        let (picture, signal) = match self {
+            Self::Cold => unreachable!("selected a VVC replay mode"),
+            Self::Layered(replay) => replay.push(&input, start, target, verify, stop)?,
+            Self::Independent(replay) => {
+                let au = replay.assemble(&input, stop)?;
+                // Select the observation-capable backend at refresh, retaining a
+                // map only for the inspected picture. Thumbnails need pixels alone.
+                let picture = if chosen && verify {
+                    replay.decoder.decode(&au)?
+                } else {
+                    replay.decoder.decode_without_block_map(&au)?
+                };
+                let signal = au.config().sequence().vui.as_ref().and_then(|v| v.signal());
+                (picture, signal)
+            }
         };
         if lists.picture(id).is_some_and(|p| p.skipped_rasl()) {
             if picture.is_some() || chosen {
@@ -515,7 +567,6 @@ impl Vvc {
             |c| pic.rows(c as usize),
             &mut *stop,
         )?;
-        let signal = au.config().sequence().vui.as_ref().and_then(|v| v.signal());
         Ok(Some(Image {
             planes,
             blocks: verify.then(|| vvc_blocks::capture(input.session, id, &pic)),
@@ -834,9 +885,10 @@ impl PictureDecoder for VvcDecoder {
         cancelled: impl FnMut() -> bool,
         blocked: &mut Option<FrameId>,
     ) -> Result<DecodedVideoFrame, FrameError> {
+        let selection = Selection::new(s, frame, purpose)?;
         replay(
             s,
-            Selection::new(s, frame, purpose)?,
+            selection,
             &mut self.0,
             cancelled,
             blocked,
@@ -844,6 +896,7 @@ impl PictureDecoder for VvcDecoder {
                 decoder.push(
                     input,
                     chosen.is_some(),
+                    selection.target.record,
                     !matches!(purpose, DecodePurpose::Thumbnail),
                     stop,
                 )

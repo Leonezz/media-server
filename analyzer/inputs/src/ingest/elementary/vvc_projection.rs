@@ -15,6 +15,7 @@ use codec_vvc::{
         VvcLayeredAccessUnitAssembler, VvcNalRewrite, VvcOlsSelection, VvcPhysicalAccessUnit,
     },
 };
+use std::sync::Arc;
 use wire_codec::WireDecode;
 use yams_diagnostics::ResultExt;
 
@@ -285,7 +286,8 @@ impl<'a> Projection<'a> {
             );
             origins.positions.insert(key.clone(), VvcOrigin::Unit(id));
         }
-        Selected::new(plan, origins, &nals).diagnose(crate::AnalyzerError::RecordingSample)
+        Selected::new(plan, origins, &nals, self.survey)
+            .diagnose(crate::AnalyzerError::RecordingSample)
     }
 
     fn close_selected(&mut self, draft: &mut IngestDraft) {
@@ -321,6 +323,7 @@ enum Reader {
 }
 
 struct Layered {
+    survey: Arc<VvcLayerSurvey>,
     reader: VvcLayeredAccessUnitAssembler<SubUnitId>,
     tracker: VvcLayeredReferenceTracker,
     // At least one retained NAL per range. The splitter bounds this queue
@@ -358,6 +361,7 @@ impl Layered {
         }
         // APS updates after a PU's first VCL may be used by later PUs in
         // this AU. Take each snapshot before processing that PU's suffix.
+        let mut restart = None;
         let mut snapshots = Vec::with_capacity(au.pictures().len());
         for pu in au.pictures() {
             let i = pu
@@ -367,6 +371,9 @@ impl Layered {
                 .ok_or_else(invalid)?;
             let (prefix, rest) = pu.units().split_at(i);
             origins.observe(prefix, |i| prefix[i].1);
+            if au.starts_cvs() && snapshots.is_empty() {
+                restart = Some(origins.positions.clone());
+            }
             snapshots.push(origins.selected(pu.config()).ok_or_else(invalid)?);
             origins.observe(rest, |i| rest[i].1);
         }
@@ -392,22 +399,74 @@ impl Layered {
             }
         }
         origins.position = Some(au.position());
-        index.bind_vvc_layered_output(&mut self.tracker, frames, &au);
-        if au.starts_cvs()
+        let first = index.frames[frames.start].record;
+        let error = index.bind_vvc_layered_output(&mut self.tracker, frames, &au);
+        if let Some(slots) = restart
+            && index.vvc_references.replay_start(first) == Some(first)
+        {
+            index.vvc_layered.insert(first, Arc::clone(&self.survey));
+            if slots
+                .values()
+                .any(|source| matches!(source, VvcOrigin::Unit(id) if (id.0 as usize) < start))
+            {
+                index.vvc_restarts.insert(first, slots);
+            }
+        } else if au.starts_cvs()
             && let Some(caps) = draft.container_configs.video_track.as_deref_mut()
         {
-            // A complete layered CVSS can still lack a pixel backend.
-            // Finalization clears this limit if any independent CVS in
-            // the same recording offers a verified reconstruction start.
+            // Keep syntax, physical origins and reference queries even
+            // when the chosen OLS cannot be reconstructed.
             caps.reason = Some(crate::TrackCapabilityReason::PreviewLimit(
                 analyzer_core::model::PreviewLimit::new(
                     analyzer_core::Key::literal("vvc_multilayer_ols"),
-                    "VVC preview requires an independent single-layer output layer set",
+                    error.map_or_else(
+                        || {
+                            "VVC preview cannot reconstruct this multi-layer output layer set"
+                                .to_owned()
+                        },
+                        |error| error.to_string(),
+                    ),
                 ),
             ));
         }
         dimensions(draft, size);
         Ok(())
+    }
+}
+
+impl FrameAssembly {
+    /// A replayed PU must still belong to the original layer, selection
+    /// and physical PH/VCL range. Equal POCs across layers are expected.
+    pub fn matches_vvc_picture_unit(
+        &self,
+        units: &SnapshotVec<SubUnit>,
+        pu: &codec_vvc::access::VvcPictureUnit<'_, SubUnitId>,
+        target: crate::VvcOperatingPoint,
+    ) -> bool {
+        let FrameSyntax::Vvc {
+            layer,
+            poc_lsb,
+            poc,
+            access,
+            output_flag,
+            operating_point,
+            ..
+        } = self.syntax
+        else {
+            return false;
+        };
+        let nals = pu.units();
+        operating_point == target
+            && layer.spatial == pu.layer_id().get()
+            && layer.temporal == pu.temporal_id()
+            && layer.extended.is_none()
+            && poc == Some(pu.poc())
+            && poc_lsb == pu.picture_header().ph_pic_order_cnt_lsb
+            && output_flag == pu.picture_header().ph_pic_output_flag
+            && access == pu.random_access()
+            && self.display_size == Some((pu.config().width(), pu.config().height()))
+            && AssemblyIndex::vvc_picture_bounds(units, nals, |i| nals[i].1)
+                .is_some_and(|(record, coded)| record == self.record && coded == self.coded)
     }
 }
 
@@ -501,6 +560,7 @@ impl Selected {
         plan: VvcOlsSelection,
         origins: VvcOrigins,
         sets: &[VvcNalUnit],
+        survey: VvcLayerSurvey,
     ) -> VvcCodecResult<Self> {
         let reader = match &plan {
             VvcOlsSelection::Independent(p) => Reader::Independent {
@@ -511,6 +571,7 @@ impl Selected {
                 pending: None,
             },
             VvcOlsSelection::Layered(p) => Reader::Layered(Box::new(Layered {
+                survey: Arc::new(survey),
                 reader: VvcLayeredAccessUnitAssembler::try_with_parameter_sets(p.clone(), sets)?,
                 tracker: VvcLayeredReferenceTracker::default(),
                 pending: Default::default(),
@@ -702,5 +763,23 @@ mod tests {
         assert_eq!(index.attach_vvc_layered(units, 0..13, &au), Some(0..2));
         assert_eq!(index.frames()[0].record, FrameId(6));
         assert_eq!(index.frames()[1].record, FrameId(11));
+
+        let mut tracker = VvcLayeredReferenceTracker::default();
+        assert!(
+            index
+                .bind_vvc_layered_output(&mut tracker, 0..2, &au)
+                .is_none()
+        );
+        let target = au.operating_point();
+        let mut pictures = au.pictures();
+        let lower = pictures.next().unwrap();
+        let upper = pictures.next().unwrap();
+        let frame = &index.frames()[1];
+        assert!(frame.matches_vvc_picture_unit(units, &upper, target));
+        assert!(!frame.matches_vvc_picture_unit(units, &lower, target));
+        let other = crate::VvcOperatingPoint::try_new(0, 0).unwrap();
+        assert!(!frame.matches_vvc_picture_unit(units, &upper, other));
+        units[11].frame_id = FrameId(6);
+        assert!(!frame.matches_vvc_picture_unit(units, &upper, target));
     }
 }

@@ -269,7 +269,7 @@ fn an_implicit_first_vps_does_not_hide_later_cvs_layer_changes() {
         );
         assert_eq!(operating_point.ols_index(), u16::from(i >= 6));
         assert_eq!(layer.spatial, u8::from(i >= 6 && i % 2 == 1));
-        assert_eq!(frame.reconstruction_supported, i < 6);
+        assert_eq!(frame.reconstruction_supported, i < 6 || i % 2 == 1);
     }
     // The middle CVS last supplied ALF APS 7 in layer 0 (NAL 19).
     // Its slot survives the OLS switch. The later LMCS announcements
@@ -293,11 +293,8 @@ fn vtm_grouped_ols_binds_each_picture_to_its_own_vcl_and_active_sets() {
         assert_eq!(index.frames().len(), 6);
         assert_eq!(index.requested_vvc_operating_point(), None);
         let caps = s.track_capabilities(TrackId(0)).unwrap();
-        assert!(caps.indexed && caps.syntax_inspectable && !caps.preview_compatible);
-        assert!(matches!(
-            &caps.reason, Some(TrackCapabilityReason::PreviewLimit(limit))
-                if limit.kind().as_str() == "vvc_multilayer_ols"
-        ));
+        assert!(caps.indexed && caps.syntax_inspectable && caps.preview_compatible);
+        assert!(caps.reason.is_none());
         for (i, picture) in index.frames().iter().enumerate() {
             let layer = i % 2;
             let record = [6, 11, 14, 16, 19, 21][i];
@@ -305,7 +302,10 @@ fn vtm_grouped_ols_binds_each_picture_to_its_own_vcl_and_active_sets() {
             assert_eq!(picture.record, FrameId(record));
             assert_eq!(picture.group, group);
             assert_eq!(picture.coded, record as usize..record as usize + 1);
-            assert!(!picture.reconstruction_supported);
+            assert_eq!(
+                picture.reconstruction_supported,
+                data == GROUPED || layer == 1
+            );
             assert_eq!(index.for_unit(SubUnitId(record)).count(), 2);
             let FrameSyntax::Vvc {
                 operating_point,
@@ -398,6 +398,20 @@ fn vtm_spatial_ols_preserves_sparse_temporal_layer_selection_and_full_au_ranges(
         .unwrap();
     let index = assemblies(&s).unwrap();
     assert_eq!(index.frames().len(), 7);
+    let caps = s.track_capabilities(TrackId(0)).unwrap();
+    assert!(caps.indexed && caps.syntax_inspectable && !caps.preview_compatible);
+    assert!(matches!(
+        &caps.reason, Some(TrackCapabilityReason::PreviewLimit(limit))
+            if limit.kind().as_str() == "vvc_multilayer_ols"
+    ));
+    assert!(
+        caps.reason
+            .as_ref()
+            .unwrap()
+            .summary()
+            .contains("scaled inter-layer references")
+    );
+    assert!(index.frames().iter().all(|f| !f.reconstruction_supported));
     assert_eq!(
         (s.tracks[0].width, s.tracks[0].height),
         (Some(96), Some(96))
