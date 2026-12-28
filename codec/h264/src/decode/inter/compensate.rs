@@ -4,10 +4,10 @@
 use super::{Inter, Invalid, Motion, Pixels, Result, Unit, motion::distance};
 use crate::decode::{
     EffectiveWeight, Input, Plane, Read, Role, Rows, Source, Weighting, probe::Probe,
-    reference::Reference,
+    reference::ResolvedReference,
 };
 
-type Resolved<'a> = [Option<(&'a Reference, Motion)>; 2];
+type Resolved<'a> = [Option<(ResolvedReference<'a>, Motion)>; 2];
 
 impl Inter<'_> {
     fn weights(&self, resolved: Resolved<'_>, extra_bits: u8) -> Result<Weighting> {
@@ -49,13 +49,15 @@ impl Inter<'_> {
         if let [Some((a, x)), Some((b, y))] = resolved
             && self.weighted_bipred_idc == 2
         {
-            let w1 = if a.long_term || b.long_term {
+            let w1 = if a.is_long_term() || b.is_long_term() {
                 32
             } else {
                 distance(
                     self.poc,
-                    a.order(self.refs.target_rows(self.at.rows, 0, x.index)),
-                    b.order(self.refs.target_rows(self.at.rows, 1, y.index)),
+                    a.picture
+                        .order(self.refs.target_rows(self.at.rows, 0, x.index)),
+                    b.picture
+                        .order(self.refs.target_rows(self.at.rows, 1, y.index)),
                 )
                 .map(|s| s.factor >> 2)
                 .filter(|w| (-64..=128).contains(w))
@@ -75,9 +77,10 @@ impl Inter<'_> {
         let mut resolved = [None; 2];
         for (list, m) in unit.motion.into_iter().enumerate() {
             if let Some(m) = m {
-                let reference =
+                let entry =
                     self.store
                         .resolve(self.refs, list, self.refs.slot(self.at.rows, m.index))?;
+                let reference = entry.picture;
                 if reference.geometry.width != pixels.geometry.width
                     || reference.geometry.height != pixels.geometry.height
                     || reference.geometry.bit_depth != pixels.geometry.bit_depth
@@ -91,7 +94,7 @@ impl Inter<'_> {
                 ) {
                     return Err(Invalid("incomplete field reference"));
                 }
-                resolved[list] = Some((reference, m));
+                resolved[list] = Some((entry, m));
             }
         }
         if resolved.iter().all(Option::is_none) {
@@ -125,7 +128,7 @@ impl Inter<'_> {
                         [x << (precision - 2 - grid.x), y << (precision - 2 - grid.y)];
                     let base = displacement.map(|q| q >> precision);
                     let phase = displacement.map(|q| (q as u8) & (denominator - 1));
-                    (reference, motion, base, phase, target)
+                    (reference.picture, motion, base, phase, target)
                 })
             });
             for y in y0..y0 + height {

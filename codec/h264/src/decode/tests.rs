@@ -219,7 +219,8 @@ fn inferred_frames_never_acquire_pixels_or_output_identities() {
     let observed = report.parsed.unwrap();
     assert!(report.tree.diagnostics.is_empty());
     assert_eq!(second.picture.prediction_poc, 4);
-    assert_eq!(second.picture.slices[0].lists[0], [Some(42)]);
+    assert_eq!(second.picture.slices[0].lists[0].len(), 1);
+    assert_eq!(second.picture.slices[0].lists[0][0].unwrap().id, 42);
     assert_eq!(second.pixels, first.pixels);
     assert_eq!(second.pixels, observed.pixels);
     assert_eq!(

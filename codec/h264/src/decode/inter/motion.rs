@@ -197,8 +197,8 @@ impl Inter<'_> {
                 indices = [Some(0); 2];
             } else if indices.contains(&Some(0)) {
                 let pic = self.store.resolve(self.refs, 1, 0)?;
-                if !pic.long_term {
-                    let (col, observed) = self.collocated(part, pic);
+                if !pic.is_long_term() {
+                    let (col, observed) = self.collocated(part, pic.picture);
                     col_zero = col.is_some_and(|entry| {
                         entry.motion.index == 0
                             && entry
@@ -239,13 +239,13 @@ impl Inter<'_> {
             };
         } else {
             let next = self.store.resolve(self.refs, 1, 0)?;
-            let (col, mut observed) = self.collocated(part, next);
+            let (col, mut observed) = self.collocated(part, next.picture);
             let (index, vector) = if let Some(col) = col {
                 let index = self.refs.lists[0]
                     .iter()
                     .enumerate()
                     .position(|(i, id)| {
-                        *id == Some(col.picture)
+                        id.is_some_and(|r| r.id == col.picture)
                             && (self.refs.field().is_none()
                                 || !col.field
                                 || self.refs.target_rows(self.at.rows, 0, i as u8) == col.target)
@@ -277,11 +277,14 @@ impl Inter<'_> {
                 .resolve(self.refs, 0, self.refs.slot(self.at.rows, index))?;
             let mut l0 = vector;
             let mut l1 = [0; 2];
-            if !previous.long_term
+            if !previous.is_long_term()
                 && let Some(scale) = distance(
                     self.poc,
-                    previous.order(self.refs.target_rows(self.at.rows, 0, index)),
-                    next.order(self.refs.target_rows(self.at.rows, 1, 0)),
+                    previous
+                        .picture
+                        .order(self.refs.target_rows(self.at.rows, 0, index)),
+                    next.picture
+                        .order(self.refs.target_rows(self.at.rows, 1, 0)),
                 )
             {
                 observed.scale = Some(scale);
