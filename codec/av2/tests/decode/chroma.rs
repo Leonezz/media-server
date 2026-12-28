@@ -241,17 +241,15 @@ fn admission_checks_only_active_raw_declarations_and_requires_all_planes() {
 }
 
 #[test]
-fn high_chroma_bridges_are_unsupported_with_or_without_hashes() {
+fn high_chroma_bridges_resolve_with_or_without_key_hashes() {
     // AVM outputs the original 32×32 key and the 16×16 slot-0 bridge.
     let bridge_and_sef = [1, 8, 4, 0x4c, 0x8c, 0x3d, 0xf0, 3, 0x30, 0xc0, 0x0c];
     for metadata in [&CCTX[26..53], &[]] {
         let units = assemble(&[&CCTX[..26], metadata, &CCTX[53..72], &bridge_and_sef].concat());
         check_unit(&units[0]).unwrap();
         assert_eq!(units[1].frames()[0].display_size(), Some((16, 16)));
-        assert!(matches!(
-            check_unit(&units[1]),
-            Err(DecodeError::Unsupported("4:2:2 or 4:4:4 bridge picture"))
-        ));
+        assert_eq!(units[1].frames()[1].display_size(), Some((16, 16)));
+        check_unit(&units[1]).unwrap();
     }
 }
 
@@ -269,6 +267,72 @@ mod pixels {
         seq::Av2ChromaFormat::{self, Yuv422, Yuv444},
     };
     use sha2::{Digest, Sha256};
+
+    // First TU of each AVM sequence followed by a slot-0 bridge and SEF.
+    // These MD5s cover the second visible picture from avmdec 1.0.0.
+    fn bridges() -> impl Iterator<Item = (&'static [u8], [u8; 11], Vec<u8>)> {
+        [
+            (
+                &BAWP[..298],
+                [0x49, 0x68],
+                0x7bdfee51a9c463dd6bf3981668ebc63fu128,
+            ),
+            (
+                &CCTX[..72],
+                [0x3d, 0xf0],
+                0xadbf03f06bf1dda8fc765d5efdf93e9d,
+            ),
+            (
+                &include_bytes!("../data/avm-422-cdef-edge.obu")[..590],
+                [0x2c, 0x82],
+                0x2626e3e66a87d2122bbe71beecfde467,
+            ),
+            (
+                &include_bytes!("../data/avm-444-cdef-edge.obu")[..752],
+                [0x4c, 0xf4],
+                0xc467de3261926f665e214a42afa6b16f,
+            ),
+        ]
+        .into_iter()
+        .map(|(key, [x, y], digest)| {
+            let instructions = [1, 8, 4, 0x4c, 0x8c, x, y, 3, 0x30, 0xc0, 0x0c];
+            let suffix = [&[21, 0x20, 0xa2, 5, 0][..], &digest.to_be_bytes(), &[0x80]].concat();
+            (key, instructions, suffix)
+        })
+    }
+
+    #[test]
+    fn bridge_and_first_redisplay_check_the_resized_planes() {
+        for (key, instructions, suffix) in bridges() {
+            let bare = without_hashes(key);
+            for mode in [OutputMode::Reconstruction, OutputMode::Display] {
+                let plain = assemble(&[bare.as_slice(), &instructions].concat());
+                let pictures = decode_mode(&plain, mode);
+                assert_eq!(pictures.len(), 2);
+                let expected = visible_bytes(&pictures[1]);
+                for (index, end) in [(0, 7), (1, instructions.len())] {
+                    let mut stream =
+                        [key, &instructions[..end], &suffix, &instructions[end..]].concat();
+                    let valid = decode_mode(&assemble(&stream), mode);
+                    assert_eq!(valid.len(), 2);
+                    assert!(valid[1].checks_redisplay_hashes());
+                    assert_eq!(visible_bytes(&valid[1]), expected);
+
+                    stream[key.len() + end + 5] ^= 1;
+                    let units = assemble(&stream);
+                    let mut decoder = Decoder::new(mode);
+                    decoder.decode_frame(&units[0], 0).unwrap().unwrap();
+                    if index == 1 {
+                        decoder.decode_frame(&units[1], 0).unwrap().unwrap();
+                    }
+                    assert!(matches!(
+                        decoder.decode_frame(&units[1], index),
+                        Err(DecodeError::RawHashMismatch)
+                    ));
+                }
+            }
+        }
+    }
 
     struct Case {
         stream: &'static [u8],
@@ -594,6 +658,14 @@ mod pixels {
     #[test]
     #[ignore = "requires the AVM v1.0.0 avmdec reference decoder on PATH"]
     fn compare_visible_rows_and_chroma_predictions_with_avm() {
+        for (key, instructions, suffix) in bridges() {
+            let units = assemble(&[key, &instructions, &suffix].concat());
+            for mode in [OutputMode::Reconstruction, OutputMode::Display] {
+                let pictures = decode_mode(&units, mode);
+                let bytes: Vec<_> = pictures.iter().flat_map(visible_bytes).collect();
+                assert_eq!(bytes, avm_output(&units, mode));
+            }
+        }
         for case in CASES {
             for data in [case.stream, &without_hashes(case.stream)] {
                 let units = assemble(data);

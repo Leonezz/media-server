@@ -34,6 +34,34 @@ pub use crate::codes::{
 use crate::errors::{Av2CodecError, Av2CodecResult};
 use crate::obu::Av2ObuHeader;
 
+/// Table 6.2. Horizontal and vertical shifts are independent. Luma always
+/// has full resolution, including on a monochrome picture.
+#[derive(Clone, Copy)]
+pub(crate) struct Subsampling {
+    pub(crate) x: usize,
+    pub(crate) y: usize,
+}
+
+impl Subsampling {
+    pub(crate) fn plane(chroma: Av2ChromaFormat, component: usize) -> Self {
+        match (component, chroma) {
+            (0, _) | (_, Av2ChromaFormat::Yuv444) => Self { x: 0, y: 0 },
+            (_, Av2ChromaFormat::Yuv422) => Self { x: 1, y: 0 },
+            (_, Av2ChromaFormat::Monochrome | Av2ChromaFormat::Yuv420) => Self { x: 1, y: 1 },
+        }
+    }
+
+    pub(crate) fn size(self, (w, h): (u32, u32)) -> (u32, u32) {
+        (w.div_ceil(1 << self.x), h.div_ceil(1 << self.y))
+    }
+}
+
+impl Av2ChromaFormat {
+    pub(crate) fn is_high_chroma(self) -> bool {
+        matches!(self, Self::Yuv422 | Self::Yuv444)
+    }
+}
+
 pub(crate) const MAX_SEQ_NUM: u8 = 16;
 pub(crate) const MAX_NUM_MLAYERS: u8 = 8;
 pub(crate) const MAX_NUM_TLAYERS: u32 = 4;
@@ -550,6 +578,18 @@ impl Av2SequenceHeader {
             }
         }
         active & (1 << reference) != 0
+    }
+
+    // Keep the existing 4:2:0 reference budget. A 4:2:0 picture has three
+    // samples per two luma pixels. Round up after accounting for both chroma
+    // planes, including the final column of an odd-width 4:2:2 picture.
+    pub(crate) fn reference_samples(&self, width: u32, height: u32) -> u64 {
+        let luma = u64::from(width) * u64::from(height);
+        if !self.prefix.chroma_format_idc.is_high_chroma() {
+            return luma;
+        }
+        let (w, h) = Subsampling::plane(self.prefix.chroma_format_idc, 1).size((width, height));
+        ((luma + 2 * u64::from(w) * u64::from(h)) * 2).div_ceil(3)
     }
 
     /// Number of active reference slots in §5.4.6, including the two inferred defaults.

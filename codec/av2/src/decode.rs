@@ -9,7 +9,7 @@ pub use rav2d::block_map;
 
 #[cfg(feature = "decode")]
 use {
-    crate::{assembly::Av2FrameConfig, film_grain::Av2FilmGrainObu, obu::Av2Obu},
+    crate::{assembly::Av2FrameConfig, film_grain::Av2FilmGrainObu, obu::Av2Obu, seq::Subsampling},
     bridge::Reconstruction,
     projection::{annex_b, check_backend_references},
     rav2d::{Data, PixelLayout, Rav2dError, Settings},
@@ -22,23 +22,9 @@ use crate::{
     seq::{Av2ChromaFormat, Av2Profile, Av2SequenceHeader},
 };
 
-use chroma::Subsampling;
-
 const MAX_LUMA_SAMPLES: u32 = 35_651_584;
 const MAX_SIDE: u32 = 16_888;
 const MAX_REFERENCE_SAMPLES: u64 = 6 * MAX_LUMA_SAMPLES as u64;
-
-// Keep the existing 4:2:0 reference budget. A 4:2:0 picture has three
-// samples per two luma pixels. Round up after accounting for both chroma
-// planes, including the final column of an odd-width 4:2:2 picture.
-fn reference_samples(seq: &Av2SequenceHeader, width: u32, height: u32) -> u64 {
-    let luma = u64::from(width) * u64::from(height);
-    if !chroma::high_chroma(seq.prefix.chroma_format_idc) {
-        return luma;
-    }
-    let (w, h) = Subsampling::plane(seq.prefix.chroma_format_idc, 1).size((width, height));
-    ((luma + 2 * u64::from(w) * u64::from(h)) * 2).div_ceil(3)
-}
 
 // Keep the pre-existing admission ceiling for key-sourced bridges. A
 // closed key replaces the whole map. Open keys may coexist in every slot.
@@ -49,12 +35,9 @@ fn can_keep_key(seq: &Av2SequenceHeader, kind: Av2ObuType) -> bool {
         Av2ObuType::OpenLoopKey => slots,
         _ => return false,
     };
-    let samples = reference_samples(
-        seq,
-        seq.prefix.max_frame_width(),
-        seq.prefix.max_frame_height(),
-    );
-    chroma::keeps_reference_pixels(seq)
+    let samples =
+        seq.reference_samples(seq.prefix.max_frame_width(), seq.prefix.max_frame_height());
+    seq.prefix.max_mlayer_id == 0
         && !seq.prefix.single_picture_header_flag
         && samples * (slots + 1 + copies) <= MAX_REFERENCE_SAMPLES
 }
@@ -198,7 +181,7 @@ fn check_frame(frame: &Av2CodedFrame, other: u64) -> Result<u64, DecodeError> {
     }
     mfh::check(frame)?;
     let (width, height) = (s.max_frame_width(), s.max_frame_height());
-    let samples = reference_samples(seq, width, height);
+    let samples = seq.reference_samples(width, height);
     let retained = u64::from(seq.reference_slots()) + 1;
     if width > MAX_SIDE
         || height > MAX_SIDE
@@ -229,8 +212,8 @@ fn check_frame(frame: &Av2CodedFrame, other: u64) -> Result<u64, DecodeError> {
         if w > source.size.0 || h > source.size.1 {
             return Err(DecodeError::InconsistentPicture);
         }
-        let extra = u64::from(w.next_multiple_of(8)) * u64::from(h.next_multiple_of(8));
-        if other + samples * retained + source.retained_luma + extra > MAX_REFERENCE_SAMPLES {
+        let extra = seq.reference_samples(w.next_multiple_of(8), h.next_multiple_of(8));
+        if other + samples * retained + source.retained_samples + extra > MAX_REFERENCE_SAMPLES {
             return Err(DecodeError::Limit);
         }
     } else if let Some(transition) = frame.output_transition
@@ -254,8 +237,8 @@ fn check_frame(frame: &Av2CodedFrame, other: u64) -> Result<u64, DecodeError> {
     // Keep the conservative multi-stream reservation for distinct live
     // key and bridge producers, even though bridge output now shares its
     // backing allocation with the native DPB.
-    let extra = if chroma::keeps_reference_pixels(seq) {
-        frame.output_transition.map_or(0, |t| t.retained_luma)
+    let extra = if seq.prefix.max_mlayer_id == 0 {
+        frame.output_transition.map_or(0, |t| t.retained_samples)
     } else {
         0
     };
@@ -299,13 +282,67 @@ fn unrefreshed_tip_filters_in_place_without_retaining_an_extra_slot() {
 }
 
 #[test]
+fn bridge_reservations_charge_live_keys_and_padded_chroma_once() {
+    for (key, [x, y], key_samples, bridge_samples) in [
+        // 4:2:2, 80x48 → 45x33, padded to 48x40.
+        (
+            &include_bytes!("../tests/data/avm-422-cdef-edge.obu")[..590],
+            [0x2c, 0x82],
+            5120,
+            2560,
+        ),
+        // 4:4:4, 48x48 → 39x31, padded to 40x32.
+        (
+            &include_bytes!("../tests/data/avm-444-cdef-edge.obu")[..752],
+            [0x4c, 0xf4],
+            4608,
+            2560,
+        ),
+    ] {
+        for target in [0, 1] {
+            let bridge = [
+                1,
+                8,
+                4,
+                0x4c,
+                0x8c,
+                x | (target << 7),
+                y,
+                3,
+                0x30,
+                0xc0 | (target << 3),
+                0x0c,
+            ];
+            let units = assembled_units(&[key, &bridge].concat());
+            let frame = &units[1].frames()[0];
+            let transition = frame.output_transition.unwrap();
+            assert_eq!(
+                transition.bridge_source.unwrap().retained_samples,
+                key_samples
+            );
+            // Overwriting slot 0 releases the key after the bridge is complete.
+            let live = bridge_samples + if target == 0 { 0 } else { key_samples };
+            assert_eq!(transition.retained_samples, live);
+            let slots = u64::from(frame.config().syntax().reference_slots());
+            let base = key_samples * (slots + 1);
+            let other = MAX_REFERENCE_SAMPLES - base - key_samples - bridge_samples;
+            assert_eq!(check_frame(frame, other).unwrap(), base + live);
+            assert!(matches!(
+                check_frame(frame, other + 1),
+                Err(DecodeError::Limit)
+            ));
+        }
+    }
+}
+
+#[test]
 fn reservations_charge_absent_layers_but_count_shared_keys_only_once() {
     let units = assembled_units(include_bytes!("../tests/data/avm-x-restart.obu"));
     let mut history = ReconstructionHistory::advance(None, &units[0]).unwrap();
     let first = &units[0].frames()[0];
     let seq = first.config().syntax();
     let key = u64::from(seq.prefix.max_frame_width()) * u64::from(seq.prefix.max_frame_height());
-    assert_eq!(first.output_transition.unwrap().retained_luma, key);
+    assert_eq!(first.output_transition.unwrap().retained_samples, key);
     let next = ReconstructionHistory::advance(Some(&history), &units[1]).unwrap();
     assert_eq!(next.reservations[1], history.reservations[1]);
     history.reservations[1] = MAX_REFERENCE_SAMPLES - next.reservations[0];
@@ -418,25 +455,12 @@ impl Picture {
         {
             return Err(DecodeError::InconsistentPicture);
         }
-        let expected = chroma::raw_hashes(frame)?;
-        if expected.is_none() {
-            bridges.observe(frame, &raw)?;
-        }
-        let samples = Reconstruction::Backend(raw);
-        let picture = Self {
-            samples: Samples::Original(samples, OutputMode::Reconstruction),
+        let picture = bridges.observe(
+            frame,
+            Reconstruction::Backend(raw),
             crop,
-            chroma,
-            order_hint,
-            check_redisplay_hashes: expected.is_some(),
-        };
-        if let Some(expected) = expected {
-            let actual = picture
-                .frame_hashes(&mut || false)?
-                .ok_or(DecodeError::InconsistentPicture)?;
-            expected.verify(&actual)?;
-            bridges.observe_hashes(frame, actual)?;
-        }
+            OutputMode::Reconstruction,
+        )?;
         if output_mode == OutputMode::Reconstruction {
             return Ok(picture);
         }

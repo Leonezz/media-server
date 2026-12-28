@@ -16,9 +16,9 @@ pub(super) struct References {
 }
 
 #[derive(Clone)]
-enum Slot {
-    Producer(Weak<rav2d::FrameHeader>),
-    Hashes(Arc<FrameHashes>),
+struct Slot {
+    producer: Weak<rav2d::FrameHeader>,
+    hashes: Option<Arc<FrameHashes>>,
 }
 
 #[expect(
@@ -62,66 +62,60 @@ impl References {
         }
     }
 
-    fn commit(&mut self, transition: OutputTransition, mut refresh: u16, value: Option<Slot>) {
-        while refresh != 0 {
-            let i = refresh.trailing_zeros() as usize;
-            self.slots[i] = if transition.stored & (1 << i) != 0 {
-                value.clone()
-            } else {
-                None
-            };
-            refresh &= refresh - 1;
-        }
-    }
-
-    // These producers cannot source a bridge. A later show-existing
-    // instruction can carry the first declaration for this slot.
-    pub(super) fn observe_hashes(
-        &mut self,
-        frame: &Av2CodedFrame,
-        hashes: FrameHashes,
-    ) -> Result<(), DecodeError> {
-        let transition = frame
-            .output_transition
-            .ok_or(DecodeError::MissingReference)?;
-        let mask = frame
-            .info()
-            .refresh_mask()
-            .ok_or(DecodeError::MissingReference)?;
-        let value = (transition.stored != 0).then(|| Slot::Hashes(Arc::new(hashes)));
-        self.commit(transition, mask, value);
-        Ok(())
-    }
-
     pub(super) fn hashes(&self, slot: u8) -> Result<&FrameHashes, DecodeError> {
-        match self.slots.get(usize::from(slot)).and_then(Option::as_ref) {
-            Some(Slot::Hashes(hashes)) => Ok(hashes),
-            _ => Err(DecodeError::MissingReference),
-        }
+        self.slots
+            .get(usize::from(slot))
+            .and_then(Option::as_ref)
+            .and_then(|s| s.hashes.as_deref())
+            .ok_or(DecodeError::MissingReference)
     }
 
+    // A later show-existing instruction can carry the first declaration.
+    // Verify the reconstruction before publishing either its identity or hashes.
     pub(super) fn observe(
         &mut self,
         frame: &Av2CodedFrame,
-        raw: &rav2d::Picture,
-    ) -> Result<(), DecodeError> {
+        raw: Reconstruction,
+        crop: (u32, u32, u32, u32),
+        mode: OutputMode,
+    ) -> Result<Picture, DecodeError> {
         let transition = frame
             .output_transition
             .ok_or(DecodeError::MissingReference)?;
-        let mask = frame
+        let mut refresh = frame
             .info()
             .refresh_mask()
             .ok_or(DecodeError::MissingReference)?;
         let header = raw
+            .picture()
             .frame_hdr
             .as_ref()
             .ok_or(DecodeError::InconsistentPicture)?;
-        self.commit(
-            transition,
-            mask,
-            Some(Slot::Producer(Arc::downgrade(header))),
-        );
-        Ok(())
+        let producer = Arc::downgrade(header);
+        let expected = super::chroma::raw_hashes(frame)?;
+        let picture = Picture {
+            samples: Samples::Original(raw, mode),
+            crop,
+            chroma: frame.config().syntax().prefix.chroma_format_idc,
+            order_hint: frame.info().order_hint,
+            check_redisplay_hashes: expected.is_some(),
+        };
+        let hashes = if let Some(expected) = expected {
+            let actual = picture
+                .frame_hashes(&mut || false)?
+                .ok_or(DecodeError::InconsistentPicture)?;
+            expected.verify(&actual)?;
+            (transition.stored != 0).then(|| Arc::new(actual))
+        } else {
+            None
+        };
+        let value = Slot { producer, hashes };
+        while refresh != 0 {
+            let i = refresh.trailing_zeros() as usize;
+            self.slots[i] = (transition.stored & (1 << i) != 0).then(|| value.clone());
+            refresh &= refresh - 1;
+        }
+        Ok(picture)
     }
 
     pub(super) fn reconstruct(
@@ -148,10 +142,10 @@ impl References {
         let crop = config
             .visible_rect(size.0, size.1)
             .map_err(|_| DecodeError::InconsistentPicture)?;
-        let Some(Slot::Producer(weak)) = &self.slots[usize::from(slot)] else {
-            return Err(DecodeError::MissingReference);
-        };
-        let original = weak.upgrade().ok_or(DecodeError::MissingReference)?;
+        let original = self.slots[usize::from(slot)]
+            .as_ref()
+            .and_then(|s| s.producer.upgrade())
+            .ok_or(DecodeError::MissingReference)?;
         if frame.display_size() != Some((crop.2, crop.3))
             || (original.width as u32, original.height as u32) != source.size
             || Some(original.display_order_hint) != info.display_order_hint()
@@ -171,7 +165,8 @@ impl References {
         let layout = match seq.prefix.chroma_format_idc {
             Av2ChromaFormat::Monochrome => PixelLayout::I400,
             Av2ChromaFormat::Yuv420 => PixelLayout::I420,
-            _ => return Err(DecodeError::InconsistentPicture),
+            Av2ChromaFormat::Yuv422 => PixelLayout::I422,
+            Av2ChromaFormat::Yuv444 => PixelLayout::I444,
         };
         if (raw.p.w as u32, raw.p.h as u32) != size
             || raw.p.layout != layout
@@ -190,13 +185,6 @@ impl References {
         if let Some(prepared) = motion {
             prepared.verify(&raw)?;
         }
-        self.observe(frame, &raw)?;
-        Ok(Picture {
-            samples: Samples::Original(Reconstruction::Bridge(raw), mode),
-            crop,
-            chroma: seq.prefix.chroma_format_idc,
-            order_hint: info.order_hint,
-            check_redisplay_hashes: false,
-        })
+        self.observe(frame, Reconstruction::Bridge(raw), crop, mode)
     }
 }

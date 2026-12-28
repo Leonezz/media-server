@@ -1,50 +1,14 @@
 //! Check active §6.16.13 raw declarations before applying film grain.
 //! The first declaration may arrive on a show-existing instruction.
 
-use super::{Av2ChromaFormat, Av2CodedFrame, Av2SequenceHeader, DecodeError};
+use super::{Av2ChromaFormat, Av2CodedFrame, DecodeError};
 use crate::metadata::{
     Av2DecodedFrameHash, Av2HashType, Av2MetadataPayload, Av2MetadataPersistence,
 };
 
-/// Table 6.2. Horizontal and vertical shifts are independent. Luma always
-/// has full resolution, including on a monochrome picture.
-#[derive(Clone, Copy)]
-pub(super) struct Subsampling {
-    pub(super) x: usize,
-    pub(super) y: usize,
-}
-
-impl Subsampling {
-    pub(super) fn plane(chroma: Av2ChromaFormat, component: usize) -> Self {
-        match (component, chroma) {
-            (0, _) | (_, Av2ChromaFormat::Yuv444) => Self { x: 0, y: 0 },
-            (_, Av2ChromaFormat::Yuv422) => Self { x: 1, y: 0 },
-            (_, Av2ChromaFormat::Monochrome | Av2ChromaFormat::Yuv420) => Self { x: 1, y: 1 },
-        }
-    }
-
-    pub(super) fn size(self, (w, h): (u32, u32)) -> (u32, u32) {
-        (w.div_ceil(1 << self.x), h.div_ceil(1 << self.y))
-    }
-}
-
 pub(super) struct RawHashes<'a> {
     frame: Option<&'a Av2DecodedFrameHash>,
     planes: Option<&'a Av2DecodedFrameHash>,
-}
-
-/// The bridge cache supports one embedded layer in monochrome or 4:2:0.
-/// Other streams use the native reference map and retain digests only
-/// when reconstructed samples must be checked again on show-existing.
-pub(super) fn keeps_reference_pixels(seq: &Av2SequenceHeader) -> bool {
-    seq.prefix.max_mlayer_id == 0 && !high_chroma(seq.prefix.chroma_format_idc)
-}
-
-pub(super) fn high_chroma(format: Av2ChromaFormat) -> bool {
-    match format {
-        Av2ChromaFormat::Monochrome | Av2ChromaFormat::Yuv420 => false,
-        Av2ChromaFormat::Yuv422 | Av2ChromaFormat::Yuv444 => true,
-    }
 }
 
 #[cfg(feature = "decode")]
@@ -62,11 +26,8 @@ impl super::Picture {
 /// must retain the producer's digests for a later show-existing instruction.
 pub(super) fn raw_hashes(frame: &Av2CodedFrame) -> Result<Option<RawHashes<'_>>, DecodeError> {
     let prefix = &frame.config().syntax().prefix;
-    if !high_chroma(prefix.chroma_format_idc) && !super::mlayer::scaled_output(frame) {
+    if !prefix.chroma_format_idc.is_high_chroma() && !super::mlayer::scaled_output(frame) {
         return Ok(None);
-    }
-    if frame.info().bridge_frame_ref_idx.is_some() {
-        return Err(DecodeError::Unsupported("4:2:2 or 4:4:4 bridge picture"));
     }
     let mut raw = RawHashes {
         frame: None,
@@ -121,7 +82,6 @@ impl RawHashes<'_> {
 
 #[cfg(test)]
 mod tests {
-    use super::super::reference_samples;
     use crate::obu::Av2Obu;
     use wire_codec::WireDecode;
 
@@ -137,9 +97,9 @@ mod tests {
         for (header, full, odd) in [(yuv422.as_slice(), 2048, 22), (yuv444.as_slice(), 3072, 30)] {
             let obu = Av2Obu::decode_exact(header).unwrap();
             let seq = obu.sequence_syntax().unwrap();
-            assert_eq!(reference_samples(seq, 48, 32), full);
+            assert_eq!(seq.reference_samples(48, 32), full);
             // In 4:2:2 the last chroma column covers one luma sample.
-            assert_eq!(reference_samples(seq, 5, 3), odd);
+            assert_eq!(seq.reference_samples(5, 3), odd);
         }
     }
 }
