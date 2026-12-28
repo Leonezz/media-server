@@ -127,6 +127,27 @@ enum InboundDatagram {
     Rtcp { now: Instant, bytes: Bytes },
 }
 
+// Match the engine's receive clock without running the session or sending
+// replies before authorization. Valid GRE envelopes keep the tunnel alive
+// even if their contents are unsupported (TR-06-2 §5.1).
+fn ingest_activity(profile: RistProfile, is_rtcp: bool, bytes: &Bytes) -> bool {
+    match (profile, is_rtcp) {
+        (RistProfile::Simple, false) => {
+            validate_first_packet(profile, RistServerMode::Ingest, false, bytes)
+        }
+        (RistProfile::Simple, true) => {
+            RtcpCompoundPacket::decode_exact_with_mode(
+                bytes.clone(),
+                RtcpValidationMode::ReducedSize,
+            )
+            .is_ok()
+                || rist_formats::RistRangeNack::decode_exact(bytes.clone()).is_ok()
+        }
+        (RistProfile::Main, false) => GrePacket::decode_exact(bytes.clone()).is_ok(),
+        (RistProfile::Main, true) => false,
+    }
+}
+
 /// Simple binds the control endpoint to the same IP and RTP port + 1
 /// from the outset. Neither a later RTCP nor a new route can rebind it.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -157,9 +178,39 @@ impl PeerAddress {
     }
 }
 
+struct PeerQueue {
+    tx: mpsc::Sender<InboundDatagram>,
+    // Only while an ingest peer is awaiting admission or publication.
+    pending_until: Option<Instant>,
+}
+
+impl PeerQueue {
+    fn enqueue(
+        &mut self,
+        config: &RistServerConfig,
+        now: Instant,
+        is_rtcp: bool,
+        bytes: Bytes,
+    ) -> Result<(), mpsc::error::TrySendError<()>> {
+        let slot = self.tx.try_reserve()?;
+        if let Some(until) = &mut self.pending_until
+            && now < *until
+            && ingest_activity(config.profile, is_rtcp, &bytes)
+        {
+            *until = now + config.idle_timeout;
+        }
+        slot.send(if is_rtcp {
+            InboundDatagram::Rtcp { now, bytes }
+        } else {
+            InboundDatagram::RtpOrGre { now, bytes }
+        });
+        Ok(())
+    }
+}
+
 #[derive(Default)]
 struct RistRegistry {
-    routes: HashMap<SocketAddr, mpsc::Sender<InboundDatagram>>,
+    routes: HashMap<SocketAddr, PeerQueue>,
     cooldown_until: HashMap<SocketAddr, Instant>,
 }
 
@@ -206,6 +257,7 @@ impl PeerRegistration {
         peer: PeerAddress,
         permit: OwnedSemaphorePermit,
         now: Instant,
+        config: &RistServerConfig,
     ) -> Option<Self> {
         let mut reg = lock_registry(registry);
         if reg.routes.contains_key(&peer.rtp) || reg.in_cooldown(peer.rtp, now) {
@@ -213,7 +265,9 @@ impl PeerRegistration {
         }
         let (tx, rx) = mpsc::channel(SESSION_CHANNEL_CAPACITY);
         let generation = tx.downgrade();
-        reg.routes.insert(peer.rtp, tx);
+        let pending_until =
+            (config.mode == RistServerMode::Ingest).then(|| now + config.idle_timeout);
+        reg.routes.insert(peer.rtp, PeerQueue { tx, pending_until });
         Some(Self {
             registry: registry.clone(),
             peer,
@@ -223,17 +277,37 @@ impl PeerRegistration {
         })
     }
 
-    fn is_current(&self, reg: &RistRegistry) -> bool {
-        self.generation.upgrade().is_some_and(|tx| {
-            reg.routes
-                .get(&self.peer.rtp)
-                .is_some_and(|current| current.same_channel(&tx))
-        })
+    fn current<'a>(&self, reg: &'a mut RistRegistry) -> Option<&'a mut PeerQueue> {
+        let tx = self.generation.upgrade()?;
+        reg.routes
+            .get_mut(&self.peer.rtp)
+            .filter(|route| route.tx.same_channel(&tx))
+    }
+
+    async fn pending_idle(&self) {
+        loop {
+            // Arrivals can only move the deadline later. Recheck on the
+            // old deadline, without waking the admission task on each packet.
+            let deadline = self
+                .current(&mut lock_registry(&self.registry))
+                .and_then(|queue| queue.pending_until);
+            let Some(until) = deadline.filter(|&until| Instant::now() < until) else {
+                return;
+            };
+            tokio::time::sleep_until(until.into()).await;
+        }
+    }
+
+    fn start_ingest(&self) -> Option<Instant> {
+        self.current(&mut lock_registry(&self.registry))?
+            .pending_until
+            .take()
+            .filter(|&until| Instant::now() < until)
     }
 
     fn cooldown(&self) {
         let mut reg = lock_registry(&self.registry);
-        if self.is_current(&reg) {
+        if self.current(&mut reg).is_some() {
             reg.set_cooldown(self.peer.rtp, Instant::now());
         }
     }
@@ -242,7 +316,7 @@ impl PeerRegistration {
 impl Drop for PeerRegistration {
     fn drop(&mut self) {
         let mut reg = lock_registry(&self.registry);
-        if self.is_current(&reg) {
+        if self.current(&mut reg).is_some() {
             reg.routes.remove(&self.peer.rtp);
         }
     }
@@ -399,23 +473,22 @@ impl PreparedRistServer {
             };
             // A pending publisher already owns its slot. Route its next
             // datagram before asking for another permit, even at capacity.
-            let existing = lock_registry(&registry).routes.get(&peer.rtp).cloned();
-            if let Some(tx) = existing {
-                let msg = if is_rtcp {
-                    InboundDatagram::Rtcp { now, bytes: raw }
-                } else {
-                    InboundDatagram::RtpOrGre { now, bytes: raw }
-                };
-                if let Err(mpsc::error::TrySendError::Full(_)) = tx.try_send(msg)
-                    && let Some(count) = drop_failures.record_at(Instant::now())
-                {
-                    tracing::debug!(
-                        operation = "rist.session_queue_full",
-                        count,
-                        "dropped RIST packet due to full session channel"
-                    );
+            {
+                let mut reg = lock_registry(&registry);
+                if let Some(queue) = reg.routes.get_mut(&peer.rtp) {
+                    let sent = queue.enqueue(&self.config, now, is_rtcp, raw);
+                    drop(reg);
+                    if let Err(mpsc::error::TrySendError::Full(_)) = sent
+                        && let Some(count) = drop_failures.record_at(now)
+                    {
+                        tracing::debug!(
+                            operation = "rist.session_queue_full",
+                            count,
+                            "dropped RIST packet due to full session channel"
+                        );
+                    }
+                    continue;
                 }
-                continue;
             }
 
             // Strictly validate first packet before allocating session or egress state.
@@ -435,7 +508,8 @@ impl PreparedRistServer {
                 continue;
             };
 
-            let Some(route) = PeerRegistration::reserve(&registry, peer, permit, now) else {
+            let Some(route) = PeerRegistration::reserve(&registry, peer, permit, now, &self.config)
+            else {
                 continue;
             };
             let rtp_or_gre = self.rtp_or_gre.clone();
@@ -550,6 +624,7 @@ async fn run_ingest_session(
     let authorized = tokio::select! {
         biased;
         _ = cancel.cancelled() => return,
+        _ = route.pending_idle() => return,
         result = authorize(
             &admission,
             meta,
@@ -582,6 +657,7 @@ async fn run_ingest_session(
         biased;
         _ = cancel.cancelled() => return,
         _ = grant.expired() => return,
+        _ = route.pending_idle() => return,
         published = center.publish(pub_req) => published,
     };
     let publication = match published {
@@ -603,6 +679,13 @@ async fn run_ingest_session(
         }
     };
 
+    let Some(queued_until) = route
+        .start_ingest()
+        .filter(|_| !cancel.is_cancelled() && !grant.is_expired())
+    else {
+        let _ = publication.close().await;
+        return;
+    };
     let obs = RistSessionObs::register(
         obs_hub.as_ref(),
         &session_id,
@@ -653,6 +736,12 @@ async fn run_ingest_session(
         &session_id,
     );
     'ingest: while !closed {
+        // Replay the FIFO with its original per-packet times. Until the
+        // engine catches up, its receive clock trails the listener's.
+        let idle = engine.idle_deadline().max(queued_until);
+        if cancel.is_cancelled() || grant.is_expired() || Instant::now() >= idle {
+            break;
+        }
         for ts in ts_out.drain(..) {
             if let Err(err) = demux.push_bytes(&ts, &mut frames) {
                 if tracing::enabled!(tracing::Level::WARN) {
@@ -671,7 +760,7 @@ async fn run_ingest_session(
                 break;
             }
             for frame in frames.drain(..) {
-                if ingress.send(frame, engine.idle_deadline()).await.is_break() {
+                if ingress.send(frame, idle).await.is_break() {
                     break 'ingest;
                 }
             }
@@ -680,7 +769,11 @@ async fn run_ingest_session(
             break;
         }
         obs.sync_engine_counters(engine.rexmit_packets, engine.repaired_packets);
-        let deadline = tokio::time::Instant::from_std(engine.next_deadline(Instant::now()));
+        let deadline = if engine.idle_deadline() < queued_until {
+            queued_until
+        } else {
+            engine.next_deadline(Instant::now())
+        };
         tokio::select! {
             _ = cancel.cancelled() => break,
             _ = grant.expired() => break,
@@ -722,7 +815,7 @@ async fn run_ingest_session(
                     }
                 }
             }
-            _ = tokio::time::sleep_until(deadline) => {
+            _ = tokio::time::sleep_until(deadline.into()) => {
                 match engine.poll(Instant::now()) {
                     Ok(acts) => {
                         closed = exec_actions(
@@ -1136,6 +1229,7 @@ mod tests {
             peer,
             slots.try_acquire_owned().unwrap(),
             Instant::now(),
+            &RistServerConfig::default(),
         )
         .unwrap();
         let reg = lock_registry(&registry);
@@ -1194,34 +1288,55 @@ mod tests {
         let valid_gre = |mode| validate_first_packet(RistProfile::Main, mode, false, &gre);
         assert!(valid_gre(RistServerMode::Egress));
         assert!(!valid_gre(RistServerMode::Ingest));
+        // Once the publisher is known, feedback on the bound endpoint
+        // contributes to its receive clock just as it does in the engine.
+        assert!(ingest_activity(RistProfile::Simple, true, &control));
+        assert!(!ingest_activity(RistProfile::Simple, false, &control));
+        assert!(ingest_activity(RistProfile::Main, false, &gre));
     }
 
     #[test]
     fn admission_and_streaming_share_one_bounded_fifo_at_capacity() {
+        use wire_codec::WireEncode;
+
+        let config = RistServerConfig::default();
         let registry = SharedRegistry::default();
         let slots = Arc::new(Semaphore::new(1));
-        let peer = simple(5000, false).unwrap();
+        let peer = PeerAddress::from_datagram(config.profile, ([127, 0, 0, 1], 5000).into(), false)
+            .unwrap();
         let now = Instant::now();
         let mut owner = PeerRegistration::reserve(
             &registry,
             peer,
             slots.clone().try_acquire_owned().unwrap(),
             now,
+            &config,
         )
         .unwrap();
         assert!(slots.clone().try_acquire_owned().is_err());
-        let tx = lock_registry(&registry).routes[&peer.rtp].clone();
-        let packet = |i: usize| InboundDatagram::RtpOrGre {
-            now: now + Duration::from_micros(i as u64),
-            bytes: Bytes::copy_from_slice(&i.to_be_bytes()),
+        let tx = lock_registry(&registry).routes[&peer.rtp].tx.clone();
+        let time = |i: usize| now + Duration::from_micros(i as u64);
+        let enqueue = |i: usize| {
+            let bytes = GrePacket::keepalive(Bytes::copy_from_slice(&i.to_be_bytes()))
+                .encode_to_bytes()
+                .unwrap();
+            lock_registry(&registry)
+                .routes
+                .get_mut(&peer.rtp)
+                .unwrap()
+                .enqueue(&config, time(i), false, bytes)
         };
         for i in 0..SESSION_CHANNEL_CAPACITY {
-            tx.try_send(packet(i)).unwrap();
+            enqueue(i).unwrap();
         }
         assert!(matches!(
-            tx.try_send(packet(0)),
+            enqueue(SESSION_CHANNEL_CAPACITY),
             Err(mpsc::error::TrySendError::Full(_))
         ));
+        assert_eq!(
+            owner.start_ingest(),
+            Some(time(SESSION_CHANNEL_CAPACITY - 1) + config.idle_timeout)
+        );
         for i in 0..=SESSION_CHANNEL_CAPACITY {
             let InboundDatagram::RtpOrGre {
                 now: arrival,
@@ -1230,16 +1345,44 @@ mod tests {
             else {
                 panic!("wrong datagram type");
             };
-            assert_eq!(arrival, now + Duration::from_micros(i as u64));
-            assert_eq!(&bytes[..], i.to_be_bytes());
+            assert_eq!(arrival, time(i));
+            assert_eq!(
+                GrePacket::decode_exact(bytes).unwrap().payload[..],
+                i.to_be_bytes()
+            );
             if i == 0 {
-                tx.try_send(packet(SESSION_CHANNEL_CAPACITY)).unwrap();
+                enqueue(SESSION_CHANNEL_CAPACITY).unwrap();
             }
         }
         assert!(owner.rx.is_empty());
         drop(owner);
         assert!(tx.is_closed());
         assert_eq!(slots.available_permits(), 1);
+    }
+
+    #[test]
+    fn invalid_or_late_input_cannot_revive_a_pending_ingest() {
+        use wire_codec::WireEncode;
+
+        let config = RistServerConfig::default();
+        let now = Instant::now();
+        let until = now + config.idle_timeout;
+        let (tx, _rx) = mpsc::channel(2);
+        let mut queue = PeerQueue {
+            tx,
+            pending_until: Some(until),
+        };
+        let probe = rist_formats::GrePacket::keepalive(Bytes::from_static(
+            rist_formats::DEFAULT_KEEPALIVE_BODY,
+        ))
+        .encode_to_bytes()
+        .unwrap();
+        queue
+            .enqueue(&config, now + config.idle_timeout / 2, false, Bytes::new())
+            .unwrap();
+        // A new datagram at the expired deadline cannot revive the old route.
+        queue.enqueue(&config, until, false, probe).unwrap();
+        assert_eq!(queue.pending_until, Some(until));
     }
 
     #[tokio::test]
@@ -1253,6 +1396,7 @@ mod tests {
                 peer,
                 slots.clone().try_acquire_owned().unwrap(),
                 now,
+                &RistServerConfig::default(),
             )
         };
         let now = Instant::now();
@@ -1270,15 +1414,21 @@ mod tests {
 
         // Retire the old route while its task still holds a cleanup guard.
         let stale = reserve(now).unwrap();
-        let retired = lock_registry(&registry).routes.remove(&peer.rtp).unwrap();
+        let retired = lock_registry(&registry)
+            .routes
+            .remove(&peer.rtp)
+            .unwrap()
+            .tx;
         let current = reserve(now).unwrap();
-        let active = lock_registry(&registry).routes[&peer.rtp].clone();
+        let active = lock_registry(&registry).routes[&peer.rtp].tx.clone();
         assert!(!retired.same_channel(&active));
+        assert!(stale.start_ingest().is_none());
+        assert!(current.start_ingest().is_some());
         stale.cooldown();
         drop(stale);
         assert!(retired.is_closed());
         assert_eq!(slots.available_permits(), 1);
-        assert!(active.same_channel(&lock_registry(&registry).routes[&peer.rtp]));
+        assert!(active.same_channel(&lock_registry(&registry).routes[&peer.rtp].tx));
         assert!(lock_registry(&registry).cooldown_until.is_empty());
         current.cooldown();
         drop(current);

@@ -299,16 +299,179 @@ async fn rist_vvc_first_pes_survives_split_datagrams_while_admission_holds_the_o
 struct RistAdmissionGate {
     entered: tokio::sync::Notify,
     release: tokio::sync::Notify,
+    abandoned: CancellationToken,
+    lifetime: Option<Duration>,
 }
 
 impl Authenticator for RistAdmissionGate {
     fn authenticate<'a>(&'a self, _: &'a AuthRequest<'_>) -> AuthFuture<'a> {
         Box::pin(async {
+            let guard = self.abandoned.clone().drop_guard();
             self.entered.notify_one();
             self.release.notified().await;
-            Ok(Identity::authenticated("test", "publisher"))
+            guard.disarm();
+            let mut identity = Identity::authenticated("test", "publisher");
+            identity.expires_at = self.lifetime.map(|ttl| tokio::time::Instant::now() + ttl);
+            Ok(identity)
         })
     }
+}
+
+async fn gated_rist_ingest(
+    idle_timeout: Duration,
+    lifetime: Option<Duration>,
+    exercise: impl AsyncFn(
+        &RistAdmissionGate,
+        &mut RistPushSession,
+        &stream_center::stream_center::StreamCenterHandle,
+        &StreamIdentifier,
+    ),
+) {
+    for (profile, name) in [(RistProfile::Simple, "simple"), (RistProfile::Main, "main")] {
+        let mut center = StreamCenter::new();
+        let handle = center.handle();
+        let stop = CancellationToken::new();
+        let auth = Arc::new(RistAdmissionGate {
+            lifetime,
+            ..Default::default()
+        });
+        let server = PreparedRistServer::bind(
+            RistServerConfig {
+                port: 0,
+                profile,
+                max_sessions: 1,
+                idle_timeout,
+                ..Default::default()
+            },
+            handle.clone(),
+            AdmissionService::new(auth.clone(), Arc::new(AllowAllAuth)),
+            None,
+        )
+        .await
+        .unwrap();
+        let stream = StreamIdentifier::new("live".into(), "rist".into()).unwrap();
+        let url = format!("rist://{}?profile={name}", server.local_addr());
+        let client = async {
+            let mut push = RistPushSession::connect(
+                RistTargetUrl::parse(&url).unwrap(),
+                RistClientConfig::default(),
+            )
+            .await
+            .unwrap();
+            exercise(&auth, &mut push, &handle, &stream).await;
+            push.finish().await.unwrap();
+            stop.cancel();
+        };
+        let (c, s, ()) = timeout(Duration::from_secs(5), async {
+            tokio::join!(
+                center.run_until(stop.cancelled()),
+                server.run_until(stop.clone()),
+                client
+            )
+        })
+        .await
+        .unwrap_or_else(|_| panic!("RIST {profile:?} admission timed out"));
+        c.unwrap();
+        s.unwrap();
+    }
+}
+
+#[tokio::test]
+async fn rist_queued_media_keeps_ingest_alive_without_extending_the_grant() {
+    let idle = Duration::from_millis(350);
+    let lifetime = Duration::from_millis(250);
+    gated_rist_ingest(idle, Some(lifetime), async |auth, push, handle, stream| {
+        let fixture = vvc::Fixture::vvenc();
+        let mut frames = fixture.frames();
+        for frame in frames.by_ref().take(2) {
+            push.send_frame(&frame).await.unwrap();
+        }
+        auth.entered.notified().await;
+        let start = tokio::time::Instant::now();
+        // Stay in the first GOP and keep every inter-packet gap below idle.
+        for frame in frames.by_ref().take(9) {
+            tokio::time::sleep(Duration::from_millis(50)).await;
+            push.send_frame(&frame).await.unwrap();
+        }
+        assert!(start.elapsed() > idle);
+        assert!(handle.observe_publication(stream).await.unwrap().is_none());
+        let earliest_expiry = tokio::time::Instant::now() + lifetime;
+        auth.release.notify_one();
+        let mut sub = handle
+            .subscribe_when_published(
+                SubscribeRequest::current(
+                    PlayProtocol::RIST,
+                    stream.clone(),
+                    PlaybackOptions::default(),
+                ),
+                &auth.abandoned,
+            )
+            .await
+            .unwrap()
+            .expect("admission must stay live");
+        assert!(matches!(
+            sub.recv().await.unwrap(),
+            Some(MediaFrame::VideoConfig { .. })
+        ));
+        let Some(MediaFrame::Video { frame_info, .. }) = sub.recv().await.unwrap() else {
+            panic!("missing queued IDR");
+        };
+        assert_eq!(frame_info.codec_id, VideoCodecCommon::VVC);
+        assert_eq!(frame_info.frame_type, FrameType::KeyFrame);
+        assert_eq!(
+            frame_info.timestamp,
+            MediaFrameTimestamp::new(7_000_000_000 / 30, 0)
+        );
+        sub.close().await.unwrap();
+
+        // New packets on this same socket must require a new grant at expiry.
+        tokio::select! {
+            _ = auth.entered.notified() => {
+                assert!(tokio::time::Instant::now() >= earliest_expiry);
+                assert!(handle.observe_publication(stream).await.unwrap().is_none());
+            }
+            _ = async {
+                for frame in frames {
+                    tokio::time::sleep(Duration::from_millis(33)).await;
+                    push.send_frame(&frame).await.unwrap();
+                }
+            } => panic!("traffic extended an expired grant"),
+        }
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn rist_idle_during_admission_releases_the_slot_without_a_stale_publication() {
+    gated_rist_ingest(
+        Duration::from_millis(150),
+        None,
+        async |auth, push, handle, stream| {
+            let arrival = handle.publication_arrival(stream).unwrap();
+            tokio::pin!(arrival);
+            let frames = sample_frames(2);
+            for frame in &frames[..4] {
+                push.send_frame(frame).await.unwrap();
+            }
+            auth.entered.notified().await;
+            timeout(Duration::from_secs(1), auth.abandoned.cancelled())
+                .await
+                .expect("silent peer held the pending authorization");
+
+            // Reuse both the source port and the single available permit.
+            for frame in &frames[4..] {
+                push.send_frame(frame).await.unwrap();
+            }
+            tokio::select! {
+                biased;
+                _ = &mut arrival => panic!("a stale first datagram opened a publication"),
+                _ = auth.entered.notified() => {}
+            }
+            auth.release.notify_one();
+            arrival.await.unwrap();
+        },
+    )
+    .await;
 }
 
 #[tokio::test]
