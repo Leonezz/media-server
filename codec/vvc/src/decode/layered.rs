@@ -128,9 +128,77 @@ impl LayeredDecodeSupport {
     }
 }
 
-// An ILRP is from this AU, at this POC. The walker's same-layer STRPs
-// have distinct POCs. Keep a single independent lower-layer source even
-// when the active lists also reference pictures of the current layer.
+// §8.3.2. Cross-check the selected RPL slot because an indirect ancestor
+// can have the same POC and geometry in this AU. Return the earlier PU
+// index for an ILRP and None for an ordinary same-layer reference.
+fn reference_source<S, T: Copy + Eq>(
+    au: &VvcLayeredAccessUnit<S>,
+    earlier: &[VvcPictureOutputBatch<T>],
+    pu: VvcPictureUnit<'_, S>,
+    ilrp_idx: Option<u8>,
+    binding: &super::VvcReferenceBinding<T>,
+) -> Result<Option<usize>, DecodeError> {
+    let VvcReferenceTarget::InterLayer { layer_id, poc } = binding.target else {
+        if ilrp_idx.is_some() {
+            return Err(DecodeError::MissingReference);
+        }
+        if !pu.is_independent_layer() {
+            if matches!(binding.source, VvcReferenceSource::Generated { .. }) {
+                return Err(DecodeError::Unsupported(
+                    "generated dependent-layer references",
+                ));
+            }
+            if !matches!(
+                (binding.target, binding.source),
+                (VvcReferenceTarget::ShortTerm(target), VvcReferenceSource::Picture { poc, .. })
+                    if target == poc && poc != pu.poc()
+            ) {
+                return Err(DecodeError::MissingReference);
+            }
+        }
+        return Ok(None);
+    };
+    let VvcReferenceSource::Picture {
+        id,
+        poc: source_poc,
+    } = binding.source
+    else {
+        return Err(DecodeError::MissingReference);
+    };
+    let direct = ilrp_idx
+        .and_then(|index| pu.direct_reference(index))
+        .ok_or(DecodeError::MissingReference)?;
+    if direct.layer_id != layer_id || poc != source_poc || poc != pu.poc() {
+        return Err(DecodeError::MissingReference);
+    }
+    let source = earlier
+        .iter()
+        .position(|s| {
+            s.id == id && s.layer_id == layer_id && s.batch.poc == poc && !s.batch.skipped_rasl
+        })
+        .ok_or(DecodeError::MissingReference)?;
+    let lower = au.pictures().nth(source).expect("earlier PU");
+    if pu.picture_header().ph_temporal_mvp_enabled_flag == Some(true)
+        && !lower.is_independent_layer()
+    {
+        // §8.5.2.12. A dependent ColPic can carry an ILRP vector, so
+        // the long-term flags no longer prove that every MV is unavailable.
+        return Err(DecodeError::Unsupported(
+            "temporal MVP with a dependent inter-layer reference",
+        ));
+    }
+    let scale = pu
+        .config()
+        .reference_geometry()
+        .reference_scale(lower.config().reference_geometry(), true)?;
+    if binding.scale != Some(scale) {
+        return Err(DecodeError::InconsistentPicture);
+    }
+    Ok(Some(source))
+}
+
+// The walker's same-layer STRPs have distinct POCs. Both lists can use
+// one earlier PU, even if it too needed an ILRP. Never merge two by POC.
 fn plan_inter_layer<S, T: Copy + Eq>(
     au: &VvcLayeredAccessUnit<S>,
     earlier: &[VvcPictureOutputBatch<T>],
@@ -141,64 +209,33 @@ fn plan_inter_layer<S, T: Copy + Eq>(
     let mut selected = None;
     let mut local = false;
     let batch = &transition.batch;
-    for binding in batch
-        .references
-        .iter()
-        .flat_map(|r| r.lists.iter().flatten())
-        .filter(|r| r.active)
-    {
-        let VvcReferenceTarget::InterLayer { layer_id, poc } = binding.target else {
-            if !pu.is_independent_layer() {
-                if matches!(binding.source, VvcReferenceSource::Generated { .. }) {
+    for (slice, refs) in pu.slices().iter().zip(&batch.references) {
+        let lists = slice.reference_lists(pu.picture_header());
+        for (list, count) in slice.active_counts().into_iter().enumerate() {
+            let active = super::active_bindings(&refs.lists[list], count)?;
+            if active.is_empty() {
+                continue;
+            }
+            let entries = lists
+                .get(list)
+                .and_then(|s| s.selected(pu.config().sequence(), list))
+                .and_then(|rpl| rpl.entries.get(..active.len()))
+                .ok_or(DecodeError::MissingReference)?;
+            for (entry, binding) in entries.iter().zip(active) {
+                let Some(source) = reference_source(au, earlier, pu, entry.ilrp_idx, binding)?
+                else {
+                    local |= !pu.is_independent_layer();
+                    continue;
+                };
+                if selected
+                    .replace(source)
+                    .is_some_and(|other| other != source)
+                {
                     return Err(DecodeError::Unsupported(
-                        "generated dependent-layer references",
+                        "multiple inter-layer reference pictures",
                     ));
                 }
-                if !matches!(
-                    (binding.target, binding.source),
-                    (VvcReferenceTarget::ShortTerm(target), VvcReferenceSource::Picture { poc, .. })
-                        if target == poc && poc != batch.poc
-                ) {
-                    return Err(DecodeError::MissingReference);
-                }
-                local = true;
             }
-            continue;
-        };
-        let VvcReferenceSource::Picture {
-            id,
-            poc: source_poc,
-        } = binding.source
-        else {
-            return Err(DecodeError::MissingReference);
-        };
-        let source = earlier
-            .iter()
-            .position(|s| s.id == id && s.layer_id == layer_id && s.batch.poc == poc)
-            .ok_or(DecodeError::MissingReference)?;
-        if pu.is_independent_layer()
-            || poc != source_poc
-            || poc != batch.poc
-            || earlier[source].batch.skipped_rasl
-        {
-            return Err(DecodeError::MissingReference);
-        }
-        let lower = au.pictures().nth(source).expect("earlier PU");
-        if !lower.is_independent_layer()
-            || selected
-                .replace(source)
-                .is_some_and(|other| other != source)
-        {
-            return Err(DecodeError::Unsupported(
-                "multiple or dependent inter-layer references",
-            ));
-        }
-        let scale = pu
-            .config()
-            .reference_geometry()
-            .reference_scale(lower.config().reference_geometry(), true)?;
-        if binding.scale != Some(scale) {
-            return Err(DecodeError::InconsistentPicture);
         }
     }
     let temporal = pu.picture_header().ph_temporal_mvp_enabled_flag == Some(true);
@@ -515,8 +552,8 @@ impl LayeredDecoder {
                 .map(|i| {
                     let pic = output[i].as_ref().ok_or(DecodeError::MissingReference)?;
                     // §8.3.3 marks the ILRP long-term while predicting this PU.
-                    // §8.5.2.12 rejects all collocated vectors from an independent
-                    // layer whose references are all short-term.
+                    // Its vectors are unused: TMVP is off, or §8.5.2.12
+                    // excludes the independent layer's short-term vectors.
                     let lower = au.pictures().nth(i).expect("earlier PU");
                     Ok::<_, DecodeError>(Stored {
                         origin: lower.config().reference_geometry().scaling_origin(),

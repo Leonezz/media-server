@@ -8,6 +8,9 @@ mod suffix;
 
 const GROUPED: &[u8] = include_bytes!("../../../../codec/vvc/tests/vtm-grouped.vvc");
 const ILRP: &[u8] = include_bytes!("../../../../codec/vvc/tests/vtm-ilrp.vvc");
+const CHAIN: &[u8] = include_bytes!("../../../../codec/vvc/tests/vtm-ilrp-chain.vvc");
+const CHAIN_MULTI: &[u8] = include_bytes!("../../../../codec/vvc/tests/vtm-ilrp-chain-multi.vvc");
+const CHAIN_COL: &[u8] = include_bytes!("../../../../codec/vvc/tests/vtm-ilrp-chain-col.vvc");
 const SCALED_ILRP: &[u8] = include_bytes!("../../../../codec/vvc/tests/vtm-scaled-ilrp.vvc");
 const MIXED_ILRP: &[u8] = include_bytes!("../../../../codec/vvc/tests/vtm-mixed-ilrp.vvc");
 const TMVP_LOCAL: &[u8] = include_bytes!("../../../../codec/vvc/tests/vtm-tmvp-local.vvc");
@@ -156,6 +159,91 @@ fn each_output_is_selectable_in_the_middle_of_an_au_or_at_its_delayed_display() 
             assert!(s.display_time(event.id).is_none());
         }
     }
+}
+
+#[test]
+fn a_chain_replays_both_outputs_with_their_own_same_au_motion_sources() {
+    let session = open("chain.vvc", ended(CHAIN));
+    let frames = assemblies(&session).unwrap().frames();
+    let mut cursor = playback().video();
+    let mut images = Vec::new();
+    for i in [1, 2, 4, 5, 7, 8] {
+        let DecodeState::Ready(image) = select(&mut cursor, &session, i) else {
+            panic!("PU {i} not ready")
+        };
+        assert!(image.picture_hash.as_ref().is_some_and(|h| h.is_verified()));
+        assert_eq!(image.planes, ready(&mut playback().video(), &session, i));
+        let map = image.blocks.as_ref().unwrap();
+        let mut vectors = 0;
+        for cu in map.coding_units().unwrap().visible() {
+            assert_eq!(cu.unit_id, SubUnitId(frames[i].coded.start as u32));
+            if let SpatialMotion::Translational(list) = cu.motion {
+                for mv in list.into_iter().flatten() {
+                    assert_eq!(mv.source, ReferenceSource::Coded(frames[i - 1].record));
+                    assert_eq!(mv.poc, (i / 3) as i32);
+                    vectors += 1;
+                }
+            }
+        }
+        assert!(vectors > 0);
+        images.push(image.planes);
+    }
+    let graph = session.presentation();
+    let events = graph.displays();
+    assert_eq!(events.len(), images.len());
+    for (i, (event, expected)) in events.iter().zip(images).enumerate().rev() {
+        let record = graph.action(event.trigger).unwrap().record;
+        // The first pair is bumped by the middle PU. EOB drains the rest.
+        assert_eq!(record, frames[if i < 2 { 7 } else { 8 }].record);
+        let DecodeState::Ready(image) =
+            cursor.decode_selection(&session, record, VideoSelection::Display(event.id), || {
+                false
+            })
+        else {
+            panic!("missing delayed output {i}")
+        };
+        assert_eq!(image.planes, expected);
+    }
+}
+
+#[test]
+fn a_rejected_top_layer_or_a_damaged_middle_layer_cannot_publish_a_partial_chain() {
+    let baseline = open("clean.vvc", ended(CHAIN));
+    let mut cursor = playback().video();
+    let first = ready(&mut cursor, &baseline, 1);
+    let last = ready(&mut cursor, &baseline, 8);
+    for bad in [CHAIN_COL, CHAIN_MULTI] {
+        let session = open("limits.vvc", ended(&[bad, CHAIN].concat()));
+        for i in [1, 2, 8] {
+            assert!(matches!(
+                select(&mut cursor, &session, i),
+                DecodeState::Undecodable { .. }
+            ));
+        }
+        assert_eq!(ready(&mut cursor, &session, 10), first);
+        assert_eq!(ready(&mut cursor, &session, 17), last);
+    }
+    // Damage only layer 2's CABAC payload at POC 1. The error remains on
+    // that physical record even when selecting layer 3 or the following AU.
+    let session = open(
+        "damage.vvc",
+        ended(&[&CHAIN[..798], &CHAIN[807..], CHAIN].concat()),
+    );
+    let frames = assemblies(&session).unwrap().frames();
+    assert_eq!(ready(&mut cursor, &session, 1), first);
+    for i in [5, 4, 8, 7] {
+        let DecodeState::Undecodable { missing_prereq, .. } = select(&mut cursor, &session, i)
+        else {
+            panic!("PU {i} accepted a damaged dependency")
+        };
+        assert_eq!(missing_prereq.frame_id(), frames[4].record);
+        assert!(matches!(
+            yams_diagnostics::find_source::<codec_vvc::decode::DecodeError>(&missing_prereq),
+            Some(codec_vvc::decode::DecodeError::Backend(_))
+        ));
+    }
+    assert_eq!(ready(&mut cursor, &session, 1), first);
+    assert_eq!(ready(&mut cursor, &session, 17), last);
 }
 
 #[test]

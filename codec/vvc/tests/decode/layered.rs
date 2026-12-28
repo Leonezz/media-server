@@ -12,6 +12,13 @@ use codec_vvc::{
 
 const GROUPED: &[u8] = include_bytes!("../vtm-grouped.vvc");
 const ILRP: &[u8] = include_bytes!("../vtm-ilrp.vvc");
+// VTM 24.0, low-delay B, three 64² layers, OLS 2 outputs layers 2 and 3.
+// Layer 2 uses layer 0. Layer 3 selects layer 2 alone, then both lower
+// layers in the second stream, or layer 2 as ColPic in the third. The
+// initial AUD permits the dependent B slices in each stream.
+const CHAIN: &[u8] = include_bytes!("../vtm-ilrp-chain.vvc");
+const CHAIN_MULTI: &[u8] = include_bytes!("../vtm-ilrp-chain-multi.vvc");
+const CHAIN_COL: &[u8] = include_bytes!("../vtm-ilrp-chain-col.vvc");
 // VTM 24.0 low-delay B, two_layers_ELonlyILP, 64² → 96². Layer 0's
 // scaling window starts at (2, 4) luma samples. ALF, CIIP, affine and
 // Geo are off. The first AUD allows the B slice in the enhancement layer.
@@ -312,13 +319,7 @@ fn vtm_native_samples_and_hashes_match_each_pu_including_hidden_layers() {
                 } else if i > 0 || !pu.is_independent_layer() {
                     assert!(!pic.block_map().unwrap().units().is_empty());
                 }
-                for channel in 0..3 {
-                    for row in pic.rows(channel) {
-                        for sample in row {
-                            hashes[layer].update(sample.to_le_bytes());
-                        }
-                    }
-                }
+                hash_samples(&mut hashes[layer], &pic);
             }
         }
         if [
@@ -347,6 +348,16 @@ fn vtm_native_samples_and_hashes_match_each_pu_including_hidden_layers() {
             hashes.map(|hash| format!("{:x}", hash.finalize())),
             expected
         );
+    }
+}
+
+fn hash_samples(hash: &mut Sha256, picture: &Picture) {
+    for channel in 0..3 {
+        for row in picture.rows(channel) {
+            for sample in row {
+                hash.update(sample.to_le_bytes());
+            }
+        }
     }
 }
 
@@ -550,6 +561,118 @@ fn inter_layer_prediction_requires_the_exact_earlier_pu_and_supported_geometry()
         failure(decoder.decode(&scaled[1]), None),
         DecodeError::MissingReference
     ));
+}
+
+#[test]
+fn a_dependent_ilrp_reads_the_middle_picture_in_this_au_on_both_lists() {
+    let aus = projected(CHAIN);
+    let mut order = VvcLayeredOutputOrder::default();
+    let mut support = LayeredDecodeSupport::default();
+    let mut decoder = LayeredDecoder::with_block_maps(1 << 20);
+    let mut hashes = [Sha256::new(), Sha256::new(), Sha256::new()];
+    for (i, au) in aus.iter().enumerate() {
+        let ids = [i * 3, i * 3 + 1, i * 3 + 2];
+        let batches = order.observe_au(au, &ids).unwrap();
+        let upper = au.pictures().nth(2).unwrap();
+        assert_eq!(upper.direct_reference(0).unwrap().layer_id.get(), 2);
+        assert_ne!(
+            upper.picture_header().ph_temporal_mvp_enabled_flag,
+            Some(true)
+        );
+        for list in &batches[2].batch.references[0].lists {
+            assert_eq!(list.len(), 1);
+            assert!(list[0].active);
+            assert_eq!(list[0].source.id(), Some(ids[1]));
+        }
+        if i == 0 {
+            // Same POC, same dimensions, wrong physical PU on L1.
+            let mut wrong = batches.clone();
+            wrong[2].batch.references[0].lists[1][0].source =
+                VvcReferenceSource::Picture { id: ids[0], poc: 0 };
+            assert!(matches!(
+                support.advance(au, &wrong),
+                Err(DecodeError::MissingReference)
+            ));
+            // Substituting the whole pair of bindings would make the
+            // target layer and source ID agree, but not the selected RPL.
+            wrong[2].batch.references = batches[1].batch.references.clone();
+            assert!(matches!(
+                support.advance(au, &wrong),
+                Err(DecodeError::MissingReference)
+            ));
+            // The active prefix in the real slice still includes L1[0].
+            wrong[2].batch.references = batches[2].batch.references.clone();
+            wrong[2].batch.references[0].lists[1][0].active = false;
+            assert!(matches!(
+                support.advance(au, &wrong),
+                Err(DecodeError::MissingReference)
+            ));
+        }
+        support.advance(au, &batches).unwrap();
+        let pictures = decoder.decode(au).unwrap();
+        assert_eq!(pictures.len(), 3);
+        for (picture, hash) in pictures.iter().zip(&mut hashes) {
+            hash_samples(hash, picture.as_ref().unwrap());
+        }
+        verified(pictures);
+    }
+    // DecoderApp -p 0 for the hidden base and -p 2 for both output layers.
+    assert_eq!(
+        hashes.map(|h| format!("{:x}", h.finalize())),
+        [
+            "0db981f9b4189d89761da697204be77b29a4fc85cb9936e9f6c7c9ecf83ee25b",
+            "f6960ad7f48ae23fb5c7e88ef29d61137f7180043f2c5c4c4467efdbba434e04",
+            "cdc829ca5a5dbb2723e953bf5c7302d2644dcb8e32cabbd97e3c0c6a65020771",
+        ]
+    );
+}
+
+#[test]
+fn multiple_ilrps_and_a_dependent_colpic_discard_the_entire_au() {
+    let good = projected(CHAIN);
+    let mut decoder = LayeredDecoder::with_block_maps(1 << 20);
+    for (data, reason) in [
+        (CHAIN_MULTI, "multiple inter-layer reference pictures"),
+        (
+            CHAIN_COL,
+            "temporal MVP with a dependent inter-layer reference",
+        ),
+    ] {
+        let bad = projected(data);
+        let mut order = VvcLayeredOutputOrder::default();
+        let batches = order.observe_au(&bad[0], &[0, 1, 2]).unwrap();
+        let refs = &batches[2].batch.references[0];
+        if data == CHAIN_MULTI {
+            for list in &refs.lists {
+                assert_eq!(
+                    list.iter()
+                        .filter(|r| r.active)
+                        .map(|r| r.source.id())
+                        .collect::<Vec<_>>(),
+                    [Some(0), Some(1)]
+                );
+            }
+        } else {
+            assert_eq!(
+                refs.collocated,
+                Some(VvcReferenceSource::Picture { id: 1, poc: 0 })
+            );
+        }
+        verified(decoder.decode(&good[0]).unwrap());
+        assert!(matches!(
+            failure(decoder.decode(&bad[0]), Some(2)),
+            DecodeError::Unsupported(why) if why == reason
+        ));
+        for next in [&bad[1], &good[1]] {
+            assert!(matches!(
+                failure(decoder.decode(next), None),
+                DecodeError::MissingReference
+            ));
+        }
+        for au in &good {
+            verified(decoder.decode_without_block_maps(au).unwrap());
+        }
+    }
 }
 
 #[test]

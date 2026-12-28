@@ -7,6 +7,9 @@ mod suffix;
 
 const GROUPED: &[u8] = include_bytes!("../../../../codec/vvc/tests/vtm-grouped.vvc");
 const ILRP: &[u8] = include_bytes!("../../../../codec/vvc/tests/vtm-ilrp.vvc");
+const CHAIN: &[u8] = include_bytes!("../../../../codec/vvc/tests/vtm-ilrp-chain.vvc");
+const CHAIN_MULTI: &[u8] = include_bytes!("../../../../codec/vvc/tests/vtm-ilrp-chain-multi.vvc");
+const CHAIN_COL: &[u8] = include_bytes!("../../../../codec/vvc/tests/vtm-ilrp-chain-col.vvc");
 const SCALED_ILRP: &[u8] = include_bytes!("../../../../codec/vvc/tests/vtm-scaled-ilrp.vvc");
 const MIXED_ILRP: &[u8] = include_bytes!("../../../../codec/vvc/tests/vtm-mixed-ilrp.vvc");
 const SPATIAL: &[u8] = include_bytes!("../../../../codec/vvc/tests/vtm-spatial.vvc");
@@ -587,46 +590,135 @@ fn layered_outputs_have_distinct_records_no_synthetic_clock_and_one_verified_anc
 }
 
 #[test]
-fn both_lists_resolve_to_the_same_hidden_pu_without_duplicate_dependents() {
-    let session = raw(ILRP.to_vec());
-    let frames = assemblies(&session).unwrap().frames();
-    for i in 0..3 {
-        let base = &frames[2 * i];
-        let upper = &frames[2 * i + 1];
-        assert_eq!(base.group, upper.group);
-        assert!(base.coded.end <= upper.coded.start);
-        assert_eq!(key(base), (0, i as i32));
-        assert_eq!(key(upper), (1, i as i32));
-        let refs = session.picture_references(upper.record).unwrap();
-        assert_eq!(refs.slices[0].slice_type, SliceKind::B);
-        assert_eq!(
-            refs.slices[0].lists,
-            [vec![Some(base.record)], vec![Some(base.record)]]
-        );
-        assert!(refs.dpb.before.iter().any(|e| e.frame == base.record));
-        assert_eq!(
-            session
-                .reference_dependents(base.record)
-                .iter()
-                .filter(|&&id| id == upper.record)
-                .count(),
-            1
-        );
-        let PictureDetails::ReferenceSet { rps, .. } = &refs.details else {
-            panic!()
-        };
-        assert_eq!(rps.len(), 1);
-        assert_eq!(
-            rps[0].target,
-            ReferenceTarget::InterLayer {
-                layer_id: 0,
-                poc: i as i64
+fn both_lists_resolve_to_the_exact_earlier_pu_without_duplicate_dependents() {
+    for (data, layers) in [(ILRP, &[0, 1][..]), (CHAIN, &[0, 2, 3][..])] {
+        let session = raw(data.to_vec());
+        let frames = assemblies(&session).unwrap().frames();
+        assert_eq!(frames.len(), layers.len() * 3);
+        for i in 0..3 {
+            let first = i * layers.len();
+            for j in 1..layers.len() {
+                let lower = &frames[first + j - 1];
+                let upper = &frames[first + j];
+                assert_eq!(key(lower), (layers[j - 1], i as i32));
+                assert_eq!(key(upper), (layers[j], i as i32));
+                assert_ilrp(&session, lower, upper);
             }
+            if layers.len() == 3 {
+                assert!(
+                    session
+                        .reference_dependents(frames[first].record)
+                        .iter()
+                        .all(|&id| id != frames[first + 2].record)
+                );
+            }
+        }
+    }
+}
+
+fn assert_ilrp(session: &AnalysisSession, base: &FrameAssembly, upper: &FrameAssembly) {
+    let (layer_id, poc) = key(base);
+    assert_eq!(base.group, upper.group);
+    assert!(base.coded.end <= upper.coded.start);
+    let refs = session.picture_references(upper.record).unwrap();
+    assert_eq!(
+        refs.slices[0].sub_unit_id,
+        SubUnitId(upper.coded.start as u32)
+    );
+    assert_eq!(refs.slices[0].slice_type, SliceKind::B);
+    assert_eq!(
+        refs.slices[0].lists,
+        [vec![Some(base.record)], vec![Some(base.record)]]
+    );
+    assert!(refs.dpb.before.iter().any(|e| e.frame == base.record));
+    assert_eq!(
+        session
+            .reference_dependents(base.record)
+            .iter()
+            .filter(|&&id| id == upper.record)
+            .count(),
+        1
+    );
+    let PictureDetails::ReferenceSet { rps, .. } = &refs.details else {
+        panic!()
+    };
+    assert_eq!(rps.len(), 1);
+    assert_eq!(
+        rps[0].target,
+        ReferenceTarget::InterLayer {
+            layer_id,
+            poc: i64::from(poc)
+        }
+    );
+    assert!(rps[0].used);
+    assert_eq!(rps[0].source.frame_id(), Some(base.record));
+    let summary = refs.rps_summary().unwrap();
+    assert!(summary.contains(&format!(
+        "ILRP layer {layer_id} POC {poc} → #{}",
+        base.record.0
+    )));
+}
+
+#[test]
+fn a_chained_ols_keeps_the_three_layers_and_two_output_obligations_distinct() {
+    assert_eq!(targets(&raw(CHAIN.to_vec())), [1, 2]);
+    let session = raw(with_eob(CHAIN));
+    let frames = assemblies(&session).unwrap().frames();
+    assert_eq!(targets(&session), [1, 2, 4, 5, 7, 8]);
+    for (i, frame) in frames.iter().enumerate() {
+        assert_eq!(frame.reconstruction_supported, i % 3 != 0);
+        assert_eq!(
+            session.nearest_restart_before(frame.record),
+            Some(frames[0].record)
         );
-        assert!(rps[0].used);
-        assert_eq!(rps[0].source.frame_id(), Some(base.record));
-        let summary = refs.rps_summary().unwrap();
-        assert!(summary.contains(&format!("ILRP layer 0 POC {i} → #{}", base.record.0)));
+    }
+    for event in session.presentation().displays().iter() {
+        let frame = &frames[event.target.unwrap().0 as usize];
+        assert_eq!(session.display_clock_record(event.id), Some(frame.record));
+        assert!(session.display_time(event.id).is_none());
+    }
+
+    // Omit the middle PU (VCL and DPH) at POC 1. The base at that POC
+    // is present, but is not a direct reference of the top layer.
+    let gap = [&CHAIN[..783], &CHAIN[875..]].concat();
+    let broken = raw(with_eob(&gap));
+    assert_layer_failure(
+        &broken,
+        3,
+        "missing direct reference layer in this AU",
+        Some(0),
+    );
+}
+
+#[test]
+fn unsupported_inter_layer_prediction_keeps_reference_evidence_without_a_pixel_anchor() {
+    for (data, reason) in [
+        (CHAIN_MULTI, "multiple inter-layer reference pictures"),
+        (
+            CHAIN_COL,
+            "temporal MVP with a dependent inter-layer reference",
+        ),
+    ] {
+        let session = raw(with_eob(data));
+        let caps = session.track_capabilities(session.tracks[0].id).unwrap();
+        assert!(caps.indexed && caps.syntax_inspectable && !caps.preview_compatible);
+        assert!(caps.reason.as_ref().unwrap().summary().contains(reason));
+        let frames = assemblies(&session).unwrap().frames();
+        assert_eq!(targets(&session), [1, 2, 4, 5, 7, 8]);
+        for (i, frame) in frames.iter().enumerate() {
+            assert!(!frame.reconstruction_supported);
+            assert!(session.nearest_restart_before(frame.record).is_none());
+            let refs = session.picture_references(frame.record).unwrap();
+            if i % 3 == 2 {
+                let mut sources = vec![Some(frames[i - 1].record)];
+                if data == CHAIN_MULTI {
+                    sources.insert(0, Some(frames[i - 2].record));
+                }
+                for list in &refs.slices[0].lists {
+                    assert_eq!(*list, sources);
+                }
+            }
+        }
     }
 }
 
@@ -716,17 +808,27 @@ fn failure_in_one_layer_never_publishes_partial_references_or_pending_output() {
     }
     let session = raw(with_eob(&damaged));
     assert_eq!(assemblies(&session).unwrap().frames().len(), 5);
-    assert_layer_failure(&session, 3, "missing active reference picture");
+    assert_layer_failure(&session, 3, "missing active reference picture", None);
 
     // The enhancement at POC 4 still has the local reference, but the
     // actual layer-0 PU of that AU (VCL and DPH) is missing.
     let missing = [&MIXED_ILRP[..760], &MIXED_ILRP[893..]].concat();
     let session = raw(with_eob(&missing));
     assert_eq!(assemblies(&session).unwrap().frames().len(), 6);
-    assert_layer_failure(&session, 2, "missing direct reference layer in this AU");
+    assert_layer_failure(
+        &session,
+        2,
+        "missing direct reference layer in this AU",
+        None,
+    );
 }
 
-fn assert_layer_failure(session: &AnalysisSession, failure: usize, reason: &str) {
+fn assert_layer_failure(
+    session: &AnalysisSession,
+    failure: usize,
+    reason: &str,
+    hidden_layer: Option<u8>,
+) {
     let index = assemblies(session).unwrap();
     let frames = index.frames();
     assert!(session.presentation().displays().is_empty());
@@ -740,14 +842,21 @@ fn assert_layer_failure(session: &AnalysisSession, failure: usize, reason: &str)
         );
     }
     for frame in frames.range(failure..) {
-        assert!(matches!(
-            frame.syntax,
-            FrameSyntax::Vvc {
-                poc: None,
-                output: PictureOutput::Unknown,
-                ..
+        let FrameSyntax::Vvc {
+            layer, poc, output, ..
+        } = frame.syntax
+        else {
+            panic!()
+        };
+        assert_eq!(poc, None);
+        assert_eq!(
+            output,
+            if Some(layer.spatial) == hidden_layer {
+                PictureOutput::Hidden
+            } else {
+                PictureOutput::Unknown
             }
-        ));
+        );
         let error = session.reference_error(frame.record).unwrap();
         let expected = if frame.group == frames[failure].group {
             reason
