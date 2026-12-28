@@ -452,10 +452,6 @@ fn intra_row_sequence(config: &VvcConfig) -> bool {
         && !chroma_bdpcm(config)
 }
 
-fn row_controls_supported(slice: &crate::access::VvcSliceHeader) -> bool {
-    slice.controls.sh_cu_chroma_qp_offset_enabled_flag != Some(true)
-}
-
 fn inter_row_tools(config: &VvcConfig) -> bool {
     let seq = config.sequence();
     !seq.sps_affine_enabled_flag && seq.sps_sbtmvp_enabled_flag != Some(true)
@@ -476,10 +472,7 @@ fn multirow_syntax<S>(au: &CodedPicture<'_, S>, slice: &crate::access::VvcSliceH
 fn use_subset_reader<S>(au: &CodedPicture<'_, S>) -> bool {
     let [slice] = au.slices() else { return false };
     let config = au.config();
-    row_layout_supported(config)
-        && inter_row_tools(config)
-        && row_controls_supported(slice)
-        && multirow_syntax(au, slice)
+    row_layout_supported(config) && inter_row_tools(config) && multirow_syntax(au, slice)
 }
 
 // With no row synchronization the CABAC reader still owns every
@@ -497,7 +490,6 @@ fn native_filter_rows<S>(au: &CodedPicture<'_, S>) -> bool {
         .is_some_and(|f| f.sps_entropy_coding_sync_enabled_flag);
     config.picture().tile_count() == 1
         && intra_row_sequence(config)
-        && row_controls_supported(slice)
         && (intra || (!wpp && inter_row_tools(config) && walker_sequence(config).is_ok()))
         && (slice_alf(au, slice) || multirow_syntax(au, slice))
 }

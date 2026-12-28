@@ -1857,13 +1857,128 @@ fn quantization_groups_survive_resolution_changes_and_continuous_rows() {
     replay_last_with_map(&frames, &continuous);
 }
 
-fn check_mismatched_row_control(
+// VTM 24.0, 10-bit 4:2:0. Decoded chroma gradients and luma edges
+// exercise both Cb/Cr adjustments and joint CbCr residuals. The B
+// streams use global dual intra trees and different component limits.
+const WPP_CHROMA_B: &[u8] = include_bytes!("../vtm-wpp-chroma-b.vvc");
+const WPP_CHROMA_RPR: &[u8] = include_bytes!("../vtm-wpp-chroma-rpr.vvc");
+const ROW_CHROMA_B: &[u8] = include_bytes!("../vtm-row-chroma-b.vvc");
+
+#[test]
+fn wavefront_uses_all_six_chroma_entries_independently_of_luma_groups() {
+    // VTM ChromaQPAdj and ChromaQPAdj_Chroma report all six
+    // choices, including the last index in sixteen chroma CUs.
+    let pictures = check_rows(
+        WPP_CHROMA_B,
+        &[],
+        "f3405ff6655185b54767539332b5eb7a106c3afe39563127fd9585d63ecb5830",
+        [
+            "364688bad9aee26c541599bb7fbfa9ebc9f67ada8293fab98b5f5164cbdc727d",
+            "e9d8055f98912e1ef3728ff5e938193efbb0b6cc20d1f4c73ccaf240eddb93af",
+            "bdb4baa0253943563d1c244e98a1f70e6efd7a1ab684b899412f0b71de25ed50",
+        ],
+    );
+    assert_eq!(
+        trace_digest(&pictures[..1], true),
+        "289ad2f44eff6d0f09102d4eae5ca1398fde6ce6277566bcb276816a389068f5"
+    );
+    let frames = assemble(WPP_CHROMA_B);
+    let pps = frames[0].config().picture();
+    assert_eq!(pps.pps_cb_qp_offset_list, [2, -3, 4, -5, 6, -7]);
+    assert_eq!(pps.pps_cr_qp_offset_list, [-1, 2, -3, 4, -5, 6]);
+    assert_eq!(pps.pps_joint_cbcr_qp_offset_list, [2, -2, 4, -4, 6, -6]);
+    let ph = frames[1].picture_header();
+    assert_eq!(ph.ph_cu_qp_delta_subdiv_inter_slice, Some(0));
+    assert_eq!(ph.ph_cu_chroma_qp_offset_subdiv_inter_slice, Some(4));
+    replay_last_with_map(&frames, &pictures);
+}
+
+#[test]
+fn continuous_rows_apply_chroma_offsets_without_luma_deltas() {
+    let pictures = check_rows(
+        ROW_CHROMA_B,
+        &[],
+        "26709c0de1ac9eeda725f27e41dfae52fb39ebe4008e34188586005acd1b9c57",
+        [
+            "356bbcd6a6cbca8016765e6223cd030538aacc7649449e0f4b1a02176f1bdd16",
+            "68f4f53bc1dd7a6a7730f7066131a344a740f6c333cc152c7b1669a606667ec4",
+            "26a27758f2082b0a53b7cb5f803ab2b756a293f75138a1f24a2b2ea565da4a2b",
+        ],
+    );
+    assert_eq!(
+        trace_digest(&pictures[..1], true),
+        "f0b2e693e2304648af4140c9d9b4ab6b3e9b752abe21108e5fbae36499b618b7"
+    );
+    let frames = assemble(ROW_CHROMA_B);
+    for (au, picture) in frames.iter().zip(&pictures) {
+        assert!(!au.config().picture().pps_cu_qp_delta_enabled_flag);
+        assert_eq!(
+            au.slices()[0].controls.sh_cu_chroma_qp_offset_enabled_flag,
+            Some(true)
+        );
+        assert!(
+            picture
+                .block_map()
+                .unwrap()
+                .units()
+                .iter()
+                .all(|cu| cu.qp_y == cu.slice_qp_y)
+        );
+    }
+    replay_last_with_map(&frames, &pictures);
+}
+
+#[test]
+fn chroma_group_limits_follow_the_active_resampled_picture() {
+    let pictures = check_rows(
+        WPP_CHROMA_RPR,
+        &[48],
+        "72e1ac7745c6a8528bb716e1e96ce3d16a9d392de8802fbdce456bdcd2a19dfd",
+        [
+            "9814a39d8943bd592703309aeca4c9f2ed9f732cc435399f9a200affadfeb231",
+            "605ea577cd95795041af4b1ccb2759d387e98cba8a36000764524039f3c82086",
+            "dc0231c6d86920dcc24dc00816254dbe431d161983e09b42597d0852a1076f9b",
+        ],
+    );
+    assert_eq!(
+        trace_digest(&pictures[..1], true),
+        "5f887a2cf70dfe2b9d9b941d637c5b60a8bcca3c71231e88ffe29091f20ad925"
+    );
+    let frames = assemble(WPP_CHROMA_RPR);
+    assert!(
+        frames[1]
+            .config()
+            .picture()
+            .pps_joint_cbcr_qp_offset_list
+            .is_empty()
+    );
+    replay_last_with_map(&frames, &pictures);
+    // VTM also verifies POC 1 at depth 1. The 40x40 middle picture
+    // has no additional offset decision at depth 2.
+    let changed = flip_row_control(
+        WPP_CHROMA_RPR,
+        1,
+        "rbsp.ph_cu_chroma_qp_offset_subdiv_inter_slice",
+        21..24,
+    );
+    assert_eq!(
+        assemble(&changed)[1]
+            .picture_header()
+            .ph_cu_chroma_qp_offset_subdiv_inter_slice,
+        Some(1)
+    );
+    for (a, b) in alongside(&changed, BUDGET).iter().zip(&pictures) {
+        same_picture(a, b);
+        assert_eq!(a.block_map(), b.block_map());
+    }
+}
+
+fn flip_row_control(
     bytes: &'static [u8],
     index: usize,
     path: &str,
-    start: usize,
-    value: fn(&codec_vvc::access::VvcPictureHeader) -> Option<u32>,
-) {
+    bits: std::ops::Range<usize>,
+) -> Vec<u8> {
     use codec_vvc::{VvcAnnexB, VvcNaluHeader, access::VvcPictureHeader};
     use wire_codec::{WireDecode, WireInspectWith};
 
@@ -1880,20 +1995,29 @@ fn check_mismatched_row_control(
     assert_eq!(&report.parsed.unwrap(), frames[index].picture_header());
     let span = report.tree.find_by_path(path).unwrap().span;
     assert_eq!(
-        (
-            span.start.to_wire_bits() as usize,
-            span.end.to_wire_bits() as usize
-        ),
-        (start, start + 3)
+        span.start.to_wire_bits() as usize..span.end.to_wire_bits() as usize,
+        bits
     );
-    // Change only the final bit of ue(v) 011 to 010. DecoderApp
-    // rejects the unchanged CABAC data at the end of its first row.
+    // Change only the last bit of a ue(v), retaining all slice data.
     let mut damaged = bytes.to_vec();
     let last = span.end.to_wire_bits() as usize - 1;
     damaged[unit.nal_range.start + VvcNaluHeader::LEN + last / 8] ^= 0x80 >> (last % 8);
+    damaged
+}
+
+fn check_mismatched_row_control(
+    bytes: &'static [u8],
+    index: usize,
+    path: &str,
+    bits: std::ops::Range<usize>,
+    original: u32,
+    value: fn(&codec_vvc::access::VvcPictureHeader) -> Option<u32>,
+) {
+    let frames = assemble(bytes);
+    let damaged = flip_row_control(bytes, index, path, bits);
     let broken = assemble(&damaged);
-    assert_eq!(value(frames[index].picture_header()), Some(2));
-    assert_eq!(value(broken[index].picture_header()), Some(1));
+    assert_eq!(value(frames[index].picture_header()), Some(original));
+    assert_eq!(value(broken[index].picture_header()), Some(original - 1));
     for mut decoder in [Decoder::default(), Decoder::with_block_maps(BUDGET)] {
         for frame in &broken[..index] {
             decoder.decode_without_block_map(frame).unwrap().unwrap();
@@ -1928,7 +2052,8 @@ fn changing_only_the_picture_split_limit_invalidates_the_first_cabac_row() {
         PARTITION_PH,
         5,
         "rbsp.ph_log2_diff_max_bt_min_qt_inter_slice",
-        22,
+        22..25,
+        2,
         |ph| ph.ph_log2_diff_max_bt_min_qt_inter_slice,
     );
 }
@@ -1939,8 +2064,17 @@ fn changing_only_the_quantization_group_depth_invalidates_the_first_cabac_row() 
         WPP_QG_B,
         1,
         "rbsp.ph_cu_qp_delta_subdiv_inter_slice",
-        14,
+        14..17,
+        2,
         |ph| ph.ph_cu_qp_delta_subdiv_inter_slice,
+    );
+    check_mismatched_row_control(
+        WPP_CHROMA_B,
+        1,
+        "rbsp.ph_cu_chroma_qp_offset_subdiv_inter_slice",
+        15..20,
+        4,
+        |ph| ph.ph_cu_chroma_qp_offset_subdiv_inter_slice,
     );
 }
 

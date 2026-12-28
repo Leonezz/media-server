@@ -23,7 +23,7 @@ use oxideav_h266::{
     sao_syntax::{SaoCtxs, SaoSyntaxConfig, decode_sao_ctb},
 };
 
-use super::{DecodeError, Leaves, Result, backend, tiles::Subsets};
+use super::{DecodeError, Leaves, QpSubdivisions, Result, backend, tiles::Subsets};
 
 // Keep only this CTU and the previous CTU row's bottom edge. The first
 // row and column are availability sentinels at a slice or tile edge.
@@ -162,7 +162,7 @@ impl<'a, 's> Reader<'a, 's> {
         layout: CtuLayout,
         data: &'s mut Subsets<'a>,
         alf: Option<AlfSyntaxConfig>,
-        qp_subdiv: Option<u32>,
+        qp_subdiv: QpSubdivisions,
     ) -> Result<Self> {
         if !matches!(layout.ctb_size_y, 32 | 64 | 128) {
             return Err(DecodeError::InconsistentPicture);
@@ -211,8 +211,8 @@ impl<'a, 's> Reader<'a, 's> {
             splits,
             neighbours: Neighbours::new(layout.ctb_size_y, layout.pic_width_in_ctbs_y),
             tools,
-            qp: qp_subdiv.map(|subdiv| {
-                qp::Groups::new(subdiv, walker.slice_qp_y().0, sps.sps_bitdepth_minus8)
+            qp: (qp_subdiv.luma.is_some() || qp_subdiv.chroma.is_some()).then(|| {
+                qp::Groups::new(qp_subdiv, walker.slice_qp_y().0, sps.sps_bitdepth_minus8)
             }),
             chroma: (!tools.slice_is_inter && tools.qtbtt_dual_tree_intra).then(|| Chroma {
                 splits: SplitConstraints::intra_chroma(
@@ -305,7 +305,7 @@ impl<'a, 's> Reader<'a, 's> {
             && size > 64
             && let Some(qp) = &mut self.qp
         {
-            qp.enter(root, false, &self.neighbours);
+            qp.enter(root, false, Branch::Joint(Modes::All), &self.neighbours);
         }
         if let Some(chroma) = &mut self.chroma {
             chroma.neighbours.begin(ctu.x_ctb);
@@ -370,10 +370,8 @@ impl<'a, 's> Reader<'a, 's> {
         if cu.w < 4 || cu.h < 4 {
             return Err(DecodeError::InconsistentPicture);
         }
-        if parent.kind() != TreeType::DualTreeChroma
-            && let Some(qp) = &mut self.qp
-        {
-            qp.enter(cu, middle_tt.is_some(), &self.neighbours);
+        if let Some(qp) = &mut self.qp {
+            qp.enter(cu, middle_tt.is_some(), parent, &self.neighbours);
         }
         // Each branch at least halves one dimension. A 128x128
         // root can descend at most ten levels before the 4x4 floor.
@@ -473,7 +471,9 @@ impl<'a, 's> Reader<'a, 's> {
         };
         let mut residual = LeafCuResidual::default();
         let mut tools = self.tools;
-        tools.cu_qp_delta_already_coded = self.qp.as_ref().is_some_and(|qp| qp.coded());
+        if let Some(qp) = &self.qp {
+            qp.prepare(&mut tools, &mut info);
+        }
         let mut reader = LeafCuReader::new(&mut self.arith, &mut self.ctx.leaf, tools)
             .with_tree_type(tree)
             .with_mode_type(modes as u8);
@@ -504,16 +504,19 @@ impl<'a, 's> Reader<'a, 's> {
             // §8.7.1. A chroma leaf uses QpY at its luma centre
             // without advancing the luma predictor.
             info.cu_qp_delta_val = i32::from(self.neighbours.cells[centre].qp_delta);
-            if let Some(chroma) = &mut self.chroma {
-                chroma.neighbours.commit(cu, &info);
-            }
         } else {
             reader
                 .decode(&mut info, &mut residual, &self.neighbours.leaf(cu))
                 .map_err(backend)?;
-            if let Some(qp) = &mut self.qp {
-                qp.commit(&mut info)?;
+        }
+        if let Some(qp) = &mut self.qp {
+            qp.commit(&mut info)?;
+        }
+        if tree == TreeType::DualTreeChroma {
+            if let Some(chroma) = &mut self.chroma {
+                chroma.neighbours.commit(cu, &info);
             }
+        } else {
             self.neighbours.commit(cu, &info);
         }
         let size = self.size;

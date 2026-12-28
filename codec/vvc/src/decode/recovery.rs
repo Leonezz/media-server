@@ -414,16 +414,9 @@ impl Recovery {
             let col = au.slices()[i].collocated_reference(au.picture_header());
             let weights = prediction_weights(&pps, &ph, sh)?;
             let alf = alf_syntax(sps.sps_chroma_format_idc, sh, &filters);
-            let qp_subdiv = if sh.sh_slice_type == SliceType::I {
-                au.picture_header().ph_cu_qp_delta_subdiv_intra_slice
-            } else {
-                au.picture_header().ph_cu_qp_delta_subdiv_inter_slice
-            };
-            if qp_subdiv.is_some() != pps.pps_cu_qp_delta_enabled_flag {
-                return Err(DecodeError::InconsistentPicture);
-            }
+            let qp_subdiv = QpSubdivisions::for_slice(au.picture_header(), &pps, sh)?;
             for walker in std::iter::once(&mut walker).chain(syntax.iter_mut()) {
-                configure_slice(walker, qp_subdiv, &ph, sh);
+                qp_subdiv.configure(walker);
                 if !subsets && let Some(cfg) = alf {
                     walker.set_alf_decode(cfg);
                 }
@@ -708,6 +701,11 @@ fn parse_headers<T>(
             if sh.sh_slice_type != kind
                 || sh.pic_level_slice_idx != slice.picture_address()
                 || sh.sh_qp_delta != slice.controls.sh_qp_delta.unwrap_or_default()
+                || sh.sh_cu_chroma_qp_offset_enabled_flag
+                    != slice
+                        .controls
+                        .sh_cu_chroma_qp_offset_enabled_flag
+                        .unwrap_or_default()
                 || sh.sh_entry_point_offsets.iter().copied().ne(slice
                     .controls
                     .sh_entry_point_offset_minus1
@@ -962,22 +960,50 @@ fn prediction_weights(
     Ok(Some(ExplicitWpTables::from_pred_weight_table(table)))
 }
 
-fn configure_slice(
-    walker: &mut CtuWalker<'_, '_>,
-    qp_subdiv: Option<u32>,
-    ph: &PictureHeader,
-    sh: &StatefulSliceHeader,
-) {
-    let intra = sh.sh_slice_type == SliceType::I;
-    if let Some(subdiv) = qp_subdiv {
-        walker.set_cu_qp_delta_subdiv(subdiv);
-    }
-    if sh.sh_cu_chroma_qp_offset_enabled_flag {
-        walker.set_cu_chroma_qp_offset_subdiv(if intra {
-            ph.ph_cu_chroma_qp_offset_subdiv_intra_slice
+// §7.4.3.8. The PH limits can differ by slice type and component.
+// A chroma list may be present in the PPS yet disabled in this slice.
+#[derive(Clone, Copy)]
+struct QpSubdivisions {
+    luma: Option<u32>,
+    chroma: Option<u32>,
+}
+
+impl QpSubdivisions {
+    fn for_slice(
+        ph: &crate::access::VvcPictureHeader,
+        pps: &PicParameterSet,
+        sh: &StatefulSliceHeader,
+    ) -> Result<Self> {
+        let (luma, chroma) = if sh.sh_slice_type == SliceType::I {
+            (
+                ph.ph_cu_qp_delta_subdiv_intra_slice,
+                ph.ph_cu_chroma_qp_offset_subdiv_intra_slice,
+            )
         } else {
-            ph.ph_cu_chroma_qp_offset_subdiv_inter_slice
-        });
+            (
+                ph.ph_cu_qp_delta_subdiv_inter_slice,
+                ph.ph_cu_chroma_qp_offset_subdiv_inter_slice,
+            )
+        };
+        if luma.is_some() != pps.pps_cu_qp_delta_enabled_flag
+            || chroma.is_some() != pps.pps_cu_chroma_qp_offset_list_enabled_flag
+            || sh.sh_cu_chroma_qp_offset_enabled_flag && chroma.is_none()
+        {
+            return Err(DecodeError::InconsistentPicture);
+        }
+        Ok(Self {
+            luma,
+            chroma: chroma.filter(|_| sh.sh_cu_chroma_qp_offset_enabled_flag),
+        })
+    }
+
+    fn configure(self, walker: &mut CtuWalker<'_, '_>) {
+        if let Some(subdiv) = self.luma {
+            walker.set_cu_qp_delta_subdiv(subdiv);
+        }
+        if let Some(subdiv) = self.chroma {
+            walker.set_cu_chroma_qp_offset_subdiv(subdiv);
+        }
     }
 }
 
