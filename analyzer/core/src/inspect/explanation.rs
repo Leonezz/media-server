@@ -32,6 +32,7 @@ pub struct CompositionClock {
 pub struct LengthRead<'a> {
     pub prefix: &'a SyntaxNode,
     pub payload: &'a SyntaxNode,
+    /// Declared child extent, excluding any counted prefix bytes.
     pub declared_bytes: u32,
     pub available_bytes: u32,
     pub progress: PayloadProgress,
@@ -59,7 +60,7 @@ impl<'a> LengthRead<'a> {
         let (NodeStatus::Ok, SyntaxValue::UInt(n)) = (prefix.status, &prefix.value) else {
             return None;
         };
-        let declared_bytes = u32::try_from(*n).ok()?;
+        let declared_bytes = bound.encoding.payload_bytes(u32::try_from(*n).ok()?).ok()?;
         let available_bytes = match bound.progress {
             PayloadProgress::ShortBy(0) => return None,
             PayloadProgress::ShortBy(missing) => declared_bytes.checked_sub(missing)?,
@@ -321,6 +322,7 @@ mod tests {
             payload.status = status;
             payload.span = BitSpan::from_byte_range(1, 2);
             tree.length_bounds.push(LengthBound {
+                encoding: wire_codec::LengthPrefix::U8,
                 prefix: prefix.id,
                 payload: payload.id,
                 progress,
@@ -341,6 +343,14 @@ mod tests {
                 read.payload.id
             );
         }
+        // A total extent of six and a payload of four describe the same child.
+        tree.length_bounds[1].encoding = wire_codec::LengthPrefix::U16BeInclusive;
+        tree.nodes[2].value = SyntaxValue::UInt(6);
+        let read = LengthRead::at(&tree, NodeId(2)).unwrap();
+        assert_eq!((read.declared_bytes, read.available_bytes), (4, 1));
+        assert_eq!(read.prefix.value, SyntaxValue::UInt(6));
+        tree.nodes[2].value = SyntaxValue::UInt(1);
+        assert!(LengthRead::at(&tree, NodeId(2)).is_none());
         tree.nodes[0].status = NodeStatus::Truncated;
         tree.nodes.pop();
         assert!(LengthRead::at(&tree, NodeId(1)).is_none());

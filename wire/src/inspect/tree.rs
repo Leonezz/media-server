@@ -277,7 +277,9 @@ pub enum PayloadProgress {
 /// with a complete length field. Both identifiers belong to the same tree.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct LengthBound {
-    /// Unsigned declared payload size. The node's coding carries the prefix width.
+    /// Encoding used by the read, including whether the length counts its own bytes.
+    pub encoding: crate::LengthPrefix,
+    /// Raw unsigned length as received.
     pub prefix: NodeId,
     /// Bounded scope, or the attempted span of the available bytes on short input.
     pub payload: NodeId,
