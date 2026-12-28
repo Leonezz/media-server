@@ -377,7 +377,7 @@ impl<T> LayerOutput<T> {
             self.open_limit = Some(hint);
         }
         self.pending.retain_mut(|entry| {
-            entry.slots &= transition.available;
+            entry.slots &= transition.available();
             entry.slots != 0
         });
         if info.restricted_prediction_switch == Some(true) {

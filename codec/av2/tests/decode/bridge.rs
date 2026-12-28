@@ -299,6 +299,45 @@ fn cases() -> Vec<(&'static str, Vec<u8>, &'static str)> {
         ],
         "49515603cbd655b9ea2e23519e1f44d84e96805412324b43d4ab878195e067ef",
     );
+    // Redisplay a bridge, then code a native switch with that producer
+    // still live. The switch carries its own complete reference list.
+    add(
+        "native-bridge-switch",
+        &[
+            &NATIVE[..121],
+            &[
+                0x03, 0x30, 0xc0, 0x0c, 0x01, 0x08, 0x0c, 0x28, 0xe8, 0x2f, 0xf2, 0x3f, 0xfc, 0x84,
+                0x00, 0xf0, 0x06, 0x00, 0x81,
+            ],
+        ],
+        "4a30ff1df5109e18dc0185d90ed18bfefa0b2bd3d142aa0135e2d463e9f87693",
+    );
+    // Slot 0 holds the named long-term key. Redisplay the downscaled
+    // bridge from slot 1, then let RAS import 0 and overwrite 1..7.
+    let mut seq = NATIVE[2..26].to_vec();
+    seq[15] = 0xa3; // long_term_frame_id_bits = 3
+    seq[19] = 0x9f; // full refresh masks
+    for (name, flags) in [("bridge-ras", 0xe2), ("bridge-restricted-ras", 0xf2)] {
+        add(
+            name,
+            &[
+                &NATIVE[..2],
+                &seq,
+                &[
+                    0x58, 0x10, 0xe6, 0, 0xe4, 0x80, 0x28, 0x71, 0x31, 0xa2, 0x14, 0xc0, 0,
+                ],
+                &NATIVE[38..114],
+                &NATIVE[..2],
+                &[5, 0x4c, 0x88, 0x13, 0xef, 0xc0, 3, 0x30, 0xc8, 0x0c],
+                &NATIVE[..2],
+                &seq,
+                &[
+                    0x0b, 0x54, flags, 0x20, 0x88, 0xff, 0xf2, 0x10, 3, 0xc0, 0x18, 0x81,
+                ],
+            ],
+            "78bfe4c4dba00eafaef353a0e06bcfbe73d173063fe3b964274311d2fc79cb4f",
+        );
+    }
     add(
         "read-bridge",
         &[&NATIVE[..121], COPY32],

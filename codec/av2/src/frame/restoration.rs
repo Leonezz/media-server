@@ -4,7 +4,6 @@ use wire_codec::{BitCursor, InspectLabel, WireSchema};
 use super::{
     FrameToolsInput,
     codes::{Av2Subexp, index},
-    key::SwitchControl,
 };
 use crate::{
     errors::{Av2CodecError, Av2CodecResult},
@@ -279,8 +278,7 @@ pub struct Av2RestorationPlane {
 }
 
 impl Av2RestorationPlane {
-    /// Resolve the frame bank in class order before changing the match
-    /// dictionary. §5.20.10.6 excludes all prior pictures on SWITCH_FRAME.
+    /// Check the reconstructed frame bank in class order. §5.20.10.6 excludes all prior pictures on SWITCH_FRAME.
     #[cfg(feature = "decode")]
     pub(crate) fn switch_filters(
         &self,
@@ -321,7 +319,6 @@ impl Av2RestorationPlane {
         b: &mut B,
         ctx: &FrameToolsInput<'_>,
         plane: usize,
-        before_switch_control: &mut impl FnMut(SwitchControl, &B),
     ) -> Av2CodecResult<Self> {
         use Av2RestorationType as Tool;
         let f = Self::F;
@@ -350,9 +347,6 @@ impl Av2RestorationPlane {
         };
         let frame_filters_on = matches!(restoration_type, Tool::WienerNonsep | Tool::Switchable)
             && b.bit(f.frame_filters_on)?;
-        if frame_filters_on && ctx.is_switch() {
-            before_switch_control(SwitchControl::WienerTemporal(plane), b);
-        }
         let mut num_filter_classes_idx = None;
         let mut rst_ref_pic_idx = None;
         let class_count = if !frame_filters_on {
@@ -411,7 +405,7 @@ impl Av2RestorationPlane {
         let bank_limit = if has_pc { 64 } else { 16 };
         let max_refs = bank_limit - classes - if has_pc_group { 16 } else { 0 };
         let num_refs = if ctx.is_inter() {
-            Self::reference_classes(ctx, plane, false)
+            Self::reference_classes(ctx, plane)
         } else {
             0
         };
@@ -448,10 +442,10 @@ impl Av2RestorationPlane {
 
     // At most seven pictures, each with at most sixteen luma classes or
     // one class on each chroma plane. Both chroma banks are searched.
-    fn reference_classes(ctx: &FrameToolsInput<'_>, plane: usize, include_restricted: bool) -> u8 {
+    fn reference_classes(ctx: &FrameToolsInput<'_>, plane: usize) -> u8 {
         ctx.references
             .iter()
-            .filter(|p| include_restricted || p.order_hint >= 0)
+            .filter(|p| p.order_hint >= 0)
             .map(|p| {
                 if plane == 0 {
                     p.filter_classes[0]
@@ -492,13 +486,12 @@ impl Av2Restoration {
     pub(super) fn parse<B: BitCursor>(
         b: &mut B,
         ctx: &FrameToolsInput<'_>,
-        before_switch_control: &mut impl FnMut(SwitchControl, &B),
     ) -> Av2CodecResult<Self> {
         let f = Self::F;
         let mut planes = Vec::with_capacity(ctx.planes());
         for plane in 0..ctx.planes() {
             planes.push(b.scope_indexed(f.planes, plane as u32, |b| {
-                Av2RestorationPlane::parse(b, ctx, plane, before_switch_control)
+                Av2RestorationPlane::parse(b, ctx, plane)
             })?);
         }
         let enabled = |p: &Av2RestorationPlane| p.restoration_type != Av2RestorationType::None;
@@ -558,16 +551,9 @@ impl Av2Restoration {
         }
         for (plane, p) in planes.iter_mut().enumerate() {
             if p.frame_filters_on && p.rst_ref_pic_idx.is_none() {
-                if ctx.is_switch() {
-                    let classes = Av2RestorationPlane::reference_classes(ctx, plane, true);
-                    before_switch_control(SwitchControl::WienerStart(plane, classes), b);
-                }
                 b.scope_indexed(f.frame_filters, plane as u32, |b| {
                     p.read_filters(b, ctx, plane)
                 })?;
-                if ctx.is_switch() {
-                    before_switch_control(SwitchControl::WienerEnd(plane), b);
-                }
             }
         }
         Ok(Self {

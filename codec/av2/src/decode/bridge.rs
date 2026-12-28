@@ -56,7 +56,7 @@ impl References {
     // used after the reference becomes unavailable.
     pub(super) fn prepare(&mut self, transition: OutputTransition) {
         for (i, position) in self.slots.iter_mut().enumerate() {
-            if transition.available & (1 << i) == 0 {
+            if transition.available() & (1 << i) == 0 {
                 *position = None;
             }
         }

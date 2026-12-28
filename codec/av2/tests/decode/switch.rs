@@ -640,6 +640,8 @@ const WIENER_CASES: &[(Av2ObuType, &[Wiener], &str)] = {
         (Switch, &[NoPc(1), NoPc(1)], REPEATED_HASH),
         (RasFrame, &[NoPc(1)], WIENER_HASH),
         (Switch, &[NoPc(4), NoPc(12)], REPEATED_HASH),
+        (Switch, &[NoPc(16)], WIENER_HASH),
+        (Switch, &[NoPc(12), NoPc(12)], REPEATED_HASH),
     ]
 };
 
@@ -677,20 +679,6 @@ fn switch_wiener_matches_keep_their_original_predictors() {
             }
         }
         assert_eq!(pixel_hash(&decode(&units)), hash, "{kind:?} {models:?}");
-    }
-}
-
-#[test]
-fn an_unrepresentable_wiener_group_is_rejected_before_decoding() {
-    use Wiener::NoPc;
-    for models in [&[NoPc(16)][..], &[NoPc(12), NoPc(12)][..]] {
-        let units = wiener_units(Av2ObuType::Switch, models);
-        assert!(matches!(
-            check_unit(units.last().unwrap()),
-            Err(DecodeError::Unsupported(
-                "switch Wiener predictor bank with an empty or overflowing backend group"
-            ))
-        ));
     }
 }
 
@@ -917,20 +905,6 @@ fn nested_hints(at_limit: bool, use_mvs: bool) -> Vec<Av2TemporalUnit> {
     assemble(&raw, &[(0, raw.len())])
 }
 
-fn rejects_last(units: &[Av2TemporalUnit], reason: &str) {
-    let (last, prefix) = units.split_last().unwrap();
-    let mut decoder = Decoder::default();
-    for unit in prefix {
-        decoder.decode_frame(unit, 0).unwrap();
-    }
-    for result in [check_unit(last), decoder.decode_frame(last, 0).map(|_| ())] {
-        assert!(
-            matches!(result, Err(DecodeError::Unsupported(s)) if s == reason),
-            "{result:?}"
-        );
-    }
-}
-
 #[test]
 fn temporal_sources_keep_their_extended_hints_after_the_slot_is_replaced() {
     for (at_limit, use_mvs) in [(true, true), (false, false), (false, true)] {
@@ -1010,92 +984,126 @@ fn after_restricted(kind: Av2ObuType, old_key: bool, use_mvs: bool) -> Vec<Av2Te
 }
 
 #[test]
-fn a_restricted_switch_allows_new_samples_but_cannot_supply_old_motion() {
+fn restricted_sources_supply_samples_without_motion_history() {
     for kind in [Av2ObuType::Switch, Av2ObuType::RasFrame] {
-        let units = after_restricted(kind, false, false);
-        assert_eq!(pixel_hash(&decode(&units)), expected(kind, false));
-        rejects_last(
-            &after_restricted(kind, false, true),
-            "motion-field ordering with a switch reference",
-        );
+        for use_mvs in [false, true] {
+            let units = after_restricted(kind, false, use_mvs);
+            assert_eq!(pixel_hash(&decode(&units)), expected(kind, false));
+        }
     }
-    rejects_last(
-        &after_restricted(Av2ObuType::RasFrame, true, false),
-        "inter prediction from restricted reference pictures",
-    );
+    let kind = Av2ObuType::RasFrame;
+    for use_mvs in [false, true] {
+        let units = after_restricted(kind, true, use_mvs);
+        assert_eq!(pixel_hash(&decode(&units)), expected(kind, false));
+    }
 }
 
-fn compare_avm(units: &[Av2TemporalUnit], expected: &str, supported: bool) {
+// AVM v1.0.0 --enable-sframe=1, 8-bit I420 ramps and moving patterns.
+// The first three use distance 2, lag 0 and QP 116. The last uses distance
+// 4, lag 10 and QP 96. Repeat the identical SH before each RAS (§7.3.8.1).
+// avmdec produces the same display bytes with and without the repetition.
+const NATIVE_SWITCHES: &[(&[u8], usize, &str)] = &[
+    (
+        include_bytes!("../data/avm-switch-explicit.obu"),
+        6,
+        "1b4fd8b3e800afe795363a8c21be9b1d077e836e3d0620b8ccb3dcca98ce8210",
+    ),
+    (
+        include_bytes!("../data/avm-ras-restricted.obu"),
+        6,
+        "510a1553ed364289f63f4bb529569b16d20d86837c8ab095479207d61d2e2cec",
+    ),
+    (
+        include_bytes!("../data/avm-ras-unrestricted.obu"),
+        6,
+        "7959dca1c8179b5d519e39386c832be03dfc5ca454e4cd99a963439cef775e7d",
+    ),
+    (
+        include_bytes!("../data/avm-ras-reordered.obu"),
+        11,
+        "58b57ee4d7692a0c0ec4b0d4ab4b74e8a90fb115b8409c5bfd98eeb011d4bd5c",
+    ),
+];
+
+#[test]
+fn switch_history_survives_motion_projection_and_display_reordering() {
+    for &(bytes, displays, digest) in NATIVE_SWITCHES {
+        let units = assemble(bytes, &[(0, bytes.len())]);
+        for unit in &units {
+            check_unit(unit).unwrap();
+        }
+        let (shown, pixels) = mlayer::rendered(&units, OutputMode::Reconstruction);
+        assert_eq!(shown.len(), displays);
+        assert_eq!(format!("{:x}", Sha256::digest(&pixels)), digest);
+    }
+}
+
+fn compare_avm(units: &[Av2TemporalUnit], expected: &str) {
     let reference = grain::avm_output(units, OutputMode::Reconstruction);
     let seq = &units[0].frames()[0].config().syntax().prefix;
     let area = seq.max_frame_width() as usize * seq.max_frame_height() as usize;
     assert_eq!(reference.len(), units.len() * area * 3 / 2);
     assert_eq!(format!("{:x}", Sha256::digest(&reference)), expected);
-    if supported {
-        let mut offset = 0;
-        for_each_chunk(&decode(units), |bytes| {
-            let end = offset + bytes.len();
-            assert_eq!(bytes, &reference[offset..end], "at byte {offset}");
-            offset = end;
-        });
-        assert_eq!(offset, reference.len());
-    }
+    let mut offset = 0;
+    for_each_chunk(&decode(units), |bytes| {
+        let end = offset + bytes.len();
+        assert_eq!(bytes, &reference[offset..end], "at byte {offset}");
+        offset = end;
+    });
+    assert_eq!(offset, reference.len());
 }
 
 #[test]
 #[ignore = "requires the AVM v1.0.0 avmdec reference decoder on PATH"]
 fn switch_and_ras_predictions_match_the_reference_digests() {
-    use Wiener::NoPc;
+    for &(bytes, _, digest) in NATIVE_SWITCHES {
+        let units = assemble(bytes, &[(0, bytes.len())]);
+        let reference = grain::avm_output(&units, OutputMode::Reconstruction);
+        assert_eq!(format!("{:x}", Sha256::digest(&reference)), digest);
+        assert_eq!(
+            mlayer::rendered(&units, OutputMode::Reconstruction).1,
+            reference
+        );
+    }
     for width in [7, 8] {
-        compare_avm(&gdf_after_reset(width), AFTER_RESET_HASH, true);
+        compare_avm(&gdf_after_reset(width), AFTER_RESET_HASH);
     }
     for (at_limit, use_mvs) in [(true, true), (false, false), (false, true)] {
         compare_avm(
             &nested_hints(at_limit, use_mvs),
             expected(Av2ObuType::Switch, false),
-            true,
         );
     }
-    compare_avm(
-        &after_restricted(Av2ObuType::RasFrame, true, false),
-        expected(Av2ObuType::RasFrame, false),
-        false,
-    );
+    for use_mvs in [false, true] {
+        compare_avm(
+            &after_restricted(Av2ObuType::RasFrame, true, use_mvs),
+            expected(Av2ObuType::RasFrame, false),
+        );
+    }
     for &(obu, _, hash) in CHROMA_CCSO {
-        compare_avm(&chroma_ccso_units(obu), hash, true);
+        compare_avm(&chroma_ccso_units(obu), hash);
     }
     for &(kind, models, hash) in WIENER_CASES {
-        compare_avm(&wiener_units(kind, models), hash, true);
+        compare_avm(&wiener_units(kind, models), hash);
     }
-    compare_avm(
-        &wiener_units(Av2ObuType::Switch, &[NoPc(16)]),
-        WIENER_HASH,
-        false,
-    );
-    compare_avm(
-        &wiener_units(Av2ObuType::Switch, &[NoPc(12), NoPc(12)]),
-        REPEATED_HASH,
-        false,
-    );
     for kind in [Av2ObuType::Switch, Av2ObuType::RasFrame] {
         let (units, hash) = moving_units(kind, None);
-        compare_avm(&units, hash, true);
+        compare_avm(&units, hash);
         for width in [2, 3] {
-            compare_avm(&short_switch(kind, width).0, hash, true);
+            compare_avm(&short_switch(kind, width).0, hash);
         }
         for seq in temporal_sequences(kind) {
-            compare_avm(&moving_units(kind, Some(&seq)).0, hash, true);
+            compare_avm(&moving_units(kind, Some(&seq)).0, hash);
         }
-        compare_avm(&ccso_units(kind), CCSO_HASH, true);
+        compare_avm(&ccso_units(kind), CCSO_HASH);
         for use_mvs in [false, true] {
             compare_avm(
                 &after_restricted(kind, false, use_mvs),
                 expected(kind, false),
-                !use_mvs,
             );
         }
         for &(hint, restricted, hash) in GDF_CASES {
-            compare_avm(&gdf_units(kind, hint, restricted), hash, true);
+            compare_avm(&gdf_units(kind, hint, restricted), hash);
         }
         for restricted in [false, true] {
             for tools in [
@@ -1105,10 +1113,10 @@ fn switch_and_ras_predictions_match_the_reference_digests() {
             ] {
                 let units = switch_units(kind, tools, restricted);
                 let model = matches!(tools, StaticTools::Motion) && !restricted;
-                compare_avm(&units, expected(kind, model), true);
+                compare_avm(&units, expected(kind, model));
             }
             let units = switch_units(kind, StaticTools::Gdf, restricted);
-            compare_avm(&units, gdf_hash(kind, restricted), true);
+            compare_avm(&units, gdf_hash(kind, restricted));
         }
     }
 }

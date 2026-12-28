@@ -173,8 +173,14 @@ fn check_frame(frame: &Av2CodedFrame, other: u64) -> Result<u64, DecodeError> {
     if frame.info().missing_reference_history() {
         return Err(DecodeError::MissingReference);
     }
-    switch::check(frame)?;
     let info = frame.info();
+    if info.restricted_prediction_switch.is_some()
+        && (info.reference_slots().is_none_or(<[u8]>::is_empty) || info.refresh_mask().is_none())
+    {
+        return Err(DecodeError::Unsupported(
+            "switch frames without resolved reference slots",
+        ));
+    }
     mlayer::check(frame)?;
     if info.tile_groups.len() > 1 && (!info.has_all_tiles() || info.tile_size_field_bit().is_none())
     {
@@ -228,7 +234,8 @@ fn check_frame(frame: &Av2CodedFrame, other: u64) -> Result<u64, DecodeError> {
             .as_ref()
             .is_some_and(|p| p.reference_map_bit.is_some());
         let supported = match frame.header().obu_type {
-            Av2ObuType::OpenLoopKey => true,
+            // Switch and RAS always select explicit slots (§5.18.2).
+            Av2ObuType::OpenLoopKey | Av2ObuType::Switch | Av2ObuType::RasFrame => true,
             Av2ObuType::RegularTileGroup => info.frame_is_inter != Some(true) || mapped,
             // Leading tiles may coexist with a bridge. Until their tile
             // decoding is verified for a bridge source, check every slot.
@@ -384,7 +391,6 @@ mod mlayer;
 mod projection;
 #[cfg(feature = "decode")]
 mod quantization;
-mod switch;
 
 #[cfg(feature = "decode")]
 mod grain;
@@ -868,10 +874,10 @@ fn backend_picture(
     decoder.send_projected_frame(
         data,
         rav2d::OrderHintContext {
-            valid_slots: transition.available,
+            valid_slots: transition.occupied,
             embedded_layers: seq.embedded_dependencies(m),
             temporal_layers: seq.temporal_dependencies(m, t),
-            restricted_switch: frame.info().restricted_prediction_switch == Some(true),
+            restricted_references: frame.info().restricted_references,
         },
     )?;
     let picture = match capture {

@@ -183,8 +183,11 @@ pub(super) struct ReferenceView<'a> {
 /// describe the same reference state as the frame parser and producer map.
 #[derive(Debug, Clone, Copy)]
 pub(crate) struct OutputTransition {
-    /// Valid, unrestricted slots after OLK invalidation, before a switch.
-    pub available: u16,
+    /// Physical references after OLK invalidation. Restricted long-term
+    /// pictures still participate in RAS imports and inferred refresh.
+    pub occupied: u16,
+    /// References already restricted before this instruction.
+    previously_restricted: u16,
     /// Slots whose order hints become restricted during this instruction.
     pub restricted: u16,
     /// Slots written with a valid copy of this reconstruction.
@@ -197,6 +200,13 @@ pub(crate) struct OutputTransition {
     pub retained_samples: u64,
     /// A derived SEF orders the selected picture using its original M layer.
     pub output_mlayer: u8,
+}
+
+impl OutputTransition {
+    /// Available for ordering before this instruction applies a new restriction.
+    pub(crate) fn available(self) -> u16 {
+        self.occupied & !self.previously_restricted
+    }
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -325,11 +335,15 @@ impl Av2ReferenceState {
         first_picture_in_tu: bool,
     ) -> Av2CodecResult<Option<OutputTransition>> {
         let restricted = self.prepare_frame(frame, first_picture_in_tu);
-        let mut available = restricted;
+        let mut occupied = 0;
+        let mut previously_restricted = 0;
         let mut bridge_slots = 0;
         for (i, slot) in self.slots.iter().enumerate() {
-            if slot.is_some_and(|p| p.order_hint != RESTRICTED_OH) {
-                available |= 1 << i;
+            if let Some(p) = slot {
+                occupied |= 1 << i;
+                if p.order_hint == RESTRICTED_OH && restricted & (1 << i) == 0 {
+                    previously_restricted |= 1 << i;
+                }
             }
             if slot.is_some_and(|p| p.header.obu_type == Kind::BridgeFrame) {
                 bridge_slots |= 1 << i;
@@ -369,7 +383,8 @@ impl Av2ReferenceState {
             return Ok(None);
         }
         Ok(output_mlayer.map(|output_mlayer| OutputTransition {
-            available,
+            occupied,
+            previously_restricted,
             restricted,
             stored,
             bridge_slots,

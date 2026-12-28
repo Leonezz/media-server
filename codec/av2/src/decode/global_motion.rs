@@ -166,7 +166,7 @@ impl History {
                 .ok_or(DecodeError::MissingReference)?;
         }
         let mut adjustments = Adjustments {
-            default_predictor: base.distance == 0 || (gm.is_some() && info.switch_header.is_some()),
+            default_predictor: base.distance == 0,
             inferred_identity: 0,
         };
         let predictor = gm.map(|g| {

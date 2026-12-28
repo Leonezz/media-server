@@ -391,11 +391,6 @@ pub(super) fn write_tools(
     }
     if let Some(distance) = info.deblocking_from_end {
         copy_to(input, output, position(distance)?)?;
-        // An ordinary inter frame already supplied allow_df_sub_pu.
-        // Switch/RAS are projected as inter, with the flag inferred off.
-        if info.switch_header.is_some() && seq.sequence_inter_config.enable_df_sub_pu {
-            output.write_bit(false);
-        }
         if selected(frame).is_some_and(|h| h.mfh_apply_deblocking_filter.is_some()) {
             let filter = info
                 .tools
