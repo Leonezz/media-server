@@ -8,12 +8,12 @@ fn av2_embedded_alpha_keeps_masks_queryable_but_only_times_colour_presentations(
     let query = report(&["query", "displays", file]);
     let rows = query["data"]["rows"].as_array().unwrap();
     assert_eq!(rows.len(), 6);
-    for (i, pair) in rows.chunks_exact(2).enumerate() {
-        assert_eq!(pair[0]["alpha_display"], 2 * i + 1);
-        assert_eq!(pair[1]["auxiliary"], "alpha");
-        assert_eq!(pair[0]["record"], pair[1]["record"]);
-        assert_eq!(pair[0]["pts_us"], 40_000 * i);
-        assert_eq!(pair[1]["pts_us"], pair[0]["pts_us"]);
+    for (i, [colour, mask]) in rows.as_chunks::<2>().0.iter().enumerate() {
+        assert_eq!(colour["alpha_display"], 2 * i + 1);
+        assert_eq!(mask["auxiliary"], "alpha");
+        assert_eq!(colour["record"], mask["record"]);
+        assert_eq!(colour["pts_us"], 40_000 * i);
+        assert_eq!(mask["pts_us"], colour["pts_us"]);
     }
     let timing = report(&["compare", "timing", file, file]);
     assert_eq!(timing["data"]["rows"].as_array().unwrap().len(), 3);
